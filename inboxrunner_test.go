@@ -510,11 +510,7 @@ wait
 		readInbox:     readInbox,
 		headlessOwned: func(string) bool { return false },
 		coordDir:      coordinatorHome,
-		execCmd: func(ctx context.Context, cfg Config, dir string, argv []string, prompt string) inboxRunnerExecResult {
-			execCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-			defer cancel()
-			return execInboxRunnerCommand(execCtx, cfg, dir, argv, prompt)
-		},
+		execCmd:       execInboxRunnerCommand,
 		notify: func(title, _ string) desktopResult {
 			notifiedTitle = title
 			return desktopResult{"submitted", "ok"}

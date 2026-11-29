@@ -279,13 +279,13 @@ func TestVerifierOutputBound(t *testing.T) {
 
 func TestPiVerifierTimeoutKillsHelpers(t *testing.T) {
 	dir := t.TempDir()
-	stub := "#!/bin/sh\n(sleep 0.20; printf escaped > \"$FIXTURE/escaped\") &\nprintf '%s\\n' \"$!\" > \"$FIXTURE/helper.pid\"\nwait\n"
+	stub := "#!/bin/sh\n(sleep 0.40; printf escaped > \"$FIXTURE/escaped\") &\nprintf '%s\\n' \"$!\" > \"$FIXTURE/helper.pid\"\nwait\n"
 	if err := os.WriteFile(filepath.Join(dir, "pi"), []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FIXTURE", dir)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	_, err := runVerifierContext(ctx, VerifierConfig{Backend: "pi"}, dir, "prompt")
@@ -311,7 +311,9 @@ func TestPiVerifierTimeoutKillsHelpers(t *testing.T) {
 	if !dead {
 		t.Fatalf("helper pid %d survived verifier timeout", helperPID)
 	}
-	time.Sleep(130 * time.Millisecond)
+	if rem := 450*time.Millisecond - time.Since(start); rem > 0 {
+		time.Sleep(rem)
+	}
 	if _, err := os.Stat(filepath.Join(dir, "escaped")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("helper survived verifier timeout")
 	}

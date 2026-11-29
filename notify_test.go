@@ -520,9 +520,7 @@ func TestNotifyCommandSinkStdinExitAndTimeoutCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	cmdCtx, cancelCmd := context.WithTimeout(context.Background(), 250*time.Millisecond)
-	defer cancelCmd()
-	toRes := deliverCommand(cmdCtx, NotifyCommandConfig{
+	toRes := deliverCommand(context.Background(), NotifyCommandConfig{
 		Name:           "slow-cmd",
 		Argv:           []string{slowScript},
 		TimeoutSeconds: intPtr(1),

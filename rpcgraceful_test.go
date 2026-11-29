@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -234,46 +235,14 @@ func TestRPCGracefulTimeoutRetainsOwnerBeyondOldKillWindow(t *testing.T) {
 	if _, err := rpcGracefulStop("b-1", 50*time.Millisecond); err == nil {
 		t.Fatal("unresponsive child reported stopped")
 	}
-	// Verify structurally that (*rpcProcess).stop never arms a delayed kill or
-	// signal timer for any duration, plus wait past client timeout at runtime.
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "rpcprotocol.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse rpcprotocol.go: %v", err)
-	}
-	foundStop := false
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "stop" || fn.Recv == nil || len(fn.Recv.List) != 1 {
-			continue
-		}
-		if star, ok := fn.Recv.List[0].Type.(*ast.StarExpr); ok {
-			if ident, ok := star.X.(*ast.Ident); ok && ident.Name == "rpcProcess" {
-				foundStop = true
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					if _, isGo := n.(*ast.GoStmt); isGo {
-						t.Fatalf("(*rpcProcess).stop must not launch background timers/goroutines")
-					}
-					if sel, ok := n.(*ast.SelectorExpr); ok {
-						switch sel.Sel.Name {
-						case "Kill", "Signal", "NewTimer", "AfterFunc", "After", "Sleep", "NewTicker", "Tick":
-							t.Fatalf("(*rpcProcess).stop must not schedule kill/signal/timer via %s", sel.Sel.Name)
-						}
-					}
-					return true
-				})
-			}
+	// Verify structurally across rpcprotocol.go, rpcworker.go, and rpcgraceful.go
+	// that shutdown never escalates to non-liveness Kill/Signal or kill timers,
+	// plus wait past client timeout at runtime.
+	for _, filename := range []string{"rpcprotocol.go", "rpcworker.go", "rpcgraceful.go"} {
+		if err := checkRPCNoEscalationSource(filename, nil); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if !foundStop {
-		t.Fatal("(*rpcProcess).stop not found in rpcprotocol.go")
-	}
-	ast.Inspect(file, func(n ast.Node) bool {
-		if sel, ok := n.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Kill" || sel.Sel.Name == "Signal") {
-			t.Fatalf("rpcprotocol.go must never escalate to process %s", sel.Sel.Name)
-		}
-		return true
-	})
 	time.Sleep(100 * time.Millisecond)
 	if !processAlive(st.Status.ChildPID) || !processAlive(st.Status.PID) {
 		t.Fatal("timeout killed owner")
@@ -403,5 +372,331 @@ func TestRPCGracefulResumeRejectsUncertainReceiptsAndWrongSession(t *testing.T) 
 	_ = rpcLoad(filepath.Join(rpcDir("b-1"), "status.json"), &after)
 	if after.SessionID != before.SessionID || after.SessionFile != before.SessionFile {
 		t.Fatal("lost saved identity")
+	}
+}
+
+// checkRPCNoEscalationSource structurally guards the RPC transport, supervisor,
+// and graceful-stop files against non-liveness .Kill/.Signal escalation and
+// shutdown kill timers.
+func checkRPCNoEscalationSource(filename string, src any) error {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, src, 0)
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", filename, err)
+	}
+	syscallNames := map[string]bool{}
+	osNames := map[string]bool{}
+	for _, imp := range file.Imports {
+		if imp.Name != nil && imp.Name.Name == "." {
+			return fmt.Errorf("%s: dot import %s is forbidden", filename, imp.Path.Value)
+		}
+		pkgPath := strings.Trim(imp.Path.Value, `"`)
+		if pkgPath != "syscall" && pkgPath != "os" {
+			continue
+		}
+		localName := pkgPath
+		if imp.Name != nil {
+			if imp.Name.Name == "_" {
+				continue
+			}
+			localName = imp.Name.Name
+		}
+		if pkgPath == "syscall" {
+			syscallNames[localName] = true
+		} else {
+			osNames[localName] = true
+		}
+	}
+
+	allowedKill := map[*ast.SelectorExpr]bool{}
+	allowedSignal := map[*ast.SelectorExpr]bool{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			sel, ok := node.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Kill" {
+				return true
+			}
+			ident, ok := sel.X.(*ast.Ident)
+			if !ok || !syscallNames[ident.Name] || len(node.Args) != 2 {
+				return true
+			}
+			if lit, ok := node.Args[1].(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "0" {
+				allowedKill[sel] = true
+			}
+		case *ast.ChanType:
+			sel, ok := node.Value.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Signal" {
+				return true
+			}
+			if ident, ok := sel.X.(*ast.Ident); ok && osNames[ident.Name] {
+				allowedSignal[sel] = true
+			}
+		}
+		return true
+	})
+
+	base := filepath.Base(filename)
+	var foundStop, foundServe, foundHandle, foundStopGraceful, foundGracefulStop bool
+	var allowedTimerFuncs []*ast.FuncDecl
+	var allowedSleepFuncs []*ast.FuncDecl
+	noGoFuncs := map[string]*ast.FuncDecl{}
+
+	recvTypeName := func(fn *ast.FuncDecl) string {
+		if fn.Recv == nil || len(fn.Recv.List) != 1 {
+			return ""
+		}
+		switch t := fn.Recv.List[0].Type.(type) {
+		case *ast.StarExpr:
+			if id, ok := t.X.(*ast.Ident); ok {
+				return id.Name
+			}
+		case *ast.Ident:
+			return t.Name
+		}
+		return ""
+	}
+
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		recv := recvTypeName(fn)
+		switch base {
+		case "rpcprotocol.go":
+			switch {
+			case recv == "rpcProcess" && fn.Name.Name == "stop":
+				foundStop = true
+				noGoFuncs["(*rpcProcess).stop"] = fn
+			case recv == "" && fn.Name.Name == "startRPC":
+				allowedTimerFuncs = append(allowedTimerFuncs, fn)
+			case recv == "rpcProcess" && fn.Name.Name == "call":
+				allowedTimerFuncs = append(allowedTimerFuncs, fn)
+			}
+		case "rpcworker.go":
+			switch {
+			case recv == "" && fn.Name.Name == "rpcServe":
+				foundServe = true
+			case recv == "rpcSupervisor" && fn.Name.Name == "handle":
+				foundHandle = true
+			}
+		case "rpcgraceful.go":
+			switch {
+			case recv == "rpcSupervisor" && fn.Name.Name == "stopGraceful":
+				foundStopGraceful = true
+				noGoFuncs["(*rpcSupervisor).stopGraceful"] = fn
+			case recv == "" && fn.Name.Name == "rpcGracefulStop":
+				foundGracefulStop = true
+				noGoFuncs["rpcGracefulStop"] = fn
+				allowedSleepFuncs = append(allowedSleepFuncs, fn)
+			}
+		}
+	}
+
+	switch base {
+	case "rpcprotocol.go":
+		if !foundStop {
+			return fmt.Errorf("(*rpcProcess).stop not found in %s", filename)
+		}
+	case "rpcworker.go":
+		if !foundServe || !foundHandle {
+			return fmt.Errorf("rpcServe/(*rpcSupervisor).handle not found in %s", filename)
+		}
+	case "rpcgraceful.go":
+		if !foundStopGraceful || !foundGracefulStop {
+			return fmt.Errorf("(*rpcSupervisor).stopGraceful/rpcGracefulStop not found in %s", filename)
+		}
+	}
+
+	inAny := func(pos token.Pos, fns []*ast.FuncDecl) bool {
+		for _, fn := range fns {
+			if fn.Body != nil && pos >= fn.Body.Pos() && pos <= fn.Body.End() {
+				return true
+			}
+		}
+		return false
+	}
+
+	for label, fn := range noGoFuncs {
+		if fn.Body == nil {
+			continue
+		}
+		var goErr error
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if goErr != nil {
+				return false
+			}
+			if _, isGo := n.(*ast.GoStmt); isGo {
+				goErr = fmt.Errorf("%s (%s) must not launch background goroutines", label, filename)
+				return false
+			}
+			return true
+		})
+		if goErr != nil {
+			return goErr
+		}
+	}
+
+	var checkErr error
+	ast.Inspect(file, func(n ast.Node) bool {
+		if checkErr != nil {
+			return false
+		}
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pos := fset.Position(sel.Pos())
+		switch sel.Sel.Name {
+		case "Kill":
+			if !allowedKill[sel] {
+				checkErr = fmt.Errorf("%s:%d must not escalate to non-liveness Kill", pos.Filename, pos.Line)
+				return false
+			}
+		case "Signal":
+			if !allowedSignal[sel] {
+				checkErr = fmt.Errorf("%s:%d must not escalate to Signal", pos.Filename, pos.Line)
+				return false
+			}
+		case "CommandContext", "WaitDelay", "FindProcess", "SYS_KILL", "SYS_TKILL", "SYS_TGKILL", "Syscall", "RawSyscall":
+			checkErr = fmt.Errorf("%s:%d must not escalate via %s", pos.Filename, pos.Line, sel.Sel.Name)
+			return false
+		case "NewTimer", "AfterFunc", "After", "NewTicker", "Tick", "WithTimeout", "WithDeadline":
+			if !inAny(sel.Pos(), allowedTimerFuncs) {
+				checkErr = fmt.Errorf("%s:%d must not schedule shutdown timer/deadline via %s", pos.Filename, pos.Line, sel.Sel.Name)
+				return false
+			}
+		case "Sleep":
+			if !inAny(sel.Pos(), allowedSleepFuncs) {
+				checkErr = fmt.Errorf("%s:%d must not sleep in shutdown path via Sleep", pos.Filename, pos.Line)
+				return false
+			}
+		}
+		return true
+	})
+	return checkErr
+}
+
+func TestRPCShutdownEscalationGuardRejectsViolations(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		filename string
+		src      string
+		wantErr  string
+	}{
+		{
+			name:     "worker allows signal-0 probe and os.Signal chan",
+			filename: "rpcworker.go",
+			src: `package main
+import ("os"; "syscall")
+func rpcServe() { _ = make(chan os.Signal, 1) }
+func (s *rpcSupervisor) handle() {}
+func probe(pid int) bool { return syscall.Kill(pid, 0) == nil }
+`,
+		},
+		{
+			name:     "worker rejects syscall.Kill SIGKILL",
+			filename: "rpcworker.go",
+			src: `package main
+import "syscall"
+func rpcServe() { _ = syscall.Kill(123, syscall.SIGKILL) }
+func (s *rpcSupervisor) handle() {}
+`,
+			wantErr: "non-liveness Kill",
+		},
+		{
+			name:     "worker rejects syscall.Kill numeric nonzero",
+			filename: "rpcworker.go",
+			src: `package main
+import "syscall"
+func rpcServe() { _ = syscall.Kill(123, 9) }
+func (s *rpcSupervisor) handle() {}
+`,
+			wantErr: "non-liveness Kill",
+		},
+		{
+			name:     "worker rejects Process.Signal",
+			filename: "rpcworker.go",
+			src: `package main
+import "syscall"
+func rpcServe() { _ = p.cmd.Process.Signal(syscall.SIGTERM) }
+func (s *rpcSupervisor) handle() {}
+`,
+			wantErr: "escalate to Signal",
+		},
+		{
+			name:     "worker rejects shutdown kill timer",
+			filename: "rpcworker.go",
+			src: `package main
+import "time"
+func rpcServe() { time.AfterFunc(5*time.Second, func() {}) }
+func (s *rpcSupervisor) handle() {}
+`,
+			wantErr: "AfterFunc",
+		},
+		{
+			name:     "worker rejects exec.CommandContext",
+			filename: "rpcworker.go",
+			src: `package main
+import ("context"; "os/exec")
+func rpcServe() { _ = exec.CommandContext(context.Background(), "pi") }
+func (s *rpcSupervisor) handle() {}
+`,
+			wantErr: "CommandContext",
+		},
+		{
+			name:     "graceful rejects Process.Kill",
+			filename: "rpcgraceful.go",
+			src: `package main
+func (s *rpcSupervisor) stopGraceful() { _ = s.proc.cmd.Process.Kill() }
+func rpcGracefulStop() {}
+`,
+			wantErr: "non-liveness Kill",
+		},
+		{
+			name:     "graceful rejects stopGraceful goroutine",
+			filename: "rpcgraceful.go",
+			src: `package main
+func (s *rpcSupervisor) stopGraceful() { go func() {}() }
+func rpcGracefulStop() {}
+`,
+			wantErr: "background goroutines",
+		},
+		{
+			name:     "graceful rejects timer in rpcGracefulStop",
+			filename: "rpcgraceful.go",
+			src: `package main
+import "time"
+func (s *rpcSupervisor) stopGraceful() {}
+func rpcGracefulStop() { _ = time.NewTimer(time.Second) }
+`,
+			wantErr: "NewTimer",
+		},
+		{
+			name:     "protocol rejects timer in stop",
+			filename: "rpcprotocol.go",
+			src: `package main
+import "time"
+func (p *rpcProcess) stop() { _ = time.AfterFunc(time.Second, func() {}) }
+`,
+			wantErr: "AfterFunc",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := checkRPCNoEscalationSource(tc.filename, tc.src)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }

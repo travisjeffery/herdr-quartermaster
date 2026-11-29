@@ -321,16 +321,16 @@ test("bounded durable coalescing, restart and acknowledged replay", async () => 
   let f = fixture(); const root = f.root;
   try {
     f.type("draft");
-    for (let i = 1; i <= 25; i++) await call(f, { op: "inbox", through: cursor(i) });
+    for (let i = 1; i <= 100; i++) await call(f, { op: "inbox", through: cursor(i) });
     const receipt = readdirSync(root).find((p) => p.endsWith(".inbox.json"));
     assert.ok(readFileSync(path.join(root, receipt)).length < 1024);
     f.close(); await pause(20); f = fixture(root);
     await until(() => f.messages.length === 1);
     await until(() => f.model.status === undefined);
-    assert.equal(f.messages[0].m.details.through, cursor(25));
+    assert.equal(f.messages[0].m.details.through, cursor(100));
     assert.equal(f.messages[0].opts.triggerTurn, true);
     f.close(); await pause(20); f = fixture(root);
-    await call(f, { op: "inbox", through: cursor(25) });
+    await call(f, { op: "inbox", through: cursor(100) });
     await pause(140); assert.equal(f.messages.length, 0);
   } finally { f.close(); }
 });
