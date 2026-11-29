@@ -6,10 +6,20 @@
 # Nothing is read from bd, herdr or GitHub.
 set -eu
 cd "$(dirname "$0")/../.."
+REAL_HOME=$HOME
+REAL_USER=$(id -un)
+REAL_HOST=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo localhost)
 mkdir -p docs/images
 frames=docs/images/board-frames
 rm -rf "$frames"
 QM_DEMO_DIR=docs/images go test -run '^TestDemo(Screenshots|Recording)$' -count=1 . >/dev/null
+# Check every generated SVG for real host/user/org data before rendering PNGs/GIF.
+deny="$REAL_HOME|\\b$REAL_USER\\b|$REAL_HOST|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\\.[A-Za-z]{2,}${QM_DEMO_DENY:+|$QM_DEMO_DENY}"
+if grep -iE -- "$deny" docs/images/board.svg docs/images/board-detail.svg docs/images/board-tidy.svg "$frames"/*.svg | head -5 | grep .; then
+  echo "screenshots: real data in generated SVGs; aborting" >&2
+  rm -rf "$frames"
+  exit 1
+fi
 if ! command -v rsvg-convert >/dev/null 2>&1; then
   echo "screenshots: rsvg-convert not found; wrote the SVGs only" >&2
   exit 0

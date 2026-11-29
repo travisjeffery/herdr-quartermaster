@@ -24,8 +24,8 @@ REAL_USER=$(id -un)
 REAL_HOST=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo localhost)
 # Short: Herdr's socket lives under it and a socket path must fit in 108 bytes.
 D=${QM_DEMO_HOME:-$HOME/.cache/qmd}
-W=132
-H=36
+W=154
+H=38
 TMUX_CMD="tmux -L qmdemo -f $D/tmux.conf"
 
 say() { printf 'record: %s\n' "$*" >&2; }
@@ -94,7 +94,7 @@ cat >"$D/env.sh" <<EOF
 unset HERDR_PANE_ID HERDR_ENV HERDR_TAB_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_BIN_PATH BEADS_DIR BEADS_ACTOR TMUX
 for v in \$(env | sed -n 's/^\(QUARTERMASTER_[A-Z_]*\|FLATCIRCLE_[A-Z_]*\|KELPIE_[A-Z_]*\|SHEPHERD_[A-Z_]*\)=.*/\1/p'); do unset \$v; done
 export HOME=$H_ XDG_CONFIG_HOME=$H_/.config XDG_STATE_HOME=$H_/.local/state XDG_DATA_HOME=$H_/.local/share XDG_CACHE_HOME=$H_/.cache
-export BEADS_DIR=$H_/src/notes/.beads QM_DEMO=$D PATH=$D/bin:\$PATH SHELL=/bin/zsh COLORTERM=truecolor
+export BEADS_DIR=$H_/src/notes/.beads BD_NON_INTERACTIVE=1 QM_DEMO=$D PATH=$D/bin:\$PATH SHELL=/bin/zsh COLORTERM=truecolor
 export GIT_AUTHOR_NAME=Demo GIT_AUTHOR_EMAIL=demo@example.com GIT_COMMITTER_NAME=Demo GIT_COMMITTER_EMAIL=demo@example.com
 EOF
 . "$D/env.sh"
@@ -113,13 +113,13 @@ onboarding = false
 name = "tokyo-night"
 
 [ui]
-sidebar_width = 24
+sidebar_width = 38
 
 [ui.sound]
 enabled = false
 
 [ui.sidebar.agents]
-rows = [["state_icon", "agent"], [{ token = "$sh_state", rules = [{ starts_with = "needs you", fg = "#f7768e", bold = true }, { starts_with = "checks failing", fg = "#f7768e" }, { starts_with = "review", fg = "#e0af68" }, { starts_with = "ready to merge", fg = "#9ece6a", bold = true }, { starts_with = "merged", fg = "#9ece6a" }] }]]
+rows = [["state_icon", "agent"], [{ token = "$sh_state", rules = [{ starts_with = "needs you", fg = "#f7768e", bold = true }, { starts_with = "checks failing", fg = "#f7768e" }, { starts_with = "review", fg = "#e0af68" }, { starts_with = "ready to merge", fg = "#9ece6a", bold = true }, { starts_with = "merged", fg = "#9ece6a" }, { starts_with = "working", fg = "#7dcfff" }] }]]
 
 [ui.sidebar.spaces]
 rows = [["state_icon", "workspace"]]
@@ -136,12 +136,21 @@ EOF
 
 cat >"$XDG_CONFIG_HOME/quartermaster/config.toml" <<EOF
 repo = "$HOME/src/notes"
+operator = "demo"
 branch_prefix = "demo/"
 tick_seconds = 5
 gh_seconds = 30
 idle_seconds = 2
+tracker = "linear"
 linear_prefixes = ["APP"]
 verify_minutes = 0
+review_bump_hours = 0
+
+[autonomy]
+level = 5
+
+[desktop]
+enabled = false
 EOF
 
 say "seeding the notes repo and its beads"
@@ -152,7 +161,7 @@ printf '# notes\n\nA small notes app.\n' >README.md
 printf 'package search\n' >internal/search/handler.go
 git add -A && git commit -qm "Initial commit"
 git remote add origin https://github.com/acme/notes.git
-bd init --prefix notes --stealth --quiet >/dev/null 2>&1
+bd init --prefix notes --stealth --quiet --non-interactive </dev/null >/dev/null 2>&1
 bd config set status.custom needs_me >/dev/null
 bd metrics off >/dev/null 2>&1 || true
 bead() { # id priority type title [labels]
@@ -170,9 +179,14 @@ cd "$SRC"
 
 pr() { # number bead-branch title state review merge-state checks-conclusion
   reviews="[]"
-  # An approval counts only for the head it reviewed, and only while fresh.
-  [ "$5" = APPROVED ] && reviews="[{\"author\": {\"login\": \"a-reviewer\"}, \"state\": \"APPROVED\", \"submittedAt\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\", \"commit\": {\"oid\": \"c0ffee$1\"}}]"
-  printf '{"number": %s, "title": "%s", "url": "https://github.com/acme/notes/pull/%s", "headRefName": "%s", "state": "%s", "isDraft": false, "mergedAt": null, "reviewDecision": "%s", "mergeStateStatus": "%s", "headRefOid": "c0ffee%s", "reviews": %s, "autoMergeRequest": null, "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"name": "e2e", "status": "COMPLETED", "conclusion": "%s"}]}' \
+  # PR #45 starts with a reviewer comment and upgrades to APPROVED without
+  # emitting a separate new_review nudge before ready_to_merge.
+  if [ "$5" = APPROVED ]; then
+    reviews="[{\"author\": {\"login\": \"a-reviewer\"}, \"authorCanPushToRepository\": true, \"state\": \"APPROVED\", \"submittedAt\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\", \"commit\": {\"oid\": \"c0ffee$1\"}}]"
+  elif [ "$1" = 45 ]; then
+    reviews="[{\"author\": {\"login\": \"a-reviewer\"}, \"authorCanPushToRepository\": true, \"state\": \"COMMENTED\", \"submittedAt\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\", \"commit\": {\"oid\": \"c0ffee$1\"}}]"
+  fi
+  printf '{"number": %s, "title": "%s", "url": "https://github.com/acme/notes/pull/%s", "headRefName": "%s", "state": "%s", "isDraft": false, "mergedAt": null, "mergeCommit": null, "reviewDecision": "%s", "mergeStateStatus": "%s", "mergeable": "MERGEABLE", "headRefOid": "c0ffee%s", "reviews": %s, "autoMergeRequest": null, "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"name": "e2e", "status": "COMPLETED", "conclusion": "%s"}]}' \
     "$1" "$3" "$1" "$2" "$4" "$5" "$6" "$1" "$reviews" "$7"
 }
 world() { # #45's review decision and merge state, #48's e2e conclusion
@@ -204,13 +218,12 @@ quartermaster configure >/dev/null
 jsonget() { python3 -c "import json, sys; d = json.load(sys.stdin)
 for k in sys.argv[1:]: d = d[k] if not k.isdigit() else d[int(k)]
 print(d)" "$@"; }
-inbox_count() { ls "$XDG_STATE_HOME/quartermaster/inbox/"*.json 2>/dev/null | wc -l; }
 
 say "starting workers on four beads (not recorded)"
-quartermaster dispatch notes-7qk >/dev/null
-quartermaster dispatch notes-9wc >/dev/null
-quartermaster dispatch notes-h6p --agent codex >/dev/null
-quartermaster dispatch notes-r8t >/dev/null
+quartermaster dispatch notes-7qk --by demo >/dev/null
+quartermaster dispatch notes-9wc --by demo >/dev/null
+quartermaster dispatch notes-h6p --agent codex --by demo >/dev/null
+quartermaster dispatch notes-r8t --by demo >/dev/null
 bd note notes-9wc "PR: https://github.com/acme/notes/pull/45" >/dev/null
 bd note notes-r8t "PR: https://github.com/acme/notes/pull/47" >/dev/null
 bd note notes-h6p "PR: https://github.com/acme/notes/pull/48" >/dev/null
@@ -230,22 +243,29 @@ for w in json.load(sys.stdin)["result"]["workspaces"]:
   hcall workspace.close "{\"workspace_id\": \"$w\"}" >/dev/null
 done
 quartermaster coordinator >/dev/null
-# A worker asks a question, and a PR's e2e check fails: the ticker turns both
-# into inbox items on its next passes.
-bd note notes-7qk "Question: limit per API key or per client IP? (a) per key, 100 req/min (b) per IP, 60 req/min (c) both" >/dev/null
+# A worker asks a structured QUESTION/OPTIONS decision, and a PR's e2e check
+# fails: the ticker turns both into inbox items on its next passes.
+bd note notes-7qk "$(printf '%s\n' \
+  'QUESTION: Limit per API key or per client IP? Recommendation: 1 — avoids throttling shared NATs.' \
+  'OPTIONS:' \
+  '1. Per API key (100 req/min)' \
+  '2. Per client IP (60 req/min)' \
+  '3. Both, whichever trips first' \
+  'CLASS: 2 — API behavior on this PR')" >/dev/null
 bd update notes-7qk --status needs_me >/dev/null
 world REVIEW_REQUIRED BLOCKED BLOCKED FAILURE
 i=0
-until [ "$(inbox_count)" -ge 2 ]; do
-  i=$((i + 1)); [ $i -lt 450 ] || { say "the inbox never filled"; exit 1; }
+until grep -rq '"needs_you"' "$XDG_STATE_HOME/quartermaster/inbox/" 2>/dev/null \
+   && grep -rq '"checks_failing"' "$XDG_STATE_HOME/quartermaster/inbox/" 2>/dev/null; do
+  i=$((i + 1)); [ $i -lt 450 ] || { say "the inbox never filled with needs_you and checks_failing"; exit 1; }
   sleep 0.2
 done
 # Let the ticker's nudge about them land before the coordinator's screen is wiped.
 sleep 9
 
-# The coordinator's workspace: its pane, and a worker's screen beside it.
+# The coordinator's workspace: its pane front and center, and a worker beside it.
 COORD_PANE=$(herdr agent get quartermaster | jsonget result agent pane_id)
-MIRROR=$(herdr pane split "$COORD_PANE" --direction right --ratio 0.6 | jsonget result pane pane_id)
+MIRROR=$(herdr pane split "$COORD_PANE" --direction right --ratio 0.59 | jsonget result pane pane_id)
 hcall pane.send_text "{\"pane_id\": \"$MIRROR\", \"text\": \"clear; herdr agent attach notes-9wc\\r\"}" >/dev/null
 herdr agent prompt quartermaster "/clear" >/dev/null
 hcall pane.focus "{\"pane_id\": \"$COORD_PANE\"}" >/dev/null
@@ -282,13 +302,15 @@ touch "$D/recording"
 CAPTURE=$!
 
 say "recording"
-sleep 1.5
-# You ask; the coordinator reads quartermaster context and sums it up.
+sleep 1.4
+# 1. Ask what's going on: coordinator reads quartermaster context (Autonomy, Inbox,
+#    structured needs_me question/options, and active threads with L5 badges).
 type_text "what's going on?"
 sleep 0.4
 key Enter
 wait_for "Start it?" 30
 sleep 2.8
+# 2. Dispatch the next bead: worker starts in its own worktree and appears live beside the coordinator.
 type_text "go"
 sleep 0.4
 key Enter
@@ -296,9 +318,9 @@ sleep 0.3
 mark cut-start
 wait_for "Bash(quartermaster dispatch" 30
 mark cut-end
-wait_for "tell you when it needs you" 15
+wait_for "when it needs you" 15
 # The new worker's screen joins the coordinator's workspace.
-NEW=$(herdr pane split "$MIRROR" --direction down --ratio 0.45 | jsonget result pane pane_id)
+NEW=$(herdr pane split "$MIRROR" --direction down --ratio 0.48 | jsonget result pane pane_id)
 hcall pane.send_text "{\"pane_id\": \"$NEW\", \"text\": \"clear; herdr agent attach notes-c4j\\r\"}" >/dev/null
 hcall pane.focus "{\"pane_id\": \"$COORD_PANE\"}" >/dev/null
 mark cut-start
@@ -307,38 +329,27 @@ mark cut-end
 wait_for "Tests pass" 20
 sleep 1.2
 mark still
-sleep 1.3
-# The board, over it all: filter to what's in review, open one.
-key C-b j
-wait_for "┌Quartermaster" 10
 sleep 1.4
-key /
-sleep 0.3
-type_text "review"
-sleep 0.9
-key Enter
+# 3. Answer the structured needs_me decision right from the coordinator session.
+type_text "answer 1 for notes-7qk"
 sleep 0.4
-key Space
-wait_for "Latest note" 10
-until ! screen | grep -q "loading…"; do sleep 0.1; done
-sleep 2.4
-key Escape
-sleep 0.3
-key q
-sleep 1.0
-# PR #45 is approved; the ticker's next GitHub pass sees it and nudges the
-# coordinator.
+key Enter
+wait_for "resumed its worker" 25
+sleep 1.8
+# 4. PR #45 is approved; the ticker's next GitHub pass marks it ready to merge,
+#    prompts notes-9wc (which checks L5 >= C4), and nudges the coordinator.
 world APPROVED CLEAN BLOCKED FAILURE
-nudges=$(screen | grep -c "quartermaster ticker")
+nudges=$(screen | grep -c "quartermaster ticker" || true)
 mark cut-start
 wait_for "ready to merge" 90
 mark cut-end
-sleep 1.5
+sleep 1.2
 mark cut-start
-until [ "$(screen | grep -c "quartermaster ticker")" -gt "$nudges" ]; do sleep 0.1; done
+until [ "$(screen | grep -c "quartermaster ticker" || true)" -gt "$nudges" ]; do sleep 0.1; done
 mark cut-end
-wait_for "Merge it?" 30
-sleep 3
+wait_for "handling the merge" 30
+wait_for "Merging on L5" 20
+sleep 3.0
 
 rm -f "$D/recording"
 wait $CAPTURE 2>/dev/null || true
