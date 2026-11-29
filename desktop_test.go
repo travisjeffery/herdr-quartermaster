@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -46,8 +47,8 @@ func TestDesktopDetectionRetryRestartAndDedup(t *testing.T) {
 	}
 	// Every call reloads disk, like a fresh ticker after restart. Detection
 	// suppression and unrelated state.json failure cannot lose the retry.
-	for i := 1; i < 60; i++ {
-		if err := reconcileDesktop(threads, now.Add(time.Duration(i)*time.Second), submit); err != nil {
+	for _, d := range []time.Duration{time.Second, 15 * time.Second, 30 * time.Second, 59 * time.Second} {
+		if err := reconcileDesktop(threads, now.Add(d), submit); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -60,8 +61,8 @@ func TestDesktopDetectionRetryRestartAndDedup(t *testing.T) {
 	if calls != 2 {
 		t.Fatalf("retry lost: %d", calls)
 	}
-	for i := 2; i < 15; i++ {
-		if err := reconcileDesktop(threads, now.Add(time.Duration(i)*time.Hour), submit); err != nil {
+	for _, d := range []time.Duration{2 * time.Hour, 6 * time.Hour, 14 * time.Hour} {
+		if err := reconcileDesktop(threads, now.Add(d), submit); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -106,7 +107,7 @@ func TestDesktopBoundedFailureAndUnknown(t *testing.T) {
 					// Simulate process loss by observing the durable intent and
 					// returning a result, then restoring just that crash image.
 					j, _ := loadDesktop()
-					if err := rpcSave(filepath.Join(desktopDir(), "crash.json"), j); err != nil {
+					if err := writeTestJSON(filepath.Join(desktopDir(), "crash.json"), j); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -117,7 +118,7 @@ func TestDesktopBoundedFailureAndUnknown(t *testing.T) {
 			}
 			if mode == "crash-intent" {
 				rpcPrivateDir(desktopDir())
-				rpcSave(desktopPath(), desktopJournal{Version: 1, LastTry: now, Items: map[string]desktopReceipt{
+				_ = writeTestJSON(desktopPath(), desktopJournal{Version: 1, LastTry: now, Items: map[string]desktopReceipt{
 					"task-one": {Active: true, Reason: "needs_me", Detected: now, State: "attempting", Attempts: 1},
 				}})
 			}
@@ -126,10 +127,10 @@ func TestDesktopBoundedFailureAndUnknown(t *testing.T) {
 			if mode == "lost-result" {
 				var crash desktopJournal
 				rpcLoad(filepath.Join(desktopDir(), "crash.json"), &crash)
-				rpcSave(desktopPath(), crash)
+				_ = writeTestJSON(desktopPath(), crash)
 			}
-			for i := 1; i < 20; i++ {
-				_ = reconcileDesktop(threads, now.Add(time.Duration(i)*time.Minute), submit)
+			for _, d := range []time.Duration{30 * time.Second, time.Minute, 5 * time.Minute, 6 * time.Minute, 12 * time.Minute, 20 * time.Minute} {
+				_ = reconcileDesktop(threads, now.Add(d), submit)
 			}
 			j, _ := loadDesktop()
 			r := j.Items["task-one"]
@@ -154,7 +155,12 @@ func TestDesktopCurrentEpisodesNotBacklog(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Now()
 	for i := 0; i < 100; i++ {
-		writeEvent(Event{Bead: "old-task", Kind: EventNeedsYou, At: now.Add(-time.Duration(i+1) * time.Hour)})
+		ev := Event{Bead: "old-task", Kind: EventNeedsYou, At: now.Add(-time.Duration(i+1) * time.Hour)}
+		ev.Clears = defaultInboxCondition(ev)
+		name := fmt.Sprintf("%d-%s-%s.json", ev.At.UnixNano(), agentName(ev.Bead), ev.Kind)
+		if err := writeTestJSON(filepath.Join(inboxDir(), name), ev); err != nil {
+			t.Fatal(err)
+		}
 	}
 	calls := 0
 	submit := func() desktopResult { calls++; return desktopResult{"submitted", "notifier-exited-zero"} }

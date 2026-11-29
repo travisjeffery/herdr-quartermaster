@@ -378,6 +378,7 @@ func TestAutoresearchReviewLoopSuppressionAndResumption(t *testing.T) {
 }
 
 func TestAutoresearchAfterHookMilestoneAndStopBridge(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	autoDir := filepath.Join(workDir, ".auto")
 	if err := os.MkdirAll(autoDir, 0o755); err != nil {
@@ -756,6 +757,7 @@ func TestAutoresearchCLIAndInboxRunnerSuppression(t *testing.T) {
 }
 
 func TestPiAutoresearchNodeExtensionGuards(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not installed")
 	}

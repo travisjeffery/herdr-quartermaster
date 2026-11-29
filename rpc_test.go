@@ -93,7 +93,7 @@ func TestRPCChildProcess(t *testing.T) {
 			}
 			if msg == "delay" {
 				go func() {
-					time.Sleep(120 * time.Millisecond)
+					time.Sleep(40 * time.Millisecond)
 					response(id, "prompt", map[string]any{"disposition": "handled"})
 				}()
 				continue
@@ -116,7 +116,7 @@ func TestRPCChildProcess(t *testing.T) {
 			}
 			if msg == "delay" {
 				go func() {
-					time.Sleep(120 * time.Millisecond)
+					time.Sleep(40 * time.Millisecond)
 					response(id, "steer", map[string]any{"disposition": "queued"})
 				}()
 				continue
@@ -148,11 +148,11 @@ func TestRPCChildProcess(t *testing.T) {
 			if _, err := os.Stat(release); err == nil {
 				break
 			}
-			time.Sleep(10 * time.Millisecond)
+			time.Sleep(2 * time.Millisecond)
 		}
 	}
 	if os.Getenv("QM_RPC_HOLD_EOF") == "1" {
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(80 * time.Millisecond)
 	}
 	os.Exit(0)
 }
@@ -183,7 +183,7 @@ func waitRPC(t *testing.T, f func() bool) {
 		if f() {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 	log, _ := os.ReadFile(filepath.Join(stateDir(), "fixture.log"))
 	t.Fatalf("timed out waiting for RPC fixture: %s", log)
@@ -200,6 +200,7 @@ func fixtureProcess(t *testing.T, observe func([]byte, rpcRecord) error) *rpcPro
 	return p
 }
 func TestRPCFraming(t *testing.T) {
+	t.Parallel()
 	input := "{\"type\":\"a\",\"text\":\"a\u2028b\u2029c\"}\r\n{\"type\":\"b\"}\n"
 	var got [][]byte
 	err := readRPC(&oneByteReader{r: strings.NewReader(input)}, func(b []byte) error { got = append(got, bytes.Clone(b)); return nil })
@@ -217,6 +218,7 @@ type oneByteReader struct{ r io.Reader }
 
 func (r *oneByteReader) Read(b []byte) (int, error) { return r.r.Read(b[:1]) }
 func TestRPCRequestLifecycle(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	events := []string{}
 	p := fixtureProcess(t, func(_ []byte, r rpcRecord) error {
@@ -249,6 +251,7 @@ func TestRPCRequestLifecycle(t *testing.T) {
 	}
 }
 func TestRPCChildFailureAndEOF(t *testing.T) {
+	t.Parallel()
 	p := fixtureProcess(t, nil)
 	_, err := p.call("crash", "prompt", map[string]any{"message": "crash"}, time.Second)
 	if err == nil {
@@ -297,7 +300,7 @@ func fixtureSupervisor(t *testing.T) func() *exec.Cmd {
 		t.Fatal(err)
 	}
 	lease.Close()
-	if err = rpcSave(filepath.Join(rpcDir("b-1"), "worker.json"), rpcWorker{Bead: "b-1", Cwd: dir, Args: []string{"--mode", "rpc"}}); err != nil {
+	if err = writeTestJSON(filepath.Join(rpcDir("b-1"), "worker.json"), rpcWorker{Bead: "b-1", Cwd: dir, Args: []string{"--mode", "rpc"}}); err != nil {
 		t.Fatal(err)
 	}
 	return func() *exec.Cmd {
@@ -435,7 +438,7 @@ func TestRPCUnknownReceiptAndDialogFailClosed(t *testing.T) {
 	req := rpcRequest{Op: "prompt", ID: "unknown", Text: "hold"}
 	// Simulate a crash after intent but before response. Retry must reconcile.
 	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(req.Text)))
-	if err := rpcSave(path, rpcReceipt{ID: req.ID, Hash: sum, State: "intent"}); err != nil {
+	if err := writeTestJSON(path, rpcReceipt{ID: req.ID, Hash: sum, State: "intent"}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := rpcClient("b-1", req)

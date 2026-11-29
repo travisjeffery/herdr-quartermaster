@@ -31,6 +31,7 @@ func testSidebar(tick time.Duration) (*sidebar, *[]reported, *bytes.Buffer) {
 // A pass that outlasts the TTL must not blank the sidebar: between passes the
 // last tokens are re-reported before they lapse.
 func TestSidebarOutlivesSlowPass(t *testing.T) {
+	t.Parallel()
 	tick := 15 * time.Second
 	s, calls, buf := testSidebar(tick)
 	start := time.Date(2026, 10, 2, 10, 47, 0, 0, time.UTC)
@@ -84,6 +85,7 @@ func TestSidebarOutlivesSlowPass(t *testing.T) {
 
 // Before the first pass there is nothing to keep alive.
 func TestSidebarKeepAliveBeforeFirstPass(t *testing.T) {
+	t.Parallel()
 	s, calls, _ := testSidebar(15 * time.Second)
 	s.keepAlive(time.Now())
 	if len(*calls) != 0 {
@@ -92,6 +94,7 @@ func TestSidebarKeepAliveBeforeFirstPass(t *testing.T) {
 }
 
 func TestEachLimit(t *testing.T) {
+	t.Parallel()
 	var running, peak, done atomic.Int32
 	eachLimit(20, 3, func(int) {
 		n := running.Add(1)

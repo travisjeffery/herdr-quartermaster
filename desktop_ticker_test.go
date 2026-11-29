@@ -39,7 +39,7 @@ func TestDesktopTickerSurvivesAgentDiscoveryFailure(t *testing.T) {
 	}
 	now := time.Now().UTC().Round(0)
 	previous := desktopReceipt{Active: true, Reason: "worker_blocked", State: "unknown", Attempts: 1, Detected: now.Add(-time.Hour), Result: "interrupted-attempt"}
-	if err := rpcSave(desktopPath(), desktopJournal{Version: 1, Items: map[string]desktopReceipt{"task-three": previous}}); err != nil {
+	if err := writeTestJSON(desktopPath(), desktopJournal{Version: 1, Items: map[string]desktopReceipt{"task-three": previous}}); err != nil {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
@@ -73,7 +73,7 @@ func TestDesktopTickerSurvivesAgentDiscoveryFailure(t *testing.T) {
 		t.Fatal("missing actionable notifier error")
 	}
 	j.LastTry = now.Add(-2 * time.Minute)
-	if err := rpcSave(desktopPath(), j); err != nil {
+	if err := writeTestJSON(desktopPath(), j); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(notifier+".held", notifier); err != nil {

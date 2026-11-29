@@ -257,18 +257,20 @@ func TestNotifyWebhookJSONTextAndRedaction(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		defer mu.Unlock()
 		switch r.URL.Path {
 		case "/secret/json-hook":
+			mu.Lock()
 			gotJSONCT = r.Header.Get("Content-Type")
 			gotAuth = r.Header.Get("Authorization")
 			gotSource = r.Header.Get("X-Source")
 			_ = json.Unmarshal(body, &gotJSON)
+			mu.Unlock()
 			w.WriteHeader(http.StatusAccepted)
 		case "/secret/text-hook":
+			mu.Lock()
 			gotTextCT = r.Header.Get("Content-Type")
 			gotTextBody = string(body)
+			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 		case "/secret/fail-hook":
 			w.WriteHeader(http.StatusUnauthorized)
@@ -337,6 +339,12 @@ func TestNotifyWebhookJSONTextAndRedaction(t *testing.T) {
 		logMu.Unlock()
 	})
 	env.now = func() time.Time { return now }
+	env.httpClient = func(timeout time.Duration) *http.Client {
+		if timeout <= time.Second {
+			return defaultNotifyHTTPClient(150 * time.Millisecond)
+		}
+		return defaultNotifyHTTPClient(timeout)
+	}
 
 	milestone := desktopMilestone{
 		Key:     desktopMilestoneKey("pr_merged", "task-42", "https://github.com/acme/app/pull/42"),
@@ -446,7 +454,7 @@ func TestNotifyWebhookJSONTextAndRedaction(t *testing.T) {
 }
 
 func TestNotifyCommandSinkStdinExitAndTimeoutCleanup(t *testing.T) {
-	setupNotifyTestEnv(t)
+	t.Parallel()
 	tmp := t.TempDir()
 
 	// 1. Successful script captures stdin JSON and verifies no shell evaluation of argv.
@@ -512,7 +520,9 @@ func TestNotifyCommandSinkStdinExitAndTimeoutCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	toRes := deliverCommand(context.Background(), NotifyCommandConfig{
+	cmdCtx, cancelCmd := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancelCmd()
+	toRes := deliverCommand(cmdCtx, NotifyCommandConfig{
 		Name:           "slow-cmd",
 		Argv:           []string{slowScript},
 		TimeoutSeconds: intPtr(1),
@@ -534,12 +544,12 @@ func TestNotifyCommandSinkStdinExitAndTimeoutCleanup(t *testing.T) {
 	}
 	// Give the OS a brief moment to reap the SIGKILLed process group.
 	dead := false
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 300; i++ {
 		if err := syscall.Kill(childPID, 0); errors.Is(err, syscall.ESRCH) {
 			dead = true
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	if !dead {
 		_ = syscall.Kill(childPID, syscall.SIGKILL)

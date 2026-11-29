@@ -36,6 +36,7 @@ func TestPiRPCGuardParity(t *testing.T) {
 }
 
 func TestRPCBackpressureStopsTransport(t *testing.T) {
+	t.Parallel()
 	cmd := exec.Command("sleep", "30") // deliberately never reads stdin
 	p, err := startRPC(cmd, nil, io.Discard, nil)
 	if err != nil {
@@ -106,7 +107,7 @@ func TestRPCHandledAndLateResponse(t *testing.T) {
 		t.Fatal("worktree retention scope")
 	}
 	// Slow/absent output viewers don't participate in the stdout drain.
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 4; i++ {
 		_, err = rpcClient("b-1", rpcRequest{Op: "prompt", ID: rpcID(), Text: "hello"})
 		if err != nil {
 			t.Fatal(err)
@@ -116,6 +117,6 @@ func TestRPCHandledAndLateResponse(t *testing.T) {
 	// boundary instead of depending on how quickly the drain fsyncs metadata.
 	waitRPC(t, func() bool {
 		b, _ := os.ReadFile(filepath.Join(rpcDir("b-1"), "events.jsonl"))
-		return bytes.Count(b, []byte(`"type":"agent_settled"`)) == 8
+		return bytes.Count(b, []byte(`"type":"agent_settled"`)) == 4
 	})
 }

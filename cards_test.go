@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -482,6 +483,7 @@ func TestMilestonesPersistenceAndCLIShowList(t *testing.T) {
 }
 
 func TestPiExtensionCardTools(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("no node")
 	}
@@ -566,9 +568,11 @@ console.log(JSON.stringify({ registered, askRes, askStdin, msRes, msStdin, entri
 		"FAKE_QM_LOG="+logFile,
 		"FAKE_QM_STDIN="+stdinFile,
 	)
-	out, err := cmd.CombinedOutput()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("node worker driver failed: %v\n%s", err, out)
+		t.Fatalf("node worker driver failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, stderr.String())
 	}
 	var res struct {
 		Registered []string `json:"registered"`
@@ -620,9 +624,11 @@ console.log(JSON.stringify({ registered, askRes, askStdin, msRes, msStdin, entri
 	// Coordinator mode must NOT register worker card tools.
 	cmdCoord := exec.Command("node", driver, ext, "--quartermaster-coordinator", "/tmp/coord.sock")
 	cmdCoord.Env = append(os.Environ(), "QUARTERMASTER_BEAD=b-42", "EXPECT_NONE=1")
-	outCoord, err := cmdCoord.CombinedOutput()
+	var coordStderr bytes.Buffer
+	cmdCoord.Stderr = &coordStderr
+	outCoord, err := cmdCoord.Output()
 	if err != nil {
-		t.Fatalf("node coordinator driver failed: %v\n%s", err, outCoord)
+		t.Fatalf("node coordinator driver failed: %v\nstdout:\n%s\nstderr:\n%s", err, outCoord, coordStderr.String())
 	}
 	var coordRes struct {
 		Registered []string `json:"registered"`

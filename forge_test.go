@@ -17,21 +17,14 @@ import (
 func initTestGitRepo(t *testing.T, originURL string) string {
 	t.Helper()
 	dir := t.TempDir()
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, strings.TrimSpace(string(out)))
-		}
-	}
-	runGit("init", "-b", "main")
-	if originURL != "" {
-		runGit("remote", "add", "origin", originURL)
+	if err := cloneForgeRepo(dir, originURL); err != nil {
+		t.Fatalf("cloneForgeRepo(%q): %v", originURL, err)
 	}
 	return dir
 }
 
 func TestIsGitHubRemoteURL(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		want bool
@@ -173,6 +166,7 @@ func TestLoadConfigForgeAndGHSeconds(t *testing.T) {
 }
 
 func TestRepoUsesGitHubModes(t *testing.T) {
+	t.Parallel()
 	ghSSH := initTestGitRepo(t, "git@github.com:acme/app.git")
 	ghHTTPS := initTestGitRepo(t, "https://github.com/acme/web.git")
 	gitlab := initTestGitRepo(t, "git@gitlab.com:acme/service.git")
@@ -858,6 +852,7 @@ func TestOrphanFinishAutoMixedRepos(t *testing.T) {
 }
 
 func TestLiveVerifyHeadFallbackLocalOnlyRepo(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepo(t, "")
 	runGit := func(args ...string) {
 		t.Helper()
@@ -893,6 +888,7 @@ func TestLiveVerifyHeadFallbackLocalOnlyRepo(t *testing.T) {
 }
 
 func TestGitMergedBranchLocalCheck(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepo(t, "")
 	runGit := func(args ...string) {
 		t.Helper()

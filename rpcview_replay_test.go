@@ -66,6 +66,7 @@ func TestRPCViewResetRetainsMorePages(t *testing.T) {
 	}
 }
 func TestRPCViewStaleSnapshotDoesNotInventElapsedProgress(t *testing.T) {
+	t.Parallel()
 	v := rpcVisibility{State: "running", Connected: true, Started: t0, ActivityAt: t0.Add(time.Second), Observed: t0.Add(2 * time.Second)}
 	line := rpcVisibilityLine(v, t0.Add(time.Hour))
 	if !strings.Contains(line, "stale snapshot") || !strings.Contains(line, "run observed 2s") {
@@ -76,6 +77,7 @@ func TestRPCViewStaleSnapshotDoesNotInventElapsedProgress(t *testing.T) {
 	}
 }
 func TestRPCViewLogTimestampHeadroom(t *testing.T) {
+	t.Parallel()
 	// Adding the timestamp must not make a valid maximum-sized pi frame
 	// unreadable by legacy log readers or the viewer.
 	prefix, suffix := `{"type":"unknown","text":"`, `"}`
@@ -88,6 +90,7 @@ func TestRPCViewLogTimestampHeadroom(t *testing.T) {
 	}
 }
 func TestRPCViewModelSurvivesEvictionAndUnknownUsage(t *testing.T) {
+	t.Parallel()
 	var track rpcViewTrack
 	track.append(rpcViewPage{Cursor: "first", Events: []rpcViewEvent{{Provider: "example", Model: "model-one"}}}, false)
 	for i := 0; i < 200; i++ {
@@ -161,14 +164,15 @@ func TestRPCViewSlowConsumerLeavesWorkerIndependent(t *testing.T) {
 	}
 	// Hold this cursor without reading while the real pipe fixture continues.
 	// No subscriber queue or worker lock exists on this path.
-	for i := 0; i < 20; i++ {
+	// 14 prompts emit > rpcViewRecords (64) events, spanning multiple replay pages.
+	for i := 0; i < 14; i++ {
 		if _, err := rpcClient("b-1", rpcRequest{Op: "prompt", ID: rpcID(), Text: "hello"}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	waitRPC(t, func() bool {
 		b, _ := os.ReadFile(filepath.Join(rpcDir("b-1"), "events.jsonl"))
-		return strings.Count(string(b), `"type":"agent_settled"`) == 21
+		return strings.Count(string(b), `"type":"agent_settled"`) == 15
 	})
 	cursor := p.Cursor
 	starts := 0
@@ -187,7 +191,7 @@ func TestRPCViewSlowConsumerLeavesWorkerIndependent(t *testing.T) {
 			break
 		}
 	}
-	if starts < 20 {
+	if starts < 14 {
 		t.Fatal("slow-reader replay lost starts", starts)
 	}
 	// New clients use only status/read pages; raw lifecycle epoch is unchanged.

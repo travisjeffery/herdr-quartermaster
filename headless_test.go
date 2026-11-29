@@ -14,6 +14,7 @@ import (
 )
 
 func TestHeadlessPiRestriction(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node unavailable")
 	}
@@ -42,7 +43,7 @@ func newHeadlessFixture(t *testing.T) *headlessFixture {
 	if err := rpcPrivateDir(headlessDir()); err != nil {
 		t.Fatal(err)
 	}
-	if err := rpcSave(headlessPath("control.json"), f.c); err != nil {
+	if err := writeTestJSON(headlessPath("control.json"), f.c); err != nil {
 		t.Fatal(err)
 	}
 	f.j = headlessJournal{Events: map[string]*headlessEvent{}}
@@ -210,7 +211,7 @@ func TestHeadlessRevalidatesEveryAction(t *testing.T) {
 				case "owner":
 					c := f.c
 					c.Epoch = "new-owner"
-					rpcSave(headlessPath("control.json"), c)
+					_ = writeTestJSON(headlessPath("control.json"), c)
 				}
 				return "follow_up", nil
 			}
@@ -246,7 +247,7 @@ func TestHeadlessOwnershipGate(t *testing.T) {
 	g.Close()
 	f.c.Mode = "foreground"
 	f.c.Epoch = "new"
-	rpcSave(headlessPath("control.json"), f.c)
+	_ = writeTestJSON(headlessPath("control.json"), f.c)
 	if g, err := headlessAdmission(f.b.ID, "epoch-1"); err == nil {
 		g.Close()
 		t.Fatal("old owner admitted")
@@ -387,10 +388,10 @@ func TestHeadlessWatchdogRecurringEpisode(t *testing.T) {
 		t.Fatal(files)
 	}
 	f.c.Mode = "paused"
-	rpcSave(headlessPath("control.json"), f.c)
+	_ = writeTestJSON(headlessPath("control.json"), f.c)
 	watch()
 	f.c.Mode = "background"
-	rpcSave(headlessPath("control.json"), f.c)
+	_ = writeTestJSON(headlessPath("control.json"), f.c)
 	watch()
 	watch()
 	var second struct {
@@ -427,6 +428,7 @@ func TestHeadlessSuccessfulBlockIsProcessingNotCompletion(t *testing.T) {
 	}
 }
 func TestHeadlessStrictDecision(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{`{"decision":"approve"}`, `{"decision":"follow_up","command":"run"}`, `{"decision":"follow_up"}garbage`, `{"decision":"follow_up"}{}`, "done", "```json\n{}\n```"} {
 		if _, err := headlessDecision(bad); err == nil {
 			t.Fatal("accepted", bad)

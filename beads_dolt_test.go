@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -477,6 +478,7 @@ esac
 }
 
 func TestMySQLCachingSHA2AndLegacyEOF(t *testing.T) {
+	t.Parallel()
 	srv := startFakeMySQLServer(t, "caching_sha2_password", "top-secret", false, func(sql string) ([]string, [][]mysqlField, string) {
 		return []string{"v"}, [][]mysqlField{{fVal("ok-val")}}, ""
 	})
@@ -523,6 +525,7 @@ func TestMySQLCachingSHA2AndLegacyEOF(t *testing.T) {
 }
 
 func TestSQLQuoteEscaping(t *testing.T) {
+	t.Parallel()
 	got := sqlQuote("a'b\\c\nd\re\x00f\x1ag")
 	want := `'a\'b\\c\nd\re\0f\Zg'`
 	if got != want {
@@ -531,6 +534,7 @@ func TestSQLQuoteEscaping(t *testing.T) {
 }
 
 func TestParseDoltListArgs(t *testing.T) {
+	t.Parallel()
 	f, err := parseDoltListArgs([]string{"--status", "open,in_progress", "--label", "next", "--brief", "--closed-after", "2026-11-01T00:00:00Z"})
 	if err != nil {
 		t.Fatalf("parseDoltListArgs: %v", err)
@@ -577,67 +581,10 @@ func TestBeadsDoltLiveServerParity(t *testing.T) {
 
 	runCmd(root, "git", "init", "-q")
 	runCmd(root, bdBin, "init", "--prefix", "demo", "--stealth", "-q")
-	runCmd(root, bdBin, "config", "set", "status.custom", "needs_me")
 
-	parent, err := (Beads{dir: beadsDir}).Create(BeadCreateOpts{Title: "Parent epic", Type: "epic", Priority: 1})
-	if err != nil {
-		t.Fatalf("create parent: %v", err)
-	}
-	child, err := (Beads{dir: beadsDir}).Create(BeadCreateOpts{
-		Title:       "Ready child",
-		Type:        "task",
-		Priority:    2,
-		Description: "Detailed description",
-		Parent:      parent.ID,
-		Labels:      []string{"next", "alpha"},
-	})
-	if err != nil {
-		t.Fatalf("create child: %v", err)
-	}
-	blocked, err := (Beads{dir: beadsDir}).Create(BeadCreateOpts{
-		Title:     "Blocked task",
-		Type:      "task",
-		Priority:  1,
-		BlockedBy: []string{child.ID},
-	})
-	if err != nil {
-		t.Fatalf("create blocked: %v", err)
-	}
-	if err := (Beads{dir: beadsDir}).Note(child.ID, "progress note"); err != nil {
-		t.Fatalf("note child: %v", err)
-	}
-	if err := (Beads{dir: beadsDir}).SetStatus(blocked.ID, StatusInProgress); err != nil {
-		t.Fatalf("set status: %v", err)
-	}
-	runCmd(root, bdBin, "remember", "verified value", "--key", "live-key")
-
-	// Capture CLI ground truth while still in embedded mode (with cache disabled via missing last-touched or fresh reads).
-	cliNonClosed, err := (Beads{dir: beadsDir}).NonClosed()
-	if err != nil {
-		t.Fatalf("CLI NonClosed: %v", err)
-	}
-	cliActive, err := (Beads{dir: beadsDir}).Active()
-	if err != nil {
-		t.Fatalf("CLI Active: %v", err)
-	}
-	cliNext, err := (Beads{dir: beadsDir}).Next()
-	if err != nil {
-		t.Fatalf("CLI Next: %v", err)
-	}
-	cliReady, err := (Beads{dir: beadsDir}).Ready()
-	if err != nil {
-		t.Fatalf("CLI Ready: %v", err)
-	}
-	cliShow, err := (Beads{dir: beadsDir}).Show(child.ID)
-	if err != nil {
-		t.Fatalf("CLI Show: %v", err)
-	}
-	cliRecall, err := (Beads{dir: beadsDir}).Recall("live-key")
-	if err != nil {
-		t.Fatalf("CLI Recall: %v", err)
-	}
-
-	// Pick a free local port and launch real `dolt sql-server` against the embedded data dir.
+	// Start real `dolt sql-server` immediately after `bd init` so subsequent bd
+	// CLI setup and ground-truth queries share one warm server instead of
+	// cold-opening embedded Dolt 14 times.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -673,15 +620,146 @@ func TestBeadsDoltLiveServerParity(t *testing.T) {
 		if readyCtx.Err() != nil {
 			t.Fatalf("dolt sql-server failed to listen on :%d: %s", port, srvStderr.String())
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Switch metadata.json to server mode and replace PATH with a failing `bd`
-	// to prove every read goes directly over the pure-Go MySQL wire client.
 	meta := fmt.Sprintf(`{"backend":"dolt","dolt_mode":"server","dolt_database":"demo","dolt_server_host":"127.0.0.1","dolt_server_port":%d,"dolt_server_user":"root"}`, port)
 	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(meta), 0o600); err != nil {
 		t.Fatal(err)
 	}
+
+	runCmd(root, bdBin, "config", "set", "status.custom", "needs_me")
+
+	parent, err := (Beads{dir: beadsDir}).Create(BeadCreateOpts{Title: "Parent epic", Type: "epic", Priority: 1})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+	child, err := (Beads{dir: beadsDir}).Create(BeadCreateOpts{
+		Title:       "Ready child",
+		Type:        "task",
+		Priority:    2,
+		Description: "Detailed description",
+		Parent:      parent.ID,
+		Labels:      []string{"next", "alpha"},
+	})
+	if err != nil {
+		t.Fatalf("create child: %v", err)
+	}
+	blocked, err := (Beads{dir: beadsDir}).Create(BeadCreateOpts{
+		Title:     "Blocked task",
+		Type:      "task",
+		Priority:  1,
+		BlockedBy: []string{child.ID},
+	})
+	if err != nil {
+		t.Fatalf("create blocked: %v", err)
+	}
+	if err := (Beads{dir: beadsDir}).Note(child.ID, "progress note"); err != nil {
+		t.Fatalf("note child: %v", err)
+	}
+	if err := (Beads{dir: beadsDir}).SetStatus(blocked.ID, StatusInProgress); err != nil {
+		t.Fatalf("set status: %v", err)
+	}
+	runCmd(root, bdBin, "remember", "verified value", "--key", "live-key")
+
+	// Capture real bd CLI ground truth concurrently against the running Dolt server.
+	runBDJSON := func(args ...string) ([]byte, error) {
+		cmd := exec.Command(bdBin, args...)
+		cmd.Dir = root
+		cmd.Env = beadsEnv(os.Environ(), beadsDir, "")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("bd %v failed: %v\n%s", args, err, strings.TrimSpace(stderr.String()))
+		}
+		return stdout.Bytes(), nil
+	}
+	cliList := func(args ...string) ([]Bead, error) {
+		out, err := runBDJSON(append([]string{"list", "--json", "--limit", "0"}, args...)...)
+		if err != nil {
+			return nil, err
+		}
+		var list []Bead
+		if len(bytes.TrimSpace(out)) > 0 {
+			if err := json.Unmarshal(out, &list); err != nil {
+				return nil, fmt.Errorf("CLI list %v unmarshal: %v\n%s", args, err, string(out))
+			}
+		}
+		return list, nil
+	}
+	var (
+		cliNonClosed, cliActive, cliNext, cliReady []Bead
+		cliShow                                    Bead
+		cliRecall                                  string
+		cliErrs                                    [6]error
+		cliWG                                      sync.WaitGroup
+	)
+	cliWG.Add(6)
+	go func() {
+		defer cliWG.Done()
+		cliNonClosed, cliErrs[0] = cliList("--status", strings.Join(boardStatuses, ","))
+	}()
+	go func() {
+		defer cliWG.Done()
+		cliActive, cliErrs[1] = cliList("--status", strings.Join([]string{StatusInProgress, StatusNeedsMe, StatusBlocked}, ","))
+	}()
+	go func() {
+		defer cliWG.Done()
+		cliNext, cliErrs[2] = cliList("--status", StatusOpen, "--label", LabelNext)
+	}()
+	go func() {
+		defer cliWG.Done()
+		out, err := runBDJSON("ready", "--json", "--limit", "30")
+		if err != nil {
+			cliErrs[3] = err
+			return
+		}
+		if len(bytes.TrimSpace(out)) > 0 {
+			if err := json.Unmarshal(out, &cliReady); err != nil {
+				cliErrs[3] = fmt.Errorf("CLI ready unmarshal: %v\n%s", err, string(out))
+			}
+		}
+	}()
+	go func() {
+		defer cliWG.Done()
+		out, err := runBDJSON("show", child.ID, "--json")
+		if err != nil {
+			cliErrs[4] = err
+			return
+		}
+		var list []Bead
+		if err := json.Unmarshal(out, &list); err != nil || len(list) == 0 {
+			cliErrs[4] = fmt.Errorf("CLI show unmarshal: %v\n%s", err, string(out))
+			return
+		}
+		cliShow = list[0]
+	}()
+	go func() {
+		defer cliWG.Done()
+		out, err := runBDJSON("recall", "live-key", "--json")
+		if err != nil {
+			cliErrs[5] = err
+			return
+		}
+		var recallPayload struct {
+			Found bool   `json:"found"`
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(out, &recallPayload); err != nil || !recallPayload.Found {
+			cliErrs[5] = fmt.Errorf("CLI recall unmarshal: %v\n%s", err, string(out))
+			return
+		}
+		cliRecall = recallPayload.Value
+	}()
+	cliWG.Wait()
+	for _, cerr := range cliErrs {
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+	}
+
+	// Replace PATH with a failing `bd` to prove every read goes directly over
+	// the pure-Go MySQL wire client.
 	failBin := filepath.Join(root, "fail-bin")
 	if err := os.MkdirAll(failBin, 0o700); err != nil {
 		t.Fatal(err)

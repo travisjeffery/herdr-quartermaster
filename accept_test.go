@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +85,7 @@ func TestParseVerdict(t *testing.T) {
 }
 
 func TestParseVerdictFormattingAndSafety(t *testing.T) {
+	t.Parallel()
 	payload := `{"verdict":"pass","derived":false,"criteria":[{"criterion":"run green","pass":true,"evidence":"checked ` + "`main`" + `"}]}`
 	accepted := map[string]string{
 		"plain":                  "summary\nVERDICT " + payload + "\n",
@@ -146,6 +148,7 @@ func TestParseVerdictFormattingAndSafety(t *testing.T) {
 }
 
 func TestVerifierDiagnosticSanitization(t *testing.T) {
+	t.Parallel()
 	raw := "\x1b[31mERROR\x1b[0m\n" +
 		"Authorization: Bearer top-secret-bearer-token-12345\n" +
 		"token=ghp_1234567890abcdef123456\n" +
@@ -318,20 +321,40 @@ exit "$FIXTURE_EXIT"
 }
 
 func TestRunVerifierCustomCommandTimeoutKillsHelpers(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	stub := filepath.Join(dir, "hang.sh")
-	script := "#!/bin/sh\n(sleep 1; printf escaped > \"$FIXTURE/escaped\") &\nwait\n"
+	quotedDir := shellQuote(dir)
+	script := "#!/bin/sh\n(sleep 0.20; printf escaped > " + quotedDir + "/escaped) &\nprintf '%s\\n' \"$!\" > " + quotedDir + "/helper.pid\nwait\n"
 	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("FIXTURE", dir)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	_, err := runVerifierContext(ctx, VerifierConfig{Command: []string{stub}}, dir, "prompt")
 	if err == nil || errors.Is(err, errVerifierOutput) {
 		t.Fatalf("timeout should return a launch/timeout error, got %v", err)
 	}
-	time.Sleep(1200 * time.Millisecond)
+	pidRaw, err := os.ReadFile(filepath.Join(dir, "helper.pid"))
+	if err != nil {
+		t.Fatalf("helper pid not recorded: %v", err)
+	}
+	helperPID, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || helperPID <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(pidRaw), err)
+	}
+	dead := false
+	for range 40 {
+		if !processAlive(helperPID) {
+			dead = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !dead {
+		t.Fatalf("helper pid %d survived custom verifier timeout", helperPID)
+	}
+	time.Sleep(180 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(dir, "escaped")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("helper survived custom verifier timeout")
 	}
@@ -576,6 +599,7 @@ func TestBriefsDescribeAcceptanceAndVerifier(t *testing.T) {
 }
 
 func TestVerifierConfigValidation(t *testing.T) {
+	t.Parallel()
 	// Default stays strictly unchanged.
 	def, err := (VerifierConfig{}).command()
 	if err != nil || !slices.Equal(def, defaultVerifierCommand) {
@@ -636,6 +660,7 @@ func TestVerifierConfigValidation(t *testing.T) {
 }
 
 func TestVerifierAllowCommandValidation(t *testing.T) {
+	t.Parallel()
 	allowed := []string{
 		"aws --profile viewer ec2 describe-instances",
 		"aws --profile viewer organizations describe-create-account-status",
@@ -740,6 +765,7 @@ func TestVerifierAllowCommandValidation(t *testing.T) {
 }
 
 func TestVerifierMCPAndDomainValidation(t *testing.T) {
+	t.Parallel()
 	goodMCP := []string{
 		"deployer/getServiceDeployments",
 		"deployer/getProvisionStatus",

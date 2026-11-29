@@ -94,13 +94,29 @@ func TestRPCSteeringSeparateFromFollowUps(t *testing.T) {
 }
 
 func TestRPCSteeringRefusals(t *testing.T) {
+	overrides := map[string]string{
+		"not-streaming": `{"isStreaming":false}`,
+		"compacting":    `{"isStreaming":true,"isCompacting":true}`,
+		"wrong-session": `{"isStreaming":true,"sessionId":"other"}`,
+	}
+	t.Setenv("QM_RPC_STATE", `{"isStreaming":true}`)
+	var obsMu sync.Mutex
+	var obs func([]byte, rpcRecord) error
+	sharedProc := fixtureProcess(t, func(raw []byte, r rpcRecord) error {
+		obsMu.Lock()
+		fn := obs
+		obsMu.Unlock()
+		if fn != nil {
+			return fn(raw, r)
+		}
+		return nil
+	})
 	for _, mode := range []string{"parked", "stopping", "blocked", "error", "legacy", "not-streaming", "compacting", "wrong-session", "headless"} {
 		t.Run(mode, func(t *testing.T) {
 			isolateRPCOperations(t)
 			s := rpcTestSupervisorState(t)
 			s.status.Steering, s.status.Phase = true, "working"
 			s.status.SessionID, s.status.SessionFile = "actual-pi-id", "actual-session.jsonl"
-			t.Setenv("QM_RPC_STATE", `{"isStreaming":true}`)
 			switch mode {
 			case "parked":
 				_ = os.WriteFile(rpcParkPath("b-1"), []byte("park"), 0600)
@@ -112,16 +128,23 @@ func TestRPCSteeringRefusals(t *testing.T) {
 				s.status.Error = "unanswered dialog"
 			case "legacy":
 				s.status.Steering = false
-			case "not-streaming":
-				t.Setenv("QM_RPC_STATE", `{"isStreaming":false}`)
-			case "compacting":
-				t.Setenv("QM_RPC_STATE", `{"isStreaming":true,"isCompacting":true}`)
-			case "wrong-session":
-				t.Setenv("QM_RPC_STATE", `{"isStreaming":true,"sessionId":"other"}`)
 			case "headless":
 				// A caller cannot claim an epoch for a non-enrolled worker.
 			}
-			s.proc = fixtureProcess(t, s.event)
+			if override, ok := overrides[mode]; ok {
+				t.Setenv("QM_RPC_STATE", override)
+				s.proc = fixtureProcess(t, s.event)
+			} else {
+				obsMu.Lock()
+				obs = s.event
+				obsMu.Unlock()
+				defer func() {
+					obsMu.Lock()
+					obs = nil
+					obsMu.Unlock()
+				}()
+				s.proc = sharedProc
+			}
 			req := rpcRequest{Op: "steer", ID: "direction", Text: "change"}
 			if mode == "headless" {
 				req.Owner = "stale-epoch"
@@ -169,7 +192,7 @@ func TestRPCSteeringLateResponseAndCancellation(t *testing.T) {
 	}
 	// An intent left by a crash remains uncertain; it never reaches pi again.
 	intent := rpcReceipt{ID: "unknown", Operation: "steer", Hash: rpcMessageHash("steer", "original"), State: "intent"}
-	if err := rpcSave(filepath.Join(rpcDir("b-1"), "requests", "unknown.json"), intent); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "requests", "unknown.json"), intent); err != nil {
 		t.Fatal(err)
 	}
 	if r := s.handle(rpcRequest{Op: "steer", ID: "unknown", Text: "original"}); !r.OK || r.Receipt.State != "intent" {
@@ -181,7 +204,7 @@ func TestRPCSteeringLateReceiptWithoutClient(t *testing.T) {
 	isolateRPCOperations(t)
 	s := rpcTestSupervisorState(t)
 	r := rpcReceipt{ID: "late", Operation: "steer", Hash: rpcMessageHash("steer", "direction"), State: "intent"}
-	if err := rpcSave(filepath.Join(rpcDir("b-1"), "requests", "late.json"), r); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "requests", "late.json"), r); err != nil {
 		t.Fatal(err)
 	}
 	// Event processing reconciles even after the waiting call has disappeared.

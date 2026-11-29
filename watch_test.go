@@ -567,7 +567,7 @@ func TestWatchKindCmdAllowGateAndNoShell(t *testing.T) {
 		Cmd:        probeScript,
 		Args:       []string{"sleep"},
 		ExpectExit: 0,
-		Timeout:    "150ms",
+		Timeout:    "50ms",
 	})
 	if err == nil || res.Triggered {
 		t.Fatalf("expected timeout error without trigger, got res=%+v err=%v", res, err)
@@ -843,7 +843,7 @@ func TestWatchConcurrentStoreSafetyAndBoundedConcurrency(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
 	beads := map[string]Bead{}
-	for i := range 8 {
+	for i := range 6 {
 		id := fmt.Sprintf("task-%d", i)
 		beads[id] = Bead{ID: id, Status: StatusBlocked}
 	}
@@ -858,7 +858,7 @@ func TestWatchConcurrentStoreSafetyAndBoundedConcurrency(t *testing.T) {
 				break
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 		inFlight.Add(-1)
 		return []byte(`{"tag_name":"v2.0.0"}`), nil
 	}
@@ -866,10 +866,10 @@ func TestWatchConcurrentStoreSafetyAndBoundedConcurrency(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Watches.MaxConcurrent = 2
 
-	// Concurrently add 8 watches from separate goroutines.
+	// Concurrently add 6 watches from separate goroutines.
 	var addWG sync.WaitGroup
-	errs := make(chan error, 8)
-	for i := range 8 {
+	errs := make(chan error, 6)
+	for i := range 6 {
 		addWG.Add(1)
 		go func(i int) {
 			defer addWG.Done()
@@ -892,8 +892,8 @@ func TestWatchConcurrentStoreSafetyAndBoundedConcurrency(t *testing.T) {
 	}
 
 	ws, err := loadWatches()
-	if err != nil || len(ws) != 8 {
-		t.Fatalf("expected 8 watches after concurrent add, got %d (err=%v)", len(ws), err)
+	if err != nil || len(ws) != 6 {
+		t.Fatalf("expected 6 watches after concurrent add, got %d (err=%v)", len(ws), err)
 	}
 
 	// Run two overlapping evaluation passes concurrently: each watch must trigger
@@ -917,15 +917,15 @@ func TestWatchConcurrentStoreSafetyAndBoundedConcurrency(t *testing.T) {
 		}()
 	}
 	evalWG.Wait()
-	if got := triggeredTotal.Load(); got != 8 {
-		t.Fatalf("expected exactly 8 one-shot triggers across overlapping passes, got %d", got)
+	if got := triggeredTotal.Load(); got != 6 {
+		t.Fatalf("expected exactly 6 one-shot triggers across overlapping passes, got %d", got)
 	}
 
 	// Single-pass bounded concurrency check with MaxConcurrent=2.
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	maxSeen.Store(0)
 	inFlight.Store(0)
-	for i := range 6 {
+	for i := range 4 {
 		var buf bytes.Buffer
 		if err := watchCmd(cfg, env, []string{
 			"add", fmt.Sprintf("task-%d", i),

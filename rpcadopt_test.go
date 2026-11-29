@@ -15,21 +15,16 @@ import (
 func adoptionRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	git := func(args ...string) {
-		t.Helper()
-		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("git: %v: %s", err, out)
-		}
+	if err := cloneAdoptionRepo(dir); err != nil {
+		t.Fatalf("cloneAdoptionRepo: %v", err)
 	}
-	git("init", "-b", "tj/b-1-work")
-	if err := os.WriteFile(filepath.Join(dir, "tracked"), []byte("base\n"), 0600); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "tracked")); err != nil {
 		t.Fatal(err)
 	}
-	git("add", "tracked")
-	git("-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
 	return dir
 }
 func TestRPCAdoptionCheckoutFingerprint(t *testing.T) {
+	t.Parallel()
 	dir := adoptionRepo(t)
 	branch, original, err := adoptionDigest(dir)
 	if err != nil || branch != "tj/b-1-work" {
@@ -61,6 +56,7 @@ func TestRPCAdoptionCheckoutFingerprint(t *testing.T) {
 	}
 }
 func TestRPCAdoptionTrackedBytesIgnoreGitFlags(t *testing.T) {
+	t.Parallel()
 	dir := adoptionRepo(t)
 	if out, err := exec.Command("git", "-C", dir, "update-index", "--assume-unchanged", "tracked").CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
@@ -86,6 +82,7 @@ func TestRPCAdoptionTrackedBytesIgnoreGitFlags(t *testing.T) {
 }
 
 func TestRPCAdoptionSessionIdentityAndPrefix(t *testing.T) {
+	t.Parallel()
 	cwd := t.TempDir()
 	file := filepath.Join(t.TempDir(), "session.jsonl")
 	header, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": "b-1", "cwd": cwd})
@@ -162,7 +159,7 @@ func TestRPCAdoptionOwnershipAndParking(t *testing.T) {
 	if adoptionStopped(Herdr{bin: "/missing-herdr"}, w) == nil {
 		t.Fatal("Herdr failure accepted as exit evidence")
 	}
-	rpcSave(filepath.Join(rpcDir("b-1"), "worker.json"), w)
+	_ = writeTestJSON(filepath.Join(rpcDir("b-1"), "worker.json"), w)
 	if !rpcReservedPath(w.Cwd) {
 		t.Fatal("adopted external worktree not protected from sweep")
 	}
@@ -178,7 +175,7 @@ func TestRPCAdoptionOwnershipAndParking(t *testing.T) {
 	if err := rpcServe(Config{}, "b-1"); err == nil || !strings.Contains(err.Error(), "prepared") {
 		t.Fatalf("prepared reservation launched: %v", err)
 	}
-	rpcSave(rpcParkPath("b-1"), true)
+	_ = writeTestJSON(rpcParkPath("b-1"), true)
 	s := rpcSupervisor{worker: w, status: rpcStatus{Phase: "idle"}}
 	if r := s.handle(rpcRequest{Op: "status"}); r.Status.Phase != "parked" {
 		t.Fatalf("status: %+v", r)
@@ -248,7 +245,7 @@ func TestRPCAdoptionPrepareCheckpoint(t *testing.T) {
 	info := adoptionProcessInfo{ShellPID: os.Getpid(), Procs: []adoptionProcess{{PID: child.Process.Pid, Argv: argv, Cwd: cwd}}}
 	h := adoptionHerdr(t, []Agent{source}, info, []Worktree{{Linked: true, Path: cwd, Branch: "tj/b-1-work"}})
 	b := Bead{ID: "b-1", Status: StatusNeedsMe, Assignee: "pi", Notes: "RUN: forbidden-command; awaiting TJ"}
-	if err := rpcPrepare(cfg, h, b, source.PaneID); err != nil {
+	if err := retryTransientProcENOENT(func() error { return rpcPrepare(cfg, h, b, source.PaneID) }); err != nil {
 		t.Fatal(err)
 	}
 	var w rpcWorker
@@ -302,8 +299,8 @@ func TestRPCAdoptionSavedSessionStartsParkedAndResumes(t *testing.T) {
 	var w rpcWorker
 	rpcLoad(filepath.Join(rpcDir("b-1"), "worker.json"), &w)
 	w.Adoption = &rpcAdoption{Ready: true, Completed: true, PIDs: []int{os.Getpid()}, SessionID: sid, SessionFile: file, SessionSize: size, SessionHash: hash}
-	rpcSave(filepath.Join(rpcDir("b-1"), "worker.json"), w)
-	rpcSave(rpcParkPath("b-1"), true)
+	_ = writeTestJSON(filepath.Join(rpcDir("b-1"), "worker.json"), w)
+	_ = writeTestJSON(rpcParkPath("b-1"), true)
 	for round := 0; round < 2; round++ {
 		cmd := launch()
 		r, err := rpcClient("b-1", rpcRequest{Op: "status"})
@@ -436,13 +433,13 @@ func TestRPCAdoptionIntentIsNotCompletedHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := rpcWorker{Bead: b.ID, Cwd: cwd, Branch: branch, Adoption: &rpcAdoption{Ready: true, Bead: b, Digest: digest, ShellPID: os.Getpid(), Shell: shell, Source: Agent{PaneID: "w1:p1"}}}
-	rpcSave(filepath.Join(rpcDir(b.ID), "worker.json"), w)
+	_ = writeTestJSON(filepath.Join(rpcDir(b.ID), "worker.json"), w)
 	os.WriteFile(filepath.Join(cwd, "new"), []byte("changed since startup intent"), 0600)
 	if err := rpcServe(Config{}, b.ID); err == nil || !strings.Contains(err.Error(), "checkout changed") {
 		t.Fatalf("Ready bypassed validation: %v", err)
 	}
 	w.Adoption.Bead.Status = StatusNeedsMe
-	rpcSave(filepath.Join(rpcDir(b.ID), "worker.json"), w)
+	_ = writeTestJSON(filepath.Join(rpcDir(b.ID), "worker.json"), w)
 	if err := rpcServe(Config{}, b.ID); err == nil || !strings.Contains(err.Error(), "status/owner changed") {
 		t.Fatalf("Ready implicitly cleared blocker: %v", err)
 	}
