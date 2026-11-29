@@ -32,11 +32,15 @@ func startHarness(t *testing.T, name string) *harness {
 	// The guard hook: deny a command naming "deny", ask about the rest.
 	hook := filepath.Join(t.TempDir(), "hook.sh")
 	if err := os.WriteFile(hook, []byte(`#!/bin/sh
-if grep -q deny; then
-  echo '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"never this"}}'
-else
-  echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"force push rewrites history"}}'
-fi
+IFS= read -r line || true
+case "$line" in
+  *deny*)
+    printf '%s\n' '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"never this"}}'
+    ;;
+  *)
+    printf '%s\n' '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"force push rewrites history"}}'
+    ;;
+esac
 `), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -139,8 +143,8 @@ func TestPiControlPrompt(t *testing.T) {
 	h := startHarness(t, "b-1")
 	c, _ := piControlFor("b-1")
 	h.send("idle false")
-	// Let the harness take the line before the prompt arrives.
-	time.Sleep(50 * time.Millisecond)
+	// Wait for the harness to process the line before the prompt arrives.
+	h.next(func(m map[string]any) bool { v, ok := m["idle"].(bool); return ok && !v })
 	queued, err := c.Prompt("PR #3 has failing checks")
 	if err != nil || !queued {
 		t.Fatalf("busy prompt: queued %v, err %v", queued, err)
@@ -153,7 +157,7 @@ func TestPiControlPrompt(t *testing.T) {
 		t.Errorf("source not recorded: %v", seen)
 	}
 	h.send("idle true")
-	time.Sleep(50 * time.Millisecond)
+	h.next(func(m map[string]any) bool { v, ok := m["idle"].(bool); return ok && v })
 	if queued, err := c.Prompt("carry on"); err != nil || queued {
 		t.Fatalf("idle prompt: queued %v, err %v", queued, err)
 	}
@@ -194,7 +198,7 @@ func TestPiControlAsk(t *testing.T) {
 	h.send("tool git push --force origin x")
 	var ask *piAsk
 	for deadline := time.Now().Add(5 * time.Second); ask == nil && time.Now().Before(deadline); {
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 		ask, _ = c.Ask()
 	}
 	if ask == nil || ask.Command != "git push --force origin x" || ask.Reason != "force push rewrites history" || len(ask.Options) != 2 {
@@ -223,7 +227,7 @@ func TestPiControlAsk(t *testing.T) {
 	// No.
 	h.send("tool git push --force again")
 	for ask = nil; ask == nil; ask, _ = c.Ask() {
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	if err := c.Answer(ask.ID, 2, "coordinator"); err != nil {
 		t.Fatal(err)
@@ -243,7 +247,7 @@ func TestPiControlAsk(t *testing.T) {
 	}
 
 	// Nobody answers.
-	writeAskConfig(t, []string{`^git push --force`}, 0.2)
+	writeAskConfig(t, []string{`^git push --force`}, 0.06)
 	h.send("tool git push --force late")
 	m, _ = h.next(func(m map[string]any) bool { return m["tool"] != nil })
 	if m["block"] != true || !strings.Contains(m["reason"].(string), "no answer in time") || !strings.Contains(m["reason"].(string), "RUN: note") {

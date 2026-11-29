@@ -23,9 +23,23 @@ type forkFixture struct {
 func newForkFixture(t *testing.T) forkFixture {
 	t.Helper()
 	isolateRPCOperations(t)
-	_ = fixtureSupervisor(t) // fixture pi/bd only, never the real services
+	dir := rpcTestDir(t)
+	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
+	binDir := filepath.Join(dir, "bin")
+	if err := os.Mkdir(binDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, _ := filepath.Abs(os.Args[0])
+	script := "#!/bin/sh\nexport QM_RPC_CHILD=1\nexec " + shellQuote(exe) + " -test.run=^TestRPCChildProcess$ -- \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/bd.log\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	f := forkFixture{source: Bead{ID: "source", Status: StatusInProgress}, dest: Bead{ID: "child", Title: "Independent task", Description: "Inspect the new task only", Status: StatusOpen}}
-	repo := adoptionRepo(t)
+	repo := t.TempDir()
 	f.cfg = Config{Repo: repo, BranchPrefix: "test/"}
 	lease, err := rpcLease(f.source.ID)
 	if err != nil {
@@ -33,11 +47,11 @@ func newForkFixture(t *testing.T) forkFixture {
 	}
 	lease.Close()
 	cwd := filepath.Join(rpcDir(f.source.ID), "worktree")
-	if out, err := exec.Command("git", "-C", repo, "worktree", "add", "-b", "test/source", cwd).CombinedOutput(); err != nil {
-		t.Fatalf("git: %v %s", err, out)
+	if err := cloneForkRepoAndWorktree(repo, cwd); err != nil {
+		t.Fatalf("cloneForkRepoAndWorktree: %v", err)
 	}
-	for _, dir := range []string{"sessions", "requests"} {
-		if err := rpcPrivateDir(filepath.Join(rpcDir(f.source.ID), dir)); err != nil {
+	for _, subdir := range []string{"sessions", "requests"} {
+		if err := rpcPrivateDir(filepath.Join(rpcDir(f.source.ID), subdir)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -53,10 +67,10 @@ func newForkFixture(t *testing.T) forkFixture {
 }
 func (f forkFixture) save(t *testing.T) {
 	t.Helper()
-	if err := rpcSave(filepath.Join(rpcDir(f.source.ID), "worker.json"), f.worker); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir(f.source.ID), "worker.json"), f.worker); err != nil {
 		t.Fatal(err)
 	}
-	if err := rpcSave(filepath.Join(rpcDir(f.source.ID), "status.json"), f.status); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir(f.source.ID), "status.json"), f.status); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -198,7 +212,7 @@ func TestRPCForkRefusals(t *testing.T) {
 			case "live-pid":
 				f.status.PID = os.Getpid()
 			case "uncertain":
-				_ = rpcSave(filepath.Join(rpcDir(f.source.ID), "requests", "maybe.json"), rpcReceipt{ID: "maybe", State: "intent"})
+				_ = writeTestJSON(filepath.Join(rpcDir(f.source.ID), "requests", "maybe.json"), rpcReceipt{ID: "maybe", State: "intent"})
 			case "parked":
 				_ = os.WriteFile(rpcParkPath(f.source.ID), []byte("parked"), 0600)
 			case "adoption":
@@ -304,8 +318,8 @@ func TestRPCForkResumeValidatesSeed(t *testing.T) {
 			case "missing":
 				_ = os.Rename(r.SessionFile, r.SessionFile+".saved")
 			}
-			_ = rpcSave(filepath.Join(rpcDir(f.dest.ID), "worker.json"), w)
-			_ = rpcSave(filepath.Join(rpcDir(f.dest.ID), "status.json"), st)
+			_ = writeTestJSON(filepath.Join(rpcDir(f.dest.ID), "worker.json"), w)
+			_ = writeTestJSON(filepath.Join(rpcDir(f.dest.ID), "status.json"), st)
 			if err := rpcServe(Config{}, f.dest.ID); err == nil {
 				t.Fatal("launched invalid fork")
 			}

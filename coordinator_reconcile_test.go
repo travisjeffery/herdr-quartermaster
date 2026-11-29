@@ -168,7 +168,7 @@ func TestPiCoordinatorRejectsUnverifiedAcknowledgement(t *testing.T) {
 			case "event-mismatch":
 				name := fmt.Sprintf("%d-task-one-needs_you.json", at.UnixNano())
 				e.At = at.Add(-time.Second)
-				rpcSave(filepath.Join(inboxDir(), name), e)
+				_ = writeTestJSON(filepath.Join(inboxDir(), name), e)
 			case "missing-receipt", "bare-journal":
 				os.WriteFile(coord.Session.Value, []byte("{}\n"), 0600)
 			case "receipt-session":

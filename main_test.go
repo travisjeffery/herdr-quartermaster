@@ -23,8 +23,10 @@ func TestMain(m *testing.M) {
 	if os.Getenv("QM_RPC_CHILD") == "1" {
 		TestRPCChildProcess(nil)
 	}
+	cleanupTmp := initFastTestTmpDir()
 	home, err := os.MkdirTemp("", "quartermaster-test-home")
 	if err != nil {
+		cleanupTmp()
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -44,6 +46,7 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	os.RemoveAll(home)
+	cleanupTmp()
 	os.Exit(code)
 }
 

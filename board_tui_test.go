@@ -663,6 +663,7 @@ func TestInstantDigitSelectionSwitchEnterAndSplitClick(t *testing.T) {
 }
 
 func TestWakePipeNonBlockingDrainAndPoll(t *testing.T) {
+	t.Parallel()
 	wp, err := newWakePipe()
 	if err != nil {
 		t.Fatalf("newWakePipe: %v", err)
@@ -709,11 +710,30 @@ func TestWakePipeNonBlockingDrainAndPoll(t *testing.T) {
 			t.Fatalf("round %d wp.drain() blocked on empty wake pipe", round)
 		}
 
-		ready, woke, err = waitInputOrWake(stdinFD, wp.fd(), 10)
-		if err != nil {
-			t.Fatalf("round %d post-drain waitInputOrWake: %v", round, err)
+		// Verify the pipe is empty and waitInputOrWake times out cleanly.
+		// waitInputOrWake intentionally maps unix.EINTR (including Go's async SIGURG
+		// preemption signal) to woke=true; if woke=true occurs while a non-blocking
+		// read confirms EAGAIN (pipe truly empty), retry the poll.
+		timedOutCleanly := false
+		for attempt := 0; attempt < 10; attempt++ {
+			ready, woke, err = waitInputOrWake(stdinFD, wp.fd(), 10)
+			if err != nil {
+				t.Fatalf("round %d post-drain waitInputOrWake: %v", round, err)
+			}
+			if ready {
+				t.Fatalf("round %d post-drain waitInputOrWake = (ready=%v, woke=%v), want (false, false)", round, ready, woke)
+			}
+			if !woke {
+				timedOutCleanly = true
+				break
+			}
+			var probe [1]byte
+			n, rerr := unix.Read(wp.fd(), probe[:])
+			if n > 0 || (rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK) {
+				t.Fatalf("round %d post-drain wake pipe still readable after drain: n=%d err=%v", round, n, rerr)
+			}
 		}
-		if ready || woke {
+		if !timedOutCleanly {
 			t.Fatalf("round %d post-drain waitInputOrWake = (ready=%v, woke=%v), want (false, false)", round, ready, woke)
 		}
 	}

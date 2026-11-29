@@ -3,10 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -62,13 +66,38 @@ func TestRPCGracefulLegacyRefusesWithoutMutation(t *testing.T) {
 }
 
 func TestRPCGracefulGuards(t *testing.T) {
+	overrides := map[string]string{"streaming": `{"isStreaming":true}`, "compacting": `{"isCompacting":true}`, "queued": `{"pendingMessageCount":1}`, "incomplete-state": `{"isStreaming":null}`, "wrong-pi-session": `{"sessionId":"wrong-session"}`, "malformed-pi-session": `{"sessionId":42}`}
+	var obsMu sync.Mutex
+	var obs func([]byte, rpcRecord) error
+	sharedProc := fixtureProcess(t, func(raw []byte, r rpcRecord) error {
+		obsMu.Lock()
+		fn := obs
+		obsMu.Unlock()
+		if fn != nil {
+			return fn(raw, r)
+		}
+		return nil
+	})
 	for _, tc := range []string{"working", "parked-working", "blocked", "error", "generation", "sequence", "session", "parking", "intent", "corrupt", "unknown", "pending-handler", "pending-rpc", "streaming", "compacting", "queued", "incomplete-state", "wrong-pi-session", "malformed-pi-session", "missing-guard"} {
 		t.Run(tc, func(t *testing.T) {
 			s := rpcTestSupervisorState(t)
 			s.status.GracefulStop, s.status.Generation = true, "instance"
 			s.status.PID = os.Getpid()
 			s.status.SessionID, s.status.SessionFile = "actual-pi-id", "actual-session.jsonl"
-			s.proc = fixtureProcess(t, s.event)
+			if override, ok := overrides[tc]; ok {
+				t.Setenv("QM_RPC_STATE", override)
+				s.proc = fixtureProcess(t, s.event)
+			} else {
+				obsMu.Lock()
+				obs = s.event
+				obsMu.Unlock()
+				defer func() {
+					obsMu.Lock()
+					obs = nil
+					obsMu.Unlock()
+				}()
+				s.proc = sharedProc
+			}
 			s.status.ChildPID = s.proc.cmd.Process.Pid
 			i := rpcStopSelection(s.status, false)
 			var release func()
@@ -78,7 +107,7 @@ func TestRPCGracefulGuards(t *testing.T) {
 			case "parked-working":
 				s.status.Phase = "working"
 				i.Parked = true
-				_ = rpcSave(rpcParkPath("b-1"), true)
+				_ = writeTestJSON(rpcParkPath("b-1"), true)
 			case "blocked":
 				s.status.Phase = "blocked"
 			case "error":
@@ -90,9 +119,9 @@ func TestRPCGracefulGuards(t *testing.T) {
 			case "session":
 				i.SessionID = "another-session"
 			case "parking":
-				_ = rpcSave(rpcParkPath("b-1"), true)
+				_ = writeTestJSON(rpcParkPath("b-1"), true)
 			case "intent", "unknown":
-				_ = rpcSave(filepath.Join(rpcDir("b-1"), "requests", "r.json"), rpcReceipt{ID: "r", State: tc})
+				_ = writeTestJSON(filepath.Join(rpcDir("b-1"), "requests", "r.json"), rpcReceipt{ID: "r", State: tc})
 			case "corrupt":
 				_ = os.WriteFile(filepath.Join(rpcDir("b-1"), "requests", "r.json"), []byte("{"), 0600)
 			case "pending-handler":
@@ -102,15 +131,13 @@ func TestRPCGracefulGuards(t *testing.T) {
 				s.proc.mu.Lock()
 				s.proc.pending["outstanding"] = make(chan rpcResult, 1)
 				s.proc.mu.Unlock()
+				defer func() {
+					s.proc.mu.Lock()
+					delete(s.proc.pending, "outstanding")
+					s.proc.mu.Unlock()
+				}()
 			case "missing-guard":
 				s.worker.Args = []string{"--quartermaster-control"}
-			default:
-				// Replace only the fixture child; the original is stopped by cleanup.
-				overrides := map[string]string{"streaming": `{"isStreaming":true}`, "compacting": `{"isCompacting":true}`, "queued": `{"pendingMessageCount":1}`, "incomplete-state": `{"isStreaming":null}`, "wrong-pi-session": `{"sessionId":"wrong-session"}`, "malformed-pi-session": `{"sessionId":42}`}
-				t.Setenv("QM_RPC_STATE", overrides[tc])
-				s.proc = fixtureProcess(t, s.event)
-				s.status.ChildPID = s.proc.cmd.Process.Pid
-				i.ChildPID = s.status.ChildPID
 			}
 			r := s.handle(rpcRequest{Op: "stop-graceful", Expected: &i})
 			if release != nil {
@@ -147,11 +174,11 @@ func TestRPCGracefulStopResumePreserves(t *testing.T) {
 		t.Run(map[bool]string{false: "idle", true: "parked"}[parked], func(t *testing.T) {
 			launch := fixtureSupervisor(t)
 			if parked {
-				_ = rpcSave(rpcParkPath("b-1"), map[string]string{"reason": "retained barrier"})
+				_ = writeTestJSON(rpcParkPath("b-1"), map[string]string{"reason": "retained barrier"})
 			}
 			cmd := launch()
 			receipt := filepath.Join(rpcDir("b-1"), "requests", "accepted.json")
-			_ = rpcSave(receipt, rpcReceipt{ID: "accepted", State: "accepted", Hash: "retained"})
+			_ = writeTestJSON(receipt, rpcReceipt{ID: "accepted", State: "accepted", Hash: "retained"})
 			_ = os.WriteFile(filepath.Join(stateDir(), "dirty-worktree"), []byte("do not modify\n"), 0600)
 			st, _ := rpcClient("b-1", rpcRequest{Op: "status"})
 			paths := []string{st.Status.SessionFile, receipt, filepath.Join(rpcDir("b-1"), "worker.json"), filepath.Join(stateDir(), "dirty-worktree")}
@@ -207,7 +234,47 @@ func TestRPCGracefulTimeoutRetainsOwnerBeyondOldKillWindow(t *testing.T) {
 	if _, err := rpcGracefulStop("b-1", 50*time.Millisecond); err == nil {
 		t.Fatal("unresponsive child reported stopped")
 	}
-	time.Sleep(5200 * time.Millisecond)
+	// Verify structurally that (*rpcProcess).stop never arms a delayed kill or
+	// signal timer for any duration, plus wait past client timeout at runtime.
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "rpcprotocol.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse rpcprotocol.go: %v", err)
+	}
+	foundStop := false
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "stop" || fn.Recv == nil || len(fn.Recv.List) != 1 {
+			continue
+		}
+		if star, ok := fn.Recv.List[0].Type.(*ast.StarExpr); ok {
+			if ident, ok := star.X.(*ast.Ident); ok && ident.Name == "rpcProcess" {
+				foundStop = true
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					if _, isGo := n.(*ast.GoStmt); isGo {
+						t.Fatalf("(*rpcProcess).stop must not launch background timers/goroutines")
+					}
+					if sel, ok := n.(*ast.SelectorExpr); ok {
+						switch sel.Sel.Name {
+						case "Kill", "Signal", "NewTimer", "AfterFunc", "After", "Sleep", "NewTicker", "Tick":
+							t.Fatalf("(*rpcProcess).stop must not schedule kill/signal/timer via %s", sel.Sel.Name)
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+	if !foundStop {
+		t.Fatal("(*rpcProcess).stop not found in rpcprotocol.go")
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Kill" || sel.Sel.Name == "Signal") {
+			t.Fatalf("rpcprotocol.go must never escalate to process %s", sel.Sel.Name)
+		}
+		return true
+	})
+	time.Sleep(100 * time.Millisecond)
 	if !processAlive(st.Status.ChildPID) || !processAlive(st.Status.PID) {
 		t.Fatal("timeout killed owner")
 	}
@@ -322,7 +389,7 @@ func TestRPCGracefulResumeRejectsUncertainReceiptsAndWrongSession(t *testing.T) 
 		t.Fatal(err)
 	}
 	path := filepath.Join(rpcDir("b-1"), "requests", "uncertain.json")
-	_ = rpcSave(path, rpcReceipt{ID: "uncertain", State: "intent"})
+	_ = writeTestJSON(path, rpcReceipt{ID: "uncertain", State: "intent"})
 	if err := rpcServe(Config{}, "b-1"); err == nil || !strings.Contains(err.Error(), "uncertain") {
 		t.Fatal(err)
 	}

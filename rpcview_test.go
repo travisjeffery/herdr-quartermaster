@@ -23,10 +23,10 @@ func viewFixture(t *testing.T) string {
 		t.Fatal(err)
 	}
 	session := filepath.Join(dir, "session.jsonl")
-	if err := rpcSave(filepath.Join(dir, "worker.json"), rpcWorker{Bead: "demo-1", Cwd: dir}); err != nil {
+	if err := writeTestJSON(filepath.Join(dir, "worker.json"), rpcWorker{Bead: "demo-1", Cwd: dir}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rpcSave(filepath.Join(dir, "status.json"), rpcStatus{Bead: "demo-1", Phase: "stopped", SessionFile: session, SessionID: "demo-1"}); err != nil {
+	if err := writeTestJSON(filepath.Join(dir, "status.json"), rpcStatus{Bead: "demo-1", Phase: "stopped", SessionFile: session, SessionID: "demo-1"}); err != nil {
 		t.Fatal(err)
 	}
 	viewWrite(t, session, "")
@@ -216,7 +216,7 @@ func TestRPCViewStoppedAdoptedAndMissingMetadata(t *testing.T) {
 	var st rpcStatus
 	rpcLoad(filepath.Join(rpcDir("demo-1"), "status.json"), &st)
 	st.SessionFile = external
-	rpcSave(filepath.Join(rpcDir("demo-1"), "status.json"), st)
+	_ = writeTestJSON(filepath.Join(rpcDir("demo-1"), "status.json"), st)
 	before, _ := os.ReadFile(filepath.Join(rpcDir("demo-1"), "status.json"))
 	p, err := rpcViewRead("demo-1", "history", "")
 	if err != nil || len(p.Events) != 1 || p.Events[0].Text != "adopted history" {
@@ -231,12 +231,12 @@ func TestRPCViewStoppedAdoptedAndMissingMetadata(t *testing.T) {
 		t.Fatal("view changed status")
 	}
 	st.Phase = "working"
-	rpcSave(filepath.Join(rpcDir("demo-1"), "status.json"), st)
+	_ = writeTestJSON(filepath.Join(rpcDir("demo-1"), "status.json"), st)
 	v, _ = rpcViewStatus("demo-1")
 	if v.State != "disconnected" {
 		t.Fatal("cached liveness treated as progress", v)
 	}
-	rpcSave(filepath.Join(rpcDir("demo-1"), "worker.json"), rpcWorker{Bead: "demo-1", Adoption: &rpcAdoption{SessionFile: external}})
+	_ = writeTestJSON(filepath.Join(rpcDir("demo-1"), "worker.json"), rpcWorker{Bead: "demo-1", Adoption: &rpcAdoption{SessionFile: external}})
 	viewWrite(t, filepath.Join(rpcDir("demo-1"), "status.json"), "broken")
 	if _, err := rpcViewRead("demo-1", "history", ""); err == nil {
 		t.Fatal("repaired corrupt metadata")
@@ -291,6 +291,7 @@ func TestRPCViewOnlyStatusOperationAndTruthfulStates(t *testing.T) {
 	}
 }
 func TestRPCViewerBoundedReplayAndKeys(t *testing.T) {
+	t.Parallel()
 	var reads int
 	env := rpcViewEnv{
 		page: func(id, source, cursor string) (rpcViewPage, error) {
@@ -343,6 +344,7 @@ func TestRPCViewerBoundedReplayAndKeys(t *testing.T) {
 	}
 }
 func TestRPCViewerUIControlsAndNarrowRender(t *testing.T) {
+	t.Parallel()
 	v := newRPCViewer("demo-1", "title\x1b]52;bad\a", []string{"https://example.test/pull/1"}, rpcViewEnv{})
 	v.visibility = rpcVisibility{State: "parked", Observed: time.Now()}
 	v.history.events = []rpcViewEvent{{Label: "tool result", Text: rpcViewRedact("a\x1b[2J\npassword=fixture-private-value\nline")}}

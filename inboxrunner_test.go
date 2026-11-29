@@ -44,10 +44,14 @@ func setupInboxRunnerTestEnv(t *testing.T) (Config, string) {
 
 func writeTestInboxEvent(t *testing.T, e Event) string {
 	t.Helper()
-	if err := writeEvent(e); err != nil {
-		t.Fatalf("writeEvent: %v", err)
+	if e.Clears == nil {
+		e.Clears = defaultInboxCondition(e)
 	}
-	return fmt.Sprintf("%d-%s-%s.json", e.At.UnixNano(), agentName(e.Bead), e.Kind)
+	name := fmt.Sprintf("%d-%s-%s.json", e.At.UnixNano(), agentName(e.Bead), e.Kind)
+	if err := writeTestJSON(filepath.Join(inboxDir(), name), e); err != nil {
+		t.Fatalf("writeTestInboxEvent: %v", err)
+	}
+	return name
 }
 
 func TestInboxRunnerConfigDefaultsAndValidation(t *testing.T) {
@@ -506,7 +510,11 @@ wait
 		readInbox:     readInbox,
 		headlessOwned: func(string) bool { return false },
 		coordDir:      coordinatorHome,
-		execCmd:       execInboxRunnerCommand,
+		execCmd: func(ctx context.Context, cfg Config, dir string, argv []string, prompt string) inboxRunnerExecResult {
+			execCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+			defer cancel()
+			return execInboxRunnerCommand(execCtx, cfg, dir, argv, prompt)
+		},
 		notify: func(title, _ string) desktopResult {
 			notifiedTitle = title
 			return desktopResult{"submitted", "ok"}
@@ -549,12 +557,12 @@ wait
 			t.Fatalf("parse pid %q: %v", f, err)
 		}
 		dead := false
-		for range 30 {
+		for range 300 {
 			if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 				dead = true
 				break
 			}
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(5 * time.Millisecond)
 		}
 		if !dead {
 			_ = syscall.Kill(pid, syscall.SIGKILL)

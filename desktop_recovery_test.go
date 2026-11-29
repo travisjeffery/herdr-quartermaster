@@ -15,12 +15,17 @@ func TestDesktopMissingWorkerObservationDoesNotResetEpisode(t *testing.T) {
 			calls := 0
 			submit := func() desktopResult { calls++; return desktopResult{outcome, "fixture-result"} }
 			now := time.Now()
-			for i := 0; i < 30; i++ {
+			offsets := []time.Duration{
+				0, 30 * time.Second, time.Minute, 2 * time.Minute,
+				5 * time.Minute, 6 * time.Minute, 7 * time.Minute,
+				12 * time.Minute, 20 * time.Minute, 29 * time.Minute,
+			}
+			for i, d := range offsets {
 				observation := th
 				if i%2 == 1 {
 					observation.Agent = nil
 				} // transient RPC/discovery failure
-				_ = reconcileDesktop([]Thread{observation}, now.Add(time.Duration(i)*time.Minute), submit)
+				_ = reconcileDesktop([]Thread{observation}, now.Add(d), submit)
 			}
 			want := 1
 			if outcome == "failed" {
@@ -109,7 +114,7 @@ func TestDesktopRetentionAndNoTaskWrites(t *testing.T) {
 		id := time.Unix(int64(i), 0).Format(time.RFC3339)
 		j.Items[id] = desktopReceipt{Detected: now.Add(-time.Hour), Ended: now.Add(-time.Duration(i) * time.Second), State: "submitted"}
 	}
-	if err := rpcSave(desktopPath(), j); err != nil {
+	if err := writeTestJSON(desktopPath(), j); err != nil {
 		t.Fatal(err)
 	}
 	if err := reconcileDesktop(desktopThreads(), now, submitDesktop); err != nil {

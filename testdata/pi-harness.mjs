@@ -38,13 +38,13 @@ const wait = setInterval(() => {
     clearInterval(wait);
     out({ ready: true });
   }
-}, 10);
+}, 2);
 
 const rl = readline.createInterface({ input: process.stdin });
 for await (const line of rl) {
   const [op, ...rest] = line.split(" ");
   const arg = rest.join(" ");
-  if (op === "idle") idle = arg === "true";
+  if (op === "idle") { idle = arg === "true"; out({ idle }); }
   if (op === "reload") { for (const h of handlers.session_start || []) h({ reason: "reload" }, ctx); out({ reload: true, entries: entries.length }); }
   if (op === "tool") {
     // Not awaited: an ask waits on quartermaster while the test answers it.

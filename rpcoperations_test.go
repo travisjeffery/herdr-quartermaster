@@ -164,7 +164,7 @@ func TestRPCMessageLegacyReceiptCompatibility(t *testing.T) {
 	isolateRPCOperations(t)
 	s := rpcTestSupervisorState(t)
 	old := rpcReceipt{ID: "old", Hash: rpcMessageHash("prompt", "original"), State: "accepted"}
-	if err := rpcSave(filepath.Join(rpcDir("b-1"), "requests", "old.json"), old); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "requests", "old.json"), old); err != nil {
 		t.Fatal(err)
 	}
 	if r := s.handle(rpcRequest{Op: "prompt", ID: "old", Text: "original"}); !r.OK {
@@ -182,7 +182,7 @@ func TestRPCSteeringUncertainHandlerCannotEscapeCancellation(t *testing.T) {
 	s.steeringInFlight = true // transport deadline elapsed, pi input handler still unresolved
 	s.proc = fixtureProcess(t, s.event)
 	r := rpcReceipt{ID: "uncertain", Operation: "steer", State: "intent", Hash: rpcMessageHash("steer", "late")}
-	if err := rpcSave(filepath.Join(rpcDir("b-1"), "requests", r.ID+".json"), r); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "requests", r.ID+".json"), r); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.handle(rpcRequest{Op: "cancel"}); got.OK {

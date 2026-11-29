@@ -18,6 +18,7 @@ import (
 // cases live in testdata/pi-router-test.mjs and run under node, like the
 // control-socket harness in picontrol_test.go.
 func TestPiRouterDecisions(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("no node")
 	}

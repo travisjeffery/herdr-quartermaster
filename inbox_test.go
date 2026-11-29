@@ -59,7 +59,7 @@ func TestInboxTickerArchivesAnsweredNeedsYou(t *testing.T) {
 			path := filepath.Join(inboxDir(), it.File)
 			if legacy {
 				it.Clears = nil
-				if err := rpcSave(path, it.Event); err != nil {
+				if err := writeTestJSON(path, it.Event); err != nil {
 					t.Fatal(err)
 				}
 			}

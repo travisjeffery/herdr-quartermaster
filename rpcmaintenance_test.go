@@ -74,37 +74,30 @@ func maintenanceFixture(t *testing.T) rpcMaintenanceFixture {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	repo := filepath.Join(root, "repo")
-	if err := os.Mkdir(repo, 0700); err != nil {
-		t.Fatal(err)
-	}
-	maintenanceGit(t, repo, "init", "-b", "main")
-	maintenanceGit(t, repo, "config", "user.email", "fixture@example.invalid")
-	maintenanceGit(t, repo, "config", "user.name", "Fixture")
-	maintenanceWrite(t, filepath.Join(repo, "file"), "tracked\n")
-	maintenanceGit(t, repo, "add", "file")
-	maintenanceGit(t, repo, "commit", "-m", "fixture")
 	lease, err := rpcLease("demo-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	lease.Close()
 	w := rpcWorker{Bead: "demo-1", Cwd: filepath.Join(rpcDir("demo-1"), "worktree"), Branch: "fixture-work"}
-	maintenanceGit(t, repo, "worktree", "add", "-b", w.Branch, w.Cwd, "main")
-	if err := rpcSave(filepath.Join(rpcDir(w.Bead), "worker.json"), w); err != nil {
+	if err := cloneMaintenanceRepoAndWorktree(repo, w.Cwd); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTestJSON(filepath.Join(rpcDir(w.Bead), "worker.json"), w); err != nil {
 		t.Fatal(err)
 	}
 	session := filepath.Join(rpcDir(w.Bead), "sessions", "saved.jsonl")
 	header, _ := json.Marshal(map[string]any{"type": "session", "id": "saved-session", "cwd": w.Cwd, "version": 3})
 	maintenanceWrite(t, session, string(header)+"\n"+`{"type":"message","id":"m1","message":{"role":"assistant","content":[{"type":"text","text":"full saved transcript"}]}}`+"\n")
 	st := rpcStatus{Bead: w.Bead, Phase: "stopped", SessionID: "saved-session", SessionFile: session}
-	if err := rpcSave(filepath.Join(rpcDir(w.Bead), "status.json"), st); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir(w.Bead), "status.json"), st); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(filepath.Join(rpcDir(w.Bead), "requests"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	r := rpcReceipt{ID: "request-1", Hash: "durable-text-hash", State: "accepted", Response: rpcRecord{Type: "response", ID: "request-1", Command: "prompt", Success: true}}
-	if err := rpcSave(filepath.Join(rpcDir(w.Bead), "requests", "request-1.json"), r); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir(w.Bead), "requests", "request-1.json"), r); err != nil {
 		t.Fatal(err)
 	}
 	response, _ := json.Marshal(r.Response)
@@ -221,48 +214,48 @@ func TestRPCMaintenanceRefusesUnsafeOwners(t *testing.T) {
 				defer l.Close()
 			case "live-pid":
 				st.PID = os.Getpid()
-				rpcSave(sp, st)
+				_ = writeTestJSON(sp, st)
 			case "working", "failed":
 				st.Phase = tc
-				rpcSave(sp, st)
+				_ = writeTestJSON(sp, st)
 			case "status-error":
 				st.Error = rpcStrandedSteering
-				rpcSave(sp, st)
+				_ = writeTestJSON(sp, st)
 			case "adopted":
 				f.worker.Adoption = &rpcAdoption{}
-				rpcSave(wp, f.worker)
+				_ = writeTestJSON(wp, f.worker)
 			case "handoff":
 				f.worker.Handoff = &rpcHandoff{}
-				rpcSave(wp, f.worker)
+				_ = writeTestJSON(wp, f.worker)
 			case "incomplete-fork":
 				f.worker.Fork = &rpcFork{Source: "src-1", SessionID: st.SessionID, SessionFile: st.SessionFile, Ready: false}
-				rpcSave(wp, f.worker)
+				_ = writeTestJSON(wp, f.worker)
 			case "fork-session-mismatch":
 				f.worker.Fork = &rpcFork{Source: "src-1", SessionID: "other-session", SessionFile: st.SessionFile, Ready: true}
-				rpcSave(wp, f.worker)
+				_ = writeTestJSON(wp, f.worker)
 			case "worktree-free":
 				f.worker.Cwd = filepath.Join(stateDir(), "roles", id)
 				if err := os.MkdirAll(f.worker.Cwd, 0700); err != nil {
 					t.Fatal(err)
 				}
 				f.worker.Branch = ""
-				rpcSave(wp, f.worker)
+				_ = writeTestJSON(wp, f.worker)
 			case "foreign-path":
 				f.worker.Cwd = f.cfg.Repo
-				rpcSave(wp, f.worker)
+				_ = writeTestJSON(wp, f.worker)
 			case "missing-session":
 				os.Remove(f.session)
 			case "wrong-session":
 				st.SessionID = "different-session"
-				rpcSave(sp, st)
+				_ = writeTestJSON(sp, st)
 			case "intent":
-				rpcSave(rp, rpcReceipt{ID: "request-1", State: "intent"})
+				_ = writeTestJSON(rp, rpcReceipt{ID: "request-1", State: "intent"})
 			case "steer-intent":
-				rpcSave(filepath.Join(rpcDir(id), "requests", "steer-1.json"), rpcReceipt{ID: "steer-1", Operation: "steer", Hash: "h", State: "intent"})
+				_ = writeTestJSON(filepath.Join(rpcDir(id), "requests", "steer-1.json"), rpcReceipt{ID: "steer-1", Operation: "steer", Hash: "h", State: "intent"})
 			case "malformed-receipt":
 				maintenanceWrite(t, rp, "{")
 			case "incomplete-receipt":
-				rpcSave(rp, rpcReceipt{ID: "request-1", State: "accepted"})
+				_ = writeTestJSON(rp, rpcReceipt{ID: "request-1", State: "accepted"})
 			case "symlink":
 				os.Rename(wp, wp+".saved")
 				if err := os.Symlink(wp+".saved", wp); err != nil {
@@ -631,16 +624,16 @@ func TestRPCMaintenanceForkAndSteerCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.worker.Fork = &rpcFork{Source: "src-1", SessionID: "saved-session", SessionFile: forkSession, Ready: true}
-	if err := rpcSave(filepath.Join(rpcDir(id), "worker.json"), f.worker); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir(id), "worker.json"), f.worker); err != nil {
 		t.Fatal(err)
 	}
 	st := rpcStatus{Bead: id, Phase: "stopped", SessionID: "saved-session", SessionFile: forkSession}
-	if err := rpcSave(filepath.Join(rpcDir(id), "status.json"), st); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir(id), "status.json"), st); err != nil {
 		t.Fatal(err)
 	}
 	steer := rpcReceipt{ID: "steer-1", Operation: "steer", Hash: rpcMessageHash("steer", "adjust"), State: "accepted", Response: rpcRecord{Type: "response", ID: "steer-1", Command: "steer", Success: true}}
 	steerPath := filepath.Join(rpcDir(id), "requests", "steer-1.json")
-	if err := rpcSave(steerPath, steer); err != nil {
+	if err := writeTestJSON(steerPath, steer); err != nil {
 		t.Fatal(err)
 	}
 	steerResp, _ := json.Marshal(steer.Response)

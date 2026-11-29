@@ -36,6 +36,7 @@ func newTestGHHTTPClient(t *testing.T, srv *httptest.Server, tokFn func(context.
 }
 
 func TestGHHTTPClientAllHotPathsOverHTTP2(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	var sawHTTP2 atomic.Bool
 	var graphqlCalls atomic.Int32
@@ -340,6 +341,7 @@ func TestGHHTTPClientAllHotPathsOverHTTP2(t *testing.T) {
 }
 
 func TestGHHTTPETag304Caching(t *testing.T) {
+	t.Parallel()
 	var runReqCount atomic.Int32
 	var run304Count atomic.Int32
 	var reviewReqCount atomic.Int32
@@ -472,6 +474,7 @@ func TestGHHTTPETag304Caching(t *testing.T) {
 }
 
 func TestGHHTTP401TokenRefreshAndSingleflight(t *testing.T) {
+	t.Parallel()
 	var tokenFetches atomic.Int32
 	var forceRefreshes atomic.Int32
 	var reqCount atomic.Int32
@@ -543,6 +546,7 @@ func TestGHHTTP401TokenRefreshAndSingleflight(t *testing.T) {
 }
 
 func TestGHHTTPRateLimitHandling(t *testing.T) {
+	t.Parallel()
 	mode := "primary"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch mode {
@@ -595,6 +599,7 @@ func TestGHHTTPRateLimitHandling(t *testing.T) {
 }
 
 func TestGHHTTPZeroTokenLeakage(t *testing.T) {
+	t.Parallel()
 	for _, secret := range []string{"ghp_SuperSecretTokenValue9876543210XYZ", "opaque-custom-secret-value-9876"} {
 		t.Run(secret[:10], func(t *testing.T) {
 			status := http.StatusInternalServerError
@@ -648,6 +653,7 @@ func TestGHHTTPZeroTokenLeakage(t *testing.T) {
 }
 
 func TestGHHTTPBatchingPartialFallbackAndTickerParallelPolling(t *testing.T) {
+	t.Parallel()
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
 	var batchMineCalls atomic.Int32
@@ -1077,6 +1083,7 @@ func TestGHTransportSelectionAndCLIFallback(t *testing.T) {
 }
 
 func TestRunsBackoffDedupAndOpenBeadRetention(t *testing.T) {
+	t.Parallel()
 	const base = "https://github.com/acme/app/actions/runs/"
 	t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 

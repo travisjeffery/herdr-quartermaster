@@ -394,7 +394,7 @@ func TestDesktopNeedsMeNewQuestionVsBookkeepingAndUpgrade(t *testing.T) {
 	if err := rpcPrivateDir(desktopDir()); err != nil {
 		t.Fatal(err)
 	}
-	if err := rpcSave(desktopPath(), desktopJournal{
+	if err := writeTestJSON(desktopPath(), desktopJournal{
 		Version: 1,
 		LastTry: now.Add(-10 * time.Minute),
 		Items: map[string]desktopReceipt{

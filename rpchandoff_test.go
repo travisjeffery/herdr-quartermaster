@@ -24,7 +24,7 @@ func TestFreshHandoffCheckpointAndExit(t *testing.T) {
 			untracked := filepath.Join(cwd, "notes")
 			os.WriteFile(untracked, []byte("preserve dirty bytes"), 0600)
 			input := filepath.Join(t.TempDir(), "handoff.json")
-			rpcSave(input, handoffInput{Cwd: cwd, Transcript: transcript, Context: "Question: may I deploy? Unanswered. No deployment authorized."})
+			_ = writeTestJSON(input, handoffInput{Cwd: cwd, Transcript: transcript, Context: "Question: may I deploy? Unanswered. No deployment authorized."})
 			child := exec.Command("sleep", "60")
 			child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 			if err := child.Start(); err != nil {
@@ -61,7 +61,7 @@ func TestFreshHandoffCheckpointAndExit(t *testing.T) {
 			}
 			child.Wait()
 			h = adoptionHerdr(t, nil, adoptionProcessInfo{ShellPID: os.Getpid(), Procs: []adoptionProcess{{PID: os.Getpid()}}}, nil)
-			if err := handoffValidate(h, b, w); err != nil {
+			if err := retryTransientProcENOENT(func() error { return handoffValidate(h, b, w) }); err != nil {
 				t.Fatal(err)
 			}
 			changed := b
@@ -125,7 +125,7 @@ func TestFreshHandoffAdmissionAndExclusions(t *testing.T) {
 			t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
 			t.Setenv("HERDR_PANE_ID", "self:p1")
 			file := filepath.Join(t.TempDir(), "in.json")
-			rpcSave(file, handoffInput{Cwd: "/checkout", Transcript: "/session", Context: "Waiting"})
+			_ = writeTestJSON(file, handoffInput{Cwd: "/checkout", Transcript: "/session", Context: "Waiting"})
 			source := Agent{Name: "b-1", Kind: kind, PaneID: "old:p1", Status: "working"}
 			h := adoptionHerdr(t, []Agent{source}, adoptionProcessInfo{}, nil)
 			b := Bead{ID: "b-1", Status: StatusInProgress}
@@ -156,6 +156,7 @@ func TestFreshHandoffAdmissionAndExclusions(t *testing.T) {
 }
 
 func TestFreshHandoffSessionCensus(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	boot := filepath.Join(root, "sys/kernel/random/boot_id")
 	os.MkdirAll(filepath.Dir(boot), 0700)
@@ -194,6 +195,7 @@ func TestFreshHandoffSessionCensus(t *testing.T) {
 }
 
 func TestFreshHandoffSubmoduleBytes(t *testing.T) {
+	t.Parallel()
 	root := adoptionRepo(t)
 	sub := adoptionRepo(t)
 	out, err := exec.Command("git", "-C", root, "-c", "protocol.file.allow=always", "submodule", "add", sub, "nested").CombinedOutput()
@@ -219,7 +221,7 @@ func TestFreshHandoffContextAndParking(t *testing.T) {
 	file := filepath.Join(dir, "worker.json")
 	park := filepath.Join(dir, "parked")
 	context := "Question: approve deployment? Unanswered; no task action authorized."
-	rpcSave(file, rpcWorker{Handoff: &rpcHandoff{Context: context}})
+	_ = writeTestJSON(file, rpcWorker{Handoff: &rpcHandoff{Context: context}})
 	os.WriteFile(park, []byte("parked"), 0600)
 	t.Setenv("QUARTERMASTER_RPC_HANDOFF_FILE", file)
 	t.Setenv("QUARTERMASTER_RPC_PARK_FILE", park)

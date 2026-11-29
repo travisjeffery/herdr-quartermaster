@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ func piTranscript(verdict string) string {
 }
 
 func TestPiVerifierCommand(t *testing.T) {
+	t.Parallel()
 	legacy, err := (VerifierConfig{}).command()
 	if err != nil || !slices.Equal(legacy, defaultVerifierCommand) {
 		t.Fatalf("legacy default changed: %v %v", legacy, err)
@@ -69,6 +71,7 @@ func TestPiVerifierCommand(t *testing.T) {
 }
 
 func TestPiVerifierEnv(t *testing.T) {
+	t.Parallel()
 	got := piVerifierEnv([]string{"PI_MODEL=worker", "PI_SESSION_FILE=/worker", "PI_SESSION_ID=old", "PI_PROVIDER=p", "PI_REASONING_LEVEL=xhigh", "PI_CODING_AGENT_SESSION_DIR=/old", "HERDR_ENV=1", "HERDR_PANE_ID=p1", "RIPGREP_CONFIG_PATH=/unsafe", "BEADS_ACTOR=verifier", "PATH=/bin", "PI_CODING_AGENT_DIR=/auth-home"})
 	want := []string{"BEADS_ACTOR=verifier", "PATH=/bin", "PI_CODING_AGENT_DIR=/auth-home"}
 	if !slices.Equal(got, want) {
@@ -77,6 +80,7 @@ func TestPiVerifierEnv(t *testing.T) {
 }
 
 func TestParsePiVerifierOutput(t *testing.T) {
+	t.Parallel()
 	for _, verdict := range []string{passOut, failOut} {
 		got, err := parsePiVerifierOutput(piTranscript(verdict))
 		if err != nil || got != verdict {
@@ -151,6 +155,7 @@ func TestParsePiVerifierOutput(t *testing.T) {
 }
 
 func TestValidatePiVerdict(t *testing.T) {
+	t.Parallel()
 	valid, _ := parseVerdict(passOut)
 	if err := validatePiVerdict(valid, []string{"run green"}); err != nil {
 		t.Fatal(err)
@@ -257,6 +262,7 @@ func TestRunPiVerifier(t *testing.T) {
 }
 
 func TestVerifierOutputBound(t *testing.T) {
+	t.Parallel()
 	var b verifierBuffer
 	if _, ok := any(&b).(io.ReaderFrom); ok {
 		t.Fatal("io.Copy could bypass Write's output bound via ReaderFrom")
@@ -273,20 +279,39 @@ func TestVerifierOutputBound(t *testing.T) {
 
 func TestPiVerifierTimeoutKillsHelpers(t *testing.T) {
 	dir := t.TempDir()
-	stub := "#!/bin/sh\n(sleep 1; printf escaped > \"$FIXTURE/escaped\") &\nwait\n"
+	stub := "#!/bin/sh\n(sleep 0.20; printf escaped > \"$FIXTURE/escaped\") &\nprintf '%s\\n' \"$!\" > \"$FIXTURE/helper.pid\"\nwait\n"
 	if err := os.WriteFile(filepath.Join(dir, "pi"), []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FIXTURE", dir)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	_, err := runVerifierContext(ctx, VerifierConfig{Backend: "pi"}, dir, "prompt")
 	if err == nil || errors.Is(err, errVerifierOutput) || time.Since(start) > time.Second {
 		t.Fatalf("timeout did not bound the process: %v", err)
 	}
-	time.Sleep(1200 * time.Millisecond)
+	pidRaw, err := os.ReadFile(filepath.Join(dir, "helper.pid"))
+	if err != nil {
+		t.Fatalf("helper pid not recorded: %v", err)
+	}
+	helperPID, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || helperPID <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(pidRaw), err)
+	}
+	dead := false
+	for range 40 {
+		if !processAlive(helperPID) {
+			dead = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !dead {
+		t.Fatalf("helper pid %d survived verifier timeout", helperPID)
+	}
+	time.Sleep(130 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(dir, "escaped")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("helper survived verifier timeout")
 	}
