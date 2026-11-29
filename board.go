@@ -2670,14 +2670,7 @@ func runBoardWithOpts(cfg Config, opts boardRunOpts) error {
 
 // openLinear opens the row's Linear issue in the browser.
 func openLinear(cfg Config, r boardRow) string {
-	if r.linear == "" {
-		return "no Linear issue known"
-	}
-	u := linearURL(r.linear, r.bead.Notes, cfg.LinearWorkspace)
-	if u == "" {
-		return "set linear_workspace in config.toml to open " + r.linear
-	}
-	return openURL(u)
+	return openLinearWith(cfg, r, nil)
 }
 
 // statusFor is the status line: the last action's message, else the command

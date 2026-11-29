@@ -69,7 +69,7 @@ func TestContextCLISectionFlagValidation(t *testing.T) {
 func contextFixture(t *testing.T) (Config, []Thread, []Bead, []Bead, []InboxItem, TickerState, map[string]bool) {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := Config{Repo: "/r", Autonomy: AutonomyConfig{Level: 4, Max: 7}}
+	cfg := Config{Repo: "/r", Tracker: trackerLinear, Autonomy: AutonomyConfig{Level: 4, Max: 7}}
 	if err := saveAutonomy(autonomyState{
 		Leases: map[string]autonomyLease{"app-ask": {Level: 8, Until: t0.Add(2 * time.Hour)}},
 	}); err != nil {
@@ -297,7 +297,7 @@ func TestContextJSONSpecShape(t *testing.T) {
 func largeFleetFixture(t *testing.T, needsMeCount, otherCount int) (Config, []Thread, []Bead, []Bead, []InboxItem, []string) {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := Config{Repo: "/r", Autonomy: AutonomyConfig{Level: 4, Max: 7}}
+	cfg := Config{Repo: "/r", Tracker: trackerLinear, Autonomy: AutonomyConfig{Level: 4, Max: 7}}
 
 	var threads []Thread
 	var needsMeIDs []string
@@ -491,7 +491,7 @@ func TestContextCompactLargeFixtureBudgetAndNeedsMe(t *testing.T) {
 
 func TestContextCompactTruncationOrder(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := Config{Repo: "/r", Autonomy: AutonomyConfig{Level: 4, Max: 7}}
+	cfg := Config{Repo: "/r", Tracker: trackerLinear, Autonomy: AutonomyConfig{Level: 4, Max: 7}}
 
 	// Stage 1: slightly over 4KB with ready + non-live threads + inbox.
 	// Ready must be truncated while non-live threads and inbox survive.

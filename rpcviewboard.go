@@ -59,8 +59,10 @@ func (m *board) openNative(r boardRow) bool {
 	for _, run := range r.runs {
 		links = append(links, run.URL)
 	}
-	if r.linear != "" {
-		links = append(links, linearURL(r.linear, r.bead.Notes, m.cfg.LinearWorkspace))
+	if m.cfg.linearEnabled() && r.linear != "" {
+		if u := m.cfg.linearURL(r.linear, r.bead.Notes); u != "" {
+			links = append(links, u)
+		}
 	}
 	// This in-process screen borrows the existing plugin pane, not a worker
 	// pane. Returning merely repaints the board; it never focuses/starts pi.

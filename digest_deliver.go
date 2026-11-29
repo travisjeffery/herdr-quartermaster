@@ -82,7 +82,7 @@ func runDigestWith(cfg Config, env digestEnv, delivery digestDelivery, deliver s
 	if err != nil {
 		return err
 	}
-	d, next := buildDigest(in, prev, cfg.LinearPrefixes, now)
+	d, next := buildDigestFor(in, prev, cfg, now)
 	d.Warnings = warnings
 	text := renderDigest(d)
 	if err := writeAtomic(digestPath(), []byte(text)); err != nil {

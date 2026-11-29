@@ -407,7 +407,7 @@ func normTitle(t string) string {
 // duplicateEvidence is (e): a closed bead with the same title or Linear key.
 // Beads in one family often share a Linear issue, so a key alone doesn't make
 // a sibling, parent, child or any bead under the same root id a duplicate.
-func duplicateEvidence(b Bead, key string, closed []Bead, prefixes []string) []evidence {
+func duplicateEvidence(cfg Config, b Bead, key string, closed []Bead) []evidence {
 	title := normTitle(b.Title)
 	for _, c := range closed {
 		if c.ID == b.ID {
@@ -415,7 +415,7 @@ func duplicateEvidence(b Bead, key string, closed []Bead, prefixes []string) []e
 		}
 		family := (b.Parent != "" && c.Parent == b.Parent) || c.Parent == b.ID || b.Parent == c.ID || idRoot(c.ID) == idRoot(b.ID)
 		same := title != "" && normTitle(c.Title) == title
-		if !same && !family && key != "" && linearKey(c, prefixes) == key {
+		if !same && !family && cfg.linearEnabled() && key != "" && cfg.linearKey(c) == key {
 			same = true
 		}
 		if same {
@@ -794,7 +794,7 @@ func plan(cfg Config, cands []Bead, marks map[string]VerifyMark, mains map[strin
 	used := 0
 	for _, b := range cands {
 		m := marks[b.ID]
-		w := verifyWork{b: b, m: m, repo: cfg.repoFor(b), key: linearKey(b, cfg.LinearPrefixes)}
+		w := verifyWork{b: b, m: m, repo: cfg.repoFor(b), key: cfg.linearKey(b)}
 		w.full = named || m.At.IsZero() || !m.Updated.Equal(b.UpdatedAt) || now.Sub(m.FullAt) >= fullEvery
 		bug := b.Type == "bug"
 		w.code = bug && !w.full && len(m.Present) > 0 && mains[w.repo] != "" && mains[w.repo] != m.Main
@@ -859,13 +859,13 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 	var lines []string
 	var keys, urls []string
 	for _, b := range cands {
-		if k := linearKey(b, cfg.LinearPrefixes); k != "" && !slices.Contains(keys, k) {
+		if k := cfg.linearKey(b); k != "" && !slices.Contains(keys, k) {
 			keys = append(keys, k)
 		}
 		urls = append(urls, NotedPRs(b.Notes+"\n"+marks[b.ID].Desc)...)
 	}
 	issues := map[string]linearIssue{}
-	if len(keys) > 0 {
+	if cfg.linearEnabled() && len(keys) > 0 {
 		if issues, err = env.linear(keys); err != nil {
 			lines = append(lines, "verify: Linear unavailable, skipping its evidence: "+err.Error())
 		}
@@ -976,7 +976,11 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 				delete(m.Evidence, class)
 			}
 		}
-		set(evLinear, linearEvidence(w.key, issues))
+		if cfg.linearEnabled() {
+			set(evLinear, linearEvidence(w.key, issues))
+		} else {
+			set(evLinear, nil)
+		}
 		set(evPR, prEvidence(w.b, w.urls, prs, cfg.BranchPrefix))
 		refs := w.refs
 		if w.full {
@@ -996,7 +1000,7 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 				set(evGone, gone)
 			}
 		}
-		set(evDuplicate, duplicateEvidence(w.b, w.key, closed, cfg.LinearPrefixes))
+		set(evDuplicate, duplicateEvidence(cfg, w.b, w.key, closed))
 
 		m.Updated, m.Linear, m.PRs, m.At = w.b.UpdatedAt, linearSig(w.key, issues), prSig(w.urls, prs), now
 		if w.full {

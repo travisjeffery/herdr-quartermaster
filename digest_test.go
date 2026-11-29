@@ -41,6 +41,7 @@ func fixturePRs() map[string]DigestPR {
 
 func fixtureInputs(t *testing.T) digestInputs {
 	return digestInputs{
+		cfg:  Config{Tracker: trackerLinear},
 		open: fixtureBeads(t),
 		agents: map[string]Agent{
 			"app-answered": {Name: "app-answered", Status: "working"},
@@ -597,5 +598,90 @@ func TestRunDigestJSONPreservesMarkdownAndDelivery(t *testing.T) {
 		if _, ok := parsed[key]; !ok {
 			t.Errorf("digest --json missing key %q", key)
 		}
+	}
+}
+
+func TestDigestOptInLinearTracking(t *testing.T) {
+	in := fixtureInputs(t)
+	in.cfg = Config{}
+
+	cases := []struct {
+		name       string
+		cfg        Config
+		wantLinear string
+	}{
+		{
+			name:       "empty config omits Linear key",
+			cfg:        Config{Repo: "/r"},
+			wantLinear: "",
+		},
+		{
+			name:       "tracker none disables Linear even with prefixes and workspace",
+			cfg:        Config{Repo: "/r", Tracker: "none", LinearPrefixes: []string{"ENG"}, LinearWorkspace: "acme"},
+			wantLinear: "",
+		},
+		{
+			name:       "unset tracker with linear_prefixes preserves Linear key",
+			cfg:        Config{Repo: "/r", LinearPrefixes: []string{"ENG"}},
+			wantLinear: "ENG-1024",
+		},
+		{
+			name:       "unset tracker with linear_workspace preserves Linear key",
+			cfg:        Config{Repo: "/r", LinearWorkspace: "acme"},
+			wantLinear: "ENG-1024",
+		},
+		{
+			name:       "explicit tracker linear enables Linear key",
+			cfg:        Config{Repo: "/r", Tracker: "linear"},
+			wantLinear: "ENG-1024",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+			env := digestEnv{
+				cfg:     tc.cfg,
+				open:    func() ([]Bead, error) { return in.open, nil },
+				closed:  func(time.Time) ([]Bead, error) { return nil, nil },
+				agents:  func() ([]Agent, error) { return nil, nil },
+				ticker:  func() TickerState { return TickerState{} },
+				snoozes: func() SnoozeState { return SnoozeState{} },
+				lookup: func(urls []string) (map[string]DigestPR, int, error) {
+					out := map[string]DigestPR{}
+					for _, u := range urls {
+						if p, ok := in.prs[u]; ok {
+							out[u] = p
+						}
+					}
+					return out, 1, nil
+				},
+			}
+			var buf bytes.Buffer
+			if err := runDigestWith(tc.cfg, env, digestDelivery{}, "stdout", false, true, t0, &buf); err != nil {
+				t.Fatalf("runDigestWith: %v", err)
+			}
+			var parsed struct {
+				InProgress []struct {
+					Bead   string `json:"bead"`
+					Linear string `json:"linear"`
+				} `json:"in_progress"`
+			}
+			if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+				t.Fatalf("unmarshal digest json: %v\n%s", err, buf.String())
+			}
+			found := false
+			for _, it := range parsed.InProgress {
+				if it.Bead == "app-review" {
+					found = true
+					if it.Linear != tc.wantLinear {
+						t.Errorf("app-review Linear = %q, want %q", it.Linear, tc.wantLinear)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("app-review missing from digest JSON: %s", buf.String())
+			}
+		})
 	}
 }

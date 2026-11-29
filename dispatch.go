@@ -55,7 +55,11 @@ func brief(b Bead, branch, path, linear, instructions string) string {
 	if linear != "" {
 		fmt.Fprintf(&s, "\nLinear issue: %[1]s. Prefix the PR title with `%[1]s: `; move the issue to In Review when the PR is up and to Done once merged and verified.\n", linear)
 	}
-	s.WriteString(dialBrief(b.ID))
+	dial := dialBrief(b.ID)
+	if linear == "" {
+		dial = strings.ReplaceAll(dial, " When the bead has an issue in Linear, comment there for a decision, an apply or a merge.", "")
+	}
+	s.WriteString(dial)
 	if strings.TrimSpace(instructions) != "" {
 		s.WriteString("\nStanding instructions:\n")
 		s.WriteString(strings.TrimSpace(instructions))
@@ -298,7 +302,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	_ = hh.TabRename(tab, shortTitle(b.Title, 34))
 	// The brief says how to check the level, so an older notice is moot.
 	_ = os.Remove(noticePath(host, name))
-	text := briefForRole(b, role, branch, workdir, repoRef, linearKey(b, cfg.LinearPrefixes), readInstructions(), roleInstr)
+	text := briefForRole(b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr)
 	if auto != "" {
 		// The step is done once the worktree/role workspace is up; a failed
 		// brief still leaves the dispatch on record.

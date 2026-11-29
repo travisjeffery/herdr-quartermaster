@@ -508,7 +508,10 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 	}
 
 	if opts.Sections.has(ctxLinear) {
-		moves := linearMoves(threads)
+		var moves []string
+		if cfg.linearEnabled() {
+			moves = linearMoves(threads)
+		}
 		if len(moves) > 0 || opts.Sections.explicit {
 			if moves == nil {
 				moves = []string{}
@@ -606,6 +609,9 @@ func buildContextAutonomy(a AutonomyConfig, now time.Time, compact bool) (contex
 }
 
 func buildContextThread(cfg Config, t Thread, g Group, noAgentKind string, compact bool) contextThread {
+	if !cfg.linearEnabled() {
+		t.Linear = ""
+	}
 	ct := contextThread{
 		Bead:      t.Bead.ID,
 		Group:     groupKey(g),

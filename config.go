@@ -57,8 +57,12 @@ type Config struct {
 	// failure/pending readiness evaluation. Empty by default (fail closed:
 	// nothing is ignored unless explicitly configured).
 	IgnoreChecks []string `toml:"ignore_checks"`
-	// Only keys with these team prefixes count as Linear issues; empty accepts
-	// any key outside a small denylist.
+	// Tracker selects the external issue tracker integration: "none" (disabled),
+	// "linear", or "" (unset: enables Linear only when linear_prefixes or
+	// linear_workspace is configured, disabled otherwise).
+	Tracker string `toml:"tracker"`
+	// Only keys with these team prefixes count as Linear issues when Linear
+	// tracking is enabled; empty accepts any key outside a small denylist.
 	LinearPrefixes []string `toml:"linear_prefixes"`
 	// LinearWorkspace is the workspace in Linear's URLs (linear.app/<it>/...),
 	// for opening an issue from the board when its bead links none.
@@ -1259,6 +1263,9 @@ func loadConfig() (Config, error) {
 	}
 	cfg.Operator = strings.TrimSpace(cfg.Operator)
 	if err := cfg.validateOperator(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateTracker(); err != nil {
 		return cfg, err
 	}
 	cfg.Autonomy.migrate(md.IsDefined("autonomy", "level"))

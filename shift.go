@@ -1011,7 +1011,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		_ = env.runPane(host, pane, envCmd)
 	}
 
-	briefText := buildShiftBrief(b, role, handoff, artifactPath, linearKey(b, cfg.LinearPrefixes), readInstructions(), roleInstr)
+	briefText := buildShiftBrief(b, role, handoff, artifactPath, cfg.linearKey(b), readInstructions(), roleInstr)
 
 	if env.startAgent == nil {
 		return ShiftResult{}, fmt.Errorf("%w: agent launcher unavailable", errShift)

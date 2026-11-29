@@ -311,10 +311,13 @@ func openBoardURLOn(p platformEnv, out io.Writer, u string) string {
 }
 
 func openLinearWith(cfg Config, r boardRow, opener func(string) string) string {
+	if !cfg.linearEnabled() {
+		return "Linear tracking is disabled"
+	}
 	if r.linear == "" {
 		return "no Linear issue known"
 	}
-	u := linearURL(r.linear, r.bead.Notes, cfg.LinearWorkspace)
+	u := cfg.linearURL(r.linear, r.bead.Notes)
 	if u == "" {
 		return "set linear_workspace in config.toml to open " + r.linear
 	}
