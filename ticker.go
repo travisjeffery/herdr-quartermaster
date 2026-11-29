@@ -24,10 +24,11 @@ type TickerState struct {
 	Threads          map[string]Snapshot   `json:"threads"`
 	LastTick         time.Time             `json:"last_tick"`
 	LastGH           time.Time             `json:"last_gh"`
-	PRs              map[string]PR         `json:"prs"`                  // by bead id, from the last gh pass
-	MergedPRs        map[string][]PR       `json:"merged_prs,omitempty"` // each bead's merged PRs, from the last gh pass
-	Runs             map[string][]Run      `json:"runs"`                 // by bead id, from the last gh pass
-	Noted            map[string]PR         `json:"noted_prs,omitempty"`  // by URL: linked PRs outside the listings, from the last gh pass
+	PRs              map[string]PR         `json:"prs"`                   // by bead id, from the last gh pass
+	MergedPRs        map[string][]PR       `json:"merged_prs,omitempty"`  // each bead's merged PRs, from the last gh pass
+	Runs             map[string][]Run      `json:"runs"`                  // by bead id, from the last gh pass
+	RunBackoff       map[string]RunBackoff `json:"run_backoff,omitempty"` // backoff for erroring noted runs without a prior snapshot
+	Noted            map[string]PR         `json:"noted_prs,omitempty"`   // by URL: linked PRs outside the listings, from the last gh pass
 	LastNudge        time.Time             `json:"last_nudge"`
 	Login            string                `json:"login"`
 	CoordReady       time.Time             `json:"coord_ready"`
@@ -192,7 +193,7 @@ func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Bead, map
 				}
 			}
 			freshPRs, knownPRs = t.refreshPRsFor(st, ghActive, ghRepos)
-			t.refreshRuns(st, ghActive)
+			t.refreshRunsFor(st, ghActive, all)
 			st.LastGH = now
 			ghRefreshed = true
 		}
@@ -281,17 +282,8 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 	if st.Login == "" {
 		st.Login = t.gh.Login()
 	}
-	mine := map[string][]PR{}
-	st.GHFailingIn = nil
-	for _, repo := range ghRepos {
-		prs, err := GH{repo: repo}.Mine()
-		if err != nil {
-			t.log.Printf("gh %s: %v", repo, err)
-			st.GHFailingIn = append(st.GHFailingIn, repo)
-			continue
-		}
-		mine[repo] = prs
-	}
+	mine, failingIn := t.mineRepos(ghRepos)
+	st.GHFailingIn = failingIn
 	if len(st.GHFailingIn) == 0 {
 		st.GHFailingFor = time.Time{}
 	} else if st.GHFailingFor.IsZero() {
@@ -305,17 +297,91 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 	}
 	noted := t.notedPRs(st, active, mine, inList)
 	owner := prOwner(t.cfg, active, mine)
-	// Each bead costs a gh pr view or two; run them a few at a time so a pass
-	// over dozens of beads doesn't take a minute.
 	found := make([]*PR, len(active))
 	merged := make([][]PR, len(active))
-	eachLimit(len(active), ghParallel, func(i int) {
-		pr, m, ok := t.beadPR(st, active[i], mine, inList, noted, owner)
-		if ok {
-			found[i] = &pr
+	if hc := t.gh.httpClient(); hc != nil {
+		type selection struct {
+			pr         PR
+			ok         bool
+			listed     bool
+			needDetail bool
 		}
-		merged[i] = m
-	})
+		sels := make([]selection, len(active))
+		var openURLs []string
+		seenURL := map[string]bool{}
+		for i, b := range active {
+			own, listed := repoPRs(t.cfg, b, mine)
+			if !listed {
+				old, ok := st.PRs[b.ID]
+				old.Gate, old.DetailsFresh = nil, false // cached details are not merge evidence
+				if ok {
+					found[i] = &old
+				}
+				merged[i] = st.MergedPRs[b.ID]
+				continue
+			}
+			byURL := map[string]PR{}
+			for _, u := range NotedPRs(b.Notes) {
+				if pr, ok := inList[u]; ok {
+					byURL[u] = pr
+				} else if pr, ok := noted[u]; ok {
+					byURL[u] = pr
+				}
+			}
+			pr, m, ok := prForBead(b, t.cfg.BranchPrefix, own, byURL, owner)
+			merged[i] = m
+			sels[i] = selection{pr: pr, ok: ok, listed: true, needDetail: ok && pr.State == "OPEN"}
+			if sels[i].needDetail && !seenURL[pr.URL] {
+				seenURL[pr.URL] = true
+				openURLs = append(openURLs, pr.URL)
+			} else if ok && !sels[i].needDetail {
+				found[i] = &pr
+			}
+		}
+		var details map[string]PR
+		var detailErrs map[string]error
+		if len(openURLs) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*ghHTTPTimeout)
+			details, detailErrs = hc.ViewDetails(ctx, openURLs)
+			cancel()
+		}
+		for i, b := range active {
+			if !sels[i].needDetail {
+				continue
+			}
+			pr := sels[i].pr
+			full, ok := details[pr.URL]
+			err := detailErrs[pr.URL]
+			if ok && err == nil && !full.botReviewsResolved {
+				err = t.gh.MarkBotReviews(&full)
+			}
+			if ok && err == nil {
+				full.DetailsFresh = true
+				found[i] = &full
+				continue
+			}
+			if err == nil {
+				err = fmt.Errorf("missing PR detail")
+			}
+			t.log.Printf("gh pr view %d: %v", pr.Number, err)
+			old, hasOld := st.PRs[b.ID]
+			if !hasOld || old.Number != pr.Number {
+				continue
+			}
+			old.Gate, old.DetailsFresh = nil, false
+			found[i] = &old
+		}
+	} else {
+		// CLI fallback: each bead costs a gh pr view or two; run them a few at a
+		// time so a pass over dozens of beads doesn't take a minute.
+		eachLimit(len(active), ghParallel, func(i int) {
+			pr, m, ok := t.beadPR(st, active[i], mine, inList, noted, owner)
+			if ok {
+				found[i] = &pr
+			}
+			merged[i] = m
+		})
+	}
 	prs := map[string]PR{}
 	st.MergedPRs = map[string][]PR{}
 	for i, b := range active {
@@ -348,6 +414,93 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 	return fresh, known
 }
 
+// mineRepos fetches each repository's authored PRs with bounded concurrency.
+// When direct HTTP/2 transport is active, repositories are batched into small
+// GraphQL queries run concurrently over a pooled HTTP/2 connection; otherwise
+// it runs bounded-parallel `gh pr list` subprocesses. Failure ordering matches
+// ghRepos deterministically.
+func (t Ticker) mineRepos(ghRepos []string) (map[string][]PR, []string) {
+	mine := make(map[string][]PR, len(ghRepos))
+	var failingIn []string
+	if len(ghRepos) == 0 {
+		return mine, nil
+	}
+
+	if hc := t.gh.httpClient(); hc != nil {
+		refs := make([]ghRepoRef, len(ghRepos))
+		resolveErrs := make([]error, len(ghRepos))
+		eachLimit(len(ghRepos), ghParallel, func(i int) {
+			refs[i], resolveErrs[i] = hc.resolveRepo(ghRepos[i])
+		})
+		resolved := make(map[string]ghRepoRef, len(ghRepos))
+		var unresolved []int
+		for i, repo := range ghRepos {
+			if resolveErrs[i] == nil {
+				resolved[repo] = refs[i]
+			} else {
+				unresolved = append(unresolved, i)
+			}
+		}
+		var got map[string][]PR
+		var errs map[string]error
+		if len(resolved) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*ghHTTPTimeout)
+			got, errs = hc.MineBatch(ctx, resolved)
+			cancel()
+		}
+		fbPRs := make([][]PR, len(unresolved))
+		fbErrs := make([]error, len(unresolved))
+		if len(unresolved) > 0 {
+			if t.gh.http != nil {
+				for j, idx := range unresolved {
+					fbErrs[j] = resolveErrs[idx]
+				}
+			} else {
+				eachLimit(len(unresolved), ghParallel, func(j int) {
+					fbPRs[j], fbErrs[j] = GH{repo: ghRepos[unresolved[j]]}.Mine()
+				})
+			}
+		}
+		fbIdx := make(map[int]int, len(unresolved))
+		for j, idx := range unresolved {
+			fbIdx[idx] = j
+		}
+		for i, repo := range ghRepos {
+			if j, isFB := fbIdx[i]; isFB {
+				if fbErrs[j] != nil {
+					t.log.Printf("gh %s: %v", repo, fbErrs[j])
+					failingIn = append(failingIn, repo)
+					continue
+				}
+				mine[repo] = fbPRs[j]
+				continue
+			}
+			if err := errs[repo]; err != nil {
+				t.log.Printf("gh %s: %v", repo, err)
+				failingIn = append(failingIn, repo)
+				continue
+			}
+			mine[repo] = got[repo]
+		}
+		return mine, failingIn
+	}
+
+	results := make([][]PR, len(ghRepos))
+	errs := make([]error, len(ghRepos))
+	eachLimit(len(ghRepos), ghParallel, func(i int) {
+		results[i], errs[i] = GH{repo: ghRepos[i]}.Mine()
+	})
+	for i, repo := range ghRepos {
+		if errs[i] != nil {
+			t.log.Printf("gh %s: %v", repo, errs[i])
+			failingIn = append(failingIn, repo)
+			continue
+		}
+		mine[repo] = results[i]
+	}
+	return mine, failingIn
+}
+
 // beadPR is the PR b is delivered through, in full detail when open, and b's
 // merged PRs; false when it has none or its detail can't be fetched and
 // nothing older stands in.
@@ -371,7 +524,7 @@ func (t Ticker) beadPR(st *TickerState, b Bead, mine map[string][]PR, inList, no
 		return pr, merged, ok
 	}
 	full, err := t.gh.View(pr.URL, true)
-	if err == nil {
+	if err == nil && !full.botReviewsResolved {
 		err = t.gh.MarkBotReviews(&full)
 	}
 	if err == nil {
