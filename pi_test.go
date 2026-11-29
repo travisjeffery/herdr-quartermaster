@@ -96,10 +96,14 @@ func TestCheckPiVirtualModel(t *testing.T) {
 	if err := cfg.checkPiModel(fakePi(piAutoListing, 0, &calls), []string{"--model", piCoordinatorVirtualModel, "-e", "/x/qm.ts"}, "coordinator"); err != nil {
 		t.Fatalf("coordinator virtual model: %v", err)
 	}
-	// Subset: Claude + OpenAI without Antigravity bridge still passes.
+	// Subset: Claude + OpenAI without Antigravity bridge still passes in a single --list-models call.
+	calls = nil
 	noAgy := strings.ReplaceAll(piAutoListing, "antigravity    gemini-4-neon-xhigh   1M       65.5K    no        yes\n", "")
 	if err := cfg.checkPiModel(fakePi(noAgy, 0, &calls), auto, "worker"); err != nil {
 		t.Fatalf("virtual model without Antigravity bridge: %v", err)
+	}
+	if len(calls) != 1 || calls[0] != "-e /x/quartermaster.ts --list-models" {
+		t.Errorf("virtual model fallback should invoke --list-models once, got %q", calls)
 	}
 	// Subset: Antigravity alone (when Claude and OpenAI are unavailable) still passes.
 	onlyAgy := "provider       model                 context  max-out  thinking  images\nquartermaster  worker-auto           272K     65.5K    yes       yes\nantigravity    gemini-4-neon-xhigh   1M       65.5K    no        yes\n"
@@ -129,14 +133,14 @@ func TestCheckPiVirtualModel(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "meta/muse-wonder-full-1.0") {
 		t.Fatalf("configured router chain missing: %v", err)
 	}
-	// Configured chain with :thinking suffixes strips :thinking for --list-models and auth check.
+	// Configured chain with :thinking suffixes strips :thinking when matching --list-models and auth check.
 	calls = nil
 	cfg.Agents = map[string]AgentConfig{"pi": {RouterWorkerModels: []string{"anthropic/claude-opus-5-5:high", "openai-codex/gpt-6.2-astra:xhigh"}}}
 	if err := cfg.checkPiModel(fakePi(piAutoListing, 0, &calls), auto, "worker"); err != nil {
 		t.Fatalf("virtual model with :thinking chain failed: %v", err)
 	}
-	if !slices.Contains(calls, "-e /x/quartermaster.ts --list-models claude-opus-5-5") {
-		t.Errorf("expected --list-models without :thinking suffix, got calls: %q", calls)
+	if len(calls) != 1 || calls[0] != "-e /x/quartermaster.ts --list-models" {
+		t.Errorf("expected single unfiltered --list-models call, got calls: %q", calls)
 	}
 	calls = nil
 	cfg.Agents = map[string]AgentConfig{"pi": {RouterWorkerModels: []string{"anthropic/claude-opus-5-5:high"}}}

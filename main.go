@@ -422,33 +422,53 @@ func run(args []string) error {
 			return err
 		}
 		var (
-			st      TickerState
-			threads []Thread
-			next    []Bead
-			ready   []Bead
-			inbox   []InboxItem
-			wt      map[string]bool
+			st           TickerState
+			threads      []Thread
+			allBeads     []Bead
+			haveAllBeads bool
+			next         []Bead
+			ready        []Bead
+			inbox        []InboxItem
+			wt           map[string]bool
 		)
 		if sections.has(ctxSummary) || sections.has(ctxThreads) || sections.has(ctxLinear) {
 			st = loadState()
 			t := newTicker(cfg, log.New(os.Stderr, "", 0))
+			now := time.Now()
 			// The ticker refreshes PRs; context reads its last pass unless it is down.
 			if runningPID() != 0 {
-				st.LastGH = time.Now()
+				st.LastGH = now
 			}
-			threads, _, err = t.gather(&st, time.Now())
+			threads, allBeads, _, _, _, _, _, err = t.gatherAll(&st, now)
 			if err != nil {
 				return err
 			}
+			haveAllBeads = true
 			if sections.has(ctxThreads) && !*compactFlag {
 				wt = worktreed(cfg, h, threads, st.PRs)
 			}
 		}
-		if sections.has(ctxNext) || sections.has(ctxReady) || (sections.has(ctxSummary) && !*compactFlag) {
-			next, _ = Beads{}.Next()
-		}
-		if sections.has(ctxReady) || (sections.has(ctxSummary) && !*compactFlag) {
-			ready, _ = Beads{}.Ready()
+		needNext := sections.has(ctxNext) || sections.has(ctxReady) || (sections.has(ctxSummary) && !*compactFlag)
+		needReady := sections.has(ctxReady) || (sections.has(ctxSummary) && !*compactFlag)
+		if needNext || needReady {
+			if !haveAllBeads {
+				if needReady {
+					if all, nerr := (Beads{}).NonClosed(); nerr == nil {
+						allBeads = all
+						haveAllBeads = true
+					}
+				} else {
+					next, _ = Beads{}.Next()
+				}
+			}
+			if haveAllBeads {
+				if needNext {
+					next = deriveNextBeads(allBeads)
+				}
+				if needReady {
+					ready = deriveReadyBeads(allBeads, 30)
+				}
+			}
 		}
 		if sections.has(ctxInbox) {
 			inbox, _ = readInbox()
@@ -526,12 +546,16 @@ func run(args []string) error {
 		return err
 	case "verify":
 		st := loadState()
+		loadVerifyStateInto(&st)
 		// The ticker's server: a worker running elsewhere isn't seen otherwise,
 		// and its bead would look unattended.
 		lines, err := verifyPass(cfg, liveVerifyEnv(cfg, h.on(cfg.coordSocket())), &st, pos, *yes, time.Now())
 		fmt.Print(strings.Join(append(lines, ""), "\n"))
 		if *yes && !errors.Is(err, errBudget) {
-			if serr := saveState(st); serr != nil {
+			if serr := saveVerifyState(st); serr != nil {
+				return serr
+			}
+			if serr := saveCoreState(st); serr != nil {
 				return serr
 			}
 		}
@@ -610,12 +634,14 @@ func run(args []string) error {
 			return fmt.Errorf("unknown ticker command %q", pos[0])
 		}
 	case "tick":
-		st := loadState()
+		var store tickerStateStore
+		st := store.load()
 		t := newTicker(cfg, log.New(os.Stderr, "", log.LstdFlags))
 		if err := t.once(&st); err != nil {
 			return err
 		}
-		return saveState(st)
+		_, err := store.save(st)
+		return err
 	case "router":
 		return routerCmd(cfg, pos, os.Stdout)
 	case "startup":
