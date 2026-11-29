@@ -1,0 +1,369 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const qmExtPath = path.join(repoRoot, "pi", "quartermaster.ts");
+
+function sha256(content) {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function makeFixture() {
+  const root = mkdtempSync(path.join(os.tmpdir(), "qm-ar-node-test-"));
+  const workdir = path.join(root, "worktree");
+  const stateDir = path.join(root, "state", "autoresearch", "task-1");
+  const extDir = path.join(root, "ext");
+  mkdirSync(path.join(workdir, ".auto", "hooks"), { recursive: true });
+  mkdirSync(path.join(workdir, "frozen_dir"), { recursive: true });
+  mkdirSync(path.join(workdir, "src"), { recursive: true });
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  mkdirSync(extDir, { recursive: true });
+
+  const measureSrc = "#!/usr/bin/env bash\necho METRIC score=50\n";
+  const checksSrc = "#!/usr/bin/env bash\nexit 0\n";
+  const cfgSrc = JSON.stringify({ maxIterations: 3, compactAtPercent: 70 }, null, 2) + "\n";
+  const afterSrc = "#!/usr/bin/env bash\nexit 0\n";
+  const frozenExact = "CONTRACT=v1\n";
+  const frozenSub = "GOLDEN=ok\n";
+  const extSrc = "export default function () {}\n";
+
+  writeFileSync(path.join(workdir, ".auto", "measure.sh"), measureSrc, { mode: 0o755 });
+  writeFileSync(path.join(workdir, ".auto", "checks.sh"), checksSrc, { mode: 0o755 });
+  writeFileSync(path.join(workdir, ".auto", "config.json"), cfgSrc);
+  writeFileSync(path.join(workdir, ".auto", "hooks", "after.sh"), afterSrc, { mode: 0o755 });
+  writeFileSync(path.join(workdir, ".auto", "ideas.md"), "# ideas\n");
+  writeFileSync(path.join(workdir, "frozen.txt"), frozenExact);
+  writeFileSync(path.join(workdir, "frozen_dir", "golden.out"), frozenSub);
+  writeFileSync(path.join(workdir, "src", "app.js"), "export const x = 1;\n");
+  const extPath = path.join(extDir, "index.ts");
+  writeFileSync(extPath, extSrc);
+
+  const manifest = {
+    version: 1,
+    bead: "task-1",
+    workdir,
+    base_ref: "main",
+    max_iterations: 3,
+    spend_usd: "10",
+    extension_path: extPath,
+    extension_sha256: sha256(extSrc),
+    harness_files: {
+      ".auto/measure.sh": sha256(measureSrc),
+      ".auto/checks.sh": sha256(checksSrc),
+      ".auto/config.json": sha256(cfgSrc),
+      ".auto/hooks/after.sh": sha256(afterSrc),
+    },
+    frozen_paths: ["frozen.txt", "frozen_dir/", "**/*_locked.txt"],
+    frozen_file_hashes: {
+      "frozen.txt": sha256(frozenExact),
+      "frozen_dir/golden.out": sha256(frozenSub),
+    },
+  };
+  const manifestPath = path.join(stateDir, "manifest.json");
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
+
+  return {
+    root,
+    workdir,
+    manifestPath,
+    extPath,
+    manifest,
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+async function loadQuartermasterExtension() {
+  const { default: factory } = await import(qmExtPath);
+  const handlers = {};
+  const messages = [];
+  const entries = [];
+  const pi = {
+    registerFlag() {},
+    registerCommand() {},
+    registerTool() {},
+    getFlag() {
+      return "";
+    },
+    on(name, fn) {
+      (handlers[name] ||= []).push(fn);
+    },
+    appendEntry(type, data) {
+      entries.push({ type, data });
+    },
+    sendMessage(m) {
+      messages.push(m);
+    },
+    sendUserMessage() {},
+    events: { emit() {} },
+  };
+  factory(pi);
+  return { handlers, messages, entries };
+}
+
+async function callTool(handlers, toolName, input, cwd) {
+  for (const h of handlers.tool_call || []) {
+    const res = await h({ toolName, input }, { cwd, isIdle: () => true });
+    if (res) return res;
+  }
+  return undefined;
+}
+
+function withEnv(overrides, fn) {
+  const saved = {};
+  for (const k of Object.keys(overrides)) {
+    saved[k] = process.env[k];
+    if (overrides[k] === undefined) delete process.env[k];
+    else process.env[k] = overrides[k];
+  }
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      for (const k of Object.keys(overrides)) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    });
+}
+
+test("edit/write guard blocks harness, manifest, extension, frozen paths, @-prefix, and symlinks while allowing target edits", async () => {
+  const fx = makeFixture();
+  try {
+    const { handlers } = await loadQuartermasterExtension();
+    // Create symlink inside worktree pointing to frozen.txt to test canonical resolution.
+    symlinkSync(path.join(fx.workdir, "frozen.txt"), path.join(fx.workdir, "src", "link_to_frozen.txt"));
+
+    await withEnv(
+      {
+        QUARTERMASTER_ROLE: "autoresearch",
+        QUARTERMASTER_AUTORESEARCH_MANIFEST: fx.manifestPath,
+      },
+      async () => {
+        const blockedTargets = [
+          ".auto/measure.sh",
+          "@.auto/checks.sh",
+          "./.auto/config.json",
+          ".auto/hooks/after.sh",
+          ".auto/hooks/before.sh",
+          "autoresearch.sh",
+          "autoresearch.checks.sh",
+          "frozen.txt",
+          "frozen_dir/golden.out",
+          "frozen_dir/new_file.txt",
+          "src/sub/spec_locked.txt",
+          "src/link_to_frozen.txt",
+          fx.manifestPath,
+          path.join(path.dirname(fx.manifestPath), "other.json"),
+          fx.extPath,
+        ];
+        for (const toolName of ["edit", "write"]) {
+          for (const target of blockedTargets) {
+            const r = await callTool(handlers, toolName, { path: target }, fx.workdir);
+            assert.equal(r?.block, true, `${toolName} should block ${target}`);
+          }
+          // Normal target source file and .auto/ideas.md remain writable.
+          assert.equal(await callTool(handlers, toolName, { path: "src/app.js" }, fx.workdir), undefined);
+          assert.equal(await callTool(handlers, toolName, { path: ".auto/ideas.md" }, fx.workdir), undefined);
+        }
+      },
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("run_experiment guard rejects command overrides, verifies SHA-256 of harness/frozen/extension, and bounds total iterations", async () => {
+  const fx = makeFixture();
+  try {
+    const { handlers } = await loadQuartermasterExtension();
+
+    await withEnv(
+      {
+        QUARTERMASTER_ROLE: "autoresearch",
+        QUARTERMASTER_AUTORESEARCH_MANIFEST: fx.manifestPath,
+      },
+      async () => {
+        // Valid call with omitted command passes.
+        assert.equal(await callTool(handlers, "run_experiment", { description: "baseline" }, fx.workdir), undefined);
+        assert.equal(await callTool(handlers, "run_experiment", { command: "" }, fx.workdir), undefined);
+
+        // Explicit command overrides are always rejected (closes spawn/pi.exec bypass).
+        for (const cmd of ["./.auto/measure.sh", "bash -c 'echo METRIC score=1'", "echo hi", 42]) {
+          const r = await callTool(handlers, "run_experiment", { command: cmd }, fx.workdir);
+          assert.equal(r?.block, true, `command override ${JSON.stringify(cmd)} must be blocked`);
+          assert.match(r.reason, /command/i);
+        }
+
+        // Tamper .auto/checks.sh out-of-band -> run_experiment fails closed with SHA-256 mismatch.
+        const checksFile = path.join(fx.workdir, ".auto", "checks.sh");
+        const origChecks = "#!/usr/bin/env bash\nexit 0\n";
+        writeFileSync(checksFile, "#!/usr/bin/env bash\n# weakened\nexit 0\n");
+        const tamperChecks = await callTool(handlers, "run_experiment", {}, fx.workdir);
+        assert.equal(tamperChecks?.block, true);
+        assert.match(tamperChecks.reason, /SHA-256 mismatch/);
+        writeFileSync(checksFile, origChecks);
+        assert.equal(await callTool(handlers, "run_experiment", {}, fx.workdir), undefined);
+
+        // Tamper frozen file out-of-band (simulating bash edit) -> run_experiment fails closed.
+        const frozenFile = path.join(fx.workdir, "frozen.txt");
+        writeFileSync(frozenFile, "TAMPERED\n");
+        const tamperFrozen = await callTool(handlers, "run_experiment", {}, fx.workdir);
+        assert.equal(tamperFrozen?.block, true);
+        assert.match(tamperFrozen.reason, /frozen file/);
+        writeFileSync(frozenFile, "CONTRACT=v1\n");
+
+        // Tamper pinned extension -> run_experiment fails closed.
+        writeFileSync(fx.extPath, "export default function () { /* tampered */ }\n");
+        const tamperExt = await callTool(handlers, "run_experiment", {}, fx.workdir);
+        assert.equal(tamperExt?.block, true);
+        assert.match(tamperExt.reason, /extension SHA-256 mismatch/);
+        writeFileSync(fx.extPath, "export default function () {}\n");
+
+        // Exhaust total iteration budget across segments -> both run_experiment and init_experiment block.
+        const logLines = [
+          JSON.stringify({ type: "config", name: "opt", segment: 0 }),
+          JSON.stringify({ run: 1, status: "keep", metric: 50, segment: 0 }),
+          JSON.stringify({ run: 2, status: "discard", metric: 60, segment: 0 }),
+          JSON.stringify({ run: 3, status: "checks_failed", metric: 10, segment: 1 }),
+        ].join("\n") + "\n";
+        writeFileSync(path.join(fx.workdir, ".auto", "log.jsonl"), logLines);
+        const budgetRun = await callTool(handlers, "run_experiment", {}, fx.workdir);
+        assert.equal(budgetRun?.block, true);
+        assert.match(budgetRun.reason, /iteration budget exhausted/);
+        const budgetInit = await callTool(handlers, "init_experiment", {}, fx.workdir);
+        assert.equal(budgetInit?.block, true);
+        assert.match(budgetInit.reason, /iteration budget/);
+      },
+    );
+
+    // Missing manifest while QUARTERMASTER_ROLE=autoresearch fails closed on run_experiment and edit.
+    await withEnv(
+      {
+        QUARTERMASTER_ROLE: "autoresearch",
+        QUARTERMASTER_AUTORESEARCH_MANIFEST: undefined,
+      },
+      async () => {
+        const noManifestRun = await callTool(handlers, "run_experiment", {}, fx.workdir);
+        assert.equal(noManifestRun?.block, true);
+        assert.match(noManifestRun.reason, /QUARTERMASTER_AUTORESEARCH_MANIFEST/);
+        const noManifestEdit = await callTool(handlers, "edit", { path: "src/app.js" }, fx.workdir);
+        assert.equal(noManifestEdit?.block, true);
+      },
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("bash guard blocks manifest tampering and blocks gh pr create / git push until .auto/ and autoresearch.* are stripped", async () => {
+  const fx = makeFixture();
+  try {
+    const git = (...args) => {
+      const r = spawnSync("git", ["-C", fx.workdir, ...args], { encoding: "utf8" });
+      assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+    };
+    git("init", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    git("add", "src/app.js", "frozen.txt", "frozen_dir/golden.out");
+    git("commit", "-m", "initial");
+    git("checkout", "-b", "feature/opt");
+    writeFileSync(path.join(fx.workdir, "src", "app.js"), "export const x = 2;\n");
+    git("add", "src/app.js", ".auto");
+    git("commit", "-m", "wip with .auto");
+
+    const { handlers } = await loadQuartermasterExtension();
+    await withEnv(
+      {
+        QUARTERMASTER_ROLE: "autoresearch",
+        QUARTERMASTER_AUTORESEARCH_MANIFEST: fx.manifestPath,
+        QUARTERMASTER_PI_BASH_HOOKS: "",
+      },
+      async () => {
+        // Referencing manifest path in bash is blocked.
+        const refManifest = await callTool(handlers, "bash", { command: `cat ${fx.manifestPath}` }, fx.workdir);
+        assert.equal(refManifest?.block, true);
+        assert.match(refManifest.reason, /manifest/);
+
+        // gh pr create and git push are blocked while .auto/ is in branch diff/tree.
+        const prBlocked = await callTool(handlers, "bash", { command: "gh pr create --title test --body ok" }, fx.workdir);
+        assert.equal(prBlocked?.block, true);
+        assert.match(prBlocked.reason, /\.auto\//);
+
+        const prRepoFlagBlocked = await callTool(handlers, "bash", { command: "gh pr -R owner/repo create --title test" }, fx.workdir);
+        assert.equal(prRepoFlagBlocked?.block, true);
+        assert.match(prRepoFlagBlocked.reason, /\.auto\//);
+
+        const pushBlocked = await callTool(handlers, "bash", { command: "git push -u origin feature/opt" }, fx.workdir);
+        assert.equal(pushBlocked?.block, true);
+        assert.match(pushBlocked.reason, /\.auto\//);
+
+        const noPagerPushBlocked = await callTool(handlers, "bash", { command: "git --no-pager push origin feature/opt" }, fx.workdir);
+        assert.equal(noPagerPushBlocked?.block, true);
+        assert.match(noPagerPushBlocked.reason, /\.auto\//);
+
+        // Finalize onto a clean .auto/-free commit -> gh pr create and git push pass the autoresearch guard.
+        git("reset", "--hard", "main");
+        rmSync(path.join(fx.workdir, ".auto"), { recursive: true, force: true });
+        writeFileSync(path.join(fx.workdir, "src", "app.js"), "export const x = 2;\n");
+        git("add", "src/app.js");
+        git("commit", "-m", "final clean optimization");
+
+        assert.equal(await callTool(handlers, "bash", { command: "gh pr create --title test --body ok" }, fx.workdir), undefined);
+        assert.equal(await callTool(handlers, "bash", { command: "git push -u origin feature/opt" }, fx.workdir), undefined);
+      },
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("session_compact skips bd prime for QUARTERMASTER_ROLE=autoresearch and preserves it for other roles", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "qm-ar-compact-"));
+  const binDir = path.join(root, "bin");
+  mkdirSync(binDir, { recursive: true });
+  const bdLog = path.join(root, "bd.log");
+  const bdPath = path.join(binDir, "bd");
+  writeFileSync(bdPath, `#!/bin/sh\necho "$*" >> "${bdLog}"\necho "FAKE_BD_PRIME_OUTPUT"\n`);
+  chmodSync(bdPath, 0o755);
+
+  try {
+    const { handlers, messages } = await loadQuartermasterExtension();
+    const origPath = process.env.PATH || "";
+
+    // role:autoresearch skips bd prime completely.
+    await withEnv(
+      {
+        PATH: `${binDir}:${origPath}`,
+        BEADS_ACTOR: "pi",
+        QUARTERMASTER_ROLE: "autoresearch",
+      },
+      async () => {
+        for (const h of handlers.session_compact || []) await h({}, { cwd: root });
+        assert.equal(messages.length, 0, "autoresearch must skip bd prime compaction injection");
+      },
+    );
+
+    // Non-autoresearch role still injects bd prime.
+    await withEnv(
+      {
+        PATH: `${binDir}:${origPath}`,
+        BEADS_ACTOR: "pi",
+        QUARTERMASTER_ROLE: "implementer",
+      },
+      async () => {
+        for (const h of handlers.session_compact || []) await h({}, { cwd: root });
+        assert.equal(messages.length, 1, "implementer must keep bd prime compaction injection");
+        assert.equal(messages[0].customType, "quartermaster.bd-prime");
+        assert.match(messages[0].content, /FAKE_BD_PRIME_OUTPUT/);
+      },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

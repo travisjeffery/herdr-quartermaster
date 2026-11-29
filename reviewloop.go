@@ -619,6 +619,9 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	if b.Status == StatusClosed {
 		return ReviewRequestResult{}, fmt.Errorf("%w: %s is closed", errReviewLoop, id)
 	}
+	if b.HasLabel(autoresearchRunningLabel) {
+		return ReviewRequestResult{}, fmt.Errorf("%w: %s carries %s; finalize onto clean .auto/-free commits and remove %s before requesting review", errReviewLoop, id, autoresearchRunningLabel, autoresearchRunningLabel)
+	}
 	if opts.MaxRounds < 0 || opts.MaxRounds > maxAllowedReviewRounds {
 		return ReviewRequestResult{}, fmt.Errorf("%w: --max-rounds must be 1-%d", errReviewLoop, maxAllowedReviewRounds)
 	}
@@ -643,6 +646,13 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	}
 	if opts.PRURL != "" {
 		info.PRURL = strings.TrimSpace(opts.PRURL)
+	}
+	if isAutoresearchBead(cfg, b) && env.changedFiles != nil {
+		if files, ferr := env.changedFiles(b, info); ferr == nil {
+			if leaks := findAutoresearchArtifacts(files); len(leaks) > 0 {
+				return ReviewRequestResult{}, fmt.Errorf("%w: %s has unfinalized autoresearch artifacts in diff (%s); strip .auto/ and autoresearch.* before review", errReviewLoop, id, strings.Join(leaks, ", "))
+			}
+		}
 	}
 
 	now := env.clock()
@@ -1541,13 +1551,18 @@ func drainPendingReviewerResolves(env reviewLoopTriggerEnv, now time.Time) []str
 	return lines
 }
 
-// checkReviewLoopsPass inspects active implementer threads with either an
-// existing changes_requested review loop or the opt-in review:required label.
-// Whenever a new clean head SHA appears (and current_round < max_rounds), it
-// automatically triggers `review request --spawn` for review:required beads
-// (gated by autonomy class 3 + budget + head-SHA dedup), falling back to one
-// deduplicated review_needed inbox event when auto-trigger is skipped,
-// disabled, or fails.
+func reviewLoopEligibleRole(name string) bool {
+	return name == roleImplementer || name == roleAutoresearch
+}
+
+// checkReviewLoopsPass inspects active implementer/autoresearch threads with
+// either an existing changes_requested review loop or the opt-in review:required
+// label. Beads labelled autoresearch:running are skipped so intermediate .auto/
+// commits never spam review rounds. Whenever a new clean head SHA appears (and
+// current_round < max_rounds), it automatically triggers `review request --spawn`
+// for review:required beads (gated by autonomy class 3 + budget + head-SHA dedup),
+// falling back to one deduplicated review_needed inbox event when auto-trigger is
+// skipped, disabled, or fails.
 func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread, now time.Time) []string {
 	lines := drainPendingReviewerResolves(env, now)
 	for _, th := range threads {
@@ -1555,7 +1570,10 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 		if b.Status == StatusClosed || b.Status == StatusNeedsMe {
 			continue
 		}
-		if role, err := cfg.resolveRoleForBead(b, ""); err != nil || role.Name != roleImplementer {
+		if b.HasLabel(autoresearchRunningLabel) {
+			continue
+		}
+		if role, err := cfg.resolveRoleForBead(b, ""); err != nil || !reviewLoopEligibleRole(role.Name) {
 			continue
 		}
 		st, exists, err := loadReviewLoop(b.ID)

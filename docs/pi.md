@@ -222,7 +222,17 @@ passed with `-e`):
 - **Dialogs.** An extension dialog is reported to herdr as blocked, so the
   thread shows as waiting on you; answer it in the pane.
 - **Compaction.** For a beads worker, `bd prime` goes back into context after
-  a compaction, like Claude Code's PreCompact hook.
+  a compaction, like Claude Code's PreCompact hook — except when
+  `QUARTERMASTER_ROLE=autoresearch`, which skips `bd prime` re-injection so
+  `pi-autoresearch`'s deterministic compaction stays compact.
+- **Autoresearch harness guard (`pi/autoresearch.ts`).** When
+  `QUARTERMASTER_AUTORESEARCH_MANIFEST` or `QUARTERMASTER_ROLE=autoresearch` is
+  set, `tool_call` blocks `edit`/`write` targeting pinned `.auto/` harness files,
+  `frozen_paths`, the manifest itself, or the pinned extension; verifies every
+  SHA-256 digest and rejects explicit `params.command` overrides before every
+  `run_experiment`; enforces cumulative `max_iterations` across segments; and
+  blocks `gh pr create` / `git push` until `.auto/` and `autoresearch.*`
+  artifacts are stripped from the branch diff (see [docs/roles.md](roles.md)).
 - **Structured worker tools (`ask_user`, `report_milestone`).** When the
   extension loads in a worker session (`QUARTERMASTER_BEAD`, `--session-id`, or
   `--quartermaster-control`, and never the coordinator) and `pi.registerTool`

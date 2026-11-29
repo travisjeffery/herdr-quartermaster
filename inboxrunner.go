@@ -1051,8 +1051,11 @@ func evaluateReviewItemEligibility(cfg Config, env inboxRunnerEnv, it InboxItem)
 			if b.Status == StatusClosed || b.Status == StatusNeedsMe {
 				return nil, "review_bead_not_active"
 			}
+			if b.HasLabel(autoresearchRunningLabel) {
+				return nil, "autoresearch_running"
+			}
 			if cfg.Review.autoTriggerEnabled() && b.HasLabel(reviewRequiredLabel) {
-				if role, rerr := cfg.resolveRoleForBead(b, ""); rerr == nil && role.Name == roleImplementer {
+				if role, rerr := cfg.resolveRoleForBead(b, ""); rerr == nil && reviewLoopEligibleRole(role.Name) {
 					lvl, _ := cfg.beadLevel(b, autonomyStopped())
 					if lvl < classHousekeeping {
 						return nil, fmt.Sprintf("review_above_level (C%d > L%d)", classHousekeeping, lvl)
@@ -1370,17 +1373,19 @@ func inboxRunnerCommand(cfg Config, prepare bool, now time.Time) ([]string, erro
 // Herdr pane variables removed so the runner never mistakes itself for a TUI pane.
 func inboxRunnerProcessEnv(cfg Config, kind string, base []string) []string {
 	stripKeys := map[string]bool{
-		"HERDR_ENV":                      true,
-		"HERDR_PANE_ID":                  true,
-		"HERDR_TAB_ID":                   true,
-		"HERDR_WORKSPACE_ID":             true,
-		"HERDR_TERMINAL_ID":              true,
-		"HERDR_PLUGIN_CONTEXT_JSON":      true,
-		"QUARTERMASTER_BEAD":             true,
-		"QUARTERMASTER_EXEC_SOCKET":      true,
-		"QUARTERMASTER_RPC_HANDOFF_FILE": true,
-		"CLAUDECODE":                     true,
-		"BEADS_ACTOR":                    true,
+		"HERDR_ENV":                           true,
+		"HERDR_PANE_ID":                       true,
+		"HERDR_TAB_ID":                        true,
+		"HERDR_WORKSPACE_ID":                  true,
+		"HERDR_TERMINAL_ID":                   true,
+		"HERDR_PLUGIN_CONTEXT_JSON":           true,
+		"QUARTERMASTER_BEAD":                  true,
+		"QUARTERMASTER_ROLE":                  true,
+		"QUARTERMASTER_AUTORESEARCH_MANIFEST": true,
+		"QUARTERMASTER_EXEC_SOCKET":           true,
+		"QUARTERMASTER_RPC_HANDOFF_FILE":      true,
+		"CLAUDECODE":                          true,
+		"BEADS_ACTOR":                         true,
 	}
 	if cfg.BeadsDir != "" {
 		stripKeys["BEADS_DIR"] = true
