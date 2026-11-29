@@ -37,7 +37,15 @@ type Config struct {
 	CoordinatorAgent string `toml:"coordinator_agent"`
 	CoordinatorName  string `toml:"coordinator_name"`
 	TickSeconds      int    `toml:"tick_seconds"`
-	GHSeconds        int    `toml:"gh_seconds"`
+	// GHSeconds is how often the ticker polls GitHub PRs and Actions runs
+	// (default 60s; positive values clamp to >=30s; explicit 0 disables
+	// periodic gh polling).
+	GHSeconds    int `toml:"gh_seconds"`
+	ghSecondsSet bool
+	// Forge selects the git forge integration: "github" (or "", the default
+	// for backwards compatibility), "none" (disabled), or "auto" (enables
+	// GitHub per repository when its origin remote points at GitHub).
+	Forge string `toml:"forge"`
 	// A pane must have been idle this long before the ticker types into it:
 	// on Herdr 0.9.1 a prompt merges with whatever the user has half-typed.
 	IdleSeconds int  `toml:"idle_seconds"`
@@ -1261,8 +1269,15 @@ func loadConfig() (Config, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return cfg, err
 	}
+	cfg.ghSecondsSet = md.IsDefined("gh_seconds")
+	if cfg.GHSeconds < 0 {
+		return cfg, fmt.Errorf("gh_seconds %d is negative; use 0 to disable periodic gh polling", cfg.GHSeconds)
+	}
 	cfg.Operator = strings.TrimSpace(cfg.Operator)
 	if err := cfg.validateOperator(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateForge(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateTracker(); err != nil {
@@ -1414,8 +1429,165 @@ func (c Config) coordSocket() string {
 	return defaultHerdrSocket()
 }
 
+const (
+	forgeGitHub = "github"
+	forgeNone   = "none"
+	forgeAuto   = "auto"
+)
+
+func (c Config) validateForge() error {
+	switch c.Forge {
+	case "", forgeGitHub, forgeNone, forgeAuto:
+		return nil
+	default:
+		return fmt.Errorf("unknown forge %q (github, none, or auto)", c.Forge)
+	}
+}
+
+// forgeMode returns the normalized forge mode: "github" (default when unset),
+// "none", or "auto". Unknown values fail closed as "none".
+func (c Config) forgeMode() string {
+	switch c.Forge {
+	case "", forgeGitHub:
+		return forgeGitHub
+	case forgeNone:
+		return forgeNone
+	case forgeAuto:
+		return forgeAuto
+	default:
+		return forgeNone
+	}
+}
+
+// forgeEnabled reports whether GitHub forge integration may run (false when
+// forge = "none").
+func (c Config) forgeEnabled() bool {
+	return c.forgeMode() != forgeNone
+}
+
+// isGitHubRemoteURL reports whether a git remote URL points to a GitHub host
+// (github.com, ssh.github.com, or *.ghe.com). Local paths, file:// URLs, and
+// non-GitHub hosts (GitLab, Bitbucket, Gerrit, etc.) return false.
+func isGitHubRemoteURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	var host string
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return false
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "ssh", "git":
+			host = u.Hostname()
+		default:
+			return false
+		}
+	} else {
+		// SCP-like syntax: [user@]host:path (reject local paths with '/' or '\' before ':').
+		colon := strings.IndexByte(s, ':')
+		if colon <= 0 || colon == len(s)-1 {
+			return false
+		}
+		left := s[:colon]
+		if strings.ContainsAny(left, `/\`) {
+			return false
+		}
+		if at := strings.LastIndexByte(left, '@'); at >= 0 {
+			left = left[at+1:]
+		}
+		host = left
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return host == "github.com" || host == "ssh.github.com" || (len(host) > len(".ghe.com") && strings.HasSuffix(host, ".ghe.com"))
+}
+
+// repoUsesGitHub reports whether repoDir should use GitHub forge integration:
+// "github" (or "") -> true; "none" -> false; "auto" -> inspects `git remote
+// get-url origin` for a GitHub host, returning false cleanly if absent or
+// non-GitHub.
+func (c Config) repoUsesGitHub(repoDir string) bool {
+	switch c.forgeMode() {
+	case forgeGitHub:
+		return true
+	case forgeNone:
+		return false
+	case forgeAuto:
+		dir := strings.TrimSpace(expandHome(repoDir))
+		if dir == "" {
+			return false
+		}
+		out, err := gitRun(dir, "remote", "get-url", "origin")
+		if err != nil {
+			return false
+		}
+		return isGitHubRemoteURL(out)
+	default:
+		return false
+	}
+}
+
+// githubRepos returns the configured repositories that use GitHub under c.Forge.
+func (c Config) githubRepos() []string {
+	switch c.forgeMode() {
+	case forgeNone:
+		return nil
+	case forgeGitHub:
+		return c.allRepos()
+	case forgeAuto:
+		var candidates []string
+		if strings.TrimSpace(c.Repo) != "" {
+			candidates = append(candidates, filepath.Clean(c.Repo))
+		}
+		for _, name := range slices.Sorted(maps.Keys(c.Repos)) {
+			if strings.TrimSpace(c.Repos[name]) == "" {
+				continue
+			}
+			if p := filepath.Clean(c.Repos[name]); !slices.Contains(candidates, p) {
+				candidates = append(candidates, p)
+			}
+		}
+		var out []string
+		for _, repo := range candidates {
+			if c.repoUsesGitHub(repo) {
+				out = append(out, repo)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// anyRepoUsesGitHub reports whether at least one configured repository uses
+// GitHub under c.Forge.
+func (c Config) anyRepoUsesGitHub() bool {
+	switch c.forgeMode() {
+	case forgeGitHub:
+		return true
+	case forgeAuto:
+		return len(c.githubRepos()) > 0
+	default:
+		return false
+	}
+}
+
+// ghPollingEnabled reports whether periodic gh polling is enabled for at least
+// one configured repository.
+func (c Config) ghPollingEnabled() bool {
+	return c.forgeEnabled() && c.ghEvery() > 0 && c.anyRepoUsesGitHub()
+}
+
 func (c Config) tick() time.Duration { return time.Duration(max(c.TickSeconds, 5)) * time.Second }
 func (c Config) ghEvery() time.Duration {
+	if c.ghSecondsSet && c.GHSeconds == 0 {
+		return 0
+	}
+	if c.GHSeconds <= 0 {
+		return 60 * time.Second
+	}
 	return time.Duration(max(c.GHSeconds, 30)) * time.Second
 }
 func (c Config) verifyEvery() time.Duration {

@@ -119,14 +119,22 @@ func liveVerifyEnv(cfg Config, h Herdr) verifyEnv {
 		},
 		grep: gitGrep,
 		head: func(repo string) (string, error) {
-			if _, err := gitRun(repo, "fetch", "--quiet", "origin", cfg.BaseBranch); err != nil {
-				return "", err
+			if _, err := gitRun(repo, "remote", "get-url", "origin"); err == nil {
+				if _, err := gitRun(repo, "fetch", "--quiet", "origin", cfg.BaseBranch); err != nil {
+					return "", err
+				}
+				out, err := gitRun(repo, "rev-parse", "origin/"+cfg.BaseBranch)
+				return strings.TrimSpace(out), err
 			}
-			out, err := gitRun(repo, "rev-parse", "origin/"+cfg.BaseBranch)
+			out, err := gitRun(repo, "rev-parse", cfg.BaseBranch)
 			return strings.TrimSpace(out), err
 		},
 		revAt: func(repo string, at time.Time) (string, error) {
-			out, err := gitRun(repo, "rev-list", "-1", "--before="+at.Format(time.RFC3339), "origin/"+cfg.BaseBranch)
+			ref := "origin/" + cfg.BaseBranch
+			if _, err := gitRun(repo, "remote", "get-url", "origin"); err != nil {
+				ref = cfg.BaseBranch
+			}
+			out, err := gitRun(repo, "rev-list", "-1", "--before="+at.Format(time.RFC3339), ref)
 			return strings.TrimSpace(out), err
 		},
 		runView: func(url string) (Run, error) {
@@ -722,15 +730,16 @@ func verifyCandidates(beads []Bead, live map[string]bool, marks map[string]Verif
 // verifyWork is one bead's place in a pass: what changed and what that costs
 // in GitHub calls.
 type verifyWork struct {
-	b    Bead
-	m    VerifyMark
-	repo string
-	key  string
-	urls []string
-	full bool
-	code bool    // main moved: re-grep (d) at the new head
-	run  bool    // look for a later pass of (d)'s failed run
-	refs []prRef // newly merged PRs that mention it
+	b      Bead
+	m      VerifyMark
+	repo   string
+	key    string
+	urls   []string
+	skipGH bool // GitHub forge disabled for repo: skip PR/ref/Actions probes
+	full   bool
+	code   bool    // main moved: re-grep (d) at the new head
+	run    bool    // look for a later pass of (d)'s failed run
+	refs   []prRef // newly merged PRs that mention it
 }
 
 func prSig(urls []string, prs map[string]prRef) string {
@@ -751,6 +760,9 @@ func linearSig(key string, issues map[string]linearIssue) string {
 // cost is the GitHub calls a bead's work needs beyond the pass's own query: a
 // full check searches for its mentions and looks up its failed run.
 func (w verifyWork) cost() int {
+	if w.skipGH {
+		return 0
+	}
 	n := 0
 	if w.full {
 		n++
@@ -790,24 +802,31 @@ func mentions(pr prRef, id, key string) bool {
 // nothing more; a moved default branch re-greps a bug's code, which is local;
 // a bug whose quoted code is gone keeps watching its failed workflow. Beads
 // past the per-pass cap of GitHub calls wait for the next pass, unless named.
-func plan(cfg Config, cands []Bead, marks map[string]VerifyMark, mains map[string]string, issues map[string]linearIssue, prs map[string]prRef, merged map[string][]prRef, named bool, now time.Time) (work, deferred []verifyWork) {
+func plan(cfg Config, cands []Bead, marks map[string]VerifyMark, mains map[string]string, issues map[string]linearIssue, prs map[string]prRef, merged map[string][]prRef, usesGH func(string) bool, named bool, now time.Time) (work, deferred []verifyWork) {
 	used := 0
 	for _, b := range cands {
 		m := marks[b.ID]
-		w := verifyWork{b: b, m: m, repo: cfg.repoFor(b), key: cfg.linearKey(b)}
+		repo := cfg.repoFor(b)
+		skipGH := !usesGH(repo)
+		w := verifyWork{b: b, m: m, repo: repo, key: cfg.linearKey(b), skipGH: skipGH}
 		w.full = named || m.At.IsZero() || !m.Updated.Equal(b.UpdatedAt) || now.Sub(m.FullAt) >= fullEvery
 		bug := b.Type == "bug"
 		w.code = bug && !w.full && len(m.Present) > 0 && mains[w.repo] != "" && mains[w.repo] != m.Main
-		w.run = bug && ((w.full && len(NotedRuns(b.Notes)) > 0) || (!w.full && len(m.Gone) > 0 && m.FailedRun != nil && !m.Evidence[evGone].Strong))
-		for _, pr := range merged[w.repo] {
-			if !pr.MergedAt.Before(b.CreatedAt) && !slices.Contains(m.Refs, pr.URL) && mentions(pr, b.ID, w.key) {
-				w.refs = append(w.refs, pr)
+		w.run = bug && !w.skipGH && ((w.full && len(NotedRuns(b.Notes)) > 0) || (!w.full && len(m.Gone) > 0 && m.FailedRun != nil && !m.Evidence[evGone].Strong))
+		if !w.skipGH {
+			for _, pr := range merged[w.repo] {
+				if !pr.MergedAt.Before(b.CreatedAt) && !slices.Contains(m.Refs, pr.URL) && mentions(pr, b.ID, w.key) {
+					w.refs = append(w.refs, pr)
+				}
 			}
 		}
 		if !w.full {
 			w.b.Description = m.Desc
-			w.urls = NotedPRs(b.Notes + "\n" + m.Desc)
-			if !w.code && !w.run && len(w.refs) == 0 && linearSig(w.key, issues) == m.Linear && prSig(w.urls, prs) == m.PRs {
+			if !w.skipGH {
+				w.urls = NotedPRs(b.Notes + "\n" + m.Desc)
+			}
+			staleGH := w.skipGH && (m.PRs != "" || len(m.Refs) > 0 || m.FailedRun != nil || m.Evidence[evPR].Class != "" || m.Evidence[evRefs].Class != "")
+			if !staleGH && !w.code && !w.run && len(w.refs) == 0 && linearSig(w.key, issues) == m.Linear && prSig(w.urls, prs) == m.PRs {
 				continue
 			}
 		}
@@ -825,25 +844,13 @@ func plan(cfg Config, cands []Bead, marks map[string]VerifyMark, mains map[strin
 // flags them and caches what it found in st. Without act it changes nothing
 // and returns every verdict; with act, only the verdicts that changed.
 func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bool, now time.Time) ([]string, error) {
-	left, err := env.graphqlLeft()
-	if err == nil && act {
-		st.GHLeft, st.GHLeftAt = left, now
+	marks := maps.Clone(st.Verified)
+	if marks == nil {
+		marks = map[string]VerifyMark{}
 	}
-	if err == nil && left < cfg.GHMinRemaining {
-		return []string{fmt.Sprintf("verify skipped: %d GitHub GraphQL points left, below gh_min_remaining %d", left, cfg.GHMinRemaining)}, errBudget
-	}
-	marks, repos := st.Verified, st.VerifyRepos
-	if !act || marks == nil {
-		marks = maps.Clone(st.Verified)
-		if marks == nil {
-			marks = map[string]VerifyMark{}
-		}
-	}
-	if !act || repos == nil {
-		repos = maps.Clone(st.VerifyRepos)
-		if repos == nil {
-			repos = map[string]VerifyRepo{}
-		}
+	repos := maps.Clone(st.VerifyRepos)
+	if repos == nil {
+		repos = map[string]VerifyRepo{}
 	}
 	cands, children, err := listVerify(cfg, env, marks, ids, now)
 	if err != nil || len(cands) == 0 {
@@ -851,6 +858,31 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 			return []string{"verify: no stale beads"}, nil
 		}
 		return nil, err
+	}
+
+	repoGH := map[string]bool{}
+	usesGH := func(repo string) bool {
+		if v, ok := repoGH[repo]; ok {
+			return v
+		}
+		v := cfg.repoUsesGitHub(repo)
+		repoGH[repo] = v
+		return v
+	}
+	anyGH := false
+	for _, b := range cands {
+		if usesGH(cfg.repoFor(b)) {
+			anyGH = true
+		}
+	}
+	if anyGH && env.graphqlLeft != nil {
+		left, err := env.graphqlLeft()
+		if err == nil && act {
+			st.GHLeft, st.GHLeftAt = left, now
+		}
+		if err == nil && left < cfg.GHMinRemaining {
+			return []string{fmt.Sprintf("verify skipped: %d GitHub GraphQL points left, below gh_min_remaining %d", left, cfg.GHMinRemaining)}, errBudget
+		}
 	}
 
 	// One query probes every candidate's Linear issue; one GitHub query every
@@ -862,7 +894,9 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 		if k := cfg.linearKey(b); k != "" && !slices.Contains(keys, k) {
 			keys = append(keys, k)
 		}
-		urls = append(urls, NotedPRs(b.Notes+"\n"+marks[b.ID].Desc)...)
+		if usesGH(cfg.repoFor(b)) {
+			urls = append(urls, NotedPRs(b.Notes+"\n"+marks[b.ID].Desc)...)
+		}
 	}
 	issues := map[string]linearIssue{}
 	if cfg.linearEnabled() && len(keys) > 0 {
@@ -882,6 +916,9 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 			lines = append(lines, fmt.Sprintf("verify: %s head: %v", repo, err))
 			continue
 		}
+		if !usesGH(repo) {
+			continue
+		}
 		r := repos[repo]
 		if slug := env.slug(repo); slug != "" && !r.Searched.IsZero() && mains[repo] != r.Head {
 			a := fmt.Sprintf("r%d", len(repoSearch))
@@ -889,16 +926,23 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 			searches[a] = fmt.Sprintf("repo:%s is:pr is:merged merged:>=%s", slug, r.Searched.Add(-searchOverlap).UTC().Format(time.RFC3339))
 		}
 	}
-	prs, found, err := env.github(slices.Compact(slices.Sorted(slices.Values(urls))), searches)
-	if err != nil {
-		return lines, fmt.Errorf("verify: github: %w", err)
+	prs := map[string]prRef{}
+	found := map[string][]prRef{}
+	if len(urls) > 0 || len(searches) > 0 {
+		prs, found, err = env.github(slices.Compact(slices.Sorted(slices.Values(urls))), searches)
+		if err != nil {
+			return lines, fmt.Errorf("verify: github: %w", err)
+		}
+		if prs == nil {
+			prs = map[string]prRef{}
+		}
 	}
 	merged := map[string][]prRef{}
 	for a, repo := range repoSearch {
 		merged[repo] = found[a]
 	}
 
-	work, deferred := plan(cfg, cands, marks, mains, issues, prs, merged, len(ids) > 0, now)
+	work, deferred := plan(cfg, cands, marks, mains, issues, prs, merged, usesGH, len(ids) > 0, now)
 	searches = map[string]string{}
 	for i := range work {
 		w := &work[i]
@@ -910,6 +954,9 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 			return lines, err
 		}
 		w.b.Description = full.Description
+		if w.skipGH {
+			continue
+		}
 		w.urls = NotedPRs(w.b.Notes + "\n" + w.b.Description)
 		if slug := env.slug(w.repo); slug != "" {
 			searches[fmt.Sprintf("s%d", i)] = verifySearch(slug, w.b, w.key)
@@ -918,6 +965,9 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 	// Linked PRs only in a description just loaded weren't probed yet.
 	var more []string
 	for _, w := range work {
+		if w.skipGH {
+			continue
+		}
 		for _, u := range w.urls {
 			if _, ok := prs[u]; !ok && !slices.Contains(more, u) {
 				more = append(more, u)
@@ -955,6 +1005,9 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 		}
 	}
 	for i, w := range work {
+		if w.skipGH {
+			continue
+		}
 		for _, pr := range append(found[fmt.Sprintf("s%d", i)], w.refs...) {
 			count(w.b.ID, pr.URL)
 		}
@@ -981,17 +1034,24 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 		} else {
 			set(evLinear, nil)
 		}
-		set(evPR, prEvidence(w.b, w.urls, prs, cfg.BranchPrefix))
-		refs := w.refs
-		if w.full {
-			refs = append(found[fmt.Sprintf("s%d", i)], refs...)
-		}
-		for _, pr := range refs {
-			if pr.State == "MERGED" && !pr.MergedAt.Before(w.b.CreatedAt) && !slices.Contains(w.urls, pr.URL) && !slices.Contains(m.Refs, pr.URL) {
-				m.Refs = append(m.Refs, pr.URL)
+		if w.skipGH {
+			set(evPR, nil)
+			m.Refs = nil
+			m.FailedRun = nil
+			set(evRefs, nil)
+		} else {
+			set(evPR, prEvidence(w.b, w.urls, prs, cfg.BranchPrefix))
+			refs := w.refs
+			if w.full {
+				refs = append(found[fmt.Sprintf("s%d", i)], refs...)
 			}
+			for _, pr := range refs {
+				if pr.State == "MERGED" && !pr.MergedAt.Before(w.b.CreatedAt) && !slices.Contains(w.urls, pr.URL) && !slices.Contains(m.Refs, pr.URL) {
+					m.Refs = append(m.Refs, pr.URL)
+				}
+			}
+			set(evRefs, refEvidence(m.Refs, sharers))
 		}
-		set(evRefs, refEvidence(m.Refs, sharers))
 		if w.b.Type == "bug" && (w.full || w.code || w.run) {
 			gone, err := updateGone(env, &m, w, mains[w.repo])
 			if err != nil {
@@ -1062,7 +1122,7 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 			continue
 		}
 		r := repos[repo]
-		if r.Searched.IsZero() || r.Head != head {
+		if usesGH(repo) && (r.Searched.IsZero() || r.Head != head) {
 			r.Searched = now
 		}
 		r.Head = head
@@ -1188,11 +1248,13 @@ func updateGone(env verifyEnv, m *VerifyMark, w verifyWork, head string) ([]evid
 			return nil, err
 		}
 		m.Present, m.FailedRun = present, nil
-		// The latest failure: a pass after an older one proves nothing while a
-		// later run still fails.
-		for _, u := range NotedRuns(w.b.Notes) {
-			if r, err := env.runView(u); err == nil && runFailed(r) && (m.FailedRun == nil || r.CreatedAt.After(m.FailedRun.CreatedAt)) {
-				m.FailedRun = &r
+		if !w.skipGH {
+			// The latest failure: a pass after an older one proves nothing while a
+			// later run still fails.
+			for _, u := range NotedRuns(w.b.Notes) {
+				if r, err := env.runView(u); err == nil && runFailed(r) && (m.FailedRun == nil || r.CreatedAt.After(m.FailedRun.CreatedAt)) {
+					m.FailedRun = &r
+				}
 			}
 		}
 	}
@@ -1219,7 +1281,7 @@ func updateGone(env verifyEnv, m *VerifyMark, w verifyWork, head string) ([]evid
 		return []evidence{prev}, nil
 	}
 	e := evidence{Class: evGone, Detail: fmt.Sprintf("%q no longer on main", m.Gone)}
-	if m.FailedRun != nil {
+	if !w.skipGH && m.FailedRun != nil {
 		later, ok, err := env.laterPass(*m.FailedRun)
 		if err != nil {
 			return nil, err

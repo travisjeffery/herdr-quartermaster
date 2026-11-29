@@ -54,7 +54,11 @@ type Intervals struct {
 }
 
 func intervalsOf(cfg Config) Intervals {
-	return Intervals{Tick: cfg.tick(), GH: cfg.ghEvery(), Verify: cfg.verifyEvery()}
+	gh := cfg.ghEvery()
+	if !cfg.ghPollingEnabled() {
+		gh = 0
+	}
+	return Intervals{Tick: cfg.tick(), GH: gh, Verify: cfg.verifyEvery()}
 }
 
 func statePath() string { return filepath.Join(stateDir(), "state.json") }
@@ -167,11 +171,31 @@ func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Bead, map
 	}
 	var freshPRs, knownPRs map[string]PR
 	ghRefreshed := false
-	if now.Sub(st.LastGH) >= t.cfg.ghEvery() {
-		freshPRs, knownPRs = t.refreshPRs(st, active)
-		t.refreshRuns(st, active)
-		st.LastGH = now
-		ghRefreshed = true
+	every := t.cfg.ghEvery()
+	if !t.cfg.forgeEnabled() || every <= 0 {
+		st.GHFailingIn = nil
+		st.GHFailingFor = time.Time{}
+	} else if now.Sub(st.LastGH) >= every {
+		ghRepos := t.cfg.githubRepos()
+		if len(ghRepos) == 0 {
+			st.GHFailingIn = nil
+			st.GHFailingFor = time.Time{}
+		} else {
+			ghSet := make(map[string]bool, len(ghRepos))
+			for _, r := range ghRepos {
+				ghSet[r] = true
+			}
+			var ghActive []Bead
+			for _, b := range active {
+				if ghSet[filepath.Clean(t.cfg.repoFor(b))] {
+					ghActive = append(ghActive, b)
+				}
+			}
+			freshPRs, knownPRs = t.refreshPRsFor(st, ghActive, ghRepos)
+			t.refreshRuns(st, ghActive)
+			st.LastGH = now
+			ghRefreshed = true
+		}
 	}
 	threads := make([]Thread, 0, len(active))
 	for _, b := range active {
@@ -195,39 +219,71 @@ func threadForAt(cfg Config, st TickerState, b Bead, byName map[string]Agent, no
 	if a, ok := byName[agentName(b.ID)]; ok {
 		th.Agent = &a
 	}
-	// PRs already holds the canonical selection with detailed evidence. Do
-	// not promote a light Noted lookup after a failed detail fetch: it would
-	// establish a false zero-review baseline for the next successful pass.
-	if pr, ok := st.PRs[b.ID]; ok {
-		// The ticker reloads its state every tick. Preserve a successful
-		// observation between polls, but never indefinitely (or after a
-		// failed refresh, which clears the gate in gatePRs).
-		if pr.Gate != nil {
-			age := now.Sub(pr.Gate.At)
-			if age < 0 || age > 2*cfg.ghEvery() {
-				pr.Gate, pr.DetailsFresh = nil, false
+	if cfg.forgeEnabled() {
+		// PRs already holds the canonical selection with detailed evidence. Do
+		// not promote a light Noted lookup after a failed detail fetch: it would
+		// establish a false zero-review baseline for the next successful pass.
+		if pr, ok := st.PRs[b.ID]; ok {
+			// The ticker reloads its state every tick. Preserve a successful
+			// observation between polls, but never indefinitely (or after a
+			// failed refresh, which clears the gate in gatePRs).
+			if pr.Gate != nil {
+				age := now.Sub(pr.Gate.At)
+				if every := cfg.ghEvery(); every <= 0 || age < 0 || age > 2*every {
+					pr.Gate, pr.DetailsFresh = nil, false
+				}
 			}
+			policy := tickerMergePolicy(cfg, b, pr)
+			pr.Policy = &policy
+			th.PR = &pr
+			th.Checks = summarizeChecksWith(pr.Checks, cfg.IgnoreChecks)
+			th.Reviews = reviewsNotBy(pr.Reviews, st.Login)
+			th.BotReviews = botReviews(pr.Reviews)
 		}
-		policy := tickerMergePolicy(cfg, b, pr)
-		pr.Policy = &policy
-		th.PR = &pr
-		th.Checks = summarizeChecksWith(pr.Checks, cfg.IgnoreChecks)
-		th.Reviews = reviewsNotBy(pr.Reviews, st.Login)
-		th.BotReviews = botReviews(pr.Reviews)
+		th.Merged = st.MergedPRs[b.ID]
+		th.Runs = st.Runs[b.ID]
 	}
-	th.Merged = st.MergedPRs[b.ID]
-	th.Runs = st.Runs[b.ID]
 	th = restoreThreadEvidence(th, st.Threads[b.ID])
 	return th.derive()
 }
 
 func (t Ticker) refreshPRs(st *TickerState, active []Bead) (map[string]PR, map[string]PR) {
+	if !t.cfg.forgeEnabled() {
+		st.GHFailingIn = nil
+		st.GHFailingFor = time.Time{}
+		return nil, nil
+	}
+	ghRepos := t.cfg.githubRepos()
+	if len(ghRepos) == 0 {
+		st.GHFailingIn = nil
+		st.GHFailingFor = time.Time{}
+		return nil, nil
+	}
+	ghSet := make(map[string]bool, len(ghRepos))
+	for _, r := range ghRepos {
+		ghSet[r] = true
+	}
+	var ghActive []Bead
+	for _, b := range active {
+		if ghSet[filepath.Clean(t.cfg.repoFor(b))] {
+			ghActive = append(ghActive, b)
+		}
+	}
+	return t.refreshPRsFor(st, ghActive, ghRepos)
+}
+
+func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) (map[string]PR, map[string]PR) {
+	if len(ghRepos) == 0 {
+		st.GHFailingIn = nil
+		st.GHFailingFor = time.Time{}
+		return nil, nil
+	}
 	if st.Login == "" {
 		st.Login = t.gh.Login()
 	}
 	mine := map[string][]PR{}
 	st.GHFailingIn = nil
-	for _, repo := range t.cfg.allRepos() {
+	for _, repo := range ghRepos {
 		prs, err := GH{repo: repo}.Mine()
 		if err != nil {
 			t.log.Printf("gh %s: %v", repo, err)
@@ -239,7 +295,7 @@ func (t Ticker) refreshPRs(st *TickerState, active []Bead) (map[string]PR, map[s
 	if len(st.GHFailingIn) == 0 {
 		st.GHFailingFor = time.Time{}
 	} else if st.GHFailingFor.IsZero() {
-		st.GHFailingFor = time.Now()
+		st.GHFailingFor = t.clock()
 	}
 	inList := map[string]PR{}
 	for _, list := range mine {
@@ -407,6 +463,10 @@ func eachLimit(n, limit int, f func(int)) {
 // gate; cached approvals or thread counts are not evidence that the current PR
 // is still safe to merge or free of unresolved review threads.
 func (t Ticker) gatePRs(prs map[string]PR) {
+	if !t.cfg.forgeEnabled() {
+		applyGates(prs, nil)
+		return
+	}
 	var want []PR
 	for _, pr := range prs {
 		c := summarizeChecksWith(pr.Checks, t.cfg.IgnoreChecks)

@@ -550,7 +550,11 @@ func formatHandoffNote(h ShiftHandoff, artifactPath string) string {
 }
 
 func buildShiftBrief(b Bead, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string) string {
-	base := briefForRole(b, role, h.Branch, h.Workdir, h.RepoRef, linear, globalInstr, roleInstr)
+	return buildShiftBriefWithForge(b, role, h, artifactPath, linear, globalInstr, roleInstr, true)
+}
+
+func buildShiftBriefWithForge(b Bead, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string, useGitHub bool) string {
+	base := briefForRoleWithForge(b, role, h.Branch, h.Workdir, h.RepoRef, linear, globalInstr, roleInstr, useGitHub)
 	var s strings.Builder
 	s.WriteString(base)
 	fmt.Fprintf(&s, "\n## Shift Handoff (Shift #%d — Fresh Context)\n\n", h.ShiftNumber)
@@ -595,7 +599,7 @@ func buildShiftBrief(b Bead, role EffectiveRole, h ShiftHandoff, artifactPath, l
 			fmt.Fprintf(&s, "- %s\n", c)
 		}
 	}
-	if h.PR != nil {
+	if useGitHub && h.PR != nil {
 		s.WriteString("\n### Pull request\n")
 		fmt.Fprintf(&s, "- %s", h.PR.URL)
 		if h.PR.State != "" {
@@ -732,9 +736,10 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		wtWorkspaceID string
 		gitInfo       shiftGitInfo
 	)
+	useGitHub := cfg.repoUsesGitHub(cfg.repoFor(b))
 	var knownPR PR
 	hasPR := false
-	if env.loadPR != nil {
+	if useGitHub && env.loadPR != nil {
 		knownPR, hasPR = env.loadPR(id)
 	}
 	prsMap := map[string]PR{}
@@ -918,16 +923,18 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		handoff.PreviousPaneID = curAgent.PaneID
 		handoff.PreviousSession = curAgent.Session.Value
 	}
-	if hasPR && knownPR.URL != "" {
-		handoff.PR = &ShiftPRSummary{
-			Number:         knownPR.Number,
-			URL:            knownPR.URL,
-			State:          knownPR.State,
-			ReviewDecision: knownPR.ReviewDecision,
-			HeadSHA:        knownPR.HeadSHA,
+	if useGitHub {
+		if hasPR && knownPR.URL != "" {
+			handoff.PR = &ShiftPRSummary{
+				Number:         knownPR.Number,
+				URL:            knownPR.URL,
+				State:          knownPR.State,
+				ReviewDecision: knownPR.ReviewDecision,
+				HeadSHA:        knownPR.HeadSHA,
+			}
+		} else if noted := deliveryNotedPRs(b.Notes); len(noted) > 0 {
+			handoff.PR = &ShiftPRSummary{URL: noted[len(noted)-1]}
 		}
-	} else if noted := deliveryNotedPRs(b.Notes); len(noted) > 0 {
-		handoff.PR = &ShiftPRSummary{URL: noted[len(noted)-1]}
 	}
 	if env.loadReview != nil {
 		if rloop, ok, rerr := env.loadReview(id); rerr == nil && ok {
@@ -1011,7 +1018,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		_ = env.runPane(host, pane, envCmd)
 	}
 
-	briefText := buildShiftBrief(b, role, handoff, artifactPath, cfg.linearKey(b), readInstructions(), roleInstr)
+	briefText := buildShiftBriefWithForge(b, role, handoff, artifactPath, cfg.linearKey(b), readInstructions(), roleInstr, useGitHub)
 
 	if env.startAgent == nil {
 		return ShiftResult{}, fmt.Errorf("%w: agent launcher unavailable", errShift)

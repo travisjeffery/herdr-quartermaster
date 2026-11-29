@@ -554,13 +554,17 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 
 func contextWarnings(cfg Config, threads []Thread, next, ready []Bead, st TickerState) []string {
 	var out []string
-	if !st.GHFailingFor.IsZero() {
-		out = append(out, fmt.Sprintf("gh has been failing since %s (%s); PR state below is stale.", st.GHFailingFor.Format(time.Kitchen), strings.Join(st.GHFailingIn, ", ")))
+	if failing, ok := cfg.ghFailingRepos(st); ok {
+		out = append(out, fmt.Sprintf("gh has been failing since %s (%s); PR state below is stale.", st.GHFailingFor.Format(time.Kitchen), strings.Join(failing, ", ")))
 	}
 	out = append(out, unknownRepos(cfg, threads, next, ready)...)
 	out = append(out, unknownRoles(cfg, threads, next, ready)...)
 	if pid := runningPID(); pid == 0 {
-		out = append(out, "the ticker is not running (`quartermaster ticker start`); nothing follows PRs or updates the sidebar.")
+		if cfg.ghPollingEnabled() {
+			out = append(out, "the ticker is not running (`quartermaster ticker start`); nothing follows PRs or updates the sidebar.")
+		} else {
+			out = append(out, "the ticker is not running (`quartermaster ticker start`); nothing updates the sidebar or watches threads.")
+		}
 	} else if w := socketWarning(runningSocket(), cfg.coordSocket(), os.Getenv("HERDR_SOCKET_PATH")); w != "" {
 		out = append(out, w+".")
 	}
