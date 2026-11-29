@@ -22,14 +22,14 @@ func TestDemoScreenshots(t *testing.T) {
 	if dir == "" {
 		t.Skip("set QM_DEMO_DIR to write the demo screenshots (scripts/demo/screenshots.sh)")
 	}
-	m := demoBoard()
-	const w = 100
+	m := demoBoard(t)
+	const w = 116
 	// The list, with the thread that waits on a command selected: its command
 	// shows in the status line.
 	selectBead(t, m, "notes-m3d")
 	writeDemo(t, dir, "board", renderBoard(m, w, 30), w, 30)
 
-	// The detail pane on the thread with a question for you.
+	// The detail pane on the thread with a structured question for you.
 	selectBead(t, m, "notes-7qk")
 	m.view = viewDetail
 	r := m.sel()
@@ -55,8 +55,8 @@ func TestDemoRecording(t *testing.T) {
 	if err := os.MkdirAll(frames, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	const w, h = 100, 30
-	m := demoBoard()
+	const w, h = 116, 30
+	m := demoBoard(t)
 	n := 0
 	frame := func() {
 		n++
@@ -66,7 +66,7 @@ func TestDemoRecording(t *testing.T) {
 		for _, k := range ks {
 			press(t, m, k)
 			if r := m.sel(); r != nil && m.view == viewDetail {
-				if d, ok := m.details[r.bead.ID]; ok && d.full != nil && d.full.Description == "" {
+				if d := m.details[r.bead.ID]; d == nil || d.full == nil || d.full.Description == "" {
 					m.details[r.bead.ID] = demoDetail(r.bead)
 				}
 			}
@@ -84,10 +84,9 @@ func TestDemoRecording(t *testing.T) {
 	keys("/")
 	typed("r", "a", "t", "e")
 	keys("\r", " ", "J")
-	keys("\x1b", "A")
-	typed("per", " key,", " 100/min,", " anonymous", " calls share", " one bucket")
-	keys("\r", "y")
-	keys("\x1b", "T", " ", "u")
+	// Open the structured needs_me answer view and follow its ★ recommendation.
+	keys("A", "f", "y")
+	keys("\x1b", "\x1b", "T", " ", "u")
 	keys("\x1b", "\x1b")
 }
 
@@ -102,7 +101,11 @@ func demoDetail(b Bead) *beadDetail {
 
 // demoBoard is the board over the demo's beads, agents and PRs, as bd, herdr
 // and the ticker's last pass would have them.
-func demoBoard() *board {
+func demoBoard(t *testing.T) *board {
+	t.Helper()
+	// Keep demo rendering completely isolated from the host's live state/config.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	threads, next, ready, st := demoData()
 	data := boardData{BeadsAt: demoAt.Add(-12 * time.Second), State: st}
 	data.State.Runs = map[string][]Run{}
@@ -129,7 +132,24 @@ func demoBoard() *board {
 	f := &fakeBoard{beads: data.Beads, agents: data.Agents, gc: demoTidy(data)}
 	env := f.env()
 	env.local = func() (TickerState, []InboxItem) { return data.State, nil }
-	m := newBoard(Config{LinearPrefixes: []string{"APP"}}, env, data, func() time.Time { return demoAt })
+	env.answerNeedsMe = func(id, choice, text, expect string) (string, error) {
+		for i := range f.beads {
+			if f.beads[i].ID == id {
+				f.beads[i].Status = StatusInProgress
+				f.beads[i].Notes = strings.TrimLeft(f.beads[i].Notes+"\nNEEDS_ME ANSWERED: "+choice+" by demo via board", "\n")
+			}
+		}
+		return fmt.Sprintf("answered %s; the bead is in_progress", id), nil
+	}
+	cfg := Config{
+		Operator:       "demo",
+		BranchPrefix:   "demo/",
+		GHSeconds:      60,
+		Tracker:        trackerLinear,
+		LinearPrefixes: []string{"APP"},
+		Autonomy:       AutonomyConfig{Level: 5, Max: maxStanding},
+	}
+	m := newBoard(cfg, env, data, func() time.Time { return demoAt })
 	m.agentsAt, m.localAt, m.beadsTried = demoAt, demoAt, demoAt
 	return m
 }
@@ -143,13 +163,13 @@ func demoTidy(data boardData) []gcItem {
 	flagged := Bead{ID: "notes-y4k", Title: "Retry failed webhook deliveries", Status: StatusOpen, Priority: 2, UpdatedAt: demoAt.Add(-9 * 24 * time.Hour)}
 	closed := Bead{ID: "notes-a1c", Title: "Upgrade the Markdown renderer", Status: StatusClosed, ClosedAt: demoAt.Add(-3 * time.Hour),
 		CloseReason: "PR #40 merged; previews render the same on 200 sample notes"}
-	return gcItems("tj/", gcInputs{
+	return gcItems("demo/", gcInputs{
 		active: []Bead{stale, flagged},
 		closed: []Bead{closed},
 		bare:   []Bead{stale},
 		inbox: []InboxItem{{Event: Event{Bead: flagged.ID, Kind: EventLikelyStale, At: demoAt.Add(-2 * time.Hour),
 			Summary: "likely stale: (b) linked PR #38 merged: Retry webhooks with backoff"}}},
-		candidates: []sweepCandidate{{Path: "/home/me/worktrees/notes/tj-notes-a1c-upgrade-the-markdown", Branch: "tj/notes-a1c-upgrade-the-markdown"}},
+		candidates: []sweepCandidate{{Path: "/home/me/worktrees/notes/demo-notes-a1c-upgrade-the-markdown", Branch: "demo/notes-a1c-upgrade-the-markdown"}},
 	}, demoAt)
 }
 
@@ -200,8 +220,12 @@ func demoData() (threads []Thread, next, ready []Bead, st TickerState) {
 		"Linear: APP-14",
 		"Token bucket in internal/ratelimit with tests; not wired into the router yet.",
 		"Draft PR: " + demoRepo + "50",
-		"Question: limit per API key or per client IP? (a) per key, 100 req/min, " +
-			"anonymous calls share one bucket (b) per IP, 60 req/min (c) both, whichever trips first.",
+		"QUESTION: Limit per API key or per client IP? Recommendation: 1 — per key avoids throttling shared office NATs.",
+		"OPTIONS:",
+		"1. Per API key (100 req/min, anonymous calls share one bucket)",
+		"2. Per client IP (60 req/min)",
+		"3. Both, whichever trips first",
+		"CLASS: 2 — API behavior on this PR",
 	}, "\n")
 	draft := demoPR(50, "APP-14: Add rate limiting to the API", "OPEN")
 	draft.IsDraft = true
@@ -212,12 +236,23 @@ func demoData() (threads []Thread, next, ready []Bead, st TickerState) {
 	rotate.Notes = "RUN: make rotate-db-password ENV=staging\n" +
 		"It needs the vault login only you have; the app picks the new secret up on its next deploy."
 
+	gateAt := time.Now().Add(-10 * time.Second)
+	rev := Review{State: "APPROVED", SubmittedAt: gateAt.Add(-time.Hour), CanPush: true}
+	rev.Author.Login = "a-reviewer"
 	ready2 := demoPR(45, "APP-11: Upgrade the Postgres driver to v5", "OPEN")
+	ready2.Head = "demo/notes-9wc-postgres"
 	ready2.ReviewDecision = "APPROVED"
 	ready2.MergeState = "CLEAN"
-	ready2.Gate = &MergeGate{Head: ready2.HeadSHA, At: demoAt}
-	ready2.Reviews = []Review{{State: "APPROVED", SubmittedAt: demoAt.Add(-time.Hour)}}
-	ready2.Reviews[0].Commit.OID = ready2.HeadSHA
+	ready2.DetailsFresh = true
+	rev.Commit.OID = ready2.HeadSHA
+	ready2.Reviews = []Review{rev}
+	ready2.Gate = &MergeGate{
+		Head:    ready2.HeadSHA,
+		Viewer:  "demo",
+		Author:  "demo",
+		Reviews: []Review{rev},
+		At:      gateAt,
+	}
 
 	review := demoPR(47, "Write the v2 migration guide", "OPEN")
 	review.ReviewDecision = "REVIEW_REQUIRED"
@@ -240,9 +275,9 @@ func demoData() (threads []Thread, next, ready []Bead, st TickerState) {
 			PR: review, Checks: Checks{Passing: 3}},
 		{Bead: bead("notes-x5n", "Move image uploads to object storage", StatusInProgress, LabelRollingOut),
 			Agent: demoAgent("notes-x5n", "claude", "idle"), PR: demoPR(39, "Move image uploads to object storage", "MERGED"),
-			Runs: []Run{{Workflow: "Deploy production", Status: "in_progress"}}},
+			Runs: []Run{{Workflow: "CD", Status: "in_progress"}}},
 		{Bead: bead("notes-h6p", "Dark mode for the settings page", StatusInProgress), Agent: demoAgent("notes-h6p", "codex", "idle"),
-			PR: failing, Checks: Checks{Failing: []string{"e2e (firefox)"}, Passing: 5}, Linear: "APP-17"},
+			PR: failing, Checks: Checks{Failing: []string{"e2e"}, Passing: 5}, Linear: "APP-17"},
 		{Bead: bead("notes-c4j", "Paginate the search endpoint", StatusInProgress), Agent: demoAgent("notes-c4j", "claude", "working")},
 		{Bead: bead("notes-u2e", "Cache rendered Markdown previews", StatusInProgress), Agent: demoAgent("notes-u2e", "muse", "working"),
 			PR: running, Checks: Checks{Pending: 4, Passing: 2}},

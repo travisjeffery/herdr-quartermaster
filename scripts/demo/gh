@@ -11,7 +11,7 @@ import os
 import re
 import sys
 
-LIST = ["number", "title", "url", "headRefName", "state", "isDraft", "mergedAt"]
+LIST = ["number", "title", "url", "headRefName", "state", "isDraft", "mergedAt", "headRefOid", "mergeCommit"]
 
 
 def world():
@@ -29,7 +29,8 @@ def main(args):
     if args[:2] == ["api", "user"]:
         print(w["login"])
     elif args[:2] == ["pr", "list"]:
-        print(json.dumps([pick(p, LIST) for p in prs]))
+        fields = args[args.index("--json") + 1].split(",") if "--json" in args else LIST
+        print(json.dumps([pick(p, fields) for p in prs]))
     elif args[:2] == ["pr", "view"]:
         pr = next((p for p in prs if p["url"] == args[2]), None)
         if pr is None:
@@ -39,13 +40,27 @@ def main(args):
     elif args[:1] == ["api"] and "graphql" in args:
         query = next(a for a in args if a.startswith("query="))
         data = {}
+        if "viewer" in query:
+            data["viewer"] = {"login": w["login"]}
         for alias, num in re.findall(r"(p\d+): repository\([^)]*\) \{ pullRequest\(number: (\d+)\)", query):
             pr = next((p for p in prs if p["number"] == int(num)), None)
             if pr is None:
                 data[alias] = None
             elif "reviewThreads" in query:
-                data[alias] = {"pullRequest": {"headRefOid": pr["headRefOid"],
-                                               "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}
+                data[alias] = {
+                    "pullRequest": {
+                        "headRefOid": pr["headRefOid"],
+                        "author": {"login": w["login"]},
+                        "reviews": {
+                            "pageInfo": {"hasNextPage": False},
+                            "nodes": pr.get("reviews", []),
+                        },
+                        "reviewThreads": {
+                            "pageInfo": {"hasNextPage": False},
+                            "nodes": [],
+                        },
+                    }
+                }
             else:
                 data[alias] = {"pullRequest": pick(pr, LIST)}
         print(json.dumps({"data": data}))
