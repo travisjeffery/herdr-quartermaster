@@ -52,7 +52,7 @@ details): **[docs/quickstart.md](docs/quickstart.md)**.
 
 ```sh
 # 1. Install the plugin (or build from source — see Install below)
-herdr plugin install travisjeffery/herdr-quartermaster --ref v0.6.0
+herdr plugin install travisjeffery/herdr-quartermaster --ref v0.7.0
 
 # 2. Initialize Beads in your repo with the needs_me status
 cd /path/to/your/repo && bd init && bd config set status.custom needs_me
@@ -930,7 +930,7 @@ Gemini model with `--model` in `[agents.agy] args`, using a name
 ## Install
 
 ```sh
-herdr plugin install travisjeffery/herdr-quartermaster --ref v0.6.0
+herdr plugin install travisjeffery/herdr-quartermaster --ref v0.7.0
 ```
 
 Herdr downloads the prebuilt binary for your machine and checks it against the
