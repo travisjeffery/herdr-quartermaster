@@ -37,7 +37,7 @@ func TestDesktopTickerSurvivesAgentDiscoveryFailure(t *testing.T) {
 	if err := rpcPrivateDir(desktopDir()); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().Round(0)
+	now := time.Now().UTC().Round(0)
 	previous := desktopReceipt{Active: true, Reason: "worker_blocked", State: "unknown", Attempts: 1, Detected: now.Add(-time.Hour), Result: "interrupted-attempt"}
 	if err := rpcSave(desktopPath(), desktopJournal{Version: 1, Items: map[string]desktopReceipt{"task-three": previous}}); err != nil {
 		t.Fatal(err)

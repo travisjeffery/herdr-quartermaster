@@ -229,10 +229,11 @@ func TestTickerForgeSkipsGHAndAutoPollsOnlyGitHubRepos(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(bdScript), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		herdrScript := "#!/bin/sh\nprintf '{\"agents\":[]}\\n'\n"
+		herdrScript := "#!/bin/sh\nprintf '{\"result\":{\"agents\":[]}}\\n'\n"
 		if err := os.WriteFile(filepath.Join(dir, "herdr"), []byte(herdrScript), 0o700); err != nil {
 			t.Fatal(err)
 		}
+		t.Setenv("HERDR_BIN_PATH", filepath.Join(dir, "herdr"))
 		ghScript := "#!/bin/sh\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >> " + shellQuote(ghLog) + "\n"
 		if ghExit != 0 {
 			ghScript += "echo 'gh unavailable' >&2\nexit 1\n"

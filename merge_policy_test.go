@@ -317,7 +317,11 @@ func TestExplicitDigestApprovalResumesOnlyOlderNeedsMe(t *testing.T) {
 
 func TestMergeObservationSurvivesOrdinaryTickerReloads(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	origUser := currentUsername
+	t.Cleanup(func() { currentUsername = origUser })
+	currentUsername = func() (string, error) { return "runner", nil }
 	cfg := defaultConfig()
+	cfg.BranchPrefix = "tj/"
 	b := bead(StatusInProgress)
 	b.Labels = []string{"autonomy:4"}
 	p := greenPR()
