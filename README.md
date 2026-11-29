@@ -113,7 +113,7 @@ configs, and macOS/Linux details): **[docs/quickstart.md](docs/quickstart.md)**.
 
 ```sh
 # 1. Install the Herdr plugin (prebuilt release binary)
-herdr plugin install travisjeffery/herdr-quartermaster --ref v0.7.0
+herdr plugin install travisjeffery/herdr-quartermaster --ref v0.8.0
 
 # 2. Initialize Beads in your repo with the needs_me status
 cd /path/to/your/repo && bd init && bd config set status.custom needs_me

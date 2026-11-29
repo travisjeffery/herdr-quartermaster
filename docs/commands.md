@@ -187,7 +187,7 @@ QUARTERMASTER_DIGEST_SLACK_CHANNEL=U0123456789
 Install the prebuilt Herdr plugin:
 
 ```sh
-herdr plugin install travisjeffery/herdr-quartermaster --ref v0.7.0
+herdr plugin install travisjeffery/herdr-quartermaster --ref v0.8.0
 ```
 
 Herdr downloads the prebuilt binary for your machine and checks it against the release's checksums. Then, from a workspace in the repository you want quartermaster to work in:
