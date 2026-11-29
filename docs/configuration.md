@@ -64,15 +64,24 @@ args = ["--model", "claude-opus-5-5[1m]"]                     # workers
 coordinator_args = ["--model", "claude-fable-5-2[1m]"]        # the coordinator, in place of args
 bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a worker under a 9 lease (the default; [] turns it off)
 
-# [roles.reviewer]        # configurable worker roles (docs/roles.md); built-in presets: implementer, reviewer, investigator, rollout
-# worktree = false        # default true for implementer/custom, false for built-in reviewer/investigator/rollout
+# [roles.reviewer]        # configurable worker roles (docs/roles.md); built-in presets: implementer, reviewer, investigator, rollout, autoresearch
+# worktree = false        # default true for implementer/autoresearch/custom, false for built-in reviewer/investigator/rollout
 # agent = "pi"            # optional agent kind override (claude|codex|muse|pi|agy|auto)
 # model = "anthropic/claude-opus-5-5"
 # thinking = "high"       # --thinking (pi), --effort (claude/agy), --reasoning-effort (muse), -c model_reasoning_effort (codex)
 # exclude_tools = ["edit", "write"]  # pi only; merged into [agents.pi] --exclude-tools without duplicates
-# brief = "reviewer"      # implementer | reviewer | investigator | rollout
+# brief = "reviewer"      # implementer | reviewer | investigator | rollout | autoresearch
 # instructions = "Check edge cases and concurrency invariants."
 # instructions_file = "~/prompts/review-checklist.md"
+
+# [autoresearch]          # constraint-gated role:autoresearch campaigns (docs/roles.md)
+# extension_path = "~/.local/share/pi-autoresearch/extensions/pi-autoresearch/index.ts"
+# extension_sha256 = ""   # optional 64-char hex SHA-256 pin for extension_path
+# default_max_iterations = 30
+# max_iterations_cap = 100
+# default_max_minutes = 0
+# default_spend_usd = ""  # optional default USD spend bound when --spend is omitted
+# require_bench_lock = true  # default true; enforces lock:bench-cpu serialization
 
 # [councils.default]      # multi-model planning council panels (docs/council.md)
 # members = ["planner-a", "planner-b", "planner-chair"]  # at least 2 unique role names

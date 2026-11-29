@@ -865,6 +865,18 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 	}
 
 	// Build fresh-context worker args (deliberately omitting resumeArgs).
+	var arExtPath, arManifestPath string
+	if role.Name == roleAutoresearch {
+		if kind != "pi" {
+			return ShiftResult{}, fmt.Errorf("%w: role %q requires pi agent, got %q", errShift, role.Name, kind)
+		}
+		if arExtPath, _, err = cfg.resolveAutoresearchExtension(); err != nil {
+			return ShiftResult{}, err
+		}
+		if _, arManifestPath, err = loadAutoresearchManifest(id); err != nil {
+			return ShiftResult{}, fmt.Errorf("%w: autoresearch manifest for %s: %v", errShift, id, err)
+		}
+	}
 	args := cfg.workerArgs(kind, cfg.launchBypass(b, host), role)
 	nextSessionID := ""
 	if kind == "pi" {
@@ -872,6 +884,9 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 			if args, err = env.piLaunch(host, args, "worker", id); err != nil {
 				return ShiftResult{}, err
 			}
+		}
+		if arExtPath != "" {
+			args = append(args, "-e", arExtPath)
 		}
 		nextSessionID = freshPiShiftSessionID(id, shiftNumber, now)
 		args = replaceFlagValue(args, []string{"--session-id"}, []string{"--session-id", nextSessionID})
@@ -1007,6 +1022,9 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 	envCmd := cfg.agentEnvOn(host, kind) + " QUARTERMASTER_BEAD=" + shellQuote(id)
 	if role.Name != roleImplementer {
 		envCmd += " QUARTERMASTER_ROLE=" + shellQuote(role.Name)
+	}
+	if arManifestPath != "" {
+		envCmd += " QUARTERMASTER_AUTORESEARCH_MANIFEST=" + shellQuote(arManifestPath)
 	}
 	if host == localHost {
 		envCmd += execEnv(id)

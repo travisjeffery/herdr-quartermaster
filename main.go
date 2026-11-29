@@ -25,7 +25,11 @@ Usage:
                                                        local); --force ignores needs: and held lock: labels;
                                                        --role selects a built-in or [roles.<name>] role
                 [--rollout-target T]                   attach (or reuse) a dependent role:rollout bead for target T
+                [--max-iterations N] [--spend USD]     role:autoresearch campaign bounds, pinned harness dir, and
+                [--harness-dir DIR] [--freeze PATH]    frozen paths (repeatable)
                 [--backend herdr|pi-rpc]               opt in to native pi RPC; no default or live sessions change
+  quartermaster autoresearch prepare|verify|check-clean|status ...
+                                                       prepare/verify pinned SHA-256 harness manifests and clean diffs
   quartermaster shift <bead> [--reason R] [--next S]   clean-context shift handoff: record <state>/handoffs/<bead>.json
                 [--agent K] [--force] [--focus]        and HANDOFF: note, stop at-rest worker pane (preserving git
                 [--by WHO] [--json]                    state), and spawn a fresh-context worker on the same dir
@@ -267,8 +271,8 @@ func run(args []string) error {
 	if err != nil {
 		if errors.Is(err, errNoRepo) && len(args) > 0 && args[0] == "job" {
 			cfg = defaultConfig()
-		} else if errors.Is(err, errNoRepo) && len(args) > 0 && args[0] == "roles" {
-			// keep cfg so configured [roles.<name>] entries still display
+		} else if errors.Is(err, errNoRepo) && len(args) > 0 && (args[0] == "roles" || args[0] == "autoresearch") {
+			// keep cfg so configured [roles.<name>] and [autoresearch] entries still apply
 		} else if !(errors.Is(err, errNoRepo) && len(args) > 0 && args[0] == "configure") {
 			return err
 		}
@@ -299,11 +303,18 @@ func run(args []string) error {
 		return rolloutCmd(cfg, liveRolloutChainEnv(cfg), rest, os.Stdout)
 	case "shift":
 		return shiftCmd(cfg, liveShiftEnv(cfg, h), rest, os.Stdout)
+	case "autoresearch":
+		return autoresearchCmd(cfg, rest, os.Stdout)
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	kind := fs.String("agent", "", "agent kind: claude, codex, muse, pi, agy or auto")
-	roleFlag := fs.String("role", "", "dispatch, focus: worker role (implementer, reviewer, investigator, rollout, or configured [roles.<name>])")
+	roleFlag := fs.String("role", "", "dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])")
 	rolloutTargetFlag := fs.String("rollout-target", "", "dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack")
+	maxIterFlag := fs.Int("max-iterations", 0, "dispatch (role:autoresearch): maximum experiment iterations (bounded by [autoresearch] max_iterations_cap)")
+	spendFlag := fs.String("spend", "", "dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating")
+	harnessDirFlag := fs.String("harness-dir", "", "dispatch (role:autoresearch): source directory containing pinned .auto/ harness files")
+	var freezeFlags stringListFlag
+	fs.Var(&freezeFlags, "freeze", "dispatch (role:autoresearch): repo-relative file, dir, or glob frozen from edits (repeatable)")
 	backend := fs.String("backend", "", "dispatch: herdr (default) or pi-rpc (local, headless)")
 	focus := fs.Bool("focus", false, "focus the new workspace")
 	repoFlag := fs.String("repo", "", "configure: the repository quartermaster works in, written to config.toml if it has none")
@@ -350,9 +361,22 @@ func run(args []string) error {
 		fmt.Println(msg)
 	case "dispatch":
 		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--focus] [--host H] [--force]")
+			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")
 		}
-		msg, err := dispatch(cfg, h, pos[0], DispatchOpts{Kind: *kind, Role: *roleFlag, RolloutTarget: *rolloutTargetFlag, Backend: *backend, Focus: *focus, Host: *hostFlag, Force: *force, By: *by})
+		msg, err := dispatch(cfg, h, pos[0], DispatchOpts{
+			Kind:          *kind,
+			Role:          *roleFlag,
+			RolloutTarget: *rolloutTargetFlag,
+			Backend:       *backend,
+			Focus:         *focus,
+			Host:          *hostFlag,
+			Force:         *force,
+			By:            *by,
+			MaxIterations: *maxIterFlag,
+			SpendUSD:      *spendFlag,
+			HarnessDir:    *harnessDirFlag,
+			FrozenPaths:   freezeFlags,
+		})
 		if err != nil {
 			return err
 		}

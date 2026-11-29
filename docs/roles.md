@@ -7,7 +7,7 @@ worktrees or sending PR-authoring instructions to non-coding workers.
 
 ## Built-in presets
 
-Four roles are always available with zero configuration and can be customized
+Five roles are always available with zero configuration and can be customized
 under `[roles.<name>]` in `~/.config/quartermaster/config.toml`:
 
 | Role | Default `worktree` | Default `brief` | Purpose |
@@ -16,6 +16,7 @@ under `[roles.<name>]` in `~/.config/quartermaster/config.toml`:
 | `reviewer` | `false` | `reviewer` | Skeptical, evidence-first PR or pre-PR reviewer. Inspects full diff, tests/CI checks, and all review threads against the target bead's description, design notes, and `## Acceptance` criteria; records structured `can_merge` / `cannot_merge` verdicts via `quartermaster review verdict` (routing findings back to the implementer via `quartermaster tell` and capping back-and-forth before escalating to `needs_me`); omits PR-authoring/auto-merge boilerplate; approves at the exact verified head SHA only when explicitly authorized with zero blocking findings. Never includes bead IDs or AI tooling mentions in public reviews. |
 | `investigator` | `false` | `investigator` | Strictly read-only triage and root-cause diagnosis. Gathers live evidence with zero mutations to repos, PRs, or infrastructure; summarizes findings and recommended follow-up beads with `## Acceptance` criteria. |
 | `rollout` | `false` | `rollout` | Post-merge rollout and live verification. Uses `rolling-out`, optional `rollout-target:<target>` target-class dial gating (Class 5 for configured `[autonomy] dev`, Class 6 for other non-prod, Class 7 for prod/unmatched), and Actions run URLs; validates IaC previews with `quartermaster gate plan`, respects autonomy dial and `needs_me` gates, verifies live acceptance criteria, and closes via `quartermaster close`. |
+| `autoresearch` | `true` | `autoresearch` | Constraint-gated `pi-autoresearch` optimization worker (`agent = "pi"`). Requires a pinned `[autoresearch] extension_path`, explicit `maxIterations` and autonomy spend bounds, and `lock:bench-cpu` serialization; enforces immutable harness & `frozen_paths` SHA-256 verification via `pi/quartermaster.ts`, skips `bd prime` compaction bloat, suppresses `review:required` auto-trigger while `autoresearch:running` is set, bridges milestones/stops via `.auto/hooks/after.sh`, and enforces clean `.auto/`-free branch diffs before PR creation or `quartermaster close`. |
 
 ## Selecting and persisting a role
 
@@ -85,7 +86,7 @@ instructions = "Cite exact file paths and reproduction steps."
 | `thinking` | `string` | Optional thinking/effort override: `--thinking` for `pi`, `--effort` for `claude` and `agy`, `--reasoning-effort` for `muse`, `-c model_reasoning_effort=<val>` for `codex`. Replaces any existing equivalent flag before resume subcommands. |
 | `args` | `[]string` | Optional extra CLI arguments appended to the worker launch args (before resume subcommands). |
 | `exclude_tools` | `[]string` | `pi`-only list of tool names or patterns (for example `edit`, `write`, `mcp__server__*`) merged into `--exclude-tools` without dropping base `[agents.pi]` exclusions and without duplicates. |
-| `brief` | `string` | Brief template: `"implementer"`, `"reviewer"`, `"investigator"`, or `"rollout"`. Defaults to the role name for built-in presets, else `"implementer"`. |
+| `brief` | `string` | Brief template: `"implementer"`, `"reviewer"`, `"investigator"`, `"rollout"`, or `"autoresearch"`. Defaults to the role name for built-in presets, else `"implementer"`. |
 | `instructions` | `string` | Optional inline text appended under `Role instructions (<name>):` after global `instructions.md`. |
 | `instructions_file` | `string` | Optional path (`~`-expanded) appended under `Role instructions (<name>):`. Missing or unreadable files fail dispatch closed. |
 
@@ -146,6 +147,56 @@ Two built-in workflow helpers build directly on `reviewer` and `rollout` roles:
   the ticker auto-dispatches the rollout bead when its autonomy level reaches
   the target's class (Class 5 for configured `[autonomy] dev`, Class 6 for other
   non-prod, Class 7 for prod or unmatched targets).
+
+## Constraint-gated autoresearch (`role:autoresearch`)
+
+`role:autoresearch` hosts bounded `pi-autoresearch` campaigns inside an isolated
+worktree under strict anti-Goodhart and autonomy controls:
+
+```toml
+[autoresearch]
+extension_path = "~/.local/share/pi-autoresearch/extensions/pi-autoresearch/index.ts"
+# extension_sha256 = "<64-char hex digest>"  # optional exact file pin
+default_max_iterations = 30
+max_iterations_cap = 100
+# default_spend_usd = "20"                   # optional default spend bound
+# require_bench_lock = true                  # default true (enforces lock:bench-cpu)
+```
+
+Dispatch with explicit bounds and pinned harness inputs:
+
+```sh
+quartermaster dispatch task-50 --role autoresearch \
+  --max-iterations 30 --spend 20 \
+  --harness-dir ./campaign-harness \
+  --freeze merge_policy_test.go
+```
+
+Guardrails enforced fail-closed:
+
+- **Pinned extension & bounds**: floating extension specs (`npm:`, `git:`, URLs)
+  are rejected at config load. Dispatch fails closed unless `extension_path` is
+  configured (matching `extension_sha256` if set), `maxIterations` is within
+  `1..max_iterations_cap`, a spend bound (`--spend`, `default_spend_usd`, or a
+  passing `quartermaster autonomy check <bead> --action spend --amount <USD>`)
+  passes the bead's autonomy level, and `lock:bench-cpu` has no active conflict.
+- **Immutable harness manifest (`<state>/autoresearch/<bead>/manifest.json`, `0600`)**:
+  records SHA-256 digests of `.auto/measure.sh`, `.auto/checks.sh`,
+  `.auto/config.json`, `.auto/hooks/*`, and concrete `frozen_paths`, passed via
+  `QUARTERMASTER_AUTORESEARCH_MANIFEST`. `pi/quartermaster.ts` blocks
+  `edit`/`write` to harness, manifest, extension, and frozen paths, rejects
+  explicit `run_experiment` `command` overrides, verifies every SHA-256 before
+  every `run_experiment` call, enforces cumulative iteration limits across
+  segments, and skips `bd prime` re-injection on `session_compact`.
+- **Observability & review-loop safety**: installs reusable `.auto/hooks/after.sh`
+  (bridging baseline/significant keep wins to `quartermaster card milestone` and
+  budget/plateau stops to `quartermaster card ask` / `ask_user`), and suppresses
+  `review:required` auto-trigger while the `autoresearch:running` label is set.
+- **Clean `.auto/`-free handoff**: `pi/quartermaster.ts` (`gh pr create` /
+  `git push`), the `gh` shim (`gh pr create`), `quartermaster review request`,
+  `quartermaster autoresearch check-clean`, and `quartermaster close` all fail
+  closed if any `.auto/` or `autoresearch.*` artifacts remain in the branch diff
+  or HEAD tree.
 
 See [docs/workflow-delivery-loop.md](workflow-delivery-loop.md) for the full
 end-to-end guide, [docs/council.md](council.md) for multi-model planning

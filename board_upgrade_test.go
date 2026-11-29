@@ -327,7 +327,7 @@ func TestBoardDispatchWithRolesAndResumeOverride(t *testing.T) {
 	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
 	selectBead(t, m, "bk-nx1")
 	press(t, m, "i", "r")
-	if m.ask == nil || !strings.Contains(m.ask.prompt, "3 investigator") || !strings.Contains(m.ask.prompt, "5 security-audit") {
+	if m.ask == nil || !strings.Contains(m.ask.prompt, "3 investigator") || !strings.Contains(m.ask.prompt, "5 autoresearch") || !strings.Contains(m.ask.prompt, "6 security-audit") {
 		t.Fatalf("role picker prompt = %+v", m.ask)
 	}
 	press(t, m, "3", "y")
@@ -340,7 +340,7 @@ func TestBoardDispatchWithRolesAndResumeOverride(t *testing.T) {
 	m = newBoard(cfg, f.env(), boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
 	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
 	selectBead(t, m, "bk-nx2")
-	press(t, m, "D", "5")
+	press(t, m, "D", "6")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "start pi on bk-nx2 (role security-audit)") {
 		t.Fatalf("custom role confirm prompt = %+v", m.ask)
 	}

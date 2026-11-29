@@ -179,6 +179,11 @@ type Config struct {
 	// including automatic pre-PR / new-head triggering and path-based
 	// security-review role routing (reviewloop.go, docs/workflow-delivery-loop.md).
 	Review ReviewConfig `toml:"review"`
+
+	// Autoresearch configures constraint-gated pi-autoresearch campaigns
+	// (role:autoresearch, pinned extension path, iteration bounds, and
+	// bench-cpu lock defaults; autoresearch.go, docs/roles.md).
+	Autoresearch AutoresearchConfig `toml:"autoresearch"`
 }
 
 // DesktopConfig is [desktop]: controls event-driven desktop notifications
@@ -1132,6 +1137,10 @@ func defaultConfig() Config {
 		CIRerun: CIRerunConfig{
 			MaxReruns: defaultCIRerunMaxReruns,
 		},
+		Autoresearch: AutoresearchConfig{
+			DefaultMaxIterations: defaultAutoresearchMaxIterations,
+			MaxIterationsCap:     defaultAutoresearchMaxCap,
+		},
 	}
 }
 
@@ -1347,6 +1356,12 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateReview(); err != nil {
+		return cfg, err
+	}
+	if cfg.Autoresearch.ExtensionPath != "" {
+		cfg.Autoresearch.ExtensionPath = expandHome(cfg.Autoresearch.ExtensionPath)
+	}
+	if err := cfg.validateAutoresearch(&md); err != nil {
 		return cfg, err
 	}
 	if cfg.Verifier.MCPConfig != "" {

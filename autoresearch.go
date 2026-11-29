@@ -1,0 +1,1206 @@
+package main
+
+import (
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+//go:embed pi/autoresearch-after.sh
+var piAutoresearchAfterHook []byte
+
+const (
+	roleAutoresearch         = "autoresearch"
+	autoresearchRunningLabel = "autoresearch:running"
+	defaultBenchLockLabel    = "lock:bench-cpu"
+
+	autoresearchManifestVersion      = 1
+	defaultAutoresearchMaxIterations = 30
+	defaultAutoresearchMaxCap        = 100
+	autoresearchSpendCheckMaxAge     = 24 * time.Hour
+)
+
+var (
+	errAutoresearch           = errors.New("autoresearch")
+	autoresearchSHA256RE      = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	floatingExtensionPrefixes = []string{
+		"npm:", "npx:", "git:", "github:", "http://", "https://",
+	}
+)
+
+// AutoresearchConfig is [autoresearch] in config.toml: pins the local reviewed
+// pi-autoresearch extension path, bounds maxIterations, and configures spend
+// and resource-lock defaults for role:autoresearch campaigns.
+type AutoresearchConfig struct {
+	// ExtensionPath pins the reviewed local entrypoint for pi-autoresearch
+	// (e.g. ~/.local/share/pi-autoresearch/extensions/pi-autoresearch/index.ts).
+	// Floating package specifiers (npm:, git:, http:, https:) are rejected.
+	ExtensionPath string `toml:"extension_path"`
+	// ExtensionSHA256 optionally pins the lowercase/uppercase hex SHA-256
+	// digest of ExtensionPath. When set, dispatch and run_experiment verify
+	// exact digest equality before running.
+	ExtensionSHA256 string `toml:"extension_sha256"`
+	// DefaultMaxIterations is the default per-campaign experiment cap (default 30).
+	DefaultMaxIterations int `toml:"default_max_iterations"`
+	// MaxIterationsCap is the hard ceiling on maxIterations (default 100).
+	MaxIterationsCap int `toml:"max_iterations_cap"`
+	// DefaultMaxMinutes optionally bounds campaign wall time in minutes.
+	DefaultMaxMinutes int `toml:"default_max_minutes"`
+	// DefaultSpendUSD optionally supplies a default estimated spend in USD for
+	// autonomy spend-dial gating when --spend is not passed on dispatch.
+	DefaultSpendUSD string `toml:"default_spend_usd"`
+	// RequireBenchLock enforces lock:bench-cpu serialization for
+	// role:autoresearch dispatches (default true when unset).
+	RequireBenchLock *bool `toml:"require_bench_lock"`
+}
+
+func (a AutoresearchConfig) effectiveMaxIterationsCap() int {
+	if a.MaxIterationsCap > 0 {
+		return a.MaxIterationsCap
+	}
+	return defaultAutoresearchMaxCap
+}
+
+func (a AutoresearchConfig) requireBenchLock() bool {
+	return desktopBool(a.RequireBenchLock, true)
+}
+
+func isFloatingExtensionSpec(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	for _, prefix := range floatingExtensionPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateAutoresearch fails closed on unsafe or inconsistent [autoresearch]
+// configuration at config load time.
+func (c Config) validateAutoresearch(md *toml.MetaData) error {
+	a := c.Autoresearch
+	if a.ExtensionPath != "" {
+		trimmed := strings.TrimSpace(a.ExtensionPath)
+		if trimmed == "" || trimmed != a.ExtensionPath {
+			return errors.New("[autoresearch] extension_path must not be whitespace-only or have surrounding whitespace")
+		}
+		if isFloatingExtensionSpec(trimmed) {
+			return fmt.Errorf("[autoresearch] extension_path %q must be a pinned local file path, not a floating package or URL", a.ExtensionPath)
+		}
+		expanded := expandHome(trimmed)
+		if !filepath.IsAbs(expanded) {
+			return fmt.Errorf("[autoresearch] extension_path %q must be an absolute (or ~/...) local file path", a.ExtensionPath)
+		}
+	}
+	if a.ExtensionSHA256 != "" {
+		if strings.TrimSpace(a.ExtensionPath) == "" {
+			return errors.New("[autoresearch] extension_sha256 requires extension_path to be set")
+		}
+		if !autoresearchSHA256RE.MatchString(strings.TrimSpace(a.ExtensionSHA256)) {
+			return fmt.Errorf("[autoresearch] extension_sha256 %q must be a 64-character hex SHA-256 digest", a.ExtensionSHA256)
+		}
+	}
+	defaultDefined := md != nil && md.IsDefined("autoresearch", "default_max_iterations")
+	if a.DefaultMaxIterations < 0 || (a.DefaultMaxIterations == 0 && defaultDefined) {
+		return fmt.Errorf("[autoresearch] default_max_iterations %d must be > 0", a.DefaultMaxIterations)
+	}
+	capDefined := md != nil && md.IsDefined("autoresearch", "max_iterations_cap")
+	if a.MaxIterationsCap < 0 || (a.MaxIterationsCap == 0 && capDefined) {
+		return fmt.Errorf("[autoresearch] max_iterations_cap %d must be > 0", a.MaxIterationsCap)
+	}
+	capVal := a.effectiveMaxIterationsCap()
+	if a.DefaultMaxIterations > capVal {
+		return fmt.Errorf("[autoresearch] default_max_iterations %d exceeds max_iterations_cap %d", a.DefaultMaxIterations, capVal)
+	}
+	if a.DefaultMaxMinutes < 0 {
+		return fmt.Errorf("[autoresearch] default_max_minutes %d must be >= 0", a.DefaultMaxMinutes)
+	}
+	if strings.TrimSpace(a.DefaultSpendUSD) != "" {
+		if _, err := parseAmount(a.DefaultSpendUSD); err != nil {
+			return fmt.Errorf("[autoresearch] default_spend_usd: %w", err)
+		}
+	}
+	return nil
+}
+
+// resolveAutoresearchExtension verifies that [autoresearch] extension_path is
+// configured, points to a real regular local file, and matches extension_sha256
+// when pinned.
+func (c Config) resolveAutoresearchExtension() (extPath string, extSHA string, err error) {
+	raw := strings.TrimSpace(c.Autoresearch.ExtensionPath)
+	if raw == "" {
+		return "", "", fmt.Errorf("%w: [autoresearch] extension_path is not configured; pin a reviewed local pi-autoresearch index.ts path in config.toml", errAutoresearch)
+	}
+	if isFloatingExtensionSpec(raw) {
+		return "", "", fmt.Errorf("%w: [autoresearch] extension_path %q must be a pinned local file path, not a floating specifier", errAutoresearch, raw)
+	}
+	extPath = expandHome(raw)
+	if !filepath.IsAbs(extPath) {
+		return "", "", fmt.Errorf("%w: [autoresearch] extension_path %q must be an absolute local path", errAutoresearch, raw)
+	}
+	fi, err := os.Stat(extPath)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: pinned extension_path %s: %v", errAutoresearch, extPath, err)
+	}
+	if fi.IsDir() {
+		return "", "", fmt.Errorf("%w: pinned extension_path %s is a directory, want extension entrypoint file", errAutoresearch, extPath)
+	}
+	actualSHA, err := sha256FileHex(extPath)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: hash extension_path %s: %v", errAutoresearch, extPath, err)
+	}
+	wantSHA := strings.ToLower(strings.TrimSpace(c.Autoresearch.ExtensionSHA256))
+	if wantSHA != "" && actualSHA != wantSHA {
+		return "", "", fmt.Errorf("%w: pinned extension_path %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, extPath, wantSHA[:12], actualSHA[:12])
+	}
+	return extPath, actualSHA, nil
+}
+
+func sha256FileHex(p string) (string, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// AutoresearchManifest is written to <state>/autoresearch/<bead>/manifest.json
+// (mode 0600 inside a 0700 directory) and passed to Pi via
+// QUARTERMASTER_AUTORESEARCH_MANIFEST.
+type AutoresearchManifest struct {
+	Version          int               `json:"version"`
+	Bead             string            `json:"bead"`
+	CreatedAt        time.Time         `json:"created_at"`
+	Workdir          string            `json:"workdir"`
+	BaseRef          string            `json:"base_ref,omitempty"`
+	MaxIterations    int               `json:"max_iterations"`
+	SpendUSD         string            `json:"spend_usd,omitempty"`
+	ExtensionPath    string            `json:"extension_path,omitempty"`
+	ExtensionSHA256  string            `json:"extension_sha256,omitempty"`
+	HarnessFiles     map[string]string `json:"harness_files"`
+	FrozenPaths      []string          `json:"frozen_paths,omitempty"`
+	FrozenFileHashes map[string]string `json:"frozen_file_hashes,omitempty"`
+}
+
+func autoresearchStateDir() string { return filepath.Join(stateDir(), "autoresearch") }
+
+func autoresearchManifestPath(id string) (string, error) {
+	if !beadName.MatchString(id) {
+		return "", fmt.Errorf("%w: invalid bead id %q", errAutoresearch, id)
+	}
+	return filepath.Join(autoresearchStateDir(), id, "manifest.json"), nil
+}
+
+func hasAutoresearchManifest(id string) (string, bool) {
+	p, err := autoresearchManifestPath(id)
+	if err != nil {
+		return "", false
+	}
+	fi, err := os.Lstat(p)
+	if err != nil || fi.IsDir() {
+		return "", false
+	}
+	return p, true
+}
+
+func loadAutoresearchManifest(id string) (AutoresearchManifest, string, error) {
+	p, err := autoresearchManifestPath(id)
+	if err != nil {
+		return AutoresearchManifest{}, "", err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return AutoresearchManifest{}, p, err
+	}
+	var m AutoresearchManifest
+	if err := json.Unmarshal(b, &m); err != nil {
+		return AutoresearchManifest{}, p, fmt.Errorf("%w: parse manifest %s: %v", errAutoresearch, p, err)
+	}
+	if err := validateAutoresearchManifestStruct(m); err != nil {
+		return AutoresearchManifest{}, p, err
+	}
+	return m, p, nil
+}
+
+func saveAutoresearchManifest(m AutoresearchManifest) (string, error) {
+	if err := validateAutoresearchManifestStruct(m); err != nil {
+		return "", err
+	}
+	p, err := autoresearchManifestPath(m.Bead)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := writeAtomicPrivate(p, append(b, '\n')); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func normalizeSafeRelPath(raw string) (string, error) {
+	s := filepath.ToSlash(strings.TrimSpace(raw))
+	for strings.HasPrefix(s, "./") {
+		s = strings.TrimPrefix(s, "./")
+	}
+	if s == "" || strings.ContainsRune(s, 0) {
+		return "", fmt.Errorf("empty or NUL path %q", raw)
+	}
+	if strings.HasPrefix(s, "/") || filepath.IsAbs(raw) || s == "." || s == ".." {
+		return "", fmt.Errorf("path %q must be repository-relative", raw)
+	}
+	trimmed := strings.TrimRight(s, "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("path %q has no segments", raw)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("unsafe path segment in %q", raw)
+		}
+	}
+	if strings.HasSuffix(s, "/") {
+		return trimmed + "/", nil
+	}
+	return trimmed, nil
+}
+
+func validateAutoresearchManifestStruct(m AutoresearchManifest) error {
+	if m.Version != autoresearchManifestVersion {
+		return fmt.Errorf("%w: unsupported manifest version %d", errAutoresearch, m.Version)
+	}
+	if !beadName.MatchString(m.Bead) {
+		return fmt.Errorf("%w: invalid manifest bead id %q", errAutoresearch, m.Bead)
+	}
+	if strings.TrimSpace(m.Workdir) == "" {
+		return fmt.Errorf("%w: manifest workdir is required", errAutoresearch)
+	}
+	if m.MaxIterations <= 0 {
+		return fmt.Errorf("%w: manifest max_iterations must be positive", errAutoresearch)
+	}
+	if len(m.HarnessFiles) == 0 {
+		return fmt.Errorf("%w: manifest harness_files is empty", errAutoresearch)
+	}
+	for _, req := range []string{".auto/measure.sh", ".auto/config.json"} {
+		if _, ok := m.HarnessFiles[req]; !ok {
+			return fmt.Errorf("%w: manifest missing required harness digest %s", errAutoresearch, req)
+		}
+	}
+	for rel, digest := range m.HarnessFiles {
+		if _, err := normalizeSafeRelPath(rel); err != nil {
+			return fmt.Errorf("%w: manifest harness path %q: %v", errAutoresearch, rel, err)
+		}
+		if !autoresearchSHA256RE.MatchString(digest) {
+			return fmt.Errorf("%w: manifest invalid SHA-256 for %s", errAutoresearch, rel)
+		}
+	}
+	for rel, digest := range m.FrozenFileHashes {
+		if _, err := normalizeSafeRelPath(rel); err != nil {
+			return fmt.Errorf("%w: manifest frozen hash path %q: %v", errAutoresearch, rel, err)
+		}
+		if !autoresearchSHA256RE.MatchString(digest) {
+			return fmt.Errorf("%w: manifest invalid SHA-256 for frozen file %s", errAutoresearch, rel)
+		}
+	}
+	if m.ExtensionSHA256 != "" && !autoresearchSHA256RE.MatchString(m.ExtensionSHA256) {
+		return fmt.Errorf("%w: manifest invalid extension_sha256", errAutoresearch)
+	}
+	return nil
+}
+
+func readAutoConfigMaxIterations(configPath string) (int, bool, error) {
+	b, err := os.ReadFile(configPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return 0, false, fmt.Errorf("parse %s: %w", configPath, err)
+	}
+	v, ok := raw["maxIterations"]
+	if !ok || v == nil {
+		return 0, false, nil
+	}
+	f, ok := v.(float64)
+	if !ok || f != float64(int(f)) {
+		return 0, true, fmt.Errorf("%s: maxIterations must be an integer", configPath)
+	}
+	return int(f), true, nil
+}
+
+func findHarnessConfigPath(harnessDir, workdir string) string {
+	if strings.TrimSpace(harnessDir) != "" {
+		hd := expandHome(strings.TrimSpace(harnessDir))
+		for _, candidate := range []string{filepath.Join(hd, ".auto", "config.json"), filepath.Join(hd, "config.json")} {
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate
+			}
+		}
+	}
+	if strings.TrimSpace(workdir) != "" {
+		candidate := filepath.Join(workdir, ".auto", "config.json")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// resolveAutoresearchMaxIterations resolves and bounds maxIterations for a
+// campaign, failing closed when missing/non-positive or exceeding cap.
+func (c Config) resolveAutoresearchMaxIterations(explicit int, harnessDir, workdir string) (int, error) {
+	if c.Autoresearch.MaxIterationsCap < 0 {
+		return 0, fmt.Errorf("%w: invalid max_iterations_cap %d", errAutoresearch, c.Autoresearch.MaxIterationsCap)
+	}
+	capVal := c.Autoresearch.effectiveMaxIterationsCap()
+	if explicit < 0 {
+		return 0, fmt.Errorf("%w: --max-iterations %d must be positive", errAutoresearch, explicit)
+	}
+	if explicit > capVal {
+		return 0, fmt.Errorf("%w: --max-iterations %d exceeds [autoresearch] max_iterations_cap %d", errAutoresearch, explicit, capVal)
+	}
+	if explicit > 0 {
+		return explicit, nil
+	}
+	if cfgPath := findHarnessConfigPath(harnessDir, workdir); cfgPath != "" {
+		n, present, err := readAutoConfigMaxIterations(cfgPath)
+		if err != nil {
+			return 0, fmt.Errorf("%w: %v", errAutoresearch, err)
+		}
+		if present {
+			if n <= 0 {
+				return 0, fmt.Errorf("%w: %s maxIterations (%d) must be positive (class %d unbounded spend)", errAutoresearch, cfgPath, n, classSpendUnknown)
+			}
+			if n > capVal {
+				return 0, fmt.Errorf("%w: %s maxIterations (%d) exceeds max_iterations_cap (%d)", errAutoresearch, cfgPath, n, capVal)
+			}
+			return n, nil
+		}
+	}
+	if c.Autoresearch.DefaultMaxIterations > 0 {
+		if c.Autoresearch.DefaultMaxIterations > capVal {
+			return 0, fmt.Errorf("%w: [autoresearch] default_max_iterations (%d) exceeds max_iterations_cap (%d)", errAutoresearch, c.Autoresearch.DefaultMaxIterations, capVal)
+		}
+		return c.Autoresearch.DefaultMaxIterations, nil
+	}
+	return 0, fmt.Errorf("%w: role:autoresearch requires a positive maxIterations bound (--max-iterations N, .auto/config.json maxIterations, or [autoresearch] default_max_iterations); unbounded campaigns fail closed (class %d)", errAutoresearch, classSpendUnknown)
+}
+
+func freshAutoresearchSpendCheck(recs []journalRecord, beadID string, since time.Time) (string, bool) {
+	for i := len(recs) - 1; i >= 0; i-- {
+		r := recs[i]
+		if r.Kind != journalCheck || r.Bead != beadID || r.Action != "spend" || !r.Pass {
+			continue
+		}
+		if strings.TrimSpace(r.Amount) == "" || r.At.Before(since) {
+			continue
+		}
+		return strings.TrimSpace(r.Amount), true
+	}
+	return "", false
+}
+
+// enforceAutoresearchDispatch enforces both mandatory spend-dial gating
+// (--action spend --amount <USD>) and dispatch autonomy class + hourly budget
+// for role:autoresearch beads. Missing spend bounds fail closed as class 7.
+func (c Config) enforceAutoresearchDispatch(b Bead, spendFlag, by string) (prefix string, spendUSD string, err error) {
+	now := time.Now()
+	spendUSD = strings.TrimSpace(spendFlag)
+	fromJournal := false
+	if spendUSD == "" {
+		spendUSD = strings.TrimSpace(c.Autoresearch.DefaultSpendUSD)
+	}
+	if spendUSD == "" {
+		recs, rerr := readJournal(now.Add(-autoresearchSpendCheckMaxAge))
+		if rerr != nil {
+			return "", "", fmt.Errorf("%w: cannot read autonomy journal for spend check: %v", errAutoresearch, rerr)
+		}
+		if amt, ok := freshAutoresearchSpendCheck(recs, b.ID, now.Add(-autoresearchSpendCheckMaxAge)); ok {
+			spendUSD = amt
+			fromJournal = true
+		}
+	}
+	if spendUSD == "" {
+		return "", "", fmt.Errorf("%w: role:autoresearch requires a spend-dial bound (--spend <USD>, [autoresearch] default_spend_usd, or a passing `quartermaster autonomy check %s --action spend --amount <USD>`); unbounded spend is class %d", errNotAutonomous, b.ID, classSpendUnknown)
+	}
+	spendCls, err := spendClass(spendUSD)
+	if err != nil {
+		return "", "", fmt.Errorf("autoresearch spend: %w", err)
+	}
+	cls := max(actionClasses["dispatch"], spendCls)
+	if c.isOperator(by) {
+		return "", spendUSD, nil
+	}
+	what := fmt.Sprintf("autoresearch dispatch (spend %s)", spendUSD)
+	prefix, _, err = c.enforceAtClass(b, "dispatch", what, cls, by)
+	if err != nil {
+		return "", spendUSD, err
+	}
+	if !fromJournal {
+		_ = appendJournal(journalRecord{
+			At:     now,
+			Kind:   journalCheck,
+			Bead:   b.ID,
+			Class:  spendCls,
+			Action: "spend",
+			Amount: spendUSD,
+			Pass:   true,
+			Text:   "by " + by,
+		})
+	}
+	return prefix, spendUSD, nil
+}
+
+// effectiveBeadForAutoresearchLocks returns b augmented with lock:bench-cpu
+// when role is autoresearch and [autoresearch] require_bench_lock is enabled.
+func effectiveBeadForAutoresearchLocks(cfg Config, b Bead, role EffectiveRole) Bead {
+	if role.Name != roleAutoresearch || !cfg.Autoresearch.requireBenchLock() {
+		return b
+	}
+	if b.HasLabel(defaultBenchLockLabel) {
+		return b
+	}
+	copyB := b
+	copyB.Labels = append(slices.Clone(b.Labels), defaultBenchLockLabel)
+	return copyB
+}
+
+// validateHarnessDirPreflight verifies that an explicit --harness-dir exists
+// and contains a readable measure.sh before creating worktrees or claiming.
+func validateHarnessDirPreflight(harnessDir string) error {
+	if strings.TrimSpace(harnessDir) == "" {
+		return nil
+	}
+	hd := expandHome(strings.TrimSpace(harnessDir))
+	fi, err := os.Stat(hd)
+	if err != nil || !fi.IsDir() {
+		return fmt.Errorf("%w: --harness-dir %s is not a readable directory", errAutoresearch, hd)
+	}
+	if _, err := findHarnessSourceFile(hd, "measure.sh"); err != nil {
+		return fmt.Errorf("%w: --harness-dir %s missing measure.sh (expected .auto/measure.sh or measure.sh)", errAutoresearch, hd)
+	}
+	return nil
+}
+
+func findHarnessSourceFile(harnessDir, relUnderAuto string) (string, error) {
+	for _, candidate := range []string{
+		filepath.Join(harnessDir, ".auto", filepath.FromSlash(relUnderAuto)),
+		filepath.Join(harnessDir, filepath.FromSlash(relUnderAuto)),
+	} {
+		fi, err := os.Stat(candidate)
+		if err == nil && !fi.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", fs.ErrNotExist
+}
+
+func copyRegularFile(src, dst string, mode os.FileMode) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := writeAtomicMode(dst, data, mode); err != nil {
+		return err
+	}
+	return os.Chmod(dst, mode)
+}
+
+// AutoresearchPrepareOpts configures manifest preparation for one campaign.
+type AutoresearchPrepareOpts struct {
+	Bead                 string
+	Workdir              string
+	HarnessDir           string
+	BaseRef              string
+	MaxIterations        int
+	SpendUSD             string
+	ExtensionPath        string
+	ExtensionSHA256      string
+	FrozenPaths          []string
+	SkipDefaultAfterHook bool
+}
+
+// prepareAutoresearchCampaign stages pinned .auto/ harness files into workdir
+// (when HarnessDir is set), installs the default .auto/hooks/after.sh if absent,
+// writes bounded maxIterations into .auto/config.json, hashes harness and frozen
+// files, and atomically persists <state>/autoresearch/<bead>/manifest.json (0600).
+func prepareAutoresearchCampaign(cfg Config, opts AutoresearchPrepareOpts) (AutoresearchManifest, string, error) {
+	if !beadName.MatchString(opts.Bead) {
+		return AutoresearchManifest{}, "", fmt.Errorf("%w: invalid bead id %q", errAutoresearch, opts.Bead)
+	}
+	workdir := strings.TrimSpace(opts.Workdir)
+	if workdir == "" {
+		return AutoresearchManifest{}, "", fmt.Errorf("%w: workdir is required", errAutoresearch)
+	}
+	absWorkdir, err := filepath.Abs(expandHome(workdir))
+	if err != nil {
+		return AutoresearchManifest{}, "", err
+	}
+	fi, err := os.Stat(absWorkdir)
+	if err != nil || !fi.IsDir() {
+		return AutoresearchManifest{}, "", fmt.Errorf("%w: workdir %s does not exist as a directory", errAutoresearch, absWorkdir)
+	}
+
+	harnessDir := strings.TrimSpace(opts.HarnessDir)
+	if harnessDir != "" {
+		harnessDir = expandHome(harnessDir)
+		if err := validateHarnessDirPreflight(harnessDir); err != nil {
+			return AutoresearchManifest{}, "", err
+		}
+	}
+
+	maxIter, err := cfg.resolveAutoresearchMaxIterations(opts.MaxIterations, harnessDir, absWorkdir)
+	if err != nil {
+		return AutoresearchManifest{}, "", err
+	}
+
+	autoDir := filepath.Join(absWorkdir, ".auto")
+	if harnessDir != "" {
+		if err := os.MkdirAll(autoDir, 0o755); err != nil {
+			return AutoresearchManifest{}, "", err
+		}
+		for _, spec := range []struct {
+			rel      string
+			mode     os.FileMode
+			required bool
+		}{
+			{"measure.sh", 0o755, true},
+			{"checks.sh", 0o755, false},
+			{"config.json", 0o644, false},
+			{"prompt.md", 0o644, false},
+			{"ideas.md", 0o644, false},
+			{"hooks/after.sh", 0o755, false},
+			{"hooks/before.sh", 0o755, false},
+		} {
+			src, serr := findHarnessSourceFile(harnessDir, spec.rel)
+			if serr != nil {
+				if spec.required {
+					return AutoresearchManifest{}, "", fmt.Errorf("%w: harness missing %s", errAutoresearch, spec.rel)
+				}
+				continue
+			}
+			dst := filepath.Join(autoDir, filepath.FromSlash(spec.rel))
+			if err := copyRegularFile(src, dst, spec.mode); err != nil {
+				return AutoresearchManifest{}, "", fmt.Errorf("%w: copy %s: %v", errAutoresearch, spec.rel, err)
+			}
+		}
+	}
+
+	measurePath := filepath.Join(autoDir, "measure.sh")
+	if mfi, merr := os.Lstat(measurePath); merr != nil || mfi.IsDir() || mfi.Mode()&os.ModeSymlink != 0 {
+		return AutoresearchManifest{}, "", fmt.Errorf("%w: missing regular harness script .auto/measure.sh in %s (pass --harness-dir or pre-stage .auto/measure.sh)", errAutoresearch, absWorkdir)
+	}
+
+	// Install reusable default .auto/hooks/after.sh unless already provided or skipped.
+	afterHookPath := filepath.Join(autoDir, "hooks", "after.sh")
+	if !opts.SkipDefaultAfterHook {
+		if _, statErr := os.Stat(afterHookPath); errors.Is(statErr, fs.ErrNotExist) {
+			if err := os.MkdirAll(filepath.Dir(afterHookPath), 0o755); err != nil {
+				return AutoresearchManifest{}, "", err
+			}
+			if err := writeAtomicMode(afterHookPath, piAutoresearchAfterHook, 0o755); err != nil {
+				return AutoresearchManifest{}, "", fmt.Errorf("%w: install default .auto/hooks/after.sh: %v", errAutoresearch, err)
+			}
+			if err := os.Chmod(afterHookPath, 0o755); err != nil {
+				return AutoresearchManifest{}, "", err
+			}
+		}
+	}
+
+	// Read/normalize .auto/config.json and enforce maxIterations + workingDir safety.
+	configPath := filepath.Join(autoDir, "config.json")
+	cfgObj := map[string]any{}
+	if rawCfg, rerr := os.ReadFile(configPath); rerr == nil {
+		if err := json.Unmarshal(rawCfg, &cfgObj); err != nil {
+			return AutoresearchManifest{}, "", fmt.Errorf("%w: parse .auto/config.json: %v", errAutoresearch, err)
+		}
+	} else if !errors.Is(rerr, fs.ErrNotExist) {
+		return AutoresearchManifest{}, "", rerr
+	}
+	if wdVal, ok := cfgObj["workingDir"].(string); ok && strings.TrimSpace(wdVal) != "" {
+		resolvedWD := filepath.Clean(filepath.Join(absWorkdir, wdVal))
+		if filepath.IsAbs(wdVal) {
+			resolvedWD = filepath.Clean(wdVal)
+		}
+		if rel, rerr := filepath.Rel(absWorkdir, resolvedWD); rerr != nil || strings.HasPrefix(rel, "..") {
+			return AutoresearchManifest{}, "", fmt.Errorf("%w: .auto/config.json workingDir %q escapes workdir", errAutoresearch, wdVal)
+		}
+	}
+	cfgObj["maxIterations"] = maxIter
+	if _, hasCompact := cfgObj["compactAtPercent"]; !hasCompact {
+		if _, hasTokens := cfgObj["compactAtTokens"]; !hasTokens {
+			cfgObj["compactAtPercent"] = 70
+		}
+	}
+
+	// Collect frozen_paths from explicit flags + .auto/config.json.
+	var rawFrozen []string
+	rawFrozen = append(rawFrozen, opts.FrozenPaths...)
+	for _, key := range []string{"frozen_paths", "frozenPaths"} {
+		if arr, ok := cfgObj[key].([]any); ok {
+			for _, item := range arr {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					rawFrozen = append(rawFrozen, s)
+				}
+			}
+		}
+	}
+	var frozenPaths []string
+	seenFrozen := map[string]bool{}
+	for _, raw := range rawFrozen {
+		norm, nerr := normalizeSafeRelPath(raw)
+		if nerr != nil {
+			return AutoresearchManifest{}, "", fmt.Errorf("%w: frozen path %q: %v", errAutoresearch, raw, nerr)
+		}
+		if !seenFrozen[norm] {
+			seenFrozen[norm] = true
+			frozenPaths = append(frozenPaths, norm)
+		}
+	}
+	sort.Strings(frozenPaths)
+
+	cfgBytes, err := json.MarshalIndent(cfgObj, "", "  ")
+	if err != nil {
+		return AutoresearchManifest{}, "", err
+	}
+	if err := writeAtomicMode(configPath, append(cfgBytes, '\n'), 0o644); err != nil {
+		return AutoresearchManifest{}, "", fmt.Errorf("%w: write .auto/config.json: %v", errAutoresearch, err)
+	}
+
+	// Hash all present harness files (required: measure.sh + config.json).
+	harnessFiles := map[string]string{}
+	for _, rel := range []string{
+		".auto/measure.sh",
+		".auto/checks.sh",
+		".auto/config.json",
+		".auto/hooks/after.sh",
+		".auto/hooks/before.sh",
+	} {
+		full := filepath.Join(absWorkdir, filepath.FromSlash(rel))
+		lfi, lerr := os.Lstat(full)
+		if errors.Is(lerr, fs.ErrNotExist) {
+			continue
+		}
+		if lerr != nil {
+			return AutoresearchManifest{}, "", fmt.Errorf("%w: stat %s: %v", errAutoresearch, rel, lerr)
+		}
+		if lfi.IsDir() || lfi.Mode()&os.ModeSymlink != 0 {
+			return AutoresearchManifest{}, "", fmt.Errorf("%w: harness entry %s must be a regular file, not a symlink or directory", errAutoresearch, rel)
+		}
+		sum, serr := sha256FileHex(full)
+		if serr != nil {
+			return AutoresearchManifest{}, "", fmt.Errorf("%w: hash %s: %v", errAutoresearch, rel, serr)
+		}
+		harnessFiles[rel] = sum
+	}
+
+	// Hash concrete existing frozen files (and regular files under frozen directories)
+	// so out-of-band modifications via bash are also caught before run_experiment.
+	frozenHashes := map[string]string{}
+	for _, pat := range frozenPaths {
+		if strings.ContainsAny(pat, "*?") {
+			continue
+		}
+		trimmed := strings.TrimRight(pat, "/")
+		full := filepath.Join(absWorkdir, filepath.FromSlash(trimmed))
+		lfi, lerr := os.Lstat(full)
+		if lerr != nil {
+			continue
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			return AutoresearchManifest{}, "", fmt.Errorf("%w: frozen path %s must not be a symlink", errAutoresearch, pat)
+		}
+		if !lfi.IsDir() {
+			sum, serr := sha256FileHex(full)
+			if serr != nil {
+				return AutoresearchManifest{}, "", fmt.Errorf("%w: hash frozen file %s: %v", errAutoresearch, trimmed, serr)
+			}
+			frozenHashes[trimmed] = sum
+			continue
+		}
+		err := filepath.WalkDir(full, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, rerr := filepath.Rel(absWorkdir, p)
+			if rerr != nil {
+				return rerr
+			}
+			relPosix := filepath.ToSlash(rel)
+			sum, serr := sha256FileHex(p)
+			if serr != nil {
+				return serr
+			}
+			frozenHashes[relPosix] = sum
+			return nil
+		})
+		if err != nil {
+			return AutoresearchManifest{}, "", fmt.Errorf("%w: hash frozen dir %s: %v", errAutoresearch, pat, err)
+		}
+	}
+
+	baseRef := strings.TrimSpace(opts.BaseRef)
+	if baseRef == "" {
+		baseRef = strings.TrimSpace(cfg.BaseBranch)
+	}
+	if baseRef == "" {
+		baseRef = "main"
+	}
+
+	m := AutoresearchManifest{
+		Version:         autoresearchManifestVersion,
+		Bead:            opts.Bead,
+		CreatedAt:       time.Now().UTC(),
+		Workdir:         absWorkdir,
+		BaseRef:         baseRef,
+		MaxIterations:   maxIter,
+		SpendUSD:        strings.TrimSpace(opts.SpendUSD),
+		ExtensionPath:   opts.ExtensionPath,
+		ExtensionSHA256: strings.ToLower(strings.TrimSpace(opts.ExtensionSHA256)),
+		HarnessFiles:    harnessFiles,
+		FrozenPaths:     frozenPaths,
+	}
+	if len(frozenHashes) > 0 {
+		m.FrozenFileHashes = frozenHashes
+	}
+	manifestPath, err := saveAutoresearchManifest(m)
+	if err != nil {
+		return AutoresearchManifest{}, "", err
+	}
+	return m, manifestPath, nil
+}
+
+// verifyAutoresearchManifest re-verifies every harness file, frozen file, and
+// pinned extension SHA-256 against disk.
+func verifyAutoresearchManifest(m AutoresearchManifest) error {
+	if err := validateAutoresearchManifestStruct(m); err != nil {
+		return err
+	}
+	verifyMap := func(label string, files map[string]string) error {
+		for _, rel := range slices.Sorted(mapsKeys(files)) {
+			want := strings.ToLower(files[rel])
+			full := filepath.Join(m.Workdir, filepath.FromSlash(rel))
+			lfi, err := os.Lstat(full)
+			if err != nil {
+				return fmt.Errorf("%w: %s %s missing or unreadable: %v", errAutoresearch, label, rel, err)
+			}
+			if lfi.IsDir() || lfi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: %s %s must be a regular file, not a symlink or directory", errAutoresearch, label, rel)
+			}
+			got, err := sha256FileHex(full)
+			if err != nil {
+				return fmt.Errorf("%w: hash %s %s: %v", errAutoresearch, label, rel, err)
+			}
+			if got != want {
+				return fmt.Errorf("%w: %s %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, label, rel, want[:12], got[:12])
+			}
+		}
+		return nil
+	}
+	if err := verifyMap("harness file", m.HarnessFiles); err != nil {
+		return err
+	}
+	if err := verifyMap("frozen file", m.FrozenFileHashes); err != nil {
+		return err
+	}
+	if m.ExtensionPath != "" && m.ExtensionSHA256 != "" {
+		got, err := sha256FileHex(m.ExtensionPath)
+		if err != nil {
+			return fmt.Errorf("%w: pinned extension %s: %v", errAutoresearch, m.ExtensionPath, err)
+		}
+		if got != strings.ToLower(m.ExtensionSHA256) {
+			return fmt.Errorf("%w: pinned extension %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, m.ExtensionPath, m.ExtensionSHA256[:12], got[:12])
+		}
+	}
+	return nil
+}
+
+func mapsKeys[M ~map[string]V, V any](m M) func(func(string) bool) {
+	return func(yield func(string) bool) {
+		for k := range m {
+			if !yield(k) {
+				return
+			}
+		}
+	}
+}
+
+// isAutoresearchArtifactPath reports whether rel refers to any .auto/ session
+// file or legacy flat autoresearch.* session artifact.
+func isAutoresearchArtifactPath(rel string) bool {
+	s := filepath.ToSlash(strings.TrimSpace(rel))
+	for strings.HasPrefix(s, "./") {
+		s = strings.TrimPrefix(s, "./")
+	}
+	s = strings.TrimLeft(s, "/")
+	if s == "" {
+		return false
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "" {
+			continue
+		}
+		if seg == ".auto" || strings.HasPrefix(seg, "autoresearch.") {
+			return true
+		}
+	}
+	return false
+}
+
+// findAutoresearchArtifacts filters paths to a sorted, deduplicated list of
+// .auto/ and autoresearch.* session artifacts.
+func findAutoresearchArtifacts(files []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range files {
+		norm := filepath.ToSlash(strings.TrimSpace(f))
+		for strings.HasPrefix(norm, "./") {
+			norm = strings.TrimPrefix(norm, "./")
+		}
+		if norm == "" || seen[norm] || !isAutoresearchArtifactPath(norm) {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// checkAutoresearchCleanDir inspects dir's branch diff against baseBranch, its
+// HEAD tree, and its staged index, failing closed if git cannot be inspected or
+// if any .auto/ or autoresearch.* artifact remains.
+func checkAutoresearchCleanDir(dir, baseBranch string) ([]string, error) {
+	return checkAutoresearchCleanRef(dir, baseBranch, "HEAD", true)
+}
+
+func checkAutoresearchCleanRef(dir, baseBranch, headRef string, includeStaged bool) ([]string, error) {
+	dir = strings.TrimSpace(expandHome(dir))
+	if dir == "" {
+		return nil, fmt.Errorf("%w: empty git directory for clean-diff check", errAutoresearch)
+	}
+	if strings.TrimSpace(headRef) == "" {
+		headRef = "HEAD"
+	}
+	var all []string
+	checkedAny := false
+
+	if baseRef := resolveGitBaseRef(dir, baseBranch); baseRef != "" {
+		if out, err := exec.Command("git", "-C", dir, "diff", "--no-renames", "--name-only", "-z", baseRef+"..."+headRef).Output(); err == nil {
+			checkedAny = true
+			all = append(all, parseGitNullPaths(out)...)
+		}
+	}
+	if out, err := exec.Command("git", "-C", dir, "ls-tree", "-r", "--name-only", "-z", headRef).Output(); err == nil {
+		checkedAny = true
+		all = append(all, parseGitNullPaths(out)...)
+	}
+	if includeStaged {
+		if out, err := exec.Command("git", "-C", dir, "diff", "--cached", "--no-renames", "--name-only", "-z").Output(); err == nil {
+			checkedAny = true
+			all = append(all, parseGitNullPaths(out)...)
+		}
+	}
+	if !checkedAny {
+		return nil, fmt.Errorf("%w: could not inspect git diff/tree in %s (ref %s)", errAutoresearch, dir, headRef)
+	}
+	leaks := findAutoresearchArtifacts(all)
+	if len(leaks) > 0 {
+		return leaks, fmt.Errorf("%w: unfinalized autoresearch artifacts remain in branch diff/tree (%s); strip .auto/ and autoresearch.* before PR handoff or close",
+			errAutoresearch, strings.Join(leaks, ", "))
+	}
+	return nil, nil
+}
+
+// isAutoresearchBead reports whether bead b belongs to an autoresearch campaign
+// (by role:autoresearch label, autoresearch:running label, or manifest presence).
+func isAutoresearchBead(cfg Config, b Bead) bool {
+	if b.HasLabel(autoresearchRunningLabel) || b.HasLabel(roleLabel+roleAutoresearch) {
+		return true
+	}
+	if _, ok := hasAutoresearchManifest(b.ID); ok {
+		return true
+	}
+	if role, err := cfg.resolveRoleForBead(b, ""); err == nil && role.Name == roleAutoresearch {
+		return true
+	}
+	return false
+}
+
+// checkBeadAutoresearchClean verifies that an autoresearch bead has zero .auto/
+// or autoresearch.* artifacts remaining in its branch diff or HEAD tree before
+// closing. Non-autoresearch beads pass immediately.
+func checkBeadAutoresearchClean(cfg Config, b Bead) error {
+	if !isAutoresearchBead(cfg, b) {
+		return nil
+	}
+	baseBranch := cfg.BaseBranch
+	if m, _, err := loadAutoresearchManifest(b.ID); err == nil {
+		if m.BaseRef != "" {
+			baseBranch = m.BaseRef
+		}
+		if fi, serr := os.Stat(m.Workdir); serr == nil && fi.IsDir() {
+			_, cerr := checkAutoresearchCleanDir(m.Workdir, baseBranch)
+			return cerr
+		}
+	}
+	repo := strings.TrimSpace(expandHome(cfg.repoFor(b)))
+	if repo == "" {
+		return fmt.Errorf("%w: cannot verify clean finalized diff for %s (no workdir or repository configured)", errAutoresearch, b.ID)
+	}
+	// Check candidate branch refs in repo (bead branch or PR head branch).
+	candidates := []string{branchFor(cfg.BranchPrefix, b)}
+	if pr, ok := loadState().PRs[b.ID]; ok && pr.Head != "" && !slices.Contains(candidates, pr.Head) {
+		candidates = append(candidates, pr.Head)
+	}
+	for _, ref := range candidates {
+		if gitRefExists(repo, ref) {
+			_, cerr := checkAutoresearchCleanRef(repo, baseBranch, ref, false)
+			return cerr
+		}
+	}
+	// If the worktree/branch was already merged and deleted, check the repo's
+	// base branch HEAD so an accidental merge of .auto/ still fails closed.
+	if gitRefExists(repo, "HEAD") {
+		_, cerr := checkAutoresearchCleanRef(repo, baseBranch, "HEAD", false)
+		return cerr
+	}
+	return fmt.Errorf("%w: cannot verify clean finalized diff for %s in %s", errAutoresearch, b.ID, repo)
+}
+
+// isAutoresearchShimContext reports whether the current `quartermaster run`
+// invocation is running inside an autoresearch worker context.
+func isAutoresearchShimContext(getenv func(string) string) bool {
+	if strings.TrimSpace(getenv("QUARTERMASTER_ROLE")) == roleAutoresearch {
+		return true
+	}
+	if strings.TrimSpace(getenv("QUARTERMASTER_AUTORESEARCH_MANIFEST")) != "" {
+		return true
+	}
+	if id := strings.TrimSpace(getenv("QUARTERMASTER_BEAD")); id != "" {
+		if _, ok := hasAutoresearchManifest(id); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// checkAutoresearchPRCreateShim enforces clean .auto/-free branch diffs before
+// `gh pr create` passes through the gh shim.
+func checkAutoresearchPRCreateShim(dir string, getenv func(string) string) error {
+	if !isAutoresearchShimContext(getenv) {
+		return nil
+	}
+	baseBranch := "main"
+	if mp := strings.TrimSpace(getenv("QUARTERMASTER_AUTORESEARCH_MANIFEST")); mp != "" {
+		if b, err := os.ReadFile(mp); err == nil {
+			var m AutoresearchManifest
+			if json.Unmarshal(b, &m) == nil && strings.TrimSpace(m.BaseRef) != "" {
+				baseBranch = m.BaseRef
+			}
+		}
+	}
+	_, err := checkAutoresearchCleanDir(dir, baseBranch)
+	return err
+}
+
+const autoresearchUsage = `usage:
+  quartermaster autoresearch prepare <bead> --workdir <dir> [--harness-dir <dir>] [--max-iterations N] [--spend USD] [--freeze PATH]... [--base REF] [--json]
+  quartermaster autoresearch verify <bead> [--json]
+  quartermaster autoresearch check-clean <dir> [--base REF] [--json]
+  quartermaster autoresearch status <bead> [--json]`
+
+func autoresearchCmd(cfg Config, args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New(autoresearchUsage)
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "prepare":
+		fs := flag.NewFlagSet("autoresearch prepare", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		workdir := fs.String("workdir", "", "target git worktree directory")
+		harnessDir := fs.String("harness-dir", "", "optional source directory containing pinned .auto/ harness files")
+		maxIter := fs.Int("max-iterations", 0, "maximum experiment iterations (bounded by [autoresearch] max_iterations_cap)")
+		spend := fs.String("spend", "", "estimated spend in USD recorded in manifest")
+		baseRef := fs.String("base", "", "base branch ref (defaults to config base_branch)")
+		var frozen stringListFlag
+		fs.Var(&frozen, "freeze", "repo-relative file, dir, or glob frozen from edit/write (repeatable)")
+		asJSON := fs.Bool("json", false, "emit JSON output")
+		pos, err := interspersed(fs, rest)
+		if err != nil {
+			return fmt.Errorf("%v\n%s", err, autoresearchUsage)
+		}
+		if len(pos) != 1 {
+			return errors.New(autoresearchUsage)
+		}
+		var extPath, extSHA string
+		if strings.TrimSpace(cfg.Autoresearch.ExtensionPath) != "" {
+			extPath, extSHA, err = cfg.resolveAutoresearchExtension()
+			if err != nil {
+				return err
+			}
+		}
+		m, path, err := prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
+			Bead:            pos[0],
+			Workdir:         *workdir,
+			HarnessDir:      *harnessDir,
+			BaseRef:         *baseRef,
+			MaxIterations:   *maxIter,
+			SpendUSD:        *spend,
+			ExtensionPath:   extPath,
+			ExtensionSHA256: extSHA,
+			FrozenPaths:     frozen,
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return writePrettyJSON(out, struct {
+				ManifestPath string               `json:"manifest_path"`
+				Manifest     AutoresearchManifest `json:"manifest"`
+			}{ManifestPath: path, Manifest: m})
+		}
+		fmt.Fprintf(out, "prepared autoresearch manifest %s (%d harness files, %d frozen hashes, max_iterations=%d)\n",
+			path, len(m.HarnessFiles), len(m.FrozenFileHashes), m.MaxIterations)
+		return nil
+
+	case "verify":
+		fs := flag.NewFlagSet("autoresearch verify", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		asJSON := fs.Bool("json", false, "emit JSON output")
+		pos, err := interspersed(fs, rest)
+		if err != nil {
+			return fmt.Errorf("%v\n%s", err, autoresearchUsage)
+		}
+		if len(pos) != 1 {
+			return errors.New(autoresearchUsage)
+		}
+		m, path, err := loadAutoresearchManifest(pos[0])
+		if err != nil {
+			return err
+		}
+		if err := verifyAutoresearchManifest(m); err != nil {
+			return err
+		}
+		if *asJSON {
+			return writePrettyJSON(out, struct {
+				OK           bool                 `json:"ok"`
+				ManifestPath string               `json:"manifest_path"`
+				Manifest     AutoresearchManifest `json:"manifest"`
+			}{OK: true, ManifestPath: path, Manifest: m})
+		}
+		fmt.Fprintf(out, "verified %s (%d harness files, %d frozen files intact)\n", path, len(m.HarnessFiles), len(m.FrozenFileHashes))
+		return nil
+
+	case "check-clean":
+		fs := flag.NewFlagSet("autoresearch check-clean", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		baseRef := fs.String("base", "", "base branch ref (defaults to config base_branch)")
+		asJSON := fs.Bool("json", false, "emit JSON output")
+		pos, err := interspersed(fs, rest)
+		if err != nil {
+			return fmt.Errorf("%v\n%s", err, autoresearchUsage)
+		}
+		if len(pos) != 1 {
+			return errors.New(autoresearchUsage)
+		}
+		base := strings.TrimSpace(*baseRef)
+		if base == "" {
+			base = cfg.BaseBranch
+		}
+		leaks, err := checkAutoresearchCleanDir(pos[0], base)
+		if *asJSON {
+			if leaks == nil {
+				leaks = []string{}
+			}
+			_ = writePrettyJSON(out, struct {
+				Clean     bool     `json:"clean"`
+				Artifacts []string `json:"artifacts"`
+				Error     string   `json:"error,omitempty"`
+			}{
+				Clean:     err == nil,
+				Artifacts: leaks,
+				Error:     errString(err),
+			})
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "clean: no .auto/ or autoresearch.* artifacts in %s\n", pos[0])
+		return nil
+
+	case "status":
+		fs := flag.NewFlagSet("autoresearch status", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		asJSON := fs.Bool("json", false, "emit JSON output")
+		pos, err := interspersed(fs, rest)
+		if err != nil {
+			return fmt.Errorf("%v\n%s", err, autoresearchUsage)
+		}
+		if len(pos) != 1 {
+			return errors.New(autoresearchUsage)
+		}
+		m, path, err := loadAutoresearchManifest(pos[0])
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return writePrettyJSON(out, struct {
+				ManifestPath string               `json:"manifest_path"`
+				Manifest     AutoresearchManifest `json:"manifest"`
+			}{ManifestPath: path, Manifest: m})
+		}
+		fmt.Fprintf(out, "bead:           %s\n", m.Bead)
+		fmt.Fprintf(out, "manifest:       %s\n", path)
+		fmt.Fprintf(out, "workdir:        %s\n", m.Workdir)
+		fmt.Fprintf(out, "max_iterations: %d\n", m.MaxIterations)
+		if m.SpendUSD != "" {
+			fmt.Fprintf(out, "spend_usd:      %s\n", m.SpendUSD)
+		}
+		fmt.Fprintf(out, "harness_files:  %d\n", len(m.HarnessFiles))
+		fmt.Fprintf(out, "frozen_paths:   %d\n", len(m.FrozenPaths))
+		return nil
+
+	default:
+		return fmt.Errorf("unknown autoresearch command %q\n%s", sub, autoresearchUsage)
+	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}

@@ -1933,21 +1933,25 @@ type closeEnv struct {
 	journal func(since time.Time) ([]journalRecord, error)
 	record  func(journalRecord) error
 	now     func() time.Time
+	// checkAutoresearchClean verifies autoresearch beads have no .auto/ or
+	// autoresearch.* artifacts left in the branch diff before closing.
+	checkAutoresearchClean func(b Bead) error
 }
 
 func liveCloseEnv(cfg Config) closeEnv {
 	bd := Beads{}
 	return closeEnv{
-		show:      bd.Show,
-		close:     func(id, reason string) error { _, err := bd.run("close", id, "--reason", reason); return err },
-		note:      bd.Note,
-		setStatus: bd.SetStatus,
-		setLabel:  bd.SetLabel,
-		enforce:   func(b Bead, by string) (string, error) { return cfg.enforce(b, "close", by) },
-		verify:    func(dir, prompt string) (string, error) { return runVerifier(cfg.Verifier, dir, prompt) },
-		journal:   readJournal,
-		record:    appendJournal,
-		now:       time.Now,
+		show:                   bd.Show,
+		close:                  func(id, reason string) error { _, err := bd.run("close", id, "--reason", reason); return err },
+		note:                   bd.Note,
+		setStatus:              bd.SetStatus,
+		setLabel:               bd.SetLabel,
+		enforce:                func(b Bead, by string) (string, error) { return cfg.enforce(b, "close", by) },
+		verify:                 func(dir, prompt string) (string, error) { return runVerifier(cfg.Verifier, dir, prompt) },
+		journal:                readJournal,
+		record:                 appendJournal,
+		now:                    time.Now,
+		checkAutoresearchClean: func(b Bead) error { return checkBeadAutoresearchClean(cfg, b) },
 	}
 }
 
@@ -1984,7 +1988,7 @@ func isScrubbedVerifierEnv(k string) bool {
 		"PI_REASONING_LEVEL", "PI_CODING_AGENT_SESSION_DIR",
 		"PI_CODING_AGENT", "PI_EMPHASIS_GUIDANCE",
 		"HERDR_ENV", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID",
-		"RIPGREP_CONFIG_PATH", "QUARTERMASTER_BEAD":
+		"RIPGREP_CONFIG_PATH", "QUARTERMASTER_BEAD", "QUARTERMASTER_ROLE", "QUARTERMASTER_AUTORESEARCH_MANIFEST":
 		return true
 	}
 	return false
@@ -2105,6 +2109,11 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 	if b.Status == StatusClosed {
 		return fmt.Errorf("%s is already closed", id)
 	}
+	if env.checkAutoresearchClean != nil {
+		if err := env.checkAutoresearchClean(b); err != nil {
+			return err
+		}
+	}
 	prefix, err := env.enforce(b, by)
 	if err != nil {
 		return err
@@ -2129,6 +2138,11 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 	}
 	if b.HasLabel(LabelRollingOut) {
 		if err := env.setLabel(id, LabelRollingOut, false); err != nil {
+			return err
+		}
+	}
+	if b.HasLabel(autoresearchRunningLabel) {
+		if err := env.setLabel(id, autoresearchRunningLabel, false); err != nil {
 			return err
 		}
 	}

@@ -28,7 +28,15 @@ func rpcLaunchArgsForRole(cfg Config, id string, role EffectiveRole) ([]string, 
 			return nil, fmt.Errorf("pi-rpc owns mode/session/control; remove %s from [agents.pi] args", key)
 		}
 	}
-	args, err := cfg.piLaunch(localHost, args, "worker", id)
+	var extraExt []string
+	if role.Name == roleAutoresearch {
+		extPath, _, err := cfg.resolveAutoresearchExtension()
+		if err != nil {
+			return nil, err
+		}
+		extraExt = append(extraExt, extPath)
+	}
+	args, err := cfg.piLaunchForRole(localHost, args, "worker", id, extraExt...)
 	if err != nil {
 		return nil, err
 	}
@@ -75,6 +83,26 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 			return "", errors.New("unknown repository label")
 		}
 	}
+	var (
+		arExtPath  string
+		arExtSHA   string
+		arMaxIter  int
+		arSpendUSD string
+	)
+	if role.Name == roleAutoresearch {
+		if !role.Worktree {
+			return "", fmt.Errorf("role %q requires worktree = true", role.Name)
+		}
+		if arExtPath, arExtSHA, err = cfg.resolveAutoresearchExtension(); err != nil {
+			return "", err
+		}
+		if err = validateHarnessDirPreflight(o.HarnessDir); err != nil {
+			return "", err
+		}
+		if arMaxIter, err = cfg.resolveAutoresearchMaxIterations(o.MaxIterations, o.HarnessDir, ""); err != nil {
+			return "", err
+		}
+	}
 	host, err := cfg.hostFor(b, o.Host, o.Force)
 	if err != nil {
 		return "", err
@@ -82,7 +110,12 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if host != localHost {
 		return "", errors.New("pi-rpc is local only")
 	}
-	auto, err := cfg.enforceDispatch(b, role, o.By)
+	var auto string
+	if role.Name == roleAutoresearch {
+		auto, arSpendUSD, err = cfg.enforceAutoresearchDispatch(b, o.SpendUSD, o.By)
+	} else {
+		auto, err = cfg.enforceDispatch(b, role, o.By)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -147,6 +180,21 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 			}
 		}
 	}
+	if role.Name == roleAutoresearch {
+		if _, _, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
+			Bead:            id,
+			Workdir:         cwd,
+			HarnessDir:      o.HarnessDir,
+			BaseRef:         cfg.BaseBranch,
+			MaxIterations:   arMaxIter,
+			SpendUSD:        arSpendUSD,
+			ExtensionPath:   arExtPath,
+			ExtensionSHA256: arExtSHA,
+			FrozenPaths:     o.FrozenPaths,
+		}); err != nil {
+			return "", fmt.Errorf("prepare autoresearch manifest for %s: %w", id, err)
+		}
+	}
 	w := rpcWorker{Bead: id, Cwd: cwd, Branch: branch, Args: args}
 	if err = rpcSave(filepath.Join(rpcDir(id), "worker.json"), w); err != nil {
 		return "", err
@@ -159,6 +207,18 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	}
 	if err = setRoleLabel(bd, b, role.Name); err != nil {
 		return "", err
+	}
+	if role.Name == roleAutoresearch {
+		if !b.HasLabel(autoresearchRunningLabel) {
+			if err = bd.SetLabel(id, autoresearchRunningLabel, true); err != nil {
+				return "", err
+			}
+		}
+		if cfg.Autoresearch.requireBenchLock() && !b.HasLabel(defaultBenchLockLabel) {
+			if err = bd.SetLabel(id, defaultBenchLockLabel, true); err != nil {
+				return "", err
+			}
+		}
 	}
 	if auto != "" {
 		_ = bd.Note(id, auto+" dispatched pi-rpc in "+cwd+" — native local supervisor; no Herdr pane")

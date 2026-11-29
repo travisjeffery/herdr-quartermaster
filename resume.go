@@ -275,10 +275,22 @@ func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 		return "", fmt.Errorf("role %q: invalid pi thinking level %q (want %s)", role.Name, role.Thinking, strings.Join(piThinkingLevels, ", "))
 	}
 	id, name := r.Bead.ID, agentName(r.Bead.ID)
+	var arExtPath, arManifestPath string
+	if role.Name == roleAutoresearch {
+		if kind != "pi" {
+			return "", fmt.Errorf("role %q requires --agent pi, got %q", role.Name, kind)
+		}
+		if arExtPath, _, err = cfg.resolveAutoresearchExtension(); err != nil {
+			return "", err
+		}
+		if _, arManifestPath, err = loadAutoresearchManifest(id); err != nil {
+			return "", fmt.Errorf("autoresearch manifest for %s: %w", id, err)
+		}
+	}
 	args := cfg.workerArgs(kind, cfg.launchBypass(r.Bead, localHost), role, resumeArgs[kind]...)
 	if kind == "pi" {
 		var err error
-		if args, err = cfg.piLaunch(localHost, args, "worker", id); err != nil {
+		if args, err = cfg.piLaunchForRole(localHost, args, "worker", id, arExtPath); err != nil {
 			return "", err
 		}
 	}
@@ -318,6 +330,9 @@ func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 	env := cfg.agentEnv(kind) + " QUARTERMASTER_BEAD=" + shellQuote(id)
 	if role.Name != roleImplementer {
 		env += " QUARTERMASTER_ROLE=" + shellQuote(role.Name)
+	}
+	if arManifestPath != "" {
+		env += " QUARTERMASTER_AUTORESEARCH_MANIFEST=" + shellQuote(arManifestPath)
 	}
 	env += execEnv(id)
 	_ = h.Run(pane, env)

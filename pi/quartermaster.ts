@@ -49,9 +49,23 @@
 //      tools backed by `quartermaster card ask|milestone` (cards.go), writing
 //      versioned JSON cards and recording `quartermaster.ask_user` and
 //      `quartermaster.milestone` custom session entries.
+//   9. For role:autoresearch campaigns (QUARTERMASTER_AUTORESEARCH_MANIFEST /
+//      QUARTERMASTER_ROLE=autoresearch), enforces immutable harness & frozen-
+//      path guards (pi/autoresearch.ts): blocks edit/write to harness/frozen
+//      files, verifies SHA-256 digests and rejects explicit params.command
+//      overrides before every run_experiment call, blocks pushing/opening PRs
+//      while .auto/ or autoresearch.* artifacts remain, and skips bd prime
+//      re-injection on session_compact.
 //
 // @ts-nocheck
 
+import {
+  guardAutoresearchBash,
+  guardAutoresearchEditWrite,
+  guardAutoresearchInitExperiment,
+  guardAutoresearchRunExperiment,
+  shouldSkipBdPrimeOnCompact,
+} from "./autoresearch.ts";
 import { installCoordinatorInbox } from "./coordinator.ts";
 import {
   decideRoute,
@@ -692,6 +706,7 @@ export default function (pi) {
 
   pi.on("session_compact", () => {
     if (!process.env.BEADS_ACTOR) return;
+    if (shouldSkipBdPrimeOnCompact(process.env)) return;
     const r = spawnSync("bd", ["prime"], { encoding: "utf8", timeout: 30000 });
     if (r.status !== 0 || !r.stdout) return;
     // Stored for the next turn; it doesn't start one.
@@ -880,8 +895,22 @@ export default function (pi) {
     if (migrationParked()) return { block: true, terminate: true, reason: parkedReason };
     ctxNow = ctx;
     const cwd = ctx?.cwd || process.cwd();
+    if (event.toolName === "edit" || event.toolName === "write") {
+      const blocked = guardAutoresearchEditWrite(event.toolName, event.input, cwd, process.env);
+      if (blocked) return blocked;
+    }
+    if (event.toolName === "run_experiment") {
+      const blocked = guardAutoresearchRunExperiment(event.input, cwd, process.env);
+      if (blocked) return blocked;
+    }
+    if (event.toolName === "init_experiment") {
+      const blocked = guardAutoresearchInitExperiment(cwd, process.env);
+      if (blocked) return blocked;
+    }
     if (event.toolName === "bash" && typeof event.input?.command === "string") {
       const command = event.input.command;
+      const arBlocked = guardAutoresearchBash(command, cwd, process.env);
+      if (arBlocked) return arBlocked;
       const payload = JSON.stringify({
         hook_event_name: "PreToolUse",
         tool_name: "Bash",

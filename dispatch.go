@@ -127,6 +127,11 @@ type DispatchOpts struct {
 	// By is who decided on it: the operator, or the coordinator, which needs the bead's
 	// level to reach dispatch's class.
 	By string
+	// Autoresearch campaign bounds and harness pinning (role:autoresearch only).
+	MaxIterations int
+	SpendUSD      string
+	HarnessDir    string
+	FrozenPaths   []string
 }
 
 // agentsOnHosts lists the agents of every enabled host in parallel. A host
@@ -183,7 +188,11 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		if (o.Kind == "" || o.Kind == "pi") && !o.Focus && rpcIDRE.MatchString(id) {
 			bd := Beads{actor: "pi"}
 			if b, err := bd.Show(id); err == nil {
-				if err := checkDispatchResourceLocks(bd, b, o.Force); err != nil {
+				lockBead := b
+				if role, rerr := cfg.resolveRoleForBead(b, o.Role); rerr == nil {
+					lockBead = effectiveBeadForAutoresearchLocks(cfg, b, role)
+				}
+				if err := checkDispatchResourceLocks(bd, lockBead, o.Force); err != nil {
 					return "", err
 				}
 			}
@@ -259,12 +268,32 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			return "", fmt.Errorf("--rollout-target applies only to implementer dispatches, not role %q", role.Name)
 		}
 	}
-	if err := checkDispatchResourceLocks(bd, b, o.Force); err != nil {
+	if err := checkDispatchResourceLocks(bd, effectiveBeadForAutoresearchLocks(cfg, b, role), o.Force); err != nil {
 		return "", err
 	}
-	auto, err := cfg.enforceDispatch(b, role, o.By)
-	if err != nil {
-		return "", err
+	var (
+		arExtPath      string
+		arExtSHA       string
+		arMaxIter      int
+		arSpendUSD     string
+		arManifestPath string
+	)
+	if role.Name == roleAutoresearch {
+		if kind != "pi" {
+			return "", fmt.Errorf("role %q requires --agent pi, got %q", role.Name, kind)
+		}
+		if !role.Worktree {
+			return "", fmt.Errorf("role %q requires worktree = true", role.Name)
+		}
+		if arExtPath, arExtSHA, err = cfg.resolveAutoresearchExtension(); err != nil {
+			return "", err
+		}
+		if err = validateHarnessDirPreflight(o.HarnessDir); err != nil {
+			return "", err
+		}
+		if arMaxIter, err = cfg.resolveAutoresearchMaxIterations(o.MaxIterations, o.HarnessDir, ""); err != nil {
+			return "", err
+		}
 	}
 	host, err := cfg.hostFor(b, o.Host, o.Force)
 	if err != nil {
@@ -272,6 +301,18 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	}
 	if !role.Worktree && host != localHost {
 		return "", fmt.Errorf("role %q has worktree = false and runs on %s host only", role.Name, localHost)
+	}
+	if role.Name == roleAutoresearch && host != localHost {
+		return "", fmt.Errorf("role %q runs on %s host only", role.Name, localHost)
+	}
+	var auto string
+	if role.Name == roleAutoresearch {
+		auto, arSpendUSD, err = cfg.enforceAutoresearchDispatch(b, o.SpendUSD, o.By)
+	} else {
+		auto, err = cfg.enforceDispatch(b, role, o.By)
+	}
+	if err != nil {
+		return "", err
 	}
 	// Local keeps its old behavior of carrying on when the list fails; a
 	// remote host that can't be listed can't be dispatched to either.
@@ -286,7 +327,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if kind == "pi" {
 		// Before the worktree/role dir and the claim, so a model pi can't run
 		// leaves nothing behind.
-		if args, err = cfg.piLaunch(host, args, "worker", id); err != nil {
+		if args, err = cfg.piLaunchForRole(host, args, "worker", id, arExtPath); err != nil {
 			return "", err
 		}
 	}
@@ -332,6 +373,22 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			}
 		}
 	}
+	if role.Name == roleAutoresearch {
+		_, arManifestPath, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
+			Bead:            id,
+			Workdir:         workdir,
+			HarnessDir:      o.HarnessDir,
+			BaseRef:         cfg.BaseBranch,
+			MaxIterations:   arMaxIter,
+			SpendUSD:        arSpendUSD,
+			ExtensionPath:   arExtPath,
+			ExtensionSHA256: arExtSHA,
+			FrozenPaths:     o.FrozenPaths,
+		})
+		if err != nil {
+			return "", fmt.Errorf("prepare autoresearch manifest for %s: %w", id, err)
+		}
+	}
 	if err := bd.Claim(id); err != nil && b.Status != StatusInProgress {
 		return "", fmt.Errorf("claim %s: %w", id, err)
 	}
@@ -340,6 +397,18 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	}
 	if err := setRoleLabel(bd, b, role.Name); err != nil {
 		return "", fmt.Errorf("label %s %s%s: %w", id, roleLabel, role.Name, err)
+	}
+	if role.Name == roleAutoresearch {
+		if !b.HasLabel(autoresearchRunningLabel) {
+			if err := bd.SetLabel(id, autoresearchRunningLabel, true); err != nil {
+				return "", fmt.Errorf("label %s %s: %w", id, autoresearchRunningLabel, err)
+			}
+		}
+		if cfg.Autoresearch.requireBenchLock() && !b.HasLabel(defaultBenchLockLabel) {
+			if err := bd.SetLabel(id, defaultBenchLockLabel, true); err != nil {
+				return "", fmt.Errorf("label %s %s: %w", id, defaultBenchLockLabel, err)
+			}
+		}
 	}
 	tab := opened.PaneID[:strings.LastIndex(opened.PaneID, ":")] + ":t1"
 	_ = hh.TabRename(tab, shortTitle(b.Title, 34))
@@ -362,6 +431,9 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	env := cfg.agentEnvOn(host, kind) + " QUARTERMASTER_BEAD=" + shellQuote(id)
 	if role.Name != roleImplementer {
 		env += " QUARTERMASTER_ROLE=" + shellQuote(role.Name)
+	}
+	if arManifestPath != "" {
+		env += " QUARTERMASTER_AUTORESEARCH_MANIFEST=" + shellQuote(arManifestPath)
 	}
 	if host == localHost {
 		// The bead's own socket to the executor and the shims, if one is

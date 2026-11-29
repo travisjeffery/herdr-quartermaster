@@ -28,6 +28,9 @@ var piCoordinatorExtension []byte
 //go:embed pi/router.ts
 var piRouterExtension []byte
 
+//go:embed pi/autoresearch.ts
+var piAutoresearchExtension []byte
+
 // piExtensionFile writes the embedded extension to the state directory, when
 // it differs, and returns its path. pi loads it with -e, so it needs no
 // install and always matches the binary.
@@ -36,6 +39,9 @@ func piExtensionFile() (string, error) {
 		return "", err
 	}
 	if _, err := writePiExtension("router.ts", piRouterExtension); err != nil {
+		return "", err
+	}
+	if _, err := writePiExtension("autoresearch.ts", piAutoresearchExtension); err != nil {
 		return "", err
 	}
 	return writePiExtension("quartermaster.ts", piExtension)
@@ -63,6 +69,10 @@ func writePiExtension(name string, content []byte) (string, error) {
 // `pi --list-models` runs with the extension loaded and sees the virtual
 // models it registers.
 func (c Config) piLaunch(host string, args []string, role, id string) ([]string, error) {
+	return c.piLaunchForRole(host, args, role, id)
+}
+
+func (c Config) piLaunchForRole(host string, args []string, role, id string, extraExtensions ...string) ([]string, error) {
 	if host == localHost {
 		ext, err := piExtensionFile()
 		if err != nil {
@@ -75,7 +85,13 @@ func (c Config) piLaunch(host string, args []string, role, id string) ([]string,
 		if err := writeQuotaSnapshot(time.Now()); err != nil {
 			return nil, fmt.Errorf("pi quota snapshot: %w", err)
 		}
-		args = append(args, "-e", ext, "--quartermaster-router", routerPath)
+		args = append(args, "-e", ext)
+		for _, extra := range extraExtensions {
+			if strings.TrimSpace(extra) != "" {
+				args = append(args, "-e", extra)
+			}
+		}
+		args = append(args, "--quartermaster-router", routerPath)
 		// Worker prompts and coordinator notifications use separate protocols.
 		if role == "coordinator" {
 			args = append(args, "--quartermaster-coordinator", piCoordinatorSocket())

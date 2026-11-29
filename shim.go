@@ -230,6 +230,32 @@ func liveLookup(dir string, stdin io.Reader) ghLookup {
 	}
 }
 
+func isGHPRCreate(args []string) bool {
+	seenPR := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return false
+		}
+		if a == "-R" || a == "--repo" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if !seenPR {
+			if a != "pr" {
+				return false
+			}
+			seenPR = true
+			continue
+		}
+		return a == "create"
+	}
+	return false
+}
+
 // lowerGH lowers gh's argv (without "gh" itself) to a plan step. ok is false
 // for argv that runs the real gh unchanged: a subcommand outside the table.
 func lowerGH(args []string, l ghLookup) (s Step, ok bool, err error) {
@@ -584,6 +610,11 @@ func runCmd(args []string, r shimRun) error {
 	var err error
 	switch tool {
 	case "gh":
+		if isGHPRCreate(args[1:]) {
+			if err := checkAutoresearchPRCreateShim(r.dir, r.getenv); err != nil {
+				return err
+			}
+		}
 		s, ok, err = lowerGH(args[1:], r.lookup(r.dir))
 	case "pulumi":
 		s, ok, err = lowerPulumi(args[1:], r.iac(r.dir))

@@ -17,20 +17,22 @@ func TestBuiltinRolePresetsAndOverrides(t *testing.T) {
 	wantBuiltins := []struct {
 		name     string
 		worktree bool
+		agent    string
 		brief    string
 	}{
-		{roleImplementer, true, roleImplementer},
-		{roleReviewer, false, roleReviewer},
-		{roleInvestigator, false, roleInvestigator},
-		{roleRollout, false, roleRollout},
+		{roleImplementer, true, "", roleImplementer},
+		{roleReviewer, false, "", roleReviewer},
+		{roleInvestigator, false, "", roleInvestigator},
+		{roleRollout, false, "", roleRollout},
+		{roleAutoresearch, true, "pi", roleAutoresearch},
 	}
 	for _, want := range wantBuiltins {
 		got, err := cfg.resolveRole(want.name)
 		if err != nil {
 			t.Fatalf("resolveRole(%q): %v", want.name, err)
 		}
-		if got.Name != want.name || got.Worktree != want.worktree || got.Brief != want.brief || got.Custom || got.Configured {
-			t.Errorf("resolveRole(%q) = %+v, want worktree=%v brief=%q custom=false configured=false", want.name, got, want.worktree, want.brief)
+		if got.Name != want.name || got.Worktree != want.worktree || got.Agent != want.agent || got.Brief != want.brief || got.Custom || got.Configured {
+			t.Errorf("resolveRole(%q) = %+v, want worktree=%v agent=%q brief=%q custom=false configured=false", want.name, got, want.worktree, want.agent, want.brief)
 		}
 	}
 
@@ -268,6 +270,12 @@ func TestBriefGenerationInvariants(t *testing.T) {
 	for _, must := range []string{"rolling-out", "Actions run URL", "quartermaster gate plan", "Acceptance"} {
 		if !strings.Contains(rollText, must) {
 			t.Errorf("rollout brief missing %q", must)
+		}
+	}
+	arText := briefForRole(b, builtinRolePreset(roleAutoresearch), "tj/task-42-opt", "/wt/task-42", "", "", "", "")
+	for _, must := range []string{"pi-autoresearch", "QUARTERMASTER_AUTORESEARCH_MANIFEST", "run_experiment", "lock:bench-cpu", "autoresearch:running", "quartermaster autoresearch check-clean"} {
+		if !strings.Contains(arText, must) {
+			t.Errorf("autoresearch brief missing %q", must)
 		}
 	}
 
@@ -678,8 +686,8 @@ func TestRolesCmdTextAndJSON(t *testing.T) {
 	if err := json.Unmarshal(jsonBuf.Bytes(), &got); err != nil {
 		t.Fatalf("json.Unmarshal: %v\n%s", err, jsonBuf.String())
 	}
-	if len(got) != 5 {
-		t.Fatalf("got %d roles, want 5: %+v", len(got), got)
+	if len(got) != 6 {
+		t.Fatalf("got %d roles, want 6: %+v", len(got), got)
 	}
 	byName := map[string]EffectiveRole{}
 	for _, r := range got {
@@ -698,6 +706,9 @@ func TestRolesCmdTextAndJSON(t *testing.T) {
 	if r := byName[roleRollout]; r.Worktree || r.Brief != roleRollout || r.Custom {
 		t.Errorf("rollout = %+v", r)
 	}
+	if r := byName[roleAutoresearch]; !r.Worktree || r.Agent != "pi" || r.Brief != roleAutoresearch || r.Custom {
+		t.Errorf("autoresearch = %+v", r)
+	}
 	if r := byName["triage"]; r.Worktree || r.Agent != "claude" || r.Model != "sonnet" || r.Brief != roleInvestigator || !r.Custom || !r.Configured {
 		t.Errorf("triage = %+v", r)
 	}
@@ -708,7 +719,7 @@ func TestRolesCmdTextAndJSON(t *testing.T) {
 		t.Fatalf("rolesCmd text: %v", err)
 	}
 	txt := textBuf.String()
-	for _, want := range []string{"ROLE", "WORKTREE", "EXCLUDE_TOOLS", "CUSTOM", "implementer", "reviewer", "investigator", "rollout", "triage", "edit,write"} {
+	for _, want := range []string{"ROLE", "WORKTREE", "EXCLUDE_TOOLS", "CUSTOM", "implementer", "reviewer", "investigator", "rollout", "autoresearch", "triage", "edit,write"} {
 		if !strings.Contains(txt, want) {
 			t.Errorf("roles table missing %q:\n%s", want, txt)
 		}

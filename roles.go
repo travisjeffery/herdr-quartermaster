@@ -32,12 +32,14 @@ var (
 		roleReviewer,
 		roleInvestigator,
 		roleRollout,
+		roleAutoresearch,
 	}
 	validBriefTemplates = []string{
 		roleImplementer,
 		roleReviewer,
 		roleInvestigator,
 		roleRollout,
+		roleAutoresearch,
 	}
 	roleNameRE      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 	thinkingTokenRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -111,6 +113,8 @@ func builtinRolePreset(name string) EffectiveRole {
 		return EffectiveRole{Name: roleInvestigator, Worktree: false, Brief: roleInvestigator}
 	case roleRollout:
 		return EffectiveRole{Name: roleRollout, Worktree: false, Brief: roleRollout}
+	case roleAutoresearch:
+		return EffectiveRole{Name: roleAutoresearch, Worktree: true, Agent: "pi", Brief: roleAutoresearch}
 	default:
 		return EffectiveRole{Name: roleImplementer, Worktree: true, Brief: roleImplementer}
 	}
@@ -743,6 +747,8 @@ func briefForRoleWithForge(b Bead, role EffectiveRole, branch, workdir, repoRef,
 		return investigatorBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	case roleRollout:
 		return rolloutBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
+	case roleAutoresearch:
+		return autoresearchBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	default:
 		return implementerBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	}
@@ -903,6 +909,43 @@ func rolloutBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, 
 		fmt.Fprintf(&s, "\nLinear issue: %s. Comment on rollout applies/milestones and move the issue to Done once live verification passes.\n", linear)
 	}
 	s.WriteString(roleDialBrief(b.ID, roleRollout))
+	appendInstructions(&s, role.Name, globalInstructions, roleInstructions)
+	return s.String()
+}
+
+func autoresearchBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+	var s strings.Builder
+	writeRoleHeader(&s, "autoresearch", b, role, branch, workdir, repoRef)
+	s.WriteString("Role mandate (constraint-gated autoresearch optimization campaign):\n")
+	s.WriteString("- Run a bounded `pi-autoresearch` campaign (`init_experiment` + `run_experiment`) inside this isolated worktree while strictly preserving every functional constraint in `.auto/checks.sh` and `## Acceptance`.\n")
+	s.WriteString("- Immutable harness & anti-Goodhart rules (enforced fail-closed by `quartermaster.ts` against `$QUARTERMASTER_AUTORESEARCH_MANIFEST`): never edit or overwrite `.auto/measure.sh`, `.auto/checks.sh`, `.auto/config.json`, `.auto/hooks/*`, the manifest itself, or any `frozen_paths`; never pass explicit `params.command` overrides to `run_experiment` (omit `command` so the pinned `.auto/measure.sh` runs); never bypass `maxIterations` by re-initializing segments.\n")
+	s.WriteString("- Respect shared-resource serialization (`lock:bench-cpu`): do not launch parallel benchmark workloads outside `run_experiment`.\n")
+	s.WriteString("- While the campaign is running, keep the `autoresearch:running` label on `" + b.ID + "` so intermediate `.auto/` commits do not trigger premature review rounds. `.auto/hooks/after.sh` automatically records significant keep wins as `quartermaster card milestone` events and escalates budget/plateau stops via `quartermaster card ask` / `needs_me`.\n")
+	s.WriteString("- Clean `.auto/`-free handoff (mandatory before pushing, opening a PR, requesting review, or closing): finalize winning changes into clean commit(s) with ZERO `.auto/` or `autoresearch.*` artifacts (for example via `autoresearch-finalize` or squash/strip), verify with `quartermaster autoresearch check-clean " + workdir + "`, remove the running label (`bd label remove " + b.ID + " " + autoresearchRunningLabel + "`), and run a skeptical review (`quartermaster review request " + b.ID + " --spawn`) when `review:required` applies.\n")
+	s.WriteString("- Never push branches or open PRs containing `.auto/` or `autoresearch.*` session files; `quartermaster close " + b.ID + " --by worker --reason \"...\"` and PR handoff fail closed if any remain.\n\n")
+
+	s.WriteString("How this thread reports (the quartermaster ticker and coordinator read these, not your chat):\n")
+	s.WriteString("- Keep the bead current with `bd note`: baseline, best metric, decisions, blockers.\n")
+	if useGitHub {
+		s.WriteString("- Only after finalizing cleanly with zero `.auto/` or `autoresearch.*` artifacts, open a PR and run `bd note " + b.ID + " \"PR: <url>\"` so the ticker follows it.\n")
+		s.WriteString("- Follow the standard PR merge and auto-merge policy once checks and independent review pass (`quartermaster autonomy check " + b.ID + " --action merge`; never `--admin`; never arm `--auto` on branches that require no approving review).\n")
+	} else {
+		s.WriteString("- Only after finalizing cleanly with zero `.auto/` or `autoresearch.*` artifacts, push your branch (once `quartermaster autonomy check " + b.ID + " --class 2` passes) and record the finalized commit SHA in `bd note " + b.ID + "`.\n")
+	}
+	s.WriteString("- If budget cap, plateau, or a decision above your autonomy level is reached, call `ask_user` (or write a `QUESTION:` / `OPTIONS:` / `CLASS:` note and set `bd update " + b.ID + " --status needs_me`) and stop.\n")
+	s.WriteString("- Close the bead only after clean finalization (and PR merge when applicable) via `quartermaster close " + b.ID + " --by worker --reason \"<metric baseline -> best, constraints verified, clean diff confirmed>\"`. Close only that way, never with `bd close`.\n")
+	s.WriteString("- End each final report with \"## Next\" and, for anything the next worker should know, \"## Remember\" plus `bd remember`.\n")
+	if linear != "" {
+		fmt.Fprintf(&s, "\nLinear issue: %s. Record verified campaign results there; never leak internal tracking keys into public personal-repo branches, commits, or PRs.\n", linear)
+	}
+	dial := dialBrief(b.ID)
+	if linear == "" {
+		dial = strings.ReplaceAll(dial, " When the bead has an issue in Linear, comment there for a decision, an apply or a merge.", "")
+	}
+	if !useGitHub {
+		dial = forgeAgnosticDialBrief(dial, b.ID)
+	}
+	s.WriteString(dial)
 	appendInstructions(&s, role.Name, globalInstructions, roleInstructions)
 	return s.String()
 }
