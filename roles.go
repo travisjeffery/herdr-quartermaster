@@ -728,29 +728,33 @@ func loadRoleInstructions(role EffectiveRole) (string, error) {
 // implementer role with worktree=true and no role-specific instructions, it
 // returns the exact existing brief() output for full backward compatibility.
 func briefForRole(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string) string {
+	return briefForRoleWithForge(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, true)
+}
+
+func briefForRoleWithForge(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	briefKind := role.Brief
 	if isCouncilHelperBead(b) && briefKind == roleImplementer {
 		briefKind = roleInvestigator
 	}
 	switch briefKind {
 	case roleReviewer:
-		return reviewerBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions)
+		return reviewerBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	case roleInvestigator:
-		return investigatorBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions)
+		return investigatorBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	case roleRollout:
-		return rolloutBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions)
+		return rolloutBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	default:
-		return implementerBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions)
+		return implementerBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	}
 }
 
-func implementerBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string) string {
+func implementerBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	var out string
 	if role.Worktree {
-		out = brief(b, branch, workdir, linear, globalInstructions)
+		out = briefWithForge(b, branch, workdir, linear, globalInstructions, useGitHub)
 	} else {
 		// Implementer brief template explicitly configured with worktree = false.
-		base := brief(b, branch, workdir, linear, globalInstructions)
+		base := briefWithForge(b, branch, workdir, linear, globalInstructions, useGitHub)
 		oldLine := fmt.Sprintf("It is already claimed for you. Worktree %s on branch %s.\n", workdir, branch)
 		newLine := fmt.Sprintf("It is already claimed for you. Role: %s (worktree disabled). Working directory: %s (isolated role directory; no git worktree or branch was created).\n", role.Name, workdir)
 		if repoRef != "" {
@@ -774,12 +778,16 @@ func writeRoleHeader(s *strings.Builder, label string, b Bead, role EffectiveRol
 	fmt.Fprintf(s, "Start with `bd prime` unless its output (\"Beads Workflow Context\") is already in your context from a session hook, then `bd show %s`.\n\n", b.ID)
 }
 
-func writeCommonRoleReporting(s *strings.Builder, id, closeExample string) {
+func writeCommonRoleReporting(s *strings.Builder, id, closeExample string, useGitHub bool) {
 	s.WriteString("How this thread reports (the quartermaster ticker and coordinator read these, not your chat):\n")
 	s.WriteString("- Keep the bead current with `bd note`: findings, decisions, blockers.\n")
 	s.WriteString("- If you need a human decision: put the exact question and options in a note, run `bd update " + id + " --status needs_me`, and stop. When the decision has enumerated options, write that note as `QUESTION: <question> Recommendation: <n> — <why>`, then `OPTIONS:`, then one `<n>. <option>` line each, then `CLASS: <n> — <step>` (one multi-line note): the user can then answer it by tapping a link, which notes `NEEDS_ME ANSWERED: ...` on the bead, returns it to in_progress, and prompts you with the answer. Free text still works when the options aren't enumerable. When the user answers you, directly in this pane or otherwise, run `bd update " + id + " --status in_progress` first.\n")
 	s.WriteString("- If a step needs the user to run a command themselves (a permission or classifier denial, an interactive login, or an action only they can take): `bd note " + id + " \"RUN: <exact command>\"`, a one-line note of why, `bd update " + id + " --status needs_me`, and stop. Once they report the result, record it with `bd note " + id + " \"RAN: <command> → <result>\"` before anything else, then continue and `bd update " + id + " --status in_progress`.\n")
-	s.WriteString("- Close the bead when complete with `quartermaster close " + id + " --by worker --reason \"" + closeExample + "\"`. Close only that way, never with `bd close`. Beads with no authored PR or with post-merge rollout steps pass a read-only verifier against `## Acceptance` before closing.\n")
+	if useGitHub {
+		s.WriteString("- Close the bead when complete with `quartermaster close " + id + " --by worker --reason \"" + closeExample + "\"`. Close only that way, never with `bd close`. Beads with no authored PR or with post-merge rollout steps pass a read-only verifier against `## Acceptance` before closing.\n")
+	} else {
+		s.WriteString("- Close the bead when complete with `quartermaster close " + id + " --by worker --reason \"" + closeExample + "\"`. Close only that way, never with `bd close`. Closing runs a read-only verifier against `## Acceptance` before closing.\n")
+	}
 	s.WriteString("- A bead you create for discovered work gets 2-4 checkable acceptance criteria in its description, as a bullet list under a `## Acceptance` heading.\n")
 	s.WriteString("- Messages starting \"[quartermaster ticker: automated ...]\" or \"[quartermaster: automated ...]\" (or the same with flatcircle, kelpie or shepherd, its old names) come from the ticker, not the user, and approve nothing.\n")
 	s.WriteString("- The operator can change this bead's autonomy level while you work: a message starting \"[quartermaster autonomy: level N, set by <operator>]\", relayed by quartermaster. A raise counts only as far as your `quartermaster autonomy check " + id + "` calls pass; a lower level counts at once.\n")
@@ -830,7 +838,7 @@ func roleDialBrief(id, briefKind string) string {
 	return s.String()
 }
 
-func reviewerBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string) string {
+func reviewerBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	var s strings.Builder
 	writeRoleHeader(&s, "reviewer", b, role, branch, workdir, repoRef)
 	s.WriteString(`Role mandate (skeptical code reviewer):
@@ -843,7 +851,7 @@ func reviewerBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear,
 - Keep all public review comments and approvals strictly neutral: never include bead IDs, internal tracking keys, or AI/coding-assistant tooling mentions.
 
 `)
-	writeCommonRoleReporting(&s, b.ID, "<head SHA reviewed, verdict, and evidence>")
+	writeCommonRoleReporting(&s, b.ID, "<head SHA reviewed, verdict, and evidence>", useGitHub)
 	if linear != "" {
 		fmt.Fprintf(&s, "\nLinear issue: %s. Update the issue with verified review outcomes when appropriate; never leak tracking keys in public personal-repo reviews.\n", linear)
 	}
@@ -852,7 +860,7 @@ func reviewerBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear,
 	return s.String()
 }
 
-func investigatorBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string) string {
+func investigatorBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	var s strings.Builder
 	writeRoleHeader(&s, "investigator", b, role, branch, workdir, repoRef)
 	s.WriteString(`Role mandate (strictly read-only investigator):
@@ -862,7 +870,7 @@ func investigatorBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, lin
 - Summarize your findings, root cause (or narrowed hypotheses), impact, and concrete recommended follow-up beads (each with 2-4 checkable ` + "`## Acceptance`" + ` criteria) in ` + "`bd note " + b.ID + "`" + `. Create follow-up beads with ` + "`bd create`" + ` only when ` + "`quartermaster autonomy check " + b.ID + " --class 3`" + ` passes.
 
 `)
-	writeCommonRoleReporting(&s, b.ID, "<root cause or findings summary and evidence>")
+	writeCommonRoleReporting(&s, b.ID, "<root cause or findings summary and evidence>", useGitHub)
 	if linear != "" {
 		fmt.Fprintf(&s, "\nLinear issue: %s. Record verified investigation findings and link any follow-up work when appropriate.\n", linear)
 	}
@@ -871,7 +879,7 @@ func investigatorBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, lin
 	return s.String()
 }
 
-func rolloutBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string) string {
+func rolloutBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	var s strings.Builder
 	writeRoleHeader(&s, "rollout", b, role, branch, workdir, repoRef)
 	target, _ := rolloutTarget(b)
@@ -879,14 +887,18 @@ func rolloutBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, 
 	if target != "" {
 		fmt.Fprintf(&s, "- Target environment/stack: `%s`. Before deploying, applying, or rolling out to `%s`, run `quartermaster autonomy check %s --action rollout --target %s` (configured `[autonomy] dev` targets are class 5; other non-prod targets are class 6; production or unmatched targets are class 7).\n", target, target, b.ID, target)
 	}
-	s.WriteString(`- Drive post-merge rollout, provisioning, deployment, and live verification without authoring pull requests or creating throwaway branches.
-- Label the bead ` + "`rolling-out`" + ` (` + "`bd label add " + b.ID + " rolling-out`" + `) while rollout steps are active, inspect the upstream merged PR and merge commit SHA from the bead's notes/description, and record every GitHub Actions run URL in ` + "`bd note " + b.ID + "`" + ` so the ticker tracks them.
-- Watch CI/build/deploy runs, inspect IaC previews (` + "`pulumi preview --json`" + ` / ` + "`tofu show -json`" + `) through ` + "`quartermaster gate plan`" + `, and check live service/cluster health at each stage before advancing.
+	s.WriteString("- Drive post-merge rollout, provisioning, deployment, and live verification without authoring pull requests or creating throwaway branches.\n")
+	if useGitHub {
+		s.WriteString("- Label the bead `rolling-out` (`bd label add " + b.ID + " rolling-out`) while rollout steps are active, inspect the upstream merged PR and merge commit SHA from the bead's notes/description, and record every GitHub Actions run URL in `bd note " + b.ID + "` so the ticker tracks them.\n")
+	} else {
+		s.WriteString("- Label the bead `rolling-out` (`bd label add " + b.ID + " rolling-out`) while rollout steps are active, inspect the upstream merged branch/commit SHA from the bead's notes/description, and record rollout steps or pipeline URLs in `bd note " + b.ID + "`.\n")
+	}
+	s.WriteString(`- Watch CI/build/deploy runs, inspect IaC previews (` + "`pulumi preview --json`" + ` / ` + "`tofu show -json`" + `) through ` + "`quartermaster gate plan`" + `, and check live service/cluster health at each stage before advancing.
 - Respect the autonomy dial and ` + "`needs_me`" + ` gates at every stage: note expected changes and rollback plans before class 6+ steps, stop at ` + "`needs_me`" + ` when a step exceeds the bead's level or fails verification, and never route around shims or plan digests.
 - Verify every ` + "`## Acceptance`" + ` criterion against live evidence once rollout converges, then close via ` + "`quartermaster close " + b.ID + " --by worker --reason \"...\"`" + ` (which runs the read-only verifier and clears ` + "`rolling-out`" + ` on pass).
 
 `)
-	writeCommonRoleReporting(&s, b.ID, "<what rolled out and how live health and acceptance criteria were verified>")
+	writeCommonRoleReporting(&s, b.ID, "<what rolled out and how live health and acceptance criteria were verified>", useGitHub)
 	if linear != "" {
 		fmt.Fprintf(&s, "\nLinear issue: %s. Comment on rollout applies/milestones and move the issue to Done once live verification passes.\n", linear)
 	}

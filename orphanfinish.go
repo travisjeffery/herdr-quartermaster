@@ -359,7 +359,7 @@ func classifyOrphanCandidate(cfg Config, b Bead, pr PR, hasPR, allPRsResolved bo
 		Key:  orphanStateKey(orphanKindMerged, b, &p, matchedRuns),
 	}
 
-	inScope, scopeWhy := verifierScope(b)
+	inScope, scopeWhy := verifierScopeFor(cfg, b)
 	switch {
 	case inScope:
 		cand.AutoCloseWhy = scopeWhy
@@ -467,7 +467,7 @@ func orphanFinishSummary(c orphanCandidate, extraWhy string) string {
 // deduplicated orphan_finish inbox items for rolling-out, verifier-scoped,
 // below-L3, or failed-close beads.
 func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Bead, agents map[string]Agent, agentsComplete bool, now time.Time) []string {
-	if !cfg.OrphanFinish.enabled() {
+	if !cfg.OrphanFinish.enabled() || !cfg.forgeEnabled() {
 		return nil
 	}
 	if !agentsComplete {
@@ -499,10 +499,23 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 		}
 	}
 
+	repoGH := map[string]bool{}
+	usesGH := func(repo string) bool {
+		if v, ok := repoGH[repo]; ok {
+			return v
+		}
+		v := cfg.repoUsesGitHub(repo)
+		repoGH[repo] = v
+		return v
+	}
+
 	grace := cfg.OrphanFinish.grace()
 	var eligible []Bead
 	for _, b := range all {
 		if b.Status != StatusOpen && b.Status != StatusInProgress {
+			continue
+		}
+		if !usesGH(cfg.repoFor(b)) {
 			continue
 		}
 		if b.Type == "epic" || children[b.ID] > 0 {
@@ -698,7 +711,7 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 				if cur.Status != c.Bead.Status || !cur.UpdatedAt.Equal(c.Bead.UpdatedAt) || cur.Type == "epic" || cur.HasLabel(LabelStaleRejected) {
 					continue
 				}
-				if inScope, _ := verifierScope(cur); inScope || workRemains(cur) != "" || rejections(cur) > 0 {
+				if inScope, _ := verifierScopeFor(cfg, cur); inScope || workRemains(cur) != "" || rejections(cur) > 0 {
 					continue
 				}
 				targetBead = cur

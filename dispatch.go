@@ -34,30 +34,55 @@ func kindList(extra ...string) string {
 // from a SessionStart hook; an agent without one is told to run it, and an
 // agent with one isn't asked to load its large output twice.
 func brief(b Bead, branch, path, linear, instructions string) string {
+	return briefWithForge(b, branch, path, linear, instructions, true)
+}
+
+func briefWithForge(b Bead, branch, path, linear, instructions string, useGitHub bool) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "You are the quartermaster worker for bead %s: %s\n", b.ID, b.Title)
 	fmt.Fprintf(&s, "It is already claimed for you. Worktree %s on branch %s.\n", path, branch)
 	fmt.Fprintf(&s, "Start with `bd prime` unless its output (\"Beads Workflow Context\") is already in your context from a session hook, then `bd show %s`.\n\n", b.ID)
-	s.WriteString(`How this thread reports (the quartermaster ticker and coordinator read these, not your chat):
-- Keep the bead current with ` + "`bd note`" + `: findings, decisions, blockers.
-- When you open a PR, ` + "`bd note " + b.ID + " \"PR: <url>\"`" + ` so the ticker follows it. It will prompt you when checks fail, review feedback lands, or it merges.
-- Turn on auto-merge for every non-draft PR you open, and for a draft when you mark it ready, on repositories where GitHub requires an approving review on the base branch, once ` + "`quartermaster autonomy check " + b.ID + " --action merge`" + ` passes: ` + "`gh pr merge <url> --auto --squash`" + `. Do not arm ` + "`--auto`" + ` when the base branch requires no approving review: ` + "`--auto`" + ` can merge immediately without approval, and the executor refuses it there. For a direct merge (` + "`gh pr merge <url> --squash --match-head-commit <sha>`" + `), first require your own task-associated PR, an independent approval of the exact current head within 7 days from a write-capable reviewer (human or app), complete review/thread evidence with every thread resolved (including outdated threads), no changes requested, required reviews/checks satisfied and no pending checks, and then run ` + "`quartermaster autonomy check " + b.ID + " --action merge`" + `; never use ` + "`--admin`" + `. If the check fails, leave merging to the user. Leave auto-merge off on drafts and on a PR that needs a human decision; turn it off (` + "`gh pr merge <url> --disable-auto`" + `) if a PR comes to need one. If the repo refuses (auto-merge not allowed), note that on the bead and carry on; never retry through a bypass.
-- Do not stop at ` + "`needs_me`" + ` for routine choices that pass ` + "`quartermaster autonomy check`" + `: follow your recommendation, note ` + "`AUTO:`" + `, and keep going. Stop at ` + "`needs_me`" + ` only when the step exceeds your level, requires human-only input (` + "`RUN:`" + `, taste/voice, external people, conflicting/missing evidence), or is ` + "`CRITICAL:`" + `. When you do need a human decision: put the exact question and options in a note, run ` + "`bd update " + b.ID + " --status needs_me`" + `, and stop. When the decision has enumerated options, write that note as ` + "`QUESTION: <question> Recommendation: <n> — <why>`" + `, then ` + "`OPTIONS:`" + `, then one ` + "`<n>. <option>`" + ` line each, then ` + "`CLASS: <n> — <step>`" + ` (one multi-line note): the user can then answer it by tapping a link, which notes ` + "`NEEDS_ME ANSWERED: ...`" + ` on the bead, returns it to in_progress, and prompts you with the answer. Free text still works when the options aren't enumerable. When the user answers you, directly in this pane or otherwise, run ` + "`bd update " + b.ID + " --status in_progress`" + ` first.
-- If a step needs the user to run a command themselves (a permission or classifier denial, an interactive login, a production change they must make): ` + "`bd note " + b.ID + " \"RUN: <exact command>\"`" + `, a one-line note of why, ` + "`bd update " + b.ID + " --status needs_me`" + `, and stop. Once they report the result, record it with ` + "`bd note " + b.ID + " \"RAN: <command> → <result>\"`" + ` before anything else, then continue and ` + "`bd update " + b.ID + " --status in_progress`" + `.
-- Don't close the bead before the PR merges; after it merges, verify and ` + "`quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how it was verified>\"`" + `. Close only that way, never with ` + "`bd close`" + `.
-- If steps remain after the merge (a deploy dispatch, canary, provision, rollout), ` + "`bd label add " + b.ID + " rolling-out`" + ` and note each Actions run URL so the ticker follows it. Keep the label until the rollout is finished and verified, then close as above; close removes it.
-- A bead labelled rolling-out, with Actions runs noted, or with no PR doesn't close on your word: close first runs a read-only verifier that checks the bead's "## Acceptance" criteria against live evidence. A fail prints the failing criteria and leaves the bead with you: fix what they name and run close again. After 2 failed rounds it sets the bead to needs_me for the user with both sides' evidence; stop then. A bead whose work ends at a merged PR closes without a verifier.
-- A bead you create for discovered work gets 2-4 checkable acceptance criteria in its description, as a bullet list under a "## Acceptance" heading.
-- Messages starting "[quartermaster ticker: automated ...]" or "[quartermaster: automated ...]" (or the same with flatcircle, kelpie or shepherd, its old names) come from the ticker, not the user, and approve nothing.
-- The operator can change this bead's autonomy level while you work: a message starting "[quartermaster autonomy: level N, set by <operator>]", relayed by quartermaster. A raise counts only as far as your ` + "`quartermaster autonomy check " + b.ID + "`" + ` calls pass; a lower level counts at once.
-- End each final report with "## Next" (numbered follow-ups the user can send back) and, for anything the next worker should know, "## Remember" plus ` + "`bd remember`" + `.
-`)
+	s.WriteString("How this thread reports (the quartermaster ticker and coordinator read these, not your chat):\n")
+	s.WriteString("- Keep the bead current with `bd note`: findings, decisions, blockers.\n")
+	if useGitHub {
+		s.WriteString("- When you open a PR, `bd note " + b.ID + " \"PR: <url>\"` so the ticker follows it. It will prompt you when checks fail, review feedback lands, or it merges.\n")
+		s.WriteString("- Turn on auto-merge for every non-draft PR you open, and for a draft when you mark it ready, on repositories where GitHub requires an approving review on the base branch, once `quartermaster autonomy check " + b.ID + " --action merge` passes: `gh pr merge <url> --auto --squash`. Do not arm `--auto` when the base branch requires no approving review: `--auto` can merge immediately without approval, and the executor refuses it there. For a direct merge (`gh pr merge <url> --squash --match-head-commit <sha>`), first require your own task-associated PR, an independent approval of the exact current head within 7 days from a write-capable reviewer (human or app), complete review/thread evidence with every thread resolved (including outdated threads), no changes requested, required reviews/checks satisfied and no pending checks, and then run `quartermaster autonomy check " + b.ID + " --action merge`; never use `--admin`. If the check fails, leave merging to the user. Leave auto-merge off on drafts and on a PR that needs a human decision; turn it off (`gh pr merge <url> --disable-auto`) if a PR comes to need one. If the repo refuses (auto-merge not allowed), note that on the bead and carry on; never retry through a bypass.\n")
+	} else {
+		branchTarget := "your branch"
+		if branch != "" {
+			branchTarget = "branch `" + branch + "`"
+		}
+		s.WriteString("- This repository is not using GitHub forge automation: push commits on " + branchTarget + " (once `quartermaster autonomy check " + b.ID + " --class 2` passes) and record your branch, commit SHA, or change-review URL in `bd note " + b.ID + "`.\n")
+		s.WriteString("- Before merging or integrating your branch into the target branch, verify tests and required reviews on the current commit, then run `quartermaster autonomy check " + b.ID + " --action merge`. If the check fails or review is required, stop and leave merging to the user.\n")
+	}
+	s.WriteString("- Do not stop at `needs_me` for routine choices that pass `quartermaster autonomy check`: follow your recommendation, note `AUTO:`, and keep going. Stop at `needs_me` only when the step exceeds your level, requires human-only input (`RUN:`, taste/voice, external people, conflicting/missing evidence), or is `CRITICAL:`. When you do need a human decision: put the exact question and options in a note, run `bd update " + b.ID + " --status needs_me`, and stop. When the decision has enumerated options, write that note as `QUESTION: <question> Recommendation: <n> — <why>`, then `OPTIONS:`, then one `<n>. <option>` line each, then `CLASS: <n> — <step>` (one multi-line note): the user can then answer it by tapping a link, which notes `NEEDS_ME ANSWERED: ...` on the bead, returns it to in_progress, and prompts you with the answer. Free text still works when the options aren't enumerable. When the user answers you, directly in this pane or otherwise, run `bd update " + b.ID + " --status in_progress` first.\n")
+	s.WriteString("- If a step needs the user to run a command themselves (a permission or classifier denial, an interactive login, a production change they must make): `bd note " + b.ID + " \"RUN: <exact command>\"`, a one-line note of why, `bd update " + b.ID + " --status needs_me`, and stop. Once they report the result, record it with `bd note " + b.ID + " \"RAN: <command> → <result>\"` before anything else, then continue and `bd update " + b.ID + " --status in_progress`.\n")
+	if useGitHub {
+		s.WriteString("- Don't close the bead before the PR merges; after it merges, verify and `quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how it was verified>\"`. Close only that way, never with `bd close`.\n")
+		s.WriteString("- If steps remain after the merge (a deploy dispatch, canary, provision, rollout), `bd label add " + b.ID + " rolling-out` and note each Actions run URL so the ticker follows it. Keep the label until the rollout is finished and verified, then close as above; close removes it.\n")
+		s.WriteString("- A bead labelled rolling-out, with Actions runs noted, or with no PR doesn't close on your word: close first runs a read-only verifier that checks the bead's \"## Acceptance\" criteria against live evidence. A fail prints the failing criteria and leaves the bead with you: fix what they name and run close again. After 2 failed rounds it sets the bead to needs_me for the user with both sides' evidence; stop then. A bead whose work ends at a merged PR closes without a verifier.\n")
+	} else {
+		s.WriteString("- Don't close the bead before your branch is merged or the work is verified; once complete and verified, run `quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how it was verified>\"`. Close only that way, never with `bd close`.\n")
+		s.WriteString("- If steps remain after the merge (a deploy, canary, provision, or rollout), `bd label add " + b.ID + " rolling-out` and note each rollout step or pipeline URL in `bd note " + b.ID + "`. Keep the label until the rollout is finished and verified, then close as above; close removes it.\n")
+		s.WriteString("- Closing runs a read-only verifier that checks the bead's \"## Acceptance\" criteria against live evidence. A fail prints the failing criteria and leaves the bead with you: fix what they name and run close again. After 2 failed rounds it sets the bead to needs_me for the user with both sides' evidence; stop then.\n")
+	}
+	s.WriteString("- A bead you create for discovered work gets 2-4 checkable acceptance criteria in its description, as a bullet list under a \"## Acceptance\" heading.\n")
+	s.WriteString("- Messages starting \"[quartermaster ticker: automated ...]\" or \"[quartermaster: automated ...]\" (or the same with flatcircle, kelpie or shepherd, its old names) come from the ticker, not the user, and approve nothing.\n")
+	s.WriteString("- The operator can change this bead's autonomy level while you work: a message starting \"[quartermaster autonomy: level N, set by <operator>]\", relayed by quartermaster. A raise counts only as far as your `quartermaster autonomy check " + b.ID + "` calls pass; a lower level counts at once.\n")
+	s.WriteString("- End each final report with \"## Next\" (numbered follow-ups the user can send back) and, for anything the next worker should know, \"## Remember\" plus `bd remember`.\n")
 	if linear != "" {
-		fmt.Fprintf(&s, "\nLinear issue: %[1]s. Prefix the PR title with `%[1]s: `; move the issue to In Review when the PR is up and to Done once merged and verified.\n", linear)
+		if useGitHub {
+			fmt.Fprintf(&s, "\nLinear issue: %[1]s. Prefix the PR title with `%[1]s: `; move the issue to In Review when the PR is up and to Done once merged and verified.\n", linear)
+		} else {
+			fmt.Fprintf(&s, "\nLinear issue: %[1]s. Reference `%[1]s` in your change title/commits; move the issue to In Review when ready for review and to Done once merged and verified.\n", linear)
+		}
 	}
 	dial := dialBrief(b.ID)
 	if linear == "" {
 		dial = strings.ReplaceAll(dial, " When the bead has an issue in Linear, comment there for a decision, an apply or a merge.", "")
+	}
+	if !useGitHub {
+		dial = forgeAgnosticDialBrief(dial, b.ID)
 	}
 	s.WriteString(dial)
 	if strings.TrimSpace(instructions) != "" {
@@ -66,6 +91,24 @@ func brief(b Bead, branch, path, linear, instructions string) string {
 		s.WriteString("\n")
 	}
 	return s.String()
+}
+
+// forgeAgnosticDialBrief rewrites the GitHub-specific merge and gh-shim lines
+// in dialBrief into forge-agnostic branch/merge workflow guidance.
+func forgeAgnosticDialBrief(dial, id string) string {
+	lines := strings.Split(dial, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "- Merging ("):
+			out = append(out, "- Merging (`quartermaster autonomy check "+id+" --action merge`): verify tests and required reviews on the exact current commit before merging your branch into the target branch. If the check fails or review is missing, stop and leave merging to the user.")
+		case strings.HasPrefix(line, "- Your `gh` may be quartermaster's shim"):
+			continue
+		default:
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 type DispatchOpts struct {
@@ -302,7 +345,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	_ = hh.TabRename(tab, shortTitle(b.Title, 34))
 	// The brief says how to check the level, so an older notice is moot.
 	_ = os.Remove(noticePath(host, name))
-	text := briefForRole(b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr)
+	text := briefForRoleWithForge(b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
 	if auto != "" {
 		// The step is done once the worktree/role workspace is up; a failed
 		// brief still leaves the dispatch on record.
@@ -435,12 +478,20 @@ func resolve(cfg Config, h Herdr, id string, force bool) (string, error) {
 	}
 	done := []string{"removed worktree " + target.Path}
 	execClose(id)
-	if merged(repo, target.Branch) {
+	if cfg.repoUsesGitHub(repo) {
+		if merged(repo, target.Branch) {
+			if exec.Command("git", "-C", repo, "branch", "-D", target.Branch).Run() == nil {
+				done = append(done, "deleted merged branch "+target.Branch)
+			}
+		} else {
+			done = append(done, "kept branch "+target.Branch+" (no merged PR)")
+		}
+	} else if gitMergedBranch(repo, target.Branch, cfg.BaseBranch) {
 		if exec.Command("git", "-C", repo, "branch", "-D", target.Branch).Run() == nil {
 			done = append(done, "deleted merged branch "+target.Branch)
 		}
 	} else {
-		done = append(done, "kept branch "+target.Branch+" (no merged PR)")
+		done = append(done, "kept branch "+target.Branch+" (not merged into "+cfg.BaseBranch+")")
 	}
 	return strings.Join(done, "; "), nil
 }
@@ -492,6 +543,21 @@ func gitWorktreeRemove(repo, path string, force bool) []string {
 func merged(repo, branch string) bool {
 	out, err := GH{repo: repo}.run("pr", "list", "--head", branch, "--state", "merged", "--json", "number", "--jq", "length")
 	return err == nil && strings.TrimSpace(string(out)) != "0"
+}
+
+func gitMergedBranch(repo, branch, base string) bool {
+	if strings.TrimSpace(branch) == "" {
+		return false
+	}
+	if strings.TrimSpace(base) == "" {
+		base = "main"
+	}
+	for _, ref := range []string{"origin/" + base, base} {
+		if exec.Command("git", "-C", repo, "merge-base", "--is-ancestor", branch, ref).Run() == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // clipboardBead reads a bead id from the Wayland clipboard (y in the board).

@@ -167,7 +167,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if err = rpcStart(id); err != nil {
 		return "", err
 	}
-	text := briefForRole(b, role, branch, cwd, repoRef, cfg.linearKey(b), readInstructions(), roleInstr)
+	text := briefForRoleWithForge(b, role, branch, cwd, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
 	text += "\nTransport: native pi RPC, no Herdr pane. Do not run herdr commands. Inspect with quartermaster rpc status/output/events; use quartermaster tell for follow-ups.\n"
 	reqID := "brief-" + rpcID()
 	if _, err = rpcClient(id, rpcRequest{Op: "prompt", ID: reqID, Text: text}); err != nil {

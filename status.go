@@ -35,6 +35,34 @@ func statusAges(st TickerState, now time.Time) string {
 // slow gh or herdr call can stretch a single interval.
 const lateFactor = 3
 
+// ghFailingRepos returns the failing repositories to surface in status/context
+// warnings, or (nil, false) when gh polling is disabled or no polled GitHub
+// repositories are failing.
+func (c Config) ghFailingRepos(st TickerState) ([]string, bool) {
+	if st.GHFailingFor.IsZero() || !c.ghPollingEnabled() {
+		return nil, false
+	}
+	if st.Intervals != nil && st.Intervals.GH <= 0 {
+		return nil, false
+	}
+	if len(st.GHFailingIn) == 0 {
+		if c.forgeMode() == forgeGitHub {
+			return nil, true
+		}
+		return nil, false
+	}
+	var failing []string
+	for _, r := range st.GHFailingIn {
+		if c.repoUsesGitHub(r) {
+			failing = append(failing, r)
+		}
+	}
+	if len(failing) == 0 {
+		return nil, false
+	}
+	return failing, true
+}
+
 // statusWarnings is what `ticker status` flags: a pass that has stopped
 // running, gh failing, or verify paused for GitHub budget. Lateness is
 // measured against the running ticker's intervals, or cfg's before it has
@@ -58,13 +86,15 @@ func statusWarnings(cfg Config, st TickerState, now time.Time) []string {
 		iv = *st.Intervals
 	}
 	late("tick", st.LastTick, iv.Tick)
-	late("gh pass", st.LastGH, iv.GH)
+	if cfg.ghPollingEnabled() {
+		late("gh pass", st.LastGH, iv.GH)
+	}
 	late("verify pass", st.LastVerify, iv.Verify)
-	if !st.GHFailingFor.IsZero() {
-		out = append(out, fmt.Sprintf("gh PR listing failing since %s (%s)", ago(st.GHFailingFor, now), strings.Join(st.GHFailingIn, ", ")))
+	if failing, ok := cfg.ghFailingRepos(st); ok {
+		out = append(out, fmt.Sprintf("gh PR listing failing since %s (%s)", ago(st.GHFailingFor, now), strings.Join(failing, ", ")))
 	}
 	// GitHub's GraphQL budget resets hourly; an older reading says nothing.
-	if iv.Verify > 0 && !st.GHLeftAt.IsZero() && now.Sub(st.GHLeftAt) < time.Hour && st.GHLeft < cfg.GHMinRemaining {
+	if cfg.anyRepoUsesGitHub() && iv.Verify > 0 && !st.GHLeftAt.IsZero() && now.Sub(st.GHLeftAt) < time.Hour && st.GHLeft < cfg.GHMinRemaining {
 		out = append(out, fmt.Sprintf("verify paused: %d GitHub GraphQL points left (%s), below gh_min_remaining %d", st.GHLeft, ago(st.GHLeftAt, now), cfg.GHMinRemaining))
 	}
 	return out
