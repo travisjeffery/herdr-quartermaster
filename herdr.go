@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -133,6 +134,46 @@ func (h Herdr) call(timeout time.Duration, args ...string) (json.RawMessage, err
 	return env.Result, nil
 }
 
+// directSocketPath returns the local Herdr Unix socket path when h should talk
+// directly over JSON-RPC instead of spawning the CLI binary. Remote --machine
+// calls and custom HERDR_BIN_PATH / non-default binary stubs always use CLI.
+func (h Herdr) directSocketPath() string {
+	if h.machine != "" {
+		return ""
+	}
+	if h.bin != "" && h.bin != "herdr" {
+		return ""
+	}
+	if os.Getenv("HERDR_BIN_PATH") != "" {
+		return ""
+	}
+	if h.socket != "" {
+		return h.socket
+	}
+	if p := os.Getenv("HERDR_SOCKET_PATH"); p != "" {
+		return p
+	}
+	if sess := strings.TrimSpace(os.Getenv("HERDR_SESSION")); sess != "" {
+		if filepath.Base(sess) != sess || sess == "." || sess == ".." {
+			return ""
+		}
+		return filepath.Join(configBase(), "herdr", "sessions", sess, "herdr.sock")
+	}
+	return defaultHerdrSocket()
+}
+
+// callRPC routes local calls over the Herdr Unix socket when available and
+// falls back to h.call(timeout, cliArgs...) for remote --machine calls, custom
+// HERDR_BIN_PATH stubs, absent sockets, or unrecognized methods.
+func (h Herdr) callRPC(timeout time.Duration, method string, params any, cliArgs ...string) (json.RawMessage, error) {
+	if sock := h.directSocketPath(); sock != "" {
+		if res, handled, err := trySocketRPC(sock, timeout, method, params); handled {
+			return res, err
+		}
+	}
+	return h.call(timeout, cliArgs...)
+}
+
 const callTimeout = 10 * time.Second
 
 func (h Herdr) Agents() ([]Agent, error) {
@@ -151,7 +192,7 @@ func (h Herdr) observedAgents() ([]Agent, bool, error) {
 }
 
 func (h Herdr) agentsWithNative(native []Agent) ([]Agent, bool, error) {
-	res, err := h.call(callTimeout, "agent", "list")
+	res, err := h.callRPC(callTimeout, "agent.list", map[string]any{}, "agent", "list")
 	if err != nil {
 		if len(native) > 0 {
 			return native, false, nil
@@ -247,7 +288,11 @@ type Worktree struct {
 }
 
 func (h Herdr) Worktrees(repo string) ([]Worktree, error) {
-	res, err := h.call(callTimeout, "worktree", "list", "--cwd", repo)
+	params := map[string]any{}
+	if repo != "" {
+		params["cwd"] = repo
+	}
+	res, err := h.callRPC(callTimeout, "worktree.list", params, "worktree", "list", "--cwd", repo)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +309,7 @@ type Workspace struct {
 }
 
 func (h Herdr) Workspaces() ([]Workspace, error) {
-	res, err := h.call(callTimeout, "workspace", "list")
+	res, err := h.callRPC(callTimeout, "workspace.list", map[string]any{}, "workspace", "list")
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +336,7 @@ func (h Herdr) Workspaces() ([]Workspace, error) {
 }
 
 func (h Herdr) WorkspaceClose(workspace string) error {
-	_, err := h.call(callTimeout, "workspace", "close", workspace)
+	_, err := h.callRPC(callTimeout, "workspace.close", map[string]any{"workspace_id": workspace}, "workspace", "close", workspace)
 	return err
 }
 
@@ -305,7 +350,7 @@ func (h Herdr) WorkspaceCreate(cwd, label string, focus bool) (Opened, error) {
 
 // WorkspaceLabel is the label of a workspace.
 func (h Herdr) WorkspaceLabel(workspace string) (string, error) {
-	res, err := h.call(callTimeout, "workspace", "get", workspace)
+	res, err := h.callRPC(callTimeout, "workspace.get", map[string]any{"workspace_id": workspace}, "workspace", "get", workspace)
 	if err != nil {
 		return "", err
 	}
@@ -318,12 +363,12 @@ func (h Herdr) WorkspaceLabel(workspace string) (string, error) {
 }
 
 func (h Herdr) WorkspaceRename(workspace, label string) error {
-	_, err := h.call(callTimeout, "workspace", "rename", workspace, label)
+	_, err := h.callRPC(callTimeout, "workspace.rename", map[string]any{"workspace_id": workspace, "label": label}, "workspace", "rename", workspace, label)
 	return err
 }
 
 func (h Herdr) TabRename(tab, label string) error {
-	_, err := h.call(callTimeout, "tab", "rename", tab, label)
+	_, err := h.callRPC(callTimeout, "tab.rename", map[string]any{"tab_id": tab, "label": label}, "tab", "rename", tab, label)
 	return err
 }
 
@@ -346,7 +391,11 @@ func (h Herdr) AgentStart(name, kind, pane string, agentArgs ...string) error {
 // ForegroundArgv is the argv of each process in a pane's foreground group:
 // for an idle agent, the agent itself.
 func (h Herdr) ForegroundArgv(pane string) ([][]string, error) {
-	res, err := h.call(callTimeout, "pane", "process-info", "--pane", pane)
+	params := map[string]any{}
+	if pane != "" {
+		params["pane_id"] = pane
+	}
+	res, err := h.callRPC(callTimeout, "pane.process_info", params, "pane", "process-info", "--pane", pane)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +423,11 @@ type Pane struct {
 }
 
 func (h Herdr) Panes(workspace string) ([]Pane, error) {
-	res, err := h.call(callTimeout, "pane", "list", "--workspace", workspace)
+	params := map[string]any{}
+	if workspace != "" {
+		params["workspace_id"] = workspace
+	}
+	res, err := h.callRPC(callTimeout, "pane.list", params, "pane", "list", "--workspace", workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -399,7 +452,7 @@ func (h Herdr) Prompt(target, text string) error {
 		_, err := rpcTell(id, text)
 		return err
 	}
-	_, err := h.call(callTimeout, "agent", "prompt", target, text)
+	_, err := h.callRPC(callTimeout, "agent.prompt", map[string]any{"target": target, "text": text}, "agent", "prompt", target, text)
 	return err
 }
 
@@ -407,6 +460,30 @@ func (h Herdr) Prompt(target, text string) error {
 func (h Herdr) Read(target string, lines int, timeout time.Duration) (string, error) {
 	if id, ok := rpcAgentID(target); ok {
 		return rpcRead(id, lines)
+	}
+	if sock := h.directSocketPath(); sock != "" {
+		params := map[string]any{
+			"target": target,
+			"source": "visible",
+			"format": "text",
+		}
+		if lines >= 0 {
+			params["lines"] = lines
+		}
+		if res, handled, err := trySocketRPC(sock, timeout, "agent.read", params); handled {
+			if err != nil {
+				return "", err
+			}
+			var out struct {
+				Read struct {
+					Text string `json:"text"`
+				} `json:"read"`
+			}
+			if err := json.Unmarshal(res, &out); err != nil {
+				return "", fmt.Errorf("herdr agent.read: decoding: %w", err)
+			}
+			return out.Read.Text, nil
+		}
 	}
 	out, err := h.output(timeout, "agent", "read", target, "--source", "visible", "--lines", strconv.Itoa(lines), "--format", "text")
 	return string(out), err
@@ -418,12 +495,15 @@ func (h Herdr) SendKeys(target string, keys ...string) error {
 	if _, ok := rpcAgentID(target); ok {
 		return fmt.Errorf("native RPC workers have no terminal; use rpc cancel/stop")
 	}
-	_, err := h.call(callTimeout, append([]string{"agent", "send-keys", target}, keys...)...)
+	if keys == nil {
+		keys = []string{}
+	}
+	_, err := h.callRPC(callTimeout, "agent.send_keys", map[string]any{"target": target, "keys": keys}, append([]string{"agent", "send-keys", target}, keys...)...)
 	return err
 }
 
 func (h Herdr) Rename(pane, name string) error {
-	_, err := h.call(callTimeout, "agent", "rename", pane, name)
+	_, err := h.callRPC(callTimeout, "agent.rename", map[string]any{"target": pane, "name": name}, "agent", "rename", pane, name)
 	return err
 }
 
@@ -431,13 +511,13 @@ func (h Herdr) Focus(target string) error {
 	if _, ok := rpcAgentID(target); ok {
 		return fmt.Errorf("native RPC workers have no terminal; use rpc output/events")
 	}
-	_, err := h.call(callTimeout, "agent", "focus", target)
+	_, err := h.callRPC(callTimeout, "agent.focus", map[string]any{"target": target}, "agent", "focus", target)
 	return err
 }
 
 // Notify reports submission errors, not evidence that a human saw the alert.
 func (h Herdr) Notify(title, body string) error {
-	_, err := h.call(callTimeout, "notification", "show", title, "--body", body)
+	_, err := h.callRPC(callTimeout, "notification.show", map[string]any{"title": title, "body": body}, "notification", "show", title, "--body", body)
 	return err
 }
 
@@ -451,7 +531,15 @@ func (h Herdr) ReportState(pane string, tokens map[string]string, ttl time.Durat
 	for k, v := range tokens {
 		args = append(args, "--token", k+"="+v)
 	}
-	_, err := h.call(callTimeout, args...)
+	params := map[string]any{
+		"pane_id": pane,
+		"source":  source,
+		"tokens":  tokens,
+	}
+	if ms := ttl.Milliseconds(); ms > 0 {
+		params["ttl_ms"] = ms
+	}
+	_, err := h.callRPC(callTimeout, "pane.report_metadata", params, args...)
 	return err
 }
 
@@ -460,7 +548,12 @@ func (h Herdr) ClearState(pane string) {
 		return
 	}
 	for _, src := range append([]string{source}, legacyNames...) {
-		_, _ = h.call(callTimeout, "pane", "report-metadata", pane, "--source", src, "--clear-token", "sh_state", "--clear-token", "sh_rank")
+		params := map[string]any{
+			"pane_id": pane,
+			"source":  src,
+			"tokens":  map[string]any{"sh_state": nil, "sh_rank": nil},
+		}
+		_, _ = h.callRPC(callTimeout, "pane.report_metadata", params, "pane", "report-metadata", pane, "--source", src, "--clear-token", "sh_state", "--clear-token", "sh_rank")
 	}
 }
 

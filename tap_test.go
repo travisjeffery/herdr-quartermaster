@@ -4,9 +4,12 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -354,5 +357,80 @@ func TestTapStartServerBindsOnlyTheTailnetAddress(t *testing.T) {
 	defer ln.Close()
 	if got := ln.Addr().String(); got != "127.0.0.1:8642" {
 		t.Errorf("listener = %s", got)
+	}
+}
+
+func TestTailscaleLocalAPIAndCLIFallback(t *testing.T) {
+	sock := socketPath(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/localapi/v0/whois":
+				addr := r.URL.Query().Get("addr")
+				if addr == "100.98.26.119" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"Node":{"Name":"phone-1.example.ts.net."},"UserProfile":{"LoginName":"alice@example.com"}}`))
+					return
+				}
+				http.Error(w, "no node", http.StatusNotFound)
+			case "/localapi/v0/status":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"TailscaleIPs":["fd7a:115c:a1e0::1","100.77.88.99"]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	oldPaths := tailscaleSocketPaths
+	tailscaleSocketPaths = []string{sock}
+	t.Cleanup(func() { tailscaleSocketPaths = oldPaths })
+
+	// Put a failing tailscale binary on PATH so we prove LocalAPI makes zero CLI spawns.
+	binDir := t.TempDir()
+	failScript := "#!/bin/sh\necho 'CLI should not run' >&2\nexit 99\n"
+	if err := os.WriteFile(filepath.Join(binDir, "tailscale"), []byte(failScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	id, err := tailscaleWhois("100.98.26.119")
+	if err != nil || id.Device != "phone-1" || id.User != "alice@example.com" {
+		t.Fatalf("LocalAPI whois = %+v, err=%v", id, err)
+	}
+	ip, err := tailscaleIPv4()
+	if err != nil || ip != "100.77.88.99" {
+		t.Fatalf("LocalAPI ip = %q, err=%v", ip, err)
+	}
+	// Non-200 from live LocalAPI fails closed without invoking CLI.
+	if _, err := tailscaleWhois("100.99.99.99"); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Fatalf("LocalAPI 404 err = %v, want HTTP 404", err)
+	}
+
+	// When socket is absent, fall back transparently to tailscale CLI.
+	tailscaleSocketPaths = []string{filepath.Join(t.TempDir(), "missing.sock")}
+	cliScript := `#!/bin/sh
+case "$1" in
+  whois) echo '{"Node":{"Name":"cli-phone.example.ts.net."},"UserProfile":{"LoginName":"bob@example.com"}}' ;;
+  ip) echo '100.64.1.2' ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "tailscale"), []byte(cliScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	idCLI, err := tailscaleWhois("100.64.1.9")
+	if err != nil || idCLI.Device != "cli-phone" || idCLI.User != "bob@example.com" {
+		t.Fatalf("CLI fallback whois = %+v, err=%v", idCLI, err)
+	}
+	ipCLI, err := tailscaleIPv4()
+	if err != nil || ipCLI != "100.64.1.2" {
+		t.Fatalf("CLI fallback ip = %q, err=%v", ipCLI, err)
 	}
 }

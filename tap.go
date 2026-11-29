@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -215,13 +217,63 @@ type tapIdentity struct {
 	User   string
 }
 
-func tailscaleWhois(ip string) (tapIdentity, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "tailscale", "whois", "--json", ip).Output()
-	if err != nil {
-		return tapIdentity{}, fmt.Errorf("tailscale whois %s: %w", ip, err)
+// tailscaleSocketPaths lists the standard Unix socket paths for tailscaled.
+// Tests may override it to target a fake LocalAPI listener or force CLI fallback.
+var tailscaleSocketPaths = []string{
+	"/var/run/tailscale/tailscaled.sock",
+	"/run/tailscale/tailscaled.sock",
+}
+
+func findTailscaleSocket() string {
+	for _, p := range tailscaleSocketPaths {
+		if fi, err := os.Stat(p); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			return p
+		}
 	}
+	return ""
+}
+
+// tailscaleLocalAPIGet queries the local tailscaled Unix socket. It returns
+// handled=false when no socket is present or dialing fails, signaling the
+// caller to fall back to the tailscale CLI.
+func tailscaleLocalAPIGet(ctx context.Context, path string) (body []byte, status int, handled bool, err error) {
+	sock := findTailscaleSocket()
+	if sock == "" {
+		return nil, 0, false, nil
+	}
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	var dialFailed bool
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, "unix", sock)
+			if err != nil {
+				dialFailed = true
+			}
+			return conn, err
+		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://local-tailscaled.sock"+path, nil)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if dialFailed {
+			return nil, 0, false, nil
+		}
+		return nil, 0, true, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, resp.StatusCode, true, err
+	}
+	return data, resp.StatusCode, true, nil
+}
+
+func parseTailscaleWhoisJSON(ip string, data []byte) (tapIdentity, error) {
 	var w struct {
 		Node struct {
 			Name string `json:"Name"`
@@ -230,13 +282,32 @@ func tailscaleWhois(ip string) (tapIdentity, error) {
 			LoginName string `json:"LoginName"`
 		} `json:"UserProfile"`
 	}
-	if err := json.Unmarshal(out, &w); err != nil {
+	if err := json.Unmarshal(data, &w); err != nil {
 		return tapIdentity{}, fmt.Errorf("tailscale whois %s: %w", ip, err)
 	}
 	if w.Node.Name == "" {
 		return tapIdentity{}, fmt.Errorf("tailscale whois %s: no node", ip)
 	}
 	return tapIdentity{Device: nodeShortName(w.Node.Name), User: w.UserProfile.LoginName}, nil
+}
+
+func tailscaleWhois(ip string) (tapIdentity, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if body, status, handled, err := tailscaleLocalAPIGet(ctx, "/localapi/v0/whois?addr="+url.QueryEscape(ip)); handled {
+		if err != nil {
+			return tapIdentity{}, fmt.Errorf("tailscale whois %s: %w", ip, err)
+		}
+		if status != http.StatusOK {
+			return tapIdentity{}, fmt.Errorf("tailscale whois %s: localapi HTTP %d: %s", ip, status, strings.TrimSpace(string(body)))
+		}
+		return parseTailscaleWhoisJSON(ip, body)
+	}
+	out, err := exec.CommandContext(ctx, "tailscale", "whois", "--json", ip).Output()
+	if err != nil {
+		return tapIdentity{}, fmt.Errorf("tailscale whois %s: %w", ip, err)
+	}
+	return parseTailscaleWhoisJSON(ip, out)
 }
 
 // nodeShortName is a Tailscale node name without its tailnet domain:
@@ -274,6 +345,18 @@ var tapOwnIP = tailscaleIPv4
 func tailscaleIPv4() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if body, status, handled, err := tailscaleLocalAPIGet(ctx, "/localapi/v0/status?peers=false"); handled && err == nil && status == http.StatusOK {
+		var st struct {
+			TailscaleIPs []string `json:"TailscaleIPs"`
+		}
+		if json.Unmarshal(body, &st) == nil {
+			for _, raw := range st.TailscaleIPs {
+				if ip := net.ParseIP(strings.TrimSpace(raw)); ip != nil && ip.To4() != nil && isTailnetIP(ip) {
+					return ip.To4().String(), nil
+				}
+			}
+		}
+	}
 	out, err := exec.CommandContext(ctx, "tailscale", "ip", "-4").Output()
 	if err != nil {
 		return "", fmt.Errorf("tailscale ip -4: %w", err)

@@ -200,9 +200,57 @@ min_level = 3             # minimum bead autonomy level required to auto-rerun f
 - **`[agents.<kind>] bypass_args`:** Follow `args` only when a worker starts on this machine under a 9 lease; the coordinator never gets them. They default to `--dangerously-skip-permissions` for Claude and `--dangerously-bypass-approvals-and-sandbox` for Codex; Muse, pi and agy have none (agy's own switch, `--dangerously-skip-permissions`, is there if you name it), and `bypass_args = []` keeps a kind off bypass. A launch mode is fixed when the agent starts, so when a worker's level crosses 9 (set, lowered, lease expired or autonomy turned off) the ticker waits for it to go idle, asks it to `/exit`, and resumes it with the right args, keeping the conversation. A worker due that relaunch gets no prompts, queued briefs or level notices first. A worker at `needs_me` is left until it is answered.
 - **Pane environment (`BEADS_ACTOR`, `BEADS_DIR`, and `env`):** Before starting any agent, quartermaster exports `BEADS_ACTOR` (the kind) and `BEADS_DIR` (`beads_dir`) in its pane, so `bd` finds the database from a worktree. Claude and Codex can set these in their own configs; Muse can't. Then it exports that kind's `[agents.<kind>] env`, each entry `NAME=value` with the value shell-quoted, on local and remote hosts alike: telemetry settings, say, that every worker of a kind should start with. `BEADS_ACTOR` and `BEADS_DIR` can't be set there.
 - **`coordinator_rules`:** Appended, one bullet each, to the Rules section of the guide the coordinator starts with: standing instructions of your own that the built-in rules don't cover.
-- **`herdr_socket` and ticker health:** The ticker always follows `herdr_socket` (herdr's default server unless set), not the server that happened to start it: every herdr server that loads the plugin runs its startup, and a ticker on a server without the coordinator sees no agents. If the coordinator runs in a named session, set it to that session's socket (`~/.config/herdr/sessions/<name>/herdr.sock`). `quartermaster ticker status` prints the socket the ticker follows, `quartermaster context` warns when it isn't the coordinator's, and `quartermaster ticker start` moves a ticker that is on the wrong one. `quartermaster ticker status` also shows how long ago each pass last ran (`tick 4s ago · gh 41s ago · nudge 10m ago · verify 21m ago`) and warns when a pass is more than three intervals late, when gh is failing, or when verify is paused below `gh_min_remaining`. The log records only actions, so a quiet `ticker.log` doesn't mean a stopped ticker; check `ticker status`.
+- **`herdr_socket` and ticker health:** The ticker always follows `herdr_socket` (herdr's default server unless set), not the server that happened to start it: every herdr server that loads the plugin runs its startup, and a ticker on a server without the coordinator sees no agents. If the coordinator runs in a named session, set it to that session's socket (`~/.config/herdr/sessions/<name>/herdr.sock`). Local Herdr read and sidebar/notification RPCs talk directly to the Unix socket over JSON-RPC with no subprocess spawn, automatically falling back to the `herdr` CLI for `--machine` remote hosts, custom `HERDR_BIN_PATH` overrides, absent sockets, or CLI-only subcommands. `quartermaster ticker status` prints the socket the ticker follows, `quartermaster context` warns when it isn't the coordinator's, and `quartermaster ticker start` moves a ticker that is on the wrong one. `quartermaster ticker status` also shows how long ago each pass last ran (`tick 4s ago · gh 41s ago · nudge 10m ago · verify 21m ago`) and warns when a pass is more than three intervals late, when gh is failing, or when verify is paused below `gh_min_remaining`. The log records only actions, so a quiet `ticker.log` doesn't mean a stopped ticker; check `ticker status`.
 - **Multiple repositories (`repo` and `repos`):** `repo` is the default repository. A bead whose work is in another one carries the label `repo:<name>` for a name in `repos` (`bd label add <bead> repo:infra`); its worktree, branch and PRs then live in that repository, and `quartermaster context` tags its thread `[infra]`. A `repo:` label naming no configured repository falls back to `repo` and shows as a warning in `quartermaster context`.
 - **Global worker instructions:** `~/.config/quartermaster/instructions.md` is added to every worker's brief.
+
+## Beads reads: cache and Dolt server mode
+
+Quartermaster keeps **`bd` as the sole writer** for all mutations (`create`, `update`, `note`, `label`, `dep`, `close`) so Beads retains exclusive ownership of schema, locking, and hooks, while accelerating local read paths in two modes:
+
+### Embedded Dolt (`.beads/last-touched` cache)
+
+In default embedded Dolt mode, Quartermaster caches read-only `bd list` and `bd ready` JSON snapshots under `$QUARTERMASTER_STATE_DIR/beads-cache/` (permissions `0700`/`0600`). Each snapshot is keyed by the resolved `.beads` directory, `.beads/last-touched` (mtime, size, and content), `.beads/metadata.json` (mtime and size), and — when present — the embedded Dolt `noms/manifest` root hash.
+
+- Unchanged reads (`NonClosed`, `Active`, `Next`, `Ready`, and board/ticker lists) serve directly from the disk snapshot in milliseconds with zero `bd` spawns.
+- Any database write invalidates the cache immediately (including label/dependency updates that change the Dolt manifest without rewriting `last-touched`), and absent `last-touched` bypasses the cache completely.
+- `Ready()` cache entries also expire after 60 seconds so `defer_until` timestamps become ready promptly.
+
+### Dolt server mode (`dolt_mode = "server"`)
+
+When your Beads database runs against a persistent `dolt sql-server` (`"dolt_mode": "server"` in `.beads/metadata.json`, a non-localhost `dolt_server_host`, or `BEADS_DOLT_SERVER_MODE=1`), Quartermaster detects server mode automatically and executes read-only SQL queries (`NonClosed`, `Active`, `Next`, `Ready`, `Show`, `Recall`) directly over a lightweight pure-Go MySQL protocol client — avoiding `bd` subprocess startup and embedded gate-lock contention altogether.
+
+```json
+{
+  "backend": "dolt",
+  "dolt_mode": "server",
+  "dolt_database": "myproject",
+  "dolt_server_host": "127.0.0.1",
+  "dolt_server_port": 3307,
+  "dolt_server_user": "root"
+}
+```
+
+Connection resolution matches `bd dolt --help`:
+
+| Setting | Resolution order (highest priority first) |
+|---|---|
+| Host | `BEADS_DOLT_SERVER_HOST` → `metadata.json` `dolt_server_host` → `.beads/config.yaml` `dolt.host` → `127.0.0.1` |
+| Port | `BEADS_DOLT_SERVER_PORT` / `BEADS_DOLT_PORT` → `.beads/dolt-server.port` → `metadata.json` `dolt_server_port` → `.beads/config.yaml` `dolt.port` → `3307` |
+| Unix socket | `BEADS_DOLT_SERVER_SOCKET` → `metadata.json` `dolt_server_socket` |
+| User | `BEADS_DOLT_SERVER_USER` → `metadata.json` `dolt_server_user` → `.beads/config.yaml` `dolt.user` → `root` |
+| Database | `BEADS_DOLT_SERVER_DATABASE` → `metadata.json` `dolt_database` → `.beads/config.yaml` `dolt.database` → `beads` |
+| TLS | `BEADS_DOLT_SERVER_TLS` (`1`/`true`) → `metadata.json` `dolt_server_tls` → `false` (fails closed if the server does not advertise TLS) |
+| Password | `BEADS_DOLT_PASSWORD` → INI credentials file (`BEADS_CREDENTIALS_FILE`, default `~/.config/beads/credentials`) → empty |
+
+Keep passwords out of `metadata.json`; use `BEADS_DOLT_PASSWORD` or the Beads INI credentials file (`~/.config/beads/credentials`, or `%APPDATA%\beads\credentials` on Windows):
+
+```ini
+[127.0.0.1:3307]
+password = your-password
+```
+
+If the Dolt SQL server is unreachable, authentication fails, a `show`/`recall` lookup misses (for example a wisp or partial ID), or a query uses an unsupported filter, Quartermaster falls back transparently to the `.beads/last-touched` cache and `bd` CLI. In embedded mode (`dolt_mode` unset or `"embedded"`), Dolt server discovery returns immediately with zero network or credentials overhead.
 
 ## The autonomy dial
 
