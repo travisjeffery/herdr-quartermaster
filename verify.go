@@ -480,6 +480,15 @@ func applyVerdict(env verifyEnv, v verdict, now time.Time) error {
 // point. The free REST rate_limit endpoint can't stand in: its graphql
 // resource tracks another bucket and reads nearly full while this one is out.
 func (g GH) GraphQLLeft() (int, error) {
+	if hc := g.httpClient(); hc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
+		defer cancel()
+		rl, err := hc.RateLimit(ctx, g.defaultHost())
+		if err != nil {
+			return 0, err
+		}
+		return rl.Remaining, nil
+	}
 	out, err := g.run("api", "graphql", "-f", "query={ rateLimit { remaining } }", "--jq", ".data.rateLimit.remaining")
 	if err != nil {
 		return 0, err

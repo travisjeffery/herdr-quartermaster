@@ -34,8 +34,9 @@ type PR struct {
 	// that are otherwise mergeable.
 	Gate *MergeGate `json:"gate,omitempty"`
 	// Policy is local task authorization, never GitHub data or cached consent.
-	Policy       *MergePolicy `json:"-"`
-	DetailsFresh bool         `json:"details_fresh,omitempty"` // last detail attempt succeeded; bounded by Gate.At in threadFor
+	Policy             *MergePolicy `json:"-"`
+	DetailsFresh       bool         `json:"details_fresh,omitempty"` // last detail attempt succeeded; bounded by Gate.At in threadFor
+	botReviewsResolved bool         // Review.Bot already populated from GraphQL author.__typename or REST
 }
 
 // CommitRef holds a GitHub GraphQL / gh CLI commit object reference.
@@ -487,6 +488,7 @@ func botReviews(reviews []Review) []string {
 
 type GH struct {
 	repo string
+	http *ghHTTPClient
 }
 
 func (g GH) run(args ...string) ([]byte, error) {
@@ -559,6 +561,24 @@ const runDetailFields = "databaseId,status,conclusion,attempt,workflowName,url,j
 
 // RunDetail fetches a workflow run's status, attempt number, and jobs.
 func (g GH) RunDetail(repo, runID string) (RunDetail, error) {
+	if hc := g.httpClient(); hc != nil {
+		host := g.defaultHost()
+		targetRepo := repo
+		if targetRepo == "" {
+			ref, err := hc.resolveRepo(g.repo)
+			if err == nil {
+				host = ref.Host
+				targetRepo = ref.FullName()
+			} else if g.http != nil {
+				return RunDetail{}, err
+			}
+		}
+		if targetRepo != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
+			defer cancel()
+			return hc.RunDetail(ctx, host, targetRepo, runID)
+		}
+	}
 	args := []string{"run", "view", runID, "--json", runDetailFields}
 	if repo != "" {
 		args = []string{"run", "view", runID, "-R", repo, "--json", runDetailFields}
@@ -573,6 +593,11 @@ func (g GH) RunDetail(repo, runID string) (RunDetail, error) {
 
 // CheckRunAnnotations fetches annotations attached to a GitHub Actions job.
 func (g GH) CheckRunAnnotations(repo string, jobID int64) ([]CheckAnnotation, error) {
+	if hc := g.httpClient(); hc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
+		defer cancel()
+		return hc.CheckRunAnnotations(ctx, g.defaultHost(), repo, jobID)
+	}
 	out, err := g.run("api", fmt.Sprintf("repos/%s/check-runs/%d/annotations", repo, jobID))
 	if err != nil {
 		return nil, err
@@ -611,6 +636,15 @@ func (g GH) RunRerunFailed(repo, runID string) error {
 // gh exits 1 either way. Only an answer without data, such as a rate limit,
 // is an error.
 func (g GH) graphql(q string) ([]byte, error) {
+	return g.graphqlForHost(g.defaultHost(), q)
+}
+
+func (g GH) graphqlForHost(host, q string) ([]byte, error) {
+	if hc := g.httpClient(); hc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
+		defer cancel()
+		return hc.GraphQL(ctx, host, q, nil)
+	}
 	out, err := g.run("api", "graphql", "-f", "query="+q)
 	if err == nil {
 		return out, nil
@@ -625,6 +659,15 @@ func (g GH) graphql(q string) ([]byte, error) {
 }
 
 func (g GH) Login() string {
+	if hc := g.httpClient(); hc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
+		defer cancel()
+		login, err := hc.Login(ctx, g.defaultHost())
+		if err != nil {
+			return ""
+		}
+		return login
+	}
 	out, err := g.run("api", "user", "--jq", ".login")
 	if err != nil {
 		return ""
@@ -632,8 +675,44 @@ func (g GH) Login() string {
 	return strings.TrimSpace(string(out))
 }
 
+// RateLimit queries GitHub's GraphQL rateLimit bucket.
+func (g GH) RateLimit() (GHRateLimit, error) {
+	if hc := g.httpClient(); hc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
+		defer cancel()
+		return hc.RateLimit(ctx, g.defaultHost())
+	}
+	out, err := g.run("api", "graphql", "-f", "query={ rateLimit { limit cost remaining resetAt } }")
+	if err != nil {
+		return GHRateLimit{}, err
+	}
+	var resp struct {
+		Data struct {
+			RateLimit *GHRateLimit `json:"rateLimit"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return GHRateLimit{}, err
+	}
+	if resp.Data.RateLimit == nil {
+		return GHRateLimit{}, fmt.Errorf("gh graphql rateLimit: missing data")
+	}
+	return *resp.Data.RateLimit, nil
+}
+
 // Mine lists the user's recent PRs in the repo, newest first.
 func (g GH) Mine() ([]PR, error) {
+	if hc := g.httpClient(); hc != nil {
+		ref, err := hc.resolveRepo(g.repo)
+		if err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
+			defer cancel()
+			return hc.Mine(ctx, ref)
+		}
+		if g.http != nil {
+			return nil, err
+		}
+	}
 	out, err := g.run("pr", "list", "--author", "@me", "--state", "all", "--limit", "100", "--json", listFields)
 	if err != nil {
 		return nil, err
@@ -643,6 +722,16 @@ func (g GH) Mine() ([]PR, error) {
 }
 
 func (g GH) View(url string, detail bool) (PR, error) {
+	if hc := g.httpClient(); hc != nil {
+		if ref, ok := parseGHPRURL(url, hc.allowedHost); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
+			defer cancel()
+			return hc.View(ctx, ref, detail)
+		}
+		if g.http != nil {
+			return PR{}, fmt.Errorf("gh pr view: invalid PR URL %q", url)
+		}
+	}
 	fields := listFields
 	if detail {
 		fields = detailFields
@@ -657,8 +746,16 @@ func (g GH) View(url string, detail bool) (PR, error) {
 
 // MarkBotReviews flags pr's bot reviews, which only the REST API marks.
 func (g GH) MarkBotReviews(pr *PR) error {
+	if len(pr.Reviews) == 0 {
+		return nil
+	}
+	if hc := g.httpClient(); hc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
+		defer cancel()
+		return hc.MarkBotReviews(ctx, pr)
+	}
 	m := prURL.FindStringSubmatch(pr.URL)
-	if len(pr.Reviews) == 0 || m == nil {
+	if m == nil {
 		return nil
 	}
 	out, err := g.run("api", "--paginate", fmt.Sprintf("repos/%s/pulls/%s/reviews", m[1], m[2]), "--jq", `.[] | select(.user.type == "Bot") | .user.login`)
@@ -675,32 +772,80 @@ func (g GH) MarkBotReviews(pr *PR) error {
 	return nil
 }
 
-// Gates fetches the merge gate of every PR in one GraphQL query, keyed by
-// URL. A PR missing from the result has no gate and so is not ready.
+// Gates fetches the merge gate of every PR in one GraphQL query per host, keyed
+// by URL. A PR missing from the result has no gate and so is not ready.
 func (g GH) Gates(prs []PR, now time.Time) (map[string]MergeGate, error) {
-	q, alias := gatesQuery(prs)
-	if len(alias) == 0 {
+	extraHost := ""
+	if g.http != nil {
+		extraHost = g.http.allowedHost
+	}
+	byHost := map[string][]PR{}
+	for _, pr := range prs {
+		ref, ok := parseGHPRURL(pr.URL, extraHost)
+		if !ok {
+			continue
+		}
+		byHost[ref.Host] = append(byHost[ref.Host], pr)
+	}
+	if len(byHost) == 0 {
 		return nil, nil
 	}
-	out, err := g.graphql(q)
-	if err != nil {
-		return nil, err
+	if len(byHost) == 1 {
+		for host, group := range byHost {
+			q, alias := gatesQueryForHost(group, extraHost)
+			if len(alias) == 0 {
+				return nil, nil
+			}
+			out, err := g.graphqlForHost(host, q)
+			if err != nil {
+				return nil, err
+			}
+			return parseGates(out, alias, now)
+		}
 	}
-	return parseGates(out, alias, now)
+	combined := map[string]MergeGate{}
+	var firstErr error
+	for _, host := range sortedKeys(byHost) {
+		q, alias := gatesQueryForHost(byHost[host], extraHost)
+		if len(alias) == 0 {
+			continue
+		}
+		out, err := g.graphqlForHost(host, q)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		got, err := parseGates(out, alias, now)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for u, gate := range got {
+			combined[u] = gate
+		}
+	}
+	return combined, firstErr
 }
 
 func gatesQuery(prs []PR) (string, map[string]string) {
+	return gatesQueryForHost(prs, "")
+}
+
+func gatesQueryForHost(prs []PR, extraHost string) (string, map[string]string) {
 	var q strings.Builder
 	alias := map[string]string{}
 	for i, pr := range prs {
-		m := prURL.FindStringSubmatch(pr.URL)
-		if m == nil {
+		ref, ok := parseGHPRURL(pr.URL, extraHost)
+		if !ok {
 			continue
 		}
-		owner, name, _ := strings.Cut(m[1], "/")
 		a := fmt.Sprintf("p%d", i)
 		alias[a] = pr.URL
-		fmt.Fprintf(&q, `%s: repository(owner: %q, name: %q) { pullRequest(number: %s) { headRefOid author { login } reviews(first: 100) { pageInfo { hasNextPage } nodes { author { login } authorCanPushToRepository state submittedAt commit { oid } } } reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } } } } `, a, owner, name, m[2])
+		fmt.Fprintf(&q, `%s: repository(owner: %q, name: %q) { pullRequest(number: %s) { headRefOid author { login } reviews(first: 100) { pageInfo { hasNextPage } nodes { author { login } authorCanPushToRepository state submittedAt commit { oid } } } reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } } } } `, a, ref.Owner, ref.Name, ref.NumberStr)
 	}
 	return "{ viewer { login } " + q.String() + "}", alias
 }
@@ -712,29 +857,42 @@ const lookupBatch = 50
 // query per lookupBatch PRs, where a gh pr view each would cost a point each.
 // A PR GitHub can't resolve is missing from the result.
 func (g GH) Lookup(urls []string) (map[string]PR, error) {
-	prs := map[string]PR{}
-	for chunk := range slices.Chunk(urls, lookupBatch) {
-		var q strings.Builder
-		alias := map[string]string{}
-		for i, u := range chunk {
-			m := prURL.FindStringSubmatch(u)
-			if m == nil {
-				continue
-			}
-			owner, name, _ := strings.Cut(m[1], "/")
-			a := fmt.Sprintf("p%d", i)
-			alias[a] = u
-			fmt.Fprintf(&q, "%s: repository(owner: %q, name: %q) { pullRequest(number: %s) { %s } } ", a, owner, name, m[2], lookupFields)
-		}
-		if len(alias) == 0 {
+	extraHost := ""
+	if g.http != nil {
+		extraHost = g.http.allowedHost
+	}
+	byHost := map[string][]string{}
+	for _, u := range urls {
+		ref, ok := parseGHPRURL(u, extraHost)
+		if !ok {
 			continue
 		}
-		out, err := g.graphql("{ " + q.String() + "}")
-		if err != nil {
-			return prs, err
-		}
-		if err := parseLookup(out, alias, prs); err != nil {
-			return prs, err
+		byHost[ref.Host] = append(byHost[ref.Host], u)
+	}
+	prs := map[string]PR{}
+	for _, host := range sortedKeys(byHost) {
+		for chunk := range slices.Chunk(byHost[host], lookupBatch) {
+			var q strings.Builder
+			alias := map[string]string{}
+			for i, u := range chunk {
+				ref, ok := parseGHPRURL(u, extraHost)
+				if !ok {
+					continue
+				}
+				a := fmt.Sprintf("p%d", i)
+				alias[a] = u
+				fmt.Fprintf(&q, "%s: repository(owner: %q, name: %q) { pullRequest(number: %s) { %s } } ", a, ref.Owner, ref.Name, ref.NumberStr, lookupFields)
+			}
+			if len(alias) == 0 {
+				continue
+			}
+			out, err := g.graphqlForHost(host, "{ "+q.String()+"}")
+			if err != nil {
+				return prs, err
+			}
+			if err := parseLookup(out, alias, prs); err != nil {
+				return prs, err
+			}
 		}
 	}
 	return prs, nil
