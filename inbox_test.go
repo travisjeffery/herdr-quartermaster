@@ -41,6 +41,7 @@ func inboxTickerFixture(t *testing.T) (Ticker, *TickerState, string) {
 		t.Fatal(err)
 	}
 	cfg := defaultConfig()
+	cfg.BranchPrefix = "tj/"
 	cfg.Nudge, cfg.VerifyMinutes = false, 0
 	tk := newTicker(cfg, log.New(io.Discard, "", 0))
 	st := loadState()
