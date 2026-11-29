@@ -152,7 +152,7 @@ func (f *fakeCouncilEnv) env() councilEnv {
 			if f.enforceErr != nil {
 				return "", f.enforceErr
 			}
-			if by == "TJ" {
+			if (Config{}).isOperator(by) {
 				return "", nil
 			}
 			return fmt.Sprintf("AUTO: [%s L4 C3]", by), nil

@@ -18,6 +18,7 @@ func serverHost() HostConfig {
 
 func hostsConfig() Config {
 	cfg := defaultConfig()
+	cfg.BranchPrefix = "tj/"
 	cfg.Repo = "/home/u/src/herdr-quartermaster"
 	cfg.Repos = map[string]string{"infra": "/home/u/src/infra"}
 	cfg.Hosts = map[string]HostConfig{"server": serverHost()}

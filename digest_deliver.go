@@ -102,7 +102,7 @@ func runDigestWith(cfg Config, env digestEnv, delivery digestDelivery, deliver s
 	} else if targets["stdout"] {
 		fmt.Fprint(stdout, text)
 	}
-	// From 7 up the digest is all TJ hears, so it arrives even when empty:
+	// From 7 up the digest is all the operator hears, so it arrives even when empty:
 	// quiet must look different from broken.
 	notify := always || d.worthNotifying() || digestOnly(cfg)
 	var sent []string

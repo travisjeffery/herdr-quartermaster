@@ -382,6 +382,7 @@ func (p ApprovalPrompt) keys(o PromptOption) []string {
 
 // promptEnv is what the prompt and answer commands read and change.
 type promptEnv struct {
+	cfg   Config
 	show  func(id string) (Bead, error)
 	agent func(host, name string) (*Agent, error)
 	read  func(host, pane string) (string, error)
@@ -405,6 +406,7 @@ type promptEnv struct {
 func livePromptEnv(cfg Config, h Herdr) promptEnv {
 	bd := Beads{}
 	return promptEnv{
+		cfg:   cfg,
 		show:  bd.Show,
 		agent: agentOn(cfg, h),
 		read: func(host, pane string) (string, error) {
@@ -536,13 +538,13 @@ const answerWait = 5 * time.Second
 // showing, so an answer never lands on a prompt it wasn't meant for. It then
 // waits for that prompt to go and notes the answer on the bead.
 //
-// Anyone but TJ answers only within the bead's autonomy level, by the class
+// Anyone other than the operator answers only within the bead's autonomy level, by the class
 // of what the answer releases, and the note starts AUTO:.
 func answerPrompt(env promptEnv, id, choice, expect, by string, class int) (string, error) {
 	return answerPromptVia(env, id, choice, expect, by, class, "")
 }
 
-// answerPromptVia is answerPrompt with via naming how TJ's answer arrived
+// answerPromptVia is answerPrompt with via naming how the operator's answer arrived
 // (a phone tap, tap.go), appended to the PROMPT ANSWERED note so the audit
 // trail carries the transport and its identity evidence. Every guard — the
 // expected hash, the wait for the prompt to clear, the note, the journal —
@@ -567,13 +569,13 @@ func answerPromptVia(env promptEnv, id, choice, expect, by string, class int, vi
 		return "", err
 	}
 	auto := ""
-	if by != "TJ" {
+	if !env.cfg.isOperator(by) {
 		lvl, why := env.level(id)
 		what := fmt.Sprintf("answering %d %s", o.Number, shortTitle(o.Label, 40))
 		if class < 0 {
 			what += " (no --class given)"
 		}
-		if auto, err = allow(id, by, what, answerClass(p, o, class), lvl, why); err != nil {
+		if auto, err = env.cfg.allow(id, by, what, answerClass(p, o, class), lvl, why); err != nil {
 			return "", err
 		}
 	}

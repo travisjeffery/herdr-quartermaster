@@ -213,11 +213,11 @@ func TestTapAnswersQuestionEndToEnd(t *testing.T) {
 	if f.bead.Status != StatusInProgress {
 		t.Fatalf("status = %s", f.bead.Status)
 	}
-	want := "NEEDS_ME ANSWERED: 2 One region first, then the rest to " + shortTitle(q.Summary(), 80) + " [" + q.Hash + "] by TJ via tap (device iphone181)"
+	want := "NEEDS_ME ANSWERED: 2 One region first, then the rest to " + shortTitle(q.Summary(), 80) + " [" + q.Hash + "] by human via tap (device iphone181)"
 	if !slices.Equal(f.notes, []string{want}) {
 		t.Fatalf("notes = %q", f.notes)
 	}
-	if len(f.told) != 1 || !strings.Contains(f.told[0], "TJ answered your needs_me question") || !strings.Contains(f.told[0], "2. One region first, then the rest") {
+	if len(f.told) != 1 || !strings.Contains(f.told[0], "human answered your needs_me question") || !strings.Contains(f.told[0], "2. One region first, then the rest") {
 		t.Fatalf("told = %q", f.told)
 	}
 	if strings.HasPrefix(f.told[0], "[quartermaster") {
@@ -580,11 +580,11 @@ func TestTapFreeTextOnlyNoOptionsEndToEnd(t *testing.T) {
 	if f.bead.Status != StatusInProgress {
 		t.Fatalf("status = %s, want in_progress", f.bead.Status)
 	}
-	wantNote := "NEEDS_ME ANSWERED: free text to " + shortTitle(q.Summary(), 80) + " [" + q.Hash + "] by TJ via tap (device iphone181): " + wantVerbatim
+	wantNote := "NEEDS_ME ANSWERED: free text to " + shortTitle(q.Summary(), 80) + " [" + q.Hash + "] by human via tap (device iphone181): " + wantVerbatim
 	if !slices.Equal(f.notes, []string{wantNote}) {
 		t.Fatalf("notes =\n%q\nwant:\n%q", f.notes, []string{wantNote})
 	}
-	if len(f.told) != 1 || !strings.Contains(f.told[0], "TJ answered your needs_me question") || !strings.Contains(f.told[0], wantVerbatim) {
+	if len(f.told) != 1 || !strings.Contains(f.told[0], "human answered your needs_me question") || !strings.Contains(f.told[0], wantVerbatim) {
 		t.Fatalf("told = %q", f.told)
 	}
 	recs, err := readJournal(time.Time{})
@@ -666,7 +666,7 @@ func TestTapOptionPlusTextAndOverLimitRefusedBeforeSpend(t *testing.T) {
 		if code != http.StatusOK || !strings.Contains(body, "Answered") {
 			t.Fatalf("valid option+text after refusals = %d %q", code, body)
 		}
-		wantNote := "NEEDS_ME ANSWERED: 2 One region first, then the rest to " + shortTitle(q.Summary(), 80) + " [" + q.Hash + "] by TJ via tap (device iphone181): " + wantText
+		wantNote := "NEEDS_ME ANSWERED: 2 One region first, then the rest to " + shortTitle(q.Summary(), 80) + " [" + q.Hash + "] by human via tap (device iphone181): " + wantText
 		if !slices.Equal(f.notes, []string{wantNote}) {
 			t.Fatalf("notes =\n%q\nwant:\n%q", f.notes, []string{wantNote})
 		}
@@ -712,7 +712,7 @@ func TestTapOptionPlusTextAndOverLimitRefusedBeforeSpend(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("option alone via free-text link = %d %q", code, body)
 		}
-		wantOptOnly := "NEEDS_ME ANSWERED: 1 All regions at once to " + shortTitle(q.Summary(), 80) + " [" + q.Hash + "] by TJ via tap (device iphone181)"
+		wantOptOnly := "NEEDS_ME ANSWERED: 1 All regions at once to " + shortTitle(q.Summary(), 80) + " [" + q.Hash + "] by human via tap (device iphone181)"
 		if !slices.Equal(f.notes, []string{wantOptOnly}) {
 			t.Fatalf("option alone notes = %q, want %q", f.notes, wantOptOnly)
 		}
@@ -722,7 +722,7 @@ func TestTapOptionPlusTextAndOverLimitRefusedBeforeSpend(t *testing.T) {
 		s2 := testQuestionTapServer(t, f2, "iphone181")
 		tok2 := questionTokenFor(t, s2, q, tapChoiceFreeText)
 		code, body = tapFormRequest(s2, http.MethodPost, tok2, url.Values{"choice": {"2"}, "text": {"canary first"}}, tapPhoneAddr)
-		if code != http.StatusOK || len(f2.notes) != 1 || !strings.HasSuffix(f2.notes[0], "by TJ via tap (device iphone181): canary first") || !strings.Contains(f2.notes[0], "NEEDS_ME ANSWERED: 2 ") {
+		if code != http.StatusOK || len(f2.notes) != 1 || !strings.HasSuffix(f2.notes[0], "by human via tap (device iphone181): canary first") || !strings.Contains(f2.notes[0], "NEEDS_ME ANSWERED: 2 ") {
 			t.Fatalf("option+text via free-text link = %d notes=%q body=%q", code, f2.notes, body)
 		}
 

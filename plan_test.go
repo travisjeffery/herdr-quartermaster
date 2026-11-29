@@ -233,7 +233,7 @@ func TestPlanCheckLevelBoundary(t *testing.T) {
 		t.Errorf("merge at 3: %v", err)
 	}
 	digest := mustDigest(t, mustParse(t, mergePlan("b-1")))
-	if !strings.Contains(out, "quartermaster plan approve "+digest+" --by TJ") {
+	if !strings.Contains(out, "quartermaster plan approve "+digest+" --by human") {
 		t.Errorf("a failed check names the digest to approve:\n%s", out)
 	}
 	// The plan's class is its highest step's: an opaque step makes it 9,
@@ -313,7 +313,7 @@ func TestPlanApproveAndStatus(t *testing.T) {
 		t.Fatal("merge passed at 3")
 	}
 	out, err := c.run("worker", 0, "status", digest[:12])
-	if err != nil || !strings.Contains(out, "waiting for TJ") || !strings.Contains(out, "1. github.pr.merge github:acme/app#55: class 4") {
+	if err != nil || !strings.Contains(out, "waiting for human") || !strings.Contains(out, "1. github.pr.merge github:acme/app#55: class 4") {
 		t.Errorf("status before approval: %v\n%s", err, out)
 	}
 	// Only TJ approves.

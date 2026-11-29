@@ -340,7 +340,7 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 	if _, err := requestReview(cfg, f.env(), "task-impl", ReviewRequestOpts{HeadSHA: testHeadSHA3, By: "coordinator"}); err == nil || !strings.Contains(err.Error(), "escalated") {
 		t.Fatalf("expected escalated refusal, got %v", err)
 	}
-	if _, err := requestReview(cfg, f.env(), "task-impl", ReviewRequestOpts{HeadSHA: testHeadSHA3, Reset: true, By: "coordinator"}); err == nil || !strings.Contains(err.Error(), "--by TJ") {
+	if _, err := requestReview(cfg, f.env(), "task-impl", ReviewRequestOpts{HeadSHA: testHeadSHA3, Reset: true, By: "coordinator"}); err == nil || !strings.Contains(err.Error(), "--by human") {
 		t.Fatalf("automated --reset must be refused, got %v", err)
 	}
 

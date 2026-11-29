@@ -434,7 +434,7 @@ func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
 }
 
 // questionWorker is a question bead's worker, nil when it has none running.
-// A lookup failure reads as none: the answer is still TJ's to record, and
+// A lookup failure reads as none: the answer is still the operator's to record, and
 // the caller says the worker was not prompted.
 func questionWorker(env promptEnv, b Bead) (string, *Agent) {
 	host := beadHost(b)
@@ -450,9 +450,9 @@ func questionWorker(env promptEnv, b Bead) (string, *Agent) {
 
 var errWorkerWorking = errors.New("the worker is working again; it may already have its answer")
 
-// answerNeedsMeVia records TJ's tap answer to a bead's question, mirroring
-// what the coordinator does when TJ answers in the coordinator session: the
-// answer goes on the bead as NEEDS_ME ANSWERED (by TJ, via naming how it
+// answerNeedsMeVia records the operator's tap answer to a bead's question, mirroring
+// what the coordinator does when the operator answers in the coordinator session: the
+// answer goes on the bead as NEEDS_ME ANSWERED (by the operator, via naming how it
 // arrived), the bead returns to in_progress, and the worker is prompted
 // with the answer. The question is re-read first and must still hash to
 // expect, and a worker that is working again refuses the tap — it may
@@ -464,7 +464,7 @@ func answerNeedsMeVia(env promptEnv, id, choice, expect, via string) (string, er
 	return answerNeedsMeTextVia(env, id, choice, "", expect, via)
 }
 
-// answerNeedsMeTextVia records TJ's tap answer to a bead's needs_me question:
+// answerNeedsMeTextVia records the operator's tap answer to a bead's needs_me question:
 // an option alone, free text alone (choice == "" or tapChoiceFreeText), or an
 // option with verbatim free text. Text is assumed already form-normalized and
 // is recorded verbatim without trimming or paraphrasing.
@@ -504,20 +504,21 @@ func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (
 	if a != nil && a.Status == "working" {
 		return "", errWorkerWorking
 	}
+	op := env.cfg.operatorName()
 	var note, msg, prompt string
 	switch {
 	case freeTextOnly:
-		note = fmt.Sprintf("NEEDS_ME ANSWERED: free text to %s [%s] by TJ via %s: %s", shortTitle(q.Summary(), 80), q.Hash, via, text)
+		note = fmt.Sprintf("NEEDS_ME ANSWERED: free text to %s [%s] by %s via %s: %s", shortTitle(q.Summary(), 80), q.Hash, op, via, text)
 		msg = fmt.Sprintf("answered %s: free text (%s); the bead is in_progress", id, shortTitle(text, 80))
-		prompt = fmt.Sprintf("TJ answered your needs_me question (via %s) with free text:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", via, text, q.Summary())
+		prompt = fmt.Sprintf("%s answered your needs_me question (via %s) with free text:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, text, q.Summary())
 	case text != "":
-		note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by TJ via %s: %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, via, text)
+		note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s: %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via, text)
 		msg = fmt.Sprintf("answered %s: %d %s (%s); the bead is in_progress", id, o.Number, o.Label, shortTitle(text, 80))
-		prompt = fmt.Sprintf("TJ answered your needs_me question (via %s): %d. %s\nTJ's note:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", via, o.Number, o.Label, text, q.Summary())
+		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nNote from %s:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, o.Number, o.Label, op, text, q.Summary())
 	default:
-		note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by TJ via %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, via)
+		note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via)
 		msg = fmt.Sprintf("answered %s: %d %s; the bead is in_progress", id, o.Number, o.Label)
-		prompt = fmt.Sprintf("TJ answered your needs_me question (via %s): %d. %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", via, o.Number, o.Label, q.Summary())
+		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", op, via, o.Number, o.Label, q.Summary())
 	}
 	if err := env.note(id, note); err != nil {
 		return "", fmt.Errorf("noting the answer on %s failed: %w", id, err)
@@ -546,7 +547,7 @@ func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (
 }
 
 // answerNeedsMeBy records an answer to a bead's structured needs_me question.
-// When by is "" or "TJ", it preserves the human tap/board/CLI path verbatim.
+// When by is "" or identifies the operator, it preserves the human tap/board/CLI path verbatim.
 // When by is another actor (such as "coordinator" or "inbox-runner"), it fails
 // closed on non-structured questions, free-text-only answers, RUN: commands,
 // CRITICAL: lines, missing CLASS or --class, classes above maxStanding (7), or
@@ -555,7 +556,7 @@ func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (
 // returns the bead to in_progress, journals the decision, and prompts the idle
 // worker.
 func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason string, class int) (string, error) {
-	if by == "" || by == "TJ" {
+	if by == "" || env.cfg.isOperator(by) {
 		return answerNeedsMeTextVia(env, id, choice, text, expect, cmp.Or(via, "cli"))
 	}
 	if expect == "" {
@@ -602,7 +603,7 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 		return "", errors.New("cannot check autonomy level for needs_me answer")
 	}
 	lvl, why := env.level(id)
-	prefix, err := allow(id, by, fmt.Sprintf("answering %d %s", o.Number, shortTitle(o.Label, 40)), effectiveClass, lvl, why)
+	prefix, err := env.cfg.allow(id, by, fmt.Sprintf("answering %d %s", o.Number, shortTitle(o.Label, 40)), effectiveClass, lvl, why)
 	if err != nil {
 		return "", err
 	}

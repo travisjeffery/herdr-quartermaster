@@ -304,7 +304,7 @@ func extractDoneHighlights(r boardRow, earlier []string) []string {
 			strings.HasPrefix(l, "DECISION:"),
 			strings.HasPrefix(l, "FINDINGS"):
 			add(l)
-		case strings.HasPrefix(l, "TJ ") && strings.Contains(l, "DECISION"):
+		case hasOperatorNotePrefix(l) && strings.Contains(l, "DECISION"):
 			add(l)
 		}
 	}
@@ -346,7 +346,7 @@ func historyNoteStyle(note string) string {
 	case strings.HasPrefix(note, "NEEDS_ME ANSWERED:"),
 		strings.HasPrefix(note, "PROMPT ANSWERED:"),
 		strings.HasPrefix(note, "DECISION:"),
-		strings.HasPrefix(note, "TJ "):
+		hasOperatorNotePrefix(note):
 		return ansiYellow
 	case strings.HasPrefix(note, "QUESTION:"),
 		strings.HasPrefix(note, "CRITICAL:"),

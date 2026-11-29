@@ -722,8 +722,8 @@ func TestGrantTellsIdleWorker(t *testing.T) {
 	want := []string{
 		"label b-1 supervised false",
 		"label b-1 autonomy:7 true",
-		"note b-1 autonomy level 7 set by TJ",
-		"prompt local w1:p1 [quartermaster autonomy: level 7, set by TJ]",
+		"note b-1 autonomy level 7 set by human",
+		"prompt local w1:p1 [quartermaster autonomy: level 7, set by human]",
 	}
 	if !slices.Equal(f.calls, want) {
 		t.Fatalf("calls\n%q\nwant\n%q", f.calls, want)
@@ -934,12 +934,12 @@ func TestHeldNotice(t *testing.T) {
 
 func TestBriefNamesMidFlightLevel(t *testing.T) {
 	b := brief(Bead{ID: "b-1", Title: "T"}, "br", "/p", "", "")
-	if !strings.Contains(b, "[quartermaster autonomy: level N, set by TJ]") || !strings.Contains(b, "`quartermaster autonomy check b-1` calls pass") {
+	if !strings.Contains(b, "[quartermaster autonomy: level N, set by <operator>]") || !strings.Contains(b, "`quartermaster autonomy check b-1` calls pass") {
 		t.Fatalf("brief does not explain a mid-flight level change:\n%s", b)
 	}
 }
 
-// Owned commands go ahead for TJ, and for anyone else only up to the bead's
+// Owned commands go ahead for the operator, and for anyone else only up to the bead's
 // level, with the AUTO: prefix to note it by.
 func TestEnforce(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
@@ -950,7 +950,7 @@ func TestEnforce(t *testing.T) {
 	}
 	b.Labels = []string{"autonomy:2"}
 	for _, a := range []string{"dispatch", "resume", "release"} {
-		if _, err := cfg.enforce(b, a, "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "--by TJ") {
+		if _, err := cfg.enforce(b, a, "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "--by human") {
 			t.Errorf("%s at 2: %v", a, err)
 		}
 		if auto, err := cfg.enforce(b, a, "TJ"); err != nil || auto != "" {

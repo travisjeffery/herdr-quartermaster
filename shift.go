@@ -1201,7 +1201,7 @@ func shiftCmd(cfg Config, env shiftEnv, args []string, out io.Writer) error {
 	reason := fs.String("reason", "", "why this shift handoff is happening")
 	nextStep := fs.String("next", "", "explicit next step for the fresh-context worker")
 	agent := fs.String("agent", "", "agent kind override: claude, codex, muse, pi, agy or auto")
-	by := fs.String("by", "coordinator", "who decided (coordinator or TJ)")
+	by := fs.String("by", "coordinator", "who decided (coordinator or human)")
 	force := fs.Bool("force", false, "shift even if the worker is actively mid-turn or blocked")
 	focus := fs.Bool("focus", false, "focus the fresh worker workspace/pane")
 	asJSON := fs.Bool("json", false, "emit JSON output")

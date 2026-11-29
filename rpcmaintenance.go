@@ -590,7 +590,7 @@ func rpcMaintenanceCmd(cfg Config, pos []string, by string, apply bool, limit in
 		if _, ok := cfg.repoName(latest); !ok || latest.ID != b.ID || latest.Status != StatusClosed || cfg.repoFor(latest) != cfg.repoFor(b) {
 			return errors.New("bead changed during maintenance; no removal")
 		}
-		if apply && by != "TJ" {
+		if apply && !cfg.isOperator(by) {
 			if lvl, _ := cfg.beadLevel(latest, autonomyStopped()); lvl < 3 {
 				return fmt.Errorf("%w: maintenance autonomy changed during operation", errNotAutonomous)
 			}

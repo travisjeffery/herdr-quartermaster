@@ -228,7 +228,7 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return p, err
 		},
 		answerPrompt: func(id, choice, expect string) (string, error) {
-			return answerPromptVia(pEnv, id, choice, expect, "TJ", -1, "board")
+			return answerPromptVia(pEnv, id, choice, expect, cfg.operatorName(), -1, "board")
 		},
 		answerNeedsMe: func(id, choice, text, expect string) (string, error) {
 			return answerNeedsMeTextVia(pEnv, id, choice, text, expect, "board")
@@ -256,7 +256,7 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return err
 		},
 		close: func(id, reason string) error {
-			return closeBead(cfg, liveCloseEnv(cfg), id, reason, "TJ", io.Discard)
+			return closeBead(cfg, liveCloseEnv(cfg), id, reason, cfg.operatorName(), io.Discard)
 		},
 		child: func(parent Bead, title string) (string, error) {
 			out, err := bd.run("create", title, "-t", "task", "-p", fmt.Sprint(parent.Priority), "--parent", parent.ID, "--silent")
@@ -283,13 +283,13 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return askBoardCoordinator(cfg, h.Agents, h.Prompt, text)
 		},
 		autonomy: func(id string, n int, d time.Duration) (string, error) {
-			return setLevel(cfg, liveAutonomyEnv(cfg, h), id, n, d, "TJ", time.Now())
+			return setLevel(cfg, liveAutonomyEnv(cfg, h), id, n, d, cfg.operatorName(), time.Now())
 		},
 		dispatch: func(id, kind, role string, focus bool) (string, error) {
-			return dispatch(cfg, h, id, DispatchOpts{Kind: kind, Role: role, Focus: focus, By: "TJ"})
+			return dispatch(cfg, h, id, DispatchOpts{Kind: kind, Role: role, Focus: focus, By: cfg.operatorName()})
 		},
 		resume: func(id, kind string) (string, error) {
-			lines, err := resume(cfg, h, []string{id}, kind, "TJ")
+			lines, err := resume(cfg, h, []string{id}, kind, cfg.operatorName())
 			return strings.Join(lines, "; "), err
 		},
 		resolve: func(id string) (string, error) { return resolve(cfg, h, id, false) },

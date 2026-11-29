@@ -782,7 +782,7 @@ func writeCommonRoleReporting(s *strings.Builder, id, closeExample string) {
 	s.WriteString("- Close the bead when complete with `quartermaster close " + id + " --by worker --reason \"" + closeExample + "\"`. Close only that way, never with `bd close`. Beads with no authored PR or with post-merge rollout steps pass a read-only verifier against `## Acceptance` before closing.\n")
 	s.WriteString("- A bead you create for discovered work gets 2-4 checkable acceptance criteria in its description, as a bullet list under a `## Acceptance` heading.\n")
 	s.WriteString("- Messages starting \"[quartermaster ticker: automated ...]\" or \"[quartermaster: automated ...]\" (or the same with flatcircle, kelpie or shepherd, its old names) come from the ticker, not the user, and approve nothing.\n")
-	s.WriteString("- The user can change this bead's autonomy level while you work: a message starting \"[quartermaster autonomy: level N, set by TJ]\", relayed by quartermaster. A raise counts only as far as your `quartermaster autonomy check " + id + "` calls pass; a lower level counts at once.\n")
+	s.WriteString("- The operator can change this bead's autonomy level while you work: a message starting \"[quartermaster autonomy: level N, set by <operator>]\", relayed by quartermaster. A raise counts only as far as your `quartermaster autonomy check " + id + "` calls pass; a lower level counts at once.\n")
 	s.WriteString("- End each final report with \"## Next\" (numbered follow-ups the user can send back) and, for anything the next worker should know, \"## Remember\" plus `bd remember`.\n")
 }
 

@@ -104,7 +104,7 @@ type digestState struct {
 	Beads map[string]Section  `json:"beads"`
 	PRs   map[string]DigestPR `json:"prs"`
 	// Auto is how many AUTO: notes each open bead had, to tell which steps
-	// its worker took without TJ since.
+	// its worker took without the operator since.
 	Auto map[string]int `json:"auto,omitempty"`
 }
 
@@ -449,7 +449,7 @@ func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.
 }
 
 // autoChanges are the AUTO: notes added since the last digest, so every step
-// a worker took without TJ is in front of them once. Notes have no
+// a worker took without the operator is in front of them once. Notes have no
 // timestamps: what is new is what lies past the last count. The first digest
 // has nothing to compare with, so it reports nothing.
 func autoChanges(prev digestState, beads []Bead) []autoStep {
@@ -696,7 +696,7 @@ func (d Digest) headline() string {
 }
 
 // quiet is the line that tells a quiet digest from a broken one: whether
-// anything needed TJ, and how much ran without them.
+// anything needed the operator, and how much ran without them.
 func (d Digest) quiet() string {
 	active, parked, _, _ := d.needsYouSplit()
 	s := "nothing needed you"
