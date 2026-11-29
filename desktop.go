@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -529,10 +528,11 @@ func formatDesktopNotification(due []string, items map[string]desktopReceipt, cf
 	return title, strings.Join(lines, " | ")
 }
 
-// submitDesktop uses the same local notify-send convention as the digest,
-// without Herdr or any external delivery target. Never include task text.
-// Failure to START is safe to retry. Once started, any unsuccessful result
-// (including timeout) is ambiguous: it may have displayed before failing.
+// submitDesktop uses the local OS desktop notification helper (notify-send on
+// Linux, osascript on macOS), without Herdr or any external delivery target.
+// Never include task text. Failure to START is safe to retry. Once started, any
+// unsuccessful result (including timeout) is ambiguous: it may have displayed
+// before failing.
 func submitDesktop() desktopResult {
 	return desktopCommand(3 * time.Second)
 }
@@ -548,17 +548,7 @@ func desktopCommand(timeout time.Duration) desktopResult {
 func desktopCommandMessage(timeout time.Duration, title, body string) desktopResult {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "notify-send", "--app-name", toolName, "--", title, body)
-	if err := cmd.Start(); err != nil {
-		return desktopResult{"failed", "notifier-unavailable"}
-	}
-	if err := cmd.Wait(); err != nil {
-		if ctx.Err() != nil {
-			return desktopResult{"unknown", "notifier-timeout"}
-		}
-		return desktopResult{"unknown", "notifier-nonzero-exit"}
-	}
-	return desktopResult{"submitted", "notifier-exited-zero"}
+	return defaultPlatform.sendDesktopNotificationResult(ctx, title, body)
 }
 
 // reconcileDesktop runs independently of transition suppression and state.json.

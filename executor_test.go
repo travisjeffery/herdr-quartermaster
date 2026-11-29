@@ -547,7 +547,8 @@ func TestExecutorInstall(t *testing.T) {
 	lookPath := func(tool string) (string, error) { return "/opt/bin/" + tool, nil }
 	cfg := defaultConfig()
 	cfg.BeadsDir = "/home/me/.beads"
-	if _, err := executorInstall(cfg, dir, lookPath, systemctl); err == nil {
+	linux := platformEnv{goos: "linux"}
+	if _, err := executorInstallOn(linux, cfg, dir, lookPath, systemctl); err == nil {
 		t.Error("installed without ~/.local/bin/quartermaster")
 	}
 	bin := filepath.Join(home, ".local", "bin", toolName)
@@ -557,7 +558,7 @@ func TestExecutorInstall(t *testing.T) {
 	if err := os.WriteFile(bin, nil, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := executorInstall(cfg, dir, lookPath, systemctl); err != nil {
+	if _, err := executorInstallOn(linux, cfg, dir, lookPath, systemctl); err != nil {
 		t.Fatal(err)
 	}
 	unit, _ := os.ReadFile(filepath.Join(dir, executorService))
@@ -569,7 +570,7 @@ func TestExecutorInstall(t *testing.T) {
 		t.Errorf("systemctl %q", calls)
 	}
 	calls = nil
-	if _, err := executorUninstall(dir, systemctl); err != nil {
+	if _, err := executorUninstallOn(linux, dir, systemctl); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, executorService)); !os.IsNotExist(err) {

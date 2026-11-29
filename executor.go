@@ -852,59 +852,87 @@ func executorCmd(cfg Config, sub string, w io.Writer) error {
 	return err
 }
 
-// executorInstall writes the executor's user unit and drop-in into dir and
-// starts it.
+// executorInstall writes the executor's background service (systemd user unit
+// on Linux, LaunchAgent plist on macOS) into dir and starts it.
 func executorInstall(cfg Config, dir string, lookPath func(string) (string, error), systemctl func(args ...string) error) ([]string, error) {
-	if err := installedBinary(); err != nil {
-		return nil, err
-	}
-	b, err := executorUnits.ReadFile("systemd/" + executorService)
-	if err != nil {
-		return nil, err
-	}
-	var lines []string
-	if err := writeAtomic(filepath.Join(dir, executorService), b); err != nil {
-		return nil, err
-	}
-	lines = append(lines, "wrote "+filepath.Join(dir, executorService))
-	dropIn := filepath.Join(dir, executorService+".d", toolName+".conf")
-	if err := writeAtomic(dropIn, []byte(unitDropIn("executor install", cfg.BeadsDir, executorSearchPath(lookPath)))); err != nil {
-		return lines, err
-	}
-	lines = append(lines, "wrote "+dropIn)
-	for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", executorService}, {"restart", executorService}} {
-		if err := systemctl(args...); err != nil {
+	return executorInstallOn(defaultPlatform, cfg, dir, lookPath, systemctl)
+}
+
+func executorInstallOn(p platformEnv, cfg Config, dir string, lookPath func(string) (string, error), serviceCtl func(args ...string) error) ([]string, error) {
+	p = p.withDefaults()
+	switch p.goos {
+	case "linux":
+		if _, err := installedBinaryOn(p); err != nil {
+			return nil, err
+		}
+		b, err := executorUnits.ReadFile("systemd/" + executorService)
+		if err != nil {
+			return nil, err
+		}
+		var lines []string
+		if err := writeAtomic(filepath.Join(dir, executorService), b); err != nil {
+			return nil, err
+		}
+		lines = append(lines, "wrote "+filepath.Join(dir, executorService))
+		dropIn := filepath.Join(dir, executorService+".d", toolName+".conf")
+		if err := writeAtomic(dropIn, []byte(unitDropIn("executor install", cfg.BeadsDir, executorSearchPathOn(p, lookPath)))); err != nil {
 			return lines, err
 		}
-		lines = append(lines, "systemctl --user "+strings.Join(args, " "))
+		lines = append(lines, "wrote "+dropIn)
+		for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", executorService}, {"restart", executorService}} {
+			if err := serviceCtl(args...); err != nil {
+				return lines, err
+			}
+			lines = append(lines, "systemctl --user "+strings.Join(args, " "))
+		}
+		return lines, nil
+	case "darwin":
+		return p.installLaunchAgent(launchdExecutorTmpl, launchdExecutorLabel, cfg, dir, executorSearchPathOn(p, lookPath), "quartermaster-executor.log", serviceCtl)
+	default:
+		return nil, fmt.Errorf("executor install: unsupported OS %q (supported: linux, darwin)", p.goos)
 	}
-	return lines, nil
 }
 
 // executorSearchPath is the digest's PATH plus the directories of the tools
 // the executor runs for applies, never the shims.
 func executorSearchPath(lookPath func(string) (string, error)) []string {
+	return executorSearchPathOn(defaultPlatform, lookPath)
+}
+
+func executorSearchPathOn(p platformEnv, lookPath func(string) (string, error)) []string {
 	var dirs []string
 	for _, tool := range []string{"pulumi", "tofu"} {
-		if p, err := lookPath(tool); err == nil && !isShim(p) && filepath.Dir(p) != shimDir() {
-			dirs = append(dirs, filepath.Dir(p))
+		if bin, err := lookPath(tool); err == nil && !isShim(bin) && filepath.Dir(bin) != shimDir() {
+			dirs = append(dirs, filepath.Dir(bin))
 		}
 	}
-	return dedupe(append(dirs, digestSearchPath(lookPath, miseShims())...))
+	return dedupe(append(dirs, digestSearchPathOn(p, lookPath, miseShimsOn(p))...))
 }
 
 func executorUninstall(dir string, systemctl func(args ...string) error) ([]string, error) {
-	var lines []string
-	if err := systemctl("disable", "--now", executorService); err == nil {
-		lines = append(lines, "systemctl --user disable --now "+executorService)
-	}
-	for _, p := range []string{filepath.Join(dir, executorService+".d", toolName+".conf"), filepath.Join(dir, executorService)} {
-		if err := os.Remove(p); err == nil {
-			lines = append(lines, "removed "+p)
-		} else if !os.IsNotExist(err) {
-			return lines, err
+	return executorUninstallOn(defaultPlatform, dir, systemctl)
+}
+
+func executorUninstallOn(p platformEnv, dir string, serviceCtl func(args ...string) error) ([]string, error) {
+	p = p.withDefaults()
+	switch p.goos {
+	case "linux":
+		var lines []string
+		if err := serviceCtl("disable", "--now", executorService); err == nil {
+			lines = append(lines, "systemctl --user disable --now "+executorService)
 		}
+		for _, path := range []string{filepath.Join(dir, executorService+".d", toolName+".conf"), filepath.Join(dir, executorService)} {
+			if err := os.Remove(path); err == nil {
+				lines = append(lines, "removed "+path)
+			} else if !os.IsNotExist(err) {
+				return lines, err
+			}
+		}
+		_ = os.Remove(filepath.Join(dir, executorService+".d"))
+		return lines, serviceCtl("daemon-reload")
+	case "darwin":
+		return p.uninstallLaunchAgent(launchdExecutorLabel, dir, serviceCtl)
+	default:
+		return nil, fmt.Errorf("executor uninstall: unsupported OS %q (supported: linux, darwin)", p.goos)
 	}
-	_ = os.Remove(filepath.Join(dir, executorService+".d"))
-	return lines, systemctl("daemon-reload")
 }

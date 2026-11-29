@@ -2,10 +2,9 @@ package main
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -260,15 +259,26 @@ func osc52Sequence(text string) string {
 }
 
 // copyViaTerminal emits OSC 52 to out (so remote SSH terminals like Moshi and
-// Ghostty copy straight to the client clipboard) and also invokes wl-copy when
-// a local Wayland display is active.
+// Ghostty copy straight to the client clipboard) and also invokes the local OS
+// clipboard helper when running in a local desktop session.
 func copyViaTerminal(out io.Writer, text string) error {
+	return copyViaTerminalOn(defaultPlatform, out, text)
+}
+
+func copyViaTerminalOn(p platformEnv, out io.Writer, text string) error {
+	p = p.withDefaults()
 	var oscErr error
 	if out != nil {
 		_, oscErr = io.WriteString(out, osc52Sequence(text))
 	}
-	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if err := exec.Command("wl-copy", text).Run(); err == nil {
+	if p.isSSH() {
+		if out == nil {
+			return errors.New("clipboard: no terminal output available over SSH")
+		}
+		return oscErr
+	}
+	if p.hasLocalGUI() || out == nil {
+		if err := p.copyClipboard(text); err == nil {
 			return nil
 		} else if out == nil {
 			return err
@@ -280,21 +290,24 @@ func copyViaTerminal(out io.Writer, text string) error {
 // openBoardURL opens u locally when running in a desktop GUI session, or copies
 // u via OSC 52 when running over SSH / headless (Moshi, remote Ghostty/Rex).
 func openBoardURL(out io.Writer, u string) string {
-	overSSH := os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CONNECTION") != ""
-	noGUI := os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == ""
-	if overSSH || noGUI {
-		if err := copyViaTerminal(out, u); err != nil {
+	return openBoardURLOn(defaultPlatform, out, u)
+}
+
+func openBoardURLOn(p platformEnv, out io.Writer, u string) string {
+	p = p.withDefaults()
+	if p.isSSH() || !p.hasLocalGUI() {
+		if err := copyViaTerminalOn(p, out, u); err != nil {
 			return "URL: " + u
 		}
 		return "copied URL: " + u
 	}
-	msg := openURL(u)
-	if strings.HasPrefix(msg, "xdg-open:") {
-		if err := copyViaTerminal(out, u); err == nil {
+	if err := p.openURL(u); err != nil {
+		if copyErr := copyViaTerminalOn(p, out, u); copyErr == nil {
 			return "copied URL: " + u
 		}
+		return err.Error()
 	}
-	return msg
+	return "opened " + u
 }
 
 func openLinearWith(cfg Config, r boardRow, opener func(string) string) string {

@@ -386,8 +386,9 @@ func TestDigestInstall(t *testing.T) {
 		return "", errors.New("not found")
 	}
 	cfg := Config{BeadsDir: "/home/me/src/app/.beads"}
+	linux := platformEnv{goos: "linux"}
 
-	if _, err := digestInstall(cfg, dir, lookPath, systemctl); err == nil {
+	if _, err := digestInstallOn(linux, cfg, dir, lookPath, systemctl); err == nil {
 		t.Fatal("install without the ~/.local/bin link should fail")
 	}
 	bin := filepath.Join(home, ".local", "bin", toolName)
@@ -397,7 +398,7 @@ func TestDigestInstall(t *testing.T) {
 	if err := os.WriteFile(bin, nil, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := digestInstall(cfg, dir, lookPath, systemctl); err != nil {
+	if _, err := digestInstallOn(linux, cfg, dir, lookPath, systemctl); err != nil {
 		t.Fatal(err)
 	}
 	svc, _ := os.ReadFile(filepath.Join(dir, digestService))
@@ -419,7 +420,7 @@ func TestDigestInstall(t *testing.T) {
 	if err := os.MkdirAll(shims, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := digestSearchPath(lookPath, shims); !slices.Equal(got, []string{"/opt/mise/bd", shims, "/usr/local/bin", "/usr/bin", "/bin"}) {
+	if got := digestSearchPathOn(linux, lookPath, shims); !slices.Equal(got, []string{"/opt/mise/bd", shims, "/usr/local/bin", "/usr/bin", "/bin"}) {
 		t.Errorf("search path with shims = %v", got)
 	}
 	if want := []string{"daemon-reload", "enable --now " + digestTimer}; !slices.Equal(ran, want) {
@@ -427,7 +428,7 @@ func TestDigestInstall(t *testing.T) {
 	}
 
 	ran = nil
-	if _, err := digestUninstall(dir, systemctl); err != nil {
+	if _, err := digestUninstallOn(linux, dir, systemctl); err != nil {
 		t.Fatal(err)
 	}
 	if left, _ := os.ReadDir(dir); len(left) != 0 {
