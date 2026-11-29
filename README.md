@@ -13,20 +13,12 @@ sessions, and their live state shows in Herdr's sidebar.
 GitHub (`gh`), Linear, and Tailscale (`[tap]` mobile approvals). Runs on
 **macOS** and **Linux** (amd64/arm64).
 
-![quartermaster in Herdr: the coordinator answers what is going on via quartermaster context and dispatches a worker in its own worktree, with live thread states in Herdr's sidebar](docs/images/quartermaster.png)
-
-<sub>The coordinator in a Herdr workspace, with workers beside it and every
-thread's state in the sidebar. Synthetic demo data;
-[the board](docs/images/board.png),
-[a thread's detail](docs/images/board-detail.png), and
-[the tidy view](docs/images/board-tidy.png) look like this.</sub>
-
 ![quartermaster coordinator demo: ask the coordinator where things stand, dispatch a worker, and let the ticker surface updates back to the coordinator](docs/images/quartermaster-demo.gif)
 
 <sub>Recorded demo, also as [MP4](docs/images/quartermaster-demo.mp4): ask the
 coordinator where things stand, dispatch work, and let the background ticker
 push review and merge updates back to the coordinator. Synthetic data recorded
-with `scripts/demo/record.sh`.</sub>
+with `scripts/demo/record.sh`; see [the board](docs/board.md) for the TUI.</sub>
 
 ## Why it makes you more productive
 
