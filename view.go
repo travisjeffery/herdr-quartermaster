@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -49,13 +50,34 @@ func defaultHerdrSocket() string {
 	return filepath.Join(configBase(), "herdr", "herdr.sock")
 }
 
+type herdrRPCError struct {
+	method  string
+	code    string
+	message string
+}
+
+func (e *herdrRPCError) Error() string {
+	return fmt.Sprintf("herdr %s: %s: %s", e.method, e.code, e.message)
+}
+
 func (s socketRPC) Call(method string, params any) (json.RawMessage, error) {
-	conn, err := net.DialTimeout("unix", s.path, 5*time.Second)
+	return s.CallTimeout(10*time.Second, method, params)
+}
+
+func (s socketRPC) CallTimeout(timeout time.Duration, method string, params any) (json.RawMessage, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	dialTimeout := min(5*time.Second, timeout)
+	conn, err := net.DialTimeout("unix", s.path, dialTimeout)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if params == nil {
+		params = map[string]any{}
+	}
 	req, err := json.Marshal(map[string]any{"id": toolName, "method": method, "params": params})
 	if err != nil {
 		return nil, err
@@ -78,9 +100,36 @@ func (s socketRPC) Call(method string, params any) (json.RawMessage, error) {
 		return nil, err
 	}
 	if resp.Error != nil {
-		return nil, fmt.Errorf("herdr %s: %s: %s", method, resp.Error.Code, resp.Error.Message)
+		return nil, &herdrRPCError{method: method, code: resp.Error.Code, message: resp.Error.Message}
 	}
 	return resp.Result, nil
+}
+
+// trySocketRPC invokes method directly on a local Herdr Unix socket. It
+// returns handled=false when the socket is absent, not a socket, refuses the
+// connection, or the running server does not recognize method, signaling the
+// caller to fall back to the herdr CLI.
+func trySocketRPC(path string, timeout time.Duration, method string, params any) (json.RawMessage, bool, error) {
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode()&os.ModeSocket == 0 {
+		return nil, false, nil
+	}
+	res, err := (socketRPC{path: path}).CallTimeout(timeout, method, params)
+	if err == nil {
+		return res, true, nil
+	}
+	var rpcErr *herdrRPCError
+	if errors.As(err, &rpcErr) {
+		if rpcErr.code == "unknown_method" || rpcErr.code == "method_not_found" {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return nil, false, nil
+	}
+	return nil, true, err
 }
 
 type viewSort struct {
