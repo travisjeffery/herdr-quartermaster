@@ -34,7 +34,7 @@ Install the Herdr plugin (prebuilt release binary) or build from source:
 
 ```sh
 # Option A: prebuilt Herdr plugin
-herdr plugin install travisjeffery/herdr-quartermaster --ref v0.7.0
+herdr plugin install travisjeffery/herdr-quartermaster --ref v0.8.0
 
 # Option B: build from source
 git clone https://github.com/travisjeffery/herdr-quartermaster.git
