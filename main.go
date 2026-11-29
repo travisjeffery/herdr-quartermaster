@@ -94,7 +94,9 @@ Usage:
                                                        and provider headroom; sync router.json from config.toml
   quartermaster router set worker|coordinator M...     update ordered Pi router models in config.toml and sync router.json
   quartermaster watch add|list|remove|check ...        manage declarative read-only per-bead watches evaluated by the ticker
-  quartermaster configure [--repo PATH]                first-time setup: config, ~/.local/bin link, agent view
+  quartermaster configure [--repo PATH] [--forge M]    first-time setup: auto-detect config, ~/.local/bin link,
+                [--tracker T] [--agent K]              agent view, and summary (M: github|auto|none; T: none|linear;
+                [--branch-prefix P] [--operator WHO]   never overwrites an existing config.toml)
   quartermaster unconfigure                            stop the ticker, remove the view and sidebar tokens
   quartermaster autonomy level                         the dial: global level, max, leases, each active
                                                        bead's effective level (advisory)
@@ -305,6 +307,10 @@ func run(args []string) error {
 	backend := fs.String("backend", "", "dispatch: herdr (default) or pi-rpc (local, headless)")
 	focus := fs.Bool("focus", false, "focus the new workspace")
 	repoFlag := fs.String("repo", "", "configure: the repository quartermaster works in, written to config.toml if it has none")
+	forgeFlag := fs.String("forge", "", "configure: git forge mode (github, auto, or none); auto-detected when omitted")
+	trackerFlag := fs.String("tracker", "", "configure: external issue tracker (none or linear); defaults to none")
+	branchPrefixFlag := fs.String("branch-prefix", "", "configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted")
+	operatorFlag := fs.String("operator", "", "configure: human operator name for audit notes and --by checks (defaults to human)")
 	force := fs.Bool("force", false, "resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels")
 	hostFlag := fs.String("host", "", "dispatch: the worker host to run on")
 	sinceFlag := fs.String("since", "24h", "report window: Nh, Nd or YYYY-MM-DD")
@@ -596,7 +602,15 @@ func run(args []string) error {
 		}
 		return tickerStart(cfg)
 	case "configure":
-		lines, err := configure(cfg, *repoFlag)
+		opts := configureOpts{
+			Repo:         *repoFlag,
+			Forge:        *forgeFlag,
+			Tracker:      *trackerFlag,
+			Agent:        *kind,
+			BranchPrefix: *branchPrefixFlag,
+			Operator:     *operatorFlag,
+		}
+		lines, err := configure(cfg, opts)
 		fmt.Print(strings.Join(append(lines, ""), "\n"))
 		// Run as a plugin action, stdout only reaches herdr's plugin log.
 		if os.Getenv("HERDR_PLUGIN_CONTEXT_JSON") != "" {

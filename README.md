@@ -36,6 +36,47 @@ view](docs/images/board-tidy.png) look like this.</sub>
   other, and what lets any session, including the coordinator after a restart,
   pick up exactly where things are.
 
+## 5-Minute Quickstart
+
+Full 1-page setup guide (including non-GitHub, non-Linear, and macOS/Linux
+details): **[docs/quickstart.md](docs/quickstart.md)**.
+
+- **Required:** `git`, [Herdr](https://herdr.dev) 0.9.1+,
+  [`bd`](https://github.com/steveyegge/beads), and at least one supported agent
+  CLI (`claude`, `codex`, `pi`, `muse`, or `agy`). Runs on **macOS** and
+  **Linux** (amd64/arm64).
+- **Optional:** `gh` / GitHub (`forge = "none" | "auto" | "github"`, plus
+  `gh_seconds = 0` to stop polling), Linear (`tracker = "none" | "linear"`,
+  strictly opt-in), and Tailscale (only needed if you enable `[tap]` for
+  remote/mobile approvals).
+
+```sh
+# 1. Install the plugin (or build from source — see Install below)
+herdr plugin install travisjeffery/herdr-quartermaster --ref v0.6.0
+
+# 2. Initialize Beads in your repo with the needs_me status
+cd /path/to/your/repo && bd init && bd config set status.custom needs_me
+
+# 3. Auto-detect config (repo, branch_prefix, agent CLI, forge, tracker = "none")
+quartermaster configure
+# Optional flags: --repo --forge --tracker --agent --branch-prefix --operator
+
+# 4. Open the coordinator (or dispatch a bead directly)
+quartermaster coordinator   # or prefix+shift+j in Herdr
+```
+
+Minimal 5-line `~/.config/quartermaster/config.toml` if writing by hand
+(`operator` defaults to `"human"`, `branch_prefix` defaults to `<os-user>/`
+with `"qm/"` fallback):
+
+```toml
+repo = "~/src/myproject"
+branch_prefix = "alice/"
+worker_agent = "claude"
+forge = "auto"      # "github" | "auto" | "none"
+tracker = "none"    # "none" (default) | "linear"
+```
+
 ## See it work
 
 ![quartermaster in Herdr: the coordinator answers what's going on and dispatches a worker, the board filters threads and opens one's detail, then the ticker sees a PR approved and the coordinator says it is ready to merge](docs/images/quartermaster-demo.gif)
@@ -761,11 +802,20 @@ Once it's installed (see below), the first ten minutes:
 
 ## Requirements
 
-Herdr 0.9.1+, [`bd`](https://github.com/steveyegge/beads) with a custom
-`needs_me` status (`bd config set status.custom needs_me`), `gh` logged in, and
-any of Claude Code, Codex, Muse Code, pi and the Antigravity CLI (`agy`).
-Linux or macOS, on amd64 or arm64. Go
-is only needed to build from source.
+See [docs/quickstart.md](docs/quickstart.md) for the full 1-page setup guide.
+
+- **Required:** `git`, Herdr 0.9.1+, [`bd`](https://github.com/steveyegge/beads)
+  with a custom `needs_me` status (`bd config set status.custom needs_me`), and
+  at least one of Claude Code (`claude`), Codex (`codex`), pi (`pi`), Muse Code
+  (`muse`), or the Antigravity CLI (`agy`).
+- **Optional:** `gh` logged in (for GitHub PR/CI tracking when
+  `forge = "github"` or `"auto"`; omit or set `forge = "none"` for GitLab,
+  Bitbucket, Gerrit, or local-only repos), Linear (`tracker = "linear"`, off by
+  default), and Tailscale (only needed when `[tap]` remote/mobile approvals are
+  enabled).
+- **Platforms:** Linux (Wayland/X11, `systemd --user`) and macOS (`open`,
+  `pbcopy`, `osascript`, `launchd`), on amd64 or arm64. Go is only needed to
+  build from source.
 
 ### Muse Code workers
 
@@ -891,10 +941,16 @@ quartermaster to work in:
 herdr plugin action invoke configure --plugin quartermaster
 ```
 
-`configure` writes `~/.config/quartermaster/config.toml` with that repository (or
-pass `--repo <path>` when running `quartermaster configure` directly), links
-`~/.local/bin/quartermaster` (and `~/.local/bin/qm`), and sets up the sidebar sort. It's safe to run again
-and never rewrites an existing config.
+`configure` auto-detects your repository, `branch_prefix` (from your OS/git
+user), installed agent CLI (`claude`, `codex`, `pi`, `muse`, `agy`), `forge`
+(`"github"` when `origin` points to GitHub and `gh` is on `PATH`, else
+`"none"`), and defaults `tracker = "none"` (with a commented Linear example).
+You can override any detected value with `--repo`, `--forge`, `--tracker`,
+`--agent`, `--branch-prefix`, or `--operator`. It writes
+`~/.config/quartermaster/config.toml` if none exists, links
+`~/.local/bin/quartermaster` (and `~/.local/bin/qm`), sets up the sidebar sort,
+and prints a summary of active vs. off integrations. It's safe to run again and
+never overwrites an existing config.
 
 To build from source instead: clone the repo, run `go build -o bin/quartermaster .`,
 then `herdr plugin link "$PWD"` and `bin/quartermaster configure --repo <path>`.
@@ -962,11 +1018,13 @@ too, so unlink the old plugin, link or install this one, and rename
 
 ```toml
 repo = "~/src/myproject"
-branch_prefix = "tj/"     # worker branches are <prefix><bead>-<slug>
+operator = "human"        # human operator name for audit notes and --by checks ("human"/"operator" always accepted)
+branch_prefix = "alice/"  # worker branches are <prefix><bead>-<slug>; defaults to <os-user>/ (fallback "qm/")
 worker_agent = "claude"   # "codex", "muse", "pi", "agy", or "auto": Claude or Codex, whichever has more quota left
 coordinator_agent = "claude"
+forge = "github"          # "github" (default), "auto" (GitHub per repo by origin URL), or "none" (non-GitHub/local)
 tick_seconds = 15         # how often the ticker checks threads
-gh_seconds = 60           # how often it checks PRs
+gh_seconds = 60           # how often it checks PRs (0 disables periodic gh polling)
 idle_seconds = 60         # it only types into an agent idle this long
 prompt_debounce_seconds = 90  # a worker approval prompt must keep showing this long before it
                               # reaches the inbox; one that clears sooner never does. 0 = at once
@@ -974,7 +1032,8 @@ review_bump_hours = 4         # emit at most one review_bump per head after this
                               # REVIEW_REQUIRED without a new human review; 0 disables
 nudge = true              # prompt the coordinator when there's news
 repos = { infra = "~/src/infra", model = "~/src/model" }
-linear_prefixes = ["ENG"] # Linear team keys to recognise; empty accepts any KEY-123
+tracker = "none"          # "none" (default, strictly opt-in) or "linear"
+linear_prefixes = ["ENG"] # Linear team keys to recognise when tracker = "linear" (also enables Linear if tracker is unset)
 linear_workspace = "acme" # linear.app/<this>/issue/KEY: where the board's `l` opens issues
 herdr_socket = "~/.config/herdr/herdr.sock"  # the herdr server the coordinator runs on
 verify_minutes = 60       # how often to re-check stale beads; 0 turns it off
@@ -1412,7 +1471,7 @@ QUARTERMASTER_DIGEST_SLACK_CHANNEL=U0123456789
 | `quartermaster router [status\|sync]` | Inspect the effective Pi virtual-model chains (including `:thinking` overrides), global and per-provider thresholds, whether `router.json` matches `config.toml`, and provider headroom/freshness from `quota.json`; `sync` validates `config.toml` and writes `router.json` immediately. |
 | `quartermaster router set worker\|coordinator <model>...` | Validate and update `[agents.pi]` `router_worker_models` or `router_coordinator_models` in `config.toml` (preserving comments, formatting, permissions, and unrelated sections; clearing a conflicting legacy singular key if present) and sync `router.json` immediately. |
 | `quartermaster watch add\|list\|remove\|check ...` | Manage declarative read-only per-bead watches (`gh-release`, `gh-pr`, `gh-run`, `http`, and config-gated `cmd`) evaluated on schedule by the ticker; see [docs/watches.md](docs/watches.md). |
-| `quartermaster configure [--repo PATH]` | First-time setup: write the config, link `~/.local/bin/quartermaster` (and `qm`), install the agent view. Safe to run again. |
+| `quartermaster configure [--repo PATH] [--forge M] [--tracker T] [--agent K] [--branch-prefix P] [--operator WHO]` | First-time setup: auto-detect repo, `branch_prefix`, installed agent CLI, `forge`, and `tracker = "none"`, write config if absent (never overwrites), link `~/.local/bin/quartermaster` (and `qm`), install the agent view, and print a summary. Safe to run again. |
 | `quartermaster unconfigure` | Stop the ticker and remove the agent view and sidebar tokens. |
 | `quartermaster autonomy level` | The dial: global level, max, leases, and each active bead's effective level. Advisory: workers hold their own credentials. |
 | `quartermaster autonomy level N\|- [<bead>...] [--for D]` | Set the global level, or beads' own (label `autonomy:N`) and tell their workers; `-` goes back to the global level. 8 is a lease (`--for`, default 4h); 9 only on beads, with `--for`. The ticker puts an expired lease back. |
