@@ -565,8 +565,59 @@ func contextWarnings(cfg Config, threads []Thread, next, ready []Bead, st Ticker
 		} else {
 			out = append(out, "the ticker is not running (`quartermaster ticker start`); nothing updates the sidebar or watches threads.")
 		}
-	} else if w := socketWarning(runningSocket(), cfg.coordSocket(), os.Getenv("HERDR_SOCKET_PATH")); w != "" {
+	} else if w := socketWarning(readSocketFile(), cfg.coordSocket(), os.Getenv("HERDR_SOCKET_PATH")); w != "" {
 		out = append(out, w+".")
+	}
+	return out
+}
+
+// deriveNextBeads selects open beads labelled "next" from a NonClosed snapshot,
+// preserving its order (matching `bd list --status open --label next`).
+func deriveNextBeads(all []Bead) []Bead {
+	var out []Bead
+	for _, b := range all {
+		if b.Status == StatusOpen && b.HasLabel(LabelNext) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// deriveReadyBeads selects open beads with no live "blocks" dependency in all,
+// ordered by (priority ASC, created_at ASC, id ASC) and capped at limit
+// (matching `bd ready --json --limit N`).
+func deriveReadyBeads(all []Bead, limit int) []Bead {
+	live := make(map[string]bool, len(all))
+	for _, b := range all {
+		live[b.ID] = true
+	}
+	var out []Bead
+	for _, b := range all {
+		if b.Status != StatusOpen {
+			continue
+		}
+		blocked := false
+		for _, d := range b.Dependencies {
+			if d.Type == "blocks" && live[d.DependsOn] {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
+			out = append(out, b)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Priority != out[j].Priority {
+			return out[i].Priority < out[j].Priority
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
 	return out
 }

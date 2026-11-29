@@ -1342,6 +1342,7 @@ func verifyDue(cfg Config, st TickerState, now time.Time) bool {
 // verify runs the ticker's pass. A pass skipped for budget is retried after a
 // quarter of the interval.
 func (t Ticker) verify(st *TickerState, now time.Time) {
+	loadVerifyStateInto(st)
 	st.LastVerify = now
 	lines, err := verifyPass(t.cfg, liveVerifyEnv(t.cfg, t.herdr), st, nil, true, now)
 	for _, l := range lines {
@@ -1349,7 +1350,14 @@ func (t Ticker) verify(st *TickerState, now time.Time) {
 	}
 	if errors.Is(err, errBudget) {
 		st.LastVerify = now.Add(-t.cfg.verifyEvery() * 3 / 4)
-	} else if err != nil {
-		t.log.Printf("verify: %v", err)
+	} else {
+		if serr := saveVerifyState(*st); serr != nil {
+			t.log.Printf("verify state: %v", serr)
+		}
+		if err != nil {
+			t.log.Printf("verify: %v", err)
+		}
 	}
+	st.Verified = nil
+	st.VerifyRepos = nil
 }

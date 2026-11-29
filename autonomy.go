@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -109,7 +110,13 @@ func (a AutonomyConfig) validate() error {
 // at stopCap, whatever the config and labels say.
 func autonomyStopPath() string { return filepath.Join(stateDir(), "autonomy-off") }
 
+var (
+	autonomyLoadCount atomic.Int64
+	autonomyStopCount atomic.Int64
+)
+
 func autonomyStopped() bool {
+	autonomyStopCount.Add(1)
 	_, err := os.Stat(autonomyStopPath())
 	return err == nil
 }
@@ -135,6 +142,7 @@ type autonomyLease struct {
 func autonomyStatePath() string { return filepath.Join(stateDir(), "autonomy.json") }
 
 func loadAutonomy() (autonomyState, error) {
+	autonomyLoadCount.Add(1)
 	var s autonomyState
 	b, err := os.ReadFile(autonomyStatePath())
 	if errors.Is(err, fs.ErrNotExist) {
@@ -261,11 +269,42 @@ func (a AutonomyConfig) levelMark(s autonomyState, b Bead, stopped bool, now tim
 // beadMark is b's levelMark now; L0 when the state file can't be read, as
 // beadLevel counts it.
 func (c Config) beadMark(b Bead) string {
+	return loadAutonomySnapshot(time.Now()).beadMark(c, b)
+}
+
+// autonomySnapshot holds a single pass's read of autonomy.json and the
+// autonomy-off stop file so batch projections (ticker gather, board rebuild)
+// read disk once per pass instead of once per bead, while remaining strictly
+// per-pass and fail-closed on read or parse errors.
+type autonomySnapshot struct {
+	state   autonomyState
+	err     error
+	stopped bool
+	now     time.Time
+}
+
+func loadAutonomySnapshot(now time.Time) autonomySnapshot {
 	s, err := loadAutonomy()
-	if err != nil {
+	return autonomySnapshot{
+		state:   s,
+		err:     err,
+		stopped: autonomyStopped(),
+		now:     now,
+	}
+}
+
+func (snap autonomySnapshot) beadLevel(c Config, b Bead) (int, string) {
+	if snap.err != nil {
+		return 0, snap.err.Error()
+	}
+	return c.Autonomy.level(snap.state, b, snap.stopped, snap.now)
+}
+
+func (snap autonomySnapshot) beadMark(c Config, b Bead) string {
+	if snap.err != nil {
 		return "L0"
 	}
-	return c.Autonomy.levelMark(s, b, autonomyStopped(), time.Now())
+	return c.Autonomy.levelMark(snap.state, b, snap.stopped, snap.now)
 }
 
 // actionClasses are the classes `autonomy check --action` looks up. Apply,

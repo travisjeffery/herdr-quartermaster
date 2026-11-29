@@ -93,19 +93,23 @@ func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 	for _, b := range data.Beads {
 		live[b.ID] = true
 	}
+	now := time.Now()
+	auto := loadAutonomySnapshot(now)
 	children := openChildCounts(data.Beads)
 	sections := map[Group][]boardRow{}
 	for _, b := range data.Beads {
 		if b.Status != StatusOpen && b.Status != StatusInProgress && b.Status != StatusNeedsMe && b.Status != StatusBlocked {
 			continue
 		}
-		th := threadFor(cfg, data.State, b, byName)
+		th := threadForAtRaw(cfg, data.State, b, byName, now, auto)
 		th.Blockers = waitsOn(b, live)
 		th.OpenChildren = children[b.ID]
 		th = th.derive()
-		r := threadRow(data.State, th)
+		var r boardRow
 		if th.derived().Kind == ThreadQueued || b.Status == StatusOpen && th.derived().Kind == ThreadBlocked {
 			r = queuedRow(data.State, th)
+		} else {
+			r = threadRow(data.State, th)
 		}
 		if v, ok := data.Native[b.ID]; ok {
 			r.native = &v
@@ -113,7 +117,7 @@ func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 		}
 		sections[r.group] = append(sections[r.group], r)
 	}
-	var rows []boardRow
+	rows := make([]boardRow, 0, len(data.Beads)+len(sections))
 	for g := GroupNeedsYou; g <= sectionBacklog; g++ {
 		list := sections[g]
 		if len(list) == 0 {
@@ -166,7 +170,10 @@ func queuedRow(st TickerState, th Thread) boardRow {
 	if len(state.Blockers) > 0 {
 		parts = append(parts, "waits on "+strings.Join(state.Blockers, ", "))
 	}
-	prs := linkedPRs(st, b)
+	var prs []PR
+	if _, hasPR := st.PRs[b.ID]; hasPR || len(st.MergedPRs[b.ID]) > 0 || b.Notes != "" {
+		prs = linkedPRs(st, b)
+	}
 	if state.PR != nil {
 		parts = append(parts, fmt.Sprintf("PR #%d", state.PR.Number))
 	}

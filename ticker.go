@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,8 +37,8 @@ type TickerState struct {
 	GHFailingFor     time.Time             `json:"gh_failing_since"`
 	GHFailingIn      []string              `json:"gh_failing_in"` // repos whose PR listing failed
 	LastVerify       time.Time             `json:"last_verify"`
-	Verified         map[string]VerifyMark `json:"verified"`     // by bead id, from verify passes
-	VerifyRepos      map[string]VerifyRepo `json:"verify_repos"` // by repo path
+	Verified         map[string]VerifyMark `json:"verified,omitempty"`     // legacy; persisted in verify-state.json
+	VerifyRepos      map[string]VerifyRepo `json:"verify_repos,omitempty"` // legacy; persisted in verify-state.json
 	LastOrphanFinish time.Time             `json:"last_orphan_finish,omitempty"`
 	Orphans          map[string]OrphanMark `json:"orphans,omitempty"`
 	Blockers         BlockerState          `json:"blockers,omitempty"`
@@ -62,13 +63,77 @@ func intervalsOf(cfg Config) Intervals {
 	return Intervals{Tick: cfg.tick(), GH: gh, Verify: cfg.verifyEvery()}
 }
 
-func statePath() string { return filepath.Join(stateDir(), "state.json") }
+func statePath() string       { return filepath.Join(stateDir(), "state.json") }
+func verifyStatePath() string { return filepath.Join(stateDir(), "verify-state.json") }
+func heartbeatPath() string   { return filepath.Join(stateDir(), "ticker-heartbeat.json") }
+
+type verifyState struct {
+	Verified    map[string]VerifyMark `json:"verified,omitempty"`
+	VerifyRepos map[string]VerifyRepo `json:"verify_repos,omitempty"`
+}
+
+type tickerHeartbeat struct {
+	LastTick  time.Time  `json:"last_tick"`
+	Intervals *Intervals `json:"intervals,omitempty"`
+}
+
+func loadTickerHeartbeat() (tickerHeartbeat, bool) {
+	var hb tickerHeartbeat
+	b, err := os.ReadFile(heartbeatPath())
+	if err != nil || json.Unmarshal(b, &hb) != nil || hb.LastTick.IsZero() {
+		return tickerHeartbeat{}, false
+	}
+	return hb, true
+}
+
+func saveTickerHeartbeat(lastTick time.Time, iv *Intervals) error {
+	b, err := json.Marshal(tickerHeartbeat{LastTick: lastTick, Intervals: iv})
+	if err != nil {
+		return err
+	}
+	return writeAtomic(heartbeatPath(), b)
+}
+
+// loadVerifyStateInto populates st.Verified and st.VerifyRepos from
+// verify-state.json when present, leaving any legacy state.json verify data
+// intact when verify-state.json has not been migrated yet.
+func loadVerifyStateInto(st *TickerState) {
+	if st == nil {
+		return
+	}
+	b, err := os.ReadFile(verifyStatePath())
+	if err != nil {
+		return
+	}
+	var vs verifyState
+	if json.Unmarshal(b, &vs) == nil {
+		st.Verified = vs.Verified
+		st.VerifyRepos = vs.VerifyRepos
+	}
+}
+
+func saveVerifyState(s TickerState) error {
+	b, err := json.Marshal(verifyState{
+		Verified:    s.Verified,
+		VerifyRepos: s.VerifyRepos,
+	})
+	if err != nil {
+		return err
+	}
+	return writeAtomic(verifyStatePath(), b)
+}
 
 func loadState() TickerState {
 	s := TickerState{Threads: map[string]Snapshot{}, PRs: map[string]PR{}}
 	b, err := os.ReadFile(statePath())
 	if err == nil {
 		_ = json.Unmarshal(b, &s)
+	}
+	if hb, ok := loadTickerHeartbeat(); ok && hb.LastTick.After(s.LastTick) {
+		s.LastTick = hb.LastTick
+		if hb.Intervals != nil {
+			s.Intervals = hb.Intervals
+		}
 	}
 	if s.Threads == nil {
 		s.Threads = map[string]Snapshot{}
@@ -90,12 +155,111 @@ func writeAtomic(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
-func saveState(s TickerState) error {
-	b, err := json.MarshalIndent(s, "", "  ")
+func coreStateBytes(s TickerState) ([]byte, error) {
+	core := s
+	core.LastTick = time.Time{}
+	core.Verified = nil
+	core.VerifyRepos = nil
+	return json.Marshal(core)
+}
+
+func saveCoreState(s TickerState) error {
+	core := s
+	core.Verified = nil
+	core.VerifyRepos = nil
+	b, err := json.Marshal(core)
 	if err != nil {
 		return err
 	}
-	return writeAtomic(statePath(), b)
+	if err := writeAtomic(statePath(), b); err != nil {
+		return err
+	}
+	if err := os.Remove(heartbeatPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func saveState(s TickerState) error {
+	if len(s.Verified) > 0 || len(s.VerifyRepos) > 0 {
+		if err := saveVerifyState(s); err != nil {
+			return err
+		}
+	}
+	return saveCoreState(s)
+}
+
+// tickerStateStore tracks the last persisted state.json snapshot so unchanged
+// ticks skip rewriting state.json and persist only the small heartbeat file.
+type tickerStateStore struct {
+	loaded       bool
+	hasLegacyVer bool
+	diskMtimeNS  int64
+	diskSize     int64
+	lastCore     []byte
+	lastTick     time.Time
+	lastState    TickerState
+}
+
+func (s *tickerStateStore) invalidate() {
+	s.loaded = false
+}
+
+func (s *tickerStateStore) load() TickerState {
+	fi, err := os.Stat(statePath())
+	if s.loaded && err == nil && fi.ModTime().UnixNano() == s.diskMtimeNS && fi.Size() == s.diskSize {
+		return s.lastState
+	}
+	st := loadState()
+	s.hasLegacyVer = len(st.Verified) > 0 || len(st.VerifyRepos) > 0
+	s.lastCore, _ = coreStateBytes(st)
+	s.lastTick = st.LastTick
+	s.lastState = st
+	if err == nil {
+		s.diskMtimeNS = fi.ModTime().UnixNano()
+		s.diskSize = fi.Size()
+		s.loaded = true
+	} else {
+		s.diskMtimeNS = 0
+		s.diskSize = -1
+		s.loaded = false
+	}
+	return st
+}
+
+func (s *tickerStateStore) save(st TickerState) (wroteState bool, err error) {
+	curCore, err := coreStateBytes(st)
+	if err != nil {
+		return false, err
+	}
+	needFull := s.diskSize < 0 || s.hasLegacyVer || !bytes.Equal(curCore, s.lastCore)
+	if needFull {
+		if err := saveState(st); err != nil {
+			return false, err
+		}
+		st.Verified = nil
+		st.VerifyRepos = nil
+		s.hasLegacyVer = false
+		s.lastCore = curCore
+		s.lastTick = st.LastTick
+		s.lastState = st
+		if fi, statErr := os.Stat(statePath()); statErr == nil {
+			s.diskMtimeNS = fi.ModTime().UnixNano()
+			s.diskSize = fi.Size()
+			s.loaded = true
+		} else {
+			s.loaded = false
+		}
+		return true, nil
+	}
+	if !st.LastTick.Equal(s.lastTick) {
+		if err := saveTickerHeartbeat(st.LastTick, st.Intervals); err != nil {
+			return false, err
+		}
+		s.lastTick = st.LastTick
+		s.lastState = st
+	}
+	return false, nil
 }
 
 type Ticker struct {
@@ -198,9 +362,10 @@ func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Bead, map
 			ghRefreshed = true
 		}
 	}
+	auto := loadAutonomySnapshot(time.Now())
 	threads := make([]Thread, 0, len(active))
 	for _, b := range active {
-		th := threadForAt(t.cfg, *st, b, byName, now)
+		th := threadForAtRaw(t.cfg, *st, b, byName, now, auto)
 		th.OpenChildren = children[b.ID]
 		th.AgentUnknown = !agentsComplete && th.Agent == nil
 		threads = append(threads, th.derive())
@@ -215,8 +380,12 @@ func threadFor(cfg Config, st TickerState, b Bead, byName map[string]Agent) Thre
 }
 
 func threadForAt(cfg Config, st TickerState, b Bead, byName map[string]Agent, now time.Time) Thread {
+	return threadForAtRaw(cfg, st, b, byName, now, loadAutonomySnapshot(time.Now())).derive()
+}
+
+func threadForAtRaw(cfg Config, st TickerState, b Bead, byName map[string]Agent, now time.Time, auto autonomySnapshot) Thread {
 	th := Thread{Bead: b, Linear: cfg.linearKey(b)}
-	th.Level = cfg.beadMark(b)
+	th.Level = auto.beadMark(cfg, b)
 	if a, ok := byName[agentName(b.ID)]; ok {
 		th.Agent = &a
 	}
@@ -234,7 +403,7 @@ func threadForAt(cfg Config, st TickerState, b Bead, byName map[string]Agent, no
 					pr.Gate, pr.DetailsFresh = nil, false
 				}
 			}
-			policy := tickerMergePolicy(cfg, b, pr)
+			policy := tickerMergePolicyWithAutonomy(cfg, b, pr, auto)
 			pr.Policy = &policy
 			th.PR = &pr
 			th.Checks = summarizeChecksWith(pr.Checks, cfg.IgnoreChecks)
@@ -244,8 +413,17 @@ func threadForAt(cfg Config, st TickerState, b Bead, byName map[string]Agent, no
 		th.Merged = st.MergedPRs[b.ID]
 		th.Runs = st.Runs[b.ID]
 	}
-	th = restoreThreadEvidence(th, st.Threads[b.ID])
-	return th.derive()
+	return restoreThreadEvidence(th, st.Threads[b.ID])
+}
+
+func tickerMergePolicyWithAutonomy(cfg Config, b Bead, pr PR, auto autonomySnapshot) MergePolicy {
+	class, err := cfg.actionClass(b, "merge", "", "")
+	if m := prURL.FindStringSubmatch(pr.URL); m != nil {
+		_, name, _ := strings.Cut(m[1], "/")
+		class = max(class, cfg.Autonomy.MergeClass[name])
+	}
+	level, _ := auto.beadLevel(cfg, b)
+	return mergeTaskPolicy(cfg, b, pr, err == nil && level >= class)
 }
 
 func (t Ticker) refreshPRs(st *TickerState, active []Bead) (map[string]PR, map[string]PR) {
@@ -918,6 +1096,8 @@ func (t Ticker) reconcileNotify(threads []Thread, milestones []desktopMilestone,
 // only this machine's agents, and remote workers never start with bypass.
 func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 	out := map[string]bool{}
+	var auto autonomySnapshot
+	haveAuto := false
 	for _, th := range threads {
 		a := th.Agent
 		// A needs_me worker waits on the operator, and typing /exit into it would read as
@@ -934,7 +1114,12 @@ func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 			t.log.Printf("launch mode of %s: %v", th.Bead.ID, err)
 			continue
 		}
-		if launchedWith(argv, args) != t.cfg.launchBypass(th.Bead, localHost) {
+		if !haveAuto {
+			auto = loadAutonomySnapshot(time.Now())
+			haveAuto = true
+		}
+		lvl, _ := auto.beadLevel(t.cfg, th.Bead)
+		if launchedWith(argv, args) != (lvl == 9) {
 			out[a.Name] = true
 		}
 	}
@@ -1180,17 +1365,21 @@ func runningTool() string {
 	return "shepherd"
 }
 
+func readSocketFile() string {
+	b, err := os.ReadFile(socketFile())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
 // runningSocket is the socket the running ticker follows, "" if it is not
 // running or predates socketFile.
 func runningSocket() string {
 	if runningPID() == 0 {
 		return ""
 	}
-	b, err := os.ReadFile(socketFile())
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
+	return readSocketFile()
 }
 
 func sameSocket(a, b string) bool { return filepath.Clean(a) == filepath.Clean(b) }
@@ -1228,6 +1417,10 @@ func runningPID() int {
 func isTicker(pid int) bool {
 	if pid == os.Getpid() {
 		return true
+	}
+	if raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil && len(raw) > 0 {
+		args := strings.ReplaceAll(strings.TrimRight(string(raw), "\x00"), "\x00", " ")
+		return tickerArgs(args)
 	}
 	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
 	if err != nil {
@@ -1296,10 +1489,13 @@ func tickerRun(cfg Config) error {
 	defer timer.Stop()
 	var lastQuota time.Time
 	routerCfg := cfg
+	var store tickerStateStore
 	for {
-		st := loadState()
-		if err := t.once(&st); err != nil {
-			logger.Printf("tick: %v", err)
+		st := store.load()
+		tickErr := t.once(&st)
+		if tickErr != nil {
+			logger.Printf("tick: %v", tickErr)
+			store.invalidate()
 		}
 		// Keep the pi quota router's extensions, config and snapshot fresh for
 		// sessions already running and new launches; a launch writes them too.
@@ -1309,8 +1505,11 @@ func tickerRun(cfg Config) error {
 			lastQuota = now
 			refreshPiRouter(&routerCfg, loadConfig, now, logger.Printf)
 		}
-		if err := saveState(st); err != nil {
-			logger.Printf("state: %v", err)
+		if tickErr == nil {
+			if _, err := store.save(st); err != nil {
+				logger.Printf("state: %v", err)
+				store.invalidate()
+			}
 		}
 		select {
 		case <-sig:

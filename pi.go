@@ -488,11 +488,12 @@ func (c Config) checkPiVirtualModel(run piRunner, args []string, role, model, ro
 		return fmt.Errorf("pi's %s model %s is registered by quartermaster's pi extension, which only a pi start on this machine loads: set [agents.pi] %s to a physical model for a remote pi", role, model, map[bool]string{true: "coordinator_args", false: "args"}[role == "coordinator"])
 	}
 	provider, id, _ := strings.Cut(model, "/")
-	out, _, err := run(append(slices.Clone(extArgs), "--list-models", id)...)
+	out, _, err := run(append(slices.Clone(extArgs), "--list-models")...)
 	if err != nil {
 		return fmt.Errorf("pi: %w (is pi installed?)", err)
 	}
-	if !piListed(out, provider, id) {
+	listing := parsePiListing(out)
+	if !listing.has(provider, id) {
 		return fmt.Errorf("pi doesn't list the %s model %s even with quartermaster's extension loaded (a pi too old for virtual models, which need pi 1.6?): check `pi --version`, or set [agents.pi] %s to a physical model", role, model, map[bool]string{true: "coordinator_args", false: "args"}[role == "coordinator"])
 	}
 	rc := c.routerConfig()
@@ -506,15 +507,12 @@ func (c Config) checkPiVirtualModel(run piRunner, args []string, role, model, ro
 				p, mid = "", physical
 			}
 		}
-		out, _, err := run(append(slices.Clone(extArgs), "--list-models", mid)...)
-		if err != nil {
-			return fmt.Errorf("pi: %w (is pi installed?)", err)
-		}
-		if piListed(out, p, mid) {
+		if listing.has(p, mid) {
 			return nil
 		}
 	}
 	var errs []string
+	authMissing := map[string]bool{}
 	for _, physical := range chain {
 		p, mid, _, ok := parsePiPhysicalModel(physical)
 		base := physical
@@ -523,7 +521,7 @@ func (c Config) checkPiVirtualModel(run piRunner, args []string, role, model, ro
 		} else if pp, _, hasSlash := strings.Cut(physical, "/"); hasSlash {
 			p = pp
 		}
-		errs = append(errs, fmt.Sprintf("%s: %v", physical, explainMissingPiModel(run, role, base, p)))
+		errs = append(errs, fmt.Sprintf("%s: %v", physical, explainMissingPiModelCached(run, role, base, p, authMissing)))
 	}
 	return fmt.Errorf("%s has no usable physical model in [%s]: %s", model, strings.Join(chain, ", "), strings.Join(errs, "; "))
 }
@@ -544,9 +542,19 @@ func checkPiPhysicalModel(run piRunner, args []string, role, model string) error
 }
 
 func explainMissingPiModel(run piRunner, role, model, provider string) error {
+	return explainMissingPiModelCached(run, role, model, provider, map[string]bool{})
+}
+
+func explainMissingPiModelCached(run piRunner, role, model, provider string, authMissing map[string]bool) error {
 	fix := fmt.Sprintf("set [agents.pi] %s to a model `pi --list-models` shows", map[bool]string{true: "coordinator_args", false: "args"}[role == "coordinator"])
 	if provider != "" {
-		if _, code, err := run("auth", "check", "--provider", provider); err == nil && code != 0 {
+		missing, checked := authMissing[provider]
+		if !checked {
+			_, code, err := run("auth", "check", "--provider", provider)
+			missing = err == nil && code != 0
+			authMissing[provider] = missing
+		}
+		if missing {
 			return fmt.Errorf("pi has no credentials for %s, so it can't run the %s model %s: sign in with `pi auth login %s`, or %s", provider, role, model, provider, fix)
 		}
 	}
@@ -568,15 +576,41 @@ func piExtensionArgs(args []string) []string {
 	return out
 }
 
-// piListed reports whether `pi --list-models` output has a row for the
-// model: provider and model are its first two columns.
-func piListed(out []byte, provider, id string) bool {
+type piModelKey struct {
+	provider string
+	model    string
+}
+
+type piModelListing struct {
+	byPair  map[piModelKey]bool
+	byModel map[string]bool
+}
+
+func parsePiListing(out []byte) piModelListing {
+	l := piModelListing{
+		byPair:  map[piModelKey]bool{},
+		byModel: map[string]bool{},
+	}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
-		if len(f) >= 2 && f[1] == id && (provider == "" || f[0] == provider) {
-			return true
+		if len(f) >= 2 {
+			l.byPair[piModelKey{provider: f[0], model: f[1]}] = true
+			l.byModel[f[1]] = true
 		}
 	}
-	return false
+	return l
+}
+
+func (l piModelListing) has(provider, id string) bool {
+	if provider == "" {
+		return l.byModel[id]
+	}
+	return l.byPair[piModelKey{provider: provider, model: id}]
+}
+
+// piListed reports whether `pi --list-models` output has a row for the
+// model: provider and model are its first two columns.
+func piListed(out []byte, provider, id string) bool {
+	return parsePiListing(out).has(provider, id)
 }
