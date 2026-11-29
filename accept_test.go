@@ -325,11 +325,12 @@ func TestRunVerifierCustomCommandTimeoutKillsHelpers(t *testing.T) {
 	dir := t.TempDir()
 	stub := filepath.Join(dir, "hang.sh")
 	quotedDir := shellQuote(dir)
-	script := "#!/bin/sh\n(sleep 0.20; printf escaped > " + quotedDir + "/escaped) &\nprintf '%s\\n' \"$!\" > " + quotedDir + "/helper.pid\nwait\n"
+	script := "#!/bin/sh\n(sleep 0.40; printf escaped > " + quotedDir + "/escaped) &\nprintf '%s\\n' \"$!\" > " + quotedDir + "/helper.pid\nwait\n"
 	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	_, err := runVerifierContext(ctx, VerifierConfig{Command: []string{stub}}, dir, "prompt")
 	if err == nil || errors.Is(err, errVerifierOutput) {
@@ -354,7 +355,9 @@ func TestRunVerifierCustomCommandTimeoutKillsHelpers(t *testing.T) {
 	if !dead {
 		t.Fatalf("helper pid %d survived custom verifier timeout", helperPID)
 	}
-	time.Sleep(180 * time.Millisecond)
+	if rem := 450*time.Millisecond - time.Since(start); rem > 0 {
+		time.Sleep(rem)
+	}
 	if _, err := os.Stat(filepath.Join(dir, "escaped")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("helper survived custom verifier timeout")
 	}
