@@ -156,11 +156,7 @@ const digestOnlyLevel = 7
 func notifyDesktop(title, body string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "notify-send", "--app-name", toolName, title, body).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return sendDesktopNotification(ctx, title, body)
 }
 
 // sendSlack posts msg through an incoming webhook, or as a bot to a channel
@@ -249,7 +245,7 @@ const (
 	digestTimer   = "quartermaster-digest.timer"
 )
 
-func userUnitDir() string { return filepath.Join(configBase(), "systemd", "user") }
+func userUnitDir() string { return defaultPlatform.userServiceDir() }
 
 // unitDropIn is a user unit's machine-specific part, written by `quartermaster
 // <by>`: where bd's database is and a PATH that finds bd, gh and notify-send,
@@ -276,92 +272,126 @@ func systemdQuote(s string) string {
 // mise's shims, if there are any, then the system directories. A version
 // manager's install directory goes away on upgrade; its shims stay.
 func digestSearchPath(lookPath func(string) (string, error), shims string) []string {
+	return digestSearchPathOn(defaultPlatform, lookPath, shims)
+}
+
+func digestSearchPathOn(p platformEnv, lookPath func(string) (string, error), shims string) []string {
+	p = p.withDefaults()
+	tools := []string{"bd", "gh", "herdr", "notify-send", "git"}
+	defaults := []string{"/usr/local/bin", "/usr/bin", "/bin"}
+	if p.goos == "darwin" {
+		tools = []string{"bd", "gh", "herdr", "osascript", "git"}
+		defaults = []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}
+	}
 	var dirs []string
-	for _, tool := range []string{"bd", "gh", "herdr", "notify-send", "git"} {
-		if p, err := lookPath(tool); err == nil {
-			dirs = append(dirs, filepath.Dir(p))
+	for _, tool := range tools {
+		if bin, err := lookPath(tool); err == nil {
+			dirs = append(dirs, filepath.Dir(bin))
 		}
 	}
 	if fi, err := os.Stat(shims); err == nil && fi.IsDir() {
 		dirs = append(dirs, shims)
 	}
-	return dedupe(append(dirs, "/usr/local/bin", "/usr/bin", "/bin"))
+	return dedupe(append(dirs, defaults...))
 }
 
 func miseShims() string {
-	if d := os.Getenv("MISE_DATA_DIR"); d != "" {
+	return miseShimsOn(defaultPlatform)
+}
+
+func miseShimsOn(p platformEnv) string {
+	p = p.withDefaults()
+	if d := p.getenv("MISE_DATA_DIR"); d != "" {
 		return filepath.Join(d, "shims")
 	}
-	home, _ := os.UserHomeDir()
+	home, _ := p.homeDir()
 	return filepath.Join(home, ".local", "share", "mise", "shims")
 }
 
-// digestInstall writes the digest's systemd user units and drop-in into dir
-// and starts the hourly timer through systemctl.
+// digestInstall writes the digest's background service (systemd user units on
+// Linux, LaunchAgent plist on macOS) into dir and activates it.
 func digestInstall(cfg Config, dir string, lookPath func(string) (string, error), systemctl func(args ...string) error) ([]string, error) {
-	if err := installedBinary(); err != nil {
-		return nil, err
-	}
-	var lines []string
-	for _, name := range []string{digestService, digestTimer} {
-		b, err := digestUnits.ReadFile("systemd/" + name)
-		if err != nil {
-			return lines, err
-		}
-		if err := writeAtomic(filepath.Join(dir, name), b); err != nil {
-			return lines, err
-		}
-		lines = append(lines, "wrote "+filepath.Join(dir, name))
-	}
-	dropIn := filepath.Join(dir, digestService+".d", toolName+".conf")
-	if err := writeAtomic(dropIn, []byte(unitDropIn("digest install", cfg.BeadsDir, digestSearchPath(lookPath, miseShims())))); err != nil {
-		return lines, err
-	}
-	lines = append(lines, "wrote "+dropIn)
-	for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", digestTimer}} {
-		if err := systemctl(args...); err != nil {
-			return lines, err
-		}
-		lines = append(lines, "systemctl --user "+strings.Join(args, " "))
-	}
-	return lines, nil
+	return digestInstallOn(defaultPlatform, cfg, dir, lookPath, systemctl)
 }
 
-// digestUninstall stops the timer and removes what digestInstall wrote.
-func digestUninstall(dir string, systemctl func(args ...string) error) ([]string, error) {
-	var lines []string
-	if err := systemctl("disable", "--now", digestTimer); err == nil {
-		lines = append(lines, "systemctl --user disable --now "+digestTimer)
-	}
-	for _, p := range []string{
-		filepath.Join(dir, digestService+".d", toolName+".conf"),
-		filepath.Join(dir, digestService),
-		filepath.Join(dir, digestTimer),
-	} {
-		if err := os.Remove(p); err == nil {
-			lines = append(lines, "removed "+p)
-		} else if !os.IsNotExist(err) {
+func digestInstallOn(p platformEnv, cfg Config, dir string, lookPath func(string) (string, error), serviceCtl func(args ...string) error) ([]string, error) {
+	p = p.withDefaults()
+	switch p.goos {
+	case "linux":
+		if _, err := installedBinaryOn(p); err != nil {
+			return nil, err
+		}
+		var lines []string
+		for _, name := range []string{digestService, digestTimer} {
+			b, err := digestUnits.ReadFile("systemd/" + name)
+			if err != nil {
+				return lines, err
+			}
+			if err := writeAtomic(filepath.Join(dir, name), b); err != nil {
+				return lines, err
+			}
+			lines = append(lines, "wrote "+filepath.Join(dir, name))
+		}
+		dropIn := filepath.Join(dir, digestService+".d", toolName+".conf")
+		if err := writeAtomic(dropIn, []byte(unitDropIn("digest install", cfg.BeadsDir, digestSearchPathOn(p, lookPath, miseShimsOn(p))))); err != nil {
 			return lines, err
 		}
+		lines = append(lines, "wrote "+dropIn)
+		for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", digestTimer}} {
+			if err := serviceCtl(args...); err != nil {
+				return lines, err
+			}
+			lines = append(lines, "systemctl --user "+strings.Join(args, " "))
+		}
+		return lines, nil
+	case "darwin":
+		return p.installLaunchAgent(launchdDigestTmpl, launchdDigestLabel, cfg, dir, digestSearchPathOn(p, lookPath, miseShimsOn(p)), "quartermaster-digest.log", serviceCtl)
+	default:
+		return nil, fmt.Errorf("digest install: unsupported OS %q (supported: linux, darwin)", p.goos)
 	}
-	_ = os.Remove(filepath.Join(dir, digestService+".d"))
-	return lines, systemctl("daemon-reload")
+}
+
+// digestUninstall stops the scheduled digest and removes what digestInstall wrote.
+func digestUninstall(dir string, systemctl func(args ...string) error) ([]string, error) {
+	return digestUninstallOn(defaultPlatform, dir, systemctl)
+}
+
+func digestUninstallOn(p platformEnv, dir string, serviceCtl func(args ...string) error) ([]string, error) {
+	p = p.withDefaults()
+	switch p.goos {
+	case "linux":
+		var lines []string
+		if err := serviceCtl("disable", "--now", digestTimer); err == nil {
+			lines = append(lines, "systemctl --user disable --now "+digestTimer)
+		}
+		for _, path := range []string{
+			filepath.Join(dir, digestService+".d", toolName+".conf"),
+			filepath.Join(dir, digestService),
+			filepath.Join(dir, digestTimer),
+		} {
+			if err := os.Remove(path); err == nil {
+				lines = append(lines, "removed "+path)
+			} else if !os.IsNotExist(err) {
+				return lines, err
+			}
+		}
+		_ = os.Remove(filepath.Join(dir, digestService+".d"))
+		return lines, serviceCtl("daemon-reload")
+	case "darwin":
+		return p.uninstallLaunchAgent(launchdDigestLabel, dir, serviceCtl)
+	default:
+		return nil, fmt.Errorf("digest uninstall: unsupported OS %q (supported: linux, darwin)", p.goos)
+	}
 }
 
 // installedBinary checks for the ~/.local/bin link the units run.
 func installedBinary() error {
-	home, _ := os.UserHomeDir()
-	bin := filepath.Join(home, ".local", "bin", toolName)
-	if _, err := os.Stat(bin); err != nil {
-		return fmt.Errorf("%s is missing; run `quartermaster configure` first", bin)
-	}
-	return nil
+	_, err := installedBinaryOn(defaultPlatform)
+	return err
 }
 
+// systemctlUser invokes the OS user service manager (`systemctl --user` on
+// Linux, `launchctl` on macOS).
 func systemctlUser(args ...string) error {
-	out, err := exec.Command("systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("systemctl --user %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return defaultPlatform.serviceControl(args...)
 }

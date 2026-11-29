@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"time"
 )
@@ -191,7 +190,7 @@ func headlessWatch(cfg Config, out io.Writer) error {
 			return err
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err := exec.CommandContext(ctx, "notify-send", "Quartermaster", "A coordination milestone needs readback. Run quartermaster headless reports.").Run()
+		err := sendDesktopNotification(ctx, "Quartermaster", "A coordination milestone needs readback. Run quartermaster headless reports.")
 		cancel()
 		state := "submitted"
 		if err != nil {

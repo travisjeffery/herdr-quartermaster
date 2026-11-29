@@ -1631,7 +1631,11 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 
 func (m *board) copied(text, done string) string {
 	if err := m.env.copy(text); err != nil {
-		return "wl-copy: " + err.Error()
+		msg := err.Error()
+		if strings.HasPrefix(msg, "clipboard:") {
+			return msg
+		}
+		return "clipboard: " + msg
 	}
 	return done
 }

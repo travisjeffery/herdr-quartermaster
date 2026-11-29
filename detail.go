@@ -801,11 +801,9 @@ func wrap(s string, w int) []string {
 
 // openURL hands u to the desktop's opener without waiting on it.
 func openURL(u string) string {
-	cmd := exec.Command("xdg-open", u)
-	if err := cmd.Start(); err != nil {
-		return "xdg-open: " + err.Error()
+	if err := defaultPlatform.openURL(u); err != nil {
+		return err.Error()
 	}
-	go cmd.Wait()
 	return "opened " + u
 }
 
