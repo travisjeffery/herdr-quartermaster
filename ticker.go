@@ -190,7 +190,7 @@ func threadFor(cfg Config, st TickerState, b Bead, byName map[string]Agent) Thre
 }
 
 func threadForAt(cfg Config, st TickerState, b Bead, byName map[string]Agent, now time.Time) Thread {
-	th := Thread{Bead: b, Linear: linearKey(b, cfg.LinearPrefixes)}
+	th := Thread{Bead: b, Linear: cfg.linearKey(b)}
 	th.Level = cfg.beadMark(b)
 	if a, ok := byName[agentName(b.ID)]; ok {
 		th.Agent = &a

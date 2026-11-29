@@ -347,6 +347,14 @@ func sectionFor(s ThreadState) Section {
 // buildDigest sorts every open bead into its section and notes what changed
 // since prev. It returns the state to remember for the next run.
 func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.Time) (Digest, digestState) {
+	cfg := in.cfg
+	if len(prefixes) > 0 && len(cfg.LinearPrefixes) == 0 {
+		cfg.LinearPrefixes = prefixes
+	}
+	return buildDigestFor(in, prev, cfg, now)
+}
+
+func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time) (Digest, digestState) {
 	d := Digest{At: now, Sections: map[Section][]DigestItem{}, Total: len(in.open)}
 	byID := map[string]Bead{}
 	for _, b := range in.open {
@@ -415,7 +423,7 @@ func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.
 		}
 		item := DigestItem{
 			State: state, Bead: b, Section: s, PR: pr, OpenPRs: open, Blockers: blockers, Agent: state.Agent,
-			Linear: linearKey(b, prefixes), Stale: state.stale(now),
+			Linear: cfg.linearKey(b), Stale: state.stale(now),
 		}
 		if s == SecNeedsYou {
 			if parked, kind, until := classifyNeedsYou(in.cfg, th, in.snoozes, now); parked {

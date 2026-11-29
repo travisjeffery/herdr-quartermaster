@@ -145,6 +145,7 @@ func (f *fakeVerify) env() verifyEnv {
 // auto-closes unless autoClose.
 func vcfg(autoClose bool) Config {
 	c := defaultConfig()
+	c.Tracker = trackerLinear
 	c.Autonomy.Level = classHousekeeping
 	if !autoClose {
 		c.Autonomy.Level--
@@ -592,14 +593,15 @@ func TestWorkRemainsWeakensMergedPRs(t *testing.T) {
 }
 
 func TestDuplicateIgnoresFamilySharingAKey(t *testing.T) {
+	cfg := Config{Tracker: trackerLinear}
 	b := Bead{ID: "backend-cw9f.12", Title: "c-p0p3o7: find what sends the SRV lookups", Parent: "backend-cw9f", Notes: "Linear: INF-1140"}
 	sib := Bead{ID: "backend-cw9f.11", Title: "INF-1140: capture CoreDNS NXDOMAIN names", Parent: "backend-cw9f", Status: StatusClosed}
-	if ev := duplicateEvidence(b, "INF-1140", []Bead{sib}, nil); len(ev) != 0 {
+	if ev := duplicateEvidence(cfg, b, "INF-1140", []Bead{sib}); len(ev) != 0 {
 		t.Fatalf("sibling sharing INF-1140 is a duplicate: %+v", ev)
 	}
 	other := sib
 	other.ID, other.Parent = "backend-zzzz", ""
-	if ev := duplicateEvidence(b, "INF-1140", []Bead{other}, nil); len(ev) != 1 {
+	if ev := duplicateEvidence(cfg, b, "INF-1140", []Bead{other}); len(ev) != 1 {
 		t.Fatalf("unrelated closed bead with INF-1140 is not a duplicate: %+v", ev)
 	}
 }
@@ -833,4 +835,103 @@ func TestSharedRefsAndFamilyDuplicatesDontCount(t *testing.T) {
 	if len(f.events) != 0 {
 		t.Fatalf("events = %+v, want no flag from an umbrella PR or a family member's close", f.events)
 	}
+}
+
+func TestVerifyOptInLinear(t *testing.T) {
+	jiraBead := Bead{
+		ID:        "app-jira",
+		Title:     "PROJ-123: Migrate billing webhooks",
+		Status:    StatusOpen,
+		Type:      "task",
+		Notes:     "Linear: ENG-42",
+		CreatedAt: vNow.Add(-14 * 24 * time.Hour),
+		UpdatedAt: vNow.Add(-14 * 24 * time.Hour),
+	}
+	closedSameKey := Bead{
+		ID:          "app-other",
+		Title:       "PROJ-123: Different closed task",
+		Status:      StatusClosed,
+		CloseReason: "done",
+		Notes:       "Linear: ENG-42",
+	}
+
+	t.Run("empty config never calls linear api or flags key duplicates", func(t *testing.T) {
+		f := newFake(jiraBead)
+		f.closedB = []Bead{closedSameKey}
+		f.linErr = errors.New("linear api must not be invoked")
+		st := TickerState{}
+		cfg := defaultConfig()
+		lines := pass(t, f, cfg, &st, vNow)
+		if f.calls["linear"] != 0 {
+			t.Fatalf("linear calls = %d, want 0", f.calls["linear"])
+		}
+		for _, l := range lines {
+			if strings.Contains(l, "Linear unavailable") {
+				t.Errorf("unexpected Linear warning: %q", l)
+			}
+		}
+		if len(f.events) != 0 {
+			t.Errorf("events = %+v, want none when Linear is disabled", f.events)
+		}
+		if m := st.Verified[jiraBead.ID]; m.Linear != "" || len(m.Evidence) != 0 {
+			t.Errorf("mark = %+v, want empty Linear sig and no evidence", m)
+		}
+	})
+
+	t.Run("tracker none disables linear even with prefixes and workspace and clears stale evidence", func(t *testing.T) {
+		f := newFake(jiraBead)
+		f.closedB = []Bead{closedSameKey}
+		f.linErr = errors.New("linear api must not be invoked")
+		st := TickerState{
+			Verified: map[string]VerifyMark{
+				jiraBead.ID: {
+					At:       vNow.Add(-time.Hour),
+					FullAt:   vNow.Add(-time.Hour),
+					Updated:  jiraBead.UpdatedAt,
+					Linear:   "ENG-42=completed@u1",
+					Evidence: map[string]evidence{evLinear: {Class: evLinear, Detail: "ENG-42 is Done"}},
+				},
+			},
+		}
+		cfg := defaultConfig()
+		cfg.Tracker = "none"
+		cfg.LinearPrefixes = []string{"PROJ", "ENG"}
+		cfg.LinearWorkspace = "acme"
+		lines := pass(t, f, cfg, &st, vNow)
+		if f.calls["linear"] != 0 {
+			t.Fatalf("linear calls = %d, want 0", f.calls["linear"])
+		}
+		for _, l := range lines {
+			if strings.Contains(l, "Linear unavailable") {
+				t.Errorf("unexpected Linear warning: %q", l)
+			}
+		}
+		if m := st.Verified[jiraBead.ID]; m.Linear != "" || m.Evidence[evLinear].Class != "" {
+			t.Errorf("stale Linear evidence was not cleared: %+v", m)
+		}
+	})
+
+	t.Run("unset tracker with linear_prefixes or linear_workspace preserves linear lookup", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  Config
+		}{
+			{"linear_prefixes", func() Config { c := defaultConfig(); c.LinearPrefixes = []string{"ENG"}; return c }()},
+			{"linear_workspace", func() Config { c := defaultConfig(); c.LinearWorkspace = "acme"; return c }()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFake(jiraBead)
+				f.issues["ENG-42"] = linearIssue{Key: "ENG-42", State: "completed", Name: "Done", Updated: "u1"}
+				f.issues["PROJ-123"] = linearIssue{Key: "PROJ-123", State: "completed", Name: "Done", Updated: "u1"}
+				st := TickerState{}
+				pass(t, f, tc.cfg, &st, vNow)
+				if f.calls["linear"] != 1 {
+					t.Fatalf("linear calls = %d, want 1", f.calls["linear"])
+				}
+				if _, ok := st.Verified[jiraBead.ID].Evidence[evLinear]; !ok {
+					t.Errorf("expected linear evidence in %+v", st.Verified[jiraBead.ID])
+				}
+			})
+		}
+	})
 }
