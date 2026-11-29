@@ -83,7 +83,7 @@ func TestCoordinatorGuidePointsAtCheck(t *testing.T) {
 		"a question of taste or voice, involves other people",
 		"it never widens a task or\n  authorizes an action, at any level",
 		"A classifier denial (a prompt counting down to an\n    automatic deny) is class 9",
-		"--action merge` passes; otherwise tell TJ",
+		"--action merge` passes; otherwise tell the operator",
 	} {
 		if !strings.Contains(g, want) {
 			t.Errorf("guide missing %q", want)

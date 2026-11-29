@@ -604,11 +604,11 @@ func helpLinesFor(v boardView) []string {
 		"  N         create top-level bead (repo/role) +   create child task  @  ask coord",
 		"  U 0-9     autonomy level: U cycles 2 4 7, a digit sets it (confirms; 8 and 9",
 		"            ask how long); the worker is told when idle. L4 on a row is its level",
-		"  C         close --by TJ (single or marked)  d   resolve worktree (never --force)",
+		"  C         close --by human (single/marked)  d   resolve worktree (never --force)",
 		"  o l       open PR / Linear (OSC 52 over SSH) y p copy id / RUN command (OSC 52)",
 		"",
 		"Mouse/touch (SGR 1006): tap/click rows or answer options, wheel to scroll.",
-		"Approval prompts verify --expect <hash> --by TJ; native RPC viewing is read-only.",
+		"Approval prompts verify --expect <hash> --by <operator>; native RPC viewing is read-only.",
 	}
 }
 

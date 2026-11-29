@@ -78,7 +78,7 @@ Usage:
                                                        --force also removes an open or dirty one
   quartermaster close <bead> --reason R [--by WHO]     close a bead; one with steps after its merge (rolling-out,
                                                        runs noted) or no PR must first pass a read-only verifier
-                                                       against its ## Acceptance criteria; TJ's close skips it
+                                                       against its ## Acceptance criteria; the operator's close skips it
   quartermaster sweep [--yes]                          list finished linked worktrees; --yes removes the safe ones
   quartermaster resume [<bead>...] [--agent K]         restart exited agents in their worktrees, continuing
                 [--by WHO]                             their last conversation (all resumable if none given)
@@ -102,7 +102,7 @@ Usage:
                 [--for D]                              workers; - goes back to the global/config level;
                                                        8 needs --for (default 4h), 9 only on beads with --for
   quartermaster autonomy check <bead> [--class N]      exit 0 only if the bead may take a step of class N
-                [--action A [--target T]] [--probe]    (or action A, on target T) without TJ right now;
+                [--action A [--target T]] [--probe]    (or action A, on target T) without the operator right now;
                 [--amount USD[/month]]                 --action spend is class 4 up to $500, one charge or
                                                        per month, else 7 (7 too with no --amount); --probe
                                                        is read-only (never journals or trips the breaker)
@@ -115,9 +115,9 @@ Usage:
                                                        its options and a hash that names it
   quartermaster answer <bead> <choice> --expect HASH   answer a live approval prompt (or a bead's structured
                 [--question] [--by WHO] [--class N]    needs_me question with --question) only if it still
-                [--reason R]                           has HASH; enforces the autonomy dial when --by != TJ
+                [--reason R]                           has HASH; enforces the autonomy dial when --by is not the operator
   quartermaster tap links <bead>                       signed one-time links (options + free text) that answer
-                                                       the bead's prompt or needs_me question as TJ when tapped
+                                                       the bead's prompt or needs_me question as the operator when tapped
                                                        from an allowed phone (needs [tap] enabled; the ticker
                                                        serves them, and adds them to the prompt's or question's
                                                        inbox event)
@@ -133,13 +133,14 @@ Usage:
   quartermaster plan check <file|->                    classify an execution plan (JSON: bead, steps of op, target,
                                                        args, pre) by its highest step, store it under its SHA-256
                                                        digest and approve it for 1h if the bead's level reaches it;
-                                                       else exit nonzero naming the digest for TJ
-  quartermaster plan approve <digest> --by TJ [--for D] TJ's approval of a checked plan (default 1h)
+                                                       else exit nonzero naming the digest for the operator
+  quartermaster plan approve <digest> --by <op> [--for D]
+                                                       operator's approval of a checked plan (default 1h)
   quartermaster plan status <digest>                   a checked plan, its classes, its approval and its run
   quartermaster plan run <file|->                      send a plan to the executor on its bead's socket
                                                        ($QUARTERMASTER_EXEC_SOCKET): checked unless approved, then
                                                        run step by step; exit 0 only when every step is done
-  quartermaster plan resume <digest>                   the executor continues a stopped plan (after TJ approves it)
+  quartermaster plan resume <digest>                   the executor continues a stopped plan (after the operator approves it)
   quartermaster card ask <bead> (--file F | --question Q --option A --option B --class N [...])
                                                        write a structured question card, mirror QUESTION:/OPTIONS:/CLASS:, set needs_me
   quartermaster card milestone <bead> --phase P --summary S [--status info|ok|warn|blocked] [...]
@@ -151,8 +152,8 @@ Usage:
                                                        start a durable rollout workflow (pr-merge-verify, iac-rollout, or custom spec)
   quartermaster workflow status [<id|bead>] [--json]   show workflow status and step history
   quartermaster workflow advance|resume <id> [--json]  idempotently advance or crash-resume a workflow
-  quartermaster workflow approve <id> --step N --by TJ [--for 1h]
-                                                       record a digest-bound TJ approval for a waiting step and resume
+  quartermaster workflow approve <id> --step N --by <op> [--for 1h]
+                                                       record a digest-bound operator approval for a waiting step and resume
   quartermaster workflow cancel <id> [--reason R]      cancel an active workflow
   quartermaster job submit [--key K] [--by WHO] [--why W] [--json] -- <VERB> [<target> ...]
                                                        durably enqueue an async coordinator request; returns job ID immediately
@@ -170,7 +171,7 @@ Usage:
   quartermaster version
 
 K is the agent kind: claude, codex, muse, pi or agy; dispatch and focus also take auto.
-WHO is who decided: coordinator (the default), worker (close) or TJ. Without --by TJ, dispatch, resume,
+WHO is who decided: coordinator (the default), worker (close) or human (or configured operator). Without --by human, dispatch, resume,
 stale --release and answer refuse a step above the bead's autonomy level and note
 the ones they take ("AUTO: [coordinator L4 C3] ...").
 `
@@ -328,7 +329,7 @@ func run(args []string) error {
 	queueFlag := fs.Bool("queue", false, "board: open directly in the Needs You Decision Queue")
 	jsonFlag := fs.Bool("json", false, "context, digest, inbox, show, memory, roles: emit JSON output")
 	reasonFlag := fs.String("reason", "", "close: what shipped and how it was verified")
-	by := fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone but TJ needs the bead's autonomy level to reach the step's class")
+	by := fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class")
 	pos, err := interspersed(fs, rest)
 	if err != nil {
 		return err
@@ -375,7 +376,7 @@ func run(args []string) error {
 			h.Notify("quartermaster: no bead", err.Error())
 			return err
 		}
-		msg, err := dispatch(cfg, h, id, DispatchOpts{Kind: *kind, Role: *roleFlag, Focus: true, By: "TJ"}) // focus is TJ's key, never the coordinator's
+		msg, err := dispatch(cfg, h, id, DispatchOpts{Kind: *kind, Role: *roleFlag, Focus: true, By: cfg.operatorName()}) // focus is the operator's key, never the coordinator's
 		if err != nil {
 			h.Notify("quartermaster: "+id, err.Error())
 			return err
@@ -480,7 +481,7 @@ func run(args []string) error {
 		fmt.Println(msg)
 	case "close":
 		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|TJ]")
+			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|%s]", cfg.operatorName())
 		}
 		return closeBead(cfg, liveCloseEnv(cfg), pos[0], *reasonFlag, *by, os.Stdout)
 	case "sweep":
@@ -535,7 +536,7 @@ func run(args []string) error {
 		fmt.Println(msg)
 	case "answer":
 		if len(pos) != 2 {
-			return fmt.Errorf("usage: quartermaster answer <bead> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|TJ] [--class N] [--reason R]")
+			return fmt.Errorf("usage: quartermaster answer <bead> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|%s] [--class N] [--reason R]", cfg.operatorName())
 		}
 		var (
 			msg string

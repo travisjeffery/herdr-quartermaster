@@ -361,6 +361,7 @@ func councilContextLine(id string) string {
 // fan-in, anonymization, attribution, and auto-cleanup are fully testable
 // without live bd, herdr, or worker processes.
 type councilEnv struct {
+	cfg            Config
 	show           func(id string) (Bead, error)
 	note           func(id, text string) error
 	createBead     func(opts BeadCreateOpts) (Bead, error)
@@ -379,6 +380,7 @@ func liveCouncilEnv(cfg Config, h Herdr, logf func(string, ...any)) councilEnv {
 	hh := h.on(cfg.coordSocket())
 	bd := Beads{}
 	return councilEnv{
+		cfg:        cfg,
 		show:       bd.Show,
 		note:       bd.Note,
 		createBead: bd.Create,
@@ -636,7 +638,7 @@ func cleanCouncilArtifacts(id string) error {
 }
 
 // startCouncil initiates a planning council for bead id: enforces Class 3
-// autonomy (unless --by TJ), refuses duplicate active councils, spawns isolated
+// autonomy (unless --by <operator>), refuses duplicate active councils, spawns isolated
 // worktree-free sibling helper beads for every member, and persists durable
 // state under <state>/councils/<bead>/state.json.
 func startCouncil(cfg Config, env councilEnv, id string, opts CouncilStartOpts) (CouncilStartResult, error) {
@@ -678,8 +680,11 @@ func startCouncil(cfg Config, env councilEnv, id string, opts CouncilStartOpts) 
 		by = "coordinator"
 	}
 
+	if env.cfg.Operator == "" && cfg.Operator != "" {
+		env.cfg = cfg
+	}
 	var autoPrefix string
-	if env.enforce != nil && by != "TJ" {
+	if env.enforce != nil && !cfg.isOperator(by) {
 		prefix, eerr := env.enforce(target, "dispatch", by)
 		if eerr != nil {
 			return CouncilStartResult{}, eerr
@@ -762,7 +767,7 @@ func startCouncil(cfg Config, env councilEnv, id string, opts CouncilStartOpts) 
 		m.StartedAt = now
 		if env.dispatchHelper != nil {
 			// Autonomy Class 3 was already enforced once for this council start.
-			if _, derr := env.dispatchHelper(created.ID, m.Role, "TJ"); derr != nil {
+			if _, derr := env.dispatchHelper(created.ID, m.Role, cfg.operatorName()); derr != nil {
 				m.Status = councilRunFailed
 				m.Error = derr.Error()
 				warnings = append(warnings, fmt.Sprintf("member %s (%s) dispatch failed: %v", m.Role, created.ID, derr))
@@ -784,7 +789,7 @@ func startCouncil(cfg Config, env councilEnv, id string, opts CouncilStartOpts) 
 		if st.AutoCleanup {
 			cleanupBy := by
 			if autoPrefix != "" {
-				cleanupBy = "TJ"
+				cleanupBy = cfg.operatorName()
 			}
 			cleanupCouncilHelpers(env, &st, "Council start failed for "+id+": "+st.FailureReason, cleanupBy, now)
 		}
@@ -1116,7 +1121,7 @@ func cleanupCouncilHelpers(env councilEnv, st *CouncilState, closeReason, by str
 		return nil, nil, ""
 	}
 
-	skipEnforce := by == "TJ" || st.StartedBy == "TJ"
+	skipEnforce := env.cfg.isOperator(by) || env.cfg.isOperator(st.StartedBy)
 	var closedIDs, resolvedIDs, msgs []string
 	for _, helperID := range targets {
 		if helperID == "" || helperID == st.Bead || env.show == nil {
@@ -1251,7 +1256,7 @@ func cancelCouncil(env councilEnv, id, by string) (CouncilCancelResult, error) {
 	}
 
 	var autoPrefix string
-	if env.enforce != nil && by != "TJ" && env.show != nil {
+	if env.enforce != nil && !env.cfg.isOperator(by) && env.show != nil {
 		target, serr := env.show(id)
 		if serr != nil {
 			return CouncilCancelResult{}, serr
@@ -1277,11 +1282,11 @@ func cancelCouncil(env councilEnv, id, by string) (CouncilCancelResult, error) {
 	}
 
 	closeReason := fmt.Sprintf("Planning council canceled for %s", id)
-	// On explicit cancel, pass "TJ" to helper cleanup when we already enforced
+	// On explicit cancel, pass the operator identity to helper cleanup when we already enforced
 	// Class 3 above so cleanup never double-charges the budget.
 	cleanupBy := by
 	if autoPrefix != "" {
-		cleanupBy = "TJ"
+		cleanupBy = env.cfg.operatorName()
 	}
 	closed, resolved, cleanupMsg := cleanupCouncilHelpers(env, &st, closeReason, cleanupBy, now)
 	if err := saveCouncil(st); err != nil {
@@ -1598,7 +1603,7 @@ func reconcileFanoutCouncil(cfg Config, env councilEnv, id string, now time.Time
 		return fmt.Sprintf("council %s canceled: target bead closed", id)
 	}
 
-	if st.StartedBy != "TJ" && env.enforce != nil {
+	if !cfg.isOperator(st.StartedBy) && env.enforce != nil {
 		if _, eerr := env.enforce(target, "dispatch", "ticker"); eerr != nil {
 			if env.logf != nil {
 				env.logf("council %s fan-in deferred: %v", id, eerr)
@@ -1647,7 +1652,7 @@ func reconcileFanoutCouncil(cfg Config, env councilEnv, id string, now time.Time
 	}
 
 	if env.dispatchHelper != nil {
-		if _, derr := env.dispatchHelper(chairID, st.Chair.Role, "TJ"); derr != nil {
+		if _, derr := env.dispatchHelper(chairID, st.Chair.Role, cfg.operatorName()); derr != nil {
 			st.Chair.Error = derr.Error()
 			st.UpdatedAt = now
 			_ = saveCouncil(st)
@@ -1780,7 +1785,7 @@ func councilCmd(cfg Config, env councilEnv, args []string, stdin io.Reader, out 
 		timeoutRaw := fs.String("timeout", "", "fan-out deadline duration (e.g. 20m)")
 		anonymize := fs.Bool("anonymize", true, "anonymize member plans as Plan A..N for blind chair synthesis")
 		autoCleanup := fs.Bool("auto-cleanup", true, "automatically close and resolve helper beads after synthesis")
-		by := fs.String("by", "coordinator", "actor starting council (coordinator, inbox-runner, TJ)")
+		by := fs.String("by", "coordinator", "actor starting council (coordinator, inbox-runner, human)")
 		asJSON := fs.Bool("json", false, "emit JSON output")
 		pos, err := interspersed(fs, rest)
 		if err != nil {
@@ -1946,7 +1951,7 @@ func councilCmd(cfg Config, env councilEnv, args []string, stdin io.Reader, out 
 	case "cancel":
 		fs := flag.NewFlagSet("council cancel", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
-		by := fs.String("by", "coordinator", "actor canceling council (coordinator, TJ)")
+		by := fs.String("by", "coordinator", "actor canceling council (coordinator, human)")
 		asJSON := fs.Bool("json", false, "emit JSON output")
 		pos, err := interspersed(fs, rest)
 		if err != nil {

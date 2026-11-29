@@ -32,7 +32,7 @@ func mergeTaskPolicy(cfg Config, b Bead, pr PR, authorized bool) MergePolicy {
 // or closed state, a newer hold, ownership, or any GitHub/review prerequisite.
 // The executor alone supplies approval after reading its durable journal.
 func mergePlanPolicy(cfg Config, b Bead, pr PR, approval planEvent) MergePolicy {
-	if b.Status == StatusNeedsMe && approval.By == "TJ" && !approval.At.Before(b.UpdatedAt) {
+	if b.Status == StatusNeedsMe && cfg.isOperator(approval.By) && !approval.At.Before(b.UpdatedAt) {
 		b.Status = StatusInProgress
 	}
 	return mergeTaskPolicy(cfg, b, pr, true)

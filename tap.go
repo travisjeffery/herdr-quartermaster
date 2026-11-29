@@ -25,8 +25,8 @@ import (
 	"unicode/utf8"
 )
 
-// Approval taps: TJ answers a worker's approval prompt — or its needs_me
-// question (with or without enumerated options, tapquestion.go) — from his
+// Approval taps: the operator answers a worker's approval prompt — or its needs_me
+// question (with or without enumerated options, tapquestion.go) — from a
 // phone by tapping a signed, one-time link. The link is bound to one bead, one
 // prompt or question instance (its --expect hash) and an option (or free-text
 // choice for needs_me questions); the handler runs on this machine's Tailscale
@@ -34,7 +34,7 @@ import (
 // [tap] devices, and answers through answerPromptVia or answerNeedsMeTextVia,
 // so every guard of the guarded paths — the hash re-read, the wait for the
 // prompt to clear, the audit note and the journal — applies unchanged. A
-// tap is TJ's answer (`--by TJ`); the note records the device as the
+// tap is the operator's answer (`--by <operator>`); the note records the device as the
 // identity evidence. See docs/approval-taps.md. Off unless [tap] enabled;
 // only prompts parsePrompt recognizes (or a pi worker's ask) and live
 // needs_me questions (never RUN: commands) can be tapped.
@@ -312,6 +312,9 @@ func newTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv) (*tap
 	if err != nil {
 		return nil, err
 	}
+	if env.cfg.Operator == "" && cfg.Operator != "" {
+		env.cfg = cfg
+	}
 	return &tapServer{
 		cfg: cfg.Tap, fullCfg: cfg, env: env, inbox: inbox, secret: secret,
 		whois: tailscaleWhois, consume: consumeTapNonce,
@@ -423,7 +426,7 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 // confirm shows the prompt as it stands now, re-read from the worker, with a
 // button that answers it. A GET never spends the nonce or presses a key, so
 // a link unfurled or prefetched by a chat client answers nothing, and a
-// stale link is refused here before TJ can confirm it.
+// stale link is refused here before the operator can confirm it.
 func (s *tapServer) confirm(w http.ResponseWriter, c tapClaims, ident tapIdentity) {
 	p, _, _, err := workerPrompt(s.env, c.Bead)
 	if err != nil {
@@ -442,9 +445,9 @@ func (s *tapServer) confirm(w http.ResponseWriter, c tapClaims, ident tapIdentit
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	data := struct {
-		Bead, Summary, Text, Option, Device string
-		Number                              int
-	}{c.Bead, p.Summary(), p.String(), o.Label, ident.Device, o.Number}
+		Bead, Summary, Text, Option, Operator, Device string
+		Number                                        int
+	}{c.Bead, p.Summary(), p.String(), o.Label, s.fullCfg.operatorName(), ident.Device, o.Number}
 	if err := tapConfirmTmpl.Execute(w, data); err != nil {
 		s.logf("tap: confirm page: %v", err)
 	}
@@ -473,6 +476,7 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, c tapClaims, ident ta
 		Bead         string
 		Summary      string
 		Text         string
+		Operator     string
 		Device       string
 		MaxChars     int
 		FreeTextLink bool
@@ -484,6 +488,7 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, c tapClaims, ident ta
 		Bead:         c.Bead,
 		Summary:      q.Summary(),
 		Text:         q.String(),
+		Operator:     s.fullCfg.operatorName(),
 		Device:       ident.Device,
 		MaxChars:     tapMaxFreeTextRunes,
 		FreeTextLink: c.Choice == tapChoiceFreeText,
@@ -507,7 +512,7 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, c tapClaims, ident ta
 
 // answer validates form input before spending the nonce, spends the nonce
 // atomically, then hands over to the same guarded paths as
-// `quartermaster answer ... --by TJ` for a prompt and a coordinator's
+// `quartermaster answer ... --by <operator>` for a prompt and a coordinator's
 // relayed answer for a question: each re-reads its target, refuses a
 // changed one, and notes the answer on the bead with the tapping device as
 // the identity evidence.
@@ -593,7 +598,7 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 			return
 		}
 	} else {
-		msg, err = answerPromptVia(s.env, c.Bead, c.Choice, c.Hash, "TJ", -1, via)
+		msg, err = answerPromptVia(s.env, c.Bead, c.Choice, c.Hash, s.fullCfg.operatorName(), -1, via)
 		if err != nil {
 			s.refuse(w, http.StatusConflict, c.Bead, "the tap was recorded but the prompt was not answered: "+err.Error())
 			return
@@ -612,7 +617,7 @@ var tapConfirmTmpl = template.Must(template.New("confirm").Parse(`<!DOCTYPE html
 <h1>{{.Bead}}: {{.Summary}}</h1>
 <pre>{{.Text}}</pre>
 <form method="post"><button type="submit">Answer {{.Number}}. {{.Option}}</button></form>
-<p>You are answering as TJ from {{.Device}}. Anything else: close this page.</p>
+<p>You are answering as {{.Operator}} from {{.Device}}. Anything else: close this page.</p>
 <p class="nav"><a href="/inbox">Back to Inbox</a></p>
 </body></html>`))
 
@@ -674,7 +679,7 @@ button.primary{background:#0969da;border-color:#0969da;color:#fff}
     </div>
   {{end}}
 </form>
-<p>You are answering as TJ from {{.Device}}. Anything else: close this page.</p>
+<p>You are answering as {{.Operator}} from {{.Device}}. Anything else: close this page.</p>
 <p class="nav"><a href="/inbox">Back to Inbox</a></p>
 <script>(function(){var ta=document.getElementById('tap-text'),c=document.getElementById('tap-count');if(ta&&c){var max={{.MaxChars}};function u(){var n=Array.from(ta.value.replace(/\r\n/g,'\n')).length;c.textContent=n+' / '+max;}ta.addEventListener('input',u);u();}})();</script>
 </body></html>`))
@@ -743,7 +748,7 @@ func mintTapLinksFor(secret []byte, base, kind, bead, hash string, opts []Prompt
 // tapLinksText is `quartermaster tap links <bead>`: one signed link per
 // option of the prompt the worker is showing now — or, when it shows none,
 // of the OPTIONS question its needs_me bead ends with — for the coordinator
-// to relay verbatim or TJ to open himself. It mints nothing when taps are
+// to relay verbatim or the operator to open directly. It mints nothing when taps are
 // off, when neither is waiting, or when this machine has no tailnet address
 // for the links to point at.
 func tapLinksText(cfg Config, env promptEnv, id string, now time.Time) (string, error) {
@@ -777,7 +782,7 @@ func tapLinksText(cfg Config, env promptEnv, id string, now time.Time) (string, 
 	}
 	var s strings.Builder
 	fmt.Fprintf(&s, "%s (%s) is at a prompt [%s]\n%s", a.Name, a.Status, p.Hash, p.String())
-	fmt.Fprintf(&s, "tap to answer as TJ (one use each, expires %s):\n", links[0].Exp.Format("15:04"))
+	fmt.Fprintf(&s, "tap to answer as %s (one use each, expires %s):\n", cfg.operatorName(), links[0].Exp.Format("15:04"))
 	for _, l := range links {
 		fmt.Fprintf(&s, "%d %s — %s\n", l.Option.Number, l.Option.Label, l.URL)
 	}
@@ -813,7 +818,7 @@ func questionLinksText(cfg Config, env promptEnv, id string, now time.Time) (str
 	}
 	var s strings.Builder
 	fmt.Fprintf(&s, "%s is marked needs_me [%s]\n%s", id, q.Hash, q.String())
-	fmt.Fprintf(&s, "tap to answer as TJ (one use each, expires %s):\n", exp.Format("15:04"))
+	fmt.Fprintf(&s, "tap to answer as %s (one use each, expires %s):\n", cfg.operatorName(), exp.Format("15:04"))
 	for _, l := range links {
 		fmt.Fprintf(&s, "%d %s — %s\n", l.Option.Number, l.Option.Label, l.URL)
 	}
@@ -852,7 +857,7 @@ func (t Ticker) tapEventSuffix(th Thread) string {
 	// command, not only its description. The tap's confirm page re-reads and
 	// shows them again before anything is answered.
 	actual := shortTitle(strings.Join(th.Prompt.Lines, " / "), 300)
-	return "; prompt: " + actual + "; tap to answer as TJ (one use each, expires " + links[0].Exp.Format("15:04") + "): " + strings.Join(parts, " · ")
+	return "; prompt: " + actual + "; tap to answer as " + t.cfg.operatorName() + " (one use each, expires " + links[0].Exp.Format("15:04") + "): " + strings.Join(parts, " · ")
 }
 
 // tapQuestionEventSuffix is tapEventSuffix for a needs_me thread's question
@@ -898,7 +903,7 @@ func (t Ticker) tapQuestionEventSuffix(th Thread) string {
 		exp = links[0].Exp
 	}
 	question := shortTitle(strings.Join(q.Lines, " / "), 300)
-	return "; question: " + question + "; tap to answer as TJ (one use each, expires " + exp.Format("15:04") + "): " + strings.Join(parts, " · ")
+	return "; question: " + question + "; tap to answer as " + t.cfg.operatorName() + " (one use each, expires " + exp.Format("15:04") + "): " + strings.Join(parts, " · ")
 }
 
 // startTapServer binds the tap endpoint to the tailnet address and serves in

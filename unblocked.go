@@ -483,7 +483,7 @@ func (t Ticker) liveBlockerWakeEnv() blockerWakeEnv {
 		dispatchRollout: func(b Bead, _ string) (string, error) {
 			// Autonomy dial and budget were already enforced at the target's
 			// rollout class immediately prior via enforceRollout.
-			return dispatch(t.cfg, t.herdr, b.ID, DispatchOpts{Role: roleRollout, By: "TJ"})
+			return dispatch(t.cfg, t.herdr, b.ID, DispatchOpts{Role: roleRollout, By: t.cfg.operatorName()})
 		},
 		event:   writeEvent,
 		journal: appendJournal,
@@ -1339,7 +1339,7 @@ func handleUnblockedChainedRollout(
 			}
 		} else {
 			lvl, why := cfg.beadLevel(b, autonomyStopped())
-			prefix, err := allow(b.ID, "ticker", fmt.Sprintf("chained rollout dispatch (%s)", target), targetCls, lvl, why)
+			prefix, err := cfg.allow(b.ID, "ticker", fmt.Sprintf("chained rollout dispatch (%s)", target), targetCls, lvl, why)
 			if err != nil {
 				skipReason = err.Error()
 			} else {

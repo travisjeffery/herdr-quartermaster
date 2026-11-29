@@ -1155,7 +1155,7 @@ func cancelJob(env JobEnv, ref, reason, by string) (JobView, error) {
 		reason = "canceled"
 	}
 	if strings.TrimSpace(by) == "" {
-		by = "TJ"
+		by = env.Cfg.operatorName()
 	}
 
 	var view JobView
@@ -1393,12 +1393,12 @@ func runJobMergePlan(ctx context.Context, cfg Config, b Bead, pr PR, by string, 
 		return "", err
 	}
 	if _, ok := liveApproval(events, now); !ok {
-		if by == "TJ" {
+		if cfg.isOperator(by) {
 			class, _ := classifyPlan(cfg, func(string) (Bead, error) { return b, nil }, p)
 			if err := appendPlanEvent(digest, planEvent{At: now, Kind: planChecked, Class: class, Level: -1, Pass: true}); err != nil {
 				return "", err
 			}
-			if err := appendPlanEvent(digest, planEvent{At: now, Kind: planApproved, Class: class, Level: -1, Pass: true, By: "TJ", Expires: now.Add(approvalTTL)}); err != nil {
+			if err := appendPlanEvent(digest, planEvent{At: now, Kind: planApproved, Class: class, Level: -1, Pass: true, By: by, Expires: now.Add(approvalTTL)}); err != nil {
 				return "", err
 			}
 		} else {
@@ -1630,7 +1630,7 @@ func stepJob(ctx context.Context, env JobEnv, id string) (JobView, error) {
 		return reconcilePendingJob(ctx, env, spec, v, record)
 	}
 
-	// 3. Parked job: check whether TJ answered its parked needs_me question.
+	// 3. Parked job: check whether the operator answered its parked needs_me question.
 	if v.State == JobStateParked {
 		return advanceParkedJob(ctx, env, spec, v, record)
 	}
@@ -1644,7 +1644,7 @@ func stepJob(ctx context.Context, env JobEnv, id string) (JobView, error) {
 			Class:      v.Class,
 			Level:      v.Level,
 			AuditNote:  v.AuditNote,
-			Why:        "declined by TJ on parked needs_me question",
+			Why:        fmt.Sprintf("declined by %s on parked needs_me question", env.Cfg.operatorName()),
 		}); err != nil {
 			return v, err
 		}
@@ -1655,8 +1655,8 @@ func stepJob(ctx context.Context, env JobEnv, id string) (JobView, error) {
 	return executeJob(ctx, env, spec, v, record)
 }
 
-// advanceParkedJob inspects a parked job waiting on TJ's needs_me answer.
-// Nothing ever expires it silently; once TJ answers, the answer is claimed
+// advanceParkedJob inspects a parked job waiting on the operator's needs_me answer.
+// Nothing ever expires it silently; once the operator answers, the answer is claimed
 // atomically (at most once) and applied.
 func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, record func(jobEvent) error) (JobView, error) {
 	if v.Bead == "" || v.ParkHash == "" {
@@ -1684,7 +1684,7 @@ func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, 
 		}
 	}
 
-	choice, answerText, found := findParkedNeedsMeAnswer(v.Bead, v.ParkHash, b.Notes)
+	choice, actor, answerText, found := findParkedNeedsMeAnswer(env.Cfg, v.Bead, v.ParkHash, b.Notes)
 	if !found {
 		return v, nil
 	}
@@ -1716,8 +1716,8 @@ func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, 
 		Level:        v.Level,
 		TargetKind:   "needs_me",
 		TargetHash:   v.ParkHash,
-		EffectiveBy:  "TJ",
-		By:           "TJ",
+		EffectiveBy:  actor,
+		By:           actor,
 		AnswerChoice: choice,
 		AuditNote:    answerText,
 	}); err != nil {
@@ -1734,7 +1734,7 @@ func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, 
 			Class:      v.Class,
 			Level:      v.Level,
 			AuditNote:  answerText,
-			Why:        "declined by TJ on parked needs_me question",
+			Why:        fmt.Sprintf("declined by %s on parked needs_me question", actor),
 		}); err != nil {
 			return updated, err
 		}
@@ -1757,36 +1757,43 @@ func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, 
 	}
 }
 
-// findParkedNeedsMeAnswer checks journalNeedsMe and bead notes for TJ's answer
-// to question hash. Only answers credited directly to TJ ("[<hash>] by TJ")
+// findParkedNeedsMeAnswer checks journalNeedsMe and bead notes for the operator's answer
+// to question hash. Only answers credited directly to the operator ("[<hash>] by <operator>")
 // satisfy a parked approval gate.
-func findParkedNeedsMeAnswer(bead, hash, notes string) (choice int, text string, ok bool) {
+func findParkedNeedsMeAnswer(cfg Config, bead, hash, notes string) (choice int, actor string, text string, ok bool) {
 	if hash == "" {
-		return 0, "", false
+		return 0, "", "", false
 	}
-	wantTag := "[" + hash + "] by TJ"
 	if recs, err := readJournal(time.Time{}); err == nil {
 		for _, r := range slices.Backward(recs) {
-			if r.Kind != journalNeedsMe || r.Bead != bead || !strings.Contains(r.Text, wantTag) {
+			if r.Kind != journalNeedsMe || r.Bead != bead {
+				continue
+			}
+			who, matchedOp := cfg.answeredByOperatorActor(r.Text, hash)
+			if !matchedOp {
 				continue
 			}
 			if c, matched := parseNeedsMeChoice(r.Text); matched {
-				return c, r.Text, true
+				return c, who, r.Text, true
 			}
 		}
 	}
-	// Also scan bead notes (newest line first) for direct or job-applied TJ answers.
+	// Also scan bead notes (newest line first) for direct or job-applied operator answers.
 	lines := strings.Split(notes, "\n")
 	for _, raw := range slices.Backward(lines) {
 		l := strings.TrimSpace(raw)
-		if !strings.Contains(l, "NEEDS_ME ANSWERED:") || !strings.Contains(l, wantTag) {
+		if !strings.Contains(l, "NEEDS_ME ANSWERED:") {
+			continue
+		}
+		who, matchedOp := cfg.answeredByOperatorActor(l, hash)
+		if !matchedOp {
 			continue
 		}
 		if c, matched := parseNeedsMeChoice(l); matched {
-			return c, l, true
+			return c, who, l, true
 		}
 	}
-	return 0, "", false
+	return 0, "", "", false
 }
 
 func parseNeedsMeChoice(line string) (int, bool) {
@@ -1852,7 +1859,7 @@ func checkJobAutonomy(cfg Config, b Bead, action string, explicitClass int, by s
 	if class < 0 {
 		class = 9
 	}
-	if by == "TJ" {
+	if cfg.isOperator(by) {
 		return jobAutonomyResult{class: class, level: -1}, nil
 	}
 	lvl, capped := cfg.beadLevel(b, autonomyStopped())
@@ -2118,6 +2125,9 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 
 	// 1. Check if a live worker approval prompt is showing (only when no free text).
 	pEnv := env.Prompt
+	if pEnv.cfg.Operator == "" && env.Cfg.Operator != "" {
+		pEnv.cfg = env.Cfg
+	}
 	if pEnv.show == nil {
 		pEnv.show = env.Show
 	}
@@ -2148,12 +2158,12 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		cls := answerClass(p, opt, req.Class)
-		if effectiveBy != "TJ" {
+		if !env.Cfg.isOperator(effectiveBy) {
 			lvl, why := env.Cfg.beadLevel(b, autonomyStopped())
 			if pEnv.level != nil {
 				lvl, why = pEnv.level(beadID)
 			}
-			if _, aerr := allow(beadID, effectiveBy, fmt.Sprintf("answering prompt [%s] option %d", p.Hash, opt.Number), cls, lvl, why); aerr != nil {
+			if _, aerr := env.Cfg.allow(beadID, effectiveBy, fmt.Sprintf("answering prompt [%s] option %d", p.Hash, opt.Number), cls, lvl, why); aerr != nil {
 				if rerr := record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, BeadStatus: b.Status, Class: cls, Level: lvl, TargetKind: "prompt", TargetHash: p.Hash, Why: aerr.Error()}); rerr != nil {
 					return v, rerr
 				}
@@ -2277,25 +2287,25 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 
-	// Autonomy check for non-TJ answers.
+	// Autonomy check for non-operator answers.
 	effClass := max(qClass, req.Class)
 	if qCritical {
 		effClass = max(effClass, 8)
 	}
 	autoPrefix := ""
-	if effectiveBy != "TJ" {
+	if !env.Cfg.isOperator(effectiveBy) {
 		if effClass < 0 {
 			effClass = 9
 		}
 		lvl, why := env.Cfg.beadLevel(b, autonomyStopped())
 		if qCritical {
-			if err := record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: lvl, TargetKind: "needs_me", TargetHash: qHash, Why: "CRITICAL question requires TJ"}); err != nil {
+			if err := record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: lvl, TargetKind: "needs_me", TargetHash: qHash, Why: "CRITICAL question requires " + env.Cfg.operatorName()}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		var aerr error
-		if autoPrefix, aerr = allow(beadID, effectiveBy, "answering needs_me question ["+qHash+"]", effClass, lvl, why); aerr != nil {
+		if autoPrefix, aerr = env.Cfg.allow(beadID, effectiveBy, "answering needs_me question ["+qHash+"]", effClass, lvl, why); aerr != nil {
 			if rerr := record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: lvl, TargetKind: "needs_me", TargetHash: qHash, Why: aerr.Error()}); rerr != nil {
 				return v, rerr
 			}
@@ -3219,7 +3229,7 @@ func jobSubmitCmd(args []string, clock func() time.Time, w io.Writer) error {
 	textFlag := fs.String("text", "", "free-text answer for ANSWER on a needs_me question (verbatim, max 2000 chars)")
 	expectFlag := fs.String("expect", "", "expected prompt or question hash for ANSWER")
 	classFlag := fs.Int("class", -1, "explicit impact class floor (0-9)")
-	byFlag := fs.String("by", "coordinator", "who decided: coordinator (default) or TJ")
+	byFlag := fs.String("by", "coordinator", "who decided: coordinator (default) or human")
 	jsonFlag := fs.Bool("json", false, "emit JSON output")
 
 	// Stop flag parsing at explicit "--" so request tokens (including prose with
@@ -3478,7 +3488,7 @@ func jobCancelCmd(env JobEnv, args []string, w io.Writer) error {
 	fs := flag.NewFlagSet("job cancel", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	reasonFlag := fs.String("reason", "", "cancellation reason")
-	byFlag := fs.String("by", "TJ", "who canceled the job")
+	byFlag := fs.String("by", env.Cfg.operatorName(), "who canceled the job")
 	jsonFlag := fs.Bool("json", false, "emit JSON output")
 	pos, err := interspersed(fs, args)
 	if err != nil {

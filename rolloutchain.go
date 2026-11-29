@@ -56,7 +56,7 @@ func (c Config) enforceDispatch(b Bead, role EffectiveRole, by string) (string, 
 	if err != nil {
 		return "", err
 	}
-	if by == "TJ" {
+	if c.isOperator(by) {
 		return "", nil
 	}
 	what := "dispatch"
@@ -74,7 +74,7 @@ func (c Config) enforceRolloutDispatch(b Bead, target, by string) (string, int, 
 		return "", 0, err
 	}
 	cls := max(actionClasses["dispatch"], c.Autonomy.targetClass(target))
-	if by == "TJ" {
+	if c.isOperator(by) {
 		return "", cls, nil
 	}
 	what := fmt.Sprintf("chained rollout dispatch (%s)", target)
@@ -82,11 +82,11 @@ func (c Config) enforceRolloutDispatch(b Bead, target, by string) (string, int, 
 }
 
 func (c Config) enforceAtClass(b Bead, action, what string, class int, by string) (string, int, error) {
-	if by == "TJ" {
+	if c.isOperator(by) {
 		return "", class, nil
 	}
 	lvl, why := c.beadLevel(b, autonomyStopped())
-	prefix, err := allow(b.ID, by, what, class, lvl, why)
+	prefix, err := c.allow(b.ID, by, what, class, lvl, why)
 	if err != nil {
 		return "", class, err
 	}
@@ -96,7 +96,8 @@ func (c Config) enforceAtClass(b Bead, action, what string, class int, by string
 		return "", class, err
 	}
 	if spent := budgetSpent(c.Autonomy.Budget, recs, b.ID, class, action); spent != "" {
-		return "", class, fmt.Errorf("%w: %s; ask TJ, and on their go rerun with --by TJ", errNotAutonomous, spent)
+		op := c.operatorName()
+		return "", class, fmt.Errorf("%w: %s; ask %s, and on their go rerun with --by %s", errNotAutonomous, spent, op, op)
 	}
 	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: b.ID, Class: class, Action: action, Pass: true, Text: "by " + by}); err != nil {
 		return "", class, err
@@ -238,7 +239,7 @@ func chainRolloutBead(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 	if by == "" {
 		by = "coordinator"
 	}
-	if !opts.SkipEnforce && env.enforce != nil && by != "TJ" {
+	if !opts.SkipEnforce && env.enforce != nil && !cfg.isOperator(by) {
 		if _, err := env.enforce(impl, "dispatch", by); err != nil {
 			return RolloutChainResult{}, err
 		}
@@ -380,7 +381,7 @@ func rolloutCmd(cfg Config, env rolloutChainEnv, args []string, out io.Writer) e
 		title := fs.String("title", "", "optional custom rollout bead title")
 		var acceptance stringListFlag
 		fs.Var(&acceptance, "acceptance", "custom acceptance criterion (repeatable)")
-		by := fs.String("by", "coordinator", "who decided (coordinator, inbox-runner, TJ)")
+		by := fs.String("by", "coordinator", "who decided (coordinator, inbox-runner, human)")
 		asJSON := fs.Bool("json", false, "emit JSON output")
 		pos, err := interspersed(fs, rest)
 		if err != nil {

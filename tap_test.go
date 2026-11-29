@@ -121,7 +121,7 @@ func TestTapAnswersPromptEndToEnd(t *testing.T) {
 	if len(f.sent) != 1 || !slices.Equal(f.sent[0], []string{"1"}) {
 		t.Fatalf("sent %q", f.sent)
 	}
-	want := "PROMPT ANSWERED: 1 Yes to Bash command: Create out2 directory and touch hello.txt [" + p.Hash + "] by TJ via tap (device iphone181)"
+	want := "PROMPT ANSWERED: 1 Yes to Bash command: Create out2 directory and touch hello.txt [" + p.Hash + "] by human via tap (device iphone181)"
 	if !slices.Equal(f.notes, []string{want}) {
 		t.Fatalf("notes = %q", f.notes)
 	}
@@ -319,7 +319,7 @@ func TestTapLinksAndEventSuffix(t *testing.T) {
 	tk := Ticker{cfg: cfg, log: log.New(io.Discard, "", 0)}
 	th := Thread{Bead: Bead{ID: "backend-ab12"}, Prompt: &p}
 	suffix := tk.tapEventSuffix(th)
-	if strings.Count(suffix, "/tap/") != len(p.Options) || !strings.Contains(suffix, "tap to answer as TJ") {
+	if strings.Count(suffix, "/tap/") != len(p.Options) || !strings.Contains(suffix, "tap to answer as human") {
 		t.Errorf("event suffix = %q", suffix)
 	}
 	tk.cfg.Tap.Enabled = false

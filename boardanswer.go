@@ -142,7 +142,7 @@ type answerLoadMsg struct {
 //     opens viewAnswer with its command, hash, and numbered options.
 //   - A needs_me bead with a structured QUESTION:/OPTIONS: block (or a free-text
 //     needs_me question with no running worker) opens viewAnswer and routes
-//     confirmed answers through the NEEDS_ME ANSWERED --by TJ via board path.
+//     confirmed answers through the NEEDS_ME ANSWERED --by <operator> via board path.
 //   - Any other idle worker keeps the direct free-text reply prompt.
 func (m *board) openAnswer(r boardRow) []cmd {
 	return m.openAnswerFrom(r, false, 0, 0)
@@ -718,7 +718,7 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 			break
 		}
 		p := a.prompt
-		meta := fmt.Sprintf("%s · approval prompt · hash %s · --by TJ", a.beadID, p.Hash)
+		meta := fmt.Sprintf("%s · approval prompt · hash %s · --by %s", a.beadID, p.Hash, m.cfg.operatorName())
 		para(ansiCyan+ansiBold, "", meta)
 		if a.beadTitle != "" {
 			para(ansiBold, "", a.beadTitle)
@@ -781,7 +781,7 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 			break
 		}
 		q := a.question
-		meta := []string{a.beadID, "needs_me", "hash " + q.Hash, "by TJ via board"}
+		meta := []string{a.beadID, "needs_me", "hash " + q.Hash, "by " + m.cfg.operatorName() + " via board"}
 		if q.Class != "" {
 			meta = append(meta, "CLASS: "+q.Class)
 		}

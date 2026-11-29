@@ -1091,11 +1091,12 @@ func cancelWorkflow(env workflowEnv, ref, reason, by string) (workflowState, err
 	return reconstructWorkflow(spec, events), nil
 }
 
-// approveWorkflow records a digest-bound TJ approval on an approval (or signal)
+// approveWorkflow records a digest-bound operator approval on an approval (or signal)
 // step and advances the workflow.
 func approveWorkflow(ctx context.Context, env workflowEnv, ref string, stepNum int, by string, ttl time.Duration) (workflowState, error) {
-	if by != "TJ" {
-		return workflowState{}, fmt.Errorf("%w: workflow approve is TJ's (--by TJ); the dial evaluates during advance", errNotAutonomous)
+	if !env.cfg.isOperator(by) {
+		op := env.cfg.operatorName()
+		return workflowState{}, fmt.Errorf("%w: workflow approve is for the operator (--by %s); the dial evaluates during advance", errNotAutonomous, op)
 	}
 	if ttl <= 0 {
 		ttl = approvalTTL
@@ -1164,16 +1165,16 @@ func approveWorkflow(ctx context.Context, env workflowEnv, ref string, stepNum i
 		StepName: step.Name,
 		Class:    effClass,
 		Level:    -1,
-		By:       "TJ",
+		By:       by,
 		Digest:   boundDigest,
 		Expires:  now.Add(ttl),
-		Evidence: fmt.Sprintf("approved by TJ until %s", now.Add(ttl).Format("15:04")),
+		Evidence: fmt.Sprintf("approved by %s until %s", by, now.Add(ttl).Format("15:04")),
 	}); err != nil {
 		unlock()
 		return st, err
 	}
 	if env.note != nil {
-		_ = env.note(spec.Bead, fmt.Sprintf("WORKFLOW APPROVED [%s] step %d (%s) digest %s by TJ until %s", spec.ID, stepNum, step.Name, short(boundDigest), now.Add(ttl).Format("15:04")))
+		_ = env.note(spec.Bead, fmt.Sprintf("WORKFLOW APPROVED [%s] step %d (%s) digest %s by %s until %s", spec.ID, stepNum, step.Name, short(boundDigest), by, now.Add(ttl).Format("15:04")))
 	}
 	if b.Status == StatusNeedsMe && env.setStatus != nil {
 		_ = env.setStatus(spec.Bead, StatusInProgress)
@@ -1334,22 +1335,22 @@ func cloneStep(s Step) Step {
 	return cp
 }
 
-// tapAnswerForCard searches journal.jsonl for a TJ tap answer matching cardHash.
-// Returns choice (1 or 2), timestamp, text, and ok.
-func tapAnswerForCard(bead, cardHash string) (int, time.Time, string, bool) {
+// tapAnswerForCard searches journal.jsonl for an operator tap answer matching cardHash.
+// Returns choice (1 or 2), actor, timestamp, text, and ok.
+func tapAnswerForCard(cfg Config, bead, cardHash string) (int, string, time.Time, string, bool) {
 	if cardHash == "" {
-		return 0, time.Time{}, "", false
+		return 0, "", time.Time{}, "", false
 	}
 	recs, err := readJournal(time.Time{})
 	if err != nil {
-		return 0, time.Time{}, "", false
+		return 0, "", time.Time{}, "", false
 	}
-	needle := "[" + cardHash + "]"
 	for _, r := range slices.Backward(recs) {
 		if r.Kind != journalNeedsMe || r.Bead != bead {
 			continue
 		}
-		if !strings.Contains(r.Text, needle) || !strings.Contains(r.Text, "by TJ") {
+		actor, matchedOp := cfg.answeredByOperatorActor(r.Text, cardHash)
+		if !matchedOp {
 			continue
 		}
 		rest, ok := strings.CutPrefix(r.Text, "NEEDS_ME ANSWERED: ")
@@ -1358,12 +1359,12 @@ func tapAnswerForCard(bead, cardHash string) (int, time.Time, string, bool) {
 		}
 		switch {
 		case strings.HasPrefix(rest, "1 "):
-			return 1, r.At, r.Text, true
+			return 1, actor, r.At, r.Text, true
 		case strings.HasPrefix(rest, "2 "):
-			return 2, r.At, r.Text, true
+			return 2, actor, r.At, r.Text, true
 		}
 	}
-	return 0, time.Time{}, "", false
+	return 0, "", time.Time{}, "", false
 }
 
 // advanceWorkflow replays events.jsonl and idempotently executes every ready
@@ -1528,16 +1529,16 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 					return failStep(n, step.Name, ac.class, ac.digest, "", fmt.Sprintf("approval invalidated: bound digest changed (%s != %s)", short(ac.digest), short(ss.ApprovalDigest)))
 				}
 				if now.Before(ss.ApprovalExp) {
-					if ss.ApprovedBy == "TJ" {
+					if env.cfg.isOperator(ss.ApprovedBy) {
 						if err := record(workflowEvent{
 							Kind:     wfEventStepOK,
 							Step:     n,
 							StepName: step.Name,
 							Class:    ac.class,
-							By:       "TJ",
+							By:       ss.ApprovedBy,
 							Digest:   ac.digest,
 							Expires:  ss.ApprovalExp,
-							Evidence: "approved by TJ (digest " + short(ac.digest) + ")",
+							Evidence: "approved by " + ss.ApprovedBy + " (digest " + short(ac.digest) + ")",
 						}); err != nil {
 							return st, err
 						}
@@ -1567,17 +1568,17 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 				}
 			}
 
-			// 2. Check if TJ answered the emitted structured QuestionCard via tap/inbox.
+			// 2. Check if the operator answered the emitted structured QuestionCard via tap/inbox.
 			if ss.CardHash != "" {
-				if choice, answeredAt, text, ok := tapAnswerForCard(b.ID, ss.CardHash); ok {
+				if choice, actor, answeredAt, text, ok := tapAnswerForCard(env.cfg, b.ID, ss.CardHash); ok {
 					if ss.Digest != "" && ss.Digest != ac.digest {
 						return failStep(n, step.Name, ac.class, ac.digest, "", fmt.Sprintf("preview changed while waiting for card answer (%s != %s)", short(ac.digest), short(ss.Digest)))
 					}
 					if choice == 2 {
 						if err := record(workflowEvent{
 							Kind: wfEventCanceled,
-							By:   "TJ",
-							Why:  "canceled by TJ via question card [" + ss.CardHash + "]",
+							By:   actor,
+							Why:  "canceled by " + actor + " via question card [" + ss.CardHash + "]",
 						}); err != nil {
 							return st, err
 						}
@@ -1591,7 +1592,7 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 							StepName: step.Name,
 							Class:    ac.class,
 							Level:    -1,
-							By:       "TJ",
+							By:       actor,
 							Digest:   ac.digest,
 							Expires:  exp,
 							Evidence: text,
@@ -1603,10 +1604,10 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 							Step:     n,
 							StepName: step.Name,
 							Class:    ac.class,
-							By:       "TJ",
+							By:       actor,
 							Digest:   ac.digest,
 							Expires:  exp,
-							Evidence: "approved by TJ via question card [" + ss.CardHash + "]",
+							Evidence: "approved by " + actor + " via question card [" + ss.CardHash + "]",
 						}); err != nil {
 							return st, err
 						}
@@ -1658,11 +1659,12 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 				continue
 			}
 
-			// 4. Requires TJ approval: emit a structured QuestionCard bound to digest.
+			// 4. Requires operator approval: emit a structured QuestionCard bound to digest.
+			op := env.cfg.operatorName()
 			var why string
 			switch {
 			case step.AlwaysAsk:
-				why = fmt.Sprintf("step %d (%s) requires explicit TJ approval (always_ask)", n, step.Name)
+				why = fmt.Sprintf("step %d (%s) requires explicit %s approval (always_ask)", n, step.Name, op)
 			case ac.class > lvl:
 				capSuffix := ""
 				if capped != "" {
@@ -1695,7 +1697,7 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 			opt2Class := 0
 			cardIn := questionCardInput{
 				Question:    qText,
-				Details:     fmt.Sprintf("Workflow %s step %d (%s), bound digest %s. Approve with `quartermaster workflow approve %s --step %d --by TJ` or tap option 1.", spec.ID, n, step.Name, short(ac.digest), spec.ID, n),
+				Details:     fmt.Sprintf("Workflow %s step %d (%s), bound digest %s. Approve with `quartermaster workflow approve %s --step %d --by %s` or tap option 1.", spec.ID, n, step.Name, short(ac.digest), spec.ID, n, op),
 				Critical:    ac.class >= 8,
 				Class:       &ac.class,
 				ClassReason: clsReason,
@@ -1814,7 +1816,7 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 				}
 				if !now.Before(as.ApprovalExp) {
 					// Expired approval: re-park approval step for fresh approval.
-					expWhy := fmt.Sprintf("approval expired at %s; re-approve with `quartermaster workflow approve %s --step %d --by TJ`", as.ApprovalExp.Format("15:04"), spec.ID, appIdx+1)
+					expWhy := fmt.Sprintf("approval expired at %s; re-approve with `quartermaster workflow approve %s --step %d --by %s`", as.ApprovalExp.Format("15:04"), spec.ID, appIdx+1, env.cfg.operatorName())
 					return waitStep(appIdx+1, spec.Steps[appIdx].Name, max(effClass, as.Class), -1, expectedDigest, planDigest, "", expWhy)
 				}
 				if as.ApprovedBy == "dial" {
@@ -1843,7 +1845,7 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 			}
 			// Propagate live authorization to the child plan so executor.go enforces it.
 			if _, ok := liveApproval(existingPlanEvents, now); !ok {
-				if wfApp != nil && wfApp.ApprovedBy == "TJ" {
+				if wfApp != nil && env.cfg.isOperator(wfApp.ApprovedBy) {
 					if err := appendPlanEvent(planDigest, planEvent{
 						At:    now,
 						Kind:  planChecked,
@@ -1859,7 +1861,7 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 						Class:   effClass,
 						Level:   -1,
 						Pass:    true,
-						By:      "TJ",
+						By:      wfApp.ApprovedBy,
 						Expires: wfApp.ApprovalExp,
 					}); err != nil {
 						return st, err
@@ -2375,7 +2377,7 @@ func workflowContextSection() string {
 	return "\n## Workflows (`quartermaster workflow status`)\n" + strings.Join(lines, "\n") + "\n"
 }
 
-const workflowUsage = "usage: quartermaster workflow list-templates [--json] | start <bead> (--template NAME [--var k=v ...] | --file <spec.json|->) [--json] | status [<id|bead>] [--json] | advance|resume <id> [--json] | approve <id> --step N --by TJ [--for 1h] [--json] | cancel <id> [--reason R] [--json]"
+const workflowUsage = "usage: quartermaster workflow list-templates [--json] | start <bead> (--template NAME [--var k=v ...] | --file <spec.json|->) [--json] | status [<id|bead>] [--json] | advance|resume <id> [--json] | approve <id> --step N --by <operator> [--for 1h] [--json] | cancel <id> [--reason R] [--json]"
 
 func workflowCmd(cfg Config, env workflowEnv, args []string, stdin io.Reader, w io.Writer) error {
 	if len(args) == 0 {
@@ -2548,7 +2550,7 @@ func workflowApproveCmd(env workflowEnv, args []string, w io.Writer) error {
 	fs := flag.NewFlagSet("workflow approve", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	stepFlag := fs.Int("step", 0, "1-based step number to approve")
-	byFlag := fs.String("by", "", "approver (must be TJ)")
+	byFlag := fs.String("by", "", "approver (must be the operator, e.g. human)")
 	forFlag := fs.Duration("for", approvalTTL, "approval duration (default 1h)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := interspersed(fs, args)
@@ -2556,7 +2558,7 @@ func workflowApproveCmd(env workflowEnv, args []string, w io.Writer) error {
 		return err
 	}
 	if len(pos) != 1 || *stepFlag <= 0 {
-		return errors.New("usage: quartermaster workflow approve <id> --step <n> --by TJ [--for 1h]")
+		return fmt.Errorf("usage: quartermaster workflow approve <id> --step <n> --by %s [--for 1h]", env.cfg.operatorName())
 	}
 	st, err := approveWorkflow(context.Background(), env, pos[0], *stepFlag, *byFlag, *forFlag)
 	if err != nil {

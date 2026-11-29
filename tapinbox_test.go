@@ -385,6 +385,7 @@ CLASS: 8 — one prod delete`
 
 	// Pending checked plans + non-pending plans to verify filtering.
 	cfg := defaultConfig()
+	cfg.BranchPrefix = "tj/"
 	cfg.Autonomy.Level = 4
 	cfg.Autonomy.Max = 7
 	cfg.Autonomy.Prod = []string{"*prod*"}
@@ -521,7 +522,7 @@ CLASS: 8 — one prod delete`
 	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("invalid JSON from /inbox.json: %v\n%s", err, rawJSON)
 	}
-	if snap.Viewer.As != "TJ" || snap.Viewer.Device != "iphone181" {
+	if snap.Viewer.As != "human" || snap.Viewer.Device != "iphone181" {
 		t.Errorf("viewer = %+v", snap.Viewer)
 	}
 	if snap.Counts.Prompts != 1 || snap.Counts.Questions != 5 || snap.Counts.Plans != 2 || snap.Counts.ReadyToMerge != 1 {
@@ -610,7 +611,7 @@ CLASS: 8 — one prod delete`
 	html := htmlRec.Body.String()
 	for _, want := range []string{
 		"Quartermaster Inbox",
-		"Viewing as TJ from iphone181",
+		"Viewing as human from iphone181",
 		"mkdir -p out2 &amp;&amp; touch out2/hello.txt",
 		"Roll out the production index now?",
 		"Recommendation: Option 2",
@@ -714,6 +715,7 @@ func TestTapInboxPlanConfirmAndPostApproval(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 
 	cfg := defaultConfig()
+	cfg.BranchPrefix = "tj/"
 	cfg.Autonomy.Level = 4
 	cfg.Autonomy.Prod = []string{"*prod*"}
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181", "ipad"}}
@@ -756,7 +758,7 @@ func TestTapInboxPlanConfirmAndPostApproval(t *testing.T) {
 		t.Fatalf("GET confirm = %d %q", getRec.Code, getRec.Body.String())
 	}
 	confirmHTML := getRec.Body.String()
-	for _, want := range []string{digest, "iac.apply", "pulumi:org/app/prod", "-1 delete", "Approve plan " + short(digest) + " as TJ"} {
+	for _, want := range []string{digest, "iac.apply", "pulumi:org/app/prod", "-1 delete", "Approve plan " + short(digest) + " as human"} {
 		if !strings.Contains(confirmHTML, want) {
 			t.Errorf("confirm page missing %q", want)
 		}
@@ -795,9 +797,9 @@ func TestTapInboxPlanConfirmAndPostApproval(t *testing.T) {
 	}
 	curNow = now
 
-	// 6. Valid POST succeeds: appends TJ approval with device identity and journals it.
+	// 6. Valid POST succeeds: appends operator approval with device identity and journals it.
 	postRec := inboxRequest(s, http.MethodPost, "/inbox/plan/"+digest, url.Values{"token": {token}}.Encode(), tapPhoneAddr)
-	if postRec.Code != http.StatusOK || !strings.Contains(postRec.Body.String(), "approved by TJ via tap (device iphone181)") || !strings.Contains(postRec.Body.String(), "quartermaster plan resume "+digest) {
+	if postRec.Code != http.StatusOK || !strings.Contains(postRec.Body.String(), "approved by human via tap (device iphone181)") || !strings.Contains(postRec.Body.String(), "quartermaster plan resume "+digest) {
 		t.Fatalf("valid POST = %d %q", postRec.Code, postRec.Body.String())
 	}
 	eventsAfter, err := readPlanEvents(digest)
@@ -805,7 +807,7 @@ func TestTapInboxPlanConfirmAndPostApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	appr, ok := liveApproval(eventsAfter, curNow)
-	if !ok || appr.By != "TJ" || appr.Evidence != "via tap (device iphone181)" {
+	if !ok || appr.By != "human" || appr.Evidence != "via tap (device iphone181)" {
 		t.Fatalf("plan approval event = %+v (ok=%v)", appr, ok)
 	}
 	recs, err := readJournal(time.Time{})
@@ -814,7 +816,7 @@ func TestTapInboxPlanConfirmAndPostApproval(t *testing.T) {
 	}
 	foundApproval := false
 	for _, r := range recs {
-		if r.Kind == journalCheck && r.Action == "plan" && r.Pass && r.Bead == b.ID && strings.Contains(r.Text, "approved by TJ via tap (device iphone181)") {
+		if r.Kind == journalCheck && r.Action == "plan" && r.Pass && r.Bead == b.ID && strings.Contains(r.Text, "approved by human via tap (device iphone181)") {
 			foundApproval = true
 		}
 	}
@@ -961,7 +963,7 @@ func TestTapInboxPiAskExpiredPlanAndEndToEndTap(t *testing.T) {
 	if postRec.Code != http.StatusOK || answeredID != "ask-42" || answeredChoice != 1 {
 		t.Fatalf("post from inbox link = %d answeredID=%q choice=%d body=%q", postRec.Code, answeredID, answeredChoice, postRec.Body.String())
 	}
-	if len(notes) != 1 || !strings.Contains(notes[0], "by TJ via tap (device iphone181)") {
+	if len(notes) != 1 || !strings.Contains(notes[0], "by human via tap (device iphone181)") {
 		t.Fatalf("notes = %q", notes)
 	}
 }

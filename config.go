@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/user"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -22,8 +24,12 @@ type Config struct {
 	Headless     HeadlessConfig     `toml:"headless"`
 	RPCRetention RPCRetentionConfig `toml:"rpc_retention"`
 
-	Repo             string `toml:"repo"`
-	BeadsDir         string `toml:"beads_dir"`
+	Repo     string `toml:"repo"`
+	BeadsDir string `toml:"beads_dir"`
+	// Operator names the human operator in user-facing messages, audit notes,
+	// and --by authorization checks (defaults to "human"). "human", "operator",
+	// and legacy "TJ" are always accepted as operator aliases.
+	Operator         string `toml:"operator"`
 	BranchPrefix     string `toml:"branch_prefix"`
 	BaseBranch       string `toml:"base_branch"`
 	WorkerAgent      string `toml:"worker_agent"`
@@ -110,7 +116,7 @@ type Config struct {
 	// ([councils.<name>]); empty by default (council.go, docs/council.md).
 	Councils map[string]CouncilConfig `toml:"councils"`
 
-	// Autonomy is the dial: how far beads go without TJ; see
+	// Autonomy is the dial: how far beads go without the operator; see
 	// docs/design/autonomy-dial.md. It also decides what auto_close and
 	// auto_resolve did: the ticker closes and resolves at level 3 and above.
 	Autonomy AutonomyConfig `toml:"autonomy"`
@@ -119,7 +125,7 @@ type Config struct {
 	// them; see accept.go.
 	Verifier VerifierConfig `toml:"verifier"`
 
-	// Tap serves signed one-time approval links on the tailnet, so TJ can
+	// Tap serves signed one-time approval links on the tailnet, so the operator can
 	// answer a worker's approval prompt from a phone; see tap.go and
 	// docs/approval-taps.md. Off unless [tap] enabled is set.
 	Tap TapConfig `toml:"tap"`
@@ -903,9 +909,185 @@ func (c Config) launchBypass(b Bead, host string) bool {
 	return lvl == 9 && host == localHost
 }
 
+const (
+	defaultOperatorName   = "human"
+	legacyOperatorAlias   = "TJ"
+	defaultFallbackPrefix = "qm/"
+)
+
+var reservedOperatorNames = []string{
+	"coordinator",
+	"worker",
+	"ticker",
+	"inbox-runner",
+	"dial",
+	"reviewer",
+}
+
+// currentUsername resolves the current OS username for deriving the default
+// branch_prefix; tests override it to cover arbitrary usernames and failures.
+var currentUsername = func() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	return u.Username, nil
+}
+
+// sanitizeBranchPrefix converts an OS username into a safe lowercase git
+// branch prefix "<user>/", falling back to "qm/" when unavailable or empty.
+func sanitizeBranchPrefix(username string) string {
+	if idx := strings.LastIndexAny(username, `\/`); idx >= 0 {
+		username = username[idx+1:]
+	}
+	username = strings.ToLower(strings.TrimSpace(username))
+	var b strings.Builder
+	for _, r := range username {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	for strings.Contains(s, "..") {
+		s = strings.ReplaceAll(s, "..", ".")
+	}
+	for {
+		trimmed := strings.TrimRight(s, ".-")
+		if strings.HasSuffix(trimmed, ".lock") {
+			s = strings.TrimSuffix(trimmed, ".lock")
+			continue
+		}
+		s = trimmed
+		break
+	}
+	s = strings.Trim(s, ".-")
+	if s == "" || s == "_" {
+		return defaultFallbackPrefix
+	}
+	return s + "/"
+}
+
+func defaultBranchPrefix() string {
+	name, err := currentUsername()
+	if err != nil {
+		return defaultFallbackPrefix
+	}
+	return sanitizeBranchPrefix(name)
+}
+
+// operatorName returns the configured human operator name, or "human" when
+// operator is unset.
+func (c Config) operatorName() string {
+	if s := strings.TrimSpace(c.Operator); s != "" {
+		return s
+	}
+	return defaultOperatorName
+}
+
+// isOperator reports whether by identifies the human operator. It accepts
+// "human", "operator", the configured Operator (when non-empty), and the
+// backwards-compatible legacy "TJ" alias.
+func (c Config) isOperator(by string) bool {
+	by = strings.TrimSpace(by)
+	if by == "" {
+		return false
+	}
+	if by == defaultOperatorName || by == "operator" || by == legacyOperatorAlias {
+		return true
+	}
+	if op := strings.TrimSpace(c.Operator); op != "" && by == op {
+		return true
+	}
+	return false
+}
+
+func (c Config) validateOperator() error {
+	op := strings.TrimSpace(c.Operator)
+	if op == "" {
+		return nil
+	}
+	for _, r := range op {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("operator %q contains control characters", c.Operator)
+		}
+	}
+	lower := strings.ToLower(op)
+	if slices.Contains(reservedOperatorNames, lower) {
+		return fmt.Errorf("operator %q conflicts with reserved automated actor name", op)
+	}
+	return nil
+}
+
+// answeredByOperatorActor reports whether line credits the human operator
+// immediately after "[<hash>] by " (never matching trailing prose) and returns
+// the matched actor token.
+func (c Config) answeredByOperatorActor(line, hash string) (string, bool) {
+	if hash == "" {
+		return "", false
+	}
+	needle := "[" + hash + "] by "
+	_, after, ok := strings.Cut(line, needle)
+	if !ok {
+		return "", false
+	}
+	if op := strings.TrimSpace(c.Operator); op != "" {
+		if rest, ok := strings.CutPrefix(after, op); ok && isActorDelimiter(rest) {
+			return op, true
+		}
+	}
+	for _, alias := range []string{defaultOperatorName, "operator", legacyOperatorAlias} {
+		if rest, ok := strings.CutPrefix(after, alias); ok && isActorDelimiter(rest) {
+			return alias, true
+		}
+	}
+	return "", false
+}
+
+func isActorDelimiter(rest string) bool {
+	return rest == "" || rest[0] == ' ' || rest[0] == ':'
+}
+
+var activeOperator atomic.Pointer[string]
+
+func setActiveOperator(op string) {
+	op = strings.TrimSpace(op)
+	if op == "" {
+		activeOperator.Store(nil)
+		return
+	}
+	activeOperator.Store(&op)
+}
+
+func activeOperatorName() string {
+	if p := activeOperator.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// hasOperatorNotePrefix reports whether a bead note starts with an operator
+// prefix ("HUMAN ", "OPERATOR ", the configured operator, or legacy "TJ ").
+func (c Config) hasOperatorNotePrefix(note string) bool {
+	if strings.HasPrefix(note, "HUMAN ") || strings.HasPrefix(note, "human ") ||
+		strings.HasPrefix(note, "OPERATOR ") || strings.HasPrefix(note, "operator ") ||
+		strings.HasPrefix(note, legacyOperatorAlias+" ") {
+		return true
+	}
+	if op := strings.TrimSpace(c.Operator); op != "" {
+		if strings.HasPrefix(note, op+" ") || strings.HasPrefix(note, strings.ToUpper(op)+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOperatorNotePrefix(note string) bool {
+	return (Config{Operator: activeOperatorName()}).hasOperatorNotePrefix(note)
+}
+
 func defaultConfig() Config {
 	return Config{
-		BranchPrefix:          "tj/",
+		BranchPrefix:          defaultBranchPrefix(),
 		BaseBranch:            "main",
 		WorkerAgent:           "claude",
 		CoordinatorAgent:      "claude",
@@ -1075,6 +1257,10 @@ func loadConfig() (Config, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return cfg, err
 	}
+	cfg.Operator = strings.TrimSpace(cfg.Operator)
+	if err := cfg.validateOperator(); err != nil {
+		return cfg, err
+	}
 	cfg.Autonomy.migrate(md.IsDefined("autonomy", "level"))
 	if err := cfg.Autonomy.validate(); err != nil {
 		return cfg, err
@@ -1161,6 +1347,7 @@ func loadConfig() (Config, error) {
 	if os.Getenv("BEADS_DIR") == "" {
 		os.Setenv("BEADS_DIR", cfg.BeadsDir)
 	}
+	setActiveOperator(cfg.Operator)
 	return cfg, nil
 }
 

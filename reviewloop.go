@@ -315,6 +315,7 @@ type reviewHeadInfo struct {
 // reviewer dispatch, implementer tell routing, and escalation are fully
 // testable without live bd, herdr, or git subprocesses.
 type reviewLoopEnv struct {
+	cfg              Config
 	show             func(id string) (Bead, error)
 	note             func(id, text string) error
 	setStatus        func(id, status string) error
@@ -335,6 +336,7 @@ func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 	hh := h.on(cfg.coordSocket())
 	bd := Beads{}
 	return reviewLoopEnv{
+		cfg:        cfg,
 		show:       bd.Show,
 		note:       bd.Note,
 		setStatus:  bd.SetStatus,
@@ -667,9 +669,13 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		by = "coordinator"
 	}
 
+	if env.cfg.Operator == "" && cfg.Operator != "" {
+		env.cfg = cfg
+	}
+	op := cfg.operatorName()
 	if opts.Reset {
-		if by != "TJ" {
-			return ReviewRequestResult{}, fmt.Errorf("%w: --reset requires --by TJ; automated callers cannot bypass the review round cap", errReviewLoop)
+		if !cfg.isOperator(by) {
+			return ReviewRequestResult{}, fmt.Errorf("%w: --reset requires --by %s; automated callers cannot bypass the review round cap", errReviewLoop, op)
 		}
 		st.State = ""
 		st.CurrentRound = 0
@@ -681,8 +687,8 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	}
 
 	if st.State == reviewStateEscalated {
-		return ReviewRequestResult{}, fmt.Errorf("%w: %s escalated to needs_me after %d/%d rounds; resolve needs_me or rerun with --reset --by TJ",
-			errReviewLoop, id, st.CurrentRound, st.MaxRounds)
+		return ReviewRequestResult{}, fmt.Errorf("%w: %s escalated to needs_me after %d/%d rounds; resolve needs_me or rerun with --reset --by %s",
+			errReviewLoop, id, st.CurrentRound, st.MaxRounds, op)
 	}
 	if st.State == reviewStatePending && st.LastHeadSHA == info.HeadSHA {
 		msg := fmt.Sprintf("review round %d/%d already pending for %s at %s", st.CurrentRound, st.MaxRounds, id, short(info.HeadSHA))
@@ -747,7 +753,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		if env.createBead == nil {
 			return ReviewRequestResult{}, fmt.Errorf("%w: cannot spawn reviewer bead (bead creation unavailable)", errReviewLoop)
 		}
-		if env.enforce != nil && by != "TJ" {
+		if env.enforce != nil && !cfg.isOperator(by) {
 			prefix, err := env.enforce(b, "dispatch", by)
 			if err != nil {
 				return ReviewRequestResult{}, err
@@ -781,7 +787,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	}
 
 	if revBead != "" {
-		if spawnedBead == "" && env.enforce != nil && by != "TJ" {
+		if spawnedBead == "" && env.enforce != nil && !cfg.isOperator(by) {
 			prefix, err := env.enforce(b, "wake", by)
 			if err != nil {
 				return ReviewRequestResult{}, err
@@ -799,7 +805,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 			}
 		}
 		if !told && env.dispatchReviewer != nil {
-			if !dispatchEnforced && env.enforce != nil && by != "TJ" {
+			if !dispatchEnforced && env.enforce != nil && !cfg.isOperator(by) {
 				prefix, err := env.enforce(b, "dispatch", by)
 				if err != nil {
 					return ReviewRequestResult{}, err
@@ -811,9 +817,9 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 				_ = env.note(revBead, prompt)
 			}
 			dispatchBy := by
-			if dispatchEnforced && by != "TJ" {
+			if dispatchEnforced && !cfg.isOperator(by) {
 				// Already enforced and journaled the dispatch check above.
-				dispatchBy = "TJ"
+				dispatchBy = cfg.operatorName()
 			}
 			msg, derr := env.dispatchReviewer(revBead, selectedRole, opts.Agent, dispatchBy)
 			if derr != nil {
@@ -1033,8 +1039,8 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 			}
 		}
 		if st.CurrentRound >= st.MaxRounds {
-			return ReviewVerdictResult{}, fmt.Errorf("%w: review round limit (%d/%d) reached; cannot record additional round without --reset --by TJ",
-				errReviewLoop, st.CurrentRound, st.MaxRounds)
+			return ReviewVerdictResult{}, fmt.Errorf("%w: review round limit (%d/%d) reached; cannot record additional round without --reset --by %s",
+				errReviewLoop, st.CurrentRound, st.MaxRounds, env.cfg.operatorName())
 		}
 		st.CurrentRound++
 		st.Rounds = append(st.Rounds, ReviewRound{
@@ -1193,8 +1199,8 @@ func escalateReviewLoop(env reviewLoopEnv, b Bead, st *ReviewLoopState, headSHA,
 	if env.note != nil {
 		_ = env.note(b.ID, fmt.Sprintf("REVIEW ESCALATED: round %d/%d head=%s — %s", st.CurrentRound, st.MaxRounds, short(headSHA), why))
 		question := fmt.Sprintf(
-			"QUESTION: Skeptical review loop for %s reached max rounds (%d/%d) at %s (%s). How should we proceed? Recommendation: 1 — inspect the remaining blocking findings and either grant one more fix round or narrow scope.\nOPTIONS:\n1. Reset review cap (`quartermaster review request %s --reset --by TJ`) and have implementer address remaining findings\n2. Accept current head %s and proceed to human PR review\n3. Pause implementer and take over manually\nCLASS: 3 — review loop escalation after max rounds",
-			b.ID, st.CurrentRound, st.MaxRounds, short(headSHA), shortTitle(why, 120), b.ID, short(headSHA))
+			"QUESTION: Skeptical review loop for %s reached max rounds (%d/%d) at %s (%s). How should we proceed? Recommendation: 1 — inspect the remaining blocking findings and either grant one more fix round or narrow scope.\nOPTIONS:\n1. Reset review cap (`quartermaster review request %s --reset --by %s`) and have implementer address remaining findings\n2. Accept current head %s and proceed to human PR review\n3. Pause implementer and take over manually\nCLASS: 3 — review loop escalation after max rounds",
+			b.ID, st.CurrentRound, st.MaxRounds, short(headSHA), shortTitle(why, 120), b.ID, env.cfg.operatorName(), short(headSHA))
 		if err := env.note(b.ID, question); err != nil {
 			return err
 		}
@@ -1270,7 +1276,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 				continue
 			}
 			var prefix string
-			if env.enforce != nil && by != "TJ" {
+			if env.enforce != nil && !env.cfg.isOperator(by) {
 				p, eerr := env.enforce(revBead, "close", by)
 				if eerr != nil {
 					msgs = append(msgs, fmt.Sprintf("cleanup skipped for %s: %v", revID, eerr))
@@ -1314,7 +1320,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 		}
 
 		if closed && env.resolveReviewer != nil {
-			if !cleanupEnforced && env.enforce != nil && by != "TJ" {
+			if !cleanupEnforced && env.enforce != nil && !env.cfg.isOperator(by) {
 				if _, eerr := env.enforce(revBead, "resolve", by); eerr != nil {
 					msgs = append(msgs, fmt.Sprintf("resolve skipped for %s: %v", revID, eerr))
 					continue
@@ -1754,8 +1760,8 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		spawn := fs.Bool("spawn", false, "create and dispatch a worktree-free role:reviewer bead if none is linked")
 		agent := fs.String("agent", "", "agent kind override for spawned reviewer")
 		maxRounds := fs.Int("max-rounds", 0, "max ping-pong rounds before escalating to needs_me (default 2, max 5)")
-		reset := fs.Bool("reset", false, "reset round counter and escalation state (requires --by TJ)")
-		by := fs.String("by", "coordinator", "actor requesting review (coordinator, inbox-runner, TJ)")
+		reset := fs.Bool("reset", false, "reset round counter and escalation state (requires --by human/<operator>)")
+		by := fs.String("by", "coordinator", "actor requesting review (coordinator, inbox-runner, human)")
 		asJSON := fs.Bool("json", false, "emit JSON output")
 		pos, err := interspersed(fs, rest)
 		if err != nil {
@@ -1794,7 +1800,7 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		fs.Var(&findingsFlag, "finding", "blocking finding (repeatable): 'file:line: defect — consequence'")
 		var laterFlag stringListFlag
 		fs.Var(&laterFlag, "later", "non-blocking polish item (repeatable)")
-		by := fs.String("by", roleReviewer, "actor recording verdict (reviewer, coordinator, TJ)")
+		by := fs.String("by", roleReviewer, "actor recording verdict (reviewer, coordinator, human)")
 		noRoute := fs.Bool("no-route", false, "record verdict without calling tell on the implementer")
 		asJSON := fs.Bool("json", false, "emit JSON output")
 		pos, err := interspersed(fs, rest)

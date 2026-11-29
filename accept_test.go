@@ -367,10 +367,10 @@ func (f *fakeClose) env() closeEnv {
 			return nil
 		},
 		enforce: func(_ Bead, by string) (string, error) {
-			if f.denied && by != "TJ" {
+			if f.denied && !(Config{}).isOperator(by) {
 				return "", errNotAutonomous
 			}
-			if by == "TJ" {
+			if (Config{}).isOperator(by) {
 				return "", nil
 			}
 			return "AUTO: [" + by + " L4 C3]", nil
@@ -437,7 +437,7 @@ func TestCloseFailReturnsToWorkerThenEscalates(t *testing.T) {
 		t.Fatalf("round 2: err=%v closed=%q status=%q", err, f.closed, f.status)
 	}
 	last := f.notes[len(f.notes)-1]
-	if !strings.Contains(last, "escalated to TJ") || !strings.Contains(last, "Worker's close reason: audited") || !strings.Contains(last, "CLASS: 3") {
+	if !strings.Contains(last, "escalated to human") || !strings.Contains(last, "Worker's close reason: audited") || !strings.Contains(last, "CLASS: 3") {
 		t.Fatalf("escalation note: %s", last)
 	}
 }
@@ -1333,7 +1333,7 @@ func TestVerifierPolicyVsEvidenceDiagnostics(t *testing.T) {
 			t.Fatalf("round 2: err=%v status=%q", err, f.status)
 		}
 		last := f.notes[len(f.notes)-1]
-		if !strings.Contains(last, "(policy-blocked), escalated to TJ") || !strings.Contains(last, "not an evidence failure") || !strings.Contains(last, "CLASS: 3") {
+		if !strings.Contains(last, "(policy-blocked), escalated to human") || !strings.Contains(last, "not an evidence failure") || !strings.Contains(last, "CLASS: 3") {
 			t.Fatalf("round 2 escalation note unclear: %s", last)
 		}
 	})

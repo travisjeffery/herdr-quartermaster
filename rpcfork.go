@@ -434,7 +434,7 @@ func rpcForkCmd(cfg Config, pos []string, by string, out io.Writer) error {
 			if !rpcForkBeadUnchanged(original, current) {
 				return errors.New("fork bead identity/state/ownership changed during preparation; no reservation created")
 			}
-			if level, _ := cfg.beadLevel(current, autonomyStopped()); by != "TJ" && level < 3 {
+			if level, _ := cfg.beadLevel(current, autonomyStopped()); !cfg.isOperator(by) && level < 3 {
 				return fmt.Errorf("%w: fork autonomy changed during preparation", errNotAutonomous)
 			}
 		}

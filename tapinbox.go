@@ -563,11 +563,12 @@ func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIden
 	}
 	var buf bytes.Buffer
 	data := struct {
-		Plan    inboxPlan
-		Token   string
-		Device  string
-		Expires time.Time
-	}{Plan: item, Token: tok, Device: ident.Device, Expires: claims.Exp}
+		Plan     inboxPlan
+		Token    string
+		Operator string
+		Device   string
+		Expires  time.Time
+	}{Plan: item, Token: tok, Operator: s.fullCfg.operatorName(), Device: ident.Device, Expires: claims.Exp}
 	if err := tapPlanConfirmTmpl.Execute(&buf, data); err != nil {
 		s.logf("tap: render plan confirm: %v", err)
 		tapPage(w, http.StatusInternalServerError, "Plan error", "Could not render plan confirmation page.")
@@ -639,7 +640,8 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	if show == nil {
 		show = func(string) (Bead, error) { return Bead{ID: p.Bead}, nil }
 	}
-	msg, err := approvePlan(s.fullCfg, show, digest, "TJ", approvalTTL, via, now)
+	op := s.fullCfg.operatorName()
+	msg, err := approvePlan(s.fullCfg, show, digest, op, approvalTTL, via, now)
 	if err != nil {
 		s.refuse(w, http.StatusInternalServerError, p.Bead, "plan approval failed: "+err.Error())
 		return
@@ -647,12 +649,13 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	s.logf("tap: %s", strings.TrimSpace(msg))
 	var buf bytes.Buffer
 	data := struct {
-		Digest  string
-		Short   string
-		Bead    string
-		Device  string
-		Message string
-	}{Digest: digest, Short: short(digest), Bead: p.Bead, Device: ident.Device, Message: strings.TrimSpace(msg)}
+		Digest   string
+		Short    string
+		Bead     string
+		Operator string
+		Device   string
+		Message  string
+	}{Digest: digest, Short: short(digest), Bead: p.Bead, Operator: op, Device: ident.Device, Message: strings.TrimSpace(msg)}
 	if err := tapPlanApprovedTmpl.Execute(&buf, data); err != nil {
 		tapPage(w, http.StatusOK, "Plan approved", strings.TrimSpace(msg))
 		return
@@ -667,7 +670,7 @@ func (s *tapServer) buildInbox(ident tapIdentity, now time.Time) inboxSnapshot {
 	snap := inboxSnapshot{
 		Version:      1,
 		GeneratedAt:  now,
-		Viewer:       inboxViewer{As: "TJ", Device: ident.Device, User: ident.User},
+		Viewer:       inboxViewer{As: s.fullCfg.operatorName(), Device: ident.Device, User: ident.User},
 		Prompts:      []inboxPrompt{},
 		Questions:    []inboxQuestion{},
 		Plans:        []inboxPlan{},
@@ -1155,7 +1158,7 @@ func (s *tapServer) collectPendingPlans(activeByID map[string]Bead, now time.Tim
 }
 
 // describePlan classifies a stored plan's approval state at now, returning
-// pending=true when it is waiting for TJ approval (needs_me, expired, or
+// pending=true when it is waiting for operator approval (needs_me, expired, or
 // checked with pass == false, and neither done/failed nor belonging to a
 // closed bead).
 func (s *tapServer) describePlan(p Plan, digest string, events []planEvent, b Bead, now time.Time) (inboxPlan, bool, string) {
@@ -1209,7 +1212,7 @@ func (s *tapServer) describePlan(p Plan, digest string, events []planEvent, b Be
 		ShortDigest: short(digest),
 		Status:      status,
 		Why:         why,
-		State:       planState(events, digest, now),
+		State:       planStateFor(s.fullCfg, events, digest, now),
 		Class:       topClass,
 		UpdatedAt:   lastEv.At,
 		Steps:       steps,
@@ -1901,7 +1904,7 @@ footer{margin-top:24px;padding-top:14px;border-top:1px solid var(--border);font-
 <section id="plans">
   <div class="sec-head"><h2>Pending Checked Plans ({{.Counts.Plans}})</h2></div>
   {{if eq (len .Plans) 0}}
-    <div class="sec-empty">No checked execution plans awaiting TJ approval.</div>
+    <div class="sec-empty">No checked execution plans awaiting {{.Viewer.As}} approval.</div>
   {{end}}
   {{range .Plans}}
   {{$tone := planClassTone .Class}}
@@ -1970,7 +1973,7 @@ footer{margin-top:24px;padding-top:14px;border-top:1px solid var(--border);font-
 </section>
 
 <footer>
-  <span>Viewing as TJ from {{.Viewer.Device}}</span>
+  <span>Viewing as {{.Viewer.As}} from {{.Viewer.Device}}</span>
   <span>Updated {{fmtStamp .GeneratedAt}} · <a href="/inbox.json">JSON</a></span>
 </footer>
 </div>
@@ -2056,9 +2059,9 @@ button{font-size:1.1em;font-weight:700;padding:.8em 1.2em;width:100%;border-radi
 {{end}}
 <form method="post" action="/inbox/plan/{{.Plan.Digest}}">
   <input type="hidden" name="token" value="{{.Token}}">
-  <button type="submit">Approve plan {{.Plan.ShortDigest}} as TJ (1h)</button>
+  <button type="submit">Approve plan {{.Plan.ShortDigest}} as {{.Operator}} (1h)</button>
 </form>
-<p>You are approving as TJ from {{.Device}} (confirmation token expires {{fmtTime .Expires}}). Anything else: close this page.</p>
+<p>You are approving as {{.Operator}} from {{.Device}} (confirmation token expires {{fmtTime .Expires}}). Anything else: close this page.</p>
 <p><a href="/inbox">Back to Inbox</a></p>
 </body>
 </html>`))
@@ -2078,7 +2081,7 @@ pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;b
 <body>
 <h1>Plan {{.Short}} approved</h1>
 <pre>{{.Message}}</pre>
-<p>Approved as TJ from {{.Device}}.</p>
+<p>Approved as {{.Operator}} from {{.Device}}.</p>
 <p><a href="/inbox">Back to Inbox</a></p>
 </body>
 </html>`))

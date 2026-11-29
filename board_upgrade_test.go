@@ -246,7 +246,7 @@ func TestBoardAnswerStructuredNeedsMeEndToEnd(t *testing.T) {
 	if beadState.Status != StatusInProgress {
 		t.Fatalf("bead status = %s, want in_progress", beadState.Status)
 	}
-	if len(noted) != 1 || !strings.Contains(noted[0], "NEEDS_ME ANSWERED: 2 One region first") || !strings.Contains(noted[0], "by TJ via board") {
+	if len(noted) != 1 || !strings.Contains(noted[0], "NEEDS_ME ANSWERED: 2 One region first") || !strings.Contains(noted[0], "by human via board") {
 		t.Fatalf("unexpected note: %v", noted)
 	}
 	if !strings.Contains(told, "2. One region first") || !strings.Contains(told, "via board") {
@@ -280,7 +280,7 @@ func TestBoardAnswerStructuredNeedsMeEndToEnd(t *testing.T) {
 	if beadState.Status != StatusInProgress {
 		t.Fatalf("custom text status = %s, want in_progress", beadState.Status)
 	}
-	if len(noted) < 1 || !strings.Contains(noted[0], "NEEDS_ME ANSWERED: free text") || !strings.Contains(noted[0], "by TJ via board: wait for canary metrics first") {
+	if len(noted) < 1 || !strings.Contains(noted[0], "NEEDS_ME ANSWERED: free text") || !strings.Contains(noted[0], "by human via board: wait for canary metrics first") {
 		t.Fatalf("custom text note = %v", noted)
 	}
 

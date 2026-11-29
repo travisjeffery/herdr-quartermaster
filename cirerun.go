@@ -284,7 +284,7 @@ type ciRerunEnv struct {
 func (c Config) enforceCIRerun(b Bead, now time.Time) (string, int, int, error) {
 	class := c.CIRerun.minLevel()
 	lvl, why := c.beadLevel(b, autonomyStopped())
-	prefix, err := allow(b.ID, "ticker", "ci-rerun", class, lvl, why)
+	prefix, err := c.allow(b.ID, "ticker", "ci-rerun", class, lvl, why)
 	if err != nil {
 		return "", lvl, class, err
 	}
