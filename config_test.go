@@ -562,3 +562,150 @@ brief = "investigator"
 		})
 	}
 }
+
+func TestLoadConfigWorktreesValidation(t *testing.T) {
+	writeCfg := func(t *testing.T, body string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("defaults to cow=auto and empty directory/include", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\n")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if got := cfg.Worktrees.cowMode(); got != worktreeCowAuto {
+			t.Fatalf("cowMode() = %q, want %q", got, worktreeCowAuto)
+		}
+		if cfg.Worktrees.Directory != "" || len(cfg.Worktrees.Include) != 0 {
+			t.Fatalf("unexpected default worktrees config: %+v", cfg.Worktrees)
+		}
+	})
+
+	t.Run("valid cow, tilde directory expansion, and include patterns load cleanly", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		writeCfg(t, `
+repo = "/tmp/repo"
+
+[worktrees]
+cow = "always"
+directory = "~/worktrees"
+
+[worktrees.include]
+"*" = [".env", ".env.local"]
+app = ["node_modules/", ".venv/", "packages/*/node_modules/", "**/cache/"]
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if got := cfg.Worktrees.cowMode(); got != worktreeCowAlways {
+			t.Fatalf("cowMode() = %q, want %q", got, worktreeCowAlways)
+		}
+		wantDir := filepath.Join(home, "worktrees")
+		if cfg.Worktrees.Directory != wantDir {
+			t.Fatalf("Directory = %q, want %q", cfg.Worktrees.Directory, wantDir)
+		}
+		if !slices.Equal(cfg.Worktrees.Include["*"], []string{".env", ".env.local"}) {
+			t.Fatalf("Include[*] = %v", cfg.Worktrees.Include["*"])
+		}
+		if !slices.Equal(cfg.Worktrees.Include["app"], []string{"node_modules/", ".venv/", "packages/*/node_modules/", "**/cache/"}) {
+			t.Fatalf("Include[app] = %v", cfg.Worktrees.Include["app"])
+		}
+	})
+
+	t.Run("cow=off loads cleanly", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\n[worktrees]\ncow = \"off\"\n")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if got := cfg.Worktrees.cowMode(); got != worktreeCowOff {
+			t.Fatalf("cowMode() = %q, want %q", got, worktreeCowOff)
+		}
+	})
+
+	invalid := map[string]struct {
+		toml string
+		want string
+	}{
+		"unknown cow mode": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees]\ncow = \"force\"\n",
+			want: "unknown cow mode",
+		},
+		"uppercase cow mode": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees]\ncow = \"AUTO\"\n",
+			want: "unknown cow mode",
+		},
+		"relative directory": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees]\ndirectory = \"worktrees\"\n",
+			want: "absolute path or start with ~/",
+		},
+		"bare tilde directory": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees]\ndirectory = \"~\"\n",
+			want: "absolute path or start with ~/",
+		},
+		"whitespace around directory": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees]\ndirectory = \" /tmp/wt \"\n",
+			want: "surrounding whitespace",
+		},
+		"invalid include repo key slash": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"a/b\" = [\".env\"]\n",
+			want: "invalid repo key",
+		},
+		"invalid include repo key dotdot": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"..\" = [\".env\"]\n",
+			want: "invalid repo key",
+		},
+		"empty include pattern": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"*\" = [\"\"]\n",
+			want: "must be non-empty",
+		},
+		"surrounding whitespace include pattern": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"*\" = [\" .env \"]\n",
+			want: "surrounding whitespace",
+		},
+		"absolute include pattern": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"*\" = [\"/etc/passwd\"]\n",
+			want: "must be relative",
+		},
+		"parent traversal include pattern": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"*\" = [\"../secret\"]\n",
+			want: "invalid path segment",
+		},
+		"nested traversal include pattern": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"*\" = [\"a/../../b\"]\n",
+			want: "invalid path segment",
+		},
+		"dot include pattern": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"*\" = [\".\"]\n",
+			want: "invalid path segment",
+		},
+		"git dir include pattern": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"*\" = [\".git/config\"]\n",
+			want: "must not reference .git",
+		},
+		"backslash include pattern": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"*\" = [\"foo\\\\bar\"]\n",
+			want: "forward slashes",
+		},
+		"malformed glob include pattern": {
+			toml: "repo = \"/tmp/repo\"\n[worktrees.include]\n\"*\" = [\"packages/[unclosed/node_modules\"]\n",
+			want: "syntax error",
+		},
+	}
+	for name, tc := range invalid {
+		t.Run("reject/"+name, func(t *testing.T) {
+			writeCfg(t, tc.toml)
+			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("loadConfig() err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

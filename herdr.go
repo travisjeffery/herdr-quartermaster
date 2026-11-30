@@ -268,6 +268,16 @@ func (h Herdr) WorktreeOpen(repo, branch, label string, focus bool) (Opened, err
 	return parseOpened(res)
 }
 
+// WorktreeOpenPath opens an existing Git worktree at an exact checkout path.
+// Herdr's `worktree open` treats --path and --branch as mutually exclusive.
+func (h Herdr) WorktreeOpenPath(repo, path, label string, focus bool) (Opened, error) {
+	res, err := h.call(60*time.Second, "worktree", "open", "--cwd", repo, "--path", path, "--label", label, focusFlag(focus))
+	if err != nil {
+		return Opened{}, err
+	}
+	return parseOpened(res)
+}
+
 // WorktreeRemove removes a workspace's worktree checkout. herdr refuses one
 // with modified or untracked files unless force is set.
 func (h Herdr) WorktreeRemove(workspace string, force bool) error {
