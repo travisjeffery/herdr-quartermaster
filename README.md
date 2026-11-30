@@ -146,6 +146,7 @@ quartermaster coordinator
 - [Durable workflows & cards](docs/workflows.md) — Code-defined rollout workflows (`quartermaster workflow`) and structured `ask_user` / milestone cards (`quartermaster card`).
 - [End-to-end delivery loop](docs/workflow-delivery-loop.md) — Bounded pre-PR `quartermaster review` ping-pong, security-path routing, and auto-chained `quartermaster rollout`.
 - [Watches](docs/watches.md) — Declarative per-bead external condition watches (`gh-release`, `gh-pr`, `gh-run`, `http`, `cmd`).
+- [Standing scheduled missions](docs/schedules.md) — Recurring `[schedules.<name>]` missions (`cron` or `every`), active-bead deduplication, autonomy-gated `auto_dispatch`, and `quartermaster schedule`.
 - [Async coordinator jobs](docs/jobs.md) — Durable state-dir-backed job queue (`quartermaster job`) for coordinator gate verbs.
 
 ### Notifications & remote approvals

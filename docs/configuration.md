@@ -189,6 +189,23 @@ enabled = true            # automatically run `gh run rerun <run_id> --failed` o
 max_reruns = 2            # max auto-reruns per (pr, head_sha) before surfacing checks_failing; 0 disables
 min_level = 3             # minimum bead autonomy level required to auto-rerun failed CI jobs
 # patterns = ["(?i)spot.*preempt", "(?i)exit code 137", "(?i)lost communication"]  # overrides built-in regexes
+
+# [schedules.<name>]      # standing recurring missions (docs/schedules.md); validated on load
+# enabled = true          # default true when table present; false pauses
+# cron = "0 2 * * *"      # 5-field cron (min hour dom mon dow); mutually exclusive with every
+# # every = "24h"         # positive Go duration >= 1m; mutually exclusive with cron
+# timezone = "UTC"        # optional IANA timezone (defaults to local TZ)
+# repo = "app"            # optional key from [repos] -> adds repo:<name> label
+# title = "Nightly flaky-test sweep"
+# description = "..."     # optional inline description
+# description_file = "~/prompts/nightly-sweep.md"  # optional ~-expanded description file
+# role = "investigator"   # optional built-in or [roles.<name>] role -> adds role:<name> label
+# agent = "pi"            # optional worker agent override
+# priority = 2            # 0-4 (default 2)
+# labels = ["quality"]    # extra labels; Quartermaster always adds schedule:<name>
+# autonomy = 3            # optional per-bead autonomy:N cap (0..[autonomy] max, never 8/9)
+# lock = "flake-sweep"    # optional shared resource lock -> adds lock:<name> label
+# auto_dispatch = false   # default false (creates open bead + schedule_created); true gates Class 3
 ```
 
 ## Configuration notes
@@ -327,4 +344,5 @@ infra = ["aws"]
 - Outbound notifications & event feed (`[notify]`): [docs/notifications.md](notifications.md)
 - Headless inbox runner (`[inbox_runner]`): [docs/inbox-runner.md](inbox-runner.md)
 - Declarative watches (`[watches]`): [docs/watches.md](watches.md)
+- Standing scheduled missions (`[schedules.<name>]`): [docs/schedules.md](schedules.md)
 - Agent backends: [docs/agents.md](agents.md), [docs/pi.md](pi.md), [docs/agy.md](agy.md)

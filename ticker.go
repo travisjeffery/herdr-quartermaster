@@ -271,6 +271,8 @@ type Ticker struct {
 	side           *sidebar
 	watchEnv       *WatchEnv
 	jobEnv         *JobEnv
+	scheduleEnv    *ScheduleEnv
+	scheduleGate   *scheduleTickerGate
 	orphanEnv      *orphanFinishEnv
 	blockerEnv     *blockerWakeEnv
 	ciRerunEnv     *ciRerunEnv
@@ -293,7 +295,7 @@ func (t Ticker) clock() time.Time {
 
 func newTicker(cfg Config, logger *log.Logger) Ticker {
 	h := newHerdr().on(cfg.coordSocket())
-	return Ticker{cfg: cfg, herdr: h, beads: Beads{}, gh: GH{repo: cfg.Repo}, log: logger, side: newSidebar(h, cfg.tick(), logger)}
+	return Ticker{cfg: cfg, herdr: h, beads: Beads{}, gh: GH{repo: cfg.Repo}, log: logger, side: newSidebar(h, cfg.tick(), logger), scheduleGate: &scheduleTickerGate{}}
 }
 
 // gather joins beads, agents and PRs into threads. Only beads a worker could
@@ -1066,6 +1068,7 @@ func (t Ticker) once(st *TickerState) error {
 	t.reconcileCouncils(now)
 	t.advanceWorkflows(st, threads, now)
 	t.processJobs(st, threads, agents, now)
+	t.checkSchedules(allBeads, now)
 	piCoordStatus := t.nudgeCoordinator(st, agents, now)
 	t.triggerInboxRunnerWithStatus(st, agents, piCoordStatus, now)
 	return nil
@@ -1288,6 +1291,56 @@ func (t Ticker) checkWatches(threads []Thread, agents map[string]Agent, now time
 		}
 	}
 	return outcomes
+}
+
+func (t Ticker) checkSchedules(allBeads []Bead, now time.Time) {
+	if len(t.cfg.Schedules) == 0 {
+		return
+	}
+	var anchor time.Time
+	if t.scheduleGate != nil {
+		if !t.scheduleGate.lastCheck.IsZero() && now.Sub(t.scheduleGate.lastCheck) < time.Minute {
+			return
+		}
+		anchor = t.scheduleGate.lastCheck
+		t.scheduleGate.lastCheck = now
+	}
+	var env ScheduleEnv
+	if t.scheduleEnv != nil {
+		env = *t.scheduleEnv
+	} else {
+		env = liveScheduleEnv(t.cfg, t.herdr)
+	}
+	if env.now == nil {
+		env.now = func() time.Time { return now }
+	}
+	if env.logf == nil && t.log != nil {
+		env.logf = t.log.Printf
+	}
+	results, err := evaluateSchedulePass(t.cfg, env, allBeads, true, "", false, false, "ticker", anchor)
+	if err != nil {
+		if t.log != nil {
+			t.log.Printf("schedules: %v", err)
+		}
+		return
+	}
+	if t.log == nil {
+		return
+	}
+	for _, r := range results {
+		switch r.Outcome {
+		case scheduleOutcomeCreated:
+			t.log.Printf("schedule %s created %s", r.Name, r.BeadID)
+		case scheduleOutcomeDispatched:
+			t.log.Printf("schedule %s dispatched %s", r.Name, r.BeadID)
+		case scheduleOutcomeSkippedActive:
+			t.log.Printf("schedule %s skipped (active %s)", r.Name, r.ActiveBead)
+		case scheduleOutcomeAutonomyDenied:
+			t.log.Printf("schedule %s created %s (auto_dispatch denied: %s)", r.Name, r.BeadID, r.Reason)
+		case scheduleOutcomeError:
+			t.log.Printf("schedule %s error: %s", r.Name, r.Error)
+		}
+	}
 }
 
 func (t Ticker) nudgeCoordinator(st *TickerState, agents map[string]Agent, now time.Time) *piCoordinatorStatus {
