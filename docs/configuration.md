@@ -206,6 +206,11 @@ min_level = 3             # minimum bead autonomy level required to auto-rerun f
 # autonomy = 3            # optional per-bead autonomy:N cap (0..[autonomy] max, never 8/9)
 # lock = "flake-sweep"    # optional shared resource lock -> adds lock:<name> label
 # auto_dispatch = false   # default false (creates open bead + schedule_created); true gates Class 3
+
+[distill]                 # closed-loop post-mortem distillation (docs/distill.md)
+enabled = true            # default true; false disables scan, digest surfacing, and /inbox proposals
+window_days = 7           # default lookback window in days when --since is omitted (1..365)
+min_occurrences = 2       # minimum repeated occurrences for pattern-grouped friction signals (>= 1)
 ```
 
 ## Configuration notes
@@ -345,4 +350,5 @@ infra = ["aws"]
 - Headless inbox runner (`[inbox_runner]`): [docs/inbox-runner.md](inbox-runner.md)
 - Declarative watches (`[watches]`): [docs/watches.md](watches.md)
 - Standing scheduled missions (`[schedules.<name>]`): [docs/schedules.md](schedules.md)
+- Closed-loop post-mortem distillation (`[distill]`): [docs/distill.md](distill.md)
 - Agent backends: [docs/agents.md](agents.md), [docs/pi.md](pi.md), [docs/agy.md](agy.md)

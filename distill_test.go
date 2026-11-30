@@ -1,0 +1,1683 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func setupDistillTestDirs(t *testing.T) (stateDirPath, cfgDirPath string) {
+	t.Helper()
+	stateDirPath = t.TempDir()
+	cfgDirPath = t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDirPath)
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDirPath)
+	return stateDirPath, cfgDirPath
+}
+
+func TestDistillConfigValidation(t *testing.T) {
+	_, cfgDir := setupDistillTestDirs(t)
+	repoDir := t.TempDir()
+
+	writeCfg := func(body string) (Config, error) {
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return loadConfig()
+	}
+
+	t.Run("defaults when omitted", func(t *testing.T) {
+		cfg, err := writeCfg("repo = " + strconv.Quote(repoDir) + "\n")
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if !cfg.Distill.enabled() || cfg.Distill.effectiveWindowDays() != 7 || cfg.Distill.effectiveMinOccurrences() != 2 {
+			t.Fatalf("unexpected defaults: enabled=%v window=%d min=%d", cfg.Distill.enabled(), cfg.Distill.effectiveWindowDays(), cfg.Distill.effectiveMinOccurrences())
+		}
+	})
+
+	t.Run("valid explicit table", func(t *testing.T) {
+		cfg, err := writeCfg("repo = " + strconv.Quote(repoDir) + "\n\n[distill]\nenabled = false\nwindow_days = 14\nmin_occurrences = 3\n")
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if cfg.Distill.enabled() || cfg.Distill.effectiveWindowDays() != 14 || cfg.Distill.effectiveMinOccurrences() != 3 {
+			t.Fatalf("unexpected explicit values: enabled=%v window=%d min=%d", cfg.Distill.enabled(), cfg.Distill.effectiveWindowDays(), cfg.Distill.effectiveMinOccurrences())
+		}
+	})
+
+	badCases := []struct {
+		name string
+		toml string
+		want string
+	}{
+		{"window_days zero", "[distill]\nwindow_days = 0\n", "window_days"},
+		{"window_days negative", "[distill]\nwindow_days = -3\n", "window_days"},
+		{"window_days too large", "[distill]\nwindow_days = 400\n", "window_days"},
+		{"min_occurrences zero", "[distill]\nmin_occurrences = 0\n", "min_occurrences"},
+		{"min_occurrences negative", "[distill]\nmin_occurrences = -1\n", "min_occurrences"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := writeCfg("repo = " + strconv.Quote(repoDir) + "\n\n" + tc.toml)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got err=%v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestDistillSignalExtraction(t *testing.T) {
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	cfg := defaultConfig()
+	cfg.Verifier.AllowCommands = []string{"dig"}
+
+	env := distillEnv{
+		cfg: cfg,
+		now: func() time.Time { return now },
+		listReviewLoops: func() ([]ReviewLoopState, error) {
+			return []ReviewLoopState{
+				// Resolved cannot_merge loop -> extracted as memory proposal.
+				{
+					Version:       1,
+					Bead:          "task-101",
+					State:         reviewStateApproved,
+					PassedHeadSHA: strings.Repeat("b", 40),
+					UpdatedAt:     now.Add(-24 * time.Hour),
+					Rounds: []ReviewRound{
+						{
+							Round:     1,
+							HeadSHA:   strings.Repeat("a", 40),
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-26 * time.Hour),
+							Findings: []ReviewFinding{
+								{
+									File:        "schedule.go",
+									Line:        240,
+									Summary:     "Midnight DST spring-forward skips 01:xx slot",
+									Consequence: "daily cron jobs miss scheduled run",
+								},
+							},
+						},
+						{
+							Round:     2,
+							HeadSHA:   strings.Repeat("b", 40),
+							Verdict:   reviewVerdictCanMerge,
+							VerdictAt: now.Add(-24 * time.Hour),
+						},
+					},
+				},
+				// Unresolved cannot_merge loop -> MUST NOT be extracted.
+				{
+					Version:   1,
+					Bead:      "task-102",
+					State:     reviewStateChanges,
+					UpdatedAt: now.Add(-2 * time.Hour),
+					Rounds: []ReviewRound{
+						{
+							Round:     1,
+							HeadSHA:   strings.Repeat("c", 40),
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-2 * time.Hour),
+							Findings:  []ReviewFinding{{File: "wip.go", Summary: "Still in progress finding"}},
+						},
+					},
+				},
+				// Stale resolved loop outside window -> MUST NOT be extracted.
+				{
+					Version:       1,
+					Bead:          "task-103",
+					State:         reviewStateApproved,
+					PassedHeadSHA: strings.Repeat("d", 40),
+					UpdatedAt:     now.AddDate(0, 0, -20),
+					Rounds: []ReviewRound{
+						{
+							Round:     1,
+							HeadSHA:   strings.Repeat("e", 40),
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.AddDate(0, 0, -21),
+							Findings:  []ReviewFinding{{File: "old.go", Summary: "Old resolved finding"}},
+						},
+						{
+							Round:     2,
+							HeadSHA:   strings.Repeat("d", 40),
+							Verdict:   reviewVerdictCanMerge,
+							VerdictAt: now.AddDate(0, 0, -20),
+						},
+					},
+				},
+			}, nil
+		},
+		listClosed: func(time.Time) ([]Bead, error) {
+			return []Bead{
+				{
+					ID:       "task-201",
+					Status:   StatusClosed,
+					ClosedAt: now.Add(-12 * time.Hour),
+					Notes: strings.Join([]string{
+						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] live zone active — blocked by verifier policy",
+						"VERIFY: fail [verifier] round 2/2 (policy-blocked), escalated to human. Verifier policy blocked live checks: ✗ [policy-blocked: command(cf zones get)] live zone active — blocked by verifier policy",
+						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(dig example.com)] dns ok — already allowlisted",
+						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(aws secretsmanager get-secret-value)] secret check — must never propose",
+						"VERIFY: fail [verifier] round 2/2 (policy-blocked): ✗ [policy-blocked: command(aws secretsmanager get-secret-value)] secret check — must never propose",
+						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(rm -rf /tmp/x)] mutating — must never propose",
+						"VERIFY: fail [verifier] round 2/2 (policy-blocked): ✗ [policy-blocked: command(rm -rf /tmp/x)] mutating — must never propose",
+						"Remember: [ci-clean-runner] Always run go test under env -i with clean PATH excluding bd and gh",
+						"LESSON: Pin test clocks instead of time.Now() to avoid midnight flakiness",
+					}, "\n"),
+				},
+				{
+					ID:       "task-202",
+					Status:   StatusClosed,
+					ClosedAt: now.Add(-6 * time.Hour),
+					Notes: strings.Join([]string{
+						"VERIFY: fail [verifier] round 1/2: ✗ healthz returns 200 — got 503",
+						"VERIFY: fail [verifier] round 2/2: ✗ healthz returns 200 — got 503",
+					}, "\n"),
+				},
+				// Outside lookback window -> ignored.
+				{
+					ID:       "task-old",
+					Status:   StatusClosed,
+					ClosedAt: now.AddDate(0, 0, -15),
+					Notes:    "Remember: Ancient lesson outside window",
+				},
+			}, nil
+		},
+		listOpen: func() ([]Bead, error) {
+			return []Bead{
+				{
+					ID:        "task-203",
+					Status:    StatusNeedsMe,
+					UpdatedAt: now.Add(-1 * time.Hour),
+					Notes:     "VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(kubectl logs)] pod logs clean — blocked once only",
+				},
+			}, nil
+		},
+		readJournal: func(time.Time) ([]journalRecord, error) {
+			return []journalRecord{
+				// Circuit-breaker trip -> harness_bead (threshold 1).
+				{
+					At:    now.Add(-5 * time.Hour),
+					Kind:  journalBreaker,
+					Bead:  "task-301",
+					Class: -1,
+					Text:  "the same step 3 times running: push branch to remote",
+				},
+				// Repeated checks_failing / ci_rerun (2 occurrences -> harness_bead).
+				// Plus a paired journalAuto ci_rerun that must NOT double-count.
+				{
+					At:     now.Add(-4 * time.Hour),
+					Kind:   journalAuto,
+					Bead:   "task-302",
+					Class:  3,
+					Action: "ci_rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] ci rerun PR #10 job unit-tests (spot preempted)",
+				},
+				{
+					At:     now.Add(-4 * time.Hour),
+					Kind:   journalCIRerun,
+					Bead:   "task-302",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "reran PR #10 job unit-tests (spot preempted)",
+				},
+				{
+					At:     now.Add(-3 * time.Hour),
+					Kind:   journalCIRerun,
+					Bead:   "task-303",
+					Class:  3,
+					Action: "exhausted",
+					Pass:   false,
+					Text:   "reran PR #12 job unit-tests (spot preempted)",
+				},
+				// Repeated failed autonomy check refusals (2 occurrences -> harness_bead).
+				{
+					At:     now.Add(-2 * time.Hour),
+					Kind:   journalCheck,
+					Bead:   "task-304",
+					Class:  6,
+					Action: "apply",
+					Pass:   false,
+					Text:   "apply (class 6) is above level 5",
+				},
+				{
+					At:     now.Add(-90 * time.Minute),
+					Kind:   journalCheck,
+					Bead:   "task-305",
+					Class:  6,
+					Action: "apply",
+					Pass:   false,
+					Text:   "apply (class 6) is above level 5",
+				},
+				// Fallback journalVerify for a bead with no VERIFY notes should not
+				// double-count task-201 which already has VERIFY notes.
+				{
+					At:     now.Add(-12 * time.Hour),
+					Kind:   journalVerify,
+					Bead:   "task-201",
+					Class:  -1,
+					Action: "close",
+					Pass:   false,
+					Text:   "✗ [policy-blocked: command(cf zones get)] live zone active — blocked by verifier policy",
+				},
+			}, nil
+		},
+	}
+
+	res, err := distillScan(env, since, 0)
+	if err != nil {
+		t.Fatalf("distillScan failed: %v", err)
+	}
+	if !res.Changed || res.New == 0 || res.TotalPending != res.New {
+		t.Fatalf("unexpected scan summary: %+v", res)
+	}
+
+	bySignal := map[string][]DistillProposal{}
+	for _, p := range res.Proposals {
+		bySignal[p.Signal] = append(bySignal[p.Signal], p)
+	}
+
+	// 1. Review loop finding -> memory proposal (only task-101, not unresolved task-102 or stale task-103).
+	if got := bySignal["review_loop"]; len(got) != 1 {
+		t.Fatalf("review_loop proposals = %d, want 1 (%+v)", len(got), got)
+	} else {
+		p := got[0]
+		if p.Kind != distillKindMemory || p.Class != 3 || !slices.Equal(p.SourceBeads, []string{"task-101"}) {
+			t.Errorf("unexpected review_loop proposal: %+v", p)
+		}
+		if !strings.Contains(p.Action.MemoryValue, "schedule.go") || !strings.Contains(p.Action.MemoryValue, "DST") {
+			t.Errorf("unexpected memory value: %q", p.Action.MemoryValue)
+		}
+	}
+
+	// 2. Verifier policy -> ONLY "cf zones get" (2x, Class 9).
+	// Not "dig" (already allowed), not "aws secretsmanager" or "rm" (unsafe), not "kubectl logs" (only 1x < min_occurrences=2).
+	if got := bySignal["verifier_policy"]; len(got) != 1 {
+		t.Fatalf("verifier_policy proposals = %d, want 1 (%+v)", len(got), got)
+	} else {
+		p := got[0]
+		if p.Kind != distillKindVerifierAllow || p.Class != 9 || p.Action.AllowCommand != "cf zones get" || p.Occurrences != 2 {
+			t.Errorf("unexpected verifier_policy proposal: %+v", p)
+		}
+	}
+
+	// 3. Verifier evidence failure -> harness_bead with ## Acceptance.
+	if got := bySignal["verifier_fail"]; len(got) != 1 {
+		t.Fatalf("verifier_fail proposals = %d, want 1 (%+v)", len(got), got)
+	} else {
+		p := got[0]
+		if p.Kind != distillKindHarnessBead || p.Class != 3 || p.Occurrences != 2 || !strings.Contains(p.Action.BeadDescription, "## Acceptance") {
+			t.Errorf("unexpected verifier_fail proposal: %+v", p)
+		}
+	}
+
+	// 4. Circuit breaker -> harness_bead.
+	if got := bySignal["breaker"]; len(got) != 1 {
+		t.Fatalf("breaker proposals = %d, want 1 (%+v)", len(got), got)
+	} else if got[0].Kind != distillKindHarnessBead || !strings.Contains(got[0].Action.BeadDescription, "## Acceptance") {
+		t.Errorf("unexpected breaker proposal: %+v", got[0])
+	}
+
+	// 5. Repeated checks_failing -> harness_bead with Occurrences == 2 (not 3).
+	if got := bySignal["checks_failing"]; len(got) != 1 {
+		t.Fatalf("checks_failing proposals = %d, want 1 (%+v)", len(got), got)
+	} else if got[0].Occurrences != 2 || len(got[0].SourceBeads) != 2 {
+		t.Errorf("checks_failing expected 2 occurrences across 2 beads, got %+v", got[0])
+	}
+
+	// 6. Repeated refusal -> harness_bead.
+	if got := bySignal["refusal"]; len(got) != 1 {
+		t.Fatalf("refusal proposals = %d, want 1 (%+v)", len(got), got)
+	} else if got[0].Occurrences != 2 {
+		t.Errorf("refusal expected 2 occurrences, got %+v", got[0])
+	}
+
+	// 7. Explicit lessons -> 2 memory proposals (ignoring task-old).
+	if got := bySignal["lesson"]; len(got) != 2 {
+		t.Fatalf("lesson proposals = %d, want 2 (%+v)", len(got), got)
+	} else {
+		foundExplicitKey := false
+		for _, p := range got {
+			if p.Action.MemoryKey == "ci-clean-runner" {
+				foundExplicitKey = true
+			}
+		}
+		if !foundExplicitKey {
+			t.Errorf("expected explicit [ci-clean-runner] key among lessons: %+v", got)
+		}
+	}
+}
+
+func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	beads := []Bead{
+		{
+			ID:       "task-1",
+			Status:   StatusClosed,
+			ClosedAt: now.Add(-3 * time.Hour),
+			Notes: strings.Join([]string{
+				"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] check — denied",
+				"VERIFY: fail [verifier] round 2/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] check — denied",
+			}, "\n"),
+		},
+	}
+
+	env := distillEnv{
+		cfg:        defaultConfig(),
+		now:        func() time.Time { return now },
+		listClosed: func(time.Time) ([]Bead, error) { return beads, nil },
+		journal:    appendJournal,
+	}
+
+	// Scan 1: creates 1 proposal with 2 occurrences.
+	r1, err := distillScan(env, since, 2)
+	if err != nil || r1.New != 1 || !r1.Changed {
+		t.Fatalf("scan 1 = %+v, err=%v", r1, err)
+	}
+	propID := r1.Proposals[0].ID
+
+	// Verify proposals.json has 0600 permissions inside 0700 dir.
+	fi1, err := os.Stat(distillProposalsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi1.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("proposals.json mode = %o, want 0600", perm)
+	}
+	// Set mtime back so any unnecessary rewrite is immediately detectable.
+	oldTime := now.Add(-1 * time.Hour)
+	if err := os.Chtimes(distillProposalsPath(), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scan 2 with identical data -> ZERO churn (Changed == false, file untouched).
+	r2, err := distillScan(env, since, 2)
+	if err != nil {
+		t.Fatalf("scan 2 failed: %v", err)
+	}
+	if r2.Changed || r2.New != 0 || r2.Updated != 0 || r2.TotalPending != 1 {
+		t.Fatalf("scan 2 should be zero-churn no-op, got %+v", r2)
+	}
+	fi2, err := os.Stat(distillProposalsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fi2.ModTime().Equal(oldTime) {
+		t.Fatalf("proposals.json was rewritten on no-op scan (mtime changed %v -> %v)", oldTime, fi2.ModTime())
+	}
+
+	// Scan 3 with a new bead seeing the same command -> deduplicates in place,
+	// increments occurrences 2 -> 3, updates last_seen, appends source bead.
+	later := now.Add(30 * time.Minute)
+	env.now = func() time.Time { return later }
+	beads = append(beads, Bead{
+		ID:       "task-2",
+		Status:   StatusClosed,
+		ClosedAt: later,
+		Notes:    "VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] check — denied",
+	})
+	r3, err := distillScan(env, since, 2)
+	if err != nil || !r3.Changed || r3.New != 0 || r3.Updated != 1 {
+		t.Fatalf("scan 3 = %+v, err=%v", r3, err)
+	}
+	got := r3.Proposals[0]
+	if got.ID != propID || got.Occurrences != 3 || !slices.Equal(got.SourceBeads, []string{"task-1", "task-2"}) || !got.LastSeen.Equal(later) {
+		t.Fatalf("deduplicated proposal = %+v", got)
+	}
+
+	// Dismiss permanently.
+	dismissed, err := distillDismiss(env, propID, "intentional strict boundary", "human", "cli")
+	if err != nil || dismissed.Status != distillStatusDismissed {
+		t.Fatalf("dismiss = %+v, err=%v", dismissed, err)
+	}
+
+	// Scan 4 with yet another bead -> dismissed proposal is skipped and NEVER re-surfaced.
+	beads = append(beads, Bead{
+		ID:       "task-3",
+		Status:   StatusClosed,
+		ClosedAt: later.Add(10 * time.Minute),
+		Notes:    "VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] check — denied",
+	})
+	r4, err := distillScan(env, since, 2)
+	if err != nil {
+		t.Fatalf("scan 4 failed: %v", err)
+	}
+	if r4.Changed || r4.New != 0 || r4.Updated != 0 || r4.Skipped != 1 || r4.TotalPending != 0 {
+		t.Fatalf("dismissed proposal should be permanently skipped, got %+v", r4)
+	}
+
+	// Corrupt proposals.json fails closed.
+	if err := os.WriteFile(distillProposalsPath(), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := distillScan(env, since, 2); err == nil {
+		t.Fatal("expected corrupt proposals.json to fail closed")
+	}
+}
+
+func TestDistillSecretScrubbing(t *testing.T) {
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 15, 0, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	straddleSecret := strings.Repeat("a", distillMaxValueRunes-4) + " ghp_straddleSecretToken1234567890"
+	secrets := []string{
+		"top-secret-bearer-token-99999",
+		"ghp_1234567890abcdef123456",
+		"github_pat_abcdef1234567890",
+		"AKIAIOSFODNN7EXAMPLE",
+		"sk_live_1234567890abcdef",
+		"lin_api_secretkey1234567890",
+		"AIzaSyD-1234567890abcdefghij",
+		"superpass",
+		"deadbeefsig1234",
+		"straddleSecretToken",
+		"secret-tap-token-payload.1234567890abcdef1234567890abcdef",
+	}
+
+	env := distillEnv{
+		cfg: defaultConfig(),
+		now: func() time.Time { return now },
+		listClosed: func(time.Time) ([]Bead, error) {
+			return []Bead{
+				{
+					ID:       "task-sec",
+					Status:   StatusClosed,
+					ClosedAt: now.Add(-time.Hour),
+					Notes: strings.Join([]string{
+						"Remember: Always use read-only creds, never Authorization: Bearer top-secret-bearer-token-99999 or ghp_1234567890abcdef123456",
+						"Remember: Avoid leaking github_pat_abcdef1234567890 AKIAIOSFODNN7EXAMPLE sk_live_1234567890abcdef lin_api_secretkey1234567890 AIzaSyD-1234567890abcdefghij",
+						"Remember: Scrub postgres://admin:superpass@db.example.com/prod and https://s3.example.com/obj?X-Amz-Signature=deadbeefsig1234 and http://100.64.0.9:8642/tap/secret-tap-token-payload.1234567890abcdef1234567890abcdef",
+						"Remember: " + straddleSecret,
+						// Pure-secret lesson must be dropped entirely.
+						"Remember: ghp_1234567890abcdef123456",
+					}, "\n"),
+				},
+			}, nil
+		},
+		readJournal: func(time.Time) ([]journalRecord, error) {
+			return []journalRecord{
+				{
+					At:    now.Add(-30 * time.Minute),
+					Kind:  journalBreaker,
+					Bead:  "task-sec",
+					Class: -1,
+					Text:  "loop failed with Authorization: Bearer top-secret-bearer-token-99999 on webhook=https://hooks.example.com/a?token=deadbeefsig1234",
+				},
+			}, nil
+		},
+	}
+
+	res, err := distillScan(env, since, 2)
+	if err != nil {
+		t.Fatalf("distillScan failed: %v", err)
+	}
+	if res.New != 5 { // 4 non-empty lessons + 1 breaker (pure-secret dropped)
+		t.Fatalf("expected 5 sanitized proposals (pure-secret dropped), got %d: %+v", res.New, res.Proposals)
+	}
+
+	raw, err := os.ReadFile(distillProposalsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	for _, s := range secrets {
+		if strings.Contains(content, s) {
+			t.Errorf("proposals.json leaked secret %q:\n%s", s, content)
+		}
+	}
+	if !strings.Contains(content, "[redacted]") {
+		t.Errorf("expected [redacted] markers in proposals.json:\n%s", content)
+	}
+}
+
+func TestDistillCLIAndClass9Enforcement(t *testing.T) {
+	_, cfgDir := setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
+
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	initialCfg := strings.Join([]string{
+		"# Top comment preserved",
+		`repo = "/tmp/example-repo"`,
+		`operator = "alice"`,
+		"",
+		"[autonomy]",
+		"level = 4",
+		"max = 7",
+		"",
+		"[verifier]",
+		`backend = "agy"`,
+		`mode = "live-readonly"`,
+		"# Keep this comment inside verifier",
+		`allow_commands = ["dig"]`,
+		"",
+		"[distill]",
+		"window_days = 7",
+		"min_occurrences = 2",
+		"",
+	}, "\n")
+	if err := os.WriteFile(cfgPath, []byte(initialCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+
+	var remembered [][2]string
+	var createdBeads []BeadCreateOpts
+	env := distillEnv{
+		cfg:        cfg,
+		now:        func() time.Time { return now },
+		configPath: func() string { return cfgPath },
+		listClosed: func(time.Time) ([]Bead, error) {
+			return []Bead{
+				{
+					ID:       "task-a",
+					Status:   StatusClosed,
+					ClosedAt: now.Add(-2 * time.Hour),
+					Notes: strings.Join([]string{
+						"Remember: [safe-tests] Prefer structural JSON assertions over regex matching",
+						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] zone active — denied",
+						"VERIFY: fail [verifier] round 2/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] zone active — denied",
+					}, "\n"),
+				},
+			}, nil
+		},
+		readJournal: func(time.Time) ([]journalRecord, error) {
+			return []journalRecord{
+				{
+					At:    now.Add(-1 * time.Hour),
+					Kind:  journalBreaker,
+					Bead:  "task-b",
+					Class: -1,
+					Text:  "the same step 3 times running: retry flaky probe",
+				},
+			}, nil
+		},
+		remember: func(key, value string) error {
+			remembered = append(remembered, [2]string{key, value})
+			return nil
+		},
+		createBead: func(opts BeadCreateOpts) (Bead, error) {
+			createdBeads = append(createdBeads, opts)
+			return Bead{ID: "task-created-1", Title: opts.Title}, nil
+		},
+		enforce: func(action string, class int, by string) (string, error) {
+			return enforceDistillAutonomy(cfg, action, class, by)
+		},
+		journal: appendJournal,
+	}
+
+	// 1. CLI scan --json.
+	var out bytes.Buffer
+	if err := distillCmd(cfg, env, []string{"scan", "--since", "7d", "--json"}, &out); err != nil {
+		t.Fatalf("distill scan failed: %v", err)
+	}
+	var scanRes DistillScanResult
+	if err := json.Unmarshal(out.Bytes(), &scanRes); err != nil {
+		t.Fatalf("scan JSON invalid: %v\n%s", err, out.String())
+	}
+	if scanRes.New != 3 || scanRes.TotalPending != 3 {
+		t.Fatalf("want 3 new pending proposals, got %+v", scanRes)
+	}
+
+	var memID, beadID, allowID string
+	for _, p := range scanRes.Proposals {
+		switch p.Kind {
+		case distillKindMemory:
+			memID = p.ID
+		case distillKindHarnessBead:
+			beadID = p.ID
+		case distillKindVerifierAllow:
+			allowID = p.ID
+		}
+	}
+	if memID == "" || beadID == "" || allowID == "" {
+		t.Fatalf("missing proposal kinds: mem=%q bead=%q allow=%q", memID, beadID, allowID)
+	}
+
+	// 2. CLI list and show.
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"list", "--status", "pending"}, &out); err != nil {
+		t.Fatalf("distill list failed: %v", err)
+	}
+	if !strings.Contains(out.String(), memID) || !strings.Contains(out.String(), allowID) {
+		t.Fatalf("list output missing IDs:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"show", allowID[:8]}, &out); err != nil {
+		t.Fatalf("distill show prefix failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "operator-only") || !strings.Contains(out.String(), "cf zones get") {
+		t.Fatalf("show output missing C9 details:\n%s", out.String())
+	}
+
+	// 3. Class 3 approval by coordinator passes at L4, but FAILS under autonomy-off.
+	if err := writeAtomic(autonomyStopPath(), []byte("off\n")); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"approve", memID}, &out); !errors.Is(err, errNotAutonomous) {
+		t.Fatalf("expected errNotAutonomous under autonomy-off, got %v", err)
+	}
+	_ = os.Remove(autonomyStopPath())
+
+	// Also verify global L8 lease does NOT lift Class 3 when standing level is L2.
+	lowCfg := cfg
+	lowCfg.Autonomy.Level = 2
+	lowEnv := env
+	lowEnv.cfg = lowCfg
+	lowEnv.enforce = func(action string, class int, by string) (string, error) {
+		return enforceDistillAutonomy(lowCfg, action, class, by)
+	}
+	prevLvl := 2
+	lvl8 := 8
+	if err := saveAutonomy(autonomyState{
+		Level: &lvl8,
+		Leases: map[string]autonomyLease{
+			"": {Level: 8, Until: now.Add(time.Hour), Prev: &prevLvl},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := distillCmd(lowCfg, lowEnv, []string{"approve", memID}, &out); !errors.Is(err, errNotAutonomous) {
+		t.Fatalf("global L8 lease must not bypass standing L2 for Class 3 distill approve, got %v", err)
+	}
+	_ = os.Remove(autonomyStatePath())
+
+	// Now approve memory and harness_bead at standing L4.
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"approve", memID}, &out); err != nil {
+		t.Fatalf("approve memory failed: %v", err)
+	}
+	if len(remembered) != 1 || remembered[0][0] != "safe-tests" {
+		t.Fatalf("remembered = %+v", remembered)
+	}
+
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"approve", beadID}, &out); err != nil {
+		t.Fatalf("approve harness_bead failed: %v", err)
+	}
+	if len(createdBeads) != 1 || !strings.Contains(createdBeads[0].Description, "## Acceptance") {
+		t.Fatalf("createdBeads = %+v", createdBeads)
+	}
+
+	// 4. Class 9 / operator-only enforcement on verifier_allow:
+	// Worker, coordinator, and inbox-runner MUST ALL be refused even with global L7/L8.
+	for _, actor := range []string{"", "coordinator", "worker", "inbox-runner"} {
+		args := []string{"approve", allowID, "--apply-config"}
+		if actor != "" {
+			args = append(args, "--by", actor)
+		}
+		out.Reset()
+		err := distillCmd(cfg, env, args, &out)
+		if !errors.Is(err, errNotAutonomous) {
+			t.Fatalf("verifier_allow by %q must fail with errNotAutonomous, got %v", actor, err)
+		}
+	}
+
+	// Operator without --apply-config prints snippet and marks approved without modifying config.toml.
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"approve", allowID, "--by", "alice"}, &out); err != nil {
+		t.Fatalf("operator snippet approve failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `allow_commands = ["cf zones get"]`) {
+		t.Fatalf("expected TOML snippet in output:\n%s", out.String())
+	}
+	rawCfg, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(rawCfg), "cf zones get") {
+		t.Fatal("config.toml must not be modified without --apply-config")
+	}
+
+	// Operator with --apply-config upgrades approved -> applied, updates config.toml safely.
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"approve", allowID, "--by", "alice", "--apply-config"}, &out); err != nil {
+		t.Fatalf("operator --apply-config failed: %v", err)
+	}
+	updatedRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedStr := string(updatedRaw)
+	if !strings.Contains(updatedStr, "# Top comment preserved") || !strings.Contains(updatedStr, "# Keep this comment inside verifier") {
+		t.Fatalf("comments lost when updating config.toml:\n%s", updatedStr)
+	}
+	reloaded, err := loadConfig()
+	if err != nil {
+		t.Fatalf("updated config.toml failed reload: %v\n%s", err, updatedStr)
+	}
+	if !slices.Equal(reloaded.Verifier.AllowCommands, []string{"dig", "cf zones get"}) {
+		t.Fatalf("reloaded allow_commands = %v, want [dig, cf zones get]", reloaded.Verifier.AllowCommands)
+	}
+	fi, _ := os.Stat(cfgPath)
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("config.toml perm changed to %o, want 0600", fi.Mode().Perm())
+	}
+
+	// Re-approving an already-applied proposal fails cleanly.
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"approve", allowID, "--by", "alice", "--apply-config"}, &out); err == nil {
+		t.Fatal("expected error re-approving already applied proposal")
+	}
+
+	// List --status applied shows all 3 applied proposals.
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"list", "--status", "applied", "--json"}, &out); err != nil {
+		t.Fatalf("list applied failed: %v", err)
+	}
+	var appliedList []DistillProposal
+	if err := json.Unmarshal(out.Bytes(), &appliedList); err != nil || len(appliedList) != 3 {
+		t.Fatalf("applied list = %d (err=%v)", len(appliedList), err)
+	}
+}
+
+func TestApplyVerifierAllowConfigFailClosed(t *testing.T) {
+	_, cfgDir := setupDistillTestDirs(t)
+
+	cases := []struct {
+		name string
+		toml string
+		cmd  string
+		want string
+	}{
+		{
+			name: "strict mode refused",
+			toml: "repo = \"/tmp/r\"\n\n[verifier]\nbackend = \"agy\"\nmode = \"strict\"\n",
+			cmd:  "cf zones get",
+			want: `mode = "live-readonly"`,
+		},
+		{
+			name: "pi backend refused",
+			toml: "repo = \"/tmp/r\"\n\n[verifier]\nbackend = \"pi\"\n",
+			cmd:  "cf zones get",
+			want: "filesystem-only",
+		},
+		{
+			name: "unsafe command refused",
+			toml: "repo = \"/tmp/r\"\n\n[verifier]\nbackend = \"agy\"\nmode = \"live-readonly\"\n",
+			cmd:  "rm -rf /",
+			want: "forbidden",
+		},
+		{
+			name: "dotted key conflict refused",
+			toml: "repo = \"/tmp/r\"\nverifier.mode = \"live-readonly\"\n",
+			cmd:  "cf zones get",
+			want: "conflicting top-level verifier key",
+		},
+		{
+			name: "dotted allow_commands conflict refused",
+			toml: "repo = \"/tmp/r\"\nverifier.mode = \"live-readonly\"\nverifier.allow_commands = [\"dig\"]\n",
+			cmd:  "cf zones get",
+			want: "conflicting top-level verifier key",
+		},
+		{
+			name: "inline verifier table refused",
+			toml: "repo = \"/tmp/r\"\nverifier = { mode = \"live-readonly\" }\n",
+			cmd:  "cf zones get",
+			want: "conflicting top-level verifier key",
+		},
+		{
+			name: "invalid existing toml refused",
+			toml: "repo = \"/tmp/r\"\n[verifier\nmode = \"live-readonly\"\n",
+			cmd:  "cf zones get",
+			want: "existing config.toml failed to parse",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(cfgDir, tc.name+".toml")
+			if err := os.WriteFile(p, []byte(tc.toml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := applyVerifierAllowConfig(p, tc.cmd)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got err=%v, want containing %q", err, tc.want)
+			}
+			after, _ := os.ReadFile(p)
+			if string(after) != tc.toml {
+				t.Fatalf("config.toml was mutated on failure:\n%s", string(after))
+			}
+		})
+	}
+}
+
+func TestDigestSurfacesPendingDistillProposals(t *testing.T) {
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 17, 0, 0, 0, time.UTC)
+
+	proposals := make([]DistillProposal, 0, 6)
+	for i := range 6 {
+		proposals = append(proposals, DistillProposal{
+			ID:          distillProposalID(distillKindMemory, "k-"+string(rune('a'+i))),
+			Kind:        distillKindMemory,
+			Status:      distillStatusPending,
+			Class:       3,
+			Signal:      "lesson",
+			Summary:     "Proposal item " + string(rune('A'+i)),
+			Occurrences: 6 - i,
+			LastSeen:    now.Add(-time.Duration(i) * time.Hour),
+			SourceBeads: []string{"task-1"},
+		})
+	}
+
+	in := digestInputs{
+		cfg:            defaultConfig(),
+		open:           []Bead{},
+		agents:         map[string]Agent{},
+		prs:            map[string]DigestPR{},
+		branch:         map[string]string{},
+		distillPending: proposals,
+	}
+
+	d, _ := buildDigestFor(in, digestState{}, defaultConfig(), now)
+	if len(d.DistillPending) != 6 {
+		t.Fatalf("DistillPending = %d, want 6", len(d.DistillPending))
+	}
+	if !strings.Contains(d.headline(), "6 proposal(s)") {
+		t.Fatalf("headline missing proposal count: %q", d.headline())
+	}
+
+	md := renderDigest(d)
+	if !strings.Contains(md, "## Pending distill proposals (6)") || !strings.Contains(md, "and 1 more; `quartermaster distill list`") {
+		t.Fatalf("rendered digest missing proposals section or overflow line:\n%s", md)
+	}
+
+	rawJSON, err := renderDigestJSON(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed digestJSON
+	if err := json.Unmarshal(rawJSON, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Summary.DistillPending != 6 || len(parsed.DistillProposals) != 6 {
+		t.Fatalf("JSON digest missing proposals: summary=%d len=%d", parsed.Summary.DistillPending, len(parsed.DistillProposals))
+	}
+
+	_, body := d.summary(3)
+	if !strings.Contains(body, "Distill proposals (6):") || !strings.Contains(body, "…and 3 more") {
+		t.Fatalf("digest summary missing proposals:\n%s", body)
+	}
+
+	// Disabled [distill] omits proposals from digest.
+	off := false
+	disabledCfg := defaultConfig()
+	disabledCfg.Distill.Enabled = &off
+	dOff, _ := buildDigestFor(in, digestState{}, disabledCfg, now)
+	if len(dOff.DistillPending) != 0 || strings.Contains(renderDigest(dOff), "Pending distill proposals") {
+		t.Fatalf("disabled distill should not surface proposals in digest")
+	}
+}
+
+func TestTapInboxDistillApproveDismissAndGuards(t *testing.T) {
+	_, cfgDir := setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC)
+
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	cfgTOML := strings.Join([]string{
+		`repo = "/tmp/example"`,
+		`operator = "alice"`,
+		"",
+		"[verifier]",
+		`backend = "agy"`,
+		`mode = "live-readonly"`,
+		`allow_commands = ["dig"]`,
+		"",
+		"[tap]",
+		"enabled = true",
+		`devices = ["iphone181", "ipad"]`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+
+	// Seed 3 pending proposals: memory, verifier_allow, harness_bead.
+	memProp := DistillProposal{
+		ID:            distillProposalID(distillKindMemory, "lesson:run-race"),
+		Kind:          distillKindMemory,
+		Status:        distillStatusPending,
+		Class:         3,
+		Signal:        "lesson",
+		NormalizedKey: "lesson:run-race",
+		Summary:       "Remember lesson: always run -race",
+		Occurrences:   1,
+		FirstSeen:     now.Add(-time.Hour),
+		LastSeen:      now.Add(-time.Hour),
+		SourceBeads:   []string{"task-1"},
+		Evidence:      []string{"task-1: always run -race"},
+		Action:        DistillAction{MemoryKey: "lesson-run-race", MemoryValue: "always run -race"},
+	}
+	allowProp := DistillProposal{
+		ID:            distillProposalID(distillKindVerifierAllow, "verifier-allow:cf zones get"),
+		Kind:          distillKindVerifierAllow,
+		Status:        distillStatusPending,
+		Class:         9,
+		Signal:        "verifier_policy",
+		NormalizedKey: "verifier-allow:cf zones get",
+		Summary:       `Allow read-only verifier command "cf zones get" under [verifier] allow_commands`,
+		Occurrences:   2,
+		FirstSeen:     now.Add(-2 * time.Hour),
+		LastSeen:      now.Add(-30 * time.Minute),
+		SourceBeads:   []string{"task-2", "task-3"},
+		Evidence:      []string{"task-2: [policy-blocked: command(cf zones get)]"},
+		Action:        DistillAction{AllowCommand: "cf zones get"},
+	}
+	dismissProp := DistillProposal{
+		ID:            distillProposalID(distillKindHarnessBead, "breaker:flaky-net"),
+		Kind:          distillKindHarnessBead,
+		Status:        distillStatusPending,
+		Class:         3,
+		Signal:        "breaker",
+		NormalizedKey: "breaker:flaky-net",
+		Summary:       "Prevent circuit-breaker loop: flaky-net",
+		Occurrences:   1,
+		FirstSeen:     now.Add(-2 * time.Hour),
+		LastSeen:      now.Add(-2 * time.Hour),
+		SourceBeads:   []string{"task-4"},
+		Action:        DistillAction{BeadTitle: "Fix flaky-net", BeadType: "bug", BeadPriority: 2, BeadDescription: "Fix\n\n## Acceptance\n- Stable"},
+	}
+	if err := saveDistillStore(DistillStore{Version: 1, Proposals: []DistillProposal{memProp, allowProp, dismissProp}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var remembered []string
+	dEnv := distillEnv{
+		cfg:        cfg,
+		now:        func() time.Time { return now },
+		configPath: func() string { return cfgPath },
+		remember: func(key, value string) error {
+			remembered = append(remembered, key+"="+value)
+			return nil
+		},
+		journal: appendJournal,
+	}
+
+	ienv := &tapInboxEnv{
+		active:     func() ([]Bead, error) { return nil, nil },
+		agents:     func() ([]Agent, error) { return nil, nil },
+		loadState:  func() TickerState { return TickerState{} },
+		loadSnooze: func() SnoozeState { return SnoozeState{} },
+		distill:    &dEnv,
+	}
+	s := newTestInboxServer(t, cfg, promptEnv{cfg: cfg}, ienv, "iphone181")
+	s.now = func() time.Time { return now }
+
+	// 1. Auth guard: non-tailnet IP and disallowed device are refused (403) and journaled.
+	nonTailnet := inboxRequest(s, http.MethodGet, "/inbox/distill/"+allowProp.ID+"/approve", "", "192.168.1.50:5555")
+	if nonTailnet.Code != http.StatusForbidden {
+		t.Fatalf("non-tailnet GET = %d, want 403", nonTailnet.Code)
+	}
+	s.whois = func(string) (tapIdentity, error) { return tapIdentity{Device: "stranger-phone"}, nil }
+	disallowed := inboxRequest(s, http.MethodGet, "/inbox/distill/"+allowProp.ID+"/approve", "", tapPhoneAddr)
+	if disallowed.Code != http.StatusForbidden {
+		t.Fatalf("disallowed device GET = %d, want 403", disallowed.Code)
+	}
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "alice@example.com"}, nil
+	}
+
+	// 2. /inbox.json and /inbox HTML render all 3 pending proposals and NEVER leak tap secret.
+	jsonRec := inboxRequest(s, http.MethodGet, "/inbox.json", "", tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox.json = %d %q", jsonRec.Code, jsonRec.Body.String())
+	}
+	rawJSON := jsonRec.Body.String()
+	for _, secretEnc := range []string{
+		hex.EncodeToString(s.secret),
+		base64.StdEncoding.EncodeToString(s.secret),
+		base64.RawURLEncoding.EncodeToString(s.secret),
+	} {
+		if strings.Contains(rawJSON, secretEnc) {
+			t.Fatal("/inbox.json leaked tap secret")
+		}
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("parse /inbox.json: %v", err)
+	}
+	if snap.Counts.Proposals != 3 || len(snap.Proposals) != 3 {
+		t.Fatalf("inbox proposals = %d (count=%d), want 3", len(snap.Proposals), snap.Counts.Proposals)
+	}
+
+	htmlRec := inboxRequest(s, http.MethodGet, "/inbox", "", tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK || !strings.Contains(htmlRec.Body.String(), allowProp.ID) || !strings.Contains(htmlRec.Body.String(), "operator-only") {
+		t.Fatalf("GET /inbox missing proposal rendering (code=%d)", htmlRec.Code)
+	}
+
+	// 3. GET confirm page for verifier_allow NEVER mutates config.toml or proposal status.
+	getAllow := inboxRequest(s, http.MethodGet, "/inbox/distill/"+allowProp.ID+"/approve", "", tapPhoneAddr)
+	if getAllow.Code != http.StatusOK || !strings.Contains(getAllow.Body.String(), "Class 9") {
+		t.Fatalf("GET confirm verifier_allow = %d\n%s", getAllow.Code, getAllow.Body.String())
+	}
+	rawAfterGet, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(rawAfterGet), "cf zones get") {
+		t.Fatal("GET confirm mutated config.toml!")
+	}
+	allowTok := extractHiddenToken(t, getAllow.Body.String())
+
+	// 4. Token guards before valid POST:
+	// - Tampered signature -> 400
+	badSig := inboxRequest(s, http.MethodPost, "/inbox/distill/"+allowProp.ID+"/approve", url.Values{"token": {allowTok + "x"}}.Encode(), tapPhoneAddr)
+	if badSig.Code != http.StatusBadRequest {
+		t.Fatalf("tampered signature = %d, want 400", badSig.Code)
+	}
+	// - Wrong action (approve token posted to dismiss) -> 400
+	wrongAct := inboxRequest(s, http.MethodPost, "/inbox/distill/"+allowProp.ID+"/dismiss", url.Values{"token": {allowTok}}.Encode(), tapPhoneAddr)
+	if wrongAct.Code != http.StatusBadRequest {
+		t.Fatalf("wrong action = %d, want 400", wrongAct.Code)
+	}
+	// - Wrong Tailscale device -> 403 (even though ipad is in [tap] devices!)
+	s.whois = func(string) (tapIdentity, error) { return tapIdentity{Device: "ipad"}, nil }
+	wrongDev := inboxRequest(s, http.MethodPost, "/inbox/distill/"+allowProp.ID+"/approve", url.Values{"token": {allowTok}}.Encode(), tapPhoneAddr)
+	if wrongDev.Code != http.StatusForbidden {
+		t.Fatalf("wrong device = %d, want 403", wrongDev.Code)
+	}
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "alice@example.com"}, nil
+	}
+	// - Expired token -> 410 Gone
+	s.now = func() time.Time { return now.Add(tapTTL + time.Second) }
+	expired := inboxRequest(s, http.MethodPost, "/inbox/distill/"+allowProp.ID+"/approve", url.Values{"token": {allowTok}}.Encode(), tapPhoneAddr)
+	if expired.Code != http.StatusGone {
+		t.Fatalf("expired token = %d, want 410", expired.Code)
+	}
+	s.now = func() time.Time { return now }
+
+	// 5. Valid POST approves verifier_allow as operator ("alice"), updates config.toml,
+	//    and journals device + exact command added.
+	postAllow := inboxRequest(s, http.MethodPost, "/inbox/distill/"+allowProp.ID+"/approve", url.Values{"token": {allowTok}}.Encode(), tapPhoneAddr)
+	if postAllow.Code != http.StatusOK {
+		t.Fatalf("POST approve verifier_allow = %d\n%s", postAllow.Code, postAllow.Body.String())
+	}
+	reloaded, err := loadConfig()
+	if err != nil {
+		t.Fatalf("reload config after tap: %v", err)
+	}
+	if !slices.Equal(reloaded.Verifier.AllowCommands, []string{"dig", "cf zones get"}) {
+		t.Fatalf("allow_commands after tap = %v", reloaded.Verifier.AllowCommands)
+	}
+
+	// Verify audit journal contains operator, device, Class 9, and exact command.
+	recs, err := readJournal(now.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundAudit := false
+	foundRefusal := false
+	for _, r := range recs {
+		if r.Kind == journalDistill && r.Class == 9 && r.Pass &&
+			strings.Contains(r.Text, "by alice") &&
+			strings.Contains(r.Text, "tap (device iphone181)") &&
+			strings.Contains(r.Text, "cf zones get") {
+			foundAudit = true
+		}
+		if r.Kind == journalTap && strings.Contains(r.Text, "TAP REFUSED:") {
+			foundRefusal = true
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("missing Class 9 tap audit journal entry with operator+device+command: %+v", recs)
+	}
+	if !foundRefusal {
+		t.Fatalf("missing TAP REFUSED journal entry: %+v", recs)
+	}
+
+	// 6. Replay of spent nonce -> 409 Conflict.
+	replay := inboxRequest(s, http.MethodPost, "/inbox/distill/"+allowProp.ID+"/approve", url.Values{"token": {allowTok}}.Encode(), tapPhoneAddr)
+	if replay.Code != http.StatusConflict {
+		t.Fatalf("replayed nonce = %d, want 409", replay.Code)
+	}
+
+	// 7. Approve memory proposal through GET -> POST.
+	getMem := inboxRequest(s, http.MethodGet, "/inbox/distill/"+memProp.ID+"/approve", "", tapPhoneAddr)
+	if getMem.Code != http.StatusOK {
+		t.Fatalf("GET memory confirm = %d", getMem.Code)
+	}
+	memTok := extractHiddenToken(t, getMem.Body.String())
+	postMem := inboxRequest(s, http.MethodPost, "/inbox/distill/"+memProp.ID+"/approve", url.Values{"token": {memTok}}.Encode(), tapPhoneAddr)
+	if postMem.Code != http.StatusOK || len(remembered) != 1 || remembered[0] != "lesson-run-race=always run -race" {
+		t.Fatalf("POST approve memory = %d remembered=%v", postMem.Code, remembered)
+	}
+
+	// 8. Dismiss proposal through GET -> POST (first test overlong reason doesn't spend nonce).
+	getDis := inboxRequest(s, http.MethodGet, "/inbox/distill/"+dismissProp.ID+"/dismiss", "", tapPhoneAddr)
+	if getDis.Code != http.StatusOK {
+		t.Fatalf("GET dismiss confirm = %d", getDis.Code)
+	}
+	disTok := extractHiddenToken(t, getDis.Body.String())
+
+	tooLong := inboxRequest(s, http.MethodPost, "/inbox/distill/"+dismissProp.ID+"/dismiss", url.Values{
+		"token":  {disTok},
+		"reason": {strings.Repeat("x", distillMaxReasonRunes+5)},
+	}.Encode(), tapPhoneAddr)
+	if tooLong.Code != http.StatusBadRequest {
+		t.Fatalf("overlong dismiss reason = %d, want 400", tooLong.Code)
+	}
+	// Same nonce still works because validation ran before consuming nonce!
+	postDis := inboxRequest(s, http.MethodPost, "/inbox/distill/"+dismissProp.ID+"/dismiss", url.Values{
+		"token":  {disTok},
+		"reason": {"not worth tracking"},
+	}.Encode(), tapPhoneAddr)
+	if postDis.Code != http.StatusOK {
+		t.Fatalf("POST dismiss = %d\n%s", postDis.Code, postDis.Body.String())
+	}
+
+	// 9. After all 3 handled, /inbox.json has 0 pending proposals.
+	afterJSON := inboxRequest(s, http.MethodGet, "/inbox.json", "", tapPhoneAddr)
+	var afterSnap inboxSnapshot
+	if err := json.Unmarshal(afterJSON.Body.Bytes(), &afterSnap); err != nil {
+		t.Fatal(err)
+	}
+	if afterSnap.Counts.Proposals != 0 || len(afterSnap.Proposals) != 0 {
+		t.Fatalf("expected 0 pending proposals after handling all, got %+v", afterSnap.Proposals)
+	}
+}
+
+func TestTapInboxDistillTOCTOUGuardOnModeChange(t *testing.T) {
+	_, cfgDir := setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 19, 0, 0, 0, time.UTC)
+
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	strictTOML := "repo = \"/tmp/r\"\noperator = \"alice\"\n[verifier]\nbackend = \"agy\"\nmode = \"strict\"\n[tap]\nenabled = true\ndevices = [\"iphone181\"]\n"
+	liveTOML := "repo = \"/tmp/r\"\noperator = \"alice\"\n[verifier]\nbackend = \"agy\"\nmode = \"live-readonly\"\n[tap]\nenabled = true\ndevices = [\"iphone181\"]\n"
+	if err := os.WriteFile(cfgPath, []byte(strictTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	allowProp := DistillProposal{
+		ID:            distillProposalID(distillKindVerifierAllow, "verifier-allow:cf zones get"),
+		Kind:          distillKindVerifierAllow,
+		Status:        distillStatusPending,
+		Class:         9,
+		Signal:        "verifier_policy",
+		NormalizedKey: "verifier-allow:cf zones get",
+		Summary:       `Allow "cf zones get"`,
+		Occurrences:   2,
+		FirstSeen:     now,
+		LastSeen:      now,
+		Action:        DistillAction{AllowCommand: "cf zones get"},
+	}
+	if err := saveDistillStore(DistillStore{Version: 1, Proposals: []DistillProposal{allowProp}}); err != nil {
+		t.Fatal(err)
+	}
+
+	dEnv := distillEnv{
+		cfg:        cfg,
+		now:        func() time.Time { return now },
+		configPath: func() string { return cfgPath },
+		journal:    appendJournal,
+	}
+	s := newTestInboxServer(t, cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:     func() ([]Bead, error) { return nil, nil },
+		agents:     func() ([]Agent, error) { return nil, nil },
+		loadState:  func() TickerState { return TickerState{} },
+		loadSnooze: func() SnoozeState { return SnoozeState{} },
+		distill:    &dEnv,
+	}, "iphone181")
+	s.now = func() time.Time { return now }
+
+	// GET rendered under strict mode (snippet-only confirm button).
+	getRec := inboxRequest(s, http.MethodGet, "/inbox/distill/"+allowProp.ID+"/approve", "", tapPhoneAddr)
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "Snippet-only approval") {
+		t.Fatalf("expected snippet-only notice in strict mode: code=%d\n%s", getRec.Code, getRec.Body.String())
+	}
+	tok := extractHiddenToken(t, getRec.Body.String())
+
+	// Flip config.toml to live-readonly between GET and POST -> POST MUST refuse 409 Conflict!
+	if err := os.WriteFile(cfgPath, []byte(liveTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	postRec := inboxRequest(s, http.MethodPost, "/inbox/distill/"+allowProp.ID+"/approve", url.Values{"token": {tok}}.Encode(), tapPhoneAddr)
+	if postRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on mode TOCTOU change, got %d\n%s", postRec.Code, postRec.Body.String())
+	}
+	afterRaw, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(afterRaw), "cf zones get") {
+		t.Fatal("TOCTOU-rejected POST must not modify config.toml")
+	}
+}
+
+func TestCanonicalVerifierAllowCandidate(t *testing.T) {
+	good := []struct {
+		raw  string
+		want string
+	}{
+		{"cf zones get", "cf zones get"},
+		{"cf zones get zone-abcdef123", "cf zones get"},
+		{"kubectl logs", "kubectl logs"},
+		{"kubectl logs my-pod-7f9b8c", "kubectl logs"},
+		{"kubectl -n app logs my-pod-7f9b8c", "kubectl -n app logs"},
+		{"dig example.com", "dig"},
+		{"aws --profile viewer ec2 describe-instances", "aws --profile viewer ec2 describe-instances"},
+		{"aws --profile viewer ec2 describe-instances --instance-ids i-12345", "aws --profile viewer ec2 describe-instances"},
+		{"aws --profile viewer ec2 describe-instances --instance-ids=i-12345", "aws --profile viewer ec2 describe-instances"},
+		{"aws --profile=viewer ec2 describe-instances --instance-ids=i-12345", "aws --profile=viewer ec2 describe-instances"},
+		{"aws --profile viewer * describe-*", "aws --profile viewer * describe-*"},
+		{"helm status my-release", "helm status"},
+	}
+	for _, tc := range good {
+		got, ok := canonicalVerifierAllowCandidate(tc.raw)
+		if !ok || got != tc.want {
+			t.Errorf("canonicalVerifierAllowCandidate(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
+		}
+	}
+
+	bad := []string{
+		"",
+		"rm -rf /tmp/x",
+		"bash -c whoami",
+		"curl https://example.com",
+		"gh api repos/org/repo",
+		"aws secretsmanager get-secret-value --secret-id prod/db",
+		"kubectl get secret db-creds -o yaml",
+		"pulumi stack ls --show-secrets",
+		"cf zones delete --id 123",
+		"cf zones get; rm -rf /",
+		"cf --token ghp_1234567890abcdef123456 zones get",
+		"aws --profile viewer s3 cp s3://a s3://b",
+	}
+	for _, raw := range bad {
+		if got, ok := canonicalVerifierAllowCandidate(raw); ok {
+			t.Errorf("unsafe command %q was accepted as %q", raw, got)
+		}
+	}
+}
+
+func TestDistillEscalationsFallbackAndDisabledGuards(t *testing.T) {
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 20, 0, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	// Verify fallback journalVerify + non-command policy barrier + stall/review/schedule escalations.
+	env := distillEnv{
+		cfg: defaultConfig(),
+		now: func() time.Time { return now },
+		readJournal: func(time.Time) ([]journalRecord, error) {
+			return []journalRecord{
+				{At: now.Add(-4 * time.Hour), Kind: journalVerify, Bead: "task-v1", Class: -1, Pass: false, Text: "✗ [policy-blocked: sandbox network] live endpoint — no network"},
+				{At: now.Add(-3 * time.Hour), Kind: journalVerify, Bead: "task-v2", Class: -1, Pass: false, Text: "✗ [policy-blocked: sandbox network] live endpoint — no network"},
+				{At: now.Add(-3 * time.Hour), Kind: journalStallRetry, Bead: "task-s1", Class: -1, Action: "exhausted", Pass: false, Text: "stall retries exhausted"},
+				{At: now.Add(-2 * time.Hour), Kind: journalStallRetry, Bead: "task-s2", Class: -1, Action: "retry_failed", Pass: false, Text: "nudge failed"},
+				{At: now.Add(-2 * time.Hour), Kind: journalReview, Bead: "task-r1", Class: 3, Action: "escalated", Pass: false, Text: "hit max_rounds"},
+				{At: now.Add(-1 * time.Hour), Kind: journalReview, Bead: "task-r2", Class: 3, Action: "escalated", Pass: false, Text: "hit max_rounds"},
+				{At: now.Add(-1 * time.Hour), Kind: journalSchedule, Bead: "task-sc1", Class: 3, Action: "autonomy_denied", Pass: false, Text: "schedule nightly denied"},
+				{At: now.Add(-30 * time.Minute), Kind: journalSchedule, Bead: "task-sc2", Class: 3, Action: "autonomy_denied", Pass: false, Text: "schedule nightly denied"},
+			}, nil
+		},
+	}
+	res, err := distillScan(env, since, 2)
+	if err != nil {
+		t.Fatalf("distillScan failed: %v", err)
+	}
+	if res.New != 4 {
+		t.Fatalf("expected 4 harness_bead proposals (policy barrier + 3 escalation types), got %d: %+v", res.New, res.Proposals)
+	}
+	for _, p := range res.Proposals {
+		if p.Kind != distillKindHarnessBead || p.Occurrences != 2 || !strings.Contains(p.Action.BeadDescription, "## Acceptance") {
+			t.Errorf("unexpected proposal: %+v", p)
+		}
+	}
+
+	// CLI error paths.
+	var out bytes.Buffer
+	if err := distillCmd(defaultConfig(), env, []string{"scan", "--min-occurrences", "0"}, &out); err == nil {
+		t.Error("expected error for --min-occurrences 0")
+	}
+	if err := distillCmd(defaultConfig(), env, []string{"list", "--status", "bogus"}, &out); err == nil {
+		t.Error("expected error for invalid --status")
+	}
+	if err := distillCmd(defaultConfig(), env, []string{"approve", res.Proposals[0].ID, "--apply-config"}, &out); err == nil {
+		t.Error("expected error for --apply-config on harness_bead")
+	}
+
+	// Disabled [distill] refuses CLI scan and Tailnet /inbox/distill/ routes.
+	off := false
+	offCfg := defaultConfig()
+	offCfg.Distill.Enabled = &off
+	offCfg.Tap.Enabled = true
+	offCfg.Tap.Devices = []string{"iphone181"}
+	offEnv := env
+	offEnv.cfg = offCfg
+	if _, err := distillScan(offEnv, since, 2); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("expected disabled error on scan, got %v", err)
+	}
+	s := newTestInboxServer(t, offCfg, promptEnv{cfg: offCfg}, &tapInboxEnv{
+		active:     func() ([]Bead, error) { return nil, nil },
+		agents:     func() ([]Agent, error) { return nil, nil },
+		loadState:  func() TickerState { return TickerState{} },
+		loadSnooze: func() SnoozeState { return SnoozeState{} },
+		distill:    &offEnv,
+	}, "iphone181")
+	rec := inboxRequest(s, http.MethodGet, "/inbox/distill/"+res.Proposals[0].ID+"/approve", "", tapPhoneAddr)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disabled /inbox/distill GET = %d, want 403", rec.Code)
+	}
+	jsonRec := inboxRequest(s, http.MethodGet, "/inbox.json", "", tapPhoneAddr)
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Counts.Proposals != 0 || len(snap.Proposals) != 0 {
+		t.Fatalf("disabled [distill] should omit proposals from /inbox.json, got %+v", snap.Proposals)
+	}
+
+	// Invalid path and HTTP method on enabled server.
+	onCfg := defaultConfig()
+	onCfg.Tap.Enabled = true
+	onCfg.Tap.Devices = []string{"iphone181"}
+	sOn := newTestInboxServer(t, onCfg, promptEnv{cfg: onCfg}, &tapInboxEnv{
+		active:     func() ([]Bead, error) { return nil, nil },
+		agents:     func() ([]Agent, error) { return nil, nil },
+		loadState:  func() TickerState { return TickerState{} },
+		loadSnooze: func() SnoozeState { return SnoozeState{} },
+		distill:    &env,
+	}, "iphone181")
+	if r := inboxRequest(sOn, http.MethodGet, "/inbox/distill/bad-id/approve", "", tapPhoneAddr); r.Code != http.StatusNotFound {
+		t.Fatalf("invalid proposal id = %d, want 404", r.Code)
+	}
+	if r := inboxRequest(sOn, http.MethodDelete, "/inbox/distill/"+res.Proposals[0].ID+"/approve", "", tapPhoneAddr); r.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("DELETE method = %d, want 405", r.Code)
+	}
+}
+
+func TestDistillCIRerunRealJournalGrouping(t *testing.T) {
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	env := distillEnv{
+		cfg: defaultConfig(),
+		now: func() time.Time { return now },
+		readJournal: func(time.Time) ([]journalRecord, error) {
+			return []journalRecord{
+				// Real cirerun.go rerun 1/2 + 2/2 + exhausted for unit-tests -> MUST group into 1 proposal (3x).
+				{
+					At:     now.Add(-4 * time.Hour),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-1",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #42 at abcdef123456 (1/2, run 5001) — matched transient CI flake: unit-tests (spot preempted)",
+				},
+				{
+					At:     now.Add(-3 * time.Hour),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-1",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #42 at abcdef123456 (2/2, runs 5001, 5002) — matched transient CI flake: unit-tests (exit code 137)",
+				},
+				{
+					At:     now.Add(-2 * time.Hour),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-1",
+					Class:  3,
+					Action: "exhausted",
+					Pass:   false,
+					Text:   "PR #42 checks failing: unit-tests (CI auto-rerun 2/2 exhausted)",
+				},
+				// Unrelated job on attempt 1/2 -> MUST NOT collide with unit-tests and stays below min_occurrences=2.
+				{
+					At:     now.Add(-90 * time.Minute),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-2",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #99 at 112233445566 (1/2, run 6001) — matched transient CI flake: integration-tests (lost communication)",
+				},
+				// Matrix job with parenthesized platform name: rerun + exhausted MUST group together (2x).
+				{
+					At:     now.Add(-60 * time.Minute),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-3",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #77 at 998877665544 (1/1, run 7001) — matched transient CI flake: test (ubuntu-latest) (spot preempted)",
+				},
+				{
+					At:     now.Add(-45 * time.Minute),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-3",
+					Class:  3,
+					Action: "exhausted",
+					Pass:   false,
+					Text:   "PR #77 checks failing: test (ubuntu-latest) (CI auto-rerun 1/1 exhausted)",
+				},
+			}, nil
+		},
+	}
+
+	res, err := distillScan(env, since, 2)
+	if err != nil {
+		t.Fatalf("distillScan failed: %v", err)
+	}
+	if len(res.Proposals) != 2 {
+		t.Fatalf("expected exactly 2 checks_failing proposals (unit-tests 3x, test ubuntu-latest 2x), got %d: %+v", len(res.Proposals), res.Proposals)
+	}
+	byKey := map[string]DistillProposal{}
+	for _, p := range res.Proposals {
+		byKey[p.NormalizedKey] = p
+		if strings.Contains(strings.ToLower(p.Summary), "auto:") || strings.Contains(strings.ToLower(p.Summary), "ticker") {
+			t.Errorf("proposal summary leaked AUTO boilerplate: %q", p.Summary)
+		}
+		if strings.Contains(strings.ToLower(p.NormalizedKey), "integration-tests") {
+			t.Errorf("single-occurrence integration-tests should not have surfaced: %+v", p)
+		}
+	}
+	unitProp, ok := byKey["checks-failing:unit-tests"]
+	if !ok || unitProp.Occurrences != 3 || !strings.Contains(unitProp.Summary, "unit-tests") {
+		t.Fatalf("unit-tests proposal = %+v (found=%v), want 3x grouped across 1/2, 2/2, exhausted", unitProp, ok)
+	}
+	matrixProp, ok := byKey["checks-failing:test ubuntu-latest"]
+	if !ok || matrixProp.Occurrences != 2 {
+		t.Fatalf("matrix job proposal = %+v (found=%v), want 2x grouped across rerun + exhausted", matrixProp, ok)
+	}
+}
+
+func TestDistillReviewLoopRetainedPassedHeadSHA(t *testing.T) {
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 21, 30, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+
+	env := distillEnv{
+		cfg: defaultConfig(),
+		now: func() time.Time { return now },
+		listReviewLoops: func() ([]ReviewLoopState, error) {
+			return []ReviewLoopState{
+				// Case 1: Round 1 passed (PassedHeadSHA retained), follow-up Round 2 got cannot_merge on open bead -> MUST NOT extract.
+				{
+					Version:       1,
+					Bead:          "task-open-regressed",
+					State:         reviewStateChanges,
+					PassedHeadSHA: sha1,
+					LastHeadSHA:   sha2,
+					UpdatedAt:     now.Add(-time.Hour),
+					Rounds: []ReviewRound{
+						{Round: 1, HeadSHA: sha1, Verdict: reviewVerdictCanMerge, VerdictAt: now.Add(-3 * time.Hour)},
+						{
+							Round:     2,
+							HeadSHA:   sha2,
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-time.Hour),
+							Findings:  []ReviewFinding{{File: "regressed.go", Summary: "Unresolved follow-up defect"}},
+						},
+					},
+				},
+				// Case 2: Round 1 cannot_merge -> Round 2 can_merge -> Round 3 cannot_merge on open bead.
+				// Round 1 WAS resolved by Round 2 (extract); Round 3 is unresolved (MUST NOT extract).
+				{
+					Version:       1,
+					Bead:          "task-open-mixed",
+					State:         reviewStateChanges,
+					PassedHeadSHA: sha2,
+					LastHeadSHA:   sha3,
+					UpdatedAt:     now.Add(-30 * time.Minute),
+					Rounds: []ReviewRound{
+						{
+							Round:     1,
+							HeadSHA:   sha1,
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-4 * time.Hour),
+							Findings:  []ReviewFinding{{File: "fixed.go", Summary: "Resolved round 1 defect"}},
+						},
+						{Round: 2, HeadSHA: sha2, Verdict: reviewVerdictCanMerge, VerdictAt: now.Add(-2 * time.Hour)},
+						{
+							Round:     3,
+							HeadSHA:   sha3,
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-30 * time.Minute),
+							Findings:  []ReviewFinding{{File: "stillopen.go", Summary: "Unresolved round 3 defect"}},
+						},
+					},
+				},
+				// Case 3: Closed bead whose final round was cannot_merge (merged/closed) -> extract.
+				{
+					Version:     1,
+					Bead:        "task-closed-override",
+					State:       reviewStateChanges,
+					LastHeadSHA: sha1,
+					UpdatedAt:   now.Add(-2 * time.Hour),
+					Rounds: []ReviewRound{
+						{
+							Round:     1,
+							HeadSHA:   sha1,
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-2 * time.Hour),
+							Findings:  []ReviewFinding{{File: "closed.go", Summary: "Closed bead finding"}},
+						},
+					},
+				},
+			}, nil
+		},
+		listClosed: func(time.Time) ([]Bead, error) {
+			return []Bead{
+				{ID: "task-closed-override", Status: StatusClosed, ClosedAt: now.Add(-1 * time.Hour)},
+			}, nil
+		},
+	}
+
+	res, err := distillScan(env, since, 2)
+	if err != nil {
+		t.Fatalf("distillScan failed: %v", err)
+	}
+	if len(res.Proposals) != 2 {
+		t.Fatalf("expected 2 resolved review findings (fixed.go + closed.go), got %d: %+v", len(res.Proposals), res.Proposals)
+	}
+	for _, p := range res.Proposals {
+		if strings.Contains(p.Summary, "regressed.go") || strings.Contains(p.Summary, "stillopen.go") {
+			t.Errorf("unresolved cannot_merge finding was falsely extracted despite retained PassedHeadSHA: %+v", p)
+		}
+	}
+}
+
+func TestVerifierAllowConfigEligibleDottedKeyAndAtomicBindingCheck(t *testing.T) {
+	_, cfgDir := setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 22, 0, 0, 0, time.UTC)
+
+	// 1. Dotted verifier.mode = "live-readonly" must report CanApplyCfg=false on GET
+	//    so GET confirm matches applyVerifierAllowConfig's fail-closed rejection.
+	dottedCfgPath := filepath.Join(cfgDir, "config.toml")
+	dottedTOML := "repo = \"/tmp/r\"\noperator = \"alice\"\nverifier.mode = \"live-readonly\"\n[tap]\nenabled = true\ndevices = [\"iphone181\"]\n"
+	if err := os.WriteFile(dottedCfgPath, []byte(dottedTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := verifierAllowConfigEligible(dottedCfgPath); ok || !strings.Contains(why, "[verifier] table") {
+		t.Fatalf("verifierAllowConfigEligible(dotted) = (%v, %q), want (false, table hint)", ok, why)
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowProp := DistillProposal{
+		ID:            distillProposalID(distillKindVerifierAllow, "verifier-allow:cf zones get"),
+		Kind:          distillKindVerifierAllow,
+		Status:        distillStatusPending,
+		Class:         9,
+		Signal:        "verifier_policy",
+		NormalizedKey: "verifier-allow:cf zones get",
+		Summary:       `Allow "cf zones get"`,
+		Occurrences:   2,
+		FirstSeen:     now,
+		LastSeen:      now,
+		Action:        DistillAction{AllowCommand: "cf zones get"},
+	}
+	if err := saveDistillStore(DistillStore{Version: 1, Proposals: []DistillProposal{allowProp}}); err != nil {
+		t.Fatal(err)
+	}
+
+	dEnv := distillEnv{
+		cfg:        cfg,
+		now:        func() time.Time { return now },
+		configPath: func() string { return dottedCfgPath },
+		journal:    appendJournal,
+	}
+	s := newTestInboxServer(t, cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:     func() ([]Bead, error) { return nil, nil },
+		agents:     func() ([]Agent, error) { return nil, nil },
+		loadState:  func() TickerState { return TickerState{} },
+		loadSnooze: func() SnoozeState { return SnoozeState{} },
+		distill:    &dEnv,
+	}, "iphone181")
+	s.now = func() time.Time { return now }
+
+	getRec := inboxRequest(s, http.MethodGet, "/inbox/distill/"+allowProp.ID+"/approve", "", tapPhoneAddr)
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "Snippet-only approval") {
+		t.Fatalf("GET confirm with dotted verifier.mode should advertise snippet-only approval: code=%d\n%s", getRec.Code, getRec.Body.String())
+	}
+
+	// 2. Atomic binding check inside lockDistill rejects mismatched hash without mutating state.
+	if _, err := distillApproveChecked(dEnv, allowProp.ID, "alice", "tap (device iphone181)", false, "deadbeefdeadbeef"); !errors.Is(err, errDistillChanged) {
+		t.Fatalf("distillApproveChecked mismatch = %v, want errDistillChanged", err)
+	}
+	if _, err := distillDismissChecked(dEnv, allowProp.ID, "no", "alice", "tap (device iphone181)", "deadbeefdeadbeef"); !errors.Is(err, errDistillChanged) {
+		t.Fatalf("distillDismissChecked mismatch = %v, want errDistillChanged", err)
+	}
+	// Proposal must still be pending and config.toml untouched.
+	st, _, err := loadDistillStore()
+	if err != nil || len(st.Proposals) != 1 || st.Proposals[0].Status != distillStatusPending {
+		t.Fatalf("proposal mutated despite binding mismatch: %+v (err=%v)", st.Proposals, err)
+	}
+}

@@ -414,6 +414,23 @@ func (b Beads) Recall(key string) (string, error) {
 	return resp.Value, nil
 }
 
+// Remember stores a durable memory via `bd remember --key <key> -- <value>`.
+func (b Beads) Remember(key, value string) error {
+	key = strings.TrimSpace(key)
+	value = strings.TrimSpace(value)
+	if key == "" {
+		return errors.New("memory key is required")
+	}
+	if value == "" {
+		return errors.New("memory value is required")
+	}
+	_, err := b.run("remember", "--key", key, "--", value)
+	if err == nil {
+		invalidateBeadsCache(b.resolvedDir())
+	}
+	return err
+}
+
 func (b Beads) Claim(id string) error {
 	_, err := b.run("update", id, "--claim")
 	if err == nil {

@@ -58,6 +58,8 @@ const (
 	journalCouncil = "council"
 	// journalSchedule is a standing scheduled mission evaluation event (schedule.go).
 	journalSchedule = "schedule"
+	// journalDistill is a closed-loop post-mortem distillation approval, apply, or dismissal event (distill.go).
+	journalDistill = "distill"
 )
 
 type journalRecord struct {

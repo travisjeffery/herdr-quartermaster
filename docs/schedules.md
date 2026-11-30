@@ -33,6 +33,23 @@ description_file = "~/prompts/weekly-hygiene.md"
 priority = 3
 labels = ["maintenance"]
 auto_dispatch = false
+
+[schedules.weekly-distill]
+cron = "0 9 * * MON"
+timezone = "UTC"
+title = "Weekly post-mortem distillation review"
+description = """
+Run `quartermaster distill scan --since 7d` to refresh pending compounding proposals, summarize newly surfaced items in bead notes, and leave any Class 9 verifier_allow proposals for operator review in /inbox.
+
+## Acceptance
+- `quartermaster distill scan --since 7d` completed and its output is summarized in bead notes.
+- No Class 9 verifier_allow proposal was applied without explicit operator approval.
+"""
+role = "investigator"
+priority = 3
+labels = ["maintenance", "distill"]
+autonomy = 3
+auto_dispatch = false
 ```
 
 Inspect, dry-run, or manually trigger schedules from the CLI:
