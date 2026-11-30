@@ -285,7 +285,10 @@ func (c cronSpec) nextAfter(loc *time.Location, after time.Time) (time.Time, boo
 		if c.mon&(1<<uint(t.Month())) == 0 {
 			next := time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, loc)
 			if !next.After(t) {
-				next = t.Add(time.Hour)
+				// Midnight DST spring-forward can resolve 00:00 backward to
+				// 23:00 of the prior day (<= t); advance to the top of the
+				// next hour so 01:xx slots on the new day are never skipped.
+				next = t.Add(time.Duration(60-t.Minute()) * time.Minute)
 			}
 			t = next
 			continue
@@ -293,7 +296,7 @@ func (c cronSpec) nextAfter(loc *time.Location, after time.Time) (time.Time, boo
 		if !c.matchesDay(t) {
 			next := time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, loc)
 			if !next.After(t) {
-				next = t.Add(time.Hour)
+				next = t.Add(time.Duration(60-t.Minute()) * time.Minute)
 			}
 			t = next
 			continue
@@ -541,10 +544,13 @@ func withScheduleLock(fn func(*ScheduleState) (dirty bool, err error)) error {
 	return err
 }
 
-// scheduleTickerGate holds the ticker's in-memory 1-minute throttle timestamp
-// so no-op ticks perform zero disk writes and zero subprocesses.
+// scheduleTickerGate holds the ticker's in-memory 1-minute throttle timestamps
+// so no-op ticks perform zero disk writes and zero subprocesses, while a
+// transient error preserves the last successful check anchor so a crossed
+// first-run cron boundary is retried instead of dropped.
 type scheduleTickerGate struct {
-	lastCheck time.Time
+	lastAttempt time.Time
+	lastSuccess time.Time
 }
 
 // ScheduleEnv supplies external dependencies for schedule evaluation and CLI
@@ -640,17 +646,38 @@ type ScheduleSummary struct {
 	LastError    string     `json:"last_error,omitempty"`
 }
 
-// scheduleEffectiveLevel computes the effective autonomy level for a standing
-// schedule without ever silently raising above the global dial, exceeding
-// `[autonomy] max`, bypassing `autonomy-off`, or inheriting L8/L9 leases.
-func scheduleEffectiveLevel(cfg Config, name string, sc ScheduleConfig, s autonomyState, stopped bool) (int, string) {
-	lvl := cfg.Autonomy.global(s)
-	why := ""
+// scheduleStandingGlobalLevel resolves the standing (non-lease) global
+// autonomy level, ignoring any global lease on s.Leases[""] (active or
+// expired) and any out-of-range standing s.Level > maxStanding. When a global
+// lease is present, it reverts to *s.Leases[""].Prev if set and within
+// 0..maxStanding, else cfg.Autonomy.Level, clamped to min(Max, maxStanding).
+func scheduleStandingGlobalLevel(cfg Config, s autonomyState) (lvl int, why string, leased bool) {
 	maxAllowed := min(cfg.Autonomy.Max, maxStanding)
-	if lvl > maxAllowed {
-		lvl = maxAllowed
-		why = fmt.Sprintf("[autonomy] max = %d", cfg.Autonomy.Max)
+	lease, hasLease := s.Leases[""]
+	raw := cfg.Autonomy.global(s)
+	leased = hasLease || raw > maxStanding
+	if leased {
+		if hasLease && lease.Prev != nil && *lease.Prev >= 0 && *lease.Prev <= maxStanding {
+			raw = *lease.Prev
+		} else {
+			raw = cfg.Autonomy.Level
+		}
 	}
+	if raw < 0 {
+		raw = 0
+	}
+	if raw > maxAllowed {
+		return maxAllowed, fmt.Sprintf("[autonomy] max = %d", cfg.Autonomy.Max), leased
+	}
+	return raw, "", leased
+}
+
+// scheduleEffectiveLevel computes the effective autonomy level for a standing
+// schedule without ever silently raising above the standing global dial,
+// exceeding `[autonomy] max`, bypassing `autonomy-off`, or inheriting L8/L9
+// leases.
+func scheduleEffectiveLevel(cfg Config, name string, sc ScheduleConfig, s autonomyState, stopped bool) (int, string) {
+	lvl, why, _ := scheduleStandingGlobalLevel(cfg, s)
 	if stopped && lvl > stopCap {
 		lvl = stopCap
 		why = "autonomy is off (`quartermaster autonomy on`)"
@@ -664,23 +691,26 @@ func scheduleEffectiveLevel(cfg Config, name string, sc ScheduleConfig, s autono
 
 // scheduleBeadAutonomyCap returns the `autonomy:N` label value to apply on a
 // newly created scheduled bead. When `sc.Autonomy` is configured, it clamps to
-// the current standing global level and `[autonomy] max` so creating a
+// the pre-lease standing global level and `[autonomy] max` so creating a
 // scheduled bead never silently raises autonomy above the global dial. When
-// `sc.Autonomy` is unset but an active global L8+ lease is in effect, it pins
-// the bead to `min([autonomy] max, maxStanding)` so unattended scheduled beads
-// never inherit an L8/L9 lease.
+// `sc.Autonomy` is unset while a global lease is active (or s.Level exceeds
+// maxStanding), it pins the bead to the pre-lease standing global level so
+// unattended scheduled beads never inherit or escalate from a global lease.
 func scheduleBeadAutonomyCap(cfg Config, sc ScheduleConfig, s autonomyState, autoErr error) (int, bool) {
 	if sc.Autonomy == nil {
-		if autoErr == nil && cfg.Autonomy.global(s) > maxStanding {
-			return min(cfg.Autonomy.Max, maxStanding), true
+		if autoErr == nil {
+			standing, _, leased := scheduleStandingGlobalLevel(cfg, s)
+			if leased {
+				return standing, true
+			}
 		}
 		return 0, false
 	}
 	if autoErr != nil {
 		return 0, true
 	}
-	globalStanding := min(cfg.Autonomy.global(s), cfg.Autonomy.Max, maxStanding)
-	return min(*sc.Autonomy, globalStanding), true
+	standing, _, _ := scheduleStandingGlobalLevel(cfg, s)
+	return min(*sc.Autonomy, standing), true
 }
 
 func loadScheduleDescription(name string, sc ScheduleConfig) (string, error) {
@@ -764,11 +794,9 @@ func checkScheduleAutoDispatch(cfg Config, env ScheduleEnv, name string, sc Sche
 	if role.Name == roleAutoresearch {
 		spendUSD := strings.TrimSpace(cfg.Autoresearch.DefaultSpendUSD)
 		if spendUSD == "" {
-			if !cfg.isOperator(by) {
-				return false, classSpendUnknown, fmt.Sprintf("%v: role:autoresearch requires [autoresearch] default_spend_usd for unattended auto_dispatch (unbounded spend is class %d)", errNotAutonomous, classSpendUnknown)
-			}
-			reqClass = max(reqClass, classSpendUnknown)
-		} else if spendCls, serr := spendClass(spendUSD); serr != nil {
+			return false, classSpendUnknown, fmt.Sprintf("%v: role:autoresearch requires [autoresearch] default_spend_usd for auto_dispatch (unbounded spend is class %d)", errNotAutonomous, classSpendUnknown)
+		}
+		if spendCls, serr := spendClass(spendUSD); serr != nil {
 			return false, classSpendUnknown, fmt.Sprintf("autoresearch spend: %v", serr)
 		} else if spendCls > reqClass {
 			reqClass = spendCls

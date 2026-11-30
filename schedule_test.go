@@ -458,6 +458,30 @@ labels = ["role:reviewer"]
 `,
 			wantErr: "conflicts with role",
 		},
+		{
+			name: "duplicate conflicting repo labels without repo field",
+			snippet: `
+[repos]
+app = "/tmp/app"
+other = "/tmp/other"
+
+[schedules.dup-repo-labels]
+cron = "0 2 * * *"
+title = "Duplicate repo labels"
+labels = ["repo:app", "repo:other"]
+`,
+			wantErr: "conflicts with repo",
+		},
+		{
+			name: "duplicate conflicting role labels without role field",
+			snippet: `
+[schedules.dup-role-labels]
+cron = "0 2 * * *"
+title = "Duplicate role labels"
+labels = ["role:investigator", "role:reviewer"]
+`,
+			wantErr: "conflicts with role",
+		},
 	}
 
 	for _, tc := range cases {
@@ -486,6 +510,18 @@ func TestCronParsingAndEvaluation(t *testing.T) {
 	kolkataLoc, err := time.LoadLocation("Asia/Kolkata")
 	if err != nil {
 		t.Fatalf("LoadLocation Kolkata: %v", err)
+	}
+	havanaLoc, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Fatalf("LoadLocation Havana: %v", err)
+	}
+	santiagoLoc, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Fatalf("LoadLocation Santiago: %v", err)
+	}
+	asuncionLoc, err := time.LoadLocation("America/Asuncion")
+	if err != nil {
+		t.Fatalf("LoadLocation Asuncion: %v", err)
 	}
 
 	cases := []struct {
@@ -613,6 +649,41 @@ func TestCronParsingAndEvaluation(t *testing.T) {
 			loc:   nyLoc,
 			after: time.Date(2026, 11, 1, 1, 30, 0, 0, nyLoc),             // 01:30 EDT (-0400) -> 05:30 UTC
 			want:  time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC).In(nyLoc), // 01:00 EST (-0500)
+		},
+		{
+			name:  "DST midnight spring-forward America/Havana does not skip 01:15 from 23:30 prior day",
+			expr:  "15 1 * * 0",
+			loc:   havanaLoc,
+			after: time.Date(2026, 3, 7, 23, 30, 0, 0, havanaLoc),
+			want:  time.Date(2026, 3, 8, 1, 15, 0, 0, havanaLoc),
+		},
+		{
+			name:  "DST midnight spring-forward America/Havana does not skip 01:00 from 23:30 prior day",
+			expr:  "0 1 * * 0",
+			loc:   havanaLoc,
+			after: time.Date(2026, 3, 7, 23, 30, 0, 0, havanaLoc),
+			want:  time.Date(2026, 3, 8, 1, 0, 0, 0, havanaLoc),
+		},
+		{
+			name:  "DST midnight spring-forward America/Havana from earlier prior day",
+			expr:  "15 1 * * 0",
+			loc:   havanaLoc,
+			after: time.Date(2026, 3, 7, 10, 30, 0, 0, havanaLoc),
+			want:  time.Date(2026, 3, 8, 1, 15, 0, 0, havanaLoc),
+		},
+		{
+			name:  "DST midnight spring-forward America/Santiago does not skip 01:15",
+			expr:  "15 1 * * 0",
+			loc:   santiagoLoc,
+			after: time.Date(2026, 9, 5, 23, 30, 0, 0, santiagoLoc),
+			want:  time.Date(2026, 9, 6, 1, 15, 0, 0, santiagoLoc),
+		},
+		{
+			name:  "DST midnight spring-forward on 1st of month (America/Asuncion 2023-10-01) does not skip 01:15",
+			expr:  "15 1 * 10 *",
+			loc:   asuncionLoc,
+			after: time.Date(2023, 9, 30, 23, 30, 0, 0, asuncionLoc),
+			want:  time.Date(2023, 10, 1, 1, 15, 0, 0, asuncionLoc),
 		},
 	}
 
@@ -1001,23 +1072,23 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		}
 	})
 
-	t.Run("standing schedule never inherits global L8 lease", func(t *testing.T) {
+	t.Run("standing schedule reverts to pre-lease standing global level under default-config L8 lease", func(t *testing.T) {
 		h := newFakeScheduleHarness(t, t0)
 		l8 := 8
 		h.autoState = autonomyState{
 			Level: &l8,
 			Leases: map[string]autonomyLease{
-				"": {Level: 8, Until: t0.Add(4 * time.Hour)},
+				"": {Level: 8, Until: t0.Add(4 * time.Hour), Prev: nil},
 			},
 		}
 		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 5
-		cfg.Autonomy.Max = 6
+		cfg.Autonomy.Level = 4
+		cfg.Autonomy.Max = 7
 		cfg.Schedules = map[string]ScheduleConfig{
 			"no-lease": {
 				Cron:         "0 2 * * *",
 				Timezone:     "UTC",
-				Title:        "Must not inherit L8",
+				Title:        "Must not escalate to L7 under global L8 lease",
 				AutoDispatch: false,
 			},
 		}
@@ -1029,8 +1100,75 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		if len(res) != 1 || res[0].Outcome != scheduleOutcomeCreated {
 			t.Fatalf("results = %+v", res)
 		}
-		if !slices.Contains(h.created[0].Labels, "autonomy:6") {
-			t.Fatalf("expected bead to be pinned to autonomy:6 (max), got %v", h.created[0].Labels)
+		if slices.Contains(h.created[0].Labels, "autonomy:7") || slices.Contains(h.created[0].Labels, "autonomy:8") {
+			t.Fatalf("bead must NOT escalate to autonomy:7 or autonomy:8 under global L8 lease: %v", h.created[0].Labels)
+		}
+		if !slices.Contains(h.created[0].Labels, "autonomy:4") {
+			t.Fatalf("expected bead to be pinned to pre-lease standing level autonomy:4, got %v", h.created[0].Labels)
+		}
+	})
+
+	t.Run("standing schedule under supervised L2 + global L8 lease (active or expired) denies auto_dispatch and pins L2", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			until time.Time
+		}{
+			{"active_lease", t0.Add(4 * time.Hour)},
+			{"expired_lease_before_expireLeases", t0.Add(-10 * time.Minute)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newFakeScheduleHarness(t, t0)
+				l8 := 8
+				prev2 := 2
+				h.autoState = autonomyState{
+					Level: &l8,
+					Leases: map[string]autonomyLease{
+						"": {Level: 8, Until: tc.until, Prev: &prev2},
+					},
+				}
+				cfg := baseScheduleConfig(t)
+				cfg.Autonomy.Level = 4
+				cfg.Autonomy.Max = 7
+				cfg.Schedules = map[string]ScheduleConfig{
+					"supervised-unset": {
+						Cron:         "0 2 * * *",
+						Timezone:     "UTC",
+						Title:        "Unset autonomy must revert to Prev L2",
+						AutoDispatch: true,
+					},
+					"supervised-capped": {
+						Cron:         "0 2 * * *",
+						Timezone:     "UTC",
+						Title:        "Schedule autonomy=5 must clamp to Prev L2",
+						Autonomy:     intPtr(5),
+						AutoDispatch: true,
+					},
+				}
+
+				res, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{})
+				if err != nil {
+					t.Fatalf("evaluateSchedulePass: %v", err)
+				}
+				if len(res) != 2 {
+					t.Fatalf("results len = %d, want 2: %+v", len(res), res)
+				}
+				for _, r := range res {
+					if r.Outcome != scheduleOutcomeAutonomyDenied {
+						t.Errorf("schedule %s outcome = %s, want autonomy_denied", r.Name, r.Outcome)
+					}
+				}
+				if len(h.dispatched) != 0 {
+					t.Fatalf("expected 0 dispatches under Prev=L2, got %+v", h.dispatched)
+				}
+				if len(h.events) != 2 || h.events[0].Kind != EventScheduleDue || h.events[1].Kind != EventScheduleDue {
+					t.Fatalf("events = %+v, want 2 schedule_due events", h.events)
+				}
+				for _, c := range h.created {
+					if !slices.Contains(c.Labels, "autonomy:2") {
+						t.Errorf("bead %q labels = %v, want autonomy:2 (never L7/L5/L4)", c.Title, c.Labels)
+					}
+				}
+			})
 		}
 	})
 
@@ -1302,12 +1440,9 @@ func TestScheduleDurableStateAndZeroChurnTicker(t *testing.T) {
 		}
 	})
 
-	t.Run("corrupt schedules.json fails closed", func(t *testing.T) {
-		t0 := time.Date(2026, 6, 15, 2, 0, 5, 0, time.UTC)
+	t.Run("corrupt schedules.json fails closed and preserves ticker anchor across transient error", func(t *testing.T) {
+		t0 := time.Date(2026, 6, 15, 1, 59, 10, 0, time.UTC)
 		h := newFakeScheduleHarness(t, t0)
-		if err := os.WriteFile(scheduleStatePath(), []byte("{not valid json"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		cfg := baseScheduleConfig(t)
 		cfg.Schedules = map[string]ScheduleConfig{
 			"nightly": {
@@ -1316,12 +1451,44 @@ func TestScheduleDurableStateAndZeroChurnTicker(t *testing.T) {
 				Title:    "Nightly sweep",
 			},
 		}
-		_, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{})
-		if err == nil {
-			t.Fatalf("expected error on corrupt schedules.json, got nil")
+		env := h.env()
+		tk := Ticker{
+			cfg:          cfg,
+			log:          log.New(&bytes.Buffer{}, "", 0),
+			scheduleEnv:  &env,
+			scheduleGate: &scheduleTickerGate{},
 		}
+
+		// Tick 1 at 01:59:10 succeeds (nothing due) -> sets lastSuccess = 01:59:10.
+		tk.checkSchedules([]Bead{}, t0)
+		if len(h.created) != 0 {
+			t.Fatalf("tick 1 unexpected create")
+		}
+
+		// Corrupt schedules.json during the 02:00:10 tick (transient error).
+		if err := os.WriteFile(scheduleStatePath(), []byte("{not valid json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h.now = time.Date(2026, 6, 15, 2, 0, 10, 0, time.UTC)
+		tk.checkSchedules([]Bead{}, h.now)
 		if len(h.created) != 0 {
 			t.Fatalf("corrupt schedules.json must fail closed without creating beads")
+		}
+
+		// Direct evaluateSchedulePass also returns an error while corrupt.
+		if _, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{}); err == nil {
+			t.Fatalf("expected error on corrupt schedules.json, got nil")
+		}
+
+		// Transient error clears before the next minute tick (02:01:15):
+		// preserved lastSuccess anchor (01:59:10) still catches 02:00:00 and fires!
+		if err := os.Remove(scheduleStatePath()); err != nil {
+			t.Fatal(err)
+		}
+		h.now = time.Date(2026, 6, 15, 2, 1, 15, 0, time.UTC)
+		tk.checkSchedules([]Bead{}, h.now)
+		if len(h.created) != 1 {
+			t.Fatalf("expected preserved anchor to catch missed 02:00 boundary after transient error cleared, got created=%d", len(h.created))
 		}
 	})
 }
@@ -1559,7 +1726,7 @@ func TestScheduleRoleClassGating(t *testing.T) {
 		}
 	})
 
-	t.Run("role:autoresearch without default_spend_usd denies unattended auto_dispatch", func(t *testing.T) {
+	t.Run("role:autoresearch without default_spend_usd denies auto_dispatch even for --by human in dry-run", func(t *testing.T) {
 		h := newFakeScheduleHarness(t, t0)
 		cfg := baseScheduleConfig(t)
 		cfg.Autonomy.Level = 7
@@ -1578,6 +1745,15 @@ func TestScheduleRoleClassGating(t *testing.T) {
 		}
 		if len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied || len(h.dispatched) != 0 {
 			t.Fatalf("results = %+v, dispatched=%d, want autonomy_denied", res, len(h.dispatched))
+		}
+		// Dry-run with --by human must also report autonomy_denied to match live dispatch.
+		h.nonClosed = nil
+		dryRes, err := evaluateSchedulePass(cfg, h.env(), nil, false, "nightly-opt", true, true, "human", time.Time{})
+		if err != nil {
+			t.Fatalf("dry-run --by human: %v", err)
+		}
+		if len(dryRes) != 1 || dryRes[0].Outcome != scheduleOutcomeAutonomyDenied || !dryRes[0].DryRun {
+			t.Fatalf("dry-run --by human = %+v, want dry_run autonomy_denied", dryRes)
 		}
 	})
 }

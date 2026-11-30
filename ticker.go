@@ -1299,11 +1299,11 @@ func (t Ticker) checkSchedules(allBeads []Bead, now time.Time) {
 	}
 	var anchor time.Time
 	if t.scheduleGate != nil {
-		if !t.scheduleGate.lastCheck.IsZero() && now.Sub(t.scheduleGate.lastCheck) < time.Minute {
+		if !t.scheduleGate.lastAttempt.IsZero() && now.Sub(t.scheduleGate.lastAttempt) < time.Minute {
 			return
 		}
-		anchor = t.scheduleGate.lastCheck
-		t.scheduleGate.lastCheck = now
+		anchor = t.scheduleGate.lastSuccess
+		t.scheduleGate.lastAttempt = now
 	}
 	var env ScheduleEnv
 	if t.scheduleEnv != nil {
@@ -1323,6 +1323,9 @@ func (t Ticker) checkSchedules(allBeads []Bead, now time.Time) {
 			t.log.Printf("schedules: %v", err)
 		}
 		return
+	}
+	if t.scheduleGate != nil {
+		t.scheduleGate.lastSuccess = now
 	}
 	if t.log == nil {
 		return

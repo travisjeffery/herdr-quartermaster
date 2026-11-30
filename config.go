@@ -326,6 +326,8 @@ func (c Config) validateSchedules() error {
 				return fmt.Errorf("%s lock: %w", scope, err)
 			}
 		}
+		seenRepo := sc.Repo
+		seenRole := sc.Role
 		for _, lbl := range sc.Labels {
 			if lbl == "" || strings.TrimSpace(lbl) != lbl || strings.ContainsAny(lbl, ", \t\r\n") {
 				return fmt.Errorf("%s invalid label %q (must be non-empty without commas or whitespace)", scope, lbl)
@@ -345,17 +347,19 @@ func (c Config) validateSchedules() error {
 				if _, known := c.Repos[repoKey]; !known {
 					return fmt.Errorf("%s label %q references unknown repo %q", scope, lbl, repoKey)
 				}
-				if sc.Repo != "" && sc.Repo != repoKey {
-					return fmt.Errorf("%s label %q conflicts with repo = %q", scope, lbl, sc.Repo)
+				if seenRepo != "" && seenRepo != repoKey {
+					return fmt.Errorf("%s label %q conflicts with repo %q", scope, lbl, seenRepo)
 				}
+				seenRepo = repoKey
 			}
 			if roleName, ok := strings.CutPrefix(lbl, roleLabel); ok {
 				if _, err := c.resolveRole(roleName); err != nil {
 					return fmt.Errorf("%s label %q: %w", scope, lbl, err)
 				}
-				if sc.Role != "" && sc.Role != roleName {
-					return fmt.Errorf("%s label %q conflicts with role = %q", scope, lbl, sc.Role)
+				if seenRole != "" && seenRole != roleName {
+					return fmt.Errorf("%s label %q conflicts with role %q", scope, lbl, seenRole)
 				}
+				seenRole = roleName
 			}
 		}
 	}

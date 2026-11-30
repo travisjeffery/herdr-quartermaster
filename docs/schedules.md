@@ -96,7 +96,7 @@ Standing schedules never bypass the autonomy dial or silently raise autonomy:
   - If allowed, dispatches the worker with the schedule's configured `agent` and `role` and records `dispatched`.
   - If denied, leaves the bead `open`, emits a `schedule_due` inbox event explaining why auto-dispatch was held, and records `autonomy_denied`.
 - **Never raises autonomy:** if `[schedules.<name>] autonomy = 5` is configured while the global dial is `L2`, the effective level stays `L2` and the created bead is clamped to `autonomy:2`.
-- **No unattended L8/L9:** `autonomy = 8` or `9` is rejected at config load, and if a temporary global `L8` lease is active when a schedule fires, the created bead is pinned to `min([autonomy] max, 7)` so it never inherits the lease.
+- **No unattended L8/L9 or lease escalation:** `autonomy = 8` or `9` is rejected at config load, and if a global `L8` lease (active or not-yet-expired) is present when a schedule fires, Quartermaster ignores the lease, evaluates against the pre-lease standing global level (`Prev`, or `[autonomy] level` if unset, clamped to `min([autonomy] max, 7)`), and pins the created bead to that standing level so it never inherits or retains a lease escalation.
 - **Operator override:** `quartermaster schedule run <name> --force --by <operator>` (e.g. `--by human`) authorizes dispatch as the operator while still honoring `schedule.autonomy` caps and active-bead deduplication.
 
 ### Inbox lifecycle
