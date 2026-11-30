@@ -30,10 +30,33 @@ const (
 	worktreeCowAlways = "always"
 	worktreeCowOff    = "off"
 
-	coworktreeAddTimeout   = 120 * time.Second
 	cowIncludeCloneTimeout = 60 * time.Second
 	cowGitQueryTimeout     = 15 * time.Second
+	// coworktreeCleanupTimeout bounds undoing what a failed add left behind,
+	// which may remove a large partial checkout.
+	coworktreeCleanupTimeout = 60 * time.Second
 )
+
+// Read through coworktreeTimeouts; tests shorten them under cowTestMu.
+var (
+	// coworktreeAddTimeout bounds one `git coworktree add`.
+	coworktreeAddTimeout = 120 * time.Second
+	// coworktreeKillGrace is how long the timed-out add's process group gets
+	// after SIGTERM, which lets git-coworktree remove the worktree it was
+	// populating, before SIGKILL.
+	coworktreeKillGrace = 10 * time.Second
+	// coworktreePipeGrace is how long Wait waits for the add's output pipes to
+	// close after git exits (or, on timeout, after the SIGKILL). It matters only
+	// when a process outside the group, or one git left behind on success,
+	// holds them.
+	coworktreePipeGrace = 5 * time.Second
+)
+
+func coworktreeTimeouts() (add, grace, pipe time.Duration) {
+	cowTestMu.RLock()
+	defer cowTestMu.RUnlock()
+	return coworktreeAddTimeout, coworktreeKillGrace, coworktreePipeGrace
+}
 
 // WorktreesConfig is [worktrees] in config.toml: controls local copy-on-write
 // (CoW) worktree creation via git-coworktree and safe CoW-reflink cloning of
@@ -298,15 +321,22 @@ func openOrCreateLocalCowWorktree(cfg Config, hh Herdr, mode, repo, branch, labe
 	}
 
 	// If a worktree for this branch already exists locally, open it directly
-	// without re-running git-coworktree.
+	// without re-running git-coworktree. The listing also records what was
+	// registered before the add, so a failed add's leftovers can be told apart.
 	repoDirExists := false
+	var (
+		preAdd  []gitWorktreeEntry
+		listErr error
+	)
 	if fi, err := os.Stat(repo); err == nil && fi.IsDir() {
 		repoDirExists = true
 		ctx, cancel := context.WithTimeout(context.Background(), cowGitQueryTimeout)
-		existingPath, ok := findExistingGitWorktree(ctx, repo, branch)
+		preAdd, listErr = listGitWorktrees(ctx, repo)
 		cancel()
-		if ok {
-			return openCowWorktreeInHerdr(hh, repo, existingPath, branch, label, focus)
+		if listErr == nil {
+			if existing := openableWorktreesForBranch(preAdd, repo, branch); len(existing) > 0 {
+				return openCowWorktreeInHerdr(hh, repo, existing[0], branch, label, focus)
+			}
 		}
 	}
 
@@ -323,6 +353,16 @@ func openOrCreateLocalCowWorktree(cfg Config, hh Herdr, mode, repo, branch, labe
 			return Opened{}, fmt.Errorf("worktrees.cow = %q: repository directory %q does not exist", worktreeCowAlways, repo)
 		}
 		cowWarnf("repository directory %q not found locally; falling back to herdr worktree create", repo)
+		return fallback()
+	}
+
+	if listErr != nil {
+		// Without the worktrees registered before the add, a failed add's
+		// leftovers could not be told apart from existing worktrees.
+		if mode == worktreeCowAlways {
+			return Opened{}, fmt.Errorf("worktrees.cow = %q: list git worktrees in %q: %w", worktreeCowAlways, repo, listErr)
+		}
+		cowWarnf("could not list git worktrees in %q: %v; falling back to herdr worktree create", repo, listErr)
 		return fallback()
 	}
 
@@ -347,25 +387,15 @@ func openOrCreateLocalCowWorktree(cfg Config, hh Herdr, mode, repo, branch, labe
 		targetPath = filepath.Join(realParent, filepath.Base(targetPath))
 	}
 
-	qctx, qcancel := context.WithTimeout(context.Background(), cowGitQueryTimeout)
-	branchExists := gitLocalBranchExists(qctx, repo, branch)
-	qcancel()
-
-	addCtx, addCancel := context.WithTimeout(context.Background(), coworktreeAddTimeout)
-	stderr, err := runGitCoworktreeAdd(addCtx, repo, targetPath, branch, cfg.BaseBranch, branchExists)
-	addCancel()
-	if err != nil {
+	if f := addLocalCoworktree(repo, targetPath, branch, cfg.BaseBranch, preAdd); f != nil {
 		if mode == worktreeCowAlways {
-			if stderr != "" {
-				return Opened{}, fmt.Errorf("worktrees.cow = %q: git coworktree add for %s (%s): %v: %s", worktreeCowAlways, branch, targetPath, err, stderr)
-			}
-			return Opened{}, fmt.Errorf("worktrees.cow = %q: git coworktree add for %s (%s): %w", worktreeCowAlways, branch, targetPath, err)
+			return Opened{}, fmt.Errorf("worktrees.cow = %q: git coworktree add for %s (%s): %w", worktreeCowAlways, branch, targetPath, f)
 		}
-		if stderr != "" {
-			cowWarnf("git coworktree add failed for %s (%s): %v (%s); falling back to herdr worktree create", branch, targetPath, err, trimOneLine(stderr))
-		} else {
-			cowWarnf("git coworktree add failed for %s (%s): %v; falling back to herdr worktree create", branch, targetPath, err)
+		if f.cleanup != nil {
+			// The fallback would open what the failed add left by branch.
+			return Opened{}, fmt.Errorf("git coworktree add for %s (%s): %w; not falling back to herdr worktree create", branch, targetPath, f)
 		}
+		cowWarnf("git coworktree add failed for %s (%s): %v; falling back to herdr worktree create", branch, targetPath, f)
 		return fallback()
 	}
 
@@ -378,6 +408,63 @@ func openOrCreateLocalCowWorktree(cfg Config, hh Herdr, mode, repo, branch, labe
 	}
 	applyWorktreeIncludesBestEffort(cfg, repo, opened.Path)
 	return opened, nil
+}
+
+// coworktreeAddFailure is a failed `git coworktree add`, after the cleanup of
+// what it left behind.
+type coworktreeAddFailure struct {
+	err    error
+	stderr string
+	// cleanup is non-nil when the cleanup could not confirm that no openable
+	// worktree for the branch remains.
+	cleanup error
+}
+
+func (f *coworktreeAddFailure) Error() string {
+	s := f.err.Error()
+	if f.stderr != "" {
+		s += " (" + trimOneLine(f.stderr) + ")"
+	}
+	if f.cleanup != nil {
+		s += "; cleanup: " + f.cleanup.Error()
+	}
+	return s
+}
+
+func (f *coworktreeAddFailure) Unwrap() error { return f.err }
+
+// addLocalCoworktree runs `git coworktree add` for branch at targetPath, bounded
+// by coworktreeAddTimeout, and on failure cleans up what it left behind.
+// preAdd holds the worktrees registered before the add. It returns nil on
+// success.
+func addLocalCoworktree(repo, targetPath, branch, baseRef string, preAdd []gitWorktreeEntry) *coworktreeAddFailure {
+	qctx, qcancel := context.WithTimeout(context.Background(), cowGitQueryTimeout)
+	branchExists := gitLocalBranchExists(qctx, repo, branch)
+	// The commit `add -b` will create the branch at, so a failed add's branch
+	// can be deleted without losing anything.
+	startOID := ""
+	if !branchExists {
+		startOID = gitResolveCommit(qctx, repo, baseRef)
+	}
+	qcancel()
+
+	addTimeout, _, _ := coworktreeTimeouts()
+	addCtx, addCancel := context.WithTimeout(context.Background(), addTimeout)
+	stderr, err := runGitCoworktreeAdd(addCtx, repo, targetPath, branch, baseRef, branchExists)
+	addCancel()
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("timed out after %s", addTimeout)
+	}
+	cctx, ccancel := context.WithTimeout(context.Background(), coworktreeCleanupTimeout)
+	defer ccancel()
+	return &coworktreeAddFailure{
+		err:     err,
+		stderr:  stderr,
+		cleanup: cleanupFailedCoworktreeAdd(cctx, repo, targetPath, branch, startOID, preAdd),
+	}
 }
 
 func openCowWorktreeInHerdr(hh Herdr, repo, targetPath, branch, label string, focus bool) (Opened, error) {
@@ -440,12 +527,12 @@ func parseGitWorktreeListPorcelainZ(out []byte) []gitWorktreeEntry {
 	return entries
 }
 
-func findExistingGitWorktree(ctx context.Context, repo, branch string) (string, bool) {
-	entries, err := listGitWorktrees(ctx, repo)
-	if err != nil {
-		return "", false
-	}
+// openableWorktreesForBranch returns the paths of the linked worktrees in
+// entries that have branch checked out and could be opened: not bare, not
+// prunable, an existing directory, and not the main worktree at repo.
+func openableWorktreesForBranch(entries []gitWorktreeEntry, repo, branch string) []string {
 	canonRepo, repoErr := canonicalDir(repo)
+	var paths []string
 	for _, e := range entries {
 		if e.bare || e.prunable || e.branch != branch || e.path == "" {
 			continue
@@ -458,9 +545,9 @@ func findExistingGitWorktree(ctx context.Context, repo, branch string) (string, 
 				continue
 			}
 		}
-		return e.path, true
+		paths = append(paths, e.path)
 	}
-	return "", false
+	return paths
 }
 
 func gitLocalBranchExists(ctx context.Context, repo, branch string) bool {
@@ -468,6 +555,102 @@ func gitLocalBranchExists(ctx context.Context, repo, branch string) bool {
 	return cmd.Run() == nil
 }
 
+// gitResolveCommit returns the commit ref names (HEAD when ref is empty), or ""
+// when it does not resolve.
+func gitResolveCommit(ctx context.Context, repo, ref string) string {
+	if strings.TrimSpace(ref) == "" {
+		ref = "HEAD"
+	}
+	out, err := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--verify", "--quiet", "--end-of-options", ref+"^{commit}").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// sameWorktreePath reports whether a and b name the same worktree directory.
+func sameWorktreePath(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ai, errA := os.Stat(a)
+	bi, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(ai, bi)
+}
+
+// cleanupFailedCoworktreeAdd undoes what a failed `git coworktree add` left
+// behind, so neither the fallback nor a later dispatch opens a partial checkout
+// by branch. preAdd holds the worktrees registered before the add, none of
+// which had branch checked out.
+//
+//   - A worktree for branch that the add registered at targetPath is removed
+//     with `git worktree remove --force --force`: git-coworktree locks it as
+//     "initializing" while it populates it, and a killed add leaves that lock.
+//   - A branch the add created with -b is deleted, but only while it still
+//     points at startOID, the commit it was created at, and no worktree has it
+//     checked out, so no commit is lost.
+//
+// It returns an error when it cannot list the worktrees or an openable worktree
+// for branch remains.
+func cleanupFailedCoworktreeAdd(ctx context.Context, repo, targetPath, branch, startOID string, preAdd []gitWorktreeEntry) error {
+	entries, err := listGitWorktrees(ctx, repo)
+	if err != nil {
+		return fmt.Errorf("list worktrees after the failed add: %w", err)
+	}
+	removed := false
+	for _, e := range entries {
+		if e.branch != branch || !sameWorktreePath(e.path, targetPath) ||
+			slices.ContainsFunc(preAdd, func(p gitWorktreeEntry) bool { return sameWorktreePath(p.path, e.path) }) {
+			continue
+		}
+		out, err := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "remove", "--force", "--force", "--", e.path).CombinedOutput()
+		if err != nil {
+			cowWarnf("could not remove worktree %s left by the failed add: %v (%s)", e.path, err, trimOneLine(string(out)))
+			continue
+		}
+		removed = true
+	}
+	if removed {
+		if entries, err = listGitWorktrees(ctx, repo); err != nil {
+			return fmt.Errorf("list worktrees after the failed add: %w", err)
+		}
+	}
+	if left := openableWorktreesForBranch(entries, repo, branch); len(left) > 0 {
+		return fmt.Errorf("the failed add left worktree %s for %s", strings.Join(left, ", "), branch)
+	}
+	if startOID != "" && !slices.ContainsFunc(entries, func(e gitWorktreeEntry) bool { return e.branch == branch }) {
+		deleteBranchAt(ctx, repo, branch, startOID)
+	}
+	return nil
+}
+
+// deleteBranchAt deletes branch only while it points at oid. A branch that
+// does not exist is left alone silently, one at another commit with a warning.
+func deleteBranchAt(ctx context.Context, repo, branch, oid string) {
+	ref := "refs/heads/" + branch
+	out, err := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--verify", "--quiet", ref).Output()
+	if err != nil {
+		return
+	}
+	if got := strings.TrimSpace(string(out)); got != oid {
+		cowWarnf("keeping branch %s after the failed add: it is at %s, not at its start commit %s", branch, got, oid)
+		return
+	}
+	// update-ref deletes the ref only if it still holds oid.
+	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "update-ref", "-d", ref, oid).CombinedOutput(); err != nil {
+		cowWarnf("could not delete branch %s created by the failed add: %v (%s)", branch, err, trimOneLine(string(out)))
+	}
+}
+
+// runGitCoworktreeAdd runs `git coworktree add` under ctx and returns its
+// error output with any error. An error from ctx ending wraps ctx.Err().
+//
+// git runs git-coworktree as a child, and that runs git and cp children of its
+// own. CommandContext alone would kill only git, and a descendant that
+// survived it holding the output pipes would keep Wait from returning, so the
+// whole tree gets its own process group, which ctx ending signals as one:
+// SIGTERM first, which git-coworktree catches to remove the worktree it was
+// populating, then SIGKILL after coworktreeKillGrace.
 func runGitCoworktreeAdd(ctx context.Context, repo, targetPath, branch, baseRef string, branchExists bool) (string, error) {
 	args := []string{"-C", repo, "coworktree", "add"}
 	if branchExists {
@@ -478,12 +661,44 @@ func runGitCoworktreeAdd(ctx context.Context, repo, targetPath, branch, baseRef 
 			args = append(args, baseRef)
 		}
 	}
+	_, grace, pipe := coworktreeTimeouts()
 	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var escalate atomic.Pointer[time.Timer]
+	cmd.Cancel = func() error {
+		pgid := cmd.Process.Pid
+		if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		escalate.Store(time.AfterFunc(grace, func() { _ = syscall.Kill(-pgid, syscall.SIGKILL) }))
+		return nil
+	}
+	cmd.WaitDelay = grace + pipe
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
+	if t := escalate.Load(); t != nil {
+		t.Stop()
+	}
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		// git exited 0, so the worktree is done; only a background process the
+		// add started (a post-checkout hook's, say) still held the pipes.
+		err = nil
+	}
 	if err == nil {
 		return "", nil
+	}
+	if cmd.Process != nil {
+		// Nothing the failed add started may keep running into the cleanup that
+		// follows. Wait has only just reaped git, so the group ID cannot have
+		// been reused yet.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = fmt.Errorf("%w: %v", ctxErr, err)
 	}
 	msg := strings.TrimSpace(stderr.String())
 	if msg == "" {
@@ -962,11 +1177,13 @@ func cowTempName(rel string) string {
 
 // cowCloneArgs returns the primary OS-native CoW cp command arguments and an
 // optional fallback argv (used on macOS where `cp -c` fails on non-APFS or
-// cross-volume copies rather than falling back automatically).
+// cross-volume copies rather than falling back automatically). Linux has none:
+// `cp --reflink=auto` already falls back to a regular copy itself, so a second
+// `cp -a` after it fails would only repeat the same copy.
 func cowCloneArgs(goos, src, dst string) (primary []string, fallback []string) {
 	switch goos {
 	case "linux":
-		return []string{"--reflink=auto", "-a", "--", src, dst}, []string{"-a", "--", src, dst}
+		return []string{"--reflink=auto", "-a", "--", src, dst}, nil
 	case "darwin":
 		return []string{"-c", "-a", "--", src, dst}, []string{"-a", "--", src, dst}
 	default:
