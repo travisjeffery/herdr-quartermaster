@@ -31,12 +31,21 @@ quartermaster distill dismiss dp-0123456789ab --reason "one-off environment issu
 
 | Source artifact | What is extracted | Proposal kind | Threshold |
 |---|---|---|---|
-| `<state dir>/review-loops/*.json` | `cannot_merge` rounds with recorded findings that later resolved (`can_merge` or closed bead) | `memory` (`bd remember`) | `1` (deduplicated across loops) |
-| Bead `VERIFY: fail` / `policy-blocked` notes (and fallback `journal.jsonl` `verify` failures) | Repeated blocked read-only `command(...)` entries validated through Quartermaster's read-only allowlist parser | `verifier_allow` (`[verifier] allow_commands`) | `min_occurrences` (default `2`) |
-| Bead `VERIFY: fail` notes | Repeated non-command policy barriers (e.g. `sandbox network`) or recurring evidence failure criteria | `harness_bead` (`bd create` with `## Acceptance`) | `min_occurrences` (default `2`) |
-| `<state dir>/journal.jsonl` | Circuit-breaker trips (`breaker`) | `harness_bead` | `1` (already represents 3+ looped failures) |
-| `<state dir>/journal.jsonl` | Repeated `checks_failing` / `ci_rerun` retries and repeated autonomy check refusals or stall/review/schedule escalations | `harness_bead` | `min_occurrences` (default `2`) |
-| Recently closed bead notes | Explicit `Remember:` / `LESSON:` notes (supports optional `[explicit-key]` prefix) | `memory` (`bd remember`) | `1` (deduplicated across beads) |
+| `<state dir>/review-loops/*.json` | `cannot_merge` rounds with recorded findings that later resolved (`can_merge` or closed bead); suggested keys use a single `review-<file>-...` prefix | `memory` (`bd remember`) | `1` bead (deduplicated across loops) |
+| Bead `VERIFY: fail` / `policy-blocked` notes (and fallback `journal.jsonl` `verify` failures) | Repeated blocked read-only `command(...)` entries validated through Quartermaster's read-only allowlist parser | `verifier_allow` (`[verifier] allow_commands`) | `max(2, min_occurrences)` distinct beads (default `2`) |
+| Bead `VERIFY: fail` notes | Repeated non-command policy barriers (e.g. `sandbox network`) or recurring evidence failure criteria | `harness_bead` (`bd create` with `## Acceptance`) | `max(2, min_occurrences)` distinct beads (default `2`) |
+| `<state dir>/journal.jsonl` | Circuit-breaker trips (`breaker`) | `harness_bead` | `1` bead (already represents 3+ looped failures) |
+| `<state dir>/journal.jsonl` | Repeated `checks_failing` / `ci_rerun` failure retries (excluding routine housekeeping notes like `Acknowledged checks_failing inbox item...`) | `harness_bead` | `max(2, min_occurrences)` distinct beads (default `2`) |
+| `<state dir>/journal.jsonl` | Same-bead autonomy check refusal retry loops for the same `action+class` (normal cross-bead above-level dial refusals are ignored) | `harness_bead` | `max(3, min_occurrences)` refusals on the same bead |
+| `<state dir>/journal.jsonl` | Repeated stall-retry, review-loop, or schedule escalations | `harness_bead` | `min_occurrences` (default `2`) |
+| Recently closed bead notes | Explicit `Remember:` / `LESSON:` notes (supports optional `[explicit-key]` prefix) | `memory` (`bd remember`) | `1` bead (deduplicated across beads) |
+
+### Signal-to-noise filters
+
+- **Expected dial refusals vs. retry loops:** Routine above-level or budget autonomy refusals across different beads are the autonomy dial working as designed, not defects. A `refusal` proposal is emitted only when a single bead hits `>= max(3, min_occurrences)` refusals for the same `action+class` within the scan window, and unrelated bystander beads with one-off checks are excluded.
+- **Cross-bead recurrence for verification and CI signals:** `verifier_fail`, `verifier_policy`, and `checks_failing` require recurrence across at least `max(2, min_occurrences)` distinct source beads (defaulting to `2` distinct beads even when `min_occurrences = 1`) so single-bead round 1/2 + round 2/2 retries on one-off acceptance bullets do not turn into spurious `harness_bead` proposals. Concrete resolved or tripped events (`breaker`, `review_loop`, and `lesson`) stay eligible at `1` bead.
+- **Housekeeping note filtering:** Routine coordinator/inbox housekeeping notes (such as `Acknowledged checks_failing inbox item...`, `acknowledged ... inbox item`, or archived/dismissed/marked-done inbox acknowledgements) are skipped during `checks_failing` extraction so only genuine repeated failure triage or retry loops are captured.
+- **Clean memory key prefixes:** Suggested `memory` keys deduplicate leading `review-` (and `lesson-`) prefixes cleanly (`review-<file>-...`, never `review-review-...`).
 
 ### Secret scrubbing & deterministic deduplication
 

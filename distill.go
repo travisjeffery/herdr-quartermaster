@@ -56,38 +56,41 @@ const (
 	distillMaxSummaryRunes = 140
 	distillMaxReasonRunes  = 300
 	distillDigestTop       = 5
+	distillRefusalLoopMin  = 3
+	distillCrossBeadMin    = 2
 )
 
 var (
-	errDistill               = errors.New("distill")
-	errDistillChanged        = errors.New("proposal changed since confirmation")
-	distillIDRE              = regexp.MustCompile(`^dp-[0-9a-f]{12}$`)
-	distillLessonKeyRE       = regexp.MustCompile(`^\[([a-z0-9][a-z0-9_-]{1,62})\]\s+(.+)$`)
-	distillLessonRE          = regexp.MustCompile(`(?i)^(?:remember|lesson)\s*:\s*(.+)$`)
-	distillPolicyTagRE       = regexp.MustCompile(`\[policy-blocked:\s*([^\]]+)\]`)
-	distillCmdWrapRE         = regexp.MustCompile(`(?i)^command\((.+)\)$`)
-	distillURLQueryRE        = regexp.MustCompile(`(?i)(https?://[^\s<>"'\x60)?#]+)\?[^\s<>"'\x60)#]+`)
-	distillSHARefRE          = regexp.MustCompile(`@[0-9a-f]{7,40}\b`)
-	distillHexHashRE         = regexp.MustCompile(`\b[0-9a-f]{12,40}\b`)
-	distillPRNumRE           = regexp.MustCompile(`(?i)\bpr\s*#\d+\b`)
-	distillRoundNumRE        = regexp.MustCompile(`(?i)\bround\s+\d+/\d+\b`)
-	distillRunNumRE          = regexp.MustCompile(`(?i)\brun\s+#?\d+\b`)
-	distillRerunNumRE        = regexp.MustCompile(`(?i)\brerun\s+#?\d+\b`)
-	distillRunsListRE        = regexp.MustCompile(`(?i)\bruns?\s+\d+(?:\s*,\s*\d+)*\b`)
-	distillRatioRE           = regexp.MustCompile(`\b\d+/\d+\b`)
-	distillCIRerunCounterRE  = regexp.MustCompile(`(?i)\(\s*\d+/\d+\s*,\s*runs?\s+\d+(?:\s*,\s*\d+)*\s*\)`)
-	distillCIExhaustedRE     = regexp.MustCompile(`(?i)\s*\(CI auto-rerun\s+\d+/\d+\s+exhausted\)`)
-	distillCIChecksFailPfxRE = regexp.MustCompile(`(?i)^PR\s*#\d+\s+checks\s+failing:\s*`)
-	distillCIFlakeMatchPfxRE = regexp.MustCompile(`(?i)^matched\s+transient\s+CI\s+flake:\s*`)
-	distillCITrailingMoreRE  = regexp.MustCompile(`\s*\(\+\d+\s+more\)$`)
-	distillCITrailingParenRE = regexp.MustCompile(`\s*\([^)]*\)$`)
-	distillAtHexRE           = regexp.MustCompile(`(?i)\bat\s+[0-9a-f]{7,40}\b`)
-	distillAttemptRE         = regexp.MustCompile(`(?i)\battempt\s+\d+(?:/\d+)?\b`)
-	distillLineColRE         = regexp.MustCompile(`:\d+(?::\d+)?\b`)
-	distillTimestampRE       = regexp.MustCompile(`(?i)\b\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?\b`)
-	distillCountRunRE        = regexp.MustCompile(`(?i)\b\d+\s+times?\s+running\b`)
-	distillNormKeepRE        = regexp.MustCompile(`[^a-z0-9._/\- ]+`)
-	distillSlugStripRE       = regexp.MustCompile(`[^a-z0-9]+`)
+	errDistill                 = errors.New("distill")
+	errDistillChanged          = errors.New("proposal changed since confirmation")
+	distillIDRE                = regexp.MustCompile(`^dp-[0-9a-f]{12}$`)
+	distillLessonKeyRE         = regexp.MustCompile(`^\[([a-z0-9][a-z0-9_-]{1,62})\]\s+(.+)$`)
+	distillLessonRE            = regexp.MustCompile(`(?i)^(?:remember|lesson)\s*:\s*(.+)$`)
+	distillPolicyTagRE         = regexp.MustCompile(`\[policy-blocked:\s*([^\]]+)\]`)
+	distillCmdWrapRE           = regexp.MustCompile(`(?i)^command\((.+)\)$`)
+	distillURLQueryRE          = regexp.MustCompile(`(?i)(https?://[^\s<>"'\x60)?#]+)\?[^\s<>"'\x60)#]+`)
+	distillSHARefRE            = regexp.MustCompile(`@[0-9a-f]{7,40}\b`)
+	distillHexHashRE           = regexp.MustCompile(`\b[0-9a-f]{12,40}\b`)
+	distillPRNumRE             = regexp.MustCompile(`(?i)\bpr\s*#\d+\b`)
+	distillRoundNumRE          = regexp.MustCompile(`(?i)\bround\s+\d+/\d+\b`)
+	distillRunNumRE            = regexp.MustCompile(`(?i)\brun\s+#?\d+\b`)
+	distillRerunNumRE          = regexp.MustCompile(`(?i)\brerun\s+#?\d+\b`)
+	distillRunsListRE          = regexp.MustCompile(`(?i)\bruns?\s+\d+(?:\s*,\s*\d+)*\b`)
+	distillRatioRE             = regexp.MustCompile(`\b\d+/\d+\b`)
+	distillCIRerunCounterRE    = regexp.MustCompile(`(?i)\(\s*\d+/\d+\s*,\s*runs?\s+\d+(?:\s*,\s*\d+)*\s*\)`)
+	distillCIExhaustedRE       = regexp.MustCompile(`(?i)\s*\(CI auto-rerun\s+\d+/\d+\s+exhausted\)`)
+	distillCIChecksFailPfxRE   = regexp.MustCompile(`(?i)^PR\s*#\d+\s+checks\s+failing:\s*`)
+	distillCIFlakeMatchPfxRE   = regexp.MustCompile(`(?i)^matched\s+transient\s+CI\s+flake:\s*`)
+	distillCITrailingMoreRE    = regexp.MustCompile(`\s*\(\+\d+\s+more\)$`)
+	distillCITrailingParenRE   = regexp.MustCompile(`\s*\([^)]*\)$`)
+	distillHousekeepingInboxRE = regexp.MustCompile(`(?i)\b(?:acknowledged|archived|dismissed|cleared)\b.*\binbox\s+item\b|\bmarked\b.*\binbox\s+item\b.*\bdone\b|\binbox\s+item\b[^.;]*\b(?:acknowledged|archived|dismissed|cleared)\b`)
+	distillAtHexRE             = regexp.MustCompile(`(?i)\bat\s+[0-9a-f]{7,40}\b`)
+	distillAttemptRE           = regexp.MustCompile(`(?i)\battempt\s+\d+(?:/\d+)?\b`)
+	distillLineColRE           = regexp.MustCompile(`:\d+(?::\d+)?\b`)
+	distillTimestampRE         = regexp.MustCompile(`(?i)\b\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?\b`)
+	distillCountRunRE          = regexp.MustCompile(`(?i)\b\d+\s+times?\s+running\b`)
+	distillNormKeepRE          = regexp.MustCompile(`[^a-z0-9._/\- ]+`)
+	distillSlugStripRE         = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
 // DistillAction describes the exact mutation approving a proposal will perform.
@@ -504,6 +507,51 @@ func distillSlug(raw string, maxLen int) string {
 	return s
 }
 
+// distillPrefixedMemoryKey builds a `<prefix>-<slug>` memory key without
+// duplicating `<prefix>-` when raw already starts with `<prefix>:` or when the
+// slugged body itself begins with `<prefix>-`.
+func distillPrefixedMemoryKey(prefix, raw string) string {
+	p := strings.Trim(strings.ToLower(strings.TrimSpace(prefix)), "-:")
+	body := strings.TrimSpace(raw)
+	if p != "" && strings.HasPrefix(strings.ToLower(body), p+":") {
+		body = body[len(p)+1:]
+	}
+	slug := distillSlug(body, 48)
+	if p == "" {
+		return slug
+	}
+	if strings.HasPrefix(slug, p+"-") {
+		return slug
+	}
+	if slug == p {
+		return p + "-item"
+	}
+	return p + "-" + slug
+}
+
+func distillCrossBeadThreshold(minOcc int) int {
+	return max(distillCrossBeadMin, minOcc)
+}
+
+func distillRefusalLoopThreshold(minOcc int) int {
+	return max(distillRefusalLoopMin, minOcc)
+}
+
+// isChecksFailingHousekeepingNote reports whether an AUTO note mentioning
+// checks_failing is routine coordinator/inbox housekeeping (e.g. acknowledging,
+// archiving, or dismissing an inbox item) rather than genuine repeated failure
+// triage or retry loops.
+func isChecksFailingHousekeepingNote(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return true
+	}
+	if strings.HasPrefix(low, "acknowledged ") || low == "acknowledged" {
+		return true
+	}
+	return distillHousekeepingInboxRE.MatchString(low)
+}
+
 // canonicalVerifierAllowCandidate validates and canonicalizes a policy-blocked
 // command string into a safe [verifier] allow_commands entry. It fails closed
 // for any secret/mutating/shell/forbidden command or flag anywhere in the raw
@@ -610,14 +658,15 @@ type distillObs struct {
 
 // distillGroup aggregates observations sharing one deterministic (kind, normalized_key).
 type distillGroup struct {
-	Kind          string
-	Class         int
-	Signal        string
-	NormalizedKey string
-	Summary       string
-	MinThreshold  int
-	Action        DistillAction
-	Obs           []distillObs
+	Kind             string
+	Class            int
+	Signal           string
+	NormalizedKey    string
+	Summary          string
+	MinThreshold     int
+	MinDistinctBeads int
+	Action           DistillAction
+	Obs              []distillObs
 }
 
 type distillCollector struct {
@@ -650,6 +699,9 @@ func (c *distillCollector) add(g distillGroup, obs distillObs) {
 	existing.Obs = append(existing.Obs, obs)
 	if g.MinThreshold > 0 && (existing.MinThreshold == 0 || g.MinThreshold < existing.MinThreshold) {
 		existing.MinThreshold = g.MinThreshold
+	}
+	if g.MinDistinctBeads > existing.MinDistinctBeads {
+		existing.MinDistinctBeads = g.MinDistinctBeads
 	}
 }
 
@@ -778,7 +830,7 @@ func extractReviewLoopSignals(col *distillCollector, loops []ReviewLoopState, cl
 					Summary:       truncateDesktopLine(summary, distillMaxSummaryRunes),
 					MinThreshold:  1,
 					Action: DistillAction{
-						MemoryKey:   "review-" + distillSlug(normKey, 48),
+						MemoryKey:   distillPrefixedMemoryKey("review", normKey),
 						MemoryValue: memVal,
 					},
 				}, distillObs{
@@ -902,12 +954,13 @@ func extractVerifyFailText(col *distillCollector, alreadyAllowed map[string]bool
 			},
 		)
 		col.add(distillGroup{
-			Kind:          distillKindHarnessBead,
-			Class:         distillClassStandard,
-			Signal:        "verifier_fail",
-			NormalizedKey: normKey,
-			Summary:       truncateDesktopLine(title, distillMaxSummaryRunes),
-			MinThreshold:  minOcc,
+			Kind:             distillKindHarnessBead,
+			Class:            distillClassStandard,
+			Signal:           "verifier_fail",
+			NormalizedKey:    normKey,
+			Summary:          truncateDesktopLine(title, distillMaxSummaryRunes),
+			MinThreshold:     minOcc,
+			MinDistinctBeads: distillCrossBeadThreshold(minOcc),
 			Action: DistillAction{
 				BeadTitle:       truncateDesktopLine(title, 110),
 				BeadType:        "task",
@@ -933,12 +986,13 @@ func addPolicyBlockObservation(col *distillCollector, alreadyAllowed map[string]
 			}
 			normKey := "verifier-allow:" + strings.ToLower(canonCmd)
 			col.add(distillGroup{
-				Kind:          distillKindVerifierAllow,
-				Class:         distillClassVerifierAllow,
-				Signal:        "verifier_policy",
-				NormalizedKey: normKey,
-				Summary:       truncateDesktopLine(fmt.Sprintf("Allow read-only verifier command %q under [verifier] allow_commands", canonCmd), distillMaxSummaryRunes),
-				MinThreshold:  minOcc,
+				Kind:             distillKindVerifierAllow,
+				Class:            distillClassVerifierAllow,
+				Signal:           "verifier_policy",
+				NormalizedKey:    normKey,
+				Summary:          truncateDesktopLine(fmt.Sprintf("Allow read-only verifier command %q under [verifier] allow_commands", canonCmd), distillMaxSummaryRunes),
+				MinThreshold:     minOcc,
+				MinDistinctBeads: distillCrossBeadThreshold(minOcc),
 				Action: DistillAction{
 					AllowCommand: canonCmd,
 				},
@@ -974,12 +1028,13 @@ func addPolicyBlockObservation(col *distillCollector, alreadyAllowed map[string]
 		},
 	)
 	col.add(distillGroup{
-		Kind:          distillKindHarnessBead,
-		Class:         distillClassStandard,
-		Signal:        "verifier_policy",
-		NormalizedKey: normKey,
-		Summary:       truncateDesktopLine(title, distillMaxSummaryRunes),
-		MinThreshold:  minOcc,
+		Kind:             distillKindHarnessBead,
+		Class:            distillClassStandard,
+		Signal:           "verifier_policy",
+		NormalizedKey:    normKey,
+		Summary:          truncateDesktopLine(title, distillMaxSummaryRunes),
+		MinThreshold:     minOcc,
+		MinDistinctBeads: distillCrossBeadThreshold(minOcc),
 		Action: DistillAction{
 			BeadTitle:       truncateDesktopLine(title, 110),
 			BeadType:        "task",
@@ -996,9 +1051,23 @@ func addPolicyBlockObservation(col *distillCollector, alreadyAllowed map[string]
 }
 
 // extractJournalFrictionSignals extracts circuit-breaker trips, repeated
-// checks_failing/CI rerun retries, and repeated refusal/escalation patterns
-// from journal.jsonl.
+// cross-bead checks_failing/CI rerun retries, single-bead autonomy refusal
+// retry loops, and repeated escalation patterns from journal.jsonl.
 func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, since time.Time, minOcc int) {
+	type refusalBucketKey struct {
+		bead       string
+		act        string
+		classLabel string
+	}
+	type refusalBucket struct {
+		group distillGroup
+		obs   []distillObs
+	}
+	var refusalOrder []refusalBucketKey
+	refusalBuckets := map[refusalBucketKey]*refusalBucket{}
+	refusalMin := distillRefusalLoopThreshold(minOcc)
+	crossBeadMin := distillCrossBeadThreshold(minOcc)
+
 	for _, r := range recs {
 		if r.At.Before(since) {
 			continue
@@ -1076,12 +1145,13 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 				ev = r.Bead + " " + ev
 			}
 			col.add(distillGroup{
-				Kind:          distillKindHarnessBead,
-				Class:         distillClassStandard,
-				Signal:        "checks_failing",
-				NormalizedKey: normKey,
-				Summary:       truncateDesktopLine(title, distillMaxSummaryRunes),
-				MinThreshold:  minOcc,
+				Kind:             distillKindHarnessBead,
+				Class:            distillClassStandard,
+				Signal:           "checks_failing",
+				NormalizedKey:    normKey,
+				Summary:          truncateDesktopLine(title, distillMaxSummaryRunes),
+				MinThreshold:     minOcc,
+				MinDistinctBeads: crossBeadMin,
 				Action: DistillAction{
 					BeadTitle:       truncateDesktopLine(title, 110),
 					BeadType:        "task",
@@ -1103,8 +1173,12 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 			}
 			if strings.Contains(strings.ToLower(cleanText), "checks_failing") {
 				stripped := strings.TrimSpace(autoTag.ReplaceAllString(cleanText, ""))
+				stripped = strings.TrimSpace(strings.TrimPrefix(stripped, "AUTO:"))
 				if stripped == "" {
 					stripped = cleanText
+				}
+				if isChecksFailingHousekeepingNote(stripped) {
+					continue
 				}
 				norm := normalizeDistillPhrase(stripped, r.Bead)
 				if norm == "" {
@@ -1127,12 +1201,13 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 					ev = r.Bead + " " + ev
 				}
 				col.add(distillGroup{
-					Kind:          distillKindHarnessBead,
-					Class:         distillClassStandard,
-					Signal:        "checks_failing",
-					NormalizedKey: normKey,
-					Summary:       truncateDesktopLine(title, distillMaxSummaryRunes),
-					MinThreshold:  minOcc,
+					Kind:             distillKindHarnessBead,
+					Class:            distillClassStandard,
+					Signal:           "checks_failing",
+					NormalizedKey:    normKey,
+					Summary:          truncateDesktopLine(title, distillMaxSummaryRunes),
+					MinThreshold:     minOcc,
+					MinDistinctBeads: crossBeadMin,
 					Action: DistillAction{
 						BeadTitle:       truncateDesktopLine(title, 110),
 						BeadType:        "task",
@@ -1152,6 +1227,14 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 			if r.Pass {
 				continue
 			}
+			// Normal above-level or budget dial refusals across different beads
+			// are the autonomy dial working as designed. Only collect refusals
+			// per (bead, action, class) and emit them when a single bead hits a
+			// retry loop (>= refusalMin within the scan window).
+			bead := strings.TrimSpace(r.Bead)
+			if bead == "" {
+				continue
+			}
 			act := strings.ToLower(strings.TrimSpace(r.Action))
 			if act == "" {
 				act = "class-check"
@@ -1161,41 +1244,57 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 				classLabel = "C" + strconv.Itoa(r.Class)
 			}
 			normKey := fmt.Sprintf("refusal:%s:%s", act, strings.ToLower(classLabel))
-			title := fmt.Sprintf("Review recurring autonomy refusal: %s (%s)", act, classLabel)
-			desc := distillHarnessDescription(
-				fmt.Sprintf("Autonomy check repeatedly refused action %q at %s.", act, classLabel),
-				"Audit whether worker prompts, target classification ([autonomy] dev/prod), or budgets are causing avoidable refusals.",
-				nil,
-				nil,
-				[]string{
-					"Cause of repeated autonomy refusals is identified (prompt classification, target glob, or budget).",
-					"Harness prompt, config documentation, or classification logic is updated with a regression test.",
-				},
-			)
-			ev := fmt.Sprintf("check refused action=%s %s (%s): %s", act, classLabel, r.At.UTC().Format("2006-01-02 15:04Z"), cleanText)
-			if r.Bead != "" {
-				ev = r.Bead + " " + ev
-			}
-			col.add(distillGroup{
-				Kind:          distillKindHarnessBead,
-				Class:         distillClassStandard,
-				Signal:        "refusal",
-				NormalizedKey: normKey,
-				Summary:       truncateDesktopLine(title, distillMaxSummaryRunes),
-				MinThreshold:  minOcc,
-				Action: DistillAction{
-					BeadTitle:       truncateDesktopLine(title, 110),
-					BeadType:        "task",
-					BeadPriority:    2,
-					BeadLabels:      []string{"harness", "distill"},
-					BeadDescription: desc,
-				},
-			}, distillObs{
-				Fingerprint: distillFingerprint("refusal", r.Bead, ts, normKey),
-				Bead:        r.Bead,
+			ev := fmt.Sprintf("%s check refused action=%s %s (%s): %s", bead, act, classLabel, r.At.UTC().Format("2006-01-02 15:04Z"), cleanText)
+			obs := distillObs{
+				Fingerprint: distillFingerprint("refusal", bead, ts, normKey),
+				Bead:        bead,
 				At:          r.At,
 				Evidence:    ev,
-			})
+			}
+			bk := refusalBucketKey{bead: bead, act: act, classLabel: classLabel}
+			b, ok := refusalBuckets[bk]
+			if !ok {
+				title := fmt.Sprintf("Investigate autonomy refusal loop: %s (%s)", act, classLabel)
+				desc := distillHarnessDescription(
+					fmt.Sprintf("A single bead repeatedly hit autonomy refusals for action %q at %s in a retry loop.", act, classLabel),
+					"Audit why the worker or coordinator kept retrying a refused check instead of stopping for human approval, and tighten prompt instructions, target classification ([autonomy] dev/prod), or retry guards.",
+					nil,
+					nil,
+					[]string{
+						"Cause of the repeated same-bead autonomy refusal loop is identified (retry logic, prompt classification, target glob, or budget).",
+						"Harness prompt, config documentation, or classification/retry logic is updated with a regression test.",
+					},
+				)
+				b = &refusalBucket{
+					group: distillGroup{
+						Kind:          distillKindHarnessBead,
+						Class:         distillClassStandard,
+						Signal:        "refusal",
+						NormalizedKey: normKey,
+						Summary:       truncateDesktopLine(title, distillMaxSummaryRunes),
+						MinThreshold:  refusalMin,
+						Action: DistillAction{
+							BeadTitle:       truncateDesktopLine(title, 110),
+							BeadType:        "task",
+							BeadPriority:    2,
+							BeadLabels:      []string{"harness", "distill"},
+							BeadDescription: desc,
+						},
+					},
+				}
+				refusalBuckets[bk] = b
+				refusalOrder = append(refusalOrder, bk)
+			}
+			dup := false
+			for _, prev := range b.obs {
+				if prev.Fingerprint == obs.Fingerprint {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				b.obs = append(b.obs, obs)
+			}
 
 		case journalStallRetry:
 			if r.Pass || (r.Action != "exhausted" && r.Action != "retry_failed") {
@@ -1325,6 +1424,16 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 			})
 		}
 	}
+
+	for _, bk := range refusalOrder {
+		b := refusalBuckets[bk]
+		if len(b.obs) < refusalMin {
+			continue
+		}
+		for _, obs := range b.obs {
+			col.add(b.group, obs)
+		}
+	}
 }
 
 // extractLessonNoteSignals extracts explicit `Remember:` / `LESSON:` notes
@@ -1355,7 +1464,7 @@ func extractLessonNoteSignals(col *distillCollector, closed []Bead, since time.T
 				continue
 			}
 			normKey := "lesson:" + norm
-			memKey := "lesson-" + distillSlug(norm, 48)
+			memKey := distillPrefixedMemoryKey("lesson", norm)
 			if explicitKey != "" {
 				normKey = "lesson:" + explicitKey
 				memKey = explicitKey
@@ -1563,6 +1672,9 @@ func distillScan(env distillEnv, since time.Time, minOccurrences int) (DistillSc
 			}
 			sourceBeads, _ = appendUniqueSorted(sourceBeads, obs.Bead)
 			evidence, _ = appendUniqueBounded(evidence, obs.Evidence, distillMaxEvidence)
+		}
+		if g.MinDistinctBeads > 0 && len(sourceBeads) < g.MinDistinctBeads {
+			continue
 		}
 		if firstSeen.IsZero() {
 			firstSeen = now

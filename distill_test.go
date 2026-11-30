@@ -170,24 +170,35 @@ func TestDistillSignalExtraction(t *testing.T) {
 					ClosedAt: now.Add(-12 * time.Hour),
 					Notes: strings.Join([]string{
 						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] live zone active — blocked by verifier policy",
-						"VERIFY: fail [verifier] round 2/2 (policy-blocked), escalated to human. Verifier policy blocked live checks: ✗ [policy-blocked: command(cf zones get)] live zone active — blocked by verifier policy",
 						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(dig example.com)] dns ok — already allowlisted",
 						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(aws secretsmanager get-secret-value)] secret check — must never propose",
-						"VERIFY: fail [verifier] round 2/2 (policy-blocked): ✗ [policy-blocked: command(aws secretsmanager get-secret-value)] secret check — must never propose",
 						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(rm -rf /tmp/x)] mutating — must never propose",
-						"VERIFY: fail [verifier] round 2/2 (policy-blocked): ✗ [policy-blocked: command(rm -rf /tmp/x)] mutating — must never propose",
 						"Remember: [ci-clean-runner] Always run go test under env -i with clean PATH excluding bd and gh",
 						"LESSON: Pin test clocks instead of time.Now() to avoid midnight flakiness",
+					}, "\n"),
+				},
+				{
+					ID:       "task-204",
+					Status:   StatusClosed,
+					ClosedAt: now.Add(-10 * time.Hour),
+					Notes: strings.Join([]string{
+						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] live zone active — blocked by verifier policy",
+						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(dig example.com)] dns ok — already allowlisted",
+						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(aws secretsmanager get-secret-value)] secret check — must never propose",
+						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(rm -rf /tmp/x)] mutating — must never propose",
 					}, "\n"),
 				},
 				{
 					ID:       "task-202",
 					Status:   StatusClosed,
 					ClosedAt: now.Add(-6 * time.Hour),
-					Notes: strings.Join([]string{
-						"VERIFY: fail [verifier] round 1/2: ✗ healthz returns 200 — got 503",
-						"VERIFY: fail [verifier] round 2/2: ✗ healthz returns 200 — got 503",
-					}, "\n"),
+					Notes:    "VERIFY: fail [verifier] round 1/2: ✗ healthz returns 200 — got 503",
+				},
+				{
+					ID:       "task-205",
+					Status:   StatusClosed,
+					ClosedAt: now.Add(-5 * time.Hour),
+					Notes:    "VERIFY: fail [verifier] round 1/2: ✗ healthz returns 200 — got 503",
 				},
 				// Outside lookback window -> ignored.
 				{
@@ -247,7 +258,8 @@ func TestDistillSignalExtraction(t *testing.T) {
 					Pass:   false,
 					Text:   "reran PR #12 job unit-tests (spot preempted)",
 				},
-				// Repeated failed autonomy check refusals (2 occurrences -> harness_bead).
+				// Same-bead refusal retry loop (3x on task-304 -> harness_bead).
+				// Routine one-off refusal on task-305 must NOT be merged into it.
 				{
 					At:     now.Add(-2 * time.Hour),
 					Kind:   journalCheck,
@@ -255,7 +267,25 @@ func TestDistillSignalExtraction(t *testing.T) {
 					Class:  6,
 					Action: "apply",
 					Pass:   false,
-					Text:   "apply (class 6) is above level 5",
+					Text:   "not autonomous: apply (class 6) is above task-304's level 5; stop for human as usual",
+				},
+				{
+					At:     now.Add(-110 * time.Minute),
+					Kind:   journalCheck,
+					Bead:   "task-304",
+					Class:  6,
+					Action: "apply",
+					Pass:   false,
+					Text:   "not autonomous: apply (class 6) is above task-304's level 5; stop for human as usual",
+				},
+				{
+					At:     now.Add(-100 * time.Minute),
+					Kind:   journalCheck,
+					Bead:   "task-304",
+					Class:  6,
+					Action: "apply",
+					Pass:   false,
+					Text:   "not autonomous: apply (class 6) is above task-304's level 5; stop for human as usual",
 				},
 				{
 					At:     now.Add(-90 * time.Minute),
@@ -264,7 +294,7 @@ func TestDistillSignalExtraction(t *testing.T) {
 					Class:  6,
 					Action: "apply",
 					Pass:   false,
-					Text:   "apply (class 6) is above level 5",
+					Text:   "not autonomous: apply (class 6) is above task-305's level 5; stop for human as usual",
 				},
 				// Fallback journalVerify for a bead with no VERIFY notes should not
 				// double-count task-201 which already has VERIFY notes.
@@ -302,28 +332,31 @@ func TestDistillSignalExtraction(t *testing.T) {
 		if p.Kind != distillKindMemory || p.Class != 3 || !slices.Equal(p.SourceBeads, []string{"task-101"}) {
 			t.Errorf("unexpected review_loop proposal: %+v", p)
 		}
+		if !strings.HasPrefix(p.Action.MemoryKey, "review-schedule-go-") || strings.HasPrefix(p.Action.MemoryKey, "review-review-") {
+			t.Errorf("unexpected review_loop memory key (want single review- prefix): %q", p.Action.MemoryKey)
+		}
 		if !strings.Contains(p.Action.MemoryValue, "schedule.go") || !strings.Contains(p.Action.MemoryValue, "DST") {
 			t.Errorf("unexpected memory value: %q", p.Action.MemoryValue)
 		}
 	}
 
-	// 2. Verifier policy -> ONLY "cf zones get" (2x, Class 9).
-	// Not "dig" (already allowed), not "aws secretsmanager" or "rm" (unsafe), not "kubectl logs" (only 1x < min_occurrences=2).
+	// 2. Verifier policy -> ONLY "cf zones get" (2x across 2 beads, Class 9).
+	// Not "dig" (already allowed), not "aws secretsmanager" or "rm" (unsafe), not "kubectl logs" (only 1 bead).
 	if got := bySignal["verifier_policy"]; len(got) != 1 {
 		t.Fatalf("verifier_policy proposals = %d, want 1 (%+v)", len(got), got)
 	} else {
 		p := got[0]
-		if p.Kind != distillKindVerifierAllow || p.Class != 9 || p.Action.AllowCommand != "cf zones get" || p.Occurrences != 2 {
+		if p.Kind != distillKindVerifierAllow || p.Class != 9 || p.Action.AllowCommand != "cf zones get" || p.Occurrences != 2 || len(p.SourceBeads) != 2 {
 			t.Errorf("unexpected verifier_policy proposal: %+v", p)
 		}
 	}
 
-	// 3. Verifier evidence failure -> harness_bead with ## Acceptance.
+	// 3. Verifier evidence failure -> harness_bead with ## Acceptance (2 distinct beads).
 	if got := bySignal["verifier_fail"]; len(got) != 1 {
 		t.Fatalf("verifier_fail proposals = %d, want 1 (%+v)", len(got), got)
 	} else {
 		p := got[0]
-		if p.Kind != distillKindHarnessBead || p.Class != 3 || p.Occurrences != 2 || !strings.Contains(p.Action.BeadDescription, "## Acceptance") {
+		if p.Kind != distillKindHarnessBead || p.Class != 3 || p.Occurrences != 2 || len(p.SourceBeads) != 2 || !strings.Contains(p.Action.BeadDescription, "## Acceptance") {
 			t.Errorf("unexpected verifier_fail proposal: %+v", p)
 		}
 	}
@@ -342,11 +375,11 @@ func TestDistillSignalExtraction(t *testing.T) {
 		t.Errorf("checks_failing expected 2 occurrences across 2 beads, got %+v", got[0])
 	}
 
-	// 6. Repeated refusal -> harness_bead.
+	// 6. Same-bead refusal retry loop -> harness_bead with ONLY looping bead task-304 (3x).
 	if got := bySignal["refusal"]; len(got) != 1 {
 		t.Fatalf("refusal proposals = %d, want 1 (%+v)", len(got), got)
-	} else if got[0].Occurrences != 2 {
-		t.Errorf("refusal expected 2 occurrences, got %+v", got[0])
+	} else if got[0].Occurrences != 3 || !slices.Equal(got[0].SourceBeads, []string{"task-304"}) {
+		t.Errorf("refusal expected 3 occurrences from task-304 only, got %+v", got[0])
 	}
 
 	// 7. Explicit lessons -> 2 memory proposals (ignoring task-old).
@@ -375,10 +408,13 @@ func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
 			ID:       "task-1",
 			Status:   StatusClosed,
 			ClosedAt: now.Add(-3 * time.Hour),
-			Notes: strings.Join([]string{
-				"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] check — denied",
-				"VERIFY: fail [verifier] round 2/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] check — denied",
-			}, "\n"),
+			Notes:    "VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] check — denied",
+		},
+		{
+			ID:       "task-2",
+			Status:   StatusClosed,
+			ClosedAt: now.Add(-2 * time.Hour),
+			Notes:    "VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] check — denied",
 		},
 	}
 
@@ -389,7 +425,7 @@ func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
 		journal:    appendJournal,
 	}
 
-	// Scan 1: creates 1 proposal with 2 occurrences.
+	// Scan 1: creates 1 proposal with 2 occurrences across 2 distinct beads.
 	r1, err := distillScan(env, since, 2)
 	if err != nil || r1.New != 1 || !r1.Changed {
 		t.Fatalf("scan 1 = %+v, err=%v", r1, err)
@@ -431,7 +467,7 @@ func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
 	later := now.Add(30 * time.Minute)
 	env.now = func() time.Time { return later }
 	beads = append(beads, Bead{
-		ID:       "task-2",
+		ID:       "task-3",
 		Status:   StatusClosed,
 		ClosedAt: later,
 		Notes:    "VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] check — denied",
@@ -441,7 +477,7 @@ func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
 		t.Fatalf("scan 3 = %+v, err=%v", r3, err)
 	}
 	got := r3.Proposals[0]
-	if got.ID != propID || got.Occurrences != 3 || !slices.Equal(got.SourceBeads, []string{"task-1", "task-2"}) || !got.LastSeen.Equal(later) {
+	if got.ID != propID || got.Occurrences != 3 || !slices.Equal(got.SourceBeads, []string{"task-1", "task-2", "task-3"}) || !got.LastSeen.Equal(later) {
 		t.Fatalf("deduplicated proposal = %+v", got)
 	}
 
@@ -453,7 +489,7 @@ func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
 
 	// Scan 4 with yet another bead -> dismissed proposal is skipped and NEVER re-surfaced.
 	beads = append(beads, Bead{
-		ID:       "task-3",
+		ID:       "task-4",
 		Status:   StatusClosed,
 		ClosedAt: later.Add(10 * time.Minute),
 		Notes:    "VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] check — denied",
@@ -600,8 +636,13 @@ func TestDistillCLIAndClass9Enforcement(t *testing.T) {
 					Notes: strings.Join([]string{
 						"Remember: [safe-tests] Prefer structural JSON assertions over regex matching",
 						"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] zone active — denied",
-						"VERIFY: fail [verifier] round 2/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] zone active — denied",
 					}, "\n"),
+				},
+				{
+					ID:       "task-c",
+					Status:   StatusClosed,
+					ClosedAt: now.Add(-90 * time.Minute),
+					Notes:    "VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] zone active — denied",
 				},
 			}, nil
 		},
@@ -1424,7 +1465,7 @@ func TestDistillCIRerunRealJournalGrouping(t *testing.T) {
 		now: func() time.Time { return now },
 		readJournal: func(time.Time) ([]journalRecord, error) {
 			return []journalRecord{
-				// Real cirerun.go rerun 1/2 + 2/2 + exhausted for unit-tests -> MUST group into 1 proposal (3x).
+				// Real cirerun.go rerun 1/2 + 2/2 + exhausted for unit-tests across 2 distinct beads -> MUST group into 1 proposal (3x, 2 beads).
 				{
 					At:     now.Add(-4 * time.Hour),
 					Kind:   journalCIRerun,
@@ -1446,13 +1487,13 @@ func TestDistillCIRerunRealJournalGrouping(t *testing.T) {
 				{
 					At:     now.Add(-2 * time.Hour),
 					Kind:   journalCIRerun,
-					Bead:   "task-ci-1",
+					Bead:   "task-ci-4",
 					Class:  3,
 					Action: "exhausted",
 					Pass:   false,
-					Text:   "PR #42 checks failing: unit-tests (CI auto-rerun 2/2 exhausted)",
+					Text:   "PR #48 checks failing: unit-tests (CI auto-rerun 2/2 exhausted)",
 				},
-				// Unrelated job on attempt 1/2 -> MUST NOT collide with unit-tests and stays below min_occurrences=2.
+				// Unrelated job on attempt 1/2 -> MUST NOT collide with unit-tests and stays below cross-bead threshold.
 				{
 					At:     now.Add(-90 * time.Minute),
 					Kind:   journalCIRerun,
@@ -1462,7 +1503,35 @@ func TestDistillCIRerunRealJournalGrouping(t *testing.T) {
 					Pass:   true,
 					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #99 at 112233445566 (1/2, run 6001) — matched transient CI flake: integration-tests (lost communication)",
 				},
-				// Matrix job with parenthesized platform name: rerun + exhausted MUST group together (2x).
+				// Single-bead 3x rerun on one PR only -> MUST be suppressed by cross-bead recurrence filter.
+				{
+					At:     now.Add(-80 * time.Minute),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-single",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #55 at 223344556677 (1/2, run 6101) — matched transient CI flake: single-bead-flake (spot preempted)",
+				},
+				{
+					At:     now.Add(-75 * time.Minute),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-single",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #55 at 223344556677 (2/2, runs 6101, 6102) — matched transient CI flake: single-bead-flake (spot preempted)",
+				},
+				{
+					At:     now.Add(-70 * time.Minute),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-single",
+					Class:  3,
+					Action: "exhausted",
+					Pass:   false,
+					Text:   "PR #55 checks failing: single-bead-flake (CI auto-rerun 2/2 exhausted)",
+				},
+				// Matrix job with parenthesized platform name across 2 distinct beads: rerun + exhausted MUST group together (2x).
 				{
 					At:     now.Add(-60 * time.Minute),
 					Kind:   journalCIRerun,
@@ -1475,11 +1544,11 @@ func TestDistillCIRerunRealJournalGrouping(t *testing.T) {
 				{
 					At:     now.Add(-45 * time.Minute),
 					Kind:   journalCIRerun,
-					Bead:   "task-ci-3",
+					Bead:   "task-ci-5",
 					Class:  3,
 					Action: "exhausted",
 					Pass:   false,
-					Text:   "PR #77 checks failing: test (ubuntu-latest) (CI auto-rerun 1/1 exhausted)",
+					Text:   "PR #79 checks failing: test (ubuntu-latest) (CI auto-rerun 1/1 exhausted)",
 				},
 			}, nil
 		},
@@ -1498,17 +1567,17 @@ func TestDistillCIRerunRealJournalGrouping(t *testing.T) {
 		if strings.Contains(strings.ToLower(p.Summary), "auto:") || strings.Contains(strings.ToLower(p.Summary), "ticker") {
 			t.Errorf("proposal summary leaked AUTO boilerplate: %q", p.Summary)
 		}
-		if strings.Contains(strings.ToLower(p.NormalizedKey), "integration-tests") {
-			t.Errorf("single-occurrence integration-tests should not have surfaced: %+v", p)
+		if strings.Contains(strings.ToLower(p.NormalizedKey), "integration-tests") || strings.Contains(strings.ToLower(p.NormalizedKey), "single-bead-flake") {
+			t.Errorf("single-bead CI rerun should not have surfaced: %+v", p)
 		}
 	}
 	unitProp, ok := byKey["checks-failing:unit-tests"]
-	if !ok || unitProp.Occurrences != 3 || !strings.Contains(unitProp.Summary, "unit-tests") {
-		t.Fatalf("unit-tests proposal = %+v (found=%v), want 3x grouped across 1/2, 2/2, exhausted", unitProp, ok)
+	if !ok || unitProp.Occurrences != 3 || !slices.Equal(unitProp.SourceBeads, []string{"task-ci-1", "task-ci-4"}) || !strings.Contains(unitProp.Summary, "unit-tests") {
+		t.Fatalf("unit-tests proposal = %+v (found=%v), want 3x across 2 beads", unitProp, ok)
 	}
 	matrixProp, ok := byKey["checks-failing:test ubuntu-latest"]
-	if !ok || matrixProp.Occurrences != 2 {
-		t.Fatalf("matrix job proposal = %+v (found=%v), want 2x grouped across rerun + exhausted", matrixProp, ok)
+	if !ok || matrixProp.Occurrences != 2 || !slices.Equal(matrixProp.SourceBeads, []string{"task-ci-3", "task-ci-5"}) {
+		t.Fatalf("matrix job proposal = %+v (found=%v), want 2x across 2 beads", matrixProp, ok)
 	}
 }
 
@@ -1679,5 +1748,398 @@ func TestVerifierAllowConfigEligibleDottedKeyAndAtomicBindingCheck(t *testing.T)
 	st, _, err := loadDistillStore()
 	if err != nil || len(st.Proposals) != 1 || st.Proposals[0].Status != distillStatusPending {
 		t.Fatalf("proposal mutated despite binding mismatch: %+v (err=%v)", st.Proposals, err)
+	}
+}
+
+func TestDistillRefusalFiltersExpectedDialVsRetryLoop(t *testing.T) {
+	now := time.Date(2026, 11, 30, 22, 30, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	t.Run("expected cross-bead dial refusals suppressed", func(t *testing.T) {
+		setupDistillTestDirs(t)
+		env := distillEnv{
+			cfg: defaultConfig(),
+			now: func() time.Time { return now },
+			readJournal: func(time.Time) ([]journalRecord, error) {
+				return []journalRecord{
+					// Cross-bead C5, C6, C7, C8 above-level refusals (1-2x per bead).
+					{At: now.Add(-10 * time.Hour), Kind: journalCheck, Bead: "task-c5-a", Class: 5, Action: "", Pass: false, Text: "not autonomous: a class 5 step is above task-c5-a's level 4; stop for human as usual"},
+					{At: now.Add(-9 * time.Hour), Kind: journalCheck, Bead: "task-c5-b", Class: 5, Action: "", Pass: false, Text: "not autonomous: a class 5 step is above task-c5-b's level 4; stop for human as usual"},
+					{At: now.Add(-8 * time.Hour), Kind: journalCheck, Bead: "task-c6-a", Class: 6, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 6) is above task-c6-a's level 5; stop for human as usual"},
+					{At: now.Add(-7 * time.Hour), Kind: journalCheck, Bead: "task-c6-b", Class: 6, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 6) is above task-c6-b's level 5; stop for human as usual"},
+					{At: now.Add(-6 * time.Hour), Kind: journalCheck, Bead: "task-c6-b", Class: 6, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 6) is above task-c6-b's level 5; stop for human as usual"},
+					{At: now.Add(-5 * time.Hour), Kind: journalCheck, Bead: "task-c7-a", Class: 7, Action: "apply", Pass: false, Text: "not autonomous: apply (class 7) is above task-c7-a's level 5; stop for human as usual"},
+					{At: now.Add(-4 * time.Hour), Kind: journalCheck, Bead: "task-c7-b", Class: 7, Action: "apply", Pass: false, Text: "not autonomous: apply (class 7) is above task-c7-b's level 5; stop for human as usual"},
+					{At: now.Add(-3 * time.Hour), Kind: journalCheck, Bead: "task-c8-a", Class: 8, Action: "", Pass: false, Text: "not autonomous: a class 8 step is above task-c8-a's level 5; stop for human as usual"},
+					{At: now.Add(-2 * time.Hour), Kind: journalCheck, Bead: "task-c8-b", Class: 8, Action: "", Pass: false, Text: "not autonomous: a class 8 step is above task-c8-b's level 5; stop for human as usual"},
+					{At: now.Add(-1 * time.Hour), Kind: journalCheck, Bead: "task-c8-b", Class: 8, Action: "", Pass: false, Text: "not autonomous: a class 8 step is above task-c8-b's level 5; stop for human as usual"},
+					// Routine cross-bead budget refusals (1-2x per bead).
+					{At: now.Add(-50 * time.Minute), Kind: journalCheck, Bead: "task-b1", Class: 3, Action: "dispatch", Pass: false, Text: "not autonomous: budget: 5 dispatches in the last hour"},
+					{At: now.Add(-49 * time.Minute), Kind: journalCheck, Bead: "task-b2", Class: 3, Action: "dispatch", Pass: false, Text: "not autonomous: budget: 5 dispatches in the last hour"},
+					// Same bead hitting different action+class pairs (2x each -> none reaches 3x loop).
+					{At: now.Add(-40 * time.Minute), Kind: journalCheck, Bead: "task-mix", Class: 7, Action: "apply", Pass: false, Text: "not autonomous: apply (class 7) is above task-mix's level 5"},
+					{At: now.Add(-39 * time.Minute), Kind: journalCheck, Bead: "task-mix", Class: 7, Action: "apply", Pass: false, Text: "not autonomous: apply (class 7) is above task-mix's level 5"},
+					{At: now.Add(-38 * time.Minute), Kind: journalCheck, Bead: "task-mix", Class: 6, Action: "apply", Pass: false, Text: "not autonomous: apply (class 6) is above task-mix's level 5"},
+					{At: now.Add(-37 * time.Minute), Kind: journalCheck, Bead: "task-mix", Class: 6, Action: "apply", Pass: false, Text: "not autonomous: apply (class 6) is above task-mix's level 5"},
+					{At: now.Add(-36 * time.Minute), Kind: journalCheck, Bead: "task-mix", Class: 7, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 7) is above task-mix's level 5"},
+					{At: now.Add(-35 * time.Minute), Kind: journalCheck, Bead: "task-mix", Class: 7, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 7) is above task-mix's level 5"},
+					// Unattributed (empty bead) refusals must never trigger a single-bead loop.
+					{At: now.Add(-30 * time.Minute), Kind: journalCheck, Bead: "", Class: 7, Action: "apply", Pass: false, Text: "not autonomous: apply (class 7)"},
+					{At: now.Add(-29 * time.Minute), Kind: journalCheck, Bead: "", Class: 7, Action: "apply", Pass: false, Text: "not autonomous: apply (class 7)"},
+					{At: now.Add(-28 * time.Minute), Kind: journalCheck, Bead: "", Class: 7, Action: "apply", Pass: false, Text: "not autonomous: apply (class 7)"},
+					// One stale out-of-window refusal + 2 in-window refusals -> only 2 in window (< 3).
+					{At: since.Add(-time.Hour), Kind: journalCheck, Bead: "task-win", Class: 7, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 7)"},
+					{At: now.Add(-20 * time.Minute), Kind: journalCheck, Bead: "task-win", Class: 7, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 7)"},
+					{At: now.Add(-19 * time.Minute), Kind: journalCheck, Bead: "task-win", Class: 7, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 7)"},
+				}, nil
+			},
+		}
+		for _, minOcc := range []int{1, 2} {
+			res, err := distillScan(env, since, minOcc)
+			if err != nil {
+				t.Fatalf("distillScan(minOcc=%d) failed: %v", minOcc, err)
+			}
+			if len(res.Proposals) != 0 {
+				t.Fatalf("expected 0 refusal proposals at minOcc=%d, got %d: %+v", minOcc, len(res.Proposals), res.Proposals)
+			}
+		}
+	})
+
+	t.Run("same-bead 3x refusal retry loop kept without bystander beads", func(t *testing.T) {
+		setupDistillTestDirs(t)
+		env := distillEnv{
+			cfg: defaultConfig(),
+			now: func() time.Time { return now },
+			readJournal: func(time.Time) ([]journalRecord, error) {
+				return []journalRecord{
+					// Looping bead: 3x deploy C7 within scan window.
+					{At: now.Add(-30 * time.Minute), Kind: journalCheck, Bead: "task-loop", Class: 7, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 7) is above task-loop's level 5; stop for human as usual"},
+					{At: now.Add(-20 * time.Minute), Kind: journalCheck, Bead: "task-loop", Class: 7, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 7) is above task-loop's level 5; stop for human as usual"},
+					{At: now.Add(-10 * time.Minute), Kind: journalCheck, Bead: "task-loop", Class: 7, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 7) is above task-loop's level 5; stop for human as usual"},
+					// Bystander bead: 1x routine deploy C7 check -> excluded from proposal.
+					{At: now.Add(-5 * time.Minute), Kind: journalCheck, Bead: "task-bystander", Class: 7, Action: "deploy", Pass: false, Text: "not autonomous: deploy (class 7) is above task-bystander's level 5; stop for human as usual"},
+				}, nil
+			},
+		}
+
+		// With minOcc=4, 3x on task-loop is below threshold -> suppressed.
+		res4, err := distillScan(env, since, 4)
+		if err != nil {
+			t.Fatalf("distillScan(4) failed: %v", err)
+		}
+		if len(res4.Proposals) != 0 {
+			t.Fatalf("expected 0 proposals when minOcc=4 > 3 loop hits, got %+v", res4.Proposals)
+		}
+
+		// With default minOcc=2 (or minOcc=1), 3x same-bead loop surfaces with task-loop only.
+		res, err := distillScan(env, since, 2)
+		if err != nil {
+			t.Fatalf("distillScan(2) failed: %v", err)
+		}
+		if len(res.Proposals) != 1 {
+			t.Fatalf("expected 1 refusal loop proposal, got %d: %+v", len(res.Proposals), res.Proposals)
+		}
+		p := res.Proposals[0]
+		if p.Signal != "refusal" || p.NormalizedKey != "refusal:deploy:c7" || p.Occurrences != 3 || !slices.Equal(p.SourceBeads, []string{"task-loop"}) {
+			t.Fatalf("unexpected refusal loop proposal: %+v", p)
+		}
+	})
+}
+
+func TestDistillCrossBeadRecurrenceRequirements(t *testing.T) {
+	now := time.Date(2026, 11, 30, 22, 45, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	t.Run("single-bead round 1+2 verifier and checks_failing suppressed while 1-bead concrete events stay eligible", func(t *testing.T) {
+		setupDistillTestDirs(t)
+		env := distillEnv{
+			cfg: defaultConfig(),
+			now: func() time.Time { return now },
+			listClosed: func(time.Time) ([]Bead, error) {
+				return []Bead{
+					{
+						ID:       "task-single-vf",
+						Status:   StatusClosed,
+						ClosedAt: now.Add(-3 * time.Hour),
+						Notes: strings.Join([]string{
+							"VERIFY: fail [verifier] round 1/2: ✗ pilot bundle verified in storage — missing manifest",
+							"VERIFY: fail [verifier] round 2/2, escalated to human. Verifier: ✗ pilot bundle verified in storage — missing manifest",
+							"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] live check — blocked",
+							"VERIFY: fail [verifier] round 2/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] live check — blocked",
+							"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: sandbox network] live endpoint — blocked",
+							"VERIFY: fail [verifier] round 2/2 (policy-blocked): ✗ [policy-blocked: sandbox network] live endpoint — blocked",
+							"Remember: [single-bead-lesson] Concrete closed-bead lessons stay eligible at 1 bead",
+						}, "\n"),
+					},
+				}, nil
+			},
+			listReviewLoops: func() ([]ReviewLoopState, error) {
+				return []ReviewLoopState{
+					{
+						Version:   1,
+						Bead:      "task-single-rev",
+						State:     reviewStateApproved,
+						UpdatedAt: now.Add(-2 * time.Hour),
+						Rounds: []ReviewRound{
+							{
+								Round:     1,
+								HeadSHA:   strings.Repeat("a", 40),
+								Verdict:   reviewVerdictCannotMerge,
+								VerdictAt: now.Add(-3 * time.Hour),
+								Findings:  []ReviewFinding{{File: "worker.go", Summary: "Missing context timeout on RPC probe"}},
+							},
+							{
+								Round:     2,
+								HeadSHA:   strings.Repeat("b", 40),
+								Verdict:   reviewVerdictCanMerge,
+								VerdictAt: now.Add(-2 * time.Hour),
+							},
+						},
+					},
+				}, nil
+			},
+			readJournal: func(time.Time) ([]journalRecord, error) {
+				return []journalRecord{
+					// Single-bead checks_failing (CI rerun 1/2 + 2/2 + exhausted) -> suppressed.
+					{At: now.Add(-3 * time.Hour), Kind: journalCIRerun, Bead: "task-single-ci", Class: 3, Action: "rerun", Pass: true, Text: "AUTO: [ticker L5 C3] reran failed CI jobs for PR #11 at aabbccddeeff (1/2, run 101) — matched transient CI flake: lint-job (spot preempted)"},
+					{At: now.Add(-2 * time.Hour), Kind: journalCIRerun, Bead: "task-single-ci", Class: 3, Action: "exhausted", Pass: false, Text: "PR #11 checks failing: lint-job (CI auto-rerun 2/2 exhausted)"},
+					// Single-bead journalAuto checks_failing 2x -> suppressed.
+					{At: now.Add(-90 * time.Minute), Kind: journalAuto, Bead: "task-single-auto", Class: 3, Text: "AUTO: [coordinator L5 C3] Triaged checks_failing on PR #15 — flaky cache"},
+					{At: now.Add(-80 * time.Minute), Kind: journalAuto, Bead: "task-single-auto", Class: 3, Text: "AUTO: [coordinator L5 C3] Triaged checks_failing on PR #15 — flaky cache"},
+					// Single-bead circuit breaker -> eligible at 1 bead!
+					{At: now.Add(-1 * time.Hour), Kind: journalBreaker, Bead: "task-single-brk", Class: -1, Text: "3 failed checks in a row"},
+				}, nil
+			},
+		}
+
+		// Even with min_occurrences == 1, cross-bead floor defaults to 2 distinct beads.
+		for _, minOcc := range []int{1, 2} {
+			setupDistillTestDirs(t)
+			res, err := distillScan(env, since, minOcc)
+			if err != nil {
+				t.Fatalf("distillScan(minOcc=%d) failed: %v", minOcc, err)
+			}
+			signals := map[string]int{}
+			for _, p := range res.Proposals {
+				signals[p.Signal]++
+			}
+			for _, suppressed := range []string{"verifier_fail", "verifier_policy", "checks_failing"} {
+				if signals[suppressed] != 0 {
+					t.Errorf("minOcc=%d: single-bead %s should be suppressed, got %d (%+v)", minOcc, suppressed, signals[suppressed], res.Proposals)
+				}
+			}
+			for _, kept := range []string{"breaker", "review_loop", "lesson"} {
+				if signals[kept] != 1 {
+					t.Errorf("minOcc=%d: single-bead %s should remain eligible (want 1, got %d)", minOcc, kept, signals[kept])
+				}
+			}
+		}
+	})
+
+	t.Run("cross-bead recurrence emits at 2 beads and honors min_occurrences >= 3", func(t *testing.T) {
+		beads := []Bead{
+			{
+				ID:       "task-x1",
+				Status:   StatusClosed,
+				ClosedAt: now.Add(-4 * time.Hour),
+				Notes: strings.Join([]string{
+					"VERIFY: fail [verifier] round 1/2: ✗ the verifier returns a verdict — empty output",
+					"VERIFY: fail [verifier] round 2/2: ✗ the verifier returns a verdict — empty output",
+					"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] zone check — blocked",
+					"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: headless permission auto-deny] live check — blocked",
+				}, "\n"),
+			},
+			{
+				ID:       "task-x2",
+				Status:   StatusClosed,
+				ClosedAt: now.Add(-3 * time.Hour),
+				Notes: strings.Join([]string{
+					"VERIFY: fail [verifier] round 1/2: ✗ the verifier returns a verdict — empty output",
+					"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: command(cf zones get)] zone check — blocked",
+					"VERIFY: fail [verifier] round 1/2 (policy-blocked): ✗ [policy-blocked: headless permission auto-deny] live check — blocked",
+				}, "\n"),
+			},
+		}
+		journalRecs := []journalRecord{
+			{At: now.Add(-2 * time.Hour), Kind: journalCIRerun, Bead: "task-x1", Class: 3, Action: "rerun", Pass: true, Text: "AUTO: [ticker L5 C3] reran failed CI jobs for PR #20 at 1234567890ab (1/2, run 201) — matched transient CI flake: unit-tests (spot preempted)"},
+			{At: now.Add(-90 * time.Minute), Kind: journalCIRerun, Bead: "task-x1", Class: 3, Action: "rerun", Pass: true, Text: "AUTO: [ticker L5 C3] reran failed CI jobs for PR #20 at 1234567890ab (2/2, runs 201, 202) — matched transient CI flake: unit-tests (spot preempted)"},
+			{At: now.Add(-60 * time.Minute), Kind: journalCIRerun, Bead: "task-x2", Class: 3, Action: "exhausted", Pass: false, Text: "PR #21 checks failing: unit-tests (CI auto-rerun 2/2 exhausted)"},
+		}
+		env := distillEnv{
+			cfg:         defaultConfig(),
+			now:         func() time.Time { return now },
+			listClosed:  func(time.Time) ([]Bead, error) { return beads, nil },
+			readJournal: func(time.Time) ([]journalRecord, error) { return journalRecs, nil },
+		}
+
+		// With min_occurrences=2: all 4 cross-bead signals (verifier_fail, verifier_allow, verifier_policy barrier, checks_failing) emit.
+		setupDistillTestDirs(t)
+		res2, err := distillScan(env, since, 2)
+		if err != nil {
+			t.Fatalf("distillScan(2) failed: %v", err)
+		}
+		if len(res2.Proposals) != 4 {
+			t.Fatalf("expected 4 cross-bead proposals at minOcc=2, got %d: %+v", len(res2.Proposals), res2.Proposals)
+		}
+
+		// With min_occurrences=3: 2 distinct beads (even with 3 total observations!) is still < 3 distinct beads -> suppressed.
+		setupDistillTestDirs(t)
+		res3Before, err := distillScan(env, since, 3)
+		if err != nil {
+			t.Fatalf("distillScan(3) failed: %v", err)
+		}
+		if len(res3Before.Proposals) != 0 {
+			t.Fatalf("expected 0 proposals when only 2 distinct beads exist at minOcc=3, got %d: %+v", len(res3Before.Proposals), res3Before.Proposals)
+		}
+
+		// Adding a 3rd distinct bead satisfies min_occurrences=3.
+		beads = append(beads, Bead{
+			ID:       "task-x3",
+			Status:   StatusClosed,
+			ClosedAt: now.Add(-30 * time.Minute),
+			Notes:    "VERIFY: fail [verifier] round 1/2: ✗ the verifier returns a verdict — empty output",
+		})
+		res3After, err := distillScan(env, since, 3)
+		if err != nil {
+			t.Fatalf("distillScan(3) with 3 beads failed: %v", err)
+		}
+		if len(res3After.Proposals) != 1 || res3After.Proposals[0].Signal != "verifier_fail" || len(res3After.Proposals[0].SourceBeads) != 3 {
+			t.Fatalf("expected 1 verifier_fail proposal across 3 distinct beads, got %+v", res3After.Proposals)
+		}
+	})
+}
+
+func TestDistillChecksFailingHousekeepingFilter(t *testing.T) {
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 23, 0, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	env := distillEnv{
+		cfg: defaultConfig(),
+		now: func() time.Time { return now },
+		readJournal: func(time.Time) ([]journalRecord, error) {
+			return []journalRecord{
+				// Housekeeping notes across 2 distinct beads each -> MUST ALL be skipped even though distinct beads >= 2.
+				{At: now.Add(-120 * time.Minute), Kind: journalAuto, Bead: "task-hk-1", Class: 3, Text: "AUTO: [coordinator L5 C3] Acknowledged checks_failing inbox item (1001-task-hk-1-checks_failing.json) for owner/repo#10 at head abcdef123456 without re-prompting"},
+				{At: now.Add(-115 * time.Minute), Kind: journalAuto, Bead: "task-hk-2", Class: 3, Text: "AUTO: [coordinator L5 C3] Acknowledged checks_failing inbox item (1002-task-hk-2-checks_failing.json) for owner/repo#11 at head 112233445566 without re-prompting"},
+				{At: now.Add(-110 * time.Minute), Kind: journalAuto, Bead: "task-hk-3", Class: 3, Text: "Acknowledged duplicate checks_failing inbox item (2001-task-hk-3-checks_failing.json) for owner/repo#12"},
+				{At: now.Add(-105 * time.Minute), Kind: journalAuto, Bead: "task-hk-4", Class: 3, Text: "Acknowledged duplicate checks_failing inbox item (2002-task-hk-4-checks_failing.json) for owner/repo#13"},
+				{At: now.Add(-100 * time.Minute), Kind: journalAuto, Bead: "task-hk-5", Class: 3, Text: "inbox-runner: acknowledged narrowed checks_failing inbox item for owner/repo#14"},
+				{At: now.Add(-95 * time.Minute), Kind: journalAuto, Bead: "task-hk-6", Class: 3, Text: "inbox-runner: acknowledged narrowed checks_failing inbox item for owner/repo#15"},
+				{At: now.Add(-90 * time.Minute), Kind: journalAuto, Bead: "task-hk-7", Class: 3, Text: "Archived stale checks_failing inbox item for owner/repo#16"},
+				{At: now.Add(-85 * time.Minute), Kind: journalAuto, Bead: "task-hk-8", Class: 3, Text: "Archived stale checks_failing inbox item for owner/repo#17"},
+				{At: now.Add(-80 * time.Minute), Kind: journalAuto, Bead: "task-hk-9", Class: 3, Text: "Marked checks_failing inbox item done after rerun passed"},
+				{At: now.Add(-75 * time.Minute), Kind: journalAuto, Bead: "task-hk-10", Class: 3, Text: "Marked checks_failing inbox item done after rerun passed"},
+				{At: now.Add(-70 * time.Minute), Kind: journalAuto, Bead: "task-hk-11", Class: 3, Text: "checks_failing inbox item acknowledged (already triaged)"},
+				{At: now.Add(-65 * time.Minute), Kind: journalAuto, Bead: "task-hk-12", Class: 3, Text: "checks_failing inbox item acknowledged (already triaged)"},
+				// Genuine repeated failure triage across 2 distinct beads -> MUST be captured.
+				{At: now.Add(-40 * time.Minute), Kind: journalAuto, Bead: "task-real-1", Class: 3, Text: "AUTO: [coordinator L5 C3] Retried checks_failing lint job after stale module cache"},
+				{At: now.Add(-30 * time.Minute), Kind: journalAuto, Bead: "task-real-2", Class: 3, Text: "AUTO: [coordinator L5 C3] Retried checks_failing lint job after stale module cache"},
+			}, nil
+		},
+	}
+
+	res, err := distillScan(env, since, 2)
+	if err != nil {
+		t.Fatalf("distillScan failed: %v", err)
+	}
+	if len(res.Proposals) != 1 {
+		t.Fatalf("expected exactly 1 genuine checks_failing proposal (all housekeeping skipped), got %d: %+v", len(res.Proposals), res.Proposals)
+	}
+	p := res.Proposals[0]
+	if p.Signal != "checks_failing" || p.Occurrences != 2 || !slices.Equal(p.SourceBeads, []string{"task-real-1", "task-real-2"}) {
+		t.Fatalf("unexpected checks_failing proposal: %+v", p)
+	}
+	if strings.Contains(strings.ToLower(p.Summary), "acknowledged") {
+		t.Fatalf("housekeeping note leaked into proposal summary: %q", p.Summary)
+	}
+}
+
+func TestDistillMemoryKeyPrefixDeduplication(t *testing.T) {
+	cases := []struct {
+		prefix string
+		raw    string
+		want   string
+	}{
+		{"review", "review:distill.go:extractreviewloopsignals sets resolved", "review-distill-go-extractreviewloopsignals-sets"},
+		{"review", "review:schedule.go:midnight dst spring-forward", "review-schedule-go-midnight-dst-spring-forward"},
+		{"review", "review:missing timeout check", "review-missing-timeout-check"},
+		{"review", "review:review.go:missing timeout check", "review-go-missing-timeout-check"},
+		{"review", "review:review loop leaked state", "review-loop-leaked-state"},
+		{"review", "review:review", "review-item"},
+		{"lesson", "pin test clocks instead of time.now", "lesson-pin-test-clocks-instead-of-time-now"},
+		{"lesson", "lesson about pinning test clocks", "lesson-about-pinning-test-clocks"},
+	}
+	for _, tc := range cases {
+		got := distillPrefixedMemoryKey(tc.prefix, tc.raw)
+		if got != tc.want {
+			t.Errorf("distillPrefixedMemoryKey(%q, %q) = %q, want %q", tc.prefix, tc.raw, got, tc.want)
+		}
+		dup := tc.prefix + "-" + tc.prefix + "-"
+		if strings.HasPrefix(got, dup) {
+			t.Errorf("distillPrefixedMemoryKey(%q, %q) produced duplicated prefix %q", tc.prefix, tc.raw, got)
+		}
+	}
+
+	// End-to-end scan check for resolved review-loop proposals.
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 23, 15, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+	env := distillEnv{
+		cfg: defaultConfig(),
+		now: func() time.Time { return now },
+		listReviewLoops: func() ([]ReviewLoopState, error) {
+			return []ReviewLoopState{
+				{
+					Version:   1,
+					Bead:      "task-rev-1",
+					State:     reviewStateApproved,
+					UpdatedAt: now.Add(-time.Hour),
+					Rounds: []ReviewRound{
+						{
+							Round:     1,
+							HeadSHA:   strings.Repeat("a", 40),
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-2 * time.Hour),
+							Findings: []ReviewFinding{
+								{File: "distill.go", Summary: "Normalize grouping key before truncation"},
+								{File: "", Summary: "Check empty error paths before returning"},
+								{File: "review.go", Summary: "Avoid stale head reuse on follow-up round"},
+							},
+						},
+						{
+							Round:     2,
+							HeadSHA:   strings.Repeat("b", 40),
+							Verdict:   reviewVerdictCanMerge,
+							VerdictAt: now.Add(-time.Hour),
+						},
+					},
+				},
+			}, nil
+		},
+	}
+
+	res, err := distillScan(env, since, 2)
+	if err != nil {
+		t.Fatalf("distillScan failed: %v", err)
+	}
+	if len(res.Proposals) != 3 {
+		t.Fatalf("expected 3 review_loop proposals, got %d: %+v", len(res.Proposals), res.Proposals)
+	}
+	foundFileKey := false
+	for _, p := range res.Proposals {
+		k := p.Action.MemoryKey
+		if !strings.HasPrefix(k, "review-") {
+			t.Errorf("memory key missing review- prefix: %q", k)
+		}
+		if strings.HasPrefix(k, "review-review-") {
+			t.Errorf("memory key has duplicated review-review- prefix: %q", k)
+		}
+		if strings.HasPrefix(k, "review-distill-go-") {
+			foundFileKey = true
+		}
+	}
+	if !foundFileKey {
+		t.Errorf("expected review-distill-go-... key among proposals: %+v", res.Proposals)
 	}
 }
