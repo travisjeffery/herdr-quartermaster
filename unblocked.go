@@ -1287,7 +1287,7 @@ func handleUnblockedChainedRollout(
 	now time.Time,
 ) (action, detail, line string) {
 	id := b.ID
-	targetCls := max(actionClasses["dispatch"], cfg.Autonomy.targetClass(target))
+	targetCls := max(dispatchClass(b), cfg.Autonomy.targetClass(target))
 	skipReason := ""
 
 	switch {

@@ -229,7 +229,7 @@ func TestHerdrOnMachine(t *testing.T) {
 
 func TestDispatchToRemoteHost(t *testing.T) {
 	dir := fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["host:old"]}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next","host:old"]}]`)
 	cfg := hostsConfig()
 	cfg.BeadsDir = "/home/u/.beads"
 	cfg.Hosts["old"] = HostConfig{Machine: "old", SSH: "old", Repos: serverHost().Repos}
@@ -270,7 +270,7 @@ func TestDispatchToRemoteHost(t *testing.T) {
 
 func TestDispatchLocalAddsNoHostLabel(t *testing.T) {
 	dir := fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
 	if _, err := dispatch(hostsConfig(), newHerdr(), "b-1", DispatchOpts{}); err != nil {
 		t.Fatal(err)
 	}

@@ -212,6 +212,16 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 	if _, err := dispatch(lowCfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, SpendUSD: "20", HarnessDir: harnessDir, By: "coordinator"}); !errors.Is(err, errNotAutonomous) {
 		t.Fatalf("spend $20 (class 4) at level 3 should fail closed: err = %v", err)
 	}
+	// Unselected autoresearch bead (no next/schedule:*) requires Class 5 even when spend <= $500 (Class 4).
+	l4Cfg := cfg
+	l4Cfg.Autonomy.Level = 4
+	if _, err := dispatch(l4Cfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, SpendUSD: "20", HarnessDir: harnessDir, By: "coordinator"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
+		t.Fatalf("unselected autoresearch at level 4 should fail closed as class 5: err = %v", err)
+	}
+	// Selecting the autoresearch bead with next lowers dispatch base to Class 3, so spend $20 (Class 4) passes at L4.
+	if prefix, spend, err := l4Cfg.enforceAutoresearchDispatch(Bead{ID: "ar-next", Status: StatusOpen, Labels: []string{LabelNext, "role:autoresearch"}}, "20", "coordinator"); err != nil || spend != "20" || prefix != "AUTO: [coordinator L4 C4]" {
+		t.Fatalf("next autoresearch enforce at level 4: prefix=%q spend=%q err=%v", prefix, spend, err)
+	}
 
 	// 5. lock:bench-cpu serialization blocks concurrent autoresearch dispatch.
 	t.Setenv("FAKE_BEADS_LIST", `[{"id":"ar-other","title":"Active bench","status":"in_progress","labels":["role:autoresearch","lock:bench-cpu"]}]`)

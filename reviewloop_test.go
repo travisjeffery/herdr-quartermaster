@@ -1035,4 +1035,20 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 			t.Fatal("rev-1 at autonomy:2 should remain open")
 		}
 	})
+
+	t.Run("liveReviewLoopEnv enforces class 3 for active review:required bead at L4 without next", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		cfg.Autonomy.Level = 4
+		impl := Bead{ID: "task-l4-rev", Title: "Active impl without next", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		liveEnv := liveReviewLoopEnv(cfg, Herdr{})
+		prefix, err := liveEnv.enforce(impl, "dispatch", "ticker")
+		if err != nil || prefix != "AUTO: [ticker L4 C3]" {
+			t.Fatalf("liveReviewLoopEnv enforce(dispatch) at L4 = %q, %v; want AUTO: [ticker L4 C3]", prefix, err)
+		}
+		lowImpl := Bead{ID: "task-l2-rev", Title: "Supervised impl", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, "autonomy:2"}}
+		if _, err := liveEnv.enforce(lowImpl, "dispatch", "ticker"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 3") {
+			t.Fatalf("liveReviewLoopEnv enforce(dispatch) at L2 = %v, want class 3 errNotAutonomous", err)
+		}
+	})
 }

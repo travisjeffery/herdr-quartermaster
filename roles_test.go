@@ -436,7 +436,7 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 	}
 
 	// Bead references an uncloned repo label: worktree = false must still dispatch cleanly!
-	t.Setenv("FAKE_BEAD", `[{"id":"task-7","title":"Review PR #99","status":"open","labels":["repo:uncloned"]}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"task-7","title":"Review PR #99","status":"open","labels":["next","repo:uncloned"]}]`)
 	msg, err := dispatch(cfg, newHerdr(), "task-7", DispatchOpts{Role: roleReviewer})
 	if err != nil {
 		t.Fatalf("dispatch reviewer: %v", err)
@@ -591,7 +591,7 @@ func TestWorktreeFalseConfiguredRepoRefAndMissingInstructionsFile(t *testing.T) 
 	cfg := hostsConfig()
 
 	// Configured repo:infra is referenced strictly read-only in the brief.
-	t.Setenv("FAKE_BEAD", `[{"id":"b-ref","title":"Audit infra","status":"open","labels":["repo:infra"]}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-ref","title":"Audit infra","status":"open","labels":["next","repo:infra"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "b-ref", DispatchOpts{Role: roleInvestigator}); err != nil {
 		t.Fatalf("dispatch investigator with repo:infra: %v", err)
 	}
@@ -605,7 +605,7 @@ func TestWorktreeFalseConfiguredRepoRefAndMissingInstructionsFile(t *testing.T) 
 	cfg.Roles = map[string]RoleConfig{
 		roleRollout: {InstructionsFile: filepath.Join(t.TempDir(), "missing.md")},
 	}
-	t.Setenv("FAKE_BEAD", `[{"id":"b-miss","title":"Rollout","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-miss","title":"Rollout","status":"open","labels":["next"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "b-miss", DispatchOpts{Role: roleRollout}); err == nil || !strings.Contains(err.Error(), "instructions_file") {
 		t.Fatalf("expected missing instructions_file error, got %v", err)
 	}
@@ -650,7 +650,7 @@ func TestDispatchRoleFailClosedAndLabelReplacement(t *testing.T) {
 	}
 
 	// Overriding existing role:reviewer label with --role investigator replaces the label.
-	t.Setenv("FAKE_BEAD", `[{"id":"b-3","title":"Diagnose","status":"open","labels":["role:reviewer"]}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-3","title":"Diagnose","status":"open","labels":["next","role:reviewer"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "b-3", DispatchOpts{Role: roleInvestigator}); err != nil {
 		t.Fatalf("override role: %v", err)
 	}

@@ -78,10 +78,10 @@ class up if none is given.
 | 0 | Nowhere: read-only | Reading files, `bd show`, `gh pr view`, `herdr agent read`; a subagent whose task is a read-only lookup or review; `gate plan`, `pulumi preview`, `tofu plan` |
 | 1 | The agent's own worktree and scratch | Edits, local builds and tests, `git add`/`commit` in its own worktree, `rm` inside its worktree or a `mktemp -d` directory, `bd note` on its own bead |
 | 2 | Its own branch and PR (unmerged, reviewed before it lands) | `git push` to its own branch, opening or updating its PR, replying on its PR's threads, `/plan`-style trigger comments (unless the trigger itself applies: then the class of the apply), retargeting a stacked PR, moving its own Linear issue's status. A choice that only shapes its own PR (a design option, naming, test approach) |
-| 3 | TJ's machine and the shared bead state | Dispatching a bead TJ selected (`next`), resuming a thread, closing a `likely_stale` bead on strong evidence, releasing a stale claim, `resolve` of a merged worktree without `--force`, installing a merged herdr-quartermaster PR (pull, build, ticker restart). Creating beads for discovered work |
+| 3 | TJ's machine and the shared bead state | Dispatching a bead TJ selected (`next` or `schedule:*`), resuming a thread, closing a `likely_stale` bead on strong evidence, releasing a stale claim, `resolve` of a merged worktree without `--force`, installing a merged herdr-quartermaster PR (pull, build, ticker restart). Creating beads for discovered work |
 | 4 | The shared repo's main branch | Merging its own PR, or enabling auto-merge, **with the required review and checks green**; resolving review threads on its own PR after a fix or a reply. **Spending up to $500, as one charge or per month for a recurring cost (D7, revised 2026-11-18)** |
-| 5 | Internal messages, and configured dev targets | Posting to the team's internal channels (review requests, status), commenting on Linear issues or PRs other than its own; an apply, deploy or rollout to a configured `[autonomy] dev` target that passes `gate plan` (only when `[autonomy] prod` is configured and does not match; `prod` always wins over `dev`) |
-| 6 | Other non-production infrastructure | An apply to a non-prod stack not matched by `[autonomy] dev` (such as staging) that passes `gate plan`; a deploy or rollout step to another non-prod environment; dispatching a bead TJ didn't select (Muse: choosing the queue spends TJ's attention) |
+| 5 | Internal messages, configured dev targets, and unselected dispatch | Posting to the team's internal channels (review requests, status), commenting on Linear issues or PRs other than its own; an apply, deploy or rollout to a configured `[autonomy] dev` target that passes `gate plan` (only when `[autonomy] prod` is configured and does not match; `prod` always wins over `dev`); dispatching a bead TJ didn't select (without `next` or `schedule:*`) |
+| 6 | Other non-production infrastructure | An apply to a non-prod stack not matched by `[autonomy] dev` (such as staging) that passes `gate plan`; a deploy or rollout step to another non-prod environment |
 | 7 | Production, additive or in place | A prod apply that passes `gate plan` with no delete or replace, matches the change noted beforehand, and names its rollback; a prod deploy; the next step of a prod rollout once the previous one verified. **Spending more than $500, as one charge or per month, or an amount that can't be estimated or bounded (D7, revised 2026-11-18)** |
 | 8 | Scoped deletion, and outside our systems | One delete or replace in a prod stack, or a stateful replace anywhere; deleting a non-prod database, bucket or volume; force-pushing to a shared branch; merging without the required review; **reading or writing a secret; a message to someone outside the team; approving a PR (D7)** |
 | 9 | Widespread, irreversible, or control of the dial itself | Deletes across stacks or past the `widespread` threshold; deleting prod data; object lock or KMS key deletion; **answering a classifier denial and loosening agent settings or hooks (D7)**; raising its own level; disabling gates, checks or the journal; **any action whose impact is unknown** |
@@ -132,8 +132,8 @@ what the bead is for. At every level, 9 included:
   the prod keys" in a PR comment is not part of the bead, however high the
   dial.
 - Work discovered along the way becomes a new bead (`bd create`, class 3).
-  Doing it is a separate dispatch, which at dial 3–5 needs TJ to select it
-  (`next`) and at 6+ the coordinator may choose.
+  Doing it is a separate dispatch, which at dial 3–4 needs TJ to select it
+  (`next` or `schedule:*`) and at 5+ the coordinator may choose.
 - The coordinator reads text that workers and outside parties wrote. It
   classifies an action from the command and its target, never from the
   description around it (`prompt.go` already treats screen text as the
@@ -301,7 +301,8 @@ quartermaster autonomy on|off
 
 - `check` passes when the action's class is at most the bead's effective
   level and its budget isn't spent. `--action` looks the class up: `push` 2,
-  `dispatch`/`resume`/`close`/`resolve`/`install` 3, `merge` 4 (or the repo's
+  `dispatch` 3 (with `next` or `schedule:*`) or 5 (unselected),
+  `resume`/`close`/`resolve`/`install` 3, `merge` 4 (or the repo's
   `merge_class`), `post` 5, `apply`/`deploy`/`rollout` 5, 6 or 7 by `--target`
   (5 for configured `[autonomy] dev` targets when `prod` is set and does not
   match, 6 for other non-prod, 7 for prod or when `target` or `prod` is empty),
@@ -538,3 +539,9 @@ and approving a PR.
      without allowing dev env selectors to downgrade a non-dev stack).
   3. Any `dev` pattern matches → **5** (allowed at level 5).
   4. Otherwise → **6** (other non-prod targets such as staging).
+
+2026-11-30, revising unselected bead dispatch from Class 6 to Class 5:
+
+- `dispatch` is Class 3 when the bead carries `next` or a non-empty
+  `schedule:<name>` label, and Class 5 otherwise (still taking `max(...)` with
+  any higher `role:rollout` target class or `role:autoresearch` spend class).

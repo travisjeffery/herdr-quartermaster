@@ -80,9 +80,24 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 			wantAllow: true,
 		},
 		{
-			name:      "untargeted rollout remains class 3 at L4",
-			beadJSON:  `[{"id":"roll-plain","title":"Rollout check","status":"open","labels":["role:rollout"]}]`,
+			name:      "untargeted rollout with next remains class 3 at L4",
+			beadJSON:  `[{"id":"roll-plain-next","title":"Rollout check","status":"open","labels":["next","role:rollout"]}]`,
 			level:     4,
+			by:        "coordinator",
+			wantAllow: true,
+		},
+		{
+			name:      "untargeted rollout without next is class 5 blocked at L4",
+			beadJSON:  `[{"id":"roll-plain-4","title":"Rollout check","status":"open","labels":["role:rollout"]}]`,
+			level:     4,
+			by:        "coordinator",
+			wantAllow: false,
+			wantErr:   "class 5",
+		},
+		{
+			name:      "untargeted rollout without next is class 5 allowed at L5",
+			beadJSON:  `[{"id":"roll-plain-5","title":"Rollout check","status":"open","labels":["role:rollout"]}]`,
+			level:     5,
 			by:        "coordinator",
 			wantAllow: true,
 		},
@@ -117,6 +132,134 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDispatchAutonomyClassForSelectedVsUnselectedBeads(t *testing.T) {
+	dir := fakeRoleTools(t)
+	cfg := hostsConfig()
+	cfg.Autonomy.Max = 7
+
+	cases := []struct {
+		name      string
+		beadJSON  string
+		level     int
+		by        string
+		wantAllow bool
+		wantNote  string
+		wantErr   string
+	}{
+		{
+			name:      "unselected open bead blocked at L3 as class 5",
+			beadJSON:  `[{"id":"unsel-3","title":"Backlog task","status":"open"}]`,
+			level:     3,
+			by:        "coordinator",
+			wantAllow: false,
+			wantErr:   "class 5",
+		},
+		{
+			name:      "unselected open bead blocked at L4 as class 5",
+			beadJSON:  `[{"id":"unsel-4","title":"Backlog task","status":"open"}]`,
+			level:     4,
+			by:        "coordinator",
+			wantAllow: false,
+			wantErr:   "class 5",
+		},
+		{
+			name:      "unselected open bead allowed at L5 as class 5",
+			beadJSON:  `[{"id":"unsel-5","title":"Backlog task","status":"open"}]`,
+			level:     5,
+			by:        "coordinator",
+			wantAllow: true,
+			wantNote:  "AUTO: [coordinator L5 C5]",
+		},
+		{
+			name:      "unselected open bead allowed by operator at L2",
+			beadJSON:  `[{"id":"unsel-op","title":"Backlog task","status":"open"}]`,
+			level:     2,
+			by:        "human",
+			wantAllow: true,
+		},
+		{
+			name:      "next bead blocked at L2 as class 3",
+			beadJSON:  `[{"id":"next-2","title":"Selected task","status":"open","labels":["next"]}]`,
+			level:     2,
+			by:        "coordinator",
+			wantAllow: false,
+			wantErr:   "class 3",
+		},
+		{
+			name:      "next bead allowed at L3 as class 3",
+			beadJSON:  `[{"id":"next-3","title":"Selected task","status":"open","labels":["next"]}]`,
+			level:     3,
+			by:        "coordinator",
+			wantAllow: true,
+			wantNote:  "AUTO: [coordinator L3 C3]",
+		},
+		{
+			name:      "schedule bead allowed at L3 as class 3",
+			beadJSON:  `[{"id":"sched-3","title":"Daily distill","status":"open","labels":["schedule:daily-distill"]}]`,
+			level:     3,
+			by:        "coordinator",
+			wantAllow: true,
+			wantNote:  "AUTO: [coordinator L3 C3]",
+		},
+		{
+			name:      "empty schedule label fails closed as class 5 at L4",
+			beadJSON:  `[{"id":"sched-empty","title":"Malformed schedule","status":"open","labels":["schedule:"]}]`,
+			level:     4,
+			by:        "coordinator",
+			wantAllow: false,
+			wantErr:   "class 5",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(filepath.Join(dir, "bd.log"))
+			_ = os.Remove(filepath.Join(dir, "herdr.log"))
+			c := cfg
+			c.Autonomy.Level = tc.level
+			t.Setenv("FAKE_BEAD", tc.beadJSON)
+			var raw []Bead
+			if err := json.Unmarshal([]byte(tc.beadJSON), &raw); err != nil {
+				t.Fatal(err)
+			}
+			msg, err := dispatch(c, newHerdr(), raw[0].ID, DispatchOpts{By: tc.by})
+			if tc.wantAllow {
+				if err != nil {
+					t.Fatalf("expected dispatch allowed, got err=%v", err)
+				}
+				if tc.wantNote != "" && !hasLine(logLines(t, dir, "bd"), "note "+raw[0].ID+" "+tc.wantNote) {
+					t.Errorf("bd log missing %q:\n%s", tc.wantNote, strings.Join(logLines(t, dir, "bd"), "\n"))
+				}
+				return
+			}
+			if !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected errNotAutonomous containing %q, got err=%v msg=%q", tc.wantErr, err, msg)
+			}
+			if hasLine(logLines(t, dir, "bd"), "update "+raw[0].ID+" --claim") {
+				t.Error("denied dispatch should not claim bead")
+			}
+		})
+	}
+
+	// Verify pi-rpc backend enforces the same Class 5 gate for unselected beads at L4.
+	t.Run("pi-rpc unselected open bead blocked at L4 as class 5", func(t *testing.T) {
+		shortState, err := os.MkdirTemp("", "qm-rpc-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shortState) })
+		t.Setenv("QUARTERMASTER_STATE_DIR", shortState)
+		_ = os.Remove(filepath.Join(dir, "bd.log"))
+		c := cfg
+		c.Autonomy.Level = 4
+		t.Setenv("FAKE_BEAD", `[{"id":"rpc-unsel-4","title":"Backlog RPC","status":"open"}]`)
+		_, err = dispatch(c, newHerdr(), "rpc-unsel-4", DispatchOpts{Backend: rpcBackend, Kind: "pi", By: "coordinator"})
+		if !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
+			t.Fatalf("expected pi-rpc unselected dispatch class 5 refusal at L4, got %v", err)
+		}
+	})
 }
 
 func TestDispatchWithRolloutTargetFlagAndIdempotency(t *testing.T) {
@@ -258,6 +401,14 @@ func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 	}
 	if rows[0].Bead != "roll-10" || rows[0].Target != "dev" || rows[0].TargetClass != 5 || !rows[0].AutoAllowed || !slices.Equal(rows[0].BlockedBy, []string{"impl-10"}) {
 		t.Fatalf("unexpected status row: %+v", rows[0])
+	}
+
+	// liveRolloutChainEnv enforces Class 3 bead creation even when impl lacks next at L4.
+	cfgL4 := cfg
+	cfgL4.Autonomy.Level = 4
+	liveEnv := liveRolloutChainEnv(cfgL4)
+	if prefix, err := liveEnv.enforce(Bead{ID: "impl-10", Status: StatusInProgress}, "dispatch", "coordinator"); err != nil || prefix != "AUTO: [coordinator L4 C3]" {
+		t.Fatalf("liveRolloutChainEnv enforce at L4 = %q, %v; want AUTO: [coordinator L4 C3]", prefix, err)
 	}
 }
 

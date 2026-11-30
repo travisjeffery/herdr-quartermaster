@@ -405,6 +405,13 @@ func liveCouncilEnv(cfg Config, h Herdr, logf func(string, ...any)) councilEnv {
 	}
 }
 
+func councilDispatchClass(cfg Config, target Bead) int {
+	if cls, err := cfg.actionClass(target, "dispatch", "", ""); err == nil {
+		return cls
+	}
+	return dispatchClass(target)
+}
+
 func (e councilEnv) clock() time.Time {
 	if e.now != nil {
 		return e.now()
@@ -766,7 +773,7 @@ func startCouncil(cfg Config, env councilEnv, id string, opts CouncilStartOpts) 
 		m.HelperBead = created.ID
 		m.StartedAt = now
 		if env.dispatchHelper != nil {
-			// Autonomy Class 3 was already enforced once for this council start.
+			// Dispatch autonomy was already enforced once for this council start.
 			if _, derr := env.dispatchHelper(created.ID, m.Role, cfg.operatorName()); derr != nil {
 				m.Status = councilRunFailed
 				m.Error = derr.Error()
@@ -818,11 +825,12 @@ func startCouncil(cfg Config, env councilEnv, id string, opts CouncilStartOpts) 
 		}
 	}
 	if env.journal != nil {
+		cls := councilDispatchClass(cfg, target)
 		_ = env.journal(journalRecord{
 			At:     now,
 			Kind:   journalCouncil,
 			Bead:   id,
-			Class:  classHousekeeping,
+			Class:  cls,
 			Action: "start",
 			Pass:   true,
 			Text:   noteText,
@@ -832,7 +840,7 @@ func startCouncil(cfg Config, env councilEnv, id string, opts CouncilStartOpts) 
 				At:     now,
 				Kind:   journalAuto,
 				Bead:   id,
-				Class:  classHousekeeping,
+				Class:  cls,
 				Action: "council_start",
 				Pass:   true,
 				Text:   noteText,
@@ -1684,7 +1692,7 @@ func reconcileFanoutCouncil(cfg Config, env councilEnv, id string, now time.Time
 			At:     now,
 			Kind:   journalCouncil,
 			Bead:   id,
-			Class:  classHousekeeping,
+			Class:  councilDispatchClass(cfg, target),
 			Action: "fanin",
 			Pass:   true,
 			Text:   fmt.Sprintf("%d/%d plans assembled; chair=%s bead=%s", len(assembled), len(st.Members), st.Chair.Role, chairID),

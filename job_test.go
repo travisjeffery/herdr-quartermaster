@@ -451,7 +451,7 @@ func TestJobSubmitDurableAndRetrieveAfterTickerRestartNoCoordinator(t *testing.T
 
 func TestJobIdempotencyKeyDedupConflictAndConcurrentSubmit(t *testing.T) {
 	h := newJobTestHarness(t, 4)
-	h.beads["task-1"] = Bead{ID: "task-1", Status: StatusOpen}
+	h.beads["task-1"] = Bead{ID: "task-1", Status: StatusOpen, Labels: []string{LabelNext}}
 
 	// Concurrent submits with the same idempotency key must all return the exact same job ID.
 	const n = 10
@@ -524,6 +524,38 @@ func TestJobIdempotencyKeyDedupConflictAndConcurrentSubmit(t *testing.T) {
 	}
 	if _, err := os.Stat(kp); err != nil {
 		t.Fatalf("expected key index repaired on disk: %v", err)
+	}
+
+	// Unselected open bead DISPATCH job at L4 parks as Class 5; at L5 it dispatches cleanly.
+	h.beads["task-unsel"] = Bead{ID: "task-unsel", Status: StatusOpen}
+	jPark, err := submitJob(JobRequest{Verb: JobVerbDispatch, Target: "task-unsel", By: "coordinator", Class: -1}, "req-unsel-l4", h.now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("submit unselected dispatch at L4: %v", err)
+	}
+	processPendingJobs(context.Background(), h.env())
+	sPark, ePark, err := loadJob(jPark.Job)
+	if err != nil {
+		t.Fatalf("load parked job: %v", err)
+	}
+	vPark := reconstructJob(sPark, ePark, h.now.Add(4*time.Minute))
+	if vPark.State != JobStateParked || vPark.Class != 5 {
+		t.Fatalf("unselected dispatch at L4 = state %s class %d, want parked class 5", vPark.State, vPark.Class)
+	}
+
+	h5 := newJobTestHarness(t, 5)
+	h5.beads["task-unsel-5"] = Bead{ID: "task-unsel-5", Status: StatusOpen}
+	jOk, err := submitJob(JobRequest{Verb: JobVerbDispatch, Target: "task-unsel-5", By: "coordinator", Class: -1}, "req-unsel-l5", h5.now)
+	if err != nil {
+		t.Fatalf("submit unselected dispatch at L5: %v", err)
+	}
+	processPendingJobs(context.Background(), h5.env())
+	sOk, eOk, err := loadJob(jOk.Job)
+	if err != nil {
+		t.Fatalf("load L5 job: %v", err)
+	}
+	vOk := reconstructJob(sOk, eOk, h5.now.Add(time.Minute))
+	if vOk.State != JobStateDone || vOk.Class != 5 || h5.dispCalls != 1 {
+		t.Fatalf("unselected dispatch at L5 = state %s class %d calls=%d, want done class 5 calls=1", vOk.State, vOk.Class, h5.dispCalls)
 	}
 }
 

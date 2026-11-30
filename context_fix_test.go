@@ -75,8 +75,9 @@ func TestCoordinatorGuidePointsAtCheck(t *testing.T) {
 	g := coordinatorGuide(Config{Repo: "/r"})
 	for _, want := range []string{
 		"quartermaster autonomy check <bead> --action A [--target T]",
+		"3 the operator's machine and bead state (dispatching a `next` or\n  `schedule:*` bead, resuming, releasing a stale claim, closing a verified-done bead)",
 		"4 main\n  (merging an approved, green PR) and spending up to $500 (one charge, or per month for a recurring cost)",
-		"5 internal messages and configured dev targets (`[autonomy] dev`, when\n  `prod` is set and does not match)",
+		"5 internal messages, configured dev targets (`[autonomy] dev`, when\n  `prod` is set and does not match), and dispatching a bead the operator didn't select\n  (without `next` or `schedule:*`), 6 other non-prod infra,",
 		"7 production additive or in place and spending more, or an amount\n  no one can estimate (`--action spend --amount <USD>[/month]`)",
 		"AUTO: [coordinator L<n> C<c>]",
 		"never lower than the worker's `CLASS:`",
@@ -89,7 +90,14 @@ func TestCoordinatorGuidePointsAtCheck(t *testing.T) {
 			t.Errorf("guide missing %q", want)
 		}
 	}
-	for _, gone := range []string{"outside messages, money or approving a PR", "wait for TJ's go-ahead", "only on TJ's go-ahead", "autonomy grant|revoke", "never answer it for TJ"} {
+	for _, gone := range []string{
+		"6 other non-prod infra and\n  dispatching a bead the operator didn't select",
+		"outside messages, money or approving a PR",
+		"wait for TJ's go-ahead",
+		"only on TJ's go-ahead",
+		"autonomy grant|revoke",
+		"never answer it for TJ",
+	} {
 		if strings.Contains(g, gone) {
 			t.Errorf("guide still says %q", gone)
 		}
