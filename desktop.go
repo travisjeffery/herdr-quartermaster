@@ -247,9 +247,9 @@ func formatPRGreenSummary(beadID string, pr PR, checks Checks) string {
 
 var (
 	desktopANSIRe         = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
-	desktopTapLabeledRe   = regexp.MustCompile(`(?i)\btap(?:\s+(?:link|links|url))?\s*[:=]\s*(?:(?:https?|wss?|ftp)://|/(?:tap|tap-links|inbox(?:/plan)?)/)[^\s<>"'\x60)\]]+`)
-	desktopTapURLRe       = regexp.MustCompile(`(?i)(?:https?|wss?|ftp)://[^\s<>"'\x60)\]]*/(?:tap|tap-links|inbox(?:/plan)?)(?:/[^\s<>"'\x60)\]]*)?`)
-	desktopTapPathRe      = regexp.MustCompile(`(?i)(?:^|\s)/(?:tap|tap-links|inbox/plan)/[^\s<>"'\x60)\]]+`)
+	desktopTapLabeledRe   = regexp.MustCompile(`(?i)\btap(?:\s+(?:link|links|url))?\s*[:=]\s*(?:(?:https?|wss?|ftp)://|/(?:tap|tap-links|inbox(?:/(?:plan|distill))?)/)[^\s<>"'\x60)\]]+`)
+	desktopTapURLRe       = regexp.MustCompile(`(?i)(?:https?|wss?|ftp)://[^\s<>"'\x60)\]]*/(?:tap|tap-links|inbox(?:/(?:plan|distill))?)(?:/[^\s<>"'\x60)\]]*)?`)
+	desktopTapPathRe      = regexp.MustCompile(`(?i)(?:^|\s)/(?:tap|tap-links|inbox/(?:plan|distill))/[^\s<>"'\x60)\]]+`)
 	desktopTailnetAddrRe  = regexp.MustCompile(`(?i)\b100\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+(?:/[^\s<>"'\x60)\]]*)?`)
 	desktopTailnetDNSRe   = regexp.MustCompile(`(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net(?::\d+)?(?:/[^\s<>"'\x60)\]]*)?`)
 	desktopTailnetV6URLRe = regexp.MustCompile(`(?i)(?:https?|wss?)://\[fd7a:115c:a1e0:[^\]]*\][^\s<>"'\x60)\]]*`)

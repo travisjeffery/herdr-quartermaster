@@ -1,0 +1,103 @@
+# Closed-loop post-mortem distillation
+
+Closed-loop distillation (`quartermaster distill` + `[distill]` config + digest and Tailnet Web Inbox `/inbox` integration) turns recurring operational friction into approved, evidence-backed improvements — `bd remember` memories, follow-up harness beads with `## Acceptance` criteria, and operator-approved `[verifier] allow_commands` additions — without requiring an LLM call.
+
+## Quick start
+
+```sh
+# Scan durable artifacts over the default window ([distill] window_days = 7)
+quartermaster distill scan
+quartermaster distill scan --since 14d --json
+
+# Inspect pending proposals
+quartermaster distill list
+quartermaster distill list --status all --json
+quartermaster distill show dp-0123456789ab
+
+# Approve a Class 3 memory or harness_bead proposal
+quartermaster distill approve dp-0123456789ab
+
+# Approve a Class 9 verifier_allow proposal (operator-only!)
+quartermaster distill approve dp-abcdef012345 --by human                # prints [verifier] TOML snippet
+quartermaster distill approve dp-abcdef012345 --by human --apply-config # round-trip validates and updates config.toml
+
+# Permanently dismiss a proposal so future scans skip it
+quartermaster distill dismiss dp-0123456789ab --reason "one-off environment issue"
+```
+
+## How signals are extracted
+
+`quartermaster distill scan` runs deterministically and offline (zero LLM calls) over durable Quartermaster artifacts inside the lookback window (`--since Nh|Nd|YYYY-MM-DD`, defaulting to `[distill] window_days = 7`):
+
+| Source artifact | What is extracted | Proposal kind | Threshold |
+|---|---|---|---|
+| `<state dir>/review-loops/*.json` | `cannot_merge` rounds with recorded findings that later resolved (`can_merge` or closed bead) | `memory` (`bd remember`) | `1` (deduplicated across loops) |
+| Bead `VERIFY: fail` / `policy-blocked` notes (and fallback `journal.jsonl` `verify` failures) | Repeated blocked read-only `command(...)` entries validated through Quartermaster's read-only allowlist parser | `verifier_allow` (`[verifier] allow_commands`) | `min_occurrences` (default `2`) |
+| Bead `VERIFY: fail` notes | Repeated non-command policy barriers (e.g. `sandbox network`) or recurring evidence failure criteria | `harness_bead` (`bd create` with `## Acceptance`) | `min_occurrences` (default `2`) |
+| `<state dir>/journal.jsonl` | Circuit-breaker trips (`breaker`) | `harness_bead` | `1` (already represents 3+ looped failures) |
+| `<state dir>/journal.jsonl` | Repeated `checks_failing` / `ci_rerun` retries and repeated autonomy check refusals or stall/review/schedule escalations | `harness_bead` | `min_occurrences` (default `2`) |
+| Recently closed bead notes | Explicit `Remember:` / `LESSON:` notes (supports optional `[explicit-key]` prefix) | `memory` (`bd remember`) | `1` (deduplicated across beads) |
+
+### Secret scrubbing & deterministic deduplication
+
+- **Secret scrubbing before persistence:** Every extracted summary, evidence snippet, lesson value, and dismiss reason passes through Quartermaster's credential and token redactor (redacting Bearer/Basic headers, API/PAT tokens, cloud access keys, PEM private keys, cookies, credential connection strings, URL query strings, tap URLs, and tailnet addresses) **before** normalization, hashing, or truncation. Pure-secret notes are dropped entirely.
+- **Deterministic IDs & zero-churn queue:** Proposals are persisted atomically (`0700`/`0600` temp+rename under `run/locks/distill.lock`) in `<state dir>/distill/proposals.json`. Each proposal gets a stable ID (`dp-<12-hex>`) derived from `kind + normalized_key` plus per-observation fingerprints:
+  - Repeated scans over unchanged artifacts perform **zero disk writes** (zero churn).
+  - New matching observations increment `occurrences`, update `last_seen`, and append newly observed source bead IDs.
+  - `dismissed`, `applied`, and `approved` proposals are never re-surfaced by future scans.
+  - Corrupt `proposals.json` files fail closed rather than silently resetting dismissed history.
+
+## Safety boundaries
+
+| Proposal kind | Impact class | Who may approve | What approval does |
+|---|---|---|---|
+| `memory` | **Class 3** | Operator (`--by <operator>`), or automated actor at standing global level `L3+` | Runs `bd remember --key <key> -- <value>` and marks `applied`. |
+| `harness_bead` | **Class 3** | Operator (`--by <operator>`), or automated actor at standing global level `L3+` | Runs `bd create` with source beads, sanitized evidence, and `## Acceptance` criteria, then marks `applied`. |
+| `verifier_allow` | **Class 9 (operator-only)** | **Operator only (`--by <operator>`)** — workers, coordinators, and leases are always refused | Re-validates the command through Quartermaster's read-only parser. Without `--apply-config`, prints the `[verifier]` TOML snippet and marks `approved`. With `--apply-config`, verifies `[verifier] mode = "live-readonly"` (compatible backend), surgically updates `allow_commands` preserving comments and file permissions, round-trip parses and validates TOML before atomic rename, and marks `applied`. |
+
+Additional `verifier_allow` safeguards:
+- Commands that fail Quartermaster's read-only validator (shells, interpreters, mutating verbs, secret subcommands such as `secretsmanager` or `kubectl get secret`, forbidden flags such as `--show-secrets`, `gh api`, `curl`, or shell metacharacters) are **never** proposed as `verifier_allow`.
+- `--apply-config` never silently changes `[verifier] mode` from `"strict"` to `"live-readonly"` — if `mode = "live-readonly"` is not already enabled, it fails closed without touching `config.toml`.
+- Class 3 non-operator approvals evaluate against the **standing** global autonomy level (ignoring global `L8` leases and respecting `quartermaster autonomy off`).
+- Every approval, apply, dismissal, and refusal is audited in `<state dir>/journal.jsonl` under kind `"distill"`.
+
+## Configuration (`[distill]`)
+
+```toml
+[distill]
+enabled = true          # default true; set false to disable scan, digest surfacing, and /inbox proposals
+window_days = 7         # default lookback window in days when --since is omitted (1..365)
+min_occurrences = 2     # minimum repeated occurrences for pattern-grouped friction signals (>= 1)
+```
+
+## Digest & Tailnet Web Inbox (`/inbox`) review
+
+- **Hourly digest (`quartermaster digest`):** When `[distill]` is enabled and pending proposals exist, `digest.md`, `digest --json`, and notification summaries include the pending count and top items (up to 5 in Markdown, with overflow count). When no pending proposals exist (or `[distill] enabled = false`), digest output is unchanged.
+- **1-tap Tailnet Web Inbox (`/inbox` and `/inbox.json`):** Pending proposals appear in the **Distill Proposals** section with **Review & Approve** (`/inbox/distill/<id>/approve`) and **Dismiss** (`/inbox/distill/<id>/dismiss`) links:
+  - Enforces the exact same fail-closed Tailnet boundary as `/inbox/plan/<digest>`: Tailnet source IP, `tailscale whois`, and explicit `[tap] devices` membership.
+  - `GET` renders a read-only confirmation page (never mutates state or spends nonces) carrying an HMAC-SHA256 signed one-time token bound to the proposal ID, action, action payload hash (plus verifier config eligibility to prevent TOCTOU), authenticated device, expiry, and single-use nonce.
+  - `POST` validates the token and device, atomically consumes the nonce, re-verifies proposal state, and executes with explicit operator identity (`--by <operator>`).
+  - Tapping Approve on a Class 9 `verifier_allow` proposal carries explicit operator identity and journals the authenticated Tailscale device and the exact command added.
+
+## Pairing with standing schedules (`[schedules.weekly-distill]`)
+
+Combine closed-loop distillation with [standing scheduled missions](schedules.md) to run a weekly post-mortem scan automatically:
+
+```toml
+[schedules.weekly-distill]
+cron = "0 9 * * MON"
+timezone = "UTC"
+title = "Weekly post-mortem distillation review"
+description = """
+Run `quartermaster distill scan --since 7d` to refresh pending compounding proposals from the past week, summarize newly surfaced items in bead notes, and flag any Class 9 verifier_allow proposals for operator review in /inbox.
+
+## Acceptance
+- `quartermaster distill scan --since 7d` ran and its summary is recorded in bead notes.
+- Pending proposals are listed with recommendations; no Class 9 verifier_allow change was applied without operator approval.
+"""
+role = "investigator"
+priority = 3
+labels = ["maintenance", "distill"]
+autonomy = 3
+auto_dispatch = false
+```

@@ -188,6 +188,62 @@ type Config struct {
 	// Schedules configures standing recurring scheduled missions
 	// ([schedules.<name>]; schedule.go, docs/schedules.md).
 	Schedules map[string]ScheduleConfig `toml:"schedules"`
+
+	// Distill configures closed-loop post-mortem distillation
+	// (`quartermaster distill`, digest surfacing, and Tailnet Web Inbox review;
+	// distill.go, docs/distill.md).
+	Distill DistillConfig `toml:"distill"`
+}
+
+const (
+	defaultDistillWindowDays     = 7
+	defaultDistillMinOccurrences = 2
+	maxDistillWindowDays         = 365
+)
+
+// DistillConfig is [distill] in config.toml: controls closed-loop post-mortem
+// distillation (`quartermaster distill`), digest surfacing, and Tailnet Web
+// Inbox proposal review.
+type DistillConfig struct {
+	// Enabled controls whether distillation scans, digest surfacing, and
+	// /inbox proposal review are active (default true when unset).
+	Enabled *bool `toml:"enabled"`
+	// WindowDays is the default lookback window in days when --since is omitted
+	// (default 7; must be 1..365 when explicitly set).
+	WindowDays int `toml:"window_days"`
+	// MinOccurrences is the minimum repeated occurrence threshold for
+	// pattern-grouped operational friction signals (default 2; must be >= 1
+	// when explicitly set).
+	MinOccurrences int `toml:"min_occurrences"`
+}
+
+func (d DistillConfig) enabled() bool { return desktopBool(d.Enabled, true) }
+
+func (d DistillConfig) effectiveWindowDays() int {
+	if d.WindowDays > 0 {
+		return d.WindowDays
+	}
+	return defaultDistillWindowDays
+}
+
+func (d DistillConfig) effectiveMinOccurrences() int {
+	if d.MinOccurrences > 0 {
+		return d.MinOccurrences
+	}
+	return defaultDistillMinOccurrences
+}
+
+func (c Config) validateDistill(md *toml.MetaData) error {
+	d := c.Distill
+	winDefined := md != nil && md.IsDefined("distill", "window_days")
+	if d.WindowDays < 0 || (d.WindowDays == 0 && winDefined) || d.WindowDays > maxDistillWindowDays {
+		return fmt.Errorf("[distill] window_days %d must be between 1 and %d", d.WindowDays, maxDistillWindowDays)
+	}
+	minDefined := md != nil && md.IsDefined("distill", "min_occurrences")
+	if d.MinOccurrences < 0 || (d.MinOccurrences == 0 && minDefined) {
+		return fmt.Errorf("[distill] min_occurrences %d must be >= 1", d.MinOccurrences)
+	}
+	return nil
 }
 
 // ScheduleConfig is one [schedules.<name>] table in config.toml: a standing
@@ -1503,6 +1559,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateSchedules(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateDistill(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateCouncils(&md); err != nil {

@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Tailnet Web Inbox: a bookmarkable, mobile-first web view (/inbox) and JSON
@@ -33,6 +35,7 @@ import (
 
 const (
 	tapKindPlan        = "plan"
+	tapKindDistill     = "distill"
 	inboxMaxMilestones = 8
 	planPostMaxBytes   = 16 * 1024
 )
@@ -44,11 +47,13 @@ type tapInboxEnv struct {
 	agents     func() ([]Agent, error)
 	loadState  func() TickerState
 	loadSnooze func() SnoozeState
+	distill    *distillEnv
 }
 
 func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
 	bd := Beads{}
 	hh := h.on(cfg.coordSocket())
+	dEnv := liveDistillEnv(cfg)
 	return &tapInboxEnv{
 		active: bd.Active,
 		agents: func() ([]Agent, error) {
@@ -57,6 +62,7 @@ func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
 		},
 		loadState:  loadState,
 		loadSnooze: loadSnoozeState,
+		distill:    &dEnv,
 	}
 }
 
@@ -276,19 +282,98 @@ func parsePlanTapToken(secret []byte, token string, now time.Time) (planTapClaim
 	return c, nil
 }
 
+// distillTapClaims binds a one-time distill approve/dismiss confirmation form
+// POST to one exact proposal ID, action ("approve" or "dismiss"), action
+// payload hash, authenticated Tailscale device, expiry, and one-time nonce.
+type distillTapClaims struct {
+	Kind       string
+	ProposalID string
+	Action     string
+	ActionHash string
+	Device     string
+	Exp        time.Time
+	Nonce      string
+}
+
+func (c distillTapClaims) payload() string {
+	return strings.Join([]string{c.Kind, c.ProposalID, c.Action, c.ActionHash, c.Device, strconv.FormatInt(c.Exp.Unix(), 10), c.Nonce}, "|")
+}
+
+func mintDistillTapToken(secret []byte, proposalID, action, actionHash, device string, now time.Time) (string, distillTapClaims, error) {
+	if action != "approve" && action != "dismiss" {
+		return "", distillTapClaims{}, fmt.Errorf("distill tap action %q is not usable", action)
+	}
+	for _, f := range []string{proposalID, action, actionHash, device} {
+		if f == "" || strings.Contains(f, "|") {
+			return "", distillTapClaims{}, fmt.Errorf("distill tap field %q is not usable", f)
+		}
+	}
+	var n [8]byte
+	if _, err := rand.Read(n[:]); err != nil {
+		return "", distillTapClaims{}, err
+	}
+	c := distillTapClaims{
+		Kind:       tapKindDistill,
+		ProposalID: proposalID,
+		Action:     action,
+		ActionHash: actionHash,
+		Device:     device,
+		Exp:        now.Add(tapTTL),
+		Nonce:      hex.EncodeToString(n[:]),
+	}
+	p := c.payload()
+	return base64.RawURLEncoding.EncodeToString([]byte(p)) + "." + tapSign(secret, p), c, nil
+}
+
+func parseDistillTapToken(secret []byte, token string, now time.Time) (distillTapClaims, error) {
+	enc, sig, ok := strings.Cut(token, ".")
+	if !ok {
+		return distillTapClaims{}, errors.New("not a proposal action token")
+	}
+	p, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil {
+		return distillTapClaims{}, errors.New("not a proposal action token")
+	}
+	if !hmac.Equal([]byte(sig), []byte(tapSign(secret, string(p)))) {
+		return distillTapClaims{}, errors.New("this proposal action token's signature does not check out")
+	}
+	f := strings.Split(string(p), "|")
+	if len(f) != 7 || f[0] != tapKindDistill || f[1] == "" || (f[2] != "approve" && f[2] != "dismiss") || f[3] == "" || f[4] == "" || f[6] == "" {
+		return distillTapClaims{}, errors.New("not a proposal action token")
+	}
+	exp, err := strconv.ParseInt(f[5], 10, 64)
+	if err != nil {
+		return distillTapClaims{}, errors.New("not a proposal action token")
+	}
+	c := distillTapClaims{
+		Kind:       f[0],
+		ProposalID: f[1],
+		Action:     f[2],
+		ActionHash: f[3],
+		Device:     f[4],
+		Exp:        time.Unix(exp, 0),
+		Nonce:      f[6],
+	}
+	if now.After(c.Exp) {
+		return c, errTapExpired
+	}
+	return c, nil
+}
+
 // View/JSON models for GET /inbox and GET /inbox.json.
 
 type inboxSnapshot struct {
-	Version         int             `json:"version"`
-	GeneratedAt     time.Time       `json:"generated_at"`
-	Viewer          inboxViewer     `json:"viewer"`
-	Counts          inboxCounts     `json:"counts"`
-	Warnings        []string        `json:"warnings,omitempty"`
-	Prompts         []inboxPrompt   `json:"prompts"`
-	Questions       []inboxQuestion `json:"questions"`
-	ParkedQuestions []inboxQuestion `json:"parked_questions,omitempty"`
-	Plans           []inboxPlan     `json:"plans"`
-	ReadyToMerge    []inboxReadyPR  `json:"ready_to_merge"`
+	Version         int                    `json:"version"`
+	GeneratedAt     time.Time              `json:"generated_at"`
+	Viewer          inboxViewer            `json:"viewer"`
+	Counts          inboxCounts            `json:"counts"`
+	Warnings        []string               `json:"warnings,omitempty"`
+	Prompts         []inboxPrompt          `json:"prompts"`
+	Questions       []inboxQuestion        `json:"questions"`
+	ParkedQuestions []inboxQuestion        `json:"parked_questions,omitempty"`
+	Plans           []inboxPlan            `json:"plans"`
+	Proposals       []inboxDistillProposal `json:"proposals"`
+	ReadyToMerge    []inboxReadyPR         `json:"ready_to_merge"`
 
 	ParkedSummary string `json:"-"`
 }
@@ -304,11 +389,29 @@ type inboxCounts struct {
 	Questions       int `json:"questions"`
 	ParkedQuestions int `json:"parked_questions,omitempty"`
 	Plans           int `json:"plans"`
+	Proposals       int `json:"proposals"`
 	ReadyToMerge    int `json:"ready_to_merge"`
 }
 
 func (c inboxCounts) Total() int {
-	return c.Prompts + c.Questions + c.Plans + c.ReadyToMerge
+	return c.Prompts + c.Questions + c.Plans + c.Proposals + c.ReadyToMerge
+}
+
+type inboxDistillProposal struct {
+	ID            string   `json:"id"`
+	Kind          string   `json:"kind"`
+	Class         int      `json:"class"`
+	Signal        string   `json:"signal"`
+	Summary       string   `json:"summary"`
+	Occurrences   int      `json:"occurrences"`
+	SourceBeads   []string `json:"source_beads,omitempty"`
+	Evidence      []string `json:"evidence,omitempty"`
+	ActionPreview string   `json:"action_preview"`
+	AllowCommand  string   `json:"allow_command,omitempty"`
+	ApprovePath   string   `json:"approve_path"`
+	ApproveURL    string   `json:"approve_url"`
+	DismissPath   string   `json:"dismiss_path"`
+	DismissURL    string   `json:"dismiss_url"`
 }
 
 type inboxPrompt struct {
@@ -665,7 +768,262 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	_, _ = w.Write(buf.Bytes())
 }
 
-// buildInbox gathers all four live queues without mutating any state.
+func (s *tapServer) distillEnvForTap() distillEnv {
+	var env distillEnv
+	if s.inbox != nil && s.inbox.distill != nil {
+		env = *s.inbox.distill
+	} else {
+		env = liveDistillEnv(s.fullCfg)
+	}
+	if env.cfg.Repo == "" && env.cfg.Operator == "" {
+		env.cfg = s.fullCfg
+	}
+	if env.now == nil {
+		env.now = s.now
+	}
+	return env
+}
+
+func distillTapBindingHash(p DistillProposal, applyCfg bool) string {
+	sum := sha256.Sum256([]byte(distillActionHash(p) + "|" + strconv.FormatBool(applyCfg)))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (s *tapServer) handleInboxDistill(w http.ResponseWriter, r *http.Request) {
+	ident, ok := s.requireAuth(w, r, "", false)
+	if !ok {
+		return
+	}
+	if !s.fullCfg.Distill.enabled() {
+		s.refuse(w, http.StatusForbidden, "", "distill is disabled in config.toml")
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/inbox/distill/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || !distillIDRE.MatchString(parts[0]) || (parts[1] != "approve" && parts[1] != "dismiss") {
+		s.refuse(w, http.StatusNotFound, "", "invalid proposal action path")
+		return
+	}
+	id, action := parts[0], parts[1]
+	switch r.Method {
+	case http.MethodGet:
+		s.confirmDistill(w, id, action, ident)
+	case http.MethodPost:
+		s.executeDistillPost(w, r, id, action, ident)
+	default:
+		s.refuse(w, http.StatusMethodNotAllowed, "", "proposal review is GET to confirm, POST to apply")
+	}
+}
+
+func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ident tapIdentity) {
+	now := s.now()
+	store, _, err := loadDistillStore()
+	if err != nil {
+		s.refuse(w, http.StatusInternalServerError, "", "could not read proposals: "+err.Error())
+		return
+	}
+	idx, err := resolveDistillProposalIndex(store.Proposals, id)
+	if err != nil {
+		s.refuse(w, http.StatusNotFound, "", err.Error())
+		return
+	}
+	p := store.Proposals[idx]
+	if p.Status != distillStatusPending {
+		s.refuse(w, http.StatusConflict, "", fmt.Sprintf("proposal %s is not pending (%s)", p.ID, p.Status))
+		return
+	}
+	canApplyCfg := false
+	applyNote := ""
+	if action == "approve" && p.Kind == distillKindVerifierAllow {
+		dEnv := s.distillEnvForTap()
+		canApplyCfg, applyNote = verifierAllowConfigEligible(dEnv.cfgPath())
+	}
+	tok, claims, err := mintDistillTapToken(s.secret, p.ID, action, distillTapBindingHash(p, canApplyCfg), ident.Device, now)
+	if err != nil {
+		s.refuse(w, http.StatusInternalServerError, "", "could not mint proposal token: "+err.Error())
+		return
+	}
+	var buf bytes.Buffer
+	data := struct {
+		Proposal      inboxDistillProposal
+		Action        string
+		Token         string
+		Operator      string
+		Device        string
+		Expires       time.Time
+		MaxReason     int
+		CanApplyCfg   bool
+		ApplyNote     string
+		VerifierAllow bool
+	}{
+		Proposal:      s.buildDistillInboxItem(p),
+		Action:        action,
+		Token:         tok,
+		Operator:      s.fullCfg.operatorName(),
+		Device:        ident.Device,
+		Expires:       claims.Exp,
+		MaxReason:     distillMaxReasonRunes,
+		CanApplyCfg:   canApplyCfg,
+		ApplyNote:     applyNote,
+		VerifierAllow: p.Kind == distillKindVerifierAllow,
+	}
+	if err := tapDistillConfirmTmpl.Execute(&buf, data); err != nil {
+		s.logf("tap: render distill confirm: %v", err)
+		tapPage(w, http.StatusInternalServerError, "Proposal error", "Could not render proposal confirmation page.")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, id, action string, ident tapIdentity) {
+	now := s.now()
+	r.Body = http.MaxBytesReader(w, r.Body, planPostMaxBytes)
+	if err := r.ParseForm(); err != nil {
+		s.refuse(w, http.StatusBadRequest, "", "could not read proposal form: "+err.Error())
+		return
+	}
+	token := strings.TrimSpace(r.PostFormValue("token"))
+	claims, err := parseDistillTapToken(s.secret, token, now)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errTapExpired) {
+			status = http.StatusGone
+		}
+		s.refuse(w, status, "", err.Error())
+		return
+	}
+	if claims.ProposalID != id || claims.Action != action {
+		s.refuse(w, http.StatusBadRequest, "", "proposal token does not match this proposal or action")
+		return
+	}
+	if !strings.EqualFold(claims.Device, ident.Device) {
+		s.refuse(w, http.StatusForbidden, "", fmt.Sprintf("proposal token was minted for device %s, not %s", claims.Device, ident.Device))
+		return
+	}
+	reason := strings.TrimSpace(r.PostFormValue("reason"))
+	if action == "dismiss" && utf8.RuneCountInString(reason) > distillMaxReasonRunes {
+		s.refuse(w, http.StatusBadRequest, "", fmt.Sprintf("dismiss reason exceeds %d characters (token was not spent)", distillMaxReasonRunes))
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	replay, err := s.consume(claims.Nonce, claims.Exp, now)
+	if err != nil {
+		s.refuse(w, http.StatusInternalServerError, "", "the proposal action could not be recorded: "+err.Error())
+		return
+	}
+	if replay {
+		s.refuse(w, http.StatusConflict, "", "this proposal action token was already used")
+		return
+	}
+
+	store, _, err := loadDistillStore()
+	if err != nil {
+		s.refuse(w, http.StatusInternalServerError, "", "could not read proposals: "+err.Error())
+		return
+	}
+	idx, err := resolveDistillProposalIndex(store.Proposals, id)
+	if err != nil {
+		s.refuse(w, http.StatusNotFound, "", err.Error())
+		return
+	}
+	p := store.Proposals[idx]
+	if p.Status != distillStatusPending {
+		s.refuse(w, http.StatusConflict, "", fmt.Sprintf("proposal %s is no longer pending (%s)", p.ID, p.Status))
+		return
+	}
+	dEnv := s.distillEnvForTap()
+	applyCfg := false
+	if action == "approve" && p.Kind == distillKindVerifierAllow {
+		applyCfg, _ = verifierAllowConfigEligible(dEnv.cfgPath())
+	}
+	if distillTapBindingHash(p, applyCfg) != claims.ActionHash {
+		s.refuse(w, http.StatusConflict, "", fmt.Sprintf("proposal %s or verifier eligibility changed since the confirm page was loaded", p.ID))
+		return
+	}
+
+	op := s.fullCfg.operatorName()
+	via := "tap (device " + ident.Device + ")"
+
+	var title, message string
+	if action == "approve" {
+		res, err := distillApprove(dEnv, p.ID, op, via, applyCfg)
+		if err != nil {
+			s.refuse(w, http.StatusInternalServerError, "", "proposal approval failed: "+err.Error())
+			return
+		}
+		title = "Proposal " + p.ID + " approved"
+		message = strings.TrimSpace(res.Message)
+	} else {
+		dismissed, err := distillDismiss(dEnv, p.ID, reason, op, via)
+		if err != nil {
+			s.refuse(w, http.StatusInternalServerError, "", "proposal dismissal failed: "+err.Error())
+			return
+		}
+		title = "Proposal " + p.ID + " dismissed"
+		message = "Dismissed " + dismissed.ID
+		if dismissed.DismissReason != "" {
+			message += " (" + dismissed.DismissReason + ")"
+		}
+	}
+	s.logf("tap: %s", message)
+	var buf bytes.Buffer
+	data := struct {
+		Title    string
+		ID       string
+		Operator string
+		Device   string
+		Message  string
+	}{Title: title, ID: p.ID, Operator: op, Device: ident.Device, Message: message}
+	if err := tapDistillResultTmpl.Execute(&buf, data); err != nil {
+		tapPage(w, http.StatusOK, title, message)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *tapServer) buildDistillInboxItem(p DistillProposal) inboxDistillProposal {
+	approvePath := "/inbox/distill/" + p.ID + "/approve"
+	dismissPath := "/inbox/distill/" + p.ID + "/dismiss"
+	return inboxDistillProposal{
+		ID:            p.ID,
+		Kind:          p.Kind,
+		Class:         p.Class,
+		Signal:        p.Signal,
+		Summary:       p.Summary,
+		Occurrences:   p.Occurrences,
+		SourceBeads:   slices.Clone(p.SourceBeads),
+		Evidence:      slices.Clone(p.Evidence),
+		ActionPreview: distillActionPreview(p),
+		AllowCommand:  p.Action.AllowCommand,
+		ApprovePath:   approvePath,
+		ApproveURL:    s.linkURL(approvePath),
+		DismissPath:   dismissPath,
+		DismissURL:    s.linkURL(dismissPath),
+	}
+}
+
+func (s *tapServer) collectPendingDistillProposals() ([]inboxDistillProposal, error) {
+	if !s.fullCfg.Distill.enabled() {
+		return []inboxDistillProposal{}, nil
+	}
+	pending, err := loadPendingDistillProposals()
+	if err != nil {
+		return []inboxDistillProposal{}, err
+	}
+	out := make([]inboxDistillProposal, 0, len(pending))
+	for _, p := range pending {
+		out = append(out, s.buildDistillInboxItem(p))
+	}
+	return out, nil
+}
+
+// buildInbox gathers all live queues without mutating any state.
 func (s *tapServer) buildInbox(ident tapIdentity, now time.Time) inboxSnapshot {
 	snap := inboxSnapshot{
 		Version:      1,
@@ -674,6 +1032,7 @@ func (s *tapServer) buildInbox(ident tapIdentity, now time.Time) inboxSnapshot {
 		Prompts:      []inboxPrompt{},
 		Questions:    []inboxQuestion{},
 		Plans:        []inboxPlan{},
+		Proposals:    []inboxDistillProposal{},
 		ReadyToMerge: []inboxReadyPR{},
 	}
 	var active []Bead
@@ -799,11 +1158,18 @@ func (s *tapServer) buildInbox(ident tapIdentity, now time.Time) inboxSnapshot {
 		return snap.ReadyToMerge[i].Bead < snap.ReadyToMerge[j].Bead
 	})
 
+	if proposals, perr := s.collectPendingDistillProposals(); perr != nil {
+		snap.Warnings = append(snap.Warnings, "distill proposals unavailable: "+perr.Error())
+	} else {
+		snap.Proposals = proposals
+	}
+
 	snap.Counts = inboxCounts{
 		Prompts:         len(snap.Prompts),
 		Questions:       len(snap.Questions),
 		ParkedQuestions: len(snap.ParkedQuestions),
 		Plans:           len(snap.Plans),
+		Proposals:       len(snap.Proposals),
 		ReadyToMerge:    len(snap.ReadyToMerge),
 	}
 	if len(snap.ParkedQuestions) > 0 {
@@ -1713,6 +2079,7 @@ footer{margin-top:24px;padding-top:14px;border-top:1px solid var(--border);font-
     <a class="pill{{if gt .Counts.Questions 0}} has{{end}}" href="#questions">Questions <span class="n">{{.Counts.Questions}}</span></a>
     {{if gt .Counts.ParkedQuestions 0}}<a class="pill" href="#parked">Parked <span class="n">{{.Counts.ParkedQuestions}}</span></a>{{end}}
     <a class="pill{{if gt .Counts.Plans 0}} has{{end}}" href="#plans">Plans <span class="n">{{.Counts.Plans}}</span></a>
+    <a class="pill{{if gt .Counts.Proposals 0}} has{{end}}" href="#proposals">Proposals <span class="n">{{.Counts.Proposals}}</span></a>
     <a class="pill{{if gt .Counts.ReadyToMerge 0}} has{{end}}" href="#ready">Ready to Merge <span class="n">{{.Counts.ReadyToMerge}}</span></a>
   </nav>
 </header>
@@ -1722,7 +2089,7 @@ footer{margin-top:24px;padding-top:14px;border-top:1px solid var(--border);font-
 {{end}}
 
 {{if eq .Counts.Total 0}}
-<div class="empty-all">All caught up — no active approval prompts, questions, pending plans, or ready-to-merge PRs right now.{{if gt .Counts.ParkedQuestions 0}} ({{.Counts.ParkedQuestions}} parked / dormant below.){{end}}</div>
+<div class="empty-all">All caught up — no active approval prompts, questions, pending plans, distill proposals, or ready-to-merge PRs right now.{{if gt .Counts.ParkedQuestions 0}} ({{.Counts.ParkedQuestions}} parked / dormant below.){{end}}</div>
 {{end}}
 
 <section id="prompts">
@@ -1947,6 +2314,40 @@ footer{margin-top:24px;padding-top:14px;border-top:1px solid var(--border);font-
   {{end}}
 </section>
 
+<section id="proposals">
+  <div class="sec-head"><h2>Distill Proposals ({{.Counts.Proposals}})</h2></div>
+  {{if eq (len .Proposals) 0}}
+    <div class="sec-empty">No pending post-mortem distillation proposals.</div>
+  {{end}}
+  {{range .Proposals}}
+  {{$tone := planClassTone .Class}}
+  <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}">
+    <div class="card-meta">
+      <span class="bead">{{.ID}}</span>
+      <span class="tag">{{.Kind}}</span>
+      <span class="tag {{$tone}}">C{{.Class}}{{if eq .Kind "verifier_allow"}} · operator-only{{end}}</span>
+      <span class="tag">{{.Occurrences}}x</span>
+      {{if .Signal}}<span class="tag">{{.Signal}}</span>{{end}}
+    </div>
+    <div class="card-title">{{.Summary}}</div>
+    {{if gt (len .SourceBeads) 0}}
+    <div class="card-sub">Sources: {{range $i, $b := .SourceBeads}}{{if $i}}, {{end}}<code>{{$b}}</code>{{end}}</div>
+    {{end}}
+    <pre>{{.ActionPreview}}</pre>
+    {{if gt (len .Evidence) 0}}
+    <div class="ev-card">
+      <div class="ev-title"><span>Evidence</span></div>
+      <pre>{{joinLines .Evidence}}</pre>
+    </div>
+    {{end}}
+    <div class="actions">
+      <a class="btn btn-primary" href="{{.ApprovePath}}">Review &amp; Approve →</a>
+      <a class="btn" href="{{.DismissPath}}">Dismiss</a>
+    </div>
+  </article>
+  {{end}}
+</section>
+
 <section id="ready">
   <div class="sec-head"><h2>Ready-to-Merge PRs ({{.Counts.ReadyToMerge}})</h2></div>
   {{if eq (len .ReadyToMerge) 0}}
@@ -2082,6 +2483,89 @@ pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;b
 <h1>Plan {{.Short}} approved</h1>
 <pre>{{.Message}}</pre>
 <p>Approved as {{.Operator}} from {{.Device}}.</p>
+<p><a href="/inbox">Back to Inbox</a></p>
+</body>
+</html>`))
+
+var tapDistillConfirmTmpl = template.Must(template.New("distill-confirm").Funcs(tapInboxFuncs).Parse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{if eq .Action "approve"}}Approve{{else}}Dismiss{{end}} proposal {{.Proposal.ID}}?</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;margin:1.2em auto;max-width:46rem;padding:0 12px;line-height:1.45}
+.meta{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 12px;font-size:.86rem}
+.tag{padding:2px 8px;border-radius:6px;background:#eef2f6;font-weight:700}
+.tag.crit{background:#ffebe9;color:#cf222e}
+.tag.high{background:#fff1e5;color:#bc4c00}
+.warn{background:#ffebe9;color:#cf222e;border:1px solid #cf222e;border-radius:8px;padding:10px 12px;margin:10px 0;font-size:.9rem}
+.note{background:#fff8c5;color:#9a6700;border:1px solid #d4a72c;border-radius:8px;padding:10px 12px;margin:10px 0;font-size:.9rem}
+pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;border-radius:.5em}
+input[type="text"]{width:100%;font-size:1rem;padding:.6em;border:1px solid #c9d1d9;border-radius:.5em;box-sizing:border-box}
+button{font-size:1.1em;font-weight:700;padding:.8em 1.2em;width:100%;border-radius:10px;border:none;background:#0969da;color:#fff;cursor:pointer;margin-top:12px}
+button.danger{background:#cf222e}
+button.secondary{background:#59636e}
+@media (prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}.tag{background:#21262d;color:#e6edf3}.tag.crit{background:#3d1418;color:#f85149}.tag.high{background:#3b200c;color:#f0883e}.warn{background:#3d1418;color:#f85149;border-color:#f85149}.note{background:#33260b;color:#d29922;border-color:#d29922}pre{background:#161b22;color:#e6edf3}input[type="text"]{background:#0d1117;color:#e6edf3;border-color:#30363d}a{color:#58a6ff}}
+</style>
+</head>
+<body>
+<h1>{{if eq .Action "approve"}}Approve{{else}}Dismiss{{end}} proposal {{.Proposal.ID}}?</h1>
+<div class="meta">
+  <span class="tag">{{.Proposal.Kind}}</span>
+  <span class="tag {{planClassTone .Proposal.Class}}">C{{.Proposal.Class}}</span>
+  <span class="tag">{{.Proposal.Occurrences}}x</span>
+  {{if .Proposal.Signal}}<span class="tag">{{.Proposal.Signal}}</span>{{end}}
+</div>
+<p><strong>{{.Proposal.Summary}}</strong></p>
+{{if gt (len .Proposal.SourceBeads) 0}}
+<p><strong>Source beads:</strong> {{range $i, $b := .Proposal.SourceBeads}}{{if $i}}, {{end}}<code>{{$b}}</code>{{end}}</p>
+{{end}}
+{{if and (eq .Action "approve") .VerifierAllow}}
+<div class="warn"><strong>Class 9 — Operator-only policy change:</strong> Approving adds <code>{{.Proposal.AllowCommand}}</code> to <code>[verifier] allow_commands</code>.</div>
+{{if not .CanApplyCfg}}
+<div class="note"><strong>Snippet-only approval:</strong> {{.ApplyNote}}. Confirming will record approval and show the TOML snippet without modifying <code>config.toml</code>.</div>
+{{end}}
+{{end}}
+<p><strong>Action:</strong></p>
+<pre>{{.Proposal.ActionPreview}}</pre>
+{{if gt (len .Proposal.Evidence) 0}}
+<p><strong>Evidence:</strong></p>
+<pre>{{joinLines .Proposal.Evidence}}</pre>
+{{end}}
+<form method="post" action="/inbox/distill/{{.Proposal.ID}}/{{.Action}}">
+  <input type="hidden" name="token" value="{{.Token}}">
+  {{if eq .Action "dismiss"}}
+  <p><label for="dismiss-reason"><strong>Optional reason</strong> (max {{.MaxReason}} chars):</label><br>
+  <input id="dismiss-reason" type="text" name="reason" maxlength="{{.MaxReason}}" placeholder="Why dismiss this proposal?"></p>
+  <button type="submit" class="secondary">Dismiss {{.Proposal.ID}} permanently as {{.Operator}}</button>
+  {{else if .VerifierAllow}}
+  <button type="submit" class="danger">{{if .CanApplyCfg}}Add {{.Proposal.AllowCommand}} to config.toml as {{.Operator}} (C9){{else}}Approve snippet for {{.Proposal.AllowCommand}} as {{.Operator}} (C9){{end}}</button>
+  {{else}}
+  <button type="submit">Approve &amp; apply {{.Proposal.ID}} as {{.Operator}}</button>
+  {{end}}
+</form>
+<p>You are acting as {{.Operator}} from {{.Device}} (one-time confirmation token expires {{fmtTime .Expires}}). Anything else: close this page.</p>
+<p><a href="/inbox">Back to Inbox</a></p>
+</body>
+</html>`))
+
+var tapDistillResultTmpl = template.Must(template.New("distill-result").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}}</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;margin:1.2em auto;max-width:44rem;padding:0 12px;line-height:1.45}
+pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;border-radius:.5em}
+@media (prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}pre{background:#161b22;color:#e6edf3}a{color:#58a6ff}}
+</style>
+</head>
+<body>
+<h1>{{.Title}}</h1>
+<pre>{{.Message}}</pre>
+<p>Recorded as {{.Operator}} from {{.Device}}.</p>
 <p><a href="/inbox">Back to Inbox</a></p>
 </body>
 </html>`))

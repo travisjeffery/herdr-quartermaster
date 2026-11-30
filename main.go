@@ -99,6 +99,8 @@ Usage:
   quartermaster router set worker|coordinator M...     update ordered Pi router models in config.toml and sync router.json
   quartermaster watch add|list|remove|check ...        manage declarative read-only per-bead watches evaluated by the ticker
   quartermaster schedule list|check|run ...            manage standing recurring scheduled missions ([schedules.<name>])
+  quartermaster distill scan|list|show|approve|dismiss ...
+                                                       closed-loop post-mortem distillation and compounding harness proposals
   quartermaster configure [--repo PATH] [--forge M]    first-time setup: auto-detect config, ~/.local/bin link,
                 [--tracker T] [--agent K]              agent view, and summary (M: github|auto|none; T: none|linear;
                 [--branch-prefix P] [--operator WHO]   never overwrites an existing config.toml)
@@ -308,6 +310,8 @@ func run(args []string) error {
 		return autoresearchCmd(cfg, rest, os.Stdout)
 	case "schedule":
 		return scheduleCmd(cfg, liveScheduleEnv(cfg, h.on(cfg.coordSocket())), rest, os.Stdout)
+	case "distill":
+		return distillCmd(cfg, liveDistillEnv(cfg), rest, os.Stdout)
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	kind := fs.String("agent", "", "agent kind: claude, codex, muse, pi, agy or auto")
