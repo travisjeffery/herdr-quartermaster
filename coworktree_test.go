@@ -8,8 +8,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func captureCowWarnings(t *testing.T) *bytes.Buffer {
@@ -38,6 +41,50 @@ func stubCowLookPath(t *testing.T, fn func(string) (string, error)) {
 		cowLookPath = prev
 		cowTestMu.Unlock()
 	})
+}
+
+func stubCoworktreeTimeouts(t *testing.T, add, grace, pipe time.Duration) {
+	t.Helper()
+	cowTestMu.Lock()
+	prevAdd, prevGrace, prevPipe := coworktreeAddTimeout, coworktreeKillGrace, coworktreePipeGrace
+	coworktreeAddTimeout, coworktreeKillGrace, coworktreePipeGrace = add, grace, pipe
+	cowTestMu.Unlock()
+	t.Cleanup(func() {
+		cowTestMu.Lock()
+		coworktreeAddTimeout, coworktreeKillGrace, coworktreePipeGrace = prevAdd, prevGrace, prevPipe
+		cowTestMu.Unlock()
+	})
+}
+
+// requirePIDGone fails the test if the process whose pid is in pidFile is still
+// alive shortly after the call, killing it so it doesn't outlive the test.
+func requirePIDGone(t *testing.T, pidFile string) {
+	t.Helper()
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid pid %q", b)
+	}
+	for range 600 {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+	t.Fatalf("pid %d survived the timed-out git coworktree add", pid)
+}
+
+func gitOut(t *testing.T, repo string, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func initTempGitRepo(t *testing.T, dir string) {
@@ -816,8 +863,10 @@ func TestWorktreeIncludesSafetyAndCloning(t *testing.T) {
 }
 
 func TestCowCloneArgsAndFallback(t *testing.T) {
+	// cp --reflink=auto already falls back to a regular copy, so Linux has no
+	// second cp.
 	prim, fb := cowCloneArgs("linux", "/src", "/dst")
-	if !slices.Equal(prim, []string{"--reflink=auto", "-a", "--", "/src", "/dst"}) || !slices.Equal(fb, []string{"-a", "--", "/src", "/dst"}) {
+	if !slices.Equal(prim, []string{"--reflink=auto", "-a", "--", "/src", "/dst"}) || fb != nil {
 		t.Fatalf("linux args = %v / %v", prim, fb)
 	}
 	prim, fb = cowCloneArgs("darwin", "/src", "/dst")
@@ -864,6 +913,305 @@ exec ` + shellQuote(realCP) + ` "$@"
 	cpLines := logLines(t, dir, "cp")
 	if len(cpLines) != 2 || !strings.HasPrefix(cpLines[0], "-c -a -- ") || !strings.HasPrefix(cpLines[1], "-a -- ") {
 		t.Fatalf("unexpected cp fallback invocations: %v", cpLines)
+	}
+}
+
+func TestCowClonePathLinuxRunsCPOnceOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cpScript := `#!/bin/sh
+echo "$*" >> "$LOG/cp.log"
+echo "cp: simulated copy failure" >&2
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(fakeBin, "cp"), []byte(cpScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOG", dir)
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	src := filepath.Join(dir, "src.txt")
+	if err := os.WriteFile(src, []byte("payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := cowClonePath(context.Background(), "linux", src, filepath.Join(dir, "dst.txt"))
+	if err == nil || !strings.Contains(err.Error(), "simulated copy failure") {
+		t.Fatalf("cowClonePath linux = %v, want the cp failure", err)
+	}
+	cpLines := logLines(t, dir, "cp")
+	if len(cpLines) != 1 || !strings.HasPrefix(cpLines[0], "--reflink=auto -a -- ") {
+		t.Fatalf("want exactly one cp --reflink=auto invocation, got %v", cpLines)
+	}
+}
+
+func TestRunGitCoworktreeAddTimeoutBoundsHungGrandchild(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		trap string
+	}{
+		{name: "group exits on SIGTERM"},
+		{name: "group ignoring SIGTERM gets SIGKILL", trap: "trap '' TERM"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			repo := filepath.Join(base, "repo")
+			initTempGitRepo(t, repo)
+			binDir := filepath.Join(base, "bin")
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// The grandchild inherits stdout and stderr, so it holds the pipes
+			// open for as long as it lives.
+			cowScript := "#!/bin/sh\n" + tc.trap + `
+sleep 600 &
+echo $! > "$LOG/grandchild.pid"
+wait
+`
+			if err := os.WriteFile(filepath.Join(binDir, "git-coworktree"), []byte(cowScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("LOG", base)
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			stubCoworktreeTimeouts(t, 0, 300*time.Millisecond, time.Second)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			type result struct{ err error }
+			done := make(chan result, 1)
+			start := time.Now()
+			go func() {
+				_, err := runGitCoworktreeAdd(ctx, repo, filepath.Join(base, "wt"), "feat/hang", "main", false)
+				done <- result{err}
+			}()
+			var res result
+			select {
+			case res = <-done:
+			case <-time.After(20 * time.Second):
+				requirePIDGone(t, filepath.Join(base, "grandchild.pid"))
+				t.Fatal("runGitCoworktreeAdd did not return after its timeout")
+			}
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				t.Fatalf("timed-out add took %s", elapsed)
+			}
+			if !errors.Is(res.err, context.DeadlineExceeded) {
+				t.Fatalf("err = %v, want it to wrap context.DeadlineExceeded", res.err)
+			}
+			requirePIDGone(t, filepath.Join(base, "grandchild.pid"))
+		})
+	}
+}
+
+// A fake git-coworktree for the add-failure tests. It is called as
+// `git-coworktree add -b <branch> <path> <base>`.
+const (
+	// The add registers the worktree locked as initializing, as
+	// git-coworktree does, then hangs ignoring SIGTERM with a grandchild
+	// holding the pipes, so only SIGKILL stops it and the lock stays.
+	cowHangsAfterRegistering = `#!/bin/sh
+trap '' TERM
+echo "$*" >> "$LOG/coworktree.log"
+shift
+git worktree add --no-checkout --lock --reason initializing "$@" >/dev/null 2>&1 || exit 1
+sleep 600 &
+echo $! > "$LOG/grandchild.pid"
+wait
+`
+	// Populating fails after git created the branch; the worktree is gone and
+	// the branch stays, as with git-coworktree.
+	cowFailsLeavingBranch = `#!/bin/sh
+echo "$*" >> "$LOG/coworktree.log"
+git branch "$3" "$5" || exit 1
+echo "populate failed" >&2
+exit 1
+`
+	// As cowFailsLeavingBranch, but the branch ends up off its start commit.
+	cowFailsLeavingMovedBranch = `#!/bin/sh
+echo "$*" >> "$LOG/coworktree.log"
+git branch "$3" "$5" || exit 1
+c=$(git commit-tree "$5^{tree}" -p "$5" -m moved) || exit 1
+git update-ref "refs/heads/$3" "$c" || exit 1
+echo "$c" > "$LOG/moved.oid"
+echo "populate failed" >&2
+exit 1
+`
+	// The add fails leaving the worktree registered, unlocked, at the target.
+	cowFailsLeavingWorktree = `#!/bin/sh
+echo "$*" >> "$LOG/coworktree.log"
+shift
+git worktree add "$@" >/dev/null 2>&1 || exit 1
+echo "post-checkout hook failed" >&2
+exit 1
+`
+	// The add fails leaving a worktree for the branch somewhere other than
+	// the target, which the cleanup does not remove.
+	cowFailsLeavingWorktreeElsewhere = `#!/bin/sh
+echo "$*" >> "$LOG/coworktree.log"
+git worktree add -b "$3" "$4-elsewhere" "$5" >/dev/null 2>&1 || exit 1
+echo "populate failed" >&2
+exit 1
+`
+)
+
+func TestDispatchCowAutoTimeoutCleansUpAndFallsBack(t *testing.T) {
+	binDir, repo, wtRoot := setupCowDispatchHarness(t, cowHangsAfterRegistering)
+	warns := captureCowWarnings(t)
+	stubCoworktreeTimeouts(t, 500*time.Millisecond, 300*time.Millisecond, time.Second)
+
+	cfg := defaultConfig()
+	cfg.BranchPrefix = "alice/"
+	cfg.Repo = repo
+	cfg.Worktrees = WorktreesConfig{Cow: worktreeCowAuto, Directory: wtRoot}
+
+	t.Setenv("FAKE_BEAD", `[{"id":"task-10","title":"Hung add","status":"open"}]`)
+	start := time.Now()
+	msg, err := dispatch(cfg, newHerdr(), "task-10", DispatchOpts{})
+	if elapsed := time.Since(start); elapsed > 15*time.Second {
+		t.Fatalf("dispatch with a hung git-coworktree took %s", elapsed)
+	}
+	if err != nil {
+		t.Fatalf("dispatch: %v (warnings: %s)", err, warns.String())
+	}
+	requirePIDGone(t, filepath.Join(binDir, "grandchild.pid"))
+	if !strings.Contains(msg, "w9:p1") {
+		t.Fatalf("dispatch msg = %q, want w9:p1 from herdr worktree create", msg)
+	}
+	if !strings.Contains(warns.String(), "timed out after 500ms") {
+		t.Fatalf("warnings = %q, want the timeout", warns.String())
+	}
+	target := filepath.Join(wtRoot, "my-app", "alice-task-10-hung-add")
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the killed add's worktree %s should be removed, lstat err=%v", target, err)
+	}
+	list := gitOut(t, repo, "worktree", "list", "--porcelain")
+	if strings.Contains(list, "initializing") || strings.Contains(list, target) {
+		t.Fatalf("worktree list still has the killed add's worktree:\n%s", list)
+	}
+	legacy := filepath.Join(os.Getenv("FAKE_LEGACY_WT_ROOT"), "alice-task-10-hung-add")
+	if got := gitOut(t, legacy, "rev-parse", "--abbrev-ref", "HEAD"); got != "alice/task-10-hung-add" {
+		t.Fatalf("fallback worktree is on %q", got)
+	}
+}
+
+func TestDispatchCowFailedAddCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		script string
+		mode   string
+		// wantMsg is the pane dispatch reports; empty means dispatch fails.
+		wantMsg  string
+		wantErr  string
+		wantWarn string
+	}{
+		{
+			name:     "branch created by add -b is deleted so the fallback can create it",
+			script:   cowFailsLeavingBranch,
+			mode:     worktreeCowAuto,
+			wantMsg:  "w9:p1",
+			wantWarn: "populate failed",
+		},
+		{
+			name:     "worktree left at the target is removed before the fallback",
+			script:   cowFailsLeavingWorktree,
+			mode:     worktreeCowAuto,
+			wantMsg:  "w9:p1",
+			wantWarn: "post-checkout hook failed",
+		},
+		{
+			name:    "worktree left elsewhere stops the fallback",
+			script:  cowFailsLeavingWorktreeElsewhere,
+			mode:    worktreeCowAuto,
+			wantErr: "not falling back to herdr worktree create",
+		},
+		{
+			name:    "always mode still cleans up before failing closed",
+			script:  cowFailsLeavingWorktree,
+			mode:    worktreeCowAlways,
+			wantErr: "post-checkout hook failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir, repo, wtRoot := setupCowDispatchHarness(t, tc.script)
+			warns := captureCowWarnings(t)
+
+			cfg := defaultConfig()
+			cfg.BranchPrefix = "alice/"
+			cfg.Repo = repo
+			cfg.Worktrees = WorktreesConfig{Cow: tc.mode, Directory: wtRoot}
+
+			const branch = "alice/task-11-failed-add"
+			t.Setenv("FAKE_BEAD", `[{"id":"task-11","title":"Failed add","status":"open"}]`)
+			msg, err := dispatch(cfg, newHerdr(), "task-11", DispatchOpts{})
+			cowLines := logLines(t, binDir, "coworktree")
+			if len(cowLines) != 1 || !strings.HasPrefix(cowLines[0], "add -b "+branch+" ") {
+				t.Fatalf("coworktree calls = %v", cowLines)
+			}
+			target := filepath.Join(wtRoot, "my-app", "alice-task-11-failed-add")
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("dispatch err = %v, want %q", err, tc.wantErr)
+				}
+				if hasLine(logLines(t, binDir, "herdr"), "worktree ") {
+					t.Fatalf("a failed add must not create or open a worktree in herdr:\n%s", strings.Join(logLines(t, binDir, "herdr"), "\n"))
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("dispatch: %v (warnings: %s)", err, warns.String())
+				}
+				if !strings.Contains(msg, tc.wantMsg) {
+					t.Fatalf("dispatch msg = %q, want %s from herdr worktree create", msg, tc.wantMsg)
+				}
+				if !strings.Contains(warns.String(), tc.wantWarn) {
+					t.Fatalf("warnings = %q, want %q", warns.String(), tc.wantWarn)
+				}
+				legacy := filepath.Join(os.Getenv("FAKE_LEGACY_WT_ROOT"), "alice-task-11-failed-add")
+				if got := gitOut(t, legacy, "rev-parse", "--abbrev-ref", "HEAD"); got != branch {
+					t.Fatalf("fallback worktree is on %q, want %q", got, branch)
+				}
+			}
+			if tc.script == cowFailsLeavingWorktreeElsewhere {
+				return
+			}
+			if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the failed add's worktree %s should be removed, lstat err=%v", target, err)
+			}
+			if list := gitOut(t, repo, "worktree", "list", "--porcelain"); strings.Contains(list, target) {
+				t.Fatalf("worktree list still has the failed add's worktree:\n%s", list)
+			}
+			if tc.mode == worktreeCowAlways {
+				if out, err := exec.Command("git", "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch).CombinedOutput(); err == nil {
+					t.Fatalf("the branch the failed add created should be deleted: %s", out)
+				}
+			}
+		})
+	}
+}
+
+func TestDispatchCowFailedAddKeepsMovedBranch(t *testing.T) {
+	binDir, repo, wtRoot := setupCowDispatchHarness(t, cowFailsLeavingMovedBranch)
+	warns := captureCowWarnings(t)
+
+	cfg := defaultConfig()
+	cfg.BranchPrefix = "alice/"
+	cfg.Repo = repo
+	cfg.Worktrees = WorktreesConfig{Cow: worktreeCowAuto, Directory: wtRoot}
+
+	const branch = "alice/task-12-moved-branch"
+	t.Setenv("FAKE_BEAD", `[{"id":"task-12","title":"Moved branch","status":"open"}]`)
+	if _, err := dispatch(cfg, newHerdr(), "task-12", DispatchOpts{}); err != nil {
+		t.Fatalf("dispatch: %v (warnings: %s)", err, warns.String())
+	}
+	moved, err := os.ReadFile(filepath.Join(binDir, "moved.oid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gitOut(t, repo, "rev-parse", "refs/heads/"+branch); got != strings.TrimSpace(string(moved)) {
+		t.Fatalf("branch %s = %s, want it kept at %s", branch, got, moved)
+	}
+	if !strings.Contains(warns.String(), "keeping branch "+branch) {
+		t.Fatalf("warnings = %q, want the kept branch named", warns.String())
 	}
 }
 
