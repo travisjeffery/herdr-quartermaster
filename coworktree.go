@@ -651,6 +651,11 @@ func deleteBranchAt(ctx context.Context, repo, branch, oid string) {
 // whole tree gets its own process group, which ctx ending signals as one:
 // SIGTERM first, which git-coworktree catches to remove the worktree it was
 // populating, then SIGKILL after coworktreeKillGrace.
+//
+// Its own group is also outside the terminal's foreground group, so Ctrl-C on
+// an interactive dispatch stops quartermaster but not the add. That add then
+// finishes and unlocks its worktree, and the next dispatch of the bead reopens
+// it as an existing worktree.
 func runGitCoworktreeAdd(ctx context.Context, repo, targetPath, branch, baseRef string, branchExists bool) (string, error) {
 	args := []string{"-C", repo, "coworktree", "add"}
 	if branchExists {
@@ -693,8 +698,10 @@ func runGitCoworktreeAdd(ctx context.Context, repo, targetPath, branch, baseRef 
 	}
 	if cmd.Process != nil {
 		// Nothing the failed add started may keep running into the cleanup that
-		// follows. Wait has only just reaped git, so the group ID cannot have
-		// been reused yet.
+		// follows. While any member is alive it pins the group ID, so the
+		// kill reaches only this group; with none left, the ID could be reused
+		// only after a full PID wrap in the instant since Wait reaped git, and
+		// the kill otherwise finds no group (ESRCH).
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
