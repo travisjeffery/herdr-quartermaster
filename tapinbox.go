@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -784,11 +783,6 @@ func (s *tapServer) distillEnvForTap() distillEnv {
 	return env
 }
 
-func distillTapBindingHash(p DistillProposal, applyCfg bool) string {
-	sum := sha256.Sum256([]byte(distillActionHash(p) + "|" + strconv.FormatBool(applyCfg)))
-	return hex.EncodeToString(sum[:8])
-}
-
 func (s *tapServer) handleInboxDistill(w http.ResponseWriter, r *http.Request) {
 	ident, ok := s.requireAuth(w, r, "", false)
 	if !ok {
@@ -920,50 +914,40 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 
-	store, _, err := loadDistillStore()
-	if err != nil {
-		s.refuse(w, http.StatusInternalServerError, "", "could not read proposals: "+err.Error())
-		return
-	}
-	idx, err := resolveDistillProposalIndex(store.Proposals, id)
-	if err != nil {
-		s.refuse(w, http.StatusNotFound, "", err.Error())
-		return
-	}
-	p := store.Proposals[idx]
-	if p.Status != distillStatusPending {
-		s.refuse(w, http.StatusConflict, "", fmt.Sprintf("proposal %s is no longer pending (%s)", p.ID, p.Status))
-		return
-	}
 	dEnv := s.distillEnvForTap()
-	applyCfg := false
-	if action == "approve" && p.Kind == distillKindVerifierAllow {
-		applyCfg, _ = verifierAllowConfigEligible(dEnv.cfgPath())
-	}
-	if distillTapBindingHash(p, applyCfg) != claims.ActionHash {
-		s.refuse(w, http.StatusConflict, "", fmt.Sprintf("proposal %s or verifier eligibility changed since the confirm page was loaded", p.ID))
-		return
-	}
-
 	op := s.fullCfg.operatorName()
 	via := "tap (device " + ident.Device + ")"
 
 	var title, message string
 	if action == "approve" {
-		res, err := distillApprove(dEnv, p.ID, op, via, applyCfg)
+		res, err := distillApproveChecked(dEnv, id, op, via, false, claims.ActionHash)
 		if err != nil {
-			s.refuse(w, http.StatusInternalServerError, "", "proposal approval failed: "+err.Error())
+			status := http.StatusInternalServerError
+			switch {
+			case errors.Is(err, errDistillChanged):
+				status = http.StatusConflict
+			case strings.Contains(err.Error(), "not found"):
+				status = http.StatusNotFound
+			}
+			s.refuse(w, status, "", "proposal approval failed: "+err.Error())
 			return
 		}
-		title = "Proposal " + p.ID + " approved"
+		title = "Proposal " + res.Proposal.ID + " approved"
 		message = strings.TrimSpace(res.Message)
 	} else {
-		dismissed, err := distillDismiss(dEnv, p.ID, reason, op, via)
+		dismissed, err := distillDismissChecked(dEnv, id, reason, op, via, claims.ActionHash)
 		if err != nil {
-			s.refuse(w, http.StatusInternalServerError, "", "proposal dismissal failed: "+err.Error())
+			status := http.StatusInternalServerError
+			switch {
+			case errors.Is(err, errDistillChanged):
+				status = http.StatusConflict
+			case strings.Contains(err.Error(), "not found"):
+				status = http.StatusNotFound
+			}
+			s.refuse(w, status, "", "proposal dismissal failed: "+err.Error())
 			return
 		}
-		title = "Proposal " + p.ID + " dismissed"
+		title = "Proposal " + dismissed.ID + " dismissed"
 		message = "Dismissed " + dismissed.ID
 		if dismissed.DismissReason != "" {
 			message += " (" + dismissed.DismissReason + ")"
@@ -977,7 +961,7 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 		Operator string
 		Device   string
 		Message  string
-	}{Title: title, ID: p.ID, Operator: op, Device: ident.Device, Message: message}
+	}{Title: title, ID: id, Operator: op, Device: ident.Device, Message: message}
 	if err := tapDistillResultTmpl.Execute(&buf, data); err != nil {
 		tapPage(w, http.StatusOK, title, message)
 		return

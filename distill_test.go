@@ -1277,11 +1277,17 @@ func TestCanonicalVerifierAllowCandidate(t *testing.T) {
 		want string
 	}{
 		{"cf zones get", "cf zones get"},
+		{"cf zones get zone-abcdef123", "cf zones get"},
 		{"kubectl logs", "kubectl logs"},
+		{"kubectl logs my-pod-7f9b8c", "kubectl logs"},
+		{"kubectl -n app logs my-pod-7f9b8c", "kubectl -n app logs"},
 		{"dig example.com", "dig"},
 		{"aws --profile viewer ec2 describe-instances", "aws --profile viewer ec2 describe-instances"},
 		{"aws --profile viewer ec2 describe-instances --instance-ids i-12345", "aws --profile viewer ec2 describe-instances"},
-		{"helm status", "helm status"},
+		{"aws --profile viewer ec2 describe-instances --instance-ids=i-12345", "aws --profile viewer ec2 describe-instances"},
+		{"aws --profile=viewer ec2 describe-instances --instance-ids=i-12345", "aws --profile=viewer ec2 describe-instances"},
+		{"aws --profile viewer * describe-*", "aws --profile viewer * describe-*"},
+		{"helm status my-release", "helm status"},
 	}
 	for _, tc := range good {
 		got, ok := canonicalVerifierAllowCandidate(tc.raw)
@@ -1405,5 +1411,273 @@ func TestDistillEscalationsFallbackAndDisabledGuards(t *testing.T) {
 	}
 	if r := inboxRequest(sOn, http.MethodDelete, "/inbox/distill/"+res.Proposals[0].ID+"/approve", "", tapPhoneAddr); r.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("DELETE method = %d, want 405", r.Code)
+	}
+}
+
+func TestDistillCIRerunRealJournalGrouping(t *testing.T) {
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	env := distillEnv{
+		cfg: defaultConfig(),
+		now: func() time.Time { return now },
+		readJournal: func(time.Time) ([]journalRecord, error) {
+			return []journalRecord{
+				// Real cirerun.go rerun 1/2 + 2/2 + exhausted for unit-tests -> MUST group into 1 proposal (3x).
+				{
+					At:     now.Add(-4 * time.Hour),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-1",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #42 at abcdef123456 (1/2, run 5001) — matched transient CI flake: unit-tests (spot preempted)",
+				},
+				{
+					At:     now.Add(-3 * time.Hour),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-1",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #42 at abcdef123456 (2/2, runs 5001, 5002) — matched transient CI flake: unit-tests (exit code 137)",
+				},
+				{
+					At:     now.Add(-2 * time.Hour),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-1",
+					Class:  3,
+					Action: "exhausted",
+					Pass:   false,
+					Text:   "PR #42 checks failing: unit-tests (CI auto-rerun 2/2 exhausted)",
+				},
+				// Unrelated job on attempt 1/2 -> MUST NOT collide with unit-tests and stays below min_occurrences=2.
+				{
+					At:     now.Add(-90 * time.Minute),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-2",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #99 at 112233445566 (1/2, run 6001) — matched transient CI flake: integration-tests (lost communication)",
+				},
+				// Matrix job with parenthesized platform name: rerun + exhausted MUST group together (2x).
+				{
+					At:     now.Add(-60 * time.Minute),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-3",
+					Class:  3,
+					Action: "rerun",
+					Pass:   true,
+					Text:   "AUTO: [ticker L5 C3] reran failed CI jobs for PR #77 at 998877665544 (1/1, run 7001) — matched transient CI flake: test (ubuntu-latest) (spot preempted)",
+				},
+				{
+					At:     now.Add(-45 * time.Minute),
+					Kind:   journalCIRerun,
+					Bead:   "task-ci-3",
+					Class:  3,
+					Action: "exhausted",
+					Pass:   false,
+					Text:   "PR #77 checks failing: test (ubuntu-latest) (CI auto-rerun 1/1 exhausted)",
+				},
+			}, nil
+		},
+	}
+
+	res, err := distillScan(env, since, 2)
+	if err != nil {
+		t.Fatalf("distillScan failed: %v", err)
+	}
+	if len(res.Proposals) != 2 {
+		t.Fatalf("expected exactly 2 checks_failing proposals (unit-tests 3x, test ubuntu-latest 2x), got %d: %+v", len(res.Proposals), res.Proposals)
+	}
+	byKey := map[string]DistillProposal{}
+	for _, p := range res.Proposals {
+		byKey[p.NormalizedKey] = p
+		if strings.Contains(strings.ToLower(p.Summary), "auto:") || strings.Contains(strings.ToLower(p.Summary), "ticker") {
+			t.Errorf("proposal summary leaked AUTO boilerplate: %q", p.Summary)
+		}
+		if strings.Contains(strings.ToLower(p.NormalizedKey), "integration-tests") {
+			t.Errorf("single-occurrence integration-tests should not have surfaced: %+v", p)
+		}
+	}
+	unitProp, ok := byKey["checks-failing:unit-tests"]
+	if !ok || unitProp.Occurrences != 3 || !strings.Contains(unitProp.Summary, "unit-tests") {
+		t.Fatalf("unit-tests proposal = %+v (found=%v), want 3x grouped across 1/2, 2/2, exhausted", unitProp, ok)
+	}
+	matrixProp, ok := byKey["checks-failing:test ubuntu-latest"]
+	if !ok || matrixProp.Occurrences != 2 {
+		t.Fatalf("matrix job proposal = %+v (found=%v), want 2x grouped across rerun + exhausted", matrixProp, ok)
+	}
+}
+
+func TestDistillReviewLoopRetainedPassedHeadSHA(t *testing.T) {
+	setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 21, 30, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+
+	env := distillEnv{
+		cfg: defaultConfig(),
+		now: func() time.Time { return now },
+		listReviewLoops: func() ([]ReviewLoopState, error) {
+			return []ReviewLoopState{
+				// Case 1: Round 1 passed (PassedHeadSHA retained), follow-up Round 2 got cannot_merge on open bead -> MUST NOT extract.
+				{
+					Version:       1,
+					Bead:          "task-open-regressed",
+					State:         reviewStateChanges,
+					PassedHeadSHA: sha1,
+					LastHeadSHA:   sha2,
+					UpdatedAt:     now.Add(-time.Hour),
+					Rounds: []ReviewRound{
+						{Round: 1, HeadSHA: sha1, Verdict: reviewVerdictCanMerge, VerdictAt: now.Add(-3 * time.Hour)},
+						{
+							Round:     2,
+							HeadSHA:   sha2,
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-time.Hour),
+							Findings:  []ReviewFinding{{File: "regressed.go", Summary: "Unresolved follow-up defect"}},
+						},
+					},
+				},
+				// Case 2: Round 1 cannot_merge -> Round 2 can_merge -> Round 3 cannot_merge on open bead.
+				// Round 1 WAS resolved by Round 2 (extract); Round 3 is unresolved (MUST NOT extract).
+				{
+					Version:       1,
+					Bead:          "task-open-mixed",
+					State:         reviewStateChanges,
+					PassedHeadSHA: sha2,
+					LastHeadSHA:   sha3,
+					UpdatedAt:     now.Add(-30 * time.Minute),
+					Rounds: []ReviewRound{
+						{
+							Round:     1,
+							HeadSHA:   sha1,
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-4 * time.Hour),
+							Findings:  []ReviewFinding{{File: "fixed.go", Summary: "Resolved round 1 defect"}},
+						},
+						{Round: 2, HeadSHA: sha2, Verdict: reviewVerdictCanMerge, VerdictAt: now.Add(-2 * time.Hour)},
+						{
+							Round:     3,
+							HeadSHA:   sha3,
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-30 * time.Minute),
+							Findings:  []ReviewFinding{{File: "stillopen.go", Summary: "Unresolved round 3 defect"}},
+						},
+					},
+				},
+				// Case 3: Closed bead whose final round was cannot_merge (merged/closed) -> extract.
+				{
+					Version:     1,
+					Bead:        "task-closed-override",
+					State:       reviewStateChanges,
+					LastHeadSHA: sha1,
+					UpdatedAt:   now.Add(-2 * time.Hour),
+					Rounds: []ReviewRound{
+						{
+							Round:     1,
+							HeadSHA:   sha1,
+							Verdict:   reviewVerdictCannotMerge,
+							VerdictAt: now.Add(-2 * time.Hour),
+							Findings:  []ReviewFinding{{File: "closed.go", Summary: "Closed bead finding"}},
+						},
+					},
+				},
+			}, nil
+		},
+		listClosed: func(time.Time) ([]Bead, error) {
+			return []Bead{
+				{ID: "task-closed-override", Status: StatusClosed, ClosedAt: now.Add(-1 * time.Hour)},
+			}, nil
+		},
+	}
+
+	res, err := distillScan(env, since, 2)
+	if err != nil {
+		t.Fatalf("distillScan failed: %v", err)
+	}
+	if len(res.Proposals) != 2 {
+		t.Fatalf("expected 2 resolved review findings (fixed.go + closed.go), got %d: %+v", len(res.Proposals), res.Proposals)
+	}
+	for _, p := range res.Proposals {
+		if strings.Contains(p.Summary, "regressed.go") || strings.Contains(p.Summary, "stillopen.go") {
+			t.Errorf("unresolved cannot_merge finding was falsely extracted despite retained PassedHeadSHA: %+v", p)
+		}
+	}
+}
+
+func TestVerifierAllowConfigEligibleDottedKeyAndAtomicBindingCheck(t *testing.T) {
+	_, cfgDir := setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 22, 0, 0, 0, time.UTC)
+
+	// 1. Dotted verifier.mode = "live-readonly" must report CanApplyCfg=false on GET
+	//    so GET confirm matches applyVerifierAllowConfig's fail-closed rejection.
+	dottedCfgPath := filepath.Join(cfgDir, "config.toml")
+	dottedTOML := "repo = \"/tmp/r\"\noperator = \"alice\"\nverifier.mode = \"live-readonly\"\n[tap]\nenabled = true\ndevices = [\"iphone181\"]\n"
+	if err := os.WriteFile(dottedCfgPath, []byte(dottedTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := verifierAllowConfigEligible(dottedCfgPath); ok || !strings.Contains(why, "[verifier] table") {
+		t.Fatalf("verifierAllowConfigEligible(dotted) = (%v, %q), want (false, table hint)", ok, why)
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowProp := DistillProposal{
+		ID:            distillProposalID(distillKindVerifierAllow, "verifier-allow:cf zones get"),
+		Kind:          distillKindVerifierAllow,
+		Status:        distillStatusPending,
+		Class:         9,
+		Signal:        "verifier_policy",
+		NormalizedKey: "verifier-allow:cf zones get",
+		Summary:       `Allow "cf zones get"`,
+		Occurrences:   2,
+		FirstSeen:     now,
+		LastSeen:      now,
+		Action:        DistillAction{AllowCommand: "cf zones get"},
+	}
+	if err := saveDistillStore(DistillStore{Version: 1, Proposals: []DistillProposal{allowProp}}); err != nil {
+		t.Fatal(err)
+	}
+
+	dEnv := distillEnv{
+		cfg:        cfg,
+		now:        func() time.Time { return now },
+		configPath: func() string { return dottedCfgPath },
+		journal:    appendJournal,
+	}
+	s := newTestInboxServer(t, cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:     func() ([]Bead, error) { return nil, nil },
+		agents:     func() ([]Agent, error) { return nil, nil },
+		loadState:  func() TickerState { return TickerState{} },
+		loadSnooze: func() SnoozeState { return SnoozeState{} },
+		distill:    &dEnv,
+	}, "iphone181")
+	s.now = func() time.Time { return now }
+
+	getRec := inboxRequest(s, http.MethodGet, "/inbox/distill/"+allowProp.ID+"/approve", "", tapPhoneAddr)
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "Snippet-only approval") {
+		t.Fatalf("GET confirm with dotted verifier.mode should advertise snippet-only approval: code=%d\n%s", getRec.Code, getRec.Body.String())
+	}
+
+	// 2. Atomic binding check inside lockDistill rejects mismatched hash without mutating state.
+	if _, err := distillApproveChecked(dEnv, allowProp.ID, "alice", "tap (device iphone181)", false, "deadbeefdeadbeef"); !errors.Is(err, errDistillChanged) {
+		t.Fatalf("distillApproveChecked mismatch = %v, want errDistillChanged", err)
+	}
+	if _, err := distillDismissChecked(dEnv, allowProp.ID, "no", "alice", "tap (device iphone181)", "deadbeefdeadbeef"); !errors.Is(err, errDistillChanged) {
+		t.Fatalf("distillDismissChecked mismatch = %v, want errDistillChanged", err)
+	}
+	// Proposal must still be pending and config.toml untouched.
+	st, _, err := loadDistillStore()
+	if err != nil || len(st.Proposals) != 1 || st.Proposals[0].Status != distillStatusPending {
+		t.Fatalf("proposal mutated despite binding mismatch: %+v (err=%v)", st.Proposals, err)
 	}
 }

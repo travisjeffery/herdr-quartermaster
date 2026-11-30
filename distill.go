@@ -59,24 +59,35 @@ const (
 )
 
 var (
-	errDistill         = errors.New("distill")
-	distillIDRE        = regexp.MustCompile(`^dp-[0-9a-f]{12}$`)
-	distillLessonKeyRE = regexp.MustCompile(`^\[([a-z0-9][a-z0-9_-]{1,62})\]\s+(.+)$`)
-	distillLessonRE    = regexp.MustCompile(`(?i)^(?:remember|lesson)\s*:\s*(.+)$`)
-	distillPolicyTagRE = regexp.MustCompile(`\[policy-blocked:\s*([^\]]+)\]`)
-	distillCmdWrapRE   = regexp.MustCompile(`(?i)^command\((.+)\)$`)
-	distillURLQueryRE  = regexp.MustCompile(`(?i)(https?://[^\s<>"'\x60)?#]+)\?[^\s<>"'\x60)#]+`)
-	distillSHARefRE    = regexp.MustCompile(`@[0-9a-f]{7,40}\b`)
-	distillHexHashRE   = regexp.MustCompile(`\b[0-9a-f]{12,40}\b`)
-	distillPRNumRE     = regexp.MustCompile(`(?i)\bpr\s*#\d+\b`)
-	distillRoundNumRE  = regexp.MustCompile(`(?i)\bround\s+\d+/\d+\b`)
-	distillRunNumRE    = regexp.MustCompile(`(?i)\brun\s+#?\d+\b`)
-	distillAttemptRE   = regexp.MustCompile(`(?i)\battempt\s+\d+(?:/\d+)?\b`)
-	distillLineColRE   = regexp.MustCompile(`:\d+(?::\d+)?\b`)
-	distillTimestampRE = regexp.MustCompile(`(?i)\b\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?\b`)
-	distillCountRunRE  = regexp.MustCompile(`(?i)\b\d+\s+times?\s+running\b`)
-	distillNormKeepRE  = regexp.MustCompile(`[^a-z0-9._/\- ]+`)
-	distillSlugStripRE = regexp.MustCompile(`[^a-z0-9]+`)
+	errDistill               = errors.New("distill")
+	errDistillChanged        = errors.New("proposal changed since confirmation")
+	distillIDRE              = regexp.MustCompile(`^dp-[0-9a-f]{12}$`)
+	distillLessonKeyRE       = regexp.MustCompile(`^\[([a-z0-9][a-z0-9_-]{1,62})\]\s+(.+)$`)
+	distillLessonRE          = regexp.MustCompile(`(?i)^(?:remember|lesson)\s*:\s*(.+)$`)
+	distillPolicyTagRE       = regexp.MustCompile(`\[policy-blocked:\s*([^\]]+)\]`)
+	distillCmdWrapRE         = regexp.MustCompile(`(?i)^command\((.+)\)$`)
+	distillURLQueryRE        = regexp.MustCompile(`(?i)(https?://[^\s<>"'\x60)?#]+)\?[^\s<>"'\x60)#]+`)
+	distillSHARefRE          = regexp.MustCompile(`@[0-9a-f]{7,40}\b`)
+	distillHexHashRE         = regexp.MustCompile(`\b[0-9a-f]{12,40}\b`)
+	distillPRNumRE           = regexp.MustCompile(`(?i)\bpr\s*#\d+\b`)
+	distillRoundNumRE        = regexp.MustCompile(`(?i)\bround\s+\d+/\d+\b`)
+	distillRunNumRE          = regexp.MustCompile(`(?i)\brun\s+#?\d+\b`)
+	distillRerunNumRE        = regexp.MustCompile(`(?i)\brerun\s+#?\d+\b`)
+	distillRunsListRE        = regexp.MustCompile(`(?i)\bruns?\s+\d+(?:\s*,\s*\d+)*\b`)
+	distillRatioRE           = regexp.MustCompile(`\b\d+/\d+\b`)
+	distillCIRerunCounterRE  = regexp.MustCompile(`(?i)\(\s*\d+/\d+\s*,\s*runs?\s+\d+(?:\s*,\s*\d+)*\s*\)`)
+	distillCIExhaustedRE     = regexp.MustCompile(`(?i)\s*\(CI auto-rerun\s+\d+/\d+\s+exhausted\)`)
+	distillCIChecksFailPfxRE = regexp.MustCompile(`(?i)^PR\s*#\d+\s+checks\s+failing:\s*`)
+	distillCIFlakeMatchPfxRE = regexp.MustCompile(`(?i)^matched\s+transient\s+CI\s+flake:\s*`)
+	distillCITrailingMoreRE  = regexp.MustCompile(`\s*\(\+\d+\s+more\)$`)
+	distillCITrailingParenRE = regexp.MustCompile(`\s*\([^)]*\)$`)
+	distillAtHexRE           = regexp.MustCompile(`(?i)\bat\s+[0-9a-f]{7,40}\b`)
+	distillAttemptRE         = regexp.MustCompile(`(?i)\battempt\s+\d+(?:/\d+)?\b`)
+	distillLineColRE         = regexp.MustCompile(`:\d+(?::\d+)?\b`)
+	distillTimestampRE       = regexp.MustCompile(`(?i)\b\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?\b`)
+	distillCountRunRE        = regexp.MustCompile(`(?i)\b\d+\s+times?\s+running\b`)
+	distillNormKeepRE        = regexp.MustCompile(`[^a-z0-9._/\- ]+`)
+	distillSlugStripRE       = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
 // DistillAction describes the exact mutation approving a proposal will perform.
@@ -368,6 +379,86 @@ func distillActionHash(p DistillProposal) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+func distillTapBindingHash(p DistillProposal, applyCfg bool) string {
+	sum := sha256.Sum256([]byte(distillActionHash(p) + "|" + strconv.FormatBool(applyCfg)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// extractCIRerunSignature extracts a concise display label and a stable
+// normalized grouping key from journalCIRerun records. It strips AUTO: tags,
+// (k/max, run/runs ...) counters, PR/SHA refs, and flake-match detail from the
+// grouping key so unrelated jobs never collide while retries 1/2, 2/2, and
+// exhausted records for the same failing job group together.
+func extractCIRerunSignature(action, rawText, beadID string) (display, norm string) {
+	s := sanitizeDistillText(rawText)
+	if s == "" || isOnlyRedacted(s) {
+		s = strings.TrimSpace(action)
+	}
+	if s == "" {
+		return "ci flake rerun", "ci-rerun"
+	}
+	s = strings.TrimSpace(autoTag.ReplaceAllString(s, ""))
+
+	if _, after, ok := strings.Cut(s, " — "); ok {
+		tail := strings.TrimSpace(after)
+		if rest := distillCIFlakeMatchPfxRE.ReplaceAllString(tail, ""); rest != tail {
+			display = strings.TrimSpace(rest)
+			keySrc := strings.TrimSpace(distillCITrailingMoreRE.ReplaceAllString(display, ""))
+			var jobs []string
+			for _, part := range strings.Split(keySrc, ";") {
+				job := strings.TrimSpace(distillCITrailingParenRE.ReplaceAllString(strings.TrimSpace(part), ""))
+				if j := normalizeDistillPhrase(job, beadID); j != "" {
+					jobs = append(jobs, j)
+				}
+			}
+			sort.Strings(jobs)
+			if len(jobs) > 0 {
+				return display, strings.Join(jobs, " ")
+			}
+		}
+		if tail != "" {
+			s = tail
+		}
+	}
+
+	if rest := distillCIChecksFailPfxRE.ReplaceAllString(s, ""); rest != s {
+		rest = strings.TrimSpace(distillCIExhaustedRE.ReplaceAllString(rest, ""))
+		if rest != "" {
+			display = rest
+			var jobs []string
+			for _, part := range strings.Split(rest, ",") {
+				if j := normalizeDistillPhrase(part, beadID); j != "" {
+					jobs = append(jobs, j)
+				}
+			}
+			sort.Strings(jobs)
+			if len(jobs) > 0 {
+				return display, strings.Join(jobs, " ")
+			}
+		}
+	}
+
+	cleaned := distillCIRerunCounterRE.ReplaceAllString(s, "")
+	cleaned = distillCIExhaustedRE.ReplaceAllString(cleaned, "")
+	cleaned = distillAtHexRE.ReplaceAllString(cleaned, "")
+	cleaned = distillRerunNumRE.ReplaceAllString(cleaned, "rerun")
+	cleaned = distillRunsListRE.ReplaceAllString(cleaned, "run")
+	cleaned = distillRatioRE.ReplaceAllString(cleaned, "")
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	display = s
+	if cleaned != "" {
+		display = cleaned
+	}
+	norm = normalizeDistillPhrase(cleaned, beadID)
+	if norm == "" {
+		norm = strings.ToLower(strings.TrimSpace(action))
+	}
+	if norm == "" {
+		norm = "ci-rerun"
+	}
+	return display, norm
+}
+
 func normalizeDistillPhrase(raw, beadID string) string {
 	s := strings.ToLower(sanitizeDistillText(raw))
 	if s == "" || isOnlyRedacted(s) {
@@ -463,35 +554,43 @@ func canonicalVerifierAllowCandidate(raw string) (string, bool) {
 		}
 		return "", false
 	}
-	// Try exact command first.
-	if p, err := parseAllowCommand(cleaned); err == nil {
-		return p.raw, true
-	}
-	// Otherwise try trimming trailing runtime arguments / non-scope flags after
-	// keeping the executable, scope flags, and subcommands up to the read-only verb.
-	var prefix []string
-	prefix = append(prefix, fields[0])
+	// Build the minimal canonical read-only command prefix in a single pass:
+	// keep scope flags (both "--flag val" and "--flag=val"), stop at the first
+	// non-scope runtime flag (e.g. --instance-ids=i-12345), and return as soon
+	// as a validated read-only verb is reached so ephemeral resource arguments
+	// (such as pod names or zone IDs) are not baked into [verifier] allow_commands.
+	prefix := []string{fields[0]}
 	for i := 1; i < len(fields); i++ {
 		tok := fields[i]
 		if strings.HasPrefix(tok, "-") {
-			flagName, _, hasEq := strings.Cut(tok, "=")
+			flagName, flagVal, hasEq := strings.Cut(tok, "=")
 			if verifierScopeValueFlags[flagName] {
 				if hasEq {
+					if strings.TrimSpace(flagVal) == "" || strings.Contains(flagVal, "*") || !verifierCmdNameRE.MatchString(flagVal) {
+						return "", false
+					}
 					prefix = append(prefix, tok)
 				} else if i+1 < len(fields) {
-					prefix = append(prefix, tok, fields[i+1])
+					val := fields[i+1]
+					if strings.HasPrefix(val, "-") || strings.Contains(val, "*") || !verifierCmdNameRE.MatchString(val) {
+						return "", false
+					}
+					prefix = append(prefix, tok, val)
 					i++
+				} else {
+					return "", false
 				}
 				continue
 			}
-			// Stop at the first non-scope runtime flag (e.g. --instance-ids).
+			// Stop at the first non-scope runtime flag (both --flag val and --flag=val).
 			break
 		}
-		if !verifierCmdNameRE.MatchString(tok) {
+		lowerTok := strings.ToLower(tok)
+		if tok != "*" && !verifierReadOnlyVerbWildRE.MatchString(lowerTok) && !verifierCmdNameRE.MatchString(tok) {
 			break
 		}
 		prefix = append(prefix, tok)
-		if isReadOnlySubcommand(strings.ToLower(tok)) {
+		if isReadOnlySubcommand(lowerTok) {
 			cand := strings.Join(prefix, " ")
 			if p, err := parseAllowCommand(cand); err == nil {
 				return p.raw, true
@@ -610,25 +709,29 @@ func extractReviewLoopSignals(col *distillCollector, loops []ReviewLoopState, cl
 				continue
 			}
 			var resolvedAt time.Time
-			resolved := st.State == reviewStateApproved || st.PassedHeadSHA != "" || isClosed
+			hasLaterCanMerge := false
 			for j := idx + 1; j < len(st.Rounds); j++ {
 				if st.Rounds[j].Verdict == reviewVerdictCanMerge {
-					resolved = true
+					hasLaterCanMerge = true
 					if !st.Rounds[j].VerdictAt.IsZero() {
 						resolvedAt = st.Rounds[j].VerdictAt
 					}
 					break
 				}
 			}
-			if !resolved {
+			// A cannot_merge round is resolved only when a strictly later round
+			// achieved can_merge or the bead itself closed/merged. Never rely on
+			// st.PassedHeadSHA, which reviewloop.go retains across follow-up commits
+			// that later receive cannot_merge.
+			if !hasLaterCanMerge && !isClosed {
 				continue
 			}
 			if resolvedAt.IsZero() {
 				switch {
-				case !st.UpdatedAt.IsZero():
-					resolvedAt = st.UpdatedAt
 				case isClosed && !beadEffectiveTime(closedBead).IsZero():
 					resolvedAt = beadEffectiveTime(closedBead)
+				case !st.UpdatedAt.IsZero():
+					resolvedAt = st.UpdatedAt
 				case !r.VerdictAt.IsZero():
 					resolvedAt = r.VerdictAt
 				default:
@@ -951,21 +1054,11 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 			})
 
 		case journalCIRerun:
-			sig := cleanText
-			if sig == "" || isOnlyRedacted(sig) {
-				sig = r.Action
-			}
-			if sig == "" {
-				sig = "ci flake rerun"
-			}
-			norm := normalizeDistillPhrase(sig, r.Bead)
-			if norm == "" {
-				norm = "ci-rerun"
-			}
-			normKey := "checks-failing:" + norm
-			title := fmt.Sprintf("Stabilize recurring CI/check failure: %s", truncateDesktopLine(sig, 70))
+			displaySig, normSig := extractCIRerunSignature(r.Action, r.Text, r.Bead)
+			normKey := "checks-failing:" + normSig
+			title := fmt.Sprintf("Stabilize recurring CI/check failure: %s", truncateDesktopLine(displaySig, 70))
 			desc := distillHarnessDescription(
-				fmt.Sprintf("Repeated CI flake reruns / checks_failing retries occurred: %s.", sig),
+				fmt.Sprintf("Repeated CI flake reruns / checks_failing retries occurred: %s.", displaySig),
 				"Investigate the underlying flaky job or runner failure and stabilize the check or harness retry behavior.",
 				nil,
 				nil,
@@ -974,7 +1067,11 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 					"Fix or targeted stabilization test lands and passes cleanly.",
 				},
 			)
-			ev := fmt.Sprintf("ci_rerun (%s, %s): %s", r.Action, r.At.UTC().Format("2006-01-02 15:04Z"), sig)
+			evText := cleanText
+			if evText == "" || isOnlyRedacted(evText) {
+				evText = displaySig
+			}
+			ev := fmt.Sprintf("ci_rerun (%s, %s): %s", r.Action, r.At.UTC().Format("2006-01-02 15:04Z"), evText)
 			if r.Bead != "" {
 				ev = r.Bead + " " + ev
 			}
@@ -1005,14 +1102,18 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 				continue
 			}
 			if strings.Contains(strings.ToLower(cleanText), "checks_failing") {
-				norm := normalizeDistillPhrase(cleanText, r.Bead)
+				stripped := strings.TrimSpace(autoTag.ReplaceAllString(cleanText, ""))
+				if stripped == "" {
+					stripped = cleanText
+				}
+				norm := normalizeDistillPhrase(stripped, r.Bead)
 				if norm == "" {
 					norm = "checks-failing"
 				}
 				normKey := "checks-failing:" + norm
-				title := fmt.Sprintf("Stabilize recurring checks_failing triage: %s", truncateDesktopLine(cleanText, 66))
+				title := fmt.Sprintf("Stabilize recurring checks_failing triage: %s", truncateDesktopLine(stripped, 66))
 				desc := distillHarnessDescription(
-					fmt.Sprintf("Repeated checks_failing auto-triage steps occurred: %s.", cleanText),
+					fmt.Sprintf("Repeated checks_failing auto-triage steps occurred: %s.", stripped),
 					"Investigate why checks repeatedly failed and required retries.",
 					nil,
 					nil,
@@ -1021,7 +1122,7 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 						"Targeted test verifies stability.",
 					},
 				)
-				ev := fmt.Sprintf("checks_failing (%s): %s", r.At.UTC().Format("2006-01-02 15:04Z"), cleanText)
+				ev := fmt.Sprintf("checks_failing (%s): %s", r.At.UTC().Format("2006-01-02 15:04Z"), stripped)
 				if r.Bead != "" {
 					ev = r.Bead + " " + ev
 				}
@@ -1641,6 +1742,14 @@ func formatVerifierAllowSnippet(cmd string) string {
 
 // distillApprove approves (and applies) a proposal by id.
 func distillApprove(env distillEnv, ref, by, via string, applyConfig bool) (DistillApproveResult, error) {
+	return distillApproveChecked(env, ref, by, via, applyConfig, "")
+}
+
+// distillApproveChecked behaves like distillApprove and, when
+// expectedBindingHash is non-empty, atomically verifies under lockDistill()
+// that the reloaded proposal is still pending and matches expectedBindingHash
+// (including live verifier config eligibility for verifier_allow).
+func distillApproveChecked(env distillEnv, ref, by, via string, applyConfig bool, expectedBindingHash string) (DistillApproveResult, error) {
 	if strings.TrimSpace(by) == "" {
 		by = "coordinator"
 	}
@@ -1664,6 +1773,20 @@ func distillApprove(env distillEnv, ref, by, via string, applyConfig bool) (Dist
 		return DistillApproveResult{}, err
 	}
 	p := store.Proposals[idx]
+
+	if expectedBindingHash != "" {
+		if p.Status != distillStatusPending {
+			return DistillApproveResult{}, fmt.Errorf("%w: proposal %s is no longer pending (%s)", errDistillChanged, p.ID, p.Status)
+		}
+		curApply := false
+		if p.Kind == distillKindVerifierAllow {
+			curApply, _ = verifierAllowConfigEligible(env.cfgPath())
+			applyConfig = curApply
+		}
+		if distillTapBindingHash(p, curApply) != expectedBindingHash {
+			return DistillApproveResult{}, fmt.Errorf("%w: proposal %s or verifier eligibility changed since confirmation", errDistillChanged, p.ID)
+		}
+	}
 
 	switch p.Status {
 	case distillStatusDismissed:
@@ -1862,6 +1985,13 @@ func distillApprove(env distillEnv, ref, by, via string, applyConfig bool) (Dist
 
 // distillDismiss marks a proposal permanently dismissed so future scans skip it.
 func distillDismiss(env distillEnv, ref, reason, by, via string) (DistillProposal, error) {
+	return distillDismissChecked(env, ref, reason, by, via, "")
+}
+
+// distillDismissChecked behaves like distillDismiss and, when
+// expectedBindingHash is non-empty, atomically verifies under lockDistill()
+// that the reloaded proposal is still pending and matches expectedBindingHash.
+func distillDismissChecked(env distillEnv, ref, reason, by, via, expectedBindingHash string) (DistillProposal, error) {
 	if strings.TrimSpace(by) == "" {
 		by = "coordinator"
 	}
@@ -1903,6 +2033,14 @@ func distillDismiss(env distillEnv, ref, reason, by, via string) (DistillProposa
 		return DistillProposal{}, err
 	}
 	p := store.Proposals[idx]
+	if expectedBindingHash != "" {
+		if p.Status != distillStatusPending {
+			return DistillProposal{}, fmt.Errorf("%w: proposal %s is no longer pending (%s)", errDistillChanged, p.ID, p.Status)
+		}
+		if distillTapBindingHash(p, false) != expectedBindingHash {
+			return DistillProposal{}, fmt.Errorf("%w: proposal %s changed since confirmation", errDistillChanged, p.ID)
+		}
+	}
 	switch p.Status {
 	case distillStatusApplied:
 		return DistillProposal{}, fmt.Errorf("%w: proposal %s was already applied and cannot be dismissed", errDistill, p.ID)
@@ -1936,17 +2074,58 @@ func distillDismiss(env distillEnv, ref, reason, by, via string) (DistillProposa
 	return p, nil
 }
 
+// hasTopLevelVerifierKey reports whether src declares any top-level dotted or
+// inline `verifier` key outside a `[verifier]` table header.
+func hasTopLevelVerifierKey(src string) bool {
+	currentTable := ""
+	for pos := 0; pos < len(src); {
+		lineStart := pos
+		lineEnd := nextLineEnd(src, pos)
+		trimmed := strings.TrimLeft(src[lineStart:lineEnd], " \t")
+		if trimmed == "" || trimmed[0] == '#' || trimmed[0] == '\n' || trimmed[0] == '\r' {
+			pos = lineEnd
+			continue
+		}
+		if trimmed[0] == '[' {
+			if tablePath, ok := parseTOMLTableHeader(trimmed); ok {
+				currentTable = tablePath
+			}
+			pos = lineEnd
+			continue
+		}
+		eqRel := findTOMLEquals(src[lineStart:lineEnd])
+		if eqRel < 0 {
+			pos = lineEnd
+			continue
+		}
+		stmtEnd := scanTOMLValueEnd(src, lineStart+eqRel+1)
+		if currentTable == "" {
+			keyParts := splitTOMLKeyPath(strings.TrimSpace(src[lineStart : lineStart+eqRel]))
+			if len(keyParts) >= 1 && keyParts[0] == "verifier" {
+				return true
+			}
+		}
+		pos = stmtEnd
+	}
+	return false
+}
+
 // verifierAllowConfigEligible reports whether configPath on disk currently
 // configures [verifier] mode = "live-readonly" with a compatible backend
-// (claude or agy, no custom command) so allow_commands can be auto-applied.
+// (claude or agy, no custom command) and no conflicting top-level verifier
+// keys so allow_commands can be auto-applied safely.
 func verifierAllowConfigEligible(cfgPath string) (bool, string) {
 	b, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return false, "config.toml could not be read: " + err.Error()
 	}
+	src := string(b)
 	cfg := defaultConfig()
-	if _, err := toml.Decode(string(b), &cfg); err != nil {
+	if _, err := toml.Decode(src, &cfg); err != nil {
 		return false, "config.toml failed to parse: " + err.Error()
+	}
+	if hasTopLevelVerifierKey(src) {
+		return false, "config.toml declares top-level verifier.* or inline verifier keys; move verifier settings under a [verifier] table to apply automatically"
 	}
 	if cfg.Verifier.Backend == "pi" {
 		return false, "[verifier] backend = \"pi\" is filesystem-only and does not support allow_commands"
