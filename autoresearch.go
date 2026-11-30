@@ -420,6 +420,13 @@ func inspectAutoresearchExtension(raw string) (AutoresearchExtensionInfo, error)
 	}, nil
 }
 
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}
+
 // resolveAutoresearchExtensionInfo verifies that [autoresearch] extension_path
 // is configured, points to a real regular local file, and matches
 // extension_sha256 and/or extension_tree_sha256 when pinned.
@@ -431,12 +438,12 @@ func (c Config) resolveAutoresearchExtensionInfo() (AutoresearchExtensionInfo, e
 	wantSHA := strings.ToLower(strings.TrimSpace(c.Autoresearch.ExtensionSHA256))
 	if wantSHA != "" && info.SHA256 != wantSHA {
 		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: pinned extension_path %s SHA-256 mismatch (expected %s, got %s; run `quartermaster autoresearch hash %s` to inspect current digests)",
-			errAutoresearch, info.Path, wantSHA[:12], info.SHA256[:12], info.Path)
+			errAutoresearch, info.Path, shortHash(wantSHA), shortHash(info.SHA256), info.Path)
 	}
 	wantTreeSHA := strings.ToLower(strings.TrimSpace(c.Autoresearch.ExtensionTreeSHA256))
 	if wantTreeSHA != "" && info.TreeSHA256 != wantTreeSHA {
 		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: pinned extension tree %s SHA-256 mismatch (expected %s, got %s; run `quartermaster autoresearch hash %s` to inspect current digests)",
-			errAutoresearch, info.Dir, wantTreeSHA[:12], info.TreeSHA256[:12], info.Path)
+			errAutoresearch, info.Dir, shortHash(wantTreeSHA), shortHash(info.TreeSHA256), info.Path)
 	}
 	return info, nil
 }
@@ -1098,7 +1105,7 @@ func prepareAutoresearchCampaign(cfg Config, opts AutoresearchPrepareOpts) (Auto
 				return AutoresearchManifest{}, "", fmt.Errorf("%w: hash extension tree %s: %v", errAutoresearch, filepath.Dir(extPath), terr)
 			}
 			if extTreeSHA != "" && computedTreeSHA != extTreeSHA {
-				return AutoresearchManifest{}, "", fmt.Errorf("%w: pinned extension tree %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, filepath.Dir(extPath), extTreeSHA[:12], computedTreeSHA[:12])
+				return AutoresearchManifest{}, "", fmt.Errorf("%w: pinned extension tree %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, filepath.Dir(extPath), shortHash(extTreeSHA), shortHash(computedTreeSHA))
 			}
 			extTreeSHA = computedTreeSHA
 			extFiles = computedFiles
@@ -1152,7 +1159,7 @@ func verifyAutoresearchManifest(m AutoresearchManifest) error {
 				return fmt.Errorf("%w: hash %s %s: %v", errAutoresearch, label, rel, err)
 			}
 			if got != want {
-				return fmt.Errorf("%w: %s %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, label, rel, want[:12], got[:12])
+				return fmt.Errorf("%w: %s %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, label, rel, shortHash(want), shortHash(got))
 			}
 		}
 		return nil
@@ -1170,7 +1177,7 @@ func verifyAutoresearchManifest(m AutoresearchManifest) error {
 				return fmt.Errorf("%w: pinned extension %s: %v", errAutoresearch, m.ExtensionPath, err)
 			}
 			if got != strings.ToLower(m.ExtensionSHA256) {
-				return fmt.Errorf("%w: pinned extension %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, m.ExtensionPath, m.ExtensionSHA256[:12], got[:12])
+				return fmt.Errorf("%w: pinned extension %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, m.ExtensionPath, shortHash(m.ExtensionSHA256), shortHash(got))
 			}
 		}
 		if len(m.ExtensionFiles) > 0 {
@@ -1193,7 +1200,7 @@ func verifyAutoresearchManifest(m AutoresearchManifest) error {
 					return fmt.Errorf("%w: hash extension file %s: %v", errAutoresearch, rel, err)
 				}
 				if got != want {
-					return fmt.Errorf("%w: extension file %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, rel, want[:12], got[:12])
+					return fmt.Errorf("%w: extension file %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, rel, shortHash(want), shortHash(got))
 				}
 			}
 		}
@@ -1205,7 +1212,7 @@ func verifyAutoresearchManifest(m AutoresearchManifest) error {
 			wantTree := strings.ToLower(m.ExtensionTreeSHA256)
 			if gotTree != wantTree {
 				return fmt.Errorf("%w: pinned extension tree %s SHA-256 mismatch (expected %s, got %s; run `quartermaster autoresearch hash %s` to inspect current digests)",
-					errAutoresearch, filepath.Dir(m.ExtensionPath), wantTree[:12], gotTree[:12], m.ExtensionPath)
+					errAutoresearch, filepath.Dir(m.ExtensionPath), shortHash(wantTree), shortHash(gotTree), m.ExtensionPath)
 			}
 		}
 	}

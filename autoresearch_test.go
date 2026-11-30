@@ -852,15 +852,35 @@ func TestAutoresearchMultiFileExtensionTreeAndHashCLI(t *testing.T) {
 	}
 
 	// Verify Go and Node compute the exact same extension_tree_sha256 digest!
+	// Capture stdout only via cmd.Output() so Node stderr warnings (e.g.
+	// MODULE_TYPELESS_PACKAGE_JSON when an ancestor package.json omits
+	// type=module) do not pollute the compared digest.
 	if _, err := exec.LookPath("node"); err == nil {
 		cmd := exec.Command("node", "-e", `import("./pi/autoresearch.ts").then(m => { const r = m.hashExtensionTree(process.argv[1]); if (r.error) { console.error(r.error); process.exit(1); } console.log(r.treeSha); })`, extPath)
-		nodeOut, err := cmd.CombinedOutput()
+		nodeOut, err := cmd.Output()
 		if err != nil {
-			t.Fatalf("node hashExtensionTree failed: %v\n%s", err, nodeOut)
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				t.Fatalf("node hashExtensionTree failed: %v\nstdout: %s\nstderr: %s", err, nodeOut, ee.Stderr)
+			}
+			t.Fatalf("node hashExtensionTree failed: %v", err)
 		}
 		if got := strings.TrimSpace(string(nodeOut)); got != info.TreeSHA256 {
 			t.Fatalf("Go/Node tree SHA mismatch: Go=%s Node=%s", info.TreeSHA256, got)
 		}
+	}
+
+	// Short/malformed pin strings passed directly by Go callers fail closed without panicking.
+	shortCfg := cfg
+	shortCfg.Autoresearch.ExtensionPath = extPath
+	shortCfg.Autoresearch.ExtensionSHA256 = "abc"
+	if _, err := shortCfg.resolveAutoresearchExtensionInfo(); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("short extension_sha256 should return mismatch without panic: err=%v", err)
+	}
+	shortCfg.Autoresearch.ExtensionSHA256 = ""
+	shortCfg.Autoresearch.ExtensionTreeSHA256 = "xyz"
+	if _, err := shortCfg.resolveAutoresearchExtensionInfo(); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("short extension_tree_sha256 should return mismatch without panic: err=%v", err)
 	}
 
 	// 2. Single-file extension_sha256 config stays backwards-compatible, while
@@ -1060,6 +1080,20 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 		t.Fatalf("rpc implementer args must not include autoresearch --skill: %v", rpcImpl)
 	}
 
+	// Verify piArgsHaveSkill handles empty strings and ~-expanded skill paths cleanly.
+	if !piArgsHaveSkill(nil, "") || !piArgsHaveSkill(nil, "   ") {
+		t.Fatalf("piArgsHaveSkill should treat empty/whitespace skill path as satisfied")
+	}
+	if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+		absSkill := filepath.Join(home, "custom-ar-skills")
+		if !piArgsHaveSkill([]string{"--skill", "~/custom-ar-skills"}, absSkill) {
+			t.Fatalf("piArgsHaveSkill should match ~-expanded --skill argument")
+		}
+		if !piArgsHaveSkill([]string{"--skill=~/custom-ar-skills"}, absSkill) {
+			t.Fatalf("piArgsHaveSkill should match ~-expanded --skill= argument")
+		}
+	}
+
 	// Verify dedup when --skill is already present in role args.
 	dupArgs, err := cfg.piLaunchForRoleWithSkills(localHost, []string{"--skill", skillsDir}, "worker", "ar-skill", []string{extPath}, []string{skillsDir})
 	if err != nil {
@@ -1088,6 +1122,50 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 		return strings.HasPrefix(l, "agent start ar-skill --kind pi ") && strings.Contains(l, wantSkillFlag)
 	}) {
 		t.Fatalf("resume missing --skill flag %q:\n%s", wantSkillFlag, strings.Join(resLog, "\n"))
+	}
+
+	// Verify shiftWorker preserves both -e <extPath> and --skill <skillsDir> for role:autoresearch.
+	shiftRepo, shiftWT, shiftBranch, _ := initTestGitWorktree(t)
+	shiftCfg := cfg
+	shiftCfg.Repo = shiftRepo
+	shiftCfg.BaseBranch = "main"
+	if _, _, err := prepareAutoresearchCampaign(shiftCfg, AutoresearchPrepareOpts{
+		Bead:                "ar-shift",
+		Workdir:             shiftWT,
+		HarnessDir:          harnessDir,
+		MaxIterations:       10,
+		SpendUSD:            "15",
+		ExtensionPath:       extPath,
+		ExtensionSHA256:     info.SHA256,
+		ExtensionTreeSHA256: info.TreeSHA256,
+		ExtensionFiles:      info.Files,
+	}); err != nil {
+		t.Fatalf("prepareAutoresearchCampaign for shift: %v", err)
+	}
+	sh := &fakeShiftHarness{
+		bead: Bead{ID: "ar-shift", Title: "Optimize parser", Status: StatusInProgress, Assignee: "pi", Labels: []string{"role:autoresearch", autoresearchRunningLabel}},
+		agents: []Agent{{
+			Name:        "ar-shift",
+			Kind:        "pi",
+			Status:      "idle",
+			PaneID:      "w8:p1",
+			WorkspaceID: "w8",
+			Cwd:         shiftWT,
+		}},
+		worktrees: []Worktree{{Branch: shiftBranch, Path: shiftWT, Linked: true, WorkspaceID: "w8"}},
+		panes:     map[string][]Pane{"w8": {{ID: "w8:p1", Agent: "ar-shift", Cwd: shiftWT}}},
+		level:     5,
+		now:       time.Date(2026, 11, 30, 15, 0, 0, 0, time.UTC),
+	}
+	if _, err := shiftWorker(shiftCfg, sh.env(shiftCfg), "ar-shift", ShiftOpts{Reason: "fresh autoresearch context", By: "coordinator"}); err != nil {
+		t.Fatalf("shiftWorker autoresearch: %v", err)
+	}
+	if len(sh.startedCalls) != 1 {
+		t.Fatalf("expected 1 shifted start call, got %d", len(sh.startedCalls))
+	}
+	shiftedArgs := sh.startedCalls[0].Args
+	if !slices.Contains(shiftedArgs, extPath) || !piArgsHaveSkill(shiftedArgs, skillsDir) {
+		t.Fatalf("shiftWorker autoresearch missing extension or --skill %s: %v", skillsDir, shiftedArgs)
 	}
 
 	// 3. Verify role:autoresearch brief mentions /autoresearch finalize and autoresearch-finalize.

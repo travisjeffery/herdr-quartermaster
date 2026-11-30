@@ -77,16 +77,21 @@ func (c Config) piLaunchForRole(host string, args []string, role, id string, ext
 }
 
 func piArgsHaveSkill(args []string, skillPath string) bool {
-	want := filepath.Clean(strings.TrimSpace(skillPath))
-	if want == "" {
+	trimmed := strings.TrimSpace(skillPath)
+	if trimmed == "" {
 		return true
 	}
+	want := filepath.Clean(expandHome(trimmed))
 	for i, a := range args {
-		if a == "--skill" && i+1 < len(args) && filepath.Clean(strings.TrimSpace(args[i+1])) == want {
-			return true
+		if a == "--skill" && i+1 < len(args) {
+			if v := strings.TrimSpace(args[i+1]); v != "" && filepath.Clean(expandHome(v)) == want {
+				return true
+			}
 		}
-		if v, ok := strings.CutPrefix(a, "--skill="); ok && filepath.Clean(strings.TrimSpace(v)) == want {
-			return true
+		if raw, ok := strings.CutPrefix(a, "--skill="); ok {
+			if v := strings.TrimSpace(raw); v != "" && filepath.Clean(expandHome(v)) == want {
+				return true
+			}
 		}
 	}
 	return false
