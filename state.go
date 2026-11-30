@@ -292,6 +292,8 @@ const (
 	EventReviewPassed    EventKind = "review_passed"
 	EventCouncilDone     EventKind = "council_done"
 	EventCouncilFailed   EventKind = "council_failed"
+	EventScheduleCreated EventKind = "schedule_created"
+	EventScheduleDue     EventKind = "schedule_due"
 )
 
 type Event struct {

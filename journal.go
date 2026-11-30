@@ -56,6 +56,8 @@ const (
 	journalReview = "review"
 	// journalCouncil is a multi-model planning council lifecycle event (council.go).
 	journalCouncil = "council"
+	// journalSchedule is a standing scheduled mission evaluation event (schedule.go).
+	journalSchedule = "schedule"
 )
 
 type journalRecord struct {

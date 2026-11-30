@@ -184,6 +184,186 @@ type Config struct {
 	// (role:autoresearch, pinned extension path, iteration bounds, and
 	// bench-cpu lock defaults; autoresearch.go, docs/roles.md).
 	Autoresearch AutoresearchConfig `toml:"autoresearch"`
+
+	// Schedules configures standing recurring scheduled missions
+	// ([schedules.<name>]; schedule.go, docs/schedules.md).
+	Schedules map[string]ScheduleConfig `toml:"schedules"`
+}
+
+// ScheduleConfig is one [schedules.<name>] table in config.toml: a standing
+// recurring mission evaluated by the ticker and `quartermaster schedule`.
+type ScheduleConfig struct {
+	// Enabled pauses the schedule when explicitly false (defaults to true when
+	// the table is present).
+	Enabled *bool `toml:"enabled"`
+	// Cron is a standard 5-field cron expression (min hour dom mon dow)
+	// supporting *, */N, a-b, a-b/N, and comma lists. Mutually exclusive with Every.
+	Cron string `toml:"cron"`
+	// Every is a positive Go duration string >= 1m (e.g. "24h", "6h").
+	// Mutually exclusive with Cron.
+	Every string `toml:"every"`
+	// Timezone is an optional IANA timezone name (defaults to local TZ when empty).
+	Timezone string `toml:"timezone"`
+	// Repo is an optional repository key from [repos]; adds repo:<name> label.
+	Repo string `toml:"repo"`
+	// Title is the bead title created when this schedule fires (required).
+	Title string `toml:"title"`
+	// Description is optional inline bead description text.
+	Description string `toml:"description"`
+	// DescriptionFile is an optional ~-expanded file path whose contents are
+	// added to the bead description.
+	DescriptionFile string `toml:"description_file"`
+	// Role is an optional built-in or configured [roles.<name>] role; adds
+	// role:<name> label.
+	Role string `toml:"role"`
+	// Agent is an optional worker agent override (claude, codex, muse, pi, agy, auto).
+	Agent string `toml:"agent"`
+	// Priority is the bead priority 0-4 (defaults to 2).
+	Priority *int `toml:"priority"`
+	// Labels are optional extra bead labels; Quartermaster always adds
+	// schedule:<name>.
+	Labels []string `toml:"labels"`
+	// Autonomy is an optional per-bead autonomy:N cap (0..[autonomy] max,
+	// never permitting unattended L8/L9).
+	Autonomy *int `toml:"autonomy"`
+	// Lock is an optional shared resource lock name; adds lock:<name> label.
+	Lock string `toml:"lock"`
+	// AutoDispatch controls whether firing also dispatches the created bead.
+	// Default false creates an open bead and emits schedule_created; true
+	// dispatches only when Class 3 passes against the effective bead level,
+	// otherwise leaves the bead open and emits schedule_due.
+	AutoDispatch bool `toml:"auto_dispatch"`
+}
+
+func (s ScheduleConfig) enabled() bool { return desktopBool(s.Enabled, true) }
+
+func (s ScheduleConfig) effectivePriority() int {
+	if s.Priority == nil {
+		return 2
+	}
+	return *s.Priority
+}
+
+func (s ScheduleConfig) location() (*time.Location, error) {
+	if s.Timezone == "" {
+		return time.Local, nil
+	}
+	if strings.TrimSpace(s.Timezone) != s.Timezone {
+		return nil, fmt.Errorf("invalid timezone %q (must not have surrounding whitespace)", s.Timezone)
+	}
+	loc, err := time.LoadLocation(s.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone %q: %w", s.Timezone, err)
+	}
+	return loc, nil
+}
+
+// validateSchedules fails closed on invalid [schedules.<name>] tables at
+// config load.
+func (c Config) validateSchedules() error {
+	for _, name := range slices.Sorted(maps.Keys(c.Schedules)) {
+		if name == "" || strings.TrimSpace(name) != name || !roleNameRE.MatchString(name) {
+			return fmt.Errorf("[schedules.%s] invalid schedule name (must match ^[a-z0-9][a-z0-9_-]*$)", name)
+		}
+		sc := c.Schedules[name]
+		scope := fmt.Sprintf("[schedules.%s]", name)
+		hasCron := strings.TrimSpace(sc.Cron) != ""
+		hasEvery := strings.TrimSpace(sc.Every) != ""
+		if hasCron == hasEvery {
+			return fmt.Errorf("%s set exactly one of cron or every", scope)
+		}
+		if hasCron {
+			if _, err := parseCron(sc.Cron); err != nil {
+				return fmt.Errorf("%s cron: %w", scope, err)
+			}
+		}
+		if hasEvery {
+			if _, err := parseScheduleEvery(sc.Every); err != nil {
+				return fmt.Errorf("%s every: %w", scope, err)
+			}
+		}
+		if _, err := sc.location(); err != nil {
+			return fmt.Errorf("%s %w", scope, err)
+		}
+		if sc.Repo != "" {
+			if strings.TrimSpace(sc.Repo) != sc.Repo {
+				return fmt.Errorf("%s repo %q must not have surrounding whitespace", scope, sc.Repo)
+			}
+			if _, ok := c.Repos[sc.Repo]; !ok {
+				return fmt.Errorf("%s unknown repo %q (configure it under [repos])", scope, sc.Repo)
+			}
+		}
+		if strings.TrimSpace(sc.Title) == "" {
+			return fmt.Errorf("%s title is required", scope)
+		}
+		if strings.ContainsAny(sc.Title, "\r\n") {
+			return fmt.Errorf("%s title must be a single line", scope)
+		}
+		if sc.DescriptionFile != "" && strings.TrimSpace(sc.DescriptionFile) == "" {
+			return fmt.Errorf("%s description_file must not be whitespace-only", scope)
+		}
+		if sc.Role != "" {
+			if _, err := c.resolveRole(sc.Role); err != nil {
+				return fmt.Errorf("%s role %q: %w", scope, sc.Role, err)
+			}
+		}
+		if sc.Agent != "" && sc.Agent != "auto" && !validKinds[sc.Agent] {
+			return fmt.Errorf("%s unknown agent %q (%s)", scope, sc.Agent, kindList("auto"))
+		}
+		if sc.Priority != nil && (*sc.Priority < 0 || *sc.Priority > 4) {
+			return fmt.Errorf("%s priority %d must be 0-4", scope, *sc.Priority)
+		}
+		if sc.Autonomy != nil {
+			if *sc.Autonomy < 0 || *sc.Autonomy > maxStanding {
+				return fmt.Errorf("%s autonomy %d must be 0-%d (unattended L8/L9 leases are not permitted on standing schedules)", scope, *sc.Autonomy, maxStanding)
+			}
+			if *sc.Autonomy > c.Autonomy.Max {
+				return fmt.Errorf("%s autonomy %d exceeds [autonomy] max (%d)", scope, *sc.Autonomy, c.Autonomy.Max)
+			}
+		}
+		if sc.Lock != "" {
+			if err := validateResourceLockName(sc.Lock); err != nil {
+				return fmt.Errorf("%s lock: %w", scope, err)
+			}
+		}
+		seenRepo := sc.Repo
+		seenRole := sc.Role
+		for _, lbl := range sc.Labels {
+			if lbl == "" || strings.TrimSpace(lbl) != lbl || strings.ContainsAny(lbl, ", \t\r\n") {
+				return fmt.Errorf("%s invalid label %q (must be non-empty without commas or whitespace)", scope, lbl)
+			}
+			if strings.HasPrefix(lbl, scheduleLabel) {
+				return fmt.Errorf("%s label %q is not allowed (%s labels are managed automatically)", scope, lbl, scheduleLabel)
+			}
+			if strings.HasPrefix(lbl, levelLabel) || lbl == LabelAutonomous || lbl == LabelSupervised {
+				return fmt.Errorf("%s label %q is not allowed (use the autonomy field instead)", scope, lbl)
+			}
+			if lockName, ok := strings.CutPrefix(lbl, resourceLockLabel); ok {
+				if err := validateResourceLockName(lockName); err != nil {
+					return fmt.Errorf("%s label %q: %w", scope, lbl, err)
+				}
+			}
+			if repoKey, ok := strings.CutPrefix(lbl, repoLabel); ok {
+				if _, known := c.Repos[repoKey]; !known {
+					return fmt.Errorf("%s label %q references unknown repo %q", scope, lbl, repoKey)
+				}
+				if seenRepo != "" && seenRepo != repoKey {
+					return fmt.Errorf("%s label %q conflicts with repo %q", scope, lbl, seenRepo)
+				}
+				seenRepo = repoKey
+			}
+			if roleName, ok := strings.CutPrefix(lbl, roleLabel); ok {
+				if _, err := c.resolveRole(roleName); err != nil {
+					return fmt.Errorf("%s label %q: %w", scope, lbl, err)
+				}
+				if seenRole != "" && seenRole != roleName {
+					return fmt.Errorf("%s label %q conflicts with role %q", scope, lbl, seenRole)
+				}
+				seenRole = roleName
+			}
+		}
+	}
+	return nil
 }
 
 // DesktopConfig is [desktop]: controls event-driven desktop notifications
@@ -1307,6 +1487,12 @@ func loadConfig() (Config, error) {
 			cfg.Roles[name] = role
 		}
 	}
+	for name, sc := range cfg.Schedules {
+		if sc.DescriptionFile != "" {
+			sc.DescriptionFile = expandHome(sc.DescriptionFile)
+			cfg.Schedules[name] = sc
+		}
+	}
 	if err := cfg.validateHosts(); err != nil {
 		return cfg, err
 	}
@@ -1314,6 +1500,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateRoles(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateSchedules(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateCouncils(&md); err != nil {
