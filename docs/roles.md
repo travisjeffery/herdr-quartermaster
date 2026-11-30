@@ -156,11 +156,12 @@ worktree under strict anti-Goodhart and autonomy controls:
 ```toml
 [autoresearch]
 extension_path = "~/.local/share/pi-autoresearch/extensions/pi-autoresearch/index.ts"
-# extension_sha256 = "<64-char hex digest>"  # optional exact file pin
+# extension_sha256 = "<64-char hex digest>"       # optional single-file pin for index.ts
+# extension_tree_sha256 = "<64-char hex digest>"  # optional multi-file tree pin (`quartermaster autoresearch hash`)
 default_max_iterations = 30
 max_iterations_cap = 100
-# default_spend_usd = "20"                   # optional default spend bound
-# require_bench_lock = true                  # default true (enforces lock:bench-cpu)
+# default_spend_usd = "20"                        # optional default spend bound
+# require_bench_lock = true                       # default true (enforces lock:bench-cpu)
 ```
 
 Dispatch with explicit bounds and pinned harness inputs:
@@ -174,24 +175,31 @@ quartermaster dispatch task-50 --role autoresearch \
 
 Guardrails enforced fail-closed:
 
-- **Pinned extension & bounds**: floating extension specs (`npm:`, `git:`, URLs)
-  are rejected at config load. Dispatch fails closed unless `extension_path` is
-  configured (matching `extension_sha256` if set), `maxIterations` is within
+- **Pinned extension, tree integrity & bundled skills**: floating extension specs
+  (`npm:`, `git:`, URLs) are rejected at config load. Dispatch fails closed
+  unless `extension_path` is configured (matching `extension_sha256` and/or
+  multi-file `extension_tree_sha256` when set; compute with
+  `quartermaster autoresearch hash`), `maxIterations` is within
   `1..max_iterations_cap`, a spend bound (`--spend`, `default_spend_usd`, or a
   passing `quartermaster autonomy check <bead> --action spend --amount <USD>`)
   passes the bead's autonomy level, and `lock:bench-cpu` has no active conflict.
+  When `extension_path` sits inside a `pi-autoresearch` checkout with a sibling
+  `skills/` directory (`autoresearch-create`, `autoresearch-finalize`,
+  `autoresearch-hooks`), worker launches also pass `--skill <skills-dir>` to Pi.
 - **Immutable harness manifest (`<state>/autoresearch/<bead>/manifest.json`, `0600`)**:
   records SHA-256 digests of `.auto/measure.sh`, `.auto/checks.sh`,
-  `.auto/config.json`, `.auto/hooks/*`, and concrete `frozen_paths`, passed via
+  `.auto/config.json`, `.auto/hooks/*`, concrete `frozen_paths`, and the full
+  extension module map (`extension_files` + `extension_tree_sha256`), passed via
   `QUARTERMASTER_AUTORESEARCH_MANIFEST`. `pi/quartermaster.ts` blocks
-  `edit`/`write` to harness, manifest, extension, and frozen paths, rejects
-  explicit `run_experiment` `command` overrides, verifies every SHA-256 before
-  every `run_experiment` call, enforces cumulative iteration limits across
-  segments, and skips `bd prime` re-injection on `session_compact`.
+  `edit`/`write` to harness, manifest, extension modules, and frozen paths,
+  rejects explicit `run_experiment` `command` overrides, verifies every SHA-256
+  before every `run_experiment` call, enforces cumulative iteration limits
+  across segments, and skips `bd prime` re-injection on `session_compact`.
 - **Observability & review-loop safety**: installs reusable `.auto/hooks/after.sh`
-  (bridging baseline/significant keep wins to `quartermaster card milestone` and
-  budget/plateau stops to `quartermaster card ask` / `ask_user`), and suppresses
-  `review:required` auto-trigger while the `autoresearch:running` label is set.
+  (bridging baseline/significant keep wins to `quartermaster card milestone` with
+  v2.0.0 `TIMING` span summaries when present, and budget/plateau stops to
+  `quartermaster card ask` / `ask_user`), and suppresses `review:required`
+  auto-trigger while the `autoresearch:running` label is set.
 - **Clean `.auto/`-free handoff**: `pi/quartermaster.ts` (`gh pr create` /
   `git push`), the `gh` shim (`gh pr create`), `quartermaster review request`,
   `quartermaster autoresearch check-clean`, and `quartermaster close` all fail

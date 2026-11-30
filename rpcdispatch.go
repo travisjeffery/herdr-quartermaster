@@ -28,15 +28,18 @@ func rpcLaunchArgsForRole(cfg Config, id string, role EffectiveRole) ([]string, 
 			return nil, fmt.Errorf("pi-rpc owns mode/session/control; remove %s from [agents.pi] args", key)
 		}
 	}
-	var extraExt []string
+	var extraExt, extraSkills []string
 	if role.Name == roleAutoresearch {
-		extPath, _, err := cfg.resolveAutoresearchExtension()
+		arExt, err := cfg.resolveAutoresearchExtensionInfo()
 		if err != nil {
 			return nil, err
 		}
-		extraExt = append(extraExt, extPath)
+		extraExt = append(extraExt, arExt.Path)
+		if arExt.SkillsDir != "" {
+			extraSkills = append(extraSkills, arExt.SkillsDir)
+		}
 	}
-	args, err := cfg.piLaunchForRole(localHost, args, "worker", id, extraExt...)
+	args, err := cfg.piLaunchForRoleWithSkills(localHost, args, "worker", id, extraExt, extraSkills)
 	if err != nil {
 		return nil, err
 	}
@@ -84,8 +87,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 		}
 	}
 	var (
-		arExtPath  string
-		arExtSHA   string
+		arExt      AutoresearchExtensionInfo
 		arMaxIter  int
 		arSpendUSD string
 	)
@@ -93,7 +95,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 		if !role.Worktree {
 			return "", fmt.Errorf("role %q requires worktree = true", role.Name)
 		}
-		if arExtPath, arExtSHA, err = cfg.resolveAutoresearchExtension(); err != nil {
+		if arExt, err = cfg.resolveAutoresearchExtensionInfo(); err != nil {
 			return "", err
 		}
 		if err = validateHarnessDirPreflight(o.HarnessDir); err != nil {
@@ -182,15 +184,17 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	}
 	if role.Name == roleAutoresearch {
 		if _, _, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
-			Bead:            id,
-			Workdir:         cwd,
-			HarnessDir:      o.HarnessDir,
-			BaseRef:         cfg.BaseBranch,
-			MaxIterations:   arMaxIter,
-			SpendUSD:        arSpendUSD,
-			ExtensionPath:   arExtPath,
-			ExtensionSHA256: arExtSHA,
-			FrozenPaths:     o.FrozenPaths,
+			Bead:                id,
+			Workdir:             cwd,
+			HarnessDir:          o.HarnessDir,
+			BaseRef:             cfg.BaseBranch,
+			MaxIterations:       arMaxIter,
+			SpendUSD:            arSpendUSD,
+			ExtensionPath:       arExt.Path,
+			ExtensionSHA256:     arExt.SHA256,
+			ExtensionTreeSHA256: arExt.TreeSHA256,
+			ExtensionFiles:      arExt.Files,
+			FrozenPaths:         o.FrozenPaths,
 		}); err != nil {
 			return "", fmt.Errorf("prepare autoresearch manifest for %s: %w", id, err)
 		}

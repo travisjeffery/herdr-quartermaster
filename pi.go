@@ -73,6 +73,26 @@ func (c Config) piLaunch(host string, args []string, role, id string) ([]string,
 }
 
 func (c Config) piLaunchForRole(host string, args []string, role, id string, extraExtensions ...string) ([]string, error) {
+	return c.piLaunchForRoleWithSkills(host, args, role, id, extraExtensions, nil)
+}
+
+func piArgsHaveSkill(args []string, skillPath string) bool {
+	want := filepath.Clean(strings.TrimSpace(skillPath))
+	if want == "" {
+		return true
+	}
+	for i, a := range args {
+		if a == "--skill" && i+1 < len(args) && filepath.Clean(strings.TrimSpace(args[i+1])) == want {
+			return true
+		}
+		if v, ok := strings.CutPrefix(a, "--skill="); ok && filepath.Clean(strings.TrimSpace(v)) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (c Config) piLaunchForRoleWithSkills(host string, args []string, role, id string, extraExtensions, extraSkills []string) ([]string, error) {
 	if host == localHost {
 		ext, err := piExtensionFile()
 		if err != nil {
@@ -89,6 +109,11 @@ func (c Config) piLaunchForRole(host string, args []string, role, id string, ext
 		for _, extra := range extraExtensions {
 			if strings.TrimSpace(extra) != "" {
 				args = append(args, "-e", extra)
+			}
+		}
+		for _, skill := range extraSkills {
+			if s := strings.TrimSpace(skill); s != "" && !piArgsHaveSkill(args, s) {
+				args = append(args, "--skill", s)
 			}
 		}
 		args = append(args, "--quartermaster-router", routerPath)

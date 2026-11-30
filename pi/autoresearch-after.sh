@@ -22,9 +22,12 @@ PY_CODE="$(cat <<'PY'
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+TIMING_LINE_RE = re.compile(r"^TIMING (start|end) ([a-zA-Z0-9_.:/-]{1,80})(?: (\d+(?:\.\d+)?))?$")
 
 
 def finite_float(val):
@@ -32,6 +35,222 @@ def finite_float(val):
         return None
     f = float(val)
     return f if math.isfinite(f) else None
+
+
+def non_neg_float(val):
+    f = finite_float(val)
+    return f if f is not None and f >= 0.0 else None
+
+
+def fmt_duration(seconds):
+    s = non_neg_float(seconds)
+    if s is None:
+        return None
+    if 0.0 < s < 1.0:
+        return f"{s:.1f}s"
+    total = int(round(s))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        return f"{total // 60}m {total % 60}s"
+    return f"{total // 3600}h {(total // 60) % 60}m {total % 60}s"
+
+
+def parse_timing_markers(raw):
+    if isinstance(raw, str):
+        lines = raw.splitlines()
+    elif isinstance(raw, list):
+        lines = [item for item in raw if isinstance(item, str)]
+    else:
+        return []
+    open_stacks = {}
+    spans = []
+    for raw_line in lines:
+        m = TIMING_LINE_RE.match(raw_line.strip())
+        if not m:
+            continue
+        event, name, ts_raw = m.group(1), m.group(2), m.group(3)
+        if ts_raw is None:
+            continue
+        try:
+            at = float(ts_raw)
+        except ValueError:
+            continue
+        if not math.isfinite(at):
+            continue
+        stack = open_stacks.setdefault(name, [])
+        if event == "start":
+            stack.append(at)
+        elif stack:
+            start = stack.pop()
+            if at >= start:
+                source = "automatic" if name in ("run_experiment", "checks") else "custom"
+                spans.append({"name": name, "startedAt": start, "endedAt": at, "source": source})
+    return spans
+
+
+def union_ms(intervals):
+    segs = sorted((a, b) for a, b in intervals if b > a)
+    covered = 0.0
+    cursor = float("-inf")
+    for a, b in segs:
+        if b > cursor:
+            covered += b - max(a, cursor)
+            cursor = b
+    return covered
+
+
+def longest_exclusive_span(spans):
+    if not spans:
+        return None
+    by_name = {}
+    for idx, sp in enumerate(spans):
+        children = []
+        for jdx, other in enumerate(spans):
+            if jdx == idx:
+                continue
+            if other["startedAt"] >= sp["startedAt"] and other["endedAt"] <= sp["endedAt"]:
+                strictly_smaller = other["startedAt"] > sp["startedAt"] or other["endedAt"] < sp["endedAt"]
+                custom_over_auto = sp["source"] == "automatic" and other["source"] == "custom"
+                if strictly_smaller or custom_over_auto:
+                    children.append((other["startedAt"], other["endedAt"]))
+        children.sort(key=lambda pair: pair[0])
+        cursor = sp["startedAt"]
+        exc = by_name.setdefault(sp["name"], [])
+        for c_start, c_end in children:
+            if c_start > cursor:
+                exc.append((cursor, c_start))
+            cursor = max(cursor, c_end)
+        if cursor < sp["endedAt"]:
+            exc.append((cursor, sp["endedAt"]))
+    best_name, best_sec = None, -1.0
+    for name, intervals in by_name.items():
+        sec = union_ms(intervals) / 1000.0
+        if sec > best_sec:
+            best_name, best_sec = name, sec
+    return (best_name, best_sec) if best_name is not None else None
+
+
+def extract_timing(entry):
+    if not isinstance(entry, dict):
+        return None
+    raw = entry.get("timing")
+    if raw is None:
+        raw = entry.get("TIMING")
+    if raw is None:
+        return None
+    if isinstance(raw, (str, list)):
+        parsed_spans = parse_timing_markers(raw)
+        if not parsed_spans:
+            return None
+        raw = {"spans": parsed_spans}
+    if not isinstance(raw, dict):
+        return None
+
+    loop_s = non_neg_float(raw.get("loopSeconds"))
+    if loop_s is None:
+        loop_s = non_neg_float(raw.get("loop_seconds"))
+    run_s = non_neg_float(raw.get("runSeconds"))
+    if run_s is None:
+        run_s = non_neg_float(raw.get("run_seconds"))
+    checks_s = non_neg_float(raw.get("checksSeconds"))
+    if checks_s is None:
+        checks_s = non_neg_float(raw.get("checks_seconds"))
+
+    longest = None
+    raw_longest = raw.get("longest")
+    if isinstance(raw_longest, dict):
+        lname = str(raw_longest.get("name") or "").strip()
+        lsec = non_neg_float(raw_longest.get("seconds"))
+        if lname and lsec is not None:
+            longest = (lname, lsec)
+
+    spans = []
+    raw_spans = raw.get("spans")
+    if isinstance(raw_spans, list):
+        for sp in raw_spans:
+            if not isinstance(sp, dict):
+                continue
+            name = str(sp.get("name") or "").strip()
+            st = finite_float(sp.get("startedAt"))
+            en = finite_float(sp.get("endedAt"))
+            if not name or st is None or en is None or en < st:
+                continue
+            src = sp.get("source")
+            if src not in ("custom", "automatic"):
+                src = "custom"
+            spans.append({"name": name, "startedAt": st, "endedAt": en, "source": src})
+
+    if spans:
+        if run_s is None:
+            auto_run = [
+                (sp["endedAt"] - sp["startedAt"]) / 1000.0
+                for sp in spans
+                if sp["source"] == "automatic" and sp["name"] == "run_experiment"
+            ]
+            if auto_run:
+                run_s = sum(auto_run)
+        if checks_s is None:
+            auto_checks = [
+                (sp["endedAt"] - sp["startedAt"]) / 1000.0
+                for sp in spans
+                if sp["source"] == "automatic" and sp["name"] == "checks"
+            ]
+            if auto_checks:
+                checks_s = sum(auto_checks)
+        if longest is None:
+            longest = longest_exclusive_span(spans)
+
+    if loop_s is None and run_s is None and checks_s is None and longest is None:
+        return None
+    return {"loop": loop_s, "run": run_s, "checks": checks_s, "longest": longest}
+
+
+def format_timing_parts(timing):
+    if not timing:
+        return ""
+    parts = []
+    if timing.get("loop") is not None:
+        parts.append(f"loop {fmt_duration(timing['loop'])}")
+    if timing.get("run") is not None:
+        parts.append(f"run {fmt_duration(timing['run'])}")
+    if timing.get("checks") is not None and timing["checks"] > 0:
+        parts.append(f"checks {fmt_duration(timing['checks'])}")
+    longest = timing.get("longest")
+    if longest is not None:
+        parts.append(f"longest: {longest[0]} {fmt_duration(longest[1])}")
+    return ", ".join(parts)
+
+
+def format_run_timing(timing):
+    body = format_timing_parts(timing)
+    return f"timing: {body}" if body else ""
+
+
+def summarize_segment_timing(runs, segment):
+    timings = []
+    for r in runs:
+        if r.get("segment", 0) != segment:
+            continue
+        t = extract_timing(r)
+        if t is not None:
+            timings.append(t)
+    if not timings:
+        return ""
+    if len(timings) == 1:
+        return format_run_timing(timings[0])
+    loop_vals = [t["loop"] for t in timings if t["loop"] is not None]
+    run_vals = [t["run"] for t in timings if t["run"] is not None]
+    checks_vals = [t["checks"] for t in timings if t["checks"] is not None]
+    longest_vals = [t["longest"] for t in timings if t["longest"] is not None]
+    agg = {
+        "loop": sum(loop_vals) if loop_vals else None,
+        "run": sum(run_vals) if run_vals else None,
+        "checks": sum(checks_vals) if checks_vals else None,
+        "longest": max(longest_vals, key=lambda x: x[1]) if longest_vals else None,
+    }
+    body = format_timing_parts(agg)
+    return f"timing ({len(timings)} runs): {body}" if body else ""
 
 
 def fmt_metric(val, unit):
@@ -163,11 +382,27 @@ def main():
                 or run_entry.get("timestamp") is None
             )
         )
-        all_runs = log_runs if same_last else [*log_runs, run_entry]
-        prior_runs = log_runs[:-1] if same_last else log_runs
+        if same_last:
+            merged_last = dict(last)
+            if extract_timing(merged_last) is None and extract_timing(run_entry) is not None:
+                if "timing" in run_entry:
+                    merged_last["timing"] = run_entry["timing"]
+                elif "TIMING" in run_entry:
+                    merged_last["TIMING"] = run_entry["TIMING"]
+            all_runs = [*log_runs[:-1], merged_last]
+            prior_runs = log_runs[:-1]
+        else:
+            all_runs = [*log_runs, run_entry]
+            prior_runs = log_runs
     else:
         all_runs = [run_entry]
         prior_runs = []
+
+    run_timing = extract_timing(run_entry)
+    if run_timing is None and all_runs:
+        run_timing = extract_timing(all_runs[-1])
+    run_timing_text = format_run_timing(run_timing)
+    segment_timing_text = summarize_segment_timing(all_runs, segment)
 
     prior_keeps = []
     for r in prior_runs:
@@ -222,6 +457,8 @@ def main():
             summary = f"baseline #{run_num or 1}: {metric_name}={fmt_metric(metric, metric_unit)}"
             if desc:
                 summary += f" — {desc}"
+            if run_timing_text:
+                summary += f" | {run_timing_text}"
             args = ["card", "milestone", bead, "--phase", "experiment_baseline", "--status", "ok", "--summary", summary]
             if commit:
                 args.extend(["--sha", commit])
@@ -246,6 +483,8 @@ def main():
                         summary += f" [baseline {fmt_metric(baseline, metric_unit)}]"
                     if desc:
                         summary += f" — {desc}"
+                    if run_timing_text:
+                        summary += f" | {run_timing_text}"
                     args = ["card", "milestone", bead, "--phase", "experiment_win", "--status", "ok", "--summary", summary]
                     if commit:
                         args.extend(["--sha", commit])
@@ -260,6 +499,8 @@ def main():
         best_str = fmt_metric(best_metric, metric_unit)
         base_str = fmt_metric(baseline, metric_unit)
         summary = f"reached iteration budget ({total_runs}/{max_iterations}); best {metric_name}={best_str} (baseline {base_str})"
+        if segment_timing_text:
+            summary += f" | {segment_timing_text}"
         asked = False
         if bead:
             run_qm(
@@ -296,6 +537,8 @@ def main():
     if plateau_hit:
         best_str = fmt_metric(best_metric, metric_unit)
         summary = f"plateau after {consecutive_non_keeps} consecutive non-keeps (latest: {status}); best {metric_name}={best_str}"
+        if segment_timing_text:
+            summary += f" | {segment_timing_text}"
         asked = False
         if bead:
             run_qm(

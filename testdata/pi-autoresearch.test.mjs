@@ -367,3 +367,79 @@ test("session_compact skips bd prime for QUARTERMASTER_ROLE=autoresearch and pre
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("multi-file extension guard blocks sibling edits and fails closed on sibling tamper, added modules, or symlinks", async () => {
+  const fx = makeFixture();
+  try {
+    const extDir = path.dirname(fx.extPath);
+    const hooksPath = path.join(extDir, "hooks.ts");
+    const loopStatePath = path.join(extDir, "loop-state.ts");
+    const hooksSrc = "export const hookVer = 2;\n";
+    const loopSrc = "export const loopState = 'idle';\n";
+    writeFileSync(hooksPath, hooksSrc);
+    writeFileSync(loopStatePath, loopSrc);
+    writeFileSync(path.join(extDir, ".hidden.ts"), "export const ignored = 1;\n");
+    writeFileSync(path.join(extDir, "README.md"), "# ignored\n");
+
+    const { hashExtensionTree } = await import(path.join(repoRoot, "pi", "autoresearch.ts"));
+    const tree = hashExtensionTree(fx.extPath);
+    assert.equal(tree.error, undefined);
+    assert.deepEqual(Object.keys(tree.files).sort(), ["hooks.ts", "index.ts", "loop-state.ts"]);
+
+    fx.manifest.extension_tree_sha256 = tree.treeSha;
+    fx.manifest.extension_files = tree.files;
+    writeFileSync(fx.manifestPath, JSON.stringify(fx.manifest, null, 2) + "\n", { mode: 0o600 });
+
+    const { handlers } = await loadQuartermasterExtension();
+    await withEnv(
+      {
+        QUARTERMASTER_ROLE: "autoresearch",
+        QUARTERMASTER_AUTORESEARCH_MANIFEST: fx.manifestPath,
+      },
+      async () => {
+        // Clean multi-file extension passes run_experiment.
+        assert.equal(await callTool(handlers, "run_experiment", {}, fx.workdir), undefined);
+
+        // edit/write guard blocks sibling modules and new files inside extension dir.
+        for (const toolName of ["edit", "write"]) {
+          for (const target of [hooksPath, loopStatePath, path.join(extDir, "injected.ts")]) {
+            const blocked = await callTool(handlers, toolName, { path: target }, fx.workdir);
+            assert.equal(blocked?.block, true, `${toolName} should block ${target}`);
+          }
+        }
+
+        // Tamper sibling hooks.ts out-of-band -> run_experiment fails closed naming hooks.ts.
+        writeFileSync(hooksPath, "export const hookVer = 999;\n");
+        const tamperHooks = await callTool(handlers, "run_experiment", {}, fx.workdir);
+        assert.equal(tamperHooks?.block, true);
+        assert.match(tamperHooks.reason, /hooks\.ts/);
+        assert.match(tamperHooks.reason, /SHA-256 mismatch/);
+        writeFileSync(hooksPath, hooksSrc);
+        assert.equal(await callTool(handlers, "run_experiment", {}, fx.workdir), undefined);
+
+        // Add rogue sibling .ts module -> extension_tree_sha256 fails closed.
+        const roguePath = path.join(extDir, "rogue.ts");
+        writeFileSync(roguePath, "export const evil = true;\n");
+        const addedModule = await callTool(handlers, "run_experiment", {}, fx.workdir);
+        assert.equal(addedModule?.block, true);
+        assert.match(addedModule.reason, /extension tree SHA-256 mismatch/);
+        rmSync(roguePath);
+        assert.equal(await callTool(handlers, "run_experiment", {}, fx.workdir), undefined);
+
+        // Replace loop-state.ts with symlink -> fails closed.
+        const outside = path.join(fx.root, "outside.ts");
+        writeFileSync(outside, loopSrc);
+        rmSync(loopStatePath);
+        symlinkSync(outside, loopStatePath);
+        const symBlocked = await callTool(handlers, "run_experiment", {}, fx.workdir);
+        assert.equal(symBlocked?.block, true);
+        assert.match(symBlocked.reason, /symlink/);
+        rmSync(loopStatePath);
+        writeFileSync(loopStatePath, loopSrc);
+        assert.equal(await callTool(handlers, "run_experiment", {}, fx.workdir), undefined);
+      },
+    );
+  } finally {
+    fx.cleanup();
+  }
+});

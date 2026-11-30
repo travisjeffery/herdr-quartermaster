@@ -76,7 +76,8 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 
 # [autoresearch]          # constraint-gated role:autoresearch campaigns (docs/roles.md)
 # extension_path = "~/.local/share/pi-autoresearch/extensions/pi-autoresearch/index.ts"
-# extension_sha256 = ""   # optional 64-char hex SHA-256 pin for extension_path
+# extension_sha256 = ""   # optional 64-char hex SHA-256 pin for extension_path (single file)
+# extension_tree_sha256 = "" # optional 64-char hex SHA-256 tree digest over all .ts/.js/.mjs/.json modules under extension_path's dir (`quartermaster autoresearch hash`)
 # default_max_iterations = 30
 # max_iterations_cap = 100
 # default_max_minutes = 0

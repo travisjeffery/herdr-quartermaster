@@ -56,6 +56,12 @@ type AutoresearchConfig struct {
 	// digest of ExtensionPath. When set, dispatch and run_experiment verify
 	// exact digest equality before running.
 	ExtensionSHA256 string `toml:"extension_sha256"`
+	// ExtensionTreeSHA256 optionally pins the deterministic SHA-256 tree digest
+	// over all regular non-hidden .ts/.js/.mjs/.json files under
+	// filepath.Dir(ExtensionPath), protecting multi-file extensions (such as
+	// pi-autoresearch v2.0.0) against sibling-module tampering. Compute with
+	// `quartermaster autoresearch hash`.
+	ExtensionTreeSHA256 string `toml:"extension_tree_sha256"`
 	// DefaultMaxIterations is the default per-campaign experiment cap (default 30).
 	DefaultMaxIterations int `toml:"default_max_iterations"`
 	// MaxIterationsCap is the hard ceiling on maxIterations (default 100).
@@ -116,6 +122,14 @@ func (c Config) validateAutoresearch(md *toml.MetaData) error {
 			return fmt.Errorf("[autoresearch] extension_sha256 %q must be a 64-character hex SHA-256 digest", a.ExtensionSHA256)
 		}
 	}
+	if a.ExtensionTreeSHA256 != "" {
+		if strings.TrimSpace(a.ExtensionPath) == "" {
+			return errors.New("[autoresearch] extension_tree_sha256 requires extension_path to be set")
+		}
+		if !autoresearchSHA256RE.MatchString(strings.TrimSpace(a.ExtensionTreeSHA256)) {
+			return fmt.Errorf("[autoresearch] extension_tree_sha256 %q must be a 64-character hex SHA-256 digest", a.ExtensionTreeSHA256)
+		}
+	}
 	defaultDefined := md != nil && md.IsDefined("autoresearch", "default_max_iterations")
 	if a.DefaultMaxIterations < 0 || (a.DefaultMaxIterations == 0 && defaultDefined) {
 		return fmt.Errorf("[autoresearch] default_max_iterations %d must be > 0", a.DefaultMaxIterations)
@@ -139,37 +153,303 @@ func (c Config) validateAutoresearch(md *toml.MetaData) error {
 	return nil
 }
 
-// resolveAutoresearchExtension verifies that [autoresearch] extension_path is
-// configured, points to a real regular local file, and matches extension_sha256
-// when pinned.
-func (c Config) resolveAutoresearchExtension() (extPath string, extSHA string, err error) {
-	raw := strings.TrimSpace(c.Autoresearch.ExtensionPath)
-	if raw == "" {
-		return "", "", fmt.Errorf("%w: [autoresearch] extension_path is not configured; pin a reviewed local pi-autoresearch index.ts path in config.toml", errAutoresearch)
+// AutoresearchExtensionInfo describes a verified local pi-autoresearch
+// extension entrypoint, its directory-tree integrity digests, and any bundled
+// sibling skills/ directory discovered alongside the package checkout.
+type AutoresearchExtensionInfo struct {
+	Path       string            `json:"extension_path"`
+	Dir        string            `json:"extension_dir"`
+	SHA256     string            `json:"extension_sha256"`
+	TreeSHA256 string            `json:"extension_tree_sha256"`
+	Files      map[string]string `json:"extension_files"`
+	SkillsDir  string            `json:"skills_dir,omitempty"`
+}
+
+func isAutoresearchExtensionModuleFile(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".ts", ".js", ".mjs", ".json":
+		return true
+	default:
+		return false
 	}
-	if isFloatingExtensionSpec(raw) {
-		return "", "", fmt.Errorf("%w: [autoresearch] extension_path %q must be a pinned local file path, not a floating specifier", errAutoresearch, raw)
+}
+
+// computeAutoresearchTreeSHA256 computes a canonical SHA-256 tree digest from a
+// map of POSIX-relative module paths to their lowercase SHA-256 file digests.
+// Both Go and pi/autoresearch.ts use this exact format: for each sorted relPath,
+// hash "<fileSHA>\x00<relPath>\x00".
+func computeAutoresearchTreeSHA256(files map[string]string) string {
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
 	}
-	extPath = expandHome(raw)
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, rel := range keys {
+		h.Write([]byte(strings.ToLower(strings.TrimSpace(files[rel]))))
+		h.Write([]byte{0})
+		h.Write([]byte(rel))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// hashAutoresearchExtensionTree hashes all regular non-hidden .ts/.js/.mjs/.json
+// files under filepath.Dir(extPath) (following symlinked parent roots cleanly
+// while rejecting symlinked module files inside the extension directory) and
+// returns both the deterministic tree digest and the per-file SHA-256 map.
+func hashAutoresearchExtensionTree(extPath string) (treeSHA string, files map[string]string, err error) {
+	fi, err := os.Stat(extPath)
+	if err != nil {
+		return "", nil, err
+	}
+	if fi.IsDir() {
+		return "", nil, fmt.Errorf("%w: pinned extension_path %s is a directory, want extension entrypoint file", errAutoresearch, extPath)
+	}
+	walkRoot, err := filepath.EvalSymlinks(filepath.Dir(extPath))
+	if err != nil {
+		return "", nil, err
+	}
+	entryBase := filepath.Base(extPath)
+	entryPath := filepath.Join(walkRoot, entryBase)
+	efi, err := os.Lstat(entryPath)
+	if err != nil {
+		return "", nil, err
+	}
+	if efi.Mode()&os.ModeSymlink != 0 || !efi.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("%w: extension module %s must be a regular file, not a symlink", errAutoresearch, entryBase)
+	}
+	files = map[string]string{}
+	err = filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if p == walkRoot {
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if name == "node_modules" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			rel, _ := filepath.Rel(walkRoot, p)
+			if isAutoresearchExtensionModuleFile(name) {
+				return fmt.Errorf("%w: extension module %s must be a regular file, not a symlink", errAutoresearch, filepath.ToSlash(rel))
+			}
+			if sfi, serr := os.Stat(p); serr == nil && sfi.IsDir() {
+				return fmt.Errorf("%w: extension subdirectory %s must not be a symlink", errAutoresearch, filepath.ToSlash(rel))
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || !isAutoresearchExtensionModuleFile(name) {
+			return nil
+		}
+		rel, rerr := filepath.Rel(walkRoot, p)
+		if rerr != nil {
+			return rerr
+		}
+		relPosix := filepath.ToSlash(rel)
+		sum, serr := sha256FileHex(p)
+		if serr != nil {
+			return serr
+		}
+		files[relPosix] = sum
+		return nil
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	entryRel := filepath.ToSlash(entryBase)
+	if _, ok := files[entryRel]; !ok {
+		sum, serr := sha256FileHex(entryPath)
+		if serr != nil {
+			return "", nil, serr
+		}
+		files[entryRel] = sum
+	}
+	if len(files) == 0 {
+		return "", nil, fmt.Errorf("%w: no extension module files found under %s", errAutoresearch, walkRoot)
+	}
+	return computeAutoresearchTreeSHA256(files), files, nil
+}
+
+// resolveAutoresearchSkillsDir locates a bundled pi-autoresearch skills/
+// directory alongside extPath (supporting <pkg>/extensions/pi-autoresearch/index.ts,
+// <pkg>/extensions/index.ts, and <pkg>/index.ts layouts). Returns "" when no
+// matching bundled skills directory exists.
+func resolveAutoresearchSkillsDir(extPath string) string {
+	trimmed := strings.TrimSpace(extPath)
+	if trimmed == "" {
+		return ""
+	}
+	var startDirs []string
+	extDir := filepath.Clean(filepath.Dir(expandHome(trimmed)))
+	startDirs = append(startDirs, extDir)
+	if realDir, err := filepath.EvalSymlinks(extDir); err == nil {
+		realDir = filepath.Clean(realDir)
+		if realDir != extDir {
+			startDirs = append(startDirs, realDir)
+		}
+	}
+	seenRoots := map[string]bool{}
+	for _, start := range startDirs {
+		cur := start
+		for depth := 0; depth <= 2; depth++ {
+			if seenRoots[cur] {
+				break
+			}
+			seenRoots[cur] = true
+			skillsDir := filepath.Join(cur, "skills")
+			if fi, err := os.Stat(skillsDir); err == nil && fi.IsDir() {
+				if hasAutoresearchBundledSkill(skillsDir) || isAutoresearchPackageSkills(cur, skillsDir) {
+					return filepath.Clean(skillsDir)
+				}
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	return ""
+}
+
+func hasAutoresearchBundledSkill(skillsDir string) bool {
+	entries, err := os.ReadDir(skillsDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "autoresearch-") {
+			continue
+		}
+		if fi, err := os.Stat(filepath.Join(skillsDir, entry.Name(), "SKILL.md")); err == nil && !fi.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func isAutoresearchPackageSkills(pkgRoot, skillsDir string) bool {
+	raw, err := os.ReadFile(filepath.Join(pkgRoot, "package.json"))
+	if err != nil {
+		return false
+	}
+	var pkg struct {
+		Name string `json:"name"`
+		Pi   struct {
+			Skills []string `json:"skills"`
+		} `json:"pi"`
+	}
+	if err := json.Unmarshal(raw, &pkg); err != nil {
+		return false
+	}
+	declaresSkills := false
+	for _, s := range pkg.Pi.Skills {
+		cleaned := filepath.Clean(strings.TrimSpace(s))
+		if cleaned == "skills" {
+			declaresSkills = true
+			break
+		}
+	}
+	if !declaresSkills && !strings.Contains(strings.ToLower(pkg.Name), "autoresearch") {
+		return false
+	}
+	entries, err := os.ReadDir(skillsDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		if fi, err := os.Stat(filepath.Join(skillsDir, entry.Name(), "SKILL.md")); err == nil && !fi.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// inspectAutoresearchExtension validates a local extension_path and computes
+// its single-file SHA-256, directory-tree SHA-256, per-file hashes, and any
+// bundled skills/ directory without checking config pins.
+func inspectAutoresearchExtension(raw string) (AutoresearchExtensionInfo, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: [autoresearch] extension_path is not configured; pin a reviewed local pi-autoresearch index.ts path in config.toml", errAutoresearch)
+	}
+	if isFloatingExtensionSpec(trimmed) {
+		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: [autoresearch] extension_path %q must be a pinned local file path, not a floating specifier", errAutoresearch, trimmed)
+	}
+	extPath := expandHome(trimmed)
 	if !filepath.IsAbs(extPath) {
-		return "", "", fmt.Errorf("%w: [autoresearch] extension_path %q must be an absolute local path", errAutoresearch, raw)
+		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: [autoresearch] extension_path %q must be an absolute local path", errAutoresearch, trimmed)
 	}
 	fi, err := os.Stat(extPath)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: pinned extension_path %s: %v", errAutoresearch, extPath, err)
+		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: pinned extension_path %s: %v", errAutoresearch, extPath, err)
 	}
 	if fi.IsDir() {
-		return "", "", fmt.Errorf("%w: pinned extension_path %s is a directory, want extension entrypoint file", errAutoresearch, extPath)
+		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: pinned extension_path %s is a directory, want extension entrypoint file", errAutoresearch, extPath)
 	}
 	actualSHA, err := sha256FileHex(extPath)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: hash extension_path %s: %v", errAutoresearch, extPath, err)
+		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: hash extension_path %s: %v", errAutoresearch, extPath, err)
+	}
+	treeSHA, files, err := hashAutoresearchExtensionTree(extPath)
+	if err != nil {
+		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: hash extension tree %s: %v", errAutoresearch, filepath.Dir(extPath), err)
+	}
+	return AutoresearchExtensionInfo{
+		Path:       extPath,
+		Dir:        filepath.Dir(extPath),
+		SHA256:     actualSHA,
+		TreeSHA256: treeSHA,
+		Files:      files,
+		SkillsDir:  resolveAutoresearchSkillsDir(extPath),
+	}, nil
+}
+
+// resolveAutoresearchExtensionInfo verifies that [autoresearch] extension_path
+// is configured, points to a real regular local file, and matches
+// extension_sha256 and/or extension_tree_sha256 when pinned.
+func (c Config) resolveAutoresearchExtensionInfo() (AutoresearchExtensionInfo, error) {
+	info, err := inspectAutoresearchExtension(c.Autoresearch.ExtensionPath)
+	if err != nil {
+		return AutoresearchExtensionInfo{}, err
 	}
 	wantSHA := strings.ToLower(strings.TrimSpace(c.Autoresearch.ExtensionSHA256))
-	if wantSHA != "" && actualSHA != wantSHA {
-		return "", "", fmt.Errorf("%w: pinned extension_path %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, extPath, wantSHA[:12], actualSHA[:12])
+	if wantSHA != "" && info.SHA256 != wantSHA {
+		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: pinned extension_path %s SHA-256 mismatch (expected %s, got %s; run `quartermaster autoresearch hash %s` to inspect current digests)",
+			errAutoresearch, info.Path, wantSHA[:12], info.SHA256[:12], info.Path)
 	}
-	return extPath, actualSHA, nil
+	wantTreeSHA := strings.ToLower(strings.TrimSpace(c.Autoresearch.ExtensionTreeSHA256))
+	if wantTreeSHA != "" && info.TreeSHA256 != wantTreeSHA {
+		return AutoresearchExtensionInfo{}, fmt.Errorf("%w: pinned extension tree %s SHA-256 mismatch (expected %s, got %s; run `quartermaster autoresearch hash %s` to inspect current digests)",
+			errAutoresearch, info.Dir, wantTreeSHA[:12], info.TreeSHA256[:12], info.Path)
+	}
+	return info, nil
+}
+
+// resolveAutoresearchExtension verifies that [autoresearch] extension_path is
+// configured, points to a real regular local file, and matches extension_sha256
+// and extension_tree_sha256 when pinned.
+func (c Config) resolveAutoresearchExtension() (extPath string, extSHA string, err error) {
+	info, err := c.resolveAutoresearchExtensionInfo()
+	if err != nil {
+		return "", "", err
+	}
+	return info.Path, info.SHA256, nil
 }
 
 func sha256FileHex(p string) (string, error) {
@@ -185,18 +465,20 @@ func sha256FileHex(p string) (string, error) {
 // (mode 0600 inside a 0700 directory) and passed to Pi via
 // QUARTERMASTER_AUTORESEARCH_MANIFEST.
 type AutoresearchManifest struct {
-	Version          int               `json:"version"`
-	Bead             string            `json:"bead"`
-	CreatedAt        time.Time         `json:"created_at"`
-	Workdir          string            `json:"workdir"`
-	BaseRef          string            `json:"base_ref,omitempty"`
-	MaxIterations    int               `json:"max_iterations"`
-	SpendUSD         string            `json:"spend_usd,omitempty"`
-	ExtensionPath    string            `json:"extension_path,omitempty"`
-	ExtensionSHA256  string            `json:"extension_sha256,omitempty"`
-	HarnessFiles     map[string]string `json:"harness_files"`
-	FrozenPaths      []string          `json:"frozen_paths,omitempty"`
-	FrozenFileHashes map[string]string `json:"frozen_file_hashes,omitempty"`
+	Version             int               `json:"version"`
+	Bead                string            `json:"bead"`
+	CreatedAt           time.Time         `json:"created_at"`
+	Workdir             string            `json:"workdir"`
+	BaseRef             string            `json:"base_ref,omitempty"`
+	MaxIterations       int               `json:"max_iterations"`
+	SpendUSD            string            `json:"spend_usd,omitempty"`
+	ExtensionPath       string            `json:"extension_path,omitempty"`
+	ExtensionSHA256     string            `json:"extension_sha256,omitempty"`
+	ExtensionTreeSHA256 string            `json:"extension_tree_sha256,omitempty"`
+	ExtensionFiles      map[string]string `json:"extension_files,omitempty"`
+	HarnessFiles        map[string]string `json:"harness_files"`
+	FrozenPaths         []string          `json:"frozen_paths,omitempty"`
+	FrozenFileHashes    map[string]string `json:"frozen_file_hashes,omitempty"`
 }
 
 func autoresearchStateDir() string { return filepath.Join(stateDir(), "autoresearch") }
@@ -322,6 +604,18 @@ func validateAutoresearchManifestStruct(m AutoresearchManifest) error {
 	}
 	if m.ExtensionSHA256 != "" && !autoresearchSHA256RE.MatchString(m.ExtensionSHA256) {
 		return fmt.Errorf("%w: manifest invalid extension_sha256", errAutoresearch)
+	}
+	if m.ExtensionTreeSHA256 != "" && !autoresearchSHA256RE.MatchString(m.ExtensionTreeSHA256) {
+		return fmt.Errorf("%w: manifest invalid extension_tree_sha256", errAutoresearch)
+	}
+	for rel, digest := range m.ExtensionFiles {
+		norm, err := normalizeSafeRelPath(rel)
+		if err != nil || strings.HasSuffix(norm, "/") {
+			return fmt.Errorf("%w: manifest extension_files path %q: invalid relative file path", errAutoresearch, rel)
+		}
+		if !autoresearchSHA256RE.MatchString(digest) {
+			return fmt.Errorf("%w: manifest invalid SHA-256 for extension file %s", errAutoresearch, rel)
+		}
 	}
 	return nil
 }
@@ -540,6 +834,8 @@ type AutoresearchPrepareOpts struct {
 	SpendUSD             string
 	ExtensionPath        string
 	ExtensionSHA256      string
+	ExtensionTreeSHA256  string
+	ExtensionFiles       map[string]string
 	FrozenPaths          []string
 	SkipDefaultAfterHook bool
 }
@@ -777,18 +1073,52 @@ func prepareAutoresearchCampaign(cfg Config, opts AutoresearchPrepareOpts) (Auto
 		baseRef = "main"
 	}
 
+	extPath := strings.TrimSpace(opts.ExtensionPath)
+	extSHA := strings.ToLower(strings.TrimSpace(opts.ExtensionSHA256))
+	extTreeSHA := strings.ToLower(strings.TrimSpace(opts.ExtensionTreeSHA256))
+	var extFiles map[string]string
+	if len(opts.ExtensionFiles) > 0 {
+		extFiles = make(map[string]string, len(opts.ExtensionFiles))
+		for k, v := range opts.ExtensionFiles {
+			extFiles[k] = strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	if extPath != "" {
+		extPath = expandHome(extPath)
+		if extSHA == "" {
+			computedSHA, serr := sha256FileHex(extPath)
+			if serr != nil {
+				return AutoresearchManifest{}, "", fmt.Errorf("%w: hash extension_path %s: %v", errAutoresearch, extPath, serr)
+			}
+			extSHA = computedSHA
+		}
+		if extTreeSHA == "" || len(extFiles) == 0 {
+			computedTreeSHA, computedFiles, terr := hashAutoresearchExtensionTree(extPath)
+			if terr != nil {
+				return AutoresearchManifest{}, "", fmt.Errorf("%w: hash extension tree %s: %v", errAutoresearch, filepath.Dir(extPath), terr)
+			}
+			if extTreeSHA != "" && computedTreeSHA != extTreeSHA {
+				return AutoresearchManifest{}, "", fmt.Errorf("%w: pinned extension tree %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, filepath.Dir(extPath), extTreeSHA[:12], computedTreeSHA[:12])
+			}
+			extTreeSHA = computedTreeSHA
+			extFiles = computedFiles
+		}
+	}
+
 	m := AutoresearchManifest{
-		Version:         autoresearchManifestVersion,
-		Bead:            opts.Bead,
-		CreatedAt:       time.Now().UTC(),
-		Workdir:         absWorkdir,
-		BaseRef:         baseRef,
-		MaxIterations:   maxIter,
-		SpendUSD:        strings.TrimSpace(opts.SpendUSD),
-		ExtensionPath:   opts.ExtensionPath,
-		ExtensionSHA256: strings.ToLower(strings.TrimSpace(opts.ExtensionSHA256)),
-		HarnessFiles:    harnessFiles,
-		FrozenPaths:     frozenPaths,
+		Version:             autoresearchManifestVersion,
+		Bead:                opts.Bead,
+		CreatedAt:           time.Now().UTC(),
+		Workdir:             absWorkdir,
+		BaseRef:             baseRef,
+		MaxIterations:       maxIter,
+		SpendUSD:            strings.TrimSpace(opts.SpendUSD),
+		ExtensionPath:       extPath,
+		ExtensionSHA256:     extSHA,
+		ExtensionTreeSHA256: extTreeSHA,
+		ExtensionFiles:      extFiles,
+		HarnessFiles:        harnessFiles,
+		FrozenPaths:         frozenPaths,
 	}
 	if len(frozenHashes) > 0 {
 		m.FrozenFileHashes = frozenHashes
@@ -833,13 +1163,50 @@ func verifyAutoresearchManifest(m AutoresearchManifest) error {
 	if err := verifyMap("frozen file", m.FrozenFileHashes); err != nil {
 		return err
 	}
-	if m.ExtensionPath != "" && m.ExtensionSHA256 != "" {
-		got, err := sha256FileHex(m.ExtensionPath)
-		if err != nil {
-			return fmt.Errorf("%w: pinned extension %s: %v", errAutoresearch, m.ExtensionPath, err)
+	if m.ExtensionPath != "" {
+		if m.ExtensionSHA256 != "" {
+			got, err := sha256FileHex(m.ExtensionPath)
+			if err != nil {
+				return fmt.Errorf("%w: pinned extension %s: %v", errAutoresearch, m.ExtensionPath, err)
+			}
+			if got != strings.ToLower(m.ExtensionSHA256) {
+				return fmt.Errorf("%w: pinned extension %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, m.ExtensionPath, m.ExtensionSHA256[:12], got[:12])
+			}
 		}
-		if got != strings.ToLower(m.ExtensionSHA256) {
-			return fmt.Errorf("%w: pinned extension %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, m.ExtensionPath, m.ExtensionSHA256[:12], got[:12])
+		if len(m.ExtensionFiles) > 0 {
+			extRoot, err := filepath.EvalSymlinks(filepath.Dir(m.ExtensionPath))
+			if err != nil {
+				return fmt.Errorf("%w: pinned extension dir %s: %v", errAutoresearch, filepath.Dir(m.ExtensionPath), err)
+			}
+			for _, rel := range slices.Sorted(mapsKeys(m.ExtensionFiles)) {
+				want := strings.ToLower(m.ExtensionFiles[rel])
+				full := filepath.Join(extRoot, filepath.FromSlash(rel))
+				lfi, err := os.Lstat(full)
+				if err != nil {
+					return fmt.Errorf("%w: extension file %s missing or unreadable: %v", errAutoresearch, rel, err)
+				}
+				if lfi.IsDir() || lfi.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("%w: extension file %s must be a regular file, not a symlink or directory", errAutoresearch, rel)
+				}
+				got, err := sha256FileHex(full)
+				if err != nil {
+					return fmt.Errorf("%w: hash extension file %s: %v", errAutoresearch, rel, err)
+				}
+				if got != want {
+					return fmt.Errorf("%w: extension file %s SHA-256 mismatch (expected %s, got %s)", errAutoresearch, rel, want[:12], got[:12])
+				}
+			}
+		}
+		if m.ExtensionTreeSHA256 != "" {
+			gotTree, _, err := hashAutoresearchExtensionTree(m.ExtensionPath)
+			if err != nil {
+				return fmt.Errorf("%w: pinned extension tree %s: %v", errAutoresearch, filepath.Dir(m.ExtensionPath), err)
+			}
+			wantTree := strings.ToLower(m.ExtensionTreeSHA256)
+			if gotTree != wantTree {
+				return fmt.Errorf("%w: pinned extension tree %s SHA-256 mismatch (expected %s, got %s; run `quartermaster autoresearch hash %s` to inspect current digests)",
+					errAutoresearch, filepath.Dir(m.ExtensionPath), wantTree[:12], gotTree[:12], m.ExtensionPath)
+			}
 		}
 	}
 	return nil
@@ -1038,7 +1405,8 @@ const autoresearchUsage = `usage:
   quartermaster autoresearch prepare <bead> --workdir <dir> [--harness-dir <dir>] [--max-iterations N] [--spend USD] [--freeze PATH]... [--base REF] [--json]
   quartermaster autoresearch verify <bead> [--json]
   quartermaster autoresearch check-clean <dir> [--base REF] [--json]
-  quartermaster autoresearch status <bead> [--json]`
+  quartermaster autoresearch status <bead> [--json]
+  quartermaster autoresearch hash [<extension-path>] [--json]`
 
 func autoresearchCmd(cfg Config, args []string, out io.Writer) error {
 	if len(args) == 0 {
@@ -1064,23 +1432,25 @@ func autoresearchCmd(cfg Config, args []string, out io.Writer) error {
 		if len(pos) != 1 {
 			return errors.New(autoresearchUsage)
 		}
-		var extPath, extSHA string
+		var extInfo AutoresearchExtensionInfo
 		if strings.TrimSpace(cfg.Autoresearch.ExtensionPath) != "" {
-			extPath, extSHA, err = cfg.resolveAutoresearchExtension()
+			extInfo, err = cfg.resolveAutoresearchExtensionInfo()
 			if err != nil {
 				return err
 			}
 		}
 		m, path, err := prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
-			Bead:            pos[0],
-			Workdir:         *workdir,
-			HarnessDir:      *harnessDir,
-			BaseRef:         *baseRef,
-			MaxIterations:   *maxIter,
-			SpendUSD:        *spend,
-			ExtensionPath:   extPath,
-			ExtensionSHA256: extSHA,
-			FrozenPaths:     frozen,
+			Bead:                pos[0],
+			Workdir:             *workdir,
+			HarnessDir:          *harnessDir,
+			BaseRef:             *baseRef,
+			MaxIterations:       *maxIter,
+			SpendUSD:            *spend,
+			ExtensionPath:       extInfo.Path,
+			ExtensionSHA256:     extInfo.SHA256,
+			ExtensionTreeSHA256: extInfo.TreeSHA256,
+			ExtensionFiles:      extInfo.Files,
+			FrozenPaths:         frozen,
 		})
 		if err != nil {
 			return err
@@ -1120,7 +1490,12 @@ func autoresearchCmd(cfg Config, args []string, out io.Writer) error {
 				Manifest     AutoresearchManifest `json:"manifest"`
 			}{OK: true, ManifestPath: path, Manifest: m})
 		}
-		fmt.Fprintf(out, "verified %s (%d harness files, %d frozen files intact)\n", path, len(m.HarnessFiles), len(m.FrozenFileHashes))
+		if len(m.ExtensionFiles) > 0 {
+			fmt.Fprintf(out, "verified %s (%d harness files, %d frozen files, %d extension files intact)\n",
+				path, len(m.HarnessFiles), len(m.FrozenFileHashes), len(m.ExtensionFiles))
+		} else {
+			fmt.Fprintf(out, "verified %s (%d harness files, %d frozen files intact)\n", path, len(m.HarnessFiles), len(m.FrozenFileHashes))
+		}
 		return nil
 
 	case "check-clean":
@@ -1189,8 +1564,50 @@ func autoresearchCmd(cfg Config, args []string, out io.Writer) error {
 		if m.SpendUSD != "" {
 			fmt.Fprintf(out, "spend_usd:      %s\n", m.SpendUSD)
 		}
+		if m.ExtensionTreeSHA256 != "" {
+			fmt.Fprintf(out, "ext_tree_sha:   %s\n", m.ExtensionTreeSHA256)
+		}
+		if len(m.ExtensionFiles) > 0 {
+			fmt.Fprintf(out, "ext_files:      %d\n", len(m.ExtensionFiles))
+		}
 		fmt.Fprintf(out, "harness_files:  %d\n", len(m.HarnessFiles))
 		fmt.Fprintf(out, "frozen_paths:   %d\n", len(m.FrozenPaths))
+		return nil
+
+	case "hash":
+		fs := flag.NewFlagSet("autoresearch hash", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		asJSON := fs.Bool("json", false, "emit JSON output")
+		pos, err := interspersed(fs, rest)
+		if err != nil {
+			return fmt.Errorf("%v\n%s", err, autoresearchUsage)
+		}
+		if len(pos) > 1 {
+			return errors.New(autoresearchUsage)
+		}
+		target := cfg.Autoresearch.ExtensionPath
+		if len(pos) == 1 {
+			target = pos[0]
+		}
+		info, err := inspectAutoresearchExtension(target)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return writePrettyJSON(out, info)
+		}
+		fmt.Fprintf(out, "extension_path:        %s\n", info.Path)
+		fmt.Fprintf(out, "extension_dir:         %s\n", info.Dir)
+		fmt.Fprintf(out, "extension_sha256:      %s\n", info.SHA256)
+		fmt.Fprintf(out, "extension_tree_sha256: %s\n", info.TreeSHA256)
+		fmt.Fprintf(out, "extension_files:       %d\n", len(info.Files))
+		if info.SkillsDir != "" {
+			fmt.Fprintf(out, "skills_dir:            %s\n", info.SkillsDir)
+		}
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "[autoresearch]")
+		fmt.Fprintf(out, "extension_path = %q\n", info.Path)
+		fmt.Fprintf(out, "extension_tree_sha256 = %q\n", info.TreeSHA256)
 		return nil
 
 	default:
