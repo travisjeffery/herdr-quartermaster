@@ -193,6 +193,11 @@ type Config struct {
 	// (`quartermaster distill`, digest surfacing, and Tailnet Web Inbox review;
 	// distill.go, docs/distill.md).
 	Distill DistillConfig `toml:"distill"`
+
+	// Worktrees configures local copy-on-write (CoW) worktree creation via
+	// git-coworktree and safe CoW-reflink cloning of gitignored dependency
+	// directories ([worktrees]; coworktree.go, docs/configuration.md).
+	Worktrees WorktreesConfig `toml:"worktrees"`
 }
 
 const (
@@ -1563,6 +1568,12 @@ func loadConfig() (Config, error) {
 	}
 	if err := cfg.validateDistill(&md); err != nil {
 		return cfg, err
+	}
+	if err := cfg.validateWorktrees(); err != nil {
+		return cfg, err
+	}
+	if cfg.Worktrees.Directory != "" {
+		cfg.Worktrees.Directory = expandHome(cfg.Worktrees.Directory)
 	}
 	if err := cfg.validateCouncils(&md); err != nil {
 		return cfg, err

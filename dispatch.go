@@ -347,13 +347,9 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			}
 		}
 		branch = branchFor(cfg.BranchPrefix, b)
-		opened, err = hh.WorktreeCreate(repo, branch, cfg.BaseBranch, name, o.Focus)
+		opened, err = openOrCreateWorktree(cfg, hh, host, repo, branch, name, o.Focus)
 		if err != nil {
-			// A resumed bead already has its branch.
-			var err2 error
-			if opened, err2 = hh.WorktreeOpen(repo, branch, name, o.Focus); err2 != nil {
-				return "", fmt.Errorf("worktree for %s%s: %v; open: %v", branch, onHost(host), err, err2)
-			}
+			return "", err
 		}
 		workdir = opened.Path
 	} else {
