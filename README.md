@@ -125,6 +125,8 @@ quartermaster configure
 quartermaster coordinator
 ```
 
+To swap a long-running coordinator for a fresh one, have it run `quartermaster coordinator --handoff --notes-file -`, exit it, then run `quartermaster coordinator`: the new session reads the handoff bead first.
+
 ## Documentation
 
 ### Getting started & core workflow
