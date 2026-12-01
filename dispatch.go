@@ -685,6 +685,7 @@ func openCoordinator(cfg Config, h Herdr, kind string) (string, error) {
 	}
 	_ = tickerStart(cfg)
 	first := "Run `quartermaster context` and give me a short status: what needs me, what's in review, what's ready to start."
+	first = withCoordinatorHandoff(cfg, first)
 	args := cfg.coordinatorArgs(kind)
 	if kind == "pi" {
 		if args, err = cfg.piLaunch(localHost, args, "coordinator", ""); err != nil {

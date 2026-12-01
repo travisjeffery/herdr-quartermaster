@@ -20,6 +20,10 @@ qm is a short alias: qm context is quartermaster context.
 
 Usage:
   quartermaster coordinator [--agent K]                open (or focus) the coordinator agent
+  quartermaster coordinator --handoff [--json]         record a coordinator handoff (live state + the outgoing
+                [--notes-file F|-] [--reason R]        coordinator's notes) in <state>/handoffs/coordinator.json
+                                                       and a needs_me bead the next coordinator reads first
+  quartermaster coordinator --handoff-show [--json]    print the latest coordinator handoff record
   quartermaster dispatch <bead> [--agent K] [--role R] [--focus]  start a worker on a bead (worktree or role dir)
                 [--host H] [--force] [--by WHO]        on host H (default: the bead's host: label, else
                                                        local); --force ignores needs: and held lock: labels;
@@ -353,6 +357,9 @@ func run(args []string) error {
 	queueFlag := fs.Bool("queue", false, "board: open directly in the Needs You Decision Queue")
 	jsonFlag := fs.Bool("json", false, "context, digest, inbox, show, memory, roles: emit JSON output")
 	reasonFlag := fs.String("reason", "", "close: what shipped and how it was verified")
+	handoffFlag := fs.Bool("handoff", false, "coordinator: record a handoff for the next coordinator; never stops the running one")
+	handoffShowFlag := fs.Bool("handoff-show", false, "coordinator: print the latest coordinator handoff record")
+	notesFileFlag := fs.String("notes-file", "", "coordinator --handoff: the outgoing coordinator's notes (Part B), or - for stdin")
 	by := fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class")
 	pos, err := interspersed(fs, rest)
 	if err != nil {
@@ -360,6 +367,10 @@ func run(args []string) error {
 	}
 	switch cmd {
 	case "coordinator":
+		if *handoffFlag || *handoffShowFlag || *notesFileFlag != "" {
+			o := coordinatorHandoffOpts{Handoff: *handoffFlag, Show: *handoffShowFlag, NotesFile: *notesFileFlag, Reason: *reasonFlag, JSON: *jsonFlag}
+			return coordinatorHandoffCmd(cfg, liveCoordinatorHandoffEnv(cfg, h.on(cfg.coordSocket())), o, os.Stdin, os.Stdout)
+		}
 		msg, err := openCoordinator(cfg, h, *kind)
 		if err != nil {
 			h.Notify("quartermaster: coordinator failed", err.Error())
