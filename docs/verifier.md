@@ -169,10 +169,20 @@ and verifier invocation time:
      (such as `aws --profile viewer *`) are rejected.
    - On `agy`, each rule compiles to word-by-word `command(...)` /
      `command(regex:...)` rules paired with positional surgical per-CLI
-     mutation/secret deny rules and duplicate-`--profile` override protection.
-     Any unconfigured live CLI receives a coarse `command(<cli>)` deny rule so
-     accidental attempts return a clean recoverable tool error instead of
-     terminating headless execution.
+     mutation/secret deny rules, duplicate-`--profile` override protection,
+     and explicit unpinned/wrong-profile denies whenever all rules for a CLI
+     pin a leading `--profile`. Core `kubectl get`/`describe` and opt-in
+     `kubectl` read-only verbs (such as `kubectl logs` and `kubectl top`)
+     permit 0–2 leading scope flags (`--context`, `-n`/`--namespace`,
+     `-A`/`--all-namespaces`) while keeping Secrets (including
+     `--raw /api/.../secrets`) and mutating verbs after leading flags
+     explicitly denied. Profile-pinned `aws --profile <p>` rules without an
+     explicit `--region` pin also permit optional `--region <r>` immediately
+     after `--profile <p>`, and core `git` read-only subcommands allow
+     optional `git --no-pager` while explicitly denying `git -c`, `git -C`,
+     and `git ... --output`. Any unconfigured live CLI receives a coarse
+     `command(<cli>)` deny rule so accidental attempts return a clean
+     recoverable tool error instead of terminating headless execution.
 5. **`allow_http` is strictly `GET`/`HEAD` only.**
    - Allows only `http://` and `https://` `curl` `GET`/`HEAD` checks (scoped
      to `allow_domains` when set).
@@ -194,6 +204,38 @@ and verifier invocation time:
      `verifier_context` digest covering backend, mode, model, compiled policy,
      and prompt, so changing verifier policy or switching modes never reuses a
      pass from an older boundary.
+
+---
+
+## Headless `agy` command rules and pitfalls
+
+When running `backend = "agy"` in headless `--sandbox` mode (especially with
+`mode = "live-readonly"`), keep these runtime behaviors in mind:
+
+- **Use built-in file tools instead of shell utilities.** Headless `agy`
+  intentionally does **not** allow shell `cat`, `head`, `tail`, `grep`, `rg`,
+  `ls`, `find`, `jq`, or `git -C`. Built-in file tools (`read_file`,
+  `grep_search`, `find_by_name`, `list_dir`) cover repository inspection under
+  the sensitive-path `read_file(...)` deny rules. The verifier already runs in
+  the repository working directory, so do not use `cd`, `git -C`, or leading
+  environment variable prefixes (`VAR=val cmd`).
+- **Avoid shell metacharacters and the JMESPath `|` pitfall.** Headless `agy`
+  splits commands on shell operators (`|`, `&`, `;`, `>`, `<`, `$()`), even
+  when `|` appears inside a quoted CLI argument. In particular, JMESPath pipe
+  expressions such as `|[0]` inside `aws --query` split on `|` into an
+  unallowlisted command fragment and abort execution immediately. Omit complex
+  `--query` filters (never use `|` in `--query`) and read the raw CLI output
+  instead.
+- **Unlisted commands and pipes abort headless `agy` immediately.** A command
+  matching an explicit deny rule returns a recoverable tool error, whereas an
+  unlisted command, pipe, or split fragment triggers a headless permission
+  auto-deny and terminates the verifier with empty stdout.
+- **Core read-only CLI coverage.** Core `agy` (and aligned `claude`) rules
+  include `gh pr`/`run`/`issue`/`release`/`workflow` read-only subcommands,
+  read-only `git` subcommands (with optional `git --no-pager`), `bd` and
+  `bd --readonly` `show`/`list`/`search`, `quartermaster distill list`/`show`,
+  and `kubectl get`/`describe` with optional leading `--context`,
+  `-n`/`--namespace`, or `-A`/`--all-namespaces` flags.
 
 ---
 
