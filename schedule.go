@@ -777,6 +777,31 @@ func beadSchedule(b Bead) (string, error) {
 	return "", nil
 }
 
+// beadRepo returns the single repo:<name> label on b, "" if none is present,
+// or an error if b carries an empty/malformed or multiple distinct repo:* labels.
+func beadRepo(b Bead) (string, error) {
+	var found []string
+	for _, l := range b.Labels {
+		name, ok := strings.CutPrefix(l, repoLabel)
+		if !ok {
+			continue
+		}
+		if name == "" || strings.TrimSpace(name) != name {
+			return "", fmt.Errorf("%s has an invalid %s label %q", b.ID, repoLabel, l)
+		}
+		if !slices.Contains(found, name) {
+			found = append(found, name)
+		}
+	}
+	if len(found) > 1 {
+		return "", fmt.Errorf("%s has multiple repo labels (%s)", b.ID, strings.Join(found, ", "))
+	}
+	if len(found) == 1 {
+		return found[0], nil
+	}
+	return "", nil
+}
+
 // findActiveScheduleBead scans all non-closed beads (open, in_progress,
 // needs_me, blocked, etc.) for label `schedule:<name>`. When multiple exist,
 // active worker statuses sort ahead of open and tie-break by ID.
@@ -837,10 +862,10 @@ func checkScheduleAutoDispatch(cfg Config, env ScheduleEnv, name string, sc Sche
 	}
 	lvl, why := scheduleEffectiveLevel(cfg, name, sc, autoState, stopped)
 	if _, err := cfg.allow(b.ID, by, "schedule auto_dispatch", reqClass, lvl, why); err != nil {
-		schedAllowName, schedAllowed := cfg.scheduleAllowsAction(b, "dispatch", autoState, stopped, autoErr)
+		schedAllowName, schedAllowed := cfg.scheduleAllowsAction(b, "dispatch", reqClass, autoState, stopped, autoErr)
 		if reqClass > actionClasses["dispatch"] || !schedAllowed || schedAllowName != name {
 			if why == "" && reqClass <= actionClasses["dispatch"] {
-				if extraWhy := cfg.scheduleAllowDenyReason(b, "dispatch", autoState, stopped, autoErr); extraWhy != "" {
+				if extraWhy := cfg.scheduleAllowDenyReason(b, "dispatch", reqClass, autoState, stopped, autoErr); extraWhy != "" {
 					_, err = cfg.allow(b.ID, by, "schedule auto_dispatch", reqClass, lvl, extraWhy)
 				}
 			}

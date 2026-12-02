@@ -329,6 +329,24 @@ func (s ScheduleConfig) requiredRole() (string, bool) {
 	return role, true
 }
 
+func (s ScheduleConfig) requiredRepo() (string, bool) {
+	repo := s.Repo
+	for _, lbl := range s.Labels {
+		repoName, ok := strings.CutPrefix(lbl, repoLabel)
+		if !ok {
+			continue
+		}
+		if repoName == "" {
+			return "", false
+		}
+		if repo != "" && repo != repoName {
+			return "", false
+		}
+		repo = repoName
+	}
+	return repo, true
+}
+
 func (s ScheduleConfig) location() (*time.Location, error) {
 	if s.Timezone == "" {
 		return time.Local, nil

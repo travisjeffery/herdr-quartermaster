@@ -814,10 +814,10 @@ func TestRolloutTargetLabelParsingBriefAndContext(t *testing.T) {
 			t.Errorf("rolloutBrief missing %q:\n%s", want, rb)
 		}
 	}
-	// Reviewer brief surfaces ping-pong verdict handoff command without PR-authoring boilerplate.
+	// Reviewer brief surfaces ping-pong verdict handoff command and --action approve check without PR-authoring boilerplate.
 	revText := briefForRole(Bead{ID: "rev-1", Title: "Review change"}, builtinRolePreset(roleReviewer), "", "/state/roles/rev-1", "/r", "", "", "")
-	if !strings.Contains(revText, "quartermaster review verdict") || strings.Contains(revText, "auto-merge") {
-		t.Errorf("reviewerBrief missing verdict command or leaked auto-merge:\n%s", revText)
+	if !strings.Contains(revText, "quartermaster review verdict") || !strings.Contains(revText, "quartermaster autonomy check rev-1 --action approve") || strings.Contains(revText, "auto-merge") {
+		t.Errorf("reviewerBrief missing verdict/approve command or leaked auto-merge:\n%s", revText)
 	}
 
 	// Fail closed on empty, invalid, or duplicate rollout-target:* labels.

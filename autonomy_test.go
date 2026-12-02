@@ -973,6 +973,17 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 		cfg.Autonomy.Level = 5
 		cfg.Autonomy.Max = 7
 		cfg.Autonomy.Prod = []string{"*prod*"}
+		cfg.Repo = "/src/app"
+		cfg.Repos = map[string]string{
+			"app":        "/src/app",
+			"other":      "/src/other",
+			"critical":   "/src/critical",
+			"deployable": "/src/deployable",
+		}
+		cfg.Autonomy.MergeClass = map[string]int{
+			"critical":   9,
+			"deployable": 7,
+		}
 		cfg.Schedules = map[string]ScheduleConfig{
 			"pr-review": {
 				Every:        "30m",
@@ -991,6 +1002,17 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 				Title:        "Role via labels schedule",
 				Labels:       []string{"role:reviewer"},
 				AllowActions: []string{"approve"},
+			},
+			"repo-pinned": {
+				Every:        "1h",
+				Title:        "Repo-pinned schedule",
+				Repo:         "app",
+				AllowActions: []string{"approve"},
+			},
+			"auto-merge": {
+				Every:        "1h",
+				Title:        "Scheduled merge",
+				AllowActions: []string{"merge"},
 			},
 			"meta-bypass": {
 				Every:        "1h",
@@ -1126,6 +1148,21 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 				act:  "approve",
 			},
 			{
+				name: "pinned repo missing repo label",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "pinned repo wrong repo label",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:other", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "pinned repo multiple repo labels",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:app", "repo:other", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
 				name: "mutable bead label and description ignored",
 				bead: Bead{
 					ID:          "b-1",
@@ -1161,6 +1198,31 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 		if _, err := runCheck(t, cfg, Bead{ID: "b-lbl-role", Status: StatusInProgress, Labels: []string{"schedule:label-role", "role:reviewer", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
 			t.Errorf("label-role schedule approve: %v", err)
 		}
+		if _, err := runCheck(t, cfg, Bead{ID: "b-repo-ok", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:app", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
+			t.Errorf("repo-pinned schedule approve: %v", err)
+		}
+	})
+
+	t.Run("resolved class 9 from merge_class cannot be bypassed via allow_actions", func(t *testing.T) {
+		cfg := newCfg()
+		crit := Bead{ID: "b-crit", Status: StatusInProgress, Labels: []string{"schedule:auto-merge", "repo:critical", "autonomy:5"}}
+		dep := Bead{ID: "b-dep", Status: StatusInProgress, Labels: []string{"schedule:auto-merge", "repo:deployable", "autonomy:5"}}
+
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		if _, err := runCheck(t, cfg, crit, autonomyOpts{Class: -1, Action: "merge"}); !errors.Is(err, errNotAutonomous) {
+			t.Errorf("autonomy check merge on merge_class=9 repo: got %v, want errNotAutonomous", err)
+		}
+		if _, err := cfg.enforce(crit, "merge", "coordinator"); !errors.Is(err, errNotAutonomous) {
+			t.Errorf("enforce merge on merge_class=9 repo: got %v, want errNotAutonomous", err)
+		}
+
+		// A repo with resolved merge_class=7 (< 9) still passes via allow_actions.
+		if _, err := runCheck(t, cfg, dep, autonomyOpts{Class: -1, Action: "merge"}); err != nil {
+			t.Errorf("autonomy check merge on merge_class=7 repo: %v", err)
+		}
+		if _, err := cfg.enforce(dep, "merge", "coordinator"); err != nil {
+			t.Errorf("enforce merge on merge_class=7 repo: %v", err)
+		}
 	})
 
 	t.Run("autonomy off, circuit breaker, budget, and corrupt state still deny allow_actions", func(t *testing.T) {
@@ -1171,13 +1233,21 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 			Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:5"},
 		}
 
-		// autonomy off denies both L5 and L1 beads.
+		// autonomy off denies both L5 and L1 beads and must NOT trip the circuit breaker
+		// across repeated failed checks while paused, so `autonomy on` immediately restores it.
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		if err := autonomyCmd(cfg, (&fakeAutonomy{bead: b}).env(), []string{"off"}, autonomyOpts{Class: -1}, &strings.Builder{}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := runCheck(t, cfg, b, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "autonomy is off") {
-			t.Errorf("L5 approve while off: %v", err)
+		for range breakerRun + 1 {
+			if _, err := runCheck(t, cfg, b, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "autonomy is off") {
+				t.Errorf("L5 approve while off: %v", err)
+			}
+		}
+		if s, err := loadAutonomy(); err != nil {
+			t.Fatalf("loadAutonomy: %v", err)
+		} else if _, tripped := s.Breakers[b.ID]; tripped {
+			t.Fatalf("autonomy off falsely tripped circuit breaker for %s: %+v", b.ID, s.Breakers)
 		}
 		bLow := Bead{ID: "sched-low", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:1"}}
 		if _, err := runCheck(t, cfg, bLow, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "autonomy is off") {
@@ -1187,7 +1257,7 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := runCheck(t, cfg, b, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
-			t.Errorf("approve after autonomy on: %v", err)
+			t.Errorf("approve after autonomy on (must not be stuck behind breaker): %v", err)
 		}
 
 		// Circuit breaker caps and denies allow_actions (including at L2).
@@ -1228,13 +1298,20 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 			t.Errorf("approve with corrupt autonomy.json: %v", err)
 		}
 
-		// Legacy [autonomy] enabled = false also blocks allow_actions.
+		// Legacy [autonomy] enabled = false also blocks allow_actions without false-tripping the breaker.
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfgDisabled := newCfg()
 		cfgDisabled.Autonomy.Enabled = ptr(false)
 		cfgDisabled.Autonomy.migrate(false)
-		if _, err := runCheck(t, cfgDisabled, b, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) {
-			t.Errorf("approve with [autonomy] enabled=false: %v", err)
+		for range breakerRun + 1 {
+			if _, err := runCheck(t, cfgDisabled, b, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) {
+				t.Errorf("approve with [autonomy] enabled=false: %v", err)
+			}
+		}
+		if s, err := loadAutonomy(); err != nil {
+			t.Fatalf("loadAutonomy: %v", err)
+		} else if _, tripped := s.Breakers[b.ID]; tripped {
+			t.Fatalf("[autonomy] enabled=false falsely tripped circuit breaker for %s: %+v", b.ID, s.Breakers)
 		}
 	})
 }

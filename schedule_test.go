@@ -1884,10 +1884,10 @@ func TestScheduleAllowActionsCreationAndAutoDispatch(t *testing.T) {
 			t.Fatalf("created beads = %d, want 1", len(f.nonClosed))
 		}
 		created := f.nonClosed[0]
-		if schedName, ok := cfg.scheduleAllowsAction(created, "approve", autonomyState{}, false, nil); !ok || schedName != "pr-review" {
+		if schedName, ok := cfg.scheduleAllowsAction(created, "approve", actionClasses["approve"], autonomyState{}, false, nil); !ok || schedName != "pr-review" {
 			t.Fatalf("scheduleAllowsAction(created, approve) = (%q, %v), want (pr-review, true); labels=%v", schedName, ok, created.Labels)
 		}
-		if _, ok := cfg.scheduleAllowsAction(created, "delete", autonomyState{}, false, nil); ok {
+		if _, ok := cfg.scheduleAllowsAction(created, "delete", actionClasses["delete"], autonomyState{}, false, nil); ok {
 			t.Fatal("scheduleAllowsAction unexpectedly allowed delete")
 		}
 

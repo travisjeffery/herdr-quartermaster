@@ -94,12 +94,12 @@ func (c Config) enforceAtClass(b Bead, action, what string, class int, by string
 		// elevated above the action's base class (e.g. a rollout target or
 		// autoresearch spend elevating "dispatch" above class 3).
 		if baseClass, known := actionClasses[action]; known && class <= baseClass {
-			if name, ok := c.scheduleAllowsAction(b, action, state, stopped, stateErr); ok {
+			if name, ok := c.scheduleAllowsAction(b, action, class, state, stopped, stateErr); ok {
 				schedAllow = name
 				prefix = fmt.Sprintf("AUTO: [%s L%d C%d] [schedule:%s allow_actions]", by, lvl, class, name)
 				err = nil
 			} else if why == "" {
-				if extraWhy := c.scheduleAllowDenyReason(b, action, state, stopped, stateErr); extraWhy != "" {
+				if extraWhy := c.scheduleAllowDenyReason(b, action, class, state, stopped, stateErr); extraWhy != "" {
 					_, err = c.allow(b.ID, by, what, class, lvl, extraWhy)
 				}
 			}
