@@ -124,12 +124,12 @@ var claudeCoreBashAllowedTools = []string{
 	"Bash(gh issue view:*)", "Bash(gh issue list:*)",
 	"Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)",
 	"Bash(git rev-parse:*)", "Bash(git ls-files:*)", "Bash(git ls-tree:*)", "Bash(git ls-remote:*)", "Bash(git cat-file:*)",
-	"Bash(git branch --list:*)", "Bash(git branch -a:*)", "Bash(git branch -r:*)", "Bash(git branch --show-current:*)",
+	"Bash(git branch --list:*)", "Bash(git branch --show-current:*)",
 	"Bash(git merge-base:*)", "Bash(git grep:*)",
 	"Bash(git --no-pager log:*)", "Bash(git --no-pager show:*)", "Bash(git --no-pager diff:*)", "Bash(git --no-pager status:*)",
 	"Bash(git --no-pager rev-parse:*)", "Bash(git --no-pager ls-files:*)", "Bash(git --no-pager ls-tree:*)", "Bash(git --no-pager ls-remote:*)",
-	"Bash(git --no-pager cat-file:*)", "Bash(git --no-pager branch --list:*)", "Bash(git --no-pager branch -a:*)",
-	"Bash(git --no-pager branch -r:*)", "Bash(git --no-pager branch --show-current:*)", "Bash(git --no-pager merge-base:*)", "Bash(git --no-pager grep:*)",
+	"Bash(git --no-pager cat-file:*)", "Bash(git --no-pager branch --list:*)",
+	"Bash(git --no-pager branch --show-current:*)", "Bash(git --no-pager merge-base:*)", "Bash(git --no-pager grep:*)",
 	"Bash(bd show:*)", "Bash(bd list:*)", "Bash(bd search:*)",
 	"Bash(bd --readonly show:*)", "Bash(bd --readonly list:*)", "Bash(bd --readonly search:*)",
 	"Bash(quartermaster distill list:*)", "Bash(quartermaster distill show:*)",
@@ -319,6 +319,27 @@ func agyCoreTokenDenyRules() []string {
 		"command(regex:^git$ ^--no-pager$ ^(?:add|commit|push|checkout|switch|reset|clean|merge|rebase|tag|stash|am|apply|cherry-pick|revert|pull|fetch|clone|init|config|remote|rm|mv|worktree)$)",
 	)
 	out = append(out, agyDenyTokenAtAnyPos("git", 8, `^--output(?:=.*)?$`)...)
+	// Always deny mutating git branch flags (-d/-D/-m/-M/-c/-C/-f/-t/-u,
+	// including bundled short flags such as -rD/-am, and long mutating flags)
+	// on both `git branch` and `git --no-pager branch`, even when combined with -a/-r.
+	gitBranchMutatingFlag := `^(?:-[A-Za-z]*[dDmMcCftu].*|--(?:delete|delete-merged|move|copy|force|track|set-upstream-to|unset-upstream|edit-description|create-reflog)(?:=.*)?)$`
+	for skip := 0; skip <= 6; skip++ {
+		parts := make([]string, 0, 3+skip)
+		parts = append(parts, `^git$`, `^branch$`)
+		for range skip {
+			parts = append(parts, `\S+`)
+		}
+		parts = append(parts, gitBranchMutatingFlag)
+		out = append(out, "command(regex:"+strings.Join(parts, " ")+")")
+
+		npParts := make([]string, 0, 4+skip)
+		npParts = append(npParts, `^git$`, `^--no-pager$`, `^branch$`)
+		for range skip {
+			npParts = append(npParts, `\S+`)
+		}
+		npParts = append(npParts, gitBranchMutatingFlag)
+		out = append(out, "command(regex:"+strings.Join(npParts, " ")+")")
+	}
 	// Always deny mutating bd subcommands even when prefixed with --readonly.
 	out = append(out, "command(regex:^bd$ ^--readonly$ ^(?:note|close|update|create|delete)$)")
 	// Always deny shell commands referencing sensitive credential paths or secret-exposing flags.
@@ -920,21 +941,28 @@ func agyPerCLISurgicalDenyRules(cli string) []string {
 	}
 }
 
+// agyDenyDuplicateFlag denies a second occurrence of flagName after an initial
+// leading flagName (including adjacent --flag=a --flag=b) on a scope-pinned CLI
+// so later flags cannot override the allowlisted scope value.
+func agyDenyDuplicateFlag(cli, flagName string) []string {
+	var out []string
+	flagTok := `^` + regexp.QuoteMeta(flagName) + `(?:=.*)?$`
+	for gap := 0; gap <= 12; gap++ {
+		parts := []string{`^` + regexp.QuoteMeta(cli) + `$`, flagTok}
+		for range gap {
+			parts = append(parts, `\S+`)
+		}
+		parts = append(parts, flagTok)
+		out = append(out, "command(regex:"+strings.Join(parts, " ")+")")
+	}
+	return out
+}
+
 // agyDenyDuplicateProfile denies a second --profile flag after an initial
 // --profile <value> (or adjacent --profile=<value> --profile=...) on a
 // profile-pinned CLI so later flags cannot override the allowlisted profile.
 func agyDenyDuplicateProfile(cli string) []string {
-	var out []string
-	profileTok := `^--profile(?:=.*)?$`
-	for gap := 0; gap <= 12; gap++ {
-		parts := []string{`^` + regexp.QuoteMeta(cli) + `$`, profileTok}
-		for range gap {
-			parts = append(parts, `\S+`)
-		}
-		parts = append(parts, profileTok)
-		out = append(out, "command(regex:"+strings.Join(parts, " ")+")")
-	}
-	return out
+	return agyDenyDuplicateFlag(cli, "--profile")
 }
 
 type agyPrefixTrieNode struct {
@@ -1330,6 +1358,7 @@ func (v VerifierConfig) agySettings() (agyVerifierSettings, error) {
 	pinnedProfileCLIs := map[string]bool{}
 	allowedProfiles := map[string]map[string]bool{}
 	unpinnedProfileCLIs := map[string]bool{}
+	pinnedKubectlContext := false
 	if v.isLiveReadOnly() {
 		for _, raw := range v.AllowCommands {
 			p, err := parseAllowCommand(raw)
@@ -1339,6 +1368,9 @@ func (v VerifierConfig) agySettings() (agyVerifierSettings, error) {
 			allowedCLIs[p.exe] = true
 			if p.hasProfile {
 				pinnedProfileCLIs[p.exe] = true
+			}
+			if p.exe == "kubectl" && kubectlPinnedContextVerbIndex(p) > 0 {
+				pinnedKubectlContext = true
 			}
 			if p.hasProfile && p.profileLeading && p.profileVal != "" {
 				if allowedProfiles[p.exe] == nil {
@@ -1396,6 +1428,9 @@ func (v VerifierConfig) agySettings() (agyVerifierSettings, error) {
 			slices.Sort(profiles)
 			deny = append(deny, agyDenyUnpinnedProfile(cli, profiles)...)
 		}
+	}
+	if pinnedKubectlContext {
+		deny = append(deny, agyDenyDuplicateFlag("kubectl", "--context")...)
 	}
 	for _, raw := range v.DenyCommands {
 		deny = append(deny, "command("+strings.TrimSpace(raw)+")")

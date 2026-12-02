@@ -1088,7 +1088,14 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		"git --no-pager diff main..HEAD",
 		"git --no-pager status --short",
 		"git --no-pager rev-parse HEAD",
+		"git branch -a",
+		"git branch -r",
 		"git --no-pager branch --list",
+		"git --no-pager branch -a",
+		"git --no-pager branch -r",
+		"git --no-pager branch -a -vv",
+		"git --no-pager branch --list -a --merged main",
+		"git --no-pager branch -r --contains HEAD --format='%(refname:short)'",
 		"git --no-pager branch --show-current",
 		"git --no-pager grep -c pattern",
 		"git --no-pager log -C -n 1",
@@ -1182,6 +1189,12 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		"git --no-pager commit -m evil",
 		"git diff HEAD~1 --output /tmp/out",
 		"git --no-pager diff --output=/tmp/out",
+		"git branch -r -D origin/rem",
+		"git --no-pager branch -r -D origin/rem",
+		"git --no-pager branch -a -m old new",
+		"git --no-pager branch -a --copy old new",
+		"git --no-pager branch -a --set-upstream-to=origin/main",
+		"git --no-pager branch -rD origin/rem",
 		"gh api /repos/o/r/issues -f title=spam",
 		"gh workflow run ci.yml",
 		"gh release create v1.0.0",
@@ -1272,6 +1285,24 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		"git diff --output=/tmp/out",
 		"git --no-pager diff HEAD~1 --output=/tmp/out",
 		"git --no-pager log -n 1 --output /tmp/out",
+		"git branch -r -D origin/rem",
+		"git branch -a -v -D foo",
+		"git --no-pager branch -r -D origin/rem",
+		"git --no-pager branch -r -d origin/rem",
+		"git --no-pager branch -r --delete origin/rem",
+		"git --no-pager branch -rD origin/rem",
+		"git --no-pager branch -a -m old new",
+		"git --no-pager branch -a -M old new",
+		"git --no-pager branch -a -c old new",
+		"git --no-pager branch -a -C old new",
+		"git --no-pager branch -a --move old new",
+		"git --no-pager branch -a --copy old new",
+		"git --no-pager branch -a -u origin/main",
+		"git --no-pager branch -a --set-upstream-to=origin/main",
+		"git --no-pager branch -a --unset-upstream",
+		"git --no-pager branch -a --edit-description",
+		"git --no-pager branch -a --delete-merged main",
+		"git --no-pager branch -a -f foo",
 		"gh workflow run ci.yml",
 		"gh release create v1.0.0",
 		"bd --readonly close task-1234",
@@ -1413,6 +1444,8 @@ func TestVerifierAgyProfileAndRegionPinning(t *testing.T) {
 		"aws --profile other ec2 describe-instances",
 		"aws --profile=audit --profile=admin s3api list-buckets",
 		"aws --profile=audit --profile admin s3api list-buckets",
+		"kubectl --context staging -n app logs deploy/api --context prod",
+		"kubectl --context=staging-eq --context=prod logs deploy/api",
 		"kubectl --context staging -n app exec deploy/api -- sh",
 	} {
 		if allowed, denied := evalAgyCommandPolicy(t, settings, cmd); allowed || !denied {
@@ -1456,6 +1489,10 @@ func TestVerifierClaudeLiveReadOnlyCommand(t *testing.T) {
 		"Bash(quartermaster distill list:*)",
 		"Bash(quartermaster distill show:*)",
 		"Bash(git --no-pager log:*)",
+		"Bash(git branch --list:*)",
+		"Bash(git branch --show-current:*)",
+		"Bash(git --no-pager branch --list:*)",
+		"Bash(git --no-pager branch --show-current:*)",
 		"Bash(curl -sSI https://example.com:*)",
 		"mcp__victorialogs__query",
 		"Edit", "Write",
@@ -1469,6 +1506,20 @@ func TestVerifierClaudeLiveReadOnlyCommand(t *testing.T) {
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("claude live-readonly argv missing %q:\n%s", want, joined)
+		}
+	}
+	defaultJoined := strings.Join(defaultVerifierCommand, " ")
+	for _, forbidden := range []string{
+		"Bash(git branch -a:*)",
+		"Bash(git branch -r:*)",
+		"Bash(git --no-pager branch -a:*)",
+		"Bash(git --no-pager branch -r:*)",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("claude live-readonly argv must not allow mutable %q", forbidden)
+		}
+		if strings.Contains(defaultJoined, forbidden) {
+			t.Errorf("defaultVerifierCommand must not allow mutable %q", forbidden)
 		}
 	}
 }
