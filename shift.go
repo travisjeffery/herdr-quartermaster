@@ -865,12 +865,13 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 	}
 
 	// Build fresh-context worker args (deliberately omitting resumeArgs).
-	var arExtPath, arManifestPath string
+	var arExt AutoresearchExtensionInfo
+	var arManifestPath string
 	if role.Name == roleAutoresearch {
 		if kind != "pi" {
 			return ShiftResult{}, fmt.Errorf("%w: role %q requires pi agent, got %q", errShift, role.Name, kind)
 		}
-		if arExtPath, _, err = cfg.resolveAutoresearchExtension(); err != nil {
+		if arExt, err = cfg.resolveAutoresearchExtensionInfo(); err != nil {
 			return ShiftResult{}, err
 		}
 		if _, arManifestPath, err = loadAutoresearchManifest(id); err != nil {
@@ -885,8 +886,11 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 				return ShiftResult{}, err
 			}
 		}
-		if arExtPath != "" {
-			args = append(args, "-e", arExtPath)
+		if arExt.Path != "" {
+			args = append(args, "-e", arExt.Path)
+		}
+		if arExt.SkillsDir != "" && !piArgsHaveSkill(args, arExt.SkillsDir) {
+			args = append(args, "--skill", arExt.SkillsDir)
 		}
 		nextSessionID = freshPiShiftSessionID(id, shiftNumber, now)
 		args = replaceFlagValue(args, []string{"--session-id"}, []string{"--session-id", nextSessionID})

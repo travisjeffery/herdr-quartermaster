@@ -32,7 +32,7 @@ Usage:
                 [--max-iterations N] [--spend USD]     role:autoresearch campaign bounds, pinned harness dir, and
                 [--harness-dir DIR] [--freeze PATH]    frozen paths (repeatable)
                 [--backend herdr|pi-rpc]               opt in to native pi RPC; no default or live sessions change
-  quartermaster autoresearch prepare|verify|check-clean|status ...
+  quartermaster autoresearch prepare|verify|check-clean|status|hash ...
                                                        prepare/verify pinned SHA-256 harness manifests and clean diffs
   quartermaster shift <bead> [--reason R] [--next S]   clean-context shift handoff: record <state>/handoffs/<bead>.json
                 [--agent K] [--force] [--focus]        and HANDOFF: note, stop at-rest worker pane (preserving git

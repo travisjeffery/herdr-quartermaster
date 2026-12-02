@@ -18,7 +18,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -50,6 +50,8 @@ export interface AutoresearchManifest {
   spend_usd?: string;
   extension_path?: string;
   extension_sha256?: string;
+  extension_tree_sha256?: string;
+  extension_files?: Record<string, string>;
   harness_files: Record<string, string>;
   frozen_paths?: string[];
   frozen_file_hashes?: Record<string, string>;
@@ -121,6 +123,106 @@ export function resolveToolPath(rawPath: string, cwd: string): { logical: string
 function sha256File(absPath: string): string {
   const data = readFileSync(absPath);
   return createHash("sha256").update(data).digest("hex").toLowerCase();
+}
+
+const extensionModuleExts = new Set([".ts", ".js", ".mjs", ".json"]);
+
+function isExtensionModuleFile(name: string): boolean {
+  return extensionModuleExts.has(path.extname(name).toLowerCase());
+}
+
+export function computeExtensionTreeSha256(files: Record<string, string>): string {
+  const keys = Object.keys(files).sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
+  const h = createHash("sha256");
+  for (const rel of keys) {
+    h.update(files[rel].trim().toLowerCase(), "utf8");
+    h.update(Buffer.from([0]));
+    h.update(rel, "utf8");
+    h.update(Buffer.from([0]));
+  }
+  return h.digest("hex").toLowerCase();
+}
+
+export function hashExtensionTree(extPath: string): { treeSha?: string; files?: Record<string, string>; error?: string } {
+  if (!existsSync(extPath)) {
+    return { error: "pinned extension missing: " + extPath };
+  }
+  let walkRoot: string;
+  try {
+    const st = statSync(extPath);
+    if (st.isDirectory()) {
+      return { error: "pinned extension is a directory: " + extPath };
+    }
+    walkRoot = realpathSync(path.dirname(extPath));
+  } catch (e) {
+    return { error: "cannot resolve pinned extension dir: " + String(e?.message || e) };
+  }
+  const entryBase = path.basename(extPath);
+  const entryPath = path.join(walkRoot, entryBase);
+  try {
+    const est = lstatSync(entryPath);
+    if (est.isSymbolicLink() || !est.isFile()) {
+      return { error: "extension module " + entryBase + " must be a regular file, not a symlink" };
+    }
+  } catch (e) {
+    return { error: "cannot stat pinned extension: " + String(e?.message || e) };
+  }
+  const files: Record<string, string> = {};
+  const walk = (dir: string): string | undefined => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (e) {
+      return "cannot read extension directory " + dir + ": " + String(e?.message || e);
+    }
+    for (const entry of entries) {
+      const name = entry.name;
+      if (name.startsWith(".")) continue;
+      const full = path.join(dir, name);
+      if (entry.isSymbolicLink()) {
+        const rel = toPosixRel(path.relative(walkRoot, full));
+        if (isExtensionModuleFile(name)) {
+          return "extension module " + rel + " must be a regular file, not a symlink";
+        }
+        try {
+          if (statSync(full).isDirectory()) {
+            return "extension subdirectory " + rel + " must not be a symlink";
+          }
+        } catch {
+          // Broken non-module symlink; ignore.
+        }
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (name === "node_modules") continue;
+        const err = walk(full);
+        if (err) return err;
+        continue;
+      }
+      if (!entry.isFile() || !isExtensionModuleFile(name)) continue;
+      const rel = toPosixRel(path.relative(walkRoot, full));
+      try {
+        files[rel] = sha256File(full);
+      } catch (e) {
+        return "cannot hash extension file " + rel + ": " + String(e?.message || e);
+      }
+    }
+    return undefined;
+  };
+  const walkErr = walk(walkRoot);
+  if (walkErr) return { error: walkErr };
+  const entryRel = toPosixRel(entryBase);
+  if (!files[entryRel]) {
+    try {
+      files[entryRel] = sha256File(entryPath);
+    } catch (e) {
+      return { error: "cannot hash pinned extension: " + String(e?.message || e) };
+    }
+  }
+  if (Object.keys(files).length === 0) {
+    return { error: "no extension module files found under " + walkRoot };
+  }
+  return { treeSha: computeExtensionTreeSha256(files), files };
 }
 
 function isWithinDir(target: string, dir: string): boolean {
@@ -264,6 +366,24 @@ export function loadAutoresearchManifest(
       return { manifestPath, error: "autoresearch manifest has invalid extension_sha256" };
     }
   }
+  if (parsed.extension_tree_sha256 !== undefined && parsed.extension_tree_sha256 !== "") {
+    if (typeof parsed.extension_tree_sha256 !== "string" || !sha256HexRE.test(parsed.extension_tree_sha256)) {
+      return { manifestPath, error: "autoresearch manifest has invalid extension_tree_sha256" };
+    }
+  }
+  if (parsed.extension_files !== undefined) {
+    if (!parsed.extension_files || typeof parsed.extension_files !== "object" || Array.isArray(parsed.extension_files)) {
+      return { manifestPath, error: "autoresearch manifest extension_files must be an object" };
+    }
+    for (const [k, v] of Object.entries(parsed.extension_files)) {
+      if (!isSafeRelPath(k) || toPosixRel(k).endsWith("/")) {
+        return { manifestPath, error: "autoresearch manifest has unsafe extension_files path: " + k };
+      }
+      if (typeof v !== "string" || !sha256HexRE.test(v)) {
+        return { manifestPath, error: "autoresearch manifest has invalid SHA-256 digest for extension file " + k };
+      }
+    }
+  }
   return { manifest: parsed as AutoresearchManifest, manifestPath };
 }
 
@@ -395,15 +515,23 @@ export function guardAutoresearchEditWrite(
     }
   }
 
-  // Block edits to the pinned autoresearch extension itself.
+  // Block edits to the pinned autoresearch extension and any sibling modules
+  // in its directory (e.g. hooks.ts, loop-state.ts, timing.ts).
   if (manifest.extension_path) {
     const extLogical = path.resolve(manifest.extension_path);
     const extReal = realpathIfPossible(manifest.extension_path);
+    const extDirLogical = path.dirname(extLogical);
+    const extDirReal = realpathIfPossible(extDirLogical);
     for (const t of targetCandidates) {
-      if (t === extLogical || t === extReal) {
+      if (
+        t === extLogical ||
+        t === extReal ||
+        isWithinDir(t, extDirLogical) ||
+        isWithinDir(t, extDirReal)
+      ) {
         return {
           block: true,
-          reason: toolName + " blocked: cannot modify pinned autoresearch extension (" + rawPath + ").",
+          reason: toolName + " blocked: cannot modify pinned autoresearch extension or sibling modules (" + rawPath + ").",
         };
       }
     }
@@ -544,26 +672,63 @@ export function guardAutoresearchRunExperiment(
     if (blocked) return blocked;
   }
 
-  // Verify pinned extension SHA-256 if configured in manifest.
-  if (manifest.extension_path && manifest.extension_sha256) {
-    if (!existsSync(manifest.extension_path)) {
-      return { block: true, reason: "run_experiment blocked: pinned extension missing: " + manifest.extension_path };
+  // Verify pinned extension single-file, per-file, and directory-tree SHA-256 digests.
+  if (manifest.extension_path) {
+    if (manifest.extension_sha256) {
+      if (!existsSync(manifest.extension_path)) {
+        return { block: true, reason: "run_experiment blocked: pinned extension missing: " + manifest.extension_path };
+      }
+      try {
+        const actual = sha256File(manifest.extension_path);
+        if (actual !== manifest.extension_sha256.toLowerCase()) {
+          return {
+            block: true,
+            reason:
+              "run_experiment blocked: pinned extension SHA-256 mismatch (expected " +
+              manifest.extension_sha256.slice(0, 12) +
+              ", got " +
+              actual.slice(0, 12) +
+              ").",
+          };
+        }
+      } catch (e) {
+        return { block: true, reason: "run_experiment blocked: cannot hash pinned extension: " + String(e?.message || e) };
+      }
     }
-    try {
-      const actual = sha256File(manifest.extension_path);
-      if (actual !== manifest.extension_sha256.toLowerCase()) {
+    if (manifest.extension_files && Object.keys(manifest.extension_files).length > 0) {
+      let extRoot: string;
+      try {
+        extRoot = realpathSync(path.dirname(manifest.extension_path));
+      } catch (e) {
+        return {
+          block: true,
+          reason: "run_experiment blocked: cannot resolve pinned extension dir: " + String(e?.message || e),
+        };
+      }
+      for (const [relPath, expectedHex] of Object.entries(manifest.extension_files)) {
+        const blocked = verifyPinnedFileDigest(extRoot, relPath, expectedHex, "extension file");
+        if (blocked) return blocked;
+      }
+    }
+    if (manifest.extension_tree_sha256) {
+      const tree = hashExtensionTree(manifest.extension_path);
+      if (tree.error || !tree.treeSha) {
+        return {
+          block: true,
+          reason: "run_experiment blocked: pinned extension tree check failed: " + (tree.error || "unknown error"),
+        };
+      }
+      if (tree.treeSha !== manifest.extension_tree_sha256.toLowerCase()) {
         return {
           block: true,
           reason:
-            "run_experiment blocked: pinned extension SHA-256 mismatch (expected " +
-            manifest.extension_sha256.slice(0, 12) +
+            "run_experiment blocked: pinned extension tree SHA-256 mismatch (expected " +
+            manifest.extension_tree_sha256.slice(0, 12) +
             ", got " +
-            actual.slice(0, 12) +
+            tree.treeSha.slice(0, 12) +
             ").",
         };
       }
-    } catch (e) {
-      return { block: true, reason: "run_experiment blocked: cannot hash pinned extension: " + String(e?.message || e) };
     }
   }
 

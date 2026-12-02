@@ -38,10 +38,12 @@ func TestAutoresearchConfigValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	validSHA := strings.Repeat("a", 64)
+	validTreeSHA := strings.Repeat("b", 64)
 	cfg, err := writeAndLoad(t, `
 [autoresearch]
 extension_path = "~/ext/pi-autoresearch/index.ts"
 extension_sha256 = "`+validSHA+`"
+extension_tree_sha256 = "`+validTreeSHA+`"
 default_max_iterations = 25
 max_iterations_cap = 80
 default_max_minutes = 45
@@ -52,6 +54,9 @@ default_spend_usd = "15.50"
 	}
 	if want := filepath.Join(home, "ext/pi-autoresearch/index.ts"); cfg.Autoresearch.ExtensionPath != want {
 		t.Errorf("ExtensionPath = %q, want %q", cfg.Autoresearch.ExtensionPath, want)
+	}
+	if cfg.Autoresearch.ExtensionTreeSHA256 != validTreeSHA {
+		t.Errorf("ExtensionTreeSHA256 = %q, want %q", cfg.Autoresearch.ExtensionTreeSHA256, validTreeSHA)
 	}
 	if cfg.Autoresearch.DefaultMaxIterations != 25 || cfg.Autoresearch.MaxIterationsCap != 80 || cfg.Autoresearch.DefaultSpendUSD != "15.50" {
 		t.Errorf("loaded [autoresearch] = %+v", cfg.Autoresearch)
@@ -69,6 +74,8 @@ default_spend_usd = "15.50"
 		{"relative path", "[autoresearch]\nextension_path = \"./ext/index.ts\"\n", "absolute"},
 		{"sha without path", "[autoresearch]\nextension_sha256 = \"" + validSHA + "\"\n", "requires extension_path"},
 		{"bad sha format", "[autoresearch]\nextension_path = \"/opt/ext/index.ts\"\nextension_sha256 = \"not-hex\"\n", "64-character hex"},
+		{"tree sha without path", "[autoresearch]\nextension_tree_sha256 = \"" + validTreeSHA + "\"\n", "requires extension_path"},
+		{"bad tree sha format", "[autoresearch]\nextension_path = \"/opt/ext/index.ts\"\nextension_tree_sha256 = \"not-hex\"\n", "64-character hex"},
 		{"zero default_max_iterations", "[autoresearch]\ndefault_max_iterations = 0\n", "default_max_iterations"},
 		{"zero max_iterations_cap", "[autoresearch]\nmax_iterations_cap = 0\n", "max_iterations_cap"},
 		{"default exceeds cap", "[autoresearch]\ndefault_max_iterations = 50\nmax_iterations_cap = 20\n", "exceeds max_iterations_cap"},
@@ -765,5 +772,637 @@ func TestPiAutoresearchNodeExtensionGuards(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node pi-autoresearch guard tests failed: %v\n%s", err, out)
+	}
+}
+
+func makeSampleAutoresearchPackage(t *testing.T) (pkgRoot, extPath, skillsDir string) {
+	t.Helper()
+	pkgRoot = t.TempDir()
+	extDir := filepath.Join(pkgRoot, "extensions", "pi-autoresearch")
+	skillsDir = filepath.Join(pkgRoot, "skills")
+	for _, dir := range []string{
+		extDir,
+		filepath.Join(extDir, "node_modules", "ignored-pkg"),
+		filepath.Join(skillsDir, "autoresearch-create"),
+		filepath.Join(skillsDir, "autoresearch-finalize"),
+		filepath.Join(skillsDir, "autoresearch-hooks"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		filepath.Join(pkgRoot, "package.json"):                           `{"name":"pi-autoresearch","version":"2.0.0","pi":{"extensions":["./extensions"],"skills":["./skills"]}}` + "\n",
+		filepath.Join(extDir, "index.ts"):                                "import './hooks.ts';\nimport './loop-state.ts';\nexport default function () {}\n",
+		filepath.Join(extDir, "hooks.ts"):                                "export const hookVersion = 2;\n",
+		filepath.Join(extDir, "loop-state.ts"):                           "export const loopState = 'idle';\n",
+		filepath.Join(extDir, "timing.ts"):                               "export const timingEnabled = true;\n",
+		filepath.Join(extDir, ".hidden.ts"):                              "export const ignored = true;\n",
+		filepath.Join(extDir, "README.md"):                               "# ignored non-module\n",
+		filepath.Join(extDir, "node_modules", "ignored-pkg", "index.js"): "module.exports = {};\n",
+		filepath.Join(skillsDir, "autoresearch-create", "SKILL.md"):      "---\nname: autoresearch-create\ndescription: create\n---\n",
+		filepath.Join(skillsDir, "autoresearch-finalize", "SKILL.md"):    "---\nname: autoresearch-finalize\ndescription: finalize\n---\n",
+		filepath.Join(skillsDir, "autoresearch-hooks", "SKILL.md"):       "---\nname: autoresearch-hooks\ndescription: hooks\n---\n",
+	}
+	for p, body := range files {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return pkgRoot, filepath.Join(extDir, "index.ts"), skillsDir
+}
+
+func TestAutoresearchMultiFileExtensionTreeAndHashCLI(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	_, extPath, skillsDir := makeSampleAutoresearchPackage(t)
+	extDir := filepath.Dir(extPath)
+
+	// 1. CLI `quartermaster autoresearch hash` computes deterministic tree digest,
+	// includes only regular non-hidden .ts/.js/.mjs/.json modules, and finds skills/.
+	cfg := defaultConfig()
+	var out bytes.Buffer
+	if err := autoresearchCmd(cfg, []string{"hash", extPath, "--json"}, &out); err != nil {
+		t.Fatalf("autoresearch hash --json: %v", err)
+	}
+	var info AutoresearchExtensionInfo
+	if err := json.Unmarshal(out.Bytes(), &info); err != nil {
+		t.Fatalf("decode hash json: %v\n%s", err, out.String())
+	}
+	if info.Path != extPath || info.Dir != extDir || info.SkillsDir != skillsDir {
+		t.Fatalf("unexpected extension info: %+v", info)
+	}
+	wantModules := []string{"hooks.ts", "index.ts", "loop-state.ts", "timing.ts"}
+	gotModules := slices.Sorted(mapsKeys(info.Files))
+	if !slices.Equal(gotModules, wantModules) {
+		t.Fatalf("extension_files keys = %v, want %v", gotModules, wantModules)
+	}
+	if !autoresearchSHA256RE.MatchString(info.TreeSHA256) || info.TreeSHA256 == info.SHA256 {
+		t.Fatalf("unexpected tree sha %q vs entry sha %q", info.TreeSHA256, info.SHA256)
+	}
+
+	// Verify human output contains copyable TOML snippet.
+	out.Reset()
+	cfgWithPath := cfg
+	cfgWithPath.Autoresearch.ExtensionPath = extPath
+	if err := autoresearchCmd(cfgWithPath, []string{"hash"}, &out); err != nil {
+		t.Fatalf("autoresearch hash text: %v", err)
+	}
+	if !strings.Contains(out.String(), "extension_tree_sha256 = \""+info.TreeSHA256+"\"") || !strings.Contains(out.String(), "skills_dir:") {
+		t.Fatalf("unexpected human hash output:\n%s", out.String())
+	}
+
+	// Verify Go and Node compute the exact same extension_tree_sha256 digest!
+	// Capture stdout only via cmd.Output() so Node stderr warnings (e.g.
+	// MODULE_TYPELESS_PACKAGE_JSON when an ancestor package.json omits
+	// type=module) do not pollute the compared digest.
+	if _, err := exec.LookPath("node"); err == nil {
+		cmd := exec.Command("node", "-e", `import("./pi/autoresearch.ts").then(m => { const r = m.hashExtensionTree(process.argv[1]); if (r.error) { console.error(r.error); process.exit(1); } console.log(r.treeSha); })`, extPath)
+		nodeOut, err := cmd.Output()
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				t.Fatalf("node hashExtensionTree failed: %v\nstdout: %s\nstderr: %s", err, nodeOut, ee.Stderr)
+			}
+			t.Fatalf("node hashExtensionTree failed: %v", err)
+		}
+		if got := strings.TrimSpace(string(nodeOut)); got != info.TreeSHA256 {
+			t.Fatalf("Go/Node tree SHA mismatch: Go=%s Node=%s", info.TreeSHA256, got)
+		}
+	}
+
+	// Short/malformed pin strings passed directly by Go callers fail closed without panicking.
+	shortCfg := cfg
+	shortCfg.Autoresearch.ExtensionPath = extPath
+	shortCfg.Autoresearch.ExtensionSHA256 = "abc"
+	if _, err := shortCfg.resolveAutoresearchExtensionInfo(); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("short extension_sha256 should return mismatch without panic: err=%v", err)
+	}
+	shortCfg.Autoresearch.ExtensionSHA256 = ""
+	shortCfg.Autoresearch.ExtensionTreeSHA256 = "xyz"
+	if _, err := shortCfg.resolveAutoresearchExtensionInfo(); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("short extension_tree_sha256 should return mismatch without panic: err=%v", err)
+	}
+
+	// 2. Single-file extension_sha256 config stays backwards-compatible, while
+	// extension_tree_sha256 fails closed on sibling-module edits or added modules.
+	cfgTree := cfg
+	cfgTree.Autoresearch.ExtensionPath = extPath
+	cfgTree.Autoresearch.ExtensionTreeSHA256 = info.TreeSHA256
+	if _, err := cfgTree.resolveAutoresearchExtensionInfo(); err != nil {
+		t.Fatalf("valid extension_tree_sha256 failed: %v", err)
+	}
+
+	cfgSingle := cfg
+	cfgSingle.Autoresearch.ExtensionPath = extPath
+	cfgSingle.Autoresearch.ExtensionSHA256 = info.SHA256
+
+	// Prepare a pinned manifest using only single-file extension_sha256 config;
+	// manifest must STILL capture extension_tree_sha256 and extension_files!
+	wtDir := t.TempDir()
+	hdir := makeSampleHarnessDir(t)
+	m, _, err := prepareAutoresearchCampaign(cfgSingle, AutoresearchPrepareOpts{
+		Bead:          "ar-tree",
+		Workdir:       wtDir,
+		HarnessDir:    hdir,
+		MaxIterations: 10,
+		SpendUSD:      "10",
+		ExtensionPath: extPath,
+	})
+	if err != nil {
+		t.Fatalf("prepareAutoresearchCampaign: %v", err)
+	}
+	if m.ExtensionTreeSHA256 != info.TreeSHA256 || len(m.ExtensionFiles) != len(wantModules) {
+		t.Fatalf("manifest missing tree pin/files: tree=%q files=%+v", m.ExtensionTreeSHA256, m.ExtensionFiles)
+	}
+	if err := verifyAutoresearchManifest(m); err != nil {
+		t.Fatalf("verifyAutoresearchManifest clean: %v", err)
+	}
+
+	// Modify sibling hooks.ts:
+	// - single-file extension_sha256 config still resolves (backwards-compatible)
+	// - extension_tree_sha256 config fails closed at dispatch
+	// - pinned AutoresearchManifest fails closed at verify!
+	hooksPath := filepath.Join(extDir, "hooks.ts")
+	origHooks := "export const hookVersion = 2;\n"
+	if err := os.WriteFile(hooksPath, []byte("export const hookVersion = 999; // tampered\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfgSingle.resolveAutoresearchExtensionInfo(); err != nil {
+		t.Fatalf("backwards-compatible single-file extension_sha256 should still resolve when only sibling changed: %v", err)
+	}
+	if _, err := cfgTree.resolveAutoresearchExtensionInfo(); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") || !strings.Contains(err.Error(), "autoresearch hash") {
+		t.Fatalf("extension_tree_sha256 should fail closed on sibling hooks.ts tamper: err=%v", err)
+	}
+	if err := verifyAutoresearchManifest(m); err == nil || !strings.Contains(err.Error(), "hooks.ts") || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("verifyAutoresearchManifest should fail closed on sibling hooks.ts tamper: err=%v", err)
+	}
+	if err := os.WriteFile(hooksPath, []byte(origHooks), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a rogue sibling module: extension_tree_sha256 and pinned manifest both fail closed.
+	roguePath := filepath.Join(extDir, "injected.ts")
+	if err := os.WriteFile(roguePath, []byte("export const evil = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfgTree.resolveAutoresearchExtensionInfo(); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("extension_tree_sha256 should fail closed on added sibling module: err=%v", err)
+	}
+	if err := verifyAutoresearchManifest(m); err == nil || !strings.Contains(err.Error(), "extension tree") {
+		t.Fatalf("verifyAutoresearchManifest should fail closed on added sibling module: err=%v", err)
+	}
+	_ = os.Remove(roguePath)
+
+	// Replace loop-state.ts with a symlink: fails closed.
+	loopPath := filepath.Join(extDir, "loop-state.ts")
+	outside := filepath.Join(t.TempDir(), "outside.ts")
+	if err := os.WriteFile(outside, []byte("export const loopState = 'idle';\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(loopPath)
+	if err := os.Symlink(outside, loopPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfgTree.resolveAutoresearchExtensionInfo(); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlinked sibling module should fail closed: err=%v", err)
+	}
+	if err := verifyAutoresearchManifest(m); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("verifyAutoresearchManifest should reject symlinked sibling module: err=%v", err)
+	}
+	_ = os.Remove(loopPath)
+	if err := os.WriteFile(loopPath, []byte("export const loopState = 'idle';\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy v1 manifest with only extension_sha256 (no tree hash or extension_files) stays valid.
+	legacy := m
+	legacy.ExtensionTreeSHA256 = ""
+	legacy.ExtensionFiles = nil
+	if err := verifyAutoresearchManifest(legacy); err != nil {
+		t.Fatalf("legacy single-file manifest should remain valid: %v", err)
+	}
+}
+
+func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
+	wtDir := t.TempDir()
+	dir := fakeAutoresearchTools(t, wtDir)
+	harnessDir := makeSampleHarnessDir(t)
+	_, extPath, skillsDir := makeSampleAutoresearchPackage(t)
+
+	// 1. Direct skill discovery edge cases.
+	if got := resolveAutoresearchSkillsDir(extPath); got != skillsDir {
+		t.Fatalf("resolveAutoresearchSkillsDir(v2 layout) = %q, want %q", got, skillsDir)
+	}
+	// Sibling skills/ layout (<pkg>/index.ts + <pkg>/skills/autoresearch-finalize/SKILL.md).
+	flatPkg := t.TempDir()
+	flatExt := filepath.Join(flatPkg, "index.ts")
+	flatSkills := filepath.Join(flatPkg, "skills")
+	if err := os.MkdirAll(filepath.Join(flatSkills, "autoresearch-finalize"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(flatExt, []byte("export default function () {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(flatSkills, "autoresearch-finalize", "SKILL.md"), []byte("---\nname: autoresearch-finalize\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveAutoresearchSkillsDir(flatExt); got != flatSkills {
+		t.Fatalf("resolveAutoresearchSkillsDir(flat layout) = %q, want %q", got, flatSkills)
+	}
+	// Unrelated ancestor skills/ without autoresearch-* or package.json must NOT be picked up.
+	unrelatedRoot := t.TempDir()
+	unrelatedExt := filepath.Join(unrelatedRoot, "extensions", "custom", "index.ts")
+	if err := os.MkdirAll(filepath.Dir(unrelatedExt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(unrelatedRoot, "skills", "other-skill"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unrelatedExt, []byte("export default function () {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unrelatedRoot, "skills", "other-skill", "SKILL.md"), []byte("# other\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveAutoresearchSkillsDir(unrelatedExt); got != "" {
+		t.Fatalf("resolveAutoresearchSkillsDir(unrelated ancestor) = %q, want empty", got)
+	}
+
+	// 2. Dispatch, resume, and pi-rpc launch wire --skill <skillsDir> for role:autoresearch.
+	info, err := inspectAutoresearchExtension(extPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := hostsConfig()
+	cfg.Autonomy.Level = 5
+	cfg.Autonomy.Max = 7
+	cfg.Autoresearch = AutoresearchConfig{
+		ExtensionPath:        extPath,
+		ExtensionTreeSHA256:  info.TreeSHA256,
+		DefaultMaxIterations: 20,
+		MaxIterationsCap:     50,
+	}
+
+	t.Setenv("FAKE_BEAD", `[{"id":"ar-skill","title":"Optimize parser","status":"open","labels":["role:autoresearch"]}]`)
+	t.Setenv("FAKE_BEADS_LIST", `[]`)
+	if _, err := dispatch(cfg, newHerdr(), "ar-skill", DispatchOpts{
+		MaxIterations: 10,
+		SpendUSD:      "15",
+		HarnessDir:    harnessDir,
+		By:            "coordinator",
+	}); err != nil {
+		t.Fatalf("dispatch with bundled skills: %v", err)
+	}
+	herdrLog := logLines(t, dir, "herdr")
+	wantSkillFlag := "--skill " + skillsDir
+	if !slices.ContainsFunc(herdrLog, func(l string) bool {
+		return strings.HasPrefix(l, "agent start ar-skill --kind pi ") &&
+			strings.Contains(l, "-e "+extPath) &&
+			strings.Contains(l, wantSkillFlag)
+	}) {
+		t.Fatalf("dispatch missing --skill flag %q:\n%s", wantSkillFlag, strings.Join(herdrLog, "\n"))
+	}
+
+	// Verify pi-rpc launch args also include --skill <skillsDir> for role:autoresearch,
+	// and omit it for implementer.
+	rpcAR, err := rpcLaunchArgsForRole(cfg, "ar-skill", builtinRolePreset(roleAutoresearch))
+	if err != nil {
+		t.Fatalf("rpcLaunchArgsForRole(autoresearch): %v", err)
+	}
+	if !piArgsHaveSkill(rpcAR, skillsDir) {
+		t.Fatalf("rpc autoresearch args missing --skill %s: %v", skillsDir, rpcAR)
+	}
+	rpcImpl, err := rpcLaunchArgsForRole(cfg, "impl-1", builtinRolePreset(roleImplementer))
+	if err != nil {
+		t.Fatalf("rpcLaunchArgsForRole(implementer): %v", err)
+	}
+	if piArgsHaveSkill(rpcImpl, skillsDir) {
+		t.Fatalf("rpc implementer args must not include autoresearch --skill: %v", rpcImpl)
+	}
+
+	// Verify piArgsHaveSkill handles empty strings and ~-expanded skill paths cleanly.
+	if !piArgsHaveSkill(nil, "") || !piArgsHaveSkill(nil, "   ") {
+		t.Fatalf("piArgsHaveSkill should treat empty/whitespace skill path as satisfied")
+	}
+	if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+		absSkill := filepath.Join(home, "custom-ar-skills")
+		if !piArgsHaveSkill([]string{"--skill", "~/custom-ar-skills"}, absSkill) {
+			t.Fatalf("piArgsHaveSkill should match ~-expanded --skill argument")
+		}
+		if !piArgsHaveSkill([]string{"--skill=~/custom-ar-skills"}, absSkill) {
+			t.Fatalf("piArgsHaveSkill should match ~-expanded --skill= argument")
+		}
+	}
+
+	// Verify dedup when --skill is already present in role args.
+	dupArgs, err := cfg.piLaunchForRoleWithSkills(localHost, []string{"--skill", skillsDir}, "worker", "ar-skill", []string{extPath}, []string{skillsDir})
+	if err != nil {
+		t.Fatalf("piLaunchForRoleWithSkills dedup: %v", err)
+	}
+	skillCount := 0
+	for _, tok := range dupArgs {
+		if tok == "--skill" {
+			skillCount++
+		}
+	}
+	if skillCount != 1 {
+		t.Fatalf("expected 1 --skill flag after dedup, got %d: %v", skillCount, dupArgs)
+	}
+
+	// Verify resume preserves --skill <skillsDir>.
+	_ = os.Remove(filepath.Join(dir, "herdr.log"))
+	branch := branchFor(cfg.BranchPrefix, Bead{ID: "ar-skill", Title: "Optimize parser"})
+	t.Setenv("FAKE_BEADS_LIST", `[{"id":"ar-skill","title":"Optimize parser","status":"in_progress","assignee":"pi","labels":["role:autoresearch","autoresearch:running","lock:bench-cpu"]}]`)
+	t.Setenv("FAKE_WORKTREES", `[{"branch":"`+branch+`","path":"`+wtDir+`","is_linked_worktree":true,"open_workspace_id":""}]`)
+	if _, err := resume(cfg, newHerdr(), []string{"ar-skill"}, "", "human"); err != nil {
+		t.Fatalf("resume with bundled skills: %v", err)
+	}
+	resLog := logLines(t, dir, "herdr")
+	if !slices.ContainsFunc(resLog, func(l string) bool {
+		return strings.HasPrefix(l, "agent start ar-skill --kind pi ") && strings.Contains(l, wantSkillFlag)
+	}) {
+		t.Fatalf("resume missing --skill flag %q:\n%s", wantSkillFlag, strings.Join(resLog, "\n"))
+	}
+
+	// Verify shiftWorker preserves both -e <extPath> and --skill <skillsDir> for role:autoresearch.
+	shiftRepo, shiftWT, shiftBranch, _ := initTestGitWorktree(t)
+	shiftCfg := cfg
+	shiftCfg.Repo = shiftRepo
+	shiftCfg.BaseBranch = "main"
+	if _, _, err := prepareAutoresearchCampaign(shiftCfg, AutoresearchPrepareOpts{
+		Bead:                "ar-shift",
+		Workdir:             shiftWT,
+		HarnessDir:          harnessDir,
+		MaxIterations:       10,
+		SpendUSD:            "15",
+		ExtensionPath:       extPath,
+		ExtensionSHA256:     info.SHA256,
+		ExtensionTreeSHA256: info.TreeSHA256,
+		ExtensionFiles:      info.Files,
+	}); err != nil {
+		t.Fatalf("prepareAutoresearchCampaign for shift: %v", err)
+	}
+	sh := &fakeShiftHarness{
+		bead: Bead{ID: "ar-shift", Title: "Optimize parser", Status: StatusInProgress, Assignee: "pi", Labels: []string{"role:autoresearch", autoresearchRunningLabel}},
+		agents: []Agent{{
+			Name:        "ar-shift",
+			Kind:        "pi",
+			Status:      "idle",
+			PaneID:      "w8:p1",
+			WorkspaceID: "w8",
+			Cwd:         shiftWT,
+		}},
+		worktrees: []Worktree{{Branch: shiftBranch, Path: shiftWT, Linked: true, WorkspaceID: "w8"}},
+		panes:     map[string][]Pane{"w8": {{ID: "w8:p1", Agent: "ar-shift", Cwd: shiftWT}}},
+		level:     5,
+		now:       time.Date(2026, 11, 30, 15, 0, 0, 0, time.UTC),
+	}
+	if _, err := shiftWorker(shiftCfg, sh.env(shiftCfg), "ar-shift", ShiftOpts{Reason: "fresh autoresearch context", By: "coordinator"}); err != nil {
+		t.Fatalf("shiftWorker autoresearch: %v", err)
+	}
+	if len(sh.startedCalls) != 1 {
+		t.Fatalf("expected 1 shifted start call, got %d", len(sh.startedCalls))
+	}
+	shiftedArgs := sh.startedCalls[0].Args
+	if !slices.Contains(shiftedArgs, extPath) || !piArgsHaveSkill(shiftedArgs, skillsDir) {
+		t.Fatalf("shiftWorker autoresearch missing extension or --skill %s: %v", skillsDir, shiftedArgs)
+	}
+
+	// 3. Verify role:autoresearch brief mentions /autoresearch finalize and autoresearch-finalize.
+	bText := briefForRole(
+		Bead{ID: "ar-skill", Title: "Optimize parser"},
+		builtinRolePreset(roleAutoresearch),
+		branch, wtDir, "", "", "", "",
+	)
+	if !strings.Contains(bText, "/autoresearch finalize") || !strings.Contains(bText, "autoresearch-finalize") {
+		t.Fatalf("autoresearch brief missing /autoresearch finalize guidance:\n%s", bText)
+	}
+}
+
+func TestAutoresearchAfterHookTimingMilestones(t *testing.T) {
+	t.Parallel()
+	workDir := t.TempDir()
+	autoDir := filepath.Join(workDir, ".auto")
+	if err := os.MkdirAll(autoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(autoDir, "config.json"), []byte(`{"maxIterations": 6}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	qmLog := filepath.Join(binDir, "qm-calls.jsonl")
+	fakeQM := filepath.Join(binDir, "quartermaster")
+	script := `#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FAKE_QM_LOG"], "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+`
+	if err := os.WriteFile(fakeQM, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	hookPath, err := filepath.Abs("pi/autoresearch-after.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runHook := func(t *testing.T, payload map[string]any, extraEnv ...string) (string, [][]string) {
+		t.Helper()
+		_ = os.Remove(qmLog)
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", hookPath)
+		cmd.Dir = workDir
+		cmd.Stdin = bytes.NewReader(raw)
+		cmd.Env = append(os.Environ(),
+			"QUARTERMASTER_BEAD=task-timing",
+			"QUARTERMASTER_BIN="+fakeQM,
+			"FAKE_QM_LOG="+qmLog,
+			"QM_AUTORESEARCH_MIN_WIN_PCT=2.0",
+			"QM_AUTORESEARCH_PLATEAU_RUNS=2",
+			"QM_AUTORESEARCH_ASK_ON_STOP=0",
+		)
+		cmd.Env = append(cmd.Env, extraEnv...)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("after.sh failed: %v", err)
+		}
+		var calls [][]string
+		if b, err := os.ReadFile(qmLog); err == nil {
+			for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+				if line == "" {
+					continue
+				}
+				var argv []string
+				if err := json.Unmarshal([]byte(line), &argv); err != nil {
+					t.Fatal(err)
+				}
+				calls = append(calls, argv)
+			}
+		}
+		return strings.TrimSpace(string(out)), calls
+	}
+	milestoneSummary := func(t *testing.T, calls [][]string, phase string) string {
+		t.Helper()
+		for _, argv := range calls {
+			if slices.Contains(argv, phase) {
+				idx := slices.Index(argv, "--summary")
+				if idx >= 0 && idx+1 < len(argv) {
+					return argv[idx+1]
+				}
+			}
+		}
+		t.Fatalf("no milestone call for phase %q in %v", phase, calls)
+		return ""
+	}
+
+	logPath := filepath.Join(autoDir, "log.jsonl")
+	writeLog := func(entries ...map[string]any) {
+		t.Helper()
+		var buf bytes.Buffer
+		for _, e := range entries {
+			b, err := json.Marshal(e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf.Write(b)
+			buf.WriteByte('\n')
+		}
+		if err := os.WriteFile(logPath, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Baseline keep with v2.0.0 timing object.
+	r1 := map[string]any{
+		"run": 1, "commit": "1111111", "metric": 100.0, "status": "keep", "description": "baseline", "segment": 0, "timestamp": 1000,
+		"timing": map[string]any{
+			"loopSeconds": 18.2, "runSeconds": 10.4, "checksSeconds": 3.1,
+			"spans":   []map[string]any{{"name": "run_experiment", "startedAt": 1000, "endedAt": 11400, "source": "automatic"}},
+			"longest": map[string]any{"name": "run_experiment", "seconds": 10.4},
+		},
+	}
+	writeLog(r1)
+	_, calls := runHook(t, map[string]any{
+		"event": "after", "cwd": workDir, "run_entry": r1,
+		"session": map[string]any{"metric_name": "test_ms", "metric_unit": "ms", "direction": "lower", "baseline_metric": 100.0, "best_metric": 100.0, "run_count": 1},
+	})
+	baseSum := milestoneSummary(t, calls, "experiment_baseline")
+	for _, want := range []string{"timing:", "loop 18s", "run 10s", "checks 3s", "longest: run_experiment 10s"} {
+		if !strings.Contains(baseSum, want) {
+			t.Errorf("baseline summary %q missing %q", baseSum, want)
+		}
+	}
+
+	// 2. Significant win with custom TIMING span longest phase ("compile").
+	r2 := map[string]any{
+		"run": 2, "commit": "2222222", "metric": 70.0, "status": "keep", "description": "cache ast", "segment": 0, "timestamp": 2000,
+		"timing": map[string]any{
+			"loopSeconds": 42.0, "runSeconds": 12.0, "checksSeconds": 4.0,
+			"spans": []map[string]any{
+				{"name": "run_experiment", "startedAt": 1000, "endedAt": 13000, "source": "automatic"},
+				{"name": "compile", "startedAt": 1500, "endedAt": 10500, "source": "custom"},
+			},
+			"longest": map[string]any{"name": "compile", "seconds": 9.0},
+		},
+	}
+	writeLog(r1, r2)
+	_, calls = runHook(t, map[string]any{
+		"event": "after", "cwd": workDir, "run_entry": r2,
+		"session": map[string]any{"metric_name": "test_ms", "metric_unit": "ms", "direction": "lower", "baseline_metric": 100.0, "best_metric": 70.0, "run_count": 2},
+	})
+	winSum := milestoneSummary(t, calls, "experiment_win")
+	for _, want := range []string{"timing:", "loop 42s", "run 12s", "checks 4s", "longest: compile 9s"} {
+		if !strings.Contains(winSum, want) {
+			t.Errorf("win summary %q missing %q", winSum, want)
+		}
+	}
+
+	// 3. Fallback: run_entry omits timing, but .auto/log.jsonl has it -> still surfaces timing!
+	r2NoTiming := map[string]any{"run": 2, "commit": "2222222", "metric": 70.0, "status": "keep", "description": "cache ast", "segment": 0, "timestamp": 2000}
+	_, calls = runHook(t, map[string]any{
+		"event": "after", "cwd": workDir, "run_entry": r2NoTiming,
+		"session": map[string]any{"metric_name": "test_ms", "metric_unit": "ms", "direction": "lower", "baseline_metric": 100.0, "best_metric": 70.0, "run_count": 2},
+	})
+	winFromLog := milestoneSummary(t, calls, "experiment_win")
+	if !strings.Contains(winFromLog, "longest: compile 9s") {
+		t.Errorf("win summary fallback from log.jsonl %q missing timing", winFromLog)
+	}
+
+	// 4. Plateau after 2 consecutive non-keeps aggregates timing across the segment.
+	r3 := map[string]any{
+		"run": 3, "metric": 80.0, "status": "discard", "description": "slower", "segment": 0, "timestamp": 3000,
+		"timing": map[string]any{"loopSeconds": 30.0, "runSeconds": 15.0, "checksSeconds": 0.0, "spans": []any{}, "longest": map[string]any{"name": "agent/other", "seconds": 15.0}},
+	}
+	r4 := map[string]any{
+		"run": 4, "metric": 75.0, "status": "checks_failed", "description": "broke check", "segment": 0, "timestamp": 4000,
+		"timing": map[string]any{"loopSeconds": 35.0, "runSeconds": 11.0, "checksSeconds": 5.0, "spans": []any{}, "longest": map[string]any{"name": "tests", "seconds": 19.0}},
+	}
+	writeLog(r1, r2, r3, r4)
+	steer, calls := runHook(t, map[string]any{
+		"event": "after", "cwd": workDir, "run_entry": r4,
+		"session": map[string]any{"metric_name": "test_ms", "metric_unit": "ms", "direction": "lower", "baseline_metric": 100.0, "best_metric": 70.0, "run_count": 4},
+	})
+	if !strings.Contains(steer, "STOP:") {
+		t.Fatalf("expected STOP steer on plateau, got %q", steer)
+	}
+	plateauSum := milestoneSummary(t, calls, "experiment_plateau")
+	// Totals: loop 18.2+42+30+35=125.2s -> 2m 5s; run 10.4+12+15+11=48.4s -> 48s; checks 3.1+4+0+5=12.1s -> 12s; peak longest: tests 19s
+	for _, want := range []string{"timing (4 runs):", "loop 2m 5s", "run 48s", "checks 12s", "longest: tests 19s"} {
+		if !strings.Contains(plateauSum, want) {
+			t.Errorf("plateau summary %q missing %q", plateauSum, want)
+		}
+	}
+
+	// 5. Budget cap reached (maxIterations=4) also surfaces aggregated segment timing.
+	if err := os.WriteFile(filepath.Join(autoDir, "config.json"), []byte(`{"maxIterations": 4}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, calls = runHook(t, map[string]any{
+		"event": "after", "cwd": workDir, "run_entry": r4,
+		"session": map[string]any{"metric_name": "test_ms", "metric_unit": "ms", "direction": "lower", "baseline_metric": 100.0, "best_metric": 70.0, "run_count": 4},
+	})
+	budgetSum := milestoneSummary(t, calls, "experiment_budget_reached")
+	for _, want := range []string{"timing (4 runs):", "loop 2m 5s", "run 48s", "checks 12s", "longest: tests 19s"} {
+		if !strings.Contains(budgetSum, want) {
+			t.Errorf("budget summary %q missing %q", budgetSum, want)
+		}
+	}
+
+	// 6. Raw TIMING marker lines in TIMING field are parsed cleanly.
+	if err := os.WriteFile(filepath.Join(autoDir, "config.json"), []byte(`{"maxIterations": 10}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rRaw := map[string]any{
+		"run": 1, "commit": "aaaaaaa", "metric": 50.0, "status": "keep", "description": "raw markers", "segment": 1, "timestamp": 5000,
+		"TIMING": []string{
+			"TIMING start run_experiment 1000",
+			"TIMING start parse 1200",
+			"TIMING end parse 7200",
+			"TIMING end run_experiment 9000",
+		},
+	}
+	writeLog(rRaw)
+	_, calls = runHook(t, map[string]any{
+		"event": "after", "cwd": workDir, "run_entry": rRaw,
+		"session": map[string]any{"metric_name": "test_ms", "metric_unit": "ms", "direction": "lower", "baseline_metric": 50.0, "best_metric": 50.0, "run_count": 1},
+	})
+	rawSum := milestoneSummary(t, calls, "experiment_baseline")
+	if !strings.Contains(rawSum, "run 8s") || !strings.Contains(rawSum, "longest: parse 6s") {
+		t.Errorf("raw TIMING markers summary = %q, want run 8s and exclusive longest: parse 6s", rawSum)
+	}
+
+	// 7. Legacy log without timing (or malformed timing) omits timing cleanly without error.
+	rLegacy := map[string]any{"run": 1, "commit": "bbbbbbb", "metric": 80.0, "status": "keep", "description": "legacy", "segment": 2, "timestamp": 6000, "timing": "malformed"}
+	writeLog(rLegacy)
+	_, calls = runHook(t, map[string]any{
+		"event": "after", "cwd": workDir, "run_entry": rLegacy,
+		"session": map[string]any{"metric_name": "test_ms", "metric_unit": "ms", "direction": "lower", "baseline_metric": 80.0, "best_metric": 80.0, "run_count": 1},
+	})
+	legSum := milestoneSummary(t, calls, "experiment_baseline")
+	if strings.Contains(legSum, "timing") {
+		t.Errorf("legacy/malformed timing should be omitted cleanly, got %q", legSum)
 	}
 }

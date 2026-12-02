@@ -275,12 +275,13 @@ func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 		return "", fmt.Errorf("role %q: invalid pi thinking level %q (want %s)", role.Name, role.Thinking, strings.Join(piThinkingLevels, ", "))
 	}
 	id, name := r.Bead.ID, agentName(r.Bead.ID)
-	var arExtPath, arManifestPath string
+	var arExt AutoresearchExtensionInfo
+	var arManifestPath string
 	if role.Name == roleAutoresearch {
 		if kind != "pi" {
 			return "", fmt.Errorf("role %q requires --agent pi, got %q", role.Name, kind)
 		}
-		if arExtPath, _, err = cfg.resolveAutoresearchExtension(); err != nil {
+		if arExt, err = cfg.resolveAutoresearchExtensionInfo(); err != nil {
 			return "", err
 		}
 		if _, arManifestPath, err = loadAutoresearchManifest(id); err != nil {
@@ -290,7 +291,7 @@ func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 	args := cfg.workerArgs(kind, cfg.launchBypass(r.Bead, localHost), role, resumeArgs[kind]...)
 	if kind == "pi" {
 		var err error
-		if args, err = cfg.piLaunchForRole(localHost, args, "worker", id, arExtPath); err != nil {
+		if args, err = cfg.piLaunchForRoleWithSkills(localHost, args, "worker", id, []string{arExt.Path}, []string{arExt.SkillsDir}); err != nil {
 			return "", err
 		}
 	}

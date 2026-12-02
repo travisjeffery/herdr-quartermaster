@@ -272,8 +272,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		return "", err
 	}
 	var (
-		arExtPath      string
-		arExtSHA       string
+		arExt          AutoresearchExtensionInfo
 		arMaxIter      int
 		arSpendUSD     string
 		arManifestPath string
@@ -285,7 +284,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		if !role.Worktree {
 			return "", fmt.Errorf("role %q requires worktree = true", role.Name)
 		}
-		if arExtPath, arExtSHA, err = cfg.resolveAutoresearchExtension(); err != nil {
+		if arExt, err = cfg.resolveAutoresearchExtensionInfo(); err != nil {
 			return "", err
 		}
 		if err = validateHarnessDirPreflight(o.HarnessDir); err != nil {
@@ -327,7 +326,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if kind == "pi" {
 		// Before the worktree/role dir and the claim, so a model pi can't run
 		// leaves nothing behind.
-		if args, err = cfg.piLaunchForRole(host, args, "worker", id, arExtPath); err != nil {
+		if args, err = cfg.piLaunchForRoleWithSkills(host, args, "worker", id, []string{arExt.Path}, []string{arExt.SkillsDir}); err != nil {
 			return "", err
 		}
 	}
@@ -371,15 +370,17 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	}
 	if role.Name == roleAutoresearch {
 		_, arManifestPath, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
-			Bead:            id,
-			Workdir:         workdir,
-			HarnessDir:      o.HarnessDir,
-			BaseRef:         cfg.BaseBranch,
-			MaxIterations:   arMaxIter,
-			SpendUSD:        arSpendUSD,
-			ExtensionPath:   arExtPath,
-			ExtensionSHA256: arExtSHA,
-			FrozenPaths:     o.FrozenPaths,
+			Bead:                id,
+			Workdir:             workdir,
+			HarnessDir:          o.HarnessDir,
+			BaseRef:             cfg.BaseBranch,
+			MaxIterations:       arMaxIter,
+			SpendUSD:            arSpendUSD,
+			ExtensionPath:       arExt.Path,
+			ExtensionSHA256:     arExt.SHA256,
+			ExtensionTreeSHA256: arExt.TreeSHA256,
+			ExtensionFiles:      arExt.Files,
+			FrozenPaths:         o.FrozenPaths,
 		})
 		if err != nil {
 			return "", fmt.Errorf("prepare autoresearch manifest for %s: %w", id, err)
