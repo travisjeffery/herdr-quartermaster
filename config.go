@@ -287,6 +287,12 @@ type ScheduleConfig struct {
 	// Autonomy is an optional per-bead autonomy:N cap (0..[autonomy] max,
 	// never permitting unattended L8/L9).
 	Autonomy *int `toml:"autonomy"`
+	// AllowActions lists specific actions from actionClasses (excluding
+	// class-9 meta/settings actions such as classifier and loosen-settings)
+	// that beads carrying schedule:<name> may take via explicit --action checks
+	// even above their standing autonomy level. Respects autonomy-off, circuit
+	// breakers, and [autonomy.budget], and never grants generic --class checks.
+	AllowActions []string `toml:"allow_actions"`
 	// Lock is an optional shared resource lock name; adds lock:<name> label.
 	Lock string `toml:"lock"`
 	// AutoDispatch controls whether firing also dispatches the created bead.
@@ -303,6 +309,24 @@ func (s ScheduleConfig) effectivePriority() int {
 		return 2
 	}
 	return *s.Priority
+}
+
+func (s ScheduleConfig) requiredRole() (string, bool) {
+	role := s.Role
+	for _, lbl := range s.Labels {
+		roleName, ok := strings.CutPrefix(lbl, roleLabel)
+		if !ok {
+			continue
+		}
+		if roleName == "" {
+			return "", false
+		}
+		if role != "" && role != roleName {
+			return "", false
+		}
+		role = roleName
+	}
+	return role, true
 }
 
 func (s ScheduleConfig) location() (*time.Location, error) {
@@ -381,6 +405,23 @@ func (c Config) validateSchedules() error {
 			if *sc.Autonomy > c.Autonomy.Max {
 				return fmt.Errorf("%s autonomy %d exceeds [autonomy] max (%d)", scope, *sc.Autonomy, c.Autonomy.Max)
 			}
+		}
+		seenAllowActions := make(map[string]bool, len(sc.AllowActions))
+		for _, act := range sc.AllowActions {
+			if act == "" || strings.TrimSpace(act) != act {
+				return fmt.Errorf("%s allow_actions entry %q must be non-empty without surrounding whitespace", scope, act)
+			}
+			cls, ok := actionClasses[act]
+			if !ok {
+				return fmt.Errorf("%s allow_actions contains unknown action %q", scope, act)
+			}
+			if scheduleDisallowedActions[act] || cls >= 9 {
+				return fmt.Errorf("%s allow_actions action %q is not permitted on standing schedules", scope, act)
+			}
+			if seenAllowActions[act] {
+				return fmt.Errorf("%s duplicate allow_actions entry %q", scope, act)
+			}
+			seenAllowActions[act] = true
 		}
 		if sc.Lock != "" {
 			if err := validateResourceLockName(sc.Lock); err != nil {

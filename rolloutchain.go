@@ -85,12 +85,29 @@ func (c Config) enforceAtClass(b Bead, action, what string, class int, by string
 	if c.isOperator(by) {
 		return "", class, nil
 	}
-	lvl, why := c.beadLevel(b, autonomyStopped())
+	now := time.Now()
+	lvl, why, state, stopped, stateErr := c.beadAutonomy(b, now)
+	var schedAllow string
 	prefix, err := c.allow(b.ID, by, what, class, lvl, why)
 	if err != nil {
-		return "", class, err
+		// Only grant schedule allow_actions when the effective class was not
+		// elevated above the action's base class (e.g. a rollout target or
+		// autoresearch spend elevating "dispatch" above class 3).
+		if baseClass, known := actionClasses[action]; known && class <= baseClass {
+			if name, ok := c.scheduleAllowsAction(b, action, state, stopped, stateErr); ok {
+				schedAllow = name
+				prefix = fmt.Sprintf("AUTO: [%s L%d C%d] [schedule:%s allow_actions]", by, lvl, class, name)
+				err = nil
+			} else if why == "" {
+				if extraWhy := c.scheduleAllowDenyReason(b, action, state, stopped, stateErr); extraWhy != "" {
+					_, err = c.allow(b.ID, by, what, class, lvl, extraWhy)
+				}
+			}
+		}
+		if err != nil {
+			return "", class, err
+		}
 	}
-	now := time.Now()
 	recs, err := readJournal(now.Add(-budgetWindow))
 	if err != nil {
 		return "", class, err
@@ -99,7 +116,11 @@ func (c Config) enforceAtClass(b Bead, action, what string, class int, by string
 		op := c.operatorName()
 		return "", class, fmt.Errorf("%w: %s; ask %s, and on their go rerun with --by %s", errNotAutonomous, spent, op, op)
 	}
-	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: b.ID, Class: class, Action: action, Pass: true, Text: "by " + by}); err != nil {
+	text := "by " + by
+	if schedAllow != "" {
+		text = fmt.Sprintf("by %s (schedule:%s allow_actions)", by, schedAllow)
+	}
+	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: b.ID, Class: class, Action: action, Pass: true, Text: text}); err != nil {
 		return "", class, err
 	}
 	return prefix, class, nil

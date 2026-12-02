@@ -709,3 +709,93 @@ app = ["node_modules/", ".venv/", "packages/*/node_modules/", "**/cache/"]
 		})
 	}
 }
+
+func TestLoadConfigScheduleAllowActionsValidation(t *testing.T) {
+	writeCfg := func(t *testing.T, body string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("valid allow_actions loads cleanly", func(t *testing.T) {
+		writeCfg(t, `
+repo = "/tmp/repo"
+
+[schedules.pr-review]
+every = "30m"
+title = "Periodic PR review"
+role = "reviewer"
+autonomy = 5
+allow_actions = ["approve", "post"]
+
+[schedules.empty-allow]
+every = "1h"
+title = "Empty allow_actions"
+allow_actions = []
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if got := cfg.Schedules["pr-review"].AllowActions; !slices.Equal(got, []string{"approve", "post"}) {
+			t.Fatalf("pr-review AllowActions = %v, want [approve post]", got)
+		}
+		if got := cfg.Schedules["empty-allow"].AllowActions; len(got) != 0 {
+			t.Fatalf("empty-allow AllowActions = %v, want empty", got)
+		}
+	})
+
+	base := "repo = \"/tmp/repo\"\n[schedules.pr-review]\nevery = \"30m\"\ntitle = \"Periodic PR review\"\n"
+	invalid := map[string]struct {
+		toml string
+		want string
+	}{
+		"empty entry": {
+			toml: base + "allow_actions = [\"\"]\n",
+			want: "must be non-empty",
+		},
+		"whitespace-only entry": {
+			toml: base + "allow_actions = [\"   \"]\n",
+			want: "must be non-empty",
+		},
+		"surrounding whitespace": {
+			toml: base + "allow_actions = [\" approve \"]\n",
+			want: "without surrounding whitespace",
+		},
+		"unknown action": {
+			toml: base + "allow_actions = [\"bogus\"]\n",
+			want: "unknown action",
+		},
+		"wildcard action": {
+			toml: base + "allow_actions = [\"*\"]\n",
+			want: "unknown action",
+		},
+		"uppercase action": {
+			toml: base + "allow_actions = [\"APPROVE\"]\n",
+			want: "unknown action",
+		},
+		"meta classifier action": {
+			toml: base + "allow_actions = [\"classifier\"]\n",
+			want: "not permitted on standing schedules",
+		},
+		"meta loosen-settings action": {
+			toml: base + "allow_actions = [\"loosen-settings\"]\n",
+			want: "not permitted on standing schedules",
+		},
+		"duplicate action": {
+			toml: base + "allow_actions = [\"approve\", \"approve\"]\n",
+			want: "duplicate allow_actions entry",
+		},
+	}
+	for name, tc := range invalid {
+		t.Run("reject/"+name, func(t *testing.T) {
+			writeCfg(t, tc.toml)
+			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("loadConfig() err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

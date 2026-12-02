@@ -1833,3 +1833,127 @@ func TestScheduleTickerOnceIntegration(t *testing.T) {
 		t.Fatalf("inbox after tick 3 = %+v (err=%v), want schedule_created preserved while open", items, err)
 	}
 }
+
+func TestBeadScheduleLabelParsing(t *testing.T) {
+	cases := []struct {
+		name    string
+		labels  []string
+		want    string
+		wantErr bool
+	}{
+		{"none", []string{"role:reviewer"}, "", false},
+		{"single", []string{"schedule:pr-review", "role:reviewer"}, "pr-review", false},
+		{"duplicate identical", []string{"schedule:pr-review", "schedule:pr-review"}, "pr-review", false},
+		{"empty schedule label", []string{"schedule:"}, "", true},
+		{"whitespace schedule label", []string{"schedule: pr-review"}, "", true},
+		{"multiple distinct schedules", []string{"schedule:pr-review", "schedule:other"}, "", true},
+	}
+	for _, tc := range cases {
+		got, err := beadSchedule(Bead{ID: "b-1", Labels: tc.labels})
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("%s: beadSchedule(%v) = (%q, %v), want (%q, err=%v)", tc.name, tc.labels, got, err, tc.want, tc.wantErr)
+		}
+	}
+}
+
+func TestScheduleAllowActionsCreationAndAutoDispatch(t *testing.T) {
+	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+
+	t.Run("created schedule bead matches allow_actions and appears in summary JSON", func(t *testing.T) {
+		f := newFakeScheduleHarness(t, now)
+		cfg := baseScheduleConfig(t)
+		cfg.Autonomy.Level = 5
+		cfg.Schedules = map[string]ScheduleConfig{
+			"pr-review": {
+				Every:        "30m",
+				Title:        "Periodic PR review",
+				Role:         "reviewer",
+				Autonomy:     ptr(5),
+				AllowActions: []string{"approve"},
+			},
+		}
+
+		res, err := evaluateSchedulePass(cfg, f.env(), nil, false, "", false, false, "coordinator", time.Time{})
+		if err != nil {
+			t.Fatalf("evaluateSchedulePass: %v", err)
+		}
+		if len(res) != 1 || res[0].Outcome != scheduleOutcomeCreated {
+			t.Fatalf("res = %+v", res)
+		}
+		if len(f.nonClosed) != 1 {
+			t.Fatalf("created beads = %d, want 1", len(f.nonClosed))
+		}
+		created := f.nonClosed[0]
+		if schedName, ok := cfg.scheduleAllowsAction(created, "approve", autonomyState{}, false, nil); !ok || schedName != "pr-review" {
+			t.Fatalf("scheduleAllowsAction(created, approve) = (%q, %v), want (pr-review, true); labels=%v", schedName, ok, created.Labels)
+		}
+		if _, ok := cfg.scheduleAllowsAction(created, "delete", autonomyState{}, false, nil); ok {
+			t.Fatal("scheduleAllowsAction unexpectedly allowed delete")
+		}
+
+		var buf bytes.Buffer
+		if err := scheduleCmd(cfg, f.env(), []string{"list", "--json"}, &buf); err != nil {
+			t.Fatalf("schedule list --json: %v", err)
+		}
+		var rows []ScheduleSummary
+		if err := json.Unmarshal(buf.Bytes(), &rows); err != nil {
+			t.Fatalf("unmarshal schedule list: %v", err)
+		}
+		if len(rows) != 1 || !slices.Equal(rows[0].AllowActions, []string{"approve"}) {
+			t.Fatalf("rows = %+v, want allow_actions=[approve]", rows)
+		}
+	})
+
+	t.Run("allow_actions dispatch permits auto_dispatch at L2 while respecting autonomy off and rollout elevation", func(t *testing.T) {
+		f := newFakeScheduleHarness(t, now)
+		cfg := baseScheduleConfig(t)
+		cfg.Autonomy.Level = 2
+		cfg.Autonomy.Prod = []string{"*prod*"}
+		cfg.Schedules = map[string]ScheduleConfig{
+			"dispatch-ok": {
+				Every:        "1h",
+				Title:        "Allowed auto-dispatch",
+				Role:         "investigator",
+				AutoDispatch: true,
+				AllowActions: []string{"dispatch"},
+			},
+			"approve-only": {
+				Every:        "1h",
+				Title:        "Approve-only cannot auto-dispatch at L2",
+				Role:         "reviewer",
+				AutoDispatch: true,
+				AllowActions: []string{"approve"},
+			},
+			"rollout-prod": {
+				Every:        "1h",
+				Title:        "Prod rollout cannot bypass class 7 via dispatch allow_actions",
+				Role:         "rollout",
+				Labels:       []string{"rollout-target:org/app/prod"},
+				AutoDispatch: true,
+				AllowActions: []string{"dispatch"},
+			},
+		}
+
+		res, err := evaluateSchedulePass(cfg, f.env(), nil, false, "dispatch-ok", true, false, "coordinator", time.Time{})
+		if err != nil || len(res) != 1 || res[0].Outcome != scheduleOutcomeDispatched {
+			t.Fatalf("dispatch-ok dry-run: res=%+v err=%v, want dispatched", res, err)
+		}
+
+		res, err = evaluateSchedulePass(cfg, f.env(), nil, false, "approve-only", true, false, "coordinator", time.Time{})
+		if err != nil || len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied {
+			t.Fatalf("approve-only dry-run: res=%+v err=%v, want autonomy_denied", res, err)
+		}
+
+		res, err = evaluateSchedulePass(cfg, f.env(), nil, false, "rollout-prod", true, false, "coordinator", time.Time{})
+		if err != nil || len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied {
+			t.Fatalf("rollout-prod dry-run: res=%+v err=%v, want autonomy_denied", res, err)
+		}
+
+		// Global autonomy-off must deny even allow_actions = ["dispatch"].
+		f.autoStopped = true
+		res, err = evaluateSchedulePass(cfg, f.env(), nil, false, "dispatch-ok", true, false, "coordinator", time.Time{})
+		if err != nil || len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied || !strings.Contains(res[0].Reason, "autonomy is off") {
+			t.Fatalf("dispatch-ok while stopped: res=%+v err=%v, want autonomy_denied with autonomy is off", res, err)
+		}
+	})
+}

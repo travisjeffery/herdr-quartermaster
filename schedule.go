@@ -634,6 +634,7 @@ type ScheduleSummary struct {
 	Agent        string     `json:"agent,omitempty"`
 	Priority     int        `json:"priority"`
 	Autonomy     *int       `json:"autonomy,omitempty"`
+	AllowActions []string   `json:"allow_actions,omitempty"`
 	Lock         string     `json:"lock,omitempty"`
 	AutoDispatch bool       `json:"auto_dispatch"`
 	Due          bool       `json:"due"`
@@ -750,6 +751,32 @@ func scheduleBeadLabels(cfg Config, name string, sc ScheduleConfig, autoState au
 	return dedupeStrings(labels)
 }
 
+// beadSchedule returns the single schedule:<name> label on b, "" if none is
+// present, or an error if b carries an empty/malformed or multiple distinct
+// schedule:* labels.
+func beadSchedule(b Bead) (string, error) {
+	var found []string
+	for _, l := range b.Labels {
+		name, ok := strings.CutPrefix(l, scheduleLabel)
+		if !ok {
+			continue
+		}
+		if name == "" || strings.TrimSpace(name) != name {
+			return "", fmt.Errorf("%s has an invalid %s label %q", b.ID, scheduleLabel, l)
+		}
+		if !slices.Contains(found, name) {
+			found = append(found, name)
+		}
+	}
+	if len(found) > 1 {
+		return "", fmt.Errorf("%s has multiple schedule labels (%s)", b.ID, strings.Join(found, ", "))
+	}
+	if len(found) == 1 {
+		return found[0], nil
+	}
+	return "", nil
+}
+
 // findActiveScheduleBead scans all non-closed beads (open, in_progress,
 // needs_me, blocked, etc.) for label `schedule:<name>`. When multiple exist,
 // active worker statuses sort ahead of open and tie-break by ID.
@@ -810,7 +837,15 @@ func checkScheduleAutoDispatch(cfg Config, env ScheduleEnv, name string, sc Sche
 	}
 	lvl, why := scheduleEffectiveLevel(cfg, name, sc, autoState, stopped)
 	if _, err := cfg.allow(b.ID, by, "schedule auto_dispatch", reqClass, lvl, why); err != nil {
-		return false, reqClass, err.Error()
+		schedAllowName, schedAllowed := cfg.scheduleAllowsAction(b, "dispatch", autoState, stopped, autoErr)
+		if reqClass > actionClasses["dispatch"] || !schedAllowed || schedAllowName != name {
+			if why == "" && reqClass <= actionClasses["dispatch"] {
+				if extraWhy := cfg.scheduleAllowDenyReason(b, "dispatch", autoState, stopped, autoErr); extraWhy != "" {
+					_, err = cfg.allow(b.ID, by, "schedule auto_dispatch", reqClass, lvl, extraWhy)
+				}
+			}
+			return false, reqClass, err.Error()
+		}
 	}
 	recs, err := env.readJournalSince(now.Add(-budgetWindow))
 	if err != nil {
@@ -1336,6 +1371,7 @@ func buildScheduleSummaries(cfg Config, env ScheduleEnv) ([]ScheduleSummary, err
 			Agent:        sc.Agent,
 			Priority:     sc.effectivePriority(),
 			Autonomy:     sc.Autonomy,
+			AllowActions: slices.Clone(sc.AllowActions),
 			Lock:         sc.Lock,
 			AutoDispatch: sc.AutoDispatch,
 			LastBeadID:   entry.LastBeadID,

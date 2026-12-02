@@ -84,7 +84,8 @@ Schedule names must match `^[a-z0-9][a-z0-9_-]*$`. Every schedule is validated s
 | `priority` | int | `2` | Bead priority (`0`–`4`). |
 | `labels` | `[]string` | `[]` | Extra bead labels. Quartermaster always adds `schedule:<name>`. Forbidden: `schedule:*`, `autonomy:*`, `autonomous`, `supervised` (use `autonomy` instead). |
 | `autonomy` | int | *(unset)* | Optional per-bead `autonomy:N` cap (`0`–`[autonomy] max`; never `8` or `9`). |
-| `lock` | string | `""` | Optional shared resource mutex name; adds `lock:<name>` label. |
+| `allow_actions` | `[]string` | `[]` | Optional explicit action names from the autonomy action table (e.g. `["approve"]`) authorized for beads matching this schedule even above their standing level. Rejects empty/whitespace entries, duplicates, unknown actions, and class-9 meta/settings actions (`classifier`, `loosen-settings`). |
+| `lock` | string | `""` | Optional shared resource lock name; adds `lock:<name>` label. |
 | `auto_dispatch` | bool | `false` | `false` creates the open bead and emits `schedule_created`. `true` dispatches only when the autonomy check passes; otherwise leaves the bead open and emits `schedule_due`. |
 
 ### Cron and interval semantics
@@ -114,6 +115,12 @@ Standing schedules never bypass the autonomy dial or silently raise autonomy:
   - If denied, leaves the bead `open`, emits a `schedule_due` inbox event explaining why auto-dispatch was held, and records `autonomy_denied`.
 - **Never raises autonomy:** if `[schedules.<name>] autonomy = 5` is configured while the global dial is `L2`, the effective level stays `L2` and the created bead is clamped to `autonomy:2`.
 - **No unattended L8/L9 or lease escalation:** `autonomy = 8` or `9` is rejected at config load, and if a global `L8` lease (active or not-yet-expired) is present when a schedule fires, Quartermaster ignores the lease, evaluates against the pre-lease standing global level (`Prev`, or `[autonomy] level` if unset, clamped to `min([autonomy] max, 7)`), and pins the created bead to that standing level so it never inherits or retains a lease escalation.
+- **Schedule-scoped `allow_actions`:** When a standing mission needs one narrow action above its standing level (for example `allow_actions = ["approve"]` on a scheduled PR review mission capped at `L5`), configure `allow_actions` on `[schedules.<name>]` in `config.toml`:
+  - Read strictly from `config.toml` — never from mutable bead labels or descriptions.
+  - Matches only when the bead carries the single `schedule:<name>` label for that configured table (multiple distinct `schedule:*` labels or unconfigured names fail closed) and, if the schedule pins a role, the matching `role:<role>` label.
+  - Grants only explicit `--action <A>` checks (and matching enforced command actions) listed in `allow_actions`; generic `--class N` checks, bare checks, and other actions of the same class (such as `delete`, `secret`, or `apply`) remain gated at the bead's standing level.
+  - Never permits class-9 meta/settings actions (`classifier`, `loosen-settings`), and always respects `quartermaster autonomy off`, circuit breakers, and `[autonomy.budget]`.
+  - Audited in `journal.jsonl` and `AUTO:` notes with `schedule:<name> allow_actions` alongside the action's real impact class.
 - **Operator override:** `quartermaster schedule run <name> --force --by <operator>` (e.g. `--by human`) authorizes dispatch as the operator while still honoring `schedule.autonomy` caps and active-bead deduplication.
 
 ### Inbox lifecycle

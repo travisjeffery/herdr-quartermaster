@@ -364,7 +364,7 @@ func (t Ticker) journalAuto(th Thread, prev Snapshot, seen bool, snap *Snapshot,
 	if !repeatedRun(notes) {
 		return
 	}
-	if lvl, _ := t.cfg.beadLevel(th.Bead, autonomyStopped()); lvl > breakerCap {
+	if lvl, _ := t.cfg.beadLevel(th.Bead, autonomyStopped()); lvl > breakerCap || t.cfg.hasScheduleAllowActions(th.Bead) {
 		if err := tripBreaker(id, fmt.Sprintf("the same step %d times running: %s", breakerRun, shortTitle(autoWhat(notes[len(notes)-1]), 60)), now); err != nil {
 			t.log.Printf("breaker %s: %v", id, err)
 		}

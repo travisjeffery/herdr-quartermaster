@@ -251,6 +251,19 @@ func (c Config) beadLevel(b Bead, stopped bool) (int, string) {
 	return c.Autonomy.level(s, b, stopped, time.Now())
 }
 
+// beadAutonomy resolves b's effective level together with the autonomy state
+// and stop flag from a single consistent read. A state read error fails closed
+// at level 0.
+func (c Config) beadAutonomy(b Bead, now time.Time) (int, string, autonomyState, bool, error) {
+	stopped := autonomyStopped()
+	s, err := loadAutonomy()
+	if err != nil {
+		return 0, err.Error(), autonomyState{}, stopped, err
+	}
+	lvl, why := c.Autonomy.level(s, b, stopped, now)
+	return lvl, why, s, stopped, nil
+}
+
 // levelMark is b's effective level as the board and sidebar show it: L4, or
 // L8 3h left while a lease lifts it past max.
 func (a AutonomyConfig) levelMark(s autonomyState, b Bead, stopped bool, now time.Time) string {
@@ -325,6 +338,117 @@ var actionClasses = map[string]int{
 	"spend":  classSpendUnknown,
 	"delete": 8, "secret": 8, "message-external": 8, "approve": 8,
 	"classifier": 9, "loosen-settings": 9,
+}
+
+// scheduleDisallowedActions are class-9 meta/settings actions that may never be
+// granted through [schedules.<name>] allow_actions.
+var scheduleDisallowedActions = map[string]bool{
+	"classifier":      true,
+	"loosen-settings": true,
+}
+
+// scheduleForBead matches b strictly to a configured [schedules.<name>] entry
+// from TOML config. It fails closed if b carries no schedule:* label, an
+// empty/malformed label, multiple distinct schedule:* labels, an unconfigured
+// schedule name, or (when the schedule pins a role) a missing/mismatched or
+// ambiguous role:* label.
+func (c Config) scheduleForBead(b Bead) (string, ScheduleConfig, bool) {
+	name, err := beadSchedule(b)
+	if err != nil || name == "" {
+		return "", ScheduleConfig{}, false
+	}
+	sc, ok := c.Schedules[name]
+	if !ok {
+		return "", ScheduleConfig{}, false
+	}
+	wantRole, roleOK := sc.requiredRole()
+	if !roleOK {
+		return "", ScheduleConfig{}, false
+	}
+	if wantRole != "" {
+		gotRole, rerr := beadRole(b)
+		if rerr != nil || gotRole != wantRole {
+			return "", ScheduleConfig{}, false
+		}
+	}
+	return name, sc, true
+}
+
+// scheduleActionEligible reports whether b matches a configured schedule whose
+// allow_actions explicitly authorizes action (excluding unknown and class-9
+// meta/settings actions).
+func (c Config) scheduleActionEligible(b Bead, action string) (string, bool) {
+	if action == "" {
+		return "", false
+	}
+	cls, ok := actionClasses[action]
+	if !ok || scheduleDisallowedActions[action] || cls >= 9 {
+		return "", false
+	}
+	name, sc, ok := c.scheduleForBead(b)
+	if !ok {
+		return "", false
+	}
+	if !slices.Contains(sc.AllowActions, action) {
+		return "", false
+	}
+	return name, true
+}
+
+func (c Config) autonomyDisabled(stopped bool) bool {
+	return stopped || (c.Autonomy.Enabled != nil && !*c.Autonomy.Enabled)
+}
+
+// scheduleAllowsAction reports whether b is authorized to take action via its
+// configured [schedules.<name>] allow_actions entry. It always respects
+// autonomyStopped(), [autonomy] enabled = false, unreadable autonomy state,
+// and active circuit breakers on b.
+func (c Config) scheduleAllowsAction(b Bead, action string, s autonomyState, stopped bool, stateErr error) (string, bool) {
+	if c.autonomyDisabled(stopped) || stateErr != nil {
+		return "", false
+	}
+	if _, tripped := s.Breakers[b.ID]; tripped {
+		return "", false
+	}
+	return c.scheduleActionEligible(b, action)
+}
+
+// scheduleAllowDenyReason explains why a schedule-configured allow_actions
+// match did not apply when the bead's standing level alone produced no cap
+// reason (for example a bead already at level <= 2 while autonomy is off or a
+// circuit breaker is tripped).
+func (c Config) scheduleAllowDenyReason(b Bead, action string, s autonomyState, stopped bool, stateErr error) string {
+	if _, ok := c.scheduleActionEligible(b, action); !ok {
+		return ""
+	}
+	if stateErr != nil {
+		return stateErr.Error()
+	}
+	if stopped {
+		return "autonomy is off (`quartermaster autonomy on`)"
+	}
+	if c.Autonomy.Enabled != nil && !*c.Autonomy.Enabled {
+		return "[autonomy] enabled = false"
+	}
+	if br, tripped := s.Breakers[b.ID]; tripped {
+		return "its circuit breaker (" + br.Reason + ")"
+	}
+	return ""
+}
+
+// hasScheduleAllowActions reports whether b matches a configured schedule that
+// grants at least one valid scoped allow_actions entry.
+func (c Config) hasScheduleAllowActions(b Bead) bool {
+	_, sc, ok := c.scheduleForBead(b)
+	if !ok {
+		return false
+	}
+	for _, act := range sc.AllowActions {
+		if cls, known := actionClasses[act]; known && !scheduleDisallowedActions[act] && cls < 9 {
+			return true
+		}
+	}
+	return false
 }
 
 // Spending money (D7, revised 2026-11-18): a spend's class is by its amount,
@@ -451,14 +575,26 @@ func (c Config) enforce(b Bead, action, by string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	lvl, why := c.beadLevel(b, autonomyStopped())
+	now := time.Now()
+	lvl, why, state, stopped, stateErr := c.beadAutonomy(b, now)
+	var schedAllow string
 	prefix, err := c.allow(b.ID, by, action, class, lvl, why)
 	if err != nil {
-		return "", err
+		if name, ok := c.scheduleAllowsAction(b, action, state, stopped, stateErr); ok {
+			schedAllow = name
+			prefix = fmt.Sprintf("AUTO: [%s L%d C%d] [schedule:%s allow_actions]", by, lvl, class, name)
+			err = nil
+		} else {
+			if why == "" {
+				if extraWhy := c.scheduleAllowDenyReason(b, action, state, stopped, stateErr); extraWhy != "" {
+					_, err = c.allow(b.ID, by, action, class, lvl, extraWhy)
+				}
+			}
+			return "", err
+		}
 	}
 	// Steps taken for the operator count against the budget and are journaled like a
 	// passing check.
-	now := time.Now()
 	recs, err := readJournal(now.Add(-budgetWindow))
 	if err != nil {
 		return "", err
@@ -467,7 +603,11 @@ func (c Config) enforce(b Bead, action, by string) (string, error) {
 		op := c.operatorName()
 		return "", fmt.Errorf("%w: %s; ask %s, and on their go rerun with --by %s", errNotAutonomous, spent, op, op)
 	}
-	return prefix, appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: b.ID, Class: class, Action: action, Pass: true, Text: "by " + by})
+	text := "by " + by
+	if schedAllow != "" {
+		text = fmt.Sprintf("by %s (schedule:%s allow_actions)", by, schedAllow)
+	}
+	return prefix, appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: b.ID, Class: class, Action: action, Pass: true, Text: text})
 }
 
 // allow says whether by may take what, of class, on bead id at level lvl
@@ -614,13 +754,29 @@ func autonomyCmd(cfg Config, env autonomyEnv, pos []string, o autonomyOpts, w io
 				what = fmt.Sprintf("spending %s (class %d)", cmp.Or(o.Amount, "an amount not estimated"), class)
 			}
 		}
-		lvl, why := cfg.beadLevel(b, autonomyStopped())
-		var fail error
+		lvl, why, state, stopped, stateErr := cfg.beadAutonomy(b, now)
+		var (
+			fail       error
+			schedAllow string
+		)
 		if class > lvl {
-			if why != "" {
-				why = ", capped by " + why
+			if name, ok := cfg.scheduleAllowsAction(b, o.Action, state, stopped, stateErr); ok {
+				schedAllow = name
+			} else {
+				if why == "" {
+					why = cfg.scheduleAllowDenyReason(b, o.Action, state, stopped, stateErr)
+				}
+				if why != "" {
+					why = ", capped by " + why
+				}
+				fail = fmt.Errorf("%w: %s is above %s's level %d%s; stop for %s as usual", errNotAutonomous, what, b.ID, lvl, why, op)
 			}
-			fail = fmt.Errorf("%w: %s is above %s's level %d%s; stop for %s as usual", errNotAutonomous, what, b.ID, lvl, why, op)
+		}
+		passMsg := func() string {
+			if schedAllow != "" {
+				return fmt.Sprintf("%s may take %s without %s (level %d; schedule:%s allow_actions; advisory)\n", b.ID, what, op, lvl, schedAllow)
+			}
+			return fmt.Sprintf("%s may take %s without %s (level %d; advisory)\n", b.ID, what, op, lvl)
 		}
 		// A bare check or --probe is read-only: it is neither journaled nor
 		// counted against the bead's circuit breaker.
@@ -637,7 +793,7 @@ func autonomyCmd(cfg Config, env autonomyEnv, pos []string, o autonomyOpts, w io
 			if fail != nil {
 				return fail
 			}
-			fmt.Fprintf(w, "%s may take %s without %s (level %d; advisory)\n", b.ID, what, op, lvl)
+			fmt.Fprint(w, passMsg())
 			return nil
 		}
 		recs, err := readJournal(now.Add(-budgetWindow))
@@ -650,17 +806,20 @@ func autonomyCmd(cfg Config, env autonomyEnv, pos []string, o autonomyOpts, w io
 		rec := journalRecord{At: now, Kind: journalCheck, Bead: b.ID, Class: class, Action: o.Action, Amount: o.Amount, Pass: fail == nil}
 		if fail != nil {
 			rec.Text = fail.Error()
+		} else if schedAllow != "" {
+			rec.Text = fmt.Sprintf("schedule:%s allow_actions", schedAllow)
 		}
 		if err := appendJournal(rec); err != nil {
 			return errors.Join(fail, err)
 		}
 		if fail != nil {
-			if failedRun(append(recs, rec), b.ID) && lvl > breakerCap {
+			_, alreadyTripped := state.Breakers[b.ID]
+			if stateErr == nil && !alreadyTripped && failedRun(append(recs, rec), b.ID) && (lvl > breakerCap || cfg.hasScheduleAllowActions(b)) {
 				fail = errors.Join(fail, tripBreaker(b.ID, fmt.Sprintf("%d failed checks in a row", breakerRun), now))
 			}
 			return fail
 		}
-		fmt.Fprintf(w, "%s may take %s without %s (level %d; advisory)\n", b.ID, what, op, lvl)
+		fmt.Fprint(w, passMsg())
 	case "grant", "revoke":
 		if len(pos) != 2 {
 			return errors.New(autonomyUsage)
