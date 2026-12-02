@@ -1057,6 +1057,14 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		"kubectl -n control --context prod get deploy",
 		"kubectl --context prod -A get pods",
 		"kubectl -A get nodes",
+		"kubectl -A get certificate",
+		"kubectl --all-namespaces get certificate",
+		"kubectl --context prod -A get certificate",
+		"kubectl --context prod -A describe certificate my-tls",
+		"kubectl --context prod -A get rollout",
+		"kubectl --context=prod --all-namespaces describe rollout my-rollout",
+		"kubectl --context prod -n control get certificate",
+		"kubectl --context prod -n control get secret.example.com",
 		"kubectl --all-namespaces describe pod api-0",
 		"kubectl -n proxy get pods",
 		"kubectl --context prod -n auth logs -c proxy deploy/api",
@@ -1229,6 +1237,14 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		"kubectl get secret db-creds -o yaml",
 		"kubectl get pods,secret -n default",
 		"kubectl --context prod -n control get secret foo",
+		"kubectl --context prod -n control get secrets.v1.",
+		"kubectl --context prod -n control get secret.v1.",
+		"kubectl --context prod -n control get secrets.",
+		"kubectl --context prod -n control get secret.",
+		"kubectl --context prod -n control describe secrets.v1. db-creds",
+		"kubectl --context prod -n control get secrets.v1./db-creds",
+		"kubectl --context prod -n control get pods,secrets.v1.",
+		"kubectl get secrets.",
 		"kubectl --context prod -n control get secrets -o yaml",
 		"kubectl --context prod -n control get -o yaml secret foo",
 		"kubectl --context prod -n control describe Secret/db-creds",
@@ -1236,6 +1252,10 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		"kubectl --context prod -n control get --raw /api/v1/namespaces/control/secrets",
 		"kubectl --context prod -n control get --raw=/api/v1/secrets",
 		"kubectl --context prod -n control exec deploy/api -- sh",
+		"kubectl --context prod -A delete certificate my-tls",
+		"kubectl -A exec pod/api-0 -- id",
+		"kubectl --context prod --insecure-skip-tls-verify exec pod/api-0 -- sh",
+		"kubectl --kubeconfig /tmp/k --context prod -n control apply -f manifest.yaml",
 		"kubectl --context=prod --namespace=control apply -f manifest.yaml",
 		"kubectl -n control --context prod delete pod api-0",
 		"kubectl --context prod -A port-forward svc/api 8080:80",
@@ -1321,6 +1341,15 @@ func TestVerifierAgyProfileAndRegionPinning(t *testing.T) {
 		}
 	}
 
+	// Trailing --context kubectl rules must compile verbatim without splitting --context from its value.
+	trailingParsed, err := parseAllowCommand("kubectl logs --context trailing-ctx")
+	if err != nil {
+		t.Fatalf("parseAllowCommand(trailing --context) failed: %v", err)
+	}
+	if got := compileAgyAllowCommands(trailingParsed); !slices.Equal(got, []string{"command(kubectl logs --context trailing-ctx)"}) {
+		t.Fatalf("trailing --context compiled unexpectedly: %v", got)
+	}
+
 	// Explicit --region and --context pins stay enforced while still allowing safe sub-scoping.
 	cfg := VerifierConfig{
 		Backend: "agy",
@@ -1329,6 +1358,8 @@ func TestVerifierAgyProfileAndRegionPinning(t *testing.T) {
 			"aws --profile viewer --region us-east-2 ec2 describe-instances",
 			"aws --profile=audit * list-*",
 			"kubectl --context staging logs",
+			"kubectl --context=staging-eq logs",
+			"kubectl logs --context trailing-ctx",
 		},
 	}
 	if err := cfg.validate(); err != nil {
@@ -1354,6 +1385,9 @@ func TestVerifierAgyProfileAndRegionPinning(t *testing.T) {
 		"kubectl --context staging logs deploy/api",
 		"kubectl --context staging -n app logs deploy/api",
 		"kubectl --context staging --namespace=app logs deploy/api",
+		"kubectl --context=staging-eq logs deploy/api",
+		"kubectl --context=staging-eq -n app logs deploy/api",
+		"kubectl logs --context trailing-ctx deploy/api",
 	} {
 		if allowed, denied := evalAgyCommandPolicy(t, settings, cmd); !allowed || denied {
 			t.Errorf("expected pinned command to be allowed: %q (allowed=%v denied=%v)", cmd, allowed, denied)
@@ -1364,6 +1398,10 @@ func TestVerifierAgyProfileAndRegionPinning(t *testing.T) {
 		"aws --profile viewer ec2 describe-instances",
 		"kubectl --context prod logs deploy/api",
 		"kubectl --context prod -n app logs deploy/api",
+		"kubectl --context=prod -n app logs deploy/api",
+		"kubectl logs --context -n app trailing-ctx",
+		"kubectl logs --context -A trailing-ctx",
+		"kubectl logs --context prod deploy/api",
 	} {
 		if allowed, _ := evalAgyCommandPolicy(t, settings, cmd); allowed {
 			t.Errorf("command bypassed explicit region/context pin: %q", cmd)
@@ -1373,6 +1411,8 @@ func TestVerifierAgyProfileAndRegionPinning(t *testing.T) {
 		"aws ec2 list-tags",
 		"aws --profile=other s3api list-buckets",
 		"aws --profile other ec2 describe-instances",
+		"aws --profile=audit --profile=admin s3api list-buckets",
+		"aws --profile=audit --profile admin s3api list-buckets",
 		"kubectl --context staging -n app exec deploy/api -- sh",
 	} {
 		if allowed, denied := evalAgyCommandPolicy(t, settings, cmd); allowed || !denied {
@@ -1521,6 +1561,28 @@ func TestVerifierPromptLiveReadOnlyAndStrict(t *testing.T) {
 	} {
 		if !strings.Contains(livePrompt, want) {
 			t.Errorf("live-readonly prompt missing %q:\n%s", want, livePrompt)
+		}
+	}
+
+	claudeLiveCfg := defaultConfig()
+	claudeLiveCfg.Verifier = VerifierConfig{
+		Backend:       "claude",
+		Mode:          "live-readonly",
+		AllowCommands: []string{"deployer get environments"},
+	}
+	claudeLivePrompt := verifierPrompt(claudeLiveCfg, b)
+	for _, want := range []string{
+		`mode = "live-readonly"`,
+		"Read, Grep, Glob",
+		"deployer get environments",
+	} {
+		if !strings.Contains(claudeLivePrompt, want) {
+			t.Errorf("claude live-readonly prompt missing %q:\n%s", want, claudeLivePrompt)
+		}
+	}
+	for _, avoid := range []string{"read_file, grep_search", "headless agy"} {
+		if strings.Contains(claudeLivePrompt, avoid) {
+			t.Errorf("claude live-readonly prompt should not mention agy-specific %q:\n%s", avoid, claudeLivePrompt)
 		}
 	}
 
