@@ -123,11 +123,11 @@ var claudeCoreBashAllowedTools = []string{
 	"Bash(gh workflow list:*)", "Bash(gh workflow view:*)",
 	"Bash(gh issue view:*)", "Bash(gh issue list:*)",
 	"Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)",
-	"Bash(git rev-parse:*)", "Bash(git ls-files:*)", "Bash(git ls-tree:*)", "Bash(git ls-remote:*)", "Bash(git cat-file:*)",
+	"Bash(git rev-parse:*)", "Bash(git ls-files:*)", "Bash(git ls-tree:*)", "Bash(git cat-file:*)",
 	"Bash(git branch --list:*)", "Bash(git branch --show-current:*)",
 	"Bash(git merge-base:*)", "Bash(git grep:*)",
 	"Bash(git --no-pager log:*)", "Bash(git --no-pager show:*)", "Bash(git --no-pager diff:*)", "Bash(git --no-pager status:*)",
-	"Bash(git --no-pager rev-parse:*)", "Bash(git --no-pager ls-files:*)", "Bash(git --no-pager ls-tree:*)", "Bash(git --no-pager ls-remote:*)",
+	"Bash(git --no-pager rev-parse:*)", "Bash(git --no-pager ls-files:*)", "Bash(git --no-pager ls-tree:*)",
 	"Bash(git --no-pager cat-file:*)", "Bash(git --no-pager branch --list:*)",
 	"Bash(git --no-pager branch --show-current:*)", "Bash(git --no-pager merge-base:*)", "Bash(git --no-pager grep:*)",
 	"Bash(bd show:*)", "Bash(bd list:*)", "Bash(bd search:*)",
@@ -298,6 +298,37 @@ func agyKubectlMutatingDenyRules() []string {
 	return out
 }
 
+// agyDenyGitSubcommandFlag denies flagPat at 0..maxSkip tokens after both
+// `git <subcmd>` and `git --no-pager <subcmd>`, plus an optional single-token
+// full-string fallback (fullFlagPat) because agy falls back to full-string
+// regex matching for certain git flags (e.g. --upload-pack=, --exec=,
+// --open-files-in-pager=).
+func agyDenyGitSubcommandFlag(subcmd string, maxSkip int, flagPat, fullFlagPat string) []string {
+	subTok := `^` + regexp.QuoteMeta(subcmd) + `$`
+	out := make([]string, 0, 2*(maxSkip+1)+1)
+	for skip := 0; skip <= maxSkip; skip++ {
+		parts := make([]string, 0, 3+skip)
+		parts = append(parts, `^git$`, subTok)
+		for range skip {
+			parts = append(parts, `\S+`)
+		}
+		parts = append(parts, flagPat)
+		out = append(out, "command(regex:"+strings.Join(parts, " ")+")")
+
+		npParts := make([]string, 0, 4+skip)
+		npParts = append(npParts, `^git$`, `^--no-pager$`, subTok)
+		for range skip {
+			npParts = append(npParts, `\S+`)
+		}
+		npParts = append(npParts, flagPat)
+		out = append(out, "command(regex:"+strings.Join(npParts, " ")+")")
+	}
+	if fullFlagPat != "" {
+		out = append(out, `command(regex:^git\s+(?:--no-pager\s+)?`+regexp.QuoteMeta(subcmd)+`(?:\s+.*)?\s+`+fullFlagPat+`$)`)
+	}
+	return out
+}
+
 func agyCoreTokenDenyRules() []string {
 	var out []string
 	// Always deny reading Kubernetes Secrets via kubectl get/describe, even after
@@ -307,39 +338,34 @@ func agyCoreTokenDenyRules() []string {
 	out = append(out, agyDenyTokenAtAnyPos("kubectl", 10, kubectlSecretTok)...)
 	// Always deny mutating or privileged kubectl verbs even after leading flags.
 	out = append(out, agyKubectlMutatingDenyRules()...)
-	// Always deny git global config/repo-redirection flags (-c, -C, --config-env,
-	// --git-dir, --work-tree), mutating git --no-pager subcommands, and --output anywhere.
-	// Include a single-token full-string fallback because agy's command parser falls
-	// back to full-string regex matching on `git -c key=value` invocations.
-	gitDangerousGlobal := `^(?:-c.*|-C.*|--config-env(?:=.*)?|--git-dir(?:=.*)?|--work-tree(?:=.*)?)$`
+	// Always deny git global config/repo-redirection/exec-path flags (-c, -C,
+	// --config-env, --git-dir, --work-tree, --exec-path), mutating git --no-pager
+	// subcommands, and --output anywhere. Include single-token full-string
+	// fallbacks because agy's command parser falls back to full-string regex
+	// matching on certain git flag invocations (e.g. -c key=value, --upload-pack=,
+	// --exec=, --open-files-in-pager=).
+	gitDangerousGlobal := `^(?:-c.*|-C.*|--config-env(?:=.*)?|--git-dir(?:=.*)?|--work-tree(?:=.*)?|--exec-path(?:=.*)?)$`
 	out = append(out,
 		"command(regex:^git$ "+gitDangerousGlobal+")",
 		"command(regex:^git$ ^--no-pager$ "+gitDangerousGlobal+")",
-		`command(regex:^git\s+(?:--no-pager\s+)?(?:-c|-C|--config-env|--git-dir|--work-tree).*$)`,
+		`command(regex:^git\s+(?:--no-pager\s+)?(?:-c|-C|--config-env|--git-dir|--work-tree|--exec-path).*$)`,
 		"command(regex:^git$ ^--no-pager$ ^(?:add|commit|push|checkout|switch|reset|clean|merge|rebase|tag|stash|am|apply|cherry-pick|revert|pull|fetch|clone|init|config|remote|rm|mv|worktree)$)",
+		`command(regex:^git\s+(?:--no-pager\s+)?(?:diff|log|show)(?:\s+.*)?\s+--output(?:=|\s|$).*$)`,
 	)
 	out = append(out, agyDenyTokenAtAnyPos("git", 8, `^--output(?:=.*)?$`)...)
 	// Always deny mutating git branch flags (-d/-D/-m/-M/-c/-C/-f/-t/-u,
-	// including bundled short flags such as -rD/-am, and long mutating flags)
-	// on both `git branch` and `git --no-pager branch`, even when combined with -a/-r.
-	gitBranchMutatingFlag := `^(?:-[A-Za-z]*[dDmMcCftu].*|--(?:delete|delete-merged|move|copy|force|track|set-upstream-to|unset-upstream|edit-description|create-reflog)(?:=.*)?)$`
-	for skip := 0; skip <= 6; skip++ {
-		parts := make([]string, 0, 3+skip)
-		parts = append(parts, `^git$`, `^branch$`)
-		for range skip {
-			parts = append(parts, `\S+`)
-		}
-		parts = append(parts, gitBranchMutatingFlag)
-		out = append(out, "command(regex:"+strings.Join(parts, " ")+")")
-
-		npParts := make([]string, 0, 4+skip)
-		npParts = append(npParts, `^git$`, `^--no-pager$`, `^branch$`)
-		for range skip {
-			npParts = append(npParts, `\S+`)
-		}
-		npParts = append(npParts, gitBranchMutatingFlag)
-		out = append(out, "command(regex:"+strings.Join(npParts, " ")+")")
-	}
+	// bundled short flags such as -rD/-am, and full or unambiguous abbreviated
+	// long flags like --mov, --cop, --delete-m, --del, --forc, --tr, --se, --un,
+	// --ed, --cr) on both `git branch` and `git --no-pager branch`.
+	gitBranchMutatingFlag := `^(?:-[A-Za-z]*[dDmMcCftu].*|--(?:d|mo|cop|forc|t|se|u|e|cr)[a-z-]*(?:=.*)?)$`
+	gitBranchFullFlag := `(?:-[A-Za-z]*[dDmMcCftu]\S*|--(?:d|mo|cop|forc|t|se|u|e|cr)[a-z-]*(?:=|\s|$)).*`
+	out = append(out, agyDenyGitSubcommandFlag("branch", 6, gitBranchMutatingFlag, gitBranchFullFlag)...)
+	// Always deny arbitrary command execution flags on git ls-remote
+	// (--upload-pack, --exec, and unambiguous prefixes --u*, --exe*; preserves --exit-code).
+	out = append(out, agyDenyGitSubcommandFlag("ls-remote", 6, `^--(?:u[a-z-]*|exe[a-z-]*)(?:=.*)?$`, `--(?:u[a-z-]*|exe[a-z-]*)(?:=|\s|$).*`)...)
+	// Always deny arbitrary pager command execution flags on git grep
+	// (-O / --open-files-in-pager and unambiguous prefixes --op*).
+	out = append(out, agyDenyGitSubcommandFlag("grep", 6, `^(?:-[A-Za-z]*O.*|--op[a-z-]*(?:=.*)?)$`, `(?:-[A-Za-z]*O\S*|--op[a-z-]*(?:=|\s|$)).*`)...)
 	// Always deny mutating bd subcommands even when prefixed with --readonly.
 	out = append(out, "command(regex:^bd$ ^--readonly$ ^(?:note|close|update|create|delete)$)")
 	// Always deny shell commands referencing sensitive credential paths or secret-exposing flags.
@@ -1369,7 +1395,7 @@ func (v VerifierConfig) agySettings() (agyVerifierSettings, error) {
 			if p.hasProfile {
 				pinnedProfileCLIs[p.exe] = true
 			}
-			if p.exe == "kubectl" && kubectlPinnedContextVerbIndex(p) > 0 {
+			if p.exe == "kubectl" && len(p.tokens) >= 3 && (p.tokens[1] == "--context" || strings.HasPrefix(p.tokens[1], "--context=")) {
 				pinnedKubectlContext = true
 			}
 			if p.hasProfile && p.profileLeading && p.profileVal != "" {
@@ -1487,8 +1513,10 @@ func (v VerifierConfig) claudeVerifierCommand() []string {
 		"Bash(git add:*)", "Bash(git commit:*)", "Bash(git push:*)", "Bash(git reset:*)", "Bash(git clean:*)",
 		"Bash(git -c:*)", "Bash(git --no-pager -c:*)", "Bash(git -C:*)", "Bash(git --no-pager -C:*)",
 		"Bash(git *--output*)",
-		"Bash(bd note:*)", "Bash(bd close:*)", "Bash(bd update:*)", "Bash(bd create:*)",
-		"Bash(bd --readonly note:*)", "Bash(bd --readonly close:*)", "Bash(bd --readonly update:*)", "Bash(bd --readonly create:*)",
+		"Bash(git grep *-O*)", "Bash(git --no-pager grep *-O*)",
+		"Bash(git grep *--op*)", "Bash(git --no-pager grep *--op*)",
+		"Bash(bd note:*)", "Bash(bd close:*)", "Bash(bd update:*)", "Bash(bd create:*)", "Bash(bd delete:*)",
+		"Bash(bd --readonly note:*)", "Bash(bd --readonly close:*)", "Bash(bd --readonly update:*)", "Bash(bd --readonly create:*)", "Bash(bd --readonly delete:*)",
 		"Bash(quartermaster distill scan:*)", "Bash(quartermaster distill approve:*)", "Bash(quartermaster distill dismiss:*)",
 	}
 	for _, p := range verifierSensitivePaths() {

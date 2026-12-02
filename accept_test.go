@@ -1088,15 +1088,20 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		"git --no-pager diff main..HEAD",
 		"git --no-pager status --short",
 		"git --no-pager rev-parse HEAD",
+		"git ls-remote --exit-code origin HEAD",
+		"git --no-pager ls-remote --exit-code --tags origin",
 		"git branch -a",
 		"git branch -r",
 		"git --no-pager branch --list",
 		"git --no-pager branch -a",
 		"git --no-pager branch -r",
 		"git --no-pager branch -a -vv",
+		"git --no-pager branch -a --merged main --sort=-committerdate --format='%(refname:short)'",
 		"git --no-pager branch --list -a --merged main",
 		"git --no-pager branch -r --contains HEAD --format='%(refname:short)'",
 		"git --no-pager branch --show-current",
+		"git grep -o -n pattern",
+		"git --no-pager grep --only-matching --or -e foo",
 		"git --no-pager grep -c pattern",
 		"git --no-pager log -C -n 1",
 		"pulumi stack ls --all",
@@ -1195,6 +1200,16 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		"git --no-pager branch -a --copy old new",
 		"git --no-pager branch -a --set-upstream-to=origin/main",
 		"git --no-pager branch -rD origin/rem",
+		"git --no-pager branch -a --mov other moved",
+		"git --no-pager branch -a --cop a b",
+		"git --no-pager branch -r --delete-m main",
+		"git ls-remote --upload-pack=\"echo pwned\" .",
+		"git --no-pager ls-remote --upload-pack=\"echo pwned\" .",
+		"git --no-pager ls-remote --exec=\"echo pwned\" .",
+		"git --no-pager ls-remote --up=\"echo pwned\" .",
+		"git --no-pager grep -Osh pattern",
+		"git --no-pager grep --open-files-in-pager=sh pattern",
+		"git --exec-path=/tmp/evil status",
 		"gh api /repos/o/r/issues -f title=spam",
 		"gh workflow run ci.yml",
 		"gh release create v1.0.0",
@@ -1303,6 +1318,32 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		"git --no-pager branch -a --edit-description",
 		"git --no-pager branch -a --delete-merged main",
 		"git --no-pager branch -a -f foo",
+		"git branch -a --mov other moved",
+		"git --no-pager branch -a --mov other moved",
+		"git --no-pager branch -a --mo other moved",
+		"git --no-pager branch -a --cop a b",
+		"git --no-pager branch -r --delete-m main",
+		"git --no-pager branch -r --del origin/rem",
+		"git --no-pager branch -a --set-upstream-t=origin/main",
+		"git --no-pager branch -a --un",
+		"git --no-pager branch -a --ed",
+		"git --no-pager branch -a --forc foo",
+		"git --no-pager branch -a --tr",
+		"git --no-pager branch -a --cr",
+		"git ls-remote --upload-pack=\"echo pwned\" .",
+		"git ls-remote --upload-pack sh .",
+		"git --no-pager ls-remote --upload-pack=\"echo pwned\" .",
+		"git --no-pager ls-remote --exec=\"echo pwned\" .",
+		"git --no-pager ls-remote --up=\"echo pwned\" .",
+		"git --no-pager ls-remote --u=\"echo pwned\" .",
+		"git --no-pager ls-remote --exe=\"echo pwned\" .",
+		"git grep -O sh pattern",
+		"git --no-pager grep -Osh pattern",
+		"git --no-pager grep -nOsh pattern",
+		"git --no-pager grep --open-files-in-pager=sh pattern",
+		"git --no-pager grep --op=sh pattern",
+		"git --exec-path=/tmp/evil status",
+		"git --no-pager --exec-path=/tmp/evil status",
 		"gh workflow run ci.yml",
 		"gh release create v1.0.0",
 		"bd --readonly close task-1234",
@@ -1322,32 +1363,80 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		}
 	}
 
-	// Verify the full-string fallback deny rule for `git -c key=value` (which agy
-	// evaluates against the full command string rather than per-token words)
-	// denies dangerous global flags without false-positiving on subcommand -c/-C.
-	gitFullRule := `command(regex:^git\s+(?:--no-pager\s+)?(?:-c|-C|--config-env|--git-dir|--work-tree).*$)`
-	if !slices.Contains(settings.Permissions.Deny, gitFullRule) {
-		t.Fatalf("missing full-string git global flag deny rule %q", gitFullRule)
+	// Verify the single-token full-string fallback deny rules for git flags that
+	// agy evaluates against the full command string rather than per-token words
+	// (e.g. git -c key=value, --upload-pack=, --exec=, --open-files-in-pager=).
+	fullRuleCases := []struct {
+		rule string
+		bad  []string
+		good []string
+	}{
+		{
+			rule: `command(regex:^git\s+(?:--no-pager\s+)?(?:-c|-C|--config-env|--git-dir|--work-tree|--exec-path).*$)`,
+			bad: []string{
+				"git -c core.pager=true status",
+				"git -ccore.pager=true status",
+				"git --no-pager -c core.sshCommand=id log",
+				"git -C /tmp status",
+				"git --config-env=core.pager=PAGER log",
+				"git --exec-path=/tmp/evil status",
+			},
+			good: []string{
+				"git --no-pager status --short",
+				"git --no-pager grep -c pattern",
+				"git --no-pager log -C -n 1",
+			},
+		},
+		{
+			rule: `command(regex:^git\s+(?:--no-pager\s+)?ls-remote(?:\s+.*)?\s+--(?:u[a-z-]*|exe[a-z-]*)(?:=|\s|$).*$)`,
+			bad: []string{
+				`git ls-remote --upload-pack="echo pwned" .`,
+				`git --no-pager ls-remote --upload-pack="echo pwned" .`,
+				`git --no-pager ls-remote --exec="echo pwned" .`,
+				`git --no-pager ls-remote --up="echo pwned" .`,
+			},
+			good: []string{
+				"git --no-pager ls-remote --exit-code origin HEAD",
+				"git ls-remote --tags origin",
+			},
+		},
+		{
+			rule: `command(regex:^git\s+(?:--no-pager\s+)?grep(?:\s+.*)?\s+(?:-[A-Za-z]*O\S*|--op[a-z-]*(?:=|\s|$)).*$)`,
+			bad: []string{
+				"git --no-pager grep -Osh pattern",
+				"git --no-pager grep --open-files-in-pager=sh pattern",
+				"git --no-pager grep --op=sh pattern",
+			},
+			good: []string{
+				"git --no-pager grep -o -n pattern",
+				"git --no-pager grep --only-matching --or -e foo",
+			},
+		},
+		{
+			rule: `command(regex:^git\s+(?:--no-pager\s+)?(?:diff|log|show)(?:\s+.*)?\s+--output(?:=|\s|$).*$)`,
+			bad: []string{
+				"git diff --output=/tmp/out",
+				"git --no-pager diff HEAD~1 --output /tmp/out",
+			},
+			good: []string{
+				"git --no-pager diff --output-indicator-new=+ HEAD",
+			},
+		},
 	}
-	gitFullRE := regexp.MustCompile(strings.TrimSuffix(strings.TrimPrefix(gitFullRule, "command(regex:"), ")"))
-	for _, bad := range []string{
-		"git -c core.pager=true status",
-		"git -ccore.pager=true status",
-		"git --no-pager -c core.sshCommand=id log",
-		"git -C /tmp status",
-		"git --config-env=core.pager=PAGER log",
-	} {
-		if !gitFullRE.MatchString(bad) {
-			t.Errorf("full-string git deny rule missed %q", bad)
+	for _, tc := range fullRuleCases {
+		if !slices.Contains(settings.Permissions.Deny, tc.rule) {
+			t.Fatalf("missing full-string git deny rule %q", tc.rule)
 		}
-	}
-	for _, good := range []string{
-		"git --no-pager status --short",
-		"git --no-pager grep -c pattern",
-		"git --no-pager log -C -n 1",
-	} {
-		if gitFullRE.MatchString(good) {
-			t.Errorf("full-string git deny rule false-positived on %q", good)
+		re := regexp.MustCompile(strings.TrimSuffix(strings.TrimPrefix(tc.rule, "command(regex:"), ")"))
+		for _, bad := range tc.bad {
+			if !re.MatchString(bad) {
+				t.Errorf("full-string git deny rule %q missed %q", tc.rule, bad)
+			}
+		}
+		for _, good := range tc.good {
+			if re.MatchString(good) {
+				t.Errorf("full-string git deny rule %q false-positived on %q", tc.rule, good)
+			}
 		}
 	}
 }
@@ -1452,6 +1541,23 @@ func TestVerifierAgyProfileAndRegionPinning(t *testing.T) {
 			t.Errorf("command must match explicit deny rule: %q (allowed=%v denied=%v)", cmd, allowed, denied)
 		}
 	}
+
+	// Multi-flag leading --context kubectl rule also gets duplicate --context deny protection.
+	multiCtxCfg := VerifierConfig{
+		Backend:       "agy",
+		Mode:          "live-readonly",
+		AllowCommands: []string{"kubectl --context staging -n app logs"},
+	}
+	multiSettings, err := multiCtxCfg.agySettings()
+	if err != nil {
+		t.Fatalf("multiCtxCfg.agySettings failed: %v", err)
+	}
+	if allowed, denied := evalAgyCommandPolicy(t, multiSettings, "kubectl --context staging -n app logs deploy/api"); !allowed || denied {
+		t.Errorf("expected multi-flag pinned kubectl command allowed (allowed=%v denied=%v)", allowed, denied)
+	}
+	if allowed, denied := evalAgyCommandPolicy(t, multiSettings, "kubectl --context staging -n app logs deploy/api --context prod"); allowed || !denied {
+		t.Errorf("expected trailing duplicate --context override explicitly denied (allowed=%v denied=%v)", allowed, denied)
+	}
 }
 
 func TestVerifierClaudeLiveReadOnlyCommand(t *testing.T) {
@@ -1498,6 +1604,10 @@ func TestVerifierClaudeLiveReadOnlyCommand(t *testing.T) {
 		"Edit", "Write",
 		"Bash(git -c:*)",
 		"Bash(git *--output*)",
+		"Bash(git grep *-O*)",
+		"Bash(git --no-pager grep *-O*)",
+		"Bash(bd delete:*)",
+		"Bash(bd --readonly delete:*)",
 		"Read(" + filepath.Join(home, ".ssh") + ")",
 		"Read(" + filepath.Join(home, "custom-secret") + ")",
 		"Bash(deployer *deployment-secrets*)",
@@ -1514,6 +1624,8 @@ func TestVerifierClaudeLiveReadOnlyCommand(t *testing.T) {
 		"Bash(git branch -r:*)",
 		"Bash(git --no-pager branch -a:*)",
 		"Bash(git --no-pager branch -r:*)",
+		"Bash(git ls-remote:*)",
+		"Bash(git --no-pager ls-remote:*)",
 	} {
 		if strings.Contains(joined, forbidden) {
 			t.Errorf("claude live-readonly argv must not allow mutable %q", forbidden)
