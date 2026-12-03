@@ -22,7 +22,7 @@ import (
 	"unicode/utf8"
 )
 
-// Durable delegations: open-ended requests the Front Session hands to the
+// Durable delegations: open-ended requests the Desk Session hands to the
 // background coordinator (Layer 2) when coordinator_mode is "delegated".
 //
 // Each delegation persists under <state dir>/delegations/<id>/ (private 0700
@@ -126,7 +126,7 @@ type DelegationRequest struct {
 }
 
 // DelegationReply is the terminal report ReplyDelegation records. Its states
-// are the job store's final ones, not the front events' delegation_done and
+// are the job store's final ones, not the desk events' delegation_done and
 // delegation_failed; ReplyDelegation's doc gives the mapping.
 type DelegationReply struct {
 	State   string // DelegationDone, DelegationBlocked or DelegationNeedsTJ
@@ -291,7 +291,7 @@ func normalizeDelegationRequest(req DelegationRequest) (DelegationRequest, error
 		}
 	}
 	if req.CreatedBy == "" {
-		req.CreatedBy = "front"
+		req.CreatedBy = "desk"
 	}
 	if utf8.RuneCountInString(req.CreatedBy) > delegationMaxByRunes {
 		return req, fmt.Errorf("%w: created_by is longer than %d characters", errDelegation, delegationMaxByRunes)
@@ -758,8 +758,8 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 // errDelegationTerminal. onTerminal runs under the delegation's lock, so it
 // must be quick and must not transition or reply to the same delegation.
 //
-// The hook is where the Front Session hears the outcome. Its front events
-// (frontevents.go) keep their own two delegation kinds, delegation_done and
+// The hook is where the Desk Session hears the outcome. Its desk events
+// (deskevents.go) keep their own two delegation kinds, delegation_done and
 // delegation_failed, so the hook maps done to delegation_done and both other
 // endings, blocked and needs_tj (whose summary carries the question), to
 // delegation_failed; the event's summary and error say which.

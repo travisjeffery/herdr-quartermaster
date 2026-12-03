@@ -644,7 +644,7 @@ func TestCoordinatorExecRefusesBadRequests(t *testing.T) {
 		t.Fatal("enqueued with a bead that does not match the store")
 	}
 	canceled := mustCreateDelegation(t, DelegationRequest{Goal: "never mind"})
-	if _, err := CancelDelegation(canceled.ID, "", "front", time.Time{}); err != nil {
+	if _, err := CancelDelegation(canceled.ID, "", "desk", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := enqueueCoordinatorExecDelegation(canceled); err == nil || !strings.Contains(err.Error(), "already finished") {
@@ -800,7 +800,7 @@ func TestCoordinatorExecReplyRunsTerminalCallback(t *testing.T) {
 	if st := execStatus(t); st.ActiveDelegations != 1 {
 		t.Fatalf("active before reply = %d", st.ActiveDelegations)
 	}
-	// Layer 2 reports back; the hook is how the Front Session hears of it.
+	// Layer 2 reports back; the hook is how the Desk Session hears of it.
 	var woke []Delegation
 	hook := func(got Delegation) error { woke = append(woke, got); return nil }
 	reply := DelegationReply{State: DelegationDone, Summary: "merged PR 12", Beads: []string{"b-7"}, By: "pi"}
@@ -1300,7 +1300,7 @@ func TestCoordinatorExecOptionsFor(t *testing.T) {
 }
 
 func TestCoordinatorExecPrompts(t *testing.T) {
-	d := Delegation{ID: "dlg-0123456789ab", Goal: "Land it\nthen report", Bead: "b-1", CreatedBy: "front", CreatedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)}
+	d := Delegation{ID: "dlg-0123456789ab", Goal: "Land it\nthen report", Bead: "b-1", CreatedBy: "desk", CreatedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)}
 	p := coordinatorExecDelegationPrompt(d)
 	head, _, _ := strings.Cut(p, "\n")
 	var meta struct {

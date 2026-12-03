@@ -30,14 +30,14 @@ func mustCreateDelegation(t *testing.T, req DelegationRequest) Delegation {
 func TestCreateDelegationPersistsSpecAndQueuedEvent(t *testing.T) {
 	delegationStateDir(t)
 	now := time.Date(2026, 12, 3, 15, 4, 5, 0, time.UTC)
-	d, err := CreateDelegation(DelegationRequest{Goal: "  Land the release PRs  ", Bead: "b-1", CreatedBy: "front"}, now)
+	d, err := CreateDelegation(DelegationRequest{Goal: "  Land the release PRs  ", Bead: "b-1", CreatedBy: "desk"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !delegationIDRE.MatchString(d.ID) || d.State != DelegationQueued || d.Terminal || d.Deduped {
 		t.Fatalf("new delegation = %+v", d)
 	}
-	if d.Goal != "Land the release PRs" || d.Bead != "b-1" || d.CreatedBy != "front" || !d.CreatedAt.Equal(now) {
+	if d.Goal != "Land the release PRs" || d.Bead != "b-1" || d.CreatedBy != "desk" || !d.CreatedAt.Equal(now) {
 		t.Fatalf("spec fields not normalized: %+v", d)
 	}
 	for _, p := range []string{delegationSpecPath(d.ID), delegationEventsPath(d.ID)} {
@@ -64,8 +64,8 @@ func TestCreateDelegationPersistsSpecAndQueuedEvent(t *testing.T) {
 	if err != nil || got.ID != d.ID || got.State != DelegationQueued {
 		t.Fatalf("GetDelegation = %+v, %v", got, err)
 	}
-	if mustCreateDelegation(t, DelegationRequest{Goal: "x"}).CreatedBy != "front" {
-		t.Error("created_by should default to front")
+	if mustCreateDelegation(t, DelegationRequest{Goal: "x"}).CreatedBy != "desk" {
+		t.Error("created_by should default to desk")
 	}
 }
 
@@ -194,7 +194,7 @@ func TestCreateDelegationCompletesCrashedKeyBinding(t *testing.T) {
 		t.Fatalf("repeat after recovery = %+v", again)
 	}
 	// A crash after spec.json but before the queued event still reads queued.
-	spec := DelegationSpec{Version: delegationSchemaVersion, ID: "dlg-111111111111", Goal: "half written", CreatedBy: "front", CreatedAt: time.Now().UTC()}
+	spec := DelegationSpec{Version: delegationSchemaVersion, ID: "dlg-111111111111", Goal: "half written", CreatedBy: "desk", CreatedAt: time.Now().UTC()}
 	if err := ensurePrivateDir(delegationDir(spec.ID)); err != nil {
 		t.Fatal(err)
 	}
@@ -245,11 +245,11 @@ func TestTransitionDelegation(t *testing.T) {
 			t.Errorf("-> %s: err = %v, want errDelegation", bad, err)
 		}
 	}
-	canceled, err := CancelDelegation(d.ID, "front changed its mind", "front", time.Time{})
-	if err != nil || canceled.State != DelegationBlocked || !canceled.Canceled || !canceled.Terminal || canceled.FinishedAt == nil || canceled.Summary != "front changed its mind" {
+	canceled, err := CancelDelegation(d.ID, "desk changed its mind", "desk", time.Time{})
+	if err != nil || canceled.State != DelegationBlocked || !canceled.Canceled || !canceled.Terminal || canceled.FinishedAt == nil || canceled.Summary != "desk changed its mind" {
 		t.Fatalf("cancel = %+v, %v", canceled, err)
 	}
-	if again, err := CancelDelegation(d.ID, "", "front", time.Time{}); err != nil || !again.Canceled {
+	if again, err := CancelDelegation(d.ID, "", "desk", time.Time{}); err != nil || !again.Canceled {
 		t.Fatalf("cancel again = %+v, %v; want a no-op", again, err)
 	}
 	if _, err := TransitionDelegation(d.ID, DelegationRunning, "", "coordinator", time.Time{}); !errors.Is(err, errDelegationTerminal) {
@@ -264,7 +264,7 @@ func TestTransitionDelegation(t *testing.T) {
 	if _, err := ReplyDelegation(done.ID, DelegationReply{State: DelegationDone, Summary: "ok"}, time.Time{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := CancelDelegation(done.ID, "", "front", time.Time{}); !errors.Is(err, errDelegationTerminal) {
+	if _, err := CancelDelegation(done.ID, "", "desk", time.Time{}); !errors.Is(err, errDelegationTerminal) {
 		t.Fatalf("cancel after done: err = %v, want errDelegationTerminal", err)
 	}
 	if _, err := TransitionDelegation("dlg-999999999999", DelegationRunning, "", "x", time.Time{}); !errors.Is(err, errDelegationNotFound) {
@@ -287,7 +287,7 @@ func TestTransitionDelegationIf(t *testing.T) {
 	if err != nil || changed || got.State != DelegationParked {
 		t.Fatalf("late claim = %+v, %v, %v; want parked untouched", got, changed, err)
 	}
-	if _, err := CancelDelegation(d.ID, "", "front", time.Time{}); err != nil {
+	if _, err := CancelDelegation(d.ID, "", "desk", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, changed, err := TransitionDelegationIf(d.ID, DelegationQueued, DelegationRunning, "", "exec", time.Time{}); err != nil || changed {
@@ -365,13 +365,13 @@ func TestReplyDelegationRetriesFailedHook(t *testing.T) {
 	hook := func(Delegation) error {
 		calls++
 		if fail {
-			return errors.New("front events unavailable")
+			return errors.New("desk events unavailable")
 		}
 		return nil
 	}
 	reply := DelegationReply{State: DelegationBlocked, Summary: "bd was down", Error: "exit 1"}
 	got, err := ReplyDelegation(d.ID, reply, time.Time{}, hook)
-	if err == nil || !strings.Contains(err.Error(), "front events unavailable") {
+	if err == nil || !strings.Contains(err.Error(), "desk events unavailable") {
 		t.Fatalf("err = %v, want the hook's error", err)
 	}
 	if got.State != DelegationBlocked || !got.Terminal || got.Notified || got.Error != "exit 1" {

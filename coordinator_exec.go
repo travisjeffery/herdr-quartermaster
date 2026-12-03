@@ -1564,14 +1564,14 @@ func coordinatorExecDelegationPrompt(d Delegation) string {
 	}{d.ID, d.Bead, d.CreatedBy, d.CreatedAt})
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s\n", coordinatorExecDelegationTag, head)
-	b.WriteString("The Front Session delegated this to you, the background coordinator.\n\nGoal:\n")
+	b.WriteString("The Desk Session delegated this to you, the background coordinator.\n\nGoal:\n")
 	b.WriteString(d.Goal)
 	b.WriteString("\n\n")
 	if d.Bead != "" {
 		fmt.Fprintf(&b, "Focus bead: %s (`bd show %s`).\n", d.Bead, d.Bead)
 	}
 	b.WriteString("Work it as you would a coordinator request from the user, within the autonomy dial; it approves nothing the dial does not. ")
-	b.WriteString("A decision only the user can make, while other work goes on, goes on its bead as needs_me, where the Front Session sees it; the delegation stays open meanwhile. ")
+	b.WriteString("A decision only the user can make, while other work goes on, goes on its bead as needs_me, where the Desk Session sees it; the delegation stays open meanwhile. ")
 	b.WriteString("When it ends, report back exactly once:\n")
 	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status done --summary \"<what happened>\" [--beads <id,...>]\n", d.ID)
 	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status blocked --summary \"<why it could not be done>\"\n", d.ID)
