@@ -1,0 +1,503 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func delegationStateDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
+	return dir
+}
+
+func mustCreateDelegation(t *testing.T, req DelegationRequest) Delegation {
+	t.Helper()
+	d, err := CreateDelegation(req, time.Time{})
+	if err != nil {
+		t.Fatalf("CreateDelegation(%+v): %v", req, err)
+	}
+	return d
+}
+
+func TestCreateDelegationPersistsSpecAndQueuedEvent(t *testing.T) {
+	delegationStateDir(t)
+	now := time.Date(2026, 12, 3, 15, 4, 5, 0, time.UTC)
+	d, err := CreateDelegation(DelegationRequest{Goal: "  Land the release PRs  ", Bead: "b-1", CreatedBy: "front"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !delegationIDRE.MatchString(d.ID) || d.State != DelegationQueued || d.Terminal || d.Deduped {
+		t.Fatalf("new delegation = %+v", d)
+	}
+	if d.Goal != "Land the release PRs" || d.Bead != "b-1" || d.CreatedBy != "front" || !d.CreatedAt.Equal(now) {
+		t.Fatalf("spec fields not normalized: %+v", d)
+	}
+	for _, p := range []string{delegationSpecPath(d.ID), delegationEventsPath(d.ID)} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s mode %v, want 0600", filepath.Base(p), fi.Mode().Perm())
+		}
+	}
+	if fi, err := os.Stat(delegationDir(d.ID)); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("delegation dir mode = %v, %v; want 0700", fi.Mode().Perm(), err)
+	}
+	spec, err := readDelegationSpec(d.ID)
+	if err != nil || spec.Goal != d.Goal || spec.Version != delegationSchemaVersion {
+		t.Fatalf("spec.json = %+v, %v", spec, err)
+	}
+	events, err := readDelegationEvents(d.ID)
+	if err != nil || len(events) != 1 || events[0].State != DelegationQueued || !events[0].At.Equal(now) {
+		t.Fatalf("events.jsonl = %+v, %v", events, err)
+	}
+	got, err := GetDelegation(d.ID)
+	if err != nil || got.ID != d.ID || got.State != DelegationQueued {
+		t.Fatalf("GetDelegation = %+v, %v", got, err)
+	}
+	if mustCreateDelegation(t, DelegationRequest{Goal: "x"}).CreatedBy != "front" {
+		t.Error("created_by should default to front")
+	}
+}
+
+func TestCreateDelegationValidates(t *testing.T) {
+	delegationStateDir(t)
+	cases := map[string]DelegationRequest{
+		"empty goal":   {Goal: "   "},
+		"long goal":    {Goal: strings.Repeat("g", delegationMaxGoalRunes+1)},
+		"bad bead":     {Goal: "x", Bead: "bad bead"},
+		"bad key":      {Goal: "x", Key: "../escape"},
+		"dotdot key":   {Goal: "x", Key: "a..b"},
+		"nul in goal":  {Goal: "a\x00b"},
+		"long creator": {Goal: "x", CreatedBy: strings.Repeat("c", delegationMaxByRunes+1)},
+	}
+	for name, req := range cases {
+		if _, err := CreateDelegation(req, time.Time{}); !errors.Is(err, errDelegation) {
+			t.Errorf("%s: err = %v, want errDelegation", name, err)
+		}
+	}
+	if _, err := os.Stat(delegationsDir()); err == nil {
+		entries, _ := os.ReadDir(delegationsDir())
+		for _, e := range entries {
+			if delegationIDRE.MatchString(e.Name()) {
+				t.Errorf("rejected request left %s behind", e.Name())
+			}
+		}
+	}
+	if _, err := GetDelegation("../../etc"); !errors.Is(err, errDelegation) {
+		t.Errorf("GetDelegation(traversal) = %v, want errDelegation", err)
+	}
+	if _, err := GetDelegation("dlg-000000000000"); !errors.Is(err, errDelegationNotFound) {
+		t.Errorf("GetDelegation(missing) = %v, want errDelegationNotFound", err)
+	}
+}
+
+func TestCreateDelegationIdempotencyKey(t *testing.T) {
+	delegationStateDir(t)
+	first := mustCreateDelegation(t, DelegationRequest{Key: "req-1", Goal: "ship it", Bead: "b-1"})
+	again := mustCreateDelegation(t, DelegationRequest{Key: "req-1", Goal: "ship it", Bead: "b-1"})
+	if again.ID != first.ID || !again.Deduped || first.Deduped {
+		t.Fatalf("repeat = %+v, first = %+v; want the same delegation, deduped", again, first)
+	}
+	if _, err := CreateDelegation(DelegationRequest{Key: "req-1", Goal: "something else", Bead: "b-1"}, time.Time{}); !errors.Is(err, errDelegationKeyConflict) {
+		t.Fatalf("same key, different goal: err = %v, want errDelegationKeyConflict", err)
+	}
+	if _, err := CreateDelegation(DelegationRequest{Key: "req-1", Goal: "ship it", Bead: "b-2"}, time.Time{}); !errors.Is(err, errDelegationKeyConflict) {
+		t.Fatalf("same key, different bead: err = %v, want errDelegationKeyConflict", err)
+	}
+	other := mustCreateDelegation(t, DelegationRequest{Goal: "ship it", Bead: "b-1"})
+	if other.ID == first.ID {
+		t.Fatal("a keyless request must create a new delegation")
+	}
+	// A finished delegation still dedupes its key, reporting how it ended.
+	if _, err := ReplyDelegation(first.ID, DelegationReply{State: DelegationDone, Summary: "shipped"}, time.Time{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	done := mustCreateDelegation(t, DelegationRequest{Key: "req-1", Goal: "ship it", Bead: "b-1"})
+	if done.ID != first.ID || done.State != DelegationDone || !done.Deduped {
+		t.Fatalf("after reply = %+v", done)
+	}
+	all, err := ListDelegations()
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ListDelegations = %d, %v; want 2", len(all), err)
+	}
+}
+
+func TestCreateDelegationConcurrentKeyCreatesOne(t *testing.T) {
+	delegationStateDir(t)
+	const n = 24
+	type result struct {
+		d   Delegation
+		err error
+	}
+	results := make(chan result, n)
+	start := make(chan struct{})
+	for range n {
+		go func() {
+			<-start
+			d, err := CreateDelegation(DelegationRequest{Key: "race", Goal: "one goal"}, time.Time{})
+			results <- result{d, err}
+		}()
+	}
+	close(start)
+	fresh := 0
+	var id string
+	for range n {
+		r := <-results
+		if r.err != nil {
+			t.Fatalf("caller: %v", r.err)
+		}
+		if id == "" {
+			id = r.d.ID
+		}
+		if r.d.ID != id {
+			t.Fatalf("callers got %s and %s", r.d.ID, id)
+		}
+		if !r.d.Deduped {
+			fresh++
+		}
+	}
+	if fresh != 1 {
+		t.Fatalf("%d callers created the delegation, want exactly 1", fresh)
+	}
+	all, _ := ListDelegations()
+	if len(all) != 1 {
+		t.Fatalf("store holds %d delegations, want 1", len(all))
+	}
+}
+
+func TestCreateDelegationCompletesCrashedKeyBinding(t *testing.T) {
+	delegationStateDir(t)
+	digest, err := delegationRequestDigest("recover me", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A crash after the key record but before spec.json.
+	if err := bindDelegationKey("crashy", "dlg-abcdefabcdef", digest, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	d := mustCreateDelegation(t, DelegationRequest{Key: "crashy", Goal: "recover me"})
+	if d.ID != "dlg-abcdefabcdef" || d.Deduped || d.State != DelegationQueued {
+		t.Fatalf("recovered = %+v; want the bound id, freshly queued", d)
+	}
+	again := mustCreateDelegation(t, DelegationRequest{Key: "crashy", Goal: "recover me"})
+	if again.ID != d.ID || !again.Deduped {
+		t.Fatalf("repeat after recovery = %+v", again)
+	}
+	// A crash after spec.json but before the queued event still reads queued.
+	spec := DelegationSpec{Version: delegationSchemaVersion, ID: "dlg-111111111111", Goal: "half written", CreatedBy: "front", CreatedAt: time.Now().UTC()}
+	if err := ensurePrivateDir(delegationDir(spec.ID)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := canonicalJSON(spec)
+	if err := writeAtomicPrivate(delegationSpecPath(spec.ID), b); err != nil {
+		t.Fatal(err)
+	}
+	half, err := GetDelegation(spec.ID)
+	if err != nil || half.State != DelegationQueued || half.Terminal {
+		t.Fatalf("half-written delegation = %+v, %v", half, err)
+	}
+}
+
+func TestTransitionDelegation(t *testing.T) {
+	delegationStateDir(t)
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "triage the review queue"})
+	steps := []struct{ state, summary string }{
+		{DelegationRunning, "picked up"},
+		{DelegationWaitingHuman, "needs a merge decision on b-9"},
+		{DelegationRunning, "answered; continuing"},
+	}
+	for _, s := range steps {
+		got, err := TransitionDelegation(d.ID, s.state, s.summary, "coordinator", time.Time{})
+		if err != nil {
+			t.Fatalf("-> %s: %v", s.state, err)
+		}
+		if got.State != s.state || got.Summary != s.summary || got.Terminal {
+			t.Fatalf("-> %s = %+v", s.state, got)
+		}
+	}
+	before, _ := readDelegationEvents(d.ID)
+	if _, err := TransitionDelegation(d.ID, DelegationRunning, "", "coordinator", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TransitionDelegation(d.ID, DelegationRunning, "answered; continuing", "coordinator", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := readDelegationEvents(d.ID)
+	if len(after) != len(before) {
+		t.Fatalf("a repeated transition appended %d events", len(after)-len(before))
+	}
+	progress, err := TransitionDelegation(d.ID, DelegationRunning, "half the PRs merged", "coordinator", time.Time{})
+	if err != nil || progress.Summary != "half the PRs merged" {
+		t.Fatalf("progress summary = %+v, %v", progress, err)
+	}
+	for _, bad := range []string{DelegationQueued, DelegationDone, DelegationFailed, "bogus"} {
+		if _, err := TransitionDelegation(d.ID, bad, "", "x", time.Time{}); !errors.Is(err, errDelegation) {
+			t.Errorf("-> %s: err = %v, want errDelegation", bad, err)
+		}
+	}
+	canceled, err := TransitionDelegation(d.ID, DelegationCanceled, "front changed its mind", "front", time.Time{})
+	if err != nil || canceled.State != DelegationCanceled || !canceled.Terminal || canceled.FinishedAt == nil {
+		t.Fatalf("cancel = %+v, %v", canceled, err)
+	}
+	if again, err := TransitionDelegation(d.ID, DelegationCanceled, "", "front", time.Time{}); err != nil || again.State != DelegationCanceled {
+		t.Fatalf("cancel again = %+v, %v; want a no-op", again, err)
+	}
+	if _, err := TransitionDelegation(d.ID, DelegationRunning, "", "coordinator", time.Time{}); !errors.Is(err, errDelegationTerminal) {
+		t.Fatalf("running after cancel: err = %v, want errDelegationTerminal", err)
+	}
+	if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "x"}, time.Time{}, nil); !errors.Is(err, errDelegationTerminal) {
+		t.Fatalf("reply after cancel: err = %v, want errDelegationTerminal", err)
+	}
+	if _, err := TransitionDelegation("dlg-999999999999", DelegationRunning, "", "x", time.Time{}); !errors.Is(err, errDelegationNotFound) {
+		t.Fatalf("missing delegation: err = %v", err)
+	}
+}
+
+func TestReplyDelegationRunsTerminalHookOnce(t *testing.T) {
+	delegationStateDir(t)
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "merge the green PRs", Bead: "b-1"})
+	var calls []Delegation
+	hook := func(got Delegation) error {
+		calls = append(calls, got)
+		return nil
+	}
+	reply := DelegationReply{State: DelegationDone, Summary: "merged two PRs", Beads: []string{"b-1", " b-2 ", "b-1", ""}, By: "coordinator"}
+	got, err := ReplyDelegation(d.ID, reply, time.Time{}, hook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != DelegationDone || !got.Terminal || !got.Notified || got.Deduped || strings.Join(got.Beads, ",") != "b-1,b-2" {
+		t.Fatalf("reply = %+v", got)
+	}
+	if len(calls) != 1 || calls[0].State != DelegationDone || calls[0].Summary != "merged two PRs" || calls[0].Notified {
+		t.Fatalf("hook calls = %+v; want one with the finished delegation", calls)
+	}
+	again, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "a different retelling"}, time.Time{}, hook)
+	if err != nil || !again.Deduped || again.Summary != "merged two PRs" || len(calls) != 1 {
+		t.Fatalf("repeat reply = %+v, %v, hook calls %d; want deduped, first outcome kept, no second hook", again, err, len(calls))
+	}
+	if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationFailed, Summary: "x"}, time.Time{}, hook); !errors.Is(err, errDelegationTerminal) {
+		t.Fatalf("contradicting reply: err = %v, want errDelegationTerminal", err)
+	}
+	for _, bad := range []DelegationReply{
+		{State: DelegationRunning, Summary: "x"},
+		{State: DelegationDone},
+		{State: DelegationDone, Summary: "x", Beads: []string{"no spaces allowed"}},
+		{State: DelegationDone, Summary: strings.Repeat("s", delegationMaxTextRunes+1)},
+	} {
+		if _, err := ReplyDelegation(d.ID, bad, time.Time{}, hook); !errors.Is(err, errDelegation) {
+			t.Errorf("reply %+v: err = %v, want errDelegation", bad, err)
+		}
+	}
+}
+
+func TestReplyDelegationRetriesFailedHook(t *testing.T) {
+	delegationStateDir(t)
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "close the stale beads"})
+	fail := true
+	calls := 0
+	hook := func(Delegation) error {
+		calls++
+		if fail {
+			return errors.New("front events unavailable")
+		}
+		return nil
+	}
+	reply := DelegationReply{State: DelegationFailed, Summary: "bd was down", Error: "exit 1"}
+	got, err := ReplyDelegation(d.ID, reply, time.Time{}, hook)
+	if err == nil || !strings.Contains(err.Error(), "front events unavailable") {
+		t.Fatalf("err = %v, want the hook's error", err)
+	}
+	if got.State != DelegationFailed || !got.Terminal || got.Notified || got.Error != "exit 1" {
+		t.Fatalf("after failed hook = %+v; want failed, terminal, not notified", got)
+	}
+	if read, _ := GetDelegation(d.ID); read.State != DelegationFailed || read.Notified {
+		t.Fatalf("stored = %+v", read)
+	}
+	// Without a hook a retry records nothing new and leaves it unnotified.
+	if again, err := ReplyDelegation(d.ID, reply, time.Time{}, nil); err != nil || again.Notified || !again.Deduped {
+		t.Fatalf("hookless retry = %+v, %v", again, err)
+	}
+	fail = false
+	got, err = ReplyDelegation(d.ID, reply, time.Time{}, hook)
+	if err != nil || !got.Notified || !got.Deduped || calls != 2 {
+		t.Fatalf("retry = %+v, %v, calls %d; want notified on the second hook call", got, err, calls)
+	}
+	if _, err := ReplyDelegation(d.ID, reply, time.Time{}, hook); err != nil || calls != 2 {
+		t.Fatalf("after notified: err %v, calls %d; want no further hook call", err, calls)
+	}
+}
+
+func TestReplyDelegationHookSeesConcurrentRepliesOnce(t *testing.T) {
+	delegationStateDir(t)
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "race the replies"})
+	var mu sync.Mutex
+	calls := 0
+	hook := func(Delegation) error {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		return nil
+	}
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "done"}, time.Time{}, hook)
+		}()
+	}
+	wg.Wait()
+	if calls != 1 {
+		t.Fatalf("terminal hook ran %d times, want 1", calls)
+	}
+	events, _ := readDelegationEvents(d.ID)
+	terminal := 0
+	for _, e := range events {
+		if delegationTerminal(e.State) {
+			terminal++
+		}
+	}
+	if terminal != 1 {
+		t.Fatalf("%d terminal events recorded, want 1", terminal)
+	}
+}
+
+func TestDelegationEventsSurviveATornLine(t *testing.T) {
+	delegationStateDir(t)
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "survive a crash mid-append"})
+	// A crash or full disk left half a record with no newline.
+	f, err := os.OpenFile(delegationEventsPath(d.ID), os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"at":"2026-12-03T00:00:00Z","state":"runn`); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	calls := 0
+	hook := func(got Delegation) error {
+		calls++
+		if !got.Terminal {
+			t.Errorf("hook saw a non-terminal delegation: %+v", got)
+		}
+		return nil
+	}
+	got, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "done anyway"}, time.Time{}, hook)
+	if err != nil || got.State != DelegationDone || !got.Notified || calls != 1 {
+		t.Fatalf("reply after a torn line = %+v, %v, hook calls %d", got, err, calls)
+	}
+	if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "again"}, time.Time{}, hook); err != nil || calls != 1 {
+		t.Fatalf("repeat reply: %v, hook calls %d; want no second call", err, calls)
+	}
+}
+
+func TestDelegationKeysDifferingInCaseStayDistinct(t *testing.T) {
+	delegationStateDir(t)
+	upper := mustCreateDelegation(t, DelegationRequest{Key: "Deploy-1", Goal: "same goal"})
+	lower := mustCreateDelegation(t, DelegationRequest{Key: "deploy-1", Goal: "same goal"})
+	if upper.ID == lower.ID || lower.Deduped {
+		t.Fatalf("keys differing in case shared %s", upper.ID)
+	}
+	other := mustCreateDelegation(t, DelegationRequest{Key: "DEPLOY-1", Goal: "another goal"})
+	if other.ID == upper.ID || other.ID == lower.ID {
+		t.Fatal("a third case variant collided")
+	}
+}
+
+func TestWaitDelegation(t *testing.T) {
+	delegationStateDir(t)
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "wait for me"})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	got, err := WaitDelegation(ctx, d.ID, 5*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) || got.State != DelegationQueued {
+		t.Fatalf("wait on an open delegation = %+v, %v; want the queued state and the deadline", got, err)
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_, _ = TransitionDelegation(d.ID, DelegationRunning, "", "coordinator", time.Time{})
+		time.Sleep(20 * time.Millisecond)
+		_, _ = ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "finished"}, time.Time{}, nil)
+	}()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	got, err = WaitDelegation(ctx2, d.ID, 5*time.Millisecond)
+	if err != nil || got.State != DelegationDone || got.Summary != "finished" {
+		t.Fatalf("wait = %+v, %v", got, err)
+	}
+	if _, err := WaitDelegation(context.Background(), "dlg-000000000000", 0); !errors.Is(err, errDelegationNotFound) {
+		t.Fatalf("wait on a missing delegation = %v", err)
+	}
+}
+
+func TestListDelegationsNewestFirstAndActive(t *testing.T) {
+	delegationStateDir(t)
+	base := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	var ids []string
+	for i := range 3 {
+		d, err := CreateDelegation(DelegationRequest{Goal: "goal " + string(rune('a'+i))}, base.Add(time.Duration(i)*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, d.ID)
+	}
+	if _, err := ReplyDelegation(ids[1], DelegationReply{State: DelegationFailed, Summary: "no"}, time.Time{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Junk in the store is skipped, never fatal.
+	if err := os.MkdirAll(filepath.Join(delegationsDir(), "dlg-ffffffffffff"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(delegationsDir(), "dlg-ffffffffffff", "spec.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	all, err := ListDelegations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 3 || all[0].ID != ids[2] || all[1].ID != ids[1] || all[2].ID != ids[0] {
+		t.Fatalf("ListDelegations order = %v; want newest first %v", delegationIDs(all), []string{ids[2], ids[1], ids[0]})
+	}
+	active, err := ActiveDelegations()
+	if err != nil || len(active) != 2 || active[0].ID != ids[2] || active[1].ID != ids[0] {
+		t.Fatalf("ActiveDelegations = %v, %v", delegationIDs(active), err)
+	}
+}
+
+func TestFoldDelegationIgnoresTransitionsAfterTerminal(t *testing.T) {
+	spec := DelegationSpec{ID: "dlg-aaaaaaaaaaaa", Goal: "g", CreatedAt: time.Unix(0, 0).UTC()}
+	t0 := time.Unix(100, 0).UTC()
+	d := foldDelegation(spec, []DelegationEvent{
+		{At: t0, State: DelegationQueued},
+		{At: t0.Add(time.Second), State: DelegationRunning, Summary: "go"},
+		{At: t0.Add(2 * time.Second), State: DelegationDone, Summary: "done", Beads: []string{"b-1"}},
+		{At: t0.Add(3 * time.Second), Notified: true},
+		{At: t0.Add(4 * time.Second), State: DelegationRunning, Summary: "reopened?"},
+	})
+	if d.State != DelegationDone || !d.Terminal || !d.Notified || d.Summary != "done" || !d.UpdatedAt.Equal(t0.Add(2*time.Second)) {
+		t.Fatalf("fold = %+v", d)
+	}
+	early := foldDelegation(spec, []DelegationEvent{{At: t0, Notified: true}, {At: t0, State: DelegationRunning}})
+	if early.Notified {
+		t.Fatal("a notified marker before any terminal state must not count")
+	}
+}
+
+func delegationIDs(ds []Delegation) []string {
+	out := make([]string, len(ds))
+	for i, d := range ds {
+		out[i] = d.ID
+	}
+	return out
+}

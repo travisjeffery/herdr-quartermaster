@@ -1,0 +1,1658 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// quartermaster-exec: the background coordinator (Layer 2) of delegated
+// coordinator mode, run headless as one persistent `pi --mode rpc` child in
+// the coordinator home (<state dir>/coordinator).
+//
+// A supervisor (serveCoordinatorExec) owns the child's pipes; no client ever
+// writes raw RPC. Its files:
+//   - <state>/coordinator/exec.json: exec metadata (backend, supervisor and
+//     pi PIDs, socket, session file, transcript path, start and last-turn
+//     times, phase), saved atomically at every boundary
+//   - <state>/coordinator/exec/: private runtime: the lease flock, the
+//     transcript (events.jsonl: pi's stdout records less streaming deltas,
+//     each stamped with when it arrived, rotated to events.jsonl.1 at 64
+//     MiB), stderr.log, pi's sessions/, and requests/<delegation id>.json
+//     delivery receipts
+//   - <state>/pi/control/coordinator-exec.sock and its .token: the control
+//     socket. Each request is one JSON line carrying the token, answered by
+//     one JSON line. As with the workers' control sockets, mode 0600 inside
+//     0700 keeps out other users and stale clients; it is not a boundary
+//     against the same user.
+//
+// Its operations are status, enqueue_delegation, inbox, tail and stop.
+//
+// Delegations reach pi one at a time and only between turns. The supervisor
+// keeps a durable FIFO of delivery receipts (pending -> intent -> accepted or
+// rejected) and prompts pi only when it is idle, with streamingBehavior
+// followUp covering the race with a turn an extension starts. Accepted marks
+// the delegation running; rejected fails it. A restart re-queues pending
+// receipts and settles the rest against the saved session: a delegation
+// whose prompt is in the session reached the model, one that isn't never did
+// and is sent again. The model is then told once, with their whole goals,
+// about delivered delegations still open, since a fresh pi does not resume
+// an interrupted turn.
+
+const (
+	coordinatorExecSchemaVersion = 1
+	coordinatorExecBackendHerdr  = "herdr"
+	coordinatorExecActor         = "quartermaster-exec"
+	coordinatorExecClientTimeout = 5 * time.Second
+	coordinatorExecTailDefault   = 20
+	coordinatorExecTailMax       = 200
+	coordinatorExecTailBytes     = 256 << 10
+	coordinatorExecLineMax       = 8 << 10
+	coordinatorExecMaxConns      = 16
+	coordinatorExecDelegationTag = "[quartermaster.delegation]"
+	coordinatorExecRecoveryTag   = "[quartermaster.delegation-recovery]"
+	coordinatorExecInboxTag      = "[quartermaster.inbox]"
+)
+
+// Supervisor phases, as exec.json and status report them.
+const (
+	execPhaseStarting = "starting"
+	execPhaseIdle     = "idle"
+	execPhaseBusy     = "busy"
+	execPhaseStopping = "stopping"
+	execPhaseStopped  = "stopped"
+	execPhaseFailed   = "failed"
+	execPhaseNone     = "none" // status only: no exec.json yet
+)
+
+// Delivery receipt states.
+const (
+	execReceiptPending  = "pending"
+	execReceiptIntent   = "intent"
+	execReceiptAccepted = "accepted"
+	execReceiptRejected = "rejected"
+	execReceiptSkipped  = "skipped"
+)
+
+// coordinatorExecTranscriptMax caps each of the transcript's two files.
+var coordinatorExecTranscriptMax int64 = 64 << 20
+
+var (
+	errCoordinatorExecRunning = errors.New("quartermaster-exec is already running")
+	errCoordinatorExecDown    = errors.New("quartermaster-exec is not running")
+	execInboxCursorRE         = regexp.MustCompile(`^[0-9]{19}$`)
+)
+
+func coordinatorExecDir() string      { return filepath.Join(coordinatorHome(), "exec") }
+func coordinatorExecMetaPath() string { return filepath.Join(coordinatorHome(), "exec.json") }
+func coordinatorExecSocket() string   { return piControlSocket("coordinator-exec") }
+func coordinatorExecTranscriptPath() string {
+	return filepath.Join(coordinatorExecDir(), "events.jsonl")
+}
+func coordinatorExecRequestsDir() string { return filepath.Join(coordinatorExecDir(), "requests") }
+func coordinatorExecReceiptPath(id string) string {
+	return filepath.Join(coordinatorExecRequestsDir(), id+".json")
+}
+
+// coordinatorExecMeta is exec.json. Wave-agnostic: a Herdr-backed Layer 2
+// records itself here too, with backend "herdr".
+type coordinatorExecMeta struct {
+	Version        int       `json:"version"`
+	Backend        string    `json:"backend"`
+	PID            int       `json:"pid"`
+	ChildPID       int       `json:"child_pid,omitempty"`
+	Socket         string    `json:"socket,omitempty"`
+	SessionID      string    `json:"session_id,omitempty"`
+	SessionFile    string    `json:"session_file,omitempty"`
+	TranscriptPath string    `json:"transcript_path,omitempty"`
+	StartedAt      time.Time `json:"started_at"`
+	LastTurnAt     time.Time `json:"last_turn_at,omitzero"`
+	Phase          string    `json:"phase"`
+	Error          string    `json:"error,omitempty"`
+	Generation     string    `json:"generation,omitempty"`
+	Recovered      bool      `json:"recovered,omitempty"`
+	InboxThrough   string    `json:"inbox_through,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+func loadCoordinatorExecMeta() (coordinatorExecMeta, error) {
+	var m coordinatorExecMeta
+	err := rpcLoad(coordinatorExecMetaPath(), &m)
+	return m, err
+}
+
+func saveCoordinatorExecMeta(m coordinatorExecMeta) error {
+	if err := os.MkdirAll(coordinatorHome(), 0o755); err != nil {
+		return err
+	}
+	m.Version = coordinatorExecSchemaVersion
+	m.UpdatedAt = time.Now().UTC()
+	return rpcSave(coordinatorExecMetaPath(), m)
+}
+
+// coordinatorExecStatus is what status reports, live from the supervisor or,
+// with Alive false, from exec.json.
+type coordinatorExecStatus struct {
+	Alive             bool      `json:"alive"`
+	Stale             bool      `json:"stale,omitempty"`
+	Backend           string    `json:"backend,omitempty"`
+	Phase             string    `json:"phase"`
+	Busy              bool      `json:"busy"`
+	PID               int       `json:"pid,omitempty"`
+	ChildPID          int       `json:"child_pid,omitempty"`
+	Socket            string    `json:"socket,omitempty"`
+	SessionID         string    `json:"session_id,omitempty"`
+	SessionFile       string    `json:"session_file,omitempty"`
+	TranscriptPath    string    `json:"transcript_path,omitempty"`
+	StartedAt         time.Time `json:"started_at,omitzero"`
+	LastTurnAt        time.Time `json:"last_turn_at,omitzero"`
+	Pending           int       `json:"pending"`
+	InFlight          string    `json:"in_flight,omitempty"`
+	ActiveDelegations int       `json:"active_delegations"`
+	InboxThrough      string    `json:"inbox_through,omitempty"`
+	Recovered         bool      `json:"recovered,omitempty"`
+	Error             string    `json:"error,omitempty"`
+}
+
+func (m coordinatorExecMeta) status() coordinatorExecStatus {
+	return coordinatorExecStatus{
+		Backend:        m.Backend,
+		Phase:          m.Phase,
+		Busy:           m.Phase == execPhaseBusy,
+		PID:            m.PID,
+		ChildPID:       m.ChildPID,
+		Socket:         m.Socket,
+		SessionID:      m.SessionID,
+		SessionFile:    m.SessionFile,
+		TranscriptPath: m.TranscriptPath,
+		StartedAt:      m.StartedAt,
+		LastTurnAt:     m.LastTurnAt,
+		InboxThrough:   m.InboxThrough,
+		Recovered:      m.Recovered,
+		Error:          m.Error,
+	}
+}
+
+// coordinatorExecReceipt is requests/<delegation id>.json: how far one
+// delegation got toward pi. Applied records that the delegation store
+// reflects the answer.
+type coordinatorExecReceipt struct {
+	DelegationID string    `json:"delegation_id"`
+	State        string    `json:"state"`
+	Hash         string    `json:"hash,omitempty"`
+	Disposition  string    `json:"disposition,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	Applied      bool      `json:"applied,omitempty"`
+	Requeued     int       `json:"requeued,omitempty"`
+	Generation   string    `json:"generation,omitempty"`
+	QueuedAt     time.Time `json:"queued_at"`
+	SentAt       time.Time `json:"sent_at,omitzero"`
+	AnsweredAt   time.Time `json:"answered_at,omitzero"`
+}
+
+func loadCoordinatorExecReceipt(id string) (coordinatorExecReceipt, error) {
+	var r coordinatorExecReceipt
+	if err := validDelegationID(id); err != nil {
+		return r, err
+	}
+	err := rpcLoad(coordinatorExecReceiptPath(id), &r)
+	return r, err
+}
+
+func saveCoordinatorExecReceipt(r coordinatorExecReceipt) error {
+	if err := validDelegationID(r.DelegationID); err != nil {
+		return err
+	}
+	if err := rpcPrivateDir(coordinatorExecRequestsDir()); err != nil {
+		return err
+	}
+	return rpcSave(coordinatorExecReceiptPath(r.DelegationID), r)
+}
+
+type coordinatorExecRequest struct {
+	Token        string `json:"token"`
+	Op           string `json:"op"`
+	DelegationID string `json:"delegation_id,omitempty"`
+	Goal         string `json:"goal,omitempty"`
+	Bead         string `json:"bead,omitempty"`
+	Through      string `json:"through,omitempty"`
+	Lines        int    `json:"lines,omitempty"`
+}
+
+type coordinatorExecReply struct {
+	OK      bool                    `json:"ok"`
+	Error   string                  `json:"error,omitempty"`
+	Status  *coordinatorExecStatus  `json:"status,omitempty"`
+	Receipt *coordinatorExecReceipt `json:"receipt,omitempty"`
+	Queued  bool                    `json:"queued,omitempty"`
+	Deduped bool                    `json:"deduped,omitempty"`
+	Ack     string                  `json:"ack,omitempty"`
+	Lines   []string                `json:"lines,omitempty"`
+}
+
+// coordinatorExecOptions is how the supervisor starts pi.
+type coordinatorExecOptions struct {
+	// Command is the argv prefix that runs pi; default {"pi"}.
+	Command []string
+	// Args are pi's arguments; --mode and the session flags are the
+	// supervisor's and must not appear.
+	Args []string
+	// Env is pi's environment; nil inherits the supervisor's.
+	Env []string
+	// Dir is pi's working directory; default the coordinator home.
+	Dir string
+	// FreshSession starts a new conversation even when exec.json names a
+	// saved session. Without it a missing saved session is an error.
+	FreshSession bool
+	// StartTimeout bounds pi's first get_state; default 30s.
+	StartTimeout time.Duration
+	// OnTerminal runs when the supervisor itself finishes a delegation,
+	// which it does only when pi refuses its prompt.
+	OnTerminal func(Delegation) error
+}
+
+func (o coordinatorExecOptions) withDefaults() coordinatorExecOptions {
+	if len(o.Command) == 0 {
+		o.Command = []string{"pi"}
+	}
+	if o.Dir == "" {
+		o.Dir = coordinatorHome()
+	}
+	if o.StartTimeout <= 0 {
+		o.StartTimeout = 30 * time.Second
+	}
+	return o
+}
+
+// coordinatorExecConflictingArg is the first argument that would take over
+// what the supervisor owns: pi's mode, its session, or a control socket.
+func coordinatorExecConflictingArg(args []string) string {
+	for _, arg := range args {
+		key, _, _ := strings.Cut(arg, "=")
+		switch key {
+		case "--mode", "--print", "-p", "--session", "--session-id", "--session-dir", "--continue", "-c", "--resume", "-r", "--fork", "--no-session", "--quartermaster-control", "--quartermaster-coordinator":
+			return key
+		}
+	}
+	return ""
+}
+
+// coordinatorExecOptionsFor is how Layer 2 starts for cfg: pi with the
+// coordinator's args, model check and quartermaster's extension, as the
+// interactive coordinator gets them, less the coordinator inbox socket,
+// which the extension serves only in the TUI.
+func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
+	args := cfg.coordinatorArgs("pi")
+	if key := coordinatorExecConflictingArg(args); key != "" {
+		return coordinatorExecOptions{}, fmt.Errorf("quartermaster-exec owns pi's mode, session and control sockets; remove %s from [agents.pi] coordinator_args", key)
+	}
+	args, err := cfg.piLaunch(localHost, args, "coordinator", "")
+	if err != nil {
+		return coordinatorExecOptions{}, err
+	}
+	return coordinatorExecOptions{
+		Args: withoutPiArg(args, "--quartermaster-coordinator"),
+		Env:  coordinatorExecEnv(cfg),
+		Dir:  coordinatorHome(),
+	}, nil
+}
+
+// withoutPiArg drops flag and its value from args.
+func withoutPiArg(args []string, flag string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == flag:
+			i++
+		case strings.HasPrefix(args[i], flag+"="):
+		default:
+			out = append(out, args[i])
+		}
+	}
+	return out
+}
+
+// coordinatorExecEnv is Layer 2's environment: the supervisor's, less any
+// worker, pane or session identity it inherited, plus the coordinator's
+// Beads attribution and [agents.pi] env. QUARTERMASTER_COORDINATOR_LAYER
+// tells its tools which layer they serve.
+func coordinatorExecEnv(cfg Config) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "HERDR_") || strings.HasPrefix(k, "PI_SESSION_") {
+			continue
+		}
+		switch k {
+		case "PI_MODEL", "PI_PROVIDER", "PI_REASONING_LEVEL", "QUARTERMASTER_BEAD", "QUARTERMASTER_ROLE",
+			"QUARTERMASTER_AUTORESEARCH_MANIFEST", "QUARTERMASTER_EXEC_SOCKET", "QUARTERMASTER_RPC",
+			"QUARTERMASTER_RPC_PARK_FILE", "QUARTERMASTER_RPC_HANDOFF_FILE":
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, cfg.Agents["pi"].Env...)
+	env = append(env, "BEADS_ACTOR=pi", "QUARTERMASTER_STATE_DIR="+stateDir(), "QUARTERMASTER_COORDINATOR_LAYER=exec")
+	if cfg.BeadsDir != "" {
+		env = append(env, "BEADS_DIR="+cfg.BeadsDir)
+	}
+	return env
+}
+
+// coordinatorExec is the running supervisor.
+type coordinatorExec struct {
+	opts       coordinatorExecOptions
+	token      string
+	transcript *os.File // guarded by mu
+	listener   net.Listener
+	wg         sync.WaitGroup
+	stop       chan struct{}
+	stopOnce   sync.Once
+	wake       chan struct{}
+
+	mu            sync.Mutex
+	meta          coordinatorExecMeta
+	proc          *rpcProcess
+	busy          bool
+	stopping      bool
+	queue         []string // delegation ids with pending receipts, FIFO
+	inflight      string   // RPC id of the prompt awaiting pi's response
+	settled       int64    // agent_settled events seen
+	settledAtSend int64
+	finalized     []string // answered receipts awaiting apply
+	inboxPending  string   // newest inbox cursor not yet delivered
+}
+
+func (s *coordinatorExec) saveLocked() error { return saveCoordinatorExecMeta(s.meta) }
+
+func (s *coordinatorExec) phaseLocked() {
+	switch s.meta.Phase {
+	case execPhaseStarting, execPhaseStopping, execPhaseStopped, execPhaseFailed:
+		return
+	}
+	if s.busy {
+		s.meta.Phase = execPhaseBusy
+	} else {
+		s.meta.Phase = execPhaseIdle
+	}
+}
+
+// signal wakes the deliverer without blocking.
+func (s *coordinatorExec) signal() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func coordinatorExecLease() (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(coordinatorExecDir(), "lease"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%w: a supervisor or its pi holds %s", errCoordinatorExecRunning, f.Name())
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+// serveCoordinatorExec runs the supervisor until ctx ends, a client sends
+// stop, or pi exits. It returns nil after a requested stop and an error
+// when pi failed or exited on its own. One supervisor runs at a time: the
+// lease it holds refuses a second, and exec.json's pi PID refuses a start
+// while a previous supervisor's pi is still finishing. pi does not inherit
+// the lease, since a daemon one of its tools leaves behind would then hold
+// it for good.
+func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) error {
+	opts = opts.withDefaults()
+	if key := coordinatorExecConflictingArg(opts.Args); key != "" {
+		return fmt.Errorf("quartermaster-exec owns pi's %s; remove it from pi's arguments", key)
+	}
+	if err := os.MkdirAll(coordinatorHome(), 0o755); err != nil {
+		return err
+	}
+	for _, d := range []string{coordinatorExecDir(), coordinatorExecRequestsDir(), filepath.Join(coordinatorExecDir(), "sessions"), piControlDir()} {
+		if err := rpcPrivateDir(d); err != nil {
+			return err
+		}
+	}
+	lease, err := coordinatorExecLease()
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+
+	prev, err := loadCoordinatorExecMeta()
+	hadPrev := err == nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("read %s: %w", coordinatorExecMetaPath(), err)
+	}
+	if hadPrev && prev.ChildPID > 0 && processAlive(prev.ChildPID) {
+		return fmt.Errorf("%w: the previous pi (pid %d) may still own the coordinator session", errCoordinatorExecRunning, prev.ChildPID)
+	}
+	// The lease proves whatever socket and token exist were left by a dead
+	// supervisor.
+	_ = os.Remove(coordinatorExecSocket())
+	_ = os.Remove(coordinatorExecSocket() + ".token")
+
+	args := append(slices.Clone(opts.Args), "--mode", "rpc")
+	resume := ""
+	if hadPrev && prev.SessionFile != "" && !opts.FreshSession {
+		if _, err := os.Stat(prev.SessionFile); err != nil {
+			return fmt.Errorf("saved coordinator session %s is unavailable (%v); start a fresh session to begin a new conversation", prev.SessionFile, err)
+		}
+		resume = prev.SessionFile
+		args = append(args, "--session", resume)
+	} else {
+		args = append(args, "--session-dir", filepath.Join(coordinatorExecDir(), "sessions"))
+	}
+
+	transcript, err := openCoordinatorExecTranscript()
+	if err != nil {
+		return err
+	}
+	stderr, err := os.OpenFile(filepath.Join(coordinatorExecDir(), "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		transcript.Close()
+		return err
+	}
+	defer stderr.Close()
+
+	s := &coordinatorExec{opts: opts, transcript: transcript, stop: make(chan struct{}), wake: make(chan struct{}, 1)}
+	defer func() { _ = s.transcript.Close() }()
+	s.meta = coordinatorExecMeta{
+		Backend:        rpcBackend,
+		PID:            os.Getpid(),
+		Socket:         coordinatorExecSocket(),
+		TranscriptPath: coordinatorExecTranscriptPath(),
+		StartedAt:      time.Now().UTC(),
+		Phase:          execPhaseStarting,
+		Generation:     rpcID(),
+		Recovered:      hadPrev && prev.Phase != execPhaseStopped,
+		InboxThrough:   prev.InboxThrough,
+		LastTurnAt:     prev.LastTurnAt,
+	}
+	if resume != "" {
+		s.meta.SessionID, s.meta.SessionFile = prev.SessionID, prev.SessionFile
+	}
+	s.mu.Lock()
+	err = s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	cmd := exec.Command(opts.Command[0], append(slices.Clone(opts.Command[1:]), args...)...)
+	cmd.Dir, cmd.Env = opts.Dir, opts.Env
+	// Hold the lock while publishing the process so the observer, which
+	// may run at once, always sees it.
+	s.mu.Lock()
+	p, err := startRPC(cmd, nil, stderr, s.observe)
+	if err != nil {
+		s.meta.Phase, s.meta.Error = execPhaseFailed, "start pi: "+err.Error()
+		_ = s.saveLocked()
+		s.mu.Unlock()
+		return err
+	}
+	s.proc = p
+	s.meta.ChildPID = p.cmd.Process.Pid
+	err = s.saveLocked()
+	s.mu.Unlock()
+	if err == nil {
+		err = s.identify(resume)
+	}
+	var recover []Delegation
+	if err == nil {
+		recover, err = s.reconcile(hadPrev, prev.SessionFile)
+	}
+	if err == nil {
+		err = s.listen()
+	}
+	if err != nil {
+		return s.finish(ctx, err)
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.deliverer(recover)
+	}()
+	select {
+	case <-ctx.Done():
+	case <-s.stop:
+	case <-p.done:
+	}
+	return s.finish(ctx, nil)
+}
+
+// identify asks pi which session it runs and, on a resume, that it is the
+// saved one: Layer 2 never silently forks its conversation.
+func (s *coordinatorExec) identify(resume string) error {
+	rec, err := s.proc.call("exec-state-"+rpcID(), "get_state", nil, s.opts.StartTimeout)
+	if err != nil {
+		return err
+	}
+	var st struct {
+		SessionID   string `json:"sessionId"`
+		SessionFile string `json:"sessionFile"`
+	}
+	if err := json.Unmarshal(rec.Data, &st); err != nil {
+		return err
+	}
+	if st.SessionID == "" || st.SessionFile == "" {
+		return errors.New("pi did not identify its persistent session")
+	}
+	if resume != "" && st.SessionFile != resume {
+		return fmt.Errorf("pi resumed %s, not the saved session %s", st.SessionFile, resume)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.meta.SessionID, s.meta.SessionFile = st.SessionID, st.SessionFile
+	// Busy comes from agent_start and agent_settled, which arrive in stream
+	// order; get_state's isStreaming may already be stale when read here.
+	s.meta.Phase = execPhaseIdle
+	s.phaseLocked()
+	return s.saveLocked()
+}
+
+// reconcile rebuilds the delivery queue from the receipts on disk, settling
+// what a previous supervisor left unfinished against the session it ran
+// (prevSession): a prompt that session holds reached the model, and one it
+// lacks never did, whatever pi answered, and is sent again. It adopts queued
+// delegations no client got to enqueue, and returns the delegations a
+// previous run delivered that are still open, for the recovery notice.
+func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegation, error) {
+	entries, err := os.ReadDir(coordinatorExecRequestsDir())
+	if err != nil {
+		return nil, err
+	}
+	type queued struct {
+		id string
+		at time.Time
+	}
+	var queue []queued
+	var recover []Delegation
+	var finalized []string
+	seen := map[string]bool{}
+	now := time.Now().UTC()
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || e.IsDir() || validDelegationID(id) != nil {
+			continue
+		}
+		r, err := loadCoordinatorExecReceipt(id)
+		if err != nil {
+			continue
+		}
+		seen[id] = true
+		d, err := GetDelegation(id)
+		if errors.Is(err, errDelegationNotFound) || (err == nil && d.Terminal && (r.State != execReceiptRejected || r.Applied)) {
+			_ = os.Remove(coordinatorExecReceiptPath(id)) // nothing left to deliver or apply
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		switch r.State {
+		case execReceiptPending:
+			queue = append(queue, queued{id, d.CreatedAt})
+		case execReceiptIntent, execReceiptAccepted:
+			if !sessionHasDelegation(prevSession, id) {
+				// It never reached the model: the prompt died with pi, or in
+				// its follow-up queue, before the session took it.
+				r = coordinatorExecReceipt{DelegationID: id, State: execReceiptPending, QueuedAt: r.QueuedAt, Requeued: r.Requeued + 1}
+				if err := saveCoordinatorExecReceipt(r); err != nil {
+					return nil, err
+				}
+				queue = append(queue, queued{id, d.CreatedAt})
+				continue
+			}
+			if r.State == execReceiptIntent {
+				r.State, r.Disposition, r.AnsweredAt = execReceiptAccepted, "recovered", now
+				if err := saveCoordinatorExecReceipt(r); err != nil {
+					return nil, err
+				}
+			}
+			if !r.Applied {
+				finalized = append(finalized, id)
+			}
+			if restart && d.State != DelegationWaitingHuman {
+				recover = append(recover, d)
+			}
+		case execReceiptRejected:
+			if !r.Applied {
+				finalized = append(finalized, id)
+			}
+		}
+	}
+	active, err := ActiveDelegations()
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range active {
+		if seen[d.ID] || d.State != DelegationQueued {
+			continue
+		}
+		r := coordinatorExecReceipt{DelegationID: d.ID, State: execReceiptPending, QueuedAt: now}
+		if err := saveCoordinatorExecReceipt(r); err != nil {
+			return nil, err
+		}
+		queue = append(queue, queued{d.ID, d.CreatedAt})
+	}
+	sort.SliceStable(queue, func(i, j int) bool { return queue[i].at.Before(queue[j].at) })
+	s.mu.Lock()
+	for _, q := range queue {
+		s.queue = append(s.queue, q.id)
+	}
+	s.finalized = append(s.finalized, finalized...)
+	s.mu.Unlock()
+	sort.Slice(recover, func(i, j int) bool { return recover[i].CreatedAt.Before(recover[j].CreatedAt) })
+	return recover, nil
+}
+
+// sessionHasDelegation reports whether pi's saved session holds the user
+// message that delivered delegation id: one whose text opens with the
+// delegation header naming id. pi writes it as the turn answering it starts.
+func sessionHasDelegation(sessionFile, id string) bool {
+	if sessionFile == "" {
+		return false
+	}
+	f, err := os.Open(sessionFile)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	found := false
+	forEachLine(f, rpcMaxRecord, func(line []byte) bool {
+		if !bytes.Contains(line, []byte(id)) {
+			return true
+		}
+		var e struct {
+			Type    string `json:"type"`
+			Message struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &e) != nil || e.Type != "message" || e.Message.Role != "user" {
+			return true
+		}
+		for _, text := range messageTexts(e.Message.Content) {
+			if delegationPromptID(text) == id {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// messageTexts are the text blocks of a message's content, which is either
+// a string or a list of content blocks.
+func messageTexts(content json.RawMessage) []string {
+	var text string
+	if json.Unmarshal(content, &text) == nil {
+		return []string{text}
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(content, &blocks) != nil {
+		return nil
+	}
+	var out []string
+	for _, b := range blocks {
+		if b.Type == "text" {
+			out = append(out, b.Text)
+		}
+	}
+	return out
+}
+
+// delegationPromptID is the delegation id in a delegation prompt's header
+// line, or "" for any other text.
+func delegationPromptID(text string) string {
+	head, _, _ := strings.Cut(text, "\n")
+	rest, ok := strings.CutPrefix(head, coordinatorExecDelegationTag+" ")
+	if !ok {
+		return ""
+	}
+	var h struct {
+		DelegationID string `json:"delegation_id"`
+	}
+	if json.Unmarshal([]byte(rest), &h) != nil {
+		return ""
+	}
+	return h.DelegationID
+}
+
+// forEachLine calls fn with each LF-terminated line of r, and a final
+// unterminated one, until fn returns false. A line over limit is skipped
+// whole rather than ending the scan.
+func forEachLine(r io.Reader, limit int, fn func([]byte) bool) {
+	br := bufio.NewReaderSize(r, 64<<10)
+	var line []byte
+	skipping := false
+	for {
+		part, err := br.ReadSlice('\n')
+		if !skipping {
+			if len(line)+len(part) > limit {
+				skipping, line = true, nil
+			} else {
+				line = append(line, part...)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if !skipping && len(line) > 0 && !fn(bytes.TrimRight(line, "\r\n")) {
+			return
+		}
+		line, skipping = nil, false
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (s *coordinatorExec) listen() error {
+	sock := coordinatorExecSocket()
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		l.Close()
+		return err
+	}
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		l.Close()
+		return err
+	}
+	s.token = hex.EncodeToString(b[:])
+	// Written once the socket listens, as the workers' extension does: a
+	// client that finds the token finds a socket to use it on.
+	if err := writeAtomicMode(sock+".token", []byte(s.token+"\n"), 0o600); err != nil {
+		l.Close()
+		return err
+	}
+	s.listener = l
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		slots := make(chan struct{}, coordinatorExecMaxConns)
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case slots <- struct{}{}:
+			default:
+				c.Close()
+				continue
+			}
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				defer func() { <-slots; c.Close() }()
+				s.serveConn(c)
+			}()
+		}
+	}()
+	return nil
+}
+
+func (s *coordinatorExec) serveConn(c net.Conn) {
+	_ = c.SetDeadline(time.Now().Add(coordinatorExecClientTimeout))
+	line, err := bufio.NewReader(io.LimitReader(c, 1<<20)).ReadBytes('\n')
+	if err != nil && len(line) == 0 {
+		return
+	}
+	var req coordinatorExecRequest
+	reply := coordinatorExecReply{Error: "bad request"}
+	if json.Unmarshal(line, &req) == nil {
+		if subtle.ConstantTimeCompare([]byte(req.Token), []byte(s.token)) != 1 {
+			reply = coordinatorExecReply{Error: "unauthorized"}
+		} else {
+			reply = s.handle(req)
+		}
+	}
+	b, err := json.Marshal(reply)
+	if err != nil {
+		return
+	}
+	_, _ = c.Write(append(b, '\n'))
+}
+
+func (s *coordinatorExec) handle(req coordinatorExecRequest) coordinatorExecReply {
+	fail := func(err error) coordinatorExecReply { return coordinatorExecReply{Error: err.Error()} }
+	switch req.Op {
+	case "status":
+		st := s.status()
+		return coordinatorExecReply{OK: true, Status: &st}
+	case "enqueue_delegation":
+		return s.enqueue(req)
+	case "inbox":
+		if !execInboxCursorRE.MatchString(req.Through) {
+			return fail(errors.New("inbox needs a 19-digit through cursor"))
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.stopping {
+			return fail(errors.New("quartermaster-exec is stopping"))
+		}
+		if req.Through > s.meta.InboxThrough && req.Through > s.inboxPending {
+			s.inboxPending = req.Through
+			s.signal()
+		}
+		return coordinatorExecReply{OK: true, Ack: s.meta.InboxThrough, Queued: s.inboxPending > s.meta.InboxThrough}
+	case "tail":
+		lines, err := tailCoordinatorExecFile(s.meta.TranscriptPath, req.Lines)
+		if err != nil {
+			return fail(err)
+		}
+		return coordinatorExecReply{OK: true, Lines: lines}
+	case "stop":
+		s.mu.Lock()
+		s.stopping = true
+		s.meta.Phase = execPhaseStopping
+		err := s.saveLocked()
+		s.mu.Unlock()
+		s.stopOnce.Do(func() { close(s.stop) })
+		if err != nil {
+			return fail(err)
+		}
+		return coordinatorExecReply{OK: true}
+	}
+	return fail(fmt.Errorf("unknown operation %q (want status, enqueue_delegation, inbox, tail or stop)", req.Op))
+}
+
+func (s *coordinatorExec) status() coordinatorExecStatus {
+	active, _ := ActiveDelegations()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.meta.status()
+	st.Alive = !s.stopping
+	st.Busy = s.busy
+	st.Pending = len(s.queue)
+	st.InFlight = s.inflight
+	st.ActiveDelegations = len(active)
+	return st
+}
+
+// enqueue records a pending receipt for a queued delegation and wakes the
+// deliverer. A delegation already received answers with its receipt and
+// Deduped, never a second delivery. Goal and bead, when given, must match
+// the store, which is what pi is told.
+func (s *coordinatorExec) enqueue(req coordinatorExecRequest) coordinatorExecReply {
+	fail := func(err error) coordinatorExecReply { return coordinatorExecReply{Error: err.Error()} }
+	id := strings.TrimSpace(req.DelegationID)
+	d, err := GetDelegation(id)
+	if err != nil {
+		return fail(err)
+	}
+	if g := strings.TrimSpace(req.Goal); g != "" && g != d.Goal {
+		return fail(fmt.Errorf("%w: goal does not match stored delegation %s", errDelegation, id))
+	}
+	if b := strings.TrimSpace(req.Bead); b != "" && b != d.Bead {
+		return fail(fmt.Errorf("%w: bead %s does not match stored delegation %s", errDelegation, b, id))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return fail(errors.New("quartermaster-exec is stopping"))
+	}
+	if r, err := loadCoordinatorExecReceipt(id); err == nil {
+		return coordinatorExecReply{OK: true, Receipt: &r, Deduped: true, Queued: r.State == execReceiptPending}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fail(err)
+	}
+	if d.Terminal {
+		return fail(fmt.Errorf("%w: %s is %s", errDelegationTerminal, id, d.State))
+	}
+	if d.State != DelegationQueued {
+		return fail(fmt.Errorf("%w: %s is %s, not queued", errDelegation, id, d.State))
+	}
+	r := coordinatorExecReceipt{DelegationID: id, State: execReceiptPending, QueuedAt: time.Now().UTC()}
+	if err := saveCoordinatorExecReceipt(r); err != nil {
+		return fail(err)
+	}
+	s.queue = append(s.queue, id)
+	s.signal()
+	return coordinatorExecReply{OK: true, Receipt: &r, Queued: s.busy || s.inflight != "" || len(s.queue) > 1}
+}
+
+// observe runs on pi's stdout drain for every record, before a response
+// reaches its caller.
+func (s *coordinatorExec) observe(raw []byte, rec rpcRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	if rec.Type != "message_update" && rec.Type != "tool_execution_update" {
+		stamp, _ := json.Marshal(struct {
+			At time.Time `json:"at"`
+		}{now})
+		line := append([]byte(`{"_quartermaster":`), stamp...)
+		line = append(line, ',')
+		line = append(line, raw[1:]...)
+		if _, err := s.transcript.Write(append(line, '\n')); err != nil {
+			return err
+		}
+		s.rotateTranscriptLocked()
+	}
+	switch rec.Type {
+	case "agent_start":
+		s.busy = true
+		s.phaseLocked()
+		return s.saveLocked()
+	case "agent_settled":
+		s.busy = false
+		s.settled++
+		s.meta.LastTurnAt = now
+		s.phaseLocked()
+		s.signal()
+		return s.saveLocked()
+	case "response":
+		return s.responseLocked(rec, now)
+	case "extension_ui_request":
+		switch rec.Method {
+		case "confirm", "select", "input", "editor":
+			// Nobody is at a headless coordinator to answer a dialog: decline
+			// it, as a closed dialog would, and keep the transcript record.
+			p := s.proc
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				if p != nil {
+					_ = p.write(map[string]any{"type": "extension_ui_response", "id": rec.ID, "cancelled": true})
+				}
+			}()
+		}
+	}
+	return nil
+}
+
+// responseLocked records pi's answer to a supervisor prompt. The receipt
+// is saved here, so even an answer that arrives after its caller gave up
+// is kept; the deliverer applies it to the store.
+func (s *coordinatorExec) responseLocked(rec rpcRecord, now time.Time) error {
+	if rec.Command != "prompt" {
+		return nil
+	}
+	var disp struct {
+		Disposition string `json:"disposition"`
+	}
+	_ = json.Unmarshal(rec.Data, &disp)
+	switch {
+	case strings.HasPrefix(rec.ID, "delegation-"):
+		id := strings.TrimPrefix(rec.ID, "delegation-")
+		r, err := loadCoordinatorExecReceipt(id)
+		if err != nil || r.State != execReceiptIntent {
+			break
+		}
+		r.AnsweredAt = now
+		if rec.Success {
+			r.State, r.Disposition = execReceiptAccepted, disp.Disposition
+		} else {
+			r.State, r.Error = execReceiptRejected, rec.Error
+		}
+		if err := saveCoordinatorExecReceipt(r); err != nil {
+			return err
+		}
+		s.finalized = append(s.finalized, id)
+	case strings.HasPrefix(rec.ID, "inbox-"):
+		through := strings.TrimPrefix(rec.ID, "inbox-")
+		if rec.Success && through > s.meta.InboxThrough {
+			s.meta.InboxThrough = through
+		}
+	}
+	if rec.ID != "" && rec.ID == s.inflight {
+		s.inflight = ""
+		if strings.HasPrefix(s.meta.Error, rec.ID+":") {
+			s.meta.Error = ""
+		}
+		// An accepted prompt means a run is starting or under way, busy even
+		// before agent_start arrives, unless it already settled.
+		if rec.Success && disp.Disposition != "handled" && s.settled == s.settledAtSend {
+			s.busy = true
+			s.phaseLocked()
+		}
+	}
+	s.signal()
+	return s.saveLocked()
+}
+
+// deliverer sends the recovery notice, if any, then delivers queued work
+// whenever pi is idle, until the supervisor stops or pi exits.
+func (s *coordinatorExec) deliverer(recover []Delegation) {
+	s.applyFinalized()
+	if len(recover) > 0 {
+		s.mu.Lock()
+		stopping := s.stopping
+		reqID := "recovery-" + s.meta.Generation
+		if !stopping {
+			s.inflight, s.settledAtSend = reqID, s.settled
+		}
+		s.mu.Unlock()
+		if !stopping {
+			s.send(reqID, coordinatorExecRecoveryPrompt(recover))
+		}
+	}
+	for {
+		s.pump()
+		select {
+		case <-s.wake:
+		case <-s.stop:
+			return
+		case <-s.proc.done:
+			return
+		}
+	}
+}
+
+func (s *coordinatorExec) pump() {
+	for {
+		s.applyFinalized()
+		s.mu.Lock()
+		if s.stopping || s.busy || s.inflight != "" {
+			s.mu.Unlock()
+			return
+		}
+		if len(s.queue) > 0 {
+			id := s.queue[0]
+			s.queue = s.queue[1:]
+			s.mu.Unlock()
+			if !s.deliver(id) {
+				// A transient failure: put it back first in line and retry
+				// shortly, rather than spinning or dropping it.
+				s.mu.Lock()
+				s.queue = append([]string{id}, s.queue...)
+				s.mu.Unlock()
+				s.retrySoon()
+				return
+			}
+			continue
+		}
+		if s.inboxPending > s.meta.InboxThrough {
+			through := s.inboxPending
+			s.inboxPending = ""
+			reqID := "inbox-" + through
+			s.inflight, s.settledAtSend = reqID, s.settled
+			s.mu.Unlock()
+			s.send(reqID, coordinatorExecInboxPrompt(through))
+			continue
+		}
+		s.mu.Unlock()
+		return
+	}
+}
+
+// deliver prompts pi with one queued delegation, recording intent first.
+// It reports false for a failure worth retrying, with the receipt still
+// pending.
+func (s *coordinatorExec) deliver(id string) bool {
+	r, err := loadCoordinatorExecReceipt(id)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		s.noteError("delegation-"+id+": read receipt", err)
+		return false
+	}
+	if r.State != execReceiptPending {
+		return true
+	}
+	d, err := GetDelegation(id)
+	if errors.Is(err, errDelegationNotFound) || (err == nil && d.Terminal) {
+		r.State = execReceiptSkipped
+		if err != nil {
+			r.Error = err.Error()
+		} else {
+			r.Error = "delegation already " + d.State
+		}
+		if err := saveCoordinatorExecReceipt(r); err != nil {
+			s.noteError("delegation-"+id+": record skip", err)
+			return false
+		}
+		return true
+	}
+	if err != nil {
+		s.noteError("delegation-"+id+": read delegation", err)
+		return false
+	}
+	text := coordinatorExecDelegationPrompt(d)
+	reqID := "delegation-" + id
+	s.mu.Lock()
+	if s.stopping {
+		s.mu.Unlock()
+		return true // still pending on disk; the next start delivers it
+	}
+	r.State, r.Hash, r.SentAt, r.Generation = execReceiptIntent, sha256Hex([]byte(text)), time.Now().UTC(), s.meta.Generation
+	if err := saveCoordinatorExecReceipt(r); err != nil {
+		s.mu.Unlock()
+		s.noteError(reqID+": record intent", err)
+		return false
+	}
+	s.inflight, s.settledAtSend = reqID, s.settled
+	s.mu.Unlock()
+	s.send(reqID, text)
+	return true
+}
+
+func (s *coordinatorExec) noteError(what string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.meta.Error = what + ": " + err.Error()
+	_ = s.saveLocked()
+}
+
+// retrySoon wakes the deliverer after a pause, to retry what failed.
+func (s *coordinatorExec) retrySoon() { time.AfterFunc(time.Second, s.signal) }
+
+// send prompts pi, queued behind any turn it is already running. A timeout
+// leaves the prompt in flight, holding the queue until pi answers; pi
+// failing ends the supervisor.
+func (s *coordinatorExec) send(reqID, text string) {
+	_, err := s.proc.call(reqID, "prompt", map[string]any{"message": text, "streamingBehavior": "followUp"}, rpcCommandTimeout)
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inflight == reqID {
+		s.meta.Error = reqID + ": " + err.Error()
+		_ = s.saveLocked()
+	}
+}
+
+func (s *coordinatorExec) applyFinalized() {
+	s.mu.Lock()
+	ids := s.finalized
+	s.finalized = nil
+	s.mu.Unlock()
+	var retry []string
+	for _, id := range ids {
+		if err := s.applyReceipt(id); err != nil {
+			retry = append(retry, id)
+			s.noteError("apply "+id, err)
+		}
+	}
+	if len(retry) > 0 {
+		s.mu.Lock()
+		s.finalized = append(s.finalized, retry...)
+		s.mu.Unlock()
+		s.retrySoon()
+	}
+}
+
+// applyReceipt reflects pi's answer in the delegation store: accepted
+// marks it running, rejected fails it through the OnTerminal hook.
+func (s *coordinatorExec) applyReceipt(id string) error {
+	r, err := loadCoordinatorExecReceipt(id)
+	if err != nil || r.Applied {
+		return nil
+	}
+	switch r.State {
+	case execReceiptAccepted:
+		_, err = TransitionDelegation(id, DelegationRunning, "delivered to the background coordinator", coordinatorExecActor, time.Time{})
+	case execReceiptRejected:
+		_, err = ReplyDelegation(id, DelegationReply{
+			State:   DelegationFailed,
+			Summary: "the background coordinator refused the delegation",
+			Error:   r.Error,
+			By:      coordinatorExecActor,
+		}, time.Time{}, s.opts.OnTerminal)
+	default:
+		return nil
+	}
+	if err != nil && !errors.Is(err, errDelegationTerminal) {
+		return err
+	}
+	r.Applied = true
+	return saveCoordinatorExecReceipt(r)
+}
+
+// finish shuts the supervisor down: no new requests, pi's stdin closed and
+// pi waited for (it finishes a running turn first), exec.json closed out.
+func (s *coordinatorExec) finish(ctx context.Context, cause error) error {
+	s.mu.Lock()
+	s.stopping = true
+	if s.meta.Phase != execPhaseFailed {
+		s.meta.Phase = execPhaseStopping
+	}
+	_ = s.saveLocked()
+	p := s.proc
+	s.mu.Unlock()
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
+	_ = os.Remove(coordinatorExecSocket() + ".token")
+	_ = os.Remove(coordinatorExecSocket())
+	s.stopOnce.Do(func() { close(s.stop) })
+	var exitErr error
+	if p != nil {
+		select {
+		case <-p.done:
+			exitErr = p.err
+		default:
+		}
+		p.stop()
+		<-p.exited
+		<-p.drained
+	}
+	s.wg.Wait()
+	// The deliverer may have stopped with answers still to apply.
+	s.applyFinalized()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.meta.ChildPID = 0
+	s.busy = false
+	switch {
+	case cause != nil:
+		s.meta.Phase, s.meta.Error = execPhaseFailed, cause.Error()
+	case exitErr != nil && ctx.Err() == nil:
+		cause = fmt.Errorf("pi exited on its own: %w", exitErr)
+		s.meta.Phase, s.meta.Error = execPhaseFailed, cause.Error()
+	default:
+		s.meta.Phase = execPhaseStopped
+	}
+	if err := s.saveLocked(); err != nil && cause == nil {
+		return err
+	}
+	return cause
+}
+
+// openCoordinatorExecTranscript opens the transcript for appending,
+// rotating it first when it is over its size cap.
+func openCoordinatorExecTranscript() (*os.File, error) {
+	path := coordinatorExecTranscriptPath()
+	if fi, err := os.Stat(path); err == nil && fi.Size() > coordinatorExecTranscriptMax {
+		_ = os.Rename(path, path+".1")
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+}
+
+// rotateTranscriptLocked keeps the transcript to two files of about
+// coordinatorExecTranscriptMax each: past the cap, the current file becomes
+// events.jsonl.1 and a new one starts. If the new one can't be opened,
+// writing carries on in the old.
+func (s *coordinatorExec) rotateTranscriptLocked() {
+	fi, err := s.transcript.Stat()
+	if err != nil || fi.Size() <= coordinatorExecTranscriptMax {
+		return
+	}
+	path := coordinatorExecTranscriptPath()
+	if os.Rename(path, path+".1") != nil {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	_ = s.transcript.Close()
+	s.transcript = f
+}
+
+// tailCoordinatorExecFile is the last n (default 20, at most 200) complete
+// lines of the transcript, read from at most its last 256 KiB, each cut to
+// 8 KiB.
+func tailCoordinatorExecFile(path string, n int) ([]string, error) {
+	if n <= 0 {
+		n = coordinatorExecTailDefault
+	}
+	n = min(n, coordinatorExecTailMax)
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	off := max(0, fi.Size()-coordinatorExecTailBytes)
+	buf := make([]byte, fi.Size()-off)
+	if _, err := f.ReadAt(buf, off); err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
+		buf = buf[:i] // drop a partial last record
+	} else {
+		return nil, nil
+	}
+	lines := strings.Split(string(buf), "\n")
+	if off > 0 && len(lines) > 1 {
+		lines = lines[1:] // the first is a partial record
+	} else if off > 0 {
+		lines[0] = "…" + lines[0] // the last record alone is longer than the window
+	}
+	lines = lines[max(0, len(lines)-n):]
+	for i, l := range lines {
+		if len(l) > coordinatorExecLineMax {
+			lines[i] = strings.ToValidUTF8(l[:coordinatorExecLineMax], "") + "…"
+		}
+	}
+	return lines, nil
+}
+
+func coordinatorExecDelegationPrompt(d Delegation) string {
+	head, _ := json.Marshal(struct {
+		DelegationID string    `json:"delegation_id"`
+		Bead         string    `json:"bead,omitempty"`
+		CreatedBy    string    `json:"created_by,omitempty"`
+		CreatedAt    time.Time `json:"created_at"`
+	}{d.ID, d.Bead, d.CreatedBy, d.CreatedAt})
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s\n", coordinatorExecDelegationTag, head)
+	b.WriteString("The Front Session delegated this to you, the background coordinator.\n\nGoal:\n")
+	b.WriteString(d.Goal)
+	b.WriteString("\n\n")
+	if d.Bead != "" {
+		fmt.Fprintf(&b, "Focus bead: %s (`bd show %s`).\n", d.Bead, d.Bead)
+	}
+	b.WriteString("Work it as you would a coordinator request from the user, within the autonomy dial; it approves nothing the dial does not. ")
+	b.WriteString("A decision only the user can make goes on its bead as needs_me, where the Front Session sees it; the delegation stays open meanwhile. ")
+	b.WriteString("When it ends, report back exactly once:\n")
+	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status done --summary \"<what happened>\" [--beads <id,...>]\n", d.ID)
+	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status failed --summary \"<why it could not be done>\"\n", d.ID)
+	return b.String()
+}
+
+func coordinatorExecRecoveryPrompt(ds []Delegation) string {
+	ids := make([]string, len(ds))
+	for i, d := range ds {
+		ids[i] = d.ID
+	}
+	head, _ := json.Marshal(struct {
+		DelegationIDs []string `json:"delegation_ids"`
+	}{ids})
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s\n", coordinatorExecRecoveryTag, head)
+	b.WriteString("[quartermaster: automated, not the user, approves nothing] quartermaster-exec restarted, so a turn in flight was interrupted. These delegations reached you and are still open:\n")
+	for _, d := range ds {
+		bead := ""
+		if d.Bead != "" {
+			bead = " (bead " + d.Bead + ")"
+		}
+		// The whole goal: a fresh session never saw the original prompt.
+		fmt.Fprintf(&b, "- %s%s, goal:\n%s\n", d.ID, bead, indentLines(d.Goal, "    "))
+	}
+	b.WriteString("Re-check each one's real state (bd show, gh) before acting, then continue it or report it with `quartermaster coordinator reply <id> --status done|failed --summary \"...\"`.\n")
+	return b.String()
+}
+
+func coordinatorExecInboxPrompt(through string) string {
+	return fmt.Sprintf("%s {\"through\":%q}\n[quartermaster ticker: automated, not the user, approves nothing] The inbox has changed. Run `quartermaster context`.\n", coordinatorExecInboxTag, through)
+}
+
+// coordinatorExecClient talks to a live supervisor's control socket.
+type coordinatorExecClient struct {
+	sock, token string
+}
+
+// coordinatorExecDial finds the live supervisor's socket and token.
+func coordinatorExecDial() (coordinatorExecClient, bool) {
+	sock := coordinatorExecSocket()
+	tok, err := os.ReadFile(sock + ".token")
+	if err != nil || len(bytes.TrimSpace(tok)) == 0 {
+		return coordinatorExecClient{}, false
+	}
+	if fi, err := os.Stat(sock); err != nil || fi.Mode()&os.ModeSocket == 0 {
+		return coordinatorExecClient{}, false
+	}
+	return coordinatorExecClient{sock: sock, token: strings.TrimSpace(string(tok))}, true
+}
+
+func (c coordinatorExecClient) call(req coordinatorExecRequest) (coordinatorExecReply, error) {
+	req.Token = c.token
+	conn, err := net.DialTimeout("unix", c.sock, coordinatorExecClientTimeout)
+	if err != nil {
+		return coordinatorExecReply{}, fmt.Errorf("%w: %v", errCoordinatorExecDown, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(coordinatorExecClientTimeout))
+	b, err := json.Marshal(req)
+	if err != nil {
+		return coordinatorExecReply{}, err
+	}
+	if _, err := conn.Write(append(b, '\n')); err != nil {
+		return coordinatorExecReply{}, err
+	}
+	line, err := bufio.NewReader(io.LimitReader(conn, 4<<20)).ReadBytes('\n')
+	if err != nil && len(line) == 0 {
+		return coordinatorExecReply{}, err
+	}
+	var r coordinatorExecReply
+	if err := json.Unmarshal(line, &r); err != nil {
+		return coordinatorExecReply{}, fmt.Errorf("bad reply from %s: %w", filepath.Base(c.sock), err)
+	}
+	if !r.OK {
+		return r, fmt.Errorf("quartermaster-exec %s: %s", req.Op, r.Error)
+	}
+	return r, nil
+}
+
+func coordinatorExecCall(req coordinatorExecRequest) (coordinatorExecReply, error) {
+	c, ok := coordinatorExecDial()
+	if !ok {
+		return coordinatorExecReply{}, errCoordinatorExecDown
+	}
+	return c.call(req)
+}
+
+// coordinatorExecStatusNow reports Layer 2 live from its socket, or else
+// from exec.json: Alive false, and Stale when exec.json says a pi-rpc
+// supervisor is running whose process is gone.
+func coordinatorExecStatusNow() (coordinatorExecStatus, error) {
+	if r, err := coordinatorExecCall(coordinatorExecRequest{Op: "status"}); err == nil && r.Status != nil {
+		return *r.Status, nil
+	}
+	active, err := ActiveDelegations()
+	if err != nil {
+		return coordinatorExecStatus{}, err
+	}
+	m, err := loadCoordinatorExecMeta()
+	if errors.Is(err, fs.ErrNotExist) {
+		return coordinatorExecStatus{Phase: execPhaseNone, ActiveDelegations: len(active)}, nil
+	}
+	if err != nil {
+		return coordinatorExecStatus{}, err
+	}
+	st := m.status()
+	st.ActiveDelegations = len(active)
+	switch m.Phase {
+	case execPhaseStopped, execPhaseFailed:
+	default:
+		if m.Backend == rpcBackend && !processAlive(m.PID) {
+			st.Stale = true
+		}
+	}
+	return st, nil
+}
+
+// enqueueCoordinatorExecDelegation hands d to the live supervisor, which
+// delivers it once pi is idle. Queued reports that it waits behind a turn
+// or other delegations; Deduped that the supervisor already had it.
+func enqueueCoordinatorExecDelegation(d Delegation) (coordinatorExecReply, error) {
+	return coordinatorExecCall(coordinatorExecRequest{Op: "enqueue_delegation", DelegationID: d.ID, Goal: d.Goal, Bead: d.Bead})
+}
+
+// notifyCoordinatorExecInbox tells Layer 2 the inbox changed through
+// cursor (a 19-digit UnixNano). It coalesces: one notice carries the newest
+// cursor. ack is the newest cursor pi has accepted.
+func notifyCoordinatorExecInbox(through string) (ack string, queued bool, err error) {
+	r, err := coordinatorExecCall(coordinatorExecRequest{Op: "inbox", Through: through})
+	return r.Ack, r.Queued, err
+}
+
+// tailCoordinatorExec is the end of the Layer 2 transcript, from the live
+// supervisor or, when it is down, from the file.
+func tailCoordinatorExec(n int) ([]string, error) {
+	if r, err := coordinatorExecCall(coordinatorExecRequest{Op: "tail", Lines: n}); err == nil {
+		return r.Lines, nil
+	}
+	path := coordinatorExecTranscriptPath()
+	if m, err := loadCoordinatorExecMeta(); err == nil && m.TranscriptPath != "" {
+		path = m.TranscriptPath
+	}
+	return tailCoordinatorExecFile(path, n)
+}
+
+// stopCoordinatorExec asks the supervisor to stop and waits up to wait for
+// it and its pi to be gone. pi finishes a running turn first, so a busy
+// Layer 2 can outlast a short wait. Stopping one that isn't running is not
+// an error.
+func stopCoordinatorExec(wait time.Duration) error {
+	before, _ := loadCoordinatorExecMeta()
+	if _, err := coordinatorExecCall(coordinatorExecRequest{Op: "stop"}); err != nil {
+		if errors.Is(err, errCoordinatorExecDown) {
+			return nil
+		}
+		return err
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		if m, err := loadCoordinatorExecMeta(); err == nil && coordinatorExecGone(before, m) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("quartermaster-exec is still stopping after %s (pi finishes its running turn first)", wait)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// coordinatorExecGone reports whether the supervisor exec.json described
+// as before has stopped, judging by exec.json now.
+func coordinatorExecGone(before, now coordinatorExecMeta) bool {
+	if before.Generation != "" && now.Generation != before.Generation {
+		return true // it stopped, and another has started since
+	}
+	if now.ChildPID > 0 && processAlive(now.ChildPID) {
+		return false
+	}
+	if now.Phase == execPhaseStopped || now.Phase == execPhaseFailed {
+		return true
+	}
+	return now.PID > 0 && now.PID != os.Getpid() && !processAlive(now.PID)
+}
+
+// liveCoordinatorExec is the status of a supervisor that answers and is not
+// stopping; up reports whether any supervisor answered at all.
+func liveCoordinatorExec() (st coordinatorExecStatus, alive, up bool) {
+	r, err := coordinatorExecCall(coordinatorExecRequest{Op: "status"})
+	if err != nil || r.Status == nil {
+		return coordinatorExecStatus{}, false, err == nil
+	}
+	return *r.Status, r.Status.Alive, true
+}
+
+// awaitCoordinatorExecDown returns a live supervisor's status, or waits
+// until deadline for one that is stopping to go, returning once none
+// answers.
+func awaitCoordinatorExecDown(deadline time.Time) (coordinatorExecStatus, bool, error) {
+	for {
+		st, alive, up := liveCoordinatorExec()
+		if alive || !up {
+			return st, alive, nil
+		}
+		if time.Now().After(deadline) {
+			return coordinatorExecStatus{}, false, errors.New("quartermaster-exec is still stopping")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// coordinatorExecLeaseHeld reports whether some supervisor holds the lease.
+func coordinatorExecLeaseHeld() bool {
+	f, err := coordinatorExecLease()
+	if err != nil {
+		return errors.Is(err, errCoordinatorExecRunning)
+	}
+	f.Close()
+	return false
+}
+
+// startCoordinatorExec starts a detached supervisor, quartermaster run with
+// argv (the subcommand that calls serveCoordinatorExec), and waits up to wait
+// for its socket to answer. A live supervisor is returned as is, and one
+// that is stopping is waited out first: this never starts a second. If
+// another supervisor is starting at the same time, it waits for that one.
+func startCoordinatorExec(argv []string, wait time.Duration) (coordinatorExecStatus, error) {
+	deadline := time.Now().Add(wait)
+	if st, alive, err := awaitCoordinatorExecDown(deadline); alive || err != nil {
+		return st, err
+	}
+	if err := os.MkdirAll(coordinatorHome(), 0o755); err != nil {
+		return coordinatorExecStatus{}, err
+	}
+	if err := rpcPrivateDir(coordinatorExecDir()); err != nil {
+		return coordinatorExecStatus{}, err
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		return coordinatorExecStatus{}, err
+	}
+	logf, err := os.OpenFile(filepath.Join(coordinatorExecDir(), "supervisor.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return coordinatorExecStatus{}, err
+	}
+	defer logf.Close()
+	cmd := exec.Command(bin, argv...)
+	cmd.Env = append(os.Environ(), "QUARTERMASTER_STATE_DIR="+stateDir(), "QUARTERMASTER_CONFIG_DIR="+configDir())
+	cmd.Stdout, cmd.Stderr = logf, logf
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return coordinatorExecStatus{}, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timeout := time.NewTimer(time.Until(deadline))
+	defer timeout.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-done:
+			if !coordinatorExecLeaseHeld() {
+				return coordinatorExecStatus{}, fmt.Errorf("quartermaster-exec supervisor exited (%v); see %s", err, logf.Name())
+			}
+			done = nil // another supervisor is starting: wait for it
+		case <-timeout.C:
+			return coordinatorExecStatus{}, fmt.Errorf("quartermaster-exec did not answer within %s; see %s and exec.json before retrying", wait, logf.Name())
+		case <-tick.C:
+			if st, alive, _ := liveCoordinatorExec(); alive {
+				return st, nil
+			}
+		}
+	}
+}

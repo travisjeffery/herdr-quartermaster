@@ -1,0 +1,784 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+// Durable delegations: open-ended requests the Front Session hands to the
+// background coordinator (Layer 2) when coordinator_mode is "delegated".
+//
+// Each delegation persists under <state dir>/delegations/<id>/ (private 0700
+// dirs, 0600 files), following the job store's conventions (job.go):
+//   - spec.json: the immutable DelegationSpec (id, optional idempotency key,
+//     goal, optional focus bead, created_by, created_at)
+//   - events.jsonl: an append-only, fsynced log of state transitions (queued,
+//     running, waiting_human, done, failed, canceled), plus a notified marker
+//     once the terminal hook has run
+//   - lock: a per-delegation flock serializing transitions and the hook
+//
+// Supporting files under <state dir>/delegations/:
+//   - keys/<sha256 of key>.json: idempotency key -> delegation id, written
+//     under the lock
+//   - delegations.lock: cross-process flock guarding creation
+//
+// Reads never take a lock: spec.json, written atomically after the queued
+// event, is what makes a delegation visible, and events.jsonl only grows by
+// fsynced lines.
+
+const (
+	delegationSchemaVersion = 1
+	delegationMaxGoalRunes  = 8000
+	delegationMaxTextRunes  = 4000
+	delegationMaxByRunes    = 64
+	delegationDefaultPoll   = 500 * time.Millisecond
+)
+
+// Delegation states. done, failed and canceled are terminal.
+const (
+	DelegationQueued       = "queued"
+	DelegationRunning      = "running"
+	DelegationWaitingHuman = "waiting_human"
+	DelegationDone         = "done"
+	DelegationFailed       = "failed"
+	DelegationCanceled     = "canceled"
+)
+
+var (
+	errDelegation            = errors.New("delegation")
+	errDelegationNotFound    = errors.New("no such delegation")
+	errDelegationKeyConflict = errors.New("delegation idempotency key conflict")
+	errDelegationTerminal    = errors.New("delegation already finished")
+)
+
+var (
+	delegationIDRE  = regexp.MustCompile(`^dlg-[0-9a-f]{12}$`)
+	delegationKeyRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+)
+
+func delegationTerminal(state string) bool {
+	return state == DelegationDone || state == DelegationFailed || state == DelegationCanceled
+}
+
+func validDelegationState(state string) bool {
+	switch state {
+	case DelegationQueued, DelegationRunning, DelegationWaitingHuman, DelegationDone, DelegationFailed, DelegationCanceled:
+		return true
+	}
+	return false
+}
+
+// DelegationSpec is stored immutably at <state dir>/delegations/<id>/spec.json.
+type DelegationSpec struct {
+	Version   int       `json:"version"`
+	ID        string    `json:"id"`
+	Key       string    `json:"key,omitempty"`
+	Goal      string    `json:"goal"`
+	Bead      string    `json:"bead,omitempty"`
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// DelegationEvent is one fsynced record in events.jsonl. A record with State
+// set is a transition; one with only Notified set marks that the terminal
+// hook for the current terminal state completed.
+type DelegationEvent struct {
+	At       time.Time `json:"at"`
+	State    string    `json:"state,omitempty"`
+	Notified bool      `json:"notified,omitempty"`
+	Summary  string    `json:"summary,omitempty"`
+	Beads    []string  `json:"beads,omitempty"`
+	Error    string    `json:"error,omitempty"`
+	By       string    `json:"by,omitempty"`
+}
+
+// DelegationRequest is what CreateDelegation is asked to store.
+type DelegationRequest struct {
+	Key       string
+	Goal      string
+	Bead      string
+	CreatedBy string
+}
+
+// DelegationReply is the terminal report ReplyDelegation records.
+type DelegationReply struct {
+	State   string // DelegationDone or DelegationFailed
+	Summary string
+	Beads   []string
+	Error   string
+	By      string
+}
+
+// Delegation is the state of a delegation folded from spec.json and
+// events.jsonl.
+type Delegation struct {
+	ID         string            `json:"id"`
+	Key        string            `json:"key,omitempty"`
+	Goal       string            `json:"goal"`
+	Bead       string            `json:"bead,omitempty"`
+	CreatedBy  string            `json:"created_by"`
+	CreatedAt  time.Time         `json:"created_at"`
+	State      string            `json:"state"`
+	Terminal   bool              `json:"terminal"`
+	Summary    string            `json:"summary,omitempty"`
+	Beads      []string          `json:"beads,omitempty"`
+	Error      string            `json:"error,omitempty"`
+	UpdatedAt  time.Time         `json:"updated_at"`
+	FinishedAt *time.Time        `json:"finished_at,omitempty"`
+	Notified   bool              `json:"notified,omitempty"`
+	Deduped    bool              `json:"deduped,omitempty"`
+	Events     []DelegationEvent `json:"events,omitempty"`
+}
+
+type delegationKeyRecord struct {
+	Key           string    `json:"key"`
+	ID            string    `json:"id"`
+	RequestDigest string    `json:"request_digest"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+func delegationsDir() string         { return filepath.Join(stateDir(), "delegations") }
+func delegationsLockPath() string    { return filepath.Join(delegationsDir(), "delegations.lock") }
+func delegationKeysDir() string      { return filepath.Join(delegationsDir(), "keys") }
+func delegationDir(id string) string { return filepath.Join(delegationsDir(), id) }
+func delegationSpecPath(id string) string {
+	return filepath.Join(delegationDir(id), "spec.json")
+}
+func delegationEventsPath(id string) string {
+	return filepath.Join(delegationDir(id), "events.jsonl")
+}
+
+func validDelegationID(id string) error {
+	if !delegationIDRE.MatchString(id) {
+		return fmt.Errorf("%w: invalid delegation id %q (want dlg-<12 hex>)", errDelegation, id)
+	}
+	return nil
+}
+
+// delegationKeyPath names a key's index file by its hash, so keys differing
+// only in case stay distinct on a case-insensitive filesystem.
+func delegationKeyPath(key string) (string, error) {
+	if !delegationKeyRE.MatchString(key) || strings.Contains(key, "..") {
+		return "", fmt.Errorf("%w: invalid idempotency key %q (want [A-Za-z0-9][A-Za-z0-9._-]{0,63})", errDelegation, key)
+	}
+	return filepath.Join(delegationKeysDir(), sha256Hex([]byte(key))+".json"), nil
+}
+
+func newDelegationID() (string, error) {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "dlg-" + hex.EncodeToString(b[:]), nil
+}
+
+// delegationStoreMu serializes in-process creators alongside the
+// cross-process flock on delegations.lock.
+var delegationStoreMu sync.Mutex
+
+// withDelegationStoreLock runs fn holding an exclusive flock on
+// delegations.lock. Never run slow subprocesses or network calls inside fn.
+func withDelegationStoreLock(fn func() error) error {
+	delegationStoreMu.Lock()
+	defer delegationStoreMu.Unlock()
+	return withFlock(delegationsDir(), delegationsLockPath(), fn)
+}
+
+// delegationLocks holds one mutex per delegation id so goroutines in this
+// process queue on it before taking the per-delegation flock.
+var delegationLocks sync.Map
+
+// withDelegationLock runs fn holding the per-delegation lock, which
+// serializes transitions, replies and the terminal hook for id across
+// goroutines and processes.
+func withDelegationLock(id string, fn func() error) error {
+	if err := validDelegationID(id); err != nil {
+		return err
+	}
+	m, _ := delegationLocks.LoadOrStore(id, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	if _, err := os.Stat(delegationSpecPath(id)); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %s", errDelegationNotFound, id)
+		}
+		return err
+	}
+	return withFlock(delegationDir(id), filepath.Join(delegationDir(id), "lock"), fn)
+}
+
+func withFlock(dir, path string, fn func() error) error {
+	if err := ensurePrivateDir(dir); err != nil {
+		return err
+	}
+	lf, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lf.Close()
+	if err := lf.Chmod(0o600); err != nil {
+		return err
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock %s: %w", filepath.Base(path), err)
+	}
+	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
+// delegationRequestDigest binds an idempotency key to what was asked, so a
+// key reused for a different goal or bead is refused rather than deduped.
+func delegationRequestDigest(goal, bead string) (string, error) {
+	b, err := canonicalJSON(struct {
+		Goal string `json:"goal"`
+		Bead string `json:"bead"`
+	}{goal, bead})
+	if err != nil {
+		return "", err
+	}
+	return sha256Hex(b), nil
+}
+
+func normalizeDelegationRequest(req DelegationRequest) (DelegationRequest, error) {
+	req.Key = strings.TrimSpace(req.Key)
+	req.Bead = strings.TrimSpace(req.Bead)
+	req.Goal = strings.TrimSpace(req.Goal)
+	req.CreatedBy = oneLine(req.CreatedBy)
+	if req.Goal == "" {
+		return req, fmt.Errorf("%w: goal is required", errDelegation)
+	}
+	if !utf8.ValidString(req.Goal) || strings.ContainsRune(req.Goal, 0) {
+		return req, fmt.Errorf("%w: goal must be valid UTF-8 text", errDelegation)
+	}
+	if n := utf8.RuneCountInString(req.Goal); n > delegationMaxGoalRunes {
+		return req, fmt.Errorf("%w: goal is %d characters; the maximum is %d", errDelegation, n, delegationMaxGoalRunes)
+	}
+	if req.Bead != "" && !beadName.MatchString(req.Bead) {
+		return req, fmt.Errorf("%w: invalid bead id %q", errDelegation, req.Bead)
+	}
+	if req.Key != "" {
+		if _, err := delegationKeyPath(req.Key); err != nil {
+			return req, err
+		}
+	}
+	if req.CreatedBy == "" {
+		req.CreatedBy = "front"
+	}
+	if utf8.RuneCountInString(req.CreatedBy) > delegationMaxByRunes {
+		return req, fmt.Errorf("%w: created_by is longer than %d characters", errDelegation, delegationMaxByRunes)
+	}
+	return req, nil
+}
+
+// CreateDelegation durably records a new queued delegation. With a non-empty
+// idempotency key, a repeat call asking for the same goal and bead returns
+// the existing delegation with Deduped set, however many callers race; the
+// same key with a different goal or bead fails with errDelegationKeyConflict.
+func CreateDelegation(req DelegationRequest, now time.Time) (Delegation, error) {
+	req, err := normalizeDelegationRequest(req)
+	if err != nil {
+		return Delegation{}, err
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC()
+	digest, err := delegationRequestDigest(req.Goal, req.Bead)
+	if err != nil {
+		return Delegation{}, err
+	}
+	var out Delegation
+	err = withDelegationStoreLock(func() error {
+		id, existing, err := boundDelegation(req.Key, digest)
+		if err != nil || existing != nil {
+			if existing != nil {
+				out = *existing
+			}
+			return err
+		}
+		if id == "" {
+			// The key record goes down before the spec, so a crash in between
+			// leaves a binding the next call with that key completes under the
+			// same id instead of creating a second delegation.
+			if id, err = allocateDelegationID(); err != nil {
+				return err
+			}
+			if err := bindDelegationKey(req.Key, id, digest, now); err != nil {
+				return err
+			}
+		}
+		out, err = writeDelegation(DelegationSpec{
+			Version:   delegationSchemaVersion,
+			ID:        id,
+			Key:       req.Key,
+			Goal:      req.Goal,
+			Bead:      req.Bead,
+			CreatedBy: req.CreatedBy,
+			CreatedAt: now,
+		})
+		return err
+	})
+	return out, err
+}
+
+// boundDelegation looks key up in the key index (caller holds the store
+// lock). It returns the delegation already created for it, or, when a crash
+// left the binding without a spec, the id to finish creating; neither for an
+// unbound or empty key.
+func boundDelegation(key, digest string) (string, *Delegation, error) {
+	if key == "" {
+		return "", nil, nil
+	}
+	keyPath, err := delegationKeyPath(key)
+	if err != nil {
+		return "", nil, err
+	}
+	b, err := os.ReadFile(keyPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	var krec delegationKeyRecord
+	if json.Unmarshal(b, &krec) != nil || validDelegationID(krec.ID) != nil || krec.Key != key {
+		return "", nil, fmt.Errorf("%w: corrupt key index for %s", errDelegation, key)
+	}
+	if krec.RequestDigest != digest {
+		return "", nil, fmt.Errorf("%w: key %q is already bound to %s with a different goal or bead", errDelegationKeyConflict, key, krec.ID)
+	}
+	d, err := GetDelegation(krec.ID)
+	switch {
+	case err == nil:
+		d.Deduped = true
+		return krec.ID, &d, nil
+	case errors.Is(err, errDelegationNotFound):
+		return krec.ID, nil, ensurePrivateDir(delegationDir(krec.ID))
+	}
+	return "", nil, err
+}
+
+// allocateDelegationID reserves a fresh id by creating its directory; Mkdir
+// is atomic, so a colliding id fails and another is drawn.
+func allocateDelegationID() (string, error) {
+	if err := ensurePrivateDir(delegationsDir()); err != nil {
+		return "", err
+	}
+	for range 8 {
+		id, err := newDelegationID()
+		if err != nil {
+			return "", err
+		}
+		err = os.Mkdir(delegationDir(id), 0o700)
+		if err == nil {
+			return id, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("%w: could not allocate a delegation id", errDelegation)
+}
+
+func bindDelegationKey(key, id, digest string, now time.Time) error {
+	if key == "" {
+		return nil
+	}
+	keyPath, err := delegationKeyPath(key)
+	if err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(delegationKeyRecord{Key: key, ID: id, RequestDigest: digest, CreatedAt: now}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomicPrivate(keyPath, append(b, '\n'))
+}
+
+// writeDelegation writes the queued event, then spec.json, for a reserved
+// id. spec.json is what publishes a delegation to readers and to
+// transitions, so none can see it, or write to it, before it is queued.
+func writeDelegation(spec DelegationSpec) (Delegation, error) {
+	events, err := readDelegationEvents(spec.ID)
+	if err != nil {
+		return Delegation{}, err
+	}
+	if len(events) == 0 {
+		ev := DelegationEvent{At: spec.CreatedAt, State: DelegationQueued, By: spec.CreatedBy}
+		if err := appendDelegationEvent(spec.ID, ev); err != nil {
+			return Delegation{}, err
+		}
+		events = append(events, ev)
+	}
+	b, err := json.MarshalIndent(spec, "", "  ")
+	if err != nil {
+		return Delegation{}, err
+	}
+	if err := writeAtomicPrivate(delegationSpecPath(spec.ID), append(b, '\n')); err != nil {
+		return Delegation{}, err
+	}
+	return foldDelegation(spec, events), nil
+}
+
+// appendDelegationEvent appends one fsynced line to events.jsonl. A torn
+// last line, left by a crash or a full disk, is closed off first so the new
+// record never fuses with it; readers skip the torn line.
+func appendDelegationEvent(id string, ev DelegationEvent) error {
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	if err := ensurePrivateDir(delegationDir(id)); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(delegationEventsPath(id), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	line := append(b, '\n')
+	if fi, serr := f.Stat(); serr == nil && fi.Size() > 0 {
+		var last [1]byte
+		if _, rerr := f.ReadAt(last[:], fi.Size()-1); rerr == nil && last[0] != '\n' {
+			line = append([]byte{'\n'}, line...)
+		}
+	}
+	_, err = f.Write(line)
+	if err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
+}
+
+func readDelegationSpec(id string) (DelegationSpec, error) {
+	if err := validDelegationID(id); err != nil {
+		return DelegationSpec{}, err
+	}
+	b, err := os.ReadFile(delegationSpecPath(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return DelegationSpec{}, fmt.Errorf("%w: %s", errDelegationNotFound, id)
+	}
+	if err != nil {
+		return DelegationSpec{}, err
+	}
+	var spec DelegationSpec
+	if err := json.Unmarshal(b, &spec); err != nil {
+		return DelegationSpec{}, fmt.Errorf("%w: %s/spec.json: %v", errDelegation, id, err)
+	}
+	if spec.Version != delegationSchemaVersion {
+		return DelegationSpec{}, fmt.Errorf("%w: %s/spec.json: unsupported version %d", errDelegation, id, spec.Version)
+	}
+	if spec.ID != id {
+		return DelegationSpec{}, fmt.Errorf("%w: %s/spec.json id mismatch (%s)", errDelegation, id, spec.ID)
+	}
+	return spec, nil
+}
+
+func readDelegationEvents(id string) ([]DelegationEvent, error) {
+	f, err := os.Open(delegationEventsPath(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []DelegationEvent
+	sc := bufio.NewScanner(f)
+	sc.Buffer(nil, 1<<20)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var e DelegationEvent
+		if json.Unmarshal(line, &e) != nil {
+			continue
+		}
+		if (e.State != "" && validDelegationState(e.State)) || (e.State == "" && e.Notified) {
+			out = append(out, e)
+		}
+	}
+	return out, sc.Err()
+}
+
+// foldDelegation derives a delegation's state from its spec and events. A
+// transition out of a terminal state is ignored, so a stray line appended by
+// a broken writer can never reopen a finished delegation.
+func foldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
+	d := Delegation{
+		ID:        spec.ID,
+		Key:       spec.Key,
+		Goal:      spec.Goal,
+		Bead:      spec.Bead,
+		CreatedBy: spec.CreatedBy,
+		CreatedAt: spec.CreatedAt,
+		State:     DelegationQueued,
+		UpdatedAt: spec.CreatedAt,
+		Events:    events,
+	}
+	for _, e := range events {
+		if e.State == "" {
+			if e.Notified && d.Terminal {
+				d.Notified = true
+			}
+			continue
+		}
+		if d.Terminal {
+			continue
+		}
+		d.State = e.State
+		if !e.At.IsZero() {
+			d.UpdatedAt = e.At
+		}
+		if e.Summary != "" {
+			d.Summary = e.Summary
+		}
+		if len(e.Beads) > 0 {
+			d.Beads = slices.Clone(e.Beads)
+		}
+		d.Error = e.Error
+		if delegationTerminal(e.State) {
+			d.Terminal = true
+			at := e.At
+			d.FinishedAt = &at
+		}
+	}
+	return d
+}
+
+// GetDelegation reads one delegation by its full id.
+func GetDelegation(id string) (Delegation, error) {
+	spec, err := readDelegationSpec(strings.TrimSpace(id))
+	if err != nil {
+		return Delegation{}, err
+	}
+	events, err := readDelegationEvents(spec.ID)
+	if err != nil {
+		return Delegation{}, err
+	}
+	return foldDelegation(spec, events), nil
+}
+
+// ListDelegations reads every stored delegation, newest first. A delegation
+// whose spec can't be read is skipped rather than failing the listing.
+func ListDelegations() ([]Delegation, error) {
+	entries, err := os.ReadDir(delegationsDir())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []Delegation
+	for _, e := range entries {
+		if !e.IsDir() || !delegationIDRE.MatchString(e.Name()) {
+			continue
+		}
+		d, err := GetDelegation(e.Name())
+		if err != nil {
+			continue
+		}
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
+}
+
+// ActiveDelegations is ListDelegations without the finished ones.
+func ActiveDelegations() ([]Delegation, error) {
+	all, err := ListDelegations()
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(d Delegation) bool { return d.Terminal }), nil
+}
+
+func delegationText(field, s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if !utf8.ValidString(s) || strings.ContainsRune(s, 0) {
+		return "", fmt.Errorf("%w: %s must be valid UTF-8 text", errDelegation, field)
+	}
+	if n := utf8.RuneCountInString(s); n > delegationMaxTextRunes {
+		return "", fmt.Errorf("%w: %s is %d characters; the maximum is %d", errDelegation, field, n, delegationMaxTextRunes)
+	}
+	return s, nil
+}
+
+// TransitionDelegation moves a delegation to running, waiting_human or
+// canceled. Moving to the state it is already in with no new summary is a
+// no-op, as is canceling a delegation already canceled; any other change to
+// a finished delegation fails with errDelegationTerminal.
+func TransitionDelegation(id, state, summary, by string, now time.Time) (Delegation, error) {
+	switch state {
+	case DelegationRunning, DelegationWaitingHuman, DelegationCanceled:
+	default:
+		return Delegation{}, fmt.Errorf("%w: can't transition to %q (want running, waiting_human or canceled; finish with a reply)", errDelegation, state)
+	}
+	summary, err := delegationText("summary", summary)
+	if err != nil {
+		return Delegation{}, err
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var out Delegation
+	err = withDelegationLock(id, func() error {
+		cur, err := GetDelegation(id)
+		if err != nil {
+			return err
+		}
+		if cur.Terminal {
+			out = cur
+			if cur.State == state {
+				return nil
+			}
+			return fmt.Errorf("%w: %s is %s", errDelegationTerminal, id, cur.State)
+		}
+		if cur.State == state && (summary == "" || summary == cur.Summary) {
+			out = cur
+			return nil
+		}
+		ev := DelegationEvent{At: now.UTC(), State: state, Summary: summary, By: oneLine(by)}
+		if err := appendDelegationEvent(id, ev); err != nil {
+			return err
+		}
+		if out, err = GetDelegation(id); err == nil && out.State != state {
+			err = fmt.Errorf("%w: %s did not record the move to %s", errDelegation, id, state)
+		}
+		return err
+	})
+	return out, err
+}
+
+// ReplyDelegation finishes a delegation as done or failed, then runs
+// onTerminal (when non-nil) with the finished delegation and records that it
+// ran. The terminal state is durable before the hook runs; if the hook fails
+// the error is returned with the finished delegation, and repeating the same
+// reply runs the hook again until it succeeds. A repeated reply never
+// changes a recorded outcome and reports Deduped; a reply naming a different
+// outcome than the recorded one fails with errDelegationTerminal. onTerminal
+// runs under the delegation's lock, so it must be quick and must not
+// transition or reply to the same delegation.
+func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal func(Delegation) error) (Delegation, error) {
+	if r.State != DelegationDone && r.State != DelegationFailed {
+		return Delegation{}, fmt.Errorf("%w: reply status must be done or failed, not %q", errDelegation, r.State)
+	}
+	summary, err := delegationText("summary", r.Summary)
+	if err != nil {
+		return Delegation{}, err
+	}
+	if summary == "" {
+		return Delegation{}, fmt.Errorf("%w: a reply needs a summary", errDelegation)
+	}
+	errText, err := delegationText("error", r.Error)
+	if err != nil {
+		return Delegation{}, err
+	}
+	var beads []string
+	for _, b := range r.Beads {
+		b = strings.TrimSpace(b)
+		if b == "" {
+			continue
+		}
+		if !beadName.MatchString(b) {
+			return Delegation{}, fmt.Errorf("%w: invalid bead id %q", errDelegation, b)
+		}
+		if !slices.Contains(beads, b) {
+			beads = append(beads, b)
+		}
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var out Delegation
+	err = withDelegationLock(id, func() error {
+		cur, err := GetDelegation(id)
+		if err != nil {
+			return err
+		}
+		if cur.Terminal {
+			if cur.State != r.State {
+				out = cur
+				return fmt.Errorf("%w: %s is already %s", errDelegationTerminal, id, cur.State)
+			}
+			cur.Deduped = true
+		} else {
+			ev := DelegationEvent{At: now.UTC(), State: r.State, Summary: summary, Beads: beads, Error: errText, By: oneLine(r.By)}
+			if err := appendDelegationEvent(id, ev); err != nil {
+				return err
+			}
+			if cur, err = GetDelegation(id); err != nil {
+				return err
+			}
+			if !cur.Terminal || cur.State != r.State {
+				// Never run the hook for an outcome the log does not hold.
+				return fmt.Errorf("%w: %s did not record its %s reply", errDelegation, id, r.State)
+			}
+		}
+		out = cur
+		if onTerminal == nil || cur.Notified {
+			return nil
+		}
+		if err := onTerminal(cur); err != nil {
+			return fmt.Errorf("%w: %s finished %s but its terminal hook failed (reply again to retry): %v", errDelegation, id, cur.State, err)
+		}
+		if err := appendDelegationEvent(id, DelegationEvent{At: time.Now().UTC(), Notified: true}); err != nil {
+			return err
+		}
+		deduped := out.Deduped
+		if out, err = GetDelegation(id); err != nil {
+			return err
+		}
+		out.Deduped = deduped
+		return nil
+	})
+	return out, err
+}
+
+// WaitDelegation polls a delegation every pollInterval (500ms when zero or
+// less) until it finishes or ctx ends, returning the last state read and,
+// on cancellation, ctx's error.
+func WaitDelegation(ctx context.Context, id string, pollInterval time.Duration) (Delegation, error) {
+	if pollInterval <= 0 {
+		pollInterval = delegationDefaultPoll
+	}
+	t := time.NewTicker(pollInterval)
+	defer t.Stop()
+	for {
+		d, err := GetDelegation(id)
+		if err != nil {
+			return d, err
+		}
+		if d.Terminal {
+			return d, nil
+		}
+		select {
+		case <-ctx.Done():
+			return d, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
