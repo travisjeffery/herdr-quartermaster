@@ -1269,3 +1269,22 @@ func deadPID(t *testing.T) int {
 	}
 	return cmd.Process.Pid
 }
+
+func TestCoordinatorExecLateApplyKeepsWaitingHuman(t *testing.T) {
+	delegationStateDir(t)
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "needs a decision"})
+	if _, err := TransitionDelegation(d.ID, DelegationWaitingHuman, "asked on the bead", "pi", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	writeReceipt(t, coordinatorExecReceipt{DelegationID: d.ID, State: execReceiptAccepted, Disposition: "started"})
+	s := &coordinatorExec{}
+	if err := s.applyReceipt(d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := delegationState(t, d.ID); got != DelegationWaitingHuman {
+		t.Fatalf("late apply moved the delegation to %s", got)
+	}
+	if r, _ := loadCoordinatorExecReceipt(d.ID); !r.Applied {
+		t.Fatal("the receipt should still count as applied")
+	}
+}

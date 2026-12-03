@@ -677,7 +677,10 @@ func TransitionDelegation(id, state, summary, by string, now time.Time) (Delegat
 // onTerminal (when non-nil) with the finished delegation and records that it
 // ran. The terminal state is durable before the hook runs; if the hook fails
 // the error is returned with the finished delegation, and repeating the same
-// reply runs the hook again until it succeeds. A repeated reply never
+// reply runs the hook again until it succeeds. Delivery is at least once:
+// should recording the notified marker fail after the hook succeeded, a
+// retried reply runs it again, so the hook must be idempotent. A repeated
+// reply never
 // changes a recorded outcome and reports Deduped; a reply naming a different
 // outcome than the recorded one fails with errDelegationTerminal. onTerminal
 // runs under the delegation's lock, so it must be quick and must not

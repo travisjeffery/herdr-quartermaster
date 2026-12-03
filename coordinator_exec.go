@@ -1031,6 +1031,10 @@ func (s *coordinatorExec) responseLocked(rec rpcRecord, now time.Time) error {
 		if rec.Success && through > s.meta.InboxThrough {
 			s.meta.InboxThrough = through
 		}
+		if !rec.Success && through > s.inboxPending {
+			// Refused: keep the cursor so the next idle moment retries it.
+			s.inboxPending = through
+		}
 	}
 	if rec.ID != "" && rec.ID == s.inflight {
 		s.inflight = ""
@@ -1220,7 +1224,12 @@ func (s *coordinatorExec) applyReceipt(id string) error {
 	}
 	switch r.State {
 	case execReceiptAccepted:
-		_, err = TransitionDelegation(id, DelegationRunning, "delivered to the background coordinator", coordinatorExecActor, time.Time{})
+		// Only a queued delegation becomes running: a late apply (a retry,
+		// or a restart) must not undo a waiting_human the model already set.
+		var d Delegation
+		if d, err = GetDelegation(id); err == nil && d.State == DelegationQueued {
+			_, err = TransitionDelegation(id, DelegationRunning, "delivered to the background coordinator", coordinatorExecActor, time.Time{})
+		}
 	case execReceiptRejected:
 		_, err = ReplyDelegation(id, DelegationReply{
 			State:   DelegationFailed,
