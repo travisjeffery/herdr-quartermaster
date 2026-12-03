@@ -124,12 +124,12 @@ var claudeCoreBashAllowedTools = []string{
 	"Bash(gh issue view:*)", "Bash(gh issue list:*)",
 	"Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)",
 	"Bash(git rev-parse:*)", "Bash(git ls-files:*)", "Bash(git ls-tree:*)", "Bash(git cat-file:*)",
-	"Bash(git branch --list:*)", "Bash(git branch --show-current:*)",
+	"Bash(git branch --list:*)", "Bash(git branch --show-current)",
 	"Bash(git merge-base:*)", "Bash(git grep:*)",
 	"Bash(git --no-pager log:*)", "Bash(git --no-pager show:*)", "Bash(git --no-pager diff:*)", "Bash(git --no-pager status:*)",
 	"Bash(git --no-pager rev-parse:*)", "Bash(git --no-pager ls-files:*)", "Bash(git --no-pager ls-tree:*)",
-	"Bash(git --no-pager cat-file:*)", "Bash(git --no-pager branch --list:*)",
-	"Bash(git --no-pager branch --show-current:*)", "Bash(git --no-pager merge-base:*)", "Bash(git --no-pager grep:*)",
+	"Bash(git --no-pager cat-file:*)",
+	"Bash(git --no-pager branch --show-current)", "Bash(git --no-pager merge-base:*)", "Bash(git --no-pager grep:*)",
 	"Bash(bd show:*)", "Bash(bd list:*)", "Bash(bd search:*)",
 	"Bash(bd --readonly show:*)", "Bash(bd --readonly list:*)", "Bash(bd --readonly search:*)",
 	"Bash(quartermaster distill list:*)", "Bash(quartermaster distill show:*)",
@@ -324,7 +324,7 @@ func agyDenyGitSubcommandFlag(subcmd string, maxSkip int, flagPat, fullFlagPat s
 		out = append(out, "command(regex:"+strings.Join(npParts, " ")+")")
 	}
 	if fullFlagPat != "" {
-		out = append(out, `command(regex:^git\s+(?:--no-pager\s+)?`+regexp.QuoteMeta(subcmd)+`(?:\s+.*)?\s+`+fullFlagPat+`$)`)
+		out = append(out, `command(regex:^git\s+(?:['"]?--no-pager['"]?\s+)?['"]?`+regexp.QuoteMeta(subcmd)+`['"]?(?:\s+.*)?\s+['"]?`+fullFlagPat+`$)`)
 	}
 	return out
 }
@@ -343,29 +343,31 @@ func agyCoreTokenDenyRules() []string {
 	// subcommands, and --output anywhere. Include single-token full-string
 	// fallbacks because agy's command parser falls back to full-string regex
 	// matching on certain git flag invocations (e.g. -c key=value, --upload-pack=,
-	// --exec=, --open-files-in-pager=).
+	// --exec=, --open-files-in-pager=), including when flags are shell-quoted.
 	gitDangerousGlobal := `^(?:-c.*|-C.*|--config-env(?:=.*)?|--git-dir(?:=.*)?|--work-tree(?:=.*)?|--exec-path(?:=.*)?)$`
 	out = append(out,
 		"command(regex:^git$ "+gitDangerousGlobal+")",
 		"command(regex:^git$ ^--no-pager$ "+gitDangerousGlobal+")",
-		`command(regex:^git\s+(?:--no-pager\s+)?(?:-c|-C|--config-env|--git-dir|--work-tree|--exec-path).*$)`,
+		`command(regex:^git\s+(?:['"]?--no-pager['"]?\s+)?['"]?(?:-c|-C|--config-env|--git-dir|--work-tree|--exec-path).*$)`,
 		"command(regex:^git$ ^--no-pager$ ^(?:add|commit|push|checkout|switch|reset|clean|merge|rebase|tag|stash|am|apply|cherry-pick|revert|pull|fetch|clone|init|config|remote|rm|mv|worktree)$)",
-		`command(regex:^git\s+(?:--no-pager\s+)?(?:diff|log|show)(?:\s+.*)?\s+--output(?:=|\s|$).*$)`,
+		`command(regex:^git\s+(?:['"]?--no-pager['"]?\s+)?['"]?(?:diff|log|show)['"]?(?:\s+.*)?\s+['"]?--output(?:=|['"]|\s|$).*$)`,
 	)
 	out = append(out, agyDenyTokenAtAnyPos("git", 8, `^--output(?:=.*)?$`)...)
 	// Always deny mutating git branch flags (-d/-D/-m/-M/-c/-C/-f/-t/-u,
-	// bundled short flags such as -rD/-am, and full or unambiguous abbreviated
+	// bundled short flags such as -rD/-am, full or unambiguous abbreviated
 	// long flags like --mov, --cop, --delete-m, --del, --forc, --tr, --se, --un,
-	// --ed, --cr) on both `git branch` and `git --no-pager branch`.
-	gitBranchMutatingFlag := `^(?:-[A-Za-z]*[dDmMcCftu].*|--(?:d|mo|cop|forc|t|se|u|e|cr)[a-z-]*(?:=.*)?)$`
-	gitBranchFullFlag := `(?:-[A-Za-z]*[dDmMcCftu]\S*|--(?:d|mo|cop|forc|t|se|u|e|cr)[a-z-]*(?:=|\s|$)).*`
+	// --ed, --cr, and mode-negating --no-list/--no-show-current / --no-l*/--no-sh*)
+	// on both `git branch` and `git --no-pager branch`.
+	gitBranchMutatingFlag := `^(?:-[A-Za-z]*[dDmMcCftu].*|--(?:d|mo|cop|forc|t|se|u|e|cr|no-(?:l|sh))[a-z-]*(?:=.*)?)$`
+	gitBranchFullFlag := `(?:-[A-Za-z]*[dDmMcCftu]\S*|--(?:d|mo|cop|forc|t|se|u|e|cr|no-(?:l|sh))[a-z-]*(?:=|['"]|\s|$)).*`
 	out = append(out, agyDenyGitSubcommandFlag("branch", 6, gitBranchMutatingFlag, gitBranchFullFlag)...)
 	// Always deny arbitrary command execution flags on git ls-remote
 	// (--upload-pack, --exec, and unambiguous prefixes --u*, --exe*; preserves --exit-code).
-	out = append(out, agyDenyGitSubcommandFlag("ls-remote", 6, `^--(?:u[a-z-]*|exe[a-z-]*)(?:=.*)?$`, `--(?:u[a-z-]*|exe[a-z-]*)(?:=|\s|$).*`)...)
+	out = append(out, agyDenyGitSubcommandFlag("ls-remote", 6, `^--(?:u[a-z-]*|exe[a-z-]*)(?:=.*)?$`, `--(?:u[a-z-]*|exe[a-z-]*)(?:=|['"]|\s|$).*`)...)
 	// Always deny arbitrary pager command execution flags on git grep
-	// (-O / --open-files-in-pager and unambiguous prefixes --op*).
-	out = append(out, agyDenyGitSubcommandFlag("grep", 6, `^(?:-[A-Za-z]*O.*|--op[a-z-]*(?:=.*)?)$`, `(?:-[A-Za-z]*O\S*|--op[a-z-]*(?:=|\s|$)).*`)...)
+	// (-O / --open-files-in-pager and unambiguous prefixes --op*, including
+	// bundled numeric context flags like -0O/-1O, without matching -eFOO/-fFOO).
+	out = append(out, agyDenyGitSubcommandFlag("grep", 6, `^(?:-[a-dg-zA-NP-Z0-9]*O.*|--op[a-z-]*(?:=.*)?)$`, `(?:-[a-dg-zA-NP-Z0-9]*O\S*|--op[a-z-]*(?:=|['"]|\s|$)).*`)...)
 	// Always deny mutating bd subcommands even when prefixed with --readonly.
 	out = append(out, "command(regex:^bd$ ^--readonly$ ^(?:note|close|update|create|delete)$)")
 	// Always deny shell commands referencing sensitive credential paths or secret-exposing flags.
@@ -1513,6 +1515,9 @@ func (v VerifierConfig) claudeVerifierCommand() []string {
 		"Bash(git add:*)", "Bash(git commit:*)", "Bash(git push:*)", "Bash(git reset:*)", "Bash(git clean:*)",
 		"Bash(git -c:*)", "Bash(git --no-pager -c:*)", "Bash(git -C:*)", "Bash(git --no-pager -C:*)",
 		"Bash(git *--output*)",
+		"Bash(git branch *--no-l*)", "Bash(git branch *--no-sh*)",
+		"Bash(git branch * -D*)", "Bash(git branch * -d*)", "Bash(git branch * -m*)", "Bash(git branch * -M*)",
+		"Bash(git branch * -c*)", "Bash(git branch * -C*)",
 		"Bash(git grep *-O*)", "Bash(git --no-pager grep *-O*)",
 		"Bash(git grep *--op*)", "Bash(git --no-pager grep *--op*)",
 		"Bash(bd note:*)", "Bash(bd close:*)", "Bash(bd update:*)", "Bash(bd create:*)", "Bash(bd delete:*)",
