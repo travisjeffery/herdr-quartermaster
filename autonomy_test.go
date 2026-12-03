@@ -966,3 +966,419 @@ func TestEnforce(t *testing.T) {
 		t.Errorf("resume while off: %v", err)
 	}
 }
+
+func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
+	newCfg := func() Config {
+		cfg := defaultConfig()
+		cfg.Autonomy.Level = 5
+		cfg.Autonomy.Max = 7
+		cfg.Autonomy.Prod = []string{"*prod*"}
+		cfg.Repo = "/src/app"
+		cfg.Repos = map[string]string{
+			"app":        "/src/app",
+			"other":      "/src/other",
+			"critical":   "/src/critical",
+			"deployable": "/src/deployable",
+		}
+		cfg.Autonomy.MergeClass = map[string]int{
+			"critical":   9,
+			"deployable": 7,
+		}
+		cfg.Schedules = map[string]ScheduleConfig{
+			"pr-review": {
+				Every:        "30m",
+				Title:        "Periodic PR review",
+				Role:         "reviewer",
+				Autonomy:     ptr(5),
+				AllowActions: []string{"approve"},
+			},
+			"no-role": {
+				Every:        "1h",
+				Title:        "Role-free schedule",
+				AllowActions: []string{"approve"},
+			},
+			"label-role": {
+				Every:        "1h",
+				Title:        "Role via labels schedule",
+				Labels:       []string{"role:reviewer"},
+				AllowActions: []string{"approve"},
+			},
+			"repo-pinned": {
+				Every:        "1h",
+				Title:        "Repo-pinned schedule",
+				Repo:         "app",
+				AllowActions: []string{"approve"},
+			},
+			"auto-merge": {
+				Every:        "1h",
+				Title:        "Scheduled merge",
+				AllowActions: []string{"merge"},
+			},
+			"meta-bypass": {
+				Every:        "1h",
+				Title:        "Programmatic invalid config defense in depth",
+				AllowActions: []string{"classifier", "loosen-settings"},
+			},
+		}
+		return cfg
+	}
+
+	runCheck := func(t *testing.T, cfg Config, b Bead, o autonomyOpts) (string, error) {
+		t.Helper()
+		f := &fakeAutonomy{bead: b}
+		var out strings.Builder
+		err := autonomyCmd(cfg, f.env(), []string{"check", b.ID}, o, &out)
+		return out.String(), err
+	}
+
+	t.Run("allowed action passes and audits cleanly while same-class and generic checks stay denied", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := newCfg()
+		b := Bead{
+			ID:     "sched-1",
+			Status: StatusInProgress,
+			Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:5"},
+		}
+
+		// Probe succeeds without writing a journal record.
+		out, err := runCheck(t, cfg, b, autonomyOpts{Class: -1, Action: "approve", Probe: true})
+		if err != nil {
+			t.Fatalf("probe approve: %v", err)
+		}
+		if !strings.Contains(out, "schedule:pr-review allow_actions") || !strings.Contains(out, "level 5") {
+			t.Errorf("probe output = %q", out)
+		}
+		if recs, err := readJournal(time.Time{}); err != nil || len(recs) != 0 {
+			t.Fatalf("probe journaled: %+v, %v", recs, err)
+		}
+
+		// Real check passes and writes a clear journal record at class 8.
+		out, err = runCheck(t, cfg, b, autonomyOpts{Class: -1, Action: "approve"})
+		if err != nil {
+			t.Fatalf("check approve: %v", err)
+		}
+		if !strings.Contains(out, "schedule:pr-review allow_actions") {
+			t.Errorf("check output = %q", out)
+		}
+		recs, err := readJournal(time.Time{})
+		if err != nil || len(recs) != 1 {
+			t.Fatalf("journal = %+v, %v", recs, err)
+		}
+		if recs[0].Action != "approve" || recs[0].Class != 8 || !recs[0].Pass || recs[0].Text != "schedule:pr-review allow_actions" {
+			t.Errorf("journal[0] = %+v", recs[0])
+		}
+
+		// Normal action within standing level passes without claiming schedule allow_actions.
+		out, err = runCheck(t, cfg, b, autonomyOpts{Class: -1, Action: "post"})
+		if err != nil {
+			t.Fatalf("check post at L5: %v", err)
+		}
+		if strings.Contains(out, "allow_actions") {
+			t.Errorf("normal L5 check unexpectedly mentioned allow_actions: %q", out)
+		}
+
+		// Other L8 actions, L6/L7 actions, generic --class 8, and bare checks are all denied.
+		denied := []struct {
+			name string
+			opts autonomyOpts
+		}{
+			{"delete (L8)", autonomyOpts{Class: -1, Action: "delete"}},
+			{"secret (L8)", autonomyOpts{Class: -1, Action: "secret"}},
+			{"message-external (L8)", autonomyOpts{Class: -1, Action: "message-external"}},
+			{"apply prod (L7)", autonomyOpts{Class: -1, Action: "apply", Target: "org/app/prod"}},
+			{"deploy staging (L6)", autonomyOpts{Class: -1, Action: "deploy", Target: "org/app/staging"}},
+			{"spend over limit (L7)", autonomyOpts{Class: -1, Action: "spend", Amount: "1000"}},
+			{"generic --class 8", autonomyOpts{Class: 8}},
+			{"generic --class 6", autonomyOpts{Class: 6}},
+			{"bare check", autonomyOpts{Class: -1}},
+		}
+		for _, tc := range denied {
+			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+			if _, err := runCheck(t, cfg, b, tc.opts); !errors.Is(err, errNotAutonomous) {
+				t.Errorf("%s: got err=%v, want errNotAutonomous", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("strict schedule and role matching rejects forged, ambiguous, or mismatched beads", func(t *testing.T) {
+		cfg := newCfg()
+		deniedBeads := []struct {
+			name string
+			bead Bead
+			act  string
+		}{
+			{
+				name: "forged unconfigured schedule label",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:forged", "role:reviewer", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "multiple distinct schedule labels",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "schedule:no-role", "role:reviewer", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "empty schedule label",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:", "role:reviewer", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "whitespace schedule label",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule: pr-review", "role:reviewer", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "missing required role label",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "wrong role label",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:investigator", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "multiple role labels",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:reviewer", "role:investigator", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "role configured via schedule labels still enforced",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:label-role", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "pinned repo missing repo label",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "pinned repo wrong repo label",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:other", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "pinned repo multiple repo labels",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:app", "repo:other", "autonomy:5"}},
+				act:  "approve",
+			},
+			{
+				name: "mutable bead label and description ignored",
+				bead: Bead{
+					ID:          "b-1",
+					Status:      StatusInProgress,
+					Description: `allow_actions = ["approve"]`,
+					Labels:      []string{"allow_actions:approve", "role:reviewer", "autonomy:5"},
+				},
+				act: "approve",
+			},
+			{
+				name: "programmatic class-9 classifier rejected",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:meta-bypass", "autonomy:5"}},
+				act:  "classifier",
+			},
+			{
+				name: "programmatic class-9 loosen-settings rejected",
+				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:meta-bypass", "autonomy:5"}},
+				act:  "loosen-settings",
+			},
+		}
+		for _, tc := range deniedBeads {
+			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+			if _, err := runCheck(t, cfg, tc.bead, autonomyOpts{Class: -1, Action: tc.act}); !errors.Is(err, errNotAutonomous) {
+				t.Errorf("%s: got err=%v, want errNotAutonomous", tc.name, err)
+			}
+		}
+
+		// Role-free schedule passes without role:* label, and label-role passes with matching role:* label.
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		if _, err := runCheck(t, cfg, Bead{ID: "b-no-role", Status: StatusInProgress, Labels: []string{"schedule:no-role", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
+			t.Errorf("no-role schedule approve: %v", err)
+		}
+		if _, err := runCheck(t, cfg, Bead{ID: "b-lbl-role", Status: StatusInProgress, Labels: []string{"schedule:label-role", "role:reviewer", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
+			t.Errorf("label-role schedule approve: %v", err)
+		}
+		if _, err := runCheck(t, cfg, Bead{ID: "b-repo-ok", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:app", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
+			t.Errorf("repo-pinned schedule approve: %v", err)
+		}
+	})
+
+	t.Run("resolved class 9 from merge_class cannot be bypassed via allow_actions", func(t *testing.T) {
+		cfg := newCfg()
+		crit := Bead{ID: "b-crit", Status: StatusInProgress, Labels: []string{"schedule:auto-merge", "repo:critical", "autonomy:5"}}
+		dep := Bead{ID: "b-dep", Status: StatusInProgress, Labels: []string{"schedule:auto-merge", "repo:deployable", "autonomy:5"}}
+
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		if _, err := runCheck(t, cfg, crit, autonomyOpts{Class: -1, Action: "merge"}); !errors.Is(err, errNotAutonomous) {
+			t.Errorf("autonomy check merge on merge_class=9 repo: got %v, want errNotAutonomous", err)
+		}
+		if _, err := cfg.enforce(crit, "merge", "coordinator"); !errors.Is(err, errNotAutonomous) {
+			t.Errorf("enforce merge on merge_class=9 repo: got %v, want errNotAutonomous", err)
+		}
+
+		// A repo with resolved merge_class=7 (< 9) still passes via allow_actions.
+		if _, err := runCheck(t, cfg, dep, autonomyOpts{Class: -1, Action: "merge"}); err != nil {
+			t.Errorf("autonomy check merge on merge_class=7 repo: %v", err)
+		}
+		if _, err := cfg.enforce(dep, "merge", "coordinator"); err != nil {
+			t.Errorf("enforce merge on merge_class=7 repo: %v", err)
+		}
+	})
+
+	t.Run("autonomy off, circuit breaker, budget, and corrupt state still deny allow_actions", func(t *testing.T) {
+		cfg := newCfg()
+		b := Bead{
+			ID:     "sched-1",
+			Status: StatusInProgress,
+			Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:5"},
+		}
+
+		// autonomy off denies both L5 and L1 beads and must NOT trip the circuit breaker
+		// across repeated failed checks while paused, so `autonomy on` immediately restores it.
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		if err := autonomyCmd(cfg, (&fakeAutonomy{bead: b}).env(), []string{"off"}, autonomyOpts{Class: -1}, &strings.Builder{}); err != nil {
+			t.Fatal(err)
+		}
+		for range breakerRun + 1 {
+			if _, err := runCheck(t, cfg, b, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "autonomy is off") {
+				t.Errorf("L5 approve while off: %v", err)
+			}
+		}
+		if s, err := loadAutonomy(); err != nil {
+			t.Fatalf("loadAutonomy: %v", err)
+		} else if _, tripped := s.Breakers[b.ID]; tripped {
+			t.Fatalf("autonomy off falsely tripped circuit breaker for %s: %+v", b.ID, s.Breakers)
+		}
+		bLow := Bead{ID: "sched-low", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:1"}}
+		if _, err := runCheck(t, cfg, bLow, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "autonomy is off") {
+			t.Errorf("L1 approve while off: %v", err)
+		}
+		if err := autonomyCmd(cfg, (&fakeAutonomy{bead: b}).env(), []string{"on"}, autonomyOpts{Class: -1}, &strings.Builder{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runCheck(t, cfg, b, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
+			t.Errorf("approve after autonomy on (must not be stuck behind breaker): %v", err)
+		}
+
+		// Circuit breaker caps and denies allow_actions (including at L2).
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		bL2 := Bead{ID: "sched-l2", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:2"}}
+		for range breakerRun {
+			_, _ = runCheck(t, cfg, bL2, autonomyOpts{Class: -1, Action: "delete"})
+		}
+		if _, err := runCheck(t, cfg, bL2, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "circuit breaker") {
+			t.Errorf("approve after breaker tripped at L2: %v", err)
+		}
+		// Operator lifting breaker restores allow_actions.
+		fL2 := &fakeAutonomy{bead: bL2}
+		if _, err := setLevel(cfg, fL2.env(), bL2.ID, 5, 0, "human", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runCheck(t, cfg, fL2.bead, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
+			t.Errorf("approve after breaker cleared: %v", err)
+		}
+
+		// Budget applies (class >= 6) and steps caps still apply to allow_actions.
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfgBudget := newCfg()
+		cfgBudget.Autonomy.Budget = BudgetConfig{Applies: 1}
+		if err := appendJournal(journalRecord{At: time.Now(), Kind: journalAuto, Bead: b.ID, Class: 8}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runCheck(t, cfgBudget, b, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "budget") {
+			t.Errorf("approve over applies budget: %v", err)
+		}
+
+		// Corrupt autonomy.json fails closed.
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		if err := os.WriteFile(autonomyStatePath(), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runCheck(t, cfg, b, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) {
+			t.Errorf("approve with corrupt autonomy.json: %v", err)
+		}
+
+		// Legacy [autonomy] enabled = false also blocks allow_actions without false-tripping the breaker.
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfgDisabled := newCfg()
+		cfgDisabled.Autonomy.Enabled = ptr(false)
+		cfgDisabled.Autonomy.migrate(false)
+		for range breakerRun + 1 {
+			if _, err := runCheck(t, cfgDisabled, b, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) {
+				t.Errorf("approve with [autonomy] enabled=false: %v", err)
+			}
+		}
+		if s, err := loadAutonomy(); err != nil {
+			t.Fatalf("loadAutonomy: %v", err)
+		} else if _, tripped := s.Breakers[b.ID]; tripped {
+			t.Fatalf("[autonomy] enabled=false falsely tripped circuit breaker for %s: %+v", b.ID, s.Breakers)
+		}
+	})
+}
+
+func TestEnforceScheduleAllowActions(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Autonomy.Level = 2
+	cfg.Autonomy.Max = 7
+	cfg.Schedules = map[string]ScheduleConfig{
+		"nightly": {
+			Every:        "24h",
+			Title:        "Nightly maintenance",
+			Role:         "investigator",
+			AllowActions: []string{"resume", "dispatch"},
+		},
+	}
+	b := Bead{
+		ID:     "sched-e1",
+		Status: StatusInProgress,
+		Labels: []string{"schedule:nightly", "role:investigator", "autonomy:2"},
+	}
+
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	auto, err := cfg.enforce(b, "resume", "coordinator")
+	if err != nil {
+		t.Fatalf("enforce resume via allow_actions: %v", err)
+	}
+	wantPrefix := "AUTO: [coordinator L2 C3] [schedule:nightly allow_actions]"
+	if auto != wantPrefix {
+		t.Errorf("auto prefix = %q, want %q", auto, wantPrefix)
+	}
+	if gotActor, gotClass := autoActor(auto+" resumed"), autoClass(auto+" resumed"); gotActor != "coordinator" || gotClass != 3 {
+		t.Errorf("autoTag parse = (%q, %d), want (coordinator, 3)", gotActor, gotClass)
+	}
+	recs, err := readJournal(time.Time{})
+	if err != nil || len(recs) != 1 || recs[0].Text != "by coordinator (schedule:nightly allow_actions)" {
+		t.Fatalf("journal = %+v, %v", recs, err)
+	}
+
+	// Other class-3 actions not listed in allow_actions remain denied.
+	if _, err := cfg.enforce(b, "close", "coordinator"); !errors.Is(err, errNotAutonomous) {
+		t.Errorf("enforce close not in allow_actions: %v", err)
+	}
+
+	// enforceAtClass permits base-class dispatch (C3) but refuses elevated rollout dispatch (C7).
+	if _, _, err := cfg.enforceAtClass(b, "dispatch", "dispatch", 3, "coordinator"); err != nil {
+		t.Errorf("enforceAtClass dispatch C3: %v", err)
+	}
+	if _, _, err := cfg.enforceAtClass(b, "dispatch", "rollout dispatch (prod)", 7, "coordinator"); !errors.Is(err, errNotAutonomous) {
+		t.Errorf("enforceAtClass elevated dispatch C7: %v, want errNotAutonomous", err)
+	}
+
+	// Budget still blocks enforce.
+	cfgBudget := cfg
+	cfgBudget.Autonomy.Budget = BudgetConfig{Steps: 1}
+	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalAuto, Bead: b.ID, Class: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfgBudget.enforce(b, "resume", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "budget") {
+		t.Errorf("enforce over budget: %v", err)
+	}
+
+	// autonomy off blocks enforce even for allow_actions.
+	if err := os.WriteFile(autonomyStopPath(), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.enforce(b, "resume", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "autonomy is off") {
+		t.Errorf("enforce while stopped: %v", err)
+	}
+}

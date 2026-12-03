@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -164,6 +165,56 @@ func TestJournalAuto(t *testing.T) {
 	}
 	if lvl, _ := tk.cfg.beadLevel(th.Bead, false); lvl != breakerCap {
 		t.Errorf("repeated step: level %d, want %d", lvl, breakerCap)
+	}
+}
+
+func TestJournalAutoScheduleAllowActionsRespectsAutonomyOff(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := defaultConfig()
+	cfg.Schedules = map[string]ScheduleConfig{
+		"pr-review": {
+			Every:        "30m",
+			Title:        "Periodic PR review",
+			Role:         "reviewer",
+			AllowActions: []string{"approve"},
+		},
+	}
+	tk := Ticker{cfg: cfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
+	now := time.Now()
+	th := Thread{Bead: Bead{
+		ID:     "sched-j1",
+		Status: StatusInProgress,
+		Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:5"},
+		Notes:  "AUTO: [worker L5 C8] approved — a",
+	}}
+	var snap Snapshot
+	tk.journalAuto(th, Snapshot{}, false, &snap, now)
+
+	// While autonomy is off, repeated AUTO notes must not trip the circuit breaker.
+	if err := os.WriteFile(autonomyStopPath(), []byte("off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := snap
+	th.Bead.Notes += "\nAUTO: [worker L5 C8] approved — b\nAUTO: [worker L5 C8] approved — c"
+	tk.journalAuto(th, prev, true, &snap, now)
+	if s, err := loadAutonomy(); err != nil {
+		t.Fatalf("loadAutonomy: %v", err)
+	} else if _, tripped := s.Breakers[th.Bead.ID]; tripped {
+		t.Fatalf("journalAuto tripped breaker while autonomy is off: %+v", s.Breakers)
+	}
+
+	// Once autonomy is back on, repeated AUTO notes on a low-level schedule bead DO trip the breaker.
+	if err := os.Remove(autonomyStopPath()); err != nil {
+		t.Fatal(err)
+	}
+	th.Bead.Labels = []string{"schedule:pr-review", "role:reviewer", "autonomy:2"}
+	prev = snap
+	th.Bead.Notes += "\nAUTO: [worker L2 C8] approved — d"
+	tk.journalAuto(th, prev, true, &snap, now)
+	if s, err := loadAutonomy(); err != nil {
+		t.Fatalf("loadAutonomy: %v", err)
+	} else if _, tripped := s.Breakers[th.Bead.ID]; !tripped {
+		t.Fatalf("journalAuto did not trip breaker when autonomy is on")
 	}
 }
 

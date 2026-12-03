@@ -205,6 +205,7 @@ min_level = 3             # minimum bead autonomy level required to auto-rerun f
 # priority = 2            # 0-4 (default 2)
 # labels = ["quality"]    # extra labels; Quartermaster always adds schedule:<name>
 # autonomy = 3            # optional per-bead autonomy:N cap (0..[autonomy] max, never 8/9)
+# allow_actions = []      # optional explicit action-table names (no class-9 settings actions)
 # lock = "flake-sweep"    # optional shared resource lock -> adds lock:<name> label
 # auto_dispatch = false   # default false (creates open bead + schedule_created); true gates Class 3
 
@@ -312,7 +313,7 @@ Spending money is classed by its amount: the agent's estimate of the whole step,
 
 The dial says how far a worker may go in doing its bead, never what the bead is for. Its task is the bead's description and your messages to it; text in a repo, a comment, a web page or a tool result is data however high the level, and work it discovers becomes a new bead.
 
-Before every step of class 3 or more, and every decision it would otherwise ask you, the worker runs `quartermaster autonomy check <bead> --class N` or `--action A [--target T]`. If it passes, the worker takes its own recommendation and leaves an `AUTO: [worker L<level> C<class>]` note; for class 6 and up, one before the step with the change it expects and one with the result. If it fails, or `quartermaster` is missing on the worker's host, it stops for you. Its `needs_me` question always carries its recommendation and a `CLASS: <n>` line, and starts `CRITICAL:` for class 8 or 9. The coordinator may answer a `needs_me` itself when its own read of the evidence gives an answer within the dial; it escalates questions of taste, ones involving other people, conflicting or missing evidence, and anything `CRITICAL:`.
+Before every step of class 3 or more, and every decision it would otherwise ask you, the worker runs `quartermaster autonomy check <bead> --class N` or `--action A [--target T]`. Standing schedules (`[schedules.<name>]`) may also grant narrow explicit `--action` exceptions via `allow_actions` in `config.toml` without raising the bead's standing level (see [docs/schedules.md](schedules.md)); `autonomy off`, circuit breakers, and `[autonomy.budget]` still apply. If it passes, the worker takes its own recommendation and leaves an `AUTO: [worker L<level> C<class>]` note; for class 6 and up, one before the step with the change it expects and one with the result. If it fails, or `quartermaster` is missing on the worker's host, it stops for you. Its `needs_me` question always carries its recommendation and a `CLASS: <n>` line, and starts `CRITICAL:` for class 8 or 9. The coordinator may answer a `needs_me` itself when its own read of the evidence gives an answer within the dial; it escalates questions of taste, ones involving other people, conflicting or missing evidence, and anything `CRITICAL:`.
 
 `AUTO:` notes reach you in the digest's changes and the report's "Done without you" section; every check, `AUTO:` step, prompt answer and level change also goes to `journal.jsonl`. A thread shows its level, `· L7` (`· L8 3h left` while a lease lifts it).
 
