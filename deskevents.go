@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -22,10 +24,11 @@ import (
 type DeskEventKind string
 
 const (
-	// DeskDecisionNeeded escalates a human-gated inbox item: an approval
+	// DeskDecisionNeeded escalates what waits on the operator: an approval
 	// prompt the background coordinator has not resolved, a needs_me
 	// question it may not answer (RUN:, CRITICAL:, above the dial, or
-	// missing evidence), or a safety alert.
+	// missing evidence) or has left unanswered past its deadline, or a
+	// safety alert.
 	DeskDecisionNeeded DeskEventKind = "decision_needed"
 	// DeskDelegationDone and DeskDelegationFailed report the terminal
 	// state of a delegation the desk session handed the background
@@ -34,25 +37,18 @@ const (
 	DeskDelegationFailed DeskEventKind = "delegation_failed"
 )
 
-// Why a decision_needed item is the operator's, not the background
-// coordinator's.
+// Why a decision_needed item reached the operator. A needs_me question the
+// background coordinator may not answer carries the shared gate's reason
+// (needsMeGate*: run_command, not_structured, critical, no_recommendation,
+// no_class, above_max_class, above_level); a safety alert its inbox kind.
 const (
 	deskReasonPrompt            = "approval_prompt"
 	deskReasonClassifierDenial  = "classifier_denial"
 	deskReasonAgentBlocked      = "agent_blocked"
-	deskReasonRunCommand        = "run_command"
-	deskReasonCritical          = "critical"
-	deskReasonUnstructured      = "unstructured"
-	deskReasonNoRecommendation  = "no_recommendation"
-	deskReasonNoClass           = "no_class"
-	deskReasonAboveStanding     = "above_standing"
-	deskReasonAboveDial         = "above_dial"
-	deskReasonBreakerTripped    = string(EventBreaker)
-	deskReasonLeaseExpired      = string(EventLeaseExpired)
-	deskReasonUnsafeAutoMerge   = string(EventUnsafeAutoMerge)
+	deskReasonDeadline          = "unanswered_deadline"
 	deskClassifierDenialClass   = 9
 	deskEventsDirName           = "events"
-	deskRoutedFile              = "routed.json"
+	deskEscalationsFile         = "escalations.json"
 	deskEventFileSuffix         = ".json"
 	deskEventSlugFallback       = "fleet"
 	deskEventMaxDelegationIDLen = 64
@@ -92,20 +88,24 @@ type DeskEvent struct {
 	// --question for a needs_me question).
 	ExpectHash string        `json:"expect_hash,omitempty"`
 	TapLinks   []DeskTapLink `json:"tap_links,omitempty"`
-	// Reason is why a decision is human-gated (deskReason*).
-	Reason       string   `json:"reason,omitempty"`
+	// Reason is why a decision reached the operator (deskReason*, or the
+	// needs_me gate's reason, or the alert's inbox kind).
+	Reason string `json:"reason,omitempty"`
+	// Key names the live decision a decision_needed escalates (kind, bead,
+	// and prompt hash or question fingerprint), so it escalates once.
+	Key          string   `json:"key,omitempty"`
 	DelegationID string   `json:"delegation_id,omitempty"`
 	Beads        []string `json:"beads,omitempty"`
 	Evidence     []string `json:"evidence,omitempty"`
 	Summary      string   `json:"summary,omitempty"`
-	// Source is the inbox item a decision_needed escalates; nil otherwise.
+	// Source is the inbox item an alert escalates; nil otherwise.
 	Source *DeskEventSource `json:"source,omitempty"`
 	// At is when the event reached the desk inbox: the desk session's
 	// wakeup watermark, so it is never the (older) time of its source.
 	At time.Time `json:"at"`
 	// Clears is the observation that keeps a decision_needed actionable,
-	// the same InboxCondition as its source inbox item; delegation results
-	// stay until acknowledged (manual).
+	// the InboxCondition the inbox uses for the same cause; delegation
+	// results stay until acknowledged (manual).
 	Clears *InboxCondition `json:"clears,omitempty"`
 }
 
@@ -120,7 +120,6 @@ func deskEventsDir() string { return filepath.Join(deskStateDir(), deskEventsDir
 func deskEventsDoneDir() string {
 	return filepath.Join(deskEventsDir(), "done")
 }
-func deskRoutedPath() string { return filepath.Join(deskStateDir(), deskRoutedFile) }
 
 func knownDeskEventKind(k DeskEventKind) bool {
 	switch k {
@@ -279,22 +278,45 @@ func deskEventExists(cursor string, at time.Time) bool {
 	return false
 }
 
-// deskRouted maps each inbox file already escalated to the desk event it
-// became, so an item is escalated once however long it stays in the inbox.
-// Entries leave once their inbox item does: an archived item never returns.
-type deskRouted struct {
-	Version int               `json:"version"`
-	Routed  map[string]string `json:"routed"`
+// The desk router. Decisions come from live state, not from the inbox: each
+// tick it lists what is waiting on the operator in this tick's threads — a
+// blocked worker's approval prompt (keyed by its hash), a blocked worker
+// whose prompt can't be read, a needs_me question (keyed by its
+// fingerprint) — and escalates each once its grace or deadline has passed.
+// The background coordinator archiving an inbox item early cannot lose one.
+// Only the one-shot safety alerts, which have no live state, come from the
+// inbox, including items archived in the last deskArchivedAlertWindow.
+
+// deskAlertKinds are the inbox kinds the desk takes as they are, at once.
+var deskAlertKinds = []EventKind{EventBreaker, EventLeaseExpired, EventUnsafeAutoMerge}
+
+// deskArchivedAlertWindow is how far back archived alerts are still
+// escalated: an alert archived before the router saw it is not lost.
+const deskArchivedAlertWindow = 24 * time.Hour
+
+// deskEscalations is the router's durable memory, keyed by decision key:
+// when each live decision was first seen (its grace and deadline clocks
+// survive a restart), and which desk event it became. A key leaves once its
+// decision is no longer live, so a later recurrence escalates afresh.
+type deskEscalations struct {
+	Version int                  `json:"version"`
+	Seen    map[string]time.Time `json:"seen"`
+	Routed  map[string]string    `json:"routed"`
 }
 
-func loadDeskRouted() (deskRouted, error) {
-	r := deskRouted{Version: 1, Routed: map[string]string{}}
-	err := rpcLoad(deskRoutedPath(), &r)
+func deskEscalationsPath() string { return filepath.Join(deskStateDir(), deskEscalationsFile) }
+
+func loadDeskEscalations() (deskEscalations, error) {
+	r := deskEscalations{Version: 2, Seen: map[string]time.Time{}, Routed: map[string]string{}}
+	err := rpcLoad(deskEscalationsPath(), &r)
 	if errors.Is(err, fs.ErrNotExist) {
-		return deskRouted{Version: 1, Routed: map[string]string{}}, nil
+		return deskEscalations{Version: 2, Seen: map[string]time.Time{}, Routed: map[string]string{}}, nil
 	}
 	if err != nil {
 		return r, err
+	}
+	if r.Seen == nil {
+		r.Seen = map[string]time.Time{}
 	}
 	if r.Routed == nil {
 		r.Routed = map[string]string{}
@@ -302,185 +324,240 @@ func loadDeskRouted() (deskRouted, error) {
 	return r, nil
 }
 
-// deskVerdict is what escalation decides for one inbox item this tick.
-type deskVerdict int
-
-const (
-	deskSkip  deskVerdict = iota // the background coordinator's, or not a decision
-	deskWait                     // human-gated once its grace ends
-	deskRoute                    // the operator's now
-)
-
-// deskDecisionFor decides whether an inbox item is a human-gated decision,
-// and if so builds its decision_needed event (without At). th is the item's
-// thread as observed this tick, nil when it has none.
-func deskDecisionFor(cfg Config, it InboxItem, th *Thread, now time.Time) (DeskEvent, deskVerdict) {
-	c := it.Clears
-	if c == nil {
-		c = defaultInboxCondition(it.Event)
+func (r deskEscalations) save() error {
+	if err := rpcPrivateDir(deskStateDir()); err != nil {
+		return err
 	}
-	clears := *c
-	e := DeskEvent{
-		Kind:    DeskDecisionNeeded,
-		Bead:    it.Bead,
-		Summary: it.Summary,
-		Source:  &DeskEventSource{File: it.File, Kind: it.Kind, At: it.At},
-		Clears:  &clears,
-	}
-	switch it.Kind {
-	case EventBreaker, EventLeaseExpired, EventUnsafeAutoMerge:
-		// Safety alerts are the operator's whatever the dial says.
-		e.Reason, e.Question = string(it.Kind), it.Summary
-		return e, deskRoute
-	case EventNeedsYou:
-	default:
-		return e, deskSkip
-	}
-	if th == nil || th.Bead.ID != it.Bead {
-		return e, deskSkip // not observed this tick: nothing to show
-	}
-	switch c.Kind {
-	case "prompt":
-		return deskPromptDecision(cfg, e, it, *th, now)
-	case "agent_blocked":
-		if th.Agent == nil || th.Agent.Status != "blocked" || th.AgentUnknown {
-			return e, deskSkip
-		}
-		if now.Sub(it.At) < cfg.escalatePromptAfter() {
-			return e, deskWait
-		}
-		e.Reason = deskReasonAgentBlocked
-		e.Question = "The worker is blocked at a prompt quartermaster cannot read; look at its pane."
-		return e, deskRoute
-	case "needs_me":
-		return deskNeedsMeDecision(cfg, e, *th)
-	}
-	return e, deskSkip // legacy needs_you items name no resource
+	return rpcSave(deskEscalationsPath(), r)
 }
 
-func deskPromptDecision(cfg Config, e DeskEvent, it InboxItem, th Thread, now time.Time) (DeskEvent, deskVerdict) {
-	p := th.Prompt
-	if p == nil || th.Agent == nil || th.Agent.Status != "blocked" || (e.Clears.Key != "" && p.Hash != e.Clears.Key) {
-		return e, deskSkip // resolved or replaced: reconciliation archives it
-	}
-	e.Question = promptQuestionText(*p)
-	e.Options = questionOptions(p.Options)
-	e.ExpectHash = p.Hash
-	if p.Countdown != "" {
-		// A classifier denial is class 9: only the operator answers it,
-		// and it denies itself when the countdown ends.
-		class := deskClassifierDenialClass
-		e.Class, e.Reason = &class, deskReasonClassifierDenial
-		return e, deskRoute
-	}
-	if now.Sub(it.At) < cfg.escalatePromptAfter() {
-		return e, deskWait // the background coordinator may answer it within the dial
-	}
-	e.Reason = deskReasonPrompt
-	return e, deskRoute
+// deskCandidate is one decision live this tick: the event it would become
+// (without At), the thread it is about (nil for an alert), and how long
+// after it was first seen it escalates.
+type deskCandidate struct {
+	event  DeskEvent
+	thread *Thread
+	after  time.Duration
 }
 
-func deskNeedsMeDecision(cfg Config, e DeskEvent, th Thread) (DeskEvent, deskVerdict) {
-	if th.Bead.Status != StatusNeedsMe || answered(th) {
-		return e, deskSkip
+// deskRouteInput is what one routing pass reads.
+type deskRouteInput struct {
+	threads []Thread
+	// alerts are the inbox's pending and recently archived alert items.
+	alerts  []InboxItem
+	snoozes SnoozeState
+	show    func(string) (Bead, error)
+	tap     func(Thread, DeskEvent) []DeskTapLink
+}
+
+func deskDecisionKey(kind, bead, key string) string { return kind + "|" + bead + "|" + key }
+
+// deskLiveDecisions lists th's decisions live now, and whether th could be
+// observed at all: a worker that partial discovery missed proves nothing.
+func deskLiveDecisions(cfg Config, th *Thread, snoozes SnoozeState, now time.Time) ([]deskCandidate, bool) {
+	if th.AgentUnknown {
+		return nil, false
 	}
-	if e.Clears.Key != "" && e.Clears.Key != asked(th.Bead) {
-		return e, deskSkip // a newer question has its own inbox item
+	id := th.Bead.ID
+	base := func(kind, key string, c InboxCondition) DeskEvent {
+		return DeskEvent{Kind: DeskDecisionNeeded, Bead: id, Key: deskDecisionKey(kind, id, key), Summary: th.Bead.Title, Clears: &c}
 	}
-	reason, gated := needsMeHumanGated(cfg, th.Bead)
-	if !gated {
-		return e, deskSkip
+	if th.Agent != nil && th.Agent.Status == "blocked" {
+		promptAfter := cfg.promptDebounce() + cfg.escalatePromptAfter()
+		p := th.Prompt
+		if p == nil {
+			e := base("agent_blocked", "", InboxCondition{Kind: "agent_blocked", Bead: id})
+			e.Reason = deskReasonAgentBlocked
+			e.Question = "The worker is blocked at a prompt quartermaster cannot read; look at its pane."
+			return []deskCandidate{{event: e, thread: th, after: promptAfter}}, true
+		}
+		e := base("prompt", p.Hash, InboxCondition{Kind: "prompt", Bead: id, Key: p.Hash})
+		e.Question = promptQuestionText(*p)
+		e.Options = questionOptions(p.Options)
+		e.ExpectHash = p.Hash
+		e.Reason = deskReasonPrompt
+		if p.Countdown != "" {
+			// A classifier denial is class 9: only the operator answers it,
+			// and it denies itself when the countdown ends.
+			class := deskClassifierDenialClass
+			e.Class, e.Reason = &class, deskReasonClassifierDenial
+			promptAfter = 0
+		}
+		return []deskCandidate{{event: e, thread: th, after: promptAfter}}, true
 	}
-	e.Reason = reason
+	if th.Bead.Status != StatusNeedsMe || answered(*th) {
+		return nil, true
+	}
+	if parked, _, _ := classifyNeedsYou(cfg, *th, snoozes, now); parked {
+		return nil, true // snoozed or dormant: the operator set it aside
+	}
+	fp := asked(th.Bead)
+	e := base("needs_me", fp, InboxCondition{Kind: "needs_me", Bead: id, Key: fp})
+	after := time.Duration(0)
+	if g, reason, _ := evaluateNeedsMeGate(cfg, th.Bead, maxStanding); g != nil {
+		// The background coordinator may answer it; past the deadline the
+		// operator hears anyway.
+		e.Reason, after = deskReasonDeadline, cfg.escalateNeedsMeAfter()
+	} else {
+		e.Reason = reason
+	}
+	fillDeskQuestion(&e, *th)
+	return []deskCandidate{{event: e, thread: th, after: after}}, true
+}
+
+// fillDeskQuestion copies a needs_me thread's question into e: its RUN:
+// command, or its question, options, recommendation, class and hash.
+func fillDeskQuestion(e *DeskEvent, th Thread) {
 	if cmd := runCommand(th); cmd != "" {
 		e.Question = "RUN: " + cmd
-		return e, deskRoute
+		return
 	}
-	if q, ok := liveTapQuestion(th); ok {
-		e.Question = strings.Join(q.Lines, "\n")
-		e.Options = questionOptions(q.Options)
-		e.Recommendation = q.recommendation()
-		e.ExpectHash = q.Hash
-		if q.ClassN >= 0 {
-			class := q.ClassN
-			e.Class = &class
+	q, ok := liveTapQuestion(th)
+	if !ok {
+		e.Question = activeQuestionText(th.Bead.Notes)
+		return
+	}
+	e.Question = strings.Join(q.Lines, "\n")
+	e.Options = questionOptions(q.Options)
+	e.Recommendation = q.recommendation()
+	e.ExpectHash = q.Hash
+	if q.ClassN >= 0 {
+		class := q.ClassN
+		e.Class = &class
+	}
+}
+
+// deskAlertDecisions turns alert inbox items whose cause still stands into
+// decisions due at once, keyed by their inbox file.
+func deskAlertDecisions(items []InboxItem, threads []Thread, show func(string) (Bead, error)) []deskCandidate {
+	gone := map[string]bool{}
+	for _, f := range obsoleteInboxFiles(items, threads, show) {
+		gone[f] = true
+	}
+	var out []deskCandidate
+	for _, it := range items {
+		if gone[it.File] || !slices.Contains(deskAlertKinds, it.Kind) {
+			continue
 		}
-		return e, deskRoute
+		c := it.Clears
+		if c == nil {
+			c = defaultInboxCondition(it.Event)
+		}
+		clears := *c
+		out = append(out, deskCandidate{event: DeskEvent{
+			Kind:     DeskDecisionNeeded,
+			Bead:     it.Bead,
+			Key:      deskDecisionKey("alert", it.Bead, it.File),
+			Reason:   string(it.Kind),
+			Question: it.Summary,
+			Summary:  it.Summary,
+			Source:   &DeskEventSource{File: it.File, Kind: it.Kind, At: it.At},
+			Clears:   &clears,
+		}})
 	}
-	e.Question = activeQuestionText(th.Bead.Notes)
-	return e, deskRoute
+	return out
 }
 
-// needsMeHumanGated reports whether a needs_me bead's question is the
-// operator's alone: what `quartermaster answer --by coordinator` refuses (a
-// RUN: command, no structured question, CRITICAL:, no CLASS, a class above
-// the standing maximum or the bead's level) and a question with no
-// recommendation, which is missing the evidence a coordinator would decide on.
-func needsMeHumanGated(cfg Config, b Bead) (string, bool) {
-	if hasPendingRun(b.Notes) {
-		return deskReasonRunCommand, true
+// deskAlertItems lists alert items still in the inbox plus those archived
+// within the window, read by file name first so a large archive costs a
+// directory listing, not a read per file.
+func deskAlertItems(pending []InboxItem, now time.Time) []InboxItem {
+	var out []InboxItem
+	seen := map[string]bool{}
+	for _, it := range pending {
+		if slices.Contains(deskAlertKinds, it.Kind) {
+			out = append(out, it)
+			seen[it.File] = true
+		}
 	}
-	q, ok := parseNeedsMeQuestion(b.Notes)
-	switch {
-	case !ok:
-		return deskReasonUnstructured, true
-	case q.isCritical():
-		return deskReasonCritical, true
-	case q.ClassN < 0:
-		return deskReasonNoClass, true
-	case q.recommendation() == nil:
-		return deskReasonNoRecommendation, true
-	case q.ClassN > maxStanding:
-		return deskReasonAboveStanding, true
+	done := filepath.Join(inboxDir(), "done")
+	entries, err := os.ReadDir(done)
+	if err != nil {
+		return out
 	}
-	if lvl, _ := cfg.beadLevel(b, autonomyStopped()); q.ClassN > lvl {
-		return deskReasonAboveDial, true
+	since := now.Add(-deskArchivedAlertWindow).UnixNano()
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || seen[name] || !deskAlertFileName(name, since) {
+			continue
+		}
+		var it InboxItem
+		if rpcLoad(filepath.Join(done, name), &it.Event) == nil && slices.Contains(deskAlertKinds, it.Kind) {
+			it.File = name
+			out = append(out, it)
+		}
 	}
-	return "", false
+	return out
 }
 
-// deskClearKey identifies the resource a decision is about, so two inbox
-// items for one question escalate once. Unkeyed conditions never match.
-func deskClearKey(c *InboxCondition) string {
-	if c == nil || c.Key == "" {
-		return ""
+// deskAlertFileName matches <unix-ns>-<agent>-<alert kind>.json written at
+// or after since.
+func deskAlertFileName(name string, since int64) bool {
+	stem, ok := strings.CutSuffix(name, ".json")
+	if !ok {
+		return false
 	}
-	return c.Kind + "\x00" + c.Bead + "\x00" + c.Key
+	ns, _, ok := strings.Cut(stem, "-")
+	if !ok {
+		return false
+	}
+	at, err := strconv.ParseInt(ns, 10, 64)
+	if err != nil || at < since {
+		return false
+	}
+	for _, k := range deskAlertKinds {
+		if strings.HasSuffix(stem, "-"+string(k)) {
+			return true
+		}
+	}
+	return false
 }
 
-// routeDeskEvents escalates each human-gated inbox item to the desk inbox
-// once, stamped now. tap mints answer links for a routed decision (nil:
-// none). It returns the files it wrote.
-func routeDeskEvents(cfg Config, threads []Thread, items []InboxItem, now time.Time, tap func(Thread, DeskEvent) []DeskTapLink) ([]string, error) {
-	routed, err := loadDeskRouted()
+// routeDeskEvents escalates each live decision to the desk inbox once its
+// grace or deadline has passed, stamped now, and returns the files written.
+// Decisions are deduplicated by key against the router's memory and the
+// pending desk events, so a lost save cannot escalate one twice.
+func routeDeskEvents(cfg Config, in deskRouteInput, now time.Time) ([]string, error) {
+	mem, err := loadDeskEscalations()
 	if err != nil {
 		return nil, err
 	}
-	changed := routed.prune(items)
+	var cands []deskCandidate
+	unobserved := map[string]bool{}
+	for i := range in.threads {
+		c, observed := deskLiveDecisions(cfg, &in.threads[i], in.snoozes, now)
+		if !observed {
+			unobserved[in.threads[i].Bead.ID] = true
+		}
+		cands = append(cands, c...)
+	}
+	cands = append(cands, deskAlertDecisions(in.alerts, in.threads, in.show)...)
+	changed := mem.forget(cands, unobserved)
 	open, err := openDeskDecisions()
 	if err != nil {
 		return nil, err
 	}
-	byID := make(map[string]*Thread, len(threads))
-	for i := range threads {
-		byID[threads[i].Bead.ID] = &threads[i]
-	}
 	var wrote []string
 	var errs []error
-	for _, it := range items {
-		if _, done := routed.Routed[it.File]; done {
+	for _, c := range cands {
+		key := c.event.Key
+		first, ok := mem.Seen[key]
+		if !ok {
+			first, mem.Seen[key], changed = now, now, true
+		}
+		if _, done := mem.Routed[key]; done {
 			continue
 		}
-		e, verdict := deskDecisionFor(cfg, it, byID[it.Bead], now)
-		if verdict != deskRoute {
+		if file, dup := open[key]; dup {
+			mem.Routed[key], changed = file, true
 			continue
 		}
-		if file, dup := open[deskClearKey(e.Clears)]; dup && file != "" {
-			routed.Routed[it.File], changed = file, true
+		if now.Sub(first) < c.after {
 			continue
 		}
-		if th := byID[it.Bead]; tap != nil && th != nil && e.ExpectHash != "" {
-			e.TapLinks = tap(*th, e)
+		e := c.event
+		if in.tap != nil && c.thread != nil && e.ExpectHash != "" {
+			e.TapLinks = in.tap(*c.thread, e)
 		}
 		e.At = now
 		file, err := writeDeskEvent(e)
@@ -489,41 +566,46 @@ func routeDeskEvents(cfg Config, threads []Thread, items []InboxItem, now time.T
 			continue
 		}
 		wrote = append(wrote, file)
-		routed.Routed[it.File], changed = file, true
-		if k := deskClearKey(e.Clears); k != "" {
-			open[k] = file
-		}
+		mem.Routed[key], open[key], changed = file, file, true
 	}
 	if changed {
-		errs = append(errs, routed.save())
+		errs = append(errs, mem.save())
 	}
 	return wrote, errors.Join(errs...)
 }
 
-// prune forgets inbox files no longer in the inbox, reporting a change.
-func (r *deskRouted) prune(items []InboxItem) bool {
-	present := make(map[string]bool, len(items))
-	for _, it := range items {
-		present[it.File] = true
+// forget drops keys no longer live, keeping those of threads this tick could
+// not observe, and reports a change.
+func (r *deskEscalations) forget(live []deskCandidate, unobserved map[string]bool) bool {
+	keep := map[string]bool{}
+	for _, c := range live {
+		keep[c.event.Key] = true
 	}
 	changed := false
-	for file := range r.Routed {
-		if !present[file] {
-			delete(r.Routed, file)
+	for key := range r.Seen {
+		if !keep[key] && !unobserved[deskKeyBead(key)] {
+			delete(r.Seen, key)
+			changed = true
+		}
+	}
+	for key := range r.Routed {
+		if !keep[key] && !unobserved[deskKeyBead(key)] {
+			delete(r.Routed, key)
 			changed = true
 		}
 	}
 	return changed
 }
 
-func (r deskRouted) save() error {
-	if err := rpcPrivateDir(deskStateDir()); err != nil {
-		return err
+func deskKeyBead(key string) string {
+	parts := strings.SplitN(key, "|", 3)
+	if len(parts) < 2 {
+		return ""
 	}
-	return rpcSave(deskRoutedPath(), r)
+	return parts[1]
 }
 
-// openDeskDecisions maps each pending keyed decision to its file.
+// openDeskDecisions maps each pending decision's key to its file.
 func openDeskDecisions() (map[string]string, error) {
 	pending, err := readDeskEvents()
 	if err != nil {
@@ -531,8 +613,8 @@ func openDeskDecisions() (map[string]string, error) {
 	}
 	open := map[string]string{}
 	for _, p := range pending {
-		if k := deskClearKey(p.Clears); p.Kind == DeskDecisionNeeded && k != "" {
-			open[k] = p.File
+		if p.Kind == DeskDecisionNeeded && p.Key != "" {
+			open[p.Key] = p.File
 		}
 	}
 	return open, nil

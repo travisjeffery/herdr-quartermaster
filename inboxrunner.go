@@ -941,36 +941,20 @@ func evaluateNeedsMeEligibility(cfg Config, env inboxRunnerEnv, it InboxItem) (*
 	if b.Status != StatusNeedsMe {
 		return nil, "needs_me_not_active"
 	}
-	if hasPendingRun(b.Notes) {
-		return nil, "needs_me_run_command"
-	}
-	q, ok := parseNeedsMeQuestion(b.Notes)
-	if !ok {
-		return nil, "needs_me_not_structured"
-	}
-	if q.isCritical() {
-		return nil, "needs_me_critical"
-	}
-	rec := q.recommendation()
-	if rec == nil {
-		return nil, "needs_me_no_recommendation"
-	}
-	if q.ClassN < 0 {
-		return nil, "needs_me_no_class"
-	}
-	maxClass := cfg.InboxRunner.effectiveAutoAnswerMaxClass()
-	if q.ClassN > maxClass {
-		return nil, fmt.Sprintf("needs_me_above_max_class (C%d > max %d)", q.ClassN, maxClass)
-	}
-	lvl, _ := cfg.beadLevel(b, autonomyStopped())
-	if q.ClassN > lvl {
-		return nil, fmt.Sprintf("needs_me_above_level (C%d > L%d)", q.ClassN, lvl)
+	// The same predicate decides which questions the delegated desk keeps
+	// for the operator (deskevents.go).
+	g, reason, detail := evaluateNeedsMeGate(cfg, b, cfg.InboxRunner.effectiveAutoAnswerMaxClass())
+	if g == nil {
+		if detail != "" {
+			return nil, fmt.Sprintf("needs_me_%s (%s)", reason, detail)
+		}
+		return nil, "needs_me_" + reason
 	}
 	return &eligibleNeedsMe{
-		Question: q,
-		Rec:      *rec,
-		Level:    lvl,
-		MaxClass: maxClass,
+		Question: g.Question,
+		Rec:      g.Rec,
+		Level:    g.Level,
+		MaxClass: g.MaxClass,
 	}, ""
 }
 
