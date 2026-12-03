@@ -779,6 +779,16 @@ func TestCoordinatorExecRecycledPIDDoesNotBlockStart(t *testing.T) {
 	if !sameProcess(os.Getpid(), start) || sameProcess(os.Getpid(), start+"0") || !sameProcess(os.Getpid(), "") || sameProcess(deadPID(t), "") {
 		t.Fatal("sameProcess misjudges a process")
 	}
+	// Where /proc is missing (macOS), ps supplies the start time.
+	if ps := psStartTime(os.Getpid()); ps != "" {
+		if !sameProcess(os.Getpid(), "ps:"+ps) || sameProcess(os.Getpid(), "ps:Thu Jan  1 00:00:00 1970") {
+			t.Fatal("sameProcess misjudges a ps start time")
+		}
+	}
+	// A start time read one way is never compared with one read the other.
+	if got := processStartTimeLike(os.Getpid(), "unknown:1"); got != "" {
+		t.Fatalf("processStartTimeLike with an unknown source = %q", got)
+	}
 }
 
 func TestCoordinatorExecReplyRunsTerminalCallback(t *testing.T) {

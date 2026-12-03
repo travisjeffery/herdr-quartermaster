@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1432,9 +1433,36 @@ func (s *coordinatorExec) rotateTranscriptLocked() {
 	s.transcript = f
 }
 
-// processStartTime identifies one incarnation of pid where the OS shows it
-// (Linux: /proc/<pid>/stat's start time), and is "" elsewhere.
+// processStartTime identifies one incarnation of pid: Linux's
+// /proc/<pid>/stat start time ("proc:<ticks>"), else ps's start time
+// ("ps:<lstart>", as on macOS), else "" when neither can be read.
 func processStartTime(pid int) string {
+	if t := procStartTime(pid); t != "" {
+		return "proc:" + t
+	}
+	if t := psStartTime(pid); t != "" {
+		return "ps:" + t
+	}
+	return ""
+}
+
+// processStartTimeLike reads pid's start time the way recorded was read, so
+// a passing failure of one source never compares it with the other's.
+func processStartTimeLike(pid int, recorded string) string {
+	switch {
+	case strings.HasPrefix(recorded, "proc:"):
+		if t := procStartTime(pid); t != "" {
+			return "proc:" + t
+		}
+	case strings.HasPrefix(recorded, "ps:"):
+		if t := psStartTime(pid); t != "" {
+			return "ps:" + t
+		}
+	}
+	return ""
+}
+
+func procStartTime(pid int) string {
 	if pid <= 0 {
 		return ""
 	}
@@ -1454,9 +1482,23 @@ func processStartTime(pid int) string {
 	return fields[19]
 }
 
+func psStartTime(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	cmd := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.Join(strings.Fields(string(out)), " ")
+}
+
 // sameProcess reports whether pid is alive and, where a start time was
-// recorded and can be read, still the process it was: a PID recycled after
-// a reboot or crash doesn't count.
+// recorded and can be read again, still the process it was: a PID recycled
+// after a reboot or crash doesn't count. Unreadable start times count as the
+// same process, the safe side for a guard against a second pi.
 func sameProcess(pid int, start string) bool {
 	if pid <= 0 || !processAlive(pid) {
 		return false
@@ -1464,7 +1506,7 @@ func sameProcess(pid int, start string) bool {
 	if start == "" {
 		return true
 	}
-	now := processStartTime(pid)
+	now := processStartTimeLike(pid, start)
 	return now == "" || now == start
 }
 

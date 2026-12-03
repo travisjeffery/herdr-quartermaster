@@ -125,7 +125,9 @@ type DelegationRequest struct {
 	CreatedBy string
 }
 
-// DelegationReply is the terminal report ReplyDelegation records.
+// DelegationReply is the terminal report ReplyDelegation records. Its states
+// are the job store's final ones, not the front events' delegation_done and
+// delegation_failed; ReplyDelegation's doc gives the mapping.
 type DelegationReply struct {
 	State   string // DelegationDone, DelegationBlocked or DelegationNeedsTJ
 	Summary string
@@ -745,18 +747,22 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 }
 
 // ReplyDelegation finishes a delegation as done, blocked or needs_tj, then
-// runs
-// onTerminal (when non-nil) with the finished delegation and records that it
-// ran. The terminal state is durable before the hook runs; if the hook fails
-// the error is returned with the finished delegation, and repeating the same
-// reply runs the hook again until it succeeds. Delivery is at least once:
-// should recording the notified marker fail after the hook succeeded, a
-// retried reply runs it again, so the hook must be idempotent. A repeated
-// reply never
-// changes a recorded outcome and reports Deduped; a reply naming a different
-// outcome than the recorded one fails with errDelegationTerminal. onTerminal
-// runs under the delegation's lock, so it must be quick and must not
-// transition or reply to the same delegation.
+// runs onTerminal (when non-nil) with the finished delegation and records
+// that it ran. The terminal state is durable before the hook runs; if the
+// hook fails the error is returned with the finished delegation, and
+// repeating the same reply runs the hook again until it succeeds. Delivery
+// is at least once: should recording the notified marker fail after the hook
+// succeeded, a retried reply runs it again, so the hook must be idempotent.
+// A repeated reply never changes a recorded outcome and reports Deduped; a
+// reply naming a different outcome than the recorded one fails with
+// errDelegationTerminal. onTerminal runs under the delegation's lock, so it
+// must be quick and must not transition or reply to the same delegation.
+//
+// The hook is where the Front Session hears the outcome. Its front events
+// (frontevents.go) keep their own two delegation kinds, delegation_done and
+// delegation_failed, so the hook maps done to delegation_done and both other
+// endings, blocked and needs_tj (whose summary carries the question), to
+// delegation_failed; the event's summary and error say which.
 func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal func(Delegation) error) (Delegation, error) {
 	if !delegationTerminal(r.State) {
 		return Delegation{}, fmt.Errorf("%w: reply status must be done, blocked or needs_tj, not %q", errDelegation, r.State)
