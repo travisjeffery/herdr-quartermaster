@@ -759,10 +759,10 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 // must be quick and must not transition or reply to the same delegation.
 //
 // The hook is where the Desk Session hears the outcome. Its desk events
-// (deskevents.go) keep their own two delegation kinds, delegation_done and
-// delegation_failed, so the hook maps done to delegation_done and both other
-// endings, blocked and needs_tj (whose summary carries the question), to
-// delegation_failed; the event's summary and error say which.
+// (deskevents.go) keep their own two delegation kinds, so the hook maps done
+// to DeskDelegationDone ("delegation_done") and both other endings, blocked
+// and needs_tj (whose summary carries the question), to DeskDelegationFailed
+// ("delegation_failed"); the event's summary and error say which.
 func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal func(Delegation) error) (Delegation, error) {
 	if !delegationTerminal(r.State) {
 		return Delegation{}, fmt.Errorf("%w: reply status must be done, blocked or needs_tj, not %q", errDelegation, r.State)

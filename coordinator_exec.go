@@ -409,10 +409,12 @@ type coordinatorExec struct {
 	settledAtSend int64
 	finalized     []string // answered receipts awaiting apply
 	inboxPending  string   // newest inbox cursor not yet delivered
+	recovery      string   // the recovery notice, until pi accepts it
+	recoverySends int
 	// Pauses after pi refuses a prompt, per kind, with refusals in a row.
-	queueHold, inboxHold         time.Time
-	queueRefusals, inboxRefusals int
-	timer                        *time.Timer
+	queueHold, inboxHold, recoveryHold            time.Time
+	queueRefusals, inboxRefusals, recoveryRefusal int
+	timer                                         *time.Timer
 }
 
 func (s *coordinatorExec) saveLocked() error { return saveCoordinatorExecMeta(s.meta) }
@@ -1052,6 +1054,9 @@ func (s *coordinatorExec) responseLocked(rec rpcRecord, now time.Time) error {
 	if through, ok := strings.CutPrefix(rec.ID, "inbox-"); ok {
 		s.inboxAnswerLocked(through, rec.Success, now)
 	}
+	if strings.HasPrefix(rec.ID, "recovery-") {
+		s.recoveryAnswerLocked(rec.Success, now)
+	}
 	switch {
 	case !rec.Success:
 		s.meta.Error = "pi refused " + rec.ID + ": " + rec.Error
@@ -1115,21 +1120,26 @@ func (s *coordinatorExec) inboxAnswerLocked(through string, ok bool, now time.Ti
 	s.inboxHold = now.Add(coordinatorExecBackoff(s.inboxRefusals))
 }
 
-// deliverer sends the recovery notice, if any, then delivers queued work
-// whenever pi is idle, until the supervisor stops or pi exits.
+// recoveryAnswerLocked records pi's answer on the recovery notice: once
+// accepted it is done; refused, it waits out a pause and goes again, as an
+// inbox notice does, so open delegations are always re-announced.
+func (s *coordinatorExec) recoveryAnswerLocked(ok bool, now time.Time) {
+	if ok {
+		s.recovery, s.recoveryRefusal = "", 0
+		return
+	}
+	s.recoveryRefusal++
+	s.recoveryHold = now.Add(coordinatorExecBackoff(s.recoveryRefusal))
+}
+
+// deliverer sends the recovery notice, if any, first, then delivers queued
+// work whenever pi is idle, until the supervisor stops or pi exits.
 func (s *coordinatorExec) deliverer(recover []Delegation) {
 	s.applyFinalized()
 	if len(recover) > 0 {
 		s.mu.Lock()
-		stopping := s.stopping
-		reqID := "recovery-" + s.meta.Generation
-		if !stopping {
-			s.inflight, s.settledAtSend = reqID, s.settled
-		}
+		s.recovery = coordinatorExecRecoveryPrompt(recover)
 		s.mu.Unlock()
-		if !stopping {
-			s.send(reqID, coordinatorExecRecoveryPrompt(recover))
-		}
 	}
 	for {
 		s.pump()
@@ -1152,6 +1162,11 @@ func (s *coordinatorExec) pump() {
 			return
 		}
 		now := time.Now()
+		if reqID, text := s.takeRecoveryLocked(now); reqID != "" {
+			s.mu.Unlock()
+			s.send(reqID, text)
+			continue
+		}
 		if len(s.queue) > 0 && !now.Before(s.queueHold) {
 			id := s.queue[0]
 			s.queue = s.queue[1:]
@@ -1183,18 +1198,33 @@ func (s *coordinatorExec) pump() {
 	}
 }
 
+// takeRecoveryLocked puts the recovery notice in flight when one is waiting
+// and not paused, returning its request id and text; "" otherwise.
+func (s *coordinatorExec) takeRecoveryLocked(now time.Time) (string, string) {
+	if s.recovery == "" || now.Before(s.recoveryHold) {
+		return "", ""
+	}
+	s.recoverySends++
+	reqID := fmt.Sprintf("recovery-%s-%d", s.meta.Generation, s.recoverySends)
+	s.inflight, s.settledAtSend = reqID, s.settled
+	return reqID, s.recovery
+}
+
 // armHoldLocked wakes the deliverer when the first pause holding back
 // pending work ends.
 func (s *coordinatorExec) armHoldLocked(inbox bool) {
-	var at time.Time
+	var holds []time.Time
 	if len(s.queue) > 0 {
-		at = s.queueHold
+		holds = append(holds, s.queueHold)
 	}
-	if inbox && (at.IsZero() || s.inboxHold.Before(at)) {
-		at = s.inboxHold
+	if inbox {
+		holds = append(holds, s.inboxHold)
 	}
-	if !at.IsZero() {
-		s.wakeAtLocked(at)
+	if s.recovery != "" {
+		holds = append(holds, s.recoveryHold)
+	}
+	if len(holds) > 0 {
+		s.wakeAtLocked(slices.MinFunc(holds, func(a, b time.Time) int { return a.Compare(b) }))
 	}
 }
 
