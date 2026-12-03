@@ -364,6 +364,14 @@ func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 			return dispatch(cfg, hh, id, DispatchOpts{Kind: agent, Role: role, By: by})
 		},
 		enforce: func(b Bead, action, by string) (string, error) {
+			if action == "dispatch" {
+				// Spawning or dispatching a reviewer helper for an active
+				// review:required bead is Class 3 housekeeping (still subject
+				// to the rolling-hour dispatch budget), not selecting a new
+				// backlog bead.
+				prefix, _, err := cfg.enforceAtClass(b, action, "review dispatch", classHousekeeping, by)
+				return prefix, err
+			}
 			return cfg.enforce(b, action, by)
 		},
 		event:   writeEvent,

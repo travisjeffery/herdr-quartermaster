@@ -222,7 +222,7 @@ func TestEnforceDispatchBudget(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
 	cfg.Autonomy.Budget = BudgetConfig{Dispatches: 1}
-	b := Bead{ID: "b-1", Status: StatusOpen}
+	b := Bead{ID: "b-1", Status: StatusOpen, Labels: []string{LabelNext}}
 	if _, err := cfg.enforce(b, "dispatch", "coordinator"); err != nil {
 		t.Fatalf("first dispatch: %v", err)
 	}

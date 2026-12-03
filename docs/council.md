@@ -99,7 +99,7 @@ quartermaster council start task-42 \
 
 Guarantees:
 
-- **Class 3 autonomy gated** (or `--by TJ`), matching `dispatch`.
+- **Autonomy gated matching `dispatch`** (Class 3 for `next` or `schedule:*` beads, Class 5 for unselected beads, or `--by TJ`).
 - **No duplicate active councils**: refuses starting a second council on a bead
   whose existing council is in `fanout` or `synthesizing` phase. Once a council
   reaches a terminal phase (`done`, `failed`, `canceled`), a new council can be

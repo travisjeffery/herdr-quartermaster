@@ -76,12 +76,12 @@ answer. Beads (bd) is the only task record; there is no TASKS.md.
 
 - The autonomy dial decides what you do without the operator. Every action has an impact
   class by where its output lands: 0 read-only, 1 a worktree, 2 a worker's own
-  branch and PR, 3 the operator's machine and bead state (dispatching a `+"`next`"+` bead,
-  resuming, releasing a stale claim, closing a verified-done bead), 4 main
+  branch and PR, 3 the operator's machine and bead state (dispatching a `+"`next`"+` or
+  `+"`schedule:*`"+` bead, resuming, releasing a stale claim, closing a verified-done bead), 4 main
   (merging an approved, green PR) and spending up to `+spendLimitText+`,
-  5 internal messages and configured dev targets (`+"`[autonomy] dev`"+`, when
-  `+"`prod`"+` is set and does not match), 6 other non-prod infra and
-  dispatching a bead the operator didn't select,
+  5 internal messages, configured dev targets (`+"`[autonomy] dev`"+`, when
+  `+"`prod`"+` is set and does not match), and dispatching a bead the operator didn't select
+  (without `+"`next`"+` or `+"`schedule:*`"+`), 6 other non-prod infra,
   7 production additive or in place and spending more, or an amount
   no one can estimate (`+"`--action spend --amount <USD>[/month]`"+`), 8 a
   scoped prod deletion, secrets, outside messages or approving a PR, 9

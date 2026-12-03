@@ -305,7 +305,7 @@ exec git worktree "$@"
 		Include:   map[string][]string{"my-app": {".env"}},
 	}
 
-	t.Setenv("FAKE_BEAD", `[{"id":"task-1","title":"Add CoW worktrees","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"task-1","title":"Add CoW worktrees","status":"open","labels":["next"]}]`)
 	msg, err := dispatch(cfg, newHerdr(), "task-1", DispatchOpts{})
 	if err != nil {
 		t.Fatalf("dispatch: %v (warnings: %s)", err, warns.String())
@@ -369,7 +369,7 @@ func TestDispatchCowAutoMissingFallsBackToHerdrCreateAndAppliesIncludes(t *testi
 		Include:   map[string][]string{"*": {".env"}},
 	}
 
-	t.Setenv("FAKE_BEAD", `[{"id":"task-2","title":"Fallback test","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"task-2","title":"Fallback test","status":"open","labels":["next"]}]`)
 	msg, err := dispatch(cfg, newHerdr(), "task-2", DispatchOpts{})
 	if err != nil {
 		t.Fatalf("dispatch fallback failed: %v", err)
@@ -408,7 +408,7 @@ exit 1
 		Directory: wtRoot,
 	}
 
-	t.Setenv("FAKE_BEAD", `[{"id":"task-3","title":"Cow failure fallback","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"task-3","title":"Cow failure fallback","status":"open","labels":["next"]}]`)
 	msg, err := dispatch(cfg, newHerdr(), "task-3", DispatchOpts{})
 	if err != nil {
 		t.Fatalf("expected auto mode fallback to succeed, got %v", err)
@@ -437,7 +437,7 @@ func TestDispatchCowAlwaysFailsClosedWhenMissingOrFailing(t *testing.T) {
 		cfg.Repo = repo
 		cfg.Worktrees = WorktreesConfig{Cow: worktreeCowAlways, Directory: wtRoot}
 
-		t.Setenv("FAKE_BEAD", `[{"id":"task-4","title":"Must fail","status":"open"}]`)
+		t.Setenv("FAKE_BEAD", `[{"id":"task-4","title":"Must fail","status":"open","labels":["next"]}]`)
 		_, err := dispatch(cfg, newHerdr(), "task-4", DispatchOpts{})
 		if err == nil || !strings.Contains(err.Error(), "git-coworktree not found on PATH") {
 			t.Fatalf("expected fail-closed error, got %v", err)
@@ -462,7 +462,7 @@ exit 1
 		cfg.Repo = repo
 		cfg.Worktrees = WorktreesConfig{Cow: worktreeCowAlways, Directory: wtRoot}
 
-		t.Setenv("FAKE_BEAD", `[{"id":"task-5","title":"Must fail on err","status":"open"}]`)
+		t.Setenv("FAKE_BEAD", `[{"id":"task-5","title":"Must fail on err","status":"open","labels":["next"]}]`)
 		_, err := dispatch(cfg, newHerdr(), "task-5", DispatchOpts{})
 		if err == nil || !strings.Contains(err.Error(), "coworktree boom") {
 			t.Fatalf("expected stderr in fail-closed error, got %v", err)
@@ -502,7 +502,7 @@ exit 99
 		Include:   map[string][]string{"my-app": {".env"}},
 	}
 
-	t.Setenv("FAKE_BEAD", `[{"id":"task-6","title":"Off mode","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"task-6","title":"Off mode","status":"open","labels":["next"]}]`)
 	msg, err := dispatch(cfg, newHerdr(), "task-6", DispatchOpts{})
 	if err != nil {
 		t.Fatalf("dispatch cow=off: %v", err)
@@ -544,7 +544,7 @@ exit 99
 		cfg.Repo = repo
 		cfg.Worktrees = WorktreesConfig{Cow: worktreeCowAlways, Directory: wtRoot}
 
-		t.Setenv("FAKE_BEAD", `[{"id":"task-7","title":"Resume worktree","status":"open"}]`)
+		t.Setenv("FAKE_BEAD", `[{"id":"task-7","title":"Resume worktree","status":"open","labels":["next"]}]`)
 		msg, err := dispatch(cfg, newHerdr(), "task-7", DispatchOpts{})
 		if err != nil {
 			t.Fatalf("dispatch existing worktree: %v", err)
@@ -580,7 +580,7 @@ exec git worktree "$@"
 		cfg.Repo = repo
 		cfg.Worktrees = WorktreesConfig{Cow: worktreeCowAlways, Directory: wtRoot}
 
-		t.Setenv("FAKE_BEAD", `[{"id":"task-8","title":"Existing branch","status":"open"}]`)
+		t.Setenv("FAKE_BEAD", `[{"id":"task-8","title":"Existing branch","status":"open","labels":["next"]}]`)
 		if _, err := dispatch(cfg, newHerdr(), "task-8", DispatchOpts{}); err != nil {
 			t.Fatalf("dispatch existing branch: %v", err)
 		}
@@ -613,7 +613,7 @@ func TestDispatchRemoteHostBypassesCowAndIncludes(t *testing.T) {
 		Include:   map[string][]string{"*": {".env"}},
 	}
 
-	t.Setenv("FAKE_BEAD", `[{"id":"task-9","title":"Remote build","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"task-9","title":"Remote build","status":"open","labels":["next"]}]`)
 	msg, err := dispatch(cfg, newHerdr(), "task-9", DispatchOpts{Host: "server"})
 	if err != nil {
 		t.Fatalf("remote dispatch should bypass local CoW settings: %v", err)
@@ -1065,7 +1065,7 @@ func TestDispatchCowAutoTimeoutCleansUpAndFallsBack(t *testing.T) {
 	cfg.Repo = repo
 	cfg.Worktrees = WorktreesConfig{Cow: worktreeCowAuto, Directory: wtRoot}
 
-	t.Setenv("FAKE_BEAD", `[{"id":"task-10","title":"Hung add","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"task-10","title":"Hung add","status":"open","labels":["next"]}]`)
 	start := time.Now()
 	msg, err := dispatch(cfg, newHerdr(), "task-10", DispatchOpts{})
 	if elapsed := time.Since(start); elapsed > 15*time.Second {
@@ -1142,7 +1142,7 @@ func TestDispatchCowFailedAddCleanup(t *testing.T) {
 			cfg.Worktrees = WorktreesConfig{Cow: tc.mode, Directory: wtRoot}
 
 			const branch = "alice/task-11-failed-add"
-			t.Setenv("FAKE_BEAD", `[{"id":"task-11","title":"Failed add","status":"open"}]`)
+			t.Setenv("FAKE_BEAD", `[{"id":"task-11","title":"Failed add","status":"open","labels":["next"]}]`)
 			msg, err := dispatch(cfg, newHerdr(), "task-11", DispatchOpts{})
 			cowLines := logLines(t, binDir, "coworktree")
 			if len(cowLines) != 1 || !strings.HasPrefix(cowLines[0], "add -b "+branch+" ") {
@@ -1199,7 +1199,7 @@ func TestDispatchCowFailedAddKeepsMovedBranch(t *testing.T) {
 	cfg.Worktrees = WorktreesConfig{Cow: worktreeCowAuto, Directory: wtRoot}
 
 	const branch = "alice/task-12-moved-branch"
-	t.Setenv("FAKE_BEAD", `[{"id":"task-12","title":"Moved branch","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"task-12","title":"Moved branch","status":"open","labels":["next"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "task-12", DispatchOpts{}); err != nil {
 		t.Fatalf("dispatch: %v (warnings: %s)", err, warns.String())
 	}

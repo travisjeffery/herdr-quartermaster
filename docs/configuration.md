@@ -299,9 +299,9 @@ Every bead has a level from 0 to 9: its `autonomy:N` label, or the global `[auto
 | 0 | Nowhere: read-only |
 | 1 | The agent's own worktree and scratch |
 | 2 | Its own branch and PR: pushing, replies, a choice that only shapes its PR |
-| 3 | Your machine and bead state: dispatching a `next` bead, resuming, closing on strong evidence, creating beads, installing a merged herdr-quartermaster PR |
+| 3 | Your machine and bead state: dispatching a `next` or `schedule:*` bead, resuming, closing on strong evidence, creating beads, installing a merged herdr-quartermaster PR |
 | 4 | Main: merging its own PR with the required review and checks green. Spending up to $500, as one charge or per month for a recurring cost |
-| 5 | Internal messages (team channels, others' PRs and issues), and configured `[autonomy] dev` targets (when `prod` is set and does not match) that pass `gate plan` |
+| 5 | Internal messages (team channels, others' PRs and issues), configured `[autonomy] dev` targets (when `prod` is set and does not match) that pass `gate plan`, and dispatching a bead the operator didn't select (without `next` or `schedule:*`) |
 | 6 | Other non-production infrastructure: an apply or deploy that passes `gate plan` |
 | 7 | Production, additive or in place: passes `gate plan`, change noted beforehand, rollback named. Spending more than $500, as one charge or per month, or an amount that can't be estimated |
 | 8 | One prod delete or replace, a stateful replace, force-pushing a shared branch, merging without the required review, a secret, a message outside the team, approving a PR |

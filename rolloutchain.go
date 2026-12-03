@@ -26,7 +26,7 @@ import (
 //
 // Dispatching a targeted role:rollout bead (manually, via ticker auto-dispatch
 // on unblock, or via inbox-runner) enforces:
-//   max(actionClasses["dispatch"], cfg.Autonomy.targetClass(target))
+//   max(dispatchClass(b), cfg.Autonomy.targetClass(target))
 // so a configured [autonomy] dev target is Class 5 (auto-dispatches at L5+),
 // other non-prod targets are Class 6 (L6+), and production or unmatched
 // targets fail closed at Class 7 (L7+).
@@ -34,19 +34,21 @@ import (
 var errRolloutChain = errors.New("rollout chain")
 
 // dispatchAutonomyClass computes the impact class for dispatching bead b with
-// role. A role:rollout bead carrying rollout-target:<target> takes at least
-// the target's rollout class (5 for configured [autonomy] dev, 6 for other
-// non-prod, 7 for prod or when prod patterns are unset). All other dispatches
-// keep class 3 (actionClasses["dispatch"]).
+// role. The base dispatch class is 3 (classHousekeeping) when b carries next or
+// a schedule:<name> label, and 5 (classUnselectedDispatch) otherwise. A
+// role:rollout bead carrying rollout-target:<target> takes at least the
+// target's rollout class (5 for configured [autonomy] dev, 6 for other
+// non-prod, 7 for prod or when prod patterns are unset).
 func (c Config) dispatchAutonomyClass(b Bead, role EffectiveRole) (int, string, error) {
+	base := dispatchClass(b)
 	target, err := rolloutTarget(b)
 	if err != nil {
 		return 0, "", err
 	}
 	if role.Name == roleRollout && target != "" {
-		return max(actionClasses["dispatch"], c.Autonomy.targetClass(target)), target, nil
+		return max(base, c.Autonomy.targetClass(target)), target, nil
 	}
-	return actionClasses["dispatch"], target, nil
+	return base, target, nil
 }
 
 // enforceDispatch enforces the autonomy dial and hourly budget for dispatching
@@ -73,7 +75,7 @@ func (c Config) enforceRolloutDispatch(b Bead, target, by string) (string, int, 
 	if err := validateRolloutTarget(target); err != nil {
 		return "", 0, err
 	}
-	cls := max(actionClasses["dispatch"], c.Autonomy.targetClass(target))
+	cls := max(dispatchClass(b), c.Autonomy.targetClass(target))
 	if c.isOperator(by) {
 		return "", cls, nil
 	}
@@ -185,7 +187,11 @@ func liveRolloutChainEnv(cfg Config) rolloutChainEnv {
 		createBead: bd.Create,
 		note:       bd.Note,
 		enforce: func(b Bead, action, by string) (string, error) {
-			return cfg.enforce(b, action, by)
+			// Creating a chained rollout bead is Class 3 bead-state housekeeping
+			// on the implementer bead; the rollout bead itself is gated at its
+			// target's class when dispatched.
+			prefix, _, err := cfg.enforceAtClass(b, action, "rollout chain", classHousekeeping, by)
+			return prefix, err
 		},
 	}
 }
@@ -240,7 +246,7 @@ func chainRolloutBead(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 		return RolloutChainResult{}, fmt.Errorf("%w: %s has role %q; rollout chaining attaches to an implementer bead", errRolloutChain, implID, role.Name)
 	}
 
-	targetCls := max(actionClasses["dispatch"], cfg.Autonomy.targetClass(target))
+	targetCls := max(classUnselectedDispatch, cfg.Autonomy.targetClass(target))
 	if env.nonClosed != nil {
 		if all, err := env.nonClosed(); err == nil {
 			if existing, ok := findChainedRollout(cfg, all, implID, target); ok {
@@ -368,7 +374,7 @@ func buildRolloutStatus(cfg Config, all []Bead, filterID string) []rolloutChainS
 		if filterID != "" && b.ID != filterID && !beadBlockedBy(b, filterID) {
 			continue
 		}
-		cls := max(actionClasses["dispatch"], cfg.Autonomy.targetClass(target))
+		cls := max(dispatchClass(b), cfg.Autonomy.targetClass(target))
 		lvl, _ := cfg.beadLevel(b, stopped)
 		rows = append(rows, rolloutChainStatusRow{
 			Bead:        b.ID,

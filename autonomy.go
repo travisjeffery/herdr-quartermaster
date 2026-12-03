@@ -36,9 +36,13 @@ const (
 	stopCap = 2
 	// leaseDefault is how long an 8 lasts without --for.
 	leaseDefault = 4 * time.Hour
-	// classHousekeeping is dispatch, resume, close and resolve: the ticker
-	// auto-closes and auto-resolves a bead at this level or above.
+	// classHousekeeping is dispatch of an operator-selected bead (next or
+	// schedule:*), resume, close and resolve: the ticker auto-closes and
+	// auto-resolves a bead at this level or above.
 	classHousekeeping = 3
+	// classUnselectedDispatch is dispatching a bead the operator did not select
+	// (neither labelled next nor carrying a schedule:<name> label).
+	classUnselectedDispatch = 5
 )
 
 // AutonomyConfig is the [autonomy] table.
@@ -320,9 +324,9 @@ func (snap autonomySnapshot) beadMark(c Config, b Bead) string {
 	return c.Autonomy.levelMark(snap.state, b, snap.stopped, snap.now)
 }
 
-// actionClasses are the classes `autonomy check --action` looks up. Apply,
-// deploy, rollout, install and merge also depend on the target or the repo;
-// see actionClass.
+// actionClasses are the classes `autonomy check --action` looks up. Dispatch,
+// apply, deploy, rollout, install, spend and merge also depend on the bead,
+// target, amount or repo; see actionClass.
 var actionClasses = map[string]int{
 	"push":     2,
 	"dispatch": 3, "resume": 3, "close": 3, "resolve": 3, "install": 3, "release": 3,
@@ -477,10 +481,42 @@ const (
 	classSpendUnknown = 7
 )
 
+// hasScheduleLabel reports whether b carries a non-empty schedule:<name> label
+// from an operator-configured standing schedule.
+func hasScheduleLabel(b Bead) bool {
+	for _, l := range b.Labels {
+		if name, ok := strings.CutPrefix(l, scheduleLabel); ok && strings.TrimSpace(name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// dispatchClass is the base impact class of dispatching b: classHousekeeping (3)
+// when the operator selected b via next or a schedule:<name> label, and
+// classUnselectedDispatch (5) otherwise.
+func dispatchClass(b Bead) int {
+	if b.HasLabel(LabelNext) || hasScheduleLabel(b) {
+		return classHousekeeping
+	}
+	return classUnselectedDispatch
+}
+
 // actionClass is the impact class of action on b, at target for an apply,
 // deploy or rollout, of amount for a spend.
 func (c Config) actionClass(b Bead, action, target, amount string) (int, error) {
 	switch action {
+	case "dispatch":
+		cls := dispatchClass(b)
+		if target != "" {
+			cls = max(cls, c.Autonomy.targetClass(target))
+		}
+		if rt, ok, err := isChainedRolloutBead(c, b); err != nil {
+			return 0, err
+		} else if ok {
+			cls = max(cls, c.Autonomy.targetClass(rt))
+		}
+		return cls, nil
 	case "spend":
 		return spendClass(amount)
 	case "apply", "deploy", "rollout":

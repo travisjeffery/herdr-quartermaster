@@ -326,8 +326,15 @@ func TestActionClass(t *testing.T) {
 	cfg.Repo = "/src/app"
 	cfg.Repos = map[string]string{"infra": "/src/infra", "herdr-quartermaster": "/src/herdr-quartermaster", "docs": "/src/docs"}
 	cfg.Autonomy.Prod = []string{"*prod*", "*-production"}
+	cfg.Autonomy.Dev = []string{"dev*"}
 	cfg.Autonomy.MergeClass = map[string]int{"infra": 7, "docs": 1}
 	app, infra, self, docs := Bead{}, labelled("b", "repo:infra"), labelled("b", "repo:herdr-quartermaster"), labelled("b", "repo:docs")
+	nextBead := labelled("b", LabelNext)
+	schedBead := labelled("b", "schedule:daily-distill")
+	emptySchedBead := labelled("b", "schedule:")
+	rollDev := labelled("b", "role:rollout", "rollout-target:dev-east")
+	rollStg := labelled("b", "role:rollout", "rollout-target:staging")
+	rollProd := labelled("b", LabelNext, "role:rollout", "rollout-target:prod")
 	cases := []struct {
 		b      Bead
 		action string
@@ -335,7 +342,16 @@ func TestActionClass(t *testing.T) {
 		want   int
 	}{
 		{app, "push", "", 2},
-		{app, "dispatch", "", 3},
+		{nextBead, "dispatch", "", 3},
+		{schedBead, "dispatch", "", 3},
+		{app, "dispatch", "", 5},
+		{emptySchedBead, "dispatch", "", 5},
+		{rollDev, "dispatch", "", 5},
+		{rollDev, "dispatch", "acme/app/staging", 6},
+		{rollStg, "dispatch", "", 6},
+		{rollProd, "dispatch", "", 7},
+		{rollProd, "dispatch", "dev-east", 7}, // explicit dev target cannot downgrade rollout-target:prod
+		{nextBead, "dispatch", "acme/app/staging", 6},
 		{app, "resolve", "", 3},
 		{self, "install", "", 3},
 		{app, "merge", "", 4},
@@ -344,7 +360,7 @@ func TestActionClass(t *testing.T) {
 		{app, "decide", "", 4},
 		{app, "post", "", 5},
 		{app, "apply", "acme/app/staging", 6},
-		{app, "deploy", "dev-east", 6},
+		{app, "deploy", "dev-east", 5},
 		{app, "apply", "acme/app/prod", 7},
 		{app, "rollout", "api-production", 7},
 		{app, "apply", "", 7},
@@ -650,6 +666,47 @@ func TestAutonomyCheck(t *testing.T) {
 	}
 }
 
+func TestAutonomyCheckDispatchClass(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cases := []struct {
+		name      string
+		labels    []string
+		level     int
+		wantClass string
+		wantAllow bool
+	}{
+		{name: "next bead at L2 denied as class 3", labels: []string{LabelNext}, level: 2, wantClass: "dispatch (class 3)", wantAllow: false},
+		{name: "next bead at L3 allowed as class 3", labels: []string{LabelNext}, level: 3, wantClass: "dispatch (class 3)", wantAllow: true},
+		{name: "schedule bead at L2 denied as class 3", labels: []string{"schedule:daily-distill"}, level: 2, wantClass: "dispatch (class 3)", wantAllow: false},
+		{name: "schedule bead at L3 allowed as class 3", labels: []string{"schedule:daily-distill"}, level: 3, wantClass: "dispatch (class 3)", wantAllow: true},
+		{name: "unselected open bead at L3 denied as class 5", labels: nil, level: 3, wantClass: "dispatch (class 5)", wantAllow: false},
+		{name: "unselected open bead at L4 denied as class 5", labels: nil, level: 4, wantClass: "dispatch (class 5)", wantAllow: false},
+		{name: "unselected open bead at L5 allowed as class 5", labels: nil, level: 5, wantClass: "dispatch (class 5)", wantAllow: true},
+		{name: "empty schedule label fails closed as class 5", labels: []string{"schedule:"}, level: 4, wantClass: "dispatch (class 5)", wantAllow: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.Autonomy.Level = tc.level
+			f := &fakeAutonomy{bead: Bead{ID: "b-disp", Status: StatusOpen, Labels: tc.labels}}
+			var out strings.Builder
+			err := autonomyCmd(cfg, f.env(), []string{"check", "b-disp"}, autonomyOpts{Class: -1, Action: "dispatch", Probe: true}, &out)
+			if tc.wantAllow {
+				if err != nil {
+					t.Fatalf("expected allow, got err=%v", err)
+				}
+				if !strings.Contains(out.String(), tc.wantClass) {
+					t.Fatalf("stdout = %q, want %q", out.String(), tc.wantClass)
+				}
+				return
+			}
+			if !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), tc.wantClass) {
+				t.Fatalf("err = %v, want errNotAutonomous containing %q", err, tc.wantClass)
+			}
+		})
+	}
+}
+
 func TestLeaseFor(t *testing.T) {
 	cases := []struct {
 		n    int
@@ -944,9 +1001,21 @@ func TestBriefNamesMidFlightLevel(t *testing.T) {
 func TestEnforce(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
-	b := Bead{ID: "b-1", Status: StatusInProgress}
+	b := Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{LabelNext}}
 	if auto, err := cfg.enforce(b, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L4 C3]" {
-		t.Errorf("dispatch at 4: %q, %v", auto, err)
+		t.Errorf("next dispatch at 4: %q, %v", auto, err)
+	}
+	sched := Bead{ID: "b-sched", Status: StatusOpen, Labels: []string{"schedule:daily-distill"}}
+	if auto, err := cfg.enforce(sched, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L4 C3]" {
+		t.Errorf("schedule dispatch at 4: %q, %v", auto, err)
+	}
+	unselected := Bead{ID: "b-unsel", Status: StatusOpen}
+	if _, err := cfg.enforce(unselected, "dispatch", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
+		t.Errorf("unselected dispatch at 4: %v, want class 5 not autonomous", err)
+	}
+	unselectedL5 := Bead{ID: "b-unsel-5", Status: StatusOpen, Labels: []string{"autonomy:5"}}
+	if auto, err := cfg.enforce(unselectedL5, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L5 C5]" {
+		t.Errorf("unselected dispatch at 5: %q, %v", auto, err)
 	}
 	b.Labels = []string{"autonomy:2"}
 	for _, a := range []string{"dispatch", "resume", "release"} {

@@ -233,7 +233,7 @@ func fakePiTool(t *testing.T, dir, listing string, authCode int) {
 func TestDispatchPi(t *testing.T) {
 	dir := fakeTools(t)
 	fakePiTool(t, dir, piAutoListing, 0)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
 	if _, err := dispatch(hostsConfig(), newHerdr(), "b-1", DispatchOpts{Kind: "pi"}); err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestDispatchPi(t *testing.T) {
 func TestDispatchPiWithoutModelLeavesNothing(t *testing.T) {
 	dir := fakeTools(t)
 	fakePiTool(t, dir, "provider model\nquartermaster worker-auto\n", 1)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
 	_, err := dispatch(hostsConfig(), newHerdr(), "b-1", DispatchOpts{Kind: "pi"})
 	if err == nil || !strings.Contains(err.Error(), "no usable physical model") || !strings.Contains(err.Error(), "pi auth login anthropic") {
 		t.Fatalf("got %v", err)

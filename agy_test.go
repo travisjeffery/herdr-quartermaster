@@ -76,7 +76,7 @@ func TestAgyEnvNamesTheKind(t *testing.T) {
 
 func TestDispatchAgy(t *testing.T) {
 	dir := fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
 	msg, err := dispatch(hostsConfig(), newHerdr(), "b-1", DispatchOpts{Kind: "agy"})
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +105,7 @@ func TestDispatchAgy(t *testing.T) {
 
 func TestDispatchAgyWithGeminiModel(t *testing.T) {
 	dir := fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
 	cfg := hostsConfig()
 	// [agents.agy] args replace the default, exactly as TOML would load them.
 	cfg.Agents = map[string]AgentConfig{"agy": {Args: []string{"--mode", "auto", "--model", "gemini-4-neon-high"}}}

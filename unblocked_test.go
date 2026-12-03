@@ -1104,7 +1104,7 @@ func TestChainedRolloutAutoDispatchAutonomyDialAndDedupe(t *testing.T) {
 		var dispatched []string
 		env := f.env()
 		env.enforceRollout = func(b Bead, tgt, by string) (string, int, error) {
-			cls := max(actionClasses["dispatch"], c.Autonomy.targetClass(tgt))
+			cls := max(dispatchClass(b), c.Autonomy.targetClass(tgt))
 			prefix, err := allow(b.ID, by, fmt.Sprintf("chained rollout dispatch (%s)", tgt), cls, level, "")
 			return prefix, cls, err
 		}
@@ -1243,7 +1243,7 @@ func TestBlockerWakeupResourceLockSkipsAndDispatchesOnClose(t *testing.T) {
 	var dispatched []string
 	env := f.env()
 	env.enforceRollout = func(b Bead, tgt, by string) (string, int, error) {
-		cls := max(actionClasses["dispatch"], cfg.Autonomy.targetClass(tgt))
+		cls := max(dispatchClass(b), cfg.Autonomy.targetClass(tgt))
 		prefix, err := allow(b.ID, by, fmt.Sprintf("chained rollout dispatch (%s)", tgt), cls, 5, "")
 		return prefix, cls, err
 	}
@@ -1331,7 +1331,7 @@ func TestBlockerWakeupResourceLockDispatchesWhenLabelRemoved(t *testing.T) {
 	var dispatched []string
 	env := f.env()
 	env.enforceRollout = func(b Bead, tgt, by string) (string, int, error) {
-		cls := max(actionClasses["dispatch"], cfg.Autonomy.targetClass(tgt))
+		cls := max(dispatchClass(b), cfg.Autonomy.targetClass(tgt))
 		prefix, err := allow(b.ID, by, fmt.Sprintf("chained rollout dispatch (%s)", tgt), cls, 5, "")
 		return prefix, cls, err
 	}
@@ -1397,7 +1397,7 @@ func TestBlockerWakeupResourceLockSerializesSameTickDispatches(t *testing.T) {
 	var dispatched []string
 	env := f.env()
 	env.enforceRollout = func(b Bead, tgt, by string) (string, int, error) {
-		cls := max(actionClasses["dispatch"], cfg.Autonomy.targetClass(tgt))
+		cls := max(dispatchClass(b), cfg.Autonomy.targetClass(tgt))
 		prefix, err := allow(b.ID, by, fmt.Sprintf("chained rollout dispatch (%s)", tgt), cls, 5, "")
 		return prefix, cls, err
 	}

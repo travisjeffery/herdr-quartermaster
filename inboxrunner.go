@@ -1003,7 +1003,7 @@ func evaluateRolloutUnblockedEligibility(cfg Config, env inboxRunnerEnv, it Inbo
 	if !ok {
 		return nil, ""
 	}
-	cls := max(actionClasses["dispatch"], cfg.Autonomy.targetClass(target))
+	cls := max(dispatchClass(b), cfg.Autonomy.targetClass(target))
 	lvl, _ := cfg.beadLevel(b, autonomyStopped())
 	if cls > lvl {
 		return nil, fmt.Sprintf("rollout_above_level (C%d > L%d for target %s)", cls, lvl, target)

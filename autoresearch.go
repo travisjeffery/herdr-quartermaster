@@ -749,7 +749,7 @@ func (c Config) enforceAutoresearchDispatch(b Bead, spendFlag, by string) (prefi
 	if err != nil {
 		return "", "", fmt.Errorf("autoresearch spend: %w", err)
 	}
-	cls := max(actionClasses["dispatch"], spendCls)
+	cls := max(dispatchClass(b), spendCls)
 	if c.isOperator(by) {
 		return "", spendUSD, nil
 	}

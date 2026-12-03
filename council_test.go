@@ -269,6 +269,60 @@ func TestCouncilStartFanOutAutonomyAndDuplicateRefusal(t *testing.T) {
 		}
 	})
 
+	t.Run("enforces class 3 for next bead and class 5 for unselected bead", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		c4 := testCouncilConfig()
+		c4.Autonomy.Level = 4
+
+		unsel := Bead{ID: "task-unsel", Title: "Unselected plan", Status: StatusOpen, Priority: 2}
+		fu := newFakeCouncilEnv(unsel)
+		fu.enforceFn = func(b Bead, action, by string) (string, error) {
+			return c4.enforce(b, action, by)
+		}
+		if _, err := startCouncil(c4, fu.env(), unsel.ID, CouncilStartOpts{Panel: "pair", By: "coordinator"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
+			t.Fatalf("unselected council start at L4 = %v, want class 5 errNotAutonomous", err)
+		}
+
+		c5 := c4
+		c5.Autonomy.Level = 5
+		fu.enforceFn = func(b Bead, action, by string) (string, error) {
+			return c5.enforce(b, action, by)
+		}
+		if _, err := startCouncil(c5, fu.env(), unsel.ID, CouncilStartOpts{Panel: "pair", By: "coordinator"}); err != nil {
+			t.Fatalf("unselected council start at L5 failed: %v", err)
+		}
+		if len(fu.journal) == 0 || fu.journal[0].Class != 5 {
+			t.Fatalf("unselected council start journal class = %+v, want 5", fu.journal)
+		}
+
+		sel := Bead{ID: "task-sel", Title: "Selected plan", Status: StatusOpen, Priority: 2, Labels: []string{LabelNext}}
+		fs := newFakeCouncilEnv(sel)
+		fs.enforceFn = func(b Bead, action, by string) (string, error) {
+			return c4.enforce(b, action, by)
+		}
+		if _, err := startCouncil(c4, fs.env(), sel.ID, CouncilStartOpts{Panel: "pair", By: "coordinator"}); err != nil {
+			t.Fatalf("next council start at L4 failed: %v", err)
+		}
+		if len(fs.journal) == 0 || fs.journal[0].Class != 3 {
+			t.Fatalf("next council start journal class = %+v, want 3", fs.journal)
+		}
+
+		c7 := c4
+		c7.Autonomy.Level = 7
+		c7.Autonomy.Prod = []string{"*prod*"}
+		rollProd := Bead{ID: "task-prod", Title: "Prod rollout plan", Status: StatusOpen, Priority: 2, Labels: []string{"role:rollout", "rollout-target:prod"}}
+		fp := newFakeCouncilEnv(rollProd)
+		fp.enforceFn = func(b Bead, action, by string) (string, error) {
+			return c7.enforce(b, action, by)
+		}
+		if _, err := startCouncil(c7, fp.env(), rollProd.ID, CouncilStartOpts{Panel: "pair", By: "coordinator"}); err != nil {
+			t.Fatalf("prod rollout council start at L7 failed: %v", err)
+		}
+		if len(fp.journal) == 0 || fp.journal[0].Class != 7 {
+			t.Fatalf("prod rollout council start journal class = %+v, want 7", fp.journal)
+		}
+	})
+
 	t.Run("spawns isolated sibling helper beads and refuses duplicate active council", func(t *testing.T) {
 		f := newFakeCouncilEnv(target)
 		// Reverse order shuffle to prove anonymous labels are decoupled from member order.
