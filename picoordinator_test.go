@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -178,5 +179,65 @@ func TestPiCoordinatorStatusAndWakeState(t *testing.T) {
 	probed, ok := probePiCoordinatorStatus(coord)
 	if !ok || probed == nil || probed.WakeState != "ready" || !probed.Queued || probed.IdleMs == nil || *probed.IdleMs != idleMs {
 		t.Fatalf("probePiCoordinatorStatus = %+v (%v), want ready/queued/42000ms", probed, ok)
+	}
+}
+
+// The delegated desk session loads the same extension as every pi: it gets
+// the desk wakeup channel beside the coordinator's, and, like the
+// coordinator, never the worker card tools.
+func TestPiExtensionRegistersDeskChannel(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node unavailable")
+	}
+	ext, err := filepath.Abs("pi/quartermaster.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	driver := filepath.Join(t.TempDir(), "driver.mjs")
+	src := `
+const [extPath] = process.argv.slice(2);
+const { default: factory } = await import(extPath);
+const flags = [], commands = [], tools = [];
+factory({
+  registerFlag(name) { flags.push(name); },
+  registerCommand(name) { commands.push(name); },
+  getFlag() { return ""; },
+  on() {},
+  appendEntry() {},
+  registerTool(def) { tools.push(def.name); },
+  events: { emit() {} },
+});
+console.log(JSON.stringify({ flags, commands, tools }));
+`
+	if err := os.WriteFile(driver, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"--quartermaster-coordinator", "--quartermaster-desk"} {
+		cmd := exec.Command("node", driver, ext, flag, "/tmp/qm-test.sock")
+		cmd.Env = append(os.Environ(), "QUARTERMASTER_BEAD=b-42")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", flag, err, out)
+		}
+		var res struct{ Flags, Commands, Tools []string }
+		if err := json.Unmarshal(out, &res); err != nil {
+			t.Fatalf("%s: %v\n%s", flag, err, out)
+		}
+		for _, want := range []string{"quartermaster-coordinator", "quartermaster-desk"} {
+			if !slices.Contains(res.Flags, want) {
+				t.Errorf("%s: flag %s not registered: %v", flag, want, res.Flags)
+			}
+		}
+		for _, want := range []string{"quartermaster-inbox-connect", "quartermaster-desk-connect"} {
+			if !slices.Contains(res.Commands, want) {
+				t.Errorf("%s: command %s not registered: %v", flag, want, res.Commands)
+			}
+		}
+		for _, worker := range []string{"ask_user", "report_milestone"} {
+			if slices.Contains(res.Tools, worker) {
+				t.Errorf("%s: registered worker tool %s", flag, worker)
+			}
+		}
 	}
 }

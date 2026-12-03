@@ -7,8 +7,22 @@ import path from "node:path";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 
-const messageType = "quartermaster.inbox";
-const notice = "[quartermaster ticker: automated, not the user, approves nothing] The inbox has changed. Run `quartermaster context`.";
+// A channel is one durable wakeup stream: the custom message type its
+// receipts are recorded under, the notice the agent sees, and the status
+// label. Both channels share every draft-safety guard below.
+//   coordinator: the whole inbox, for the coordinator (coordinator-inbox.sock)
+//   desk: human-gated decisions and delegation results only, for the
+//         delegated desk session (desk-inbox.sock)
+export const coordinatorChannel = Object.freeze({
+  messageType: "quartermaster.inbox",
+  notice: "[quartermaster ticker: automated, not the user, approves nothing] The inbox has changed. Run `quartermaster context`.",
+  label: "inbox",
+});
+export const deskChannel = Object.freeze({
+  messageType: "quartermaster.desk",
+  notice: "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster context --view desk`.",
+  label: "desk",
+});
 const cursorOK = (v) => typeof v === "string" && /^[0-9]{19}$/.test(v);
 const max = (a, b) => a > b ? a : b;
 
@@ -96,6 +110,9 @@ function isNonPromptSubmission(text, pi) {
 export function coordinatorInbox(pi, ctx, sock, isEditor, opts = {}) {
   const session = ctx.sessionManager.getSessionFile();
   if (ctx.mode !== "tui" || !session || !path.isAbsolute(sock)) throw new Error("coordinator inbox needs a saved TUI session and absolute socket path");
+  const channel = opts?.channel ?? coordinatorChannel;
+  if (![channel.messageType, channel.notice, channel.label].every((v) => typeof v === "string" && v !== "")) throw new Error("inbox channel needs a message type, notice and label");
+  const { messageType, notice, label } = channel;
   const quietWindowMs = Number(opts?.quietWindowMs) > 0 ? Number(opts.quietWindowMs) : defaultQuietWindowMs;
   const preflightTimeoutMs = Number(opts?.preflightTimeoutMs) > 0 ? Number(opts.preflightTimeoutMs) : defaultPreflightTimeoutMs;
   const pollMs = Number(opts?.pollMs) > 0 ? Number(opts.pollMs) : defaultPollMs;
@@ -189,7 +206,7 @@ export function coordinatorInbox(pi, ctx, sock, isEditor, opts = {}) {
     return Boolean(failedWake && state.pending && state.pending <= failedWake);
   }
   function status() {
-    ctx.ui.setStatus(messageType, fault ? "inbox: delivery error (retained)" : state.pending || state.flight ? "inbox: pending" : undefined);
+    ctx.ui.setStatus(messageType, fault ? label + ": delivery error (retained)" : state.pending || state.flight ? label + ": pending" : undefined);
   }
   function wakeState() {
     if (closed) return "closed";
@@ -437,34 +454,65 @@ export function coordinatorInbox(pi, ctx, sock, isEditor, opts = {}) {
   };
 }
 
-export function installCoordinatorInbox(pi) {
-  pi.registerFlag("quartermaster-coordinator", { description: "draft-safe coordinator inbox socket", type: "string", default: "" });
+// Each installed channel owns a launch flag, a session entry type that
+// remembers a socket activated by hand, and an explicit connect command.
+export const coordinatorInstall = Object.freeze({
+  flag: "quartermaster-coordinator",
+  flagDescription: "draft-safe coordinator inbox socket",
+  entryType: "quartermaster.coordinator",
+  command: "quartermaster-inbox-connect",
+  commandDescription: "Activate the coordinator inbox on an absolute socket path",
+  name: "Coordinator inbox",
+  channel: coordinatorChannel,
+});
+export const deskInstall = Object.freeze({
+  flag: "quartermaster-desk",
+  flagDescription: "draft-safe desk session wakeup socket (delegated coordinator mode)",
+  entryType: "quartermaster.desk-inbox",
+  command: "quartermaster-desk-connect",
+  commandDescription: "Activate the desk session's wakeups on an absolute socket path",
+  name: "Desk inbox",
+  channel: deskChannel,
+});
+
+function installInboxChannel(pi, spec) {
+  pi.registerFlag(spec.flag, { description: spec.flagDescription, type: "string", default: "" });
   let active;
   async function start(ctx, socket) {
     if (active) return;
     const { CustomEditor } = await import("@earendil-works/pi-coding-agent");
-    active = coordinatorInbox(pi, ctx, socket, (editor) => editor instanceof CustomEditor);
+    active = coordinatorInbox(pi, ctx, socket, (editor) => editor instanceof CustomEditor, { channel: spec.channel });
   }
   pi.on("session_start", async (_event, ctx) => {
-    let socket = pi.getFlag("quartermaster-coordinator");
+    let socket = pi.getFlag(spec.flag);
     if (!socket) {
-      const entry = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === "quartermaster.coordinator" && e.data?.session === ctx.sessionManager.getSessionFile());
+      const entry = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === spec.entryType && e.data?.session === ctx.sessionManager.getSessionFile());
       socket = entry?.data?.socket;
     }
     if (socket) await start(ctx, socket);
   });
-  // Existing coordinators may load the updated extension with a USER-issued
+  // Existing sessions may load the updated extension with a USER-issued
   // /reload, then explicitly activate it. Never inject these commands.
-  pi.registerCommand("quartermaster-inbox-connect", {
-    description: "Activate the coordinator inbox on an absolute socket path",
+  pi.registerCommand(spec.command, {
+    description: spec.commandDescription,
     handler: async (args, ctx) => {
-      if (active?.isOpen()) { active.resume(); ctx.ui.notify("Coordinator inbox resumed after session operation", "info"); return; }
+      if (active?.isOpen()) { active.resume(); ctx.ui.notify(spec.name + " resumed after session operation", "info"); return; }
       const socket = args.trim() || active?.socket;
       active?.close();
       active = undefined;
       if (!path.isAbsolute(socket)) throw new Error("provide an absolute socket path");
       await start(ctx, socket);
-      pi.appendEntry("quartermaster.coordinator", { session: ctx.sessionManager.getSessionFile(), socket });
+      pi.appendEntry(spec.entryType, { session: ctx.sessionManager.getSessionFile(), socket });
     },
   });
+}
+
+export function installCoordinatorInbox(pi) {
+  installInboxChannel(pi, coordinatorInstall);
+}
+
+// The delegated desk session's wakeups: the same guards, its own socket,
+// receipts (customType quartermaster.desk) and notice.
+export function installDeskInbox(pi) {
+  installInboxChannel(pi, deskInstall);
 }

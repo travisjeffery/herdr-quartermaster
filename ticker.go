@@ -47,6 +47,9 @@ type TickerState struct {
 	// Intervals are the running ticker's, which a config edit since it
 	// started doesn't change: status measures lateness against these.
 	Intervals *Intervals `json:"intervals,omitempty"`
+	// Desk tracks the delegated desk session's wakeups (pidesk.go); nil
+	// in direct mode.
+	Desk *DeskWakeState `json:"desk,omitempty"`
 }
 
 type Intervals struct {
@@ -1071,6 +1074,12 @@ func (t Ticker) once(st *TickerState) error {
 	t.checkSchedules(allBeads, now)
 	piCoordStatus := t.nudgeCoordinator(st, agents, now)
 	t.triggerInboxRunnerWithStatus(st, agents, piCoordStatus, now)
+	// Delegated mode only: escalate what this tick left human-gated in the
+	// inbox to the desk session, clear what got resolved, and wake it.
+	if t.cfg.delegated() {
+		t.syncDeskEvents(alertThreads, now)
+		t.nudgeDesk(st, agents, now)
+	}
 	return nil
 }
 

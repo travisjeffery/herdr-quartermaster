@@ -3,9 +3,11 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadConfigVerifierValidation(t *testing.T) {
@@ -798,4 +800,164 @@ allow_actions = []
 			}
 		})
 	}
+}
+
+func TestLoadConfigCoordinatorModeValidation(t *testing.T) {
+	writeCfg := func(t *testing.T, body string) string {
+		t.Helper()
+		dir := t.TempDir()
+		state := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		t.Setenv("QUARTERMASTER_STATE_DIR", state)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+
+	t.Run("omitted is direct with inert defaults", func(t *testing.T) {
+		state := writeCfg(t, "repo = \"/tmp/repo\"\n")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if cfg.CoordinatorMode != "" || cfg.coordinatorMode() != coordinatorModeDirect || cfg.delegated() {
+			t.Fatalf("mode = %q (%q), delegated=%v; want direct", cfg.CoordinatorMode, cfg.coordinatorMode(), cfg.delegated())
+		}
+		if cfg.Delegated != (DelegatedConfig{}) {
+			t.Fatalf("Delegated = %+v, want zero", cfg.Delegated)
+		}
+		if got := cfg.execBackend(); got != execBackendHerdr {
+			t.Fatalf("execBackend() = %q for coordinator_agent %q, want %q", got, cfg.CoordinatorAgent, execBackendHerdr)
+		}
+		if got := cfg.deskAgent(); got != cfg.CoordinatorAgent {
+			t.Fatalf("deskAgent() = %q, want the coordinator agent %q", got, cfg.CoordinatorAgent)
+		}
+		if got := cfg.deskName(); got != toolName+"-desk" {
+			t.Fatalf("deskName() = %q", got)
+		}
+		if got, want := cfg.deskDir(), filepath.Join(state, "desk"); got != want {
+			t.Fatalf("deskDir() = %q, want %q", got, want)
+		}
+		if got := cfg.escalatePromptAfter(); got != defaultEscalatePromptSeconds*time.Second {
+			t.Fatalf("escalatePromptAfter() = %v", got)
+		}
+	})
+
+	t.Run("explicit direct matches omitted", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\n")
+		omitted, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeCfg(t, "repo = \"/tmp/repo\"\ncoordinator_mode = \"direct\"\n")
+		direct, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if direct.delegated() || direct.coordinatorMode() != omitted.coordinatorMode() {
+			t.Fatalf("direct = %q, omitted = %q", direct.coordinatorMode(), omitted.coordinatorMode())
+		}
+		direct.CoordinatorMode = ""
+		if !reflect.DeepEqual(direct, omitted) {
+			t.Fatalf("coordinator_mode = \"direct\" changed other settings:\n%+v\n%+v", direct, omitted)
+		}
+	})
+
+	t.Run("delegated with pi defaults to pi-rpc", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\ncoordinator_agent = \"pi\"\ncoordinator_mode = \"delegated\"\n")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if !cfg.delegated() || cfg.coordinatorMode() != coordinatorModeDelegated {
+			t.Fatalf("mode = %q, want delegated", cfg.coordinatorMode())
+		}
+		if cfg.execBackend() != rpcBackend || cfg.deskAgent() != "pi" {
+			t.Fatalf("execBackend() = %q, deskAgent() = %q", cfg.execBackend(), cfg.deskAgent())
+		}
+	})
+
+	t.Run("delegated overrides load", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		writeCfg(t, `
+repo = "/tmp/repo"
+coordinator_agent = "pi"
+coordinator_mode = "delegated"
+
+[delegated]
+desk_agent = "claude"
+desk_name = "qm-desk"
+exec_backend = "herdr"
+desk_dir = "~/qm-desk"
+escalate_prompt_seconds = 0
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if cfg.deskAgent() != "claude" || cfg.deskName() != "qm-desk" || cfg.execBackend() != execBackendHerdr {
+			t.Fatalf("desk %q/%q, exec %q", cfg.deskAgent(), cfg.deskName(), cfg.execBackend())
+		}
+		if got, want := cfg.deskDir(), filepath.Join(home, "qm-desk"); got != want {
+			t.Fatalf("deskDir() = %q, want %q", got, want)
+		}
+		if cfg.escalatePromptAfter() != 0 {
+			t.Fatalf("escalatePromptAfter() = %v, want 0", cfg.escalatePromptAfter())
+		}
+	})
+
+	t.Run("a long coordinator_name only matters once delegated", func(t *testing.T) {
+		long := "coordinator-with-a-long-name-x"
+		writeCfg(t, "repo = \"/tmp/repo\"\ncoordinator_name = \""+long+"\"\n")
+		if _, err := loadConfig(); err != nil {
+			t.Fatalf("direct mode rejected a long coordinator_name: %v", err)
+		}
+		writeCfg(t, "repo = \"/tmp/repo\"\ncoordinator_mode = \"delegated\"\ncoordinator_name = \""+long+"\"\n")
+		if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "desk_name") {
+			t.Fatalf("delegated default desk name over the herdr limit: err = %v", err)
+		}
+		writeCfg(t, "repo = \"/tmp/repo\"\ncoordinator_mode = \"delegated\"\ncoordinator_name = \""+long+"\"\n[delegated]\ndesk_name = \"desk\"\n")
+		if _, err := loadConfig(); err != nil {
+			t.Fatalf("explicit desk_name: %v", err)
+		}
+	})
+
+	invalid := map[string]struct {
+		toml string
+		want string
+	}{
+		"unknown mode":             {"coordinator_mode = \"layered\"\n", "unknown coordinator_mode"},
+		"uppercase mode":           {"coordinator_mode = \"Delegated\"\n", "unknown coordinator_mode"},
+		"unknown exec backend":     {"[delegated]\nexec_backend = \"tmux\"\n", "unknown exec_backend"},
+		"pi-rpc without pi":        {"coordinator_agent = \"claude\"\n[delegated]\nexec_backend = \"pi-rpc\"\n", "runs pi only"},
+		"desk agent with a space":  {"[delegated]\ndesk_agent = \"pi --x\"\n", "desk_agent"},
+		"desk agent path":          {"[delegated]\ndesk_agent = \"../pi\"\n", "desk_agent"},
+		"desk name uppercase":      {"[delegated]\ndesk_name = \"Desk\"\n", "desk_name"},
+		"desk name too long":       {"[delegated]\ndesk_name = \"" + strings.Repeat("f", herdrNameMax+1) + "\"\n", "desk_name"},
+		"desk name is coordinator": {"coordinator_mode = \"delegated\"\n[delegated]\ndesk_name = \"quartermaster\"\n", "must differ from coordinator_name"},
+		"relative desk dir":        {"[delegated]\ndesk_dir = \"desk\"\n", "absolute path or start with ~/"},
+		"bare tilde desk dir":      {"[delegated]\ndesk_dir = \"~\"\n", "absolute path or start with ~/"},
+		"whitespace desk dir":      {"[delegated]\ndesk_dir = \" /tmp/desk \"\n", "surrounding whitespace"},
+		"negative escalation":      {"[delegated]\nescalate_prompt_seconds = -1\n", "negative"},
+		"unknown delegated key":    {"[delegated]\nexec_backed = \"herdr\"\n", "unknown setting \"exec_backed\""},
+	}
+	for name, tc := range invalid {
+		t.Run("reject/"+name, func(t *testing.T) {
+			writeCfg(t, "repo = \"/tmp/repo\"\n"+tc.toml)
+			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("loadConfig() err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("reject/desk dir is the coordinator home", func(t *testing.T) {
+		state := writeCfg(t, "repo = \"/tmp/repo\"\n")
+		writeCfg(t, "repo = \"/tmp/repo\"\n[delegated]\ndesk_dir = \""+filepath.Join(state, "coordinator")+"\"\n")
+		t.Setenv("QUARTERMASTER_STATE_DIR", state)
+		if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "coordinator's home") {
+			t.Fatalf("loadConfig() err = %v, want coordinator home rejection", err)
+		}
+	})
 }
