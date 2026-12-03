@@ -465,3 +465,23 @@ func TestHeadlessInboxCannotBeClearedByDelivery(t *testing.T) {
 		t.Fatal("missing durable archived event")
 	}
 }
+
+// The headless consumer owns its pi channels: an inherited coordinator or desk
+// inbox flag is refused the same way, in both its spaced and = forms.
+func TestHeadlessModelArgsRejectsCoordinatorChannelFlags(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	for _, flag := range []string{"--quartermaster-coordinator", "--quartermaster-desk"} {
+		for _, args := range [][]string{
+			{"--model", "quartermaster/coordinator-auto", flag, "/tmp/channel.sock"},
+			{"--model", "quartermaster/coordinator-auto", flag + "=/tmp/channel.sock"},
+		} {
+			cfg := defaultConfig()
+			cfg.Agents = map[string]AgentConfig{"pi": {CoordinatorArgs: args}}
+			got, err := headlessModelArgs(cfg)
+			want := "headless owns mode/session/control; conflicting coordinator argument " + flag
+			if err == nil || err.Error() != want {
+				t.Errorf("headlessModelArgs(%q) = %q, %v; want error %q", args, got, err, want)
+			}
+		}
+	}
+}

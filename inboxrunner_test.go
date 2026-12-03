@@ -627,6 +627,36 @@ func TestInboxRunnerCommandResolutionAndSanitization(t *testing.T) {
 	}
 }
 
+// A headless runner must never inherit an interactive pi's coordinator or desk
+// inbox channel: both flags and their values are stripped the same way.
+func TestInboxRunnerStripsCoordinatorChannelFlags(t *testing.T) {
+	cfg, _ := setupInboxRunnerTestEnv(t)
+	now := time.Date(2026, 11, 24, 17, 0, 0, 0, time.UTC)
+	cfg.CoordinatorAgent = "pi"
+	for _, flag := range []string{"--quartermaster-coordinator", "--quartermaster-desk"} {
+		for _, args := range [][]string{
+			{"--model", "quartermaster/coordinator-auto", flag, "/tmp/channel.sock", "--thinking", "high"},
+			{"--model", "quartermaster/coordinator-auto", flag + "=/tmp/channel.sock", "--thinking", "high"},
+		} {
+			cfg.Agents = map[string]AgentConfig{"pi": {CoordinatorArgs: args}}
+			argv, err := inboxRunnerCommand(cfg, false, now)
+			if err != nil {
+				t.Fatalf("inboxRunnerCommand(%q): %v", args, err)
+			}
+			// The runner appends its own extension and router after the kept args.
+			want := []string{"pi", "--no-approve", "--print", "--no-session", "--model", "quartermaster/coordinator-auto", "--thinking", "high", "-e"}
+			if len(argv) < len(want) || !slices.Equal(argv[:len(want)], want) {
+				t.Errorf("inboxRunnerCommand(%q) = %q, want prefix %q", args, argv, want)
+			}
+			for _, a := range argv {
+				if strings.HasPrefix(a, flag) || strings.Contains(a, "/tmp/channel.sock") {
+					t.Errorf("inboxRunnerCommand(%q) = %q kept %q", args, argv, a)
+				}
+			}
+		}
+	}
+}
+
 func TestInboxRunnerCLIDryRunAndStatusJSON(t *testing.T) {
 	cfg, _ := setupInboxRunnerTestEnv(t)
 	cfg.InboxRunner.Command = []string{"echo", "ok"}

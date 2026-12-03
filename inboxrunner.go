@@ -1278,6 +1278,7 @@ var (
 		"--theme":                     true,
 		"--export":                    true,
 		"--quartermaster-coordinator": true,
+		"--quartermaster-desk":        true,
 		"--quartermaster-control":     true,
 		"--quartermaster-router":      true,
 	}
