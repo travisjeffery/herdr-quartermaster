@@ -217,6 +217,9 @@ const (
 	// defaultEscalatePromptSeconds is how long a worker's live approval prompt
 	// is left to the background coordinator before it reaches the desk.
 	defaultEscalatePromptSeconds = 60
+	// defaultEscalateNeedsMeSeconds is how long a needs_me question the
+	// background coordinator may answer stays with it before the desk hears.
+	defaultEscalateNeedsMeSeconds = 900
 	// herdrNameMax bounds a herdr agent name.
 	herdrNameMax = 32
 )
@@ -243,10 +246,17 @@ type DelegatedConfig struct {
 	DeskDir string `toml:"desk_dir"`
 	// EscalatePromptSeconds is how long a worker's live approval prompt is
 	// left to the background coordinator, which may answer it within the
-	// dial, before it reaches the desk session as decision_needed. A prompt
+	// dial, before it reaches the desk session as decision_needed. The clock
+	// starts once the prompt has outlasted prompt_debounce_seconds. A prompt
 	// counting down to an automatic deny escalates at once; 0 escalates every
-	// prompt at once. Default 60.
+	// prompt once debounced. Default 60.
 	EscalatePromptSeconds *int `toml:"escalate_prompt_seconds"`
+	// EscalateNeedsMeSeconds is how long a needs_me question the background
+	// coordinator may answer within the dial stays unanswered before it
+	// reaches the desk anyway. Questions only the operator may answer (RUN:,
+	// CRITICAL:, above the dial, missing evidence) escalate at once; 0
+	// escalates every question at once. Default 900.
+	EscalateNeedsMeSeconds *int `toml:"escalate_needs_me_seconds"`
 }
 
 // coordinatorMode is the effective mode: direct unless delegated is set.
@@ -305,6 +315,15 @@ func (c Config) escalatePromptAfter() time.Duration {
 	return defaultEscalatePromptSeconds * time.Second
 }
 
+// escalateNeedsMeAfter is the deadline for a needs_me question the
+// background coordinator may answer, before the desk hears of it.
+func (c Config) escalateNeedsMeAfter() time.Duration {
+	if p := c.Delegated.EscalateNeedsMeSeconds; p != nil {
+		return time.Duration(max(*p, 0)) * time.Second
+	}
+	return defaultEscalateNeedsMeSeconds * time.Second
+}
+
 // validateCoordinatorMode fails closed on an unknown coordinator_mode and on
 // invalid [delegated] settings, whichever mode is selected. Omitting both
 // leaves the configuration exactly as it was before delegated mode existed.
@@ -343,6 +362,9 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 		if err := validateDeskDir(d.DeskDir); err != nil {
 			return err
 		}
+	}
+	if p := d.EscalateNeedsMeSeconds; p != nil && *p < 0 {
+		return fmt.Errorf("[delegated] escalate_needs_me_seconds %d is negative; use 0 to escalate needs_me questions at once", *p)
 	}
 	if p := d.EscalatePromptSeconds; p != nil && *p < 0 {
 		return fmt.Errorf("[delegated] escalate_prompt_seconds %d is negative; use 0 to escalate approval prompts at once", *p)
