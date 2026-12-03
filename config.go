@@ -36,7 +36,15 @@ type Config struct {
 	WorkerBackend    string `toml:"worker_backend"` // empty/herdr (default), or pi-rpc; local workers only
 	CoordinatorAgent string `toml:"coordinator_agent"`
 	CoordinatorName  string `toml:"coordinator_name"`
-	TickSeconds      int    `toml:"tick_seconds"`
+	// CoordinatorMode selects the coordinator topology. "" or "direct" (the
+	// default) runs one interactive coordinator that reads the whole inbox.
+	// "delegated" puts a front session in front of a background coordinator:
+	// the background coordinator works the inbox, and the front session hears
+	// only human-gated decisions and delegation results (frontevents.go,
+	// pifront.go). [delegated] holds that mode's settings.
+	CoordinatorMode string          `toml:"coordinator_mode"`
+	Delegated       DelegatedConfig `toml:"delegated"`
+	TickSeconds     int             `toml:"tick_seconds"`
 	// GHSeconds is how often the ticker polls GitHub PRs and Actions runs
 	// (default 60s; positive values clamp to >=30s; explicit 0 disables
 	// periodic gh polling).
@@ -198,6 +206,178 @@ type Config struct {
 	// git-coworktree and safe CoW-reflink cloning of gitignored dependency
 	// directories ([worktrees]; coworktree.go, docs/configuration.md).
 	Worktrees WorktreesConfig `toml:"worktrees"`
+}
+
+const (
+	coordinatorModeDirect    = "direct"
+	coordinatorModeDelegated = "delegated"
+	// execBackendHerdr runs the delegated background coordinator in a herdr
+	// pane; rpcBackend ("pi-rpc") runs it as a headless pi child.
+	execBackendHerdr = "herdr"
+	// defaultEscalatePromptSeconds is how long a worker's live approval prompt
+	// is left to the background coordinator before it reaches the front.
+	defaultEscalatePromptSeconds = 60
+	// herdrNameMax bounds a herdr agent name.
+	herdrNameMax = 32
+)
+
+var herdrNameRE = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+
+// DelegatedConfig is [delegated] in config.toml: the settings of
+// coordinator_mode = "delegated". Every field is optional, and the section
+// is inert in direct mode (it is still validated, so a typo fails at load).
+type DelegatedConfig struct {
+	// FrontAgent is the agent kind the front session runs (default: the
+	// coordinator_agent).
+	FrontAgent string `toml:"front_agent"`
+	// FrontName is the front session's herdr agent name (default:
+	// <coordinator_name>-front). The background coordinator keeps
+	// coordinator_name.
+	FrontName string `toml:"front_name"`
+	// ExecBackend runs the background coordinator: "pi-rpc", a headless pi
+	// child (the default when coordinator_agent is pi), or "herdr", a herdr
+	// pane (the default for every other agent kind).
+	ExecBackend string `toml:"exec_backend"`
+	// FrontDir is the front session's working directory (default
+	// <state>/front): an absolute path or one starting with ~/.
+	FrontDir string `toml:"front_dir"`
+	// EscalatePromptSeconds is how long a worker's live approval prompt is
+	// left to the background coordinator, which may answer it within the
+	// dial, before it reaches the front session as decision_needed. A prompt
+	// counting down to an automatic deny escalates at once; 0 escalates every
+	// prompt at once. Default 60.
+	EscalatePromptSeconds *int `toml:"escalate_prompt_seconds"`
+}
+
+// coordinatorMode is the effective mode: direct unless delegated is set.
+func (c Config) coordinatorMode() string {
+	if c.CoordinatorMode == "" {
+		return coordinatorModeDirect
+	}
+	return c.CoordinatorMode
+}
+
+// delegated reports coordinator_mode = "delegated". Everything the front
+// layer adds (front events, front wakeups) is behind it.
+func (c Config) delegated() bool { return c.CoordinatorMode == coordinatorModeDelegated }
+
+// frontAgent is the agent kind of the delegated front session.
+func (c Config) frontAgent() string {
+	if c.Delegated.FrontAgent != "" {
+		return c.Delegated.FrontAgent
+	}
+	return c.CoordinatorAgent
+}
+
+// frontName is the delegated front session's herdr agent name.
+func (c Config) frontName() string {
+	if c.Delegated.FrontName != "" {
+		return c.Delegated.FrontName
+	}
+	return c.CoordinatorName + "-front"
+}
+
+// execBackend is how the delegated background coordinator runs.
+func (c Config) execBackend() string {
+	if c.Delegated.ExecBackend != "" {
+		return c.Delegated.ExecBackend
+	}
+	if c.CoordinatorAgent == "pi" {
+		return rpcBackend
+	}
+	return execBackendHerdr
+}
+
+// frontDir is the delegated front session's working directory.
+func (c Config) frontDir() string {
+	if c.Delegated.FrontDir != "" {
+		return expandHome(c.Delegated.FrontDir)
+	}
+	return filepath.Join(stateDir(), "front")
+}
+
+// escalatePromptAfter is how long a live approval prompt stays with the
+// background coordinator before it escalates to the front session.
+func (c Config) escalatePromptAfter() time.Duration {
+	if p := c.Delegated.EscalatePromptSeconds; p != nil {
+		return time.Duration(max(*p, 0)) * time.Second
+	}
+	return defaultEscalatePromptSeconds * time.Second
+}
+
+// validateCoordinatorMode fails closed on an unknown coordinator_mode and on
+// invalid [delegated] settings, whichever mode is selected. Omitting both
+// leaves the configuration exactly as it was before delegated mode existed.
+func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
+	switch c.CoordinatorMode {
+	case "", coordinatorModeDirect, coordinatorModeDelegated:
+	default:
+		return fmt.Errorf("unknown coordinator_mode %q (%s or %s)", c.CoordinatorMode, coordinatorModeDirect, coordinatorModeDelegated)
+	}
+	if md != nil {
+		for _, k := range md.Undecoded() {
+			if len(k) > 1 && k[0] == "delegated" {
+				return fmt.Errorf("[delegated] unknown setting %q", strings.Join(k[1:], "."))
+			}
+		}
+	}
+	d := c.Delegated
+	if d.FrontAgent != "" && (strings.TrimSpace(d.FrontAgent) != d.FrontAgent || strings.ContainsAny(d.FrontAgent, " \t\r\n/\\\x00")) {
+		return fmt.Errorf("[delegated] front_agent %q must be an agent kind such as pi or claude", d.FrontAgent)
+	}
+	switch d.ExecBackend {
+	case "", execBackendHerdr:
+	case rpcBackend:
+		if c.CoordinatorAgent != "pi" {
+			return fmt.Errorf("[delegated] exec_backend %q runs pi only; coordinator_agent is %q (use %q)", rpcBackend, c.CoordinatorAgent, execBackendHerdr)
+		}
+	default:
+		return fmt.Errorf("[delegated] unknown exec_backend %q (%s or %s)", d.ExecBackend, rpcBackend, execBackendHerdr)
+	}
+	if d.FrontName != "" || c.delegated() {
+		if err := c.validateFrontName(); err != nil {
+			return err
+		}
+	}
+	if d.FrontDir != "" {
+		if err := validateFrontDir(d.FrontDir); err != nil {
+			return err
+		}
+	}
+	if p := d.EscalatePromptSeconds; p != nil && *p < 0 {
+		return fmt.Errorf("[delegated] escalate_prompt_seconds %d is negative; use 0 to escalate approval prompts at once", *p)
+	}
+	return nil
+}
+
+// validateFrontName checks the effective front session name: a configured
+// front_name, or in delegated mode the default derived from coordinator_name.
+func (c Config) validateFrontName() error {
+	name := c.frontName()
+	if len(name) > herdrNameMax || !herdrNameRE.MatchString(name) {
+		return fmt.Errorf("[delegated] front_name %q must start with a lowercase letter and hold only lowercase letters, digits, '-' or '_' (at most %d); set front_name", name, herdrNameMax)
+	}
+	if name == c.CoordinatorName {
+		return fmt.Errorf("[delegated] front_name %q must differ from coordinator_name", name)
+	}
+	return nil
+}
+
+func validateFrontDir(raw string) error {
+	if strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("[delegated] front_dir %q must not have surrounding whitespace", raw)
+	}
+	if strings.ContainsRune(raw, 0) {
+		return errors.New("[delegated] front_dir contains NUL byte")
+	}
+	dir := filepath.Clean(expandHome(raw))
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("[delegated] front_dir %q must be an absolute path or start with ~/", raw)
+	}
+	if dir == filepath.Clean(coordinatorHome()) {
+		return fmt.Errorf("[delegated] front_dir %q must differ from the coordinator's home %s", raw, coordinatorHome())
+	}
+	return nil
 }
 
 const (
@@ -1587,6 +1767,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateForge(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateCoordinatorMode(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateTracker(); err != nil {

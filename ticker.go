@@ -47,6 +47,9 @@ type TickerState struct {
 	// Intervals are the running ticker's, which a config edit since it
 	// started doesn't change: status measures lateness against these.
 	Intervals *Intervals `json:"intervals,omitempty"`
+	// Front tracks the delegated front session's wakeups (pifront.go); nil
+	// in direct mode.
+	Front *FrontWakeState `json:"front,omitempty"`
 }
 
 type Intervals struct {
@@ -1071,6 +1074,12 @@ func (t Ticker) once(st *TickerState) error {
 	t.checkSchedules(allBeads, now)
 	piCoordStatus := t.nudgeCoordinator(st, agents, now)
 	t.triggerInboxRunnerWithStatus(st, agents, piCoordStatus, now)
+	// Delegated mode only: escalate what this tick left human-gated in the
+	// inbox to the front session, clear what got resolved, and wake it.
+	if t.cfg.delegated() {
+		t.syncFrontEvents(alertThreads, now)
+		t.nudgeFront(st, agents, now)
+	}
 	return nil
 }
 

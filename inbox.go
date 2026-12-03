@@ -209,6 +209,14 @@ func reconcileInbox(threads []Thread, show func(string) (Bead, error)) error {
 	if err != nil {
 		return err
 	}
+	_, err = inboxDoneFiles(obsoleteInboxFiles(items, threads, show))
+	return err
+}
+
+// obsoleteInboxFiles is the files of items whose recorded cause is gone, by
+// inboxObsolete against this tick's threads. The delegated front inbox
+// (frontevents.go) clears its decisions by these same rules.
+func obsoleteInboxFiles(items []InboxItem, threads []Thread, show func(string) (Bead, error)) []string {
 	active := make(map[string]Thread, len(threads))
 	for _, th := range threads {
 		active[th.Bead.ID] = th
@@ -232,8 +240,7 @@ func reconcileInbox(threads []Thread, show func(string) (Bead, error)) error {
 			files = append(files, it.File)
 		}
 	}
-	_, err = inboxDoneFiles(files)
-	return err
+	return files
 }
 
 // inboxDoneFiles archives exactly the displayed files. Empty means none, and
