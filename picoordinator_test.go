@@ -182,10 +182,10 @@ func TestPiCoordinatorStatusAndWakeState(t *testing.T) {
 	}
 }
 
-// The delegated front session loads the same extension as every pi: it gets
-// the front wakeup channel beside the coordinator's, and, like the
+// The delegated desk session loads the same extension as every pi: it gets
+// the desk wakeup channel beside the coordinator's, and, like the
 // coordinator, never the worker card tools.
-func TestPiExtensionRegistersFrontChannel(t *testing.T) {
+func TestPiExtensionRegistersDeskChannel(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node unavailable")
@@ -213,7 +213,7 @@ console.log(JSON.stringify({ flags, commands, tools }));
 	if err := os.WriteFile(driver, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, flag := range []string{"--quartermaster-coordinator", "--quartermaster-front"} {
+	for _, flag := range []string{"--quartermaster-coordinator", "--quartermaster-desk"} {
 		cmd := exec.Command("node", driver, ext, flag, "/tmp/qm-test.sock")
 		cmd.Env = append(os.Environ(), "QUARTERMASTER_BEAD=b-42")
 		out, err := cmd.Output()
@@ -224,12 +224,12 @@ console.log(JSON.stringify({ flags, commands, tools }));
 		if err := json.Unmarshal(out, &res); err != nil {
 			t.Fatalf("%s: %v\n%s", flag, err, out)
 		}
-		for _, want := range []string{"quartermaster-coordinator", "quartermaster-front"} {
+		for _, want := range []string{"quartermaster-coordinator", "quartermaster-desk"} {
 			if !slices.Contains(res.Flags, want) {
 				t.Errorf("%s: flag %s not registered: %v", flag, want, res.Flags)
 			}
 		}
-		for _, want := range []string{"quartermaster-inbox-connect", "quartermaster-front-connect"} {
+		for _, want := range []string{"quartermaster-inbox-connect", "quartermaster-desk-connect"} {
 			if !slices.Contains(res.Commands, want) {
 				t.Errorf("%s: command %s not registered: %v", flag, want, res.Commands)
 			}

@@ -11,17 +11,17 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 // receipts are recorded under, the notice the agent sees, and the status
 // label. Both channels share every draft-safety guard below.
 //   coordinator: the whole inbox, for the coordinator (coordinator-inbox.sock)
-//   front: human-gated decisions and delegation results only, for the
-//          delegated front session (front-inbox.sock)
+//   desk: human-gated decisions and delegation results only, for the
+//         delegated desk session (desk-inbox.sock)
 export const coordinatorChannel = Object.freeze({
   messageType: "quartermaster.inbox",
   notice: "[quartermaster ticker: automated, not the user, approves nothing] The inbox has changed. Run `quartermaster context`.",
   label: "inbox",
 });
-export const frontChannel = Object.freeze({
-  messageType: "quartermaster.front",
-  notice: "[quartermaster: human attention needed] Run `quartermaster context --view front`.",
-  label: "front",
+export const deskChannel = Object.freeze({
+  messageType: "quartermaster.desk",
+  notice: "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster context --view desk`.",
+  label: "desk",
 });
 const cursorOK = (v) => typeof v === "string" && /^[0-9]{19}$/.test(v);
 const max = (a, b) => a > b ? a : b;
@@ -465,14 +465,14 @@ export const coordinatorInstall = Object.freeze({
   name: "Coordinator inbox",
   channel: coordinatorChannel,
 });
-export const frontInstall = Object.freeze({
-  flag: "quartermaster-front",
-  flagDescription: "draft-safe front session wakeup socket (delegated coordinator mode)",
-  entryType: "quartermaster.front-inbox",
-  command: "quartermaster-front-connect",
-  commandDescription: "Activate the front session's wakeups on an absolute socket path",
-  name: "Front inbox",
-  channel: frontChannel,
+export const deskInstall = Object.freeze({
+  flag: "quartermaster-desk",
+  flagDescription: "draft-safe desk session wakeup socket (delegated coordinator mode)",
+  entryType: "quartermaster.desk-inbox",
+  command: "quartermaster-desk-connect",
+  commandDescription: "Activate the desk session's wakeups on an absolute socket path",
+  name: "Desk inbox",
+  channel: deskChannel,
 });
 
 function installInboxChannel(pi, spec) {
@@ -511,8 +511,8 @@ export function installCoordinatorInbox(pi) {
   installInboxChannel(pi, coordinatorInstall);
 }
 
-// The delegated front session's wakeups: the same guards, its own socket,
-// receipts (customType quartermaster.front) and notice.
-export function installFrontInbox(pi) {
-  installInboxChannel(pi, frontInstall);
+// The delegated desk session's wakeups: the same guards, its own socket,
+// receipts (customType quartermaster.desk) and notice.
+export function installDeskInbox(pi) {
+  installInboxChannel(pi, deskInstall);
 }

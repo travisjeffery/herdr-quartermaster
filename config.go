@@ -38,10 +38,10 @@ type Config struct {
 	CoordinatorName  string `toml:"coordinator_name"`
 	// CoordinatorMode selects the coordinator topology. "" or "direct" (the
 	// default) runs one interactive coordinator that reads the whole inbox.
-	// "delegated" puts a front session in front of a background coordinator:
-	// the background coordinator works the inbox, and the front session hears
-	// only human-gated decisions and delegation results (frontevents.go,
-	// pifront.go). [delegated] holds that mode's settings.
+	// "delegated" puts a desk session in front of a background coordinator:
+	// the background coordinator works the inbox, and the desk session hears
+	// only human-gated decisions and delegation results (deskevents.go,
+	// pidesk.go). [delegated] holds that mode's settings.
 	CoordinatorMode string          `toml:"coordinator_mode"`
 	Delegated       DelegatedConfig `toml:"delegated"`
 	TickSeconds     int             `toml:"tick_seconds"`
@@ -215,7 +215,7 @@ const (
 	// pane; rpcBackend ("pi-rpc") runs it as a headless pi child.
 	execBackendHerdr = "herdr"
 	// defaultEscalatePromptSeconds is how long a worker's live approval prompt
-	// is left to the background coordinator before it reaches the front.
+	// is left to the background coordinator before it reaches the desk.
 	defaultEscalatePromptSeconds = 60
 	// herdrNameMax bounds a herdr agent name.
 	herdrNameMax = 32
@@ -227,23 +227,23 @@ var herdrNameRE = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 // coordinator_mode = "delegated". Every field is optional, and the section
 // is inert in direct mode (it is still validated, so a typo fails at load).
 type DelegatedConfig struct {
-	// FrontAgent is the agent kind the front session runs (default: the
+	// DeskAgent is the agent kind the desk session runs (default: the
 	// coordinator_agent).
-	FrontAgent string `toml:"front_agent"`
-	// FrontName is the front session's herdr agent name (default:
-	// <coordinator_name>-front). The background coordinator keeps
+	DeskAgent string `toml:"desk_agent"`
+	// DeskName is the desk session's herdr agent name (default:
+	// <coordinator_name>-desk). The background coordinator keeps
 	// coordinator_name.
-	FrontName string `toml:"front_name"`
+	DeskName string `toml:"desk_name"`
 	// ExecBackend runs the background coordinator: "pi-rpc", a headless pi
 	// child (the default when coordinator_agent is pi), or "herdr", a herdr
 	// pane (the default for every other agent kind).
 	ExecBackend string `toml:"exec_backend"`
-	// FrontDir is the front session's working directory (default
-	// <state>/front): an absolute path or one starting with ~/.
-	FrontDir string `toml:"front_dir"`
+	// DeskDir is the desk session's working directory (default
+	// <state>/desk): an absolute path or one starting with ~/.
+	DeskDir string `toml:"desk_dir"`
 	// EscalatePromptSeconds is how long a worker's live approval prompt is
 	// left to the background coordinator, which may answer it within the
-	// dial, before it reaches the front session as decision_needed. A prompt
+	// dial, before it reaches the desk session as decision_needed. A prompt
 	// counting down to an automatic deny escalates at once; 0 escalates every
 	// prompt at once. Default 60.
 	EscalatePromptSeconds *int `toml:"escalate_prompt_seconds"`
@@ -257,24 +257,24 @@ func (c Config) coordinatorMode() string {
 	return c.CoordinatorMode
 }
 
-// delegated reports coordinator_mode = "delegated". Everything the front
-// layer adds (front events, front wakeups) is behind it.
+// delegated reports coordinator_mode = "delegated". Everything the desk
+// layer adds (desk events, desk wakeups) is behind it.
 func (c Config) delegated() bool { return c.CoordinatorMode == coordinatorModeDelegated }
 
-// frontAgent is the agent kind of the delegated front session.
-func (c Config) frontAgent() string {
-	if c.Delegated.FrontAgent != "" {
-		return c.Delegated.FrontAgent
+// deskAgent is the agent kind of the delegated desk session.
+func (c Config) deskAgent() string {
+	if c.Delegated.DeskAgent != "" {
+		return c.Delegated.DeskAgent
 	}
 	return c.CoordinatorAgent
 }
 
-// frontName is the delegated front session's herdr agent name.
-func (c Config) frontName() string {
-	if c.Delegated.FrontName != "" {
-		return c.Delegated.FrontName
+// deskName is the delegated desk session's herdr agent name.
+func (c Config) deskName() string {
+	if c.Delegated.DeskName != "" {
+		return c.Delegated.DeskName
 	}
-	return c.CoordinatorName + "-front"
+	return c.CoordinatorName + "-desk"
 }
 
 // execBackend is how the delegated background coordinator runs.
@@ -288,16 +288,16 @@ func (c Config) execBackend() string {
 	return execBackendHerdr
 }
 
-// frontDir is the delegated front session's working directory.
-func (c Config) frontDir() string {
-	if c.Delegated.FrontDir != "" {
-		return expandHome(c.Delegated.FrontDir)
+// deskDir is the delegated desk session's working directory.
+func (c Config) deskDir() string {
+	if c.Delegated.DeskDir != "" {
+		return expandHome(c.Delegated.DeskDir)
 	}
-	return filepath.Join(stateDir(), "front")
+	return filepath.Join(stateDir(), "desk")
 }
 
 // escalatePromptAfter is how long a live approval prompt stays with the
-// background coordinator before it escalates to the front session.
+// background coordinator before it escalates to the desk session.
 func (c Config) escalatePromptAfter() time.Duration {
 	if p := c.Delegated.EscalatePromptSeconds; p != nil {
 		return time.Duration(max(*p, 0)) * time.Second
@@ -322,8 +322,8 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 		}
 	}
 	d := c.Delegated
-	if d.FrontAgent != "" && (strings.TrimSpace(d.FrontAgent) != d.FrontAgent || strings.ContainsAny(d.FrontAgent, " \t\r\n/\\\x00")) {
-		return fmt.Errorf("[delegated] front_agent %q must be an agent kind such as pi or claude", d.FrontAgent)
+	if d.DeskAgent != "" && (strings.TrimSpace(d.DeskAgent) != d.DeskAgent || strings.ContainsAny(d.DeskAgent, " \t\r\n/\\\x00")) {
+		return fmt.Errorf("[delegated] desk_agent %q must be an agent kind such as pi or claude", d.DeskAgent)
 	}
 	switch d.ExecBackend {
 	case "", execBackendHerdr:
@@ -334,13 +334,13 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 	default:
 		return fmt.Errorf("[delegated] unknown exec_backend %q (%s or %s)", d.ExecBackend, rpcBackend, execBackendHerdr)
 	}
-	if d.FrontName != "" || c.delegated() {
-		if err := c.validateFrontName(); err != nil {
+	if d.DeskName != "" || c.delegated() {
+		if err := c.validateDeskName(); err != nil {
 			return err
 		}
 	}
-	if d.FrontDir != "" {
-		if err := validateFrontDir(d.FrontDir); err != nil {
+	if d.DeskDir != "" {
+		if err := validateDeskDir(d.DeskDir); err != nil {
 			return err
 		}
 	}
@@ -350,32 +350,32 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 	return nil
 }
 
-// validateFrontName checks the effective front session name: a configured
-// front_name, or in delegated mode the default derived from coordinator_name.
-func (c Config) validateFrontName() error {
-	name := c.frontName()
+// validateDeskName checks the effective desk session name: a configured
+// desk_name, or in delegated mode the default derived from coordinator_name.
+func (c Config) validateDeskName() error {
+	name := c.deskName()
 	if len(name) > herdrNameMax || !herdrNameRE.MatchString(name) {
-		return fmt.Errorf("[delegated] front_name %q must start with a lowercase letter and hold only lowercase letters, digits, '-' or '_' (at most %d); set front_name", name, herdrNameMax)
+		return fmt.Errorf("[delegated] desk_name %q must start with a lowercase letter and hold only lowercase letters, digits, '-' or '_' (at most %d); set desk_name", name, herdrNameMax)
 	}
 	if name == c.CoordinatorName {
-		return fmt.Errorf("[delegated] front_name %q must differ from coordinator_name", name)
+		return fmt.Errorf("[delegated] desk_name %q must differ from coordinator_name", name)
 	}
 	return nil
 }
 
-func validateFrontDir(raw string) error {
+func validateDeskDir(raw string) error {
 	if strings.TrimSpace(raw) != raw {
-		return fmt.Errorf("[delegated] front_dir %q must not have surrounding whitespace", raw)
+		return fmt.Errorf("[delegated] desk_dir %q must not have surrounding whitespace", raw)
 	}
 	if strings.ContainsRune(raw, 0) {
-		return errors.New("[delegated] front_dir contains NUL byte")
+		return errors.New("[delegated] desk_dir contains NUL byte")
 	}
 	dir := filepath.Clean(expandHome(raw))
 	if !filepath.IsAbs(dir) {
-		return fmt.Errorf("[delegated] front_dir %q must be an absolute path or start with ~/", raw)
+		return fmt.Errorf("[delegated] desk_dir %q must be an absolute path or start with ~/", raw)
 	}
 	if dir == filepath.Clean(coordinatorHome()) {
-		return fmt.Errorf("[delegated] front_dir %q must differ from the coordinator's home %s", raw, coordinatorHome())
+		return fmt.Errorf("[delegated] desk_dir %q must differ from the coordinator's home %s", raw, coordinatorHome())
 	}
 	return nil
 }

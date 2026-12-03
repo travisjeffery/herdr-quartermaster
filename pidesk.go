@@ -12,68 +12,68 @@ import (
 	"time"
 )
 
-// The delegated front session's wakeup channel. Like the coordinator's
+// The delegated desk session's wakeup channel. Like the coordinator's
 // (picoordinator.go), it carries only a watermark over a durable store — here
-// <state>/front/events — never text, and pi/coordinator.ts delivers it under
+// <state>/desk/events — never text, and pi/coordinator.ts delivers it under
 // the same draft-safety guards, recording each delivery as a custom message
-// of frontMessageType in the session transcript.
+// of deskMessageType in the session transcript.
 const (
-	frontMessageType = "quartermaster.front"
-	frontNotice      = "[quartermaster: human attention needed] Run `quartermaster context --view front`."
-	frontSocketName  = "front-inbox"
+	deskMessageType = "quartermaster.desk"
+	deskNotice      = "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster context --view desk`."
+	deskSocketName  = "desk-inbox"
 )
 
-func piFrontSocket() string { return piControlSocket(frontSocketName) }
+func piDeskSocket() string { return piControlSocket(deskSocketName) }
 
-// FrontWakeState is the ticker's record of front session wakeups. It is nil
+// DeskWakeState is the ticker's record of desk session wakeups. It is nil
 // in direct mode, so state.json is unchanged there.
-type FrontWakeState struct {
-	// LastNudge is the newest front event the front session has a
+type DeskWakeState struct {
+	// LastNudge is the newest desk event the desk session has a
 	// transcript-backed receipt for (pi), or when it was last typed a notice.
 	LastNudge time.Time `json:"last_nudge"`
-	// Ready and Seq track a non-pi front session's idle time, as CoordReady
+	// Ready and Seq track a non-pi desk session's idle time, as CoordReady
 	// and CoordSeq do the coordinator's.
 	Ready time.Time `json:"ready"`
 	Seq   int64     `json:"seq"`
 }
 
-// nudgeFront wakes the delegated front session for new front events. A pi
-// front session is woken only over front-inbox.sock; any other agent kind is
+// nudgeDesk wakes the delegated desk session for new desk events. A pi
+// desk session is woken only over desk-inbox.sock; any other agent kind is
 // typed the notice once it has been idle idle_seconds. Direct mode does
 // nothing.
-func (t Ticker) nudgeFront(st *TickerState, agents map[string]Agent, now time.Time) *piCoordinatorStatus {
+func (t Ticker) nudgeDesk(st *TickerState, agents map[string]Agent, now time.Time) *piCoordinatorStatus {
 	if !t.cfg.delegated() {
 		return nil
 	}
-	if st.Front == nil {
-		st.Front = &FrontWakeState{}
+	if st.Desk == nil {
+		st.Desk = &DeskWakeState{}
 	}
-	fw := st.Front
-	front, ok := agents[t.cfg.frontName()]
+	fw := st.Desk
+	desk, ok := agents[t.cfg.deskName()]
 	if !ok {
 		fw.Ready = time.Time{}
 		return nil
 	}
 	// Pi owns its editor/UI readiness. Never infer an empty draft from an
 	// idle process, and never fall back to terminal input for a pi.
-	if front.Session.Agent == "pi" || (front.Session.Agent == "" && t.cfg.frontAgent() == "pi") {
+	if desk.Session.Agent == "pi" || (desk.Session.Agent == "" && t.cfg.deskAgent() == "pi") {
 		if t.cfg.Nudge {
-			return t.nudgePiFront(fw, front, now)
+			return t.nudgePiDesk(fw, desk, now)
 		}
 		return nil
 	}
-	if !agentReady(&front) {
+	if !agentReady(&desk) {
 		fw.Ready = time.Time{}
-	} else if fw.Ready.IsZero() || front.Seq != fw.Seq {
+	} else if fw.Ready.IsZero() || desk.Seq != fw.Seq {
 		fw.Ready = now
 	}
-	fw.Seq = front.Seq
+	fw.Seq = desk.Seq
 	if !t.cfg.Nudge || fw.Ready.IsZero() || now.Sub(fw.Ready) < t.cfg.idle() {
 		return nil
 	}
-	items, err := readFrontEvents()
+	items, err := readDeskEvents()
 	if err != nil {
-		t.log.Printf("front inbox: %v", err)
+		t.log.Printf("desk inbox: %v", err)
 		return nil
 	}
 	fresh := 0
@@ -85,8 +85,8 @@ func (t Ticker) nudgeFront(st *TickerState, agents map[string]Agent, now time.Ti
 	if fresh == 0 {
 		return nil
 	}
-	if err := t.herdr.Prompt(front.PaneID, frontNotice); err != nil {
-		t.log.Printf("front nudge: %v", err)
+	if err := t.herdr.Prompt(desk.PaneID, deskNotice); err != nil {
+		t.log.Printf("desk nudge: %v", err)
 		return nil
 	}
 	fw.LastNudge = now
@@ -94,17 +94,17 @@ func (t Ticker) nudgeFront(st *TickerState, agents map[string]Agent, now time.Ti
 	return nil
 }
 
-// nudgePiFront hands a live local pi front session the newest pending front
+// nudgePiDesk hands a live local pi desk session the newest pending desk
 // event's watermark and advances only on a verified, transcript-backed
 // receipt, exactly as nudgePiCoordinator does for the coordinator inbox.
-func (t Ticker) nudgePiFront(fw *FrontWakeState, front Agent, now time.Time) *piCoordinatorStatus {
-	if !isLocalPi(&front) || front.Session.Kind != "path" || !filepath.IsAbs(front.Session.Value) {
+func (t Ticker) nudgePiDesk(fw *DeskWakeState, desk Agent, now time.Time) *piCoordinatorStatus {
+	if !isLocalPi(&desk) || desk.Session.Kind != "path" || !filepath.IsAbs(desk.Session.Value) {
 		// Unknown identity is not permission to type into a terminal.
 		return nil
 	}
-	items, err := readFrontEvents()
+	items, err := readDeskEvents()
 	if err != nil {
-		t.log.Printf("front inbox: %v", err)
+		t.log.Printf("desk inbox: %v", err)
 		return nil
 	}
 	latest := fw.LastNudge
@@ -113,22 +113,22 @@ func (t Ticker) nudgePiFront(fw *FrontWakeState, front Agent, now time.Time) *pi
 			latest = e.At
 		}
 	}
-	c, ok := piControlFor(frontSocketName)
+	c, ok := piControlFor(deskSocketName)
 	if !ok {
 		return nil
-	} // events remain in the durable front inbox, even across restart
+	} // events remain in the durable desk inbox, even across restart
 	// A status request does not enqueue a message or start a model turn.
-	req := piRequest{Op: "inbox_status", Session: front.Session.Value}
+	req := piRequest{Op: "inbox_status", Session: desk.Session.Value}
 	if latest.After(fw.LastNudge) && !latest.After(now) {
 		req.Op, req.Through = "inbox", fmt.Sprintf("%019d", latest.UnixNano())
 	}
 	res, err := c.call(req)
 	if err != nil {
-		t.log.Printf("front inbox retained: %v", err)
+		t.log.Printf("desk inbox retained: %v", err)
 		return nil
 	}
-	if res.Session != front.Session.Value {
-		t.log.Printf("front inbox: session mismatch")
+	if res.Session != desk.Session.Value {
+		t.log.Printf("desk inbox: session mismatch")
 		return nil
 	}
 	status := piCoordinatorStatusFromResponse(res)
@@ -143,12 +143,12 @@ func (t Ticker) nudgePiFront(fw *FrontWakeState, front Agent, now time.Time) *pi
 	if !ack.After(fw.LastNudge) {
 		return status
 	}
-	// Require an exact durable front event (pending or done), a nonfuture
+	// Require an exact durable desk event (pending or done), a nonfuture
 	// watermark, and the receipt in the authenticated response's exact
 	// session. Never trust a bare cursor, a maximum timestamp, or acceptance.
 	if ns <= 0 || fmt.Sprintf("%019d", ns) != res.Ack || ack.After(now) ||
-		!frontEventExists(res.Ack, ack) || !piReceiptExists(front.Session.Value, frontMessageType, res.Ack) {
-		t.log.Printf("front inbox: unverified acknowledgement retained")
+		!deskEventExists(res.Ack, ack) || !piReceiptExists(desk.Session.Value, deskMessageType, res.Ack) {
+		t.log.Printf("desk inbox: unverified acknowledgement retained")
 		return status
 	}
 	fw.LastNudge = ack
@@ -196,28 +196,28 @@ func piReceiptExists(session, customType, cursor string) bool {
 	return false
 }
 
-// syncFrontEvents is the ticker's delegated-mode front inbox pass: escalate
+// syncDeskEvents is the ticker's delegated-mode desk inbox pass: escalate
 // new human-gated inbox items, then archive decisions whose cause is gone.
-func (t Ticker) syncFrontEvents(threads []Thread, now time.Time) {
+func (t Ticker) syncDeskEvents(threads []Thread, now time.Time) {
 	if !t.cfg.delegated() {
 		return
 	}
 	items, err := readInbox()
 	if err != nil {
-		t.log.Printf("front inbox: %v", err)
+		t.log.Printf("desk inbox: %v", err)
 		return
 	}
-	tap := func(th Thread, e FrontEvent) []FrontTapLink {
-		return frontTapLinks(t.cfg, th, e, now, t.log.Printf)
+	tap := func(th Thread, e DeskEvent) []DeskTapLink {
+		return deskTapLinks(t.cfg, th, e, now, t.log.Printf)
 	}
-	wrote, err := routeFrontEvents(t.cfg, threads, items, now, tap)
+	wrote, err := routeDeskEvents(t.cfg, threads, items, now, tap)
 	if err != nil {
-		t.log.Printf("front inbox: %v", err)
+		t.log.Printf("desk inbox: %v", err)
 	}
 	for _, f := range wrote {
-		t.log.Printf("front inbox: escalated %s", f)
+		t.log.Printf("desk inbox: escalated %s", f)
 	}
-	if _, err := reconcileFrontEvents(threads, t.beads.Show); err != nil {
-		t.log.Printf("front inbox reconciliation: %v", err)
+	if _, err := reconcileDeskEvents(threads, t.beads.Show); err != nil {
+		t.log.Printf("desk inbox reconciliation: %v", err)
 	}
 }

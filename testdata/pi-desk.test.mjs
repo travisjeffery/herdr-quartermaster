@@ -1,4 +1,4 @@
-// The delegated front session's wakeup channel is the coordinator inbox
+// The delegated desk session's wakeup channel is the coordinator inbox
 // transport with its own message type, notice and status label. These
 // fixtures exercise that channel through the same production policy.
 import { describe, test } from "node:test";
@@ -10,9 +10,9 @@ import net from "node:net";
 import {
   coordinatorInbox,
   coordinatorChannel,
-  frontChannel,
+  deskChannel,
   installCoordinatorInbox,
-  installFrontInbox,
+  installDeskInbox,
 } from "../pi/coordinator.ts";
 
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -20,8 +20,8 @@ async function until(fn, tries = 500) { for (let i = 0; i < tries; i++) { if (fn
 const fastOpts = { quietWindowMs: 60, pollMs: 15, preflightTimeoutMs: 1000, flightGraceMs: 120 };
 const cursor = (n) => String(1700000000000000000n + BigInt(n));
 
-function fixture({ channel = frontChannel, root = mkdtempSync(path.join(tmpdir(), "qm-front-")), seed = [] } = {}) {
-  const sock = path.join(root, "front-inbox.sock"), session = path.join(root, "session");
+function fixture({ channel = deskChannel, root = mkdtempSync(path.join(tmpdir(), "qm-desk-")), seed = [] } = {}) {
+  const sock = path.join(root, "desk-inbox.sock"), session = path.join(root, "session");
   writeFileSync(session, seed.map((e) => JSON.stringify(e) + "\n").join(""), { mode: 0o600 });
   const entries = [...seed];
   const handlers = new Map(), messages = [], statuses = new Map();
@@ -75,22 +75,22 @@ async function call(f, req) {
   });
 }
 
-describe("front inbox channel", { concurrency: true }, () => {
-  test("wakes once under quartermaster.front with the front notice and a durable receipt", async () => {
+describe("desk inbox channel", { concurrency: true }, () => {
+  test("wakes once under quartermaster.desk with the desk notice and a durable receipt", async () => {
     const f = fixture();
     try {
       assert.equal((await call(f, { op: "inbox", through: cursor(1) })).ok, true);
       await until(() => f.messages.length === 1);
       const { m, opts } = f.messages[0];
-      assert.equal(m.customType, "quartermaster.front");
-      assert.equal(m.content, "[quartermaster: human attention needed] Run `quartermaster context --view front`.");
+      assert.equal(m.customType, "quartermaster.desk");
+      assert.equal(m.content, "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster context --view desk`.");
       assert.deepEqual(m.details, { session: f.session, through: cursor(1) });
       assert.equal(opts.triggerTurn, true);
       assert.equal(opts.deliverAs, "followUp");
       const receipts = readFileSync(f.session, "utf8").split("\n").filter(Boolean).map(JSON.parse)
-        .filter((e) => e.type === "custom_message" && e.customType === "quartermaster.front");
+        .filter((e) => e.type === "custom_message" && e.customType === "quartermaster.desk");
       assert.equal(receipts.length, 1);
-      await until(() => f.statuses.get("quartermaster.front") === undefined);
+      await until(() => f.statuses.get("quartermaster.desk") === undefined);
       const status = await call(f, { op: "inbox_status" });
       assert.equal(status.ack, cursor(1));
       assert.equal(status.wake_state, "idle");
@@ -98,19 +98,19 @@ describe("front inbox channel", { concurrency: true }, () => {
       await call(f, { op: "inbox", through: cursor(1) });
       await pause(140);
       assert.equal(f.messages.length, 1);
-      // Only the front channel's status key is ever touched.
+      // Only the desk channel's status key is ever touched.
       assert.ok(!f.statuses.has("quartermaster.inbox"));
     } finally { f.close(); }
   });
 
-  test("a draft, a paste and typing hold the wakeup, with a front status label", async () => {
+  test("a draft, a paste and typing hold the wakeup, with a desk status label", async () => {
     const f = fixture();
     try {
       f.type("half a thought");
       await call(f, { op: "inbox", through: cursor(2) });
       await pause(140);
       assert.equal(f.messages.length, 0);
-      assert.equal(f.statuses.get("quartermaster.front"), "front: pending");
+      assert.equal(f.statuses.get("quartermaster.desk"), "desk: pending");
       assert.equal((await call(f, { op: "inbox_status" })).wake_state, "draft");
       assert.equal(f.model.text, "half a thought");
 
@@ -121,7 +121,7 @@ describe("front inbox channel", { concurrency: true }, () => {
 
       f.type("\x1b[201~"); f.model.text = "";
       await until(() => f.messages.length === 1);
-      assert.equal(f.messages[0].m.customType, "quartermaster.front");
+      assert.equal(f.messages[0].m.customType, "quartermaster.desk");
     } finally { f.close(); }
   });
 
@@ -143,12 +143,12 @@ describe("front inbox channel", { concurrency: true }, () => {
       f.model.idle = true;
       f.emit("agent_settled");
       await until(() => f.messages.length === 1);
-      assert.equal(f.messages[0].m.customType, "quartermaster.front");
+      assert.equal(f.messages[0].m.customType, "quartermaster.desk");
     } finally { f.close(); }
   });
 
-  test("a coordinator-channel receipt never certifies a front delivery", async () => {
-    const root = mkdtempSync(path.join(tmpdir(), "qm-front-"));
+  test("a coordinator-channel receipt never certifies a desk delivery", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "qm-desk-"));
     const session = path.join(root, "session");
     const f = fixture({ root, seed: [{ type: "custom_message", customType: "quartermaster.inbox", details: { session, through: cursor(4) } }] });
     try {
@@ -157,8 +157,8 @@ describe("front inbox channel", { concurrency: true }, () => {
       f.model.hold = true;
       await call(f, { op: "inbox", through: cursor(4) });
       await until(() => f.messages.length === 1);
-      assert.equal(f.messages[0].m.customType, "quartermaster.front");
-      await until(() => f.statuses.get("quartermaster.front") === "front: delivery error (retained)");
+      assert.equal(f.messages[0].m.customType, "quartermaster.desk");
+      await until(() => f.statuses.get("quartermaster.desk") === "desk: delivery error (retained)");
       const held = await call(f, { op: "inbox_status" });
       assert.equal(held.ack, "");
       assert.equal(held.queued, true);
@@ -188,8 +188,8 @@ describe("front inbox channel", { concurrency: true }, () => {
       assert.equal(res.ok, false);
       assert.equal(f.messages.length, 0);
     } finally { f.close(); }
-    const root = mkdtempSync(path.join(tmpdir(), "qm-front-"));
-    assert.throws(() => fixture({ root, channel: { messageType: "quartermaster.front", notice: "", label: "front" } }), /channel/);
+    const root = mkdtempSync(path.join(tmpdir(), "qm-desk-"));
+    assert.throws(() => fixture({ root, channel: { messageType: "quartermaster.desk", notice: "", label: "desk" } }), /channel/);
   });
 
   test("installers register both launch flags and connect commands", () => {
@@ -200,9 +200,9 @@ describe("front inbox channel", { concurrency: true }, () => {
       on: (name) => events.push(name),
     };
     installCoordinatorInbox(pi);
-    installFrontInbox(pi);
-    assert.deepEqual(flags, [["quartermaster-coordinator", "string", ""], ["quartermaster-front", "string", ""]]);
-    assert.deepEqual(commands, ["quartermaster-inbox-connect", "quartermaster-front-connect"]);
+    installDeskInbox(pi);
+    assert.deepEqual(flags, [["quartermaster-coordinator", "string", ""], ["quartermaster-desk", "string", ""]]);
+    assert.deepEqual(commands, ["quartermaster-inbox-connect", "quartermaster-desk-connect"]);
     assert.deepEqual(events, ["session_start", "session_start"]);
   });
 });

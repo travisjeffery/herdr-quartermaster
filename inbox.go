@@ -214,8 +214,8 @@ func reconcileInbox(threads []Thread, show func(string) (Bead, error)) error {
 }
 
 // obsoleteInboxFiles is the files of items whose recorded cause is gone, by
-// inboxObsolete against this tick's threads. The delegated front inbox
-// (frontevents.go) clears its decisions by these same rules.
+// inboxObsolete against this tick's threads. The delegated desk inbox
+// (deskevents.go) clears its decisions by these same rules.
 func obsoleteInboxFiles(items []InboxItem, threads []Thread, show func(string) (Bead, error)) []string {
 	active := make(map[string]Thread, len(threads))
 	for _, th := range threads {

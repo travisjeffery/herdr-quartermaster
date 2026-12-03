@@ -66,7 +66,7 @@ import {
   guardAutoresearchRunExperiment,
   shouldSkipBdPrimeOnCompact,
 } from "./autoresearch.ts";
-import { installCoordinatorInbox, installFrontInbox } from "./coordinator.ts";
+import { installCoordinatorInbox, installDeskInbox } from "./coordinator.ts";
 import {
   decideRoute,
   formatVirtualModelName,
@@ -251,8 +251,8 @@ function runQuartermasterCard(args: string[], payload: unknown): any {
 
 function registerWorkerCardTools(pi: any) {
   if (typeof pi.registerTool !== "function") return;
-  // Neither the coordinator nor the delegated front session is a worker.
-  const isCoordinator = ["quartermaster-coordinator", "quartermaster-front"].some(
+  // Neither the coordinator nor the delegated desk session is a worker.
+  const isCoordinator = ["quartermaster-coordinator", "quartermaster-desk"].some(
     (flag) => hasArgvFlag("--" + flag) || (typeof pi.getFlag === "function" && Boolean(pi.getFlag(flag))),
   );
   if (isCoordinator) return;
@@ -511,7 +511,7 @@ function registerWorkerCardTools(pi: any) {
 
 export default function (pi) {
   installCoordinatorInbox(pi);
-  installFrontInbox(pi);
+  installDeskInbox(pi);
   pi.registerFlag("quartermaster-control", {
     description: "unix socket quartermaster talks to this worker on (set by quartermaster)",
     type: "string",
