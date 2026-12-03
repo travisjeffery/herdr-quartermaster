@@ -842,6 +842,9 @@ func TestLoadConfigCoordinatorModeValidation(t *testing.T) {
 		if got := cfg.escalatePromptAfter(); got != defaultEscalatePromptSeconds*time.Second {
 			t.Fatalf("escalatePromptAfter() = %v", got)
 		}
+		if got := cfg.escalateNeedsMeAfter(); got != defaultEscalateNeedsMeSeconds*time.Second {
+			t.Fatalf("escalateNeedsMeAfter() = %v", got)
+		}
 	})
 
 	t.Run("explicit direct matches omitted", func(t *testing.T) {
@@ -892,6 +895,7 @@ desk_name = "qm-desk"
 exec_backend = "herdr"
 desk_dir = "~/qm-desk"
 escalate_prompt_seconds = 0
+escalate_needs_me_seconds = 120
 `)
 		cfg, err := loadConfig()
 		if err != nil {
@@ -905,6 +909,9 @@ escalate_prompt_seconds = 0
 		}
 		if cfg.escalatePromptAfter() != 0 {
 			t.Fatalf("escalatePromptAfter() = %v, want 0", cfg.escalatePromptAfter())
+		}
+		if cfg.escalateNeedsMeAfter() != 2*time.Minute {
+			t.Fatalf("escalateNeedsMeAfter() = %v, want 2m", cfg.escalateNeedsMeAfter())
 		}
 	})
 
@@ -928,20 +935,21 @@ escalate_prompt_seconds = 0
 		toml string
 		want string
 	}{
-		"unknown mode":             {"coordinator_mode = \"layered\"\n", "unknown coordinator_mode"},
-		"uppercase mode":           {"coordinator_mode = \"Delegated\"\n", "unknown coordinator_mode"},
-		"unknown exec backend":     {"[delegated]\nexec_backend = \"tmux\"\n", "unknown exec_backend"},
-		"pi-rpc without pi":        {"coordinator_agent = \"claude\"\n[delegated]\nexec_backend = \"pi-rpc\"\n", "runs pi only"},
-		"desk agent with a space":  {"[delegated]\ndesk_agent = \"pi --x\"\n", "desk_agent"},
-		"desk agent path":          {"[delegated]\ndesk_agent = \"../pi\"\n", "desk_agent"},
-		"desk name uppercase":      {"[delegated]\ndesk_name = \"Desk\"\n", "desk_name"},
-		"desk name too long":       {"[delegated]\ndesk_name = \"" + strings.Repeat("f", herdrNameMax+1) + "\"\n", "desk_name"},
-		"desk name is coordinator": {"coordinator_mode = \"delegated\"\n[delegated]\ndesk_name = \"quartermaster\"\n", "must differ from coordinator_name"},
-		"relative desk dir":        {"[delegated]\ndesk_dir = \"desk\"\n", "absolute path or start with ~/"},
-		"bare tilde desk dir":      {"[delegated]\ndesk_dir = \"~\"\n", "absolute path or start with ~/"},
-		"whitespace desk dir":      {"[delegated]\ndesk_dir = \" /tmp/desk \"\n", "surrounding whitespace"},
-		"negative escalation":      {"[delegated]\nescalate_prompt_seconds = -1\n", "negative"},
-		"unknown delegated key":    {"[delegated]\nexec_backed = \"herdr\"\n", "unknown setting \"exec_backed\""},
+		"unknown mode":               {"coordinator_mode = \"layered\"\n", "unknown coordinator_mode"},
+		"uppercase mode":             {"coordinator_mode = \"Delegated\"\n", "unknown coordinator_mode"},
+		"unknown exec backend":       {"[delegated]\nexec_backend = \"tmux\"\n", "unknown exec_backend"},
+		"pi-rpc without pi":          {"coordinator_agent = \"claude\"\n[delegated]\nexec_backend = \"pi-rpc\"\n", "runs pi only"},
+		"desk agent with a space":    {"[delegated]\ndesk_agent = \"pi --x\"\n", "desk_agent"},
+		"desk agent path":            {"[delegated]\ndesk_agent = \"../pi\"\n", "desk_agent"},
+		"desk name uppercase":        {"[delegated]\ndesk_name = \"Desk\"\n", "desk_name"},
+		"desk name too long":         {"[delegated]\ndesk_name = \"" + strings.Repeat("f", herdrNameMax+1) + "\"\n", "desk_name"},
+		"desk name is coordinator":   {"coordinator_mode = \"delegated\"\n[delegated]\ndesk_name = \"quartermaster\"\n", "must differ from coordinator_name"},
+		"relative desk dir":          {"[delegated]\ndesk_dir = \"desk\"\n", "absolute path or start with ~/"},
+		"bare tilde desk dir":        {"[delegated]\ndesk_dir = \"~\"\n", "absolute path or start with ~/"},
+		"whitespace desk dir":        {"[delegated]\ndesk_dir = \" /tmp/desk \"\n", "surrounding whitespace"},
+		"negative escalation":        {"[delegated]\nescalate_prompt_seconds = -1\n", "negative"},
+		"negative needs_me deadline": {"[delegated]\nescalate_needs_me_seconds = -1\n", "escalate_needs_me_seconds -1 is negative"},
+		"unknown delegated key":      {"[delegated]\nexec_backed = \"herdr\"\n", "unknown setting \"exec_backed\""},
 	}
 	for name, tc := range invalid {
 		t.Run("reject/"+name, func(t *testing.T) {

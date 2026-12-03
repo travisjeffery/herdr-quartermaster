@@ -75,7 +75,7 @@ func TestDeskEventStoreRoundTrip(t *testing.T) {
 	decision := DeskEvent{
 		Kind: DeskDecisionNeeded, Bead: "task.one", Class: &class, Question: "Ship it?",
 		Options:        []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "No"}},
-		Recommendation: &rec, ExpectHash: "abc123", Reason: deskReasonAboveDial,
+		Recommendation: &rec, ExpectHash: "abc123", Reason: needsMeGateAboveLevel,
 		TapLinks: []DeskTapLink{{Option: 1, Label: "Yes", URL: "http://100.64.0.1:7777/tap/x", Expires: t0.Add(time.Hour)}},
 		Source:   &DeskEventSource{File: "1-task-one-needs_you.json", Kind: EventNeedsYou, At: t0.Add(-time.Minute)},
 		At:       t0, Clears: &InboxCondition{Kind: "needs_me", Bead: "task.one", Key: "k1"},
@@ -172,158 +172,343 @@ func TestDeskEventValidation(t *testing.T) {
 	}
 }
 
-func TestDeskNeedsMeHumanGated(t *testing.T) {
-	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := delegatedConfig() // standing level 4
-	cases := []struct {
-		name   string
-		notes  string
-		reason string
-	}{
-		{"within the dial", structuredQuestion(2, true, false), ""},
-		{"at the dial", structuredQuestion(4, true, false), ""},
-		{"run command", "RUN: aws sso login", deskReasonRunCommand},
-		{"run beside a question", structuredQuestion(2, true, false) + "RUN: make deploy\n", deskReasonRunCommand},
-		{"free text", "QUESTION: what should the banner say?", deskReasonUnstructured},
-		{"critical", structuredQuestion(2, true, true), deskReasonCritical},
-		{"no class", structuredQuestion(-1, true, false), deskReasonNoClass},
-		{"no recommendation", structuredQuestion(2, false, false), deskReasonNoRecommendation},
-		{"above the dial", structuredQuestion(6, true, false), deskReasonAboveDial},
-		{"above standing", structuredQuestion(8, true, false), deskReasonAboveStanding},
-	}
-	for _, tc := range cases {
-		reason, gated := needsMeHumanGated(cfg, Bead{ID: "b-1", Status: StatusNeedsMe, Notes: tc.notes})
-		if reason != tc.reason || gated != (tc.reason != "") {
-			t.Errorf("%s: needsMeHumanGated = %q, %v; want %q", tc.name, reason, gated, tc.reason)
-		}
-	}
+func liveInput(threads ...Thread) deskRouteInput {
+	return deskRouteInput{threads: threads}
 }
 
-func TestRouteDeskEventsOnlyHumanGated(t *testing.T) {
+func deskByKey(t *testing.T) map[string]DeskEventItem {
+	t.Helper()
+	items, err := readDeskEvents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]DeskEventItem{}
+	for _, it := range items {
+		if it.Kind != DeskDecisionNeeded {
+			continue
+		}
+		if _, dup := out[it.Key]; dup {
+			t.Fatalf("decision %s escalated twice", it.Key)
+		}
+		out[it.Key] = it
+	}
+	return out
+}
+
+func TestRouteDeskEventsFromLiveState(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig()
-	now := t0.Add(10 * time.Minute)
+	start := t0
+	promptAfter := cfg.promptDebounce() + cfg.escalatePromptAfter()
+	working := needsMeThread("working-1", "RUN: make deploy")
+	working.Agent = &Agent{Status: "working"} // still in the turn that asked
+	unknown := promptThread("unknown-1", "h-unknown", "")
+	unknown.AgentUnknown = true
 	threads := []Thread{
 		needsMeThread("run-1", "RUN: aws sso login --profile admin"),
 		needsMeThread("dial-1", structuredQuestion(6, true, false)),
+		needsMeThread("crit-1", structuredQuestion(2, true, true)),
 		needsMeThread("ok-1", structuredQuestion(2, true, false)),
-		promptThread("prompt-old", "h-old", ""),
-		promptThread("prompt-new", "h-new", ""),
+		promptThread("prompt-1", "h-1", ""),
 		promptThread("deny-1", "h-deny", "29 seconds"),
-		{Bead: Bead{ID: "pr-1", Status: StatusInProgress}},
-	}
-	var items []InboxItem
-	add := func(th Thread, kind EventKind, at time.Time) {
-		it := inboxFixture(t, Event{Bead: th.Bead.ID, Kind: kind, Summary: string(kind) + " " + th.Bead.ID, At: at, Clears: eventCondition(th, kind)})
-		items = append(items, it)
-	}
-	for _, th := range threads[:3] {
-		add(th, EventNeedsYou, t0)
-	}
-	add(threads[3], EventNeedsYou, now.Add(-2*time.Minute))
-	add(threads[4], EventNeedsYou, now.Add(-10*time.Second))
-	add(threads[5], EventNeedsYou, now.Add(-time.Second))
-	add(threads[6], EventBreaker, t0.Add(time.Second))
-	add(threads[6], EventUnsafeAutoMerge, t0.Add(2*time.Second))
-	add(Thread{}, EventLeaseExpired, t0.Add(3*time.Second))
-	// Routine churn never reaches the desk session.
-	for i, kind := range []EventKind{EventMerged, "closed", EventReadyForReview, EventReviewBump, EventOrphanFinish, EventReviewPassed, EventUnblocked, EventFailing, EventReady, EventFinished, EventAgentGone, EventReviewNeeded, EventReviewFeedback, EventCouncilDone, EventLikelyStale, EventAutoClosed, EventScheduleDue} {
-		add(threads[6], kind, t0.Add(time.Duration(10+i)*time.Second))
-	}
-	all, err := readInbox()
-	if err != nil {
-		t.Fatal(err)
+		{Bead: Bead{ID: "blocked-1", Status: StatusInProgress}, Agent: &Agent{Status: "blocked"}},
+		{Bead: Bead{ID: "busy-1", Status: StatusInProgress}, Agent: &Agent{Status: "working"}},
+		working,
+		unknown,
 	}
 	var tapped []string
-	tap := func(th Thread, e DeskEvent) []DeskTapLink {
+	in := liveInput(threads...)
+	in.tap = func(th Thread, e DeskEvent) []DeskTapLink {
 		tapped = append(tapped, th.Bead.ID)
 		return []DeskTapLink{{Option: 1, Label: "Yes", URL: "http://tap/" + th.Bead.ID}}
 	}
-	wrote, err := routeDeskEvents(cfg, threads, all, now, tap)
-	if err != nil {
+	// No inbox item exists for any of these: decisions come from live state.
+	if _, err := routeDeskEvents(cfg, in, start); err != nil {
 		t.Fatal(err)
 	}
-	desk, err := readDeskEvents()
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]DeskEventItem{}
-	for _, it := range desk {
-		if it.Kind != DeskDecisionNeeded || it.Source == nil {
-			t.Fatalf("unexpected desk event %+v", it)
-		}
-		got[it.Bead+"/"+string(it.Source.Kind)] = it
-	}
+	got := deskByKey(t)
 	want := map[string]string{
-		"run-1/needs_you":        deskReasonRunCommand,
-		"dial-1/needs_you":       deskReasonAboveDial,
-		"prompt-old/needs_you":   deskReasonPrompt,
-		"deny-1/needs_you":       deskReasonClassifierDenial,
-		"pr-1/breaker_tripped":   deskReasonBreakerTripped,
-		"pr-1/unsafe_auto_merge": deskReasonUnsafeAutoMerge,
-		"/lease_expired":         deskReasonLeaseExpired,
+		"needs_me|run-1|" + asked(threads[0].Bead):  needsMeGateRunCommand,
+		"needs_me|dial-1|" + asked(threads[1].Bead): needsMeGateAboveLevel,
+		"needs_me|crit-1|" + asked(threads[2].Bead): needsMeGateCritical,
+		"prompt|deny-1|h-deny":                      deskReasonClassifierDenial,
 	}
-	if len(got) != len(want) || len(wrote) != len(want) {
-		t.Fatalf("routed %d (%v), want %d: %v", len(got), wrote, len(want), keysOf(got))
+	if !slices.Equal(keysOf(got), keysOf(want)) {
+		t.Fatalf("escalated at once %v, want %v", keysOf(got), keysOf(want))
 	}
 	for key, reason := range want {
-		it, ok := got[key]
-		if !ok || it.Reason != reason {
-			t.Errorf("%s: routed %v with reason %q, want %q", key, ok, it.Reason, reason)
-			continue
-		}
-		if d := it.At.Sub(now); d < 0 || d >= time.Microsecond {
-			t.Errorf("%s: At = %v, want the routing time %v", key, it.At, now)
-		}
-		if it.Clears == nil || it.Clears.Bead != it.Bead {
-			t.Errorf("%s: clears = %+v", key, it.Clears)
+		if it := got[key]; it.Reason != reason || !it.At.Equal(start) || it.Clears == nil || it.Clears.Bead != it.Bead || it.Source != nil {
+			t.Errorf("%s = %+v, want reason %q stamped %v", key, it, reason, start)
 		}
 	}
-	if q := got["run-1/needs_you"]; q.Question != "RUN: aws sso login --profile admin" || q.Class != nil {
+	if q := got["needs_me|run-1|"+asked(threads[0].Bead)]; q.Question != "RUN: aws sso login --profile admin" || q.Class != nil {
 		t.Errorf("RUN decision = %+v", q)
 	}
-	dial := got["dial-1/needs_you"]
-	wantHash, _ := parseNeedsMeQuestion(threads[1].Bead.Notes)
-	if dial.Class == nil || *dial.Class != 6 || dial.Recommendation == nil || *dial.Recommendation != 1 ||
-		len(dial.Options) != 2 || dial.ExpectHash != wantHash.Hash || !strings.Contains(dial.Question, "Ship it?") || len(dial.TapLinks) != 1 {
+	dial := got["needs_me|dial-1|"+asked(threads[1].Bead)]
+	q, _ := parseNeedsMeQuestion(threads[1].Bead.Notes)
+	if dial.Class == nil || *dial.Class != 6 || dial.Recommendation == nil || *dial.Recommendation != 1 || len(dial.Options) != 2 ||
+		dial.ExpectHash != q.Hash || dial.Clears.Kind != "needs_me" || dial.Clears.Key != asked(threads[1].Bead) || len(dial.TapLinks) != 1 {
 		t.Errorf("above-dial decision = %+v", dial)
 	}
-	if p := got["prompt-old/needs_you"]; p.ExpectHash != "h-old" || p.Class != nil || !strings.Contains(p.Question, "rm -rf build") || len(p.Options) != 2 {
-		t.Errorf("prompt decision = %+v", p)
-	}
-	if d := got["deny-1/needs_you"]; d.Class == nil || *d.Class != deskClassifierDenialClass || d.ExpectHash != "h-deny" {
+	if d := got["prompt|deny-1|h-deny"]; d.Class == nil || *d.Class != deskClassifierDenialClass || d.ExpectHash != "h-deny" || d.Clears.Kind != "prompt" || d.Clears.Key != "h-deny" {
 		t.Errorf("classifier denial = %+v", d)
 	}
-	if lease := got["/lease_expired"]; lease.Clears.Kind != "manual" {
-		t.Errorf("global lease clears = %+v", lease.Clears)
-	}
-	if slices.Contains(tapped, "pr-1") || !slices.Contains(tapped, "dial-1") {
-		t.Errorf("tap minted for %v", tapped)
-	}
 
-	// Each item escalates once, however many ticks it stays in the inbox.
-	if again, err := routeDeskEvents(cfg, threads, all, now.Add(time.Second), tap); err != nil || len(again) != 0 {
-		t.Fatalf("second pass wrote %v, %v", again, err)
+	// The prompt and the unreadable block wait out the debounce and grace.
+	if wrote, err := routeDeskEvents(cfg, in, start.Add(promptAfter-time.Second)); err != nil || len(wrote) != 0 {
+		t.Fatalf("before the grace wrote %v, %v", wrote, err)
 	}
-	// Once its grace ends, the younger prompt escalates too.
-	later := now.Add(cfg.escalatePromptAfter())
-	again, err := routeDeskEvents(cfg, threads, all, later, tap)
-	if err != nil || len(again) != 1 || !strings.Contains(again[0], "prompt-new") {
-		t.Fatalf("after grace wrote %v, %v", again, err)
+	wrote, err := routeDeskEvents(cfg, in, start.Add(promptAfter))
+	if err != nil || len(wrote) != 2 {
+		t.Fatalf("after the grace wrote %v, %v", wrote, err)
 	}
-	// The routed index forgets items that left the inbox.
-	var keep []InboxItem
-	for _, it := range all {
-		if it.Bead == "run-1" {
-			keep = append(keep, it)
+	got = deskByKey(t)
+	if p := got["prompt|prompt-1|h-1"]; p.Reason != deskReasonPrompt || p.ExpectHash != "h-1" || !strings.Contains(p.Question, "rm -rf build") || len(p.Options) != 2 {
+		t.Errorf("prompt decision = %+v", p)
+	}
+	if b := got["agent_blocked|blocked-1|"]; b.Reason != deskReasonAgentBlocked || b.Clears.Kind != "agent_blocked" {
+		t.Errorf("blocked decision = %+v", b)
+	}
+	// The question the background coordinator may answer reaches the desk
+	// only once its deadline passes unanswered.
+	if wrote, err := routeDeskEvents(cfg, in, start.Add(cfg.escalateNeedsMeAfter()-time.Second)); err != nil || len(wrote) != 0 {
+		t.Fatalf("before the deadline wrote %v, %v", wrote, err)
+	}
+	wrote, err = routeDeskEvents(cfg, in, start.Add(cfg.escalateNeedsMeAfter()))
+	if err != nil || len(wrote) != 1 || !strings.Contains(wrote[0], "ok-1") {
+		t.Fatalf("after the deadline wrote %v, %v", wrote, err)
+	}
+	if ok := deskByKey(t)["needs_me|ok-1|"+asked(threads[3].Bead)]; ok.Reason != deskReasonDeadline || ok.Class == nil || *ok.Class != 2 {
+		t.Errorf("deadline decision = %+v", ok)
+	}
+	// Never: a working agent, a busy worker, an unobserved one, and taps
+	// for decisions with nothing to answer.
+	for _, key := range keysOf(deskByKey(t)) {
+		for _, never := range []string{"busy-1", "working-1", "unknown-1"} {
+			if strings.Contains(key, "|"+never+"|") {
+				t.Errorf("escalated %s", key)
+			}
 		}
 	}
-	if _, err := routeDeskEvents(cfg, threads, keep, later, tap); err != nil {
+	if slices.Contains(tapped, "run-1") || slices.Contains(tapped, "blocked-1") || !slices.Contains(tapped, "dial-1") {
+		t.Errorf("tap minted for %v", tapped)
+	}
+	// Each decision escalates once, however long it stays live.
+	if wrote, err := routeDeskEvents(cfg, in, start.Add(24*time.Hour)); err != nil || len(wrote) != 0 {
+		t.Fatalf("re-escalated %v, %v", wrote, err)
+	}
+}
+
+// The background coordinator archiving a live prompt's inbox item during the
+// grace (an early or bare `quartermaster inbox done`) must not lose it.
+func TestRouteDeskEventsPromptSurvivesArchivedInboxItem(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := delegatedConfig()
+	th := promptThread("p-1", "h-1", "")
+	inboxFixture(t, Event{Bead: "p-1", Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
+	if wrote, err := routeDeskEvents(cfg, liveInput(th), t0); err != nil || len(wrote) != 0 {
+		t.Fatalf("inside the grace wrote %v, %v", wrote, err)
+	}
+	if n, err := inboxDone(nil); err != nil || n != 1 {
+		t.Fatalf("archive = %d, %v", n, err)
+	}
+	after := cfg.promptDebounce() + cfg.escalatePromptAfter()
+	wrote, err := routeDeskEvents(cfg, liveInput(th), t0.Add(after))
+	if err != nil || len(wrote) != 1 {
+		t.Fatalf("archived prompt not escalated: %v, %v", wrote, err)
+	}
+	if got := deskByKey(t)["prompt|p-1|h-1"]; got.ExpectHash != "h-1" {
+		t.Fatalf("escalated %+v", got)
+	}
+	// A replaced prompt is a new decision with a fresh clock.
+	next := promptThread("p-1", "h-2", "")
+	if wrote, err := routeDeskEvents(cfg, liveInput(next), t0.Add(after+time.Second)); err != nil || len(wrote) != 0 {
+		t.Fatalf("replacement escalated early: %v, %v", wrote, err)
+	}
+	if wrote, err := routeDeskEvents(cfg, liveInput(next), t0.Add(2*after+time.Second)); err != nil || len(wrote) != 1 {
+		t.Fatalf("replacement not escalated: %v, %v", wrote, err)
+	}
+}
+
+func TestRouteDeskEventsClocksSurviveRestartAndReset(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := delegatedConfig()
+	five := 300
+	cfg.Delegated.EscalateNeedsMeSeconds = &five
+	th := needsMeThread("ok-1", structuredQuestion(2, true, false))
+	if _, err := routeDeskEvents(cfg, liveInput(th), t0); err != nil {
 		t.Fatal(err)
 	}
-	r, err := loadDeskRouted()
-	if err != nil || len(r.Routed) != 1 {
-		t.Fatalf("routed index = %+v, %v", r, err)
+	// The first-seen time is durable: a restarted ticker keeps the clock.
+	mem, err := loadDeskEscalations()
+	if err != nil || len(mem.Seen) != 1 {
+		t.Fatalf("escalations = %+v, %v", mem, err)
+	}
+	if wrote, _ := routeDeskEvents(cfg, liveInput(th), t0.Add(4*time.Minute)); len(wrote) != 0 {
+		t.Fatalf("escalated before the configured deadline: %v", wrote)
+	}
+	// Answered in time: the clock is forgotten, and a new question starts
+	// its own.
+	answered := th
+	answered.Bead.Status = StatusInProgress
+	if _, err := routeDeskEvents(cfg, liveInput(answered), t0.Add(4*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if mem, _ := loadDeskEscalations(); len(mem.Seen) != 0 || len(mem.Routed) != 0 {
+		t.Fatalf("resolved decision kept: %+v", mem)
+	}
+	again := needsMeThread("ok-1", structuredQuestion(2, true, false)+"\nQUESTION: And the docs? Recommendation: 2\nOPTIONS:\n1. Now\n2. Later\nCLASS: 1\n")
+	if wrote, _ := routeDeskEvents(cfg, liveInput(again), t0.Add(6*time.Minute)); len(wrote) != 0 {
+		t.Fatalf("new question inherited the old clock: %v", wrote)
+	}
+	if wrote, _ := routeDeskEvents(cfg, liveInput(again), t0.Add(11*time.Minute)); len(wrote) != 1 {
+		t.Fatalf("new question missed its deadline: %v", wrote)
+	}
+	// 0 escalates every question at once.
+	zero := 0
+	cfg.Delegated.EscalateNeedsMeSeconds = &zero
+	other := needsMeThread("ok-2", structuredQuestion(1, true, false))
+	if wrote, _ := routeDeskEvents(cfg, liveInput(other), t0.Add(time.Hour)); len(wrote) != 1 {
+		t.Fatalf("escalate_needs_me_seconds = 0 waited: %v", wrote)
+	}
+}
+
+func TestRouteDeskEventsSkipsSnoozedAndUnobserved(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := delegatedConfig()
+	snoozed := needsMeThread("s-1", "RUN: make deploy")
+	in := liveInput(snoozed)
+	in.snoozes = SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{"s-1": {Until: t0.Add(time.Hour), CreatedAt: t0}}}
+	if wrote, err := routeDeskEvents(cfg, in, t0); err != nil || len(wrote) != 0 {
+		t.Fatalf("snoozed question escalated: %v, %v", wrote, err)
+	}
+	if wrote, _ := routeDeskEvents(cfg, in, t0.Add(2*time.Hour)); len(wrote) != 1 {
+		t.Fatalf("question not escalated once the snooze ended: %v", wrote)
+	}
+	// A prompt whose worker partial discovery missed keeps its clock.
+	p := promptThread("p-1", "h-1", "")
+	if _, err := routeDeskEvents(cfg, liveInput(p), t0); err != nil {
+		t.Fatal(err)
+	}
+	missed := p
+	missed.AgentUnknown = true
+	if _, err := routeDeskEvents(cfg, liveInput(missed), t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if mem, _ := loadDeskEscalations(); mem.Seen["prompt|p-1|h-1"] != t0 {
+		t.Fatalf("unobserved worker lost its clock: %+v", mem.Seen)
+	}
+	if wrote, _ := routeDeskEvents(cfg, liveInput(p), t0.Add(cfg.promptDebounce()+cfg.escalatePromptAfter())); len(wrote) != 1 {
+		t.Fatalf("prompt not escalated on its original clock: %v", wrote)
+	}
+}
+
+// A lost save of the router's memory must not escalate a decision twice:
+// the pending desk event's key deduplicates it, unkeyed blocks included.
+func TestRouteDeskEventsDeduplicatesAcrossLostMemory(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := delegatedConfig()
+	blocked := Thread{Bead: Bead{ID: "b-1", Status: StatusInProgress}, Agent: &Agent{Status: "blocked"}}
+	run := needsMeThread("r-1", "RUN: make deploy")
+	in := liveInput(blocked, run)
+	if _, err := routeDeskEvents(cfg, in, t0); err != nil {
+		t.Fatal(err)
+	}
+	late := t0.Add(cfg.promptDebounce() + cfg.escalatePromptAfter())
+	if wrote, err := routeDeskEvents(cfg, in, late); err != nil || len(wrote) != 1 {
+		t.Fatalf("blocked worker not escalated: %v, %v", wrote, err)
+	}
+	if err := os.Remove(deskEscalationsPath()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if wrote, err := routeDeskEvents(cfg, in, late.Add(time.Duration(i+1)*time.Hour)); err != nil || len(wrote) != 0 {
+			t.Fatalf("re-escalated after losing memory: %v, %v", wrote, err)
+		}
+	}
+	if got := deskByKey(t); len(got) != 2 {
+		t.Fatalf("desk = %v", keysOf(got))
+	}
+}
+
+func TestRouteDeskEventsAlertsIncludingArchived(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := delegatedConfig()
+	now := t0.Add(time.Hour)
+	open := Thread{Bead: Bead{ID: "pr-1", Status: StatusInProgress}}
+	inboxFixture(t, Event{Bead: "pr-1", Kind: EventBreaker, Summary: "breaker tripped", At: now.Add(-time.Minute)})
+	inboxFixture(t, Event{Bead: "", Kind: EventLeaseExpired, Summary: "lease expired", At: now.Add(-2 * time.Minute)})
+	unsafe := inboxFixture(t, Event{Bead: "pr-1", Kind: EventUnsafeAutoMerge, Summary: "unsafe auto-merge", At: now.Add(-3 * time.Minute)})
+	inboxFixture(t, Event{Bead: "pr-1", Kind: EventBreaker, Summary: "old breaker", At: now.Add(-48 * time.Hour)})
+	inboxFixture(t, Event{Bead: "gone-1", Kind: EventBreaker, Summary: "closed bead", At: now.Add(-time.Minute)})
+	// Routine churn never reaches the desk, archived or not.
+	for i, kind := range []EventKind{EventMerged, "closed", EventReadyForReview, EventReviewBump, EventOrphanFinish, EventReviewPassed, EventUnblocked, EventFailing, EventReady, EventFinished, EventAgentGone, EventReviewNeeded, EventReviewFeedback, EventCouncilDone, EventLikelyStale, EventAutoClosed, EventScheduleDue, EventNeedsYou} {
+		inboxFixture(t, Event{Bead: "pr-1", Kind: kind, At: now.Add(-time.Duration(10+i) * time.Second)})
+	}
+	pending, _ := readInbox()
+	// The background coordinator archives everything before the desk looks.
+	if _, err := inboxDone(nil); err != nil {
+		t.Fatal(err)
+	}
+	if items, _ := readInbox(); len(items) != 0 {
+		t.Fatalf("inbox not archived: %v", items)
+	}
+	alerts := deskAlertItems(nil, now)
+	if len(alerts) != 4 {
+		t.Fatalf("archived alerts in the window = %+v", alerts)
+	}
+	// A pending alert counts whatever its age; one file is never counted
+	// twice when it is listed as pending and found archived.
+	if got := deskAlertItems(pending, now); len(got) != 5 {
+		t.Fatalf("pending plus archived alerts counted %d, want 5", len(got))
+	}
+	show := func(id string) (Bead, error) {
+		if id == "gone-1" {
+			return Bead{ID: id, Status: StatusClosed}, nil
+		}
+		return Bead{}, errors.New("unexpected show " + id)
+	}
+	in := deskRouteInput{threads: []Thread{open}, alerts: alerts, show: show}
+	wrote, err := routeDeskEvents(cfg, in, now)
+	if err != nil || len(wrote) != 3 {
+		t.Fatalf("alerts escalated %v, %v", wrote, err)
+	}
+	reasons := map[string]bool{}
+	for _, it := range deskByKey(t) {
+		reasons[it.Reason] = true
+		if it.Source == nil || it.Question == "" || !strings.HasPrefix(it.Key, "alert|") {
+			t.Errorf("alert decision = %+v", it)
+		}
+		if it.Source.File == unsafe.File && (it.Clears.Kind != "unsafe_auto_merge" || it.Clears.Bead != "pr-1") {
+			t.Errorf("unsafe auto-merge clears = %+v", it.Clears)
+		}
+	}
+	for _, k := range deskAlertKinds {
+		if !reasons[string(k)] {
+			t.Errorf("no %s escalated: %v", k, reasons)
+		}
+	}
+	if again, err := routeDeskEvents(cfg, in, now.Add(time.Minute)); err != nil || len(again) != 0 {
+		t.Fatalf("alerts re-escalated %v, %v", again, err)
+	}
+}
+
+func TestDeskAlertFileName(t *testing.T) {
+	since := t0.UnixNano()
+	cases := map[string]bool{
+		fmt.Sprintf("%d-b-1-breaker_tripped.json", since):     true,
+		fmt.Sprintf("%d-b-1-unsafe_auto_merge.json", since+1): true,
+		fmt.Sprintf("%d--lease_expired.json", since+2):        true,
+		fmt.Sprintf("%d-b-1-breaker_tripped.json", since-1):   false,
+		fmt.Sprintf("%d-b-1-needs_you.json", since):           false,
+		fmt.Sprintf("%d-b-1-breaker_tripped.json.tmp", since): false,
+		"x-b-1-breaker_tripped.json":                          false,
+		fmt.Sprintf("%d-lease_expired-merged.json", since):    false,
+	}
+	for name, want := range cases {
+		if got := deskAlertFileName(name, since); got != want {
+			t.Errorf("deskAlertFileName(%q) = %v, want %v", name, got, want)
+		}
 	}
 }
 
@@ -336,69 +521,21 @@ func keysOf[V any](m map[string]V) []string {
 	return out
 }
 
-func TestRouteDeskEventsDeduplicatesOneQuestion(t *testing.T) {
-	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := delegatedConfig()
-	th := needsMeThread("b-1", "RUN: make deploy")
-	c := eventCondition(th, EventNeedsYou)
-	inboxFixture(t, Event{Bead: "b-1", Kind: EventNeedsYou, At: t0, Clears: c})
-	inboxFixture(t, Event{Bead: "b-1", Kind: EventNeedsYou, At: t0.Add(time.Second), Clears: c})
-	items, _ := readInbox()
-	wrote, err := routeDeskEvents(cfg, []Thread{th}, items, t0.Add(time.Minute), nil)
-	if err != nil || len(wrote) != 1 {
-		t.Fatalf("wrote %v, %v; want one event for one question", wrote, err)
-	}
-	r, _ := loadDeskRouted()
-	if len(r.Routed) != 2 || r.Routed[items[0].File] != wrote[0] || r.Routed[items[1].File] != wrote[0] {
-		t.Fatalf("routed index = %+v", r.Routed)
-	}
-}
-
-func TestRouteDeskEventsSkipsUnobservedAndStale(t *testing.T) {
-	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := delegatedConfig()
-	gated := needsMeThread("b-1", "RUN: make deploy")
-	c := eventCondition(gated, EventNeedsYou)
-	inboxFixture(t, Event{Bead: "b-1", Kind: EventNeedsYou, At: t0, Clears: c})
-	prompt := promptThread("b-2", "h-1", "")
-	inboxFixture(t, Event{Bead: "b-2", Kind: EventNeedsYou, At: t0, Clears: eventCondition(prompt, EventNeedsYou)})
-	items, _ := readInbox()
-	now := t0.Add(time.Hour)
-	// Not observed this tick: nothing to show yet.
-	if wrote, err := routeDeskEvents(cfg, nil, items, now, nil); err != nil || len(wrote) != 0 {
-		t.Fatalf("unobserved threads routed %v, %v", wrote, err)
-	}
-	// The question was answered and the prompt replaced: neither escalates.
-	answered := needsMeThread("b-1", "RUN: make deploy\nRAN: make deploy -> ok")
-	answered.Bead.Status = StatusInProgress
-	replaced := promptThread("b-2", "h-2", "")
-	if wrote, err := routeDeskEvents(cfg, []Thread{answered, replaced}, items, now, nil); err != nil || len(wrote) != 0 {
-		t.Fatalf("resolved items routed %v, %v", wrote, err)
-	}
-	// A worker working again after asking has not reached the operator yet.
-	working := gated
-	working.Agent = &Agent{Status: "working"}
-	if wrote, err := routeDeskEvents(cfg, []Thread{working}, items, now, nil); err != nil || len(wrote) != 0 {
-		t.Fatalf("answered-in-pane question routed %v, %v", wrote, err)
-	}
-	if _, err := os.Stat(deskEventsDir()); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("no escalation, yet %s exists: %v", deskEventsDir(), err)
-	}
-}
-
 func TestReconcileDeskEventsClearsResolvedDecisions(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig()
 	question := needsMeThread("q-1", structuredQuestion(6, true, false))
 	prompt := promptThread("p-1", "h-1", "")
 	run := needsMeThread("r-1", "RUN: make deploy")
-	for _, th := range []Thread{question, prompt, run} {
-		inboxFixture(t, Event{Bead: th.Bead.ID, Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
-	}
-	items, _ := readInbox()
 	threads := []Thread{question, prompt, run}
-	if wrote, err := routeDeskEvents(cfg, threads, items, t0.Add(time.Hour), nil); err != nil || len(wrote) != 3 {
+	if _, err := routeDeskEvents(cfg, liveInput(threads...), t0); err != nil {
+		t.Fatal(err)
+	}
+	if wrote, err := routeDeskEvents(cfg, liveInput(threads...), t0.Add(time.Hour)); err != nil || len(wrote) != 1 {
 		t.Fatalf("wrote %v, %v", wrote, err)
+	}
+	if got := deskByKey(t); len(got) != 3 {
+		t.Fatalf("desk = %v", keysOf(got))
 	}
 	if _, err := writeDeskEvent(DeskEvent{Kind: DeskDelegationDone, DelegationID: "d-1", Summary: "done", At: t0.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
@@ -469,15 +606,20 @@ func TestDeskEventsDelegatedTickerLifecycle(t *testing.T) {
 	tk.cfg.CoordinatorMode = coordinatorModeDelegated
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-one","status":"needs_me","notes":"RUN: make deploy"},{"id":"task-two","status":"in_progress"}]`)
 	th := needsMeThread("task-one", "RUN: make deploy")
-	inboxFixture(t, Event{Bead: "task-one", Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
+	asked := inboxFixture(t, Event{Bead: "task-one", Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
 	inboxFixture(t, Event{Bead: "task-two", Kind: EventMerged, At: t0.Add(time.Second)})
 	inboxFixture(t, Event{Bead: "task-two", Kind: EventReadyForReview, At: t0.Add(2 * time.Second)})
+	// The background coordinator archived the question's inbox item before
+	// the desk router ran: the live needs_me bead still reaches the desk.
+	if n, err := inboxDone([]string{asked.File}); err != nil || n != 1 {
+		t.Fatalf("archive = %d, %v", n, err)
+	}
 	st.Threads["task-one"] = Snapshot{NeedsMe: true, Group: GroupNeedsYou}
 	if err := tk.once(st); err != nil {
 		t.Fatal(err)
 	}
 	desk, err := readDeskEvents()
-	if err != nil || len(desk) != 1 || desk[0].Bead != "task-one" || desk[0].Reason != deskReasonRunCommand || desk[0].Question != "RUN: make deploy" {
+	if err != nil || len(desk) != 1 || desk[0].Bead != "task-one" || desk[0].Reason != needsMeGateRunCommand || desk[0].Question != "RUN: make deploy" {
 		t.Fatalf("desk inbox = %+v, %v", desk, err)
 	}
 	// The inbox itself is untouched: the background coordinator still sees

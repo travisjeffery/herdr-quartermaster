@@ -197,7 +197,8 @@ func piReceiptExists(session, customType, cursor string) bool {
 }
 
 // syncDeskEvents is the ticker's delegated-mode desk inbox pass: escalate
-// new human-gated inbox items, then archive decisions whose cause is gone.
+// what this tick's threads (and safety alerts) leave waiting on the
+// operator, then archive decisions whose cause is gone.
 func (t Ticker) syncDeskEvents(threads []Thread, now time.Time) {
 	if !t.cfg.delegated() {
 		return
@@ -207,10 +208,16 @@ func (t Ticker) syncDeskEvents(threads []Thread, now time.Time) {
 		t.log.Printf("desk inbox: %v", err)
 		return
 	}
-	tap := func(th Thread, e DeskEvent) []DeskTapLink {
-		return deskTapLinks(t.cfg, th, e, now, t.log.Printf)
+	in := deskRouteInput{
+		threads: threads,
+		alerts:  deskAlertItems(items, now),
+		snoozes: loadSnoozeState(),
+		show:    t.beads.Show,
+		tap: func(th Thread, e DeskEvent) []DeskTapLink {
+			return deskTapLinks(t.cfg, th, e, now, t.log.Printf)
+		},
 	}
-	wrote, err := routeDeskEvents(t.cfg, threads, items, now, tap)
+	wrote, err := routeDeskEvents(t.cfg, in, now)
 	if err != nil {
 		t.log.Printf("desk inbox: %v", err)
 	}
