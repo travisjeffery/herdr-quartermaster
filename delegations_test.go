@@ -213,7 +213,7 @@ func TestTransitionDelegation(t *testing.T) {
 	d := mustCreateDelegation(t, DelegationRequest{Goal: "triage the review queue"})
 	steps := []struct{ state, summary string }{
 		{DelegationRunning, "picked up"},
-		{DelegationWaitingHuman, "needs a merge decision on b-9"},
+		{DelegationParked, "needs a merge decision on b-9"},
 		{DelegationRunning, "answered; continuing"},
 	}
 	for _, s := range steps {
@@ -240,26 +240,82 @@ func TestTransitionDelegation(t *testing.T) {
 	if err != nil || progress.Summary != "half the PRs merged" {
 		t.Fatalf("progress summary = %+v, %v", progress, err)
 	}
-	for _, bad := range []string{DelegationQueued, DelegationDone, DelegationFailed, "bogus"} {
+	for _, bad := range []string{DelegationQueued, DelegationDone, DelegationBlocked, DelegationNeedsTJ, "canceled", "waiting_human", "bogus"} {
 		if _, err := TransitionDelegation(d.ID, bad, "", "x", time.Time{}); !errors.Is(err, errDelegation) {
 			t.Errorf("-> %s: err = %v, want errDelegation", bad, err)
 		}
 	}
-	canceled, err := TransitionDelegation(d.ID, DelegationCanceled, "front changed its mind", "front", time.Time{})
-	if err != nil || canceled.State != DelegationCanceled || !canceled.Terminal || canceled.FinishedAt == nil {
+	canceled, err := CancelDelegation(d.ID, "front changed its mind", "front", time.Time{})
+	if err != nil || canceled.State != DelegationBlocked || !canceled.Canceled || !canceled.Terminal || canceled.FinishedAt == nil || canceled.Summary != "front changed its mind" {
 		t.Fatalf("cancel = %+v, %v", canceled, err)
 	}
-	if again, err := TransitionDelegation(d.ID, DelegationCanceled, "", "front", time.Time{}); err != nil || again.State != DelegationCanceled {
+	if again, err := CancelDelegation(d.ID, "", "front", time.Time{}); err != nil || !again.Canceled {
 		t.Fatalf("cancel again = %+v, %v; want a no-op", again, err)
 	}
 	if _, err := TransitionDelegation(d.ID, DelegationRunning, "", "coordinator", time.Time{}); !errors.Is(err, errDelegationTerminal) {
 		t.Fatalf("running after cancel: err = %v, want errDelegationTerminal", err)
 	}
-	if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "x"}, time.Time{}, nil); !errors.Is(err, errDelegationTerminal) {
-		t.Fatalf("reply after cancel: err = %v, want errDelegationTerminal", err)
+	for _, st := range []string{DelegationDone, DelegationBlocked} {
+		if _, err := ReplyDelegation(d.ID, DelegationReply{State: st, Summary: "x"}, time.Time{}, nil); !errors.Is(err, errDelegationTerminal) {
+			t.Fatalf("reply %s after cancel: err = %v, want errDelegationTerminal", st, err)
+		}
+	}
+	done := mustCreateDelegation(t, DelegationRequest{Goal: "already finished"})
+	if _, err := ReplyDelegation(done.ID, DelegationReply{State: DelegationDone, Summary: "ok"}, time.Time{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CancelDelegation(done.ID, "", "front", time.Time{}); !errors.Is(err, errDelegationTerminal) {
+		t.Fatalf("cancel after done: err = %v, want errDelegationTerminal", err)
 	}
 	if _, err := TransitionDelegation("dlg-999999999999", DelegationRunning, "", "x", time.Time{}); !errors.Is(err, errDelegationNotFound) {
 		t.Fatalf("missing delegation: err = %v", err)
+	}
+}
+
+func TestTransitionDelegationIf(t *testing.T) {
+	delegationStateDir(t)
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "claim me once"})
+	got, changed, err := TransitionDelegationIf(d.ID, DelegationQueued, DelegationRunning, "claimed", "exec", time.Time{})
+	if err != nil || !changed || got.State != DelegationRunning {
+		t.Fatalf("claim from queued = %+v, %v, %v", got, changed, err)
+	}
+	if _, err := TransitionDelegation(d.ID, DelegationParked, "asked on the bead", "pi", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	// A late claim finds it parked and leaves it there.
+	got, changed, err = TransitionDelegationIf(d.ID, DelegationQueued, DelegationRunning, "late claim", "exec", time.Time{})
+	if err != nil || changed || got.State != DelegationParked {
+		t.Fatalf("late claim = %+v, %v, %v; want parked untouched", got, changed, err)
+	}
+	if _, err := CancelDelegation(d.ID, "", "front", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := TransitionDelegationIf(d.ID, DelegationQueued, DelegationRunning, "", "exec", time.Time{}); err != nil || changed {
+		t.Fatalf("claim of a canceled delegation: %v, %v; want a quiet no-op", changed, err)
+	}
+	if _, _, err := TransitionDelegationIf(d.ID, "waiting_human", DelegationRunning, "", "exec", time.Time{}); !errors.Is(err, errDelegation) {
+		t.Fatalf("unknown from state: %v", err)
+	}
+}
+
+func TestDelegationStatesUseTheJobVocabulary(t *testing.T) {
+	for _, st := range []string{DelegationQueued, DelegationRunning, DelegationParked, DelegationDone, DelegationBlocked, DelegationNeedsTJ} {
+		if !validDelegationState(st) {
+			t.Errorf("%s is not a delegation state", st)
+		}
+	}
+	want := []string{JobStateQueued, JobStateRunning, JobStateParked, JobStateDone, JobStateBlocked, JobStateNeedsTJ}
+	got := []string{DelegationQueued, DelegationRunning, DelegationParked, DelegationDone, DelegationBlocked, DelegationNeedsTJ}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("delegation states %v, job states %v", got, want)
+	}
+	for _, st := range []string{"waiting_human", "failed", "canceled"} {
+		if validDelegationState(st) {
+			t.Errorf("%s is outside the shared vocabulary", st)
+		}
+	}
+	if !delegationTerminal(DelegationNeedsTJ) || delegationTerminal(DelegationParked) {
+		t.Fatal("needs_tj ends a delegation; parked doesn't")
 	}
 }
 
@@ -286,7 +342,7 @@ func TestReplyDelegationRunsTerminalHookOnce(t *testing.T) {
 	if err != nil || !again.Deduped || again.Summary != "merged two PRs" || len(calls) != 1 {
 		t.Fatalf("repeat reply = %+v, %v, hook calls %d; want deduped, first outcome kept, no second hook", again, err, len(calls))
 	}
-	if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationFailed, Summary: "x"}, time.Time{}, hook); !errors.Is(err, errDelegationTerminal) {
+	if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationBlocked, Summary: "x"}, time.Time{}, hook); !errors.Is(err, errDelegationTerminal) {
 		t.Fatalf("contradicting reply: err = %v, want errDelegationTerminal", err)
 	}
 	for _, bad := range []DelegationReply{
@@ -313,15 +369,15 @@ func TestReplyDelegationRetriesFailedHook(t *testing.T) {
 		}
 		return nil
 	}
-	reply := DelegationReply{State: DelegationFailed, Summary: "bd was down", Error: "exit 1"}
+	reply := DelegationReply{State: DelegationBlocked, Summary: "bd was down", Error: "exit 1"}
 	got, err := ReplyDelegation(d.ID, reply, time.Time{}, hook)
 	if err == nil || !strings.Contains(err.Error(), "front events unavailable") {
 		t.Fatalf("err = %v, want the hook's error", err)
 	}
-	if got.State != DelegationFailed || !got.Terminal || got.Notified || got.Error != "exit 1" {
+	if got.State != DelegationBlocked || !got.Terminal || got.Notified || got.Error != "exit 1" {
 		t.Fatalf("after failed hook = %+v; want failed, terminal, not notified", got)
 	}
-	if read, _ := GetDelegation(d.ID); read.State != DelegationFailed || read.Notified {
+	if read, _ := GetDelegation(d.ID); read.State != DelegationBlocked || read.Notified {
 		t.Fatalf("stored = %+v", read)
 	}
 	// Without a hook a retry records nothing new and leaves it unnotified.
@@ -452,7 +508,7 @@ func TestListDelegationsNewestFirstAndActive(t *testing.T) {
 		}
 		ids = append(ids, d.ID)
 	}
-	if _, err := ReplyDelegation(ids[1], DelegationReply{State: DelegationFailed, Summary: "no"}, time.Time{}, nil); err != nil {
+	if _, err := ReplyDelegation(ids[1], DelegationReply{State: DelegationNeedsTJ, Summary: "which release?"}, time.Time{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Junk in the store is skipped, never fatal.

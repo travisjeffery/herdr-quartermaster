@@ -29,10 +29,16 @@ import (
 // dirs, 0600 files), following the job store's conventions (job.go):
 //   - spec.json: the immutable DelegationSpec (id, optional idempotency key,
 //     goal, optional focus bead, created_by, created_at)
-//   - events.jsonl: an append-only, fsynced log of state transitions (queued,
-//     running, waiting_human, done, failed, canceled), plus a notified marker
-//     once the terminal hook has run
+//   - events.jsonl: an append-only, fsynced log of state transitions, plus a
+//     notified marker once the terminal hook has run
 //   - lock: a per-delegation flock serializing transitions and the hook
+//
+// States share the job store's vocabulary (docs/design/coordinator-api.md):
+// queued, running and parked (waiting on a human) are open; done, blocked
+// (could not complete for a reason that isn't the operator's to decide) and
+// needs_tj (stopped at a decision only the operator can make) are final, and
+// match a qm-status block's state= values. A canceled delegation is blocked
+// with Canceled set, as a canceled job is.
 //
 // Supporting files under <state dir>/delegations/:
 //   - keys/<sha256 of key>.json: idempotency key -> delegation id, written
@@ -51,14 +57,15 @@ const (
 	delegationDefaultPoll   = 500 * time.Millisecond
 )
 
-// Delegation states. done, failed and canceled are terminal.
+// Delegation states, in the job store's vocabulary. done, blocked and
+// needs_tj are terminal.
 const (
-	DelegationQueued       = "queued"
-	DelegationRunning      = "running"
-	DelegationWaitingHuman = "waiting_human"
-	DelegationDone         = "done"
-	DelegationFailed       = "failed"
-	DelegationCanceled     = "canceled"
+	DelegationQueued  = JobStateQueued
+	DelegationRunning = JobStateRunning
+	DelegationParked  = JobStateParked
+	DelegationDone    = JobStateDone
+	DelegationBlocked = JobStateBlocked
+	DelegationNeedsTJ = JobStateNeedsTJ
 )
 
 var (
@@ -74,12 +81,12 @@ var (
 )
 
 func delegationTerminal(state string) bool {
-	return state == DelegationDone || state == DelegationFailed || state == DelegationCanceled
+	return state == DelegationDone || state == DelegationBlocked || state == DelegationNeedsTJ
 }
 
 func validDelegationState(state string) bool {
 	switch state {
-	case DelegationQueued, DelegationRunning, DelegationWaitingHuman, DelegationDone, DelegationFailed, DelegationCanceled:
+	case DelegationQueued, DelegationRunning, DelegationParked, DelegationDone, DelegationBlocked, DelegationNeedsTJ:
 		return true
 	}
 	return false
@@ -102,6 +109,7 @@ type DelegationSpec struct {
 type DelegationEvent struct {
 	At       time.Time `json:"at"`
 	State    string    `json:"state,omitempty"`
+	Canceled bool      `json:"canceled,omitempty"`
 	Notified bool      `json:"notified,omitempty"`
 	Summary  string    `json:"summary,omitempty"`
 	Beads    []string  `json:"beads,omitempty"`
@@ -119,7 +127,7 @@ type DelegationRequest struct {
 
 // DelegationReply is the terminal report ReplyDelegation records.
 type DelegationReply struct {
-	State   string // DelegationDone or DelegationFailed
+	State   string // DelegationDone, DelegationBlocked or DelegationNeedsTJ
 	Summary string
 	Beads   []string
 	Error   string
@@ -137,6 +145,7 @@ type Delegation struct {
 	CreatedAt  time.Time         `json:"created_at"`
 	State      string            `json:"state"`
 	Terminal   bool              `json:"terminal"`
+	Canceled   bool              `json:"canceled,omitempty"`
 	Summary    string            `json:"summary,omitempty"`
 	Beads      []string          `json:"beads,omitempty"`
 	Error      string            `json:"error,omitempty"`
@@ -314,7 +323,8 @@ func CreateDelegation(req DelegationRequest, now time.Time) (Delegation, error) 
 			}
 			return err
 		}
-		if id == "" {
+		fresh := id == ""
+		if fresh {
 			// The key record goes down before the spec, so a crash in between
 			// leaves a binding the next call with that key completes under the
 			// same id instead of creating a second delegation.
@@ -322,6 +332,7 @@ func CreateDelegation(req DelegationRequest, now time.Time) (Delegation, error) 
 				return err
 			}
 			if err := bindDelegationKey(req.Key, id, digest, now); err != nil {
+				_ = os.RemoveAll(delegationDir(id))
 				return err
 			}
 		}
@@ -334,6 +345,10 @@ func CreateDelegation(req DelegationRequest, now time.Time) (Delegation, error) 
 			CreatedBy: req.CreatedBy,
 			CreatedAt: now,
 		})
+		if err != nil && fresh && req.Key == "" {
+			// Nothing names an unkeyed id yet: don't leave its directory.
+			_ = os.RemoveAll(delegationDir(id))
+		}
 		return err
 	})
 	return out, err
@@ -557,6 +572,7 @@ func foldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
 		d.Error = e.Error
 		if delegationTerminal(e.State) {
 			d.Terminal = true
+			d.Canceled = e.Canceled && e.State == DelegationBlocked
 			at := e.At
 			d.FinishedAt = &at
 		}
@@ -627,19 +643,78 @@ func delegationText(field, s string) (string, error) {
 	return s, nil
 }
 
-// TransitionDelegation moves a delegation to running, waiting_human or
-// canceled. Moving to the state it is already in with no new summary is a
-// no-op, as is canceling a delegation already canceled; any other change to
-// a finished delegation fails with errDelegationTerminal.
+// TransitionDelegation moves an open delegation to running or parked.
+// Moving to the state it is already in with no new summary is a no-op; any
+// change to a finished delegation fails with errDelegationTerminal. Finish
+// one with ReplyDelegation or CancelDelegation.
 func TransitionDelegation(id, state, summary, by string, now time.Time) (Delegation, error) {
-	switch state {
-	case DelegationRunning, DelegationWaitingHuman, DelegationCanceled:
-	default:
-		return Delegation{}, fmt.Errorf("%w: can't transition to %q (want running, waiting_human or canceled; finish with a reply)", errDelegation, state)
+	d, _, err := transitionDelegation(id, "", state, summary, by, now)
+	return d, err
+}
+
+// TransitionDelegationIf is TransitionDelegation only while the delegation
+// is in state from, checked under its lock: changed is false, with no error,
+// when it is in any other state. A delivery claiming queued -> running uses
+// it, so it can never undo a parked set in the meantime.
+func TransitionDelegationIf(id, from, state, summary, by string, now time.Time) (d Delegation, changed bool, err error) {
+	if !validDelegationState(from) {
+		return Delegation{}, false, fmt.Errorf("%w: unknown state %q", errDelegation, from)
+	}
+	return transitionDelegation(id, from, state, summary, by, now)
+}
+
+func transitionDelegation(id, from, state, summary, by string, now time.Time) (Delegation, bool, error) {
+	if state != DelegationRunning && state != DelegationParked {
+		return Delegation{}, false, fmt.Errorf("%w: can't transition to %q (want running or parked; finish with a reply or a cancel)", errDelegation, state)
 	}
 	summary, err := delegationText("summary", summary)
 	if err != nil {
+		return Delegation{}, false, err
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var out Delegation
+	changed := false
+	err = withDelegationLock(id, func() error {
+		cur, err := GetDelegation(id)
+		if err != nil {
+			return err
+		}
+		out = cur
+		if from != "" && cur.State != from {
+			return nil
+		}
+		if cur.Terminal {
+			return fmt.Errorf("%w: %s is %s", errDelegationTerminal, id, cur.State)
+		}
+		if cur.State == state && (summary == "" || summary == cur.Summary) {
+			return nil
+		}
+		ev := DelegationEvent{At: now.UTC(), State: state, Summary: summary, By: oneLine(by)}
+		if err := appendDelegationEvent(id, ev); err != nil {
+			return err
+		}
+		if out, err = GetDelegation(id); err == nil && out.State != state {
+			err = fmt.Errorf("%w: %s did not record the move to %s", errDelegation, id, state)
+		}
+		changed = err == nil
+		return err
+	})
+	return out, changed, err
+}
+
+// CancelDelegation finishes an open delegation as blocked with Canceled set,
+// the way a canceled job ends. Canceling one already canceled is a no-op;
+// canceling one that finished otherwise fails with errDelegationTerminal.
+// There is no terminal hook: whoever cancels already knows.
+func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) {
+	reason, err := delegationText("reason", reason)
+	if err != nil {
 		return Delegation{}, err
+	}
+	if reason == "" {
+		reason = "canceled"
 	}
 	if now.IsZero() {
 		now = time.Now()
@@ -650,30 +725,27 @@ func TransitionDelegation(id, state, summary, by string, now time.Time) (Delegat
 		if err != nil {
 			return err
 		}
+		out = cur
 		if cur.Terminal {
-			out = cur
-			if cur.State == state {
+			if cur.Canceled {
 				return nil
 			}
 			return fmt.Errorf("%w: %s is %s", errDelegationTerminal, id, cur.State)
 		}
-		if cur.State == state && (summary == "" || summary == cur.Summary) {
-			out = cur
-			return nil
-		}
-		ev := DelegationEvent{At: now.UTC(), State: state, Summary: summary, By: oneLine(by)}
+		ev := DelegationEvent{At: now.UTC(), State: DelegationBlocked, Canceled: true, Summary: reason, By: oneLine(by)}
 		if err := appendDelegationEvent(id, ev); err != nil {
 			return err
 		}
-		if out, err = GetDelegation(id); err == nil && out.State != state {
-			err = fmt.Errorf("%w: %s did not record the move to %s", errDelegation, id, state)
+		if out, err = GetDelegation(id); err == nil && !out.Canceled {
+			err = fmt.Errorf("%w: %s did not record its cancellation", errDelegation, id)
 		}
 		return err
 	})
 	return out, err
 }
 
-// ReplyDelegation finishes a delegation as done or failed, then runs
+// ReplyDelegation finishes a delegation as done, blocked or needs_tj, then
+// runs
 // onTerminal (when non-nil) with the finished delegation and records that it
 // ran. The terminal state is durable before the hook runs; if the hook fails
 // the error is returned with the finished delegation, and repeating the same
@@ -686,8 +758,8 @@ func TransitionDelegation(id, state, summary, by string, now time.Time) (Delegat
 // runs under the delegation's lock, so it must be quick and must not
 // transition or reply to the same delegation.
 func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal func(Delegation) error) (Delegation, error) {
-	if r.State != DelegationDone && r.State != DelegationFailed {
-		return Delegation{}, fmt.Errorf("%w: reply status must be done or failed, not %q", errDelegation, r.State)
+	if !delegationTerminal(r.State) {
+		return Delegation{}, fmt.Errorf("%w: reply status must be done, blocked or needs_tj, not %q", errDelegation, r.State)
 	}
 	summary, err := delegationText("summary", r.Summary)
 	if err != nil {
@@ -723,9 +795,13 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 			return err
 		}
 		if cur.Terminal {
-			if cur.State != r.State {
+			if cur.State != r.State || cur.Canceled {
 				out = cur
-				return fmt.Errorf("%w: %s is already %s", errDelegationTerminal, id, cur.State)
+				what := cur.State
+				if cur.Canceled {
+					what = "canceled"
+				}
+				return fmt.Errorf("%w: %s is already %s", errDelegationTerminal, id, what)
 			}
 			cur.Deduped = true
 		} else {

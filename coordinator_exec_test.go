@@ -25,10 +25,11 @@ import (
 // followUp prompts behind a running turn, writes user messages to its
 // session file and logs every command it reads to QM_FAKE_PI_LOG. Markers in
 // a prompt drive the failure paths: HOLD keeps the turn running until
-// QM_FAKE_PI_HOLD_FILE exists; REJECT refuses the prompt; CRASH-BEFORE dies
-// before the prompt reaches the session and CRASH-AFTER right after, each
-// once per QM_FAKE_PI_CRASH_FILE. QM_FAKE_PI_DIALOG=1 opens an extension
-// dialog on the first prompt.
+// QM_FAKE_PI_HOLD_FILE exists; REJECT refuses the prompt every time and
+// FLAKY the first two times; CRASH-BEFORE dies before the prompt reaches
+// the session and CRASH-AFTER right after, each once per
+// QM_FAKE_PI_CRASH_FILE. QM_FAKE_PI_DIALOG=1 opens an extension dialog on
+// the first prompt; QM_FAKE_PI_REFUSE_INBOX=1 refuses every inbox notice.
 func TestCoordinatorExecFakePi(t *testing.T) {
 	if os.Getenv("QM_COORD_EXEC_FAKE_PI") != "1" {
 		return
@@ -170,6 +171,7 @@ func runFakeCoordinatorPi() int {
 		emit(map[string]any{"type": "agent_settled", "aborted": false})
 	}
 	dialogSent := false
+	flakes := 0
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64<<10), 32<<20)
 	for sc.Scan() {
@@ -196,7 +198,12 @@ func runFakeCoordinatorPi() int {
 				persist(msg)
 				return 4
 			}
-			if strings.Contains(msg, "REJECT") {
+			flaky := strings.Contains(msg, "FLAKY") && flakes < 2
+			if flaky {
+				flakes++
+			}
+			refuseInbox := os.Getenv("QM_FAKE_PI_REFUSE_INBOX") == "1" && strings.HasPrefix(msg, coordinatorExecInboxTag)
+			if strings.Contains(msg, "REJECT") || flaky || refuseInbox {
 				emit(map[string]any{"type": "response", "id": id, "command": typ, "success": false, "error": "fixture refusal"})
 				continue
 			}
@@ -637,7 +644,7 @@ func TestCoordinatorExecRefusesBadRequests(t *testing.T) {
 		t.Fatal("enqueued with a bead that does not match the store")
 	}
 	canceled := mustCreateDelegation(t, DelegationRequest{Goal: "never mind"})
-	if _, err := TransitionDelegation(canceled.ID, DelegationCanceled, "", "front", time.Time{}); err != nil {
+	if _, err := CancelDelegation(canceled.ID, "", "front", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := enqueueCoordinatorExecDelegation(canceled); err == nil || !strings.Contains(err.Error(), "already finished") {
@@ -661,24 +668,117 @@ func TestCoordinatorExecRefusesBadRequests(t *testing.T) {
 	}
 }
 
-func TestCoordinatorExecRejectedDeliveryFailsDelegation(t *testing.T) {
+// fastExecBackoff shortens the pause after a refusal for one test.
+func fastExecBackoff(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := coordinatorExecBackoffBase
+	coordinatorExecBackoffBase = d
+	t.Cleanup(func() { coordinatorExecBackoffBase = old })
+}
+
+func TestCoordinatorExecBackoff(t *testing.T) {
+	fastExecBackoff(t, time.Second)
+	for n, want := range map[int]time.Duration{0: time.Second, 1: time.Second, 2: 2 * time.Second, 3: 4 * time.Second, 7: time.Minute, 100: time.Minute} {
+		if got := coordinatorExecBackoff(n); got != want {
+			t.Errorf("backoff after %d refusals = %s, want %s", n, got, want)
+		}
+	}
+}
+
+func TestCoordinatorExecRefusedDeliveryRetriesThenBlocks(t *testing.T) {
+	fastExecBackoff(t, 5*time.Millisecond)
 	h := newExecHarness(t)
 	h.start()
 	d := mustCreateDelegation(t, DelegationRequest{Goal: "pi will REJECT this"})
 	mustEnqueue(t, d)
-	execEventually(t, "the refused delegation fails", func() bool { return delegationState(t, d.ID) == DelegationFailed })
+	execEventually(t, "the refused delegation ends blocked", func() bool { return delegationState(t, d.ID) == DelegationBlocked })
 	got, _ := GetDelegation(d.ID)
-	if got.Error != "fixture refusal" || !got.Notified || !strings.Contains(got.Summary, "refused") {
-		t.Fatalf("failed delegation = %+v", got)
+	if got.Error != "fixture refusal" || !got.Notified || got.Canceled || got.Summary != fmt.Sprintf("pi refused the delegation %d times", coordinatorExecMaxRefusals) {
+		t.Fatalf("blocked delegation = %+v", got)
+	}
+	if n := h.deliveries(d.ID); n != coordinatorExecMaxRefusals {
+		t.Fatalf("pi was offered it %d times, want %d", n, coordinatorExecMaxRefusals)
 	}
 	execEventually(t, "the hook ran", func() bool { return len(h.terminalHooks()) == 1 })
-	if hooks := h.terminalHooks(); hooks[0].ID != d.ID || hooks[0].State != DelegationFailed {
+	if hooks := h.terminalHooks(); hooks[0].ID != d.ID || hooks[0].State != DelegationBlocked {
 		t.Fatalf("terminal hook got %+v", hooks)
 	}
 	// The queue keeps moving after a refusal.
 	next := mustCreateDelegation(t, DelegationRequest{Goal: "an ordinary request"})
 	mustEnqueue(t, next)
 	execEventually(t, "the next delegation runs", func() bool { return delegationState(t, next.ID) == DelegationRunning })
+}
+
+func TestCoordinatorExecTransientRefusalRecovers(t *testing.T) {
+	fastExecBackoff(t, 5*time.Millisecond)
+	h := newExecHarness(t)
+	h.start()
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "pi is FLAKY at first (compacting)"})
+	mustEnqueue(t, d)
+	execEventually(t, "the third offer is accepted", func() bool { return delegationState(t, d.ID) == DelegationRunning })
+	if r, _ := loadCoordinatorExecReceipt(d.ID); r.Refusals != 2 || r.State != execReceiptAccepted || !r.Applied {
+		t.Fatalf("receipt = %+v", r)
+	}
+	if n := h.deliveries(d.ID); n != 3 {
+		t.Fatalf("offered %d times, want 3", n)
+	}
+	execEventually(t, "the refusal error clears", func() bool { return execStatus(t).Error == "" })
+	if len(h.terminalHooks()) != 0 {
+		t.Fatal("a delegation pi took in the end ran the terminal hook")
+	}
+}
+
+func TestCoordinatorExecRefusedInboxBacksOff(t *testing.T) {
+	fastExecBackoff(t, 100*time.Millisecond)
+	h := newExecHarness(t, "QM_FAKE_PI_REFUSE_INBOX=1")
+	h.start()
+	inbox := func() int {
+		n := 0
+		for _, p := range h.prompts() {
+			if strings.HasPrefix(p, coordinatorExecInboxTag) {
+				n++
+			}
+		}
+		return n
+	}
+	if _, _, err := notifyCoordinatorExecInbox("1764775445000000005"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	// Offers at 0, 100ms, 300ms and 700ms: three in this window, never a spin.
+	if n := inbox(); n < 2 || n > 5 {
+		t.Fatalf("%d inbox notices in 600ms after one refusal, want a few with backoff", n)
+	}
+	st := execStatus(t)
+	if !strings.HasPrefix(st.Error, "pi refused inbox-1764775445000000005") || st.InboxThrough != "" {
+		t.Fatalf("status = %+v", st)
+	}
+	// Delegations keep moving while inbox notices wait out their pause.
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "unaffected"})
+	mustEnqueue(t, d)
+	execEventually(t, "the delegation runs", func() bool { return delegationState(t, d.ID) == DelegationRunning })
+}
+
+func TestCoordinatorExecRecycledPIDDoesNotBlockStart(t *testing.T) {
+	h := newExecHarness(t)
+	start := processStartTime(os.Getpid())
+	if start == "" {
+		t.Skip("no process start times here")
+	}
+	if err := saveCoordinatorExecMeta(coordinatorExecMeta{Backend: rpcBackend, Phase: execPhaseBusy, ChildPID: os.Getpid(), ChildStart: start}); err != nil {
+		t.Fatal(err)
+	}
+	if err := serveCoordinatorExec(context.Background(), h.opts); !errors.Is(err, errCoordinatorExecRunning) {
+		t.Fatalf("serve while the previous pi lives = %v, want errCoordinatorExecRunning", err)
+	}
+	// The same PID, now another process (a reboot or crash recycled it).
+	if err := saveCoordinatorExecMeta(coordinatorExecMeta{Backend: rpcBackend, Phase: execPhaseBusy, ChildPID: os.Getpid(), ChildStart: start + "0"}); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	if !sameProcess(os.Getpid(), start) || sameProcess(os.Getpid(), start+"0") || !sameProcess(os.Getpid(), "") || sameProcess(deadPID(t), "") {
+		t.Fatal("sameProcess misjudges a process")
+	}
 }
 
 func TestCoordinatorExecReplyRunsTerminalCallback(t *testing.T) {
@@ -1201,7 +1301,7 @@ func TestCoordinatorExecPrompts(t *testing.T) {
 		meta.ID != d.ID || meta.Bead != "b-1" {
 		t.Fatalf("delegation header = %q", head)
 	}
-	for _, want := range []string{"Goal:\nLand it\nthen report\n", "--status done", "--status failed", "needs_me"} {
+	for _, want := range []string{"Goal:\nLand it\nthen report\n", "--status done", "--status blocked", "--status needs_tj", "needs_me"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("delegation prompt lacks %q", want)
 		}
@@ -1273,7 +1373,7 @@ func deadPID(t *testing.T) int {
 func TestCoordinatorExecLateApplyKeepsWaitingHuman(t *testing.T) {
 	delegationStateDir(t)
 	d := mustCreateDelegation(t, DelegationRequest{Goal: "needs a decision"})
-	if _, err := TransitionDelegation(d.ID, DelegationWaitingHuman, "asked on the bead", "pi", time.Time{}); err != nil {
+	if _, err := TransitionDelegation(d.ID, DelegationParked, "asked on the bead", "pi", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	writeReceipt(t, coordinatorExecReceipt{DelegationID: d.ID, State: execReceiptAccepted, Disposition: "started"})
@@ -1281,7 +1381,7 @@ func TestCoordinatorExecLateApplyKeepsWaitingHuman(t *testing.T) {
 	if err := s.applyReceipt(d.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := delegationState(t, d.ID); got != DelegationWaitingHuman {
+	if got := delegationState(t, d.ID); got != DelegationParked {
 		t.Fatalf("late apply moved the delegation to %s", got)
 	}
 	if r, _ := loadCoordinatorExecReceipt(d.ID); !r.Applied {
