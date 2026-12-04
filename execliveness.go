@@ -69,6 +69,9 @@ type ExecWakeState struct {
 	// Outage is the current outage; nil once quartermaster-exec has been up
 	// for execStableAfter.
 	Outage *ExecOutage `json:"outage,omitempty"`
+	// UnverifiedAck is the last acknowledgement that named no durable inbox
+	// event, logged once rather than every pass.
+	UnverifiedAck string `json:"unverified_ack,omitempty"`
 }
 
 // ExecOutage is one quartermaster-exec outage: from when the ticker first
@@ -183,7 +186,7 @@ func (t Ticker) wakeCoordinatorExec(w *ExecWakeState, env coordinatorExecWatchEn
 	}
 	latest := w.LastNudge
 	for _, e := range items {
-		if t.cfg.suppressInteractiveNudgeFor(e) {
+		if !t.coordinatorExecWakesFor(e) {
 			continue
 		}
 		if e.At.After(latest) && !e.At.After(now) {
@@ -198,9 +201,21 @@ func (t Ticker) wakeCoordinatorExec(w *ExecWakeState, env coordinatorExecWatchEn
 		t.log.Printf("quartermaster-exec inbox retained: %v", err)
 		return
 	}
-	if ack != "" && !acceptCoordinatorExecAck(w, ack, now) {
+	switch {
+	case ack == "":
+	case acceptCoordinatorExecAck(w, ack, now):
+		w.UnverifiedAck = ""
+	case ack != w.UnverifiedAck:
+		w.UnverifiedAck = ack
 		t.log.Printf("quartermaster-exec inbox: unverified acknowledgement %q retained", ack)
 	}
+}
+
+// coordinatorExecWakesFor reports an inbox item that is quartermaster-exec's
+// to hear of: neither the inbox runner's (when it suppresses the nudge) nor
+// the notice of quartermaster-exec's own outage, which is the desk's.
+func (t Ticker) coordinatorExecWakesFor(e InboxItem) bool {
+	return e.Kind != EventCoordinatorExecDown && !t.cfg.suppressInteractiveNudgeFor(e)
 }
 
 // acceptCoordinatorExecAck advances w to ack, the newest cursor pi accepted,
@@ -264,7 +279,10 @@ func (t Ticker) watchCoordinatorExec(w *ExecWakeState, env coordinatorExecWatchE
 	o := w.Outage
 	if h.Up {
 		if o == nil {
-			return
+			if o = adoptReportedCoordinatorExecOutage(now); o == nil {
+				return
+			}
+			w.Outage = o
 		}
 		if o.Up.IsZero() {
 			o.Up, o.DownSince = now, time.Time{}
@@ -298,6 +316,21 @@ func (t Ticker) watchCoordinatorExec(w *ExecWakeState, env coordinatorExecWatchE
 		return
 	}
 	t.reportCoordinatorExecOutage(o, h, items, inbox, delegations, now)
+}
+
+// adoptReportedCoordinatorExecOutage is an outage the desk still has
+// pending from before the ticker lost its state, so that its notices are
+// archived once quartermaster-exec has stayed up; nil when there is none.
+func adoptReportedCoordinatorExecOutage(now time.Time) *ExecOutage {
+	file, src, ok := pendingCoordinatorExecOutage()
+	if !ok {
+		return nil
+	}
+	o := &ExecOutage{Since: now, Notified: true, DeskFile: file}
+	if src != nil {
+		o.InboxFile, o.InboxAt = src.File, src.At
+	}
+	return o
 }
 
 // restartCoordinatorExec restarts a dead quartermaster-exec when a restart
@@ -335,7 +368,7 @@ func execRestartBackoff(n int) time.Duration {
 // delegations.
 func (t Ticker) coordinatorExecBacklog(h execHealth, items []InboxItem) (inbox, delegations int) {
 	for _, e := range items {
-		if e.Kind != EventCoordinatorExecDown && !t.cfg.suppressInteractiveNudgeFor(e) {
+		if t.coordinatorExecWakesFor(e) {
 			inbox++
 		}
 	}

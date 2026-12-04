@@ -205,10 +205,23 @@ func TestCoordinatorExecAckVerification(t *testing.T) {
 			t.Fatalf("watermark advanced to %v without a verified ack", st.Exec.LastNudge)
 		}
 	}
+	// An ack that never verifies is logged once, not every pass.
+	var logged strings.Builder
+	ticker.log = log.New(&logged, "", 0)
+	bogus := execCursor(pendingAt.Add(2 * time.Nanosecond))
+	reply = func(string) (string, bool, error) { return bogus, false, nil }
+	for range 3 {
+		ticker.superviseCoordinatorExec(st, now)
+	}
+	if n := strings.Count(logged.String(), "unverified acknowledgement"); n != 1 || st.Exec.UnverifiedAck != bogus {
+		t.Fatalf("unverified ack logged %d times (state %q):\n%s", n, st.Exec.UnverifiedAck, logged.String())
+	}
+	ticker.log = log.New(io.Discard, "", 0)
+	sent = sent[:4]
 	reply = func(through string) (string, bool, error) { return through, false, nil }
 	ticker.superviseCoordinatorExec(st, now)
-	if !st.Exec.LastNudge.Equal(pendingAt) {
-		t.Fatalf("watermark = %v, want %v", st.Exec.LastNudge, pendingAt)
+	if !st.Exec.LastNudge.Equal(pendingAt) || st.Exec.UnverifiedAck != "" {
+		t.Fatalf("watermark = %v (unverified %q), want %v", st.Exec.LastNudge, st.Exec.UnverifiedAck, pendingAt)
 	}
 	ticker.superviseCoordinatorExec(st, now)
 	if len(sent) != 5 || slices.ContainsFunc(sent, func(s string) bool { return s != execCursor(pendingAt) }) {
@@ -346,6 +359,54 @@ func fakeExecEnv(t *testing.T, health *execHealth, restart func() error) *coordi
 		notify:  func(string) (string, bool, error) { return "", false, nil },
 		enqueue: func(Delegation) (coordinatorExecReply, error) { return coordinatorExecReply{OK: true}, nil },
 		restart: restart,
+	}
+}
+
+// A ticker that lost its state while an outage stood still archives the
+// outage's notices once quartermaster-exec has stayed up, and never wakes
+// Layer 2 for its own outage notice.
+func TestCoordinatorExecOutageAdoptedAfterLostState(t *testing.T) {
+	delegationStateDir(t)
+	ticker := execTicker()
+	health := execHealth{Cause: execCauseCrashed, PID: 9, Active: 1}
+	env := fakeExecEnv(t, &health, nil)
+	var sent []string
+	env.notify = func(through string) (string, bool, error) {
+		sent = append(sent, through)
+		return "", true, nil
+	}
+	ticker.execEnv = env
+	base := time.Now().Add(-time.Hour)
+	st := &TickerState{}
+	ticker.superviseCoordinatorExec(st, base)
+	ticker.superviseCoordinatorExec(st, base.Add(execDownGrace))
+	desk, items := outageEvents(t)
+	if len(desk) != 1 || len(items) != 1 {
+		t.Fatalf("outage reported as %d desk event(s), %d notice(s)", len(desk), len(items))
+	}
+
+	// Back up, on a ticker that lost its state.
+	health = execHealth{Up: true, Active: 1}
+	st = &TickerState{}
+	up := base.Add(2 * execDownGrace)
+	ticker.superviseCoordinatorExec(st, up)
+	if o := st.Exec.Outage; o == nil || o.DeskFile != desk[0].File || o.InboxFile != items[0].File || !o.Up.Equal(up) {
+		t.Fatalf("adopted outage = %+v", o)
+	}
+	if len(sent) != 0 {
+		t.Fatalf("Layer 2 woken for its own outage notice: %v", sent)
+	}
+	ticker.superviseCoordinatorExec(st, up.Add(execStableAfter))
+	if st.Exec.Outage != nil {
+		t.Fatalf("outage still open: %+v", st.Exec.Outage)
+	}
+	if desk, items := outageEvents(t); len(desk) != 0 || len(items) != 0 {
+		t.Fatalf("outage notices still pending: %+v %+v", desk, items)
+	}
+	// Nothing pending: an up pass records no outage.
+	ticker.superviseCoordinatorExec(st, up.Add(2*execStableAfter))
+	if st.Exec.Outage != nil || len(sent) != 0 {
+		t.Fatalf("after the outage: %+v, sent %v", st.Exec.Outage, sent)
 	}
 }
 
