@@ -821,11 +821,11 @@ func TestLoadConfigCoordinatorModeValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("loadConfig failed: %v", err)
 		}
-		if cfg.CoordinatorMode != "" || cfg.coordinatorMode() != coordinatorModeDirect || cfg.delegated() {
-			t.Fatalf("mode = %q (%q), delegated=%v; want direct", cfg.CoordinatorMode, cfg.coordinatorMode(), cfg.delegated())
+		if cfg.CoordinatorMode != "" || cfg.coordinatorMode() != coordinatorModeDirect || cfg.Delegated() {
+			t.Fatalf("mode = %q (%q), delegated=%v; want direct", cfg.CoordinatorMode, cfg.coordinatorMode(), cfg.Delegated())
 		}
-		if cfg.Delegated != (DelegatedConfig{}) {
-			t.Fatalf("Delegated = %+v, want zero", cfg.Delegated)
+		if cfg.DelegatedConfig != (DelegatedConfig{}) {
+			t.Fatalf("Delegated = %+v, want zero", cfg.DelegatedConfig)
 		}
 		if got := cfg.execBackend(); got != execBackendHerdr {
 			t.Fatalf("execBackend() = %q for coordinator_agent %q, want %q", got, cfg.CoordinatorAgent, execBackendHerdr)
@@ -858,7 +858,7 @@ func TestLoadConfigCoordinatorModeValidation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if direct.delegated() || direct.coordinatorMode() != omitted.coordinatorMode() {
+		if direct.Delegated() || direct.coordinatorMode() != omitted.coordinatorMode() {
 			t.Fatalf("direct = %q, omitted = %q", direct.coordinatorMode(), omitted.coordinatorMode())
 		}
 		direct.CoordinatorMode = ""
@@ -873,7 +873,7 @@ func TestLoadConfigCoordinatorModeValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("loadConfig failed: %v", err)
 		}
-		if !cfg.delegated() || cfg.coordinatorMode() != coordinatorModeDelegated {
+		if !cfg.Delegated() || cfg.coordinatorMode() != coordinatorModeDelegated {
 			t.Fatalf("mode = %q, want delegated", cfg.coordinatorMode())
 		}
 		if cfg.execBackend() != rpcBackend || cfg.deskAgent() != "pi" {

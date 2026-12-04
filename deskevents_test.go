@@ -334,7 +334,7 @@ func TestRouteDeskEventsClocksSurviveRestartAndReset(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig()
 	five := 300
-	cfg.Delegated.EscalateNeedsMeSeconds = &five
+	cfg.DelegatedConfig.EscalateNeedsMeSeconds = &five
 	th := needsMeThread("ok-1", structuredQuestion(2, true, false))
 	if _, err := routeDeskEvents(cfg, liveInput(th), t0); err != nil {
 		t.Fatal(err)
@@ -366,7 +366,7 @@ func TestRouteDeskEventsClocksSurviveRestartAndReset(t *testing.T) {
 	}
 	// 0 escalates every question at once.
 	zero := 0
-	cfg.Delegated.EscalateNeedsMeSeconds = &zero
+	cfg.DelegatedConfig.EscalateNeedsMeSeconds = &zero
 	other := needsMeThread("ok-2", structuredQuestion(1, true, false))
 	if wrote, _ := routeDeskEvents(cfg, liveInput(other), t0.Add(time.Hour)); len(wrote) != 1 {
 		t.Fatalf("escalate_needs_me_seconds = 0 waited: %v", wrote)
