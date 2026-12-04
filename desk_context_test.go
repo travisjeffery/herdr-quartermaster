@@ -194,14 +194,56 @@ func TestDeskContextEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Nothing waits on the operator.", "quartermaster coordinator ask", "- threads: none active", "- ticker: stopped"} {
+	for _, want := range []string{"Nothing waits on the operator.", "quartermaster desk ask", "- threads: none active", "- ticker: stopped",
+		"- the ticker is down: `quartermaster desk` starts it again and focuses the desk session; `quartermaster desk status` shows both layers"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("empty desk view lacks %q:\n%s", want, text)
 		}
 	}
+	if strings.Contains(text, "quartermaster coordinator") {
+		t.Errorf("the desk view points the desk session at Layer 2's command:\n%s", text)
+	}
 	raw, _ := renderDeskContext(buildDeskContext(cfg, deskContextInput{now: t0}), t0, true)
 	if !strings.Contains(raw, `"needs_your_decision": []`) || !strings.Contains(raw, `"delegations": []`) {
 		t.Errorf("empty JSON lists are null:\n%s", raw)
+	}
+}
+
+// The fleet snapshot names what is down behind the desk session and the
+// desk command that starts it, only in delegated mode.
+func TestDeskRestartHint(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	delegated := Config{CoordinatorName: "quartermaster", CoordinatorMode: coordinatorModeDelegated}
+	up := &coordinatorLayerStatus{Name: coordinatorExecActor, Alive: true}
+	down := &coordinatorLayerStatus{Name: coordinatorExecActor}
+	for name, tc := range map[string]struct {
+		cfg     Config
+		layer2  *coordinatorLayerStatus
+		ticking bool
+		want    string
+	}{
+		"both up":         {delegated, up, true, ""},
+		"Layer 2 down":    {delegated, down, true, "Layer 2 is down: `quartermaster desk` starts it again"},
+		"both down":       {delegated, down, false, "Layer 2 and the ticker are down: `quartermaster desk` starts both again"},
+		"no Layer 2 read": {delegated, nil, true, ""},
+		"direct mode":     {Config{CoordinatorName: "quartermaster"}, nil, false, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := buildDeskContext(tc.cfg, deskContextInput{layer2: tc.layer2, tickerRunning: tc.ticking, now: t0})
+			if tc.want == "" {
+				if doc.Fleet.Restart != "" {
+					t.Fatalf("restart = %q, want none", doc.Fleet.Restart)
+				}
+				return
+			}
+			text, err := renderDeskContext(doc, t0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(doc.Fleet.Restart, tc.want) || !strings.Contains(text, "- "+doc.Fleet.Restart+"\n") {
+				t.Fatalf("restart = %q, want %q; text:\n%s", doc.Fleet.Restart, tc.want, text)
+			}
+		})
 	}
 }
 
@@ -242,7 +284,9 @@ func TestDeskGuide(t *testing.T) {
 		"quartermaster answer <bead> <choice> --expect <hash> [--question] --by tj",
 		"quartermaster autonomy level",
 		"quartermaster close <bead>",
-		"quartermaster coordinator ask",
+		"quartermaster desk ask \"<goal>\" [--bead <id>] [--key <k>]",
+		"quartermaster desk status",
+		"The operator opens you with `quartermaster desk`",
 		"bd show",
 		"never read or edit its files",
 		filepath.Join(inboxDir(), "*.json"),
@@ -254,6 +298,9 @@ func TestDeskGuide(t *testing.T) {
 	}
 	if strings.Contains(g, "quartermaster inbox done <file>") || strings.Contains(g, "quartermaster dispatch <bead>") || !strings.Contains(g, "never run `quartermaster inbox done`") {
 		t.Error("the desk guide teaches inbox or dispatch work")
+	}
+	if strings.Contains(g, "quartermaster coordinator ask") || strings.Contains(g, "quartermaster coordinator status") {
+		t.Error("the desk guide sends the desk session to coordinator ask or status, not desk's")
 	}
 	cfg.CoordinatorAgent = "claude"
 	if !strings.Contains(deskGuide(cfg), "Layer 2, quartermaster)") {
