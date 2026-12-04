@@ -709,7 +709,9 @@ func transitionDelegation(id, from, state, summary, by string, now time.Time) (D
 // CancelDelegation finishes an open delegation as blocked with Canceled set,
 // the way a canceled job ends. Canceling one already canceled is a no-op;
 // canceling one that finished otherwise fails with errDelegationTerminal.
-// There is no terminal hook: whoever cancels already knows.
+// It runs no terminal hook itself: `coordinator reply --status canceled`
+// runs it at once through NotifyDelegation, and the ticker's sweep
+// (notifyDelegationResults) runs it for any other cancel.
 func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) {
 	reason, err := delegationText("reason", reason)
 	if err != nil {
@@ -750,9 +752,13 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 // runs onTerminal (when non-nil) with the finished delegation and records
 // that it ran. The terminal state is durable before the hook runs; if the
 // hook fails the error is returned with the finished delegation, and
-// repeating the same reply runs the hook again until it succeeds. Delivery
-// is at least once: should recording the notified marker fail after the hook
-// succeeded, a retried reply runs it again, so the hook must be idempotent.
+// repeating the same reply, or NotifyDelegation, runs the hook again until
+// it succeeds. The replying process may also die between the terminal
+// append and the notified marker: the ticker runs the desk inbox's hook
+// through NotifyDelegation each pass for every finished delegation not yet
+// notified, so a desk result is never lost. Delivery is at least once:
+// should recording the notified marker fail after the hook succeeded, a
+// retry runs it again, so the hook must be idempotent.
 // A repeated reply never changes a recorded outcome and reports Deduped; a
 // reply naming a different outcome than the recorded one fails with
 // errDelegationTerminal. onTerminal runs under the delegation's lock, so it
@@ -827,20 +833,54 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 		if onTerminal == nil || cur.Notified {
 			return nil
 		}
-		if err := onTerminal(cur); err != nil {
-			return fmt.Errorf("%w: %s finished %s but its terminal hook failed (reply again to retry): %v", errDelegation, id, cur.State, err)
-		}
-		if err := appendDelegationEvent(id, DelegationEvent{At: time.Now().UTC(), Notified: true}); err != nil {
-			return err
-		}
 		deduped := out.Deduped
-		if out, err = GetDelegation(id); err != nil {
-			return err
-		}
+		out, err = notifyDelegationLocked(cur, onTerminal)
 		out.Deduped = deduped
-		return nil
+		return err
 	})
 	return out, err
+}
+
+// NotifyDelegation runs onTerminal for a finished delegation whose terminal
+// hook has not completed, and records that it did: what ReplyDelegation
+// does after a reply, for a reply whose process died after finishing the
+// delegation, or whose hook failed, and for a cancel. ran reports that the
+// hook ran and was recorded. An open delegation, or one already notified,
+// is left alone. It holds the delegation's lock, so it never runs the hook
+// alongside a reply's.
+func NotifyDelegation(id string, onTerminal func(Delegation) error) (d Delegation, ran bool, err error) {
+	if onTerminal == nil {
+		return Delegation{}, false, fmt.Errorf("%w: no terminal hook to run", errDelegation)
+	}
+	err = withDelegationLock(id, func() error {
+		cur, err := GetDelegation(id)
+		if err != nil {
+			return err
+		}
+		d = cur
+		if !cur.Terminal || cur.Notified {
+			return nil
+		}
+		if d, err = notifyDelegationLocked(cur, onTerminal); err != nil {
+			return err
+		}
+		ran = true
+		return nil
+	})
+	return d, ran, err
+}
+
+// notifyDelegationLocked runs onTerminal for the finished delegation cur,
+// then appends the notified marker; the caller holds cur's lock. On a hook
+// failure it returns cur unchanged with the error.
+func notifyDelegationLocked(cur Delegation, onTerminal func(Delegation) error) (Delegation, error) {
+	if err := onTerminal(cur); err != nil {
+		return cur, fmt.Errorf("%w: %s finished %s but its terminal hook failed (the ticker retries it on its next pass): %v", errDelegation, cur.ID, cur.State, err)
+	}
+	if err := appendDelegationEvent(cur.ID, DelegationEvent{At: time.Now().UTC(), Notified: true}); err != nil {
+		return cur, err
+	}
+	return GetDelegation(cur.ID)
 }
 
 // WaitDelegation polls a delegation every pollInterval (500ms when zero or

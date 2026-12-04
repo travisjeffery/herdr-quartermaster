@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -49,6 +50,8 @@ const (
 	deskClassifierDenialClass   = 9
 	deskEventsDirName           = "events"
 	deskEscalationsFile         = "escalations.json"
+	deskCursorFile              = "cursor.json"
+	deskCursorLockFile          = "cursor.lock"
 	deskEventFileSuffix         = ".json"
 	deskEventSlugFallback       = "fleet"
 	deskEventMaxDelegationIDLen = 64
@@ -106,6 +109,8 @@ type DeskEvent struct {
 	Source *DeskEventSource `json:"source,omitempty"`
 	// At is when the event reached the desk inbox: the desk session's
 	// wakeup watermark, so it is never the (older) time of its source.
+	// writeDeskEvent stamps it under the desk cursor lock, later than every
+	// event stored before it, whatever time the caller gave.
 	At time.Time `json:"at"`
 	// Clears is the observation that keeps a decision_needed actionable,
 	// the InboxCondition the inbox uses for the same cause; delegation
@@ -135,12 +140,16 @@ func knownDeskEventKind(k DeskEventKind) bool {
 
 var deskSlugUnsafe = regexp.MustCompile(`[^a-z0-9_-]+`)
 
-// deskEventSlug names an event's subject in its file name: the bead's agent
-// name, else the target, else the delegation, else the fleet. Never a path
-// separator.
+// deskEventSlug names an event's subject in its file name: a delegation
+// result's delegation, else the bead's agent name, else the target, else
+// the fleet. Never a path separator. A delegation result is named for its
+// delegation and outcome (<stamp>-<delegation id>-<kind>.json), so the
+// one written for a delegation is found by name.
 func deskEventSlug(e DeskEvent) string {
 	raw := deskEventSlugFallback
 	switch {
+	case deskDelegationResult(e.Kind) && e.DelegationID != "":
+		raw = e.DelegationID
 	case e.Bead != "":
 		raw = agentName(e.Bead)
 	case e.Target != "":
@@ -157,6 +166,18 @@ func deskEventSlug(e DeskEvent) string {
 
 func deskEventFileName(e DeskEvent) string {
 	return fmt.Sprintf("%d-%s-%s%s", e.At.UnixNano(), deskEventSlug(e), e.Kind, deskEventFileSuffix)
+}
+
+// deskEventNamed reports whether name is a name e is stored under: its own,
+// or for a delegation result about a bead, the bead's, which results were
+// named for before they were named for their delegation.
+func deskEventNamed(name string, e DeskEvent) bool {
+	if name == deskEventFileName(e) {
+		return true
+	}
+	legacy := e
+	legacy.DelegationID = ""
+	return deskDelegationResult(e.Kind) && e.Bead != "" && name == deskEventFileName(legacy)
 }
 
 func validateDeskEvent(e DeskEvent) error {
@@ -185,32 +206,169 @@ func validateDeskEvent(e DeskEvent) error {
 	return nil
 }
 
-// writeDeskEvent stores e atomically and returns its file name. A file
-// already holding that name moves e one nanosecond later rather than
-// overwrite it, so each event keeps its own watermark.
-func writeDeskEvent(e DeskEvent) (string, error) {
+func deskDelegationResult(k DeskEventKind) bool {
+	return k == DeskDelegationDone || k == DeskDelegationFailed
+}
+
+// The desk cursor. The desk session is woken on a watermark, the newest
+// desk event's At (pidesk.go), and its pi extension ignores a wakeup at or
+// below the watermark it already delivered. So an event must never be
+// stored at or below a watermark already taken: writeDeskEvent stamps each
+// event later than every event stored before it, and stores it, holding the
+// cursor lock; the ticker lists the desk inbox for its watermark holding the
+// same lock (pendingDeskWake). Whatever time a writer in another process
+// read before it got the lock, its event lands above every watermark taken
+// from events already stored.
+
+func deskCursorPath() string     { return filepath.Join(deskStateDir(), deskCursorFile) }
+func deskCursorLockPath() string { return filepath.Join(deskStateDir(), deskCursorLockFile) }
+
+// deskCursorMu serializes in-process holders alongside the cross-process
+// flock on cursor.lock.
+var deskCursorMu sync.Mutex
+
+// withDeskCursorLock runs fn holding the desk cursor lock. Never run slow
+// subprocesses or network calls inside fn.
+func withDeskCursorLock(fn func() error) error {
+	deskCursorMu.Lock()
+	defer deskCursorMu.Unlock()
+	if err := rpcPrivateDir(deskStateDir()); err != nil {
+		return err
+	}
+	return withFlock(deskStateDir(), deskCursorLockPath(), fn)
+}
+
+// deskCursor is the newest stamp writeDeskEvent has issued.
+type deskCursor struct {
+	Version int   `json:"version"`
+	Last    int64 `json:"last_unix_nano"`
+}
+
+// loadDeskCursor reads the newest stamp issued (caller holds the cursor
+// lock). Without a readable cursor file it is the newest event's, pending
+// or archived, read from their file names.
+func loadDeskCursor() time.Time {
+	var c deskCursor
+	if rpcLoad(deskCursorPath(), &c) == nil && c.Last > 0 {
+		return time.Unix(0, c.Last)
+	}
+	var last int64
+	for _, dir := range []string{deskEventsDir(), deskEventsDoneDir()} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			ns, _, ok := strings.Cut(entry.Name(), "-")
+			if !ok || entry.IsDir() || !strings.HasSuffix(entry.Name(), deskEventFileSuffix) {
+				continue
+			}
+			if n, err := strconv.ParseInt(ns, 10, 64); err == nil && n > last {
+				last = n
+			}
+		}
+	}
+	if last == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, last)
+}
+
+// prepareDeskEvent fills e's defaults, validates it and makes the desk
+// directories.
+func prepareDeskEvent(e *DeskEvent) error {
 	if e.Clears == nil {
 		e.Clears = &InboxCondition{Kind: "manual", Bead: e.Bead}
 	}
-	if err := validateDeskEvent(e); err != nil {
-		return "", err
+	if err := validateDeskEvent(*e); err != nil {
+		return err
 	}
 	if err := rpcPrivateDir(deskStateDir()); err != nil {
-		return "", err
+		return err
 	}
-	if err := rpcPrivateDir(deskEventsDir()); err != nil {
-		return "", err
+	return rpcPrivateDir(deskEventsDir())
+}
+
+// writeDeskEvent stores e atomically and returns its file name. It stamps
+// e later than every event stored before it (the desk cursor): e's own At
+// when that is later, else one nanosecond past the newest stamp. A legacy
+// file already holding the name moves it on another nanosecond rather than
+// overwrite it, so each event keeps its own watermark.
+func writeDeskEvent(e DeskEvent) (string, error) {
+	_, name, err := storeDeskEvent(e)
+	return name, err
+}
+
+// storeDeskEvent is writeDeskEvent, returning the event as stamped.
+func storeDeskEvent(e DeskEvent) (DeskEvent, string, error) {
+	if err := prepareDeskEvent(&e); err != nil {
+		return DeskEvent{}, "", err
+	}
+	var name string
+	err := withDeskCursorLock(func() error {
+		var err error
+		e, name, err = storeDeskEventLocked(e)
+		return err
+	})
+	if err != nil {
+		return DeskEvent{}, "", err
+	}
+	return e, name, nil
+}
+
+// storeDeskEventLocked stamps and stores a prepared event; the caller holds
+// the cursor lock. The cursor moves first: a crash before the event is
+// stored leaves a gap, never a later event stamped at or below it.
+func storeDeskEventLocked(e DeskEvent) (DeskEvent, string, error) {
+	if last := loadDeskCursor(); !e.At.After(last) {
+		e.At = last.Add(time.Nanosecond)
 	}
 	for range 1000 {
 		name := deskEventFileName(e)
 		_, errPending := os.Lstat(filepath.Join(deskEventsDir(), name))
 		_, errDone := os.Lstat(filepath.Join(deskEventsDoneDir(), name))
 		if errors.Is(errPending, fs.ErrNotExist) && errors.Is(errDone, fs.ErrNotExist) {
-			return name, rpcSave(filepath.Join(deskEventsDir(), name), e)
+			if err := rpcSave(deskCursorPath(), deskCursor{Version: 1, Last: e.At.UnixNano()}); err != nil {
+				return DeskEvent{}, "", err
+			}
+			return e, name, rpcSave(filepath.Join(deskEventsDir(), name), e)
 		}
 		e.At = e.At.Add(time.Nanosecond)
 	}
-	return "", errors.New("desk events: no free file name")
+	return DeskEvent{}, "", errors.New("desk events: no free file name")
+}
+
+// pendingDeskWake lists the pending desk events stamped after `after` and
+// not after now, oldest first, holding the cursor lock: an event stored
+// once it returns is stamped later than every one it listed, so a watermark
+// taken from them never passes over an event it did not see. With no desk
+// inbox it lists nothing and creates nothing.
+func pendingDeskWake(after, now time.Time) ([]DeskEventItem, error) {
+	if _, err := os.Lstat(deskEventsDir()); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	var out []DeskEventItem
+	err := withDeskCursorLock(func() error {
+		items, err := readDeskEvents()
+		for _, it := range items {
+			if it.At.After(after) && !it.At.After(now) {
+				out = append(out, it)
+			}
+		}
+		return err
+	})
+	return out, err
+}
+
+// deskWatermark is the newest of items' stamps, or after when there are
+// none.
+func deskWatermark(after time.Time, items []DeskEventItem) time.Time {
+	for _, it := range items {
+		if it.At.After(after) {
+			after = it.At
+		}
+	}
+	return after
 }
 
 // readDeskEvents lists the pending desk events, oldest first. A missing
@@ -280,7 +438,7 @@ func deskEventExists(cursor string, at time.Time) bool {
 				continue
 			}
 			var e DeskEvent
-			if rpcLoad(filepath.Join(dir, entry.Name()), &e) == nil && e.At.Equal(at) && entry.Name() == deskEventFileName(e) {
+			if rpcLoad(filepath.Join(dir, entry.Name()), &e) == nil && e.At.Equal(at) && deskEventNamed(entry.Name(), e) {
 				return true
 			}
 		}
@@ -711,17 +869,17 @@ func deskDelegationOutcome(d Delegation) string {
 // emitDeskDelegationEvent records a finished delegation's result in the
 // desk inbox, once: a result already written for it (pending or archived)
 // is returned with written false. It is the terminal hook of
-// ReplyDelegation and of quartermaster-exec, both at least once, so it must
-// be idempotent. It runs under the delegation's lock and only touches files;
-// waking the desk session is the caller's, after the lock.
+// ReplyDelegation, of quartermaster-exec and of the ticker's sweep
+// (notifyDelegationResults), all at least once, so it is idempotent: it
+// looks for the result and writes it holding the desk cursor lock, under
+// a name keyed by the delegation and its outcome. It runs under the
+// delegation's lock and only touches files; waking the desk session is the
+// caller's, after the lock.
 func emitDeskDelegationEvent(d Delegation, now time.Time) (DeskEvent, bool, error) {
 	if !d.Terminal {
 		return DeskEvent{}, false, fmt.Errorf("delegation %s is %s, not finished", d.ID, d.State)
 	}
 	kind := deskDelegationKind(d)
-	if e, ok := findDeskDelegationEvent(d.ID, kind); ok {
-		return e, false, nil
-	}
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -738,23 +896,37 @@ func emitDeskDelegationEvent(d Delegation, now time.Time) (DeskEvent, bool, erro
 	if d.Error != "" {
 		e.Evidence = []string{d.Error}
 	}
-	file, err := writeDeskEvent(e)
+	if err := prepareDeskEvent(&e); err != nil {
+		return DeskEvent{}, false, err
+	}
+	wrote := false
+	err := withDeskCursorLock(func() error {
+		if prev, ok := findDeskDelegationEvent(d.ID, kind); ok {
+			e = prev
+			return nil
+		}
+		stored, _, err := storeDeskEventLocked(e)
+		if err != nil {
+			return err
+		}
+		e, wrote = stored, true
+		return nil
+	})
 	if err != nil {
 		return DeskEvent{}, false, err
 	}
-	// writeDeskEvent may have moved At to a free file name.
-	var stored DeskEvent
-	if rpcLoad(filepath.Join(deskEventsDir(), file), &stored) == nil {
-		e = stored
-	}
-	return e, true, nil
+	return e, wrote, nil
 }
 
 // findDeskDelegationEvent finds the result of kind already written for a
 // delegation, pending or archived. File names end in the kind, so only
-// result files are read.
+// result files are read; a result named for its delegation
+// (<stamp>-<id>-<kind>.json) is found by name first, and one named for its
+// bead, as results were before, by reading the rest.
 func findDeskDelegationEvent(id string, kind DeskEventKind) (DeskEvent, bool) {
 	suffix := "-" + string(kind) + deskEventFileSuffix
+	named := "-" + deskEventSlug(DeskEvent{Kind: kind, DelegationID: id}) + suffix
+	var legacy []string
 	for _, dir := range []string{deskEventsDir(), deskEventsDoneDir()} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -764,13 +936,142 @@ func findDeskDelegationEvent(id string, kind DeskEventKind) (DeskEvent, bool) {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), suffix) {
 				continue
 			}
+			path := filepath.Join(dir, entry.Name())
+			if !strings.HasSuffix(entry.Name(), named) {
+				legacy = append(legacy, path)
+				continue
+			}
 			var e DeskEvent
-			if rpcLoad(filepath.Join(dir, entry.Name()), &e) == nil && e.Kind == kind && e.DelegationID == id {
+			if rpcLoad(path, &e) == nil && e.Kind == kind && e.DelegationID == id {
 				return e, true
 			}
 		}
 	}
+	for _, path := range legacy {
+		var e DeskEvent
+		if rpcLoad(path, &e) == nil && e.Kind == kind && e.DelegationID == id {
+			return e, true
+		}
+	}
 	return DeskEvent{}, false
+}
+
+// deskEventID names a desk event for `quartermaster desk ack`: its file
+// name without .json.
+func deskEventID(file string) string { return strings.TrimSuffix(file, deskEventFileSuffix) }
+
+// deskAckRefusal says why the desk session may not acknowledge a pending
+// desk event, or "" when it may: a delegation result, or a decision that
+// nothing else clears and nothing answers (an alert or notice on a manual
+// condition, or tied to no bead). A decision waiting on an answer (an
+// approval prompt, a needs_me question, Layer 2's own dialog) or on a live
+// cause clears itself once that is resolved.
+func deskAckRefusal(e DeskEvent) string {
+	switch {
+	case deskDelegationResult(e.Kind):
+		return ""
+	case e.ExpectHash != "" || e.Target != "":
+		return "it waits on the operator's answer and clears once answered"
+	case slices.Contains([]string{"prompt", "needs_me", "agent_blocked"}, deskDecisionKind(e)):
+		return fmt.Sprintf("it is %s's live %s, and clears itself once it is answered or resolved", e.Bead, deskDecisionKind(e))
+	case e.Bead != "" && e.Clears != nil && e.Clears.Kind != "manual":
+		return fmt.Sprintf("it clears itself once its cause (%s on %s) is resolved", e.Clears.Kind, e.Bead)
+	}
+	return ""
+}
+
+// deskAck is what `quartermaster desk ack` did for one id.
+type deskAck struct {
+	ID    string          `json:"id"`
+	Kinds []DeskEventKind `json:"kinds,omitempty"`
+	Files []string        `json:"files,omitempty"`
+	// Already is set when nothing for the id is pending but it was
+	// acknowledged (archived) before.
+	Already bool `json:"already,omitempty"`
+}
+
+// ackDeskEvents archives the pending desk events ids name, for the desk
+// session: a delegation id names its results, an event id (deskEventID,
+// or its file name) one event. Every id is checked before anything moves:
+// an unknown id, or one naming an event deskAckRefusal refuses, fails the
+// whole call. Acknowledging again what is already archived is a no-op. It
+// reads and writes only the desk inbox, never <state>/inbox.
+func ackDeskEvents(ids []string) ([]deskAck, error) {
+	items, err := readDeskEvents()
+	if err != nil {
+		return nil, err
+	}
+	var (
+		acks  []deskAck
+		files []string
+		errs  []error
+	)
+	for _, raw := range ids {
+		a, err := matchDeskAck(raw, items)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, f := range a.Files {
+			if !slices.Contains(files, f) {
+				files = append(files, f)
+			}
+		}
+		acks = append(acks, a)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	if _, err := deskEventsDoneFiles(files); err != nil {
+		return nil, err
+	}
+	return acks, nil
+}
+
+// matchDeskAck finds the pending events one `desk ack` id names, refusing
+// any deskAckRefusal refuses, or reports it archived already.
+func matchDeskAck(raw string, items []DeskEventItem) (deskAck, error) {
+	id := strings.TrimSuffix(strings.TrimSpace(raw), deskEventFileSuffix)
+	if id == "" || id == "." || strings.ContainsAny(id, "/\\\x00") {
+		return deskAck{}, fmt.Errorf("invalid desk event or delegation id %q", raw)
+	}
+	a := deskAck{ID: id}
+	var errs []error
+	for _, it := range items {
+		if deskEventID(it.File) != id && (!deskDelegationResult(it.Kind) || it.DelegationID != id) {
+			continue
+		}
+		if why := deskAckRefusal(it.DeskEvent); why != "" {
+			errs = append(errs, fmt.Errorf("%s is a %s the desk session does not acknowledge: %s", id, deskDecisionKind(it.DeskEvent), why))
+			continue
+		}
+		a.Files = append(a.Files, it.File)
+		a.Kinds = append(a.Kinds, it.Kind)
+	}
+	switch {
+	case len(errs) > 0:
+		return deskAck{}, errors.Join(errs...)
+	case len(a.Files) > 0:
+	case deskEventArchived(id):
+		a.Already = true
+	default:
+		return deskAck{}, fmt.Errorf("no pending desk event or delegation result %q (`quartermaster context --view desk` lists them)", id)
+	}
+	return a, nil
+}
+
+// deskEventArchived reports a desk event, or a delegation's result, that
+// is archived already.
+func deskEventArchived(id string) bool {
+	if _, err := os.Lstat(filepath.Join(deskEventsDoneDir(), id+deskEventFileSuffix)); err == nil {
+		return true
+	}
+	for _, kind := range []DeskEventKind{DeskDelegationDone, DeskDelegationFailed} {
+		if _, ok := findDeskDelegationEvent(id, kind); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // deskTapLinks mints answer links for a routed decision when [tap] is on:

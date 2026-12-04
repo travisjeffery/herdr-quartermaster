@@ -90,10 +90,11 @@ func TestDeskEventStoreRoundTrip(t *testing.T) {
 		}
 		files = append(files, file)
 	}
+	// One time given three times: each is stamped past the last.
 	want := []string{
 		fmt.Sprintf("%d-task-one-decision_needed.json", t0.UnixNano()),
-		fmt.Sprintf("%d-d-42-delegation_done.json", t0.UnixNano()),
-		fmt.Sprintf("%d-d-43-delegation_failed.json", t0.UnixNano()),
+		fmt.Sprintf("%d-d-42-delegation_done.json", t0.UnixNano()+1),
+		fmt.Sprintf("%d-d-43-delegation_failed.json", t0.UnixNano()+2),
 	}
 	if !slices.Equal(files, want) {
 		t.Fatalf("files = %v, want %v", files, want)
@@ -123,10 +124,10 @@ func TestDeskEventStoreRoundTrip(t *testing.T) {
 		t.Fatalf("delegation round trip = %+v", d)
 	}
 
-	// The same name never overwrites: the later event moves a nanosecond on.
+	// A later write at an earlier time is stamped past the newest.
 	again, err := writeDeskEvent(done)
-	if err != nil || again != fmt.Sprintf("%d-d-42-delegation_done.json", t0.UnixNano()+1) {
-		t.Fatalf("collision = %q, %v", again, err)
+	if err != nil || again != fmt.Sprintf("%d-d-42-delegation_done.json", t0.UnixNano()+3) {
+		t.Fatalf("stale write = %q, %v", again, err)
 	}
 
 	cursor := fmt.Sprintf("%019d", t0.UnixNano())
@@ -237,7 +238,8 @@ func TestRouteDeskEventsFromLiveState(t *testing.T) {
 		t.Fatalf("escalated at once %v, want %v", keysOf(got), keysOf(want))
 	}
 	for key, reason := range want {
-		if it := got[key]; it.Reason != reason || !it.At.Equal(start) || it.Clears == nil || it.Clears.Bead != it.Bead || it.Source != nil {
+		// Stamped now, each a nanosecond past the one before it.
+		if it := got[key]; it.Reason != reason || it.At.Before(start) || it.At.Sub(start) >= time.Microsecond || it.Clears == nil || it.Clears.Bead != it.Bead || it.Source != nil {
 			t.Errorf("%s = %+v, want reason %q stamped %v", key, it, reason, start)
 		}
 	}

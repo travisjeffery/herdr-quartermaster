@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -626,7 +627,7 @@ func TestDeskOpenArgsCheck(t *testing.T) {
 		{nil, ""},
 		{[]string{"--agent", "claude"}, ""},
 		{[]string{"--agent", "claude", "status"}, "put flags after the subcommand: quartermaster desk status"},
-		{[]string{"open"}, `unknown desk command "open" (status or ask)`},
+		{[]string{"open"}, `unknown desk command "open" (status, ask or ack)`},
 		{[]string{"--exec"}, "desk takes only --agent, not --exec (`quartermaster coordinator` takes --direct, --exec and --handoff;"},
 		{[]string{"--direct", "--handoff"}, "not --direct, --handoff ("},
 		{[]string{"--json", "--agent", "pi", "--by", "tj"}, "not --by, --json ("},
@@ -770,5 +771,144 @@ func TestCoordinatorReplyConcurrentCancel(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("%d results for one canceled delegation", n)
+	}
+}
+
+// snapshotTree reads every file under dir, by path relative to it.
+func snapshotTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, path)
+		out[rel] = string(b)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// `desk ack` acknowledges a delegation's results (by its id) and a desk item
+// nothing else clears (by its event id), refuses a decision that waits on an
+// answer or a live cause and a Layer 2 caller, and never reads or writes
+// <state>/inbox.
+func TestDeskAck(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := rpcDelegatedConfig()
+	f := &fakeCoordinatorEnv{env: map[string]string{layerEnv: layerDesk}, wd: cfg.deskDir()}
+	ack := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := deskSubCmd(cfg, f.cli(), append([]string{"ack"}, args...), &out)
+		return out.String(), err
+	}
+	d, err := CreateDelegation(DelegationRequest{Goal: "ship it"}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinatorSubCmd(cfg, f.cli(), []string{"reply", d.ID, "--status", "done", "--summary", "shipped"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	// A notice nothing else clears (the fleet-wide lease-expired alert), a
+	// needs_me question, and a dialog Layer 2's own pi raised.
+	_, notice, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Key: "alert||1--lease_expired.json", Reason: string(EventLeaseExpired),
+		Question: "lease expired", Source: &DeskEventSource{File: "1--lease_expired.json", Kind: EventLeaseExpired, At: t0}, Clears: &InboxCondition{Kind: "manual"}, At: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, question, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: "b-1", Key: "needs_me|b-1|fp", Reason: needsMeGateRunCommand,
+		Question: "RUN: make deploy", Clears: &InboxCondition{Kind: "needs_me", Bead: "b-1", Key: "fp"}, At: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dialog, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Target: layer2Target, Key: layer2DeskKey("h1"), ExpectHash: "h1", Question: "Allow?", At: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The inbox is Layer 2's: here it can be neither read nor written, and
+	// it ends as it began.
+	if err := writeEvent(Event{Bead: "b-1", Kind: EventNeedsYou, At: t0, Summary: "raw"}); err != nil {
+		t.Fatal(err)
+	}
+	inbox := snapshotTree(t, inboxDir())
+	if err := os.Chmod(inboxDir(), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(inboxDir(), 0o700) })
+
+	// One refused id fails the call, and nothing moves.
+	if _, err := ack(d.ID, deskEventID(question)); err == nil || !strings.Contains(err.Error(), "it is b-1's live needs_me, and clears itself once it is answered or resolved") {
+		t.Fatalf("ack of a needs_me question: %v", err)
+	}
+	if n := len(pendingResults(t, d.ID)); n != 1 {
+		t.Fatalf("a refused call archived the delegation's result (%d pending)", n)
+	}
+	for args, want := range map[string]string{
+		deskEventID(dialog): "waits on the operator's answer",
+		"dlg-ffffffffffff":  "no pending desk event or delegation result",
+		"../x":              "invalid desk event or delegation id",
+	} {
+		if _, err := ack(args); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("ack %s: %v, want %q", args, err, want)
+		}
+	}
+	// A delegation id, and an event id given as its file name.
+	out, err := ack(d.ID, notice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "acknowledged "+d.ID+" (delegation_done)") || !strings.Contains(out, "acknowledged "+deskEventID(notice)+" (decision_needed)") {
+		t.Fatalf("out = %q", out)
+	}
+	left, _ := readDeskEvents()
+	if len(left) != 2 || left[0].File != question || left[1].File != dialog {
+		t.Fatalf("pending after ack = %+v", left)
+	}
+	if done := deskFiles(t, deskEventsDoneDir()); len(done) != 2 {
+		t.Fatalf("archive = %v", done)
+	}
+	// Again: already acknowledged.
+	out, err = ack(d.ID, deskEventID(notice), "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Acknowledged []deskAck `json:"acknowledged"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil || len(doc.Acknowledged) != 2 || !doc.Acknowledged[0].Already || !doc.Acknowledged[1].Already {
+		t.Fatalf("repeat ack = %s, %v", out, err)
+	}
+	// The desk view lists neither now; the decisions left carry no ack.
+	all, _ := ListDelegations()
+	view := buildDeskContext(cfg, deskContextInput{events: left, delegations: all, now: t0})
+	if len(view.Delegations) != 0 || len(view.NeedsYourDecision) != 2 {
+		t.Fatalf("desk view after ack = %+v", view)
+	}
+	for _, v := range view.NeedsYourDecision {
+		if v.Ack != "" || v.ID == "" {
+			t.Errorf("decision %+v offers an ack", v)
+		}
+	}
+	// Layer 2 may not acknowledge the desk's inbox.
+	f.env[layerEnv] = layerExec
+	if _, err := ack(deskEventID(notice)); err == nil || !strings.Contains(err.Error(), "desk ack is the desk session's") {
+		t.Fatalf("Layer 2's ack: %v", err)
+	}
+	f.env[layerEnv] = layerDesk
+	if _, err := ack(); err == nil || err.Error() != deskAckUsage {
+		t.Fatalf("bare ack: %v", err)
+	}
+	if err := os.Chmod(inboxDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if after := snapshotTree(t, inboxDir()); !maps.Equal(after, inbox) {
+		t.Fatalf("inbox changed: %v, was %v", after, inbox)
 	}
 }
