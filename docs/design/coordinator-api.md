@@ -344,7 +344,7 @@ app. TJ approved (2026-11-22) growing the listener instead:
 
 ```http
 GET /tap-links/backend-iarz.1 HTTP/1.1
-Host: 100.78.70.17:8642
+Host: host.example-tailnet.ts.net:8642
 ```
 
 ```json
@@ -353,10 +353,10 @@ Host: 100.78.70.17:8642
   "question": "Which customer-hosted accounts may endpoint scanning cover?",
   "expires": "2026-11-23T21:47:00-05:00",
   "links": [
-    {"n": 1, "label": "Member accounts only now", "url": "http://100.78.70.17:8642/tap/<token>"},
-    {"n": 2, "label": "Include opted-in customer-hosted", "url": "http://100.78.70.17:8642/tap/<token>"}
+    {"n": 1, "label": "Member accounts only now", "url": "http://host.example-tailnet.ts.net:8642/tap/<token>"},
+    {"n": 2, "label": "Include opted-in customer-hosted", "url": "http://host.example-tailnet.ts.net:8642/tap/<token>"}
   ],
-  "free_text": {"url": "http://100.78.70.17:8642/tap/<token>", "max_chars": 2000}
+  "free_text": {"url": "http://host.example-tailnet.ts.net:8642/tap/<token>", "max_chars": 2000}
 }
 ```
 

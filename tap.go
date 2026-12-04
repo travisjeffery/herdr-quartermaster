@@ -369,12 +369,119 @@ func tailscaleIPv4() (string, error) {
 	return s, nil
 }
 
+// tapOwnDNSName resolves this machine's own MagicDNS name; tests replace it.
+var tapOwnDNSName = tailscaleDNSName
+
+// tailscaleDNSName is this machine's MagicDNS name, the host tap links and
+// the Web Inbox URL carry: Self.DNSName from tailscale status, trailing dot
+// trimmed. It errs when MagicDNS is off for the tailnet or the name is empty
+// or not a hostname, and callers then fall back to the Tailscale IPv4
+// address. It only names the host in URLs: the listener still binds the
+// address from tailscaleIPv4, and who may connect is unchanged.
+func tailscaleDNSName() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if body, status, handled, err := tailscaleLocalAPIGet(ctx, "/localapi/v0/status?peers=false"); handled {
+		if err != nil {
+			return "", fmt.Errorf("tailscale status: %w", err)
+		}
+		if status != http.StatusOK {
+			return "", fmt.Errorf("tailscale status: localapi HTTP %d", status)
+		}
+		return parseTailscaleDNSName(body)
+	}
+	out, err := exec.CommandContext(ctx, "tailscale", "status", "--json", "--peers=false").Output()
+	if err != nil {
+		return "", fmt.Errorf("tailscale status --json: %w", err)
+	}
+	return parseTailscaleDNSName(out)
+}
+
+// parseTailscaleDNSName reads Self.DNSName out of `tailscale status --json`
+// (or LocalAPI status). A status without CurrentTailnet (an older
+// tailscaled) is taken at its Self.DNSName.
+func parseTailscaleDNSName(data []byte) (string, error) {
+	var st struct {
+		Self *struct {
+			DNSName string `json:"DNSName"`
+		} `json:"Self"`
+		CurrentTailnet *struct {
+			MagicDNSEnabled bool `json:"MagicDNSEnabled"`
+		} `json:"CurrentTailnet"`
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		return "", fmt.Errorf("tailscale status: %w", err)
+	}
+	if st.CurrentTailnet != nil && !st.CurrentTailnet.MagicDNSEnabled {
+		return "", errors.New("tailscale status: MagicDNS is off for this tailnet")
+	}
+	if st.Self == nil {
+		return "", errors.New("tailscale status: no Self node")
+	}
+	name := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(st.Self.DNSName), "."))
+	if name == "" {
+		return "", errors.New("tailscale status: Self has no DNSName")
+	}
+	if !isMagicDNSHostname(name) {
+		return "", fmt.Errorf("tailscale status: DNSName %q is not a hostname", name)
+	}
+	return name, nil
+}
+
+// isMagicDNSHostname reports whether name is a fully qualified hostname fit
+// for a URL host: dot-separated LDH labels of 1-63 characters, at least two
+// labels, 253 characters at most, and not an IP literal.
+func isMagicDNSHostname(name string) bool {
+	if len(name) > 253 || net.ParseIP(name) != nil {
+		return false
+	}
+	labels := strings.Split(name, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, l := range labels {
+		if !isLDHLabel(l) {
+			return false
+		}
+	}
+	return true
+}
+
+// isLDHLabel reports whether l is one lowercase DNS label: letters, digits
+// and inner hyphens, 1-63 characters.
+func isLDHLabel(l string) bool {
+	if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+		return false
+	}
+	for _, r := range l {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// tapLinkHost is the host a tap URL carries: this machine's MagicDNS name,
+// or its Tailscale address ip when MagicDNS is off or the name is
+// unavailable.
+func tapLinkHost(ip string) string {
+	if name, err := tapOwnDNSName(); err == nil && name != "" {
+		return name
+	}
+	return ip
+}
+
+// tapBaseFor is the base of every tap URL for a tap endpoint on ip:port.
+func tapBaseFor(ip string, port int) string {
+	return "http://" + net.JoinHostPort(tapLinkHost(ip), strconv.Itoa(port))
+}
+
 type tapServer struct {
 	cfg     TapConfig
 	fullCfg Config
 	env     promptEnv
 	inbox   *tapInboxEnv
-	base    string // "http://<tailnet-ip>:<port>" when known from listener bind
+	base    string // "http://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
 	secret  []byte
 	whois   func(ip string) (tapIdentity, error)
 	consume func(nonce string, exp time.Time, now time.Time) (bool, error)
@@ -785,14 +892,16 @@ func tapPage(w http.ResponseWriter, status int, title, body string) {
 	}{Title: title, Body: body, ShowInbox: status != http.StatusForbidden})
 }
 
-// tapBaseURL is where tap links point: this machine's tailnet address. It is
-// unresolved when tailscale is down, and links are then not minted at all.
+// tapBaseURL is where tap links point: this machine's MagicDNS name, or its
+// tailnet address when MagicDNS is unavailable. It is unresolved when
+// tailscale is down (no tailnet address, so no listener either), and links
+// are then not minted at all.
 func tapBaseURL(cfg TapConfig) (string, error) {
 	ip, err := tapOwnIP()
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("http://%s:%d", ip, cfg.port()), nil
+	return tapBaseFor(ip, cfg.port()), nil
 }
 
 type tapLink struct {
@@ -1016,7 +1125,9 @@ func startTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv, log
 	if err != nil {
 		return nil, err
 	}
-	s.base = fmt.Sprintf("http://%s:%d", ip, cfg.Tap.port())
+	// Links name the MagicDNS host when there is one; the listener below
+	// binds the tailnet address only, either way.
+	s.base = tapBaseFor(ip, cfg.Tap.port())
 	if logf != nil {
 		s.logf = logf
 	}
@@ -1035,7 +1146,8 @@ func startTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv, log
 }
 
 // tapInboxURL returns the bookmarkable Tailnet Web Inbox URL when [tap] is
-// enabled, valid, and this machine's Tailscale IPv4 address resolves.
+// enabled, valid, and this machine's Tailscale IPv4 address resolves. Its
+// host is the MagicDNS name, or that address when MagicDNS is unavailable.
 func tapInboxURL(cfg Config) (string, error) {
 	if !cfg.Tap.Enabled {
 		return "", errors.New("approval taps are off: set [tap] enabled with devices in config.toml (docs/approval-taps.md)")

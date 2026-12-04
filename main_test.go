@@ -45,6 +45,10 @@ func TestMain(m *testing.M) {
 	for _, k := range []string{"HERDR_BIN_PATH", "HERDR_SOCKET_PATH", "HERDR_SESSION", "BEADS_DIR"} {
 		os.Unsetenv(k)
 	}
+	// Tap URLs must never carry the live machine's MagicDNS name in a test:
+	// by default MagicDNS is unavailable, so links fall back to the faked
+	// tailnet address. Tests of the name set their own.
+	tapOwnDNSName = func() (string, error) { return "", errors.New("MagicDNS is not faked in this test") }
 	if u := os.Getenv("QM_TEST_USERNAME"); u != "" {
 		currentUsername = func() (string, error) { return u, nil }
 	}
