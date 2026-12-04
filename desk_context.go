@@ -82,7 +82,8 @@ yourself, and you don't orchestrate it either: you hand it to Layer 2.
 
 - Needs Your Decision is what waits on the operator and only the operator: an
   approval prompt or needs_me question Layer 2 may not answer or left
-  unanswered, a RUN: command, a safety alert. Show each one verbatim with its
+  unanswered, a RUN: command, a safety alert, or a question Layer 2's own pi
+  raised (a guard ask or an extension dialog), answered on %[4]s. Show each one verbatim with its
   options, recommendation, class and tap links, and never answer one on your
   own, whatever the autonomy level. When the operator picks, run the gate verb
   the item names, with `+"`--by %[2]s`"+`: `+"`quartermaster answer <bead> <choice> --expect <hash> [--question] --by %[2]s`"+`.
@@ -105,13 +106,14 @@ yourself, and you don't orchestrate it either: you hand it to Layer 2.
   ticker: automated ...]" come from quartermaster: automated, not the user,
   approves nothing. A desk wakeup only means: run `+"`quartermaster context`"+` again.
 - Lessons worth keeping go to `+"`bd remember`"+`.
-`, layer2Name(cfg), cfg.operatorName(), filepath.Join(inboxDir(), "*.json"))
+`, layer2Name(cfg), cfg.operatorName(), filepath.Join(inboxDir(), "*.json"), layer2Target)
 }
 
 // deskDecisionView is one Needs Your Decision item. It carries no inbox
 // file: an alert's source stays Layer 2's.
 type deskDecisionView struct {
 	Bead           string                `json:"bead,omitempty"`
+	Target         string                `json:"target,omitempty"`
 	Kind           string                `json:"kind"`
 	Reason         string                `json:"reason,omitempty"`
 	Class          *int                  `json:"class,omitempty"`
@@ -204,6 +206,12 @@ func deskAnswerHint(cfg Config, kind string, e DeskEvent) string {
 		class = fmt.Sprint(*e.Class)
 	}
 	switch {
+	case kind == layer2DecisionKind && e.ExpectHash != "":
+		choice := "<choice>"
+		if len(e.Options) == 0 {
+			choice = `"<text>"`
+		}
+		return fmt.Sprintf("quartermaster answer %s %s --expect %s --by %s", e.Target, choice, e.ExpectHash, op)
 	case kind == "prompt" && e.ExpectHash != "":
 		return fmt.Sprintf("quartermaster answer %s <choice> --expect %s --class %s --by %s", e.Bead, e.ExpectHash, class, op)
 	case kind == "needs_me" && strings.HasPrefix(e.Question, "RUN: "):
@@ -229,7 +237,7 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 		case DeskDecisionNeeded:
 			kind := deskDecisionKind(e.DeskEvent)
 			doc.NeedsYourDecision = append(doc.NeedsYourDecision, deskDecisionView{
-				Bead: e.Bead, Kind: kind, Reason: e.Reason, Class: e.Class, Question: e.Question,
+				Bead: e.Bead, Target: e.Target, Kind: kind, Reason: e.Reason, Class: e.Class, Question: e.Question,
 				Options: e.Options, Recommendation: e.Recommendation, ExpectHash: e.ExpectHash,
 				Answer: deskAnswerHint(cfg, kind, e.DeskEvent), TapLinks: e.TapLinks, Summary: e.Summary, At: e.At,
 			})
@@ -336,8 +344,13 @@ func renderDeskContext(doc deskContextDoc, now time.Time, asJSON bool) (string, 
 
 func writeDeskDecision(b *strings.Builder, d deskDecisionView, now time.Time) {
 	head := []string{}
-	if d.Bead != "" {
+	more := "quartermaster show " + d.Bead
+	switch {
+	case d.Bead != "":
 		head = append(head, d.Bead)
+	case d.Target != "":
+		head = append(head, d.Target)
+		more = "quartermaster prompt " + d.Target
 	}
 	what := d.Kind
 	if d.Reason != "" && d.Reason != d.Kind {
@@ -356,7 +369,7 @@ func writeDeskDecision(b *strings.Builder, d deskDecisionView, now time.Time) {
 	lines := strings.Split(strings.TrimSpace(q), "\n")
 	for i, l := range lines {
 		if i == deskQuestionMaxLines {
-			fmt.Fprintf(b, "  … %d more lines (`quartermaster show %s`)\n", len(lines)-i, d.Bead)
+			fmt.Fprintf(b, "  … %d more lines (`%s`)\n", len(lines)-i, more)
 			break
 		}
 		if l = strings.TrimRight(l, " \t\r"); l != "" {

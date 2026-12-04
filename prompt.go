@@ -495,8 +495,14 @@ func readAgentPrompt(env promptEnv, host string, a *Agent) (ApprovalPrompt, erro
 	return p, nil
 }
 
-// workerPrompt reads the prompt a bead's worker is showing.
+// workerPrompt reads the prompt a bead's worker is showing. For Layer 2
+// (layer2Target) it is the oldest question its own pi raised that still
+// waits on the operator (layer2decisions.go).
 func workerPrompt(env promptEnv, id string) (ApprovalPrompt, string, *Agent, error) {
+	if id == layer2Target {
+		p, a, err := layer2Prompt("")
+		return p, localHost, a, err
+	}
 	b, err := env.show(id)
 	if err != nil {
 		return ApprovalPrompt{}, "", nil, err
@@ -519,9 +525,22 @@ func workerPrompt(env promptEnv, id string) (ApprovalPrompt, string, *Agent, err
 	return p, host, a, nil
 }
 
+// promptFor is the prompt with hash a tap or answer means: the worker's one
+// prompt, or for Layer 2 the question named by hash among those waiting.
+func promptFor(env promptEnv, id, hash string) (ApprovalPrompt, string, *Agent, error) {
+	if id == layer2Target {
+		p, a, err := layer2Prompt(hash)
+		return p, localHost, a, err
+	}
+	return workerPrompt(env, id)
+}
+
 // showPrompt is the prompt command: the worker's prompt, its hash, and how to
-// answer it.
+// answer it; for Layer 2, every question its pi raised that still waits.
 func showPrompt(env promptEnv, id string) (string, error) {
+	if id == layer2Target {
+		return showLayer2Prompts(env.cfg)
+	}
 	p, _, a, err := workerPrompt(env, id)
 	if err != nil {
 		return "", err
@@ -555,6 +574,11 @@ func answerPromptVia(env promptEnv, id, choice, expect, by string, class int, vi
 	}
 	if class > 9 {
 		return "", errors.New("--class must be 0-9")
+	}
+	if id == layer2Target {
+		// Layer 2's own question: answered by the operator alone, and kept
+		// for its dialog's return rather than typed into a pane.
+		return answerLayer2(env, choice, expect, by, via)
 	}
 	p, host, a, err := workerPrompt(env, id)
 	if err != nil {

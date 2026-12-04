@@ -99,6 +99,8 @@ type boardEnv struct {
 	native     func() map[string]rpcVisibility
 	isNative   func(id string) bool
 	viewNative func(id, title string, links []string) error
+	// layer2 lists the questions Layer 2's own pi raised that still wait.
+	layer2 func() []layer2Decision
 
 	readPrompt    func(id string) (ApprovalPrompt, error)
 	answerPrompt  func(id, choice, expect string) (string, error)
@@ -222,6 +224,10 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 		native:     rpcVisibilityAll,
 		isNative:   rpcExists,
 		viewNative: runRPCView,
+		layer2: func() []layer2Decision {
+			ds, _ := pendingLayer2Decisions()
+			return ds
+		},
 
 		readPrompt: func(id string) (ApprovalPrompt, error) {
 			p, _, _, err := workerPrompt(pEnv, id)
@@ -328,6 +334,7 @@ type (
 		st     TickerState
 		inbox  []InboxItem
 		snooze SnoozeState
+		layer2 []layer2Decision
 	}
 	gcMsg struct {
 		items []gcItem
@@ -788,7 +795,11 @@ func (m *board) tick() []cmd {
 			if m.env.snoozes != nil {
 				sn = m.env.snoozes()
 			}
-			return localMsg{st: st, inbox: inbox, snooze: sn}
+			var l2 []layer2Decision
+			if m.env.layer2 != nil {
+				l2 = m.env.layer2()
+			}
+			return localMsg{st: st, inbox: inbox, snooze: sn, layer2: l2}
 		})
 	}
 	if !m.beadsLoading && now.Sub(m.beadsTried) >= beadsEvery {
@@ -952,6 +963,7 @@ func (m *board) apply(x msg) []cmd {
 		if x.snooze.Beads != nil || m.env.snoozes != nil {
 			m.data.Snooze = x.snooze
 		}
+		m.data.Layer2 = x.layer2
 		m.rebuild()
 		m.rebuildEvents()
 	case eventsMsg:

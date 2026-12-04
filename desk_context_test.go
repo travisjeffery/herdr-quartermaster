@@ -262,7 +262,8 @@ func TestDeskGuide(t *testing.T) {
 }
 
 // The coordinator guide is unchanged in direct mode; in delegated mode it
-// tells Layer 2 how delegations reach it and how to reply.
+// tells Layer 2 how delegations reach it and how to reply. The goldens
+// (layer2fence_test.go) pin both whole guides.
 func TestCoordinatorGuideLayer2Section(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := Config{CoordinatorName: "quartermaster", CoordinatorAgent: "pi"}
@@ -284,8 +285,8 @@ func TestCoordinatorGuideLayer2Section(t *testing.T) {
 			t.Errorf("Layer 2 guide lacks %q", want)
 		}
 	}
-	if strings.Replace(g, layer2Guide(cfg), "", 1) != direct {
-		t.Error("delegated mode changed more than the Layer 2 section")
+	if !strings.Contains(g, layer2Guide(cfg)) || strings.Contains(g, "## App-facing conventions") {
+		t.Error("delegated mode's guide is not Layer 2's: it lacks the Layer 2 section or keeps the app conventions")
 	}
 }
 

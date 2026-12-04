@@ -211,6 +211,17 @@ passed with `-e`):
   blocks with the usual hand-off. The list starts empty, so nothing asks
   until you add to it; a hook's `deny` is never asked about.
 
+  The delegated background coordinator (`QUARTERMASTER_LAYER=exec`,
+  quartermaster-exec) has no control socket, no bead and nobody at it. It
+  asks about an ask-listed command with a select dialog instead, which its
+  supervisor declines at once, so it never stalls, and puts to the operator
+  as a desk decision (`quartermaster answer quartermaster-exec <n> --expect
+  <hash> --by <operator>`, the board or a tap). Once answered, Layer 2 is
+  told; retrying the same command within the hour gets the operator's
+  answer, once. Everything else it may not run blocks with a hand-off for
+  Layer 2: a `RUN:` note on the bead whose work needs it, or a `needs_tj`
+  delegation reply.
+
   ```toml
   [agents.pi]
   ask = ['^git push --force(-with-lease)? origin tj/']  # JavaScript regexps on the bash command
@@ -220,7 +231,9 @@ passed with `-e`):
   is read-only by its definition (`tools:` limited to read, grep, find, ls).
   A pi subagent is a separate pi process without this extension.
 - **Dialogs.** An extension dialog is reported to herdr as blocked, so the
-  thread shows as waiting on you; answer it in the pane.
+  thread shows as waiting on you; answer it in the pane. The delegated
+  background coordinator runs headless: its supervisor declines every dialog
+  at once and puts it to the operator as a desk decision, as above.
 - **Compaction.** For a beads worker, `bd prime` goes back into context after
   a compaction, like Claude Code's PreCompact hook — except when
   `QUARTERMASTER_ROLE=autoresearch`, which skips `bd prime` re-injection so

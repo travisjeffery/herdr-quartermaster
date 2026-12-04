@@ -46,7 +46,8 @@ import (
 //     0700 keeps out other users and stale clients; it is not a boundary
 //     against the same user.
 //
-// Its operations are status, enqueue_delegation, inbox, tail and stop.
+// Its operations are status, enqueue_delegation, inbox, answers, tail and
+// stop.
 //
 // Delegations reach pi one at a time and only between turns. The supervisor
 // keeps a durable FIFO of delivery receipts (pending -> intent -> accepted or
@@ -61,6 +62,14 @@ import (
 // and is sent again. The model is then told once, with their whole goals,
 // about delivered delegations still open when the notice goes out, since a
 // fresh pi does not resume an interrupted turn.
+//
+// Nobody is at pi to answer an extension dialog. The supervisor declines
+// each at once, never halting, so pi carries on and delegations keep
+// flowing, and records it as a decision for the operator
+// (layer2decisions.go), put to them through the OnDecision hook. When the
+// operator answers one (the answers operation wakes the supervisor), pi is
+// told once, between turns like any notice, and the same dialog raised again
+// gets that answer.
 
 const (
 	coordinatorExecSchemaVersion = 1
@@ -75,6 +84,7 @@ const (
 	coordinatorExecDelegationTag = "[quartermaster.delegation]"
 	coordinatorExecRecoveryTag   = "[quartermaster.delegation-recovery]"
 	coordinatorExecInboxTag      = "[quartermaster.inbox]"
+	coordinatorExecAnswerTag     = "[quartermaster.dialog-answer]"
 )
 
 // Supervisor phases, as exec.json and status report them.
@@ -297,6 +307,10 @@ type coordinatorExecOptions struct {
 	// OnTerminal runs when the supervisor itself finishes a delegation,
 	// which it does only when pi has refused its prompt too many times.
 	OnTerminal func(Delegation) error
+	// OnDecision runs when pi raises a dialog the operator has not answered:
+	// it puts the decision to them (raiseLayer2Decision). It must be
+	// idempotent: the same dialog raised again runs it again.
+	OnDecision func(layer2Decision) error
 }
 
 func (o coordinatorExecOptions) withDefaults() coordinatorExecOptions {
@@ -413,10 +427,19 @@ type coordinatorExec struct {
 	// found them, until pi accepts it. Its text is rebuilt at each send.
 	recovery      []Delegation
 	recoverySends int
+	// answersPending says the operator may have answered a decision pi
+	// has not been told of; announcing is the hashes the notice in flight
+	// names.
+	answersPending bool
+	announcing     []string
+	answerSends    int
+	// deciding serializes putting decisions to the operator, so two dialogs
+	// raised together become one desk event, not two.
+	deciding sync.Mutex
 	// Pauses after pi refuses a prompt, per kind, with refusals in a row.
-	queueHold, inboxHold, recoveryHold            time.Time
-	queueRefusals, inboxRefusals, recoveryRefusal int
-	timer                                         *time.Timer
+	queueHold, inboxHold, recoveryHold, answerHold               time.Time
+	queueRefusals, inboxRefusals, recoveryRefusal, answerRefusal int
+	timer                                                        *time.Timer
 }
 
 func (s *coordinatorExec) saveLocked() error { return saveCoordinatorExecMeta(s.meta) }
@@ -911,6 +934,16 @@ func (s *coordinatorExec) handle(req coordinatorExecRequest) coordinatorExecRepl
 			s.signal()
 		}
 		return coordinatorExecReply{OK: true, Ack: s.meta.InboxThrough, Queued: s.inboxPending > s.meta.InboxThrough}
+	case "answers":
+		// The operator answered a decision: tell pi once it is idle.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.stopping {
+			return fail(errors.New("quartermaster-exec is stopping"))
+		}
+		s.answersPending = true
+		s.signal()
+		return coordinatorExecReply{OK: true}
 	case "tail":
 		lines, err := tailCoordinatorExecFile(s.meta.TranscriptPath, req.Lines)
 		if err != nil {
@@ -929,7 +962,7 @@ func (s *coordinatorExec) handle(req coordinatorExecRequest) coordinatorExecRepl
 		}
 		return coordinatorExecReply{OK: true}
 	}
-	return fail(fmt.Errorf("unknown operation %q (want status, enqueue_delegation, inbox, tail or stop)", req.Op))
+	return fail(fmt.Errorf("unknown operation %q (want status, enqueue_delegation, inbox, answers, tail or stop)", req.Op))
 }
 
 func (s *coordinatorExec) status() coordinatorExecStatus {
@@ -1022,19 +1055,47 @@ func (s *coordinatorExec) observe(raw []byte, rec rpcRecord) error {
 	case "extension_ui_request":
 		switch rec.Method {
 		case "confirm", "select", "input", "editor":
-			// Nobody is at a headless coordinator to answer a dialog: decline
-			// it, as a closed dialog would, and keep the transcript record.
-			p := s.proc
+			// Nobody is at a headless coordinator to answer a dialog. Off the
+			// output drain, answer it the operator's way if they already
+			// have, else decline it, as a closed dialog would, and put it to
+			// them. Neither halts the supervisor.
+			p, dlg := s.proc, layer2DialogOf(raw)
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
+				resp := s.resolveDialog(rec.ID, dlg)
 				if p != nil {
-					_ = p.write(map[string]any{"type": "extension_ui_response", "id": rec.ID, "cancelled": true})
+					_ = p.write(resp)
 				}
 			}()
 		}
 	}
 	return nil
+}
+
+// resolveDialog is the response to dialog id: the operator's waiting answer
+// to the same dialog, spent here, or a decline, after recording the dialog
+// as a decision and putting it to the operator. A failure to record or put
+// it is noted in exec.json, and the dialog declined all the same.
+func (s *coordinatorExec) resolveDialog(id string, dlg layer2Dialog) map[string]any {
+	decline := map[string]any{"type": "extension_ui_response", "id": id, "cancelled": true}
+	d, replay, err := takeLayer2Dialog(dlg, time.Now().UTC())
+	if err != nil {
+		s.noteError("dialog "+id, err)
+		return decline
+	}
+	if replay != nil {
+		return replay.response(id, dlg)
+	}
+	if s.opts.OnDecision != nil {
+		s.deciding.Lock()
+		err := s.opts.OnDecision(d)
+		s.deciding.Unlock()
+		if err != nil {
+			s.noteError("dialog "+id+": put it to the operator", err)
+		}
+	}
+	return decline
 }
 
 // responseLocked records pi's answer to a supervisor prompt. The receipt
@@ -1058,6 +1119,9 @@ func (s *coordinatorExec) responseLocked(rec rpcRecord, now time.Time) error {
 	}
 	if strings.HasPrefix(rec.ID, "recovery-") {
 		s.recoveryAnswerLocked(rec.Success, now)
+	}
+	if strings.HasPrefix(rec.ID, "answer-") {
+		s.answerNoticeLocked(rec.Success, now)
 	}
 	switch {
 	case !rec.Success:
@@ -1134,15 +1198,37 @@ func (s *coordinatorExec) recoveryAnswerLocked(ok bool, now time.Time) {
 	s.recoveryHold = now.Add(coordinatorExecBackoff(s.recoveryRefusal))
 }
 
+// answerNoticeLocked records pi's answer on an answers notice: accepted,
+// the answers it named are announced; refused, the notice waits out a pause
+// and goes again, rebuilt, as an inbox notice does.
+func (s *coordinatorExec) answerNoticeLocked(ok bool, now time.Time) {
+	hashes := s.announcing
+	s.announcing = nil
+	if ok {
+		s.answerRefusal = 0
+		if err := markLayer2Announced(hashes, now); err != nil {
+			s.meta.Error = "record answers announced: " + err.Error()
+			s.answersPending = true
+		}
+		return
+	}
+	s.answersPending = true
+	s.answerRefusal++
+	s.answerHold = now.Add(coordinatorExecBackoff(s.answerRefusal))
+}
+
 // deliverer sends the recovery notice, if any, first, then delivers queued
-// work whenever pi is idle, until the supervisor stops or pi exits.
+// work whenever pi is idle, until the supervisor stops or pi exits. It
+// looks for answers to announce once at the start: the operator may have
+// answered while no supervisor ran.
 func (s *coordinatorExec) deliverer(recover []Delegation) {
 	s.applyFinalized()
+	s.mu.Lock()
+	s.answersPending = true
 	if len(recover) > 0 {
-		s.mu.Lock()
 		s.recovery = recover
-		s.mu.Unlock()
 	}
+	s.mu.Unlock()
 	for {
 		s.pump()
 		select {
@@ -1187,6 +1273,16 @@ func (s *coordinatorExec) pump() {
 				s.retrySoon()
 				return
 			}
+			continue
+		}
+		reqID, text, held = s.takeAnswersLocked(now)
+		if held {
+			s.mu.Unlock()
+			return
+		}
+		if reqID != "" {
+			s.mu.Unlock()
+			s.send(reqID, text)
 			continue
 		}
 		inbox := s.inboxPending > s.meta.InboxThrough
@@ -1261,6 +1357,43 @@ func (s *coordinatorExec) takeRecoveryLocked(now time.Time) (reqID, text string,
 	return reqID, text, false
 }
 
+// takeAnswersLocked puts the answers notice in flight when the operator has
+// answered decisions pi was not told of and the notice is not paused,
+// returning its request id and text, built from the store (it lets go of
+// the lock while it reads the store); "" otherwise. held reports that pi got
+// busy or the supervisor began stopping meanwhile.
+func (s *coordinatorExec) takeAnswersLocked(now time.Time) (reqID, text string, held bool) {
+	if !s.answersPending || now.Before(s.answerHold) {
+		return "", "", false
+	}
+	s.answersPending = false
+	s.mu.Unlock()
+	ds, err := unannouncedLayer2Answers(now)
+	s.mu.Lock()
+	if err != nil {
+		s.meta.Error = "read answers: " + err.Error()
+		s.answersPending = true
+		s.answerRefusal++
+		s.answerHold = now.Add(coordinatorExecBackoff(s.answerRefusal))
+		return "", "", false
+	}
+	switch {
+	case s.stopping || s.busy || s.inflight != "":
+		s.answersPending = s.answersPending || len(ds) > 0
+		return "", "", true
+	case len(ds) == 0:
+		return "", "", false
+	}
+	s.announcing = make([]string, len(ds))
+	for i, d := range ds {
+		s.announcing[i] = d.Hash
+	}
+	s.answerSends++
+	reqID = fmt.Sprintf("answer-%s-%d", s.meta.Generation, s.answerSends)
+	s.inflight, s.settledAtSend = reqID, s.settled
+	return reqID, coordinatorExecAnswerPrompt(ds), false
+}
+
 // armHoldLocked wakes the deliverer when the first pause holding back
 // pending work ends.
 func (s *coordinatorExec) armHoldLocked(inbox bool) {
@@ -1273,6 +1406,9 @@ func (s *coordinatorExec) armHoldLocked(inbox bool) {
 	}
 	if len(s.recovery) > 0 {
 		holds = append(holds, s.recoveryHold)
+	}
+	if s.answersPending {
+		holds = append(holds, s.answerHold)
 	}
 	if len(holds) > 0 {
 		s.wakeAtLocked(slices.MinFunc(holds, func(a, b time.Time) int { return a.Compare(b) }))

@@ -27,8 +27,8 @@ const (
 	// DeskDecisionNeeded escalates what waits on the operator: an approval
 	// prompt the background coordinator has not resolved, a needs_me
 	// question it may not answer (RUN:, CRITICAL:, above the dial, or
-	// missing evidence) or has left unanswered past its deadline, or a
-	// safety alert.
+	// missing evidence) or has left unanswered past its deadline, a safety
+	// alert, or a question the background coordinator's own pi raised.
 	DeskDecisionNeeded DeskEventKind = "decision_needed"
 	// DeskDelegationDone and DeskDelegationFailed report the terminal
 	// state of a delegation the desk session handed the background
@@ -75,6 +75,10 @@ type DeskEventSource struct {
 type DeskEvent struct {
 	Kind DeskEventKind `json:"kind"`
 	Bead string        `json:"bead,omitempty"`
+	// Target names what a decision with no bead is answered on: the
+	// background coordinator itself (layer2Target) for a question its own pi
+	// raised (layer2decisions.go).
+	Target string `json:"target,omitempty"`
 	// Class is the impact class of what answering releases, when known.
 	Class *int `json:"class,omitempty"`
 	// Question is what the operator is asked: the needs_me question, the
@@ -132,12 +136,15 @@ func knownDeskEventKind(k DeskEventKind) bool {
 var deskSlugUnsafe = regexp.MustCompile(`[^a-z0-9_-]+`)
 
 // deskEventSlug names an event's subject in its file name: the bead's agent
-// name, else the delegation, else the fleet. Never a path separator.
+// name, else the target, else the delegation, else the fleet. Never a path
+// separator.
 func deskEventSlug(e DeskEvent) string {
 	raw := deskEventSlugFallback
 	switch {
 	case e.Bead != "":
 		raw = agentName(e.Bead)
+	case e.Target != "":
+		raw = e.Target
 	case e.DelegationID != "":
 		raw = e.DelegationID
 	}
@@ -161,8 +168,11 @@ func validateDeskEvent(e DeskEvent) error {
 	}
 	switch e.Kind {
 	case DeskDecisionNeeded:
-		if e.Bead == "" && e.Source == nil {
-			return errors.New("decision_needed needs a bead or a source inbox item")
+		if e.Bead == "" && e.Source == nil && e.Target == "" {
+			return errors.New("decision_needed needs a bead, a source inbox item or a target")
+		}
+		if e.Target != "" && (e.Bead != "" || e.Target != layer2Target) {
+			return fmt.Errorf("decision_needed's target must be %s, with no bead", layer2Target)
 		}
 	case DeskDelegationDone, DeskDelegationFailed:
 		if e.DelegationID == "" || len(e.DelegationID) > deskEventMaxDelegationIDLen || strings.ContainsAny(e.DelegationID, "/\\\x00 \t\r\n") {
@@ -622,13 +632,15 @@ func openDeskDecisions() (map[string]string, error) {
 
 // reconcileDeskEvents archives decision_needed items whose cause is gone,
 // by the inbox's own rules (inboxObsolete): a tap, the board, quartermaster
-// answer or a job resolving the question resolves its desk item too.
-// Delegation results wait to be acknowledged.
+// answer or a job resolving the question resolves its desk item too. A
+// question Layer 2's own pi raised goes once it is answered
+// (layer2decisions.go). Delegation results wait to be acknowledged.
 func reconcileDeskEvents(threads []Thread, show func(string) (Bead, error)) (int, error) {
 	items, err := readDeskEvents()
 	if err != nil || len(items) == 0 {
 		return 0, err
 	}
+	stale := staleLayer2DeskFiles(items)
 	var asInbox []InboxItem
 	for _, it := range items {
 		if it.Kind != DeskDecisionNeeded || it.Clears == nil {
@@ -640,7 +652,7 @@ func reconcileDeskEvents(threads []Thread, show func(string) (Bead, error)) (int
 		}
 		asInbox = append(asInbox, InboxItem{Event: ev, File: it.File})
 	}
-	return deskEventsDoneFiles(obsoleteInboxFiles(asInbox, threads, show))
+	return deskEventsDoneFiles(append(stale, obsoleteInboxFiles(asInbox, threads, show)...))
 }
 
 // reconcileDeskEventsFor is reconcileDeskEvents for cfg's mode. Delegated

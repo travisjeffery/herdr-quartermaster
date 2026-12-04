@@ -135,7 +135,9 @@ Usage:
                                                        socket, queued behind a running turn; others typed into
                                                        the pane, only when at rest
   quartermaster prompt <bead>                          the approval prompt the bead's worker is showing, with
-                                                       its options and a hash that names it
+                                                       its options and a hash that names it; <bead> quartermaster-exec
+                                                       lists the questions the delegated background coordinator's
+                                                       own pi raised, which only the operator answers
   quartermaster answer <bead> <choice> --expect HASH   answer a live approval prompt (or a bead's structured
                 [--question] [--by WHO] [--class N]    needs_me question with --question) only if it still
                 [--reason R]                           has HASH; enforces the autonomy dial when --by is not the operator
@@ -196,7 +198,9 @@ Usage:
 K is the agent kind: claude, codex, muse, pi or agy; dispatch and focus also take auto.
 WHO is who decided: coordinator (the default), worker (close) or human (or configured operator). Without --by human, dispatch, resume,
 stale --release and answer refuse a step above the bead's autonomy level and note
-the ones they take ("AUTO: [coordinator L4 C3] ...").
+the ones they take ("AUTO: [coordinator L4 C3] ..."). The delegated background
+coordinator (QUARTERMASTER_LAYER=exec) can never pass the operator as WHO, run
+focus or board, or change the autonomy dial: every goal reaches it relayed.
 `
 
 func main() {
@@ -317,6 +321,11 @@ func run(args []string) error {
 		} else if !(errors.Is(err, errNoRepo) && len(args) > 0 && args[0] == "configure") {
 			return err
 		}
+	}
+	// Layer 2 hears the operator only through the desk session: nothing it
+	// runs may claim the operator's authority (layer2fence.go).
+	if err := layer2OperatorFence(cfg, os.Getenv, args); err != nil {
+		return err
 	}
 	h := newHerdr()
 	if args[0] == "watch" {
@@ -683,7 +692,7 @@ func run(args []string) error {
 			msg string
 			err error
 		)
-		if *questionFlag {
+		if *questionFlag && pos[0] != layer2Target {
 			msg, err = answerNeedsMeBy(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], "", *expect, *by, "cli", *reasonFlag, *classFlag)
 		} else {
 			msg, err = answerPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], *expect, *by, *classFlag)
