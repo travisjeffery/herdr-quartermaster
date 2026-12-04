@@ -472,8 +472,8 @@ func TestDispatchResourceLockBlocksConcurrentAndAllowsForceOrRelease(t *testing.
 
 // delegatedHarness is a fake herdr listing agents (a JSON array whose
 // "$HOME_DIR" and "$DESK_DIR" stand for the coordinator home and the desk
-// directory), and a ticker that already runs, so openCoordinator neither
-// spawns anything nor starts a ticker. ensureCoordinatorExec is stubbed to
+// directory), and a ticker that already runs, so openDeskSession and
+// openCoordinator neither spawn anything nor start a ticker. ensureCoordinatorExec is stubbed to
 // count its calls and return execErr.
 func delegatedHarness(t *testing.T, cfg Config, agents string, execErr error) (bin, calls string, execStarts *int) {
 	t.Helper()
@@ -539,10 +539,10 @@ func herdrCalls(t *testing.T, calls string) string {
 // Delegated mode over pi-rpc: Layer 2 (quartermaster-exec) is made alive
 // first, then the desk session starts in the desk directory with its own
 // guide, QUARTERMASTER_LAYER=desk and the desk's first prompt.
-func TestOpenCoordinatorDelegatedStartsLayer2ThenDesk(t *testing.T) {
+func TestOpenDeskSessionStartsLayer2ThenDesk(t *testing.T) {
 	cfg := delegatedTestConfig("pi")
 	bin, calls, starts := delegatedHarness(t, cfg, `[]`, nil)
-	msg, err := openCoordinator(cfg, Herdr{bin: bin}, "")
+	msg, err := openDeskSession(cfg, Herdr{bin: bin}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -578,7 +578,7 @@ func TestOpenCoordinatorDelegatedStartsLayer2ThenDesk(t *testing.T) {
 
 // A coordinator home left by direct mode holds a guide without the Layer 2
 // section; starting Layer 2 over pi-rpc replaces it before pi starts.
-func TestOpenCoordinatorDelegatedRefreshesStaleLayer2Guide(t *testing.T) {
+func TestOpenDeskSessionRefreshesStaleLayer2Guide(t *testing.T) {
 	cfg := delegatedTestConfig("pi")
 	bin, _, _ := delegatedHarness(t, cfg, `[]`, nil)
 	direct := cfg
@@ -594,7 +594,7 @@ func TestOpenCoordinatorDelegatedRefreshesStaleLayer2Guide(t *testing.T) {
 		guideAtStart = string(b)
 		return coordinatorExecStatus{Alive: true, Phase: execPhaseIdle, PID: 1}, nil
 	}
-	if _, err := openCoordinator(cfg, Herdr{bin: bin}, ""); err != nil {
+	if _, err := openDeskSession(cfg, Herdr{bin: bin}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if guideAtStart != coordinatorGuide(cfg) || strings.Contains(coordinatorGuide(direct), "Layer 2") {
@@ -605,10 +605,10 @@ func TestOpenCoordinatorDelegatedRefreshesStaleLayer2Guide(t *testing.T) {
 // A herdr-backed Layer 2 keeps coordinator_name, starts unfocused in the
 // coordinator home with QUARTERMASTER_LAYER=exec and the coordinator guide,
 // and the desk session opens after it.
-func TestOpenCoordinatorDelegatedStartsHerdrLayer2Unfocused(t *testing.T) {
+func TestOpenDeskSessionStartsHerdrLayer2Unfocused(t *testing.T) {
 	cfg := delegatedTestConfig("claude")
 	bin, calls, starts := delegatedHarness(t, cfg, `[]`, nil)
-	msg, err := openCoordinator(cfg, Herdr{bin: bin}, "")
+	msg, err := openDeskSession(cfg, Herdr{bin: bin}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -637,10 +637,10 @@ func TestOpenCoordinatorDelegatedStartsHerdrLayer2Unfocused(t *testing.T) {
 
 // With both layers running in their own directories, the desk session is
 // focused and Layer 2 is left where it is.
-func TestOpenCoordinatorDelegatedFocusesDeskOnly(t *testing.T) {
+func TestOpenDeskSessionFocusesDeskOnly(t *testing.T) {
 	cfg := delegatedTestConfig("claude")
 	bin, calls, _ := delegatedHarness(t, cfg, `[{"name":"quartermaster","pane_id":"w1:p1","workspace_id":"w1","cwd":"$HOME_DIR"},{"name":"quartermaster-desk","pane_id":"w2:p1","workspace_id":"w2","cwd":"$DESK_DIR"}]`, nil)
-	msg, err := openCoordinator(cfg, Herdr{bin: bin}, "")
+	msg, err := openDeskSession(cfg, Herdr{bin: bin}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +656,7 @@ func TestOpenCoordinatorDelegatedFocusesDeskOnly(t *testing.T) {
 // anything starts or is focused: a direct-mode coordinator left running
 // when Layer 2 is quartermaster-exec, a desk-named agent outside the desk
 // directory, a herdr Layer 2 outside the coordinator home.
-func TestOpenCoordinatorDelegatedGuardsLayerIdentity(t *testing.T) {
+func TestOpenDeskSessionGuardsLayerIdentity(t *testing.T) {
 	for name, tc := range map[string]struct {
 		agent, agents, want string
 	}{
@@ -668,7 +668,7 @@ func TestOpenCoordinatorDelegatedGuardsLayerIdentity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg := delegatedTestConfig(tc.agent)
 			bin, calls, starts := delegatedHarness(t, cfg, tc.agents, nil)
-			_, err := openCoordinator(cfg, Herdr{bin: bin}, "")
+			_, err := openDeskSession(cfg, Herdr{bin: bin}, "")
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
@@ -684,15 +684,134 @@ func TestOpenCoordinatorDelegatedGuardsLayerIdentity(t *testing.T) {
 
 // A Layer 2 that won't start still leaves the desk session open, and the
 // command fails loudly naming Layer 2.
-func TestOpenCoordinatorDelegatedReportsLayer2Failure(t *testing.T) {
+func TestOpenDeskSessionReportsLayer2Failure(t *testing.T) {
 	cfg := delegatedTestConfig("pi")
 	bin, calls, _ := delegatedHarness(t, cfg, `[]`, errors.New("no credentials"))
-	_, err := openCoordinator(cfg, Herdr{bin: bin}, "")
+	_, err := openDeskSession(cfg, Herdr{bin: bin}, "")
 	if err == nil || !strings.Contains(err.Error(), "Layer 2 (quartermaster-exec) is not running: no credentials") || !strings.Contains(err.Error(), "started the desk session") {
 		t.Fatalf("err = %v", err)
 	}
 	if !strings.Contains(herdrCalls(t, calls), "agent start quartermaster-desk") {
 		t.Error("the desk session did not open")
+	}
+}
+
+// `quartermaster desk` in direct mode fails closed before it lists, starts
+// or focuses anything, naming the setting it needs.
+func TestOpenDeskSessionDirectModeFailsClosed(t *testing.T) {
+	cfg := Config{CoordinatorName: "quartermaster", CoordinatorAgent: "pi"}
+	bin, calls, starts := delegatedHarness(t, cfg, `[]`, nil)
+	msg, err := openDeskSession(cfg, Herdr{bin: bin}, "")
+	if err == nil || !strings.Contains(err.Error(), `coordinator_mode = "delegated"`) || !strings.Contains(err.Error(), `it is "direct"`) || msg != "" {
+		t.Fatalf("msg %q, err = %v", msg, err)
+	}
+	if got := herdrCalls(t, calls); got != "" {
+		t.Errorf("herdr calls in direct mode:\n%s", got)
+	}
+	if *starts != 0 {
+		t.Error("quartermaster-exec started in direct mode")
+	}
+	if _, err := os.Stat(cfg.deskDir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("direct mode created the desk directory: %v", err)
+	}
+}
+
+// `quartermaster coordinator` in delegated mode over pi-rpc makes
+// quartermaster-exec alive and shows it; it neither starts nor focuses the
+// desk session, even when one runs.
+func TestOpenCoordinatorDelegatedOpensLayer2NotDesk(t *testing.T) {
+	cfg := delegatedTestConfig("pi")
+	for name, agents := range map[string]string{
+		"no desk":      `[]`,
+		"desk running": `[{"name":"quartermaster-desk","pane_id":"w2:p1","workspace_id":"w2","cwd":"$DESK_DIR"}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, calls, starts := delegatedHarness(t, cfg, agents, nil)
+			msg, err := openCoordinator(cfg, Herdr{bin: bin}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if *starts != 1 {
+				t.Fatalf("quartermaster-exec ensured %d times, want 1", *starts)
+			}
+			if got := herdrCalls(t, calls); got != "agent list\n" {
+				t.Fatalf("herdr calls:\n%s\nwant only the listing", got)
+			}
+			if !strings.HasPrefix(msg, "Layer 2: quartermaster-exec") || strings.Contains(msg, "desk") {
+				t.Errorf("message %q", msg)
+			}
+			if _, err := os.Stat(cfg.deskDir()); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("coordinator touched the desk directory: %v", err)
+			}
+			if b, err := os.ReadFile(filepath.Join(coordinatorHome(), "AGENTS.md")); err != nil || string(b) != coordinatorGuide(cfg) {
+				t.Errorf("coordinator home guide = %.80q, %v", b, err)
+			}
+		})
+	}
+}
+
+// `quartermaster coordinator` in delegated mode with a herdr Layer 2 starts
+// it focused in the coordinator home when it is down, focuses it when it
+// runs, and never starts or focuses the desk session.
+func TestOpenCoordinatorDelegatedHerdrLayer2(t *testing.T) {
+	cfg := delegatedTestConfig("claude")
+	bin, calls, starts := delegatedHarness(t, cfg, `[]`, nil)
+	msg, err := openCoordinator(cfg, Herdr{bin: bin}, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "agent list\n" +
+		"workspace create --cwd " + coordinatorHome() + " --label quartermaster --focus\n" +
+		"pane run w5:p1 export BEADS_ACTOR='codex' QUARTERMASTER_LAYER='exec'\n" +
+		"agent start quartermaster --kind codex --pane w5:p1 --timeout 30000\n" +
+		"agent prompt quartermaster " + layer2FirstPrompt + "\n"
+	if got := herdrCalls(t, calls); got != want {
+		t.Fatalf("herdr calls:\n%s\nwant:\n%s", got, want)
+	}
+	if msg != "started Layer 2 (quartermaster) in w5:p1" || *starts != 0 {
+		t.Errorf("message %q, quartermaster-exec starts %d", msg, *starts)
+	}
+
+	bin, calls, _ = delegatedHarness(t, cfg, `[{"name":"quartermaster","pane_id":"w1:p1","workspace_id":"w1","cwd":"$HOME_DIR"},{"name":"quartermaster-desk","pane_id":"w2:p1","workspace_id":"w2","cwd":"$DESK_DIR"}]`, nil)
+	msg, err = openCoordinator(cfg, Herdr{bin: bin}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := herdrCalls(t, calls), "agent list\nagent focus quartermaster\n"; got != want {
+		t.Fatalf("herdr calls:\n%s\nwant:\n%s", got, want)
+	}
+	if msg != "focused Layer 2 (quartermaster)" {
+		t.Errorf("message %q", msg)
+	}
+}
+
+// `quartermaster coordinator` in delegated mode refuses an agent that holds
+// Layer 2's name but is not Layer 2, and an agent kind Layer 2 can't be,
+// before anything starts or is focused.
+func TestOpenCoordinatorDelegatedGuardsLayer2(t *testing.T) {
+	for name, tc := range map[string]struct {
+		agent, kind, agents, want string
+	}{
+		"direct coordinator under pi-rpc": {"pi", "", `[{"name":"quartermaster","pane_id":"w1:p1","cwd":"$HOME_DIR"}]`, "quartermaster coordinator --direct"},
+		"herdr Layer 2 elsewhere":         {"claude", "", `[{"name":"quartermaster","pane_id":"w1:p1","cwd":"$DESK_DIR"}]`, "can't be Layer 2"},
+		"legacy coordinator":              {"pi", "", `[{"name":"kelpie","pane_id":"w1:p1","cwd":"$HOME_DIR"}]`, "still named kelpie"},
+		"non-pi kind under pi-rpc":        {"pi", "claude", `[]`, "always pi"},
+		"unknown kind":                    {"claude", "bogus", `[]`, "unknown agent kind"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := delegatedTestConfig(tc.agent)
+			bin, calls, starts := delegatedHarness(t, cfg, tc.agents, nil)
+			_, err := openCoordinator(cfg, Herdr{bin: bin}, tc.kind)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if got := herdrCalls(t, calls); got != "" && got != "agent list\n" {
+				t.Errorf("herdr calls after a refusal:\n%s", got)
+			}
+			if *starts != 0 {
+				t.Error("quartermaster-exec started despite the refusal")
+			}
+		})
 	}
 }
 

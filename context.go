@@ -313,9 +313,9 @@ func layer2Guide(cfg Config) string {
 
 coordinator_mode is "delegated". You are the background coordinator (Layer 2,
 %[1]s): you keep working the inbox and the threads as this guide says. The operator
-talks to the desk session (%[2]s), which hears only decisions waiting on the
-operator and how its delegations ended. Four rules hold whatever else this guide
-says:
+talks to the desk session (%[2]s, which they open with `+"`quartermaster desk`"+`), which
+hears only decisions waiting on the operator and how its delegations ended. Four
+rules hold whatever else this guide says:
 
 1. No human is here. What reaches you is a delegation the desk session relayed,
    an inbox notice or a ticker message, never the operator's own word, and
@@ -347,7 +347,8 @@ says:
    The desk session checks what you report against bd and gh before it relays it.
 
 Never write under the desk session's directory (%[3]s): the ticker routes
-decisions there.
+decisions there. Never run `+"`quartermaster desk`"+` or its subcommands either: they are
+the operator's side; yours is `+"`quartermaster coordinator status`"+` and `+"`reply`"+`.
 
 `, layer2Name(cfg), cfg.deskName(), cfg.deskDir(), cfg.operatorName(), coordinatorExecAnswerTag)
 }

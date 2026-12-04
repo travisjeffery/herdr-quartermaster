@@ -71,6 +71,9 @@ You are the operator's desk session in delegated coordinator mode. A background
 coordinator (Layer 2, %[1]s) works the inbox, dispatches workers and follows
 them up; you stay free to talk with the operator. You never do the work
 yourself, and you don't orchestrate it either: you hand it to Layer 2.
+The operator opens you with `+"`quartermaster desk`"+`; your side of the delegated
+CLI is `+"`quartermaster desk status`"+` and `+"`quartermaster desk ask`"+`. `+"`quartermaster coordinator`"+`
+and its subcommands are Layer 2's.
 
 ## Every turn
 
@@ -91,10 +94,10 @@ yourself, and you don't orchestrate it either: you hand it to Layer 2.
   autonomy (`+"`quartermaster autonomy level ...`"+`) or close a bead
   (`+"`quartermaster close <bead> --reason \"...\" --by %[2]s`"+`) only when the operator says so.
 - Answer questions by inspecting, never by changing: `+"`quartermaster show <bead>`"+`,
-  `+"`bd show <bead>`"+`, `+"`quartermaster prompt <bead>`"+`, `+"`quartermaster coordinator status`"+`,
+  `+"`bd show <bead>`"+`, `+"`quartermaster prompt <bead>`"+`, `+"`quartermaster desk status`"+`,
   `+"`herdr agent read <name> --source recent-unwrapped --lines 120`"+`, `+"`gh pr view`"+`.
 - Hand open-ended work (dispatching, splitting, following up, merging, rollouts,
-  investigations) to Layer 2: `+"`quartermaster coordinator ask \"<goal>\" [--bead <id>] [--key <k>]`"+`.
+  investigations) to Layer 2: `+"`quartermaster desk ask \"<goal>\" [--bead <id>] [--key <k>]`"+`.
   It starts Layer 2 when it is down. Add `+"`--wait`"+` only for short work: it exits
   0 done, 3 blocked, 4 needs_tj, 5 canceled, 6 still going. Don't dispatch,
   tell workers or answer worker prompts yourself.
@@ -161,6 +164,9 @@ type deskFleetView struct {
 	AutonomyMax    int                     `json:"autonomy_max"`
 	AutonomyOff    bool                    `json:"autonomy_off,omitempty"`
 	Warnings       []string                `json:"warnings,omitempty"`
+	// Restart says what is down in delegated mode (Layer 2, the ticker)
+	// and the desk command that starts it again.
+	Restart string `json:"restart,omitempty"`
 }
 
 // deskContextDoc is `quartermaster context --view desk`: exactly three
@@ -281,12 +287,38 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 	return doc
 }
 
+// deskRestartHint names what is down behind the desk session in delegated
+// mode, Layer 2 or the ticker, and `quartermaster desk`, which starts both
+// again (and focuses the desk session, which is where it is read); "" when
+// both run, or outside delegated mode, where there is no desk.
+func deskRestartHint(cfg Config, in deskContextInput) string {
+	if !cfg.Delegated() {
+		return ""
+	}
+	var down []string
+	if in.layer2 != nil && !in.layer2.Alive {
+		down = append(down, "Layer 2")
+	}
+	if !in.tickerRunning {
+		down = append(down, "the ticker")
+	}
+	is, them := "is", "it"
+	switch len(down) {
+	case 0:
+		return ""
+	case 2:
+		is, them = "are", "both"
+	}
+	return strings.Join(down, " and ") + " " + is + " down: `quartermaster desk` starts " + them + " again and focuses the desk session; `quartermaster desk status` shows both layers"
+}
+
 func buildDeskFleet(cfg Config, in deskContextInput) deskFleetView {
 	f := deskFleetView{Threads: []deskFleetGroup{}, Layer2: in.layer2, Ticker: "stopped",
 		AutonomyLevel: in.autonomy.Level, AutonomyMax: in.autonomy.Max, AutonomyOff: in.autonomy.Stopped, Warnings: in.warnings}
 	if in.tickerRunning {
 		f.Ticker = "running"
 	}
+	f.Restart = deskRestartHint(cfg, in)
 	byGroup := map[Group][]string{}
 	for _, t := range in.threads {
 		g := classify(t)
@@ -332,7 +364,7 @@ func renderDeskContext(doc deskContextDoc, now time.Time, asJSON bool) (string, 
 	}
 	b.WriteString("\n## Delegations\n\n")
 	if len(doc.Delegations) == 0 {
-		b.WriteString("None open, and no results waiting. Hand Layer 2 work with `quartermaster coordinator ask \"<goal>\"`.\n")
+		b.WriteString("None open, and no results waiting. Hand Layer 2 work with `quartermaster desk ask \"<goal>\"`.\n")
 	}
 	for _, d := range doc.Delegations {
 		writeDeskDelegation(&b, d, now)
@@ -455,6 +487,9 @@ func writeDeskFleet(b *strings.Builder, f deskFleetView) {
 		autonomy += ", off"
 	}
 	fmt.Fprintf(b, "- ticker: %s · autonomy: %s\n", f.Ticker, autonomy)
+	if f.Restart != "" {
+		fmt.Fprintf(b, "- %s\n", f.Restart)
+	}
 	for _, w := range f.Warnings {
 		fmt.Fprintf(b, "- warning: %s\n", w)
 	}

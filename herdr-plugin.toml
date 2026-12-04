@@ -36,6 +36,12 @@ contexts = ["global", "workspace"]
 command = ["bin/quartermaster", "coordinator"]
 
 [[actions]]
+id = "desk"
+title = "Quartermaster: open the desk"
+contexts = ["global", "workspace"]
+command = ["bin/quartermaster", "desk"]
+
+[[actions]]
 id = "focus-clipboard"
 title = "Quartermaster: focus or start the bead on the clipboard"
 contexts = ["global", "workspace"]

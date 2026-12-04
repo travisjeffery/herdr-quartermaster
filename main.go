@@ -19,20 +19,29 @@ const usage = `quartermaster — one coordinator, a worktree and agent per bead,
 qm is a short alias: qm context is quartermaster context.
 
 Usage:
-  quartermaster coordinator [--agent K]                open (or focus) the coordinator agent; with coordinator_mode
-                                                       = "delegated", make Layer 2 alive, then the desk session
+  quartermaster coordinator [--agent K]                open (or focus) the coordinator itself; with coordinator_mode
+                                                       = "delegated" that is Layer 2: start it if down, then focus
+                                                       its herdr pane or show quartermaster-exec's status and
+                                                       transcript tail; never the desk session (quartermaster desk)
   quartermaster coordinator --handoff [--json]         record a coordinator handoff (live state + the outgoing
                 [--notes-file F|-] [--reason R]        coordinator's notes) in <state>/handoffs/coordinator.json
                                                        and a needs_me bead the next coordinator reads first
   quartermaster coordinator --handoff-show [--json]    print the latest coordinator handoff record
   quartermaster coordinator --direct|--exec            delegated mode: open the coordinator in its home directly,
-                                                       or focus Layer 2 (quartermaster-exec: status + transcript tail)
+                                                       or focus a running Layer 2 (quartermaster-exec: status +
+                                                       transcript tail) without starting it
   quartermaster coordinator status [--json]            both layers' liveness and directories, active delegations,
                                                        decisions waiting on the operator, the caller's layer
   quartermaster coordinator ask "<goal>" [--bead B]    delegated mode: hand Layer 2 a goal (starting it if down);
                 [--key K] [--wait [--timeout D]]       --wait exits 0 done, 3 blocked, 4 needs_tj, 5 canceled, 6 timeout
   quartermaster coordinator reply <dlg-id> --status S  Layer 2's report: S is parked, done, blocked, needs_tj or
                 --summary "..." [--beads B,...]        canceled; finishing one tells the desk session
+  quartermaster desk [--agent K]                       delegated mode: check both layers, start the ticker and
+                                                       Layer 2, then open (or focus) the desk session; refuses
+                                                       in direct mode (coordinator_mode = "delegated" needed)
+  quartermaster desk status [--json]                   the desk session's coordinator status: the same report
+  quartermaster desk ask "<goal>" [--bead B]           the desk session's coordinator ask: hand Layer 2 a goal,
+                [--key K] [--wait [--timeout D]]       with the same flags and exit codes
   quartermaster dispatch <bead> [--agent K] [--role R] [--focus]  start a worker on a bead (worktree or role dir)
                 [--host H] [--force] [--by WHO]        on host H (default: the bead's host: label, else
                                                        local); --force ignores needs: and held lock: labels;
@@ -363,9 +372,16 @@ func run(args []string) error {
 		if len(rest) > 0 && coordinatorSubcommands[rest[0]] {
 			return coordinatorSubCmd(cfg, liveCoordinatorCLIEnv(cfg, h), rest, os.Stdout)
 		}
+	case "desk":
+		if len(rest) > 0 && deskSubcommands[rest[0]] {
+			return deskSubCmd(cfg, liveCoordinatorCLIEnv(cfg, h), rest, os.Stdout)
+		}
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			return errUnknownDeskCommand(rest[0]) // before reply's flags fail to parse
+		}
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-	kind := fs.String("agent", "", "agent kind: claude, codex, muse, pi, agy or auto")
+	kind := fs.String("agent", "", "agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one")
 	roleFlag := fs.String("role", "", "dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])")
 	rolloutTargetFlag := fs.String("rollout-target", "", "dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack")
 	maxIterFlag := fs.Int("max-iterations", 0, "dispatch (role:autoresearch): maximum experiment iterations (bounded by [autoresearch] max_iterations_cap)")
@@ -408,7 +424,7 @@ func run(args []string) error {
 	handoffShowFlag := fs.Bool("handoff-show", false, "coordinator: print the latest coordinator handoff record")
 	notesFileFlag := fs.String("notes-file", "", "coordinator --handoff: the outgoing coordinator's notes (Part B), or - for stdin")
 	directFlag := fs.Bool("direct", false, "coordinator: open or focus the coordinator in its home, whatever coordinator_mode says")
-	execFlag := fs.Bool("exec", false, "coordinator (delegated mode): focus Layer 2, or show quartermaster-exec's status and transcript tail")
+	execFlag := fs.Bool("exec", false, "coordinator (delegated mode): focus a running Layer 2, or show quartermaster-exec's status and transcript tail, without starting it")
 	viewFlag := fs.String("view", contextViewAuto, "context: desk, exec or auto (desk in delegated mode from the desk session, else exec)")
 	by := fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class")
 	pos, err := interspersed(fs, rest)
@@ -425,7 +441,7 @@ func run(args []string) error {
 			return fmt.Errorf("put flags after the subcommand: quartermaster coordinator %s [flags]", pos[0])
 		}
 		if len(pos) > 0 {
-			return fmt.Errorf("unknown coordinator command %q (status, ask or reply)", pos[0])
+			return fmt.Errorf("unknown coordinator command %q (status, ask or reply; the desk session opens with `quartermaster desk`)", pos[0])
 		}
 		if *directFlag && *execFlag {
 			return errors.New("coordinator: --direct and --exec are exclusive")
@@ -445,6 +461,8 @@ func run(args []string) error {
 			return err
 		}
 		fmt.Println(msg)
+	case "desk":
+		return deskOpenCmd(cfg, h, *kind, pos, fs)
 	case "dispatch":
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")

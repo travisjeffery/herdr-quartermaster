@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -73,13 +74,16 @@ func TestRunVersionWithoutConfig(t *testing.T) {
 // fakeCoordinatorEnv is a coordinatorCLIEnv over fakes: Layer 2 alive,
 // enqueue recorded (and run through onEnqueue), desk wakes recorded.
 type fakeCoordinatorEnv struct {
-	agents     []Agent
-	execErr    error
-	execAlive  bool
-	ensured    int
-	enqueued   []string
-	onEnqueue  func(Delegation)
-	started    int
+	agents    []Agent
+	execErr   error
+	execAlive bool
+	ensured   int
+	enqueued  []string
+	onEnqueue func(Delegation)
+	started   int
+	// startedAs records each herdr Layer 2 start as "<kind>,focus=<bool>".
+	startedAs  []string
+	tickers    int
 	focused    []string
 	woke       []time.Time
 	env        map[string]string
@@ -106,7 +110,12 @@ func (f *fakeCoordinatorEnv) cli() coordinatorCLIEnv {
 			}
 			return coordinatorExecReply{OK: true}, nil
 		},
-		startLayer2: func() (string, error) { f.started++; return "w9:p1", nil },
+		startLayer2: func(kind string, focus bool) (string, error) {
+			f.started++
+			f.startedAs = append(f.startedAs, fmt.Sprintf("%s,focus=%t", kind, focus))
+			return "w9:p1", nil
+		},
+		startTicker: func() error { f.tickers++; return nil },
 		focus:       func(name string) error { f.focused = append(f.focused, name); return nil },
 		tail:        func(int) ([]string, error) { return f.tail, nil },
 		wakeDesk:    func(_ []Agent, at time.Time) bool { f.woke = append(f.woke, at); return true },
@@ -244,6 +253,11 @@ func TestCoordinatorAskHerdrLayer2(t *testing.T) {
 	}
 	if f.started != 1 || f.ensured != 0 || len(f.enqueued) != 0 {
 		t.Fatalf("started %d, ensured %d, enqueued %v", f.started, f.ensured, f.enqueued)
+	}
+	// The operator works in the desk session: ask starts Layer 2 unfocused,
+	// as coordinator_agent.
+	if !slices.Equal(f.startedAs, []string{",focus=false"}) {
+		t.Fatalf("started as %q", f.startedAs)
 	}
 	notice := filepath.Join(outboxDir(), "quartermaster.md")
 	if b, err := os.ReadFile(notice); err != nil || string(b) != layer2Notice || !strings.Contains(string(b), "quartermaster coordinator reply <id> --status parked|done|blocked|needs_tj|canceled") {
@@ -451,6 +465,198 @@ func TestCoordinatorExecFlag(t *testing.T) {
 	}
 	if err := coordinatorExecCmd(Config{CoordinatorName: "quartermaster", CoordinatorAgent: "pi"}, f.cli(), io.Discard); err == nil {
 		t.Fatal("--exec ran in direct mode")
+	}
+}
+
+// Bare `coordinator` in delegated mode is Layer 2: over pi-rpc it starts the
+// ticker, makes quartermaster-exec alive and shows it as --exec does; over
+// herdr it starts a missing Layer 2 focused, as --agent when given, or
+// focuses the running one. It never focuses the desk session, and a
+// refusal starts nothing, the ticker included.
+func TestCoordinatorLayer2Cmd(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	deskAgent := Agent{Name: "quartermaster-desk", PaneID: "w2:p1", Cwd: rpcDelegatedConfig().deskDir()}
+	f := &fakeCoordinatorEnv{execAlive: true, agents: []Agent{deskAgent}, execStatus: coordinatorExecStatus{Alive: true, Phase: execPhaseIdle, PID: 9}, tail: []string{`{"type":"agent_end"}`}}
+	var out bytes.Buffer
+	if err := coordinatorLayer2Cmd(rpcDelegatedConfig(), f.cli(), "", &out); err != nil {
+		t.Fatal(err)
+	}
+	if f.ensured != 1 || f.tickers != 1 || f.started != 0 || len(f.focused) != 0 {
+		t.Fatalf("ensured %d, tickers %d, started %d, focused %v", f.ensured, f.tickers, f.started, f.focused)
+	}
+	if want := "Layer 2: quartermaster-exec (pi, pi-rpc), idle, pid 9, 0 pending, in " + coordinatorHome() + "\n{\"type\":\"agent_end\"}\n"; out.String() != want {
+		t.Fatalf("out = %q, want %q", out.String(), want)
+	}
+	// --exec shows the same without starting anything.
+	var exec bytes.Buffer
+	if err := coordinatorExecCmd(rpcDelegatedConfig(), f.cli(), &exec); err != nil || exec.String() != out.String() || f.ensured != 1 {
+		t.Fatalf("--exec = %q, %v; ensured %d", exec.String(), err, f.ensured)
+	}
+	if err := coordinatorLayer2Cmd(rpcDelegatedConfig(), f.cli(), "claude", io.Discard); err == nil || !strings.Contains(err.Error(), "always pi") || f.ensured != 1 {
+		t.Fatalf("--agent claude over pi-rpc: %v, ensured %d", err, f.ensured)
+	}
+	down := &fakeCoordinatorEnv{execErr: errors.New("no credentials")}
+	if err := coordinatorLayer2Cmd(rpcDelegatedConfig(), down.cli(), "", io.Discard); err == nil || !strings.Contains(err.Error(), "did not start: no credentials") {
+		t.Fatalf("down: %v", err)
+	}
+
+	herdrCfg := Config{CoordinatorName: "quartermaster", CoordinatorAgent: "claude", CoordinatorMode: coordinatorModeDelegated}
+	f = &fakeCoordinatorEnv{agents: []Agent{deskAgent}}
+	out.Reset()
+	if err := coordinatorLayer2Cmd(herdrCfg, f.cli(), "codex", &out); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.startedAs, []string{"codex,focus=true"}) || f.tickers != 1 || len(f.focused) != 0 || out.String() != "started Layer 2 (quartermaster) in w9:p1\n" {
+		t.Fatalf("started as %q, tickers %d, focused %v, out %q", f.startedAs, f.tickers, f.focused, out.String())
+	}
+	f.agents = append(f.agents, Agent{Name: "quartermaster", PaneID: "w1:p1", Cwd: coordinatorHome()})
+	out.Reset()
+	if err := coordinatorLayer2Cmd(herdrCfg, f.cli(), "", &out); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.focused, []string{"quartermaster"}) || f.started != 1 || out.String() != "focused Layer 2 (quartermaster)\n" {
+		t.Fatalf("focused %v, started %d, out %q", f.focused, f.started, out.String())
+	}
+	// An agent named for Layer 2 outside the coordinator home is refused
+	// before the ticker starts.
+	f = &fakeCoordinatorEnv{agents: []Agent{{Name: "quartermaster", PaneID: "w1:p1", Cwd: "/elsewhere"}}}
+	if err := coordinatorLayer2Cmd(herdrCfg, f.cli(), "", io.Discard); err == nil || !strings.Contains(err.Error(), "can't be Layer 2") || f.tickers != 0 || f.started != 0 || len(f.focused) != 0 {
+		t.Fatalf("refusal: %v, tickers %d, started %d, focused %v", err, f.tickers, f.started, f.focused)
+	}
+	if err := coordinatorLayer2Cmd(Config{CoordinatorName: "quartermaster", CoordinatorAgent: "pi"}, f.cli(), "", io.Discard); err == nil || !strings.Contains(err.Error(), "coordinator_mode") {
+		t.Fatalf("direct mode: %v", err)
+	}
+}
+
+// `desk status` and `desk ask` are coordinator status and ask under the
+// desk's name: the same report, the same delegation and exit codes, with
+// usage and hints that name the desk command. reply stays Layer 2's.
+func TestDeskSubCmdSharesCoordinatorPaths(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := rpcDelegatedConfig()
+	if _, err := CreateDelegation(DelegationRequest{Goal: "open work"}, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeCoordinatorEnv{execAlive: true, execStatus: coordinatorExecStatus{Alive: true, Phase: execPhaseIdle, PID: 7}, env: map[string]string{layerEnv: layerDesk}, wd: cfg.deskDir()}
+	for _, args := range [][]string{{"status"}, {"status", "--json"}} {
+		var desk, coord bytes.Buffer
+		if err := deskSubCmd(cfg, f.cli(), args, &desk); err != nil {
+			t.Fatal(err)
+		}
+		if err := coordinatorSubCmd(cfg, f.cli(), args, &coord); err != nil {
+			t.Fatal(err)
+		}
+		if desk.String() != coord.String() || desk.Len() == 0 {
+			t.Fatalf("desk %q differs from coordinator %q", desk.String(), coord.String())
+		}
+	}
+	if err := deskSubCmd(cfg, f.cli(), []string{"status", "extra"}, io.Discard); err == nil || err.Error() != "usage: quartermaster desk status [--json]" {
+		t.Fatalf("desk status usage: %v", err)
+	}
+
+	var out bytes.Buffer
+	if err := deskSubCmd(cfg, f.cli(), []string{"ask", "ship", "it", "--bead", "b-2", "--key", "k2"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	d, err := GetDelegation(f.enqueued[0])
+	if err != nil || d.Goal != "ship it" || d.Bead != "b-2" || d.CreatedBy != "desk" || f.ensured != 1 {
+		t.Fatalf("delegation %+v, %v; ensured %d", d, err, f.ensured)
+	}
+	if !strings.Contains(out.String(), "delegated "+d.ID+" to quartermaster-exec") || !strings.Contains(out.String(), "follow it with `quartermaster desk status`") {
+		t.Fatalf("out = %q", out.String())
+	}
+	// The same key through coordinator ask is the same delegation.
+	out.Reset()
+	if err := coordinatorSubCmd(cfg, f.cli(), []string{"ask", "ship it", "--bead", "b-2", "--key", "k2", "--json"}, &out); err != nil || !strings.Contains(out.String(), d.ID) || !strings.Contains(out.String(), `"deduped": true`) {
+		t.Fatalf("coordinator ask under the desk's key: %v, %s", err, out.String())
+	}
+	if err := deskSubCmd(cfg, f.cli(), []string{"ask"}, io.Discard); err == nil || !strings.HasPrefix(err.Error(), `usage: quartermaster desk ask "<goal>"`) {
+		t.Fatalf("desk ask usage: %v", err)
+	}
+	// --wait exits as coordinator ask --wait does, and its timeout names desk status.
+	err = deskSubCmd(cfg, f.cli(), []string{"ask", "slow", "--wait", "--timeout", "50ms"}, io.Discard)
+	var ee *exitError
+	if !errors.As(err, &ee) || ee.code != delegationExitTimeout || !strings.Contains(err.Error(), "`quartermaster desk status` follows it") {
+		t.Fatalf("desk ask --wait: %v", err)
+	}
+	if err := deskSubCmd(Config{CoordinatorName: "quartermaster", CoordinatorAgent: "pi"}, f.cli(), []string{"ask", "x"}, io.Discard); err == nil || !strings.Contains(err.Error(), `desk ask needs coordinator_mode = "delegated"`) {
+		t.Fatalf("desk ask in direct mode: %v", err)
+	}
+	if deskSubcommands["reply"] || deskSubcommands["serve-exec"] {
+		t.Fatal("desk takes Layer 2's subcommands")
+	}
+	if err := deskSubCmd(cfg, f.cli(), []string{"reply"}, io.Discard); err == nil || !strings.Contains(err.Error(), "`quartermaster coordinator reply`") {
+		t.Fatalf("desk reply: %v", err)
+	}
+}
+
+// Bare `desk` takes only --agent: a subcommand after flags, another
+// argument or one of coordinator's flags is refused.
+func TestDeskOpenArgsCheck(t *testing.T) {
+	parse := func(args ...string) ([]string, *flag.FlagSet) {
+		fs := flag.NewFlagSet("desk", flag.ContinueOnError)
+		fs.String("agent", "", "")
+		for _, name := range []string{"direct", "exec", "handoff", "handoff-show"} {
+			fs.Bool(name, false, "")
+		}
+		fs.String("notes-file", "", "")
+		pos, err := interspersed(fs, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pos, fs
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, ""},
+		{[]string{"--agent", "claude"}, ""},
+		{[]string{"--agent", "claude", "status"}, "put flags after the subcommand: quartermaster desk status"},
+		{[]string{"open"}, `unknown desk command "open" (status or ask)`},
+		{[]string{"--exec"}, "desk takes only --agent, not --exec, which `quartermaster coordinator` takes"},
+		{[]string{"--direct", "--handoff"}, "not --direct, --handoff, which"},
+	} {
+		pos, fs := parse(tc.args...)
+		err := deskOpenArgsCheck(pos, fs)
+		if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%q: err = %v, want %q", tc.args, err, tc.want)
+		}
+	}
+}
+
+// `quartermaster desk` end to end in direct mode: it fails closed naming
+// coordinator_mode, and herdr hears nothing but the failure notification.
+func TestRunDeskDirectModeFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir, repo := filepath.Join(dir, "config"), filepath.Join(dir, "repo")
+	for _, d := range []string{cfgDir, repo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("repo = "+jsonString(repo)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", filepath.Join(dir, "state"))
+	bin, calls := fakeHerdrBin(t, dir, `[]`, "quartermaster")
+	t.Setenv("HERDR_BIN_PATH", bin)
+	err := run([]string{"desk"})
+	if err == nil || !strings.Contains(err.Error(), `quartermaster desk needs coordinator_mode = "delegated"`) {
+		t.Fatalf("err = %v", err)
+	}
+	for _, l := range strings.Split(strings.TrimSpace(herdrCalls(t, calls)), "\n") {
+		if l != "" && !strings.HasPrefix(l, "notification show quartermaster: desk failed") {
+			t.Errorf("herdr call in direct mode: %q", l)
+		}
+	}
+	if _, err := os.Stat((Config{}).deskDir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("direct mode created the desk directory: %v", err)
+	}
+	// Layer 2's reply is named as such before its flags fail to parse.
+	if err := run([]string{"desk", "reply", "dlg-0123456789ab", "--status", "done"}); err == nil || !strings.Contains(err.Error(), "`quartermaster coordinator reply`") {
+		t.Fatalf("desk reply: %v", err)
 	}
 }
 
