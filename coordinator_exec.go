@@ -59,8 +59,8 @@ import (
 // receipts and settles the rest against the saved session: a delegation
 // whose prompt is in the session reached the model, one that isn't never did
 // and is sent again. The model is then told once, with their whole goals,
-// about delivered delegations still open, since a fresh pi does not resume
-// an interrupted turn.
+// about delivered delegations still open when the notice goes out, since a
+// fresh pi does not resume an interrupted turn.
 
 const (
 	coordinatorExecSchemaVersion = 1
@@ -409,7 +409,9 @@ type coordinatorExec struct {
 	settledAtSend int64
 	finalized     []string // answered receipts awaiting apply
 	inboxPending  string   // newest inbox cursor not yet delivered
-	recovery      string   // the recovery notice, until pi accepts it
+	// recovery is the delegations the recovery notice names, as reconcile
+	// found them, until pi accepts it. Its text is rebuilt at each send.
+	recovery      []Delegation
 	recoverySends int
 	// Pauses after pi refuses a prompt, per kind, with refusals in a row.
 	queueHold, inboxHold, recoveryHold            time.Time
@@ -1125,7 +1127,7 @@ func (s *coordinatorExec) inboxAnswerLocked(through string, ok bool, now time.Ti
 // inbox notice does, so open delegations are always re-announced.
 func (s *coordinatorExec) recoveryAnswerLocked(ok bool, now time.Time) {
 	if ok {
-		s.recovery, s.recoveryRefusal = "", 0
+		s.recovery, s.recoveryRefusal = nil, 0
 		return
 	}
 	s.recoveryRefusal++
@@ -1138,7 +1140,7 @@ func (s *coordinatorExec) deliverer(recover []Delegation) {
 	s.applyFinalized()
 	if len(recover) > 0 {
 		s.mu.Lock()
-		s.recovery = coordinatorExecRecoveryPrompt(recover)
+		s.recovery = recover
 		s.mu.Unlock()
 	}
 	for {
@@ -1162,7 +1164,12 @@ func (s *coordinatorExec) pump() {
 			return
 		}
 		now := time.Now()
-		if reqID, text := s.takeRecoveryLocked(now); reqID != "" {
+		reqID, text, held := s.takeRecoveryLocked(now)
+		if held {
+			s.mu.Unlock()
+			return
+		}
+		if reqID != "" {
 			s.mu.Unlock()
 			s.send(reqID, text)
 			continue
@@ -1198,16 +1205,60 @@ func (s *coordinatorExec) pump() {
 	}
 }
 
+// coordinatorExecRecoveryNotice is the recovery notice as it stands now:
+// the recorded delegations still open, read from the store at send time, so
+// one that finished while the notice waited (pi refusing it, its pause) is
+// not announced as open. "" when none is still open.
+func coordinatorExecRecoveryNotice(recorded []Delegation) string {
+	open := make([]Delegation, 0, len(recorded))
+	for _, d := range recorded {
+		cur, err := GetDelegation(d.ID)
+		switch {
+		case errors.Is(err, errDelegationNotFound):
+			continue
+		case err != nil:
+			// Unreadable for now: announce it as reconcile found it rather
+			// than drop open work from the notice.
+			cur = d
+		case cur.Terminal || cur.State == DelegationParked:
+			continue
+		}
+		open = append(open, cur)
+	}
+	if len(open) == 0 {
+		return ""
+	}
+	return coordinatorExecRecoveryPrompt(open)
+}
+
 // takeRecoveryLocked puts the recovery notice in flight when one is waiting
-// and not paused, returning its request id and text; "" otherwise.
-func (s *coordinatorExec) takeRecoveryLocked(now time.Time) (string, string) {
-	if s.recovery == "" || now.Before(s.recoveryHold) {
-		return "", ""
+// and not paused, returning its request id and its text, built from the
+// store as it is now (it lets go of the lock while it reads the store); ""
+// otherwise. A notice with nothing left to announce is dropped. held
+// reports that pi got busy or the supervisor began stopping meanwhile, so
+// nothing more goes out now.
+func (s *coordinatorExec) takeRecoveryLocked(now time.Time) (reqID, text string, held bool) {
+	if len(s.recovery) == 0 || now.Before(s.recoveryHold) {
+		return "", "", false
+	}
+	recorded := slices.Clone(s.recovery)
+	s.mu.Unlock()
+	text = coordinatorExecRecoveryNotice(recorded)
+	s.mu.Lock()
+	switch {
+	case s.stopping || s.busy || s.inflight != "":
+		return "", "", true
+	case len(s.recovery) == 0:
+		return "", "", false
+	case text == "":
+		// Every delegation it named has finished or parked since.
+		s.recovery, s.recoveryRefusal = nil, 0
+		return "", "", false
 	}
 	s.recoverySends++
-	reqID := fmt.Sprintf("recovery-%s-%d", s.meta.Generation, s.recoverySends)
+	reqID = fmt.Sprintf("recovery-%s-%d", s.meta.Generation, s.recoverySends)
 	s.inflight, s.settledAtSend = reqID, s.settled
-	return reqID, s.recovery
+	return reqID, text, false
 }
 
 // armHoldLocked wakes the deliverer when the first pause holding back
@@ -1220,7 +1271,7 @@ func (s *coordinatorExec) armHoldLocked(inbox bool) {
 	if inbox {
 		holds = append(holds, s.inboxHold)
 	}
-	if s.recovery != "" {
+	if len(s.recovery) > 0 {
 		holds = append(holds, s.recoveryHold)
 	}
 	if len(holds) > 0 {

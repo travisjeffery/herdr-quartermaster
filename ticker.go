@@ -50,6 +50,10 @@ type TickerState struct {
 	// Desk tracks the delegated desk session's wakeups (pidesk.go); nil
 	// in direct mode.
 	Desk *DeskWakeState `json:"desk,omitempty"`
+	// Exec tracks the delegated background coordinator, quartermaster-exec:
+	// its inbox wakeups and outages (execliveness.go). nil unless delegated
+	// mode runs it on pi-rpc.
+	Exec *ExecWakeState `json:"exec,omitempty"`
 }
 
 type Intervals struct {
@@ -286,6 +290,7 @@ type Ticker struct {
 	notifyEnv      *notifyEnv
 	notifyCtx      context.Context
 	notifyWG       *sync.WaitGroup
+	execEnv        *coordinatorExecWatchEnv
 	now            func() time.Time
 }
 
@@ -1074,9 +1079,12 @@ func (t Ticker) once(st *TickerState) error {
 	t.checkSchedules(allBeads, now)
 	piCoordStatus := t.nudgeCoordinator(st, agents, now)
 	t.triggerInboxRunnerWithStatus(st, agents, piCoordStatus, now)
-	// Delegated mode only: escalate what this tick left human-gated in the
-	// inbox to the desk session, clear what got resolved, and wake it.
+	// Delegated mode only: wake and watch the background coordinator when
+	// it runs on pi-rpc (after the inbox runner, which it must not race),
+	// escalate what this tick left human-gated in the inbox to the desk
+	// session, clear what got resolved, and wake it.
 	if t.cfg.delegated() {
+		t.superviseCoordinatorExec(st, now)
 		t.syncDeskEvents(alertThreads, now)
 		t.nudgeDesk(st, agents, now)
 	}
@@ -1704,8 +1712,12 @@ func writeEvent(e Event) error {
 	if err := os.MkdirAll(inboxDir(), 0o700); err != nil {
 		return err
 	}
-	name := fmt.Sprintf("%d-%s-%s.json", e.At.UnixNano(), agentName(e.Bead), e.Kind)
-	return rpcSave(filepath.Join(inboxDir(), name), e)
+	return rpcSave(filepath.Join(inboxDir(), inboxEventFileName(e)), e)
+}
+
+// inboxEventFileName is the file writeEvent stores e in.
+func inboxEventFileName(e Event) string {
+	return fmt.Sprintf("%d-%s-%s.json", e.At.UnixNano(), agentName(e.Bead), e.Kind)
 }
 
 type InboxItem struct {
