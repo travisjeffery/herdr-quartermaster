@@ -68,7 +68,7 @@ func headlessModelArgs(cfg Config) ([]string, error) {
 	for _, arg := range args {
 		key, _, _ := strings.Cut(arg, "=")
 		switch key {
-		case "--mode", "--print", "-p", "--session", "--session-id", "--session-dir", "--continue", "-c", "--resume", "-r", "--fork", "--no-session", "--quartermaster-control", "--quartermaster-coordinator":
+		case "--mode", "--print", "-p", "--session", "--session-id", "--session-dir", "--continue", "-c", "--resume", "-r", "--fork", "--no-session", "--quartermaster-control", "--quartermaster-coordinator", "--quartermaster-desk":
 			return nil, fmt.Errorf("headless owns mode/session/control; conflicting coordinator argument %s", key)
 		}
 	}
