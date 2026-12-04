@@ -185,6 +185,27 @@ func TestDeskContextOnlyThreeSections(t *testing.T) {
 	if d := parsed.NeedsYourDecision[1]; d.Kind != "needs_me" || d.Recommendation == nil || *d.Recommendation != 2 {
 		t.Errorf("needs_me decision = %+v", d)
 	}
+	// Only what nothing else clears offers an ack: the breaker alert (no
+	// condition given: manual) and the delegation's result; never the
+	// prompt or the RUN: question, which clear once answered.
+	for i, d := range parsed.NeedsYourDecision {
+		if d.ID == "" || (d.Ack != "") != (i == 2) || (i == 2 && d.Ack != "quartermaster desk ack "+d.ID) {
+			t.Errorf("decision %d id %q ack %q", i, d.ID, d.Ack)
+		}
+	}
+	if !strings.Contains(text, "  ack: quartermaster desk ack "+parsed.NeedsYourDecision[2].ID+" (once the operator has seen it)") {
+		t.Errorf("desk view lacks the alert's ack:\n%s", text)
+	}
+	for _, d := range parsed.Delegations {
+		switch {
+		case d.Result != "" && d.Ack != "quartermaster desk ack "+d.ID:
+			t.Errorf("result %s ack %q", d.ID, d.Ack)
+		case d.Result == "" && d.Ack != "":
+			t.Errorf("open delegation %s offers an ack %q", d.ID, d.Ack)
+		case d.Result != "" && !strings.Contains(text, "  ack: quartermaster desk ack "+d.ID+" (once you have told the operator)"):
+			t.Errorf("desk view lacks the result's ack:\n%s", text)
+		}
+	}
 }
 
 func TestDeskContextEmpty(t *testing.T) {
@@ -286,6 +307,8 @@ func TestDeskGuide(t *testing.T) {
 		"quartermaster close <bead>",
 		"quartermaster desk ask \"<goal>\" [--bead <id>] [--key <k>]",
 		"quartermaster desk status",
+		"quartermaster desk ack <delegation-id>",
+		"quartermaster desk ack <event-id>",
 		"The operator opens you with `quartermaster desk`",
 		"bd show",
 		"never read or edit its files",

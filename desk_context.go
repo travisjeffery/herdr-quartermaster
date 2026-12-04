@@ -72,8 +72,8 @@ coordinator (Layer 2, %[1]s) works the inbox, dispatches workers and follows
 them up; you stay free to talk with the operator. You never do the work
 yourself, and you don't orchestrate it either: you hand it to Layer 2.
 The operator opens you with `+"`quartermaster desk`"+`; your side of the delegated
-CLI is `+"`quartermaster desk status`"+` and `+"`quartermaster desk ask`"+`. `+"`quartermaster coordinator`"+`
-and its subcommands are Layer 2's.
+CLI is `+"`quartermaster desk status`"+`, `+"`quartermaster desk ask`"+` and `+"`quartermaster desk ack`"+`.
+`+"`quartermaster coordinator`"+` and its subcommands are Layer 2's.
 
 ## Every turn
 
@@ -103,6 +103,11 @@ and its subcommands are Layer 2's.
   tell workers or answer worker prompts yourself.
 - Layer 2's results arrive under Delegations. Check what it claims against
   `+"`bd show`"+` and `+"`gh`"+` before you tell the operator it is so.
+- Acknowledge what you have relayed, so it leaves the desk view: a delegation's
+  result once you have told the operator (`+"`quartermaster desk ack <delegation-id>`"+`),
+  and a decision with an `+"`ack:`"+` line (an alert or notice nothing else clears) once
+  the operator has seen it (`+"`quartermaster desk ack <event-id>`"+`). Everything else
+  clears itself once answered or resolved, and `+"`desk ack`"+` refuses it.
 - The inbox (%[3]s) is Layer 2's: never read or edit its files, never run
   `+"`quartermaster inbox done`"+`, and don't work it from `+"`quartermaster context --view exec`"+`.
 - Messages starting "[quartermaster: automated ...]" or "[quartermaster
@@ -129,6 +134,11 @@ type deskDecisionView struct {
 	TapLinks []DeskTapLink `json:"tap_links,omitempty"`
 	Summary  string        `json:"summary,omitempty"`
 	At       time.Time     `json:"at"`
+	// ID is the desk event's id (deskEventID), and Ack, for a decision
+	// nothing else clears, how the desk session acknowledges it once the
+	// operator has seen it.
+	ID  string `json:"id"`
+	Ack string `json:"ack,omitempty"`
 }
 
 // deskDelegationView is one delegation as the desk session sees it.
@@ -143,8 +153,10 @@ type deskDelegationView struct {
 	CreatedAt time.Time `json:"created_at,omitzero"`
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
 	// Result is the desk event (delegation_done or delegation_failed) still
-	// waiting for the desk session, when there is one.
+	// waiting for the desk session, when there is one, and Ack how the desk
+	// session acknowledges it once it has told the operator.
 	Result string `json:"result,omitempty"`
+	Ack    string `json:"ack,omitempty"`
 }
 
 // deskFleetGroup is one thread group in the fleet snapshot.
@@ -242,11 +254,16 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 		switch e.Kind {
 		case DeskDecisionNeeded:
 			kind := deskDecisionKind(e.DeskEvent)
-			doc.NeedsYourDecision = append(doc.NeedsYourDecision, deskDecisionView{
+			v := deskDecisionView{
 				Bead: e.Bead, Target: e.Target, Kind: kind, Reason: e.Reason, Class: e.Class, Question: e.Question,
 				Options: e.Options, Recommendation: e.Recommendation, ExpectHash: e.ExpectHash,
 				Answer: deskAnswerHint(cfg, kind, e.DeskEvent), TapLinks: e.TapLinks, Summary: e.Summary, At: e.At,
-			})
+				ID: deskEventID(e.File),
+			}
+			if deskAckRefusal(e.DeskEvent) == "" {
+				v.Ack = deskAckHint(v.ID)
+			}
+			doc.NeedsYourDecision = append(doc.NeedsYourDecision, v)
 		case DeskDelegationDone, DeskDelegationFailed:
 			results[e.DelegationID] = e // events are oldest first: keep the newest
 		}
@@ -260,7 +277,7 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 		v := deskDelegationView{ID: d.ID, State: deskDelegationOutcome(d), Bead: d.Bead, Goal: d.Goal, Summary: d.Summary,
 			Beads: d.Beads, Error: d.Error, CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt}
 		if hasResult {
-			v.Result = string(r.Kind)
+			v.Result, v.Ack = string(r.Kind), deskAckHint(d.ID)
 		}
 		doc.Delegations = append(doc.Delegations, v)
 		seen[d.ID] = true
@@ -271,7 +288,7 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 		}
 		// The delegation itself is unreadable; its result still counts.
 		doc.Delegations = append(doc.Delegations, deskDelegationView{ID: id, State: r.Reason, Bead: r.Bead, Goal: r.Question,
-			Summary: r.Summary, Beads: r.Beads, UpdatedAt: r.At, Result: string(r.Kind)})
+			Summary: r.Summary, Beads: r.Beads, UpdatedAt: r.At, Result: string(r.Kind), Ack: deskAckHint(id)})
 	}
 	sort.SliceStable(doc.Delegations, func(i, j int) bool {
 		a, b := doc.Delegations[i], doc.Delegations[j]
@@ -286,6 +303,10 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 	doc.Fleet = buildDeskFleet(cfg, in)
 	return doc
 }
+
+// deskAckHint is how the desk session acknowledges a desk event or a
+// delegation's results.
+func deskAckHint(id string) string { return "quartermaster desk ack " + id }
 
 // deskRestartHint names what is down behind the desk session in delegated
 // mode, Layer 2 or the ticker, and `quartermaster desk`, which starts both
@@ -429,6 +450,9 @@ func writeDeskDecision(b *strings.Builder, d deskDecisionView, now time.Time) {
 	if d.Answer != "" {
 		fmt.Fprintf(b, "  then: %s\n", d.Answer)
 	}
+	if d.Ack != "" {
+		fmt.Fprintf(b, "  ack: %s (once the operator has seen it)\n", d.Ack)
+	}
 }
 
 func writeDeskDelegation(b *strings.Builder, d deskDelegationView, now time.Time) {
@@ -454,6 +478,9 @@ func writeDeskDelegation(b *strings.Builder, d deskDelegationView, now time.Time
 	}
 	if d.Error != "" {
 		fmt.Fprintf(b, "  error: %s\n", shortTitle(d.Error, 200))
+	}
+	if d.Ack != "" {
+		fmt.Fprintf(b, "  ack: %s (once you have told the operator)\n", d.Ack)
 	}
 }
 

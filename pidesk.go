@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,7 +30,9 @@ func piDeskSocket() string { return piControlSocket(deskSocketName) }
 // in direct mode, so state.json is unchanged there.
 type DeskWakeState struct {
 	// LastNudge is the newest desk event the desk session has a
-	// transcript-backed receipt for (pi), or when it was last typed a notice.
+	// transcript-backed receipt for (pi), or the newest it was last typed a
+	// notice for: a watermark over desk event stamps, never the clock, so an
+	// event stamped after it was taken always wakes the desk session.
 	LastNudge time.Time `json:"last_nudge"`
 	// Ready and Seq track a non-pi desk session's idle time, as CoordReady
 	// and CoordSeq do the coordinator's.
@@ -71,25 +74,19 @@ func (t Ticker) nudgeDesk(st *TickerState, agents map[string]Agent, now time.Tim
 	if !t.cfg.Nudge || fw.Ready.IsZero() || now.Sub(fw.Ready) < t.cfg.idle() {
 		return nil
 	}
-	items, err := readDeskEvents()
+	fresh, err := pendingDeskWake(fw.LastNudge, now)
 	if err != nil {
 		t.log.Printf("desk inbox: %v", err)
 		return nil
 	}
-	fresh := 0
-	for _, e := range items {
-		if e.At.After(fw.LastNudge) && !e.At.After(now) {
-			fresh++
-		}
-	}
-	if fresh == 0 {
+	if len(fresh) == 0 {
 		return nil
 	}
 	if err := t.herdr.Prompt(desk.PaneID, deskNotice); err != nil {
 		t.log.Printf("desk nudge: %v", err)
 		return nil
 	}
-	fw.LastNudge = now
+	fw.LastNudge = deskWatermark(fw.LastNudge, fresh)
 	fw.Ready = time.Time{}
 	return nil
 }
@@ -102,17 +99,12 @@ func (t Ticker) nudgePiDesk(fw *DeskWakeState, desk Agent, now time.Time) *piCoo
 		// Unknown identity is not permission to type into a terminal.
 		return nil
 	}
-	items, err := readDeskEvents()
+	fresh, err := pendingDeskWake(fw.LastNudge, now)
 	if err != nil {
 		t.log.Printf("desk inbox: %v", err)
 		return nil
 	}
-	latest := fw.LastNudge
-	for _, e := range items {
-		if e.At.After(latest) && !e.At.After(now) {
-			latest = e.At
-		}
-	}
+	latest := deskWatermark(fw.LastNudge, fresh)
 	c, ok := piControlFor(deskSocketName)
 	if !ok {
 		return nil
@@ -196,9 +188,11 @@ func piReceiptExists(session, customType, cursor string) bool {
 	return false
 }
 
-// syncDeskEvents is the ticker's desk inbox pass. Delegated mode escalates
-// what this tick's threads (and safety alerts) leave waiting on the
-// operator, then archives decisions whose cause is gone. Direct mode only
+// syncDeskEvents is the ticker's desk inbox pass. Delegated mode records
+// the result of every finished delegation whose terminal hook never
+// completed, escalates what this tick's threads (and safety alerts) leave
+// waiting on the operator, then archives decisions whose cause is gone.
+// Direct mode only
 // retires decisions a delegated run left behind (reconcileDeskEventsFor):
 // it routes nothing and wakes nobody, and with no desk state it touches
 // nothing.
@@ -210,6 +204,13 @@ func (t Ticker) syncDeskEvents(threads []Thread, now time.Time) {
 			t.log.Printf("desk inbox (direct mode): retired %d stale decisions", n)
 		}
 		return
+	}
+	results, err := notifyDelegationResults(now)
+	if err != nil {
+		t.log.Printf("desk inbox: delegation results: %v", err)
+	}
+	for _, f := range results {
+		t.log.Printf("desk inbox: recorded %s", f)
 	}
 	items, err := readInbox()
 	if err != nil {
@@ -235,6 +236,38 @@ func (t Ticker) syncDeskEvents(threads []Thread, now time.Time) {
 	if _, err := reconcileDeskEventsFor(t.cfg, threads, t.beads.Show); err != nil {
 		t.log.Printf("desk inbox reconciliation: %v", err)
 	}
+}
+
+// notifyDelegationResults runs the desk inbox's terminal hook
+// (emitDeskDelegationEvent) for every finished delegation not yet notified
+// (NotifyDelegation): one whose replying process died after the terminal
+// append, or before recording the hook ran, one whose hook failed, or one
+// canceled outside `coordinator reply`. The hook finds a result already
+// written, so each delegation ends with exactly one. It returns the result
+// files it wrote; the ticker's nudge wakes the desk session for them.
+func notifyDelegationResults(now time.Time) ([]string, error) {
+	all, err := ListDelegations()
+	if err != nil {
+		return nil, err
+	}
+	var wrote []string
+	var errs []error
+	for _, d := range all {
+		if !d.Terminal || d.Notified {
+			continue
+		}
+		_, _, err := NotifyDelegation(d.ID, func(fd Delegation) error {
+			e, written, err := emitDeskDelegationEvent(fd, now)
+			if written {
+				wrote = append(wrote, deskEventFileName(e))
+			}
+			return err
+		})
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return wrote, errors.Join(errs...)
 }
 
 // wakeDeskSession tells a live local pi desk session, over desk-inbox.sock,

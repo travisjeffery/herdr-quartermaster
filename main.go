@@ -42,6 +42,9 @@ Usage:
   quartermaster desk status [--json]                   the desk session's coordinator status: the same report
   quartermaster desk ask "<goal>" [--bead B]           the desk session's coordinator ask: hand Layer 2 a goal,
                 [--key K] [--wait [--timeout D]]       with the same flags and exit codes
+  quartermaster desk ack <id>... [--json]              the desk session acknowledges what it relayed: a delegation's
+                                                       results (its dlg- id) or a desk item nothing else clears
+                                                       (its event id); never reads or writes the inbox
   quartermaster dispatch <bead> [--agent K] [--role R] [--focus]  start a worker on a bead (worktree or role dir)
                 [--host H] [--force] [--by WHO]        on host H (default: the bead's host: label, else
                                                        local); --force ignores needs: and held lock: labels;

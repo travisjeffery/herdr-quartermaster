@@ -1176,8 +1176,9 @@ var coordinatorSubcommands = map[string]bool{"status": true, "ask": true, "reply
 
 // deskSubcommands are what `quartermaster desk <sub>` takes: the desk
 // session's side of the delegated CLI, coordinator status and ask under the
-// desk's name. reply stays Layer 2's.
-var deskSubcommands = map[string]bool{"status": true, "ask": true}
+// desk's name, and ack, the desk inbox's acknowledgement. reply stays
+// Layer 2's.
+var deskSubcommands = map[string]bool{"status": true, "ask": true, "ack": true}
 
 // coordinatorCLIEnv is what the coordinator subcommands reach beyond the
 // state directory; tests replace it.
@@ -1235,16 +1236,67 @@ func coordinatorSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.
 	return fmt.Errorf("unknown coordinator command %q", args[0])
 }
 
-// deskSubCmd runs `quartermaster desk status|ask`: coordinator status and
-// ask, which the desk session runs under its own command's name.
+// deskSubCmd runs `quartermaster desk status|ask|ack`: coordinator status
+// and ask, which the desk session runs under its own command's name, and
+// the desk inbox's acknowledgement.
 func deskSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writer) error {
 	switch args[0] {
 	case "status":
 		return coordinatorStatusCmd(cfg, env, deskCLI, args[1:], out)
 	case "ask":
 		return coordinatorAskCmd(cfg, env, deskCLI, args[1:], out)
+	case "ack":
+		return deskAckCmd(env, args[1:], out)
 	}
 	return errUnknownDeskCommand(args[0])
+}
+
+const deskAckUsage = "usage: quartermaster desk ack <delegation-id|event-id>... [--json]"
+
+// deskAckCmd is `quartermaster desk ack`: the desk session acknowledges
+// what it has relayed, archiving it from the desk inbox (ackDeskEvents): a
+// delegation's results once it told the operator, or a decision nothing
+// else clears (an alert or notice on a manual condition) once the operator
+// saw it. It refuses a decision that waits on an answer or a live cause,
+// and a Layer 2 caller: the desk inbox is the desk session's. It works in
+// either mode, since direct mode keeps delegation results for it. It never
+// reads or writes <state>/inbox.
+func deskAckCmd(env coordinatorCLIEnv, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("desk ack", flag.ContinueOnError)
+	jsonOut := fs.Bool("json", false, "emit JSON")
+	pos, err := interspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return errors.New(deskAckUsage)
+	}
+	if layer2Caller(env.getenv) {
+		return fmt.Errorf("desk ack is the desk session's: the background coordinator (%s=%s) reports with `%s`, and the desk session acknowledges what it relayed", layerEnv, layerExec, coordinatorReplyHint)
+	}
+	acks, err := ackDeskEvents(pos)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeJSONLine(out, map[string]any{"acknowledged": acks})
+	}
+	for _, a := range acks {
+		line := "acknowledged " + a.ID
+		if a.Already {
+			line = a.ID + ": already acknowledged"
+		} else {
+			kinds := make([]string, len(a.Kinds))
+			for i, k := range a.Kinds {
+				kinds[i] = string(k)
+			}
+			line += " (" + strings.Join(kinds, ", ") + ")"
+		}
+		if _, err := fmt.Fprintln(out, line); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // deskOpenCmd is bare `quartermaster desk [--agent K]`, its arguments as the
@@ -1286,12 +1338,13 @@ func deskOpenArgsCheck(pos []string, flags *flag.FlagSet) error {
 	return nil
 }
 
-// errUnknownDeskCommand refuses a desk subcommand other than status or ask.
+// errUnknownDeskCommand refuses a desk subcommand other than status, ask
+// or ack.
 func errUnknownDeskCommand(sub string) error {
 	if coordinatorSubcommands[sub] {
-		return fmt.Errorf("unknown desk command %q (status or ask): %s is Layer 2's, `quartermaster coordinator %s`", sub, sub, sub)
+		return fmt.Errorf("unknown desk command %q (status, ask or ack): %s is Layer 2's, `quartermaster coordinator %s`", sub, sub, sub)
 	}
-	return fmt.Errorf("unknown desk command %q (status or ask)", sub)
+	return fmt.Errorf("unknown desk command %q (status, ask or ack)", sub)
 }
 
 // coordinatorLayerStatus is one layer in `coordinator status`.
@@ -1771,16 +1824,11 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 		})
 	case "canceled", "cancelled":
 		if d, err = CancelDelegation(id, *summary, *by, now); err == nil {
-			// CancelDelegation has no terminal hook: write the result under
-			// the delegation's lock, as ReplyDelegation's hook runs, so
-			// concurrent cancels record it once.
-			err = withDelegationLock(id, func() error {
-				cur, err := GetDelegation(id)
-				if err != nil {
-					return err
-				}
-				d = cur
-				e, wrote, err := emitDeskDelegationEvent(cur, now)
+			// CancelDelegation runs no terminal hook: run it as a reply's
+			// runs, under the delegation's lock and once, so concurrent
+			// cancels record one result and the ticker's sweep none more.
+			d, _, err = NotifyDelegation(id, func(fd Delegation) error {
+				e, wrote, err := emitDeskDelegationEvent(fd, now)
 				if wrote {
 					ev = &e
 				}
