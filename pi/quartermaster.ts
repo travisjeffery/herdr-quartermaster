@@ -18,8 +18,14 @@
 //      them. Exit 2 or a "deny" decision blocks with the hook's message. An
 //      "ask" decision blocks too, unless the command matches the control
 //      configuration's ask list and quartermaster is listening: then the
-//      question goes to quartermaster (6). A hook that can't run fails open,
-//      as the hooks themselves do.
+//      question goes to quartermaster (6). In the delegated background
+//      coordinator (QUARTERMASTER_LAYER=exec, headless over RPC), which has
+//      no bead and no human, an ask-listed command is asked as a select
+//      dialog instead: its supervisor declines it at once and puts it to the
+//      operator, and gives the operator's answer when the same command is
+//      asked again (layer2decisions.go); and it blocks any command touching
+//      that layer variable, which quartermaster's --by fence reads. A hook
+//      that can't run fails open, as the hooks themselves do.
 //   2. Allows a subagent only when every agent it names is read-only by its
 //      definition (tools: read, grep, find, ls). A pi subagent is a separate
 //      pi process without this extension, so a broad one would run unguarded.
@@ -88,6 +94,35 @@ const handOff =
   "This needs the user. Do not retry it another way or work around this guard: " +
   "write the exact command in a RUN: note on your bead (`bd note <bead> \"RUN: <command>\"`) " +
   "with a one-line note of why, set the bead to needs_me (`bd update <bead> --status needs_me`), and stop.";
+
+// The delegated background coordinator (Layer 2) has no bead of its own and
+// no human at it; quartermaster starts it with QUARTERMASTER_LAYER=exec.
+function isLayer2(): boolean {
+  const layer = (process.env.QUARTERMASTER_LAYER || process.env.QUARTERMASTER_COORDINATOR_LAYER || "").trim();
+  return layer === "exec";
+}
+
+const layer2HandOff =
+  "This needs the operator, and you are the background coordinator: no human is here to run it. " +
+  "Do not retry it another way or work around this guard. If a bead's work needs it, write the exact command " +
+  "in a RUN: note on that bead (`bd note <bead> \"RUN: <command>\"`) and set the bead to needs_me, where the desk " +
+  "session shows it to the operator; if a delegation needs it, end it with " +
+  "`quartermaster coordinator reply <id> --status needs_tj --summary \"RUN: <command>\"`. Then go on with other work.";
+
+const layer2Raised =
+  "quartermaster declined this and put the command to the operator as a desk decision. Don't retry it another " +
+  "way and don't wait for it: go on with other work, parking the delegation it serves " +
+  "(`quartermaster coordinator reply <id> --status parked --summary \"...\"`). Once the operator answers, a " +
+  "[quartermaster.dialog-answer] message says how; on an approval, run exactly this command again within the " +
+  "hour and it goes through once.";
+
+function guardHandOff(): string {
+  return isLayer2() ? layer2HandOff : handOff;
+}
+
+// The guard ask's dialog title starts with this line; quartermaster
+// recognises it (layer2decisions.go layer2GuardAskTitle).
+const guardAskTitle = "pi guard asks: Bash command";
 
 function bashHooks(): string[][] {
   const env = process.env.QUARTERMASTER_PI_BASH_HOOKS;
@@ -161,11 +196,21 @@ function subagentNames(input: any): string[] {
 // (control/config.json): the commands to ask about rather than block, as
 // regular expressions matched against the bash command, and how long an ask
 // waits for an answer. It is read on each ask, so an edit applies at once. A
-// missing or unreadable file asks about nothing.
+// missing or unreadable file asks about nothing. Layer 2, which has no
+// socket, reads it from the state directory (layer2ControlConfig).
 function controlConfig(sock: string): { ask: RegExp[]; timeoutMs: number } {
+  return controlConfigAt(path.join(path.dirname(sock), "config.json"));
+}
+
+function layer2ControlConfig(): { ask: RegExp[]; timeoutMs: number } {
+  const state = (process.env.QUARTERMASTER_STATE_DIR || "").trim();
+  return controlConfigAt(state ? path.join(state, "pi", "control", "config.json") : "");
+}
+
+function controlConfigAt(file: string): { ask: RegExp[]; timeoutMs: number } {
   const cfg = { ask: [] as RegExp[], timeoutMs: 10 * 60 * 1000 };
   try {
-    const raw = JSON.parse(readFileSync(path.join(path.dirname(sock), "config.json"), "utf8"));
+    const raw = JSON.parse(readFileSync(file, "utf8"));
     for (const p of raw.ask || []) {
       try {
         cfg.ask.push(new RegExp(p));
@@ -893,6 +938,26 @@ export default function (pi) {
     return next;
   }
 
+  // askLayer2 asks about a guarded command in the background coordinator,
+  // as a select dialog its supervisor answers: undefined lets it run, a
+  // string is the reason to block it. The supervisor declines one the
+  // operator has not answered yet, putting it to them.
+  async function askLayer2(ctx, command: string, reason: string): Promise<string | undefined> {
+    pi.appendEntry("quartermaster.ask", { command, reason, layer: "exec" });
+    let choice;
+    try {
+      choice = await ctx.ui.select([guardAskTitle, command, reason].join("\n"), askOptions);
+    } catch {
+      choice = undefined;
+    }
+    pi.appendEntry("quartermaster.answer", { command, layer: "exec", option: choice ?? null });
+    if (choice === askOptions[0]) return undefined;
+    if (choice === askOptions[1]) {
+      return "Declined by the operator through quartermaster: " + reason + "\n\nDo not run it another way.";
+    }
+    return reason + "\n\n" + layer2Raised;
+  }
+
   pi.on("tool_call", async (event, ctx) => {
     if (migrationParked()) return { block: true, terminate: true, reason: parkedReason };
     ctxNow = ctx;
@@ -913,6 +978,17 @@ export default function (pi) {
       const command = event.input.command;
       const arBlocked = guardAutoresearchBash(command, cwd, process.env);
       if (arBlocked) return arBlocked;
+      if (isLayer2() && /QUARTERMASTER_(COORDINATOR_)?LAYER/.test(command)) {
+        // The layer is what keeps Layer 2 from claiming the operator's
+        // authority (quartermaster's layer2fence.go); it never changes it.
+        return {
+          block: true,
+          reason:
+            "The background coordinator never changes or unsets its layer: QUARTERMASTER_LAYER=exec is why " +
+            "quartermaster refuses --by <operator> from Layer 2, since every goal reaches it relayed. Run the step " +
+            "as yourself (--by coordinator), within the autonomy dial.\n\n" + layer2HandOff,
+        };
+      }
       const payload = JSON.stringify({
         hook_event_name: "PreToolUse",
         tool_name: "Bash",
@@ -922,10 +998,19 @@ export default function (pi) {
       let ask: string | undefined;
       for (const hook of bashHooks()) {
         const d = runHook(hook, payload, cwd);
-        if (d?.kind === "block") return { block: true, reason: d.reason + "\n\n" + handOff };
+        if (d?.kind === "block") return { block: true, reason: d.reason + "\n\n" + guardHandOff() };
         if (d?.kind === "ask" && ask === undefined) ask = d.reason;
       }
-      if (ask !== undefined) {
+      if (ask !== undefined && isLayer2()) {
+        // No socket, no bead, no human: an ask-listed command becomes a
+        // dialog the supervisor puts to the operator. Only RPC mode has one.
+        const cfg = layer2ControlConfig();
+        if (ctx?.mode !== "rpc" || typeof ctx?.ui?.select !== "function" || !cfg.ask.some((re) => re.test(command))) {
+          return { block: true, reason: ask + "\n\n" + layer2HandOff };
+        }
+        const reason = await askLayer2(ctx, command, ask);
+        if (reason !== undefined) return { block: true, reason };
+      } else if (ask !== undefined) {
         const cfg = server ? controlConfig(sockPath) : { ask: [], timeoutMs: 0 };
         if (!cfg.ask.some((re) => re.test(command))) return { block: true, reason: ask + "\n\n" + handOff };
         const reason = await askQuartermaster(command, ask, cfg.timeoutMs);

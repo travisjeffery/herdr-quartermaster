@@ -512,7 +512,7 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 // a link unfurled or prefetched by a chat client answers nothing, and a
 // stale link is refused here before the operator can confirm it.
 func (s *tapServer) confirm(w http.ResponseWriter, c tapClaims, ident tapIdentity) {
-	p, _, _, err := workerPrompt(s.env, c.Bead)
+	p, _, _, err := promptFor(s.env, c.Bead, c.Hash)
 	if err != nil {
 		s.refuse(w, http.StatusConflict, c.Bead, "the prompt is gone: "+err.Error())
 		return

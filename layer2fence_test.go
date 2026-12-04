@@ -118,7 +118,7 @@ func TestByFlagValue(t *testing.T) {
 		{[]string{"--by=alice", "b-1"}, "alice", true},
 		{[]string{"-by", "human"}, "human", true},
 		{[]string{"-by=coordinator", "--by", "alice"}, "alice", true}, // the last wins, as in flag
-		{[]string{"--", "VERB", "--by", "alice"}, "alice", true},     // read past --
+		{[]string{"--", "VERB", "--by", "alice"}, "alice", true},      // read past --
 		{[]string{"--by"}, "", true},
 		{[]string{"--byte", "x", "--by-who", "alice"}, "", false},
 	} {

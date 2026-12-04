@@ -44,6 +44,9 @@ type boardData struct {
 	Inbox   []InboxItem
 	Snooze  SnoozeState              `json:"-"`
 	Native  map[string]rpcVisibility `json:"-"`
+	// Layer2 are the questions the delegated background coordinator's own
+	// pi raised that wait on the operator (layer2decisions.go).
+	Layer2 []layer2Decision `json:"-"`
 }
 
 func boardCachePath() string { return filepath.Join(stateDir(), "board.json") }
@@ -117,6 +120,9 @@ func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 		}
 		sections[r.group] = append(sections[r.group], r)
 	}
+	if len(data.Layer2) > 0 {
+		sections[GroupNeedsYou] = append(sections[GroupNeedsYou], layer2Row(data.Layer2))
+	}
 	rows := make([]boardRow, 0, len(data.Beads)+len(sections))
 	for g := GroupNeedsYou; g <= sectionBacklog; g++ {
 		list := sections[g]
@@ -128,6 +134,20 @@ func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 		rows = append(rows, list...)
 	}
 	return rows
+}
+
+// layer2Row is the one row standing for the questions Layer 2's own pi
+// raised: its target in place of a bead, blocked at the oldest, which A
+// answers like a worker's prompt (workerPrompt, answerPromptVia).
+func layer2Row(ds []layer2Decision) boardRow {
+	line := "Layer 2 asks: " + ds[0].prompt().Summary()
+	if len(ds) > 1 {
+		line += fmt.Sprintf(" (+%d more)", len(ds)-1)
+	}
+	b := Bead{ID: layer2Target, Title: "the background coordinator (Layer 2) asks the operator", Status: StatusNeedsMe, UpdatedAt: ds[0].RaisedAt}
+	r := boardRow{bead: b, agent: layer2Agent(), group: GroupNeedsYou, line: line, color: groupColor(GroupNeedsYou)}
+	r.search = searchText(sectionName(GroupNeedsYou), layer2Target, b.Title, line)
+	return r
 }
 
 func threadRow(st TickerState, th Thread) boardRow {

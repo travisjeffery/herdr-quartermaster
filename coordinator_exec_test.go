@@ -29,7 +29,8 @@ import (
 // FLAKY the first two times; CRASH-BEFORE dies before the prompt reaches
 // the session and CRASH-AFTER right after, each once per
 // QM_FAKE_PI_CRASH_FILE. QM_FAKE_PI_DIALOG=1 opens an extension dialog on
-// the first prompt; QM_FAKE_PI_REFUSE_INBOX=1 refuses every inbox notice,
+// the first prompt, and DIALOG in a prompt opens the guard's ask about
+// fakeGuardAskCommand each time; QM_FAKE_PI_REFUSE_INBOX=1 refuses every inbox notice,
 // and QM_FAKE_PI_REFUSE_RECOVERY=1 the first two recovery notices.
 func TestCoordinatorExecFakePi(t *testing.T) {
 	if os.Getenv("QM_COORD_EXEC_FAKE_PI") != "1" {
@@ -172,7 +173,7 @@ func runFakeCoordinatorPi() int {
 		emit(map[string]any{"type": "agent_settled", "aborted": false})
 	}
 	dialogSent := false
-	flakes, recoveryRefusals := 0, 0
+	flakes, recoveryRefusals, guardAsks := 0, 0, 0
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64<<10), 32<<20)
 	for sc.Scan() {
@@ -216,6 +217,11 @@ func runFakeCoordinatorPi() int {
 				dialogSent = true
 				emit(map[string]any{"type": "extension_ui_request", "id": "ui-1", "method": "confirm", "title": "Allow it?"})
 			}
+			if strings.Contains(msg, "DIALOG") {
+				guardAsks++
+				emit(map[string]any{"type": "extension_ui_request", "id": fmt.Sprintf("ui-guard-%d", guardAsks), "method": "select",
+					"title": fakeGuardAskTitle, "options": []string{"Yes, run it", "No, block it"}})
+			}
 			mu.Lock()
 			if streaming {
 				if behavior != "followUp" {
@@ -243,6 +249,10 @@ func runFakeCoordinatorPi() int {
 	runs.Wait()
 	return 0
 }
+
+// fakeGuardAskTitle is the guard's ask the fake pi raises for DIALOG, as
+// pi/quartermaster.ts words it.
+const fakeGuardAskTitle = layer2GuardAskTitle + "\nkubectl delete ns scratch\nthis needs a human"
 
 // fakeCoordinatorExecOptions starts this test binary as the fake pi.
 func fakeCoordinatorExecOptions(env []string) coordinatorExecOptions {

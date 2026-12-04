@@ -867,7 +867,8 @@ func serveCoordinatorExecCmd(cfg Config) error {
 
 // coordinatorExecServeOptions is how serve-exec starts pi: Layer 2's
 // options with QUARTERMASTER_LAYER=exec, whatever layer the starting
-// process served, and the desk inbox as its terminal hook.
+// process served, and the desk inbox as its terminal hook and where the
+// dialogs its pi raises go to the operator.
 func coordinatorExecServeOptions(cfg Config) (coordinatorExecOptions, error) {
 	if !cfg.Delegated() || cfg.execBackend() != rpcBackend {
 		return coordinatorExecOptions{}, fmt.Errorf("quartermaster-exec runs only with coordinator_mode = %q and [delegated] exec_backend %q (coordinator_mode is %q, exec_backend %q)", coordinatorModeDelegated, rpcBackend, cfg.coordinatorMode(), cfg.execBackend())
@@ -885,6 +886,17 @@ func coordinatorExecServeOptions(cfg Config) (coordinatorExecOptions, error) {
 	opts.Env = withEnvVar(opts.Env, layerEnv, layerExec)
 	opts.OnTerminal = func(d Delegation) error {
 		_, _, err := emitDeskDelegationEvent(d, time.Time{})
+		return err
+	}
+	// The guard reads [agents.pi] ask from here to know which commands to
+	// ask the operator about rather than block (pi/quartermaster.ts).
+	if err := cfg.writePiControlConfig(); err != nil {
+		return coordinatorExecOptions{}, err
+	}
+	opts.OnDecision = func(d layer2Decision) error {
+		now := time.Now().UTC()
+		logf := func(format string, args ...any) { fmt.Fprintf(os.Stderr, "quartermaster-exec: "+format+"\n", args...) }
+		_, err := raiseLayer2Decision(d, func(p ApprovalPrompt) []DeskTapLink { return layer2TapLinks(cfg, p, now, logf) }, now)
 		return err
 	}
 	return opts, nil
