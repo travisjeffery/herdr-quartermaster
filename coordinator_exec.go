@@ -75,6 +75,7 @@ const (
 	coordinatorExecDelegationTag = "[quartermaster.delegation]"
 	coordinatorExecRecoveryTag   = "[quartermaster.delegation-recovery]"
 	coordinatorExecInboxTag      = "[quartermaster.inbox]"
+	coordinatorExecAnswerTag     = "[quartermaster.dialog-answer]"
 )
 
 // Supervisor phases, as exec.json and status report them.

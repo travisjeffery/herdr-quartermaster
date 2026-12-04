@@ -318,6 +318,11 @@ func run(args []string) error {
 			return err
 		}
 	}
+	// Layer 2 hears the operator only through the desk session: nothing it
+	// runs may claim the operator's authority (layer2fence.go).
+	if err := layer2OperatorFence(cfg, os.Getenv, args); err != nil {
+		return err
+	}
 	h := newHerdr()
 	if args[0] == "watch" {
 		return watchCmd(cfg, liveWatchEnv(cfg, h.on(cfg.coordSocket())), args[1:], os.Stdout)
