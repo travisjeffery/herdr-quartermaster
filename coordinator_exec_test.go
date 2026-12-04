@@ -797,6 +797,113 @@ func TestCoordinatorExecRefusedRecoveryNoticeIsRetried(t *testing.T) {
 	}
 }
 
+// A delegation that finishes while the recovery notice waits out a refusal
+// is not announced as open when the notice finally goes.
+func TestCoordinatorExecRecoveryNoticeRebuiltAtSend(t *testing.T) {
+	fastExecBackoff(t, 300*time.Millisecond)
+	h := newExecHarness(t)
+	h.start()
+	finishes := mustCreateDelegation(t, DelegationRequest{Goal: "finishes while the notice waits"})
+	open := mustCreateDelegation(t, DelegationRequest{Goal: "still open", Bead: "b-4"})
+	mustEnqueue(t, finishes)
+	mustEnqueue(t, open)
+	execEventually(t, "both delegations run", func() bool {
+		return delegationState(t, finishes.ID) == DelegationRunning && delegationState(t, open.ID) == DelegationRunning && !execStatus(t).Busy
+	})
+	if err := stopCoordinatorExec(20 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	h.opts.Env = append(h.opts.Env, "QM_FAKE_PI_REFUSE_RECOVERY=1")
+	h.start()
+	notices := func() []string {
+		var out []string
+		for _, p := range h.prompts() {
+			if strings.HasPrefix(p, coordinatorExecRecoveryTag) {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	execEventually(t, "the first notice is offered", func() bool { return len(notices()) >= 1 })
+	if _, err := ReplyDelegation(finishes.ID, DelegationReply{State: DelegationDone, Summary: "done meanwhile", By: "pi"}, time.Time{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "pi takes the notice", func() bool {
+		st := execStatus(t)
+		return len(notices()) == 3 && st.Error == "" && !st.Busy
+	})
+	got := notices()
+	if !strings.Contains(got[0], finishes.ID) || !strings.Contains(got[0], open.ID) {
+		t.Fatalf("first notice = %q, want both delegations", got[0])
+	}
+	for _, n := range got[1:] {
+		if strings.Contains(n, finishes.ID) || !strings.Contains(n, open.ID+" (bead b-4)") {
+			t.Fatalf("notice after the delegation finished = %q, want only %s", n, open.ID)
+		}
+	}
+}
+
+func TestCoordinatorExecRecoveryNoticeNamesOnlyOpenDelegations(t *testing.T) {
+	delegationStateDir(t)
+	start := func(goal, bead string) Delegation {
+		t.Helper()
+		d := mustCreateDelegation(t, DelegationRequest{Goal: goal, Bead: bead})
+		d, err := TransitionDelegation(d.ID, DelegationRunning, "delivered", coordinatorExecActor, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	running := start("still going", "b-1")
+	done := start("finished meanwhile", "")
+	parked := start("waits on the operator", "")
+	gone := Delegation{ID: "dlg-000000000000", Goal: "no longer stored"}
+	recorded := []Delegation{running, done, parked, gone}
+	if _, err := ReplyDelegation(done.ID, DelegationReply{State: DelegationDone, Summary: "shipped", By: "pi"}, time.Time{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TransitionDelegation(parked.ID, DelegationParked, "asked on the bead", "pi", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	notice := coordinatorExecRecoveryNotice(recorded)
+	if !strings.HasPrefix(notice, coordinatorExecRecoveryTag+` {"delegation_ids":["`+running.ID+`"]}`) || !strings.Contains(notice, running.ID+" (bead b-1)") {
+		t.Fatalf("notice = %q, want only %s", notice, running.ID)
+	}
+	for _, id := range []string{done.ID, parked.ID, gone.ID} {
+		if strings.Contains(notice, id) {
+			t.Fatalf("notice names %s, which is no longer open: %q", id, notice)
+		}
+	}
+
+	// Due with something to say: it goes in flight.
+	s := &coordinatorExec{recovery: recorded}
+	s.mu.Lock()
+	reqID, text, held := s.takeRecoveryLocked(time.Now())
+	s.mu.Unlock()
+	if reqID == "" || held || text != notice || s.inflight != reqID {
+		t.Fatalf("take = %q %v, inflight %q", reqID, held, s.inflight)
+	}
+	// Due with nothing left open: dropped, not sent.
+	if _, err := ReplyDelegation(running.ID, DelegationReply{State: DelegationDone, Summary: "shipped too", By: "pi"}, time.Time{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	s = &coordinatorExec{recovery: recorded, recoveryRefusal: 2}
+	s.mu.Lock()
+	reqID, _, held = s.takeRecoveryLocked(time.Now())
+	s.mu.Unlock()
+	if reqID != "" || held || s.recovery != nil || s.recoveryRefusal != 0 || s.inflight != "" {
+		t.Fatalf("take with nothing open = %q %v, recovery %v", reqID, held, s.recovery)
+	}
+	// Paused: not yet.
+	s = &coordinatorExec{recovery: recorded, recoveryHold: time.Now().Add(time.Hour)}
+	s.mu.Lock()
+	reqID, _, held = s.takeRecoveryLocked(time.Now())
+	s.mu.Unlock()
+	if reqID != "" || held || len(s.recovery) != len(recorded) {
+		t.Fatalf("take while paused = %q %v, recovery %v", reqID, held, s.recovery)
+	}
+}
+
 func TestCoordinatorExecRecycledPIDDoesNotBlockStart(t *testing.T) {
 	h := newExecHarness(t)
 	start := processStartTime(os.Getpid())
