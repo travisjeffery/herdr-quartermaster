@@ -1095,7 +1095,7 @@ func openDeskSession(cfg Config, h Herdr, kind string) (string, error) {
 // deskGuide, QUARTERMASTER_LAYER=desk and, for pi, --quartermaster-desk.
 func openDesk(cfg Config, h Herdr, kind string, byName map[string]Agent) (string, error) {
 	if a, ok := byName[cfg.deskName()]; ok {
-		return "focused the desk session", h.Focus(a.Name)
+		return "focused the desk session" + agentKindNote(kind, a), h.Focus(a.Name)
 	}
 	if kind == "" {
 		kind = cfg.deskAgent()
@@ -1247,11 +1247,6 @@ func deskSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writer)
 	return errUnknownDeskCommand(args[0])
 }
 
-// deskCoordinatorFlags are coordinator's flags, which open or record the
-// coordinator, never the desk session: bare `quartermaster desk` refuses
-// them rather than ignore them.
-var deskCoordinatorFlags = []string{"direct", "exec", "handoff", "handoff-show", "notes-file"}
-
 // deskOpenCmd is bare `quartermaster desk [--agent K]`, its arguments as the
 // shared flag set parsed them: open or focus the desk session
 // (openDeskSession), notifying when that fails, since the herdr action
@@ -1270,8 +1265,8 @@ func deskOpenCmd(cfg Config, h Herdr, kind string, pos []string, flags *flag.Fla
 }
 
 // deskOpenArgsCheck refuses what bare `quartermaster desk` doesn't take: a
-// subcommand after flags, any other positional argument, or one of
-// deskCoordinatorFlags set on flags.
+// subcommand after flags, any other positional argument, or any flag set on
+// the shared flag set but --agent, rather than ignore it.
 func deskOpenArgsCheck(pos []string, flags *flag.FlagSet) error {
 	if len(pos) > 0 && deskSubcommands[pos[0]] {
 		return fmt.Errorf("put flags after the subcommand: quartermaster desk %s [flags]", pos[0])
@@ -1281,12 +1276,12 @@ func deskOpenArgsCheck(pos []string, flags *flag.FlagSet) error {
 	}
 	var set []string
 	flags.Visit(func(f *flag.Flag) {
-		if slices.Contains(deskCoordinatorFlags, f.Name) {
+		if f.Name != "agent" {
 			set = append(set, "--"+f.Name)
 		}
 	})
 	if len(set) > 0 {
-		return fmt.Errorf("desk takes only --agent, not %s, which `quartermaster coordinator` takes", strings.Join(set, ", "))
+		return fmt.Errorf("desk takes only --agent, not %s (`quartermaster coordinator` takes --direct, --exec and --handoff; `desk status` and `desk ask` take their flags after the subcommand)", strings.Join(set, ", "))
 	}
 	return nil
 }
@@ -1906,8 +1901,22 @@ func coordinatorLayer2Cmd(cfg Config, env coordinatorCLIEnv, kind string, out io
 	if err := env.focus(l2.Name); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "focused Layer 2 (%s)\n", l2.Name)
+	_, err = fmt.Fprintf(out, "focused Layer 2 (%s)%s\n", l2.Name, agentKindNote(kind, byName[l2.Name]))
 	return err
+}
+
+// agentKindNote says, for an --agent kind that a focus left unused, that the
+// running agent a keeps its own kind; "" when no kind was asked for or a
+// already is it.
+func agentKindNote(kind string, a Agent) string {
+	if kind == "" || a.Kind == kind {
+		return ""
+	}
+	running := ""
+	if a.Kind != "" {
+		running = " as " + a.Kind
+	}
+	return fmt.Sprintf("; it was already running%s, so --agent %s did not apply (exit it first to start it as %s)", running, kind, kind)
 }
 
 // coordinatorDirectCmd is `quartermaster coordinator --direct`: the

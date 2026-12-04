@@ -509,13 +509,24 @@ func TestCoordinatorLayer2Cmd(t *testing.T) {
 	if !slices.Equal(f.startedAs, []string{"codex,focus=true"}) || f.tickers != 1 || len(f.focused) != 0 || out.String() != "started Layer 2 (quartermaster) in w9:p1\n" {
 		t.Fatalf("started as %q, tickers %d, focused %v, out %q", f.startedAs, f.tickers, f.focused, out.String())
 	}
-	f.agents = append(f.agents, Agent{Name: "quartermaster", PaneID: "w1:p1", Cwd: coordinatorHome()})
+	f.agents = append(f.agents, Agent{Name: "quartermaster", Kind: "claude", PaneID: "w1:p1", Cwd: coordinatorHome()})
 	out.Reset()
 	if err := coordinatorLayer2Cmd(herdrCfg, f.cli(), "", &out); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(f.focused, []string{"quartermaster"}) || f.started != 1 || out.String() != "focused Layer 2 (quartermaster)\n" {
 		t.Fatalf("focused %v, started %d, out %q", f.focused, f.started, out.String())
+	}
+	// An --agent a running Layer 2 isn't is said not to apply; its own kind
+	// is no note.
+	for kind, want := range map[string]string{
+		"codex":  "focused Layer 2 (quartermaster); it was already running as claude, so --agent codex did not apply (exit it first to start it as codex)\n",
+		"claude": "focused Layer 2 (quartermaster)\n",
+	} {
+		out.Reset()
+		if err := coordinatorLayer2Cmd(herdrCfg, f.cli(), kind, &out); err != nil || out.String() != want || f.started != 1 {
+			t.Fatalf("--agent %s: %v, out %q, started %d", kind, err, out.String(), f.started)
+		}
 	}
 	// An agent named for Layer 2 outside the coordinator home is refused
 	// before the ticker starts.
@@ -600,6 +611,8 @@ func TestDeskOpenArgsCheck(t *testing.T) {
 			fs.Bool(name, false, "")
 		}
 		fs.String("notes-file", "", "")
+		fs.Bool("json", false, "")
+		fs.String("by", "coordinator", "")
 		pos, err := interspersed(fs, args)
 		if err != nil {
 			t.Fatal(err)
@@ -614,8 +627,9 @@ func TestDeskOpenArgsCheck(t *testing.T) {
 		{[]string{"--agent", "claude"}, ""},
 		{[]string{"--agent", "claude", "status"}, "put flags after the subcommand: quartermaster desk status"},
 		{[]string{"open"}, `unknown desk command "open" (status or ask)`},
-		{[]string{"--exec"}, "desk takes only --agent, not --exec, which `quartermaster coordinator` takes"},
-		{[]string{"--direct", "--handoff"}, "not --direct, --handoff, which"},
+		{[]string{"--exec"}, "desk takes only --agent, not --exec (`quartermaster coordinator` takes --direct, --exec and --handoff;"},
+		{[]string{"--direct", "--handoff"}, "not --direct, --handoff ("},
+		{[]string{"--json", "--agent", "pi", "--by", "tj"}, "not --by, --json ("},
 	} {
 		pos, fs := parse(tc.args...)
 		err := deskOpenArgsCheck(pos, fs)

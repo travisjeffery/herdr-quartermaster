@@ -650,6 +650,12 @@ func TestOpenDeskSessionFocusesDeskOnly(t *testing.T) {
 	if msg != "focused the desk session; Layer 2: quartermaster running in w1:p1" {
 		t.Errorf("message %q", msg)
 	}
+	// An --agent the running desk session isn't is said not to apply.
+	bin, _, _ = delegatedHarness(t, cfg, `[{"name":"quartermaster","pane_id":"w1:p1","workspace_id":"w1","cwd":"$HOME_DIR"},{"name":"quartermaster-desk","agent":"claude","pane_id":"w2:p1","workspace_id":"w2","cwd":"$DESK_DIR"}]`, nil)
+	msg, err = openDeskSession(cfg, Herdr{bin: bin}, "pi")
+	if err != nil || msg != "focused the desk session; it was already running as claude, so --agent pi did not apply (exit it first to start it as pi); Layer 2: quartermaster running in w1:p1" {
+		t.Errorf("--agent pi: message %q, %v", msg, err)
+	}
 }
 
 // Agents that hold a layer's name but run somewhere else are refused before
