@@ -42,7 +42,7 @@ type DeskWakeState struct {
 // typed the notice once it has been idle idle_seconds. Direct mode does
 // nothing.
 func (t Ticker) nudgeDesk(st *TickerState, agents map[string]Agent, now time.Time) *piCoordinatorStatus {
-	if !t.cfg.delegated() {
+	if !t.cfg.Delegated() {
 		return nil
 	}
 	if st.Desk == nil {
@@ -196,11 +196,19 @@ func piReceiptExists(session, customType, cursor string) bool {
 	return false
 }
 
-// syncDeskEvents is the ticker's delegated-mode desk inbox pass: escalate
+// syncDeskEvents is the ticker's desk inbox pass. Delegated mode escalates
 // what this tick's threads (and safety alerts) leave waiting on the
-// operator, then archive decisions whose cause is gone.
+// operator, then archives decisions whose cause is gone. Direct mode only
+// retires decisions a delegated run left behind (reconcileDeskEventsFor):
+// it routes nothing and wakes nobody, and with no desk state it touches
+// nothing.
 func (t Ticker) syncDeskEvents(threads []Thread, now time.Time) {
-	if !t.cfg.delegated() {
+	if !t.cfg.Delegated() {
+		if n, err := reconcileDeskEventsFor(t.cfg, threads, t.beads.Show); err != nil {
+			t.log.Printf("desk inbox (direct mode): %v", err)
+		} else if n > 0 {
+			t.log.Printf("desk inbox (direct mode): retired %d stale decisions", n)
+		}
 		return
 	}
 	items, err := readInbox()
@@ -224,7 +232,37 @@ func (t Ticker) syncDeskEvents(threads []Thread, now time.Time) {
 	for _, f := range wrote {
 		t.log.Printf("desk inbox: escalated %s", f)
 	}
-	if _, err := reconcileDeskEvents(threads, t.beads.Show); err != nil {
+	if _, err := reconcileDeskEventsFor(t.cfg, threads, t.beads.Show); err != nil {
 		t.log.Printf("desk inbox reconciliation: %v", err)
 	}
+}
+
+// wakeDeskSession tells a live local pi desk session, over desk-inbox.sock,
+// that the desk inbox holds an event through at. It only raises the
+// extension's pending watermark: delivery keeps every draft-safety guard,
+// and the ticker's nudgeDesk still advances its own watermark only from a
+// transcript-backed receipt. Best effort: the event is durable, and the
+// ticker wakes the desk session for it on its next pass whatever happens
+// here. Any other agent kind waits for the ticker, which types only into an
+// idle pane. It reports whether the desk session took the wakeup.
+func wakeDeskSession(cfg Config, agents []Agent, at time.Time) bool {
+	if !cfg.Delegated() || at.IsZero() {
+		return false
+	}
+	var desk *Agent
+	for i := range agents {
+		if agents[i].Name == cfg.deskName() {
+			desk = &agents[i]
+			break
+		}
+	}
+	if desk == nil || !isLocalPi(desk) || desk.Session.Kind != "path" || !filepath.IsAbs(desk.Session.Value) {
+		return false
+	}
+	c, ok := piControlFor(deskSocketName)
+	if !ok {
+		return false
+	}
+	res, err := c.call(piRequest{Op: "inbox", Session: desk.Session.Value, Through: fmt.Sprintf("%019d", at.UnixNano())})
+	return err == nil && res.Session == desk.Session.Value
 }

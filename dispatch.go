@@ -1,13 +1,21 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -646,10 +654,34 @@ func clipboardBead() (string, error) {
 // it never edits the repository, primed by AGENTS.md and CLAUDE.md.
 func coordinatorHome() string { return filepath.Join(stateDir(), "coordinator") }
 
+// openCoordinator opens (or focuses) what `quartermaster coordinator` opens
+// for cfg's mode: in direct mode the one coordinator, exactly as before
+// delegated mode existed (less any desk decisions a delegated run left,
+// which it retires without waking anyone); in delegated mode the desk
+// session, once Layer 2 is alive (openDelegatedCoordinator).
 func openCoordinator(cfg Config, h Herdr, kind string) (string, error) {
+	if cfg.Delegated() {
+		return openDelegatedCoordinator(cfg, h, kind)
+	}
+	if _, err := reconcileDeskEventsFor(cfg, nil, nil); err != nil {
+		fmt.Fprintln(os.Stderr, "quartermaster: desk inbox (direct mode):", err)
+	}
+	return openDirectCoordinator(cfg, h, kind)
+}
+
+// openDirectCoordinator opens or focuses the coordinator in its home, the
+// direct-mode coordinator and `quartermaster coordinator --direct`. In
+// delegated mode that is Layer 2 when it runs in herdr, so it starts with
+// QUARTERMASTER_LAYER=exec; direct mode's start is unchanged. An agent of
+// that name running in the desk session's directory is a desk session, not
+// the coordinator, and is refused rather than focused.
+func openDirectCoordinator(cfg Config, h Herdr, kind string) (string, error) {
 	if agents, err := h.Agents(); err == nil {
 		for _, a := range agents {
 			if a.Name == cfg.CoordinatorName {
+				if a.Cwd != "" && !sameDir(a.Cwd, coordinatorHome()) && sameDir(a.Cwd, cfg.deskDir()) {
+					return "", fmt.Errorf("agent %s runs in %s, the desk session's directory, not the coordinator home %s: it is a desk session, so it was not focused as the coordinator; close it or rename it (herdr agent rename)", a.Name, a.Cwd, coordinatorHome())
+				}
 				relabelCoordinatorWorkspace(h, a.WorkspaceID)
 				return "focused the coordinator", h.Focus(a.Name)
 			}
@@ -693,7 +725,11 @@ func openCoordinator(cfg Config, h Herdr, kind string) (string, error) {
 			return "", err
 		}
 	}
-	_ = h.Run(opened.PaneID, cfg.agentEnv(kind))
+	env := cfg.agentEnv(kind)
+	if cfg.Delegated() {
+		env = layerEnvCommand(cfg, kind, layerExec)
+	}
+	_ = h.Run(opened.PaneID, env)
 	if err := h.AgentStart(cfg.CoordinatorName, kind, opened.PaneID, args...); err != nil {
 		if !strings.Contains(err.Error(), "agent_not_ready") {
 			return "", err
@@ -722,6 +758,954 @@ func relabelCoordinatorWorkspace(h Herdr, workspace string) bool {
 		return false
 	}
 	return h.WorkspaceRename(workspace, toolName) == nil
+}
+
+// Coordinator layers in delegated mode, as QUARTERMASTER_LAYER names them in
+// each layer's environment. quartermaster-exec's environment also carries
+// them as QUARTERMASTER_COORDINATOR_LAYER (coordinatorExecEnv).
+const (
+	layerEnv       = "QUARTERMASTER_LAYER"
+	layerEnvLegacy = "QUARTERMASTER_COORDINATOR_LAYER"
+	layerDesk      = "desk"
+	layerExec      = "exec"
+)
+
+// coordinatorExecStartWait bounds how long starting quartermaster-exec waits
+// for its socket to answer: pi's first get_state alone may take 30s.
+const coordinatorExecStartWait = 45 * time.Second
+
+// deskFirstPrompt is the desk session's first prompt.
+const deskFirstPrompt = "Run `quartermaster context --view desk` and give me a short status: what needs me, what I've delegated, how the fleet is doing."
+
+// layer2FirstPrompt is a herdr-backed Layer 2's first prompt.
+const layer2FirstPrompt = "You are the background coordinator in delegated mode. Run `quartermaster context` and `quartermaster coordinator status`, then work the inbox and any queued delegations."
+
+// layer2Notice tells a herdr-backed Layer 2 that delegations are waiting.
+// It names no delegation, so queueing it again for the next one is harmless.
+const layer2Notice = "[quartermaster: automated, not the user, approves nothing] The desk session delegated work to you. Run `quartermaster coordinator status` and take each queued delegation."
+
+// layerEnvCommand is agentEnv plus the layer the agent serves.
+func layerEnvCommand(cfg Config, kind, layer string) string {
+	return cfg.agentEnv(kind) + " " + layerEnv + "=" + shellQuote(layer)
+}
+
+// withEnvVar is env with key set to val, replacing any value it had.
+func withEnvVar(env []string, key, val string) []string {
+	out := slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return k == key
+	})
+	return append(out, key+"="+val)
+}
+
+// sameDir reports whether a and b name the same directory, through symlinks.
+func sameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if a == b {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
+}
+
+// withinDir reports whether path is dir or below it, through symlinks.
+func withinDir(path, dir string) bool {
+	if path == "" || dir == "" {
+		return false
+	}
+	in := func(p, d string) bool {
+		rel, err := filepath.Rel(d, p)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	if in(filepath.Clean(path), filepath.Clean(dir)) {
+		return true
+	}
+	rp, errP := filepath.EvalSymlinks(path)
+	rd, errD := filepath.EvalSymlinks(dir)
+	return errP == nil && errD == nil && in(rp, rd)
+}
+
+// layer2Name is Layer 2's name: quartermaster-exec over pi-rpc, else the
+// herdr agent that keeps coordinator_name.
+func layer2Name(cfg Config) string {
+	if cfg.execBackend() == rpcBackend {
+		return coordinatorExecActor
+	}
+	return cfg.CoordinatorName
+}
+
+// coordinatorExecServeArgv is the hidden subcommand that runs the
+// quartermaster-exec supervisor, as startCoordinatorExec runs it.
+func coordinatorExecServeArgv() []string { return []string{"coordinator", "serve-exec"} }
+
+// ensureCoordinatorExec starts quartermaster-exec, or returns the one that
+// runs; startCoordinatorExec never starts a second. Tests replace it.
+var ensureCoordinatorExec = func(Config) (coordinatorExecStatus, error) {
+	return startCoordinatorExec(coordinatorExecServeArgv(), coordinatorExecStartWait)
+}
+
+// serveCoordinatorExecCmd is `quartermaster coordinator serve-exec`: the
+// quartermaster-exec supervisor in the foreground, until SIGTERM, SIGINT, a
+// stop request or pi's exit. Its terminal hook records the delegations it
+// finishes itself in the desk inbox, as `coordinator reply` does.
+func serveCoordinatorExecCmd(cfg Config) error {
+	opts, err := coordinatorExecServeOptions(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	return serveCoordinatorExec(ctx, opts)
+}
+
+// coordinatorExecServeOptions is how serve-exec starts pi: Layer 2's
+// options with QUARTERMASTER_LAYER=exec, whatever layer the starting
+// process served, and the desk inbox as its terminal hook.
+func coordinatorExecServeOptions(cfg Config) (coordinatorExecOptions, error) {
+	if !cfg.Delegated() || cfg.execBackend() != rpcBackend {
+		return coordinatorExecOptions{}, fmt.Errorf("quartermaster-exec runs only with coordinator_mode = %q and [delegated] exec_backend %q (coordinator_mode is %q, exec_backend %q)", coordinatorModeDelegated, rpcBackend, cfg.coordinatorMode(), cfg.execBackend())
+	}
+	opts, err := coordinatorExecOptionsFor(cfg)
+	if err != nil {
+		return coordinatorExecOptions{}, err
+	}
+	opts.Env = withEnvVar(opts.Env, layerEnv, layerExec)
+	opts.OnTerminal = func(d Delegation) error {
+		_, _, err := emitDeskDelegationEvent(d, time.Time{})
+		return err
+	}
+	return opts, nil
+}
+
+// firstByName indexes agents by name, keeping the first of a name.
+func firstByName(agents []Agent) map[string]Agent {
+	m := make(map[string]Agent, len(agents))
+	for _, a := range agents {
+		if _, seen := m[a.Name]; !seen {
+			m[a.Name] = a
+		}
+	}
+	return m
+}
+
+// checkLayerIdentities refuses, before anything starts or is focused, an
+// agent that holds a layer's name but is not that layer: one named for the
+// desk session running anywhere but the desk directory, a coordinator
+// still running in herdr when Layer 2 is quartermaster-exec (a direct-mode
+// coordinator left from before the switch: two coordinators would work one
+// inbox), or a herdr Layer 2 outside the coordinator home. An agent whose
+// directory herdr doesn't report is taken at its name.
+func checkLayerIdentities(cfg Config, byName map[string]Agent) error {
+	if a, ok := byName[cfg.deskName()]; ok && a.Cwd != "" && !sameDir(a.Cwd, cfg.deskDir()) {
+		return fmt.Errorf("agent %s runs in %s, not the desk session's directory %s: it is not the desk session, so nothing was focused; close it, or set [delegated] desk_name", a.Name, a.Cwd, cfg.deskDir())
+	}
+	return checkLayer2Identity(cfg, byName)
+}
+
+// checkLayer2Identity is checkLayerIdentities for Layer 2 alone.
+func checkLayer2Identity(cfg Config, byName map[string]Agent) error {
+	coord, ok := byName[cfg.CoordinatorName]
+	if !ok {
+		if legacy, found := legacyCoordinator(cfg, slices.Collect(maps.Values(byName))); found {
+			return fmt.Errorf("a coordinator still named %s is running; adopt it under %s with `quartermaster coordinator --direct` before delegated mode starts", legacy.Name, cfg.CoordinatorName)
+		}
+		return nil
+	}
+	if cfg.execBackend() == rpcBackend {
+		return fmt.Errorf("coordinator %s (pane %s, in %s) is still running in herdr, but in delegated mode Layer 2 runs headless as %s in %s, and two coordinators would work one inbox: record a handoff (`quartermaster coordinator --handoff`) and exit it, or keep using it with `quartermaster coordinator --direct`", coord.Name, coord.PaneID, coord.Cwd, coordinatorExecActor, coordinatorHome())
+	}
+	if coord.Cwd != "" && !sameDir(coord.Cwd, coordinatorHome()) {
+		return fmt.Errorf("agent %s runs in %s, not the coordinator home %s: it can't be Layer 2, so nothing was started or focused; close it or rename it", coord.Name, coord.Cwd, coordinatorHome())
+	}
+	return nil
+}
+
+// layer2State is how Layer 2 stood after ensureLayer2.
+type layer2State struct {
+	Name    string `json:"name"`
+	Backend string `json:"backend"`
+	Alive   bool   `json:"alive"`
+	Started bool   `json:"started,omitempty"`
+	Phase   string `json:"phase,omitempty"`
+	PID     int    `json:"pid,omitempty"`
+	Pane    string `json:"pane,omitempty"`
+}
+
+func (s layer2State) String() string {
+	switch {
+	case s.Backend == rpcBackend && s.Alive:
+		return fmt.Sprintf("%s %s (pi-rpc, pid %d)", s.Name, s.Phase, s.PID)
+	case s.Alive && s.Started:
+		return fmt.Sprintf("%s started in %s", s.Name, s.Pane)
+	case s.Alive:
+		return fmt.Sprintf("%s running in %s", s.Name, s.Pane)
+	}
+	return s.Name + " down"
+}
+
+// ensureLayer2 makes Layer 2 alive in the coordinator home, after
+// checkLayerIdentities passed: quartermaster-exec over pi-rpc, else the
+// herdr agent named coordinator_name, started unfocused when missing.
+func ensureLayer2(cfg Config, h Herdr, byName map[string]Agent) (layer2State, error) {
+	s := layer2State{Name: layer2Name(cfg), Backend: cfg.execBackend()}
+	if s.Backend == rpcBackend {
+		st, err := ensureCoordinatorExec(cfg)
+		s.Alive, s.Phase, s.PID = err == nil && st.Alive, st.Phase, st.PID
+		if err == nil && !st.Alive {
+			err = errCoordinatorExecDown
+		}
+		return s, err
+	}
+	if a, ok := byName[cfg.CoordinatorName]; ok {
+		s.Alive, s.Pane = true, a.PaneID
+		return s, nil
+	}
+	pane, err := startHerdrLayer2(cfg, h)
+	if err != nil {
+		return s, err
+	}
+	s.Alive, s.Started, s.Pane = true, true, pane
+	return s, nil
+}
+
+// startHerdrLayer2 starts Layer 2 as a herdr agent named coordinator_name in
+// the coordinator home, unfocused: the operator works in the desk session.
+// It reads a coordinator handoff first, since it is the layer that takes
+// over the coordinator's work.
+func startHerdrLayer2(cfg Config, h Herdr) (string, error) {
+	kind := cfg.CoordinatorAgent
+	if !validKinds[kind] {
+		return "", fmt.Errorf("unknown coordinator_agent %q (%s)", kind, kindList())
+	}
+	home := coordinatorHome()
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		return "", err
+	}
+	for _, f := range []string{"AGENTS.md", "CLAUDE.md"} {
+		if err := os.WriteFile(filepath.Join(home, f), []byte(coordinatorGuide(cfg)), 0o644); err != nil {
+			return "", err
+		}
+	}
+	args := cfg.coordinatorArgs(kind)
+	if kind == "pi" {
+		var err error
+		if args, err = cfg.piLaunch(localHost, args, "coordinator", ""); err != nil {
+			return "", err
+		}
+	}
+	opened, err := h.WorkspaceCreate(home, toolName, false)
+	if err != nil {
+		return "", err
+	}
+	_ = h.Run(opened.PaneID, layerEnvCommand(cfg, kind, layerExec))
+	first := withCoordinatorHandoff(cfg, layer2FirstPrompt)
+	if err := h.AgentStart(cfg.CoordinatorName, kind, opened.PaneID, args...); err != nil {
+		if !strings.Contains(err.Error(), "agent_not_ready") {
+			return "", err
+		}
+		if err := queueBrief(cfg.CoordinatorName, first); err != nil {
+			return "", err
+		}
+		h.Notify("quartermaster: Layer 2 is waiting for you", "Answer the background coordinator's startup prompt (folder trust?); its first prompt follows.")
+		return opened.PaneID, nil
+	}
+	return opened.PaneID, h.Prompt(cfg.CoordinatorName, first)
+}
+
+// openDelegatedCoordinator is `quartermaster coordinator` in delegated mode:
+// refuse agents that hold a layer's name but are not that layer, make Layer
+// 2 alive, then open or focus the desk session. A Layer 2 that would not
+// start still leaves the desk session open, and is reported as an error.
+func openDelegatedCoordinator(cfg Config, h Herdr, kind string) (string, error) {
+	agents, err := h.Agents()
+	if err != nil {
+		return "", fmt.Errorf("delegated mode checks which layer each agent is before it starts or focuses one: list herdr agents: %w", err)
+	}
+	byName := firstByName(agents)
+	if err := checkLayerIdentities(cfg, byName); err != nil {
+		return "", err
+	}
+	if kind != "" && !validKinds[kind] {
+		return "", fmt.Errorf("unknown agent kind %q (%s)", kind, kindList())
+	}
+	_ = tickerStart(cfg)
+	l2, l2err := ensureLayer2(cfg, h, byName)
+	msg, err := openDesk(cfg, h, kind, byName)
+	if err != nil {
+		return "", errors.Join(err, l2err)
+	}
+	if l2err != nil {
+		return "", fmt.Errorf("%s, but Layer 2 (%s) is not running: %w; `quartermaster coordinator status` shows both layers", msg, l2.Name, l2err)
+	}
+	return msg + "; Layer 2: " + l2.String(), nil
+}
+
+// openDesk focuses the desk session, or starts it in the desk directory with
+// deskGuide, QUARTERMASTER_LAYER=desk and, for pi, --quartermaster-desk.
+func openDesk(cfg Config, h Herdr, kind string, byName map[string]Agent) (string, error) {
+	if a, ok := byName[cfg.deskName()]; ok {
+		return "focused the desk session", h.Focus(a.Name)
+	}
+	if kind == "" {
+		kind = cfg.deskAgent()
+	}
+	if !validKinds[kind] {
+		return "", fmt.Errorf("unknown agent kind %q (%s)", kind, kindList())
+	}
+	dir := cfg.deskDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	for _, f := range []string{"AGENTS.md", "CLAUDE.md"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte(deskGuide(cfg)), 0o644); err != nil {
+			return "", err
+		}
+	}
+	args := cfg.coordinatorArgs(kind)
+	if kind == "pi" {
+		var err error
+		if args, err = cfg.piLaunch(localHost, args, piDeskRole, ""); err != nil {
+			return "", err
+		}
+	}
+	opened, err := h.WorkspaceCreate(dir, cfg.deskName(), true)
+	if err != nil {
+		return "", err
+	}
+	_ = h.Run(opened.PaneID, layerEnvCommand(cfg, kind, layerDesk))
+	if err := h.AgentStart(cfg.deskName(), kind, opened.PaneID, args...); err != nil {
+		if !strings.Contains(err.Error(), "agent_not_ready") {
+			return "", err
+		}
+		if err := queueBrief(cfg.deskName(), deskFirstPrompt); err != nil {
+			return "", err
+		}
+		h.Notify("quartermaster: the desk session is waiting for you", "Answer its startup prompt (folder trust?); its first prompt follows.")
+		return "started the desk session in " + opened.PaneID + "; it is at a startup prompt", nil
+	}
+	if err := h.Prompt(cfg.deskName(), deskFirstPrompt); err != nil {
+		return "", err
+	}
+	return "started the desk session in " + opened.PaneID, nil
+}
+
+// Exit codes of `quartermaster coordinator ask --wait`, by how the
+// delegation ended. done exits 0, and an error that kept it from being
+// delegated or watched exits 1.
+const (
+	delegationExitBlocked  = 3
+	delegationExitNeedsTJ  = 4
+	delegationExitCanceled = 5
+	delegationExitTimeout  = 6
+)
+
+// delegationExitCode is the exit code for a finished delegation.
+func delegationExitCode(d Delegation) int {
+	switch {
+	case d.Canceled:
+		return delegationExitCanceled
+	case d.State == DelegationDone:
+		return 0
+	case d.State == DelegationNeedsTJ:
+		return delegationExitNeedsTJ
+	}
+	return delegationExitBlocked
+}
+
+// coordinatorSubcommands are what `quartermaster coordinator <sub>` takes.
+// serve-exec is hidden: it is how startCoordinatorExec runs the supervisor.
+var coordinatorSubcommands = map[string]bool{"status": true, "ask": true, "reply": true, "serve-exec": true}
+
+// coordinatorCLIEnv is what the coordinator subcommands reach beyond the
+// state directory; tests replace it.
+type coordinatorCLIEnv struct {
+	agents      func() ([]Agent, error)
+	ensureExec  func(Config) (coordinatorExecStatus, error)
+	execStatus  func() (coordinatorExecStatus, error)
+	enqueue     func(Delegation) (coordinatorExecReply, error)
+	startLayer2 func() (string, error)
+	focus       func(string) error
+	tail        func(int) ([]string, error)
+	wakeDesk    func([]Agent, time.Time) bool
+	getenv      func(string) string
+	getwd       func() (string, error)
+	poll        time.Duration
+	now         func() time.Time
+}
+
+func liveCoordinatorCLIEnv(cfg Config, h Herdr) coordinatorCLIEnv {
+	return coordinatorCLIEnv{
+		agents:      h.Agents,
+		ensureExec:  func(c Config) (coordinatorExecStatus, error) { return ensureCoordinatorExec(c) },
+		execStatus:  coordinatorExecStatusNow,
+		enqueue:     enqueueCoordinatorExecDelegation,
+		startLayer2: func() (string, error) { return startHerdrLayer2(cfg, h) },
+		focus:       h.Focus,
+		tail:        tailCoordinatorExec,
+		wakeDesk:    func(agents []Agent, at time.Time) bool { return wakeDeskSession(cfg, agents, at) },
+		getenv:      os.Getenv,
+		getwd:       os.Getwd,
+		poll:        delegationDefaultPoll,
+		now:         time.Now,
+	}
+}
+
+// coordinatorSubCmd runs `quartermaster coordinator status|ask|reply|serve-exec`.
+func coordinatorSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writer) error {
+	switch args[0] {
+	case "status":
+		return coordinatorStatusCmd(cfg, env, args[1:], out)
+	case "ask":
+		return coordinatorAskCmd(cfg, env, args[1:], out)
+	case "reply":
+		return coordinatorReplyCmd(cfg, env, args[1:], out)
+	case "serve-exec":
+		if len(args) > 1 {
+			return errors.New("usage: quartermaster coordinator serve-exec")
+		}
+		return serveCoordinatorExecCmd(cfg)
+	}
+	return fmt.Errorf("unknown coordinator command %q", args[0])
+}
+
+// coordinatorLayerStatus is one layer in `coordinator status`.
+type coordinatorLayerStatus struct {
+	Layer   string `json:"layer"`
+	Name    string `json:"name"`
+	Kind    string `json:"kind,omitempty"`
+	Backend string `json:"backend"`
+	Alive   bool   `json:"alive"`
+	Status  string `json:"status,omitempty"`
+	Pane    string `json:"pane,omitempty"`
+	PID     int    `json:"pid,omitempty"`
+	Pending int    `json:"pending,omitempty"`
+	Stale   bool   `json:"stale,omitempty"`
+	Dir     string `json:"dir"`
+	Cwd     string `json:"cwd,omitempty"`
+	// CwdOK is whether the layer runs in its own directory; null when herdr
+	// doesn't report a directory or the layer isn't running.
+	CwdOK *bool  `json:"cwd_ok"`
+	Error string `json:"error,omitempty"`
+}
+
+// coordinatorSelfStatus is the calling session's QUARTERMASTER_LAYER against
+// the layer its directory belongs to.
+type coordinatorSelfStatus struct {
+	Layer    string `json:"layer,omitempty"`
+	Cwd      string `json:"cwd,omitempty"`
+	CwdLayer string `json:"cwd_layer,omitempty"`
+	Aligned  bool   `json:"aligned"`
+}
+
+// coordinatorStatusDoc is `quartermaster coordinator status --json`.
+type coordinatorStatusDoc struct {
+	Mode              string                  `json:"mode"`
+	Coordinator       *coordinatorLayerStatus `json:"coordinator,omitempty"`
+	Desk              *coordinatorLayerStatus `json:"desk,omitempty"`
+	Exec              *coordinatorLayerStatus `json:"exec,omitempty"`
+	Delegations       []Delegation            `json:"delegations"`
+	DecisionsNeeded   int                     `json:"decisions_needed"`
+	DelegationResults int                     `json:"delegation_results"`
+	Self              coordinatorSelfStatus   `json:"self"`
+	Errors            []string                `json:"errors,omitempty"`
+}
+
+// herdrLayerStatus describes the herdr agent named name for layer, or that
+// it isn't running.
+func herdrLayerStatus(layer, name, kind, dir string, byName map[string]Agent) *coordinatorLayerStatus {
+	s := &coordinatorLayerStatus{Layer: layer, Name: name, Kind: kind, Backend: execBackendHerdr, Dir: dir}
+	if a, ok := byName[name]; ok {
+		s.Alive, s.Status, s.Pane, s.Cwd = true, a.Status, a.PaneID, a.Cwd
+		if a.Kind != "" {
+			s.Kind = a.Kind
+		}
+		if a.Cwd != "" {
+			ok := sameDir(a.Cwd, dir)
+			s.CwdOK = &ok
+		}
+	}
+	return s
+}
+
+// coordinatorSelf reads the calling session's layer and directory.
+func coordinatorSelf(cfg Config, env coordinatorCLIEnv) coordinatorSelfStatus {
+	s := coordinatorSelfStatus{Layer: env.getenv(layerEnv)}
+	if s.Layer == "" {
+		s.Layer = env.getenv(layerEnvLegacy)
+	}
+	if wd, err := env.getwd(); err == nil {
+		s.Cwd = wd
+		switch {
+		case withinDir(wd, cfg.deskDir()):
+			s.CwdLayer = layerDesk
+		case withinDir(wd, coordinatorHome()):
+			s.CwdLayer = layerExec
+		}
+	}
+	if cfg.Delegated() {
+		s.Aligned = s.Layer == s.CwdLayer
+	} else {
+		s.Aligned = s.Layer == "" // direct mode has no layers
+	}
+	return s
+}
+
+// buildCoordinatorStatus gathers both layers, the delegations and the desk
+// inbox's counts. What it can't read is listed in Errors, not fatal.
+func buildCoordinatorStatus(cfg Config, env coordinatorCLIEnv) coordinatorStatusDoc {
+	doc := coordinatorStatusDoc{Mode: cfg.coordinatorMode(), Delegations: []Delegation{}}
+	agents, err := env.agents()
+	if err != nil {
+		doc.Errors = append(doc.Errors, "herdr agents: "+err.Error())
+	}
+	byName := firstByName(agents)
+	if !cfg.Delegated() {
+		doc.Coordinator = herdrLayerStatus(coordinatorModeDirect, cfg.CoordinatorName, cfg.CoordinatorAgent, coordinatorHome(), byName)
+	} else {
+		doc.Desk = herdrLayerStatus(layerDesk, cfg.deskName(), cfg.deskAgent(), cfg.deskDir(), byName)
+		doc.Exec = layer2LayerStatus(cfg, byName, env.execStatus)
+	}
+	if active, err := ActiveDelegations(); err != nil {
+		doc.Errors = append(doc.Errors, "delegations: "+err.Error())
+	} else {
+		for _, d := range active {
+			d.Events = nil
+			doc.Delegations = append(doc.Delegations, d)
+		}
+	}
+	if items, err := readDeskEvents(); err != nil {
+		doc.Errors = append(doc.Errors, "desk inbox: "+err.Error())
+	} else {
+		for _, it := range items {
+			if it.Kind == DeskDecisionNeeded {
+				doc.DecisionsNeeded++
+			} else {
+				doc.DelegationResults++
+			}
+		}
+	}
+	doc.Self = coordinatorSelf(cfg, env)
+	return doc
+}
+
+func coordinatorStatusCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("coordinator status", flag.ContinueOnError)
+	jsonOut := fs.Bool("json", false, "emit JSON")
+	pos, err := interspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return errors.New("usage: quartermaster coordinator status [--json]")
+	}
+	doc := buildCoordinatorStatus(cfg, env)
+	if *jsonOut {
+		b, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "%s\n", b)
+		return err
+	}
+	_, err = io.WriteString(out, renderCoordinatorStatus(doc, env.now()))
+	return err
+}
+
+// renderCoordinatorStatus is `coordinator status`'s text.
+func renderCoordinatorStatus(doc coordinatorStatusDoc, now time.Time) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "mode: %s\n", doc.Mode)
+	for _, l := range []struct {
+		label string
+		s     *coordinatorLayerStatus
+	}{{"coordinator", doc.Coordinator}, {"desk", doc.Desk}, {"Layer 2", doc.Exec}} {
+		if l.s != nil {
+			fmt.Fprintf(&b, "%s: %s\n", l.label, l.s.line())
+		}
+	}
+	if doc.Mode == coordinatorModeDelegated || len(doc.Delegations) > 0 || doc.DelegationResults > 0 {
+		fmt.Fprintf(&b, "delegations: %d active, %d results waiting for the desk session\n", len(doc.Delegations), doc.DelegationResults)
+		for _, d := range doc.Delegations {
+			bead := ""
+			if d.Bead != "" {
+				bead = " bead " + d.Bead
+			}
+			fmt.Fprintf(&b, "  %s %s %s%s — %s\n", d.ID, d.State, ago(d.CreatedAt, now), bead, shortTitle(d.Goal, 100))
+		}
+	}
+	if doc.Mode == coordinatorModeDelegated || doc.DecisionsNeeded > 0 {
+		fmt.Fprintf(&b, "decisions waiting on the operator: %d\n", doc.DecisionsNeeded)
+	}
+	self := doc.Self
+	layer := self.Layer
+	if layer == "" {
+		layer = "unset"
+	}
+	where := self.CwdLayer
+	if where == "" {
+		where = "no layer's directory"
+	}
+	verdict := "aligned"
+	if !self.Aligned {
+		verdict = "NOT aligned"
+	}
+	fmt.Fprintf(&b, "you: %s=%s in %s (%s): %s\n", layerEnv, layer, self.Cwd, where, verdict)
+	for _, e := range doc.Errors {
+		fmt.Fprintf(&b, "error: %s\n", e)
+	}
+	return b.String()
+}
+
+func (s coordinatorLayerStatus) line() string {
+	kind := ""
+	if s.Kind != "" {
+		kind = " (" + s.Kind + ", " + s.Backend + ")"
+	}
+	if !s.Alive {
+		line := s.Name + kind + " not running"
+		if s.Stale {
+			line += " (stale: its supervisor died)"
+		}
+		if s.Error != "" {
+			line += ": " + s.Error
+		}
+		return line
+	}
+	parts := []string{s.Name + kind}
+	if s.Status != "" {
+		parts = append(parts, s.Status)
+	}
+	if s.Pane != "" {
+		parts = append(parts, "pane "+s.Pane)
+	}
+	if s.PID > 0 {
+		parts = append(parts, fmt.Sprintf("pid %d", s.PID))
+	}
+	if s.Backend == rpcBackend {
+		parts = append(parts, fmt.Sprintf("%d pending", s.Pending))
+	}
+	switch {
+	case s.CwdOK == nil:
+		parts = append(parts, "in "+s.Dir+" (directory unreported)")
+	case *s.CwdOK:
+		parts = append(parts, "in "+s.Dir)
+	default:
+		parts = append(parts, fmt.Sprintf("in %s, NOT its directory %s", s.Cwd, s.Dir))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// ensureLayer2Live makes Layer 2 alive before anything is delegated to it:
+// quartermaster-exec started or revived, or the herdr agent started.
+func ensureLayer2Live(cfg Config, env coordinatorCLIEnv) (layer2State, error) {
+	s := layer2State{Name: layer2Name(cfg), Backend: cfg.execBackend()}
+	agents, err := env.agents()
+	if err != nil && s.Backend != rpcBackend {
+		return s, fmt.Errorf("list herdr agents to find Layer 2 (%s): %w", s.Name, err)
+	}
+	byName := firstByName(agents)
+	if err == nil {
+		if err := checkLayer2Identity(cfg, byName); err != nil {
+			return s, err
+		}
+	}
+	if s.Backend == rpcBackend {
+		st, err := env.ensureExec(cfg)
+		if err == nil && !st.Alive {
+			err = errCoordinatorExecDown
+		}
+		s.Alive, s.Phase, s.PID = err == nil, st.Phase, st.PID
+		return s, err
+	}
+	if a, ok := byName[cfg.CoordinatorName]; ok {
+		s.Alive, s.Pane = true, a.PaneID
+		return s, nil
+	}
+	pane, err := env.startLayer2()
+	if err != nil {
+		return s, err
+	}
+	s.Alive, s.Started, s.Pane = true, true, pane
+	return s, nil
+}
+
+// notifyHerdrLayer2 queues layer2Notice for a herdr-backed Layer 2, which
+// the ticker delivers once the agent is idle. A brief already queued for it
+// (its first prompt, at a startup prompt) is left alone: that prompt sends
+// it to `coordinator status` anyway. It reports whether it queued.
+func notifyHerdrLayer2(cfg Config) (bool, error) {
+	path := filepath.Join(outboxDir(), cfg.CoordinatorName+".md")
+	if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
+		return false, nil
+	}
+	return true, queueBrief(cfg.CoordinatorName, layer2Notice)
+}
+
+// delegationView is a delegation as the coordinator subcommands print it:
+// without its event log.
+func delegationView(d Delegation) Delegation {
+	d.Events = nil
+	return d
+}
+
+// delegationOutcomeLine is one line on how a delegation stands.
+func delegationOutcomeLine(d Delegation) string {
+	line := d.ID + " " + deskDelegationOutcome(d)
+	if d.Summary != "" {
+		line += ": " + oneLine(d.Summary)
+	}
+	if len(d.Beads) > 0 {
+		line += " [beads " + strings.Join(d.Beads, ",") + "]"
+	}
+	if d.Error != "" {
+		line += " (error: " + oneLine(d.Error) + ")"
+	}
+	return line
+}
+
+const coordinatorAskUsage = `usage: quartermaster coordinator ask "<goal>" [--bead <id>] [--key <k>] [--wait [--timeout D]] [--json]`
+
+// coordinatorAskCmd is `quartermaster coordinator ask`: make Layer 2 alive,
+// durably record the delegation, hand it to Layer 2, and with --wait block
+// until it ends, exiting by how it ended (delegationExitCode).
+func coordinatorAskCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("coordinator ask", flag.ContinueOnError)
+	bead := fs.String("bead", "", "the bead the delegation is about")
+	key := fs.String("key", "", "idempotency key: asking again with it returns the same delegation")
+	wait := fs.Bool("wait", false, "block until the delegation ends; exit 0 done, 3 blocked, 4 needs_tj, 5 canceled, 6 timeout")
+	timeout := fs.Duration("timeout", 10*time.Minute, "with --wait: how long to wait")
+	by := fs.String("by", "desk", "who delegated it")
+	jsonOut := fs.Bool("json", false, "emit JSON")
+	pos, err := interspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	goal := strings.TrimSpace(strings.Join(pos, " "))
+	if goal == "" {
+		return errors.New(coordinatorAskUsage)
+	}
+	if *wait && *timeout <= 0 {
+		return errors.New("--timeout must be positive")
+	}
+	if !cfg.Delegated() {
+		return fmt.Errorf("coordinator ask needs coordinator_mode = %q; in direct mode ask the coordinator itself", coordinatorModeDelegated)
+	}
+	l2, err := ensureLayer2Live(cfg, env)
+	if err != nil {
+		return fmt.Errorf("Layer 2 (%s) is not running and did not start, so nothing was delegated: %w", l2.Name, err)
+	}
+	d, err := CreateDelegation(DelegationRequest{Key: *key, Goal: goal, Bead: *bead, CreatedBy: *by}, env.now())
+	if err != nil {
+		return err
+	}
+	handed := ""
+	if l2.Backend == rpcBackend {
+		r, err := env.enqueue(d)
+		if err != nil {
+			return fmt.Errorf("delegation %s is recorded (%s), but %s did not take it: %w; it adopts queued delegations whenever it starts (`quartermaster coordinator` restarts it)", d.ID, d.State, l2.Name, err)
+		}
+		switch {
+		case r.Deduped:
+			handed = "; it already had it"
+		case r.Queued:
+			handed = "; queued behind its current turn"
+		}
+	} else {
+		queued, err := notifyHerdrLayer2(cfg)
+		if err != nil {
+			return fmt.Errorf("delegation %s is recorded (%s), but telling %s failed: %w", d.ID, d.State, l2.Name, err)
+		}
+		if queued {
+			handed = "; it hears once idle"
+		}
+	}
+	if !*wait {
+		if *jsonOut {
+			return writeJSONLine(out, map[string]any{"delegation": delegationView(d), "layer2": l2})
+		}
+		dedup := ""
+		if d.Deduped {
+			dedup = " (already delegated under this --key)"
+		}
+		_, err := fmt.Fprintf(out, "delegated %s to %s%s%s; follow it with `quartermaster coordinator status`\n", d.ID, l2.Name, dedup, handed)
+		return err
+	}
+	if !*jsonOut {
+		fmt.Fprintf(out, "delegated %s to %s%s; waiting up to %s\n", d.ID, l2.Name, handed, *timeout)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	final, err := WaitDelegation(ctx, d.ID, env.poll)
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if *jsonOut {
+		if werr := writeJSONLine(out, map[string]any{"delegation": delegationView(final), "layer2": l2, "timed_out": err != nil}); werr != nil {
+			return werr
+		}
+	}
+	if err != nil {
+		return &exitError{code: delegationExitTimeout, err: fmt.Errorf("%s is still %s after %s; it goes on, and `quartermaster coordinator status` follows it", d.ID, final.State, *timeout)}
+	}
+	if !*jsonOut {
+		fmt.Fprintln(out, delegationOutcomeLine(final))
+	}
+	if code := delegationExitCode(final); code != 0 {
+		return &exitError{code: code}
+	}
+	return nil
+}
+
+func writeJSONLine(out io.Writer, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "%s\n", b)
+	return err
+}
+
+const coordinatorReplyUsage = `usage: quartermaster coordinator reply <delegation-id> --status parked|done|blocked|needs_tj|canceled --summary "..." [--beads b1,b2] [--error E] [--by WHO] [--json]`
+
+// coordinatorReplyCmd is `quartermaster coordinator reply`: Layer 2's report
+// on a delegation. parked keeps it open, waiting on the operator; done,
+// blocked, needs_tj and canceled finish it, and record delegation_done or
+// delegation_failed in the desk inbox (once, however often the reply is
+// repeated) before waking the desk session.
+func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("coordinator reply", flag.ContinueOnError)
+	status := fs.String("status", "", "parked, done, blocked, needs_tj or canceled")
+	summary := fs.String("summary", "", "what happened, why it is blocked, or the one question for the operator")
+	beadsFlag := fs.String("beads", "", "comma-separated beads the work touched")
+	errText := fs.String("error", "", "what failed, for blocked")
+	by := fs.String("by", "coordinator", "who replies")
+	jsonOut := fs.Bool("json", false, "emit JSON")
+	pos, err := interspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || *status == "" {
+		return errors.New(coordinatorReplyUsage)
+	}
+	id := strings.TrimSpace(pos[0])
+	now := env.now()
+	var (
+		d  Delegation
+		ev *DeskEvent
+	)
+	switch st := strings.ToLower(strings.TrimSpace(*status)); st {
+	case DelegationParked:
+		if strings.TrimSpace(*summary) == "" {
+			return errors.New("a parked reply needs --summary: what it waits on")
+		}
+		d, err = TransitionDelegation(id, DelegationParked, *summary, *by, now)
+	case DelegationDone, DelegationBlocked, DelegationNeedsTJ:
+		var beads []string
+		for _, b := range strings.Split(*beadsFlag, ",") {
+			if b = strings.TrimSpace(b); b != "" {
+				beads = append(beads, b)
+			}
+		}
+		d, err = ReplyDelegation(id, DelegationReply{State: st, Summary: *summary, Beads: beads, Error: *errText, By: *by}, now, func(fd Delegation) error {
+			e, _, err := emitDeskDelegationEvent(fd, now)
+			if err == nil {
+				ev = &e
+			}
+			return err
+		})
+	case "canceled", "cancelled":
+		if d, err = CancelDelegation(id, *summary, *by, now); err == nil {
+			var e DeskEvent
+			var wrote bool
+			if e, wrote, err = emitDeskDelegationEvent(d, now); wrote {
+				ev = &e
+			}
+		}
+	case "failed":
+		return errors.New("reply --status failed: say blocked (it could not be done) or needs_tj (only the operator can decide)")
+	default:
+		return fmt.Errorf("unknown reply status %q (parked, done, blocked, needs_tj or canceled)", *status)
+	}
+	if err != nil {
+		return err
+	}
+	woke := false
+	if ev != nil && cfg.Delegated() {
+		agents, _ := env.agents()
+		woke = env.wakeDesk(agents, ev.At)
+	}
+	if *jsonOut {
+		doc := map[string]any{"delegation": delegationView(d), "woke_desk": woke}
+		if ev != nil {
+			doc["desk_event"] = ev.Kind
+		}
+		return writeJSONLine(out, doc)
+	}
+	line := delegationOutcomeLine(d)
+	if d.State == DelegationParked {
+		line = d.ID + " parked: " + oneLine(d.Summary)
+	}
+	if ev != nil {
+		line += "; the desk session hears it as " + string(ev.Kind)
+	}
+	_, err = fmt.Fprintln(out, line)
+	return err
+}
+
+// coordinatorExecCmd is `quartermaster coordinator --exec`: focus a herdr
+// Layer 2, or show quartermaster-exec's status and the end of its
+// transcript.
+func coordinatorExecCmd(cfg Config, env coordinatorCLIEnv, out io.Writer) error {
+	if !cfg.Delegated() {
+		return fmt.Errorf("coordinator --exec needs coordinator_mode = %q; in direct mode `quartermaster coordinator` opens the coordinator", coordinatorModeDelegated)
+	}
+	if cfg.execBackend() == rpcBackend {
+		x := layer2LayerStatus(cfg, nil, env.execStatus)
+		fmt.Fprintf(out, "Layer 2: %s\n", x.line())
+		lines, err := env.tail(coordinatorExecTailDefault)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		for _, l := range lines {
+			fmt.Fprintln(out, l)
+		}
+		return nil
+	}
+	agents, err := env.agents()
+	if err != nil {
+		return err
+	}
+	byName := firstByName(agents)
+	if err := checkLayer2Identity(cfg, byName); err != nil {
+		return err
+	}
+	if _, ok := byName[cfg.CoordinatorName]; !ok {
+		return fmt.Errorf("Layer 2 (%s) is not running; `quartermaster coordinator` starts it", cfg.CoordinatorName)
+	}
+	if err := env.focus(cfg.CoordinatorName); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "focused Layer 2 (%s)\n", cfg.CoordinatorName)
+	return err
+}
+
+// coordinatorDirectCmd is `quartermaster coordinator --direct`: the
+// coordinator in its home, whatever the mode. In delegated mode with
+// quartermaster-exec alive that is a second coordinator on one inbox, which
+// the message says.
+func coordinatorDirectCmd(cfg Config, h Herdr, env coordinatorCLIEnv, kind string) (string, error) {
+	msg, err := openDirectCoordinator(cfg, h, kind)
+	if err != nil || !cfg.Delegated() || cfg.execBackend() != rpcBackend {
+		return msg, err
+	}
+	if st, serr := env.execStatus(); serr == nil && st.Alive {
+		msg += fmt.Sprintf("; note: %s is also running in %s, and both work the inbox until one stops", coordinatorExecActor, coordinatorHome())
+	}
+	return msg, nil
 }
 
 // The outbox holds briefs for agents that were not ready when dispatched, one

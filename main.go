@@ -19,11 +19,20 @@ const usage = `quartermaster — one coordinator, a worktree and agent per bead,
 qm is a short alias: qm context is quartermaster context.
 
 Usage:
-  quartermaster coordinator [--agent K]                open (or focus) the coordinator agent
+  quartermaster coordinator [--agent K]                open (or focus) the coordinator agent; with coordinator_mode
+                                                       = "delegated", make Layer 2 alive, then the desk session
   quartermaster coordinator --handoff [--json]         record a coordinator handoff (live state + the outgoing
                 [--notes-file F|-] [--reason R]        coordinator's notes) in <state>/handoffs/coordinator.json
                                                        and a needs_me bead the next coordinator reads first
   quartermaster coordinator --handoff-show [--json]    print the latest coordinator handoff record
+  quartermaster coordinator --direct|--exec            delegated mode: open the coordinator in its home directly,
+                                                       or focus Layer 2 (quartermaster-exec: status + transcript tail)
+  quartermaster coordinator status [--json]            both layers' liveness and directories, active delegations,
+                                                       decisions waiting on the operator, the caller's layer
+  quartermaster coordinator ask "<goal>" [--bead B]    delegated mode: hand Layer 2 a goal (starting it if down);
+                [--key K] [--wait [--timeout D]]       --wait exits 0 done, 3 blocked, 4 needs_tj, 5 canceled, 6 timeout
+  quartermaster coordinator reply <dlg-id> --status S  Layer 2's report: S is parked, done, blocked, needs_tj or
+                --summary "..." [--beads B,...]        canceled; finishing one tells the desk session
   quartermaster dispatch <bead> [--agent K] [--role R] [--focus]  start a worker on a bead (worktree or role dir)
                 [--host H] [--force] [--by WHO]        on host H (default: the bead's host: label, else
                                                        local); --force ignores needs: and held lock: labels;
@@ -63,7 +72,8 @@ Usage:
   quartermaster headless enroll|run|pause|takeover|resume|status|watch|reports|ack
                                                        opt-in fenced native coordinator (docs/pi-headless.md)
   quartermaster context [--compact] [--section S,...] [--json]  the coordinator's per-turn digest
-                                                       (S: summary,autonomy,inbox,threads,linear,next,ready)
+                [--view desk|exec|auto]                (S: summary,autonomy,inbox,threads,linear,next,ready);
+                                                       --view desk is the delegated desk session's three sections
   quartermaster show <bead> [--json]                   show one bead from the configured Beads workspace (read-only)
   quartermaster memory get <key> [--json]              read one stored bd remember memory by key (read-only)
   quartermaster report [--since 24h|7d|YYYY-MM-DD]     Markdown of what shipped, merged, is in flight, needs you
@@ -196,10 +206,34 @@ func main() {
 		fmt.Fprintln(os.Stderr, msg)
 	}
 	if err := run(os.Args[1:]); err != nil {
+		var ee *exitError
+		if errors.As(err, &ee) {
+			if ee.err != nil {
+				fmt.Fprintln(os.Stderr, "quartermaster:", ee.err)
+			}
+			os.Exit(ee.code)
+		}
 		fmt.Fprintln(os.Stderr, "quartermaster:", err)
 		os.Exit(1)
 	}
 }
+
+// exitError ends the process with code instead of 1, printing err first
+// when set: how a command whose exit status carries an outcome (coordinator
+// ask --wait) reports it.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("exit status %d", e.code)
+}
+
+func (e *exitError) Unwrap() error { return e.err }
 
 // aliasNotice is the deprecation notice for a binary run under an old name,
 // "" for quartermaster or qm.
@@ -316,6 +350,10 @@ func run(args []string) error {
 		return scheduleCmd(cfg, liveScheduleEnv(cfg, h.on(cfg.coordSocket())), rest, os.Stdout)
 	case "distill":
 		return distillCmd(cfg, liveDistillEnv(cfg), rest, os.Stdout)
+	case "coordinator":
+		if len(rest) > 0 && coordinatorSubcommands[rest[0]] {
+			return coordinatorSubCmd(cfg, liveCoordinatorCLIEnv(cfg, h), rest, os.Stdout)
+		}
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	kind := fs.String("agent", "", "agent kind: claude, codex, muse, pi, agy or auto")
@@ -360,6 +398,9 @@ func run(args []string) error {
 	handoffFlag := fs.Bool("handoff", false, "coordinator: record a handoff for the next coordinator; never stops the running one")
 	handoffShowFlag := fs.Bool("handoff-show", false, "coordinator: print the latest coordinator handoff record")
 	notesFileFlag := fs.String("notes-file", "", "coordinator --handoff: the outgoing coordinator's notes (Part B), or - for stdin")
+	directFlag := fs.Bool("direct", false, "coordinator: open or focus the coordinator in its home, whatever coordinator_mode says")
+	execFlag := fs.Bool("exec", false, "coordinator (delegated mode): focus Layer 2, or show quartermaster-exec's status and transcript tail")
+	viewFlag := fs.String("view", contextViewAuto, "context: desk, exec or auto (desk in delegated mode from the desk session, else exec)")
 	by := fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class")
 	pos, err := interspersed(fs, rest)
 	if err != nil {
@@ -371,7 +412,22 @@ func run(args []string) error {
 			o := coordinatorHandoffOpts{Handoff: *handoffFlag, Show: *handoffShowFlag, NotesFile: *notesFileFlag, Reason: *reasonFlag, JSON: *jsonFlag}
 			return coordinatorHandoffCmd(cfg, liveCoordinatorHandoffEnv(cfg, h.on(cfg.coordSocket())), o, os.Stdin, os.Stdout)
 		}
-		msg, err := openCoordinator(cfg, h, *kind)
+		if len(pos) > 0 {
+			return fmt.Errorf("unknown coordinator command %q (status, ask or reply)", pos[0])
+		}
+		if *directFlag && *execFlag {
+			return errors.New("coordinator: --direct and --exec are exclusive")
+		}
+		if *execFlag {
+			return coordinatorExecCmd(cfg, liveCoordinatorCLIEnv(cfg, h), os.Stdout)
+		}
+		open := openCoordinator
+		if *directFlag {
+			open = func(cfg Config, h Herdr, kind string) (string, error) {
+				return coordinatorDirectCmd(cfg, h, liveCoordinatorCLIEnv(cfg, h), kind)
+			}
+		}
+		msg, err := open(cfg, h, *kind)
 		if err != nil {
 			h.Notify("quartermaster: coordinator failed", err.Error())
 			return err
@@ -433,7 +489,17 @@ func run(args []string) error {
 		fmt.Println(msg)
 	case "context":
 		if len(pos) > 0 {
-			return fmt.Errorf("usage: quartermaster context [--compact] [--section %s] [--json]", strings.Join(contextSectionNames, ","))
+			return fmt.Errorf("usage: quartermaster context [--view desk|exec|auto] [--compact] [--section %s] [--json]", strings.Join(contextSectionNames, ","))
+		}
+		view, err := resolveContextView(cfg, *viewFlag, os.Getenv, os.Getwd)
+		if err != nil {
+			return err
+		}
+		if view == contextViewDesk {
+			if sectionFlag.set {
+				return errors.New("context --section picks sections of the exec view; the desk view always has its three (Needs Your Decision, Delegations, Fleet Snapshot)")
+			}
+			return deskContextCmd(cfg, *jsonFlag, os.Stdout)
 		}
 		sections, err := parseContextSections(sectionFlag.values, sectionFlag.set)
 		if err != nil {

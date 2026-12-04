@@ -72,6 +72,20 @@ func (c Config) piLaunch(host string, args []string, role, id string) ([]string,
 	return c.piLaunchForRole(host, args, role, id)
 }
 
+// piDeskRole is the piLaunch role of the delegated desk session: started
+// with the coordinator's args, but wired to desk-inbox.sock
+// (--quartermaster-desk) instead of the coordinator inbox.
+const piDeskRole = "desk"
+
+// piArgsSetting is the [agents.pi] setting a role's args come from: the
+// coordinator and the desk session start with coordinator_args.
+func piArgsSetting(role string) string {
+	if role == "coordinator" || role == piDeskRole {
+		return "coordinator_args"
+	}
+	return "args"
+}
+
 func (c Config) piLaunchForRole(host string, args []string, role, id string, extraExtensions ...string) ([]string, error) {
 	return c.piLaunchForRoleWithSkills(host, args, role, id, extraExtensions, nil)
 }
@@ -122,9 +136,13 @@ func (c Config) piLaunchForRoleWithSkills(host string, args []string, role, id s
 			}
 		}
 		args = append(args, "--quartermaster-router", routerPath)
-		// Worker prompts and coordinator notifications use separate protocols.
-		if role == "coordinator" {
+		// Worker prompts and coordinator notifications use separate protocols,
+		// and the delegated desk session hears only its own channel.
+		switch role {
+		case "coordinator":
 			args = append(args, "--quartermaster-coordinator", piCoordinatorSocket())
+		case piDeskRole:
+			args = append(args, "--quartermaster-desk", piDeskSocket())
 		}
 		if id != "" {
 			if err := c.writePiControlConfig(); err != nil {
@@ -515,7 +533,7 @@ func (c Config) checkPiModel(run piRunner, args []string, role string) error {
 func (c Config) checkPiVirtualModel(run piRunner, args []string, role, model, routerRole string) error {
 	extArgs := piExtensionArgs(args)
 	if len(extArgs) == 0 {
-		return fmt.Errorf("pi's %s model %s is registered by quartermaster's pi extension, which only a pi start on this machine loads: set [agents.pi] %s to a physical model for a remote pi", role, model, map[bool]string{true: "coordinator_args", false: "args"}[role == "coordinator"])
+		return fmt.Errorf("pi's %s model %s is registered by quartermaster's pi extension, which only a pi start on this machine loads: set [agents.pi] %s to a physical model for a remote pi", role, model, piArgsSetting(role))
 	}
 	provider, id, _ := strings.Cut(model, "/")
 	out, _, err := run(append(slices.Clone(extArgs), "--list-models")...)
@@ -524,7 +542,7 @@ func (c Config) checkPiVirtualModel(run piRunner, args []string, role, model, ro
 	}
 	listing := parsePiListing(out)
 	if !listing.has(provider, id) {
-		return fmt.Errorf("pi doesn't list the %s model %s even with quartermaster's extension loaded (a pi too old for virtual models, which need pi 1.6?): check `pi --version`, or set [agents.pi] %s to a physical model", role, model, map[bool]string{true: "coordinator_args", false: "args"}[role == "coordinator"])
+		return fmt.Errorf("pi doesn't list the %s model %s even with quartermaster's extension loaded (a pi too old for virtual models, which need pi 1.6?): check `pi --version`, or set [agents.pi] %s to a physical model", role, model, piArgsSetting(role))
 	}
 	rc := c.routerConfig()
 	chain := rc.modelsFor(routerRole)
@@ -576,7 +594,7 @@ func explainMissingPiModel(run piRunner, role, model, provider string) error {
 }
 
 func explainMissingPiModelCached(run piRunner, role, model, provider string, authMissing map[string]bool) error {
-	fix := fmt.Sprintf("set [agents.pi] %s to a model `pi --list-models` shows", map[bool]string{true: "coordinator_args", false: "args"}[role == "coordinator"])
+	fix := fmt.Sprintf("set [agents.pi] %s to a model `pi --list-models` shows", piArgsSetting(role))
 	if provider != "" {
 		missing, checked := authMissing[provider]
 		if !checked {

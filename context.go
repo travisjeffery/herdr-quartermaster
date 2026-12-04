@@ -71,7 +71,7 @@ answer. Beads (bd) is the only task record; there is no TASKS.md.
 2. Deal with inbox items, then `+"`quartermaster inbox done <file>...`"+` (each item's `+"`file:`"+` line from `+"`quartermaster context`"+`, or `+"`<bead>...`"+` for bulk).
 3. Answer the operator.
 
-%[3]s
+%[6]s%[3]s
 ## Rules
 
 - The autonomy dial decides what you do without the operator. Every action has an impact
@@ -227,7 +227,38 @@ answer. Beads (bd) is the only task record; there is no TASKS.md.
   own issue's status current. The context's Linear section is where each issue
   should be: make those moves and fix flagged titles with your Linear tools if
   you have them, else list them for the operator.
-%[4]s`, repoGuide(cfg), cfg.BranchPrefix, coordinatorAppGuide, extraRules(cfg.CoordinatorRules), op)
+%[4]s`, repoGuide(cfg), cfg.BranchPrefix, coordinatorAppGuide, extraRules(cfg.CoordinatorRules), op, layer2Guide(cfg))
+}
+
+// layer2Guide is the coordinator guide's section for the background
+// coordinator (Layer 2) in delegated mode; empty in direct mode, which
+// leaves the guide exactly as it was.
+func layer2Guide(cfg Config) string {
+	if !cfg.Delegated() {
+		return ""
+	}
+	return fmt.Sprintf(`## Delegated mode: you are Layer 2
+
+coordinator_mode is "delegated". You are the background coordinator (Layer 2,
+%[1]s): you keep working the inbox and the threads as this guide says. The operator
+talks to the desk session (%[2]s), which hears only decisions waiting on the
+operator and how its delegations ended.
+
+- The desk session hands you open-ended work as delegations (`+"`dlg-<12 hex>`"+`): a
+  message headed `+"`[quartermaster.delegation]`"+`, or a notice to run
+  `+"`quartermaster coordinator status`"+`, which lists the queued and running ones
+  (`+"`--json`"+` has each whole goal). Check it every turn.
+- Work each like a request from the operator, within the dial: a delegation
+  approves nothing the dial does not. A decision only the operator can make goes on
+  its bead as needs_me, where the desk session sees it; meanwhile park the
+  delegation: `+"`quartermaster coordinator reply <id> --status parked --summary \"<what it waits on>\"`"+`.
+- Report each delegation exactly once when it ends:
+  `+"`quartermaster coordinator reply <id> --status done|blocked|needs_tj|canceled --summary \"...\" [--beads <id,...>]`"+`.
+  The desk session checks what you report against bd and gh before it relays it.
+- Never write under the desk session's directory (%[3]s): the ticker routes
+  decisions there.
+
+`, layer2Name(cfg), cfg.deskName(), cfg.deskDir())
 }
 
 // coordinatorAppGuide documents the app-facing gate verbs, [req:id] prompt
