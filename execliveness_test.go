@@ -516,7 +516,7 @@ func TestCoordinatorExecWatchInertOutsideDelegatedPiRPC(t *testing.T) {
 	direct := execTicker()
 	direct.cfg.CoordinatorMode = coordinatorModeDirect
 	herdrBackend := execTicker()
-	herdrBackend.cfg.Delegated.ExecBackend = execBackendHerdr
+	herdrBackend.cfg.DelegatedConfig.ExecBackend = execBackendHerdr
 	nonPi := execTicker()
 	nonPi.cfg.CoordinatorAgent = "claude"
 	for name, ticker := range map[string]Ticker{"direct": direct, "herdr backend": herdrBackend, "non-pi coordinator": nonPi} {
