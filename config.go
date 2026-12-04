@@ -42,8 +42,9 @@ type Config struct {
 	// the background coordinator works the inbox, and the desk session hears
 	// only human-gated decisions and delegation results (deskevents.go,
 	// pidesk.go). [delegated] holds that mode's settings.
-	CoordinatorMode string          `toml:"coordinator_mode"`
-	Delegated       DelegatedConfig `toml:"delegated"`
+	CoordinatorMode string `toml:"coordinator_mode"`
+	// DelegatedConfig is [delegated]; Delegated() is the mode check.
+	DelegatedConfig DelegatedConfig `toml:"delegated"`
 	TickSeconds     int             `toml:"tick_seconds"`
 	// GHSeconds is how often the ticker polls GitHub PRs and Actions runs
 	// (default 60s; positive values clamp to >=30s; explicit 0 disables
@@ -267,30 +268,36 @@ func (c Config) coordinatorMode() string {
 	return c.CoordinatorMode
 }
 
-// delegated reports coordinator_mode = "delegated". Everything the desk
-// layer adds (desk events, desk wakeups) is behind it.
-func (c Config) delegated() bool { return c.CoordinatorMode == coordinatorModeDelegated }
+// Delegated reports coordinator_mode = "delegated": the one mode check.
+// Everything the desk layer adds (desk events, desk wakeups, the desk
+// session, Layer 2, delegations) is behind it, and with it false every path
+// behaves exactly as before delegated mode existed.
+func (c Config) Delegated() bool { return c.CoordinatorMode == coordinatorModeDelegated }
+
+// delegated is Delegated under its first name, kept only for callers in
+// files other work is still changing; new code calls Delegated.
+func (c Config) delegated() bool { return c.Delegated() }
 
 // deskAgent is the agent kind of the delegated desk session.
 func (c Config) deskAgent() string {
-	if c.Delegated.DeskAgent != "" {
-		return c.Delegated.DeskAgent
+	if c.DelegatedConfig.DeskAgent != "" {
+		return c.DelegatedConfig.DeskAgent
 	}
 	return c.CoordinatorAgent
 }
 
 // deskName is the delegated desk session's herdr agent name.
 func (c Config) deskName() string {
-	if c.Delegated.DeskName != "" {
-		return c.Delegated.DeskName
+	if c.DelegatedConfig.DeskName != "" {
+		return c.DelegatedConfig.DeskName
 	}
 	return c.CoordinatorName + "-desk"
 }
 
 // execBackend is how the delegated background coordinator runs.
 func (c Config) execBackend() string {
-	if c.Delegated.ExecBackend != "" {
-		return c.Delegated.ExecBackend
+	if c.DelegatedConfig.ExecBackend != "" {
+		return c.DelegatedConfig.ExecBackend
 	}
 	if c.CoordinatorAgent == "pi" {
 		return rpcBackend
@@ -300,8 +307,8 @@ func (c Config) execBackend() string {
 
 // deskDir is the delegated desk session's working directory.
 func (c Config) deskDir() string {
-	if c.Delegated.DeskDir != "" {
-		return expandHome(c.Delegated.DeskDir)
+	if c.DelegatedConfig.DeskDir != "" {
+		return expandHome(c.DelegatedConfig.DeskDir)
 	}
 	return filepath.Join(stateDir(), "desk")
 }
@@ -309,7 +316,7 @@ func (c Config) deskDir() string {
 // escalatePromptAfter is how long a live approval prompt stays with the
 // background coordinator before it escalates to the desk session.
 func (c Config) escalatePromptAfter() time.Duration {
-	if p := c.Delegated.EscalatePromptSeconds; p != nil {
+	if p := c.DelegatedConfig.EscalatePromptSeconds; p != nil {
 		return time.Duration(max(*p, 0)) * time.Second
 	}
 	return defaultEscalatePromptSeconds * time.Second
@@ -318,7 +325,7 @@ func (c Config) escalatePromptAfter() time.Duration {
 // escalateNeedsMeAfter is the deadline for a needs_me question the
 // background coordinator may answer, before the desk hears of it.
 func (c Config) escalateNeedsMeAfter() time.Duration {
-	if p := c.Delegated.EscalateNeedsMeSeconds; p != nil {
+	if p := c.DelegatedConfig.EscalateNeedsMeSeconds; p != nil {
 		return time.Duration(max(*p, 0)) * time.Second
 	}
 	return defaultEscalateNeedsMeSeconds * time.Second
@@ -340,7 +347,7 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 			}
 		}
 	}
-	d := c.Delegated
+	d := c.DelegatedConfig
 	if d.DeskAgent != "" && (strings.TrimSpace(d.DeskAgent) != d.DeskAgent || strings.ContainsAny(d.DeskAgent, " \t\r\n/\\\x00")) {
 		return fmt.Errorf("[delegated] desk_agent %q must be an agent kind such as pi or claude", d.DeskAgent)
 	}
@@ -353,7 +360,7 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 	default:
 		return fmt.Errorf("[delegated] unknown exec_backend %q (%s or %s)", d.ExecBackend, rpcBackend, execBackendHerdr)
 	}
-	if d.DeskName != "" || c.delegated() {
+	if d.DeskName != "" || c.Delegated() {
 		if err := c.validateDeskName(); err != nil {
 			return err
 		}

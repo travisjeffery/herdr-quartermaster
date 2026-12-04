@@ -220,6 +220,31 @@ func TestPiLaunch(t *testing.T) {
 	}
 }
 
+// The delegated desk session starts with the coordinator's args but hears
+// only its own channel: desk-inbox.sock, never the coordinator inbox or a
+// worker's control socket.
+func TestPiLaunchDeskRole(t *testing.T) {
+	dir := fakeTools(t)
+	fakePiTool(t, dir, piAutoListing, 0)
+	cfg := defaultConfig()
+	args, err := cfg.piLaunch(localHost, cfg.coordinatorArgs("pi"), piDeskRole, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.Index(args, "--quartermaster-desk")
+	if i < 0 || i+1 >= len(args) || args[i+1] != piDeskSocket() {
+		t.Fatalf("desk args = %q, want --quartermaster-desk %s", args, piDeskSocket())
+	}
+	for _, banned := range []string{"--quartermaster-coordinator", "--quartermaster-control", "--session-id"} {
+		if slices.Contains(args, banned) {
+			t.Errorf("desk args carry %s: %q", banned, args)
+		}
+	}
+	if piArgsSetting(piDeskRole) != "coordinator_args" || piArgsSetting("coordinator") != "coordinator_args" || piArgsSetting("worker") != "args" {
+		t.Error("model-check advice names the wrong [agents.pi] setting")
+	}
+}
+
 // fakePiTool puts a pi on PATH that lists listing and logs its calls.
 func fakePiTool(t *testing.T, dir, listing string, authCode int) {
 	t.Helper()

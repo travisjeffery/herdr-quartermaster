@@ -311,3 +311,50 @@ func TestDeskNoticeMatchesExtension(t *testing.T) {
 		t.Fatalf("desk notice lacks the automated marker: %q", deskNotice)
 	}
 }
+
+// The desk session's wakeup state and Layer 2's are separate watermarks on
+// separate identities: typing the desk its notice moves only st.Desk, and
+// nudging the herdr Layer 2 (coordinator_name) moves only the coordinator's
+// LastNudge, CoordReady and CoordSeq.
+func TestDeskAndLayer2WakeStateIsolated(t *testing.T) {
+	dir := fakeTools(t)
+	cfg := delegatedConfig() // claude: the desk session and a herdr Layer 2
+	cfg.Nudge = true
+	tk := Ticker{cfg: cfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
+	now := time.Now()
+	desk := Agent{Name: cfg.deskName(), PaneID: "desk:p1", Status: "idle", Seq: 1}
+	layer2 := Agent{Name: cfg.CoordinatorName, PaneID: "coord:p1", Status: "idle", Seq: 7}
+	agents := map[string]Agent{desk.Name: desk, layer2.Name: layer2}
+	writeDeskFixtureEvent(t, now)
+	st := &TickerState{}
+	tk.nudgeDesk(st, agents, now)
+	tk.nudgeDesk(st, agents, now.Add(2*cfg.idle()))
+	if st.Desk == nil || st.Desk.LastNudge.IsZero() {
+		t.Fatalf("desk wake state = %+v", st.Desk)
+	}
+	if !st.LastNudge.IsZero() || !st.CoordReady.IsZero() || st.CoordSeq != 0 {
+		t.Fatalf("the desk nudge moved Layer 2's state: last %v ready %v seq %d", st.LastNudge, st.CoordReady, st.CoordSeq)
+	}
+	desk0 := *st.Desk
+	inboxFixture(t, Event{Bead: "task-one", Kind: EventMerged, At: now.Add(3 * cfg.idle())})
+	tk.nudgeCoordinator(st, agents, now.Add(3*cfg.idle()))
+	tk.nudgeCoordinator(st, agents, now.Add(5*cfg.idle()))
+	if st.CoordSeq != layer2.Seq || st.LastNudge.IsZero() {
+		t.Fatalf("Layer 2 was not nudged on its own state: last %v seq %d", st.LastNudge, st.CoordSeq)
+	}
+	if *st.Desk != desk0 {
+		t.Fatalf("the Layer 2 nudge moved the desk's state: %+v, was %+v", *st.Desk, desk0)
+	}
+	var deskPrompts, layer2Prompts int
+	for _, l := range logLines(t, dir, "herdr") {
+		switch {
+		case strings.HasPrefix(l, "agent prompt desk:p1 "+deskNotice):
+			deskPrompts++
+		case strings.HasPrefix(l, "agent prompt coord:p1 "):
+			layer2Prompts++
+		}
+	}
+	if deskPrompts != 1 || layer2Prompts != 1 {
+		t.Fatalf("desk prompts %d, Layer 2 prompts %d; want one each", deskPrompts, layer2Prompts)
+	}
+}

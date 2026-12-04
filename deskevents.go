@@ -643,6 +643,124 @@ func reconcileDeskEvents(threads []Thread, show func(string) (Bead, error)) (int
 	return deskEventsDoneFiles(obsoleteInboxFiles(asInbox, threads, show))
 }
 
+// reconcileDeskEventsFor is reconcileDeskEvents for cfg's mode. Delegated
+// mode archives decisions whose cause is gone. Direct mode has no desk
+// session, and the coordinator reads every one of those decisions in its own
+// inbox, so it retires every pending decision and the router's memory
+// (retireDeskDecisions); a later switch back escalates whatever is still live
+// afresh. Neither wakes anyone.
+func reconcileDeskEventsFor(cfg Config, threads []Thread, show func(string) (Bead, error)) (int, error) {
+	if !cfg.Delegated() {
+		return retireDeskDecisions()
+	}
+	return reconcileDeskEvents(threads, show)
+}
+
+// retireDeskDecisions archives every pending decision_needed and forgets
+// the router's memory, keeping delegation results for acknowledgement. It
+// never creates the desk directory: with no desk state there is nothing to
+// do.
+func retireDeskDecisions() (int, error) {
+	items, err := readDeskEvents()
+	if err != nil {
+		return 0, err
+	}
+	var files []string
+	for _, it := range items {
+		if it.Kind == DeskDecisionNeeded {
+			files = append(files, it.File)
+		}
+	}
+	n, err := deskEventsDoneFiles(files)
+	if rerr := os.Remove(deskEscalationsPath()); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		err = errors.Join(err, rerr)
+	}
+	return n, err
+}
+
+// deskDelegationKind is the desk event a finished delegation becomes: done
+// is delegation_done; blocked, needs_tj and canceled are delegation_failed.
+func deskDelegationKind(d Delegation) DeskEventKind {
+	if d.State == DelegationDone {
+		return DeskDelegationDone
+	}
+	return DeskDelegationFailed
+}
+
+// deskDelegationOutcome names how a finished delegation ended, in the
+// vocabulary `quartermaster coordinator reply` takes.
+func deskDelegationOutcome(d Delegation) string {
+	if d.Canceled {
+		return "canceled"
+	}
+	return d.State
+}
+
+// emitDeskDelegationEvent records a finished delegation's result in the
+// desk inbox, once: a result already written for it (pending or archived)
+// is returned with written false. It is the terminal hook of
+// ReplyDelegation and of quartermaster-exec, both at least once, so it must
+// be idempotent. It runs under the delegation's lock and only touches files;
+// waking the desk session is the caller's, after the lock.
+func emitDeskDelegationEvent(d Delegation, now time.Time) (DeskEvent, bool, error) {
+	if !d.Terminal {
+		return DeskEvent{}, false, fmt.Errorf("delegation %s is %s, not finished", d.ID, d.State)
+	}
+	kind := deskDelegationKind(d)
+	if e, ok := findDeskDelegationEvent(d.ID, kind); ok {
+		return e, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	e := DeskEvent{
+		Kind:         kind,
+		Bead:         d.Bead,
+		Question:     d.Goal,
+		Reason:       deskDelegationOutcome(d),
+		DelegationID: d.ID,
+		Beads:        slices.Clone(d.Beads),
+		Summary:      d.Summary,
+		At:           now.UTC(),
+	}
+	if d.Error != "" {
+		e.Evidence = []string{d.Error}
+	}
+	file, err := writeDeskEvent(e)
+	if err != nil {
+		return DeskEvent{}, false, err
+	}
+	// writeDeskEvent may have moved At to a free file name.
+	var stored DeskEvent
+	if rpcLoad(filepath.Join(deskEventsDir(), file), &stored) == nil {
+		e = stored
+	}
+	return e, true, nil
+}
+
+// findDeskDelegationEvent finds the result of kind already written for a
+// delegation, pending or archived. File names end in the kind, so only
+// result files are read.
+func findDeskDelegationEvent(id string, kind DeskEventKind) (DeskEvent, bool) {
+	suffix := "-" + string(kind) + deskEventFileSuffix
+	for _, dir := range []string{deskEventsDir(), deskEventsDoneDir()} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), suffix) {
+				continue
+			}
+			var e DeskEvent
+			if rpcLoad(filepath.Join(dir, entry.Name()), &e) == nil && e.Kind == kind && e.DelegationID == id {
+				return e, true
+			}
+		}
+	}
+	return DeskEvent{}, false
+}
+
 // deskTapLinks mints answer links for a routed decision when [tap] is on:
 // one per option, plus free text for a needs_me question. Prompt links bind
 // the prompt's hash, question links the question's (tap.go).
