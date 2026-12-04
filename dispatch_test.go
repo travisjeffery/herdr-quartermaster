@@ -566,8 +566,39 @@ func TestOpenCoordinatorDelegatedStartsLayer2ThenDesk(t *testing.T) {
 			t.Errorf("%s = %.80q, %v; want deskGuide", f, b, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(coordinatorHome(), "AGENTS.md")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the desk start wrote the coordinator home's guide: %v", err)
+	// quartermaster-exec's pi starts in the coordinator home: it gets the
+	// coordinator guide with its Layer 2 section, not the desk's.
+	for _, f := range []string{"AGENTS.md", "CLAUDE.md"} {
+		b, err := os.ReadFile(filepath.Join(coordinatorHome(), f))
+		if err != nil || string(b) != coordinatorGuide(cfg) || !strings.Contains(string(b), "## Delegated mode: you are Layer 2") {
+			t.Errorf("coordinator home %s = %.80q, %v; want coordinatorGuide with the Layer 2 section", f, b, err)
+		}
+	}
+}
+
+// A coordinator home left by direct mode holds a guide without the Layer 2
+// section; starting Layer 2 over pi-rpc replaces it before pi starts.
+func TestOpenCoordinatorDelegatedRefreshesStaleLayer2Guide(t *testing.T) {
+	cfg := delegatedTestConfig("pi")
+	bin, _, _ := delegatedHarness(t, cfg, `[]`, nil)
+	direct := cfg
+	direct.CoordinatorMode = ""
+	if err := ensureCoordinatorDir(direct, coordinatorHome()); err != nil {
+		t.Fatal(err)
+	}
+	var guideAtStart string
+	old := ensureCoordinatorExec
+	t.Cleanup(func() { ensureCoordinatorExec = old })
+	ensureCoordinatorExec = func(Config) (coordinatorExecStatus, error) {
+		b, _ := os.ReadFile(filepath.Join(coordinatorHome(), "AGENTS.md"))
+		guideAtStart = string(b)
+		return coordinatorExecStatus{Alive: true, Phase: execPhaseIdle, PID: 1}, nil
+	}
+	if _, err := openCoordinator(cfg, Herdr{bin: bin}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if guideAtStart != coordinatorGuide(cfg) || strings.Contains(coordinatorGuide(direct), "Layer 2") {
+		t.Fatalf("guide when quartermaster-exec started = %.120q", guideAtStart)
 	}
 }
 

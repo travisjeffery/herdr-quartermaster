@@ -412,6 +412,9 @@ func run(args []string) error {
 			o := coordinatorHandoffOpts{Handoff: *handoffFlag, Show: *handoffShowFlag, NotesFile: *notesFileFlag, Reason: *reasonFlag, JSON: *jsonFlag}
 			return coordinatorHandoffCmd(cfg, liveCoordinatorHandoffEnv(cfg, h.on(cfg.coordSocket())), o, os.Stdin, os.Stdout)
 		}
+		if len(pos) > 0 && coordinatorSubcommands[pos[0]] {
+			return fmt.Errorf("put flags after the subcommand: quartermaster coordinator %s [flags]", pos[0])
+		}
 		if len(pos) > 0 {
 			return fmt.Errorf("unknown coordinator command %q (status, ask or reply)", pos[0])
 		}

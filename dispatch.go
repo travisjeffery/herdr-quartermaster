@@ -782,7 +782,10 @@ const layer2FirstPrompt = "You are the background coordinator in delegated mode.
 
 // layer2Notice tells a herdr-backed Layer 2 that delegations are waiting.
 // It names no delegation, so queueing it again for the next one is harmless.
-const layer2Notice = "[quartermaster: automated, not the user, approves nothing] The desk session delegated work to you. Run `quartermaster coordinator status` and take each queued delegation."
+const layer2Notice = "[quartermaster: automated, not the user, approves nothing] The desk session delegated work to you. Run `quartermaster coordinator status` and take each queued delegation; report each once it ends with `" + coordinatorReplyHint + "`."
+
+// coordinatorReplyHint is how Layer 2 reports on a delegation.
+const coordinatorReplyHint = `quartermaster coordinator reply <id> --status parked|done|blocked|needs_tj|canceled --summary "..."`
 
 // layerEnvCommand is agentEnv plus the layer the agent serves.
 func layerEnvCommand(cfg Config, kind, layer string) string {
@@ -869,6 +872,12 @@ func coordinatorExecServeOptions(cfg Config) (coordinatorExecOptions, error) {
 	if !cfg.Delegated() || cfg.execBackend() != rpcBackend {
 		return coordinatorExecOptions{}, fmt.Errorf("quartermaster-exec runs only with coordinator_mode = %q and [delegated] exec_backend %q (coordinator_mode is %q, exec_backend %q)", coordinatorModeDelegated, rpcBackend, cfg.coordinatorMode(), cfg.execBackend())
 	}
+	// pi reads the coordinator home's guide when its session starts: every
+	// supervisor start, the ticker's restarts included, gets the current
+	// one, with its Layer 2 section.
+	if err := ensureCoordinatorDir(cfg, coordinatorHome()); err != nil {
+		return coordinatorExecOptions{}, err
+	}
 	opts, err := coordinatorExecOptionsFor(cfg)
 	if err != nil {
 		return coordinatorExecOptions{}, err
@@ -953,6 +962,12 @@ func (s layer2State) String() string {
 func ensureLayer2(cfg Config, h Herdr, byName map[string]Agent) (layer2State, error) {
 	s := layer2State{Name: layer2Name(cfg), Backend: cfg.execBackend()}
 	if s.Backend == rpcBackend {
+		// quartermaster-exec's pi starts in the coordinator home, where a
+		// fresh state dir has no guide and a direct-mode run left one
+		// without the Layer 2 section.
+		if err := ensureCoordinatorDir(cfg, coordinatorHome()); err != nil {
+			return s, err
+		}
 		st, err := ensureCoordinatorExec(cfg)
 		s.Alive, s.Phase, s.PID = err == nil && st.Alive, st.Phase, st.PID
 		if err == nil && !st.Alive {
@@ -1336,6 +1351,9 @@ func renderCoordinatorStatus(doc coordinatorStatusDoc, now time.Time) string {
 			}
 			fmt.Fprintf(&b, "  %s %s %s%s — %s\n", d.ID, d.State, ago(d.CreatedAt, now), bead, shortTitle(d.Goal, 100))
 		}
+		if len(doc.Delegations) > 0 {
+			fmt.Fprintf(&b, "  report on one with: %s\n", coordinatorReplyHint)
+		}
 	}
 	if doc.Mode == coordinatorModeDelegated || doc.DecisionsNeeded > 0 {
 		fmt.Fprintf(&b, "decisions waiting on the operator: %d\n", doc.DecisionsNeeded)
@@ -1414,6 +1432,9 @@ func ensureLayer2Live(cfg Config, env coordinatorCLIEnv) (layer2State, error) {
 		}
 	}
 	if s.Backend == rpcBackend {
+		if err := ensureCoordinatorDir(cfg, coordinatorHome()); err != nil {
+			return s, err
+		}
 		st, err := env.ensureExec(cfg)
 		if err == nil && !st.Alive {
 			err = errCoordinatorExecDown
@@ -1619,11 +1640,21 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 		})
 	case "canceled", "cancelled":
 		if d, err = CancelDelegation(id, *summary, *by, now); err == nil {
-			var e DeskEvent
-			var wrote bool
-			if e, wrote, err = emitDeskDelegationEvent(d, now); wrote {
-				ev = &e
-			}
+			// CancelDelegation has no terminal hook: write the result under
+			// the delegation's lock, as ReplyDelegation's hook runs, so
+			// concurrent cancels record it once.
+			err = withDelegationLock(id, func() error {
+				cur, err := GetDelegation(id)
+				if err != nil {
+					return err
+				}
+				d = cur
+				e, wrote, err := emitDeskDelegationEvent(cur, now)
+				if wrote {
+					ev = &e
+				}
+				return err
+			})
 		}
 	case "failed":
 		return errors.New("reply --status failed: say blocked (it could not be done) or needs_tj (only the operator can decide)")

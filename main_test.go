@@ -172,6 +172,10 @@ func TestCoordinatorAskEnqueuesOnLayer2(t *testing.T) {
 	if !slices.Equal(f.enqueued, []string{all[0].ID}) || !strings.Contains(out.String(), "delegated "+all[0].ID+" to quartermaster-exec") {
 		t.Fatalf("enqueued %v, out %q", f.enqueued, out.String())
 	}
+	// The pi-rpc Layer 2 ask made alive runs with the Layer 2 guide.
+	if b, err := os.ReadFile(filepath.Join(coordinatorHome(), "AGENTS.md")); err != nil || string(b) != coordinatorGuide(rpcDelegatedConfig()) || !strings.Contains(string(b), "you are Layer 2") {
+		t.Fatalf("coordinator home guide = %.80q, %v", b, err)
+	}
 	out.Reset()
 	if err := coordinatorSubCmd(rpcDelegatedConfig(), f.cli(), []string{"ask", "ship the thing", "--bead", "b-1", "--key", "k1", "--json"}, &out); err != nil {
 		t.Fatal(err)
@@ -242,7 +246,7 @@ func TestCoordinatorAskHerdrLayer2(t *testing.T) {
 		t.Fatalf("started %d, ensured %d, enqueued %v", f.started, f.ensured, f.enqueued)
 	}
 	notice := filepath.Join(outboxDir(), "quartermaster.md")
-	if b, err := os.ReadFile(notice); err != nil || string(b) != layer2Notice {
+	if b, err := os.ReadFile(notice); err != nil || string(b) != layer2Notice || !strings.Contains(string(b), "quartermaster coordinator reply <id> --status parked|done|blocked|needs_tj|canceled") {
 		t.Fatalf("queued notice = %q, %v", b, err)
 	}
 	if err := os.WriteFile(notice, []byte("first prompt"), 0o600); err != nil {
@@ -418,7 +422,7 @@ func TestCoordinatorStatus(t *testing.T) {
 	if err := coordinatorSubCmd(cfg, f.cli(), []string{"status"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"mode: delegated", "desk: quartermaster-desk (pi, herdr), idle, pane w2:p1, in /elsewhere, NOT its directory", "Layer 2: quartermaster-exec (pi, pi-rpc), busy, pid 77, 1 pending", "delegations: 1 active", "decisions waiting on the operator: 1", "NOT aligned"} {
+	for _, want := range []string{"mode: delegated", "report on one with: " + coordinatorReplyHint, "desk: quartermaster-desk (pi, herdr), idle, pane w2:p1, in /elsewhere, NOT its directory", "Layer 2: quartermaster-exec (pi, pi-rpc), busy, pid 77, 1 pending", "delegations: 1 active", "decisions waiting on the operator: 1", "NOT aligned"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("status lacks %q:\n%s", want, out.String())
 		}
@@ -491,6 +495,13 @@ func TestCoordinatorExecServeOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Every supervisor start, the ticker's restarts included, leaves pi the
+	// current coordinator guide with its Layer 2 section.
+	for _, f := range []string{"AGENTS.md", "CLAUDE.md"} {
+		if b, err := os.ReadFile(filepath.Join(coordinatorHome(), f)); err != nil || string(b) != coordinatorGuide(cfg) || !strings.Contains(string(b), "you are Layer 2") {
+			t.Fatalf("%s = %.80q, %v", f, b, err)
+		}
+	}
 	var layers []string
 	for _, kv := range opts.Env {
 		if k, v, _ := strings.Cut(kv, "="); k == layerEnv {
@@ -507,5 +518,37 @@ func TestCoordinatorExecServeOptions(t *testing.T) {
 	}
 	if _, ok := findDeskDelegationEvent(d.ID, DeskDelegationFailed); !ok {
 		t.Fatal("no delegation_failed for the supervisor's own ending")
+	}
+}
+
+// Concurrent cancels record one delegation_failed: the result is written
+// under the delegation's lock.
+func TestCoordinatorReplyConcurrentCancel(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	d, err := CreateDelegation(DelegationRequest{Goal: "race"}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := rpcDelegatedConfig()
+	errs := make(chan error, 8)
+	for range 8 {
+		go func() {
+			errs <- coordinatorSubCmd(cfg, (&fakeCoordinatorEnv{}).cli(), []string{"reply", d.ID, "--status", "canceled", "--summary", "never mind"}, io.Discard)
+		}()
+	}
+	for range 8 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := 0
+	items, _ := readDeskEvents()
+	for _, it := range items {
+		if it.DelegationID == d.ID {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d results for one canceled delegation", n)
 	}
 }
