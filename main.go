@@ -199,8 +199,8 @@ K is the agent kind: claude, codex, muse, pi or agy; dispatch and focus also tak
 WHO is who decided: coordinator (the default), worker (close) or human (or configured operator). Without --by human, dispatch, resume,
 stale --release and answer refuse a step above the bead's autonomy level and note
 the ones they take ("AUTO: [coordinator L4 C3] ..."). The delegated background
-coordinator (QUARTERMASTER_LAYER=exec) can never pass the operator as WHO, nor run
-focus or board: every goal reaches it relayed.
+coordinator (QUARTERMASTER_LAYER=exec) can never pass the operator as WHO, run
+focus or board, or change the autonomy dial: every goal reaches it relayed.
 `
 
 func main() {

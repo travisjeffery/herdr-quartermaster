@@ -489,3 +489,58 @@ func TestLayer2DecisionsPrune(t *testing.T) {
 		t.Errorf("a pending question was pruned: %v", err)
 	}
 }
+
+// `quartermaster tap links quartermaster-exec` mints fresh links for every
+// waiting question with options, and points a text question at answer.
+func TestLayer2TapLinksText(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	testTapOwnIP(t)
+	cfg := Config{Tap: TapConfig{Enabled: true, Devices: []string{"iphone181"}}}
+	if _, err := tapLinksText(cfg, promptEnv{cfg: cfg}, layer2Target, time.Now()); !errors.Is(err, errNoPrompt) {
+		t.Fatalf("nothing waiting: err = %v", err)
+	}
+	now := time.Now().UTC()
+	text, _, _ := takeLayer2Dialog(layer2Dialog{Method: "input", Title: "Branch name?"}, now)
+	ask, _, _ := takeLayer2Dialog(guardAskDialog, now.Add(time.Second))
+	out, err := tapLinksText(cfg, promptEnv{cfg: cfg}, layer2Target, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "["+text.Hash+"]") || !strings.Contains(out, `takes text: quartermaster answer quartermaster-exec "<text>" --expect `+text.Hash) ||
+		!strings.Contains(out, "["+ask.Hash+"]") || !strings.Contains(out, "1 Yes, run it — http://100.78.70.17:") || !strings.Contains(out, "2 No, block it — http://") {
+		t.Fatalf("tap links:\n%s", out)
+	}
+}
+
+// Reconciliation archives a Layer 2 desk decision once its question is
+// answered or gone, whatever path answered it, and keeps a waiting one.
+func TestReconcileDeskEventsRetiresAnsweredLayer2Questions(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Now().UTC()
+	waiting, _, _ := takeLayer2Dialog(guardAskDialog, now)
+	answered, _, _ := takeLayer2Dialog(layer2Dialog{Method: "confirm", Title: "Push?"}, now)
+	for _, d := range []layer2Decision{waiting, answered} {
+		if _, err := raiseLayer2Decision(d, nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone := layer2Decision{Hash: "0000cccc", Dialog: layer2Dialog{Method: "confirm", Title: "gone"}}
+	if _, err := raiseLayer2Decision(gone, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	// Answered without retiring its desk event, as a crash between the two would.
+	if err := withLayer2Decisions(func() error {
+		answered.Answer = &layer2Answer{Choice: 1, Label: "Yes", By: "human", At: now, Expires: now.Add(layer2AnswerTTL)}
+		return saveLayer2Decision(answered)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := reconcileDeskEvents(nil, nil)
+	if err != nil || n != 2 {
+		t.Fatalf("reconciled %d, %v; want 2", n, err)
+	}
+	items, _ := readDeskEvents()
+	if len(items) != 1 || items[0].ExpectHash != waiting.Hash {
+		t.Fatalf("left %+v", items)
+	}
+}

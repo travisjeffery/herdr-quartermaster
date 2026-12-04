@@ -488,6 +488,66 @@ func layer2TapLinks(cfg Config, p ApprovalPrompt, now time.Time, logf func(strin
 	return out
 }
 
+// layer2TapLinksText is `quartermaster tap links quartermaster-exec`: fresh
+// links for every question Layer 2's pi raised that still waits, each bound
+// to its hash. One that takes text has none: it is answered with
+// `quartermaster answer`.
+func layer2TapLinksText(cfg Config, now time.Time) (string, error) {
+	pending, err := pendingLayer2Decisions()
+	if err != nil {
+		return "", err
+	}
+	if len(pending) == 0 {
+		return "", fmt.Errorf("%s: %w", layer2Target, errNoPrompt)
+	}
+	secret, err := tapSecret()
+	if err != nil {
+		return "", err
+	}
+	base, err := tapBaseURL(cfg.Tap)
+	if err != nil {
+		return "", err
+	}
+	var s strings.Builder
+	for i, d := range pending {
+		if i > 0 {
+			s.WriteString("\n")
+		}
+		p := d.prompt()
+		fmt.Fprintf(&s, "%s asks [%s]\n%s", layer2Target, p.Hash, p.String())
+		if len(p.Options) == 0 {
+			fmt.Fprintf(&s, "takes text: quartermaster answer %s \"<text>\" --expect %s --by %s\n", layer2Target, p.Hash, cfg.operatorName())
+			continue
+		}
+		links, err := mintTapLinks(secret, base, layer2Target, p, now)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&s, "tap to answer as %s (one use each, expires %s):\n", cfg.operatorName(), links[0].Exp.Format("15:04"))
+		for _, l := range links {
+			fmt.Fprintf(&s, "%d %s — %s\n", l.Option.Number, l.Option.Label, l.URL)
+		}
+	}
+	return s.String(), nil
+}
+
+// staleLayer2DeskFiles are the pending desk events for Layer 2 decisions
+// that no longer wait on the operator: answered, or gone from the record.
+// A decision that can't be read is kept: unavailable truth archives nothing.
+func staleLayer2DeskFiles(items []DeskEventItem) []string {
+	var files []string
+	for _, it := range items {
+		if it.Kind != DeskDecisionNeeded || it.Target != layer2Target || it.Key != layer2DeskKey(it.ExpectHash) {
+			continue
+		}
+		d, err := loadLayer2Decision(it.ExpectHash)
+		if errors.Is(err, fs.ErrNotExist) || (err == nil && d.Answer != nil) {
+			files = append(files, it.File)
+		}
+	}
+	return files
+}
+
 // unannouncedLayer2Answers are answers Layer 2 has not been told of, and
 // that can still matter: not yet spent, not run out.
 func unannouncedLayer2Answers(now time.Time) ([]layer2Decision, error) {

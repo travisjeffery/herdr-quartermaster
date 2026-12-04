@@ -632,13 +632,15 @@ func openDeskDecisions() (map[string]string, error) {
 
 // reconcileDeskEvents archives decision_needed items whose cause is gone,
 // by the inbox's own rules (inboxObsolete): a tap, the board, quartermaster
-// answer or a job resolving the question resolves its desk item too.
-// Delegation results wait to be acknowledged.
+// answer or a job resolving the question resolves its desk item too. A
+// question Layer 2's own pi raised goes once it is answered
+// (layer2decisions.go). Delegation results wait to be acknowledged.
 func reconcileDeskEvents(threads []Thread, show func(string) (Bead, error)) (int, error) {
 	items, err := readDeskEvents()
 	if err != nil || len(items) == 0 {
 		return 0, err
 	}
+	stale := staleLayer2DeskFiles(items)
 	var asInbox []InboxItem
 	for _, it := range items {
 		if it.Kind != DeskDecisionNeeded || it.Clears == nil {
@@ -650,7 +652,7 @@ func reconcileDeskEvents(threads []Thread, show func(string) (Bead, error)) (int
 		}
 		asInbox = append(asInbox, InboxItem{Event: ev, File: it.File})
 	}
-	return deskEventsDoneFiles(obsoleteInboxFiles(asInbox, threads, show))
+	return deskEventsDoneFiles(append(stale, obsoleteInboxFiles(asInbox, threads, show)...))
 }
 
 // reconcileDeskEventsFor is reconcileDeskEvents for cfg's mode. Delegated

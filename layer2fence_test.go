@@ -47,6 +47,12 @@ func TestLayer2FenceRefusesOperatorAuthority(t *testing.T) {
 		{"job", "cancel", "j-1"},
 		{"focus", "b-1"},
 		{"board"},
+		{"autonomy", "level", "9", "b-1", "--for", "1h"},
+		{"autonomy", "level", "--for", "4h", "8"},
+		{"autonomy", "level", "-", "b-1"},
+		{"autonomy", "on"},
+		{"autonomy", "grant", "b-1"},
+		{"autonomy", "revoke", "b-1"},
 	}
 	for _, layer := range []string{layerEnv, layerEnvLegacy} {
 		t.Run(layer, func(t *testing.T) {
@@ -59,7 +65,7 @@ func TestLayer2FenceRefusesOperatorAuthority(t *testing.T) {
 					t.Errorf("run(%q) = %v, want the operator fence", args, err)
 					continue
 				}
-				if !strings.Contains(err.Error(), "--by coordinator") {
+				if !strings.Contains(err.Error(), "as yourself (--by coordinator") {
 					t.Errorf("run(%q) refusal does not say what to do instead: %v", args, err)
 				}
 			}
@@ -86,6 +92,11 @@ func TestLayer2FenceAllows(t *testing.T) {
 		{"coordinator", "reply", "dlg-0123456789ab", "--status", "done", "--summary", "by alice's request"},
 		{"tell", "b-1", "--by alice is not a flag here"},
 		{"context"},
+		{"autonomy", "level"},
+		{"autonomy", "status"},
+		{"autonomy", "off"},
+		{"autonomy", "check", "b-1", "--class", "3"},
+		{"autonomy", "check", "b-1", "--action", "merge", "--probe"},
 	} {
 		if err := layer2OperatorFence(cfg, exec, args); err != nil {
 			t.Errorf("Layer 2 %q refused: %v", args, err)

@@ -15,7 +15,8 @@ import (
 // QUARTERMASTER_LAYER=exec (quartermaster-exec's environment also carries the
 // legacy QUARTERMASTER_COORDINATOR_LAYER=exec); with either set, the CLI
 // refuses --by <operator> on every command, and the commands that act as the
-// operator without a --by (focus, the board, job cancel's default). Like the
+// operator without a --by (focus, the board, job cancel's default, changing
+// the autonomy dial). Like the
 // control sockets, it is not a boundary against the same user: it keeps
 // Layer 2's own tool calls honest, and the guide tells it why.
 
@@ -31,6 +32,32 @@ func layer2Caller(getenv func(string) string) bool {
 // operator's focus key and their board, where every action is theirs.
 var layer2OperatorCommands = []string{"focus", "board"}
 
+// layer2AutonomyChange reports whether args (after "autonomy") change the
+// dial, which the CLI does as the operator: setting a level (`level N|-
+// ...`), turning autonomy back on, or granting or revoking (which also lifts
+// a breaker). Reading it, checking a step and `autonomy off` are not.
+func layer2AutonomyChange(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "on", "grant", "revoke":
+		return true
+	case "level", "status":
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case a == "--for" || a == "-for":
+				i++ // its value
+			case strings.HasPrefix(a, "-") && a != "-":
+			default:
+				return true // a level (or -) to set
+			}
+		}
+	}
+	return false
+}
+
 // layer2OperatorFence refuses, for a Layer 2 caller, a command line that
 // would act with the operator's authority. args are the command and its
 // arguments as quartermaster got them.
@@ -43,10 +70,13 @@ func layer2OperatorFence(cfg Config, getenv func(string) string, args []string) 
 	if slices.Contains(layer2OperatorCommands, args[0]) {
 		return fmt.Errorf("%w: `quartermaster %s` acts as %s (%s=%s); %s", errLayer2Operator, args[0], op, layerEnv, layerExec, how)
 	}
+	if args[0] == "autonomy" && layer2AutonomyChange(args[1:]) {
+		return fmt.Errorf("%w: `quartermaster autonomy %s` changes the dial as %s (%s=%s); only %s changes a level, from the desk session; run each step as yourself (--by coordinator, the default) within the level it has", errLayer2Operator, args[1], op, layerEnv, layerExec, op)
+	}
 	by, given := byFlagValue(args[1:])
 	if !given && len(args) > 1 && args[0] == "job" && args[1] == "cancel" {
 		// job cancel defaults to the operator.
-		return fmt.Errorf("%w: `quartermaster job cancel` without --by acts as %s; pass --by coordinator", errLayer2Operator, op)
+		return fmt.Errorf("%w: `quartermaster job cancel` without --by acts as %s; %s", errLayer2Operator, op, how)
 	}
 	if given && cfg.isOperator(by) {
 		return fmt.Errorf("%w: --by %s is refused under %s=%s, since every goal reaches Layer 2 relayed, never from %s; %s", errLayer2Operator, by, layerEnv, layerExec, op, how)

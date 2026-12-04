@@ -842,6 +842,9 @@ func tapLinksText(cfg Config, env promptEnv, id string, now time.Time) (string, 
 	if err := cfg.validateTap(); err != nil {
 		return "", err
 	}
+	if id == layer2Target {
+		return layer2TapLinksText(cfg, now)
+	}
 	p, _, a, perr := workerPrompt(env, id)
 	if perr != nil {
 		// No prompt waiting: a needs_me bead's OPTIONS question is the
