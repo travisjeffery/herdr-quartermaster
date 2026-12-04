@@ -18,6 +18,20 @@ devices = ["iphone181"]   # Tailscale node names allowed to tap (`tailscale stat
 
 With `[tap]` on, the ticker also serves a small HTTP endpoint bound to this
 machine's Tailscale IPv4 address (never `0.0.0.0`; no tailnet, no listener).
+
+The links it hands out name this machine by its Tailscale MagicDNS name —
+`Self.DNSName` from `tailscale status`, trailing dot trimmed, for example
+`http://host.example-tailnet.ts.net:8642/tap/<token>` — and fall back to the
+Tailscale IPv4 address (`http://100.64.1.2:8642/tap/<token>`) when MagicDNS
+is off for the tailnet or the name is empty or unavailable. The same holds for
+the Web Inbox URL, the links on inbox pages, and the links carried in events.
+The name changes only the host the URLs show: the listener still binds the
+IPv4 address alone, and who may connect is decided by the guards in "What
+makes a tap TJ's" below, never by the `Host` header (the endpoint has no
+`Host` check; a request on the name and one on the address are treated
+alike). The host is not part of a link's signature, so a link minted on the
+address before links named the MagicDNS host, or one opened with the host
+swapped, verifies the same.
 When a worker's parsed approval prompt reaches the inbox — after
 `prompt_debounce_seconds` (default 90) of it continuously showing, unless
 that knob is 0 — the event carries
@@ -56,7 +70,9 @@ The same Tailscale-bound tap server also hosts a persistent, mobile-first
 - **`GET /inbox.json`** returns the same live queues as JSON (keeping tool
   prompt hashes separate from `needs_me` question hashes, and never exposing
   `tap/secret`).
-- **`quartermaster tap url`** prints `http://<tailscale-ip>:<port>/inbox` when
+- **`quartermaster tap url`** prints `http://<magicdns-name>:<port>/inbox`
+  (for example `http://host.example-tailnet.ts.net:8642/inbox`), or
+  `http://<tailscale-ip>:<port>/inbox` when MagicDNS is unavailable, when
   `[tap]` is enabled with a valid `devices` allowlist and Tailscale resolves;
   it fails closed otherwise.
 
@@ -126,7 +142,7 @@ managing shared bearer tokens:
       "at": "2026-11-25T08:00:00Z",
       "title": "Quartermaster: needs_me",
       "body": "task-12: Approve staging rollout?",
-      "inbox_url": "http://100.64.1.2:8642/inbox",
+      "inbox_url": "http://host.example-tailnet.ts.net:8642/inbox",
       "items": [
         {
           "bead": "task-12",
@@ -356,6 +372,11 @@ for TJ, and a tap *is* TJ. The coordinator's own rules for answering
   is logged once at ticker start and the ticker runs without taps.
 - **Phone off the tailnet** (VPN off, another tailnet): links simply do not
   connect. Nothing falls back to a public address.
+- **Phone not using Tailscale DNS:** the MagicDNS name does not resolve on
+  a device whose Tailscale client has "Use Tailscale DNS" turned off. Turn
+  it on, or open the same path on the IPv4 address
+  (`http://<tailscale-ip>:<port>/…`): the host is not signed, so the link
+  still verifies there.
 - **Audit:** answered taps are journalled like every prompt answer; refused
   taps are journalled as `TAP REFUSED` with the bead (when the signature
   verified) and the reason. `tap/used.json` holds spent nonces until their

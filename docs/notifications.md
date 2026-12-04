@@ -94,7 +94,7 @@ versioned `version: 1` JSON envelope:
   "at": "2026-11-24T20:00:00Z",
   "title": "Quartermaster: PR merged",
   "body": "task-42: acme/app#42 merged — Add caching layer",
-  "inbox_url": "http://100.64.1.2:8642/inbox",
+  "inbox_url": "http://host.example-tailnet.ts.net:8642/inbox",
   "items": [
     {
       "bead": "task-42",

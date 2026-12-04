@@ -66,6 +66,158 @@ func testTapOwnIP(t *testing.T) {
 	t.Cleanup(func() { tapOwnIP = old })
 }
 
+// testTapOwnDNSName fakes this machine's MagicDNS lookup for one test.
+func testTapOwnDNSName(t *testing.T, name string, err error) {
+	t.Helper()
+	old := tapOwnDNSName
+	tapOwnDNSName = func() (string, error) { return name, err }
+	t.Cleanup(func() { tapOwnDNSName = old })
+}
+
+// Example MagicDNS name and tailnet address for tests of the link host.
+const (
+	tapTestDNSName = "host.example-tailnet.ts.net"
+	tapTestIP      = "100.64.1.2"
+)
+
+func TestParseTailscaleDNSName(t *testing.T) {
+	for _, tc := range []struct {
+		name, json, want, err string
+	}{
+		{"magicdns on", `{"Self":{"DNSName":"host.example-tailnet.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":true}}`, tapTestDNSName, ""},
+		{"uppercase and spaces", `{"Self":{"DNSName":" Host.Example-Tailnet.TS.net. "},"CurrentTailnet":{"MagicDNSEnabled":true}}`, tapTestDNSName, ""},
+		{"no trailing dot", `{"Self":{"DNSName":"host.example-tailnet.ts.net"}}`, tapTestDNSName, ""},
+		{"older tailscaled without CurrentTailnet", `{"Self":{"DNSName":"host.example-tailnet.ts.net."}}`, tapTestDNSName, ""},
+		{"magicdns off", `{"Self":{"DNSName":"host.example-tailnet.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":false}}`, "", "MagicDNS is off"},
+		{"empty name", `{"Self":{"DNSName":""},"CurrentTailnet":{"MagicDNSEnabled":true}}`, "", "no DNSName"},
+		{"only a dot", `{"Self":{"DNSName":"."},"CurrentTailnet":{"MagicDNSEnabled":true}}`, "", "no DNSName"},
+		{"missing name", `{"Self":{},"CurrentTailnet":{"MagicDNSEnabled":true}}`, "", "no DNSName"},
+		{"missing self", `{"CurrentTailnet":{"MagicDNSEnabled":true}}`, "", "no Self"},
+		{"single label", `{"Self":{"DNSName":"host."}}`, "", "not a hostname"},
+		{"ip literal", `{"Self":{"DNSName":"100.64.1.2"}}`, "", "not a hostname"},
+		{"url injection", `{"Self":{"DNSName":"evil.example/x?y=host.example-tailnet.ts.net."}}`, "", "not a hostname"},
+		{"port injection", `{"Self":{"DNSName":"host.example-tailnet.ts.net:1"}}`, "", "not a hostname"},
+		{"userinfo injection", `{"Self":{"DNSName":"a@host.example-tailnet.ts.net"}}`, "", "not a hostname"},
+		{"hyphen edge", `{"Self":{"DNSName":"-host.example-tailnet.ts.net"}}`, "", "not a hostname"},
+		{"empty label", `{"Self":{"DNSName":"host..ts.net"}}`, "", "not a hostname"},
+		{"not json", `nope`, "", "tailscale status"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseTailscaleDNSName([]byte(tc.json))
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) || got != "" {
+					t.Fatalf("= %q, %v; want error containing %q", got, err, tc.err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("= %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// Tap links, the Web Inbox URL and the base a tap server hands out name
+// the MagicDNS host, and fall back to the tailnet address without one.
+func TestTapURLsUseMagicDNSNameWithIPFallback(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	testTapOwnIP(t)
+	tapOwnIP = func() (string, error) { return tapTestIP, nil }
+	bash := screen(t, "claude-bash-4.txt")
+	p, _ := parsePrompt(bash)
+	cfg := Config{Tap: TapConfig{Enabled: true, Devices: []string{"iphone181"}}}
+	f := &fakePane{screens: []string{bash}}
+	for _, tc := range []struct {
+		name     string
+		dnsName  string
+		dnsErr   error
+		wantBase string
+	}{
+		{"magicdns name", tapTestDNSName, nil, "http://" + tapTestDNSName + ":8642"},
+		{"magicdns unavailable", "", errors.New("MagicDNS is off for this tailnet"), "http://" + tapTestIP + ":8642"},
+		{"empty name", "", nil, "http://" + tapTestIP + ":8642"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testTapOwnDNSName(t, tc.dnsName, tc.dnsErr)
+			if got, err := tapBaseURL(cfg.Tap); err != nil || got != tc.wantBase {
+				t.Errorf("tapBaseURL = %q, %v; want %q", got, err, tc.wantBase)
+			}
+			if got := tapBaseFor(tapTestIP, 8642); got != tc.wantBase {
+				t.Errorf("tapBaseFor = %q, want %q", got, tc.wantBase)
+			}
+			if got, err := tapInboxURL(cfg); err != nil || got != tc.wantBase+"/inbox" {
+				t.Errorf("tapInboxURL = %q, %v; want %q", got, err, tc.wantBase+"/inbox")
+			}
+			out, err := tapLinksText(cfg, f.env(), "backend-ab12", time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(out, tc.wantBase+"/tap/"); got != len(p.Options) {
+				t.Errorf("%d links on %s for %d options:\n%s", got, tc.wantBase, len(p.Options), out)
+			}
+			tk := Ticker{cfg: cfg, log: log.New(io.Discard, "", 0)}
+			if suffix := tk.tapEventSuffix(Thread{Bead: Bead{ID: "backend-ab12"}, Prompt: &p}); strings.Count(suffix, tc.wantBase+"/tap/") != len(p.Options) {
+				t.Errorf("event suffix = %q, want links on %s", suffix, tc.wantBase)
+			}
+		})
+	}
+	// A MagicDNS name never stands in for a missing tailnet address: no
+	// address, no listener and no links.
+	testTapOwnDNSName(t, tapTestDNSName, nil)
+	tapOwnIP = func() (string, error) { return "", errors.New("tailscale is down") }
+	if got, err := tapBaseURL(cfg.Tap); err == nil {
+		t.Errorf("tapBaseURL without a tailnet address = %q", got)
+	}
+	if got, err := tapInboxURL(cfg); err == nil {
+		t.Errorf("tapInboxURL without a tailnet address = %q", got)
+	}
+}
+
+// The host is not part of a tap link's signature: a link minted on the
+// tailnet address before links named the MagicDNS host still reviews and
+// answers, and so does one on the name, whichever host the request carries.
+func TestTapLinkWorksOnNameAndIPHost(t *testing.T) {
+	bash := screen(t, "claude-bash-4.txt")
+	p, _ := parsePrompt(bash)
+	const ipBase, nameBase = "http://" + tapTestIP + ":8642", "http://" + tapTestDNSName + ":8642"
+	for _, tc := range []struct{ name, minted, reviewed, answered string }{
+		{"pre-change IP link on the IP", ipBase, ipBase, ipBase},
+		{"pre-change IP link on the name", ipBase, nameBase, nameBase},
+		{"name link on the name", nameBase, nameBase, nameBase},
+		{"name link on the IP", nameBase, ipBase, ipBase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakePane{screens: []string{bash, screen(t, "claude-idle.txt")}}
+			s := testTapServer(t, f, "iphone181")
+			links, err := mintTapLinks(s.secret, tc.minted, "backend-ab12", p, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			link := links[0].URL
+			if !strings.HasPrefix(link, tc.minted+"/tap/") {
+				t.Fatalf("minted %q, want it on %s", link, tc.minted)
+			}
+			path := strings.TrimPrefix(link, tc.minted)
+			do := func(method, base string) (int, string) {
+				req := httptest.NewRequest(method, base+path, nil)
+				req.RemoteAddr = tapPhoneAddr
+				rec := httptest.NewRecorder()
+				s.handler().ServeHTTP(rec, req)
+				return rec.Code, rec.Body.String()
+			}
+			if code, body := do(http.MethodGet, tc.reviewed); code != http.StatusOK || !strings.Contains(body, "Answer 1. Yes") {
+				t.Fatalf("confirm on %s = %d %q", tc.reviewed, code, body)
+			}
+			if code, body := do(http.MethodPost, tc.answered); code != http.StatusOK || !strings.Contains(body, "Answered") {
+				t.Fatalf("answer on %s = %d %q", tc.answered, code, body)
+			}
+			if len(f.sent) != 1 || !slices.Equal(f.sent[0], []string{"1"}) {
+				t.Fatalf("sent %q", f.sent)
+			}
+		})
+	}
+}
+
 func TestTapTokenRoundTrip(t *testing.T) {
 	secret := []byte("0123456789abcdef0123456789abcdef")
 	now := time.Now()
@@ -348,6 +500,8 @@ func TestTapStartServerBindsOnlyTheTailnetAddress(t *testing.T) {
 		t.Fatal("the server bound an address this machine does not own")
 	}
 	tapOwnIP = func() (string, error) { return "127.0.0.1", nil }
+	// A MagicDNS name changes only the host links carry, never the bind.
+	testTapOwnDNSName(t, tapTestDNSName, nil)
 	ln, err := startTapServer(TapConfig{Enabled: true, Port: 0, Devices: []string{"iphone181"}}, f.env(), nil)
 	// Port 0 takes the default port, so this binds 127.0.0.1:8642 in the test
 	// only because tapOwnIP is faked; the point is it binds exactly that.
@@ -379,7 +533,7 @@ func TestTailscaleLocalAPIAndCLIFallback(t *testing.T) {
 				http.Error(w, "no node", http.StatusNotFound)
 			case "/localapi/v0/status":
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"TailscaleIPs":["fd7a:115c:a1e0::1","100.77.88.99"]}`))
+				_, _ = w.Write([]byte(`{"TailscaleIPs":["fd7a:115c:a1e0::1","100.77.88.99"],"Self":{"DNSName":"host.example-tailnet.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":true}}`))
 			default:
 				http.NotFound(w, r)
 			}
@@ -408,6 +562,9 @@ func TestTailscaleLocalAPIAndCLIFallback(t *testing.T) {
 	if err != nil || ip != "100.77.88.99" {
 		t.Fatalf("LocalAPI ip = %q, err=%v", ip, err)
 	}
+	if name, err := tailscaleDNSName(); err != nil || name != tapTestDNSName {
+		t.Fatalf("LocalAPI DNS name = %q, err=%v", name, err)
+	}
 	// Non-200 from live LocalAPI fails closed without invoking CLI.
 	if _, err := tailscaleWhois("100.99.99.99"); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
 		t.Fatalf("LocalAPI 404 err = %v, want HTTP 404", err)
@@ -419,6 +576,7 @@ func TestTailscaleLocalAPIAndCLIFallback(t *testing.T) {
 case "$1" in
   whois) echo '{"Node":{"Name":"cli-phone.example.ts.net."},"UserProfile":{"LoginName":"bob@example.com"}}' ;;
   ip) echo '100.64.1.2' ;;
+  status) [ "$2 $3" = "--json --peers=false" ] || exit 2; echo '{"Self":{"DNSName":"cli-host.example-tailnet.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":true}}' ;;
   *) exit 1 ;;
 esac
 `
@@ -432,5 +590,8 @@ esac
 	ipCLI, err := tailscaleIPv4()
 	if err != nil || ipCLI != "100.64.1.2" {
 		t.Fatalf("CLI fallback ip = %q, err=%v", ipCLI, err)
+	}
+	if name, err := tailscaleDNSName(); err != nil || name != "cli-host.example-tailnet.ts.net" {
+		t.Fatalf("CLI fallback DNS name = %q, err=%v", name, err)
 	}
 }
