@@ -12,8 +12,8 @@ router below needs pi 1.6 (virtual models).
 | | How |
 |---|---|
 | Start | `herdr agent start --kind pi`; herdr's own pi extension reports working, idle and blocked. |
-| Models | Workers `quartermaster/worker-auto`, coordinator `quartermaster/coordinator-auto`: quartermaster's pi virtual models, preferring `antigravity/gemini-4-neon-xhigh` first and failing over through `anthropic/claude-opus-5-5` / `anthropic/claude-fable-5-2` and `openai-codex/gpt-6.2-astra` on low provider quota or failover errors (below). `[agents.pi] args` and `coordinator_args` replace them; a physical `--model` opts out of routing. |
-| Model check | Before starting pi, quartermaster runs `pi --list-models <id>` (with the extensions the start will load, quartermaster's included, so the virtual models list) and, if the model isn't listed, `pi auth check --provider <p>`, and refuses with the fix. For a virtual model, at least one physical model in its ordered chain must be listed by pi; if none is usable, dispatch fails closed with actionable per-model errors before creating a worktree or claiming the bead. Neither command prints a credential. |
+| Models | Workers `quartermaster/worker-auto`, coordinator `quartermaster/coordinator-auto`: quartermaster's pi virtual models, preferring `antigravity/gemini-4-neon:xhigh` (Neon at `xhigh` thinking) first and failing over through `anthropic/claude-opus-5-5` / `anthropic/claude-fable-5-2` and `openai-codex/gpt-6.2-astra` on low provider quota or failover errors (below). `[agents.pi] args` and `coordinator_args` replace them; a physical `--model` opts out of routing. |
+| Model check | Before starting pi, quartermaster runs `pi --list-models <id>` (with the extensions the start will load, quartermaster's included, so the virtual models list) and refuses with the fix if the model isn't listed. When its provider lists other models, the provider is signed in, so the error says the id is not listed and names the provider's models (and the `:thinking` form when the id is a listed one with a level fused on by a hyphen, such as `-xhigh`); when the provider lists nothing, `pi auth check --provider <p>` tells a missing sign-in from a model pi doesn't know. For a virtual model, at least one physical model in its ordered chain must be listed by pi; if none is usable, dispatch fails closed with actionable per-model errors before creating a worktree or claiming the bead. Neither command prints a credential. |
 | Brief | Typed in with `herdr agent prompt`, as for Claude. pi has no SessionStart hook; the brief already says to run `bd prime` first. |
 | Prompts after the brief | Workers use their control socket (below), with the existing pane fallback. **Coordinator ticker notifications** use a separate authenticated, durable inbox channel, never terminal paste, even when the socket is absent. |
 | Ask-gates | A guarded command on `[agents.pi] ask` waits for `quartermaster answer` instead of blocking (below). The list starts empty. |
@@ -35,7 +35,7 @@ assistant messages record which one answered. One session, one worktree,
 any provider in the chain.
 
 - **Ordered physical model chains and per-model `:thinking` overrides.**
-  Both roles default to `antigravity/gemini-4-neon-xhigh` first, then fail
+  Both roles default to `antigravity/gemini-4-neon:xhigh` first, then fail
   over through Claude (`anthropic/claude-opus-5-5` for workers,
   `anthropic/claude-fable-5-2` for the coordinator) and OpenAI
   (`openai-codex/gpt-6.2-astra`). Entries in `[agents.pi]`
@@ -45,10 +45,11 @@ any provider in the chain.
   (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`), e.g.
   `anthropic/claude-opus-5-5:high`. Duplicate entries for the same
   canonical `provider/model` are deduplicated keeping the first
-  occurrence. Fixed-tier non-reasoning models such as
-  `antigravity/gemini-4-neon-xhigh` always receive `"off"`; reasoning
-  models use the chain entry's `:thinking` override when set, else the
-  selected session thinking level (`xhigh` unless the launch sets
+  occurrence. A thinking level is a suffix, not part of the id: pi lists
+  Neon once, as `antigravity/gemini-4-neon`, and the default chain runs it
+  at `xhigh` with `:xhigh`. Non-reasoning models always receive `"off"`;
+  reasoning models use the chain entry's `:thinking` override when set,
+  else the selected session thinking level (`xhigh` unless the launch sets
   another). Only physical models listed as available in pi are routed to
   (stripping `:thinking` during `pi --list-models` and registry lookup),
   so environments with a subset of providers work without extra
@@ -119,12 +120,12 @@ any provider in the chain.
 router_threshold = 20   # global percent provider headroom left: switch at or below
 router_recover = 30     # global percent: switch back at or above
 # router_worker_models = [
-#   "antigravity/gemini-4-neon-xhigh",
+#   "antigravity/gemini-4-neon:xhigh",
 #   "anthropic/claude-opus-5-5:high",
 #   "openai-codex/gpt-6.2-astra:xhigh",
 # ]
 # router_coordinator_models = [
-#   "antigravity/gemini-4-neon-xhigh",
+#   "antigravity/gemini-4-neon:xhigh",
 #   "anthropic/claude-fable-5-2:high",
 #   "openai-codex/gpt-6.2-astra:xhigh",
 # ]
@@ -327,7 +328,7 @@ MCP.
 ## Setup only you can do
 
 1. Configure at least one provider in the auto-model chain (all three for
-   full failover): the Antigravity bridge for `antigravity/gemini-4-neon-xhigh`,
+   full failover): the Antigravity bridge for `antigravity/gemini-4-neon`,
    `pi auth login anthropic` (account sign-in, or `--api-key`), and
    `pi auth login openai-codex`. Check with `pi --list-models` and
    `pi auth check --provider <p>` (`ready`). The model check refuses an

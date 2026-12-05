@@ -10,9 +10,9 @@
 //
 // Routing, at turn boundaries only:
 //   - Walk the role's ordered physical model chain (default: Antigravity
-//     Neon XHigh -> Claude -> OpenAI), deduplicated by canonical provider/id
-//     (first occurrence wins, preserving any :thinking override) and
-//     optionally filtered to models usable in pi.
+//     Neon at xhigh thinking -> Claude -> OpenAI), deduplicated by
+//     canonical provider/id (first occurrence wins, preserving any
+//     :thinking override) and optionally filtered to models usable in pi.
 //   - Each candidate is gated ONLY by its own provider's quota reading
 //     (known aliases: antigravity/* -> quota.antigravity, anthropic/* ->
 //     quota.claude, openai*/* -> quota.openai; any other provider key in
@@ -44,17 +44,17 @@ export function isValidThinkingLevel(v) {
 
 export const ROUTER_DEFAULTS = {
   worker_models: [
-    "antigravity/gemini-4-neon-xhigh",
+    "antigravity/gemini-4-neon:xhigh",
     "anthropic/claude-opus-5-5",
     "openai-codex/gpt-6.2-astra",
   ],
   coordinator_models: [
-    "antigravity/gemini-4-neon-xhigh",
+    "antigravity/gemini-4-neon:xhigh",
     "anthropic/claude-fable-5-2",
     "openai-codex/gpt-6.2-astra",
   ],
-  worker_model: "antigravity/gemini-4-neon-xhigh",
-  coordinator_model: "antigravity/gemini-4-neon-xhigh",
+  worker_model: "antigravity/gemini-4-neon:xhigh",
+  coordinator_model: "antigravity/gemini-4-neon:xhigh",
   fallback_model: "openai-codex/gpt-6.2-astra",
   threshold_pct: 20,
   recover_pct: 30,

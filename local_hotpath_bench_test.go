@@ -1022,7 +1022,7 @@ func BenchmarkLocalHotPathStateSaveDirtyTick(b *testing.B) {
 
 func BenchmarkLocalHotPathCheckPiVirtualModel(b *testing.B) {
 	cfg := defaultConfig()
-	noAgy := strings.ReplaceAll(piAutoListing, "antigravity    gemini-4-neon-xhigh   1M       65.5K    no        yes\n", "")
+	noAgy := strings.ReplaceAll(piAutoListing, piAutoListingAgyRow, "")
 	auto := []string{"--model", piWorkerVirtualModel, "-e", "/x/qm.ts"}
 	b.ReportAllocs()
 	b.ResetTimer()

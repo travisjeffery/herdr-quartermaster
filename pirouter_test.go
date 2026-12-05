@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +32,41 @@ func TestPiRouterDecisions(t *testing.T) {
 		t.Fatalf("router tests: %s", out)
 	}
 	t.Log(strings.TrimSpace(string(out)))
+}
+
+// The router extension's built-in defaults, used before router.json loads,
+// are the chains quartermaster writes into router.json.
+func TestPiRouterDefaultsMatchGo(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("no node")
+	}
+	abs, err := filepath.Abs(filepath.Join("pi", "router.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "const m = await import(" + strconv.Quote((&url.URL{Scheme: "file", Path: abs}).String()) + "); process.stdout.write(JSON.stringify(m.ROUTER_DEFAULTS));"
+	cmd := exec.Command("node", "--input-type=module", "-e", script)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("%s: %v", stderr.String(), err)
+	}
+	var ts piRouterConfig
+	if err := json.Unmarshal(out, &ts); err != nil {
+		t.Fatalf("ROUTER_DEFAULTS %s: %v", out, err)
+	}
+	gorc := defaultConfig().routerConfig()
+	if !slices.Equal(ts.WorkerModels, gorc.WorkerModels) || !slices.Equal(ts.CoordinatorModels, gorc.CoordinatorModels) ||
+		ts.WorkerModel != gorc.WorkerModel || ts.CoordinatorModel != gorc.CoordinatorModel || ts.FallbackModel != gorc.FallbackModel ||
+		ts.ThresholdPct != gorc.ThresholdPct || ts.RecoverPct != gorc.RecoverPct {
+		t.Errorf("router.ts defaults %+v, Go defaults %+v", ts, gorc)
+	}
+	if ts.WorkerModels[0] != "antigravity/gemini-4-neon:xhigh" || ts.CoordinatorModels[0] != "antigravity/gemini-4-neon:xhigh" ||
+		ts.WorkerModel != "antigravity/gemini-4-neon:xhigh" || ts.CoordinatorModel != "antigravity/gemini-4-neon:xhigh" {
+		t.Errorf("router.ts default Antigravity model = %+v", ts)
+	}
 }
 
 func TestQuotaSnapshot(t *testing.T) {
@@ -152,7 +189,7 @@ func TestWritePiRouterConfig(t *testing.T) {
 	agyLo, agyHi := 10.0, 25.0
 	anthLo := 15.0
 	cfg.Agents = map[string]AgentConfig{"pi": {
-		RouterWorkerModels:      []string{"antigravity/gemini-4-neon-xhigh", "anthropic/claude-opus-5-5:high", "anthropic/claude-opus-5-5:low"},
+		RouterWorkerModels:      []string{"antigravity/gemini-4-neon:xhigh", "anthropic/claude-opus-5-5:high", "anthropic/claude-opus-5-5:low"},
 		RouterCoordinatorModels: []string{"anthropic/claude-fable-5-2:medium", "openai-codex/gpt-6.2-astra:xhigh"},
 		RouterProviders: map[string]RouterProviderConfig{
 			"Antigravity": {Threshold: &agyLo, Recover: &agyHi},
@@ -165,7 +202,7 @@ func TestWritePiRouterConfig(t *testing.T) {
 	b, _ = os.ReadFile(path)
 	got = piRouterConfig{}
 	if err := json.Unmarshal(b, &got); err != nil ||
-		strings.Join(got.WorkerModels, ",") != "antigravity/gemini-4-neon-xhigh,anthropic/claude-opus-5-5:high" ||
+		strings.Join(got.WorkerModels, ",") != "antigravity/gemini-4-neon:xhigh,anthropic/claude-opus-5-5:high" ||
 		strings.Join(got.CoordinatorModels, ",") != "anthropic/claude-fable-5-2:medium,openai-codex/gpt-6.2-astra:xhigh" ||
 		len(got.Providers) != 2 ||
 		got.Providers["antigravity"].ThresholdPct != 10 || got.Providers["antigravity"].RecoverPct != 25 ||
@@ -183,7 +220,7 @@ func TestValidatePiRouter(t *testing.T) {
 	provLo, provHi, aboveGlobalRecover := 12.0, 22.0, 35.0
 	cfg.Agents = map[string]AgentConfig{"pi": {
 		RouterWorkerModels:      []string{piAntigravityModel, piWorkerModel + ":high", piFallbackModel + ":xhigh"},
-		RouterCoordinatorModels: []string{piAntigravityModel + ":off", piCoordinatorModel + ":minimal", piFallbackModel + ":low"},
+		RouterCoordinatorModels: []string{piModelBase(piAntigravityModel) + ":off", piCoordinatorModel + ":minimal", piFallbackModel + ":low"},
 		RouterThreshold:         &lo,
 		RouterRecover:           &hi,
 		RouterProviders: map[string]RouterProviderConfig{
@@ -265,7 +302,7 @@ func TestTickerHotReloadPiRouterConfig(t *testing.T) {
 	writeCfg(`repo = "/tmp/test-repo"
 
 [agents.pi]
-router_worker_models = ["antigravity/gemini-4-neon-xhigh", "anthropic/claude-opus-5-5:high"]
+router_worker_models = ["antigravity/gemini-4-neon:xhigh", "anthropic/claude-opus-5-5:high"]
 router_threshold = 20
 router_recover = 30
 `)
@@ -293,7 +330,7 @@ router_recover = 30
 	}
 
 	got1 := readRouter()
-	if !slices.Equal(got1.WorkerModels, []string{"antigravity/gemini-4-neon-xhigh", "anthropic/claude-opus-5-5:high"}) {
+	if !slices.Equal(got1.WorkerModels, []string{"antigravity/gemini-4-neon:xhigh", "anthropic/claude-opus-5-5:high"}) {
 		t.Fatalf("initial router.json = %+v", got1)
 	}
 
@@ -451,7 +488,7 @@ level = 4
 router_worker_model = "anthropic/claude-opus-5-5"
 router_coordinator_model = "anthropic/claude-fable-5-2"
 `
-	migrated, cleared, err := updateRouterModelsTOML(withLegacy, "worker", []string{"antigravity/gemini-4-neon-xhigh", "anthropic/claude-opus-5-5:high"})
+	migrated, cleared, err := updateRouterModelsTOML(withLegacy, "worker", []string{"antigravity/gemini-4-neon:xhigh", "anthropic/claude-opus-5-5:high"})
 	if err != nil || !cleared {
 		t.Fatalf("legacy migration: err=%v cleared=%v", err, cleared)
 	}
@@ -583,7 +620,7 @@ recover = 25
 	if err := routerSet("worker", []string{
 		"openai-codex/gpt-6.2-astra:xhigh",
 		"anthropic/claude-opus-5-5:high",
-		"antigravity/gemini-4-neon-xhigh",
+		"antigravity/gemini-4-neon:xhigh",
 	}, now, &out); err != nil {
 		t.Fatalf("router set worker failed: %v", err)
 	}
@@ -611,7 +648,7 @@ recover = 25
 	wantWorkers := []string{
 		"openai-codex/gpt-6.2-astra:xhigh",
 		"anthropic/claude-opus-5-5:high",
-		"antigravity/gemini-4-neon-xhigh",
+		"antigravity/gemini-4-neon:xhigh",
 	}
 	if !slices.Equal(reloaded.Agents["pi"].RouterWorkerModels, wantWorkers) || reloaded.Agents["pi"].RouterWorkerModel != "" {
 		t.Fatalf("reloaded pi config = %+v", reloaded.Agents["pi"])
@@ -623,7 +660,7 @@ recover = 25
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "router.json: in sync") ||
-		!strings.Contains(out.String(), "openai-codex/gpt-6.2-astra:xhigh -> anthropic/claude-opus-5-5:high -> antigravity/gemini-4-neon-xhigh") {
+		!strings.Contains(out.String(), "openai-codex/gpt-6.2-astra:xhigh -> anthropic/claude-opus-5-5:high -> antigravity/gemini-4-neon:xhigh") {
 		t.Errorf("status after set =\n%s", out.String())
 	}
 

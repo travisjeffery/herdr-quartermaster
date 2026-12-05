@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -77,11 +79,14 @@ func TestCheckPiModel(t *testing.T) {
 	}
 }
 
+// piAutoListingAgyRow is pi's row for the default chain's Antigravity model:
+// the tierless id, listed once, with thinking levels chosen by a :suffix.
+const piAutoListingAgyRow = "antigravity    gemini-4-neon         1M       65.5K    yes       yes\n"
+
 const piAutoListing = `provider       model                 context  max-out  thinking  images
 quartermaster  worker-auto           272K     65.5K    yes       yes
 quartermaster  coordinator-auto      272K     65.5K    yes       yes
-antigravity    gemini-4-neon-xhigh   1M       65.5K    no        yes
-anthropic      claude-opus-5-5       1M       128K     yes       yes
+` + piAutoListingAgyRow + `anthropic      claude-opus-5-5       1M       128K     yes       yes
 anthropic      claude-fable-5-2      1M       128K     yes       yes
 openai-codex   gpt-6.2-astra         272K     128K     yes       yes
 `
@@ -98,7 +103,7 @@ func TestCheckPiVirtualModel(t *testing.T) {
 	}
 	// Subset: Claude + OpenAI without Antigravity bridge still passes in a single --list-models call.
 	calls = nil
-	noAgy := strings.ReplaceAll(piAutoListing, "antigravity    gemini-4-neon-xhigh   1M       65.5K    no        yes\n", "")
+	noAgy := strings.ReplaceAll(piAutoListing, piAutoListingAgyRow, "")
 	if err := cfg.checkPiModel(fakePi(noAgy, 0, &calls), auto, "worker"); err != nil {
 		t.Fatalf("virtual model without Antigravity bridge: %v", err)
 	}
@@ -106,7 +111,7 @@ func TestCheckPiVirtualModel(t *testing.T) {
 		t.Errorf("virtual model fallback should invoke --list-models once, got %q", calls)
 	}
 	// Subset: Antigravity alone (when Claude and OpenAI are unavailable) still passes.
-	onlyAgy := "provider       model                 context  max-out  thinking  images\nquartermaster  worker-auto           272K     65.5K    yes       yes\nantigravity    gemini-4-neon-xhigh   1M       65.5K    no        yes\n"
+	onlyAgy := "provider       model                 context  max-out  thinking  images\nquartermaster  worker-auto           272K     65.5K    yes       yes\n" + piAutoListingAgyRow
 	if err := cfg.checkPiModel(fakePi(onlyAgy, 1, &calls), auto, "worker"); err != nil {
 		t.Fatalf("virtual model with only Antigravity listed: %v", err)
 	}
@@ -124,7 +129,7 @@ func TestCheckPiVirtualModel(t *testing.T) {
 	// No physical model in the chain is usable: fail closed with actionable errors.
 	onlyVirtual := "provider       model             context  max-out  thinking  images\nquartermaster  worker-auto       272K     65.5K    yes       yes\n"
 	err = cfg.checkPiModel(fakePi(onlyVirtual, 1, &calls), auto, "worker")
-	if err == nil || !strings.Contains(err.Error(), "no usable physical model") || !strings.Contains(err.Error(), "antigravity/gemini-4-neon-xhigh") || !strings.Contains(err.Error(), "pi auth login anthropic") {
+	if err == nil || !strings.Contains(err.Error(), "no usable physical model") || !strings.Contains(err.Error(), piAntigravityModel) || !strings.Contains(err.Error(), "pi auth login anthropic") {
 		t.Fatalf("virtual model with no usable physical model: %v", err)
 	}
 	// A configured chain with no usable model fails closed naming it.
@@ -150,7 +155,187 @@ func TestCheckPiVirtualModel(t *testing.T) {
 	}
 }
 
+// piAntigravityListing is what pi lists for the Antigravity provider: Neon
+// under its tierless id only, so the thinking level is a :suffix.
+const piAntigravityListing = `provider     model                          context  max-out  thinking  images
+antigravity  claude-opus-5-5                1M       65.5K    yes       yes
+antigravity  gemini-4-carbon                1M       65.5K    yes       yes
+antigravity  gemini-4-hydrogen              1M       65.5K    yes       yes
+antigravity  gemini-4-neon                  1M       65.5K    yes       yes
+anthropic    claude-opus-5-5                1M       128K     yes       yes
+`
+
+// fakePiSearch answers like pi: `--list-models <search>` prints the rows
+// whose "provider id" contains search (pi's fuzzy match, simplified), or
+// `No models matching "<search>"`; a bare --list-models prints every row;
+// auth check exits authCode.
+func fakePiSearch(listing string, authCode int, calls *[]string) piRunner {
+	return func(args ...string) ([]byte, int, error) {
+		*calls = append(*calls, strings.Join(args, " "))
+		i := slices.Index(args, "--list-models")
+		if i < 0 {
+			return nil, authCode, nil
+		}
+		if i+1 >= len(args) {
+			return []byte(listing), 0, nil
+		}
+		search := args[i+1]
+		header, rows, _ := strings.Cut(listing, "\n")
+		var out strings.Builder
+		for _, row := range strings.SplitAfter(rows, "\n") {
+			if f := strings.Fields(row); len(f) >= 2 && strings.Contains(f[0]+" "+f[1], search) {
+				out.WriteString(row)
+			}
+		}
+		if out.Len() == 0 {
+			return []byte("No models matching \"" + search + "\"\n"), 0, nil
+		}
+		return []byte(header + "\n" + out.String()), 0, nil
+	}
+}
+
+// A model id pi doesn't list, from a provider that lists others, is a wrong
+// id, not a missing sign-in: the error says it is not listed and names what
+// the provider lists, even though `pi auth check` reports the provider not
+// ready (as it can for a provider an extension or bridge supplies).
+func TestCheckPiModelNotListed(t *testing.T) {
+	cfg := defaultConfig()
+	var calls []string
+	err := cfg.checkPiModel(fakePiSearch(piAntigravityListing, 1, &calls), []string{"--model", "antigravity/gemini-4-neon-xhigh"}, "worker")
+	if err == nil {
+		t.Fatal("an unlisted id passed")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"antigravity/gemini-4-neon-xhigh is not listed",
+		"antigravity/gemini-4-neon for antigravity",
+		"antigravity/gemini-4-carbon",
+		"name it antigravity/gemini-4-neon:xhigh",
+		"[agents.pi] args",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error lacks %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "no credentials") || strings.Contains(msg, "anthropic/") {
+		t.Errorf("error blames credentials or names another provider's models: %s", msg)
+	}
+	if !slices.Equal(calls, []string{"--list-models gemini-4-neon-xhigh", "--list-models antigravity"}) {
+		t.Errorf("calls = %q", calls)
+	}
+
+	// The tierless id with a thinking suffix is the listed model.
+	calls = nil
+	if err := cfg.checkPiModel(fakePiSearch(piAntigravityListing, 1, &calls), []string{"--model", piAntigravityModel}, "coordinator"); err != nil {
+		t.Fatalf("%s: %v", piAntigravityModel, err)
+	}
+
+	// A coordinator's error names its own setting; an id with no fused
+	// thinking level gets no suffix hint.
+	err = cfg.checkPiModel(fakePiSearch(piAntigravityListing, 1, &calls), []string{"--model", "antigravity/gemini-5"}, "coordinator")
+	if err == nil || !strings.Contains(err.Error(), "is not listed") || !strings.Contains(err.Error(), "coordinator_args") || strings.Contains(err.Error(), "name it") {
+		t.Errorf("coordinator not-listed error: %v", err)
+	}
+
+	// Nothing listed for the provider and pi auth check failing: still a
+	// missing sign-in.
+	calls = nil
+	err = cfg.checkPiModel(fakePiSearch("provider  model  context  max-out  thinking  images\n", 1, &calls), []string{"--model", "antigravity/gemini-4-neon-xhigh"}, "worker")
+	if err == nil || !strings.Contains(err.Error(), "no credentials for antigravity") || !strings.Contains(err.Error(), "pi auth login antigravity") || strings.Contains(err.Error(), "not listed") {
+		t.Fatalf("missing sign-in: %v", err)
+	}
+	if !slices.Contains(calls, "auth check --provider antigravity") {
+		t.Errorf("no auth check: %q", calls)
+	}
+	// The provider lists nothing and is signed in: pi has no such model.
+	err = cfg.checkPiModel(fakePiSearch(piAntigravityListing, 0, &calls), []string{"--model", "meta/muse-wonder-full-1.0"}, "worker")
+	if err == nil || !strings.Contains(err.Error(), "no model meta/muse-wonder-full-1.0") {
+		t.Fatalf("unknown model: %v", err)
+	}
+	// pi failing on the provider search falls back to the auth check.
+	failSearch := func(args ...string) ([]byte, int, error) {
+		if slices.Contains(args, "--list-models") && slices.Contains(args, "antigravity") {
+			return nil, 0, errors.New("exec: killed")
+		}
+		return fakePiSearch(piAntigravityListing, 1, &calls)(args...)
+	}
+	if err := cfg.checkPiModel(failSearch, []string{"--model", "antigravity/gemini-4-neon-xhigh"}, "worker"); err == nil || !strings.Contains(err.Error(), "no credentials for antigravity") {
+		t.Errorf("provider search failing: %v", err)
+	}
+	for _, c := range calls {
+		if strings.Contains(c, "print-") {
+			t.Fatalf("read a credential: %q", c)
+		}
+	}
+}
+
+// A virtual model whose chain has no usable model says, per entry, that an
+// id is not listed where its provider lists others, and blames credentials
+// only for a provider that lists nothing.
+func TestCheckPiVirtualModelNotListed(t *testing.T) {
+	cfg := defaultConfig()
+	auto := []string{"--model", piWorkerVirtualModel, "-e", "/x/quartermaster.ts"}
+	listing := "provider       model             context  max-out  thinking  images\nquartermaster  worker-auto       272K     65.5K    yes       yes\nantigravity    gemini-4-carbon   1M       65.5K    yes       yes\n"
+	var calls []string
+	err := cfg.checkPiModel(fakePiSearch(listing, 1, &calls), auto, "worker")
+	if err == nil {
+		t.Fatal("no usable chain model passed")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, piAntigravityModel+": the worker model antigravity/gemini-4-neon is not listed by pi, which lists antigravity/gemini-4-carbon for antigravity") ||
+		!strings.Contains(msg, "no credentials for anthropic") || !strings.Contains(msg, "no credentials for openai-codex") ||
+		strings.Contains(msg, "no credentials for antigravity") {
+		t.Errorf("chain error = %s", msg)
+	}
+	if slices.Contains(calls, "auth check --provider antigravity") {
+		t.Errorf("checked credentials for a provider that lists models: %q", calls)
+	}
+	// A configured chain naming the tiered id points at the tierless one.
+	cfg.Agents = map[string]AgentConfig{"pi": {RouterWorkerModels: []string{"antigravity/gemini-4-neon-xhigh"}}}
+	err = cfg.checkPiModel(fakePiSearch("provider       model             context  max-out  thinking  images\nquartermaster  worker-auto       272K     65.5K    yes       yes\n"+piAutoListingAgyRow, 1, &calls), auto, "worker")
+	if err == nil || !strings.Contains(err.Error(), "is not listed") || !strings.Contains(err.Error(), "name it antigravity/gemini-4-neon:xhigh") || strings.Contains(err.Error(), "no credentials") {
+		t.Errorf("configured tiered id: %v", err)
+	}
+}
+
+func TestPiModelListing(t *testing.T) {
+	l := parsePiListing([]byte(piAntigravityListing + "No models matching \"x\"\n"))
+	if got := l.providerModels("antigravity"); !slices.Equal(got, []string{"antigravity/claude-opus-5-5", "antigravity/gemini-4-carbon", "antigravity/gemini-4-hydrogen", "antigravity/gemini-4-neon"}) {
+		t.Errorf("antigravity models = %q", got)
+	}
+	if l.has("provider", "model") || len(l.providerModels("provider")) != 0 || len(l.providerModels("")) != 0 {
+		t.Error("the header row is a model")
+	}
+	var many []string
+	for i := range piModelListMax + 2 {
+		many = append(many, fmt.Sprintf("p/m%d", i))
+	}
+	if got := formatPiModelList("p", many); !strings.HasSuffix(got, "p/m9 and 2 more (`pi --list-models p`)") || strings.Contains(got, "p/m10") {
+		t.Errorf("capped list = %q", got)
+	}
+	if got := formatPiModelList("p", many[:2]); got != "p/m0, p/m1" {
+		t.Errorf("short list = %q", got)
+	}
+	for model, want := range map[string]string{
+		"antigravity/gemini-4-neon-xhigh": "name it antigravity/gemini-4-neon:xhigh",
+		"antigravity/gemini-4-neon-high":  "name it antigravity/gemini-4-neon:high",
+		"antigravity/gemini-4-neon-turbo": "",
+		"antigravity/gemini-5-xhigh":      "",
+	} {
+		if got := piThinkingSuffixHint(model, l.providerModels("antigravity")); (want == "") != (got == "") || !strings.Contains(got, want) {
+			t.Errorf("hint(%s) = %q, want %q", model, got, want)
+		}
+	}
+}
+
 func TestPiDefaults(t *testing.T) {
+	if piAntigravityModel != "antigravity/gemini-4-neon:xhigh" {
+		t.Errorf("default Antigravity model = %q", piAntigravityModel)
+	}
+	rc := defaultConfig().routerConfig()
+	if rc.WorkerModels[0] != piAntigravityModel || rc.CoordinatorModels[0] != piAntigravityModel || rc.WorkerModel != piAntigravityModel || rc.CoordinatorModel != piAntigravityModel {
+		t.Errorf("default router chains = %+v", rc)
+	}
 	cfg := defaultConfig()
 	if got := strings.Join(cfg.agentArgs("pi", false), " "); got != "--approve --model quartermaster/worker-auto" {
 		t.Errorf("worker args = %q", got)
