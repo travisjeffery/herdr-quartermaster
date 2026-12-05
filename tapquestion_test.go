@@ -224,8 +224,14 @@ func TestTapAnswersQuestionEndToEnd(t *testing.T) {
 		t.Errorf("the worker prompt reads as an automated notice, which approves nothing: %q", f.told[0])
 	}
 	recs, err := readJournal(time.Time{})
-	if err != nil || len(recs) != 1 || recs[0].Kind != journalNeedsMe || recs[0].Text != want {
+	if err != nil || len(recs) != 2 || recs[0].Kind != journalNeedsMe || recs[0].Text != want {
 		t.Fatalf("journal = %+v, err %v", recs, err)
+	}
+	// The second record is the decision.answered event, carrying the
+	// device attestation.
+	if recs[1].Kind != journalQMP || recs[1].Action != qmpEventDecisionAnswered ||
+		!strings.Contains(recs[1].Text, `"level":"device"`) || !strings.Contains(recs[1].Text, `"device":"iphone181"`) {
+		t.Fatalf("answered event = %+v", recs[1])
 	}
 	// The answered block is history now: it no longer parses as live.
 	if _, ok := parseNeedsMeQuestion(f.bead.Notes); ok {

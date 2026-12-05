@@ -22,15 +22,22 @@ import (
 // and its append-only milestone log at <state dir>/cards/<bead>/milestones.jsonl.
 // Question cards mirror the QUESTION:/OPTIONS:/CLASS: bead-note convention and
 // compute their Hash through parseNeedsMeQuestion so approval taps and web views
-// share one identity for a live question.
+// share one identity for a live question. Asking one opens (or dedupes,
+// revises or supersedes) the bead's decision record (decisions.go), whose
+// id, rev and option ids the card carries.
 
 const cardSchemaVersion = 1
 
 type QuestionCard struct {
-	Version        int                 `json:"version"`
-	Bead           string              `json:"bead"`
-	CreatedAt      time.Time           `json:"created_at"`
-	Hash           string              `json:"hash"`
+	Version   int       `json:"version"`
+	Bead      string    `json:"bead"`
+	CreatedAt time.Time `json:"created_at"`
+	Hash      string    `json:"hash"`
+	// DecisionID and Rev name the decision record the card asked, and
+	// ExpiresAt its deadline when it has one.
+	DecisionID     string              `json:"decision_id,omitempty"`
+	Rev            int                 `json:"rev,omitempty"`
+	ExpiresAt      *time.Time          `json:"expires_at,omitempty"`
 	Question       string              `json:"question"`
 	Details        string              `json:"details,omitempty"`
 	Critical       bool                `json:"critical"`
@@ -47,6 +54,9 @@ type CardRecommendation struct {
 }
 
 type CardOption struct {
+	// ID is the option's frozen id: the asker's (^[a-z][a-z0-9_-]{0,23}$),
+	// or o<number> when it gives none.
+	ID          string `json:"id,omitempty"`
 	Number      int    `json:"number"`
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
@@ -108,6 +118,9 @@ type cardEnv struct {
 	note      func(id, text string) error
 	setStatus func(id, status string) error
 	now       func() time.Time
+	// getenv is the environment the asker is stamped from (who asked:
+	// a bead's worker, the coordinator); nil reads the process's.
+	getenv func(string) string
 }
 
 func liveCardEnv() cardEnv {
@@ -117,7 +130,19 @@ func liveCardEnv() cardEnv {
 		note:      bd.Note,
 		setStatus: bd.SetStatus,
 		now:       time.Now,
+		getenv:    os.Getenv,
 	}
+}
+
+func (e cardEnv) env() func(string) string {
+	if e.getenv != nil {
+		return e.getenv
+	}
+	return decisionGetenv
+}
+
+func (e cardEnv) beadEnv() decisionBeadEnv {
+	return decisionBeadEnv{show: e.show, note: e.note, setStatus: e.setStatus}
 }
 
 func (e cardEnv) clock() time.Time {
@@ -236,9 +261,12 @@ func clearQuestionCard(bead string) error {
 	return nil
 }
 
-// questionCardLive reports whether card still matches bead b's live needs_me
-// question note. When a bead leaves needs_me or its note hash no longer matches,
-// callers treat the card as stale/superseded.
+// questionCardLive reports whether card still asks bead b's live needs_me
+// question. A card with a decision record is live while that record is open
+// at the card's rev and the bead waits on it, whatever notes followed it; a
+// later QUESTION/OPTIONS block, an answer, or the bead leaving needs_me
+// makes it stale. A card without one (asked before records) is live while
+// the bead's notes end in its question.
 func questionCardLive(card QuestionCard, b Bead) (bool, string) {
 	if card.Bead != "" && b.ID != "" && card.Bead != b.ID {
 		return false, fmt.Sprintf("card bead %s does not match %s", card.Bead, b.ID)
@@ -248,6 +276,26 @@ func questionCardLive(card QuestionCard, b Bead) (bool, string) {
 	}
 	if pendingCommand(b.Notes) != "" {
 		return false, "bead is waiting on a RUN command"
+	}
+	if card.DecisionID != "" {
+		if r, err := readDecision(b.ID, card.DecisionID); err == nil {
+			switch {
+			case r.State != decisionStateOpen:
+				return false, fmt.Sprintf("decision %s is %s", r.ID, r.State)
+			case r.LegacyHash != card.Hash:
+				return false, fmt.Sprintf("decision %s is at rev %d [%s], not the card's [%s]", r.ID, r.Rev, r.LegacyHash, card.Hash)
+			case r.Anchor.holds(b.Notes):
+				switch act, q, _ := recordTail(*r, b.Notes); act {
+				case tailNewAsk:
+					return false, fmt.Sprintf("note question hash [%s] does not match card hash [%s]", q.Hash, card.Hash)
+				case tailClosed:
+					return false, "the notes record an answer or close past the card's question"
+				}
+				return true, ""
+			}
+			// The notes were rewritten under the record: what they ask
+			// now decides, as for a card without one.
+		}
 	}
 	q, ok := parseNeedsMeQuestion(b.Notes)
 	if !ok {
@@ -433,8 +481,17 @@ func formatCardEvidenceLine(ev *CardEvidence) string {
 }
 
 type questionCardInput struct {
-	Version        int                 `json:"version,omitempty"`
-	Bead           string              `json:"bead,omitempty"`
+	Version int    `json:"version,omitempty"`
+	Bead    string `json:"bead,omitempty"`
+	// Key is an idempotency key: the same key and card again returns the
+	// first result, the same key with another card is key_conflict.
+	Key string `json:"key,omitempty"`
+	// ExpiresAt (RFC 3339) is when the question stops being answerable;
+	// Binding is what an answer authorizes beyond the words (a plan digest
+	// on a target). The decision expires at the earlier of ExpiresAt and
+	// Binding.ValidUntil, and expiry never selects an option.
+	ExpiresAt      string              `json:"expires_at,omitempty"`
+	Binding        *decisionBinding    `json:"binding,omitempty"`
 	Question       string              `json:"question"`
 	Details        string              `json:"details,omitempty"`
 	Critical       bool                `json:"critical,omitempty"`
@@ -479,6 +536,18 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 		return QuestionCard{}, "", fmt.Errorf("options must contain 2-%d items, got %d", maxQuestionOptions, len(in.Options))
 	}
 	opts := make([]CardOption, len(in.Options))
+	ids := map[string]bool{}
+	for i, o := range in.Options {
+		if id := strings.TrimSpace(o.ID); id != "" {
+			if !decisionOptionIDRE.MatchString(id) {
+				return QuestionCard{}, "", fmt.Errorf("option %d id %q must match %s", i+1, id, decisionOptionIDRE)
+			}
+			if ids[id] {
+				return QuestionCard{}, "", fmt.Errorf("option id %q is used twice", id)
+			}
+			ids[id] = true
+		}
+	}
 	allUnnumbered := true
 	for _, o := range in.Options {
 		if o.Number != 0 {
@@ -505,7 +574,16 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 			}
 			maxOptClass = max(maxOptClass, *o.Class)
 		}
+		id := strings.TrimSpace(o.ID)
+		if id == "" {
+			id = fmt.Sprintf("o%d", num)
+			if ids[id] {
+				return QuestionCard{}, "", fmt.Errorf("option %d's default id %q is another option's id; give every option an id", num, id)
+			}
+			ids[id] = true
+		}
 		opts[i] = CardOption{
+			ID:          id,
 			Number:      num,
 			Label:       label,
 			Description: strings.TrimSpace(o.Description),
@@ -609,46 +687,171 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 // writeQuestionCard validates, writes question.json atomically, mirrors the
 // hash-compatible QUESTION:/OPTIONS:/CLASS: bead note, sets needs_me, and journals it.
 func writeQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInput, iacPreviewPath, iacTarget, iacExpect string) (QuestionCard, error) {
+	out, err := askQuestionCard(cfg, env, bead, in, iacPreviewPath, iacTarget, iacExpect)
+	return out.QuestionCard, err
+}
+
+// cardAskOutput is what card ask returns: the card, with its decision's
+// id and rev, and what the ask did to the bead's open question.
+type cardAskOutput struct {
+	QuestionCard
+	Outcome    string `json:"outcome"`
+	Raised     int    `json:"raised"`
+	Supersedes string `json:"supersedes,omitempty"`
+	Warning    string `json:"warning,omitempty"`
+	// Deduped is set when the same key and card was asked before and this
+	// is that ask's result.
+	Deduped bool `json:"deduped,omitempty"`
+}
+
+// cardDecisionTerms reads the card input's deadline and binding. The
+// decision expires at the earlier of expires_at and the binding's
+// valid_until; a deadline already past is refused.
+func cardDecisionTerms(in questionCardInput, card QuestionCard, now time.Time) (*decisionBinding, *time.Time, error) {
+	var expires *time.Time
+	if s := strings.TrimSpace(in.ExpiresAt); s != "" {
+		t, err := qmpParseTime("expires_at", s)
+		if err != nil {
+			return nil, nil, err
+		}
+		expires = &t
+	}
+	binding := in.Binding
+	if binding != nil {
+		cp := *binding
+		cp.Kind, cp.Target, cp.Digest = strings.TrimSpace(cp.Kind), strings.TrimSpace(cp.Target), strings.TrimSpace(cp.Digest)
+		if cp.Kind == "" {
+			return nil, nil, errors.New("binding.kind is required (plan, iac_plan, grant ...)")
+		}
+		if cp.ValidUntil != nil {
+			v := cp.ValidUntil.UTC()
+			cp.ValidUntil = &v
+			if expires == nil || v.Before(*expires) {
+				expires = &v
+			}
+		}
+		binding = &cp
+	} else if card.Evidence != nil && card.Evidence.PlanDigest != "" {
+		// An approval of a checked plan authorizes that plan: a new
+		// digest is a new decision, not a rewording.
+		target := ""
+		if card.Evidence.IAC != nil {
+			target = card.Evidence.IAC.Target
+		}
+		binding = &decisionBinding{Kind: "plan", Target: target, Digest: card.Evidence.PlanDigest}
+	}
+	if expires != nil && !expires.After(now) {
+		return nil, nil, fmt.Errorf("the question would expire at %s, which is not after now (%s)", expires.Format(time.RFC3339), now.UTC().Format(time.RFC3339))
+	}
+	return binding, expires, nil
+}
+
+// askQuestionCard is card ask: it builds the card and its note, then asks
+// the bead's decision under the bead's lock. A first ask opens a decision;
+// the same card again (after whitespace) dedupes, changing nothing; new
+// words with the same options revise it (same id, next rev); new options,
+// class or binding supersede it with a new id. Only the asker, the
+// coordinator or the operator may revise or supersede: anyone else gets
+// decision_already_open. Opening, revising and superseding write
+// question.json, the note exactly as before, needs_me, and the journal line.
+func askQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInput, iacPreviewPath, iacTarget, iacExpect string) (cardAskOutput, error) {
 	if env.show != nil {
 		b, err := env.show(bead)
 		if err != nil {
-			return QuestionCard{}, err
+			return cardAskOutput{}, err
 		}
 		if b.Status == StatusClosed {
-			return QuestionCard{}, fmt.Errorf("%s is closed", bead)
+			return cardAskOutput{}, fmt.Errorf("%s is closed", bead)
 		}
 	}
 	now := env.clock()
 	card, note, err := buildQuestionCard(cfg, bead, in, iacPreviewPath, iacTarget, iacExpect, now)
 	if err != nil {
-		return QuestionCard{}, err
+		return cardAskOutput{}, err
 	}
-	p, err := questionCardPath(bead)
+	if err := qmpCheckKey(in.Key); err != nil {
+		return cardAskOutput{}, err
+	}
+	legacy, _ := parseNeedsMeQuestion(note) // buildQuestionCard checked it parses
+	binding, expires, err := cardDecisionTerms(in, card, now)
 	if err != nil {
-		return QuestionCard{}, err
+		return cardAskOutput{}, err
 	}
-	data, err := json.MarshalIndent(card, "", "  ")
-	if err != nil {
-		return QuestionCard{}, err
+	spec := decisionAskSpec{
+		Card: card, Note: note, Legacy: legacy, Binding: binding, ExpiresAt: expires,
+		Asker: qmpLocalActor(cfg, env.env(), "", qmpViaCLI, nil),
 	}
-	if err := writeAtomicPrivate(p, append(data, '\n')); err != nil {
-		return QuestionCard{}, err
+	ask := func(string) (cardAskOutput, error) { return askQuestionCardLocked(env, spec, now) }
+	if in.Key == "" {
+		return ask("")
 	}
-	if env.note != nil {
-		if err := env.note(bead, note); err != nil {
-			return card, fmt.Errorf("question card written, but noting %s failed: %w", bead, err)
+	keyed := in
+	keyed.Key = ""
+	req := struct {
+		Key     string            `json:"key"`
+		Bead    string            `json:"bead"`
+		Card    questionCardInput `json:"card"`
+		Preview string            `json:"iac_preview,omitempty"`
+		Target  string            `json:"iac_target,omitempty"`
+		Expect  string            `json:"iac_expect,omitempty"`
+	}{in.Key, bead, keyed, iacPreviewPath, iacTarget, iacExpect}
+	out, deduped, err := qmpIdempotent(qmpFamilyDecisionAsk, in.Key, req, "", now, ask)
+	if deduped {
+		out.Deduped, out.Outcome = true, decisionOutcomeDeduped
+	}
+	return out, err
+}
+
+func askQuestionCardLocked(env cardEnv, spec decisionAskSpec, now time.Time) (cardAskOutput, error) {
+	card := spec.Card
+	bead := card.Bead
+	var out cardAskOutput
+	err := withDecisionLock(bead, func() error {
+		b := Bead{ID: bead}
+		if env.show != nil {
+			var err error
+			if b, err = env.show(bead); err != nil {
+				return err
+			}
 		}
-	}
-	if env.setStatus != nil {
-		if err := env.setStatus(bead, StatusNeedsMe); err != nil {
-			return card, fmt.Errorf("question card written, but setting %s to needs_me failed: %w", bead, err)
+		res, err := askDecisionLocked(b, spec, now)
+		if err != nil {
+			return err
 		}
-	}
-	jText := fmt.Sprintf("ask [%s] C%d: %s", card.Hash, card.Class, shortTitle(card.Question, 120))
-	if err := appendJournal(journalRecord{At: now.UTC(), Kind: journalCard, Bead: bead, Class: card.Class, Action: "ask", Pass: true, Text: jText}); err != nil {
-		return card, fmt.Errorf("question card written, but journaling failed: %w", err)
-	}
-	return card, nil
+		rec := res.Decision
+		card.DecisionID, card.Rev, card.ExpiresAt, card.Hash = rec.ID, rec.Rev, rec.ExpiresAt, rec.LegacyHash
+		out = cardAskOutput{QuestionCard: card, Outcome: res.Outcome, Raised: rec.Raised, Warning: res.Warning}
+		if res.Previous != nil {
+			out.Supersedes = res.Previous.ID
+		}
+		if res.Outcome == decisionOutcomeDeduped {
+			// Nothing else changes: only a projection a failure left
+			// unfinished, or a bead that left needs_me under its open
+			// question, is put right.
+			if rec.ProjectedRev < rec.Rev {
+				return projectOpenNote(env.beadEnv(), &rec, b.Notes, now)
+			}
+			if b.ID != "" && b.Status != StatusNeedsMe && b.Status != "" && env.setStatus != nil {
+				if err := env.setStatus(bead, StatusNeedsMe); err != nil {
+					return fmt.Errorf("the question is unchanged, but setting %s back to needs_me failed: %w", bead, err)
+				}
+			}
+			return nil
+		}
+		p, err := questionCardPath(bead)
+		if err != nil {
+			return err
+		}
+		data, err := json.MarshalIndent(card, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicPrivate(p, append(data, '\n')); err != nil {
+			return err
+		}
+		return projectOpenNote(env.beadEnv(), &rec, b.Notes, now)
+	})
+	return out, err
 }
 
 type milestoneInput struct {
@@ -838,6 +1041,8 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 	iacTargetFlag := fs.String("iac-target", "", "IaC target stack or workspace")
 	iacExpectFlag := fs.String("iac-expect", "", "expected IaC counts (create=1,update=1)")
 	costFlag := fs.String("cost", "", "estimated cost evidence")
+	expiresFlag := fs.String("expires-at", "", "RFC 3339 time the question stops being answerable (expiry never chooses)")
+	keyFlag := fs.String("key", "", "idempotency key: the same key and card returns the first result")
 	jsonOut := fs.Bool("json", false, "output recorded card as JSON")
 
 	pos, err := interspersed(fs, args)
@@ -889,6 +1094,12 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 	if *criticalFlag {
 		in.Critical = true
 	}
+	if *expiresFlag != "" {
+		in.ExpiresAt = *expiresFlag
+	}
+	if *keyFlag != "" {
+		in.Key = *keyFlag
+	}
 	if *prURLFlag != "" || *planDigestFlag != "" || len(runURLFlags) > 0 || *costFlag != "" {
 		if in.Evidence == nil {
 			in.Evidence = &CardEvidence{}
@@ -907,16 +1118,24 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 		}
 	}
 
-	card, err := writeQuestionCard(cfg, env, bead, in, *iacPreviewFlag, *iacTargetFlag, *iacExpectFlag)
+	out, err := askQuestionCard(cfg, env, bead, in, *iacPreviewFlag, *iacTargetFlag, *iacExpectFlag)
 	if err != nil {
-		return err
+		// A protocol refusal (decision_already_open, key_conflict ...)
+		// exits with its catalog status; with --json its wire form is
+		// what is printed.
+		return qmpExit(err, *jsonOut, w)
+	}
+	if out.Warning != "" && !*jsonOut {
+		fmt.Fprintf(w, "warning: %s\n", out.Warning)
 	}
 	if *jsonOut {
 		enc := json.NewEncoder(w)
 		enc.SetEscapeHTML(false)
-		return enc.Encode(card)
+		return enc.Encode(out)
 	}
+	card := out.QuestionCard
 	fmt.Fprintf(w, "card %s [%s] C%d (%d options): %s\n", card.Bead, card.Hash, card.Class, len(card.Options), shortTitle(card.Question, 100))
+	fmt.Fprintf(w, "decision %s@%d %s; answer with: quartermaster answer %s <option> --question --expect %s@%d\n", card.DecisionID, card.Rev, out.Outcome, card.Bead, card.DecisionID, card.Rev)
 	return nil
 }
 
@@ -1039,6 +1258,9 @@ func cardShowCmd(env cardEnv, args []string, w io.Writer) error {
 			crit = " CRITICAL"
 		}
 		fmt.Fprintf(w, "question %s [%s] (%s) C%d%s: %s\n", q.Bead, q.Hash, state, q.Class, crit, q.Question)
+		if q.DecisionID != "" {
+			fmt.Fprintf(w, "  decision: %s@%d\n", q.DecisionID, q.Rev)
+		}
 		if q.Details != "" {
 			fmt.Fprintf(w, "  details: %s\n", q.Details)
 		}
@@ -1051,6 +1273,9 @@ func cardShowCmd(env cardEnv, args []string, w io.Writer) error {
 		}
 		for _, o := range q.Options {
 			line := fmt.Sprintf("  %d. %s", o.Number, o.Label)
+			if o.ID != "" {
+				line += " (" + o.ID + ")"
+			}
 			if o.Description != "" {
 				line += " — " + o.Description
 			}

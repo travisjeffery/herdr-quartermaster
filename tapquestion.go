@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -78,6 +79,10 @@ func isAnswerBoundaryLine(l string) bool {
 		"JOB CANCELED",
 		"WORKFLOW CANCELED",
 		"WORKFLOW APPROVED",
+		// A decision record closed without an answer (decisions.go): the
+		// question above is history, never read as live again.
+		"DECISION EXPIRED:",
+		"DECISION WITHDRAWN:",
 	} {
 		if strings.HasPrefix(l, prefix) {
 			return true
@@ -416,8 +421,10 @@ func liveTapQuestion(t Thread) (NeedsMeQuestion, bool) {
 }
 
 // beadQuestion re-reads a bead and its live question, the tap handler's
-// view: the bead must still be needs_me and still end in the same question
-// a link was minted for (with or without OPTIONS; never RUN:).
+// view, record-first: the bead must still be needs_me and not waiting on a
+// RUN: command, and its question is its open decision record (the question
+// its notes ask is adopted when it has none), so notes written after a
+// question neither take it away nor change its hash.
 func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
 	b, err := env.show(id)
 	if err != nil {
@@ -426,11 +433,25 @@ func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
 	if b.Status != StatusNeedsMe {
 		return b, NeedsMeQuestion{}, fmt.Errorf("the question is gone: %s is %s, not needs_me", id, b.Status)
 	}
-	q, ok := parseTappableNeedsMeQuestion(b.Notes)
-	if !ok || pendingCommand(b.Notes) != "" {
-		return b, NeedsMeQuestion{}, fmt.Errorf("the question is gone: %s no longer has a live question", id)
+	gone := fmt.Errorf("the question is gone: %s no longer has a live question", id)
+	if pendingCommand(b.Notes) != "" {
+		return b, NeedsMeQuestion{}, gone
 	}
-	return b, q, nil
+	rec, err := liveQuestionRecord(b)
+	if err != nil {
+		// Reading must not depend on the store: without it the notes
+		// still say what is asked. An answer claims the record, so
+		// answering still fails closed.
+		q, ok := parseTappableNeedsMeQuestion(b.Notes)
+		if !ok {
+			return b, NeedsMeQuestion{}, gone
+		}
+		return b, q, nil
+	}
+	if rec == nil || rec.State != decisionStateOpen {
+		return b, NeedsMeQuestion{}, gone
+	}
+	return b, rec.question(), nil
 }
 
 // questionWorker is a question bead's worker, nil when it has none running.
@@ -450,12 +471,93 @@ func questionWorker(env promptEnv, b Bead) (string, *Agent) {
 
 var errWorkerWorking = errors.New("the worker is working again; it may already have its answer")
 
+func workerWorkingErr(r decisionRecord) error {
+	return decisionErr(qmpErr(qmpWorkerWorking, map[string]any{"decision": r.ID, "bead": r.Bead}, "%s", errWorkerWorking.Error()))
+}
+
+// stdinTerminal reports whether stdin is a terminal, recorded (never
+// enforced) on a CLI answer's attestation.
+func stdinTerminal() *bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return nil
+	}
+	v := fi.Mode()&os.ModeCharDevice != 0
+	return &v
+}
+
+// operatorAnswerActor stamps the operator's answer from the channel it
+// arrived by: a tap from an allowed device is attested by that device; the
+// board and the CLI are a local process saying it acts for the operator.
+// It records evidence and decides nothing.
+func operatorAnswerActor(cfg Config, via, by string) qmpActor {
+	op := cfg.operatorName()
+	if dev, ok := strings.CutPrefix(via, "tap (device "); ok {
+		return qmpActor{Kind: qmpKindOperator, Name: op, Attestation: qmpAttestation{
+			Level: qmpAttestDevice, Via: qmpViaTap, Device: strings.TrimSuffix(dev, ")"),
+		}}
+	}
+	if via == "board" {
+		return qmpLocalActor(cfg, decisionGetenv, cmp.Or(by, op), qmpViaBoard, nil)
+	}
+	return qmpLocalActor(cfg, decisionGetenv, cmp.Or(by, op), qmpViaCLI, stdinTerminal())
+}
+
+// answerOutcome is what an answer leaves for after the bead's lock: whom
+// to prompt, with what, and what to say.
+type answerOutcome struct {
+	host   string
+	agent  *Agent
+	msg    string
+	prompt string
+}
+
+// projectAnswer puts a just-claimed answer on the bead: its note,
+// in_progress, its journal line, and the decision.answered event carrying
+// the attestation. The claim already made it the answer: a failure here is
+// reported and the ticker finishes the projection.
+func projectAnswer(env promptEnv, r *decisionRecord, now time.Time) error {
+	a := r.Answer
+	if err := env.note(r.Bead, a.Note); err != nil {
+		return fmt.Errorf("noting the answer on %s failed: %w (the answer is claimed as %s and the ticker finishes recording it)", r.Bead, err, r.ref())
+	}
+	if env.setStatus == nil {
+		return errors.New("the answer is noted but this process cannot set bead status")
+	}
+	if err := env.setStatus(r.Bead, StatusInProgress); err != nil {
+		return fmt.Errorf("the answer is noted on %s but returning it to in_progress failed: %w", r.Bead, err)
+	}
+	if err := appendJournal(journalRecord{At: now, Kind: journalNeedsMe, Bead: r.Bead, Class: a.JournalClass, Text: a.JournalText}); err != nil {
+		return fmt.Errorf("answered, but journaling it failed: %w", err)
+	}
+	if _, err := qmpEmit(decisionAnsweredEvent(*r, now)); err != nil {
+		return fmt.Errorf("answered, but journaling its attestation failed: %w", err)
+	}
+	return markProjected(r, now)
+}
+
+// promptAnswered prompts the answered question's worker, or says why not.
+func promptAnswered(env promptEnv, id string, out answerOutcome) (string, error) {
+	switch a := out.agent; {
+	case a == nil:
+		return out.msg + notPrompted(env, id, "no worker is running"), nil
+	case !agentReady(a):
+		return out.msg + notPrompted(env, id, fmt.Sprintf("its worker is %s", a.Status)), nil
+	case env.tell == nil:
+		return out.msg + notPrompted(env, id, "this process cannot prompt it"), nil
+	}
+	if err := env.tell(out.host, out.agent, out.prompt); err != nil {
+		return out.msg + notPrompted(env, id, "prompting it failed: "+err.Error()), nil
+	}
+	return out.msg + "; its worker has been prompted with the answer", nil
+}
+
 // answerNeedsMeVia records the operator's tap answer to a bead's question, mirroring
 // what the coordinator does when the operator answers in the coordinator session: the
 // answer goes on the bead as NEEDS_ME ANSWERED (by the operator, via naming how it
 // arrived), the bead returns to in_progress, and the worker is prompted
-// with the answer. The question is re-read first and must still hash to
-// expect, and a worker that is working again refuses the tap — it may
+// with the answer. The question is re-read first and must still be what
+// expect names, and a worker that is working again refuses the tap — it may
 // already have its answer another way, and typing into it either way would
 // land mid-turn. A worker that is at rest is prompted; one that is blocked
 // at a prompt, or gone, is not typed into — the answer stands on the bead
@@ -469,8 +571,20 @@ func answerNeedsMeVia(env promptEnv, id, choice, expect, via string) (string, er
 // option with verbatim free text. Text is assumed already form-normalized and
 // is recorded verbatim without trimming or paraphrasing.
 func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (string, error) {
+	return answerQuestionAsOperator(env, id, choice, text, expect, via, "")
+}
+
+// answerQuestionAsOperator is the operator's answer, on the record: under
+// the bead's decision lock it re-reads the bead, resolves the decision
+// expect names (dec-<id>@<rev>, or the current rev's 8-hex hash) and checks
+// it in order (it exists and is open, at that rev, before its deadline),
+// resolves the choice (an option id or its ordinal), refuses a working
+// worker, claims the decision, and projects the answer exactly as today's
+// note. choice is an option id or ordinal, or "" / tapChoiceFreeText for
+// free text alone; by is the CLI's --by claim, "" for the tap and board.
+func answerQuestionAsOperator(env promptEnv, id, choice, text, expect, via, by string) (string, error) {
 	if expect == "" {
-		return "", fmt.Errorf("--expect <hash> is required: read the question with `quartermaster tap links %s` first", id)
+		return "", fmt.Errorf("--expect <dec-id@rev|hash> is required: read the question with `quartermaster decision show %s` or `quartermaster tap links %s` first", id, id)
 	}
 	if n := utf8.RuneCountInString(text); n > tapMaxFreeTextRunes {
 		return "", fmt.Errorf("free-text answer is %d characters, over the %d-character limit", n, tapMaxFreeTextRunes)
@@ -483,67 +597,62 @@ func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (
 	} else if strings.TrimSpace(text) == "" {
 		text = ""
 	}
-	b, q, err := beadQuestion(env, id)
+	op := env.cfg.operatorName()
+	actor := operatorAnswerActor(env.cfg, via, by)
+	var out answerOutcome
+	err := withDecisionLock(id, func() error {
+		b, err := env.show(id)
+		if err != nil {
+			return err
+		}
+		now := decisionNow().UTC()
+		r, err := resolveAnswerLocked(b, expect, now)
+		if err != nil {
+			return err
+		}
+		q := r.question()
+		var o decisionOption
+		if !freeTextOnly {
+			if o, err = r.option(choice); err != nil {
+				return err
+			}
+		}
+		host, a := questionWorker(env, b)
+		if a != nil && a.Status == "working" {
+			return workerWorkingErr(*r)
+		}
+		var note string
+		switch {
+		case freeTextOnly:
+			note = fmt.Sprintf("NEEDS_ME ANSWERED: free text to %s [%s] by %s via %s: %s", shortTitle(q.Summary(), 80), q.Hash, op, via, text)
+			out.msg = fmt.Sprintf("answered %s: free text (%s); the bead is in_progress", id, shortTitle(text, 80))
+			out.prompt = fmt.Sprintf("%s answered your needs_me question (via %s) with free text:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, text, q.Summary())
+		case text != "":
+			note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s: %s", o.N, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via, text)
+			out.msg = fmt.Sprintf("answered %s: %d %s (%s); the bead is in_progress", id, o.N, o.Label, shortTitle(text, 80))
+			out.prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nNote from %s:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, o.N, o.Label, op, text, q.Summary())
+		default:
+			note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.N, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via)
+			out.msg = fmt.Sprintf("answered %s: %d %s; the bead is in_progress", id, o.N, o.Label)
+			out.prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", op, via, o.N, o.Label, q.Summary())
+		}
+		if actor.Attestation.Level == qmpAttestDevice {
+			actor.Attestation.ShownRev = r.Rev
+		}
+		ans := decisionAnswer{
+			Rev: r.Rev, Option: o.ID, N: o.N, Label: o.Label, Text: text, By: actor, Via: via, At: now,
+			LegacyHash: r.LegacyHash, Note: note, JournalText: note, JournalClass: -1, Prompt: out.prompt,
+		}
+		if _, _, err := claimDecisionLocked(r, ans); err != nil {
+			return err
+		}
+		out.host, out.agent = host, a
+		return projectAnswer(env, r, now)
+	})
 	if err != nil {
 		return "", err
 	}
-	if q.Hash != expect {
-		if len(q.Options) > 0 {
-			return "", fmt.Errorf("the question changed: %s now asks [%s] %s (%s), not [%s]", id, q.Hash, q.Summary(), q.Choices(), expect)
-		}
-		return "", fmt.Errorf("the question changed: %s now asks [%s] %s, not [%s]", id, q.Hash, q.Summary(), expect)
-	}
-	var o PromptOption
-	if !freeTextOnly {
-		o, err = q.choose(choice)
-		if err != nil {
-			return "", err
-		}
-	}
-	host, a := questionWorker(env, b)
-	if a != nil && a.Status == "working" {
-		return "", errWorkerWorking
-	}
-	op := env.cfg.operatorName()
-	var note, msg, prompt string
-	switch {
-	case freeTextOnly:
-		note = fmt.Sprintf("NEEDS_ME ANSWERED: free text to %s [%s] by %s via %s: %s", shortTitle(q.Summary(), 80), q.Hash, op, via, text)
-		msg = fmt.Sprintf("answered %s: free text (%s); the bead is in_progress", id, shortTitle(text, 80))
-		prompt = fmt.Sprintf("%s answered your needs_me question (via %s) with free text:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, text, q.Summary())
-	case text != "":
-		note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s: %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via, text)
-		msg = fmt.Sprintf("answered %s: %d %s (%s); the bead is in_progress", id, o.Number, o.Label, shortTitle(text, 80))
-		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nNote from %s:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, o.Number, o.Label, op, text, q.Summary())
-	default:
-		note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via)
-		msg = fmt.Sprintf("answered %s: %d %s; the bead is in_progress", id, o.Number, o.Label)
-		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", op, via, o.Number, o.Label, q.Summary())
-	}
-	if err := env.note(id, note); err != nil {
-		return "", fmt.Errorf("noting the answer on %s failed: %w", id, err)
-	}
-	if env.setStatus == nil {
-		return "", errors.New("the answer is noted but this process cannot set bead status")
-	}
-	if err := env.setStatus(id, StatusInProgress); err != nil {
-		return "", fmt.Errorf("the answer is noted on %s but returning it to in_progress failed: %w", id, err)
-	}
-	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalNeedsMe, Bead: id, Class: -1, Text: note}); err != nil {
-		return "", fmt.Errorf("answered, but journaling it failed: %w", err)
-	}
-	switch {
-	case a == nil:
-		return msg + notPrompted(env, id, "no worker is running"), nil
-	case !agentReady(a):
-		return msg + notPrompted(env, id, fmt.Sprintf("its worker is %s", a.Status)), nil
-	case env.tell == nil:
-		return msg + notPrompted(env, id, "this process cannot prompt it"), nil
-	}
-	if err := env.tell(host, a, prompt); err != nil {
-		return msg + notPrompted(env, id, "prompting it failed: "+err.Error()), nil
-	}
-	return msg + "; its worker has been prompted with the answer", nil
+	return promptAnswered(env, id, out)
 }
 
 // answerNeedsMeBy records an answer to a bead's structured needs_me question.
@@ -554,13 +663,15 @@ func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (
 // classes above the bead's effective autonomy level (never lowering below the
 // worker's stated CLASS), records both NEEDS_ME ANSWERED and AUTO notes,
 // returns the bead to in_progress, journals the decision, and prompts the idle
-// worker.
+// worker. Either way the question is its decision record: expect names it
+// (dec-<id>@<rev>, or the current rev's hash), choice names an option by id
+// or ordinal, and the answer claims the decision once.
 func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason string, class int) (string, error) {
 	if by == "" || env.cfg.isOperator(by) {
-		return answerNeedsMeTextVia(env, id, choice, text, expect, cmp.Or(via, "cli"))
+		return answerQuestionAsOperator(env, id, choice, text, expect, cmp.Or(via, "cli"), by)
 	}
 	if expect == "" {
-		return "", fmt.Errorf("--expect <hash> is required: inspect the live question on %s first", id)
+		return "", fmt.Errorf("--expect <dec-id@rev|hash> is required: inspect the live question on %s first", id)
 	}
 	if choice == "" || choice == tapChoiceFreeText {
 		return "", errors.New("autonomous answers require an enumerated option number, not free text")
@@ -568,83 +679,75 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	if class < 0 || class > 9 {
 		return "", errors.New("--class 0-9 is required when answering a needs_me question autonomously")
 	}
-	b, err := env.show(id)
+	var out answerOutcome
+	err := withDecisionLock(id, func() error {
+		b, err := env.show(id)
+		if err != nil {
+			return err
+		}
+		if b.Status == StatusNeedsMe && hasPendingRun(b.Notes) {
+			return fmt.Errorf("refusing to auto-answer %s: pending RUN: command requires the user", id)
+		}
+		now := decisionNow().UTC()
+		r, err := resolveAnswerLocked(b, expect, now)
+		if err != nil {
+			return err
+		}
+		if len(r.Options) == 0 {
+			return fmt.Errorf("refusing to auto-answer %s: no structured QUESTION/OPTIONS block", id)
+		}
+		q := r.question()
+		if r.Critical || q.isCritical() {
+			return fmt.Errorf("refusing to auto-answer %s: CRITICAL question requires the user", id)
+		}
+		if q.ClassN < 0 {
+			return fmt.Errorf("refusing to auto-answer %s: question carries no CLASS line", id)
+		}
+		o, err := r.option(choice)
+		if err != nil {
+			return err
+		}
+		effectiveClass := max(class, q.ClassN)
+		if effectiveClass > maxStanding {
+			return fmt.Errorf("%w: answering %s (class %d) exceeds standing autonomy max %d; only the user may answer it", errNotAutonomous, id, effectiveClass, maxStanding)
+		}
+		if env.level == nil {
+			return errors.New("cannot check autonomy level for needs_me answer")
+		}
+		lvl, why := env.level(id)
+		prefix, err := env.cfg.allow(id, by, fmt.Sprintf("answering %d %s", o.N, shortTitle(o.Label, 40)), effectiveClass, lvl, why)
+		if err != nil {
+			return err
+		}
+		host, a := questionWorker(env, b)
+		if a != nil && a.Status == "working" {
+			return workerWorkingErr(*r)
+		}
+		via = cmp.Or(via, "cli")
+		reasonText := strings.TrimSpace(reason)
+		if reasonText == "" {
+			reasonText = "verified against live evidence"
+		}
+		noteLine1 := fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.N, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, by, via)
+		noteLine2 := fmt.Sprintf("%s answered %q: %d. %s — %s", prefix, shortTitle(q.Summary(), 80), o.N, shortTitle(o.Label, 60), reasonText)
+		out.msg = fmt.Sprintf("answered %s autonomously (%s L%d C%d): %d %s; the bead is in_progress", id, by, lvl, effectiveClass, o.N, o.Label)
+		out.prompt = fmt.Sprintf("%s answered your needs_me question within autonomy level %d (class %d, via %s): %d. %s\nReason: %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED / AUTO. Carry on with that choice.", by, lvl, effectiveClass, via, o.N, o.Label, reasonText, q.Summary())
+		actor := qmpLocalActor(env.cfg, decisionGetenv, by, qmpViaCLI, stdinTerminal())
+		actor.Attestation.LevelChecked, actor.Attestation.ClassChecked, actor.Attestation.AutoNote = &lvl, &effectiveClass, prefix
+		ans := decisionAnswer{
+			Rev: r.Rev, Option: o.ID, N: o.N, Label: o.Label, By: actor, Via: via, At: now, LegacyHash: r.LegacyHash,
+			Note: noteLine1 + "\n" + noteLine2, JournalText: noteLine1, JournalClass: effectiveClass, Prompt: out.prompt,
+		}
+		if _, _, err := claimDecisionLocked(r, ans); err != nil {
+			return err
+		}
+		out.host, out.agent = host, a
+		return projectAnswer(env, r, now)
+	})
 	if err != nil {
 		return "", err
 	}
-	if b.Status != StatusNeedsMe {
-		return "", fmt.Errorf("the question is gone: %s is %s, not needs_me", id, b.Status)
-	}
-	if hasPendingRun(b.Notes) {
-		return "", fmt.Errorf("refusing to auto-answer %s: pending RUN: command requires the user", id)
-	}
-	q, ok := parseNeedsMeQuestion(b.Notes)
-	if !ok {
-		return "", fmt.Errorf("refusing to auto-answer %s: no structured QUESTION/OPTIONS block", id)
-	}
-	if q.Hash != expect {
-		return "", fmt.Errorf("the question changed: %s now asks [%s] %s (%s), not [%s]", id, q.Hash, q.Summary(), q.Choices(), expect)
-	}
-	if q.isCritical() {
-		return "", fmt.Errorf("refusing to auto-answer %s: CRITICAL question requires the user", id)
-	}
-	if q.ClassN < 0 {
-		return "", fmt.Errorf("refusing to auto-answer %s: question carries no CLASS line", id)
-	}
-	o, err := q.choose(choice)
-	if err != nil {
-		return "", err
-	}
-	effectiveClass := max(class, q.ClassN)
-	if effectiveClass > maxStanding {
-		return "", fmt.Errorf("%w: answering %s (class %d) exceeds standing autonomy max %d; only the user may answer it", errNotAutonomous, id, effectiveClass, maxStanding)
-	}
-	if env.level == nil {
-		return "", errors.New("cannot check autonomy level for needs_me answer")
-	}
-	lvl, why := env.level(id)
-	prefix, err := env.cfg.allow(id, by, fmt.Sprintf("answering %d %s", o.Number, shortTitle(o.Label, 40)), effectiveClass, lvl, why)
-	if err != nil {
-		return "", err
-	}
-	host, a := questionWorker(env, b)
-	if a != nil && a.Status == "working" {
-		return "", errWorkerWorking
-	}
-	via = cmp.Or(via, "cli")
-	reasonText := strings.TrimSpace(reason)
-	if reasonText == "" {
-		reasonText = "verified against live evidence"
-	}
-	noteLine1 := fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, by, via)
-	noteLine2 := fmt.Sprintf("%s answered %q: %d. %s — %s", prefix, shortTitle(q.Summary(), 80), o.Number, shortTitle(o.Label, 60), reasonText)
-	note := noteLine1 + "\n" + noteLine2
-	if err := env.note(id, note); err != nil {
-		return "", fmt.Errorf("noting the answer on %s failed: %w", id, err)
-	}
-	if env.setStatus == nil {
-		return "", errors.New("the answer is noted but this process cannot set bead status")
-	}
-	if err := env.setStatus(id, StatusInProgress); err != nil {
-		return "", fmt.Errorf("the answer is noted on %s but returning it to in_progress failed: %w", id, err)
-	}
-	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalNeedsMe, Bead: id, Class: effectiveClass, Text: noteLine1}); err != nil {
-		return "", fmt.Errorf("answered, but journaling it failed: %w", err)
-	}
-	msg := fmt.Sprintf("answered %s autonomously (%s L%d C%d): %d %s; the bead is in_progress", id, by, lvl, effectiveClass, o.Number, o.Label)
-	prompt := fmt.Sprintf("%s answered your needs_me question within autonomy level %d (class %d, via %s): %d. %s\nReason: %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED / AUTO. Carry on with that choice.", by, lvl, effectiveClass, via, o.Number, o.Label, reasonText, q.Summary())
-	switch {
-	case a == nil:
-		return msg + notPrompted(env, id, "no worker is running"), nil
-	case !agentReady(a):
-		return msg + notPrompted(env, id, fmt.Sprintf("its worker is %s", a.Status)), nil
-	case env.tell == nil:
-		return msg + notPrompted(env, id, "this process cannot prompt it"), nil
-	}
-	if err := env.tell(host, a, prompt); err != nil {
-		return msg + notPrompted(env, id, "prompting it failed: "+err.Error()), nil
-	}
-	return msg + "; its worker has been prompted with the answer", nil
+	return promptAnswered(env, id, out)
 }
 
 // notPrompted leaves the follow-up note for an answer whose worker could
