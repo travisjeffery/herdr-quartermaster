@@ -17,8 +17,11 @@ import (
 // runner and desk are woken, so what a hook changed is seen by them in the
 // same pass. With no hook registered the pass is what it was.
 
-// tickPass is what one pass observed, handed to every hook. Slices and the
-// agent map are copies: a hook cannot change what the rest of the pass sees.
+// tickPass is what one pass observed, handed to every hook. Each hook gets
+// its own shallow copy: the slices and the agent map are new, so a hook can
+// reorder, replace or drop entries without the pass or the next hook seeing
+// it, but what the entries point to (a Thread's Agent, a Bead's labels) is
+// shared and read-only to hooks.
 type tickPass struct {
 	Now            time.Time
 	Threads        []Thread

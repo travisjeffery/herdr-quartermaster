@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -334,8 +335,12 @@ func qmpHarnessVars(getenv func(string) string) []string {
 // environment and its --by claim. Anyone naming the operator is recorded as
 // the operator at level claimed, with the context that shows what made the
 // claim; anyone else is an agent: the background coordinator by its layer,
-// the desk by its layer, a worker by its bead, else by its claim. It
-// decides nothing: authorization is unchanged and still made by the caller.
+// the desk by its layer, a worker by its bead. Without those, only the
+// claims a local agent makes today (worker, inbox-runner) name the kind;
+// any other claim, ticker, verifier or desk included, is the coordinator,
+// since the system actors never arrive by the CLI and the desk is known by
+// its layer. The claim is kept verbatim either way. It decides nothing:
+// authorization is unchanged and still made by the caller.
 func qmpLocalActor(cfg Config, getenv func(string) string, by, via string, tty *bool) qmpActor {
 	by = strings.TrimSpace(by)
 	layer := strings.TrimSpace(getenv(layerEnv))
@@ -365,7 +370,7 @@ func qmpLocalActor(cfg Config, getenv func(string) string, by, via string, tty *
 		a.Kind, a.Name = qmpKindDesk, qmpKindDesk
 	case bead != "":
 		a.Kind, a.Bead = qmpKindWorker, bead
-	case slices.Contains(qmpActorKinds, by) && by != qmpKindOperator:
+	case by == qmpKindWorker || by == qmpKindInboxRunner:
 		a.Kind = by
 	default:
 		// The CLI's --by defaults to coordinator, and every caller that is
@@ -463,18 +468,24 @@ func qmpRequestDigest(req any) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Numbers stay their literal text (UseNumber): through float64, two
+	// integers above 2^53 could digest the same.
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
 	var m map[string]any
-	if err := json.Unmarshal(b, &m); err != nil {
-		return "", fmt.Errorf("qmp: a request must be a JSON object: %w", err)
+	if err := dec.Decode(&m); err != nil || m == nil {
+		return "", fmt.Errorf("qmp: a request must be a JSON object: %v", err)
 	}
 	delete(m, "key")
 	delete(m, "by")
 	delete(m, "at")
-	c, err := canonicalJSON(m)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil { // map keys sort, so this is canonical
 		return "", err
 	}
-	return sha256Hex(c), nil
+	return sha256Hex(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), nil
 }
 
 // Key record states.
@@ -528,8 +539,9 @@ func readQMPKey(family, key string) (*qmpKeyRecord, error) {
 	var rec qmpKeyRecord
 	if json.Unmarshal(b, &rec) != nil || rec.Key != key || rec.Family != family ||
 		(rec.State != qmpKeyPending && rec.State != qmpKeyDone) {
-		return nil, qmpErr(qmpUnavailable, map[string]any{"family": family, "key": key},
-			"the idempotency record for key %q in %s is corrupt", key, family)
+		// Not a protocol error: retrying cannot fix it, and neither can the
+		// caller. It exits 1 and waits for someone to look at the file.
+		return nil, fmt.Errorf("qmp: the idempotency record for key %q in %s is corrupt: %s", key, family, qmpKeyPath(family, key))
 	}
 	return &rec, nil
 }

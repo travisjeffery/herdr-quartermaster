@@ -370,8 +370,26 @@ func TestQMPKeyDigestIgnoresSenderAndTime(t *testing.T) {
 	if c == a {
 		t.Fatal("different text, same digest")
 	}
-	if _, err := qmpRequestDigest([]int{1}); err == nil {
-		t.Fatal("digested a request that is not an object")
+	// Integers past float64's exact range stay distinct.
+	type big struct {
+		V     int    `json:"v"`
+		Fence uint64 `json:"fencing"`
+	}
+	b1, _ := qmpRequestDigest(big{1, 9007199254740993})
+	b2, _ := qmpRequestDigest(big{1, 9007199254740992})
+	if b1 == b2 {
+		t.Fatal("two integers above 2^53 digest the same")
+	}
+	// Not escaped for HTML, and key order does not matter.
+	h1, _ := qmpRequestDigest(map[string]any{"v": 1, "text": "<a & b>", "to": "x"})
+	h2, _ := qmpRequestDigest(json.RawMessage(`{"to":"x","text":"<a & b>","v":1}`))
+	if h1 != h2 || h1 != sha256Hex([]byte(`{"text":"<a & b>","to":"x","v":1}`)) {
+		t.Fatalf("canonical form: %s %s", h1, h2)
+	}
+	for _, notObject := range []any{[]int{1}, nil, "s", 3} {
+		if _, err := qmpRequestDigest(notObject); err == nil {
+			t.Errorf("digested %v, which is not an object", notObject)
+		}
 	}
 }
 
@@ -441,12 +459,17 @@ func TestQMPKeyDigestResumesPending(t *testing.T) {
 	if rec, _ := readQMPKey(qmpFamilyMessage, req2.Key); qmpCodeOf(err) != qmpUnavailable || rec == nil || rec.State != qmpKeyPending {
 		t.Fatalf("failed resume: %v, %+v", err, rec)
 	}
-	// A corrupt record is unavailable, not silently replaced.
+	// A corrupt record is never silently replaced, and is not a protocol
+	// error a client would retry: it exits 1 naming the file.
 	if err := os.WriteFile(qmpKeyPath(qmpFamilyMessage, req.Key), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := qmpIdempotent(qmpFamilyMessage, req.Key, req, qmpIDMessage, time.Time{}, do); qmpCodeOf(err) != qmpUnavailable {
+	_, _, err = qmpIdempotent(qmpFamilyMessage, req.Key, req, qmpIDMessage, time.Time{}, do)
+	if _, isQMP := asQMPError(err); err == nil || isQMP || !strings.Contains(err.Error(), "corrupt") || len(ids) != 1 {
 		t.Fatalf("corrupt record: %v", err)
+	}
+	if b, _ := os.ReadFile(qmpKeyPath(qmpFamilyMessage, req.Key)); string(b) != "{" {
+		t.Fatal("a corrupt record was replaced")
 	}
 }
 
@@ -521,6 +544,11 @@ func TestQMPLocalActor(t *testing.T) {
 		{"inbox runner", env(), "inbox-runner", qmpKindInboxRunner, qmpAttestAgent, "", false, nil},
 		{"direct coordinator", env(), "coordinator", qmpKindCoordinator, qmpAttestAgent, "", false, nil},
 		{"unknown claim", env(), "someone", qmpKindCoordinator, qmpAttestAgent, "", false, nil},
+		{"worker claim without a bead", env(), "worker", qmpKindWorker, qmpAttestAgent, "", false, nil},
+		// Kinds the CLI never carries are not taken from a claim.
+		{"ticker claim", env(), "ticker", qmpKindCoordinator, qmpAttestAgent, "", false, nil},
+		{"verifier claim", env(), "verifier", qmpKindCoordinator, qmpAttestAgent, "", false, nil},
+		{"desk claim outside the desk", env(), "desk", qmpKindCoordinator, qmpAttestAgent, "", false, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
