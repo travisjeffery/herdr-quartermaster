@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"flag"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -188,6 +189,123 @@ func TestCmdRegistryTopLevel(t *testing.T) {
 	// As itself, Layer 2 runs it.
 	if err := run([]string{name, "--by", "coordinator"}); err != nil || len(calls) != 3 {
 		t.Fatalf("Layer 2 as itself: %v, %d calls", err, len(calls))
+	}
+}
+
+var updateHelp = flag.Bool("update-help", false, "rewrite testdata/help/usage.golden from the current usage")
+
+// helpOutputs is what quartermaster help (and --help, -h) and quartermaster
+// with no arguments print.
+func helpOutputs(t *testing.T) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, args := range [][]string{nil, {"help"}, {"--help"}, {"-h"}} {
+		out[strings.Join(args, " ")] = captureStdout(t, func() {
+			if err := run(args); err != nil {
+				t.Fatalf("run(%q): %v", args, err)
+			}
+		})
+	}
+	return out
+}
+
+// emptyCmdRegistry clears every registration for the test, as if no file
+// registered a command, and puts them back after it.
+func emptyCmdRegistry(t *testing.T) {
+	t.Helper()
+	cmdRegistryMu.Lock()
+	savedCmds, savedSubs := cmdRegistry, subcmdRegistry
+	cmdRegistry = map[string]registeredCommand{}
+	subcmdRegistry = map[string]map[string]registeredCommand{cmdParentDesk: {}, cmdParentCoordinator: {}}
+	cmdRegistryMu.Unlock()
+	t.Cleanup(func() {
+		cmdRegistryMu.Lock()
+		cmdRegistry, subcmdRegistry = savedCmds, savedSubs
+		cmdRegistryMu.Unlock()
+	})
+}
+
+// checkHelpAfterUsage checks that out is the whole static usage, then a
+// More commands section with each of lines.
+func checkHelpAfterUsage(t *testing.T, args, out string, lines []string) {
+	t.Helper()
+	after, ok := strings.CutPrefix(out, usage)
+	if !ok {
+		t.Fatalf("%q does not start with the static usage:\n%s", args, out)
+	}
+	if !strings.HasPrefix(after, "\nMore commands:\n") || !strings.HasSuffix(after, "\n") || strings.HasSuffix(after, "\n\n") {
+		t.Errorf("%q: after the usage:\n%s", args, after)
+	}
+	for _, line := range lines {
+		if !strings.Contains(after, line) {
+			t.Errorf("%q lists no %q after the usage:\n%s", args, line, after)
+		}
+	}
+}
+
+// A command and a desk subcommand registered from a test file appear in
+// help and the no-argument usage, after the static usage, which is printed
+// whole first.
+func TestCmdRegistryHelp(t *testing.T) {
+	cmdRegistryConfig(t)
+	var calls []cmdCall
+	registerTestCommand(t, "", registeredCommand{Name: "qmp-test-help", Usage: "<x> [--json]"}, &calls)
+	registerTestCommand(t, cmdParentDesk, registeredCommand{Name: "qmp-test-desk-help", Usage: "[--since S]"}, &calls)
+	want := []string{
+		"  quartermaster desk qmp-test-desk-help [--since S]\n",
+		"  quartermaster qmp-test-help <x> [--json]\n",
+	}
+	for args, out := range helpOutputs(t) {
+		checkHelpAfterUsage(t, args, out, want)
+	}
+	// Every registered command is listed, each once, in order.
+	listed := strings.SplitAfter(strings.TrimPrefix(helpText(), usage+"\nMore commands:\n"), "\n")
+	listed = listed[:len(listed)-1]
+	var wantAll []string
+	for _, c := range registeredCommands() {
+		wantAll = append(wantAll, "  "+c+"\n")
+	}
+	if !slices.Equal(listed, wantAll) {
+		t.Errorf("help lists %q\nwant %q", listed, wantAll)
+	}
+	// An unknown command shows the same help.
+	err := run([]string{"qmp-test-not-registered"})
+	if err == nil || !strings.HasPrefix(err.Error(), `unknown command "qmp-test-not-registered"`) ||
+		!strings.Contains(err.Error(), strings.TrimSpace(want[0])) || !strings.Contains(err.Error(), strings.TrimSpace(want[1])) {
+		t.Errorf("unknown command: %v", err)
+	}
+	if len(calls) != 0 {
+		t.Errorf("help ran a registered command: %+v", calls)
+	}
+}
+
+// With nothing registered, help and the no-argument usage are byte for
+// byte what they were before registered commands were listed: the static
+// usage alone. The golden was printed by the binary as it stood then.
+func TestCmdRegistryHelpGolden(t *testing.T) {
+	cmdRegistryConfig(t)
+	emptyCmdRegistry(t)
+	path := filepath.Join("testdata", "help", "usage.golden")
+	if *updateHelp {
+		if err := os.WriteFile(path, []byte(helpText()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	golden, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if helpText() != usage {
+		t.Errorf("with nothing registered, helpText() is not the static usage")
+	}
+	for args, out := range helpOutputs(t) {
+		if out != string(golden) {
+			t.Errorf("%q differs from %s; review the change, then rerun with -update-help", args, path)
+		}
+	}
+	err = run([]string{"qmp-test-not-registered"})
+	if want := "unknown command \"qmp-test-not-registered\"\n\n" + strings.TrimSpace(string(golden)); err == nil || err.Error() != want {
+		t.Errorf("unknown command: %v", err)
 	}
 }
 
