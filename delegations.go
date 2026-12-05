@@ -30,7 +30,8 @@ import (
 //   - spec.json: the immutable DelegationSpec (id, optional idempotency key,
 //     goal, optional focus bead, created_by, created_at)
 //   - events.jsonl: an append-only, fsynced log of state transitions, plus a
-//     notified marker once the terminal hook has run
+//     notified marker once the terminal hook has run, and an amended record
+//     for each correction of a finished delegation's result (runresult.go)
 //   - lock: a per-delegation flock serializing transitions and the hook
 //
 // States share the job store's vocabulary (docs/design/coordinator-api.md):
@@ -105,16 +106,23 @@ type DelegationSpec struct {
 
 // DelegationEvent is one fsynced record in events.jsonl. A record with State
 // set is a transition; one with only Notified set marks that the terminal
-// hook for the current terminal state completed.
+// hook for the current terminal state completed; one with Amended set
+// replaces a finished delegation's result (AmendDelegation) without
+// changing its state. A terminal transition or an amend may carry a typed
+// Result; its Summary, Beads and Error are then written from it, so a
+// reader that knows nothing of results sees the same prose. Without a
+// Result a record is byte-identical to one written before results existed.
 type DelegationEvent struct {
-	At       time.Time `json:"at"`
-	State    string    `json:"state,omitempty"`
-	Canceled bool      `json:"canceled,omitempty"`
-	Notified bool      `json:"notified,omitempty"`
-	Summary  string    `json:"summary,omitempty"`
-	Beads    []string  `json:"beads,omitempty"`
-	Error    string    `json:"error,omitempty"`
-	By       string    `json:"by,omitempty"`
+	At       time.Time  `json:"at"`
+	State    string     `json:"state,omitempty"`
+	Canceled bool       `json:"canceled,omitempty"`
+	Notified bool       `json:"notified,omitempty"`
+	Amended  bool       `json:"amended,omitempty"`
+	Summary  string     `json:"summary,omitempty"`
+	Beads    []string   `json:"beads,omitempty"`
+	Error    string     `json:"error,omitempty"`
+	By       string     `json:"by,omitempty"`
+	Result   *RunResult `json:"result,omitempty"`
 }
 
 // DelegationRequest is what CreateDelegation is asked to store.
@@ -134,6 +142,10 @@ type DelegationReply struct {
 	Beads   []string
 	Error   string
 	By      string
+	// Result, when set, is the typed result: its outcome must be State (or
+	// State empty), and its summary, beads and error replace the fields
+	// above. ReplyDelegation checks its schema, never the floors.
+	Result *RunResult
 }
 
 // Delegation is the state of a delegation folded from spec.json and
@@ -151,6 +163,7 @@ type Delegation struct {
 	Summary    string            `json:"summary,omitempty"`
 	Beads      []string          `json:"beads,omitempty"`
 	Error      string            `json:"error,omitempty"`
+	Result     *RunResult        `json:"result,omitempty"`
 	UpdatedAt  time.Time         `json:"updated_at"`
 	FinishedAt *time.Time        `json:"finished_at,omitempty"`
 	Notified   bool              `json:"notified,omitempty"`
@@ -529,7 +542,7 @@ func readDelegationEvents(id string) ([]DelegationEvent, error) {
 		if json.Unmarshal(line, &e) != nil {
 			continue
 		}
-		if (e.State != "" && validDelegationState(e.State)) || (e.State == "" && e.Notified) {
+		if (e.State != "" && validDelegationState(e.State)) || (e.State == "" && (e.Notified || (e.Amended && e.Result != nil))) {
 			out = append(out, e)
 		}
 	}
@@ -538,7 +551,10 @@ func readDelegationEvents(id string) ([]DelegationEvent, error) {
 
 // foldDelegation derives a delegation's state from its spec and events. A
 // transition out of a terminal state is ignored, so a stray line appended by
-// a broken writer can never reopen a finished delegation.
+// a broken writer can never reopen a finished delegation. An amend counts
+// only after the terminal state it corrects, and only with that state's
+// outcome: it replaces the result and the summary, beads and error written
+// from it, and moves UpdatedAt, never the state or FinishedAt.
 func foldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
 	d := Delegation{
 		ID:        spec.ID,
@@ -553,9 +569,7 @@ func foldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
 	}
 	for _, e := range events {
 		if e.State == "" {
-			if e.Notified && d.Terminal {
-				d.Notified = true
-			}
+			foldDelegationMarker(&d, e)
 			continue
 		}
 		if d.Terminal {
@@ -577,9 +591,30 @@ func foldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
 			d.Canceled = e.Canceled && e.State == DelegationBlocked
 			at := e.At
 			d.FinishedAt = &at
+			if e.Result != nil && e.Result.Outcome == e.State && !d.Canceled {
+				d.Result = cloneRunResult(e.Result)
+			}
 		}
 	}
 	return d
+}
+
+// foldDelegationMarker applies a record without a state: a notified marker
+// or an amend, each counting only once the delegation is finished.
+func foldDelegationMarker(d *Delegation, e DelegationEvent) {
+	switch {
+	case e.Amended:
+		if !d.Terminal || d.Canceled || e.Result == nil || e.Result.Outcome != d.State {
+			return
+		}
+		r := cloneRunResult(e.Result)
+		d.Result, d.Summary, d.Beads, d.Error = r, r.Summary, slices.Clone(r.Beads), r.Error
+		if !e.At.IsZero() {
+			d.UpdatedAt = e.At
+		}
+	case e.Notified && d.Terminal:
+		d.Notified = true
+	}
 }
 
 // GetDelegation reads one delegation by its full id.
@@ -750,7 +785,12 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 
 // ReplyDelegation finishes a delegation as done, blocked or needs_tj, then
 // runs onTerminal (when non-nil) with the finished delegation and records
-// that it ran. The terminal state is durable before the hook runs; if the
+// that it ran. A reply with a Result records it on the terminal event,
+// with the summary, beads and error written from it; one without writes
+// the same record as before results existed. It applies no result floor:
+// those belong to the command an agent replies through (coordinator
+// reply), so the supervisor's own endings and other in-process callers
+// record as they always did. The terminal state is durable before the hook runs; if the
 // hook fails the error is returned with the finished delegation, and
 // repeating the same reply, or NotifyDelegation, runs the hook again until
 // it succeeds. The replying process may also die between the terminal
@@ -770,6 +810,10 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 // and needs_tj (whose summary carries the question), to DeskDelegationFailed
 // ("delegation_failed"); the event's summary and error say which.
 func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal func(Delegation) error) (Delegation, error) {
+	r, result, err := replyResult(r)
+	if err != nil {
+		return Delegation{}, err
+	}
 	if !delegationTerminal(r.State) {
 		return Delegation{}, fmt.Errorf("%w: reply status must be done, blocked or needs_tj, not %q", errDelegation, r.State)
 	}
@@ -817,7 +861,7 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 			}
 			cur.Deduped = true
 		} else {
-			ev := DelegationEvent{At: now.UTC(), State: r.State, Summary: summary, Beads: beads, Error: errText, By: oneLine(r.By)}
+			ev := DelegationEvent{At: now.UTC(), State: r.State, Summary: summary, Beads: beads, Error: errText, By: oneLine(r.By), Result: result}
 			if err := appendDelegationEvent(id, ev); err != nil {
 				return err
 			}
@@ -839,6 +883,98 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 		return err
 	})
 	return out, err
+}
+
+// replyResult checks a reply's typed result, when it has one, and takes
+// the reply's state, summary, beads and error from it.
+func replyResult(r DelegationReply) (DelegationReply, *RunResult, error) {
+	if r.Result == nil {
+		return r, nil, nil
+	}
+	res, err := normalizeRunResult(*r.Result)
+	if err != nil {
+		return r, nil, err
+	}
+	if r.State != "" && r.State != res.Outcome {
+		return r, nil, fmt.Errorf("%w: reply status %s differs from its result's outcome %s", errDelegation, r.State, res.Outcome)
+	}
+	r.State, r.Summary, r.Beads, r.Error = res.Outcome, res.Summary, slices.Clone(res.Beads), res.Error
+	return r, &res, nil
+}
+
+// DelegationAmend corrects a finished delegation's result.
+type DelegationAmend struct {
+	// Patch holds the result's top-level fields to replace; a null value
+	// clears one. Fields a result does not have are ignored.
+	Patch map[string]json.RawMessage
+	By    string
+	// Validate, when set, checks the amended result before it is recorded:
+	// the reply command's floors. The store applies none of its own.
+	Validate func(RunResult) error
+}
+
+// AmendDelegation replaces fields of a finished delegation's result by
+// appending an amended record: the state, FinishedAt and the earlier
+// records stay as they were, and the summary, beads and error readers see
+// follow the amended result. A delegation finished by a prose reply is
+// amended from the result its summary, beads and error make. An amend
+// that changes nothing appends nothing and reports Deduped; changed lists
+// the fields that did change. An open or canceled delegation, an amend
+// naming another outcome, and one Validate refuses record nothing. It
+// runs no terminal hook: the desk session was told the outcome once, and
+// reads the amended result with `desk status <id>`.
+func AmendDelegation(id string, a DelegationAmend, now time.Time) (d Delegation, changed []string, err error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	err = withDelegationLock(id, func() error {
+		cur, err := GetDelegation(id)
+		if err != nil {
+			return err
+		}
+		d = cur
+		switch {
+		case !cur.Terminal:
+			return qmpErr(qmpInvalidRequest, map[string]any{"run": id, "state": cur.State},
+				"%s is %s: an amend corrects a finished delegation's result; finish it with a reply first", id, cur.State)
+		case cur.Canceled:
+			return qmpErr(qmpInvalidRequest, map[string]any{"run": id, "state": "canceled"},
+				"%s was canceled: a canceled delegation has no result to amend", id)
+		}
+		merged, fields, err := amendRunResult(delegationResult(cur), a.Patch)
+		if err != nil {
+			return err
+		}
+		if merged.Outcome != cur.State {
+			return qmpErr(qmpInvalidRequest, map[string]any{"field": "outcome", "run": id, "state": cur.State},
+				"an amend never changes the outcome: %s stays %s", id, cur.State)
+		}
+		if merged.Summary == "" {
+			return fmt.Errorf("%w: a result needs a summary", errDelegation)
+		}
+		if a.Validate != nil {
+			if err := a.Validate(merged); err != nil {
+				return err
+			}
+		}
+		if len(fields) == 0 {
+			d.Deduped = true
+			return nil
+		}
+		ev := DelegationEvent{At: now.UTC(), Amended: true, Summary: merged.Summary, Beads: merged.Beads, Error: merged.Error, By: oneLine(a.By), Result: &merged}
+		if err := appendDelegationEvent(id, ev); err != nil {
+			return err
+		}
+		if d, err = GetDelegation(id); err != nil {
+			return err
+		}
+		if d.Result == nil || !runResultEqual(*d.Result, merged) {
+			return fmt.Errorf("%w: %s did not record its amend", errDelegation, id)
+		}
+		changed = fields
+		return nil
+	})
+	return d, changed, err
 }
 
 // NotifyDelegation runs onTerminal for a finished delegation whose terminal
