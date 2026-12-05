@@ -584,3 +584,67 @@ func TestLeaseStorePrivate(t *testing.T) {
 		t.Fatal("a resource name reached a path")
 	}
 }
+
+// A keyed repeat of an acquire whose lease has since ended reports it as it
+// stands, and settles nothing: the bead still waits.
+func TestLeaseKeyedRepeatAfterRelease(t *testing.T) {
+	ct := newCoordTest(t)
+	var first leaseResult
+	ct.as("task-a").ok(&first, "lease", "acquire", "iac:x", "--key", "a-apply-1")
+	ct.as("task-a").ok(nil, "lease", "release", first.ID)
+	ct.as("task-c").ok(nil, "lease", "acquire", "iac:x")
+	ct.as("task-a").fails(qmpLeaseHeld, "lease", "acquire", "iac:x", "--wait")
+	var again leaseResult
+	ct.as("task-a").ok(&again, "lease", "acquire", "iac:x", "--key", "a-apply-1")
+	if !again.Deduped || again.ID != first.ID || again.State != leaseReleased || again.EndReason != leaseEndReleased {
+		t.Fatalf("keyed repeat = %+v", again)
+	}
+	out, _, _ := ct.as("task-a").run("lease", "acquire", "iac:x", "--key", "a-apply-1")
+	if !strings.Contains(out, "it has since released") {
+		t.Fatalf("keyed repeat = %q", out)
+	}
+	ws, _ := loadWatches()
+	if len(ws) != 1 || ws[0].Status != WatchStatusActive {
+		t.Fatalf("the wait was settled by a lease task-a does not hold: %+v", ws)
+	}
+	// A keyed repeat of a held lease shows it renewed.
+	var held, renewed leaseResult
+	ct.as("task-b").ok(&held, "lease", "acquire", "iac:y", "--key", "b-1")
+	ct.now = ct.now.Add(time.Minute)
+	ct.as("task-b").ok(&renewed, "lease", "renew", held.ID)
+	ct.as("task-b").ok(&again, "lease", "acquire", "iac:y", "--key", "b-1")
+	if !again.Deduped || !again.ExpiresAt.Equal(renewed.ExpiresAt) || again.State != leaseHeld {
+		t.Fatalf("keyed repeat of a renewed lease = %+v", again)
+	}
+}
+
+// A lease taken for a bead whose worker was never seen is bounded by its
+// TTL and its bead, not judged gone; once the worker is seen, it is.
+func TestLeaseHolderNeverSeen(t *testing.T) {
+	ct := newCoordTest(t)
+	var l leaseResult
+	ct.as("").ok(&l, "lease", "acquire", "iac:x", "--bead", "task-c", "--ttl", "3h")
+	if l.HolderSeenAt != nil {
+		t.Fatalf("seen at a coordinator's acquire: %+v", l)
+	}
+	for range 3 {
+		ct.leaseTick(ct.tickPassOf())
+		ct.now = ct.now.Add(leaseHolderGrace)
+	}
+	cur, _ := showLease("iac:x")
+	if cur.State != leaseHeld || cur.HolderMissingSince != nil {
+		t.Fatalf("a never-seen holder was judged gone: %+v", cur)
+	}
+	ct.idle("task-c")
+	ct.leaseTick(ct.tickPassOf())
+	if cur, _ = showLease("iac:x"); cur.HolderSeenAt == nil || !cur.HolderSeenAt.Equal(ct.now) {
+		t.Fatalf("worker seen: %+v", cur)
+	}
+	delete(ct.agents, agentName("task-c"))
+	ct.leaseTick(ct.tickPassOf())
+	ct.now = ct.now.Add(leaseHolderGrace)
+	ct.leaseTick(ct.tickPassOf())
+	if cur, _ = showLease("iac:x"); cur.State != leaseReleased || cur.EndReason != leaseEndHolderGone {
+		t.Fatalf("seen, then gone past the grace: %+v", cur)
+	}
+}

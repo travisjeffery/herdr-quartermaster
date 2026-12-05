@@ -32,8 +32,8 @@ import (
 // a step that records the token it acted under shows a stale holder after
 // the fact. The ticker is the only driver of time: a tick hook expires a
 // lease at its TTL, releases it early when its holder's bead closes or its
-// worker has been gone past a grace period, and wakes the workers waiting
-// on it (a watch of kind lease) in the same pass.
+// worker, once seen, has been gone past a grace period, and wakes the
+// workers waiting on it (a watch of kind lease) in the same pass.
 
 // Lease states.
 const (
@@ -48,7 +48,7 @@ const (
 	leaseEndTTL           = "ttl"            // its TTL passed
 	leaseEndHolderClosed  = "holder_closed"  // its holder's bead closed
 	leaseEndHolderMissing = "holder_missing" // its holder's bead does not exist
-	leaseEndHolderGone    = "holder_gone"    // its holder's worker was gone past the grace period
+	leaseEndHolderGone    = "holder_gone"    // its holder's worker, once seen, was gone past the grace period
 )
 
 const (
@@ -86,6 +86,10 @@ type leaseRecord struct {
 	EndedAt    *time.Time `json:"ended_at,omitempty"`
 	EndReason  string     `json:"end_reason,omitempty"`
 	By         *qmpActor  `json:"by,omitempty"`
+	// HolderSeenAt is when the holder's worker was first seen: at acquire
+	// when it took the lease itself, or by the ticker. Only a worker once
+	// seen can be judged gone.
+	HolderSeenAt *time.Time `json:"holder_seen_at,omitempty"`
 	// HolderMissingSince is when the ticker first saw the holder's worker
 	// gone; it is cleared when the worker is seen again.
 	HolderMissingSince *time.Time `json:"holder_missing_since,omitempty"`
@@ -355,6 +359,10 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 				Purpose: req.Purpose, Fencing: fence + 1, State: leaseHeld, TTLSeconds: req.TTLSeconds,
 				AcquiredAt: now, ExpiresAt: now.Add(ttl), By: by,
 			}
+			if leaseByHolder(by, req.Bead) {
+				seen := now
+				l.HolderSeenAt = &seen
+			}
 			// The fence goes down first: a crash after it skips a token, and
 			// a skipped token still rises.
 			if err := writeFence(dir, l.Fencing); err != nil {
@@ -378,7 +386,32 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 		return res, err
 	})
 	res.Deduped = deduped
+	if deduped && err == nil {
+		res.leaseRecord, err = leaseNow(res.leaseRecord)
+	}
 	return res, err
+}
+
+// leaseByHolder reports an actor that is the holder's own worker.
+func leaseByHolder(by *qmpActor, bead string) bool {
+	return by != nil && by.Kind == qmpKindWorker && by.Bead == bead
+}
+
+// leaseNow is l as it stands now: a keyed repeat returns the lease its key
+// first took, which may since have been renewed, released or expired.
+func leaseNow(l leaseRecord) (leaseRecord, error) {
+	found, ok, err := findLease(l.ID)
+	if err != nil || !ok {
+		return l, err
+	}
+	if found.Current != nil && found.Current.ID == l.ID {
+		return *found.Current, nil
+	}
+	if e := found.Last; e != nil && (e.Event == leaseReleased || e.Event == leaseExpired) {
+		at := e.At
+		l.State, l.EndReason, l.EndedAt = e.Event, e.Reason, &at
+	}
+	return l, nil
 }
 
 // leaseEventText is a transition in one English line, from typed fields.
@@ -588,6 +621,9 @@ func renewLease(id, bead string, ttl time.Duration, by *qmpActor, now time.Time)
 		}
 		renewed := now
 		cur.ExpiresAt, cur.RenewedAt, cur.TTLSeconds, cur.HolderMissingSince = now.Add(d), &renewed, int64(d/time.Second), nil
+		if cur.HolderSeenAt == nil && leaseByHolder(by, bead) {
+			cur.HolderSeenAt = &renewed
+		}
 		if err := writeLease(found.Dir, *cur); err != nil {
 			return err
 		}
@@ -748,7 +784,8 @@ func leaseHolderState(p tickPass, bead string, nonClosed map[string]Bead, thread
 
 // reapLeases ends every held lease that pass p finds past its expiry
 // (expired), whose holder's bead closed or does not exist, or whose
-// holder's worker has been gone for leaseHolderGrace (released), and
+// holder's worker, once seen, has been gone for leaseHolderGrace
+// (released), and
 // returns the leases it ended. Each decision is re-checked under the
 // resource's lock against the lease it was made for.
 func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, error) {
@@ -794,7 +831,7 @@ func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, err
 			case holderMissing:
 				state, reason = leaseReleased, leaseEndHolderMissing
 			case holderAbsent:
-				if l.HolderMissingSince != nil && now.Sub(*l.HolderMissingSince) >= leaseHolderGrace {
+				if l.HolderSeenAt != nil && l.HolderMissingSince != nil && now.Sub(*l.HolderMissingSince) >= leaseHolderGrace {
 					state, reason = leaseReleased, leaseEndHolderGone
 				}
 			}
@@ -815,11 +852,18 @@ func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, err
 				ended = append(ended, *cur)
 				return nil
 			}
+			// A worker never seen (the lease was taken for its bead by
+			// someone else, before it started) is not judged gone: its TTL
+			// and its bead closing bound the lease.
 			switch {
-			case holder == holderAbsent && cur.HolderMissingSince == nil:
+			case holder == holderAbsent && cur.HolderSeenAt != nil && cur.HolderMissingSince == nil:
 				since := now
 				cur.HolderMissingSince = &since
-			case holder == holderPresent && cur.HolderMissingSince != nil:
+			case holder == holderPresent && (cur.HolderSeenAt == nil || cur.HolderMissingSince != nil):
+				if cur.HolderSeenAt == nil {
+					seen := now
+					cur.HolderSeenAt = &seen
+				}
 				cur.HolderMissingSince = nil
 			default:
 				return nil

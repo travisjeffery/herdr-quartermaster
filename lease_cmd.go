@@ -31,7 +31,7 @@ when the resource is free, to acquire it again.
 Every lease carries a fencing token that only rises, across release, expiry
 and re-acquire: record the token a step acted under. The ticker expires a
 lease at its TTL (1m to 24h), and releases it early when its holder's bead
-closes or its worker has been gone 15 minutes.
+closes, or when its worker, once seen, has been gone 15 minutes.
 
 Leases are advisory: nothing refuses a step for want of one, and the
 bead-lifetime lock:<name> label that dispatch checks is unchanged.
@@ -90,7 +90,7 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 	actor := e.actor(*f.by)
 	var holder string
 	if err == nil {
-		holder, err = coordBead(*bead, actor, "hold a lease")
+		holder, err = e.coordBead(*bead, actor, "hold a lease")
 	}
 	if err != nil {
 		return coordFail(e, args, f.json, err)
@@ -103,7 +103,7 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 	res, err := acquireLease(req, &actor, e.now())
 	if qe, ok := asQMPError(err); ok && qe.Code == qmpLeaseHeld && *wait {
 		w, existing, werr := addLocalWatch(e.Cfg, e.Watch, Watch{Bead: holder, Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: resource}}},
-			func(x Watch) bool { return x.Params.Lease != nil && x.Params.Lease.Resource == resource })
+			func(x Watch) bool { return x.Params.Lease != nil && x.Params.Lease.Resource == resource }, nil)
 		if werr != nil {
 			return coordFail(e, args, f.json, coordWatchErr(holder, werr))
 		}
@@ -117,11 +117,13 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 	if err != nil {
 		return coordFail(e, args, f.json, err)
 	}
-	// Holding it, the bead no longer waits for it.
-	if _, werr := settleLocalWatches(holder, WatchKindLease, func(x Watch) bool {
-		return x.Params.Lease != nil && x.Params.Lease.Resource == resource
-	}, "settled: acquired "+res.ID); werr != nil {
-		e.Watch.logf("lease watches %s: %v", holder, werr)
+	// Holding it, the bead no longer waits for it. A keyed repeat of an
+	// acquire whose lease has since ended holds nothing, and settles nothing.
+	if res.heldAt(e.now()) && res.Holder.Bead == holder {
+		settled := func(x Watch) bool { return x.Params.Lease != nil && x.Params.Lease.Resource == resource }
+		if _, werr := settleLocalWatches(holder, WatchKindLease, settled, "settled: acquired "+res.ID); werr != nil {
+			e.Watch.logf("lease watches %s: %v", holder, werr)
+		}
 	}
 	if *f.json {
 		return printJSON(e.Stdout, res)
@@ -137,6 +139,10 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 	}
 	if res.Deduped {
 		line += fmt.Sprintf(" (key %s already took it; nothing changed)", *key)
+		if res.State != leaseHeld {
+			line = fmt.Sprintf("key %s already took %s as %s (fencing %d); it has since %s (%s): acquire it again with a new key",
+				*key, res.Resource, res.ID, res.Fencing, res.State, res.EndReason)
+		}
 	}
 	_, err = fmt.Fprintln(e.Stdout, line)
 	return err
@@ -157,7 +163,7 @@ func leaseRenewCmd(e coordCmdEnv, args []string) error {
 	actor := e.actor(*f.by)
 	var holder string
 	if err == nil {
-		holder, err = coordBead(*bead, actor, "renew a lease")
+		holder, err = e.coordBead(*bead, actor, "renew a lease")
 	}
 	var res leaseResult
 	if err == nil {
@@ -184,7 +190,7 @@ func leaseReleaseCmd(e coordCmdEnv, args []string) error {
 	actor := e.actor(*f.by)
 	var holder string
 	if err == nil {
-		holder, err = coordBead(*bead, actor, "release a lease")
+		holder, err = e.coordBead(*bead, actor, "release a lease")
 	}
 	var res leaseResult
 	if err == nil {

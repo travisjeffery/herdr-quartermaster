@@ -520,3 +520,94 @@ func TestSignalCommandRegistered(t *testing.T) {
 		t.Fatalf("a worker emitting for another bead = %v", err)
 	}
 }
+
+// Waiting again waits from now: a value set before the re-wait, which it
+// found does not hold, wakes nobody.
+func TestSignalRewaitWaitsFromNow(t *testing.T) {
+	ct := newCoordTest(t)
+	ct.working("task-b")
+	var first signalWaitOut
+	ct.as("task-b").ok(&first, "signal", "wait", "task-a/deploy", "--value", "verified")
+	ct.as("task-a").ok(nil, "signal", "emit", "deploy", "verified")
+	ct.pass() // met, but task-b is busy: deferred
+	ct.as("task-a").ok(nil, "signal", "emit", "deploy", "stopped")
+	var again signalWaitOut
+	ct.as("task-b").ok(&again, "signal", "wait", "task-a/deploy", "--value", "verified")
+	if again.State != "waiting" || again.Watch != first.Watch || !again.Existing {
+		t.Fatalf("re-wait = %+v", again)
+	}
+	ws, _ := loadWatches()
+	if len(ws) != 1 || ws[0].Params.Signal.AfterSeq != 2 {
+		t.Fatalf("watch = %+v", ws)
+	}
+	ct.idle("task-b")
+	ct.pass()
+	if len(*ct.tells) != 0 {
+		t.Fatalf("woken by a value set before the re-wait: %q", *ct.tells)
+	}
+	var v signalOut
+	ct.as("task-a").ok(&v, "signal", "emit", "deploy", "verified")
+	ct.pass()
+	if len(*ct.tells) != 1 || !strings.Contains((*ct.tells)[0], v.ID) {
+		t.Fatalf("tells = %q, want one naming %s", *ct.tells, v.ID)
+	}
+}
+
+// A worker's process claiming to be the operator still acts only for its
+// own bead; the operator outside a worker acts for any.
+func TestSignalOwnBeadDespiteOperatorClaim(t *testing.T) {
+	ct := newCoordTest(t)
+	e := ct.as("task-a").fails(qmpNotAuthorized, "signal", "emit", "deploy", "verified", "--bead", "task-b", "--by", "human")
+	if e.Details["own_bead"] != "task-a" {
+		t.Fatalf("refusal = %+v", e)
+	}
+	ct.as("task-a").fails(qmpNotAuthorized, "lease", "acquire", "iac:x", "--bead", "task-b", "--by", "human")
+	var s signalOut
+	ct.as("task-a").ok(&s, "signal", "emit", "deploy", "verified", "--by", "human")
+	if s.Bead != "task-a" || s.By.Kind != qmpKindOperator {
+		t.Fatalf("operator claim in a worker = %+v", s)
+	}
+	ct.as("").ok(&s, "signal", "emit", "deploy", "verified", "--bead", "task-b", "--by", "human")
+	if s.Bead != "task-b" {
+		t.Fatalf("operator = %+v", s)
+	}
+}
+
+// A worker that cannot be looked up is not waited on: the wake triggers,
+// and the coordinator hears it did not land.
+func TestSignalWaitLookupFailureTriggers(t *testing.T) {
+	ct := newCoordTest(t)
+	ct.watch.AgentFor = func(Bead) (*Agent, error) { return nil, errors.New("herdr unreachable") }
+	ct.as("task-b").ok(nil, "signal", "wait", "task-a/deploy", "--value", "verified")
+	ct.as("task-a").ok(nil, "signal", "emit", "deploy", "verified")
+	ct.pass()
+	items, err := readInbox()
+	if err != nil || len(items) != 1 || !strings.Contains(items[0].Summary, "worker lookup failed: herdr unreachable") {
+		t.Fatalf("inbox = %+v, %v", items, err)
+	}
+	ws, _ := loadWatches()
+	if len(ws) != 1 || ws[0].Status != WatchStatusTriggered {
+		t.Fatalf("watch = %+v", ws)
+	}
+}
+
+// Evidence from a caller other than the CLI holds to the CLI's shapes.
+func TestSignalEvidenceValidatedForEveryCaller(t *testing.T) {
+	newCoordTest(t)
+	for _, ev := range []signalEvidence{
+		{Kind: "pr", URL: "https://github.com/example/app/actions/runs/1"},
+		{Kind: "url", URL: "file:///etc/passwd"},
+		{Kind: "commit", SHA: "not-a-sha"},
+		{Kind: "commit", SHA: "0f1e2d3c", URL: "https://example.com"},
+		{Kind: "tap", URL: "https://example.com"},
+	} {
+		_, _, err := emitSignal(signalEmitRequest{Bead: "task-a", Name: "deploy", Value: "verified", Evidence: []signalEvidence{ev}}, nil, t0)
+		if qe, ok := asQMPError(err); !ok || qe.Code != qmpInvalidRequest {
+			t.Errorf("evidence %+v = %v", ev, err)
+		}
+	}
+	if _, _, err := emitSignal(signalEmitRequest{Bead: "task-a", Name: "deploy", Value: "verified", Source: signalObserved,
+		Evidence: []signalEvidence{{Kind: "run", URL: "https://github.com/example/app/actions/runs/1"}, {Kind: "commit", SHA: "0f1e2d3c"}}}, nil, t0); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1150,18 +1150,18 @@ func TestWatchLocalKinds(t *testing.T) {
 	if err := validateWatch(cfg, &Watch{Bead: "task-a", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "../x"}}}); err == nil {
 		t.Fatal("accepted a resource outside the pattern")
 	}
-	if _, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-x", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "iac:x"}}}, func(Watch) bool { return false }); !errors.Is(err, errWatchBeadClosed) {
+	if _, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-x", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "iac:x"}}}, func(Watch) bool { return false }, nil); !errors.Is(err, errWatchBeadClosed) {
 		t.Fatalf("a wait on a closed bead = %v", err)
 	}
-	if _, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindHTTP}, func(Watch) bool { return false }); err == nil {
+	if _, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindHTTP}, func(Watch) bool { return false }, nil); err == nil {
 		t.Fatal("addLocalWatch took a remote kind")
 	}
 
-	sig, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindSignal, Params: WatchParams{Signal: &SignalWatchParams{Bead: "task-b", Name: "deploy", Values: []string{"verified"}}}}, func(Watch) bool { return false })
+	sig, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindSignal, Params: WatchParams{Signal: &SignalWatchParams{Bead: "task-b", Name: "deploy", Values: []string{"verified"}}}}, func(Watch) bool { return false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lw, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "iac:x"}}}, func(Watch) bool { return false })
+	lw, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "iac:x"}}}, func(Watch) bool { return false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

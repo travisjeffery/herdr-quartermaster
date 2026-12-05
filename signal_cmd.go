@@ -69,12 +69,21 @@ func (e coordCmdEnv) actor(by string) qmpActor {
 }
 
 // coordBead is the bead a signal or lease step acts for: --bead, or the
-// worker's own bead. A worker acts only for its own bead. action says what
-// the step does ("emit a signal"), for the refusals.
-func coordBead(flagBead string, a qmpActor, action string) (string, error) {
+// worker's own bead. A worker acts only for its own bead, and so does a
+// worker's process that claims to be the operator (--by human): the bead
+// its launcher set is what it is, whatever it says. action says what the
+// step does ("emit a signal"), for the refusals.
+func (e coordCmdEnv) coordBead(flagBead string, a qmpActor, action string) (string, error) {
+	own := ""
+	switch {
+	case a.Kind == qmpKindWorker:
+		own = a.Bead
+	case a.Kind == qmpKindOperator && a.Attestation.Layer == "":
+		own = strings.TrimSpace(e.getenv("QUARTERMASTER_BEAD"))
+	}
 	bead := strings.TrimSpace(flagBead)
 	if bead == "" {
-		bead = a.Bead
+		bead = own
 	}
 	if bead == "" {
 		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"},
@@ -83,9 +92,9 @@ func coordBead(flagBead string, a qmpActor, action string) (string, error) {
 	if err := checkCoordBead("bead", bead); err != nil {
 		return "", err
 	}
-	if a.Kind == qmpKindWorker && a.Bead != "" && bead != a.Bead {
-		return "", qmpErr(qmpNotAuthorized, map[string]any{"bead": bead, "own_bead": a.Bead},
-			"a worker may %s only for its own bead (%s), not for %s", action, a.Bead, bead)
+	if own != "" && bead != own {
+		return "", qmpErr(qmpNotAuthorized, map[string]any{"bead": bead, "own_bead": own},
+			"a worker may %s only for its own bead (%s), not for %s", action, own, bead)
 	}
 	return bead, nil
 }
@@ -227,7 +236,7 @@ func signalEmitCmd(e coordCmdEnv, args []string) error {
 		return coordFail(e, args, f.json, err)
 	}
 	actor := e.actor(*f.by)
-	b, err := coordBead(*bead, actor, "emit a signal")
+	b, err := e.coordBead(*bead, actor, "emit a signal")
 	if err != nil {
 		return coordFail(e, args, f.json, err)
 	}
@@ -372,7 +381,7 @@ func signalWaitCmd(e coordCmdEnv, args []string) error {
 	}
 	var waiter string
 	if err == nil {
-		waiter, err = coordBead(*waiterFlag, e.actor(*f.by), "wait on a signal")
+		waiter, err = e.coordBead(*waiterFlag, e.actor(*f.by), "wait on a signal")
 	}
 	var expiresAt *time.Time
 	if err == nil && *expires != "" {
@@ -408,6 +417,15 @@ func signalWaitCmd(e coordCmdEnv, args []string) error {
 		func(x Watch) bool {
 			s := x.Params.Signal
 			return s != nil && s.Bead == p.Bead && s.Name == p.Name && slices.Equal(s.Values, p.Values)
+		},
+		// Waiting again waits from now: a value set before this wait,
+		// which the wait just found does not hold, wakes nobody.
+		func(x *Watch) bool {
+			if x.Params.Signal.AfterSeq >= p.AfterSeq {
+				return false
+			}
+			x.Params.Signal.AfterSeq = p.AfterSeq
+			return true
 		})
 	if err != nil {
 		return coordFail(e, args, f.json, coordWatchErr(waiter, err))

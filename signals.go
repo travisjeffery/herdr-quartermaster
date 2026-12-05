@@ -189,6 +189,22 @@ func validateSignalEmit(req *signalEmitRequest) error {
 		return qmpErr(qmpInvalidRequest, map[string]any{"field": "evidence", "max": signalEvidenceMax},
 			"a signal carries at most %d pieces of evidence", signalEvidenceMax)
 	}
+	// Evidence built by a caller other than the CLI holds to what
+	// parseSignalEvidence would have made of it.
+	for i, ev := range req.Evidence {
+		raw := ev.URL
+		if ev.Kind == "commit" {
+			raw = "commit:" + ev.SHA
+		}
+		want, err := parseSignalEvidence(raw)
+		if err != nil {
+			return err
+		}
+		if want != ev {
+			return qmpErr(qmpInvalidRequest, map[string]any{"field": "evidence", "index": i},
+				"evidence %d is not one URL or commit:<sha> with the kind its shape gives (%s)", i, want.Kind)
+		}
+	}
 	note, err := qmpText("note", req.Note, signalNoteMax)
 	if err != nil {
 		return err

@@ -1424,10 +1424,8 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 			}
 			if r.err == nil && !r.res.Triggered && w.Kind.local() && w.ConsecutiveErrors == 0 {
 				// A local watch is read every pass: a read that changed
-				// nothing leaves the store alone rather than rewriting it.
-				if r.res.Deferred != "" {
-					env.logf("watch %s (%s) met; wake deferred: %s", w.ID, w.Bead, r.res.Deferred)
-				}
+				// nothing (a deferred wake included) leaves the store
+				// alone rather than rewriting it, and logs nothing.
 				pendingOrErr = append(pendingOrErr, watchCheckOutcome{Watch: *w, Action: "pending"})
 				continue
 			}
@@ -1564,7 +1562,7 @@ func notifyWatchTriggered(env WatchEnv, w Watch, b Bead, hasBead bool, agents ma
 // Delivered via the existing worker tell path with a clear automated
 // non-approving header.
 func tryWakeWatchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent) (bool, string) {
-	a, reason, _ := watchWorker(env, w, b, hasBead, agents)
+	a, reason := watchWorker(env, w, b, hasBead, agents)
 	if a == nil {
 		return false, reason
 	}
@@ -1583,23 +1581,24 @@ func tryWakeWatchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[
 }
 
 // watchWorker is the bead's running worker a wake would go to, or why
-// there is none: the bead's state forbids a wake, no worker runs, or it is
-// parked. retry marks a reason that may pass by itself (the lookup failed).
-func watchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent) (a *Agent, reason string, retry bool) {
+// there is none: the bead's state forbids a wake, no worker runs, it is
+// parked, or the lookup failed.
+func watchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent) (*Agent, string) {
 	if !hasBead {
-		return nil, "bead state unavailable", false
+		return nil, "bead state unavailable"
 	}
 	switch b.Status {
 	case StatusNeedsMe:
-		return nil, "bead is needs_me", false
+		return nil, "bead is needs_me"
 	case StatusClosed:
-		return nil, "bead is closed", false
+		return nil, "bead is closed"
 	case StatusOpen:
-		return nil, "bead is open", false
+		return nil, "bead is open"
 	}
 	if headlessOwned(w.Bead) {
-		return nil, "headless-owned bead", false
+		return nil, "headless-owned bead"
 	}
+	var a *Agent
 	if agents != nil && (beadHost(b) == "" || beadHost(b) == localHost) {
 		if found, ok := agents[agentName(w.Bead)]; ok {
 			cp := found
@@ -1609,30 +1608,28 @@ func watchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]
 	if a == nil && env.AgentFor != nil {
 		found, err := env.AgentFor(b)
 		if err != nil {
-			return nil, "worker lookup failed: " + err.Error(), true
+			return nil, "worker lookup failed: " + err.Error()
 		}
 		a = found
 	}
 	if a == nil {
-		return nil, "no worker running", false
+		return nil, "no worker running"
 	}
 	if a.Backend == rpcBackend && rpcParked(w.Bead) {
-		return nil, "worker is parked", false
+		return nil, "worker is parked"
 	}
-	return a, "", false
+	return a, ""
 }
 
 // watchWakeDeferred is why a local watch whose condition holds should wait
 // before it triggers: its worker runs but is busy (working, or blocked at a
-// prompt), or could not be looked up. It is woken once at rest, rather than
-// the one-shot wake being spent while it cannot take it. "" when the wake
-// should go now, or can never go, which the trigger then records.
+// prompt), and is woken once at rest rather than the one-shot wake being
+// spent while it cannot take it. "" when the wake should go now, or can
+// never go (no worker, needs_me, a failed lookup), which the trigger then
+// records for the coordinator as any watch does. A worker busy for good
+// is bounded by the wait's --expires and its bead closing.
 func watchWakeDeferred(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent) string {
-	a, reason, retry := watchWorker(env, w, b, hasBead, agents)
-	switch {
-	case retry:
-		return reason
-	case a != nil && !agentReady(a):
+	if a, _ := watchWorker(env, w, b, hasBead, agents); a != nil && !agentReady(a) {
 		return "worker is " + a.Status
 	}
 	return ""
@@ -1806,7 +1803,9 @@ var errWatchBeadClosed = errors.New("the bead is already closed")
 // addLocalWatch registers w, a signal or lease wait, for an open or active
 // bead, unless an active watch the same holds for that bead already: then
 // it returns that one, with existing set, so waiting twice wakes once.
-func addLocalWatch(cfg Config, env WatchEnv, w Watch, same func(Watch) bool) (Watch, bool, error) {
+// update, when set, may bring that watch up to date with w (and reports
+// whether it changed it).
+func addLocalWatch(cfg Config, env WatchEnv, w Watch, same func(Watch) bool, update func(*Watch) bool) (Watch, bool, error) {
 	if !w.Kind.local() {
 		return Watch{}, false, fmt.Errorf("watch kind %q is not a local wait", w.Kind)
 	}
@@ -1834,10 +1833,12 @@ func addLocalWatch(cfg Config, env WatchEnv, w Watch, same func(Watch) bool) (Wa
 	w.Bead = b.ID
 	existing := false
 	err = withWatchStoreLock(func(s *watchStore) (bool, error) {
-		for _, x := range s.Watches {
-			if x.Status == WatchStatusActive && x.Kind == w.Kind && x.Bead == w.Bead && same(x) {
-				w, existing = x, true
-				return false, nil
+		for i := range s.Watches {
+			x := &s.Watches[i]
+			if x.Status == WatchStatusActive && x.Kind == w.Kind && x.Bead == w.Bead && same(*x) {
+				dirty := update != nil && update(x)
+				w, existing = *x, true
+				return dirty, nil
 			}
 		}
 		id, err := newWatchID(s.Watches)
