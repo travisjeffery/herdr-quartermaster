@@ -1124,3 +1124,69 @@ func TestWatchCLICheckAndHumanListOutput(t *testing.T) {
 		t.Fatalf("forced trigger check: %q err=%v", out.String(), err)
 	}
 }
+
+// Signal and lease watches come only from `signal wait` and `lease acquire
+// --wait`: `watch add` refuses them, a local wait's store entry is a wake
+// checked every pass, and a pass narrowed to one kind leaves the others.
+func TestWatchLocalKinds(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := t0
+	beads := map[string]Bead{
+		"task-a": {ID: "task-a", Status: StatusInProgress},
+		"task-b": {ID: "task-b", Status: StatusInProgress},
+		"task-x": {ID: "task-x", Status: StatusClosed},
+	}
+	env, _, tells := testWatchEnv(t, &now, beads)
+	cfg := defaultConfig()
+	for _, kind := range []string{"signal", "lease"} {
+		err := watchCmd(cfg, env, []string{"add", "task-a", "--kind", kind}, &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "quartermaster "+kind) {
+			t.Fatalf("watch add --kind %s = %v, want a pointer to its own command", kind, err)
+		}
+	}
+	if err := validateWatch(cfg, &Watch{Bead: "task-a", Kind: WatchKindSignal, Params: WatchParams{Signal: &SignalWatchParams{Bead: "task-b", Name: "Deploy"}}}); err == nil {
+		t.Fatal("accepted a signal name outside the pattern")
+	}
+	if err := validateWatch(cfg, &Watch{Bead: "task-a", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "../x"}}}); err == nil {
+		t.Fatal("accepted a resource outside the pattern")
+	}
+	if _, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-x", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "iac:x"}}}, func(Watch) bool { return false }, nil); !errors.Is(err, errWatchBeadClosed) {
+		t.Fatalf("a wait on a closed bead = %v", err)
+	}
+	if _, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindHTTP}, func(Watch) bool { return false }, nil); err == nil {
+		t.Fatal("addLocalWatch took a remote kind")
+	}
+
+	sig, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindSignal, Params: WatchParams{Signal: &SignalWatchParams{Bead: "task-b", Name: "deploy", Values: []string{"verified"}}}}, func(Watch) bool { return false }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lw, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "iac:x"}}}, func(Watch) bool { return false }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig.OnTrigger != WatchOnTriggerWake || sig.Every != "30s" || sig.Label != "signal task-b/deploy = verified" || lw.Label != "lease iac:x free" {
+		t.Fatalf("local watches = %+v / %+v", sig, lw)
+	}
+	var out bytes.Buffer
+	if err := watchCmd(cfg, env, []string{"list", "task-a"}, &out); err != nil || !strings.Contains(out.String(), "signal task-b/deploy = verified") || !strings.Contains(out.String(), "lease iac:x free") {
+		t.Fatalf("watch list = %q, %v", out.String(), err)
+	}
+
+	// The lease is free (never taken), the signal unset: a pass narrowed
+	// to signals triggers nothing; one narrowed to leases triggers only
+	// the lease watch, with the agent idle.
+	agents := map[string]Agent{"task-a": {Name: "task-a", Kind: "pi", Status: "idle"}}
+	threads := []Thread{{Bead: beads["task-a"], Agent: &Agent{Name: "task-a", Status: "idle"}}}
+	outcomes, err := runWatchesPassOf(cfg, env, threads, agents, watchFilter{Kinds: []WatchKind{WatchKindSignal}}, false)
+	if err != nil || len(outcomes) != 1 || outcomes[0].Action != "pending" || len(*tells) != 0 {
+		t.Fatalf("signal pass = %+v, %v, tells %q", outcomes, err, *tells)
+	}
+	outcomes, err = runWatchesPassOf(cfg, env, threads, agents, watchFilter{Kinds: []WatchKind{WatchKindLease}}, false)
+	if err != nil || len(outcomes) != 1 || outcomes[0].Action != "triggered" || outcomes[0].Watch.ID != lw.ID || len(*tells) != 1 {
+		t.Fatalf("lease pass = %+v, %v, tells %q", outcomes, err, *tells)
+	}
+	if !strings.Contains((*tells)[0], "iac:x is free (never leased)") {
+		t.Fatalf("wake = %q", (*tells)[0])
+	}
+}
