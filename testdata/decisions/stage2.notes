@@ -1,0 +1,16 @@
+PR: https://github.com/example/infra/pull/1201
+MILESTONE [stage1]: stage 1 applied to the dev stack and verified
+QUESTION: The stage 2 plan has four in-place updates, not one. Apply it with the three riders, or hold? Recommendation: 1 — the riders are merged and reviewed.
+Details: The riders are the log pipeline values, the alert routes and the dashboard folder, each merged after review.
+Evidence: tofu example/prod (0 create, 4 update, 0 replace, 0 destroy) · plan 9a8b7c6d5e4f
+OPTIONS:
+1. Apply the plan with its riders
+2. Hold until the riders land separately, then retry
+3. Stop the rollout here
+CLASS: 7 — in-place apply to a production stack
+STAGE 2 PREVIEW: tofu plan for example/prod
+  ~ update log_pipeline (values)
+  ~ update alert_routes (receivers)
+  ~ update dashboards (folder)
+  ~ update stack_tags (owner)
+Plan: 0 to add, 4 to change, 0 to destroy.

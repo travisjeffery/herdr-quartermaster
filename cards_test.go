@@ -367,11 +367,22 @@ func TestQuestionCardValidationAndStaleDetection(t *testing.T) {
 	if live, _ := questionCardLive(card, store.beads["b-1"]); !live {
 		t.Fatal("fresh card should be live")
 	}
-	// Appending an unrelated trailing note supersedes the OPTIONS block.
+	// The card asked a decision record: a trailing note neither closes it
+	// nor changes what it asks, so the card stays live.
+	if card.DecisionID == "" || card.Rev != 1 {
+		t.Fatalf("card names no decision: %+v", card)
+	}
 	bTrail := store.beads["b-1"]
 	bTrail.Notes += "\nactually never mind"
-	if live, _ := questionCardLive(card, bTrail); live {
-		t.Error("card with trailing note should be stale")
+	if live, why := questionCardLive(card, bTrail); !live {
+		t.Errorf("card with trailing note should stay live: %s", why)
+	}
+	// A card asked before records (no decision id) is still tied to the
+	// note: the same trailing note makes it stale.
+	legacyCard := card
+	legacyCard.DecisionID, legacyCard.Rev = "", 0
+	if live, _ := questionCardLive(legacyCard, bTrail); live {
+		t.Error("a record-less card with a trailing note should be stale")
 	}
 	// Replacing with a different question mismatches hash.
 	bReplaced := store.beads["b-1"]
