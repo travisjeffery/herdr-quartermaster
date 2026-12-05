@@ -957,3 +957,145 @@ func TestDecisionQuestionView(t *testing.T) {
 		t.Fatalf("thread view = %+v %v", q3, ok)
 	}
 }
+
+// A projection that fails after its note landed resumes at the next step:
+// the retry never writes a second question or answer note.
+func TestDecisionProjectionResumesAtFailedStep(t *testing.T) {
+	isolateDecisions(t)
+	f := newDecisionFake("task-55", StatusInProgress, "")
+	statusFails := 1
+	env := f.cardEnv(envOf())
+	env.setStatus = func(id, status string) error {
+		if statusFails > 0 {
+			statusFails--
+			return errors.New("bd update timed out")
+		}
+		return f.setStatus(id, status)
+	}
+	card := `{"question":"Deploy the hotfix now?","class":4,"options":[{"label":"Deploy"},{"label":"Wait"}]}`
+	var out strings.Builder
+	err := cardCmd(defaultConfig(), env, []string{"ask", "task-55", "--file", "-"}, strings.NewReader(card), &out)
+	if err == nil || !strings.Contains(err.Error(), "setting task-55 to needs_me failed") {
+		t.Fatalf("ask with a failing status = %v", err)
+	}
+	r := onlyOpenDecision(t, "task-55")
+	if r.projected() || !r.stepDone(decisionStepNote) || r.stepDone(decisionStepStatus) {
+		t.Fatalf("after the failure: projected %v, steps %+v", r.projected(), r.Projection)
+	}
+	// The re-ask dedupes and finishes the projection without a second note.
+	again, raw, err := askCardJSON(t, f, envOf(), card)
+	if err != nil || again.Outcome != decisionOutcomeDeduped {
+		t.Fatalf("re-ask = %+v %s %v", again, raw, err)
+	}
+	b, notes, _ := f.snapshot()
+	if countPrefix(notes, "QUESTION: Deploy the hotfix now?") != 1 || b.Status != StatusNeedsMe {
+		t.Fatalf("notes %q, status %s", notes, b.Status)
+	}
+	if got, _ := readDecision("task-55", r.ID); !got.projected() {
+		t.Fatalf("record = %+v", got)
+	}
+
+	// The same for an answer: its note lands, setting the status fails,
+	// and the ticker finishes without a second NEEDS_ME ANSWERED.
+	pEnv := f.promptEnv()
+	statusFails = 1
+	pEnv.setStatus = env.setStatus
+	if _, err := answerNeedsMeBy(pEnv, "task-55", "o1", "", r.ID+"@1", "human", "cli", "", -1); err == nil || !strings.Contains(err.Error(), "returning it to in_progress failed") {
+		t.Fatalf("answer with a failing status = %v", err)
+	}
+	b, _, _ = f.snapshot()
+	if err := decisionTick(decisionTickEnv{decisionBeadEnv: f.beadEnv(), now: time.Now(), beads: []Bead{b}}); err != nil {
+		t.Fatal(err)
+	}
+	b, notes, _ = f.snapshot()
+	if n := countPrefix(notes, "NEEDS_ME ANSWERED:"); n != 1 || b.Status != StatusInProgress {
+		t.Fatalf("%d answer notes %q, status %s", n, notes, b.Status)
+	}
+	if evs := answeredEvents(t); len(evs) != 1 {
+		t.Fatalf("answered events = %d", len(evs))
+	}
+	if got, _ := readDecision("task-55", r.ID); got.State != decisionStateAnswered || !got.projected() {
+		t.Fatalf("record = %+v", got)
+	}
+}
+
+// A re-ask meets what the notes say past the open record: answered in the
+// pane (a resume note) means the identical card opens afresh with its note,
+// not a silent dedupe; a newer block written by hand is replaced by it.
+func TestDecisionReaskAfterNotesMovedOn(t *testing.T) {
+	isolateDecisions(t)
+	card := `{"question":"Ship to all regions or one first?","class":6,"options":[{"label":"All regions"},{"label":"One region first"}]}`
+	f := newDecisionFake("task-56", StatusInProgress, "")
+	worker := workerEnv("task-56")
+	first := askCard(t, f, worker, card)
+	f.set(func(f *decisionFake) { f.bead.Status = StatusInProgress; f.bead.Notes += "\n" + resumeNote })
+	again := askCard(t, f, worker, card)
+	if again.Outcome != decisionOutcomeOpened || again.DecisionID == first.DecisionID {
+		t.Fatalf("re-ask after a resume note = %+v", again)
+	}
+	b, notes, _ := f.snapshot()
+	if countPrefix(notes, "QUESTION: Ship to all regions or one first?") != 2 || b.Status != StatusNeedsMe {
+		t.Fatalf("notes %q, status %s", notes, b.Status)
+	}
+	if old, _ := readDecision("task-56", first.DecisionID); old.State != decisionStateWithdrawn || old.ClosedBy.Attestation.Rule != decisionRuleClosedNotes {
+		t.Fatalf("old = %+v", old)
+	}
+	if _, _, err := beadQuestion(f.promptEnv(), "task-56"); err != nil {
+		t.Fatalf("the re-asked question is not answerable: %v", err)
+	}
+
+	g := newDecisionFake("task-57", StatusInProgress, "")
+	gw := workerEnv("task-57")
+	g1 := askCard(t, g, gw, card)
+	g.appendRaw("QUESTION: Ship today or tomorrow?\nOPTIONS:\n1. Today\n2. Tomorrow\nCLASS: 6 — staging rollout")
+	g2 := askCard(t, g, gw, card)
+	if g2.Outcome != decisionOutcomeSuperseded || g2.DecisionID == g1.DecisionID {
+		t.Fatalf("re-ask after a hand-written block = %+v", g2)
+	}
+	if r := onlyOpenDecision(t, "task-57"); r.ID != g2.DecisionID || r.Source != decisionSourceCard {
+		t.Fatalf("open = %+v", r)
+	}
+	if _, notes, _ := g.snapshot(); countPrefix(notes, "QUESTION: Ship to all regions or one first?") != 2 {
+		t.Fatalf("notes %q", notes)
+	}
+}
+
+// A decision past its deadline is not offered before the ticker expires
+// it: no confirm page, no links, no live card, no live view.
+func TestDecisionExpiredNotOffered(t *testing.T) {
+	isolateDecisions(t)
+	t0 := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+	clock := t0
+	decisionNow = func() time.Time { return clock }
+	f := newDecisionFake("backend-ab12", StatusInProgress, "")
+	out := askCard(t, f, envOf(), `{"question":"Approve the grant?","class":5,"options":[{"label":"Approve"},{"label":"Deny"}],"expires_at":"2026-12-05T09:10:00Z"}`)
+	s, err := newTapServer(TapConfig{Enabled: true, Devices: []string{"iphone181"}}, f.promptEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.whois = func(string) (tapIdentity, error) { return tapIdentity{Device: "iphone181", User: "u@"}, nil }
+	tok, _, err := mintTapTokenKind(s.secret, tapKindQuestion, "backend-ab12", out.Hash, "1", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, body := tapRequest(s, http.MethodGet, tok, tapPhoneAddr); code != http.StatusOK {
+		t.Fatalf("confirm before the deadline = %d %q", code, body)
+	}
+	clock = t0.Add(11 * time.Minute)
+	if code, body := tapRequest(s, http.MethodGet, tok, tapPhoneAddr); code != http.StatusConflict || !strings.Contains(body, "decision_expired") {
+		t.Fatalf("confirm past the deadline = %d %q", code, body)
+	}
+	_, _, err = beadQuestion(f.promptEnv(), "backend-ab12")
+	wantQMP(t, err, qmpDecisionExpired, 13)
+	b, _, _ := f.snapshot()
+	if _, rec, ok := questionDecisionView(b); ok || rec == nil {
+		t.Fatalf("view past the deadline: ok %v rec %v", ok, rec)
+	}
+	card, _ := readQuestionCard("backend-ab12")
+	if live, why := questionCardLive(card, b); live || !strings.Contains(why, "expired") {
+		t.Fatalf("card live %v (%s)", live, why)
+	}
+	if got, _ := readDecision("backend-ab12", out.DecisionID); got.State != decisionStateOpen {
+		t.Fatalf("a read expired it: %+v", got) // only the ticker transitions it
+	}
+}

@@ -451,6 +451,11 @@ func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
 	if rec == nil || rec.State != decisionStateOpen {
 		return b, NeedsMeQuestion{}, gone
 	}
+	if rec.expired(decisionNow()) {
+		// Past its deadline it is not offered (no confirm page, no
+		// links) even before the ticker expires it.
+		return b, NeedsMeQuestion{}, decisionExpiredErr(*rec)
+	}
 	return b, rec.question(), nil
 }
 
@@ -512,28 +517,9 @@ type answerOutcome struct {
 	prompt string
 }
 
-// projectAnswer puts a just-claimed answer on the bead: its note,
-// in_progress, its journal line, and the decision.answered event carrying
-// the attestation. The claim already made it the answer: a failure here is
-// reported and the ticker finishes the projection.
+// projectAnswer puts a just-claimed answer on the bead (projectAnswerSteps).
 func projectAnswer(env promptEnv, r *decisionRecord, now time.Time) error {
-	a := r.Answer
-	if err := env.note(r.Bead, a.Note); err != nil {
-		return fmt.Errorf("noting the answer on %s failed: %w (the answer is claimed as %s and the ticker finishes recording it)", r.Bead, err, r.ref())
-	}
-	if env.setStatus == nil {
-		return errors.New("the answer is noted but this process cannot set bead status")
-	}
-	if err := env.setStatus(r.Bead, StatusInProgress); err != nil {
-		return fmt.Errorf("the answer is noted on %s but returning it to in_progress failed: %w", r.Bead, err)
-	}
-	if err := appendJournal(journalRecord{At: now, Kind: journalNeedsMe, Bead: r.Bead, Class: a.JournalClass, Text: a.JournalText}); err != nil {
-		return fmt.Errorf("answered, but journaling it failed: %w", err)
-	}
-	if _, err := qmpEmit(decisionAnsweredEvent(*r, now)); err != nil {
-		return fmt.Errorf("answered, but journaling its attestation failed: %w", err)
-	}
-	return markProjected(r, now)
+	return projectAnswerSteps(decisionBeadEnv{show: env.show, note: env.note, setStatus: env.setStatus}, r, now)
 }
 
 // promptAnswered prompts the answered question's worker, or says why not.

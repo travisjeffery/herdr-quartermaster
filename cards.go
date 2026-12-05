@@ -282,6 +282,8 @@ func questionCardLive(card QuestionCard, b Bead) (bool, string) {
 			switch {
 			case r.State != decisionStateOpen:
 				return false, fmt.Sprintf("decision %s is %s", r.ID, r.State)
+			case r.expired(decisionNow()):
+				return false, fmt.Sprintf("decision %s expired at %s", r.ID, r.ExpiresAt.UTC().Format(time.RFC3339))
 			case r.LegacyHash != card.Hash:
 				return false, fmt.Sprintf("decision %s is at rev %d [%s], not the card's [%s]", r.ID, r.Rev, r.LegacyHash, card.Hash)
 			case r.Anchor.holds(b.Notes):

@@ -211,6 +211,7 @@ type decisionRecord struct {
 	ProjectedRev   int             `json:"projected_rev"`
 	ProjectedState string          `json:"projected_state,omitempty"`
 	ProjectedAt    *time.Time      `json:"projected_at,omitempty"`
+	Projection     *decisionSteps  `json:"projection,omitempty"`
 	Answer         *decisionAnswer `json:"answer"`
 }
 
@@ -894,6 +895,14 @@ func askDecisionLocked(b Bead, s decisionAskSpec, now time.Time) (decisionAskRes
 	}
 	next := decisionFromCard(s, now)
 	open := openDecision(recs)
+	if open != nil && open.Anchor.holds(b.Notes) {
+		// What the notes say past the open record decides what this ask
+		// meets: a question already answered or closed in them is no
+		// longer open, and a newer block written there is the record now.
+		if open, _, err = settleOpenLocked(b, open, now); err != nil {
+			return decisionAskResult{}, err
+		}
+	}
 	if open != nil && !open.Anchor.holds(b.Notes) {
 		// The notes were rewritten under it: it no longer describes this
 		// bead, whoever asked it.
@@ -1001,6 +1010,23 @@ func saveSuperseded(old, next *decisionRecord, now time.Time) error {
 // ---------------------------------------------------------------------------
 // Adoption: the record-first question lookup
 
+// settleOpenLocked applies the notes written after an anchored open record
+// to it: it holds; a later block or QUESTION: line is a new ask (the
+// revised or superseding record is returned); or an answer or close
+// written past it withdraws it (closed is true, and nil is returned).
+func settleOpenLocked(b Bead, open *decisionRecord, now time.Time) (rec *decisionRecord, closed bool, err error) {
+	switch act, q, structured := recordTail(*open, b.Notes); act {
+	case tailNewAsk:
+		rec, err = adoptLocked(b, open, q, structured, now)
+		return rec, false, err
+	case tailClosed:
+		err = closeOpenDecisionLocked(decisionBeadEnv{}, open, decisionStateWithdrawn, qmpSystemActor(decisionRuleClosedNotes),
+			"the notes record an answer or close past it", "", "", now)
+		return nil, err == nil, err
+	}
+	return open, false, nil
+}
+
 // liveQuestionLocked is b's live question as a record, with the bead's lock
 // held: its open record, adopting the question its notes ask when it has
 // none. Of the notes written after an open record, a later QUESTION/OPTIONS
@@ -1018,21 +1044,14 @@ func liveQuestionLocked(b Bead, now time.Time) (*decisionRecord, error) {
 	}
 	open := openDecision(recs)
 	if open != nil && open.Anchor.holds(b.Notes) {
-		switch act, q, structured := recordTail(*open, b.Notes); act {
-		case tailHolds:
-			return open, nil
-		case tailNewAsk:
-			return adoptLocked(b, open, q, structured, now)
-		case tailClosed:
-			if err := closeOpenDecisionLocked(decisionBeadEnv{}, open, decisionStateWithdrawn, qmpSystemActor(decisionRuleClosedNotes),
-				"the notes record an answer or close past it", "", "", now); err != nil {
-				return nil, err
-			}
-			if recs, err = listDecisions(b.ID); err != nil {
-				return nil, err
-			}
-			open = nil
+		settled, closed, err := settleOpenLocked(b, open, now)
+		if err != nil || !closed {
+			return settled, err
 		}
+		if recs, err = listDecisions(b.ID); err != nil {
+			return nil, err
+		}
+		open = nil
 	}
 	ps, structured := parseNeedsMeQuestion(b.Notes)
 	q, ok := ps, structured
@@ -1117,6 +1136,9 @@ func questionDecisionView(b Bead) (NeedsMeQuestion, *decisionRecord, bool) {
 	if recs, err := listDecisions(b.ID); err == nil {
 		if open := openDecision(recs); open != nil && open.Anchor.holds(b.Notes) {
 			if act, _, _ := recordTail(*open, b.Notes); act == tailHolds {
+				if open.expired(decisionNow()) {
+					return NeedsMeQuestion{}, open, false // past its deadline: nothing to answer
+				}
 				return open.question(), open, true
 			}
 		}
@@ -1330,6 +1352,46 @@ func markProjected(r *decisionRecord, now time.Time) error {
 	return saveDecision(r)
 }
 
+// Projection steps, logged on the record as each one lands, so a retry of
+// an interrupted projection (the ticker's, or the asker's own re-ask)
+// continues where it stopped and never repeats a note.
+const (
+	decisionStepNote    = "note"
+	decisionStepStatus  = "status"
+	decisionStepJournal = "journal"
+	decisionStepEvent   = "event"
+)
+
+// decisionSteps are the projection steps done for one transition (a rev
+// and state); a new transition starts with none.
+type decisionSteps struct {
+	For  string   `json:"for"`
+	Done []string `json:"done"`
+}
+
+func (r decisionRecord) transitionKey() string { return fmt.Sprintf("%d/%s", r.Rev, r.State) }
+
+func (r decisionRecord) stepDone(step string) bool {
+	p := r.Projection
+	return p != nil && p.For == r.transitionKey() && slices.Contains(p.Done, step)
+}
+
+// doStep runs fn unless step is already done for r's current transition,
+// and records it as done once fn succeeds.
+func (r *decisionRecord) doStep(step string, fn func() error) error {
+	if r.stepDone(step) {
+		return nil
+	}
+	if err := fn(); err != nil {
+		return err
+	}
+	if r.Projection == nil || r.Projection.For != r.transitionKey() {
+		r.Projection = &decisionSteps{For: r.transitionKey()}
+	}
+	r.Projection.Done = append(r.Projection.Done, step)
+	return saveDecision(r)
+}
+
 // decisionQMPEvent is r's transition as a protocol event.
 func decisionQMPEvent(r decisionRecord, kind string, now time.Time, data map[string]any) qmpEvent {
 	b, _ := json.Marshal(data)
@@ -1386,15 +1448,28 @@ func projectClose(env decisionBeadEnv, r *decisionRecord, note, prompt string, n
 	if env.note == nil {
 		return errors.New("this process cannot note the bead")
 	}
-	if err := env.note(r.Bead, note); err != nil {
-		return fmt.Errorf("decision %s is %s, but noting %s failed: %w", r.ID, r.State, r.Bead, err)
-	}
-	if env.show != nil && env.setStatus != nil {
-		if b, err := env.show(r.Bead); err == nil && b.Status == StatusNeedsMe {
-			if err := env.setStatus(r.Bead, StatusInProgress); err != nil {
-				return fmt.Errorf("decision %s is %s and noted, but returning %s to in_progress failed: %w", r.ID, r.State, r.Bead, err)
-			}
+	if err := r.doStep(decisionStepNote, func() error {
+		if err := env.note(r.Bead, note); err != nil {
+			return fmt.Errorf("decision %s is %s, but noting %s failed: %w", r.ID, r.State, r.Bead, err)
 		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := r.doStep(decisionStepStatus, func() error {
+		if env.show == nil || env.setStatus == nil {
+			return nil
+		}
+		b, err := env.show(r.Bead)
+		if err != nil || b.Status != StatusNeedsMe {
+			return nil
+		}
+		if err := env.setStatus(r.Bead, StatusInProgress); err != nil {
+			return fmt.Errorf("decision %s is %s and noted, but returning %s to in_progress failed: %w", r.ID, r.State, r.Bead, err)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if err := markProjected(r, now); err != nil {
 		return err
@@ -1627,9 +1702,11 @@ func maybeWithdrawLocked(env decisionTickEnv, r *decisionRecord, b Bead, seen bo
 }
 
 // projectOpenNote puts an open record's current rev on the bead: its note,
-// needs_me, and the ask in the journal. card ask does this itself; the
-// ticker finishes one a failure interrupted. prior is the bead's notes
-// before the note, the anchor's fallback when the bead cannot be re-read.
+// needs_me, and the ask in the journal, each step logged on the record so
+// a retry continues where a failure stopped and never writes the note
+// twice. card ask does this itself; the ticker finishes one a failure
+// interrupted. prior is the bead's notes before the note, the anchor's
+// fallback when the bead cannot be re-read.
 func projectOpenNote(env decisionBeadEnv, r *decisionRecord, prior string, now time.Time) error {
 	if r.Note == "" {
 		return markProjected(r, now)
@@ -1637,15 +1714,30 @@ func projectOpenNote(env decisionBeadEnv, r *decisionRecord, prior string, now t
 	if env.note == nil {
 		return errors.New("this process cannot note the bead")
 	}
-	if err := env.note(r.Bead, r.Note); err != nil {
-		return fmt.Errorf("question card written, but noting %s failed: %w", r.Bead, err)
+	fallback := strings.TrimPrefix(prior+"\n"+r.Note, "\n")
+	if r.stepDone(decisionStepNote) {
+		fallback = prior
 	}
-	if env.setStatus != nil {
+	if err := r.doStep(decisionStepNote, func() error {
+		if err := env.note(r.Bead, r.Note); err != nil {
+			return fmt.Errorf("question card written, but noting %s failed: %w", r.Bead, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := r.doStep(decisionStepStatus, func() error {
+		if env.setStatus == nil {
+			return nil
+		}
 		if err := env.setStatus(r.Bead, StatusNeedsMe); err != nil {
 			return fmt.Errorf("question card written, but setting %s to needs_me failed: %w", r.Bead, err)
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	r.Anchor = noteAnchor(strings.TrimPrefix(prior+"\n"+r.Note, "\n"))
+	r.Anchor = noteAnchor(fallback)
 	if env.show != nil {
 		if b, err := env.show(r.Bead); err == nil {
 			r.Anchor = noteAnchor(b.Notes)
@@ -1655,50 +1747,93 @@ func projectOpenNote(env decisionBeadEnv, r *decisionRecord, prior string, now t
 	if r.Class != nil {
 		class = *r.Class
 	}
-	jText := fmt.Sprintf("ask [%s] C%d: %s", r.LegacyHash, class, shortTitle(r.Question, 120))
-	jerr := appendJournal(journalRecord{At: now.UTC(), Kind: journalCard, Bead: r.Bead, Class: class, Action: "ask", Pass: true, Text: jText})
+	if err := r.doStep(decisionStepJournal, func() error {
+		jText := fmt.Sprintf("ask [%s] C%d: %s", r.LegacyHash, class, shortTitle(r.Question, 120))
+		if err := appendJournal(journalRecord{At: now.UTC(), Kind: journalCard, Bead: r.Bead, Class: class, Action: "ask", Pass: true, Text: jText}); err != nil {
+			return fmt.Errorf("question card written, but journaling failed: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	kind := qmpEventDecisionOpened
 	if r.Rev > 1 {
 		kind = qmpEventDecisionRevised
 	}
-	_, _ = qmpEmit(decisionQMPEvent(*r, kind, now, map[string]any{"rev": r.Rev, "class": r.Class, "critical": r.Critical, "legacy_hash": r.LegacyHash}))
-	if err := markProjected(r, now); err != nil {
+	if err := r.doStep(decisionStepEvent, func() error {
+		_, err := qmpEmit(decisionQMPEvent(*r, kind, now, map[string]any{"rev": r.Rev, "class": r.Class, "critical": r.Critical, "legacy_hash": r.LegacyHash}))
 		return err
+	}); err != nil {
+		return fmt.Errorf("question card written, but journaling its event failed: %w", err)
 	}
-	if jerr != nil {
-		return fmt.Errorf("question card written, but journaling failed: %w", jerr)
-	}
-	return nil
+	return markProjected(r, now)
 }
 
-// projectAnswerLocked puts a claimed answer on the bead: its note,
-// in_progress, its journal line, and the worker's prompt. The answer path
-// does this itself; the ticker finishes one a failure interrupted.
-func projectAnswerLocked(env decisionBeadEnv, r *decisionRecord, now time.Time) error {
+// projectAnswerSteps puts a claimed answer on the bead: its note,
+// in_progress, its journal line, and the decision.answered event carrying
+// the attestation, each step logged on the record so a retry continues
+// where a failure stopped and never writes a second answer note. The claim
+// already made it the answer: a failure here is reported and the ticker
+// finishes the rest. The answer paths call it right after claiming; the
+// ticker for one a failure interrupted.
+func projectAnswerSteps(env decisionBeadEnv, r *decisionRecord, now time.Time) error {
 	a := r.Answer
 	if a == nil || a.Note == "" {
 		return markProjected(r, now)
 	}
-	if env.note == nil || env.setStatus == nil {
-		return errors.New("this process cannot note the bead or set its status")
+	if env.note == nil {
+		return errors.New("this process cannot note the bead")
 	}
-	if err := env.note(r.Bead, a.Note); err != nil {
-		return fmt.Errorf("decision %s is answered, but noting %s failed: %w", r.ID, r.Bead, err)
-	}
-	if err := env.setStatus(r.Bead, StatusInProgress); err != nil {
-		return fmt.Errorf("decision %s is answered and noted, but returning %s to in_progress failed: %w", r.ID, r.Bead, err)
-	}
-	jerr := appendJournal(journalRecord{At: now.UTC(), Kind: journalNeedsMe, Bead: r.Bead, Class: a.JournalClass, Text: a.JournalText})
-	_, _ = qmpEmit(decisionAnsweredEvent(*r, now))
-	if err := markProjected(r, now); err != nil {
+	if err := r.doStep(decisionStepNote, func() error {
+		if err := env.note(r.Bead, a.Note); err != nil {
+			return fmt.Errorf("noting the answer on %s failed: %w (the answer is claimed as %s and the ticker finishes recording it)", r.Bead, err, r.ref())
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	if env.tell != nil && a.Prompt != "" {
-		if err := env.tell(r.Bead, a.Prompt); err != nil {
+	if err := r.doStep(decisionStepStatus, func() error {
+		if env.setStatus == nil {
+			return errors.New("the answer is noted but this process cannot set bead status")
+		}
+		if err := env.setStatus(r.Bead, StatusInProgress); err != nil {
+			return fmt.Errorf("the answer is noted on %s but returning it to in_progress failed: %w", r.Bead, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := r.doStep(decisionStepJournal, func() error {
+		if err := appendJournal(journalRecord{At: now.UTC(), Kind: journalNeedsMe, Bead: r.Bead, Class: a.JournalClass, Text: a.JournalText}); err != nil {
+			return fmt.Errorf("answered, but journaling it failed: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := r.doStep(decisionStepEvent, func() error {
+		if _, err := qmpEmit(decisionAnsweredEvent(*r, now)); err != nil {
+			return fmt.Errorf("answered, but journaling its attestation failed: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return markProjected(r, now)
+}
+
+// projectAnswerLocked is the ticker finishing an answer's projection, then
+// prompting the worker with it (the answer path prompts its own).
+func projectAnswerLocked(env decisionBeadEnv, r *decisionRecord, now time.Time) error {
+	if err := projectAnswerSteps(env, r, now); err != nil {
+		return err
+	}
+	if a := r.Answer; a != nil && env.tell != nil && a.Prompt != "" {
+		if err := env.tell(r.Bead, a.Prompt); err != nil && env.note != nil {
 			_ = env.note(r.Bead, "the tap answer above was recorded but the worker was not prompted ("+err.Error()+"); prompt it with the answer")
 		}
 	}
-	return jerr
+	return nil
 }
 
 // decisionAnsweredEvent is the answered transition, carrying the answer's
