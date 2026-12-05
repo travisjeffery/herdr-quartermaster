@@ -160,17 +160,18 @@ func (c Config) piLaunchForRoleWithSkills(host string, args []string, role, id s
 	return args, nil
 }
 
-// Default pi physical models: Antigravity Neon XHigh first for both workers
-// and the coordinator, failing over through Claude (Opus 5.5 for workers,
-// Fable 5.2 for the coordinator) and OpenAI Codex (GPT-6.2 Astra). The pi
-// kind's default --model is the role's virtual auto model, which routes
-// through that ordered chain per turn (pi/router.ts); [agents.pi] router_*
-// settings replace the physical chains/models and thresholds, and a physical
-// --model opts out of routing.
+// Default pi physical models: Antigravity Neon at xhigh thinking first for
+// both workers and the coordinator, failing over through Claude (Opus 5.5 for
+// workers, Fable 5.2 for the coordinator) and OpenAI Codex (GPT-6.2 Astra).
+// pi lists Neon under its tierless id, so the thinking level is a :suffix,
+// not part of the id. The pi kind's default --model is the role's virtual
+// auto model, which routes through that ordered chain per turn
+// (pi/router.ts); [agents.pi] router_* settings replace the physical
+// chains/models and thresholds, and a physical --model opts out of routing.
 // pi's built-in catalog has claude-opus-5-5 but not claude-fable-5-2, which
 // needs a models entry in ~/.pi/agent/models.json (docs/pi.md).
 const (
-	piAntigravityModel = "antigravity/gemini-4-neon-xhigh"
+	piAntigravityModel = "antigravity/gemini-4-neon:xhigh"
 	piWorkerModel      = "anthropic/claude-opus-5-5"
 	piCoordinatorModel = "anthropic/claude-fable-5-2"
 	piFallbackModel    = "openai-codex/gpt-6.2-astra"
@@ -508,10 +509,13 @@ func (c Config) piOn(host string) piRunner {
 }
 
 // checkPiModel fails, with what to do about it, when pi can't use the model
-// args select: pi has no credentials for its provider, or no such model.
+// args select: pi doesn't list the id although its provider lists others,
+// pi has no credentials for its provider, or no such model.
 // `pi --list-models` lists only models whose provider has credentials, so a
-// listed model is ready; otherwise `pi auth check` tells a missing sign-in
-// from a model pi doesn't know. Neither prints a credential.
+// listed model is ready, and a provider that lists other models is signed in:
+// the error then names the id as not listed and the models the provider does
+// list. Otherwise `pi auth check` tells a missing sign-in from a model pi
+// doesn't know. Neither prints a credential.
 //
 // A virtual auto model is ready when pi lists it (the check loads the same
 // extensions the start will) and at least one physical model in its ordered
@@ -569,7 +573,7 @@ func (c Config) checkPiVirtualModel(run piRunner, args []string, role, model, ro
 		} else if pp, _, hasSlash := strings.Cut(physical, "/"); hasSlash {
 			p = pp
 		}
-		errs = append(errs, fmt.Sprintf("%s: %v", physical, explainMissingPiModelCached(run, role, base, p, authMissing)))
+		errs = append(errs, fmt.Sprintf("%s: %v", physical, explainMissingPiModelCached(run, role, base, p, listing.providerModels(p), authMissing)))
 	}
 	return fmt.Errorf("%s has no usable physical model in [%s]: %s", model, strings.Join(chain, ", "), strings.Join(errs, "; "))
 }
@@ -586,15 +590,34 @@ func checkPiPhysicalModel(run piRunner, args []string, role, model string) error
 	if piListed(out, provider, id) {
 		return nil
 	}
-	return explainMissingPiModel(run, role, model, provider)
+	// The id search missed ("No models matching"). pi fuzzy-matches the
+	// search against "provider id", so searching for the provider lists
+	// every model it has; if pi can't run that, fall back to the auth check.
+	var listed []string
+	if provider != "" {
+		if pout, _, perr := run(append(piExtensionArgs(args), "--list-models", provider)...); perr == nil {
+			listed = parsePiListing(pout).providerModels(provider)
+		}
+	}
+	return explainMissingPiModel(run, role, model, provider, listed)
 }
 
-func explainMissingPiModel(run piRunner, role, model, provider string) error {
-	return explainMissingPiModelCached(run, role, model, provider, map[string]bool{})
+func explainMissingPiModel(run piRunner, role, model, provider string, listed []string) error {
+	return explainMissingPiModelCached(run, role, model, provider, listed, map[string]bool{})
 }
 
-func explainMissingPiModelCached(run piRunner, role, model, provider string, authMissing map[string]bool) error {
+// explainMissingPiModelCached says why pi can't run model, which pi didn't
+// list. listed is every "provider/id" pi lists for model's provider: when it
+// has any, the provider is signed in (pi lists only providers with
+// credentials) and only this id is missing, so the error says so and names
+// them instead of blaming credentials; `pi auth check` can report a provider
+// not ready even while pi lists its models. A model pi's catalog lacks (such
+// as claude-fable-5-2) is missing the same way, so models.json stays a fix.
+func explainMissingPiModelCached(run piRunner, role, model, provider string, listed []string, authMissing map[string]bool) error {
 	fix := fmt.Sprintf("set [agents.pi] %s to a model `pi --list-models` shows", piArgsSetting(role))
+	if provider != "" && len(listed) > 0 {
+		return fmt.Errorf("the %s model %s is not listed by pi, which lists %s for %s%s: set [agents.pi] %s to one of them, or add the model to ~/.pi/agent/models.json (docs/pi.md)", role, model, formatPiModelList(provider, listed), provider, piThinkingSuffixHint(model, listed), piArgsSetting(role))
+	}
 	if provider != "" {
 		missing, checked := authMissing[provider]
 		if !checked {
@@ -632,6 +655,7 @@ type piModelKey struct {
 type piModelListing struct {
 	byPair  map[piModelKey]bool
 	byModel map[string]bool
+	rows    []piModelKey // in listing order, without the header
 }
 
 func parsePiListing(out []byte) piModelListing {
@@ -642,12 +666,56 @@ func parsePiListing(out []byte) piModelListing {
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
-		if len(f) >= 2 {
-			l.byPair[piModelKey{provider: f[0], model: f[1]}] = true
-			l.byModel[f[1]] = true
+		if len(f) < 2 || (f[0] == "provider" && f[1] == "model") {
+			continue
 		}
+		k := piModelKey{provider: f[0], model: f[1]}
+		if !l.byPair[k] {
+			l.rows = append(l.rows, k)
+		}
+		l.byPair[k] = true
+		l.byModel[f[1]] = true
 	}
 	return l
+}
+
+// providerModels is every model the listing shows for provider, as
+// "provider/id" in listing order.
+func (l piModelListing) providerModels(provider string) []string {
+	if provider == "" {
+		return nil
+	}
+	var out []string
+	for _, k := range l.rows {
+		if k.provider == provider {
+			out = append(out, k.provider+"/"+k.model)
+		}
+	}
+	return out
+}
+
+// piModelListMax caps how many of a provider's models an error names.
+const piModelListMax = 10
+
+// formatPiModelList names models, at most piModelListMax of them, and how
+// to see the rest.
+func formatPiModelList(provider string, models []string) string {
+	if len(models) <= piModelListMax {
+		return strings.Join(models, ", ")
+	}
+	return fmt.Sprintf("%s and %d more (`pi --list-models %s`)", strings.Join(models[:piModelListMax], ", "), len(models)-piModelListMax, provider)
+}
+
+// piThinkingSuffixHint points at the listed model a missing id names with a
+// thinking level fused on by a hyphen (a listed id plus "-xhigh"): pi takes
+// the level as a :suffix ("gemini-4-neon:xhigh"), not as part of the id.
+func piThinkingSuffixHint(model string, listed []string) string {
+	for _, level := range piThinkingLevels {
+		if base, ok := strings.CutSuffix(model, "-"+level); ok && slices.Contains(listed, base) {
+			return fmt.Sprintf(" (for %s at %s thinking, name it %s:%s)", base, level, base, level)
+		}
+	}
+	return ""
 }
 
 func (l piModelListing) has(provider, id string) bool {

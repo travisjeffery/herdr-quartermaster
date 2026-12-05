@@ -27,7 +27,12 @@ const {
 
 const now = Date.parse("2026-11-23T17:00:00Z");
 const cfg = parseRouterConfig("{}");
-const AGY = "antigravity/gemini-4-neon-xhigh";
+// pi lists Antigravity Neon under its tierless id; the default chain runs it
+// at xhigh thinking with a :suffix. Routes return the canonical ref.
+const AGY = "antigravity/gemini-4-neon";
+const AGY_DEFAULT = AGY + ":xhigh";
+// A non-reasoning model, which always routes with thinking "off".
+const AGY_NR = "antigravity/gemini-pro-orchestrator";
 const CLAUDE_W = "anthropic/claude-opus-5-5";
 const CLAUDE_C = "anthropic/claude-fable-5-2";
 const OPENAI = "openai-codex/gpt-6.2-astra";
@@ -65,11 +70,12 @@ function quota(agyLeft, claudeLeft, openaiLeft, opts = {}) {
 const base = { config: cfg, nowMs: now, reason: "user", previous: null, failed: null, failedError: "", state: null };
 const route = (over) => decideRoute({ ...base, role: "worker", quota: quota(null, null, null), ...over });
 
-// Default ordered chains: Antigravity Neon XHigh first for both worker and coordinator.
-check("default worker chain", cfg.worker_models, [AGY, CLAUDE_W, OPENAI]);
-check("default coordinator chain", cfg.coordinator_models, [AGY, CLAUDE_C, OPENAI]);
+// Default ordered chains: Antigravity Neon at xhigh first for both worker and coordinator.
+check("default worker chain", cfg.worker_models, [AGY_DEFAULT, CLAUDE_W, OPENAI]);
+check("default coordinator chain", cfg.coordinator_models, [AGY_DEFAULT, CLAUDE_C, OPENAI]);
 check("worker defaults to Antigravity", route({}).model, AGY);
 check("coordinator defaults to Antigravity", route({ role: "coordinator" }).model, AGY);
+check("default Antigravity entry carries xhigh", route({}).thinkingLevel, "xhigh");
 
 // Provider quota mapping: known aliases + generic fallback to lowercase provider name.
 check("antigravity quota key", quotaKeyForModel(AGY), "antigravity");
@@ -289,7 +295,8 @@ check("worker-auto registered", !!workerVM, true);
 check("coordinator-auto registered", !!coordVM, true);
 
 const catalog = [
-  { provider: "antigravity", id: "gemini-4-neon-xhigh", reasoning: false },
+  { provider: "antigravity", id: "gemini-4-neon", reasoning: true },
+  { provider: "antigravity", id: "gemini-pro-orchestrator", reasoning: false },
   { provider: "anthropic", id: "claude-opus-5-5", reasoning: true },
   { provider: "anthropic", id: "claude-fable-5-2", reasoning: true },
   { provider: "openai-codex", id: "gpt-6.2-astra", reasoning: true },
@@ -304,14 +311,14 @@ const makeCtx = (availRefs) => {
   };
 };
 
-const fullCtx = makeCtx([AGY, CLAUDE_W, CLAUDE_C, OPENAI]);
-const extW1 = workerVM.route({ reason: "user", thinkingLevel: "xhigh" }, fullCtx);
+const fullCtx = makeCtx([AGY, AGY_NR, CLAUDE_W, CLAUDE_C, OPENAI]);
+const extW1 = workerVM.route({ reason: "user", thinkingLevel: "low" }, fullCtx);
 check("extension worker turn 1 picks agy", extW1.model.provider + "/" + extW1.model.id, AGY);
-check("extension worker turn 1 passes thinkingLevel off for non-reasoning agy", extW1.thinkingLevel, "off");
+check("extension worker turn 1 runs agy at the default :xhigh", extW1.thinkingLevel, "xhigh");
 
-const extC1 = coordVM.route({ reason: "user", thinkingLevel: "xhigh" }, fullCtx);
+const extC1 = coordVM.route({ reason: "user", thinkingLevel: "low" }, fullCtx);
 check("extension coordinator turn 1 picks agy", extC1.model.provider + "/" + extC1.model.id, AGY);
-check("extension coordinator turn 1 passes thinkingLevel off for non-reasoning agy", extC1.thinkingLevel, "off");
+check("extension coordinator turn 1 runs agy at the default :xhigh", extC1.thinkingLevel, "xhigh");
 
 const extCRetry = coordVM.route(
   {
@@ -336,7 +343,7 @@ try {
 } catch (e) {
   emptyErr = String(e?.message || e);
 }
-check("extension throws actionable error when no model is usable", emptyErr.includes("antigravity/gemini-4-neon-xhigh"), true);
+check("extension throws actionable error when no model is usable", emptyErr.includes(AGY_DEFAULT), true);
 
 // Neutral virtual-model display labels when no router.json flag is set (never hardcoded to Antigravity/Claude/OpenAI).
 check("neutral worker-auto label without router.json", workerVM.name, "Worker auto (ordered failover)");
@@ -516,7 +523,7 @@ try {
   writeFileSync(
     routerPath,
     JSON.stringify({
-      worker_models: [AGY + ":xhigh", CLAUDE_W + ":high", OPENAI + ":off"],
+      worker_models: [AGY_NR + ":xhigh", CLAUDE_W + ":high", OPENAI + ":off"],
       coordinator_models: [OPENAI + ":medium", CLAUDE_C],
       threshold_pct: 20,
       recover_pct: 30,
@@ -562,6 +569,7 @@ try {
 
   // Non-reasoning Antigravity configured with :xhigh STILL gets "off"!
   const rAgy = wvm.route({ reason: "user", thinkingLevel: "xhigh" }, fullCtx);
+  check("non-reasoning agy picked", rAgy.model.provider + "/" + rAgy.model.id, AGY_NR);
   check("non-reasoning agy with :xhigh still returns off", rAgy.thinkingLevel, "off");
 
   // Retry failover from non-reasoning Antigravity to reasoning Claude configured with :high returns "high" (overriding session "xhigh")!
