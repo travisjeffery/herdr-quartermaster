@@ -1198,6 +1198,8 @@ type coordinatorCLIEnv struct {
 	getwd       func() (string, error)
 	poll        time.Duration
 	now         func() time.Time
+	// stdin is what `coordinator reply --result -` reads; os.Stdin when nil.
+	stdin io.Reader
 }
 
 func liveCoordinatorCLIEnv(cfg Config, h Herdr) coordinatorCLIEnv {
@@ -1215,6 +1217,7 @@ func liveCoordinatorCLIEnv(cfg Config, h Herdr) coordinatorCLIEnv {
 		getwd:       os.Getwd,
 		poll:        delegationDefaultPoll,
 		now:         time.Now,
+		stdin:       os.Stdin,
 	}
 }
 
@@ -1468,13 +1471,18 @@ func buildCoordinatorStatus(cfg Config, env coordinatorCLIEnv) coordinatorStatus
 }
 
 // coordinatorStatusCmd is `quartermaster coordinator status`, and `desk
-// status` when cli is deskCLI: the same report either way.
+// status` when cli is deskCLI: the same report either way. Given a
+// delegation id it reports that one delegation instead, open or finished,
+// with its result (delegationStatusCmd).
 func coordinatorStatusCmd(cfg Config, env coordinatorCLIEnv, cli string, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet(cli+" status", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", false, "emit JSON")
 	pos, err := interspersed(fs, args)
 	if err != nil {
 		return err
+	}
+	if len(pos) == 1 && strings.HasPrefix(pos[0], "dlg-") {
+		return delegationStatusCmd(env, pos[0], *jsonOut, out)
 	}
 	if len(pos) > 0 {
 		return fmt.Errorf("usage: quartermaster %s status [--json]", cli)
@@ -1490,6 +1498,69 @@ func coordinatorStatusCmd(cfg Config, env coordinatorCLIEnv, cli string, args []
 	}
 	_, err = io.WriteString(out, renderCoordinatorStatus(doc, env.now()))
 	return err
+}
+
+// delegationStatusCmd is `coordinator status <id>` and `desk status <id>`:
+// one delegation, open or finished, without its event log. --json prints
+// it as one JSON object, its typed result included once it has one.
+func delegationStatusCmd(env coordinatorCLIEnv, id string, jsonOut bool, out io.Writer) error {
+	d, err := GetDelegation(id)
+	if err != nil {
+		return err
+	}
+	d = delegationView(d)
+	if jsonOut {
+		b, err := json.Marshal(d)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "%s\n", b)
+		return err
+	}
+	_, err = io.WriteString(out, renderDelegationStatus(d, env.now()))
+	return err
+}
+
+// renderDelegationStatus is `status <id>`'s text: how the delegation
+// stands, then its result's typed fields.
+func renderDelegationStatus(d Delegation, now time.Time) string {
+	var b strings.Builder
+	bead := ""
+	if d.Bead != "" {
+		bead = " bead " + d.Bead
+	}
+	fmt.Fprintf(&b, "%s %s %s%s — %s\n", d.ID, d.State, ago(d.CreatedAt, now), bead, shortTitle(d.Goal, 100))
+	if d.Terminal {
+		fmt.Fprintf(&b, "  %s\n", strings.TrimPrefix(delegationOutcomeLine(d), d.ID+" "))
+	} else if d.Summary != "" {
+		fmt.Fprintf(&b, "  %s\n", oneLine(d.Summary))
+	}
+	r := d.Result
+	if r == nil {
+		return b.String()
+	}
+	for _, c := range r.Changes {
+		line := "  change: " + c.Kind
+		for _, f := range []string{c.URL, c.State, c.Head} {
+			if f != "" {
+				line += " " + f
+			}
+		}
+		fmt.Fprintf(&b, "%s (%s)\n", line, c.Source)
+	}
+	for _, a := range r.Artifacts {
+		fmt.Fprintf(&b, "  artifact: %s\n", a.Path)
+	}
+	if len(r.OpenDecisions) > 0 {
+		fmt.Fprintf(&b, "  open decisions: %s\n", strings.Join(r.OpenDecisions, ", "))
+	}
+	if r.NothingChanged {
+		fmt.Fprintln(&b, "  nothing changed")
+	}
+	for _, n := range r.Next {
+		fmt.Fprintf(&b, "  next: %s\n", oneLine(n))
+	}
+	return b.String()
 }
 
 // renderCoordinatorStatus is `coordinator status`'s text.
@@ -1774,13 +1845,22 @@ func writeJSONLine(out io.Writer, v any) error {
 	return err
 }
 
-const coordinatorReplyUsage = `usage: quartermaster coordinator reply <delegation-id> --status parked|done|blocked|needs_tj|canceled --summary "..." [--beads b1,b2] [--error E] [--by WHO] [--json]`
+const coordinatorReplyUsage = `usage: quartermaster coordinator reply <delegation-id> --status parked|done|blocked|needs_tj|canceled --summary "..." [--beads b1,b2] [--error E] [--by WHO] [--json]
+       quartermaster coordinator reply <delegation-id> --result -|<file> [--status done|blocked|needs_tj] [--by WHO] [--json]
+       quartermaster coordinator reply <delegation-id> --amend --result -|<file> [--by WHO] [--json]`
 
 // coordinatorReplyCmd is `quartermaster coordinator reply`: Layer 2's report
 // on a delegation. parked keeps it open, waiting on the operator; done,
 // blocked, needs_tj and canceled finish it, and record delegation_done or
 // delegation_failed in the desk inbox (once, however often the reply is
 // repeated) before waking the desk session.
+//
+// A done, blocked or needs_tj reply must clear the result floors
+// (runresult.go), in today's --summary form as with a typed --result: one
+// that fails is refused with invalid_result (exit 10, the error object on
+// stdout with --json) naming the floor, records nothing, leaves the
+// delegation open, and is journaled. --amend --result corrects a finished
+// delegation's result (coordinatorReplyResultCmd).
 func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("coordinator reply", flag.ContinueOnError)
 	status := fs.String("status", "", "parked, done, blocked, needs_tj or canceled")
@@ -1789,15 +1869,23 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 	errText := fs.String("error", "", "what failed, for blocked")
 	by := fs.String("by", "coordinator", "who replies")
 	jsonOut := fs.Bool("json", false, "emit JSON")
+	resultArg := fs.String("result", "", `the typed result as JSON with "v": 1: - reads it from stdin, anything else names a file`)
+	amend := fs.Bool("amend", false, "with --result: replace fields of a finished delegation's result; its state does not change")
 	pos, err := interspersed(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 || *status == "" {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if len(pos) != 1 || (*status == "" && !set["result"] && !*amend) {
 		return errors.New(coordinatorReplyUsage)
 	}
 	id := strings.TrimSpace(pos[0])
 	now := env.now()
+	if set["result"] || *amend {
+		a := replyResultArgs{status: *status, result: *resultArg, by: *by, amend: *amend, set: set, now: now}
+		return qmpExit(coordinatorReplyResultCmd(cfg, env, id, a, *jsonOut, out), *jsonOut, out)
+	}
 	var (
 		d  Delegation
 		ev *DeskEvent
@@ -1815,13 +1903,17 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 				beads = append(beads, b)
 			}
 		}
-		d, err = ReplyDelegation(id, DelegationReply{State: st, Summary: *summary, Beads: beads, Error: *errText, By: *by}, now, func(fd Delegation) error {
-			e, _, err := emitDeskDelegationEvent(fd, now)
-			if err == nil {
-				ev = &e
-			}
-			return err
-		})
+		// Today's form is held to the same floors as a typed result, and
+		// records no result: its events.jsonl line stays as it was.
+		cur, gerr := GetDelegation(id)
+		if gerr != nil {
+			return gerr
+		}
+		floors := checkRunResultFloors(RunResult{Outcome: st, Summary: *summary, Beads: beads, Error: *errText})
+		if floors != nil {
+			return qmpExit(rejectReply(cur, floors, st, *by, false), *jsonOut, out)
+		}
+		d, err = ReplyDelegation(id, DelegationReply{State: st, Summary: *summary, Beads: beads, Error: *errText, By: *by}, now, deskReplyHook(now, &ev))
 	case "canceled", "cancelled":
 		if d, err = CancelDelegation(id, *summary, *by, now); err == nil {
 			// CancelDelegation runs no terminal hook: run it as a reply's
@@ -1843,12 +1935,30 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 	if err != nil {
 		return err
 	}
+	return replyOutcome(cfg, env, d, ev, *jsonOut, out)
+}
+
+// deskReplyHook is a terminal reply's hook: record the delegation's result
+// in the desk inbox, once, and keep the event in *ev for the wake.
+func deskReplyHook(now time.Time, ev **DeskEvent) func(Delegation) error {
+	return func(fd Delegation) error {
+		e, _, err := emitDeskDelegationEvent(fd, now)
+		if err == nil {
+			*ev = &e
+		}
+		return err
+	}
+}
+
+// replyOutcome wakes the desk session for a result just recorded and
+// prints how the delegation stands.
+func replyOutcome(cfg Config, env coordinatorCLIEnv, d Delegation, ev *DeskEvent, jsonOut bool, out io.Writer) error {
 	woke := false
 	if ev != nil && cfg.Delegated() {
 		agents, _ := env.agents()
 		woke = env.wakeDesk(agents, ev.At)
 	}
-	if *jsonOut {
+	if jsonOut {
 		doc := map[string]any{"delegation": delegationView(d), "woke_desk": woke}
 		if ev != nil {
 			doc["desk_event"] = ev.Kind
@@ -1862,7 +1972,196 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 	if ev != nil {
 		line += "; the desk session hears it as " + string(ev.Kind)
 	}
+	if d.Deduped && d.Terminal {
+		line += fmt.Sprintf(" (already %s: this reply recorded nothing new; correct its result with `quartermaster coordinator reply %s --amend --result -`)", d.State, d.ID)
+	}
+	_, err := fmt.Fprintln(out, line)
+	return err
+}
+
+// replyResultArgs are coordinator reply's flags for a typed result.
+type replyResultArgs struct {
+	status, result, by string
+	amend              bool
+	set                map[string]bool // the flags given
+	now                time.Time
+}
+
+// coordinatorReplyResultCmd is `coordinator reply <id> --result -|<file>`
+// and `--amend --result`. A reply's result is checked against its schema
+// and the floors, then recorded on the terminal event, which writes its
+// summary, beads and error from it; the desk session hears it as it hears
+// any reply. An amend replaces the result fields it names on a finished
+// delegation (AmendDelegation) and must clear the floors as amended. Every
+// refusal records nothing and is journaled; every amend that changes the
+// result is journaled.
+func coordinatorReplyResultCmd(cfg Config, env coordinatorCLIEnv, id string, a replyResultArgs, jsonOut bool, out io.Writer) error {
+	cur, err := GetDelegation(id)
+	if err != nil {
+		return err
+	}
+	st := strings.ToLower(strings.TrimSpace(a.status))
+	if err := replyResultFlags(a, st); err != nil {
+		return rejectReply(cur, err, st, a.by, a.amend)
+	}
+	raw, err := readRunResultInput(a.result, env.stdin)
+	if err != nil {
+		return rejectReply(cur, err, st, a.by, a.amend)
+	}
+	if a.amend {
+		return amendReplyResult(cur, raw, st, a, jsonOut, out)
+	}
+	res, err := parseRunResult(raw)
+	if err == nil && st != "" && strings.ToLower(strings.TrimSpace(res.Outcome)) != st {
+		err = qmpErr(qmpInvalidRequest, map[string]any{"field": "outcome", "status": st},
+			"--status %s differs from the result's outcome %s: give one, or make them agree", st, runQuote(res.Outcome))
+	}
+	if err == nil {
+		res, err = normalizeRunResult(res)
+	}
+	if err == nil {
+		err = checkRunResultFloors(res)
+	}
+	if err != nil {
+		return rejectReply(cur, err, st, a.by, false)
+	}
+	var ev *DeskEvent
+	d, err := ReplyDelegation(id, DelegationReply{State: res.Outcome, Result: &res, By: a.by}, a.now, deskReplyHook(a.now, &ev))
+	if err != nil {
+		return err
+	}
+	return replyOutcome(cfg, env, d, ev, jsonOut, out)
+}
+
+// replyResultFlags refuses flags that don't go with --result: the prose
+// fields, which belong inside it, --amend without it, and a --status that
+// carries no result.
+func replyResultFlags(a replyResultArgs, st string) error {
+	for _, f := range []string{"summary", "beads", "error"} {
+		if a.set[f] {
+			return runResultInvalid(f, "--%s goes inside --result as %q, not beside it", f, f)
+		}
+	}
+	if !a.set["result"] {
+		return runResultInvalid("result", "--amend needs --result - (or a file): the result fields to replace, as JSON with \"v\": %d", qmpVersion)
+	}
+	if st != "" && !delegationTerminal(st) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "status", "allowed": []string{DelegationDone, DelegationBlocked, DelegationNeedsTJ}},
+			"--result is for done, blocked or needs_tj, not %s: parked and canceled carry no result", runQuote(a.status))
+	}
+	return nil
+}
+
+// amendReplyResult is `coordinator reply <id> --amend --result`: raw is
+// the patch, st the --status given, if any, which must be the outcome.
+func amendReplyResult(cur Delegation, raw []byte, st string, a replyResultArgs, jsonOut bool, out io.Writer) error {
+	patch, err := parseRunResultPatch(raw)
+	if err == nil {
+		err = amendPatchStatus(patch, st)
+	}
+	if err != nil {
+		return rejectReply(cur, err, st, a.by, true)
+	}
+	d, changed, err := AmendDelegation(cur.ID, DelegationAmend{Patch: patch, By: a.by, Validate: checkRunResultFloors}, a.now)
+	if err != nil {
+		if _, ok := asQMPError(err); ok {
+			return rejectReply(d, err, st, a.by, true)
+		}
+		return err
+	}
+	journalErr := ""
+	if len(changed) > 0 {
+		if jerr := emitRunEvent(qmpEventRunAmended, d, map[string]any{"fields": changed, "by": a.by},
+			fmt.Sprintf("%s's %s result was amended: %s", d.ID, d.State, strings.Join(changed, ", "))); jerr != nil {
+			journalErr = jerr.Error()
+		}
+	}
+	view := delegationView(d)
+	if jsonOut {
+		doc := map[string]any{"delegation": view, "amended": len(changed) > 0, "fields": changed}
+		if changed == nil {
+			doc["fields"] = []string{}
+		}
+		if journalErr != "" {
+			doc["journal_error"] = journalErr
+		}
+		return writeJSONLine(out, doc)
+	}
+	line := fmt.Sprintf("%s unchanged: the amend matches its recorded result", d.ID)
+	if len(changed) > 0 {
+		line = fmt.Sprintf("%s amended (%s); still %s, finished %s: %s", d.ID, strings.Join(changed, ", "), deskDelegationOutcome(d),
+			d.FinishedAt.UTC().Format(time.RFC3339), delegationOutcomeLine(d))
+		line += fmt.Sprintf("; the desk session reads it with `quartermaster desk status %s`", d.ID)
+	}
+	if journalErr != "" {
+		line += " (journaling the amend failed: " + journalErr + ")"
+	}
 	_, err = fmt.Fprintln(out, line)
+	return err
+}
+
+// amendPatchStatus folds an amend's --status into its patch as the outcome
+// (which the amend may not change), refusing one that names another.
+func amendPatchStatus(patch map[string]json.RawMessage, st string) error {
+	if st == "" {
+		return nil
+	}
+	o, ok := patch["outcome"]
+	if !ok {
+		patch["outcome"], _ = json.Marshal(st)
+		return nil
+	}
+	var outcome string
+	if json.Unmarshal(o, &outcome) != nil || strings.ToLower(strings.TrimSpace(outcome)) != st {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "outcome", "status": st},
+			"--status %s differs from the amend's outcome %s", st, runQuote(string(o)))
+	}
+	return nil
+}
+
+// rejectReply journals a refused reply or amend on d as run.reply_rejected
+// and returns err, a protocol error, saying that nothing was recorded. Any
+// other error passes through unjournaled.
+func rejectReply(d Delegation, err error, status, by string, amend bool) error {
+	qe, ok := asQMPError(err)
+	if !ok {
+		return err
+	}
+	if qe.Details == nil {
+		qe.Details = map[string]any{}
+	}
+	qe.Details["run"], qe.Details["state"] = d.ID, deskDelegationOutcome(d)
+	what := "the reply was not recorded"
+	if amend {
+		what = "nothing was amended"
+	}
+	qe.Message = fmt.Sprintf("%s and %s stays %s: %s", what, d.ID, deskDelegationOutcome(d), qe.Message)
+	if d.Terminal && !amend {
+		qe.Message += fmt.Sprintf(" (it is already finished: correct its result with `quartermaster coordinator reply %s --amend --result -`)", d.ID)
+	}
+	data := map[string]any{"code": qe.Code, "amend": amend, "by": by}
+	if status != "" {
+		data["status"] = status
+	}
+	for _, k := range []string{"floor", "floors", "field"} {
+		if v, ok := qe.Details[k]; ok {
+			data[k] = v
+		}
+	}
+	if jerr := emitRunEvent(qmpEventRunReplyRejected, d, data, qe.Message); jerr != nil {
+		qe.Message += " (journaling the refusal failed: " + jerr.Error() + ")"
+	}
+	return qe
+}
+
+// emitRunEvent sends a run event about d to the protocol event sink (the
+// journal, until the event log exists), addressed to the desk.
+func emitRunEvent(kind string, d Delegation, data map[string]any, text string) error {
+	b, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	_, err = qmpEmit(qmpEvent{Kind: kind, Audience: []string{qmpKindDesk}, Subject: qmpSubject{Bead: d.Bead, Run: d.ID}, Data: b, Text: text})
 	return err
 }
 
