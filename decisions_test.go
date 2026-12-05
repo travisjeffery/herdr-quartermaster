@@ -1309,3 +1309,60 @@ func TestDecisionWorkerHostDefersToDesktop(t *testing.T) {
 		t.Fatalf("a refused answer recorded decisions: %+v", recs)
 	}
 }
+
+// The dial-gated answer keeps main's eligibility exactly: an agent may
+// answer only while the live notes still parse as the question's structured
+// block (main's parseNeedsMeQuestion, same hash, not CRITICAL, a CLASS),
+// whatever the record says. Housekeeping after the block keeps it eligible,
+// as on main; a substantive note, an escalation or a new QUESTION: line
+// leaves it to the operator, as on main. Widening this is a separate
+// decision.
+func TestDecisionAgentGatePinsMain(t *testing.T) {
+	isolateDecisions(t)
+	card := `{"question":"Close the superseded PR?","class":3,"class_reason":"close a superseded PR","options":[{"label":"Close it"},{"label":"Keep it"}]}`
+	cases := []struct {
+		name string
+		tail string // "" for none
+		want bool   // main's answer: may an agent answer?
+	}{
+		{"no note after the block", "", true},
+		{"a housekeeping AUTO note", "AUTO: [coordinator L5 C2] handoff to a fresh worker", true},
+		{"a PR note", "PR: https://github.com/example/app/pull/9", true},
+		{"a preview note", "STAGE 2 PREVIEW: plan shows 4 in-place updates", false},
+		{"a plain sentence", "looked at the canary metrics meanwhile", false},
+		{"a CRITICAL escalation", "CRITICAL: the PR carries an unreleased migration", false},
+		{"a QUESTION line in words", "QUESTION: Or close it tomorrow?", false},
+		{"a second CLASS line", "CLASS: 5 — merging a migration", false},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bead := fmt.Sprintf("task-9%d", i)
+			for _, form := range []string{"id", "hash"} {
+				f := newDecisionFake(bead+form, StatusInProgress, "")
+				out := askCard(t, f, workerEnv(bead+form), card)
+				if tc.tail != "" {
+					f.appendRaw(tc.tail)
+				}
+				b, _, _ := f.snapshot()
+				q, ok := parseNeedsMeQuestion(b.Notes)
+				mainOK := ok && q.Hash == out.Hash && !q.isCritical() && q.ClassN >= 0
+				if mainOK != tc.want {
+					t.Fatalf("main's gate on %q = %v, the table says %v", tc.tail, mainOK, tc.want)
+				}
+				expect := out.DecisionID + "@1"
+				if form == "hash" {
+					expect = out.Hash
+				}
+				_, err := answerNeedsMeBy(f.promptEnv(), b.ID, "o1", "", expect, "coordinator", "cli", "0-diff", 3)
+				if (err == nil) != mainOK {
+					t.Fatalf("agent answer by %s after %q: err %v, main's gate says eligible=%v", form, tc.tail, err, mainOK)
+				}
+				if !mainOK {
+					if got, _ := readDecisionClaim(b.ID, out.DecisionID); got != nil {
+						t.Fatalf("a refused agent answer claimed the decision: %+v", got)
+					}
+				}
+			}
+		})
+	}
+}
