@@ -146,6 +146,10 @@ Usage:
   quartermaster tell <bead> <text>                     prompt the bead's worker: a pi worker over its control
                                                        socket, queued behind a running turn; others typed into
                                                        the pane, only when at rest
+                [--not-after T] [--facts-valid-until T] any of these sends a message (msg- id, typed header):
+                [--urgency next_turn|interrupt]        --not-after holds it until the worker is at rest and drops
+                [--key K] [--json]                     it undelivered after T; interrupt steers a native-RPC
+                                                       worker if the steer check passes; message get|cancel <id>
   quartermaster prompt <bead>                          the approval prompt the bead's worker is showing, with
                                                        its options and a hash that names it; <bead> quartermaster-exec
                                                        lists the questions the delegated background coordinator's
@@ -442,6 +446,10 @@ func run(args []string) error {
 	execFlag := fs.Bool("exec", false, "coordinator (delegated mode): focus a running Layer 2, or show quartermaster-exec's status and transcript tail, without starting it")
 	viewFlag := fs.String("view", contextViewAuto, "context: desk, exec or auto (desk in delegated mode from the desk session, else exec)")
 	by := fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class")
+	notAfterFlag := fs.String("not-after", "", "tell: RFC 3339 time after which the message is dropped undelivered; it is held until the worker is at rest")
+	factsFlag := fs.String("facts-valid-until", "", "tell: RFC 3339 time the message's facts hold until, shown in its header")
+	urgencyFlag := fs.String("urgency", "", "tell: next_turn (the default) or interrupt (steer a native-RPC worker's running turn, if the steer autonomy check passes)")
+	keyFlag := fs.String("key", "", "tell: idempotency key; the same key and message is sent once")
 	pos, err := interspersed(fs, rest)
 	if err != nil {
 		return err
@@ -710,7 +718,10 @@ func run(args []string) error {
 		fmt.Print(out)
 	case "tell":
 		if len(pos) != 2 {
-			return fmt.Errorf("usage: quartermaster tell <bead> <text>")
+			return fmt.Errorf("usage: quartermaster tell <bead> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]")
+		}
+		if o := (messageSendOpts{Bead: pos[0], Text: pos[1], NotAfter: *notAfterFlag, FactsValidUntil: *factsFlag, Urgency: *urgencyFlag, Key: *keyFlag, By: *by}); tellMessageFlagged(o) {
+			return tellMessageCmd(liveMessageEnv(cfg, h.on(cfg.coordSocket())), o, *jsonFlag, os.Stdout) // messages.go
 		}
 		msg, err := tellCmd(cfg, h.on(cfg.coordSocket()), Beads{}.Show, pos[0], pos[1])
 		if err != nil {

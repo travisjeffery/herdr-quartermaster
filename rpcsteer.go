@@ -145,11 +145,46 @@ func rpcSteerCmd(cfg Config, id, request, text, by string) (rpcReply, error) {
 	if err != nil {
 		return rpcReply{}, err
 	}
-	// This is an attempted operation, not proof of model consumption. Even a
-	// human invocation has a durable note; never put prompt text in the note.
-	note := fmt.Sprintf("%s pi-rpc steer attempt %s by %s; text hash %s; reconcile receipt/events, never replay", auto, request, by, rpcMessageHash("steer", text))
-	if err := (Beads{}).Note(id, strings.TrimSpace(note)); err != nil {
+	if err := (Beads{}).Note(id, rpcSteerNote(auto, request, by, text)); err != nil {
 		return rpcReply{}, err
 	}
 	return rpcClient(id, rpcRequest{Op: "steer", ID: request, Text: text})
+}
+
+// rpcSteerNote is the note a steer attempt leaves on its bead. This is an
+// attempted operation, not proof of model consumption. Even a human
+// invocation has a durable note; never put prompt text in the note.
+func rpcSteerNote(auto, request, by, text string) string {
+	note := fmt.Sprintf("%s pi-rpc steer attempt %s by %s; text hash %s; reconcile receipt/events, never replay", auto, request, by, rpcMessageHash("steer", text))
+	return strings.TrimSpace(note)
+}
+
+// rpcSteerMessage routes a message sent with urgency interrupt
+// (messages.go): it steers the native-RPC worker's running turn with text
+// only when the worker is running a turn it can be steered in, its bead is
+// in_progress, and by passes the steer autonomy check (class 3, the check
+// rpc steer runs). Otherwise it sends nothing and returns why, and the
+// caller delivers the message next_turn instead. st is the worker's status
+// as just read, nil when its supervisor did not answer. The steer goes out
+// under request, so the receipt it leaves is the message's.
+func rpcSteerMessage(b Bead, st *rpcStatus, request, text, by string, enforce func(Bead, string, string) (string, error), note func(id, text string) error) (rpcReply, string, error) {
+	switch {
+	case st == nil:
+		return rpcReply{}, "its native RPC supervisor did not answer", nil
+	case st.Phase != "working":
+		return rpcReply{}, "it is not running a turn (" + st.Phase + ")", nil
+	case !st.Steering:
+		return rpcReply{}, "its pi cannot be steered", nil
+	case b.Status != StatusInProgress:
+		return rpcReply{}, "steering needs an in_progress bead and " + b.ID + " is " + b.Status, nil
+	}
+	auto, err := enforce(b, "steer", by)
+	if err != nil {
+		return rpcReply{}, fmt.Sprintf("the steer autonomy check (quartermaster autonomy check %s --action steer) did not pass for %s: %v", b.ID, by, err), nil
+	}
+	if err := note(b.ID, rpcSteerNote(auto, request, by, text)); err != nil {
+		return rpcReply{}, "", err
+	}
+	r, err := rpcClient(b.ID, rpcRequest{Op: "steer", ID: request, Text: text})
+	return r, "", err
 }
