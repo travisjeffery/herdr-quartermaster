@@ -312,6 +312,17 @@ func TestDeskNoticeMatchesExtension(t *testing.T) {
 	}
 }
 
+// The desk notice names the cursor read, a registered desk command, so a
+// woken desk session reads what changed rather than the whole desk view.
+func TestDeskNoticeNamesCursorRead(t *testing.T) {
+	if !strings.Contains(deskNotice, "`quartermaster desk events --since ") || !strings.Contains(deskNotice, "next_since") {
+		t.Fatalf("desk notice does not name the cursor read: %q", deskNotice)
+	}
+	if _, ok := lookupSubcommand(cmdParentDesk, []string{"events"}); !ok {
+		t.Fatal("the desk notice names desk events, which is not registered")
+	}
+}
+
 // The desk session's wakeup state and Layer 2's are separate watermarks on
 // separate identities: typing the desk its notice moves only st.Desk, and
 // nudging the herdr Layer 2 (coordinator_name) moves only the coordinator's

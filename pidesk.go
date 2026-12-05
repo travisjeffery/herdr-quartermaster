@@ -20,7 +20,7 @@ import (
 // of deskMessageType in the session transcript.
 const (
 	deskMessageType = "quartermaster.desk"
-	deskNotice      = "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster context --view desk`."
+	deskNotice      = "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster desk events --since <cursor> --json` for what changed: <cursor> is the next_since of your last read, 0 the first time. `quartermaster context --view desk` has the whole desk view."
 	deskSocketName  = "desk-inbox"
 )
 

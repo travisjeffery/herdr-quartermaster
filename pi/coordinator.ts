@@ -20,7 +20,7 @@ export const coordinatorChannel = Object.freeze({
 });
 export const deskChannel = Object.freeze({
   messageType: "quartermaster.desk",
-  notice: "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster context --view desk`.",
+  notice: "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster desk events --since <cursor> --json` for what changed: <cursor> is the next_since of your last read, 0 the first time. `quartermaster context --view desk` has the whole desk view.",
   label: "desk",
 });
 const cursorOK = (v) => typeof v === "string" && /^[0-9]{19}$/.test(v);
