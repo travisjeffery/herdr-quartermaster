@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -52,8 +53,8 @@ func deskReadStore(t *testing.T, e DeskEvent) (DeskEvent, string) {
 	return stored, deskEventID(name)
 }
 
-// deskReadAppendLog appends one raw line to a delegation's event log: how a
-// typed result, or an amend replacing it, is stored.
+// deskReadAppendLog appends one raw line to a delegation's event log, as a
+// broken writer might.
 func deskReadAppendLog(t *testing.T, id string, line map[string]any) {
 	t.Helper()
 	b, err := json.Marshal(line)
@@ -74,7 +75,8 @@ func deskReadAppendLog(t *testing.T, id string, line map[string]any) {
 
 // deskReadFixture fills a desk inbox, in stamp order: a needs_me decision
 // (the cursor), an alert, a delegation_done whose delegation carries a typed
-// result and then an amend replacing it, a delegation_failed whose result
+// result, then an amend of it, then a stray line the fold never counts, a
+// delegation_failed whose result
 // recorded an older summary than its delegation now has, and a decision
 // archived after the cursor, the newest stamp issued. It returns the cursor,
 // the ids a read after it lists, in order, the archived decision's stamp,
@@ -96,13 +98,23 @@ func deskReadFixture(t *testing.T) (cursor string, want []string, newest string,
 	if err != nil {
 		t.Fatal(err)
 	}
-	deskReadAppendLog(t, typed.ID, map[string]any{"at": t0.Add(2 * time.Minute), "state": DelegationDone, "by": "coordinator",
-		"summary": "The PR is open and green; nothing is merged or deployed.", "beads": []string{"task-one"},
-		"result": map[string]any{"outcome": "done", "summary": "The PR is open and green; nothing is merged or deployed.", "beads": []string{"task-one"}}})
-	deskReadAppendLog(t, typed.ID, map[string]any{"at": t0.Add(3 * time.Minute), "by": "coordinator",
-		"result": map[string]any{"outcome": "done", "summary": "The PR is open and green; nothing is merged or deployed.", "beads": []string{"task-one"},
-			"changes": []map[string]any{{"kind": "pr", "url": "https://example.com/app/pull/41", "state": "open"}}}})
-	if typed, err = GetDelegation(typed.ID); err != nil || !typed.Terminal {
+	reply := RunResult{Outcome: DelegationDone, Summary: "The PR is open and green; nothing is merged or deployed.", Beads: []string{"task-one"}}
+	if _, err := ReplyDelegation(typed.ID, DelegationReply{State: DelegationDone, By: "coordinator", Result: &reply}, t0.Add(2*time.Minute), nil); err != nil {
+		t.Fatal(err)
+	}
+	// The amend as the reply command sends it, naming only the fields it
+	// changes.
+	if _, changed, err := AmendDelegation(typed.ID, DelegationAmend{By: "coordinator", Patch: map[string]json.RawMessage{
+		"summary": json.RawMessage(`"The PR is open and green at its head; nothing is merged or deployed."`),
+		"changes": json.RawMessage(`[{"kind": "pr", "url": "https://example.com/app/pull/41", "state": "open"}]`),
+	}}, t0.Add(3*time.Minute)); err != nil || !slices.Equal(changed, []string{"summary", "changes"}) {
+		t.Fatalf("amend: changed %q, %v", changed, err)
+	}
+	// The newest result in the log, but an amend naming another outcome:
+	// the fold never counts it.
+	deskReadAppendLog(t, typed.ID, map[string]any{"at": t0.Add(3*time.Minute + time.Second), "amended": true, "by": "coordinator",
+		"result": map[string]any{"outcome": DelegationBlocked, "summary": "STRAY-RESULT that no reader may show.", "error": "stray"}})
+	if typed, err = GetDelegation(typed.ID); err != nil || !typed.Terminal || typed.Result == nil || len(typed.Result.Changes) != 1 {
 		t.Fatalf("typed delegation: %+v, %v", typed, err)
 	}
 	done, _, err := emitDeskDelegationEvent(typed, t0.Add(2*time.Minute))
@@ -184,13 +196,11 @@ func TestDeskEventsCursorRead(t *testing.T) {
 		!slices.Equal(j.Beads, []string{"task-one"}) || j.Ack != "quartermaster desk ack "+typed.ID || j.Unreadable {
 		t.Errorf("joined delegation = %+v", j)
 	}
-	var result struct {
-		Outcome string           `json:"outcome"`
-		Summary string           `json:"summary"`
-		Changes []map[string]any `json:"changes"`
+	if r := j.Result; r == nil || r.Outcome != DelegationDone || r.Summary != typed.Summary || len(r.Changes) != 1 || r.Changes[0].Source != "asserted" {
+		t.Errorf("typed result = %+v: want the reply's with the amend folded in", r)
 	}
-	if err := json.Unmarshal(j.Result, &result); err != nil || result.Outcome != "done" || result.Summary != typed.Summary || len(result.Changes) != 1 {
-		t.Errorf("typed result = %s (%v): want the amend's, which replaced the reply's", j.Result, err)
+	if strings.Contains(out, "STRAY-RESULT") {
+		t.Error("a log line the delegation's fold never counts was shown as its result")
 	}
 
 	if failed.Kind != DeskDelegationFailed || failed.Delegation == nil {
@@ -252,6 +262,184 @@ func TestDeskEventsCursorRead(t *testing.T) {
 	if all := deskReadDecode(t, out); len(all.Events) != 5 || all.Since != deskStamp(0) || all.Events[0].Decision == nil ||
 		all.Events[0].Decision.Answer != "quartermaster answer task-one <choice> --question --expect aaaa1111 --by human" {
 		t.Fatalf("bootstrap read = %s", out)
+	}
+}
+
+// A delegation's typed result in the read is exactly what `desk status
+// <id> --json` shows: the reply's with the amend folded in, not the newest
+// result line in its log.
+func TestDeskEventsResultMatchesDeskStatus(t *testing.T) {
+	cmdRegistryConfig(t)
+	cursor, _, _, typed, _ := deskReadFixture(t)
+	out, err := deskReadRun(t, "--since", cursor, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Events []struct {
+			Delegation *struct {
+				ID     string          `json:"id"`
+				Result json.RawMessage `json:"result"`
+			} `json:"delegation"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var events json.RawMessage
+	for _, e := range doc.Events {
+		if e.Delegation != nil && e.Delegation.ID == typed.ID {
+			events = e.Delegation.Result
+		}
+	}
+
+	status := captureStdout(t, func() { err = run([]string{"desk", "status", typed.ID, "--json"}) })
+	if err != nil {
+		t.Fatalf("desk status: %v\n%s", err, status)
+	}
+	var st struct {
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(status), &st); err != nil {
+		t.Fatal(err)
+	}
+	var got, want any
+	if json.Unmarshal(events, &got) != nil || json.Unmarshal(st.Result, &want) != nil || want == nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("desk events result = %s\ndesk status result = %s", events, st.Result)
+	}
+	if !bytes.Contains(events, []byte("pull/41")) || bytes.Contains(events, []byte("STRAY-RESULT")) {
+		t.Errorf("result = %s: want the amended one", events)
+	}
+	log, err := os.ReadFile(delegationEventsPath(typed.ID))
+	if err != nil || !bytes.Contains(log, []byte("STRAY-RESULT")) {
+		t.Fatalf("the fixture's log lacks its stray line: %v", err)
+	}
+}
+
+// --json reads as the flag package reads it: any true value prints JSON,
+// the last one wins, and a flag-parse error prints the error envelope when
+// the arguments ask for JSON, even past the bad flag.
+func TestDeskEventsJSONFlag(t *testing.T) {
+	cmdRegistryConfig(t)
+	for _, tc := range []struct {
+		args []string
+		json bool
+	}{
+		{[]string{"--json"}, true}, {[]string{"-json"}, true}, {[]string{"--json=1"}, true}, {[]string{"--json=t"}, true},
+		{[]string{"-json=T"}, true}, {[]string{"--json=TRUE"}, true}, {[]string{"--json=false", "--json=1"}, true},
+		{[]string{}, false}, {[]string{"--json=0"}, false}, {[]string{"--json=f"}, false}, {[]string{"--json", "--json=false"}, false},
+	} {
+		out, err := deskReadRun(t, tc.args...)
+		if err != nil {
+			t.Fatalf("%q: %v", tc.args, err)
+		}
+		var doc deskReadDoc
+		if isJSON := json.Unmarshal([]byte(out), &doc) == nil && doc.V == 1; isJSON != tc.json {
+			t.Errorf("%q printed JSON %v, want %v:\n%s", tc.args, isJSON, tc.json, out)
+		}
+	}
+
+	for _, tc := range []struct {
+		args     []string
+		envelope bool
+	}{
+		// Parse errors, the parse stopping before --json or at it.
+		{[]string{"--made-up", "--json"}, true}, {[]string{"--made-up", "--json=1"}, true}, {[]string{"--made-up", "-json=t"}, true},
+		{[]string{"--limit", "many", "--json=t"}, true}, {[]string{"--json", "--since"}, true},
+		{[]string{"--made-up", "--json=0"}, false}, {[]string{"--made-up", "--json", "--json=f"}, false}, {[]string{"--json=maybe"}, false},
+		{[]string{"--made-up", "--since", "--json"}, false}, // there --json is --since's value
+		{[]string{"--", "--json", "--made-up"}, false},      // and here a positional argument
+		// Errors after the parse, which read the parsed flag.
+		{[]string{"--limit", "0", "--json=1"}, true}, {[]string{"--since", "abc", "--json=t"}, true}, {[]string{"extra", "--json=1"}, true},
+		{[]string{"--limit", "0", "--json=0"}, false}, {[]string{"--since", "--json"}, false},
+	} {
+		out, err := deskReadRun(t, tc.args...)
+		var ee *exitError
+		if !errors.As(err, &ee) || ee.code != qmpExitInvalid {
+			t.Errorf("%q: %v, want exit %d", tc.args, err, qmpExitInvalid)
+		}
+		var env qmpErrorEnvelope
+		gotEnvelope := json.Unmarshal([]byte(out), &env) == nil && env.V == 1 && env.Error != nil && env.Error.Code == qmpInvalidRequest
+		if gotEnvelope != tc.envelope || (!tc.envelope && out != "") {
+			t.Errorf("%q printed %q, want the envelope %v", tc.args, out, tc.envelope)
+		}
+	}
+}
+
+// deskReadSameStamp stores a decision at exactly at, as the desk inbox
+// stored events before stamps were monotonic, and returns its id.
+func deskReadSameStamp(t *testing.T, bead string, at time.Time) string {
+	t.Helper()
+	e := DeskEvent{Kind: DeskDecisionNeeded, Bead: bead, Key: "alert|" + bead + "|444-" + bead + "-breaker.json", Reason: string(EventBreaker),
+		Question: "Breaker tripped on " + bead, Source: &DeskEventSource{File: "444-" + bead + "-breaker.json", Kind: EventBreaker, At: t0}, At: at}
+	if err := os.MkdirAll(deskEventsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name := deskEventFileName(e)
+	if err := rpcSave(filepath.Join(deskEventsDir(), name), e); err != nil {
+		t.Fatal(err)
+	}
+	return deskEventID(name)
+}
+
+// A --limit page never ends between two pending events sharing a stamp:
+// it ends before their stamp, or, when they alone fill it, lists them all;
+// so paging at any limit lists every event exactly once.
+func TestDeskEventsPageKeepsSameStampTogether(t *testing.T) {
+	cmdRegistryConfig(t)
+	s1, s2, s3, s4 := t0, t0.Add(time.Second), t0.Add(2*time.Second), t0.Add(3*time.Second)
+	a := deskReadSameStamp(t, "task-a", s1)
+	b, c := deskReadSameStamp(t, "task-b", s2), deskReadSameStamp(t, "task-c", s2)
+	d := deskReadSameStamp(t, "task-d", s3)
+	e, f := deskReadSameStamp(t, "task-e", s4), deskReadSameStamp(t, "task-f", s4)
+	all := []string{a, b, c, d, e, f}
+
+	read := func(since string, limit int) deskReadDoc {
+		t.Helper()
+		out, err := deskReadRun(t, "--since", since, "--limit", fmt.Sprint(limit), "--json")
+		if err != nil {
+			t.Fatalf("--since %s --limit %d: %v", since, limit, err)
+		}
+		return deskReadDecode(t, out)
+	}
+	for _, tc := range []struct {
+		since   time.Time
+		limit   int
+		want    []string
+		hasMore bool
+		next    time.Time
+	}{
+		{time.Time{}, 2, []string{a}, true, s1}, // ends before the stamp it would split
+		{s1, 2, []string{b, c}, true, s2},       // fits whole
+		{s1, 1, []string{b, c}, true, s2},       // one stamp alone fills the page: all of it
+		{s3, 1, []string{e, f}, false, s4},      // and that empties the inbox
+		{time.Time{}, 5, []string{a, b, c, d}, true, s3},
+	} {
+		since := deskStamp(0)
+		if !tc.since.IsZero() {
+			since = deskStamp(tc.since.UnixNano())
+		}
+		page := read(since, tc.limit)
+		if got := deskReadIDs(page); !slices.Equal(got, tc.want) || page.HasMore != tc.hasMore || page.NextSince != deskStamp(tc.next.UnixNano()) {
+			t.Errorf("--since %s --limit %d = %q has_more %v next_since %s; want %q %v %s",
+				since, tc.limit, got, page.HasMore, page.NextSince, tc.want, tc.hasMore, deskStamp(tc.next.UnixNano()))
+		}
+	}
+
+	for limit := 1; limit <= len(all)+1; limit++ {
+		var paged []string
+		since := deskStamp(0)
+		for range len(all) + 1 {
+			page := read(since, limit)
+			paged = append(paged, deskReadIDs(page)...)
+			since = page.NextSince
+			if !page.HasMore {
+				break
+			}
+		}
+		if !slices.Equal(paged, all) {
+			t.Errorf("--limit %d paged %q, want %q", limit, paged, all)
+		}
 	}
 }
 
