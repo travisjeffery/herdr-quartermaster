@@ -323,7 +323,8 @@ func TestCoordinatorReplyVocabulary(t *testing.T) {
 	if items, _ := readDeskEvents(); len(items) != 0 {
 		t.Fatalf("parked wrote desk events %+v", items)
 	}
-	out, err := reply(d.ID, "--status", "done", "--summary", "shipped", "--beads", "b-1,b-2")
+	const shipped = "Shipped both pull requests and closed their beads."
+	out, err := reply(d.ID, "--status", "done", "--summary", shipped, "--beads", "b-1,b-2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,19 +334,23 @@ func TestCoordinatorReplyVocabulary(t *testing.T) {
 	if results(DeskDelegationDone, d.ID) != 1 || len(f.woke) != 1 || !strings.Contains(out, "delegation_done") {
 		t.Fatalf("results %d, woke %v, out %q", results(DeskDelegationDone, d.ID), f.woke, out)
 	}
-	if _, err := reply(d.ID, "--status", "done", "--summary", "shipped"); err != nil {
+	if _, err := reply(d.ID, "--status", "done", "--summary", shipped, "--beads", "b-1"); err != nil {
 		t.Fatalf("repeat reply: %v", err)
 	}
 	if results(DeskDelegationDone, d.ID) != 1 || len(f.woke) != 1 {
 		t.Fatalf("a repeated reply wrote %d results, woke %d times", results(DeskDelegationDone, d.ID), len(f.woke))
 	}
-	if _, err := reply(d.ID, "--status", "blocked", "--summary", "changed my mind"); !errors.Is(err, errDelegationTerminal) {
+	if _, err := reply(d.ID, "--status", "blocked", "--summary", "Changed my mind about shipping it.", "--error", "withdrawn"); !errors.Is(err, errDelegationTerminal) {
 		t.Fatalf("a different outcome after done: %v", err)
 	}
 
-	for _, st := range []string{DelegationBlocked, DelegationNeedsTJ, "canceled"} {
+	for st, args := range map[string][]string{
+		DelegationBlocked: {"--summary", "Could not push: the remote refused it.", "--error", "push rejected"},
+		DelegationNeedsTJ: {"--summary", "Which region should the cluster move to?"},
+		"canceled":        {"--summary", "because"},
+	} {
 		d := newDelegation("try " + st)
-		if _, err := reply(d.ID, "--status", st, "--summary", "because"); err != nil {
+		if _, err := reply(append([]string{d.ID, "--status", st}, args...)...); err != nil {
 			t.Fatalf("%s: %v", st, err)
 		}
 		got, _ := GetDelegation(d.ID)
@@ -817,7 +822,7 @@ func TestDeskAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := coordinatorSubCmd(cfg, f.cli(), []string{"reply", d.ID, "--status", "done", "--summary", "shipped"}, io.Discard); err != nil {
+	if err := coordinatorSubCmd(cfg, f.cli(), []string{"reply", d.ID, "--status", "done", "--summary", "Shipped it and closed its bead.", "--beads", "b-1"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	// A notice nothing else clears (the fleet-wide lease-expired alert), a

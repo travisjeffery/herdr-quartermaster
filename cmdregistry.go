@@ -166,6 +166,23 @@ func registeredCommands() []string {
 	return out
 }
 
+// helpText is what quartermaster help, quartermaster with no arguments and
+// an unknown command print: the static usage, then each registered
+// command's synopsis. With nothing registered it is exactly usage.
+func helpText() string {
+	cmds := registeredCommands()
+	if len(cmds) == 0 {
+		return usage
+	}
+	var b strings.Builder
+	b.WriteString(usage)
+	b.WriteString("\nMore commands:\n")
+	for _, c := range cmds {
+		b.WriteString("  " + c + "\n")
+	}
+	return b.String()
+}
+
 // runRegisteredCommand runs c as name with args. A Layer 2 caller is
 // refused an Operator command, and a protocol error ends the process with
 // its catalog exit status.

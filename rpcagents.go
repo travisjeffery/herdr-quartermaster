@@ -67,6 +67,14 @@ func rpcTell(id, text string) (string, error) {
 	return "sent to " + id + " over native pi RPC; request " + request, nil
 }
 
+// rpcPromptAs sends text as a prompt under a request id the caller keeps,
+// so asking again with the same id reconciles with the receipt the first
+// request left and never sends twice. A message (messages.go) uses its own
+// msg- id, which leaves its receipt at requests/<msg-id>.json.
+func rpcPromptAs(id, request, text string) (rpcReply, error) {
+	return rpcClient(id, rpcRequest{Op: "prompt", ID: request, Text: text})
+}
+
 // Automated deliveries use a stable id across ticker/client restarts. An
 // ambiguous receipt is an error, never success and never another send.
 func rpcPromptOnce(id, text string) error {

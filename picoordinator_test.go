@@ -241,3 +241,32 @@ console.log(JSON.stringify({ flags, commands, tools }));
 		}
 	}
 }
+
+// The pi extension's desk channel, as node loads it, wakes the desk session
+// with the ticker's own notice, which names the cursor read; the
+// coordinator's channel keeps its own notice.
+func TestPiDeskChannelNoticeNamesCursorRead(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node unavailable")
+	}
+	ext, err := filepath.Abs("pi/coordinator.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `const m = await import(process.argv[1]); console.log(JSON.stringify({ desk: m.deskChannel.notice, coordinator: m.coordinatorChannel.notice }));`
+	out, err := exec.Command("node", "--input-type=module", "-e", src, ext).Output()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	var got struct{ Desk, Coordinator string }
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got.Desk != deskNotice || !strings.Contains(got.Desk, "`quartermaster desk events --since ") {
+		t.Fatalf("desk channel notice = %q, want the ticker's %q", got.Desk, deskNotice)
+	}
+	if strings.Contains(got.Coordinator, "desk events") || !strings.Contains(got.Coordinator, "`quartermaster context`") {
+		t.Fatalf("coordinator channel notice = %q", got.Coordinator)
+	}
+}
