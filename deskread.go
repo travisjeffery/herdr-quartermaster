@@ -1,8 +1,6 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,10 +24,17 @@ import (
 //
 // Each decision is the desk view's own item for it, answer and ack hints
 // included. Each delegation result is joined to its delegation as it stands
-// now: the current summary, and the typed result when the delegation's log
-// carries one. The read writes nothing: not the desk cursor, not the
-// ticker's wake watermark, not an acknowledgement. The desk session still
-// acknowledges with `quartermaster desk ack`.
+// now: the current summary, and the typed result, amends folded in, that
+// `quartermaster desk status <id> --json` shows. The read writes nothing:
+// not the desk cursor, not the ticker's wake watermark, not an
+// acknowledgement. The desk session still acknowledges with `quartermaster
+// desk ack`.
+//
+// --limit bounds a page, and a page ends only between distinct stamps,
+// since the next read starts after the last stamp listed. Events stored
+// before stamps were monotonic can share one: a page that would split
+// them ends before their stamp, and when they alone are more than the
+// limit it lists them all.
 
 const (
 	deskReadDefaultLimit = 20
@@ -58,10 +62,11 @@ func init() {
 type deskReadDoc struct {
 	V int `json:"v"`
 	// Since is the cursor read after. NextSince is the cursor to read after
-	// next: the last event listed when HasMore, else the newest stamp the
-	// desk inbox has issued. Nothing is ever stamped at or below a stamp
-	// already issued, and an event archived before it was read is done, so
-	// moving past one skips nothing the desk session still has to see.
+	// next: the last event listed when HasMore (every pending event sharing
+	// its stamp is listed too), else the newest stamp the desk inbox has
+	// issued. Nothing is ever stamped at or below a stamp already issued,
+	// and an event archived before it was read is done, so moving past one
+	// skips nothing the desk session still has to see.
 	Since     string `json:"since"`
 	NextSince string `json:"next_since"`
 	HasMore   bool   `json:"has_more"`
@@ -83,21 +88,22 @@ type deskReadEvent struct {
 }
 
 // deskReadDelegation is a delegation result joined to its delegation as it
-// stands now. Result is its typed result when its log carries one.
-// Unreadable marks a delegation that could not be read: the fields are then
-// as the result recorded them.
+// stands now. Result is its typed result, as the delegation folds it from
+// its log (the reply's, with any amend applied): what `desk status <id>
+// --json` shows. Unreadable marks a delegation that could not be read: the
+// fields are then as the result recorded them.
 type deskReadDelegation struct {
-	ID         string          `json:"id"`
-	State      string          `json:"state"`
-	Bead       string          `json:"bead,omitempty"`
-	Goal       string          `json:"goal,omitempty"`
-	Summary    string          `json:"summary,omitempty"`
-	Beads      []string        `json:"beads,omitempty"`
-	Error      string          `json:"error,omitempty"`
-	UpdatedAt  time.Time       `json:"updated_at,omitzero"`
-	Result     json.RawMessage `json:"result,omitempty"`
-	Unreadable bool            `json:"unreadable,omitempty"`
-	Ack        string          `json:"ack"`
+	ID         string     `json:"id"`
+	State      string     `json:"state"`
+	Bead       string     `json:"bead,omitempty"`
+	Goal       string     `json:"goal,omitempty"`
+	Summary    string     `json:"summary,omitempty"`
+	Beads      []string   `json:"beads,omitempty"`
+	Error      string     `json:"error,omitempty"`
+	UpdatedAt  time.Time  `json:"updated_at,omitzero"`
+	Result     *RunResult `json:"result,omitempty"`
+	Unreadable bool       `json:"unreadable,omitempty"`
+	Ack        string     `json:"ack"`
 }
 
 // deskStamp prints a desk event stamp as the cursor the desk wakeup and
@@ -117,21 +123,20 @@ func parseDeskStamp(s string) (int64, error) {
 
 // deskEventsCmd is `quartermaster desk events`.
 func deskEventsCmd(env commandEnv, args []string) error {
-	asJSON := slices.ContainsFunc(args, func(a string) bool {
-		return a == "--json" || a == "-json" || a == "--json=true" || a == "-json=true"
-	})
 	fs := flag.NewFlagSet("desk events", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	since := fs.String("since", "0", "list the pending desk events stamped after this cursor (next_since of the last read; 0 for everything pending)")
-	limit := fs.Int("limit", deskReadDefaultLimit, fmt.Sprintf("list at most this many (1-%d)", deskReadMaxLimit))
-	fs.Bool("json", false, "emit JSON")
+	limit := fs.Int("limit", deskReadDefaultLimit, fmt.Sprintf("list at most this many (1-%d), unless more share one stamp", deskReadMaxLimit))
+	jsonFlag := fs.Bool("json", false, "emit JSON")
 	pos, err := interspersed(fs, args)
+	asJSON := *jsonFlag
 	switch {
 	case errors.Is(err, flag.ErrHelp):
 		_, err := fmt.Fprintln(env.Stdout, deskReadUsage)
 		return err
 	case err != nil:
-		return qmpExit(qmpErr(qmpInvalidRequest, nil, "%v (%s)", err, deskReadUsage), asJSON, env.Stdout)
+		// The parse stopped at the bad flag, maybe before --json.
+		return qmpExit(qmpErr(qmpInvalidRequest, nil, "%v (%s)", err, deskReadUsage), flagArgsAskJSON(fs, args), env.Stdout)
 	case len(pos) > 0:
 		return qmpExit(qmpErr(qmpInvalidRequest, nil, "desk events takes no arguments, got %q (%s)", pos, deskReadUsage), asJSON, env.Stdout)
 	case *limit < 1 || *limit > deskReadMaxLimit:
@@ -155,8 +160,48 @@ func deskEventsCmd(env commandEnv, args []string) error {
 	return err
 }
 
+// flagArgsAskJSON reports whether args set fs's --json to true, reading
+// them as fs does: the last --json wins, --json=<v> takes any value
+// strconv.ParseBool does, and the argument after a flag that takes a value
+// is that value, as the one after -- is a positional one (interspersed). It
+// is for a parse error's envelope, where the parse stopped at the bad flag
+// and may never have reached --json.
+func flagArgsAskJSON(fs *flag.FlagSet, args []string) bool {
+	want := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			i++
+			continue
+		}
+		if len(a) < 2 || a[0] != '-' {
+			continue
+		}
+		name, val, hasVal := strings.Cut(strings.TrimPrefix(a[1:], "-"), "=")
+		f := fs.Lookup(name)
+		if f == nil {
+			continue
+		}
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			if name != "json" {
+				continue
+			}
+			if !hasVal {
+				want = true
+			} else if b, err := strconv.ParseBool(val); err == nil {
+				want = b
+			}
+			continue
+		}
+		if !hasVal {
+			i++ // its value
+		}
+	}
+	return want
+}
+
 // readDeskDelta is the read: the pending desk events stamped after `after`,
-// oldest first, at most limit of them.
+// oldest first, a page of at most limit of them (deskReadPageEnd).
 func readDeskDelta(cfg Config, after int64, limit int) (deskReadDoc, error) {
 	items, pending, issued, err := pendingDeskEventsAfter(after)
 	if err != nil {
@@ -164,9 +209,9 @@ func readDeskDelta(cfg Config, after int64, limit int) (deskReadDoc, error) {
 	}
 	doc := deskReadDoc{V: qmpVersion, Since: deskStamp(after), PendingTotal: pending, Events: []deskReadEvent{}}
 	next := max(after, issued)
-	if len(items) > limit {
-		items, doc.HasMore = items[:limit], true
-		next = items[limit-1].At.UnixNano()
+	if n := deskReadPageEnd(items, limit); n < len(items) {
+		items, doc.HasMore = items[:n], true
+		next = items[n-1].At.UnixNano()
 	}
 	doc.NextSince = deskStamp(next)
 
@@ -197,6 +242,29 @@ func readDeskDelta(cfg Config, after int64, limit int) (deskReadDoc, error) {
 		doc.Events = append(doc.Events, e)
 	}
 	return doc, nil
+}
+
+// deskReadPageEnd is how many of items, oldest first, one page lists: at
+// most limit, ending only between distinct stamps, since the next read
+// starts after the last stamp listed. A page that would split the events
+// sharing a stamp ends before that stamp, or, when they fill it from its
+// first event, runs on through them.
+func deskReadPageEnd(items []DeskEventItem, limit int) int {
+	if len(items) <= limit {
+		return len(items)
+	}
+	stamp := func(i int) int64 { return items[i].At.UnixNano() }
+	cut := stamp(limit) // the first event the page leaves out
+	n := limit
+	for n > 0 && stamp(n-1) == cut {
+		n--
+	}
+	if n > 0 {
+		return n
+	}
+	for n = limit; n < len(items) && stamp(n) == cut; n++ {
+	}
+	return n
 }
 
 // pendingDeskEventsAfter lists the pending desk events stamped after
@@ -238,16 +306,13 @@ func pendingDeskEventsAfter(after int64) (out []DeskEventItem, pending int, issu
 }
 
 // joinDeskDelegation joins a delegation result to its delegation as it
-// stands now. A delegation that can't be read keeps the result's own
-// record, as the desk view does.
+// stands now, its typed result as the delegation folds it. A delegation
+// that can't be read keeps the result's own record, as the desk view does.
 func joinDeskDelegation(e DeskEvent) deskReadDelegation {
 	j := deskReadDelegation{ID: e.DelegationID, Ack: deskAckHint(e.DelegationID)}
 	if d, err := GetDelegation(e.DelegationID); err == nil {
 		j.State, j.Bead, j.Goal, j.Summary = deskDelegationOutcome(d), d.Bead, d.Goal, d.Summary
-		j.Beads, j.Error, j.UpdatedAt = d.Beads, d.Error, d.UpdatedAt
-		if d.Terminal {
-			j.Result = delegationTypedResult(d.ID)
-		}
+		j.Beads, j.Error, j.UpdatedAt, j.Result = d.Beads, d.Error, d.UpdatedAt, d.Result
 	} else {
 		j.State, j.Bead, j.Goal, j.Summary = e.Reason, e.Bead, e.Question, e.Summary
 		j.Beads, j.UpdatedAt, j.Unreadable = e.Beads, e.At, true
@@ -257,37 +322,6 @@ func joinDeskDelegation(e DeskEvent) deskReadDelegation {
 	}
 	j.Goal = strings.ToValidUTF8(shortTitle(j.Goal, deskReadGoalMax), "")
 	return j
-}
-
-// delegationTypedResult is a finished delegation's typed result when its
-// log carries one: the newest JSON object any line holds as "result", the
-// terminal reply's or the amend's that replaced it. It reads the log as
-// readDelegationEvents does, skipping lines that don't parse, and writes
-// nothing.
-func delegationTypedResult(id string) json.RawMessage {
-	if validDelegationID(id) != nil {
-		return nil
-	}
-	f, err := os.Open(delegationEventsPath(id))
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	var out json.RawMessage
-	sc := bufio.NewScanner(f)
-	sc.Buffer(nil, 1<<20)
-	for sc.Scan() {
-		var line struct {
-			Result json.RawMessage `json:"result"`
-		}
-		if json.Unmarshal(bytes.TrimSpace(sc.Bytes()), &line) != nil {
-			continue
-		}
-		if r := bytes.TrimSpace(line.Result); len(r) > 0 && r[0] == '{' {
-			out = r
-		}
-	}
-	return out
 }
 
 // renderDeskDelta renders the read for a person: each event as the desk

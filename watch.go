@@ -42,7 +42,18 @@ const (
 	WatchKindGHRun     WatchKind = "gh-run"
 	WatchKindHTTP      WatchKind = "http"
 	WatchKindCmd       WatchKind = "cmd"
+	// WatchKindSignal waits on a signal (signals.go), registered by
+	// `quartermaster signal wait`.
+	WatchKindSignal WatchKind = "signal"
+	// WatchKindLease waits for a resource's lease to end (leases.go),
+	// registered by `quartermaster lease acquire --wait`.
+	WatchKindLease WatchKind = "lease"
 )
+
+// local reports a kind that reads only the state directory: cheap, so it is
+// checked on every pass whatever its interval, and its wake waits for a busy
+// worker to come to rest instead of being spent while it works.
+func (k WatchKind) local() bool { return k == WatchKindSignal || k == WatchKindLease }
 
 type WatchTriggerAction string
 
@@ -98,6 +109,8 @@ type WatchParams struct {
 	GHRun     *GHRunWatchParams     `json:"gh_run,omitempty"`
 	HTTP      *HTTPWatchParams      `json:"http,omitempty"`
 	Cmd       *CmdWatchParams       `json:"cmd,omitempty"`
+	Signal    *SignalWatchParams    `json:"signal,omitempty"`
+	Lease     *LeaseWatchParams     `json:"lease,omitempty"`
 }
 
 type GHReleaseWatchParams struct {
@@ -720,8 +733,22 @@ func validateWatch(cfg Config, w *Watch) error {
 		if strings.TrimSpace(w.Label) == "" {
 			w.Label = defaultWatchLabel(*w)
 		}
+	case WatchKindSignal:
+		if err := validateSignalWatchParams(w.Params.Signal); err != nil {
+			return err
+		}
+		if strings.TrimSpace(w.Label) == "" {
+			w.Label = defaultWatchLabel(*w)
+		}
+	case WatchKindLease:
+		if err := validateLeaseWatchParams(w.Params.Lease); err != nil {
+			return err
+		}
+		if strings.TrimSpace(w.Label) == "" {
+			w.Label = defaultWatchLabel(*w)
+		}
 	default:
-		return fmt.Errorf("unknown watch kind %q (want gh-release, gh-pr, gh-run, http or cmd)", w.Kind)
+		return fmt.Errorf("unknown watch kind %q (want gh-release, gh-pr, gh-run, http or cmd; signal and lease watches come from `signal wait` and `lease acquire --wait`)", w.Kind)
 	}
 	w.Label = strings.TrimSpace(w.Label)
 	return nil
@@ -758,6 +785,10 @@ func defaultWatchLabel(w Watch) string {
 	case WatchKindCmd:
 		p := w.Params.Cmd
 		return fmt.Sprintf("cmd %s (exit %d)", filepath.Base(p.Cmd), p.ExpectExit)
+	case WatchKindSignal:
+		return signalWatchLabel(*w.Params.Signal)
+	case WatchKindLease:
+		return "lease " + w.Params.Lease.Resource + " free"
 	default:
 		return string(w.Kind)
 	}
@@ -767,6 +798,9 @@ func defaultWatchLabel(w Watch) string {
 type watchEvalResult struct {
 	Triggered bool
 	Evidence  string
+	// Deferred is why a local watch whose condition holds was left active:
+	// its worker is busy, and is woken once it comes to rest.
+	Deferred string
 }
 
 func evaluateWatch(ctx context.Context, cfg Config, env WatchEnv, w Watch) (watchEvalResult, error) {
@@ -781,6 +815,10 @@ func evaluateWatch(ctx context.Context, cfg Config, env WatchEnv, w Watch) (watc
 		return evalHTTPWatch(ctx, env, w.Params.HTTP)
 	case WatchKindCmd:
 		return evalCmdWatch(ctx, cfg, env, w.Params.Cmd)
+	case WatchKindSignal:
+		return evalSignalWatch(w.Params.Signal)
+	case WatchKindLease:
+		return evalLeaseWatch(env, w)
 	default:
 		return watchEvalResult{}, fmt.Errorf("unknown watch kind %q", w.Kind)
 	}
@@ -1214,6 +1252,24 @@ type watchCheckOutcome struct {
 // If filterBead is non-empty, only watches for that bead are considered.
 // If force is true, active watches are evaluated regardless of NextCheck.
 func runWatchesPass(cfg Config, env WatchEnv, threads []Thread, agents map[string]Agent, filterBead string, force bool) ([]watchCheckOutcome, error) {
+	return runWatchesPassOf(cfg, env, threads, agents, watchFilter{Bead: filterBead}, force)
+}
+
+// watchFilter narrows a watch pass: to one bead's watches, to some kinds,
+// or both. The zero filter takes every watch.
+type watchFilter struct {
+	Bead  string
+	Kinds []WatchKind
+}
+
+func (f watchFilter) takes(w Watch) bool {
+	return (f.Bead == "" || w.Bead == f.Bead) && (len(f.Kinds) == 0 || slices.Contains(f.Kinds, w.Kind))
+}
+
+// runWatchesPassOf is runWatchesPass over the watches filter takes: a tick
+// hook that just changed what a local kind reads (a lease ended) runs it for
+// that kind, so the waiters are woken in the same pass.
+func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[string]Agent, filter watchFilter, force bool) ([]watchCheckOutcome, error) {
 	now := env.now()
 	// Fast path when no store exists yet so quiet ticks do zero extra work.
 	if _, err := os.Stat(watchesPath()); errors.Is(err, fs.ErrNotExist) {
@@ -1234,7 +1290,7 @@ func runWatchesPass(cfg Config, env WatchEnv, threads []Thread, agents map[strin
 			if w.Status != WatchStatusActive {
 				continue
 			}
-			if filterBead != "" && w.Bead != filterBead {
+			if !filter.takes(w) {
 				continue
 			}
 			candidates = append(candidates, w)
@@ -1279,7 +1335,7 @@ func runWatchesPass(cfg Config, env WatchEnv, threads []Thread, agents map[strin
 			if w.Status != WatchStatusActive {
 				continue
 			}
-			if filterBead != "" && w.Bead != filterBead {
+			if !filter.takes(*w) {
 				continue
 			}
 			if b, ok := knownBeads[w.Bead]; ok && b.Status == StatusClosed {
@@ -1298,7 +1354,9 @@ func runWatchesPass(cfg Config, env WatchEnv, threads []Thread, agents map[strin
 				dirty = true
 				continue
 			}
-			if force || !now.Before(w.NextCheck) {
+			// A local kind is due every pass unless its last read failed,
+			// which backs off as any watch does.
+			if force || !now.Before(w.NextCheck) || (w.Kind.local() && w.ConsecutiveErrors == 0) {
 				due = append(due, *w)
 			}
 		}
@@ -1332,8 +1390,15 @@ func runWatchesPass(cfg Config, env WatchEnv, threads []Thread, agents map[strin
 	}
 	results := make([]probeResult, len(due))
 	eachLimit(len(due), cfg.Watches.concurrency(), func(i int) {
-		res, err := evaluateWatch(context.Background(), cfg, env, due[i])
-		results[i] = probeResult{watch: due[i], res: res, err: err}
+		w := due[i]
+		res, err := evaluateWatch(context.Background(), cfg, env, w)
+		if err == nil && res.Triggered && w.Kind.local() && w.OnTrigger == WatchOnTriggerWake {
+			b, hasBead := knownBeads[w.Bead]
+			if reason := watchWakeDeferred(env, w, b, hasBead, agents); reason != "" {
+				res = watchEvalResult{Evidence: res.Evidence, Deferred: reason}
+			}
+		}
+		results[i] = probeResult{watch: w, res: res, err: err}
 	})
 
 	// Step 4: Re-acquire lock and commit state transitions atomically BEFORE
@@ -1355,6 +1420,13 @@ func runWatchesPass(cfg Config, env WatchEnv, threads []Thread, agents map[strin
 			w := &s.Watches[idx]
 			if w.Status != WatchStatusActive {
 				// Already removed, expired, or triggered concurrently.
+				continue
+			}
+			if r.err == nil && !r.res.Triggered && w.Kind.local() && w.ConsecutiveErrors == 0 {
+				// A local watch is read every pass: a read that changed
+				// nothing (a deferred wake included) leaves the store
+				// alone rather than rewriting it, and logs nothing.
+				pendingOrErr = append(pendingOrErr, watchCheckOutcome{Watch: *w, Action: "pending"})
 				continue
 			}
 			checkedAt := now
@@ -1458,6 +1530,11 @@ func notifyWatchTriggered(env WatchEnv, w Watch, b Bead, hasBead bool, agents ma
 		env.logf("watch journal %s: %v", w.Bead, err)
 	}
 
+	if w.Kind.local() && wakeResult == "woken" {
+		// Coordination between workers: the waiter has it, and the
+		// coordinator's inbox hears only of a wake that did not land.
+		return wakeResult
+	}
 	summary := fmt.Sprintf("watch [%s] triggered (%s): %s", w.ID, w.Label, w.Evidence)
 	if wakeResult == "woken" {
 		summary += "; worker prompted"
@@ -1485,39 +1562,9 @@ func notifyWatchTriggered(env WatchEnv, w Watch, b Bead, hasBead bool, agents ma
 // Delivered via the existing worker tell path with a clear automated
 // non-approving header.
 func tryWakeWatchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent) (bool, string) {
-	if !hasBead {
-		return false, "bead state unavailable"
-	}
-	switch b.Status {
-	case StatusNeedsMe:
-		return false, "bead is needs_me"
-	case StatusClosed:
-		return false, "bead is closed"
-	case StatusOpen:
-		return false, "bead is open"
-	}
-	if headlessOwned(w.Bead) {
-		return false, "headless-owned bead"
-	}
-	var a *Agent
-	if agents != nil && (beadHost(b) == "" || beadHost(b) == localHost) {
-		if found, ok := agents[agentName(w.Bead)]; ok {
-			cp := found
-			a = &cp
-		}
-	}
-	if a == nil && env.AgentFor != nil {
-		found, err := env.AgentFor(b)
-		if err != nil {
-			return false, "worker lookup failed: " + err.Error()
-		}
-		a = found
-	}
+	a, reason := watchWorker(env, w, b, hasBead, agents)
 	if a == nil {
-		return false, "no worker running"
-	}
-	if a.Backend == rpcBackend && rpcParked(w.Bead) {
-		return false, "worker is parked"
+		return false, reason
 	}
 	if !agentReady(a) {
 		return false, "worker is " + a.Status
@@ -1531,6 +1578,61 @@ func tryWakeWatchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[
 		return false, "tell failed: " + err.Error()
 	}
 	return true, ""
+}
+
+// watchWorker is the bead's running worker a wake would go to, or why
+// there is none: the bead's state forbids a wake, no worker runs, it is
+// parked, or the lookup failed.
+func watchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent) (*Agent, string) {
+	if !hasBead {
+		return nil, "bead state unavailable"
+	}
+	switch b.Status {
+	case StatusNeedsMe:
+		return nil, "bead is needs_me"
+	case StatusClosed:
+		return nil, "bead is closed"
+	case StatusOpen:
+		return nil, "bead is open"
+	}
+	if headlessOwned(w.Bead) {
+		return nil, "headless-owned bead"
+	}
+	var a *Agent
+	if agents != nil && (beadHost(b) == "" || beadHost(b) == localHost) {
+		if found, ok := agents[agentName(w.Bead)]; ok {
+			cp := found
+			a = &cp
+		}
+	}
+	if a == nil && env.AgentFor != nil {
+		found, err := env.AgentFor(b)
+		if err != nil {
+			return nil, "worker lookup failed: " + err.Error()
+		}
+		a = found
+	}
+	if a == nil {
+		return nil, "no worker running"
+	}
+	if a.Backend == rpcBackend && rpcParked(w.Bead) {
+		return nil, "worker is parked"
+	}
+	return a, ""
+}
+
+// watchWakeDeferred is why a local watch whose condition holds should wait
+// before it triggers: its worker runs but is busy (working, or blocked at a
+// prompt), and is woken once at rest rather than the one-shot wake being
+// spent while it cannot take it. "" when the wake should go now, or can
+// never go (no worker, needs_me, a failed lookup), which the trigger then
+// records for the coordinator as any watch does. A worker busy for good
+// is bounded by the wait's --expires and its bead closing.
+func watchWakeDeferred(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent) string {
+	if a, _ := watchWorker(env, w, b, hasBead, agents); a != nil && !agentReady(a) {
+		return "worker is " + a.Status
+	}
+	return ""
 }
 
 // stringSliceFlag lets `--arg` be repeated cleanly on `quartermaster watch add`.
@@ -1693,6 +1795,83 @@ func watchAddCmd(cfg Config, env WatchEnv, args []string, out io.Writer) error {
 	fmt.Fprintf(out, "added watch %s for %s: %s (kind=%s, every=%s, on_trigger=%s%s)\n",
 		w.ID, w.Bead, w.Label, w.Kind, w.Every, w.OnTrigger, expText)
 	return nil
+}
+
+// errWatchBeadClosed is a wait refused because its bead is closed.
+var errWatchBeadClosed = errors.New("the bead is already closed")
+
+// addLocalWatch registers w, a signal or lease wait, for an open or active
+// bead, unless an active watch the same holds for that bead already: then
+// it returns that one, with existing set, so waiting twice wakes once.
+// update, when set, may bring that watch up to date with w (and reports
+// whether it changed it).
+func addLocalWatch(cfg Config, env WatchEnv, w Watch, same func(Watch) bool, update func(*Watch) bool) (Watch, bool, error) {
+	if !w.Kind.local() {
+		return Watch{}, false, fmt.Errorf("watch kind %q is not a local wait", w.Kind)
+	}
+	now := env.now().UTC()
+	w.CreatedAt, w.NextCheck, w.Status = now, now, WatchStatusActive
+	if w.Every == "" {
+		w.Every = minWatchEvery.String()
+	}
+	if w.OnTrigger == "" {
+		w.OnTrigger = WatchOnTriggerWake
+	}
+	if err := validateWatch(cfg, &w); err != nil {
+		return Watch{}, false, err
+	}
+	if env.Show == nil {
+		return Watch{}, false, errors.New("beads reader unavailable")
+	}
+	b, err := env.Show(w.Bead)
+	if err != nil {
+		return Watch{}, false, fmt.Errorf("bead %s: %w", w.Bead, err)
+	}
+	if b.Status == StatusClosed {
+		return Watch{}, false, fmt.Errorf("%w: %s", errWatchBeadClosed, w.Bead)
+	}
+	w.Bead = b.ID
+	existing := false
+	err = withWatchStoreLock(func(s *watchStore) (bool, error) {
+		for i := range s.Watches {
+			x := &s.Watches[i]
+			if x.Status == WatchStatusActive && x.Kind == w.Kind && x.Bead == w.Bead && same(*x) {
+				dirty := update != nil && update(x)
+				w, existing = *x, true
+				return dirty, nil
+			}
+		}
+		id, err := newWatchID(s.Watches)
+		if err != nil {
+			return false, err
+		}
+		w.ID = id
+		s.Watches = append(s.Watches, w)
+		return true, nil
+	})
+	return w, existing, err
+}
+
+// settleLocalWatches retires bead's active waits of kind that match: what
+// they waited for came about another way (the waiter took the lease
+// itself), so none of them wakes it later. It returns how many it retired,
+// and never creates the watch store.
+func settleLocalWatches(bead string, kind WatchKind, match func(Watch) bool, evidence string) (int, error) {
+	if _, err := os.Stat(watchesPath()); errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	n := 0
+	err := withWatchStoreLock(func(s *watchStore) (bool, error) {
+		for i := range s.Watches {
+			w := &s.Watches[i]
+			if w.Status == WatchStatusActive && w.Kind == kind && w.Bead == bead && match(*w) {
+				w.Status, w.Evidence, w.LastError = WatchStatusRemoved, evidence, ""
+				n++
+			}
+		}
+		return n > 0, nil
+	})
+	return n, err
 }
 
 func rejectMismatchedWatchFlags(kind WatchKind, set map[string]bool) error {
