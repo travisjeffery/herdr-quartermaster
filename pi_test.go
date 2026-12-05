@@ -230,6 +230,14 @@ func TestCheckPiModelNotListed(t *testing.T) {
 		t.Fatalf("%s: %v", piAntigravityModel, err)
 	}
 
+	// A model the provider's catalog lacks, with the provider signed in,
+	// still points at models.json.
+	err = cfg.checkPiModel(fakePiSearch(piAntigravityListing, 0, &calls), []string{"--model", piCoordinatorModel}, "coordinator")
+	if err == nil || !strings.Contains(err.Error(), "anthropic/claude-fable-5-2 is not listed") || !strings.Contains(err.Error(), "anthropic/claude-opus-5-5 for anthropic") ||
+		!strings.Contains(err.Error(), "~/.pi/agent/models.json") || strings.Contains(err.Error(), "antigravity/") {
+		t.Errorf("catalog-missing model: %v", err)
+	}
+
 	// A coordinator's error names its own setting; an id with no fused
 	// thinking level gets no suffix hint.
 	err = cfg.checkPiModel(fakePiSearch(piAntigravityListing, 1, &calls), []string{"--model", "antigravity/gemini-5"}, "coordinator")

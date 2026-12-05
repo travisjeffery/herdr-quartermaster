@@ -611,11 +611,12 @@ func explainMissingPiModel(run piRunner, role, model, provider string, listed []
 // has any, the provider is signed in (pi lists only providers with
 // credentials) and only this id is missing, so the error says so and names
 // them instead of blaming credentials; `pi auth check` can report a provider
-// not ready even while pi lists its models.
+// not ready even while pi lists its models. A model pi's catalog lacks (such
+// as claude-fable-5-2) is missing the same way, so models.json stays a fix.
 func explainMissingPiModelCached(run piRunner, role, model, provider string, listed []string, authMissing map[string]bool) error {
 	fix := fmt.Sprintf("set [agents.pi] %s to a model `pi --list-models` shows", piArgsSetting(role))
 	if provider != "" && len(listed) > 0 {
-		return fmt.Errorf("the %s model %s is not listed by pi, which lists %s for %s%s: set [agents.pi] %s to one of them", role, model, formatPiModelList(provider, listed), provider, piThinkingSuffixHint(model, listed), piArgsSetting(role))
+		return fmt.Errorf("the %s model %s is not listed by pi, which lists %s for %s%s: set [agents.pi] %s to one of them, or add the model to ~/.pi/agent/models.json (docs/pi.md)", role, model, formatPiModelList(provider, listed), provider, piThinkingSuffixHint(model, listed), piArgsSetting(role))
 	}
 	if provider != "" {
 		missing, checked := authMissing[provider]
