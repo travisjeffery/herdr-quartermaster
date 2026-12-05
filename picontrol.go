@@ -131,6 +131,14 @@ func (c piControl) Prompt(text string) (queued bool, err error) {
 	return res.Queued, err
 }
 
+// Idle is the idle probe: whether the worker is at rest now, with no turn
+// running. A message held for the worker's next rest (messages.go) is sent
+// only once this says so.
+func (c piControl) Idle() (bool, error) {
+	res, err := c.call(piRequest{Op: "ping"})
+	return res.Idle, err
+}
+
 // Ask is the question the worker is waiting on, nil when there is none.
 func (c piControl) Ask() (*piAsk, error) {
 	res, err := c.call(piRequest{Op: "ask"})
