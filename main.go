@@ -283,7 +283,7 @@ func interspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		fmt.Print(usage)
+		fmt.Print(helpText()) // cmdregistry.go
 		return nil
 	}
 	// version and help need no config, so they work right after install.
@@ -292,7 +292,7 @@ func run(args []string) error {
 		fmt.Println("quartermaster", version)
 		return nil
 	case "help", "--help", "-h":
-		fmt.Print(usage)
+		fmt.Print(helpText())
 		return nil
 	case "run":
 		// What a shim runs; its argv is the tool's, so no flag parsing.
@@ -820,7 +820,7 @@ func run(args []string) error {
 		}
 		fmt.Println("agent view and sidebar tokens removed")
 	default:
-		return fmt.Errorf("unknown command %q\n\n%s", cmd, strings.TrimSpace(usage))
+		return fmt.Errorf("unknown command %q\n\n%s", cmd, strings.TrimSpace(helpText()))
 	}
 	return nil
 }
