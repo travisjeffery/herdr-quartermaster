@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -62,9 +63,13 @@ func piControlFor(name string) (piControl, bool) {
 }
 
 type piRequest struct {
-	Token   string `json:"token"`
-	Op      string `json:"op"`
-	Text    string `json:"text,omitempty"`
+	Token string `json:"token"`
+	Op    string `json:"op"`
+	Text  string `json:"text,omitempty"`
+	// Mode is how a prompt goes in: "" (the default) or piModeSteer. Send
+	// a mode only to an extension whose ping lists it: an older one ignores
+	// the field and queues a follow-up.
+	Mode    string `json:"mode,omitempty"`
 	ID      string `json:"id,omitempty"`
 	Choice  int    `json:"choice,omitempty"`
 	By      string `json:"by,omitempty"`
@@ -83,7 +88,31 @@ type piResponse struct {
 	WakeState   string `json:"wake_state,omitempty"`
 	IdleMs      *int64 `json:"idle_ms,omitempty"`
 	Ask         *piAsk `json:"ask"`
+	// Steered: a prompt sent with mode piModeSteer went into the running
+	// turn as a steer.
+	Steered bool `json:"steered,omitempty"`
+	// Capabilities, in ping's reply, are the prompt modes the extension
+	// takes beyond the default; an extension older than them lists none.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
+
+// piModeSteer is the prompt mode that steers a running turn: pi delivers
+// the message once the turn's current tool calls finish, before its next
+// model call, rather than as a follow-up after the turn ends. It never
+// starts a turn; at rest the extension refuses it. It is also the name of
+// the capability a ping lists when the extension takes it.
+const piModeSteer = "steer"
+
+// piPing is a worker's answer to ping.
+type piPing struct {
+	// Idle: at rest now, with no turn running.
+	Idle bool
+	// Capabilities are the prompt modes it takes beyond the default.
+	Capabilities []string
+}
+
+// can reports whether the worker takes prompt mode mode.
+func (p piPing) can(mode string) bool { return slices.Contains(p.Capabilities, mode) }
 
 // piAsk is the question a worker's guard is waiting on: a bash command a hook
 // would ask the user about, which the control configuration lists as one to
@@ -127,16 +156,37 @@ func (c piControl) call(req piRequest) (piResponse, error) {
 // Prompt delivers text as a user message: at once when the worker is idle,
 // else queued behind its running turn. queued reports which.
 func (c piControl) Prompt(text string) (queued bool, err error) {
-	res, err := c.call(piRequest{Op: "prompt", Text: text})
+	res, err := c.prompt(text, "")
 	return res.Queued, err
+}
+
+// Steer steers the worker's running turn with text (piModeSteer). Ask only
+// a worker whose ping lists piModeSteer. steered is false when the
+// extension took it some other way. A worker at rest refuses it, and
+// nothing is sent.
+func (c piControl) Steer(text string) (steered bool, err error) {
+	res, err := c.prompt(text, piModeSteer)
+	return res.Steered, err
+}
+
+// prompt sends text as a prompt in mode ("" or piModeSteer).
+func (c piControl) prompt(text, mode string) (piResponse, error) {
+	return c.call(piRequest{Op: "prompt", Text: text, Mode: mode})
+}
+
+// Ping is the worker's state: whether it is at rest, and the prompt modes
+// it takes.
+func (c piControl) Ping() (piPing, error) {
+	res, err := c.call(piRequest{Op: "ping"})
+	return piPing{Idle: res.Idle, Capabilities: res.Capabilities}, err
 }
 
 // Idle is the idle probe: whether the worker is at rest now, with no turn
 // running. A message held for the worker's next rest (messages.go) is sent
 // only once this says so.
 func (c piControl) Idle() (bool, error) {
-	res, err := c.call(piRequest{Op: "ping"})
-	return res.Idle, err
+	p, err := c.Ping()
+	return p.Idle, err
 }
 
 // Ask is the question the worker is waiting on, nil when there is none.

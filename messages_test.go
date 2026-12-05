@@ -528,7 +528,8 @@ func TestMessageDeadlineKeyAndRefusals(t *testing.T) {
 
 // interrupt steers a native-RPC worker's running turn only when the
 // sender passes the steer autonomy check; otherwise the message goes
-// next_turn and tell says why. Elsewhere it always goes next_turn.
+// next_turn and tell says why. So does one to a control-socket worker whose
+// extension predates steering (picontrol_test.go has the rest).
 func TestMessageDeadlineInterrupt(t *testing.T) {
 	busy := func(f *msgFixture) *fakeRPCWorker {
 		return startFakeRPCWorker(t, "b-1", rpcStatus{Bead: "b-1", Phase: "working", Steering: true, RunStarted: f.now.Add(-41 * time.Minute)})
@@ -608,7 +609,7 @@ func TestMessageDeadlineInterrupt(t *testing.T) {
 		f.piWorker("working")
 		w := startFakePiWorker(t, "b-1", false)
 		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
-		if err != nil || !strings.HasPrefix(out, "not interrupting: this version steers only native-RPC workers, and b-1's is reached over its socket; it goes next_turn instead\nheld: ") {
+		if err != nil || !strings.HasPrefix(out, "not interrupting: b-1's pi session runs an older quartermaster extension, which cannot be steered over its control socket until the session reloads it; it goes next_turn instead\nheld: ") {
 			t.Fatalf("tell: %q, %v", out, err)
 		}
 		if len(f.checks) != 0 || len(w.got()) != 0 {

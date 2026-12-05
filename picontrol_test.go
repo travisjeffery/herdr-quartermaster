@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -393,4 +396,325 @@ func TestPiAskOfStaleSocket(t *testing.T) {
 	if _, ok, _ := piAskOf(localHost, a); ok {
 		t.Error("remote agent read the local socket")
 	}
+}
+
+// A steer over the socket goes into the running turn as pi's steer
+// delivery, recorded as from quartermaster; the default prompt still queues
+// a follow-up; ping lists steer. At rest a steer is refused and pi gets
+// nothing, as it does for a mode it doesn't know.
+func TestPiControlSteer(t *testing.T) {
+	h := startHarness(t, "b-1")
+	c, _ := piControlFor("b-1")
+	if p, err := c.Ping(); err != nil || !p.Idle || !p.can(piModeSteer) || p.can("shout") {
+		t.Fatalf("ping = %+v, %v", p, err)
+	}
+	h.send("idle false")
+	h.next(func(m map[string]any) bool { v, ok := m["idle"].(bool); return ok && !v })
+	if p, err := c.Ping(); err != nil || p.Idle || !slices.Equal(p.Capabilities, []string{piModeSteer}) {
+		t.Fatalf("busy ping = %+v, %v", p, err)
+	}
+	steered, err := c.Steer("stop before you push")
+	if err != nil || !steered {
+		t.Fatalf("busy steer: steered %v, err %v", steered, err)
+	}
+	m, seen := h.next(func(m map[string]any) bool { return m["user"] != nil })
+	if m["user"] != "stop before you push" || m["deliverAs"] != "steer" {
+		t.Errorf("steer delivered as %v", m)
+	}
+	if !hasEntry(seen, "quartermaster.input", "source", "quartermaster") {
+		t.Errorf("source not recorded: %v", seen)
+	}
+	if queued, err := c.Prompt("then summarize"); err != nil || !queued {
+		t.Fatalf("busy prompt: queued %v, err %v", queued, err)
+	}
+	if m, _ := h.next(func(m map[string]any) bool { return m["user"] != nil }); m["user"] != "then summarize" || m["deliverAs"] != "followUp" {
+		t.Errorf("default prompt delivered as %v", m)
+	}
+	if _, err := c.prompt("louder", "shout"); err == nil || !strings.Contains(err.Error(), `unknown prompt mode "shout"`) {
+		t.Errorf("unknown mode: %v", err)
+	}
+
+	h.send("idle true")
+	h.next(func(m map[string]any) bool { v, ok := m["idle"].(bool); return ok && v })
+	if steered, err := c.Steer("too late"); err == nil || steered || !strings.Contains(err.Error(), "nothing to steer; nothing was sent") {
+		t.Errorf("idle steer: steered %v, err %v", steered, err)
+	}
+	h.send("idle false")
+	if _, seen := h.next(func(m map[string]any) bool { v, ok := m["idle"].(bool); return ok && !v }); len(seen) != 0 {
+		t.Errorf("a refused prompt reached pi: %v", seen)
+	}
+}
+
+// A native worker's prompts go through its supervisor, so its guard socket
+// offers no prompt mode, and refuses a steer as it refuses any prompt.
+func TestPiControlSteerNativeOffersNone(t *testing.T) {
+	t.Setenv("QUARTERMASTER_RPC", "1")
+	t.Setenv("QM_TEST_PI_MODE", "rpc")
+	h := startHarness(t, "b-1")
+	c, _ := piControlFor("b-1")
+	h.send("idle false")
+	h.next(func(m map[string]any) bool { v, ok := m["idle"].(bool); return ok && !v })
+	if p, err := c.Ping(); err != nil || p.can(piModeSteer) || len(p.Capabilities) != 0 {
+		t.Fatalf("ping = %+v, %v", p, err)
+	}
+	if _, err := c.Steer("unfenced"); err == nil || !strings.Contains(err.Error(), "supervisor admission") {
+		t.Fatalf("steer: %v", err)
+	}
+}
+
+// tell --urgency interrupt to a local pi worker running the real extension:
+// it steers the running turn only when the sender passes the steer check,
+// leaving a note first; otherwise it goes next_turn, tell says why, and the
+// ticker delivers it as a prompt at rest without steering. A worker already
+// at rest takes it as its next turn, with nothing to steer and no check.
+func TestMsgSteerSocket(t *testing.T) {
+	notAfter := msgGrantExpiry.Format(time.RFC3339)
+	start := func(t *testing.T, idle bool) (*msgFixture, *harness) {
+		f := newMsgFixture(t)
+		f.piWorker("working")
+		h := startHarness(t, "b-1") // its state directory is the message store's
+		h.send(fmt.Sprintf("idle %v", idle))
+		h.next(func(m map[string]any) bool { v, ok := m["idle"].(bool); return ok && v == idle })
+		return f, h
+	}
+	user := func(m map[string]any) bool { return m["user"] != nil }
+
+	t.Run("passes", func(t *testing.T) {
+		f, h := start(t, false)
+		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
+		if err != nil || !strings.HasPrefix(out, "steered b-1's running turn with msg-") || !strings.HasSuffix(out, " over its control socket\n") {
+			t.Fatalf("tell: %q, %v", out, err)
+		}
+		m := f.only()
+		got, _ := h.next(user)
+		if got["deliverAs"] != "steer" || !strings.HasPrefix(got["user"].(string), "[quartermaster "+m.ID+" from coordinator;") || !strings.Contains(got["user"].(string), "approves nothing]\n"+msgRelayText) {
+			t.Fatalf("pi got %v", got)
+		}
+		if m.State != messageDelivered || m.Transport != messageViaSocketSteer || m.QueuedInAgent || m.Degraded != "" || m.Attempt != nil {
+			t.Fatalf("record = %+v", m)
+		}
+		if !slices.Equal(f.checks, []string{"b-1 steer coordinator"}) || len(f.notes) != 1 ||
+			!strings.HasPrefix(f.notes[0], "b-1 AUTO: [coordinator L3 C3] pi control-socket steer attempt "+m.ID+" by coordinator; text hash ") ||
+			strings.Contains(f.notes[0], msgRelayText) {
+			t.Fatalf("checks %q, notes %q", f.checks, f.notes)
+		}
+		if j := f.getJSON(m.ID); j["state"] != messageDelivered || j["transport"] != messageViaSocketSteer {
+			t.Fatalf("message get --json = %v", j)
+		}
+	})
+
+	t.Run("fails", func(t *testing.T) {
+		f, h := start(t, false)
+		f.enforceErr = fmt.Errorf("%w: steer (class 3) is above b-1's level 2", errNotAutonomous)
+		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
+		first, second, _ := strings.Cut(out, "\n")
+		if err != nil || !strings.HasPrefix(first, "not interrupting: the steer autonomy check (quartermaster autonomy check b-1 --action steer) did not pass for coordinator: not autonomous") ||
+			!strings.HasSuffix(first, "; it goes next_turn instead") || !strings.HasPrefix(second, "held: b-1 is working; msg-") {
+			t.Fatalf("tell: %q, %v", out, err)
+		}
+		if m := f.only(); m.State != messageQueued || m.Degraded == "" || len(f.notes) != 0 {
+			t.Fatalf("record %+v, notes %q", m, f.notes)
+		}
+		// At rest the ticker delivers it as a prompt, and never steers.
+		h.send("idle true")
+		if _, seen := h.next(func(m map[string]any) bool { v, ok := m["idle"].(bool); return ok && v }); len(seen) != 0 {
+			t.Fatalf("pi got something while busy: %v", seen)
+		}
+		f.now = f.now.Add(10 * time.Minute)
+		f.tick()
+		got, _ := h.next(user)
+		if got["deliverAs"] != nil || !strings.Contains(got["user"].(string), msgRelayText) || len(f.checks) != 1 {
+			t.Fatalf("pi got %v, checks %q", got, f.checks)
+		}
+		if m := f.only(); m.State != messageDelivered || m.Transport != messageViaSocket {
+			t.Fatalf("record = %+v", m)
+		}
+	})
+
+	t.Run("fails, no deadline", func(t *testing.T) {
+		f, h := start(t, false)
+		f.enforceErr = errNotAutonomous
+		out, err := f.tell(messageSendOpts{Urgency: messageInterrupt})
+		if err != nil || !strings.HasPrefix(out, "not interrupting: ") || !strings.Contains(out, "\ndelivered msg-") || !strings.HasSuffix(out, " over its control socket, queued behind its running turn\n") {
+			t.Fatalf("tell: %q, %v", out, err)
+		}
+		if got, _ := h.next(user); got["deliverAs"] != "followUp" {
+			t.Fatalf("pi got %v", got)
+		}
+		if m := f.only(); m.State != messageDelivered || m.Transport != messageViaSocket || !m.QueuedInAgent {
+			t.Fatalf("record = %+v", m)
+		}
+	})
+
+	t.Run("at rest", func(t *testing.T) {
+		f, h := start(t, true)
+		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
+		if err != nil || !strings.HasPrefix(out, "delivered msg-") || !strings.HasSuffix(out, " to b-1 over its control socket\n") {
+			t.Fatalf("tell: %q, %v", out, err)
+		}
+		if got, _ := h.next(user); got["deliverAs"] != nil {
+			t.Fatalf("pi got %v", got)
+		}
+		if len(f.checks) != 0 || len(f.notes) != 0 || f.only().Transport != messageViaSocket {
+			t.Fatalf("checks %q, notes %q, record %+v", f.checks, f.notes, f.only())
+		}
+	})
+}
+
+// steerPiWorker is a local pi worker's control socket that offers the steer
+// capability, for what the real extension can't be made to do on cue: turn
+// idle between the probe and the steer, or never answer the steer.
+type steerPiWorker struct {
+	mu      sync.Mutex
+	steer   string // what a steer gets: "refuse" (it came to rest), "hangup" (no reply)
+	prompts []piRequest
+}
+
+func startSteerPiWorker(t *testing.T, name, steer string) *steerPiWorker {
+	t.Helper()
+	if err := os.MkdirAll(piControlDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", piControlSocket(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	if err := os.WriteFile(piControlSocket(name)+".token", []byte("tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &steerPiWorker{steer: steer}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go w.serve(conn)
+		}
+	}()
+	return w
+}
+
+func (w *steerPiWorker) serve(conn net.Conn) {
+	defer conn.Close()
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		return
+	}
+	var req piRequest
+	_ = json.Unmarshal(line, &req)
+	w.mu.Lock()
+	res := map[string]any{"ok": true}
+	switch req.Op {
+	case "ping":
+		res["idle"], res["capabilities"] = false, []string{piModeSteer}
+	case "prompt":
+		w.prompts = append(w.prompts, req)
+		switch {
+		case req.Mode != piModeSteer:
+			res["queued"] = false // it came to rest
+		case w.steer == "hangup":
+			w.mu.Unlock()
+			return
+		default:
+			res = map[string]any{"ok": false, "error": "not running a turn, so nothing to steer; nothing was sent"}
+		}
+	}
+	w.mu.Unlock()
+	b, _ := json.Marshal(res)
+	_, _ = conn.Write(append(b, '\n'))
+}
+
+func (w *steerPiWorker) modes() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []string
+	for _, p := range w.prompts {
+		out = append(out, "prompt:"+p.Mode)
+	}
+	return out
+}
+
+// Without the capability, or when the steer can't go, nothing is steered:
+// tell says why and the message goes next_turn. A steer that gets no reply
+// may have gone in, so it is never sent again.
+func TestMsgSteerSocketDegrades(t *testing.T) {
+	notAfter := msgGrantExpiry.Format(time.RFC3339)
+
+	t.Run("no capability", func(t *testing.T) {
+		f := newMsgFixture(t)
+		f.piWorker("working")
+		w := startFakePiWorker(t, "b-1", false) // an extension from before steer: its ping lists nothing
+		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
+		if err != nil || !strings.HasPrefix(out, "not interrupting: b-1's pi session runs an older quartermaster extension, which cannot be steered over its control socket until the session reloads it; it goes next_turn instead\nheld: b-1 is working; msg-") {
+			t.Fatalf("tell: %q, %v", out, err)
+		}
+		if len(f.checks) != 0 || len(f.notes) != 0 || len(w.got()) != 0 || f.only().State != messageQueued {
+			t.Fatalf("checks %q, notes %q, prompts %q, record %+v", f.checks, f.notes, w.got(), f.only())
+		}
+		// Without a deadline it goes in now, behind the running turn.
+		out, err = f.tell(messageSendOpts{Text: "and then this", Urgency: messageInterrupt})
+		if err != nil || !strings.HasPrefix(out, "not interrupting: b-1's pi session runs an older") || !strings.HasSuffix(out, ", queued behind its running turn\n") {
+			t.Fatalf("tell: %q, %v", out, err)
+		}
+		if got := w.got(); len(got) != 1 || !strings.HasSuffix(got[0], "\nand then this") || len(f.checks) != 0 {
+			t.Fatalf("prompts %q, checks %q", got, f.checks)
+		}
+	})
+
+	t.Run("not in progress", func(t *testing.T) {
+		f := newMsgFixture(t)
+		f.bead.Status = "blocked"
+		f.piWorker("working")
+		w := startSteerPiWorker(t, "b-1", "refuse")
+		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
+		if err != nil || !strings.HasPrefix(out, "not interrupting: steering needs an in_progress bead and b-1 is blocked; it goes next_turn instead\nheld: ") {
+			t.Fatalf("tell: %q, %v", out, err)
+		}
+		if len(f.checks) != 0 || len(w.modes()) != 0 {
+			t.Fatalf("checks %q, prompts %q", f.checks, w.modes())
+		}
+	})
+
+	t.Run("came to rest", func(t *testing.T) {
+		f := newMsgFixture(t)
+		f.piWorker("working")
+		w := startSteerPiWorker(t, "b-1", "refuse")
+		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
+		if err != nil || !strings.HasPrefix(out, "not interrupting: the steer was not sent: b-1.sock: not running a turn, so nothing to steer; nothing was sent; it goes next_turn instead\nheld: ") {
+			t.Fatalf("tell: %q, %v", out, err)
+		}
+		if m := f.only(); m.State != messageQueued || m.Attempt != nil || len(f.notes) != 1 || !slices.Equal(w.modes(), []string{"prompt:steer"}) {
+			t.Fatalf("record %+v, notes %q, prompts %q", m, f.notes, w.modes())
+		}
+		// Without a deadline it goes in now as a prompt.
+		out, err = f.tell(messageSendOpts{Text: "and then this", Urgency: messageInterrupt})
+		if err != nil || !strings.HasPrefix(out, "not interrupting: the steer was not sent: ") || !strings.Contains(out, "\ndelivered msg-") || !strings.HasSuffix(out, " to b-1 over its control socket\n") {
+			t.Fatalf("tell: %q, %v", out, err)
+		}
+		if got := w.modes(); !slices.Equal(got, []string{"prompt:steer", "prompt:steer", "prompt:"}) {
+			t.Fatalf("prompts %q", got)
+		}
+	})
+
+	t.Run("no reply", func(t *testing.T) {
+		f := newMsgFixture(t)
+		f.piWorker("working")
+		w := startSteerPiWorker(t, "b-1", "hangup")
+		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
+		if exitCode(err) != 1 || !strings.HasPrefix(out, "delivery unknown: msg-") || !strings.Contains(out, "so it is never sent again") {
+			t.Fatalf("tell: %q, %v", out, err)
+		}
+		m := f.only()
+		if m.State != messageDeliveryUnknown || m.Transport != messageViaSocketSteer || m.Attempt != nil {
+			t.Fatalf("record = %+v", m)
+		}
+		// Never sent again, at rest or otherwise.
+		f.now = f.now.Add(10 * time.Minute)
+		f.tick()
+		if got := w.modes(); !slices.Equal(got, []string{"prompt:steer"}) {
+			t.Fatalf("prompts %q", got)
+		}
+	})
 }

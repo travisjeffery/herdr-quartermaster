@@ -39,10 +39,12 @@ import (
 // only at rest. tell with none of the four flags is exactly the tell it was
 // and records nothing.
 //
-// urgency interrupt steers a running turn, only for a native-RPC worker
-// (rpcsteer.go) and only when the sender passes the steer autonomy check;
-// otherwise the message goes next_turn, and tell says why. The ticker never
-// steers on its own.
+// urgency interrupt steers a running turn, for a native-RPC worker
+// (rpcsteer.go) or a local pi worker whose control socket offers it (its
+// ping lists the steer capability; a session started before it does not
+// until it reloads quartermaster's extension), and only when the sender
+// passes the steer autonomy check; otherwise the message goes next_turn,
+// and tell says why. The ticker never steers on its own.
 
 // Message states.
 const (
@@ -66,6 +68,8 @@ const (
 	messageViaSteer  = "rpc_steer" // native pi RPC, steering the running turn
 	messageViaSocket = "socket"    // a local pi worker's control socket
 	messageViaPane   = "pane"      // typed into a herdr pane
+	// a local pi worker's control socket, steering the running turn
+	messageViaSocketSteer = "socket_steer"
 )
 
 // messageMaxTextRunes caps a message's text, well under native RPC's 1 MiB.
@@ -368,6 +372,9 @@ type messagePeer struct {
 	agent *Agent
 	host  string
 	ctl   piControl
+	// steer: a control-socket worker whose extension takes prompt mode
+	// steer (its ping lists the capability).
+	steer bool
 }
 
 // probe finds how b's worker is reached and whether it is at rest: a
@@ -405,8 +412,9 @@ func (env messageEnv) probe(b Bead) (messagePeer, error) {
 	p := messagePeer{Transport: messageViaPane, host: host, agent: a, State: a.Status, AtRest: agentReady(a)}
 	if host == localHost && isLocalPi(a) {
 		if c, ok := piControlFor(a.Name); ok {
-			if idle, err := c.Idle(); err == nil {
-				p.Transport, p.ctl, p.AtRest = messageViaSocket, c, idle
+			if ping, err := c.Ping(); err == nil {
+				idle := ping.Idle
+				p.Transport, p.ctl, p.AtRest, p.steer = messageViaSocket, c, idle, ping.can(piModeSteer)
 				p.State = "working"
 				if idle {
 					p.State = "idle"
@@ -662,33 +670,12 @@ func (env messageEnv) attempt(m *messageRecord, b Bead, p messagePeer, perr erro
 	}
 	body := messageBody(*m)
 	if o.AtSend && m.Urgency == messageInterrupt {
-		switch {
-		case perr != nil:
-			m.Degraded = "its worker could not be reached to steer: " + perr.Error()
-		case p.Transport == messageViaRPC && p.AtRest:
-			// At rest it takes the message now as its next turn: nothing to steer.
-		case p.Transport == messageViaRPC:
-			m.Attempt = &messageAttempt{At: now, Transport: messageViaSteer}
-			if err := writeMessage(*m); err != nil {
-				return tellResult{}, err
-			}
-			r, why, err := rpcSteerMessage(b, p.rpc, m.ID, body, o.By, env.enforce, env.note)
-			if why == "" {
-				// Whether the steer went out is in the receipt it left.
-				s := rpcSent(b.ID, m.ID, messageViaSteer, r, err)
-				if s.Outcome != sentNot {
-					if _, err := env.finish(m, s, now); err != nil {
-						return tellResult{}, err
-					}
-					return messageResult(*m, now), nil
-				}
-				why = "the steer was not sent: " + s.Err.Error()
-			}
-			m.Attempt, m.Degraded = nil, why
-		case p.Transport == "":
-			m.Degraded = b.ID + " has no worker running to steer"
-		default:
-			m.Degraded = fmt.Sprintf("this version steers only native-RPC workers, and %s's is reached over its %s", b.ID, p.Transport)
+		steered, err := env.interrupt(m, b, p, perr, body, o.By, now)
+		if err != nil {
+			return tellResult{}, err
+		}
+		if steered {
+			return messageResult(*m, now), nil
 		}
 	}
 	if perr != nil || p.Transport == "" || (!p.AtRest && !(o.Push && (p.Transport == messageViaRPC || p.Transport == messageViaSocket))) {
@@ -725,6 +712,115 @@ func (env messageEnv) attempt(m *messageRecord, b Bead, p messagePeer, perr erro
 		return heldResult(*m, p, s.Err, now), nil
 	}
 	return messageResult(*m, now), nil
+}
+
+// interrupt tries to steer b's running turn with queued message m, tell's
+// fast path for urgency interrupt (perr: why b's worker p could not be
+// probed). It reports true once a steer has settled the message (delivered,
+// or of unknown delivery); otherwise nothing was sent, m.Degraded says why,
+// and the caller delivers the message next_turn.
+func (env messageEnv) interrupt(m *messageRecord, b Bead, p messagePeer, perr error, body, by string, now time.Time) (bool, error) {
+	switch {
+	case perr != nil:
+		m.Degraded = "its worker could not be reached to steer: " + perr.Error()
+	case p.AtRest && (p.Transport == messageViaRPC || p.Transport == messageViaSocket):
+		// At rest it takes the message now as its next turn: nothing to steer.
+	case p.Transport == messageViaRPC:
+		return env.steerRPC(m, b, p, body, by, now)
+	case p.Transport == messageViaSocket && !p.steer:
+		m.Degraded = fmt.Sprintf("%s's pi session runs an older quartermaster extension, which cannot be steered over its control socket until the session reloads it", b.ID)
+	case p.Transport == messageViaSocket:
+		return env.steerSocket(m, b, p, body, by, now)
+	case p.Transport == "":
+		m.Degraded = b.ID + " has no worker running to steer"
+	default:
+		m.Degraded = fmt.Sprintf("only native-RPC workers and local pi workers with a control socket can be steered, and %s's is reached over its %s", b.ID, p.Transport)
+	}
+	return false, nil
+}
+
+// steerRPC steers a native-RPC worker's running turn (rpcSteerMessage, which
+// runs the bead and autonomy checks), under the message's own request id.
+func (env messageEnv) steerRPC(m *messageRecord, b Bead, p messagePeer, body, by string, now time.Time) (bool, error) {
+	m.Attempt = &messageAttempt{At: now, Transport: messageViaSteer}
+	if err := writeMessage(*m); err != nil {
+		return false, err
+	}
+	r, why, err := rpcSteerMessage(b, p.rpc, m.ID, body, by, env.enforce, env.note)
+	if why == "" {
+		// Whether the steer went out is in the receipt it left.
+		s := rpcSent(b.ID, m.ID, messageViaSteer, r, err)
+		if s.Outcome != sentNot {
+			_, err := env.finish(m, s, now)
+			return true, err
+		}
+		why = "the steer was not sent: " + s.Err.Error()
+	}
+	m.Attempt, m.Degraded = nil, why
+	return false, nil
+}
+
+// steerSocket steers a local pi worker's running turn over its control
+// socket (prompt mode steer), with the checks rpcSteerMessage makes for a
+// native-RPC worker: its bead is in_progress and by passes the steer
+// autonomy check (class 3), and a note of the attempt goes on the bead
+// before anything is sent. The worker's extension refuses a steer once its
+// turn has ended; then nothing was sent, and the message goes next_turn.
+func (env messageEnv) steerSocket(m *messageRecord, b Bead, p messagePeer, body, by string, now time.Time) (bool, error) {
+	if b.Status != StatusInProgress {
+		m.Degraded = "steering needs an in_progress bead and " + b.ID + " is " + b.Status
+		return false, nil
+	}
+	auto, err := env.enforce(b, "steer", by)
+	if err != nil {
+		m.Degraded = fmt.Sprintf("the steer autonomy check (quartermaster autonomy check %s --action steer) did not pass for %s: %v", b.ID, by, err)
+		return false, nil
+	}
+	if err := env.note(b.ID, socketSteerNote(auto, m.ID, by, body)); err != nil {
+		m.Degraded = "the steer was not sent: its note could not be written: " + err.Error()
+		return false, nil
+	}
+	m.Attempt = &messageAttempt{At: now, Transport: messageViaSocketSteer}
+	if err := writeMessage(*m); err != nil {
+		return false, err
+	}
+	res, err := p.ctl.prompt(body, piModeSteer)
+	s := socketSteerSent(res, err)
+	if s.Outcome == sentNot {
+		m.Attempt, m.Degraded = nil, "the steer was not sent: "+s.Err.Error()
+		return false, nil
+	}
+	if s.Transport == messageViaSocket {
+		m.Degraded = "its pi took the message as a prompt, not a steer"
+	}
+	_, err = env.finish(m, s, now)
+	return true, err
+}
+
+// socketSteerSent is a control-socket steer's outcome. An error the
+// extension answered with, or a socket that would not connect, sent
+// nothing; no reply at all may have. An extension that took it without
+// steering (one that ignores the mode) queued it as a prompt.
+func socketSteerSent(res piResponse, err error) messageSent {
+	switch {
+	case err == nil && res.Steered:
+		return messageSent{Outcome: sentDelivered, Transport: messageViaSocketSteer}
+	case err == nil:
+		return messageSent{Outcome: sentDelivered, Transport: messageViaSocket, QueuedInAgent: res.Queued}
+	}
+	var oe *net.OpError
+	if res.Error != "" || (errors.As(err, &oe) && oe.Op == "dial") {
+		return messageSent{Outcome: sentNot, Transport: messageViaSocketSteer, Err: err}
+	}
+	return messageSent{Outcome: sentUnknown, Transport: messageViaSocketSteer, Err: err}
+}
+
+// socketSteerNote is the note a control-socket steer attempt leaves on its
+// bead, as rpcSteerNote is for native RPC: a record of the attempt, not
+// proof the model read it, and never the text itself.
+func socketSteerNote(auto, request, by, text string) string {
+	note := fmt.Sprintf("%s pi control-socket steer attempt %s by %s; text hash %s; check quartermaster message get %s, never replay", auto, request, by, rpcMessageHash("steer", text), request)
+	return strings.TrimSpace(note)
 }
 
 // heldWhy is what keeps a message held, for its log.
@@ -771,6 +867,9 @@ func messageResult(m messageRecord, now time.Time) tellResult {
 			r.Line = fmt.Sprintf("steered %s's running turn with %s over native pi RPC; request %s", m.To.Bead, m.ID, m.Receipt)
 		case messageViaRPC:
 			r.Line = fmt.Sprintf("delivered %s to %s over native pi RPC; request %s", m.ID, m.To.Bead, m.Receipt)
+		case messageViaSocketSteer:
+			r.Status = "steered"
+			r.Line = fmt.Sprintf("steered %s's running turn with %s over its control socket", m.To.Bead, m.ID)
 		case messageViaSocket:
 			r.Line = fmt.Sprintf("delivered %s to %s over its control socket", m.ID, m.To.Bead)
 		default:

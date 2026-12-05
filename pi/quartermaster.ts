@@ -39,7 +39,9 @@
 //      worker (BEADS_ACTOR set), as Claude Code's PreCompact hook does.
 //   6. With --quartermaster-control <socket>, which quartermaster passes a
 //      worker, listens on that unix socket for quartermaster (picontrol.go):
-//      prompts, delivered as user messages that queue behind a running turn,
+//      prompts, delivered as user messages that queue behind a running turn
+//      (or, asked with mode "steer", steer it; ping lists "steer" among its
+//      capabilities so quartermaster asks only an extension that has it),
 //      and the pending ask, which quartermaster shows in its inbox and
 //      answers. The socket and a token beside it (<socket>.token) are mode
 //      600 in a 700 directory; a request must carry the token. Without the
@@ -785,6 +787,35 @@ export default function (pi) {
     }
   }
 
+  // A prompt quartermaster sends over the socket: a user message, sent at
+  // once when pi is idle, else a follow-up delivered when the running turn
+  // ends, as a prompt typed then would be. With mode "steer" it steers the
+  // running turn instead: delivered once the turn's current tool calls
+  // finish, before its next model call. A steer never starts a turn, so at
+  // rest it is refused and the sender delivers it as a prompt.
+  function controlPrompt(req: any): any {
+    // Native prompts must enter through the supervisor receipt/fencing path.
+    // The guard socket is only for ping/ask/answer on native workers.
+    if (nativeRPC(ctxNow)) return { ok: false, error: "native prompts require supervisor admission" };
+    if (migrationParked()) return { ok: false, error: parkedReason };
+    if (typeof req.text !== "string" || req.text.trim() === "") return { ok: false, error: "no text" };
+    const steer = req.mode === "steer";
+    if (!steer && (req.mode ?? "") !== "") return { ok: false, error: "unknown prompt mode " + JSON.stringify(req.mode) };
+    const busy = ctxNow ? !ctxNow.isIdle() : false;
+    if (steer && !busy) return { ok: false, error: "not running a turn, so nothing to steer; nothing was sent" };
+    fromQuartermaster.push(req.text);
+    try {
+      if (steer) pi.sendUserMessage(req.text, { deliverAs: "steer" });
+      else if (busy) pi.sendUserMessage(req.text, { deliverAs: "followUp" });
+      else pi.sendUserMessage(req.text);
+    } catch (e) {
+      const i = fromQuartermaster.indexOf(req.text);
+      if (i >= 0) fromQuartermaster.splice(i, 1);
+      return { ok: false, error: String(e?.message || e) };
+    }
+    return steer ? { ok: true, queued: false, steered: true } : { ok: true, queued: busy };
+  }
+
   function handle(req: any): any {
     if (typeof req?.token !== "string" || req.token.length !== token.length ||
       !timingSafeEqual(Buffer.from(req.token), Buffer.from(token))) {
@@ -792,28 +823,16 @@ export default function (pi) {
     }
     switch (req.op) {
       case "ping":
+        // capabilities: the prompt modes this extension takes beyond the
+        // default. quartermaster sends a mode only to an extension that
+        // lists it, since an older one would ignore the mode and queue a
+        // follow-up. A native worker's prompts go through its supervisor,
+        // so its socket offers none.
         return { ok: true, idle: ctxNow ? ctxNow.isIdle() : true,
-          handoff_hash: hasHandoff(ctxNow) ? createHash("sha256").update(handoffContext).digest("hex") : "" };
-      case "prompt": {
-        // Native prompts must enter through the supervisor receipt/fencing path.
-        // The guard socket is only for ping/ask/answer on native workers.
-        if (nativeRPC(ctxNow)) return { ok: false, error: "native prompts require supervisor admission" };
-        if (migrationParked()) return { ok: false, error: parkedReason };
-        if (typeof req.text !== "string" || req.text.trim() === "") return { ok: false, error: "no text" };
-        const busy = ctxNow ? !ctxNow.isIdle() : false;
-        fromQuartermaster.push(req.text);
-        try {
-          // Busy: a follow-up, delivered when the running turn ends, as a
-          // prompt typed then would be.
-          if (busy) pi.sendUserMessage(req.text, { deliverAs: "followUp" });
-          else pi.sendUserMessage(req.text);
-        } catch (e) {
-          const i = fromQuartermaster.indexOf(req.text);
-          if (i >= 0) fromQuartermaster.splice(i, 1);
-          return { ok: false, error: String(e?.message || e) };
-        }
-        return { ok: true, queued: busy };
-      }
+          handoff_hash: hasHandoff(ctxNow) ? createHash("sha256").update(handoffContext).digest("hex") : "",
+          capabilities: nativeRPC(ctxNow) ? [] : ["steer"] };
+      case "prompt":
+        return controlPrompt(req);
       case "ask":
         return {
           ok: true,
