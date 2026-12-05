@@ -1077,6 +1077,7 @@ func (t Ticker) once(st *TickerState) error {
 	t.advanceWorkflows(st, threads, now)
 	t.processJobs(st, threads, agents, now)
 	t.checkSchedules(allBeads, now)
+	t.runTickHooks(tickPass{Now: now, Threads: threads, AllBeads: allBeads, Agents: agents, AgentsComplete: agentsComplete}) // tickhooks.go
 	piCoordStatus := t.nudgeCoordinator(st, agents, now)
 	t.triggerInboxRunnerWithStatus(st, agents, piCoordStatus, now)
 	// Delegated mode only: wake and watch the background coordinator when

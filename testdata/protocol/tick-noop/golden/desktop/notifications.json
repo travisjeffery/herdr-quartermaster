@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "last_attempt": "2026-09-24T12:00:00Z",
+  "items": {
+    "task-two": {
+      "bead": "task-two",
+      "reason": "needs_me",
+      "prompt_hash": "8dc3d941ba353da6",
+      "summary": "Apply the plan, or hold?",
+      "detected": "2026-09-24T12:00:00Z",
+      "active": true,
+      "ended": "0001-01-01T00:00:00Z",
+      "state": "submitted",
+      "attempts": 1,
+      "last_attempt": "2026-09-24T12:00:00Z",
+      "next_attempt": "0001-01-01T00:00:00Z",
+      "result": "notifier-exited-zero"
+    }
+  }
+}
