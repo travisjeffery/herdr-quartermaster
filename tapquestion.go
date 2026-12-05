@@ -79,10 +79,6 @@ func isAnswerBoundaryLine(l string) bool {
 		"JOB CANCELED",
 		"WORKFLOW CANCELED",
 		"WORKFLOW APPROVED",
-		// A decision record closed without an answer (decisions.go): the
-		// question above is history, never read as live again.
-		"DECISION EXPIRED:",
-		"DECISION WITHDRAWN:",
 	} {
 		if strings.HasPrefix(l, prefix) {
 			return true
@@ -95,6 +91,15 @@ func isAnswerBoundaryLine(l string) bool {
 		return true
 	}
 	return false
+}
+
+// isQuestionCloseLine is a note a decision record wrote when it closed
+// without an answer (decisions.go): the question above it is history and is
+// never read as live again. It is deliberately not an answer boundary: it
+// settles a question, never a RUN: command, so hasPendingRun and every
+// other reader of answer boundaries see exactly what they always did.
+func isQuestionCloseLine(l string) bool {
+	return strings.HasPrefix(l, "DECISION EXPIRED:") || strings.HasPrefix(l, "DECISION WITHDRAWN:")
 }
 
 // parseFreeTextNeedsMeQuestion reads a needs_me bead's live free-text question
@@ -111,7 +116,7 @@ func parseFreeTextNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	}
 	base := 0
 	for i, l := range lines {
-		if isAnswerBoundaryLine(l) {
+		if isAnswerBoundaryLine(l) || isQuestionCloseLine(l) {
 			base = i + 1
 		}
 	}
@@ -644,12 +649,19 @@ func answerQuestionAsOperator(env promptEnv, id, choice, text, expect, via, by s
 			return err
 		}
 		out.host, out.agent = host, a
-		return projectAnswer(env, r, now)
+		if err := projectAnswer(env, r, now); err != nil {
+			return err
+		}
+		// Delivery, and the note saying it failed, happen under the
+		// lock: no newer question can open between the answer and the
+		// word about it.
+		out.msg, _ = promptAnswered(env, id, out)
+		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-	return promptAnswered(env, id, out)
+	return out.msg, nil
 }
 
 // answerNeedsMeBy records an answer to a bead's structured needs_me question.
@@ -749,12 +761,19 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 			return err
 		}
 		out.host, out.agent = host, a
-		return projectAnswer(env, r, now)
+		if err := projectAnswer(env, r, now); err != nil {
+			return err
+		}
+		// Delivery, and the note saying it failed, happen under the
+		// lock: no newer question can open between the answer and the
+		// word about it.
+		out.msg, _ = promptAnswered(env, id, out)
+		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-	return promptAnswered(env, id, out)
+	return out.msg, nil
 }
 
 // notPrompted leaves the follow-up note for an answer whose worker could

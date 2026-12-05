@@ -1281,13 +1281,40 @@ func TestDecisionSuccessorFencesUnfinishedAnswer(t *testing.T) {
 }
 
 // On a worker host (Beads through the desktop's proxy) nothing is recorded
-// or claimed locally: card ask writes the note as before, refuses what the
-// desktop could not hold, and answers are refused.
-func TestDecisionWorkerHostDefersToDesktop(t *testing.T) {
+// or claimed locally, and only the bead's own worker may ask, while the bead
+// waits on nothing: checked before anything is written. What it writes, the
+// desktop adopts from the shared note as that worker's question.
+func TestDecisionWorkerHostOwnership(t *testing.T) {
 	isolateDecisions(t)
 	decisionStoreRemote = func() bool { return true }
-	f := newDecisionFake("task-86", StatusInProgress, "")
-	out := askCard(t, f, workerEnv("task-86"), `{"question":"Ship it?","class":3,"options":[{"label":"Ship"},{"label":"Wait"}]}`)
+	shipCard := `{"question":"Ship it?","class":3,"options":[{"label":"Ship"},{"label":"Wait"}]}`
+	untouched := func(f *decisionFake, notes string, status string) {
+		t.Helper()
+		b, written, _ := f.snapshot()
+		if len(written) != 0 || b.Notes != notes || b.Status != status {
+			t.Fatalf("a refused ask wrote: notes %q (%q), status %s", written, b.Notes, b.Status)
+		}
+		if _, err := readQuestionCard(f.bead.ID); err == nil {
+			t.Fatal("a refused ask wrote question.json")
+		}
+	}
+
+	foreign := newDecisionFake("task-87", StatusInProgress, "")
+	_, raw, err := askCardJSON(t, foreign, workerEnv("task-99"), shipCard)
+	if d := wantEnvelope(t, err, raw, qmpNotAuthorized, 14); d["caller_bead"] != "task-99" {
+		t.Fatalf("details = %+v", d)
+	}
+	_, raw, err = askCardJSON(t, foreign, envOf(), shipCard)
+	wantEnvelope(t, err, raw, qmpNotAuthorized, 14)
+	untouched(foreign, "", StatusInProgress)
+
+	waiting := newDecisionFake("task-88", StatusNeedsMe, questionNotes)
+	_, raw, err = askCardJSON(t, waiting, workerEnv("task-88"), shipCard)
+	wantEnvelope(t, err, raw, qmpDecisionAlreadyOpen, 12)
+	untouched(waiting, questionNotes, StatusNeedsMe)
+
+	f := newDecisionFake("task-86", StatusInProgress, "PR: https://github.com/example/app/pull/3")
+	out := askCard(t, f, workerEnv("task-86"), shipCard)
 	if out.Outcome != "noted" || out.DecisionID != "" || len(out.Hash) != 8 || out.Warning == "" {
 		t.Fatalf("worker-host ask = %+v", out)
 	}
@@ -1297,16 +1324,50 @@ func TestDecisionWorkerHostDefersToDesktop(t *testing.T) {
 	if recs := beadDecisions(t, "task-86"); len(recs) != 0 {
 		t.Fatalf("a worker host recorded decisions: %+v", recs)
 	}
-	_, raw, err := askCardJSON(t, f, workerEnv("task-86"), `{"question":"Approve until noon?","class":3,"options":[{"label":"Yes"},{"label":"No"}],"expires_at":"2099-01-01T00:00:00Z"}`)
-	wantEnvelope(t, err, raw, qmpInvalidRequest, 10)
-	_, err = answerNeedsMeBy(f.promptEnv(), "task-86", "1", "", out.Hash, "human", "cli", "", -1)
-	wantQMP(t, err, qmpNotAuthorized, 14)
-	_, err = answerNeedsMeBy(f.promptEnv(), "task-86", "1", "", out.Hash, "coordinator", "cli", "r", 3)
-	wantQMP(t, err, qmpNotAuthorized, 14)
+	for _, by := range []string{"human", "coordinator"} {
+		_, err = answerNeedsMeBy(f.promptEnv(), "task-86", "1", "", out.Hash, by, "cli", "r", 3)
+		wantQMP(t, err, qmpNotAuthorized, 14)
+	}
 	_, _, err = beadQuestion(f.promptEnv(), "task-86")
 	wantQMP(t, err, qmpNotAuthorized, 14)
-	if recs := beadDecisions(t, "task-86"); len(recs) != 0 {
-		t.Fatalf("a refused answer recorded decisions: %+v", recs)
+
+	// The desktop reads the same shared bead and adopts the question as
+	// the bead's worker's, by the hash the worker was given.
+	decisionStoreRemote = func() bool { return false }
+	_, r, err := liveQuestionRecord(f.show, "task-86")
+	if err != nil || r == nil || r.LegacyHash != out.Hash || r.Source != decisionSourceNote || r.AskedBy == nil || r.AskedBy.Bead != "task-86" {
+		t.Fatalf("desktop adoption = %+v, %v", r, err)
+	}
+	if _, err := answerNeedsMeBy(f.promptEnv(), "task-86", "o1", "", out.Hash, "human", "cli", "", -1); err != nil {
+		t.Fatalf("the desktop's answer: %v", err)
+	}
+}
+
+// A worker-host note cannot carry a checked plan's full digest, explicit
+// option ids, a binding or a deadline: such an ask is refused before any
+// write, never deferred with its terms dropped.
+func TestDecisionWorkerHostRefusesTermsTheNoteCannotCarry(t *testing.T) {
+	isolateDecisions(t)
+	decisionStoreRemote = func() bool { return true }
+	for name, tc := range map[string]struct {
+		input string
+		extra []string
+	}{
+		"plan digest": {input: `{"question":"Apply?","class":6,"options":[{"label":"Apply"},{"label":"Hold"}],"evidence":{"plan_digest":"9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"}}`},
+		"checked preview": {input: `{"question":"Apply?","class":6,"options":[{"label":"Apply"},{"label":"Hold"}]}`,
+			extra: []string{"--iac-preview", "testdata/plans/tofu-update.json", "--iac-target", "org/app/staging", "--iac-expect", "create=1,update=1"}},
+		"option ids":       {input: `{"question":"Apply?","class":3,"options":[{"id":"apply","label":"Apply"},{"label":"Hold"}]}`},
+		"explicit binding": {input: `{"question":"Apply?","class":3,"options":[{"label":"Apply"},{"label":"Hold"}],"binding":{"kind":"plan","digest":"sha256:aaaa"}}`},
+		"deadline":         {input: `{"question":"Apply?","class":3,"options":[{"label":"Apply"},{"label":"Hold"}],"expires_at":"2099-01-01T00:00:00Z"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newDecisionFake("task-89", StatusInProgress, "")
+			_, raw, err := askCardJSON(t, f, workerEnv("task-89"), tc.input, tc.extra...)
+			wantEnvelope(t, err, raw, qmpInvalidRequest, 10)
+			if b, notes, _ := f.snapshot(); len(notes) != 0 || b.Status != StatusInProgress {
+				t.Fatalf("a refused ask wrote: notes %q, status %s", notes, b.Status)
+			}
+		})
 	}
 }
 
@@ -1321,31 +1382,36 @@ func TestDecisionAgentGatePinsMain(t *testing.T) {
 	isolateDecisions(t)
 	card := `{"question":"Close the superseded PR?","class":3,"class_reason":"close a superseded PR","options":[{"label":"Close it"},{"label":"Keep it"}]}`
 	cases := []struct {
-		name string
-		tail string // "" for none
-		want bool   // main's answer: may an agent answer?
+		name   string
+		prefix string // a note before the question, "" for none
+		tail   string // a note after it, "" for none
+		want   bool   // main's answer: may an agent answer?
 	}{
-		{"no note after the block", "", true},
-		{"a housekeeping AUTO note", "AUTO: [coordinator L5 C2] handoff to a fresh worker", true},
-		{"a PR note", "PR: https://github.com/example/app/pull/9", true},
-		{"a preview note", "STAGE 2 PREVIEW: plan shows 4 in-place updates", false},
-		{"a plain sentence", "looked at the canary metrics meanwhile", false},
-		{"a CRITICAL escalation", "CRITICAL: the PR carries an unreleased migration", false},
-		{"a QUESTION line in words", "QUESTION: Or close it tomorrow?", false},
-		{"a second CLASS line", "CLASS: 5 — merging a migration", false},
+		{name: "no note after the block", want: true},
+		{name: "a housekeeping AUTO note", tail: "AUTO: [coordinator L5 C2] handoff to a fresh worker", want: true},
+		{name: "a PR note", tail: "PR: https://github.com/example/app/pull/9", want: true},
+		{name: "a preview note", tail: "STAGE 2 PREVIEW: plan shows 4 in-place updates", want: false},
+		{name: "a plain sentence", tail: "looked at the canary metrics meanwhile", want: false},
+		{name: "a CRITICAL escalation", tail: "CRITICAL: the PR carries an unreleased migration", want: false},
+		{name: "a QUESTION line in words", tail: "QUESTION: Or close it tomorrow?", want: false},
+		{name: "a second CLASS line", tail: "CLASS: 5 — merging a migration", want: false},
+		{name: "a RUN: command after the block", tail: "RUN: aws sso login", want: false},
+		{name: "a RUN: command still pending before the block", prefix: "RUN: aws sso login", want: false},
+		{name: "a RUN: command done (RAN:) before the block", prefix: "RUN: aws sso login\nRAN: aws sso login → ok", want: true},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			bead := fmt.Sprintf("task-9%d", i)
 			for _, form := range []string{"id", "hash"} {
-				f := newDecisionFake(bead+form, StatusInProgress, "")
+				f := newDecisionFake(bead+form, StatusInProgress, tc.prefix)
 				out := askCard(t, f, workerEnv(bead+form), card)
 				if tc.tail != "" {
 					f.appendRaw(tc.tail)
 				}
 				b, _, _ := f.snapshot()
 				q, ok := parseNeedsMeQuestion(b.Notes)
-				mainOK := ok && q.Hash == out.Hash && !q.isCritical() && q.ClassN >= 0
+				// main's gate, as main's answerNeedsMeBy and needsMeGate read it.
+				mainOK := !hasPendingRun(b.Notes) && ok && q.Hash == out.Hash && !q.isCritical() && q.ClassN >= 0
 				if mainOK != tc.want {
 					t.Fatalf("main's gate on %q = %v, the table says %v", tc.tail, mainOK, tc.want)
 				}
@@ -1365,4 +1431,276 @@ func TestDecisionAgentGatePinsMain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// main's human-command gate is untouched by decision markers: a RUN:
+// command still pending when another question expired or was withdrawn
+// keeps every later structured question from agents, in the answer path
+// and in the shared needs_me gate, exactly as main reads the notes.
+func TestDecisionRunGatePinsMain(t *testing.T) {
+	isolateDecisions(t)
+	for _, l := range []string{"DECISION EXPIRED: Ship it? [1234abcd] (dec-0123456789ab@1) expired at 2026-12-05T09:10:00Z with no answer; nothing was chosen. Ask again if it is still wanted.",
+		"DECISION WITHDRAWN: Ship it? [1234abcd] (dec-0123456789ab@1) by task-1's worker: decided to hold"} {
+		if isAnswerBoundaryLine(l) {
+			t.Fatalf("a decision marker became an answer boundary: %q", l)
+		}
+		for i, marker := range []string{l} {
+			notes := "RUN: aws sso login\nwhy: the credentials expired\n" + marker + "\n" +
+				"QUESTION: Close the superseded PR? Recommendation: 1 — 0-diff.\nOPTIONS:\n1. Close it\n2. Keep it\nCLASS: 3 — close a superseded PR"
+			if !hasPendingRun(notes) {
+				t.Fatalf("the RUN: command stopped counting after %q", marker)
+			}
+			b := Bead{ID: fmt.Sprintf("task-6%d", i), Status: StatusNeedsMe, Notes: notes}
+			if g, reason, _ := evaluateNeedsMeGate(defaultConfig(), b, 7); g != nil || reason != needsMeGateRunCommand {
+				t.Fatalf("needs_me gate = %+v %q", g, reason)
+			}
+			f := newDecisionFake(b.ID, StatusNeedsMe, notes)
+			_, r, err := liveQuestionRecord(f.show, b.ID)
+			if err != nil || r == nil {
+				t.Fatalf("the operator's question = %+v, %v", r, err)
+			}
+			if _, err := answerNeedsMeBy(f.promptEnv(), b.ID, "o1", "", r.ID+"@1", "coordinator", "cli", "r", 3); err == nil || !strings.Contains(err.Error(), "pending RUN: command") {
+				t.Fatalf("agent answer with a pending RUN: = %v", err)
+			}
+		}
+	}
+	// The real sequence: a RUN: is written past an open question with a
+	// deadline, and the deadline passes. The question expires, but no
+	// note lands and the bead keeps waiting on the command.
+	t0 := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+	clock := t0
+	decisionNow = func() time.Time { return clock }
+	f := newDecisionFake("task-63", StatusInProgress, "")
+	out := askCard(t, f, workerEnv("task-63"), `{"question":"Ship it?","class":3,"options":[{"label":"Ship"},{"label":"Wait"}],"expires_at":"2026-12-05T09:10:00Z"}`)
+	f.appendRaw("RUN: aws sso login\nwhy: the credentials expired")
+	clock = t0.Add(time.Hour)
+	b, notesBefore, _ := f.snapshot()
+	if err := decisionTick(decisionTickEnv{decisionBeadEnv: f.beadEnv(), now: clock, beads: []Bead{b}}); err != nil {
+		t.Fatal(err)
+	}
+	b, notes, told := f.snapshot()
+	if len(notes) != len(notesBefore) || b.Status != StatusNeedsMe || len(told) != 0 || !hasPendingRun(b.Notes) {
+		t.Fatalf("an expiry touched a bead waiting on a RUN:: notes %q, status %s, told %q", notes, b.Status, told)
+	}
+	if got, _ := readDecision("task-63", out.DecisionID); got.State != decisionStateExpired && got.State != decisionStateWithdrawn {
+		t.Fatalf("record = %+v", got)
+	}
+}
+
+// A decision's terminal effects (its note, the status, a prompt) only reach
+// a bead still waiting on it, checked against the bead read now: a question
+// written straight to the notes and not yet adopted, a RUN: command, or a
+// delivery diagnostic about an earlier answer never lose their wait to it.
+func TestDecisionTerminalEffectsScopedToLiveWait(t *testing.T) {
+	isolateDecisions(t)
+	card := `{"question":"Deploy the hotfix?","class":4,"options":[{"label":"Deploy"},{"label":"Wait"}]}`
+
+	// An answer whose note failed, and a note-only successor the pass's
+	// snapshot does not show.
+	f := newDecisionFake("task-64", StatusInProgress, "")
+	a := askCard(t, f, workerEnv("task-64"), card)
+	f.set(func(f *decisionFake) { f.noteErr = errors.New("bd is down") })
+	if _, err := answerNeedsMeBy(f.promptEnv(), "task-64", "o1", "", a.DecisionID+"@1", "human", "cli", "", -1); err == nil {
+		t.Fatal("the answer's note did not fail")
+	}
+	stale, _, _ := f.snapshot()
+	f.set(func(f *decisionFake) { f.noteErr = nil })
+	f.appendRaw("QUESTION: Roll back the canary?\nOPTIONS:\n1. Roll back\n2. Keep\nCLASS: 4 — canary")
+	env := f.beadEnv()
+	env.tell = func(string, string) error { t.Error("a fenced answer prompted the worker"); return nil }
+	stale.Status = StatusInProgress // the pass read the bead mid-change
+	if err := decisionTick(decisionTickEnv{decisionBeadEnv: env, now: time.Now(), beads: []Bead{stale}}); err != nil {
+		t.Fatal(err)
+	}
+	b, notes, _ := f.snapshot()
+	if countPrefix(notes, "NEEDS_ME ANSWERED:") != 0 || b.Status != StatusNeedsMe || !strings.HasSuffix(b.Notes, "CLASS: 4 — canary") {
+		t.Fatalf("the old answer reached the new wait: notes %q, status %s", notes, b.Status)
+	}
+	got, _ := readDecision("task-64", a.DecisionID)
+	if got.State != decisionStateAnswered || got.FencedBy == "" || got.auditPending() {
+		t.Fatalf("the fenced answer = %+v (audit pending %v)", got, got.auditPending())
+	}
+	if evs := answeredEvents(t); len(evs) != 1 {
+		t.Fatalf("answered events = %d", len(evs))
+	}
+
+	// A card asked over the same moved-on bead fences the old answer
+	// without writing its note after the newer question.
+	m := newDecisionFake("task-64m", StatusInProgress, "")
+	ma := askCard(t, m, workerEnv("task-64m"), card)
+	m.set(func(m *decisionFake) { m.noteErr = errors.New("bd is down") })
+	_, _ = answerNeedsMeBy(m.promptEnv(), "task-64m", "o1", "", ma.DecisionID+"@1", "human", "cli", "", -1)
+	m.set(func(m *decisionFake) { m.noteErr = nil })
+	m.appendRaw("RUN: aws sso login")
+	m.set(func(m *decisionFake) { m.bead.Status = StatusInProgress })
+	askCard(t, m, workerEnv("task-64m"), `{"question":"Roll back the canary?","class":4,"options":[{"label":"Roll back"},{"label":"Keep"}]}`)
+	if _, mnotes, _ := m.snapshot(); countPrefix(mnotes, "NEEDS_ME ANSWERED:") != 0 {
+		t.Fatalf("the fence wrote the old answer over a newer wait: %q", mnotes)
+	}
+	if got, _ := readDecision("task-64m", ma.DecisionID); got.FencedBy == "" || got.auditPending() {
+		t.Fatalf("the fenced answer = %+v", got)
+	}
+
+	// decision withdraw over a bead that moved on: recorded, no marker.
+	g := newDecisionFake("task-65", StatusInProgress, "")
+	prev := decisionCmdBeads
+	decisionCmdBeads = g.beadEnv
+	t.Cleanup(func() { decisionCmdBeads = prev })
+	ga := askCard(t, g, workerEnv("task-65"), card)
+	g.appendRaw("QUESTION: Roll back the canary?\nOPTIONS:\n1. Roll back\n2. Keep\nCLASS: 4 — canary")
+	var out strings.Builder
+	if err := decisionCmd(decisionCmdEnv(&out, workerEnv("task-65")), []string{"withdraw", ga.DecisionID, "--reason", "superseded by hand"}); err != nil {
+		t.Fatal(err)
+	}
+	gb, gnotes, _ := g.snapshot()
+	if countPrefix(gnotes, "DECISION WITHDRAWN:") != 0 || gb.Status != StatusNeedsMe {
+		t.Fatalf("a withdrawal marker over the newer wait: notes %q, status %s", gnotes, gb.Status)
+	}
+	if got, _ := readDecision("task-65", ga.DecisionID); got.State != decisionStateWithdrawn || got.FencedBy == "" {
+		t.Fatalf("withdrawn = %+v", got)
+	}
+
+	// The note that an earlier answer's worker was not prompted is not a
+	// close of the question asked after it.
+	h := newDecisionFake("task-66", StatusNeedsMe, questionNotes)
+	_, hr, _ := liveQuestionRecord(h.show, "task-66")
+	h.appendRaw("the tap answer above was recorded but the worker was not prompted (no worker is running); prompt it with the answer")
+	if _, r, err := liveQuestionRecord(h.show, "task-66"); err != nil || r == nil || r.ID != hr.ID || r.State != decisionStateOpen {
+		t.Fatalf("after a delivery diagnostic = %+v, %v", r, err)
+	}
+
+	// A card whose note never landed is withdrawn, not raised, once the
+	// bead has moved on (here: a RUN: command).
+	k := newDecisionFake("task-67", StatusInProgress, "")
+	k.set(func(k *decisionFake) { k.noteErr = errors.New("bd is down") })
+	if _, _, err := askCardJSON(t, k, workerEnv("task-67"), card); err == nil {
+		t.Fatal("the card's note did not fail")
+	}
+	r := onlyOpenDecision(t, "task-67")
+	k.set(func(k *decisionFake) { k.noteErr = nil })
+	k.appendRaw("RUN: aws sso login")
+	kb, _, _ := k.snapshot()
+	if err := decisionTick(decisionTickEnv{decisionBeadEnv: k.beadEnv(), now: time.Now(), beads: []Bead{kb}}); err != nil {
+		t.Fatal(err)
+	}
+	kb, knotes, _ := k.snapshot()
+	if len(knotes) != 0 || kb.Status != StatusInProgress {
+		t.Fatalf("an abandoned card was raised: notes %q, status %s", knotes, kb.Status)
+	}
+	if got, _ := readDecision("task-67", r.ID); got.State != decisionStateWithdrawn {
+		t.Fatalf("record = %+v", got)
+	}
+}
+
+// A keyed ask is keyed on what it would authorize: a preview regenerated at
+// the same path (same counts, new content) conflicts, never returning the
+// old decision; the same preview again dedupes.
+func TestDecisionAskKeyPreviewContent(t *testing.T) {
+	isolateDecisions(t)
+	raw, err := os.ReadFile("testdata/plans/tofu-update.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(preview, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := newDecisionFake("task-68", StatusInProgress, "")
+	card := `{"question":"Apply the staging plan?","class":6,"options":[{"label":"Apply"},{"label":"Hold"}],"key":"apply-staging"}`
+	args := []string{"--iac-preview", preview, "--iac-target", "org/app/staging", "--iac-expect", "create=1,update=1"}
+	first, out, err := askCardJSON(t, f, envOf(), card, args...)
+	if err != nil {
+		t.Fatalf("first ask: %v %s", err, out)
+	}
+	again, out, err := askCardJSON(t, f, envOf(), card, args...)
+	if err != nil || !again.Deduped || again.DecisionID != first.DecisionID {
+		t.Fatalf("same plan, same key = %+v %s %v", again, out, err)
+	}
+	if err := os.WriteFile(preview, append(raw, '\n', ' '), 0o600); err != nil { // regenerated: same counts, new bytes
+		t.Fatal(err)
+	}
+	_, out, err = askCardJSON(t, f, envOf(), card, args...)
+	wantEnvelope(t, err, out, qmpKeyConflict, 12)
+	if r := onlyOpenDecision(t, "task-68"); r.ID != first.DecisionID || r.Binding == nil || r.Binding.Digest != sha256Hex(raw) {
+		t.Fatalf("open = %+v", r)
+	}
+}
+
+// failingAnswerSink refuses decision.answered events and passes the rest.
+type failingAnswerSink struct{ next qmpEventSink }
+
+func (s failingAnswerSink) Emit(e qmpEvent) error {
+	if e.Kind == qmpEventDecisionAnswered {
+		return errors.New("event sink unavailable")
+	}
+	return s.next.Emit(e)
+}
+
+// Fencing an earlier answer drops its bead effects, never its audit: an
+// attested event that could not be written is retried until it lands.
+func TestDecisionFencedAuditRetried(t *testing.T) {
+	isolateDecisions(t)
+	f := newDecisionFake("task-69", StatusInProgress, "")
+	card := `{"question":"Deploy the hotfix?","class":4,"options":[{"label":"Deploy"},{"label":"Wait"}]}`
+	a := askCard(t, f, workerEnv("task-69"), card)
+	f.set(func(f *decisionFake) { f.noteErr = errors.New("bd is down") })
+	if _, err := answerNeedsMeBy(f.promptEnv(), "task-69", "o1", "", a.DecisionID+"@1", "human", "cli", "", -1); err == nil {
+		t.Fatal("the answer's note did not fail")
+	}
+	f.set(func(f *decisionFake) { f.noteErr = nil; f.bead.Status = StatusInProgress })
+	restore := qmpSetSink(failingAnswerSink{next: qmpJournalSink{}})
+	askCard(t, f, workerEnv("task-69"), `{"question":"Roll back the canary?","class":4,"options":[{"label":"Roll back"},{"label":"Keep"}]}`)
+	got, _ := readDecision("task-69", a.DecisionID)
+	if got.FencedBy == "" || !got.projected() || !got.auditPending() || !got.stepDone(decisionStepJournal) || got.stepDone(decisionStepEvent) {
+		t.Fatalf("after the fence with the sink down: %+v", got.Projection)
+	}
+	if _, err := os.Stat(decisionMarkerPath("task-69")); err != nil {
+		t.Fatalf("the pending audit left no work for the ticker: %v", err)
+	}
+	b, _, _ := f.snapshot()
+	if err := decisionTick(decisionTickEnv{decisionBeadEnv: f.beadEnv(), now: time.Now(), beads: []Bead{b}}); err == nil {
+		t.Fatal("the tick hid the audit failure")
+	}
+	restore()
+	if err := decisionTick(decisionTickEnv{decisionBeadEnv: f.beadEnv(), now: time.Now(), beads: []Bead{b}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := readDecision("task-69", a.DecisionID); got.auditPending() {
+		t.Fatalf("still pending: %+v", got.Projection)
+	}
+	if evs := answeredEvents(t); len(evs) != 1 {
+		t.Fatalf("answered events = %d", len(evs))
+	}
+
+	// A withdrawal's event is retried the same way.
+	g := newDecisionFake("task-70b", StatusNeedsMe, questionNotes)
+	_, gr, _ := liveQuestionRecord(g.show, "task-70b")
+	restore = qmpSetSink(failingKindSink{kind: qmpEventDecisionWithdrawn, next: qmpJournalSink{}})
+	if _, err := withdrawDecision(g.beadEnv(), gr.ID, qmpActor{Kind: qmpKindOperator}, "", "asked in error", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := readDecision("task-70b", gr.ID); got.State != decisionStateWithdrawn || !got.auditPending() {
+		t.Fatalf("withdrawn with the sink down = %+v", got.Projection)
+	}
+	restore()
+	gb, _, _ := g.snapshot()
+	if err := decisionTick(decisionTickEnv{decisionBeadEnv: g.beadEnv(), now: time.Now(), beads: []Bead{gb}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := readDecision("task-70b", gr.ID); got.auditPending() {
+		t.Fatalf("still pending: %+v", got.Projection)
+	}
+}
+
+// failingKindSink refuses one event kind and passes the rest.
+type failingKindSink struct {
+	kind string
+	next qmpEventSink
+}
+
+func (s failingKindSink) Emit(e qmpEvent) error {
+	if e.Kind == s.kind {
+		return errors.New("event sink unavailable")
+	}
+	return s.next.Emit(e)
 }

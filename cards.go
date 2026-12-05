@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -567,6 +568,9 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 			if !decisionOptionIDRE.MatchString(id) {
 				return QuestionCard{}, "", fmt.Errorf("option %d id %q must match %s", i+1, id, decisionOptionIDRE)
 			}
+			if id == tapChoiceFreeText {
+				return QuestionCard{}, "", fmt.Errorf("option %d id %q is reserved for a free-text answer", i+1, id)
+			}
 			if ids[id] {
 				return QuestionCard{}, "", fmt.Errorf("option id %q is used twice", id)
 			}
@@ -812,7 +816,7 @@ func askQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInput,
 		return cardAskOutput{}, err
 	}
 	if decisionStoreRemote() {
-		return askQuestionCardNoteOnly(env, card, note, in, now)
+		return askQuestionCardNoteOnly(env, card, note, in, now, iacPreviewPath != "")
 	}
 	legacy, _ := parseNeedsMeQuestion(note) // buildQuestionCard checked it parses
 	binding, expires, err := cardDecisionTerms(in, card, now)
@@ -829,14 +833,26 @@ func askQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInput,
 	}
 	keyed := in
 	keyed.Key = ""
+	// What the ask would authorize, as built, not only as typed: a preview
+	// regenerated at the same path has a new digest, and so is a different
+	// request under the same key (key_conflict), never the old result.
+	effective := struct {
+		Class     int              `json:"class"`
+		Critical  bool             `json:"critical"`
+		Evidence  *CardEvidence    `json:"evidence,omitempty"`
+		Binding   *decisionBinding `json:"binding,omitempty"`
+		ExpiresAt *time.Time       `json:"expires_at,omitempty"`
+		Note      string           `json:"note"`
+	}{card.Class, card.Critical, card.Evidence, binding, expires, note}
 	req := struct {
-		Key     string            `json:"key"`
-		Bead    string            `json:"bead"`
-		Card    questionCardInput `json:"card"`
-		Preview string            `json:"iac_preview,omitempty"`
-		Target  string            `json:"iac_target,omitempty"`
-		Expect  string            `json:"iac_expect,omitempty"`
-	}{in.Key, bead, keyed, iacPreviewPath, iacTarget, iacExpect}
+		Key       string            `json:"key"`
+		Bead      string            `json:"bead"`
+		Card      questionCardInput `json:"card"`
+		Preview   string            `json:"iac_preview,omitempty"`
+		Target    string            `json:"iac_target,omitempty"`
+		Expect    string            `json:"iac_expect,omitempty"`
+		Effective any               `json:"effective"`
+	}{in.Key, bead, keyed, iacPreviewPath, iacTarget, iacExpect, effective}
 	out, deduped, err := qmpIdempotent(qmpFamilyDecisionAsk, in.Key, req, "", now, ask)
 	if deduped {
 		out.Deduped, out.Outcome = true, decisionOutcomeDeduped
@@ -850,10 +866,48 @@ func askQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInput,
 // the journal line); the desktop records it when it reads the note. A
 // deadline or an explicit binding is refused here: the desktop's record
 // could not hold either, and an answer there could outlive them.
-func askQuestionCardNoteOnly(env cardEnv, card QuestionCard, note string, in questionCardInput, now time.Time) (cardAskOutput, error) {
-	if strings.TrimSpace(in.ExpiresAt) != "" || in.Binding != nil {
-		return cardAskOutput{}, decisionErr(qmpErr(qmpInvalidRequest, map[string]any{"field": "expires_at"},
-			"this host reaches beads through the desktop's proxy, and a question with a deadline or a binding must be asked where it is answered; ask it on the desktop, or without them"))
+func askQuestionCardNoteOnly(env cardEnv, card QuestionCard, note string, in questionCardInput, now time.Time, preview bool) (cardAskOutput, error) {
+	// Everything is checked before anything is written. The desktop
+	// records this question from its note, attributed to the bead's
+	// worker, so only that worker may ask it here, and only while the bead
+	// waits on nothing the desktop would have to replace without checking
+	// who asked it.
+	if ctx := strings.TrimSpace(env.env()("QUARTERMASTER_BEAD")); ctx != card.Bead {
+		who := "a process that works for no bead"
+		if ctx != "" {
+			who = "the worker for " + ctx
+		}
+		return cardAskOutput{}, decisionErr(qmpErr(qmpNotAuthorized, map[string]any{"bead": card.Bead, "caller_bead": ctx},
+			"this host reaches beads through the desktop's proxy, where %s cannot ask on %s: only %s's own worker asks there; hand it to the coordinator", who, card.Bead, card.Bead))
+	}
+	if env.show != nil {
+		b, err := env.show(card.Bead)
+		if err != nil {
+			return cardAskOutput{}, err
+		}
+		if b.Status == StatusNeedsMe {
+			return cardAskOutput{}, decisionErr(qmpErr(qmpDecisionAlreadyOpen, map[string]any{"bead": card.Bead},
+				"%s already waits on the operator, and from this host a new question would replace that wait unchecked; wait for its answer, or have the coordinator replace it on the desktop", card.Bead))
+		}
+	}
+	// The note is all the desktop gets: terms it cannot carry losslessly
+	// are refused rather than dropped.
+	terms := []string{}
+	if strings.TrimSpace(in.ExpiresAt) != "" {
+		terms = append(terms, "a deadline")
+	}
+	if in.Binding != nil {
+		terms = append(terms, "a binding")
+	}
+	if preview || (card.Evidence != nil && card.Evidence.PlanDigest != "") {
+		terms = append(terms, "a checked plan (its full digest)")
+	}
+	if slices.ContainsFunc(in.Options, func(o CardOption) bool { return strings.TrimSpace(o.ID) != "" }) {
+		terms = append(terms, "option ids")
+	}
+	if len(terms) > 0 {
+		return cardAskOutput{}, decisionErr(qmpErr(qmpInvalidRequest, map[string]any{"bead": card.Bead, "terms": terms},
+			"this host reaches beads through the desktop's proxy, and the note it writes cannot carry %s; a question bound to them must be asked where it is answered: hand it to the coordinator", strings.Join(terms, ", ")))
 	}
 	p, err := questionCardPath(card.Bead)
 	if err != nil {

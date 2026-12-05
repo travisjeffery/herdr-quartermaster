@@ -219,6 +219,19 @@ func renderDecision(r decisionRecord) string {
 	if r.ClassReason != "" {
 		fmt.Fprintf(&s, "class reason: %s\n", oneLine(r.ClassReason))
 	}
+	if bd := r.Binding; bd != nil {
+		line := "binding: " + oneLine(bd.Kind)
+		if bd.Digest != "" {
+			line += " " + oneLine(bd.Digest)
+		}
+		if bd.Target != "" {
+			line += " on " + oneLine(bd.Target)
+		}
+		if bd.ValidUntil != nil {
+			line += " until " + bd.ValidUntil.UTC().Format(time.RFC3339)
+		}
+		s.WriteString(line + "\n")
+	}
 	fmt.Fprintf(&s, "asked by %s at %s (%s, raised %d); hash [%s]\n", actorLabel(r.AskedBy), r.CreatedAt.UTC().Format(time.RFC3339), r.Source, r.Raised, r.LegacyHash)
 	if r.Supersedes != "" {
 		fmt.Fprintf(&s, "supersedes %s\n", r.Supersedes)

@@ -241,6 +241,10 @@ type decisionRecord struct {
 	ProjectedState string         `json:"projected_state,omitempty"`
 	ProjectedAt    *time.Time     `json:"projected_at,omitempty"`
 	Projection     *decisionSteps `json:"projection,omitempty"`
+	// PriorNotes anchors the notes the current rev was asked over, before
+	// its note: a rev whose note never landed is only projected while the
+	// bead has not moved on from them.
+	PriorNotes decisionAnchor `json:"prior_notes,omitempty"`
 	// FencedBy names the record that opened on the bead before this one's
 	// projection finished: what was left of it (status, prompt) was
 	// dropped, so it never acts on the newer question's wait.
@@ -294,7 +298,23 @@ func (r decisionRecord) projected() bool {
 
 // needsTick reports whether the ticker has work on the record: it is open
 // (to expire, withdraw or adopt past), or a projection is unfinished.
-func (r decisionRecord) needsTick() bool { return r.State == decisionStateOpen || !r.projected() }
+func (r decisionRecord) needsTick() bool {
+	return r.State == decisionStateOpen || !r.projected() || r.auditPending()
+}
+
+// auditPending reports whether a closed record still owes its audit: an
+// answer its needs_me journal line and attested decision.answered event, an
+// expiry, withdrawal or supersession its event. Bead effects may have been
+// fenced; the audit is always finished.
+func (r decisionRecord) auditPending() bool {
+	switch r.State {
+	case decisionStateAnswered:
+		return r.Answer != nil && r.Answer.Note != "" && (!r.stepDone(decisionStepJournal) || !r.stepDone(decisionStepEvent))
+	case decisionStateExpired, decisionStateWithdrawn, decisionStateSuperseded:
+		return !r.stepDone(decisionStepEvent)
+	}
+	return false
+}
 
 // expired reports whether an open record is past its deadline.
 func (r decisionRecord) expired(now time.Time) bool {
@@ -370,6 +390,18 @@ const (
 	tailClosed
 )
 
+// closesWait reports whether a note written past a record ends the bead's
+// wait on it: an answer boundary, a decision's close marker, or a RUN:
+// command (the thread moved on to a human-only step, as main reads it). The
+// note saying an answer's worker was not prompted is about that earlier
+// answer, never a close of what was asked after it.
+func closesWait(l string) bool {
+	if strings.HasPrefix(l, "the tap answer above was recorded") {
+		return false
+	}
+	return isAnswerBoundaryLine(l) || isQuestionCloseLine(l) || strings.HasPrefix(l, "RUN:")
+}
+
 // recordTail reads only the notes after r's anchor. A record whose note has
 // not reached the bead yet, or that has no anchor, holds.
 func recordTail(r decisionRecord, notes string) (tailAction, NeedsMeQuestion, bool) {
@@ -381,7 +413,7 @@ func recordTail(r decisionRecord, notes string) (tailAction, NeedsMeQuestion, bo
 		return tailHolds, NeedsMeQuestion{}, false
 	}
 	after := lines[r.Anchor.Lines:]
-	if slices.ContainsFunc(after, isAnswerBoundaryLine) {
+	if slices.ContainsFunc(after, closesWait) {
 		return tailClosed, NeedsMeQuestion{}, false
 	}
 	if ps, ok := parseNeedsMeQuestion(notes); ok {
@@ -1001,6 +1033,7 @@ func askDecisionLocked(env decisionBeadEnv, b Bead, s decisionAskSpec, now time.
 		return decisionAskResult{}, err
 	}
 	next := decisionFromCard(s, now)
+	next.PriorNotes = noteAnchor(b.Notes)
 	open := openDecision(recs)
 	if open != nil && open.Anchor.holds(b.Notes) {
 		// What the notes say past the open record decides what this ask
@@ -1014,7 +1047,19 @@ func askDecisionLocked(env decisionBeadEnv, b Bead, s decisionAskSpec, now time.
 		if err := reserveDecision(&next); err != nil {
 			return err
 		}
-		return fenceForSuccessorLocked(env, b.ID, next.ID, true, now)
+		if err := fenceForSuccessorLocked(env, b.ID, next.ID, true, now); err != nil {
+			return err
+		}
+		// The fence may have landed an earlier answer's note: the new
+		// question is asked over the notes as they are now.
+		if env.show != nil {
+			fresh, err := env.show(b.ID)
+			if err != nil {
+				return err
+			}
+			next.PriorNotes = noteAnchor(fresh.Notes)
+		}
+		return nil
 	}
 	if open != nil && !open.Anchor.holds(b.Notes) {
 		// The notes (read under the lock) were rewritten under it: it no
@@ -1059,7 +1104,7 @@ func askDecisionLocked(env decisionBeadEnv, b Bead, s decisionAskSpec, now time.
 	const warn = "this replaced an open question; links the operator holds for it now refuse"
 	if open.AuthDigest == next.AuthDigest {
 		revised := reviseWith(*open, next, now)
-		revised.Note = s.Note
+		revised.Note, revised.PriorNotes = s.Note, next.PriorNotes
 		if err := saveDecision(&revised); err != nil {
 			return decisionAskResult{}, err
 		}
@@ -1096,21 +1141,28 @@ func fenceForSuccessorLocked(env decisionBeadEnv, bead, successor string, writeN
 		if r.State == decisionStateOpen || r.projected() || r.ID == successor {
 			continue
 		}
-		if note := pendingCloseNote(*r); writeNotes && note != "" && env.note != nil {
-			if err := r.doStep(decisionStepNote, func() error { return env.note(bead, note) }); err != nil {
-				return fmt.Errorf("%s's earlier question %s is still being recorded on the bead (%v); ask again once it lands", bead, r.ID, err)
+		if note := pendingCloseNote(*r); writeNotes && note != "" && env.note != nil && env.show != nil && !r.stepDone(decisionStepNote) {
+			// Only onto a bead still waiting on that earlier question,
+			// read now: over a question written straight to the notes, a
+			// RUN: command or an answer by another path, it is dropped.
+			b, err := env.show(bead)
+			if err != nil {
+				return err
 			}
-		}
-		if a := r.Answer; r.State == decisionStateAnswered && a != nil {
-			_ = r.doStep(decisionStepJournal, func() error {
-				return appendJournal(journalRecord{At: now.UTC(), Kind: journalNeedsMe, Bead: bead, Class: a.JournalClass, Text: a.JournalText})
-			})
-			_ = r.doStep(decisionStepEvent, func() error { _, err := qmpEmit(decisionAnsweredEvent(*r, now)); return err })
+			if stillWaitingOn(*r, b) {
+				if err := r.doStep(decisionStepNote, func() error { return env.note(bead, note) }); err != nil {
+					return fmt.Errorf("%s's earlier question %s is still being recorded on the bead (%v); ask again once it lands", bead, r.ID, err)
+				}
+			}
 		}
 		r.FencedBy = successor
 		if err := markProjected(r, now); err != nil {
 			return err
 		}
+		// The audit is not a bead effect: it is attempted now and, if the
+		// journal or the event sink is down, kept pending (auditPending)
+		// for the ticker to retry; it never touches the newer wait.
+		_ = finishAudit(r, now)
 		_ = appendDecisionEvent(*r, decisionEvent{At: now, Kind: "fenced", Rev: r.Rev, SupersededBy: successor})
 	}
 	return nil
@@ -1166,18 +1218,86 @@ func saveSuperseded(old, next *decisionRecord, now time.Time) error {
 	if err := appendDecisionEvent(*next, decisionEvent{At: now, Kind: decisionOutcomeOpened, Rev: next.Rev, By: next.AskedBy, Supersedes: old.ID}); err != nil {
 		return err
 	}
-	_, _ = qmpEmit(decisionQMPEvent(*old, qmpEventDecisionSuperseded, now, map[string]any{"rev": old.Rev, "superseded_by": next.ID}))
+	_ = finishAudit(old, now) // kept pending and retried by the ticker if the sink is down
 	return nil
 }
 
 // ---------------------------------------------------------------------------
 // Adoption: the record-first question lookup
 
+// stillWaitingOn reports whether b, read under the bead's lock, still waits
+// on r: needs_me, r's anchor holds, and nothing written past it (apart from
+// r's own projected note and its delivery diagnostic) closes the wait or
+// asks anew. A terminal effect of r (its note, the status, a prompt) is
+// only taken while this holds, so it can never land on a newer wait: a
+// question written straight to the notes and not yet adopted, a RUN:
+// command, or an answer by another path.
+func stillWaitingOn(r decisionRecord, b Bead) bool {
+	if b.Status != StatusNeedsMe || r.Anchor.Lines == 0 || r.Anchor.fit(b.Notes) != anchorHolds {
+		return false
+	}
+	lines := noteLines(b.Notes)
+	own := map[string]int{}
+	if r.stepDone(decisionStepNote) {
+		for _, l := range noteLines(pendingCloseNote(r)) {
+			own[l]++
+		}
+	}
+	kept := slices.Clone(lines[:r.Anchor.Lines])
+	for _, l := range lines[r.Anchor.Lines:] {
+		if own[l] > 0 {
+			own[l]--
+			continue
+		}
+		kept = append(kept, l)
+	}
+	open := r
+	open.State, open.ProjectedRev = decisionStateOpen, r.Rev
+	act, _, _ := recordTail(open, strings.Join(kept, "\n"))
+	return act == tailHolds
+}
+
+// notesMovedSinceAsk reports whether, for a rev whose note has not fully
+// reached the bead, anything other than housekeeping (and its own note, if
+// that landed) was written since it was asked, or the notes were rewritten:
+// the asker's moment has passed, and the rev is withdrawn, not projected
+// over what came after.
+func notesMovedSinceAsk(r decisionRecord, notes string) bool {
+	p := r.PriorNotes
+	if p.Lines == 0 && p.Digest == "" {
+		return false
+	}
+	lines := noteLines(notes)
+	if len(lines) < p.Lines || anchorDigest(lines[:p.Lines]) != p.Digest {
+		return true
+	}
+	extra := lines[p.Lines:]
+	if r.stepDone(decisionStepNote) {
+		mine := noteLines(r.Note)
+		if len(extra) < len(mine) || !slices.Equal(extra[:len(mine)], mine) {
+			return true
+		}
+		extra = extra[len(mine):]
+	}
+	return slices.ContainsFunc(extra, func(l string) bool { return !isNonAnswerHousekeepingNote(l) })
+}
+
+// withdrawUnprojected withdraws an open rev whose note never landed before
+// the bead moved on: no note, no status.
+func withdrawUnprojected(r *decisionRecord, now time.Time) error {
+	return closeOpenDecisionLocked(decisionBeadEnv{}, r, decisionStateWithdrawn, qmpSystemActor(decisionRuleNotesMoved),
+		"the bead moved on before the question reached it", "", "", now)
+}
+
 // settleOpenLocked applies the notes written after an anchored open record
 // to it: it holds; a later block or QUESTION: line is a new ask (the
 // revised or superseding record is returned); or an answer or close
 // written past it withdraws it (closed is true, and nil is returned).
 func settleOpenLocked(b Bead, open *decisionRecord, now time.Time) (rec *decisionRecord, closed bool, err error) {
+	if open.ProjectedRev < open.Rev && notesMovedSinceAsk(*open, b.Notes) {
+		err = withdrawUnprojected(open, now)
+		return nil, err == nil, err
+	}
 	switch act, q, structured := recordTail(*open, b.Notes); act {
 	case tailNewAsk:
 		rec, err = adoptLocked(b, open, q, structured, now)
@@ -1610,11 +1730,7 @@ func closeOpenDecisionLocked(env decisionBeadEnv, r *decisionRecord, state strin
 		return err
 	}
 	_ = appendDecisionEvent(*r, decisionEvent{At: now, Kind: state, Rev: r.Rev, By: &b, Rule: by.Attestation.Rule, Reason: reason})
-	kind := qmpEventDecisionWithdrawn
-	if state == decisionStateExpired {
-		kind = qmpEventDecisionExpired
-	}
-	_, _ = qmpEmit(decisionQMPEvent(*r, kind, now, map[string]any{"rev": r.Rev, "by": by.Kind, "rule": by.Attestation.Rule}))
+	_ = finishAudit(r, now) // kept pending and retried by the ticker if the sink is down
 	if note == "" {
 		return nil
 	}
@@ -1624,8 +1740,19 @@ func closeOpenDecisionLocked(env decisionBeadEnv, r *decisionRecord, state strin
 // projectClose writes an expiry or withdrawal note and returns a bead still
 // waiting on the question to its worker.
 func projectClose(env decisionBeadEnv, r *decisionRecord, note, prompt string, now time.Time) error {
-	if env.note == nil {
-		return errors.New("this process cannot note the bead")
+	// Read the bead now, under the lock: an expiry or withdrawal note, the
+	// status and a prompt only go to a bead still waiting on this question.
+	// Over a newer question, a RUN: command or an answer by another path
+	// the close is recorded and nothing on the bead changes.
+	if env.note == nil || env.show == nil {
+		return fenceMovedOn(r, now)
+	}
+	b, err := env.show(r.Bead)
+	if err != nil {
+		return err
+	}
+	if !stillWaitingOn(*r, b) {
+		return fenceMovedOn(r, now)
 	}
 	if err := r.doStep(decisionStepNote, func() error {
 		if err := env.note(r.Bead, note); err != nil {
@@ -1636,11 +1763,7 @@ func projectClose(env decisionBeadEnv, r *decisionRecord, note, prompt string, n
 		return err
 	}
 	if err := r.doStep(decisionStepStatus, func() error {
-		if env.show == nil || env.setStatus == nil {
-			return nil
-		}
-		b, err := env.show(r.Bead)
-		if err != nil || b.Status != StatusNeedsMe {
+		if env.setStatus == nil {
 			return nil
 		}
 		if err := env.setStatus(r.Bead, StatusInProgress); err != nil {
@@ -1847,12 +1970,6 @@ func tickBeadLocked(env decisionTickEnv, bead string, b Bead, seen bool, now tim
 		if !r.needsTick() {
 			continue
 		}
-		if r.State != decisionStateOpen && r.ID != latest {
-			// A newer question opened before this one's projection
-			// finished: what is left never acts on the newer wait.
-			errs = append(errs, fenceForSuccessorLocked(decisionBeadEnv{}, bead, latest, false, now))
-			continue
-		}
 		switch {
 		case r.State == decisionStateOpen && r.ProjectedRev < r.Rev:
 			errs = append(errs, projectOpenNote(env.decisionBeadEnv, r, b.Notes, now))
@@ -1860,14 +1977,19 @@ func tickBeadLocked(env decisionTickEnv, bead string, b Bead, seen bool, now tim
 			errs = append(errs, expireDecisionLocked(env.decisionBeadEnv, r, now))
 		case r.State == decisionStateOpen:
 			errs = append(errs, maybeWithdrawLocked(env, r, b, seen, now))
-		case r.State == decisionStateAnswered:
+		case !r.projected() && r.ID != latest:
+			// A newer question opened before this one's projection
+			// finished: what is left never acts on the newer wait.
+			errs = append(errs, fenceForSuccessorLocked(decisionBeadEnv{}, bead, latest, false, now))
+		case !r.projected() && r.State == decisionStateAnswered:
 			errs = append(errs, projectAnswerLocked(env.decisionBeadEnv, r, now))
-		case r.State == decisionStateExpired:
-			errs = append(errs, projectClose(env.decisionBeadEnv, r, expiryNote(*r), "", now))
-		case r.State == decisionStateWithdrawn && r.ClosedBy != nil:
-			errs = append(errs, projectClose(env.decisionBeadEnv, r, withdrawalNote(*r, *r.ClosedBy, r.Reason), "", now))
-		default:
+		case !r.projected() && pendingCloseNote(*r) != "":
+			errs = append(errs, projectClose(env.decisionBeadEnv, r, pendingCloseNote(*r), "", now))
+		case !r.projected():
 			errs = append(errs, markProjected(r, now))
+		}
+		if fresh, err := readDecision(bead, r.ID); err == nil && fresh.projected() && fresh.auditPending() {
+			errs = append(errs, finishAudit(fresh, now))
 		}
 	}
 	return errors.Join(errs...)
@@ -1914,6 +2036,18 @@ func projectOpenNote(env decisionBeadEnv, r *decisionRecord, prior string, now t
 	}
 	if env.note == nil {
 		return errors.New("this process cannot note the bead")
+	}
+	if env.show != nil {
+		// The asker's moment may have passed: never raise a question over
+		// what the bead went on to (a RUN:, another question, an answer).
+		b, err := env.show(r.Bead)
+		if err != nil {
+			return err
+		}
+		if notesMovedSinceAsk(*r, b.Notes) {
+			return withdrawUnprojected(r, now)
+		}
+		prior = b.Notes // with the note already in it when that step landed
 	}
 	fallback := strings.TrimPrefix(prior+"\n"+r.Note, "\n")
 	if r.stepDone(decisionStepNote) {
@@ -2023,9 +2157,86 @@ func projectAnswerSteps(env decisionBeadEnv, r *decisionRecord, now time.Time) e
 	return markProjected(r, now)
 }
 
+// finishAudit writes a closed record's audit, each step logged, so a
+// failure is retried by the ticker until it lands: an answer's needs_me
+// journal line and attested decision.answered event, or an expiry's,
+// withdrawal's or supersession's event.
+func finishAudit(r *decisionRecord, now time.Time) error {
+	var kind string
+	data := map[string]any{"rev": r.Rev}
+	switch r.State {
+	case decisionStateAnswered:
+		return finishAnswerAudit(r, now)
+	case decisionStateExpired:
+		kind = qmpEventDecisionExpired
+	case decisionStateWithdrawn:
+		kind = qmpEventDecisionWithdrawn
+	case decisionStateSuperseded:
+		kind, data["superseded_by"] = qmpEventDecisionSuperseded, r.SupersededBy
+	default:
+		return nil
+	}
+	if r.ClosedBy != nil {
+		data["by"], data["rule"] = r.ClosedBy.Kind, r.ClosedBy.Attestation.Rule
+	}
+	if err := r.doStep(decisionStepEvent, func() error {
+		_, err := qmpEmit(decisionQMPEvent(*r, kind, now, data))
+		return err
+	}); err != nil {
+		return fmt.Errorf("decision %s: journaling its %s event failed (retried): %w", r.ID, r.State, err)
+	}
+	return nil
+}
+
+// finishAnswerAudit writes an answered record's audit (the needs_me journal
+// line, then the attested decision.answered event), each step logged.
+func finishAnswerAudit(r *decisionRecord, now time.Time) error {
+	a := r.Answer
+	if r.State != decisionStateAnswered || a == nil || a.Note == "" {
+		return nil
+	}
+	if err := r.doStep(decisionStepJournal, func() error {
+		return appendJournal(journalRecord{At: now.UTC(), Kind: journalNeedsMe, Bead: r.Bead, Class: a.JournalClass, Text: a.JournalText})
+	}); err != nil {
+		return fmt.Errorf("decision %s: journaling the answer failed (retried): %w", r.ID, err)
+	}
+	if err := r.doStep(decisionStepEvent, func() error {
+		_, err := qmpEmit(decisionAnsweredEvent(*r, now))
+		return err
+	}); err != nil {
+		return fmt.Errorf("decision %s: journaling the answer's attestation failed (retried): %w", r.ID, err)
+	}
+	return nil
+}
+
+// fenceMovedOn drops what is left of r's bead effects because the bead no
+// longer waits on it (stillWaitingOn), keeping its audit.
+func fenceMovedOn(r *decisionRecord, now time.Time) error {
+	r.FencedBy = "notes"
+	if err := markProjected(r, now); err != nil {
+		return err
+	}
+	_ = appendDecisionEvent(*r, decisionEvent{At: now, Kind: "fenced", Rev: r.Rev, Reason: "the bead no longer waits on it"})
+	return finishAudit(r, now)
+}
+
 // projectAnswerLocked is the ticker finishing an answer's projection, then
 // prompting the worker with it (the answer path prompts its own).
 func projectAnswerLocked(env decisionBeadEnv, r *decisionRecord, now time.Time) error {
+	// Read the bead now, under the lock: an answer whose note never landed
+	// is only put on a bead still waiting on its question. A question
+	// written since (adopted or not), a RUN: command, or an answer by
+	// another path keeps its wait; this answer keeps its claim and audit.
+	if env.show == nil {
+		return fenceMovedOn(r, now)
+	}
+	b, err := env.show(r.Bead)
+	if err != nil {
+		return err
+	}
+	if !stillWaitingOn(*r, b) {
+		return fenceMovedOn(r, now)
+	}
 	if err := projectAnswerSteps(env, r, now); err != nil {
 		return err
 	}
