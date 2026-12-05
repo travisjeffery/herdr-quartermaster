@@ -112,20 +112,29 @@ func TestDecisionCmdShowListWithdraw(t *testing.T) {
 	}
 }
 
-// The operator withdraws by naming themself; the coordinator may too.
+// The operator withdraws by naming themself from outside a worker. A
+// worker is bound to its own bead: naming the operator does not let it
+// withdraw another bead's question.
 func TestDecisionCmdWithdrawByOperator(t *testing.T) {
 	isolateDecisions(t)
 	f := newDecisionFake("task-51", StatusNeedsMe, questionNotes)
 	prev := decisionCmdBeads
 	decisionCmdBeads = f.beadEnv
 	t.Cleanup(func() { decisionCmdBeads = prev })
-	b, _, _ := f.snapshot()
-	r, err := liveQuestionRecord(b)
+	_, r, err := liveQuestionRecord(f.show, "task-51")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var out strings.Builder
-	if err := decisionCmd(decisionCmdEnv(&out, workerEnv("task-99")), []string{"withdraw", r.ID, "--reason", "asked in the wrong bead", "--by", "human"}); err != nil {
+	err = decisionCmd(decisionCmdEnv(&out, workerEnv("task-99")), []string{"withdraw", r.ID, "--reason", "asked in the wrong bead", "--by", "human", "--json"})
+	if d := wantEnvelope(t, err, out.String(), qmpNotAuthorized, 14); d["caller_bead"] != "task-99" {
+		t.Fatalf("details = %+v", d)
+	}
+	if got, _ := readDecision("task-51", r.ID); got.State != decisionStateOpen {
+		t.Fatalf("a refused withdrawal changed it: %+v", got)
+	}
+	out.Reset()
+	if err := decisionCmd(decisionCmdEnv(&out, envOf()), []string{"withdraw", r.ID, "--reason", "asked in the wrong bead", "--by", "human"}); err != nil {
 		t.Fatalf("operator withdraw: %v", err)
 	}
 	got, _ := readDecision("task-51", r.ID)

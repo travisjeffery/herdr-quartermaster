@@ -35,9 +35,13 @@ type QuestionCard struct {
 	Hash      string    `json:"hash"`
 	// DecisionID and Rev name the decision record the card asked, and
 	// ExpiresAt its deadline when it has one.
-	DecisionID     string              `json:"decision_id,omitempty"`
-	Rev            int                 `json:"rev,omitempty"`
-	ExpiresAt      *time.Time          `json:"expires_at,omitempty"`
+	DecisionID string     `json:"decision_id,omitempty"`
+	Rev        int        `json:"rev,omitempty"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	// Binding is the explicit binding the asker gave: rendered in the note
+	// with ExpiresAt, so what the operator reads (and the note's hash)
+	// names what an answer authorizes and until when.
+	Binding        *decisionBinding    `json:"binding,omitempty"`
 	Question       string              `json:"question"`
 	Details        string              `json:"details,omitempty"`
 	Critical       bool                `json:"critical"`
@@ -286,7 +290,7 @@ func questionCardLive(card QuestionCard, b Bead) (bool, string) {
 				return false, fmt.Sprintf("decision %s expired at %s", r.ID, r.ExpiresAt.UTC().Format(time.RFC3339))
 			case r.LegacyHash != card.Hash:
 				return false, fmt.Sprintf("decision %s is at rev %d [%s], not the card's [%s]", r.ID, r.Rev, r.LegacyHash, card.Hash)
-			case r.Anchor.holds(b.Notes):
+			case r.Anchor.fit(b.Notes) != anchorRewritten:
 				switch act, q, _ := recordTail(*r, b.Notes); act {
 				case tailNewAsk:
 					return false, fmt.Sprintf("note question hash [%s] does not match card hash [%s]", q.Hash, card.Hash)
@@ -432,6 +436,25 @@ func formatQuestionCardNote(card QuestionCard) string {
 	}
 	if ev := formatCardEvidenceLine(card.Evidence); ev != "" {
 		fmt.Fprintf(&b, "Evidence: %s\n", ev)
+	}
+	// An explicit binding and a deadline are part of what is asked: they
+	// are rendered, so the operator reads them and the note's hash covers
+	// them. A card without either renders exactly as before.
+	if bd := card.Binding; bd != nil {
+		line := "Binding: " + oneLine(bd.Kind)
+		if bd.Digest != "" {
+			line += " " + oneLine(bd.Digest)
+		}
+		if bd.Target != "" {
+			line += " on " + oneLine(bd.Target)
+		}
+		if bd.ValidUntil != nil {
+			line += " until " + bd.ValidUntil.UTC().Format(time.RFC3339)
+		}
+		b.WriteString(line + "\n")
+	}
+	if card.ExpiresAt != nil {
+		fmt.Fprintf(&b, "Expires: %s\n", card.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	b.WriteString("OPTIONS:\n")
 	for _, o := range card.Options {
@@ -674,6 +697,20 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 		Options:        opts,
 		Evidence:       ev,
 	}
+	if _, expires, err := cardDecisionTerms(in, card, now); err != nil {
+		return QuestionCard{}, "", err
+	} else {
+		card.ExpiresAt = expires
+	}
+	if in.Binding != nil {
+		b := *in.Binding
+		b.Kind, b.Target, b.Digest = strings.TrimSpace(b.Kind), strings.TrimSpace(b.Target), strings.TrimSpace(b.Digest)
+		if b.ValidUntil != nil {
+			v := b.ValidUntil.UTC()
+			b.ValidUntil = &v
+		}
+		card.Binding = &b
+	}
 	note := formatQuestionCardNote(card)
 	parsed, ok := parseNeedsMeQuestion(note)
 	if !ok {
@@ -774,6 +811,9 @@ func askQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInput,
 	if err := qmpCheckKey(in.Key); err != nil {
 		return cardAskOutput{}, err
 	}
+	if decisionStoreRemote() {
+		return askQuestionCardNoteOnly(env, card, note, in, now)
+	}
 	legacy, _ := parseNeedsMeQuestion(note) // buildQuestionCard checked it parses
 	binding, expires, err := cardDecisionTerms(in, card, now)
 	if err != nil {
@@ -804,6 +844,47 @@ func askQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInput,
 	return out, err
 }
 
+// askQuestionCardNoteOnly is card ask on a worker host: its state
+// directory is not the desktop's, so it records no decision of its own
+// and writes the question as before (question.json, the note, needs_me,
+// the journal line); the desktop records it when it reads the note. A
+// deadline or an explicit binding is refused here: the desktop's record
+// could not hold either, and an answer there could outlive them.
+func askQuestionCardNoteOnly(env cardEnv, card QuestionCard, note string, in questionCardInput, now time.Time) (cardAskOutput, error) {
+	if strings.TrimSpace(in.ExpiresAt) != "" || in.Binding != nil {
+		return cardAskOutput{}, decisionErr(qmpErr(qmpInvalidRequest, map[string]any{"field": "expires_at"},
+			"this host reaches beads through the desktop's proxy, and a question with a deadline or a binding must be asked where it is answered; ask it on the desktop, or without them"))
+	}
+	p, err := questionCardPath(card.Bead)
+	if err != nil {
+		return cardAskOutput{}, err
+	}
+	data, err := json.MarshalIndent(card, "", "  ")
+	if err != nil {
+		return cardAskOutput{}, err
+	}
+	if err := writeAtomicPrivate(p, append(data, '\n')); err != nil {
+		return cardAskOutput{}, err
+	}
+	out := cardAskOutput{QuestionCard: card, Outcome: "noted",
+		Warning: "this host reaches beads through the desktop's proxy: the desktop records the question when it reads the note, so answer it there by its hash"}
+	if env.note != nil {
+		if err := env.note(card.Bead, note); err != nil {
+			return out, fmt.Errorf("question card written, but noting %s failed: %w", card.Bead, err)
+		}
+	}
+	if env.setStatus != nil {
+		if err := env.setStatus(card.Bead, StatusNeedsMe); err != nil {
+			return out, fmt.Errorf("question card written, but setting %s to needs_me failed: %w", card.Bead, err)
+		}
+	}
+	jText := fmt.Sprintf("ask [%s] C%d: %s", card.Hash, card.Class, shortTitle(card.Question, 120))
+	if err := appendJournal(journalRecord{At: now.UTC(), Kind: journalCard, Bead: card.Bead, Class: card.Class, Action: "ask", Pass: true, Text: jText}); err != nil {
+		return out, fmt.Errorf("question card written, but journaling failed: %w", err)
+	}
+	return out, nil
+}
+
 func askQuestionCardLocked(env cardEnv, spec decisionAskSpec, now time.Time) (cardAskOutput, error) {
 	card := spec.Card
 	bead := card.Bead
@@ -816,7 +897,7 @@ func askQuestionCardLocked(env cardEnv, spec decisionAskSpec, now time.Time) (ca
 				return err
 			}
 		}
-		res, err := askDecisionLocked(b, spec, now)
+		res, err := askDecisionLocked(env.beadEnv(), b, spec, now)
 		if err != nil {
 			return err
 		}
@@ -1137,7 +1218,9 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 	}
 	card := out.QuestionCard
 	fmt.Fprintf(w, "card %s [%s] C%d (%d options): %s\n", card.Bead, card.Hash, card.Class, len(card.Options), shortTitle(card.Question, 100))
-	fmt.Fprintf(w, "decision %s@%d %s; answer with: quartermaster answer %s <option> --question --expect %s@%d\n", card.DecisionID, card.Rev, out.Outcome, card.Bead, card.DecisionID, card.Rev)
+	if card.DecisionID != "" {
+		fmt.Fprintf(w, "decision %s@%d %s; answer with: quartermaster answer %s <option> --question --expect %s@%d\n", card.DecisionID, card.Rev, out.Outcome, card.Bead, card.DecisionID, card.Rev)
+	}
 	return nil
 }
 

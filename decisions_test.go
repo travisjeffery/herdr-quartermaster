@@ -122,9 +122,10 @@ func (f *decisionFake) beadEnv() decisionBeadEnv {
 func isolateDecisions(t *testing.T) {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	prevEnv, prevNow := decisionGetenv, decisionNow
+	prevEnv, prevNow, prevRemote := decisionGetenv, decisionNow, decisionStoreRemote
 	decisionGetenv = func(string) string { return "" }
-	t.Cleanup(func() { decisionGetenv, decisionNow = prevEnv, prevNow })
+	decisionStoreRemote = func() bool { return false }
+	t.Cleanup(func() { decisionGetenv, decisionNow, decisionStoreRemote = prevEnv, prevNow, prevRemote })
 }
 
 // envOf is an environment holding exactly kv.
@@ -562,7 +563,7 @@ func TestDecisionConcurrentAnswers(t *testing.T) {
 				t.Fatalf("answered events = %+v", evs)
 			}
 			if tapWon {
-				if c.Answer.Option != "o2" || c.Answer.By.Attestation.Level != qmpAttestDevice || c.Answer.By.Attestation.Device != "iphone181" {
+				if c.Answer.Option != "o2" || c.Answer.By.Attestation.Level != qmpAttestDevice || c.Answer.By.Attestation.Device != "iphone181" || c.Answer.By.Attestation.ShownRev != 0 {
 					t.Fatalf("tap claim = %+v", c.Answer)
 				}
 				qe := wantQMP(t, cliErr, qmpAlreadyAnswered, 12)
@@ -650,8 +651,7 @@ func TestDecisionLegacyAdoption(t *testing.T) {
 	parsed, _ := parseNeedsMeQuestion(questionNotes)
 	adopt := func(f *decisionFake) *decisionRecord {
 		t.Helper()
-		b, _, _ := f.snapshot()
-		r, err := liveQuestionRecord(b)
+		_, r, err := liveQuestionRecord(f.show, f.bead.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -715,8 +715,7 @@ func TestDecisionTailRules(t *testing.T) {
 	isolateDecisions(t)
 	adopt := func(f *decisionFake) *decisionRecord {
 		t.Helper()
-		b, _, _ := f.snapshot()
-		r, err := liveQuestionRecord(b)
+		_, r, err := liveQuestionRecord(f.show, f.bead.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -758,14 +757,12 @@ func TestDecisionTailRules(t *testing.T) {
 func TestDecisionAnchorRewrittenNotes(t *testing.T) {
 	isolateDecisions(t)
 	f := newDecisionFake("task-44", StatusNeedsMe, questionNotes)
-	b, _, _ := f.snapshot()
-	r1, err := liveQuestionRecord(b)
+	_, r1, err := liveQuestionRecord(f.show, "task-44")
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.set(func(f *decisionFake) { f.bead.Notes = "Should the cache be flushed first?" })
-	b, _, _ = f.snapshot()
-	r2, err := liveQuestionRecord(b)
+	_, r2, err := liveQuestionRecord(f.show, "task-44")
 	if err != nil || r2 == nil || r2.ID == r1.ID || r2.Source != decisionSourceFreeText {
 		t.Fatalf("after the rewrite: %+v, %v", r2, err)
 	}
@@ -864,8 +861,7 @@ func TestDecisionTickWithdraws(t *testing.T) {
 	}
 
 	g := newDecisionFake("task-61", StatusNeedsMe, questionNotes)
-	b, _, _ = g.snapshot()
-	r2, _ := liveQuestionRecord(b)
+	_, r2, _ := liveQuestionRecord(g.show, "task-61")
 	g.set(func(g *decisionFake) { g.bead.Status = StatusClosed })
 	if err := decisionTick(decisionTickEnv{decisionBeadEnv: g.beadEnv(), now: t0.Add(time.Minute)}); err != nil {
 		t.Fatal(err)
@@ -875,13 +871,16 @@ func TestDecisionTickWithdraws(t *testing.T) {
 	}
 }
 
-// The coordinator answers through today's gate, on the record: within the
-// dial it claims with an agent attestation; the gate's refusals hold.
+// The coordinator answers through today's gate, on the record: while the
+// notes still end in the question's block it claims within the dial, with
+// an agent attestation. A note after the block, or a CRITICAL: escalation,
+// hides the question from agents as it always has; the operator still
+// answers it.
 func TestDecisionAgentAnswer(t *testing.T) {
 	isolateDecisions(t)
 	f := newDecisionFake("task-70", StatusInProgress, "")
-	out := askCard(t, f, workerEnv("task-70"), `{"question":"Close the superseded PR?","class":3,"class_reason":"close a superseded PR","options":[{"label":"Close it"},{"label":"Keep it"}]}`)
-	f.appendRaw("checked: 0 unique commits against main")
+	card := `{"question":"Close the superseded PR?","class":3,"class_reason":"close a superseded PR","options":[{"label":"Close it"},{"label":"Keep it"}]}`
+	out := askCard(t, f, workerEnv("task-70"), card)
 	msg, err := answerNeedsMeBy(f.promptEnv(), "task-70", "o1", "", out.DecisionID+"@1", "coordinator", "cli", "0-diff against main", 3)
 	if err != nil || !strings.Contains(msg, "autonomously (coordinator L5 C3)") {
 		t.Fatalf("agent answer = %q, %v", msg, err)
@@ -894,6 +893,42 @@ func TestDecisionAgentAnswer(t *testing.T) {
 	}
 	if _, notes, _ := f.snapshot(); !strings.Contains(notes[len(notes)-1], "AUTO: [coordinator L5 C3] answered") {
 		t.Fatalf("notes = %q", notes)
+	}
+
+	// A note after the block: the record keeps the question for the
+	// operator, but agents are refused, by id and by hash.
+	h := newDecisionFake("task-72", StatusInProgress, "")
+	hc := askCard(t, h, workerEnv("task-72"), card)
+	h.appendRaw("checked: 0 unique commits against main")
+	for _, expect := range []string{hc.DecisionID + "@1", hc.Hash} {
+		if _, err := answerNeedsMeBy(h.promptEnv(), "task-72", "o1", "", expect, "coordinator", "cli", "r", 3); err == nil || !strings.Contains(err.Error(), "no structured QUESTION/OPTIONS block") {
+			t.Fatalf("agent after a trailing note (%s) = %v", expect, err)
+		}
+	}
+	if r := onlyOpenDecision(t, "task-72"); r.ID != hc.DecisionID {
+		t.Fatalf("a refused agent answer changed the decision: %+v", r)
+	}
+	if _, err := answerNeedsMeBy(h.promptEnv(), "task-72", "o2", "", hc.DecisionID+"@1", "human", "cli", "", -1); err != nil {
+		t.Fatalf("the operator's answer after a trailing note: %v", err)
+	}
+
+	// A CRITICAL: escalation after the block: agents are refused, and the
+	// question the operator now sees is the critical one.
+	e := newDecisionFake("task-73", StatusInProgress, "")
+	ec := askCard(t, e, workerEnv("task-73"), card)
+	e.appendRaw("CRITICAL: the PR carries an unreleased migration; only the operator decides")
+	if _, err := answerNeedsMeBy(e.promptEnv(), "task-73", "o1", "", ec.DecisionID+"@1", "coordinator", "cli", "r", 3); err == nil {
+		t.Fatal("an agent answered a question escalated to CRITICAL")
+	}
+	_, q, err := beadQuestion(e.promptEnv(), "task-73")
+	if err != nil || !q.isCritical() {
+		t.Fatalf("the operator's view after the escalation = %+v, %v", q, err)
+	}
+	if old, _ := readDecision("task-73", ec.DecisionID); old.State != decisionStateSuperseded {
+		t.Fatalf("the pre-escalation record = %+v", old)
+	}
+	if r := onlyOpenDecision(t, "task-73"); !r.Critical || len(r.Options) != 0 {
+		t.Fatalf("the escalated record = %+v", r)
 	}
 
 	g := newDecisionFake("task-71", StatusInProgress, "")
@@ -911,8 +946,7 @@ func TestDecisionAgentAnswer(t *testing.T) {
 func TestDecisionClaimFoldsIn(t *testing.T) {
 	isolateDecisions(t)
 	f := newDecisionFake("task-80", StatusNeedsMe, questionNotes)
-	b, _, _ := f.snapshot()
-	r, err := liveQuestionRecord(b)
+	_, r, err := liveQuestionRecord(f.show, "task-80")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -944,7 +978,7 @@ func TestDecisionQuestionView(t *testing.T) {
 	if !ok || rec != nil || len(beadDecisions(t, "task-90")) != 0 {
 		t.Fatalf("view before adoption = %+v %+v %v", q, rec, ok)
 	}
-	if _, err := liveQuestionRecord(b); err != nil {
+	if _, _, err := liveQuestionRecord(func(string) (Bead, error) { return b, nil }, "task-90"); err != nil {
 		t.Fatal(err)
 	}
 	b.Notes += "\n" + preview
@@ -1040,8 +1074,16 @@ func TestDecisionReaskAfterNotesMovedOn(t *testing.T) {
 	if old, _ := readDecision("task-56", first.DecisionID); old.State != decisionStateWithdrawn || old.ClosedBy.Attestation.Rule != decisionRuleClosedNotes {
 		t.Fatalf("old = %+v", old)
 	}
-	if _, _, err := beadQuestion(f.promptEnv(), "task-56"); err != nil {
-		t.Fatalf("the re-asked question is not answerable: %v", err)
+	// The re-ask renders exactly like the withdrawn one, so its hash
+	// cannot say which was read: it is refused, and the id answers it.
+	_, _, err := beadQuestion(f.promptEnv(), "task-56")
+	wantQMP(t, err, qmpDecisionRevised, 12)
+	_, err = answerNeedsMeBy(f.promptEnv(), "task-56", "o1", "", again.Hash, "human", "cli", "", -1)
+	if qe := wantQMP(t, err, qmpDecisionRevised, 12); qe.Details["ambiguous"] != true {
+		t.Fatalf("details = %+v", qe.Details)
+	}
+	if _, err := answerNeedsMeBy(f.promptEnv(), "task-56", "o1", "", again.DecisionID+"@1", "human", "cli", "", -1); err != nil {
+		t.Fatalf("answer by id: %v", err)
 	}
 
 	g := newDecisionFake("task-57", StatusInProgress, "")
@@ -1097,5 +1139,173 @@ func TestDecisionExpiredNotOffered(t *testing.T) {
 	}
 	if got, _ := readDecision("backend-ab12", out.DecisionID); got.State != decisionStateOpen {
 		t.Fatalf("a read expired it: %+v", got) // only the ticker transitions it
+	}
+}
+
+// A confirmation is pinned to what the operator read. Two questions that
+// render alike (here: the same words, a different option class) share a
+// hash, so a hash no longer says which was read: it is refused and only
+// dec-<id>@<rev> answers. An explicit binding is rendered, so a
+// binding-only change is a different question with a different hash.
+func TestDecisionLegacyHashPinned(t *testing.T) {
+	isolateDecisions(t)
+	f := newDecisionFake("task-81", StatusInProgress, "")
+	a := askCard(t, f, envOf(), `{"question":"Apply the stack?","class":7,"options":[{"label":"Apply","class":5},{"label":"Hold"}]}`)
+	b := askCard(t, f, envOf(), `{"question":"Apply the stack?","class":7,"options":[{"label":"Apply","class":6},{"label":"Hold"}]}`)
+	if b.Outcome != decisionOutcomeSuperseded || b.Hash != a.Hash {
+		t.Fatalf("same words, new option class: %+v (hash %s vs %s)", b, b.Hash, a.Hash)
+	}
+	// A confirmation opened for A must not land on B.
+	_, err := answerNeedsMeBy(f.promptEnv(), "task-81", "o1", "", a.Hash, "human", "cli", "", -1)
+	if qe := wantQMP(t, err, qmpDecisionRevised, 12); qe.Details["ambiguous"] != true || qe.Details["decision"] != b.DecisionID {
+		t.Fatalf("details = %+v", qe.Details)
+	}
+	_, _, err = beadQuestion(f.promptEnv(), "task-81")
+	wantQMP(t, err, qmpDecisionRevised, 12)
+	_, err = answerNeedsMeBy(f.promptEnv(), "task-81", "o1", "", a.DecisionID+"@1", "human", "cli", "", -1)
+	wantQMP(t, err, qmpDecisionNotOpen, 12)
+	if _, err := answerNeedsMeBy(f.promptEnv(), "task-81", "o1", "", b.DecisionID+"@1", "human", "cli", "", -1); err != nil {
+		t.Fatalf("answer by id: %v", err)
+	}
+
+	g := newDecisionFake("task-82", StatusInProgress, "")
+	planA := askCard(t, g, envOf(), `{"question":"Apply the plan?","class":6,"options":[{"label":"Apply"},{"label":"Hold"}],"binding":{"kind":"plan","digest":"sha256:aaaa","target":"example/dev"}}`)
+	planB := askCard(t, g, envOf(), `{"question":"Apply the plan?","class":6,"options":[{"label":"Apply"},{"label":"Hold"}],"binding":{"kind":"plan","digest":"sha256:bbbb","target":"example/dev"}}`)
+	if planB.Outcome != decisionOutcomeSuperseded || planB.Hash == planA.Hash {
+		t.Fatalf("binding-only change: %+v (hash %s vs %s)", planB, planB.Hash, planA.Hash)
+	}
+	if _, notes, _ := g.snapshot(); !strings.Contains(notes[len(notes)-1], "Binding: plan sha256:bbbb on example/dev") {
+		t.Fatalf("the binding is not rendered: %q", notes)
+	}
+	// An old page for plan A is refused; what is asked now is plan B.
+	_, err = answerNeedsMeBy(g.promptEnv(), "task-82", "o1", "", planA.Hash, "human", "cli", "", -1)
+	if qe := wantQMP(t, err, qmpDecisionNotOpen, 12); qe.Details["superseded_by"] != planB.DecisionID || !strings.Contains(qe.Message, "the question changed") {
+		t.Fatalf("old plan page = %+v", qe)
+	}
+	if r := onlyOpenDecision(t, "task-82"); r.Binding == nil || r.Binding.Digest != "sha256:bbbb" {
+		t.Fatalf("open = %+v", r.Binding)
+	}
+}
+
+// What the ticker adopts is read under the bead's lock: a pass whose bead
+// read predates a re-ask neither supersedes the new card nor recreates it
+// without its binding and deadline.
+func TestDecisionStaleReadDoesNotSupersede(t *testing.T) {
+	isolateDecisions(t)
+	t0 := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+	decisionNow = func() time.Time { return t0 }
+	f := newDecisionFake("task-83", StatusInProgress, "")
+	askCard(t, f, envOf(), `{"question":"Apply plan A?","class":6,"options":[{"label":"Apply"},{"label":"Hold"}]}`)
+	stale, _, _ := f.snapshot() // a pass reads the bead here
+	b := askCard(t, f, envOf(), `{"question":"Apply plan B?","class":6,"options":[{"label":"Apply"},{"label":"Hold"},{"label":"Stop"}],"binding":{"kind":"plan","digest":"sha256:bbbb"},"expires_at":"2026-12-05T10:00:00Z"}`)
+	if err := decisionTick(decisionTickEnv{decisionBeadEnv: f.beadEnv(), now: t0, beads: []Bead{stale}}); err != nil {
+		t.Fatal(err)
+	}
+	// A read-only view over the stale snapshot concludes nothing either.
+	if _, rec, _ := questionDecisionView(Bead{ID: "task-83", Status: StatusNeedsMe, Notes: stale.Notes}); rec == nil || rec.ID != b.DecisionID {
+		t.Fatalf("the read-only view over a stale snapshot = %+v", rec)
+	}
+	r := onlyOpenDecision(t, "task-83")
+	if r.ID != b.DecisionID || r.Source != decisionSourceCard || r.Binding == nil || r.ExpiresAt == nil {
+		t.Fatalf("the card after a stale pass = %+v", r)
+	}
+}
+
+// An answer claimed while its note failed is never replayed into a newer
+// question's wait: a card asked meanwhile lands the old answer's note
+// first, and nothing later sets the bead in_progress or prompts the worker
+// with the old answer.
+func TestDecisionSuccessorFencesUnfinishedAnswer(t *testing.T) {
+	isolateDecisions(t)
+	f := newDecisionFake("task-84", StatusInProgress, "")
+	a := askCard(t, f, workerEnv("task-84"), `{"question":"Deploy the hotfix?","class":4,"options":[{"label":"Deploy"},{"label":"Wait"}]}`)
+	f.set(func(f *decisionFake) { f.noteErr = errors.New("bd is down") })
+	if _, err := answerNeedsMeBy(f.promptEnv(), "task-84", "o1", "", a.DecisionID+"@1", "human", "cli", "", -1); err == nil {
+		t.Fatal("the answer's note did not fail")
+	}
+	f.set(func(f *decisionFake) { f.noteErr = nil })
+	b := askCard(t, f, workerEnv("task-84"), `{"question":"Roll back the canary?","class":4,"options":[{"label":"Roll back"},{"label":"Keep"}]}`)
+	if b.Outcome != decisionOutcomeOpened {
+		t.Fatalf("the successor = %+v", b)
+	}
+	bead, _, _ := f.snapshot()
+	if err := decisionTick(decisionTickEnv{decisionBeadEnv: f.beadEnv(), now: time.Now(), beads: []Bead{bead}}); err != nil {
+		t.Fatal(err)
+	}
+	bead, notes, told := f.snapshot()
+	iAns, iB := -1, -1
+	for i, n := range notes {
+		if strings.HasPrefix(n, "NEEDS_ME ANSWERED: 1 Deploy") {
+			iAns = i
+		}
+		if strings.HasPrefix(n, "QUESTION: Roll back the canary?") {
+			iB = i
+		}
+	}
+	if countPrefix(notes, "NEEDS_ME ANSWERED:") != 1 || iAns < 0 || iB < iAns || bead.Status != StatusNeedsMe || len(told) != 0 {
+		t.Fatalf("notes %q, status %s, told %q", notes, bead.Status, told)
+	}
+	got, _ := readDecision("task-84", a.DecisionID)
+	if got.State != decisionStateAnswered || got.FencedBy != b.DecisionID || !got.projected() {
+		t.Fatalf("the earlier answer = %+v", got)
+	}
+	if _, q, err := beadQuestion(f.promptEnv(), "task-84"); err != nil || q.Summary() != "Roll back the canary?" {
+		t.Fatalf("the successor is not live: %+v, %v", q, err)
+	}
+	if evs := answeredEvents(t); len(evs) != 1 {
+		t.Fatalf("answered events = %d", len(evs))
+	}
+
+	// A successor written by hand (adopted) fences without writing the old
+	// note after it.
+	g := newDecisionFake("task-85", StatusInProgress, "")
+	ga := askCard(t, g, workerEnv("task-85"), `{"question":"Deploy the hotfix?","class":4,"options":[{"label":"Deploy"},{"label":"Wait"}]}`)
+	g.set(func(g *decisionFake) { g.noteErr = errors.New("bd is down") })
+	_, _ = answerNeedsMeBy(g.promptEnv(), "task-85", "o1", "", ga.DecisionID+"@1", "human", "cli", "", -1)
+	g.set(func(g *decisionFake) { g.noteErr = nil; g.bead.Status = StatusNeedsMe })
+	g.appendRaw("QUESTION: Roll back the canary?\nOPTIONS:\n1. Roll back\n2. Keep\nCLASS: 4 — canary")
+	gb, _, _ := g.snapshot()
+	if err := decisionTick(decisionTickEnv{decisionBeadEnv: g.beadEnv(), now: time.Now(), beads: []Bead{gb}}); err != nil {
+		t.Fatal(err)
+	}
+	gb, gnotes, gtold := g.snapshot()
+	if countPrefix(gnotes, "NEEDS_ME ANSWERED:") != 0 || gb.Status != StatusNeedsMe || len(gtold) != 0 {
+		t.Fatalf("notes %q, status %s, told %q", gnotes, gb.Status, gtold)
+	}
+	if got, _ := readDecision("task-85", ga.DecisionID); got.FencedBy == "" || !got.projected() {
+		t.Fatalf("the earlier answer = %+v", got)
+	}
+	if r := onlyOpenDecision(t, "task-85"); r.Question != "Roll back the canary?" {
+		t.Fatalf("open = %+v", r)
+	}
+}
+
+// On a worker host (Beads through the desktop's proxy) nothing is recorded
+// or claimed locally: card ask writes the note as before, refuses what the
+// desktop could not hold, and answers are refused.
+func TestDecisionWorkerHostDefersToDesktop(t *testing.T) {
+	isolateDecisions(t)
+	decisionStoreRemote = func() bool { return true }
+	f := newDecisionFake("task-86", StatusInProgress, "")
+	out := askCard(t, f, workerEnv("task-86"), `{"question":"Ship it?","class":3,"options":[{"label":"Ship"},{"label":"Wait"}]}`)
+	if out.Outcome != "noted" || out.DecisionID != "" || len(out.Hash) != 8 || out.Warning == "" {
+		t.Fatalf("worker-host ask = %+v", out)
+	}
+	if b, notes, _ := f.snapshot(); len(notes) != 1 || b.Status != StatusNeedsMe {
+		t.Fatalf("notes %q, status %s", notes, b.Status)
+	}
+	if recs := beadDecisions(t, "task-86"); len(recs) != 0 {
+		t.Fatalf("a worker host recorded decisions: %+v", recs)
+	}
+	_, raw, err := askCardJSON(t, f, workerEnv("task-86"), `{"question":"Approve until noon?","class":3,"options":[{"label":"Yes"},{"label":"No"}],"expires_at":"2099-01-01T00:00:00Z"}`)
+	wantEnvelope(t, err, raw, qmpInvalidRequest, 10)
+	_, err = answerNeedsMeBy(f.promptEnv(), "task-86", "1", "", out.Hash, "human", "cli", "", -1)
+	wantQMP(t, err, qmpNotAuthorized, 14)
+	_, err = answerNeedsMeBy(f.promptEnv(), "task-86", "1", "", out.Hash, "coordinator", "cli", "r", 3)
+	wantQMP(t, err, qmpNotAuthorized, 14)
+	_, _, err = beadQuestion(f.promptEnv(), "task-86")
+	wantQMP(t, err, qmpNotAuthorized, 14)
+	if recs := beadDecisions(t, "task-86"); len(recs) != 0 {
+		t.Fatalf("a refused answer recorded decisions: %+v", recs)
 	}
 }

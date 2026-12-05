@@ -99,6 +99,33 @@ var decisionNow = time.Now
 // decisionGetenv is the environment an actor is stamped from; tests replace it.
 var decisionGetenv = os.Getenv
 
+// decisionStoreRemote reports whether this process runs on a worker host,
+// reaching Beads through the desktop's proxy (docs/design/worker-hosts.md
+// §5): its state directory is not the desktop's, so a decision recorded or
+// claimed here would not be the one the desktop's taps, board and
+// coordinator answer. There, card ask writes only the note (the desktop
+// records the question when it reads it) and record-backed answers are
+// refused: one store is the authority. Tests replace it.
+var decisionStoreRemote = func() bool {
+	for _, k := range []string{"QM_BEADS_TARGET", "QM_BEADS_KEY"} {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return true
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(home, ".config", "qm-worker", "beads-key"))
+	return err == nil
+}
+
+// errDecisionsElsewhere refuses a record-backed step on a worker host.
+func errDecisionsElsewhere(bead string) error {
+	return decisionErr(qmpErr(qmpNotAuthorized, map[string]any{"bead": bead},
+		"this host reaches beads through the desktop's proxy; %s's question is recorded and answered on the desktop, so do it there", bead))
+}
+
 // decisionOption is one option: id is frozen for the decision's life (the
 // asker's, or o1..on), n is its display ordinal.
 type decisionOption struct {
@@ -171,8 +198,10 @@ type decisionAnswer struct {
 
 // decisionRecord is a needs_me question.
 type decisionRecord struct {
-	V              int                     `json:"v"`
-	ID             string                  `json:"id"`
+	V  int    `json:"v"`
+	ID string `json:"id"`
+	// Seq orders the bead's records: one more than the highest before it.
+	Seq            int                     `json:"seq,omitempty"`
 	Rev            int                     `json:"rev"`
 	Kind           string                  `json:"kind"`
 	Bead           string                  `json:"bead"`
@@ -206,13 +235,17 @@ type decisionRecord struct {
 	Reason         string                  `json:"reason,omitempty"`
 	// The note the current rev projects (card asks); adopted records were
 	// already on the bead.
-	Note           string          `json:"note,omitempty"`
-	Anchor         decisionAnchor  `json:"anchor"`
-	ProjectedRev   int             `json:"projected_rev"`
-	ProjectedState string          `json:"projected_state,omitempty"`
-	ProjectedAt    *time.Time      `json:"projected_at,omitempty"`
-	Projection     *decisionSteps  `json:"projection,omitempty"`
-	Answer         *decisionAnswer `json:"answer"`
+	Note           string         `json:"note,omitempty"`
+	Anchor         decisionAnchor `json:"anchor"`
+	ProjectedRev   int            `json:"projected_rev"`
+	ProjectedState string         `json:"projected_state,omitempty"`
+	ProjectedAt    *time.Time     `json:"projected_at,omitempty"`
+	Projection     *decisionSteps `json:"projection,omitempty"`
+	// FencedBy names the record that opened on the bead before this one's
+	// projection finished: what was left of it (status, prompt) was
+	// dropped, so it never acts on the newer question's wait.
+	FencedBy string          `json:"fenced_by,omitempty"`
+	Answer   *decisionAnswer `json:"answer"`
 }
 
 // decisionEvent is one line of a decision's events.jsonl.
@@ -288,15 +321,38 @@ func (r decisionRecord) option(choice string) (decisionOption, error) {
 	return decisionOption{}, decisionErr(qmpErr(qmpInvalidOption, details, "no option %s; the question has %d (%s)", choice, len(r.Options), r.question().Choices()))
 }
 
-// holds reports whether a's notes are still the prefix of notes. The zero
-// anchor (a record written without one) holds everywhere.
-func (a decisionAnchor) holds(notes string) bool {
+// anchorFit is how a read of the bead's notes relates to a record's anchor.
+type anchorFit int
+
+const (
+	// anchorHolds: the anchor's lines are the notes' prefix.
+	anchorHolds anchorFit = iota
+	// anchorBehind: the notes are shorter than the anchor. Under the
+	// bead's lock (a fresh read) that is a rewrite; a read-only view over
+	// a snapshot that may predate the record concludes nothing from it.
+	anchorBehind
+	// anchorRewritten: the notes no longer start with the anchor's lines.
+	anchorRewritten
+)
+
+// fit places notes against a. The zero anchor (a record written without
+// one) holds everywhere.
+func (a decisionAnchor) fit(notes string) anchorFit {
 	if a.Lines == 0 && a.Digest == "" {
-		return true
+		return anchorHolds
 	}
 	lines := noteLines(notes)
-	return len(lines) >= a.Lines && anchorDigest(lines[:a.Lines]) == a.Digest
+	if len(lines) < a.Lines {
+		return anchorBehind
+	}
+	if anchorDigest(lines[:a.Lines]) != a.Digest {
+		return anchorRewritten
+	}
+	return anchorHolds
 }
+
+// holds reports whether a's notes are still the prefix of notes.
+func (a decisionAnchor) holds(notes string) bool { return a.fit(notes) == anchorHolds }
 
 // tailAction is what the notes written after an open record's anchor
 // mean for it.
@@ -306,8 +362,8 @@ const (
 	// tailHolds: nothing new is asked or answered; the record stands,
 	// whatever else was written (a preview, a status line).
 	tailHolds tailAction = iota
-	// tailNewAsk: a later QUESTION/OPTIONS block, or a QUESTION: line in
-	// words, asks something else: a new ask.
+	// tailNewAsk: a later QUESTION/OPTIONS block, a QUESTION: line in
+	// words, or a CRITICAL: escalation asks something else: a new ask.
 	tailNewAsk
 	// tailClosed: an answer or close was written past the record by a
 	// path that bypassed it: the record is history.
@@ -334,7 +390,12 @@ func recordTail(r decisionRecord, notes string) (tailAction, NeedsMeQuestion, bo
 		}
 		return tailHolds, NeedsMeQuestion{}, false
 	}
-	if slices.ContainsFunc(after, func(l string) bool { return strings.HasPrefix(l, "QUESTION:") }) {
+	// A QUESTION: line, or a CRITICAL: escalation, written past the record
+	// asks anew in words: read as a free-text question, it supersedes the
+	// record (and an escalation marks the new one critical).
+	if slices.ContainsFunc(after, func(l string) bool {
+		return strings.HasPrefix(l, "QUESTION:") || strings.HasPrefix(l, "CRITICAL:")
+	}) {
 		if q, ok := parseFreeTextNeedsMeQuestion(notes); ok && q.Hash != r.LegacyHash {
 			return tailNewAsk, q, false
 		}
@@ -546,6 +607,9 @@ func listDecisions(bead string) ([]decisionRecord, error) {
 		out = append(out, *r)
 	}
 	slices.SortStableFunc(out, func(a, b decisionRecord) int {
+		if a.Seq != b.Seq {
+			return a.Seq - b.Seq
+		}
 		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
 			return c
 		}
@@ -657,6 +721,24 @@ func refreshDecisionMarker(bead string) error {
 	return writeAtomicPrivate(path, append(b, '\n'))
 }
 
+// reserveDecision mints an id, reserves its directory, and gives r its id
+// and the bead's next seq.
+func reserveDecision(r *decisionRecord) error {
+	recs, err := listDecisions(r.Bead)
+	if err != nil {
+		return err
+	}
+	id, err := reserveDecisionID(r.Bead)
+	if err != nil {
+		return err
+	}
+	r.ID, r.Seq = id, 1
+	for _, x := range recs {
+		r.Seq = max(r.Seq, x.Seq+1)
+	}
+	return nil
+}
+
 // reserveDecisionID mints an id and reserves its directory.
 func reserveDecisionID(bead string) (string, error) {
 	dir, err := decisionBeadDir(bead)
@@ -687,6 +769,29 @@ func reserveDecisionID(bead string) (string, error) {
 
 // ---------------------------------------------------------------------------
 // Errors
+
+// legacyAmbiguous reports whether r's current hash also named another rev
+// of r, or any other decision on its bead. Two questions can render alike
+// (the same words over a different binding, or the same question asked
+// again), so such a hash cannot say which one an operator read, and a
+// confirmation for one must never land on the other.
+func legacyAmbiguous(recs []decisionRecord, r decisionRecord) bool {
+	for _, x := range recs {
+		for _, v := range x.Revisions {
+			if v.LegacyHash == r.LegacyHash && (x.ID != r.ID || v.Rev != r.Rev) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ambiguousLegacyErr(r decisionRecord) error {
+	return decisionErr(qmpErr(qmpDecisionRevised, map[string]any{
+		"decision": r.ID, "bead": r.Bead, "current_rev": r.Rev, "legacy_hash": r.LegacyHash, "ambiguous": true, "authorization_changed": false,
+	}, "%s's question [%s] reads like an earlier question on the bead, so its hash cannot say which one was read; answer it by id: quartermaster answer %s <option> --question --expect %s",
+		r.Bead, r.LegacyHash, r.Bead, r.ref()))
+}
 
 // decisionErr gives a protocol error its CLI exit status wherever it
 // surfaces (main exits with an exitError's code); its text is the error's.
@@ -886,9 +991,11 @@ type decisionAskResult struct {
 }
 
 // askDecisionLocked applies the ask table to a card ask on b, with the
-// bead's lock held, and saves the records it changed. A new or revised rev
-// is saved unprojected: the caller projects it (note, status, journal).
-func askDecisionLocked(b Bead, s decisionAskSpec, now time.Time) (decisionAskResult, error) {
+// bead's lock held and b freshly read, and saves the records it changed. A
+// new or revised rev is saved unprojected: the caller projects it (note,
+// status, journal). env lets an earlier answer still being recorded land
+// its note before a new question's.
+func askDecisionLocked(env decisionBeadEnv, b Bead, s decisionAskSpec, now time.Time) (decisionAskResult, error) {
 	recs, err := listDecisions(b.ID)
 	if err != nil {
 		return decisionAskResult{}, err
@@ -903,14 +1010,18 @@ func askDecisionLocked(b Bead, s decisionAskSpec, now time.Time) (decisionAskRes
 			return decisionAskResult{}, err
 		}
 	}
+	opened := func() error {
+		if err := reserveDecision(&next); err != nil {
+			return err
+		}
+		return fenceForSuccessorLocked(env, b.ID, next.ID, true, now)
+	}
 	if open != nil && !open.Anchor.holds(b.Notes) {
-		// The notes were rewritten under it: it no longer describes this
-		// bead, whoever asked it.
-		id, err := reserveDecisionID(b.ID)
-		if err != nil {
+		// The notes (read under the lock) were rewritten under it: it no
+		// longer describes this bead, whoever asked it.
+		if err := opened(); err != nil {
 			return decisionAskResult{}, err
 		}
-		next.ID = id
 		supersede(open, &next, qmpSystemActor(decisionRuleNotesMoved), decisionRuleNotesMoved, now)
 		if err := saveSuperseded(open, &next, now); err != nil {
 			return decisionAskResult{}, err
@@ -919,11 +1030,9 @@ func askDecisionLocked(b Bead, s decisionAskSpec, now time.Time) (decisionAskRes
 			Warning: "this replaced an open question whose notes were rewritten; links the operator holds for it now refuse"}, nil
 	}
 	if open == nil {
-		id, err := reserveDecisionID(b.ID)
-		if err != nil {
+		if err := opened(); err != nil {
 			return decisionAskResult{}, err
 		}
-		next.ID = id
 		if err := saveDecision(&next); err != nil {
 			return decisionAskResult{}, err
 		}
@@ -959,16 +1068,70 @@ func askDecisionLocked(b Bead, s decisionAskSpec, now time.Time) (decisionAskRes
 		}
 		return decisionAskResult{Outcome: decisionOutcomeRevised, Decision: revised, Warning: warn}, nil
 	}
-	id, err := reserveDecisionID(b.ID)
-	if err != nil {
+	if err := opened(); err != nil {
 		return decisionAskResult{}, err
 	}
-	next.ID = id
 	supersede(open, &next, s.Asker, decisionOutcomeSuperseded, now)
 	if err := saveSuperseded(open, &next, now); err != nil {
 		return decisionAskResult{}, err
 	}
 	return decisionAskResult{Outcome: decisionOutcomeSuperseded, Decision: next, Previous: open, Warning: warn}, nil
+}
+
+// fenceForSuccessorLocked readies a bead for a new record (successor): an
+// earlier record whose projection is unfinished (an answer claimed while
+// its note failed, an expiry whose note failed) must never act on the new
+// question's wait. When the new question's note is still to be written
+// (writeNotes: a card ask), the earlier note lands first, so the bead's
+// history stays in order; a failure there refuses the ask. What is left
+// (setting the status, prompting the worker) is dropped; the journal keeps
+// an answer.
+func fenceForSuccessorLocked(env decisionBeadEnv, bead, successor string, writeNotes bool, now time.Time) error {
+	recs, err := listDecisions(bead)
+	if err != nil {
+		return err
+	}
+	for i := range recs {
+		r := &recs[i]
+		if r.State == decisionStateOpen || r.projected() || r.ID == successor {
+			continue
+		}
+		if note := pendingCloseNote(*r); writeNotes && note != "" && env.note != nil {
+			if err := r.doStep(decisionStepNote, func() error { return env.note(bead, note) }); err != nil {
+				return fmt.Errorf("%s's earlier question %s is still being recorded on the bead (%v); ask again once it lands", bead, r.ID, err)
+			}
+		}
+		if a := r.Answer; r.State == decisionStateAnswered && a != nil {
+			_ = r.doStep(decisionStepJournal, func() error {
+				return appendJournal(journalRecord{At: now.UTC(), Kind: journalNeedsMe, Bead: bead, Class: a.JournalClass, Text: a.JournalText})
+			})
+			_ = r.doStep(decisionStepEvent, func() error { _, err := qmpEmit(decisionAnsweredEvent(*r, now)); return err })
+		}
+		r.FencedBy = successor
+		if err := markProjected(r, now); err != nil {
+			return err
+		}
+		_ = appendDecisionEvent(*r, decisionEvent{At: now, Kind: "fenced", Rev: r.Rev, SupersededBy: successor})
+	}
+	return nil
+}
+
+// pendingCloseNote is the note an unfinished terminal record still owes the
+// bead.
+func pendingCloseNote(r decisionRecord) string {
+	switch r.State {
+	case decisionStateAnswered:
+		if r.Answer != nil {
+			return r.Answer.Note
+		}
+	case decisionStateExpired:
+		return expiryNote(r)
+	case decisionStateWithdrawn:
+		if r.ClosedBy != nil {
+			return withdrawalNote(r, *r.ClosedBy, r.Reason)
+		}
+	}
+	return ""
 }
 
 // reviseWith is open at its next rev, carrying next's words: same id, same
@@ -1043,6 +1206,8 @@ func liveQuestionLocked(b Bead, now time.Time) (*decisionRecord, error) {
 		return nil, err
 	}
 	open := openDecision(recs)
+	// b is read under the lock, so it is the bead now: notes that no longer
+	// start with the record's anchor (shorter or different) were rewritten.
 	if open != nil && open.Anchor.holds(b.Notes) {
 		settled, closed, err := settleOpenLocked(b, open, now)
 		if err != nil || !closed {
@@ -1089,11 +1254,14 @@ func adoptLocked(b Bead, prev *decisionRecord, q NeedsMeQuestion, structured boo
 		}
 		return &r, nil
 	}
-	id, err := reserveDecisionID(b.ID)
-	if err != nil {
+	if err := reserveDecision(&next); err != nil {
 		return nil, err
 	}
-	next.ID = id
+	// The question being adopted is already on the bead: an earlier
+	// record's unfinished note would land after it, so none is written.
+	if err := fenceForSuccessorLocked(decisionBeadEnv{}, b.ID, next.ID, false, now); err != nil {
+		return nil, err
+	}
 	if prev != nil {
 		rule := decisionRuleAdoption
 		if !prev.Anchor.holds(b.Notes) {
@@ -1114,15 +1282,23 @@ func adoptLocked(b Bead, prev *decisionRecord, q NeedsMeQuestion, structured boo
 	return &next, nil
 }
 
-// liveQuestionRecord takes the bead's lock and returns liveQuestionLocked.
-func liveQuestionRecord(b Bead) (*decisionRecord, error) {
-	var rec *decisionRecord
-	err := withDecisionLock(b.ID, func() error {
+// liveQuestionRecord takes the bead's lock, reads the bead under it, and
+// returns that read and liveQuestionLocked on it: what is adopted is
+// always what the bead says now, never a snapshot an ask overtook.
+func liveQuestionRecord(show func(string) (Bead, error), id string) (Bead, *decisionRecord, error) {
+	var (
+		b   Bead
+		rec *decisionRecord
+	)
+	err := withDecisionLock(id, func() error {
 		var err error
+		if b, err = show(id); err != nil {
+			return err
+		}
 		rec, err = liveQuestionLocked(b, decisionNow())
 		return err
 	})
-	return rec, err
+	return b, rec, err
 }
 
 // questionDecisionView is b's live question read record-first, writing
@@ -1134,7 +1310,7 @@ func questionDecisionView(b Bead) (NeedsMeQuestion, *decisionRecord, bool) {
 		return NeedsMeQuestion{}, nil, false
 	}
 	if recs, err := listDecisions(b.ID); err == nil {
-		if open := openDecision(recs); open != nil && open.Anchor.holds(b.Notes) {
+		if open := openDecision(recs); open != nil && open.Anchor.fit(b.Notes) != anchorRewritten {
 			if act, _, _ := recordTail(*open, b.Notes); act == tailHolds {
 				if open.expired(decisionNow()) {
 					return NeedsMeQuestion{}, open, false // past its deadline: nothing to answer
@@ -1245,15 +1421,18 @@ func (a answerResolution) byID(id string, rev int) (*decisionRecord, error) {
 // or, when it asks nothing, with what became of the question it named.
 func (a answerResolution) byLegacy(legacy string) (*decisionRecord, error) {
 	live := a.live
+	recs, err := listDecisions(a.b.ID)
+	if err != nil {
+		return nil, err
+	}
 	if live != nil && live.LegacyHash == legacy {
 		if live.State != decisionStateOpen {
 			return nil, decisionNotOpenErr(*live)
 		}
+		if legacyAmbiguous(recs, *live) {
+			return nil, ambiguousLegacyErr(*live)
+		}
 		return a.open(live)
-	}
-	recs, err := listDecisions(a.b.ID)
-	if err != nil {
-		return nil, err
 	}
 	if live != nil && live.State == decisionStateOpen {
 		q := live.question()
@@ -1501,8 +1680,14 @@ func expireDecisionLocked(env decisionBeadEnv, r *decisionRecord, now time.Time)
 }
 
 // withdrawDecision is `decision withdraw`: the asker (or the coordinator,
-// or the operator) takes an open question back.
-func withdrawDecision(env decisionBeadEnv, id string, by qmpActor, reason string, now time.Time) (decisionRecord, error) {
+// or the operator) takes an open question back. ctxBead is the bead the
+// invoking process works for (QUARTERMASTER_BEAD), "" outside a worker: a
+// worker may withdraw only its own bead's questions, whatever --by it
+// claims, so an attribution never stands in for the context it runs in.
+func withdrawDecision(env decisionBeadEnv, id string, by qmpActor, ctxBead, reason string, now time.Time) (decisionRecord, error) {
+	if decisionStoreRemote() {
+		return decisionRecord{}, errDecisionsElsewhere(ctxBead)
+	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return decisionRecord{}, decisionErr(qmpErr(qmpInvalidRequest, map[string]any{"field": "reason"}, "--reason is required: say why the question is withdrawn"))
@@ -1526,6 +1711,10 @@ func withdrawDecision(env decisionBeadEnv, id string, by qmpActor, reason string
 		}
 		if r.State != decisionStateOpen {
 			return decisionNotOpenErr(*r)
+		}
+		if ctxBead != "" && r.Bead != ctxBead {
+			return decisionErr(qmpErr(qmpNotAuthorized, map[string]any{"decision": r.ID, "bead": r.Bead, "caller_bead": ctxBead},
+				"this process works for %s, and %s is %s's question; a worker may withdraw only its own bead's questions", ctxBead, r.ref(), r.Bead))
 		}
 		if !r.mayReplace(by) {
 			return decisionErr(qmpErr(qmpNotAuthorized, map[string]any{"decision": r.ID, "asked_by": r.AskedBy},
@@ -1599,10 +1788,12 @@ func decisionTick(env decisionTickEnv) error {
 		if b.Status != StatusNeedsMe || !beadName.MatchString(b.ID) || decisionAdopted(b) {
 			continue
 		}
-		if _, ok := parseTappableNeedsMeQuestion(b.Notes); !ok {
+		if _, ok := parseTappableNeedsMeQuestion(b.Notes); !ok || env.show == nil {
 			continue
 		}
-		if _, err := liveQuestionRecord(b); err != nil {
+		// The pass's read only picks the bead; what is adopted is read
+		// again under the bead's lock.
+		if _, _, err := liveQuestionRecord(env.show, b.ID); err != nil {
 			errs = append(errs, fmt.Errorf("adopting %s's question: %w", b.ID, err))
 		}
 	}
@@ -1634,7 +1825,7 @@ func decisionAdopted(b Bead) bool {
 		return false
 	}
 	open := openDecision(recs)
-	if open == nil || !open.Anchor.holds(b.Notes) {
+	if open == nil || open.Anchor.fit(b.Notes) == anchorRewritten {
 		return false
 	}
 	act, _, _ := recordTail(*open, b.Notes)
@@ -1647,9 +1838,19 @@ func tickBeadLocked(env decisionTickEnv, bead string, b Bead, seen bool, now tim
 		return err
 	}
 	var errs []error
+	latest := ""
+	if n := len(recs); n > 0 {
+		latest = recs[n-1].ID
+	}
 	for i := range recs {
 		r := &recs[i]
 		if !r.needsTick() {
+			continue
+		}
+		if r.State != decisionStateOpen && r.ID != latest {
+			// A newer question opened before this one's projection
+			// finished: what is left never acts on the newer wait.
+			errs = append(errs, fenceForSuccessorLocked(decisionBeadEnv{}, bead, latest, false, now))
 			continue
 		}
 		switch {

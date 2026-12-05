@@ -164,7 +164,8 @@ func decisionWithdrawCmd(env commandEnv, args []string) error {
 		getenv = decisionGetenv
 	}
 	actor := qmpLocalActor(env.Cfg, getenv, *by, qmpViaCLI, stdinTerminal())
-	r, err := withdrawDecision(decisionCmdBeads(), pos[0], actor, *reason, decisionNow().UTC())
+	ctxBead := strings.TrimSpace(getenv("QUARTERMASTER_BEAD"))
+	r, err := withdrawDecision(decisionCmdBeads(), pos[0], actor, ctxBead, *reason, decisionNow().UTC())
 	if err != nil {
 		return qmpExit(err, *jsonOut, env.Stdout)
 	}

@@ -424,11 +424,18 @@ func liveTapQuestion(t Thread) (NeedsMeQuestion, bool) {
 // view, record-first: the bead must still be needs_me and not waiting on a
 // RUN: command, and its question is its open decision record (the question
 // its notes ask is adopted when it has none), so notes written after a
-// question neither take it away nor change its hash.
+// question neither take it away nor change its hash. The bead is read under
+// the decision lock, so what is adopted is what it says now. A question
+// past its deadline, or whose hash also named an earlier question on the
+// bead, is not offered: a link minted from that hash could not say which
+// one the operator read.
 func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
-	b, err := env.show(id)
-	if err != nil {
-		return Bead{}, NeedsMeQuestion{}, err
+	if decisionStoreRemote() {
+		return Bead{}, NeedsMeQuestion{}, errDecisionsElsewhere(id)
+	}
+	b, rec, err := liveQuestionRecord(env.show, id)
+	if err != nil && b.ID == "" {
+		return Bead{}, NeedsMeQuestion{}, err // the bead could not be read
 	}
 	if b.Status != StatusNeedsMe {
 		return b, NeedsMeQuestion{}, fmt.Errorf("the question is gone: %s is %s, not needs_me", id, b.Status)
@@ -437,7 +444,6 @@ func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
 	if pendingCommand(b.Notes) != "" {
 		return b, NeedsMeQuestion{}, gone
 	}
-	rec, err := liveQuestionRecord(b)
 	if err != nil {
 		// Reading must not depend on the store: without it the notes
 		// still say what is asked. An answer claims the record, so
@@ -455,6 +461,11 @@ func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
 		// Past its deadline it is not offered (no confirm page, no
 		// links) even before the ticker expires it.
 		return b, NeedsMeQuestion{}, decisionExpiredErr(*rec)
+	}
+	if recs, err := listDecisions(id); err != nil {
+		return b, NeedsMeQuestion{}, err
+	} else if legacyAmbiguous(recs, *rec) {
+		return b, NeedsMeQuestion{}, ambiguousLegacyErr(*rec)
 	}
 	return b, rec.question(), nil
 }
@@ -583,6 +594,9 @@ func answerQuestionAsOperator(env promptEnv, id, choice, text, expect, via, by s
 	} else if strings.TrimSpace(text) == "" {
 		text = ""
 	}
+	if decisionStoreRemote() {
+		return "", errDecisionsElsewhere(id)
+	}
 	op := env.cfg.operatorName()
 	actor := operatorAnswerActor(env.cfg, via, by)
 	var out answerOutcome
@@ -621,9 +635,6 @@ func answerQuestionAsOperator(env promptEnv, id, choice, text, expect, via, by s
 			note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.N, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via)
 			out.msg = fmt.Sprintf("answered %s: %d %s; the bead is in_progress", id, o.N, o.Label)
 			out.prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", op, via, o.N, o.Label, q.Summary())
-		}
-		if actor.Attestation.Level == qmpAttestDevice {
-			actor.Attestation.ShownRev = r.Rev
 		}
 		ans := decisionAnswer{
 			Rev: r.Rev, Option: o.ID, N: o.N, Label: o.Label, Text: text, By: actor, Via: via, At: now,
@@ -665,6 +676,9 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	if class < 0 || class > 9 {
 		return "", errors.New("--class 0-9 is required when answering a needs_me question autonomously")
 	}
+	if decisionStoreRemote() {
+		return "", errDecisionsElsewhere(id)
+	}
 	var out answerOutcome
 	err := withDecisionLock(id, func() error {
 		b, err := env.show(id)
@@ -679,10 +693,17 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 		if err != nil {
 			return err
 		}
-		if len(r.Options) == 0 {
+		// The agent gate is today's, on the live notes: they must still
+		// end in this question's structured block (a later note, an
+		// escalation or anything ambiguous hides it from agents and
+		// leaves it to the operator), and the record must agree.
+		q, ok := parseNeedsMeQuestion(b.Notes)
+		if !ok || len(r.Options) == 0 {
 			return fmt.Errorf("refusing to auto-answer %s: no structured QUESTION/OPTIONS block", id)
 		}
-		q := r.question()
+		if q.Hash != r.LegacyHash {
+			return fmt.Errorf("the question changed: %s now asks [%s] %s (%s), not [%s]", id, q.Hash, q.Summary(), q.Choices(), r.LegacyHash)
+		}
 		if r.Critical || q.isCritical() {
 			return fmt.Errorf("refusing to auto-answer %s: CRITICAL question requires the user", id)
 		}
