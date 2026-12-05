@@ -149,7 +149,8 @@ Usage:
                 [--not-after T] [--facts-valid-until T] any of these sends a message (msg- id, typed header):
                 [--urgency next_turn|interrupt]        --not-after holds it until the worker is at rest and drops
                 [--key K] [--json]                     it undelivered after T; interrupt steers a native-RPC
-                                                       worker if the steer check passes; message get|cancel <id>
+                                                       worker, or a pi worker whose control socket offers it, if
+                                                       the steer check passes; message get|cancel <id>
   quartermaster prompt <bead>                          the approval prompt the bead's worker is showing, with
                                                        its options and a hash that names it; <bead> quartermaster-exec
                                                        lists the questions the delegated background coordinator's
@@ -448,7 +449,7 @@ func run(args []string) error {
 	by := fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class")
 	notAfterFlag := fs.String("not-after", "", "tell: RFC 3339 time after which the message is dropped undelivered; it is held until the worker is at rest")
 	factsFlag := fs.String("facts-valid-until", "", "tell: RFC 3339 time the message's facts hold until, shown in its header")
-	urgencyFlag := fs.String("urgency", "", "tell: next_turn (the default) or interrupt (steer a native-RPC worker's running turn, if the steer autonomy check passes)")
+	urgencyFlag := fs.String("urgency", "", "tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)")
 	keyFlag := fs.String("key", "", "tell: idempotency key; the same key and message is sent once")
 	pos, err := interspersed(fs, rest)
 	if err != nil {
