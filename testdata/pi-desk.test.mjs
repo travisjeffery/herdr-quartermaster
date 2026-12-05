@@ -83,7 +83,7 @@ describe("desk inbox channel", { concurrency: true }, () => {
       await until(() => f.messages.length === 1);
       const { m, opts } = f.messages[0];
       assert.equal(m.customType, "quartermaster.desk");
-      assert.equal(m.content, "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster context --view desk`.");
+      assert.equal(m.content, deskChannel.notice);
       assert.deepEqual(m.details, { session: f.session, through: cursor(1) });
       assert.equal(opts.triggerTurn, true);
       assert.equal(opts.deliverAs, "followUp");
