@@ -132,7 +132,8 @@ Usage:
                 [--not-after T] [--facts-valid-until T] any of these sends a message (msg- id, typed header):
                 [--urgency next_turn|interrupt]        --not-after holds it until the worker is at rest and drops
                 [--key K] [--json]                     it undelivered after T; interrupt steers a native-RPC
-                                                       worker if the steer check passes; message get|cancel <id>
+                                                       worker, or a pi worker whose control socket offers it, if
+                                                       the steer check passes; message get|cancel <id>
   quartermaster prompt <bead>                          the approval prompt the bead's worker is showing, with
                                                        its options and a hash that names it; <bead> quartermaster-exec
                                                        lists the questions the delegated background coordinator's
