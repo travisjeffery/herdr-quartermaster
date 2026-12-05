@@ -372,15 +372,27 @@ func run(args []string) error {
 	case "distill":
 		return distillCmd(cfg, liveDistillEnv(cfg), rest, os.Stdout)
 	case "coordinator":
+		if c, ok := lookupSubcommand(cmd, rest); ok { // cmdregistry.go
+			return runRegisteredCommand(cfg, h, cmd+" "+rest[0], c, rest[1:])
+		}
 		if len(rest) > 0 && coordinatorSubcommands[rest[0]] {
 			return coordinatorSubCmd(cfg, liveCoordinatorCLIEnv(cfg, h), rest, os.Stdout)
 		}
 	case "desk":
+		if c, ok := lookupSubcommand(cmd, rest); ok { // cmdregistry.go
+			return runRegisteredCommand(cfg, h, cmd+" "+rest[0], c, rest[1:])
+		}
 		if len(rest) > 0 && deskSubcommands[rest[0]] {
 			return deskSubCmd(cfg, liveCoordinatorCLIEnv(cfg, h), rest, os.Stdout)
 		}
 		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 			return errUnknownDeskCommand(rest[0]) // before reply's flags fail to parse
+		}
+	default:
+		// A registered command parses its own flags (cmdregistry.go); none
+		// shares a name with a command below.
+		if c, ok := lookupCommand(cmd); ok {
+			return runRegisteredCommand(cfg, h, cmd, c, rest)
 		}
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)

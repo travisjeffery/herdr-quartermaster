@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "sinks": {},
+  "episodes": {
+    "task-two": {
+      "bead": "task-two",
+      "reason": "needs_me",
+      "prompt_hash": "8dc3d941ba353da6",
+      "detected": "2026-09-24T12:00:00Z",
+      "active": true,
+      "ended": "0001-01-01T00:00:00Z"
+    }
+  }
+}
