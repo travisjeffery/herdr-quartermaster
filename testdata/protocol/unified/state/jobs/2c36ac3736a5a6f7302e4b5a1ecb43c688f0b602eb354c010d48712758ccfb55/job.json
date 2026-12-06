@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "2c36ac3736a5a6f7302e4b5a1ecb43c688f0b602eb354c010d48712758ccfb55",
+  "key": "fixture-canceled-merge",
+  "request": {
+    "verb": "MERGE",
+    "target": "work-0146",
+    "why": "Cancel test",
+    "class": 5,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:14:00Z"
+}

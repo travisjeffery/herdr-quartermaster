@@ -1,0 +1,2395 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+// Pure, lock-free, strict read-only unified run projector over the two durable
+// stores (<state>/delegations/ and <state>/jobs/).
+//
+// Invariants enforced here:
+//   - Zero filesystem writes, lock files, directory creation, or legacy dir
+//     migration; never invokes probeJobEffect or mutating store readers.
+//   - Deterministic URL-safe run_id bijection:
+//       run-g-<12 lowercase hex> <-> dlg-<12 lowercase hex>  (delegations/)
+//       run-v-<64 lowercase hex> <-> <64 lowercase hex>      (jobs/)
+//       run-a-<32 lowercase hex>                             (reserved)
+//   - Strict syntax validation before any storage access; short hex prefixes
+//     are rejected with invalid_request (prefix_disallowed).
+//   - Strict corrupt-record detection: malformed specs, version/id/digest
+//     mismatches, missing/empty events.jsonl, torn JSONL lines, unknown states
+//     or event kinds, illegal transitions, symlinks, non-regular entries, and
+//     corrupt hold records fail closed with a typed corrupt_record error
+//     (qmpUnavailable) rather than being skipped or coerced to queued.
+//   - Orthogonal RunEnvelope axes: authority_grade is always "local_store",
+//     as_of.authoritative is false, lineage is null, authorization splits
+//     chooser/executor/evaluator (never conflating consent with evaluation),
+//     wait kinds are never conflated or inferred from prose, and terminal run
+//     state never overrides an indeterminate effect slot.
+
+const (
+	WorkEnvelopeKindRun     = "run"
+	WorkEnvelopeKindRunList = "run_list"
+
+	WorkRunKindGoal = "goal"
+	WorkRunKindVerb = "verb"
+
+	WorkRunStoreDelegations   = "delegations"
+	WorkRunStoreJobs          = "jobs"
+	WorkRunStoreAuthoritative = "authoritative"
+	WorkRunStoreMulti         = "multi"
+
+	WorkAuthorityLocalStore = "local_store"
+
+	WorkSnapshotBestEffort = "local_best_effort"
+	WorkQualityComplete    = "complete"
+	WorkQualityCorrupt     = "corrupt"
+
+	WorkStateUnknown = "unknown"
+
+	WorkUncertaintyCorruptRecord = "corrupt_record"
+
+	// Wait kinds: strictly orthogonal and never conflated.
+	WorkWaitInputRequired        = "input_required"
+	WorkWaitApprovalRequired     = "approval_required"
+	WorkWaitHumanCommandRequired = "human_command_required"
+	WorkWaitHeld                 = "held"
+	WorkWaitDependency           = "dependency_wait"
+	WorkWaitUnknown              = "unknown"
+
+	// Authorization status values.
+	WorkAuthNotRequired    = "not_required"
+	WorkAuthRequested      = "requested"
+	WorkAuthGrantedAttempt = "granted_attempt"
+	WorkAuthDenied         = "denied"
+	WorkAuthExpired        = "expired"
+	WorkAuthWithdrawn      = "withdrawn"
+	WorkAuthUnknown        = "unknown"
+
+	// Authorization mode values.
+	WorkAuthModeNone         = "none"
+	WorkAuthModeDialAuto     = "dial_auto"
+	WorkAuthModeLocalClaimed = "local_claimed"
+	WorkAuthModeLegacyParked = "legacy_parked_answer"
+	WorkAuthModeHumanReceipt = "human_receipt"
+	WorkAuthModeUnknown      = "unknown"
+
+	// Evaluation states (distinct from chooser consent).
+	WorkEvalNotApplicable  = "not_applicable"
+	WorkEvalPending        = "pending"
+	WorkEvalVerifierPassed = "verifier_passed"
+	WorkEvalVerifierFailed = "verifier_failed"
+	WorkEvalHumanEvaluated = "human_evaluated"
+	WorkEvalExemptProven   = "exempt_proven"
+	WorkEvalHeldUnproven   = "held_unproven"
+
+	// Effect slot states.
+	WorkEffectNotApplicable = "not_applicable"
+	WorkEffectPlanned       = "planned"
+	WorkEffectQueued        = "queued"
+	WorkEffectAdmitted      = "admitted"
+	WorkEffectSucceeded     = "succeeded"
+	WorkEffectFailed        = "failed"
+	WorkEffectSuppressed    = "suppressed"
+	WorkEffectIndeterminate = "indeterminate"
+	WorkEffectDisabled      = "disabled"
+	WorkEffectUnknown       = "unknown"
+
+	// Close-proof status tokens.
+	WorkProofProven    = "proven"
+	WorkProofUnproven  = "unproven"
+	WorkProofUnknown   = "unknown"
+	WorkProofNone      = "none"
+	WorkProofPresent   = "present"
+	WorkVerifierPass   = "pass"
+	WorkVerifierFail   = "fail"
+	WorkVerifierNotRun = "not_run"
+
+	// Result provenance values.
+	WorkProvenanceReplierAsserted = "replier_asserted"
+	WorkProvenanceLegacyOwner     = "legacy_owner_state"
+	WorkProvenanceVerifiedIndep   = "verified_independent"
+
+	// Actor attestation levels and local-store via marker.
+	WorkAttestUnknown = "unknown"
+	WorkViaLocalStore = "local_store"
+
+	workRunMaxSpecBytes      = 1 << 20  // 1 MiB cap for spec/hold JSON files
+	workRunMaxEventsBytes    = 32 << 20 // 32 MiB cap for events.jsonl
+	workRunMaxEventLineBytes = 1 << 20  // 1 MiB cap per JSONL line
+)
+
+// WorkProjectionMode selects caller-appropriate redaction without altering
+// canonical identity or orthogonal state semantics.
+type WorkProjectionMode string
+
+const (
+	WorkProjectionLocal   WorkProjectionMode = "local"
+	WorkProjectionMinimal WorkProjectionMode = "minimal"
+	WorkProjectionAgent   WorkProjectionMode = "agent"
+)
+
+var (
+	workRunCanonicalIDRE    = regexp.MustCompile(`^run-(g-[0-9a-f]{12}|v-[0-9a-f]{64}|a-[0-9a-f]{32})$`)
+	workShortBareHexRE      = regexp.MustCompile(`^[0-9a-f]{1,63}$`)
+	workShortDelegationIDRE = regexp.MustCompile(`^dlg-[0-9a-f]{1,11}$`)
+	workShortRunGoalIDRE    = regexp.MustCompile(`^run-g-[0-9a-f]{1,11}$`)
+	workShortRunVerbIDRE    = regexp.MustCompile(`^run-v-[0-9a-f]{1,63}$`)
+	workShortRunAuthIDRE    = regexp.MustCompile(`^run-a-[0-9a-f]{1,31}$`)
+	workTapURLRE            = regexp.MustCompile(`https?://[^\s"'<>]*/tap/[^\s"'<>]+|(?:\A|[\s("'\[])/tap/[A-Za-z0-9._~%-]+`)
+)
+
+// WorkLegacyRef identifies the backing legacy store record for a run.
+type WorkLegacyRef struct {
+	Store     string `json:"store"`
+	ID        string `json:"id"`
+	AliasUsed bool   `json:"alias_used"`
+}
+
+// WorkRunRef is a syntactically parsed run identifier before storage lookup.
+type WorkRunRef struct {
+	CanonicalID string
+	Kind        string
+	Store       string
+	NativeID    string
+	LegacyRef   *WorkLegacyRef
+}
+
+// WorkRunLineage holds owner-assigned sub-run nesting linkage. On stores that
+// do not persist parent linkage, reads always emit nil (JSON null).
+type WorkRunLineage struct {
+	ParentRunID       string `json:"parent_run_id"`
+	RootRunID         string `json:"root_run_id"`
+	Depth             int    `json:"depth"`
+	Slot              string `json:"slot,omitempty"`
+	TriggerDecisionID string `json:"trigger_decision_id,omitempty"`
+	TriggerReceiptID  string `json:"trigger_receipt_id,omitempty"`
+	TriggerSlotID     string `json:"trigger_slot_id,omitempty"`
+}
+
+// WorkWait describes why an active run is waiting, separating in-band
+// clarification, out-of-band human approval, human commands, holds, and
+// dependency waits.
+type WorkWait struct {
+	Kind         string     `json:"kind"`
+	DecisionID   string     `json:"decision_id,omitempty"`
+	ObligationID string     `json:"obligation_id,omitempty"`
+	Rev          int        `json:"rev,omitempty"`
+	Class        *int       `json:"class,omitempty"`
+	Critical     *bool      `json:"critical,omitempty"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+	ReviewURL    string     `json:"review_url,omitempty"`
+	Holder       string     `json:"holder,omitempty"`
+	TargetHash   string     `json:"target_hash,omitempty"`
+}
+
+// WorkObligation is an independent human command obligation (e.g. RUN:).
+type WorkObligation struct {
+	ObligationID  string     `json:"obligation_id"`
+	Kind          string     `json:"kind"`
+	State         string     `json:"state"`
+	CommandDigest string     `json:"command_digest,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	ResolvedAt    *time.Time `json:"resolved_at,omitempty"`
+}
+
+// WorkActorAttestView is the sanitized attestation summary carried on an actor.
+type WorkActorAttestView struct {
+	Level string `json:"level"`
+	Via   string `json:"via,omitempty"`
+}
+
+// WorkActorSummary identifies an actor role (chooser, executor, or evaluator).
+type WorkActorSummary struct {
+	Kind        string              `json:"kind"`
+	Name        string              `json:"name,omitempty"`
+	Attestation WorkActorAttestView `json:"attestation"`
+}
+
+// WorkAuthorization separates consent to attempt (chooser), execution
+// (executor), and acceptance evaluation (evaluator).
+type WorkAuthorization struct {
+	Status          string            `json:"status"`
+	Mode            string            `json:"mode"`
+	DecisionID      *string           `json:"decision_id"`
+	ReceiptID       *string           `json:"receipt_id"`
+	Chooser         *WorkActorSummary `json:"chooser"`
+	Executor        *WorkActorSummary `json:"executor"`
+	Evaluator       *WorkActorSummary `json:"evaluator"`
+	EvaluationState string            `json:"evaluation_state"`
+	UseUntil        *time.Time        `json:"use_until"`
+	Holds           []string          `json:"holds"`
+}
+
+// WorkEffectEvidence holds structured non-prose target state recorded with a
+// succeeded effect slot.
+type WorkEffectEvidence struct {
+	BeadStatus string `json:"bead_status,omitempty"`
+	PRState    string `json:"pr_state,omitempty"`
+	Checks     string `json:"checks,omitempty"`
+	Head       string `json:"head,omitempty"`
+}
+
+// WorkEffectSlot tracks one external effect slot independently of run state.
+type WorkEffectSlot struct {
+	SlotID     string              `json:"slot_id"`
+	Kind       string              `json:"kind"`
+	Target     string              `json:"target,omitempty"`
+	Head       string              `json:"head,omitempty"`
+	Attempt    int                 `json:"attempt"`
+	ReceiptID  *string             `json:"receipt_id"`
+	UseUntil   *time.Time          `json:"use_until"`
+	State      string              `json:"state"`
+	Provenance string              `json:"provenance"`
+	Evidence   *WorkEffectEvidence `json:"evidence"`
+}
+
+// WorkCloseProof records positive-proof evidence for CLOSE runs.
+type WorkCloseProof struct {
+	OwnCompletedPR           string   `json:"own_completed_pr"`
+	MergedAtBoundHead        string   `json:"merged_at_bound_head"`
+	RemainingWork            string   `json:"remaining_work"`
+	CleanHoldsAndObligations string   `json:"clean_holds_and_obligations"`
+	Verifier                 string   `json:"verifier"`
+	MissingProof             []string `json:"missing_proof"`
+}
+
+// WorkResultEnvelope is the terminal outcome payload carried by a finished run.
+type WorkResultEnvelope struct {
+	Outcome        string            `json:"outcome"`
+	Provenance     string            `json:"provenance"`
+	Revision       int               `json:"revision"`
+	Summary        string            `json:"summary,omitempty"`
+	Beads          []string          `json:"beads,omitempty"`
+	Changes        []RunChange       `json:"changes,omitempty"`
+	Artifacts      []RunArtifact     `json:"artifacts,omitempty"`
+	OpenDecisions  []string          `json:"open_decisions,omitempty"`
+	NothingChanged bool              `json:"nothing_changed,omitempty"`
+	Next           []string          `json:"next,omitempty"`
+	Error          string            `json:"error,omitempty"`
+	Verified       []RunVerification `json:"verified,omitempty"`
+}
+
+// WorkUncertainty signals that history completeness or integrity is unproven.
+type WorkUncertainty struct {
+	Code                         string `json:"code"`
+	AuthoritativeNegativeAllowed bool   `json:"authoritative_negative_allowed"`
+	Reason                       string `json:"reason,omitempty"`
+}
+
+// WorkAsOf records the observation point and authority guarantees.
+type WorkAsOf struct {
+	Store         string           `json:"store"`
+	Position      *string          `json:"position"`
+	Quality       string           `json:"quality"`
+	ObservedAt    time.Time        `json:"observed_at"`
+	Authoritative bool             `json:"authoritative"`
+	Uncertainty   *WorkUncertainty `json:"uncertainty"`
+}
+
+// WorkRunEnvelope is the unified qmp/1-extended observation of a single run.
+type WorkRunEnvelope struct {
+	V                   int                 `json:"v"`
+	Kind                string              `json:"kind"`
+	RunID               string              `json:"run_id"`
+	RunKind             string              `json:"run_kind"`
+	Verb                string              `json:"verb,omitempty"`
+	LegacyRef           WorkLegacyRef       `json:"legacy_ref"`
+	InstallationLineage string              `json:"installation_lineage"`
+	AuthorityGrade      string              `json:"authority_grade"`
+	State               string              `json:"state"`
+	Terminal            bool                `json:"terminal"`
+	Canceled            bool                `json:"canceled"`
+	Bead                string              `json:"bead,omitempty"`
+	Wait                *WorkWait           `json:"wait"`
+	Obligations         []WorkObligation    `json:"obligations"`
+	Authorization       WorkAuthorization   `json:"authorization"`
+	Effects             []WorkEffectSlot    `json:"effects"`
+	CloseProof          *WorkCloseProof     `json:"close_proof"`
+	Result              *WorkResultEnvelope `json:"result"`
+	Lineage             *WorkRunLineage     `json:"lineage"`
+	AsOf                WorkAsOf            `json:"as_of"`
+	CreatedAt           *time.Time          `json:"created_at"`
+	UpdatedAt           *time.Time          `json:"updated_at"`
+	FinishedAt          *time.Time          `json:"finished_at"`
+	Redactions          []string            `json:"redactions"`
+}
+
+// WorkCorruptDiagnostic describes one corrupt or unreadable store record.
+type WorkCorruptDiagnostic struct {
+	Code     string `json:"code"`
+	Store    string `json:"store"`
+	RunID    string `json:"run_id,omitempty"`
+	NativeID string `json:"native_id,omitempty"`
+	File     string `json:"file,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Reason   string `json:"reason"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+// WorkRunListEnvelope is the unified qmp/1-extended list snapshot over both stores.
+type WorkRunListEnvelope struct {
+	V                   int                     `json:"v"`
+	Kind                string                  `json:"kind"`
+	InstallationLineage string                  `json:"installation_lineage"`
+	AuthorityGrade      string                  `json:"authority_grade"`
+	SnapshotQuality     string                  `json:"snapshot_quality"`
+	Runs                []WorkRunEnvelope       `json:"runs"`
+	Diagnostics         []WorkCorruptDiagnostic `json:"diagnostics,omitempty"`
+	AsOf                WorkAsOf                `json:"as_of"`
+	Redactions          []string                `json:"redactions"`
+}
+
+// WorkRunOptions configures pure read-only projection.
+type WorkRunOptions struct {
+	StateDir            string
+	Now                 time.Time
+	InstallationLineage string
+	Projection          WorkProjectionMode
+	BeadScope           string
+	InboxURL            string
+	Diagnostic          bool
+}
+
+// WorkRunListFilter narrows a ListRuns projection.
+type WorkRunListFilter struct {
+	Kind       string
+	State      string
+	ActiveOnly bool
+	Bead       string
+	Limit      int
+}
+
+// WorkCorruptRecordError is a typed error surfaced whenever a backing store
+// spec, event log, hold file, or directory entry fails strict validation. It
+// unwraps to a qmpUnavailable (*qmpError) so CLI, HTTP, and MCP adapters map
+// it uniformly to 503 / exit 15 without leaking host filesystem paths.
+type WorkCorruptRecordError struct {
+	Code        string
+	Store       string
+	RunID       string
+	NativeID    string
+	File        string
+	Line        int
+	Reason      string
+	Detail      string
+	Diagnostics []WorkCorruptDiagnostic
+	qmp         *qmpError
+}
+
+func (e *WorkCorruptRecordError) Error() string {
+	if e.qmp != nil {
+		return e.qmp.Error()
+	}
+	return fmt.Sprintf("%s (%s): %s", e.Code, e.Reason, e.Detail)
+}
+
+func (e *WorkCorruptRecordError) Unwrap() error {
+	return e.qmp
+}
+
+// IsWorkCorruptRecord extracts a typed corrupt-record error from err.
+func IsWorkCorruptRecord(err error) (*WorkCorruptRecordError, bool) {
+	var ce *WorkCorruptRecordError
+	if errors.As(err, &ce) && ce != nil {
+		return ce, true
+	}
+	return nil, false
+}
+
+func newWorkCorruptError(store, runID, nativeID, file string, line int, reason, detail string) *WorkCorruptRecordError {
+	details := map[string]any{
+		"code":   WorkUncertaintyCorruptRecord,
+		"reason": reason,
+	}
+	if store != "" {
+		details["store"] = store
+	}
+	if file != "" {
+		details["file"] = file
+	}
+	if line > 0 {
+		details["line"] = line
+	}
+	msg := fmt.Sprintf("corrupt %s store record (%s)", store, reason)
+	if store == "" {
+		msg = fmt.Sprintf("corrupt store record (%s)", reason)
+	}
+	if detail != "" {
+		msg += ": " + detail
+	}
+	return &WorkCorruptRecordError{
+		Code:     WorkUncertaintyCorruptRecord,
+		Store:    store,
+		RunID:    runID,
+		NativeID: nativeID,
+		File:     file,
+		Line:     line,
+		Reason:   reason,
+		Detail:   detail,
+		Diagnostics: []WorkCorruptDiagnostic{{
+			Code:     WorkUncertaintyCorruptRecord,
+			Store:    store,
+			RunID:    runID,
+			NativeID: nativeID,
+			File:     file,
+			Line:     line,
+			Reason:   reason,
+			Detail:   detail,
+		}},
+		qmp: qmpErr(qmpUnavailable, details, "%s", msg),
+	}
+}
+
+func newWorkCorruptListError(store string, diags []WorkCorruptDiagnostic, scoped bool) *WorkCorruptRecordError {
+	first := diags[0]
+	details := map[string]any{
+		"code":          WorkUncertaintyCorruptRecord,
+		"store":         store,
+		"corrupt_count": len(diags),
+		"reason":        first.Reason,
+	}
+	if !scoped && first.File != "" {
+		details["file"] = first.File
+	}
+	if !scoped && first.Line > 0 {
+		details["line"] = first.Line
+	}
+	return &WorkCorruptRecordError{
+		Code:        WorkUncertaintyCorruptRecord,
+		Store:       store,
+		RunID:       first.RunID,
+		NativeID:    first.NativeID,
+		File:        first.File,
+		Line:        first.Line,
+		Reason:      first.Reason,
+		Detail:      fmt.Sprintf("%d corrupt record(s) detected", len(diags)),
+		Diagnostics: diags,
+		qmp:         qmpErr(qmpUnavailable, details, "corrupt store records detected (%d); refusing partial list", len(diags)),
+	}
+}
+
+// ValidWorkWaitKind reports whether kind is one of the orthogonal wait kinds.
+func ValidWorkWaitKind(kind string) bool {
+	switch kind {
+	case WorkWaitInputRequired,
+		WorkWaitApprovalRequired,
+		WorkWaitHumanCommandRequired,
+		WorkWaitHeld,
+		WorkWaitDependency,
+		WorkWaitUnknown:
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Canonical run_id bijection & parsing
+
+// CanonicalDelegationRunID maps an exact legacy delegation id (dlg-<12hex>)
+// to its canonical run_id (run-g-<12hex>).
+func CanonicalDelegationRunID(delegationID string) (string, error) {
+	if !delegationIDRE.MatchString(delegationID) {
+		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id", "reason": "invalid_delegation_id"},
+			"invalid delegation id %q (want dlg-<12 lowercase hex>)", delegationID)
+	}
+	return "run-g-" + strings.TrimPrefix(delegationID, "dlg-"), nil
+}
+
+// CanonicalJobRunID maps an exact legacy 64-hex job id to its canonical run_id
+// (run-v-<64hex>).
+func CanonicalJobRunID(jobID string) (string, error) {
+	if !jobIDRE.MatchString(jobID) {
+		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id", "reason": "invalid_job_id"},
+			"invalid job id %q (want 64 lowercase hex characters)", jobID)
+	}
+	return "run-v-" + jobID, nil
+}
+
+func isShortWorkPrefix(raw string) bool {
+	return workShortBareHexRE.MatchString(raw) ||
+		workShortDelegationIDRE.MatchString(raw) ||
+		workShortRunGoalIDRE.MatchString(raw) ||
+		workShortRunVerbIDRE.MatchString(raw) ||
+		workShortRunAuthIDRE.MatchString(raw)
+}
+
+func parseCanonicalRef(raw string) (WorkRunRef, bool) {
+	if !workRunCanonicalIDRE.MatchString(raw) {
+		return WorkRunRef{}, false
+	}
+	switch {
+	case strings.HasPrefix(raw, "run-g-"):
+		native := "dlg-" + strings.TrimPrefix(raw, "run-g-")
+		return WorkRunRef{
+			CanonicalID: raw,
+			Kind:        WorkRunKindGoal,
+			Store:       WorkRunStoreDelegations,
+			NativeID:    native,
+			LegacyRef: &WorkLegacyRef{
+				Store:     WorkRunStoreDelegations,
+				ID:        native,
+				AliasUsed: false,
+			},
+		}, true
+	case strings.HasPrefix(raw, "run-v-"):
+		native := strings.TrimPrefix(raw, "run-v-")
+		return WorkRunRef{
+			CanonicalID: raw,
+			Kind:        WorkRunKindVerb,
+			Store:       WorkRunStoreJobs,
+			NativeID:    native,
+			LegacyRef: &WorkLegacyRef{
+				Store:     WorkRunStoreJobs,
+				ID:        native,
+				AliasUsed: false,
+			},
+		}, true
+	case strings.HasPrefix(raw, "run-a-"):
+		return WorkRunRef{
+			CanonicalID: raw,
+			Store:       WorkRunStoreAuthoritative,
+			NativeID:    raw,
+		}, true
+	default:
+		return WorkRunRef{}, false
+	}
+}
+
+// ParseCanonicalRunID validates a canonical run_id ONLY (HTTP /v1 and MCP
+// ingress). Bare legacy ids and short hex prefixes are rejected with
+// invalid_request before any storage lookup.
+func ParseCanonicalRunID(raw string) (WorkRunRef, error) {
+	if ref, ok := parseCanonicalRef(raw); ok {
+		return ref, nil
+	}
+	if delegationIDRE.MatchString(raw) || jobIDRE.MatchString(raw) {
+		return WorkRunRef{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id", "reason": "canonical_run_id_required"},
+			"canonical run_id required (run-g-<12hex>, run-v-<64hex>, or run-a-<32hex>); bare legacy ids are not accepted on this interface")
+	}
+	if isShortWorkPrefix(raw) {
+		return WorkRunRef{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id", "reason": "prefix_disallowed"},
+			"short hex prefixes are not accepted for run_id; pass the full canonical run_id")
+	}
+	return WorkRunRef{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id", "reason": "invalid_format"},
+		"invalid run_id syntax (want run-g-<12hex>, run-v-<64hex>, or run-a-<32hex>)")
+}
+
+// ParseLocalRunID validates either a canonical run_id or an exact bare legacy
+// id (dlg-<12hex> or <64hex>) for local CLI lookup. Short hex prefixes are
+// strictly rejected with invalid_request (prefix_disallowed) before storage I/O.
+func ParseLocalRunID(raw string) (WorkRunRef, error) {
+	if ref, ok := parseCanonicalRef(raw); ok {
+		return ref, nil
+	}
+	if delegationIDRE.MatchString(raw) {
+		canon := "run-g-" + strings.TrimPrefix(raw, "dlg-")
+		return WorkRunRef{
+			CanonicalID: canon,
+			Kind:        WorkRunKindGoal,
+			Store:       WorkRunStoreDelegations,
+			NativeID:    raw,
+			LegacyRef: &WorkLegacyRef{
+				Store:     WorkRunStoreDelegations,
+				ID:        raw,
+				AliasUsed: true,
+			},
+		}, nil
+	}
+	if jobIDRE.MatchString(raw) {
+		canon := "run-v-" + raw
+		return WorkRunRef{
+			CanonicalID: canon,
+			Kind:        WorkRunKindVerb,
+			Store:       WorkRunStoreJobs,
+			NativeID:    raw,
+			LegacyRef: &WorkLegacyRef{
+				Store:     WorkRunStoreJobs,
+				ID:        raw,
+				AliasUsed: true,
+			},
+		}, nil
+	}
+	if isShortWorkPrefix(raw) {
+		return WorkRunRef{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id", "reason": "prefix_disallowed"},
+			"short hex prefixes are not accepted; pass a canonical run_id or full exact legacy id")
+	}
+	return WorkRunRef{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id", "reason": "invalid_format"},
+		"invalid run id syntax (want canonical run_id, exact dlg-<12hex>, or exact 64-hex job id)")
+}
+
+// ---------------------------------------------------------------------------
+// Installation-local lineage (purely read-only, zero file writes)
+
+// WorkInstallationLineage derives an opaque installation-local lineage token
+// for dir (or stateDir() when empty) without creating or modifying any file
+// and without exposing host paths.
+func WorkInstallationLineage(dir string) (string, error) {
+	if dir == "" {
+		dir = stateDir()
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", newWorkCorruptError("", "", "", "", 0, "invalid_state_dir", "could not resolve state directory")
+	}
+	absDir = filepath.Clean(absDir)
+
+	fi, err := os.Stat(absDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		sum := sha256Hex([]byte("qm-installation-lineage-v1\x00missing\x00" + absDir))
+		return "inst-local-" + sum[:16], nil
+	}
+	if err != nil {
+		return "", newWorkCorruptError("", "", "", "", 0, "unreadable_state_dir", "state directory could not be inspected")
+	}
+	if !fi.IsDir() {
+		return "", newWorkCorruptError("", "", "", "", 0, "state_dir_not_directory", "state path is not a directory")
+	}
+	resolved := absDir
+	if r, rerr := filepath.EvalSymlinks(absDir); rerr == nil {
+		resolved = filepath.Clean(r)
+	}
+	var devIno string
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		devIno = fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+	}
+	sum := sha256Hex([]byte("qm-installation-lineage-v1\x00dir\x00" + resolved + "\x00" + devIno))
+	return "inst-local-" + sum[:16], nil
+}
+
+// ---------------------------------------------------------------------------
+// Primary read-only lookup & list entrypoints
+
+// GetRunCanonical looks up a single run strictly by canonical run_id.
+func GetRunCanonical(runID string, opts WorkRunOptions) (WorkRunEnvelope, error) {
+	if err := validateWorkRunOptions(&opts); err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	ref, err := ParseCanonicalRunID(runID)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	return getRunByRef(ref, opts)
+}
+
+// GetRunLocal looks up a single run by canonical run_id or exact bare legacy id
+// (dlg-<12hex> or <64hex>), rejecting short hex prefixes with invalid_request.
+func GetRunLocal(ref string, opts WorkRunOptions) (WorkRunEnvelope, error) {
+	if err := validateWorkRunOptions(&opts); err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	parsed, err := ParseLocalRunID(ref)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	return getRunByRef(parsed, opts)
+}
+
+// ListRuns projects runs across both durable stores (or one store when filtered
+// by kind) without taking locks or writing any files. It always sets
+// snapshot_quality to "local_best_effort" and surfaces corrupt records strictly
+// (failing closed by default, or returning flagged diagnostics when
+// opts.Diagnostic is set).
+func ListRuns(filter WorkRunListFilter, opts WorkRunOptions) (WorkRunListEnvelope, error) {
+	if err := validateWorkRunOptions(&opts); err != nil {
+		return WorkRunListEnvelope{}, err
+	}
+	if err := validateWorkRunListFilter(filter); err != nil {
+		return WorkRunListEnvelope{}, err
+	}
+
+	dir, lineage, err := resolveWorkState(opts)
+	if err != nil {
+		return WorkRunListEnvelope{}, err
+	}
+	now := opts.Now.UTC()
+
+	storeName := WorkRunStoreMulti
+	scanDelegations := true
+	scanJobs := true
+	switch filter.Kind {
+	case WorkRunKindGoal:
+		storeName = WorkRunStoreDelegations
+		scanJobs = false
+	case WorkRunKindVerb:
+		storeName = WorkRunStoreJobs
+		scanDelegations = false
+	}
+
+	runs := []WorkRunEnvelope{}
+	var diags []WorkCorruptDiagnostic
+
+	if scanDelegations {
+		dRuns, dDiags := listDelegationRunsStrict(dir, lineage, opts, now)
+		runs = append(runs, dRuns...)
+		diags = append(diags, dDiags...)
+	}
+	if scanJobs {
+		jRuns, jDiags := listJobRunsStrict(dir, lineage, opts, now)
+		runs = append(runs, jRuns...)
+		diags = append(diags, jDiags...)
+	}
+
+	if len(diags) > 0 {
+		sortWorkDiagnostics(diags)
+		if !opts.Diagnostic {
+			return WorkRunListEnvelope{}, newWorkCorruptListError(storeName, diags, opts.BeadScope != "")
+		}
+		if opts.BeadScope != "" {
+			diags = sanitizeScopedDiagnostics(diags)
+		}
+	}
+
+	// Filter before sorting and limiting so out-of-scope or non-matching entries
+	// never affect counts or ordering.
+	filtered := runs[:0]
+	for _, r := range runs {
+		if opts.BeadScope != "" && r.Bead != opts.BeadScope {
+			continue
+		}
+		if filter.Bead != "" && r.Bead != filter.Bead {
+			continue
+		}
+		if filter.State != "" && r.State != filter.State {
+			continue
+		}
+		if filter.ActiveOnly && r.Terminal {
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	runs = filtered
+
+	sort.Slice(runs, func(i, j int) bool {
+		ci := timeValue(runs[i].CreatedAt)
+		cj := timeValue(runs[j].CreatedAt)
+		if !ci.Equal(cj) {
+			return ci.After(cj)
+		}
+		return runs[i].RunID > runs[j].RunID
+	})
+	if filter.Limit > 0 && len(runs) > filter.Limit {
+		runs = runs[:filter.Limit]
+	}
+
+	redactions := collectListRedactions(runs, opts.Projection)
+	asOf := WorkAsOf{
+		Store:         storeName,
+		Position:      nil,
+		Quality:       WorkSnapshotBestEffort,
+		ObservedAt:    now,
+		Authoritative: false,
+		Uncertainty:   nil,
+	}
+	if len(diags) > 0 {
+		asOf.Quality = WorkQualityCorrupt
+		asOf.Uncertainty = &WorkUncertainty{
+			Code:                         WorkUncertaintyCorruptRecord,
+			AuthoritativeNegativeAllowed: false,
+			Reason:                       "corrupt_records_detected",
+		}
+	}
+
+	return WorkRunListEnvelope{
+		V:                   qmpVersion,
+		Kind:                WorkEnvelopeKindRunList,
+		InstallationLineage: lineage,
+		AuthorityGrade:      WorkAuthorityLocalStore,
+		SnapshotQuality:     WorkSnapshotBestEffort,
+		Runs:                runs,
+		Diagnostics:         diags,
+		AsOf:                asOf,
+		Redactions:          redactions,
+	}, nil
+}
+
+func getRunByRef(ref WorkRunRef, opts WorkRunOptions) (WorkRunEnvelope, error) {
+	if ref.Store == WorkRunStoreAuthoritative {
+		// Reserved run-a-* namespace is syntactically valid; no v2 store exists
+		// on local_store baseline, so return uniform not_found with zero I/O.
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+	}
+
+	dir, lineage, err := resolveWorkState(opts)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	now := opts.Now.UTC()
+
+	var env WorkRunEnvelope
+	switch ref.Store {
+	case WorkRunStoreDelegations:
+		env, err = readDelegationRunStrict(dir, ref, lineage, opts, now)
+	case WorkRunStoreJobs:
+		env, err = readJobRunStrict(dir, ref, lineage, opts, now)
+	default:
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+	}
+	if err != nil {
+		if ce, ok := IsWorkCorruptRecord(err); ok && opts.Diagnostic {
+			return diagnosticCorruptEnvelope(ref, lineage, opts, now, ce), nil
+		}
+		return WorkRunEnvelope{}, err
+	}
+	if opts.BeadScope != "" && env.Bead != opts.BeadScope {
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+	}
+	return env, nil
+}
+
+func validateWorkRunOptions(opts *WorkRunOptions) error {
+	if opts.Now.IsZero() {
+		opts.Now = time.Now().UTC()
+	} else {
+		opts.Now = opts.Now.UTC()
+	}
+	if opts.Projection == "" {
+		opts.Projection = WorkProjectionLocal
+	}
+	switch opts.Projection {
+	case WorkProjectionLocal, WorkProjectionMinimal, WorkProjectionAgent:
+	default:
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "projection"},
+			"unknown projection mode %q (want local, minimal, or agent)", opts.Projection)
+	}
+	if opts.BeadScope != "" && !beadName.MatchString(opts.BeadScope) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "bead_scope"},
+			"invalid bead scope %q", opts.BeadScope)
+	}
+	if opts.InboxURL != "" {
+		if err := validateWorkInboxURL(opts.InboxURL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateWorkRunListFilter(f WorkRunListFilter) error {
+	if f.Kind != "" && f.Kind != WorkRunKindGoal && f.Kind != WorkRunKindVerb {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "kind", "allowed": []string{WorkRunKindGoal, WorkRunKindVerb}},
+			"invalid run kind filter %q (want goal or verb)", f.Kind)
+	}
+	if f.State != "" && !validDelegationState(f.State) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "state"},
+			"invalid run state filter %q", f.State)
+	}
+	if f.Bead != "" && !beadName.MatchString(f.Bead) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"},
+			"invalid bead filter %q", f.Bead)
+	}
+	if f.Limit < 0 {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "limit"},
+			"limit must be non-negative")
+	}
+	return nil
+}
+
+func validateWorkInboxURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "inbox_url"},
+			"inbox_url must be a non-secret http or https URL without credentials")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "inbox_url"},
+			"inbox_url must not carry query or fragment parameters")
+	}
+	lowerPath := strings.ToLower(u.Path)
+	if strings.Contains(lowerPath, "/tap/") || strings.HasSuffix(lowerPath, "/tap") {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "inbox_url"},
+			"inbox_url must never be a /tap/ bearer link")
+	}
+	return nil
+}
+
+func resolveWorkState(opts WorkRunOptions) (dir, lineage string, err error) {
+	dir = opts.StateDir
+	if dir == "" {
+		dir = stateDir()
+	}
+	derived, err := WorkInstallationLineage(dir)
+	if err != nil {
+		return "", "", err
+	}
+	if opts.InstallationLineage != "" {
+		lineage = opts.InstallationLineage
+	} else {
+		lineage = derived
+	}
+	return dir, lineage, nil
+}
+
+// ---------------------------------------------------------------------------
+// Strict read-only filesystem primitives (zero writes, zero symlink follow,
+// zero FIFO blocking)
+
+func checkStrictStoreDir(path, store string) (exists bool, err error) {
+	fi, lerr := os.Lstat(path)
+	if errors.Is(lerr, fs.ErrNotExist) {
+		return false, nil
+	}
+	if lerr != nil {
+		return false, newWorkCorruptError(store, "", "", store, 0, "unreadable_store_dir", "store directory could not be inspected")
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return false, newWorkCorruptError(store, "", "", store, 0, "store_not_directory", "store path is not a regular directory")
+	}
+	return true, nil
+}
+
+func checkStrictRunDir(path, store, runID, nativeID string) (exists bool, err error) {
+	fi, lerr := os.Lstat(path)
+	if errors.Is(lerr, fs.ErrNotExist) {
+		return false, nil
+	}
+	if lerr != nil {
+		return false, newWorkCorruptError(store, runID, nativeID, nativeID, 0, "unreadable_dir", "run directory could not be inspected")
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return false, newWorkCorruptError(store, runID, nativeID, nativeID, 0, "non_directory_entry", "run entry is a symlink or non-directory")
+	}
+	return true, nil
+}
+
+func readRegularFileStrict(path string, maxBytes int64, store, runID, nativeID, relFile string) (data []byte, exists bool, err error) {
+	fi, lerr := os.Lstat(path)
+	if errors.Is(lerr, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if lerr != nil {
+		return nil, false, newWorkCorruptError(store, runID, nativeID, relFile, 0, "unreadable_file", "file could not be inspected")
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, true, newWorkCorruptError(store, runID, nativeID, relFile, 0, "non_regular_file", "expected regular file, found symlink or special file")
+	}
+	f, oerr := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if oerr != nil {
+		if errors.Is(oerr, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		if errors.Is(oerr, syscall.ELOOP) {
+			return nil, true, newWorkCorruptError(store, runID, nativeID, relFile, 0, "non_regular_file", "symlink refused")
+		}
+		return nil, true, newWorkCorruptError(store, runID, nativeID, relFile, 0, "unreadable_file", "file could not be opened read-only")
+	}
+	defer f.Close()
+
+	sfi, serr := f.Stat()
+	if serr != nil {
+		return nil, true, newWorkCorruptError(store, runID, nativeID, relFile, 0, "unreadable_file", "opened file stat failed")
+	}
+	if !sfi.Mode().IsRegular() {
+		return nil, true, newWorkCorruptError(store, runID, nativeID, relFile, 0, "non_regular_file", "opened entry is not a regular file")
+	}
+
+	b, rerr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if rerr != nil {
+		return nil, true, newWorkCorruptError(store, runID, nativeID, relFile, 0, "unreadable_file", "file read failed")
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, true, newWorkCorruptError(store, runID, nativeID, relFile, 0, "file_too_large", "file exceeds maximum allowed size")
+	}
+	return b, true, nil
+}
+
+func validateStrictJSONObjectBytes(raw []byte, store, runID, nativeID, relFile string, line int, syntaxReason string) ([]byte, error) {
+	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		return nil, newWorkCorruptError(store, runID, nativeID, relFile, line, "invalid_utf8", "record contains invalid UTF-8 or NUL bytes")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return nil, newWorkCorruptError(store, runID, nativeID, relFile, line, syntaxReason, "record is not a valid JSON object")
+	}
+	return trimmed, nil
+}
+
+// ---------------------------------------------------------------------------
+// Strict delegation store projection (run-g-*)
+
+func listDelegationRunsStrict(stateRoot, lineage string, opts WorkRunOptions, now time.Time) ([]WorkRunEnvelope, []WorkCorruptDiagnostic) {
+	dRoot := filepath.Join(stateRoot, "delegations")
+	exists, err := checkStrictStoreDir(dRoot, WorkRunStoreDelegations)
+	if err != nil {
+		if ce, ok := IsWorkCorruptRecord(err); ok {
+			return nil, ce.Diagnostics
+		}
+		return nil, nil
+	}
+	if !exists {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(dRoot)
+	if err != nil {
+		ce := newWorkCorruptError(WorkRunStoreDelegations, "", "", "delegations", 0, "unreadable_store_dir", "could not list delegations directory")
+		return nil, ce.Diagnostics
+	}
+
+	var runs []WorkRunEnvelope
+	var diags []WorkCorruptDiagnostic
+	for _, entry := range entries {
+		name := entry.Name()
+		if !delegationIDRE.MatchString(name) {
+			continue
+		}
+		canon := "run-g-" + strings.TrimPrefix(name, "dlg-")
+		ref := WorkRunRef{
+			CanonicalID: canon,
+			Kind:        WorkRunKindGoal,
+			Store:       WorkRunStoreDelegations,
+			NativeID:    name,
+			LegacyRef: &WorkLegacyRef{
+				Store:     WorkRunStoreDelegations,
+				ID:        name,
+				AliasUsed: false,
+			},
+		}
+		env, rerr := readDelegationRunStrict(stateRoot, ref, lineage, opts, now)
+		if rerr != nil {
+			if ce, ok := IsWorkCorruptRecord(rerr); ok {
+				diags = append(diags, ce.Diagnostics...)
+				continue
+			}
+			// A valid spec whose bead lies outside BeadScope is filtered before
+			// reading events (readDelegationRunStrict returns qmpNotFound).
+			if qe, ok := asQMPError(rerr); ok && qe.Code == qmpNotFound {
+				continue
+			}
+			ce := newWorkCorruptError(WorkRunStoreDelegations, canon, name, name, 0, "unreadable_record", "delegation could not be read")
+			diags = append(diags, ce.Diagnostics...)
+			continue
+		}
+		runs = append(runs, env)
+	}
+	return runs, diags
+}
+
+func readDelegationRunStrict(stateRoot string, ref WorkRunRef, lineage string, opts WorkRunOptions, now time.Time) (WorkRunEnvelope, error) {
+	dRoot := filepath.Join(stateRoot, "delegations")
+	storeExists, err := checkStrictStoreDir(dRoot, WorkRunStoreDelegations)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	if !storeExists {
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+	}
+
+	runDir := filepath.Join(dRoot, ref.NativeID)
+	dirExists, err := checkStrictRunDir(runDir, WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	if !dirExists {
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+	}
+
+	specBytes, specExists, err := readRegularFileStrict(
+		filepath.Join(runDir, "spec.json"),
+		workRunMaxSpecBytes,
+		WorkRunStoreDelegations,
+		ref.CanonicalID,
+		ref.NativeID,
+		"spec.json",
+	)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	if !specExists {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "missing_spec", "delegation directory has no spec.json")
+	}
+
+	trimmedSpec, err := validateStrictJSONObjectBytes(specBytes, WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_json")
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	var spec DelegationSpec
+	if err := json.Unmarshal(trimmedSpec, &spec); err != nil {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_json", "spec.json failed JSON decode")
+	}
+	if spec.Version != delegationSchemaVersion {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "unsupported_spec_version", fmt.Sprintf("unsupported spec version %d", spec.Version))
+	}
+	if spec.ID != ref.NativeID {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "spec_id_mismatch", "spec.json id does not match directory")
+	}
+	if strings.TrimSpace(spec.Goal) == "" {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_goal", "spec.json goal is empty")
+	}
+	if spec.Bead != "" && !beadName.MatchString(spec.Bead) {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_bead", "spec.json bead id is invalid")
+	}
+	if spec.Key != "" && (!delegationKeyRE.MatchString(spec.Key) || strings.Contains(spec.Key, "..")) {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_key", "spec.json idempotency key is invalid")
+	}
+	if spec.CreatedAt.IsZero() {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "missing_created_at", "spec.json created_at is zero")
+	}
+
+	// Enforce BeadScope before reading foreign events/holds so out-of-scope runs
+	// never leak corruption or existence.
+	if opts.BeadScope != "" && spec.Bead != opts.BeadScope {
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+	}
+
+	eventsBytes, eventsExists, err := readRegularFileStrict(
+		filepath.Join(runDir, "events.jsonl"),
+		workRunMaxEventsBytes,
+		WorkRunStoreDelegations,
+		ref.CanonicalID,
+		ref.NativeID,
+		"events.jsonl",
+	)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	if !eventsExists {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "events.jsonl", 0, "missing_events", "events.jsonl is missing; refusing queued fallback")
+	}
+
+	folded, err := foldDelegationEventsStrict(spec, eventsBytes, ref.CanonicalID)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+
+	var holds []string
+	if spec.Bead != "" {
+		hold, hasHold, herr := readHoldStrict(stateRoot, spec.Bead, ref.CanonicalID, ref.NativeID)
+		if herr != nil {
+			return WorkRunEnvelope{}, herr
+		}
+		if hasHold && hold.Bead == spec.Bead {
+			holds = []string{"hold:" + spec.Bead}
+		}
+	}
+	if holds == nil {
+		holds = []string{}
+	}
+
+	return projectDelegationEnvelope(spec, folded, ref, lineage, holds, opts, now), nil
+}
+
+type foldedDelegationStrict struct {
+	state      string
+	terminal   bool
+	canceled   bool
+	summary    string
+	beads      []string
+	errText    string
+	result     *RunResult
+	revision   int
+	updatedAt  time.Time
+	finishedAt *time.Time
+}
+
+func foldDelegationEventsStrict(spec DelegationSpec, raw []byte, runID string) (foldedDelegationStrict, error) {
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 0, 64<<10), workRunMaxEventLineBytes)
+
+	var out foldedDelegationStrict
+	out.updatedAt = spec.CreatedAt.UTC()
+	seenState := false
+	lineNo := 0
+
+	for sc.Scan() {
+		lineNo++
+		line := sc.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		trimmed, err := validateStrictJSONObjectBytes(line, WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "corrupt_event_line")
+		if err != nil {
+			return foldedDelegationStrict{}, err
+		}
+		var e DelegationEvent
+		if err := json.Unmarshal(trimmed, &e); err != nil {
+			return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "corrupt_event_line", "malformed delegation event JSON")
+		}
+		if e.At.IsZero() {
+			return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "missing_event_timestamp", "event timestamp is missing")
+		}
+
+		if e.State != "" {
+			if !validDelegationState(e.State) {
+				return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "unknown_event_state", fmt.Sprintf("unrecognized delegation state %q", e.State))
+			}
+			if e.Notified || e.Amended {
+				return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "ambiguous_event_record", "state event also sets notified or amended marker")
+			}
+			if out.terminal {
+				return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition_after_terminal", "state transition recorded after terminal state")
+			}
+			if !seenState && e.State != DelegationQueued {
+				return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", fmt.Sprintf("first delegation event must be queued, got %q", e.State))
+			}
+			if seenState && e.State == DelegationQueued {
+				return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", "duplicate queued transition")
+			}
+			if e.Canceled && e.State != DelegationBlocked {
+				return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "invalid_cancel_state", "canceled flag requires blocked state")
+			}
+			if e.Result != nil && (!delegationTerminal(e.State) || e.Canceled || e.Result.Outcome != e.State) {
+				return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "invalid_event_result", "result payload inconsistent with delegation state")
+			}
+
+			seenState = true
+			out.state = e.State
+			out.updatedAt = e.At.UTC()
+			if e.Summary != "" {
+				out.summary = e.Summary
+			}
+			if len(e.Beads) > 0 {
+				out.beads = slices.Clone(e.Beads)
+			}
+			out.errText = e.Error
+			if delegationTerminal(e.State) {
+				out.terminal = true
+				out.canceled = e.Canceled && e.State == DelegationBlocked
+				at := e.At.UTC()
+				out.finishedAt = &at
+				out.revision = 1
+				if e.Result != nil {
+					out.result = cloneRunResult(e.Result)
+				}
+			}
+			continue
+		}
+
+		// Marker record (no state): must be exclusively notified or amended.
+		if e.Canceled || (e.Notified == e.Amended) {
+			return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "invalid_event_marker", "event has neither valid state nor exclusive marker")
+		}
+		if e.Notified {
+			if !out.terminal {
+				return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "notified_before_terminal", "notified marker recorded before terminal state")
+			}
+			continue
+		}
+		// Amended marker.
+		if !out.terminal || out.canceled || e.Result == nil || e.Result.Outcome != out.state {
+			return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo, "invalid_amend_event", "amend event invalid for current delegation state")
+		}
+		r := cloneRunResult(e.Result)
+		out.result = r
+		out.summary = r.Summary
+		out.beads = slices.Clone(r.Beads)
+		out.errText = r.Error
+		out.revision++
+		out.updatedAt = e.At.UTC()
+	}
+
+	if err := sc.Err(); err != nil {
+		reason := "corrupt_event_line"
+		if errors.Is(err, bufio.ErrTooLong) {
+			reason = "event_line_too_long"
+		}
+		return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", lineNo+1, reason, "events.jsonl scan failed")
+	}
+	if !seenState {
+		return foldedDelegationStrict{}, newWorkCorruptError(WorkRunStoreDelegations, runID, spec.ID, "events.jsonl", 0, "missing_events", "events.jsonl contains no valid state events; refusing queued fallback")
+	}
+	return out, nil
+}
+
+func projectDelegationEnvelope(
+	spec DelegationSpec,
+	f foldedDelegationStrict,
+	ref WorkRunRef,
+	lineage string,
+	holds []string,
+	opts WorkRunOptions,
+	now time.Time,
+) WorkRunEnvelope {
+	redactions := newRedactionTracker(opts.Projection)
+
+	var wait *WorkWait
+	authStatus := WorkAuthNotRequired
+	authMode := WorkAuthModeNone
+	if f.state == DelegationParked {
+		// Delegation events store only untrusted prose summaries, never a typed
+		// wait kind or obligation. Never scrape prose to infer wait kind.
+		wait = &WorkWait{Kind: WorkWaitUnknown}
+		authStatus = WorkAuthUnknown
+		authMode = WorkAuthModeUnknown
+	} else if f.canceled {
+		authStatus = WorkAuthWithdrawn
+	}
+
+	var result *WorkResultEnvelope
+	if f.terminal {
+		prov := WorkProvenanceReplierAsserted
+		if f.canceled {
+			prov = WorkProvenanceLegacyOwner
+		}
+		res := &WorkResultEnvelope{
+			Outcome:    f.state,
+			Provenance: prov,
+			Revision:   f.revision,
+		}
+		if f.result != nil {
+			res.Beads = slices.Clone(f.result.Beads)
+			res.OpenDecisions = slices.Clone(f.result.OpenDecisions)
+			res.NothingChanged = f.result.NothingChanged
+			res.Verified = slices.Clone(f.result.Verified)
+			res.Summary = redactions.scrubText(f.result.Summary)
+			res.Error = redactions.scrubText(f.result.Error)
+			res.Next = redactions.scrubTextSlice(f.result.Next)
+			res.Changes = redactions.scrubChanges(f.result.Changes)
+			res.Artifacts = redactions.scrubArtifacts(f.result.Artifacts)
+		} else {
+			res.Beads = slices.Clone(f.beads)
+			res.Summary = redactions.scrubText(f.summary)
+			res.Error = redactions.scrubText(f.errText)
+		}
+		applyResultProjection(res, opts.Projection, redactions)
+		result = res
+	}
+
+	createdAt := spec.CreatedAt.UTC()
+	updatedAt := f.updatedAt.UTC()
+
+	return WorkRunEnvelope{
+		V:                   qmpVersion,
+		Kind:                WorkEnvelopeKindRun,
+		RunID:               ref.CanonicalID,
+		RunKind:             WorkRunKindGoal,
+		LegacyRef:           *ref.LegacyRef,
+		InstallationLineage: lineage,
+		AuthorityGrade:      WorkAuthorityLocalStore,
+		State:               f.state,
+		Terminal:            f.terminal,
+		Canceled:            f.canceled,
+		Bead:                spec.Bead,
+		Wait:                wait,
+		Obligations:         []WorkObligation{},
+		Authorization: WorkAuthorization{
+			Status:     authStatus,
+			Mode:       authMode,
+			DecisionID: nil,
+			ReceiptID:  nil,
+			Chooser:    nil,
+			Executor: &WorkActorSummary{
+				Kind: qmpKindCoordinator,
+				Attestation: WorkActorAttestView{
+					Level: qmpAttestAgent,
+					Via:   WorkViaLocalStore,
+				},
+			},
+			Evaluator:       nil,
+			EvaluationState: WorkEvalNotApplicable,
+			UseUntil:        nil,
+			Holds:           holds,
+		},
+		Effects:    []WorkEffectSlot{},
+		CloseProof: nil,
+		Result:     result,
+		Lineage:    nil,
+		AsOf: WorkAsOf{
+			Store:         WorkRunStoreDelegations,
+			Position:      nil,
+			Quality:       WorkQualityComplete,
+			ObservedAt:    now,
+			Authoritative: false,
+			Uncertainty:   nil,
+		},
+		CreatedAt:  &createdAt,
+		UpdatedAt:  &updatedAt,
+		FinishedAt: f.finishedAt,
+		Redactions: redactions.list(),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Strict job store projection (run-v-*)
+
+func listJobRunsStrict(stateRoot, lineage string, opts WorkRunOptions, now time.Time) ([]WorkRunEnvelope, []WorkCorruptDiagnostic) {
+	jRoot := filepath.Join(stateRoot, "jobs")
+	exists, err := checkStrictStoreDir(jRoot, WorkRunStoreJobs)
+	if err != nil {
+		if ce, ok := IsWorkCorruptRecord(err); ok {
+			return nil, ce.Diagnostics
+		}
+		return nil, nil
+	}
+	if !exists {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(jRoot)
+	if err != nil {
+		ce := newWorkCorruptError(WorkRunStoreJobs, "", "", "jobs", 0, "unreadable_store_dir", "could not list jobs directory")
+		return nil, ce.Diagnostics
+	}
+
+	var runs []WorkRunEnvelope
+	var diags []WorkCorruptDiagnostic
+	for _, entry := range entries {
+		name := entry.Name()
+		if !jobIDRE.MatchString(name) {
+			continue
+		}
+		canon := "run-v-" + name
+		ref := WorkRunRef{
+			CanonicalID: canon,
+			Kind:        WorkRunKindVerb,
+			Store:       WorkRunStoreJobs,
+			NativeID:    name,
+			LegacyRef: &WorkLegacyRef{
+				Store:     WorkRunStoreJobs,
+				ID:        name,
+				AliasUsed: false,
+			},
+		}
+		env, rerr := readJobRunStrict(stateRoot, ref, lineage, opts, now)
+		if rerr != nil {
+			if ce, ok := IsWorkCorruptRecord(rerr); ok {
+				diags = append(diags, ce.Diagnostics...)
+				continue
+			}
+			if qe, ok := asQMPError(rerr); ok && qe.Code == qmpNotFound {
+				continue
+			}
+			ce := newWorkCorruptError(WorkRunStoreJobs, canon, name, name, 0, "unreadable_record", "job could not be read")
+			diags = append(diags, ce.Diagnostics...)
+			continue
+		}
+		runs = append(runs, env)
+	}
+	return runs, diags
+}
+
+func readJobRunStrict(stateRoot string, ref WorkRunRef, lineage string, opts WorkRunOptions, now time.Time) (WorkRunEnvelope, error) {
+	jRoot := filepath.Join(stateRoot, "jobs")
+	storeExists, err := checkStrictStoreDir(jRoot, WorkRunStoreJobs)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	if !storeExists {
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+	}
+
+	runDir := filepath.Join(jRoot, ref.NativeID)
+	dirExists, err := checkStrictRunDir(runDir, WorkRunStoreJobs, ref.CanonicalID, ref.NativeID)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	if !dirExists {
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+	}
+
+	specBytes, specExists, err := readRegularFileStrict(
+		filepath.Join(runDir, "job.json"),
+		workRunMaxSpecBytes,
+		WorkRunStoreJobs,
+		ref.CanonicalID,
+		ref.NativeID,
+		"job.json",
+	)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	if !specExists {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "missing_spec", "job directory has no job.json")
+	}
+
+	trimmedSpec, err := validateStrictJSONObjectBytes(specBytes, WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "invalid_spec_json")
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	var spec JobSpec
+	if err := json.Unmarshal(trimmedSpec, &spec); err != nil {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "invalid_spec_json", "job.json failed JSON decode")
+	}
+	if spec.Version != jobSchemaVersion {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "unsupported_spec_version", fmt.Sprintf("unsupported job spec version %d", spec.Version))
+	}
+	if spec.ID != ref.NativeID {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "spec_id_mismatch", "job.json id does not match directory")
+	}
+	if !slices.Contains(validJobVerbs, spec.Request.Verb) {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "unknown_verb", fmt.Sprintf("unrecognized job verb %q", spec.Request.Verb))
+	}
+	if spec.Request.Class < -1 || spec.Request.Class > 9 {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "invalid_spec_class", "job class out of range")
+	}
+	if strings.TrimSpace(spec.Key) == "" {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "invalid_spec_key", "job key is empty")
+	}
+	if spec.CreatedAt.IsZero() {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "missing_created_at", "job.json created_at is zero")
+	}
+	wantDigest, derr := spec.digest()
+	if derr != nil || wantDigest != ref.NativeID {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "spec_digest_mismatch", "job.json canonical digest does not match id")
+	}
+
+	// If target is an explicit bead outside BeadScope, fail uniform not_found
+	// before reading foreign events/holds.
+	if opts.BeadScope != "" && beadName.MatchString(spec.Request.Target) && spec.Request.Target != opts.BeadScope {
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+	}
+
+	eventsBytes, eventsExists, err := readRegularFileStrict(
+		filepath.Join(runDir, "events.jsonl"),
+		workRunMaxEventsBytes,
+		WorkRunStoreJobs,
+		ref.CanonicalID,
+		ref.NativeID,
+		"events.jsonl",
+	)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	if !eventsExists {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "events.jsonl", 0, "missing_events", "events.jsonl is missing; refusing queued fallback")
+	}
+
+	folded, err := foldJobEventsStrict(spec, eventsBytes, ref.CanonicalID)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	if opts.BeadScope != "" && folded.bead != opts.BeadScope {
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+	}
+
+	var holdRec jobHoldRecord
+	hasHold := false
+	if folded.bead != "" && folded.bead != "-" && beadName.MatchString(folded.bead) {
+		var herr error
+		holdRec, hasHold, herr = readHoldStrict(stateRoot, folded.bead, ref.CanonicalID, ref.NativeID)
+		if herr != nil {
+			return WorkRunEnvelope{}, herr
+		}
+	}
+
+	return projectJobEnvelope(spec, folded, ref, lineage, holdRec, hasHold, opts, now), nil
+}
+
+type foldedJobStrict struct {
+	state          string
+	terminal       bool
+	canceled       bool
+	bead           string
+	beadStatus     string
+	pr             string
+	prState        string
+	checks         string
+	head           string
+	class          int
+	level          int
+	attempts       int
+	effectiveBy    string
+	everParked     bool
+	parkHash       string
+	parkedAnswered bool
+	answerChoice   int
+	answerBy       string
+	intentPending  bool
+	everIntent     bool
+	lastOutcome    string
+	summary        string
+	why            string
+	updatedAt      time.Time
+	finishedAt     *time.Time
+}
+
+func validJobEventKind(kind string) bool {
+	switch kind {
+	case jobEventQueued,
+		jobEventClaimed,
+		jobEventIntent,
+		jobEventOutcome,
+		jobEventParked,
+		jobEventAnswerApplied,
+		jobEventDone,
+		jobEventBlocked,
+		jobEventNeedsTJ,
+		jobEventCanceled:
+		return true
+	}
+	return false
+}
+
+func foldJobEventsStrict(spec JobSpec, raw []byte, runID string) (foldedJobStrict, error) {
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 0, 64<<10), workRunMaxEventLineBytes)
+
+	out := foldedJobStrict{
+		class:       -1,
+		level:       -1,
+		effectiveBy: spec.Request.By,
+		updatedAt:   spec.CreatedAt.UTC(),
+	}
+	if beadName.MatchString(spec.Request.Target) {
+		out.bead = spec.Request.Target
+	}
+
+	seenQueued := false
+	lineNo := 0
+
+	for sc.Scan() {
+		lineNo++
+		line := sc.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		trimmed, err := validateStrictJSONObjectBytes(line, WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "corrupt_event_line")
+		if err != nil {
+			return foldedJobStrict{}, err
+		}
+		var e jobEvent
+		if err := json.Unmarshal(trimmed, &e); err != nil {
+			return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "corrupt_event_line", "malformed job event JSON")
+		}
+		if e.At.IsZero() {
+			return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "missing_event_timestamp", "job event timestamp is missing")
+		}
+		if !validJobEventKind(e.Kind) {
+			return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "unknown_event_kind", fmt.Sprintf("unrecognized job event kind %q", e.Kind))
+		}
+		if out.terminal {
+			return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition_after_terminal", "job event recorded after terminal state")
+		}
+		if !seenQueued {
+			if e.Kind != jobEventQueued {
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", fmt.Sprintf("first job event must be queued, got %q", e.Kind))
+			}
+			seenQueued = true
+		} else if e.Kind == jobEventQueued {
+			return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", "duplicate queued event")
+		}
+
+		// Validate legal state transitions matching job.go writers.
+		switch e.Kind {
+		case jobEventQueued:
+			out.state = JobStateQueued
+		case jobEventClaimed:
+			if out.state != JobStateQueued {
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", fmt.Sprintf("claimed not valid from %q", out.state))
+			}
+			out.state = JobStateRunning
+		case jobEventIntent:
+			if out.state != JobStateRunning || e.Attempt < 1 || e.Attempt < out.attempts {
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", "intent requires running state and monotonic attempt >= 1")
+			}
+			out.everIntent = true
+			out.intentPending = true
+			out.attempts = e.Attempt
+			out.lastOutcome = ""
+		case jobEventOutcome:
+			if out.state != JobStateRunning || !out.intentPending {
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", "outcome recorded without pending intent")
+			}
+			switch e.Result {
+			case resultOK, resultFailed, resultUnknown:
+			default:
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_outcome_result", fmt.Sprintf("unrecognized outcome result %q", e.Result))
+			}
+			out.lastOutcome = e.Result
+			out.intentPending = e.Result == resultUnknown
+			if e.Why != "" {
+				out.why = e.Why
+			}
+		case jobEventParked:
+			if out.state != JobStateRunning {
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", "parked requires running state")
+			}
+			out.state = JobStateParked
+			out.intentPending = false
+			out.everParked = true
+			out.parkHash = e.TargetHash
+			out.why = e.Why
+		case jobEventAnswerApplied:
+			if out.state != JobStateParked {
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", "answer_applied requires parked state")
+			}
+			out.state = JobStateRunning
+			out.parkedAnswered = true
+			out.answerChoice = e.AnswerChoice
+			if e.By != "" {
+				out.answerBy = e.By
+			} else if e.EffectiveBy != "" {
+				out.answerBy = e.EffectiveBy
+			}
+			out.why = ""
+		case jobEventDone:
+			if out.state != JobStateRunning {
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", fmt.Sprintf("done not valid from %q", out.state))
+			}
+			out.state = JobStateDone
+			out.terminal = true
+			at := e.At.UTC()
+			out.finishedAt = &at
+			out.why = ""
+		case jobEventBlocked:
+			if out.state != JobStateRunning && out.state != JobStateParked {
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", fmt.Sprintf("blocked not valid from %q", out.state))
+			}
+			out.state = JobStateBlocked
+			out.terminal = true
+			at := e.At.UTC()
+			out.finishedAt = &at
+			out.why = e.Why
+		case jobEventNeedsTJ:
+			if out.state != JobStateRunning {
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", fmt.Sprintf("needs_tj not valid from %q", out.state))
+			}
+			out.state = JobStateNeedsTJ
+			out.terminal = true
+			at := e.At.UTC()
+			out.finishedAt = &at
+			out.why = e.Why
+		case jobEventCanceled:
+			if out.state != JobStateQueued && out.state != JobStateParked {
+				return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "invalid_transition", fmt.Sprintf("canceled not valid from %q", out.state))
+			}
+			out.state = JobStateBlocked
+			out.terminal = true
+			out.canceled = true
+			at := e.At.UTC()
+			out.finishedAt = &at
+			out.why = e.Why
+		}
+
+		out.updatedAt = e.At.UTC()
+		if e.Bead != "" {
+			out.bead = e.Bead
+		}
+		if e.BeadStatus != "" {
+			out.beadStatus = e.BeadStatus
+		}
+		if e.PR != "" {
+			out.pr = e.PR
+		}
+		if e.PRState != "" {
+			out.prState = e.PRState
+		}
+		if e.Checks != "" {
+			out.checks = e.Checks
+		}
+		if e.Head != "" {
+			out.head = e.Head
+		}
+		if e.Class >= 0 {
+			out.class = e.Class
+		}
+		if e.Level >= 0 {
+			out.level = e.Level
+		}
+		if e.EffectiveBy != "" {
+			out.effectiveBy = e.EffectiveBy
+		}
+		if e.Summary != "" {
+			out.summary = e.Summary
+		}
+	}
+
+	if err := sc.Err(); err != nil {
+		reason := "corrupt_event_line"
+		if errors.Is(err, bufio.ErrTooLong) {
+			reason = "event_line_too_long"
+		}
+		return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo+1, reason, "events.jsonl scan failed")
+	}
+	if !seenQueued {
+		return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", 0, "missing_events", "events.jsonl contains no valid events; refusing queued fallback")
+	}
+	return out, nil
+}
+
+func readHoldStrict(stateRoot, bead, runID, nativeID string) (jobHoldRecord, bool, error) {
+	holdsDir := filepath.Join(stateRoot, "jobs", "holds")
+	fi, lerr := os.Lstat(holdsDir)
+	if errors.Is(lerr, fs.ErrNotExist) {
+		return jobHoldRecord{}, false, nil
+	}
+	if lerr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds", 0, "corrupt_hold_record", "jobs/holds is unreadable or not a directory")
+	}
+	relFile := "holds/" + bead + ".json"
+	b, exists, err := readRegularFileStrict(filepath.Join(holdsDir, bead+".json"), workRunMaxSpecBytes, WorkRunStoreJobs, runID, nativeID, relFile)
+	if err != nil {
+		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, relFile, 0, "corrupt_hold_record", "hold record could not be read safely")
+	}
+	if !exists {
+		return jobHoldRecord{}, false, nil
+	}
+	trimmed, err := validateStrictJSONObjectBytes(b, WorkRunStoreJobs, runID, nativeID, relFile, 0, "corrupt_hold_record")
+	if err != nil {
+		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, relFile, 0, "corrupt_hold_record", "hold record is not valid UTF-8 JSON")
+	}
+	var rec jobHoldRecord
+	if err := json.Unmarshal(trimmed, &rec); err != nil || rec.Bead != bead {
+		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, relFile, 0, "corrupt_hold_record", "hold record failed validation")
+	}
+	return rec, true, nil
+}
+
+func jobEffectKind(verb string) string {
+	switch verb {
+	case JobVerbMerge:
+		return "github.pr.merge"
+	case JobVerbDispatch:
+		return "worker.dispatch"
+	case JobVerbClose:
+		return "bead.close"
+	case JobVerbHold:
+		return "bead.hold"
+	case JobVerbResume:
+		return "bead.resume"
+	case JobVerbStop:
+		return "worker.stop"
+	case JobVerbAnswer:
+		return "decision.answer"
+	case JobVerbStatus:
+		return "fleet.status"
+	default:
+		return "unknown"
+	}
+}
+
+func projectJobEffectSlot(spec JobSpec, f foldedJobStrict) WorkEffectSlot {
+	target := f.pr
+	if target == "" {
+		target = f.bead
+	}
+	if target == "" {
+		target = spec.Request.Target
+	}
+	slot := WorkEffectSlot{
+		SlotID:     "slot-1",
+		Kind:       jobEffectKind(spec.Request.Verb),
+		Target:     target,
+		Head:       f.head,
+		Attempt:    f.attempts,
+		ReceiptID:  nil,
+		UseUntil:   nil,
+		Provenance: WorkAuthorityLocalStore,
+		Evidence:   nil,
+	}
+
+	if spec.Request.Verb == JobVerbStatus {
+		slot.State = WorkEffectNotApplicable
+		return slot
+	}
+
+	if !f.everIntent {
+		switch {
+		case f.canceled:
+			slot.State = WorkEffectSuppressed
+		case f.state == JobStateBlocked || f.state == JobStateNeedsTJ:
+			slot.State = WorkEffectSuppressed
+		case f.state == JobStateParked:
+			slot.State = WorkEffectPlanned
+		case f.state == JobStateDone:
+			// Completed without admitting an external effect (e.g. already closed/unheld).
+			slot.State = WorkEffectNotApplicable
+		default:
+			slot.State = WorkEffectQueued
+		}
+		return slot
+	}
+
+	// Once an intent was admitted, the slot NEVER becomes suppressed.
+	// A terminal run with unknown or missing outcome stays indeterminate.
+	switch f.lastOutcome {
+	case resultOK:
+		slot.State = WorkEffectSucceeded
+		if f.beadStatus != "" || f.prState != "" || f.checks != "" || f.head != "" {
+			slot.Evidence = &WorkEffectEvidence{
+				BeadStatus: f.beadStatus,
+				PRState:    f.prState,
+				Checks:     f.checks,
+				Head:       f.head,
+			}
+		}
+	case resultFailed:
+		slot.State = WorkEffectFailed
+	case resultUnknown:
+		slot.State = WorkEffectIndeterminate
+	default:
+		if f.terminal {
+			slot.State = WorkEffectIndeterminate
+		} else {
+			slot.State = WorkEffectAdmitted
+		}
+	}
+	return slot
+}
+
+func projectJobChooser(actor string, proj WorkProjectionMode) *WorkActorSummary {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return &WorkActorSummary{
+			Kind:        WorkStateUnknown,
+			Attestation: WorkActorAttestView{Level: WorkAttestUnknown, Via: WorkViaLocalStore},
+		}
+	}
+	kind := qmpKindOperator
+	level := qmpAttestClaimed
+	switch actor {
+	case qmpKindCoordinator, qmpKindDesk, qmpKindWorker, qmpKindVerifier, qmpKindInboxRunner:
+		kind = actor
+		level = qmpAttestAgent
+	case qmpKindTicker:
+		kind = qmpKindTicker
+		level = qmpAttestSystem
+	}
+	name := actor
+	if proj != WorkProjectionLocal && kind == qmpKindOperator {
+		name = ""
+	}
+	return &WorkActorSummary{
+		Kind:        kind,
+		Name:        name,
+		Attestation: WorkActorAttestView{Level: level, Via: WorkViaLocalStore},
+	}
+}
+
+func projectJobAuthorization(spec JobSpec, f foldedJobStrict, holds []string, proj WorkProjectionMode) WorkAuthorization {
+	auth := WorkAuthorization{
+		Status:     WorkAuthUnknown,
+		Mode:       WorkAuthModeUnknown,
+		DecisionID: nil,
+		ReceiptID:  nil,
+		Chooser:    nil,
+		Executor: &WorkActorSummary{
+			Kind: qmpKindTicker,
+			Name: qmpKindTicker,
+			Attestation: WorkActorAttestView{
+				Level: qmpAttestSystem,
+				Via:   WorkViaLocalStore,
+			},
+		},
+		Evaluator:       nil,
+		EvaluationState: WorkEvalNotApplicable,
+		UseUntil:        nil,
+		Holds:           holds,
+	}
+
+	if spec.Request.Verb == JobVerbClose {
+		if f.terminal {
+			// Local jobs/ store carries no P1-P4 positive proof or bound verifier PASS.
+			// Consent to attempt CLOSE is never an acceptance evaluation.
+			auth.EvaluationState = WorkEvalHeldUnproven
+		} else {
+			auth.EvaluationState = WorkEvalPending
+		}
+	}
+
+	if spec.Request.Verb == JobVerbStatus {
+		auth.Status = WorkAuthNotRequired
+		auth.Mode = WorkAuthModeNone
+		return auth
+	}
+
+	switch {
+	case f.parkedAnswered:
+		auth.Mode = WorkAuthModeLegacyParked
+		auth.Chooser = projectJobChooser(f.answerBy, proj)
+		switch f.answerChoice {
+		case 1:
+			auth.Status = WorkAuthGrantedAttempt
+		case 2:
+			auth.Status = WorkAuthDenied
+		default:
+			auth.Status = WorkAuthUnknown
+		}
+	case f.everParked:
+		auth.Mode = WorkAuthModeLegacyParked
+		if f.canceled {
+			auth.Status = WorkAuthWithdrawn
+		} else if f.state == JobStateParked {
+			auth.Status = WorkAuthRequested
+		} else {
+			auth.Status = WorkAuthDenied
+		}
+	case f.canceled:
+		auth.Status = WorkAuthWithdrawn
+		auth.Mode = WorkAuthModeNone
+	case f.everIntent && f.class >= 0 && f.level >= 0 && f.class <= f.level:
+		auth.Status = WorkAuthGrantedAttempt
+		auth.Mode = WorkAuthModeDialAuto
+		auth.Chooser = &WorkActorSummary{
+			Kind: qmpKindTicker,
+			Name: qmpKindTicker,
+			Attestation: WorkActorAttestView{
+				Level: qmpAttestSystem,
+				Via:   WorkViaLocalStore,
+			},
+		}
+	case f.everIntent && f.level < 0 && f.effectiveBy != "":
+		auth.Status = WorkAuthGrantedAttempt
+		auth.Mode = WorkAuthModeLocalClaimed
+		auth.Chooser = projectJobChooser(f.effectiveBy, proj)
+	case f.state == JobStateDone && !f.everIntent:
+		auth.Status = WorkAuthNotRequired
+		auth.Mode = WorkAuthModeNone
+	case f.state == JobStateNeedsTJ:
+		auth.Status = WorkAuthDenied
+		auth.Mode = WorkAuthModeUnknown
+	}
+	return auth
+}
+
+func projectCloseProof(hasHold bool, bead string) *WorkCloseProof {
+	cleanHolds := WorkProofUnknown
+	missing := []string{
+		"own_completed_pr",
+		"merged_at_bound_head",
+		"remaining_work",
+		"clean_holds_and_obligations",
+	}
+	if hasHold {
+		cleanHolds = WorkProofUnproven
+		missing = append(missing, "pending_hold:"+bead)
+	}
+	return &WorkCloseProof{
+		OwnCompletedPR:           WorkProofUnknown,
+		MergedAtBoundHead:        WorkProofUnknown,
+		RemainingWork:            WorkProofUnknown,
+		CleanHoldsAndObligations: cleanHolds,
+		Verifier:                 WorkVerifierNotRun,
+		MissingProof:             missing,
+	}
+}
+
+func projectJobEnvelope(
+	spec JobSpec,
+	f foldedJobStrict,
+	ref WorkRunRef,
+	lineage string,
+	holdRec jobHoldRecord,
+	hasHold bool,
+	opts WorkRunOptions,
+	now time.Time,
+) WorkRunEnvelope {
+	redactions := newRedactionTracker(opts.Projection)
+
+	holds := []string{}
+	if hasHold {
+		holds = []string{"hold:" + holdRec.Bead}
+	}
+
+	var wait *WorkWait
+	if !f.terminal {
+		switch {
+		case f.state == JobStateParked:
+			crit := f.class >= 8
+			w := &WorkWait{
+				Kind:       WorkWaitApprovalRequired,
+				Critical:   &crit,
+				ReviewURL:  opts.InboxURL,
+				TargetHash: f.parkHash,
+			}
+			if f.class >= 0 {
+				c := f.class
+				w.Class = &c
+			}
+			wait = w
+		case f.state == JobStateQueued && hasHold && spec.Request.Verb == JobVerbDispatch:
+			holder := holdRec.By
+			if opts.Projection != WorkProjectionLocal {
+				holder = ""
+			}
+			wait = &WorkWait{
+				Kind:   WorkWaitHeld,
+				Holder: holder,
+			}
+		}
+	}
+
+	var closeProof *WorkCloseProof
+	if spec.Request.Verb == JobVerbClose {
+		closeProof = projectCloseProof(hasHold, f.bead)
+	}
+
+	var result *WorkResultEnvelope
+	if f.terminal {
+		res := &WorkResultEnvelope{
+			Outcome:    f.state,
+			Provenance: WorkProvenanceLegacyOwner,
+			Revision:   1,
+			Summary:    redactions.scrubText(f.summary),
+		}
+		if f.bead != "" && f.bead != "-" {
+			res.Beads = []string{f.bead}
+		}
+		if f.state != JobStateDone {
+			res.Error = redactions.scrubText(f.why)
+		}
+		applyResultProjection(res, opts.Projection, redactions)
+		result = res
+	}
+
+	bead := f.bead
+	if bead == "-" {
+		bead = ""
+	}
+	createdAt := spec.CreatedAt.UTC()
+	updatedAt := f.updatedAt.UTC()
+
+	return WorkRunEnvelope{
+		V:                   qmpVersion,
+		Kind:                WorkEnvelopeKindRun,
+		RunID:               ref.CanonicalID,
+		RunKind:             WorkRunKindVerb,
+		Verb:                spec.Request.Verb,
+		LegacyRef:           *ref.LegacyRef,
+		InstallationLineage: lineage,
+		AuthorityGrade:      WorkAuthorityLocalStore,
+		State:               f.state,
+		Terminal:            f.terminal,
+		Canceled:            f.canceled,
+		Bead:                bead,
+		Wait:                wait,
+		Obligations:         []WorkObligation{},
+		Authorization:       projectJobAuthorization(spec, f, holds, opts.Projection),
+		Effects:             []WorkEffectSlot{projectJobEffectSlot(spec, f)},
+		CloseProof:          closeProof,
+		Result:              result,
+		Lineage:             nil,
+		AsOf: WorkAsOf{
+			Store:         WorkRunStoreJobs,
+			Position:      nil,
+			Quality:       WorkQualityComplete,
+			ObservedAt:    now,
+			Authoritative: false,
+			Uncertainty:   nil,
+		},
+		CreatedAt:  &createdAt,
+		UpdatedAt:  &updatedAt,
+		FinishedAt: f.finishedAt,
+		Redactions: redactions.list(),
+	}
+}
+
+func diagnosticCorruptEnvelope(ref WorkRunRef, lineage string, opts WorkRunOptions, now time.Time, ce *WorkCorruptRecordError) WorkRunEnvelope {
+	redactions := newRedactionTracker(opts.Projection)
+	legacyRef := WorkLegacyRef{Store: ref.Store, ID: ref.NativeID}
+	if ref.LegacyRef != nil {
+		legacyRef = *ref.LegacyRef
+	}
+	return WorkRunEnvelope{
+		V:                   qmpVersion,
+		Kind:                WorkEnvelopeKindRun,
+		RunID:               ref.CanonicalID,
+		RunKind:             ref.Kind,
+		LegacyRef:           legacyRef,
+		InstallationLineage: lineage,
+		AuthorityGrade:      WorkAuthorityLocalStore,
+		State:               WorkStateUnknown,
+		Terminal:            false,
+		Canceled:            false,
+		Wait:                nil,
+		Obligations:         []WorkObligation{},
+		Authorization: WorkAuthorization{
+			Status:          WorkAuthUnknown,
+			Mode:            WorkAuthModeUnknown,
+			DecisionID:      nil,
+			ReceiptID:       nil,
+			Chooser:         nil,
+			Executor:        nil,
+			Evaluator:       nil,
+			EvaluationState: WorkEvalNotApplicable,
+			UseUntil:        nil,
+			Holds:           []string{},
+		},
+		Effects:    []WorkEffectSlot{},
+		CloseProof: nil,
+		Result:     nil,
+		Lineage:    nil,
+		AsOf: WorkAsOf{
+			Store:         ref.Store,
+			Position:      nil,
+			Quality:       WorkQualityCorrupt,
+			ObservedAt:    now,
+			Authoritative: false,
+			Uncertainty: &WorkUncertainty{
+				Code:                         WorkUncertaintyCorruptRecord,
+				AuthoritativeNegativeAllowed: false,
+				Reason:                       ce.Reason,
+			},
+		},
+		CreatedAt:  nil,
+		UpdatedAt:  nil,
+		FinishedAt: nil,
+		Redactions: redactions.list(),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Redaction & helpers
+
+type redactionTracker struct {
+	proj WorkProjectionMode
+	set  map[string]bool
+}
+
+func newRedactionTracker(proj WorkProjectionMode) *redactionTracker {
+	t := &redactionTracker{proj: proj, set: map[string]bool{}}
+	if proj == WorkProjectionMinimal || proj == WorkProjectionAgent {
+		t.set["tap_tokens"] = true
+		t.set["host_paths"] = true
+		t.set["operator_free_text"] = true
+	}
+	return t
+}
+
+func (t *redactionTracker) add(tag string) {
+	t.set[tag] = true
+}
+
+func (t *redactionTracker) scrubText(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := workTapURLRE.ReplaceAllStringFunc(s, func(match string) string {
+		t.add("tap_tokens")
+		if strings.HasPrefix(match, "http://") || strings.HasPrefix(match, "https://") || strings.HasPrefix(match, "/tap/") {
+			return "[redacted-tap-url]"
+		}
+		// Preserve single leading delimiter character before /tap/.
+		return match[:1] + "[redacted-tap-url]"
+	})
+	return out
+}
+
+func (t *redactionTracker) scrubTextSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = t.scrubText(s)
+	}
+	return out
+}
+
+func (t *redactionTracker) scrubChanges(in []RunChange) []RunChange {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]RunChange, len(in))
+	for i, c := range in {
+		if c.URL != "" {
+			u, err := url.Parse(c.URL)
+			switch {
+			case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "":
+				c.URL = ""
+				t.add("unsafe_urls")
+			case strings.Contains(strings.ToLower(u.Path), "/tap/") || strings.HasSuffix(strings.ToLower(u.Path), "/tap"):
+				c.URL = ""
+				t.add("tap_tokens")
+			}
+		}
+		out[i] = c
+	}
+	return out
+}
+
+func (t *redactionTracker) scrubArtifacts(in []RunArtifact) []RunArtifact {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]RunArtifact, len(in))
+	for i, a := range in {
+		if t.proj == WorkProjectionAgent {
+			a.Path = "[redacted-path]"
+			t.add("host_paths")
+		}
+		out[i] = a
+	}
+	return out
+}
+
+func (t *redactionTracker) list() []string {
+	if len(t.set) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(t.set))
+	for k := range t.set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func applyResultProjection(res *WorkResultEnvelope, proj WorkProjectionMode, redactions *redactionTracker) {
+	switch proj {
+	case WorkProjectionMinimal:
+		res.Summary = ""
+		res.Error = ""
+		res.Next = nil
+		res.Changes = nil
+		res.Artifacts = nil
+		res.OpenDecisions = nil
+		redactions.add("operator_free_text")
+		redactions.add("host_paths")
+	case WorkProjectionAgent:
+		res.Summary = ""
+		res.Error = ""
+		res.Next = nil
+		redactions.add("operator_free_text")
+	}
+}
+
+func collectListRedactions(runs []WorkRunEnvelope, proj WorkProjectionMode) []string {
+	t := newRedactionTracker(proj)
+	for _, r := range runs {
+		for _, tag := range r.Redactions {
+			t.add(tag)
+		}
+	}
+	return t.list()
+}
+
+func sanitizeScopedDiagnostics(diags []WorkCorruptDiagnostic) []WorkCorruptDiagnostic {
+	out := make([]WorkCorruptDiagnostic, len(diags))
+	for i, d := range diags {
+		out[i] = WorkCorruptDiagnostic{
+			Code:   d.Code,
+			Store:  d.Store,
+			Reason: d.Reason,
+		}
+	}
+	return out
+}
+
+func sortWorkDiagnostics(diags []WorkCorruptDiagnostic) {
+	sort.Slice(diags, func(i, j int) bool {
+		if diags[i].Store != diags[j].Store {
+			return diags[i].Store < diags[j].Store
+		}
+		if diags[i].RunID != diags[j].RunID {
+			return diags[i].RunID < diags[j].RunID
+		}
+		if diags[i].File != diags[j].File {
+			return diags[i].File < diags[j].File
+		}
+		if diags[i].Line != diags[j].Line {
+			return diags[i].Line < diags[j].Line
+		}
+		return diags[i].Reason < diags[j].Reason
+	})
+}
+
+func timeValue(t *time.Time) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return *t
+}

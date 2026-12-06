@@ -1,0 +1,563 @@
+{
+  "v": 1,
+  "kind": "run_list",
+  "installation_lineage": "inst-local-0000000000000001",
+  "authority_grade": "local_store",
+  "snapshot_quality": "local_best_effort",
+  "runs": [
+    {
+      "v": 1,
+      "kind": "run",
+      "run_id": "run-v-2c36ac3736a5a6f7302e4b5a1ecb43c688f0b602eb354c010d48712758ccfb55",
+      "run_kind": "verb",
+      "verb": "MERGE",
+      "legacy_ref": {
+        "store": "jobs",
+        "id": "2c36ac3736a5a6f7302e4b5a1ecb43c688f0b602eb354c010d48712758ccfb55",
+        "alias_used": false
+      },
+      "installation_lineage": "inst-local-0000000000000001",
+      "authority_grade": "local_store",
+      "state": "blocked",
+      "terminal": true,
+      "canceled": true,
+      "bead": "work-0146",
+      "wait": null,
+      "obligations": [],
+      "authorization": {
+        "status": "withdrawn",
+        "mode": "none",
+        "decision_id": null,
+        "receipt_id": null,
+        "chooser": null,
+        "executor": {
+          "kind": "ticker",
+          "name": "ticker",
+          "attestation": {
+            "level": "system",
+            "via": "local_store"
+          }
+        },
+        "evaluator": null,
+        "evaluation_state": "not_applicable",
+        "use_until": null,
+        "holds": []
+      },
+      "effects": [
+        {
+          "slot_id": "slot-1",
+          "kind": "github.pr.merge",
+          "target": "work-0146",
+          "attempt": 0,
+          "receipt_id": null,
+          "use_until": null,
+          "state": "suppressed",
+          "provenance": "local_store",
+          "evidence": null
+        }
+      ],
+      "close_proof": null,
+      "result": {
+        "outcome": "blocked",
+        "provenance": "legacy_owner_state",
+        "revision": 1,
+        "beads": [
+          "work-0146"
+        ],
+        "error": "canceled by operator: superseded"
+      },
+      "lineage": null,
+      "as_of": {
+        "store": "jobs",
+        "position": null,
+        "quality": "complete",
+        "observed_at": "2026-12-06T02:16:00Z",
+        "authoritative": false,
+        "uncertainty": null
+      },
+      "created_at": "2026-12-06T02:14:00Z",
+      "updated_at": "2026-12-06T02:14:10Z",
+      "finished_at": "2026-12-06T02:14:10Z",
+      "redactions": []
+    },
+    {
+      "v": 1,
+      "kind": "run",
+      "run_id": "run-v-0a3b2cce5ec63094a6fbea1397c8202f135541d310df2a967e7e5fd39259c92f",
+      "run_kind": "verb",
+      "verb": "DISPATCH",
+      "legacy_ref": {
+        "store": "jobs",
+        "id": "0a3b2cce5ec63094a6fbea1397c8202f135541d310df2a967e7e5fd39259c92f",
+        "alias_used": false
+      },
+      "installation_lineage": "inst-local-0000000000000001",
+      "authority_grade": "local_store",
+      "state": "queued",
+      "terminal": false,
+      "canceled": false,
+      "bead": "work-0144",
+      "wait": {
+        "kind": "held",
+        "holder": "operator"
+      },
+      "obligations": [],
+      "authorization": {
+        "status": "unknown",
+        "mode": "unknown",
+        "decision_id": null,
+        "receipt_id": null,
+        "chooser": null,
+        "executor": {
+          "kind": "ticker",
+          "name": "ticker",
+          "attestation": {
+            "level": "system",
+            "via": "local_store"
+          }
+        },
+        "evaluator": null,
+        "evaluation_state": "not_applicable",
+        "use_until": null,
+        "holds": [
+          "hold:work-0144"
+        ]
+      },
+      "effects": [
+        {
+          "slot_id": "slot-1",
+          "kind": "worker.dispatch",
+          "target": "work-0144",
+          "attempt": 0,
+          "receipt_id": null,
+          "use_until": null,
+          "state": "queued",
+          "provenance": "local_store",
+          "evidence": null
+        }
+      ],
+      "close_proof": null,
+      "result": null,
+      "lineage": null,
+      "as_of": {
+        "store": "jobs",
+        "position": null,
+        "quality": "complete",
+        "observed_at": "2026-12-06T02:16:00Z",
+        "authoritative": false,
+        "uncertainty": null
+      },
+      "created_at": "2026-12-06T02:13:00Z",
+      "updated_at": "2026-12-06T02:13:00Z",
+      "finished_at": null,
+      "redactions": []
+    },
+    {
+      "v": 1,
+      "kind": "run",
+      "run_id": "run-v-8dca1f30f4e7dc775acd6f8d9c264e6bb25bb07e36802c6982d02450df0aedd1",
+      "run_kind": "verb",
+      "verb": "MERGE",
+      "legacy_ref": {
+        "store": "jobs",
+        "id": "8dca1f30f4e7dc775acd6f8d9c264e6bb25bb07e36802c6982d02450df0aedd1",
+        "alias_used": false
+      },
+      "installation_lineage": "inst-local-0000000000000001",
+      "authority_grade": "local_store",
+      "state": "done",
+      "terminal": true,
+      "canceled": false,
+      "bead": "work-0145",
+      "wait": null,
+      "obligations": [],
+      "authorization": {
+        "status": "granted_attempt",
+        "mode": "dial_auto",
+        "decision_id": null,
+        "receipt_id": null,
+        "chooser": {
+          "kind": "ticker",
+          "name": "ticker",
+          "attestation": {
+            "level": "system",
+            "via": "local_store"
+          }
+        },
+        "executor": {
+          "kind": "ticker",
+          "name": "ticker",
+          "attestation": {
+            "level": "system",
+            "via": "local_store"
+          }
+        },
+        "evaluator": null,
+        "evaluation_state": "not_applicable",
+        "use_until": null,
+        "holds": []
+      },
+      "effects": [
+        {
+          "slot_id": "slot-1",
+          "kind": "github.pr.merge",
+          "target": "https://github.com/example/service-api/pull/89",
+          "head": "111122223333444455556666777788889999aaaa",
+          "attempt": 1,
+          "receipt_id": null,
+          "use_until": null,
+          "state": "indeterminate",
+          "provenance": "local_store",
+          "evidence": null
+        }
+      ],
+      "close_proof": null,
+      "result": {
+        "outcome": "done",
+        "provenance": "legacy_owner_state",
+        "revision": 1,
+        "summary": "finished with unverified merge outcome",
+        "beads": [
+          "work-0145"
+        ]
+      },
+      "lineage": null,
+      "as_of": {
+        "store": "jobs",
+        "position": null,
+        "quality": "complete",
+        "observed_at": "2026-12-06T02:16:00Z",
+        "authoritative": false,
+        "uncertainty": null
+      },
+      "created_at": "2026-12-06T02:12:00Z",
+      "updated_at": "2026-12-06T02:12:20Z",
+      "finished_at": "2026-12-06T02:12:20Z",
+      "redactions": []
+    },
+    {
+      "v": 1,
+      "kind": "run",
+      "run_id": "run-v-66075f8a4fc9e3847a7b74dda3460bd6b49198539181b30c6b65155c4bcf7aec",
+      "run_kind": "verb",
+      "verb": "CLOSE",
+      "legacy_ref": {
+        "store": "jobs",
+        "id": "66075f8a4fc9e3847a7b74dda3460bd6b49198539181b30c6b65155c4bcf7aec",
+        "alias_used": false
+      },
+      "installation_lineage": "inst-local-0000000000000001",
+      "authority_grade": "local_store",
+      "state": "done",
+      "terminal": true,
+      "canceled": false,
+      "bead": "work-0143",
+      "wait": null,
+      "obligations": [],
+      "authorization": {
+        "status": "granted_attempt",
+        "mode": "legacy_parked_answer",
+        "decision_id": null,
+        "receipt_id": null,
+        "chooser": {
+          "kind": "operator",
+          "name": "operator",
+          "attestation": {
+            "level": "claimed",
+            "via": "local_store"
+          }
+        },
+        "executor": {
+          "kind": "ticker",
+          "name": "ticker",
+          "attestation": {
+            "level": "system",
+            "via": "local_store"
+          }
+        },
+        "evaluator": null,
+        "evaluation_state": "held_unproven",
+        "use_until": null,
+        "holds": []
+      },
+      "effects": [
+        {
+          "slot_id": "slot-1",
+          "kind": "bead.close",
+          "target": "work-0143",
+          "attempt": 1,
+          "receipt_id": null,
+          "use_until": null,
+          "state": "succeeded",
+          "provenance": "local_store",
+          "evidence": {
+            "bead_status": "closed"
+          }
+        }
+      ],
+      "close_proof": {
+        "own_completed_pr": "unknown",
+        "merged_at_bound_head": "unknown",
+        "remaining_work": "unknown",
+        "clean_holds_and_obligations": "unknown",
+        "verifier": "not_run",
+        "missing_proof": [
+          "own_completed_pr",
+          "merged_at_bound_head",
+          "remaining_work",
+          "clean_holds_and_obligations"
+        ]
+      },
+      "result": {
+        "outcome": "done",
+        "provenance": "legacy_owner_state",
+        "revision": 1,
+        "summary": "closed work-0143",
+        "beads": [
+          "work-0143"
+        ]
+      },
+      "lineage": null,
+      "as_of": {
+        "store": "jobs",
+        "position": null,
+        "quality": "complete",
+        "observed_at": "2026-12-06T02:16:00Z",
+        "authoritative": false,
+        "uncertainty": null
+      },
+      "created_at": "2026-12-06T02:11:00Z",
+      "updated_at": "2026-12-06T02:12:11Z",
+      "finished_at": "2026-12-06T02:12:11Z",
+      "redactions": []
+    },
+    {
+      "v": 1,
+      "kind": "run",
+      "run_id": "run-v-7263c2ad664b684fcff247f4a05b369280e31cb6e2239cd2283566680609e69d",
+      "run_kind": "verb",
+      "verb": "MERGE",
+      "legacy_ref": {
+        "store": "jobs",
+        "id": "7263c2ad664b684fcff247f4a05b369280e31cb6e2239cd2283566680609e69d",
+        "alias_used": false
+      },
+      "installation_lineage": "inst-local-0000000000000001",
+      "authority_grade": "local_store",
+      "state": "parked",
+      "terminal": false,
+      "canceled": false,
+      "bead": "work-0142",
+      "wait": {
+        "kind": "approval_required",
+        "class": 7,
+        "critical": false,
+        "review_url": "http://control-host.example.ts.net:8642/inbox",
+        "target_hash": "a1b2c3d4"
+      },
+      "obligations": [],
+      "authorization": {
+        "status": "requested",
+        "mode": "legacy_parked_answer",
+        "decision_id": null,
+        "receipt_id": null,
+        "chooser": null,
+        "executor": {
+          "kind": "ticker",
+          "name": "ticker",
+          "attestation": {
+            "level": "system",
+            "via": "local_store"
+          }
+        },
+        "evaluator": null,
+        "evaluation_state": "not_applicable",
+        "use_until": null,
+        "holds": []
+      },
+      "effects": [
+        {
+          "slot_id": "slot-1",
+          "kind": "github.pr.merge",
+          "target": "https://github.com/example/service-api/pull/88",
+          "head": "7c9e2a1f4b8d0e3c5a6b7d8e9f0a1b2c3d4e5f6a",
+          "attempt": 0,
+          "receipt_id": null,
+          "use_until": null,
+          "state": "planned",
+          "provenance": "local_store",
+          "evidence": null
+        }
+      ],
+      "close_proof": null,
+      "result": null,
+      "lineage": null,
+      "as_of": {
+        "store": "jobs",
+        "position": null,
+        "quality": "complete",
+        "observed_at": "2026-12-06T02:16:00Z",
+        "authoritative": false,
+        "uncertainty": null
+      },
+      "created_at": "2026-12-06T02:10:00Z",
+      "updated_at": "2026-12-06T02:10:10Z",
+      "finished_at": null,
+      "redactions": []
+    },
+    {
+      "v": 1,
+      "kind": "run",
+      "run_id": "run-g-112233445566",
+      "run_kind": "goal",
+      "legacy_ref": {
+        "store": "delegations",
+        "id": "dlg-112233445566",
+        "alias_used": false
+      },
+      "installation_lineage": "inst-local-0000000000000001",
+      "authority_grade": "local_store",
+      "state": "done",
+      "terminal": true,
+      "canceled": false,
+      "bead": "work-0143",
+      "wait": null,
+      "obligations": [],
+      "authorization": {
+        "status": "not_required",
+        "mode": "none",
+        "decision_id": null,
+        "receipt_id": null,
+        "chooser": null,
+        "executor": {
+          "kind": "coordinator",
+          "attestation": {
+            "level": "agent",
+            "via": "local_store"
+          }
+        },
+        "evaluator": null,
+        "evaluation_state": "not_applicable",
+        "use_until": null,
+        "holds": []
+      },
+      "effects": [],
+      "close_proof": null,
+      "result": {
+        "outcome": "done",
+        "provenance": "replier_asserted",
+        "revision": 2,
+        "summary": "Amended audit for work-0143; review link [redacted-tap-url] removed.",
+        "beads": [
+          "work-0143"
+        ],
+        "changes": [
+          {
+            "kind": "pr",
+            "url": "https://github.com/example/service-api/pull/89",
+            "state": "merged",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "source": "asserted"
+          }
+        ],
+        "artifacts": [
+          {
+            "path": "/home/example/reports/release-audit.md",
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        ],
+        "next": [
+          "Archive release notes."
+        ],
+        "verified": [
+          {
+            "field": "changes[0].state",
+            "by": "verifier",
+            "at": "2026-12-06T02:14:00Z"
+          }
+        ]
+      },
+      "lineage": null,
+      "as_of": {
+        "store": "delegations",
+        "position": null,
+        "quality": "complete",
+        "observed_at": "2026-12-06T02:16:00Z",
+        "authoritative": false,
+        "uncertainty": null
+      },
+      "created_at": "2026-12-06T02:09:00Z",
+      "updated_at": "2026-12-06T02:15:00Z",
+      "finished_at": "2026-12-06T02:10:00Z",
+      "redactions": [
+        "tap_tokens"
+      ]
+    },
+    {
+      "v": 1,
+      "kind": "run",
+      "run_id": "run-g-9a1b2c3d4e5f",
+      "run_kind": "goal",
+      "legacy_ref": {
+        "store": "delegations",
+        "id": "dlg-9a1b2c3d4e5f",
+        "alias_used": false
+      },
+      "installation_lineage": "inst-local-0000000000000001",
+      "authority_grade": "local_store",
+      "state": "parked",
+      "terminal": false,
+      "canceled": false,
+      "bead": "work-0142",
+      "wait": {
+        "kind": "unknown"
+      },
+      "obligations": [],
+      "authorization": {
+        "status": "unknown",
+        "mode": "unknown",
+        "decision_id": null,
+        "receipt_id": null,
+        "chooser": null,
+        "executor": {
+          "kind": "coordinator",
+          "attestation": {
+            "level": "agent",
+            "via": "local_store"
+          }
+        },
+        "evaluator": null,
+        "evaluation_state": "not_applicable",
+        "use_until": null,
+        "holds": []
+      },
+      "effects": [],
+      "close_proof": null,
+      "result": null,
+      "lineage": null,
+      "as_of": {
+        "store": "delegations",
+        "position": null,
+        "quality": "complete",
+        "observed_at": "2026-12-06T02:16:00Z",
+        "authoritative": false,
+        "uncertainty": null
+      },
+      "created_at": "2026-12-06T02:08:00Z",
+      "updated_at": "2026-12-06T02:09:00Z",
+      "finished_at": null,
+      "redactions": []
+    }
+  ],
+  "as_of": {
+    "store": "multi",
+    "position": null,
+    "quality": "local_best_effort",
+    "observed_at": "2026-12-06T02:16:00Z",
+    "authoritative": false,
+    "uncertainty": null
+  },
+  "redactions": [
+    "tap_tokens"
+  ]
+}

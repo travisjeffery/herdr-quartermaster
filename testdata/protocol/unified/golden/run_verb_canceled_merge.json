@@ -1,0 +1,75 @@
+{
+  "v": 1,
+  "kind": "run",
+  "run_id": "run-v-2c36ac3736a5a6f7302e4b5a1ecb43c688f0b602eb354c010d48712758ccfb55",
+  "run_kind": "verb",
+  "verb": "MERGE",
+  "legacy_ref": {
+    "store": "jobs",
+    "id": "2c36ac3736a5a6f7302e4b5a1ecb43c688f0b602eb354c010d48712758ccfb55",
+    "alias_used": false
+  },
+  "installation_lineage": "inst-local-0000000000000001",
+  "authority_grade": "local_store",
+  "state": "blocked",
+  "terminal": true,
+  "canceled": true,
+  "bead": "work-0146",
+  "wait": null,
+  "obligations": [],
+  "authorization": {
+    "status": "withdrawn",
+    "mode": "none",
+    "decision_id": null,
+    "receipt_id": null,
+    "chooser": null,
+    "executor": {
+      "kind": "ticker",
+      "name": "ticker",
+      "attestation": {
+        "level": "system",
+        "via": "local_store"
+      }
+    },
+    "evaluator": null,
+    "evaluation_state": "not_applicable",
+    "use_until": null,
+    "holds": []
+  },
+  "effects": [
+    {
+      "slot_id": "slot-1",
+      "kind": "github.pr.merge",
+      "target": "work-0146",
+      "attempt": 0,
+      "receipt_id": null,
+      "use_until": null,
+      "state": "suppressed",
+      "provenance": "local_store",
+      "evidence": null
+    }
+  ],
+  "close_proof": null,
+  "result": {
+    "outcome": "blocked",
+    "provenance": "legacy_owner_state",
+    "revision": 1,
+    "beads": [
+      "work-0146"
+    ],
+    "error": "canceled by operator: superseded"
+  },
+  "lineage": null,
+  "as_of": {
+    "store": "jobs",
+    "position": null,
+    "quality": "complete",
+    "observed_at": "2026-12-06T02:16:00Z",
+    "authoritative": false,
+    "uncertainty": null
+  },
+  "created_at": "2026-12-06T02:14:00Z",
+  "updated_at": "2026-12-06T02:14:10Z",
+  "finished_at": "2026-12-06T02:14:10Z",
+  "redactions": []
+}

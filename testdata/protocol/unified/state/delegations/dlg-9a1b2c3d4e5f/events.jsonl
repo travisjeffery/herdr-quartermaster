@@ -1,0 +1,3 @@
+{"at":"2026-12-06T02:08:00Z","state":"queued","by":"desk"}
+{"at":"2026-12-06T02:08:30Z","state":"running","by":"coordinator"}
+{"at":"2026-12-06T02:09:00Z","state":"parked","summary":"QUESTION: Approve release or RUN: deploy-check before proceeding","by":"coordinator"}

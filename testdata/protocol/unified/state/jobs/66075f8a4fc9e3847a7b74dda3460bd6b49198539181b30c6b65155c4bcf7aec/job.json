@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "66075f8a4fc9e3847a7b74dda3460bd6b49198539181b30c6b65155c4bcf7aec",
+  "key": "fixture-close-parked-done",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0143",
+    "why": "Completed work",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:11:00Z"
+}

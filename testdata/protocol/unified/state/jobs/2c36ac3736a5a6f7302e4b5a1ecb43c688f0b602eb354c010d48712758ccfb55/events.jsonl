@@ -1,0 +1,2 @@
+{"at":"2026-12-06T02:14:00Z","kind":"queued","bead":"work-0146","class":-1,"level":-1,"effective_by":"coordinator"}
+{"at":"2026-12-06T02:14:10Z","kind":"canceled","bead":"work-0146","class":-1,"level":-1,"by":"operator","why":"canceled by operator: superseded"}
