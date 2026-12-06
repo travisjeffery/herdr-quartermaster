@@ -45,8 +45,9 @@ import (
 //     state never overrides an indeterminate effect slot.
 
 const (
-	WorkEnvelopeKindRun     = "run"
-	WorkEnvelopeKindRunList = "run_list"
+	WorkEnvelopeKindRun       = "run"
+	WorkEnvelopeKindRunList   = "run_list"
+	WorkEnvelopeKindAdmission = "admission"
 
 	WorkRunKindGoal = "goal"
 	WorkRunKindVerb = "verb"
