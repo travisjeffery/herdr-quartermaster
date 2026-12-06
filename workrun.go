@@ -804,6 +804,12 @@ func waitRunByRef(ctx context.Context, ref WorkRunRef, opts WorkRunOptions, poll
 	if env.Terminal {
 		return env, false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return env, true, nil
+		}
+		return WorkRunEnvelope{}, false, err
+	}
 
 	if pollInterval <= 0 {
 		pollInterval = delegationDefaultPoll
@@ -821,7 +827,7 @@ func waitRunByRef(ctx context.Context, ref WorkRunRef, opts WorkRunOptions, poll
 				}
 				return latest, !latest.Terminal, nil
 			}
-			return env, false, ctx.Err()
+			return WorkRunEnvelope{}, false, ctx.Err()
 		case <-ticker.C:
 			latest, lerr := readWorkRunOnce(ref, opts, recheck)
 			if lerr != nil {

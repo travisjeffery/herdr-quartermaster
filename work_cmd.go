@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -56,19 +57,70 @@ func isWorkInvocation(args []string) bool {
 	return len(args) > 0 && args[0] == "work"
 }
 
-// isReadOnlyWorkBypass reports whether argv is one of the explicitly
-// allowlisted strictly read-only `work` subcommands (`get`, `list`, `wait`)
-// that must bypass migrateDirs() and repo requirements in main.go.
-func isReadOnlyWorkBypass(args []string) bool {
-	if len(args) < 2 || args[0] != "work" {
-		return false
-	}
-	switch args[1] {
-	case "get", "list", "wait":
+// isReadOnlyWorkSubcommand reports whether sub is one of the explicitly
+// allowlisted strictly inert read-only `quartermaster work` subcommands.
+func isReadOnlyWorkSubcommand(sub string) bool {
+	switch sub {
+	case "get", "list", "wait", "help", "-h", "--help":
 		return true
 	default:
 		return false
 	}
+}
+
+// isForbiddenWorkSubcommand reports whether sub/rest is permanently refused on
+// `quartermaster work` (arbitrary argv/shell execution or verb ANSWER).
+func isForbiddenWorkSubcommand(sub string, rest []string) bool {
+	switch sub {
+	case "--", "run", "exec", "sh", "bash":
+		return true
+	}
+	if slices.Contains(rest, "--") {
+		return true
+	}
+	return strings.EqualFold(sub, JobVerbAnswer) || workArgsMentionAnswer(rest)
+}
+
+// isDisabledWorkWriteSubcommand reports whether sub is a write subcommand
+// intentionally disabled in the read-only CLI stage. A later write stage
+// removes only the write subcommands it enables so those fall through to
+// main.go's normal post-migration path while read-only and permanently
+// forbidden invocations remain strictly inert.
+func isDisabledWorkWriteSubcommand(sub string) bool {
+	switch sub {
+	case "submit", "cancel", "reply", "amend", "request-authorization":
+		return true
+	default:
+		return false
+	}
+}
+
+// isReadOnlyWorkBypass reports whether argv is a `quartermaster work`
+// invocation that performs zero writes and must bypass migrateDirs() and repo
+// requirements in main.go:
+//   - bare `work` and allowlisted read-only subcommands (`get`, `list`,
+//     `wait`, `help`, `-h`, `--help`);
+//   - permanently forbidden invocations (`answer`, `run`, `exec`, `sh`, `bash`,
+//     `--`, or args carrying `--` / `ANSWER`);
+//   - write subcommands disabled in read-only mode and unknown subcommands,
+//     which fail closed with exit 10 without mutating disk state.
+func isReadOnlyWorkBypass(args []string) bool {
+	if !isWorkInvocation(args) {
+		return false
+	}
+	if len(args) == 1 {
+		return true
+	}
+	sub, rest := args[1], args[2:]
+	if isReadOnlyWorkSubcommand(sub) {
+		return true
+	}
+	if isForbiddenWorkSubcommand(sub, rest) || isDisabledWorkWriteSubcommand(sub) {
+		return true
+	}
+	// Unknown `work` subcommands are refused immediately with invalid_request
+	// and never mutate legacy directories.
+	return true
 }
 
 // runReadOnlyWorkBypass executes an allowlisted read-only `work get|list|wait`
@@ -192,11 +244,15 @@ func workWantsJSON(args []string) bool {
 		if a == "--" {
 			break
 		}
-		switch a {
-		case "--json", "-json", "--json=true", "-json=true", "--json=1", "-json=1":
+		if a == "--json" || a == "-json" {
 			want = true
-		case "--json=false", "-json=false", "--json=0", "-json=0":
-			want = false
+			continue
+		}
+		name, val, hasVal := strings.Cut(a, "=")
+		if hasVal && (name == "--json" || name == "-json") {
+			if b, err := strconv.ParseBool(val); err == nil {
+				want = b
+			}
 		}
 	}
 	return want
@@ -305,8 +361,7 @@ func workRefuseSubcommand(e workCmdEnv, sub string, rest []string) error {
 			"verb ANSWER is forbidden on `quartermaster work`; use decision.answer (`quartermaster answer`)"),
 			asJSON, e.Stdout)
 	}
-	switch sub {
-	case "submit", "cancel", "reply", "amend", "request-authorization":
+	if isDisabledWorkWriteSubcommand(sub) {
 		return qmpExit(qmpErr(qmpInvalidRequest,
 			map[string]any{"subcommand": sub, "reason": "write_subcommand_disabled", "allowed": allowed},
 			"work %s is not available in read-only mode (allowed: get, list, wait)", sub),

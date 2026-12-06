@@ -324,9 +324,10 @@ func run(args []string) error {
 		}
 		return bdProxy(cfg, args[1:])
 	}
-	// Read-only `quartermaster work get|list|wait` runs before migrateDirs() so
-	// it never renames/symlinks legacy dirs and works without a configured repo,
-	// while still enforcing layer2OperatorFence (work_cmd.go).
+	// Inert `quartermaster work` invocations (read-only get|list|wait|help and
+	// refused/disabled subcommands) run before migrateDirs() so they never
+	// rename/symlink legacy dirs and work without a configured repo, while still
+	// enforcing layer2OperatorFence (work_cmd.go).
 	if isReadOnlyWorkBypass(args) {
 		return runReadOnlyWorkBypass(args)
 	}

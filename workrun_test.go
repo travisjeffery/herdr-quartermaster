@@ -1790,15 +1790,39 @@ func TestWorkRunWaitLocal(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit cancellation returns context.Canceled", func(t *testing.T) {
+	t.Run("explicit cancellation returns zero envelope and context.Canceled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() {
 			time.Sleep(15 * time.Millisecond)
 			cancel()
 		}()
-		_, timedOut, err := WaitRunLocal(ctx, testGoalParkedCanonical, testUnifiedOpts(testUnifiedStateDir), 5*time.Millisecond)
+		env, timedOut, err := WaitRunLocal(ctx, testGoalParkedCanonical, testUnifiedOpts(testUnifiedStateDir), 5*time.Millisecond)
 		if !errors.Is(err, context.Canceled) || timedOut {
 			t.Fatalf("WaitRunLocal cancel = (timedOut=%v, err=%v), want context.Canceled", timedOut, err)
+		}
+		if env.RunID != "" || env.State != "" {
+			t.Fatalf("WaitRunLocal cancel returned non-zero envelope: %+v", env)
+		}
+	})
+
+	t.Run("already-expired deadline short-circuits after initial read without duplicate read", func(t *testing.T) {
+		ref, err := ParseLocalRunID(testGoalParkedCanonical)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		calls := 0
+		env, timedOut, err := waitRunByRef(ctx, ref, testUnifiedOpts(testUnifiedStateDir), time.Hour, func() error {
+			calls++
+			return nil
+		})
+		if err != nil || !timedOut || env.RunID != testGoalParkedCanonical || env.State != DelegationParked {
+			t.Fatalf("already-expired wait = (%+v, timedOut=%v, err=%v)", env, timedOut, err)
+		}
+		// Exactly one readWorkRunOnce call: 1 pre-read check + 1 pre-emit check = 2.
+		if calls != 2 {
+			t.Fatalf("already-expired wait recheck calls = %d, want 2 (single read, no duplicate read)", calls)
 		}
 	})
 

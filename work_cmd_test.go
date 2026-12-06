@@ -72,28 +72,64 @@ func assertExitCode(t *testing.T, err error, want int) {
 }
 
 func TestWorkBypassPredicate(t *testing.T) {
+	// Explicit separation between read-only subcommands, disabled write
+	// subcommands (the Stage L1 seam), and permanently forbidden invocations.
+	for _, sub := range []string{"get", "list", "wait", "help", "-h", "--help"} {
+		if !isReadOnlyWorkSubcommand(sub) {
+			t.Errorf("isReadOnlyWorkSubcommand(%q) = false, want true", sub)
+		}
+	}
+	for _, sub := range []string{"submit", "cancel", "reply", "amend", "request-authorization", "answer", "run", "exec", "--", "unknown"} {
+		if isReadOnlyWorkSubcommand(sub) {
+			t.Errorf("isReadOnlyWorkSubcommand(%q) = true, want false", sub)
+		}
+	}
+	for _, sub := range []string{"submit", "cancel", "reply", "amend", "request-authorization"} {
+		if !isDisabledWorkWriteSubcommand(sub) {
+			t.Errorf("isDisabledWorkWriteSubcommand(%q) = false, want true", sub)
+		}
+	}
+	for _, sub := range []string{"get", "list", "wait", "help", "answer", "run", "exec", "--"} {
+		if isDisabledWorkWriteSubcommand(sub) {
+			t.Errorf("isDisabledWorkWriteSubcommand(%q) = true, want false", sub)
+		}
+	}
+	for _, tc := range []struct {
+		sub  string
+		rest []string
+		want bool
+	}{
+		{"answer", []string{"work-0142", "1"}, true},
+		{"ANSWER", nil, true},
+		{"submit", []string{"--kind", "verb", "--verb", "ANSWER"}, true},
+		{"submit", []string{"--verb=answer"}, true},
+		{"run", []string{"--", "gh", "--version"}, true},
+		{"exec", []string{"ls"}, true},
+		{"--", []string{"ls"}, true},
+		{"submit", []string{"--kind", "goal", "--", "ls"}, true},
+		{"submit", []string{"--kind", "goal", "--goal", "answer"}, false},
+		{"get", []string{testGoalParkedCanonical}, false},
+	} {
+		if got := isForbiddenWorkSubcommand(tc.sub, tc.rest); got != tc.want {
+			t.Errorf("isForbiddenWorkSubcommand(%q, %q) = %v, want %v", tc.sub, tc.rest, got, tc.want)
+		}
+	}
+
+	// All inert `work` invocations (read-only + Slice-0b-refused/forbidden)
+	// stay before migrateDirs() so legacy directories are never mutated.
 	allow := [][]string{
+		{"work"},
+		{"work", "help"},
+		{"work", "--help"},
+		{"work", "-h"},
 		{"work", "get", testGoalParkedCanonical},
 		{"work", "get", testGoalParkedNativeID, "--json"},
 		{"work", "get", "--help"},
 		{"work", "list"},
 		{"work", "list", "--json", "--bead", "work-0142"},
 		{"work", "wait", testGoalDoneCanonical, "--timeout", "10ms", "--json"},
-	}
-	for _, args := range allow {
-		if !isReadOnlyWorkBypass(args) {
-			t.Errorf("isReadOnlyWorkBypass(%q) = false, want true", args)
-		}
-	}
-
-	deny := [][]string{
-		nil,
-		{},
-		{"work"},
-		{"work", "help"},
-		{"work", "--help"},
-		{"work", "-h"},
 		{"work", "submit", "--kind", "goal", "--goal", "hi"},
+		{"work", "submit", "--kind", "verb", "--verb", "ANSWER", "--target", "work-0142", "--json"},
 		{"work", "cancel", testGoalParkedCanonical},
 		{"work", "answer", "work-0142", "1"},
 		{"work", "reply", testGoalParkedCanonical},
@@ -102,16 +138,70 @@ func TestWorkBypassPredicate(t *testing.T) {
 		{"work", "exec", "ls"},
 		{"work", "--", "ls"},
 		{"work", "--json", "get", testGoalParkedCanonical},
+		{"work", "unknown"},
+	}
+	for _, args := range allow {
+		if !isReadOnlyWorkBypass(args) {
+			t.Errorf("isReadOnlyWorkBypass(%q) = false, want true", args)
+		}
+	}
+
+	// Non-`work` commands never enter the bypass.
+	deny := [][]string{
+		nil,
+		{},
 		{"run", "--", "gh", "--version"},
 		{"job", "status", testVerbParkedMergeNativeID},
 		{"desk", "status"},
+		{"coordinator", "status"},
+		{"dispatch", "work-0142"},
 		{"gate", "plan"},
 		{"bd-proxy", "--host", "h1"},
+		{"configure"},
 	}
 	for _, args := range deny {
 		if isReadOnlyWorkBypass(args) {
 			t.Errorf("isReadOnlyWorkBypass(%q) = true, want false", args)
 		}
+	}
+}
+
+func TestWorkWantsJSON(t *testing.T) {
+	cases := []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"get", testGoalDoneCanonical}, false},
+		{[]string{"get", testGoalDoneCanonical, "--json"}, true},
+		{[]string{"get", testGoalDoneCanonical, "-json"}, true},
+		{[]string{"get", testGoalDoneCanonical, "--json=true"}, true},
+		{[]string{"get", testGoalDoneCanonical, "--json=True"}, true},
+		{[]string{"get", testGoalDoneCanonical, "--json=TRUE"}, true},
+		{[]string{"get", testGoalDoneCanonical, "--json=t"}, true},
+		{[]string{"get", testGoalDoneCanonical, "--json=T"}, true},
+		{[]string{"get", testGoalDoneCanonical, "--json=1"}, true},
+		{[]string{"get", testGoalDoneCanonical, "-json=True"}, true},
+		{[]string{"get", testGoalDoneCanonical, "--json=false"}, false},
+		{[]string{"get", testGoalDoneCanonical, "--json=False"}, false},
+		{[]string{"get", testGoalDoneCanonical, "--json=f"}, false},
+		{[]string{"get", testGoalDoneCanonical, "--json=0"}, false},
+		{[]string{"get", testGoalDoneCanonical, "--json=True", "--json=f"}, false},
+		{[]string{"get", testGoalDoneCanonical, "--json=False", "--json=T"}, true},
+		{[]string{"get", testGoalDoneCanonical, "--json=bogus"}, false},
+		{[]string{"get", "--", "--json=True"}, false},
+	}
+	for _, tc := range cases {
+		if got := workWantsJSON(tc.args); got != tc.want {
+			t.Errorf("workWantsJSON(%q) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+
+	// Pre-parse error with mixed-case --json=True emits valid JSON error envelope.
+	env, buf := workTestEnv(testUnifiedStateDir, nil)
+	err := workCmd(env, []string{"get", "--unknown-flag", "--json=True"})
+	assertExitCode(t, err, qmpExitInvalid)
+	if qe := decodeJSONError(t, buf.Bytes()); qe.Error.Code != qmpInvalidRequest {
+		t.Fatalf("--json=True pre-parse error = %+v, want invalid_request", qe.Error)
 	}
 }
 
@@ -533,6 +623,10 @@ func TestWorkCmdLayer2OperatorFenceInProcess(t *testing.T) {
 		{"work", "get", testGoalDoneCanonical, "--by=operator", "--json"},
 		{"work", "list", "--by", "human", "--json"},
 		{"work", "wait", testGoalDoneCanonical, "-by", "TJ", "--json"},
+		{"work", "submit", "--by", "alice", "--json"},
+		{"work", "cancel", testGoalParkedCanonical, "--by=operator", "--json"},
+		{"work", "help", "--by", "human", "--json"},
+		{"work", "--by", "alice", "--json"},
 	}
 	for _, layerKey := range []string{layerEnv, layerEnvLegacy} {
 		t.Run(layerKey, func(t *testing.T) {
@@ -763,23 +857,83 @@ func TestWorkCLIIntegrationReadOnlyLegacyNoRepo(t *testing.T) {
 				t.Fatalf("work wait timeout = %+v (%v)", waitOut, err)
 			}
 
-			// 6. layer2OperatorFence enforced on bypass path (custom operator "alice" from legacy config.toml + default "operator")
+			// 6. bare work / work help / --help / -h stay inert with empty stderr
+			for _, helpArgs := range [][]string{
+				{"work"},
+				{"work", "help"},
+				{"work", "--help"},
+				{"work", "-h"},
+			} {
+				out, errOut, code = runSubprocess(t, bin, cwd, baseEnv, helpArgs...)
+				if code != 0 || errOut != "" || !strings.Contains(out, "quartermaster work") {
+					t.Fatalf("%q: code=%d stderr=%q stdout=%q", helpArgs, code, errOut, out)
+				}
+			}
+
+			// 7. refused write/ANSWER/argv/unknown subcommands stay inert with exit 10 and empty stderr
+			for _, tc := range []struct {
+				args       []string
+				wantReason string
+				wantRedir  string
+			}{
+				{[]string{"work", "submit", "--kind", "goal", "--goal", "hi", "--json"}, "write_subcommand_disabled", ""},
+				{[]string{"work", "submit", "--kind", "verb", "--verb", "ANSWER", "--target", "work-0142", "--json"}, "answer_forbidden", "decision.answer"},
+				{[]string{"work", "cancel", testGoalParkedCanonical, "--json"}, "write_subcommand_disabled", ""},
+				{[]string{"work", "answer", "work-0142", "1", "--json"}, "answer_forbidden", "decision.answer"},
+				{[]string{"work", "run", "--json", "--", "gh", "pr", "merge", "1"}, "arbitrary_argv_forbidden", ""},
+				{[]string{"work", "exec", "ls", "--json"}, "arbitrary_argv_forbidden", ""},
+				{[]string{"work", "get", "--json", "--", "ls"}, "arbitrary_argv_forbidden", ""},
+				{[]string{"work", "frobnicate", "--json"}, "", ""},
+			} {
+				out, errOut, code = runSubprocess(t, bin, cwd, baseEnv, tc.args...)
+				if code != qmpExitInvalid || errOut != "" {
+					t.Fatalf("%q: code=%d stderr=%q stdout=%q", tc.args, code, errOut, out)
+				}
+				qe = decodeJSONError(t, []byte(out))
+				if qe.Error.Code != qmpInvalidRequest {
+					t.Fatalf("%q error = %+v, want invalid_request", tc.args, qe.Error)
+				}
+				if tc.wantReason != "" && qe.Error.Details["reason"] != tc.wantReason {
+					t.Fatalf("%q error = %+v, want reason=%q", tc.args, qe.Error, tc.wantReason)
+				}
+				if tc.wantRedir != "" && qe.Error.Details["redirect_operation"] != tc.wantRedir {
+					t.Fatalf("%q error = %+v, want redirect_operation=%q", tc.args, qe.Error, tc.wantRedir)
+				}
+			}
+			out, errOut, code = runSubprocess(t, bin, cwd, baseEnv, "work", "--", "ls")
+			if code != qmpExitInvalid || out != "" || !strings.Contains(errOut, "invalid_request") {
+				t.Fatalf("work -- ls: code=%d stdout=%q stderr=%q", code, out, errOut)
+			}
+
+			// 8. layer2OperatorFence enforced on bypass path for BOTH read-only and refused work subcommands
 			execEnv := cleanSubprocessEnv(home, "", layerEnv+"="+layerExec)
-			out, errOut, code = runSubprocess(t, bin, cwd, execEnv, "work", "get", testGoalDoneCanonical, "--by", "alice", "--json")
-			if code != qmpExitNotPermitted || errOut != "" {
-				t.Fatalf("layer2 fence --by alice --json: code=%d stderr=%q stdout=%q", code, errOut, out)
-			}
-			qe = decodeJSONError(t, []byte(out))
-			if qe.Error.Code != qmpNotAuthorized {
-				t.Fatalf("layer2 fence JSON error = %+v", qe.Error)
+			for _, fencedArgs := range [][]string{
+				{"work", "get", testGoalDoneCanonical, "--by", "alice", "--json"},
+				{"work", "submit", "--by", "alice", "--json"},
+				{"work", "submit", "--by", "operator", "--json"},
+				{"work", "help", "--by", "alice", "--json"},
+			} {
+				out, errOut, code = runSubprocess(t, bin, cwd, execEnv, fencedArgs...)
+				if code != qmpExitNotPermitted || errOut != "" {
+					t.Fatalf("layer2 fence %q: code=%d stderr=%q stdout=%q", fencedArgs, code, errOut, out)
+				}
+				qe = decodeJSONError(t, []byte(out))
+				if qe.Error.Code != qmpNotAuthorized || qe.Error.Details["reason"] != "layer2_operator_fence" {
+					t.Fatalf("layer2 fence %q JSON error = %+v", fencedArgs, qe.Error)
+				}
 			}
 
-			out, errOut, code = runSubprocess(t, bin, cwd, execEnv, "work", "list", "--by=operator")
-			if code != qmpExitNotPermitted || out != "" || !strings.Contains(errOut, "Layer 2") {
-				t.Fatalf("layer2 fence plain: code=%d stdout=%q stderr=%q", code, out, errOut)
+			for _, fencedPlain := range [][]string{
+				{"work", "list", "--by=operator"},
+				{"work", "submit", "--by", "operator"},
+			} {
+				out, errOut, code = runSubprocess(t, bin, cwd, execEnv, fencedPlain...)
+				if code != qmpExitNotPermitted || out != "" || !strings.Contains(errOut, "Layer 2") {
+					t.Fatalf("layer2 fence plain %q: code=%d stdout=%q stderr=%q", fencedPlain, code, out, errOut)
+				}
 			}
 
-			// 7. Verify zero directory renames, symlinks, or file mutations anywhere under $HOME.
+			// 9. Verify zero directory renames, symlinks, or file mutations anywhere under $HOME.
 			for _, absent := range []string{
 				filepath.Join(home, ".config", "quartermaster"),
 				filepath.Join(home, ".local", "state", "quartermaster"),
