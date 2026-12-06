@@ -115,6 +115,10 @@ type digestState struct {
 	// Auto is how many AUTO: notes each open bead had, to tell which steps
 	// its worker took without the operator since.
 	Auto map[string]int `json:"auto,omitempty"`
+	// PreSurfaceCleared tracks still-open beads cleared by pre-surface live
+	// re-check so subsequent digests do not re-emit "needs you:" changes while
+	// still re-alerting if a real human wait later appears.
+	PreSurfaceCleared map[string]bool `json:"presurface_cleared,omitempty"`
 }
 
 func digestPath() string      { return filepath.Join(stateDir(), "digest.md") }

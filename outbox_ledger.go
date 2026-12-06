@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -449,10 +450,20 @@ func deskDecisionOutboxBaseID(d deskDecisionView) string {
 		if d.Bead != "" {
 			return "alert:" + d.Bead
 		}
+	case d.Kind == layer2DecisionKind || d.Target != "":
+		target := d.Target
+		if target == "" {
+			target = layer2Target
+		}
+		if d.ExpectHash != "" {
+			return d.Kind + ":" + target + ":" + d.ExpectHash
+		}
+		if d.ID != "" {
+			return d.Kind + ":" + d.ID
+		}
+		return d.Kind + ":" + target
 	case d.Bead != "":
 		return d.Kind + ":" + d.Bead
-	case d.Target != "":
-		return d.Kind + ":" + d.Target
 	}
 	return d.ID
 }
@@ -567,13 +578,14 @@ type PreSurfaceTarget struct {
 // PreSurfaceResolution is the outcome of re-verifying one pending item before
 // surfacing it.
 type PreSurfaceResolution struct {
-	ItemID    string `json:"item_id"`
-	Bead      string `json:"bead,omitempty"`
-	Resolved  bool   `json:"resolved"`
-	Guarded   bool   `json:"guarded,omitempty"`
-	GuardKind string `json:"guard_kind,omitempty"`
-	Evidence  string `json:"evidence,omitempty"`
-	LookupErr string `json:"lookup_err,omitempty"`
+	ItemID     string `json:"item_id"`
+	Bead       string `json:"bead,omitempty"`
+	Resolved   bool   `json:"resolved"`
+	BeadClosed bool   `json:"bead_closed,omitempty"`
+	Guarded    bool   `json:"guarded,omitempty"`
+	GuardKind  string `json:"guard_kind,omitempty"`
+	Evidence   string `json:"evidence,omitempty"`
+	LookupErr  string `json:"lookup_err,omitempty"`
 }
 
 // PreSurfaceNote is the concise factual note surfaced when a non-RUN:,
@@ -585,6 +597,9 @@ type PreSurfaceNote struct {
 }
 
 // livePreSurfaceChecker builds a read-only live re-checker backed by bd and gh.
+// When live threads are absent (for example in read-only `desk events`), it
+// seeds blocked/prompted thread observations from st.Threads so active worker
+// approval prompts still fail closed.
 func livePreSurfaceChecker(cfg Config, st TickerState, threads []Thread) *PreSurfaceChecker {
 	branch := make(map[string]string, len(st.PRs))
 	for id, pr := range st.PRs {
@@ -597,6 +612,22 @@ func livePreSurfaceChecker(cfg Config, st TickerState, threads []Thread) *PreSur
 		if th.Bead.ID != "" {
 			thMap[th.Bead.ID] = th
 		}
+	}
+	for id, snap := range st.Threads {
+		if _, exists := thMap[id]; exists || id == "" {
+			continue
+		}
+		if snap.AgentStatus != "blocked" && len(snap.Pending) == 0 {
+			continue
+		}
+		th := Thread{Bead: Bead{ID: id}}
+		if snap.AgentStatus != "" {
+			th.Agent = &Agent{Name: agentName(id), Status: snap.AgentStatus}
+		}
+		if len(snap.Pending) > 0 {
+			th.Prompt = &ApprovalPrompt{Hash: snap.Pending[len(snap.Pending)-1]}
+		}
+		thMap[id] = th
 	}
 	gh := GH{repo: cfg.Repo}
 	return &PreSurfaceChecker{
@@ -703,15 +734,37 @@ func (c *PreSurfaceChecker) cached() *PreSurfaceChecker {
 	return out
 }
 
+var (
+	outboxURLRE           = regexp.MustCompile(`https?://\S+`)
+	outboxHumanQuestionRE = regexp.MustCompile(`\?|(?i)\bquestion\b|\boptions?\b|\(a\)`)
+)
+
+func parseClassNumberInLine(line string) (int, bool) {
+	trimmed := strings.TrimSpace(line)
+	if len(trimmed) < len("CLASS:") || !strings.EqualFold(trimmed[:len("CLASS:")], "CLASS:") {
+		return -1, false
+	}
+	normalized := "CLASS:" + trimmed[len("CLASS:"):]
+	_, n, ok := parseClassLine(normalized)
+	return n, ok && n >= 0
+}
+
 func hasCriticalSignal(notes string) bool {
-	if strings.HasPrefix(strings.TrimSpace(notes), "CRITICAL:") || extractNoteCritical(notes) {
+	if extractNoteCritical(notes) {
 		return true
 	}
 	if q, ok := parseNeedsMeQuestion(notes); ok && (q.isCritical() || q.ClassN >= 8) {
 		return true
 	}
+	if q, ok := parseFreeTextNeedsMeQuestion(notes); ok && (q.isCritical() || q.ClassN >= 8) {
+		return true
+	}
 	for _, l := range substantiveWaitingNotes(notes) {
-		if strings.HasPrefix(strings.TrimSpace(l), "CRITICAL:") {
+		trimmed := strings.TrimSpace(l)
+		if len(trimmed) >= len("CRITICAL:") && strings.EqualFold(trimmed[:len("CRITICAL:")], "CRITICAL:") {
+			return true
+		}
+		if n, ok := parseClassNumberInLine(trimmed); ok && n >= 8 {
 			return true
 		}
 	}
@@ -780,7 +833,8 @@ func isHumanGateTarget(t PreSurfaceTarget) bool {
 	}
 	return slices.Contains([]string{
 		string(EventBreaker), string(EventLeaseExpired), string(EventUnsafeAutoMerge),
-		needsMeGateAboveLevel, needsMeGateAboveMaxClass, needsMeGateNoRecommendation, needsMeGateNoClass,
+		needsMeGateNotStructured, needsMeGateAboveLevel, needsMeGateAboveMaxClass,
+		needsMeGateNoRecommendation, needsMeGateNoClass,
 	}, t.Reason)
 }
 
@@ -820,17 +874,27 @@ func preSurfaceHardGuard(t PreSurfaceTarget, liveBead *Bead, th *Thread) (bool, 
 }
 
 // hasExplicitQuestionNote reports whether notes contain an active unanswered
-// QUESTION:, CRITICAL:, CLASS:, or structured OPTIONS: block after the last
-// answer boundary.
+// structured or unstructured human question, choice block, or CLASS:/CRITICAL:
+// line after the last answer boundary.
 func hasExplicitQuestionNote(notes string) bool {
 	if _, ok := parseNeedsMeQuestion(notes); ok {
 		return true
 	}
 	for _, l := range substantiveWaitingNotes(notes) {
 		trimmed := strings.TrimSpace(l)
-		if strings.HasPrefix(trimmed, "QUESTION:") ||
-			strings.HasPrefix(trimmed, "CRITICAL:") ||
-			strings.HasPrefix(trimmed, "CLASS:") {
+		if trimmed == "" {
+			continue
+		}
+		upper := strings.ToUpper(trimmed)
+		if strings.HasPrefix(upper, "QUESTION:") ||
+			strings.HasPrefix(upper, "CRITICAL:") ||
+			strings.HasPrefix(upper, "CLASS:") ||
+			strings.HasPrefix(upper, "OPTIONS:") ||
+			questionOptionRe.MatchString(trimmed) {
+			return true
+		}
+		prose := strings.TrimSpace(outboxURLRE.ReplaceAllString(trimmed, ""))
+		if prose != "" && outboxHumanQuestionRE.MatchString(prose) {
 			return true
 		}
 	}
@@ -915,10 +979,11 @@ func evaluatePreSurface(t PreSurfaceTarget, checker *PreSurfaceChecker) PreSurfa
 			evidence += fmt.Sprintf(" (%s)", shortTitle(r, 80))
 		}
 		return PreSurfaceResolution{
-			ItemID:   t.ItemID,
-			Bead:     t.BeadID,
-			Resolved: true,
-			Evidence: evidence,
+			ItemID:     t.ItemID,
+			Bead:       t.BeadID,
+			Resolved:   true,
+			BeadClosed: true,
+			Evidence:   evidence,
 		}
 	}
 
@@ -982,6 +1047,24 @@ func checkPreSurfaceBlockers(liveBead Bead, show func(string) (Bead, error)) (bl
 	return false, ""
 }
 
+func filterForeignBranchPRs(urls []string, beadID string, branch map[string]string) []string {
+	if len(urls) == 0 || len(branch) == 0 {
+		return urls
+	}
+	own := branch[beadID]
+	return slices.DeleteFunc(slices.Clone(urls), func(u string) bool {
+		if u == own {
+			return false
+		}
+		for id, br := range branch {
+			if id != beadID && br == u {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 func collectPreSurfaceURLs(t PreSurfaceTarget, liveBead Bead, branch map[string]string) (prURLs, runURLs []string) {
 	prURLs = append(prURLs, t.PRURLs...)
 	if u := branch[t.BeadID]; u != "" {
@@ -992,7 +1075,7 @@ func collectPreSurfaceURLs(t PreSurfaceTarget, liveBead Bead, branch map[string]
 	if t.Bead != nil {
 		prURLs = append(prURLs, NotedPRs(t.Bead.Notes)...)
 	}
-	prURLs = dedupe(prURLs)
+	prURLs = filterForeignBranchPRs(dedupe(prURLs), t.BeadID, branch)
 
 	runURLs = append(runURLs, t.RunURLs...)
 	runURLs = append(runURLs, NotedRuns(liveBead.Notes)...)
@@ -1015,7 +1098,7 @@ func verifyPreSurfaceRuns(runURLs []string, lookupRun func(repo, id string) (Run
 	for _, u := range runURLs {
 		m := runURL.FindStringSubmatch(u)
 		if m == nil {
-			continue
+			return nil, false, fmt.Sprintf("run %q: unrecognized Actions run URL", u)
 		}
 		r, err := lookupRun(m[1], m[2])
 		if err != nil {
@@ -1029,17 +1112,20 @@ func verifyPreSurfaceRuns(runURLs []string, lookupRun func(repo, id string) (Run
 	return verified, true, ""
 }
 
+// prHasNoRemainingWait uses a strict allowlist (fail-closed): an open PR is
+// treated as having no remaining wait only when GitHub positively reports
+// passing checks, non-draft, no review blocker, MERGEABLE, and CLEAN/HAS_HOOKS.
 func prHasNoRemainingWait(pr DigestPR) bool {
-	if pr.Checks != "SUCCESS" || pr.IsDraft {
+	if pr.State != "OPEN" || pr.Checks != "SUCCESS" || pr.IsDraft {
 		return false
 	}
-	if pr.Mergeable == "CONFLICTING" || pr.Mergeable == "UNKNOWN" {
+	if pr.ReviewDecision != "" && pr.ReviewDecision != "APPROVED" {
 		return false
 	}
-	if slices.Contains([]string{"DIRTY", "BLOCKED", "UNSTABLE", "BEHIND"}, pr.MergeState) {
+	if pr.Mergeable != "MERGEABLE" {
 		return false
 	}
-	return pr.ReviewDecision != "CHANGES_REQUESTED" && pr.ReviewDecision != "REVIEW_REQUIRED"
+	return pr.MergeState == "CLEAN" || pr.MergeState == "HAS_HOOKS"
 }
 
 func verifyPreSurfacePRs(t PreSurfaceTarget, prURLs []string, lookupPRs func([]string) (map[string]DigestPR, int, error)) PreSurfaceResolution {
@@ -1109,7 +1195,7 @@ func preSurfaceTargetFromDigestItem(it DigestItem, branch map[string]string) Pre
 	if u := branch[b.ID]; u != "" {
 		prURLs = append(prURLs, u)
 	}
-	prURLs = dedupe(append(prURLs, NotedPRs(b.Notes)...))
+	prURLs = filterForeignBranchPRs(dedupe(append(prURLs, NotedPRs(b.Notes)...)), b.ID, branch)
 	return PreSurfaceTarget{
 		ItemID:   b.ID,
 		BeadID:   b.ID,
@@ -1144,16 +1230,37 @@ func preSurfaceTargetFromDeskDecision(e DeskEventItem, v deskDecisionView) PreSu
 	}
 }
 
+func pruneClearedNeedsYouChanges(changes []string, cleared map[string]bool) []string {
+	if len(changes) == 0 || len(cleared) == 0 {
+		return changes
+	}
+	out := make([]string, 0, len(changes))
+	for _, line := range changes {
+		if rest, ok := strings.CutPrefix(line, "needs you: "); ok {
+			id, _, _ := strings.Cut(rest, " ")
+			if cleared[id] {
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
 // applyDigestPreSurfaceRecheck re-verifies active SecNeedsYou items on d before
 // surfacing. Demonstrably resolved non-guarded items are removed from
-// SecNeedsYou and recorded as concise factual notes in d.PreSurfaceResolved.
-func applyDigestPreSurfaceRecheck(d *Digest, next *digestState, branch map[string]string, checker *PreSurfaceChecker) {
+// SecNeedsYou, pruned from stale "needs you:" changes, and recorded as concise
+// factual notes in d.PreSurfaceResolved. Still-open cleared beads remain in
+// next.Beads (and next.PreSurfaceCleared) so subsequent digests do not re-page
+// every cycle, while a newly appearing real human wait re-surfaces cleanly.
+func applyDigestPreSurfaceRecheck(d *Digest, prev digestState, next *digestState, branch map[string]string, checker *PreSurfaceChecker) {
 	if checker == nil || len(d.Sections[SecNeedsYou]) == 0 {
 		return
 	}
 	cached := checker.cached()
 	items := d.Sections[SecNeedsYou]
 	kept := make([]DigestItem, 0, len(items))
+	cleared := map[string]bool{}
 	for _, it := range items {
 		if it.Parked {
 			kept = append(kept, it)
@@ -1162,21 +1269,36 @@ func applyDigestPreSurfaceRecheck(d *Digest, next *digestState, branch map[strin
 		res := evaluatePreSurface(preSurfaceTargetFromDigestItem(it, branch), cached)
 		if !res.Resolved {
 			kept = append(kept, it)
+			if prev.PreSurfaceCleared[it.Bead.ID] && !prev.At.IsZero() {
+				change := fmt.Sprintf("needs you: %s %s", it.Bead.ID, shortTitle(it.Bead.Title, 60))
+				if !slices.Contains(d.Changes, change) {
+					d.Changes = append(d.Changes, change)
+				}
+			}
 			continue
 		}
+		cleared[it.Bead.ID] = true
 		d.PreSurfaceResolved = append(d.PreSurfaceResolved, PreSurfaceNote{
 			ItemID:   it.Bead.ID,
 			Bead:     it.Bead.ID,
 			Evidence: res.Evidence,
 		})
-		if next != nil {
-			delete(next.Beads, it.Bead.ID)
-		}
-		if strings.Contains(res.Evidence, "already closed") && d.Total > 0 {
-			d.Total--
+		if res.BeadClosed {
+			if next != nil {
+				delete(next.Beads, it.Bead.ID)
+			}
+			if d.Total > 0 {
+				d.Total--
+			}
+		} else if next != nil {
+			if next.PreSurfaceCleared == nil {
+				next.PreSurfaceCleared = map[string]bool{}
+			}
+			next.PreSurfaceCleared[it.Bead.ID] = true
 		}
 	}
 	d.Sections[SecNeedsYou] = kept
+	d.Changes = pruneClearedNeedsYouChanges(d.Changes, cleared)
 }
 
 // applyDeskPreSurfaceRecheck re-verifies pending desk decisions before

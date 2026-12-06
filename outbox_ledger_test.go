@@ -325,25 +325,27 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 	})
 
 	t.Run("blocking check passed with no remaining wait clears item", func(t *testing.T) {
-		checker := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nChecks failing on PR #42"}, nil
-			},
-			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
-				return map[string]DigestPR{
-					pr42: {Number: 42, URL: pr42, State: "OPEN", Checks: "SUCCESS", ReviewDecision: "APPROVED", Mergeable: "MERGEABLE"},
-				}, 1, nil
-			},
-		}
-		res := evaluatePreSurface(PreSurfaceTarget{
-			ItemID:   "task-ci",
-			BeadID:   "task-ci",
-			Kind:     "needs_me",
-			Question: "Checks failing on PR #42",
-			PRURLs:   []string{pr42},
-		}, checker)
-		if !res.Resolved || !strings.Contains(res.Evidence, "checks passed") {
-			t.Fatalf("want resolved passing checks, got %+v", res)
+		for _, mergeState := range []string{"CLEAN", "HAS_HOOKS"} {
+			checker := &PreSurfaceChecker{
+				ShowBead: func(id string) (Bead, error) {
+					return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nChecks failing on PR #42"}, nil
+				},
+				LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
+					return map[string]DigestPR{
+						pr42: {Number: 42, URL: pr42, State: "OPEN", Checks: "SUCCESS", ReviewDecision: "APPROVED", Mergeable: "MERGEABLE", MergeState: mergeState},
+					}, 1, nil
+				},
+			}
+			res := evaluatePreSurface(PreSurfaceTarget{
+				ItemID:   "task-ci",
+				BeadID:   "task-ci",
+				Kind:     "needs_me",
+				Question: "Checks failing on PR #42",
+				PRURLs:   []string{pr42},
+			}, checker)
+			if !res.Resolved || !strings.Contains(res.Evidence, "checks passed") {
+				t.Fatalf("mergeState=%s: want resolved passing checks, got %+v", mergeState, res)
+			}
 		}
 	})
 
@@ -432,22 +434,68 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 			t.Fatalf("cleared despite failed Actions run: %+v", res)
 		}
 
-		// 5. Open PR with green checks, but MergeState BLOCKED or Mergeable UNKNOWN.
-		checkerBlocked := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42}, nil
-			},
-			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
-				return map[string]DigestPR{
-					pr42: {Number: 42, URL: pr42, State: "OPEN", Checks: "SUCCESS", ReviewDecision: "APPROVED", MergeState: "BLOCKED"},
-				}, 1, nil
-			},
-		}
-		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-blocked-pr", BeadID: "task-blocked-pr", Kind: "needs_me"}, checkerBlocked); res.Resolved {
-			t.Fatalf("cleared despite MergeState BLOCKED: %+v", res)
+		// 5. Open PR with green checks, but unsettled or empty MergeState / Mergeable fails closed.
+		for _, badPR := range []struct {
+			name string
+			pr   DigestPR
+		}{
+			{"MergeState BLOCKED", DigestPR{Number: 42, URL: pr42, State: "OPEN", Checks: "SUCCESS", ReviewDecision: "APPROVED", Mergeable: "MERGEABLE", MergeState: "BLOCKED"}},
+			{"MergeState UNKNOWN", DigestPR{Number: 42, URL: pr42, State: "OPEN", Checks: "SUCCESS", ReviewDecision: "APPROVED", Mergeable: "MERGEABLE", MergeState: "UNKNOWN"}},
+			{"MergeState DRAFT", DigestPR{Number: 42, URL: pr42, State: "OPEN", Checks: "SUCCESS", ReviewDecision: "APPROVED", Mergeable: "MERGEABLE", MergeState: "DRAFT"}},
+			{"MergeState empty", DigestPR{Number: 42, URL: pr42, State: "OPEN", Checks: "SUCCESS", ReviewDecision: "APPROVED", Mergeable: "MERGEABLE", MergeState: ""}},
+			{"both Mergeable and MergeState empty", DigestPR{Number: 42, URL: pr42, State: "OPEN", Checks: "SUCCESS", ReviewDecision: "APPROVED"}},
+			{"Mergeable UNKNOWN", DigestPR{Number: 42, URL: pr42, State: "OPEN", Checks: "SUCCESS", ReviewDecision: "APPROVED", Mergeable: "UNKNOWN", MergeState: "CLEAN"}},
+		} {
+			checkerBad := &PreSurfaceChecker{
+				ShowBead: func(id string) (Bead, error) {
+					return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42}, nil
+				},
+				LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
+					return map[string]DigestPR{pr42: badPR.pr}, 1, nil
+				},
+			}
+			if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-bad-pr", BeadID: "task-bad-pr", Kind: "needs_me"}, checkerBad); res.Resolved {
+				t.Fatalf("%s: cleared despite unsettled merge state: %+v", badPR.name, res)
+			}
 		}
 
-		// 6. Open blocking bead dependency or blocker lookup failure fails closed.
+		// 6. Foreign bead's branch PR referenced in notes never clears this bead.
+		checkerForeign := &PreSurfaceChecker{
+			BranchPR: map[string]string{"task-other": pr42},
+			ShowBead: func(id string) (Bead, error) {
+				return Bead{ID: id, Status: StatusNeedsMe, Notes: "Related PR: " + pr42 + "\nWaiting on my own follow-up"}, nil
+			},
+			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
+				return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
+			},
+		}
+		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-me", BeadID: "task-me", Kind: "needs_me", PRURLs: []string{pr42}}, checkerForeign); res.Resolved {
+			t.Fatalf("foreign bead's branch PR cleared unrelated bead: %+v", res)
+		}
+		digestTarget := preSurfaceTargetFromDigestItem(DigestItem{
+			Bead: Bead{ID: "task-me", Status: StatusNeedsMe, Notes: "Related PR: " + pr42},
+		}, map[string]string{"task-other": pr42})
+		if len(digestTarget.PRURLs) != 0 {
+			t.Fatalf("preSurfaceTargetFromDigestItem kept foreign branch PR: %v", digestTarget.PRURLs)
+		}
+
+		// 7. Unrecognized Actions run URL fails closed instead of skipping.
+		checkerBadRun := &PreSurfaceChecker{
+			ShowBead: func(id string) (Bead, error) {
+				return Bead{ID: id, Status: StatusNeedsMe, Notes: "Waiting on run"}, nil
+			},
+			LookupRun: func(repo, id string) (Run, error) {
+				return Run{ID: 99, Status: "completed", Conclusion: "success"}, nil
+			},
+		}
+		if res := evaluatePreSurface(PreSurfaceTarget{
+			ItemID: "task-bad-run", BeadID: "task-bad-run", Kind: "needs_me",
+			RunURLs: []string{"https://github.com/acme/app/actions/not-a-run"},
+		}, checkerBadRun); res.Resolved || res.LookupErr == "" {
+			t.Fatalf("unrecognized run URL must fail closed: %+v", res)
+		}
+
+		// 8. Open blocking bead dependency or blocker lookup failure fails closed.
 		checkerOpenDep := &PreSurfaceChecker{
 			ShowBead: func(id string) (Bead, error) {
 				if id == "task-dep-open" {
@@ -608,6 +656,30 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 			},
 			wantGuard: "human_gate",
 		},
+		{
+			name: "unstructured free-text human gate reason",
+			target: PreSurfaceTarget{
+				ItemID: "task-free", BeadID: "task-free", Kind: "needs_me",
+				Reason: needsMeGateNotStructured, Question: "Should we proceed?",
+			},
+			wantGuard: "human_gate",
+		},
+		{
+			name: "unstructured CLASS 8 note without OPTIONS",
+			target: PreSurfaceTarget{
+				ItemID: "task-u8", BeadID: "task-u8", Kind: "needs_me",
+				Question: "Delete production bucket?\nCLASS: 8 — prod delete",
+			},
+			wantGuard: "critical",
+		},
+		{
+			name: "lowercase unstructured class 9 note without OPTIONS",
+			target: PreSurfaceTarget{
+				ItemID: "task-u9", BeadID: "task-u9", Kind: "needs_me",
+				Question: "Loosen hook policy\nclass: 9 — settings change",
+			},
+			wantGuard: "critical",
+		},
 	}
 
 	for _, tc := range guardedCases {
@@ -673,21 +745,48 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("open bead with unanswered QUESTION is never cleared by merged PR", func(t *testing.T) {
-		checker := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nQUESTION: one region first, or all at once?"}, nil
-			},
-			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
-				return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
+	t.Run("open bead with unstructured human questions is never cleared by merged PR", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			notes string
+		}{
+			{"uppercase QUESTION", "PR: " + pr42 + "\nQUESTION: one region first, or all at once?"},
+			{"lowercase Question without ?", "PR: " + pr42 + "\nQuestion: hold deploy until tomorrow"},
+			{"free-text question with ?", "PR: " + pr42 + "\nShould we wait for the schema migration?"},
+			{"bare OPTIONS block without QUESTION", "PR: " + pr42 + "\nOPTIONS:\n1. Roll back\n2. Keep"},
+			{"bare numbered choices", "PR: " + pr42 + "\n1. Roll back\n2. Keep"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				checker := &PreSurfaceChecker{
+					ShowBead: func(id string) (Bead, error) {
+						return Bead{ID: id, Status: StatusNeedsMe, Notes: tc.notes}, nil
+					},
+					LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
+						return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
+					},
+				}
+				res := evaluatePreSurface(PreSurfaceTarget{
+					ItemID: "app-ask", BeadID: "app-ask", Kind: "needs_me",
+					Question: tc.notes, PRURLs: []string{pr42},
+				}, checker)
+				if res.Resolved || !res.Guarded || res.GuardKind != "human_gate" {
+					t.Fatalf("%s: merged PR bypassed human question: %+v", tc.name, res)
+				}
+			})
+		}
+	})
+
+	t.Run("livePreSurfaceChecker seeds blocked prompt guard from TickerState snapshots", func(t *testing.T) {
+		st := TickerState{
+			Threads: map[string]Snapshot{
+				"task-snap-blk": {AgentStatus: "blocked", Pending: []string{"deadbeef"}},
 			},
 		}
-		res := evaluatePreSurface(PreSurfaceTarget{
-			ItemID: "app-ask", BeadID: "app-ask", Kind: "needs_me",
-			Question: "QUESTION: one region first, or all at once?", PRURLs: []string{pr42},
-		}, checker)
-		if res.Resolved || !res.Guarded || res.GuardKind != "human_gate" {
-			t.Fatalf("merged PR bypassed unanswered QUESTION: %+v", res)
+		checker := livePreSurfaceChecker(Config{Repo: "/r"}, st, nil)
+		checker.ShowBead = allResolvedChecker.ShowBead
+		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-snap-blk", BeadID: "task-snap-blk", Kind: "needs_me"}, checker)
+		if res.Resolved || !res.Guarded || res.GuardKind != "approval_prompt" {
+			t.Fatalf("ticker snapshot blocked worker was cleared: %+v", res)
 		}
 	})
 
@@ -920,41 +1019,125 @@ func TestDigestOutboxLedgerAndPreSurfaceEndToEnd(t *testing.T) {
 func TestDigestPreSurfaceClearedOnlyDoesNotPageOperator(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	pr42 := "https://github.com/acme/app/pull/42"
-	env := digestEnv{
-		open: func() ([]Bead, error) {
-			return []Bead{{
-				ID: "task-stale", Title: "Wait on PR 42", Status: StatusNeedsMe, Priority: 2,
-				Notes: "PR: " + pr42 + "\nWaiting on PR #42 merge", UpdatedAt: t0.Add(-time.Hour),
-			}}, nil
-		},
-		closed:  func(time.Time) ([]Bead, error) { return nil, nil },
-		agents:  func() ([]Agent, error) { return nil, nil },
-		ticker:  func() TickerState { return TickerState{} },
-		snoozes: func() SnoozeState { return SnoozeState{} },
-		lookup: func(urls []string) (map[string]DigestPR, int, error) {
-			return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
-		},
-		show: func(id string) (Bead, error) {
-			return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nWaiting on PR #42 merge"}, nil
-		},
+	// Seed an existing digest-state.json (!prev.At.IsZero()) so buildDigestFor
+	// actively emits "needs you: ..." change lines on first appearance and
+	// subsequent hourly cycles.
+	if err := saveDigestState(digestState{
+		At:    t0.Add(-time.Hour),
+		Beads: map[string]Section{"task-wip": SecInProgress},
+		PRs:   map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}},
+	}); err != nil {
+		t.Fatal(err)
 	}
-	paged := false
+
+	staleNotes := "PR: " + pr42 + "\nWaiting on PR #42 merge"
+	makeEnv := func() digestEnv {
+		return digestEnv{
+			open: func() ([]Bead, error) {
+				return []Bead{
+					{ID: "task-wip", Title: "Background work", Status: StatusInProgress, Priority: 2, UpdatedAt: t0.Add(-time.Hour)},
+					{ID: "task-stale", Title: "Wait on PR 42", Status: StatusNeedsMe, Priority: 2, Notes: staleNotes, UpdatedAt: t0.Add(-time.Hour)},
+				}, nil
+			},
+			closed:  func(time.Time) ([]Bead, error) { return nil, nil },
+			agents:  func() ([]Agent, error) { return nil, nil },
+			ticker:  func() TickerState { return TickerState{} },
+			snoozes: func() SnoozeState { return SnoozeState{} },
+			lookup: func(urls []string) (map[string]DigestPR, int, error) {
+				return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
+			},
+			show: func(id string) (Bead, error) {
+				if id == "task-stale" {
+					return Bead{ID: id, Title: "Wait on PR 42", Status: StatusNeedsMe, Notes: staleNotes}, nil
+				}
+				return Bead{ID: id, Status: StatusInProgress}, nil
+			},
+		}
+	}
+	pages := 0
 	deliv := digestDelivery{
-		desktop: func(string, string) error { paged = true; return nil },
+		desktop: func(string, string) error { pages++; return nil },
 	}
 	var buf bytes.Buffer
-	if err := runDigestWith(Config{Repo: "/r"}, env, deliv, "desktop", false, false, t0, &buf); err != nil {
-		t.Fatalf("runDigestWith: %v", err)
+
+	// Cycle 1: stale resolved item first appears with existing digest-state.json ->
+	// cleared from Needs you AND pruned from d.Changes -> zero desktop page.
+	if err := runDigestWith(Config{Repo: "/r"}, makeEnv(), deliv, "desktop", false, false, t0, &buf); err != nil {
+		t.Fatalf("cycle 1 runDigestWith: %v", err)
 	}
-	if paged {
-		t.Fatal("stale resolved item paged desktop despite pre-surface clearing")
+	if pages != 0 {
+		t.Fatalf("cycle 1 paged desktop (%d times) despite pre-surface clearing", pages)
 	}
-	md, err := os.ReadFile(digestPath())
+	md1, err := os.ReadFile(digestPath())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(md), "## Cleared on live re-check (1)") || !strings.Contains(string(md), "## Needs you (0)") {
-		t.Fatalf("digest did not clear stale item cleanly:\n%s", md)
+	if !strings.Contains(string(md1), "## Cleared on live re-check (1)") ||
+		!strings.Contains(string(md1), "## Needs you (0)") ||
+		strings.Contains(string(md1), "needs you: task-stale") {
+		t.Fatalf("cycle 1 digest did not clear stale item cleanly:\n%s", md1)
+	}
+
+	// Cycle 2 (1h later): still-open cleared bead must NOT re-emit "needs you:"
+	// or re-page hourly.
+	if err := runDigestWith(Config{Repo: "/r"}, makeEnv(), deliv, "desktop", false, false, t0.Add(time.Hour), &buf); err != nil {
+		t.Fatalf("cycle 2 runDigestWith: %v", err)
+	}
+	if pages != 0 {
+		t.Fatalf("cycle 2 re-paged desktop (%d times) for still-open cleared bead", pages)
+	}
+
+	// Cycle 3 (2h later): a real human QUESTION arrives on task-stale ->
+	// must NOT clear, must emit "needs you:", and must page desktop in full.
+	staleNotes = "PR: " + pr42 + "\nQUESTION: Should we roll back the deploy?"
+	if err := runDigestWith(Config{Repo: "/r"}, makeEnv(), deliv, "desktop", false, false, t0.Add(2*time.Hour), &buf); err != nil {
+		t.Fatalf("cycle 3 runDigestWith: %v", err)
+	}
+	if pages != 1 {
+		t.Fatalf("cycle 3 pages = %d, want 1 when genuine question arrives", pages)
+	}
+	md3, err := os.ReadFile(digestPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(md3), "needs you: task-stale") || !strings.Contains(string(md3), "QUESTION: Should we roll back the deploy?") {
+		t.Fatalf("cycle 3 did not re-surface genuine question:\n%s", md3)
+	}
+}
+
+func TestDeskOutboxLayer2StableItemIDAcrossSiblingDialogs(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	d1 := deskDecisionView{
+		ID: "100-quartermaster-exec-decision_needed", Target: layer2Target,
+		Kind: layer2DecisionKind, Reason: deskReasonLayer2GuardAsk,
+		Question: "Allow git push?", ExpectHash: "aaaa1111", At: t0,
+	}
+	d2 := deskDecisionView{
+		ID: "200-quartermaster-exec-decision_needed", Target: layer2Target,
+		Kind: layer2DecisionKind, Reason: deskReasonLayer2Dialog,
+		Question: "Confirm staging target?", ExpectHash: "bbbb2222", At: t0.Add(time.Hour),
+	}
+
+	// Day 1: d1 reported alone.
+	cands1 := deskDecisionOutboxCandidates([]deskDecisionView{d1})
+	if cands1[0].ItemID != "layer2:quartermaster-exec:aaaa1111" {
+		t.Fatalf("d1 item_id = %q, want stable hash-qualified id", cands1[0].ItemID)
+	}
+	if _, err := commitOutboxSurface(OutboxSurfaceDesk, cands1, "0000000000000000100", true, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Day 2: sibling d2 opens alongside d1 -> d1 keeps its item_id and advances to day 2.
+	ledger, err := loadOutboxLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	annotated, _ := applyDeskOutboxLedger([]deskDecisionView{d1, d2}, ledger, t0.Add(25*time.Hour))
+	if annotated[0].OutboxDelta != OutboxDeltaRepeat || annotated[0].DayCount != 2 || annotated[0].StillWaiting != "still waiting, day 2" {
+		t.Fatalf("d1 day 2 eval with sibling = %+v, want repeat day 2", annotated[0])
+	}
+	if annotated[1].OutboxDelta != OutboxDeltaNew || annotated[1].DayCount != 1 {
+		t.Fatalf("d2 eval = %+v, want new day 1", annotated[1])
 	}
 }
 

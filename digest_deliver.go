@@ -84,7 +84,7 @@ func runDigestWith(cfg Config, env digestEnv, delivery digestDelivery, deliver s
 	}
 	d, next := buildDigestFor(in, prev, cfg, now)
 	d.Warnings = warnings
-	applyDigestPreSurfaceRecheck(&d, &next, in.branch, digestPreSurfaceChecker(env, in))
+	applyDigestPreSurfaceRecheck(&d, prev, &next, in.branch, digestPreSurfaceChecker(env, in))
 	ledger, ledgerErr := loadOutboxLedger()
 	if ledgerErr != nil {
 		d.Warnings = append(d.Warnings, "outbox ledger: "+ledgerErr.Error())
