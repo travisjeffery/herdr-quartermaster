@@ -640,28 +640,29 @@ func tapBaseFor(ip string, port int) string {
 }
 
 type tapServer struct {
-	cfg             TapConfig
-	fullCfg         Config
-	env             promptEnv
-	inbox           *tapInboxEnv
-	base            string // "http://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
-	boundIP         net.IP
-	secret          []byte
-	secretPath      string
-	whois           func(ip string) (tapIdentity, error)
-	selfIdentity    func() (tapSelfIdentity, error)
-	tapPolicy       func() (TapConfig, error)
-	consume         func(nonce string, exp time.Time, now time.Time) (bool, error)
-	now             func() time.Time
-	logf            func(format string, args ...any)
-	v1CursorKey     []byte
-	v1StateDir      string
-	v1Lineage       string
-	v1Inbox         string
-	v1WaitPoll      time.Duration
-	v1SSETick       time.Duration
-	v1RevocationGen func(device string) string
-	policyMu        sync.RWMutex
+	cfg               TapConfig
+	fullCfg           Config
+	env               promptEnv
+	inbox             *tapInboxEnv
+	base              string // "http://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
+	boundIP           net.IP
+	secret            []byte
+	secretPath        string
+	whois             func(ip string) (tapIdentity, error)
+	selfIdentity      func() (tapSelfIdentity, error)
+	tapPolicy         func() (TapConfig, error)
+	consume           func(nonce string, exp time.Time, now time.Time) (bool, error)
+	now               func() time.Time
+	logf              func(format string, args ...any)
+	v1CursorKey       []byte
+	v1StateDir        string // test-only override for run projector fixture dirs; production uses stateDir() everywhere
+	v1Lineage         string
+	v1Inbox           string
+	v1WaitPoll        time.Duration
+	v1SSETick         time.Duration
+	v1RevocationGen   func(device string) string
+	v1AfterEventsWait func() // test-only hook invoked right after waitEventLogScoped returns
+	policyMu          sync.RWMutex
 	// mu serializes answers: two links for one prompt are both live until the
 	// prompt clears, and without it two near-simultaneous taps could both
 	// read the prompt before either answers it.
@@ -789,7 +790,10 @@ func (s *tapServer) authenticatePeer(r *http.Request, devices []string, enforceS
 // every tap and Web Inbox route: tailnet source IP, successful `tailscale
 // whois`, and explicit membership in [tap] devices.
 func (s *tapServer) authenticate(r *http.Request) (tapIdentity, string, bool) {
-	return s.authenticatePeer(r, s.cfg.Devices, false)
+	s.policyMu.RLock()
+	devices := append([]string(nil), s.cfg.Devices...)
+	s.policyMu.RUnlock()
+	return s.authenticatePeer(r, devices, false)
 }
 
 func (s *tapServer) journalRefusal(bead, reason string) {

@@ -2056,3 +2056,424 @@ func TestTapV1DecisionReadOnlyGolden(t *testing.T) {
 	}
 	assertJSONMatchesGolden(t, got, filepath.Join(testUnifiedGoldenDir, "http_v1_decision_readonly.json"))
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for round-1 skeptical review findings
+
+func TestTapV1EventsWaitNoSilentSkipTOCTOU(t *testing.T) {
+	t.Run("timeout preserves snapshot cursor before post-wait append", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
+		s.now = func() time.Time { return testUnifiedNow }
+
+		if _, err := eventLogAppend(qmpEvent{
+			Kind: qmpEventSignalSet, At: testUnifiedNow,
+			Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000001"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Append a matching event right after waitEventLogScoped returns on timeout.
+		s.v1AfterEventsWait = func() {
+			_, _ = eventLogAppend(qmpEvent{
+				Kind: qmpEventSignalSet, At: testUnifiedNow.Add(time.Second),
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000002"},
+			})
+		}
+
+		rec := v1Request(s, http.MethodGet, "/v1/events?wait=30ms", testV1PeerAddr, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("wait timeout = %d %s", rec.Code, rec.Body.String())
+		}
+		var waitPage TapV1EventPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &waitPage); err != nil {
+			t.Fatal(err)
+		}
+		if waitPage.TimedOut == nil || !*waitPage.TimedOut || len(waitPage.Events) != 0 {
+			t.Fatalf("expected timed_out=true with 0 events, got %+v", waitPage)
+		}
+
+		s.v1AfterEventsWait = nil
+		recNext := v1Request(s, http.MethodGet, "/v1/events?cursor="+waitPage.NextCursor, testV1PeerAddr, nil)
+		if recNext.Code != http.StatusOK {
+			t.Fatalf("follow-up poll = %d %s", recNext.Code, recNext.Body.String())
+		}
+		var nextPage TapV1EventPage
+		if err := json.Unmarshal(recNext.Body.Bytes(), &nextPage); err != nil {
+			t.Fatal(err)
+		}
+		if len(nextPage.Events) != 1 || nextPage.Events[0].Subject.SignalID != "sig-000000000002" {
+			t.Fatalf("post-timeout event was skipped; got %+v", nextPage.Events)
+		}
+	})
+
+	t.Run("wake with has_more=false preserves snapshot cursor before post-wait append", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
+		s.now = func() time.Time { return testUnifiedNow }
+
+		if _, err := eventLogAppend(qmpEvent{
+			Kind: qmpEventSignalSet, At: testUnifiedNow,
+			Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000001"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		runAfter(t, 30*time.Millisecond, func() {
+			_, _ = eventLogAppend(qmpEvent{
+				Kind: qmpEventSignalSet, At: testUnifiedNow.Add(time.Second),
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000002"},
+			})
+		})
+		s.v1AfterEventsWait = func() {
+			_, _ = eventLogAppend(qmpEvent{
+				Kind: qmpEventSignalSet, At: testUnifiedNow.Add(2 * time.Second),
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000003"},
+			})
+		}
+
+		rec := v1Request(s, http.MethodGet, "/v1/events?wait=2s", testV1PeerAddr, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("wait wake = %d %s", rec.Code, rec.Body.String())
+		}
+		var waitPage TapV1EventPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &waitPage); err != nil {
+			t.Fatal(err)
+		}
+		if len(waitPage.Events) != 1 || waitPage.Events[0].Subject.SignalID != "sig-000000000002" || waitPage.HasMore {
+			t.Fatalf("unexpected wake page: %+v", waitPage)
+		}
+
+		s.v1AfterEventsWait = nil
+		recNext := v1Request(s, http.MethodGet, "/v1/events?cursor="+waitPage.NextCursor, testV1PeerAddr, nil)
+		if recNext.Code != http.StatusOK {
+			t.Fatalf("follow-up poll = %d %s", recNext.Code, recNext.Body.String())
+		}
+		var nextPage TapV1EventPage
+		if err := json.Unmarshal(recNext.Body.Bytes(), &nextPage); err != nil {
+			t.Fatal(err)
+		}
+		if len(nextPage.Events) != 1 || nextPage.Events[0].Subject.SignalID != "sig-000000000003" {
+			t.Fatalf("post-wake event was skipped; got %+v", nextPage.Events)
+		}
+	})
+
+	t.Run("empty-dir bootstrap mid-wait plus post-wait append never skips", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
+		s.now = func() time.Time { return testUnifiedNow }
+
+		runAfter(t, 30*time.Millisecond, func() {
+			_, _ = eventLogAppend(qmpEvent{
+				Kind: qmpEventSignalSet, At: testUnifiedNow,
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000011"},
+			})
+		})
+		s.v1AfterEventsWait = func() {
+			_, _ = eventLogAppend(qmpEvent{
+				Kind: qmpEventSignalSet, At: testUnifiedNow.Add(time.Second),
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000012"},
+			})
+		}
+
+		rec := v1Request(s, http.MethodGet, "/v1/events?wait=2s", testV1PeerAddr, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("bootstrap wait = %d %s", rec.Code, rec.Body.String())
+		}
+		var waitPage TapV1EventPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &waitPage); err != nil {
+			t.Fatal(err)
+		}
+		if len(waitPage.Events) != 1 || waitPage.Events[0].Subject.SignalID != "sig-000000000011" {
+			t.Fatalf("unexpected bootstrap wake page: %+v", waitPage)
+		}
+
+		s.v1AfterEventsWait = nil
+		recNext := v1Request(s, http.MethodGet, "/v1/events?cursor="+waitPage.NextCursor, testV1PeerAddr, nil)
+		if recNext.Code != http.StatusOK {
+			t.Fatalf("follow-up poll after bootstrap = %d %s", recNext.Code, recNext.Body.String())
+		}
+		var nextPage TapV1EventPage
+		if err := json.Unmarshal(recNext.Body.Bytes(), &nextPage); err != nil {
+			t.Fatal(err)
+		}
+		if len(nextPage.Events) != 1 || nextPage.Events[0].Subject.SignalID != "sig-000000000012" {
+			t.Fatalf("post-bootstrap event was skipped; got %+v", nextPage.Events)
+		}
+	})
+
+	t.Run("empty-dir timeout plus post-wait bootstrap delivers seq 1", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
+		s.now = func() time.Time { return testUnifiedNow }
+
+		s.v1AfterEventsWait = func() {
+			_, _ = eventLogAppend(qmpEvent{
+				Kind: qmpEventSignalSet, At: testUnifiedNow,
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000021"},
+			})
+		}
+
+		rec := v1Request(s, http.MethodGet, "/v1/events?wait=30ms", testV1PeerAddr, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("empty timeout wait = %d %s", rec.Code, rec.Body.String())
+		}
+		var waitPage TapV1EventPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &waitPage); err != nil {
+			t.Fatal(err)
+		}
+
+		s.v1AfterEventsWait = nil
+		recNext := v1Request(s, http.MethodGet, "/v1/events?cursor="+waitPage.NextCursor, testV1PeerAddr, nil)
+		if recNext.Code != http.StatusOK {
+			t.Fatalf("follow-up poll = %d %s", recNext.Code, recNext.Body.String())
+		}
+		var nextPage TapV1EventPage
+		if err := json.Unmarshal(recNext.Body.Bytes(), &nextPage); err != nil {
+			t.Fatal(err)
+		}
+		if len(nextPage.Events) != 1 || nextPage.Events[0].Subject.SignalID != "sig-000000000021" {
+			t.Fatalf("seq 1 after empty timeout was skipped; got %+v", nextPage.Events)
+		}
+	})
+}
+
+func TestTapV1LeasePaginationWithScrubbedResourcePath(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
+	s.now = func() time.Time { return testUnifiedNow }
+
+	// All three match leaseResourceRE; the first two contain path segments
+	// scrubbed by tapV1HostPathRE in JSON display output.
+	wantOrder := []string{"deploy:/var/api", "iac:/tmp/stack", "z:final"}
+	wantIDs := make([]string, 0, len(wantOrder))
+	for _, res := range wantOrder {
+		lr, err := acquireLease(leaseAcquireRequest{
+			V: qmpVersion, Resource: res, Bead: "work-0142", TTLSeconds: 600,
+		}, nil, testUnifiedNow)
+		if err != nil {
+			t.Fatalf("acquireLease(%q): %v", res, err)
+		}
+		wantIDs = append(wantIDs, lr.ID)
+	}
+
+	var gotIDs []string
+	var gotResources []string
+	cursor := ""
+	for pageNum := 0; pageNum < 5; pageNum++ {
+		target := "/v1/leases?limit=1"
+		if cursor != "" {
+			target += "&cursor=" + cursor
+		}
+		rec := v1Request(s, http.MethodGet, target, testV1PeerAddr, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("lease page %d: HTTP %d; body=%s", pageNum, rec.Code, rec.Body.String())
+		}
+		assertNoForbiddenV1Content(t, fmt.Sprintf("lease page %d", pageNum), rec.Body.String())
+		if strings.Contains(rec.Body.String(), "/var/api") || strings.Contains(rec.Body.String(), "/tmp/stack") {
+			t.Fatalf("lease page %d leaked raw path segment:\n%s", pageNum, rec.Body.String())
+		}
+		var page TapV1LeaseListEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Leases) != 1 {
+			t.Fatalf("lease page %d len = %d, want 1", pageNum, len(page.Leases))
+		}
+		gotIDs = append(gotIDs, page.Leases[0].ID)
+		gotResources = append(gotResources, page.Leases[0].Resource)
+		if !page.HasMore {
+			if page.NextCursor != "" {
+				t.Fatalf("final lease page should not emit next_cursor, got %q", page.NextCursor)
+			}
+			break
+		}
+		cursor = page.NextCursor
+	}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("paginated lease IDs = %v, want %v", gotIDs, wantIDs)
+	}
+	wantDisplay := []string{"deploy:[redacted-path]", "iac:[redacted-path]", "z:final"}
+	if !slices.Equal(gotResources, wantDisplay) {
+		t.Fatalf("displayed lease resources = %v, want %v", gotResources, wantDisplay)
+	}
+}
+
+func TestTapV1RunEnvelopeScrubsVerifiedAndEffectsHostPaths(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
+
+	// 1. Goal delegation with host paths in result.verified[].field and .by.
+	dlgID := "dlg-abcdef123456"
+	dlgCanon := "run-g-abcdef123456"
+	dlgDir := filepath.Join(dir, "delegations", dlgID)
+	if err := os.MkdirAll(dlgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dlgSpec := DelegationSpec{
+		Version:   delegationSchemaVersion,
+		ID:        dlgID,
+		Bead:      "work-0142",
+		Goal:      "Verify deployment artifacts",
+		CreatedAt: testUnifiedNow,
+	}
+	sb, _ := json.Marshal(dlgSpec)
+	if err := os.WriteFile(filepath.Join(dlgDir, "spec.json"), sb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ev1, _ := json.Marshal(DelegationEvent{At: testUnifiedNow, State: DelegationQueued})
+	ev2, _ := json.Marshal(DelegationEvent{
+		At:    testUnifiedNow.Add(time.Minute),
+		State: DelegationDone,
+		Result: &RunResult{
+			Outcome: DelegationDone,
+			Summary: "verified /home/alice/summary",
+			Beads:   []string{"work-0142"},
+			Verified: []RunVerification{
+				{
+					Field: "/home/alice/secret/report.md",
+					By:    "/data/worktrees/verifier-host",
+					At:    testUnifiedNow.Add(30 * time.Second),
+				},
+			},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dlgDir, "events.jsonl"), append(append(ev1, '\n'), append(ev2, '\n')...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Verb job with host paths in target, head, and evidence fields.
+	jobSpec := JobSpec{
+		Version:   1,
+		Key:       "test-verified-effects-scrub",
+		CreatedAt: testUnifiedNow.Add(time.Second),
+		Request: JobRequest{
+			Verb:   JobVerbMerge,
+			Target: "/home/alice/repo",
+			By:     "coordinator",
+		},
+	}
+	digest, err := jobSpec.digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobSpec.ID = digest
+	jobCanon := "run-v-" + digest
+	jobDir := filepath.Join(dir, "jobs", digest)
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jb, _ := json.Marshal(jobSpec)
+	if err := os.WriteFile(filepath.Join(jobDir, "job.json"), jb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jev1, _ := json.Marshal(jobEvent{At: testUnifiedNow, Kind: jobEventQueued, Class: -1, Level: -1, EffectiveBy: "coordinator"})
+	jev2, _ := json.Marshal(jobEvent{At: testUnifiedNow.Add(time.Second), Kind: jobEventClaimed, Class: -1, Level: -1})
+	jev3, _ := json.Marshal(jobEvent{At: testUnifiedNow.Add(2 * time.Second), Kind: jobEventIntent, Attempt: 1, Head: "/var/run/herdr.sock", Class: -1, Level: -1})
+	jev4, _ := json.Marshal(jobEvent{
+		At: testUnifiedNow.Add(3 * time.Second), Kind: jobEventOutcome,
+		Result: resultOK, Head: "/Users/alice/head", BeadStatus: "/tmp/bead-status",
+		PRState: "/home/alice/pr", Checks: "/data/worktrees/checks", Class: -1, Level: -1,
+	})
+	jev5, _ := json.Marshal(jobEvent{At: testUnifiedNow.Add(4 * time.Second), Kind: jobEventDone, Class: -1, Level: -1})
+	var jBuf bytes.Buffer
+	for _, line := range [][]byte{jev1, jev2, jev3, jev4, jev5} {
+		jBuf.Write(line)
+		jBuf.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(jobDir, "events.jsonl"), jBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
+	s.now = func() time.Time { return testUnifiedNow.Add(time.Minute) }
+
+	// Check GET /v1/runs/{run_id} for both runs AND GET /v1/runs list.
+	for _, path := range []string{"/v1/runs/" + dlgCanon, "/v1/runs/" + jobCanon, "/v1/runs"} {
+		rec := v1Request(s, http.MethodGet, path, testV1PeerAddr, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d %s", path, rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		assertNoForbiddenV1Content(t, path, body)
+		for _, leaked := range []string{"/tmp/bead-status", "verifier-host", "report.md"} {
+			if strings.Contains(body, leaked) {
+				t.Fatalf("GET %s leaked %q:\n%s", path, leaked, body)
+			}
+		}
+	}
+
+	recDlg := v1Request(s, http.MethodGet, "/v1/runs/"+dlgCanon, testV1PeerAddr, nil)
+	var dlgEnv WorkRunEnvelope
+	if err := json.Unmarshal(recDlg.Body.Bytes(), &dlgEnv); err != nil {
+		t.Fatal(err)
+	}
+	if dlgEnv.Result == nil || len(dlgEnv.Result.Verified) != 1 ||
+		dlgEnv.Result.Verified[0].Field != "[redacted-path]" || dlgEnv.Result.Verified[0].By != "[redacted-path]" {
+		t.Fatalf("expected scrubbed Result.Verified, got %+v", dlgEnv.Result)
+	}
+
+	recJob := v1Request(s, http.MethodGet, "/v1/runs/"+jobCanon, testV1PeerAddr, nil)
+	var jobEnv WorkRunEnvelope
+	if err := json.Unmarshal(recJob.Body.Bytes(), &jobEnv); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobEnv.Effects) != 1 || jobEnv.Effects[0].Target != "[redacted-path]" ||
+		jobEnv.Effects[0].Head != "[redacted-path]" || jobEnv.Effects[0].Evidence == nil ||
+		jobEnv.Effects[0].Evidence.BeadStatus != "[redacted-path]" ||
+		jobEnv.Effects[0].Evidence.PRState != "[redacted-path]" ||
+		jobEnv.Effects[0].Evidence.Checks != "[redacted-path]" ||
+		jobEnv.Effects[0].Evidence.Head != "[redacted-path]" {
+		t.Fatalf("expected scrubbed Effects target/head/evidence, got %+v", jobEnv.Effects)
+	}
+}
+
+func TestTapV1LongPollRecheckCadenceAndPreEmitRevocation(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+
+	var whoisCalls atomic.Int32
+	var allowed atomic.Bool
+	allowed.Store(true)
+
+	s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
+	s.v1SSETick = 120 * time.Millisecond
+	s.tapPolicy = func() (TapConfig, error) {
+		if allowed.Load() {
+			return TapConfig{Enabled: true, Devices: []string{testV1PeerDevice}}, nil
+		}
+		return TapConfig{Enabled: true, Devices: []string{testV1Peer2Device}}, nil
+	}
+	origWhois := s.whois
+	s.whois = func(ip string) (tapIdentity, error) {
+		whoisCalls.Add(1)
+		return origWhois(ip)
+	}
+
+	// 1. 180ms idle wait with 120ms recheck cadence: open + 1 periodic tick + final pre-emit = <= 4 calls (not ~25).
+	rec := v1Request(s, http.MethodGet, "/v1/events?wait=180ms", testV1PeerAddr, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("idle wait = %d %s", rec.Code, rec.Body.String())
+	}
+	if calls := whoisCalls.Load(); calls < 2 || calls > 5 {
+		t.Fatalf("expected throttled whois calls in [2,5] during 180ms wait, got %d", calls)
+	}
+
+	// 2. Even if revocation occurs immediately before emitting a woke event (inside
+	//    the throttle window), the unthrottled pre-emit check rejects with 403 + zero leak.
+	runAfter(t, 25*time.Millisecond, func() {
+		_, _ = eventLogAppend(qmpEvent{
+			Kind: qmpEventSignalSet, At: testUnifiedNow,
+			Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-secret000001"},
+		})
+	})
+	s.v1AfterEventsWait = func() {
+		allowed.Store(false)
+	}
+	recRevoked := v1Request(s, http.MethodGet, "/v1/events?wait=2s", testV1PeerAddr, nil)
+	if recRevoked.Code != http.StatusForbidden {
+		t.Fatalf("pre-emit revoked wait = %d, want 403; body=%s", recRevoked.Code, recRevoked.Body.String())
+	}
+	if strings.Contains(recRevoked.Body.String(), "sig-secret000001") {
+		t.Fatalf("pre-emit revoked wait leaked event payload:\n%s", recRevoked.Body.String())
+	}
+}

@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -207,14 +210,60 @@ func (s *tapServer) authenticateV1For(r *http.Request, expectedDevice, expectedR
 	return "", true
 }
 
-func (s *tapServer) v1RecheckAuthFor(r *http.Request, expectedDevice, expectedRevGen string) func() error {
+// v1ThrottledRecheckAuthFor re-checks live auth, device stability, and
+// revocation generation at most once per v1SSEInterval (<= 5s, default 2s)
+// during idle long-poll loops so 15ms/100ms wait polling never hammers
+// tailscale status/whois. Callers also perform an unthrottled authenticateV1For
+// check at request open (requireV1Auth) and immediately before writing any
+// response.
+func (s *tapServer) v1ThrottledRecheckAuthFor(r *http.Request, expectedDevice, expectedRevGen string) func() error {
+	interval := s.v1SSEInterval()
+	lastOK := time.Now()
 	return func() error {
+		if time.Since(lastOK) < interval {
+			return nil
+		}
 		if reason, ok := s.authenticateV1For(r, expectedDevice, expectedRevGen); !ok {
 			s.journalRefusal("", reason)
 			return qmpErr(qmpNotAuthorized, nil, "%s", reason)
 		}
+		lastOK = time.Now()
 		return nil
 	}
+}
+
+// decodeV1CursorPayload decrypts a server-minted cur1.* token with the exact
+// key that sealed it so handleV1EventsWait can recover the atomic snapshot
+// bounds and LastPos without re-reading newer event-log bounds.
+func decodeV1CursorPayload(key []byte, token string) (CursorPayload, error) {
+	raw, ok := strings.CutPrefix(strings.TrimSpace(token), cursorPrefix)
+	if !ok || raw == "" || len(key) != cursorKeyBytes {
+		return CursorPayload{}, qmpErr(qmpUnavailable, nil, "could not decode snapshot cursor")
+	}
+	sealed, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return CursorPayload{}, qmpErr(qmpUnavailable, nil, "could not decode snapshot cursor")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return CursorPayload{}, qmpErr(qmpUnavailable, nil, "cursor decryption unavailable")
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return CursorPayload{}, qmpErr(qmpUnavailable, nil, "cursor decryption unavailable")
+	}
+	if len(sealed) < gcm.NonceSize()+gcm.Overhead() {
+		return CursorPayload{}, qmpErr(qmpUnavailable, nil, "could not decode snapshot cursor")
+	}
+	plain, err := gcm.Open(nil, sealed[:gcm.NonceSize()], sealed[gcm.NonceSize():], []byte(cursorAAD))
+	if err != nil {
+		return CursorPayload{}, qmpErr(qmpUnavailable, nil, "could not decode snapshot cursor")
+	}
+	var p CursorPayload
+	if err := json.Unmarshal(plain, &p); err != nil {
+		return CursorPayload{}, qmpErr(qmpUnavailable, nil, "could not decode snapshot cursor")
+	}
+	return p, nil
 }
 
 func (s *tapServer) v1RevocationGeneration(device string, tapCfg TapConfig) string {
@@ -706,18 +755,59 @@ func scrubV1JSONValue(key string, v any) (any, bool) {
 	}
 }
 
+func scrubV1FieldPtr(p *string, redacted *bool) {
+	if p == nil || *p == "" {
+		return
+	}
+	if cleaned, changed := scrubV1String(*p); changed {
+		*p = cleaned
+		*redacted = true
+	}
+}
+
+func scrubV1StringSlice(ss []string, redacted *bool) {
+	for i := range ss {
+		scrubV1FieldPtr(&ss[i], redacted)
+	}
+}
+
 func sanitizeV1RunEnvelope(env *WorkRunEnvelope) {
 	if env == nil {
 		return
 	}
-	addedHostPath := false
+	redacted := false
 	for i := range env.Effects {
-		if cleaned, changed := scrubV1String(env.Effects[i].Target); changed {
-			env.Effects[i].Target = cleaned
-			addedHostPath = true
+		scrubV1FieldPtr(&env.Effects[i].Target, &redacted)
+		scrubV1FieldPtr(&env.Effects[i].Head, &redacted)
+		if ev := env.Effects[i].Evidence; ev != nil {
+			scrubV1FieldPtr(&ev.BeadStatus, &redacted)
+			scrubV1FieldPtr(&ev.PRState, &redacted)
+			scrubV1FieldPtr(&ev.Checks, &redacted)
+			scrubV1FieldPtr(&ev.Head, &redacted)
 		}
 	}
-	if addedHostPath && !slices.Contains(env.Redactions, "host_paths") {
+	if env.Wait != nil {
+		scrubV1FieldPtr(&env.Wait.Holder, &redacted)
+		scrubV1FieldPtr(&env.Wait.TargetHash, &redacted)
+	}
+	if env.Authorization.Chooser != nil {
+		scrubV1FieldPtr(&env.Authorization.Chooser.Name, &redacted)
+	}
+	scrubV1StringSlice(env.Authorization.Holds, &redacted)
+	if env.CloseProof != nil {
+		scrubV1StringSlice(env.CloseProof.MissingProof, &redacted)
+	}
+	if env.Result != nil {
+		scrubV1FieldPtr(&env.Result.Summary, &redacted)
+		scrubV1FieldPtr(&env.Result.Error, &redacted)
+		scrubV1StringSlice(env.Result.Next, &redacted)
+		scrubV1StringSlice(env.Result.OpenDecisions, &redacted)
+		for i := range env.Result.Verified {
+			scrubV1FieldPtr(&env.Result.Verified[i].Field, &redacted)
+			scrubV1FieldPtr(&env.Result.Verified[i].By, &redacted)
+		}
+	}
+	if redacted && !slices.Contains(env.Redactions, "host_paths") {
 		env.Redactions = append(env.Redactions, "host_paths")
 		sort.Strings(env.Redactions)
 	}
@@ -758,7 +848,7 @@ func (s *tapServer) handleV1RunGet(w http.ResponseWriter, r *http.Request, rawID
 	defer cancel()
 	opts := s.v1WorkRunOptions(s.now())
 	revGen := s.v1RevocationGeneration(ident.Device, tapCfg)
-	env, timedOut, err := waitRunByRef(ctx, ref, opts, s.v1PollInterval(), s.v1RecheckAuthFor(r, ident.Device, revGen))
+	env, timedOut, err := waitRunByRef(ctx, ref, opts, s.v1PollInterval(), s.v1ThrottledRecheckAuthFor(r, ident.Device, revGen))
 	if err != nil {
 		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 			return
@@ -767,6 +857,12 @@ func (s *tapServer) handleV1RunGet(w http.ResponseWriter, r *http.Request, rawID
 		return
 	}
 	if r.Context().Err() != nil {
+		return
+	}
+	// Mandatory unthrottled auth/revocation check immediately before emitting response.
+	if reason, ok := s.authenticateV1For(r, ident.Device, revGen); !ok {
+		s.journalRefusal("", reason)
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, nil, "%s", reason))
 		return
 	}
 	env.AsOf.ObservedAt = s.now().UTC()
@@ -1241,7 +1337,7 @@ func (s *tapServer) handleV1EventsWait(w http.ResponseWriter, r *http.Request, e
 		ReadOnly:   true,
 		NowFn:      func() time.Time { return s.now().UTC() },
 	}
-	page, timedOut, err := waitEventLogScoped(r.Context(), req, waitDur, s.v1RecheckAuthFor(r, expectedDevice, scope.RevocationGen))
+	page, timedOut, err := waitEventLogScoped(r.Context(), req, waitDur, s.v1ThrottledRecheckAuthFor(r, expectedDevice, scope.RevocationGen))
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
@@ -1249,37 +1345,60 @@ func (s *tapServer) handleV1EventsWait(w http.ResponseWriter, r *http.Request, e
 	if r.Context().Err() != nil {
 		return
 	}
-	snap, err := readEventLogBounds()
+	if s.v1AfterEventsWait != nil {
+		s.v1AfterEventsWait()
+	}
+	// Mandatory unthrottled auth/revocation check immediately before emitting response.
+	if reason, ok := s.authenticateV1For(r, expectedDevice, scope.RevocationGen); !ok {
+		s.journalRefusal("", reason)
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, nil, "%s", reason))
+		return
+	}
+
+	// Recover the exact atomic snapshot bounds and LastPos from page.NextCursor
+	// (sealed by waitEventLogScoped under primary) so events appended after
+	// waitEventLogScoped returns are never silently skipped.
+	snapPayload, err := decodeV1CursorPayload(primary, page.NextCursor)
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
 	}
 	bounds := EventCursorBounds{
-		Lineage:   snap.Meta.Lineage,
-		Epoch:     snap.Meta.Epoch,
-		FloorSeq:  snap.FloorSeq,
-		HighWater: snap.LatestSeq,
+		Lineage:   snapPayload.Lineage,
+		Epoch:     snapPayload.Epoch,
+		HighWater: snapPayload.SnapshotHighWater,
 	}
-	outEvents, err := s.projectV1EventBatch(page.Events, scope, bounds, page.AsOf)
+	curKey, _, err := s.v1CursorKeys()
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
 	}
-	// Always seal next_cursor with the current active cursor key (e.g. if the
-	// first event arrived mid-wait and bootstrapped events/cursor.key on disk).
-	nextPos := bounds.HighWater
-	nextKey := ""
-	if len(page.Events) > 0 {
-		lastEv := page.Events[len(page.Events)-1]
-		nextKey = lastEv.ID
-		if page.HasMore {
-			nextPos = lastEv.eventSeq()
-		} else if lastEv.eventSeq() > nextPos {
-			nextPos = lastEv.eventSeq()
-			bounds.HighWater = nextPos
+	nextCursor := page.NextCursor
+	if !bytes.Equal(curKey, primary) {
+		// Disk events/cursor.key was bootstrapped mid-wait (empty dir -> first event).
+		// Re-seal at the exact snapshot position (or LastPos=0 if the wait
+		// snapshot predated bootstrap), never advancing to a newer HighWater.
+		if bounds.Lineage != "" {
+			nextCursor, _, err = sealEventCursor(curKey, scope, bounds, snapPayload.LastPos, snapPayload.LastKey, page.AsOf, cursorDefaultTTL, time.Time{})
+			if err != nil {
+				writeTapV1Error(w, err)
+				return
+			}
+		} else if snap, serr := readEventLogBounds(); serr == nil && snap.HasMeta {
+			bootBounds := EventCursorBounds{
+				Lineage:   snap.Meta.Lineage,
+				Epoch:     snap.Meta.Epoch,
+				FloorSeq:  snap.FloorSeq,
+				HighWater: snap.LatestSeq,
+			}
+			nextCursor, _, err = sealEventCursor(curKey, scope, bootBounds, 0, "", page.AsOf, cursorDefaultTTL, time.Time{})
+			if err != nil {
+				writeTapV1Error(w, err)
+				return
+			}
 		}
 	}
-	nextCursor, _, err := s.sealTapV1Cursor(scope, bounds, nextPos, nextKey, page.AsOf)
+	outEvents, err := s.projectV1EventBatch(page.Events, scope, bounds, page.AsOf)
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
@@ -1429,7 +1548,11 @@ func (s *tapServer) handleV1EventsSSE(
 
 	for {
 		fromTick := false
-		if !drainPending {
+		if drainPending {
+			if ctx.Err() != nil {
+				return
+			}
+		} else {
 			wakeCh := eventLogWakeChan(dir)
 			select {
 			case <-ctx.Done():
@@ -2144,6 +2267,7 @@ func (s *tapServer) handleV1LeaseList(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 	items := make([]TapV1Lease, 0, len(records))
+	rawResources := make([]string, 0, len(records))
 	for _, rec := range records {
 		if resource != "" && rec.Resource != resource {
 			continue
@@ -2174,15 +2298,19 @@ func (s *tapServer) handleV1LeaseList(w http.ResponseWriter, r *http.Request, id
 			RenewedAt:  rec.RenewedAt,
 			EndedAt:    endedAt,
 		})
+		rawResources = append(rawResources, rec.Resource)
 	}
 
 	hasMore := len(items) > limit
 	if hasMore {
 		items = items[:limit]
+		rawResources = rawResources[:limit]
 	}
 	var nextCursor string
-	if hasMore && len(items) > 0 {
-		tok, _, serr := s.sealTapV1Cursor(scope, bounds, 0, items[len(items)-1].Resource, now)
+	if hasMore && len(rawResources) > 0 {
+		// Seal raw rec.Resource inside the confidential AEAD cursor so valid
+		// lease resources whose display name was scrubbed still paginate cleanly.
+		tok, _, serr := s.sealTapV1Cursor(scope, bounds, 0, rawResources[len(rawResources)-1], now)
 		if serr != nil {
 			writeTapV1Error(w, serr)
 			return
