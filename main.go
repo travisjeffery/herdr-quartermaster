@@ -324,6 +324,12 @@ func run(args []string) error {
 		}
 		return bdProxy(cfg, args[1:])
 	}
+	// Read-only `quartermaster work get|list|wait` runs before migrateDirs() so
+	// it never renames/symlinks legacy dirs and works without a configured repo,
+	// while still enforcing layer2OperatorFence (work_cmd.go).
+	if isReadOnlyWorkBypass(args) {
+		return runReadOnlyWorkBypass(args)
+	}
 	for _, msg := range migrateDirs() {
 		fmt.Fprintln(os.Stderr, "quartermaster:", msg)
 	}
@@ -335,6 +341,8 @@ func run(args []string) error {
 			cfg = defaultConfig()
 		} else if errors.Is(err, errNoRepo) && len(args) > 0 && (args[0] == "roles" || args[0] == "autoresearch") {
 			// keep cfg so configured [roles.<name>] and [autoresearch] entries still apply
+		} else if errors.Is(err, errNoRepo) && isWorkInvocation(args) {
+			// keep cfg so configured operator name still applies to layer2OperatorFence
 		} else if !(errors.Is(err, errNoRepo) && len(args) > 0 && args[0] == "configure") {
 			return err
 		}

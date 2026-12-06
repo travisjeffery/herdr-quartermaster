@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -715,6 +716,123 @@ func GetRunLocal(ref string, opts WorkRunOptions) (WorkRunEnvelope, error) {
 		return WorkRunEnvelope{}, err
 	}
 	return getRunByRef(parsed, opts)
+}
+
+// WorkRunWaitEnvelope is the observation returned by `quartermaster work wait --json`.
+// It embeds WorkRunEnvelope so top-level observation fields stay identical to
+// `work get`, adding only timed_out.
+type WorkRunWaitEnvelope struct {
+	WorkRunEnvelope
+	TimedOut bool `json:"timed_out"`
+}
+
+// WorkRunWaitExitCode maps a terminal WorkRunEnvelope to its CLI wait exit
+// status, preserving 0 (done), 3 (blocked), 4 (needs_tj), and 5 (canceled).
+func WorkRunWaitExitCode(env WorkRunEnvelope) int {
+	switch {
+	case env.Canceled:
+		return delegationExitCanceled
+	case env.State == DelegationDone:
+		return 0
+	case env.State == DelegationNeedsTJ:
+		return delegationExitNeedsTJ
+	default:
+		return delegationExitBlocked
+	}
+}
+
+// WaitRunLocal polls a single run read-only by canonical run_id or exact bare
+// legacy id until it reaches a terminal state, ctx ends, or an error or
+// corrupt record surfaces. On context.DeadlineExceeded it performs one final
+// read and returns (latest, true, nil) if still non-terminal; it never mutates
+// or cancels the run.
+func WaitRunLocal(ctx context.Context, ref string, opts WorkRunOptions, pollInterval time.Duration) (WorkRunEnvelope, bool, error) {
+	checkOpts := opts
+	if err := validateWorkRunOptions(&checkOpts); err != nil {
+		return WorkRunEnvelope{}, false, err
+	}
+	parsed, err := ParseLocalRunID(ref)
+	if err != nil {
+		return WorkRunEnvelope{}, false, err
+	}
+	return waitRunByRef(ctx, parsed, opts, pollInterval, nil)
+}
+
+func readWorkRunOnce(ref WorkRunRef, opts WorkRunOptions, recheck func() error) (WorkRunEnvelope, error) {
+	if recheck != nil {
+		if err := recheck(); err != nil {
+			return WorkRunEnvelope{}, err
+		}
+	}
+	iterOpts := opts
+	if err := validateWorkRunOptions(&iterOpts); err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	env, err := getRunByRef(ref, iterOpts)
+	if err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	if recheck != nil {
+		if err := recheck(); err != nil {
+			return WorkRunEnvelope{}, err
+		}
+	}
+	return env, nil
+}
+
+func waitRunByRef(ctx context.Context, ref WorkRunRef, opts WorkRunOptions, pollInterval time.Duration, recheck func() error) (WorkRunEnvelope, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	checkOpts := opts
+	if err := validateWorkRunOptions(&checkOpts); err != nil {
+		return WorkRunEnvelope{}, false, err
+	}
+	if err := ctx.Err(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		if recheck != nil {
+			if rerr := recheck(); rerr != nil {
+				return WorkRunEnvelope{}, false, rerr
+			}
+		}
+		return WorkRunEnvelope{}, false, err
+	}
+
+	env, err := readWorkRunOnce(ref, opts, recheck)
+	if err != nil {
+		return WorkRunEnvelope{}, false, err
+	}
+	if env.Terminal {
+		return env, false, nil
+	}
+
+	if pollInterval <= 0 {
+		pollInterval = delegationDefaultPoll
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				latest, lerr := readWorkRunOnce(ref, opts, recheck)
+				if lerr != nil {
+					return WorkRunEnvelope{}, false, lerr
+				}
+				return latest, !latest.Terminal, nil
+			}
+			return env, false, ctx.Err()
+		case <-ticker.C:
+			latest, lerr := readWorkRunOnce(ref, opts, recheck)
+			if lerr != nil {
+				return WorkRunEnvelope{}, false, lerr
+			}
+			env = latest
+			if env.Terminal {
+				return env, false, nil
+			}
+		}
+	}
 }
 
 // ListRuns projects runs across both durable stores (or one store when filtered
