@@ -42,7 +42,7 @@ func runEventsCLI(t *testing.T, getenv func(string) string, args ...string) (str
 	return out.String(), err
 }
 
-func assertExitCode(t *testing.T, err error, want int) {
+func assertEventLogExitCode(t *testing.T, err error, want int) {
 	t.Helper()
 	if want == 0 {
 		if err != nil {
@@ -968,7 +968,7 @@ func TestEventLogWaitTimeoutAndFastWake(t *testing.T) {
 	startTimeout := time.Now()
 	out, err := runEventsCLI(t, nil, "wait", "--since", strconv.FormatInt(ev1.Seq, 10), "--timeout", "2s", "--json")
 	elapsedTimeout := time.Since(startTimeout)
-	assertExitCode(t, err, delegationExitTimeout)
+	assertEventLogExitCode(t, err, delegationExitTimeout)
 	var timeoutResp EventPollResponse
 	if err := json.Unmarshal([]byte(out), &timeoutResp); err != nil {
 		t.Fatalf("unmarshal timeout response: %v\n%s", err, out)
@@ -1305,7 +1305,7 @@ func TestEventLogCLIErrorsAudiencesAndReadOnlyInert(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := runEventsCLI(t, tc.getenv, tc.args...)
-			assertExitCode(t, err, tc.exit)
+			assertEventLogExitCode(t, err, tc.exit)
 			env := decodeQMPErrorEnvelope(t, out)
 			if env.Error.Code != tc.code {
 				t.Fatalf("error code = %q, want %q (out=%s)", env.Error.Code, tc.code, out)
@@ -1374,7 +1374,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		var waitBuf bytes.Buffer
 		env.Stdout = &waitBuf
 		err := eventsCmd(env, []string{"wait", "--cursor", initPage.NextCursor, "--timeout", "2s", "--json"})
-		assertExitCode(t, err, qmpExitGone)
+		assertEventLogExitCode(t, err, qmpExitGone)
 		qenv := decodeQMPErrorEnvelope(t, waitBuf.String())
 		if qenv.Error.Code != qmpCursorExpired || qenv.Error.Details["resnapshot_required"] != true {
 			t.Fatalf("mid-wait CLI cursor expiry = %+v", qenv.Error)
@@ -1443,13 +1443,13 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		}
 		// Desk passing --by human MUST still derive local:desk and be refused operator's cursor with 403/14.
 		deskOut, err := runEventsCLI(t, deskEnv, "poll", "--by", "human", "--cursor", opPage.NextCursor, "--json")
-		assertExitCode(t, err, qmpExitNotPermitted)
+		assertEventLogExitCode(t, err, qmpExitNotPermitted)
 		if qenv := decodeQMPErrorEnvelope(t, deskOut); qenv.Error.Code != qmpNotAuthorized {
 			t.Fatalf("desk --by human with op cursor: %+v", qenv.Error)
 		}
 		// Coordinator (exec) passing --by human MUST still derive local:coordinator:exec and be refused.
 		execOut, err := runEventsCLI(t, execEnv, "poll", "--by", "human", "--cursor", opPage.NextCursor, "--json")
-		assertExitCode(t, err, qmpExitNotPermitted)
+		assertEventLogExitCode(t, err, qmpExitNotPermitted)
 		if qenv := decodeQMPErrorEnvelope(t, execOut); qenv.Error.Code != qmpNotAuthorized {
 			t.Fatalf("exec --by human with op cursor: %+v", qenv.Error)
 		}
@@ -1725,7 +1725,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		var cliOut bytes.Buffer
 		cliEnv.Stdout = &cliOut
 		cliErr := eventsCmd(cliEnv, []string{"wait", "--scoped", "--timeout", "120ms", "--json"})
-		assertExitCode(t, cliErr, delegationExitTimeout)
+		assertEventLogExitCode(t, cliErr, delegationExitTimeout)
 
 		// 3. Cursor-less wait whose GrantExpiresAt elapses mid-wait returns 403/14 not_authorized (NOT 410 cursor_expired).
 		var grantOffset atomic.Int64
