@@ -1,8 +1,8 @@
 # MCP stdio server (`quartermaster mcp serve`)
 
-`quartermaster mcp serve --profile <role>` exposes Quartermaster's read-only
-unified observation surface plus structured `qm_ask` and `qm_milestone` tools
-over a strictly **stdio-only** subprocess conforming to the official **MCP
+`quartermaster mcp serve --profile <role>` exposes Quartermaster's unified
+observation surface plus strictly role-scoped agent proposal and coordination
+tools over a **stdio-only** subprocess conforming to the official **MCP
 `2026-07-28`** specification.
 
 - **Zero network listeners:** communicates strictly over newline-delimited
@@ -10,6 +10,9 @@ over a strictly **stdio-only** subprocess conforming to the official **MCP
   `--port`, `--addr`, `--http`) are rejected.
 - **Not auto-enabled in agent launch configs:** invoking `quartermaster mcp
   serve` is opt-in; existing agent launch configurations are unchanged.
+- **Zero operator verbs ever:** operator authority verbs (`decision.answer`,
+  `autonomy.*`, `close --by operator`, `plan.approve`, `obligation.report`,
+  `tap.links`) and `qm_run_wait` are permanently absent from every profile.
 
 ## Wire protocol (`2026-07-28`)
 
@@ -31,15 +34,19 @@ The server implements the stateless MCP `2026-07-28` core:
   `initialize` calls fail with `-32601` naming `"2026-07-28"`.
 - **Error separation:**
   - Protocol errors (unknown or profile-disallowed tool, malformed `params`,
-    unknown argument fields, duplicate JSON keys, `null` arguments, or
-    caller-supplied privilege fields such as `actor`, `by`, `as`,
-    `on_behalf_of`, `scope`, `class_override`, `nonce`, `model`, `profile`)
-    return JSON-RPC `-32602` (`Invalid params`).
-  - Domain errors (`invalid_request`, `unsupported_version`, `not_found`,
-    `not_authorized`, `cursor_invalid`, `cursor_expired`, `unavailable`) return
-    `resultType: "complete"`, `isError: true`, `structuredContent` holding the
-    `qmp/1` error envelope, and an identical compact JSON string in
-    `content[0].text`.
+    unknown or case-variant argument fields, duplicate JSON keys, decoded or
+    raw NUL bytes, `null` arguments, caller-supplied privilege fields such as
+    `actor`, `by`, `as`, `on_behalf_of`, `scope`, `class_override`, `nonce`,
+    `model`, `profile`, or arbitrary execution fields `argv`, `args`, `cmd`,
+    `command`, `shell`, matched case-insensitively) return JSON-RPC `-32602`
+    (`Invalid params`).
+  - Domain errors (`invalid_request`, `invalid_result`, `unsupported_version`,
+    `not_found`, `key_conflict`, `invalid_transition`, `already_admitted`,
+    `worker_working`, `lease_held`, `message_expired`, `not_authorized`,
+    `above_level`, `cursor_invalid`, `cursor_expired`, `unavailable`,
+    `unsupported_authority`) return `resultType: "complete"`, `isError: true`,
+    `structuredContent` holding the `qmp/1` error envelope, and an identical
+    compact JSON string in `content[0].text`.
 - **Structured content parity:** every `tools/call` response (success or domain
   error) returns `resultType: "complete"`, `structuredContent`, and the exact
   same minimized JSON serialization in `content: [{"type": "text", ...}]`.
@@ -54,11 +61,17 @@ launcher environment at startup and on every `tools/call`:
 
 | `--profile` | Required launcher environment | Scope | Tools exposed |
 | --- | --- | --- | --- |
-| `investigator`, `reviewer`, `rollout`, `autoresearch`, or custom `[roles.<name>]` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned bead only | `qm_run_get`, `qm_run_list`, `qm_events_poll`, `qm_decision_get`, `qm_obligation_list`, `qm_signal_get`, `qm_signal_list`, `qm_lease_show`, `qm_ask`, `qm_milestone` |
-| `implementer` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE` unset or `"implementer"` (no layer env) | Assigned bead only | Same worker tool set above |
-| `coordinator` | `QUARTERMASTER_LAYER=exec` (or `QUARTERMASTER_COORDINATOR_LAYER=exec`), no `QUARTERMASTER_BEAD` | Fleet | Read set above + `qm_ask` (no `qm_milestone`) |
-| `desk` | `QUARTERMASTER_LAYER=desk`, no `QUARTERMASTER_BEAD` | Fleet | Read set above only (no `qm_ask`, no `qm_milestone`) |
+| `investigator`, `reviewer`, or custom `[roles.<name>]` with `brief = "investigator" \| "reviewer"` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned bead only (read-only) | `qm_run_get`, `qm_run_list`, `qm_events_poll`, `qm_decision_get`, `qm_obligation_list`, `qm_signal_get`, `qm_signal_list`, `qm_lease_show`, `qm_ask`, `qm_milestone` |
+| `implementer` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE` unset or `"implementer"` (no layer env) | Assigned bead only | Read-only worker set above + own-bead `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` |
+| `rollout`, `autoresearch`, or custom mutating `[roles.<name>]` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned bead only | Same mutating worker tool set above (own bead only) |
+| `coordinator` | `QUARTERMASTER_LAYER=exec` (or `QUARTERMASTER_COORDINATOR_LAYER=exec`), no `QUARTERMASTER_BEAD` | Fleet coordination | Fleet read set + `qm_ask`, `qm_run_cancel` (non-operator queued runs), `qm_run_reply`, `qm_tell`, `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` (no `qm_run_submit`, no `qm_milestone`) |
+| `desk` | `QUARTERMASTER_LAYER=desk`, no `QUARTERMASTER_BEAD` | Fleet read + own run submit/cancel | Fleet read set + `qm_run_submit` (bounded `goal` + single-target `STATUS`) + `qm_run_cancel` (own queued runs only) |
 | `verifier`, `inbox-runner` | **Forbidden** | None | **Fails startup closed** (even if listed in `[roles.<name>]` or when `QUARTERMASTER_INBOX_RUNNER` / `QUARTERMASTER_VERIFIER` is set) |
+
+Built-in `investigator` and `reviewer` remain strictly read-only even if a
+`[roles.<name>]` table overrides `brief`. Any direct `tools/call` for a tool
+outside the active profile's static allowlist fails with JSON-RPC `-32602`
+(`Unknown tool`).
 
 ## Tool contract
 
@@ -100,7 +113,54 @@ launcher environment at startup and on every `tools/call`:
   `/tap/`). Rejects `/tap/` and non-`http`/`https` evidence URLs.
 - **`qm_milestone`**: appends a structured milestone record and mirrored
   `MILESTONE [...]` note identical to `quartermaster card milestone` (worker
-  profiles, own bead only).
+  profiles, own bead only), scrubbing summary and evidence link labels.
+- **`qm_run_submit`** (`desk` profile only): submits a bounded `goal` run
+  (`run-g-<12hex>`) or single-target `STATUS` verb run (`run-v-<64hex>`, single
+  bead ID or strictly anchored GitHub PR URL; fleet `STATUS` is refused) under
+  a mandatory scoped idempotency key (`sha256(lineage\0principal\0family\0key)`).
+  Returns an immutable `WorkAdmissionEnvelope` (`accepted_at` unchanged and
+  `deduped: true` on exact replay; `key_conflict` without foreign/existing run
+  IDs on payload mismatch; `not_authorized` if revoked on replay). Refuses
+  `CLOSE`, `MERGE`, `DISPATCH`, `HOLD`, `RESUME`, and `STOP` with
+  `unsupported_authority`, refuses `ANSWER` with `invalid_request`
+  (`redirect_operation: "decision.answer"`), and refuses `EXEC`/arbitrary argv
+  fields without writing store or key files.
+- **`qm_run_cancel`** (`desk` and `coordinator` profiles only): cancels a
+  strictly queued (pre-admission) goal or verb run by **canonical `run_id`
+  only** (`run_id` or `target_id` alias, mutually exclusive; bare legacy IDs
+  and short hex prefixes fail with `invalid_request`; reserved `run-a-*` and
+  non-`run` `target_kind` values fail with `unsupported_authority`) under a
+  mandatory scoped idempotency key. `desk` may cancel only runs created by
+  `desk`; `coordinator` cannot cancel operator-created runs. Running runs fail
+  with `already_admitted`, parked runs fail with `unsupported_authority`,
+  terminal runs fail with `invalid_transition`, and absent runs fail with
+  `not_found` without creating key files.
+- **`qm_run_reply`** (`coordinator` profile only): records a `parked`, `done`,
+  `blocked`, or `needs_tj` reply on a goal run by **canonical `run-g-*` ID
+  only** (`run-v-*` fails with `invalid_request`, `run-a-*` fails with
+  `unsupported_authority`, corrupt delegations fail closed with `unavailable`).
+  Enforces `RunResult` floors (`invalid_result` on failure, including rejecting
+  caller-supplied `verified`), Safe URL Handling on `result.changes[].url`,
+  desk inbox event delivery, and agent-redacted `WorkRunEnvelope` projection.
+- **`qm_tell`** (`coordinator` profile only): sends a typed, deadline-aware
+  relay message (`next_turn` or dial-gated `interrupt`) to a worker bead with
+  optional principal-scoped `idempotency_key`. Stamped strictly as the
+  background coordinator agent (never operator); past `not_after` fails with
+  `message_expired`, busy pane workers without `not_after` fail with
+  `worker_working`, and responses scrub `/tap/` and credentialed URLs without
+  exposing internal key hashes or foreign IDs.
+- **`qm_signal_emit`** (mutating workers own bead only; `coordinator` with
+  explicit `bead`): records an `asserted` coordination signal with optional
+  safe evidence URLs / `commit:<sha>` and optional principal-scoped
+  `idempotency_key`. Cross-bead worker emits fail with `not_authorized` and
+  journal `SCOPE_DENIED`.
+- **`qm_lease_acquire` / `qm_lease_renew` / `qm_lease_release`** (mutating
+  workers own bead only; `coordinator` with explicit `bead`): manages advisory
+  step-scoped resource leases with monotonically rising fencing tokens and
+  optional principal-scoped `idempotency_key` on acquire. Contended
+  `lease_held` errors strip foreign bead free-text `purpose` for worker
+  profiles; worker cross-bead `renew`/`release` by `lease_id` (active or ended)
+  returns uniform `not_found` and journals `SCOPE_DENIED`.
 
 ## Permanently absent verbs and security boundaries
 
@@ -109,11 +169,13 @@ launcher environment at startup and on every `tools/call`:
   `obligation.report`, `tap.links`, and arbitrary shell/argv execution are
   never advertised in `tools/list` and return JSON-RPC `-32602` on direct
   `tools/call`.
-- **No blocking wait RPC:** `qm_run_wait` is omitted from MCP; callers poll via
-  `qm_run_get` or `qm_events_poll`.
-- **Other write/coordination tools are absent in this stage:** run submission,
-  cancellation, replies, `tell`, `signal_emit`, and `lease_*` mutations are not
-  exposed and fail with `-32602` if called directly.
+- **No blocking wait RPC or key lookup oracle:** `qm_run_wait`,
+  `qm_run_lookup_by_key`, `qm_run_amend`, and `qm_decision_withdraw` are absent
+  from every profile and fail with `-32602` if called directly. Callers poll
+  via `qm_run_get` or `qm_events_poll`.
+- **Read-only worker roles stay strictly read-only:** `investigator`,
+  `reviewer`, and read-only custom roles never receive `qm_signal_emit`,
+  `qm_lease_*`, `qm_run_submit`, `qm_run_cancel`, `qm_run_reply`, or `qm_tell`.
 - **Same-UID caveat:** launcher environment variables (`QUARTERMASTER_BEAD`,
   `QUARTERMASTER_ROLE`, `QUARTERMASTER_LAYER`) provide bounded attribution and
   guardrails on a single Unix user account, not cryptographic isolation between
