@@ -1553,3 +1553,232 @@ func TestCoordinatorExecLateApplyKeepsParked(t *testing.T) {
 		t.Fatal("the receipt should still count as applied")
 	}
 }
+
+func TestCoordinatorExecOperatorPrefsFreshReloadPerTurn(t *testing.T) {
+	cfgDir := t.TempDir()
+	repoDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	instrPath := filepath.Join(cfgDir, "instructions.md")
+
+	writeFile := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(cfgPath, fmt.Sprintf("repo = %q\ncoordinator_rules = [\"Rule Alpha.\"]\n", repoDir))
+	writeFile(instrPath, "Instruction One.\n")
+
+	h := newExecHarness(t)
+	h.opts.RequireOperatorPrefs = true
+	h.start()
+
+	st0 := execStatus(t)
+	if st0.OperatorPrefsHash == "" {
+		t.Fatal("expected initial status to carry operator_prefs_hash")
+	}
+
+	// Turn 1: delegation receives Rule Alpha and Instruction One.
+	d1 := mustCreateDelegation(t, DelegationRequest{Goal: "first turn goal"})
+	mustEnqueue(t, d1)
+	execEventually(t, "first delegation delivered", func() bool { return delegationState(t, d1.ID) == DelegationRunning })
+	execEventually(t, "first turn settled", func() bool { return !execStatus(t).Busy })
+
+	var prompt1 string
+	for _, p := range h.prompts() {
+		if strings.HasPrefix(p, coordinatorExecDelegationTag) && strings.Contains(p, d1.ID) {
+			prompt1 = p
+		}
+	}
+	if !strings.Contains(prompt1, coordinatorExecOperatorPrefsTag) || !strings.Contains(prompt1, "Rule Alpha.") || !strings.Contains(prompt1, "Instruction One.") {
+		t.Fatalf("turn 1 prompt missing fresh operator prefs:\n%s", prompt1)
+	}
+
+	// Operator updates preferences on disk between turns — Turn 2 must reload fresh.
+	writeFile(cfgPath, fmt.Sprintf("repo = %q\ncoordinator_rules = [\"Rule Beta.\"]\n", repoDir))
+	writeFile(instrPath, "Instruction Two.\n")
+
+	d2 := mustCreateDelegation(t, DelegationRequest{Goal: "second turn goal"})
+	mustEnqueue(t, d2)
+	execEventually(t, "second delegation delivered", func() bool { return delegationState(t, d2.ID) == DelegationRunning })
+	execEventually(t, "second turn settled", func() bool { return !execStatus(t).Busy })
+
+	var prompt2 string
+	for _, p := range h.prompts() {
+		if strings.HasPrefix(p, coordinatorExecDelegationTag) && strings.Contains(p, d2.ID) {
+			prompt2 = p
+		}
+	}
+	if !strings.Contains(prompt2, "Rule Beta.") || strings.Contains(prompt2, "Rule Alpha.") || !strings.Contains(prompt2, "Instruction Two.") {
+		t.Fatalf("turn 2 prompt used stale cached preferences:\n%s", prompt2)
+	}
+	st2 := execStatus(t)
+	if st2.OperatorPrefsHash == "" || st2.OperatorPrefsHash == st0.OperatorPrefsHash {
+		t.Fatalf("operator_prefs_hash did not update across turns: before=%s after=%s", st0.OperatorPrefsHash, st2.OperatorPrefsHash)
+	}
+	agentsBytes, err := os.ReadFile(filepath.Join(coordinatorHome(), "AGENTS.md"))
+	if err != nil || !strings.Contains(string(agentsBytes), "Rule Beta.") || strings.Contains(string(agentsBytes), "Rule Alpha.") {
+		t.Fatalf("AGENTS.md was not refreshed for turn 2: err=%v", err)
+	}
+
+	// Clearing coordinator_rules and removing instructions.md explicitly tells
+	// the next turn both are (none), superseding earlier turn copies.
+	writeFile(cfgPath, fmt.Sprintf("repo = %q\ncoordinator_rules = []\n", repoDir))
+	if err := os.Remove(instrPath); err != nil {
+		t.Fatal(err)
+	}
+	cursor := fmt.Sprintf("%019d", time.Now().UnixNano())
+	if _, _, err := notifyCoordinatorExecInbox(cursor); err != nil {
+		t.Fatalf("notifyCoordinatorExecInbox: %v", err)
+	}
+	execEventually(t, "inbox cursor acked", func() bool { return execStatus(t).InboxThrough == cursor })
+	var inboxPrompt string
+	for _, p := range h.prompts() {
+		if strings.HasPrefix(p, coordinatorExecInboxTag) && strings.Contains(p, cursor) {
+			inboxPrompt = p
+		}
+	}
+	if !strings.Contains(inboxPrompt, "Coordinator rules: (none)") || !strings.Contains(inboxPrompt, "Operator instructions: (none)") {
+		t.Fatalf("inbox prompt after clearing rules/instructions should supersede earlier copies:\n%s", inboxPrompt)
+	}
+}
+
+func TestCoordinatorExecOperatorPrefsFailClosedAndRecovery(t *testing.T) {
+	fastExecBackoff(t, 15*time.Millisecond)
+	cfgDir := t.TempDir()
+	repoDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+
+	// 1. Startup with corrupt config.toml fails closed and reports degraded_sources.
+	if err := os.WriteFile(cfgPath, []byte("repo = \"/r\"\ncoordinator_rules = [\"broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hBad := newExecHarness(t)
+	hBad.opts.RequireOperatorPrefs = true
+	if err := serveCoordinatorExec(context.Background(), hBad.opts); !errors.Is(err, errOperatorPrefsMalformed) {
+		t.Fatalf("serveCoordinatorExec with corrupt config = %v, want errOperatorPrefsMalformed", err)
+	}
+	if len(hBad.launches()) != 0 {
+		t.Fatalf("pi was launched despite corrupt operator preferences: %v", hBad.launches())
+	}
+	if h, ok, err := operatorPrefsDegradedStatus(); err != nil || !ok || h.State != SourceStateDegraded || !h.BookmarkFrozen {
+		t.Fatalf("source-health after startup refusal = (%+v, %v, %v), want degraded+frozen", h, ok, err)
+	}
+
+	// 2. Start cleanly with valid config.toml, then corrupt between turns.
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("repo = %q\ncoordinator_rules = [\"Rule One.\"]\n", repoDir)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newExecHarness(t)
+	h.opts.RequireOperatorPrefs = true
+	h.start()
+
+	d1 := mustCreateDelegation(t, DelegationRequest{Goal: "healthy first goal"})
+	mustEnqueue(t, d1)
+	execEventually(t, "d1 running", func() bool { return delegationState(t, d1.ID) == DelegationRunning })
+	execEventually(t, "d1 settled", func() bool { return !execStatus(t).Busy })
+
+	// Corrupt config.toml, then enqueue d2 and send an inbox cursor.
+	if err := os.WriteFile(cfgPath, []byte("repo = \"/r\"\ncoordinator_rules = [\"unterminated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d2 := mustCreateDelegation(t, DelegationRequest{Goal: "blocked while prefs corrupt"})
+	mustEnqueue(t, d2)
+	cursor := fmt.Sprintf("%019d", time.Now().UnixNano())
+	if _, _, err := notifyCoordinatorExecInbox(cursor); err != nil {
+		t.Fatalf("notifyCoordinatorExecInbox: %v", err)
+	}
+
+	execEventually(t, "supervisor reports operator preferences error", func() bool {
+		return strings.HasPrefix(execStatus(t).Error, operatorPrefsErrorPrefix)
+	})
+	if h.deliveries(d2.ID) != 0 {
+		t.Fatalf("d2 was delivered despite corrupt operator preferences")
+	}
+	if got := delegationState(t, d2.ID); got != DelegationQueued {
+		t.Fatalf("d2 state = %s, want queued while operator preferences corrupt", got)
+	}
+	if got := execStatus(t).InboxThrough; got != "" {
+		t.Fatalf("InboxThrough advanced to %q while operator preferences corrupt", got)
+	}
+
+	// Verify degraded_sources in quartermaster context --json.
+	ctxCfg := defaultConfig()
+	ctxCfg.Forge = forgeNone
+	ctxCfg.Tracker = trackerNone
+	rawJSON, err := renderContextWith(ctxCfg, nil, nil, nil, nil, TickerState{}, nil, time.Now().UTC(), ContextOptions{JSON: true})
+	if err != nil {
+		t.Fatalf("renderContextWith JSON: %v", err)
+	}
+	entry, ok := findDegradedSource(parseContextDegradedJSON(t, rawJSON), SourceOperatorPrefs)
+	if !ok || entry.State != SourceStateDegraded || !entry.BookmarkFrozen {
+		t.Fatalf("expected degraded frozen %s in context JSON, got ok=%v entry=%+v", SourceOperatorPrefs, ok, entry)
+	}
+
+	// Truncating config.toml to 0 bytes or dropping required repo mid-run also
+	// stays fail-closed and never overwrites AGENTS.md with defaults.
+	agentsBefore, err := os.ReadFile(filepath.Join(coordinatorHome(), "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "supervisor observes empty config.toml", func() bool {
+		return strings.Contains(execStatus(t).Error, "empty")
+	})
+	if h.deliveries(d2.ID) != 0 || execStatus(t).InboxThrough != "" {
+		t.Fatal("0-byte config.toml fell back to defaults instead of failing closed")
+	}
+	if err := os.WriteFile(cfgPath, []byte("coordinator_rules = [\"Missing repo.\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "supervisor observes missing repo in config.toml", func() bool {
+		return strings.Contains(execStatus(t).Error, "missing required repo")
+	})
+	if h.deliveries(d2.ID) != 0 || execStatus(t).InboxThrough != "" {
+		t.Fatal("config.toml missing repo fell back to defaults instead of failing closed")
+	}
+	if agentsNow, err := os.ReadFile(filepath.Join(coordinatorHome(), "AGENTS.md")); err != nil || string(agentsNow) != string(agentsBefore) {
+		t.Fatalf("AGENTS.md was overwritten while config.toml was malformed: err=%v", err)
+	}
+
+	// Deleting config.toml after it was previously observed also stays fail-closed.
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "supervisor observes missing config.toml", func() bool {
+		return strings.Contains(execStatus(t).Error, "missing")
+	})
+	if h.deliveries(d2.ID) != 0 || execStatus(t).InboxThrough != "" {
+		t.Fatal("deleting config.toml fell back to defaults instead of failing closed")
+	}
+
+	// Restore valid config.toml with Rule Two: backoff wakes, clears degraded_sources,
+	// clears status error, and delivers both d2 and the held inbox cursor with Rule Two.
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("repo = %q\ncoordinator_rules = [\"Rule Two.\"]\n", repoDir)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "d2 delivered after prefs fixed", func() bool { return delegationState(t, d2.ID) == DelegationRunning })
+	execEventually(t, "inbox cursor acked after prefs fixed", func() bool { return execStatus(t).InboxThrough == cursor })
+	execEventually(t, "status error cleared after prefs fixed", func() bool { return execStatus(t).Error == "" })
+
+	var d2Prompt string
+	for _, p := range h.prompts() {
+		if strings.HasPrefix(p, coordinatorExecDelegationTag) && strings.Contains(p, d2.ID) {
+			d2Prompt = p
+		}
+	}
+	if !strings.Contains(d2Prompt, "Rule Two.") || strings.Contains(d2Prompt, "Rule One.") {
+		t.Fatalf("recovered d2 prompt missing Rule Two:\n%s", d2Prompt)
+	}
+	rawAfter, err := renderContextWith(ctxCfg, nil, nil, nil, nil, TickerState{}, nil, time.Now().UTC(), ContextOptions{JSON: true})
+	if err != nil {
+		t.Fatalf("renderContextWith JSON after recovery: %v", err)
+	}
+	if items := parseContextDegradedJSON(t, rawAfter); len(items) != 0 {
+		t.Fatalf("expected degraded_sources empty after recovery, got %+v", items)
+	}
+}

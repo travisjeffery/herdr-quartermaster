@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "8dca1f30f4e7dc775acd6f8d9c264e6bb25bb07e36802c6982d02450df0aedd1",
+  "key": "fixture-indeterminate-terminal",
+  "request": {
+    "verb": "MERGE",
+    "target": "https://github.com/example/service-api/pull/89",
+    "why": "Auto merge",
+    "class": 5,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:12:00Z"
+}

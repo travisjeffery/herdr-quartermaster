@@ -2143,3 +2143,284 @@ func TestDistillMemoryKeyPrefixDeduplication(t *testing.T) {
 		t.Errorf("expected review-distill-go-... key among proposals: %+v", res.Proposals)
 	}
 }
+
+func TestDistillOperatorPrefProposeApproveAndApply(t *testing.T) {
+	_, cfgDir := setupDistillTestDirs(t)
+	repoDir := t.TempDir()
+	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
+
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	instrPath := filepath.Join(cfgDir, "instructions.md")
+	origCfg := "# Keep this comment\nrepo = " + strconv.Quote(repoDir) + "\noperator = \"alice\"\ncoordinator_rules = [\"Initial rule.\"]\n\n[autonomy]\nlevel = 5\n"
+	if err := os.WriteFile(cfgPath, []byte(origCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+
+	var journals []journalRecord
+	layer2Active := false
+	env := distillEnv{
+		cfg:        cfg,
+		now:        func() time.Time { return now },
+		configPath: func() string { return cfgPath },
+		journal: func(r journalRecord) error {
+			journals = append(journals, r)
+			return nil
+		},
+		getenv: func(k string) string {
+			if layer2Active && k == layerEnv {
+				return layerExec
+			}
+			return ""
+		},
+	}
+
+	// 1. Agent/coordinator proposes a rule edit via `quartermaster distill propose`:
+	//    routed strictly into Class 9 pending queue; config.toml stays untouched.
+	var out bytes.Buffer
+	if err := distillCmd(cfg, env, []string{
+		"propose",
+		"--rule", "Ask before touching staging clusters.",
+		"--reason", "Prevent unintended staging disruption",
+		"--bead", "task-42",
+		"--by", "coordinator",
+		"--json",
+	}, &out); err != nil {
+		t.Fatalf("distill propose failed: %v", err)
+	}
+	var propRes DistillProposeResult
+	if err := json.Unmarshal(out.Bytes(), &propRes); err != nil {
+		t.Fatalf("unmarshal propose json: %v\n%s", err, out.String())
+	}
+	p := propRes.Proposal
+	if !propRes.Created || p.Kind != distillKindOperatorPref || p.Class != distillClassOperatorPref || p.Status != distillStatusPending {
+		t.Fatalf("unexpected propose result: %+v", propRes)
+	}
+	if p.Action.PrefTarget != operatorPrefTargetRules || p.Action.PrefOp != operatorPrefOpAdd || p.Action.PrefRule != "Ask before touching staging clusters." {
+		t.Fatalf("unexpected proposal action: %+v", p.Action)
+	}
+	if got, _ := os.ReadFile(cfgPath); string(got) != origCfg {
+		t.Fatalf("propose must never mutate config.toml:\n%s", got)
+	}
+
+	// Duplicate proposal increments occurrences without creating a second entry.
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{
+		"propose",
+		"--rule", "Ask before touching staging clusters.",
+		"--bead", "task-43",
+		"--by", "worker",
+		"--json",
+	}, &out); err != nil {
+		t.Fatalf("duplicate distill propose failed: %v", err)
+	}
+	var propRes2 DistillProposeResult
+	if err := json.Unmarshal(out.Bytes(), &propRes2); err != nil {
+		t.Fatalf("unmarshal duplicate propose: %v", err)
+	}
+	if !propRes2.Updated || propRes2.Proposal.ID != p.ID || propRes2.Proposal.Occurrences != 2 {
+		t.Fatalf("unexpected duplicate propose result: %+v", propRes2)
+	}
+
+	// Reject secret-bearing, multiline, empty, and disallowed-target proposals.
+	badArgs := [][]string{
+		{"propose", "--rule", "Use token ghp_SecretToken1234567890abcdef"},
+		{"propose", "--rule", "Line one\nLine two"},
+		{"propose", "--rule", "   "},
+		{"propose", "--target", "autonomy", "--rule", "level = 9"},
+		{"propose", "--op", "replace", "--rule", "Some rule"},
+	}
+	for _, args := range badArgs {
+		out.Reset()
+		if err := distillCmd(cfg, env, args, &out); err == nil {
+			t.Errorf("expected distill %v to fail, got nil", args)
+		}
+	}
+
+	// 2. Non-operator actors (even at standing L5!) and Layer 2 callers are
+	//    strictly refused approve and dismiss on Class 9 operator_pref proposals.
+	for _, actor := range []string{"", "coordinator", "worker", "pi"} {
+		for _, applyCfg := range []bool{false, true} {
+			args := []string{"approve", p.ID}
+			if actor != "" {
+				args = append(args, "--by", actor)
+			}
+			if applyCfg {
+				args = append(args, "--apply-config")
+			}
+			out.Reset()
+			err := distillCmd(cfg, env, args, &out)
+			if !errors.Is(err, errNotAutonomous) {
+				t.Fatalf("approve operator_pref by %q (apply=%v) = %v, want errNotAutonomous", actor, applyCfg, err)
+			}
+		}
+		out.Reset()
+		dismissArgs := []string{"dismiss", p.ID}
+		if actor != "" {
+			dismissArgs = append(dismissArgs, "--by", actor)
+		}
+		if err := distillCmd(cfg, env, dismissArgs, &out); !errors.Is(err, errNotAutonomous) {
+			t.Fatalf("dismiss operator_pref by %q = %v, want errNotAutonomous", actor, err)
+		}
+	}
+
+	// Layer 2 caller is refused even when supplying --by alice.
+	layer2Active = true
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"approve", p.ID, "--by", "alice", "--apply-config"}, &out); !errors.Is(err, errNotAutonomous) {
+		t.Fatalf("Layer 2 approve operator_pref --by alice = %v, want errNotAutonomous", err)
+	}
+	layer2Active = false
+
+	// config.toml must still be completely untouched.
+	if got, _ := os.ReadFile(cfgPath); string(got) != origCfg {
+		t.Fatalf("config.toml mutated after refused approvals:\n%s", got)
+	}
+
+	// 3. `distill show` advertises Class 9 operator-only guidance and action preview.
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"show", p.ID}, &out); err != nil {
+		t.Fatalf("distill show: %v", err)
+	}
+	if !strings.Contains(out.String(), "C9 (operator-only; requires --by alice)") || !strings.Contains(out.String(), "Ask before touching staging clusters.") {
+		t.Fatalf("unexpected distill show output:\n%s", out.String())
+	}
+
+	// 4. Operator approve WITHOUT --apply-config marks approved and emits snippet only.
+	//    First verify binding-hash mismatch (as used by /inbox tap) fails closed without mutating state.
+	if _, err := distillApproveChecked(env, p.ID, "alice", "tap (device test)", false, "0000000000000000"); !errors.Is(err, errDistillChanged) {
+		t.Fatalf("distillApproveChecked with mismatched binding hash = %v, want errDistillChanged", err)
+	}
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"approve", p.ID, "--by", "alice", "--json"}, &out); err != nil {
+		t.Fatalf("operator snippet approve failed: %v", err)
+	}
+	var snippetRes DistillApproveResult
+	if err := json.Unmarshal(out.Bytes(), &snippetRes); err != nil {
+		t.Fatalf("unmarshal snippet approve: %v", err)
+	}
+	if snippetRes.Proposal.Status != distillStatusApproved || snippetRes.AppliedConfig || !strings.Contains(snippetRes.Snippet, "Ask before touching staging clusters.") {
+		t.Fatalf("unexpected snippet approve result: %+v", snippetRes)
+	}
+	if got, _ := os.ReadFile(cfgPath); string(got) != origCfg {
+		t.Fatal("config.toml must not change without --apply-config")
+	}
+
+	// 5. Operator approve WITH --apply-config upgrades approved -> applied,
+	//    updates config.toml surgically, and fresh reload observes the new rule.
+	out.Reset()
+	if err := distillCmd(cfg, env, []string{"approve", p.ID, "--by", "alice", "--apply-config", "--json"}, &out); err != nil {
+		t.Fatalf("operator --apply-config failed: %v", err)
+	}
+	var appliedRes DistillApproveResult
+	if err := json.Unmarshal(out.Bytes(), &appliedRes); err != nil {
+		t.Fatalf("unmarshal apply result: %v", err)
+	}
+	if appliedRes.Proposal.Status != distillStatusApplied || !appliedRes.AppliedConfig || appliedRes.AlreadyInCfg {
+		t.Fatalf("unexpected applied result: %+v", appliedRes)
+	}
+	reloaded, err := loadOperatorPrefsFromDir(cfgDir, now, operatorPrefsLoadOpts{RequireConfig: true})
+	if err != nil {
+		t.Fatalf("fresh reload after apply failed: %v", err)
+	}
+	if !slices.Equal(reloaded.CoordinatorRules, []string{"Initial rule.", "Ask before touching staging clusters."}) {
+		t.Fatalf("reloaded rules = %v", reloaded.CoordinatorRules)
+	}
+	if rawAfter, _ := os.ReadFile(cfgPath); !strings.Contains(string(rawAfter), "# Keep this comment") {
+		t.Fatalf("comments were lost during surgical config.toml update:\n%s", rawAfter)
+	}
+
+	// 6. `distill scan` extracts PROPOSE_RULE: / PREF_PROPOSAL: bead notes into
+	//    pending Class 9 operator_pref proposals (supporting instructions target too).
+	scanEnv := env
+	scanEnv.listOpen = func() ([]Bead, error) {
+		return []Bead{
+			{
+				ID:        "task-90",
+				Status:    StatusInProgress,
+				UpdatedAt: now.Add(-time.Hour),
+				Notes: strings.Join([]string{
+					"PROPOSE_RULE: [instructions] Always include race detector verification.",
+					"PREF_PROPOSAL: [remove] Initial rule.",
+					"PROPOSE_RULE: Leak ghp_SecretShouldBeIgnored1234567890",
+				}, "\n"),
+			},
+		}, nil
+	}
+	scanRes, err := distillScan(scanEnv, now.AddDate(0, 0, -7), 2)
+	if err != nil {
+		t.Fatalf("distillScan failed: %v", err)
+	}
+	var instrProp, removeProp *DistillProposal
+	for i := range scanRes.Proposals {
+		pr := &scanRes.Proposals[i]
+		if pr.Kind != distillKindOperatorPref {
+			continue
+		}
+		if pr.Class != distillClassOperatorPref || pr.Status != distillStatusPending {
+			t.Fatalf("scanned operator_pref proposal must be pending C9: %+v", pr)
+		}
+		if pr.Action.PrefTarget == operatorPrefTargetInstructions {
+			instrProp = pr
+		} else if pr.Action.PrefOp == operatorPrefOpRemove {
+			removeProp = pr
+		}
+	}
+	if instrProp == nil || removeProp == nil {
+		t.Fatalf("expected both instructions add and coordinator_rules remove proposals, got %+v", scanRes.Proposals)
+	}
+	if len(scanRes.Proposals) != 2 {
+		t.Fatalf("secret-bearing PROPOSE_RULE should have been skipped; got %+v", scanRes.Proposals)
+	}
+
+	// Operator applies instructions.md proposal and coordinator_rules removal proposal.
+	if _, err := distillApprove(env, instrProp.ID, "alice", "cli", true); err != nil {
+		t.Fatalf("apply instructions proposal failed: %v", err)
+	}
+	if b, err := os.ReadFile(instrPath); err != nil || !strings.Contains(string(b), "Always include race detector verification.") {
+		t.Fatalf("instructions.md not updated: err=%v body=%q", err, b)
+	}
+	if _, err := distillApprove(env, removeProp.ID, "alice", "cli", true); err != nil {
+		t.Fatalf("apply remove rule proposal failed: %v", err)
+	}
+	reloaded2, err := loadOperatorPrefsFromDir(cfgDir, now, operatorPrefsLoadOpts{RequireConfig: true})
+	if err != nil || !slices.Equal(reloaded2.CoordinatorRules, []string{"Ask before touching staging clusters."}) {
+		t.Fatalf("rules after operator removal = %v, err=%v", reloaded2.CoordinatorRules, err)
+	}
+
+	// 7. Operator dismissal permanently blocks re-proposing the dismissed rule.
+	disRes, err := distillProposeOperatorPref(env, OperatorPrefProposalInput{
+		Rule: "Never run tests locally.",
+		By:   "coordinator",
+	})
+	if err != nil {
+		t.Fatalf("propose dismissable rule failed: %v", err)
+	}
+	if _, err := distillDismiss(env, disRes.Proposal.ID, "we always run tests", "alice", "cli"); err != nil {
+		t.Fatalf("operator dismiss failed: %v", err)
+	}
+	if _, err := distillProposeOperatorPref(env, OperatorPrefProposalInput{
+		Rule: "Never run tests locally.",
+		By:   "coordinator",
+	}); !errors.Is(err, errDistill) {
+		t.Fatalf("expected re-proposing dismissed rule to be refused, got %v", err)
+	}
+
+	// Ensure audit journal recorded refusals, approvals, and Class 9 dismissal.
+	if len(journals) == 0 {
+		t.Fatal("expected distill journal records to be emitted")
+	}
+	foundClass9Dismiss := false
+	for _, r := range journals {
+		if r.Action == "dismiss" && r.Pass && r.Class == distillClassOperatorPref && strings.Contains(r.Text, disRes.Proposal.ID) {
+			foundClass9Dismiss = true
+		}
+	}
+	if !foundClass9Dismiss {
+		t.Fatalf("expected successful Class 9 dismiss journal record for %s, got %+v", disRes.Proposal.ID, journals)
+	}
+}

@@ -42,6 +42,7 @@ const (
 	distillKindMemory        = "memory"
 	distillKindHarnessBead   = "harness_bead"
 	distillKindVerifierAllow = "verifier_allow"
+	distillKindOperatorPref  = "operator_pref"
 
 	distillStatusPending   = "pending"
 	distillStatusApproved  = "approved"
@@ -50,6 +51,7 @@ const (
 
 	distillClassStandard      = 3
 	distillClassVerifierAllow = 9
+	distillClassOperatorPref  = 9
 
 	distillMaxEvidence     = 10
 	distillMaxValueRunes   = 360
@@ -66,6 +68,7 @@ var (
 	distillIDRE                = regexp.MustCompile(`^dp-[0-9a-f]{12}$`)
 	distillLessonKeyRE         = regexp.MustCompile(`^\[([a-z0-9][a-z0-9_-]{1,62})\]\s+(.+)$`)
 	distillLessonRE            = regexp.MustCompile(`(?i)^(?:remember|lesson)\s*:\s*(.+)$`)
+	distillPrefProposalRE      = regexp.MustCompile(`(?i)^(?:propose_rule|pref_proposal|policy_proposal)\s*:\s*(.+)$`)
 	distillPolicyTagRE         = regexp.MustCompile(`\[policy-blocked:\s*([^\]]+)\]`)
 	distillCmdWrapRE           = regexp.MustCompile(`(?i)^command\((.+)\)$`)
 	distillURLQueryRE          = regexp.MustCompile(`(?i)(https?://[^\s<>"'\x60)?#]+)\?[^\s<>"'\x60)#]+`)
@@ -103,6 +106,10 @@ type DistillAction struct {
 	BeadLabels      []string `json:"bead_labels,omitempty"`
 	BeadDescription string   `json:"bead_description,omitempty"`
 	AllowCommand    string   `json:"allow_command,omitempty"`
+	PrefTarget      string   `json:"pref_target,omitempty"`
+	PrefOp          string   `json:"pref_op,omitempty"`
+	PrefRule        string   `json:"pref_rule,omitempty"`
+	PrefRationale   string   `json:"pref_rationale,omitempty"`
 }
 
 // DistillProposal is one durable compounding harness proposal.
@@ -162,6 +169,25 @@ type DistillApproveResult struct {
 	Message       string          `json:"message"`
 }
 
+// OperatorPrefProposalInput describes an agent- or coordinator-proposed change
+// to read-only operator preferences/policy routed into the distill queue.
+type OperatorPrefProposalInput struct {
+	Target string
+	Op     string
+	Rule   string
+	Reason string
+	Bead   string
+	By     string
+}
+
+// DistillProposeResult summarizes one `quartermaster distill propose` action.
+type DistillProposeResult struct {
+	Proposal DistillProposal `json:"proposal"`
+	Created  bool            `json:"created"`
+	Updated  bool            `json:"updated,omitempty"`
+	Message  string          `json:"message"`
+}
+
 // distillEnv injects external read/write dependencies for deterministic testing.
 type distillEnv struct {
 	cfg             Config
@@ -175,6 +201,7 @@ type distillEnv struct {
 	enforce         func(action string, class int, by string) (string, error)
 	journal         func(journalRecord) error
 	now             func() time.Time
+	getenv          func(string) string
 }
 
 func liveDistillEnv(cfg Config) distillEnv {
@@ -196,7 +223,15 @@ func liveDistillEnv(cfg Config) distillEnv {
 		},
 		journal: appendJournal,
 		now:     time.Now,
+		getenv:  os.Getenv,
 	}
+}
+
+func (e distillEnv) isLayer2() bool {
+	if e.getenv != nil {
+		return layer2Caller(e.getenv)
+	}
+	return layer2Caller(os.Getenv)
 }
 
 func (e distillEnv) clock() time.Time {
@@ -1585,6 +1620,7 @@ func distillScan(env distillEnv, since time.Time, minOccurrences int) (DistillSc
 	extractVerifySignals(col, env.cfg, allBeads, recs, since, minOccurrences)
 	extractJournalFrictionSignals(col, recs, since, minOccurrences)
 	extractLessonNoteSignals(col, closed, since)
+	extractOperatorPrefNoteSignals(col, allBeads, since)
 
 	unlock, err := lockDistill()
 	if err != nil {
@@ -1836,9 +1872,179 @@ func distillActionPreview(p DistillProposal) string {
 		return b.String()
 	case distillKindVerifierAllow:
 		return formatVerifierAllowSnippet(p.Action.AllowCommand)
+	case distillKindOperatorPref:
+		target, _ := normalizeOperatorPrefTarget(p.Action.PrefTarget)
+		op, _ := normalizeOperatorPrefOp(p.Action.PrefOp)
+		snippet := formatOperatorPrefSnippet(target, op, p.Action.PrefRule)
+		if r := strings.TrimSpace(p.Action.PrefRationale); r != "" {
+			return fmt.Sprintf("# Rationale: %s\n%s", r, snippet)
+		}
+		return snippet
 	default:
 		return p.Summary
 	}
+}
+
+// extractOperatorPrefNoteSignals scans bead notes for explicit
+// `PROPOSE_RULE:` / `PREF_PROPOSAL:` / `POLICY_PROPOSAL:` lines and routes
+// them exclusively into Class 9 pending `operator_pref` proposals awaiting
+// human approval.
+func extractOperatorPrefNoteSignals(col *distillCollector, beads []Bead, since time.Time) {
+	for _, b := range beads {
+		at := beadEffectiveTime(b)
+		if !at.IsZero() && at.Before(since) {
+			continue
+		}
+		for idx, line := range noteLines(b.Notes) {
+			m := distillPrefProposalRE.FindStringSubmatch(line)
+			if m == nil {
+				continue
+			}
+			rawTarget, rawOp, body := parseOperatorPrefRulePrefix(m[1])
+			target, op, cleanRule, err := validateOperatorPrefRule(rawTarget, rawOp, body)
+			if err != nil {
+				continue
+			}
+			normKey := operatorPrefNormKey(target, op, cleanRule)
+			ev := fmt.Sprintf("%s: %s %s %q", b.ID, op, target, truncateDesktopLine(cleanRule, 200))
+			col.add(distillGroup{
+				Kind:          distillKindOperatorPref,
+				Class:         distillClassOperatorPref,
+				Signal:        "operator_pref",
+				NormalizedKey: normKey,
+				Summary:       operatorPrefSummary(target, op, cleanRule),
+				MinThreshold:  1,
+				Action: DistillAction{
+					PrefTarget: target,
+					PrefOp:     op,
+					PrefRule:   cleanRule,
+				},
+			}, distillObs{
+				Fingerprint: distillFingerprint("operator-pref", b.ID, strconv.Itoa(idx), normKey),
+				Bead:        b.ID,
+				At:          at,
+				Evidence:    ev,
+			})
+		}
+	}
+}
+
+// distillProposeOperatorPref enqueues an agent- or coordinator-proposed
+// operator preference/policy/rule change strictly into the Class 9 human-
+// approval distill queue. It never mutates config.toml or instructions.md.
+func distillProposeOperatorPref(env distillEnv, req OperatorPrefProposalInput) (DistillProposeResult, error) {
+	if !env.cfg.Distill.enabled() {
+		return DistillProposeResult{}, fmt.Errorf("%w: disabled in config.toml ([distill] enabled = false)", errDistill)
+	}
+	target, op, rule, err := validateOperatorPrefRule(req.Target, req.Op, req.Rule)
+	if err != nil {
+		return DistillProposeResult{}, err
+	}
+	reason := sanitizeDistillLine(req.Reason, distillMaxReasonRunes)
+	bead := strings.TrimSpace(req.Bead)
+	by := strings.TrimSpace(req.By)
+	if by == "" {
+		by = "coordinator"
+	}
+	now := env.clock().UTC()
+
+	unlock, err := lockDistill()
+	if err != nil {
+		return DistillProposeResult{}, err
+	}
+	defer unlock()
+
+	store, _, err := loadDistillStore()
+	if err != nil {
+		return DistillProposeResult{}, err
+	}
+
+	normKey := operatorPrefNormKey(target, op, rule)
+	id := distillProposalID(distillKindOperatorPref, normKey)
+	ev := fmt.Sprintf("proposed by %s (%s): %s %s %q", by, now.Format("2006-01-02 15:04Z"), op, target, truncateDesktopLine(rule, 200))
+	if bead != "" {
+		ev = bead + " " + ev
+	}
+	if reason != "" {
+		ev += " — " + reason
+	}
+
+	for i := range store.Proposals {
+		if store.Proposals[i].ID != id {
+			continue
+		}
+		existing := &store.Proposals[i]
+		if existing.Status != distillStatusPending {
+			return DistillProposeResult{}, fmt.Errorf("%w: proposal %s for this preference change is already %s", errDistill, existing.ID, existing.Status)
+		}
+		existing.Occurrences++
+		existing.LastSeen = now
+		if existing.FirstSeen.IsZero() {
+			existing.FirstSeen = now
+		}
+		if bead != "" {
+			existing.SourceBeads, _ = appendUniqueSorted(existing.SourceBeads, bead)
+		}
+		existing.Evidence, _ = appendUniqueBounded(existing.Evidence, ev, distillMaxEvidence)
+		if existing.Action.PrefRationale == "" && reason != "" {
+			existing.Action.PrefRationale = reason
+		}
+		if err := saveDistillStore(store); err != nil {
+			return DistillProposeResult{}, err
+		}
+		p := *existing
+		env.recordJournal(journalRecord{
+			At:     now,
+			Kind:   journalDistill,
+			Bead:   bead,
+			Class:  distillClassOperatorPref,
+			Action: "propose_operator_pref",
+			Pass:   true,
+			Text:   formatOperatorPrefAuditLine(p.ID, by, "cli", target, op, rule),
+		})
+		msg := fmt.Sprintf("updated pending operator_pref proposal %s (Class %d; awaits --by %s approval)", p.ID, distillClassOperatorPref, env.cfg.operatorName())
+		return DistillProposeResult{Proposal: p, Updated: true, Message: msg}, nil
+	}
+
+	var sourceBeads []string
+	if bead != "" {
+		sourceBeads = []string{bead}
+	}
+	p := DistillProposal{
+		ID:            id,
+		Kind:          distillKindOperatorPref,
+		Status:        distillStatusPending,
+		Class:         distillClassOperatorPref,
+		Signal:        "operator_pref",
+		NormalizedKey: normKey,
+		Summary:       operatorPrefSummary(target, op, rule),
+		Occurrences:   1,
+		FirstSeen:     now,
+		LastSeen:      now,
+		SourceBeads:   sourceBeads,
+		Evidence:      []string{ev},
+		Action: DistillAction{
+			PrefTarget:    target,
+			PrefOp:        op,
+			PrefRule:      rule,
+			PrefRationale: reason,
+		},
+	}
+	store.Proposals = append(store.Proposals, p)
+	if err := saveDistillStore(store); err != nil {
+		return DistillProposeResult{}, err
+	}
+	env.recordJournal(journalRecord{
+		At:     now,
+		Kind:   journalDistill,
+		Bead:   bead,
+		Class:  distillClassOperatorPref,
+		Action: "propose_operator_pref",
+		Pass:   true,
+		Text:   formatOperatorPrefAuditLine(p.ID, by, "cli", target, op, rule),
+	})
+	msg := fmt.Sprintf("queued operator_pref proposal %s (Class %d; awaits --by %s approval)", p.ID, distillClassOperatorPref, env.cfg.operatorName())
+	return DistillProposeResult{Proposal: p, Created: true, Message: msg}, nil
 }
 
 func orDefault(v, def string) string {
@@ -1906,7 +2112,7 @@ func distillApproveChecked(env distillEnv, ref, by, via string, applyConfig bool
 	case distillStatusApplied:
 		return DistillApproveResult{}, fmt.Errorf("%w: proposal %s was already applied (%s)", errDistill, p.ID, p.AppliedResult)
 	case distillStatusApproved:
-		if !(p.Kind == distillKindVerifierAllow && applyConfig) {
+		if !((p.Kind == distillKindVerifierAllow || p.Kind == distillKindOperatorPref) && applyConfig) {
 			return DistillApproveResult{}, fmt.Errorf("%w: proposal %s is already approved", errDistill, p.ID)
 		}
 	case distillStatusPending:
@@ -1914,24 +2120,29 @@ func distillApproveChecked(env distillEnv, ref, by, via string, applyConfig bool
 		return DistillApproveResult{}, fmt.Errorf("%w: proposal %s has unexpected status %q", errDistill, p.ID, p.Status)
 	}
 
-	if applyConfig && p.Kind != distillKindVerifierAllow {
-		return DistillApproveResult{}, fmt.Errorf("%w: --apply-config only applies to verifier_allow proposals", errDistill)
+	if applyConfig && p.Kind != distillKindVerifierAllow && p.Kind != distillKindOperatorPref {
+		return DistillApproveResult{}, fmt.Errorf("%w: --apply-config only applies to verifier_allow and operator_pref proposals", errDistill)
 	}
 
 	// Enforce impact class strictly.
-	if p.Kind == distillKindVerifierAllow {
-		// Class 9 verifier_allow is STRICTLY operator-only regardless of env.enforce overrides.
-		if !env.cfg.isOperator(by) {
+	if p.Kind == distillKindVerifierAllow || p.Kind == distillKindOperatorPref {
+		// Class 9 verifier_allow and operator_pref are STRICTLY operator-only
+		// regardless of env.enforce overrides and are always refused under Layer 2.
+		if !env.cfg.isOperator(by) || env.isLayer2() {
 			op := env.cfg.operatorName()
+			detail := p.Action.AllowCommand
+			if p.Kind == distillKindOperatorPref {
+				detail = p.Action.PrefRule
+			}
 			env.recordJournal(journalRecord{
 				At:     now,
 				Kind:   journalDistill,
 				Class:  distillClassVerifierAllow,
 				Action: "approve",
 				Pass:   false,
-				Text:   fmt.Sprintf("refused verifier_allow %s by %s (operator-only; cmd=%q)", p.ID, by, p.Action.AllowCommand),
+				Text:   fmt.Sprintf("refused %s %s by %s (operator-only; value=%q)", p.Kind, p.ID, by, detail),
 			})
-			return DistillApproveResult{}, fmt.Errorf("%w: verifier_allow proposal %s is Class %d (operator-only); rerun with --by %s", errNotAutonomous, p.ID, distillClassVerifierAllow, op)
+			return DistillApproveResult{}, fmt.Errorf("%w: %s proposal %s is Class %d (operator-only); rerun with --by %s", errNotAutonomous, p.Kind, p.ID, distillClassVerifierAllow, op)
 		}
 	} else {
 		enforcer := env.enforce
@@ -2090,8 +2301,106 @@ func distillApproveChecked(env distillEnv, ref, by, via string, applyConfig bool
 			Message:       msg,
 		}, nil
 
+	case distillKindOperatorPref:
+		return approveOperatorPrefProposal(env, &store, idx, by, via, applyConfig, now)
+
 	default:
 		return DistillApproveResult{}, fmt.Errorf("%w: unknown proposal kind %q", errDistill, p.Kind)
+	}
+}
+
+func approveOperatorPrefProposal(env distillEnv, store *DistillStore, idx int, by, via string, applyConfig bool, now time.Time) (DistillApproveResult, error) {
+	p := store.Proposals[idx]
+	target, opKind, rule, err := validateOperatorPrefRule(p.Action.PrefTarget, p.Action.PrefOp, p.Action.PrefRule)
+	if err != nil {
+		return DistillApproveResult{}, err
+	}
+	snippet := formatOperatorPrefSnippet(target, opKind, rule)
+	if !applyConfig {
+		p.Status = distillStatusApproved
+		p.ApprovedAt = now
+		p.ApprovedBy = by
+		p.ApprovedVia = via
+		store.Proposals[idx] = p
+		if err := saveDistillStore(*store); err != nil {
+			return DistillApproveResult{}, err
+		}
+		dest := "config.toml"
+		if target == operatorPrefTargetInstructions {
+			dest = "instructions.md"
+		}
+		msg := fmt.Sprintf("approved operator_pref %s (Class %d, snippet only; pass --apply-config --by %s to update %s):\n%s", p.ID, distillClassOperatorPref, by, dest, snippet)
+		env.recordJournal(journalRecord{
+			At:     now,
+			Kind:   journalDistill,
+			Class:  distillClassOperatorPref,
+			Action: "approve_operator_pref",
+			Pass:   true,
+			Text:   formatOperatorPrefAuditLine(p.ID, by, via, target, opKind, rule) + " (snippet only)",
+		})
+		return DistillApproveResult{Proposal: p, Snippet: snippet, Message: msg}, nil
+	}
+
+	already, err := applyOperatorPrefConfig(env.cfg, env.cfgPath(), OperatorPrefChange{
+		Target: target,
+		Op:     opKind,
+		Rule:   rule,
+	}, by, env.isLayer2())
+	if err != nil {
+		env.recordJournal(journalRecord{
+			At:     now,
+			Kind:   journalDistill,
+			Class:  distillClassOperatorPref,
+			Action: "apply_operator_pref",
+			Pass:   false,
+			Text:   fmt.Sprintf("%s: failed: %v", formatOperatorPrefAuditLine(p.ID, by, via, target, opKind, rule), err),
+		})
+		return DistillApproveResult{}, fmt.Errorf("%w: update operator preferences: %v", errDistill, err)
+	}
+	p.Status = distillStatusApplied
+	if p.ApprovedAt.IsZero() {
+		p.ApprovedAt = now
+	}
+	p.ApprovedBy = by
+	p.ApprovedVia = via
+	p.AppliedAt = now
+	destPath := env.cfgPath()
+	if target == operatorPrefTargetInstructions {
+		destPath = filepath.Join(filepath.Dir(env.cfgPath()), "instructions.md")
+	}
+	p.AppliedResult = formatOperatorPrefAppliedResult(target, opKind, rule, already)
+	store.Proposals[idx] = p
+	if err := saveDistillStore(*store); err != nil {
+		return DistillApproveResult{}, err
+	}
+	msg := fmt.Sprintf("approved and applied %s (Class %d): %s in %s", p.ID, distillClassOperatorPref, p.AppliedResult, destPath)
+	env.recordJournal(journalRecord{
+		At:     now,
+		Kind:   journalDistill,
+		Class:  distillClassOperatorPref,
+		Action: "apply_operator_pref",
+		Pass:   true,
+		Text:   fmt.Sprintf("%s by %s via %s: %s", p.ID, by, via, p.AppliedResult),
+	})
+	return DistillApproveResult{
+		Proposal:      p,
+		Snippet:       snippet,
+		AppliedConfig: true,
+		AlreadyInCfg:  already,
+		Message:       msg,
+	}, nil
+}
+
+func formatOperatorPrefAppliedResult(target, opKind, rule string, already bool) string {
+	switch {
+	case already && opKind == operatorPrefOpAdd:
+		return fmt.Sprintf("already present in %s: %q", target, rule)
+	case already && opKind == operatorPrefOpRemove:
+		return fmt.Sprintf("already absent from %s: %q", target, rule)
+	case opKind == operatorPrefOpRemove:
+		return fmt.Sprintf("removed %q from %s", rule, target)
+	default:
+		return fmt.Sprintf("added %q to %s", rule, target)
 	}
 }
 
@@ -2145,6 +2454,18 @@ func distillDismissChecked(env distillEnv, ref, reason, by, via, expectedBinding
 		return DistillProposal{}, err
 	}
 	p := store.Proposals[idx]
+	if p.Kind == distillKindOperatorPref && (!env.cfg.isOperator(by) || env.isLayer2()) {
+		op := env.cfg.operatorName()
+		env.recordJournal(journalRecord{
+			At:     now,
+			Kind:   journalDistill,
+			Class:  distillClassOperatorPref,
+			Action: "dismiss",
+			Pass:   false,
+			Text:   fmt.Sprintf("refused dismiss operator_pref %s by %s (operator-only)", p.ID, by),
+		})
+		return DistillProposal{}, fmt.Errorf("%w: operator_pref proposal %s is Class %d (operator-only); rerun with --by %s", errNotAutonomous, p.ID, distillClassOperatorPref, op)
+	}
 	if expectedBindingHash != "" {
 		if p.Status != distillStatusPending {
 			return DistillProposal{}, fmt.Errorf("%w: proposal %s is no longer pending (%s)", errDistillChanged, p.ID, p.Status)
@@ -2175,10 +2496,14 @@ func distillDismissChecked(env distillEnv, ref, reason, by, via, expectedBinding
 	if cleanReason != "" {
 		note += ": " + cleanReason
 	}
+	dismissClass := p.Class
+	if dismissClass <= 0 {
+		dismissClass = distillClassStandard
+	}
 	env.recordJournal(journalRecord{
 		At:     now,
 		Kind:   journalDistill,
-		Class:  distillClassStandard,
+		Class:  dismissClass,
 		Action: "dismiss",
 		Pass:   true,
 		Text:   note,
@@ -2398,7 +2723,7 @@ func updateVerifierAllowCommandsTOML(src string, cmds []string) (string, error) 
 	return src[:insertAt] + prefix + formatted + src[insertAt:], nil
 }
 
-const distillUsage = "usage: quartermaster distill scan [--since 7d] [--min-occurrences N] [--json] | list [--status pending|approved|dismissed|applied|all] [--json] | show <id> [--json] | approve <id> [--by WHO] [--apply-config] [--json] | dismiss <id> [--reason R] [--by WHO] [--json]"
+const distillUsage = "usage: quartermaster distill scan [--since 7d] [--min-occurrences N] [--json] | propose --rule TEXT [--target coordinator_rules|instructions] [--op add|remove] [--reason R] [--bead ID] [--by WHO] [--json] | list [--status pending|approved|dismissed|applied|all] [--json] | show <id> [--json] | approve <id> [--by WHO] [--apply-config] [--json] | dismiss <id> [--reason R] [--by WHO] [--json]"
 
 func distillCmd(cfg Config, env distillEnv, args []string, out io.Writer) error {
 	if len(args) == 0 {
@@ -2453,6 +2778,40 @@ func distillCmd(cfg Config, env distillEnv, args []string, out io.Writer) error 
 		for _, p := range res.Proposals {
 			fmt.Fprintf(out, "  %s [%s C%d %dx] %s\n", p.ID, p.Kind, p.Class, p.Occurrences, p.Summary)
 		}
+		return nil
+
+	case "propose":
+		fs := flag.NewFlagSet("distill propose", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		ruleFlag := fs.String("rule", "", "proposed operator rule or instruction text (single line; required)")
+		targetFlag := fs.String("target", operatorPrefTargetRules, "preference target: coordinator_rules or instructions")
+		opFlag := fs.String("op", operatorPrefOpAdd, "operation: add or remove")
+		reasonFlag := fs.String("reason", "", "optional rationale for why the operator should consider this change")
+		beadFlag := fs.String("bead", "", "optional source bead id")
+		byFlag := fs.String("by", "coordinator", "proposing actor (proposals always wait for operator approval)")
+		jsonFlag := fs.Bool("json", false, "emit JSON output")
+		pos, err := interspersed(fs, rest)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 0 || strings.TrimSpace(*ruleFlag) == "" {
+			return errors.New("usage: quartermaster distill propose --rule TEXT [--target coordinator_rules|instructions] [--op add|remove] [--reason R] [--bead ID] [--by WHO] [--json]")
+		}
+		res, err := distillProposeOperatorPref(env, OperatorPrefProposalInput{
+			Target: *targetFlag,
+			Op:     *opFlag,
+			Rule:   *ruleFlag,
+			Reason: *reasonFlag,
+			Bead:   *beadFlag,
+			By:     *byFlag,
+		})
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			return writeDistillJSON(out, res)
+		}
+		fmt.Fprintln(out, res.Message)
 		return nil
 
 	case "list":
@@ -2533,7 +2892,7 @@ func distillCmd(cfg Config, env distillEnv, args []string, out io.Writer) error 
 		fmt.Fprintf(out, "ID:             %s\n", p.ID)
 		fmt.Fprintf(out, "Kind:           %s\n", p.Kind)
 		classDesc := fmt.Sprintf("C%d", p.Class)
-		if p.Kind == distillKindVerifierAllow {
+		if p.Kind == distillKindVerifierAllow || p.Kind == distillKindOperatorPref {
 			classDesc += " (operator-only; requires --by " + cfg.operatorName() + ")"
 		}
 		fmt.Fprintf(out, "Class:          %s\n", classDesc)
@@ -2571,8 +2930,8 @@ func distillCmd(cfg Config, env distillEnv, args []string, out io.Writer) error 
 	case "approve":
 		fs := flag.NewFlagSet("distill approve", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
-		byFlag := fs.String("by", "coordinator", "who approved (coordinator or configured operator; verifier_allow requires operator)")
-		applyConfigFlag := fs.Bool("apply-config", false, "for verifier_allow proposals (operator-only): update [verifier] allow_commands in config.toml after TOML round-trip validation")
+		byFlag := fs.String("by", "coordinator", "who approved (coordinator or configured operator; verifier_allow and operator_pref require operator)")
+		applyConfigFlag := fs.Bool("apply-config", false, "for verifier_allow or operator_pref proposals (operator-only): update config.toml/instructions.md after validation")
 		jsonFlag := fs.Bool("json", false, "emit JSON output")
 		pos, err := interspersed(fs, rest)
 		if err != nil {

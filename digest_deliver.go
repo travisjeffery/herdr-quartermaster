@@ -84,11 +84,14 @@ func runDigestWith(cfg Config, env digestEnv, delivery digestDelivery, deliver s
 	}
 	d, next := buildDigestFor(in, prev, cfg, now)
 	d.Warnings = warnings
+	applyDigestPreSurfaceRecheck(&d, prev, &next, in.branch, digestPreSurfaceChecker(env, in))
+	ledger, ledgerErr := loadOutboxLedger()
+	if ledgerErr != nil {
+		d.Warnings = append(d.Warnings, "outbox ledger: "+ledgerErr.Error())
+	}
+	candidates := applyDigestOutboxLedger(&d, ledger, now)
 	text := renderDigest(d)
 	if err := writeAtomic(digestPath(), []byte(text)); err != nil {
-		return err
-	}
-	if err := saveDigestState(next); err != nil {
 		return err
 	}
 	if asJSON {
@@ -100,7 +103,9 @@ func runDigestWith(cfg Config, env digestEnv, delivery digestDelivery, deliver s
 			return err
 		}
 	} else if targets["stdout"] {
-		fmt.Fprint(stdout, text)
+		if _, err := io.WriteString(stdout, text); err != nil {
+			return err
+		}
 	}
 	// From 7 up the digest is all the operator hears, so it arrives even when empty:
 	// quiet must look different from broken.
@@ -130,14 +135,32 @@ func runDigestWith(cfg Config, env digestEnv, delivery digestDelivery, deliver s
 	} else if notify {
 		status = "no notification target"
 	}
+	if len(errs) > 0 {
+		if !asJSON && !targets["stdout"] {
+			fmt.Fprintf(stdout, "%s · %d changes · %d PRs in %d GraphQL queries · %s · wrote %s in %s\n",
+				d.headline(), len(d.Changes), in.asked, in.queries, status, digestPath(), time.Since(start).Round(10*time.Millisecond))
+		}
+		return fmt.Errorf("delivery failed: %s", strings.Join(errs, "; "))
+	}
+	// Commit-after-delivery: advance the outbox ledger and digest state cursor
+	// only after all requested deliveries have been confirmed.
+	if err := commitDigestOutboxAndState(ledgerErr, candidates, next, now); err != nil {
+		return err
+	}
 	if !asJSON && !targets["stdout"] {
 		fmt.Fprintf(stdout, "%s · %d changes · %d PRs in %d GraphQL queries · %s · wrote %s in %s\n",
 			d.headline(), len(d.Changes), in.asked, in.queries, status, digestPath(), time.Since(start).Round(10*time.Millisecond))
 	}
-	if len(errs) > 0 {
-		return fmt.Errorf("delivery failed: %s", strings.Join(errs, "; "))
-	}
 	return nil
+}
+
+func commitDigestOutboxAndState(ledgerErr error, candidates []OutboxCandidate, next digestState, now time.Time) error {
+	if ledgerErr == nil && (len(candidates) > 0 || outboxLedgerExists()) {
+		if _, err := commitOutboxSurface(OutboxSurfaceDigest, candidates, now.UTC().Format(outboxCursorTimeFormat), true, now); err != nil {
+			return err
+		}
+	}
+	return saveDigestState(next)
 }
 
 // digestOnly says whether the global dial is in its digest-only reporting

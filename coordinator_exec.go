@@ -152,24 +152,25 @@ func coordinatorExecReceiptPath(id string) string {
 // coordinatorExecMeta is exec.json. Wave-agnostic: a Herdr-backed Layer 2
 // records itself here too, with backend "herdr".
 type coordinatorExecMeta struct {
-	Version        int       `json:"version"`
-	Backend        string    `json:"backend"`
-	PID            int       `json:"pid"`
-	PIDStart       string    `json:"pid_start,omitempty"`
-	ChildPID       int       `json:"child_pid,omitempty"`
-	ChildStart     string    `json:"child_start,omitempty"`
-	Socket         string    `json:"socket,omitempty"`
-	SessionID      string    `json:"session_id,omitempty"`
-	SessionFile    string    `json:"session_file,omitempty"`
-	TranscriptPath string    `json:"transcript_path,omitempty"`
-	StartedAt      time.Time `json:"started_at"`
-	LastTurnAt     time.Time `json:"last_turn_at,omitzero"`
-	Phase          string    `json:"phase"`
-	Error          string    `json:"error,omitempty"`
-	Generation     string    `json:"generation,omitempty"`
-	Recovered      bool      `json:"recovered,omitempty"`
-	InboxThrough   string    `json:"inbox_through,omitempty"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	Version           int       `json:"version"`
+	Backend           string    `json:"backend"`
+	PID               int       `json:"pid"`
+	PIDStart          string    `json:"pid_start,omitempty"`
+	ChildPID          int       `json:"child_pid,omitempty"`
+	ChildStart        string    `json:"child_start,omitempty"`
+	Socket            string    `json:"socket,omitempty"`
+	SessionID         string    `json:"session_id,omitempty"`
+	SessionFile       string    `json:"session_file,omitempty"`
+	TranscriptPath    string    `json:"transcript_path,omitempty"`
+	StartedAt         time.Time `json:"started_at"`
+	LastTurnAt        time.Time `json:"last_turn_at,omitzero"`
+	Phase             string    `json:"phase"`
+	Error             string    `json:"error,omitempty"`
+	Generation        string    `json:"generation,omitempty"`
+	Recovered         bool      `json:"recovered,omitempty"`
+	InboxThrough      string    `json:"inbox_through,omitempty"`
+	OperatorPrefsHash string    `json:"operator_prefs_hash,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 func loadCoordinatorExecMeta() (coordinatorExecMeta, error) {
@@ -207,26 +208,28 @@ type coordinatorExecStatus struct {
 	InFlight          string    `json:"in_flight,omitempty"`
 	ActiveDelegations int       `json:"active_delegations"`
 	InboxThrough      string    `json:"inbox_through,omitempty"`
+	OperatorPrefsHash string    `json:"operator_prefs_hash,omitempty"`
 	Recovered         bool      `json:"recovered,omitempty"`
 	Error             string    `json:"error,omitempty"`
 }
 
 func (m coordinatorExecMeta) status() coordinatorExecStatus {
 	return coordinatorExecStatus{
-		Backend:        m.Backend,
-		Phase:          m.Phase,
-		Busy:           m.Phase == execPhaseBusy,
-		PID:            m.PID,
-		ChildPID:       m.ChildPID,
-		Socket:         m.Socket,
-		SessionID:      m.SessionID,
-		SessionFile:    m.SessionFile,
-		TranscriptPath: m.TranscriptPath,
-		StartedAt:      m.StartedAt,
-		LastTurnAt:     m.LastTurnAt,
-		InboxThrough:   m.InboxThrough,
-		Recovered:      m.Recovered,
-		Error:          m.Error,
+		Backend:           m.Backend,
+		Phase:             m.Phase,
+		Busy:              m.Phase == execPhaseBusy,
+		PID:               m.PID,
+		ChildPID:          m.ChildPID,
+		Socket:            m.Socket,
+		SessionID:         m.SessionID,
+		SessionFile:       m.SessionFile,
+		TranscriptPath:    m.TranscriptPath,
+		StartedAt:         m.StartedAt,
+		LastTurnAt:        m.LastTurnAt,
+		InboxThrough:      m.InboxThrough,
+		OperatorPrefsHash: m.OperatorPrefsHash,
+		Recovered:         m.Recovered,
+		Error:             m.Error,
 	}
 }
 
@@ -302,6 +305,9 @@ type coordinatorExecOptions struct {
 	// FreshSession starts a new conversation even when exec.json names a
 	// saved session. Without it a missing saved session is an error.
 	FreshSession bool
+	// RequireOperatorPrefs fails closed if config.toml is missing on disk.
+	// Unreadable or malformed preference files always fail closed regardless.
+	RequireOperatorPrefs bool
 	// StartTimeout bounds pi's first get_state; default 30s.
 	StartTimeout time.Duration
 	// OnTerminal runs when the supervisor itself finishes a delegation,
@@ -353,9 +359,10 @@ func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
 		return coordinatorExecOptions{}, err
 	}
 	return coordinatorExecOptions{
-		Args: withoutPiArg(args, "--quartermaster-coordinator"),
-		Env:  coordinatorExecEnv(cfg),
-		Dir:  coordinatorHome(),
+		Args:                 withoutPiArg(args, "--quartermaster-coordinator"),
+		Env:                  coordinatorExecEnv(cfg),
+		Dir:                  coordinatorHome(),
+		RequireOperatorPrefs: strings.TrimSpace(cfg.Repo) != "",
 	}, nil
 }
 
@@ -439,7 +446,12 @@ type coordinatorExec struct {
 	// Pauses after pi refuses a prompt, per kind, with refusals in a row.
 	queueHold, inboxHold, recoveryHold, answerHold               time.Time
 	queueRefusals, inboxRefusals, recoveryRefusal, answerRefusal int
-	timer                                                        *time.Timer
+	// Operator preferences reload state: once config.toml has been observed,
+	// its disappearance fails closed; reload failures back off via prefsHold.
+	sawConfig     bool
+	prefsHold     time.Time
+	prefsRefusals int
+	timer         *time.Timer
 }
 
 func (s *coordinatorExec) saveLocked() error { return saveCoordinatorExecMeta(s.meta) }
@@ -505,6 +517,16 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 	}
 	defer lease.Close()
 
+	initPrefs, err := reloadOperatorPrefsForRun(time.Now().UTC(), operatorPrefsLoadOpts{
+		RequireConfig:                   opts.RequireOperatorPrefs,
+		RequireConfigIfPreviouslyLoaded: true,
+		SyncCoordinatorDir:              true,
+		CoordinatorDir:                  opts.Dir,
+	})
+	if err != nil {
+		return fmt.Errorf("operator preferences reload failed (fail closed): %w", err)
+	}
+
 	prev, err := loadCoordinatorExecMeta()
 	hadPrev := err == nil
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -541,20 +563,21 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 	}
 	defer stderr.Close()
 
-	s := &coordinatorExec{opts: opts, transcript: transcript, stop: make(chan struct{}), wake: make(chan struct{}, 1)}
+	s := &coordinatorExec{opts: opts, transcript: transcript, stop: make(chan struct{}), wake: make(chan struct{}, 1), sawConfig: initPrefs.HasConfig}
 	defer func() { _ = s.transcript.Close() }()
 	s.meta = coordinatorExecMeta{
-		Backend:        rpcBackend,
-		PID:            os.Getpid(),
-		PIDStart:       processStartTime(os.Getpid()),
-		Socket:         coordinatorExecSocket(),
-		TranscriptPath: coordinatorExecTranscriptPath(),
-		StartedAt:      time.Now().UTC(),
-		Phase:          execPhaseStarting,
-		Generation:     rpcID(),
-		Recovered:      hadPrev && prev.Phase != execPhaseStopped,
-		InboxThrough:   prev.InboxThrough,
-		LastTurnAt:     prev.LastTurnAt,
+		Backend:           rpcBackend,
+		PID:               os.Getpid(),
+		PIDStart:          processStartTime(os.Getpid()),
+		Socket:            coordinatorExecSocket(),
+		TranscriptPath:    coordinatorExecTranscriptPath(),
+		StartedAt:         time.Now().UTC(),
+		Phase:             execPhaseStarting,
+		Generation:        rpcID(),
+		Recovered:         hadPrev && prev.Phase != execPhaseStopped,
+		InboxThrough:      prev.InboxThrough,
+		OperatorPrefsHash: initPrefs.Hash,
+		LastTurnAt:        prev.LastTurnAt,
 	}
 	if resume != "" {
 		s.meta.SessionID, s.meta.SessionFile = prev.SessionID, prev.SessionFile
@@ -1241,6 +1264,64 @@ func (s *coordinatorExec) deliverer(recover []Delegation) {
 	}
 }
 
+func (s *coordinatorExec) hasReadyWorkLocked(now time.Time, inbox bool) bool {
+	return (len(s.recovery) > 0 && !now.Before(s.recoveryHold)) ||
+		(len(s.queue) > 0 && !now.Before(s.queueHold)) ||
+		(s.answersPending && !now.Before(s.answerHold)) ||
+		(inbox && !now.Before(s.inboxHold))
+}
+
+// reloadOperatorPrefsLocked reloads read-only operator preferences fresh from
+// disk (releasing s.mu during disk I/O) before dispatching a coordinator turn.
+// Returns ok=false when the caller must stop pumping (backoff active, reload
+// failed closed, or supervisor became busy/stopping during the reload).
+func (s *coordinatorExec) reloadOperatorPrefsLocked(now time.Time) (OperatorPrefs, bool) {
+	if now.Before(s.prefsHold) {
+		s.armHoldLocked(s.inboxPending > s.meta.InboxThrough)
+		return OperatorPrefs{}, false
+	}
+	requireCfg := s.opts.RequireOperatorPrefs || s.sawConfig
+	coordDir := s.opts.Dir
+	s.mu.Unlock()
+
+	prefs, err := reloadOperatorPrefsForRun(now.UTC(), operatorPrefsLoadOpts{
+		RequireConfig:                   requireCfg,
+		RequireConfigIfPreviouslyLoaded: true,
+		SyncCoordinatorDir:              true,
+		CoordinatorDir:                  coordDir,
+	})
+	s.mu.Lock()
+	if err != nil {
+		s.prefsRefusals++
+		s.prefsHold = time.Now().Add(coordinatorExecBackoff(s.prefsRefusals))
+		s.meta.Error = sanitizeOperatorPrefError(err)
+		_ = s.saveLocked()
+		s.armHoldLocked(s.inboxPending > s.meta.InboxThrough)
+		return OperatorPrefs{}, false
+	}
+	if prefs.HasConfig {
+		s.sawConfig = true
+	}
+	s.prefsRefusals = 0
+	s.prefsHold = time.Time{}
+	metaDirty := false
+	if s.meta.OperatorPrefsHash != prefs.Hash {
+		s.meta.OperatorPrefsHash = prefs.Hash
+		metaDirty = true
+	}
+	if strings.HasPrefix(s.meta.Error, operatorPrefsErrorPrefix) {
+		s.meta.Error = ""
+		metaDirty = true
+	}
+	if metaDirty {
+		_ = s.saveLocked()
+	}
+	if s.stopping || s.busy || s.inflight != "" {
+		return OperatorPrefs{}, false
+	}
+	return prefs, true
+}
+
 func (s *coordinatorExec) pump() {
 	for {
 		s.applyFinalized()
@@ -1250,6 +1331,18 @@ func (s *coordinatorExec) pump() {
 			return
 		}
 		now := time.Now()
+		inbox := s.inboxPending > s.meta.InboxThrough
+		if !s.hasReadyWorkLocked(now, inbox) {
+			s.armHoldLocked(inbox)
+			s.mu.Unlock()
+			return
+		}
+		prefs, ok := s.reloadOperatorPrefsLocked(now)
+		if !ok {
+			s.mu.Unlock()
+			return
+		}
+		now = time.Now()
 		reqID, text, held := s.takeRecoveryLocked(now)
 		if held {
 			s.mu.Unlock()
@@ -1257,14 +1350,14 @@ func (s *coordinatorExec) pump() {
 		}
 		if reqID != "" {
 			s.mu.Unlock()
-			s.send(reqID, text)
+			s.send(reqID, appendOperatorPrefsPrompt(text, prefs))
 			continue
 		}
 		if len(s.queue) > 0 && !now.Before(s.queueHold) {
 			id := s.queue[0]
 			s.queue = s.queue[1:]
 			s.mu.Unlock()
-			if !s.deliver(id) {
+			if !s.deliver(id, prefs) {
 				// A transient failure: put it back first in line and retry
 				// shortly, rather than spinning or dropping it.
 				s.mu.Lock()
@@ -1282,17 +1375,17 @@ func (s *coordinatorExec) pump() {
 		}
 		if reqID != "" {
 			s.mu.Unlock()
-			s.send(reqID, text)
+			s.send(reqID, appendOperatorPrefsPrompt(text, prefs))
 			continue
 		}
-		inbox := s.inboxPending > s.meta.InboxThrough
+		inbox = s.inboxPending > s.meta.InboxThrough
 		if inbox && !now.Before(s.inboxHold) {
 			through := s.inboxPending
 			s.inboxPending = ""
 			reqID := "inbox-" + through
 			s.inflight, s.settledAtSend = reqID, s.settled
 			s.mu.Unlock()
-			s.send(reqID, coordinatorExecInboxPrompt(through))
+			s.send(reqID, appendOperatorPrefsPrompt(coordinatorExecInboxPrompt(through), prefs))
 			continue
 		}
 		s.armHoldLocked(inbox)
@@ -1397,18 +1490,24 @@ func (s *coordinatorExec) takeAnswersLocked(now time.Time) (reqID, text string, 
 // armHoldLocked wakes the deliverer when the first pause holding back
 // pending work ends.
 func (s *coordinatorExec) armHoldLocked(inbox bool) {
+	effectiveHold := func(h time.Time) time.Time {
+		if s.prefsHold.After(h) {
+			return s.prefsHold
+		}
+		return h
+	}
 	var holds []time.Time
 	if len(s.queue) > 0 {
-		holds = append(holds, s.queueHold)
+		holds = append(holds, effectiveHold(s.queueHold))
 	}
 	if inbox {
-		holds = append(holds, s.inboxHold)
+		holds = append(holds, effectiveHold(s.inboxHold))
 	}
 	if len(s.recovery) > 0 {
-		holds = append(holds, s.recoveryHold)
+		holds = append(holds, effectiveHold(s.recoveryHold))
 	}
 	if s.answersPending {
-		holds = append(holds, s.answerHold)
+		holds = append(holds, effectiveHold(s.answerHold))
 	}
 	if len(holds) > 0 {
 		s.wakeAtLocked(slices.MinFunc(holds, func(a, b time.Time) int { return a.Compare(b) }))
@@ -1428,7 +1527,7 @@ func (s *coordinatorExec) wakeAtLocked(at time.Time) {
 // deliver prompts pi with one queued delegation, recording intent first.
 // It reports false for a failure worth retrying, with the receipt still
 // pending.
-func (s *coordinatorExec) deliver(id string) bool {
+func (s *coordinatorExec) deliver(id string, prefs OperatorPrefs) bool {
 	r, err := loadCoordinatorExecReceipt(id)
 	if errors.Is(err, fs.ErrNotExist) {
 		return true
@@ -1458,7 +1557,7 @@ func (s *coordinatorExec) deliver(id string) bool {
 		s.noteError("delegation-"+id+": read delegation", err)
 		return false
 	}
-	text := coordinatorExecDelegationPrompt(d)
+	text := appendOperatorPrefsPrompt(coordinatorExecDelegationPrompt(d), prefs)
 	reqID := "delegation-" + id
 	s.mu.Lock()
 	if s.stopping {

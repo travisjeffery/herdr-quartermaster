@@ -1,0 +1,96 @@
+{
+  "v": 1,
+  "kind": "run",
+  "run_id": "run-v-66075f8a4fc9e3847a7b74dda3460bd6b49198539181b30c6b65155c4bcf7aec",
+  "run_kind": "verb",
+  "verb": "CLOSE",
+  "legacy_ref": {
+    "store": "jobs",
+    "id": "66075f8a4fc9e3847a7b74dda3460bd6b49198539181b30c6b65155c4bcf7aec",
+    "alias_used": false
+  },
+  "installation_lineage": "inst-local-0000000000000001",
+  "authority_grade": "local_store",
+  "state": "done",
+  "terminal": true,
+  "canceled": false,
+  "bead": "work-0143",
+  "wait": null,
+  "obligations": [],
+  "authorization": {
+    "status": "granted_attempt",
+    "mode": "legacy_parked_answer",
+    "decision_id": null,
+    "receipt_id": null,
+    "chooser": {
+      "kind": "operator",
+      "name": "operator",
+      "attestation": {
+        "level": "claimed",
+        "via": "local_store"
+      }
+    },
+    "executor": {
+      "kind": "ticker",
+      "name": "ticker",
+      "attestation": {
+        "level": "system",
+        "via": "local_store"
+      }
+    },
+    "evaluator": null,
+    "evaluation_state": "held_unproven",
+    "use_until": null,
+    "holds": []
+  },
+  "effects": [
+    {
+      "slot_id": "slot-1",
+      "kind": "bead.close",
+      "target": "work-0143",
+      "attempt": 1,
+      "receipt_id": null,
+      "use_until": null,
+      "state": "succeeded",
+      "provenance": "local_store",
+      "evidence": {
+        "bead_status": "closed"
+      }
+    }
+  ],
+  "close_proof": {
+    "own_completed_pr": "unknown",
+    "merged_at_bound_head": "unknown",
+    "remaining_work": "unknown",
+    "clean_holds_and_obligations": "unknown",
+    "verifier": "not_run",
+    "missing_proof": [
+      "own_completed_pr",
+      "merged_at_bound_head",
+      "remaining_work",
+      "clean_holds_and_obligations"
+    ]
+  },
+  "result": {
+    "outcome": "done",
+    "provenance": "legacy_owner_state",
+    "revision": 1,
+    "summary": "closed work-0143",
+    "beads": [
+      "work-0143"
+    ]
+  },
+  "lineage": null,
+  "as_of": {
+    "store": "jobs",
+    "position": null,
+    "quality": "complete",
+    "observed_at": "2026-12-06T02:16:00Z",
+    "authoritative": false,
+    "uncertainty": null
+  },
+  "created_at": "2026-12-06T02:11:00Z",
+  "updated_at": "2026-12-06T02:12:11Z",
+  "finished_at": "2026-12-06T02:12:11Z",
+  "redactions": []
+}
