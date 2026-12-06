@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "requests from the host machine itself are not allowed",
+    "retryable": false
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "error": {
+    "code": "cursor_expired",
+    "message": "cursor is expired or older than retained history; fetch a fresh scoped snapshot and resume after that cut",
+    "retryable": false,
+    "details": {
+      "resnapshot_required": true
+    }
+  }
+}

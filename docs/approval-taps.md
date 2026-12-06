@@ -222,6 +222,73 @@ The inbox shows four live queues:
 All existing `/tap/<token>` links and `quartermaster tap links <bead>`
 behavior stay unchanged.
 
+### Read-only unified JSON API (`/v1/*`) and SSE wakeup hints
+
+The same Tailscale-IPv4 tap listener also serves a strictly read-only,
+inert `qmp/1` JSON API under `/v1/*` with zero state writes, zero lock
+creation, and zero confirmation nonce minting. Every response carries
+`Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+
+- **Fail-closed auth & explicit self-host exclusion:** Every `/v1/*` request
+  authenticates BEFORE route lookup, syntax validation, or storage reads:
+  1. Source IP from `RemoteAddr` must be a Tailscale address (forwarded proxy
+     headers such as `X-Forwarded-For`, `Forwarded`, and `X-Real-IP` are
+     ignored).
+  2. `[tap] enabled` must be true, `[tap] devices` non-empty, and
+     `<state>/tap/secret` intact on disk.
+  3. **Code-level self-host exclusion:** the server resolves its own Tailscale
+     IPs and node identity (`tailscale status --json --peers=false` / LocalAPI)
+     and refuses any peer matching this host's IP or Tailscale node identity —
+     even if the host name appears in `[tap] devices` — failing closed if own
+     identity cannot be determined.
+  4. `tailscale whois` must resolve an allowlisted device in `[tap] devices`.
+  Any failure returns `403` `not_authorized` (`qmp/1` error envelope) and
+  journals `TAP REFUSED:` before any storage read.
+- **Request ordering:** Auth (`403`) -> Route/Method (`404`/`405`) -> Syntax
+  (`400`) -> Lookup (`404`/`503`). Unknown or duplicate query parameters
+  (including `actor`, `by`, `since`, `projection`, `diagnostic`) fail with
+  `400 invalid_request`.
+- **Available read-only routes (`GET` only; `405` with `Allow: GET` on other methods):**
+  - `GET /v1/runs` (`?bead=&state=&kind=&active=&limit=&cursor=`): keyset-paginated
+    (`limit <= 100`) minimal projection over `<state>/delegations/` and
+    `<state>/jobs/` with `authority_grade: "local_store"` and confidential
+    `cur1.*` pagination cursors.
+  - `GET /v1/runs/{run_id}` (optional `?wait=<=25s`): requires a canonical
+    `run_id` ONLY (`run-g-<12hex>`, `run-v-<64hex>`, or reserved `run-a-<32hex>`);
+    bare legacy IDs and short hex prefixes fail with `400 invalid_request`
+    before any storage read. Corrupt store records fail closed with `503
+    unavailable` (`code: "corrupt_record"`, never coercing state or exposing
+    counts/paths).
+  - `GET /v1/events` (`?cursor=&kinds=&audience=&bead=&limit=&wait=<=25s`):
+    confidential `cur1.*` polling and bounded long-poll over the sequenced event
+    log, plus `Accept: text/event-stream` (`Last-Event-ID: cur1.*`) SSE wakeup
+    hints. SSE is a non-durable wakeup hint only; clients resume from their last
+    processed cursor on disconnect.
+  - `GET /v1/decisions` (`?bead=&state=&limit=&cursor=`) and
+    `GET /v1/decisions/{id}` (`dec-<12hex>` only): strictly read-only
+    `legacy_note_unverified` projection with `answerable_via_v1: false` and
+    **zero confirmation nonce minting**.
+  - `GET /v1/signals`, `GET /v1/leases`, `GET /v1/obligations`: read-only
+    minimal projections with `cur1.*` pagination (`RUN:` obligations expose only
+    `command_digest`, never executable command text).
+- **Held write routes (disabled):** `POST /v1/runs` returns `405`, and
+  `POST /v1/runs/{run_id}/cancel` and `POST /v1/decisions/{id}/answer` remain
+  unregistered (`404` after auth).
+- **Minimal default projection & confidential cursors:** `/v1/*` responses never
+  emit `/tap/<token>` URLs, credential URLs, raw host filesystem paths,
+  operator free text, or foreign/global sequence counts (non-secret `/inbox`
+  `review_url` only). Cursors (`cur1.*`) are AEAD-encrypted with a dedicated
+  cursor key separate from `tap/secret`, capped at `<= 10m` TTL, and bound to
+  the caller device, revocation generation, stream, projection, filter, lineage,
+  and epoch (`400 cursor_invalid`, `403 not_authorized` on cross-device/revoked
+  cursors, `410 cursor_expired` with `resnapshot_required: true` on expiry,
+  eviction, or epoch change).
+- **Mid-wait & mid-SSE revocation:** Long-polls (`?wait=`) and SSE streams
+  re-check live `[tap]` policy, `tap/secret`, self-host exclusion, `whois`
+  identity stability, and revocation generation on every wake and tick
+  (`<= 5s`). Revoked waits return `403` and revoked SSE streams emit zero
+  further bytes, journal `TAP REFUSED:`, and close immediately.
+
 ## What makes a tap TJ's
 
 A tap changes something only when all of these hold, checked in this order —
