@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 const (
@@ -140,4 +141,37 @@ func linearNoteLines(notes string) string {
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// pollLinearWithBookmark runs a Linear issue poll with source-health recording
+// and a bookmark-freeze guard: on error, *bookmark stays unchanged so the
+// poller watermark never advances past an unverified window; on verified
+// success, *bookmark advances to now and any prior degradation clears cleanly.
+func pollLinearWithBookmark(
+	cfg Config,
+	keys []string,
+	bookmark *time.Time,
+	lastAttempt *time.Time,
+	now time.Time,
+	fetch func([]string) (map[string]linearIssue, error),
+) (map[string]linearIssue, error) {
+	if !cfg.linearEnabled() || len(keys) == 0 {
+		return nil, nil
+	}
+	if lastAttempt != nil {
+		*lastAttempt = now
+	}
+	if fetch == nil {
+		fetch = linearIssues
+	}
+	issues, err := fetch(keys)
+	if err != nil {
+		_ = recordSourceError(SourceLinear, err, now, true)
+		return nil, err
+	}
+	if bookmark != nil {
+		*bookmark = now
+	}
+	_ = recordSourceOK(SourceLinear, now)
+	return issues, nil
 }
