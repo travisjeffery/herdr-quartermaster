@@ -36,6 +36,8 @@ var qmpCatalogWant = map[qmpCode]qmpCodeSpec{
 	"lease_held":            {409, 12, true},
 	"decision_expired":      {410, 13, false},
 	"message_expired":       {410, 13, false},
+	"cursor_invalid":        {400, 10, false},
+	"cursor_expired":        {410, 13, false},
 	"not_authorized":        {403, 14, false},
 	"above_level":           {403, 14, false},
 	"unavailable":           {503, 15, true},

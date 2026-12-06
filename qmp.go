@@ -57,6 +57,8 @@ const (
 	qmpLeaseHeld           qmpCode = "lease_held"
 	qmpDecisionExpired     qmpCode = "decision_expired"
 	qmpMessageExpired      qmpCode = "message_expired"
+	qmpCursorInvalid       qmpCode = "cursor_invalid"
+	qmpCursorExpired       qmpCode = "cursor_expired"
 	qmpNotAuthorized       qmpCode = "not_authorized"
 	qmpAboveLevel          qmpCode = "above_level"
 	qmpUnavailable         qmpCode = "unavailable"
@@ -98,6 +100,8 @@ var qmpCatalog = map[qmpCode]qmpCodeSpec{
 	qmpLeaseHeld:           {http.StatusConflict, qmpExitConflict, true},
 	qmpDecisionExpired:     {http.StatusGone, qmpExitGone, false},
 	qmpMessageExpired:      {http.StatusGone, qmpExitGone, false},
+	qmpCursorInvalid:       {http.StatusBadRequest, qmpExitInvalid, false},
+	qmpCursorExpired:       {http.StatusGone, qmpExitGone, false},
 	qmpNotAuthorized:       {http.StatusForbidden, qmpExitNotPermitted, false},
 	qmpAboveLevel:          {http.StatusForbidden, qmpExitNotPermitted, false},
 	qmpUnavailable:         {http.StatusServiceUnavailable, qmpExitUnavailable, true},
@@ -728,7 +732,7 @@ func (qmpJournalSink) Emit(e qmpEvent) error {
 
 var (
 	qmpSinkMu sync.RWMutex
-	qmpSink   qmpEventSink = qmpJournalSink{}
+	qmpSink   qmpEventSink = eventLogSink{journal: qmpJournalSink{}}
 )
 
 // qmpSetSink replaces the event sink and returns a function restoring the

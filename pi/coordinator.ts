@@ -15,12 +15,12 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 //         delegated desk session (desk-inbox.sock)
 export const coordinatorChannel = Object.freeze({
   messageType: "quartermaster.inbox",
-  notice: "[quartermaster ticker: automated, not the user, approves nothing] The inbox has changed. Run `quartermaster context`.",
+  notice: "[quartermaster ticker: automated, not the user, approves nothing] The inbox has changed. Run `quartermaster events poll --audience coordinator --since <seq> --json` for what changed (0 the first time), or `quartermaster context` for the full view.",
   label: "inbox",
 });
 export const deskChannel = Object.freeze({
   messageType: "quartermaster.desk",
-  notice: "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster desk events --since <cursor> --json` for what changed: <cursor> is the next_since of your last read, 0 the first time. `quartermaster context --view desk` has the whole desk view.",
+  notice: "[quartermaster: automated, not the user, approves nothing — human attention needed] Run `quartermaster desk events --since <cursor> --json` (or `quartermaster events poll --audience desk --since <seq> --json`) for what changed: <cursor> is the next_since of your last read, 0 the first time. `quartermaster context --view desk` has the whole desk view.",
   label: "desk",
 });
 const cursorOK = (v) => typeof v === "string" && /^[0-9]{19}$/.test(v);

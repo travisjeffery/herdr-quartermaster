@@ -871,3 +871,318 @@ func TestNotifyCLIEventsCommand(t *testing.T) {
 		}
 	}
 }
+
+// TestNotifyFeedByteIdenticalProjectionFromEventLog verifies that GET /events
+// returns a byte-identical JSON payload to the pre-change fixture both with
+// notify/events.json present and when projected purely from events/log.jsonl
+// (with notify/events.json removed), with zero foreign sequence gaps from
+// non-device protocol events and zero /tap/ URLs or sanitizer-removed secrets.
+func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
+	testTapOwnIP(t)
+	f := &fakePane{screens: []string{screen(t, "claude-idle.txt")}}
+	s := testTapServer(t, f, "iphone181")
+
+	// Exact pre-change GET /events JSON fixture for three existing kinds.
+	const wantFixture = `{
+  "version": 1,
+  "latest_seq": 3,
+  "next_since": 3,
+  "has_more": false,
+  "truncated": false,
+  "events": [
+    {
+      "seq": 1,
+      "version": 1,
+      "event": "needs_me",
+      "at": "2026-11-25T04:00:00Z",
+      "title": "Quartermaster: needs_me",
+      "body": "task-1: Approve prod deploy? [redacted]",
+      "inbox_url": "http://100.78.70.17:8642/inbox",
+      "items": [
+        {
+          "bead": "task-1",
+          "reason": "needs_me",
+          "summary": "Approve prod deploy?",
+          "class": 7
+        }
+      ]
+    },
+    {
+      "seq": 2,
+      "version": 1,
+      "event": "pr_merged",
+      "at": "2026-11-25T04:01:00Z",
+      "title": "Quartermaster: PR merged",
+      "body": "task-2: example/app#2 merged",
+      "items": [
+        {
+          "bead": "task-2",
+          "reason": "pr_merged",
+          "summary": "task-2: example/app#2 merged",
+          "pr": "example/app#2"
+        }
+      ]
+    },
+    {
+      "seq": 3,
+      "version": 1,
+      "event": "inbox_runner",
+      "at": "2026-11-25T04:02:00Z",
+      "title": "Quartermaster: headless inbox runner",
+      "body": "Handled 1/1 inbox item (merged).",
+      "runner": {
+        "exit_status": "ok",
+        "acked": 1,
+        "eligible": 1,
+        "kinds": [
+          "merged"
+        ],
+        "duration_ms": 420
+      }
+    }
+  ]
+}
+`
+
+	// Interleave non-device protocol events before, between, and after notify writes.
+	if _, err := qmpEmit(qmpEvent{
+		Kind: qmpEventSignalSet, At: time.Date(2026, 11, 25, 3, 59, 0, 0, time.UTC),
+		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-hidden"}, Text: "hidden before",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c7 := 7
+	if err := appendNotifyFeedEvents([]NotifyEnvelope{
+		{
+			Version:  1,
+			Event:    "needs_me",
+			At:       "2026-11-25T04:00:00Z",
+			Title:    "Quartermaster: needs_me",
+			Body:     "task-1: Approve prod deploy? http://100.78.70.17:8642/tap/YWJjZGVmZ2hpamtsbW5vcA.0123456789abcdef0123456789abcdef0123456789ab sk_live_1234567890abcdef",
+			InboxURL: "http://100.78.70.17:8642/inbox",
+			Items:    []NotifyItem{{Bead: "task-1", Reason: "needs_me", Summary: "Approve prod deploy?", Class: &c7}},
+		},
+	}); err != nil {
+		t.Fatalf("append notify 1: %v", err)
+	}
+
+	if _, err := qmpEmit(qmpEvent{
+		Kind: qmpEventLeaseAcquired, At: time.Date(2026, 11, 25, 4, 0, 30, 0, time.UTC),
+		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-hidden"}, Text: "hidden middle",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := appendNotifyFeedEvents([]NotifyEnvelope{
+		{
+			Version: 1,
+			Event:   "pr_merged",
+			At:      "2026-11-25T04:01:00Z",
+			Title:   "Quartermaster: PR merged",
+			Body:    "task-2: example/app#2 merged",
+			Items:   []NotifyItem{{Bead: "task-2", Reason: "pr_merged", Summary: "task-2: example/app#2 merged", PR: "example/app#2"}},
+		},
+		{
+			Version: 1,
+			Event:   "inbox_runner",
+			At:      "2026-11-25T04:02:00Z",
+			Title:   "Quartermaster: headless inbox runner",
+			Body:    "Handled 1/1 inbox item (merged).",
+			Runner:  &NotifyRunnerInfo{ExitStatus: "ok", Acked: 1, Eligible: 1, Kinds: []string{"merged"}, DurationMs: 420},
+		},
+	}); err != nil {
+		t.Fatalf("append notify 2-3: %v", err)
+	}
+
+	if _, err := qmpEmit(qmpEvent{
+		Kind: qmpEventRunFinished, At: time.Date(2026, 11, 25, 4, 3, 0, 0, time.UTC),
+		Audience: []string{qmpKindDesk}, Subject: qmpSubject{Bead: "task-hidden"}, Text: "hidden after",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Live GET /events matches pre-change fixture byte-for-byte.
+	rec1 := tapEventsRequest(s, http.MethodGet, "/events?since=0&limit=100", tapPhoneAddr)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("GET /events status = %d: %s", rec1.Code, rec1.Body.String())
+	}
+	if rec1.Body.String() != wantFixture {
+		t.Fatalf("GET /events mismatch:\ngot:\n%s\nwant:\n%s", rec1.Body.String(), wantFixture)
+	}
+
+	// 2. Remove notify/events.json so GET /events projects PURELY from events/log.jsonl
+	// and verify the output is still 100% byte-identical.
+	if err := os.Remove(notifyEventsPath()); err != nil {
+		t.Fatalf("remove notify/events.json: %v", err)
+	}
+	rec2 := tapEventsRequest(s, http.MethodGet, "/events?since=0&limit=100", tapPhoneAddr)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /events projected from log status = %d: %s", rec2.Code, rec2.Body.String())
+	}
+	if rec2.Body.String() != wantFixture {
+		t.Fatalf("GET /events projected from log mismatch:\ngot:\n%s\nwant:\n%s", rec2.Body.String(), wantFixture)
+	}
+
+	// 3. No /tap/ URL or sanitizer-removed secret in GET /events or events/log.jsonl.
+	rawLog, err := os.ReadFile(eventLogPath())
+	if err != nil {
+		t.Fatalf("read events/log.jsonl: %v", err)
+	}
+	for _, forbidden := range []string{"/tap/", "YWJjZGVmZ2hpamtsbW5vcA", "sk_live_1234567890abcdef", "task-hidden"} {
+		if strings.Contains(rec2.Body.String(), forbidden) {
+			t.Errorf("GET /events leaked %q", forbidden)
+		}
+	}
+	for _, forbidden := range []string{"/tap/", "YWJjZGVmZ2hpamtsbW5vcA", "sk_live_1234567890abcdef"} {
+		if strings.Contains(string(rawLog), forbidden) {
+			t.Errorf("events/log.jsonl leaked %q", forbidden)
+		}
+	}
+
+	// 4. A direct qmpEmit of a device notify.* event is projected automatically.
+	env4 := sanitizeNotifyEnvelope(NotifyEnvelope{
+		Version: 1,
+		Event:   "pr_ready",
+		At:      "2026-11-25T04:04:00Z",
+		Title:   "Quartermaster: PR ready to merge",
+		Body:    "task-4: example/app#4 ready",
+		Items:   []NotifyItem{{Bead: "task-4", Reason: "pr_ready", Summary: "ready", PR: "example/app#4"}},
+	})
+	if _, err := qmpEmit(notifyEnvelopeToQMPEvent(env4)); err != nil {
+		t.Fatalf("qmpEmit notify.pr_ready: %v", err)
+	}
+	rec3 := tapEventsRequest(s, http.MethodGet, "/events?since=3&limit=10", tapPhoneAddr)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("GET /events after direct qmpEmit status = %d: %s", rec3.Code, rec3.Body.String())
+	}
+	var p3 NotifyEventsResponse
+	if err := json.Unmarshal(rec3.Body.Bytes(), &p3); err != nil {
+		t.Fatal(err)
+	}
+	if p3.LatestSeq != 4 || p3.NextSince != 4 || len(p3.Events) != 1 || p3.Events[0].Seq != 4 || p3.Events[0].Event != "pr_ready" {
+		t.Fatalf("direct qmpEmit projection = %+v", p3)
+	}
+}
+
+// TestNotifyFeedConcurrentDirectEmitAndSaveFailure verifies that:
+//  1. Concurrent appendNotifyFeedEvents, direct qmpEmit("notify.*"), and GET /events
+//     readers never drop or double-count events under -race.
+//  2. If saveNotifyFeed fails after appending to events/log.jsonl, NotifySyncedSeq is
+//     NOT advanced and loadNotifyFeed still surfaces the appended event.
+func TestNotifyFeedConcurrentDirectEmitAndSaveFailure(t *testing.T) {
+	setupNotifyTestEnv(t)
+
+	// 1. Concurrent appendNotifyFeedEvents + direct qmpEmit("notify.*") + loadNotifyFeed.
+	const (
+		appendWriters = 3
+		directWriters = 3
+		perWriter     = 6
+		wantTotal     = (appendWriters + directWriters) * perWriter
+	)
+	var wg sync.WaitGroup
+	for w := 0; w < appendWriters; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				if err := appendNotifyFeedEvents([]NotifyEnvelope{{
+					Version: 1,
+					Event:   "pr_green",
+					At:      "2026-11-25T06:00:00Z",
+					Title:   "green",
+					Body:    fmt.Sprintf("append-%d-%d", id, i),
+				}}); err != nil {
+					t.Errorf("appendNotifyFeedEvents %d-%d: %v", id, i, err)
+				}
+			}
+		}(w)
+	}
+	for w := 0; w < directWriters; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				env := sanitizeNotifyEnvelopeForFeed(NotifyEnvelope{
+					Version: 1,
+					Event:   "pr_merged",
+					At:      "2026-11-25T06:01:00Z",
+					Title:   "merged",
+					Body:    fmt.Sprintf("direct-%d-%d", id, i),
+				})
+				if _, err := qmpEmit(notifyEnvelopeToQMPEvent(env)); err != nil {
+					t.Errorf("qmpEmit direct %d-%d: %v", id, i, err)
+				}
+			}
+		}(w)
+	}
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				feed, err := loadNotifyFeed()
+				if err != nil {
+					t.Errorf("concurrent loadNotifyFeed: %v", err)
+					return
+				}
+				seenBodies := map[string]bool{}
+				for _, ev := range feed.Events {
+					if seenBodies[ev.Body] {
+						t.Errorf("duplicate event body %q observed by concurrent reader", ev.Body)
+						return
+					}
+					seenBodies[ev.Body] = true
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	finalFeed, err := loadNotifyFeed()
+	if err != nil {
+		t.Fatalf("final loadNotifyFeed: %v", err)
+	}
+	if finalFeed.LatestSeq != wantTotal || len(finalFeed.Events) != wantTotal {
+		t.Fatalf("final feed latest=%d len=%d, want %d (dropped or duplicated under concurrency)",
+			finalFeed.LatestSeq, len(finalFeed.Events), wantTotal)
+	}
+
+	// 2. Simulate saveNotifyFeed failure AFTER eventLogAppendLocked succeeds:
+	// NotifySyncedSeq MUST NOT advance past the unsaved event, so loadNotifyFeed
+	// still surfaces it from events/log.jsonl.
+	metaBefore, _, err := readEventLogMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSave := saveNotifyFeedFn
+	saveNotifyFeedFn = func(notifyFeedFile) error { return errors.New("simulated disk full") }
+	t.Cleanup(func() { saveNotifyFeedFn = origSave })
+
+	saveErr := appendNotifyFeedEvents([]NotifyEnvelope{{
+		Version: 1,
+		Event:   "needs_me",
+		At:      "2026-11-25T06:05:00Z",
+		Title:   "needs_me",
+		Body:    "survived-save-failure",
+	}})
+	saveNotifyFeedFn = origSave
+	if saveErr == nil {
+		t.Fatal("expected error from failing saveNotifyFeed")
+	}
+	metaAfter, _, err := readEventLogMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metaAfter.NotifySyncedSeq != metaBefore.NotifySyncedSeq {
+		t.Fatalf("NotifySyncedSeq advanced from %d to %d despite save failure", metaBefore.NotifySyncedSeq, metaAfter.NotifySyncedSeq)
+	}
+	afterFail, err := loadNotifyFeed()
+	if err != nil {
+		t.Fatalf("loadNotifyFeed after save failure: %v", err)
+	}
+	if afterFail.LatestSeq != wantTotal+1 || len(afterFail.Events) != wantTotal+1 || afterFail.Events[len(afterFail.Events)-1].Body != "survived-save-failure" {
+		t.Fatalf("event lost after saveNotifyFeed failure: latest=%d len=%d last=%+v",
+			afterFail.LatestSeq, len(afterFail.Events), afterFail.Events[len(afterFail.Events)-1])
+	}
+}

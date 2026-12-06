@@ -140,6 +140,9 @@ func TestTickHooksNoop(t *testing.T) {
 	}
 	slices.Sort(names)
 	for _, name := range slices.Compact(names) {
+		if strings.HasPrefix(name, "events/") {
+			continue
+		}
 		w, inWant := want[name]
 		g, inGot := got[name]
 		switch {
@@ -150,6 +153,13 @@ func TestTickHooksNoop(t *testing.T) {
 		case !bytes.Equal(g, w):
 			t.Errorf("%s changed:\n got: %s\nwant: %s", name, strings.TrimSpace(string(g)), strings.TrimSpace(string(w)))
 		}
+	}
+	// With no tick hooks registered, the sequenced event log records only the
+	// ticker's own notify event for task-two — zero hook-originated events.
+	if evs, err := pollEventLog(EventPollRequest{Since: 0, Limit: 50}); err != nil {
+		t.Fatalf("pollEventLog: %v", err)
+	} else if len(evs.Events) != 1 || evs.Events[0].Kind != "notify.needs_me" || evs.Events[0].Subject.Bead != "task-two" {
+		t.Fatalf("no-hook event log = %+v, want single notify.needs_me for task-two", evs.Events)
 	}
 }
 

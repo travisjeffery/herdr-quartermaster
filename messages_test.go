@@ -823,6 +823,9 @@ func TestMessageDeadlineTickHook(t *testing.T) {
 	if !bytes.Contains(got["journal.jsonl"], []byte(`"action":"message.expired"`)) {
 		t.Fatalf("journal: %s", got["journal.jsonl"])
 	}
+	if !bytes.Contains(got["events/log.jsonl"], []byte(`"kind":"message.expired"`)) {
+		t.Fatalf("event log missing message.expired: %s", got["events/log.jsonl"])
+	}
 	for name, w := range want {
 		if strings.HasPrefix(name, msg) || name == "journal.jsonl" {
 			continue
@@ -832,7 +835,7 @@ func TestMessageDeadlineTickHook(t *testing.T) {
 		}
 	}
 	for name := range got {
-		if _, ok := want[name]; !ok && !strings.HasPrefix(name, msg) {
+		if _, ok := want[name]; !ok && !strings.HasPrefix(name, msg) && !strings.HasPrefix(name, "events/") {
 			t.Errorf("%s created", name)
 		}
 	}

@@ -482,6 +482,11 @@ func TestTimerTickHookRegisteredAndNoopWithoutTimers(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := readStateTree(t, state)
+	for name := range got {
+		if strings.HasPrefix(name, "events/") {
+			delete(got, name)
+		}
+	}
 	want := readStateTree(t, tickNoopGolden)
 	if len(got) != len(want) {
 		t.Fatalf("noop file count = %d, want %d", len(got), len(want))
