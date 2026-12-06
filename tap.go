@@ -211,10 +211,83 @@ func consumeTapNonce(nonce string, exp time.Time, now time.Time) (bool, error) {
 }
 
 // tapIdentity is who a tap came from, by Tailscale: the node's name and its
-// owner's login.
+// owner's login, plus optional node identifiers for strict self-host exclusion.
 type tapIdentity struct {
-	Device string
-	User   string
+	Device   string
+	User     string
+	NodeID   string
+	NodeName string
+	NodeKey  string
+}
+
+// tapSelfIdentity identifies this host on the tailnet so /v1/* routes can
+// explicitly refuse requests originating from the host machine itself even if
+// the host name were mistakenly placed in [tap] devices.
+type tapSelfIdentity struct {
+	IPs      []net.IP
+	Device   string
+	HostName string
+	NodeName string
+	NodeID   string
+	NodeKey  string
+}
+
+func (self tapSelfIdentity) valid() error {
+	validIPs := 0
+	for _, ip := range self.IPs {
+		if isTailnetIP(ip) {
+			validIPs++
+		}
+	}
+	if validIPs == 0 {
+		return errors.New("host self-identity has no tailnet IP")
+	}
+	if strings.TrimSpace(nodeShortName(self.Device)) == "" {
+		return errors.New("host self-identity has no node name")
+	}
+	return nil
+}
+
+func (self tapSelfIdentity) matchesIP(peerIP net.IP) bool {
+	if peerIP == nil {
+		return false
+	}
+	for _, ip := range self.IPs {
+		if ip != nil && peerIP.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (self tapSelfIdentity) matchesIdentity(ident tapIdentity) bool {
+	if (self.NodeID != "" && ident.NodeID == self.NodeID) ||
+		(self.NodeKey != "" && ident.NodeKey == self.NodeKey) {
+		return true
+	}
+	if self.NodeName != "" && ident.NodeName != "" &&
+		strings.EqualFold(strings.TrimSuffix(self.NodeName, "."), strings.TrimSuffix(ident.NodeName, ".")) {
+		return true
+	}
+	return tapShortNameOverlaps(
+		[]string{self.Device, self.HostName, self.NodeName},
+		[]string{ident.Device, ident.NodeName},
+	)
+}
+
+func tapShortNameOverlaps(a, b []string) bool {
+	for _, x := range a {
+		sx := nodeShortName(x)
+		if sx == "" {
+			continue
+		}
+		for _, y := range b {
+			if sy := nodeShortName(y); sy != "" && strings.EqualFold(sx, sy) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // tailscaleSocketPaths lists the standard Unix socket paths for tailscaled.
@@ -276,7 +349,9 @@ func tailscaleLocalAPIGet(ctx context.Context, path string) (body []byte, status
 func parseTailscaleWhoisJSON(ip string, data []byte) (tapIdentity, error) {
 	var w struct {
 		Node struct {
-			Name string `json:"Name"`
+			Name     string `json:"Name"`
+			StableID string `json:"StableID"`
+			Key      string `json:"Key"`
 		} `json:"Node"`
 		UserProfile struct {
 			LoginName string `json:"LoginName"`
@@ -288,7 +363,14 @@ func parseTailscaleWhoisJSON(ip string, data []byte) (tapIdentity, error) {
 	if w.Node.Name == "" {
 		return tapIdentity{}, fmt.Errorf("tailscale whois %s: no node", ip)
 	}
-	return tapIdentity{Device: nodeShortName(w.Node.Name), User: w.UserProfile.LoginName}, nil
+	nodeName := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(w.Node.Name), "."))
+	return tapIdentity{
+		Device:   nodeShortName(w.Node.Name),
+		User:     w.UserProfile.LoginName,
+		NodeID:   strings.TrimSpace(w.Node.StableID),
+		NodeName: nodeName,
+		NodeKey:  strings.TrimSpace(w.Node.Key),
+	}, nil
 }
 
 func tailscaleWhois(ip string) (tapIdentity, error) {
@@ -367,6 +449,87 @@ func tailscaleIPv4() (string, error) {
 		return "", fmt.Errorf("tailscale ip -4 said %q, not a tailnet address", s)
 	}
 	return s, nil
+}
+
+// tapOwnIdentity resolves this machine's own Tailscale IPs and node identity
+// for explicit code-level self-host exclusion; tests replace it.
+var tapOwnIdentity = tailscaleSelfIdentity
+
+func tailscaleSelfIdentity() (tapSelfIdentity, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if body, status, handled, err := tailscaleLocalAPIGet(ctx, "/localapi/v0/status?peers=false"); handled {
+		if err != nil {
+			return tapSelfIdentity{}, fmt.Errorf("tailscale status: %w", err)
+		}
+		if status != http.StatusOK {
+			return tapSelfIdentity{}, fmt.Errorf("tailscale status: localapi HTTP %d", status)
+		}
+		return parseTailscaleSelfIdentity(body)
+	}
+	out, err := exec.CommandContext(ctx, "tailscale", "status", "--json", "--peers=false").Output()
+	if err != nil {
+		return tapSelfIdentity{}, fmt.Errorf("tailscale status --json: %w", err)
+	}
+	return parseTailscaleSelfIdentity(out)
+}
+
+func parseTailscaleSelfIdentity(data []byte) (tapSelfIdentity, error) {
+	var st struct {
+		TailscaleIPs []string `json:"TailscaleIPs"`
+		Self         *struct {
+			ID           string   `json:"ID"`
+			PublicKey    string   `json:"PublicKey"`
+			HostName     string   `json:"HostName"`
+			DNSName      string   `json:"DNSName"`
+			TailscaleIPs []string `json:"TailscaleIPs"`
+		} `json:"Self"`
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		return tapSelfIdentity{}, fmt.Errorf("tailscale status: %w", err)
+	}
+	if st.Self == nil {
+		return tapSelfIdentity{}, errors.New("tailscale status: no Self node")
+	}
+	seen := map[string]bool{}
+	var ips []net.IP
+	addIPs := func(raws []string) {
+		for _, raw := range raws {
+			ip := net.ParseIP(strings.TrimSpace(raw))
+			if ip == nil || !isTailnetIP(ip) {
+				continue
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				ip = ip4
+			}
+			key := ip.String()
+			if !seen[key] {
+				seen[key] = true
+				ips = append(ips, ip)
+			}
+		}
+	}
+	addIPs(st.Self.TailscaleIPs)
+	addIPs(st.TailscaleIPs)
+
+	nodeName := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(st.Self.DNSName), "."))
+	hostName := strings.ToLower(strings.TrimSpace(st.Self.HostName))
+	device := nodeShortName(nodeName)
+	if device == "" {
+		device = nodeShortName(hostName)
+	}
+	self := tapSelfIdentity{
+		IPs:      ips,
+		Device:   device,
+		HostName: hostName,
+		NodeName: nodeName,
+		NodeID:   strings.TrimSpace(st.Self.ID),
+		NodeKey:  strings.TrimSpace(st.Self.PublicKey),
+	}
+	if err := self.valid(); err != nil {
+		return tapSelfIdentity{}, fmt.Errorf("tailscale status: %w", err)
+	}
+	return self, nil
 }
 
 // tapOwnDNSName resolves this machine's own MagicDNS name; tests replace it.
@@ -477,16 +640,28 @@ func tapBaseFor(ip string, port int) string {
 }
 
 type tapServer struct {
-	cfg     TapConfig
-	fullCfg Config
-	env     promptEnv
-	inbox   *tapInboxEnv
-	base    string // "http://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
-	secret  []byte
-	whois   func(ip string) (tapIdentity, error)
-	consume func(nonce string, exp time.Time, now time.Time) (bool, error)
-	now     func() time.Time
-	logf    func(format string, args ...any)
+	cfg             TapConfig
+	fullCfg         Config
+	env             promptEnv
+	inbox           *tapInboxEnv
+	base            string // "http://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
+	boundIP         net.IP
+	secret          []byte
+	secretPath      string
+	whois           func(ip string) (tapIdentity, error)
+	selfIdentity    func() (tapSelfIdentity, error)
+	tapPolicy       func() (TapConfig, error)
+	consume         func(nonce string, exp time.Time, now time.Time) (bool, error)
+	now             func() time.Time
+	logf            func(format string, args ...any)
+	v1CursorKey     []byte
+	v1StateDir      string
+	v1Lineage       string
+	v1Inbox         string
+	v1WaitPoll      time.Duration
+	v1SSETick       time.Duration
+	v1RevocationGen func(device string) string
+	policyMu        sync.RWMutex
 	// mu serializes answers: two links for one prompt are both live until the
 	// prompt clears, and without it two near-simultaneous taps could both
 	// read the prompt before either answers it.
@@ -502,14 +677,22 @@ func newTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv) (*tap
 	if err != nil {
 		return nil, err
 	}
+	cursorKey := make([]byte, cursorKeyBytes)
+	if _, err := rand.Read(cursorKey); err != nil {
+		return nil, err
+	}
 	if env.cfg.Operator == "" && cfg.Operator != "" {
 		env.cfg = cfg
 	}
 	return &tapServer{
-		cfg: cfg.Tap, fullCfg: cfg, env: env, inbox: inbox, secret: secret,
-		whois: tailscaleWhois, consume: consumeTapNonce,
-		now:  time.Now,
-		logf: func(string, ...any) {},
+		cfg: cfg.Tap, fullCfg: cfg, env: env, inbox: inbox,
+		secret: secret, secretPath: tapSecretPath(),
+		whois:        tailscaleWhois,
+		selfIdentity: func() (tapSelfIdentity, error) { return tapOwnIdentity() },
+		consume:      consumeTapNonce,
+		now:          time.Now,
+		logf:         func(string, ...any) {},
+		v1CursorKey:  cursorKey,
 	}, nil
 }
 
@@ -523,26 +706,90 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/inbox/plan/", s.handleInboxPlan)
 	mux.HandleFunc("/inbox/distill/", s.handleInboxDistill)
 	mux.HandleFunc("/events", s.handleEvents)
+	mux.HandleFunc("/v1", s.handleV1)
+	mux.HandleFunc("/v1/", s.handleV1)
 	mux.HandleFunc("/", s.handleRoot)
 	return mux
+}
+
+func (s *tapServer) resolveSelfIdentity() (tapSelfIdentity, error) {
+	fn := s.selfIdentity
+	if fn == nil {
+		fn = tapOwnIdentity
+	}
+	self, err := fn()
+	if err != nil {
+		return tapSelfIdentity{}, err
+	}
+	if err := self.valid(); err != nil {
+		return tapSelfIdentity{}, err
+	}
+	return self, nil
+}
+
+func (s *tapServer) checkSelfHostIP(peerIP net.IP) (tapSelfIdentity, string, bool) {
+	if s.boundIP != nil && peerIP.Equal(s.boundIP) {
+		return tapSelfIdentity{}, "requests from the host machine itself are not allowed", false
+	}
+	self, err := s.resolveSelfIdentity()
+	if err != nil {
+		s.logf("tap: self-identity check failed: %v", err)
+		return tapSelfIdentity{}, "host self-identity could not be determined", false
+	}
+	if self.matchesIP(peerIP) {
+		return tapSelfIdentity{}, "requests from the host machine itself are not allowed", false
+	}
+	return self, "", true
+}
+
+// authenticatePeer checks the fail-closed Tailnet identity boundary. When
+// enforceSelfHost is true, it also resolves this host's own Tailscale identity
+// (failing closed on error) and explicitly excludes matching self IPs and node
+// identities before checking devices.
+func (s *tapServer) authenticatePeer(r *http.Request, devices []string, enforceSelfHost bool) (tapIdentity, string, bool) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	peerIP := net.ParseIP(host)
+	if err != nil || !isTailnetIP(peerIP) {
+		return tapIdentity{}, "the tap did not come over the tailnet", false
+	}
+	var self tapSelfIdentity
+	if enforceSelfHost {
+		var reason string
+		var ok bool
+		self, reason, ok = s.checkSelfHostIP(peerIP)
+		if !ok {
+			return tapIdentity{}, reason, false
+		}
+	}
+	ident, err := s.whois(host)
+	if err != nil {
+		if enforceSelfHost {
+			s.logf("tap: whois failed: %v", err)
+			return tapIdentity{}, "the tapping device could not be identified", false
+		}
+		return tapIdentity{}, "the tapping device could not be identified (" + err.Error() + ")", false
+	}
+	if strings.TrimSpace(ident.Device) == "" {
+		return tapIdentity{}, "the tapping device could not be identified", false
+	}
+	if enforceSelfHost && self.matchesIdentity(ident) {
+		return tapIdentity{}, fmt.Sprintf("host machine itself (%s) is not allowed", sanitizeDesktopLine(ident.Device, 64)), false
+	}
+	if !tapDeviceAllowed(devices, ident.Device) {
+		dev := ident.Device
+		if enforceSelfHost {
+			dev = sanitizeDesktopLine(dev, 64)
+		}
+		return tapIdentity{}, fmt.Sprintf("device %s is not allowed to tap", dev), false
+	}
+	return ident, "", true
 }
 
 // authenticate checks the fail-closed Tailnet identity boundary shared by
 // every tap and Web Inbox route: tailnet source IP, successful `tailscale
 // whois`, and explicit membership in [tap] devices.
 func (s *tapServer) authenticate(r *http.Request) (tapIdentity, string, bool) {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil || !isTailnetIP(net.ParseIP(host)) {
-		return tapIdentity{}, "the tap did not come over the tailnet", false
-	}
-	ident, err := s.whois(host)
-	if err != nil {
-		return tapIdentity{}, "the tapping device could not be identified (" + err.Error() + ")", false
-	}
-	if !tapDeviceAllowed(s.cfg.Devices, ident.Device) {
-		return tapIdentity{}, fmt.Sprintf("device %s is not allowed to tap", ident.Device), false
-	}
-	return ident, "", true
+	return s.authenticatePeer(r, s.cfg.Devices, false)
 }
 
 func (s *tapServer) journalRefusal(bead, reason string) {
@@ -1128,6 +1375,8 @@ func startTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv, log
 	// Links name the MagicDNS host when there is one; the listener below
 	// binds the tailnet address only, either way.
 	s.base = tapBaseFor(ip, cfg.Tap.port())
+	s.boundIP = net.ParseIP(ip)
+	s.initLiveTapPolicy()
 	if logf != nil {
 		s.logf = logf
 	}

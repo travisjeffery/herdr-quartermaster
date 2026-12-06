@@ -1,0 +1,78 @@
+{
+  "v": 1,
+  "kind": "run",
+  "run_id": "run-v-7263c2ad664b684fcff247f4a05b369280e31cb6e2239cd2283566680609e69d",
+  "run_kind": "verb",
+  "verb": "MERGE",
+  "legacy_ref": {
+    "store": "jobs",
+    "id": "7263c2ad664b684fcff247f4a05b369280e31cb6e2239cd2283566680609e69d",
+    "alias_used": false
+  },
+  "installation_lineage": "inst-local-0000000000000001",
+  "authority_grade": "local_store",
+  "state": "parked",
+  "terminal": false,
+  "canceled": false,
+  "bead": "work-0142",
+  "wait": {
+    "kind": "approval_required",
+    "class": 7,
+    "critical": false,
+    "review_url": "http://control-host.example.ts.net:8642/inbox",
+    "target_hash": "a1b2c3d4"
+  },
+  "obligations": [],
+  "authorization": {
+    "status": "requested",
+    "mode": "legacy_parked_answer",
+    "decision_id": null,
+    "receipt_id": null,
+    "chooser": null,
+    "executor": {
+      "kind": "ticker",
+      "name": "ticker",
+      "attestation": {
+        "level": "system",
+        "via": "local_store"
+      }
+    },
+    "evaluator": null,
+    "evaluation_state": "not_applicable",
+    "use_until": null,
+    "holds": []
+  },
+  "effects": [
+    {
+      "slot_id": "slot-1",
+      "kind": "github.pr.merge",
+      "target": "https://github.com/example/service-api/pull/88",
+      "head": "7c9e2a1f4b8d0e3c5a6b7d8e9f0a1b2c3d4e5f6a",
+      "attempt": 0,
+      "receipt_id": null,
+      "use_until": null,
+      "state": "planned",
+      "provenance": "local_store",
+      "evidence": null
+    }
+  ],
+  "close_proof": null,
+  "result": null,
+  "lineage": null,
+  "as_of": {
+    "store": "jobs",
+    "position": null,
+    "quality": "complete",
+    "observed_at": "2026-12-06T02:16:00Z",
+    "authoritative": false,
+    "uncertainty": null
+  },
+  "created_at": "2026-12-06T02:10:00Z",
+  "updated_at": "2026-12-06T02:10:10Z",
+  "finished_at": null,
+  "redactions": [
+    "host_paths",
+    "operator_free_text",
+    "tap_tokens"
+  ]
+}

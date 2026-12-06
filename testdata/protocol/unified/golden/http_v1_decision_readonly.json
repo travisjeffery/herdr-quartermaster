@@ -1,0 +1,42 @@
+{
+  "v": 1,
+  "kind": "decision",
+  "decision_id": "dec-fb0024e8aad4",
+  "installation_lineage": "inst-local-0000000000000001",
+  "authority_grade": "local_store",
+  "provenance": "legacy_note_unverified",
+  "decision_kind": "question",
+  "state": "open",
+  "rev": 1,
+  "bead": "work-0142",
+  "wait_kind": "approval_required",
+  "class": 7,
+  "critical": false,
+  "target_hash": "040fa1c1",
+  "review_url": "http://control-host.example.ts.net:8642/inbox",
+  "answerable_via_v1": false,
+  "options": [
+    {
+      "option_id": "o1",
+      "number": 1,
+      "recommended": true
+    },
+    {
+      "option_id": "o2",
+      "number": 2
+    }
+  ],
+  "as_of": {
+    "store": "legacy_notes",
+    "position": null,
+    "quality": "local_best_effort",
+    "observed_at": "2026-12-06T02:16:00Z",
+    "authoritative": false,
+    "uncertainty": null
+  },
+  "redactions": [
+    "host_paths",
+    "operator_free_text",
+    "tap_tokens"
+  ]
+}
