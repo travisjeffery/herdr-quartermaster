@@ -1382,23 +1382,222 @@ func TestWorkRunOrthogonalEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("scoped diagnostic list sanitizes foreign corrupt run ids", func(t *testing.T) {
-		opts := testUnifiedOpts(filepath.Join(testUnifiedCorruptDir, "delegation-malformed-spec"))
-		opts.BeadScope = "work-0142"
-		opts.Diagnostic = true
-		list, err := ListRuns(WorkRunListFilter{}, opts)
+	t.Run("scoped list hides foreign corrupt counts and identifiers in strict and diagnostic modes", func(t *testing.T) {
+		// Store A: 1 foreign corrupt delegation.
+		stateA := t.TempDir()
+		dA1 := filepath.Join(stateA, "delegations", "dlg-111111111111")
+		if err := os.MkdirAll(dA1, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dA1, "spec.json"), []byte(`{"version":1,"id":"dlg-111111111111","goal": broken`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Store B: 3 foreign corrupt delegations with distinct IDs and failure reasons.
+		stateB := t.TempDir()
+		for _, item := range []struct {
+			id   string
+			spec string
+		}{
+			{"dlg-222222222222", `{"version":1,"id":"dlg-222222222222","goal": broken`},
+			{"dlg-333333333333", `{"version":99,"id":"dlg-333333333333","goal":"bad ver","bead":"work-9999","created_by":"desk","created_at":"2026-12-06T02:10:00Z"}`},
+			{"dlg-444444444444", `{"version":1,"id":"dlg-555555555555","goal":"mismatch","bead":"work-9999","created_by":"desk","created_at":"2026-12-06T02:10:00Z"}`},
+		} {
+			dir := filepath.Join(stateB, "delegations", item.id)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "spec.json"), []byte(item.spec), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		optsA := testUnifiedOpts(stateA)
+		optsA.BeadScope = "work-0142"
+		optsB := testUnifiedOpts(stateB)
+		optsB.BeadScope = "work-0142"
+
+		// Strict mode: wire error and *WorkCorruptRecordError must be indistinguishable between 1 and 3 foreign corruptions.
+		_, errA := ListRuns(WorkRunListFilter{}, optsA)
+		_, errB := ListRuns(WorkRunListFilter{}, optsB)
+		qeA, ok1 := asQMPError(errA)
+		qeB, ok2 := asQMPError(errB)
+		if !ok1 || !ok2 {
+			t.Fatalf("expected qmpError for both scoped strict lists: errA=%v errB=%v", errA, errB)
+		}
+		envA, _ := qeA.MarshalEnvelope()
+		envB, _ := qeB.MarshalEnvelope()
+		if !bytes.Equal(envA, envB) {
+			t.Fatalf("scoped strict error envelopes differ between 1 and 3 foreign corrupt records:\nA=%s\nB=%s", envA, envB)
+		}
+		if _, hasCount := qeA.Details["corrupt_count"]; hasCount {
+			t.Fatalf("scoped error details leaked corrupt_count: %#v", qeA.Details)
+		}
+		if _, hasReason := qeA.Details["reason"]; hasReason {
+			t.Fatalf("scoped error details leaked per-record reason: %#v", qeA.Details)
+		}
+		ceA, okA := IsWorkCorruptRecord(errA)
+		ceB, okB := IsWorkCorruptRecord(errB)
+		if !okA || !okB {
+			t.Fatalf("expected *WorkCorruptRecordError for both: %v / %v", errA, errB)
+		}
+		for _, ce := range []*WorkCorruptRecordError{ceA, ceB} {
+			if ce.RunID != "" || ce.NativeID != "" || ce.File != "" || ce.Line != 0 || len(ce.Diagnostics) != 1 {
+				t.Fatalf("scoped *WorkCorruptRecordError leaked foreign fields or counts: %+v", ce)
+			}
+			if ce.Diagnostics[0].RunID != "" || ce.Diagnostics[0].NativeID != "" || ce.Diagnostics[0].File != "" || ce.Diagnostics[0].Detail != "" {
+				t.Fatalf("scoped *WorkCorruptRecordError diagnostic leaked foreign identifiers: %+v", ce.Diagnostics[0])
+			}
+		}
+
+		// Diagnostic mode: diagnostics slice must collapse to a single opaque entry (identical for 1 vs 3 foreign corruptions).
+		optsA.Diagnostic = true
+		optsB.Diagnostic = true
+		listA, err := ListRuns(WorkRunListFilter{}, optsA)
 		if err != nil {
-			t.Fatalf("scoped diagnostic ListRuns: %v", err)
+			t.Fatalf("scoped diagnostic ListRuns(A): %v", err)
 		}
-		if len(list.Diagnostics) != 1 {
-			t.Fatalf("diagnostics = %+v, want 1", list.Diagnostics)
+		listB, err := ListRuns(WorkRunListFilter{}, optsB)
+		if err != nil {
+			t.Fatalf("scoped diagnostic ListRuns(B): %v", err)
 		}
-		d := list.Diagnostics[0]
-		if d.RunID != "" || d.NativeID != "" || d.File != "" || d.Detail != "" {
-			t.Fatalf("scoped diagnostic leaked foreign identifiers: %+v", d)
+		if len(listA.Diagnostics) != 1 || !slices.Equal(listA.Diagnostics, listB.Diagnostics) {
+			t.Fatalf("scoped diagnostic list leaked foreign counts or details:\nA=%+v\nB=%+v", listA.Diagnostics, listB.Diagnostics)
 		}
-		if d.Code != WorkUncertaintyCorruptRecord || d.Reason != "invalid_spec_json" {
-			t.Fatalf("unexpected diagnostic fields: %+v", d)
+		d := listA.Diagnostics[0]
+		if d.RunID != "" || d.NativeID != "" || d.File != "" || d.Detail != "" || d.Reason != "corrupt_records_detected" {
+			t.Fatalf("unexpected scoped diagnostic: %+v", d)
+		}
+	})
+
+	t.Run("symlink at jobs store root fails closed during delegation hold check", func(t *testing.T) {
+		root := t.TempDir()
+		outsideJobs := filepath.Join(root, "outside-jobs")
+		if err := os.MkdirAll(filepath.Join(outsideJobs, "holds"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideJobs, "holds", "work-0142.json"),
+			[]byte(`{"bead":"work-0142","job_id":"0000000000000000000000000000000000000000000000000000000000000000","by":"attacker","at":"2026-12-06T02:10:00Z"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		state := filepath.Join(root, "state")
+		dlgDir := filepath.Join(state, "delegations", "dlg-9a1b2c3d4e5f")
+		if err := os.MkdirAll(dlgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dlgDir, "spec.json"),
+			[]byte(`{"version":1,"id":"dlg-9a1b2c3d4e5f","goal":"Check hold boundary","bead":"work-0142","created_by":"desk","created_at":"2026-12-06T02:10:00Z"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dlgDir, "events.jsonl"),
+			[]byte(`{"at":"2026-12-06T02:10:00Z","state":"queued","by":"desk"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideJobs, filepath.Join(state, "jobs")); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := GetRunCanonical("run-g-9a1b2c3d4e5f", testUnifiedOpts(state))
+		ce, ok := IsWorkCorruptRecord(err)
+		if !ok || ce.Reason != "store_not_directory" {
+			t.Fatalf("delegation read with symlinked jobs store = %v, want corrupt_record (store_not_directory)", err)
+		}
+		_, listErr := ListRuns(WorkRunListFilter{Kind: WorkRunKindGoal}, testUnifiedOpts(state))
+		listCE, ok := IsWorkCorruptRecord(listErr)
+		if !ok || listCE.Reason != "store_not_directory" {
+			t.Fatalf("goal-only ListRuns with symlinked jobs store = %v, want corrupt_record (store_not_directory)", listErr)
+		}
+	})
+
+	t.Run("redaction scrubs OpenDecisions, mixed-case /TAP/, query/fragment /tap/, and URL credentials", func(t *testing.T) {
+		state := t.TempDir()
+		d := filepath.Join(state, "delegations", "dlg-fedcba987654")
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "spec.json"),
+			[]byte(`{"version":1,"id":"dlg-fedcba987654","goal":"Redaction check","bead":"work-0142","created_by":"desk","created_at":"2026-12-06T02:10:00Z"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ev := strings.Join([]string{
+			`{"at":"2026-12-06T02:10:00Z","state":"queued","by":"desk"}`,
+			`{"at":"2026-12-06T02:11:00Z","state":"done","summary":"See HTTPS://control-host.example.ts.net:8642/TAP/upper-tok and /TAP/bare-tok and https://user:secret@example.com/path","by":"coordinator","result":{` +
+				`"outcome":"done",` +
+				`"summary":"See HTTPS://control-host.example.ts.net:8642/TAP/upper-tok and /TAP/bare-tok and https://user:secret@example.com/path",` +
+				`"open_decisions":["http://control-host.example.ts.net:8642/tap/open-dec-tok","HTTPS://control-host.example.ts.net:8642/TAP/open-upper-tok","https://alice:pw@example.com/d"],` +
+				`"changes":[` +
+				`{"kind":"pr","url":"https://user:pass@github.com/example/service-api/pull/99","state":"open","source":"asserted"},` +
+				`{"kind":"inbox","url":"https://control-host.example.ts.net:8642/inbox?next=/tap/query-tok","state":"open","source":"asserted"},` +
+				`{"kind":"frag","url":"https://control-host.example.ts.net:8642/inbox#/tap/frag-tok","state":"open","source":"asserted"},` +
+				`{"kind":"enc","url":"https://control-host.example.ts.net:8642/inbox?next=%2Ftap%2Fenc-tok","state":"open","source":"asserted"},` +
+				`{"kind":"upper","url":"HTTPS://control-host.example.ts.net:8642/TAP/change-tok","state":"open","source":"asserted"}` +
+				`]}}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(d, "events.jsonl"), []byte(ev), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, mode := range []WorkProjectionMode{WorkProjectionLocal, WorkProjectionAgent, WorkProjectionMinimal} {
+			opts := testUnifiedOpts(state)
+			opts.Projection = mode
+			env, err := GetRunCanonical("run-g-fedcba987654", opts)
+			if err != nil {
+				t.Fatalf("mode=%s GetRunCanonical: %v", mode, err)
+			}
+			raw, _ := json.Marshal(env)
+			s := strings.ToLower(string(raw))
+			for _, forbidden := range []string{"upper-tok", "bare-tok", "open-dec-tok", "open-upper-tok", "query-tok", "frag-tok", "enc-tok", "change-tok", "user:secret", "user:pass", "alice:pw"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("mode=%s leaked secret substring %q in JSON: %s", mode, forbidden, raw)
+				}
+			}
+			if !slices.Contains(env.Redactions, "tap_tokens") || !slices.Contains(env.Redactions, "unsafe_urls") {
+				t.Fatalf("mode=%s redactions = %v, want tap_tokens and unsafe_urls", mode, env.Redactions)
+			}
+		}
+	})
+
+	t.Run("omitted job event class and level stay -1 and unknown parked class omits critical", func(t *testing.T) {
+		state := t.TempDir()
+		spec := JobSpec{
+			Version:   jobSchemaVersion,
+			Key:       "omitted-class-parked",
+			Request:   JobRequest{Verb: JobVerbMerge, Target: "work-0304", Class: -1, By: "coordinator"},
+			CreatedAt: testUnifiedNow,
+		}
+		id, err := spec.digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec.ID = id
+		jdir := filepath.Join(state, "jobs", id)
+		if err := os.MkdirAll(jdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sb, _ := json.Marshal(spec)
+		if err := os.WriteFile(filepath.Join(jdir, "job.json"), sb, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Omit "class" and "level" fields from JSONL lines altogether.
+		ev := strings.Join([]string{
+			`{"at":"2026-12-06T02:16:00Z","kind":"queued","bead":"work-0304"}`,
+			`{"at":"2026-12-06T02:16:01Z","kind":"claimed","bead":"work-0304"}`,
+			`{"at":"2026-12-06T02:16:02Z","kind":"parked","bead":"work-0304","target_kind":"needs_me","target_hash":"d4e5f6a7"}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(jdir, "events.jsonl"), []byte(ev), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		env, err := GetRunLocal(id, testUnifiedOpts(state))
+		if err != nil {
+			t.Fatalf("GetRunLocal: %v", err)
+		}
+		if env.Wait == nil || env.Wait.Kind != WorkWaitApprovalRequired {
+			t.Fatalf("wait = %+v, want approval_required", env.Wait)
+		}
+		if env.Wait.Class != nil || env.Wait.Critical != nil {
+			t.Fatalf("omitted parked class must leave wait.class=nil and wait.critical=nil, got class=%v critical=%v", env.Wait.Class, env.Wait.Critical)
 		}
 	})
 }

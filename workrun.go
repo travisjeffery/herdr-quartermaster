@@ -152,7 +152,8 @@ var (
 	workShortRunGoalIDRE    = regexp.MustCompile(`^run-g-[0-9a-f]{1,11}$`)
 	workShortRunVerbIDRE    = regexp.MustCompile(`^run-v-[0-9a-f]{1,63}$`)
 	workShortRunAuthIDRE    = regexp.MustCompile(`^run-a-[0-9a-f]{1,31}$`)
-	workTapURLRE            = regexp.MustCompile(`https?://[^\s"'<>]*/tap/[^\s"'<>]+|(?:\A|[\s("'\[])/tap/[A-Za-z0-9._~%-]+`)
+	workTapURLRE            = regexp.MustCompile(`(?i)https?://[^\s"'<>]*(?:/|%2f)(?:t|%74)(?:a|%61)(?:p|%70)(?:/|%2f)[^\s"'<>]*|(?:\A|[\s("'\[=:])(?i)/tap/[A-Za-z0-9._~%-]+`)
+	workCredURLRE           = regexp.MustCompile(`(?i)https?://[^\s"'<>/?#@]+@[^\s"'<>]+`)
 )
 
 // WorkLegacyRef identifies the backing legacy store record for a run.
@@ -458,6 +459,21 @@ func newWorkCorruptError(store, runID, nativeID, file string, line int, reason, 
 }
 
 func newWorkCorruptListError(store string, diags []WorkCorruptDiagnostic, scoped bool) *WorkCorruptRecordError {
+	if scoped {
+		collapsed := collapseScopedDiagnostics(store)
+		details := map[string]any{
+			"code":  WorkUncertaintyCorruptRecord,
+			"store": store,
+		}
+		return &WorkCorruptRecordError{
+			Code:        WorkUncertaintyCorruptRecord,
+			Store:       store,
+			Reason:      "corrupt_records_detected",
+			Detail:      "corrupt store records detected",
+			Diagnostics: collapsed,
+			qmp:         qmpErr(qmpUnavailable, details, "corrupt store records detected; refusing partial list"),
+		}
+	}
 	first := diags[0]
 	details := map[string]any{
 		"code":          WorkUncertaintyCorruptRecord,
@@ -465,10 +481,10 @@ func newWorkCorruptListError(store string, diags []WorkCorruptDiagnostic, scoped
 		"corrupt_count": len(diags),
 		"reason":        first.Reason,
 	}
-	if !scoped && first.File != "" {
+	if first.File != "" {
 		details["file"] = first.File
 	}
-	if !scoped && first.Line > 0 {
+	if first.Line > 0 {
 		details["line"] = first.Line
 	}
 	return &WorkCorruptRecordError{
@@ -752,7 +768,7 @@ func ListRuns(filter WorkRunListFilter, opts WorkRunOptions) (WorkRunListEnvelop
 			return WorkRunListEnvelope{}, newWorkCorruptListError(storeName, diags, opts.BeadScope != "")
 		}
 		if opts.BeadScope != "" {
-			diags = sanitizeScopedDiagnostics(diags)
+			diags = collapseScopedDiagnostics(storeName)
 		}
 	}
 
@@ -910,8 +926,7 @@ func validateWorkInboxURL(raw string) error {
 		return qmpErr(qmpInvalidRequest, map[string]any{"field": "inbox_url"},
 			"inbox_url must not carry query or fragment parameters")
 	}
-	lowerPath := strings.ToLower(u.Path)
-	if strings.Contains(lowerPath, "/tap/") || strings.HasSuffix(lowerPath, "/tap") {
+	if urlHasTapToken(raw, u) {
 		return qmpErr(qmpInvalidRequest, map[string]any{"field": "inbox_url"},
 			"inbox_url must never be a /tap/ bearer link")
 	}
@@ -1342,9 +1357,9 @@ func projectDelegationEnvelope(
 		}
 		if f.result != nil {
 			res.Beads = slices.Clone(f.result.Beads)
-			res.OpenDecisions = slices.Clone(f.result.OpenDecisions)
+			res.OpenDecisions = redactions.scrubTextSlice(f.result.OpenDecisions)
 			res.NothingChanged = f.result.NothingChanged
-			res.Verified = slices.Clone(f.result.Verified)
+			res.Verified = redactions.scrubVerified(f.result.Verified)
 			res.Summary = redactions.scrubText(f.result.Summary)
 			res.Error = redactions.scrubText(f.result.Error)
 			res.Next = redactions.scrubTextSlice(f.result.Next)
@@ -1650,7 +1665,7 @@ func foldJobEventsStrict(spec JobSpec, raw []byte, runID string) (foldedJobStric
 		if err != nil {
 			return foldedJobStrict{}, err
 		}
-		var e jobEvent
+		e := jobEvent{Class: -1, Level: -1}
 		if err := json.Unmarshal(trimmed, &e); err != nil {
 			return foldedJobStrict{}, newWorkCorruptError(WorkRunStoreJobs, runID, spec.ID, "events.jsonl", lineNo, "corrupt_event_line", "malformed job event JSON")
 		}
@@ -1811,7 +1826,18 @@ func foldJobEventsStrict(spec JobSpec, raw []byte, runID string) (foldedJobStric
 }
 
 func readHoldStrict(stateRoot, bead, runID, nativeID string) (jobHoldRecord, bool, error) {
-	holdsDir := filepath.Join(stateRoot, "jobs", "holds")
+	jobsRoot := filepath.Join(stateRoot, "jobs")
+	jobsExists, err := checkStrictStoreDir(jobsRoot, WorkRunStoreJobs)
+	if err != nil {
+		if ce, ok := IsWorkCorruptRecord(err); ok {
+			return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "jobs", 0, ce.Reason, ce.Detail)
+		}
+		return jobHoldRecord{}, false, err
+	}
+	if !jobsExists {
+		return jobHoldRecord{}, false, nil
+	}
+	holdsDir := filepath.Join(jobsRoot, "holds")
 	fi, lerr := os.Lstat(holdsDir)
 	if errors.Is(lerr, fs.ErrNotExist) {
 		return jobHoldRecord{}, false, nil
@@ -1861,7 +1887,7 @@ func jobEffectKind(verb string) string {
 	}
 }
 
-func projectJobEffectSlot(spec JobSpec, f foldedJobStrict) WorkEffectSlot {
+func projectJobEffectSlot(spec JobSpec, f foldedJobStrict, redactions *redactionTracker) WorkEffectSlot {
 	target := f.pr
 	if target == "" {
 		target = f.bead
@@ -1869,6 +1895,7 @@ func projectJobEffectSlot(spec JobSpec, f foldedJobStrict) WorkEffectSlot {
 	if target == "" {
 		target = spec.Request.Target
 	}
+	target = redactions.scrubText(target)
 	slot := WorkEffectSlot{
 		SlotID:     "slot-1",
 		Kind:       jobEffectKind(spec.Request.Verb),
@@ -2088,20 +2115,20 @@ func projectJobEnvelope(
 	if !f.terminal {
 		switch {
 		case f.state == JobStateParked:
-			crit := f.class >= 8
 			w := &WorkWait{
 				Kind:       WorkWaitApprovalRequired,
-				Critical:   &crit,
 				ReviewURL:  opts.InboxURL,
 				TargetHash: f.parkHash,
 			}
 			if f.class >= 0 {
 				c := f.class
+				crit := f.class >= 8
 				w.Class = &c
+				w.Critical = &crit
 			}
 			wait = w
 		case f.state == JobStateQueued && hasHold && spec.Request.Verb == JobVerbDispatch:
-			holder := holdRec.By
+			holder := redactions.scrubText(holdRec.By)
 			if opts.Projection != WorkProjectionLocal {
 				holder = ""
 			}
@@ -2158,7 +2185,7 @@ func projectJobEnvelope(
 		Wait:                wait,
 		Obligations:         []WorkObligation{},
 		Authorization:       projectJobAuthorization(spec, f, holds, opts.Projection),
-		Effects:             []WorkEffectSlot{projectJobEffectSlot(spec, f)},
+		Effects:             []WorkEffectSlot{projectJobEffectSlot(spec, f, redactions)},
 		CloseProof:          closeProof,
 		Result:              result,
 		Lineage:             nil,
@@ -2259,11 +2286,16 @@ func (t *redactionTracker) scrubText(s string) string {
 	}
 	out := workTapURLRE.ReplaceAllStringFunc(s, func(match string) string {
 		t.add("tap_tokens")
-		if strings.HasPrefix(match, "http://") || strings.HasPrefix(match, "https://") || strings.HasPrefix(match, "/tap/") {
+		lower := strings.ToLower(match)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "/tap/") {
 			return "[redacted-tap-url]"
 		}
 		// Preserve single leading delimiter character before /tap/.
 		return match[:1] + "[redacted-tap-url]"
+	})
+	out = workCredURLRE.ReplaceAllStringFunc(out, func(string) string {
+		t.add("unsafe_urls")
+		return "[redacted-url]"
 	})
 	return out
 }
@@ -2279,24 +2311,66 @@ func (t *redactionTracker) scrubTextSlice(in []string) []string {
 	return out
 }
 
+func urlHasTapToken(raw string, u *url.URL) bool {
+	check := func(s string) bool {
+		l := strings.ToLower(s)
+		return strings.Contains(l, "/tap/") || strings.HasSuffix(l, "/tap")
+	}
+	if check(raw) || check(u.Path) || check(u.EscapedPath()) || check(u.RawQuery) || check(u.Fragment) || check(u.EscapedFragment()) {
+		return true
+	}
+	if unescaped, err := url.QueryUnescape(u.RawQuery); err == nil && check(unescaped) {
+		return true
+	}
+	if unescaped, err := url.PathUnescape(u.Fragment); err == nil && check(unescaped) {
+		return true
+	}
+	return false
+}
+
 func (t *redactionTracker) scrubChanges(in []RunChange) []RunChange {
 	if len(in) == 0 {
 		return nil
 	}
 	out := make([]RunChange, len(in))
 	for i, c := range in {
+		c.Kind = t.scrubText(c.Kind)
+		c.State = t.scrubText(c.State)
+		c.Head = t.scrubText(c.Head)
 		if c.URL != "" {
 			u, err := url.Parse(c.URL)
 			switch {
 			case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "":
+				if strings.Contains(strings.ToLower(c.URL), "/tap/") {
+					t.add("tap_tokens")
+				}
 				c.URL = ""
 				t.add("unsafe_urls")
-			case strings.Contains(strings.ToLower(u.Path), "/tap/") || strings.HasSuffix(strings.ToLower(u.Path), "/tap"):
+			case urlHasTapToken(c.URL, u):
+				if u.User != nil {
+					t.add("unsafe_urls")
+				}
 				c.URL = ""
 				t.add("tap_tokens")
+			case u.User != nil || workCredURLRE.MatchString(c.URL):
+				c.URL = ""
+				t.add("unsafe_urls")
 			}
 		}
 		out[i] = c
+	}
+	return out
+}
+
+func (t *redactionTracker) scrubVerified(in []RunVerification) []RunVerification {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]RunVerification, len(in))
+	for i, v := range in {
+		v.Field = t.scrubText(v.Field)
+		v.By = t.scrubText(v.By)
+		out[i] = v
 	}
 	return out
 }
@@ -2310,6 +2384,8 @@ func (t *redactionTracker) scrubArtifacts(in []RunArtifact) []RunArtifact {
 		if t.proj == WorkProjectionAgent {
 			a.Path = "[redacted-path]"
 			t.add("host_paths")
+		} else {
+			a.Path = t.scrubText(a.Path)
 		}
 		out[i] = a
 	}
@@ -2357,16 +2433,12 @@ func collectListRedactions(runs []WorkRunEnvelope, proj WorkProjectionMode) []st
 	return t.list()
 }
 
-func sanitizeScopedDiagnostics(diags []WorkCorruptDiagnostic) []WorkCorruptDiagnostic {
-	out := make([]WorkCorruptDiagnostic, len(diags))
-	for i, d := range diags {
-		out[i] = WorkCorruptDiagnostic{
-			Code:   d.Code,
-			Store:  d.Store,
-			Reason: d.Reason,
-		}
-	}
-	return out
+func collapseScopedDiagnostics(store string) []WorkCorruptDiagnostic {
+	return []WorkCorruptDiagnostic{{
+		Code:   WorkUncertaintyCorruptRecord,
+		Store:  store,
+		Reason: "corrupt_records_detected",
+	}}
 }
 
 func sortWorkDiagnostics(diags []WorkCorruptDiagnostic) {
