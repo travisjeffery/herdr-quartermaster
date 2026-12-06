@@ -1601,3 +1601,334 @@ func TestWorkRunOrthogonalEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkRunWaitExitCode(t *testing.T) {
+	cases := []struct {
+		name string
+		env  WorkRunEnvelope
+		want int
+	}{
+		{"done", WorkRunEnvelope{State: DelegationDone, Terminal: true}, 0},
+		{"blocked", WorkRunEnvelope{State: DelegationBlocked, Terminal: true}, delegationExitBlocked},
+		{"needs_tj", WorkRunEnvelope{State: DelegationNeedsTJ, Terminal: true}, delegationExitNeedsTJ},
+		{"canceled", WorkRunEnvelope{State: DelegationBlocked, Terminal: true, Canceled: true}, delegationExitCanceled},
+	}
+	for _, tc := range cases {
+		if got := WorkRunWaitExitCode(tc.env); got != tc.want {
+			t.Errorf("%s: WorkRunWaitExitCode = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestWorkRunWaitLocal(t *testing.T) {
+	t.Run("terminal runs return immediately with preserved exit codes", func(t *testing.T) {
+		opts := testUnifiedOpts(testUnifiedStateDir)
+		for _, tc := range []struct {
+			ref       string
+			wantID    string
+			wantAlias bool
+			wantCode  int
+		}{
+			{testGoalDoneCanonical, testGoalDoneCanonical, false, 0},
+			{testGoalDoneNativeID, testGoalDoneCanonical, true, 0},
+			{testVerbCloseDoneCanonical, testVerbCloseDoneCanonical, false, 0},
+			{testVerbCanceledCanonical, testVerbCanceledCanonical, false, delegationExitCanceled},
+			{testVerbCanceledNativeID, testVerbCanceledCanonical, true, delegationExitCanceled},
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			env, timedOut, err := WaitRunLocal(ctx, tc.ref, opts, 5*time.Millisecond)
+			cancel()
+			if err != nil {
+				t.Fatalf("WaitRunLocal(%q): %v", tc.ref, err)
+			}
+			if timedOut {
+				t.Fatalf("WaitRunLocal(%q): timedOut=true on terminal run", tc.ref)
+			}
+			if env.RunID != tc.wantID || env.LegacyRef.AliasUsed != tc.wantAlias {
+				t.Fatalf("WaitRunLocal(%q) id=%q alias=%v, want %q %v", tc.ref, env.RunID, env.LegacyRef.AliasUsed, tc.wantID, tc.wantAlias)
+			}
+			if got := WorkRunWaitExitCode(env); got != tc.wantCode {
+				t.Fatalf("WaitRunLocal(%q) exit=%d, want %d", tc.ref, got, tc.wantCode)
+			}
+		}
+	})
+
+	t.Run("syntax and missing errors fail immediately without sleeping", func(t *testing.T) {
+		badState := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(badState, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		_, _, err := WaitRunLocal(ctx, "7263c2", WorkRunOptions{StateDir: badState}, 50*time.Millisecond)
+		qe, ok := asQMPError(err)
+		if !ok || qe.Code != qmpInvalidRequest || qe.Details["reason"] != "prefix_disallowed" {
+			t.Fatalf("short prefix err = %v, want invalid_request prefix_disallowed", err)
+		}
+
+		_, _, err = WaitRunLocal(ctx, testReservedCanonical, testUnifiedOpts(testUnifiedStateDir), 50*time.Millisecond)
+		qe, ok = asQMPError(err)
+		if !ok || qe.Code != qmpNotFound {
+			t.Fatalf("reserved run-a-* err = %v, want not_found", err)
+		}
+	})
+
+	t.Run("timeout on read-only non-terminal run is strictly inert", func(t *testing.T) {
+		root := t.TempDir()
+		state := filepath.Join(root, "quartermaster")
+		copyFixtureTree(t, testUnifiedStateDir, state)
+		chmodTreeReadOnly(t, root)
+		before := captureInertTreeSnapshot(t, root)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		env, timedOut, err := WaitRunLocal(ctx, testGoalParkedNativeID, testUnifiedOpts(state), 5*time.Millisecond)
+		if err != nil {
+			t.Fatalf("WaitRunLocal timeout err = %v", err)
+		}
+		if !timedOut || env.Terminal || env.State != DelegationParked || env.RunID != testGoalParkedCanonical || !env.LegacyRef.AliasUsed {
+			t.Fatalf("WaitRunLocal timeout = (%+v, timedOut=%v)", env, timedOut)
+		}
+		after := captureInertTreeSnapshot(t, root)
+		if !slices.Equal(before, after) {
+			t.Fatalf("read-only tree mutated during WaitRunLocal:\nbefore=%+v\nafter=%+v", before, after)
+		}
+	})
+
+	t.Run("observes live transitions to blocked, needs_tj, canceled, and done", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			event    string
+			wantCode int
+			wantSt   string
+			wantCanc bool
+		}{
+			{"done", `{"at":"2026-12-06T02:20:00Z","state":"done","summary":"finished"}`, 0, DelegationDone, false},
+			{"blocked", `{"at":"2026-12-06T02:20:00Z","state":"blocked","summary":"stuck","error":"dependency missing"}`, delegationExitBlocked, DelegationBlocked, false},
+			{"needs_tj", `{"at":"2026-12-06T02:20:00Z","state":"needs_tj","summary":"need operator choice"}`, delegationExitNeedsTJ, DelegationNeedsTJ, false},
+			{"canceled", `{"at":"2026-12-06T02:20:00Z","state":"blocked","canceled":true,"summary":"canceled"}`, delegationExitCanceled, DelegationBlocked, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				state := t.TempDir()
+				copyFixtureTree(t, testUnifiedStateDir, state)
+				evPath := filepath.Join(state, "delegations", testGoalParkedNativeID, "events.jsonl")
+
+				doneWrite := make(chan error, 1)
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					f, err := os.OpenFile(evPath, os.O_WRONLY|os.O_APPEND, 0o600)
+					if err != nil {
+						doneWrite <- err
+						return
+					}
+					_, werr := f.WriteString(tc.event + "\n")
+					cerr := f.Close()
+					if werr != nil {
+						doneWrite <- werr
+						return
+					}
+					doneWrite <- cerr
+				}()
+
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				env, timedOut, err := WaitRunLocal(ctx, testGoalParkedCanonical, WorkRunOptions{StateDir: state}, 5*time.Millisecond)
+				if werr := <-doneWrite; werr != nil {
+					t.Fatalf("append event: %v", werr)
+				}
+				if err != nil {
+					t.Fatalf("WaitRunLocal: %v", err)
+				}
+				if timedOut || !env.Terminal || env.State != tc.wantSt || env.Canceled != tc.wantCanc {
+					t.Fatalf("WaitRunLocal = (state=%q terminal=%v canceled=%v timedOut=%v)", env.State, env.Terminal, env.Canceled, timedOut)
+				}
+				if got := WorkRunWaitExitCode(env); got != tc.wantCode {
+					t.Fatalf("WorkRunWaitExitCode = %d, want %d", got, tc.wantCode)
+				}
+			})
+		}
+	})
+
+	t.Run("mid-wait corruption surfaces corrupt_record immediately", func(t *testing.T) {
+		state := t.TempDir()
+		copyFixtureTree(t, testUnifiedStateDir, state)
+		evPath := filepath.Join(state, "delegations", testGoalParkedNativeID, "events.jsonl")
+
+		doneWrite := make(chan error, 1)
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			f, err := os.OpenFile(evPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				doneWrite <- err
+				return
+			}
+			_, werr := f.WriteString(`{"at":"2026-12-06T02:20:00Z","state":` + "\n")
+			cerr := f.Close()
+			if werr != nil {
+				doneWrite <- werr
+				return
+			}
+			doneWrite <- cerr
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, timedOut, err := WaitRunLocal(ctx, testGoalParkedCanonical, WorkRunOptions{StateDir: state}, 5*time.Millisecond)
+		if werr := <-doneWrite; werr != nil {
+			t.Fatalf("append torn line: %v", werr)
+		}
+		if timedOut {
+			t.Fatalf("mid-wait corruption must not report timedOut=true")
+		}
+		if _, ok := IsWorkCorruptRecord(err); !ok {
+			t.Fatalf("mid-wait corruption err = %v, want *WorkCorruptRecordError", err)
+		}
+		qe, ok := asQMPError(err)
+		if !ok || qe.Code != qmpUnavailable || qe.ExitCode() != qmpExitUnavailable {
+			t.Fatalf("mid-wait corruption qmp err = %v, want unavailable (exit 15)", err)
+		}
+	})
+
+	t.Run("explicit cancellation returns zero envelope and context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+		env, timedOut, err := WaitRunLocal(ctx, testGoalParkedCanonical, testUnifiedOpts(testUnifiedStateDir), 5*time.Millisecond)
+		if !errors.Is(err, context.Canceled) || timedOut {
+			t.Fatalf("WaitRunLocal cancel = (timedOut=%v, err=%v), want context.Canceled", timedOut, err)
+		}
+		if env.RunID != "" || env.State != "" {
+			t.Fatalf("WaitRunLocal cancel returned non-zero envelope: %+v", env)
+		}
+	})
+
+	t.Run("already-expired deadline short-circuits after initial read without duplicate read", func(t *testing.T) {
+		ref, err := ParseLocalRunID(testGoalParkedCanonical)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		calls := 0
+		env, timedOut, err := waitRunByRef(ctx, ref, testUnifiedOpts(testUnifiedStateDir), time.Hour, func() error {
+			calls++
+			return nil
+		})
+		if err != nil || !timedOut || env.RunID != testGoalParkedCanonical || env.State != DelegationParked {
+			t.Fatalf("already-expired wait = (%+v, timedOut=%v, err=%v)", env, timedOut, err)
+		}
+		// Exactly one readWorkRunOnce call: 1 pre-read check + 1 pre-emit check = 2.
+		if calls != 2 {
+			t.Fatalf("already-expired wait recheck calls = %d, want 2 (single read, no duplicate read)", calls)
+		}
+	})
+
+	t.Run("recheck failure aborts wait at open and on wake", func(t *testing.T) {
+		ref, err := ParseLocalRunID(testGoalParkedCanonical)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Fail at open before any I/O.
+		denied := qmpErr(qmpNotAuthorized, map[string]any{"reason": "revoked"}, "caller revoked")
+		_, _, err = waitRunByRef(context.Background(), ref, testUnifiedOpts(testUnifiedStateDir), 5*time.Millisecond, func() error {
+			return denied
+		})
+		if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized || qe.ExitCode() != qmpExitNotPermitted {
+			t.Fatalf("open recheck err = %v, want not_authorized (14)", err)
+		}
+
+		// Fail on subsequent wake.
+		calls := 0
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _, err = waitRunByRef(ctx, ref, testUnifiedOpts(testUnifiedStateDir), 5*time.Millisecond, func() error {
+			calls++
+			if calls > 2 {
+				return denied
+			}
+			return nil
+		})
+		if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized || qe.ExitCode() != qmpExitNotPermitted {
+			t.Fatalf("wake recheck err = %v, want not_authorized (14)", err)
+		}
+	})
+
+	t.Run("observes live verb job transitions to blocked, needs_tj, canceled, and done", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			events   []string
+			wantCode int
+			wantSt   string
+			wantCanc bool
+		}{
+			{
+				"done",
+				[]string{
+					`{"at":"2026-12-06T02:20:00Z","kind":"answer_applied","bead":"work-0142","answer_choice":1,"by":"operator"}`,
+					`{"at":"2026-12-06T02:20:01Z","kind":"done","bead":"work-0142","summary":"merged"}`,
+				},
+				0, JobStateDone, false,
+			},
+			{
+				"blocked",
+				[]string{`{"at":"2026-12-06T02:20:00Z","kind":"blocked","bead":"work-0142","why":"checks red"}`},
+				delegationExitBlocked, JobStateBlocked, false,
+			},
+			{
+				"needs_tj",
+				[]string{
+					`{"at":"2026-12-06T02:20:00Z","kind":"answer_applied","bead":"work-0142","answer_choice":1,"by":"operator"}`,
+					`{"at":"2026-12-06T02:20:01Z","kind":"needs_tj","bead":"work-0142","why":"escalated"}`,
+				},
+				delegationExitNeedsTJ, JobStateNeedsTJ, false,
+			},
+			{
+				"canceled",
+				[]string{`{"at":"2026-12-06T02:20:00Z","kind":"canceled","bead":"work-0142","why":"withdrawn"}`},
+				delegationExitCanceled, JobStateBlocked, true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				state := t.TempDir()
+				copyFixtureTree(t, testUnifiedStateDir, state)
+				evPath := filepath.Join(state, "jobs", testVerbParkedMergeNativeID, "events.jsonl")
+
+				doneWrite := make(chan error, 1)
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					f, err := os.OpenFile(evPath, os.O_WRONLY|os.O_APPEND, 0o600)
+					if err != nil {
+						doneWrite <- err
+						return
+					}
+					_, werr := f.WriteString(strings.Join(tc.events, "\n") + "\n")
+					cerr := f.Close()
+					if werr != nil {
+						doneWrite <- werr
+						return
+					}
+					doneWrite <- cerr
+				}()
+
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				env, timedOut, err := WaitRunLocal(ctx, testVerbParkedMergeNativeID, WorkRunOptions{StateDir: state}, 5*time.Millisecond)
+				if werr := <-doneWrite; werr != nil {
+					t.Fatalf("append job event: %v", werr)
+				}
+				if err != nil {
+					t.Fatalf("WaitRunLocal(job): %v", err)
+				}
+				if timedOut || !env.Terminal || env.State != tc.wantSt || env.Canceled != tc.wantCanc || env.RunID != testVerbParkedMergeCanonical || !env.LegacyRef.AliasUsed {
+					t.Fatalf("WaitRunLocal(job) = (id=%q alias=%v state=%q terminal=%v canceled=%v timedOut=%v)", env.RunID, env.LegacyRef.AliasUsed, env.State, env.Terminal, env.Canceled, timedOut)
+				}
+				if got := WorkRunWaitExitCode(env); got != tc.wantCode {
+					t.Fatalf("WorkRunWaitExitCode(job) = %d, want %d", got, tc.wantCode)
+				}
+			})
+		}
+	})
+}
