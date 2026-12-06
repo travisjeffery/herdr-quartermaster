@@ -263,13 +263,17 @@ func TestLoadConfigReviewValidation(t *testing.T) {
 		if !cfg.Review.autoTriggerEnabled() {
 			t.Fatal("autoTriggerEnabled() = false, want true by default")
 		}
+		if cfg.Review.MaxRounds != 0 || cfg.Review.effectiveMaxRounds() != 0 {
+			t.Fatalf("MaxRounds = %d, effectiveMaxRounds() = %d, want 0 (uncapped default)", cfg.Review.MaxRounds, cfg.Review.effectiveMaxRounds())
+		}
 	})
 
-	t.Run("valid security_paths, custom security_role, and auto_trigger=false load cleanly", func(t *testing.T) {
+	t.Run("valid security_paths, custom security_role, max_rounds, and auto_trigger=false load cleanly", func(t *testing.T) {
 		writeCfg(t, `
 repo = "/tmp/repo"
 
 [review]
+max_rounds = 4
 security_paths = [
   "**/auth/**",
   "**/iam/**",
@@ -283,6 +287,9 @@ auto_trigger = false
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if cfg.Review.MaxRounds != 4 || cfg.Review.effectiveMaxRounds() != 4 {
+			t.Fatalf("MaxRounds = %d, effectiveMaxRounds() = %d, want 4", cfg.Review.MaxRounds, cfg.Review.effectiveMaxRounds())
 		}
 		wantPaths := []string{
 			"**/auth/**",
@@ -302,10 +309,25 @@ auto_trigger = false
 		}
 	})
 
+	t.Run("explicit max_rounds = 0 loads cleanly as uncapped", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\n[review]\nmax_rounds = 0\n")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if cfg.Review.MaxRounds != 0 || cfg.Review.effectiveMaxRounds() != 0 {
+			t.Fatalf("MaxRounds = %d, effectiveMaxRounds() = %d, want 0", cfg.Review.MaxRounds, cfg.Review.effectiveMaxRounds())
+		}
+	})
+
 	invalid := map[string]struct {
 		toml string
 		want string
 	}{
+		"negative max_rounds": {
+			toml: "repo = \"/tmp/repo\"\n[review]\nmax_rounds = -1\n",
+			want: "[review] max_rounds -1 is negative",
+		},
 		"empty security_paths entry": {
 			toml: "repo = \"/tmp/repo\"\n[review]\nsecurity_paths = [\"\"]\n",
 			want: "security_paths",

@@ -1725,4 +1725,147 @@ func TestInboxRunnerAutoTriggersReviewNeededForReviewRequiredBeads(t *testing.T)
 			t.Fatalf("unexpected attempt tracking for %s: %+v", budgetFile, st.Attempts[budgetFile])
 		}
 	})
+
+	t.Run("handles uncapped (max_rounds=0) loops past round 3 without review_max_rounds_reached while still enforcing positive caps", func(t *testing.T) {
+		cfg, _ := setupInboxRunnerTestEnv(t)
+		cfg.InboxRunner.Command = []string{"true"}
+		cfg.Autonomy.Level = 5
+		cfg.Autonomy.Max = 7
+
+		now := time.Date(2026, 11, 27, 16, 20, 0, 0, time.UTC)
+		old := now.Add(-10 * time.Minute)
+
+		uncappedAuto := Bead{
+			ID:     "impl-uncap-auto",
+			Title:  "Uncapped auto review",
+			Status: StatusInProgress,
+			Labels: []string{reviewRequiredLabel},
+		}
+		uncappedManual := Bead{
+			ID:     "impl-uncap-manual",
+			Title:  "Uncapped prompt review",
+			Status: StatusInProgress,
+		}
+		cappedDone := Bead{
+			ID:     "impl-capped-max",
+			Title:  "Capped at 2 rounds",
+			Status: StatusInProgress,
+			Labels: []string{reviewRequiredLabel},
+		}
+		revFake := newFakeReviewEnv(uncappedAuto, uncappedManual, cappedDone)
+		revFake.beads["rev-uncap"] = Bead{ID: "rev-uncap", Title: "Reviewer", Status: StatusInProgress, Labels: []string{"role:reviewer"}}
+		revFake.enforceFn = func(b Bead, action, by string) (string, error) {
+			return cfg.enforce(b, action, by)
+		}
+
+		if err := saveReviewLoop(ReviewLoopState{
+			Version:      reviewLoopSchemaVersion,
+			Bead:         "impl-uncap-auto",
+			ReviewerBead: "rev-uncap",
+			MaxRounds:    0,
+			State:        reviewStateChanges,
+			CurrentRound: 3,
+			LastHeadSHA:  testHeadSHA3,
+			UpdatedAt:    old,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveReviewLoop(ReviewLoopState{
+			Version:      reviewLoopSchemaVersion,
+			Bead:         "impl-uncap-manual",
+			MaxRounds:    0,
+			State:        reviewStateChanges,
+			CurrentRound: 3,
+			LastHeadSHA:  testHeadSHA3,
+			UpdatedAt:    old,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveReviewLoop(ReviewLoopState{
+			Version:      reviewLoopSchemaVersion,
+			Bead:         "impl-capped-max",
+			MaxRounds:    2,
+			State:        reviewStateChanges,
+			CurrentRound: 2,
+			LastHeadSHA:  testHeadSHA2,
+			UpdatedAt:    old,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		autoFile := writeTestInboxEvent(t, Event{
+			Bead:    "impl-uncap-auto",
+			Kind:    EventReviewNeeded,
+			Summary: "impl-uncap-auto ready for review round 4",
+			At:      old,
+			Clears:  &InboxCondition{Kind: "review_needed", Bead: "impl-uncap-auto", Key: testHeadSHA4},
+		})
+		manualFile := writeTestInboxEvent(t, Event{
+			Bead:    "impl-uncap-manual",
+			Kind:    EventReviewNeeded,
+			Summary: "impl-uncap-manual ready for review round 4",
+			At:      old.Add(time.Second),
+			Clears:  &InboxCondition{Kind: "review_needed", Bead: "impl-uncap-manual", Key: testHeadSHA4},
+		})
+		writeTestInboxEvent(t, Event{
+			Bead:    "impl-capped-max",
+			Kind:    EventReviewNeeded,
+			Summary: "impl-capped-max ready for review round 3/2",
+			At:      old.Add(2 * time.Second),
+			Clears:  &InboxCondition{Kind: "review_needed", Bead: "impl-capped-max", Key: testHeadSHA3},
+		})
+
+		var gotPrompt string
+		env := inboxRunnerEnv{
+			now:           func() time.Time { return now },
+			listAgents:    func() (map[string]Agent, bool, error) { return nil, false, nil },
+			readInbox:     readInbox,
+			showBead:      revFake.env().show,
+			headlessOwned: func(string) bool { return false },
+			coordDir:      coordinatorHome,
+			requestReview: func(id string, opts ReviewRequestOpts) (ReviewRequestResult, error) {
+				return requestReview(cfg, revFake.env(), id, opts)
+			},
+			ackInbox: inboxDoneFiles,
+			execCmd: func(_ context.Context, _ Config, _ string, _ []string, prompt string) inboxRunnerExecResult {
+				gotPrompt = prompt
+				_, _ = inboxDoneFiles([]string{manualFile})
+				return inboxRunnerExecResult{ExitCode: 0, Output: "handled manual review"}
+			},
+			notify: func(_, _ string) desktopResult { return desktopResult{"submitted", "ok"} },
+		}
+
+		rep, err := buildInboxRunnerStatus(cfg, env)
+		if err != nil {
+			t.Fatalf("buildInboxRunnerStatus: %v", err)
+		}
+		if rep.Inbox.EligibleNow != 2 || rep.Inbox.Excluded != 1 {
+			t.Fatalf("unexpected preflight counts: %+v", rep.Inbox)
+		}
+		reasons := map[string]string{}
+		for _, iv := range rep.Inbox.Items {
+			reasons[iv.Bead] = iv.Reason
+		}
+		if reasons["impl-uncap-auto"] != "" || reasons["impl-uncap-manual"] != "" {
+			t.Fatalf("uncapped beads should be eligible: %+v", reasons)
+		}
+		if reasons["impl-capped-max"] != "review_max_rounds_reached" {
+			t.Fatalf("impl-capped-max reason = %q, want review_max_rounds_reached", reasons["impl-capped-max"])
+		}
+
+		res, err := runInboxRunner(context.Background(), cfg, env, inboxRunnerOpts{Manual: false})
+		if err != nil {
+			t.Fatalf("runInboxRunner: %v", err)
+		}
+		if !res.Ran || res.Acked != 2 || !slices.Equal(res.Eligible, []string{autoFile, manualFile}) {
+			t.Fatalf("unexpected run result: %+v", res)
+		}
+		st, ok, err := loadReviewLoop("impl-uncap-auto")
+		if err != nil || !ok || st.CurrentRound != 4 || st.MaxRounds != 0 || st.State != reviewStatePending {
+			t.Fatalf("impl-uncap-auto should advance to uncapped round 4: ok=%v err=%v st=%+v", ok, err, st)
+		}
+		if !strings.Contains(gotPrompt, "round: 4\n") || strings.Contains(gotPrompt, "/0") {
+			t.Fatalf("LLM prompt should render 'round: 4' without /0:\n%s", gotPrompt)
+		}
+	})
 }

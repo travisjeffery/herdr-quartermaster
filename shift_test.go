@@ -708,3 +708,39 @@ func TestShiftExitedWorkerSplitPaneQueuedBriefAndValidation(t *testing.T) {
 		t.Fatalf("expected split from remaining pane w9:p9, got pane=%q splits=%v", resSplit.PaneID, fSplit.splitCalls)
 	}
 }
+
+func TestShiftFormatsUncappedReviewLoopWithoutSlashZero(t *testing.T) {
+	h := ShiftHandoff{
+		ShiftNumber: 1,
+		Bead:        "task-uncap",
+		Workdir:     "/wt/task-uncap",
+		Branch:      "topic/uncap",
+		HeadSHA:     testHeadSHA3,
+		Worktree:    true,
+		NextAgent:   "pi",
+		Review: &ShiftReviewSummary{
+			Status:       reviewStateChanges,
+			CurrentRound: 3,
+			MaxRounds:    0,
+			LastVerdict:  reviewVerdictCannotMerge,
+			LastHeadSHA:  testHeadSHA3,
+			LastSummary:  "Fix edge case",
+		},
+	}
+
+	note := formatHandoffNote(h, "/state/handoffs/task-uncap.json")
+	if !strings.Contains(note, "review=changes_requested (round 3) cannot_merge") || strings.Contains(note, "/0") {
+		t.Fatalf("formatHandoffNote rendered unexpected uncapped review string: %q", note)
+	}
+
+	brief := buildShiftBrief(
+		Bead{ID: "task-uncap", Title: "Uncapped shift", Status: StatusInProgress},
+		EffectiveRole{Name: roleImplementer, Worktree: true, Brief: roleImplementer},
+		h,
+		"/state/handoffs/task-uncap.json",
+		"", "", "",
+	)
+	if !strings.Contains(brief, "- Status: changes_requested (round 3, last verdict: cannot_merge") || strings.Contains(brief, "/0") {
+		t.Fatalf("buildShiftBrief rendered unexpected uncapped review string:\n%s", brief)
+	}
+}

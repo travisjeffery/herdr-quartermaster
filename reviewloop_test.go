@@ -18,6 +18,7 @@ const (
 	testHeadSHA1 = "1111111111111111111111111111111111111111"
 	testHeadSHA2 = "2222222222222222222222222222222222222222"
 	testHeadSHA3 = "3333333333333333333333333333333333333333"
+	testHeadSHA4 = "4444444444444444444444444444444444444444"
 )
 
 type fakeReviewEnv struct {
@@ -429,12 +430,12 @@ func TestReviewLoopTickerNewHeadTriggerAndTellFailureFallback(t *testing.T) {
 		t.Fatalf("same head sha1 should not emit second review_needed: %+v", tickerEvents)
 	}
 
-	// Pushing new head SHA2 emits exactly one review_needed for round 2/2.
+	// Pushing new head SHA2 emits exactly one review_needed for uncapped round 2 (never 2/0).
 	curHead = testHeadSHA2
 	checkReviewLoopsPass(cfg, trigEnv, threads, now.Add(3*time.Minute))
 	checkReviewLoopsPass(cfg, trigEnv, threads, now.Add(4*time.Minute))
-	if len(tickerEvents) != 2 || tickerEvents[1].Clears.Key != testHeadSHA2 || !strings.Contains(tickerEvents[1].Summary, "round 2/2") {
-		t.Fatalf("expected 1 review_needed for sha2 round 2/2, got %+v", tickerEvents)
+	if len(tickerEvents) != 2 || tickerEvents[1].Clears.Key != testHeadSHA2 || !strings.Contains(tickerEvents[1].Summary, "round 2;") || strings.Contains(tickerEvents[1].Summary, "/0") {
+		t.Fatalf("expected 1 review_needed for sha2 round 2 (uncapped), got %+v", tickerEvents)
 	}
 }
 
@@ -794,7 +795,7 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 			t.Fatalf("duplicate tick on same head should be no-op: lines=%v created=%d", linesDup, len(f.created))
 		}
 
-		// Round 1 cannot_merge, then new open-PR head sha2 -> auto-triggers round 2/2.
+		// Round 1 cannot_merge, then new open-PR head sha2 -> auto-triggers uncapped round 2 (never 2/0).
 		if _, err := recordReviewVerdict(f.env(), "task-auto", ReviewVerdictInput{
 			Verdict:  "cannot_merge",
 			HeadSHA:  testHeadSHA1,
@@ -808,11 +809,11 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 		threads[0].PR = &PR{State: "OPEN", HeadSHA: testHeadSHA2, URL: "https://github.com/example/repo/pull/42"}
 
 		lines2 := checkReviewLoopsPass(cfg, trigEnv, threads, now.Add(2*time.Minute))
-		if len(lines2) != 1 || !strings.Contains(lines2[0], "round 2/2") {
-			t.Fatalf("expected round 2/2 auto-trigger on sha2, got %v", lines2)
+		if len(lines2) != 1 || !strings.Contains(lines2[0], "round 2 ") || strings.Contains(lines2[0], "/0") {
+			t.Fatalf("expected uncapped round 2 auto-trigger on sha2, got %v", lines2)
 		}
 		st, ok, err := loadReviewLoop("task-auto")
-		if err != nil || !ok || st.CurrentRound != 2 || st.State != reviewStatePending || st.Rounds[1].PRURL != "https://github.com/example/repo/pull/42" {
+		if err != nil || !ok || st.CurrentRound != 2 || st.MaxRounds != 0 || st.State != reviewStatePending || st.Rounds[1].PRURL != "https://github.com/example/repo/pull/42" {
 			t.Fatalf("unexpected round 2 state: ok=%v err=%v st=%+v", ok, err, st)
 		}
 	})
@@ -1049,6 +1050,274 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 		lowImpl := Bead{ID: "task-l2-rev", Title: "Supervised impl", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, "autonomy:2"}}
 		if _, err := liveEnv.enforce(lowImpl, "dispatch", "ticker"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 3") {
 			t.Fatalf("liveReviewLoopEnv enforce(dispatch) at L2 = %v, want class 3 errNotAutonomous", err)
+		}
+	})
+}
+
+func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
+	t.Run("default uncapped runs 4 distinct-head rounds without escalating, rejects duplicate heads, and never renders /0", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		impl := Bead{
+			ID:          "task-uncap",
+			Title:       "Uncapped review loop",
+			Status:      StatusInProgress,
+			Priority:    2,
+			Labels:      []string{reviewRequiredLabel},
+			Description: "## Acceptance\n- Passes all checks",
+		}
+		f := newFakeReviewEnv(impl)
+		f.tellErr["rev-1"] = errors.New("not running")
+
+		heads := []string{testHeadSHA1, testHeadSHA2, testHeadSHA3, testHeadSHA4}
+		for i, sha := range heads[:3] {
+			roundNum := i + 1
+			res, err := requestReview(cfg, f.env(), "task-uncap", ReviewRequestOpts{
+				HeadSHA:       sha,
+				SpawnReviewer: i == 0,
+				By:            "coordinator",
+			})
+			if err != nil {
+				t.Fatalf("round %d request: %v", roundNum, err)
+			}
+			if res.State.MaxRounds != 0 || res.State.CurrentRound != roundNum || res.State.State != reviewStatePending {
+				t.Fatalf("round %d state = %+v, want MaxRounds=0 CurrentRound=%d pending", roundNum, res.State, roundNum)
+			}
+			if strings.Contains(res.Message, "/0") || strings.Contains(res.Prompt, "/0") {
+				t.Fatalf("round %d request rendered /0: msg=%q prompt=%q", roundNum, res.Message, res.Prompt)
+			}
+			if i == 0 {
+				delete(f.tellErr, "rev-1")
+			}
+
+			// Duplicate pending request deduplicates cleanly without /0.
+			dup, err := requestReview(cfg, f.env(), "task-uncap", ReviewRequestOpts{HeadSHA: sha})
+			if err != nil || !dup.Deduplicated || strings.Contains(dup.Message, "/0") {
+				t.Fatalf("round %d duplicate pending request: res=%+v err=%v", roundNum, dup, err)
+			}
+
+			f.now = f.now.Add(2 * time.Minute)
+			v, err := recordReviewVerdict(f.env(), "task-uncap", ReviewVerdictInput{
+				Verdict:  "cannot_merge",
+				HeadSHA:  sha,
+				Summary:  fmt.Sprintf("Blocker from round %d", roundNum),
+				Findings: []ReviewFinding{{File: "main.go", Line: roundNum * 10, Summary: fmt.Sprintf("defect %d", roundNum)}},
+			})
+			if err != nil {
+				t.Fatalf("round %d verdict: %v", roundNum, err)
+			}
+			if v.Escalated || !v.Routed || v.State.State != reviewStateChanges || v.State.MaxRounds != 0 {
+				t.Fatalf("round %d uncapped verdict should route without escalating: %+v", roundNum, v)
+			}
+			if strings.Contains(v.Message, "/0") {
+				t.Fatalf("round %d verdict message rendered /0: %q", roundNum, v.Message)
+			}
+			if f.statuses["task-uncap"] == StatusNeedsMe {
+				t.Fatalf("round %d uncapped loop must not set needs_me", roundNum)
+			}
+
+			// Same head that just got cannot_merge is still refused (without /0).
+			if _, err := requestReview(cfg, f.env(), "task-uncap", ReviewRequestOpts{HeadSHA: sha}); err == nil || !strings.Contains(err.Error(), "already received cannot_merge") || strings.Contains(err.Error(), "/0") {
+				t.Fatalf("round %d duplicate head after cannot_merge: err=%v", roundNum, err)
+			}
+		}
+
+		// Reloading persisted state must keep MaxRounds == 0 (never force back to 2).
+		st, ok, err := loadReviewLoop("task-uncap")
+		if err != nil || !ok || st.MaxRounds != 0 || st.CurrentRound != 3 {
+			t.Fatalf("reloaded state = %+v (ok=%v err=%v), want MaxRounds=0 CurrentRound=3", st, ok, err)
+		}
+
+		// Context line and review status (single + table) must show round 3, never 3/0.
+		if ctxLine := reviewLoopContextLine("task-uncap"); !strings.Contains(ctxLine, "round 3 changes_requested") || strings.Contains(ctxLine, "/0") {
+			t.Fatalf("reviewLoopContextLine = %q, want 'round 3 changes_requested' without /0", ctxLine)
+		}
+		var statusBuf bytes.Buffer
+		if err := reviewCmd(cfg, f.env(), []string{"status", "task-uncap"}, strings.NewReader(""), &statusBuf); err != nil {
+			t.Fatalf("review status single: %v", err)
+		}
+		if !strings.Contains(statusBuf.String(), "rounds:   3\n") || !strings.Contains(statusBuf.String(), "round 3 @") || strings.Contains(statusBuf.String(), "/0") {
+			t.Fatalf("review status single rendered unexpected output:\n%s", statusBuf.String())
+		}
+		statusBuf.Reset()
+		if err := reviewCmd(cfg, f.env(), []string{"status"}, strings.NewReader(""), &statusBuf); err != nil {
+			t.Fatalf("review status table: %v", err)
+		}
+		if strings.Contains(statusBuf.String(), "/0") || !strings.Contains(statusBuf.String(), "task-uncap") {
+			t.Fatalf("review status table rendered /0 or missed bead:\n%s", statusBuf.String())
+		}
+
+		// Ticker detects 4th head and formats round 4 cleanly without hitting a cap.
+		var tickerEvents []Event
+		trigEnv := reviewLoopTriggerEnv{
+			resolveHead: func(th Thread) (string, bool) { return testHeadSHA4, true },
+			event:       func(e Event) error { tickerEvents = append(tickerEvents, e); return nil },
+		}
+		off := false
+		cfgNoAuto := cfg
+		cfgNoAuto.Review.AutoTrigger = &off
+		checkReviewLoopsPass(cfgNoAuto, trigEnv, []Thread{{Bead: impl, Agent: &Agent{Name: "task-uncap", Status: "idle"}}}, f.now.Add(time.Minute))
+		if len(tickerEvents) != 1 || !strings.Contains(tickerEvents[0].Summary, "round 4 (reviewer rev-1)") || strings.Contains(tickerEvents[0].Summary, "/0") {
+			t.Fatalf("ticker round 4 event unexpected: %+v", tickerEvents)
+		}
+
+		// Round 4 passes with can_merge and closes/resolves rev-1 cleanly.
+		res4, err := requestReview(cfg, f.env(), "task-uncap", ReviewRequestOpts{HeadSHA: testHeadSHA4})
+		if err != nil || res4.State.CurrentRound != 4 || res4.State.MaxRounds != 0 {
+			t.Fatalf("round 4 request: res=%+v err=%v", res4, err)
+		}
+		if !strings.Contains(res4.Prompt, "Skeptical review round 4 ") || !strings.Contains(res4.Prompt, "Prior round 3 ") || strings.Contains(res4.Prompt, "/0") {
+			t.Fatalf("round 4 prompt formatting wrong:\n%s", res4.Prompt)
+		}
+		v4, err := recordReviewVerdict(f.env(), "task-uncap", ReviewVerdictInput{
+			Verdict: "can_merge",
+			HeadSHA: testHeadSHA4,
+			Summary: "All 3 prior findings verified fixed",
+		})
+		if err != nil || v4.State.State != reviewStateApproved || v4.State.CurrentRound != 4 || v4.State.MaxRounds != 0 {
+			t.Fatalf("round 4 can_merge: res=%+v err=%v", v4, err)
+		}
+		if strings.Contains(v4.Message, "/0") || !strings.Contains(v4.Message, "round 4 at") {
+			t.Fatalf("round 4 verdict message unexpected: %q", v4.Message)
+		}
+		for _, n := range f.notes {
+			if strings.Contains(n, "/0") {
+				t.Errorf("bead note rendered /0: %q", n)
+			}
+		}
+		for _, tl := range f.tells {
+			if strings.Contains(tl.Text, "/0") {
+				t.Errorf("tell prompt rendered /0: %q", tl.Text)
+			}
+		}
+		for _, cl := range f.closed {
+			if strings.Contains(cl.Reason, "/0") {
+				t.Errorf("reviewer close reason rendered /0: %q", cl.Reason)
+			}
+		}
+	})
+
+	t.Run("explicit positive [review] max_rounds config escalates at cap and requires operator --reset", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		cfg.Review.MaxRounds = 2
+		impl := Bead{ID: "task-cfgcap", Title: "Config capped loop", Status: StatusInProgress}
+		f := newFakeReviewEnv(impl)
+
+		// Omit --max-rounds: inherits [review] max_rounds = 2.
+		res1, err := requestReview(cfg, f.env(), "task-cfgcap", ReviewRequestOpts{HeadSHA: testHeadSHA1})
+		if err != nil || res1.State.MaxRounds != 2 || res1.State.CurrentRound != 1 {
+			t.Fatalf("round 1 with config cap: res=%+v err=%v", res1, err)
+		}
+		v1, err := recordReviewVerdict(f.env(), "task-cfgcap", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA1,
+			Summary:  "Bug 1",
+			Findings: []ReviewFinding{{File: "a.go", Line: 1, Summary: "bug 1"}},
+		})
+		if err != nil || v1.Escalated {
+			t.Fatalf("round 1 verdict: v1=%+v err=%v", v1, err)
+		}
+
+		// Round 2 omits --max-rounds: inherits MaxRounds=2 and escalates on cannot_merge.
+		res2, err := requestReview(cfg, f.env(), "task-cfgcap", ReviewRequestOpts{HeadSHA: testHeadSHA2})
+		if err != nil || res2.State.MaxRounds != 2 || res2.State.CurrentRound != 2 {
+			t.Fatalf("round 2 with config cap: res=%+v err=%v", res2, err)
+		}
+		v2, err := recordReviewVerdict(f.env(), "task-cfgcap", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA2,
+			Summary:  "Still broken",
+			Findings: []ReviewFinding{{File: "a.go", Line: 2, Summary: "bug 2"}},
+		})
+		if err != nil || !v2.Escalated || v2.State.State != reviewStateEscalated || f.statuses["task-cfgcap"] != StatusNeedsMe {
+			t.Fatalf("round 2 should escalate at config cap 2: v2=%+v err=%v status=%q", v2, err, f.statuses["task-cfgcap"])
+		}
+
+		// Passing explicit --max-rounds 0 while escalated MUST NOT bypass escalation without --reset --by <op>.
+		if _, err := requestReview(cfg, f.env(), "task-cfgcap", ReviewRequestOpts{HeadSHA: testHeadSHA3, MaxRounds: 0, MaxRoundsSet: true, By: "coordinator"}); err == nil || !strings.Contains(err.Error(), "escalated to needs_me after 2/2") {
+			t.Fatalf("escalated loop must not be bypassed by --max-rounds 0, got %v", err)
+		}
+		if _, err := requestReview(cfg, f.env(), "task-cfgcap", ReviewRequestOpts{HeadSHA: testHeadSHA3, Reset: true, By: "coordinator"}); err == nil || !strings.Contains(err.Error(), "--by human") {
+			t.Fatalf("non-operator --reset must fail, got %v", err)
+		}
+
+		// Operator --reset without --max-rounds preserves cap 2; --reset with --max-rounds 0 uncaps it.
+		b := f.beads["task-cfgcap"]
+		b.Status = StatusInProgress
+		f.beads["task-cfgcap"] = b
+		resReset, err := requestReview(cfg, f.env(), "task-cfgcap", ReviewRequestOpts{HeadSHA: testHeadSHA3, Reset: true, MaxRounds: 0, MaxRoundsSet: true, By: "human"})
+		if err != nil || resReset.State.CurrentRound != 1 || resReset.State.MaxRounds != 0 || resReset.State.State != reviewStatePending {
+			t.Fatalf("operator --reset --max-rounds 0 failed: res=%+v err=%v", resReset, err)
+		}
+	})
+
+	t.Run("CLI --max-rounds 0 overrides positive config cap, >5 allowed, and negative rejected", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		cfg.Review.MaxRounds = 2
+		impl := Bead{ID: "task-cli-cap", Title: "CLI flag precedence", Status: StatusInProgress}
+		implHigh := Bead{ID: "task-cli-high", Title: "High cap", Status: StatusInProgress}
+		f := newFakeReviewEnv(impl, implHigh)
+
+		// Negative --max-rounds rejected via CLI and direct API.
+		var buf bytes.Buffer
+		if err := reviewCmd(cfg, f.env(), []string{"request", "task-cli-cap", "--head", testHeadSHA1, "--max-rounds", "-1"}, strings.NewReader(""), &buf); err == nil || !strings.Contains(err.Error(), "--max-rounds must be >= 0") {
+			t.Fatalf("negative CLI --max-rounds should fail, got %v", err)
+		}
+		if _, err := requestReview(cfg, f.env(), "task-cli-cap", ReviewRequestOpts{HeadSHA: testHeadSHA1, MaxRounds: -3}); err == nil || !strings.Contains(err.Error(), "--max-rounds must be >= 0") {
+			t.Fatalf("negative direct MaxRounds should fail, got %v", err)
+		}
+
+		// Explicit --max-rounds 0 overrides [review] max_rounds = 2 (both before and after positional bead ID).
+		buf.Reset()
+		if err := reviewCmd(cfg, f.env(), []string{"request", "--max-rounds", "0", "task-cli-cap", "--head", testHeadSHA1, "--json"}, strings.NewReader(""), &buf); err != nil {
+			t.Fatalf("CLI --max-rounds 0 failed: %v", err)
+		}
+		var res0 ReviewRequestResult
+		if err := json.Unmarshal(buf.Bytes(), &res0); err != nil || res0.State.MaxRounds != 0 || res0.State.CurrentRound != 1 {
+			t.Fatalf("CLI --max-rounds 0 should set MaxRounds=0, got %+v err=%v", res0, err)
+		}
+
+		// Values above the former ceiling of 5 (e.g. 6) are accepted cleanly.
+		buf.Reset()
+		if err := reviewCmd(cfg, f.env(), []string{"request", "task-cli-high", "--head", testHeadSHA1, "--max-rounds", "6", "--json"}, strings.NewReader(""), &buf); err != nil {
+			t.Fatalf("CLI --max-rounds 6 failed: %v", err)
+		}
+		var res6 ReviewRequestResult
+		if err := json.Unmarshal(buf.Bytes(), &res6); err != nil || res6.State.MaxRounds != 6 {
+			t.Fatalf("CLI --max-rounds 6 should set MaxRounds=6, got %+v err=%v", res6, err)
+		}
+	})
+
+	t.Run("direct recordReviewVerdict without prior request respects uncapped default and config cap", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		implUncap := Bead{ID: "task-direct-uncap", Title: "Direct uncapped", Status: StatusInProgress}
+		implCap := Bead{ID: "task-direct-cap", Title: "Direct capped", Status: StatusInProgress}
+		f := newFakeReviewEnv(implUncap, implCap)
+
+		for i, sha := range []string{testHeadSHA1, testHeadSHA2, testHeadSHA3} {
+			v, err := recordReviewVerdict(f.env(), "task-direct-uncap", ReviewVerdictInput{
+				Verdict:  "cannot_merge",
+				HeadSHA:  sha,
+				Summary:  fmt.Sprintf("finding %d", i+1),
+				Findings: []ReviewFinding{{File: "x.go", Line: i + 1, Summary: "fix"}},
+			})
+			if err != nil || v.Escalated || v.State.MaxRounds != 0 || v.State.CurrentRound != i+1 {
+				t.Fatalf("direct uncapped round %d failed: v=%+v err=%v", i+1, v, err)
+			}
+		}
+
+		envCap := f.env()
+		envCap.cfg.Review.MaxRounds = 1
+		vCap, err := recordReviewVerdict(envCap, "task-direct-cap", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA1,
+			Summary:  "capped at 1",
+			Findings: []ReviewFinding{{File: "y.go", Line: 1, Summary: "fix"}},
+		})
+		if err != nil || !vCap.Escalated || vCap.State.MaxRounds != 1 {
+			t.Fatalf("direct capped verdict should escalate at round 1/1: v=%+v err=%v", vCap, err)
 		}
 	})
 }

@@ -184,9 +184,10 @@ type Config struct {
 	// (cirerun.go).
 	CIRerun CIRerunConfig `toml:"ci_rerun"`
 
-	// Review configures bounded implementer <-> reviewer ping-pong behavior,
-	// including automatic pre-PR / new-head triggering and path-based
-	// security-review role routing (reviewloop.go, docs/workflow-delivery-loop.md).
+	// Review configures implementer <-> reviewer ping-pong behavior, including
+	// optional round caps, automatic pre-PR / new-head triggering, and
+	// path-based security-review role routing (reviewloop.go,
+	// docs/workflow-delivery-loop.md).
 	Review ReviewConfig `toml:"review"`
 
 	// Autoresearch configures constraint-gated pi-autoresearch campaigns
@@ -781,10 +782,14 @@ func (c Config) validateIgnoreChecks() error {
 
 const defaultReviewSecurityRole = "security-review"
 
-// ReviewConfig is [review] in config.toml: optional settings for bounded
+// ReviewConfig is [review] in config.toml: optional settings for
 // implementer <-> reviewer ping-pong loops and path-based security-review
 // role routing.
 type ReviewConfig struct {
+	// MaxRounds caps implementer <-> reviewer ping-pong rounds before
+	// escalating to needs_me. 0 (the default) means uncapped; positive values
+	// enforce a hard cap after that many rounds.
+	MaxRounds int `toml:"max_rounds"`
 	// SecurityPaths lists repository-relative glob patterns (supporting **
 	// across directories and path.Match segment wildcards, e.g. "**/auth/**",
 	// "**/iam/**", "**/.github/workflows/**", "**/migrations/**"). When any
@@ -799,6 +804,13 @@ type ReviewConfig struct {
 	// automatically invoke `review request --spawn` on a new clean head commit
 	// (default true when unset).
 	AutoTrigger *bool `toml:"auto_trigger"`
+}
+
+func (c ReviewConfig) effectiveMaxRounds() int {
+	if c.MaxRounds > 0 {
+		return c.MaxRounds
+	}
+	return defaultReviewMaxRounds
 }
 
 func (c ReviewConfig) effectiveSecurityRole() string {
@@ -889,6 +901,9 @@ func matchPathGlob(pattern, filePath string) bool {
 
 func (c Config) validateReview() error {
 	r := c.Review
+	if r.MaxRounds < 0 {
+		return fmt.Errorf("[review] max_rounds %d is negative", r.MaxRounds)
+	}
 	if r.SecurityRole != "" {
 		if strings.TrimSpace(r.SecurityRole) != r.SecurityRole || !roleNameRE.MatchString(r.SecurityRole) {
 			return fmt.Errorf("[review] invalid security_role %q (must match ^[a-z0-9][a-z0-9_-]*$)", r.SecurityRole)

@@ -10,10 +10,10 @@ design (bead description + ## Acceptance)
   ▼
 implement (role:implementer, git worktree)
   │  ▲
-  │  │  quartermaster tell (blocking findings only; capped at max_rounds)
+  │  │  quartermaster tell (blocking findings only; optional max_rounds cap)
   ▼  │
 skeptical reviewer (role:reviewer, worktree-free, head-SHA tracked)
-  │  verdict: can_merge (or escalate to needs_me at max_rounds)
+  │  verdict: can_merge (or escalate to needs_me if positive max_rounds cap is reached)
   ▼
 PR / CI / required review / merge → implementer bead closes
   │
@@ -48,23 +48,26 @@ EOF
 )"
 ```
 
-To enable automatic bounded pre-PR and new-head implementer ↔ reviewer
-ping-pong whenever the implementer settles on a new clean head commit (pre-PR
-or on an open PR), label the bead:
+To enable automatic pre-PR and new-head implementer ↔ reviewer ping-pong
+whenever the implementer settles on a new clean head commit (pre-PR or on an
+open PR), label the bead:
 
 ```sh
 bd label add task-10 review:required
 ```
 
-## Stage 2: Bounded implementer ↔ reviewer ping-pong (`quartermaster review`)
+## Stage 2: Implementer ↔ reviewer ping-pong (`quartermaster review`)
 
 Instead of pushing straight to GitHub review without a skeptical pass against
-the bead's design and acceptance criteria, run a bounded review loop using a
+the bead's design and acceptance criteria, run a review loop using a
 worktree-free `--role reviewer` (or path-escalated security-review) worker.
+Rounds are uncapped by default (`max_rounds = 0`); set a positive `[review]
+max_rounds` or pass `--max-rounds N` when you want a hard round cap.
 
 ### Automatic trigger and risk-path role routing (`[review]`)
 
-Configure optional risk-path routing in `~/.config/quartermaster/config.toml`:
+Configure optional round caps and risk-path routing in
+`~/.config/quartermaster/config.toml`:
 
 ```toml
 [roles.security-review]
@@ -73,6 +76,7 @@ brief = "reviewer"
 instructions = "Audit auth, IAM, workflow, and schema migration diffs for security and access-control regressions."
 
 [review]
+max_rounds = 0                 # default 0 (uncapped); set a positive integer to cap rounds before needs_me escalation
 auto_trigger = true            # default true; set false to emit review_needed without auto-spawning
 security_role = "security-review"  # default; falls back to "reviewer" if the role is not configured
 security_paths = [
@@ -88,7 +92,8 @@ How automatic triggering and routing work:
 - **Automatic pre-PR & new-head trigger**: when an active `role:implementer`
   bead labelled `review:required` reaches a new clean head commit (either an
   open PR head or an at-rest clean worktree with commits ahead of `base_branch`)
-  while `current_round < max_rounds`, the ticker automatically invokes
+  while uncapped (`max_rounds = 0`) or under a configured cap
+  (`current_round < max_rounds`), the ticker automatically invokes
   `quartermaster review request <bead> --head <sha> --spawn --by ticker`, gated
   by autonomy Class 3 (`dispatch`/`wake`), rolling-hour budgets, and head-SHA
   deduplication. If auto-trigger is skipped or fails (for example below Class 3,
@@ -113,10 +118,10 @@ How automatic triggering and routing work:
 
 ```sh
 # Resolve HEAD from the open PR or clean local worktree (or pass --head <40-sha>),
-# spawn a worktree-free sibling role:reviewer bead, and start round 1/2:
+# spawn a worktree-free sibling role:reviewer bead, and start round 1 (uncapped by default):
 quartermaster review request task-10 --spawn
 
-# Reuse an existing reviewer bead or customize the round cap (1..5, default 2):
+# Reuse an existing reviewer bead or set an explicit positive round cap (0 = uncapped, default 0):
 quartermaster review request task-10 --head <40-char-sha> --reviewer task-rev --max-rounds 3
 ```
 
@@ -166,11 +171,14 @@ Verdict safety invariants:
   optional polish belongs under `--later`.
 - **Stale-head protection**: a verdict must match the pending round's exact
   40-character head SHA.
-- **Automatic implementer routing**: when `verdict == cannot_merge` and
-  `current_round < max_rounds`, Quartermaster routes the numbered findings back
+- **Automatic implementer routing**: when `verdict == cannot_merge` and no
+  positive `max_rounds` cap has been reached (`max_rounds == 0` or
+  `current_round < max_rounds`), Quartermaster routes the numbered findings back
   to the implementer via `quartermaster tell` (or emits a `review_feedback`
   inbox event if the implementer worker is offline).
-- **Hard round cap and `needs_me` escalation**: when `verdict == cannot_merge`
+- **Optional round cap and `needs_me` escalation**: rounds are uncapped by
+  default (`max_rounds = 0`). When a positive `max_rounds > 0` cap is configured
+  (via `[review] max_rounds` or `--max-rounds N`) and `verdict == cannot_merge`
   at `current_round >= max_rounds`, Quartermaster stops routing back to the
   implementer, records `REVIEW ESCALATED:`, appends a structured
   `QUESTION:` / `OPTIONS:` / `CLASS: 3` note, and sets the implementer bead to
@@ -187,11 +195,12 @@ Verdict safety invariants:
   goes idle.
 - **New-head wakeups**: on each tick, if an implementer bead in
   `changes_requested` (or labelled `review:required`) advances to a new clean
-  head SHA while under `max_rounds`, `review:required` beads automatically start
-  the next bounded review round (falling back to one deduplicated
-  `review_needed` inbox event if gated/disabled), and non-`review:required`
-  active loops emit one deduplicated `review_needed` inbox event for coordinator
-  or `inbox-runner` handling without looping.
+  head SHA while uncapped (`max_rounds = 0`) or under a configured `max_rounds`
+  cap, `review:required` beads automatically start the next review round
+  (falling back to one deduplicated `review_needed` inbox event if
+  gated/disabled), and non-`review:required` active loops emit one deduplicated
+  `review_needed` inbox event for coordinator or `inbox-runner` handling without
+  looping.
 
 Inspect review-loop state at any time:
 
