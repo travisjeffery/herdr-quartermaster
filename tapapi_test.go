@@ -2477,3 +2477,227 @@ func TestTapV1LongPollRecheckCadenceAndPreEmitRevocation(t *testing.T) {
 		t.Fatalf("pre-emit revoked wait leaked event payload:\n%s", recRevoked.Body.String())
 	}
 }
+
+func TestTapV1SignalPaginationParentChildAndHyphenBeads(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
+	s.now = func() time.Time { return testUnifiedNow }
+
+	// '.' (0x2E) and '-' (0x2D) sort before '/' (0x2F), so naive joined-string
+	// filtering ("work-1.1/deploy" <= "work-1/deploy") would drop child and
+	// hyphen-extended beads across page boundaries.
+	inputs := []struct {
+		bead string
+		name string
+	}{
+		{"work-2", "alpha"},
+		{"work-1.1", "deploy"},
+		{"work-1", "beta"},
+		{"work-1-sub", "deploy"},
+		{"work-1", "alpha"},
+		{"work-1.2", "checks"},
+	}
+	for _, in := range inputs {
+		if _, _, err := emitSignal(signalEmitRequest{
+			V: qmpVersion, Bead: in.bead, Name: in.name, Value: "green", Source: signalAsserted,
+		}, nil, testUnifiedNow); err != nil {
+			t.Fatalf("emitSignal(%s/%s): %v", in.bead, in.name, err)
+		}
+	}
+
+	// Exact tuple order from listSignals(""):
+	// work-1/alpha, work-1/beta, work-1-sub/deploy, work-1.1/deploy, work-1.2/checks, work-2/alpha
+	wantOrder := []string{
+		"work-1/alpha",
+		"work-1/beta",
+		"work-1-sub/deploy",
+		"work-1.1/deploy",
+		"work-1.2/checks",
+		"work-2/alpha",
+	}
+
+	for _, pageSize := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit=%d", pageSize), func(t *testing.T) {
+			var got []string
+			cursor := ""
+			for pageNum := 0; pageNum < 10; pageNum++ {
+				target := fmt.Sprintf("/v1/signals?limit=%d", pageSize)
+				if cursor != "" {
+					target += "&cursor=" + cursor
+				}
+				rec := v1Request(s, http.MethodGet, target, testV1PeerAddr, nil)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("page %d: HTTP %d; body=%s", pageNum, rec.Code, rec.Body.String())
+				}
+				var page TapV1SignalListEnvelope
+				if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+					t.Fatal(err)
+				}
+				if len(page.Signals) == 0 || len(page.Signals) > pageSize {
+					t.Fatalf("page %d len = %d, want 1..%d", pageNum, len(page.Signals), pageSize)
+				}
+				for _, sig := range page.Signals {
+					got = append(got, sig.Bead+"/"+sig.Name)
+				}
+				if !page.HasMore {
+					if page.NextCursor != "" {
+						t.Fatalf("final page should not emit next_cursor, got %q", page.NextCursor)
+					}
+					break
+				}
+				if page.NextCursor == "" {
+					t.Fatalf("page %d has_more=true without next_cursor", pageNum)
+				}
+				cursor = page.NextCursor
+			}
+			if !slices.Equal(got, wantOrder) {
+				t.Fatalf("paginated signals = %v, want %v", got, wantOrder)
+			}
+		})
+	}
+
+	// Malformed LastKey inside an otherwise valid cursor must fail closed with 400 cursor_invalid.
+	lineage, err := s.v1ResolveLineage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bounds, err := s.v1ListCursorBounds(lineage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := s.v1CursorScope(tapIdentity{Device: testV1PeerDevice}, s.cfg, cursorStreamSignals, "addr_asc", v1FilterHash("bead="))
+	badTok, _, err := s.sealTapV1Cursor(scope, bounds, 0, "../evil/bad name", testUnifiedNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recBad := v1Request(s, http.MethodGet, "/v1/signals?cursor="+badTok, testV1PeerAddr, nil)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("bad signal LastKey = %d, want 400; body=%s", recBad.Code, recBad.Body.String())
+	}
+	if env := decodeV1Error(t, recBad); env.Error.Code != qmpCursorInvalid {
+		t.Fatalf("code = %q, want cursor_invalid", env.Error.Code)
+	}
+}
+
+func TestTapV1LongPollErrorChecksRevocationFirst(t *testing.T) {
+	t.Run("run wait error after mid-wait revocation inside throttle window returns 403", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_STATE_DIR", dir)
+
+		dlgID := "dlg-beef12345678"
+		dlgCanon := "run-g-beef12345678"
+		dlgDir := filepath.Join(dir, "delegations", dlgID)
+		if err := os.MkdirAll(dlgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sb, _ := json.Marshal(DelegationSpec{
+			Version:   delegationSchemaVersion,
+			ID:        dlgID,
+			Bead:      "work-0142",
+			Goal:      "Wait on active run",
+			CreatedAt: testUnifiedNow,
+		})
+		if err := os.WriteFile(filepath.Join(dlgDir, "spec.json"), sb, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ev1, _ := json.Marshal(DelegationEvent{At: testUnifiedNow, State: DelegationQueued})
+		if err := os.WriteFile(filepath.Join(dlgDir, "events.jsonl"), append(ev1, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var allowed atomic.Bool
+		allowed.Store(true)
+		s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
+		s.v1SSETick = 2 * time.Second // keep revocation inside the throttle window
+		s.tapPolicy = func() (TapConfig, error) {
+			if allowed.Load() {
+				return TapConfig{Enabled: true, Devices: []string{testV1PeerDevice}}, nil
+			}
+			return TapConfig{Enabled: true, Devices: []string{testV1Peer2Device}}, nil
+		}
+
+		runAfter(t, 25*time.Millisecond, func() {
+			// Revoke device AND corrupt events.jsonl so waitRunByRef returns 503 inside the 2s throttle window.
+			allowed.Store(false)
+			_ = os.WriteFile(filepath.Join(dlgDir, "events.jsonl"), []byte("{corrupt\n"), 0o600)
+		})
+
+		rec := v1Request(s, http.MethodGet, "/v1/runs/"+dlgCanon+"?wait=2s", testV1PeerAddr, nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("revoked run wait error = %d, want 403; body=%s", rec.Code, rec.Body.String())
+		}
+		if env := decodeV1Error(t, rec); env.Error.Code != qmpNotAuthorized {
+			t.Fatalf("code = %q, want not_authorized", env.Error.Code)
+		}
+		texts := readJournalTexts(t)
+		if len(texts) == 0 || !strings.HasPrefix(texts[len(texts)-1], "TAP REFUSED: ") {
+			t.Fatalf("expected TAP REFUSED: in journal, got %v", texts)
+		}
+	})
+
+	t.Run("events wait error after mid-wait revocation inside throttle window returns 403", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_STATE_DIR", dir)
+
+		if _, err := eventLogAppend(qmpEvent{
+			Kind: qmpEventSignalSet, At: testUnifiedNow,
+			Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000001"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var allowed atomic.Bool
+		allowed.Store(true)
+		s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
+		s.now = func() time.Time { return testUnifiedNow }
+		s.v1SSETick = 2 * time.Second // keep revocation inside the throttle window
+		s.tapPolicy = func() (TapConfig, error) {
+			if allowed.Load() {
+				return TapConfig{Enabled: true, Devices: []string{testV1PeerDevice}}, nil
+			}
+			return TapConfig{Enabled: true, Devices: []string{testV1Peer2Device}}, nil
+		}
+
+		recInit := v1Request(s, http.MethodGet, "/v1/events", testV1PeerAddr, nil)
+		if recInit.Code != http.StatusOK {
+			t.Fatalf("init poll = %d %s", recInit.Code, recInit.Body.String())
+		}
+		var initPage TapV1EventPage
+		if err := json.Unmarshal(recInit.Body.Bytes(), &initPage); err != nil {
+			t.Fatal(err)
+		}
+
+		runAfter(t, 25*time.Millisecond, func() {
+			// Revoke device AND bump epoch so waitEventLogScoped returns 410 cursor_expired inside the 2s throttle window.
+			allowed.Store(false)
+			metaPath := filepath.Join(dir, "events", "meta.json")
+			raw, err := os.ReadFile(metaPath)
+			if err != nil {
+				return
+			}
+			var meta eventLogMeta
+			if err := json.Unmarshal(raw, &meta); err != nil {
+				return
+			}
+			meta.Epoch += "-bumped"
+			updated, _ := json.Marshal(meta)
+			_ = os.WriteFile(metaPath, updated, 0o600)
+			_, _ = eventLogAppend(qmpEvent{
+				Kind: qmpEventSignalSet, At: testUnifiedNow.Add(time.Second),
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000002"},
+			})
+		})
+
+		rec := v1Request(s, http.MethodGet, "/v1/events?cursor="+initPage.NextCursor+"&wait=2s", testV1PeerAddr, nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("revoked events wait error = %d, want 403; body=%s", rec.Code, rec.Body.String())
+		}
+		if env := decodeV1Error(t, rec); env.Error.Code != qmpNotAuthorized {
+			t.Fatalf("code = %q, want not_authorized", env.Error.Code)
+		}
+		texts := readJournalTexts(t)
+		if len(texts) == 0 || !strings.HasPrefix(texts[len(texts)-1], "TAP REFUSED: ") {
+			t.Fatalf("expected TAP REFUSED: in journal, got %v", texts)
+		}
+	})
+}

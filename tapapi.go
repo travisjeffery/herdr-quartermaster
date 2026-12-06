@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -853,6 +854,13 @@ func (s *tapServer) handleV1RunGet(w http.ResponseWriter, r *http.Request, rawID
 		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 			return
 		}
+		if r.Context().Err() == nil && tapV1QMPCode(err) != qmpNotAuthorized {
+			if reason, ok := s.authenticateV1For(r, ident.Device, revGen); !ok {
+				s.journalRefusal("", reason)
+				writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, nil, "%s", reason))
+				return
+			}
+		}
 		writeTapV1Error(w, err)
 		return
 	}
@@ -1339,6 +1347,16 @@ func (s *tapServer) handleV1EventsWait(w http.ResponseWriter, r *http.Request, e
 	}
 	page, timedOut, err := waitEventLogScoped(r.Context(), req, waitDur, s.v1ThrottledRecheckAuthFor(r, expectedDevice, scope.RevocationGen))
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if tapV1QMPCode(err) != qmpNotAuthorized {
+			if reason, ok := s.authenticateV1For(r, expectedDevice, scope.RevocationGen); !ok {
+				s.journalRefusal("", reason)
+				writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, nil, "%s", reason))
+				return
+			}
+		}
 		writeTapV1Error(w, err)
 		return
 	}
@@ -2110,19 +2128,26 @@ func (s *tapServer) handleV1SignalList(w http.ResponseWriter, r *http.Request, i
 	}
 	scope := s.v1CursorScope(ident, tapCfg, cursorStreamSignals, "addr_asc", v1FilterHash("bead="+bead))
 
-	var afterAddr string
+	var (
+		hasAfter  bool
+		afterBead string
+		afterName string
+	)
 	if curTok := strings.TrimSpace(params["cursor"]); curTok != "" {
 		payload, oerr := s.openTapV1Cursor(curTok, scope, bounds, now)
 		if oerr != nil {
 			writeTapV1Error(w, oerr)
 			return
 		}
-		if payload.LastKey == "" || !strings.Contains(payload.LastKey, "/") {
+		b, n, perr := parseSignalAddr(payload.LastKey)
+		if perr != nil {
 			writeTapV1QMPError(w, qmpErr(qmpCursorInvalid, map[string]any{"field": "cursor"},
 				"cursor is malformed or invalid for signals"))
 			return
 		}
-		afterAddr = payload.LastKey
+		hasAfter = true
+		afterBead = b
+		afterName = n
 	}
 
 	records, err := listSignals(bead)
@@ -2132,7 +2157,7 @@ func (s *tapServer) handleV1SignalList(w http.ResponseWriter, r *http.Request, i
 	}
 	items := make([]TapV1Signal, 0, len(records))
 	for _, rec := range records {
-		if afterAddr != "" && rec.Addr() <= afterAddr {
+		if hasAfter && cmp.Or(strings.Compare(rec.Bead, afterBead), strings.Compare(rec.Name, afterName)) <= 0 {
 			continue
 		}
 		items = append(items, TapV1Signal{
