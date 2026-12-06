@@ -65,14 +65,33 @@ func (t Ticker) nudgePiCoordinator(st *TickerState, coord Agent, now time.Time) 
 		// Unknown identity is not permission to type into a terminal.
 		return nil
 	}
+	// Reload read-only operator preferences/policy fresh from disk on every
+	// coordinator wakeup pass; fail closed and freeze the nudge watermark if
+	// preferences are unreadable, malformed, or disappear after being loaded.
+	prefs, err := reloadOperatorPrefsForRun(now, operatorPrefsLoadOpts{
+		RequireConfigIfPreviouslyLoaded: strings.TrimSpace(t.cfg.Repo) != "",
+		SyncCoordinatorDir:              true,
+	})
+	if err != nil {
+		if t.log != nil {
+			t.log.Printf("coordinator operator preferences failed closed: %v", err)
+		}
+		return nil
+	}
+	effectiveCfg := t.cfg
+	if prefs.HasConfig {
+		effectiveCfg = prefs.Config
+	}
 	events, err := readInbox()
 	if err != nil {
-		t.log.Printf("coordinator inbox: %v", err)
+		if t.log != nil {
+			t.log.Printf("coordinator inbox: %v", err)
+		}
 		return nil
 	}
 	latest := st.LastNudge
 	for _, e := range events {
-		if t.cfg.suppressInteractiveNudgeFor(e) {
+		if effectiveCfg.suppressInteractiveNudgeFor(e) {
 			continue
 		}
 		if e.At.After(latest) && !e.At.After(now) {
