@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2723,6 +2724,40 @@ func TestMCPRunCancelL1ParityCanonicalIDAndOwnership(t *testing.T) {
 	if corruptErr.Error.Code != qmpUnavailable {
 		t.Fatalf("corrupt run cancel code = %q, want unavailable", corruptErr.Error.Code)
 	}
+
+	// Symlinked spec.json is rejected strictly via readRegularFileStrict.
+	symDelegDir := filepath.Join(stateDir, "delegations", "dlg-beefcafe1234")
+	if err := os.MkdirAll(symDelegDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetSpec := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(targetSpec, []byte(`{"version":1,"id":"dlg-beefcafe1234","goal":"x","created_by":"desk","created_at":"2026-12-06T04:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetSpec, filepath.Join(symDelegDir, "spec.json")); err != nil {
+		t.Fatal(err)
+	}
+	symErr := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-symlink", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": "run-g-beefcafe1234", "idempotency_key": "c-sym-1",
+	})))
+	if symErr.Error.Code != qmpUnavailable {
+		t.Fatalf("symlinked spec.json cancel code = %q, want unavailable", symErr.Error.Code)
+	}
+
+	// Case-insensitive operator-creator protection (mixed-case cfg.Operator and legacy alias).
+	for idx, opCreator := range []string{"ALICE", "Alice", strings.ToLower(legacyOperatorAlias), "HUMAN", "Operator"} {
+		dOp, cerr := CreateDelegation(DelegationRequest{Goal: "Op run " + opCreator, Bead: "work-0142", CreatedBy: opCreator}, now)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		dOpID, _ := CanonicalDelegationRunID(dOp.ID)
+		errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, 900+idx, mcpProtocolVersion, "qm_run_cancel", map[string]any{
+			"v": 1, "run_id": dOpID, "idempotency_key": "c-opcase-" + opCreator,
+		})))
+		if errEnv.Error.Code != qmpNotAuthorized {
+			t.Fatalf("coordinator canceling operator creator %q got %q, want not_authorized", opCreator, errEnv.Error.Code)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2800,6 +2835,43 @@ func TestMCPRunReplyCoordinatorFloorsCanonicalIDAndRedaction(t *testing.T) {
 	})))
 	if badSummary.Error.Code != qmpInvalidResult || badSummary.Error.Details["floor"] != runFloorSummary {
 		t.Fatalf("placeholder summary got %+v, want invalid_result(summary)", badSummary.Error)
+	}
+	// Regression: blank/whitespace beads in prose done reply MUST NOT bypass done_names_work floor,
+	// and null elements in beads arrays MUST be rejected with -32602 while leaving delegation open.
+	for _, blankBeads := range [][]string{{""}, {"   "}, {"", " \t "}} {
+		blankRes := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-blank-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
+			"v": 1, "run_id": runID, "status": "done",
+			"summary": "Completed the work cleanly and verified all tests.",
+			"beads":   blankBeads,
+		})))
+		if blankRes.Error.Code != qmpInvalidResult || blankRes.Error.Details["floor"] != runFloorDoneNamesWork {
+			t.Fatalf("blank prose beads %q got %+v, want invalid_result(done_names_work)", blankBeads, blankRes.Error)
+		}
+	}
+	nullProseBeads := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-null-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID, "status": "done",
+		"summary": "Completed the work cleanly and verified all tests.",
+		"beads":   []any{nil},
+	}))
+	if nullProseBeads.Error == nil || nullProseBeads.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("beads=[null] got resp=%s err=%+v, want -32602", string(nullProseBeads.Result), nullProseBeads.Error)
+	}
+	nullResultBeads := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-null-res-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID,
+		"result": map[string]any{
+			"outcome": "done",
+			"summary": "Completed the work cleanly and verified all tests.",
+			"beads":   []any{nil},
+		},
+	}))
+	if nullResultBeads.Error == nil || nullResultBeads.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("result.beads=[null] got resp=%s err=%+v, want -32602", string(nullResultBeads.Result), nullResultBeads.Error)
+	}
+	// Verify delegation is still open (parked) and desk was never woken.
+	stillOpen, err := GetDelegation(d.ID)
+	if err != nil || stillOpen.Terminal || wokeCount != 0 {
+		t.Fatalf("floor/null refusals must leave delegation open without waking desk: state=%q term=%v woke=%d err=%v",
+			stillOpen.State, stillOpen.Terminal, wokeCount, err)
 	}
 	badVerified := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-floor-ver", mcpProtocolVersion, "qm_run_reply", map[string]any{
 		"v": 1, "run_id": runID,
@@ -3166,6 +3238,13 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 	if sigCoordNoBead.Error == nil || sigCoordNoBead.Error.Code != mcpErrInvalidParams {
 		t.Fatalf("coordinator qm_signal_emit without bead got %+v, want -32602", sigCoordNoBead.Error)
 	}
+	// Null element in evidence array fails with -32602.
+	sigNullEv := mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-nullev", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+		"v": 1, "name": "deploy", "value": "verified", "evidence": []any{nil},
+	}))
+	if sigNullEv.Error == nil || sigNullEv.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("signal evidence=[null] got %+v, want -32602", sigNullEv.Error)
+	}
 
 	// --- Leases ---
 	// 2. Worker A acquires iac:staging with scoped idempotency_key.
@@ -3290,12 +3369,35 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 		t.Fatalf("worker B re-acquire unexpected: %+v", lEnvB)
 	}
 
-	// Invalid TTL (0 or <60s) fails with invalid_request.
-	badTTL := mcpDecodeDomainError(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "lse-bad-ttl", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
-		"v": 1, "resource": "iac:ttltest", "ttl_seconds": 0,
-	})))
-	if badTTL.Error.Code != qmpInvalidRequest {
-		t.Fatalf("ttl_seconds=0 code = %q, want invalid_request", badTTL.Error.Code)
+	// Invalid and int64-overflowing TTLs fail with invalid_request on both acquire and renew
+	// without wrapping time.Duration into the valid 60s..24h window or persisting corrupt lease.json.
+	for _, badSec := range []int64{
+		0, -1, 59, 86401,
+		5534023222200,  // overflows int64 * time.Second into ~+87.13s
+		-1844674407300, // underflows int64 * time.Second into ~+70.96s
+		math.MaxInt64,
+		math.MinInt64,
+	} {
+		badAcq := mcpDecodeDomainError(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "lse-bad-ttl", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
+			"v": 1, "resource": "iac:ttltest", "ttl_seconds": badSec,
+		})))
+		if badAcq.Error.Code != qmpInvalidRequest {
+			t.Fatalf("acquire ttl_seconds=%d code = %q, want invalid_request", badSec, badAcq.Error.Code)
+		}
+		badRen := mcpDecodeDomainError(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "lse-bad-ren-ttl", mcpProtocolVersion, "qm_lease_renew", map[string]any{
+			"v": 1, "lease_id": lEnvB.Lease.ID, "ttl_seconds": badSec,
+		})))
+		if badRen.Error.Code != qmpInvalidRequest {
+			t.Fatalf("renew ttl_seconds=%d code = %q, want invalid_request", badSec, badRen.Error.Code)
+		}
+	}
+	// Verify iac:ttltest was never created and lEnvB's lease TTL was untouched.
+	if _, err := showLease("iac:ttltest"); err == nil {
+		t.Fatal("invalid/overflowing ttl_seconds must not persist a lease")
+	}
+	stillB, err := showLease("iac:staging")
+	if err != nil || stillB.TTLSeconds != 600 || !stillB.ExpiresAt.Equal(lEnvB.Lease.ExpiresAt) {
+		t.Fatalf("overflowing renew mutated lease: got=%+v want=%+v err=%v", stillB, lEnvB.Lease, err)
 	}
 
 	// Coordinator manages leases on explicit bead and requires bead parameter.

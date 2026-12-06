@@ -12,7 +12,6 @@ import (
 	"io"
 	"io/fs"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -2643,30 +2642,56 @@ func sanitizeMCPKeyConflict(op, clientKey string, err error) error {
 }
 
 // inspectRunCreator strictly reads only a run's immutable spec.json or job.json
-// without creating files or reading events.jsonl, returning (creator, exists, err).
+// using checkStrictRunDir + readRegularFileStrict (refusing symlinks, special
+// files, and oversized specs without creating files or reading events.jsonl),
+// returning (creator, exists, err).
 func inspectRunCreator(stateRoot string, ref WorkRunRef) (string, bool, error) {
+	var storeDir, runDir, specPath, relFile string
 	switch ref.Store {
 	case WorkRunStoreDelegations:
-		b, err := os.ReadFile(filepath.Join(stateRoot, "delegations", ref.NativeID, "spec.json"))
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", false, nil
-		}
-		if err != nil {
-			return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification could not be read")
-		}
+		storeDir = filepath.Join(stateRoot, "delegations")
+		runDir = filepath.Join(storeDir, ref.NativeID)
+		specPath = filepath.Join(runDir, "spec.json")
+		relFile = filepath.Join(ref.NativeID, "spec.json")
+	case WorkRunStoreJobs:
+		storeDir = filepath.Join(stateRoot, "jobs")
+		runDir = filepath.Join(storeDir, ref.NativeID)
+		specPath = filepath.Join(runDir, "job.json")
+		relFile = filepath.Join(ref.NativeID, "job.json")
+	default:
+		return "", false, nil
+	}
+
+	storeExists, err := checkStrictRunDir(storeDir, ref.Store, ref.CanonicalID, ref.NativeID)
+	if err != nil {
+		return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run store directory is corrupt or non-directory")
+	}
+	if !storeExists {
+		return "", false, nil
+	}
+	dirExists, err := checkStrictRunDir(runDir, ref.Store, ref.CanonicalID, ref.NativeID)
+	if err != nil {
+		return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run directory is corrupt or non-directory")
+	}
+	if !dirExists {
+		return "", false, nil
+	}
+	b, specExists, err := readRegularFileStrict(specPath, workRunMaxSpecBytes, ref.Store, ref.CanonicalID, ref.NativeID, relFile)
+	if err != nil {
+		return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification could not be read")
+	}
+	if !specExists {
+		return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification is missing")
+	}
+
+	switch ref.Store {
+	case WorkRunStoreDelegations:
 		var spec DelegationSpec
 		if json.Unmarshal(b, &spec) != nil || spec.Version != delegationSchemaVersion || spec.ID != ref.NativeID {
 			return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification is corrupt")
 		}
 		return strings.TrimSpace(spec.CreatedBy), true, nil
 	case WorkRunStoreJobs:
-		b, err := os.ReadFile(filepath.Join(stateRoot, "jobs", ref.NativeID, "job.json"))
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", false, nil
-		}
-		if err != nil {
-			return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification could not be read")
-		}
 		var spec JobSpec
 		if json.Unmarshal(b, &spec) != nil || spec.Version != jobSchemaVersion || spec.ID != ref.NativeID {
 			return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification is corrupt")
@@ -2678,6 +2703,39 @@ func inspectRunCreator(stateRoot string, ref WorkRunRef) (string, bool, error) {
 	default:
 		return "", false, nil
 	}
+}
+
+func isMCPOperatorCreator(cfg Config, creator string) bool {
+	creator = strings.TrimSpace(creator)
+	if creator == "" {
+		return false
+	}
+	if cfg.isOperator(creator) {
+		return true
+	}
+	for _, op := range []string{defaultOperatorName, "operator", legacyOperatorAlias, cfg.operatorName(), strings.TrimSpace(cfg.Operator)} {
+		if op != "" && strings.EqualFold(creator, op) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateNoNullArrayElements(raw json.RawMessage, field string) *mcpRPCError {
+	var elems []json.RawMessage
+	if err := json.Unmarshal(raw, &elems); err != nil {
+		return &mcpRPCError{Code: mcpErrInvalidParams, Message: fmt.Sprintf("%s must be an array", field)}
+	}
+	for i, el := range elems {
+		if bytes.Equal(bytes.TrimSpace(el), []byte("null")) {
+			return &mcpRPCError{
+				Code:    mcpErrInvalidParams,
+				Message: fmt.Sprintf("parameter %q must not contain null", fmt.Sprintf("%s[%d]", field, i)),
+				Data:    map[string]any{"field": fmt.Sprintf("%s[%d]", field, i)},
+			}
+		}
+	}
+	return nil
 }
 
 func validateExactNestedObject(raw json.RawMessage, allowed map[string]bool, prefix string, allowBy bool) *mcpRPCError {
@@ -2883,7 +2941,7 @@ func (s *mcpServer) toolRunCancel(ctx context.Context, raw json.RawMessage, keys
 					"desk profile may only cancel its own runs")
 			}
 		case mcpProfileKindCoordinator:
-			if s.cfg.isOperator(creator) || s.cfg.isOperator(strings.ToLower(creator)) {
+			if isMCPOperatorCreator(s.cfg, creator) {
 				s.journalScopeDenied("", "qm_run_cancel", "operator run cancel refused")
 				return nil, nil, qmpErr(qmpNotAuthorized, map[string]any{"reason": "operator_run_protected"},
 					"coordinator profile cannot cancel operator-created runs")
@@ -2978,6 +3036,13 @@ func validateMCPRunResultRaw(raw json.RawMessage) *mcpRPCError {
 		}
 		return nil
 	}
+	for _, strArrField := range []string{"beads", "open_decisions", "next"} {
+		if arrRaw, ok := fields[strArrField]; ok {
+			if rpcErr := validateNoNullArrayElements(arrRaw, "result."+strArrField); rpcErr != nil {
+				return rpcErr
+			}
+		}
+	}
 	if rpcErr := checkArrayObjs("changes", mcpRunChangeAllowedKeys, false); rpcErr != nil {
 		return rpcErr
 	}
@@ -3016,6 +3081,11 @@ func (s *mcpServer) toolRunReply(raw json.RawMessage, keys map[string]json.RawMe
 	}
 	if hasResult {
 		if rpcErr := validateMCPRunResultRaw(in.Result); rpcErr != nil {
+			return nil, rpcErr, nil
+		}
+	}
+	if beadsRaw, hasBeads := keys["beads"]; hasBeads {
+		if rpcErr := validateNoNullArrayElements(beadsRaw, "beads"); rpcErr != nil {
 			return nil, rpcErr, nil
 		}
 	}
@@ -3122,11 +3192,14 @@ func (s *mcpServer) toolRunReply(raw json.RawMessage, keys map[string]json.RawMe
 				return nil, nil, mapDelegationWriteError(ref.CanonicalID, d, err)
 			}
 		case DelegationDone, DelegationBlocked, DelegationNeedsTJ:
-			floors := checkRunResultFloors(RunResult{Outcome: st, Summary: in.Summary, Beads: in.Beads, Error: in.Error})
-			if floors != nil {
+			norm, nerr := normalizeRunResult(RunResult{Outcome: st, Summary: in.Summary, Beads: in.Beads, Error: in.Error})
+			if nerr != nil {
+				return nil, nil, rejectReply(cur, nerr, st, actor, false)
+			}
+			if floors := checkRunResultFloors(norm); floors != nil {
 				return nil, nil, rejectReply(cur, floors, st, actor, false)
 			}
-			d, err = ReplyDelegation(ref.NativeID, DelegationReply{State: st, Summary: in.Summary, Beads: in.Beads, Error: in.Error, By: actor}, now, deskReplyHook(now, &ev))
+			d, err = ReplyDelegation(ref.NativeID, DelegationReply{State: norm.Outcome, Summary: norm.Summary, Beads: norm.Beads, Error: norm.Error, By: actor}, now, deskReplyHook(now, &ev))
 			if err != nil {
 				return nil, nil, mapDelegationWriteError(ref.CanonicalID, d, err)
 			}
@@ -3373,6 +3446,11 @@ func (s *mcpServer) toolSignalEmit(raw json.RawMessage, keys map[string]json.Raw
 			return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
 		}
 	}
+	if evRaw, hasEv := keys["evidence"]; hasEv {
+		if rpcErr := validateNoNullArrayElements(evRaw, "evidence"); rpcErr != nil {
+			return nil, rpcErr, nil
+		}
+	}
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
@@ -3552,6 +3630,23 @@ func (s *mcpServer) sanitizeWorkerLeaseError(toolName, leaseID string, err error
 	}
 }
 
+const (
+	mcpLeaseTTLMinSec = int64(leaseTTLMin / time.Second)
+	mcpLeaseTTLMaxSec = int64(leaseTTLMax / time.Second)
+)
+
+// validateMCPLeaseTTLSeconds bounds ttl_seconds in plain int64 space BEFORE
+// multiplying by time.Second so large positive/negative int64 values can never
+// overflow signed time.Duration into the valid 60s..24h range.
+func validateMCPLeaseTTLSeconds(ttlSec int64) (time.Duration, error) {
+	if ttlSec < mcpLeaseTTLMinSec || ttlSec > mcpLeaseTTLMaxSec {
+		return 0, qmpErr(qmpInvalidRequest,
+			map[string]any{"field": "ttl_seconds", "min": mcpLeaseTTLMinSec, "max": mcpLeaseTTLMaxSec},
+			"ttl_seconds %d is outside %d to %d", ttlSec, mcpLeaseTTLMinSec, mcpLeaseTTLMaxSec)
+	}
+	return time.Duration(ttlSec) * time.Second, nil
+}
+
 func (s *mcpServer) toolLeaseAcquire(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
 	var in struct {
 		V              *int   `json:"v"`
@@ -3581,7 +3676,7 @@ func (s *mcpServer) toolLeaseAcquire(raw json.RawMessage, keys map[string]json.R
 	}
 	ttlSec := int64(leaseTTLDefault / time.Second)
 	if _, hasTTL := keys["ttl_seconds"]; hasTTL {
-		if err := checkLeaseTTL(time.Duration(in.TTLSeconds) * time.Second); err != nil {
+		if _, err := validateMCPLeaseTTLSeconds(in.TTLSeconds); err != nil {
 			return nil, nil, err
 		}
 		ttlSec = in.TTLSeconds
@@ -3661,8 +3756,9 @@ func (s *mcpServer) toolLeaseRenew(raw json.RawMessage, keys map[string]json.Raw
 	}
 	var ttl time.Duration
 	if _, hasTTL := keys["ttl_seconds"]; hasTTL {
-		ttl = time.Duration(in.TTLSeconds) * time.Second
-		if err := checkLeaseTTL(ttl); err != nil {
+		var err error
+		ttl, err = validateMCPLeaseTTLSeconds(in.TTLSeconds)
+		if err != nil {
 			return nil, nil, err
 		}
 	}
