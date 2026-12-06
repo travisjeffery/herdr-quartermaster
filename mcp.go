@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -462,9 +463,13 @@ func isJSONObjectRaw(raw json.RawMessage) bool {
 // MCP Server
 
 type mcpServerConfig struct {
-	Cfg                 Config
-	Profile             mcpProfile
-	ServerVersion       string
+	Cfg           Config
+	Profile       mcpProfile
+	ServerVersion string
+	// StateDir optionally overrides the workrun store root for offline fixture
+	// tests. Events, cards, signals, and leases resolve QUARTERMASTER_STATE_DIR
+	// via stateDir(); leave StateDir empty in live CLI mode so every store
+	// shares stateDir().
 	StateDir            string
 	InstallationLineage string
 	Now                 func() time.Time
@@ -776,21 +781,23 @@ func (s *mcpServer) HandleLine(ctx context.Context, line []byte) ([]byte, bool) 
 
 	var rpcVer string
 	if err := json.Unmarshal(top["jsonrpc"], &rpcVer); err != nil || rpcVer != "2.0" {
-		if !hasID {
-			return nil, false
+		errID := json.RawMessage("null")
+		if hasID {
+			errID = idRaw
 		}
-		return s.encodeError(idRaw, mcpErrInvalidRequest, `jsonrpc must be "2.0"`, nil), true
+		return s.encodeError(errID, mcpErrInvalidRequest, `jsonrpc must be "2.0"`, nil), true
 	}
 
 	var method string
 	if rawMethod, ok := top["method"]; !ok || json.Unmarshal(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
-		if !hasID {
-			return nil, false
+		errID := json.RawMessage("null")
+		if hasID {
+			errID = idRaw
 		}
-		return s.encodeError(idRaw, mcpErrInvalidRequest, "method must be a non-empty string", nil), true
+		return s.encodeError(errID, mcpErrInvalidRequest, "method must be a non-empty string", nil), true
 	}
 
-	// Notifications carry no id and receive no response.
+	// Well-formed JSON-RPC 2.0 notifications carry no id and receive no response.
 	if !hasID {
 		return nil, false
 	}
@@ -1158,25 +1165,58 @@ func (s *mcpServer) toolRunGet(raw json.RawMessage, keys map[string]json.RawMess
 	}
 
 	opts := s.workRunOptions()
-	// Canonical run_id ONLY (rejects bare dlg-*, 64-hex, and short prefixes before disk access).
-	if opts.BeadScope != "" {
-		unscoped := opts
-		unscoped.BeadScope = ""
-		env, err := GetRunCanonical(in.RunID, unscoped)
-		if err != nil {
-			return nil, nil, err
-		}
-		if env.Bead != opts.BeadScope {
-			s.journalScopeDenied(opts.BeadScope, "qm_run_get", "cross-bead run access refused")
-			return nil, nil, qmpErr(qmpNotFound, nil, "run %s not found", env.RunID)
-		}
-		return env, nil, nil
-	}
+	// Canonical run_id ONLY with opts.BeadScope intact so workrun.go enforces
+	// scope BEFORE reading foreign events.jsonl or holds (zero corruption oracle).
 	env, err := GetRunCanonical(in.RunID, opts)
 	if err != nil {
+		if opts.BeadScope != "" {
+			if qe, ok := asQMPError(err); ok && qe.Code == qmpNotFound {
+				if ref, perr := ParseCanonicalRunID(in.RunID); perr == nil && isForeignRunSpec(opts.StateDir, ref, opts.BeadScope) {
+					s.journalScopeDenied(opts.BeadScope, "qm_run_get", "cross-bead run access refused")
+				}
+			}
+		}
 		return nil, nil, err
 	}
 	return env, nil, nil
+}
+
+// isForeignRunSpec performs a best-effort spec-only check (never reading
+// events.jsonl or holds, never following symlinks, and never overriding
+// not_found) solely to journal internal SCOPE_DENIED on cross-bead qm_run_get.
+func isForeignRunSpec(stateRoot string, ref WorkRunRef, ownBead string) bool {
+	if ownBead == "" {
+		return false
+	}
+	if stateRoot == "" {
+		stateRoot = stateDir()
+	}
+	switch ref.Store {
+	case WorkRunStoreDelegations:
+		path := filepath.Join(stateRoot, "delegations", ref.NativeID, "spec.json")
+		raw, exists, err := readRegularFileStrict(path, workRunMaxSpecBytes, WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json")
+		if err != nil || !exists {
+			return false
+		}
+		var spec DelegationSpec
+		if json.Unmarshal(bytes.TrimSpace(raw), &spec) != nil {
+			return false
+		}
+		return spec.ID == ref.NativeID && spec.Bead != ownBead
+	case WorkRunStoreJobs:
+		path := filepath.Join(stateRoot, "jobs", ref.NativeID, "job.json")
+		raw, exists, err := readRegularFileStrict(path, workRunMaxSpecBytes, WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json")
+		if err != nil || !exists {
+			return false
+		}
+		var spec JobSpec
+		if json.Unmarshal(bytes.TrimSpace(raw), &spec) != nil {
+			return false
+		}
+		return spec.ID == ref.NativeID && spec.Request.Target != ownBead
+	default:
+		return false
+	}
 }
 
 // 2. qm_run_list
@@ -1249,13 +1289,33 @@ func (s *mcpServer) toolEventsPoll(raw json.RawMessage) (any, *mcpRPCError, erro
 		limit = *in.Limit
 	}
 
-	beadFilter := strings.TrimSpace(in.Bead)
+	// Validate filter syntax before authorization checks so invalid bead/kind/audience
+	// syntax consistently returns invalid_request across all MCP tools.
+	filter, err := validateEventFilter(EventFilter{
+		Kinds:     in.Kinds,
+		Audiences: in.Audiences,
+		Bead:      in.Bead,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
 	if s.profile.BeadScope != "" {
-		if beadFilter != "" && beadFilter != s.profile.BeadScope {
+		if filter.Bead != "" && filter.Bead != s.profile.BeadScope {
 			s.journalScopeDenied(s.profile.BeadScope, "qm_events_poll", "cross-bead event poll refused")
 			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
 		}
-		beadFilter = s.profile.BeadScope
+		if slices.Contains(filter.Audiences, "device") {
+			s.journalScopeDenied(s.profile.BeadScope, "qm_events_poll", "device audience event poll refused")
+			return nil, nil, qmpErr(qmpNotAuthorized, nil, "device audience is not authorized for worker profiles")
+		}
+		for _, k := range filter.Kinds {
+			if strings.HasPrefix(k, "notify.") {
+				s.journalScopeDenied(s.profile.BeadScope, "qm_events_poll", "notify.* event poll refused")
+				return nil, nil, qmpErr(qmpNotAuthorized, nil, "notify.* events are not authorized for worker profiles")
+			}
+		}
+		filter.Bead = s.profile.BeadScope
 	}
 
 	proj := "worker"
@@ -1273,17 +1333,19 @@ func (s *mcpServer) toolEventsPoll(raw json.RawMessage) (any, *mcpRPCError, erro
 		Sort:        "seq_asc",
 	}
 
-	page, err := pollEventLogScoped(ScopedEventPollRequest{
-		Scope: scope,
-		Filter: EventFilter{
-			Kinds:     in.Kinds,
-			Audiences: in.Audiences,
-			Bead:      beadFilter,
-		},
+	pollReq := ScopedEventPollRequest{
+		Scope:  scope,
+		Filter: filter,
 		Cursor: strings.TrimSpace(in.Cursor),
 		Limit:  limit,
 		Now:    s.now(),
-	})
+	}
+	var page ScopedEventPage
+	if s.profile.BeadScope != "" {
+		page, err = pollWorkerEventLogScoped(pollReq)
+	} else {
+		page, err = pollEventLogScoped(pollReq)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1296,6 +1358,174 @@ func (s *mcpServer) toolEventsPoll(raw json.RawMessage) (any, *mcpRPCError, erro
 		page.Events[i].Text = red.scrubText(page.Events[i].Text)
 	}
 	return page, nil, nil
+}
+
+// isWorkerSafeEvent reports whether ev may be disclosed to a single-bead worker
+// profile. Fleet device notifications (audience "device" or kind "notify.*")
+// may carry multi-bead NotifyEnvelope payloads under Subject.Bead=Items[0].Bead
+// and are always excluded from worker streams.
+func isWorkerSafeEvent(ev qmpEvent) bool {
+	if slices.Contains(ev.Audience, "device") {
+		return false
+	}
+	if strings.HasPrefix(ev.Kind, "notify.") {
+		return false
+	}
+	return true
+}
+
+// pollWorkerEventLogScoped mirrors pollEventLogScopedWithBounds using the
+// existing eventlog.go cursor primitives while filtering out device/notify.*
+// events inside the pagination loop so worker pages never leak multi-bead
+// notifications or break cursor pagination.
+func pollWorkerEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC()
+
+	limit := req.Limit
+	if limit == 0 {
+		limit = eventLogScopedDefaultLimit
+	}
+	if limit < 1 || limit > eventLogScopedMaxLimit {
+		return ScopedEventPage{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "limit", "max": eventLogScopedMaxLimit},
+			"limit %d: want 1 to %d", limit, eventLogScopedMaxLimit)
+	}
+	filter, err := validateEventFilter(req.Filter)
+	if err != nil {
+		return ScopedEventPage{}, err
+	}
+	scope := req.Scope
+	if scope.PrincipalID == "" || scope.Bead == "" {
+		return ScopedEventPage{}, qmpErr(qmpNotAuthorized, nil, "missing worker caller scope")
+	}
+	if filter.Bead != "" && filter.Bead != scope.Bead {
+		return ScopedEventPage{}, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
+	}
+	filter.Bead = scope.Bead
+	if scope.StreamKind == "" {
+		scope.StreamKind = cursorStreamEvents
+	}
+	if scope.Sort == "" {
+		scope.Sort = "seq_asc"
+	}
+	if scope.Projection == "" {
+		scope.Projection = "worker"
+	}
+	scope.FilterHash = filter.filterHash()
+
+	key := req.Key
+	if len(key) == 0 {
+		k, kerr := loadEventCursorKey()
+		if kerr == nil {
+			key = k
+		} else if !errors.Is(kerr, fs.ErrNotExist) {
+			return ScopedEventPage{}, qmpErr(qmpUnavailable, nil, "cursor key unreadable")
+		}
+	}
+
+	initSnap, err := readEventLogBounds()
+	if err != nil {
+		return ScopedEventPage{}, qmpErr(qmpUnavailable, nil, "could not read event log")
+	}
+	hasCursor := strings.TrimSpace(req.Cursor) != ""
+	if (!initSnap.HasMeta || len(key) == 0) && !req.ReadOnly && !hasCursor {
+		meta, createdKey, merr := ensureEventLogMetaAndKey()
+		if merr != nil {
+			return ScopedEventPage{}, qmpErr(qmpUnavailable, nil, "could not initialize event cursor state")
+		}
+		if !initSnap.HasMeta {
+			initSnap.Meta = meta
+			initSnap.HasMeta = true
+		}
+		if len(key) == 0 {
+			key = createdKey
+		}
+	}
+
+	bounds := EventCursorBounds{
+		Lineage:   initSnap.Meta.Lineage,
+		Epoch:     initSnap.Meta.Epoch,
+		FloorSeq:  initSnap.FloorSeq,
+		HighWater: initSnap.LatestSeq,
+	}
+
+	var startAfter int64
+	if hasCursor {
+		p, oerr := openEventCursor(key, req.Cursor, scope, bounds, now)
+		if oerr != nil {
+			return ScopedEventPage{}, oerr
+		}
+		startAfter = p.LastPos
+	}
+
+	snap, err := readEventLogSnapshot(startAfter)
+	if err != nil {
+		return ScopedEventPage{}, qmpErr(qmpUnavailable, nil, "could not read event log")
+	}
+	if !snap.HasMeta && initSnap.HasMeta {
+		snap.Meta = initSnap.Meta
+		snap.HasMeta = true
+	}
+	bounds = EventCursorBounds{
+		Lineage:   snap.Meta.Lineage,
+		Epoch:     snap.Meta.Epoch,
+		FloorSeq:  snap.FloorSeq,
+		HighWater: snap.LatestSeq,
+	}
+	if hasCursor && bounds.FloorSeq > 1 && startAfter < bounds.FloorSeq-1 {
+		return ScopedEventPage{}, qmpErr(qmpCursorExpired, map[string]any{"resnapshot_required": true},
+			"cursor is expired or older than retained history; fetch a fresh scoped snapshot and resume after that cut")
+	}
+
+	events := make([]ScopedEvent, 0, min(limit, len(snap.Events)))
+	hasMore := false
+	var lastEmittedSeq int64
+	var lastEmittedID string
+	for _, ev := range snap.Events {
+		if ev.Seq <= startAfter {
+			continue
+		}
+		if !isWorkerSafeEvent(ev) || !filter.matches(ev) {
+			continue
+		}
+		if len(events) < limit {
+			events = append(events, toScopedEvent(ev))
+			lastEmittedSeq = ev.Seq
+			lastEmittedID = ev.ID
+		} else {
+			hasMore = true
+			break
+		}
+	}
+
+	nextPos := snap.LatestSeq
+	nextKey := ""
+	if hasMore && len(events) > 0 {
+		nextPos = lastEmittedSeq
+		nextKey = lastEmittedID
+	} else if len(events) > 0 {
+		nextKey = lastEmittedID
+	}
+
+	var nextCursor string
+	if len(key) == cursorKeyBytes {
+		tok, _, serr := sealEventCursor(key, scope, bounds, nextPos, nextKey, now, req.TTL, req.GrantExpiresAt)
+		if serr != nil {
+			return ScopedEventPage{}, serr
+		}
+		nextCursor = tok
+	}
+
+	return ScopedEventPage{
+		V:          qmpVersion,
+		Events:     events,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+		AsOf:       now,
+	}, nil
 }
 
 // 4. qm_decision_get (read-only; non-secret /inbox review_url; zero nonces)
@@ -1357,32 +1587,32 @@ func (s *mcpServer) toolDecisionGet(raw json.RawMessage, keys map[string]json.Ra
 		return nil, nil, qmpErr(qmpUnavailable, nil, "question card record unreadable")
 	}
 
-	var bead Bead
+	if s.beadShow == nil {
+		return nil, nil, qmpErr(qmpUnavailable, nil, "bead lookup unavailable")
+	}
+	bead, berr := s.beadShow(targetBead)
 	var hasBead bool
-	if s.beadShow != nil {
-		b, berr := s.beadShow(targetBead)
-		switch {
-		case berr == nil:
-			bead = b
-			hasBead = true
-		case errors.Is(berr, errBeadNotFound) || errors.Is(berr, fs.ErrNotExist):
-			// Bead absent: fall through to not_found unless card existed.
-		default:
-			if !hasCard {
-				return nil, nil, qmpErr(qmpUnavailable, nil, "bead lookup unavailable")
-			}
-		}
+	switch {
+	case berr == nil:
+		hasBead = true
+	case errors.Is(berr, errBeadNotFound) || errors.Is(berr, fs.ErrNotExist):
+		// Bead absent: orphaned card becomes stale below; no card returns not_found.
+	default:
+		// Fail closed: never report an unverifiable question.json as state: "open".
+		return nil, nil, qmpErr(qmpUnavailable, nil, "bead lookup unavailable")
 	}
 
 	red := newRedactionTracker(WorkProjectionAgent)
 	reviewURL := s.safeInboxURL()
 
 	if hasCard {
-		state := "open"
-		staleReason := ""
+		state := "stale"
+		staleReason := "bead not found"
 		if hasBead {
-			if live, reason := questionCardLive(card, bead); !live {
-				state = "stale"
+			if live, reason := questionCardLive(card, bead); live {
+				state = "open"
+				staleReason = ""
+			} else {
 				staleReason = red.scrubText(reason)
 			}
 		}

@@ -344,6 +344,9 @@ func TestMCPDiscoverAndVersioning20260728(t *testing.T) {
 		{"id null rejected", []byte(`{"jsonrpc":"2.0","id":null,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`), mcpErrInvalidRequest},
 		{"id float rejected", []byte(`{"jsonrpc":"2.0","id":1.5,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`), mcpErrInvalidRequest},
 		{"wrong jsonrpc", []byte(`{"jsonrpc":"1.0","id":1,"method":"ping"}`), mcpErrInvalidRequest},
+		{"empty object missing id and jsonrpc", []byte(`{}`), mcpErrInvalidRequest},
+		{"missing method without id", []byte(`{"jsonrpc":"2.0"}`), mcpErrInvalidRequest},
+		{"wrong jsonrpc without id", []byte(`{"jsonrpc":"1.0","method":"notifications/cancelled"}`), mcpErrInvalidRequest},
 		{"duplicate key in envelope", []byte(`{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}`), mcpErrInvalidRequest},
 		{"duplicate key in arguments", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qm_run_get","arguments":{"run_id":"run-g-9a1b2c3d4e5f","run_id":"run-g-112233445566"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`), mcpErrInvalidParams},
 		{"deep nesting rejected", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qm_run_list","arguments":{"a":` + strings.Repeat("[", 40) + strings.Repeat("]", 40) + `},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`), mcpErrInvalidRequest},
@@ -997,6 +1000,68 @@ func TestMCPRunGetListAndCrossBeadIsolation(t *testing.T) {
 		t.Fatalf("expected 2 internal SCOPE_DENIED events (goal + verb), got %v", scopeDeniedEvents)
 	}
 
+	// Regression: foreign-bead runs with valid spec/job.json but corrupt/missing
+	// events.jsonl or corrupt hold file MUST return uniform not_found (zero
+	// cross-bead corruption or existence oracle).
+	corruptForeignGoalDir := filepath.Join(stateDir, "delegations", "dlg-abcdef123456")
+	if err := os.MkdirAll(corruptForeignGoalDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptForeignGoalDir, "spec.json"), []byte(`{
+		"version": 1,
+		"id": "dlg-abcdef123456",
+		"key": "foreign-corrupt-goal",
+		"goal": "Foreign goal with corrupt events",
+		"bead": "work-0142",
+		"created_by": "desk",
+		"created_at": "2026-12-06T02:08:00Z"
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptForeignGoalDir, "events.jsonl"), []byte("{torn-json-line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Also corrupt work-0142's hold file and events on a foreign verb job targeting work-0144.
+	if err := os.MkdirAll(filepath.Join(stateDir, "jobs", "holds"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "jobs", "holds", "work-0144.json"), []byte("{corrupt-hold"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "jobs", "0a3b2cce5ec63094a6fbea1397c8202f135541d310df2a967e7e5fd39259c92f", "events.jsonl"), []byte("{torn-job-event\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	corruptForeignGoalResp := mcpRoundTrip(t, workerSrv, mcpTestCallReq(t, "gc-1", mcpProtocolVersion, "qm_run_get", map[string]any{
+		"v":      1,
+		"run_id": "run-g-abcdef123456",
+	}))
+	corruptForeignGoalErr := mcpDecodeDomainError(t, corruptForeignGoalResp)
+	if corruptForeignGoalErr.Error.Code != qmpNotFound || len(corruptForeignGoalErr.Error.Details) != 0 {
+		t.Fatalf("corrupt foreign goal leaked non-uniform error: %+v", corruptForeignGoalErr.Error)
+	}
+	corruptForeignVerbResp := mcpRoundTrip(t, workerSrv, mcpTestCallReq(t, "gc-2", mcpProtocolVersion, "qm_run_get", map[string]any{
+		"v":      1,
+		"run_id": "run-v-0a3b2cce5ec63094a6fbea1397c8202f135541d310df2a967e7e5fd39259c92f",
+	}))
+	corruptForeignVerbErr := mcpDecodeDomainError(t, corruptForeignVerbResp)
+	if corruptForeignVerbErr.Error.Code != qmpNotFound || len(corruptForeignVerbErr.Error.Details) != 0 {
+		t.Fatalf("corrupt foreign verb leaked non-uniform error: %+v", corruptForeignVerbErr.Error)
+	}
+	if len(scopeDeniedEvents) != 4 {
+		t.Fatalf("expected 4 internal SCOPE_DENIED events (including corrupt foreign goal+verb), got %v", scopeDeniedEvents)
+	}
+
+	// Clean up corrupt fixture mutations before running fleet list below.
+	if err := os.RemoveAll(corruptForeignGoalDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(stateDir, "jobs", "holds", "work-0144.json")); err != nil {
+		t.Fatal(err)
+	}
+	copyFixtureTree(t, filepath.Join("testdata", "protocol", "unified", "state", "jobs", "0a3b2cce5ec63094a6fbea1397c8202f135541d310df2a967e7e5fd39259c92f"),
+		filepath.Join(stateDir, "jobs", "0a3b2cce5ec63094a6fbea1397c8202f135541d310df2a967e7e5fd39259c92f"))
+
 	// Worker qm_run_list returns ONLY own bead's runs and rejects foreign bead filter.
 	listResp := mcpRoundTrip(t, workerSrv, mcpTestCallReq(t, "l-1", mcpProtocolVersion, "qm_run_list", map[string]any{"v": 1}))
 	listRes := mcpDecodeToolCallResult(t, listResp)
@@ -1199,6 +1264,158 @@ func TestMCPEventsPollScopedCursors(t *testing.T) {
 	}))
 	if errEnv := mcpDecodeDomainError(t, zeroLim); errEnv.Error.Code != qmpInvalidRequest {
 		t.Fatalf("limit=0 code = %q, want invalid_request", errEnv.Error.Code)
+	}
+
+	// Invalid bead filter syntax returns invalid_request consistently (before scope checks).
+	invalidBead := mcpRoundTrip(t, w1Srv, mcpTestCallReq(t, "e-10", mcpProtocolVersion, "qm_events_poll", map[string]any{
+		"v":    1,
+		"bead": "../escape",
+	}))
+	if errEnv := mcpDecodeDomainError(t, invalidBead); errEnv.Error.Code != qmpInvalidRequest {
+		t.Fatalf("invalid bead syntax code = %q, want invalid_request", errEnv.Error.Code)
+	}
+}
+
+func TestMCPEventsPollWorkerExcludesMultiBeadNotifyAndPaginatesCleanly(t *testing.T) {
+	stateDir := setupEventLogTestEnv(t)
+	now := time.Date(2026, 12, 6, 3, 30, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	// Seed interleaved events:
+	// 1) work-0142 signal
+	// 2) multi-bead device notify.needs_me stamped with Subject.Bead=work-0142
+	//    containing work-0143 PR/summary/fleet counts inside NotifyEnvelope!
+	// 3) non-device notify.* event stamped with Subject.Bead=work-0142
+	// 4) second work-0142 signal
+	if _, err := eventLogAppend(qmpEvent{
+		V:        qmpVersion,
+		Kind:     qmpEventSignalSet,
+		At:       now,
+		Audience: []string{"coordinator"},
+		Subject:  qmpSubject{Bead: "work-0142"},
+		Text:     "first work-0142 signal",
+	}); err != nil {
+		t.Fatalf("append ev 1: %v", err)
+	}
+
+	cls := 7
+	multiNotify := notifyEnvelopeToQMPEvent(NotifyEnvelope{
+		Version: notifyEnvelopeVersion,
+		Event:   "needs_me",
+		At:      now.Add(time.Second).Format(time.RFC3339),
+		Title:   "2 beads need attention (work-0142, work-0143)",
+		Body:    "work-0143 PR #999 secret rollout summary",
+		Items: []NotifyItem{
+			{Bead: "work-0142", Reason: "needs_me", Summary: "Own task"},
+			{Bead: "work-0143", Reason: "needs_me", Summary: "Foreign secret task PR #999", PR: "https://github.com/example/service-api/pull/999", Class: &cls},
+		},
+	})
+	if multiNotify.Subject.Bead != "work-0142" {
+		t.Fatalf("expected multi-bead notify stamped with Items[0].Bead=work-0142, got %q", multiNotify.Subject.Bead)
+	}
+	if _, err := eventLogAppend(multiNotify); err != nil {
+		t.Fatalf("append multi-bead notify: %v", err)
+	}
+	if _, err := eventLogAppend(qmpEvent{
+		V:        qmpVersion,
+		Kind:     "notify.digest",
+		At:       now.Add(2 * time.Second),
+		Audience: []string{"coordinator"},
+		Subject:  qmpSubject{Bead: "work-0142"},
+		Text:     "fleet digest mentioning work-0143",
+	}); err != nil {
+		t.Fatalf("append notify.digest: %v", err)
+	}
+	if _, err := eventLogAppend(qmpEvent{
+		V:        qmpVersion,
+		Kind:     qmpEventSignalSet,
+		At:       now.Add(3 * time.Second),
+		Audience: []string{"coordinator"},
+		Subject:  qmpSubject{Bead: "work-0142"},
+		Text:     "second work-0142 signal",
+	}); err != nil {
+		t.Fatalf("append ev 4: %v", err)
+	}
+
+	wSrv := mcpNewTestServer(t, roleInvestigator, defaultConfig(),
+		mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleInvestigator),
+		func(sc *mcpServerConfig) {
+			sc.StateDir = stateDir
+			sc.Now = clock
+		})
+
+	// Explicit device audience or notify.* kind filters fail closed with not_authorized.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"device audience", map[string]any{"v": 1, "audiences": []string{"device"}}},
+		{"notify wildcard", map[string]any{"v": 1, "kinds": []string{"notify.*"}}},
+		{"notify concrete", map[string]any{"v": 1, "kinds": []string{"notify.needs_me"}}},
+	} {
+		t.Run("deny_"+tc.name, func(t *testing.T) {
+			resp := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "n-deny", mcpProtocolVersion, "qm_events_poll", tc.args))
+			if errEnv := mcpDecodeDomainError(t, resp); errEnv.Error.Code != qmpNotAuthorized {
+				t.Fatalf("code = %q, want not_authorized", errEnv.Error.Code)
+			}
+		})
+	}
+
+	// Paginate with limit=1 across the interleaved stream:
+	// Page 1 -> ev 1 (has_more=true), Page 2 -> ev 4 (has_more=false), Page 3 -> empty.
+	// Neither multi-bead notify.* event nor work-0143 ever appears.
+	r1 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "p1", mcpProtocolVersion, "qm_events_poll", map[string]any{
+		"v": 1, "limit": 1,
+	})))
+	if strings.Contains(r1.Content[0].Text, "work-0143") || strings.Contains(r1.Content[0].Text, "notify.") {
+		t.Fatalf("page 1 leaked foreign/notify data: %s", r1.Content[0].Text)
+	}
+	var pg1 ScopedEventPage
+	if err := json.Unmarshal(r1.StructuredContent, &pg1); err != nil {
+		t.Fatalf("unmarshal pg1: %v", err)
+	}
+	if len(pg1.Events) != 1 || pg1.Events[0].Text != "first work-0142 signal" || !pg1.HasMore {
+		t.Fatalf("unexpected page 1: %+v", pg1)
+	}
+
+	r2 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "p2", mcpProtocolVersion, "qm_events_poll", map[string]any{
+		"v": 1, "limit": 1, "cursor": pg1.NextCursor,
+	})))
+	if strings.Contains(r2.Content[0].Text, "work-0143") || strings.Contains(r2.Content[0].Text, "notify.") {
+		t.Fatalf("page 2 leaked foreign/notify data: %s", r2.Content[0].Text)
+	}
+	var pg2 ScopedEventPage
+	if err := json.Unmarshal(r2.StructuredContent, &pg2); err != nil {
+		t.Fatalf("unmarshal pg2: %v", err)
+	}
+	if len(pg2.Events) != 1 || pg2.Events[0].Text != "second work-0142 signal" || pg2.HasMore {
+		t.Fatalf("unexpected page 2 (must skip notify.* without phantom has_more): %+v", pg2)
+	}
+
+	r3 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "p3", mcpProtocolVersion, "qm_events_poll", map[string]any{
+		"v": 1, "limit": 1, "cursor": pg2.NextCursor,
+	})))
+	var pg3 ScopedEventPage
+	if err := json.Unmarshal(r3.StructuredContent, &pg3); err != nil {
+		t.Fatalf("unmarshal pg3: %v", err)
+	}
+	if len(pg3.Events) != 0 || pg3.HasMore {
+		t.Fatalf("expected empty caught-up page 3, got %+v", pg3)
+	}
+
+	// Trailing multi-bead notify.* after last safe event must NOT cause phantom has_more=true.
+	if _, err := eventLogAppend(multiNotify); err != nil {
+		t.Fatalf("append trailing notify: %v", err)
+	}
+	r4 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "p4", mcpProtocolVersion, "qm_events_poll", map[string]any{
+		"v": 1, "limit": 1, "cursor": pg3.NextCursor,
+	})))
+	var pg4 ScopedEventPage
+	if err := json.Unmarshal(r4.StructuredContent, &pg4); err != nil {
+		t.Fatalf("unmarshal pg4: %v", err)
+	}
+	if len(pg4.Events) != 0 || pg4.HasMore || strings.Contains(r4.Content[0].Text, "work-0143") {
+		t.Fatalf("trailing notify leaked or set has_more: %+v", pg4)
 	}
 }
 
@@ -1567,6 +1784,56 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 	})))
 	if !strings.Contains(decLegacy.Content[0].Text, `"source":"legacy_note_unverified"`) || !strings.Contains(decLegacy.Content[0].Text, "http://control-host.example.ts.net:8642/inbox") {
 		t.Fatalf("unexpected legacy decision projection: %s", decLegacy.Content[0].Text)
+	}
+
+	// Regression: qm_decision_get MUST fail closed with unavailable when s.beadShow
+	// fails even if question.json exists on disk, and MUST mark orphaned cards
+	// (errBeadNotFound) as stale without wait_kind or review_url.
+	brokenBeadSrv := mcpNewTestServer(t, roleRollout, cfg, wEnv, func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return fixedNow }
+		sc.BeadShow = func(string) (Bead, error) {
+			return Bead{}, errors.New("beads backend connection refused")
+		}
+	})
+	decErrResp := mcpRoundTrip(t, brokenBeadSrv, mcpTestCallReq(t, "dec-backend-err", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1}))
+	if errEnv := mcpDecodeDomainError(t, decErrResp); errEnv.Error.Code != qmpUnavailable {
+		t.Fatalf("beadShow backend error with existing card returned %q, want unavailable", errEnv.Error.Code)
+	}
+
+	orphanBeadSrv := mcpNewTestServer(t, roleRollout, cfg, wEnv, func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return fixedNow }
+		sc.BeadShow = func(string) (Bead, error) {
+			return Bead{}, errBeadNotFound
+		}
+	})
+	decOrphan := mcpDecodeToolCallResult(t, mcpRoundTrip(t, orphanBeadSrv, mcpTestCallReq(t, "dec-orphan", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1})))
+	var orphanView mcpDecisionEnvelope
+	if err := json.Unmarshal(decOrphan.StructuredContent, &orphanView); err != nil {
+		t.Fatalf("unmarshal orphan decision: %v", err)
+	}
+	if orphanView.State != "stale" || orphanView.WaitKind != "" || orphanView.ReviewURL != "" {
+		t.Fatalf("orphaned card must be stale with empty wait_kind/review_url, got %+v", orphanView)
+	}
+
+	// Closed bead with lingering question.json MUST report state:stale and omit wait_kind/review_url.
+	closedBeadSrv := mcpNewTestServer(t, roleRollout, cfg, wEnv, func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return fixedNow }
+		sc.BeadShow = func(id string) (Bead, error) {
+			b := store.beads[id]
+			b.Status = StatusClosed
+			return b, nil
+		}
+	})
+	decClosed := mcpDecodeToolCallResult(t, mcpRoundTrip(t, closedBeadSrv, mcpTestCallReq(t, "dec-closed", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1})))
+	var closedView mcpDecisionEnvelope
+	if err := json.Unmarshal(decClosed.StructuredContent, &closedView); err != nil {
+		t.Fatalf("unmarshal closed decision: %v", err)
+	}
+	if closedView.State != "stale" || closedView.WaitKind != "" || closedView.ReviewURL != "" {
+		t.Fatalf("closed bead card must be stale with empty wait_kind/review_url, got %+v", closedView)
 	}
 
 	// 3. qm_obligation_list: own bead returns SHA-256 command_digest; foreign bead -> not_authorized.

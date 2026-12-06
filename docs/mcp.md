@@ -74,14 +74,18 @@ launcher environment at startup and on every `tools/call`:
   with `not_authorized`).
 - **`qm_events_poll`**: polls the sequenced event log using confidential,
   scope-bound `cur1.*` AEAD cursors (TTL `<= 10m`). Never exposes raw global
-  sequence numbers or foreign-scope counts. Wrong-scope cursors fail with
-  `not_authorized`; expired or evicted cursors fail with `cursor_expired`
-  (`resnapshot_required: true`).
+  sequence numbers or foreign-scope counts. Worker profiles exclude `device`-
+  audience and `notify.*` fleet notification events from paged streams (and
+  reject explicit `device` or `notify.*` filters with `not_authorized`).
+  Wrong-scope cursors fail with `not_authorized`; expired or evicted cursors
+  fail with `cursor_expired` (`resnapshot_required: true`).
 - **`qm_decision_get`**: read-only view of an open `needs_me` question card (or
-  `legacy_note_unverified` note fallback). Returns only a validated non-secret
-  `/inbox` `review_url` when `[tap]` is enabled (never a `/tap/<token>` URL)
-  and never mints confirmation nonces. Cross-bead worker lookups return uniform
-  `not_found`.
+  `legacy_note_unverified` note fallback). Fails closed with `unavailable` if
+  bead liveness cannot be verified, marks orphaned or answered/closed cards as
+  `stale` (omitting `wait_kind` and `review_url`), returns only a validated
+  non-secret `/inbox` `review_url` when open and `[tap]` is enabled (never a
+  `/tap/<token>` URL), and never mints confirmation nonces. Cross-bead worker
+  lookups return uniform `not_found`.
 - **`qm_obligation_list`**: read-only projection of pending `RUN:` human
   command obligations returning SHA-256 `command_digest` hashes only (never raw
   command strings).
