@@ -318,10 +318,16 @@ func readOperatorRegularFile(path, cfgReal, stateReal string) (raw []byte, missi
 // a fresh Config without any process-global side effects (no os.Setenv or
 // global operator mutation).
 func decodeAndValidateOperatorConfig(raw []byte, cfgPath string) (Config, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return Config{}, fmt.Errorf("%w: %s is empty", errOperatorPrefsMalformed, cfgPath)
+	}
 	cfg := defaultConfig()
 	md, err := toml.Decode(string(raw), &cfg)
 	if err != nil {
 		return Config{}, fmt.Errorf("%w: parse %s: %v", errOperatorPrefsMalformed, cfgPath, err)
+	}
+	if len(md.Keys()) == 0 {
+		return Config{}, fmt.Errorf("%w: %s defines no configuration keys", errOperatorPrefsMalformed, cfgPath)
 	}
 	cfg.ghSecondsSet = md.IsDefined("gh_seconds")
 	if cfg.GHSeconds < 0 {
@@ -515,6 +521,9 @@ func loadOperatorPrefsFromDir(cfgDir string, now time.Time, opts operatorPrefsLo
 		if err != nil {
 			return OperatorPrefs{}, err
 		}
+		if (opts.RequireConfig || opts.RequireConfigIfPreviouslyLoaded) && strings.TrimSpace(cfg.Repo) == "" {
+			return OperatorPrefs{}, fmt.Errorf("%w: %s is missing required repo", errOperatorPrefsMalformed, cfgPath)
+		}
 		prefs.HasConfig = true
 		prefs.Config = cfg
 		for _, r := range cfg.CoordinatorRules {
@@ -563,8 +572,11 @@ func reloadOperatorPrefsForRun(now time.Time, opts operatorPrefsLoadOpts) (Opera
 		store, serr := loadSourceHealth()
 		if serr != nil {
 			opts.RequireConfig = true
-		} else if cur, ok := store.Sources[SourceOperatorPrefs]; ok && cur.LastOKAt != nil && !cur.LastOKAt.IsZero() {
-			opts.RequireConfig = true
+		} else if cur, ok := store.Sources[SourceOperatorPrefs]; ok {
+			if (cur.LastOKAt != nil && !cur.LastOKAt.IsZero()) ||
+				(cur.State != "" && cur.State != SourceStateHealthy) {
+				opts.RequireConfig = true
+			}
 		}
 	}
 	prefs, err := loadOperatorPrefsFromDir(configDir(), now, opts)
@@ -574,9 +586,11 @@ func reloadOperatorPrefsForRun(now time.Time, opts operatorPrefsLoadOpts) (Opera
 	}
 	if prefs.HasAnyFile() {
 		_ = recordSourceOK(SourceOperatorPrefs, now)
-	} else if store, serr := loadSourceHealth(); serr == nil {
-		if cur, ok := store.Sources[SourceOperatorPrefs]; ok && cur.State != "" && cur.State != SourceStateHealthy {
-			_ = recordSourceOK(SourceOperatorPrefs, now)
+	} else if !opts.RequireConfigIfPreviouslyLoaded {
+		if store, serr := loadSourceHealth(); serr == nil {
+			if cur, ok := store.Sources[SourceOperatorPrefs]; ok && cur.State != "" && cur.State != SourceStateHealthy {
+				_ = recordSourceOK(SourceOperatorPrefs, now)
+			}
 		}
 	}
 	return prefs, nil
@@ -624,6 +638,8 @@ func formatOperatorPrefsForTurn(prefs OperatorPrefs) string {
 			b.WriteString(trimmedInstr)
 			b.WriteByte('\n')
 		}
+	} else {
+		b.WriteString("Operator instructions: (none)\n")
 	}
 	return b.String()
 }

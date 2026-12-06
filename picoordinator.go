@@ -81,6 +81,9 @@ func (t Ticker) nudgePiCoordinator(st *TickerState, coord Agent, now time.Time) 
 	effectiveCfg := t.cfg
 	if prefs.HasConfig {
 		effectiveCfg = prefs.Config
+		if !effectiveCfg.Nudge {
+			return nil
+		}
 	}
 	events, err := readInbox()
 	if err != nil {

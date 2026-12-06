@@ -2496,10 +2496,14 @@ func distillDismissChecked(env distillEnv, ref, reason, by, via, expectedBinding
 	if cleanReason != "" {
 		note += ": " + cleanReason
 	}
+	dismissClass := p.Class
+	if dismissClass <= 0 {
+		dismissClass = distillClassStandard
+	}
 	env.recordJournal(journalRecord{
 		At:     now,
 		Kind:   journalDistill,
-		Class:  distillClassStandard,
+		Class:  dismissClass,
 		Action: "dismiss",
 		Pass:   true,
 		Text:   note,

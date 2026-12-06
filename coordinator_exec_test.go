@@ -1622,8 +1622,12 @@ func TestCoordinatorExecOperatorPrefsFreshReloadPerTurn(t *testing.T) {
 		t.Fatalf("AGENTS.md was not refreshed for turn 2: err=%v", err)
 	}
 
-	// Clearing coordinator_rules explicitly tells the next turn rules are (none).
+	// Clearing coordinator_rules and removing instructions.md explicitly tells
+	// the next turn both are (none), superseding earlier turn copies.
 	writeFile(cfgPath, fmt.Sprintf("repo = %q\ncoordinator_rules = []\n", repoDir))
+	if err := os.Remove(instrPath); err != nil {
+		t.Fatal(err)
+	}
 	cursor := fmt.Sprintf("%019d", time.Now().UnixNano())
 	if _, _, err := notifyCoordinatorExecInbox(cursor); err != nil {
 		t.Fatalf("notifyCoordinatorExecInbox: %v", err)
@@ -1635,8 +1639,8 @@ func TestCoordinatorExecOperatorPrefsFreshReloadPerTurn(t *testing.T) {
 			inboxPrompt = p
 		}
 	}
-	if !strings.Contains(inboxPrompt, "Coordinator rules: (none)") {
-		t.Fatalf("inbox prompt after clearing rules should supersede earlier rules:\n%s", inboxPrompt)
+	if !strings.Contains(inboxPrompt, "Coordinator rules: (none)") || !strings.Contains(inboxPrompt, "Operator instructions: (none)") {
+		t.Fatalf("inbox prompt after clearing rules/instructions should supersede earlier copies:\n%s", inboxPrompt)
 	}
 }
 
@@ -1711,6 +1715,34 @@ func TestCoordinatorExecOperatorPrefsFailClosedAndRecovery(t *testing.T) {
 	entry, ok := findDegradedSource(parseContextDegradedJSON(t, rawJSON), SourceOperatorPrefs)
 	if !ok || entry.State != SourceStateDegraded || !entry.BookmarkFrozen {
 		t.Fatalf("expected degraded frozen %s in context JSON, got ok=%v entry=%+v", SourceOperatorPrefs, ok, entry)
+	}
+
+	// Truncating config.toml to 0 bytes or dropping required repo mid-run also
+	// stays fail-closed and never overwrites AGENTS.md with defaults.
+	agentsBefore, err := os.ReadFile(filepath.Join(coordinatorHome(), "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "supervisor observes empty config.toml", func() bool {
+		return strings.Contains(execStatus(t).Error, "empty")
+	})
+	if h.deliveries(d2.ID) != 0 || execStatus(t).InboxThrough != "" {
+		t.Fatal("0-byte config.toml fell back to defaults instead of failing closed")
+	}
+	if err := os.WriteFile(cfgPath, []byte("coordinator_rules = [\"Missing repo.\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "supervisor observes missing repo in config.toml", func() bool {
+		return strings.Contains(execStatus(t).Error, "missing required repo")
+	})
+	if h.deliveries(d2.ID) != 0 || execStatus(t).InboxThrough != "" {
+		t.Fatal("config.toml missing repo fell back to defaults instead of failing closed")
+	}
+	if agentsNow, err := os.ReadFile(filepath.Join(coordinatorHome(), "AGENTS.md")); err != nil || string(agentsNow) != string(agentsBefore) {
+		t.Fatalf("AGENTS.md was overwritten while config.toml was malformed: err=%v", err)
 	}
 
 	// Deleting config.toml after it was previously observed also stays fail-closed.

@@ -235,6 +235,27 @@ func TestOperatorPrefsFailClosedAndDegradedSources(t *testing.T) {
 		_ = os.Remove(instrPath)
 	})
 
+	t.Run("zero-byte config.toml fails closed", func(t *testing.T) {
+		if err := os.WriteFile(cfgPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		assertDegraded(t, t0.Add(8*time.Minute), errOperatorPrefsMalformed, "")
+	})
+
+	t.Run("whitespace or comment-only config.toml fails closed", func(t *testing.T) {
+		if err := os.WriteFile(cfgPath, []byte("  # comment only\n\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		assertDegraded(t, t0.Add(8*time.Minute+30*time.Second), errOperatorPrefsMalformed, "")
+	})
+
+	t.Run("config.toml missing required repo fails closed", func(t *testing.T) {
+		if err := os.WriteFile(cfgPath, []byte("coordinator_rules = [\"Only rules, no repo.\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		assertDegraded(t, t0.Add(9*time.Minute), errOperatorPrefsMalformed, "")
+	})
+
 	// Recovery clears degraded_sources cleanly.
 	tRecover := t0.Add(10 * time.Minute)
 	if err := os.WriteFile(cfgPath, []byte(validCfg), 0o600); err != nil {
@@ -499,5 +520,101 @@ func TestPiCoordinatorOperatorPrefsReloadAndFailClosed(t *testing.T) {
 	}
 	if items := parseContextDegradedJSON(t, rawAfter); len(items) != 0 {
 		t.Fatalf("expected degraded_sources cleared after recovery, got %+v", items)
+	}
+
+	// Setting nudge = false in config.toml takes effect live on the next wakeup
+	// without restarting the ticker.
+	t4 := t3.Add(time.Minute)
+	if err := writeEvent(Event{At: t4, Bead: "task-3", Kind: EventNeedsYou}); err != nil {
+		t.Fatal(err)
+	}
+	writeCfg(fmt.Sprintf("repo = %s\nnudge = false\ncoordinator_rules = [\"Rule v2.\"]\n", strconv.Quote(repoDir)))
+	callsBeforeNoNudge := len(*calls)
+	if got := ticker.nudgePiCoordinator(&st, coord, t4); got != nil {
+		t.Fatalf("expected nil status when config.toml disables nudge, got %+v", got)
+	}
+	if len(*calls) != callsBeforeNoNudge {
+		t.Fatalf("socket was called %d times despite nudge = false in config.toml", len(*calls)-callsBeforeNoNudge)
+	}
+}
+
+func TestPiCoordinatorFirstWakeupCorruptThenRemovedFailsClosed(t *testing.T) {
+	ticker, coord, calls := coordinatorFixture(t, func(req piRequest) piResponse {
+		return piResponse{OK: true, Session: req.Session, Ack: req.Through, Queued: req.Op == "inbox"}
+	})
+	cfgDir := t.TempDir()
+	repoDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	ticker.cfg = defaultConfig()
+	ticker.cfg.Repo = repoDir
+	ticker.cfg.CoordinatorAgent = "pi"
+	ticker.cfg.Nudge = true
+
+	t1 := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+	c1 := fmt.Sprintf("%019d", t1.UnixNano())
+	if err := writeEvent(Event{At: t1, Bead: "task-1", Kind: EventNeedsYou}); err != nil {
+		t.Fatal(err)
+	}
+	writeCoordinatorReceipt(t, coord.Session.Value, c1)
+
+	// 1. Very first wakeup encounters corrupt config.toml (LastOKAt is nil).
+	if err := os.WriteFile(cfgPath, []byte("repo = \"/r\"\ncoordinator_rules = [\"corrupt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := TickerState{}
+	if got := ticker.nudgePiCoordinator(&st, coord, t1); got != nil {
+		t.Fatalf("expected nil on first-wakeup corrupt config, got %+v", got)
+	}
+	if len(*calls) != 0 || !st.LastNudge.IsZero() {
+		t.Fatalf("first wakeup did not fail closed: calls=%d LastNudge=%v", len(*calls), st.LastNudge)
+	}
+
+	// 2. Remove config.toml before the second wakeup: must NOT erase
+	//    operator_preferences degradation or nudge using stale t.cfg.
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	t2 := t1.Add(time.Minute)
+	if got := ticker.nudgePiCoordinator(&st, coord, t2); got != nil {
+		t.Fatalf("expected nil after corrupt config.toml was removed, got %+v", got)
+	}
+	if len(*calls) != 0 || !st.LastNudge.IsZero() {
+		t.Fatalf("removed config.toml after corrupt wakeup fell open: calls=%d LastNudge=%v", len(*calls), st.LastNudge)
+	}
+	h, ok, err := operatorPrefsDegradedStatus()
+	if err != nil || !ok || h.State != SourceStateDegraded || !h.BookmarkFrozen || h.ConsecutiveFailures != 2 {
+		t.Fatalf("source-health after corrupt->removed = (%+v, %v, %v), want degraded+frozen with 2 failures", h, ok, err)
+	}
+	ctxCfg := defaultConfig()
+	ctxCfg.Forge = forgeNone
+	ctxCfg.Tracker = trackerNone
+	rawJSON, err := renderContextWith(ctxCfg, nil, nil, nil, nil, st, nil, t2, ContextOptions{JSON: true})
+	if err != nil {
+		t.Fatalf("renderContextWith JSON: %v", err)
+	}
+	entry, found := findDegradedSource(parseContextDegradedJSON(t, rawJSON), SourceOperatorPrefs)
+	if !found || entry.State != SourceStateDegraded || !entry.BookmarkFrozen {
+		t.Fatalf("degraded_sources erased after corrupt->removed: found=%v entry=%+v", found, entry)
+	}
+
+	// 3. Restoring valid config.toml clears degradation and delivers the nudge.
+	t3 := t2.Add(time.Minute)
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("repo = %s\ncoordinator_rules = [\"Recovered rule.\"]\n", strconv.Quote(repoDir))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ticker.nudgePiCoordinator(&st, coord, t3); got == nil {
+		t.Fatal("expected wakeup to recover after valid config.toml restored")
+	}
+	if !st.LastNudge.Equal(t1) {
+		t.Fatalf("LastNudge after recovery = %v, want %v", st.LastNudge, t1)
+	}
+	rawAfter, err := renderContextWith(ctxCfg, nil, nil, nil, nil, st, nil, t3, ContextOptions{JSON: true})
+	if err != nil {
+		t.Fatalf("renderContextWith after recovery: %v", err)
+	}
+	if items := parseContextDegradedJSON(t, rawAfter); len(items) != 0 {
+		t.Fatalf("expected degraded_sources empty after recovery, got %+v", items)
 	}
 }

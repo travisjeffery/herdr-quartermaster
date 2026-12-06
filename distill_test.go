@@ -2410,8 +2410,17 @@ func TestDistillOperatorPrefProposeApproveAndApply(t *testing.T) {
 		t.Fatalf("expected re-proposing dismissed rule to be refused, got %v", err)
 	}
 
-	// Ensure audit journal recorded refusals and approvals.
+	// Ensure audit journal recorded refusals, approvals, and Class 9 dismissal.
 	if len(journals) == 0 {
 		t.Fatal("expected distill journal records to be emitted")
+	}
+	foundClass9Dismiss := false
+	for _, r := range journals {
+		if r.Action == "dismiss" && r.Pass && r.Class == distillClassOperatorPref && strings.Contains(r.Text, disRes.Proposal.ID) {
+			foundClass9Dismiss = true
+		}
+	}
+	if !foundClass9Dismiss {
+		t.Fatalf("expected successful Class 9 dismiss journal record for %s, got %+v", disRes.Proposal.ID, journals)
 	}
 }

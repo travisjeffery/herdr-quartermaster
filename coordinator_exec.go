@@ -518,9 +518,10 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 	defer lease.Close()
 
 	initPrefs, err := reloadOperatorPrefsForRun(time.Now().UTC(), operatorPrefsLoadOpts{
-		RequireConfig:      opts.RequireOperatorPrefs,
-		SyncCoordinatorDir: true,
-		CoordinatorDir:     opts.Dir,
+		RequireConfig:                   opts.RequireOperatorPrefs,
+		RequireConfigIfPreviouslyLoaded: true,
+		SyncCoordinatorDir:              true,
+		CoordinatorDir:                  opts.Dir,
 	})
 	if err != nil {
 		return fmt.Errorf("operator preferences reload failed (fail closed): %w", err)
@@ -1284,9 +1285,10 @@ func (s *coordinatorExec) reloadOperatorPrefsLocked(now time.Time) (OperatorPref
 	s.mu.Unlock()
 
 	prefs, err := reloadOperatorPrefsForRun(now.UTC(), operatorPrefsLoadOpts{
-		RequireConfig:      requireCfg,
-		SyncCoordinatorDir: true,
-		CoordinatorDir:     coordDir,
+		RequireConfig:                   requireCfg,
+		RequireConfigIfPreviouslyLoaded: true,
+		SyncCoordinatorDir:              true,
+		CoordinatorDir:                  coordDir,
 	})
 	s.mu.Lock()
 	if err != nil {
