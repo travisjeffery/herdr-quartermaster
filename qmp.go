@@ -43,25 +43,28 @@ var qmpSupportedVersions = []int{qmpVersion}
 type qmpCode string
 
 const (
-	qmpInvalidRequest      qmpCode = "invalid_request"
-	qmpInvalidResult       qmpCode = "invalid_result"
-	qmpInvalidOption       qmpCode = "invalid_option"
-	qmpUnsupportedVersion  qmpCode = "unsupported_version"
-	qmpNotFound            qmpCode = "not_found"
-	qmpKeyConflict         qmpCode = "key_conflict"
-	qmpDecisionAlreadyOpen qmpCode = "decision_already_open"
-	qmpDecisionRevised     qmpCode = "decision_revised"
-	qmpDecisionNotOpen     qmpCode = "decision_not_open"
-	qmpAlreadyAnswered     qmpCode = "already_answered"
-	qmpWorkerWorking       qmpCode = "worker_working"
-	qmpLeaseHeld           qmpCode = "lease_held"
-	qmpDecisionExpired     qmpCode = "decision_expired"
-	qmpMessageExpired      qmpCode = "message_expired"
-	qmpCursorInvalid       qmpCode = "cursor_invalid"
-	qmpCursorExpired       qmpCode = "cursor_expired"
-	qmpNotAuthorized       qmpCode = "not_authorized"
-	qmpAboveLevel          qmpCode = "above_level"
-	qmpUnavailable         qmpCode = "unavailable"
+	qmpInvalidRequest       qmpCode = "invalid_request"
+	qmpInvalidResult        qmpCode = "invalid_result"
+	qmpInvalidOption        qmpCode = "invalid_option"
+	qmpUnsupportedVersion   qmpCode = "unsupported_version"
+	qmpNotFound             qmpCode = "not_found"
+	qmpKeyConflict          qmpCode = "key_conflict"
+	qmpInvalidTransition    qmpCode = "invalid_transition"
+	qmpAlreadyAdmitted      qmpCode = "already_admitted"
+	qmpDecisionAlreadyOpen  qmpCode = "decision_already_open"
+	qmpDecisionRevised      qmpCode = "decision_revised"
+	qmpDecisionNotOpen      qmpCode = "decision_not_open"
+	qmpAlreadyAnswered      qmpCode = "already_answered"
+	qmpWorkerWorking        qmpCode = "worker_working"
+	qmpLeaseHeld            qmpCode = "lease_held"
+	qmpDecisionExpired      qmpCode = "decision_expired"
+	qmpMessageExpired       qmpCode = "message_expired"
+	qmpCursorInvalid        qmpCode = "cursor_invalid"
+	qmpCursorExpired        qmpCode = "cursor_expired"
+	qmpNotAuthorized        qmpCode = "not_authorized"
+	qmpAboveLevel           qmpCode = "above_level"
+	qmpUnavailable          qmpCode = "unavailable"
+	qmpUnsupportedAuthority qmpCode = "unsupported_authority"
 )
 
 // CLI exit statuses of protocol errors. They start at 10 so that no
@@ -86,25 +89,28 @@ type qmpCodeSpec struct {
 // qmpCatalog is the error catalog. A new code goes here with an exit status
 // from 10 up; TestQMPErrorCatalog fails on one in 0-6.
 var qmpCatalog = map[qmpCode]qmpCodeSpec{
-	qmpInvalidRequest:      {http.StatusBadRequest, qmpExitInvalid, false},
-	qmpInvalidResult:       {http.StatusBadRequest, qmpExitInvalid, false},
-	qmpInvalidOption:       {http.StatusBadRequest, qmpExitInvalid, false},
-	qmpUnsupportedVersion:  {http.StatusBadRequest, qmpExitInvalid, false},
-	qmpNotFound:            {http.StatusNotFound, qmpExitNotFound, false},
-	qmpKeyConflict:         {http.StatusConflict, qmpExitConflict, false},
-	qmpDecisionAlreadyOpen: {http.StatusConflict, qmpExitConflict, false},
-	qmpDecisionRevised:     {http.StatusConflict, qmpExitConflict, false},
-	qmpDecisionNotOpen:     {http.StatusConflict, qmpExitConflict, false},
-	qmpAlreadyAnswered:     {http.StatusConflict, qmpExitConflict, false},
-	qmpWorkerWorking:       {http.StatusConflict, qmpExitConflict, false},
-	qmpLeaseHeld:           {http.StatusConflict, qmpExitConflict, true},
-	qmpDecisionExpired:     {http.StatusGone, qmpExitGone, false},
-	qmpMessageExpired:      {http.StatusGone, qmpExitGone, false},
-	qmpCursorInvalid:       {http.StatusBadRequest, qmpExitInvalid, false},
-	qmpCursorExpired:       {http.StatusGone, qmpExitGone, false},
-	qmpNotAuthorized:       {http.StatusForbidden, qmpExitNotPermitted, false},
-	qmpAboveLevel:          {http.StatusForbidden, qmpExitNotPermitted, false},
-	qmpUnavailable:         {http.StatusServiceUnavailable, qmpExitUnavailable, true},
+	qmpInvalidRequest:       {http.StatusBadRequest, qmpExitInvalid, false},
+	qmpInvalidResult:        {http.StatusBadRequest, qmpExitInvalid, false},
+	qmpInvalidOption:        {http.StatusBadRequest, qmpExitInvalid, false},
+	qmpUnsupportedVersion:   {http.StatusBadRequest, qmpExitInvalid, false},
+	qmpNotFound:             {http.StatusNotFound, qmpExitNotFound, false},
+	qmpKeyConflict:          {http.StatusConflict, qmpExitConflict, false},
+	qmpInvalidTransition:    {http.StatusConflict, qmpExitConflict, false},
+	qmpAlreadyAdmitted:      {http.StatusConflict, qmpExitConflict, false},
+	qmpDecisionAlreadyOpen:  {http.StatusConflict, qmpExitConflict, false},
+	qmpDecisionRevised:      {http.StatusConflict, qmpExitConflict, false},
+	qmpDecisionNotOpen:      {http.StatusConflict, qmpExitConflict, false},
+	qmpAlreadyAnswered:      {http.StatusConflict, qmpExitConflict, false},
+	qmpWorkerWorking:        {http.StatusConflict, qmpExitConflict, false},
+	qmpLeaseHeld:            {http.StatusConflict, qmpExitConflict, true},
+	qmpDecisionExpired:      {http.StatusGone, qmpExitGone, false},
+	qmpMessageExpired:       {http.StatusGone, qmpExitGone, false},
+	qmpCursorInvalid:        {http.StatusBadRequest, qmpExitInvalid, false},
+	qmpCursorExpired:        {http.StatusGone, qmpExitGone, false},
+	qmpNotAuthorized:        {http.StatusForbidden, qmpExitNotPermitted, false},
+	qmpAboveLevel:           {http.StatusForbidden, qmpExitNotPermitted, false},
+	qmpUnavailable:          {http.StatusServiceUnavailable, qmpExitUnavailable, true},
+	qmpUnsupportedAuthority: {http.StatusServiceUnavailable, qmpExitUnavailable, false},
 }
 
 // qmpError is a protocol error. Message is English written for the caller to

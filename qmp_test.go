@@ -28,6 +28,8 @@ var qmpCatalogWant = map[qmpCode]qmpCodeSpec{
 	"unsupported_version":   {400, 10, false},
 	"not_found":             {404, 11, false},
 	"key_conflict":          {409, 12, false},
+	"invalid_transition":    {409, 12, false},
+	"already_admitted":      {409, 12, false},
 	"decision_already_open": {409, 12, false},
 	"decision_revised":      {409, 12, false},
 	"decision_not_open":     {409, 12, false},
@@ -41,6 +43,7 @@ var qmpCatalogWant = map[qmpCode]qmpCodeSpec{
 	"not_authorized":        {403, 14, false},
 	"above_level":           {403, 14, false},
 	"unavailable":           {503, 15, true},
+	"unsupported_authority": {503, 15, false},
 }
 
 func TestQMPErrorCatalog(t *testing.T) {

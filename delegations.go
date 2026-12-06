@@ -74,6 +74,7 @@ var (
 	errDelegationNotFound    = errors.New("no such delegation")
 	errDelegationKeyConflict = errors.New("delegation idempotency key conflict")
 	errDelegationTerminal    = errors.New("delegation already finished")
+	errDelegationNotQueued   = errors.New("delegation already admitted")
 )
 
 var (
@@ -446,6 +447,7 @@ func bindDelegationKey(key, id, digest string, now time.Time) error {
 func emitDelegationLifecycleEvent(kind string, d Delegation, at time.Time, by, summary string) {
 	data, _ := json.Marshal(map[string]any{
 		"kind":     "goal",
+		"run_id":   "run-g-" + strings.TrimPrefix(d.ID, "dlg-"),
 		"state":    d.State,
 		"canceled": d.Canceled,
 		"by":       oneLine(by),
@@ -465,6 +467,115 @@ func emitDelegationLifecycleEvent(kind string, d Delegation, at time.Time, by, s
 		Data:     data,
 		Text:     text,
 	})
+}
+
+func syncDirBestEffort(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+// mintUnusedDelegationID picks a fresh dlg-<12hex> identifier under the
+// delegation store lock without creating a live run directory on disk.
+// Keeping the live directory absent until atomic rename guarantees lock-free
+// strict readers (ListRuns) never observe a spec-less delegation directory.
+func mintUnusedDelegationID() (string, error) {
+	var id string
+	err := withDelegationStoreLock(func() error {
+		for range 8 {
+			cand, merr := newDelegationID()
+			if merr != nil {
+				return merr
+			}
+			if _, serr := os.Stat(delegationDir(cand)); errors.Is(serr, fs.ErrNotExist) {
+				id = cand
+				return nil
+			} else if serr != nil {
+				return serr
+			}
+		}
+		return fmt.Errorf("%w: could not allocate an unused delegation id", errDelegation)
+	})
+	return id, err
+}
+
+// writeDelegationAtReservedID atomically publishes a queued delegation by
+// staging events.jsonl and spec.json in a hidden .tmp-* directory (ignored by
+// delegationIDRE) and renaming it into delegations/<id> under the store lock.
+// If spec.json already exists for this spec (crash recovery after native
+// publish), it returns the existing delegation with existed=true without
+// overwriting or re-emitting run.created.
+func writeDelegationAtReservedID(spec DelegationSpec, onAfterEvents func() error) (Delegation, bool, error) {
+	if err := validDelegationID(spec.ID); err != nil {
+		return Delegation{}, false, err
+	}
+	var out Delegation
+	existed := false
+	err := withDelegationStoreLock(func() error {
+		if _, serr := os.Stat(delegationSpecPath(spec.ID)); serr == nil {
+			existing, gerr := GetDelegation(spec.ID)
+			if gerr != nil {
+				return gerr
+			}
+			if existing.Goal == spec.Goal && existing.Bead == spec.Bead &&
+				existing.CreatedBy == spec.CreatedBy && existing.CreatedAt.UTC().Equal(spec.CreatedAt.UTC()) {
+				out = existing
+				existed = true
+				return nil
+			}
+			return fmt.Errorf("%w: delegation id %s already exists with different spec", errDelegation, spec.ID)
+		} else if !errors.Is(serr, fs.ErrNotExist) {
+			return serr
+		}
+		if err := ensurePrivateDir(delegationsDir()); err != nil {
+			return err
+		}
+		stageDir, err := os.MkdirTemp(delegationsDir(), ".tmp-"+spec.ID+"-")
+		if err != nil {
+			return err
+		}
+		published := false
+		defer func() {
+			if !published {
+				_ = os.RemoveAll(stageDir)
+			}
+		}()
+		if err := os.Chmod(stageDir, 0o700); err != nil {
+			return err
+		}
+
+		ev := DelegationEvent{At: spec.CreatedAt, State: DelegationQueued, By: spec.CreatedBy}
+		evBytes, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicPrivate(filepath.Join(stageDir, "events.jsonl"), append(evBytes, '\n')); err != nil {
+			return err
+		}
+		if onAfterEvents != nil {
+			if err := onAfterEvents(); err != nil {
+				return err
+			}
+		}
+		specBytes, err := json.MarshalIndent(spec, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicPrivate(filepath.Join(stageDir, "spec.json"), append(specBytes, '\n')); err != nil {
+			return err
+		}
+		if err := os.Rename(stageDir, delegationDir(spec.ID)); err != nil {
+			return err
+		}
+		published = true
+		syncDirBestEffort(delegationsDir())
+
+		out = foldDelegation(spec, []DelegationEvent{ev})
+		emitDelegationLifecycleEvent(qmpEventRunCreated, out, spec.CreatedAt, spec.CreatedBy, spec.Goal)
+		return nil
+	})
+	return out, existed, err
 }
 
 // writeDelegation writes the queued event, then spec.json, for a reserved
@@ -818,6 +929,56 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 		emitDelegationLifecycleEvent(qmpEventRunFinished, out, now.UTC(), by, reason)
 	}
 	return out, err
+}
+
+// cancelDelegationIfQueued atomically cancels a delegation only while it is
+// still queued (pre-admission). Running, parked, or terminal delegations are
+// never mutated; prevState reports the state observed under the lock.
+func cancelDelegationIfQueued(id, reason, by string, now time.Time) (Delegation, string, error) {
+	if err := validDelegationID(id); err != nil {
+		return Delegation{}, "", err
+	}
+	reason, err := delegationText("reason", reason)
+	if err != nil {
+		return Delegation{}, "", err
+	}
+	if reason == "" {
+		reason = "canceled"
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC()
+	var out Delegation
+	var prevState string
+	canceledNow := false
+	err = withDelegationLock(id, func() error {
+		cur, gerr := GetDelegation(id)
+		if gerr != nil {
+			return gerr
+		}
+		out = cur
+		prevState = cur.State
+		if cur.Terminal {
+			return fmt.Errorf("%w: %s is %s", errDelegationTerminal, id, cur.State)
+		}
+		if cur.State != DelegationQueued {
+			return fmt.Errorf("%w: %s is %s", errDelegationNotQueued, id, cur.State)
+		}
+		ev := DelegationEvent{At: now, State: DelegationBlocked, Canceled: true, Summary: reason, By: oneLine(by)}
+		if aerr := appendDelegationEvent(id, ev); aerr != nil {
+			return aerr
+		}
+		if out, gerr = GetDelegation(id); gerr == nil && !out.Canceled {
+			gerr = fmt.Errorf("%w: %s did not record its cancellation", errDelegation, id)
+		}
+		canceledNow = gerr == nil
+		return gerr
+	})
+	if err == nil && canceledNow {
+		emitDelegationLifecycleEvent(qmpEventRunFinished, out, now, by, reason)
+	}
+	return out, prevState, err
 }
 
 // ReplyDelegation finishes a delegation as done, blocked or needs_tj, then

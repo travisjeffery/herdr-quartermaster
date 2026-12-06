@@ -72,8 +72,8 @@ func assertExitCode(t *testing.T, err error, want int) {
 }
 
 func TestWorkBypassPredicate(t *testing.T) {
-	// Explicit separation between read-only subcommands, disabled write
-	// subcommands (the Stage L1 seam), and permanently forbidden invocations.
+	// Explicit separation between read-only subcommands, enabled write
+	// subcommands, disabled write subcommands, and permanently forbidden invocations.
 	for _, sub := range []string{"get", "list", "wait", "help", "-h", "--help"} {
 		if !isReadOnlyWorkSubcommand(sub) {
 			t.Errorf("isReadOnlyWorkSubcommand(%q) = false, want true", sub)
@@ -84,12 +84,20 @@ func TestWorkBypassPredicate(t *testing.T) {
 			t.Errorf("isReadOnlyWorkSubcommand(%q) = true, want false", sub)
 		}
 	}
-	for _, sub := range []string{"submit", "cancel", "reply", "amend", "request-authorization"} {
+	for _, sub := range []string{"submit", "cancel"} {
+		if !isEnabledWorkWriteSubcommand(sub) {
+			t.Errorf("isEnabledWorkWriteSubcommand(%q) = false, want true", sub)
+		}
+		if isDisabledWorkWriteSubcommand(sub) {
+			t.Errorf("isDisabledWorkWriteSubcommand(%q) = true, want false", sub)
+		}
+	}
+	for _, sub := range []string{"reply", "amend", "request-authorization"} {
 		if !isDisabledWorkWriteSubcommand(sub) {
 			t.Errorf("isDisabledWorkWriteSubcommand(%q) = false, want true", sub)
 		}
 	}
-	for _, sub := range []string{"get", "list", "wait", "help", "answer", "run", "exec", "--"} {
+	for _, sub := range []string{"get", "list", "wait", "help", "submit", "cancel", "answer", "run", "exec", "--"} {
 		if isDisabledWorkWriteSubcommand(sub) {
 			t.Errorf("isDisabledWorkWriteSubcommand(%q) = true, want false", sub)
 		}
@@ -103,11 +111,15 @@ func TestWorkBypassPredicate(t *testing.T) {
 		{"ANSWER", nil, true},
 		{"submit", []string{"--kind", "verb", "--verb", "ANSWER"}, true},
 		{"submit", []string{"--verb=answer"}, true},
+		{"submit", []string{"--kind", "verb", "--verb", "EXEC", "--argv", "gh pr merge 88"}, true},
+		{"submit", []string{"--kind", "goal", "--args", "ls"}, true},
 		{"run", []string{"--", "gh", "--version"}, true},
 		{"exec", []string{"ls"}, true},
 		{"--", []string{"ls"}, true},
 		{"submit", []string{"--kind", "goal", "--", "ls"}, true},
 		{"submit", []string{"--kind", "goal", "--goal", "answer"}, false},
+		{"submit", []string{"--kind", "goal", "--goal", "--argv", "--key", "k1"}, false},
+		{"submit", []string{"--kind", "goal", "--goal", "--by", "--key", "k1"}, false},
 		{"get", []string{testGoalParkedCanonical}, false},
 	} {
 		if got := isForbiddenWorkSubcommand(tc.sub, tc.rest); got != tc.want {
@@ -115,7 +127,8 @@ func TestWorkBypassPredicate(t *testing.T) {
 		}
 	}
 
-	// All inert `work` invocations (read-only + Slice-0b-refused/forbidden)
+	// All inert `work` invocations (read-only, help, permanently forbidden,
+	// privilege-flag-carrying, disabled writes, and unknown subcommands)
 	// stay before migrateDirs() so legacy directories are never mutated.
 	allow := [][]string{
 		{"work"},
@@ -128,12 +141,16 @@ func TestWorkBypassPredicate(t *testing.T) {
 		{"work", "list"},
 		{"work", "list", "--json", "--bead", "work-0142"},
 		{"work", "wait", testGoalDoneCanonical, "--timeout", "10ms", "--json"},
-		{"work", "submit", "--kind", "goal", "--goal", "hi"},
+		{"work", "submit", "--help"},
+		{"work", "cancel", "--help"},
 		{"work", "submit", "--kind", "verb", "--verb", "ANSWER", "--target", "work-0142", "--json"},
-		{"work", "cancel", testGoalParkedCanonical},
+		{"work", "submit", "--kind", "verb", "--verb", "EXEC", "--argv", "ls", "--json"},
+		{"work", "submit", "--by", "alice", "--json"},
+		{"work", "cancel", testGoalParkedCanonical, "--by=operator", "--json"},
 		{"work", "answer", "work-0142", "1"},
 		{"work", "reply", testGoalParkedCanonical},
 		{"work", "amend", testGoalParkedCanonical},
+		{"work", "request-authorization"},
 		{"work", "run", "--", "gh", "--version"},
 		{"work", "exec", "ls"},
 		{"work", "--", "ls"},
@@ -146,10 +163,15 @@ func TestWorkBypassPredicate(t *testing.T) {
 		}
 	}
 
-	// Non-`work` commands never enter the bypass.
+	// Enabled write subcommands and non-`work` commands exit the read-only bypass.
 	deny := [][]string{
 		nil,
 		{},
+		{"work", "submit", "--kind", "goal", "--goal", "hi", "--key", "k1"},
+		{"work", "submit", "--kind", "goal", "--goal", "--by", "--key", "k1"},
+		{"work", "submit", "--kind", "verb", "--verb", "STATUS", "--target", "work-0142", "--key", "k2"},
+		{"work", "submit", "--file", "-"},
+		{"work", "cancel", testGoalParkedCanonical, "--key", "k3"},
 		{"run", "--", "gh", "--version"},
 		{"job", "status", testVerbParkedMergeNativeID},
 		{"desk", "status"},
@@ -505,39 +527,49 @@ func TestWorkCmdRefusesWritesAnswerAndArbitraryArgv(t *testing.T) {
 	cases := []struct {
 		name           string
 		args           []string
+		wantExit       int
+		wantCode       qmpCode
 		wantReason     string
 		wantRedirectOp string
 	}{
-		{"submit goal", []string{"submit", "--kind", "goal", "--goal", "do thing", "--json"}, "write_subcommand_disabled", ""},
-		{"submit goal mentioning word answer", []string{"submit", "--kind", "goal", "--goal", "answer", "--json"}, "write_subcommand_disabled", ""},
-		{"submit verb close", []string{"submit", "--kind", "verb", "--verb", "CLOSE", "--target", "work-0142", "--json"}, "write_subcommand_disabled", ""},
-		{"cancel", []string{"cancel", testGoalParkedCanonical, "--json"}, "write_subcommand_disabled", ""},
-		{"reply", []string{"reply", testGoalParkedCanonical, "--json"}, "write_subcommand_disabled", ""},
-		{"amend", []string{"amend", testGoalDoneCanonical, "--json"}, "write_subcommand_disabled", ""},
-		{"request-authorization", []string{"request-authorization", "--json"}, "write_subcommand_disabled", ""},
-		{"answer subcommand", []string{"answer", "work-0142", "1", "--json"}, "answer_forbidden", "decision.answer"},
-		{"submit verb ANSWER", []string{"submit", "--kind", "verb", "--verb", "ANSWER", "--target", "work-0142", "--json"}, "answer_forbidden", "decision.answer"},
-		{"submit --verb=answer", []string{"submit", "--verb=answer", "--json"}, "answer_forbidden", "decision.answer"},
-		{"run shim attempt", []string{"run", "--json", "--", "gh", "pr", "merge", "1"}, "arbitrary_argv_forbidden", ""},
-		{"exec subcommand", []string{"exec", "ls", "--json"}, "arbitrary_argv_forbidden", ""},
-		{"bare separator", []string{"--", "ls"}, "arbitrary_argv_forbidden", ""},
-		{"get separator", []string{"get", "--json", "--", "ls"}, "arbitrary_argv_forbidden", ""},
-		{"list separator", []string{"list", "--json", "--", "sh", "-c", "id"}, "arbitrary_argv_forbidden", ""},
-		{"wait separator", []string{"wait", testGoalDoneCanonical, "--json", "--", "echo", "hi"}, "arbitrary_argv_forbidden", ""},
-		{"spoofed --by on get", []string{"get", testGoalDoneCanonical, "--by", "coordinator", "--json"}, "actor_is_channel_derived", ""},
-		{"spoofed --actor on list", []string{"list", "--actor=operator", "--json"}, "actor_is_channel_derived", ""},
-		{"spoofed -by on wait", []string{"wait", testGoalDoneCanonical, "-by", "human", "--json"}, "actor_is_channel_derived", ""},
-		{"unknown subcommand", []string{"frobnicate", "--json"}, "", ""},
+		{"submit goal missing key", []string{"submit", "--kind", "goal", "--goal", "do thing", "--json"}, qmpExitInvalid, qmpInvalidRequest, "", ""},
+		{"submit goal mentioning word answer without key", []string{"submit", "--kind", "goal", "--goal", "answer", "--json"}, qmpExitInvalid, qmpInvalidRequest, "", ""},
+		{"submit verb close", []string{"submit", "--kind", "verb", "--verb", "CLOSE", "--target", "work-0142", "--key", "k-close", "--json"}, qmpExitUnavailable, qmpUnsupportedAuthority, "", ""},
+		{"submit verb merge", []string{"submit", "--kind", "verb", "--verb", "MERGE", "--target", "work-0142", "--key", "k-merge", "--json"}, qmpExitUnavailable, qmpUnsupportedAuthority, "", ""},
+		{"submit verb dispatch", []string{"submit", "--kind", "verb", "--verb", "DISPATCH", "--target", "work-0142", "--key", "k-disp", "--json"}, qmpExitUnavailable, qmpUnsupportedAuthority, "", ""},
+		{"submit verb hold held", []string{"submit", "--kind", "verb", "--verb", "HOLD", "--target", "work-0142", "--key", "k-hold", "--json"}, qmpExitUnavailable, qmpUnsupportedAuthority, "verb_held_on_existing_command", ""},
+		{"submit verb resume held", []string{"submit", "--kind", "verb", "--verb", "RESUME", "--target", "work-0142", "--key", "k-res", "--json"}, qmpExitUnavailable, qmpUnsupportedAuthority, "verb_held_on_existing_command", ""},
+		{"submit verb stop held", []string{"submit", "--kind", "verb", "--verb", "STOP", "--target", "work-0142", "--key", "k-stop", "--json"}, qmpExitUnavailable, qmpUnsupportedAuthority, "verb_held_on_existing_command", ""},
+		{"cancel missing key", []string{"cancel", testGoalParkedCanonical, "--json"}, qmpExitInvalid, qmpInvalidRequest, "", ""},
+		{"reply", []string{"reply", testGoalParkedCanonical, "--json"}, qmpExitInvalid, qmpInvalidRequest, "write_subcommand_disabled", ""},
+		{"amend", []string{"amend", testGoalDoneCanonical, "--json"}, qmpExitInvalid, qmpInvalidRequest, "write_subcommand_disabled", ""},
+		{"request-authorization", []string{"request-authorization", "--json"}, qmpExitInvalid, qmpInvalidRequest, "write_subcommand_disabled", ""},
+		{"answer subcommand", []string{"answer", "work-0142", "1", "--json"}, qmpExitInvalid, qmpInvalidRequest, "answer_forbidden", "decision.answer"},
+		{"submit verb ANSWER", []string{"submit", "--kind", "verb", "--verb", "ANSWER", "--target", "work-0142", "--choice", "1", "--key", "k1", "--json"}, qmpExitInvalid, qmpInvalidRequest, "answer_forbidden", "decision.answer"},
+		{"submit --verb=answer", []string{"submit", "--verb=answer", "--json"}, qmpExitInvalid, qmpInvalidRequest, "answer_forbidden", "decision.answer"},
+		{"submit verb EXEC argv", []string{"submit", "--kind", "verb", "--verb", "EXEC", "--argv", "gh pr merge 88", "--json"}, qmpExitInvalid, qmpInvalidRequest, "arbitrary_argv_forbidden", ""},
+		{"run shim attempt", []string{"run", "--json", "--", "gh", "pr", "merge", "1"}, qmpExitInvalid, qmpInvalidRequest, "arbitrary_argv_forbidden", ""},
+		{"exec subcommand", []string{"exec", "ls", "--json"}, qmpExitInvalid, qmpInvalidRequest, "arbitrary_argv_forbidden", ""},
+		{"bare separator", []string{"--", "ls"}, qmpExitInvalid, qmpInvalidRequest, "arbitrary_argv_forbidden", ""},
+		{"get separator", []string{"get", "--json", "--", "ls"}, qmpExitInvalid, qmpInvalidRequest, "arbitrary_argv_forbidden", ""},
+		{"list separator", []string{"list", "--json", "--", "sh", "-c", "id"}, qmpExitInvalid, qmpInvalidRequest, "arbitrary_argv_forbidden", ""},
+		{"wait separator", []string{"wait", testGoalDoneCanonical, "--json", "--", "echo", "hi"}, qmpExitInvalid, qmpInvalidRequest, "arbitrary_argv_forbidden", ""},
+		{"spoofed --by on get", []string{"get", testGoalDoneCanonical, "--by", "coordinator", "--json"}, qmpExitInvalid, qmpInvalidRequest, "actor_is_channel_derived", ""},
+		{"spoofed --actor on list", []string{"list", "--actor=operator", "--json"}, qmpExitInvalid, qmpInvalidRequest, "actor_is_channel_derived", ""},
+		{"spoofed -by on wait", []string{"wait", testGoalDoneCanonical, "-by", "human", "--json"}, qmpExitInvalid, qmpInvalidRequest, "actor_is_channel_derived", ""},
+		{"spoofed --by on submit", []string{"submit", "--kind", "goal", "--goal", "hi", "--key", "k1", "--by", "operator", "--json"}, qmpExitInvalid, qmpInvalidRequest, "actor_is_channel_derived", ""},
+		{"spoofed --actor on cancel", []string{"cancel", testGoalParkedCanonical, "--key", "k1", "--actor", "operator", "--json"}, qmpExitInvalid, qmpInvalidRequest, "actor_is_channel_derived", ""},
+		{"unknown subcommand", []string{"frobnicate", "--json"}, qmpExitInvalid, qmpInvalidRequest, "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			env, buf := workTestEnv(testUnifiedStateDir, nil)
 			err := workCmd(env, tc.args)
-			assertExitCode(t, err, qmpExitInvalid)
+			assertExitCode(t, err, tc.wantExit)
 			if workWantsJSON(tc.args) {
 				qe := decodeJSONError(t, buf.Bytes())
-				if qe.Error.Code != qmpInvalidRequest {
-					t.Fatalf("code=%q, want invalid_request", qe.Error.Code)
+				if qe.Error.Code != tc.wantCode {
+					t.Fatalf("code=%q, want %q", qe.Error.Code, tc.wantCode)
 				}
 				if tc.wantReason != "" && qe.Error.Details["reason"] != tc.wantReason {
 					t.Fatalf("details=%#v, want reason=%q", qe.Error.Details, tc.wantReason)
@@ -870,15 +902,17 @@ func TestWorkCLIIntegrationReadOnlyLegacyNoRepo(t *testing.T) {
 				}
 			}
 
-			// 7. refused write/ANSWER/argv/unknown subcommands stay inert with exit 10 and empty stderr
+			// 7. disabled write/ANSWER/argv/unknown subcommands stay inert with exit 10 and empty stderr
 			for _, tc := range []struct {
 				args       []string
 				wantReason string
 				wantRedir  string
 			}{
-				{[]string{"work", "submit", "--kind", "goal", "--goal", "hi", "--json"}, "write_subcommand_disabled", ""},
+				{[]string{"work", "reply", testGoalParkedCanonical, "--json"}, "write_subcommand_disabled", ""},
+				{[]string{"work", "amend", testGoalDoneCanonical, "--json"}, "write_subcommand_disabled", ""},
+				{[]string{"work", "request-authorization", "--json"}, "write_subcommand_disabled", ""},
 				{[]string{"work", "submit", "--kind", "verb", "--verb", "ANSWER", "--target", "work-0142", "--json"}, "answer_forbidden", "decision.answer"},
-				{[]string{"work", "cancel", testGoalParkedCanonical, "--json"}, "write_subcommand_disabled", ""},
+				{[]string{"work", "submit", "--kind", "verb", "--verb", "EXEC", "--argv", "ls", "--json"}, "arbitrary_argv_forbidden", ""},
 				{[]string{"work", "answer", "work-0142", "1", "--json"}, "answer_forbidden", "decision.answer"},
 				{[]string{"work", "run", "--json", "--", "gh", "pr", "merge", "1"}, "arbitrary_argv_forbidden", ""},
 				{[]string{"work", "exec", "ls", "--json"}, "arbitrary_argv_forbidden", ""},
@@ -1048,7 +1082,7 @@ func TestWorkCLIIntegrationReadOnlyLegacyNoRepo(t *testing.T) {
 		}
 	})
 
-	t.Run("write subcommands, ANSWER, and arbitrary argv refused end-to-end", func(t *testing.T) {
+	t.Run("refused subcommands, ANSWER, arbitrary argv, and unsupported verbs leave state untouched", func(t *testing.T) {
 		home := t.TempDir()
 		cwd := t.TempDir()
 		state := filepath.Join(home, ".local", "state", "quartermaster")
@@ -1058,22 +1092,32 @@ func TestWorkCLIIntegrationReadOnlyLegacyNoRepo(t *testing.T) {
 
 		for _, tc := range []struct {
 			args       []string
+			wantExit   int
+			wantCode   qmpCode
 			wantReason string
 			wantRedir  string
 		}{
-			{[]string{"work", "submit", "--kind", "goal", "--goal", "hi", "--json"}, "write_subcommand_disabled", ""},
-			{[]string{"work", "submit", "--kind", "verb", "--verb", "ANSWER", "--target", "work-0142", "--json"}, "answer_forbidden", "decision.answer"},
-			{[]string{"work", "cancel", testGoalParkedCanonical, "--json"}, "write_subcommand_disabled", ""},
-			{[]string{"work", "answer", "work-0142", "1", "--json"}, "answer_forbidden", "decision.answer"},
-			{[]string{"work", "run", "--json", "--", "gh", "pr", "merge", "1"}, "arbitrary_argv_forbidden", ""},
-			{[]string{"work", "get", "--json", "--", "ls"}, "arbitrary_argv_forbidden", ""},
+			{[]string{"work", "reply", testGoalParkedCanonical, "--json"}, qmpExitInvalid, qmpInvalidRequest, "write_subcommand_disabled", ""},
+			{[]string{"work", "amend", testGoalDoneCanonical, "--json"}, qmpExitInvalid, qmpInvalidRequest, "write_subcommand_disabled", ""},
+			{[]string{"work", "submit", "--kind", "verb", "--verb", "ANSWER", "--target", "work-0142", "--choice", "1", "--key", "k1", "--json"}, qmpExitInvalid, qmpInvalidRequest, "answer_forbidden", "decision.answer"},
+			{[]string{"work", "submit", "--kind", "verb", "--verb", "EXEC", "--argv", "gh pr merge 88", "--json"}, qmpExitInvalid, qmpInvalidRequest, "arbitrary_argv_forbidden", ""},
+			{[]string{"work", "submit", "--kind", "verb", "--verb", "CLOSE", "--target", "work-0142", "--key", "k2", "--json"}, qmpExitUnavailable, qmpUnsupportedAuthority, "", ""},
+			{[]string{"work", "submit", "--kind", "verb", "--verb", "MERGE", "--target", "work-0142", "--key", "k3", "--json"}, qmpExitUnavailable, qmpUnsupportedAuthority, "", ""},
+			{[]string{"work", "submit", "--kind", "verb", "--verb", "DISPATCH", "--target", "work-0142", "--key", "k4", "--json"}, qmpExitUnavailable, qmpUnsupportedAuthority, "", ""},
+			{[]string{"work", "submit", "--kind", "verb", "--verb", "HOLD", "--target", "work-0142", "--key", "k5", "--json"}, qmpExitUnavailable, qmpUnsupportedAuthority, "verb_held_on_existing_command", ""},
+			{[]string{"work", "answer", "work-0142", "1", "--json"}, qmpExitInvalid, qmpInvalidRequest, "answer_forbidden", "decision.answer"},
+			{[]string{"work", "run", "--json", "--", "gh", "pr", "merge", "1"}, qmpExitInvalid, qmpInvalidRequest, "arbitrary_argv_forbidden", ""},
+			{[]string{"work", "get", "--json", "--", "ls"}, qmpExitInvalid, qmpInvalidRequest, "arbitrary_argv_forbidden", ""},
 		} {
 			out, errOut, code := runSubprocess(t, bin, cwd, env, tc.args...)
-			if code != qmpExitInvalid || errOut != "" {
+			if code != tc.wantExit || errOut != "" {
 				t.Fatalf("%q: code=%d stderr=%q stdout=%q", tc.args, code, errOut, out)
 			}
 			qe := decodeJSONError(t, []byte(out))
-			if qe.Error.Code != qmpInvalidRequest || qe.Error.Details["reason"] != tc.wantReason {
+			if qe.Error.Code != tc.wantCode {
+				t.Fatalf("%q error = %+v, want code=%q", tc.args, qe.Error, tc.wantCode)
+			}
+			if tc.wantReason != "" && qe.Error.Details["reason"] != tc.wantReason {
 				t.Fatalf("%q error = %+v, want reason=%q", tc.args, qe.Error, tc.wantReason)
 			}
 			if tc.wantRedir != "" && qe.Error.Details["redirect_operation"] != tc.wantRedir {
@@ -1083,7 +1127,143 @@ func TestWorkCLIIntegrationReadOnlyLegacyNoRepo(t *testing.T) {
 
 		after := captureInertTreeSnapshot(t, state)
 		if !slices.Equal(before, after) {
-			t.Fatalf("refused work write subcommands mutated state:\nbefore=%+v\nafter=%+v", before, after)
+			t.Fatalf("refused work invocations mutated state:\nbefore=%+v\nafter=%+v", before, after)
+		}
+	})
+
+	t.Run("work submit and work cancel end-to-end via CLI flags and --file", func(t *testing.T) {
+		home := t.TempDir()
+		cwd := t.TempDir()
+		env := cleanSubprocessEnv(home, "")
+
+		// 1. Submit goal via CLI flags, replay identical, reject conflicting key.
+		out, errOut, code := runSubprocess(t, bin, cwd, env,
+			"work", "submit", "--kind", "goal", "--bead", "work-0301", "--goal", "Verify release checks.", "--key", "cli-goal-1", "--json")
+		if code != 0 || errOut != "" {
+			t.Fatalf("work submit goal: code=%d stderr=%q stdout=%q", code, errOut, out)
+		}
+		var goalAdm WorkAdmissionEnvelope
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(out)), &goalAdm); err != nil {
+			t.Fatalf("decode goal admission: %v (%s)", err, out)
+		}
+		if goalAdm.Kind != WorkEnvelopeKindAdmission || goalAdm.Op != WorkOpRunSubmit ||
+			goalAdm.Admission.Status != WorkAdmissionStatusAccepted || goalAdm.Admission.Deduped ||
+			!strings.HasPrefix(goalAdm.Admission.RunID, "run-g-") {
+			t.Fatalf("unexpected goal admission: %+v", goalAdm)
+		}
+
+		// Replay identical returns immutable original accepted_at + deduped=true.
+		out, errOut, code = runSubprocess(t, bin, cwd, env,
+			"work", "submit", "--kind", "goal", "--bead", "work-0301", "--goal", "Verify release checks.", "--key", "cli-goal-1", "--json")
+		if code != 0 || errOut != "" {
+			t.Fatalf("work submit goal replay: code=%d stderr=%q stdout=%q", code, errOut, out)
+		}
+		var goalReplay WorkAdmissionEnvelope
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(out)), &goalReplay); err != nil {
+			t.Fatalf("decode goal replay: %v", err)
+		}
+		if !goalReplay.Admission.Deduped || goalReplay.Admission.RunID != goalAdm.Admission.RunID ||
+			!goalReplay.Admission.AcceptedAt.Equal(goalAdm.Admission.AcceptedAt) {
+			t.Fatalf("goal replay mismatch: got %+v want id=%q at=%v", goalReplay.Admission, goalAdm.Admission.RunID, goalAdm.Admission.AcceptedAt)
+		}
+
+		// Conflicting payload on same key -> exit 12 key_conflict with zero run_id leak.
+		out, errOut, code = runSubprocess(t, bin, cwd, env,
+			"work", "submit", "--kind", "goal", "--bead", "work-0302", "--goal", "Different goal.", "--key", "cli-goal-1", "--json")
+		if code != qmpExitConflict || errOut != "" {
+			t.Fatalf("work submit conflict: code=%d stderr=%q stdout=%q", code, errOut, out)
+		}
+		if strings.Contains(out, goalAdm.Admission.RunID) || strings.Contains(out, goalAdm.Admission.LegacyRef.ID) {
+			t.Fatalf("conflict response leaked run_id: %s", out)
+		}
+		if qe := decodeJSONError(t, []byte(out)); qe.Error.Code != qmpKeyConflict {
+			t.Fatalf("conflict code = %q, want key_conflict", qe.Error.Code)
+		}
+
+		// 2. Submit single-target STATUS via --file <json>.
+		reqFile := filepath.Join(t.TempDir(), "status-req.json")
+		if err := os.WriteFile(reqFile, []byte(`{"v":1,"op":"run.submit","idempotency_key":"cli-status-1","payload":{"kind":"verb","verb":"STATUS","target":"work-0301","why":"cli check"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, errOut, code = runSubprocess(t, bin, cwd, env, "work", "submit", "--file", reqFile, "--json")
+		if code != 0 || errOut != "" {
+			t.Fatalf("work submit --file status: code=%d stderr=%q stdout=%q", code, errOut, out)
+		}
+		var statusAdm WorkAdmissionEnvelope
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(out)), &statusAdm); err != nil {
+			t.Fatalf("decode status admission: %v", err)
+		}
+		if statusAdm.Admission.RunKind != WorkRunKindVerb || statusAdm.Admission.Verb != JobVerbStatus || !strings.HasPrefix(statusAdm.Admission.RunID, "run-v-") {
+			t.Fatalf("unexpected status admission: %+v", statusAdm)
+		}
+
+		// Reject duplicate JSON key in --file with exit 10.
+		dupFile := filepath.Join(t.TempDir(), "dup-req.json")
+		if err := os.WriteFile(dupFile, []byte(`{"v":1,"op":"run.submit","idempotency_key":"k-dup","payload":{"kind":"verb","verb":"STATUS","verb":"CLOSE","target":"work-0301"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, errOut, code = runSubprocess(t, bin, cwd, env, "work", "submit", "--file", dupFile, "--json")
+		if code != qmpExitInvalid || errOut != "" {
+			t.Fatalf("duplicate key file: code=%d stderr=%q stdout=%q", code, errOut, out)
+		}
+		if qe := decodeJSONError(t, []byte(out)); qe.Error.Code != qmpInvalidRequest || qe.Error.Details["reason"] != "duplicate_key" {
+			t.Fatalf("duplicate key error = %+v", qe.Error)
+		}
+
+		// 3. Cancel queued goal via CLI flags, verify work get sees canceled=true, verify events poll sees run.created + run.finished.
+		out, errOut, code = runSubprocess(t, bin, cwd, env,
+			"work", "cancel", goalAdm.Admission.RunID, "--key", "cli-cancel-1", "--reason", "operator withdrew", "--json")
+		if code != 0 || errOut != "" {
+			t.Fatalf("work cancel: code=%d stderr=%q stdout=%q", code, errOut, out)
+		}
+		var cancelAdm WorkAdmissionEnvelope
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(out)), &cancelAdm); err != nil {
+			t.Fatalf("decode cancel admission: %v", err)
+		}
+		if cancelAdm.Op != WorkOpRunCancel || cancelAdm.Admission.Status != WorkAdmissionStatusCanceled || cancelAdm.Admission.Deduped {
+			t.Fatalf("unexpected cancel admission: %+v", cancelAdm)
+		}
+
+		out, errOut, code = runSubprocess(t, bin, cwd, env, "work", "get", goalAdm.Admission.RunID, "--json")
+		if code != 0 || errOut != "" {
+			t.Fatalf("work get after cancel: code=%d stderr=%q stdout=%q", code, errOut, out)
+		}
+		var obs WorkRunEnvelope
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(out)), &obs); err != nil {
+			t.Fatalf("decode obs: %v", err)
+		}
+		if obs.State != DelegationBlocked || !obs.Canceled || !obs.Terminal {
+			t.Fatalf("obs after cancel = (state=%q canceled=%v terminal=%v)", obs.State, obs.Canceled, obs.Terminal)
+		}
+
+		// Write minimal repo config so `events poll` (which requires repo in main.go)
+		// can inspect the exact events emitted by the repo-less work submit/cancel calls.
+		cfgDir := filepath.Join(home, ".config", "quartermaster")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("repo = \""+cwd+"\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, errOut, code = runSubprocess(t, bin, cwd, env, "events", "poll", "--since", "0", "--json")
+		if code != 0 || errOut != "" {
+			t.Fatalf("events poll: code=%d stderr=%q stdout=%q", code, errOut, out)
+		}
+		var evResp EventPollResponse
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(out)), &evResp); err != nil {
+			t.Fatalf("decode events poll: %v", err)
+		}
+		var created, finished int
+		for _, ev := range evResp.Events {
+			if ev.Kind == qmpEventRunCreated {
+				created++
+			}
+			if ev.Kind == qmpEventRunFinished {
+				finished++
+			}
+		}
+		if created != 2 || finished != 1 {
+			t.Fatalf("events poll counts created=%d finished=%d, want 2 and 1", created, finished)
 		}
 	})
 }

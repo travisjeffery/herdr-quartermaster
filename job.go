@@ -97,10 +97,14 @@ const (
 )
 
 var (
-	errJob            = errors.New("job")
-	errJobKeyConflict = errors.New("idempotency key conflict")
-	errJobNotTerminal = errors.New("job has not finished")
-	errJobNotCancel   = errors.New("job cannot be canceled")
+	errJob                = errors.New("job")
+	errJobNotFound        = errors.New("no such job")
+	errJobKeyConflict     = errors.New("idempotency key conflict")
+	errJobNotTerminal     = errors.New("job has not finished")
+	errJobNotCancel       = errors.New("job cannot be canceled")
+	errJobAlreadyAdmitted = errors.New("job already admitted")
+	errJobParked          = errors.New("job is parked")
+	errJobTerminal        = errors.New("job already finished")
 )
 
 var (
@@ -374,6 +378,10 @@ func appendJobEvent(spec JobSpec, e jobEvent) error {
 	if err := appendPrivateJSONL(p, e); err != nil {
 		return err
 	}
+	return emitJobEventTelemetry(spec, e)
+}
+
+func emitJobEventTelemetry(spec JobSpec, e jobEvent) error {
 	text := fmt.Sprintf("job %s (%s %s) %s", short(spec.ID), spec.Request.Verb, orDash(e.Bead), e.Kind)
 	for _, s := range []string{e.AuditNote, e.Summary, e.Why} {
 		if s != "" {
@@ -400,6 +408,7 @@ func appendJobEvent(spec JobSpec, e jobEvent) error {
 	if qmpKind := jobQMPEventKind(e.Kind); qmpKind != "" {
 		data, _ := json.Marshal(map[string]any{
 			"kind":     "verb",
+			"run_id":   "run-v-" + spec.ID,
 			"verb":     spec.Request.Verb,
 			"event":    e.Kind,
 			"canceled": e.Kind == jobEventCanceled,
@@ -1165,6 +1174,190 @@ func submitJob(req JobRequest, key string, now time.Time) (JobView, error) {
 		return nil
 	})
 	return view, err
+}
+
+// writeQueuedJobWithSpec atomically publishes a content-addressed queued job
+// under the job store lock without touching legacy jobs/keys/. Both
+// events.jsonl and job.json are staged inside a hidden .tmp-* directory
+// (ignored by jobIDRE) and atomically renamed into jobs/<id> so lock-free
+// strict readers (ListRuns) never observe a spec-less or events-less job
+// directory. If job.json already exists with events (crash recovery after
+// native publish), it returns the existing view with existed=true without
+// writing or re-emitting run.created.
+func writeQueuedJobWithSpec(spec JobSpec, onAfterEvents func() error) (JobView, bool, error) {
+	if spec.Version != jobSchemaVersion || !jobIDRE.MatchString(spec.ID) || strings.TrimSpace(spec.Key) == "" || spec.CreatedAt.IsZero() {
+		return JobView{}, false, fmt.Errorf("%w: invalid job spec", errJob)
+	}
+	wantID, derr := spec.digest()
+	if derr != nil || wantID != spec.ID {
+		return JobView{}, false, fmt.Errorf("%w: job spec digest mismatch", errJob)
+	}
+	spec.CreatedAt = spec.CreatedAt.UTC()
+
+	var view JobView
+	existed := false
+	err := withJobStoreLock(func() error {
+		specPath := filepath.Join(jobDir(spec.ID), "job.json")
+		if _, serr := os.Stat(specPath); serr == nil {
+			existingSpec, rerr := readJobSpecByID(spec.ID)
+			if rerr != nil {
+				return rerr
+			}
+			events, eerr := readJobEvents(spec.ID)
+			if eerr != nil {
+				return eerr
+			}
+			if len(events) > 0 {
+				view = reconstructJob(existingSpec, events, existingSpec.CreatedAt)
+				existed = true
+				return nil
+			}
+		} else if !errors.Is(serr, fs.ErrNotExist) {
+			return serr
+		}
+
+		if err := ensurePrivateDir(jobsDir()); err != nil {
+			return err
+		}
+		stageDir, err := os.MkdirTemp(jobsDir(), ".tmp-"+spec.ID[:12]+"-")
+		if err != nil {
+			return err
+		}
+		published := false
+		defer func() {
+			if !published {
+				_ = os.RemoveAll(stageDir)
+			}
+		}()
+		if err := os.Chmod(stageDir, 0o700); err != nil {
+			return err
+		}
+
+		bead := ""
+		if beadName.MatchString(spec.Request.Target) {
+			bead = spec.Request.Target
+		}
+		queuedEv := jobEvent{
+			At:          spec.CreatedAt,
+			Kind:        jobEventQueued,
+			Bead:        bead,
+			Class:       -1,
+			Level:       -1,
+			EffectiveBy: spec.Request.By,
+		}
+		evBytes, err := json.Marshal(queuedEv)
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicPrivate(filepath.Join(stageDir, "events.jsonl"), append(evBytes, '\n')); err != nil {
+			return err
+		}
+		if onAfterEvents != nil {
+			if herr := onAfterEvents(); herr != nil {
+				return herr
+			}
+		}
+		specBytes, err := json.MarshalIndent(spec, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicPrivate(filepath.Join(stageDir, "job.json"), append(specBytes, '\n')); err != nil {
+			return err
+		}
+		if err := os.Rename(stageDir, jobDir(spec.ID)); err != nil {
+			return err
+		}
+		published = true
+		syncDirBestEffort(jobsDir())
+
+		if terr := emitJobEventTelemetry(spec, queuedEv); terr != nil {
+			return terr
+		}
+		view = reconstructJob(spec, []jobEvent{queuedEv}, spec.CreatedAt)
+		return nil
+	})
+	return view, existed, err
+}
+
+// cancelQueuedJob atomically cancels a job only while it is strictly queued
+// (pre-admission: zero claimed, intent, parked, answer_applied, or terminal
+// events). Running, parked, or terminal jobs are never mutated.
+func cancelQueuedJob(id, reason, by string, now time.Time) (JobView, string, bool, error) {
+	if !jobIDRE.MatchString(id) {
+		return JobView{}, "", false, fmt.Errorf("%w: invalid job id %q", errJob, id)
+	}
+	unlock, err := lockJob(id)
+	if err != nil {
+		if errors.Is(err, errBusy) {
+			return JobView{}, JobStateRunning, false, fmt.Errorf("%w: job %s is currently running", errJobAlreadyAdmitted, short(id))
+		}
+		return JobView{}, "", false, err
+	}
+	defer unlock()
+
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC()
+	if strings.TrimSpace(reason) == "" {
+		reason = "canceled"
+	}
+	by = oneLine(by)
+
+	var view JobView
+	var prevState string
+	var answered bool
+	err = withJobStoreLock(func() error {
+		spec, rerr := readJobSpecByID(id)
+		if rerr != nil {
+			if errors.Is(rerr, fs.ErrNotExist) {
+				return fmt.Errorf("%w: %s", errJobNotFound, id)
+			}
+			return rerr
+		}
+		events, eerr := readJobEvents(id)
+		if eerr != nil {
+			return eerr
+		}
+		cur := reconstructJob(spec, events, now)
+		view = cur
+		prevState = cur.State
+		answered = cur.parkedAnswered
+		if cur.Terminal {
+			return fmt.Errorf("%w: job %s is %s", errJobTerminal, short(id), cur.State)
+		}
+		if cur.intentPending || cur.parkedAnswered || cur.State == JobStateRunning {
+			return fmt.Errorf("%w: job %s is %s", errJobAlreadyAdmitted, short(id), cur.State)
+		}
+		if cur.State == JobStateParked {
+			return fmt.Errorf("%w: job %s is parked", errJobParked, short(id))
+		}
+		if cur.State != JobStateQueued {
+			return fmt.Errorf("%w: job %s is %s", errJobAlreadyAdmitted, short(id), cur.State)
+		}
+		for _, ev := range events {
+			if ev.Kind != jobEventQueued {
+				return fmt.Errorf("%w: job %s already transitioned (%s)", errJobAlreadyAdmitted, short(id), ev.Kind)
+			}
+		}
+		ev := jobEvent{
+			At:         now,
+			Kind:       jobEventCanceled,
+			Bead:       cur.Bead,
+			BeadStatus: cur.BeadStatus,
+			Class:      -1,
+			Level:      -1,
+			By:         by,
+			Why:        fmt.Sprintf("canceled by %s: %s", by, oneLine(reason)),
+		}
+		if aerr := appendJobEvent(spec, ev); aerr != nil {
+			return aerr
+		}
+		events = append(events, ev)
+		view = reconstructJob(spec, events, now)
+		return nil
+	})
+	return view, prevState, answered, err
 }
 
 // cancelJob cancels a job only before its effect runs (queued or parked).
