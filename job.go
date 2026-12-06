@@ -394,7 +394,39 @@ func appendJobEvent(spec JobSpec, e jobEvent) error {
 		Pass:   e.Kind == jobEventDone || (e.Kind == jobEventOutcome && e.Result == resultOK) || e.Kind == jobEventQueued,
 		Text:   text,
 	}
-	return appendJournal(rec)
+	if err := appendJournal(rec); err != nil {
+		return err
+	}
+	if qmpKind := jobQMPEventKind(e.Kind); qmpKind != "" {
+		data, _ := json.Marshal(map[string]any{
+			"kind":     "verb",
+			"verb":     spec.Request.Verb,
+			"event":    e.Kind,
+			"canceled": e.Kind == jobEventCanceled,
+		})
+		_, _ = qmpEmit(qmpEvent{
+			Kind:     qmpKind,
+			At:       e.At,
+			Audience: []string{qmpKindCoordinator},
+			Subject:  qmpSubject{Bead: bead, Run: spec.ID},
+			Data:     data,
+			Text:     text,
+		})
+	}
+	return nil
+}
+
+func jobQMPEventKind(kind string) string {
+	switch kind {
+	case jobEventQueued:
+		return qmpEventRunCreated
+	case jobEventClaimed, jobEventParked, jobEventAnswerApplied:
+		return qmpEventRunUpdated
+	case jobEventDone, jobEventBlocked, jobEventNeedsTJ, jobEventCanceled:
+		return qmpEventRunFinished
+	default:
+		return ""
+	}
 }
 
 func readJobEvents(id string) ([]jobEvent, error) {

@@ -500,12 +500,21 @@ func TestLeaseTickNoopWithoutLeases(t *testing.T) {
 		}
 	}
 	for name := range got {
+		if strings.HasPrefix(name, "events/") {
+			continue
+		}
 		if _, ok := want[name]; !ok {
 			t.Errorf("%s: the pass created it", name)
 		}
 	}
-	if got := stateDirs(t, state); strings.Join(got, " ") != strings.Join(wantDirs, " ") {
-		t.Errorf("directories = %q, want %q", got, wantDirs)
+	var gotDirs []string
+	for _, d := range stateDirs(t, state) {
+		if d != "events" && !strings.HasPrefix(d, "events/") {
+			gotDirs = append(gotDirs, d)
+		}
+	}
+	if strings.Join(gotDirs, " ") != strings.Join(wantDirs, " ") {
+		t.Errorf("directories = %q, want %q", gotDirs, wantDirs)
 	}
 }
 

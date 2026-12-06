@@ -871,3 +871,196 @@ func TestNotifyCLIEventsCommand(t *testing.T) {
 		}
 	}
 }
+
+// TestNotifyFeedByteIdenticalProjectionFromEventLog verifies that GET /events
+// returns a byte-identical JSON payload to the pre-change fixture both with
+// notify/events.json present and when projected purely from events/log.jsonl
+// (with notify/events.json removed), with zero foreign sequence gaps from
+// non-device protocol events and zero /tap/ URLs or sanitizer-removed secrets.
+func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
+	testTapOwnIP(t)
+	f := &fakePane{screens: []string{screen(t, "claude-idle.txt")}}
+	s := testTapServer(t, f, "iphone181")
+
+	// Exact pre-change GET /events JSON fixture for three existing kinds.
+	const wantFixture = `{
+  "version": 1,
+  "latest_seq": 3,
+  "next_since": 3,
+  "has_more": false,
+  "truncated": false,
+  "events": [
+    {
+      "seq": 1,
+      "version": 1,
+      "event": "needs_me",
+      "at": "2026-11-25T04:00:00Z",
+      "title": "Quartermaster: needs_me",
+      "body": "task-1: Approve prod deploy? [redacted]",
+      "inbox_url": "http://100.78.70.17:8642/inbox",
+      "items": [
+        {
+          "bead": "task-1",
+          "reason": "needs_me",
+          "summary": "Approve prod deploy?",
+          "class": 7
+        }
+      ]
+    },
+    {
+      "seq": 2,
+      "version": 1,
+      "event": "pr_merged",
+      "at": "2026-11-25T04:01:00Z",
+      "title": "Quartermaster: PR merged",
+      "body": "task-2: example/app#2 merged",
+      "items": [
+        {
+          "bead": "task-2",
+          "reason": "pr_merged",
+          "summary": "task-2: example/app#2 merged",
+          "pr": "example/app#2"
+        }
+      ]
+    },
+    {
+      "seq": 3,
+      "version": 1,
+      "event": "inbox_runner",
+      "at": "2026-11-25T04:02:00Z",
+      "title": "Quartermaster: headless inbox runner",
+      "body": "Handled 1/1 inbox item (merged).",
+      "runner": {
+        "exit_status": "ok",
+        "acked": 1,
+        "eligible": 1,
+        "kinds": [
+          "merged"
+        ],
+        "duration_ms": 420
+      }
+    }
+  ]
+}
+`
+
+	// Interleave non-device protocol events before, between, and after notify writes.
+	if _, err := qmpEmit(qmpEvent{
+		Kind: qmpEventSignalSet, At: time.Date(2026, 11, 25, 3, 59, 0, 0, time.UTC),
+		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-hidden"}, Text: "hidden before",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c7 := 7
+	if err := appendNotifyFeedEvents([]NotifyEnvelope{
+		{
+			Version:  1,
+			Event:    "needs_me",
+			At:       "2026-11-25T04:00:00Z",
+			Title:    "Quartermaster: needs_me",
+			Body:     "task-1: Approve prod deploy? http://100.78.70.17:8642/tap/YWJjZGVmZ2hpamtsbW5vcA.0123456789abcdef0123456789abcdef0123456789ab sk_live_1234567890abcdef",
+			InboxURL: "http://100.78.70.17:8642/inbox",
+			Items:    []NotifyItem{{Bead: "task-1", Reason: "needs_me", Summary: "Approve prod deploy?", Class: &c7}},
+		},
+	}); err != nil {
+		t.Fatalf("append notify 1: %v", err)
+	}
+
+	if _, err := qmpEmit(qmpEvent{
+		Kind: qmpEventLeaseAcquired, At: time.Date(2026, 11, 25, 4, 0, 30, 0, time.UTC),
+		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-hidden"}, Text: "hidden middle",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := appendNotifyFeedEvents([]NotifyEnvelope{
+		{
+			Version: 1,
+			Event:   "pr_merged",
+			At:      "2026-11-25T04:01:00Z",
+			Title:   "Quartermaster: PR merged",
+			Body:    "task-2: example/app#2 merged",
+			Items:   []NotifyItem{{Bead: "task-2", Reason: "pr_merged", Summary: "task-2: example/app#2 merged", PR: "example/app#2"}},
+		},
+		{
+			Version: 1,
+			Event:   "inbox_runner",
+			At:      "2026-11-25T04:02:00Z",
+			Title:   "Quartermaster: headless inbox runner",
+			Body:    "Handled 1/1 inbox item (merged).",
+			Runner:  &NotifyRunnerInfo{ExitStatus: "ok", Acked: 1, Eligible: 1, Kinds: []string{"merged"}, DurationMs: 420},
+		},
+	}); err != nil {
+		t.Fatalf("append notify 2-3: %v", err)
+	}
+
+	if _, err := qmpEmit(qmpEvent{
+		Kind: qmpEventRunFinished, At: time.Date(2026, 11, 25, 4, 3, 0, 0, time.UTC),
+		Audience: []string{qmpKindDesk}, Subject: qmpSubject{Bead: "task-hidden"}, Text: "hidden after",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Live GET /events matches pre-change fixture byte-for-byte.
+	rec1 := tapEventsRequest(s, http.MethodGet, "/events?since=0&limit=100", tapPhoneAddr)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("GET /events status = %d: %s", rec1.Code, rec1.Body.String())
+	}
+	if rec1.Body.String() != wantFixture {
+		t.Fatalf("GET /events mismatch:\ngot:\n%s\nwant:\n%s", rec1.Body.String(), wantFixture)
+	}
+
+	// 2. Remove notify/events.json so GET /events projects PURELY from events/log.jsonl
+	// and verify the output is still 100% byte-identical.
+	if err := os.Remove(notifyEventsPath()); err != nil {
+		t.Fatalf("remove notify/events.json: %v", err)
+	}
+	rec2 := tapEventsRequest(s, http.MethodGet, "/events?since=0&limit=100", tapPhoneAddr)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /events projected from log status = %d: %s", rec2.Code, rec2.Body.String())
+	}
+	if rec2.Body.String() != wantFixture {
+		t.Fatalf("GET /events projected from log mismatch:\ngot:\n%s\nwant:\n%s", rec2.Body.String(), wantFixture)
+	}
+
+	// 3. No /tap/ URL or sanitizer-removed secret in GET /events or events/log.jsonl.
+	rawLog, err := os.ReadFile(eventLogPath())
+	if err != nil {
+		t.Fatalf("read events/log.jsonl: %v", err)
+	}
+	for _, forbidden := range []string{"/tap/", "YWJjZGVmZ2hpamtsbW5vcA", "sk_live_1234567890abcdef", "task-hidden"} {
+		if strings.Contains(rec2.Body.String(), forbidden) {
+			t.Errorf("GET /events leaked %q", forbidden)
+		}
+	}
+	for _, forbidden := range []string{"/tap/", "YWJjZGVmZ2hpamtsbW5vcA", "sk_live_1234567890abcdef"} {
+		if strings.Contains(string(rawLog), forbidden) {
+			t.Errorf("events/log.jsonl leaked %q", forbidden)
+		}
+	}
+
+	// 4. A direct qmpEmit of a device notify.* event is projected automatically.
+	env4 := sanitizeNotifyEnvelope(NotifyEnvelope{
+		Version: 1,
+		Event:   "pr_ready",
+		At:      "2026-11-25T04:04:00Z",
+		Title:   "Quartermaster: PR ready to merge",
+		Body:    "task-4: example/app#4 ready",
+		Items:   []NotifyItem{{Bead: "task-4", Reason: "pr_ready", Summary: "ready", PR: "example/app#4"}},
+	})
+	if _, err := qmpEmit(notifyEnvelopeToQMPEvent(env4)); err != nil {
+		t.Fatalf("qmpEmit notify.pr_ready: %v", err)
+	}
+	rec3 := tapEventsRequest(s, http.MethodGet, "/events?since=3&limit=10", tapPhoneAddr)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("GET /events after direct qmpEmit status = %d: %s", rec3.Code, rec3.Body.String())
+	}
+	var p3 NotifyEventsResponse
+	if err := json.Unmarshal(rec3.Body.Bytes(), &p3); err != nil {
+		t.Fatal(err)
+	}
+	if p3.LatestSeq != 4 || p3.NextSince != 4 || len(p3.Events) != 1 || p3.Events[0].Seq != 4 || p3.Events[0].Event != "pr_ready" {
+		t.Fatalf("direct qmpEmit projection = %+v", p3)
+	}
+}

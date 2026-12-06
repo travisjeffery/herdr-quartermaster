@@ -443,6 +443,30 @@ func bindDelegationKey(key, id, digest string, now time.Time) error {
 	return writeAtomicPrivate(keyPath, append(b, '\n'))
 }
 
+func emitDelegationLifecycleEvent(kind string, d Delegation, at time.Time, by, summary string) {
+	data, _ := json.Marshal(map[string]any{
+		"kind":     "goal",
+		"state":    d.State,
+		"canceled": d.Canceled,
+		"by":       oneLine(by),
+	})
+	text := fmt.Sprintf("%s %s", d.ID, d.State)
+	if d.Canceled {
+		text = fmt.Sprintf("%s canceled", d.ID)
+	}
+	if s := oneLine(summary); s != "" {
+		text += ": " + shortTitle(s, 140)
+	}
+	_, _ = qmpEmit(qmpEvent{
+		Kind:     kind,
+		At:       at,
+		Audience: []string{qmpKindDesk, qmpKindCoordinator},
+		Subject:  qmpSubject{Bead: d.Bead, Run: d.ID},
+		Data:     data,
+		Text:     text,
+	})
+}
+
 // writeDelegation writes the queued event, then spec.json, for a reserved
 // id. spec.json is what publishes a delegation to readers and to
 // transitions, so none can see it, or write to it, before it is queued.
@@ -451,7 +475,8 @@ func writeDelegation(spec DelegationSpec) (Delegation, error) {
 	if err != nil {
 		return Delegation{}, err
 	}
-	if len(events) == 0 {
+	fresh := len(events) == 0
+	if fresh {
 		ev := DelegationEvent{At: spec.CreatedAt, State: DelegationQueued, By: spec.CreatedBy}
 		if err := appendDelegationEvent(spec.ID, ev); err != nil {
 			return Delegation{}, err
@@ -465,7 +490,11 @@ func writeDelegation(spec DelegationSpec) (Delegation, error) {
 	if err := writeAtomicPrivate(delegationSpecPath(spec.ID), append(b, '\n')); err != nil {
 		return Delegation{}, err
 	}
-	return foldDelegation(spec, events), nil
+	out := foldDelegation(spec, events)
+	if fresh {
+		emitDelegationLifecycleEvent(qmpEventRunCreated, out, spec.CreatedAt, spec.CreatedBy, spec.Goal)
+	}
+	return out, nil
 }
 
 // appendDelegationEvent appends one fsynced line to events.jsonl. A torn
@@ -738,6 +767,9 @@ func transitionDelegation(id, from, state, summary, by string, now time.Time) (D
 		changed = err == nil
 		return err
 	})
+	if err == nil && changed {
+		emitDelegationLifecycleEvent(qmpEventRunUpdated, out, now.UTC(), by, summary)
+	}
 	return out, changed, err
 }
 
@@ -759,6 +791,7 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 		now = time.Now()
 	}
 	var out Delegation
+	canceledNow := false
 	err = withDelegationLock(id, func() error {
 		cur, err := GetDelegation(id)
 		if err != nil {
@@ -778,8 +811,12 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 		if out, err = GetDelegation(id); err == nil && !out.Canceled {
 			err = fmt.Errorf("%w: %s did not record its cancellation", errDelegation, id)
 		}
+		canceledNow = err == nil
 		return err
 	})
+	if err == nil && canceledNow {
+		emitDelegationLifecycleEvent(qmpEventRunFinished, out, now.UTC(), by, reason)
+	}
 	return out, err
 }
 
@@ -845,6 +882,7 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 		now = time.Now()
 	}
 	var out Delegation
+	finishedNow := false
 	err = withDelegationLock(id, func() error {
 		cur, err := GetDelegation(id)
 		if err != nil {
@@ -872,6 +910,7 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 				// Never run the hook for an outcome the log does not hold.
 				return fmt.Errorf("%w: %s did not record its %s reply", errDelegation, id, r.State)
 			}
+			finishedNow = true
 		}
 		out = cur
 		if onTerminal == nil || cur.Notified {
@@ -882,6 +921,9 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 		out.Deduped = deduped
 		return err
 	})
+	if finishedNow {
+		emitDelegationLifecycleEvent(qmpEventRunFinished, out, now.UTC(), r.By, summary)
+	}
 	return out, err
 }
 
