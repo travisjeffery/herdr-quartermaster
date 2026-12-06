@@ -139,6 +139,11 @@ type deskDecisionView struct {
 	// operator has seen it.
 	ID  string `json:"id"`
 	Ack string `json:"ack,omitempty"`
+	// OutboxDelta, DayCount, and StillWaiting record how this decision relates
+	// to the durable outbox ledger for the desk surface.
+	OutboxDelta  string `json:"outbox_delta,omitempty"`
+	DayCount     int    `json:"day_count,omitempty"`
+	StillWaiting string `json:"still_waiting,omitempty"`
 }
 
 // deskDelegationView is one delegation as the desk session sees it.
@@ -184,10 +189,11 @@ type deskFleetView struct {
 // deskContextDoc is `quartermaster context --view desk`: exactly three
 // sections, in text and JSON alike.
 type deskContextDoc struct {
-	View              string               `json:"view"`
-	NeedsYourDecision []deskDecisionView   `json:"needs_your_decision"`
-	Delegations       []deskDelegationView `json:"delegations"`
-	Fleet             deskFleetView        `json:"fleet"`
+	View               string               `json:"view"`
+	NeedsYourDecision  []deskDecisionView   `json:"needs_your_decision"`
+	PreSurfaceResolved []PreSurfaceNote     `json:"presurface_resolved,omitempty"`
+	Delegations        []deskDelegationView `json:"delegations"`
+	Fleet              deskFleetView        `json:"fleet"`
 }
 
 // deskContextInput is what one desk view reads.
@@ -200,6 +206,8 @@ type deskContextInput struct {
 	tickerRunning bool
 	autonomy      contextAutonomy
 	warnings      []string
+	ledger        *OutboxLedger
+	preSurface    *PreSurfaceChecker
 	now           time.Time
 }
 
@@ -250,6 +258,7 @@ func deskAnswerHint(cfg Config, kind string, e DeskEvent) string {
 func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 	doc := deskContextDoc{View: contextViewDesk, NeedsYourDecision: []deskDecisionView{}, Delegations: []deskDelegationView{}}
 	results := map[string]DeskEventItem{}
+	var decisionEvents []DeskEventItem
 	for _, e := range in.events {
 		switch e.Kind {
 		case DeskDecisionNeeded:
@@ -263,10 +272,17 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 			if deskAckRefusal(e.DeskEvent) == "" {
 				v.Ack = deskAckHint(v.ID)
 			}
+			decisionEvents = append(decisionEvents, e)
 			doc.NeedsYourDecision = append(doc.NeedsYourDecision, v)
 		case DeskDelegationDone, DeskDelegationFailed:
 			results[e.DelegationID] = e // events are oldest first: keep the newest
 		}
+	}
+	if in.preSurface != nil {
+		doc.NeedsYourDecision, doc.PreSurfaceResolved = applyDeskPreSurfaceRecheck(decisionEvents, doc.NeedsYourDecision, in.preSurface)
+	}
+	if in.ledger != nil {
+		doc.NeedsYourDecision, _ = applyDeskOutboxLedger(doc.NeedsYourDecision, *in.ledger, in.now)
 	}
 	seen := map[string]bool{}
 	for _, d := range in.delegations {
@@ -380,8 +396,19 @@ func renderDeskContext(doc deskContextDoc, now time.Time, asJSON bool) (string, 
 	if len(doc.NeedsYourDecision) == 0 {
 		b.WriteString("Nothing waits on the operator.\n")
 	}
+	var repeats []deskDecisionView
 	for _, d := range doc.NeedsYourDecision {
+		if d.OutboxDelta == OutboxDeltaRepeat {
+			repeats = append(repeats, d)
+			continue
+		}
 		writeDeskDecision(&b, d, now)
+	}
+	for _, d := range repeats {
+		writeDeskDecisionRepeat(&b, d)
+	}
+	for _, n := range doc.PreSurfaceResolved {
+		writePreSurfaceNote(&b, n)
 	}
 	b.WriteString("\n## Delegations\n\n")
 	if len(doc.Delegations) == 0 {
@@ -453,6 +480,58 @@ func writeDeskDecision(b *strings.Builder, d deskDecisionView, now time.Time) {
 	if d.Ack != "" {
 		fmt.Fprintf(b, "  ack: %s (once the operator has seen it)\n", d.Ack)
 	}
+}
+
+func writeDeskDecisionOrRepeat(b *strings.Builder, d deskDecisionView, now time.Time) {
+	if d.OutboxDelta == OutboxDeltaRepeat {
+		writeDeskDecisionRepeat(b, d)
+		return
+	}
+	writeDeskDecision(b, d, now)
+}
+
+func writeDeskDecisionRepeat(b *strings.Builder, d deskDecisionView) {
+	head := []string{}
+	more := ""
+	switch {
+	case d.Bead != "":
+		head = append(head, d.Bead)
+		more = "quartermaster show " + d.Bead
+	case d.Target != "":
+		head = append(head, d.Target)
+		more = "quartermaster prompt " + d.Target
+	default:
+		head = append(head, d.ID)
+	}
+	if d.Ack != "" {
+		more = d.Ack
+	}
+	what := d.Kind
+	if d.Reason != "" && d.Reason != d.Kind {
+		what += " (" + d.Reason + ")"
+	}
+	head = append(head, what)
+	if d.Class != nil {
+		head = append(head, fmt.Sprintf("class %d", *d.Class))
+	}
+	wait := d.StillWaiting
+	if wait == "" {
+		wait = fmt.Sprintf("still waiting, day %d", max(1, d.DayCount))
+	}
+	head = append(head, wait)
+	if more != "" {
+		fmt.Fprintf(b, "- %s (`%s`)\n", strings.Join(head, " · "), more)
+	} else {
+		fmt.Fprintf(b, "- %s\n", strings.Join(head, " · "))
+	}
+}
+
+func writePreSurfaceNote(b *strings.Builder, n PreSurfaceNote) {
+	label := n.Bead
+	if label == "" {
+		label = n.ItemID
+	}
+	fmt.Fprintf(b, "- %s: cleared before surfacing — %s\n", label, n.Evidence)
 }
 
 func writeDeskDelegation(b *strings.Builder, d deskDelegationView, now time.Time) {
@@ -574,15 +653,46 @@ func deskContextCmd(cfg Config, asJSON bool, out io.Writer) error {
 		tickerRunning: running,
 		autonomy:      auto,
 		warnings:      contextWarnings(cfg, threads, nil, nil, st),
+		preSurface:    livePreSurfaceChecker(cfg, st, threads),
 		now:           now,
 	}
 	if cfg.Delegated() {
 		in.layer2 = layer2LayerStatus(cfg, agents, coordinatorExecStatusNow)
 	}
-	s, err := renderDeskContext(buildDeskContext(cfg, in), now, asJSON)
+	return deskContextCmdWith(cfg, in, asJSON, out)
+}
+
+// deskContextCmdWith renders the desk view against the outbox ledger and
+// commits the desk outbox ledger entries and delivery cursor only after the
+// rendered output is written without error.
+func deskContextCmdWith(cfg Config, in deskContextInput, asJSON bool, out io.Writer) error {
+	now := in.now
+	if now.IsZero() {
+		now = time.Now()
+		in.now = now
+	}
+	ledger, ledgerErr := loadOutboxLedger()
+	if ledgerErr != nil {
+		in.warnings = append(in.warnings, "outbox ledger: "+ledgerErr.Error())
+	} else {
+		in.ledger = &ledger
+	}
+	doc := buildDeskContext(cfg, in)
+	s, err := renderDeskContext(doc, now, asJSON)
 	if err != nil {
 		return err
 	}
-	_, err = io.WriteString(out, s)
-	return err
+	cands := deskDecisionOutboxCandidates(doc.NeedsYourDecision)
+	cursor := ""
+	if wm := deskWatermark(time.Time{}, in.events); !wm.IsZero() {
+		cursor = deskStamp(wm.UnixNano())
+	}
+	if ledgerErr != nil || (len(cands) == 0 && cursor == "" && !outboxLedgerExists()) {
+		_, err = io.WriteString(out, s)
+		return err
+	}
+	return deliverAndCommitOutbox(OutboxSurfaceDesk, cands, cursor, true, now, func() error {
+		_, err := io.WriteString(out, s)
+		return err
+	})
 }

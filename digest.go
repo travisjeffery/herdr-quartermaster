@@ -83,6 +83,9 @@ type DigestItem struct {
 	ParkedReason string
 	parkedKind   string
 	SnoozedUntil time.Time
+	OutboxDelta  string
+	DayCount     int
+	StillWaiting string
 }
 
 type Digest struct {
@@ -97,6 +100,9 @@ type Digest struct {
 	// DistillPending holds pending closed-loop distillation proposals when
 	// [distill] is enabled and pending items exist.
 	DistillPending []DistillProposal
+	// PreSurfaceResolved lists non-guarded waiting items cleared on live
+	// re-check right before surfacing.
+	PreSurfaceResolved []PreSurfaceNote
 }
 
 // digestState is what the digest remembers between runs: each bead's section,
@@ -154,20 +160,25 @@ type digestEnv struct {
 	ticker         func() TickerState
 	snoozes        func() SnoozeState
 	lookup         func(urls []string) (map[string]DigestPR, int, error)
+	show           func(id string) (Bead, error)
+	lookupRun      func(repo, id string) (Run, error)
 	distillPending func() ([]DistillProposal, error)
 }
 
 func liveDigestEnv(cfg Config) digestEnv {
+	gh := GH{repo: cfg.Repo}
 	return digestEnv{
 		cfg:  cfg,
 		open: func() ([]Bead, error) { return Beads{}.list() },
 		closed: func(since time.Time) ([]Bead, error) {
 			return Beads{}.list("--status", StatusClosed, "--closed-after", since.UTC().Format(time.RFC3339))
 		},
-		agents:  newHerdr().on(cfg.coordSocket()).Agents,
-		ticker:  loadState,
-		snoozes: loadSnoozeState,
-		lookup:  GH{repo: cfg.Repo}.DigestPRs,
+		agents:    newHerdr().on(cfg.coordSocket()).Agents,
+		ticker:    loadState,
+		snoozes:   loadSnoozeState,
+		lookup:    gh.DigestPRs,
+		show:      Beads{}.Show,
+		lookupRun: gh.RunView,
 		distillPending: func() ([]DistillProposal, error) {
 			if !cfg.Distill.enabled() {
 				return nil, nil
@@ -767,6 +778,7 @@ func renderDigest(d Digest) string {
 	for _, c := range d.Changes {
 		fmt.Fprintf(&s, "- %s\n", c)
 	}
+	writeDigestPreSurfaceResolved(&s, d.PreSurfaceResolved)
 	if len(d.DistillPending) > 0 {
 		fmt.Fprintf(&s, "\n## Pending distill proposals (%d)\n\n", len(d.DistillPending))
 		shown := d.DistillPending
@@ -792,22 +804,8 @@ func renderDigest(d Digest) string {
 	}
 	for _, sec := range []Section{SecNeedsYou, SecWaiting, SecMerged, SecRollingOut, SecBlocked, SecInProgress, SecReady, SecBacklog} {
 		items := d.Sections[sec]
-		if sec == SecNeedsYou {
-			active, parked, snoozed, dormant := d.needsYouSplit()
-			if len(parked) > 0 {
-				fmt.Fprintf(&s, "\n## Needs you — Active (%d)\n\n", len(active))
-				if len(active) == 0 {
-					s.WriteString("_None._\n")
-				}
-				for _, it := range active {
-					writeItem(it)
-				}
-				fmt.Fprintf(&s, "\n### Parked / Dormant (%s)\n\n", formatParkedBreakdown(snoozed, dormant))
-				for _, it := range parked {
-					writeItem(it)
-				}
-				continue
-			}
+		if sec == SecNeedsYou && writeDigestNeedsYou(&s, d, writeItem) {
+			continue
 		}
 		fmt.Fprintf(&s, "\n## %s (%d)\n\n", sec, len(items))
 		if len(items) == 0 {
@@ -863,23 +861,91 @@ type digestItemJSON struct {
 	Blockers     []string   `json:"blockers,omitempty"`
 	PR           *DigestPR  `json:"pr"`
 	OpenPRs      int        `json:"open_prs,omitempty"`
+	OutboxDelta  string     `json:"outbox_delta,omitempty"`
+	DayCount     int        `json:"day_count,omitempty"`
+	StillWaiting string     `json:"still_waiting,omitempty"`
 }
 
 type digestJSON struct {
-	At               time.Time         `json:"at"`
-	Summary          digestSummaryJSON `json:"summary"`
-	Warnings         []string          `json:"warnings,omitempty"`
-	Changes          []string          `json:"changes"`
-	NeedsYou         []digestItemJSON  `json:"needs_you"`
-	NeedsYouParked   []digestItemJSON  `json:"needs_you_parked"`
-	Waiting          []digestItemJSON  `json:"waiting"`
-	Merged           []digestItemJSON  `json:"merged"`
-	RollingOut       []digestItemJSON  `json:"rolling_out"`
-	Blocked          []digestItemJSON  `json:"blocked"`
-	InProgress       []digestItemJSON  `json:"in_progress"`
-	Ready            []digestItemJSON  `json:"ready"`
-	Backlog          []digestItemJSON  `json:"backlog"`
-	DistillProposals []DistillProposal `json:"distill_proposals,omitempty"`
+	At                 time.Time         `json:"at"`
+	Summary            digestSummaryJSON `json:"summary"`
+	Warnings           []string          `json:"warnings,omitempty"`
+	Changes            []string          `json:"changes"`
+	PreSurfaceResolved []PreSurfaceNote  `json:"presurface_resolved,omitempty"`
+	NeedsYou           []digestItemJSON  `json:"needs_you"`
+	NeedsYouParked     []digestItemJSON  `json:"needs_you_parked"`
+	Waiting            []digestItemJSON  `json:"waiting"`
+	Merged             []digestItemJSON  `json:"merged"`
+	RollingOut         []digestItemJSON  `json:"rolling_out"`
+	Blocked            []digestItemJSON  `json:"blocked"`
+	InProgress         []digestItemJSON  `json:"in_progress"`
+	Ready              []digestItemJSON  `json:"ready"`
+	Backlog            []digestItemJSON  `json:"backlog"`
+	DistillProposals   []DistillProposal `json:"distill_proposals,omitempty"`
+}
+
+func splitNeedsYouByOutbox(active []DigestItem) (prominent, repeating []DigestItem) {
+	for _, it := range active {
+		if it.OutboxDelta == OutboxDeltaRepeat {
+			repeating = append(repeating, it)
+		} else {
+			prominent = append(prominent, it)
+		}
+	}
+	return prominent, repeating
+}
+
+func writeDigestPreSurfaceResolved(s *strings.Builder, notes []PreSurfaceNote) {
+	if len(notes) == 0 {
+		return
+	}
+	fmt.Fprintf(s, "\n## Cleared on live re-check (%d)\n\n", len(notes))
+	for _, n := range notes {
+		label := n.Bead
+		if label == "" {
+			label = n.ItemID
+		}
+		fmt.Fprintf(s, "- **%s**: cleared before surfacing — %s\n", label, n.Evidence)
+	}
+}
+
+func writeDigestNeedsYou(s *strings.Builder, d Digest, writeItem func(DigestItem)) bool {
+	active, parked, snoozed, dormant := d.needsYouSplit()
+	prominent, repeating := splitNeedsYouByOutbox(active)
+	if len(parked) == 0 && len(repeating) == 0 {
+		return false
+	}
+	if len(parked) > 0 {
+		fmt.Fprintf(s, "\n## Needs you — Active (%d)\n\n", len(active))
+	} else {
+		fmt.Fprintf(s, "\n## %s (%d)\n\n", SecNeedsYou, len(active))
+	}
+	if len(prominent) == 0 && len(repeating) == 0 {
+		s.WriteString("_None._\n")
+	}
+	for _, it := range prominent {
+		writeItem(it)
+	}
+	if len(repeating) > 0 {
+		if len(prominent) > 0 {
+			s.WriteString("\n")
+		}
+		fmt.Fprintf(s, "### Still waiting (%d)\n\n", len(repeating))
+		for _, it := range repeating {
+			wait := it.StillWaiting
+			if wait == "" {
+				wait = fmt.Sprintf("still waiting, day %d", max(1, it.DayCount))
+			}
+			fmt.Fprintf(s, "- **%s** P%d %s · %s\n", it.Bead.ID, it.Bead.Priority, shortTitle(it.Bead.Title, 90), wait)
+		}
+	}
+	if len(parked) > 0 {
+		fmt.Fprintf(s, "\n### Parked / Dormant (%s)\n\n", formatParkedBreakdown(snoozed, dormant))
+		for _, it := range parked {
+			writeItem(it)
+		}
+	}
+	return true
 }
 
 // renderDigestJSON encodes the digest sections as JSON, keyed by section name.
@@ -909,6 +975,9 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 				Blockers:     it.Blockers,
 				PR:           it.PR,
 				OpenPRs:      it.OpenPRs,
+				OutboxDelta:  it.OutboxDelta,
+				DayCount:     it.DayCount,
+				StillWaiting: it.StillWaiting,
 			})
 		}
 		return out
@@ -940,9 +1009,10 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 			Headline:       d.headline(),
 			Quiet:          d.quiet(),
 		},
-		Warnings:         d.Warnings,
-		Changes:          changes,
-		NeedsYou:         encodeItems(activeNeeds),
+		Warnings:           d.Warnings,
+		Changes:            changes,
+		PreSurfaceResolved: d.PreSurfaceResolved,
+		NeedsYou:           encodeItems(activeNeeds),
 		NeedsYouParked:   encodeItems(parkedNeeds),
 		Waiting:          items(SecWaiting),
 		Merged:           items(SecMerged),
@@ -974,11 +1044,12 @@ func (d Digest) summary(top int) (string, string) {
 		body = append(body, c)
 	}
 	needs, parked, _, _ := d.needsYouSplit()
-	if len(needs) > 0 {
+	prominent, repeating := splitNeedsYouByOutbox(needs)
+	if len(prominent) > 0 {
 		body = append(body, "", "Needs you:")
-		for i, it := range needs {
+		for i, it := range prominent {
 			if i == top {
-				body = append(body, fmt.Sprintf("…and %d more", len(needs)-top))
+				body = append(body, fmt.Sprintf("…and %d more", len(prominent)-top))
 				break
 			}
 			line := fmt.Sprintf("%s P%d %s", it.Bead.ID, it.Bead.Priority, shortTitle(it.Bead.Title, 70))
@@ -986,6 +1057,20 @@ func (d Digest) summary(top int) (string, string) {
 				line += " (stale " + ago(it.Bead.UpdatedAt, d.At) + ")"
 			}
 			body = append(body, line)
+		}
+	}
+	if len(repeating) > 0 {
+		body = append(body, "", "Still waiting:")
+		for i, it := range repeating {
+			if i == top {
+				body = append(body, fmt.Sprintf("…and %d more", len(repeating)-top))
+				break
+			}
+			wait := it.StillWaiting
+			if wait == "" {
+				wait = fmt.Sprintf("still waiting, day %d", max(1, it.DayCount))
+			}
+			body = append(body, fmt.Sprintf("%s P%d %s (%s)", it.Bead.ID, it.Bead.Priority, shortTitle(it.Bead.Title, 70), wait))
 		}
 	}
 	if len(parked) > 0 {
