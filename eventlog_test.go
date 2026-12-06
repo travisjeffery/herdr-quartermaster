@@ -1665,4 +1665,141 @@ func TestEventLogReviewRegressions(t *testing.T) {
 			t.Fatalf("recovered snapshot latest=%d notify_count=%d, want 3/3", snap.LatestSeq, snap.Meta.NotifyCount)
 		}
 	})
+
+	t.Run("cursor-less scoped wait survives 10m/short-TTL clock advance, returns 403 on grant expiry, and still catches floor eviction", func(t *testing.T) {
+		setupEventLogTestEnv(t)
+		origMaxBytes, origMaxArch := eventLogMaxFileBytes, eventLogMaxArchives
+		t.Cleanup(func() {
+			eventLogMaxFileBytes = origMaxBytes
+			eventLogMaxArchives = origMaxArch
+		})
+
+		t0 := time.Date(2027, 4, 5, 9, 0, 0, 0, time.UTC)
+		if _, err := eventLogAppend(qmpEvent{
+			Kind: qmpEventSignalSet, At: t0,
+			Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-cl"}, Text: "seed",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		scope := CursorScope{PrincipalID: "local:cli", Projection: "full", StreamKind: cursorStreamEvents, Sort: "seq_asc"}
+
+		// 1. Cursor-less wait where NowFn jumps +10m (past TTL=5s and cursorMaxTTL=10m)
+		// MUST time out cleanly (timedOut=true, nil error) and mint a fresh NextCursor at t0+10m.
+		var offset atomic.Int64
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			offset.Store(int64(10 * time.Minute))
+		}()
+		page, timedOut, err := waitEventLogScoped(context.Background(), ScopedEventPollRequest{
+			Scope:      scope,
+			FromLatest: true,
+			TTL:        5 * time.Second,
+			NowFn:      func() time.Time { return t0.Add(time.Duration(offset.Load())) },
+		}, 120*time.Millisecond, nil)
+		if err != nil || !timedOut || !page.TimedOut || !strings.HasPrefix(page.NextCursor, cursorPrefix) {
+			t.Fatalf("cursor-less 10m/short-TTL wait = %+v (timedOut=%v err=%v), want clean timeout with fresh NextCursor", page, timedOut, err)
+		}
+		if !page.AsOf.Equal(t0.Add(10 * time.Minute)) {
+			t.Fatalf("timeout page.AsOf = %v, want %v", page.AsOf, t0.Add(10*time.Minute))
+		}
+		// Freshly minted NextCursor at t0+10m must be valid at t0+10m+1s.
+		if _, err := pollEventLogScoped(ScopedEventPollRequest{
+			Scope:  scope,
+			Cursor: page.NextCursor,
+			Now:    t0.Add(10*time.Minute + time.Second),
+		}); err != nil {
+			t.Fatalf("fresh NextCursor from timed-out cursor-less wait failed: %v", err)
+		}
+
+		// 2. Cursor-less CLI `events wait --scoped --timeout 10m` (simulated via advancing Now) exits 6, NOT 13.
+		var cliOffset atomic.Int64
+		cliEnv := eventsCmdEnv{
+			Cfg: defaultConfig(),
+			Now: func() time.Time { return t0.Add(time.Duration(cliOffset.Load())) },
+			Ctx: context.Background(),
+		}
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			cliOffset.Store(int64(10 * time.Minute))
+		}()
+		var cliOut bytes.Buffer
+		cliEnv.Stdout = &cliOut
+		cliErr := eventsCmd(cliEnv, []string{"wait", "--scoped", "--timeout", "120ms", "--json"})
+		assertExitCode(t, cliErr, delegationExitTimeout)
+
+		// 3. Cursor-less wait whose GrantExpiresAt elapses mid-wait returns 403/14 not_authorized (NOT 410 cursor_expired).
+		var grantOffset atomic.Int64
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			grantOffset.Store(int64(3 * time.Minute))
+		}()
+		_, _, gerr := waitEventLogScoped(context.Background(), ScopedEventPollRequest{
+			Scope:          scope,
+			FromLatest:     true,
+			GrantExpiresAt: t0.Add(2 * time.Minute),
+			NowFn:          func() time.Time { return t0.Add(time.Duration(grantOffset.Load())) },
+		}, 2*time.Second, nil)
+		if qe, ok := asQMPError(gerr); !ok || qe.Code != qmpNotAuthorized || qe.HTTPStatus() != http.StatusForbidden {
+			t.Fatalf("mid-wait grant expiry got %v, want 403 not_authorized", gerr)
+		}
+
+		// 4. Cursor-less wait still detects mid-wait retention-floor eviction -> 410 cursor_expired.
+		eventLogMaxFileBytes = 512
+		eventLogMaxArchives = 1
+		evictScope := CursorScope{PrincipalID: "worker:task-cl", Bead: "task-cl", Projection: "worker", StreamKind: cursorStreamEvents, Sort: "seq_asc"}
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			for i := 0; i < 30; i++ {
+				_, _ = eventLogAppend(qmpEvent{
+					Kind: qmpEventSignalSet, At: t0.Add(time.Duration(i+1) * time.Second),
+					Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-other"},
+					Data: json.RawMessage(fmt.Sprintf(`{"pad":"%s"}`, strings.Repeat("p", 120))),
+					Text: fmt.Sprintf("evict-%d", i),
+				})
+			}
+		}()
+		_, _, ferr := waitEventLogScoped(context.Background(), ScopedEventPollRequest{
+			Scope:      evictScope,
+			FromLatest: true,
+			Now:        t0,
+		}, 2*time.Second, nil)
+		if qe, ok := asQMPError(ferr); !ok || qe.Code != qmpCursorExpired || qe.Details["resnapshot_required"] != true {
+			t.Fatalf("mid-wait retention floor eviction got %v, want 410 cursor_expired", ferr)
+		}
+	})
+
+	t.Run("missing cursor.key heals on non-ReadOnly poll, ScopedEvent exposes internal eventSeq only, and meta tracks ActiveSize", func(t *testing.T) {
+		setupEventLogTestEnv(t)
+		now := time.Date(2027, 4, 6, 8, 0, 0, 0, time.UTC)
+		ev, err := eventLogAppend(qmpEvent{
+			Kind: qmpEventSignalSet, At: now,
+			Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-heal"}, Text: "hello",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, hasMeta, err := readEventLogMeta()
+		if err != nil || !hasMeta || meta.ActiveFirstSeq != 1 || meta.ActiveSize <= 0 {
+			t.Fatalf("meta after append = %+v (has=%v err=%v), want ActiveFirstSeq=1 ActiveSize>0", meta, hasMeta, err)
+		}
+		// Remove cursor.key while meta.json remains present.
+		if err := os.Remove(eventCursorKeyPath()); err != nil {
+			t.Fatal(err)
+		}
+		scope := CursorScope{PrincipalID: "local:cli", Projection: "full", StreamKind: cursorStreamEvents, Sort: "seq_asc"}
+		page, err := pollEventLogScoped(ScopedEventPollRequest{Scope: scope, Now: now})
+		if err != nil {
+			t.Fatalf("pollEventLogScoped healing cursor.key: %v", err)
+		}
+		if !strings.HasPrefix(page.NextCursor, cursorPrefix) || len(page.Events) != 1 || page.Events[0].eventSeq() != ev.Seq {
+			t.Fatalf("healed page = %+v, want cur1.* and internal eventSeq=%d", page, ev.Seq)
+		}
+		raw, err := json.Marshal(page.Events[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"seq"`) {
+			t.Fatalf("ScopedEvent JSON leaked unexported seq: %s", raw)
+		}
+	})
 }
