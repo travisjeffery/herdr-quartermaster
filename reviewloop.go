@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-// Bounded implementer <-> skeptical reviewer ping-pong loop.
+// Implementer <-> skeptical reviewer ping-pong loop.
 //
 // Each implementer bead's review loop state persists atomically in
 // <state>/review-loops/<bead>.json (mode 0600 inside a 0700 directory) and is
@@ -31,18 +31,18 @@ import (
 //   - Head-SHA deduplication: the same 40-char commit SHA is never reviewed
 //     twice (whether pending, already passed, or awaiting fixes after
 //     cannot_merge).
-//   - Hard round cap: back-and-forth is bounded by max_rounds (default 2,
-//     configurable 1..5). Reaching max_rounds on a cannot_merge verdict
-//     escalates cleanly to needs_me with a structured QUESTION/OPTIONS/CLASS
-//     note instead of spinning forever. Automated callers cannot reset the cap.
+//   - Optional round cap: uncapped by default (max_rounds = 0). When an
+//     explicit positive cap is configured via [review] max_rounds or
+//     --max-rounds N, reaching max_rounds on a cannot_merge verdict escalates
+//     cleanly to needs_me with a structured QUESTION/OPTIONS/CLASS note instead
+//     of spinning forever. Automated callers cannot reset the cap.
 //   - Worktree-free reviewer integration: a companion role:reviewer bead runs
 //     without creating a git worktree and routes structured blocking findings
 //     back to the implementer via quartermaster tell.
 
 const (
 	reviewLoopSchemaVersion = 1
-	defaultReviewMaxRounds  = 2
-	maxAllowedReviewRounds  = 5
+	defaultReviewMaxRounds  = 0
 
 	reviewVerdictCanMerge    = "can_merge"
 	reviewVerdictCannotMerge = "cannot_merge"
@@ -54,6 +54,21 @@ const (
 
 	reviewHeaderPrefix = "[" + toolName + ": automated, not the user]"
 )
+
+// reviewRoundCapReached reports whether an explicit positive round cap is in
+// effect and has been reached. MaxRounds <= 0 means uncapped.
+func reviewRoundCapReached(currentRound, maxRounds int) bool {
+	return maxRounds > 0 && currentRound >= maxRounds
+}
+
+// formatReviewRound formats a review round as "round/max" when a positive cap
+// is set, or "round" when uncapped (maxRounds <= 0).
+func formatReviewRound(round, maxRounds int) string {
+	if maxRounds > 0 {
+		return fmt.Sprintf("%d/%d", round, maxRounds)
+	}
+	return strconv.Itoa(round)
+}
 
 var errReviewLoop = errors.New("review loop")
 
@@ -171,7 +186,7 @@ func loadReviewLoop(id string) (ReviewLoopState, bool, error) {
 	if st.Version == 0 {
 		st.Version = reviewLoopSchemaVersion
 	}
-	if st.MaxRounds <= 0 {
+	if st.MaxRounds < 0 {
 		st.MaxRounds = defaultReviewMaxRounds
 	}
 	return st, true, nil
@@ -185,7 +200,7 @@ func saveReviewLoop(st ReviewLoopState) error {
 	if st.Version == 0 {
 		st.Version = reviewLoopSchemaVersion
 	}
-	if st.MaxRounds <= 0 {
+	if st.MaxRounds < 0 {
 		st.MaxRounds = defaultReviewMaxRounds
 	}
 	b, err := json.MarshalIndent(st, "", "  ")
@@ -229,7 +244,7 @@ func reviewLoopContextLine(id string) string {
 	if head == "" {
 		head = short(st.PassedHeadSHA)
 	}
-	s := fmt.Sprintf("round %d/%d %s", st.CurrentRound, st.MaxRounds, st.State)
+	s := fmt.Sprintf("round %s %s", formatReviewRound(st.CurrentRound, st.MaxRounds), st.State)
 	if head != "" {
 		s += " @" + head
 	}
@@ -592,6 +607,7 @@ type ReviewRequestOpts struct {
 	SpawnReviewer bool
 	Agent         string
 	MaxRounds     int
+	MaxRoundsSet  bool
 	Reset         bool
 	By            string
 }
@@ -630,8 +646,8 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	if b.HasLabel(autoresearchRunningLabel) {
 		return ReviewRequestResult{}, fmt.Errorf("%w: %s carries %s; finalize onto clean .auto/-free commits and remove %s before requesting review", errReviewLoop, id, autoresearchRunningLabel, autoresearchRunningLabel)
 	}
-	if opts.MaxRounds < 0 || opts.MaxRounds > maxAllowedReviewRounds {
-		return ReviewRequestResult{}, fmt.Errorf("%w: --max-rounds must be 1-%d", errReviewLoop, maxAllowedReviewRounds)
+	if opts.MaxRounds < 0 {
+		return ReviewRequestResult{}, fmt.Errorf("%w: --max-rounds must be >= 0 (0 = uncapped)", errReviewLoop)
 	}
 
 	var info reviewHeadInfo
@@ -668,18 +684,17 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	if err != nil {
 		return ReviewRequestResult{}, err
 	}
+	hasExplicitMaxRounds := opts.MaxRoundsSet || opts.MaxRounds > 0
 	if !exists {
-		maxR := opts.MaxRounds
-		if maxR == 0 {
-			maxR = defaultReviewMaxRounds
+		maxR := cfg.Review.effectiveMaxRounds()
+		if hasExplicitMaxRounds {
+			maxR = opts.MaxRounds
 		}
 		st = ReviewLoopState{
 			Version:   reviewLoopSchemaVersion,
 			Bead:      id,
 			MaxRounds: maxR,
 		}
-	} else if opts.MaxRounds > 0 {
-		st.MaxRounds = opts.MaxRounds
 	}
 
 	by := strings.TrimSpace(opts.By)
@@ -705,23 +720,26 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	}
 
 	if st.State == reviewStateEscalated {
-		return ReviewRequestResult{}, fmt.Errorf("%w: %s escalated to needs_me after %d/%d rounds; resolve needs_me or rerun with --reset --by %s",
-			errReviewLoop, id, st.CurrentRound, st.MaxRounds, op)
+		return ReviewRequestResult{}, fmt.Errorf("%w: %s escalated to needs_me after %s rounds; resolve needs_me or rerun with --reset --by %s",
+			errReviewLoop, id, formatReviewRound(st.CurrentRound, st.MaxRounds), op)
 	}
 	if st.State == reviewStatePending && st.LastHeadSHA == info.HeadSHA {
-		msg := fmt.Sprintf("review round %d/%d already pending for %s at %s", st.CurrentRound, st.MaxRounds, id, short(info.HeadSHA))
+		msg := fmt.Sprintf("review round %s already pending for %s at %s", formatReviewRound(st.CurrentRound, st.MaxRounds), id, short(info.HeadSHA))
 		return ReviewRequestResult{State: st, Deduplicated: true, Message: msg}, nil
 	}
 	if st.State == reviewStateApproved && st.PassedHeadSHA == info.HeadSHA {
-		msg := fmt.Sprintf("%s already passed skeptical review (can_merge) at %s in round %d/%d", id, short(info.HeadSHA), st.CurrentRound, st.MaxRounds)
+		msg := fmt.Sprintf("%s already passed skeptical review (can_merge) at %s in round %s", id, short(info.HeadSHA), formatReviewRound(st.CurrentRound, st.MaxRounds))
 		return ReviewRequestResult{State: st, Deduplicated: true, Message: msg}, nil
 	}
 	if st.State == reviewStateChanges && st.LastHeadSHA == info.HeadSHA {
-		return ReviewRequestResult{}, fmt.Errorf("%w: head %s already received cannot_merge in round %d/%d; commit/push a new head SHA before starting round %d/%d",
-			errReviewLoop, short(info.HeadSHA), st.CurrentRound, st.MaxRounds, st.CurrentRound+1, st.MaxRounds)
+		return ReviewRequestResult{}, fmt.Errorf("%w: head %s already received cannot_merge in round %s; commit/push a new head SHA before starting round %s",
+			errReviewLoop, short(info.HeadSHA), formatReviewRound(st.CurrentRound, st.MaxRounds), formatReviewRound(st.CurrentRound+1, st.MaxRounds))
 	}
-	if st.CurrentRound >= st.MaxRounds {
-		why := fmt.Sprintf("review round cap (%d/%d) reached before reviewing %s", st.CurrentRound, st.MaxRounds, short(info.HeadSHA))
+	if exists && hasExplicitMaxRounds {
+		st.MaxRounds = opts.MaxRounds
+	}
+	if reviewRoundCapReached(st.CurrentRound, st.MaxRounds) {
+		why := fmt.Sprintf("review round cap (%s) reached before reviewing %s", formatReviewRound(st.CurrentRound, st.MaxRounds), short(info.HeadSHA))
 		if escErr := escalateReviewLoop(env, b, &st, info.HeadSHA, why, now); escErr != nil {
 			return ReviewRequestResult{}, escErr
 		}
@@ -879,7 +897,8 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		return ReviewRequestResult{}, err
 	}
 
-	noteText := fmt.Sprintf("REVIEW REQUEST: round %d/%d head=%s", nextRound, st.MaxRounds, short(info.HeadSHA))
+	roundStr := formatReviewRound(nextRound, st.MaxRounds)
+	noteText := fmt.Sprintf("REVIEW REQUEST: round %s head=%s", roundStr, short(info.HeadSHA))
 	if revBead != "" {
 		noteText += " reviewer=" + revBead
 	}
@@ -895,9 +914,9 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	if env.note != nil {
 		_ = env.note(id, noteText)
 		if autoPrefix != "" && (by == "ticker" || by == "inbox-runner") {
-			autoLine := fmt.Sprintf("%s requested skeptical review round %d/%d at %s (role %s)", autoPrefix, nextRound, st.MaxRounds, short(info.HeadSHA), selectedRole)
+			autoLine := fmt.Sprintf("%s requested skeptical review round %s at %s (role %s)", autoPrefix, roundStr, short(info.HeadSHA), selectedRole)
 			if revBead != "" {
-				autoLine = fmt.Sprintf("%s requested skeptical review round %d/%d at %s (role %s, reviewer %s)", autoPrefix, nextRound, st.MaxRounds, short(info.HeadSHA), selectedRole, revBead)
+				autoLine = fmt.Sprintf("%s requested skeptical review round %s at %s (role %s, reviewer %s)", autoPrefix, roundStr, short(info.HeadSHA), selectedRole, revBead)
 			}
 			_ = env.note(id, autoLine)
 		}
@@ -925,7 +944,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		}
 	}
 
-	msg := fmt.Sprintf("started review round %d/%d for %s at %s", nextRound, st.MaxRounds, id, short(info.HeadSHA))
+	msg := fmt.Sprintf("started review round %s for %s at %s", roundStr, id, short(info.HeadSHA))
 	if selectedRole != "" && selectedRole != roleReviewer {
 		msg += " (role " + selectedRole + ")"
 	}
@@ -968,8 +987,9 @@ type ReviewVerdictResult struct {
 }
 
 // recordReviewVerdict validates and persists a skeptical review verdict, routes
-// blocking findings back to the implementer via quartermaster tell when under
-// max_rounds, or escalates cleanly to needs_me when max_rounds is reached.
+// blocking findings back to the implementer via quartermaster tell when
+// uncapped (max_rounds == 0) or under a configured max_rounds cap, or
+// escalates cleanly to needs_me when a positive max_rounds cap is reached.
 func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (ReviewVerdictResult, error) {
 	unlock, err := lockReviewLoop(id)
 	if err != nil {
@@ -1030,11 +1050,11 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 		st = ReviewLoopState{
 			Version:   reviewLoopSchemaVersion,
 			Bead:      id,
-			MaxRounds: defaultReviewMaxRounds,
+			MaxRounds: env.cfg.Review.effectiveMaxRounds(),
 		}
 	}
 	if st.State == reviewStateEscalated {
-		return ReviewVerdictResult{}, fmt.Errorf("%w: %s is already escalated to needs_me after %d/%d rounds", errReviewLoop, id, st.CurrentRound, st.MaxRounds)
+		return ReviewVerdictResult{}, fmt.Errorf("%w: %s is already escalated to needs_me after %s rounds", errReviewLoop, id, formatReviewRound(st.CurrentRound, st.MaxRounds))
 	}
 
 	by := strings.TrimSpace(in.By)
@@ -1045,20 +1065,20 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 	var roundIdx int
 	if st.State == reviewStatePending && len(st.Rounds) > 0 {
 		if st.LastHeadSHA != headSHA {
-			return ReviewVerdictResult{}, fmt.Errorf("%w: stale verdict head %s; pending round %d/%d is for %s",
-				errReviewLoop, short(headSHA), st.CurrentRound, st.MaxRounds, short(st.LastHeadSHA))
+			return ReviewVerdictResult{}, fmt.Errorf("%w: stale verdict head %s; pending round %s is for %s",
+				errReviewLoop, short(headSHA), formatReviewRound(st.CurrentRound, st.MaxRounds), short(st.LastHeadSHA))
 		}
 		roundIdx = len(st.Rounds) - 1
 	} else {
 		for _, prev := range st.Rounds {
 			if prev.HeadSHA == headSHA && prev.Verdict != "" {
-				return ReviewVerdictResult{}, fmt.Errorf("%w: head %s already recorded verdict %s in round %d/%d",
-					errReviewLoop, short(headSHA), prev.Verdict, prev.Round, st.MaxRounds)
+				return ReviewVerdictResult{}, fmt.Errorf("%w: head %s already recorded verdict %s in round %s",
+					errReviewLoop, short(headSHA), prev.Verdict, formatReviewRound(prev.Round, st.MaxRounds))
 			}
 		}
-		if st.CurrentRound >= st.MaxRounds {
-			return ReviewVerdictResult{}, fmt.Errorf("%w: review round limit (%d/%d) reached; cannot record additional round without --reset --by %s",
-				errReviewLoop, st.CurrentRound, st.MaxRounds, env.cfg.operatorName())
+		if reviewRoundCapReached(st.CurrentRound, st.MaxRounds) {
+			return ReviewVerdictResult{}, fmt.Errorf("%w: review round limit (%s) reached; cannot record additional round without --reset --by %s",
+				errReviewLoop, formatReviewRound(st.CurrentRound, st.MaxRounds), env.cfg.operatorName())
 		}
 		st.CurrentRound++
 		st.Rounds = append(st.Rounds, ReviewRound{
@@ -1086,8 +1106,9 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 	if verdict == reviewVerdictCannotMerge {
 		verdictLabel = "cannot merge"
 	}
+	roundStr := formatReviewRound(r.Round, st.MaxRounds)
 	var noteBuf strings.Builder
-	fmt.Fprintf(&noteBuf, "REVIEW VERDICT: %s round=%d/%d head=%s — %s", verdictLabel, r.Round, st.MaxRounds, short(headSHA), summary)
+	fmt.Fprintf(&noteBuf, "REVIEW VERDICT: %s round=%s head=%s — %s", verdictLabel, roundStr, short(headSHA), summary)
 	for i, f := range findings {
 		fmt.Fprintf(&noteBuf, "\n  %d. %s", i+1, f.String())
 	}
@@ -1105,7 +1126,7 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 			Class:  0,
 			Action: "verdict:" + verdict,
 			Pass:   verdict == reviewVerdictCanMerge,
-			Text:   fmt.Sprintf("round %d/%d head=%s: %s", r.Round, st.MaxRounds, short(headSHA), shortTitle(summary, 140)),
+			Text:   fmt.Sprintf("round %s head=%s: %s", roundStr, short(headSHA), shortTitle(summary, 140)),
 		})
 	}
 
@@ -1133,24 +1154,24 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 			_ = env.event(Event{
 				Bead:    id,
 				Kind:    EventReviewPassed,
-				Summary: fmt.Sprintf("%s passed skeptical review round %d/%d at %s (can merge): %s", id, r.Round, st.MaxRounds, short(headSHA), shortTitle(summary, 120)),
+				Summary: fmt.Sprintf("%s passed skeptical review round %s at %s (can merge): %s", id, roundStr, short(headSHA), shortTitle(summary, 120)),
 				At:      now,
 				Clears:  &InboxCondition{Kind: "bead_closed", Bead: id, Key: headSHA},
 			})
 		}
 		cleanupSpawnedReviewers(env, b, &st, *r, by, now, &res)
 		res.State = st
-		res.Message = fmt.Sprintf("recorded can_merge for %s round %d/%d at %s", id, r.Round, st.MaxRounds, short(headSHA))
+		res.Message = fmt.Sprintf("recorded can_merge for %s round %s at %s", id, roundStr, short(headSHA))
 		if res.ReviewerCleanup != "" {
 			res.Message += "; " + res.ReviewerCleanup
 		}
 		return res, nil
 	}
 
-	// cannot_merge: escalate once max_rounds is reached, else route findings back via tell.
-	if st.CurrentRound >= st.MaxRounds {
-		why := fmt.Sprintf("reached max %d/%d review rounds with verdict cannot merge at %s (%s)",
-			st.CurrentRound, st.MaxRounds, short(headSHA), shortTitle(summary, 100))
+	// cannot_merge: escalate once an explicit max_rounds cap is reached, else route findings back via tell.
+	if reviewRoundCapReached(st.CurrentRound, st.MaxRounds) {
+		why := fmt.Sprintf("reached max %s review rounds with verdict cannot merge at %s (%s)",
+			formatReviewRound(st.CurrentRound, st.MaxRounds), short(headSHA), shortTitle(summary, 100))
 		r.RouteResult = "escalated to needs_me (max rounds reached)"
 		if err := escalateReviewLoop(env, b, &st, headSHA, why, now); err != nil {
 			return ReviewVerdictResult{}, err
@@ -1158,8 +1179,8 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 		res.State = st
 		res.Escalated = true
 		res.RouteResult = r.RouteResult
-		res.Message = fmt.Sprintf("recorded cannot_merge for %s round %d/%d at %s; max rounds reached, escalated to needs_me",
-			id, r.Round, st.MaxRounds, short(headSHA))
+		res.Message = fmt.Sprintf("recorded cannot_merge for %s round %s at %s; max rounds reached, escalated to needs_me",
+			id, roundStr, short(headSHA))
 		return res, nil
 	}
 
@@ -1174,8 +1195,8 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 				res.Routed = true
 				res.RouteResult = routeMsg
 				if env.note != nil {
-					_ = env.note(id, fmt.Sprintf("REVIEW FEEDBACK: round %d/%d head=%s routed to %s (%d blocking finding(s))",
-						r.Round, st.MaxRounds, short(headSHA), id, len(findings)))
+					_ = env.note(id, fmt.Sprintf("REVIEW FEEDBACK: round %s head=%s routed to %s (%d blocking finding(s))",
+						roundStr, short(headSHA), id, len(findings)))
 				}
 			} else {
 				r.RouteResult = "tell failed: " + terr.Error()
@@ -1184,7 +1205,7 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 					_ = env.event(Event{
 						Bead:    id,
 						Kind:    EventReviewFeedback,
-						Summary: fmt.Sprintf("%s round %d/%d cannot merge at %s (%d blocking finding(s)); could not tell implementer (%s)", id, r.Round, st.MaxRounds, short(headSHA), len(findings), shortTitle(terr.Error(), 80)),
+						Summary: fmt.Sprintf("%s round %s cannot merge at %s (%d blocking finding(s)); could not tell implementer (%s)", id, roundStr, short(headSHA), len(findings), shortTitle(terr.Error(), 80)),
 						At:      now,
 						Clears:  &InboxCondition{Kind: "review_feedback", Bead: id, Key: headSHA},
 					})
@@ -1196,8 +1217,8 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 		return ReviewVerdictResult{}, err
 	}
 	res.State = st
-	res.Message = fmt.Sprintf("recorded cannot_merge for %s round %d/%d at %s (%d blocking finding(s))",
-		id, r.Round, st.MaxRounds, short(headSHA), len(findings))
+	res.Message = fmt.Sprintf("recorded cannot_merge for %s round %s at %s (%d blocking finding(s))",
+		id, roundStr, short(headSHA), len(findings))
 	if res.Routed {
 		res.Message += "; routed feedback to implementer"
 	} else if res.RouteResult != "" {
@@ -1215,10 +1236,11 @@ func escalateReviewLoop(env reviewLoopEnv, b Bead, st *ReviewLoopState, headSHA,
 		return err
 	}
 	if env.note != nil {
-		_ = env.note(b.ID, fmt.Sprintf("REVIEW ESCALATED: round %d/%d head=%s — %s", st.CurrentRound, st.MaxRounds, short(headSHA), why))
+		roundStr := formatReviewRound(st.CurrentRound, st.MaxRounds)
+		_ = env.note(b.ID, fmt.Sprintf("REVIEW ESCALATED: round %s head=%s — %s", roundStr, short(headSHA), why))
 		question := fmt.Sprintf(
-			"QUESTION: Skeptical review loop for %s reached max rounds (%d/%d) at %s (%s). How should we proceed? Recommendation: 1 — inspect the remaining blocking findings and either grant one more fix round or narrow scope.\nOPTIONS:\n1. Reset review cap (`quartermaster review request %s --reset --by %s`) and have implementer address remaining findings\n2. Accept current head %s and proceed to human PR review\n3. Pause implementer and take over manually\nCLASS: 3 — review loop escalation after max rounds",
-			b.ID, st.CurrentRound, st.MaxRounds, short(headSHA), shortTitle(why, 120), b.ID, env.cfg.operatorName(), short(headSHA))
+			"QUESTION: Skeptical review loop for %s reached max rounds (%s) at %s (%s). How should we proceed? Recommendation: 1 — inspect the remaining blocking findings and either grant one more fix round or narrow scope.\nOPTIONS:\n1. Reset review cap (`quartermaster review request %s --reset --by %s`) and have implementer address remaining findings\n2. Accept current head %s and proceed to human PR review\n3. Pause implementer and take over manually\nCLASS: 3 — review loop escalation after max rounds",
+			b.ID, roundStr, short(headSHA), shortTitle(why, 120), b.ID, env.cfg.operatorName(), short(headSHA))
 		if err := env.note(b.ID, question); err != nil {
 			return err
 		}
@@ -1261,8 +1283,8 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 		return
 	}
 
-	closeReason := fmt.Sprintf("Review passed (can_merge) for %s round %d/%d at %s: %s",
-		impl.ID, r.Round, st.MaxRounds, short(r.HeadSHA), r.Summary)
+	closeReason := fmt.Sprintf("Review passed (can_merge) for %s round %s at %s: %s",
+		impl.ID, formatReviewRound(r.Round, st.MaxRounds), short(r.HeadSHA), r.Summary)
 
 	var msgs []string
 	pendingChanged := false
@@ -1377,7 +1399,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 
 func buildReviewerBeadDescription(impl Bead, info reviewHeadInfo, round, maxRounds int, selectedRole string, matchedSec []string) string {
 	var s strings.Builder
-	fmt.Fprintf(&s, "Skeptical review pass (round %d/%d) for implementer bead %s: %s\n\n", round, maxRounds, impl.ID, impl.Title)
+	fmt.Fprintf(&s, "Skeptical review pass (round %s) for implementer bead %s: %s\n\n", formatReviewRound(round, maxRounds), impl.ID, impl.Title)
 	fmt.Fprintf(&s, "- Target bead: `%s`\n", impl.ID)
 	fmt.Fprintf(&s, "- Target head SHA: `%s`\n", info.HeadSHA)
 	if selectedRole != "" && selectedRole != roleReviewer {
@@ -1406,7 +1428,7 @@ func buildReviewerBeadDescription(impl Bead, info reviewHeadInfo, round, maxRoun
 
 func buildReviewPassPrompt(impl Bead, st ReviewLoopState, round int, info reviewHeadInfo, selectedRole string, matchedSec []string) string {
 	var s strings.Builder
-	fmt.Fprintf(&s, "%s Skeptical review round %d/%d for implementer bead %s: %s\n\n", reviewHeaderPrefix, round, st.MaxRounds, impl.ID, impl.Title)
+	fmt.Fprintf(&s, "%s Skeptical review round %s for implementer bead %s: %s\n\n", reviewHeaderPrefix, formatReviewRound(round, st.MaxRounds), impl.ID, impl.Title)
 	fmt.Fprintf(&s, "- Head SHA: `%s`\n", info.HeadSHA)
 	if selectedRole != "" && selectedRole != roleReviewer {
 		fmt.Fprintf(&s, "- Review role: `%s`\n", selectedRole)
@@ -1429,7 +1451,7 @@ func buildReviewPassPrompt(impl Bead, st ReviewLoopState, round int, info review
 	if len(st.Rounds) > 0 {
 		prev := st.Rounds[len(st.Rounds)-1]
 		if len(prev.Findings) > 0 {
-			fmt.Fprintf(&s, "\nPrior round %d/%d (%s) blocking findings to re-verify:\n", prev.Round, st.MaxRounds, short(prev.HeadSHA))
+			fmt.Fprintf(&s, "\nPrior round %s (%s) blocking findings to re-verify:\n", formatReviewRound(prev.Round, st.MaxRounds), short(prev.HeadSHA))
 			for i, f := range prev.Findings {
 				fmt.Fprintf(&s, "%d. %s\n", i+1, f.String())
 			}
@@ -1442,7 +1464,7 @@ func buildReviewPassPrompt(impl Bead, st ReviewLoopState, round int, info review
 
 func buildReviewFeedbackPrompt(impl Bead, r ReviewRound, maxRounds int) string {
 	var s strings.Builder
-	fmt.Fprintf(&s, "%s Skeptical review round %d/%d for %s returned verdict: cannot merge at head %s.\n", reviewHeaderPrefix, r.Round, maxRounds, impl.ID, short(r.HeadSHA))
+	fmt.Fprintf(&s, "%s Skeptical review round %s for %s returned verdict: cannot merge at head %s.\n", reviewHeaderPrefix, formatReviewRound(r.Round, maxRounds), impl.ID, short(r.HeadSHA))
 	fmt.Fprintf(&s, "Summary: %s\n", r.Summary)
 	s.WriteString("Blocking findings:\n")
 	for i, f := range r.Findings {
@@ -1454,13 +1476,13 @@ func buildReviewFeedbackPrompt(impl Bead, r ReviewRound, maxRounds int) string {
 			fmt.Fprintf(&s, "- %s\n", l)
 		}
 	}
-	fmt.Fprintf(&s, "\nAddress every valid blocking finding (or reply with concrete evidence if invalid), verify tests, commit/push a new head SHA, and note the updated head for round %d/%d.", r.Round+1, maxRounds)
+	fmt.Fprintf(&s, "\nAddress every valid blocking finding (or reply with concrete evidence if invalid), verify tests, commit/push a new head SHA, and note the updated head for round %s.", formatReviewRound(r.Round+1, maxRounds))
 	return s.String()
 }
 
 func buildReviewPassedPrompt(impl Bead, r ReviewRound, maxRounds int) string {
 	var s strings.Builder
-	fmt.Fprintf(&s, "%s Skeptical review round %d/%d for %s passed (can merge) at head %s: %s.", reviewHeaderPrefix, r.Round, maxRounds, impl.ID, short(r.HeadSHA), r.Summary)
+	fmt.Fprintf(&s, "%s Skeptical review round %s for %s passed (can merge) at head %s: %s.", reviewHeaderPrefix, formatReviewRound(r.Round, maxRounds), impl.ID, short(r.HeadSHA), r.Summary)
 	if len(r.Later) > 0 {
 		fmt.Fprintf(&s, " Non-blocking Later items: %s.", strings.Join(r.Later, "; "))
 	}
@@ -1567,10 +1589,10 @@ func reviewLoopEligibleRole(name string) bool {
 // either an existing changes_requested review loop or the opt-in review:required
 // label. Beads labelled autoresearch:running are skipped so intermediate .auto/
 // commits never spam review rounds. Whenever a new clean head SHA appears (and
-// current_round < max_rounds), it automatically triggers `review request --spawn`
-// for review:required beads (gated by autonomy class 3 + budget + head-SHA dedup),
-// falling back to one deduplicated review_needed inbox event when auto-trigger is
-// skipped, disabled, or fails.
+// no positive max_rounds cap has been reached), it automatically triggers
+// `review request --spawn` for review:required beads (gated by autonomy class 3
+// + budget + head-SHA dedup), falling back to one deduplicated review_needed
+// inbox event when auto-trigger is skipped, disabled, or fails.
 func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread, now time.Time) []string {
 	lines := drainPendingReviewerResolves(env, now)
 	for _, th := range threads {
@@ -1593,10 +1615,10 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 		}
 		needsCheck := false
 		switch {
-		case exists && st.State == reviewStateChanges && st.CurrentRound < st.MaxRounds:
+		case exists && st.State == reviewStateChanges && !reviewRoundCapReached(st.CurrentRound, st.MaxRounds):
 			needsCheck = true
 		case b.HasLabel(reviewRequiredLabel):
-			if !exists || (st.State != reviewStatePending && st.State != reviewStateEscalated && st.CurrentRound < st.MaxRounds) {
+			if !exists || (st.State != reviewStatePending && st.State != reviewStateEscalated && !reviewRoundCapReached(st.CurrentRound, st.MaxRounds)) {
 				needsCheck = true
 			}
 		}
@@ -1636,10 +1658,10 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 			cur = ReviewLoopState{
 				Version:   reviewLoopSchemaVersion,
 				Bead:      b.ID,
-				MaxRounds: defaultReviewMaxRounds,
+				MaxRounds: cfg.Review.effectiveMaxRounds(),
 			}
 		}
-		if cur.State == reviewStatePending || cur.State == reviewStateEscalated || cur.CurrentRound >= cur.MaxRounds ||
+		if cur.State == reviewStatePending || cur.State == reviewStateEscalated || reviewRoundCapReached(cur.CurrentRound, cur.MaxRounds) ||
 			headSHA == cur.LastHeadSHA || headSHA == cur.PassedHeadSHA || headSHA == cur.NotifiedHeadSHA {
 			unlock()
 			continue
@@ -1680,11 +1702,12 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 		}
 
 		nextRound := cur.CurrentRound + 1
-		summary := fmt.Sprintf("%s has new head %s ready for skeptical review round %d/%d; run `quartermaster review request %s --head %s --spawn`",
-			b.ID, short(headSHA), nextRound, cur.MaxRounds, b.ID, headSHA)
+		roundStr := formatReviewRound(nextRound, cur.MaxRounds)
+		summary := fmt.Sprintf("%s has new head %s ready for skeptical review round %s; run `quartermaster review request %s --head %s --spawn`",
+			b.ID, short(headSHA), roundStr, b.ID, headSHA)
 		if cur.ReviewerBead != "" {
-			summary = fmt.Sprintf("%s has new head %s ready for skeptical review round %d/%d (reviewer %s); run `quartermaster review request %s --head %s`",
-				b.ID, short(headSHA), nextRound, cur.MaxRounds, cur.ReviewerBead, b.ID, headSHA)
+			summary = fmt.Sprintf("%s has new head %s ready for skeptical review round %s (reviewer %s); run `quartermaster review request %s --head %s`",
+				b.ID, short(headSHA), roundStr, cur.ReviewerBead, b.ID, headSHA)
 		}
 		if autoSkip != "" {
 			summary += fmt.Sprintf(" (auto-trigger skipped: %s)", shortTitle(autoSkip, 120))
@@ -1785,7 +1808,7 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		reviewer := fs.String("reviewer", "", "existing role:reviewer bead ID")
 		spawn := fs.Bool("spawn", false, "create and dispatch a worktree-free role:reviewer bead if none is linked")
 		agent := fs.String("agent", "", "agent kind override for spawned reviewer")
-		maxRounds := fs.Int("max-rounds", 0, "max ping-pong rounds before escalating to needs_me (default 2, max 5)")
+		maxRounds := fs.Int("max-rounds", 0, "max ping-pong rounds before escalating to needs_me (0 = uncapped, default 0)")
 		reset := fs.Bool("reset", false, "reset round counter and escalation state (requires --by human/<operator>)")
 		by := fs.String("by", "coordinator", "actor requesting review (coordinator, inbox-runner, human)")
 		asJSON := fs.Bool("json", false, "emit JSON output")
@@ -1796,6 +1819,12 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		if len(pos) != 1 {
 			return errors.New(reviewUsage)
 		}
+		maxRoundsSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "max-rounds" {
+				maxRoundsSet = true
+			}
+		})
 		res, err := requestReview(cfg, env, pos[0], ReviewRequestOpts{
 			HeadSHA:       *head,
 			PRURL:         *prU,
@@ -1803,6 +1832,7 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 			SpawnReviewer: *spawn,
 			Agent:         *agent,
 			MaxRounds:     *maxRounds,
+			MaxRoundsSet:  maxRoundsSet,
 			Reset:         *reset,
 			By:            *by,
 		})
@@ -1876,6 +1906,12 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		if *noRoute {
 			in.NoRoute = true
 		}
+		if env.cfg.Operator == "" && cfg.Operator != "" {
+			env.cfg.Operator = cfg.Operator
+		}
+		if env.cfg.Review.MaxRounds == 0 && cfg.Review.MaxRounds > 0 {
+			env.cfg.Review.MaxRounds = cfg.Review.MaxRounds
+		}
 		res, err := recordReviewVerdict(env, pos[0], in)
 		if err != nil {
 			return err
@@ -1904,7 +1940,7 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 			}
 			if !ok {
 				if *asJSON {
-					return writePrettyJSON(out, ReviewLoopState{Version: reviewLoopSchemaVersion, Bead: pos[0], MaxRounds: defaultReviewMaxRounds})
+					return writePrettyJSON(out, ReviewLoopState{Version: reviewLoopSchemaVersion, Bead: pos[0], MaxRounds: cfg.Review.effectiveMaxRounds()})
 				}
 				fmt.Fprintf(out, "%s: no review loop recorded\n", pos[0])
 				return nil
@@ -1932,8 +1968,8 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "BEAD\tSTATE\tROUND\tHEAD\tREVIEWER")
 		for _, st := range loops {
-			fmt.Fprintf(tw, "%s\t%s\t%d/%d\t%s\t%s\n",
-				st.Bead, orDash(st.State), st.CurrentRound, st.MaxRounds, orDash(short(st.LastHeadSHA)), orDash(st.ReviewerBead))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				st.Bead, orDash(st.State), formatReviewRound(st.CurrentRound, st.MaxRounds), orDash(short(st.LastHeadSHA)), orDash(st.ReviewerBead))
 		}
 		return tw.Flush()
 
@@ -1945,7 +1981,7 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 func writeReviewLoopStatusText(w io.Writer, st ReviewLoopState) {
 	fmt.Fprintf(w, "bead:     %s\n", st.Bead)
 	fmt.Fprintf(w, "state:    %s\n", orDash(st.State))
-	fmt.Fprintf(w, "rounds:   %d/%d\n", st.CurrentRound, st.MaxRounds)
+	fmt.Fprintf(w, "rounds:   %s\n", formatReviewRound(st.CurrentRound, st.MaxRounds))
 	if st.LastHeadSHA != "" {
 		fmt.Fprintf(w, "head:     %s\n", st.LastHeadSHA)
 	}
@@ -1970,7 +2006,7 @@ func writeReviewLoopStatusText(w io.Writer, st ReviewLoopState) {
 		if v == "" {
 			v = "pending"
 		}
-		fmt.Fprintf(w, "  round %d/%d @%s [%s]", r.Round, st.MaxRounds, short(r.HeadSHA), v)
+		fmt.Fprintf(w, "  round %s @%s [%s]", formatReviewRound(r.Round, st.MaxRounds), short(r.HeadSHA), v)
 		if r.ReviewerRole != "" && r.ReviewerRole != roleReviewer {
 			fmt.Fprintf(w, " [role:%s]", r.ReviewerRole)
 		}

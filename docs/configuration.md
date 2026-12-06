@@ -92,7 +92,8 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # timeout_minutes = 20    # fan-out deadline in minutes (default 20)
 # auto_cleanup = true     # default true; close and resolve helper beads after synthesis
 
-# [review]                # bounded pre-PR / new-head implementer <-> reviewer ping-pong (docs/workflow-delivery-loop.md)
+# [review]                # pre-PR / new-head implementer <-> reviewer ping-pong (docs/workflow-delivery-loop.md)
+# max_rounds = 0          # default 0 (uncapped); set a positive integer to cap review rounds and escalate to needs_me
 # auto_trigger = true     # default true; auto-spawn reviewer when a review:required bead hits a new clean head
 # security_role = "security-review"  # default; falls back to "reviewer" if the role is not configured
 # security_paths = ["**/auth/**", "**/iam/**", "**/.github/workflows/**", "**/migrations/**"]

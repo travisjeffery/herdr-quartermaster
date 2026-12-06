@@ -524,7 +524,11 @@ func formatHandoffNote(h ShiftHandoff, artifactPath string) string {
 		parts = append(parts, prStr)
 	}
 	if h.Review != nil && h.Review.Status != "" {
-		revStr := fmt.Sprintf("review=%s (%d/%d)", h.Review.Status, h.Review.CurrentRound, h.Review.MaxRounds)
+		roundLabel := formatReviewRound(h.Review.CurrentRound, h.Review.MaxRounds)
+		if h.Review.MaxRounds <= 0 {
+			roundLabel = "round " + roundLabel
+		}
+		revStr := fmt.Sprintf("review=%s (%s)", h.Review.Status, roundLabel)
 		if h.Review.LastVerdict != "" {
 			revStr += " " + h.Review.LastVerdict
 		}
@@ -616,7 +620,7 @@ func buildShiftBriefWithForge(b Bead, role EffectiveRole, h ShiftHandoff, artifa
 	}
 	if h.Review != nil && h.Review.Status != "" {
 		s.WriteString("\n### Review loop state\n")
-		fmt.Fprintf(&s, "- Status: %s (round %d/%d", h.Review.Status, h.Review.CurrentRound, h.Review.MaxRounds)
+		fmt.Fprintf(&s, "- Status: %s (round %s", h.Review.Status, formatReviewRound(h.Review.CurrentRound, h.Review.MaxRounds))
 		if h.Review.LastVerdict != "" {
 			fmt.Fprintf(&s, ", last verdict: %s", h.Review.LastVerdict)
 		}

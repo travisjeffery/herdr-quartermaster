@@ -1017,7 +1017,7 @@ func evaluateReviewItemEligibility(cfg Config, env inboxRunnerEnv, it InboxItem)
 			return nil, "review_already_escalated"
 		}
 		if it.Kind == EventReviewNeeded {
-			if st.CurrentRound >= st.MaxRounds {
+			if reviewRoundCapReached(st.CurrentRound, st.MaxRounds) {
 				return nil, "review_max_rounds_reached"
 			}
 			if headKey != "" && (st.LastHeadSHA == headKey || st.PassedHeadSHA == headKey) &&
@@ -1052,7 +1052,7 @@ func evaluateReviewItemEligibility(cfg Config, env inboxRunnerEnv, it InboxItem)
 		}
 	}
 
-	maxR := defaultReviewMaxRounds
+	maxR := cfg.Review.effectiveMaxRounds()
 	nextR := 1
 	revBead := ""
 	if exists {
@@ -1466,8 +1466,8 @@ func buildInboxRunnerPrompt(items []InboxItem, needsMe map[string]eligibleNeedsM
 			if rv.ReviewerBead != "" {
 				revInfo = " | reviewer: `" + rv.ReviewerBead + "`"
 			}
-			fmt.Fprintf(&b, "- bead: `%s` | file: `%s` | kind: `%s` | head: `%s` | round: %d/%d%s\n",
-				it.Bead, it.File, it.Kind, orDash(short(rv.HeadSHA)), rv.NextRound, rv.MaxRounds, revInfo)
+			fmt.Fprintf(&b, "- bead: `%s` | file: `%s` | kind: `%s` | head: `%s` | round: %s%s\n",
+				it.Bead, it.File, it.Kind, orDash(short(rv.HeadSHA)), formatReviewRound(rv.NextRound, rv.MaxRounds), revInfo)
 		}
 	}
 	if len(eligibleNM) > 0 {
