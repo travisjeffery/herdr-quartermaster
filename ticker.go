@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -1187,9 +1188,11 @@ func (t Ticker) verifyWithHealth(st *TickerState, now time.Time) {
 
 func (t Ticker) verifyWithEnv(st *TickerState, env verifyEnv, now time.Time) {
 	loadVerifyStateInto(st)
-	prevLinearMarks := make(map[string]string, len(st.Verified))
+	prevMarks := make(map[string]VerifyMark, len(st.Verified))
 	for id, m := range st.Verified {
-		prevLinearMarks[id] = m.Linear
+		cp := m
+		cp.Evidence = maps.Clone(m.Evidence)
+		prevMarks[id] = cp
 	}
 	st.LastVerify = now
 	baseLinear := env.linear
@@ -1207,10 +1210,26 @@ func (t Ticker) verifyWithEnv(st *TickerState, env verifyEnv, now time.Time) {
 	lines, err := verifyPass(t.cfg, env, st, nil, true, now)
 	if linearFailed && st.Verified != nil {
 		for id, m := range st.Verified {
-			if prev, ok := prevLinearMarks[id]; ok {
-				m.Linear = prev
+			prev, hadPrev := prevMarks[id]
+			if !hadPrev {
+				// First seen during a Linear outage: leave Linear watermark
+				// empty so recovery re-verifies this bead immediately.
+				m.Linear = ""
 				st.Verified[id] = m
+				continue
 			}
+			m.Linear = prev.Linear
+			if prevEv, hasLinearEv := prev.Evidence[evLinear]; hasLinearEv {
+				if m.Evidence == nil {
+					m.Evidence = map[string]evidence{}
+				}
+				m.Evidence[evLinear] = prevEv
+			}
+			if nonLinearEvidenceEqual(prev.Evidence, m.Evidence) {
+				m.Line = prev.Line
+				m.Acted = prev.Acted
+			}
+			st.Verified[id] = m
 		}
 	}
 	for _, l := range lines {
@@ -1230,6 +1249,30 @@ func (t Ticker) verifyWithEnv(st *TickerState, env verifyEnv, now time.Time) {
 	}
 	st.Verified = nil
 	st.VerifyRepos = nil
+}
+
+func nonLinearEvidenceEqual(a, b map[string]evidence) bool {
+	countNonLinear := func(m map[string]evidence) int {
+		n := 0
+		for k := range m {
+			if k != evLinear {
+				n++
+			}
+		}
+		return n
+	}
+	if countNonLinear(a) != countNonLinear(b) {
+		return false
+	}
+	for k, va := range a {
+		if k == evLinear {
+			continue
+		}
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 func (t Ticker) reconcileNotify(threads []Thread, milestones []desktopMilestone, now time.Time) {
@@ -1760,7 +1803,7 @@ func refreshPiRouter(lastGood *Config, load func() (Config, error), now time.Tim
 			logf("pi router config: %v", err)
 		}
 	}
-	if err := writeQuotaSnapshot(now); err != nil {
+	if err := writeQuotaSnapshotChecked(now); err != nil {
 		logf("quota snapshot: %v", err)
 	}
 }

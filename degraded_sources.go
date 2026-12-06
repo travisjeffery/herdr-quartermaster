@@ -342,9 +342,16 @@ func clearSourceHealth(source string) error {
 }
 
 // clearSourceHealthIfDegraded clears degradation for source when no failing
-// work remains (for example after the last failing watch is removed/retired).
+// work remains (for example after the last failing watch is removed/retired or
+// after a transient store error recovers with zero failing active watches).
+// Uses a fast read-only check so healthy ticks do not acquire a lock or touch disk.
 func clearSourceHealthIfDegraded(source string) error {
-	if _, err := os.Stat(sourceHealthPath()); errors.Is(err, fs.ErrNotExist) {
+	store, err := loadSourceHealth()
+	if err != nil {
+		return nil
+	}
+	prev, ok := store.Sources[source]
+	if !ok || prev.State == SourceStateHealthy {
 		return nil
 	}
 	return withSourceHealthLock(func(s *sourceHealthStore) (bool, error) {

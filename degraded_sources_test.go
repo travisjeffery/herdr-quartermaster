@@ -373,10 +373,11 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 	cfg.Forge = forgeNone
 	cfg.Tracker = trackerLinear
 	cfg.LinearPrefixes = []string{"ENG"}
+	cfg.Autonomy.Level = 2 // flag rather than close so Acted records likely_stale
 
 	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
 	prevLinearAt := now.Add(-2 * time.Hour)
-	staleBead := Bead{
+	existingBead := Bead{
 		ID:        "b-lin-1",
 		Title:     "ENG-77 Stale task",
 		Status:    StatusOpen,
@@ -384,17 +385,31 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 		CreatedAt: now.Add(-10 * 24 * time.Hour),
 		UpdatedAt: now.Add(-5 * 24 * time.Hour),
 	}
+	newBead := Bead{
+		ID:        "b-lin-2",
+		Title:     "ENG-78 Newly stale task",
+		Status:    StatusOpen,
+		Type:      "task",
+		CreatedAt: now.Add(-10 * 24 * time.Hour),
+		UpdatedAt: now.Add(-5 * 24 * time.Hour),
+	}
+	priorEv := evidence{Class: evLinear, Strong: true, Detail: "Linear ENG-77 is Done"}
+	priorLine := "b-lin-1: flag (Linear ENG-77 is Done)"
+	priorSig := "ENG-77=completed@2026-12-01T00:00:00Z"
 
 	st := TickerState{
 		Threads:    map[string]Snapshot{},
 		PRs:        map[string]PR{},
 		LastLinear: prevLinearAt,
 		Verified: map[string]VerifyMark{
-			staleBead.ID: {
-				Updated: staleBead.UpdatedAt,
-				Linear:  "ENG-77:started:2026-12-01T00:00:00Z",
-				At:      prevLinearAt,
-				FullAt:  prevLinearAt,
+			existingBead.ID: {
+				Updated:  existingBead.UpdatedAt,
+				Linear:   priorSig,
+				Evidence: map[string]evidence{evLinear: priorEv},
+				Line:     priorLine,
+				Acted:    priorLine,
+				At:       prevLinearAt,
+				FullAt:   prevLinearAt,
 			},
 		},
 	}
@@ -402,27 +417,53 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var events []Event
+	failLinear := true
 	env := verifyEnv{
-		beads:  func() ([]Bead, error) { return []Bead{staleBead}, nil },
+		beads:  func() ([]Bead, error) { return []Bead{existingBead, newBead}, nil },
 		closed: func() ([]Bead, error) { return nil, nil },
-		show:   func(id string) (Bead, error) { return staleBead, nil },
+		show: func(id string) (Bead, error) {
+			if id == newBead.ID {
+				return newBead, nil
+			}
+			return existingBead, nil
+		},
 		agents: func() ([]Agent, error) { return nil, nil },
 		linear: func(keys []string) (map[string]linearIssue, error) {
-			return nil, errors.New("linear api: Authorization: Bearer lin_oauth_SecretToken timeout")
+			if failLinear {
+				return nil, errors.New("linear api: Authorization: Bearer lin_oauth_SecretToken timeout")
+			}
+			return map[string]linearIssue{
+				"ENG-77": {Key: "ENG-77", State: "completed", Name: "Done", Updated: "2026-12-01T00:00:00Z"},
+				"ENG-78": {Key: "ENG-78", State: "completed", Name: "Done", Updated: "2026-12-06T12:00:00Z"},
+			}, nil
 		},
-		head: func(repo string) (string, error) { return "deadbeef", nil },
-		slug: func(repo string) string { return "" },
+		head:  func(repo string) (string, error) { return "deadbeef", nil },
+		slug:  func(repo string) string { return "" },
+		event: func(e Event) error { events = append(events, e); return nil },
+		note:  func(id, text string) error { return nil },
 	}
 	tk := Ticker{cfg: cfg, log: log.New(io.Discard, "", 0), now: func() time.Time { return now }}
 	tk.verifyWithEnv(&st, env, now)
 
-	// Watermark st.LastLinear and persisted VerifyMark.Linear must stay frozen.
+	// 1. Outage pass: st.LastLinear frozen, existing bead's Linear mark/evidence/Line/Acted
+	// preserved, and newly seen bead's Linear mark cleared so recovery re-verifies it.
 	if !st.LastLinear.Equal(prevLinearAt) {
 		t.Fatalf("st.LastLinear advanced on error: got %v, want frozen %v", st.LastLinear, prevLinearAt)
 	}
 	loadVerifyStateInto(&st)
-	if got := st.Verified[staleBead.ID].Linear; got != "ENG-77:started:2026-12-01T00:00:00Z" {
-		t.Fatalf("VerifyMark.Linear was overwritten on Linear error: got %q", got)
+	m1 := st.Verified[existingBead.ID]
+	if m1.Linear != priorSig {
+		t.Fatalf("existing VerifyMark.Linear = %q, want preserved %q", m1.Linear, priorSig)
+	}
+	if m1.Evidence[evLinear] != priorEv {
+		t.Fatalf("existing VerifyMark.Evidence[evLinear] = %+v, want preserved %+v", m1.Evidence[evLinear], priorEv)
+	}
+	if m1.Line != priorLine || m1.Acted != priorLine {
+		t.Fatalf("existing VerifyMark Line/Acted = %q/%q, want preserved %q", m1.Line, m1.Acted, priorLine)
+	}
+	if m2 := st.Verified[newBead.ID]; m2.Linear != "" {
+		t.Fatalf("newly seen bead VerifyMark.Linear = %q, want empty during Linear outage", m2.Linear)
 	}
 	store, err := loadSourceHealth()
 	if err != nil {
@@ -434,6 +475,47 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 	}
 	if strings.Contains(lin.LastError, "lin_oauth_SecretToken") {
 		t.Fatalf("leaked linear oauth token: %q", lin.LastError)
+	}
+
+	// 2. Recovery pass: st.LastLinear advances, SourceLinear clears, existing bead keeps
+	// its evLinear evidence without emitting a duplicate flag, and newly seen bead gets verified.
+	failLinear = false
+	recoverAt := now.Add(time.Hour)
+	tk.now = func() time.Time { return recoverAt }
+	tk.verifyWithEnv(&st, env, recoverAt)
+
+	if !st.LastLinear.Equal(recoverAt) {
+		t.Fatalf("st.LastLinear after recovery = %v, want %v", st.LastLinear, recoverAt)
+	}
+	loadVerifyStateInto(&st)
+	m1 = st.Verified[existingBead.ID]
+	if m1.Evidence[evLinear] != priorEv || m1.Acted != priorLine {
+		t.Fatalf("existing bead lost evLinear or Acted after recovery: %+v", m1)
+	}
+	m2 := st.Verified[newBead.ID]
+	if m2.Linear != "ENG-78=completed@2026-12-06T12:00:00Z" || m2.Evidence[evLinear].Class != evLinear {
+		t.Fatalf("newly seen bead was not verified on Linear recovery: %+v", m2)
+	}
+	for _, ev := range events {
+		if ev.Bead == existingBead.ID {
+			t.Fatalf("existing bead emitted duplicate likely_stale event on Linear recovery: %+v", ev)
+		}
+	}
+	flaggedNew := false
+	for _, ev := range events {
+		if ev.Bead == newBead.ID {
+			flaggedNew = true
+		}
+	}
+	if !flaggedNew {
+		t.Fatalf("newly seen bead did not emit likely_stale event on Linear recovery; events=%+v", events)
+	}
+	store, err = loadSourceHealth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Sources[SourceLinear].State != SourceStateHealthy || store.Sources[SourceLinear].BookmarkFrozen {
+		t.Fatalf("expected healthy linear after recovery, got %+v", store.Sources[SourceLinear])
 	}
 }
 
@@ -612,13 +694,18 @@ func TestQuotaStaleAndCorruptFreezeSnapshotAndClearOnFreshRead(t *testing.T) {
 		t.Fatalf("context text missing stale quota warning:\n%s", ctxText)
 	}
 
-	// 3. Corrupt observation file freezes snapshot and marks quota degraded.
+	// 3. Corrupt observation file freezes snapshot and marks quota degraded,
+	// without making writeQuotaSnapshot return a fatal error (so local Pi launches
+	// and router sync keep working); writeQuotaSnapshotChecked surfaces it for ticker logs.
 	if err := os.WriteFile(obsPath, []byte(`{corrupt json`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	corruptAt := staleAt.Add(5 * time.Minute)
-	if err := writeQuotaSnapshot(corruptAt); err == nil {
-		t.Fatal("expected error on corrupt quota observation JSON")
+	if err := writeQuotaSnapshot(corruptAt); err != nil {
+		t.Fatalf("writeQuotaSnapshot must not fail fatally on external corrupt observation: %v", err)
+	}
+	if err := writeQuotaSnapshotChecked(corruptAt); err == nil {
+		t.Fatal("expected writeQuotaSnapshotChecked to return error on corrupt quota observation JSON")
 	}
 	snap3Bytes, err := os.ReadFile(piQuotaSnapshotPath())
 	if err != nil {
@@ -639,8 +726,36 @@ func TestQuotaStaleAndCorruptFreezeSnapshotAndClearOnFreshRead(t *testing.T) {
 		t.Fatalf("expected degraded quota on corrupt observation, got %+v", store.Sources[SourceQuota])
 	}
 
-	// 4. Fresh observation updates quota.json and clears degradation cleanly.
-	recoverAt := corruptAt.Add(5 * time.Minute)
+	// 4. Missing observation files after prev.LastOKAt > quotaMaxAge also freeze
+	// quota.json instead of overwriting it with all-null GeneratedAt=now.
+	if err := os.Remove(obsPath); err != nil {
+		t.Fatal(err)
+	}
+	missingAt := corruptAt.Add(5 * time.Minute)
+	if err := writeQuotaSnapshot(missingAt); err != nil {
+		t.Fatalf("writeQuotaSnapshot when observation disappeared: %v", err)
+	}
+	snapMissingBytes, err := os.ReadFile(piQuotaSnapshotPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapMissing quotaSnapshot
+	if err := json.Unmarshal(snapMissingBytes, &snapMissing); err != nil {
+		t.Fatal(err)
+	}
+	if !snapMissing.GeneratedAt.Equal(snap1.GeneratedAt) || snapMissing.Antigravity == nil {
+		t.Fatalf("quota.json was overwritten when observation disappeared while stale: %+v", snapMissing)
+	}
+	store, err = loadSourceHealth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Sources[SourceQuota].State != SourceStateStale || !store.Sources[SourceQuota].BookmarkFrozen {
+		t.Fatalf("expected stale quota when observations disappeared, got %+v", store.Sources[SourceQuota])
+	}
+
+	// 5. Fresh observation updates quota.json and clears degradation cleanly.
+	recoverAt := missingAt.Add(5 * time.Minute)
 	writeObs(recoverAt)
 	if err := writeQuotaSnapshot(recoverAt); err != nil {
 		t.Fatalf("recovery writeQuotaSnapshot: %v", err)
@@ -790,4 +905,143 @@ func TestQuotaStaleInitialSnapshotPinsWatermark(t *testing.T) {
 func jsonNumber(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func TestPiLaunchSucceedsWithCorruptQuotaObservation(t *testing.T) {
+	dir := fakeTools(t)
+	fakePiTool(t, dir, piAutoListing, 0)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+
+	obsDir := filepath.Join(home, ".local", "state", "herdr", "plugins", "herdr-agent-quota")
+	if err := os.MkdirAll(obsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(obsDir, "agy-statusline.observation.json"), []byte(`{truncated`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	args, err := cfg.piLaunch(localHost, cfg.agentArgs("pi", false), "worker", "task-q1")
+	if err != nil {
+		t.Fatalf("piLaunch aborted on corrupt external quota observation: %v", err)
+	}
+	if len(args) == 0 {
+		t.Fatal("piLaunch returned empty args")
+	}
+	if _, err := os.Stat(piQuotaSnapshotPath()); err != nil {
+		t.Fatalf("expected quota.json to be materialized on first launch: %v", err)
+	}
+	store, err := loadSourceHealth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Sources[SourceQuota].State != SourceStateDegraded || !store.Sources[SourceQuota].BookmarkFrozen {
+		t.Fatalf("expected degraded quota recorded in source-health, got %+v", store.Sources[SourceQuota])
+	}
+}
+
+func TestWatchDegradationClearsOnRetireWithLocalWatchAndAfterStoreError(t *testing.T) {
+	t.Run("retiring failing watch while healthy local watch stays active clears watch degradation", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+		closedFailing := false
+		env := WatchEnv{
+			Now:  func() time.Time { return now },
+			Logf: func(string, ...any) {},
+			Show: func(id string) (Bead, error) {
+				if id == "task-fail" && closedFailing {
+					return Bead{ID: id, Status: StatusClosed}, nil
+				}
+				return Bead{ID: id, Status: StatusInProgress}, nil
+			},
+			RunGH: func(ctx context.Context, args ...string) ([]byte, error) {
+				return nil, errors.New("gh api 503 unavailable")
+			},
+		}
+
+		var out bytes.Buffer
+		if err := watchCmd(cfg, env, []string{"add", "task-fail", "--kind", "gh-release", "--repo", "acme/broken", "--after", "v1.0.0", "--every", "1m"}, &out); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := addLocalWatch(cfg, env, Watch{
+			Bead:   "task-local",
+			Kind:   WatchKindSignal,
+			Params: WatchParams{Signal: &SignalWatchParams{Bead: "task-local", Name: "deploy"}},
+		}, func(w Watch) bool { return w.Params.Signal != nil && w.Params.Signal.Name == "deploy" }, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pass 1: task-fail errors -> SourceWatch becomes degraded.
+		if _, err := runWatchesPass(cfg, env, nil, nil, "", true); err != nil {
+			t.Fatal(err)
+		}
+		store, err := loadSourceHealth()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if store.Sources[SourceWatch].State != SourceStateDegraded {
+			t.Fatalf("expected degraded watch after task-fail error, got %+v", store.Sources[SourceWatch])
+		}
+
+		// Pass 2: task-fail bead closes and retires while task-local (signal watch,
+		// ConsecutiveErrors==0) remains active and runs as a healthy no-op ->
+		// SourceWatch MUST clear instead of staying stuck degraded.
+		closedFailing = true
+		now = now.Add(time.Minute)
+		if _, err := runWatchesPass(cfg, env, nil, nil, "", false); err != nil {
+			t.Fatal(err)
+		}
+		store, err = loadSourceHealth()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h, ok := store.Sources[SourceWatch]; ok && h.State != SourceStateHealthy {
+			t.Fatalf("watch remained stuck degraded after failing watch retired with active local watch: %+v", h)
+		}
+	})
+
+	t.Run("transient store error clears once watches store recovers with zero active watches", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		now := time.Date(2026, 12, 6, 18, 10, 0, 0, time.UTC)
+		env := WatchEnv{
+			Now:  func() time.Time { return now },
+			Logf: func(string, ...any) {},
+		}
+		if err := os.MkdirAll(watchesDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(watchesPath(), []byte(`{corrupt`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runWatchesPass(cfg, env, nil, nil, "", false); err == nil {
+			t.Fatal("expected error reading corrupt watches.json")
+		}
+		store, err := loadSourceHealth()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if store.Sources[SourceWatch].State != SourceStateDegraded {
+			t.Fatalf("expected degraded watch after store read error, got %+v", store.Sources[SourceWatch])
+		}
+
+		// Store recovers with zero active watches -> next pass clears SourceWatch.
+		if err := os.WriteFile(watchesPath(), []byte(`{"version":1,"watches":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+		if _, err := runWatchesPass(cfg, env, nil, nil, "", false); err != nil {
+			t.Fatalf("recovered runWatchesPass failed: %v", err)
+		}
+		store, err = loadSourceHealth()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h, ok := store.Sources[SourceWatch]; ok && h.State != SourceStateHealthy {
+			t.Fatalf("watch remained stuck degraded after store recovered with zero active watches: %+v", h)
+		}
+	})
 }

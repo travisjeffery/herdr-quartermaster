@@ -1273,6 +1273,7 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 	now := env.now()
 	// Fast path when no store exists yet so quiet ticks do zero extra work.
 	if _, err := os.Stat(watchesPath()); errors.Is(err, fs.ErrNotExist) {
+		_ = clearSourceHealthIfDegraded(SourceWatch)
 		return nil, nil
 	}
 
@@ -1285,10 +1286,14 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 
 	// Step 1: Read active watches under lock (without running probes).
 	var candidates []Watch
+	var failingActiveStep1 int
 	if err := withWatchStoreLock(func(s *watchStore) (bool, error) {
 		for _, w := range s.Watches {
 			if w.Status != WatchStatusActive {
 				continue
+			}
+			if w.ConsecutiveErrors > 0 {
+				failingActiveStep1++
 			}
 			if !filter.takes(w) {
 				continue
@@ -1301,6 +1306,9 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 		return nil, err
 	}
 	if len(candidates) == 0 {
+		if failingActiveStep1 == 0 {
+			_ = clearSourceHealthIfDegraded(SourceWatch)
+		}
 		return nil, nil
 	}
 
@@ -1390,7 +1398,7 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 	}
 
 	if len(due) == 0 {
-		if (len(retired) > 0 || len(expired) > 0) && remainingFailingStep2 == 0 {
+		if remainingFailingStep2 == 0 {
 			_ = clearSourceHealthIfDegraded(SourceWatch)
 		}
 		return outcomes, nil
@@ -1422,6 +1430,7 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 	var pendingOrErr []watchCheckOutcome
 	var passErr string
 	var anyOK bool
+	var localHealthy bool
 	var remainingFailing int
 	var firstFailingErr string
 	if err := withWatchStoreLock(func(s *watchStore) (bool, error) {
@@ -1444,6 +1453,7 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 				// A local watch is read every pass: a read that changed
 				// nothing (a deferred wake included) leaves the store
 				// alone rather than rewriting it, and logs nothing.
+				localHealthy = true
 				pendingOrErr = append(pendingOrErr, watchCheckOutcome{Watch: *w, Action: "pending"})
 				continue
 			}
@@ -1501,6 +1511,8 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 		_ = ensureSourceDegraded(SourceWatch, firstFailingErr, now, true)
 	case anyOK:
 		_ = recordSourceOK(SourceWatch, now)
+	case len(retired) > 0 || len(expired) > 0 || localHealthy:
+		_ = clearSourceHealthIfDegraded(SourceWatch)
 	}
 
 	// Step 5: Emit side effects only for watches durably committed as triggered.

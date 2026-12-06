@@ -161,38 +161,80 @@ func piQuotaSnapshotPath() string { return filepath.Join(stateDir(), "pi", "quot
 // write when only generated_at would change. On probe error or when all
 // observed readings are stale, it freezes any existing quota.json snapshot
 // watermark and records source health as degraded/stale instead of advancing
-// past an unverified window.
+// past an unverified window. Probe errors on external observation files are
+// recorded durably without returning fatal errors, so local Pi launches and
+// router commands continue cleanly; only quota.json marshal/write failures
+// return an error.
 func writeQuotaSnapshot(now time.Time) error {
-	res := probeQuotaSnapshot(now)
-	if len(res.errs) > 0 {
-		probeErr := errors.New(strings.Join(res.errs, "; "))
-		_ = recordSourceError(SourceQuota, probeErr, now, true)
-		return probeErr
+	_, writeErr := writeQuotaSnapshotCore(now)
+	return writeErr
+}
+
+// writeQuotaSnapshotChecked behaves like writeQuotaSnapshot but also returns
+// external probe errors so background ticker passes can log them.
+func writeQuotaSnapshotChecked(now time.Time) error {
+	probeErr, writeErr := writeQuotaSnapshotCore(now)
+	if writeErr != nil {
+		return writeErr
 	}
-	if len(res.fresh) == 0 && len(res.stale) > 0 {
-		reason := fmt.Sprintf("quota readings stale (%s; older than %s)", strings.Join(res.stale, ", "), quotaMaxAge)
-		_ = recordSourceStale(SourceQuota, reason, res.newestStaleAt, now, true)
-		path := piQuotaSnapshotPath()
-		// Freeze any existing quota.json bookmark; if no snapshot exists yet,
-		// materialize the unfresh snapshot pinned to the stale reading timestamp
-		// rather than advancing GeneratedAt to now.
-		if _, statErr := os.Stat(path); errors.Is(statErr, fs.ErrNotExist) {
-			snap := res.snap
-			if !res.newestStaleAt.IsZero() {
-				snap.GeneratedAt = res.newestStaleAt.UTC()
-			}
-			if b, err := json.MarshalIndent(snap, "", "  "); err == nil {
-				_ = writeAtomic(path, b)
-			}
-		}
+	return probeErr
+}
+
+func seedFrozenQuotaSnapshotIfMissing(path string, snap quotaSnapshot, pinnedAt time.Time) error {
+	if _, statErr := os.Stat(path); !errors.Is(statErr, fs.ErrNotExist) {
 		return nil
 	}
-	snap := res.snap
+	if !pinnedAt.IsZero() {
+		snap.GeneratedAt = pinnedAt.UTC()
+	} else {
+		snap.GeneratedAt = time.Time{}
+	}
 	b, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return err
 	}
+	return writeAtomic(path, b)
+}
+
+func writeQuotaSnapshotCore(now time.Time) (probeErr error, writeErr error) {
+	res := probeQuotaSnapshot(now)
 	path := piQuotaSnapshotPath()
+	if len(res.errs) > 0 {
+		probeErr = errors.New(strings.Join(res.errs, "; "))
+		_ = recordSourceError(SourceQuota, probeErr, now, true)
+		pinnedAt := res.newestFreshAt
+		if pinnedAt.IsZero() {
+			pinnedAt = res.newestStaleAt
+		}
+		if werr := seedFrozenQuotaSnapshotIfMissing(path, res.snap, pinnedAt); werr != nil {
+			return probeErr, werr
+		}
+		return probeErr, nil
+	}
+	if len(res.fresh) == 0 && len(res.stale) > 0 {
+		reason := fmt.Sprintf("quota readings stale (%s; older than %s)", strings.Join(res.stale, ", "), quotaMaxAge)
+		_ = recordSourceStale(SourceQuota, reason, res.newestStaleAt, now, true)
+		if werr := seedFrozenQuotaSnapshotIfMissing(path, res.snap, res.newestStaleAt); werr != nil {
+			return nil, werr
+		}
+		return nil, nil
+	}
+	if len(res.fresh) == 0 && len(res.stale) == 0 {
+		if store, serr := loadSourceHealth(); serr == nil {
+			if prev, ok := store.Sources[SourceQuota]; ok && prev.LastOKAt != nil && now.Sub(*prev.LastOKAt) > quotaMaxAge {
+				_ = recordSourceStale(SourceQuota, fmt.Sprintf("no fresh quota readings available (older than %s)", quotaMaxAge), *prev.LastOKAt, now, true)
+				if werr := seedFrozenQuotaSnapshotIfMissing(path, res.snap, *prev.LastOKAt); werr != nil {
+					return nil, werr
+				}
+				return nil, nil
+			}
+		}
+	}
+	snap := res.snap
+	b, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return nil, err
+	}
 	unchanged := false
 	if cur, err := os.ReadFile(path); err == nil {
 		var old quotaSnapshot
@@ -208,7 +250,7 @@ func writeQuotaSnapshot(now time.Time) error {
 	if !unchanged {
 		if err := writeAtomic(path, b); err != nil {
 			_ = recordSourceError(SourceQuota, err, now, true)
-			return err
+			return nil, err
 		}
 	}
 	if len(res.fresh) > 0 {
@@ -217,12 +259,8 @@ func writeQuotaSnapshot(now time.Time) error {
 			okAt = now
 		}
 		_ = recordSourceOK(SourceQuota, okAt)
-	} else if store, serr := loadSourceHealth(); serr == nil {
-		if prev, ok := store.Sources[SourceQuota]; ok && prev.LastOKAt != nil && now.Sub(*prev.LastOKAt) > quotaMaxAge {
-			_ = recordSourceStale(SourceQuota, fmt.Sprintf("no fresh quota readings available (older than %s)", quotaMaxAge), *prev.LastOKAt, now, true)
-		}
 	}
-	return nil
+	return nil, nil
 }
 
 // antigravityQuota reads the rate limits Antigravity records in the
