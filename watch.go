@@ -1273,6 +1273,7 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 	now := env.now()
 	// Fast path when no store exists yet so quiet ticks do zero extra work.
 	if _, err := os.Stat(watchesPath()); errors.Is(err, fs.ErrNotExist) {
+		_ = clearSourceHealthIfDegraded(SourceWatch)
 		return nil, nil
 	}
 
@@ -1285,10 +1286,14 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 
 	// Step 1: Read active watches under lock (without running probes).
 	var candidates []Watch
+	var failingActiveStep1 int
 	if err := withWatchStoreLock(func(s *watchStore) (bool, error) {
 		for _, w := range s.Watches {
 			if w.Status != WatchStatusActive {
 				continue
+			}
+			if w.ConsecutiveErrors > 0 {
+				failingActiveStep1++
 			}
 			if !filter.takes(w) {
 				continue
@@ -1297,9 +1302,13 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 		}
 		return false, nil
 	}); err != nil {
+		_ = recordSourceError(SourceWatch, err, now, true)
 		return nil, err
 	}
 	if len(candidates) == 0 {
+		if failingActiveStep1 == 0 {
+			_ = clearSourceHealthIfDegraded(SourceWatch)
+		}
 		return nil, nil
 	}
 
@@ -1324,9 +1333,10 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 	// Step 2: Atomically retire closed-bead watches and expire past-TTL watches,
 	// collecting the remaining due watches to probe outside the lock.
 	var (
-		retired []Watch
-		expired []Watch
-		due     []Watch
+		retired               []Watch
+		expired               []Watch
+		due                   []Watch
+		remainingFailingStep2 int
 	)
 	if err := withWatchStoreLock(func(s *watchStore) (bool, error) {
 		dirty := false
@@ -1336,12 +1346,16 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 				continue
 			}
 			if !filter.takes(*w) {
+				if w.ConsecutiveErrors > 0 {
+					remainingFailingStep2++
+				}
 				continue
 			}
 			if b, ok := knownBeads[w.Bead]; ok && b.Status == StatusClosed {
 				w.Status = WatchStatusRemoved
 				w.Evidence = "retired: bead closed"
 				w.LastError = ""
+				w.ConsecutiveErrors = 0
 				retired = append(retired, *w)
 				dirty = true
 				continue
@@ -1350,9 +1364,13 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 				w.Status = WatchStatusExpired
 				w.Evidence = "expired at " + w.ExpiresAt.UTC().Format(time.RFC3339)
 				w.LastError = ""
+				w.ConsecutiveErrors = 0
 				expired = append(expired, *w)
 				dirty = true
 				continue
+			}
+			if w.ConsecutiveErrors > 0 {
+				remainingFailingStep2++
 			}
 			// A local kind is due every pass unless its last read failed,
 			// which backs off as any watch does.
@@ -1362,6 +1380,7 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 		}
 		return dirty, nil
 	}); err != nil {
+		_ = recordSourceError(SourceWatch, err, now, true)
 		return nil, err
 	}
 
@@ -1379,6 +1398,9 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 	}
 
 	if len(due) == 0 {
+		if remainingFailingStep2 == 0 {
+			_ = clearSourceHealthIfDegraded(SourceWatch)
+		}
 		return outcomes, nil
 	}
 
@@ -1406,6 +1428,11 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 	// even if CLI `watch check` and ticker overlap).
 	var newlyTriggered []Watch
 	var pendingOrErr []watchCheckOutcome
+	var passErr string
+	var anyOK bool
+	var localHealthy bool
+	var remainingFailing int
+	var firstFailingErr string
 	if err := withWatchStoreLock(func(s *watchStore) (bool, error) {
 		index := make(map[string]int, len(s.Watches))
 		for i := range s.Watches {
@@ -1426,36 +1453,66 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 				// A local watch is read every pass: a read that changed
 				// nothing (a deferred wake included) leaves the store
 				// alone rather than rewriting it, and logs nothing.
+				localHealthy = true
 				pendingOrErr = append(pendingOrErr, watchCheckOutcome{Watch: *w, Action: "pending"})
 				continue
 			}
-			checkedAt := now
-			w.LastChecked = &checkedAt
 			dirty = true
 			switch {
 			case r.err != nil:
+				// Freeze w.LastChecked on poll error so the watermark never
+				// advances past an unverified window.
 				w.ConsecutiveErrors++
-				w.LastError = shortTitle(r.err.Error(), 300)
+				w.LastError = sanitizeSourceError(r.err.Error())
 				w.NextCheck = now.Add(watchBackoff(w.everyDuration(), w.ConsecutiveErrors))
+				if passErr == "" {
+					passErr = fmt.Sprintf("watch %s (%s): %s", w.ID, w.Label, w.LastError)
+				}
 				pendingOrErr = append(pendingOrErr, watchCheckOutcome{Watch: *w, Action: "error", Err: r.err})
 			case r.res.Triggered:
+				checkedAt := now
+				w.LastChecked = &checkedAt
 				w.Status = WatchStatusTriggered
 				triggeredAt := now
 				w.TriggeredAt = &triggeredAt
 				w.LastError = ""
 				w.ConsecutiveErrors = 0
 				w.Evidence = r.res.Evidence
+				anyOK = true
 				newlyTriggered = append(newlyTriggered, *w)
 			default:
+				checkedAt := now
+				w.LastChecked = &checkedAt
 				w.LastError = ""
 				w.ConsecutiveErrors = 0
 				w.NextCheck = now.Add(w.everyDuration())
+				anyOK = true
 				pendingOrErr = append(pendingOrErr, watchCheckOutcome{Watch: *w, Action: "pending"})
+			}
+		}
+		for _, w := range s.Watches {
+			if w.Status == WatchStatusActive && w.ConsecutiveErrors > 0 {
+				remainingFailing++
+				if firstFailingErr == "" {
+					firstFailingErr = fmt.Sprintf("watch %s (%s): %s", w.ID, w.Label, w.LastError)
+				}
 			}
 		}
 		return dirty, nil
 	}); err != nil {
+		_ = recordSourceError(SourceWatch, err, now, true)
 		return outcomes, err
+	}
+
+	switch {
+	case passErr != "":
+		_ = recordSourceError(SourceWatch, errors.New(passErr), now, true)
+	case remainingFailing > 0:
+		_ = ensureSourceDegraded(SourceWatch, firstFailingErr, now, true)
+	case anyOK:
+		_ = recordSourceOK(SourceWatch, now)
+	case len(retired) > 0 || len(expired) > 0 || localHealthy:
+		_ = clearSourceHealthIfDegraded(SourceWatch)
 	}
 
 	// Step 5: Emit side effects only for watches durably committed as triggered.
@@ -1981,6 +2038,7 @@ func watchRemoveCmd(args []string, out io.Writer) error {
 
 	removed := 0
 	var removedLabel string
+	remainingFailing := 0
 	err = withWatchStoreLock(func(s *watchStore) (bool, error) {
 		dirty := false
 		found := false
@@ -1993,6 +2051,8 @@ func watchRemoveCmd(args []string, out io.Writer) error {
 				if w.Status == WatchStatusActive {
 					w.Status = WatchStatusRemoved
 					w.Evidence = "removed"
+					w.LastError = ""
+					w.ConsecutiveErrors = 0
 					removed++
 					dirty = true
 				}
@@ -2004,6 +2064,8 @@ func watchRemoveCmd(args []string, out io.Writer) error {
 				if w.Status != WatchStatusRemoved {
 					w.Status = WatchStatusRemoved
 					w.Evidence = "removed"
+					w.LastError = ""
+					w.ConsecutiveErrors = 0
 					removed++
 					dirty = true
 				}
@@ -2013,10 +2075,18 @@ func watchRemoveCmd(args []string, out io.Writer) error {
 		if !*all && !found {
 			return false, fmt.Errorf("watch %q not found for bead %s", watchID, beadID)
 		}
+		for _, w := range s.Watches {
+			if w.Status == WatchStatusActive && w.ConsecutiveErrors > 0 {
+				remainingFailing++
+			}
+		}
 		return dirty, nil
 	})
 	if err != nil {
 		return err
+	}
+	if removed > 0 && remainingFailing == 0 {
+		_ = clearSourceHealthIfDegraded(SourceWatch)
 	}
 	if *all {
 		fmt.Fprintf(out, "removed %d active watch(es) for %s\n", removed, beadID)
@@ -2067,7 +2137,11 @@ func watchCheckCmd(cfg Config, env WatchEnv, args []string, out io.Writer) error
 		case "retired":
 			fmt.Fprintf(out, "%s  %s  RETIRED    %s — %s\n", o.Watch.ID, o.Watch.Bead, o.Watch.Label, o.Watch.Evidence)
 		case "error":
-			fmt.Fprintf(out, "%s  %s  ERROR      %s — %v (retry %s)\n", o.Watch.ID, o.Watch.Bead, o.Watch.Label, o.Err, o.Watch.NextCheck.Format(time.RFC3339))
+			errText := o.Watch.LastError
+			if errText == "" && o.Err != nil {
+				errText = sanitizeSourceError(o.Err.Error())
+			}
+			fmt.Fprintf(out, "%s  %s  ERROR      %s — %s (retry %s)\n", o.Watch.ID, o.Watch.Bead, o.Watch.Label, errText, o.Watch.NextCheck.Format(time.RFC3339))
 		default:
 			fmt.Fprintf(out, "%s  %s  PENDING    %s (next %s)\n", o.Watch.ID, o.Watch.Bead, o.Watch.Label, o.Watch.NextCheck.Format(time.RFC3339))
 		}

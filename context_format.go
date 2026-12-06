@@ -245,31 +245,33 @@ type contextBead struct {
 // JSON context forms are rendered, keeping their sections and compact
 // truncation identical.
 type contextDoc struct {
-	Summary  *contextSummary     `json:"summary,omitempty"`
-	Autonomy *contextAutonomy    `json:"autonomy,omitempty"`
-	Inbox    *[]contextInboxItem `json:"inbox,omitempty"`
-	Threads  *[]contextThread    `json:"threads,omitempty"`
-	Linear   *[]string           `json:"linear,omitempty"`
-	Next     *[]contextBead      `json:"next,omitempty"`
-	Ready    *[]contextBead      `json:"ready,omitempty"`
+	Summary         *contextSummary         `json:"summary,omitempty"`
+	DegradedSources []contextDegradedSource `json:"degraded_sources,omitempty"`
+	Autonomy        *contextAutonomy        `json:"autonomy,omitempty"`
+	Inbox           *[]contextInboxItem     `json:"inbox,omitempty"`
+	Threads         *[]contextThread        `json:"threads,omitempty"`
+	Linear          *[]string               `json:"linear,omitempty"`
+	Next            *[]contextBead          `json:"next,omitempty"`
+	Ready           *[]contextBead          `json:"ready,omitempty"`
 
-	now             time.Time
-	compact         bool
-	summaryCounts   map[Group]int
-	needsYouActive  int
-	needsYouParked  int
-	needsYouSnoozed int
-	needsYouDormant int
-	autonomyFull    string
-	noAgentRes      []string
-	noAgentStale    []string
-	noAgentBare     []string
-	extraWatches    []watchLine
-	workflowsText   string
-	inboxOmitted    int
-	linearOmitted   int
-	nextOmitted     int
-	readyOmitted    int
+	now                 time.Time
+	compact             bool
+	degradedCompactLine bool
+	summaryCounts       map[Group]int
+	needsYouActive      int
+	needsYouParked      int
+	needsYouSnoozed     int
+	needsYouDormant     int
+	autonomyFull        string
+	noAgentRes          []string
+	noAgentStale        []string
+	noAgentBare         []string
+	extraWatches        []watchLine
+	workflowsText       string
+	inboxOmitted        int
+	linearOmitted       int
+	nextOmitted         int
+	readyOmitted        int
 }
 
 type watchLine struct {
@@ -385,6 +387,10 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 		needsYouParked:  needsYouParked,
 		needsYouSnoozed: needsYouSnoozed,
 		needsYouDormant: needsYouDormant,
+	}
+
+	if degraded := degradedSourcesForContext(cfg, st, now); len(degraded) > 0 {
+		doc.DegradedSources = degraded
 	}
 
 	if opts.Sections.has(ctxSummary) {
@@ -827,6 +833,19 @@ func enforceCompactBudget(doc *contextDoc, sizeFn func(*contextDoc) int) {
 		return
 	}
 	packNeedsMeThreads(doc)
+	if over() && len(doc.DegradedSources) > 0 {
+		doc.degradedCompactLine = true
+		if over() {
+			for i := range doc.DegradedSources {
+				doc.DegradedSources[i].LastError = shortTitle(doc.DegradedSources[i].LastError, 40)
+			}
+		}
+		if over() {
+			for i := range doc.DegradedSources {
+				doc.DegradedSources[i].LastError = ""
+			}
+		}
+	}
 }
 
 // foldThreadGroup folds non-needs_me individual threads in group g into a
@@ -977,6 +996,9 @@ func renderContextText(doc *contextDoc) string {
 	if doc.Summary != nil {
 		parts = append(parts, renderSummaryText(doc))
 	}
+	if len(doc.DegradedSources) > 0 {
+		parts = append(parts, renderDegradedSourcesText(doc))
+	}
 	if doc.Autonomy != nil {
 		parts = append(parts, renderAutonomyText(doc))
 	}
@@ -999,6 +1021,44 @@ func renderContextText(doc *contextDoc) string {
 		parts = append(parts, renderBeadSectionText("## Ready", " (open, unblocked)", *doc.Ready, doc.readyOmitted, doc.compact))
 	}
 	return strings.Join(parts, "\n")
+}
+
+func renderDegradedSourcesText(doc *contextDoc) string {
+	var s strings.Builder
+	s.WriteString("## Degraded sources\n")
+	if doc.compact && doc.degradedCompactLine {
+		parts := make([]string, 0, len(doc.DegradedSources))
+		for _, d := range doc.DegradedSources {
+			tag := string(d.State)
+			if d.BookmarkFrozen {
+				tag += ",frozen"
+			}
+			parts = append(parts, fmt.Sprintf("%s(%s)", d.Source, tag))
+		}
+		fmt.Fprintf(&s, "%s\n", strings.Join(parts, " · "))
+		return s.String()
+	}
+	for _, d := range doc.DegradedSources {
+		meta := []string{string(d.State)}
+		if d.BookmarkFrozen {
+			meta = append(meta, "bookmark frozen")
+		}
+		if d.LastOKAt != nil && !d.LastOKAt.IsZero() {
+			meta = append(meta, "last ok "+ago(*d.LastOKAt, doc.now))
+		} else {
+			meta = append(meta, "last ok never")
+		}
+		errText := sanitizeSourceError(d.LastError)
+		if doc.compact {
+			errText = shortTitle(errText, 80)
+		}
+		if errText != "" {
+			fmt.Fprintf(&s, "- %s (%s): %s\n", d.Source, strings.Join(meta, ", "), errText)
+		} else {
+			fmt.Fprintf(&s, "- %s (%s)\n", d.Source, strings.Join(meta, ", "))
+		}
+	}
+	return s.String()
 }
 
 func renderSummaryText(doc *contextDoc) string {

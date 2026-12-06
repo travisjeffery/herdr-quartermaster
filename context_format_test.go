@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -590,5 +591,194 @@ func TestContextCompactTruncationOrder(t *testing.T) {
 		if !strings.Contains(out3, fmt.Sprintf("app-ibx-%03d", i)) {
 			t.Errorf("expected needs_you inbox item app-ibx-%03d kept over older agent_gone items", i)
 		}
+	}
+}
+
+func TestContextDegradedSourcesTextAndJSON(t *testing.T) {
+	cfg, threads, next, ready, inbox, st, wt := contextFixture(t)
+	cfg.Forge = forgeGitHub
+	cfg.GHSeconds = 60
+
+	// 1. Healthy state: omitted from both text and JSON (full and compact).
+	for _, compact := range []bool{false, true} {
+		txt, err := renderContextWith(cfg, threads, next, ready, inbox, st, wt, t0, ContextOptions{Compact: compact})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(txt, "## Degraded sources") {
+			t.Errorf("compact=%v healthy text unexpectedly showed degraded sources:\n%s", compact, txt)
+		}
+		js, err := renderContextWith(cfg, threads, next, ready, inbox, st, wt, t0, ContextOptions{Compact: compact, JSON: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(js), &m); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := m["degraded_sources"]; ok {
+			t.Errorf("compact=%v healthy JSON unexpectedly included degraded_sources:\n%s", compact, js)
+		}
+	}
+
+	// 2. Degraded github + stale quota: surfaced prominently in full/compact text and JSON.
+	okGH := t0.Add(-15 * time.Minute)
+	okQuota := t0.Add(-7 * time.Hour)
+	if err := recordSourceOK(SourceGitHub, okGH); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordSourceError(SourceGitHub, errors.New("gh api failed: Authorization: Bearer ghp_CtxLeakToken12345 HTTP 503"), t0.Add(-2*time.Minute), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordSourceStale(SourceQuota, "quota readings stale (claude; older than 6h)", okQuota, t0.Add(-time.Minute), true); err != nil {
+		t.Fatal(err)
+	}
+
+	fullText, err := renderContextWith(cfg, threads, next, ready, inbox, st, wt, t0, ContextOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"## Degraded sources",
+		"- github (degraded, bookmark frozen, last ok 15m ago):",
+		"HTTP 503",
+		"- quota (stale, bookmark frozen, last ok 7h ago):",
+		"quota readings stale",
+	} {
+		if !strings.Contains(fullText, want) {
+			t.Errorf("full text missing %q:\n%s", want, fullText)
+		}
+	}
+	if strings.Contains(fullText, "ghp_CtxLeakToken12345") {
+		t.Errorf("full text leaked bearer token:\n%s", fullText)
+	}
+	if strings.Index(fullText, "## Degraded sources") > strings.Index(fullText, "## Autonomy") {
+		t.Errorf("expected ## Degraded sources at top before ## Autonomy:\n%s", fullText)
+	}
+
+	fullJSON, err := renderContextWith(cfg, threads, next, ready, inbox, st, wt, t0, ContextOptions{JSON: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(fullJSON, "ghp_CtxLeakToken12345") {
+		t.Errorf("full JSON leaked bearer token:\n%s", fullJSON)
+	}
+	var parsed struct {
+		DegradedSources []map[string]any `json:"degraded_sources"`
+	}
+	if err := json.Unmarshal([]byte(fullJSON), &parsed); err != nil {
+		t.Fatalf("unmarshal full JSON: %v\n%s", err, fullJSON)
+	}
+	if len(parsed.DegradedSources) != 2 {
+		t.Fatalf("degraded_sources len = %d, want 2: %+v", len(parsed.DegradedSources), parsed.DegradedSources)
+	}
+	for idx, want := range []struct {
+		source string
+		state  string
+		frozen bool
+	}{
+		{SourceGitHub, string(SourceStateDegraded), true},
+		{SourceQuota, string(SourceStateStale), true},
+	} {
+		item := parsed.DegradedSources[idx]
+		for _, field := range []string{"source", "state", "last_ok_at", "last_error", "bookmark_frozen"} {
+			if _, ok := item[field]; !ok {
+				t.Errorf("degraded_sources[%d] missing field %q: %+v", idx, field, item)
+			}
+		}
+		if item["source"] != want.source || item["state"] != want.state || item["bookmark_frozen"] != want.frozen {
+			t.Errorf("degraded_sources[%d] = %+v, want %+v", idx, item, want)
+		}
+	}
+
+	// 3. Defense-in-depth: even if source-health.json on disk contains a raw
+	// credential, rendering sanitizes it before emitting text or JSON.
+	rawCorrupt := `{"version":1,"sources":{"linear":{"source":"linear","state":"degraded","last_error":"Authorization: Bearer lin_api_DiskSecretToken777 failed","consecutive_failures":1,"bookmark_frozen":true}}}`
+	if err := os.WriteFile(sourceHealthPath(), []byte(rawCorrupt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	renderTxt, err := renderContextWith(cfg, threads, next, ready, inbox, st, wt, t0, ContextOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderJS, err := renderContextWith(cfg, threads, next, ready, inbox, st, wt, t0, ContextOptions{JSON: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, out := range map[string]string{"text": renderTxt, "json": renderJS} {
+		if strings.Contains(out, "lin_api_DiskSecretToken777") {
+			t.Errorf("%s leaked raw on-disk credential:\n%s", label, out)
+		}
+		if !strings.Contains(out, "[REDACTED]") {
+			t.Errorf("%s missing [REDACTED] marker:\n%s", label, out)
+		}
+	}
+
+	// 4. Compact mode stays under 4KB on a large fleet while preserving degraded sources.
+	bigCfg, bigThreads, bigNext, bigReady, bigInbox, needsMeIDs := largeFleetFixture(t, 15, 120)
+	bigCfg.Forge = forgeGitHub
+	bigCfg.GHSeconds = 60
+	if err := recordSourceError(SourceGitHub, errors.New("gh pr list: HTTP 503"), t0, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordSourceStale(SourceQuota, "quota readings stale (claude; older than 6h)", t0.Add(-8*time.Hour), t0, true); err != nil {
+		t.Fatal(err)
+	}
+	compactTxt, err := renderContextWith(bigCfg, bigThreads, bigNext, bigReady, bigInbox, TickerState{}, nil, t0, ContextOptions{Compact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compactTxt) >= compactContextBudget {
+		t.Errorf("compact text with degraded sources = %d bytes, want < %d", len(compactTxt), compactContextBudget)
+	}
+	if !strings.Contains(compactTxt, "## Degraded sources") || !strings.Contains(compactTxt, "github") || !strings.Contains(compactTxt, "quota") {
+		t.Errorf("compact text dropped degraded sources:\n%s", compactTxt)
+	}
+	for _, id := range needsMeIDs {
+		if !strings.Contains(compactTxt, id) {
+			t.Errorf("compact text dropped needs_me bead %s", id)
+		}
+	}
+	compactJS, err := renderContextWith(bigCfg, bigThreads, bigNext, bigReady, bigInbox, TickerState{}, nil, t0, ContextOptions{Compact: true, JSON: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compactJS) >= compactContextBudget {
+		t.Errorf("compact JSON with degraded sources = %d bytes, want < %d", len(compactJS), compactContextBudget)
+	}
+	var compactParsed struct {
+		DegradedSources []contextDegradedSource `json:"degraded_sources"`
+	}
+	if err := json.Unmarshal([]byte(compactJS), &compactParsed); err != nil {
+		t.Fatalf("unmarshal compact JSON: %v", err)
+	}
+	if len(compactParsed.DegradedSources) != 2 {
+		t.Fatalf("compact JSON degraded_sources = %+v, want 2 entries", compactParsed.DegradedSources)
+	}
+
+	// 5. Recovery clears degraded_sources cleanly from both text and JSON.
+	if err := recordSourceOK(SourceGitHub, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordSourceOK(SourceQuota, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	recoveredTxt, err := renderContextWith(bigCfg, bigThreads, bigNext, bigReady, bigInbox, TickerState{}, nil, t0.Add(time.Minute), ContextOptions{Compact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(recoveredTxt, "## Degraded sources") {
+		t.Errorf("recovered compact text still showed degraded sources:\n%s", recoveredTxt)
+	}
+	recoveredJS, err := renderContextWith(bigCfg, bigThreads, bigNext, bigReady, bigInbox, TickerState{}, nil, t0.Add(time.Minute), ContextOptions{Compact: true, JSON: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recMap map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(recoveredJS), &recMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := recMap["degraded_sources"]; ok {
+		t.Errorf("recovered compact JSON still included degraded_sources:\n%s", recoveredJS)
 	}
 }

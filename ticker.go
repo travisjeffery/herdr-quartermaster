@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -22,28 +23,31 @@ import (
 )
 
 type TickerState struct {
-	Threads          map[string]Snapshot   `json:"threads"`
-	LastTick         time.Time             `json:"last_tick"`
-	LastGH           time.Time             `json:"last_gh"`
-	PRs              map[string]PR         `json:"prs"`                   // by bead id, from the last gh pass
-	MergedPRs        map[string][]PR       `json:"merged_prs,omitempty"`  // each bead's merged PRs, from the last gh pass
-	Runs             map[string][]Run      `json:"runs"`                  // by bead id, from the last gh pass
-	RunBackoff       map[string]RunBackoff `json:"run_backoff,omitempty"` // backoff for erroring noted runs without a prior snapshot
-	Noted            map[string]PR         `json:"noted_prs,omitempty"`   // by URL: linked PRs outside the listings, from the last gh pass
-	LastNudge        time.Time             `json:"last_nudge"`
-	Login            string                `json:"login"`
-	CoordReady       time.Time             `json:"coord_ready"`
-	CoordSeq         int64                 `json:"coord_seq"`
-	GHFailingFor     time.Time             `json:"gh_failing_since"`
-	GHFailingIn      []string              `json:"gh_failing_in"` // repos whose PR listing failed
-	LastVerify       time.Time             `json:"last_verify"`
-	Verified         map[string]VerifyMark `json:"verified,omitempty"`     // legacy; persisted in verify-state.json
-	VerifyRepos      map[string]VerifyRepo `json:"verify_repos,omitempty"` // legacy; persisted in verify-state.json
-	LastOrphanFinish time.Time             `json:"last_orphan_finish,omitempty"`
-	Orphans          map[string]OrphanMark `json:"orphans,omitempty"`
-	Blockers         BlockerState          `json:"blockers,omitempty"`
-	GHLeft           int                   `json:"gh_left"`    // GraphQL points left, as of GHLeftAt
-	GHLeftAt         time.Time             `json:"gh_left_at"` // when a verify pass last read GHLeft
+	Threads           map[string]Snapshot   `json:"threads"`
+	LastTick          time.Time             `json:"last_tick"`
+	LastGH            time.Time             `json:"last_gh"`
+	LastGHAttempt     time.Time             `json:"last_gh_attempt,omitempty"`
+	LastLinear        time.Time             `json:"last_linear,omitempty"`
+	LastLinearAttempt time.Time             `json:"last_linear_attempt,omitempty"`
+	PRs               map[string]PR         `json:"prs"`                   // by bead id, from the last gh pass
+	MergedPRs         map[string][]PR       `json:"merged_prs,omitempty"`  // each bead's merged PRs, from the last gh pass
+	Runs              map[string][]Run      `json:"runs"`                  // by bead id, from the last gh pass
+	RunBackoff        map[string]RunBackoff `json:"run_backoff,omitempty"` // backoff for erroring noted runs without a prior snapshot
+	Noted             map[string]PR         `json:"noted_prs,omitempty"`   // by URL: linked PRs outside the listings, from the last gh pass
+	LastNudge         time.Time             `json:"last_nudge"`
+	Login             string                `json:"login"`
+	CoordReady        time.Time             `json:"coord_ready"`
+	CoordSeq          int64                 `json:"coord_seq"`
+	GHFailingFor      time.Time             `json:"gh_failing_since"`
+	GHFailingIn       []string              `json:"gh_failing_in"` // repos whose PR listing failed
+	LastVerify        time.Time             `json:"last_verify"`
+	Verified          map[string]VerifyMark `json:"verified,omitempty"`     // legacy; persisted in verify-state.json
+	VerifyRepos       map[string]VerifyRepo `json:"verify_repos,omitempty"` // legacy; persisted in verify-state.json
+	LastOrphanFinish  time.Time             `json:"last_orphan_finish,omitempty"`
+	Orphans           map[string]OrphanMark `json:"orphans,omitempty"`
+	Blockers          BlockerState          `json:"blockers,omitempty"`
+	GHLeft            int                   `json:"gh_left"`    // GraphQL points left, as of GHLeftAt
+	GHLeftAt          time.Time             `json:"gh_left_at"` // when a verify pass last read GHLeft
 	// Intervals are the running ticker's, which a config edit since it
 	// started doesn't change: status measures lateness against these.
 	Intervals *Intervals `json:"intervals,omitempty"`
@@ -291,6 +295,7 @@ type Ticker struct {
 	notifyCtx      context.Context
 	notifyWG       *sync.WaitGroup
 	execEnv        *coordinatorExecWatchEnv
+	linearPoll     func([]string) (map[string]linearIssue, error)
 	now            func() time.Time
 }
 
@@ -350,26 +355,47 @@ func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Bead, map
 	if !t.cfg.forgeEnabled() || every <= 0 {
 		st.GHFailingIn = nil
 		st.GHFailingFor = time.Time{}
-	} else if now.Sub(st.LastGH) >= every {
-		ghRepos := t.cfg.githubRepos()
-		if len(ghRepos) == 0 {
-			st.GHFailingIn = nil
-			st.GHFailingFor = time.Time{}
-		} else {
-			ghSet := make(map[string]bool, len(ghRepos))
-			for _, r := range ghRepos {
-				ghSet[r] = true
-			}
-			var ghActive []Bead
-			for _, b := range active {
-				if ghSet[filepath.Clean(t.cfg.repoFor(b))] {
-					ghActive = append(ghActive, b)
+		_ = clearSourceHealth(SourceGitHub)
+	} else {
+		lastGHPoll := st.LastGH
+		if st.LastGHAttempt.After(lastGHPoll) {
+			lastGHPoll = st.LastGHAttempt
+		}
+		if now.Sub(lastGHPoll) >= every {
+			ghRepos := t.cfg.githubRepos()
+			if len(ghRepos) == 0 {
+				st.GHFailingIn = nil
+				st.GHFailingFor = time.Time{}
+				_ = clearSourceHealth(SourceGitHub)
+			} else {
+				ghSet := make(map[string]bool, len(ghRepos))
+				for _, r := range ghRepos {
+					ghSet[r] = true
+				}
+				var ghActive []Bead
+				for _, b := range active {
+					if ghSet[filepath.Clean(t.cfg.repoFor(b))] {
+						ghActive = append(ghActive, b)
+					}
+				}
+				st.LastGHAttempt = now
+				var ghErr error
+				freshPRs, knownPRs, ghErr = t.refreshPRsForChecked(st, ghActive, ghRepos)
+				t.refreshRunsFor(st, ghActive, all)
+				if ghErr != nil {
+					// Freeze st.LastGH on poll error so the watermark never
+					// advances past an unverified window.
+					if err := recordSourceError(SourceGitHub, ghErr, now, true); err != nil && t.log != nil {
+						t.log.Printf("source health (github): %v", err)
+					}
+				} else {
+					st.LastGH = now
+					ghRefreshed = true
+					if err := recordSourceOK(SourceGitHub, now); err != nil && t.log != nil {
+						t.log.Printf("source health (github): %v", err)
+					}
 				}
 			}
-			freshPRs, knownPRs = t.refreshPRsFor(st, ghActive, ghRepos)
-			t.refreshRunsFor(st, ghActive, all)
-			st.LastGH = now
-			ghRefreshed = true
 		}
 	}
 	auto := loadAutonomySnapshot(time.Now())
@@ -462,20 +488,33 @@ func (t Ticker) refreshPRs(st *TickerState, active []Bead) (map[string]PR, map[s
 }
 
 func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) (map[string]PR, map[string]PR) {
+	fresh, known, _ := t.refreshPRsForChecked(st, active, ghRepos)
+	return fresh, known
+}
+
+func (t Ticker) refreshPRsForChecked(st *TickerState, active []Bead, ghRepos []string) (map[string]PR, map[string]PR, error) {
 	if len(ghRepos) == 0 {
 		st.GHFailingIn = nil
 		st.GHFailingFor = time.Time{}
-		return nil, nil
+		return nil, nil, nil
 	}
 	if st.Login == "" {
 		st.Login = t.gh.Login()
 	}
-	mine, failingIn := t.mineRepos(ghRepos)
+	var pollErrs []error
+	mine, failingIn, mineErrs := t.mineReposWithErr(ghRepos)
 	st.GHFailingIn = failingIn
 	if len(st.GHFailingIn) == 0 {
 		st.GHFailingFor = time.Time{}
 	} else if st.GHFailingFor.IsZero() {
 		st.GHFailingFor = t.clock()
+	}
+	for _, repo := range failingIn {
+		if err := mineErrs[repo]; err != nil {
+			pollErrs = append(pollErrs, fmt.Errorf("gh %s: %w", repo, err))
+		} else {
+			pollErrs = append(pollErrs, fmt.Errorf("gh %s: PR listing failed", repo))
+		}
 	}
 	inList := map[string]PR{}
 	for _, list := range mine {
@@ -483,7 +522,10 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 			inList[pr.URL] = pr
 		}
 	}
-	noted := t.notedPRs(st, active, mine, inList)
+	noted, notedErr := t.notedPRsWithErr(st, active, mine, inList)
+	if notedErr != nil {
+		pollErrs = append(pollErrs, fmt.Errorf("gh linked PRs: %w", notedErr))
+	}
 	owner := prOwner(t.cfg, active, mine)
 	found := make([]*PR, len(active))
 	merged := make([][]PR, len(active))
@@ -551,6 +593,7 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 			if err == nil {
 				err = fmt.Errorf("missing PR detail")
 			}
+			pollErrs = append(pollErrs, fmt.Errorf("gh pr view %d: %w", pr.Number, err))
 			t.log.Printf("gh pr view %d: %v", pr.Number, err)
 			old, hasOld := st.PRs[b.ID]
 			if !hasOld || old.Number != pr.Number {
@@ -562,13 +605,20 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 	} else {
 		// CLI fallback: each bead costs a gh pr view or two; run them a few at a
 		// time so a pass over dozens of beads doesn't take a minute.
+		detailErrs := make([]error, len(active))
 		eachLimit(len(active), ghParallel, func(i int) {
-			pr, m, ok := t.beadPR(st, active[i], mine, inList, noted, owner)
+			pr, m, ok, derr := t.beadPRWithErr(st, active[i], mine, inList, noted, owner)
 			if ok {
 				found[i] = &pr
 			}
 			merged[i] = m
+			detailErrs[i] = derr
 		})
+		for _, derr := range detailErrs {
+			if derr != nil {
+				pollErrs = append(pollErrs, derr)
+			}
+		}
 	}
 	prs := map[string]PR{}
 	st.MergedPRs = map[string][]PR{}
@@ -580,7 +630,9 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 			st.MergedPRs[b.ID] = merged[i]
 		}
 	}
-	t.gatePRs(prs)
+	if gateErr := t.gatePRsWithErr(prs); gateErr != nil {
+		pollErrs = append(pollErrs, fmt.Errorf("gh merge gates: %w", gateErr))
+	}
 	st.PRs = prs
 	fresh := map[string]PR{}
 	mergePRMap(fresh, inList)
@@ -599,7 +651,14 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 			mergePRMap(known, map[string]PR{p.URL: p})
 		}
 	}
-	return fresh, known
+	if len(pollErrs) == 0 {
+		return fresh, known, nil
+	}
+	parts := make([]string, 0, len(pollErrs))
+	for _, err := range pollErrs {
+		parts = append(parts, err.Error())
+	}
+	return fresh, known, errors.New(strings.Join(parts, "; "))
 }
 
 // mineRepos fetches each repository's authored PRs with bounded concurrency.
@@ -608,10 +667,16 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 // it runs bounded-parallel `gh pr list` subprocesses. Failure ordering matches
 // ghRepos deterministically.
 func (t Ticker) mineRepos(ghRepos []string) (map[string][]PR, []string) {
+	mine, failingIn, _ := t.mineReposWithErr(ghRepos)
+	return mine, failingIn
+}
+
+func (t Ticker) mineReposWithErr(ghRepos []string) (map[string][]PR, []string, map[string]error) {
 	mine := make(map[string][]PR, len(ghRepos))
 	var failingIn []string
+	failingErrs := map[string]error{}
 	if len(ghRepos) == 0 {
-		return mine, nil
+		return mine, nil, nil
 	}
 
 	if hc := t.gh.httpClient(); hc != nil {
@@ -658,6 +723,7 @@ func (t Ticker) mineRepos(ghRepos []string) (map[string][]PR, []string) {
 				if fbErrs[j] != nil {
 					t.log.Printf("gh %s: %v", repo, fbErrs[j])
 					failingIn = append(failingIn, repo)
+					failingErrs[repo] = fbErrs[j]
 					continue
 				}
 				mine[repo] = fbPRs[j]
@@ -666,11 +732,12 @@ func (t Ticker) mineRepos(ghRepos []string) (map[string][]PR, []string) {
 			if err := errs[repo]; err != nil {
 				t.log.Printf("gh %s: %v", repo, err)
 				failingIn = append(failingIn, repo)
+				failingErrs[repo] = err
 				continue
 			}
 			mine[repo] = got[repo]
 		}
-		return mine, failingIn
+		return mine, failingIn, failingErrs
 	}
 
 	results := make([][]PR, len(ghRepos))
@@ -682,22 +749,28 @@ func (t Ticker) mineRepos(ghRepos []string) (map[string][]PR, []string) {
 		if errs[i] != nil {
 			t.log.Printf("gh %s: %v", repo, errs[i])
 			failingIn = append(failingIn, repo)
+			failingErrs[repo] = errs[i]
 			continue
 		}
 		mine[repo] = results[i]
 	}
-	return mine, failingIn
+	return mine, failingIn, failingErrs
 }
 
 // beadPR is the PR b is delivered through, in full detail when open, and b's
 // merged PRs; false when it has none or its detail can't be fetched and
 // nothing older stands in.
 func (t Ticker) beadPR(st *TickerState, b Bead, mine map[string][]PR, inList, noted map[string]PR, owner func(PR) string) (PR, []PR, bool) {
+	pr, merged, ok, _ := t.beadPRWithErr(st, b, mine, inList, noted, owner)
+	return pr, merged, ok
+}
+
+func (t Ticker) beadPRWithErr(st *TickerState, b Bead, mine map[string][]PR, inList, noted map[string]PR, owner func(PR) string) (PR, []PR, bool, error) {
 	own, listed := repoPRs(t.cfg, b, mine)
 	if !listed {
 		old, ok := st.PRs[b.ID]
 		old.Gate, old.DetailsFresh = nil, false // cached details are not merge evidence
-		return old, st.MergedPRs[b.ID], ok
+		return old, st.MergedPRs[b.ID], ok, nil
 	}
 	byURL := map[string]PR{}
 	for _, u := range NotedPRs(b.Notes) {
@@ -709,7 +782,7 @@ func (t Ticker) beadPR(st *TickerState, b Bead, mine map[string][]PR, inList, no
 	}
 	pr, merged, ok := prForBead(b, t.cfg.BranchPrefix, own, byURL, owner)
 	if !ok || pr.State != "OPEN" {
-		return pr, merged, ok
+		return pr, merged, ok, nil
 	}
 	full, err := t.gh.View(pr.URL, true)
 	if err == nil && !full.botReviewsResolved {
@@ -717,24 +790,31 @@ func (t Ticker) beadPR(st *TickerState, b Bead, mine map[string][]PR, inList, no
 	}
 	if err == nil {
 		full.DetailsFresh = true
-		return full, merged, true
+		return full, merged, true, nil
 	}
 	t.log.Printf("gh pr view %d: %v", pr.Number, err)
+	detailErr := fmt.Errorf("gh pr view %d: %w", pr.Number, err)
 	old, ok := st.PRs[b.ID]
 	if !ok || old.Number != pr.Number {
 		// The list entry has no reviews or checks; recording it would make
 		// the next good pass see every existing review as new.
-		return PR{}, merged, false
+		return PR{}, merged, false, detailErr
 	}
 	old.Gate, old.DetailsFresh = nil, false
-	return old, merged, true
+	return old, merged, true, detailErr
 }
 
 // notedPRs looks up, by URL, the PRs active beads' notes link that no repo
 // listing holds: another repository's, or one past the listing's 100.
 func (t Ticker) notedPRs(st *TickerState, active []Bead, mine map[string][]PR, inList map[string]PR) map[string]PR {
-	st.Noted = nextNoted(t.cfg, st.Noted, active, mine, inList, t.gh.Lookup, t.log.Printf)
-	return st.Noted
+	noted, _ := t.notedPRsWithErr(st, active, mine, inList)
+	return noted
+}
+
+func (t Ticker) notedPRsWithErr(st *TickerState, active []Bead, mine map[string][]PR, inList map[string]PR) (map[string]PR, error) {
+	noted, err := nextNotedWithErr(t.cfg, st.Noted, active, mine, inList, t.gh.Lookup, t.log.Printf)
+	st.Noted = noted
+	return st.Noted, err
 }
 
 // nextNoted is notedPRs given the last pass's. Beads link dozens of PRs, and a
@@ -743,6 +823,11 @@ func (t Ticker) notedPRs(st *TickerState, active []Bead, mine map[string][]PR, i
 // change, isn't asked for again. When the lookup fails a PR keeps what the
 // last pass found.
 func nextNoted(cfg Config, prev map[string]PR, active []Bead, mine map[string][]PR, inList map[string]PR, lookup func([]string) (map[string]PR, error), logf func(string, ...any)) map[string]PR {
+	known, _ := nextNotedWithErr(cfg, prev, active, mine, inList, lookup, logf)
+	return known
+}
+
+func nextNotedWithErr(cfg Config, prev map[string]PR, active []Bead, mine map[string][]PR, inList map[string]PR, lookup func([]string) (map[string]PR, error), logf func(string, ...any)) (map[string]PR, error) {
 	known := map[string]PR{}
 	var want []string
 	for _, b := range active {
@@ -764,7 +849,7 @@ func nextNoted(cfg Config, prev map[string]PR, active []Bead, mine map[string][]
 		}
 	}
 	if len(want) == 0 {
-		return known
+		return known, nil
 	}
 	got, err := lookup(want)
 	if err != nil {
@@ -777,7 +862,7 @@ func nextNoted(cfg Config, prev map[string]PR, active []Bead, mine map[string][]
 			known[u] = pr
 		}
 	}
-	return known
+	return known, err
 }
 
 // ghParallel bounds the gh calls a pass makes at once.
@@ -804,9 +889,13 @@ func eachLimit(n, limit int, f func(int)) {
 // gate; cached approvals or thread counts are not evidence that the current PR
 // is still safe to merge or free of unresolved review threads.
 func (t Ticker) gatePRs(prs map[string]PR) {
+	_ = t.gatePRsWithErr(prs)
+}
+
+func (t Ticker) gatePRsWithErr(prs map[string]PR) error {
 	if !t.cfg.forgeEnabled() {
 		applyGates(prs, nil)
-		return
+		return nil
 	}
 	var want []PR
 	for _, pr := range prs {
@@ -817,7 +906,7 @@ func (t Ticker) gatePRs(prs map[string]PR) {
 	}
 	if len(want) == 0 {
 		applyGates(prs, nil)
-		return
+		return nil
 	}
 	now := t.clock()
 	gates, err := t.gh.Gates(want, now)
@@ -825,6 +914,7 @@ func (t Ticker) gatePRs(prs map[string]PR) {
 		t.log.Printf("gh merge gates: %v", err)
 	}
 	applyGates(prs, gates)
+	return err
 }
 
 func applyGates(prs map[string]PR, gates map[string]MergeGate) {
@@ -1066,7 +1156,7 @@ func (t Ticker) once(st *TickerState) error {
 		t.leftActive(st, id, prev, agents, now)
 	}
 	if verifyDue(t.cfg, *st, now) {
-		t.verify(st, now)
+		t.verifyWithHealth(st, now)
 	}
 	if orphanFinishDue(t.cfg, *st, now) {
 		t.orphanFinish(st, allBeads, agents, agentsComplete, now)
@@ -1090,6 +1180,99 @@ func (t Ticker) once(st *TickerState) error {
 		t.nudgeDesk(st, agents, now)
 	}
 	return nil
+}
+
+func (t Ticker) verifyWithHealth(st *TickerState, now time.Time) {
+	t.verifyWithEnv(st, liveVerifyEnv(t.cfg, t.herdr), now)
+}
+
+func (t Ticker) verifyWithEnv(st *TickerState, env verifyEnv, now time.Time) {
+	loadVerifyStateInto(st)
+	prevMarks := make(map[string]VerifyMark, len(st.Verified))
+	for id, m := range st.Verified {
+		cp := m
+		cp.Evidence = maps.Clone(m.Evidence)
+		prevMarks[id] = cp
+	}
+	st.LastVerify = now
+	baseLinear := env.linear
+	if t.linearPoll != nil {
+		baseLinear = t.linearPoll
+	}
+	linearFailed := false
+	env.linear = func(keys []string) (map[string]linearIssue, error) {
+		issues, err := pollLinearWithBookmark(t.cfg, keys, &st.LastLinear, &st.LastLinearAttempt, now, baseLinear)
+		if err != nil {
+			linearFailed = true
+		}
+		return issues, err
+	}
+	lines, err := verifyPass(t.cfg, env, st, nil, true, now)
+	if linearFailed && st.Verified != nil {
+		for id, m := range st.Verified {
+			prev, hadPrev := prevMarks[id]
+			if !hadPrev {
+				// First seen during a Linear outage: leave Linear watermark
+				// empty so recovery re-verifies this bead immediately.
+				m.Linear = ""
+				st.Verified[id] = m
+				continue
+			}
+			m.Linear = prev.Linear
+			if prevEv, hasLinearEv := prev.Evidence[evLinear]; hasLinearEv {
+				if m.Evidence == nil {
+					m.Evidence = map[string]evidence{}
+				}
+				m.Evidence[evLinear] = prevEv
+			}
+			if nonLinearEvidenceEqual(prev.Evidence, m.Evidence) {
+				m.Line = prev.Line
+				m.Acted = prev.Acted
+			}
+			st.Verified[id] = m
+		}
+	}
+	for _, l := range lines {
+		if t.log != nil {
+			t.log.Print("verify ", strings.TrimPrefix(l, "verify: "))
+		}
+	}
+	if errors.Is(err, errBudget) {
+		st.LastVerify = now.Add(-t.cfg.verifyEvery() * 3 / 4)
+	} else {
+		if serr := saveVerifyState(*st); serr != nil && t.log != nil {
+			t.log.Printf("verify state: %v", serr)
+		}
+		if err != nil && t.log != nil {
+			t.log.Printf("verify: %v", err)
+		}
+	}
+	st.Verified = nil
+	st.VerifyRepos = nil
+}
+
+func nonLinearEvidenceEqual(a, b map[string]evidence) bool {
+	countNonLinear := func(m map[string]evidence) int {
+		n := 0
+		for k := range m {
+			if k != evLinear {
+				n++
+			}
+		}
+		return n
+	}
+	if countNonLinear(a) != countNonLinear(b) {
+		return false
+	}
+	for k, va := range a {
+		if k == evLinear {
+			continue
+		}
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 func (t Ticker) reconcileNotify(threads []Thread, milestones []desktopMilestone, now time.Time) {
@@ -1620,7 +1803,7 @@ func refreshPiRouter(lastGood *Config, load func() (Config, error), now time.Tim
 			logf("pi router config: %v", err)
 		}
 	}
-	if err := writeQuotaSnapshot(now); err != nil {
+	if err := writeQuotaSnapshotChecked(now); err != nil {
 		logf("quota snapshot: %v", err)
 	}
 }
