@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "0a3b2cce5ec63094a6fbea1397c8202f135541d310df2a967e7e5fd39259c92f",
+  "key": "fixture-held-dispatch",
+  "request": {
+    "verb": "DISPATCH",
+    "target": "work-0144",
+    "why": "Start task",
+    "class": 5,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:13:00Z"
+}

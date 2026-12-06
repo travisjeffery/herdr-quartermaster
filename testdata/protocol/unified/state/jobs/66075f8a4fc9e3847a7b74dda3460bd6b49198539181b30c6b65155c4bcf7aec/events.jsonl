@@ -1,0 +1,7 @@
+{"at":"2026-12-06T02:11:00Z","kind":"queued","bead":"work-0143","class":-1,"level":-1,"effective_by":"coordinator"}
+{"at":"2026-12-06T02:11:05Z","kind":"claimed","bead":"work-0143","class":-1,"level":-1,"effective_by":"coordinator"}
+{"at":"2026-12-06T02:11:10Z","kind":"parked","bead":"work-0143","bead_status":"needs_me","class":3,"level":2,"target_kind":"needs_me","target_hash":"b2c3d4e5","why":"class 3 exceeds level 2"}
+{"at":"2026-12-06T02:12:00Z","kind":"answer_applied","bead":"work-0143","bead_status":"in_progress","class":3,"level":2,"target_kind":"needs_me","target_hash":"b2c3d4e5","effective_by":"operator","by":"operator","answer_choice":1}
+{"at":"2026-12-06T02:12:05Z","kind":"intent","attempt":1,"bead":"work-0143","bead_status":"in_progress","class":3,"level":2,"effective_by":"operator"}
+{"at":"2026-12-06T02:12:10Z","kind":"outcome","attempt":1,"bead":"work-0143","bead_status":"closed","class":3,"level":2,"result":"ok","summary":"closed work-0143"}
+{"at":"2026-12-06T02:12:11Z","kind":"done","bead":"work-0143","bead_status":"closed","class":3,"level":2,"summary":"closed work-0143"}

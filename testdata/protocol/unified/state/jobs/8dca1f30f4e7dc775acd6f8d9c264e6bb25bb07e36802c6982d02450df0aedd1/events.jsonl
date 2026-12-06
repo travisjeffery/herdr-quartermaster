@@ -1,0 +1,5 @@
+{"at":"2026-12-06T02:12:00Z","kind":"queued","class":-1,"level":-1,"effective_by":"coordinator"}
+{"at":"2026-12-06T02:12:05Z","kind":"claimed","bead":"work-0145","pr":"https://github.com/example/service-api/pull/89","head":"111122223333444455556666777788889999aaaa","class":-1,"level":-1,"effective_by":"coordinator"}
+{"at":"2026-12-06T02:12:10Z","kind":"intent","attempt":1,"bead":"work-0145","pr":"https://github.com/example/service-api/pull/89","head":"111122223333444455556666777788889999aaaa","class":5,"level":5,"effective_by":"coordinator"}
+{"at":"2026-12-06T02:12:15Z","kind":"outcome","attempt":1,"bead":"work-0145","pr":"https://github.com/example/service-api/pull/89","head":"111122223333444455556666777788889999aaaa","class":5,"level":5,"result":"unknown","why":"merge probe timed out after crash"}
+{"at":"2026-12-06T02:12:20Z","kind":"done","bead":"work-0145","pr":"https://github.com/example/service-api/pull/89","head":"111122223333444455556666777788889999aaaa","class":5,"level":5,"summary":"finished with unverified merge outcome"}

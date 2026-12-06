@@ -1,0 +1,88 @@
+{
+  "v": 1,
+  "kind": "run",
+  "run_id": "run-g-112233445566",
+  "run_kind": "goal",
+  "legacy_ref": {
+    "store": "delegations",
+    "id": "dlg-112233445566",
+    "alias_used": false
+  },
+  "installation_lineage": "inst-local-0000000000000001",
+  "authority_grade": "local_store",
+  "state": "done",
+  "terminal": true,
+  "canceled": false,
+  "bead": "work-0143",
+  "wait": null,
+  "obligations": [],
+  "authorization": {
+    "status": "not_required",
+    "mode": "none",
+    "decision_id": null,
+    "receipt_id": null,
+    "chooser": null,
+    "executor": {
+      "kind": "coordinator",
+      "attestation": {
+        "level": "agent",
+        "via": "local_store"
+      }
+    },
+    "evaluator": null,
+    "evaluation_state": "not_applicable",
+    "use_until": null,
+    "holds": []
+  },
+  "effects": [],
+  "close_proof": null,
+  "result": {
+    "outcome": "done",
+    "provenance": "replier_asserted",
+    "revision": 2,
+    "summary": "Amended audit for work-0143; review link [redacted-tap-url] removed.",
+    "beads": [
+      "work-0143"
+    ],
+    "changes": [
+      {
+        "kind": "pr",
+        "url": "https://github.com/example/service-api/pull/89",
+        "state": "merged",
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "source": "asserted"
+      }
+    ],
+    "artifacts": [
+      {
+        "path": "/home/example/reports/release-audit.md",
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      }
+    ],
+    "next": [
+      "Archive release notes."
+    ],
+    "verified": [
+      {
+        "field": "changes[0].state",
+        "by": "verifier",
+        "at": "2026-12-06T02:14:00Z"
+      }
+    ]
+  },
+  "lineage": null,
+  "as_of": {
+    "store": "delegations",
+    "position": null,
+    "quality": "complete",
+    "observed_at": "2026-12-06T02:16:00Z",
+    "authoritative": false,
+    "uncertainty": null
+  },
+  "created_at": "2026-12-06T02:09:00Z",
+  "updated_at": "2026-12-06T02:15:00Z",
+  "finished_at": "2026-12-06T02:10:00Z",
+  "redactions": [
+    "tap_tokens"
+  ]
+}

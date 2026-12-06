@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "id": "5803cf9947edab81ac564050b103c084d045ac8f60ebfac83688ea676b44c700",
+  "key": "fixture-corrupt-job",
+  "request": {
+    "verb": "STATUS",
+    "target": "work-9999",
+    "class": 0,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:10:00Z"
+}

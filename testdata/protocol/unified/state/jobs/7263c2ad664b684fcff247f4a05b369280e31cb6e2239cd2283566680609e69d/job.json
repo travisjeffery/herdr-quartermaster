@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "7263c2ad664b684fcff247f4a05b369280e31cb6e2239cd2283566680609e69d",
+  "key": "fixture-parked-merge",
+  "request": {
+    "verb": "MERGE",
+    "target": "https://github.com/example/service-api/pull/88",
+    "why": "Checks passed on head",
+    "class": 7,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:10:00Z"
+}
