@@ -71,8 +71,9 @@ type deskReadDoc struct {
 	NextSince string `json:"next_since"`
 	HasMore   bool   `json:"has_more"`
 	// PendingTotal counts every pending desk event, listed or not.
-	PendingTotal int             `json:"pending_total"`
-	Events       []deskReadEvent `json:"events"`
+	PendingTotal       int              `json:"pending_total"`
+	Events             []deskReadEvent  `json:"events"`
+	PreSurfaceResolved []PreSurfaceNote `json:"presurface_resolved,omitempty"`
 }
 
 // deskReadEvent is one pending desk event in the read. ID is what `desk
@@ -147,7 +148,8 @@ func deskEventsCmd(env commandEnv, args []string) error {
 	if err != nil {
 		return qmpExit(err, asJSON, env.Stdout)
 	}
-	doc, err := readDeskDelta(env.Cfg, after, *limit)
+	now := time.Now()
+	doc, err := readDeskDeltaWith(env.Cfg, after, *limit, livePreSurfaceChecker(env.Cfg, loadState(), nil), now)
 	if err != nil {
 		return fmt.Errorf("desk inbox: %w", err)
 	}
@@ -156,7 +158,7 @@ func deskEventsCmd(env commandEnv, args []string) error {
 		enc.SetEscapeHTML(false)
 		return enc.Encode(doc)
 	}
-	_, err = io.WriteString(env.Stdout, renderDeskDelta(doc, time.Now()))
+	_, err = io.WriteString(env.Stdout, renderDeskDelta(doc, now))
 	return err
 }
 
@@ -203,6 +205,12 @@ func flagArgsAskJSON(fs *flag.FlagSet, args []string) bool {
 // readDeskDelta is the read: the pending desk events stamped after `after`,
 // oldest first, a page of at most limit of them (deskReadPageEnd).
 func readDeskDelta(cfg Config, after int64, limit int) (deskReadDoc, error) {
+	return readDeskDeltaWith(cfg, after, limit, nil, time.Now())
+}
+
+// readDeskDeltaWith is readDeskDelta with an optional read-only pre-surface
+// live re-checker and explicit clock. It never mutates the state directory.
+func readDeskDeltaWith(cfg Config, after int64, limit int, checker *PreSurfaceChecker, now time.Time) (deskReadDoc, error) {
 	items, pending, issued, err := pendingDeskEventsAfter(after)
 	if err != nil {
 		return deskReadDoc{}, err
@@ -222,14 +230,14 @@ func readDeskDelta(cfg Config, after int64, limit int) (deskReadDoc, error) {
 			decisions = append(decisions, it)
 		}
 	}
-	views := map[string]deskDecisionView{}
-	if len(decisions) > 0 {
-		for _, v := range buildDeskContext(cfg, deskContextInput{events: decisions}).NeedsYourDecision {
-			views[v.ID] = v
-		}
-	}
+	views, resolvedNotes, resolvedIDs := buildDeskReadDecisions(cfg, decisions, checker, now)
+	doc.PreSurfaceResolved = resolvedNotes
 	for _, it := range items {
-		e := deskReadEvent{ID: deskEventID(it.File), Stamp: deskStamp(it.At.UnixNano()), Kind: it.Kind, At: it.At}
+		id := deskEventID(it.File)
+		if it.Kind == DeskDecisionNeeded && resolvedIDs[id] {
+			continue
+		}
+		e := deskReadEvent{ID: id, Stamp: deskStamp(it.At.UnixNano()), Kind: it.Kind, At: it.At}
 		switch {
 		case it.Kind == DeskDecisionNeeded:
 			if v, ok := views[e.ID]; ok {
@@ -240,6 +248,57 @@ func readDeskDelta(cfg Config, after int64, limit int) (deskReadDoc, error) {
 			e.Delegation = &d
 		}
 		doc.Events = append(doc.Events, e)
+	}
+	return doc, nil
+}
+
+func buildDeskReadDecisions(cfg Config, decisions []DeskEventItem, checker *PreSurfaceChecker, now time.Time) (map[string]deskDecisionView, []PreSurfaceNote, map[string]bool) {
+	views := map[string]deskDecisionView{}
+	resolvedIDs := map[string]bool{}
+	if len(decisions) == 0 {
+		return views, nil, resolvedIDs
+	}
+	var ledgerPtr *OutboxLedger
+	if l, err := loadOutboxLedger(); err == nil && len(l.Channels[OutboxSurfaceDesk].Entries) > 0 {
+		ledgerPtr = &l
+	}
+	ctxDoc := buildDeskContext(cfg, deskContextInput{
+		events:     decisions,
+		ledger:     ledgerPtr,
+		preSurface: checker,
+		now:        now,
+	})
+	for _, v := range ctxDoc.NeedsYourDecision {
+		views[v.ID] = v
+	}
+	for _, n := range ctxDoc.PreSurfaceResolved {
+		resolvedIDs[n.ItemID] = true
+	}
+	return views, ctxDoc.PreSurfaceResolved, resolvedIDs
+}
+
+// deliverDeskDelta reads the desk delta, invokes deliver, and advances the
+// desk surface's outbox ledger entries and delivery cursor only after deliver
+// succeeds.
+func deliverDeskDelta(cfg Config, after int64, limit int, checker *PreSurfaceChecker, now time.Time, deliver func(deskReadDoc) error) (deskReadDoc, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	doc, err := readDeskDeltaWith(cfg, after, limit, checker, now)
+	if err != nil {
+		return deskReadDoc{}, err
+	}
+	var decisions []deskDecisionView
+	for _, e := range doc.Events {
+		if e.Decision != nil {
+			decisions = append(decisions, *e.Decision)
+		}
+	}
+	cands := deskDecisionOutboxCandidates(decisions)
+	if err := deliverAndCommitOutbox(OutboxSurfaceDesk, cands, doc.NextSince, false, now, func() error {
+		return deliver(doc)
+	}); err != nil {
+		return deskReadDoc{}, err
 	}
 	return doc, nil
 }
@@ -334,12 +393,15 @@ func renderDeskDelta(doc deskReadDoc, now time.Time) string {
 	for _, e := range doc.Events {
 		switch {
 		case e.Decision != nil:
-			writeDeskDecision(&b, *e.Decision, now)
+			writeDeskDecisionOrRepeat(&b, *e.Decision, now)
 		case e.Delegation != nil:
 			d := e.Delegation
 			writeDeskDelegation(&b, deskDelegationView{ID: d.ID, State: d.State, Bead: d.Bead, Goal: d.Goal, Summary: d.Summary,
 				Beads: d.Beads, Error: d.Error, UpdatedAt: d.UpdatedAt, Result: string(e.Kind), Ack: d.Ack}, now)
 		}
+	}
+	for _, n := range doc.PreSurfaceResolved {
+		writePreSurfaceNote(&b, n)
 	}
 	fmt.Fprintf(&b, "\n%d pending in the desk inbox · next_since %s", doc.PendingTotal, doc.NextSince)
 	if doc.HasMore {
