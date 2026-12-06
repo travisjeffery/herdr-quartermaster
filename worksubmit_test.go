@@ -1786,3 +1786,428 @@ func TestWorkCancelDecodeStrictAndEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+// ---------------------------------------------------------------------------
+// Atomic directory publication, anchored PR URL & escaped NUL, and replay
+// hardening regressions
+
+func TestWorkSubmitAtomicPublicationConcurrentListRuns(t *testing.T) {
+	setupWorkWriteTestState(t)
+	base := time.Date(2026, 12, 6, 19, 0, 0, 0, time.UTC)
+
+	done := make(chan struct{})
+	errCh := make(chan error, 64)
+	var readerWG sync.WaitGroup
+
+	// Hammer lock-free strict ListRuns across multiple goroutines while
+	// concurrent goal and STATUS submissions publish into delegations/ and jobs/.
+	for range 4 {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					list, err := ListRuns(WorkRunListFilter{}, WorkRunOptions{Now: base.Add(time.Minute)})
+					if err != nil {
+						select {
+						case errCh <- err:
+						default:
+						}
+						return
+					}
+					if len(list.Diagnostics) != 0 {
+						select {
+						case errCh <- errors.New("unexpected corrupt diagnostics during concurrent ListRuns"):
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	const count = 24
+	var writerWG sync.WaitGroup
+	for i := range count {
+		writerWG.Add(1)
+		go func(idx int) {
+			defer writerWG.Done()
+			var err error
+			if idx%2 == 0 {
+				_, err = SubmitWorkRun(WorkSubmitRequest{
+					V:              qmpVersion,
+					Op:             WorkOpRunSubmit,
+					IdempotencyKey: "conc-goal-" + string(rune('a'+(idx%26))) + "-" + string(rune('0'+(idx/10))) + string(rune('0'+(idx%10))),
+					Kind:           WorkRunKindGoal,
+					Bead:           "work-0142",
+					Goal:           "Concurrent goal publication check",
+				}, WorkWriteOptions{
+					Caller: deskWorkCaller(),
+					Now:    func() time.Time { return base.Add(time.Duration(idx) * time.Second) },
+				})
+			} else {
+				_, err = SubmitWorkRun(WorkSubmitRequest{
+					V:              qmpVersion,
+					Op:             WorkOpRunSubmit,
+					IdempotencyKey: "conc-verb-" + string(rune('a'+(idx%26))) + "-" + string(rune('0'+(idx/10))) + string(rune('0'+(idx%10))),
+					Kind:           WorkRunKindVerb,
+					Verb:           JobVerbStatus,
+					Target:         "work-0142",
+					Why:            "concurrent status publication check",
+				}, WorkWriteOptions{
+					Caller: deskWorkCaller(),
+					Now:    func() time.Time { return base.Add(time.Duration(idx) * time.Second) },
+				})
+			}
+			if err != nil {
+				select {
+				case errCh <- err:
+				default:
+				}
+			}
+		}(i)
+	}
+	writerWG.Wait()
+	close(done)
+	readerWG.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent SubmitWorkRun + ListRuns failed: %v", err)
+	}
+
+	list, err := ListRuns(WorkRunListFilter{}, WorkRunOptions{Now: base.Add(2 * time.Minute)})
+	if err != nil {
+		t.Fatalf("final ListRuns: %v", err)
+	}
+	if len(list.Diagnostics) != 0 || len(list.Runs) != count {
+		t.Fatalf("final ListRuns = (runs=%d diags=%d), want runs=%d diags=0", len(list.Runs), len(list.Diagnostics), count)
+	}
+}
+
+func TestWorkSubmitCrashWindowsLeaveZeroCorruptListRuns(t *testing.T) {
+	injected := errors.New("simulated crash")
+
+	for _, kind := range []string{WorkRunKindGoal, WorkRunKindVerb} {
+		for _, boundary := range []string{"after_key_pending", "after_native_events"} {
+			t.Run(kind+"_"+boundary, func(t *testing.T) {
+				dir := setupWorkWriteTestState(t)
+				t0 := time.Date(2026, 12, 6, 19, 10, 0, 0, time.UTC)
+
+				req := WorkSubmitRequest{
+					V:              qmpVersion,
+					Op:             WorkOpRunSubmit,
+					IdempotencyKey: "crash-list-" + kind + "-" + boundary,
+					Kind:           kind,
+					Bead:           "work-0142",
+					Goal:           "Crash-safe publication check",
+				}
+				if kind == WorkRunKindVerb {
+					req.Bead = ""
+					req.Goal = ""
+					req.Verb = JobVerbStatus
+					req.Target = "work-0142"
+				}
+
+				opts := WorkWriteOptions{
+					Caller: deskWorkCaller(),
+					Now:    func() time.Time { return t0 },
+				}
+				if boundary == "after_key_pending" {
+					opts.OnAfterKeyPending = func() error { return injected }
+				} else {
+					opts.OnAfterNativeEvents = func() error { return injected }
+				}
+
+				if _, err := SubmitWorkRun(req, opts); !errors.Is(err, injected) {
+					t.Fatalf("attempt 1 err = %v, want injected crash", err)
+				}
+
+				// Unretried crash MUST NOT break lock-free strict ListRuns for any caller.
+				list, err := ListRuns(WorkRunListFilter{}, WorkRunOptions{Now: t0.Add(time.Second)})
+				if err != nil {
+					t.Fatalf("ListRuns after unretried %s crash failed: %v", boundary, err)
+				}
+				if len(list.Diagnostics) != 0 || len(list.Runs) != 0 {
+					t.Fatalf("ListRuns after unretried %s crash = (runs=%d diags=%+v), want 0/0", boundary, len(list.Runs), list.Diagnostics)
+				}
+
+				// Even if a hard crash left a hidden .tmp-* staging dir behind, ListRuns ignores it cleanly.
+				for _, orphan := range []string{
+					filepath.Join(dir, "delegations", ".tmp-dlg-aaaaaaaaaaaa-orphan"),
+					filepath.Join(dir, "jobs", ".tmp-0123456789ab-orphan"),
+				} {
+					if err := os.MkdirAll(orphan, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(orphan, "events.jsonl"), []byte("partial"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				list, err = ListRuns(WorkRunListFilter{}, WorkRunOptions{Now: t0.Add(2 * time.Second)})
+				if err != nil || len(list.Diagnostics) != 0 {
+					t.Fatalf("ListRuns with orphaned .tmp-* dirs = (%+v, %v), want zero diagnostics", list.Diagnostics, err)
+				}
+
+				// Retrying publishes atomically under the original accepted_at.
+				adm, err := SubmitWorkRun(req, WorkWriteOptions{
+					Caller: deskWorkCaller(),
+					Now:    func() time.Time { return t0.Add(time.Minute) },
+				})
+				if err != nil {
+					t.Fatalf("retry after %s crash failed: %v", boundary, err)
+				}
+				if !adm.Admission.AcceptedAt.Equal(t0) {
+					t.Fatalf("retry accepted_at = %v, want %v", adm.Admission.AcceptedAt, t0)
+				}
+				list, err = ListRuns(WorkRunListFilter{}, WorkRunOptions{Now: t0.Add(2 * time.Minute)})
+				if err != nil || len(list.Diagnostics) != 0 || len(list.Runs) != 1 {
+					t.Fatalf("ListRuns after recovery = (runs=%d diags=%d err=%v), want 1/0/nil", len(list.Runs), len(list.Diagnostics), err)
+				}
+			})
+		}
+	}
+}
+
+func TestWorkSubmitAnchoredPRURLAndEscapedNULRejections(t *testing.T) {
+	dir := setupWorkWriteTestState(t)
+	now := time.Date(2026, 12, 6, 19, 20, 0, 0, time.UTC)
+	opts := WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return now }}
+
+	// 1. JSON-escaped \u0000 in any field or key must fail strict JSON decoding with exit 10.
+	escapedNULCases := []struct {
+		name string
+		raw  string
+	}{
+		{"target escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"verb","verb":"STATUS","target":"https://github.com/org/repo/pull/1\u0000evil"}}`},
+		{"goal escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"goal","goal":"hello\u0000world"}}`},
+		{"bead escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"goal","bead":"work-1\u0000","goal":"hi"}}`},
+		{"why escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"verb","verb":"STATUS","target":"work-1","why":"bad\u0000why"}}`},
+		{"key escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1\u0000","payload":{"kind":"goal","goal":"hi"}}`},
+		{"object key escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","x\u0000y":1,"payload":{"kind":"goal","goal":"hi"}}`},
+	}
+	for _, tc := range escapedNULCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodeWorkSubmitRequestJSON([]byte(tc.raw))
+			qe := assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+			if qe.Details["reason"] != "invalid_utf8" {
+				t.Fatalf("details = %#v, want reason=invalid_utf8", qe.Details)
+			}
+		})
+	}
+
+	// Cancel JSON-escaped \u0000 is also rejected.
+	_, err := DecodeWorkCancelRequestJSON([]byte(`{"v":1,"op":"run.cancel","idempotency_key":"ck1","payload":{"target_kind":"run","target_id":"run-g-9a1b2c3d4e5f","reason":"x\u0000y"}}`))
+	assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+
+	// 2. Unanchored PR URLs, trailing garbage, multi-PR strings, traversal segments, and control chars are rejected.
+	badTargets := []string{
+		"https://github.com/org/repo/pull/1\x00evil",
+		"https://github.com/org/repo/pull/1 https://github.com/org/repo/pull/2",
+		"https://github.com/org/repo/pull/1\nhttps://github.com/org/repo/pull/2",
+		"https://github.com/org/repo/pull/1\n",
+		"https://github.com/org/repo/pull/1/files",
+		"https://github.com/org/repo/pull/1/commits",
+		"https://github.com/org/repo/pull/1?w=1",
+		"https://github.com/org/repo/pull/1#issuecomment-1",
+		"https://github.com/org/repo/pull/0",
+		"https://github.com/org/repo/pull/01",
+		"https://github.com/../repo/pull/1",
+		"https://github.com/org/../pull/1",
+		"https://github.com/./repo/pull/1",
+		"https://github.com/org/./pull/1",
+		"https://github.com/a..b/repo/pull/1",
+		"work..0142",
+		"work-0142\n",
+		"work-0142\t",
+		"work-0142\x00",
+		"work-0142 work-0143",
+	}
+	for _, target := range badTargets {
+		_, err := SubmitWorkRun(WorkSubmitRequest{
+			V:              qmpVersion,
+			Op:             WorkOpRunSubmit,
+			IdempotencyKey: "k-bad-pr-target",
+			Kind:           WorkRunKindVerb,
+			Verb:           JobVerbStatus,
+			Target:         target,
+		}, opts)
+		assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+	}
+
+	// Goal bead traversal or control chars rejected too.
+	for _, badBead := range []string{"work..1", "work-1\n", "work-1\x00"} {
+		_, err := SubmitWorkRun(WorkSubmitRequest{
+			V:              qmpVersion,
+			Op:             WorkOpRunSubmit,
+			IdempotencyKey: "k-bad-bead",
+			Kind:           WorkRunKindGoal,
+			Bead:           badBead,
+			Goal:           "Check bead validation",
+		}, opts)
+		assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+	}
+
+	// State dir must remain empty after all rejected inputs.
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("rejected bad targets mutated state dir: entries=%v err=%v", entries, err)
+	}
+
+	// 3. Valid anchored single PR URL is admitted cleanly.
+	adm, err := SubmitWorkRun(WorkSubmitRequest{
+		V:              qmpVersion,
+		Op:             WorkOpRunSubmit,
+		IdempotencyKey: "k-valid-pr",
+		Kind:           WorkRunKindVerb,
+		Verb:           JobVerbStatus,
+		Target:         "https://github.com/example-org/service.api/pull/42",
+	}, opts)
+	if err != nil {
+		t.Fatalf("valid anchored PR URL failed: %v", err)
+	}
+	if adm.Admission.Status != WorkAdmissionStatusAccepted || !strings.HasPrefix(adm.Admission.RunID, "run-v-") {
+		t.Fatalf("unexpected PR STATUS admission: %+v", adm.Admission)
+	}
+}
+
+func TestWorkReplayHardeningAndNonBlockingRegressions(t *testing.T) {
+	t.Run("case_variant_role_and_privilege_fields", func(t *testing.T) {
+		setupWorkWriteTestState(t)
+		now := time.Date(2026, 12, 6, 19, 30, 0, 0, time.UTC)
+
+		// Mixed-case verifier / inbox-runner roles denied with 403 not_authorized.
+		for _, role := range []string{"VERIFIER", "Verifier", "Inbox-Runner", "INBOX-RUNNER"} {
+			c := deskWorkCaller()
+			c.Role = role
+			_, err := SubmitWorkRun(WorkSubmitRequest{
+				V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "k-role",
+				Kind: WorkRunKindGoal, Goal: "hi",
+			}, WorkWriteOptions{Caller: c, Now: func() time.Time { return now }})
+			qe := assertQMPCode(t, err, qmpNotAuthorized, http.StatusForbidden, qmpExitNotPermitted)
+			if qe.Details["reason"] != "role_not_permitted" {
+				t.Fatalf("role %q details = %#v, want role_not_permitted", role, qe.Details)
+			}
+		}
+
+		// Case-variant privilege/argv JSON keys return canonical forbidden reasons.
+		for _, tc := range []struct {
+			raw        string
+			wantReason string
+		}{
+			{`{"v":1,"op":"run.submit","idempotency_key":"k1","Actor":"operator","payload":{"kind":"goal","goal":"hi"}}`, "actor_is_channel_derived"},
+			{`{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"goal","goal":"hi","BY":"human"}}`, "actor_is_channel_derived"},
+			{`{"v":1,"op":"run.submit","idempotency_key":"k1","Class_Override":0,"payload":{"kind":"goal","goal":"hi"}}`, "forbidden_privilege_field"},
+			{`{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"goal","goal":"hi","ARGV":["id"]}}`, "arbitrary_argv_forbidden"},
+		} {
+			_, err := DecodeWorkSubmitRequestJSON([]byte(tc.raw))
+			qe := assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+			if qe.Details["reason"] != tc.wantReason {
+				t.Fatalf("raw=%s details=%#v, want reason=%q", tc.raw, qe.Details, tc.wantReason)
+			}
+		}
+	})
+
+	t.Run("mutable_bead_scope_rechecked_on_submit_and_cancel_replay", func(t *testing.T) {
+		setupWorkWriteTestState(t)
+		now := time.Date(2026, 12, 6, 19, 35, 0, 0, time.UTC)
+
+		callerA := WorkCaller{PrincipalID: "agent:session-1", ActorKind: qmpKindWorker, ActorName: qmpKindWorker, BeadScope: "work-0142"}
+		callerB := WorkCaller{PrincipalID: "agent:session-1", ActorKind: qmpKindWorker, ActorName: qmpKindWorker, BeadScope: "work-0143"}
+
+		subReq := WorkSubmitRequest{
+			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "k-scope-replay",
+			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Scoped work",
+		}
+		adm, err := SubmitWorkRun(subReq, WorkWriteOptions{Caller: callerA, Now: func() time.Time { return now }})
+		if err != nil {
+			t.Fatalf("submit as scope A: %v", err)
+		}
+		// Same principal narrowed to different BeadScope cannot replay cached submit admission.
+		_, err = SubmitWorkRun(subReq, WorkWriteOptions{Caller: callerB, Now: func() time.Time { return now.Add(time.Second) }})
+		assertQMPCode(t, err, qmpNotAuthorized, http.StatusForbidden, qmpExitNotPermitted)
+
+		// Cancel as scope A succeeds, then replay with same principal narrowed to scope B returns uniform 404 not_found.
+		canReq := WorkCancelRequest{
+			V: qmpVersion, Op: WorkOpRunCancel, IdempotencyKey: "ck-scope-replay",
+			TargetKind: WorkCancelTargetRun, TargetID: adm.Admission.RunID, Reason: "done",
+		}
+		if _, err := CancelWorkRun(canReq, WorkWriteOptions{Caller: callerA, Now: func() time.Time { return now.Add(2 * time.Second) }}); err != nil {
+			t.Fatalf("cancel as scope A: %v", err)
+		}
+		_, err = CancelWorkRun(canReq, WorkWriteOptions{Caller: callerB, Now: func() time.Time { return now.Add(3 * time.Second) }})
+		assertQMPCode(t, err, qmpNotFound, http.StatusNotFound, qmpExitNotFound)
+	})
+
+	t.Run("cancel_pending_crash_cleanup_and_actor_reason_matching", func(t *testing.T) {
+		dir := setupWorkWriteTestState(t)
+		t0 := time.Date(2026, 12, 6, 19, 40, 0, 0, time.UTC)
+		injected := errors.New("crash after pending")
+
+		// 1. Crash after cancel pending, then run finishes done -> retry returns invalid_transition AND removes pending key.
+		g1, err := SubmitWorkRun(WorkSubmitRequest{
+			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "sub-can-pend-1",
+			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Goal finishes during cancel crash",
+		}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return t0 }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		canReq1 := WorkCancelRequest{
+			V: qmpVersion, Op: WorkOpRunCancel, IdempotencyKey: "ck-pend-done",
+			TargetKind: WorkCancelTargetRun, TargetID: g1.Admission.RunID, Reason: "abort",
+		}
+		if _, err := CancelWorkRun(canReq1, WorkWriteOptions{
+			Caller:            deskWorkCaller(),
+			Now:               func() time.Time { return t0.Add(time.Second) },
+			OnAfterKeyPending: func() error { return injected },
+		}); !errors.Is(err, injected) {
+			t.Fatalf("expected crash, got %v", err)
+		}
+		if _, err := ReplyDelegation(g1.Admission.LegacyRef.ID, DelegationReply{
+			State: DelegationDone, Summary: "finished", By: "coordinator",
+		}, t0.Add(2*time.Second), nil); err != nil {
+			t.Fatal(err)
+		}
+		_, err = CancelWorkRun(canReq1, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return t0.Add(3 * time.Second) }})
+		assertQMPCode(t, err, qmpInvalidTransition, http.StatusConflict, qmpExitConflict)
+		lin, _ := WorkInstallationLineage(dir)
+		keyFile1 := workKeyPath(dir, WorkScopedKeyHash(lin, deskWorkCaller().PrincipalID, WorkFamilyRunCancel, "ck-pend-done"))
+		if _, serr := os.Stat(keyFile1); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("stale pending cancel key file was not removed after done transition: err=%v", serr)
+		}
+
+		// 2. Crash after cancel pending, then ANOTHER actor cancels at the exact same timestamp -> retry must NOT falsely claim self-cancel!
+		g2, err := SubmitWorkRun(WorkSubmitRequest{
+			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "sub-can-pend-2",
+			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Canceled by different actor at same instant",
+		}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return t0 }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sameInstant := t0.Add(10 * time.Second)
+		canReq2 := WorkCancelRequest{
+			V: qmpVersion, Op: WorkOpRunCancel, IdempotencyKey: "ck-pend-other-actor",
+			TargetKind: WorkCancelTargetRun, TargetID: g2.Admission.RunID, Reason: "desk reason",
+		}
+		if _, err := CancelWorkRun(canReq2, WorkWriteOptions{
+			Caller:            deskWorkCaller(),
+			Now:               func() time.Time { return sameInstant },
+			OnAfterKeyPending: func() error { return injected },
+		}); !errors.Is(err, injected) {
+			t.Fatalf("expected crash, got %v", err)
+		}
+		if _, err := CancelDelegation(g2.Admission.LegacyRef.ID, "other reason", "coordinator-exec", sameInstant); err != nil {
+			t.Fatal(err)
+		}
+		_, err = CancelWorkRun(canReq2, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return sameInstant.Add(time.Second) }})
+		assertQMPCode(t, err, qmpInvalidTransition, http.StatusConflict, qmpExitConflict)
+		keyFile2 := workKeyPath(dir, WorkScopedKeyHash(lin, deskWorkCaller().PrincipalID, WorkFamilyRunCancel, "ck-pend-other-actor"))
+		if _, serr := os.Stat(keyFile2); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("stale pending cancel key file was not removed after foreign cancel: err=%v", serr)
+		}
+	})
+}

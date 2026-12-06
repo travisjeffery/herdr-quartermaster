@@ -1176,12 +1176,14 @@ func submitJob(req JobRequest, key string, now time.Time) (JobView, error) {
 	return view, err
 }
 
-// writeQueuedJobWithSpec publishes a content-addressed queued job under the
-// job store lock without touching legacy jobs/keys/. events.jsonl is written
-// before job.json so concurrent strict readers never observe a spec without
-// events. If job.json already exists with events (crash recovery after native
-// publish), it returns the existing view with existed=true without writing or
-// re-emitting run.created.
+// writeQueuedJobWithSpec atomically publishes a content-addressed queued job
+// under the job store lock without touching legacy jobs/keys/. Both
+// events.jsonl and job.json are staged inside a hidden .tmp-* directory
+// (ignored by jobIDRE) and atomically renamed into jobs/<id> so lock-free
+// strict readers (ListRuns) never observe a spec-less or events-less job
+// directory. If job.json already exists with events (crash recovery after
+// native publish), it returns the existing view with existed=true without
+// writing or re-emitting run.created.
 func writeQueuedJobWithSpec(spec JobSpec, onAfterEvents func() error) (JobView, bool, error) {
 	if spec.Version != jobSchemaVersion || !jobIDRE.MatchString(spec.ID) || strings.TrimSpace(spec.Key) == "" || spec.CreatedAt.IsZero() {
 		return JobView{}, false, fmt.Errorf("%w: invalid job spec", errJob)
@@ -1214,43 +1216,64 @@ func writeQueuedJobWithSpec(spec JobSpec, onAfterEvents func() error) (JobView, 
 			return serr
 		}
 
-		events, eerr := readJobEvents(spec.ID)
-		if eerr != nil {
-			return eerr
+		if err := ensurePrivateDir(jobsDir()); err != nil {
+			return err
 		}
-		var queuedEv jobEvent
-		if len(events) == 0 {
-			bead := ""
-			if beadName.MatchString(spec.Request.Target) {
-				bead = spec.Request.Target
+		stageDir, err := os.MkdirTemp(jobsDir(), ".tmp-"+spec.ID[:12]+"-")
+		if err != nil {
+			return err
+		}
+		published := false
+		defer func() {
+			if !published {
+				_ = os.RemoveAll(stageDir)
 			}
-			queuedEv = jobEvent{
-				At:          spec.CreatedAt,
-				Kind:        jobEventQueued,
-				Bead:        bead,
-				Class:       -1,
-				Level:       -1,
-				EffectiveBy: spec.Request.By,
-			}
-			if aerr := appendPrivateJSONL(filepath.Join(jobDir(spec.ID), "events.jsonl"), queuedEv); aerr != nil {
-				return aerr
-			}
-			events = append(events, queuedEv)
-		} else {
-			queuedEv = events[0]
+		}()
+		if err := os.Chmod(stageDir, 0o700); err != nil {
+			return err
+		}
+
+		bead := ""
+		if beadName.MatchString(spec.Request.Target) {
+			bead = spec.Request.Target
+		}
+		queuedEv := jobEvent{
+			At:          spec.CreatedAt,
+			Kind:        jobEventQueued,
+			Bead:        bead,
+			Class:       -1,
+			Level:       -1,
+			EffectiveBy: spec.Request.By,
+		}
+		evBytes, err := json.Marshal(queuedEv)
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicPrivate(filepath.Join(stageDir, "events.jsonl"), append(evBytes, '\n')); err != nil {
+			return err
 		}
 		if onAfterEvents != nil {
 			if herr := onAfterEvents(); herr != nil {
 				return herr
 			}
 		}
-		if serr := storeJobSpec(spec); serr != nil {
-			return serr
+		specBytes, err := json.MarshalIndent(spec, "", "  ")
+		if err != nil {
+			return err
 		}
+		if err := writeAtomicPrivate(filepath.Join(stageDir, "job.json"), append(specBytes, '\n')); err != nil {
+			return err
+		}
+		if err := os.Rename(stageDir, jobDir(spec.ID)); err != nil {
+			return err
+		}
+		published = true
+		syncDirBestEffort(jobsDir())
+
 		if terr := emitJobEventTelemetry(spec, queuedEv); terr != nil {
 			return terr
 		}
-		view = reconstructJob(spec, events, spec.CreatedAt)
+		view = reconstructJob(spec, []jobEvent{queuedEv}, spec.CreatedAt)
 		return nil
 	})
 	return view, existed, err

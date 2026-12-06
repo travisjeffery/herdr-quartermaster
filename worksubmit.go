@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -202,7 +203,8 @@ func checkWorkCallerBaseAuth(c WorkCaller, op string, now time.Time) error {
 	if !c.GrantExpiresAt.IsZero() && !now.Before(c.GrantExpiresAt.UTC()) {
 		return qmpErr(qmpNotAuthorized, map[string]any{"reason": "grant_expired"}, "caller grant has expired")
 	}
-	if c.Role == qmpKindVerifier || c.Role == qmpKindInboxRunner {
+	role := strings.ToLower(strings.TrimSpace(c.Role))
+	if role == qmpKindVerifier || role == qmpKindInboxRunner {
 		return qmpErr(qmpNotAuthorized, map[string]any{"reason": "role_not_permitted"}, "caller role %q is not permitted to perform %s", c.Role, op)
 	}
 	if c.BeadScope != "" && !beadName.MatchString(c.BeadScope) {
@@ -231,7 +233,7 @@ func checkWorkCallerAuth(opts WorkWriteOptions, op, family string, now time.Time
 // spoofed privilege fields, arbitrary argv/shell fields, oversized/deep inputs)
 
 func classifyForbiddenRequestField(key string) (string, bool) {
-	switch key {
+	switch strings.ToLower(key) {
 	case "actor", "by", "as", "on_behalf_of":
 		return "actor_is_channel_derived", true
 	case "scope", "class_override", "nonce", "model", "profile":
@@ -291,6 +293,9 @@ func parseStrictJSONObjectBody(dec *json.Decoder, prefix string, depth int) (map
 		if !ok {
 			return nil, qmpErr(qmpInvalidRequest, map[string]any{"reason": "invalid_json"}, "expected string key in JSON object")
 		}
+		if !utf8.ValidString(key) || strings.ContainsRune(key, 0) {
+			return nil, qmpErr(qmpInvalidRequest, map[string]any{"reason": "invalid_utf8"}, "JSON key must be valid UTF-8 without NUL bytes")
+		}
 		fullKey := key
 		if prefix != "" {
 			fullKey = prefix + "." + key
@@ -328,6 +333,13 @@ func parseStrictJSONValue(dec *json.Decoder, path string, depth int) (any, error
 	}
 	d, isDelim := tok.(json.Delim)
 	if !isDelim {
+		if s, isStr := tok.(string); isStr {
+			if !utf8.ValidString(s) || strings.ContainsRune(s, 0) {
+				return nil, qmpErr(qmpInvalidRequest,
+					map[string]any{"field": path, "reason": "invalid_utf8"},
+					"%s must be valid UTF-8 without NUL bytes", path)
+			}
+		}
 		return tok, nil
 	}
 	switch d {
@@ -628,6 +640,9 @@ type workKeyRecord struct {
 	RunKind        string         `json:"run_kind"`
 	Verb           string         `json:"verb,omitempty"`
 	NativeID       string         `json:"native_id"`
+	TargetBead     string         `json:"target_bead,omitempty"`
+	ActorBy        string         `json:"actor_by,omitempty"`
+	Reason         string         `json:"reason,omitempty"`
 	LegacyRef      WorkLegacyRef  `json:"legacy_ref"`
 	AcceptedAt     time.Time      `json:"accepted_at"`
 	Admission      *WorkAdmission `json:"admission,omitempty"`
@@ -851,6 +866,61 @@ func SubmitWorkRun(req WorkSubmitRequest, opts WorkWriteOptions) (WorkAdmissionE
 	}
 }
 
+// workSinglePRURLRE strictly anchors a single GitHub PR URL with no trailing
+// path, query, fragment, whitespace, or control characters.
+var workSinglePRURLRE = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/([1-9][0-9]*)$`)
+
+func validateWorkBeadID(field, raw string) (string, error) {
+	if _, err := qmpText(field, raw, 128); err != nil {
+		return "", err
+	}
+	if strings.IndexFunc(raw, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": field}, "%s must not contain control characters", field)
+	}
+	bead := strings.TrimSpace(raw)
+	if bead == "" {
+		return "", nil
+	}
+	if !beadName.MatchString(bead) || strings.Contains(bead, "..") {
+		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": field}, "invalid bead id %q", bead)
+	}
+	return bead, nil
+}
+
+func validateWorkStatusTarget(raw string) (string, error) {
+	if _, err := qmpText("target", raw, 256); err != nil {
+		return "", err
+	}
+	if strings.IndexFunc(raw, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return "", qmpErr(qmpInvalidRequest,
+			map[string]any{"field": "target", "reason": "invalid_target"},
+			"target must not contain control characters")
+	}
+	target := strings.TrimSpace(raw)
+	if target == "" {
+		return "", qmpErr(qmpInvalidRequest,
+			map[string]any{"field": "target", "reason": "single_target_required"},
+			"STATUS requires a single explicit target (<bead> or GitHub PR URL); fleet STATUS is not admitted")
+	}
+	if strings.IndexFunc(target, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0 {
+		return "", qmpErr(qmpInvalidRequest,
+			map[string]any{"field": "target", "reason": "invalid_target"},
+			"STATUS target must be a single bead id or GitHub PR URL without whitespace")
+	}
+	if beadName.MatchString(target) && !strings.Contains(target, "..") {
+		return target, nil
+	}
+	if m := workSinglePRURLRE.FindStringSubmatch(target); m != nil {
+		owner, repo := m[1], m[2]
+		if owner != "." && repo != "." && !strings.Contains(owner, "..") && !strings.Contains(repo, "..") {
+			return target, nil
+		}
+	}
+	return "", qmpErr(qmpInvalidRequest,
+		map[string]any{"field": "target", "reason": "invalid_target"},
+		"invalid target %q (want single bead id or anchored GitHub PR URL)", target)
+}
+
 func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, now time.Time) (WorkAdmissionEnvelope, error) {
 	key, err := validateWorkClientKey("idempotency_key", req.IdempotencyKey, true)
 	if err != nil {
@@ -863,9 +933,9 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 	if goal == "" {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "goal"}, "goal is required")
 	}
-	bead := strings.TrimSpace(req.Bead)
-	if bead != "" && !beadName.MatchString(bead) {
-		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead id %q", bead)
+	bead, err := validateWorkBeadID("bead", req.Bead)
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
 	}
 	if opts.Caller.BeadScope != "" && bead != opts.Caller.BeadScope {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpNotAuthorized,
@@ -907,6 +977,11 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 			return rerr
 		}
 		if rec != nil {
+			if opts.Caller.BeadScope != "" && rec.TargetBead != opts.Caller.BeadScope {
+				return qmpErr(qmpNotAuthorized,
+					map[string]any{"reason": "outside_bead_scope"},
+					"caller is not authorized to replay submission outside its bead scope")
+			}
 			if rec.RequestDigest != digest {
 				return keyConflictErr(WorkOpRunSubmit, key)
 			}
@@ -918,13 +993,12 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 
 		fresh := rec == nil
 		if fresh {
-			nativeID, aerr := reserveDelegationID()
+			nativeID, aerr := mintUnusedDelegationID()
 			if aerr != nil {
 				return aerr
 			}
 			runID, cerr := CanonicalDelegationRunID(nativeID)
 			if cerr != nil {
-				_ = os.RemoveAll(delegationDir(nativeID))
 				return cerr
 			}
 			rec = &workKeyRecord{
@@ -940,6 +1014,7 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 				RunID:          runID,
 				RunKind:        WorkRunKindGoal,
 				NativeID:       nativeID,
+				TargetBead:     bead,
 				LegacyRef: WorkLegacyRef{
 					Store:     WorkRunStoreDelegations,
 					ID:        nativeID,
@@ -948,7 +1023,6 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 				AcceptedAt: now,
 			}
 			if werr := writeWorkKeyRecord(stateRoot, tupleHash, *rec); werr != nil {
-				_ = os.RemoveAll(delegationDir(nativeID))
 				return werr
 			}
 			if opts.OnAfterKeyPending != nil {
@@ -1022,16 +1096,9 @@ func submitWorkVerb(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	target := strings.TrimSpace(req.Target)
-	if target == "" {
-		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest,
-			map[string]any{"field": "target", "reason": "single_target_required"},
-			"STATUS requires a single explicit target (<bead> or GitHub PR URL); fleet STATUS is not admitted")
-	}
-	if err := validateJobTarget(target, true); err != nil {
-		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest,
-			map[string]any{"field": "target", "reason": "invalid_target"},
-			"invalid target %q (want single bead id or GitHub PR URL)", target)
+	target, err := validateWorkStatusTarget(req.Target)
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
 	}
 	why, err := qmpText("why", strings.TrimSpace(req.Why), delegationMaxTextRunes)
 	if err != nil {
@@ -1041,6 +1108,11 @@ func submitWorkVerb(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 		return WorkAdmissionEnvelope{}, qmpErr(qmpNotAuthorized,
 			map[string]any{"reason": "outside_bead_scope"},
 			"worker caller may only submit STATUS for its own bead %s", opts.Caller.BeadScope)
+	}
+
+	targetBead := ""
+	if beadName.MatchString(target) {
+		targetBead = target
 	}
 
 	digest, err := workCanonicalPayloadDigest(struct {
@@ -1104,6 +1176,11 @@ func submitWorkVerb(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 			return rerr
 		}
 		if rec != nil {
+			if opts.Caller.BeadScope != "" && rec.TargetBead != opts.Caller.BeadScope {
+				return qmpErr(qmpNotAuthorized,
+					map[string]any{"reason": "outside_bead_scope"},
+					"caller is not authorized to replay submission outside its bead scope")
+			}
 			if rec.RequestDigest != digest {
 				return keyConflictErr(WorkOpRunSubmit, key)
 			}
@@ -1129,6 +1206,7 @@ func submitWorkVerb(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 				RunKind:        WorkRunKindVerb,
 				Verb:           verb,
 				NativeID:       nativeID,
+				TargetBead:     targetBead,
 				LegacyRef: WorkLegacyRef{
 					Store:     WorkRunStoreJobs,
 					ID:        nativeID,
@@ -1325,6 +1403,9 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 			return rerr
 		}
 		if rec != nil {
+			if opts.Caller.BeadScope != "" && rec.TargetBead != opts.Caller.BeadScope {
+				return qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+			}
 			if rec.RequestDigest != digest {
 				return keyConflictErr(WorkOpRunCancel, key)
 			}
@@ -1353,7 +1434,7 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 					"run %s is already %s and cannot be canceled", ref.CanonicalID, obs.State)
 			}
 			if obs.State == DelegationRunning || (ref.Store == WorkRunStoreJobs && obs.State == JobStateParked && obs.Authorization.Status != WorkAuthRequested && obs.Authorization.Status != WorkAuthNotRequired) {
-				return recordCancelAlreadyAdmitted(stateRoot, tupleHash, lineage, opts.Caller.PrincipalID, key, corr, digest, ref, obs, now)
+				return recordCancelAlreadyAdmitted(stateRoot, tupleHash, lineage, opts.Caller.PrincipalID, key, corr, digest, ref, obs, actorBy, reason, now)
 			}
 			if obs.State == DelegationParked {
 				return qmpErr(qmpUnsupportedAuthority,
@@ -1375,6 +1456,9 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 				RunKind:        ref.Kind,
 				Verb:           obs.Verb,
 				NativeID:       ref.NativeID,
+				TargetBead:     obs.Bead,
+				ActorBy:        actorBy,
+				Reason:         reason,
 				LegacyRef:      *ref.LegacyRef,
 				AcceptedAt:     now,
 			}
@@ -1389,10 +1473,24 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 		}
 
 		acceptedAt := rec.AcceptedAt.UTC()
-		existed, cerr := executePreAdmissionCancel(ref, reason, actorBy, acceptedAt, fresh)
+		matchActor := rec.ActorBy
+		if matchActor == "" {
+			matchActor = actorBy
+		}
+		matchReason := rec.Reason
+		if matchReason == "" {
+			matchReason = reason
+		}
+		existed, cerr := executePreAdmissionCancel(ref, matchReason, matchActor, acceptedAt, fresh)
 		if cerr != nil {
-			if qe, ok := asQMPError(cerr); ok && qe.Code == qmpAlreadyAdmitted {
-				return persistCancelErrorWinner(stateRoot, tupleHash, rec, qe, now)
+			if qe, ok := asQMPError(cerr); ok {
+				if qe.Code == qmpAlreadyAdmitted {
+					return persistCancelErrorWinner(stateRoot, tupleHash, rec, qe, now)
+				}
+				if qe.Code == qmpInvalidTransition || qe.Code == qmpUnsupportedAuthority || qe.Code == qmpNotFound {
+					_ = os.Remove(workKeyPath(stateRoot, tupleHash))
+					return cerr
+				}
 			}
 			if fresh {
 				_ = os.Remove(workKeyPath(stateRoot, tupleHash))
@@ -1438,6 +1536,29 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 	return out, err
 }
 
+func delegationCanceledBySelf(d Delegation, reason, actorBy string, acceptedAt time.Time) bool {
+	if !d.Canceled || d.FinishedAt == nil || !d.FinishedAt.UTC().Equal(acceptedAt) {
+		return false
+	}
+	wantBy := oneLine(actorBy)
+	for i := len(d.Events) - 1; i >= 0; i-- {
+		ev := d.Events[i]
+		if ev.Canceled && ev.At.UTC().Equal(acceptedAt) {
+			return ev.By == wantBy && ev.Summary == reason
+		}
+	}
+	return false
+}
+
+func jobCanceledBySelf(jv JobView, reason, actorBy string, acceptedAt time.Time) bool {
+	if !jv.Canceled || jv.FinishedAt == nil || !jv.FinishedAt.UTC().Equal(acceptedAt) {
+		return false
+	}
+	wantBy := oneLine(actorBy)
+	wantWhy := "canceled by " + wantBy + ": " + oneLine(reason)
+	return jv.By == wantBy && jv.Why == wantWhy
+}
+
 func executePreAdmissionCancel(ref WorkRunRef, reason, actorBy string, acceptedAt time.Time, fresh bool) (alreadyAppliedBySelf bool, err error) {
 	if ref.Store == WorkRunStoreDelegations {
 		d, prevState, cerr := cancelDelegationIfQueued(ref.NativeID, reason, actorBy, acceptedAt)
@@ -1448,7 +1569,7 @@ func executePreAdmissionCancel(ref WorkRunRef, reason, actorBy string, acceptedA
 			return false, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
 		}
 		if errors.Is(cerr, errDelegationTerminal) {
-			if !fresh && d.Canceled && d.FinishedAt != nil && d.FinishedAt.UTC().Equal(acceptedAt) {
+			if !fresh && delegationCanceledBySelf(d, reason, actorBy, acceptedAt) {
 				return true, nil
 			}
 			return false, qmpErr(qmpInvalidTransition,
@@ -1476,7 +1597,7 @@ func executePreAdmissionCancel(ref WorkRunRef, reason, actorBy string, acceptedA
 		return false, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
 	}
 	if errors.Is(cerr, errJobTerminal) {
-		if !fresh && jv.Canceled && jv.FinishedAt != nil && jv.FinishedAt.UTC().Equal(acceptedAt) {
+		if !fresh && jobCanceledBySelf(jv, reason, actorBy, acceptedAt) {
 			return true, nil
 		}
 		return false, qmpErr(qmpInvalidTransition,
@@ -1500,6 +1621,7 @@ func recordCancelAlreadyAdmitted(
 	stateRoot, tupleHash, lineage, principalID, key, corr, digest string,
 	ref WorkRunRef,
 	obs WorkRunEnvelope,
+	actorBy, reason string,
 	now time.Time,
 ) error {
 	details := map[string]any{"run_id": ref.CanonicalID, "state": obs.State}
@@ -1522,6 +1644,9 @@ func recordCancelAlreadyAdmitted(
 		RunKind:        ref.Kind,
 		Verb:           obs.Verb,
 		NativeID:       ref.NativeID,
+		TargetBead:     obs.Bead,
+		ActorBy:        actorBy,
+		Reason:         reason,
 		LegacyRef:      *ref.LegacyRef,
 		AcceptedAt:     now,
 	}

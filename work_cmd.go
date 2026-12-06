@@ -303,12 +303,25 @@ func workWantsJSON(args []string) bool {
 	return want
 }
 
+func isWorkValueTakingFlag(name string) bool {
+	switch name {
+	case "--goal", "-goal", "--why", "-why", "--reason", "-reason", "--key", "-key",
+		"--correlation", "-correlation", "--bead", "-bead", "--target", "-target",
+		"--file", "-file", "--kind", "-kind", "--target-kind", "-target-kind",
+		"--timeout", "-timeout", "--limit", "-limit", "--state", "-state":
+		return true
+	default:
+		return false
+	}
+}
+
 func findDisallowedPrivilegeFlag(args []string) (field, reason string, ok bool) {
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" {
 			break
 		}
-		name, _, _ := strings.Cut(a, "=")
+		name, _, hasVal := strings.Cut(a, "=")
 		switch name {
 		case "--by", "-by":
 			return "by", "actor_is_channel_derived", true
@@ -328,6 +341,10 @@ func findDisallowedPrivilegeFlag(args []string) (field, reason string, ok bool) 
 			return "model", "forbidden_privilege_field", true
 		case "--profile", "-profile":
 			return "profile", "forbidden_privilege_field", true
+		default:
+			if !hasVal && isWorkValueTakingFlag(name) && i+1 < len(args) {
+				i++
+			}
 		}
 	}
 	return "", "", false
@@ -341,7 +358,7 @@ func workArgsMentionForbiddenExecOrArgv(args []string) bool {
 		}
 		name, val, hasVal := strings.Cut(a, "=")
 		switch name {
-		case "--argv", "-argv", "--shell", "-shell", "--cmd", "-cmd", "--command", "-command":
+		case "--argv", "-argv", "--args", "-args", "--shell", "-shell", "--cmd", "-cmd", "--command", "-command":
 			return true
 		case "--verb", "-verb":
 			if !hasVal {
@@ -356,10 +373,8 @@ func workArgsMentionForbiddenExecOrArgv(args []string) bool {
 			case "EXEC", "RUN", "SH", "BASH":
 				return true
 			}
-		case "--goal", "-goal", "--why", "-why", "--reason", "-reason", "--key", "-key",
-			"--correlation", "-correlation", "--bead", "-bead", "--target", "-target",
-			"--file", "-file", "--kind", "-kind", "--target-kind", "-target-kind":
-			if !hasVal && i+1 < len(args) {
+		default:
+			if !hasVal && isWorkValueTakingFlag(name) && i+1 < len(args) {
 				i++
 			}
 		}

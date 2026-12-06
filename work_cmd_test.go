@@ -112,12 +112,14 @@ func TestWorkBypassPredicate(t *testing.T) {
 		{"submit", []string{"--kind", "verb", "--verb", "ANSWER"}, true},
 		{"submit", []string{"--verb=answer"}, true},
 		{"submit", []string{"--kind", "verb", "--verb", "EXEC", "--argv", "gh pr merge 88"}, true},
+		{"submit", []string{"--kind", "goal", "--args", "ls"}, true},
 		{"run", []string{"--", "gh", "--version"}, true},
 		{"exec", []string{"ls"}, true},
 		{"--", []string{"ls"}, true},
 		{"submit", []string{"--kind", "goal", "--", "ls"}, true},
 		{"submit", []string{"--kind", "goal", "--goal", "answer"}, false},
 		{"submit", []string{"--kind", "goal", "--goal", "--argv", "--key", "k1"}, false},
+		{"submit", []string{"--kind", "goal", "--goal", "--by", "--key", "k1"}, false},
 		{"get", []string{testGoalParkedCanonical}, false},
 	} {
 		if got := isForbiddenWorkSubcommand(tc.sub, tc.rest); got != tc.want {
@@ -166,6 +168,7 @@ func TestWorkBypassPredicate(t *testing.T) {
 		nil,
 		{},
 		{"work", "submit", "--kind", "goal", "--goal", "hi", "--key", "k1"},
+		{"work", "submit", "--kind", "goal", "--goal", "--by", "--key", "k1"},
 		{"work", "submit", "--kind", "verb", "--verb", "STATUS", "--target", "work-0142", "--key", "k2"},
 		{"work", "submit", "--file", "-"},
 		{"work", "cancel", testGoalParkedCanonical, "--key", "k3"},

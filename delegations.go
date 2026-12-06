@@ -469,22 +469,43 @@ func emitDelegationLifecycleEvent(kind string, d Delegation, at time.Time, by, s
 	})
 }
 
-// reserveDelegationID atomically allocates a fresh delegation directory under
-// the store lock for a caller-managed scoped idempotency record.
-func reserveDelegationID() (string, error) {
+func syncDirBestEffort(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+// mintUnusedDelegationID picks a fresh dlg-<12hex> identifier under the
+// delegation store lock without creating a live run directory on disk.
+// Keeping the live directory absent until atomic rename guarantees lock-free
+// strict readers (ListRuns) never observe a spec-less delegation directory.
+func mintUnusedDelegationID() (string, error) {
 	var id string
 	err := withDelegationStoreLock(func() error {
-		var aerr error
-		id, aerr = allocateDelegationID()
-		return aerr
+		for range 8 {
+			cand, merr := newDelegationID()
+			if merr != nil {
+				return merr
+			}
+			if _, serr := os.Stat(delegationDir(cand)); errors.Is(serr, fs.ErrNotExist) {
+				id = cand
+				return nil
+			} else if serr != nil {
+				return serr
+			}
+		}
+		return fmt.Errorf("%w: could not allocate an unused delegation id", errDelegation)
 	})
 	return id, err
 }
 
-// writeDelegationAtReservedID publishes a delegation under an already-reserved
-// id, serialized under the delegation store lock. If spec.json already exists
-// (crash recovery after native publish), it returns the existing delegation
-// with existed=true without overwriting or re-emitting run.created.
+// writeDelegationAtReservedID atomically publishes a queued delegation by
+// staging events.jsonl and spec.json in a hidden .tmp-* directory (ignored by
+// delegationIDRE) and renaming it into delegations/<id> under the store lock.
+// If spec.json already exists for this spec (crash recovery after native
+// publish), it returns the existing delegation with existed=true without
+// overwriting or re-emitting run.created.
 func writeDelegationAtReservedID(spec DelegationSpec, onAfterEvents func() error) (Delegation, bool, error) {
 	if err := validDelegationID(spec.ID); err != nil {
 		return Delegation{}, false, err
@@ -497,39 +518,60 @@ func writeDelegationAtReservedID(spec DelegationSpec, onAfterEvents func() error
 			if gerr != nil {
 				return gerr
 			}
-			out = existing
-			existed = true
-			return nil
+			if existing.Goal == spec.Goal && existing.Bead == spec.Bead &&
+				existing.CreatedBy == spec.CreatedBy && existing.CreatedAt.UTC().Equal(spec.CreatedAt.UTC()) {
+				out = existing
+				existed = true
+				return nil
+			}
+			return fmt.Errorf("%w: delegation id %s already exists with different spec", errDelegation, spec.ID)
 		} else if !errors.Is(serr, fs.ErrNotExist) {
 			return serr
 		}
-		if err := ensurePrivateDir(delegationDir(spec.ID)); err != nil {
+		if err := ensurePrivateDir(delegationsDir()); err != nil {
 			return err
 		}
-		events, err := readDelegationEvents(spec.ID)
+		stageDir, err := os.MkdirTemp(delegationsDir(), ".tmp-"+spec.ID+"-")
 		if err != nil {
 			return err
 		}
-		if len(events) == 0 {
-			ev := DelegationEvent{At: spec.CreatedAt, State: DelegationQueued, By: spec.CreatedBy}
-			if err := appendDelegationEvent(spec.ID, ev); err != nil {
-				return err
+		published := false
+		defer func() {
+			if !published {
+				_ = os.RemoveAll(stageDir)
 			}
-			events = append(events, ev)
+		}()
+		if err := os.Chmod(stageDir, 0o700); err != nil {
+			return err
+		}
+
+		ev := DelegationEvent{At: spec.CreatedAt, State: DelegationQueued, By: spec.CreatedBy}
+		evBytes, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicPrivate(filepath.Join(stageDir, "events.jsonl"), append(evBytes, '\n')); err != nil {
+			return err
 		}
 		if onAfterEvents != nil {
 			if err := onAfterEvents(); err != nil {
 				return err
 			}
 		}
-		b, err := json.MarshalIndent(spec, "", "  ")
+		specBytes, err := json.MarshalIndent(spec, "", "  ")
 		if err != nil {
 			return err
 		}
-		if err := writeAtomicPrivate(delegationSpecPath(spec.ID), append(b, '\n')); err != nil {
+		if err := writeAtomicPrivate(filepath.Join(stageDir, "spec.json"), append(specBytes, '\n')); err != nil {
 			return err
 		}
-		out = foldDelegation(spec, events)
+		if err := os.Rename(stageDir, delegationDir(spec.ID)); err != nil {
+			return err
+		}
+		published = true
+		syncDirBestEffort(delegationsDir())
+
+		out = foldDelegation(spec, []DelegationEvent{ev})
 		emitDelegationLifecycleEvent(qmpEventRunCreated, out, spec.CreatedAt, spec.CreatedBy, spec.Goal)
 		return nil
 	})
