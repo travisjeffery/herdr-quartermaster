@@ -152,6 +152,12 @@ func notifyEnvelopeToQMPEvent(clean NotifyEnvelope) qmpEvent {
 	}
 }
 
+func sanitizeNotifyEnvelopeForFeed(ev NotifyEnvelope) NotifyEnvelope {
+	clean := sanitizeNotifyEnvelope(ev)
+	clean.At = sanitizeNotifyAt(clean.At)
+	return clean
+}
+
 // qmpEventToNotifyEnvelope projects a sequenced log event back into a
 // sanitized NotifyEnvelope if it belongs to the device notification feed for
 // one of the existing notify kinds. Non-device or non-notify kinds return false
@@ -167,7 +173,7 @@ func qmpEventToNotifyEnvelope(ev qmpEvent) (NotifyEnvelope, bool) {
 	if !notifyKnownEvents[env.Event] {
 		return NotifyEnvelope{}, false
 	}
-	return sanitizeNotifyEnvelope(env), true
+	return sanitizeNotifyEnvelopeForFeed(env), true
 }
 
 func loadNotifyFeedFile() (notifyFeedFile, bool, error) {
@@ -199,34 +205,37 @@ func loadNotifyFeedFile() (notifyFeedFile, bool, error) {
 	return f, true, nil
 }
 
-// loadNotifyFeed projects the bounded device notification feed from the
-// sequenced event log (<state>/events/log.jsonl) and any pre-existing
-// <state>/notify/events.json without creating files or taking write locks so
-// GET /events and `quartermaster notify events` stay strictly read-only and
-// byte-identical in JSON shape.
-func loadNotifyFeed() (notifyFeedFile, error) {
+// loadNotifyFeedLocked reads notify/events.json and reconciles unsynced device
+// notify events from <state>/events/log.jsonl. Callers must hold either
+// withEventLogReadLock or withEventLogWriteLock. Returns the projected feed
+// and the highest event log seq incorporated into it.
+func loadNotifyFeedLocked() (notifyFeedFile, int64, error) {
 	f, fileExists, err := loadNotifyFeedFile()
 	if err != nil {
-		return f, err
+		return f, 0, err
 	}
-	snap, snapErr := readEventLogSnapshot(0)
+	snap, snapErr := readEventLogSnapshotLocked(0)
 	if snapErr != nil {
 		// If the event log is absent or unreadable while a valid legacy file
 		// exists, preserve the legacy file; otherwise surface the read error.
 		if fileExists {
-			return f, nil
+			return f, 0, nil
 		}
-		return f, snapErr
+		return f, 0, snapErr
 	}
 	if !fileExists {
 		var envs []NotifyEnvelope
+		var maxLogSeq int64
 		for _, ev := range snap.Events {
 			if env, ok := qmpEventToNotifyEnvelope(ev); ok {
 				envs = append(envs, env)
+				if ev.Seq > maxLogSeq {
+					maxLogSeq = ev.Seq
+				}
 			}
 		}
 		if len(envs) == 0 {
-			return f, nil
+			return f, maxLogSeq, nil
 		}
 		total := snap.Meta.NotifyCount
 		if uint64(len(envs)) > total {
@@ -248,11 +257,12 @@ func loadNotifyFeed() (notifyFeedFile, error) {
 			Version:   notifyFeedVersion,
 			LatestSeq: total,
 			Events:    events,
-		}, nil
+		}, maxLogSeq, nil
 	}
 
 	// Reconcile any device notify events emitted directly through the qmp sink
 	// after notify/events.json was last synced.
+	maxLogSeq := snap.Meta.NotifySyncedSeq
 	for _, ev := range snap.Events {
 		if ev.Seq <= snap.Meta.NotifySyncedSeq {
 			continue
@@ -266,11 +276,29 @@ func loadNotifyFeed() (notifyFeedFile, error) {
 			Seq:            f.LatestSeq,
 			NotifyEnvelope: env,
 		})
+		if ev.Seq > maxLogSeq {
+			maxLogSeq = ev.Seq
+		}
 	}
 	if len(f.Events) > notifyFeedMaxEvents {
 		f.Events = append([]NotifyFeedEvent(nil), f.Events[len(f.Events)-notifyFeedMaxEvents:]...)
 	}
-	return f, nil
+	return f, maxLogSeq, nil
+}
+
+// loadNotifyFeed projects the bounded device notification feed from the
+// sequenced event log (<state>/events/log.jsonl) and any pre-existing
+// <state>/notify/events.json without creating files or taking write locks so
+// GET /events and `quartermaster notify events` stay strictly read-only and
+// byte-identical in JSON shape.
+func loadNotifyFeed() (notifyFeedFile, error) {
+	var f notifyFeedFile
+	err := withEventLogReadLock(func() error {
+		var rerr error
+		f, _, rerr = loadNotifyFeedLocked()
+		return rerr
+	})
+	return f, err
 }
 
 func saveNotifyFeed(f notifyFeedFile) error {
@@ -322,41 +350,74 @@ func saveNotifyFeed(f notifyFeedFile) error {
 	return nil
 }
 
+// saveNotifyFeedFn allows tests to inject a save failure after events/log.jsonl
+// has been appended to verify NotifySyncedSeq is never advanced on failed saves.
+var saveNotifyFeedFn = saveNotifyFeed
+
 // appendNotifyFeedEvents records sanitized envelopes into the sequenced event
 // log (<state>/events/log.jsonl) and updates the bounded ring-buffer
-// projection (<state>/notify/events.json) under the shared notify flock,
-// retaining at most notifyFeedMaxEvents most recent entries.
+// projection (<state>/notify/events.json) under the shared notify and event
+// log write locks, advancing meta.NotifySyncedSeq only after saveNotifyFeed
+// succeeds so concurrent direct qmpEmit writes or save failures never drop
+// events from GET /events.
 func appendNotifyFeedEvents(envelopes []NotifyEnvelope) error {
 	if len(envelopes) == 0 {
 		return nil
 	}
-	return withNotifyLock(func() error {
-		f, err := loadNotifyFeed()
+	cleanBatch := make([]NotifyEnvelope, 0, len(envelopes))
+	qmpBatch := make([]qmpEvent, 0, len(envelopes))
+	for _, ev := range envelopes {
+		clean := sanitizeNotifyEnvelopeForFeed(ev)
+		prepared, err := prepareEventLogEvent(notifyEnvelopeToQMPEvent(clean))
 		if err != nil {
 			return err
 		}
-		cleanBatch := make([]NotifyEnvelope, 0, len(envelopes))
-		qmpBatch := make([]qmpEvent, 0, len(envelopes))
-		for _, ev := range envelopes {
-			clean := sanitizeNotifyEnvelope(ev)
-			cleanBatch = append(cleanBatch, clean)
-			qmpBatch = append(qmpBatch, notifyEnvelopeToQMPEvent(clean))
-		}
-		if _, err := eventLogAppendBatch(qmpBatch, true); err != nil {
-			return err
-		}
-		for _, clean := range cleanBatch {
-			f.LatestSeq++
-			f.Events = append(f.Events, NotifyFeedEvent{
-				Seq:            f.LatestSeq,
-				NotifyEnvelope: clean,
-			})
-		}
-		if len(f.Events) > notifyFeedMaxEvents {
-			f.Events = append([]NotifyFeedEvent(nil), f.Events[len(f.Events)-notifyFeedMaxEvents:]...)
-		}
-		return saveNotifyFeed(f)
+		cleanBatch = append(cleanBatch, clean)
+		qmpBatch = append(qmpBatch, prepared)
+	}
+	appended := false
+	err := withNotifyLock(func() error {
+		return withEventLogWriteLock(func() error {
+			f, maxLogSeq, err := loadNotifyFeedLocked()
+			if err != nil {
+				return err
+			}
+			for i, ev := range qmpBatch {
+				w, aerr := eventLogAppendLocked(ev)
+				if aerr != nil {
+					return aerr
+				}
+				appended = true
+				if w.Seq > maxLogSeq {
+					maxLogSeq = w.Seq
+				}
+				f.LatestSeq++
+				f.Events = append(f.Events, NotifyFeedEvent{
+					Seq:            f.LatestSeq,
+					NotifyEnvelope: cleanBatch[i],
+				})
+			}
+			if len(f.Events) > notifyFeedMaxEvents {
+				f.Events = append([]NotifyFeedEvent(nil), f.Events[len(f.Events)-notifyFeedMaxEvents:]...)
+			}
+			if err := saveNotifyFeedFn(f); err != nil {
+				return err
+			}
+			meta, hasMeta, err := readEventLogMeta()
+			if err != nil {
+				return err
+			}
+			if hasMeta && maxLogSeq > meta.NotifySyncedSeq {
+				meta.NotifySyncedSeq = maxLogSeq
+				return writeEventLogMeta(meta)
+			}
+			return nil
+		})
 	})
+	if appended {
+		eventLogBroadcastWake(eventsDir())
+	}
+	return err
 }
 
 func parseNotifyEventFilter(raw string) (map[string]bool, error) {
@@ -467,7 +528,7 @@ func queryNotifyFeed(f notifyFeedFile, q NotifyEventsQuery) NotifyEventsResponse
 			continue
 		}
 		if len(events) < limit {
-			ev.NotifyEnvelope = sanitizeNotifyEnvelope(ev.NotifyEnvelope)
+			ev.NotifyEnvelope = sanitizeNotifyEnvelopeForFeed(ev.NotifyEnvelope)
 			events = append(events, ev)
 		} else {
 			hasMore = true

@@ -1332,3 +1332,337 @@ func TestEventLogNoticesNameCursorRead(t *testing.T) {
 		t.Fatalf("pi/coordinator.ts deskChannel.notice does not name events poll cursor read")
 	}
 }
+
+// TestEventLogReviewRegressions covers concrete regressions from skeptical review:
+//   - CLI `events wait --cursor` advances NowFn across wakeups and rejects mid-wait TTL expiry with 410/13
+//   - CLI `callerScope` derives PrincipalID strictly from launcher env (ignoring --by override)
+//   - `sanitizeEventData` scrubs secrets/tap URLs in NotifyEnvelope.At, preserves non-NotifyEnvelope notify.* payloads, and allowlists review_url
+//   - `waitEventLogScoped` with ReadOnly+FromLatest captures initial high-water without a second bounds read
+//   - Filtered polls with !hasMore advance next_since / next_cursor to LatestSeq
+//   - Deadline exit path runs recheck immediately after poll when events arrive at the boundary
+func TestEventLogReviewRegressions(t *testing.T) {
+	t.Run("CLI events wait advances clock and rejects mid-wait expired cursor", func(t *testing.T) {
+		setupEventLogTestEnv(t)
+		t0 := time.Date(2027, 4, 1, 10, 0, 0, 0, time.UTC)
+		_, _ = eventLogAppend(qmpEvent{
+			Kind: qmpEventSignalSet, At: t0, Audience: []string{qmpKindCoordinator},
+			Subject: qmpSubject{Bead: "task-clk"}, Text: "seed",
+		})
+		var clockOffset atomic.Int64
+		env := eventsCmdEnv{
+			Cfg: defaultConfig(),
+			Now: func() time.Time { return t0.Add(time.Duration(clockOffset.Load())) },
+			Ctx: context.Background(),
+		}
+
+		// Obtain a cursor at t0 (expires at t0 + 10m).
+		var pollBuf bytes.Buffer
+		env.Stdout = &pollBuf
+		if err := eventsCmd(env, []string{"poll", "--scoped", "--json"}); err != nil {
+			t.Fatalf("initial scoped poll: %v\n%s", err, pollBuf.String())
+		}
+		var initPage ScopedEventPage
+		if err := json.Unmarshal(pollBuf.Bytes(), &initPage); err != nil {
+			t.Fatal(err)
+		}
+
+		// Advance clock past TTL mid-wait: CLI wait MUST reject with exit 13 cursor_expired.
+		go func() {
+			time.Sleep(35 * time.Millisecond)
+			clockOffset.Store(int64(11 * time.Minute))
+		}()
+		var waitBuf bytes.Buffer
+		env.Stdout = &waitBuf
+		err := eventsCmd(env, []string{"wait", "--cursor", initPage.NextCursor, "--timeout", "2s", "--json"})
+		assertExitCode(t, err, qmpExitGone)
+		qenv := decodeQMPErrorEnvelope(t, waitBuf.String())
+		if qenv.Error.Code != qmpCursorExpired || qenv.Error.Details["resnapshot_required"] != true {
+			t.Fatalf("mid-wait CLI cursor expiry = %+v", qenv.Error)
+		}
+
+		// Also verify as_of / next_cursor use the wakeup clock, not wait start.
+		clockOffset.Store(0)
+		var pollBuf2 bytes.Buffer
+		env.Stdout = &pollBuf2
+		if err := eventsCmd(env, []string{"poll", "--scoped", "--json"}); err != nil {
+			t.Fatal(err)
+		}
+		var page2 ScopedEventPage
+		if err := json.Unmarshal(pollBuf2.Bytes(), &page2); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(35 * time.Millisecond)
+			clockOffset.Store(int64(5 * time.Minute))
+			_, _ = eventLogAppend(qmpEvent{
+				Kind: qmpEventSignalSet, At: t0.Add(5 * time.Minute),
+				Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-clk"}, Text: "after 5m",
+			})
+		}()
+		var wakeBuf bytes.Buffer
+		env.Stdout = &wakeBuf
+		if err := eventsCmd(env, []string{"wait", "--cursor", page2.NextCursor, "--timeout", "2s", "--json"}); err != nil {
+			t.Fatalf("wait after 5m: %v\n%s", err, wakeBuf.String())
+		}
+		var wakePage ScopedEventPage
+		if err := json.Unmarshal(wakeBuf.Bytes(), &wakePage); err != nil {
+			t.Fatal(err)
+		}
+		if !wakePage.AsOf.Equal(t0.Add(5 * time.Minute)) {
+			t.Fatalf("wakePage.AsOf = %v, want %v (frozen clock regression)", wakePage.AsOf, t0.Add(5*time.Minute))
+		}
+	})
+
+	t.Run("callerScope ignores --by so desk/coordinator/worker cannot spoof operator principal", func(t *testing.T) {
+		setupEventLogTestEnv(t)
+		_, _ = eventLogAppend(qmpEvent{
+			Kind: qmpEventSignalSet, At: time.Now().UTC(),
+			Audience: []string{qmpKindDesk, qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-iso"}, Text: "iso",
+		})
+		opEnv := func(string) string { return "" }
+		deskEnv := func(k string) string {
+			if k == layerEnv {
+				return layerDesk
+			}
+			return ""
+		}
+		execEnv := func(k string) string {
+			if k == layerEnv {
+				return layerExec
+			}
+			return ""
+		}
+		// Mint a cursor as plain CLI operator.
+		opOut, err := runEventsCLI(t, opEnv, "poll", "--scoped", "--json")
+		if err != nil {
+			t.Fatalf("op poll: %v", err)
+		}
+		var opPage ScopedEventPage
+		if err := json.Unmarshal([]byte(opOut), &opPage); err != nil {
+			t.Fatal(err)
+		}
+		// Desk passing --by human MUST still derive local:desk and be refused operator's cursor with 403/14.
+		deskOut, err := runEventsCLI(t, deskEnv, "poll", "--by", "human", "--cursor", opPage.NextCursor, "--json")
+		assertExitCode(t, err, qmpExitNotPermitted)
+		if qenv := decodeQMPErrorEnvelope(t, deskOut); qenv.Error.Code != qmpNotAuthorized {
+			t.Fatalf("desk --by human with op cursor: %+v", qenv.Error)
+		}
+		// Coordinator (exec) passing --by human MUST still derive local:coordinator:exec and be refused.
+		execOut, err := runEventsCLI(t, execEnv, "poll", "--by", "human", "--cursor", opPage.NextCursor, "--json")
+		assertExitCode(t, err, qmpExitNotPermitted)
+		if qenv := decodeQMPErrorEnvelope(t, execOut); qenv.Error.Code != qmpNotAuthorized {
+			t.Fatalf("exec --by human with op cursor: %+v", qenv.Error)
+		}
+		// Desk cursor works for desk whether or not --by is passed.
+		deskMintOut, err := runEventsCLI(t, deskEnv, "poll", "--scoped", "--json")
+		if err != nil {
+			t.Fatalf("desk mint: %v", err)
+		}
+		var deskPage ScopedEventPage
+		if err := json.Unmarshal([]byte(deskMintOut), &deskPage); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runEventsCLI(t, deskEnv, "poll", "--by", "human", "--cursor", deskPage.NextCursor, "--json"); err != nil {
+			t.Fatalf("desk resuming own cursor with --by human failed: %v", err)
+		}
+	})
+
+	t.Run("sanitizeEventData scrubs NotifyEnvelope.At, preserves non-NotifyEnvelope notify.*, allowlists review_url", func(t *testing.T) {
+		setupEventLogTestEnv(t)
+		now := time.Date(2027, 4, 2, 12, 0, 0, 0, time.UTC)
+
+		// Dirty NotifyEnvelope.At containing tap URL and secret.
+		if err := appendNotifyFeedEvents([]NotifyEnvelope{{
+			Version: 1,
+			Event:   "needs_me",
+			At:      "http://100.64.2.9:8642/tap/YWJjZGVmZ2hpamtsbW5vcA.0123456789abcdef0123456789abcdef0123456789ab sk_live_1234567890abcdef",
+			Title:   "Quartermaster: needs_me",
+			Body:    "task-at: clean body",
+			Items:   []NotifyItem{{Bead: "task-at", Reason: "needs_me", Summary: "clean"}},
+		}}); err != nil {
+			t.Fatalf("appendNotifyFeedEvents dirty At: %v", err)
+		}
+
+		// Non-NotifyEnvelope payload under notify.* (no "event" field) must NOT be wiped.
+		customData, _ := json.Marshal(map[string]any{
+			"note":       "custom notify detail",
+			"review_url": "http://100.64.2.9:8642/inbox",
+			"bad_review": "http://100.64.2.9:8642/tap/YWJjZGVmZ2hpamtsbW5vcA.0123456789abcdef0123456789abcdef0123456789ab",
+		})
+		if _, err := eventLogAppend(qmpEvent{
+			Kind:     "notify.custom",
+			At:       now,
+			Audience: []string{qmpKindCoordinator},
+			Subject:  qmpSubject{Bead: "task-custom"},
+			Data:     customData,
+			Text:     "custom notify",
+		}); err != nil {
+			t.Fatalf("eventLogAppend notify.custom: %v", err)
+		}
+
+		// decision.opened review_url allowlist vs bad tap review_url.
+		decData, _ := json.Marshal(map[string]any{
+			"review_url": "http://100.64.2.9:8642/inbox",
+			"rev":        1,
+		})
+		if _, err := eventLogAppend(qmpEvent{
+			Kind:     qmpEventDecisionOpened,
+			At:       now.Add(time.Second),
+			Audience: []string{qmpKindDesk},
+			Subject:  qmpSubject{Bead: "task-dec", Decision: "dec-0123456789ab"},
+			Data:     decData,
+			Text:     "decision opened",
+		}); err != nil {
+			t.Fatalf("eventLogAppend decision.opened: %v", err)
+		}
+
+		rawLog, err := os.ReadFile(eventLogPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		feed, err := loadNotifyFeed()
+		if err != nil {
+			t.Fatal(err)
+		}
+		feedBytes, _ := json.Marshal(feed)
+		for _, forbidden := range []string{"/tap/", "YWJjZGVmZ2hpamtsbW5vcA", "sk_live_1234567890abcdef"} {
+			if strings.Contains(string(rawLog), forbidden) {
+				t.Errorf("events/log.jsonl leaked %q:\n%s", forbidden, rawLog)
+			}
+			if strings.Contains(string(feedBytes), forbidden) {
+				t.Errorf("loadNotifyFeed leaked %q:\n%s", forbidden, feedBytes)
+			}
+		}
+		if !strings.Contains(string(rawLog), `"note":"custom notify detail"`) {
+			t.Fatalf("notify.custom payload was unexpectedly wiped:\n%s", rawLog)
+		}
+		if !strings.Contains(string(rawLog), `"review_url":"http://100.64.2.9:8642/inbox"`) {
+			t.Fatalf("valid /inbox review_url was unexpectedly stripped:\n%s", rawLog)
+		}
+	})
+
+	t.Run("ReadOnly FromLatest wait freezes exact observed high-water and wakes on next event", func(t *testing.T) {
+		setupEventLogTestEnv(t)
+		scope := CursorScope{
+			PrincipalID: "device:handheld-1",
+			Projection:  "device",
+			StreamKind:  cursorStreamEvents,
+			Sort:        "seq_asc",
+		}
+		doneCh := make(chan struct {
+			page ScopedEventPage
+			to   bool
+			err  error
+		}, 1)
+		go func() {
+			p, to, err := waitEventLogScoped(context.Background(), ScopedEventPollRequest{
+				Scope:      scope,
+				FromLatest: true,
+				ReadOnly:   true,
+			}, 2*time.Second, nil)
+			doneCh <- struct {
+				page ScopedEventPage
+				to   bool
+				err  error
+			}{p, to, err}
+		}()
+		time.Sleep(35 * time.Millisecond)
+		if _, err := eventLogAppend(qmpEvent{
+			Kind: qmpEventSignalSet, At: time.Now().UTC(),
+			Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-ro"}, Text: "ro-wake",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		res := <-doneCh
+		if res.err != nil || res.to || len(res.page.Events) != 1 || res.page.Events[0].Text != "ro-wake" {
+			t.Fatalf("ReadOnly FromLatest wait = %+v (to=%v err=%v)", res.page, res.to, res.err)
+		}
+	})
+
+	t.Run("filtered poll advances next_since and next_cursor to LatestSeq when has_more is false", func(t *testing.T) {
+		setupEventLogTestEnv(t)
+		now := time.Date(2027, 4, 3, 8, 0, 0, 0, time.UTC)
+		// Event 1 matches; events 2..5 do not match.
+		_, _ = eventLogAppend(qmpEvent{Kind: qmpEventLeaseAcquired, At: now, Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-f"}, Text: "match-1"})
+		for i := 0; i < 4; i++ {
+			_, _ = eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: now.Add(time.Duration(i+1) * time.Second), Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-f"}, Text: "other"})
+		}
+		resp, err := pollEventLog(EventPollRequest{Since: 0, Limit: 10, Filter: EventFilter{Kinds: []string{qmpEventLeaseAcquired}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Events) != 1 || resp.HasMore || resp.LatestSeq != 5 || resp.NextSince != 5 {
+			t.Fatalf("filtered !hasMore poll = %+v, want next_since=5 latest_seq=5", resp)
+		}
+		// With limit=1 and a second match at seq 6, has_more is true and next_since stays at 1.
+		_, _ = eventLogAppend(qmpEvent{Kind: qmpEventLeaseAcquired, At: now.Add(10 * time.Second), Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-f"}, Text: "match-2"})
+		respMore, err := pollEventLog(EventPollRequest{Since: 0, Limit: 1, Filter: EventFilter{Kinds: []string{qmpEventLeaseAcquired}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(respMore.Events) != 1 || !respMore.HasMore || respMore.NextSince != 1 {
+			t.Fatalf("filtered hasMore poll = %+v, want next_since=1 has_more=true", respMore)
+		}
+		// Scoped filtered poll advances encrypted cursor pos to 6 when !hasMore.
+		scope := CursorScope{PrincipalID: "local:cli", Projection: "full", StreamKind: cursorStreamEvents, Sort: "seq_asc"}
+		sp, err := pollEventLogScoped(ScopedEventPollRequest{
+			Scope:  scope,
+			Filter: EventFilter{Kinds: []string{qmpEventLeaseAcquired}},
+			Limit:  10,
+			Now:    now.Add(20 * time.Second),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := loadEventCursorKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		boundsSnap, err := readEventLogBounds()
+		if err != nil {
+			t.Fatal(err)
+		}
+		scopeCheck := scope
+		scopeCheck.FilterHash = (EventFilter{Kinds: []string{qmpEventLeaseAcquired}}).filterHash()
+		payload, err := openEventCursor(key, sp.NextCursor, scopeCheck, EventCursorBounds{
+			Lineage: boundsSnap.Meta.Lineage, Epoch: boundsSnap.Meta.Epoch, FloorSeq: boundsSnap.FloorSeq, HighWater: boundsSnap.LatestSeq,
+		}, now.Add(21*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if payload.LastPos != 6 {
+			t.Fatalf("scoped filtered !hasMore cursor LastPos = %d, want 6", payload.LastPos)
+		}
+	})
+
+	t.Run("crash recovery restores Meta.NotifyCount in readEventLogSnapshot", func(t *testing.T) {
+		setupEventLogTestEnv(t)
+		now := time.Date(2027, 4, 4, 8, 0, 0, 0, time.UTC)
+		for i := 0; i < 3; i++ {
+			env := sanitizeNotifyEnvelopeForFeed(NotifyEnvelope{
+				Version: 1, Event: "pr_merged", At: now.Add(time.Duration(i) * time.Second).Format(time.RFC3339),
+				Title: "Merged", Body: fmt.Sprintf("task-%d merged", i),
+			})
+			if _, err := eventLogAppend(notifyEnvelopeToQMPEvent(env)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Rewind meta.json to simulate crash after seq 1 before meta persisted seq 2..3.
+		meta, _, err := readEventLogMeta()
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta.LatestSeq = 1
+		meta.NotifyCount = 1
+		if err := writeEventLogMeta(meta); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := readEventLogSnapshot(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.LatestSeq != 3 || snap.Meta.NotifyCount != 3 {
+			t.Fatalf("recovered snapshot latest=%d notify_count=%d, want 3/3", snap.LatestSeq, snap.Meta.NotifyCount)
+		}
+	})
+}

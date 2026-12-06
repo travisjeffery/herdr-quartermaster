@@ -221,11 +221,23 @@ func sanitizeEventLogEvent(e qmpEvent) qmpEvent {
 	return e
 }
 
+func sanitizeNotifyAt(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if _, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return s
+	}
+	return sanitizeDesktopLine(s, 64)
+}
+
 func sanitizeEventData(kind string, raw json.RawMessage) json.RawMessage {
 	if strings.HasPrefix(kind, "notify.") {
 		var env NotifyEnvelope
-		if err := json.Unmarshal(raw, &env); err == nil {
+		if err := json.Unmarshal(raw, &env); err == nil && strings.TrimSpace(env.Event) != "" {
 			clean := sanitizeNotifyEnvelope(env)
+			clean.At = sanitizeNotifyAt(clean.At)
 			if b, merr := marshalNoEscape(clean); merr == nil {
 				return b
 			}
@@ -264,7 +276,7 @@ func sanitizeJSONValue(key string, v any) any {
 		}
 		return out
 	case string:
-		if key == "inbox_url" {
+		if key == "inbox_url" || key == "review_url" {
 			return validateSafeInboxURL(x)
 		}
 		// Preserve valid RFC3339 timestamps verbatim (cannot hold URLs or secrets).
@@ -447,10 +459,7 @@ func syncDir(dir string) {
 	_ = d.Close()
 }
 
-// eventLogAppend sanitizes, stamps, assigns the next strictly increasing global
-// seq under lock (rotating when active log.jsonl reaches eventLogMaxFileBytes),
-// and appends e to <state>/events/log.jsonl.
-func eventLogAppend(e qmpEvent) (qmpEvent, error) {
+func prepareEventLogEvent(e qmpEvent) (qmpEvent, error) {
 	if !qmpEventKindRE.MatchString(e.Kind) {
 		return e, fmt.Errorf("eventlog: invalid event kind %q", e.Kind)
 	}
@@ -467,11 +476,21 @@ func eventLogAppend(e qmpEvent) (qmpEvent, error) {
 		e.At = time.Now()
 	}
 	e.At = e.At.UTC()
+	return e, nil
+}
 
+// eventLogAppend sanitizes, stamps, assigns the next strictly increasing global
+// seq under lock (rotating when active log.jsonl reaches eventLogMaxFileBytes),
+// and appends e to <state>/events/log.jsonl.
+func eventLogAppend(e qmpEvent) (qmpEvent, error) {
+	e, err := prepareEventLogEvent(e)
+	if err != nil {
+		return e, err
+	}
 	var written qmpEvent
-	err := withEventLogWriteLock(func() error {
+	err = withEventLogWriteLock(func() error {
 		var err error
-		written, err = eventLogAppendLocked(e, false)
+		written, err = eventLogAppendLocked(e)
 		return err
 	})
 	if err == nil {
@@ -480,53 +499,7 @@ func eventLogAppend(e qmpEvent) (qmpEvent, error) {
 	return written, err
 }
 
-// eventLogAppendBatch appends multiple events atomically under a single write
-// lock acquisition, returning the assigned events in order. When markSynced is
-// true, meta.NotifySyncedSeq is advanced atomically to the last appended seq
-// (used by appendNotifyFeedEvents so concurrent GET /events readers never
-// double-count an event while notify/events.json is being atomically replaced).
-func eventLogAppendBatch(events []qmpEvent, markSynced bool) ([]qmpEvent, error) {
-	if len(events) == 0 {
-		return nil, nil
-	}
-	prepared := make([]qmpEvent, len(events))
-	for i, e := range events {
-		if !qmpEventKindRE.MatchString(e.Kind) {
-			return nil, fmt.Errorf("eventlog: invalid event kind %q", e.Kind)
-		}
-		e = sanitizeEventLogEvent(e)
-		e.V = qmpVersion
-		if e.ID == "" {
-			id, err := qmpNewID(qmpIDEvent)
-			if err != nil {
-				return nil, err
-			}
-			e.ID = id
-		}
-		if e.At.IsZero() {
-			e.At = time.Now()
-		}
-		e.At = e.At.UTC()
-		prepared[i] = e
-	}
-	out := make([]qmpEvent, 0, len(prepared))
-	err := withEventLogWriteLock(func() error {
-		for _, e := range prepared {
-			w, err := eventLogAppendLocked(e, markSynced)
-			if err != nil {
-				return err
-			}
-			out = append(out, w)
-		}
-		return nil
-	})
-	if err == nil {
-		eventLogBroadcastWake(eventsDir())
-	}
-	return out, err
-}
-
-func eventLogAppendLocked(e qmpEvent, markSynced bool) (qmpEvent, error) {
+func eventLogAppendLocked(e qmpEvent) (qmpEvent, error) {
 	dir := eventsDir()
 	meta, hasMeta, err := readEventLogMeta()
 	if err != nil {
@@ -565,13 +538,22 @@ func eventLogAppendLocked(e qmpEvent, markSynced bool) (qmpEvent, error) {
 	}
 
 	// Recover latest_seq / floor_seq / notify_count from disk in case a prior
-	// writer crashed between log.jsonl fsync and meta.json rename.
+	// writer crashed between log.jsonl fsync/rotation and meta.json rename.
 	segs, err := listEventLogSegments(dir)
 	if err != nil {
 		return e, err
 	}
 	for _, s := range segs {
 		if s.LastSeq > meta.LatestSeq {
+			segEvs, _, _, serr := readEventLogFile(s.Path, meta.LatestSeq)
+			if serr != nil {
+				return e, serr
+			}
+			for _, ev := range segEvs {
+				if isDeviceNotifyEvent(ev) {
+					meta.NotifyCount++
+				}
+			}
 			meta.LatestSeq = s.LastSeq
 		}
 	}
@@ -649,33 +631,11 @@ func eventLogAppendLocked(e qmpEvent, markSynced bool) (qmpEvent, error) {
 	}
 	if isDeviceNotifyEvent(e) {
 		meta.NotifyCount++
-		if markSynced && nextSeq > meta.NotifySyncedSeq {
-			meta.NotifySyncedSeq = nextSeq
-		}
 	}
 	if err := writeEventLogMeta(meta); err != nil {
 		return e, err
 	}
 	return e, nil
-}
-
-// eventLogMarkNotifySynced records in meta.json that notify/events.json has
-// incorporated device notify events through logSeq.
-func eventLogMarkNotifySynced(logSeq int64) error {
-	if logSeq <= 0 {
-		return nil
-	}
-	return withEventLogWriteLock(func() error {
-		meta, hasMeta, err := readEventLogMeta()
-		if err != nil || !hasMeta {
-			return err
-		}
-		if logSeq > meta.NotifySyncedSeq {
-			meta.NotifySyncedSeq = logSeq
-			return writeEventLogMeta(meta)
-		}
-		return nil
-	})
 }
 
 // eventLogSnapshot is a consistent read-only view of retained events after minSeq.
@@ -742,76 +702,95 @@ func readEventLogBounds() (eventLogSnapshot, error) {
 func readEventLogSnapshot(minSeq int64) (eventLogSnapshot, error) {
 	var snap eventLogSnapshot
 	err := withEventLogReadLock(func() error {
-		dir := eventsDir()
-		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		meta, hasMeta, err := readEventLogMeta()
-		if err != nil {
-			return err
-		}
-		snap.Meta = meta
-		snap.HasMeta = hasMeta
-		snap.LatestSeq = meta.LatestSeq
+		var rerr error
+		snap, rerr = readEventLogSnapshotLocked(minSeq)
+		return rerr
+	})
+	return snap, err
+}
 
-		segs, err := listEventLogSegments(dir)
+// readEventLogSnapshotLocked reads retained events with Seq > minSeq. Callers
+// must hold either withEventLogReadLock or withEventLogWriteLock.
+func readEventLogSnapshotLocked(minSeq int64) (eventLogSnapshot, error) {
+	var snap eventLogSnapshot
+	dir := eventsDir()
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+		return snap, nil
+	} else if err != nil {
+		return snap, err
+	}
+	meta, hasMeta, err := readEventLogMeta()
+	if err != nil {
+		return snap, err
+	}
+	metaLatest := meta.LatestSeq
+	snap.Meta = meta
+	snap.HasMeta = hasMeta
+	snap.LatestSeq = metaLatest
+
+	segs, err := listEventLogSegments(dir)
+	if err != nil {
+		return snap, err
+	}
+	var floorSeq int64
+	if len(segs) > 0 {
+		floorSeq = segs[0].FirstSeq
+	}
+	seen := map[int64]bool{}
+	for _, s := range segs {
+		if s.LastSeq > snap.LatestSeq {
+			snap.LatestSeq = s.LastSeq
+		}
+		if minSeq > 0 && s.LastSeq <= minSeq {
+			continue
+		}
+		evs, _, _, err := readEventLogFile(s.Path, minSeq)
 		if err != nil {
-			return err
+			return snap, err
 		}
-		var floorSeq int64
-		if len(segs) > 0 {
-			floorSeq = segs[0].FirstSeq
-		}
-		seen := map[int64]bool{}
-		for _, s := range segs {
-			if s.LastSeq > snap.LatestSeq {
-				snap.LatestSeq = s.LastSeq
-			}
-			if minSeq > 0 && s.LastSeq <= minSeq {
-				continue
-			}
-			evs, _, _, err := readEventLogFile(s.Path, minSeq)
-			if err != nil {
-				return err
-			}
-			for _, ev := range evs {
-				if !seen[ev.Seq] {
-					seen[ev.Seq] = true
-					snap.Events = append(snap.Events, ev)
-				}
-			}
-		}
-		activeEvs, activeFirst, activeLast, err := readEventLogFile(eventLogPath(), minSeq)
-		if err != nil {
-			return err
-		}
-		if floorSeq == 0 && activeFirst > 0 {
-			floorSeq = activeFirst
-		}
-		if activeLast > snap.LatestSeq {
-			snap.LatestSeq = activeLast
-		}
-		for _, ev := range activeEvs {
+		for _, ev := range evs {
 			if !seen[ev.Seq] {
 				seen[ev.Seq] = true
 				snap.Events = append(snap.Events, ev)
 			}
 		}
-		sort.Slice(snap.Events, func(i, j int) bool {
-			return snap.Events[i].Seq < snap.Events[j].Seq
-		})
-		if floorSeq > 0 {
-			snap.FloorSeq = floorSeq
-		} else if meta.FloorSeq > 0 {
-			snap.FloorSeq = meta.FloorSeq
-		} else if snap.LatestSeq > 0 {
-			snap.FloorSeq = snap.LatestSeq + 1
+	}
+	activeEvs, activeFirst, activeLast, err := readEventLogFile(eventLogPath(), minSeq)
+	if err != nil {
+		return snap, err
+	}
+	if floorSeq == 0 && activeFirst > 0 {
+		floorSeq = activeFirst
+	}
+	if activeLast > snap.LatestSeq {
+		snap.LatestSeq = activeLast
+	}
+	for _, ev := range activeEvs {
+		if !seen[ev.Seq] {
+			seen[ev.Seq] = true
+			snap.Events = append(snap.Events, ev)
 		}
-		return nil
+	}
+	sort.Slice(snap.Events, func(i, j int) bool {
+		return snap.Events[i].Seq < snap.Events[j].Seq
 	})
-	return snap, err
+	// Recover Meta.NotifyCount for device notify events persisted past a stale
+	// meta.json after an interrupted write.
+	if snap.LatestSeq > metaLatest && minSeq <= metaLatest {
+		for _, ev := range snap.Events {
+			if ev.Seq > metaLatest && isDeviceNotifyEvent(ev) {
+				snap.Meta.NotifyCount++
+			}
+		}
+	}
+	if floorSeq > 0 {
+		snap.FloorSeq = floorSeq
+	} else if meta.FloorSeq > 0 {
+		snap.FloorSeq = meta.FloorSeq
+	} else if snap.LatestSeq > 0 {
+		snap.FloorSeq = snap.LatestSeq + 1
+	}
+	return snap, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -985,7 +964,7 @@ func pollEventLog(req EventPollRequest) (EventPollResponse, error) {
 		}
 	}
 	nextSince := snap.LatestSeq
-	if len(events) > 0 {
+	if hasMore && len(events) > 0 {
 		nextSince = events[len(events)-1].Seq
 	}
 	return EventPollResponse{
@@ -1040,6 +1019,11 @@ func waitEventLog(ctx context.Context, req EventPollRequest, timeout time.Durati
 				return EventPollResponse{}, false, err
 			}
 			if len(resp.Events) > 0 {
+				if recheck != nil {
+					if err := recheck(); err != nil {
+						return EventPollResponse{}, false, err
+					}
+				}
 				return resp, false, nil
 			}
 			resp.TimedOut = true
@@ -1430,6 +1414,11 @@ type ScopedEventPollRequest struct {
 }
 
 func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
+	page, _, err := pollEventLogScopedWithHighWater(req)
+	return page, err
+}
+
+func pollEventLogScopedWithHighWater(req ScopedEventPollRequest) (ScopedEventPage, int64, error) {
 	now := req.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -1441,21 +1430,21 @@ func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 		limit = eventLogScopedDefaultLimit
 	}
 	if limit < 1 || limit > eventLogScopedMaxLimit {
-		return ScopedEventPage{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "limit", "max": eventLogScopedMaxLimit},
+		return ScopedEventPage{}, 0, qmpErr(qmpInvalidRequest, map[string]any{"field": "limit", "max": eventLogScopedMaxLimit},
 			"--limit %d: want 1 to %d", limit, eventLogScopedMaxLimit)
 	}
 	filter, err := validateEventFilter(req.Filter)
 	if err != nil {
-		return ScopedEventPage{}, err
+		return ScopedEventPage{}, 0, err
 	}
 	scope := req.Scope
 	if scope.PrincipalID == "" {
-		return ScopedEventPage{}, qmpErr(qmpNotAuthorized, nil, "missing caller principal")
+		return ScopedEventPage{}, 0, qmpErr(qmpNotAuthorized, nil, "missing caller principal")
 	}
 	// Enforce scope-level bead & audience constraints into the effective filter.
 	if scope.Bead != "" {
 		if filter.Bead != "" && filter.Bead != scope.Bead {
-			return ScopedEventPage{}, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
+			return ScopedEventPage{}, 0, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
 		}
 		filter.Bead = scope.Bead
 	}
@@ -1463,7 +1452,7 @@ func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 		if len(filter.Audiences) > 0 {
 			for _, a := range filter.Audiences {
 				if a != scope.Audience {
-					return ScopedEventPage{}, qmpErr(qmpNotAuthorized, nil, "requested audience is outside caller scope")
+					return ScopedEventPage{}, 0, qmpErr(qmpNotAuthorized, nil, "requested audience is outside caller scope")
 				}
 			}
 		} else {
@@ -1489,7 +1478,7 @@ func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 		if kerr == nil {
 			key = k
 		} else if !errors.Is(kerr, fs.ErrNotExist) {
-			return ScopedEventPage{}, qmpErr(qmpUnavailable, nil, "cursor key unreadable: %v", kerr)
+			return ScopedEventPage{}, 0, qmpErr(qmpUnavailable, nil, "cursor key unreadable: %v", kerr)
 		}
 	}
 
@@ -1498,12 +1487,12 @@ func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 	// segment skipping for valid cursors.
 	initSnap, err := readEventLogBounds()
 	if err != nil {
-		return ScopedEventPage{}, qmpErr(qmpUnavailable, nil, "could not read event log: %v", err)
+		return ScopedEventPage{}, 0, qmpErr(qmpUnavailable, nil, "could not read event log: %v", err)
 	}
 	if !initSnap.HasMeta && !req.ReadOnly && req.Cursor == "" {
 		meta, createdKey, merr := ensureEventLogMetaAndKey()
 		if merr != nil {
-			return ScopedEventPage{}, qmpErr(qmpUnavailable, nil, "could not initialize event cursor state: %v", merr)
+			return ScopedEventPage{}, 0, qmpErr(qmpUnavailable, nil, "could not initialize event cursor state: %v", merr)
 		}
 		initSnap.Meta = meta
 		initSnap.HasMeta = true
@@ -1524,7 +1513,7 @@ func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 	if hasCursor {
 		p, oerr := openEventCursor(key, req.Cursor, scope, bounds, now)
 		if oerr != nil {
-			return ScopedEventPage{}, oerr
+			return ScopedEventPage{}, 0, oerr
 		}
 		startAfter = p.LastPos
 	} else if req.FromLatest {
@@ -1535,7 +1524,7 @@ func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 
 	snap, err := readEventLogSnapshot(startAfter)
 	if err != nil {
-		return ScopedEventPage{}, qmpErr(qmpUnavailable, nil, "could not read event log: %v", err)
+		return ScopedEventPage{}, 0, qmpErr(qmpUnavailable, nil, "could not read event log: %v", err)
 	}
 	if !snap.HasMeta && initSnap.HasMeta {
 		snap.Meta = initSnap.Meta
@@ -1550,7 +1539,7 @@ func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 	// Re-check retention floor against the actual snapshot in case a rotation
 	// evicted startAfter between bounds check and snapshot read.
 	if hasCursor && bounds.FloorSeq > 1 && startAfter < bounds.FloorSeq-1 {
-		return ScopedEventPage{}, qmpErr(qmpCursorExpired, map[string]any{"resnapshot_required": true},
+		return ScopedEventPage{}, 0, qmpErr(qmpCursorExpired, map[string]any{"resnapshot_required": true},
 			"cursor is expired or older than retained history; fetch a fresh scoped snapshot and resume after that cut")
 	}
 
@@ -1577,8 +1566,10 @@ func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 
 	nextPos := snap.LatestSeq
 	nextKey := ""
-	if len(events) > 0 {
+	if hasMore && len(events) > 0 {
 		nextPos = lastEmittedSeq
+		nextKey = lastEmittedID
+	} else if len(events) > 0 {
 		nextKey = lastEmittedID
 	}
 
@@ -1586,7 +1577,7 @@ func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 	if len(key) == cursorKeyBytes {
 		tok, _, serr := sealEventCursor(key, scope, bounds, nextPos, nextKey, now, req.TTL, req.GrantExpiresAt)
 		if serr != nil {
-			return ScopedEventPage{}, serr
+			return ScopedEventPage{}, 0, serr
 		}
 		nextCursor = tok
 	}
@@ -1597,7 +1588,7 @@ func pollEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 		NextCursor: nextCursor,
 		HasMore:    hasMore,
 		AsOf:       now,
-	}, nil
+	}, snap.LatestSeq, nil
 }
 
 // waitEventLogScoped long-polls the sequenced log under confidential cur1.*
@@ -1617,17 +1608,17 @@ func waitEventLogScoped(ctx context.Context, req ScopedEventPollRequest, timeout
 		}
 		return time.Now().UTC()
 	}
-	pollOnce := func() (ScopedEventPage, error) {
+	pollOnce := func() (ScopedEventPage, int64, error) {
 		r := req
 		r.Now = nowFn()
-		return pollEventLogScoped(r)
+		return pollEventLogScopedWithHighWater(r)
 	}
 	if recheck != nil {
 		if err := recheck(); err != nil {
 			return ScopedEventPage{}, false, err
 		}
 	}
-	page, err := pollOnce()
+	page, obsLatest, err := pollOnce()
 	if err != nil {
 		return ScopedEventPage{}, false, err
 	}
@@ -1640,17 +1631,14 @@ func waitEventLogScoped(ctx context.Context, req ScopedEventPollRequest, timeout
 		return page, false, nil
 	}
 
-	// Freeze the starting cut across wakeups: if a cursor was minted, resume
-	// from it; if ReadOnly mode had no cursor key yet, capture the initial
-	// high-water cut and disable FromLatest so newly arriving events are not
-	// skipped on wake.
+	// Freeze the starting cut across wakeups from the exact observed snapshot
+	// (no second bounds read, so events arriving immediately after pollOnce
+	// are never skipped).
 	if req.Cursor == "" {
 		if page.NextCursor != "" {
 			req.Cursor = page.NextCursor
 		} else if req.FromLatest {
-			if snap, berr := readEventLogBounds(); berr == nil {
-				req.startAfterSeq = snap.LatestSeq
-			}
+			req.startAfterSeq = obsLatest
 		}
 		req.FromLatest = false
 	}
@@ -1665,11 +1653,16 @@ func waitEventLogScoped(ctx context.Context, req ScopedEventPollRequest, timeout
 					return ScopedEventPage{}, false, err
 				}
 			}
-			page, err = pollOnce()
+			page, _, err = pollOnce()
 			if err != nil {
 				return ScopedEventPage{}, false, err
 			}
 			if len(page.Events) > 0 {
+				if recheck != nil {
+					if err := recheck(); err != nil {
+						return ScopedEventPage{}, false, err
+					}
+				}
 				return page, false, nil
 			}
 			page.TimedOut = true
@@ -1681,7 +1674,7 @@ func waitEventLogScoped(ctx context.Context, req ScopedEventPollRequest, timeout
 				return ScopedEventPage{}, false, err
 			}
 		}
-		page, err = pollOnce()
+		page, _, err = pollOnce()
 		if err != nil {
 			return ScopedEventPage{}, false, err
 		}

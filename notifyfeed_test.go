@@ -1064,3 +1064,125 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 		t.Fatalf("direct qmpEmit projection = %+v", p3)
 	}
 }
+
+// TestNotifyFeedConcurrentDirectEmitAndSaveFailure verifies that:
+//  1. Concurrent appendNotifyFeedEvents, direct qmpEmit("notify.*"), and GET /events
+//     readers never drop or double-count events under -race.
+//  2. If saveNotifyFeed fails after appending to events/log.jsonl, NotifySyncedSeq is
+//     NOT advanced and loadNotifyFeed still surfaces the appended event.
+func TestNotifyFeedConcurrentDirectEmitAndSaveFailure(t *testing.T) {
+	setupNotifyTestEnv(t)
+
+	// 1. Concurrent appendNotifyFeedEvents + direct qmpEmit("notify.*") + loadNotifyFeed.
+	const (
+		appendWriters = 3
+		directWriters = 3
+		perWriter     = 6
+		wantTotal     = (appendWriters + directWriters) * perWriter
+	)
+	var wg sync.WaitGroup
+	for w := 0; w < appendWriters; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				if err := appendNotifyFeedEvents([]NotifyEnvelope{{
+					Version: 1,
+					Event:   "pr_green",
+					At:      "2026-11-25T06:00:00Z",
+					Title:   "green",
+					Body:    fmt.Sprintf("append-%d-%d", id, i),
+				}}); err != nil {
+					t.Errorf("appendNotifyFeedEvents %d-%d: %v", id, i, err)
+				}
+			}
+		}(w)
+	}
+	for w := 0; w < directWriters; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				env := sanitizeNotifyEnvelopeForFeed(NotifyEnvelope{
+					Version: 1,
+					Event:   "pr_merged",
+					At:      "2026-11-25T06:01:00Z",
+					Title:   "merged",
+					Body:    fmt.Sprintf("direct-%d-%d", id, i),
+				})
+				if _, err := qmpEmit(notifyEnvelopeToQMPEvent(env)); err != nil {
+					t.Errorf("qmpEmit direct %d-%d: %v", id, i, err)
+				}
+			}
+		}(w)
+	}
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				feed, err := loadNotifyFeed()
+				if err != nil {
+					t.Errorf("concurrent loadNotifyFeed: %v", err)
+					return
+				}
+				seenBodies := map[string]bool{}
+				for _, ev := range feed.Events {
+					if seenBodies[ev.Body] {
+						t.Errorf("duplicate event body %q observed by concurrent reader", ev.Body)
+						return
+					}
+					seenBodies[ev.Body] = true
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	finalFeed, err := loadNotifyFeed()
+	if err != nil {
+		t.Fatalf("final loadNotifyFeed: %v", err)
+	}
+	if finalFeed.LatestSeq != wantTotal || len(finalFeed.Events) != wantTotal {
+		t.Fatalf("final feed latest=%d len=%d, want %d (dropped or duplicated under concurrency)",
+			finalFeed.LatestSeq, len(finalFeed.Events), wantTotal)
+	}
+
+	// 2. Simulate saveNotifyFeed failure AFTER eventLogAppendLocked succeeds:
+	// NotifySyncedSeq MUST NOT advance past the unsaved event, so loadNotifyFeed
+	// still surfaces it from events/log.jsonl.
+	metaBefore, _, err := readEventLogMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSave := saveNotifyFeedFn
+	saveNotifyFeedFn = func(notifyFeedFile) error { return errors.New("simulated disk full") }
+	t.Cleanup(func() { saveNotifyFeedFn = origSave })
+
+	saveErr := appendNotifyFeedEvents([]NotifyEnvelope{{
+		Version: 1,
+		Event:   "needs_me",
+		At:      "2026-11-25T06:05:00Z",
+		Title:   "needs_me",
+		Body:    "survived-save-failure",
+	}})
+	saveNotifyFeedFn = origSave
+	if saveErr == nil {
+		t.Fatal("expected error from failing saveNotifyFeed")
+	}
+	metaAfter, _, err := readEventLogMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metaAfter.NotifySyncedSeq != metaBefore.NotifySyncedSeq {
+		t.Fatalf("NotifySyncedSeq advanced from %d to %d despite save failure", metaBefore.NotifySyncedSeq, metaAfter.NotifySyncedSeq)
+	}
+	afterFail, err := loadNotifyFeed()
+	if err != nil {
+		t.Fatalf("loadNotifyFeed after save failure: %v", err)
+	}
+	if afterFail.LatestSeq != wantTotal+1 || len(afterFail.Events) != wantTotal+1 || afterFail.Events[len(afterFail.Events)-1].Body != "survived-save-failure" {
+		t.Fatalf("event lost after saveNotifyFeed failure: latest=%d len=%d last=%+v",
+			afterFail.LatestSeq, len(afterFail.Events), afterFail.Events[len(afterFail.Events)-1])
+	}
+}

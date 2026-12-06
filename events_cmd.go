@@ -90,13 +90,12 @@ func (e eventsCmdEnv) ctx() context.Context {
 	return context.Background()
 }
 
-// callerScope derives the backend-trusted caller principal and bead scope from
-// the launcher environment (never from request body).
-func (e eventsCmdEnv) callerScope(by string) (CursorScope, bool) {
-	actor := qmpLocalActor(e.Cfg, e.getenv, by, qmpViaCLI, e.TTY)
+// callerScope derives the launcher-trusted caller principal and bead scope
+// strictly from environment variables (never from caller-supplied --by or
+// request payloads).
+func (e eventsCmdEnv) callerScope() (CursorScope, bool) {
 	ownBead := strings.TrimSpace(e.getenv("QUARTERMASTER_BEAD"))
-	isWorker := actor.Kind == qmpKindWorker || (ownBead != "" && actor.Attestation.Layer == "")
-	if isWorker && ownBead != "" {
+	if ownBead != "" {
 		return CursorScope{
 			PrincipalID: "worker:" + ownBead,
 			Bead:        ownBead,
@@ -105,9 +104,16 @@ func (e eventsCmdEnv) callerScope(by string) (CursorScope, bool) {
 			Sort:        "seq_asc",
 		}, true
 	}
-	principal := "local:" + actor.Kind
-	if actor.Name != "" {
-		principal += ":" + actor.Name
+	layer := strings.TrimSpace(e.getenv(layerEnv))
+	if layer == "" {
+		layer = strings.TrimSpace(e.getenv(layerEnvLegacy))
+	}
+	principal := "local:cli"
+	switch {
+	case layer2Caller(e.getenv):
+		principal = "local:coordinator:exec"
+	case layer == layerDesk:
+		principal = "local:desk"
 	}
 	return CursorScope{
 		PrincipalID: principal,
@@ -164,7 +170,7 @@ func eventsPollOrWaitCmd(e eventsCmdEnv, args []string, wait bool) error {
 	beadFlag := fs.String("bead", "", "filter to one bead")
 	limitFlag := fs.Int("limit", 0, "maximum events per page")
 	jsonFlag := fs.Bool("json", false, "emit JSON")
-	byFlag := fs.String("by", "", "caller claim")
+	_ = fs.String("by", "", "caller claim (ignored for principal isolation)")
 	var timeoutRaw *string
 	if wait {
 		timeoutRaw = fs.String("timeout", eventLogDefaultWait.String(), "maximum time to wait for an event")
@@ -204,7 +210,7 @@ func eventsPollOrWaitCmd(e eventsCmdEnv, args []string, wait bool) error {
 		timeout = d
 	}
 
-	scope, isWorker := e.callerScope(*byFlag)
+	scope, isWorker := e.callerScope()
 	filter := EventFilter{
 		Kinds:     eventsSplitCSV(*kindsRaw),
 		Audiences: eventsSplitCSV(*audienceRaw),
@@ -226,9 +232,9 @@ func eventsPollOrWaitCmd(e eventsCmdEnv, args []string, wait bool) error {
 			Cursor:     cursorStr,
 			Limit:      *limitFlag,
 			FromLatest: wait && cursorStr == "",
-			Now:        e.now(),
 		}
 		if wait {
+			req.NowFn = e.now
 			page, timedOut, werr := waitEventLogScoped(e.ctx(), req, timeout, nil)
 			if werr != nil {
 				return qmpExit(werr, asJSON, e.Stdout)
@@ -241,6 +247,7 @@ func eventsPollOrWaitCmd(e eventsCmdEnv, args []string, wait bool) error {
 			}
 			return nil
 		}
+		req.Now = e.now()
 		page, perr := pollEventLogScoped(req)
 		if perr != nil {
 			return qmpExit(perr, asJSON, e.Stdout)
