@@ -20,12 +20,14 @@ import (
 )
 
 // MCP 2026-07-28 stdio-only adapter with model-independent functional role
-// profiles (read-only observation + qm_ask + qm_milestone).
+// profiles (read-only observation, qm_ask/qm_milestone, and role-scoped
+// proposal/coordination writes).
 //
 // Strictly stdio-only (zero network imports or listeners), stateless core
 // (mandatory server/discover, per-request _meta.io.modelcontextprotocol/*,
-// zero initialize/session state), and permanently omits all operator verbs,
-// qm_run_wait, verifier, inbox-runner, and unexposed mutation tools.
+// zero initialize/session state), and permanently omits all operator verbs
+// (T0: decision.answer, autonomy.*, close --by operator, plan.approve,
+// obligation.report, tap.links), qm_run_wait, verifier, and inbox-runner.
 
 const (
 	mcpProtocolVersion    = "2026-07-28"
@@ -71,7 +73,7 @@ var mcpForbiddenRoles = map[string]bool{
 }
 
 // mcpSpoofedPrivilegeFields are caller-supplied privilege/identity override
-// fields unconditionally rejected on every MCP tool call.
+// fields unconditionally rejected (case-insensitively) on every MCP tool call.
 var mcpSpoofedPrivilegeFields = map[string]bool{
 	"actor":          true,
 	"by":             true,
@@ -82,6 +84,16 @@ var mcpSpoofedPrivilegeFields = map[string]bool{
 	"nonce":          true,
 	"model":          true,
 	"profile":        true,
+}
+
+// mcpForbiddenArgvFields are arbitrary shell/argv execution fields
+// unconditionally rejected (case-insensitively) on every MCP tool call.
+var mcpForbiddenArgvFields = map[string]bool{
+	"argv":    true,
+	"args":    true,
+	"cmd":     true,
+	"command": true,
+	"shell":   true,
 }
 
 // ---------------------------------------------------------------------------
@@ -102,26 +114,35 @@ func (p mcpProfile) allows(tool string) bool {
 }
 
 var (
-	mcpROFleetReadTools = []string{
+	mcpDeskTools = []string{
 		"qm_decision_get",
 		"qm_events_poll",
 		"qm_lease_show",
 		"qm_obligation_list",
+		"qm_run_cancel",
 		"qm_run_get",
 		"qm_run_list",
+		"qm_run_submit",
 		"qm_signal_get",
 		"qm_signal_list",
 	}
-	mcpROCoordinatorTools = []string{
+	mcpCoordinatorTools = []string{
 		"qm_ask",
 		"qm_decision_get",
 		"qm_events_poll",
+		"qm_lease_acquire",
+		"qm_lease_release",
+		"qm_lease_renew",
 		"qm_lease_show",
 		"qm_obligation_list",
+		"qm_run_cancel",
 		"qm_run_get",
 		"qm_run_list",
+		"qm_run_reply",
+		"qm_signal_emit",
 		"qm_signal_get",
 		"qm_signal_list",
+		"qm_tell",
 	}
 	mcpROWorkerTools = []string{
 		"qm_ask",
@@ -135,7 +156,40 @@ var (
 		"qm_signal_get",
 		"qm_signal_list",
 	}
+	mcpMutatingWorkerTools = []string{
+		"qm_ask",
+		"qm_decision_get",
+		"qm_events_poll",
+		"qm_lease_acquire",
+		"qm_lease_release",
+		"qm_lease_renew",
+		"qm_lease_show",
+		"qm_milestone",
+		"qm_obligation_list",
+		"qm_run_get",
+		"qm_run_list",
+		"qm_signal_emit",
+		"qm_signal_get",
+		"qm_signal_list",
+	}
 )
+
+// isMCPReadOnlyWorkerRole reports whether a worker role is strictly read-only
+// (never granted signal_emit or lease_* write tools). Built-in investigator
+// and reviewer remain read-only even if [roles.<name>] sets another brief.
+func isMCPReadOnlyWorkerRole(cfg Config, profileName string) (bool, error) {
+	eff, err := cfg.resolveRole(profileName)
+	if err != nil {
+		return true, err
+	}
+	if profileName == roleInvestigator || profileName == roleReviewer {
+		return true, nil
+	}
+	if eff.Brief == roleInvestigator || eff.Brief == roleReviewer {
+		return true, nil
+	}
+	return false, nil
+}
 
 func makeMCPAllowedSet(names []string) map[string]bool {
 	m := make(map[string]bool, len(names))
@@ -209,7 +263,7 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		if envRole != "" && envRole != mcpProfileCoordinator {
 			return mcpProfile{}, fmt.Errorf("mcp: --profile %s conflicts with QUARTERMASTER_ROLE=%q", mcpProfileCoordinator, envRole)
 		}
-		tools := slices.Clone(mcpROCoordinatorTools)
+		tools := slices.Clone(mcpCoordinatorTools)
 		return mcpProfile{
 			Name:         mcpProfileCoordinator,
 			Kind:         mcpProfileKindCoordinator,
@@ -229,7 +283,7 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		if envRole != "" && envRole != mcpProfileDesk {
 			return mcpProfile{}, fmt.Errorf("mcp: --profile %s conflicts with QUARTERMASTER_ROLE=%q", mcpProfileDesk, envRole)
 		}
-		tools := slices.Clone(mcpROFleetReadTools)
+		tools := slices.Clone(mcpDeskTools)
 		return mcpProfile{
 			Name:         mcpProfileDesk,
 			Kind:         mcpProfileKindDesk,
@@ -240,10 +294,10 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		}, nil
 	}
 
-	// Worker functional role: must be a built-in role or configured [roles.<name>].
-	_, isCustom := cfg.Roles[profileName]
-	if !isBuiltinRole(profileName) && !isCustom {
-		return mcpProfile{}, fmt.Errorf("mcp: unknown profile %q", profileName)
+	// Worker functional role: must be a built-in role or valid configured [roles.<name>].
+	readOnlyWorker, err := isMCPReadOnlyWorkerRole(cfg, profileName)
+	if err != nil {
+		return mcpProfile{}, fmt.Errorf("mcp: %v", err)
 	}
 	if envLayer != "" {
 		return mcpProfile{}, fmt.Errorf("mcp: worker profile %q cannot run under %s=%q", profileName, layerEnv, envLayer)
@@ -259,7 +313,12 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		return mcpProfile{}, fmt.Errorf("mcp: --profile %s requires matching QUARTERMASTER_ROLE=%s", profileName, profileName)
 	}
 
-	tools := slices.Clone(mcpROWorkerTools)
+	var tools []string
+	if readOnlyWorker {
+		tools = slices.Clone(mcpROWorkerTools)
+	} else {
+		tools = slices.Clone(mcpMutatingWorkerTools)
+	}
 	return mcpProfile{
 		Name:         profileName,
 		Kind:         mcpProfileKindWorker,
@@ -344,6 +403,8 @@ var (
 	errMCPInvalidJSON          = errors.New("invalid JSON")
 	errMCPDuplicateEnvelopeKey = errors.New("duplicate JSON key in request envelope")
 	errMCPDuplicateParamsKey   = errors.New("duplicate JSON key in request parameters")
+	errMCPNullEnvelope         = errors.New("JSON string or key in request envelope must not contain NUL or invalid UTF-8")
+	errMCPNullParams           = errors.New("JSON string or key in request parameters must not contain NUL or invalid UTF-8")
 	errMCPDepthExceeded        = errors.New("JSON nesting depth exceeded")
 	errMCPBatchUnsupported     = errors.New("JSON-RPC batch requests are not supported")
 )
@@ -375,6 +436,15 @@ func walkStrictJSONValue(dec *json.Decoder, depth, maxDepth int) error {
 	if err != nil {
 		return errMCPInvalidJSON
 	}
+	if s, ok := tok.(string); ok {
+		if !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0 {
+			if depth <= 1 {
+				return errMCPNullEnvelope
+			}
+			return errMCPNullParams
+		}
+		return nil
+	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
 		return nil
@@ -393,6 +463,12 @@ func walkStrictJSONValue(dec *json.Decoder, depth, maxDepth int) error {
 			key, ok := kTok.(string)
 			if !ok {
 				return errMCPInvalidJSON
+			}
+			if !utf8.ValidString(key) || strings.IndexByte(key, 0) >= 0 {
+				if depth == 0 {
+					return errMCPNullEnvelope
+				}
+				return errMCPNullParams
 			}
 			if _, dup := seen[key]; dup {
 				if depth == 0 {
@@ -478,6 +554,8 @@ type mcpServerConfig struct {
 	CardEnv             cardEnv
 	BeadShow            func(id string) (Bead, error)
 	BeadList            func() ([]Bead, error)
+	MessageEnv          *messageEnv
+	WakeDesk            func(at time.Time) bool
 	JournalScopeDenied  func(bead, tool, detail string)
 	Recheck             func(ctx context.Context, p mcpProfile) error
 }
@@ -494,9 +572,12 @@ type mcpServer struct {
 	cardEnv             cardEnv
 	beadShow            func(id string) (Bead, error)
 	beadList            func() ([]Bead, error)
+	messageEnv          messageEnv
+	wakeDesk            func(at time.Time) bool
 	journalScopeDenied  func(bead, tool, detail string)
 	recheck             func(ctx context.Context, p mcpProfile) error
 	toolDefs            []mcpToolDef
+	toolAllowedKeys     map[string]map[string]bool
 }
 
 func mcpServerVersion() string {
@@ -567,6 +648,48 @@ func newMCPServer(sc mcpServerConfig) (*mcpServer, error) {
 	slices.Sort(profile.AllowedTools)
 	profile.allowedSet = makeMCPAllowedSet(profile.AllowedTools)
 
+	var msgEnv messageEnv
+	if sc.MessageEnv != nil {
+		msgEnv = *sc.MessageEnv
+		if msgEnv.now == nil {
+			msgEnv.now = nowFn
+		}
+		if msgEnv.show == nil {
+			msgEnv.show = beadShow
+		}
+		if msgEnv.getenv == nil {
+			msgEnv.getenv = getenv
+		}
+		if msgEnv.logf == nil {
+			msgEnv.logf = func(string, ...any) {}
+		}
+	} else {
+		h := Herdr{}.on(sc.Cfg.coordSocket())
+		msgEnv = messageEnv{
+			cfg:      sc.Cfg,
+			now:      nowFn,
+			show:     beadShow,
+			getenv:   getenv,
+			agentFor: agentOn(sc.Cfg, h),
+			typeInto: func(host, pane, text string) error { return sc.Cfg.herdrOn(h, host).Prompt(pane, text) },
+			enforce:  sc.Cfg.enforce,
+			note:     Beads{}.Note,
+			logf:     func(string, ...any) {},
+		}
+	}
+	wakeDesk := sc.WakeDesk
+	if wakeDesk == nil && sc.StateDir == "" && sc.Cfg.Delegated() {
+		cfgCopy := sc.Cfg
+		wakeDesk = func(at time.Time) bool {
+			h := Herdr{}.on(cfgCopy.coordSocket())
+			agents, err := h.Agents()
+			if err != nil {
+				return false
+			}
+			return wakeDeskSession(cfgCopy, agents, at)
+		}
+	}
+
 	s := &mcpServer{
 		cfg:                 sc.Cfg,
 		profile:             profile,
@@ -579,11 +702,27 @@ func newMCPServer(sc mcpServerConfig) (*mcpServer, error) {
 		cardEnv:             ce,
 		beadShow:            beadShow,
 		beadList:            beadList,
+		messageEnv:          msgEnv,
+		wakeDesk:            wakeDesk,
 		journalScopeDenied:  journalDenied,
 		recheck:             sc.Recheck,
 	}
 	s.toolDefs = buildMCPToolDefs(profile)
+	s.toolAllowedKeys = buildMCPToolAllowedKeys(s.toolDefs)
 	return s, nil
+}
+
+func buildMCPToolAllowedKeys(defs []mcpToolDef) map[string]map[string]bool {
+	out := make(map[string]map[string]bool, len(defs))
+	for _, td := range defs {
+		props, _ := td.InputSchema["properties"].(map[string]any)
+		keys := make(map[string]bool, len(props))
+		for k := range props {
+			keys[k] = true
+		}
+		out[td.Name] = keys
+	}
+	return out
 }
 
 func (s *mcpServer) now() time.Time {
@@ -748,10 +887,10 @@ func (s *mcpServer) HandleLine(ctx context.Context, line []byte) ([]byte, bool) 
 			return s.encodeError(json.RawMessage("null"), mcpErrInvalidRequest, err.Error(), nil), true
 		case errors.Is(err, errMCPDepthExceeded):
 			return s.encodeError(json.RawMessage("null"), mcpErrInvalidRequest, err.Error(), nil), true
-		case errors.Is(err, errMCPDuplicateEnvelopeKey):
+		case errors.Is(err, errMCPDuplicateEnvelopeKey), errors.Is(err, errMCPNullEnvelope):
 			return s.encodeError(json.RawMessage("null"), mcpErrInvalidRequest, err.Error(), nil), true
-		case errors.Is(err, errMCPDuplicateParamsKey):
-			// Best-effort ID extraction for duplicate keys inside params/arguments.
+		case errors.Is(err, errMCPDuplicateParamsKey), errors.Is(err, errMCPNullParams):
+			// Best-effort ID extraction for malformed keys/strings inside params/arguments.
 			id := extractBestEffortID(line)
 			return s.encodeError(id, mcpErrInvalidParams, err.Error(), nil), true
 		default:
@@ -997,11 +1136,24 @@ func parseMCPToolCallParams(params map[string]json.RawMessage) (string, json.Raw
 		return "", nil, nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "arguments must be a JSON object"}
 	}
 	for _, k := range sortedMapKeys(argKeys) {
-		if mcpSpoofedPrivilegeFields[k] {
+		lower := strings.ToLower(k)
+		if mcpSpoofedPrivilegeFields[lower] {
+			reason := "actor_is_channel_derived"
+			switch lower {
+			case "scope", "class_override", "nonce", "model", "profile":
+				reason = "forbidden_privilege_field"
+			}
 			return "", nil, nil, &mcpRPCError{
 				Code:    mcpErrInvalidParams,
 				Message: fmt.Sprintf("%q is derived from launcher environment and cannot be supplied by caller", k),
-				Data:    map[string]any{"field": k, "reason": "actor_is_channel_derived"},
+				Data:    map[string]any{"field": k, "reason": reason},
+			}
+		}
+		if mcpForbiddenArgvFields[lower] {
+			return "", nil, nil, &mcpRPCError{
+				Code:    mcpErrInvalidParams,
+				Message: fmt.Sprintf("%q is forbidden; arbitrary shell/argv execution is not permitted on MCP", k),
+				Data:    map[string]any{"field": k, "reason": "arbitrary_argv_forbidden"},
 			}
 		}
 		if bytes.Equal(bytes.TrimSpace(argKeys[k]), []byte("null")) {
@@ -1020,7 +1172,10 @@ func (s *mcpServer) recheckCallAuthorization(ctx context.Context) *qmpError {
 	if err != nil {
 		return qmpErr(qmpNotAuthorized, map[string]any{"reason": "launcher_profile_revoked"}, "caller authorization failed")
 	}
-	if rechecked.PrincipalID != s.profile.PrincipalID || rechecked.BeadScope != s.profile.BeadScope || rechecked.Kind != s.profile.Kind {
+	if rechecked.PrincipalID != s.profile.PrincipalID ||
+		rechecked.BeadScope != s.profile.BeadScope ||
+		rechecked.Kind != s.profile.Kind ||
+		!slices.Equal(rechecked.AllowedTools, s.profile.AllowedTools) {
 		return qmpErr(qmpNotAuthorized, map[string]any{"reason": "launcher_scope_changed"}, "caller scope changed; restart session")
 	}
 	if s.recheck != nil {
@@ -1122,6 +1277,19 @@ func (s *mcpServer) dispatchTool(ctx context.Context, name string, raw json.RawM
 	if !s.profile.allows(name) {
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: fmt.Sprintf("Unknown tool: %s", name)}, nil
 	}
+	// Enforce exact-case top-level argument keys against the closed tool schema
+	// so case-variant keys (e.g. "Goal" vs "goal") cannot bypass strict decoding.
+	if allowed := s.toolAllowedKeys[name]; allowed != nil {
+		for _, k := range sortedMapKeys(keys) {
+			if !allowed[k] {
+				return nil, &mcpRPCError{
+					Code:    mcpErrInvalidParams,
+					Message: fmt.Sprintf("unknown parameter %q for tool %s", k, name),
+					Data:    map[string]any{"field": k, "reason": "unknown_field"},
+				}, nil
+			}
+		}
+	}
 	switch name {
 	case "qm_run_get":
 		return s.toolRunGet(raw, keys)
@@ -1143,6 +1311,22 @@ func (s *mcpServer) dispatchTool(ctx context.Context, name string, raw json.RawM
 		return s.toolAsk(raw, keys)
 	case "qm_milestone":
 		return s.toolMilestone(raw, keys)
+	case "qm_run_submit":
+		return s.toolRunSubmit(ctx, raw, keys)
+	case "qm_run_cancel":
+		return s.toolRunCancel(ctx, raw, keys)
+	case "qm_run_reply":
+		return s.toolRunReply(raw, keys)
+	case "qm_tell":
+		return s.toolTell(raw, keys)
+	case "qm_signal_emit":
+		return s.toolSignalEmit(raw, keys)
+	case "qm_lease_acquire":
+		return s.toolLeaseAcquire(raw, keys)
+	case "qm_lease_renew":
+		return s.toolLeaseRenew(raw, keys)
+	case "qm_lease_release":
+		return s.toolLeaseRelease(raw, keys)
 	default:
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: fmt.Sprintf("Unknown tool: %s", name)}, nil
 	}
@@ -2307,11 +2491,1339 @@ func (s *mcpServer) toolMilestone(raw json.RawMessage, keys map[string]json.RawM
 		return nil, nil, mapCardWriteError(err)
 	}
 	red := newRedactionTracker(WorkProjectionAgent)
-	rec.Summary = red.scrubText(rec.Summary)
+	rec = scrubMilestoneRecord(rec, red)
 	return mcpMilestoneResult{
 		V:          qmpVersion,
 		Kind:       "milestone",
 		Milestone:  rec,
+		Redactions: red.list(),
+	}, nil, nil
+}
+
+func scrubMilestoneRecord(rec MilestoneRecord, red *redactionTracker) MilestoneRecord {
+	rec.Summary = red.scrubText(rec.Summary)
+	if rec.Evidence != nil {
+		ev := *rec.Evidence
+		ev.PRURL = scrubOptionalURL(ev.PRURL, red)
+		ev.RunURL = scrubOptionalURL(ev.RunURL, red)
+		if len(ev.Links) > 0 {
+			clean := make([]CardLink, 0, len(ev.Links))
+			for _, l := range ev.Links {
+				if su := scrubOptionalURL(l.URL, red); su != "" {
+					clean = append(clean, CardLink{Label: red.scrubText(l.Label), URL: su})
+				}
+			}
+			ev.Links = clean
+		}
+		rec.Evidence = &ev
+	}
+	return rec
+}
+
+// ---------------------------------------------------------------------------
+// Stage T4-Write Shared Identity, Scoping, and Redaction Helpers
+
+func (s *mcpServer) coordinatorActorName() string {
+	if !s.cfg.isOperator(coordinatorExecActor) {
+		return coordinatorExecActor
+	}
+	return qmpKindCoordinator
+}
+
+func (s *mcpServer) workCaller() WorkCaller {
+	switch s.profile.Kind {
+	case mcpProfileKindDesk:
+		return WorkCaller{
+			PrincipalID: s.profile.PrincipalID,
+			ActorKind:   qmpKindDesk,
+			ActorName:   qmpKindDesk,
+			Role:        mcpProfileDesk,
+		}
+	case mcpProfileKindCoordinator:
+		return WorkCaller{
+			PrincipalID: s.profile.PrincipalID,
+			ActorKind:   qmpKindCoordinator,
+			ActorName:   s.coordinatorActorName(),
+			Role:        mcpProfileCoordinator,
+		}
+	default:
+		return WorkCaller{
+			PrincipalID: s.profile.PrincipalID,
+			ActorKind:   qmpKindWorker,
+			ActorName:   qmpKindWorker,
+			BeadScope:   s.profile.BeadScope,
+			Role:        s.profile.Name,
+		}
+	}
+}
+
+func (s *mcpServer) workWriteOptions(ctx context.Context) WorkWriteOptions {
+	return WorkWriteOptions{
+		StateDir:            s.stateDir,
+		Now:                 s.nowFn,
+		InstallationLineage: s.installationLineage,
+		Caller:              s.workCaller(),
+		Authorize: func(WorkCaller, string, string) error {
+			if err := s.recheckCallAuthorization(ctx); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
+}
+
+func (s *mcpServer) mcpActor() qmpActor {
+	layer := strings.TrimSpace(s.getenv(layerEnv))
+	if layer == "" {
+		layer = strings.TrimSpace(s.getenv(layerEnvLegacy))
+	}
+	att := qmpAttestation{
+		Level:   qmpAttestAgent,
+		Via:     qmpViaMCP,
+		Layer:   layer,
+		Harness: qmpHarnessVars(s.getenv),
+		Pane:    strings.TrimSpace(s.getenv("HERDR_PANE_ID")),
+		Role:    s.profile.Name,
+	}
+	switch s.profile.Kind {
+	case mcpProfileKindCoordinator:
+		return qmpActor{Kind: qmpKindCoordinator, Name: s.coordinatorActorName(), Attestation: att}
+	case mcpProfileKindDesk:
+		att.Relayed = true
+		return qmpActor{Kind: qmpKindDesk, Name: qmpKindDesk, Attestation: att}
+	default:
+		return qmpActor{Kind: qmpKindWorker, Bead: s.profile.BeadScope, Attestation: att}
+	}
+}
+
+func (s *mcpServer) checkWriteStateDir() (string, error) {
+	live := filepath.Clean(stateDir())
+	if s.stateDir == "" {
+		return live, nil
+	}
+	want := filepath.Clean(s.stateDir)
+	if want != live {
+		return "", qmpErr(qmpUnavailable, map[string]any{"reason": "state_dir_mismatch"},
+			"write state directory must match active QUARTERMASTER_STATE_DIR")
+	}
+	return live, nil
+}
+
+// scopedMCPKey derives a principal-, lineage-, family-, and case-scoped 64-char
+// internal key matching qmpKeyRE so distinct MCP principals, CLI callers, and
+// case-variant keys never collide or leak foreign IDs in native qmpIdempotent
+// stores.
+func (s *mcpServer) scopedMCPKey(stateRoot, family, clientKey string) (string, error) {
+	if clientKey == "" {
+		return "", nil
+	}
+	lineage := s.installationLineage
+	if lineage == "" {
+		if err := ensurePrivateDir(stateRoot); err != nil {
+			return "", qmpErr(qmpUnavailable, map[string]any{"reason": "state_dir_unwritable"}, "state directory could not be prepared")
+		}
+		var err error
+		lineage, err = WorkInstallationLineage(stateRoot)
+		if err != nil {
+			return "", err
+		}
+	}
+	h := WorkScopedKeyHash(lineage, s.profile.PrincipalID, family, clientKey)
+	return "mk-" + h[:61], nil
+}
+
+func sanitizeMCPKeyConflict(op, clientKey string, err error) error {
+	if qe, ok := asQMPError(err); ok && qe.Code == qmpKeyConflict {
+		return qmpErr(qmpKeyConflict,
+			map[string]any{"op": op, "key": clientKey},
+			"idempotency key %q is already bound to a different %s payload; mint a new key", clientKey, op)
+	}
+	return err
+}
+
+// inspectRunCreator strictly reads only a run's immutable spec.json or job.json
+// using checkStrictRunDir + readRegularFileStrict (refusing symlinks, special
+// files, and oversized specs without creating files or reading events.jsonl),
+// returning (creator, exists, err).
+func inspectRunCreator(stateRoot string, ref WorkRunRef) (string, bool, error) {
+	var storeDir, runDir, specPath, relFile string
+	switch ref.Store {
+	case WorkRunStoreDelegations:
+		storeDir = filepath.Join(stateRoot, "delegations")
+		runDir = filepath.Join(storeDir, ref.NativeID)
+		specPath = filepath.Join(runDir, "spec.json")
+		relFile = filepath.Join(ref.NativeID, "spec.json")
+	case WorkRunStoreJobs:
+		storeDir = filepath.Join(stateRoot, "jobs")
+		runDir = filepath.Join(storeDir, ref.NativeID)
+		specPath = filepath.Join(runDir, "job.json")
+		relFile = filepath.Join(ref.NativeID, "job.json")
+	default:
+		return "", false, nil
+	}
+
+	storeExists, err := checkStrictRunDir(storeDir, ref.Store, ref.CanonicalID, ref.NativeID)
+	if err != nil {
+		return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run store directory is corrupt or non-directory")
+	}
+	if !storeExists {
+		return "", false, nil
+	}
+	dirExists, err := checkStrictRunDir(runDir, ref.Store, ref.CanonicalID, ref.NativeID)
+	if err != nil {
+		return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run directory is corrupt or non-directory")
+	}
+	if !dirExists {
+		return "", false, nil
+	}
+	b, specExists, err := readRegularFileStrict(specPath, workRunMaxSpecBytes, ref.Store, ref.CanonicalID, ref.NativeID, relFile)
+	if err != nil {
+		return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification could not be read")
+	}
+	if !specExists {
+		return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification is missing")
+	}
+
+	switch ref.Store {
+	case WorkRunStoreDelegations:
+		var spec DelegationSpec
+		if json.Unmarshal(b, &spec) != nil || spec.Version != delegationSchemaVersion || spec.ID != ref.NativeID {
+			return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification is corrupt")
+		}
+		return strings.TrimSpace(spec.CreatedBy), true, nil
+	case WorkRunStoreJobs:
+		var spec JobSpec
+		if json.Unmarshal(b, &spec) != nil || spec.Version != jobSchemaVersion || spec.ID != ref.NativeID {
+			return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification is corrupt")
+		}
+		if digest, derr := spec.digest(); derr != nil || digest != ref.NativeID {
+			return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification digest mismatch")
+		}
+		return strings.TrimSpace(spec.Request.By), true, nil
+	default:
+		return "", false, nil
+	}
+}
+
+func isMCPOperatorCreator(cfg Config, creator string) bool {
+	creator = strings.TrimSpace(creator)
+	if creator == "" {
+		return false
+	}
+	if cfg.isOperator(creator) {
+		return true
+	}
+	for _, op := range []string{defaultOperatorName, "operator", legacyOperatorAlias, cfg.operatorName(), strings.TrimSpace(cfg.Operator)} {
+		if op != "" && strings.EqualFold(creator, op) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateNoNullArrayElements(raw json.RawMessage, field string) *mcpRPCError {
+	var elems []json.RawMessage
+	if err := json.Unmarshal(raw, &elems); err != nil {
+		return &mcpRPCError{Code: mcpErrInvalidParams, Message: fmt.Sprintf("%s must be an array", field)}
+	}
+	for i, el := range elems {
+		if bytes.Equal(bytes.TrimSpace(el), []byte("null")) {
+			return &mcpRPCError{
+				Code:    mcpErrInvalidParams,
+				Message: fmt.Sprintf("parameter %q must not contain null", fmt.Sprintf("%s[%d]", field, i)),
+				Data:    map[string]any{"field": fmt.Sprintf("%s[%d]", field, i)},
+			}
+		}
+	}
+	return nil
+}
+
+func validateExactNestedObject(raw json.RawMessage, allowed map[string]bool, prefix string, allowBy bool) *mcpRPCError {
+	if !isJSONObjectRaw(raw) {
+		return &mcpRPCError{Code: mcpErrInvalidParams, Message: fmt.Sprintf("%s must be a JSON object", prefix)}
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return &mcpRPCError{Code: mcpErrInvalidParams, Message: fmt.Sprintf("%s must be a JSON object", prefix)}
+	}
+	for _, k := range sortedMapKeys(m) {
+		lower := strings.ToLower(k)
+		if mcpSpoofedPrivilegeFields[lower] && !(allowBy && k == "by") {
+			reason := "actor_is_channel_derived"
+			switch lower {
+			case "scope", "class_override", "nonce", "model", "profile":
+				reason = "forbidden_privilege_field"
+			}
+			return &mcpRPCError{
+				Code:    mcpErrInvalidParams,
+				Message: fmt.Sprintf("%q is derived from launcher environment and cannot be supplied by caller", prefix+"."+k),
+				Data:    map[string]any{"field": prefix + "." + k, "reason": reason},
+			}
+		}
+		if mcpForbiddenArgvFields[lower] {
+			return &mcpRPCError{
+				Code:    mcpErrInvalidParams,
+				Message: fmt.Sprintf("%q is forbidden; arbitrary shell/argv execution is not permitted on MCP", prefix+"."+k),
+				Data:    map[string]any{"field": prefix + "." + k, "reason": "arbitrary_argv_forbidden"},
+			}
+		}
+		if !allowed[k] {
+			return &mcpRPCError{
+				Code:    mcpErrInvalidParams,
+				Message: fmt.Sprintf("unknown field %q", prefix+"."+k),
+				Data:    map[string]any{"field": prefix + "." + k, "reason": "unknown_field"},
+			}
+		}
+		if bytes.Equal(bytes.TrimSpace(m[k]), []byte("null")) {
+			return &mcpRPCError{
+				Code:    mcpErrInvalidParams,
+				Message: fmt.Sprintf("parameter %q must not be null", prefix+"."+k),
+				Data:    map[string]any{"field": prefix + "." + k},
+			}
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// 11. qm_run_submit (desk profile only; L1 bounded goal + single-target STATUS)
+
+func (s *mcpServer) toolRunSubmit(ctx context.Context, raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
+	if s.profile.Kind != mcpProfileKindDesk {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "Unknown tool: qm_run_submit"}, nil
+	}
+	var in struct {
+		V              *int   `json:"v"`
+		IdempotencyKey string `json:"idempotency_key"`
+		CorrelationTag string `json:"correlation_tag"`
+		Kind           string `json:"kind"`
+		Goal           string `json:"goal"`
+		Bead           string `json:"bead"`
+		Verb           string `json:"verb"`
+		Target         string `json:"target"`
+		Why            string `json:"why"`
+	}
+	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
+		return nil, rpcErr, nil
+	}
+	if _, ok := keys["kind"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"kind\""}, nil
+	}
+	if err := checkMCPArgVersion(in.V); err != nil {
+		return nil, nil, err
+	}
+
+	kind := strings.TrimSpace(in.Kind)
+	switch kind {
+	case WorkRunKindGoal:
+		for _, f := range []string{"verb", "target", "why"} {
+			if _, ok := keys[f]; ok {
+				return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": f, "reason": "unknown_field"},
+					"field %q is not permitted for kind=goal", f)
+			}
+		}
+	case WorkRunKindVerb:
+		// Surface canonical answer_forbidden / arbitrary_argv_forbidden before
+		// cross-kind field errors, matching L1 DecodeWorkSubmitRequestJSON.
+		if err := checkForbiddenVerbSyntax(in.Verb); err != nil {
+			return nil, nil, err
+		}
+		for _, f := range []string{"goal", "bead"} {
+			if _, ok := keys[f]; ok {
+				return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": f, "reason": "unknown_field"},
+					"field %q is not permitted for kind=verb", f)
+			}
+		}
+	}
+
+	req := WorkSubmitRequest{
+		V:              qmpVersion,
+		Op:             WorkOpRunSubmit,
+		IdempotencyKey: in.IdempotencyKey,
+		CorrelationTag: in.CorrelationTag,
+		Kind:           kind,
+		Goal:           in.Goal,
+		Bead:           in.Bead,
+		Verb:           in.Verb,
+		Target:         in.Target,
+		Why:            in.Why,
+	}
+	env, err := SubmitWorkRun(req, s.workWriteOptions(ctx))
+	if err != nil {
+		return nil, nil, err
+	}
+	return env, nil, nil
+}
+
+// ---------------------------------------------------------------------------
+// 12. qm_run_cancel (desk [own runs only] and coordinator [non-operator runs];
+// canonical run_id only; pre-admission queued-only cancel via L1)
+
+func (s *mcpServer) toolRunCancel(ctx context.Context, raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
+	if s.profile.Kind != mcpProfileKindDesk && s.profile.Kind != mcpProfileKindCoordinator {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "Unknown tool: qm_run_cancel"}, nil
+	}
+	var in struct {
+		V              *int   `json:"v"`
+		IdempotencyKey string `json:"idempotency_key"`
+		CorrelationTag string `json:"correlation_tag"`
+		TargetKind     string `json:"target_kind"`
+		RunID          string `json:"run_id"`
+		TargetID       string `json:"target_id"`
+		Reason         string `json:"reason"`
+	}
+	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
+		return nil, rpcErr, nil
+	}
+	_, hasRunID := keys["run_id"]
+	_, hasTargetID := keys["target_id"]
+	if !hasRunID && !hasTargetID {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"run_id\" (or \"target_id\")"}, nil
+	}
+	if hasRunID && hasTargetID {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "provide either \"run_id\" or \"target_id\", not both"}, nil
+	}
+	if err := checkMCPArgVersion(in.V); err != nil {
+		return nil, nil, err
+	}
+	if _, err := validateWorkClientKey("correlation_tag", in.CorrelationTag, false); err != nil {
+		return nil, nil, err
+	}
+	if strings.TrimSpace(in.IdempotencyKey) != "" {
+		if _, err := validateWorkClientKey("idempotency_key", in.IdempotencyKey, true); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	targetKind := WorkCancelTargetRun
+	if _, hasKind := keys["target_kind"]; hasKind {
+		targetKind = strings.TrimSpace(in.TargetKind)
+	}
+	if err := validateCancelTargetKind(targetKind); err != nil {
+		return nil, nil, err
+	}
+
+	rawID := in.RunID
+	if hasTargetID {
+		rawID = in.TargetID
+	}
+	// Canonical run_id ONLY on MCP (bare legacy dlg-* / 64-hex and short prefixes refused).
+	ref, err := ParseCanonicalRunID(rawID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ref.Store == WorkRunStoreAuthoritative {
+		return nil, nil, qmpErr(qmpUnsupportedAuthority,
+			map[string]any{"run_id": ref.CanonicalID, "required_authority": "authoritative_v2"},
+			"authoritative run store is not enabled on this build")
+	}
+	if _, err := validateWorkClientKey("idempotency_key", in.IdempotencyKey, true); err != nil {
+		return nil, nil, err
+	}
+	if _, err := qmpText("reason", strings.TrimSpace(in.Reason), delegationMaxTextRunes); err != nil {
+		return nil, nil, err
+	}
+
+	stateRoot, err := s.checkWriteStateDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	creator, exists, err := inspectRunCreator(stateRoot, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	if exists {
+		switch s.profile.Kind {
+		case mcpProfileKindDesk:
+			if creator != qmpKindDesk {
+				s.journalScopeDenied("", "qm_run_cancel", "non-desk run cancel refused")
+				return nil, nil, qmpErr(qmpNotAuthorized, map[string]any{"reason": "not_run_owner"},
+					"desk profile may only cancel its own runs")
+			}
+		case mcpProfileKindCoordinator:
+			if isMCPOperatorCreator(s.cfg, creator) {
+				s.journalScopeDenied("", "qm_run_cancel", "operator run cancel refused")
+				return nil, nil, qmpErr(qmpNotAuthorized, map[string]any{"reason": "operator_run_protected"},
+					"coordinator profile cannot cancel operator-created runs")
+			}
+		}
+	}
+
+	env, err := CancelWorkRun(WorkCancelRequest{
+		V:              qmpVersion,
+		Op:             WorkOpRunCancel,
+		IdempotencyKey: in.IdempotencyKey,
+		CorrelationTag: in.CorrelationTag,
+		TargetKind:     WorkCancelTargetRun,
+		TargetID:       ref.CanonicalID,
+		Reason:         in.Reason,
+	}, s.workWriteOptions(ctx))
+	if err != nil {
+		return nil, nil, err
+	}
+	return env, nil, nil
+}
+
+// ---------------------------------------------------------------------------
+// 13. qm_run_reply (coordinator profile only; canonical run-g-* only)
+
+type mcpRunReplyEnvelope struct {
+	V              int              `json:"v"`
+	Kind           string           `json:"kind"`
+	AuthorityGrade string           `json:"authority_grade"`
+	RunID          string           `json:"run_id"`
+	State          string           `json:"state"`
+	Terminal       bool             `json:"terminal"`
+	Deduped        bool             `json:"deduped"`
+	DeskEvent      string           `json:"desk_event,omitempty"`
+	WokeDesk       bool             `json:"woke_desk,omitempty"`
+	Run            *WorkRunEnvelope `json:"run"`
+	Redactions     []string         `json:"redactions"`
+}
+
+var (
+	mcpRunResultAllowedKeys = map[string]bool{
+		"outcome":         true,
+		"summary":         true,
+		"beads":           true,
+		"changes":         true,
+		"artifacts":       true,
+		"open_decisions":  true,
+		"nothing_changed": true,
+		"next":            true,
+		"error":           true,
+		"verified":        true,
+	}
+	mcpRunChangeAllowedKeys = map[string]bool{
+		"kind":   true,
+		"url":    true,
+		"state":  true,
+		"head":   true,
+		"source": true,
+	}
+	mcpRunArtifactAllowedKeys = map[string]bool{
+		"path":   true,
+		"sha256": true,
+	}
+	mcpRunVerificationAllowedKeys = map[string]bool{
+		"field": true,
+		"by":    true,
+		"at":    true,
+	}
+)
+
+func validateMCPRunResultRaw(raw json.RawMessage) *mcpRPCError {
+	if rpcErr := validateExactNestedObject(raw, mcpRunResultAllowedKeys, "result", false); rpcErr != nil {
+		return rpcErr
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return &mcpRPCError{Code: mcpErrInvalidParams, Message: "result must be a JSON object"}
+	}
+	checkArrayObjs := func(field string, allowed map[string]bool, allowBy bool) *mcpRPCError {
+		arrRaw, ok := fields[field]
+		if !ok {
+			return nil
+		}
+		var elems []json.RawMessage
+		if err := json.Unmarshal(arrRaw, &elems); err != nil {
+			return &mcpRPCError{Code: mcpErrInvalidParams, Message: fmt.Sprintf("result.%s must be an array", field)}
+		}
+		for i, elem := range elems {
+			if rpcErr := validateExactNestedObject(elem, allowed, fmt.Sprintf("result.%s[%d]", field, i), allowBy); rpcErr != nil {
+				return rpcErr
+			}
+		}
+		return nil
+	}
+	for _, strArrField := range []string{"beads", "open_decisions", "next"} {
+		if arrRaw, ok := fields[strArrField]; ok {
+			if rpcErr := validateNoNullArrayElements(arrRaw, "result."+strArrField); rpcErr != nil {
+				return rpcErr
+			}
+		}
+	}
+	if rpcErr := checkArrayObjs("changes", mcpRunChangeAllowedKeys, false); rpcErr != nil {
+		return rpcErr
+	}
+	if rpcErr := checkArrayObjs("artifacts", mcpRunArtifactAllowedKeys, false); rpcErr != nil {
+		return rpcErr
+	}
+	if rpcErr := checkArrayObjs("verified", mcpRunVerificationAllowedKeys, true); rpcErr != nil {
+		return rpcErr
+	}
+	return nil
+}
+
+func (s *mcpServer) toolRunReply(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
+	if s.profile.Kind != mcpProfileKindCoordinator {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "Unknown tool: qm_run_reply"}, nil
+	}
+	var in struct {
+		V       *int            `json:"v"`
+		RunID   string          `json:"run_id"`
+		Status  string          `json:"status"`
+		Summary string          `json:"summary"`
+		Beads   []string        `json:"beads"`
+		Error   string          `json:"error"`
+		Result  json.RawMessage `json:"result"`
+	}
+	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
+		return nil, rpcErr, nil
+	}
+	if _, ok := keys["run_id"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"run_id\""}, nil
+	}
+	_, hasStatus := keys["status"]
+	_, hasResult := keys["result"]
+	if !hasStatus && !hasResult {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "provide \"status\" or \"result\""}, nil
+	}
+	if hasResult {
+		if rpcErr := validateMCPRunResultRaw(in.Result); rpcErr != nil {
+			return nil, rpcErr, nil
+		}
+	}
+	if beadsRaw, hasBeads := keys["beads"]; hasBeads {
+		if rpcErr := validateNoNullArrayElements(beadsRaw, "beads"); rpcErr != nil {
+			return nil, rpcErr, nil
+		}
+	}
+	if err := checkMCPArgVersion(in.V); err != nil {
+		return nil, nil, err
+	}
+
+	ref, err := ParseCanonicalRunID(in.RunID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ref.Store == WorkRunStoreAuthoritative {
+		return nil, nil, qmpErr(qmpUnsupportedAuthority,
+			map[string]any{"run_id": ref.CanonicalID, "required_authority": "authoritative_v2"},
+			"authoritative run store is not enabled on this build")
+	}
+	if ref.Store != WorkRunStoreDelegations {
+		return nil, nil, qmpErr(qmpInvalidRequest,
+			map[string]any{"field": "run_id", "reason": "goal_run_required"},
+			"qm_run_reply applies to goal runs (run-g-*) only")
+	}
+
+	if _, err := s.checkWriteStateDir(); err != nil {
+		return nil, nil, err
+	}
+
+	// Strictly verify existence and non-corrupt store state before any write.
+	if _, err := GetRunCanonical(ref.CanonicalID, s.workRunOptions()); err != nil {
+		return nil, nil, err
+	}
+	cur, err := GetDelegation(ref.NativeID)
+	if err != nil {
+		return nil, nil, mapDelegationWriteError(ref.CanonicalID, Delegation{}, err)
+	}
+
+	st := strings.ToLower(strings.TrimSpace(in.Status))
+	actor := s.coordinatorActorName()
+	now := s.now()
+
+	if st == "canceled" || st == "cancelled" {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "status", "redirect_operation": "run.cancel"},
+			"use qm_run_cancel to cancel a queued run")
+	}
+	if st == "failed" {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "status", "allowed": []string{DelegationParked, DelegationDone, DelegationBlocked, DelegationNeedsTJ}},
+			"reply status failed is not valid; use blocked or needs_tj")
+	}
+
+	var (
+		d  Delegation
+		ev *DeskEvent
+	)
+	if hasResult {
+		for _, f := range []string{"summary", "beads", "error"} {
+			if _, ok := keys[f]; ok {
+				return nil, nil, rejectReply(cur, runResultInvalid(f, "%s goes inside result, not beside it", f), st, actor, false)
+			}
+		}
+		if st != "" && !delegationTerminal(st) {
+			return nil, nil, rejectReply(cur, qmpErr(qmpInvalidRequest,
+				map[string]any{"field": "status", "allowed": []string{DelegationDone, DelegationBlocked, DelegationNeedsTJ}},
+				"result is for done, blocked, or needs_tj, not %q", st), st, actor, false)
+		}
+		var res RunResult
+		if rpcErr := decodeClosedArgs(in.Result, &res); rpcErr != nil {
+			return nil, rpcErr, nil
+		}
+		if st != "" && strings.ToLower(strings.TrimSpace(res.Outcome)) != st {
+			return nil, nil, rejectReply(cur, qmpErr(qmpInvalidRequest,
+				map[string]any{"field": "outcome", "status": st},
+				"status %s differs from result.outcome %s", st, runQuote(res.Outcome)), st, actor, false)
+		}
+		res, err = normalizeRunResult(res)
+		if err != nil {
+			return nil, nil, rejectReply(cur, err, st, actor, false)
+		}
+		for i, ch := range res.Changes {
+			if err := validateMCPSafeEvidenceURL(fmt.Sprintf("result.changes[%d].url", i), ch.URL); err != nil {
+				return nil, nil, rejectReply(cur, err, st, actor, false)
+			}
+		}
+		if err := checkRunResultFloors(res); err != nil {
+			return nil, nil, rejectReply(cur, err, st, actor, false)
+		}
+		d, err = ReplyDelegation(ref.NativeID, DelegationReply{State: res.Outcome, Result: &res, By: actor}, now, deskReplyHook(now, &ev))
+		if err != nil {
+			return nil, nil, mapDelegationWriteError(ref.CanonicalID, d, err)
+		}
+	} else {
+		switch st {
+		case DelegationParked:
+			for _, f := range []string{"beads", "error"} {
+				if _, ok := keys[f]; ok {
+					return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": f},
+						"%s is not used with status=parked", f)
+				}
+			}
+			if strings.TrimSpace(in.Summary) == "" {
+				return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "summary"},
+					"a parked reply requires a non-empty summary")
+			}
+			d, err = TransitionDelegation(ref.NativeID, DelegationParked, in.Summary, actor, now)
+			if err != nil {
+				return nil, nil, mapDelegationWriteError(ref.CanonicalID, d, err)
+			}
+		case DelegationDone, DelegationBlocked, DelegationNeedsTJ:
+			norm, nerr := normalizeRunResult(RunResult{Outcome: st, Summary: in.Summary, Beads: in.Beads, Error: in.Error})
+			if nerr != nil {
+				return nil, nil, rejectReply(cur, nerr, st, actor, false)
+			}
+			if floors := checkRunResultFloors(norm); floors != nil {
+				return nil, nil, rejectReply(cur, floors, st, actor, false)
+			}
+			d, err = ReplyDelegation(ref.NativeID, DelegationReply{State: norm.Outcome, Summary: norm.Summary, Beads: norm.Beads, Error: norm.Error, By: actor}, now, deskReplyHook(now, &ev))
+			if err != nil {
+				return nil, nil, mapDelegationWriteError(ref.CanonicalID, d, err)
+			}
+		default:
+			return nil, nil, qmpErr(qmpInvalidRequest,
+				map[string]any{"field": "status", "allowed": []string{DelegationParked, DelegationDone, DelegationBlocked, DelegationNeedsTJ}},
+				"unknown reply status %q (want parked, done, blocked, or needs_tj)", in.Status)
+		}
+	}
+
+	woke := false
+	deskEventKind := ""
+	if ev != nil {
+		deskEventKind = string(ev.Kind)
+		if s.wakeDesk != nil && s.cfg.Delegated() {
+			woke = s.wakeDesk(ev.At)
+		}
+	}
+
+	runEnv, err := GetRunCanonical(ref.CanonicalID, s.workRunOptions())
+	if err != nil {
+		return nil, nil, err
+	}
+	return mcpRunReplyEnvelope{
+		V:              qmpVersion,
+		Kind:           "run_reply",
+		AuthorityGrade: WorkAuthorityLocalStore,
+		RunID:          ref.CanonicalID,
+		State:          d.State,
+		Terminal:       d.Terminal,
+		Deduped:        d.Deduped,
+		DeskEvent:      deskEventKind,
+		WokeDesk:       woke,
+		Run:            &runEnv,
+		Redactions:     runEnv.Redactions,
+	}, nil, nil
+}
+
+func mapDelegationWriteError(runID string, d Delegation, err error) error {
+	if qe, ok := asQMPError(err); ok {
+		return qe
+	}
+	if errors.Is(err, errDelegationNotFound) || errors.Is(err, fs.ErrNotExist) {
+		return qmpErr(qmpNotFound, nil, "run %s not found", runID)
+	}
+	if errors.Is(err, errDelegationTerminal) {
+		details := map[string]any{"run_id": runID}
+		if d.State != "" {
+			details["current_state"] = d.State
+			details["canceled"] = d.Canceled
+		}
+		return qmpErr(qmpInvalidTransition, details, "%s", err.Error())
+	}
+	if errors.Is(err, errDelegation) {
+		return qmpErr(qmpInvalidRequest, nil, "%s", err.Error())
+	}
+	return qmpErr(qmpUnavailable, nil, "run reply failed")
+}
+
+// ---------------------------------------------------------------------------
+// 14. qm_tell (coordinator profile only; typed relay message via sendMessage)
+
+type mcpTellEnvelope struct {
+	V              int           `json:"v"`
+	Kind           string        `json:"kind"`
+	AuthorityGrade string        `json:"authority_grade"`
+	Status         string        `json:"status"`
+	Deduped        bool          `json:"deduped"`
+	Message        messageRecord `json:"message"`
+	Redactions     []string      `json:"redactions"`
+}
+
+func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
+	if s.profile.Kind != mcpProfileKindCoordinator {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "Unknown tool: qm_tell"}, nil
+	}
+	var in struct {
+		V               *int   `json:"v"`
+		Bead            string `json:"bead"`
+		Text            string `json:"text"`
+		Urgency         string `json:"urgency"`
+		NotAfter        string `json:"not_after"`
+		FactsValidUntil string `json:"facts_valid_until"`
+		IdempotencyKey  string `json:"idempotency_key"`
+	}
+	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
+		return nil, rpcErr, nil
+	}
+	if _, ok := keys["bead"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+	}
+	if _, ok := keys["text"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"text\""}, nil
+	}
+	if err := checkMCPArgVersion(in.V); err != nil {
+		return nil, nil, err
+	}
+
+	bead := strings.TrimSpace(in.Bead)
+	if err := checkCoordBead("bead", bead); err != nil {
+		return nil, nil, err
+	}
+	if _, err := qmpText("text", in.Text, messageMaxTextRunes); err != nil {
+		return nil, nil, err
+	}
+	if strings.TrimSpace(in.Text) == "" {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "text"}, "nothing to tell")
+	}
+	urgency := strings.TrimSpace(in.Urgency)
+	if urgency != "" && urgency != messageNextTurn && urgency != messageInterrupt {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "urgency", "allowed": []string{messageNextTurn, messageInterrupt}},
+			"urgency %q: want %s or %s", in.Urgency, messageNextTurn, messageInterrupt)
+	}
+	if strings.TrimSpace(in.NotAfter) != "" {
+		t, err := qmpParseTime("not_after", in.NotAfter)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !s.now().Before(t) {
+			return nil, nil, qmpErr(qmpMessageExpired, map[string]any{"not_after": t, "now": s.now()},
+				"not_after %s has already passed; nothing was sent", t.Format(time.RFC3339))
+		}
+	}
+	if strings.TrimSpace(in.FactsValidUntil) != "" {
+		if _, err := qmpParseTime("facts_valid_until", in.FactsValidUntil); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var clientKey string
+	if _, hasKey := keys["idempotency_key"]; hasKey {
+		var err error
+		clientKey, err = validateWorkClientKey("idempotency_key", in.IdempotencyKey, true)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	stateRoot, err := s.checkWriteStateDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	internalKey, err := s.scopedMCPKey(stateRoot, qmpFamilyMessage, clientKey)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	res, err := sendMessage(s.messageEnv, messageSendOpts{
+		Bead:            bead,
+		Text:            in.Text,
+		NotAfter:        in.NotAfter,
+		FactsValidUntil: in.FactsValidUntil,
+		Urgency:         urgency,
+		Key:             internalKey,
+		By:              s.coordinatorActorName(),
+	})
+	if err != nil {
+		return nil, nil, mapTellWriteError(clientKey, err)
+	}
+
+	red := newRedactionTracker(WorkProjectionAgent)
+	msg := scrubMessageRecord(res.Message, clientKey, red)
+	return mcpTellEnvelope{
+		V:              qmpVersion,
+		Kind:           "message",
+		AuthorityGrade: WorkAuthorityLocalStore,
+		Status:         res.Status,
+		Deduped:        res.Deduped,
+		Message:        msg,
+		Redactions:     red.list(),
+	}, nil, nil
+}
+
+func mapTellWriteError(clientKey string, err error) error {
+	err = sanitizeMCPKeyConflict("message.send", clientKey, err)
+	if qe, ok := asQMPError(err); ok {
+		return qe
+	}
+	if errors.Is(err, errBeadNotFound) || errors.Is(err, fs.ErrNotExist) {
+		return qmpErr(qmpNotFound, nil, "bead not found")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "tell it once it is idle") {
+		return qmpErr(qmpWorkerWorking, nil, "worker is currently working; pass not_after to hold until idle")
+	}
+	return qmpErr(qmpUnavailable, nil, "message delivery unavailable")
+}
+
+func scrubMessageRecord(m messageRecord, clientKey string, red *redactionTracker) messageRecord {
+	m.Key = clientKey
+	m.Text = red.scrubText(m.Text)
+	m.Reason = red.scrubText(m.Reason)
+	m.Degraded = red.scrubText(m.Degraded)
+	if m.From != nil {
+		cp := *m.From
+		if cp.Kind == qmpKindOperator {
+			cp.Name = ""
+		}
+		m.From = &cp
+	}
+	if m.CanceledBy != nil {
+		cp := *m.CanceledBy
+		if cp.Kind == qmpKindOperator {
+			cp.Name = ""
+		}
+		m.CanceledBy = &cp
+	}
+	return m
+}
+
+// ---------------------------------------------------------------------------
+// 15. qm_signal_emit (mutating workers own-bead only; coordinator fleet)
+
+type mcpSignalEmitEnvelope struct {
+	V          int          `json:"v"`
+	Kind       string       `json:"kind"`
+	Signal     string       `json:"signal"`
+	Deduped    bool         `json:"deduped"`
+	Record     signalRecord `json:"record"`
+	Redactions []string     `json:"redactions"`
+}
+
+func (s *mcpServer) toolSignalEmit(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
+	var in struct {
+		V              *int     `json:"v"`
+		Bead           string   `json:"bead"`
+		Name           string   `json:"name"`
+		Value          string   `json:"value"`
+		Evidence       []string `json:"evidence"`
+		Note           string   `json:"note"`
+		IdempotencyKey string   `json:"idempotency_key"`
+	}
+	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
+		return nil, rpcErr, nil
+	}
+	if _, ok := keys["name"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"name\""}, nil
+	}
+	if _, ok := keys["value"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"value\""}, nil
+	}
+	if s.profile.BeadScope == "" {
+		if _, ok := keys["bead"]; !ok {
+			return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+		}
+	}
+	if evRaw, hasEv := keys["evidence"]; hasEv {
+		if rpcErr := validateNoNullArrayElements(evRaw, "evidence"); rpcErr != nil {
+			return nil, rpcErr, nil
+		}
+	}
+	if err := checkMCPArgVersion(in.V); err != nil {
+		return nil, nil, err
+	}
+
+	targetBead := strings.TrimSpace(in.Bead)
+	if targetBead == "" {
+		targetBead = s.profile.BeadScope
+	}
+	if err := checkCoordBead("bead", targetBead); err != nil {
+		return nil, nil, err
+	}
+	if s.profile.BeadScope != "" && targetBead != s.profile.BeadScope {
+		s.journalScopeDenied(s.profile.BeadScope, "qm_signal_emit", "cross-bead signal emit refused")
+		return nil, nil, qmpErr(qmpNotAuthorized, nil, "worker may only emit signals for its own assigned bead")
+	}
+
+	name := strings.TrimSpace(in.Name)
+	value := strings.TrimSpace(in.Value)
+	if err := checkSignalWord("name", name); err != nil {
+		return nil, nil, err
+	}
+	if err := checkSignalWord("value", value); err != nil {
+		return nil, nil, err
+	}
+	if len(in.Evidence) > signalEvidenceMax {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "evidence", "max": signalEvidenceMax},
+			"at most %d evidence items", signalEvidenceMax)
+	}
+	var evs []signalEvidence
+	for _, rawEv := range in.Evidence {
+		ev, err := parseSignalEvidence(rawEv)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ev.URL != "" {
+			if err := validateMCPSafeEvidenceURL("evidence", ev.URL); err != nil {
+				return nil, nil, err
+			}
+		}
+		evs = append(evs, ev)
+	}
+	if _, err := qmpText("note", strings.TrimSpace(in.Note), signalNoteMax); err != nil {
+		return nil, nil, err
+	}
+
+	var clientKey string
+	if _, hasKey := keys["idempotency_key"]; hasKey {
+		var err error
+		clientKey, err = validateWorkClientKey("idempotency_key", in.IdempotencyKey, true)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	stateRoot, err := s.checkWriteStateDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	internalKey, err := s.scopedMCPKey(stateRoot, qmpFamilySignal, clientKey)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	by := s.mcpActor()
+	req := signalEmitRequest{
+		V:        qmpVersion,
+		Bead:     targetBead,
+		Name:     name,
+		Value:    value,
+		Source:   signalAsserted,
+		Evidence: evs,
+		Note:     in.Note,
+		Key:      internalKey,
+	}
+	rec, deduped, err := emitSignal(req, &by, s.now())
+	if err != nil {
+		return nil, nil, sanitizeMCPKeyConflict("signal.emit", clientKey, err)
+	}
+
+	red := newRedactionTracker(WorkProjectionAgent)
+	return mcpSignalEmitEnvelope{
+		V:          qmpVersion,
+		Kind:       "signal",
+		Signal:     rec.Addr(),
+		Deduped:    deduped,
+		Record:     scrubSignalRecord(rec, red),
+		Redactions: red.list(),
+	}, nil, nil
+}
+
+// ---------------------------------------------------------------------------
+// 16-18. qm_lease_acquire / qm_lease_renew / qm_lease_release
+// (mutating workers own-bead only; coordinator fleet)
+
+type mcpLeaseWriteEnvelope struct {
+	V          int         `json:"v"`
+	Kind       string      `json:"kind"`
+	Outcome    string      `json:"outcome"`
+	Deduped    bool        `json:"deduped"`
+	Lease      leaseRecord `json:"lease"`
+	Redactions []string    `json:"redactions"`
+}
+
+func (s *mcpServer) resolveLeaseWriteBead(toolName, rawBead string, keys map[string]json.RawMessage) (string, *mcpRPCError, error) {
+	if s.profile.BeadScope == "" {
+		if _, ok := keys["bead"]; !ok {
+			return "", &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+		}
+	}
+	targetBead := strings.TrimSpace(rawBead)
+	if targetBead == "" {
+		targetBead = s.profile.BeadScope
+	}
+	if err := checkCoordBead("bead", targetBead); err != nil {
+		return "", nil, err
+	}
+	if s.profile.BeadScope != "" && targetBead != s.profile.BeadScope {
+		s.journalScopeDenied(s.profile.BeadScope, toolName, "cross-bead lease write refused")
+		return "", nil, qmpErr(qmpNotAuthorized, nil, "worker may only manage leases for its own assigned bead")
+	}
+	return targetBead, nil, nil
+}
+
+func (s *mcpServer) sanitizeLeaseHeldError(err error) error {
+	qe, ok := asQMPError(err)
+	if !ok || qe.Code != qmpLeaseHeld {
+		return err
+	}
+	details := make(map[string]any, len(qe.Details))
+	for k, v := range qe.Details {
+		if k == "purpose" {
+			// Never expose another bead's free-text purpose across bead boundaries.
+			if s.profile.BeadScope != "" {
+				continue
+			}
+			if ps, ok := v.(string); ok {
+				red := newRedactionTracker(WorkProjectionAgent)
+				details[k] = red.scrubText(ps)
+			}
+			continue
+		}
+		details[k] = v
+	}
+	return qmpErr(qmpLeaseHeld, details, "resource %v is currently leased until %v", details["resource"], details["expires_at"])
+}
+
+func (s *mcpServer) sanitizeWorkerLeaseError(toolName, leaseID string, err error) error {
+	if s.profile.BeadScope == "" {
+		return err
+	}
+	qe, ok := asQMPError(err)
+	if !ok {
+		return err
+	}
+	switch qe.Code {
+	case qmpNotAuthorized:
+		s.journalScopeDenied(s.profile.BeadScope, toolName, "cross-bead lease mutation refused")
+		return qmpErr(qmpNotFound, nil, "lease not found")
+	case qmpNotFound:
+		// Ensure an ended foreign lease never leaks its resource name.
+		if found, ok, ferr := findLease(leaseID); ferr == nil && ok {
+			foreign := false
+			if found.Current != nil && found.Current.ID == leaseID {
+				foreign = found.Current.Holder.Bead != s.profile.BeadScope
+			} else if found.Last != nil {
+				foreign = found.Last.Holder != s.profile.BeadScope
+			}
+			if foreign {
+				s.journalScopeDenied(s.profile.BeadScope, toolName, "cross-bead ended lease mutation refused")
+				return qmpErr(qmpNotFound, nil, "lease not found")
+			}
+			return qe
+		}
+		return qmpErr(qmpNotFound, nil, "lease not found")
+	default:
+		return err
+	}
+}
+
+const (
+	mcpLeaseTTLMinSec = int64(leaseTTLMin / time.Second)
+	mcpLeaseTTLMaxSec = int64(leaseTTLMax / time.Second)
+)
+
+// validateMCPLeaseTTLSeconds bounds ttl_seconds in plain int64 space BEFORE
+// multiplying by time.Second so large positive/negative int64 values can never
+// overflow signed time.Duration into the valid 60s..24h range.
+func validateMCPLeaseTTLSeconds(ttlSec int64) (time.Duration, error) {
+	if ttlSec < mcpLeaseTTLMinSec || ttlSec > mcpLeaseTTLMaxSec {
+		return 0, qmpErr(qmpInvalidRequest,
+			map[string]any{"field": "ttl_seconds", "min": mcpLeaseTTLMinSec, "max": mcpLeaseTTLMaxSec},
+			"ttl_seconds %d is outside %d to %d", ttlSec, mcpLeaseTTLMinSec, mcpLeaseTTLMaxSec)
+	}
+	return time.Duration(ttlSec) * time.Second, nil
+}
+
+func (s *mcpServer) toolLeaseAcquire(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
+	var in struct {
+		V              *int   `json:"v"`
+		Resource       string `json:"resource"`
+		Bead           string `json:"bead"`
+		TTLSeconds     int64  `json:"ttl_seconds"`
+		Purpose        string `json:"purpose"`
+		IdempotencyKey string `json:"idempotency_key"`
+	}
+	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
+		return nil, rpcErr, nil
+	}
+	if _, ok := keys["resource"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"resource\""}, nil
+	}
+	if err := checkMCPArgVersion(in.V); err != nil {
+		return nil, nil, err
+	}
+	targetBead, rpcErr, domainErr := s.resolveLeaseWriteBead("qm_lease_acquire", in.Bead, keys)
+	if rpcErr != nil || domainErr != nil {
+		return nil, rpcErr, domainErr
+	}
+
+	resource := strings.TrimSpace(in.Resource)
+	if err := checkLeaseResource(resource); err != nil {
+		return nil, nil, err
+	}
+	ttlSec := int64(leaseTTLDefault / time.Second)
+	if _, hasTTL := keys["ttl_seconds"]; hasTTL {
+		if _, err := validateMCPLeaseTTLSeconds(in.TTLSeconds); err != nil {
+			return nil, nil, err
+		}
+		ttlSec = in.TTLSeconds
+	}
+	if _, err := qmpText("purpose", strings.TrimSpace(in.Purpose), leasePurposeMax); err != nil {
+		return nil, nil, err
+	}
+
+	var clientKey string
+	if _, hasKey := keys["idempotency_key"]; hasKey {
+		var err error
+		clientKey, err = validateWorkClientKey("idempotency_key", in.IdempotencyKey, true)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	stateRoot, err := s.checkWriteStateDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	internalKey, err := s.scopedMCPKey(stateRoot, qmpFamilyLease, clientKey)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	by := s.mcpActor()
+	res, err := acquireLease(leaseAcquireRequest{
+		V:          qmpVersion,
+		Resource:   resource,
+		Bead:       targetBead,
+		TTLSeconds: ttlSec,
+		Purpose:    in.Purpose,
+		Key:        internalKey,
+	}, &by, s.now())
+	if err != nil {
+		err = sanitizeMCPKeyConflict("lease.acquire", clientKey, err)
+		err = s.sanitizeLeaseHeldError(err)
+		return nil, nil, err
+	}
+
+	red := newRedactionTracker(WorkProjectionAgent)
+	return mcpLeaseWriteEnvelope{
+		V:          qmpVersion,
+		Kind:       "lease",
+		Outcome:    res.Outcome,
+		Deduped:    res.Deduped,
+		Lease:      scrubLeaseRecord(res.leaseRecord, red),
+		Redactions: red.list(),
+	}, nil, nil
+}
+
+func (s *mcpServer) toolLeaseRenew(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
+	var in struct {
+		V          *int   `json:"v"`
+		LeaseID    string `json:"lease_id"`
+		Bead       string `json:"bead"`
+		TTLSeconds int64  `json:"ttl_seconds"`
+	}
+	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
+		return nil, rpcErr, nil
+	}
+	if _, ok := keys["lease_id"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"lease_id\""}, nil
+	}
+	if err := checkMCPArgVersion(in.V); err != nil {
+		return nil, nil, err
+	}
+	targetBead, rpcErr, domainErr := s.resolveLeaseWriteBead("qm_lease_renew", in.Bead, keys)
+	if rpcErr != nil || domainErr != nil {
+		return nil, rpcErr, domainErr
+	}
+
+	leaseID := strings.TrimSpace(in.LeaseID)
+	if err := checkLeaseID(leaseID); err != nil {
+		return nil, nil, err
+	}
+	var ttl time.Duration
+	if _, hasTTL := keys["ttl_seconds"]; hasTTL {
+		var err error
+		ttl, err = validateMCPLeaseTTLSeconds(in.TTLSeconds)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if _, err := s.checkWriteStateDir(); err != nil {
+		return nil, nil, err
+	}
+
+	by := s.mcpActor()
+	res, err := renewLease(leaseID, targetBead, ttl, &by, s.now())
+	if err != nil {
+		return nil, nil, s.sanitizeWorkerLeaseError("qm_lease_renew", leaseID, err)
+	}
+
+	red := newRedactionTracker(WorkProjectionAgent)
+	return mcpLeaseWriteEnvelope{
+		V:          qmpVersion,
+		Kind:       "lease",
+		Outcome:    res.Outcome,
+		Deduped:    res.Deduped,
+		Lease:      scrubLeaseRecord(res.leaseRecord, red),
+		Redactions: red.list(),
+	}, nil, nil
+}
+
+func (s *mcpServer) toolLeaseRelease(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
+	var in struct {
+		V       *int   `json:"v"`
+		LeaseID string `json:"lease_id"`
+		Bead    string `json:"bead"`
+	}
+	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
+		return nil, rpcErr, nil
+	}
+	if _, ok := keys["lease_id"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"lease_id\""}, nil
+	}
+	if err := checkMCPArgVersion(in.V); err != nil {
+		return nil, nil, err
+	}
+	targetBead, rpcErr, domainErr := s.resolveLeaseWriteBead("qm_lease_release", in.Bead, keys)
+	if rpcErr != nil || domainErr != nil {
+		return nil, rpcErr, domainErr
+	}
+
+	leaseID := strings.TrimSpace(in.LeaseID)
+	if err := checkLeaseID(leaseID); err != nil {
+		return nil, nil, err
+	}
+	if _, err := s.checkWriteStateDir(); err != nil {
+		return nil, nil, err
+	}
+
+	by := s.mcpActor()
+	res, err := releaseLease(leaseID, targetBead, &by, s.now())
+	if err != nil {
+		return nil, nil, s.sanitizeWorkerLeaseError("qm_lease_release", leaseID, err)
+	}
+
+	red := newRedactionTracker(WorkProjectionAgent)
+	return mcpLeaseWriteEnvelope{
+		V:          qmpVersion,
+		Kind:       "lease",
+		Outcome:    res.Outcome,
+		Deduped:    res.Deduped,
+		Lease:      scrubLeaseRecord(res.leaseRecord, red),
 		Redactions: red.list(),
 	}, nil, nil
 }
@@ -2589,6 +4101,224 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 				"required": []string{"phase", "summary"},
 			},
 			Annotations: wrAnn,
+		},
+		"qm_run_submit": {
+			Name:        "qm_run_submit",
+			Title:       "Submit Bounded Run",
+			Description: "Submit a bounded goal run or single-target STATUS verb run under a mandatory scoped idempotency key (desk profile only). CLOSE/MERGE/DISPATCH/HOLD/RESUME/STOP return unsupported_authority; ANSWER and arbitrary argv are refused.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":               map[string]any{"type": "integer", "const": qmpVersion},
+					"idempotency_key": map[string]any{"type": "string", "description": "Mandatory client idempotency key matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$."},
+					"correlation_tag": map[string]any{"type": "string"},
+					"kind":            map[string]any{"type": "string", "enum": []string{WorkRunKindGoal, WorkRunKindVerb}},
+					"goal":            map[string]any{"type": "string"},
+					"bead":            map[string]any{"type": "string"},
+					"verb":            map[string]any{"type": "string", "description": "Verb name (admitted: STATUS; CLOSE/MERGE/DISPATCH/HOLD/RESUME/STOP return unsupported_authority; ANSWER/EXEC are refused)."},
+					"target":          map[string]any{"type": "string", "description": "Single explicit bead id or GitHub PR URL for STATUS."},
+					"why":             map[string]any{"type": "string"},
+				},
+				"required": []string{"kind", "idempotency_key"},
+			},
+			Annotations: mcpToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		"qm_run_cancel": {
+			Name:        "qm_run_cancel",
+			Title:       "Cancel Queued Run",
+			Description: "Cancel a strictly queued (pre-admission) goal or verb run by canonical run_id under a mandatory scoped idempotency key. Desk may cancel only its own runs; coordinator cannot cancel operator-created runs.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":               map[string]any{"type": "integer", "const": qmpVersion},
+					"idempotency_key": map[string]any{"type": "string", "description": "Mandatory client idempotency key matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$."},
+					"correlation_tag": map[string]any{"type": "string"},
+					"target_kind":     map[string]any{"type": "string", "enum": []string{WorkCancelTargetRun, WorkCancelTargetPendingSubmission, WorkCancelTargetDecisionPresentation, WorkCancelTargetEffectSlot, WorkCancelTargetMessageDelivery}},
+					"run_id":          map[string]any{"type": "string", "description": "Canonical run_id (run-g-<12hex> or run-v-<64hex>)."},
+					"target_id":       map[string]any{"type": "string", "description": "Alias for canonical run_id."},
+					"reason":          map[string]any{"type": "string"},
+				},
+				"required": []string{"idempotency_key"},
+			},
+			Annotations: mcpToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		"qm_run_reply": {
+			Name:        "qm_run_reply",
+			Title:       "Reply to Goal Run",
+			Description: "Record a coordinator reply (parked, done, blocked, or needs_tj) on a goal run by canonical run_id (run-g-<12hex>), enforcing typed result floors and desk inbox notification.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":       map[string]any{"type": "integer", "const": qmpVersion},
+					"run_id":  map[string]any{"type": "string", "description": "Canonical goal run_id (run-g-<12hex>)."},
+					"status":  map[string]any{"type": "string", "enum": []string{DelegationParked, DelegationDone, DelegationBlocked, DelegationNeedsTJ}},
+					"summary": map[string]any{"type": "string"},
+					"beads":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"error":   map[string]any{"type": "string"},
+					"result": map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"properties": map[string]any{
+							"outcome":         map[string]any{"type": "string", "enum": []string{DelegationDone, DelegationBlocked, DelegationNeedsTJ}},
+							"summary":         map[string]any{"type": "string"},
+							"beads":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"open_decisions":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"nothing_changed": map[string]any{"type": "boolean"},
+							"next":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"error":           map[string]any{"type": "string"},
+							"changes": map[string]any{
+								"type": "array",
+								"items": map[string]any{
+									"type":                 "object",
+									"additionalProperties": false,
+									"properties": map[string]any{
+										"kind":   map[string]any{"type": "string"},
+										"url":    map[string]any{"type": "string"},
+										"state":  map[string]any{"type": "string"},
+										"head":   map[string]any{"type": "string"},
+										"source": map[string]any{"type": "string", "enum": []string{runResultSourceAsserted}},
+									},
+									"required": []string{"kind"},
+								},
+							},
+							"artifacts": map[string]any{
+								"type": "array",
+								"items": map[string]any{
+									"type":                 "object",
+									"additionalProperties": false,
+									"properties": map[string]any{
+										"path":   map[string]any{"type": "string"},
+										"sha256": map[string]any{"type": "string"},
+									},
+									"required": []string{"path"},
+								},
+							},
+						},
+						"required": []string{"outcome", "summary"},
+					},
+				},
+				"required": []string{"run_id"},
+			},
+			Annotations: mcpToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		"qm_tell": {
+			Name:        "qm_tell",
+			Title:       "Send Message to Worker",
+			Description: "Send a typed, deadline-aware relay message to a bead's worker (coordinator profile only). Supports optional scoped idempotency_key.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":                 map[string]any{"type": "integer", "const": qmpVersion},
+					"bead":              map[string]any{"type": "string"},
+					"text":              map[string]any{"type": "string"},
+					"urgency":           map[string]any{"type": "string", "enum": []string{messageNextTurn, messageInterrupt}},
+					"not_after":         map[string]any{"type": "string", "description": "RFC 3339 delivery deadline."},
+					"facts_valid_until": map[string]any{"type": "string", "description": "RFC 3339 freshness timestamp for cited facts."},
+					"idempotency_key":   map[string]any{"type": "string"},
+				},
+				"required": []string{"bead", "text"},
+			},
+			Annotations: wrAnn,
+		},
+		"qm_signal_emit": {
+			Name:        "qm_signal_emit",
+			Title:       "Emit Signal",
+			Description: "Record an asserted coordination signal on a bead (mutating workers own bead only; coordinator fleet). Signals are observations, never authority.",
+			InputSchema: func() map[string]any {
+				req := []string{"name", "value"}
+				if p.BeadScope == "" {
+					req = []string{"bead", "name", "value"}
+				}
+				return map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"v":               map[string]any{"type": "integer", "const": qmpVersion},
+						"bead":            map[string]any{"type": "string"},
+						"name":            map[string]any{"type": "string"},
+						"value":           map[string]any{"type": "string"},
+						"evidence":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"note":            map[string]any{"type": "string"},
+						"idempotency_key": map[string]any{"type": "string"},
+					},
+					"required": req,
+				}
+			}(),
+			Annotations: wrAnn,
+		},
+		"qm_lease_acquire": {
+			Name:        "qm_lease_acquire",
+			Title:       "Acquire Resource Lease",
+			Description: "Acquire an advisory step-scoped resource lease with a monotonically rising fencing token (mutating workers own bead only; coordinator fleet).",
+			InputSchema: func() map[string]any {
+				req := []string{"resource"}
+				if p.BeadScope == "" {
+					req = []string{"bead", "resource"}
+				}
+				return map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"v":               map[string]any{"type": "integer", "const": qmpVersion},
+						"resource":        map[string]any{"type": "string"},
+						"bead":            map[string]any{"type": "string"},
+						"ttl_seconds":     map[string]any{"type": "integer", "minimum": int64(leaseTTLMin / time.Second), "maximum": int64(leaseTTLMax / time.Second)},
+						"purpose":         map[string]any{"type": "string"},
+						"idempotency_key": map[string]any{"type": "string"},
+					},
+					"required": req,
+				}
+			}(),
+			Annotations: wrAnn,
+		},
+		"qm_lease_renew": {
+			Name:        "qm_lease_renew",
+			Title:       "Renew Resource Lease",
+			Description: "Extend a currently held resource lease by lease_id (mutating workers own bead only; coordinator fleet).",
+			InputSchema: func() map[string]any {
+				req := []string{"lease_id"}
+				if p.BeadScope == "" {
+					req = []string{"bead", "lease_id"}
+				}
+				return map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"v":           map[string]any{"type": "integer", "const": qmpVersion},
+						"lease_id":    map[string]any{"type": "string"},
+						"bead":        map[string]any{"type": "string"},
+						"ttl_seconds": map[string]any{"type": "integer", "minimum": int64(leaseTTLMin / time.Second), "maximum": int64(leaseTTLMax / time.Second)},
+					},
+					"required": req,
+				}
+			}(),
+			Annotations: mcpToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		"qm_lease_release": {
+			Name:        "qm_lease_release",
+			Title:       "Release Resource Lease",
+			Description: "Release a held resource lease by lease_id (mutating workers own bead only; coordinator fleet).",
+			InputSchema: func() map[string]any {
+				req := []string{"lease_id"}
+				if p.BeadScope == "" {
+					req = []string{"bead", "lease_id"}
+				}
+				return map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"v":        map[string]any{"type": "integer", "const": qmpVersion},
+						"lease_id": map[string]any{"type": "string"},
+						"bead":     map[string]any{"type": "string"},
+					},
+					"required": req,
+				}
+			}(),
+			Annotations: mcpToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
 		},
 	}
 

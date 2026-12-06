@@ -8,11 +8,13 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -578,10 +580,17 @@ func TestMCPProtocolVsDomainErrorsAndMatchingTextContent(t *testing.T) {
 func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Roles = map[string]RoleConfig{
-		"security-audit": {Brief: roleInvestigator},
+		"security-audit":  {Brief: roleInvestigator},
+		"code-auditor":    {Brief: roleReviewer},
+		"custom-builder":  {Brief: roleImplementer},
+		"custom-deployer": {Brief: roleRollout},
+		// Even if config tries to override investigator/reviewer brief to implementer,
+		// built-in read-only roles MUST remain strictly read-only.
+		roleInvestigator: {Brief: roleImplementer},
+		roleReviewer:     {Brief: roleImplementer},
 	}
 
-	workerTools := []string{
+	roWorkerTools := []string{
 		"qm_ask",
 		"qm_decision_get",
 		"qm_events_poll",
@@ -593,31 +602,57 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_signal_get",
 		"qm_signal_list",
 	}
+	mutatingWorkerTools := []string{
+		"qm_ask",
+		"qm_decision_get",
+		"qm_events_poll",
+		"qm_lease_acquire",
+		"qm_lease_release",
+		"qm_lease_renew",
+		"qm_lease_show",
+		"qm_milestone",
+		"qm_obligation_list",
+		"qm_run_get",
+		"qm_run_list",
+		"qm_signal_emit",
+		"qm_signal_get",
+		"qm_signal_list",
+	}
 	coordinatorTools := []string{
 		"qm_ask",
 		"qm_decision_get",
 		"qm_events_poll",
+		"qm_lease_acquire",
+		"qm_lease_release",
+		"qm_lease_renew",
 		"qm_lease_show",
 		"qm_obligation_list",
+		"qm_run_cancel",
 		"qm_run_get",
 		"qm_run_list",
+		"qm_run_reply",
+		"qm_signal_emit",
 		"qm_signal_get",
 		"qm_signal_list",
+		"qm_tell",
 	}
 	deskTools := []string{
 		"qm_decision_get",
 		"qm_events_poll",
 		"qm_lease_show",
 		"qm_obligation_list",
+		"qm_run_cancel",
 		"qm_run_get",
 		"qm_run_list",
+		"qm_run_submit",
 		"qm_signal_get",
 		"qm_signal_list",
 	}
 
-	// Permanently forbidden operator verbs, qm_run_wait, and unexposed mutation tools.
+	// Permanently forbidden operator verbs (T0), qm_run_wait, and unexposed tools
+	// that MUST NEVER exist or succeed on direct call in ANY functional profile.
 	alwaysForbiddenTools := []string{
-		// Operator verbs
+		// Operator verbs (T0)
 		"qm_decision_answer", "decision.answer", "answer",
 		"qm_autonomy_set", "qm_autonomy_on", "qm_autonomy_off",
 		"qm_autonomy_grant", "qm_autonomy_revoke", "qm_autonomy_level",
@@ -629,66 +664,88 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_focus", "qm_board", "qm_exec", "qm_shell", "qm_run_exec",
 		// Omitted from MCP forever
 		"qm_run_wait", "run.wait",
-		// Unexposed write/coordination tools (absent in read-only + ask/milestone surface)
-		"qm_run_submit", "run.submit",
-		"qm_run_cancel", "run.cancel",
-		"qm_run_reply", "run.reply",
+		// Permanently absent / unexposed tools and raw op aliases
 		"qm_run_amend", "run.amend",
-		"qm_tell", "message.send", "qm_message_send",
-		"qm_signal_emit", "signal.emit",
-		"qm_lease_acquire", "qm_lease_renew", "qm_lease_release",
-		"lease.acquire", "lease.renew", "lease.release",
 		"qm_decision_withdraw", "decision.withdraw",
 		"qm_run_lookup_by_key",
+		"run.submit", "run.cancel", "run.reply",
+		"message.send", "qm_message_send",
+		"signal.emit",
+		"lease.acquire", "lease.renew", "lease.release",
+	}
+
+	allWriteTools := []string{
+		"qm_ask",
+		"qm_milestone",
+		"qm_run_submit",
+		"qm_run_cancel",
+		"qm_run_reply",
+		"qm_tell",
+		"qm_signal_emit",
+		"qm_lease_acquire",
+		"qm_lease_renew",
+		"qm_lease_release",
 	}
 
 	profiles := []struct {
 		name      string
 		getenv    func(string) string
 		wantTools []string
-		extraDeny []string
 	}{
 		{
 			name:      roleInvestigator,
 			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleInvestigator),
-			wantTools: workerTools,
+			wantTools: roWorkerTools,
 		},
 		{
 			name:      roleReviewer,
 			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleReviewer),
-			wantTools: workerTools,
-		},
-		{
-			name:      roleImplementer,
-			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142"), // implementer omits QUARTERMASTER_ROLE on dispatch
-			wantTools: workerTools,
-		},
-		{
-			name:      roleRollout,
-			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleRollout),
-			wantTools: workerTools,
-		},
-		{
-			name:      roleAutoresearch,
-			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleAutoresearch),
-			wantTools: workerTools,
+			wantTools: roWorkerTools,
 		},
 		{
 			name:      "security-audit",
 			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", "security-audit"),
-			wantTools: workerTools,
+			wantTools: roWorkerTools,
+		},
+		{
+			name:      "code-auditor",
+			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", "code-auditor"),
+			wantTools: roWorkerTools,
+		},
+		{
+			name:      roleImplementer,
+			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142"), // implementer omits QUARTERMASTER_ROLE on dispatch
+			wantTools: mutatingWorkerTools,
+		},
+		{
+			name:      roleRollout,
+			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleRollout),
+			wantTools: mutatingWorkerTools,
+		},
+		{
+			name:      roleAutoresearch,
+			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleAutoresearch),
+			wantTools: mutatingWorkerTools,
+		},
+		{
+			name:      "custom-builder",
+			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", "custom-builder"),
+			wantTools: mutatingWorkerTools,
+		},
+		{
+			name:      "custom-deployer",
+			getenv:    mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", "custom-deployer"),
+			wantTools: mutatingWorkerTools,
 		},
 		{
 			name:      mcpProfileCoordinator,
 			getenv:    mcpTestEnvMap(layerEnv, layerExec),
 			wantTools: coordinatorTools,
-			extraDeny: []string{"qm_milestone"},
 		},
 		{
 			name:      mcpProfileDesk,
 			getenv:    mcpTestEnvMap(layerEnv, layerDesk),
 			wantTools: deskTools,
-			extraDeny: []string{"qm_ask", "qm_milestone"},
 		},
 	}
 
@@ -732,8 +789,14 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 				t.Fatalf("tools/list = %v\nwant:       %v", gotNames, p.wantTools)
 			}
 
-			// 2. Direct tools/call on EVERY forbidden / held / profile-excluded tool fails with -32602.
-			allDeny := append(slices.Clone(alwaysForbiddenTools), p.extraDeny...)
+			// 2. Direct tools/call on EVERY permanently forbidden tool AND every
+			// profile-excluded write tool fails with JSON-RPC -32602.
+			allDeny := slices.Clone(alwaysForbiddenTools)
+			for _, wt := range allWriteTools {
+				if !slices.Contains(p.wantTools, wt) {
+					allDeny = append(allDeny, wt)
+				}
+			}
 			for _, tool := range allDeny {
 				if slices.Contains(gotNames, tool) {
 					t.Fatalf("profile %s advertised forbidden tool %q", p.name, tool)
@@ -2007,5 +2070,1351 @@ func TestMCPCmdRegistryServeAndNoNetworkImports(t *testing.T) {
 	r2 := mcpRoundTrip(t, srv, mcpTestReqJSON(t, "b", "tools/list", map[string]any{"_meta": mcpTestMeta(mcpProtocolVersion)}))
 	if !reflect.DeepEqual(r1.Result, r2.Result) {
 		t.Fatalf("tools/list is not deterministic across calls")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 10. Stage T4-Write: Protocol Hardening (escaped NUL, case-variant & argv fields)
+
+func TestMCPWriteProtocolHardeningEscapedNULCaseVariantsAndArgv(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	deskSrv := mcpNewTestServer(t, mcpProfileDesk, defaultConfig(), mcpTestEnvMap(layerEnv, layerDesk), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+	})
+
+	// 1. JSON-escaped NUL (\u0000) in argument string and argument key fails with -32602.
+	escapedVal := []byte(`{"jsonrpc":"2.0","id":"nul-1","method":"tools/call","params":{"name":"qm_run_submit","arguments":{"v":1,"kind":"goal","goal":"hi\u0000there","idempotency_key":"k1"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`)
+	resp := mcpRoundTrip(t, deskSrv, escapedVal)
+	if resp.Error == nil || resp.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("escaped NUL value got resp=%s err=%+v, want -32602", string(resp.Result), resp.Error)
+	}
+	escapedKey := []byte(`{"jsonrpc":"2.0","id":"nul-2","method":"tools/call","params":{"name":"qm_run_submit","arguments":{"go\u0000al":"hi"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`)
+	resp = mcpRoundTrip(t, deskSrv, escapedKey)
+	if resp.Error == nil || resp.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("escaped NUL key got resp=%s err=%+v, want -32602", string(resp.Result), resp.Error)
+	}
+	// Escaped NUL in top-level envelope method fails with -32600.
+	escapedEnv := []byte(`{"jsonrpc":"2.0","id":"nul-3","method":"pi\u0000ng","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`)
+	resp = mcpRoundTrip(t, deskSrv, escapedEnv)
+	if resp.Error == nil || resp.Error.Code != mcpErrInvalidRequest {
+		t.Fatalf("escaped NUL envelope got resp=%s err=%+v, want -32600", string(resp.Result), resp.Error)
+	}
+
+	// 2. Case-variant spoofed privilege fields and arbitrary argv/shell fields fail with -32602.
+	for _, tc := range []struct {
+		field      string
+		wantReason string
+	}{
+		{"Actor", "actor_is_channel_derived"},
+		{"BY", "actor_is_channel_derived"},
+		{"On_Behalf_Of", "actor_is_channel_derived"},
+		{"Profile", "forbidden_privilege_field"},
+		{"SCOPE", "forbidden_privilege_field"},
+		{"argv", "arbitrary_argv_forbidden"},
+		{"ARGV", "arbitrary_argv_forbidden"},
+		{"args", "arbitrary_argv_forbidden"},
+		{"cmd", "arbitrary_argv_forbidden"},
+		{"command", "arbitrary_argv_forbidden"},
+		{"Shell", "arbitrary_argv_forbidden"},
+	} {
+		t.Run("forbidden_"+tc.field, func(t *testing.T) {
+			r := mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "f-"+tc.field, mcpProtocolVersion, "qm_run_submit", map[string]any{
+				"v":               1,
+				"kind":            "goal",
+				"goal":            "test",
+				"idempotency_key": "k-f",
+				tc.field:          "evil",
+			}))
+			if r.Error == nil || r.Error.Code != mcpErrInvalidParams {
+				t.Fatalf("field %q got resp=%s err=%+v, want -32602", tc.field, string(r.Result), r.Error)
+			}
+			data, _ := r.Error.Data.(map[string]any)
+			if data["reason"] != tc.wantReason {
+				t.Fatalf("field %q reason = %v, want %q", tc.field, data["reason"], tc.wantReason)
+			}
+		})
+	}
+
+	// 3. Case-variant legitimate parameter names (e.g. "Goal" vs "goal") fail with -32602.
+	for _, badKey := range []string{"Goal", "Kind", "Idempotency_Key", "Verb"} {
+		r := mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "case-"+badKey, mcpProtocolVersion, "qm_run_submit", map[string]any{
+			"v":               1,
+			"kind":            "goal",
+			"idempotency_key": "k-case",
+			badKey:            "x",
+		}))
+		if r.Error == nil || r.Error.Code != mcpErrInvalidParams {
+			t.Fatalf("case-variant key %q got resp=%s err=%+v, want -32602", badKey, string(r.Result), r.Error)
+		}
+	}
+
+	// 4. Regression: qm_milestone scrubs evidence.links[].label for parity with scrubQuestionCard.
+	store := newFakeCardStore()
+	store.beads["work-0142"] = Bead{ID: "work-0142", Status: StatusInProgress}
+	wSrv := mcpNewTestServer(t, roleImplementer, defaultConfig(), mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142"), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.CardEnv = store.env()
+		sc.BeadShow = store.env().show
+	})
+	msResp := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "ms-scrub", mcpProtocolVersion, "qm_milestone", map[string]any{
+		"v":       1,
+		"phase":   "verified",
+		"status":  "ok",
+		"summary": "Verified output at http://box.example.ts.net:8642/tap/summary-secret",
+		"evidence": map[string]any{
+			"links": []any{
+				map[string]any{
+					"label": "See https://user:pass@example.com/log and http://box.example.ts.net:8642/tap/deadbeef",
+					"url":   "https://github.com/example/service-api/pull/88",
+				},
+			},
+		},
+	}))
+	msRes := mcpDecodeToolCallResult(t, msResp)
+	if msRes.IsError {
+		t.Fatalf("qm_milestone failed: %s", string(msRes.StructuredContent))
+	}
+	if strings.Contains(msRes.Content[0].Text, "/tap/deadbeef") ||
+		strings.Contains(msRes.Content[0].Text, "/tap/summary-secret") ||
+		strings.Contains(msRes.Content[0].Text, "user:pass") {
+		t.Fatalf("qm_milestone leaked /tap/ token or credentials in summary/link label: %s", msRes.Content[0].Text)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 11. Stage T4-Write: qm_run_submit (L1 golden parity, idempotency, refusals)
+
+func TestMCPRunSubmitL1GoldenParityIdempotencyAndRefusals(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+
+	now := time.Date(2026, 12, 6, 3, 0, 0, 0, time.UTC)
+	revoked := false
+	deskSrv := mcpNewTestServer(t, mcpProfileDesk, defaultConfig(), mcpTestEnvMap(layerEnv, layerDesk), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now }
+		sc.Recheck = func(context.Context, mcpProfile) error {
+			if revoked {
+				return qmpErr(qmpNotAuthorized, map[string]any{"reason": "revoked"}, "session revoked")
+			}
+			return nil
+		}
+	})
+
+	// 1. Refused verbs MUST match L1 golden error codes/details and leave state inert.
+	refusalCases := []struct {
+		name      string
+		args      map[string]any
+		wantCode  qmpCode
+		wantField string
+		wantValue any
+	}{
+		{
+			name:     "CLOSE returns unsupported_authority",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "CLOSE", "target": "work-0142", "idempotency_key": "ref-close"},
+			wantCode: qmpUnsupportedAuthority, wantField: "required_gate", wantValue: "positive_proof_close",
+		},
+		{
+			name:     "MERGE returns unsupported_authority",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "MERGE", "target": "work-0142", "idempotency_key": "ref-merge"},
+			wantCode: qmpUnsupportedAuthority, wantField: "required_gate", wantValue: "conditional_sink_admission",
+		},
+		{
+			name:     "DISPATCH returns unsupported_authority",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "DISPATCH", "target": "work-0142", "idempotency_key": "ref-dispatch"},
+			wantCode: qmpUnsupportedAuthority, wantField: "required_gate", wantValue: "conditional_sink_admission",
+		},
+		{
+			name:     "HOLD returns unsupported_authority",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "HOLD", "target": "work-0142", "idempotency_key": "ref-hold"},
+			wantCode: qmpUnsupportedAuthority, wantField: "reason", wantValue: "verb_held_on_existing_command",
+		},
+		{
+			name:     "RESUME returns unsupported_authority",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "RESUME", "target": "work-0142", "idempotency_key": "ref-resume"},
+			wantCode: qmpUnsupportedAuthority, wantField: "reason", wantValue: "verb_held_on_existing_command",
+		},
+		{
+			name:     "STOP returns unsupported_authority",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "STOP", "target": "work-0142", "idempotency_key": "ref-stop"},
+			wantCode: qmpUnsupportedAuthority, wantField: "reason", wantValue: "verb_held_on_existing_command",
+		},
+		{
+			name:     "ANSWER returns invalid_request redirecting to decision.answer",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "ANSWER", "target": "work-0142", "idempotency_key": "ref-answer"},
+			wantCode: qmpInvalidRequest, wantField: "redirect_operation", wantValue: "decision.answer",
+		},
+		{
+			name:     "EXEC returns invalid_request arbitrary_argv_forbidden",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "EXEC", "target": "work-0142", "idempotency_key": "ref-exec"},
+			wantCode: qmpInvalidRequest, wantField: "reason", wantValue: "arbitrary_argv_forbidden",
+		},
+		{
+			name:     "fleet STATUS without target refused",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "STATUS", "idempotency_key": "ref-fleet"},
+			wantCode: qmpInvalidRequest, wantField: "reason", wantValue: "single_target_required",
+		},
+		{
+			name:     "STATUS unanchored PR URL with trailing query refused",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "STATUS", "target": "https://github.com/example/repo/pull/42?x=1", "idempotency_key": "ref-url"},
+			wantCode: qmpInvalidRequest, wantField: "reason", wantValue: "invalid_target",
+		},
+		{
+			name:     "STATUS multi-PR target refused",
+			args:     map[string]any{"v": 1, "kind": "verb", "verb": "STATUS", "target": "work-0142 work-0143", "idempotency_key": "ref-multi"},
+			wantCode: qmpInvalidRequest, wantField: "reason", wantValue: "invalid_target",
+		},
+		{
+			name:     "cross-kind goal with verb field refused",
+			args:     map[string]any{"v": 1, "kind": "goal", "goal": "check", "verb": "STATUS", "idempotency_key": "ref-xk"},
+			wantCode: qmpInvalidRequest, wantField: "field", wantValue: "verb",
+		},
+		{
+			name:     "missing idempotency_key on goal refused",
+			args:     map[string]any{"v": 1, "kind": "goal", "goal": "check"},
+			wantCode: qmpInvalidRequest, wantField: "field", wantValue: "idempotency_key",
+		},
+	}
+	for _, tc := range refusalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "ref-"+tc.name, mcpProtocolVersion, "qm_run_submit", tc.args))
+			errEnv := mcpDecodeDomainError(t, resp)
+			if errEnv.Error.Code != tc.wantCode {
+				t.Fatalf("code = %q, want %q (msg=%q)", errEnv.Error.Code, tc.wantCode, errEnv.Error.Message)
+			}
+			if got := errEnv.Error.Details[tc.wantField]; got != tc.wantValue {
+				t.Fatalf("details[%q] = %#v, want %#v (all=%#v)", tc.wantField, got, tc.wantValue, errEnv.Error.Details)
+			}
+		})
+	}
+	// None of the refusals may create store directories or key files.
+	for _, sub := range []string{"delegations", "jobs", filepath.Join("keys", "work")} {
+		if _, err := os.Stat(filepath.Join(stateDir, sub)); !os.IsNotExist(err) {
+			t.Fatalf("refused submissions must not create %s", sub)
+		}
+	}
+
+	// 2. Bounded goal submission -> canonical run-g-* + immutable replay + key_conflict.
+	gResp := mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "goal-1", mcpProtocolVersion, "qm_run_submit", map[string]any{
+		"v":               1,
+		"kind":            "goal",
+		"goal":            "Verify release readiness for service-api",
+		"bead":            "work-0142",
+		"idempotency_key": "SubmitKey-1",
+		"correlation_tag": "corr-1",
+	}))
+	gRes := mcpDecodeToolCallResult(t, gResp)
+	if gRes.IsError {
+		t.Fatalf("goal submit failed: %s", string(gRes.StructuredContent))
+	}
+	var adm1 WorkAdmissionEnvelope
+	if err := json.Unmarshal(gRes.StructuredContent, &adm1); err != nil {
+		t.Fatalf("unmarshal admission: %v", err)
+	}
+	if adm1.Kind != WorkEnvelopeKindAdmission || adm1.Op != WorkOpRunSubmit || adm1.AuthorityGrade != WorkAuthorityLocalStore {
+		t.Fatalf("unexpected envelope header: %+v", adm1)
+	}
+	if !strings.HasPrefix(adm1.Admission.RunID, "run-g-") || adm1.Admission.Status != WorkAdmissionStatusAccepted || adm1.Admission.Deduped {
+		t.Fatalf("unexpected admission: %+v", adm1.Admission)
+	}
+	if !adm1.Admission.AcceptedAt.Equal(now) {
+		t.Fatalf("accepted_at = %v, want %v", adm1.Admission.AcceptedAt, now)
+	}
+
+	// Replay 5 minutes later preserves exact run_id and immutable accepted_at with deduped=true.
+	now = now.Add(5 * time.Minute)
+	gReplay := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "goal-2", mcpProtocolVersion, "qm_run_submit", map[string]any{
+		"v":               1,
+		"kind":            "goal",
+		"goal":            "Verify release readiness for service-api",
+		"bead":            "work-0142",
+		"idempotency_key": "SubmitKey-1",
+	})))
+	var adm2 WorkAdmissionEnvelope
+	if err := json.Unmarshal(gReplay.StructuredContent, &adm2); err != nil {
+		t.Fatal(err)
+	}
+	if !adm2.Admission.Deduped || adm2.Admission.RunID != adm1.Admission.RunID || !adm2.Admission.AcceptedAt.Equal(adm1.Admission.AcceptedAt) {
+		t.Fatalf("replay broke immutability: got=%+v want=%+v", adm2.Admission, adm1.Admission)
+	}
+
+	// Conflicting payload on same key -> key_conflict with zero run_id leak.
+	gConflict := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "goal-conflict", mcpProtocolVersion, "qm_run_submit", map[string]any{
+		"v":               1,
+		"kind":            "goal",
+		"goal":            "Different goal text",
+		"bead":            "work-0142",
+		"idempotency_key": "SubmitKey-1",
+	})))
+	if gConflict.Error.Code != qmpKeyConflict {
+		t.Fatalf("conflict code = %q, want key_conflict", gConflict.Error.Code)
+	}
+	if strings.Contains(gConflict.Error.Message, adm1.Admission.RunID) || strings.Contains(gConflict.Error.Message, adm1.Admission.LegacyRef.ID) {
+		t.Fatalf("key_conflict leaked run id: %+v", gConflict.Error)
+	}
+
+	// Case-variant key ("submitkey-1" vs "SubmitKey-1") creates a distinct run.
+	gLower := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "goal-case", mcpProtocolVersion, "qm_run_submit", map[string]any{
+		"v":               1,
+		"kind":            "goal",
+		"goal":            "Different goal under lowercase key",
+		"bead":            "work-0142",
+		"idempotency_key": "submitkey-1",
+	})))
+	var admLower WorkAdmissionEnvelope
+	if err := json.Unmarshal(gLower.StructuredContent, &admLower); err != nil {
+		t.Fatal(err)
+	}
+	if admLower.Admission.RunID == adm1.Admission.RunID {
+		t.Fatalf("case-variant keys collided on run_id %s", admLower.Admission.RunID)
+	}
+
+	// Cross-principal isolation: CLI local:desk using the exact same literal key "SubmitKey-1"
+	// does NOT collide with mcp:desk.
+	cliAdm, err := SubmitWorkRun(WorkSubmitRequest{
+		V:              1,
+		Op:             WorkOpRunSubmit,
+		IdempotencyKey: "SubmitKey-1",
+		Kind:           WorkRunKindGoal,
+		Goal:           "CLI desk goal with same literal key",
+		Bead:           "work-0142",
+	}, WorkWriteOptions{
+		StateDir: stateDir,
+		Now:      func() time.Time { return now },
+		Caller:   WorkCaller{PrincipalID: "local:desk", ActorKind: qmpKindDesk, ActorName: qmpKindDesk},
+	})
+	if err != nil {
+		t.Fatalf("CLI local:desk submit with same literal key failed: %v", err)
+	}
+	if cliAdm.Admission.RunID == adm1.Admission.RunID {
+		t.Fatalf("mcp:desk and local:desk collided on run_id %s", cliAdm.Admission.RunID)
+	}
+
+	// 3. Single-target STATUS submission (bead ID + strictly anchored GitHub PR URL).
+	sResp := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "status-1", mcpProtocolVersion, "qm_run_submit", map[string]any{
+		"v":               1,
+		"kind":            "verb",
+		"verb":            "STATUS",
+		"target":          "https://github.com/example/service-api/pull/88",
+		"why":             "check merge status",
+		"idempotency_key": "SubmitKey-1", // same literal key in submit.verb family is independent from submit.goal!
+	})))
+	var sAdm WorkAdmissionEnvelope
+	if err := json.Unmarshal(sResp.StructuredContent, &sAdm); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(sAdm.Admission.RunID, "run-v-") || sAdm.Admission.Verb != JobVerbStatus || sAdm.Admission.Deduped {
+		t.Fatalf("unexpected STATUS admission: %+v", sAdm.Admission)
+	}
+	// Readable via qm_run_get using canonical run_id.
+	getResp := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "get-status", mcpProtocolVersion, "qm_run_get", map[string]any{
+		"v": 1, "run_id": sAdm.Admission.RunID,
+	})))
+	if getResp.IsError || !strings.Contains(getResp.Content[0].Text, sAdm.Admission.RunID) {
+		t.Fatalf("qm_run_get on submitted STATUS run failed: %s", getResp.Content[0].Text)
+	}
+
+	// 4. Concurrent race test on identical key produces exactly one run_id across goroutines.
+	type raceResult struct {
+		runID string
+		err   error
+	}
+	resultsCh := make(chan raceResult, 6)
+	var wg sync.WaitGroup
+	reqs := make([][]byte, 6)
+	for i := range 6 {
+		reqs[i] = mcpTestCallReq(t, i+100, mcpProtocolVersion, "qm_run_submit", map[string]any{
+			"v":               1,
+			"kind":            "goal",
+			"goal":            "Concurrent goal check",
+			"bead":            "work-0142",
+			"idempotency_key": "race-key-1",
+		})
+	}
+	for i := range 6 {
+		req := reqs[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			raw, ok := deskSrv.HandleLine(context.Background(), req)
+			if !ok {
+				resultsCh <- raceResult{err: errors.New("no response")}
+				return
+			}
+			var rpcResp mcpRPCResp
+			if uerr := json.Unmarshal(raw, &rpcResp); uerr != nil {
+				resultsCh <- raceResult{err: uerr}
+				return
+			}
+			if rpcResp.Error != nil {
+				resultsCh <- raceResult{err: errors.New(rpcResp.Error.Message)}
+				return
+			}
+			var callView mcpToolCallResultView
+			if uerr := json.Unmarshal(rpcResp.Result, &callView); uerr != nil {
+				resultsCh <- raceResult{err: uerr}
+				return
+			}
+			if callView.IsError {
+				resultsCh <- raceResult{err: errors.New(string(callView.StructuredContent))}
+				return
+			}
+			var a WorkAdmissionEnvelope
+			if uerr := json.Unmarshal(callView.StructuredContent, &a); uerr != nil {
+				resultsCh <- raceResult{err: uerr}
+				return
+			}
+			resultsCh <- raceResult{runID: a.Admission.RunID}
+		}()
+	}
+	wg.Wait()
+	close(resultsCh)
+	var firstRaceRunID string
+	for res := range resultsCh {
+		if res.err != nil {
+			t.Fatalf("concurrent submit failed: %v", res.err)
+		}
+		if res.runID == "" {
+			t.Fatal("concurrent submit returned empty run_id")
+		}
+		if firstRaceRunID == "" {
+			firstRaceRunID = res.runID
+		} else if res.runID != firstRaceRunID {
+			t.Fatalf("concurrent run_ids diverged: %q vs %q", res.runID, firstRaceRunID)
+		}
+	}
+
+	// 5. Revoked caller denied on replay (zero cached admission or run_id leaked).
+	revoked = true
+	revResp := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "rev-replay", mcpProtocolVersion, "qm_run_submit", map[string]any{
+		"v":               1,
+		"kind":            "goal",
+		"goal":            "Verify release readiness for service-api",
+		"bead":            "work-0142",
+		"idempotency_key": "SubmitKey-1",
+	})))
+	if revResp.Error.Code != qmpNotAuthorized {
+		t.Fatalf("revoked replay code = %q, want not_authorized", revResp.Error.Code)
+	}
+	if strings.Contains(revResp.Error.Message, adm1.Admission.RunID) {
+		t.Fatalf("revoked replay leaked run_id: %+v", revResp.Error)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 12. Stage T4-Write: qm_run_cancel (canonical run_id, L1 pre-admission, ownership)
+
+func TestMCPRunCancelL1ParityCanonicalIDAndOwnership(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+
+	cfg := defaultConfig()
+	cfg.Operator = "alice"
+	now := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
+	var deniedLogs []string
+	logDenied := func(bead, tool, detail string) {
+		deniedLogs = append(deniedLogs, tool+":"+detail)
+	}
+
+	deskSrv := mcpNewTestServer(t, mcpProfileDesk, cfg, mcpTestEnvMap(layerEnv, layerDesk), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now }
+		sc.JournalScopeDenied = logDenied
+	})
+	coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, cfg, mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now }
+		sc.JournalScopeDenied = logDenied
+	})
+
+	// Seed queued runs owned by desk, coordinator, and operator.
+	deskSubmit := func(key, goal string) WorkAdmissionEnvelope {
+		t.Helper()
+		res := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "sub-"+key, mcpProtocolVersion, "qm_run_submit", map[string]any{
+			"v": 1, "kind": "goal", "goal": goal, "bead": "work-0142", "idempotency_key": key,
+		})))
+		var adm WorkAdmissionEnvelope
+		if err := json.Unmarshal(res.StructuredContent, &adm); err != nil {
+			t.Fatal(err)
+		}
+		return adm
+	}
+
+	deskGoal := deskSubmit("dg-1", "Desk queued goal to cancel")
+	deskGoalForCoord := deskSubmit("dg-2", "Desk queued goal for coordinator cancel")
+	deskRunning := deskSubmit("dg-3", "Desk running goal")
+	deskParked := deskSubmit("dg-4", "Desk parked goal")
+	if _, err := TransitionDelegation(deskRunning.Admission.LegacyRef.ID, DelegationRunning, "working", coordinatorExecActor, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TransitionDelegation(deskParked.Admission.LegacyRef.ID, DelegationParked, "waiting", coordinatorExecActor, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Coordinator-owned and operator-owned queued runs.
+	coordOwned, err := CreateDelegation(DelegationRequest{Goal: "Coordinator queued goal", Bead: "work-0142", CreatedBy: coordinatorExecActor}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordOwnedID, _ := CanonicalDelegationRunID(coordOwned.ID)
+	opOwned, err := CreateDelegation(DelegationRequest{Goal: "Operator queued goal", Bead: "work-0142", CreatedBy: "alice"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opOwnedID, _ := CanonicalDelegationRunID(opOwned.ID)
+
+	// 1. Canonical run_id & target_kind enforcement.
+	for _, tc := range []struct {
+		name     string
+		args     map[string]any
+		wantCode qmpCode
+	}{
+		{"bare legacy dlg id rejected", map[string]any{"v": 1, "run_id": deskGoal.Admission.LegacyRef.ID, "idempotency_key": "c-legacy"}, qmpInvalidRequest},
+		{"short prefix rejected", map[string]any{"v": 1, "run_id": "9a1b2c", "idempotency_key": "c-prefix"}, qmpInvalidRequest},
+		{"reserved run-a returns unsupported_authority", map[string]any{"v": 1, "run_id": "run-a-0123456789abcdef0123456789abcdef", "idempotency_key": "c-auth"}, qmpUnsupportedAuthority},
+		{"effect_slot target_kind returns unsupported_authority", map[string]any{"v": 1, "target_kind": "effect_slot", "target_id": "slot-1", "idempotency_key": "c-slot"}, qmpUnsupportedAuthority},
+		{"decision_presentation returns unsupported_authority", map[string]any{"v": 1, "target_kind": "decision_presentation", "target_id": "dec-111111111111", "idempotency_key": "c-dec"}, qmpUnsupportedAuthority},
+		{"absent run returns not_found", map[string]any{"v": 1, "run_id": "run-g-000000000000", "idempotency_key": "c-missing"}, qmpNotFound},
+		{"running run returns already_admitted", map[string]any{"v": 1, "run_id": deskRunning.Admission.RunID, "idempotency_key": "c-running"}, qmpAlreadyAdmitted},
+		{"parked run returns unsupported_authority", map[string]any{"v": 1, "run_id": deskParked.Admission.RunID, "idempotency_key": "c-parked"}, qmpUnsupportedAuthority},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-"+tc.name, mcpProtocolVersion, "qm_run_cancel", tc.args)))
+			if errEnv.Error.Code != tc.wantCode {
+				t.Fatalf("code = %q, want %q (msg=%q)", errEnv.Error.Code, tc.wantCode, errEnv.Error.Message)
+			}
+		})
+	}
+	// Passing both run_id and target_id fails with protocol -32602.
+	bothResp := mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-both", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": deskGoal.Admission.RunID, "target_id": deskGoal.Admission.RunID, "idempotency_key": "c-both",
+	}))
+	if bothResp.Error == nil || bothResp.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("both run_id and target_id got %+v, want -32602", bothResp.Error)
+	}
+
+	// 2. Ownership enforcement: desk cannot cancel coordinator-owned or operator-owned runs.
+	for _, foreignID := range []string{coordOwnedID, opOwnedID} {
+		errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "desk-own-"+foreignID, mcpProtocolVersion, "qm_run_cancel", map[string]any{
+			"v": 1, "run_id": foreignID, "idempotency_key": "c-foreign-" + foreignID[len(foreignID)-4:], "reason": "no",
+		})))
+		if errEnv.Error.Code != qmpNotAuthorized {
+			t.Fatalf("desk canceling %s got %q, want not_authorized", foreignID, errEnv.Error.Code)
+		}
+	}
+	// Coordinator cannot cancel operator-owned runs, but CAN cancel desk-owned queued runs.
+	opErr := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "coord-op", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": opOwnedID, "idempotency_key": "c-coord-op", "reason": "no",
+	})))
+	if opErr.Error.Code != qmpNotAuthorized {
+		t.Fatalf("coordinator canceling operator run got %q, want not_authorized", opErr.Error.Code)
+	}
+	if len(deniedLogs) < 3 {
+		t.Fatalf("expected SCOPE_DENIED journal entries for ownership refusals, got %v", deniedLogs)
+	}
+
+	// 3. Desk cancels its own queued run -> canceled, immutable replay, key_conflict, then new key -> invalid_transition.
+	c1 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-ok-1", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": deskGoal.Admission.RunID, "idempotency_key": "cancel-k1", "reason": "superseded",
+	})))
+	var cAdm1 WorkAdmissionEnvelope
+	if err := json.Unmarshal(c1.StructuredContent, &cAdm1); err != nil {
+		t.Fatal(err)
+	}
+	if cAdm1.Admission.Status != WorkAdmissionStatusCanceled || cAdm1.Admission.Deduped || !cAdm1.Admission.AcceptedAt.Equal(now) {
+		t.Fatalf("unexpected cancel admission: %+v", cAdm1.Admission)
+	}
+
+	now = now.Add(4 * time.Minute)
+	c2 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-ok-2", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": deskGoal.Admission.RunID, "idempotency_key": "cancel-k1", "reason": "superseded",
+	})))
+	var cAdm2 WorkAdmissionEnvelope
+	if err := json.Unmarshal(c2.StructuredContent, &cAdm2); err != nil {
+		t.Fatal(err)
+	}
+	if !cAdm2.Admission.Deduped || !cAdm2.Admission.AcceptedAt.Equal(cAdm1.Admission.AcceptedAt) {
+		t.Fatalf("cancel replay did not preserve accepted_at: got=%+v want=%+v", cAdm2.Admission, cAdm1.Admission)
+	}
+
+	cConflict := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-conflict", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": deskGoal.Admission.RunID, "idempotency_key": "cancel-k1", "reason": "other reason",
+	})))
+	if cConflict.Error.Code != qmpKeyConflict {
+		t.Fatalf("cancel key conflict code = %q, want key_conflict", cConflict.Error.Code)
+	}
+
+	// New key on already-canceled run -> invalid_transition.
+	cTerm := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-term", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": deskGoal.Admission.RunID, "idempotency_key": "cancel-k2", "reason": "again",
+	})))
+	if cTerm.Error.Code != qmpInvalidTransition {
+		t.Fatalf("cancel terminal code = %q, want invalid_transition", cTerm.Error.Code)
+	}
+
+	// Coordinator cancels desk-owned queued run cleanly via target_id alias.
+	cc := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "c-coord-ok", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "target_kind": "run", "target_id": deskGoalForCoord.Admission.RunID, "idempotency_key": "coord-cancel-1", "reason": "re-queued",
+	})))
+	if cc.IsError || !strings.Contains(cc.Content[0].Text, `"status":"canceled"`) {
+		t.Fatalf("coordinator cancel of desk queued run failed: %s", cc.Content[0].Text)
+	}
+
+	// 4. Verb STATUS run (run-v-*) cancel parity: bare 64-hex rejected, desk cancels own
+	// queued STATUS run, and operator-created STATUS run is protected from both desk and coordinator.
+	statusSubRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "sub-status-cancel", mcpProtocolVersion, "qm_run_submit", map[string]any{
+		"v": 1, "kind": "verb", "verb": "STATUS", "target": "work-0142", "idempotency_key": "st-sub-1",
+	})))
+	var stAdm WorkAdmissionEnvelope
+	if err := json.Unmarshal(statusSubRes.StructuredContent, &stAdm); err != nil {
+		t.Fatal(err)
+	}
+	bareJobCancel := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-bare-job", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": stAdm.Admission.LegacyRef.ID, "idempotency_key": "st-bare-1",
+	})))
+	if bareJobCancel.Error.Code != qmpInvalidRequest {
+		t.Fatalf("bare 64-hex cancel code = %q, want invalid_request", bareJobCancel.Error.Code)
+	}
+	stCancel := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-st-ok", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": stAdm.Admission.RunID, "idempotency_key": "st-cancel-1", "reason": "not needed",
+	})))
+	if stCancel.IsError || !strings.Contains(stCancel.Content[0].Text, `"status":"canceled"`) {
+		t.Fatalf("desk STATUS cancel failed: %s", stCancel.Content[0].Text)
+	}
+
+	// Operator-created queued STATUS job cannot be canceled by desk or coordinator.
+	opJobAdm, err := SubmitWorkRun(WorkSubmitRequest{
+		V: 1, Op: WorkOpRunSubmit, IdempotencyKey: "op-st-1",
+		Kind: WorkRunKindVerb, Verb: JobVerbStatus, Target: "work-0142",
+	}, WorkWriteOptions{
+		StateDir: stateDir,
+		Now:      func() time.Time { return now },
+		Caller:   WorkCaller{PrincipalID: "local:operator", ActorKind: qmpKindOperator, ActorName: "alice"},
+	})
+	if err != nil {
+		t.Fatalf("seed operator STATUS job: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		srv  *mcpServer
+	}{
+		{"desk", deskSrv},
+		{"coordinator", coordSrv},
+	} {
+		errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, tc.srv, mcpTestCallReq(t, "c-opjob-"+tc.name, mcpProtocolVersion, "qm_run_cancel", map[string]any{
+			"v": 1, "run_id": opJobAdm.Admission.RunID, "idempotency_key": "opjob-deny-" + tc.name,
+		})))
+		if errEnv.Error.Code != qmpNotAuthorized {
+			t.Fatalf("%s canceling operator STATUS job got %q, want not_authorized", tc.name, errEnv.Error.Code)
+		}
+	}
+
+	// Corrupt spec.json returns unavailable without creating any key record.
+	corruptDelegDir := filepath.Join(stateDir, "delegations", "dlg-deadbeef1234")
+	if err := os.MkdirAll(corruptDelegDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDelegDir, "spec.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptErr := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-corrupt", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": "run-g-deadbeef1234", "idempotency_key": "c-corrupt-1",
+	})))
+	if corruptErr.Error.Code != qmpUnavailable {
+		t.Fatalf("corrupt run cancel code = %q, want unavailable", corruptErr.Error.Code)
+	}
+
+	// Symlinked spec.json is rejected strictly via readRegularFileStrict.
+	symDelegDir := filepath.Join(stateDir, "delegations", "dlg-beefcafe1234")
+	if err := os.MkdirAll(symDelegDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetSpec := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(targetSpec, []byte(`{"version":1,"id":"dlg-beefcafe1234","goal":"x","created_by":"desk","created_at":"2026-12-06T04:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetSpec, filepath.Join(symDelegDir, "spec.json")); err != nil {
+		t.Fatal(err)
+	}
+	symErr := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "c-symlink", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+		"v": 1, "run_id": "run-g-beefcafe1234", "idempotency_key": "c-sym-1",
+	})))
+	if symErr.Error.Code != qmpUnavailable {
+		t.Fatalf("symlinked spec.json cancel code = %q, want unavailable", symErr.Error.Code)
+	}
+
+	// Case-insensitive operator-creator protection (mixed-case cfg.Operator and legacy alias).
+	for idx, opCreator := range []string{"ALICE", "Alice", strings.ToLower(legacyOperatorAlias), "HUMAN", "Operator"} {
+		dOp, cerr := CreateDelegation(DelegationRequest{Goal: "Op run " + opCreator, Bead: "work-0142", CreatedBy: opCreator}, now)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		dOpID, _ := CanonicalDelegationRunID(dOp.ID)
+		errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, 900+idx, mcpProtocolVersion, "qm_run_cancel", map[string]any{
+			"v": 1, "run_id": dOpID, "idempotency_key": "c-opcase-" + opCreator,
+		})))
+		if errEnv.Error.Code != qmpNotAuthorized {
+			t.Fatalf("coordinator canceling operator creator %q got %q, want not_authorized", opCreator, errEnv.Error.Code)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 13. Stage T4-Write: qm_run_reply (coordinator only, floors, canonical run-g-*)
+
+func TestMCPRunReplyCoordinatorFloorsCanonicalIDAndRedaction(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+
+	cfg := defaultConfig()
+	cfg.CoordinatorMode = coordinatorModeDelegated
+	now := time.Date(2026, 12, 6, 5, 0, 0, 0, time.UTC)
+	wokeCount := 0
+	coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, cfg, mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now }
+		sc.WakeDesk = func(time.Time) bool {
+			wokeCount++
+			return true
+		}
+	})
+
+	d, err := CreateDelegation(DelegationRequest{Goal: "Complete stage T4-Write", Bead: "work-0142", CreatedBy: qmpKindDesk}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, _ := CanonicalDelegationRunID(d.ID)
+
+	// 1. Canonical run-g-* only; verb run and bare legacy id refused.
+	for _, tc := range []struct {
+		name     string
+		runID    string
+		wantCode qmpCode
+	}{
+		{"bare dlg id", d.ID, qmpInvalidRequest},
+		{"verb run refused", "run-v-" + strings.Repeat("a", 64), qmpInvalidRequest},
+		{"reserved run-a refused", "run-a-" + strings.Repeat("b", 32), qmpUnsupportedAuthority},
+		{"missing goal run", "run-g-000000000000", qmpNotFound},
+	} {
+		errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-"+tc.name, mcpProtocolVersion, "qm_run_reply", map[string]any{
+			"v": 1, "run_id": tc.runID, "status": "parked", "summary": "Waiting on verification results.",
+		})))
+		if errEnv.Error.Code != tc.wantCode {
+			t.Fatalf("%s: code = %q, want %q", tc.name, errEnv.Error.Code, tc.wantCode)
+		}
+	}
+
+	// 2. Nested spoofed privilege field & case-variant key inside result fail with -32602.
+	nestedSpoof := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-spoof", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID,
+		"result": map[string]any{"outcome": "done", "summary": "Completed the task cleanly.", "Actor": "operator"},
+	}))
+	if nestedSpoof.Error == nil || nestedSpoof.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("nested spoof got %+v, want -32602", nestedSpoof.Error)
+	}
+	nestedCase := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-case", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID,
+		"result": map[string]any{"Outcome": "done", "summary": "Completed the task cleanly."},
+	}))
+	if nestedCase.Error == nil || nestedCase.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("nested case-variant got %+v, want -32602", nestedCase.Error)
+	}
+
+	// 3. Park transition succeeds.
+	parkRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-park", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID, "status": "parked", "summary": "Waiting on CI verification run.",
+	})))
+	if parkRes.IsError || !strings.Contains(parkRes.Content[0].Text, `"state":"parked"`) {
+		t.Fatalf("park reply failed: %s", parkRes.Content[0].Text)
+	}
+
+	// 4. Floor refusals & /tap/ Safe URL refusal leave delegation open.
+	badSummary := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-floor-sum", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID, "status": "done", "summary": "ok",
+	})))
+	if badSummary.Error.Code != qmpInvalidResult || badSummary.Error.Details["floor"] != runFloorSummary {
+		t.Fatalf("placeholder summary got %+v, want invalid_result(summary)", badSummary.Error)
+	}
+	// Regression: blank/whitespace beads in prose done reply MUST NOT bypass done_names_work floor,
+	// and null elements in beads arrays MUST be rejected with -32602 while leaving delegation open.
+	for _, blankBeads := range [][]string{{""}, {"   "}, {"", " \t "}} {
+		blankRes := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-blank-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
+			"v": 1, "run_id": runID, "status": "done",
+			"summary": "Completed the work cleanly and verified all tests.",
+			"beads":   blankBeads,
+		})))
+		if blankRes.Error.Code != qmpInvalidResult || blankRes.Error.Details["floor"] != runFloorDoneNamesWork {
+			t.Fatalf("blank prose beads %q got %+v, want invalid_result(done_names_work)", blankBeads, blankRes.Error)
+		}
+	}
+	nullProseBeads := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-null-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID, "status": "done",
+		"summary": "Completed the work cleanly and verified all tests.",
+		"beads":   []any{nil},
+	}))
+	if nullProseBeads.Error == nil || nullProseBeads.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("beads=[null] got resp=%s err=%+v, want -32602", string(nullProseBeads.Result), nullProseBeads.Error)
+	}
+	nullResultBeads := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-null-res-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID,
+		"result": map[string]any{
+			"outcome": "done",
+			"summary": "Completed the work cleanly and verified all tests.",
+			"beads":   []any{nil},
+		},
+	}))
+	if nullResultBeads.Error == nil || nullResultBeads.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("result.beads=[null] got resp=%s err=%+v, want -32602", string(nullResultBeads.Result), nullResultBeads.Error)
+	}
+	// Verify delegation is still open (parked) and desk was never woken.
+	stillOpen, err := GetDelegation(d.ID)
+	if err != nil || stillOpen.Terminal || wokeCount != 0 {
+		t.Fatalf("floor/null refusals must leave delegation open without waking desk: state=%q term=%v woke=%d err=%v",
+			stillOpen.State, stillOpen.Terminal, wokeCount, err)
+	}
+	badVerified := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-floor-ver", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID,
+		"result": map[string]any{
+			"outcome": "done",
+			"summary": "Completed all checks cleanly.",
+			"beads":   []string{"work-0142"},
+			"verified": []any{
+				map[string]any{"field": "beads", "by": "coordinator", "at": now.Format(time.RFC3339)},
+			},
+		},
+	})))
+	if badVerified.Error.Code != qmpInvalidResult || badVerified.Error.Details["floor"] != runFloorVerified {
+		t.Fatalf("verified spoof got %+v, want invalid_result(verified)", badVerified.Error)
+	}
+	badTapURL := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-tap", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID,
+		"result": map[string]any{
+			"outcome": "done",
+			"summary": "Completed all checks cleanly.",
+			"changes": []any{
+				map[string]any{"kind": "pr", "url": "http://control-host.example.ts.net:8642/tap/secret-bearer"},
+			},
+		},
+	})))
+	if badTapURL.Error.Code != qmpInvalidRequest {
+		t.Fatalf("/tap/ URL in change got %+v, want invalid_request", badTapURL.Error)
+	}
+	cancelRedirect := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-cancel", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID, "status": "canceled", "summary": "nope",
+	})))
+	if cancelRedirect.Error.Code != qmpInvalidRequest || cancelRedirect.Error.Details["redirect_operation"] != "run.cancel" {
+		t.Fatalf("status=canceled got %+v, want redirect to run.cancel", cancelRedirect.Error)
+	}
+
+	// 5. Valid typed done reply finishes delegation, wakes desk, and scrubs host paths.
+	doneRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-done", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID,
+		"result": map[string]any{
+			"outcome":   "done",
+			"summary":   "Shipped changes cleanly and verified all tests.",
+			"beads":     []string{"work-0142"},
+			"changes":   []any{map[string]any{"kind": "pr", "url": "https://github.com/example/service-api/pull/99", "state": "merged"}},
+			"artifacts": []any{map[string]any{"path": "/home/example/private/report.md"}},
+		},
+	})))
+	if doneRes.IsError {
+		t.Fatalf("typed done reply failed: %s", doneRes.Content[0].Text)
+	}
+	if wokeCount != 1 {
+		t.Fatalf("wokeCount = %d, want 1", wokeCount)
+	}
+	if strings.Contains(doneRes.Content[0].Text, "/home/example/") {
+		t.Fatalf("qm_run_reply leaked raw host path: %s", doneRes.Content[0].Text)
+	}
+	var repEnv mcpRunReplyEnvelope
+	if err := json.Unmarshal(doneRes.StructuredContent, &repEnv); err != nil {
+		t.Fatal(err)
+	}
+	if repEnv.State != DelegationDone || !repEnv.Terminal || repEnv.Deduped || repEnv.DeskEvent != string(DeskDelegationDone) {
+		t.Fatalf("unexpected reply envelope: %+v", repEnv)
+	}
+
+	// 6. Repeating same outcome reports deduped=true without waking desk again;
+	// different outcome fails with invalid_transition.
+	dupRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-dup", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID, "status": "done", "summary": "Shipped changes cleanly and verified all tests.", "beads": []string{"work-0142"},
+	})))
+	if dupRes.IsError || !strings.Contains(dupRes.Content[0].Text, `"deduped":true`) || wokeCount != 1 {
+		t.Fatalf("duplicate reply unexpected: woke=%d body=%s", wokeCount, dupRes.Content[0].Text)
+	}
+	diffErr := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-diff", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": runID, "status": "blocked", "summary": "Tried to flip finished run to blocked.", "error": "nope",
+	})))
+	if diffErr.Error.Code != qmpInvalidTransition {
+		t.Fatalf("conflicting terminal reply code = %q, want invalid_transition", diffErr.Error.Code)
+	}
+
+	// 7. Corrupt delegation on disk returns unavailable and appends zero bytes.
+	corruptDir := filepath.Join(stateDir, "delegations", "dlg-cafebabe1234")
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "spec.json"), []byte(`{"version":1,"id":"dlg-cafebabe1234","goal":"test","created_at":"2026-12-06T05:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tornBytes := []byte("{torn-json-line\n")
+	eventsPath := filepath.Join(corruptDir, "events.jsonl")
+	if err := os.WriteFile(eventsPath, tornBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptRep := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-corrupt", mcpProtocolVersion, "qm_run_reply", map[string]any{
+		"v": 1, "run_id": "run-g-cafebabe1234", "status": "parked", "summary": "Should fail closed on corrupt log.",
+	})))
+	if corruptRep.Error.Code != qmpUnavailable {
+		t.Fatalf("corrupt delegation reply code = %q, want unavailable", corruptRep.Error.Code)
+	}
+	gotEvents, err := os.ReadFile(eventsPath)
+	if err != nil || !bytes.Equal(gotEvents, tornBytes) {
+		t.Fatalf("corrupt delegation events.jsonl was modified: got=%q err=%v", string(gotEvents), err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 14. Stage T4-Write: qm_tell (coordinator only, deadlines, scoped idempotency)
+
+func TestMCPTellCoordinatorDeadlinesIdempotencyAndSafety(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+
+	now := time.Date(2026, 12, 6, 6, 0, 0, 0, time.UTC)
+	workerState := "idle"
+	var typed []string
+	msgEnv := messageEnv{
+		cfg: defaultConfig(),
+		now: func() time.Time { return now },
+		show: func(id string) (Bead, error) {
+			if id == "work-0142" {
+				return Bead{ID: "work-0142", Status: StatusInProgress}, nil
+			}
+			return Bead{}, errBeadNotFound
+		},
+		getenv: mcpTestEnvMap(layerEnv, layerExec),
+		agentFor: func(host, name string) (*Agent, error) {
+			if name == agentName("work-0142") {
+				return &Agent{Name: name, PaneID: "w1:p1", Status: workerState}, nil
+			}
+			return nil, nil
+		},
+		typeInto: func(host, pane, text string) error {
+			typed = append(typed, text)
+			return nil
+		},
+		enforce: func(Bead, string, string) (string, error) { return "", nil },
+		note:    func(string, string) error { return nil },
+		logf:    func(string, ...any) {},
+	}
+	coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, defaultConfig(), mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now }
+		sc.MessageEnv = &msgEnv
+	})
+
+	// 1. Immediate delivery to idle worker with scoped idempotency_key.
+	t1 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "tell-1", mcpProtocolVersion, "qm_tell", map[string]any{
+		"v":               1,
+		"bead":            "work-0142",
+		"text":            "Rebase onto main and re-run race tests.",
+		"idempotency_key": "tell-k1",
+	})))
+	if t1.IsError {
+		t.Fatalf("qm_tell failed: %s", t1.Content[0].Text)
+	}
+	var env1 mcpTellEnvelope
+	if err := json.Unmarshal(t1.StructuredContent, &env1); err != nil {
+		t.Fatal(err)
+	}
+	if env1.Status != "delivered" || env1.Message.State != messageDelivered || env1.Deduped {
+		t.Fatalf("unexpected tell result: %+v", env1)
+	}
+	if env1.Message.Key != "tell-k1" {
+		t.Fatalf("message key = %q, want client key tell-k1 (must not expose internal hash)", env1.Message.Key)
+	}
+	if env1.Message.From == nil || env1.Message.From.Kind != qmpKindCoordinator || env1.Message.From.Attestation.Level != qmpAttestAgent {
+		t.Fatalf("unexpected sender actor: %+v", env1.Message.From)
+	}
+	if len(typed) != 1 {
+		t.Fatalf("typed count = %d, want 1", len(typed))
+	}
+
+	// Replay with same key returns deduped=true without sending twice.
+	t2 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "tell-2", mcpProtocolVersion, "qm_tell", map[string]any{
+		"v":               1,
+		"bead":            "work-0142",
+		"text":            "Rebase onto main and re-run race tests.",
+		"idempotency_key": "tell-k1",
+	})))
+	var env2 mcpTellEnvelope
+	if err := json.Unmarshal(t2.StructuredContent, &env2); err != nil {
+		t.Fatal(err)
+	}
+	if !env2.Deduped || env2.Message.ID != env1.Message.ID || len(typed) != 1 {
+		t.Fatalf("tell replay broke dedupe: env=%+v typed=%d", env2, len(typed))
+	}
+
+	// Conflicting text on same key -> sanitized key_conflict (no msg- ID or internal mk- hash).
+	tConf := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "tell-conf", mcpProtocolVersion, "qm_tell", map[string]any{
+		"v":               1,
+		"bead":            "work-0142",
+		"text":            "Different instruction.",
+		"idempotency_key": "tell-k1",
+	})))
+	if tConf.Error.Code != qmpKeyConflict || tConf.Error.Details["key"] != "tell-k1" {
+		t.Fatalf("tell conflict = %+v, want sanitized key_conflict", tConf.Error)
+	}
+	if _, leakedID := tConf.Error.Details["id"]; leakedID || strings.Contains(tConf.Error.Message, "mk-") {
+		t.Fatalf("tell key_conflict leaked internal details: %+v", tConf.Error)
+	}
+
+	// 2. Busy worker: without not_after -> worker_working; with future not_after -> held; past not_after -> message_expired.
+	workerState = "working"
+	busyErr := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "tell-busy", mcpProtocolVersion, "qm_tell", map[string]any{
+		"v": 1, "bead": "work-0142", "text": "Immediate while busy",
+	})))
+	if busyErr.Error.Code != qmpWorkerWorking {
+		t.Fatalf("busy tell code = %q, want worker_working", busyErr.Error.Code)
+	}
+
+	heldRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "tell-held", mcpProtocolVersion, "qm_tell", map[string]any{
+		"v":         1,
+		"bead":      "work-0142",
+		"text":      "Wait until idle then check logs.",
+		"not_after": now.Add(10 * time.Minute).Format(time.RFC3339),
+	})))
+	if heldRes.IsError || !strings.Contains(heldRes.Content[0].Text, `"status":"held"`) {
+		t.Fatalf("held tell failed: %s", heldRes.Content[0].Text)
+	}
+
+	expErr := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "tell-exp", mcpProtocolVersion, "qm_tell", map[string]any{
+		"v":         1,
+		"bead":      "work-0142",
+		"text":      "Already expired.",
+		"not_after": now.Format(time.RFC3339),
+	})))
+	if expErr.Error.Code != qmpMessageExpired {
+		t.Fatalf("expired tell code = %q, want message_expired", expErr.Error.Code)
+	}
+
+	// Unknown bead -> not_found.
+	nfErr := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "tell-nf", mcpProtocolVersion, "qm_tell", map[string]any{
+		"v": 1, "bead": "work-9999", "text": "Missing bead.",
+	})))
+	if nfErr.Error.Code != qmpNotFound {
+		t.Fatalf("missing bead tell code = %q, want not_found", nfErr.Error.Code)
+	}
+
+	// Response scrubs /tap/ URLs even if echoed inside message text.
+	workerState = "idle"
+	tapTell := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "tell-tap", mcpProtocolVersion, "qm_tell", map[string]any{
+		"v": 1, "bead": "work-0142", "text": "Never use http://box.example.ts.net:8642/tap/secret-bearer",
+	})))
+	if tapTell.IsError || strings.Contains(tapTell.Content[0].Text, "/tap/secret-bearer") {
+		t.Fatalf("qm_tell response leaked /tap/ URL: %s", tapTell.Content[0].Text)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 15. Stage T4-Write: qm_signal_emit & qm_lease_* (role scoping, isolation, idempotency)
+
+func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+
+	now := time.Date(2026, 12, 6, 7, 0, 0, 0, time.UTC)
+	var denied []string
+	logDenied := func(bead, tool, detail string) {
+		denied = append(denied, bead+":"+tool)
+	}
+
+	wASrv := mcpNewTestServer(t, roleImplementer, defaultConfig(), mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142"), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now }
+		sc.JournalScopeDenied = logDenied
+	})
+	wBSrv := mcpNewTestServer(t, roleRollout, defaultConfig(), mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0143", "QUARTERMASTER_ROLE", roleRollout), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now }
+		sc.JournalScopeDenied = logDenied
+	})
+	coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, defaultConfig(), mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now }
+		sc.JournalScopeDenied = logDenied
+	})
+
+	// --- Signals ---
+	// 1. Worker A emits own-bead signal with safe evidence and scoped idempotency_key.
+	sigA1 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-a1", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+		"v":               1,
+		"name":            "deploy",
+		"value":           "verified",
+		"evidence":        []string{"https://github.com/example/service-api/pull/88", "commit:7c9e2a1f"},
+		"note":            "Checked http://box.example.ts.net:8642/tap/sig-secret",
+		"idempotency_key": "shared-literal-key",
+	})))
+	if sigA1.IsError {
+		t.Fatalf("worker A signal emit failed: %s", sigA1.Content[0].Text)
+	}
+	if strings.Contains(sigA1.Content[0].Text, "/tap/sig-secret") {
+		t.Fatalf("qm_signal_emit leaked /tap/ token: %s", sigA1.Content[0].Text)
+	}
+	var sEnvA mcpSignalEmitEnvelope
+	if err := json.Unmarshal(sigA1.StructuredContent, &sEnvA); err != nil {
+		t.Fatal(err)
+	}
+	if sEnvA.Signal != "work-0142/deploy" || sEnvA.Record.Source != signalAsserted || sEnvA.Record.By == nil || sEnvA.Record.By.Attestation.Via != qmpViaMCP {
+		t.Fatalf("unexpected signal record: %+v", sEnvA)
+	}
+
+	// Same literal idempotency_key on Worker B and Coordinator MUST NOT collide with Worker A.
+	sigB1 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "sig-b1", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+		"v":               1,
+		"name":            "deploy",
+		"value":           "ready",
+		"idempotency_key": "shared-literal-key",
+	})))
+	if sigB1.IsError {
+		t.Fatalf("worker B signal emit with same literal key collided: %s", sigB1.Content[0].Text)
+	}
+	sigC1 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "sig-c1", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+		"v":               1,
+		"bead":            "work-0144",
+		"name":            "deploy",
+		"value":           "pending",
+		"idempotency_key": "shared-literal-key",
+	})))
+	if sigC1.IsError {
+		t.Fatalf("coordinator signal emit with same literal key collided: %s", sigC1.Content[0].Text)
+	}
+
+	// Replay on Worker A deduplicates; conflicting value on Worker A returns sanitized key_conflict.
+	sigADup := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-adup", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+		"v":               1,
+		"name":            "deploy",
+		"value":           "verified",
+		"evidence":        []string{"https://github.com/example/service-api/pull/88", "commit:7c9e2a1f"},
+		"note":            "Checked http://box.example.ts.net:8642/tap/sig-secret",
+		"idempotency_key": "shared-literal-key",
+	})))
+	if !strings.Contains(sigADup.Content[0].Text, `"deduped":true`) {
+		t.Fatalf("expected deduped=true on signal replay, got %s", sigADup.Content[0].Text)
+	}
+	sigAConf := mcpDecodeDomainError(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-aconf", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+		"v":               1,
+		"name":            "deploy",
+		"value":           "failed",
+		"idempotency_key": "shared-literal-key",
+	})))
+	if sigAConf.Error.Code != qmpKeyConflict || sigAConf.Error.Details["key"] != "shared-literal-key" {
+		t.Fatalf("signal conflict = %+v", sigAConf.Error)
+	}
+	if _, hasID := sigAConf.Error.Details["id"]; hasID || strings.Contains(sigAConf.Error.Message, "mk-") {
+		t.Fatalf("signal key_conflict leaked internal details: %+v", sigAConf.Error)
+	}
+
+	// Cross-bead worker emit and /tap/ evidence URL refused.
+	sigCross := mcpDecodeDomainError(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-cross", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+		"v": 1, "bead": "work-0143", "name": "deploy", "value": "verified",
+	})))
+	if sigCross.Error.Code != qmpNotAuthorized {
+		t.Fatalf("cross-bead signal emit code = %q, want not_authorized", sigCross.Error.Code)
+	}
+	sigTap := mcpDecodeDomainError(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-tap", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+		"v": 1, "name": "deploy", "value": "verified",
+		"evidence": []string{"http://control-host.example.ts.net:8642/tap/secret123"},
+	})))
+	if sigTap.Error.Code != qmpInvalidRequest {
+		t.Fatalf("/tap/ evidence on signal emit code = %q, want invalid_request", sigTap.Error.Code)
+	}
+	// Coordinator omitting bead fails with -32602.
+	sigCoordNoBead := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "sig-cnobead", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+		"v": 1, "name": "deploy", "value": "verified",
+	}))
+	if sigCoordNoBead.Error == nil || sigCoordNoBead.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("coordinator qm_signal_emit without bead got %+v, want -32602", sigCoordNoBead.Error)
+	}
+	// Null element in evidence array fails with -32602.
+	sigNullEv := mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-nullev", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+		"v": 1, "name": "deploy", "value": "verified", "evidence": []any{nil},
+	}))
+	if sigNullEv.Error == nil || sigNullEv.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("signal evidence=[null] got %+v, want -32602", sigNullEv.Error)
+	}
+
+	// --- Leases ---
+	// 2. Worker A acquires iac:staging with scoped idempotency_key.
+	lseA1 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "lse-a1", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
+		"v":               1,
+		"resource":        "iac:staging",
+		"ttl_seconds":     600,
+		"purpose":         "apply stack secret-purpose-from-work-0142 http://box.example.ts.net:8642/tap/lse-secret",
+		"idempotency_key": "lease-shared-k1",
+	})))
+	if lseA1.IsError {
+		t.Fatalf("worker A lease acquire failed: %s", lseA1.Content[0].Text)
+	}
+	if strings.Contains(lseA1.Content[0].Text, "/tap/lse-secret") {
+		t.Fatalf("qm_lease_acquire leaked /tap/ token: %s", lseA1.Content[0].Text)
+	}
+	var lEnvA mcpLeaseWriteEnvelope
+	if err := json.Unmarshal(lseA1.StructuredContent, &lEnvA); err != nil {
+		t.Fatal(err)
+	}
+	if lEnvA.Outcome != "acquired" || lEnvA.Lease.Fencing != 1 || lEnvA.Lease.Holder.Bead != "work-0142" {
+		t.Fatalf("unexpected lease acquire: %+v", lEnvA)
+	}
+
+	// Worker B trying to acquire iac:staging gets lease_held WITHOUT Worker A's free-text purpose.
+	lseHeld := mcpDecodeDomainError(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "lse-held", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
+		"v": 1, "resource": "iac:staging", "ttl_seconds": 600,
+	})))
+	if lseHeld.Error.Code != qmpLeaseHeld {
+		t.Fatalf("contended lease code = %q, want lease_held", lseHeld.Error.Code)
+	}
+	if _, hasPurpose := lseHeld.Error.Details["purpose"]; hasPurpose || strings.Contains(lseHeld.Error.Message, "secret-purpose-from-work-0142") {
+		t.Fatalf("lease_held leaked foreign bead purpose: %+v", lseHeld.Error)
+	}
+
+	// Worker B acquires a different resource with the EXACT same literal key "lease-shared-k1" -> zero collision.
+	lseBOther := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "lse-b-other", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
+		"v": 1, "resource": "iac:other", "ttl_seconds": 600, "idempotency_key": "lease-shared-k1",
+	})))
+	if lseBOther.IsError {
+		t.Fatalf("worker B lease acquire with same literal key collided: %s", lseBOther.Content[0].Text)
+	}
+	// Worker A conflicting payload on "lease-shared-k1" -> sanitized key_conflict.
+	lseAConf := mcpDecodeDomainError(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "lse-aconf", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
+		"v": 1, "resource": "iac:different", "ttl_seconds": 600, "idempotency_key": "lease-shared-k1",
+	})))
+	if lseAConf.Error.Code != qmpKeyConflict || lseAConf.Error.Details["key"] != "lease-shared-k1" {
+		t.Fatalf("lease conflict = %+v", lseAConf.Error)
+	}
+	if _, hasID := lseAConf.Error.Details["id"]; hasID || strings.Contains(lseAConf.Error.Message, "mk-") {
+		t.Fatalf("lease key_conflict leaked internal details: %+v", lseAConf.Error)
+	}
+
+	// Worker B trying to renew or release Worker A's active lease gets uniform not_found
+	// indistinguishable from a non-existent lease_id (zero existence oracle).
+	absentRenew := mcpDecodeDomainError(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "lse-ren-abs", mcpProtocolVersion, "qm_lease_renew", map[string]any{
+		"v": 1, "lease_id": "lse-000000000000",
+	})))
+	foreignRenew := mcpDecodeDomainError(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "lse-ren-for", mcpProtocolVersion, "qm_lease_renew", map[string]any{
+		"v": 1, "lease_id": lEnvA.Lease.ID,
+	})))
+	if foreignRenew.Error.Code != qmpNotFound || !reflect.DeepEqual(foreignRenew, absentRenew) {
+		t.Fatalf("lease renew oracle: foreign=%+v absent=%+v", foreignRenew.Error, absentRenew.Error)
+	}
+	absentRel := mcpDecodeDomainError(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "lse-rel-abs", mcpProtocolVersion, "qm_lease_release", map[string]any{
+		"v": 1, "lease_id": "lse-000000000000",
+	})))
+	foreignRel := mcpDecodeDomainError(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "lse-rel-for", mcpProtocolVersion, "qm_lease_release", map[string]any{
+		"v": 1, "lease_id": lEnvA.Lease.ID,
+	})))
+	if foreignRel.Error.Code != qmpNotFound || !reflect.DeepEqual(foreignRel, absentRel) {
+		t.Fatalf("lease release oracle: foreign=%+v absent=%+v", foreignRel.Error, absentRel.Error)
+	}
+
+	// Cross-bead bead parameter on lease acquire/renew/release refused with not_authorized.
+	for _, tool := range []string{"qm_lease_acquire", "qm_lease_renew", "qm_lease_release"} {
+		args := map[string]any{"v": 1, "bead": "work-0142"}
+		if tool == "qm_lease_acquire" {
+			args["resource"] = "iac:staging"
+		} else {
+			args["lease_id"] = lEnvA.Lease.ID
+		}
+		errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "cross-"+tool, mcpProtocolVersion, tool, args)))
+		if errEnv.Error.Code != qmpNotAuthorized {
+			t.Fatalf("cross-bead %s code = %q, want not_authorized", tool, errEnv.Error.Code)
+		}
+	}
+
+	// Worker A renews and releases its own lease; then Worker B cannot probe ended foreign lease
+	// and can acquire iac:staging with strictly higher fencing token (2).
+	now = now.Add(2 * time.Minute)
+	renA := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "lse-ren-a", mcpProtocolVersion, "qm_lease_renew", map[string]any{
+		"v": 1, "lease_id": lEnvA.Lease.ID, "ttl_seconds": 900,
+	})))
+	if renA.IsError || !strings.Contains(renA.Content[0].Text, `"outcome":"renewed"`) {
+		t.Fatalf("worker A lease renew failed: %s", renA.Content[0].Text)
+	}
+	relA := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "lse-rel-a", mcpProtocolVersion, "qm_lease_release", map[string]any{
+		"v": 1, "lease_id": lEnvA.Lease.ID,
+	})))
+	if relA.IsError || !strings.Contains(relA.Content[0].Text, `"outcome":"released"`) {
+		t.Fatalf("worker A lease release failed: %s", relA.Content[0].Text)
+	}
+
+	// Worker B renewing Worker A's ended lease MUST stay uniform not_found (no resource leak).
+	foreignEndedRenew := mcpDecodeDomainError(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "lse-ren-ended", mcpProtocolVersion, "qm_lease_renew", map[string]any{
+		"v": 1, "lease_id": lEnvA.Lease.ID,
+	})))
+	if !reflect.DeepEqual(foreignEndedRenew, absentRenew) {
+		t.Fatalf("ended foreign lease renew leaked details: got=%+v want=%+v", foreignEndedRenew.Error, absentRenew.Error)
+	}
+
+	// Worker B now acquires iac:staging with strictly higher fencing token (2).
+	lseBAcq := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "lse-b-acq", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
+		"v": 1, "resource": "iac:staging", "ttl_seconds": 600,
+	})))
+	var lEnvB mcpLeaseWriteEnvelope
+	if err := json.Unmarshal(lseBAcq.StructuredContent, &lEnvB); err != nil {
+		t.Fatal(err)
+	}
+	if lEnvB.Outcome != "acquired" || lEnvB.Lease.Fencing != 2 || lEnvB.Lease.Holder.Bead != "work-0143" {
+		t.Fatalf("worker B re-acquire unexpected: %+v", lEnvB)
+	}
+
+	// Invalid and int64-overflowing TTLs fail with invalid_request on both acquire and renew
+	// without wrapping time.Duration into the valid 60s..24h window or persisting corrupt lease.json.
+	for _, badSec := range []int64{
+		0, -1, 59, 86401,
+		5534023222200,  // overflows int64 * time.Second into ~+87.13s
+		-1844674407300, // underflows int64 * time.Second into ~+70.96s
+		math.MaxInt64,
+		math.MinInt64,
+	} {
+		badAcq := mcpDecodeDomainError(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "lse-bad-ttl", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
+			"v": 1, "resource": "iac:ttltest", "ttl_seconds": badSec,
+		})))
+		if badAcq.Error.Code != qmpInvalidRequest {
+			t.Fatalf("acquire ttl_seconds=%d code = %q, want invalid_request", badSec, badAcq.Error.Code)
+		}
+		badRen := mcpDecodeDomainError(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "lse-bad-ren-ttl", mcpProtocolVersion, "qm_lease_renew", map[string]any{
+			"v": 1, "lease_id": lEnvB.Lease.ID, "ttl_seconds": badSec,
+		})))
+		if badRen.Error.Code != qmpInvalidRequest {
+			t.Fatalf("renew ttl_seconds=%d code = %q, want invalid_request", badSec, badRen.Error.Code)
+		}
+	}
+	// Verify iac:ttltest was never created and lEnvB's lease TTL was untouched.
+	if _, err := showLease("iac:ttltest"); err == nil {
+		t.Fatal("invalid/overflowing ttl_seconds must not persist a lease")
+	}
+	stillB, err := showLease("iac:staging")
+	if err != nil || stillB.TTLSeconds != 600 || !stillB.ExpiresAt.Equal(lEnvB.Lease.ExpiresAt) {
+		t.Fatalf("overflowing renew mutated lease: got=%+v want=%+v err=%v", stillB, lEnvB.Lease, err)
+	}
+
+	// Coordinator manages leases on explicit bead and requires bead parameter.
+	coordNoBead := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "lse-cnobead", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
+		"v": 1, "resource": "iac:coord-test",
+	}))
+	if coordNoBead.Error == nil || coordNoBead.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("coordinator lease acquire without bead got %+v, want -32602", coordNoBead.Error)
+	}
+	coordAcq := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "lse-cacq", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
+		"v": 1, "bead": "work-0144", "resource": "iac:coord-test", "ttl_seconds": 300,
+	})))
+	if coordAcq.IsError || !strings.Contains(coordAcq.Content[0].Text, `"outcome":"acquired"`) {
+		t.Fatalf("coordinator lease acquire failed: %s", coordAcq.Content[0].Text)
+	}
+
+	if len(denied) == 0 {
+		t.Fatal("expected SCOPE_DENIED journal entries for cross-bead signal/lease denials")
 	}
 }
