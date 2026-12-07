@@ -200,6 +200,12 @@ func (s *fakeMySQLServer) handle(conn net.Conn) {
 				_ = writePkt(mysqlErrPkt(1064, errMsg))
 				continue
 			}
+			if len(cols) == 0 && len(rows) == 0 {
+				if err := writePkt([]byte{0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00}); err != nil {
+					return
+				}
+				continue
+			}
 			if err := writePkt(appendLenEncInt(nil, uint64(len(cols)))); err != nil {
 				return
 			}
@@ -821,5 +827,65 @@ func TestBeadsDoltLiveServerParity(t *testing.T) {
 	sqlRecall, err := (Beads{dir: beadsDir}).Recall("live-key")
 	if err != nil || sqlRecall != cliRecall {
 		t.Fatalf("Recall mismatch: SQL=%q (err=%v), CLI=%q", sqlRecall, err, cliRecall)
+	}
+}
+
+func TestBeadsDoltMySQLTxExec(t *testing.T) {
+	srv := startFakeMySQLServer(t, "mysql_native_password", "pw", true, func(sql string) ([]string, [][]mysqlField, string) {
+		if strings.Contains(sql, "FAIL_STMT") {
+			return nil, nil, "simulated failure"
+		}
+		return nil, nil, ""
+	})
+	cfg := mysqlConnConfig{
+		Host:     "127.0.0.1",
+		Port:     srv.port(),
+		User:     "root",
+		Password: "pw",
+		Database: "demo",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := dialMySQL(ctx, cfg)
+	if err != nil {
+		t.Fatalf("dialMySQL: %v", err)
+	}
+	defer conn.Close()
+
+	// Commit path.
+	if err := conn.withTx(func() error {
+		res, err := conn.exec("UPDATE issues SET status = 'in_progress' WHERE id = 'work-1'")
+		if err != nil {
+			return err
+		}
+		if res.AffectedRows != 1 {
+			t.Fatalf("AffectedRows = %d, want 1", res.AffectedRows)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("withTx commit: %v", err)
+	}
+
+	// Rollback path on SQL error.
+	if err := conn.withTx(func() error {
+		_, err := conn.exec("UPDATE issues SET status = 'FAIL_STMT'")
+		return err
+	}); err == nil {
+		t.Fatal("expected error from FAIL_STMT")
+	}
+
+	srv.mu.Lock()
+	got := slices.Clone(srv.queries)
+	srv.mu.Unlock()
+	want := []string{
+		"BEGIN",
+		"UPDATE issues SET status = 'in_progress' WHERE id = 'work-1'",
+		"COMMIT",
+		"BEGIN",
+		"UPDATE issues SET status = 'FAIL_STMT'",
+		"ROLLBACK",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("SQL sequence mismatch:\ngot:  %v\nwant: %v", got, want)
 	}
 }

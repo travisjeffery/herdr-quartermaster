@@ -601,3 +601,9 @@ func doltQueryRecall(cfg mysqlConnConfig, key string) (string, bool, error) {
 	}
 	return rows[0][0].val, true, nil
 }
+
+// beadsServerConfig resolves server-mode Dolt SQL connection config for b.
+// Returns ok=false for embedded mode so authority writers fail closed.
+func beadsServerConfig(b Beads) (mysqlConnConfig, bool) {
+	return resolveDoltServerConfig(b.resolvedDir(), b.dir == "")
+}
