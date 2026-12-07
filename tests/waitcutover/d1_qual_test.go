@@ -1,10 +1,13 @@
 package waitcutover
 
 import (
+	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -151,40 +154,113 @@ func TestV2AuthQual_D1_RefuseIngress(t *testing.T) {
 		t.Fatalf("delegated CLOSE attempts must leave store completely unchanged")
 	}
 
-	// (2) Real compiled CLI binary: `job submit --verb CLOSE` and `work submit --verb CLOSE`.
+	// (2) Real compiled CLI binary: `work submit --verb CLOSE` and `job submit --verb CLOSE`
+	//     must both exit 15, emit clean parseable JSON unsupported_authority (reason:
+	//     delegated_close_disabled, required_gate: D1, exempt_admissions: 0, close_admissions: 0)
+	//     on stdout with empty stderr under --json, and create 0 files under cliState/jobs.
 	qmBin := buildQuartermasterBinary(t)
 	cliState := t.TempDir()
 	cliEnv := append(os.Environ(),
 		"QUARTERMASTER_STATE_DIR="+cliState,
 		"QUARTERMASTER_LAYER=desk",
 	)
-	cmdWork := exec.Command(qmBin, "work", "submit", "--kind", "verb", "--verb", "CLOSE", "--target", qualBeadID, "--why", "test close refusal", "--key", "qual-cli-close-1", "--json")
-	cmdWork.Env = cliEnv
-	outWork, errWork := cmdWork.CombinedOutput()
-	exitCode := 0
-	if ee, ok := errWork.(*exec.ExitError); ok {
-		exitCode = ee.ExitCode()
-	}
-	if exitCode != 15 {
-		t.Fatalf("CLI work submit --verb CLOSE exit=%d want 15; out=%s", exitCode, string(outWork))
-	}
-	if !strings.Contains(string(outWork), "unsupported_authority") || !strings.Contains(string(outWork), "delegated_close_disabled") {
-		t.Fatalf("CLI work submit --verb CLOSE body mismatch: %s", string(outWork))
+	assertDelegatedCloseCLIJSON := func(t *testing.T, label string, args ...string) {
+		t.Helper()
+		cmd := exec.Command(qmBin, args...)
+		cmd.Env = cliEnv
+		var stdoutBuf, stderrBuf bytes.Buffer
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		err := cmd.Run()
+		exitCode := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		} else if err != nil {
+			t.Fatalf("CLI %s exec failed: %v", label, err)
+		}
+		if exitCode != 15 {
+			t.Fatalf("CLI %s exit=%d want 15; stdout=%q stderr=%q", label, exitCode, stdoutBuf.String(), stderrBuf.String())
+		}
+		if strings.TrimSpace(stderrBuf.String()) != "" {
+			t.Fatalf("CLI %s under --json wrote unexpected stderr: %q (stdout=%q)", label, stderrBuf.String(), stdoutBuf.String())
+		}
+		parsed, perr := waitauthority.StrictParseJSON(bytes.TrimSpace(stdoutBuf.Bytes()))
+		if perr != nil {
+			t.Fatalf("CLI %s stdout is not strict JSON: %v (stdout=%q)", label, perr, stdoutBuf.String())
+		}
+		env, ok := parsed.(map[string]any)
+		if !ok {
+			t.Fatalf("CLI %s stdout JSON is not an object: %T", label, parsed)
+		}
+		if v, ok := env["v"].(int64); !ok || v != 1 {
+			t.Fatalf("CLI %s envelope v=%v (%T) want int64(1)", label, env["v"], env["v"])
+		}
+		errObj, ok := env["error"].(map[string]any)
+		if !ok {
+			t.Fatalf("CLI %s missing error object: %+v", label, env)
+		}
+		if errObj["code"] != string(waitauthority.CodeUnsupportedAuthority) {
+			t.Fatalf("CLI %s error.code=%v want unsupported_authority", label, errObj["code"])
+		}
+		if retryable, ok := errObj["retryable"].(bool); !ok || retryable {
+			t.Fatalf("CLI %s error.retryable=%v want false", label, errObj["retryable"])
+		}
+		det, ok := errObj["details"].(map[string]any)
+		if !ok {
+			t.Fatalf("CLI %s missing error.details: %+v", label, errObj)
+		}
+		if det["reason"] != "delegated_close_disabled" || det["required_gate"] != "D1" {
+			t.Fatalf("CLI %s details mismatch: %+v", label, det)
+		}
+		if ea, ok := det["exempt_admissions"].(int64); !ok || ea != 0 {
+			t.Fatalf("CLI %s exempt_admissions=%v (%T) want int64(0)", label, det["exempt_admissions"], det["exempt_admissions"])
+		}
+		if ca, ok := det["close_admissions"].(int64); !ok || ca != 0 {
+			t.Fatalf("CLI %s close_admissions=%v (%T) want int64(0)", label, det["close_admissions"], det["close_admissions"])
+		}
 	}
 
-	cmdJob := exec.Command(qmBin, "job", "submit", "--verb", "CLOSE", "--why", "test job close refusal", "--key", "qual-job-close-1", "--json", qualBeadID)
-	cmdJob.Env = cliEnv
-	outJob, errJob := cmdJob.CombinedOutput()
-	if errJob == nil {
-		t.Fatalf("CLI job submit --verb CLOSE unexpectedly succeeded: %s", string(outJob))
-	}
-	if !strings.Contains(strings.ToLower(string(outJob)), "disabled") && !strings.Contains(string(outJob), "unsupported_authority") {
-		t.Fatalf("CLI job submit --verb CLOSE output mismatch: %s", string(outJob))
-	}
+	t.Run("compiled_cli_work_submit_close", func(t *testing.T) {
+		assertDelegatedCloseCLIJSON(
+			t,
+			"work submit --verb CLOSE --json",
+			"work", "submit", "--kind", "verb", "--verb", "CLOSE", "--target", qualBeadID, "--why", "test close refusal", "--key", "qual-cli-close-1", "--json",
+		)
+	})
+	t.Run("compiled_cli_job_submit_close", func(t *testing.T) {
+		assertDelegatedCloseCLIJSON(
+			t,
+			"job submit --verb CLOSE --json",
+			"job", "submit", "--verb", "CLOSE", "--why", "test job close refusal", "--key", "qual-job-close-1", "--json", qualBeadID,
+		)
+		// Non---json job submit --verb CLOSE must also exit 15.
+		cmdJobPlain := exec.Command(qmBin, "job", "submit", "--verb", "CLOSE", "--why", "test job close refusal plain", "--key", "qual-job-close-plain-1", qualBeadID)
+		cmdJobPlain.Env = cliEnv
+		var plainOut, plainErr bytes.Buffer
+		cmdJobPlain.Stdout = &plainOut
+		cmdJobPlain.Stderr = &plainErr
+		errJobPlain := cmdJobPlain.Run()
+		plainExit := 0
+		if ee, ok := errJobPlain.(*exec.ExitError); ok {
+			plainExit = ee.ExitCode()
+		} else if errJobPlain != nil {
+			t.Fatalf("CLI job submit --verb CLOSE (plain) exec failed: %v", errJobPlain)
+		}
+		if plainExit != 15 {
+			t.Fatalf("CLI job submit --verb CLOSE (plain) exit=%d want 15; stdout=%q stderr=%q", plainExit, plainOut.String(), plainErr.String())
+		}
+		if entries, rerr := os.ReadDir(filepath.Join(cliState, "jobs")); rerr == nil && len(entries) > 0 {
+			t.Fatalf("delegated CLOSE CLI attempts created %d job record(s) under %s/jobs", len(entries), cliState)
+		} else if rerr != nil && !os.IsNotExist(rerr) {
+			t.Fatalf("ReadDir(%s/jobs): %v", cliState, rerr)
+		}
+	})
 
 	// (3) Real unmodified GetRunCanonical/ListRuns on all 5 frozen legacy histories + G7 +
 	//     run_verb_close_unproven.json + strict parser negative + Stage E cur1 42->43 continuation & negatives.
-	runRootBridge(t, "TestV2AuthBridge_LegacyHistoriesAndStageE", nil)
+	t.Run("legacy_histories_and_stage_e", func(t *testing.T) {
+		runRootBridge(t, "TestV2AuthBridge_LegacyHistoriesAndStageE", nil)
+	})
 }
 
 // TestV2AuthQual_D1_Writers qualifies D1/WRITERS:
@@ -594,6 +670,190 @@ func TestV2AuthQual_D1_NonDelegatedOp(t *testing.T) {
 		if storeR.Snapshot().Beads["work-with-run"].Status != waitauthority.BeadStatusOpen ||
 			!slices.Equal(storeR.Snapshot().PendingObligationsForBead("work-with-run"), []string{"obl-112233445566"}) {
 			t.Fatalf("pending RUN or open status damaged on refusal")
+		}
+
+		// Active hold refuses human_evaluated close with 409 invalid_transition (active_hold_present) and leaves hold & status intact.
+		bHeldClose := universeVBeadQual("work-with-hold", waitauthority.BeadStatusOpen)
+		bHeldClose.Holds = []waitauthority.HoldRecord{{Kind: "manual_hold", Reason: "operator hold active", CreatedAt: tIssue}}
+		engH, storeH, _, clockH, _ := newQualEngine(t, newMechACustody(ks), tIssue, bHeldClose)
+		chgH, perr := engH.IssueChallenge(ctx, waitauthority.IssueChallengeRequest{
+			FenceTerm: 1, Ingress: opEvalIngress, Scope: waitauthority.ScopeHumanEval,
+			ChallengeIDHint: "chg-778899aabbc4", NonceHint: "eval-nonce-hold-block",
+			BeadID: "work-with-hold",
+		})
+		if perr != nil {
+			t.Fatalf("IssueChallenge(work-with-hold): %v", perr)
+		}
+		preH, _ := (waitauthority.HumanEvalSigningInput{
+			BeadID: "work-with-hold", BeadIncarnation: 1,
+			CriteriaDigest: bHeldClose.CriteriaDigest, CriteriaRev: 1,
+			EvalChallengeID: chgH.ChallengeID, EvalNonce: chgH.Nonce,
+			EvaluatedDeliverableDigest: bHeldClose.DeliverableDigest, EvaluatedEvidenceBundleDigest: bHeldClose.EvidenceBundleDigest,
+			ExpiresAt: "2026-12-06T02:37:00Z", HistoryLineage: qualInstallID, InstallationID: qualInstallID,
+			IssuedAt: "2026-12-06T02:32:00Z", OperatorChannelID: "op-eval-signer-key-1",
+			PriorFailuresAcknowledgedDigest: emptyPriorDig,
+		}).ValidateAndBuildPreimage()
+		clockH.Set(tCommit)
+		if _, perrHold := engH.CloseBead(ctx, waitauthority.CloseBeadRequest{
+			FenceTerm: 1, Ingress: opEvalIngress, Mode: waitauthority.CloseModeDirectHumanEval,
+			WriterKind: "operator", BeadID: "work-with-hold", EvalChallengeID: chgH.ChallengeID, EvalNonce: chgH.Nonce,
+			EvaluatedDeliverableDigest: bHeldClose.DeliverableDigest, EvaluatedEvidenceBundleDigest: bHeldClose.EvidenceBundleDigest,
+			OperatorProof: &waitauthority.OperatorProof{
+				OperatorChannelID: "op-eval-signer-key-1", Algorithm: "ed25519", Signature: signEd25519(ks.evalPriv, preH),
+			},
+		}); perrHold == nil || perrHold.Code != waitauthority.CodeInvalidTransition || errorDetailsMap(t, perrHold)["reason"] != "active_hold_present" {
+			t.Fatalf("human_eval with active hold expected 409 active_hold_present, got %v", perrHold)
+		}
+		if got := storeH.Snapshot().Beads["work-with-hold"]; got.Status != waitauthority.BeadStatusOpen || len(got.Holds) != 1 {
+			t.Fatalf("active hold or open status damaged on refusal: %+v", got)
+		}
+
+		// Open Q refuses human_evaluated close with 409 invalid_transition (open_decision_present) and leaves Q & status intact.
+		bOpenQ := universeVBeadQual("work-with-openq", waitauthority.BeadStatusOpen)
+		engQ, storeQ, _, clockQ, _ := newQualEngine(t, newMechACustody(ks), tIssue, bOpenQ)
+		openQRunID := "run-a-11111111111111111111111111111111"
+		openQExp := mustParseTime(t, "2026-12-06T12:00:00Z")
+		if _, perr := engQ.SubmitRun(ctx, waitauthority.SubmitRunRequest{
+			FenceTerm: 1, Ingress: tierCOpIngress(""), IdempotencyKey: "sub-" + openQRunID,
+			RunKind: "verb", Verb: "MERGE", BeadID: "work-with-openq", HeadSHA: qualHeadSHA,
+			RunIDHint: openQRunID,
+		}); perr != nil {
+			t.Fatalf("SubmitRun(work-with-openq): %v", perr)
+		}
+		if _, perr := engQ.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+			FenceTerm: 1, Ingress: tierCOpIngress(""), DecisionID: "dec-000000000021", Rev: 1,
+			BeadID: "work-with-openq", TargetRef: openQRunID, TargetAttempt: 1, OwnedByTargetID: openQRunID,
+			AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+			ExpiresAt:  &openQExp, AbsoluteUseUntilCap: &openQExp,
+			OwnerActor: "coordinator", AllowedTextMode: "comment_only", HumanOnly: true, Class: 5,
+		}); perr != nil {
+			t.Fatalf("PublishDecision(work-with-openq): %v", perr)
+		}
+		chgQ, perr := engQ.IssueChallenge(ctx, waitauthority.IssueChallengeRequest{
+			FenceTerm: 1, Ingress: opEvalIngress, Scope: waitauthority.ScopeHumanEval,
+			ChallengeIDHint: "chg-778899aabbc5", NonceHint: "eval-nonce-openq-block",
+			BeadID: "work-with-openq",
+		})
+		if perr != nil {
+			t.Fatalf("IssueChallenge(work-with-openq): %v", perr)
+		}
+		preQ, _ := (waitauthority.HumanEvalSigningInput{
+			BeadID: "work-with-openq", BeadIncarnation: 1,
+			CriteriaDigest: bOpenQ.CriteriaDigest, CriteriaRev: 1,
+			EvalChallengeID: chgQ.ChallengeID, EvalNonce: chgQ.Nonce,
+			EvaluatedDeliverableDigest: bOpenQ.DeliverableDigest, EvaluatedEvidenceBundleDigest: bOpenQ.EvidenceBundleDigest,
+			ExpiresAt: "2026-12-06T02:37:00Z", HistoryLineage: qualInstallID, InstallationID: qualInstallID,
+			IssuedAt: "2026-12-06T02:32:00Z", OperatorChannelID: "op-eval-signer-key-1",
+			PriorFailuresAcknowledgedDigest: emptyPriorDig,
+		}).ValidateAndBuildPreimage()
+		clockQ.Set(tCommit)
+		if _, perrQ := engQ.CloseBead(ctx, waitauthority.CloseBeadRequest{
+			FenceTerm: 1, Ingress: opEvalIngress, Mode: waitauthority.CloseModeDirectHumanEval,
+			WriterKind: "operator", BeadID: "work-with-openq", EvalChallengeID: chgQ.ChallengeID, EvalNonce: chgQ.Nonce,
+			EvaluatedDeliverableDigest: bOpenQ.DeliverableDigest, EvaluatedEvidenceBundleDigest: bOpenQ.EvidenceBundleDigest,
+			OperatorProof: &waitauthority.OperatorProof{
+				OperatorChannelID: "op-eval-signer-key-1", Algorithm: "ed25519", Signature: signEd25519(ks.evalPriv, preQ),
+			},
+		}); perrQ == nil || perrQ.Code != waitauthority.CodeInvalidTransition || errorDetailsMap(t, perrQ)["reason"] != "open_decision_present" {
+			t.Fatalf("human_eval with open Q expected 409 open_decision_present, got %v", perrQ)
+		}
+		snapQ := storeQ.Snapshot()
+		if snapQ.Beads["work-with-openq"].Status != waitauthority.BeadStatusOpen ||
+			snapQ.Decisions[waitauthority.DecisionKey("dec-000000000021", 1)] == nil ||
+			snapQ.Decisions[waitauthority.DecisionKey("dec-000000000021", 1)].State != waitauthority.DecisionOpen {
+			t.Fatalf("open Q or bead status damaged on refusal")
+		}
+	})
+
+	// (b-2) Mechanism 1B separate-UID SO_PEERCRED operator socket custody for human_eval:
+	// exercises real kernel SO_PEERCRED read, refuses worker UID with 0 protected lookups,
+	// and closes cleanly on the operator UID socket with per-bead challenge/nonce.
+	t.Run("mechanism_1B_so_peercred_human_eval_custody", func(t *testing.T) {
+		sockDir, err := os.MkdirTemp("", "qm-eval-b1-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "op-eval.sock")
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+		if err != nil {
+			t.Fatalf("ListenUnix: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+		if err := os.Chmod(sockPath, 0o600); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		credCh := make(chan waitauthority.PeerCred, 1)
+		go func() {
+			c, aerr := ln.AcceptUnix()
+			if aerr != nil {
+				return
+			}
+			defer func() { _ = c.Close() }()
+			if cred, cerr := waitauthority.ReadUnixPeerCred(c); cerr == nil {
+				credCh <- cred
+			}
+		}()
+		cli, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
+		if err != nil {
+			t.Fatalf("DialUnix: %v", err)
+		}
+		_ = cli.Close()
+		gotCred := <-credCh
+		if gotCred.UID != uint32(os.Getuid()) || gotCred.PID <= 0 {
+			t.Fatalf("SO_PEERCRED mismatch: %+v want uid=%d", gotCred, os.Getuid())
+		}
+
+		bEvalB1 := universeVBeadQual("work-b1-eval", waitauthority.BeadStatusOpen)
+		engB1, storeB1, _, clockB1, _ := newQualEngine(t, newB1OnlyCustody(), tIssue, bEvalB1)
+
+		// Worker UID over operator socket MUST fail pre-lookup with generic 403 and 0 protected lookups.
+		workerB1Ingress := waitauthority.IngressContext{
+			Authenticated: true, PrincipalID: "worker:uid-2001", LookupEntitled: false,
+			IngressMechanism: waitauthority.MechOperatorSocket, SocketScope: waitauthority.ScopeHumanEval,
+			SocketMode: 0o600, HasKernelPeerCred: true, KernelPeerUID: 2001,
+		}
+		storeB1.ResetProtectedLookups()
+		if _, perrW := engB1.CloseBead(ctx, waitauthority.CloseBeadRequest{
+			FenceTerm: 1, Ingress: workerB1Ingress, Mode: waitauthority.CloseModeDirectHumanEval,
+			WriterKind: "operator", BeadID: "work-b1-eval",
+		}); perrW == nil {
+			t.Fatalf("worker UID on Mechanism 1B human_eval unexpectedly succeeded")
+		} else {
+			assertGenericSanitized403(t, perrW)
+		}
+		if storeB1.TotalProtectedLookups() != 0 {
+			t.Fatalf("worker UID B1 lookup count=%d want 0", storeB1.TotalProtectedLookups())
+		}
+
+		// Operator UID 1000 over dedicated 0600 human_eval socket commits cleanly.
+		opB1Ingress := waitauthority.IngressContext{
+			Authenticated: true, PrincipalID: "operator:uid-1000", LookupEntitled: true,
+			OperatorDiagnosticEntitled: true, HasRichReadGrant: true,
+			IngressMechanism: waitauthority.MechOperatorSocket, SocketScope: waitauthority.ScopeHumanEval,
+			SocketMode: 0o600, HasKernelPeerCred: true, KernelPeerUID: 1000,
+		}
+		chgB1, perr := engB1.IssueChallenge(ctx, waitauthority.IssueChallengeRequest{
+			FenceTerm: 1, Ingress: opB1Ingress, Scope: waitauthority.ScopeHumanEval,
+			ChallengeIDHint: "chg-b1e0a1000001", NonceHint: "eval-b1-nonce-0001",
+			BeadID: "work-b1-eval",
+		})
+		if perr != nil {
+			t.Fatalf("IssueChallenge(B1 human_eval): %v", perr)
+		}
+		clockB1.Set(tCommit)
+		respB1, perr := engB1.CloseBead(ctx, waitauthority.CloseBeadRequest{
+			FenceTerm: 1, Ingress: opB1Ingress, Mode: waitauthority.CloseModeDirectHumanEval,
+			WriterKind: "operator", BeadID: "work-b1-eval", EvalChallengeID: chgB1.ChallengeID, EvalNonce: chgB1.Nonce,
+			EvaluatedDeliverableDigest: bEvalB1.DeliverableDigest, EvaluatedEvidenceBundleDigest: bEvalB1.EvidenceBundleDigest,
+		})
+		if perr != nil {
+			t.Fatalf("CloseBead(B1 human_eval) failed: %v", perr)
+		}
+		recB1 := respB1.StoredRecord.(waitauthority.DirectHumanEvalCloseRecord)
+		if recB1.TaskState != waitauthority.BeadStatusClosed || recB1.CloseAdmissions != 1 || recB1.ExemptAdmissions != 0 ||
+			storeB1.Snapshot().Beads["work-b1-eval"].Status != waitauthority.BeadStatusClosed {
+			t.Fatalf("B1 human_eval close mismatch: %+v", recB1)
 		}
 	})
 }

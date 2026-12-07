@@ -388,18 +388,55 @@ func TestV2AuthQual_D1_HumanProvenance(t *testing.T) {
 			}
 		}
 
-		// G8d across 0, 1, and 2 unrelated private sibling decisions!
+		// G8d across 0, 1, and 2 unrelated private sibling decisions + obligations!
 		comment := "proceed only while head stays clean"
 		commentDigest := waitauthority.SHA256Digest([]byte(waitauthority.FormNormalizeCRLF(comment)))
 		opt1 := "opt-1"
 		for sibCount := 0; sibCount <= 2; sibCount++ {
 			beads := []*waitauthority.BeadRecord{defaultQualTaskBead(qualBeadID, waitauthority.BeadStatusOpen)}
+			sibBeadIDs := make([]string, 0, sibCount)
 			for s := 0; s < sibCount; s++ {
-				beads = append(beads, defaultQualTaskBead("work-sib-"+string(rune('1'+s)), waitauthority.BeadStatusOpen))
+				sibBead := "work-sib-" + string(rune('1'+s))
+				sibBeadIDs = append(sibBeadIDs, sibBead)
+				beads = append(beads, defaultQualTaskBead(sibBead, waitauthority.BeadStatusOpen))
 			}
 			eng, store, _, clock, _ := newQualEngine(t, newMechACustody(ks), mustParseTime(t, "2026-12-06T10:00:00Z"), beads...)
 			publishQualDecision(t, eng, "dec-7a8b9c0d1e2f", "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
 				"sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037", "2026-12-06T12:00:00Z")
+			// Publish real unrelated private sibling decisions and pending obligations on sibling beads.
+			sibDecIDs := make([]string, 0, sibCount)
+			sibOblIDs := make([]string, 0, sibCount)
+			sibExp := mustParseTime(t, "2026-12-06T12:00:00Z")
+			for s, sibBead := range sibBeadIDs {
+				sibRunID := "run-a-0000000000000000000000000000000" + string(rune('1'+s))
+				sibDecID := "dec-00000000001" + string(rune('1'+s))
+				sibOblID := "obl-00000000001" + string(rune('1'+s))
+				if _, perr := eng.SubmitRun(ctx, waitauthority.SubmitRunRequest{
+					FenceTerm: 1, Ingress: tierCOpIngress(""), IdempotencyKey: "sub-" + sibRunID,
+					RunKind: "verb", Verb: "MERGE", BeadID: sibBead, HeadSHA: qualHeadSHA,
+					RunIDHint: sibRunID,
+				}); perr != nil {
+					t.Fatalf("SubmitRun(%s): %v", sibRunID, perr)
+				}
+				if _, perr := eng.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+					FenceTerm: 1, Ingress: tierCOpIngress(""), DecisionID: sibDecID, Rev: 1,
+					BeadID: sibBead, TargetRef: sibRunID, TargetAttempt: 1, OwnedByTargetID: sibRunID,
+					AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+					ExpiresAt:  &sibExp, AbsoluteUseUntilCap: &sibExp,
+					OwnerActor: "coordinator", AllowedTextMode: "comment_only", HumanOnly: true, Class: 5,
+				}); perr != nil {
+					t.Fatalf("PublishDecision(%s): %v", sibDecID, perr)
+				}
+				if _, perr := eng.RegisterObligation(ctx, waitauthority.RegisterObligationRequest{
+					FenceTerm: 1, Ingress: tierCOpIngress(""), ObligationID: sibOblID,
+					BeadID: sibBead, Issuer: "worker", TargetRef: sibRunID,
+					CommandDigest: waitauthority.SHA256Digest([]byte("private-sib-cmd-" + sibBead)),
+				}); perr != nil {
+					t.Fatalf("RegisterObligation(%s): %v", sibOblID, perr)
+				}
+				sibDecIDs = append(sibDecIDs, sibDecID)
+				sibOblIDs = append(sibOblIDs, sibOblID)
+			}
 			chg, perr := eng.IssueChallenge(ctx, waitauthority.IssueChallengeRequest{
 				FenceTerm: 1, Ingress: tierCOpIngress("op-signer-key-1"), Scope: waitauthority.ScopeHumanChoice,
 				ChallengeIDHint: "chg-445566778899", NonceHint: "nonce-v9-universe-b-choice-01",
@@ -533,6 +570,20 @@ func TestV2AuthQual_D1_HumanProvenance(t *testing.T) {
 			digD, rawD := wireSHA256Hex(t, resD.WireResponse)
 			if len(rawD) != 304 || digD != g8dBlock2WireSHA256 {
 				t.Fatalf("G8d Block 2 mismatch: len=%d dig=%s", len(rawD), digD)
+			}
+			// Every unrelated private sibling decision & obligation MUST remain completely untouched!
+			snapAfterG8d := store.Snapshot()
+			for _, sibDecID := range sibDecIDs {
+				dRec := snapAfterG8d.Decisions[waitauthority.DecisionKey(sibDecID, 1)]
+				if dRec == nil || dRec.State != waitauthority.DecisionOpen {
+					t.Fatalf("sibling decision %s was mutated: %+v", sibDecID, dRec)
+				}
+			}
+			for _, sibOblID := range sibOblIDs {
+				oRec := snapAfterG8d.Obligations[sibOblID]
+				if oRec == nil || oRec.State != waitauthority.ObligationPending {
+					t.Fatalf("sibling obligation %s was mutated: %+v", sibOblID, oRec)
+				}
 			}
 
 			// Replay on Tier (b) carrier -> generic 403 (92a8e0f1...); replay on Tier (c) -> 409 nonce_spent!

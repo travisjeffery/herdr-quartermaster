@@ -90,27 +90,57 @@ func TestV2AuthQual_QMP_Gates(t *testing.T) {
 		t.Fatalf("run_list_local_best_effort.json as_of mismatch: %+v", asOfMap)
 	}
 
-	// 2. Real compiled CLI: work submit --verb ANSWER and --argv refused with 400 / invalid_request.
+	// 2. Real compiled CLI: work submit --verb ANSWER and --argv refused with exit 10,
+	//    empty stderr, and strict JSON error envelope code=="invalid_request".
 	qmBin := buildQuartermasterBinary(t)
 	cliEnv := append(os.Environ(),
 		"QUARTERMASTER_STATE_DIR="+t.TempDir(),
 		"QUARTERMASTER_LAYER=desk",
 	)
 	for _, tc := range []struct {
-		name string
-		args []string
+		name       string
+		wantReason string
+		args       []string
 	}{
-		{"verb_ANSWER", []string{"work", "submit", "--kind", "verb", "--verb", "ANSWER", "--target", qualBeadID, "--why", "bad verb", "--key", "k-ans-1", "--json"}},
-		{"argv_rejected", []string{"work", "submit", "--kind", "goal", "--argv", "echo hi", "--target", qualBeadID, "--why", "bad argv", "--key", "k-argv-1", "--json"}},
+		{"verb_ANSWER", "answer_forbidden", []string{"work", "submit", "--kind", "verb", "--verb", "ANSWER", "--target", qualBeadID, "--why", "bad verb", "--key", "k-ans-1", "--json"}},
+		{"argv_rejected", "arbitrary_argv_forbidden", []string{"work", "submit", "--kind", "goal", "--argv", "echo hi", "--target", qualBeadID, "--why", "bad argv", "--key", "k-argv-1", "--json"}},
 	} {
 		cmd := exec.Command(qmBin, tc.args...)
 		cmd.Env = cliEnv
-		out, err := cmd.CombinedOutput()
-		if err == nil {
-			t.Fatalf("CLI %s unexpectedly succeeded: %s", tc.name, string(out))
+		var stdoutBuf, stderrBuf bytes.Buffer
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		err := cmd.Run()
+		exitCode := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		} else if err != nil {
+			t.Fatalf("CLI %s exec failed: %v", tc.name, err)
 		}
-		if !strings.Contains(string(out), "invalid_request") && !strings.Contains(strings.ToLower(string(out)), "invalid") {
-			t.Fatalf("CLI %s expected invalid_request, got: %s", tc.name, string(out))
+		if exitCode != 10 {
+			t.Fatalf("CLI %s exit=%d want 10; stdout=%q stderr=%q", tc.name, exitCode, stdoutBuf.String(), stderrBuf.String())
+		}
+		if strings.TrimSpace(stderrBuf.String()) != "" {
+			t.Fatalf("CLI %s under --json wrote unexpected stderr: %q", tc.name, stderrBuf.String())
+		}
+		parsed, perr := waitauthority.StrictParseJSON(bytes.TrimSpace(stdoutBuf.Bytes()))
+		if perr != nil {
+			t.Fatalf("CLI %s stdout is not strict JSON: %v (stdout=%q)", tc.name, perr, stdoutBuf.String())
+		}
+		env, ok := parsed.(map[string]any)
+		if !ok {
+			t.Fatalf("CLI %s JSON not an object: %T", tc.name, parsed)
+		}
+		if v, ok := env["v"].(int64); !ok || v != 1 {
+			t.Fatalf("CLI %s envelope v=%v (%T) want int64(1)", tc.name, env["v"], env["v"])
+		}
+		errObj, ok := env["error"].(map[string]any)
+		if !ok || errObj["code"] != "invalid_request" {
+			t.Fatalf("CLI %s expected error.code=invalid_request, got %+v", tc.name, env)
+		}
+		det, ok := errObj["details"].(map[string]any)
+		if !ok || det["reason"] != tc.wantReason {
+			t.Fatalf("CLI %s expected details.reason=%q, got %+v", tc.name, tc.wantReason, errObj["details"])
 		}
 	}
 
@@ -427,40 +457,77 @@ func TestV2AuthQual_Gate2ManifestCompleteness(t *testing.T) {
 
 	// AST verification: every required TestV2AuthQual_* function exists in tests/waitcutover,
 	// contains zero t.Skip/t.Skipf/t.SkipNow calls, and never seeds ConsecutiveFails/VerifierFailures directly.
+	// AST scan ALL functions across every tests/waitcutover/*.go file plus
+	// tests/waitcutover/rootbridge_test.go.src to ensure:
+	//  - every manifest TestV2AuthQual_* function exists
+	//  - zero .Skip/.Skipf/.SkipNow calls anywhere in the qualification suite
+	//  - zero direct seeding of ConsecutiveFails, VerifierFailures, or HadVerifierFailure
+	//    via assignment statements OR composite-literal KeyValueExpr fields.
 	fset := token.NewFileSet()
-	pkgs, err := parser.ParseDir(fset, filepath.Join(repoRoot(t), "tests", "waitcutover"), func(fi os.FileInfo) bool {
-		return strings.HasSuffix(fi.Name(), "_test.go")
+	qualDir := filepath.Join(repoRoot(t), "tests", "waitcutover")
+	pkgs, err := parser.ParseDir(fset, qualDir, func(fi os.FileInfo) bool {
+		return strings.HasSuffix(fi.Name(), ".go")
 	}, 0)
 	if err != nil {
 		t.Fatalf("ParseDir(tests/waitcutover): %v", err)
 	}
-	foundFuncs := make(map[string]bool)
+	parsedFiles := make(map[string]*ast.File)
 	for _, pkg := range pkgs {
 		for fname, file := range pkg.Files {
-			for _, decl := range file.Decls {
-				fn, ok := decl.(*ast.FuncDecl)
-				if !ok || fn.Name == nil || !strings.HasPrefix(fn.Name.Name, "TestV2AuthQual_") {
-					continue
-				}
+			parsedFiles[fname] = file
+		}
+	}
+	bridgeSrcPath := filepath.Join(qualDir, "rootbridge_test.go.src")
+	bridgeAST, err := parser.ParseFile(fset, bridgeSrcPath, nil, 0)
+	if err != nil {
+		t.Fatalf("ParseFile(%s): %v", bridgeSrcPath, err)
+	}
+	parsedFiles[bridgeSrcPath] = bridgeAST
+
+	forbiddenSeedFields := map[string]bool{
+		"ConsecutiveFails":   true,
+		"VerifierFailures":   true,
+		"HadVerifierFailure": true,
+	}
+	foundFuncs := make(map[string]bool)
+	for fname, file := range parsedFiles {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name == nil {
+				continue
+			}
+			if strings.HasPrefix(fn.Name.Name, "TestV2AuthQual_") {
 				foundFuncs[fn.Name.Name] = true
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					switch x := n.(type) {
-					case *ast.SelectorExpr:
-						if x.Sel != nil && (x.Sel.Name == "Skip" || x.Sel.Name == "Skipf" || x.Sel.Name == "SkipNow") {
-							t.Errorf("%s (%s): forbidden skip call .%s in qualification test", fn.Name.Name, fname, x.Sel.Name)
-						}
-					case *ast.AssignStmt:
-						for _, lhs := range x.Lhs {
-							if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel != nil {
-								if sel.Sel.Name == "ConsecutiveFails" || sel.Sel.Name == "VerifierFailures" {
-									t.Errorf("%s (%s): forbidden direct seeding of .%s", fn.Name.Name, fname, sel.Sel.Name)
-								}
+			}
+			if fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.SelectorExpr:
+					if x.Sel != nil && (x.Sel.Name == "Skip" || x.Sel.Name == "Skipf" || x.Sel.Name == "SkipNow") {
+						t.Errorf("%s (%s): forbidden skip call .%s in qualification suite", fn.Name.Name, fname, x.Sel.Name)
+					}
+				case *ast.AssignStmt:
+					for _, lhs := range x.Lhs {
+						switch target := lhs.(type) {
+						case *ast.SelectorExpr:
+							if target.Sel != nil && forbiddenSeedFields[target.Sel.Name] {
+								t.Errorf("%s (%s): forbidden direct seeding of .%s", fn.Name.Name, fname, target.Sel.Name)
+							}
+						case *ast.Ident:
+							if forbiddenSeedFields[target.Name] {
+								t.Errorf("%s (%s): forbidden direct seeding of %s", fn.Name.Name, fname, target.Name)
 							}
 						}
 					}
-					return true
-				})
-			}
+				case *ast.KeyValueExpr:
+					if key, ok := x.Key.(*ast.Ident); ok && forbiddenSeedFields[key.Name] {
+						t.Errorf("%s (%s): forbidden composite-literal seeding of %s", fn.Name.Name, fname, key.Name)
+					}
+				}
+				return true
+			})
 		}
 	}
 	for _, c := range m.Cases {
@@ -524,12 +591,19 @@ func TestV2AuthQual_Gate2ManifestCompleteness(t *testing.T) {
 	}
 
 	// Negative controls: every single defect MUST yield Verdict == "FAIL".
+	fullPassStream := buildSyntheticPassStream("", "", "", false)
+	if repNoToggles, _ := CheckGate2JSON(m, Gate2Options{}, strings.NewReader(fullPassStream)); repNoToggles.Verdict != "FAIL" {
+		t.Fatalf("Gate 2 with all Gate2Options toggles false unexpectedly passed: %+v", repNoToggles)
+	}
 	negCases := []struct {
 		name   string
 		stream string
 	}{
 		{"empty_stream", ""},
 		{"empty_run_warning", `{"Action":"output","Package":"github.com/travisjeffery/herdr-quartermaster/tests/waitcutover","Output":"testing: warning: no tests to run\n"}` + "\n"},
+		{"package_level_skip", fullPassStream + `{"Action":"skip","Package":"github.com/travisjeffery/herdr-quartermaster/tests/waitcutover"}` + "\n"},
+		{"package_level_build_fail", fullPassStream + `{"Action":"build-fail","ImportPath":"github.com/travisjeffery/herdr-quartermaster/tests/waitcutover"}` + "\n"},
+		{"package_level_fail", fullPassStream + `{"Action":"fail","Package":"github.com/travisjeffery/herdr-quartermaster/tests/waitcutover"}` + "\n"},
 		{"missing_case_H1_S1", buildSyntheticPassStream("", "TestV2AuthQual_H1_S1", "", false)},
 		{"skipped_case_D1_HUMAN_PROVENANCE", buildSyntheticPassStream("TestV2AuthQual_D1_HumanProvenance", "", "", false)},
 		{"failed_case_ROLLBACK_AB", buildSyntheticPassStream("", "", "TestV2AuthQual_Rollback_AB", false)},
@@ -553,15 +627,15 @@ func TestV2AuthQual_Gate2ManifestCompleteness(t *testing.T) {
 	args = append(args, "./internal/waitauthority/...", "./internal/waitconsumer/...")
 	cmd := exec.Command("go", args...)
 	cmd.Dir = repoRoot(t)
-	var stdout bytes.Buffer
+	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stdout
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("supporting packages go test failed: %v\n%s", err, stdout.String())
+		t.Fatalf("supporting packages go test failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
 	liveRep, err := CheckGate2JSON(m, Gate2Options{RequireSupportingPackages: true}, bytes.NewReader(stdout.Bytes()))
 	if err != nil || liveRep.Verdict != "PASS" || liveRep.SkippedCount != 0 || len(liveRep.MissingSupportingTests) != 0 {
-		t.Fatalf("live Gate 2 supporting packages verification FAILED: %+v err=%v", liveRep, err)
+		t.Fatalf("live Gate 2 supporting packages verification FAILED: %+v err=%v stderr=%s", liveRep, err, stderr.String())
 	}
 }
 
@@ -650,6 +724,7 @@ func TestV2AuthQual_Gate3ReadinessFailClosed(t *testing.T) {
 		{"missing_witness_quorum", "L1_SERVER_STORAGE_AND_WITNESS_QUORUM", func(in *LiveReadinessInput) { in.WitnessQuorumLive = false }},
 		{"witness_is_offline_mock", "L1_SERVER_STORAGE_AND_WITNESS_QUORUM", func(in *LiveReadinessInput) { in.WitnessIsOfflineMock = true }},
 		{"witness_same_restore_domain", "L1_SERVER_STORAGE_AND_WITNESS_QUORUM", func(in *LiveReadinessInput) { in.WitnessOutsidePrimaryDomain = false }},
+		{"witness_replay_tooling_not_ready", "L1_SERVER_STORAGE_AND_WITNESS_QUORUM", func(in *LiveReadinessInput) { in.WitnessReplayToolingReady = false }},
 		{"missing_external_fence", "L2_EXTERNAL_WRITER_AND_CONSUMER_FENCING", func(in *LiveReadinessInput) { in.ExternalFenceEnforced = false }},
 		{"missing_5_active_status_guard", "L2_EXTERNAL_WRITER_AND_CONSUMER_FENCING", func(in *LiveReadinessInput) { in.AllFiveActiveStatusesLocked = false }},
 		{"unfenced_legacy_close_writers", "L2_EXTERNAL_WRITER_AND_CONSUMER_FENCING", func(in *LiveReadinessInput) { in.LegacyCloseWritersFenced = false }},
@@ -676,6 +751,14 @@ func TestV2AuthQual_Gate3ReadinessFailClosed(t *testing.T) {
 			in.EnabledHumanScopes = nil
 			in.DisabledHumanScopesFailClosedLive = false
 		}},
+		{"partial_subset_1_of_3_disabled_unverified_503", "L7_SEPARATE_CUSTODY_OPERATOR_PROVENANCE", func(in *LiveReadinessInput) {
+			in.EnabledHumanScopes = []waitauthority.CapabilityScope{waitauthority.ScopeHumanChoice}
+			in.DisabledHumanScopesFailClosedLive = false
+		}},
+		{"partial_subset_2_of_3_disabled_unverified_503", "L7_SEPARATE_CUSTODY_OPERATOR_PROVENANCE", func(in *LiveReadinessInput) {
+			in.EnabledHumanScopes = []waitauthority.CapabilityScope{waitauthority.ScopeHumanChoice, waitauthority.ScopeHumanEval}
+			in.DisabledHumanScopesFailClosedLive = false
+		}},
 	}
 	for _, ab := range ablations {
 		t.Run(ab.name, func(t *testing.T) {
@@ -698,6 +781,21 @@ func TestV2AuthQual_Gate3ReadinessFailClosed(t *testing.T) {
 				t.Fatalf("ablation %s did not flag %s as FAIL: %+v", ab.name, ab.wantFailID, rep.Checks)
 			}
 		})
+	}
+
+	// Positive control: partial enabled human-only scope subset (1/3 and 2/3) PASSES once
+	// the disabled scopes have live-verified fail-closed 503 posture.
+	for _, partial := range [][]waitauthority.CapabilityScope{
+		{waitauthority.ScopeHumanChoice},
+		{waitauthority.ScopeHumanChoice, waitauthority.ScopeHumanEval},
+	} {
+		in := fullLive()
+		in.EnabledHumanScopes = partial
+		in.DisabledHumanScopesFailClosedLive = true
+		rep := CheckLiveReadiness(ctx, in)
+		if !rep.Ready || rep.Status != "PASS" {
+			t.Fatalf("partial scopes %v with DisabledHumanScopesFailClosedLive=true expected PASS, got %+v", partial, rep)
+		}
 	}
 
 	// 4. Real offline host probe on this checkout MUST return explicit FAIL (offline cannot claim live readiness).

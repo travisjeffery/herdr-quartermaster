@@ -434,14 +434,23 @@ func TestV2AuthBridge_LegacyHistoriesAndStageE(t *testing.T) {
 			assertQMPCode(t, err, qmpNotAuthorized, http.StatusForbidden, qmpExitNotPermitted)
 		}
 		// (c) Filter/sort/projection/stream mismatch -> 400 cursor_invalid.
-		badProj := scope
-		badProj.Projection = "full"
-		if _, err := openEventCursor(key, fx.Tokens.G4cNextCursor, badProj, bounds42, now42); err == nil {
-			t.Fatalf("projection mismatch accepted")
-		} else {
-			assertQMPCode(t, err, qmpCursorInvalid, http.StatusBadRequest, qmpExitInvalid)
+		for name, mutate := range map[string]func(*CursorScope){
+			"stream_kind_mismatch": func(s *CursorScope) { s.StreamKind = "runs" },
+			"projection_mismatch":  func(s *CursorScope) { s.Projection = "full" },
+			"filter_hash_mismatch": func(s *CursorScope) {
+				s.FilterHash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+			},
+			"sort_mismatch": func(s *CursorScope) { s.Sort = "desc" },
+		} {
+			badScope := scope
+			mutate(&badScope)
+			if _, err := openEventCursor(key, fx.Tokens.G4cNextCursor, badScope, bounds42, now42); err == nil {
+				t.Fatalf("%s unexpectedly accepted", name)
+			} else {
+				assertQMPCode(t, err, qmpCursorInvalid, http.StatusBadRequest, qmpExitInvalid)
+			}
 		}
-		// (d) Exact equality now == exp, floor eviction, and wrong epoch -> 410 cursor_expired (resnapshot_required=true).
+		// (d) Exact equality now == exp, floor eviction, wrong epoch, wrong lineage, and pos > high_water -> 410 cursor_expired (resnapshot_required=true).
 		for name, fn := range map[string]func() error{
 			"exact_expiry_equality": func() error {
 				_, err := openEventCursor(key, fx.Tokens.G4cNextCursor, scope, bounds42, expNext)
@@ -457,6 +466,18 @@ func TestV2AuthBridge_LegacyHistoriesAndStageE(t *testing.T) {
 			"wrong_epoch": func() error {
 				b := bounds42
 				b.Epoch = "ep-v2-2"
+				_, err := openEventCursor(key, fx.Tokens.G4cNextCursor, scope, b, now42)
+				return err
+			},
+			"wrong_lineage": func() error {
+				b := bounds42
+				b.Lineage = "inst-00000000000000000000000000000000"
+				_, err := openEventCursor(key, fx.Tokens.G4cNextCursor, scope, b, now42)
+				return err
+			},
+			"pos_gt_high_water": func() error {
+				b := bounds42
+				b.HighWater = 41
 				_, err := openEventCursor(key, fx.Tokens.G4cNextCursor, scope, b, now42)
 				return err
 			},

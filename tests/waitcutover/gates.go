@@ -315,17 +315,18 @@ type Gate2Report struct {
 }
 
 type goTestJSONEvent struct {
-	Action  string `json:"Action"`
-	Package string `json:"Package"`
-	Test    string `json:"Test"`
-	Output  string `json:"Output"`
+	Action     string `json:"Action"`
+	Package    string `json:"Package"`
+	ImportPath string `json:"ImportPath"`
+	Test       string `json:"Test"`
+	Output     string `json:"Output"`
 }
 
 // CheckGate2JSON verifies one or more `go test -json` streams against the
 // frozen manifest under strict default-FAIL semantics:
-//   - empty stream or zero matching tests => FAIL
-//   - any skipped test (Action == "skip") => FAIL
-//   - any failed test or package failure => FAIL
+//   - empty stream, zero enabled requirement toggles, or zero matching tests => FAIL
+//   - any skipped test or package-level skip (Action == "skip") => FAIL
+//   - any failed test, package failure, or package build failure => FAIL
 //   - any missing required qualification case, gate test, or supporting test => FAIL
 //   - any SEEDED_FLAG violation marker => FAIL
 func CheckGate2JSON(m *Manifest, opts Gate2Options, streams ...io.Reader) (*Gate2Report, error) {
@@ -333,6 +334,10 @@ func CheckGate2JSON(m *Manifest, opts Gate2Options, streams ...io.Reader) (*Gate
 	if err := ValidateManifestStructure(m); err != nil {
 		rep.Reasons = append(rep.Reasons, "invalid manifest: "+err.Error())
 		return rep, err
+	}
+	if !opts.RequireQualificationCases && !opts.RequireGateTests && !opts.RequireSupportingPackages {
+		rep.Reasons = append(rep.Reasons, "no Gate 2 requirement toggles enabled (must require at least one manifest category)")
+		return rep, nil
 	}
 	if len(streams) == 0 {
 		rep.Reasons = append(rep.Reasons, "no go test -json streams supplied")
@@ -345,6 +350,7 @@ func CheckGate2JSON(m *Manifest, opts Gate2Options, streams ...io.Reader) (*Gate
 	}
 	status := make(map[testKey]string)
 	pkgFailed := make(map[string]bool)
+	pkgBuildFailed := make(map[string]bool)
 	var skippedSet = make(map[string]bool)
 	var failedSet = make(map[string]bool)
 
@@ -370,8 +376,25 @@ func CheckGate2JSON(m *Manifest, opts Gate2Options, streams ...io.Reader) (*Gate
 				rep.Reasons = append(rep.Reasons, fmt.Sprintf("seeded verifier flag violation in %s:%s", ev.Package, ev.Test))
 			}
 			if ev.Test == "" {
-				if ev.Action == "fail" {
-					pkgFailed[ev.Package] = true
+				pkgLabel := ev.Package
+				if pkgLabel == "" {
+					pkgLabel = ev.ImportPath
+				}
+				if pkgLabel == "" {
+					pkgLabel = "<unknown-package>"
+				}
+				switch ev.Action {
+				case "fail":
+					pkgFailed[pkgLabel] = true
+				case "build-fail":
+					pkgBuildFailed[pkgLabel] = true
+				case "skip":
+					pkgID := pkgLabel + ":<package>"
+					if !skippedSet[pkgID] {
+						skippedSet[pkgID] = true
+						rep.SkippedCount++
+						rep.SkippedTests = append(rep.SkippedTests, pkgID)
+					}
 				}
 				continue
 			}
@@ -414,8 +437,25 @@ func CheckGate2JSON(m *Manifest, opts Gate2Options, streams ...io.Reader) (*Gate
 		rep.Reasons = append(rep.Reasons, "empty go test -json output (zero events)")
 		return rep, nil
 	}
-	for pkg := range pkgFailed {
-		rep.Reasons = append(rep.Reasons, fmt.Sprintf("package failed: %s", pkg))
+	if len(pkgFailed) > 0 {
+		pkgs := make([]string, 0, len(pkgFailed))
+		for pkg := range pkgFailed {
+			pkgs = append(pkgs, pkg)
+		}
+		sort.Strings(pkgs)
+		for _, pkg := range pkgs {
+			rep.Reasons = append(rep.Reasons, fmt.Sprintf("package failed: %s", pkg))
+		}
+	}
+	if len(pkgBuildFailed) > 0 {
+		pkgs := make([]string, 0, len(pkgBuildFailed))
+		for pkg := range pkgBuildFailed {
+			pkgs = append(pkgs, pkg)
+		}
+		sort.Strings(pkgs)
+		for _, pkg := range pkgs {
+			rep.Reasons = append(rep.Reasons, fmt.Sprintf("package build failed: %s", pkg))
+		}
 	}
 	if rep.SkippedCount > 0 {
 		sort.Strings(rep.SkippedTests)
@@ -681,48 +721,47 @@ func CheckLiveReadiness(ctx context.Context, in LiveReadinessInput) LiveReadines
 	}
 	addCheck("L6_SEQUENCED_EVENT_SUBSTRATE_AND_CUR1", r6)
 
-	// L7: Separate-custody operator provenance for every enabled human-only scope.
+	// L7: Separate-custody operator provenance for every enabled human-only scope,
+	// and live-verified fail-closed 503 posture for any disabled human-only scope
+	// (including when only a strict subset of the 3 human-only scopes is enabled).
 	var r7 []string
 	validScopes := map[waitauthority.CapabilityScope]bool{
 		waitauthority.ScopeHumanChoice:        true,
 		waitauthority.ScopeHumanCommandReport: true,
 		waitauthority.ScopeHumanEval:          true,
 	}
-	if len(in.EnabledHumanScopes) == 0 {
-		if !in.DisabledHumanScopesFailClosedLive {
-			r7 = append(r7, "no human-only scopes enabled and fail-closed 503 posture not live-verified")
+	seenScope := make(map[waitauthority.CapabilityScope]bool, len(in.EnabledHumanScopes))
+	for _, sc := range in.EnabledHumanScopes {
+		if !validScopes[sc] {
+			r7 = append(r7, fmt.Sprintf("unknown human-only scope %q", sc))
+			continue
 		}
-	} else {
-		seenScope := make(map[waitauthority.CapabilityScope]bool, len(in.EnabledHumanScopes))
-		for _, sc := range in.EnabledHumanScopes {
-			if !validScopes[sc] {
-				r7 = append(r7, fmt.Sprintf("unknown human-only scope %q", sc))
-				continue
+		if seenScope[sc] {
+			continue
+		}
+		seenScope[sc] = true
+		ev, ok := in.HumanScopeEvidence[sc]
+		if !ok {
+			r7 = append(r7, fmt.Sprintf("enabled scope %s has no separate-custody provenance evidence", sc))
+			continue
+		}
+		if ev.IsOfflineMock || ev.WaivedBySkip {
+			r7 = append(r7, fmt.Sprintf("enabled scope %s evidence is mocked or skip-waived", sc))
+			continue
+		}
+		// Remote exclusive device is strictly disallowed for human_command_report (RAN:).
+		if sc == waitauthority.ScopeHumanCommandReport {
+			if !ev.MechanismAVerified && !ev.MechanismB1Verified {
+				r7 = append(r7, "human_command_report requires verified Mechanism A or separate-UID B1 custody (remote device channel prohibited)")
 			}
-			if seenScope[sc] {
-				continue
-			}
-			seenScope[sc] = true
-			ev, ok := in.HumanScopeEvidence[sc]
-			if !ok {
-				r7 = append(r7, fmt.Sprintf("enabled scope %s has no separate-custody provenance evidence", sc))
-				continue
-			}
-			if ev.IsOfflineMock || ev.WaivedBySkip {
-				r7 = append(r7, fmt.Sprintf("enabled scope %s evidence is mocked or skip-waived", sc))
-				continue
-			}
-			// Remote exclusive device is strictly disallowed for human_command_report (RAN:).
-			if sc == waitauthority.ScopeHumanCommandReport {
-				if !ev.MechanismAVerified && !ev.MechanismB1Verified {
-					r7 = append(r7, "human_command_report requires verified Mechanism A or separate-UID B1 custody (remote device channel prohibited)")
-				}
-			} else {
-				if !ev.MechanismAVerified && !ev.MechanismB1Verified && !ev.ExclusiveRemoteDeviceLive {
-					r7 = append(r7, fmt.Sprintf("enabled scope %s lacks verified Mechanism A, B1, or exclusive non-agent remote device custody", sc))
-				}
+		} else {
+			if !ev.MechanismAVerified && !ev.MechanismB1Verified && !ev.ExclusiveRemoteDeviceLive {
+				r7 = append(r7, fmt.Sprintf("enabled scope %s lacks verified Mechanism A, B1, or exclusive non-agent remote device custody", sc))
 			}
 		}
+	}
+	if len(seenScope) < len(validScopes) && !in.DisabledHumanScopesFailClosedLive {
+		r7 = append(r7, fmt.Sprintf("disabled human-only scopes (%d/%d enabled) lack live-verified fail-closed 503 posture", len(seenScope), len(validScopes)))
 	}
 	addCheck("L7_SEPARATE_CUSTODY_OPERATOR_PROVENANCE", r7)
 
@@ -757,7 +796,7 @@ func ProbeOfflineHostReadiness(repoRoot string) LiveReadinessInput {
 	}
 	if tapAPISrc, err := os.ReadFile(filepath.Join(repoRoot, "tapapi.go")); err == nil {
 		s := string(tapAPISrc)
-		if strings.Contains(s, "authenticatePeer") {
+		if strings.Contains(s, "s.authenticatePeer(r, tapCfg.Devices, true, true)") {
 			in.FC2V1Enforced = true
 		}
 	}
