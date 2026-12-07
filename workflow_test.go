@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 type wfFixture struct {
@@ -723,8 +726,12 @@ func TestWorkflowCustomSpecAlwaysAskBudgetAcceptanceAndTamper(t *testing.T) {
 	env.runVerify = func(_ context.Context, _ Bead) (verifierResult, error) {
 		verifyCalls++
 		return verifierResult{
-			Verdict:  "pass",
-			Criteria: []criterionResult{{Criterion: "rollout healthy", Pass: true, Evidence: "live check ok"}},
+			Verdict: "pass",
+			Derived: true,
+			Criteria: []criterionResult{
+				{Criterion: "rollout healthy", Pass: true, Evidence: "live check ok"},
+				{Criterion: "alerts clear", Pass: true, Evidence: "zero firing alerts"},
+			},
 		}, nil
 	}
 
@@ -794,4 +801,201 @@ func TestWorkflowCustomSpecAlwaysAskBudgetAcceptanceAndTamper(t *testing.T) {
 	if _, _, err := loadWorkflow(st.ID); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
 		t.Errorf("tampered spec.json was not rejected: %v", err)
 	}
+}
+
+func TestV2AuthC_WorkflowH1FencingNoCachedDigestReuseAndH3Cancel(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	headH := "3d281b0b378cf6013303f6ffa64f32467adac775"
+	mergeStep := &Step{
+		Op:     "github.pr.merge",
+		Target: "github:example/service-api#88",
+		Args:   map[string]string{"method": "squash", "base_ref": "main"},
+		Pre:    map[string]string{"head_sha": headH},
+	}
+
+	makeWFAuth := func(t *testing.T) (*wfFixture, *waitauthority.Engine, *waitauthority.FixedClock, *waitconsumer.Consumer, waitauthority.IngressContext, *PlanAuthorityBinding, *waitconsumer.InMemoryConditionalSink) {
+		t.Helper()
+		f := newWFFixture(t, Bead{ID: "work-0142", Status: StatusInProgress, Labels: []string{"autonomy:4"}})
+		f.clock = base
+		eng, _, clock, consumer, ingress := newV2AuthCTestEngine(t, base)
+		adm, perr := eng.SubmitRun(ctx, waitauthority.SubmitRunRequest{
+			FenceTerm: 1, Ingress: ingress, IdempotencyKey: "wf-merge-88",
+			RunKind: "verb", Verb: "MERGE", BeadID: "work-0142", HeadSHA: headH,
+		})
+		if perr != nil {
+			t.Fatalf("SubmitRun: %v", perr)
+		}
+		ttl := int64(3600)
+		dec, perr := eng.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+			FenceTerm: 1, Ingress: ingress, DecisionID: "dec-3e4f5a6b7c8d", Rev: 1,
+			BeadID: "work-0142", TargetRef: adm.Admission.RunID, TargetAttempt: 1,
+			OwnedByTargetID: adm.Admission.RunID, UseTTLSeconds: &ttl, Class: 4,
+			OwnerActor: "coordinator", RecipientID: "worker:work-0142",
+		})
+		if perr != nil {
+			t.Fatalf("PublishDecision: %v", perr)
+		}
+		rcpt, perr := eng.CommitAgentChoice(ctx, waitauthority.CommitAgentChoiceRequest{
+			FenceTerm: 1, Ingress: ingress, AgentName: "coordinator",
+			DecisionID: dec.DecisionID, Rev: dec.Rev, OptionID: "1", StatedClass: 4, AutonomyLevel: 5,
+		})
+		if perr != nil {
+			t.Fatalf("CommitAgentChoice: %v", perr)
+		}
+		sink := waitconsumer.NewInMemoryConditionalSink(1, headH, clock)
+		f.exec.consumer = consumer
+		f.exec.ingress = ingress
+		f.exec.sinks = map[string]waitconsumer.ConditionalSink{"github.pr.merge": sink}
+		f.exec.now = func() time.Time { t0, _ := clock.Now(); return t0 }
+		binding := &PlanAuthorityBinding{
+			BeadIncarnation: 1,
+			ChildInstanceID: "wf-child-1",
+			DecisionID:      dec.DecisionID,
+			DecisionRev:     1,
+			ReceiptID:       rcpt.ReceiptID,
+			TargetID:        adm.Admission.RunID,
+			Attempt:         1,
+			SlotID:          "slot-1",
+			UseUntil:        rcpt.UseUntil.UTC(),
+			IntentKey:       "wf-intent-1",
+		}
+		return f, eng, clock, consumer, ingress, binding, sink
+	}
+
+	// 1. H1/S1: 10:56 executes once; separate unused-slot at 11:00 equality refuses with 0 sends.
+	t.Run("H1/S1 10:56 admitted vs separate unused-slot 11:00 refused", func(t *testing.T) {
+		fA, _, clockA, consumerA, ingressA, bindingA, sinkA := makeWFAuth(t)
+		clockA.Set(base.Add(56 * time.Minute))
+		fA.clock = base.Add(56 * time.Minute)
+		envA := fA.env()
+		envA.consumer = consumerA
+		envA.ingress = ingressA
+		envA.authBinding = bindingA
+		stA, err := startWorkflow(ctx, envA, WorkflowSpec{
+			Version: 1, Bead: "work-0142",
+			Steps: []WorkflowStep{{Name: "merge", Kind: wfStepPlan, Class: 4, Plan: mergeStep}},
+		})
+		if err != nil || stA.Status != wfStatusCompleted || sinkA.SendCount() != 1 {
+			t.Fatalf("wf History A (10:56) failed: st=%+v err=%v sends=%d", stA, err, sinkA.SendCount())
+		}
+
+		fB, _, clockB, consumerB, ingressB, bindingB, sinkB := makeWFAuth(t)
+		clockB.Set(base.Add(60 * time.Minute)) // exact equality 11:00:00Z
+		fB.clock = base.Add(60 * time.Minute)
+		envB := fB.env()
+		envB.consumer = consumerB
+		envB.ingress = ingressB
+		envB.authBinding = bindingB
+		stB, err := startWorkflow(ctx, envB, WorkflowSpec{
+			Version: 1, Bead: "work-0142",
+			Steps: []WorkflowStep{{Name: "merge", Kind: wfStepPlan, Class: 4, Plan: mergeStep}},
+		})
+		if err != nil || stB.Status != wfStatusFailed || sinkB.SendCount() != 0 {
+			t.Fatalf("wf History B (11:00 equality) must fail with 0 sends: st=%+v err=%v sends=%d", stB, err, sinkB.SendCount())
+		}
+	})
+
+	// 2. H1/S2: cached planDone by digest cannot settle attempt2!
+	t.Run("H1/S2 cached planDone cannot settle attempt2", func(t *testing.T) {
+		f, _, clock, consumer, ingress, binding, sink := makeWFAuth(t)
+		clock.Set(base.Add(10 * time.Minute))
+		f.clock = base.Add(10 * time.Minute)
+		// Pre-seed a cached planDone with matching legacy step bytes (different/attempt2 binding).
+		cachedPlan := Plan{Bead: "work-0142", Actor: "workflow:old", Source: "workflow", Steps: []Step{*mergeStep}}
+		cachedDig, _ := cachedPlan.digest()
+		_ = storePlan(cachedPlan, cachedDig)
+		_ = appendPlanEvent(cachedDig, planEvent{At: base, Kind: planDone, Pass: true})
+
+		bindingAttempt2 := *binding
+		bindingAttempt2.Attempt = 2
+		bindingAttempt2.ChildInstanceID = "wf-child-attempt2"
+		env := f.env()
+		env.consumer = consumer
+		env.ingress = ingress
+		env.authBinding = &bindingAttempt2
+		st, err := startWorkflow(ctx, env, WorkflowSpec{
+			Version: 1, Bead: "work-0142",
+			Steps: []WorkflowStep{{Name: "merge", Kind: wfStepPlan, Class: 4, Plan: mergeStep}},
+		})
+		if err != nil || st.Status != wfStatusFailed || sink.SendCount() != 0 {
+			t.Fatalf("attempt2 must fail and never settle from cached digest: st=%+v err=%v sends=%d", st, err, sink.SendCount())
+		}
+	})
+
+	// 3. H3/S2: cancelWorkflow routes through ApplyWait, preserves R & RUN A/RUN B, and bars approveWorkflow.
+	t.Run("H3/S2 cancelWorkflow preserves R and RUN A / RUN B and bars approveWorkflow", func(t *testing.T) {
+		f, eng, clock, consumer, ingress, binding, _ := makeWFAuth(t)
+		clock.Set(base.Add(5 * time.Minute))
+		f.clock = base.Add(5 * time.Minute)
+		_, _ = eng.RegisterObligation(ctx, waitauthority.RegisterObligationRequest{
+			FenceTerm: 1, Ingress: ingress, ObligationID: "obl-223344556677",
+			BeadID: "work-0142", Issuer: "coordinator", TargetRef: "work-0142",
+			CommandDigest: waitconsumer.ComputeFrozenArtifactDigest([]byte("run-a")),
+		})
+		env := f.env()
+		env.consumer = consumer
+		env.ingress = ingress
+		env.authBinding = binding
+		env.cancelKey = "wf-cnl-1"
+		env.cancelExpectedStamp = "cancel_gen:1"
+
+		st, err := startWorkflow(ctx, env, WorkflowSpec{
+			Version: 1, Bead: "work-0142",
+			Steps: []WorkflowStep{
+				{Name: "confirm", Kind: wfStepApproval, Class: 4, AlwaysAsk: true, Question: "Proceed?"},
+				{Name: "merge", Kind: wfStepPlan, Class: 4, Plan: mergeStep},
+			},
+		})
+		if err != nil || st.Status != wfStatusWaiting {
+			t.Fatalf("startWorkflow waiting expected: st=%+v err=%v", st, err)
+		}
+		if cSt, err := cancelWorkflow(env, st.ID, "operator canceled", "operator"); err != nil || cSt.Status != wfStatusCanceled {
+			t.Fatalf("cancelWorkflow failed: st=%+v err=%v", cSt, err)
+		}
+		_, _ = eng.RegisterObligation(ctx, waitauthority.RegisterObligationRequest{
+			FenceTerm: 1, Ingress: ingress, ObligationID: "obl-334455667788",
+			BeadID: "work-0142", Issuer: "coordinator", TargetRef: "work-0142",
+			CommandDigest: waitconsumer.ComputeFrozenArtifactDigest([]byte("run-b")),
+		})
+		if _, err := approveWorkflow(ctx, env, st.ID, 1, "TJ", approvalTTL); err == nil {
+			t.Fatal("approveWorkflow on canceled target must fail")
+		}
+		if got := consumer.PendingObligationsForBead("work-0142"); !slices.Equal(got, []string{"obl-223344556677", "obl-334455667788"}) {
+			t.Fatalf("RUN A / RUN B did not survive workflow cancel: %v", got)
+		}
+		if _, ok := eng.Store().Snapshot().Receipts[binding.ReceiptID]; !ok {
+			t.Fatal("receipt R must remain intact after cancelWorkflow")
+		}
+	})
+
+	// 4. Layer-2 defense-in-depth: cancelWorkflow under HERDR_ENV=1 + HERDR_PANE_ID
+	// refuses default-operator claim with 403 not_authorized.
+	t.Run("H3 Layer-2 default operator cancelWorkflow refused", func(t *testing.T) {
+		f, _, clock, consumer, ingress, binding, _ := makeWFAuth(t)
+		clock.Set(base.Add(5 * time.Minute))
+		f.clock = base.Add(5 * time.Minute)
+		env := f.env()
+		env.consumer = consumer
+		env.ingress = ingress
+		env.authBinding = binding
+		env.cancelKey = "wf-cnl-l2"
+		env.cancelExpectedStamp = "cancel_gen:1"
+
+		st, err := startWorkflow(ctx, env, WorkflowSpec{
+			Version: 1, Bead: "work-0142",
+			Steps: []WorkflowStep{
+				{Name: "confirm", Kind: wfStepApproval, Class: 4, AlwaysAsk: true, Question: "Proceed?"},
+			},
+		})
+		if err != nil || st.Status != wfStatusWaiting {
+			t.Fatalf("startWorkflow waiting expected: st=%+v err=%v", st, err)
+		}
+		t.Setenv(layerEnv, layerExec)
+		_, cerr := cancelWorkflow(env, st.ID, "worker trying default operator cancel", "")
+		var perr *waitauthority.ProtocolError
+		if !errors.As(cerr, &perr) || perr.Code != waitauthority.CodeNotAuthorized || perr.Details["reason"] != "layer2_default_operator_refused" {
+			t.Fatalf("Layer-2 default-operator cancelWorkflow expected 403 layer2_default_operator_refused, got %v", cerr)
+		}
+	})
 }

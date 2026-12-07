@@ -3,6 +3,9 @@ package main
 import (
 	"slices"
 	"strings"
+	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // MergePolicy records task permission separately from GitHub requirements and
@@ -34,6 +37,39 @@ func mergeTaskPolicy(cfg Config, b Bead, pr PR, authorized bool) MergePolicy {
 func mergePlanPolicy(cfg Config, b Bead, pr PR, approval planEvent) MergePolicy {
 	if b.Status == StatusNeedsMe && cfg.isOperator(approval.By) && !approval.At.Before(b.UpdatedAt) {
 		b.Status = StatusInProgress
+	}
+	return mergeTaskPolicy(cfg, b, pr, true)
+}
+
+// mergeAuthoritativePolicy enforces H1 derived-execution merge policy against
+// an authoritative EffectSlotRecord, rejecting expired use_until (strict <),
+// invalidated/suppressed/disabled slots, head SHA drift, pending RUN:
+// obligations, active holds, or non-active bead status.
+func mergeAuthoritativePolicy(cfg Config, b Bead, pr PR, slot *waitauthority.EffectSlotRecord, pendingObligations []string, activeHolds []string, now time.Time) MergePolicy {
+	if slot == nil || slot.ReceiptID == "" {
+		return MergePolicy{Reason: "missing authoritative parent receipt lineage"}
+	}
+	if slot.Invalidated || slot.State == waitauthority.EffectSuppressed || slot.State == waitauthority.EffectDisabled {
+		return MergePolicy{Reason: "effect slot is invalidated, suppressed, or disabled"}
+	}
+	if slot.UseUntil.IsZero() || !waitauthority.IsBeforeCutoff(now.UTC(), slot.UseUntil.UTC()) {
+		return MergePolicy{Reason: "receipt use_until cutoff reached (strict < required)"}
+	}
+	if len(pendingObligations) > 0 {
+		return MergePolicy{Reason: "pending RUN: obligation bars merge"}
+	}
+	if len(activeHolds) > 0 {
+		return MergePolicy{Reason: "active hold bars merge"}
+	}
+	if !fullSHA.MatchString(slot.HeadSHA) || pr.HeadSHA != slot.HeadSHA {
+		return MergePolicy{Reason: "PR head SHA does not match bound effect slot head_sha"}
+	}
+	if b.Status == StatusClosed || b.Status == StatusBlocked {
+		return MergePolicy{Reason: "task is closed or blocked"}
+	}
+	if b.Status == StatusNeedsMe {
+		// In authoritative mode, only a clean active bead without open holds may merge.
+		return MergePolicy{Reason: "task has an unresolved needs_me wait"}
 	}
 	return mergeTaskPolicy(cfg, b, pr, true)
 }

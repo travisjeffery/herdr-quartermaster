@@ -14,6 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // verify re-checks stale open beads for evidence that their work is already
@@ -94,6 +97,9 @@ type verifyEnv struct {
 	close     func(id, reason string) error
 	note      func(id, text string) error
 	event     func(Event) error
+	authority waitauthority.ApplyWait
+	fenceTerm uint64
+	ingress   waitauthority.IngressContext
 }
 
 func liveVerifyEnv(cfg Config, h Herdr) verifyEnv {
@@ -146,8 +152,7 @@ func liveVerifyEnv(cfg Config, h Herdr) verifyEnv {
 		},
 		laterPass: gh.LaterPass,
 		close: func(id, reason string) error {
-			_, err := Beads{}.run("close", id, "--reason", reason)
-			return err
+			return waitconsumer.RefuseExcludedCloseWriter(context.Background(), nil, 0, waitauthority.IngressContext{}, "verify", id, reason)
 		},
 		note:  Beads{}.Note,
 		event: writeEvent,
@@ -456,16 +461,10 @@ func verifySearch(slug string, b Bead, key string) string {
 func applyVerdict(env verifyEnv, v verdict, now time.Time) error {
 	switch v.Action {
 	case "close":
-		// The close is a class 3 step taken without the operator, noted like any other.
-		auto := fmt.Sprintf("AUTO: [verify L%d C%d] closed as already done — %s", v.Level, classHousekeeping, v.summary())
-		if err := env.note(v.Bead.ID, auto); err != nil {
-			return err
-		}
+		// verify.go is positively excluded from direct closes outside ApplyWait:
+		// admit 0 closes and return 503 unsupported_authority (advisory flag-only).
 		reason := "quartermaster verify: already done. " + v.summary()
-		if err := env.close(v.Bead.ID, reason); err != nil {
-			return err
-		}
-		return env.event(Event{Bead: v.Bead.ID, Kind: EventAutoClosed, Summary: "closed as already done: " + v.summary(), At: now})
+		return waitconsumer.RefuseExcludedCloseWriter(context.Background(), env.authority, env.fenceTerm, env.ingress, "verify", v.Bead.ID, reason)
 	case "flag":
 		summary := "likely stale: " + v.summary()
 		if v.Why != "" {

@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +14,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 type fakeCouncilEnv struct {
@@ -1100,5 +1105,114 @@ func TestCouncilCleanupSafetyAndContextIntegration(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(jsonOut), &doc); err != nil || len(doc.Threads) != 1 || !strings.Contains(doc.Threads[0].Council, "fanout 1/2") {
 		t.Fatalf("unexpected context JSON: %s (err=%v)", jsonOut, err)
+	}
+}
+
+func TestV2AuthC_CouncilHelperOnlyViaApplyWait(t *testing.T) {
+	base := time.Date(2026, 12, 6, 2, 36, 0, 0, time.UTC)
+
+	// 1. liveCouncilEnv.closeBead refuses unconditionally without ApplyWait (503).
+	liveEnv := liveCouncilEnv(defaultConfig(), Herdr{}, nil)
+	errLive := liveEnv.closeBead("coun-helper-1", "done")
+	var perrLive *waitauthority.ProtocolError
+	if !errors.As(errLive, &perrLive) || perrLive.Code != waitauthority.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
+		t.Fatalf("liveCouncilEnv.closeBead without ApplyWait must refuse 503, got %v", errLive)
+	}
+
+	// 2. cleanupCouncilHelpers via ApplyWait closes ONLY typed internal_council_helper
+	//    with valid frozen SHA-256 artifact digest; rejects kind=="task" across all 5 active
+	//    statuses and rejects mismatched kind=="internal_review_helper" with 403 not_authorized.
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	eng, store, _, _, ingress := newV2AuthCTestEngine(t, base, func(s *waitauthority.StateSnapshot) {
+		s.Beads["coun-helper-1"] = &waitauthority.BeadRecord{
+			BeadID:      "coun-helper-1",
+			Kind:        waitauthority.BeadKindInternalCouncilHelper,
+			Incarnation: 1,
+			Status:      waitauthority.BeadStatusInProgress,
+		}
+		s.Beads["rev-helper-1"] = &waitauthority.BeadRecord{
+			BeadID:      "rev-helper-1",
+			Kind:        waitauthority.BeadKindInternalReviewHelper,
+			Incarnation: 1,
+			Status:      waitauthority.BeadStatusInProgress,
+		}
+		for _, st := range []struct {
+			id   string
+			auth waitauthority.BeadStatus
+		}{
+			{"task-open", waitauthority.BeadStatusOpen},
+			{"task-in_progress", waitauthority.BeadStatusInProgress},
+			{"task-blocked", waitauthority.BeadStatusBlocked},
+			{"task-needs_me", waitauthority.BeadStatusNeedsMe},
+			{"task-paused", waitauthority.BeadStatusPaused},
+		} {
+			s.Beads[st.id] = &waitauthority.BeadRecord{
+				BeadID:      st.id,
+				Kind:        waitauthority.BeadKindTask,
+				Incarnation: 1,
+				Status:      st.auth,
+			}
+		}
+	})
+
+	target := Bead{ID: "work-0142", Title: "Council target", Status: StatusInProgress}
+	counHelper := Bead{
+		ID:     "coun-helper-1",
+		Title:  "Council member helper",
+		Status: StatusInProgress,
+		Labels: []string{councilLabelPrefix + target.ID, councilRoleLabel + councilRoleMember},
+	}
+	spoofedTask := Bead{
+		ID:     "task-open",
+		Title:  "Task with forged council labels",
+		Status: StatusOpen,
+		Labels: []string{councilLabelPrefix + target.ID, councilRoleLabel + councilRoleMember},
+	}
+	f := newFakeCouncilEnv(target, counHelper, spoofedTask)
+	env := f.env()
+	env.authority = eng
+	env.fenceTerm = 1
+	env.ingress = ingress
+
+	st := &CouncilState{
+		Bead:  target.ID,
+		Phase: councilPhaseDone,
+		Members: []CouncilMemberRun{
+			{Role: "planner-a", HelperBead: counHelper.ID, Status: councilRunSubmitted},
+			{Role: "planner-b", HelperBead: spoofedTask.ID, Status: councilRunSubmitted},
+		},
+	}
+	closedIDs, _, msg := cleanupCouncilHelpers(env, st, "council synthesis complete", "coordinator", base)
+	if !slices.Equal(closedIDs, []string{"coun-helper-1"}) {
+		t.Fatalf("expected only coun-helper-1 closed, got %v (msg=%q)", closedIDs, msg)
+	}
+	if store.Snapshot().Beads["coun-helper-1"].Status != waitauthority.BeadStatusClosed {
+		t.Fatalf("expected coun-helper-1 closed in authority store")
+	}
+	if store.Snapshot().Beads["task-open"].Status != waitauthority.BeadStatusOpen {
+		t.Fatalf("spoofed task bead must remain open")
+	}
+
+	// Verify direct CloseTypedHelper("council", ...) refuses every non-council-helper bead
+	// across all 5 active statuses + internal_review_helper with 403 not_authorized & 0 closes.
+	artDigest := waitconsumer.ComputeFrozenArtifactDigest([]byte("council-synthesis"))
+	for _, tc := range []struct {
+		id         string
+		wantStatus waitauthority.BeadStatus
+	}{
+		{"task-open", waitauthority.BeadStatusOpen},
+		{"task-in_progress", waitauthority.BeadStatusInProgress},
+		{"task-blocked", waitauthority.BeadStatusBlocked},
+		{"task-needs_me", waitauthority.BeadStatusNeedsMe},
+		{"task-paused", waitauthority.BeadStatusPaused},
+		{"rev-helper-1", waitauthority.BeadStatusInProgress},
+	} {
+		_, perr := waitconsumer.CloseTypedHelper(context.Background(), eng, 1, ingress, "council", tc.id, "done", artDigest)
+		if perr == nil || perr.Code != waitauthority.CodeNotAuthorized || perr.HTTPStatus() != http.StatusForbidden {
+			t.Fatalf("council close on %s expected 403 not_authorized, got %v", tc.id, perr)
+		}
+		if store.Snapshot().Beads[tc.id].Status != tc.wantStatus {
+			t.Fatalf("bead %s status mutated to %s", tc.id, store.Snapshot().Beads[tc.id].Status)
+		}
 	}
 }

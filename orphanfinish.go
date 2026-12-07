@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 const (
@@ -116,6 +120,9 @@ type orphanFinishEnv struct {
 	held          func(id string) bool
 	headless      func(id string) bool
 	logf          func(format string, args ...any)
+	authority     waitauthority.ApplyWait
+	fenceTerm     uint64
+	ingress       waitauthority.IngressContext
 }
 
 func (t Ticker) liveOrphanFinishEnv() orphanFinishEnv {
@@ -132,8 +139,7 @@ func (t Ticker) liveOrphanFinishEnv() orphanFinishEnv {
 			return t.cfg.enforce(b, action, by)
 		},
 		closeBead: func(id, reason string) error {
-			_, err := t.beads.run("close", id, "--reason", reason)
-			return err
+			return waitconsumer.RefuseExcludedCloseWriter(context.Background(), nil, 0, waitauthority.IngressContext{}, "orphanfinish", id, reason)
 		},
 		note: t.beads.Note,
 		resolve: func(id string) (string, error) {
@@ -359,10 +365,11 @@ func classifyOrphanCandidate(cfg Config, b Bead, pr PR, hasPR, allPRsResolved bo
 		Key:  orphanStateKey(orphanKindMerged, b, &p, matchedRuns),
 	}
 
-	inScope, scopeWhy := verifierScopeFor(cfg, b)
+	// Ticker / orphan-finish has zero close authority and PR-note exemptions
+	// are deleted under V2-Auth: orphan-finish may only flag/escalate and
+	// admits 0 direct closes outside ApplyWait.
+	cand.CanAutoClose = false
 	switch {
-	case inScope:
-		cand.AutoCloseWhy = scopeWhy
 	case !beadOwnsPR(b, pr, cfg.BranchPrefix):
 		cand.AutoCloseWhy = "merged PR is not noted as this bead's own PR"
 	case workRemains(b) != "":
@@ -370,7 +377,7 @@ func classifyOrphanCandidate(cfg Config, b Bead, pr PR, hasPR, allPRsResolved bo
 	case rejections(b) > 0:
 		cand.AutoCloseWhy = "bead has a prior close rejection or keep-open note"
 	default:
-		cand.CanAutoClose = true
+		cand.AutoCloseWhy = "ticker has zero close authority; close via standalone verifier or operator evaluation"
 	}
 	return cand, true
 }
@@ -655,153 +662,11 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 			}
 		}
 
-		if c.CanAutoClose {
-			// If the bead's current level is already below class 3, run enforce
-			// once to record the exact reason and emit orphan_finish without
-			// spending an extra bd show / agent re-check.
-			if env.canCloseLevel != nil && !env.canCloseLevel(c.Bead) {
-				_, enforceErr := "", error(nil)
-				if env.enforce != nil {
-					_, enforceErr = env.enforce(c.Bead, "close", "ticker")
-				}
-				if enforceErr != nil {
-					if seen && prev.Key == c.Key && prev.Action == orphanActionNotified {
-						continue
-					}
-					summary := orphanFinishSummary(c, "not auto-closed: "+enforceErr.Error())
-					if env.event != nil {
-						if err := env.event(Event{Bead: id, Kind: EventOrphanFinish, Summary: summary, At: now}); err != nil {
-							lines = append(lines, fmt.Sprintf("%s: write orphan_finish event: %v", id, err))
-							continue
-						}
-					}
-					st.Orphans[id] = OrphanMark{Key: c.Key, Action: orphanActionNotified, At: now}
-					if env.journal != nil {
-						_ = env.journal(journalRecord{At: now, Kind: journalOrphanFinish, Bead: id, Class: classHousekeeping, Action: orphanActionNotified, Pass: false, Text: summary})
-					}
-					lines = append(lines, summary)
-					acted++
-					continue
-				}
-			}
-
-			// Re-verify live bead and agent absence immediately before enforcing
-			// and mutating so concurrent edits, labels, or resumed workers win.
-			targetBead := c.Bead
-			if env.show != nil {
-				cur, err := env.show(id)
-				if err != nil {
-					summary := orphanFinishSummary(c, "auto-close failed (re-read bead): "+err.Error())
-					st.Orphans[id] = OrphanMark{Key: c.Key, Action: orphanActionCloseFailed, At: now, Error: err.Error()}
-					if env.event != nil {
-						_ = env.event(Event{Bead: id, Kind: EventOrphanFinish, Summary: summary, At: now})
-					}
-					if env.journal != nil {
-						_ = env.journal(journalRecord{At: now, Kind: journalOrphanFinish, Bead: id, Class: classHousekeeping, Action: orphanActionCloseFailed, Pass: false, Text: err.Error()})
-					}
-					lines = append(lines, summary)
-					acted++
-					continue
-				}
-				if cur.Status == StatusClosed {
-					delete(st.Threads, id)
-					delete(st.Orphans, id)
-					continue
-				}
-				if cur.Status != c.Bead.Status || !cur.UpdatedAt.Equal(c.Bead.UpdatedAt) || cur.Type == "epic" || cur.HasLabel(LabelStaleRejected) {
-					continue
-				}
-				if inScope, _ := verifierScopeFor(cfg, cur); inScope || workRemains(cur) != "" || rejections(cur) > 0 {
-					continue
-				}
-				targetBead = cur
-			}
-			if env.agents != nil {
-				curAgents, complete, err := env.agents()
-				if err != nil || !complete {
-					continue
-				}
-				if slices.ContainsFunc(curAgents, func(a Agent) bool { return a.Name == agentName(id) }) {
-					continue
-				}
-			}
-
-			prefix, enforceErr := "", error(nil)
-			if env.enforce != nil {
-				prefix, enforceErr = env.enforce(targetBead, "close", "ticker")
-			}
-			if enforceErr != nil {
-				if seen && prev.Key == c.Key && prev.Action == orphanActionNotified {
-					continue
-				}
-				summary := orphanFinishSummary(c, "not auto-closed: "+enforceErr.Error())
-				if env.event != nil {
-					if err := env.event(Event{Bead: id, Kind: EventOrphanFinish, Summary: summary, At: now}); err != nil {
-						lines = append(lines, fmt.Sprintf("%s: write orphan_finish event: %v", id, err))
-						continue
-					}
-				}
-				st.Orphans[id] = OrphanMark{Key: c.Key, Action: orphanActionNotified, At: now}
-				if env.journal != nil {
-					_ = env.journal(journalRecord{At: now, Kind: journalOrphanFinish, Bead: id, Class: classHousekeeping, Action: orphanActionNotified, Pass: false, Text: summary})
-				}
-				lines = append(lines, summary)
-				acted++
-				continue
-			}
-
-			reason := fmt.Sprintf("orphan finisher: %s merged; work ended at its PR with no live agent", formatOrphanPR(c.PR))
-			if err := env.closeBead(id, reason); err != nil {
-				summary := orphanFinishSummary(c, "auto-close failed: "+err.Error())
-				st.Orphans[id] = OrphanMark{Key: c.Key, Action: orphanActionCloseFailed, At: now, Error: err.Error()}
-				if env.event != nil {
-					_ = env.event(Event{Bead: id, Kind: EventOrphanFinish, Summary: summary, At: now})
-				}
-				if env.journal != nil {
-					_ = env.journal(journalRecord{At: now, Kind: journalOrphanFinish, Bead: id, Class: classHousekeeping, Action: orphanActionCloseFailed, Pass: false, Text: err.Error()})
-				}
-				lines = append(lines, summary)
-				acted++
-				continue
-			}
-
-			autoNote := fmt.Sprintf("%s orphan finisher closed after %s merged", prefix, formatOrphanPR(c.PR))
-			if prefix == "" {
-				autoNote = fmt.Sprintf("AUTO: [ticker L%d C%d] orphan finisher closed after %s merged", classHousekeeping, classHousekeeping, formatOrphanPR(c.PR))
-			}
-			if env.note != nil {
-				if err := env.note(id, autoNote); err != nil {
-					lines = append(lines, fmt.Sprintf("%s: note: %v", id, err))
-				}
-			}
-			if env.journal != nil {
-				_ = env.journal(journalRecord{At: now, Kind: journalAuto, Bead: id, Class: classHousekeeping, Action: "orphan_close", Pass: true, Text: autoNote})
-				_ = env.journal(journalRecord{At: now, Kind: journalOrphanFinish, Bead: id, Class: classHousekeeping, Action: orphanActionClosed, Pass: true, Text: reason})
-			}
-			if env.clearOutbox != nil {
-				_ = env.clearOutbox(agentName(id))
-			}
-			// Remove from active snapshots so leftActive does not emit a duplicate
-			// "closed" event on the next tick.
-			delete(st.Threads, id)
-
-			summary := fmt.Sprintf("orphan finisher auto-closed %s after %s merged", id, formatOrphanPR(c.PR))
-			if env.resolve != nil {
-				if res, err := env.resolve(id); err != nil {
-					summary += "; auto-resolve skipped: " + err.Error()
-				} else if res != "" {
-					summary += "; " + res
-				}
-			}
-			st.Orphans[id] = OrphanMark{Key: c.Key, Action: orphanActionClosed, At: now}
-			if env.event != nil {
-				if err := env.event(Event{Bead: id, Kind: EventAutoClosed, Summary: summary, At: now}); err != nil {
-					lines = append(lines, fmt.Sprintf("%s: write auto_closed event: %v", id, err))
-				}
-			}
-			lines = append(lines, summary)
-			acted++
-			continue
+		// Orphan-finish admits 0 direct closes outside ApplyWait. When authority
+		// is attached, exercise the storage-owner exclusion explicitly (0 closes)
+		// before recording the advisory orphan_finish notification.
+		if env.authority != nil {
+			_ = waitconsumer.RefuseExcludedCloseWriter(context.Background(), env.authority, env.fenceTerm, env.ingress, "orphanfinish", id, "orphan finisher excluded from closing")
 		}
 
 		summary := orphanFinishSummary(c, "")

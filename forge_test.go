@@ -731,10 +731,6 @@ func TestAcceptCloseAndVerifierPromptWithoutGitHub(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			inScope, why := verifierScopeFor(tc.cfg, b)
-			if !inScope || !strings.Contains(why, "GitHub forge disabled") {
-				t.Fatalf("verifierScopeFor = (%v, %q), want (true, GitHub forge disabled...)", inScope, why)
-			}
 			prompt := verifierPrompt(tc.cfg, b)
 			for _, forbidden := range []string{
 				"gh pr/run/issue/release",
@@ -846,8 +842,11 @@ func TestOrphanFinishAutoMixedRepos(t *testing.T) {
 	if !slices.Equal(lookedUp, []string{"https://github.com/acme/app/pull/2"}) {
 		t.Fatalf("lookedUp = %v, want only GitHub bead PR", lookedUp)
 	}
-	if !slices.Equal(closed, []string{ghBead.ID}) {
-		t.Fatalf("closed = %v, want only %s", closed, ghBead.ID)
+	if len(closed) != 0 {
+		t.Fatalf("orphan finisher must admit 0 direct closes, got closed=%v", closed)
+	}
+	if mark := st.Orphans[ghBead.ID]; mark.Action != orphanActionNotified {
+		t.Fatalf("expected GitHub orphan bead %s to be notified (flag-only), got %+v", ghBead.ID, mark)
 	}
 }
 

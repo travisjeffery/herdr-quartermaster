@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 const sha = "0123456789abcdef0123456789abcdef01234567"
@@ -347,5 +349,73 @@ func TestPlanApproveAndStatus(t *testing.T) {
 	}
 	if s := planState(nil, digest, time.Now()); !strings.HasPrefix(s, "not checked") {
 		t.Errorf("no events: %s", s)
+	}
+}
+
+func TestV2AuthC_PlanMaterializationAndManualDigestApproveRefused(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	useUntil := base.Add(time.Hour) // 11:00Z
+
+	// 1. parsePlan unconditionally refuses bead.close op with 503 unsupported_authority.
+	_, err := parsePlan([]byte(`{"bead":"work-0142","steps":[{"op":"bead.close","target":"work-0142"}]}`))
+	var perr *waitauthority.ProtocolError
+	if !errors.As(err, &perr) || perr.Code != waitauthority.CodeUnsupportedAuthority {
+		t.Fatalf("parsePlan(bead.close) expected 503 unsupported_authority, got %v", err)
+	}
+
+	// 2. validateDerivedPlanMaterialization enforces exact slot cardinality, no added
+	// steps/fan-out, non-lengthened use_until, strict now < use_until, and parent lineage.
+	step := Step{Op: "github.pr.merge", Target: "github:example/service-api#88", Pre: map[string]string{"head_sha": sha}}
+	good := Plan{
+		Bead: "work-0142",
+		Authority: &PlanAuthorityBinding{
+			BeadIncarnation: 1,
+			ChildInstanceID: "child-plan-1",
+			DecisionID:      "dec-3e4f5a6b7c8d",
+			DecisionRev:     1,
+			ReceiptID:       "rcpt-88aa77bb66cc",
+			TargetID:        "run-a-db0bcc462b37a6a927fb128447c5c8c2",
+			Attempt:         1,
+			SlotID:          "slot-1",
+			UseUntil:        useUntil,
+		},
+		Steps: []Step{step},
+	}
+	if err := validateDerivedPlanMaterialization(good, "dec-3e4f5a6b7c8d", "rcpt-88aa77bb66cc", "run-a-db0bcc462b37a6a927fb128447c5c8c2", 1, []string{"slot-1"}, useUntil, base.Add(56*time.Minute)); err != nil {
+		t.Fatalf("valid materialization at 10:56 failed: %v", err)
+	}
+	// Exact equality 11:00 refuses!
+	if err := validateDerivedPlanMaterialization(good, "dec-3e4f5a6b7c8d", "rcpt-88aa77bb66cc", "run-a-db0bcc462b37a6a927fb128447c5c8c2", 1, []string{"slot-1"}, useUntil, useUntil); err == nil || err.Code != waitauthority.CodeDecisionExpired {
+		t.Fatalf("exact equality 11:00 expected 410 decision_expired, got %v", err)
+	}
+	// Added extra step / fan-out refuses!
+	fanOut := good
+	fanOut.Steps = []Step{step, step}
+	if err := validateDerivedPlanMaterialization(fanOut, "dec-3e4f5a6b7c8d", "rcpt-88aa77bb66cc", "run-a-db0bcc462b37a6a927fb128447c5c8c2", 1, []string{"slot-1"}, useUntil, base.Add(10*time.Minute)); err == nil || err.Code != waitauthority.CodeInvalidTransition {
+		t.Fatalf("fan-out step expected refusal, got %v", err)
+	}
+	// Lengthened use_until refuses!
+	longer := good
+	longerAuth := *good.Authority
+	longerAuth.UseUntil = useUntil.Add(time.Minute)
+	longer.Authority = &longerAuth
+	if err := validateDerivedPlanMaterialization(longer, "dec-3e4f5a6b7c8d", "rcpt-88aa77bb66cc", "run-a-db0bcc462b37a6a927fb128447c5c8c2", 1, []string{"slot-1"}, useUntil, base.Add(10*time.Minute)); err == nil || err.Code != waitauthority.CodeInvalidTransition {
+		t.Fatalf("lengthened use_until expected refusal, got %v", err)
+	}
+
+	// 3. Manual digest-only `plan approve` on an authoritative derived plan MUST refuse!
+	dig, err := good.digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storePlan(good, dig); err != nil {
+		t.Fatal(err)
+	}
+	_, err = approvePlan(defaultConfig(), func(string) (Bead, error) {
+		return Bead{ID: "work-0142", Status: StatusInProgress}, nil
+	}, dig, "TJ", time.Hour, "", base)
+	if !errors.As(err, &perr) || perr.Code != waitauthority.CodeNotAuthorized {
+		t.Fatalf("manual digest approve on derived plan expected 403 not_authorized, got %v", err)
 	}
 }

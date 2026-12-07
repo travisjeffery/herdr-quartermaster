@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 func piEvent(v any) string {
@@ -333,5 +336,67 @@ func TestOversizeVerifierSummaryCannotPoisonJournal(t *testing.T) {
 	recs, err := readJournal(time.Time{})
 	if err != nil || len(recs) != 1 || recs[0].Pass || !strings.Contains(recs[0].Text, "journal size limit") {
 		t.Fatalf("journal unreadable or pass retained: %+v, %v", recs, err)
+	}
+}
+
+func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
+	criteria := []string{"tests pass", "lint clean"}
+	bead := Bead{
+		ID:          "work-pi-1",
+		Title:       "Pi universal parity check",
+		Status:      StatusInProgress,
+		Description: "## Acceptance\n- tests pass\n- lint clean\n",
+		Notes:       "PR: https://github.com/acme/app/pull/71\n",
+	}
+
+	// Defective candidate PASS reports rejected identically by validatePiVerdict AND closeBead(pi) with 0 rounds spent.
+	defects := map[string]string{
+		"incomplete_1_of_2":   `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test ok"}]}`,
+		"duplicate_c1_c1":     `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"e1"},{"criterion":"tests pass","pass":true,"evidence":"e2"}]}`,
+		"substituted_text":    `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"e1"},{"criterion":"different criterion","pass":true,"evidence":"e2"}]}`,
+		"derived_on_explicit": `VERDICT {"verdict":"pass","derived":true,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"e1"},{"criterion":"lint clean","pass":true,"evidence":"e2"}]}`,
+		"bad_evidence_digest": `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"e1","evidence_digest":"bad"},{"criterion":"lint clean","pass":true,"evidence":"e2"}]}`,
+	}
+
+	cfg := defaultConfig()
+	cfg.Verifier.Backend = "pi"
+	for name, raw := range defects {
+		res, err := parseVerdict(raw)
+		if err != nil {
+			t.Fatalf("%s: parseVerdict unexpected error: %v", name, err)
+		}
+		if verr := validatePiVerdict(res, criteria); verr == nil {
+			t.Fatalf("%s: validatePiVerdict must reject defective candidate PASS", name)
+		}
+		f := &fakeClose{bead: bead, outs: []string{raw}}
+		cerr := closeBead(cfg, f.env(), bead.ID, "done", "worker", io.Discard)
+		var perr *waitauthority.ProtocolError
+		if !errors.As(cerr, &perr) || perr.Code != waitauthority.CodeCloseUnproven || perr.HTTPStatus() != http.StatusConflict {
+			t.Fatalf("%s: closeBead(pi) expected 409 close_unproven, got %v", name, cerr)
+		}
+		cp, _ := perr.Details["close_proof"].(map[string]any)
+		if cp["verifier"] != string(waitauthority.VerifierNotRun) || perr.Details["verdict_stored_as_pass"] != false {
+			t.Fatalf("%s: unexpected details %+v", name, perr.Details)
+		}
+		if f.closed != "" || len(f.journal) != 0 {
+			t.Fatalf("%s: pi defect must spend 0 rounds and admit 0 closes (closed=%q journal=%d)", name, f.closed, len(f.journal))
+		}
+	}
+
+	// Complete unique 2-of-2 PASS passes both validatePiVerdict and closeBead(pi).
+	good := `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test ok"},{"criterion":"lint clean","pass":true,"evidence":"go vet ok"}]}`
+	resGood, err := parseVerdict(good)
+	if err != nil {
+		t.Fatalf("parseVerdict good: %v", err)
+	}
+	if err := validatePiVerdict(resGood, criteria); err != nil {
+		t.Fatalf("validatePiVerdict rejected valid 2-of-2 pass: %v", err)
+	}
+	fGood := &fakeClose{bead: bead, outs: []string{good}}
+	if err := closeBead(cfg, fGood.env(), bead.ID, "done", "worker", io.Discard); err != nil {
+		t.Fatalf("closeBead(pi) valid 2-of-2 pass failed: %v", err)
+	}
+	if fGood.closed != "done" {
+		t.Fatalf("expected closed reason=%q, got %q", "done", fGood.closed)
 	}
 }

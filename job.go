@@ -23,6 +23,9 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // Durable true-async job queue for coordinator requests (docs/design/coordinator-api.md).
@@ -1379,8 +1382,37 @@ func cancelJob(env JobEnv, ref, reason, by string) (JobView, error) {
 	if strings.TrimSpace(reason) == "" {
 		reason = "canceled"
 	}
-	if strings.TrimSpace(by) == "" {
+	byProvided := strings.TrimSpace(by) != ""
+	if !byProvided {
 		by = env.Cfg.operatorName()
+	}
+
+	if env.Consumer != nil {
+		layer2Refused := layer2Caller(os.Getenv) && (!byProvided || env.Cfg.isOperator(by))
+		targetID := spec.ID
+		if env.AuthBinding != nil && env.AuthBinding.TargetID != "" {
+			targetID = env.AuthBinding.TargetID
+		}
+		key := env.CancelKey
+		if key == "" {
+			key = fmt.Sprintf("job-cancel:%s:%d", spec.ID, now.UnixNano())
+		}
+		beadID := ""
+		if beadName.MatchString(spec.Request.Target) {
+			beadID = spec.Request.Target
+		}
+		if _, perr := env.Consumer.CancelObject(context.Background(), waitconsumer.CancelRequest{
+			Ingress:                      env.Ingress,
+			TargetKind:                   waitauthority.ObjectRun,
+			TargetID:                     targetID,
+			BeadID:                       beadID,
+			ExpectedStamp:                env.CancelExpectedStamp,
+			Reason:                       reason,
+			IdempotencyKey:               key,
+			Layer2DefaultOperatorRefused: layer2Refused,
+		}); perr != nil {
+			return JobView{}, perr
+		}
 	}
 
 	var view JobView
@@ -1423,8 +1455,11 @@ func cancelJob(env JobEnv, ref, reason, by string) (JobView, error) {
 	if wasParked && parkBead != "" && parkHash != "" && env.Note != nil {
 		_ = env.Note(parkBead, fmt.Sprintf("JOB CANCELED [%s]: %s (cleared question [%s])", short(spec.ID), oneLine(reason), parkHash))
 		if env.Show != nil && env.SetStatus != nil {
-			if b, serr := env.Show(parkBead); serr == nil && b.Status == StatusNeedsMe {
-				_ = env.SetStatus(parkBead, StatusInProgress)
+			canRestore := env.Consumer == nil || len(env.Consumer.PendingObligationsForBead(parkBead)) == 0
+			if canRestore {
+				if b, serr := env.Show(parkBead); serr == nil && b.Status == StatusNeedsMe {
+					_ = env.SetStatus(parkBead, StatusInProgress)
+				}
 			}
 		}
 	}
@@ -1451,6 +1486,23 @@ type JobEnv struct {
 	FleetStatus func() (string, error)
 	Now         func() time.Time
 	Logf        func(format string, args ...any)
+
+	// Authoritative V2-Auth H1/H3/D1 consumer fields (optional; nil in legacy unit tests).
+	Consumer            *waitconsumer.Consumer
+	Ingress             waitauthority.IngressContext
+	MergeSink           waitconsumer.ConditionalSink
+	DispatchSink        waitconsumer.ConditionalSink
+	AuthBinding         *PlanAuthorityBinding
+	BoundRepo           string
+	BoundPRNumber       int
+	BoundBaseRef        string
+	BoundMethod         string
+	BoundHeadSHA        string
+	BoundRole           string
+	BoundWorkspaceMode  string
+	Refusals            *[]waitconsumer.WitnessedRefusalEvent
+	CancelKey           string
+	CancelExpectedStamp string
 
 	// Crash-window test hooks (nil in production).
 	OnAfterIntent func(jobID string) error
@@ -1563,10 +1615,8 @@ func liveJobEnv(cfg Config, h Herdr, st *TickerState, threads []Thread, now time
 			lines, err := resume(cfg, h, []string{b.ID}, "", by)
 			return strings.Join(lines, "; "), err
 		},
-		Close: func(b Bead, reason, by string) (string, error) {
-			var buf bytes.Buffer
-			err := closeBead(cfg, liveCloseEnv(cfg), b.ID, reason, by, &buf)
-			return strings.TrimSpace(buf.String()), err
+		Close: func(b Bead, _, _ string) (string, error) {
+			return "", waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatus(b.Status))
 		},
 		StopWorker: func(b Bead) (string, error) {
 			return stopWorkerForJob(cfg, h, b)
@@ -1807,6 +1857,13 @@ func stepJob(ctx context.Context, env JobEnv, id string) (JobView, error) {
 		return JobView{}, err
 	}
 	v := reconstructJob(spec, events, now)
+
+	// D1 Option 2: unconditionally refuse ALL pre-existing JobVerbClose histories
+	// without mutating legacy job.json/events.jsonl or synthesizing succeeded.
+	if spec.Request.Verb == JobVerbClose {
+		return v, refuseDelegatedCloseJob(ctx, env, spec, v)
+	}
+
 	if v.Terminal {
 		return v, nil
 	}
@@ -1884,6 +1941,9 @@ func stepJob(ctx context.Context, env JobEnv, id string) (JobView, error) {
 // Nothing ever expires it silently; once the operator answers, the answer is claimed
 // atomically (at most once) and applied.
 func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, record func(jobEvent) error) (JobView, error) {
+	if spec.Request.Verb == JobVerbClose {
+		return v, refuseDelegatedCloseJob(ctx, env, spec, v)
+	}
 	if v.Bead == "" || v.ParkHash == "" {
 		return v, nil
 	}
@@ -2113,6 +2173,9 @@ func checkJobAutonomy(cfg Config, b Bead, action string, explicitClass int, by s
 // b, sets b to needs_me, and transitions the job to parked. If b is already at
 // needs_me, it does not clobber the live question and stops in needs_tj instead.
 func parkJobForApproval(env JobEnv, spec JobSpec, b Bead, ar jobAutonomyResult, record func(jobEvent) error) (JobView, error) {
+	if spec.Request.Verb == JobVerbClose {
+		return JobView{}, waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatus(b.Status))
+	}
 	if b.Status == StatusNeedsMe {
 		if err := record(jobEvent{
 			Kind:       jobEventNeedsTJ,
@@ -2762,7 +2825,10 @@ func execHoldJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 }
 
-func execDispatchJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effectiveBy string, record func(jobEvent) error) (JobView, error) {
+func execDispatchJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effectiveBy string, record func(jobEvent) error) (JobView, error) {
+	if env.Consumer != nil {
+		return execDispatchJobAuthoritative(ctx, env, spec, v, record)
+	}
 	req := spec.Request
 	b, err := env.Show(req.Target)
 	if err != nil {
@@ -2830,6 +2896,70 @@ func execDispatchJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, eff
 	if err := record(jobEvent{Kind: jobEventDone, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
+	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
+}
+
+func execDispatchJobAuthoritative(ctx context.Context, env JobEnv, spec JobSpec, v JobView, record func(jobEvent) error) (JobView, error) {
+	if env.AuthBinding == nil {
+		return v, waitauthority.NewError(waitauthority.CodeNotAuthorized, map[string]any{
+			"reason": "missing_parent_receipt_lineage",
+		}, "Authoritative DISPATCH job %s requires pre-bound parent receipt lineage.", short(spec.ID))
+	}
+	a := env.AuthBinding
+	beadID := spec.Request.Target
+	incarnation := a.BeadIncarnation
+	if incarnation <= 0 {
+		incarnation = 1
+	}
+	slotID := a.SlotID
+	if slotID == "" {
+		slotID = "slot-1"
+	}
+	intentKey := a.IntentKey
+	if intentKey == "" {
+		intentKey = "job:" + spec.ID + ":" + slotID
+	}
+	manifest := waitconsumer.EffectManifest{
+		BeadID:          beadID,
+		BeadIncarnation: incarnation,
+		TargetID:        a.TargetID,
+		Verb:            JobVerbDispatch,
+		Kind:            "worker.dispatch",
+		Target:          beadID,
+		TargetRole:      env.BoundRole,
+		WorkspaceMode:   env.BoundWorkspaceMode,
+		SlotID:          slotID,
+		ChildInstanceID: a.ChildInstanceID,
+		DecisionID:      a.DecisionID,
+		DecisionRev:     a.DecisionRev,
+		ReceiptID:       a.ReceiptID,
+		Attempt:         a.Attempt,
+		UseUntil:        a.UseUntil,
+		IntentKey:       intentKey,
+	}
+	attempt := v.Attempts + 1
+	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Bead: beadID, Class: 3, Level: -1, EffectiveBy: env.Ingress.PrincipalID}); err != nil {
+		return v, err
+	}
+	out, perr := env.Consumer.AdmitAndExecute(ctx, waitconsumer.ExecuteRequest{
+		Ingress:         env.Ingress,
+		Manifest:        manifest,
+		Standalone:      a.Standalone,
+		StandaloneProof: a.StandaloneProof,
+	}, env.DispatchSink)
+	if perr != nil {
+		if perr.Code == waitauthority.CodeEffectIndeterminate {
+			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, Class: 3, Level: -1, Result: resultUnknown, Why: perr.Error()})
+			_ = record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, Class: 3, Level: -1, Why: perr.Error()})
+		} else {
+			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, Class: 3, Level: -1, Result: resultFailed, Why: perr.Error()})
+			_ = record(jobEvent{Kind: jobEventBlocked, Bead: beadID, Class: 3, Level: -1, Why: perr.Error()})
+		}
+		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), perr
+	}
+	bs := freshBeadStatus(env, beadID, StatusInProgress)
+	_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, BeadStatus: bs, Class: 3, Level: -1, Result: resultOK, Summary: out.Evidence})
+	_ = record(jobEvent{Kind: jobEventDone, Bead: beadID, BeadStatus: bs, Class: 3, Level: -1, Summary: out.Evidence})
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 }
 
@@ -2970,72 +3100,72 @@ func execStopJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 }
 
-func execCloseJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effectiveBy string, record func(jobEvent) error) (JobView, error) {
-	req := spec.Request
-	b, err := env.Show(req.Target)
-	if err != nil {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: req.Target, Class: -1, Level: -1, Why: err.Error()})
-		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
+func refuseDelegatedCloseJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView) *waitauthority.ProtocolError {
+	var auth waitauthority.ApplyWait
+	var fenceTerm uint64
+	if env.Consumer != nil {
+		auth = env.Consumer.Authority
+		fenceTerm = env.Consumer.FenceTerm
 	}
-	if b.Status == StatusClosed {
-		_ = record(jobEvent{Kind: jobEventDone, Bead: b.ID, BeadStatus: StatusClosed, Class: 3, Level: -1, Summary: b.ID + " is already closed"})
-		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
+	taskState := waitauthority.BeadStatusOpen
+	beadID := v.Bead
+	if beadID == "" && beadName.MatchString(spec.Request.Target) {
+		beadID = spec.Request.Target
 	}
-	ar, err := checkJobAutonomy(env.Cfg, b, "close", req.Class, effectiveBy, env.clock().UTC())
-	if err != nil {
-		return v, err
-	}
-	if ar.failWhy != "" {
-		return parkJobForApproval(env, spec, b, ar, record)
-	}
-	attempt := v.Attempts + 1
-	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
-		return v, err
-	}
-	if env.OnAfterIntent != nil {
-		if herr := env.OnAfterIntent(spec.ID); herr != nil {
-			return v, herr
+	if env.Show != nil && beadID != "" {
+		if b, err := env.Show(beadID); err == nil && b.Status != "" {
+			taskState = waitauthority.BeadStatus(b.Status)
 		}
 	}
-	if env.Close == nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: "close handler unavailable"})
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, Why: "close handler unavailable"})
-		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
+	legacyCtx := &waitconsumer.LegacyCloseContext{
+		RunID:                 "run-v-" + spec.ID,
+		PriorAuthorityGrade:   "local_store",
+		PriorState:            v.State,
+		ExternalBeadTaskState: taskState,
 	}
-	msg, cerr := env.Close(b, req.Why, effectiveBy)
-	if cerr != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: cerr.Error()})
-		bs := freshBeadStatus(env, b.ID, b.Status)
-		if errors.Is(cerr, errNotAutonomous) || (errors.Is(cerr, errVerifyFailed) && bs == StatusNeedsMe) {
-			_ = record(jobEvent{Kind: jobEventNeedsTJ, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, Why: cerr.Error()})
-		} else {
-			_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, Why: cerr.Error()})
+	ev, perr := waitconsumer.RefuseDelegatedClose(ctx, auth, fenceTerm, env.Ingress, beadID, legacyCtx, env.clock().UTC())
+	if env.Refusals != nil && ev != nil {
+		*env.Refusals = append(*env.Refusals, *ev)
+	}
+	return perr
+}
+
+func submitJobAuthoritative(ctx context.Context, env JobEnv, req JobRequest, key string, now time.Time) (JobView, error) {
+	if req.Verb == JobVerbClose {
+		taskState := waitauthority.BeadStatusOpen
+		if env.Show != nil && beadName.MatchString(req.Target) {
+			if b, err := env.Show(req.Target); err == nil && b.Status != "" {
+				taskState = waitauthority.BeadStatus(b.Status)
+			}
 		}
-		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
-	}
-	if env.OnAfterEffect != nil {
-		if herr := env.OnAfterEffect(spec.ID); herr != nil {
-			return v, herr
+		var auth waitauthority.ApplyWait
+		var fenceTerm uint64
+		if env.Consumer != nil {
+			auth = env.Consumer.Authority
+			fenceTerm = env.Consumer.FenceTerm
 		}
+		ev, perr := waitconsumer.RefuseDelegatedClose(ctx, auth, fenceTerm, env.Ingress, req.Target, &waitconsumer.LegacyCloseContext{
+			ExternalBeadTaskState: taskState,
+		}, now)
+		if env.Refusals != nil && ev != nil {
+			*env.Refusals = append(*env.Refusals, *ev)
+		}
+		return JobView{}, perr
 	}
-	note := fmt.Sprintf("CLOSED [job:%s]: %s", short(spec.ID), oneLine(req.Why))
-	if ar.autoTag != "" {
-		note = ar.autoTag + " " + note
-	}
-	bs := freshBeadStatus(env, b.ID, StatusClosed)
-	if msg == "" {
-		msg = fmt.Sprintf("closed %s", b.ID)
-	}
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
-		return v, err
-	}
-	if err := record(jobEvent{Kind: jobEventDone, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
-		return v, err
-	}
-	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
+	return submitJob(req, key, now)
+}
+
+func execCloseJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, _ string, _ func(jobEvent) error) (JobView, error) {
+	// D1 Option 2: delegated CLOSE is unconditionally disabled and the baseline
+	// "is already closed" synthetic no-op is deleted. Append ZERO mutations to
+	// legacy job.json/events.jsonl, admit 0 closes, and forge 0 evaluators.
+	return v, refuseDelegatedCloseJob(ctx, env, spec, v)
 }
 
 func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effectiveBy string, record func(jobEvent) error) (JobView, error) {
+	if env.Consumer != nil {
+		return execMergeJobAuthoritative(ctx, env, spec, v, record)
+	}
 	req := spec.Request
 	beadID := req.Target
 	prURL := ""
@@ -3185,11 +3315,265 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 }
 
+func execMergeJobAuthoritative(ctx context.Context, env JobEnv, spec JobSpec, v JobView, record func(jobEvent) error) (JobView, error) {
+	// Require immutable pre-bound merge manifest (never "whatever PR belongs
+	// to this bead" resolved after parking).
+	if env.AuthBinding == nil {
+		return v, waitauthority.NewError(waitauthority.CodeNotAuthorized, map[string]any{
+			"reason": "missing_parent_receipt_lineage",
+		}, "Authoritative MERGE job %s requires pre-bound parent receipt lineage.", short(spec.ID))
+	}
+	a := env.AuthBinding
+	beadID := v.Bead
+	if beadID == "" && beadName.MatchString(spec.Request.Target) {
+		beadID = spec.Request.Target
+	}
+	if beadID == "" {
+		return v, waitauthority.NewError(waitauthority.CodeInvalidRequest, map[string]any{
+			"reason": "late_bound_merge_bead",
+		}, "Authoritative MERGE job requires explicit bead binding.")
+	}
+	prURL := ""
+	if prURLRE.MatchString(spec.Request.Target) {
+		prURL = spec.Request.Target
+	} else if env.BoundRepo != "" && env.BoundPRNumber > 0 {
+		prURL = fmt.Sprintf("https://github.com/%s/pull/%d", env.BoundRepo, env.BoundPRNumber)
+	}
+	observedHead := env.BoundHeadSHA
+	if env.ViewPR != nil && prURL != "" {
+		pr, verr := env.ViewPR(ctx, prURL)
+		if verr != nil || strings.TrimSpace(pr.HeadSHA) == "" {
+			reason := "empty_observed_head_sha"
+			if verr != nil {
+				reason = verr.Error()
+			}
+			perr := waitauthority.NewError(waitauthority.CodeUnavailable, map[string]any{
+				"reason":   "head_observation_unavailable",
+				"pr":       prURL,
+				"observer": reason,
+			}, "Cannot observe live PR head SHA for %s (%s); merge admission refused fail-closed.", prURL, reason)
+			_ = record(jobEvent{Kind: jobEventBlocked, Bead: beadID, PR: prURL, Head: env.BoundHeadSHA, Class: 4, Level: -1, Why: perr.Error()})
+			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), perr
+		}
+		observedHead = pr.HeadSHA
+	}
+	incarnation := a.BeadIncarnation
+	if incarnation <= 0 {
+		incarnation = 1
+	}
+	slotID := a.SlotID
+	if slotID == "" {
+		slotID = "slot-1"
+	}
+	intentKey := a.IntentKey
+	if intentKey == "" {
+		intentKey = "job:" + spec.ID + ":" + slotID
+	}
+	method := env.BoundMethod
+	if method == "" {
+		method = "squash"
+	}
+	manifest := waitconsumer.EffectManifest{
+		BeadID:          beadID,
+		BeadIncarnation: incarnation,
+		TargetID:        a.TargetID,
+		Verb:            JobVerbMerge,
+		Kind:            "github.pr.merge",
+		Target:          prURL,
+		Repo:            env.BoundRepo,
+		PRNumber:        env.BoundPRNumber,
+		HeadSHA:         env.BoundHeadSHA,
+		BaseRef:         env.BoundBaseRef,
+		MergeMethod:     method,
+		SlotID:          slotID,
+		ChildInstanceID: a.ChildInstanceID,
+		DecisionID:      a.DecisionID,
+		DecisionRev:     a.DecisionRev,
+		ReceiptID:       a.ReceiptID,
+		Attempt:         a.Attempt,
+		UseUntil:        a.UseUntil,
+		IntentKey:       intentKey,
+	}
+
+	attempt := v.Attempts + 1
+	if err := record(jobEvent{
+		Kind:        jobEventIntent,
+		Attempt:     attempt,
+		Bead:        beadID,
+		PR:          prURL,
+		Head:        env.BoundHeadSHA,
+		Class:       4,
+		Level:       -1,
+		EffectiveBy: env.Ingress.PrincipalID,
+	}); err != nil {
+		return v, err
+	}
+	if env.OnAfterIntent != nil {
+		if herr := env.OnAfterIntent(spec.ID); herr != nil {
+			return v, herr
+		}
+	}
+	out, perr := env.Consumer.AdmitAndExecute(ctx, waitconsumer.ExecuteRequest{
+		Ingress:         env.Ingress,
+		Manifest:        manifest,
+		ObservedHeadSHA: observedHead,
+		Standalone:      a.Standalone,
+		StandaloneProof: a.StandaloneProof,
+	}, env.MergeSink)
+	if perr != nil {
+		if perr.Code == waitauthority.CodeEffectIndeterminate {
+			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, PR: prURL, Head: env.BoundHeadSHA, Class: 4, Level: -1, Result: resultUnknown, Why: perr.Error()})
+			_ = record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, PR: prURL, Head: env.BoundHeadSHA, Class: 4, Level: -1, Why: perr.Error()})
+		} else {
+			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, PR: prURL, Head: env.BoundHeadSHA, Class: 4, Level: -1, Result: resultFailed, Why: perr.Error()})
+			_ = record(jobEvent{Kind: jobEventBlocked, Bead: beadID, PR: prURL, Head: env.BoundHeadSHA, Class: 4, Level: -1, Why: perr.Error()})
+		}
+		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), perr
+	}
+	bs := freshBeadStatus(env, beadID, StatusInProgress)
+	_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, BeadStatus: bs, PR: prURL, PRState: "merged", Head: env.BoundHeadSHA, Class: 4, Level: -1, Result: resultOK, Summary: out.Evidence})
+	_ = record(jobEvent{Kind: jobEventDone, Bead: beadID, BeadStatus: bs, PR: prURL, PRState: "merged", Head: env.BoundHeadSHA, Class: 4, Level: -1, Summary: out.Evidence})
+	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
+}
+
 // reconcilePendingJob settles a job whose previous ticker process crashed after
 // fsyncing an intent event and before recording an outcome. It probes live state
 // first so an effect that already landed is never executed a second time; ops
 // that are not retry-safe (like ANSWER) stop in needs_tj rather than double-acting.
 func reconcilePendingJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, record func(jobEvent) error) (JobView, error) {
+	if spec.Request.Verb == JobVerbClose {
+		return v, refuseDelegatedCloseJob(ctx, env, spec, v)
+	}
+	if env.Consumer != nil && spec.Request.Verb == JobVerbMerge && env.AuthBinding != nil {
+		a := env.AuthBinding
+		beadID := v.Bead
+		if beadID == "" && beadName.MatchString(spec.Request.Target) {
+			beadID = spec.Request.Target
+		}
+		prURL := v.PR
+		if prURL == "" && env.BoundRepo != "" && env.BoundPRNumber > 0 {
+			prURL = fmt.Sprintf("https://github.com/%s/pull/%d", env.BoundRepo, env.BoundPRNumber)
+		}
+		observedHead := env.BoundHeadSHA
+		if env.ViewPR != nil && prURL != "" {
+			pr, verr := env.ViewPR(ctx, prURL)
+			if verr != nil || strings.TrimSpace(pr.HeadSHA) == "" {
+				reason := "empty_observed_head_sha"
+				if verr != nil {
+					reason = verr.Error()
+				}
+				perr := waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
+					"reason":   "head_observation_unavailable",
+					"pr":       prURL,
+					"observer": reason,
+				}, "Cannot observe live PR head SHA while reconciling IN_DOUBT merge %s (%s); zero resends performed.", prURL, reason)
+				_ = record(jobEvent{Kind: jobEventOutcome, Attempt: v.Attempts, Bead: beadID, PR: prURL, Head: env.BoundHeadSHA, Class: 4, Level: -1, Result: resultUnknown, Why: perr.Error()})
+				_ = record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, PR: prURL, Head: env.BoundHeadSHA, Class: 4, Level: -1, Why: perr.Error()})
+				return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), perr
+			}
+			observedHead = pr.HeadSHA
+		}
+		slotID := a.SlotID
+		if slotID == "" {
+			slotID = "slot-1"
+		}
+		intentKey := a.IntentKey
+		if intentKey == "" {
+			intentKey = "job:" + spec.ID + ":" + slotID
+		}
+		incarnation := a.BeadIncarnation
+		if incarnation <= 0 {
+			incarnation = 1
+		}
+		method := env.BoundMethod
+		if method == "" {
+			method = "squash"
+		}
+		recOut, recErr := env.Consumer.RecoverInDoubt(ctx, waitconsumer.RecoverRequest{
+			Ingress: env.Ingress,
+			Manifest: waitconsumer.EffectManifest{
+				BeadID:          beadID,
+				BeadIncarnation: incarnation,
+				TargetID:        a.TargetID,
+				Verb:            JobVerbMerge,
+				Kind:            "github.pr.merge",
+				Target:          prURL,
+				Repo:            env.BoundRepo,
+				PRNumber:        env.BoundPRNumber,
+				HeadSHA:         env.BoundHeadSHA,
+				BaseRef:         env.BoundBaseRef,
+				MergeMethod:     method,
+				SlotID:          slotID,
+				ChildInstanceID: a.ChildInstanceID,
+				DecisionID:      a.DecisionID,
+				DecisionRev:     a.DecisionRev,
+				ReceiptID:       a.ReceiptID,
+				Attempt:         a.Attempt,
+				UseUntil:        a.UseUntil,
+				IntentKey:       intentKey,
+			},
+			ObservedHead: observedHead,
+			RetryAllowed: env.MergeSink != nil && env.MergeSink.Capabilities().RetrySafe,
+			MaxRetries:   1,
+		}, env.MergeSink)
+		if recErr != nil {
+			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: v.Attempts, Bead: beadID, PR: prURL, Head: env.BoundHeadSHA, Class: 4, Level: -1, Result: resultUnknown, Why: recErr.Error()})
+			_ = record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, PR: prURL, Head: env.BoundHeadSHA, Class: 4, Level: -1, Why: recErr.Error()})
+			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), recErr
+		}
+		bs := freshBeadStatus(env, beadID, v.BeadStatus)
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: v.Attempts, Bead: beadID, BeadStatus: bs, PR: prURL, PRState: "merged", Head: env.BoundHeadSHA, Class: 4, Level: -1, Result: resultOK, Summary: recOut.Evidence})
+		_ = record(jobEvent{Kind: jobEventDone, Bead: beadID, BeadStatus: bs, PR: prURL, PRState: "merged", Head: env.BoundHeadSHA, Class: 4, Level: -1, Summary: recOut.Evidence})
+		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
+	}
+	if env.Consumer != nil && spec.Request.Verb == JobVerbDispatch && env.AuthBinding != nil {
+		a := env.AuthBinding
+		beadID := spec.Request.Target
+		slotID := a.SlotID
+		if slotID == "" {
+			slotID = "slot-1"
+		}
+		intentKey := a.IntentKey
+		if intentKey == "" {
+			intentKey = "job:" + spec.ID + ":" + slotID
+		}
+		incarnation := a.BeadIncarnation
+		if incarnation <= 0 {
+			incarnation = 1
+		}
+		recOut, recErr := env.Consumer.RecoverInDoubt(ctx, waitconsumer.RecoverRequest{
+			Ingress: env.Ingress,
+			Manifest: waitconsumer.EffectManifest{
+				BeadID:          beadID,
+				BeadIncarnation: incarnation,
+				TargetID:        a.TargetID,
+				Verb:            JobVerbDispatch,
+				Kind:            "worker.dispatch",
+				Target:          beadID,
+				TargetRole:      env.BoundRole,
+				WorkspaceMode:   env.BoundWorkspaceMode,
+				SlotID:          slotID,
+				ChildInstanceID: a.ChildInstanceID,
+				DecisionID:      a.DecisionID,
+				DecisionRev:     a.DecisionRev,
+				ReceiptID:       a.ReceiptID,
+				Attempt:         a.Attempt,
+				UseUntil:        a.UseUntil,
+				IntentKey:       intentKey,
+			},
+			RetryAllowed: env.DispatchSink != nil && env.DispatchSink.Capabilities().RetrySafe,
+			MaxRetries:   1,
+		}, env.DispatchSink)
+		if recErr != nil {
+			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: v.Attempts, Bead: beadID, Class: 3, Level: -1, Result: resultUnknown, Why: recErr.Error()})
+			_ = record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, Class: 3, Level: -1, Why: recErr.Error()})
+			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), recErr
+		}
+		bs := freshBeadStatus(env, beadID, StatusInProgress)
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: v.Attempts, Bead: beadID, BeadStatus: bs, Class: 3, Level: -1, Result: resultOK, Summary: recOut.Evidence})
+		_ = record(jobEvent{Kind: jobEventDone, Bead: beadID, BeadStatus: bs, Class: 3, Level: -1, Summary: recOut.Evidence})
+		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
+	}
 	happened, known, retrySafe, evText, prState, beadStatus, otherAnswered := probeJobEffect(ctx, env, spec, v)
 	if otherAnswered {
 		if err := record(jobEvent{
@@ -3370,17 +3754,10 @@ func probeJobEffect(ctx context.Context, env JobEnv, spec JobSpec, v JobView) (h
 		return false, true, true, "", prStateToken(pr), bs, false
 
 	case JobVerbClose:
-		if env.Show == nil || v.Bead == "" {
-			return false, false, false, "", "", "", false
-		}
-		b, err := env.Show(v.Bead)
-		if err != nil {
-			return false, false, false, "", "", "", false
-		}
-		if b.Status == StatusClosed {
-			return true, true, true, fmt.Sprintf("closed %s", b.ID), "", StatusClosed, false
-		}
-		return false, true, true, "", "", b.Status, false
+		// D1 Option 2: the baseline "already closed" synthetic success probe is
+		// deleted. External bead closure never produces a synthetic succeeded
+		// outcome for a delegated CLOSE job.
+		return false, false, false, "", "", freshBeadStatus(env, v.Bead, v.BeadStatus), false
 
 	case JobVerbHold:
 		if env.Show == nil || v.Bead == "" {
@@ -3449,6 +3826,7 @@ func jobCmd(cfg Config, env JobEnv, args []string, w io.Writer) error {
 func jobSubmitCmd(args []string, clock func() time.Time, w io.Writer) error {
 	fs := flag.NewFlagSet("job submit", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	verbFlag := fs.String("verb", "", "job verb (STATUS, MERGE, DISPATCH, HOLD, RESUME, STOP, ANSWER; CLOSE is disabled)")
 	keyFlag := fs.String("key", "", "idempotency key (e.g. app-20261123-0017)")
 	whyFlag := fs.String("why", "", "one-line audit reason")
 	textFlag := fs.String("text", "", "free-text answer for ANSWER on a needs_me question (verbatim, max 2000 chars)")
@@ -3476,10 +3854,25 @@ func jobSubmitCmd(args []string, clock func() time.Time, w io.Writer) error {
 		}
 		reqTokens = pos
 	}
+	if v := strings.TrimSpace(*verbFlag); v != "" {
+		reqTokens = append([]string{v}, reqTokens...)
+	}
 
 	req, key, err := parseJobRequest(reqTokens, *keyFlag, *whyFlag, *textFlag, *expectFlag, *byFlag, *classFlag)
 	if err != nil {
 		return err
+	}
+	// D1 Option 2: unconditionally refuse delegated CLOSE ingress fail-closed
+	// (503 / exit 15 unsupported_authority) after auth & syntax validation,
+	// creating 0 job records, 0 parked Q, 0 R, and 0 close admissions.
+	if req.Verb == JobVerbClose {
+		perr := waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatusOpen)
+		if *jsonFlag {
+			if raw, merr := waitauthority.MarshalWirePretty(perr.Envelope()); merr == nil {
+				_, _ = w.Write(append(raw, '\n'))
+			}
+		}
+		return perr
 	}
 	now := time.Now()
 	if clock != nil {

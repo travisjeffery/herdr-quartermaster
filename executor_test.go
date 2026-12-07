@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // fakeRunner stands in for a provider: an effect is a file named by the
@@ -587,4 +592,259 @@ func waitFor(t *testing.T, ok func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("timed out")
+}
+
+func TestV2AuthC_ExecutorH1LastConsumerSocketResumeStandaloneSpoofAndInDoubt(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	headH := "3d281b0b378cf6013303f6ffa64f32467adac775"
+
+	setupExec := func(t *testing.T, sink waitconsumer.ConditionalSink) (*executor, *waitauthority.Engine, *waitauthority.FixedClock, *waitconsumer.Consumer, waitauthority.IngressContext, Plan) {
+		t.Helper()
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		eng, _, clock, consumer, ingress := newV2AuthCTestEngine(t, base)
+		adm, perr := eng.SubmitRun(ctx, waitauthority.SubmitRunRequest{
+			FenceTerm: 1, Ingress: ingress, IdempotencyKey: "exec-merge-88",
+			RunKind: "verb", Verb: "MERGE", BeadID: "work-0142", HeadSHA: headH,
+		})
+		if perr != nil {
+			t.Fatalf("SubmitRun: %v", perr)
+		}
+		ttl := int64(3600)
+		dec, perr := eng.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+			FenceTerm: 1, Ingress: ingress, DecisionID: "dec-3e4f5a6b7c8d", Rev: 1,
+			BeadID: "work-0142", TargetRef: adm.Admission.RunID, TargetAttempt: 1,
+			OwnedByTargetID: adm.Admission.RunID, UseTTLSeconds: &ttl, Class: 4,
+			OwnerActor: "coordinator", RecipientID: "worker:work-0142",
+		})
+		if perr != nil {
+			t.Fatalf("PublishDecision: %v", perr)
+		}
+		rcpt, perr := eng.CommitAgentChoice(ctx, waitauthority.CommitAgentChoiceRequest{
+			FenceTerm: 1, Ingress: ingress, AgentName: "coordinator",
+			DecisionID: dec.DecisionID, Rev: dec.Rev, OptionID: "1", StatedClass: 4, AutonomyLevel: 5,
+		})
+		if perr != nil {
+			t.Fatalf("CommitAgentChoice: %v", perr)
+		}
+		p := Plan{
+			Bead:   "work-0142",
+			Actor:  "coordinator",
+			Source: "shim",
+			Authority: &PlanAuthorityBinding{
+				BeadIncarnation: 1,
+				ChildInstanceID: "exec-child-1",
+				DecisionID:      dec.DecisionID,
+				DecisionRev:     1,
+				ReceiptID:       rcpt.ReceiptID,
+				TargetID:        adm.Admission.RunID,
+				Attempt:         1,
+				SlotID:          "slot-1",
+				UseUntil:        rcpt.UseUntil.UTC(),
+				IntentKey:       "exec-intent-1",
+			},
+			Steps: []Step{{
+				Op:     "github.pr.merge",
+				Target: "github:example/service-api#88",
+				Args:   map[string]string{"method": "squash", "base_ref": "main"},
+				Pre:    map[string]string{"head_sha": headH},
+			}},
+		}
+		x := &executor{
+			cfg: defaultConfig(),
+			show: func(string) (Bead, error) {
+				return Bead{ID: "work-0142", Status: StatusInProgress, Labels: []string{"autonomy:4"}}, nil
+			},
+			active:   func() ([]Bead, error) { return nil, nil },
+			needsMe:  func(string, string) error { return nil },
+			now:      func() time.Time { t0, _ := clock.Now(); return t0 },
+			sleep:    func(context.Context, time.Duration) {},
+			logf:     log.New(io.Discard, "", 0).Printf,
+			consumer: consumer,
+			ingress:  ingress,
+			sinks:    map[string]waitconsumer.ConditionalSink{"github.pr.merge": sink},
+		}
+		return x, eng, clock, consumer, ingress, p
+	}
+
+	// 1. Socket resume refuses digest prefix (< 64 chars).
+	t.Run("digest prefix resume refused on control socket", func(t *testing.T) {
+		sink := waitconsumer.NewInMemoryConditionalSink(1, headH, waitauthority.NewFixedClock(base))
+		x, _, _, _, _, p := setupExec(t, sink)
+		dig, _ := p.digest()
+		_ = storePlan(p, dig)
+		resp := x.handle(ctx, "", execRequest{Resume: dig[:12]})
+		if resp.State != "error" || !strings.Contains(resp.Why, "full 64-hex") || sink.SendCount() != 0 {
+			t.Fatalf("digest prefix resume must fail with 0 sends: %+v sends=%d", resp, sink.SendCount())
+		}
+	})
+
+	// 2. Standalone spoof omitting parent fails closed with 0 sends.
+	t.Run("standalone spoof omitting parent fails closed", func(t *testing.T) {
+		sink := waitconsumer.NewInMemoryConditionalSink(1, headH, waitauthority.NewFixedClock(base))
+		x, _, _, _, _, p := setupExec(t, sink)
+		spoof := p
+		spoof.Authority = &PlanAuthorityBinding{Standalone: true, StandaloneProof: "spoofed"}
+		raw, _ := json.Marshal(spoof)
+		resp := x.submit(ctx, "work-0142", raw)
+		if resp.State != "error" || sink.SendCount() != 0 {
+			t.Fatalf("standalone spoof expected error with 0 sends, got resp=%+v sends=%d", resp, sink.SendCount())
+		}
+	})
+
+	// 3. Unfenceable sink leaves slot disabled (503 unsupported_authority, 0 sends).
+	t.Run("unfenceable sink disables slot with 503 and 0 sends", func(t *testing.T) {
+		unfence := &waitconsumer.UnfenceableSink{}
+		x, _, _, _, _, p := setupExec(t, unfence)
+		dig, _ := p.digest()
+		_ = storePlan(p, dig)
+		_, err := x.execPlan(ctx, dig)
+		var perr *waitauthority.ProtocolError
+		if !errors.As(err, &perr) || perr.Code != waitauthority.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable || unfence.SendCount() != 0 {
+			t.Fatalf("unfenceable sink expected 503 with 0 sends, got err=%v sends=%d", err, unfence.SendCount())
+		}
+		// Terminal failed plan CANNOT be restarted via submit (planRerun blocked).
+		raw, _ := json.Marshal(p)
+		resp := x.submit(ctx, "work-0142", raw)
+		if resp.State != "error" || !strings.Contains(resp.Why, "cannot be restarted") {
+			t.Fatalf("terminal failed plan restart expected refusal, got %+v", resp)
+		}
+	})
+
+	// 4. H1/S3 IN_DOUBT lost reply -> correlated read-only probe recovers with max 1 same-key retry.
+	t.Run("H1/S3 IN_DOUBT resume probes and performs bounded single same-key retry", func(t *testing.T) {
+		clock := waitauthority.NewFixedClock(base)
+		sink := waitconsumer.NewInMemoryConditionalSink(1, headH, clock)
+		x, _, engClock, _, _, p := setupExec(t, sink)
+		sink.Clock = engClock
+		sink.LoseNextReply = true
+		sink.LoseReplyApplied = false
+		sink.DelayedSendsExcluded = true
+		engClock.Set(base.Add(5 * time.Minute))
+
+		dig, _ := p.digest()
+		_ = storePlan(p, dig)
+		kind, err := x.execPlan(ctx, dig)
+		var perr *waitauthority.ProtocolError
+		if !errors.As(err, &perr) || perr.Code != waitauthority.CodeEffectIndeterminate || kind != planNeedsMe || sink.SendCount() != 1 {
+			t.Fatalf("initial lost reply expected IN_DOUBT (409), got kind=%s err=%v sends=%d", kind, err, sink.SendCount())
+		}
+
+		// Resume with exact 64-hex digest -> correlated probe proves not accepted -> max 1 same-key retry -> done.
+		resp := x.handle(ctx, "", execRequest{Resume: dig})
+		if resp.State != planDone || sink.SendCount() != 2 || sink.AppliedCount() != 1 || sink.ProbeCount() != 1 {
+			t.Fatalf("resume recovery failed: resp=%+v sends=%d applied=%d probes=%d", resp, sink.SendCount(), sink.AppliedCount(), sink.ProbeCount())
+		}
+	})
+
+	// 5. observeHead error fails closed (NEVER falls back to stale Pre["head_sha"]),
+	// multi-step derived plan uses unique per-step child_instance_id & intent_key,
+	// and concurrent execPlan calls on one executor are race-free.
+	t.Run("observeHead fail-closed, multi-step derived plan, and concurrent race safety", func(t *testing.T) {
+		// 5a. observeHead error fails closed on initial execution (503, 0 sends).
+		sinkErr := waitconsumer.NewInMemoryConditionalSink(1, headH, waitauthority.NewFixedClock(base))
+		xErr, _, _, _, _, pErr := setupExec(t, sinkErr)
+		xErr.observeHead = func(context.Context, Step) (string, error) {
+			return "", errors.New("github API down")
+		}
+		digErr, _ := pErr.digest()
+		_ = storePlan(pErr, digErr)
+		kindErr, err := xErr.execPlan(ctx, digErr)
+		var perr *waitauthority.ProtocolError
+		if !errors.As(err, &perr) || perr.Code != waitauthority.CodeUnavailable || perr.Details["reason"] != "head_observation_unavailable" || kindErr != planFailed || sinkErr.SendCount() != 0 {
+			t.Fatalf("observeHead failure expected 503 unavailable with 0 sends, got kind=%s err=%v sends=%d", kindErr, err, sinkErr.SendCount())
+		}
+
+		// 5b. Multi-step derived plan (2 authorized slots under 1 base ChildInstanceID) succeeds on both steps.
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		engM, _, clockM, consumerM, ingressM := newV2AuthCTestEngine(t, base)
+		admM, perrM := engM.SubmitRun(ctx, waitauthority.SubmitRunRequest{
+			FenceTerm: 1, Ingress: ingressM, IdempotencyKey: "exec-multi-2step",
+			RunKind: "verb", Verb: "MERGE", BeadID: "work-0142", HeadSHA: headH,
+		})
+		if perrM != nil {
+			t.Fatalf("SubmitRun multi: %v", perrM)
+		}
+		ttlM := int64(3600)
+		decM, perrM := engM.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+			FenceTerm: 1, Ingress: ingressM, DecisionID: "dec-5a6b7c8d9e0f", Rev: 1,
+			BeadID: "work-0142", TargetRef: admM.Admission.RunID, TargetAttempt: 1,
+			OwnedByTargetID: admM.Admission.RunID, UseTTLSeconds: &ttlM, Class: 4,
+			OwnerActor: "coordinator", RecipientID: "worker:work-0142",
+		})
+		if perrM != nil {
+			t.Fatalf("PublishDecision multi: %v", perrM)
+		}
+		rcptM, perrM := engM.CommitAgentChoice(ctx, waitauthority.CommitAgentChoiceRequest{
+			FenceTerm: 1, Ingress: ingressM, AgentName: "coordinator",
+			DecisionID: decM.DecisionID, Rev: decM.Rev, OptionID: "1", StatedClass: 4, AutonomyLevel: 5,
+		})
+		if perrM != nil {
+			t.Fatalf("CommitAgentChoice multi: %v", perrM)
+		}
+		sinkM := waitconsumer.NewInMemoryConditionalSink(1, headH, clockM)
+		pMulti := Plan{
+			Bead:   "work-0142",
+			Actor:  "coordinator",
+			Source: "shim",
+			Authority: &PlanAuthorityBinding{
+				BeadIncarnation: 1,
+				ChildInstanceID: "multi-child-base",
+				DecisionID:      decM.DecisionID,
+				DecisionRev:     1,
+				ReceiptID:       rcptM.ReceiptID,
+				TargetID:        admM.Admission.RunID,
+				Attempt:         1,
+				SlotIDs:         []string{"slot-1", "slot-2"},
+				IntentKey:       "multi-intent-base",
+				UseUntil:        rcptM.UseUntil.UTC(),
+			},
+			Steps: []Step{
+				{Op: "github.pr.merge", Target: "github:example/service-api#88", Args: map[string]string{"method": "squash", "base_ref": "main"}, Pre: map[string]string{"head_sha": headH}},
+				{Op: "iac.apply", Target: "pulumi:example/prod/app", Pre: map[string]string{"head_sha": headH, "plan_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+			},
+		}
+		xMulti := &executor{
+			cfg: defaultConfig(),
+			show: func(string) (Bead, error) {
+				return Bead{ID: "work-0142", Status: StatusInProgress, Labels: []string{"autonomy:4"}}, nil
+			},
+			active:   func() ([]Bead, error) { return nil, nil },
+			needsMe:  func(string, string) error { return nil },
+			now:      func() time.Time { t0, _ := clockM.Now(); return t0 },
+			sleep:    func(context.Context, time.Duration) {},
+			logf:     log.New(io.Discard, "", 0).Printf,
+			consumer: consumerM,
+			ingress:  ingressM,
+			sinks: map[string]waitconsumer.ConditionalSink{
+				"github.pr.merge": sinkM,
+				"iac.apply":       sinkM,
+			},
+		}
+		digMulti, _ := pMulti.digest()
+		_ = storePlan(pMulti, digMulti)
+		kindMulti, errMulti := xMulti.execPlan(ctx, digMulti)
+		if errMulti != nil || kindMulti != planDone || sinkM.SendCount() != 2 {
+			t.Fatalf("2-step derived plan failed: kind=%s err=%v sends=%d", kindMulti, errMulti, sinkM.SendCount())
+		}
+
+		// 5c. Concurrent execPlan invocations on different beads/digests share one executor with zero data race.
+		pRace1 := Plan{Bead: "work-race-1", Actor: "coordinator", Source: "shim", Authority: &PlanAuthorityBinding{Standalone: true}, Steps: []Step{pMulti.Steps[0]}}
+		pRace2 := Plan{Bead: "work-race-2", Actor: "coordinator", Source: "shim", Authority: &PlanAuthorityBinding{Standalone: true}, Steps: []Step{pMulti.Steps[1]}}
+		d1, _ := pRace1.digest()
+		d2, _ := pRace2.digest()
+		_ = storePlan(pRace1, d1)
+		_ = storePlan(pRace2, d2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = xMulti.execPlan(ctx, d1)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = xMulti.execPlan(ctx, d2)
+		}()
+		wg.Wait()
+	})
 }
