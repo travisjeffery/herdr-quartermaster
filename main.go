@@ -875,7 +875,7 @@ func cliCloseAuthoritative(
 	if !req.Ingress.Authenticated {
 		req.Ingress = LocalIngressContextFromEnv(cfg, getenv, by, "", "", false, nil)
 	}
-	return closeBeadAuthoritative(ctx, auth, req)
+	return closeBeadViaAuthority(ctx, auth, req)
 }
 
 // cliAnswerAuthoritative wires CLI human_choice answers through ApplyWait

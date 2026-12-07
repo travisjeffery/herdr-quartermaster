@@ -282,7 +282,7 @@ func boardBulkCloseAuthoritative(
 		if req.WriterKind == "" {
 			req.WriterKind = "operator"
 		}
-		resp, err := closeBeadAuthoritative(ctx, auth, req)
+		resp, err := closeBeadViaAuthority(ctx, auth, req)
 		results = append(results, boardBulkCloseItemResult{
 			BeadID:   req.BeadID,
 			Response: resp,

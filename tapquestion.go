@@ -1155,11 +1155,11 @@ type AuthoritativeCloseRequest struct {
 	ReusePriorVerdict             bool
 }
 
-// closeBeadAuthoritative executes a guarded non-delegated close through
+// closeBeadViaAuthority executes a guarded non-delegated close through
 // ApplyWait (Path 1 human_evaluated with distinct per-bead human_eval
 // challenge/nonce & separate-custody capability, or Path 2 standalone verifier).
 // Delegated CLOSE is unconditionally refused fail-closed (503).
-func closeBeadAuthoritative(
+func closeBeadViaAuthority(
 	ctx context.Context,
 	auth *AuthoritativeIngress,
 	req AuthoritativeCloseRequest,

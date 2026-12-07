@@ -2559,6 +2559,8 @@ const (
 	tapV1ActionConfirmTTL       = 5 * time.Minute
 	tapV1PresentationPruneGrace = 15 * time.Minute
 	tapV1PresentationMaxEntries = 4096
+	tapV1AnswerIdemRetention    = 24 * time.Hour
+	tapV1AnswerIdemMaxEntries   = 4096
 )
 
 type v1PresentationNonce struct {
@@ -2589,6 +2591,7 @@ type v1T2bIdemRecord struct {
 	ConfirmNonce      string
 	Status            int
 	Body              json.RawMessage
+	RecordedAt        time.Time
 }
 
 type tapV1ConfirmResponse struct {
@@ -2895,6 +2898,35 @@ func (s *tapServer) pruneExpiredChallengeMetaLocked(now time.Time, keepChallenge
 				delete(s.v1ChallengeMeta, chgID)
 			}
 		}
+	}
+}
+
+func (s *tapServer) pruneExpiredAnswerIdemLocked(now time.Time) {
+	for k, rec := range s.v1AnswerIdem {
+		if !rec.RecordedAt.IsZero() && !waitauthority.IsBeforeCutoff(now, rec.RecordedAt.Add(tapV1AnswerIdemRetention)) {
+			delete(s.v1AnswerIdem, k)
+		}
+	}
+	if len(s.v1AnswerIdem) <= tapV1AnswerIdemMaxEntries {
+		return
+	}
+	type idemEntry struct {
+		key        string
+		recordedAt time.Time
+	}
+	entries := make([]idemEntry, 0, len(s.v1AnswerIdem))
+	for k, rec := range s.v1AnswerIdem {
+		entries = append(entries, idemEntry{key: k, recordedAt: rec.RecordedAt})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].recordedAt.Equal(entries[j].recordedAt) {
+			return entries[i].recordedAt.Before(entries[j].recordedAt)
+		}
+		return entries[i].key < entries[j].key
+	})
+	excess := len(entries) - tapV1AnswerIdemMaxEntries
+	for i := 0; i < excess; i++ {
+		delete(s.v1AnswerIdem, entries[i].key)
 	}
 }
 
@@ -3446,6 +3478,7 @@ func (s *tapServer) handleV1DecisionAnswer(w http.ResponseWriter, r *http.Reques
 
 	idemHash := waitauthority.HashIdempotencyKey(lineage, idemPrincipal, qmpFamilyDecisionAnswer, idemKey)
 	s.v1T2bMu.Lock()
+	s.pruneExpiredAnswerIdemLocked(now)
 	existing, hasIdem := s.v1AnswerIdem[idemHash]
 	s.v1T2bMu.Unlock()
 	if hasIdem {
@@ -3567,7 +3600,9 @@ func (s *tapServer) handleV1DecisionAnswer(w http.ResponseWriter, r *http.Reques
 		ConfirmNonce:      confirmNonce,
 		Status:            http.StatusOK,
 		Body:              append([]byte(nil), buf.Bytes()...),
+		RecordedAt:        now,
 	}
+	s.pruneExpiredAnswerIdemLocked(now)
 	s.v1T2bMu.Unlock()
 
 	writeTapV1Headers(w, "application/json; charset=utf-8")

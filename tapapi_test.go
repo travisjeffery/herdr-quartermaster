@@ -3333,6 +3333,15 @@ func TestV2AuthB_T2bSecurityRegressions(t *testing.T) {
 		if recStopped.Code != http.StatusServiceUnavailable || decodeV1Error(t, recStopped).Error.Code != qmpUnavailable {
 			t.Fatalf("STOPPED barrier idempotent retry = %d %s, want 503 unavailable", recStopped.Code, recStopped.Body.String())
 		}
+
+		// Idempotency cache pruning bounds memory past the 24h retention window.
+		s.v1T2bMu.Lock()
+		s.pruneExpiredAnswerIdemLocked(t0.Add(tapV1AnswerIdemRetention))
+		idemRemaining := len(s.v1AnswerIdem)
+		s.v1T2bMu.Unlock()
+		if idemRemaining != 0 {
+			t.Fatalf("v1AnswerIdem len = %d after 24h retention cutoff, want 0", idemRemaining)
+		}
 	})
 
 	t.Run("Mechanism A 15m presentation expiry at t=16m refuses pre-commit and rev mismatch/Tier (b) stay sanitized", func(t *testing.T) {
