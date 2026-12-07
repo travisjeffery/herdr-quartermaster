@@ -129,6 +129,9 @@ func liveTapConfigLoader(path string) func() (TapConfig, error) {
 		if _, err := toml.DecodeFile(path, &raw); err != nil {
 			return TapConfig{}, err
 		}
+		if err := validateTapRemoteRuns(raw.Tap); err != nil {
+			return TapConfig{}, err
+		}
 		return raw.Tap, nil
 	}
 }
@@ -3793,11 +3796,40 @@ func tapV1T3KeyPath(stateRoot, keyHash string) string {
 	return filepath.Join(tapV1T3KeysDir(stateRoot), keyHash+".json")
 }
 
-// withTapV1T3KeyMemLock serializes in-process concurrent requests sharing the
-// exact scoped idempotency hash without holding any server-wide lock across I/O
-// and without creating files on refused requests.
-func withTapV1T3KeyMemLock(stateRoot, keyHash string, fn func()) {
-	lockKey := filepath.Join(tapV1T3KeysDir(stateRoot), keyHash+".lock")
+// Durable frozen target manifests persisted under
+// <state>/keys/t3/targets/<run_id>.json on admitted queued MERGE/DISPATCH
+// runs so receipt-backed admission binds every frozen field (target, repo, pr,
+// head_sha, method, base_ref, checked_plan_digest, role, workspace_mode,
+// effect_kind, slot_id) before any headObserver or sink execution.
+type tapV1T3TargetManifest struct {
+	V                 int    `json:"v"`
+	Lineage           string `json:"lineage"`
+	RunID             string `json:"run_id"`
+	Verb              string `json:"verb"`
+	EffectKind        string `json:"effect_kind"`
+	Bead              string `json:"bead"`
+	BeadIncarnation   int    `json:"bead_incarnation"`
+	SlotID            string `json:"slot_id,omitempty"`
+	Target            string `json:"target"`
+	Repo              string `json:"repo,omitempty"`
+	PRNumber          int    `json:"pr,omitempty"`
+	HeadSHA           string `json:"head_sha,omitempty"`
+	MergeMethod       string `json:"method,omitempty"`
+	BaseRef           string `json:"base_ref,omitempty"`
+	CheckedPlanDigest string `json:"checked_plan_digest,omitempty"`
+	Role              string `json:"role,omitempty"`
+	WorkspaceMode     string `json:"workspace_mode,omitempty"`
+}
+
+func tapV1T3TargetsDir(stateRoot string) string {
+	return filepath.Join(tapV1T3KeysDir(stateRoot), "targets")
+}
+
+func tapV1T3TargetPath(stateRoot, runID string) string {
+	return filepath.Join(tapV1T3TargetsDir(stateRoot), runID+".json")
+}
+
+func withTapV1T3MemLock(lockKey string, fn func()) {
 	tapV1T3KeyLocksMu.Lock()
 	entry := tapV1T3KeyLocks[lockKey]
 	if entry == nil {
@@ -3818,6 +3850,60 @@ func withTapV1T3KeyMemLock(stateRoot, keyHash string, fn func()) {
 		tapV1T3KeyLocksMu.Unlock()
 	}()
 	fn()
+}
+
+// withTapV1T3KeyMemLock serializes in-process concurrent requests sharing the
+// exact scoped idempotency hash without holding any server-wide lock across I/O
+// and without creating files on refused requests.
+func withTapV1T3KeyMemLock(stateRoot, keyHash string, fn func()) {
+	withTapV1T3MemLock(filepath.Join(tapV1T3KeysDir(stateRoot), keyHash+".lock"), fn)
+}
+
+// withTapV1T3RunCancelMemLock serializes concurrent H3 cancellations targeting
+// the same runID so a target_kind=run cancel advancing tr.CancelGen cannot race
+// past a sibling effect_slot/pending_submission/message_delivery cancel's
+// pre-tx expected_stamp check. Lock hierarchy is strictly run-cancel -> key.
+func withTapV1T3RunCancelMemLock(stateRoot, runID string, fn func()) {
+	withTapV1T3MemLock(filepath.Join(tapV1T3TargetsDir(stateRoot), runID+".cancel.lock"), fn)
+}
+
+func readTapV1T3TargetManifest(stateRoot, lineage, runID string) (*tapV1T3TargetManifest, error) {
+	if !waitauthority.ValidateRunID(runID) {
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "target_run_id"}, "invalid canonical run_id %q", runID)
+	}
+	b, err := os.ReadFile(tapV1T3TargetPath(stateRoot, runID))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "target_manifest_unreadable"}, "frozen target manifest could not be read")
+	}
+	var rec tapV1T3TargetManifest
+	if json.Unmarshal(b, &rec) != nil ||
+		rec.V != qmpVersion ||
+		rec.Lineage != lineage ||
+		rec.RunID != runID ||
+		rec.Verb == "" ||
+		rec.EffectKind == "" ||
+		rec.Target == "" {
+		return nil, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "frozen target manifest for %s is corrupt", runID)
+	}
+	return &rec, nil
+}
+
+func writeTapV1T3TargetManifest(stateRoot string, rec tapV1T3TargetManifest) error {
+	if !waitauthority.ValidateRunID(rec.RunID) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id"}, "invalid canonical run_id %q", rec.RunID)
+	}
+	dir := tapV1T3TargetsDir(stateRoot)
+	lockPath := filepath.Join(dir, rec.RunID+".lock")
+	return withFlock(dir, lockPath, func() error {
+		b, err := json.MarshalIndent(rec, "", "  ")
+		if err != nil {
+			return err
+		}
+		return writeAtomicPrivate(tapV1T3TargetPath(stateRoot, rec.RunID), append(b, '\n'))
+	})
 }
 
 func readTapV1T3KeyRecord(stateRoot, keyHash, lineage, principalID, family, key string) (*tapV1T3KeyRecord, error) {
@@ -4066,12 +4152,12 @@ func (s *tapServer) handleV1AuthoritativeRunGet(w http.ResponseWriter, r *http.R
 // POST /v1/runs (T3 bounded remote Tailnet run submission)
 
 func (s *tapServer) handleV1RunSubmit(w http.ResponseWriter, r *http.Request, ident tapIdentity, tapCfg TapConfig) {
-	if _, err := parseTapV1Query(r.URL.RawQuery); err != nil {
-		writeTapV1Error(w, err)
-		return
-	}
 	policy, principalID, ok := s.requireV1T3Auth(w, ident, tapCfg, WorkOpRunSubmit)
 	if !ok {
+		return
+	}
+	if _, err := parseTapV1Query(r.URL.RawQuery); err != nil {
+		writeTapV1Error(w, err)
 		return
 	}
 	obj, err := readTapV1ClosedJSONBody(r)
@@ -4380,6 +4466,10 @@ func (s *tapServer) handleV1RunSubmitVerbClose(w http.ResponseWriter, obj map[st
 			writeTapV1QMPError(w, qmpErrFromAuthority(waitauthority.NewStoppedBarrierError()))
 			return
 		}
+		if !snap.Meta.LastTimeHighWater.IsZero() && s.now().UTC().Before(snap.Meta.LastTimeHighWater) {
+			writeTapV1QMPError(w, qmpErrFromAuthority(waitauthority.NewStoppedBarrierError()))
+			return
+		}
 		if beadRef != "" {
 			if b, ok := snap.Beads[beadRef]; ok && b != nil && b.Status != "" {
 				taskState = b.Status
@@ -4660,11 +4750,185 @@ func validateV1T3BeadBinding(snap *waitauthority.StateSnapshot, beadID string, m
 	return nil
 }
 
+// precheckV1T3BeadGates enforces pending/intervening RUN: obligations, active
+// holds, and open decisions on beadID before any head observer invocation.
+func precheckV1T3BeadGates(snap *waitauthority.StateSnapshot, rcpt *waitauthority.ReceiptRecord, beadID string) *qmpError {
+	if beadID == "" {
+		return nil
+	}
+	oblIDs := make([]string, 0, len(snap.Obligations))
+	for id, obl := range snap.Obligations {
+		if obl != nil && obl.BeadID == beadID {
+			oblIDs = append(oblIDs, id)
+		}
+	}
+	slices.Sort(oblIDs)
+	for _, id := range oblIDs {
+		obl := snap.Obligations[id]
+		if obl.State == waitauthority.ObligationPending {
+			return qmpErr(qmpPendingObligation, map[string]any{
+				"obligation_id": obl.ObligationID,
+			}, "pending RUN: obligation %s bars derived effect admission", obl.ObligationID)
+		}
+		if (obl.CreatedCommitPos > 0 && rcpt.CommitPos > 0 && obl.CreatedCommitPos > rcpt.CommitPos) ||
+			obl.CreatedAt.After(rcpt.AcceptedAt) {
+			return qmpErr(qmpInvalidTransition, map[string]any{
+				"reason":        "intervening_obligation_invalidated_receipt",
+				"obligation_id": obl.ObligationID,
+				"receipt_id":    rcpt.ReceiptID,
+			}, "intervening RUN: obligation %s registered after receipt %s permanently invalidated derived effect admission", obl.ObligationID, rcpt.ReceiptID)
+		}
+	}
+	if beadRec, ok := snap.Beads[beadID]; ok && beadRec != nil && len(beadRec.Holds) > 0 {
+		return qmpErr(qmpInvalidTransition, map[string]any{
+			"reason": "hold_present",
+		}, "active hold bars derived effect admission")
+	}
+	decKeys := make([]string, 0, len(snap.Decisions))
+	for k, openDec := range snap.Decisions {
+		if openDec != nil && openDec.BeadID == beadID && openDec.State == waitauthority.DecisionOpen {
+			decKeys = append(decKeys, k)
+		}
+	}
+	slices.Sort(decKeys)
+	if len(decKeys) > 0 {
+		openDec := snap.Decisions[decKeys[0]]
+		return qmpErr(qmpInvalidTransition, map[string]any{
+			"reason":           "open_decision_present",
+			"open_decision_id": openDec.DecisionID,
+			"open_rev":         openDec.Rev,
+			"receipt_id":       rcpt.ReceiptID,
+		}, "intervening OPEN decision %s@%d on bead %s bars derived effect admission", openDec.DecisionID, openDec.Rev, beadID)
+	}
+	return nil
+}
+
+// validateV1T3FrozenManifestAndSlot binds client-supplied target, repo, pr,
+// effect_kind, head_sha, method, base_ref, checked_plan_digest, role,
+// workspace_mode, and slot_id against both the persisted frozen target manifest
+// and any pre-planned EffectSlotRecord BEFORE invoking headObserver or
+// consumer.AdmitAndExecute.
+func validateV1T3FrozenManifestAndSlot(frozenTarget *tapV1T3TargetManifest, tr *waitauthority.TargetRecord, exSlot *waitauthority.EffectSlotRecord, parsed parsedTapV1EffectSubmit, verb string) *qmpError {
+	if tr.Slot != "" && tr.Slot != parsed.SlotID {
+		return qmpErr(qmpInvalidTransition, map[string]any{
+			"reason":        "target_slot_mismatch",
+			"target_id":     tr.TargetID,
+			"expected_slot": tr.Slot,
+			"slot_id":       parsed.SlotID,
+		}, "manifest slot_id %q does not match target bound slot %q", parsed.SlotID, tr.Slot)
+	}
+	if exSlot != nil {
+		if exSlot.Target != "" && exSlot.Target != parsed.Target {
+			return qmpErr(qmpInvalidTransition, map[string]any{
+				"reason":          "slot_target_mismatch",
+				"slot_id":         parsed.SlotID,
+				"expected_target": exSlot.Target,
+				"target":          parsed.Target,
+			}, "manifest target %q does not match pre-planned slot target %q", parsed.Target, exSlot.Target)
+		}
+		if exSlot.Kind != "" && exSlot.Kind != parsed.EffectKind {
+			return qmpErr(qmpInvalidTransition, map[string]any{
+				"reason":        "slot_kind_mismatch",
+				"slot_id":       parsed.SlotID,
+				"expected_kind": exSlot.Kind,
+				"kind":          parsed.EffectKind,
+			}, "manifest effect kind %q does not match pre-planned slot kind %q", parsed.EffectKind, exSlot.Kind)
+		}
+		if verb == JobVerbMerge && exSlot.HeadSHA != "" && exSlot.HeadSHA != parsed.HeadSHA {
+			return qmpErr(qmpInvalidTransition, map[string]any{
+				"reason":   "head_sha_drifted",
+				"expected": exSlot.HeadSHA,
+				"current":  parsed.HeadSHA,
+			}, "manifest head_sha %s does not match pre-planned slot head %s", parsed.HeadSHA, exSlot.HeadSHA)
+		}
+	}
+	if frozenTarget != nil {
+		if !strings.EqualFold(frozenTarget.Verb, verb) {
+			return qmpErr(qmpInvalidTransition, map[string]any{
+				"reason":      "target_verb_mismatch",
+				"target_id":   tr.TargetID,
+				"target_verb": frozenTarget.Verb,
+				"verb":        verb,
+			}, "target %s frozen manifest is bound to verb %s, not %s", tr.TargetID, frozenTarget.Verb, verb)
+		}
+		if frozenTarget.EffectKind != parsed.EffectKind {
+			return qmpErr(qmpInvalidTransition, map[string]any{
+				"reason":        "target_effect_kind_mismatch",
+				"expected_kind": frozenTarget.EffectKind,
+				"kind":          parsed.EffectKind,
+			}, "manifest effect kind %q does not match frozen target kind %q", parsed.EffectKind, frozenTarget.EffectKind)
+		}
+		if frozenTarget.Bead != "" && frozenTarget.Bead != parsed.Bead {
+			return qmpErr(qmpInvalidTransition, map[string]any{
+				"reason":      "target_bead_mismatch",
+				"target_id":   tr.TargetID,
+				"target_bead": frozenTarget.Bead,
+			}, "target %s frozen manifest belongs to bead %s, not %s", tr.TargetID, frozenTarget.Bead, parsed.Bead)
+		}
+		if frozenTarget.SlotID != "" && frozenTarget.SlotID != parsed.SlotID {
+			return qmpErr(qmpInvalidTransition, map[string]any{
+				"reason":        "target_slot_mismatch",
+				"expected_slot": frozenTarget.SlotID,
+				"slot_id":       parsed.SlotID,
+			}, "manifest slot_id %q does not match frozen target slot %q", parsed.SlotID, frozenTarget.SlotID)
+		}
+		if frozenTarget.Target != parsed.Target {
+			return qmpErr(qmpInvalidTransition, map[string]any{
+				"reason":          "target_manifest_mismatch",
+				"field":           "target",
+				"expected_target": frozenTarget.Target,
+				"target":          parsed.Target,
+			}, "manifest target %q does not match frozen target %q", parsed.Target, frozenTarget.Target)
+		}
+		if verb == JobVerbMerge {
+			if frozenTarget.Repo != parsed.Repo || frozenTarget.PRNumber != parsed.PRNumber ||
+				frozenTarget.MergeMethod != parsed.MergeMethod || frozenTarget.BaseRef != parsed.BaseRef {
+				return qmpErr(qmpInvalidTransition, map[string]any{
+					"reason":    "target_manifest_mismatch",
+					"target_id": tr.TargetID,
+				}, "MERGE manifest coordinates do not match frozen target %s", tr.TargetID)
+			}
+			if frozenTarget.HeadSHA != parsed.HeadSHA {
+				return qmpErr(qmpInvalidTransition, map[string]any{
+					"reason":   "head_sha_drifted",
+					"expected": frozenTarget.HeadSHA,
+					"current":  parsed.HeadSHA,
+				}, "manifest head_sha %s does not match frozen target head %s", parsed.HeadSHA, frozenTarget.HeadSHA)
+			}
+			if frozenTarget.CheckedPlanDigest != parsed.CheckedPlanDigest {
+				return qmpErr(qmpInvalidTransition, map[string]any{
+					"reason":   "checked_plan_digest_mismatch",
+					"expected": frozenTarget.CheckedPlanDigest,
+					"current":  parsed.CheckedPlanDigest,
+				}, "manifest checked_plan_digest %q does not match frozen target digest %q", parsed.CheckedPlanDigest, frozenTarget.CheckedPlanDigest)
+			}
+		} else {
+			if frozenTarget.Role != parsed.Role || frozenTarget.WorkspaceMode != parsed.WorkspaceMode {
+				return qmpErr(qmpInvalidTransition, map[string]any{
+					"reason":    "target_manifest_mismatch",
+					"target_id": tr.TargetID,
+				}, "DISPATCH manifest role/workspace_mode does not match frozen target %s", tr.TargetID)
+			}
+		}
+		return nil
+	}
+	// Fail closed for MERGE when neither a persisted frozen target manifest nor
+	// a pre-planned EffectSlotRecord binds the external repo/pr target.
+	if verb == JobVerbMerge && (exSlot == nil || exSlot.Target == "") {
+		return qmpErr(qmpInvalidTransition, map[string]any{
+			"reason":    "unbound_target_manifest",
+			"target_id": tr.TargetID,
+		}, "MERGE target %s lacks a bound frozen target manifest or pre-planned slot target", tr.TargetID)
+	}
+	return nil
+}
+
 // precheckV1T3ReceiptBinding verifies target state, bead incarnation, attempt,
-// positive receipt, finite use_until cutoff, target_ref binding, option
-// action_kind, and slot allowlist BEFORE any trusted server-side head observer
-// or ObserveTargetHead call so an expired, declined, stale, or cross-target
-// receipt can never poison target.HeadDrifted.
+// positive receipt, finite use_until cutoff, target_ref binding, checked
+// preview digest, bead gates (RUN:/holds/open decisions), option action_kind,
+// and slot allowlist BEFORE any trusted server-side head observer or
+// ObserveTargetHead call so an expired, declined, stale, blocked, or
+// cross-target receipt can never poison target.HeadDrifted.
 func precheckV1T3ReceiptBinding(snap *waitauthority.StateSnapshot, tr *waitauthority.TargetRecord, rcpt *waitauthority.ReceiptRecord, parsed parsedTapV1EffectSubmit, verb string, now time.Time) *qmpError {
 	if tr.Canceled || tr.Terminal {
 		return qmpErr(qmpInvalidTransition, map[string]any{
@@ -4680,6 +4944,13 @@ func precheckV1T3ReceiptBinding(snap *waitauthority.StateSnapshot, tr *waitautho
 		return qmpErr(qmpInvalidTransition, map[string]any{
 			"reason": "target_attempt_mismatch",
 		}, "attempt %d does not match bound target attempt %d", parsed.Attempt, tr.Attempt)
+	}
+	if tr.CheckedPreviewDigest != "" && parsed.CheckedPlanDigest != tr.CheckedPreviewDigest {
+		return qmpErr(qmpInvalidTransition, map[string]any{
+			"reason":   "checked_plan_digest_mismatch",
+			"expected": tr.CheckedPreviewDigest,
+			"current":  parsed.CheckedPlanDigest,
+		}, "manifest checked_plan_digest %q does not match target bound preview digest %q", parsed.CheckedPlanDigest, tr.CheckedPreviewDigest)
 	}
 	if rcpt.Disposition != "answer" && rcpt.Disposition != "workflow_approve" {
 		return qmpErr(qmpInvalidTransition, map[string]any{
@@ -4699,6 +4970,9 @@ func precheckV1T3ReceiptBinding(snap *waitauthority.StateSnapshot, tr *waitautho
 			"checked_at": now.Format(time.RFC3339),
 			"admissions": 0,
 		}, "receipt %s use_until %s reached at %s", rcpt.ReceiptID, rcpt.UseUntil.UTC().Format(time.RFC3339), now.Format(time.RFC3339))
+	}
+	if gerr := precheckV1T3BeadGates(snap, rcpt, parsed.Bead); gerr != nil {
+		return gerr
 	}
 	if rcpt.ChoiceTag == "free_text" || rcpt.OptionID == nil {
 		return qmpErr(qmpInvalidTransition, map[string]any{
@@ -4763,6 +5037,18 @@ func precheckV1T3ReceiptBinding(snap *waitauthority.StateSnapshot, tr *waitautho
 					"expected": frozenHead,
 					"current":  parsed.HeadSHA,
 				}, "manifest head_sha %s does not match decision bound head %s", parsed.HeadSHA, frozenHead)
+			}
+		}
+		if dec.Terms.TargetBinding.CheckedPreviewDigest != nil && *dec.Terms.TargetBinding.CheckedPreviewDigest != "" {
+			expectedDigest := *dec.Terms.TargetBinding.CheckedPreviewDigest
+			if parsed.CheckedPlanDigest != expectedDigest {
+				return qmpErr(qmpInvalidTransition, map[string]any{
+					"reason":      "checked_plan_digest_mismatch",
+					"expected":    expectedDigest,
+					"current":     parsed.CheckedPlanDigest,
+					"decision_id": dec.DecisionID,
+					"rev":         dec.Rev,
+				}, "manifest checked_plan_digest %q does not match decision bound preview digest %q", parsed.CheckedPlanDigest, expectedDigest)
 			}
 		}
 		var matched *waitauthority.DecisionOptionV1
@@ -4963,12 +5249,43 @@ func (s *tapServer) handleV1RunSubmitVerbEffect(w http.ResponseWriter, r *http.R
 				writeTapV1QMPError(w, qmpErrFromAuthority(perr))
 				return
 			}
+			needWriteTarget := !env.Admission.Deduped
+			if !needWriteTarget {
+				if _, statErr := os.Stat(tapV1T3TargetPath(stateRoot, env.Admission.RunID)); errors.Is(statErr, fs.ErrNotExist) {
+					needWriteTarget = true
+				}
+			}
+			if needWriteTarget {
+				if werr := writeTapV1T3TargetManifest(stateRoot, tapV1T3TargetManifest{
+					V:                 qmpVersion,
+					Lineage:           lineage,
+					RunID:             env.Admission.RunID,
+					Verb:              verb,
+					EffectKind:        parsed.EffectKind,
+					Bead:              parsed.Bead,
+					BeadIncarnation:   parsed.BeadIncarnation,
+					SlotID:            parsed.SlotID,
+					Target:            parsed.Target,
+					Repo:              parsed.Repo,
+					PRNumber:          parsed.PRNumber,
+					HeadSHA:           parsed.HeadSHA,
+					MergeMethod:       parsed.MergeMethod,
+					BaseRef:           parsed.BaseRef,
+					CheckedPlanDigest: parsed.CheckedPlanDigest,
+					Role:              parsed.Role,
+					WorkspaceMode:     parsed.WorkspaceMode,
+				}); werr != nil {
+					writeTapV1QMPError(w, qmpErr(qmpUnavailable, map[string]any{"reason": "target_manifest_unwritable"}, "could not persist frozen target manifest"))
+					return
+				}
+			}
 			writeTapV1JSON(w, http.StatusOK, env)
 			return
 		}
 
 		// Receipt-backed derived effect admission: strictly validate target,
-		// receipt, decision, option, slot, and bound head BEFORE invoking any
+		// frozen target manifest, pre-planned slot, receipt, decision, preview
+		// digest, bead gates, option, slot, and bound head BEFORE invoking any
 		// trusted head observer or consumer.AdmitAndExecute.
 		tr, hasTarget := snap.Targets[parsed.TargetRunID]
 		if !hasTarget || tr == nil || !policy.allowsBead(tr.BeadID) {
@@ -5017,26 +5334,45 @@ func (s *tapServer) handleV1RunSubmitVerbEffect(w http.ResponseWriter, r *http.R
 			writeTapV1QMPError(w, rerr)
 			return
 		}
+		frozenTarget, terr := readTapV1T3TargetManifest(stateRoot, lineage, tr.RunID)
+		if terr != nil {
+			writeTapV1Error(w, terr)
+			return
+		}
+		exSlot := snap.EffectSlots[waitauthority.EffectSlotKey(tr.TargetID, parsed.SlotID)]
+		if ferr := validateV1T3FrozenManifestAndSlot(frozenTarget, tr, exSlot, parsed, verb); ferr != nil {
+			writeTapV1QMPError(w, ferr)
+			return
+		}
 
 		// Source live head observation ONLY from a trusted server-side observer
-		// (never from remote HTTP request fields), and only when the sink is
-		// qualified and the slot/target is still eligible for admission.
+		// using verified frozen target coordinates (never unverified client
+		// request fields), and only when the sink is qualified and the slot is
+		// eligible (excluding EffectDisabled and Invalidated slots).
 		var observedHead string
 		slotEligible := true
-		if exSlot, exists := snap.EffectSlots[waitauthority.EffectSlotKey(tr.TargetID, parsed.SlotID)]; exists && exSlot != nil {
-			switch exSlot.State {
-			case waitauthority.EffectPlanned, waitauthority.EffectQueued, waitauthority.EffectDisabled:
-			default:
+		if exSlot != nil {
+			if exSlot.Invalidated {
 				slotEligible = false
+			} else {
+				switch exSlot.State {
+				case waitauthority.EffectPlanned, waitauthority.EffectQueued:
+				default:
+					slotEligible = false
+				}
 			}
 		}
 		if verb == JobVerbMerge && !tr.HeadDrifted && slotEligible && sink != nil && sink.Capabilities().QualifiedFenceable() {
 			if obs := st.headObserverFor(); obs != nil {
-				liveHead, obsErr := obs(r.Context(), parsed.Bead, parsed.Repo, parsed.PRNumber, parsed.TargetRunID)
+				obsRepo, obsPR := parsed.Repo, parsed.PRNumber
+				if frozenTarget != nil {
+					obsRepo, obsPR = frozenTarget.Repo, frozenTarget.PRNumber
+				}
+				liveHead, obsErr := obs(r.Context(), parsed.Bead, obsRepo, obsPR, parsed.TargetRunID)
 				if obsErr != nil {
 					writeTapV1QMPError(w, qmpErr(qmpUnavailable, map[string]any{
 						"reason": "head_observation_unavailable",
-					}, "could not observe live head for %s#%d", parsed.Repo, parsed.PRNumber))
+					}, "could not observe live head for %s#%d", obsRepo, obsPR))
 					return
 				}
 				if liveHead != "" {
@@ -5341,10 +5677,6 @@ func checkV1T3CancelScope(snap *waitauthority.StateSnapshot, runID string, parse
 }
 
 func (s *tapServer) handleV1RunCancel(w http.ResponseWriter, r *http.Request, runID string, ident tapIdentity, tapCfg TapConfig) {
-	if _, err := parseTapV1Query(r.URL.RawQuery); err != nil {
-		writeTapV1Error(w, err)
-		return
-	}
 	policy, principalID, ok := s.requireV1T3Auth(w, ident, tapCfg, WorkOpRunCancel)
 	if !ok {
 		return
@@ -5354,6 +5686,10 @@ func (s *tapServer) handleV1RunCancel(w http.ResponseWriter, r *http.Request, ru
 		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
 			"reason": "device_rights_ceiling_exceeded",
 		}, "device is not authorized to cancel runs"))
+		return
+	}
+	if _, err := parseTapV1Query(r.URL.RawQuery); err != nil {
+		writeTapV1Error(w, err)
 		return
 	}
 	if !waitauthority.ValidateRunID(runID) {
@@ -5400,157 +5736,159 @@ func (s *tapServer) handleV1RunCancel(w http.ResponseWriter, r *http.Request, ru
 	stateRoot := s.v1ResolveStateDir()
 	unifiedKeyHash := waitauthority.HashIdempotencyKey(snapPre.Meta.HistoryLineage, principalID, WorkOpRunCancel, parsed.IdempotencyKey)
 
-	withTapV1T3KeyMemLock(stateRoot, unifiedKeyHash, func() {
-		now = s.now().UTC()
-		snap, qerr := s.checkV1T3AuthorityReady(now)
-		if qerr != nil {
-			writeTapV1QMPError(w, qerr)
-			return
-		}
-		tr, scopeErr := checkV1T3CancelScope(snap, runID, parsed, policy, principalID)
-		if scopeErr != nil {
-			writeTapV1QMPError(w, scopeErr)
-			return
-		}
-
-		lineage := snap.Meta.HistoryLineage
-		diskRec, rerr := readTapV1T3KeyRecord(stateRoot, unifiedKeyHash, lineage, principalID, WorkOpRunCancel, parsed.IdempotencyKey)
-		if rerr != nil {
-			writeTapV1Error(w, rerr)
-			return
-		}
-		if diskRec != nil && diskRec.RequestDigest != fullDigest {
-			writeTapV1QMPError(w, qmpErr(qmpKeyConflict, map[string]any{
-				"idempotency_key": parsed.IdempotencyKey,
-				"operation":       WorkOpRunCancel,
-			}, "idempotency_key %q was already used with a different cancel payload", parsed.IdempotencyKey))
-			return
-		}
-
-		// Check all 4 object.cancel.<kind> buckets in ApplyWait's idempotency
-		// store so reusing an idempotency_key while switching target_kind
-		// always fails 409 key_conflict even without a prior HTTP T3 record.
-		allCancelKinds := []waitauthority.ObjectKind{
-			waitauthority.ObjectRun,
-			waitauthority.ObjectEffectSlot,
-			waitauthority.ObjectSubmission,
-			waitauthority.ObjectMessageDelivery,
-		}
-		for _, kind := range allCancelKinds {
-			if kind == parsed.TargetKind {
-				continue
+	withTapV1T3RunCancelMemLock(stateRoot, runID, func() {
+		withTapV1T3KeyMemLock(stateRoot, unifiedKeyHash, func() {
+			now = s.now().UTC()
+			snap, qerr := s.checkV1T3AuthorityReady(now)
+			if qerr != nil {
+				writeTapV1QMPError(w, qerr)
+				return
 			}
-			otherHash := waitauthority.HashIdempotencyKey(lineage, principalID, "object.cancel."+string(kind), parsed.IdempotencyKey)
-			if _, hasOther := snap.Idempotency[otherHash]; hasOther {
+			tr, scopeErr := checkV1T3CancelScope(snap, runID, parsed, policy, principalID)
+			if scopeErr != nil {
+				writeTapV1QMPError(w, scopeErr)
+				return
+			}
+
+			lineage := snap.Meta.HistoryLineage
+			diskRec, rerr := readTapV1T3KeyRecord(stateRoot, unifiedKeyHash, lineage, principalID, WorkOpRunCancel, parsed.IdempotencyKey)
+			if rerr != nil {
+				writeTapV1Error(w, rerr)
+				return
+			}
+			if diskRec != nil && diskRec.RequestDigest != fullDigest {
 				writeTapV1QMPError(w, qmpErr(qmpKeyConflict, map[string]any{
 					"idempotency_key": parsed.IdempotencyKey,
 					"operation":       WorkOpRunCancel,
-				}, "idempotency_key %q was already used for a different cancel target_kind", parsed.IdempotencyKey))
+				}, "idempotency_key %q was already used with a different cancel payload", parsed.IdempotencyKey))
 				return
 			}
-		}
 
-		sameKindHash := waitauthority.HashIdempotencyKey(lineage, principalID, "object.cancel."+string(parsed.TargetKind), parsed.IdempotencyKey)
-		existingSnap, hasSameKind := snap.Idempotency[sameKindHash]
-		engineDigest := waitauthority.SHA256Digest([]byte(string(parsed.TargetKind) + ":" + parsed.TargetID + ":" + parsed.SlotID))
-		if hasSameKind && existingSnap.RequestDigest != engineDigest {
-			writeTapV1QMPError(w, qmpErr(qmpKeyConflict, map[string]any{
-				"idempotency_key": parsed.IdempotencyKey,
-				"operation":       WorkOpRunCancel,
-			}, "idempotency_key %q was already used with a different cancel target", parsed.IdempotencyKey))
-			return
-		}
+			// Check all 4 object.cancel.<kind> buckets in ApplyWait's idempotency
+			// store so reusing an idempotency_key while switching target_kind
+			// always fails 409 key_conflict even without a prior HTTP T3 record.
+			allCancelKinds := []waitauthority.ObjectKind{
+				waitauthority.ObjectRun,
+				waitauthority.ObjectEffectSlot,
+				waitauthority.ObjectSubmission,
+				waitauthority.ObjectMessageDelivery,
+			}
+			for _, kind := range allCancelKinds {
+				if kind == parsed.TargetKind {
+					continue
+				}
+				otherHash := waitauthority.HashIdempotencyKey(lineage, principalID, "object.cancel."+string(kind), parsed.IdempotencyKey)
+				if _, hasOther := snap.Idempotency[otherHash]; hasOther {
+					writeTapV1QMPError(w, qmpErr(qmpKeyConflict, map[string]any{
+						"idempotency_key": parsed.IdempotencyKey,
+						"operation":       WorkOpRunCancel,
+					}, "idempotency_key %q was already used for a different cancel target_kind", parsed.IdempotencyKey))
+					return
+				}
+			}
 
-		isExactReplay := (diskRec != nil && diskRec.RequestDigest == fullDigest && hasSameKind) ||
-			(diskRec == nil && hasSameKind && existingSnap.RequestDigest == engineDigest)
-
-		// Enforce non-empty expected_stamp uniformly across ALL FOUR target
-		// kinds (run, effect_slot, pending_submission, message_delivery) on
-		// non-replay requests.
-		expectedStamp := parsed.ExpectedStamp
-		if !isExactReplay && expectedStamp != "" {
-			gotStamp := fmt.Sprintf("cancel_gen:%d", tr.CancelGen)
-			if expectedStamp != gotStamp && expectedStamp != tr.RunID {
-				writeTapV1QMPError(w, qmpErr(qmpInvalidTransition, map[string]any{
-					"reason":         "expected_stamp_mismatch",
-					"expected_stamp": expectedStamp,
-					"actual_stamp":   gotStamp,
-				}, "cancel target %q refused: expected stamp %q does not match %q", runID, expectedStamp, gotStamp))
+			sameKindHash := waitauthority.HashIdempotencyKey(lineage, principalID, "object.cancel."+string(parsed.TargetKind), parsed.IdempotencyKey)
+			existingSnap, hasSameKind := snap.Idempotency[sameKindHash]
+			engineDigest := waitauthority.SHA256Digest([]byte(string(parsed.TargetKind) + ":" + parsed.TargetID + ":" + parsed.SlotID))
+			if hasSameKind && existingSnap.RequestDigest != engineDigest {
+				writeTapV1QMPError(w, qmpErr(qmpKeyConflict, map[string]any{
+					"idempotency_key": parsed.IdempotencyKey,
+					"operation":       WorkOpRunCancel,
+				}, "idempotency_key %q was already used with a different cancel target", parsed.IdempotencyKey))
 				return
 			}
-		}
-		if isExactReplay {
-			// Verified exact-key replay: bypass live cancel_gen comparison since
-			// the winning cancel already advanced cancel_gen.
-			expectedStamp = ""
-		}
 
-		consumer := waitconsumer.NewConsumer(s.v1Authority, s.v1FenceTerm, tapServerAuthorityClock{now: s.now})
-		rec, perr := consumer.CancelObject(r.Context(), waitconsumer.CancelRequest{
-			Ingress:        v1T3AuthorityIngress(principalID),
-			TargetKind:     parsed.TargetKind,
-			TargetID:       parsed.TargetID,
-			SlotID:         parsed.SlotID,
-			BeadID:         tr.BeadID,
-			ExpectedStamp:  expectedStamp,
-			Reason:         parsed.Reason,
-			IdempotencyKey: parsed.IdempotencyKey,
-		})
-		if perr != nil {
-			writeTapV1QMPError(w, qmpErrFromAuthority(perr))
-			return
-		}
+			isExactReplay := (diskRec != nil && diskRec.RequestDigest == fullDigest && hasSameKind) ||
+				(diskRec == nil && hasSameKind && existingSnap.RequestDigest == engineDigest)
 
-		if diskRec == nil {
-			if werr := writeTapV1T3KeyRecord(stateRoot, unifiedKeyHash, tapV1T3KeyRecord{
-				V:             qmpVersion,
-				Lineage:       lineage,
-				PrincipalID:   principalID,
-				Family:        WorkOpRunCancel,
-				Key:           parsed.IdempotencyKey,
-				RequestDigest: fullDigest,
-				RunID:         runID,
-				TargetKind:    string(rec.TargetKind),
-				TargetID:      rec.TargetID,
-				SlotID:        parsed.SlotID,
-				CancelID:      rec.CancelID,
-				Disposition:   rec.Disposition,
-				AcceptedAt:    rec.CreatedAt.UTC(),
-			}); werr != nil {
-				writeTapV1QMPError(w, qmpErr(qmpUnavailable, map[string]any{"reason": "key_store_unwritable"}, "could not persist cancel idempotency record"))
-				return
+			// Enforce non-empty expected_stamp uniformly across ALL FOUR target
+			// kinds (run, effect_slot, pending_submission, message_delivery) on
+			// non-replay requests.
+			expectedStamp := parsed.ExpectedStamp
+			if !isExactReplay && expectedStamp != "" {
+				gotStamp := fmt.Sprintf("cancel_gen:%d", tr.CancelGen)
+				if expectedStamp != gotStamp && expectedStamp != tr.RunID {
+					writeTapV1QMPError(w, qmpErr(qmpInvalidTransition, map[string]any{
+						"reason":         "expected_stamp_mismatch",
+						"expected_stamp": expectedStamp,
+						"actual_stamp":   gotStamp,
+					}, "cancel target %q refused: expected stamp %q does not match %q", runID, expectedStamp, gotStamp))
+					return
+				}
 			}
-		}
+			if isExactReplay {
+				// Verified exact-key replay: bypass live cancel_gen comparison since
+				// the winning cancel already advanced cancel_gen.
+				expectedStamp = ""
+			}
 
-		admStatus := WorkAdmissionStatusCanceled
-		if rec.Disposition == "delivery_unknown" {
-			admStatus = WorkAdmissionStatusIndeterminate
-		}
-		wireTargetKind := string(rec.TargetKind)
-		if rec.TargetKind == waitauthority.ObjectSubmission {
-			wireTargetKind = WorkCancelTargetPendingSubmission
-		}
-		writeTapV1JSON(w, http.StatusOK, WorkAdmissionEnvelope{
-			V:              qmpVersion,
-			Kind:           WorkEnvelopeKindAdmission,
-			Op:             WorkOpRunCancel,
-			AuthorityGrade: WorkAuthorityV2,
-			Admission: WorkAdmission{
-				Status:         admStatus,
-				RunID:          runID,
-				RunKind:        tr.RunKind,
-				Verb:           tr.Verb,
+			consumer := waitconsumer.NewConsumer(s.v1Authority, s.v1FenceTerm, tapServerAuthorityClock{now: s.now})
+			rec, perr := consumer.CancelObject(r.Context(), waitconsumer.CancelRequest{
+				Ingress:        v1T3AuthorityIngress(principalID),
+				TargetKind:     parsed.TargetKind,
+				TargetID:       parsed.TargetID,
+				SlotID:         parsed.SlotID,
+				BeadID:         tr.BeadID,
+				ExpectedStamp:  expectedStamp,
+				Reason:         parsed.Reason,
 				IdempotencyKey: parsed.IdempotencyKey,
-				AcceptedAt:     rec.CreatedAt.UTC(),
-				Deduped:        isExactReplay,
-			},
-			Cancel: &WorkCancelDisposition{
-				CancelID:    rec.CancelID,
-				TargetKind:  wireTargetKind,
-				TargetID:    rec.TargetID,
-				SlotID:      parsed.SlotID,
-				Disposition: rec.Disposition,
-			},
+			})
+			if perr != nil {
+				writeTapV1QMPError(w, qmpErrFromAuthority(perr))
+				return
+			}
+
+			if diskRec == nil {
+				if werr := writeTapV1T3KeyRecord(stateRoot, unifiedKeyHash, tapV1T3KeyRecord{
+					V:             qmpVersion,
+					Lineage:       lineage,
+					PrincipalID:   principalID,
+					Family:        WorkOpRunCancel,
+					Key:           parsed.IdempotencyKey,
+					RequestDigest: fullDigest,
+					RunID:         runID,
+					TargetKind:    string(rec.TargetKind),
+					TargetID:      rec.TargetID,
+					SlotID:        parsed.SlotID,
+					CancelID:      rec.CancelID,
+					Disposition:   rec.Disposition,
+					AcceptedAt:    rec.CreatedAt.UTC(),
+				}); werr != nil {
+					writeTapV1QMPError(w, qmpErr(qmpUnavailable, map[string]any{"reason": "key_store_unwritable"}, "could not persist cancel idempotency record"))
+					return
+				}
+			}
+
+			admStatus := WorkAdmissionStatusCanceled
+			if rec.Disposition == "delivery_unknown" {
+				admStatus = WorkAdmissionStatusIndeterminate
+			}
+			wireTargetKind := string(rec.TargetKind)
+			if rec.TargetKind == waitauthority.ObjectSubmission {
+				wireTargetKind = WorkCancelTargetPendingSubmission
+			}
+			writeTapV1JSON(w, http.StatusOK, WorkAdmissionEnvelope{
+				V:              qmpVersion,
+				Kind:           WorkEnvelopeKindAdmission,
+				Op:             WorkOpRunCancel,
+				AuthorityGrade: WorkAuthorityV2,
+				Admission: WorkAdmission{
+					Status:         admStatus,
+					RunID:          runID,
+					RunKind:        tr.RunKind,
+					Verb:           tr.Verb,
+					IdempotencyKey: parsed.IdempotencyKey,
+					AcceptedAt:     rec.CreatedAt.UTC(),
+					Deduped:        isExactReplay,
+				},
+				Cancel: &WorkCancelDisposition{
+					CancelID:    rec.CancelID,
+					TargetKind:  wireTargetKind,
+					TargetID:    rec.TargetID,
+					SlotID:      parsed.SlotID,
+					Disposition: rec.Disposition,
+				},
+			})
 		})
 	})
 }

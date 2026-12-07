@@ -3738,6 +3738,17 @@ func issuePositiveReceiptForTarget(
 	expiresAt, useUntil time.Time,
 ) *waitauthority.ReceiptRecord {
 	t.Helper()
+	return issuePositiveReceiptForTargetWithPreview(t, eng, beadID, targetRunID, decID, slotID, actionKind, headSHA, nil, expiresAt, useUntil)
+}
+
+func issuePositiveReceiptForTargetWithPreview(
+	t *testing.T,
+	eng *waitauthority.Engine,
+	beadID, targetRunID, decID, slotID, actionKind string,
+	headSHA, previewDigest *string,
+	expiresAt, useUntil time.Time,
+) *waitauthority.ReceiptRecord {
+	t.Helper()
 	ctx := context.Background()
 	expStr := expiresAt.UTC().Format(time.RFC3339)
 	capStr := useUntil.UTC().Format(time.RFC3339)
@@ -3763,7 +3774,7 @@ func issuePositiveReceiptForTarget(
 		Recommendation: &waitauthority.RecommendationV1{OptionID: "opt-1", Rationale: "Ready"},
 		Reasons:        []string{"checks green"},
 		ActorBinding:   waitauthority.ActorBindingV1{ChannelScope: "operator_only", OwnerActor: "coordinator"},
-		TargetBinding:  waitauthority.TargetBindingV1{TargetKind: "run", TargetRef: targetRunID, TargetAttempt: 1, TargetHeadSHA: headSHA},
+		TargetBinding:  waitauthority.TargetBindingV1{TargetKind: "run", TargetRef: targetRunID, TargetAttempt: 1, TargetHeadSHA: headSHA, CheckedPreviewDigest: previewDigest},
 		ClassAndCounts: waitauthority.ClassAndCountsV1{StatedClass: 5, ComputedFloorClass: 5, OptionCount: 2, EffectSlotCount: 1},
 		Deadlines: waitauthority.DeadlinesV1{
 			AnswerBy:            &expStr,
@@ -5500,5 +5511,433 @@ func TestT3_RestartDurableIdempotencyClockRollbackAndNonBlockingSlowSink(t *test
 	}
 	if env := decodeV1Error(t, recGetRollback); env.Error.Code != qmpUnavailable {
 		t.Fatalf("GET clock rollback err = %+v, want unavailable", env.Error)
+	}
+}
+
+func TestT3_FrozenManifestAndPreplannedSlotBindingWithPreviewDigest(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	altPlanDigest := "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+	cfg := TapConfig{
+		Enabled:                  true,
+		Devices:                  []string{testV1PeerDevice},
+		ExclusiveNonAgentDevices: []string{testV1PeerDevice},
+		V1RemoteRunsEnabled:      true,
+		V1RemoteRunAllowedVerbs:  []string{"MERGE", "DISPATCH"},
+		V1RemoteRunPolicies: []TapRemoteRunPolicy{{
+			Device:       testV1PeerDevice,
+			AllowGoal:    true,
+			AllowedVerbs: []string{"MERGE", "DISPATCH"},
+			AllowCancel:  true,
+		}},
+	}
+
+	// Part A: Queued MERGE & DISPATCH persist frozen manifests under
+	// <state>/keys/t3/targets/<run_id>.json (zero files on refusals) and
+	// reject repo/pr/target/method/base_ref/checked_plan_digest/role/workspace
+	// substitution BEFORE invoking headObserver or sink.Admit.
+	s, eng, store, clk := newTestT3Harness(t, t0, testT3Lineage1, cfg)
+	stateRoot := s.v1ResolveStateDir()
+	s.v1StateDir = stateRoot
+	mergeSink := waitconsumer.NewInMemoryConditionalSink(1, testT3HeadSHA1, clk)
+	dispatchSink := waitconsumer.NewInMemoryConditionalSink(1, "", clk)
+	// Refused queued MERGE (unconfigured sink) must leave zero files in keys/t3/.
+	if rec := v1JSONPost(s, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"refused-q","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`, testT3HeadSHA1, testT3PlanDigest), testV1PeerAddr); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("refused queued MERGE = %d %s, want 503", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(tapV1T3KeysDir(stateRoot)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("refused queued MERGE created keys/t3 dir: err=%v", err)
+	}
+
+	s.setV1T3Sink("MERGE", mergeSink)
+	s.setV1T3Sink("DISPATCH", dispatchSink)
+
+	var (
+		obsMu    sync.Mutex
+		obsCalls int
+	)
+	s.setV1T3HeadObserver(func(ctx context.Context, bead, repo string, pr int, targetID string) (string, error) {
+		obsMu.Lock()
+		defer obsMu.Unlock()
+		obsCalls++
+		return testT3HeadSHA2, nil
+	})
+
+	recMQ := v1JSONPost(s, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"fm-mq","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`, testT3HeadSHA1, testT3PlanDigest), testV1PeerAddr)
+	if recMQ.Code != http.StatusOK {
+		t.Fatalf("queued MERGE = %d %s", recMQ.Code, recMQ.Body.String())
+	}
+	mAdm, _ := DecodeWorkAdmissionEnvelopeJSON(recMQ.Body.Bytes())
+	head := testT3HeadSHA1
+	rcptM := issuePositiveReceiptForTarget(t, eng, "work-0142", mAdm.Admission.RunID, "dec-1a2b3c4d5e6f", "slot-m", "merge", &head, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+
+	// Substituted attacker repo/pr/target, method, base_ref, or checked_plan_digest MUST fail 409 with 0 observer calls, HeadDrifted=false, 0 sink sends.
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantReason string
+	}{
+		{
+			name:       "substituted attacker repo/pr/target URL",
+			body:       fmt.Sprintf(`{"v":1,"idempotency_key":"fm-atk-1","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"https://github.com/attacker/other/pull/99","repo":"attacker/other","pr":99,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`, mAdm.Admission.RunID, rcptM.ReceiptID, testT3HeadSHA1, testT3PlanDigest),
+			wantReason: "target_manifest_mismatch",
+		},
+		{
+			name:       "substituted merge method",
+			body:       fmt.Sprintf(`{"v":1,"idempotency_key":"fm-atk-2","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"rebase","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`, mAdm.Admission.RunID, rcptM.ReceiptID, testT3HeadSHA1, testT3PlanDigest),
+			wantReason: "target_manifest_mismatch",
+		},
+		{
+			name:       "substituted base_ref",
+			body:       fmt.Sprintf(`{"v":1,"idempotency_key":"fm-atk-3","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"release","checked_plan_digest":%q,"slot_id":"slot-m"}`, mAdm.Admission.RunID, rcptM.ReceiptID, testT3HeadSHA1, testT3PlanDigest),
+			wantReason: "target_manifest_mismatch",
+		},
+		{
+			name:       "substituted checked_plan_digest",
+			body:       fmt.Sprintf(`{"v":1,"idempotency_key":"fm-atk-4","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`, mAdm.Admission.RunID, rcptM.ReceiptID, testT3HeadSHA1, altPlanDigest),
+			wantReason: "checked_plan_digest_mismatch",
+		},
+	} {
+		rec := v1JSONPost(s, "/v1/runs", tc.body, testV1PeerAddr)
+		if rec.Code != http.StatusConflict || decodeV1Error(t, rec).Error.Details["reason"] != tc.wantReason {
+			t.Fatalf("%s = %d %s, want 409 %s", tc.name, rec.Code, rec.Body.String(), tc.wantReason)
+		}
+	}
+	if obsCalls != 0 || store.Snapshot().Targets[mAdm.Admission.RunID].HeadDrifted || mergeSink.SendCount() != 0 {
+		t.Fatalf("manifest mismatch invoked observer/sink or poisoned target: obs=%d headDrifted=%v sends=%d",
+			obsCalls, store.Snapshot().Targets[mAdm.Admission.RunID].HeadDrifted, mergeSink.SendCount())
+	}
+
+	// Queued DISPATCH also freezes role & workspace_mode and rejects substitution.
+	recDQ := v1JSONPost(s, "/v1/runs", `{"v":1,"idempotency_key":"fm-dq","kind":"verb","verb":"DISPATCH","bead":"work-9999","bead_incarnation":1,"role":"worker","workspace_mode":"worktree","slot_id":"slot-d"}`, testV1PeerAddr)
+	if recDQ.Code != http.StatusOK {
+		t.Fatalf("queued DISPATCH = %d %s", recDQ.Code, recDQ.Body.String())
+	}
+	dAdm, _ := DecodeWorkAdmissionEnvelopeJSON(recDQ.Body.Bytes())
+	rcptD := issuePositiveReceiptForTarget(t, eng, "work-9999", dAdm.Admission.RunID, "dec-2b3c4d5e6f7a", "slot-d", "dispatch", nil, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+	recBadDisp := v1JSONPost(s, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"fm-d-atk","kind":"verb","verb":"DISPATCH","bead":"work-9999","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"role":"reviewer","workspace_mode":"worktree","slot_id":"slot-d"}`, dAdm.Admission.RunID, rcptD.ReceiptID), testV1PeerAddr)
+	if recBadDisp.Code != http.StatusConflict || decodeV1Error(t, recBadDisp).Error.Details["reason"] != "target_manifest_mismatch" {
+		t.Fatalf("substituted DISPATCH role = %d %s, want 409 target_manifest_mismatch", recBadDisp.Code, recBadDisp.Body.String())
+	}
+	if dispatchSink.SendCount() != 0 {
+		t.Fatalf("substituted DISPATCH sent to sink: %d", dispatchSink.SendCount())
+	}
+
+	// Corrupt frozen target manifest fails closed 503 corrupt_record with 0 observer/sink calls.
+	if err := os.WriteFile(tapV1T3TargetPath(stateRoot, mAdm.Admission.RunID), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recCorruptTgt := v1JSONPost(s, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"fm-corrupt","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`, mAdm.Admission.RunID, rcptM.ReceiptID, testT3HeadSHA1, testT3PlanDigest), testV1PeerAddr)
+	if recCorruptTgt.Code != http.StatusServiceUnavailable || decodeV1Error(t, recCorruptTgt).Error.Details["reason"] != WorkUncertaintyCorruptRecord {
+		t.Fatalf("corrupt target manifest = %d %s, want 503 corrupt_record", recCorruptTgt.Code, recCorruptTgt.Body.String())
+	}
+	if obsCalls != 0 || mergeSink.SendCount() != 0 {
+		t.Fatalf("corrupt target manifest invoked observer/sink: obs=%d sends=%d", obsCalls, mergeSink.SendCount())
+	}
+
+	// Part B: Pre-planned EffectSlotRecord binding, unbound MERGE fail-closed,
+	// EffectDisabled & Invalidated excluded from slotEligible, CheckedPreviewDigest
+	// enforcement (target + decision terms), and RUN:/holds/open-decision gates
+	// checked BEFORE headObserver.
+	runPre := "run-a-aaaa1111bbbb2222cccc3333dddd4444"
+	runUnbound := "run-a-bbbb1111cccc2222dddd3333eeee4444"
+	runDis := "run-a-cccc1111dddd2222eeee3333ffff4444"
+	runInv := "run-a-dddd1111eeee2222ffff3333aaaa4444"
+	runPrevTgt := "run-a-eeee1111ffff2222aaaa3333bbbb4444"
+	runPrevDec := "run-a-ffff1111aaaa2222bbbb3333cccc4444"
+	runGate := "run-a-1111aaaa2222bbbb3333cccc4444dddd"
+
+	s2, eng2, store2, clk2 := newTestT3Harness(t, t0, testT3Lineage1, cfg, func(snap *waitauthority.StateSnapshot) {
+		addMergeTarget := func(id, bead, slot, prevDigest string) {
+			snap.Targets[id] = &waitauthority.TargetRecord{
+				TargetID:             id,
+				RunID:                id,
+				RunKind:              WorkRunKindVerb,
+				Verb:                 JobVerbMerge,
+				BeadID:               bead,
+				BeadIncarnation:      1,
+				Attempt:              1,
+				CancelGen:            1,
+				State:                waitauthority.RunStateQueued,
+				Slot:                 slot,
+				HeadSHA:              testT3HeadSHA1,
+				CheckedPreviewDigest: prevDigest,
+				CreatedAt:            t0,
+				UpdatedAt:            t0,
+			}
+		}
+		addMergeTarget(runPre, "work-0142", "", "")
+		snap.EffectSlots[waitauthority.EffectSlotKey(runPre, "slot-pre")] = &waitauthority.EffectSlotRecord{
+			SlotID: "slot-pre", TargetID: runPre, BeadID: "work-0142", BeadIncarnation: 1, Attempt: 1,
+			Kind: "github.pr.merge", Target: "example/repo#42", HeadSHA: testT3HeadSHA1,
+			State: waitauthority.EffectPlanned, Provenance: waitauthority.EffectProvAuthoritativeV2,
+		}
+		snap.EffectSlots[waitauthority.EffectSlotKey(runPre, "slot-kind")] = &waitauthority.EffectSlotRecord{
+			SlotID: "slot-kind", TargetID: runPre, BeadID: "work-0142", BeadIncarnation: 1, Attempt: 1,
+			Kind: "other.effect", Target: "example/repo#42", HeadSHA: testT3HeadSHA1,
+			State: waitauthority.EffectPlanned, Provenance: waitauthority.EffectProvAuthoritativeV2,
+		}
+		addMergeTarget(runUnbound, "work-0142", "slot-unb", "")
+		addMergeTarget(runDis, "work-0142", "slot-dis", "")
+		snap.EffectSlots[waitauthority.EffectSlotKey(runDis, "slot-dis")] = &waitauthority.EffectSlotRecord{
+			SlotID: "slot-dis", TargetID: runDis, BeadID: "work-0142", BeadIncarnation: 1, Attempt: 1,
+			Kind: "github.pr.merge", Target: "example/repo#42", HeadSHA: testT3HeadSHA1,
+			State: waitauthority.EffectDisabled, Provenance: waitauthority.EffectProvAuthoritativeV2,
+		}
+		addMergeTarget(runInv, "work-0142", "slot-inv", "")
+		snap.EffectSlots[waitauthority.EffectSlotKey(runInv, "slot-inv")] = &waitauthority.EffectSlotRecord{
+			SlotID: "slot-inv", TargetID: runInv, BeadID: "work-0142", BeadIncarnation: 1, Attempt: 1,
+			Kind: "github.pr.merge", Target: "example/repo#42", HeadSHA: testT3HeadSHA1,
+			State: waitauthority.EffectPlanned, Invalidated: true, Provenance: waitauthority.EffectProvAuthoritativeV2,
+		}
+		addMergeTarget(runPrevTgt, "work-0142", "slot-pt", testT3PlanDigest)
+		snap.EffectSlots[waitauthority.EffectSlotKey(runPrevTgt, "slot-pt")] = &waitauthority.EffectSlotRecord{
+			SlotID: "slot-pt", TargetID: runPrevTgt, BeadID: "work-0142", BeadIncarnation: 1, Attempt: 1,
+			Kind: "github.pr.merge", Target: "example/repo#42", HeadSHA: testT3HeadSHA1,
+			State: waitauthority.EffectPlanned, Provenance: waitauthority.EffectProvAuthoritativeV2,
+		}
+		addMergeTarget(runPrevDec, "work-0142", "slot-pd", "")
+		snap.EffectSlots[waitauthority.EffectSlotKey(runPrevDec, "slot-pd")] = &waitauthority.EffectSlotRecord{
+			SlotID: "slot-pd", TargetID: runPrevDec, BeadID: "work-0142", BeadIncarnation: 1, Attempt: 1,
+			Kind: "github.pr.merge", Target: "example/repo#42", HeadSHA: testT3HeadSHA1,
+			State: waitauthority.EffectPlanned, Provenance: waitauthority.EffectProvAuthoritativeV2,
+		}
+		addMergeTarget(runGate, "work-9999", "slot-gate", "")
+		snap.EffectSlots[waitauthority.EffectSlotKey(runGate, "slot-gate")] = &waitauthority.EffectSlotRecord{
+			SlotID: "slot-gate", TargetID: runGate, BeadID: "work-9999", BeadIncarnation: 1, Attempt: 1,
+			Kind: "github.pr.merge", Target: "example/repo#42", HeadSHA: testT3HeadSHA1,
+			State: waitauthority.EffectPlanned, Provenance: waitauthority.EffectProvAuthoritativeV2,
+		}
+	})
+	mergeSink2 := waitconsumer.NewInMemoryConditionalSink(1, testT3HeadSHA1, clk2)
+	s2.setV1T3Sink("MERGE", mergeSink2)
+
+	var (
+		obs2Mu    sync.Mutex
+		obs2Head  = testT3HeadSHA2
+		obs2Calls int
+	)
+	s2.setV1T3HeadObserver(func(ctx context.Context, bead, repo string, pr int, targetID string) (string, error) {
+		obs2Mu.Lock()
+		defer obs2Mu.Unlock()
+		obs2Calls++
+		return obs2Head, nil
+	})
+
+	rcptPre := issuePositiveReceiptForTarget(t, eng2, "work-0142", runPre, "dec-3c4d5e6f7a8b", "slot-pre", "merge", &head, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+	rcptKind := issuePositiveReceiptForTarget(t, eng2, "work-0142", runPre, "dec-4d5e6f7a8b9c", "slot-kind", "merge", &head, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+	rcptUnb := issuePositiveReceiptForTarget(t, eng2, "work-0142", runUnbound, "dec-5e6f7a8b9c0d", "slot-unb", "merge", &head, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+	rcptDis := issuePositiveReceiptForTarget(t, eng2, "work-0142", runDis, "dec-6f7a8b9c0d1e", "slot-dis", "merge", &head, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+	rcptInv := issuePositiveReceiptForTarget(t, eng2, "work-0142", runInv, "dec-7a8b9c0d1e2f", "slot-inv", "merge", &head, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+	rcptPT := issuePositiveReceiptForTarget(t, eng2, "work-0142", runPrevTgt, "dec-8b9c0d1e2f3a", "slot-pt", "merge", &head, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+	wantPrev := testT3PlanDigest
+	rcptPD := issuePositiveReceiptForTargetWithPreview(t, eng2, "work-0142", runPrevDec, "dec-9c0d1e2f3a4b", "slot-pd", "merge", &head, &wantPrev, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+	rcptGate := issuePositiveReceiptForTarget(t, eng2, "work-9999", runGate, "dec-0d1e2f3a4b5c", "slot-gate", "merge", &head, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+
+	// 1. Pre-planned slot target mismatch -> 409 slot_target_mismatch (0 observer calls, HeadDrifted=false).
+	recSlotTgt := v1JSONPost(s2, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"pre-tgt","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"attacker/other#99","repo":"attacker/other","pr":99,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-pre"}`, runPre, rcptPre.ReceiptID, testT3HeadSHA1, testT3PlanDigest), testV1PeerAddr)
+	if recSlotTgt.Code != http.StatusConflict || decodeV1Error(t, recSlotTgt).Error.Details["reason"] != "slot_target_mismatch" {
+		t.Fatalf("pre-planned slot target mismatch = %d %s, want 409 slot_target_mismatch", recSlotTgt.Code, recSlotTgt.Body.String())
+	}
+	// 2. Pre-planned slot effect kind mismatch -> 409 slot_kind_mismatch.
+	recSlotKind := v1JSONPost(s2, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"pre-kind","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-kind"}`, runPre, rcptKind.ReceiptID, testT3HeadSHA1, testT3PlanDigest), testV1PeerAddr)
+	if recSlotKind.Code != http.StatusConflict || decodeV1Error(t, recSlotKind).Error.Details["reason"] != "slot_kind_mismatch" {
+		t.Fatalf("pre-planned slot kind mismatch = %d %s, want 409 slot_kind_mismatch", recSlotKind.Code, recSlotKind.Body.String())
+	}
+	// 3. Unbound MERGE target (no frozen manifest and no pre-planned slot target) -> 409 unbound_target_manifest.
+	recUnb := v1JSONPost(s2, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"pre-unb","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-unb"}`, runUnbound, rcptUnb.ReceiptID, testT3HeadSHA1, testT3PlanDigest), testV1PeerAddr)
+	if recUnb.Code != http.StatusConflict || decodeV1Error(t, recUnb).Error.Details["reason"] != "unbound_target_manifest" {
+		t.Fatalf("unbound MERGE target = %d %s, want 409 unbound_target_manifest", recUnb.Code, recUnb.Body.String())
+	}
+	// 4. EffectDisabled and Invalidated slots excluded from slotEligible -> NEVER invoke headObserver or poison HeadDrifted.
+	recDis := v1JSONPost(s2, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"pre-dis","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-dis"}`, runDis, rcptDis.ReceiptID, testT3HeadSHA1, testT3PlanDigest), testV1PeerAddr)
+	if recDis.Code != http.StatusServiceUnavailable {
+		t.Fatalf("EffectDisabled slot = %d %s, want 503", recDis.Code, recDis.Body.String())
+	}
+	recInv := v1JSONPost(s2, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"pre-inv","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-inv"}`, runInv, rcptInv.ReceiptID, testT3HeadSHA1, testT3PlanDigest), testV1PeerAddr)
+	if recInv.Code != http.StatusConflict {
+		t.Fatalf("Invalidated slot = %d %s, want 409", recInv.Code, recInv.Body.String())
+	}
+	// 5. CheckedPreviewDigest mismatch on TargetRecord AND on DecisionTermsV1.TargetBinding -> 409 checked_plan_digest_mismatch.
+	recBadPT := v1JSONPost(s2, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"prev-tgt-bad","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-pt"}`, runPrevTgt, rcptPT.ReceiptID, testT3HeadSHA1, altPlanDigest), testV1PeerAddr)
+	if recBadPT.Code != http.StatusConflict || decodeV1Error(t, recBadPT).Error.Details["reason"] != "checked_plan_digest_mismatch" {
+		t.Fatalf("target CheckedPreviewDigest mismatch = %d %s, want 409 checked_plan_digest_mismatch", recBadPT.Code, recBadPT.Body.String())
+	}
+	recBadPD := v1JSONPost(s2, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"prev-dec-bad","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-pd"}`, runPrevDec, rcptPD.ReceiptID, testT3HeadSHA1, altPlanDigest), testV1PeerAddr)
+	if recBadPD.Code != http.StatusConflict || decodeV1Error(t, recBadPD).Error.Details["reason"] != "checked_plan_digest_mismatch" {
+		t.Fatalf("decision CheckedPreviewDigest mismatch = %d %s, want 409 checked_plan_digest_mismatch", recBadPD.Code, recBadPD.Body.String())
+	}
+
+	// 6. Pending RUN: obligation on work-9999 blocks BEFORE headObserver (0 observer calls, HeadDrifted=false).
+	if _, perr := eng2.RegisterObligation(context.Background(), waitauthority.RegisterObligationRequest{
+		FenceTerm:     1,
+		Ingress:       waitauthority.IngressContext{Authenticated: true, PrincipalID: "coordinator", LookupEntitled: true},
+		ObligationID:  "obl-998877665544",
+		BeadID:        "work-9999",
+		TargetRef:     runGate,
+		CommandDigest: waitauthority.SHA256Digest([]byte("go test ./...")),
+	}); perr != nil {
+		t.Fatal(perr)
+	}
+	recObl := v1JSONPost(s2, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"gate-obl","kind":"verb","verb":"MERGE","bead":"work-9999","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-gate"}`, runGate, rcptGate.ReceiptID, testT3HeadSHA1, testT3PlanDigest), testV1PeerAddr)
+	if recObl.Code != http.StatusConflict || decodeV1Error(t, recObl).Error.Code != qmpPendingObligation {
+		t.Fatalf("pending RUN: gate = %d %s, want 409 pending_obligation", recObl.Code, recObl.Body.String())
+	}
+
+	if obs2Calls != 0 || mergeSink2.SendCount() != 0 {
+		t.Fatalf("blocked prechecks invoked observer/sink: obs=%d sends=%d", obs2Calls, mergeSink2.SendCount())
+	}
+	for _, rid := range []string{runPre, runUnbound, runDis, runInv, runPrevTgt, runPrevDec, runGate} {
+		if store2.Snapshot().Targets[rid].HeadDrifted {
+			t.Fatalf("blocked precheck poisoned HeadDrifted on %s", rid)
+		}
+	}
+
+	// Matching CheckedPreviewDigest + clean headObserver -> succeeds and sends once.
+	obs2Mu.Lock()
+	obs2Head = testT3HeadSHA1
+	obs2Mu.Unlock()
+	recGoodPD := v1JSONPost(s2, "/v1/runs", fmt.Sprintf(`{"v":1,"idempotency_key":"prev-dec-ok","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-pd"}`, runPrevDec, rcptPD.ReceiptID, testT3HeadSHA1, testT3PlanDigest), testV1PeerAddr)
+	if recGoodPD.Code != http.StatusOK {
+		t.Fatalf("matching CheckedPreviewDigest MERGE = %d %s, want 200", recGoodPD.Code, recGoodPD.Body.String())
+	}
+	if obs2Calls != 1 || mergeSink2.SendCount() != 1 {
+		t.Fatalf("matching MERGE observer/sink counts: obs=%d sends=%d, want 1/1", obs2Calls, mergeSink2.SendCount())
+	}
+}
+
+func TestT3_ConcurrentCancelSerializationAuthOrderingLiveConfigAndCloseRollback(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	cfg := TapConfig{
+		Enabled:                  true,
+		Devices:                  []string{testV1PeerDevice, testV1Peer2Device, testT3Peer3Device},
+		ExclusiveNonAgentDevices: []string{testV1PeerDevice, testV1Peer2Device},
+		V1RemoteRunsEnabled:      true,
+		V1RemoteRunAllowedVerbs:  []string{"MERGE", "DISPATCH"},
+		V1RemoteRunPolicies: []TapRemoteRunPolicy{
+			{
+				Device:            testV1PeerDevice,
+				AllowGoal:         true,
+				AllowedVerbs:      []string{"MERGE", "DISPATCH"},
+				AllowCancel:       true,
+				CancelTargetKinds: []string{"run", "effect_slot", "pending_submission", "message_delivery"},
+			},
+			{
+				Device:      testV1Peer2Device,
+				AllowGoal:   true,
+				AllowCancel: false,
+			},
+		},
+	}
+
+	// 1. Auth-before-syntax ordering: unauthorized/shared/no-cancel devices with
+	//    invalid query parameters MUST get 403 not_authorized (not 400).
+	s, _, store, clk := newTestT3Harness(t, t0, testT3Lineage1, cfg)
+	recSharedQuery := v1JSONPost(s, "/v1/runs?bogus=1", `{"v":1,"idempotency_key":"q1","kind":"goal","goal":"x"}`, testT3Peer3Addr)
+	if recSharedQuery.Code != http.StatusForbidden {
+		t.Fatalf("shared device with invalid query on POST /v1/runs = %d %s, want 403", recSharedQuery.Code, recSharedQuery.Body.String())
+	}
+	recNoCanQuery := v1JSONPost(s, "/v1/runs/run-a-11111111111111111111111111111111/cancel?bogus=1", `{"v":1,"idempotency_key":"q2"}`, testV1Peer2Addr)
+	if recNoCanQuery.Code != http.StatusForbidden {
+		t.Fatalf("no-cancel device with invalid query on cancel = %d %s, want 403", recNoCanQuery.Code, recNoCanQuery.Body.String())
+	}
+
+	// 2. handleV1RunSubmitVerbClose enforces LastTimeHighWater clock rollback (503 unavailable).
+	if recGoal := v1JSONPost(s, "/v1/runs", `{"v":1,"idempotency_key":"g-hw","kind":"goal","goal":"Advance high water","bead":"work-0142"}`, testV1PeerAddr); recGoal.Code != http.StatusOK {
+		t.Fatalf("goal submit = %d %s", recGoal.Code, recGoal.Body.String())
+	}
+	hw := store.Snapshot().Meta.LastTimeHighWater
+	clk.Set(hw.Add(-1 * time.Second))
+	recCloseRollback := v1JSONPost(s, "/v1/runs", `{"v":1,"idempotency_key":"close-rb","kind":"verb","verb":"CLOSE","bead":"work-0142"}`, testV1PeerAddr)
+	if recCloseRollback.Code != http.StatusServiceUnavailable || decodeV1Error(t, recCloseRollback).Error.Code != qmpUnavailable {
+		t.Fatalf("CLOSE under clock rollback = %d %s, want 503 unavailable", recCloseRollback.Code, recCloseRollback.Body.String())
+	}
+	clk.Set(hw.Add(1 * time.Second))
+
+	// 3. liveTapConfigLoader fails closed on invalid live config.toml edits (e.g. duplicate device policies).
+	badCfgPath := filepath.Join(t.TempDir(), "config.toml")
+	badTOML := `
+[tap]
+enabled = true
+devices = ["peer-phone"]
+exclusive_non_agent_devices = ["peer-phone"]
+v1_remote_runs_enabled = true
+
+[[tap.v1_remote_run_policies]]
+device = "peer-phone"
+allow_goal = true
+
+[[tap.v1_remote_run_policies]]
+device = "peer-phone"
+allow_goal = false
+`
+	if err := os.WriteFile(badCfgPath, []byte(badTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := liveTapConfigLoader(badCfgPath)(); err == nil {
+		t.Fatalf("liveTapConfigLoader accepted duplicate v1_remote_run_policies, want error")
+	}
+
+	// 4. Per-runID serialization of concurrent H3 cancels: racing target_kind=run
+	//    against a sibling message_delivery cancel with expected_stamp="cancel_gen:1"
+	//    MUST preserve strict linearizability (if run wins first, delivery fails 409).
+	for iter := range 8 {
+		runID := fmt.Sprintf("run-a-%032x", iter+1)
+		delID := fmt.Sprintf("del-race-%d", iter)
+		sRace, _, storeRace, _ := newTestT3Harness(t, t0, testT3Lineage1, cfg, func(snap *waitauthority.StateSnapshot) {
+			snap.Targets[runID] = &waitauthority.TargetRecord{
+				TargetID: runID, RunID: runID, RunKind: WorkRunKindGoal,
+				BeadID: "work-0142", BeadIncarnation: 1, Attempt: 1, CancelGen: 1,
+				State: waitauthority.RunStateQueued, CreatedAt: t0, UpdatedAt: t0,
+			}
+			snap.Deliveries[delID] = &waitauthority.DeliveryRecord{
+				DeliveryID: delID, BeadID: "work-0142", TargetID: runID,
+				RecipientID: "worker:work-0142", State: waitauthority.DeliveryPending,
+			}
+		})
+		start := make(chan struct{})
+		type res struct {
+			kind string
+			rec  *httptest.ResponseRecorder
+		}
+		ch := make(chan res, 2)
+		go func(srv *tapServer, rid string) {
+			<-start
+			rec := v1JSONPost(srv, "/v1/runs/"+rid+"/cancel", `{"v":1,"idempotency_key":"race-run","target_kind":"run","expected_stamp":"cancel_gen:1"}`, testV1PeerAddr)
+			ch <- res{kind: "run", rec: rec}
+		}(sRace, runID)
+		go func(srv *tapServer, rid, did string) {
+			<-start
+			rec := v1JSONPost(srv, "/v1/runs/"+rid+"/cancel", fmt.Sprintf(`{"v":1,"idempotency_key":"race-del","target_kind":"message_delivery","target_id":%q,"expected_stamp":"cancel_gen:1"}`, did), testV1PeerAddr)
+			ch <- res{kind: "del", rec: rec}
+		}(sRace, runID, delID)
+		close(start)
+		r1, r2 := <-ch, <-ch
+		var runRes, delRes res
+		if r1.kind == "run" {
+			runRes, delRes = r1, r2
+		} else {
+			runRes, delRes = r2, r1
+		}
+		if runRes.rec.Code != http.StatusOK {
+			t.Fatalf("iter %d: run cancel = %d %s, want 200", iter, runRes.rec.Code, runRes.rec.Body.String())
+		}
+		snapAfter := storeRace.Snapshot()
+		if snapAfter.Targets[runID].CancelGen != 2 {
+			t.Fatalf("iter %d: CancelGen = %d, want 2", iter, snapAfter.Targets[runID].CancelGen)
+		}
+		switch delRes.rec.Code {
+		case http.StatusOK:
+			if snapAfter.Deliveries[delID].State != waitauthority.DeliverySuppressed {
+				t.Fatalf("iter %d: delivery returned 200 but state=%s", iter, snapAfter.Deliveries[delID].State)
+			}
+		case http.StatusConflict:
+			reason, _ := decodeV1Error(t, delRes.rec).Error.Details["reason"].(string)
+			if reason != "expected_stamp_mismatch" || snapAfter.Deliveries[delID].State != waitauthority.DeliveryPending {
+				t.Fatalf("iter %d: delivery conflict reason=%q state=%s, want expected_stamp_mismatch/pending",
+					iter, reason, snapAfter.Deliveries[delID].State)
+			}
+		default:
+			t.Fatalf("iter %d: unexpected delivery cancel status = %d %s", iter, delRes.rec.Code, delRes.rec.Body.String())
+		}
 	}
 }
