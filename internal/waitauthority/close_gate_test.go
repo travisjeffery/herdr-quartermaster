@@ -479,3 +479,84 @@ func TestUniverseV_Path1_G6a_G6b_G6c_AndMinimalCarrierEvalAck(t *testing.T) {
 		}
 	}
 }
+
+func TestPath1HumanEvalUnacknowledgedFailuresAndUnsignedRelay(t *testing.T) {
+	ctx := context.Background()
+	ks := newDeterministicKeySet()
+	b := universeVBead(testBeadID, BeadStatusOpen)
+	b.VerifierFailures = []VerifierFailureRecord{
+		{VerdictID: "vrd-1100aa", Backend: "agy", Round: 1, EvaluatedAt: mustParseTime(t, "2026-12-06T02:25:00Z")},
+		{VerdictID: "vrd-2200bb", Backend: "agy", Round: 2, EvaluatedAt: mustParseTime(t, "2026-12-06T02:30:00Z")},
+	}
+	eng, store, _, clock, _ := newTestEngineWithBeads(t, newMechanismACustody(ks), mustParseTime(t, "2026-12-06T02:32:00Z"), b)
+
+	// Unsigned relayed human_eval must fail closed BEFORE lookup (protected_lookups == 0) with generic 403!
+	store.ResetProtectedLookups()
+	_, errRelay := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: tierBCarrierIngress("op-eval-signer-key-1", false),
+		Mode: CloseModeDirectHumanEval, BeadID: testBeadID,
+		EvalChallengeID: "chg-778899aabbcc", EvalNonce: "eval-nonce-v10-universe-v-01",
+		EvaluatedDeliverableDigest: b.DeliverableDigest, EvaluatedEvidenceBundleDigest: b.EvidenceBundleDigest,
+	})
+	assertGenericSanitized403(t, errRelay)
+	if store.TotalProtectedLookups() != 0 {
+		t.Fatalf("unsigned relayed human_eval must fail pre-lookup (protected_lookups==0)")
+	}
+
+	// Challenge acknowledging only vrd-1100aa (omitting vrd-2200bb) must be refused on Path 1 close!
+	chg, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-eval-signer-key-1"), Scope: ScopeHumanEval,
+		BeadID: testBeadID, PriorFailuresAcknowledged: []string{"vrd-1100aa"},
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge partial ack: %v", perr)
+	}
+	clock.Set(mustParseTime(t, "2026-12-06T02:34:00Z"))
+	_, errPartial := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-eval-signer-key-1"),
+		Mode: CloseModeDirectHumanEval, BeadID: testBeadID,
+		EvalChallengeID: chg.ChallengeID, EvalNonce: chg.Nonce,
+		PriorFailuresAcknowledged:     []string{"vrd-1100aa"},
+		EvaluatedDeliverableDigest:    b.DeliverableDigest,
+		EvaluatedEvidenceBundleDigest: b.EvidenceBundleDigest,
+		OperatorProof:                 &OperatorProof{OperatorChannelID: "op-eval-signer-key-1", Algorithm: "ed25519", Signature: make([]byte, 64)},
+	})
+	if errPartial == nil || errPartial.Code != CodeCloseUnproven || errorDetailsMap(t, errPartial)["reason"] != "unacknowledged_prior_verifier_failures" {
+		t.Fatalf("partial failure ack must refuse 409 unacknowledged_prior_verifier_failures, got %v", errPartial)
+	}
+}
+
+func TestReusableVerifierPassSupersededByLaterFailure(t *testing.T) {
+	ctx := context.Background()
+	bundle := "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e"
+	ctxDig := "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1"
+	b := universeVBead(testBeadID, BeadStatusOpen)
+	b.EvidenceBundleDigest = bundle
+	b.LatestVerifierPass = &VerifierVerdict{
+		VerdictID:                     "vrd-pass-old",
+		Backend:                       "agy",
+		Mode:                          "live-readonly",
+		Outcome:                       VerifierPass,
+		BeadIncarnation:               1,
+		CriteriaRev:                   1,
+		CriteriaDigest:                b.CriteriaDigest,
+		RequestedCriterionIDs:         []string{"c1", "c2"},
+		EvaluatedCriteria:             makeCompletePassCriteria(bundle, ctxDig),
+		EvaluatedDeliverableDigest:    b.DeliverableDigest,
+		EvaluatedEvidenceBundleDigest: bundle,
+		VerifierContextDigest:         ctxDig,
+		EvaluatedAt:                   mustParseTime(t, "2026-12-06T02:28:00Z"),
+		FreshnessUntil:                mustParseTime(t, "2026-12-06T03:28:00Z"),
+	}
+	b.VerifierFailures = []VerifierFailureRecord{
+		{VerdictID: "vrd-fail-newer", Backend: "agy", Round: 1, EvaluatedAt: mustParseTime(t, "2026-12-06T02:29:00Z")},
+	}
+	eng, _, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, mustParseTime(t, "2026-12-06T02:30:00Z"), b)
+	_, perr := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), Mode: CloseModeStandaloneVerifier,
+		WriterKind: "worker", BeadID: testBeadID, AutonomyLevel: 5, ReusePriorVerdict: true,
+	})
+	if perr == nil || perr.Code != CodeCloseUnproven {
+		t.Fatalf("PASS superseded by later failure must refuse 409 close_unproven, got %v", perr)
+	}
+}

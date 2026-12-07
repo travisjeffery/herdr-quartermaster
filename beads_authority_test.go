@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -282,10 +284,32 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 		}
 		return nil, nil, ""
 
+	case strings.HasPrefix(upper, "DROP TRIGGER IF EXISTS "):
+		s.mu.Lock()
+		if strings.Contains(sql, "trg_wait_authority_guard_close") {
+			delete(s.schemaInit, "trigger_update")
+		}
+		if strings.Contains(sql, "trg_wait_authority_guard_insert_closed") {
+			delete(s.schemaInit, "trigger_insert")
+		}
+		s.mu.Unlock()
+		return nil, nil, ""
+
 	case strings.HasPrefix(upper, "CREATE TABLE") || strings.HasPrefix(upper, "CREATE TRIGGER"):
 		s.mu.Lock()
 		if strings.Contains(sql, "trg_wait_authority_guard_close") {
-			s.schemaInit["trigger"] = true
+			if s.schemaInit["trigger_update"] {
+				s.mu.Unlock()
+				return nil, nil, "trigger trg_wait_authority_guard_close already exists"
+			}
+			s.schemaInit["trigger_update"] = true
+		}
+		if strings.Contains(sql, "trg_wait_authority_guard_insert_closed") {
+			if s.schemaInit["trigger_insert"] {
+				s.mu.Unlock()
+				return nil, nil, "trigger trg_wait_authority_guard_insert_closed already exists"
+			}
+			s.schemaInit["trigger_insert"] = true
 		}
 		s.mu.Unlock()
 		return nil, nil, ""
@@ -364,6 +388,37 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 				s.mu.Lock()
 				delete(s.closeGuard, lits[0])
 				s.mu.Unlock()
+			}
+		}
+		return nil, nil, ""
+
+	case strings.HasPrefix(sql, "INSERT INTO issues "):
+		lits := extractSQLStringLiterals(sql)
+		// INSERT INTO issues (id, title, description, design, acceptance_criteria, notes, status, issue_type, close_reason) VALUES (...)
+		if len(lits) < 9 {
+			return nil, nil, "invalid INSERT issues"
+		}
+		beadID, status, issueType, closeReason := lits[0], lits[6], lits[7], lits[8]
+		s.mu.Lock()
+		insertTrigger := s.schemaInit["trigger_insert"]
+		s.mu.Unlock()
+		checkAndPut := func(issues map[string]doltIssueRow, guard map[string]bool) string {
+			if insertTrigger && status == "closed" && !guard[beadID] {
+				return "wait_authority: direct closed insert forbidden outside ApplyWait"
+			}
+			issues[beadID] = doltIssueRow{status: status, issueType: issueType, closeReason: closeReason}
+			return ""
+		}
+		if tx.active {
+			if errMsg := checkAndPut(tx.issues, tx.closeGuard); errMsg != "" {
+				return nil, nil, errMsg
+			}
+		} else {
+			s.mu.Lock()
+			errMsg := checkAndPut(s.issues, s.closeGuard)
+			s.mu.Unlock()
+			if errMsg != "" {
+				return nil, nil, errMsg
 			}
 		}
 		return nil, nil, ""
@@ -480,7 +535,7 @@ func (s *fakeDoltAuthorityServer) execUpdateIssue(tx *doltTxStaging, sql string)
 	}
 
 	s.mu.Lock()
-	triggerActive := s.schemaInit["trigger"]
+	triggerActive := s.schemaInit["trigger_update"]
 	s.mu.Unlock()
 
 	if tx.active {
@@ -766,9 +821,15 @@ func TestBeadsAuthorityDirectCloseExclusionsAllFiveStatuses(t *testing.T) {
 			},
 		})
 	}
-	auth, _, _, clock := newBeadsAuthorityHarness(t, custody, now, beads...)
+	auth, srv, _, clock := newBeadsAuthorityHarness(t, custody, now, beads...)
 
-	// Raw SQL UPDATE issues SET status='closed' outside ApplyWait MUST fail on ALL 5 active statuses!
+	// EnsureSchema must be idempotent when called a second time.
+	if err := auth.Store().EnsureSchema(ctx); err != nil {
+		t.Fatalf("second EnsureSchema call must be idempotent: %v", err)
+	}
+
+	// Raw SQL UPDATE issues SET status='closed' outside ApplyWait MUST fail on ALL 5 active statuses,
+	// and raw SQL INSERT INTO issues (..., status='closed') MUST also fail!
 	for _, st := range waitauthority.ActiveBeadStatuses {
 		bid := "work-" + string(st)
 		if err := auth.Store().AttemptRawSQLClose(ctx, bid); err == nil {
@@ -778,6 +839,9 @@ func TestBeadsAuthorityDirectCloseExclusionsAllFiveStatuses(t *testing.T) {
 		if err != nil || gotStatus != string(st) {
 			t.Fatalf("after refused raw SQL close, %s status=%q err=%v, want %q", bid, gotStatus, err, st)
 		}
+	}
+	if err := auth.Store().AttemptRawSQLInsertClosed(ctx, "work-direct-insert-closed"); err == nil {
+		t.Fatalf("AttemptRawSQLInsertClosed succeeded, expected BEFORE INSERT trigger refusal")
 	}
 
 	opIngress := waitauthority.IngressContext{
@@ -794,7 +858,7 @@ func TestBeadsAuthorityDirectCloseExclusionsAllFiveStatuses(t *testing.T) {
 			EvaluatedCriteria: []waitauthority.EvaluatedCriterion{{
 				CriterionID: "c1", CriterionDigest: "sha256:2fe686779ef763ec5ec489ddd687eb044404895b69fb87efa0621d4bbcf8a50e",
 				Pass: true, Status: "pass", EvidenceRef: "evid:1",
-				EvidenceDigest: "sha256:4f83e46b154c44871aed0f2804a0197eab3692367f36b7555c6df0bc8b10b92e",
+				EvidenceDigest:   "sha256:4f83e46b154c44871aed0f2804a0197eab3692367f36b7555c6df0bc8b10b92e",
 				BoundCriteriaRev: 1, BoundEvidenceBundleDigest: bundleDigest, BoundVerifierContextDigest: ctxDigest,
 			}},
 			EvaluatedDeliverableDigest: delivDigest, EvaluatedEvidenceBundleDigest: bundleDigest,
@@ -807,15 +871,25 @@ func TestBeadsAuthorityDirectCloseExclusionsAllFiveStatuses(t *testing.T) {
 	if st, err := auth.Store().QueryIssueStatus(ctx, "work-open"); err != nil || st != "closed" {
 		t.Fatalf("Path 2 close did not update issues.status=closed: status=%q err=%v", st, err)
 	}
-
-	// Reopening work-open clears close_guard so a subsequent raw SQL close is STILL refused by trigger!
-	if _, perrReopen := auth.Engine().ReopenBead(ctx, waitauthority.ReopenBeadRequest{
-		FenceTerm: 1, Ingress: opIngress, BeadID: "work-open", NewStatus: waitauthority.BeadStatusOpen, Reason: "reopen",
-	}); perrReopen != nil {
-		t.Fatalf("ReopenBead over Dolt SQL: %v", perrReopen)
+	// Single-use close_guard row MUST already be deleted before COMMIT so external reopens can never bypass!
+	srv.mu.Lock()
+	guardLeft := len(srv.closeGuard)
+	srv.mu.Unlock()
+	if guardLeft != 0 {
+		t.Fatalf("expected wait_authority_close_guard empty after COMMIT, got %d leftover rows", guardLeft)
 	}
+	// Simulate an EXTERNAL raw SQL reopen (bypassing ApplyWait): subsequent raw SQL close MUST STILL be blocked!
+	rawConn, err := dialMySQL(ctx, auth.Store().cfg)
+	if err != nil {
+		t.Fatalf("dial raw sql reopen: %v", err)
+	}
+	if _, err := rawConn.exec("UPDATE issues SET status = 'open' WHERE id = 'work-open'"); err != nil {
+		rawConn.Close()
+		t.Fatalf("external raw sql reopen failed: %v", err)
+	}
+	rawConn.Close()
 	if err := auth.Store().AttemptRawSQLClose(ctx, "work-open"); err == nil {
-		t.Fatalf("raw SQL close after reopen must still be blocked by trigger")
+		t.Fatalf("raw SQL close after external reopen must be blocked by single-use close guard")
 	}
 
 	// Valid Path 1 signed human_eval closes work-paused cleanly over Dolt SQL!
@@ -926,5 +1000,217 @@ func TestBeadsAuthorityRestoreBarriersAndWitnessRollback(t *testing.T) {
 	posAfter, _ := auth.Store().QueryCommitPos(ctx)
 	if posAfter != posBefore || auth.Store().Snapshot().Meta.Barrier != waitauthority.BarrierStopped {
 		t.Fatalf("witness loss must keep commit_pos=%d (got %d) and flip barrier to STOPPED (got %s)", posBefore, posAfter, auth.Store().Snapshot().Meta.Barrier)
+	}
+}
+
+func TestBeadsAuthorityLiveDoltServer(t *testing.T) {
+	doltBin := strings.TrimSpace(os.Getenv("BEADS_DOLT_BIN"))
+	if doltBin == "" {
+		var err error
+		doltBin, err = exec.LookPath("dolt")
+		if err != nil {
+			t.Skip("dolt binary not found on PATH (set BEADS_DOLT_BIN to run live Dolt authority test)")
+		}
+	}
+	bdBin, err := exec.LookPath("bd")
+	if err != nil {
+		t.Skip("bd binary not found on PATH")
+	}
+
+	root := t.TempDir()
+	beadsDir := filepath.Join(root, ".beads")
+	t.Setenv("QUARTERMASTER_STATE_DIR", filepath.Join(root, "state"))
+	t.Setenv("BEADS_DIR", beadsDir)
+
+	runCmd := func(name string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "BEADS_DIR="+beadsDir)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v failed: %v\n%s", name, args, err, string(out))
+		}
+		return string(out)
+	}
+
+	runCmd("git", "init", "-q")
+	runCmd(bdBin, "init", "--prefix", "demo", "--stealth", "-q")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	srvCmd := exec.CommandContext(srvCtx, doltBin, "sql-server",
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--data-dir", filepath.Join(beadsDir, "embeddeddolt"),
+	)
+	var srvStderr bytes.Buffer
+	srvCmd.Stderr = &srvStderr
+	if err := srvCmd.Start(); err != nil {
+		srvCancel()
+		t.Fatalf("start dolt sql-server: %v", err)
+	}
+	t.Cleanup(func() {
+		srvCancel()
+		_ = srvCmd.Wait()
+	})
+
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer readyCancel()
+	for {
+		c, derr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
+		if derr == nil {
+			_ = c.Close()
+			break
+		}
+		if readyCtx.Err() != nil {
+			t.Fatalf("dolt sql-server failed to listen on :%d: %s", port, srvStderr.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	meta := fmt.Sprintf(`{"backend":"dolt","dolt_mode":"server","dolt_database":"demo","dolt_server_host":"127.0.0.1","dolt_server_port":%d,"dolt_server_user":"root"}`, port)
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	b := Beads{dir: beadsDir}
+	created, err := b.Create(BeadCreateOpts{
+		Title:       "Preserve existing issue title",
+		Type:        "task",
+		Priority:    1,
+		Description: "Preserve existing issue description",
+	})
+	if err != nil {
+		t.Fatalf("create live bead: %v", err)
+	}
+	if err := b.Note(created.ID, "preserve existing note"); err != nil {
+		t.Fatalf("note live bead: %v", err)
+	}
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	criteriaDigest := "sha256:bca679b4e902049d4d5fdcf6b722e7326a9241cae365dbf7ba2c5be404595b2a"
+	delivDigest := "sha256:e021f3a85dc4d703a35b2fcbc08ab30023ebe10ca11262bccd663f31d0e3e63d"
+	bundleDigest := "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e"
+	ctxDigest := "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1"
+
+	snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+		InstallationID:    "inst-auth-0000000000000001",
+		HistoryLineage:    "inst-auth-0000000000000001",
+		Mode:              waitauthority.AuthorityGradeAuthoritativeV2,
+		MinVersion:        waitauthority.ProtocolVersion,
+		Epoch:             1,
+		FenceTerm:         1,
+		Barrier:           waitauthority.BarrierActive,
+		LastTimeHighWater: now,
+	})
+	snap.Beads[created.ID] = &waitauthority.BeadRecord{
+		BeadID: created.ID, Kind: waitauthority.BeadKindTask, Incarnation: 1, Status: waitauthority.BeadStatusOpen,
+		CriteriaRev: 1, CriteriaDigest: criteriaDigest, DeliverableDigest: delivDigest,
+		EvidenceBundleDigest: bundleDigest, VerifierContextHash: ctxDigest, MaxVerifierRounds: 2,
+		RequestedCriteria: []waitauthority.CriterionSpec{
+			{CriterionID: "c1", CriterionText: "tests pass", CriterionDigest: "sha256:2fe686779ef763ec5ec489ddd687eb044404895b69fb87efa0621d4bbcf8a50e"},
+		},
+	}
+	// Also seed one synthetic bead not yet in issues to verify INSERT populates real NOT NULL columns cleanly.
+	snap.Beads["demo-seeded-new"] = &waitauthority.BeadRecord{
+		BeadID: "demo-seeded-new", Kind: waitauthority.BeadKindTask, Incarnation: 1, Status: waitauthority.BeadStatusPaused,
+	}
+
+	witness, err := waitauthority.NewInMemoryWitness(snap)
+	if err != nil {
+		t.Fatalf("NewInMemoryWitness: %v", err)
+	}
+	auth, perr := NewBeadsAuthority(b, "inst-auth-0000000000000001", waitauthority.EngineConfig{}, witness, waitauthority.NewFixedClock(now))
+	if perr != nil {
+		t.Fatalf("NewBeadsAuthority live: %v", perr)
+	}
+
+	// 1. EnsureSchema MUST be idempotent on live Dolt 2.7.3!
+	if err := auth.Store().EnsureSchema(ctx); err != nil {
+		t.Fatalf("first EnsureSchema on live Dolt failed: %v", err)
+	}
+	if err := auth.Store().EnsureSchema(ctx); err != nil {
+		t.Fatalf("second EnsureSchema on live Dolt must be idempotent: %v", err)
+	}
+
+	// 2. SeedSnapshot MUST work against real bd init schema AND preserve existing title/description/notes!
+	if err := auth.Store().SeedSnapshot(ctx, snap); err != nil {
+		t.Fatalf("SeedSnapshot on live Dolt failed: %v", err)
+	}
+	shown, err := b.Show(created.ID)
+	if err != nil {
+		t.Fatalf("Show after SeedSnapshot: %v", err)
+	}
+	if shown.Title != "Preserve existing issue title" || shown.Description != "Preserve existing issue description" || !strings.Contains(shown.Notes, "preserve existing note") {
+		t.Fatalf("SeedSnapshot wiped existing issue columns: %+v", shown)
+	}
+
+	// 3. Raw SQL UPDATE -> closed AND raw SQL INSERT -> closed MUST both be blocked on live Dolt!
+	if err := auth.Store().AttemptRawSQLClose(ctx, created.ID); err == nil {
+		t.Fatalf("live Dolt raw SQL UPDATE closed must fail closed")
+	}
+	if err := auth.Store().AttemptRawSQLClose(ctx, "demo-seeded-new"); err == nil {
+		t.Fatalf("live Dolt raw SQL UPDATE paused->closed must fail closed")
+	}
+	if err := auth.Store().AttemptRawSQLInsertClosed(ctx, "demo-raw-insert-closed"); err == nil {
+		t.Fatalf("live Dolt raw SQL INSERT closed must fail closed")
+	}
+
+	// 4. Authorized ApplyWait close commits cleanly, updates issues.status='closed', AND leaves wait_authority_close_guard empty!
+	opIngress := waitauthority.IngressContext{
+		Authenticated: true, PrincipalID: "operator", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+	}
+	if _, perr := auth.Engine().CloseBead(ctx, waitauthority.CloseBeadRequest{
+		FenceTerm: 1, Ingress: opIngress, Mode: waitauthority.CloseModeStandaloneVerifier,
+		WriterKind: "worker", BeadID: created.ID, AutonomyLevel: 5,
+		CandidateVerdict: &waitauthority.CandidateVerdictInput{
+			VerdictID: "vrd-live-01", Backend: "agy", Mode: "live-readonly", Verdict: "pass",
+			EvaluatedCriteria: []waitauthority.EvaluatedCriterion{{
+				CriterionID: "c1", CriterionDigest: "sha256:2fe686779ef763ec5ec489ddd687eb044404895b69fb87efa0621d4bbcf8a50e",
+				Pass: true, Status: "pass", EvidenceRef: "evid:live-1",
+				EvidenceDigest:   "sha256:4f83e46b154c44871aed0f2804a0197eab3692367f36b7555c6df0bc8b10b92e",
+				BoundCriteriaRev: 1, BoundEvidenceBundleDigest: bundleDigest, BoundVerifierContextDigest: ctxDigest,
+			}},
+			EvaluatedDeliverableDigest: delivDigest, EvaluatedEvidenceBundleDigest: bundleDigest,
+			VerifierContextDigest: ctxDigest, EvaluatedAt: now, FreshnessUntil: now.Add(time.Hour),
+		},
+	}); perr != nil {
+		t.Fatalf("authorized ApplyWait close on live Dolt failed: %v", perr)
+	}
+	if st, err := auth.Store().QueryIssueStatus(ctx, created.ID); err != nil || st != "closed" {
+		t.Fatalf("live Dolt status after authorized close: got %q err=%v, want closed", st, err)
+	}
+
+	// Verify wait_authority_close_guard has 0 rows after COMMIT!
+	conn, err := dialMySQL(ctx, auth.Store().cfg)
+	if err != nil {
+		t.Fatalf("dial live Dolt for guard check: %v", err)
+	}
+	defer conn.Close()
+	rows, err := conn.query("SELECT COUNT(*) FROM wait_authority_close_guard")
+	if err != nil || len(rows) == 0 || rows[0][0].val != "0" {
+		t.Fatalf("expected wait_authority_close_guard count=0 after COMMIT on live Dolt, got rows=%+v err=%v", rows, err)
+	}
+
+	// 5. External reopen via raw SQL (or bd update --status open) MUST NOT allow subsequent raw SQL or bd close bypass!
+	if _, err := conn.exec("UPDATE issues SET status = 'open' WHERE id = " + sqlQuote(created.ID)); err != nil {
+		t.Fatalf("live Dolt external raw SQL reopen failed: %v", err)
+	}
+	if err := auth.Store().AttemptRawSQLClose(ctx, created.ID); err == nil {
+		t.Fatalf("live Dolt raw SQL close after external reopen bypassed trigger!")
+	}
+	bdCloseCmd := exec.Command(bdBin, "close", created.ID, "--reason", "bypass attempt")
+	bdCloseCmd.Dir = root
+	bdCloseCmd.Env = append(os.Environ(), "BEADS_DIR="+beadsDir)
+	if out, err := bdCloseCmd.CombinedOutput(); err == nil {
+		t.Fatalf("live Dolt bd close after external reopen bypassed trigger! output:\n%s", string(out))
 	}
 }

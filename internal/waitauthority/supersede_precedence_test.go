@@ -55,7 +55,7 @@ func TestUniverseS_G8g1_G8g2_G8g3_G8g5_EndToEnd(t *testing.T) {
 	}
 	_, sig1, _, perr := PrepareAndSignSupersede(ks.choicePriv, canon1, reason1, HumanChoiceSigningInput{
 		AuthDigest: "sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449",
-		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg1.ChallengeID,
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chg1.ChallengeID,
 		ConfirmNonce: chg1.Nonce, DecisionID: "dec-8e9f0a1b2c3d", ExpiresAt: "2026-12-06T10:15:00Z",
 		HistoryLineage: testInstallID, InstallationID: testInstallID, IssuedAt: "2026-12-06T10:10:00Z",
 		OperatorChannelID: "op-signer-key-1", Rev: 1, TargetRef: "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e",
@@ -104,7 +104,7 @@ func TestUniverseS_G8g1_G8g2_G8g3_G8g5_EndToEnd(t *testing.T) {
 	badStockDig := SHA256Digest(badStock1)
 	altPre, _ := (HumanChoiceSigningInput{
 		AuthDigest: "sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449",
-		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg1.ChallengeID, ChoiceTag: "none",
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chg1.ChallengeID, ChoiceTag: "none",
 		ConfirmNonce: chg1.Nonce, DecisionID: "dec-8e9f0a1b2c3d", Disposition: "supersede",
 		ExpiresAt: "2026-12-06T10:15:00Z", HistoryLineage: testInstallID, InstallationID: testInstallID,
 		IssuedAt: "2026-12-06T10:10:00Z", OperatorChannelID: "op-signer-key-1",
@@ -174,7 +174,7 @@ func TestUniverseS_G8g1_G8g2_G8g3_G8g5_EndToEnd(t *testing.T) {
 	resp1, perr := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
 		FenceTerm: 1, Ingress: tierBCarrierIngress("op-signer-key-1", false),
 		RawOuterJSON: []byte(prettyOuter),
-		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, ChallengeID: chg1.ChallengeID, ConfirmNonce: chg1.Nonce,
+		DecisionID:   "dec-8e9f0a1b2c3d", Rev: 1, ChallengeID: chg1.ChallengeID, ConfirmNonce: chg1.Nonce,
 		Disposition: "supersede", ReasonText: reason1, ReceiptIDHint: "rcpt-aabbccddeeff",
 		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: sig1},
 	})
@@ -204,9 +204,9 @@ func TestUniverseS_G8g1_G8g2_G8g3_G8g5_EndToEnd(t *testing.T) {
 		AuthDigest: resp1.Successor.AuthDigest, BeadID: testBeadID, BeadIncarnation: 1,
 		ChallengeID: chg1Ans.ChallengeID, ChoiceTag: "option", ConfirmNonce: chg1Ans.Nonce,
 		DecisionID: "dec-8e9f0a1b2c3d", Disposition: "answer",
-		ExpiresAt: chg1Ans.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		ExpiresAt:      chg1Ans.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
 		HistoryLineage: testInstallID, InstallationID: testInstallID,
-		IssuedAt: chg1Ans.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		IssuedAt:          chg1Ans.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
 		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
 		Rev: 2, TargetRef: "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e",
 	}).ValidateAndBuildPreimage()
@@ -281,7 +281,7 @@ func TestUniverseS_G8g1_G8g2_G8g3_G8g5_EndToEnd(t *testing.T) {
 	}
 	_, sig3, _, _ := PrepareAndSignSupersede(ks.choicePriv, canon3, reason3, HumanChoiceSigningInput{
 		AuthDigest: "sha256:134d3da61fe59c658030972a9956b2835bc2a76f027b708a7f8a002bdf3e2d51",
-		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg3.ChallengeID,
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chg3.ChallengeID,
 		ConfirmNonce: chg3.Nonce, DecisionID: "dec-9f0a1b2c3d4e", ExpiresAt: "2026-12-06T10:15:00Z",
 		HistoryLineage: testInstallID, InstallationID: testInstallID, IssuedAt: "2026-12-06T10:10:00Z",
 		OperatorChannelID: "op-signer-key-1", Rev: 1, TargetRef: "run-a-4c9d5e0f6a1b7c2d8e3f9a0b5c6d7e8f",
@@ -319,7 +319,7 @@ func TestUniverseS_G8g1_G8g2_G8g3_G8g5_EndToEnd(t *testing.T) {
 	}
 	_, sig5, _, _ := PrepareAndSignSupersede(ks.choicePriv, canon5, reason5, HumanChoiceSigningInput{
 		AuthDigest: "sha256:24ab00feb7120edc3f32994fa47ec15677edc0e390263818e384af98303601b7",
-		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg5.ChallengeID,
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chg5.ChallengeID,
 		ConfirmNonce: chg5.Nonce, DecisionID: "dec-a01b2c3d4e5f", ExpiresAt: "2026-12-06T10:15:00Z",
 		HistoryLineage: testInstallID, InstallationID: testInstallID, IssuedAt: "2026-12-06T10:10:00Z",
 		OperatorChannelID: "op-signer-key-1", Rev: 1, TargetRef: "run-a-5d0e6f1a2b3c8d4e9f0a1b2c6d7e8f9a",
@@ -352,9 +352,9 @@ func TestUniverseS_G8g1_G8g2_G8g3_G8g5_EndToEnd(t *testing.T) {
 		AuthDigest: resp5.Successor.AuthDigest, BeadID: testBeadID, BeadIncarnation: 1,
 		ChallengeID: chg5Ans.ChallengeID, ChoiceTag: "option", ConfirmNonce: chg5Ans.Nonce,
 		DecisionID: "dec-a01b2c3d4e5f", Disposition: "answer",
-		ExpiresAt: chg5Ans.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		ExpiresAt:      chg5Ans.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
 		HistoryLineage: testInstallID, InstallationID: testInstallID,
-		IssuedAt: chg5Ans.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		IssuedAt:          chg5Ans.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
 		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
 		Rev: 2, TargetRef: "run-a-5d0e6f1a2b3c8d4e9f0a1b2c6d7e8f9a",
 	}).ValidateAndBuildPreimage()
@@ -437,7 +437,7 @@ func TestG8g4_RequestOnlyPreLookupAcrossAllThreePrestatesAndTiers(t *testing.T) 
 				})
 				_, sig, _, _ := PrepareAndSignSupersede(ks.choicePriv, canon3, reason3, HumanChoiceSigningInput{
 					AuthDigest: "sha256:134d3da61fe59c658030972a9956b2835bc2a76f027b708a7f8a002bdf3e2d51",
-					BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+					BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
 					DecisionID: "dec-9f0a1b2c3d4e", ExpiresAt: "2026-12-06T10:15:00Z",
 					HistoryLineage: testInstallID, InstallationID: testInstallID, IssuedAt: "2026-12-06T10:10:00Z",
 					OperatorChannelID: "op-signer-key-1", Rev: 1, TargetRef: "run-a-4c9d5e0f6a1b7c2d8e3f9a0b5c6d7e8f",
@@ -697,7 +697,7 @@ func TestUniverseSB1_G8g6_DirectB1AndSevenRefusalsAndDualCrossedPairs(t *testing
 	}
 	_, sigValidOnB, _, _ := PrepareAndSignSupersede(ks.choicePriv, canon1, reason1, HumanChoiceSigningInput{
 		AuthDigest: "sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449",
-		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chgB.ChallengeID, ConfirmNonce: chgB.Nonce,
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chgB.ChallengeID, ConfirmNonce: chgB.Nonce,
 		DecisionID: "dec-8e9f0a1b2c3d", ExpiresAt: "2026-12-06T10:15:00Z",
 		HistoryLineage: testInstallID, InstallationID: testInstallID, IssuedAt: "2026-12-06T10:10:00Z",
 		OperatorChannelID: "op-signer-key-1", Rev: 1, TargetRef: "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e",
@@ -878,5 +878,190 @@ func TestCapNotAfterIssuedAt_SixStepPrecedenceMatrix(t *testing.T) {
 	det6 := errorDetailsMap(t, errStep6)
 	if det6["reason"] != "absolute_use_until_cap_not_after_issued_at" || det6["nonce_spent"] != false {
 		t.Fatalf("Row 4 Step 6 details mismatch: %v", det6)
+	}
+}
+
+func TestSupersedeManifestLinkageAndCollisionRejected(t *testing.T) {
+	ctx := context.Background()
+	ks := newDeterministicKeySet()
+	reason1 := "Rebased target PR onto updated main; re-present with new head SHA."
+
+	eng, store, _, clock, _ := newTestEngineWithBeads(
+		t,
+		newMechanismACustody(ks),
+		mustParseTime(t, "2026-12-06T10:10:00Z"),
+		defaultTaskBead(testBeadID, BeadStatusOpen),
+		defaultTaskBead("work-other", BeadStatusOpen),
+	)
+	publishOpenDecisionAndTarget(t, eng, "dec-8e9f0a1b2c3d", "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e",
+		"sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449", "2026-12-06T12:00:00Z")
+
+	// Every mismatched linkage manifest must be refused at IssueChallenge before minting a challenge!
+	badCases := []struct {
+		name       string
+		mutate     func(string) string
+		wantReason string
+	}{
+		{
+			name: "wrong_installation_id",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"installation_id": "inst-auth-0000000000000001"`, `"installation_id": "inst-other-9999999999999999"`, 1)
+			},
+			wantReason: "supersede_installation_lineage_mismatch",
+		},
+		{
+			name: "wrong_bead_id",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"bead_id": "work-0142"`, `"bead_id": "work-other"`, 1)
+			},
+			wantReason: "supersede_bead_mismatch",
+		},
+		{
+			name: "wrong_supersedes_decision_id",
+			mutate: func(s string) string {
+				s = strings.Replace(s, `"supersedes_decision_id": "dec-8e9f0a1b2c3d"`, `"supersedes_decision_id": "dec-000000000001"`, 1)
+				return strings.Replace(s, `"successor_decision_id": "dec-8e9f0a1b2c3d"`, `"successor_decision_id": "dec-000000000001"`, 1)
+			},
+			wantReason: "supersede_target_decision_mismatch",
+		},
+		{
+			name: "wrong_supersedes_rev",
+			mutate: func(s string) string {
+				s = strings.Replace(s, `"supersedes_rev": 1`, `"supersedes_rev": 2`, 1)
+				return strings.Replace(s, `"successor_rev": 2`, `"successor_rev": 3`, 1)
+			},
+			wantReason: "supersede_target_decision_mismatch",
+		},
+		{
+			name: "wrong_target_ref",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"target_ref": "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e"`, `"target_ref": "run-a-99999999999999999999999999999999"`, 1)
+			},
+			wantReason: "supersede_target_ref_mismatch",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, canonBad, perr := ParseAndValidateDecisionTermsV1([]byte(tc.mutate(manifestG8g1Pretty)))
+			if perr != nil {
+				t.Fatalf("manifest parse failed unexpectedly: %v", perr)
+			}
+			_, errIss := eng.IssueChallenge(ctx, IssueChallengeRequest{
+				FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+				DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "supersede",
+				ProposedSuccessorTermsManifest: canonBad, ReasonText: reason1,
+			})
+			if errIss == nil || errIss.Code != CodeInvalidTransition || errorDetailsMap(t, errIss)["reason"] != tc.wantReason {
+				t.Fatalf("%s: expected 409 %s, got %v", tc.name, tc.wantReason, errIss)
+			}
+		})
+	}
+
+	// Successor collision: if (dec-8e9f0a1b2c3d, rev=2) already exists in history, refuse BOTH issuance and commit!
+	_, canon1, _ := ParseAndValidateDecisionTermsV1([]byte(manifestG8g1Pretty))
+	snapColl := store.Snapshot()
+	snapColl.Decisions[DecisionKey("dec-8e9f0a1b2c3d", 2)] = &DecisionRecord{
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 2, BeadID: testBeadID, BeadIncarnation: 1,
+		State: DecisionWithdrawn, AuthDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+	}
+	snapColl.Challenges["chg-998877665544"] = &ChallengeRecord{
+		ChallengeID:                  "chg-998877665544",
+		Scope:                        ScopeHumanChoice,
+		Nonce:                        "nonce-collision-valid-0001",
+		ChannelMechanism:             MechOperatorSigner,
+		OperatorChannelID:            "op-signer-key-1",
+		IssuedAt:                     mustParseTime(t, "2026-12-06T10:10:00Z"),
+		ExpiresAt:                    mustParseTime(t, "2026-12-06T10:15:00Z"),
+		InstallationID:               testInstallID,
+		HistoryLineage:               testInstallID,
+		BeadID:                       testBeadID,
+		BeadIncarnation:              1,
+		DecisionID:                   "dec-8e9f0a1b2c3d",
+		Rev:                          1,
+		AuthDigest:                   "sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449",
+		TargetRef:                    "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e",
+		Disposition:                  "supersede",
+		ChoiceTag:                    "none",
+		ExpectedSuccessorTermsBytes:  canon1,
+		ExpectedSuccessorTermsDigest: SHA256Digest(canon1),
+		ExpectedReasonDigest:         SHA256Digest([]byte(reason1)),
+	}
+	store.ReplaceStateForFaultInjection(snapColl)
+
+	_, errCollIss := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "supersede",
+		ProposedSuccessorTermsManifest: canon1, ReasonText: reason1,
+	})
+	if errCollIss == nil || errorDetailsMap(t, errCollIss)["reason"] != "successor_decision_already_exists" {
+		t.Fatalf("issuance collision: expected successor_decision_already_exists, got %v", errCollIss)
+	}
+	clock.Set(mustParseTime(t, "2026-12-06T10:12:00Z"))
+	_, errCollCom := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, ChallengeID: "chg-998877665544", ConfirmNonce: "nonce-collision-valid-0001",
+		Disposition: "supersede", SuccessorTermsManifestRaw: canon1, ReasonText: reason1,
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: make([]byte, 64)},
+	})
+	if errCollCom == nil || errorDetailsMap(t, errCollCom)["reason"] != "successor_decision_already_exists" {
+		t.Fatalf("commit collision: expected successor_decision_already_exists, got %v", errCollCom)
+	}
+}
+
+func TestHumanChoiceRemoteScopeAndTextModeAndOptionValidation(t *testing.T) {
+	ctx := context.Background()
+	ks := newDeterministicKeySet()
+	cust := newMechanismACustody(ks)
+	cust.RemoteDevices = map[string]RemoteDeviceConfig{
+		"dev-eval-only": {
+			DeviceID:                  "dev-eval-only",
+			OperatorName:              "operator",
+			TailnetWhoisMatched:       true,
+			FC2SelfHostExcluded:       true,
+			ExclusiveNonAgentEndpoint: true,
+			AllowedScopes:             []CapabilityScope{ScopeHumanEval}, // NOT human_choice!
+		},
+	}
+
+	m1, canon1, _ := ParseAndValidateDecisionTermsV1([]byte(manifestG8g1Pretty))
+	eng, _, _, _, _ := newTestEngineWithBeads(t, cust, mustParseTime(t, "2026-12-06T10:10:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+	exp := mustParseTime(t, "2026-12-06T12:00:00Z")
+	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, BeadID: testBeadID,
+		TargetRef:           "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e",
+		CanonicalTermsBytes: canon1, Terms: m1, ExpiresAt: &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "comment_only", HumanOnly: true, Class: 5,
+	}); perr != nil {
+		t.Fatalf("PublishDecision: %v", perr)
+	}
+
+	// Remote device NOT allowed for ScopeHumanChoice must fail pre-lookup with generic 403!
+	_, errDevScope := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1,
+		Ingress: IngressContext{
+			Authenticated: true, PrincipalID: "tap:dev-eval-only", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+			IngressMechanism: MechTap, RemoteDeviceID: "dev-eval-only",
+			RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+		},
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, ChallengeID: "chg-111122223333",
+		ConfirmNonce: "nonce-scope-valid-0001", Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+	})
+	assertGenericSanitized403(t, errDevScope)
+
+	// comment_only forbids free_text; dec.Terms.Options forbids unknown option_id!
+	_, errFree := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "answer", ChoiceTag: "free_text",
+	})
+	if errFree == nil || errFree.Code != CodeInvalidOption {
+		t.Fatalf("comment_only free_text: expected 400 invalid_option, got %v", errFree)
+	}
+	_, errUnknownOpt := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "answer", ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-fabricated"),
+	})
+	if errUnknownOpt == nil || errUnknownOpt.Code != CodeInvalidOption {
+		t.Fatalf("unknown option_id: expected 400 invalid_option, got %v", errUnknownOpt)
 	}
 }

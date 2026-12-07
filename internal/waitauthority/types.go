@@ -411,18 +411,20 @@ type MinimalCarrierAckEval struct {
 // Aggregate state records persisted atomically inside the storage owner.
 
 type InstallationMeta struct {
-	InstallationID    string          `json:"installation_id"`
-	HistoryLineage    string          `json:"history_lineage"`
-	Epoch             uint64          `json:"epoch"`
-	Mode              AuthorityGrade  `json:"mode"`
-	MinVersion        int             `json:"min_version"`
-	FenceTerm         uint64          `json:"fence_term"`
-	CommitPos         uint64          `json:"commit_pos"`
-	Barrier           BarrierState    `json:"barrier"`
-	UncertaintyCode   UncertaintyCode `json:"uncertainty_code,omitempty"`
-	UncertaintyReason string          `json:"uncertainty_reason,omitempty"`
-	ContinuityProved  bool            `json:"continuity_proved"`
-	LastTimeHighWater time.Time       `json:"last_time_high_water"`
+	InstallationID            string          `json:"installation_id"`
+	HistoryLineage            string          `json:"history_lineage"`
+	Epoch                     uint64          `json:"epoch"`
+	Mode                      AuthorityGrade  `json:"mode"`
+	MinVersion                int             `json:"min_version"`
+	FenceTerm                 uint64          `json:"fence_term"`
+	CommitPos                 uint64          `json:"commit_pos"`
+	Barrier                   BarrierState    `json:"barrier"`
+	UncertaintyCode           UncertaintyCode `json:"uncertainty_code,omitempty"`
+	UncertaintyReason         string          `json:"uncertainty_reason,omitempty"`
+	ContinuityProved          bool            `json:"continuity_proved"`
+	WitnessFenceTermFloor     uint64          `json:"witness_fence_term_floor,omitempty"`
+	WitnessTimeHighWaterFloor time.Time       `json:"witness_time_high_water_floor,omitempty"`
+	LastTimeHighWater         time.Time       `json:"last_time_high_water"`
 }
 
 type CriterionSpec struct {

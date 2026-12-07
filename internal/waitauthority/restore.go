@@ -76,6 +76,7 @@ func (e *Engine) EnterStoppedBarrier(ctx context.Context, code UncertaintyCode, 
 	if code == "" {
 		code = UncertaintyHistoryUnproven
 	}
+	e.forcedStopped.Store(true)
 	return e.store.RunTx(ctx, func(tx StoreTx) error {
 		m := tx.Meta()
 		m.Barrier = BarrierStopped
@@ -160,11 +161,14 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 			m.ContinuityProved = true
 			m.UncertaintyCode = ""
 			m.UncertaintyReason = ""
-			if frontier.FenceTerm > m.FenceTerm {
-				m.FenceTerm = frontier.FenceTerm
+			// Record witness fence/clock floors strictly as recovery-control state
+			// without mutating committed Meta.FenceTerm or Meta.LastTimeHighWater
+			// (which are hashed into ComputeStateRoot).
+			if frontier.FenceTerm > m.WitnessFenceTermFloor {
+				m.WitnessFenceTermFloor = frontier.FenceTerm
 			}
-			if frontier.TimeHighWater.After(m.LastTimeHighWater) {
-				m.LastTimeHighWater = frontier.TimeHighWater
+			if frontier.TimeHighWater.After(m.WitnessTimeHighWaterFloor) {
+				m.WitnessTimeHighWaterFloor = frontier.TimeHighWater
 			}
 			tx.SetMeta(m)
 			return nil
@@ -243,11 +247,11 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 		replayedSnap.Meta.ContinuityProved = true
 		replayedSnap.Meta.UncertaintyCode = ""
 		replayedSnap.Meta.UncertaintyReason = ""
-		if frontier.FenceTerm > replayedSnap.Meta.FenceTerm {
-			replayedSnap.Meta.FenceTerm = frontier.FenceTerm
+		if frontier.FenceTerm > replayedSnap.Meta.WitnessFenceTermFloor {
+			replayedSnap.Meta.WitnessFenceTermFloor = frontier.FenceTerm
 		}
-		if frontier.TimeHighWater.After(replayedSnap.Meta.LastTimeHighWater) {
-			replayedSnap.Meta.LastTimeHighWater = frontier.TimeHighWater
+		if frontier.TimeHighWater.After(replayedSnap.Meta.WitnessTimeHighWaterFloor) {
+			replayedSnap.Meta.WitnessTimeHighWaterFloor = frontier.TimeHighWater
 		}
 		tx.ReplaceSnapshot(replayedSnap)
 		return nil
@@ -279,20 +283,28 @@ func (e *Engine) ReleaseFromStopped(ctx context.Context, req ReleaseRequest) *Pr
 			outErr = NewStoppedBarrierError()
 			return outErr
 		}
-		if req.NewFenceTerm <= m.FenceTerm {
+		minFence := max(m.FenceTerm, m.WitnessFenceTermFloor)
+		if req.NewFenceTerm <= minFence {
 			outErr = NewError(CodeInvalidTransition, map[string]any{
 				"reason":             "fence_term_must_advance",
-				"current_fence_term": m.FenceTerm,
+				"current_fence_term": minFence,
 				"requested_term":     req.NewFenceTerm,
 			}, "Release requires a strictly higher monotone fence term.")
 			return outErr
 		}
-		if !m.LastTimeHighWater.IsZero() && now.Before(m.LastTimeHighWater) {
+		minClock := m.LastTimeHighWater
+		if m.WitnessTimeHighWaterFloor.After(minClock) {
+			minClock = m.WitnessTimeHighWaterFloor
+		}
+		if !minClock.IsZero() && now.Before(minClock) {
 			outErr = NewStoppedBarrierError()
 			return outErr
 		}
 		m.FenceTerm = req.NewFenceTerm
 		m.Barrier = BarrierActive
+		m.ContinuityProved = false
+		m.WitnessFenceTermFloor = 0
+		m.WitnessTimeHighWaterFloor = time.Time{}
 		m.UncertaintyCode = ""
 		m.UncertaintyReason = ""
 		tx.SetMeta(m)
@@ -310,7 +322,11 @@ func (e *Engine) ReleaseFromStopped(ctx context.Context, req ReleaseRequest) *Pr
 		}
 		return nil
 	})
-	return e.finalizeTxErr(ctx, outErr, err)
+	if perr := e.finalizeTxErr(ctx, outErr, err); perr != nil {
+		return perr
+	}
+	e.forcedStopped.Store(false)
+	return nil
 }
 
 // ObserveInStoppedBarrier returns a non-authoritative history-only observation

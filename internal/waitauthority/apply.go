@@ -89,12 +89,13 @@ type EngineConfig struct {
 
 // Engine is the transactional single-authority implementation of ApplyWait.
 type Engine struct {
-	store       StorageBackend
-	witness     Witness
-	clock       Clock
-	custody     CustodyConfig
-	verifyCalls *atomic.Int64
-	idGen       func(prefix string) string
+	store         StorageBackend
+	witness       Witness
+	clock         Clock
+	custody       CustodyConfig
+	verifyCalls   *atomic.Int64
+	idGen         func(prefix string) string
+	forcedStopped atomic.Bool
 }
 
 // NewEngine validates custody configuration and returns a new ApplyWait Engine.
@@ -146,11 +147,16 @@ func (e *Engine) nextRunID() string {
 }
 
 func (e *Engine) checkBarrierActive(ctx context.Context) *ProtocolError {
+	if e.forcedStopped.Load() {
+		return NewStoppedBarrierError()
+	}
 	var m InstallationMeta
-	_ = e.store.RunTx(ctx, func(tx StoreTx) error {
+	if err := e.store.RunTx(ctx, func(tx StoreTx) error {
 		m = tx.Meta()
 		return nil
-	})
+	}); err != nil {
+		return NewStoppedBarrierError()
+	}
 	if m.Barrier != BarrierActive {
 		return NewStoppedBarrierError()
 	}
@@ -158,6 +164,9 @@ func (e *Engine) checkBarrierActive(ctx context.Context) *ProtocolError {
 }
 
 func (e *Engine) checkTxBarrierAndFence(tx StoreTx, reqFenceTerm uint64, now time.Time) *ProtocolError {
+	if e.forcedStopped.Load() {
+		return NewStoppedBarrierError()
+	}
 	m := tx.Meta()
 	if m.Barrier != BarrierActive {
 		return NewStoppedBarrierError()
@@ -224,15 +233,19 @@ func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Tim
 }
 
 // finalizeTxErr transitions the installation to STOPPED whenever a synchronous
-// witness commit failed and caused the storage transaction to roll back.
+// witness commit failed OR storage commit failed after witness sealing so that
+// diverged storage/witness state can never serve actionable reads or replays.
 func (e *Engine) finalizeTxErr(ctx context.Context, outErr *ProtocolError, txErr error) *ProtocolError {
 	if outErr != nil {
 		if outErr.InternalReason == "witness_commit_failed" {
+			e.forcedStopped.Store(true)
 			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_commit_failed")
 		}
 		return outErr
 	}
 	if txErr != nil {
+		e.forcedStopped.Store(true)
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "storage_commit_failed_after_tx")
 		return NewStoppedBarrierError()
 	}
 	return nil
@@ -414,6 +427,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 	// AND validate absolute_use_until_cap > issuance_now using ApplyWait's own
 	// trusted authoritative UTC issuance clock `now`!
 	var (
+		proposedManifest     *DecisionTermsV1
 		frozenManifestBytes  []byte
 		frozenManifestDigest string
 		frozenReasonDigest   string
@@ -447,6 +461,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 		if err := ValidateUTF8ScalarString(req.ReasonText); err != nil || req.ReasonText == "" {
 			return nil, redactForTier(tier, newRequestOnlyInvalidError("invalid_reason", "supersede requires non-empty valid UTF-8 reason"), "invalid_reason")
 		}
+		proposedManifest = manifest
 		frozenManifestBytes = canonBytes
 		frozenManifestDigest = SHA256Digest(canonBytes)
 		frozenReasonDigest = SHA256Digest([]byte(req.ReasonText))
@@ -524,6 +539,10 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 
 			switch req.Disposition {
 			case "answer", "workflow_approve":
+				if perr := validateHumanAnswerOptionsAndTextMode(dec, req.ChoiceTag, req.OptionIDOrTextDigest, req.CommentPresent); perr != nil {
+					outErr = redactForTier(tier, perr, string(perr.Code))
+					return outErr
+				}
 				chg.ChoiceTag = req.ChoiceTag
 				chg.OptionOrTextDigest = req.OptionIDOrTextDigest
 				chg.CommentPresent = req.CommentPresent
@@ -533,6 +552,10 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 					chg.CommentDigest = &d
 				}
 			case "supersede":
+				if perr := validateSupersedeManifestLinkage(tx, meta, dec, proposedManifest); perr != nil {
+					outErr = redactForTier(tier, perr, string(perr.Code))
+					return outErr
+				}
 				chg.ChoiceTag = "none"
 				chg.ExpectedSuccessorTermsBytes = frozenManifestBytes
 				chg.ExpectedSuccessorTermsDigest = frozenManifestDigest
@@ -780,7 +803,7 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 	if req.Ingress.RemoteDeviceID != "" {
 		dev, ok := e.custody.RemoteDevices[req.Ingress.RemoteDeviceID]
 		if !ok || !req.Ingress.RemoteTailnetWhoisMatched || !dev.TailnetWhoisMatched ||
-			!req.Ingress.RemoteFC2SelfHostExcluded || !dev.FC2SelfHostExcluded {
+			!req.Ingress.RemoteFC2SelfHostExcluded || !dev.FC2SelfHostExcluded || !dev.allowsScope(ScopeHumanChoice) {
 			return nil, GenericNotAuthorizedError("remote_device_not_authorized")
 		}
 		if !dev.ExclusiveNonAgentEndpoint {
@@ -1174,6 +1197,18 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 				"receipt_count": 0,
 			}, "Cannot confirm %s@%d while an incompatible hold is present.", dec.DecisionID, dec.Rev), "incompatible_hold_present")
 			return outErr
+		}
+		if req.Disposition == "supersede" {
+			if perr := validateSupersedeManifestLinkage(tx, tx.Meta(), dec, parsedManifest); perr != nil {
+				outErr = redactForTier(tier, perr, string(perr.Code))
+				return outErr
+			}
+		}
+		if req.Disposition == "answer" || req.Disposition == "workflow_approve" {
+			if perr := validateHumanAnswerOptionsAndTextMode(dec, req.ChoiceTag, req.OptionID, req.CommentPresent); perr != nil {
+				outErr = redactForTier(tier, perr, string(perr.Code))
+				return outErr
+			}
 		}
 
 		// (6e) Branch-specific operator proof completion (EXACTLY ONE branch!).
@@ -1955,6 +1990,123 @@ func buildActionNonceExpiredError(chg *ChallengeRecord, dec *DecisionRecord, rec
 			chg.ChallengeID, dec.DecisionID, dec.Rev, chg.ExpiresAt.UTC().Format(time.RFC3339)),
 		fields...,
 	)
+}
+
+func validateSupersedeManifestLinkage(tx StoreTx, meta InstallationMeta, dec *DecisionRecord, m *DecisionTermsV1) *ProtocolError {
+	if m == nil {
+		return NewError(CodeInvalidRequest, map[string]any{
+			"operation_scope": string(ScopeHumanChoice),
+			"reason":          "missing_successor_terms_manifest",
+		}, "Supersede requires a valid decision_terms_v1 manifest.")
+	}
+	if m.InstallationID != meta.InstallationID || m.HistoryLineage != meta.HistoryLineage {
+		return NewError(CodeInvalidTransition, map[string]any{
+			"operation_scope": string(ScopeHumanChoice),
+			"reason":          "supersede_installation_lineage_mismatch",
+			"nonce_spent":     false,
+		}, "Supersede manifest installation_id/history_lineage does not match this installation.")
+	}
+	if m.BeadID != dec.BeadID || int(m.BeadIncarnation) != dec.BeadIncarnation {
+		return NewError(CodeInvalidTransition, map[string]any{
+			"operation_scope": string(ScopeHumanChoice),
+			"reason":          "supersede_bead_mismatch",
+			"nonce_spent":     false,
+		}, "Supersede manifest bead_id/bead_incarnation (%s#%d) does not match target decision (%s#%d).",
+			m.BeadID, m.BeadIncarnation, dec.BeadID, dec.BeadIncarnation)
+	}
+	if m.SupersedesDecisionID != dec.DecisionID || int(m.SupersedesRev) != dec.Rev {
+		return NewError(CodeInvalidTransition, map[string]any{
+			"operation_scope": string(ScopeHumanChoice),
+			"reason":          "supersede_target_decision_mismatch",
+			"nonce_spent":     false,
+		}, "Supersede manifest supersedes %s@%d, not target %s@%d.",
+			m.SupersedesDecisionID, m.SupersedesRev, dec.DecisionID, dec.Rev)
+	}
+	if dec.TargetRef != "" && m.TargetBinding.TargetRef != dec.TargetRef {
+		return NewError(CodeInvalidTransition, map[string]any{
+			"operation_scope": string(ScopeHumanChoice),
+			"reason":          "supersede_target_ref_mismatch",
+			"nonce_spent":     false,
+		}, "Supersede manifest target_ref %q does not match target decision %q.",
+			m.TargetBinding.TargetRef, dec.TargetRef)
+	}
+	if m.SuccessorDecisionID == dec.DecisionID && int(m.SuccessorRev) != dec.Rev+1 {
+		return NewError(CodeInvalidTransition, map[string]any{
+			"operation_scope": string(ScopeHumanChoice),
+			"reason":          "supersede_successor_rev_invalid",
+			"nonce_spent":     false,
+		}, "Same-decision supersede must advance rev from %d to %d (got %d).",
+			dec.Rev, dec.Rev+1, m.SuccessorRev)
+	}
+	if _, exists := tx.GetDecision(m.SuccessorDecisionID, int(m.SuccessorRev)); exists {
+		return NewError(CodeInvalidTransition, map[string]any{
+			"operation_scope":       string(ScopeHumanChoice),
+			"reason":                "successor_decision_already_exists",
+			"successor_decision_id": m.SuccessorDecisionID,
+			"successor_rev":         m.SuccessorRev,
+			"nonce_spent":           false,
+		}, "Successor decision %s@%d already exists; refusing to overwrite historical record.",
+			m.SuccessorDecisionID, m.SuccessorRev)
+	}
+	for _, existing := range tx.ListDecisionsForBead(dec.BeadID) {
+		if existing.State == DecisionOpen && (existing.DecisionID != dec.DecisionID || existing.Rev != dec.Rev) {
+			return NewError(CodeDecisionAlreadyOpen, map[string]any{
+				"operation_scope":  string(ScopeHumanChoice),
+				"bead":             dec.BeadID,
+				"open_decision_id": existing.DecisionID,
+				"open_rev":         existing.Rev,
+				"nonce_spent":      false,
+			}, "Bead %s already has another OPEN decision %s@%d.", dec.BeadID, existing.DecisionID, existing.Rev)
+		}
+	}
+	return nil
+}
+
+func validateHumanAnswerOptionsAndTextMode(dec *DecisionRecord, choiceTag string, optionID *string, commentPresent bool) *ProtocolError {
+	switch dec.AllowedTextMode {
+	case "none":
+		if choiceTag == "free_text" || commentPresent {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope":   string(ScopeHumanChoice),
+				"reason":            "text_mode_forbids_text",
+				"allowed_text_mode": dec.AllowedTextMode,
+			}, "Decision %s@%d forbids comments and free text (allowed_text_mode=none).", dec.DecisionID, dec.Rev)
+		}
+	case "comment_only":
+		if choiceTag == "free_text" {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope":   string(ScopeHumanChoice),
+				"reason":            "text_mode_forbids_free_text",
+				"allowed_text_mode": dec.AllowedTextMode,
+			}, "Decision %s@%d forbids free_text (allowed_text_mode=comment_only).", dec.DecisionID, dec.Rev)
+		}
+	}
+	if dec.Terms != nil && (choiceTag == "option" || choiceTag == "option_with_comment") {
+		if optionID == nil {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope": string(ScopeHumanChoice),
+				"reason":          "missing_option_id",
+			}, "Option choice requires a valid option_id.")
+		}
+		var matched *DecisionOptionV1
+		for i := range dec.Terms.Options {
+			if dec.Terms.Options[i].OptionID == *optionID {
+				matched = &dec.Terms.Options[i]
+				break
+			}
+		}
+		if matched == nil {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope": string(ScopeHumanChoice),
+				"reason":          "unknown_option_id",
+				"option_id":       *optionID,
+			}, "Option %q is not defined on decision %s@%d.", *optionID, dec.DecisionID, dec.Rev)
+		}
+		if matched.ActionKind == "close" {
+			return NewDelegatedCloseDisabledError(BeadStatusOpen)
+		}
+	}
+	return nil
 }
 
 func equalStringPtr(a, b *string) bool {

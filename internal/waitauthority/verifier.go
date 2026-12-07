@@ -201,6 +201,21 @@ func ValidateReusableVerifierPass(bead *BeadRecord, checkedAt time.Time) *Protoc
 	if !IsBeforeCutoff(checkedAt, v.FreshnessUntil) {
 		return NewExpiredVerifierPassError(bead, v.VerdictID, v.FreshnessUntil, v.EvaluatedEvidenceBundleDigest, v.VerifierContextDigest, checkedAt)
 	}
+	for _, f := range bead.VerifierFailures {
+		if !f.EvaluatedAt.Before(v.EvaluatedAt) {
+			return NewError(CodeCloseUnproven, map[string]any{
+				"task_state":        string(bead.Status),
+				"exempt_admissions": 0,
+				"close_admissions":  0,
+				"missing_proof":     []string{"fresh_bound_verifier_pass"},
+				"close_proof": map[string]any{
+					"verifier":        string(VerifierNotRun),
+					"unusable_reason": "superseded_by_later_failure",
+					"prior_fail_id":   f.VerdictID,
+				},
+			}, "Prior verifier PASS %s was superseded by later verifier failure %s.", v.VerdictID, f.VerdictID)
+		}
+	}
 	if v.BeadIncarnation != bead.Incarnation ||
 		v.CriteriaRev != bead.CriteriaRev ||
 		v.CriteriaDigest != bead.CriteriaDigest ||

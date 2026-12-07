@@ -293,6 +293,8 @@ func MarshalSnapshotDeterministic(snap *StateSnapshot) ([]byte, error) {
 	norm.Meta.UncertaintyCode = ""
 	norm.Meta.UncertaintyReason = ""
 	norm.Meta.ContinuityProved = false
+	norm.Meta.WitnessFenceTermFloor = 0
+	norm.Meta.WitnessTimeHighWaterFloor = time.Time{}
 
 	// Sort slice fields deterministically inside records where order is set-valued.
 	for _, b := range norm.Beads {

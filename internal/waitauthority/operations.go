@@ -310,6 +310,14 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			outErr = NewError(CodeNotFound, nil, "bead %q not found", req.BeadID)
 			return outErr
 		}
+		if _, exists := tx.GetDecision(req.DecisionID, req.Rev); exists {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":      "decision_already_exists",
+				"decision_id": req.DecisionID,
+				"rev":         req.Rev,
+			}, "Decision %s@%d already exists; refusing to overwrite historical record.", req.DecisionID, req.Rev)
+			return outErr
+		}
 		// Enforce at most one OPEN decision per bead!
 		for _, existing := range tx.ListDecisionsForBead(req.BeadID) {
 			if existing.State == DecisionOpen {
@@ -479,16 +487,17 @@ func (e *Engine) ReopenBead(ctx context.Context, req ReopenBeadRequest) (*BeadRe
 // CommitAgentChoice (Dial-Governed Ordinary Agent Choice, Cleanly Separate From Human-Only)
 
 type CommitAgentChoiceRequest struct {
-	FenceTerm     uint64
-	Ingress       IngressContext
-	AgentName     string
-	DecisionID    string
-	Rev           int
-	OptionID      string
-	StatedClass   int
-	AutonomyLevel int
-	SubmissionID  string // optional pending S to race against cancel(S)
-	ReceiptIDHint string
+	FenceTerm             uint64
+	Ingress               IngressContext
+	AgentName             string
+	DecisionID            string
+	Rev                   int
+	OptionID              string
+	StatedClass           int
+	AutonomyLevel         int
+	SubmissionID          string // optional pending S to race against cancel(S)
+	ReceiptIDHint         string
+	AdditionalUseCeilings []time.Time
 }
 
 // CommitAgentChoice handles ordinary structured agent choices under the autonomy
@@ -566,7 +575,54 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 			}, "Agent dial cannot answer human-only or critical decisions.")
 			return outErr
 		}
+		bead, beadOK := tx.GetBead(dec.BeadID)
+		if !beadOK || bead.Incarnation != dec.BeadIncarnation {
+			outErr = NewError(CodeDecisionRevised, map[string]any{
+				"decision_id":           dec.DecisionID,
+				"rev":                   dec.Rev,
+				"authorization_changed": false,
+			}, "Decision %s@%d is stale for current bead incarnation.", dec.DecisionID, dec.Rev)
+			return outErr
+		}
+		if len(bead.Holds) > 0 {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":        "incompatible_hold_present",
+				"receipt_count": 0,
+			}, "Cannot confirm %s@%d while an incompatible hold is present.", dec.DecisionID, dec.Rev)
+			return outErr
+		}
+
 		effClass := max(req.StatedClass, dec.Class)
+		if dec.Terms != nil {
+			var matched *DecisionOptionV1
+			for i := range dec.Terms.Options {
+				if dec.Terms.Options[i].OptionID == req.OptionID {
+					matched = &dec.Terms.Options[i]
+					break
+				}
+			}
+			if matched == nil {
+				outErr = NewError(CodeInvalidOption, map[string]any{
+					"reason":      "unknown_option_id",
+					"option_id":   req.OptionID,
+					"decision_id": dec.DecisionID,
+					"rev":         dec.Rev,
+				}, "Option %q is not an enumerated option on %s@%d.", req.OptionID, dec.DecisionID, dec.Rev)
+				return outErr
+			}
+			if matched.ActionKind == "close" {
+				outErr = NewDelegatedCloseDisabledError(bead.Status)
+				return outErr
+			}
+			effClass = max(effClass, max(int(matched.ActionClass), int(dec.Terms.ClassAndCounts.ComputedFloorClass)))
+			if effClass > int(dec.Terms.Policy.AutonomyLevelCeiling) {
+				outErr = NewError(CodeAboveLevel, map[string]any{
+					"effective_class":        effClass,
+					"autonomy_level_ceiling": dec.Terms.Policy.AutonomyLevelCeiling,
+				}, "Option class %d exceeds policy autonomy ceiling %d.", effClass, dec.Terms.Policy.AutonomyLevelCeiling)
+				return outErr
+			}
+		}
 		if effClass > 7 || effClass > req.AutonomyLevel {
 			outErr = NewError(CodeAboveLevel, map[string]any{
 				"effective_class": effClass,
@@ -577,6 +633,33 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 		if dec.ExpiresAt != nil && !IsBeforeCutoff(now, *dec.ExpiresAt) {
 			outErr = NewError(CodeDecisionExpired, nil, "Decision %s@%d expired.", dec.DecisionID, dec.Rev)
 			return outErr
+		}
+
+		// Derive immutable finite effect use_until when deadlines are configured.
+		var useUntilPtr *time.Time
+		{
+			var dl DeadlinesV1
+			if dec.Terms != nil {
+				dl = dec.Terms.Deadlines
+			} else {
+				if dec.ExpiresAt != nil {
+					s := dec.ExpiresAt.UTC().Format(time.RFC3339)
+					dl.AnswerBy = &s
+				}
+				dl.UseTTLSeconds = dec.UseTTLSeconds
+				if dec.AbsoluteUseUntilCap != nil {
+					s := dec.AbsoluteUseUntilCap.UTC().Format(time.RFC3339)
+					dl.AbsoluteUseUntilCap = &s
+				}
+			}
+			if dl.UseTTLSeconds != nil || dl.AbsoluteUseUntilCap != nil {
+				u, perr := DeriveEffectUseUntil(now, dl, req.AdditionalUseCeilings...)
+				if perr != nil {
+					outErr = perr
+					return outErr
+				}
+				useUntilPtr = &u
+			}
 		}
 
 		// Check target cancel_gen if bound to a target.
@@ -645,6 +728,7 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 			},
 			AuthMode:   AuthModeDialAuto,
 			AcceptedAt: now,
+			UseUntil:   useUntilPtr,
 			CommitPos:  meta.CommitPos + 1,
 		}
 		tx.PutReceipt(r)

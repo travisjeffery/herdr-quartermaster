@@ -405,6 +405,11 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 		return nil, GenericNotAuthorizedError("tier_a_not_authorized")
 	}
 
+	// Relays are signed-only (cannot use keyless B1 or omit Mechanism A proof).
+	if req.Ingress.TransportRelayed && req.OperatorProof == nil {
+		return nil, GenericNotAuthorizedError("relay_requires_mechanism_a_signature")
+	}
+
 	// Check barrier state (STOPPED refuses all closes with 503 unavailable).
 	if perr := e.checkBarrierActive(ctx); perr != nil {
 		return nil, perr
@@ -529,6 +534,31 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 				detailField{Key: "reason", Val: "operator_proof_payload_mismatch"},
 			), "operator_proof_payload_mismatch")
 			return outErr
+		}
+		// Enforce that PriorFailuresAcknowledged covers EVERY recorded verifier
+		// failure on the bead so no prior failure is silently dropped on Path 1 close.
+		if len(bead.VerifierFailures) > 0 {
+			ackSet := make(map[string]struct{}, len(priorNorm))
+			for _, id := range priorNorm {
+				ackSet[id] = struct{}{}
+			}
+			var unacked []string
+			for _, f := range bead.VerifierFailures {
+				if _, ok := ackSet[f.VerdictID]; !ok {
+					unacked = append(unacked, f.VerdictID)
+				}
+			}
+			if len(unacked) > 0 {
+				outErr = redactForTier(tier, newOrderedError(
+					CodeCloseUnproven,
+					fmt.Sprintf("Path 1 human_eval refused: unacknowledged prior verifier failure(s) %v on bead %s.", unacked, bead.BeadID),
+					detailField{Key: "operation_scope", Val: string(ScopeHumanEval)},
+					detailField{Key: "reason", Val: "unacknowledged_prior_verifier_failures"},
+					detailField{Key: "unacknowledged_verdict_ids", Val: unacked},
+					detailField{Key: "close_admissions", Val: 0},
+				), "unacknowledged_prior_verifier_failures")
+				return outErr
+			}
 		}
 
 		// Strict < expiry check (equality refuses, zero spend).

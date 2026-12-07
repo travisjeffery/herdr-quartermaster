@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestG0_NestedAdmission_Idempotency_Revocation_And_G4a_DelegatedClose(t *testing.T) {
@@ -122,7 +125,7 @@ func TestConcurrentRaceOnOneOpenDecisionQ(t *testing.T) {
 	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
 		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
 		DecisionID: "dec-1234567890ab", Rev: 1, BeadID: testBeadID,
-		TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+		TargetRef:  "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
 		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
 		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
 		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: false, Class: 3,
@@ -142,11 +145,11 @@ func TestConcurrentRaceOnOneOpenDecisionQ(t *testing.T) {
 	}
 	pre, _ := (HumanChoiceSigningInput{
 		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
-		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg.ChallengeID, ChoiceTag: "option",
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chg.ChallengeID, ChoiceTag: "option",
 		ConfirmNonce: chg.Nonce, DecisionID: "dec-1234567890ab", Disposition: "answer",
-		ExpiresAt: chg.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		ExpiresAt:      chg.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
 		HistoryLineage: testInstallID, InstallationID: testInstallID,
-		IssuedAt: chg.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		IssuedAt:          chg.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
 		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
 		Rev: 1, TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
 	}).ValidateAndBuildPreimage()
@@ -220,11 +223,11 @@ func TestH1_DerivedExecutionFencing_Drift_Reopen_RunAfterConsent_And_InDoubt(t *
 	})
 	pre, _ := (HumanChoiceSigningInput{
 		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
-		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg.ChallengeID, ChoiceTag: "option",
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chg.ChallengeID, ChoiceTag: "option",
 		ConfirmNonce: chg.Nonce, DecisionID: "dec-3e4f5a6b7c8d", Disposition: "answer",
-		ExpiresAt: chg.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		ExpiresAt:      chg.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
 		HistoryLineage: testInstallID, InstallationID: testInstallID,
-		IssuedAt: chg.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		IssuedAt:          chg.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
 		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
 		Rev: 1, TargetRef: targetID,
 	}).ValidateAndBuildPreimage()
@@ -312,11 +315,11 @@ func TestH1_DerivedExecutionFencing_Drift_Reopen_RunAfterConsent_And_InDoubt(t *
 	})
 	preD, _ := (HumanChoiceSigningInput{
 		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
-		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chgD.ChallengeID, ChoiceTag: "option",
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chgD.ChallengeID, ChoiceTag: "option",
 		ConfirmNonce: chgD.Nonce, DecisionID: "dec-3e4f5a6b7c8d", Disposition: "answer",
-		ExpiresAt: chgD.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		ExpiresAt:      chgD.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
 		HistoryLineage: testInstallID, InstallationID: testInstallID,
-		IssuedAt: chgD.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		IssuedAt:          chgD.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
 		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
 		Rev: 1, TargetRef: targetID,
 	}).ValidateAndBuildPreimage()
@@ -361,11 +364,11 @@ func TestH1_DerivedExecutionFencing_Drift_Reopen_RunAfterConsent_And_InDoubt(t *
 	})
 	preR, _ := (HumanChoiceSigningInput{
 		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
-		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chgR.ChallengeID, ChoiceTag: "option",
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chgR.ChallengeID, ChoiceTag: "option",
 		ConfirmNonce: chgR.Nonce, DecisionID: "dec-3e4f5a6b7c8d", Disposition: "answer",
-		ExpiresAt: chgR.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		ExpiresAt:      chgR.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
 		HistoryLineage: testInstallID, InstallationID: testInstallID,
-		IssuedAt: chgR.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		IssuedAt:          chgR.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
 		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
 		Rev: 1, TargetRef: targetID,
 	}).ValidateAndBuildPreimage()
@@ -412,7 +415,7 @@ func TestH1_DerivedExecutionFencing_Drift_Reopen_RunAfterConsent_And_InDoubt(t *
 	preCmd, _ := (HumanCommandReportSigningInput{
 		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chgCmd.ChallengeID, CommandDigest: cmdDig,
 		ConfirmNonce: chgCmd.Nonce, Disposition: "resolved",
-		ExpiresAt: chgCmd.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		ExpiresAt:      chgCmd.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
 		HistoryLineage: testInstallID, HumanReportedAt: "2026-12-06T10:01:00Z",
 		InstallationID: testInstallID, IssuedAt: chgCmd.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
 		ObligationID: "obl-223344556677", ObligationVersion: 1, OperatorChannelID: "op-cmd-signer-key-1",
@@ -627,11 +630,11 @@ func TestH3_ObjectSpecificCancellation_And_G3_AlreadyAdmittedAndPendingObligatio
 	})
 	pre2, _ := (HumanChoiceSigningInput{
 		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
-		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg2.ChallengeID, ChoiceTag: "option",
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chg2.ChallengeID, ChoiceTag: "option",
 		ConfirmNonce: chg2.Nonce, DecisionID: "dec-3e4f5a6b7c8d", Disposition: "answer",
-		ExpiresAt: chg2.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		ExpiresAt:      chg2.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
 		HistoryLineage: testInstallID, InstallationID: testInstallID,
-		IssuedAt: chg2.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		IssuedAt:          chg2.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
 		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
 		Rev: 1, TargetRef: targetID,
 	}).ValidateAndBuildPreimage()
@@ -666,4 +669,225 @@ func TestH3_ObjectSpecificCancellation_And_G3_AlreadyAdmittedAndPendingObligatio
 	if store2.Snapshot().Obligations["obl-223344556677"].State != ObligationPending {
 		t.Fatalf("G3 Block 1 must preserve pending RUN: obligation intact")
 	}
+}
+
+func TestCommitAgentChoiceStaleIncarnationHoldOptionClassAndUseUntil(t *testing.T) {
+	ctx := context.Background()
+
+	// Build a dial_or_operator non-human-only decision_terms_v1 manifest with options opt-1 (class 5, 3600s TTL) & opt-2 (class 2).
+	agentManifest := strings.Replace(manifestG8g1Pretty, `"channel_scope": "operator_only"`, `"channel_scope": "dial_or_operator"`, 1)
+	agentManifest = strings.Replace(agentManifest, `"human_only": true`, `"human_only": false`, 1)
+	agentManifest = strings.Replace(agentManifest, `"autonomy_level_ceiling": 5`, `"autonomy_level_ceiling": 4`, 1)
+	m, canon, perr := ParseAndValidateDecisionTermsV1([]byte(agentManifest))
+	if perr != nil {
+		t.Fatalf("parse agent manifest: %v", perr)
+	}
+
+	eng, store, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, mustParseTime(t, "2026-12-06T10:30:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+	exp := mustParseTime(t, "2026-12-06T12:00:00Z")
+	capT := mustParseTime(t, "2026-12-06T13:00:00Z")
+	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, BeadID: testBeadID,
+		TargetRef:           "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e",
+		CanonicalTermsBytes: canon, Terms: m,
+		ExpiresAt: &exp, UseTTLSeconds: i64Ptr(3600), AbsoluteUseUntilCap: &capT,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: false, Class: 2,
+	}); perr != nil {
+		t.Fatalf("PublishDecision agent: %v", perr)
+	}
+
+	// 1. Fabricated option_id not in dec.Terms.Options refused (400 invalid_option).
+	if _, perr := eng.CommitAgentChoice(ctx, CommitAgentChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), AgentName: "coord",
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, OptionID: "opt-fabricated", StatedClass: 2, AutonomyLevel: 5,
+	}); perr == nil || perr.Code != CodeInvalidOption {
+		t.Fatalf("fabricated option_id: expected 400 invalid_option, got %v", perr)
+	}
+
+	// 2. Option opt-1 has action_class=5 > policy.autonomy_level_ceiling=4 -> 403 above_level!
+	if _, perr := eng.CommitAgentChoice(ctx, CommitAgentChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), AgentName: "coord",
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, OptionID: "opt-1", StatedClass: 2, AutonomyLevel: 5,
+	}); perr == nil || perr.Code != CodeAboveLevel {
+		t.Fatalf("above policy ceiling option: expected 403 above_level, got %v", perr)
+	}
+
+	// 3. Active hold on bead refuses CommitAgentChoice (409 invalid_transition).
+	snapHeld := store.Snapshot()
+	snapHeld.Beads[testBeadID].Holds = []HoldRecord{{Kind: "manual", Reason: "hold active", CreatedAt: mustParseTime(t, "2026-12-06T10:30:00Z")}}
+	storeHeld := NewMemoryStore(snapHeld)
+	witHeld, _ := NewInMemoryWitness(snapHeld)
+	engHeld, _ := NewEngine(EngineConfig{}, storeHeld, witHeld, NewFixedClock(mustParseTime(t, "2026-12-06T10:30:00Z")))
+	if _, perr := engHeld.CommitAgentChoice(ctx, CommitAgentChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), AgentName: "coord",
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, OptionID: "opt-2", StatedClass: 2, AutonomyLevel: 5,
+	}); perr == nil || perr.Code != CodeInvalidTransition {
+		t.Fatalf("held bead agent choice: expected 409 invalid_transition, got %v", perr)
+	}
+
+	// 4. Stale bead incarnation after ReopenBead refuses CommitAgentChoice (409 decision_revised).
+	engStale, _, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, mustParseTime(t, "2026-12-06T10:30:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+	_, _ = engStale.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, BeadID: testBeadID,
+		TargetRef:           "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e",
+		CanonicalTermsBytes: canon, Terms: m, ExpiresAt: &exp, UseTTLSeconds: i64Ptr(3600), AbsoluteUseUntilCap: &capT,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: false, Class: 2,
+	})
+	if _, perr := engStale.ReopenBead(ctx, ReopenBeadRequest{FenceTerm: 1, Ingress: tierCOperatorIngress(""), BeadID: testBeadID, NewStatus: BeadStatusOpen, Reason: "reopen"}); perr != nil {
+		t.Fatalf("ReopenBead: %v", perr)
+	}
+	if _, perr := engStale.CommitAgentChoice(ctx, CommitAgentChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), AgentName: "coord",
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, OptionID: "opt-2", StatedClass: 2, AutonomyLevel: 5,
+	}); perr == nil || perr.Code != CodeDecisionRevised {
+		t.Fatalf("stale-incarnation agent choice: expected 409 decision_revised, got %v", perr)
+	}
+
+	// 5. Valid option opt-2 with sufficient policy ceiling succeeds AND derives finite non-nil UseUntil!
+	agentManifestOK := strings.Replace(agentManifest, `"autonomy_level_ceiling": 4`, `"autonomy_level_ceiling": 5`, 1)
+	mOK, canonOK, _ := ParseAndValidateDecisionTermsV1([]byte(agentManifestOK))
+	engOK, _, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, mustParseTime(t, "2026-12-06T10:30:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+	_, _ = engOK.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, BeadID: testBeadID,
+		TargetRef:           "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e",
+		CanonicalTermsBytes: canonOK, Terms: mOK, ExpiresAt: &exp, UseTTLSeconds: i64Ptr(3600), AbsoluteUseUntilCap: &capT,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: false, Class: 2,
+	})
+	rcpt, perr := engOK.CommitAgentChoice(ctx, CommitAgentChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), AgentName: "coord",
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, OptionID: "opt-2", StatedClass: 2, AutonomyLevel: 5,
+	})
+	if perr != nil {
+		t.Fatalf("valid agent choice failed: %v", perr)
+	}
+	if rcpt.UseUntil == nil || !rcpt.UseUntil.Equal(mustParseTime(t, "2026-12-06T11:30:00Z")) {
+		t.Fatalf("agent choice must derive finite use_until=11:30:00Z, got %v", rcpt.UseUntil)
+	}
+}
+
+func TestVerifyRestoreContinuityAfterWitnessFenceAdvanceAndRelease(t *testing.T) {
+	ctx := context.Background()
+	eng, _, witness, clock, _ := newTestEngineWithBeads(t, CustodyConfig{}, mustParseTime(t, "2026-12-06T10:00:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+
+	if _, perr := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-pre-fence", RunKind: "goal", BeadID: testBeadID,
+	}); perr != nil {
+		t.Fatalf("initial commit: %v", perr)
+	}
+
+	// Simulate operator fencing the witness ahead to term 2 before restore verification.
+	if err := witness.AdvanceFenceTerm(2); err != nil {
+		t.Fatalf("AdvanceFenceTerm(2): %v", err)
+	}
+	if err := eng.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "failover_fence"); err != nil {
+		t.Fatalf("EnterStoppedBarrier: %v", err)
+	}
+	if _, perr := eng.VerifyRestoreContinuity(ctx); perr != nil {
+		t.Fatalf("VerifyRestoreContinuity after witness.AdvanceFenceTerm(2) failed: %v", perr)
+	}
+	// Release at term 2 must be refused because witness floor is 2; term 3 MUST succeed cleanly without prev_state_root mismatch!
+	if perr := eng.ReleaseFromStopped(ctx, ReleaseRequest{
+		NewFenceTerm: 2, IsolationConfirmed: true, ValidClockAndConfig: true, IndeterminateDispositionsOwned: true, OperatorPrincipal: "operator",
+	}); perr == nil {
+		t.Fatalf("ReleaseFromStopped(term=2) must be refused when witness fence floor is 2")
+	}
+	clock.Set(mustParseTime(t, "2026-12-06T10:01:00Z"))
+	if perr := eng.ReleaseFromStopped(ctx, ReleaseRequest{
+		NewFenceTerm: 3, IsolationConfirmed: true, ValidClockAndConfig: true, IndeterminateDispositionsOwned: true, OperatorPrincipal: "operator",
+	}); perr != nil {
+		t.Fatalf("ReleaseFromStopped(term=3) after witness fence advance failed: %v", perr)
+	}
+	// Subsequent write at term 3 commits cleanly!
+	if _, perr := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 3, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-post-release-term3", RunKind: "goal", BeadID: testBeadID,
+	}); perr != nil {
+		t.Fatalf("post-release term=3 commit failed: %v", perr)
+	}
+}
+
+type failCommitAfterFnStore struct {
+	inner     *MemoryStore
+	failOnce  atomic.Bool
+	commitErr error
+}
+
+func (s *failCommitAfterFnStore) Snapshot() *StateSnapshot { return s.inner.Snapshot() }
+func (s *failCommitAfterFnStore) RunTx(ctx context.Context, fn func(tx StoreTx) error) error {
+	if s.failOnce.Load() {
+		before := s.inner.Snapshot()
+		working := before.Clone()
+		tx := NewMemTx(working)
+		if err := fn(tx); err != nil {
+			return err
+		}
+		// Only inject the storage COMMIT failure on a mutating commit where
+		// sealTxWithWitness already advanced CommitPos (not on read-only barrier checks).
+		if tx.Snapshot().Meta.CommitPos > before.Meta.CommitPos && s.failOnce.CompareAndSwap(true, false) {
+			return s.commitErr
+		}
+		if tx.Snapshot().Equal(before) {
+			return nil
+		}
+		return s.inner.RunTx(ctx, func(itx StoreTx) error {
+			itx.ReplaceSnapshot(tx.Snapshot())
+			return nil
+		})
+	}
+	return s.inner.RunTx(ctx, fn)
+}
+
+func TestStorageCommitFailureAfterWitnessSealEntersStoppedBarrier(t *testing.T) {
+	ctx := context.Background()
+	now := mustParseTime(t, "2026-12-06T10:00:00Z")
+	snap := NewStateSnapshot(InstallationMeta{
+		InstallationID:    testInstallID,
+		HistoryLineage:    testInstallID,
+		Mode:              AuthorityGradeAuthoritativeV2,
+		MinVersion:        ProtocolVersion,
+		Epoch:             1,
+		FenceTerm:         1,
+		Barrier:           BarrierActive,
+		LastTimeHighWater: now,
+	})
+	snap.Beads[testBeadID] = defaultTaskBead(testBeadID, BeadStatusOpen)
+	mem := NewMemoryStore(snap)
+	faultStore := &failCommitAfterFnStore{inner: mem, commitErr: errors.New("simulated SQL COMMIT I/O failure")}
+	witness, err := NewInMemoryWitness(snap)
+	if err != nil {
+		t.Fatalf("NewInMemoryWitness: %v", err)
+	}
+	eng, err := NewEngine(EngineConfig{}, faultStore, witness, NewFixedClock(now))
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Commit 1 succeeds (establishes an idempotency record).
+	if _, perr := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-replay-probe", RunKind: "goal", BeadID: testBeadID,
+	}); perr != nil {
+		t.Fatalf("commit 1: %v", perr)
+	}
+
+	// Commit 2 seals witness (advancing witness to pos=2) and then fails storage COMMIT!
+	faultStore.failOnce.Store(true)
+	_, perrFail := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-commit-fail", RunKind: "goal", BeadID: testBeadID,
+	})
+	if perrFail == nil || perrFail.Code != CodeUnavailable {
+		t.Fatalf("expected 503 unavailable on storage commit failure, got %v", perrFail)
+	}
+
+	// Storage MUST now be in STOPPED barrier and subsequent idempotency replays MUST fail closed with 503 unavailable!
+	if mem.Snapshot().Meta.Barrier != BarrierStopped {
+		t.Fatalf("expected storage barrier=stopped after post-witness commit failure, got %s", mem.Snapshot().Meta.Barrier)
+	}
+	if _, perrReplay := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-replay-probe", RunKind: "goal", BeadID: testBeadID,
+	}); perrReplay == nil || perrReplay.Code != CodeUnavailable {
+		t.Fatalf("idempotency replay on diverged storage must fail closed 503 unavailable, got %v", perrReplay)
+	}
+	_ = time.Second
 }

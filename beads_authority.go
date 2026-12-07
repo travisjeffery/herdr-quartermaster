@@ -21,7 +21,8 @@ import (
 // across all five active statuses (open, in_progress, blocked, needs_me, paused).
 
 // DoltAuthoritySchemaStatements defines the single-authority storage tables and
-// the storage-owner BEFORE UPDATE close guard on issues.
+// the storage-owner BEFORE UPDATE and BEFORE INSERT close guards on issues.
+// DROP TRIGGER IF EXISTS makes EnsureSchema idempotent across repeated runs.
 var DoltAuthoritySchemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS wait_authority_state (
 		installation_id VARCHAR(128) NOT NULL PRIMARY KEY,
@@ -50,10 +51,19 @@ var DoltAuthoritySchemaStatements = []string{
 		eval_state VARCHAR(32) NOT NULL,
 		write_stamp VARCHAR(128) NOT NULL
 	)`,
+	`DROP TRIGGER IF EXISTS trg_wait_authority_guard_close`,
 	`CREATE TRIGGER trg_wait_authority_guard_close BEFORE UPDATE ON issues FOR EACH ROW BEGIN
 		IF NEW.status = 'closed' AND OLD.status IN ('open', 'in_progress', 'blocked', 'needs_me', 'paused') THEN
 			IF NOT EXISTS (SELECT 1 FROM wait_authority_close_guard g WHERE g.bead_id = NEW.id) THEN
 				SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'wait_authority: direct non-closed -> closed transition forbidden outside ApplyWait';
+			END IF;
+		END IF;
+	END`,
+	`DROP TRIGGER IF EXISTS trg_wait_authority_guard_insert_closed`,
+	`CREATE TRIGGER trg_wait_authority_guard_insert_closed BEFORE INSERT ON issues FOR EACH ROW BEGIN
+		IF NEW.status = 'closed' THEN
+			IF NOT EXISTS (SELECT 1 FROM wait_authority_close_guard g WHERE g.bead_id = NEW.id) THEN
+				SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'wait_authority: direct closed insert forbidden outside ApplyWait';
 			END IF;
 		END IF;
 	END`,
@@ -138,15 +148,57 @@ func (s *DoltAuthorityStore) SeedSnapshot(ctx context.Context, snap *waitauthori
 			return err
 		}
 		for _, b := range snap.Beads {
-			iq := fmt.Sprintf(
-				"REPLACE INTO issues (id, status, issue_type, close_reason) VALUES (%s, %s, %s, %s)",
-				sqlQuote(b.BeadID),
-				sqlQuote(string(b.Status)),
-				sqlQuote(string(b.Kind)),
-				sqlQuote(b.CloseReason),
-			)
-			if _, err := conn.exec(iq); err != nil {
+			existingRows, err := conn.query("SELECT status FROM issues WHERE id = " + sqlQuote(b.BeadID) + " LIMIT 1")
+			if err != nil {
 				return err
+			}
+			needsGuard := b.Status == waitauthority.BeadStatusClosed
+			if needsGuard {
+				stamp := fmt.Sprintf("aw-seed:%s:%d:%d", snap.Meta.InstallationID, snap.Meta.FenceTerm, snap.Meta.CommitPos)
+				guardSQL := fmt.Sprintf(
+					"REPLACE INTO wait_authority_close_guard (bead_id, incarnation, fence_term, commit_pos, eval_state, write_stamp) VALUES (%s, %d, %d, %d, %s, %s)",
+					sqlQuote(b.BeadID),
+					b.Incarnation,
+					snap.Meta.FenceTerm,
+					snap.Meta.CommitPos,
+					sqlQuote(string(b.LastCloseEvalState)),
+					sqlQuote(stamp),
+				)
+				if _, err := conn.exec(guardSQL); err != nil {
+					return err
+				}
+			}
+			if len(existingRows) > 0 {
+				// Preserve all existing Beads issue columns (title, description,
+				// design, acceptance_criteria, notes, assignee, priority, etc.).
+				updSQL := fmt.Sprintf(
+					"UPDATE issues SET status = %s, close_reason = %s WHERE id = %s",
+					sqlQuote(string(b.Status)),
+					sqlQuote(b.CloseReason),
+					sqlQuote(b.BeadID),
+				)
+				if _, err := conn.exec(updSQL); err != nil {
+					return err
+				}
+			} else {
+				// Populate all NOT NULL non-defaulted columns of real Beads issues tables.
+				insSQL := fmt.Sprintf(
+					"INSERT INTO issues (id, title, description, design, acceptance_criteria, notes, status, issue_type, close_reason) VALUES (%s, %s, '', '', '', '', %s, %s, %s)",
+					sqlQuote(b.BeadID),
+					sqlQuote(b.BeadID),
+					sqlQuote(string(b.Status)),
+					sqlQuote(string(b.Kind)),
+					sqlQuote(b.CloseReason),
+				)
+				if _, err := conn.exec(insSQL); err != nil {
+					return err
+				}
+			}
+			if needsGuard {
+				delSQL := "DELETE FROM wait_authority_close_guard WHERE bead_id = " + sqlQuote(b.BeadID)
+				if _, err := conn.exec(delSQL); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -218,8 +270,9 @@ func (s *DoltAuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority
 	}
 
 	// For any bead transitioning non-closed -> closed inside this ApplyWait tx,
-	// register its fenced close-guard stamp BEFORE updating issues.status so
-	// the storage-owner trigger permits ONLY ApplyWait-authorized closes.
+	// register a single-use fenced close-guard token BEFORE updating issues.status
+	// and DELETE it immediately after the authorized UPDATE inside the same tx
+	// before COMMIT so external reopens can never inherit a stale bypass token.
 	for id, afterBead := range after.Beads {
 		prevBead := before.Beads[id]
 		if afterBead.Status == waitauthority.BeadStatusClosed && (prevBead == nil || prevBead.Status != waitauthority.BeadStatusClosed) {
@@ -246,14 +299,12 @@ func (s *DoltAuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority
 				_ = conn.rollback()
 				return err
 			}
-		} else if prevBead != nil && prevBead.Status != afterBead.Status {
-			if prevBead.Status == waitauthority.BeadStatusClosed {
-				delSQL := "DELETE FROM wait_authority_close_guard WHERE bead_id = " + sqlQuote(afterBead.BeadID)
-				if _, err := conn.exec(delSQL); err != nil {
-					_ = conn.rollback()
-					return err
-				}
+			delSQL := "DELETE FROM wait_authority_close_guard WHERE bead_id = " + sqlQuote(afterBead.BeadID)
+			if _, err := conn.exec(delSQL); err != nil {
+				_ = conn.rollback()
+				return err
 			}
+		} else if prevBead != nil && prevBead.Status != afterBead.Status {
 			updSQL := fmt.Sprintf(
 				"UPDATE issues SET status = %s WHERE id = %s",
 				sqlQuote(string(afterBead.Status)),
@@ -322,6 +373,23 @@ func (s *DoltAuthorityStore) AttemptRawSQLClose(ctx context.Context, beadID stri
 	}
 	defer conn.Close()
 	_, err = conn.exec("UPDATE issues SET status = 'closed', close_reason = 'raw bypass' WHERE id = " + sqlQuote(beadID))
+	return err
+}
+
+// AttemptRawSQLInsertClosed executes a raw INSERT INTO issues with status='closed'
+// outside ApplyWait to verify that trg_wait_authority_guard_insert_closed blocks
+// direct closed-row insertion bypasses.
+func (s *DoltAuthorityStore) AttemptRawSQLInsertClosed(ctx context.Context, beadID string) error {
+	conn, err := dialMySQL(ctx, s.cfg)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.exec(fmt.Sprintf(
+		"INSERT INTO issues (id, title, description, design, acceptance_criteria, notes, status, issue_type, close_reason) VALUES (%s, %s, '', '', '', '', 'closed', 'task', 'raw insert bypass')",
+		sqlQuote(beadID),
+		sqlQuote(beadID),
+	))
 	return err
 }
 
