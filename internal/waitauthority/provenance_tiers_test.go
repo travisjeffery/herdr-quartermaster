@@ -937,3 +937,263 @@ func TestSharedRemoteDeviceNeverPromotesTierAAndEnforcesEffectiveTierProjection(
 		t.Fatalf("downgraded shared-device human_eval must return MinimalCarrierAckEval without HasRichReadGrant, got %T", respEval.WireResponse)
 	}
 }
+
+func TestB1CommandReportDispositionAndTimestampBinding(t *testing.T) {
+	ctx := context.Background()
+	now := mustParseTime(t, "2026-12-06T10:00:00Z")
+	cust := CustodyConfig{
+		MechanismB1Configured: true,
+		ConfiguredOperatorUID: 1000,
+		WorkerUIDs:            []uint32{2000},
+		B1Sockets: map[CapabilityScope]B1SocketConfig{
+			ScopeHumanCommandReport: {
+				Scope:             ScopeHumanCommandReport,
+				OperatorChannelID: "op-socket-cmd-uid-1000",
+				SocketPath:        "/run/waitauthority/op-cmd.sock",
+				Mode:              0o600,
+				OperatorName:      "operator",
+			},
+		},
+	}
+	eng, store, _, _, _ := newTestEngineWithBeads(t, cust, now, defaultTaskBead(testBeadID, BeadStatusOpen))
+	cmdDig := "sha256:21be59917325447596eeedaa57bca3544cfe2598eff80ba9f0595656718da7fc"
+	if _, perr := eng.RegisterObligation(ctx, RegisterObligationRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), ObligationID: "obl-223344556677",
+		BeadID: testBeadID, Issuer: "coordinator", CommandDigest: cmdDig,
+	}); perr != nil {
+		t.Fatalf("RegisterObligation: %v", perr)
+	}
+
+	b1CmdIngress := IngressContext{
+		Authenticated: true, PrincipalID: "operator:peercred", LookupEntitled: true,
+		OperatorDiagnosticEntitled: true, IngressMechanism: MechOperatorSocket,
+		SocketScope: ScopeHumanCommandReport, SocketMode: 0o600,
+		HasKernelPeerCred: true, KernelPeerUID: 1000,
+	}
+	outDig := "sha256:a33359a633cec87ca63ae8fd0c8e9e9a3485303ab1d11f76c46a1f2ff0388cc7"
+	t1 := mustParseTime(t, "2026-12-06T10:00:00Z")
+	t2 := mustParseTime(t, "2026-12-06T10:01:00Z")
+
+	// Empty CommandDisposition MUST be refused at IssueChallenge!
+	if _, errEmpty := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: b1CmdIngress, Scope: ScopeHumanCommandReport,
+		ObligationID: "obl-223344556677", ObligationVersion: 1,
+		ReportedOutcomeDigest: outDig, HumanReportedAt: &t1,
+	}); errEmpty == nil || errEmpty.Code != CodeInvalidRequest || errorDetailsMap(t, errEmpty)["reason"] != "invalid_disposition" {
+		t.Fatalf("empty CommandDisposition must refuse 400 invalid_disposition, got %v", errEmpty)
+	}
+
+	// Issue B1 challenge frozen with disposition="abandoned" and human_reported_at=t1.
+	chg, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: b1CmdIngress, Scope: ScopeHumanCommandReport,
+		ObligationID: "obl-223344556677", ObligationVersion: 1,
+		CommandDisposition: "abandoned", ReportedOutcomeDigest: outDig, HumanReportedAt: &t1,
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge B1 abandoned: %v", perr)
+	}
+	snapBefore := store.Snapshot()
+
+	// Swapping disposition to "resolved" MUST refuse 403 operator_proof_payload_mismatch!
+	if _, errDisp := eng.CommitCommandReport(ctx, CommitCommandReportRequest{
+		FenceTerm: 1, Ingress: b1CmdIngress,
+		ObligationID: "obl-223344556677", ObligationVersion: 1,
+		ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+		Disposition: "resolved", ReportedOutcomeDigest: outDig, HumanReportedAt: t1,
+	}); errDisp == nil || errDisp.Code != CodeNotAuthorized || errorDetailsMap(t, errDisp)["reason"] != "operator_proof_payload_mismatch" {
+		t.Fatalf("B1 swapped disposition must refuse 403 operator_proof_payload_mismatch, got %v", errDisp)
+	}
+
+	// Swapping HumanReportedAt to t2 MUST refuse 403 operator_proof_payload_mismatch!
+	if _, errTS := eng.CommitCommandReport(ctx, CommitCommandReportRequest{
+		FenceTerm: 1, Ingress: b1CmdIngress,
+		ObligationID: "obl-223344556677", ObligationVersion: 1,
+		ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+		Disposition: "abandoned", ReportedOutcomeDigest: outDig, HumanReportedAt: t2,
+	}); errTS == nil || errTS.Code != CodeNotAuthorized || errorDetailsMap(t, errTS)["reason"] != "operator_proof_payload_mismatch" {
+		t.Fatalf("B1 swapped HumanReportedAt must refuse 403 operator_proof_payload_mismatch, got %v", errTS)
+	}
+	if !store.Snapshot().Equal(snapBefore) {
+		t.Fatalf("rejected B1 command report mismatches must leave challenge unspent and obligation pending")
+	}
+
+	// Exact frozen disposition + HumanReportedAt succeeds cleanly as ObligationAbandoned!
+	resp, perr := eng.CommitCommandReport(ctx, CommitCommandReportRequest{
+		FenceTerm: 1, Ingress: b1CmdIngress,
+		ObligationID: "obl-223344556677", ObligationVersion: 1,
+		ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+		Disposition: "abandoned", ReportedOutcomeDigest: outDig, HumanReportedAt: t1,
+	})
+	if perr != nil || resp.Obligation.State != ObligationAbandoned {
+		t.Fatalf("exact B1 abandoned commit failed: resp=%+v err=%v", resp, perr)
+	}
+}
+
+func TestB2OperatorDeviceEvalSeparationAndMechTapDeviceBinding(t *testing.T) {
+	ctx := context.Background()
+	now := mustParseTime(t, "2026-12-06T10:00:00Z")
+	cust := CustodyConfig{
+		RemoteDevices: map[string]RemoteDeviceConfig{
+			"dev-eval-1": {
+				DeviceID:                  "dev-eval-1",
+				OperatorName:              "operator",
+				TailnetWhoisMatched:       true,
+				FC2SelfHostExcluded:       true,
+				ExclusiveNonAgentEndpoint: true,
+				AllowedScopes:             []CapabilityScope{ScopeHumanEval},
+			},
+			"dev-eval-2": {
+				DeviceID:                  "dev-eval-2",
+				OperatorName:              "operator",
+				TailnetWhoisMatched:       true,
+				FC2SelfHostExcluded:       true,
+				ExclusiveNonAgentEndpoint: true,
+				AllowedScopes:             []CapabilityScope{ScopeHumanEval},
+			},
+			"dev-tap-1": {
+				DeviceID:                  "dev-tap-1",
+				OperatorName:              "operator",
+				TailnetWhoisMatched:       true,
+				FC2SelfHostExcluded:       true,
+				ExclusiveNonAgentEndpoint: true,
+				AllowedScopes:             []CapabilityScope{ScopeHumanChoice},
+			},
+			"dev-tap-2": {
+				DeviceID:                  "dev-tap-2",
+				OperatorName:              "operator",
+				TailnetWhoisMatched:       true,
+				FC2SelfHostExcluded:       true,
+				ExclusiveNonAgentEndpoint: true,
+				AllowedScopes:             []CapabilityScope{ScopeHumanChoice},
+			},
+		},
+	}
+
+	bEval := universeVBead("work-eval", BeadStatusOpen)
+	bChoice := defaultTaskBead("work-choice", BeadStatusOpen)
+	eng, store, _, _, _ := newTestEngineWithBeads(t, cust, now, bEval, bChoice)
+
+	// 1. MechTap MUST be rejected on ScopeHumanEval (both IssueChallenge and CloseBead)!
+	tapEvalIngress := IngressContext{
+		Authenticated: true, PrincipalID: "tap:dev-eval-1", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+		IngressMechanism: MechTap, RemoteDeviceID: "dev-eval-1",
+		RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+	}
+	store.ResetProtectedLookups()
+	_, errTapEvalIss := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tapEvalIngress, Scope: ScopeHumanEval, BeadID: "work-eval",
+	})
+	assertGenericSanitized403(t, errTapEvalIss)
+	_, errTapEvalClose := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: tapEvalIngress, Mode: CloseModeDirectHumanEval, BeadID: "work-eval",
+	})
+	assertGenericSanitized403(t, errTapEvalClose)
+	if store.TotalProtectedLookups() != 0 {
+		t.Fatalf("MechTap on human_eval must fail pre-lookup (protected_lookups==0)")
+	}
+
+	// 2. Dedicated B2 MechOperatorDevice works end-to-end on ScopeHumanEval (including empty OperatorChannelID fallback),
+	// and a second device sharing an OperatorChannelID CANNOT cross-consume its challenge!
+	b2Dev1 := IngressContext{
+		Authenticated: true, PrincipalID: "opdev:dev-eval-1", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+		IngressMechanism: MechOperatorDevice, OperatorChannelID: "shared-eval-chan", RemoteDeviceID: "dev-eval-1",
+		RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+	}
+	b2Dev2 := b2Dev1
+	b2Dev2.PrincipalID = "opdev:dev-eval-2"
+	b2Dev2.RemoteDeviceID = "dev-eval-2"
+
+	chgEval, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: b2Dev1, Scope: ScopeHumanEval, BeadID: "work-eval",
+	})
+	if perr != nil || chgEval.DeviceID != "dev-eval-1" || chgEval.ChannelMechanism != MechOperatorDevice {
+		t.Fatalf("IssueChallenge B2 operator_device: chg=%+v err=%v", chgEval, perr)
+	}
+	// Cross-device consumption by dev-eval-2 sharing "shared-eval-chan" MUST refuse!
+	if _, errCrossEval := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: b2Dev2, Mode: CloseModeDirectHumanEval, BeadID: "work-eval",
+		EvalChallengeID: chgEval.ChallengeID, EvalNonce: chgEval.Nonce,
+		EvaluatedDeliverableDigest: bEval.DeliverableDigest, EvaluatedEvidenceBundleDigest: bEval.EvidenceBundleDigest,
+	}); errCrossEval == nil || errCrossEval.Code != CodeNotAuthorized {
+		t.Fatalf("cross-device B2 human_eval must fail 403, got %v", errCrossEval)
+	}
+	// Same device dev-eval-1 commits cleanly with ViaOperatorDevice!
+	respEval, perr := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: b2Dev1, Mode: CloseModeDirectHumanEval, BeadID: "work-eval",
+		EvalChallengeID: chgEval.ChallengeID, EvalNonce: chgEval.Nonce,
+		EvaluatedDeliverableDigest: bEval.DeliverableDigest, EvaluatedEvidenceBundleDigest: bEval.EvidenceBundleDigest,
+	})
+	if perr != nil {
+		t.Fatalf("B2 operator_device close failed: err=%v", perr)
+	}
+	evalRec, ok := respEval.StoredRecord.(DirectHumanEvalCloseRecord)
+	if !ok || evalRec.Authorization.Evaluator == nil || evalRec.Authorization.Evaluator.Attestation.Via != ViaOperatorDevice {
+		t.Fatalf("B2 operator_device close must record ViaOperatorDevice, got %+v", respEval.StoredRecord)
+	}
+
+	// Verify empty OperatorChannelID fallback to RemoteDeviceID works cleanly for B2 operator_device!
+	bEval2 := universeVBead("work-eval-fallback", BeadStatusOpen)
+	engFB, _, _, _, _ := newTestEngineWithBeads(t, cust, now, bEval2)
+	b2Fallback := IngressContext{
+		Authenticated: true, PrincipalID: "opdev:dev-eval-1", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+		IngressMechanism: MechOperatorDevice, RemoteDeviceID: "dev-eval-1",
+		RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+	}
+	chgFB, perr := engFB.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: b2Fallback, Scope: ScopeHumanEval, BeadID: "work-eval-fallback",
+	})
+	if perr != nil || chgFB.OperatorChannelID != "dev-eval-1" {
+		t.Fatalf("B2 fallback IssueChallenge: chg=%+v err=%v", chgFB, perr)
+	}
+	if _, perr := engFB.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: b2Fallback, Mode: CloseModeDirectHumanEval, BeadID: "work-eval-fallback",
+		EvalChallengeID: chgFB.ChallengeID, EvalNonce: chgFB.Nonce,
+		EvaluatedDeliverableDigest: bEval2.DeliverableDigest, EvaluatedEvidenceBundleDigest: bEval2.EvidenceBundleDigest,
+	}); perr != nil {
+		t.Fatalf("B2 fallback CloseBead failed: %v", perr)
+	}
+
+	// 3. Two exclusive MechTap devices sharing OperatorChannelID CANNOT cross-consume human_choice challenges!
+	exp := now.Add(time.Hour)
+	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), DecisionID: "dec-1234567890ab", Rev: 1,
+		BeadID: "work-choice", TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: true, Class: 5,
+	}); perr != nil {
+		t.Fatalf("PublishDecision choice: %v", perr)
+	}
+	tap1 := IngressContext{
+		Authenticated: true, PrincipalID: "tap:dev-tap-1", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+		IngressMechanism: MechTap, OperatorChannelID: "shared-tap-chan", RemoteDeviceID: "dev-tap-1",
+		RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+	}
+	tap2 := tap1
+	tap2.PrincipalID = "tap:dev-tap-2"
+	tap2.RemoteDeviceID = "dev-tap-2"
+
+	// Caller-spoofed req.DeviceID ("dev-tap-2") MUST be ignored; server binds chg.DeviceID = "dev-tap-1"!
+	chgTap, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tap1, Scope: ScopeHumanChoice,
+		DecisionID: "dec-1234567890ab", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"), DeviceID: "dev-tap-2",
+	})
+	if perr != nil || chgTap.DeviceID != "dev-tap-1" {
+		t.Fatalf("IssueChallenge tap1 must bind server-derived DeviceID=dev-tap-1, got chg=%+v err=%v", chgTap, perr)
+	}
+	if _, errCrossTap := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tap2,
+		DecisionID: "dec-1234567890ab", Rev: 1, ChallengeID: chgTap.ChallengeID, ConfirmNonce: chgTap.Nonce,
+		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+	}); errCrossTap == nil || errCrossTap.Code != CodeNotAuthorized {
+		t.Fatalf("cross-device MechTap must refuse 403, got %v", errCrossTap)
+	}
+	if _, perr := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tap1,
+		DecisionID: "dec-1234567890ab", Rev: 1, ChallengeID: chgTap.ChallengeID, ConfirmNonce: chgTap.Nonce,
+		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+	}); perr != nil {
+		t.Fatalf("matching MechTap device commit failed: %v", perr)
+	}
+}

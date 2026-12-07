@@ -122,15 +122,15 @@ func NewDelegatedCloseDisabledError(taskState BeadStatus) *ProtocolError {
 
 // ValidateDirectStatusTransition enforces the storage-owner close gate against
 // any direct non-closed -> closed transition outside ApplyWait across any
-// non-closed status (case-insensitive).
+// non-closed status (case-insensitive, trimmed).
 func ValidateDirectStatusTransition(from, to BeadStatus, hasApplyWaitStamp bool) *ProtocolError {
-	if !strings.EqualFold(string(to), string(BeadStatusClosed)) {
+	if !strings.EqualFold(strings.TrimSpace(string(to)), string(BeadStatusClosed)) {
 		return nil
 	}
 	if hasApplyWaitStamp {
 		return nil
 	}
-	if !strings.EqualFold(string(from), string(BeadStatusClosed)) {
+	if !strings.EqualFold(strings.TrimSpace(string(from)), string(BeadStatusClosed)) {
 		return NewError(CodeNotAuthorized, map[string]any{
 			"reason":            "direct_close_forbidden",
 			"from_status":       string(from),
@@ -347,6 +347,12 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 	// with byte-identical sanitized public 403 not_authorized (G6(b)).
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
+	}
+
+	// Tap/T2b is strictly barred from Path 1 human_eval (B2 operator_eval devices
+	// must use MechOperatorDevice, never tap/T2b).
+	if req.Ingress.IngressMechanism == MechTap {
+		return nil, GenericNotAuthorizedError("tap_cannot_perform_human_eval")
 	}
 
 	// Check B1 socket peer FIRST before any provisioning or lookup if arriving on socket.
@@ -679,11 +685,21 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 			uid := req.Ingress.KernelPeerUID
 			peerUID = &uid
 
-		case MechTap:
-			dev := e.custody.RemoteDevices[req.Ingress.RemoteDeviceID]
-			attLevel = AttestDevice
-			attVia = ViaTap
-			capKind = "exclusive_remote_device"
+		case MechOperatorDevice:
+			dev, ok := e.custody.RemoteDevices[req.Ingress.RemoteDeviceID]
+			if !ok || !dev.ExclusiveNonAgentEndpoint || !dev.allowsScope(ScopeHumanEval) ||
+				chg.DeviceID == "" || chg.DeviceID != dev.DeviceID {
+				outErr = redactForTier(tier, newOrderedError(
+					CodeNotAuthorized,
+					"Path 1 human_eval refused: remote operator device mismatch.",
+					detailField{Key: "operation_scope", Val: string(ScopeHumanEval)},
+					detailField{Key: "reason", Val: "channel_mechanism_mismatch"},
+				), "channel_mechanism_mismatch")
+				return outErr
+			}
+			attLevel = AttestOperatorCapability
+			attVia = ViaOperatorDevice
+			capKind = "exclusive_remote_operator_device"
 			operatorName = dev.operatorName()
 			did := dev.DeviceID
 			deviceID = &did
@@ -834,8 +850,12 @@ func (e *Engine) resolveHumanEvalIngressChannel(req CloseBeadRequest) (ChannelMe
 		}
 		return MechOperatorSocket, sockCfg.OperatorChannelID, nil
 	}
-	if req.Ingress.RemoteDeviceID != "" {
-		return MechTap, req.Ingress.OperatorChannelID, nil
+	if req.Ingress.IngressMechanism == MechOperatorDevice && req.Ingress.RemoteDeviceID != "" {
+		chID := req.Ingress.OperatorChannelID
+		if chID == "" {
+			chID = req.Ingress.RemoteDeviceID
+		}
+		return MechOperatorDevice, chID, nil
 	}
 	return "", "", newOrderedError(
 		CodeNotAuthorized,

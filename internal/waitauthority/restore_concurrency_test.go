@@ -726,8 +726,9 @@ func TestCommitAgentChoiceStaleIncarnationHoldOptionClassAndUseUntil(t *testing.
 		t.Fatalf("held bead agent choice: expected 409 invalid_transition, got %v", perr)
 	}
 
-	// 4. Stale bead incarnation after ReopenBead refuses CommitAgentChoice (409 decision_revised).
-	engStale, _, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, mustParseTime(t, "2026-12-06T10:30:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+	// 4. ReopenBead terminalizes the prior OPEN decision (409 decision_not_open) and
+	// stale bead incarnation on an OPEN decision refuses CommitAgentChoice (409 decision_revised).
+	engStale, storeStale, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, mustParseTime(t, "2026-12-06T10:30:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
 	_, _ = engStale.PublishDecision(ctx, PublishDecisionRequest{
 		FenceTerm: 1, Ingress: tierCOperatorIngress(""),
 		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, BeadID: testBeadID,
@@ -741,8 +742,18 @@ func TestCommitAgentChoiceStaleIncarnationHoldOptionClassAndUseUntil(t *testing.
 	if _, perr := engStale.CommitAgentChoice(ctx, CommitAgentChoiceRequest{
 		FenceTerm: 1, Ingress: tierCOperatorIngress(""), AgentName: "coord",
 		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, OptionID: "opt-2", StatedClass: 2, AutonomyLevel: 5,
+	}); perr == nil || perr.Code != CodeDecisionNotOpen {
+		t.Fatalf("reopened bead agent choice: expected 409 decision_not_open, got %v", perr)
+	}
+	// Defense-in-depth: even if an OPEN decision has stale BeadIncarnation, CommitAgentChoice refuses 409 decision_revised!
+	snapStaleInc := storeStale.Snapshot()
+	snapStaleInc.Decisions[DecisionKey("dec-8e9f0a1b2c3d", 1)].State = DecisionOpen
+	storeStale.ReplaceStateForFaultInjection(snapStaleInc)
+	if _, perr := engStale.CommitAgentChoice(ctx, CommitAgentChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), AgentName: "coord",
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, OptionID: "opt-2", StatedClass: 2, AutonomyLevel: 5,
 	}); perr == nil || perr.Code != CodeDecisionRevised {
-		t.Fatalf("stale-incarnation agent choice: expected 409 decision_revised, got %v", perr)
+		t.Fatalf("stale-incarnation open decision agent choice: expected 409 decision_revised, got %v", perr)
 	}
 
 	// 5. Valid option opt-2 with sufficient policy ceiling succeeds AND derives finite non-nil UseUntil!
@@ -1167,4 +1178,258 @@ func TestH1_AdmitEffectSlotBinding_UnmaterializedRunAfterConsent_And_ReconcileTr
 	}
 	_ = store
 	_ = clock
+}
+
+func TestSupersedeTargetOwnershipAndCancelInheritance(t *testing.T) {
+	ctx := context.Background()
+	ks := newDeterministicKeySet()
+	now := mustParseTime(t, "2026-12-06T10:10:00Z")
+	eng, store, _, clock, _ := newTestEngineWithBeads(t, newMechanismACustody(ks), now, defaultTaskBead(testBeadID, BeadStatusOpen))
+
+	targetID := "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e"
+	if _, perr := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-own-1",
+		RunKind: "verb", Verb: "MERGE", BeadID: testBeadID, RunIDHint: targetID, HeadSHA: testHeadSHA,
+	}); perr != nil {
+		t.Fatalf("SubmitRun: %v", perr)
+	}
+	exp := mustParseTime(t, "2026-12-06T12:00:00Z")
+	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, BeadID: testBeadID,
+		TargetRef: targetID, OwnedByTargetID: targetID,
+		AuthDigest: "sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449",
+		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "comment_only", HumanOnly: true, Class: 5,
+	}); perr != nil {
+		t.Fatalf("PublishDecision dec@1: %v", perr)
+	}
+
+	// Supersede dec@1 -> dec@2; verify dec@2 inherits OwnedByTargetID and TargetCancelGen!
+	_, canon1, _ := ParseAndValidateDecisionTermsV1([]byte(manifestG8g1Pretty))
+	reason := "Rebased target PR onto updated main; re-present with new head SHA."
+	chgSup, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "supersede",
+		ProposedSuccessorTermsManifest: canon1, ReasonText: reason,
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge supersede: %v", perr)
+	}
+	preSup, _ := (HumanChoiceSigningInput{
+		AuthDigest: "sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449",
+		BeadID:     testBeadID, BeadIncarnation: 1, ChallengeID: chgSup.ChallengeID, ChoiceTag: "none",
+		ConfirmNonce: chgSup.Nonce, DecisionID: "dec-8e9f0a1b2c3d", Disposition: "supersede",
+		ExpiresAt: chgSup.ExpiresAt.UTC().Format(time.RFC3339), HistoryLineage: testInstallID,
+		InstallationID: testInstallID, IssuedAt: chgSup.IssuedAt.UTC().Format(time.RFC3339),
+		OperatorChannelID: "op-signer-key-1", ReasonDigest: strPtr(SHA256Digest([]byte(reason))),
+		Rev: 1, SuccessorTermsDigest: strPtr(SHA256Digest(canon1)), TargetRef: targetID,
+	}).ValidateAndBuildPreimage()
+	clock.Set(now.Add(time.Minute))
+	respSup, perr := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, ChallengeID: chgSup.ChallengeID, ConfirmNonce: chgSup.Nonce,
+		Disposition: "supersede", SuccessorTermsManifestRaw: canon1, ReasonText: reason,
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(ks.choicePriv, preSup)},
+	})
+	if perr != nil {
+		t.Fatalf("CommitHumanChoice supersede: %v", perr)
+	}
+	if respSup.Successor == nil || respSup.Successor.OwnedByTargetID != targetID {
+		t.Fatalf("superseded dec@2 must inherit OwnedByTargetID=%s, got %+v", targetID, respSup.Successor)
+	}
+
+	// Issue a challenge on dec@2 BEFORE canceling T, then cancel T!
+	chgAns, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 2, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge dec@2: %v", perr)
+	}
+	if _, perr := eng.CancelObject(ctx, CancelObjectRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetKind: ObjectRun,
+		TargetID: targetID, BeadID: testBeadID, IdempotencyKey: "k-cancel-t1", Reason: "cancel target",
+	}); perr != nil {
+		t.Fatalf("CancelObject(T): %v", perr)
+	}
+	snapAfterCancel := store.Snapshot()
+	if snapAfterCancel.Decisions[DecisionKey("dec-8e9f0a1b2c3d", 2)].State != DecisionTargetCanceled {
+		t.Fatalf("CancelObject(T) must mark superseded dec@2 target_canceled, got %s", snapAfterCancel.Decisions[DecisionKey("dec-8e9f0a1b2c3d", 2)].State)
+	}
+	if snapAfterCancel.Beads[testBeadID].ActiveDecisionID != "" {
+		t.Fatalf("CancelObject(T) must clear ActiveDecisionID, got %q", snapAfterCancel.Beads[testBeadID].ActiveDecisionID)
+	}
+	// Answering dec@2 after target cancel MUST fail closed!
+	preAns, _ := (HumanChoiceSigningInput{
+		AuthDigest: respSup.Successor.AuthDigest, BeadID: testBeadID, BeadIncarnation: 1,
+		ChallengeID: chgAns.ChallengeID, ChoiceTag: "option", ConfirmNonce: chgAns.Nonce,
+		DecisionID: "dec-8e9f0a1b2c3d", Disposition: "answer",
+		ExpiresAt: chgAns.ExpiresAt.UTC().Format(time.RFC3339), HistoryLineage: testInstallID,
+		InstallationID: testInstallID, IssuedAt: chgAns.IssuedAt.UTC().Format(time.RFC3339),
+		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
+		Rev: 2, TargetRef: targetID,
+	}).ValidateAndBuildPreimage()
+	if _, errAns := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 2, ChallengeID: chgAns.ChallengeID, ConfirmNonce: chgAns.Nonce,
+		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(ks.choicePriv, preAns)},
+	}); errAns == nil || errAns.Code != CodeDecisionNotOpen {
+		t.Fatalf("CommitHumanChoice on target-canceled dec@2 must fail 409 decision_not_open, got %v", errAns)
+	}
+	// PublishDecision targeting canceled target T MUST refuse 409 owning_target_canceled!
+	if _, errPub := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-111122223333", Rev: 1, BeadID: testBeadID,
+		TargetRef: targetID, OwnedByTargetID: targetID,
+		AuthDigest: "sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449",
+		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: true, Class: 5,
+	}); errPub == nil || errPub.Code != CodeInvalidTransition || errorDetailsMap(t, errPub)["reason"] != "owning_target_canceled" {
+		t.Fatalf("PublishDecision on canceled target must fail 409 owning_target_canceled, got %v", errPub)
+	}
+}
+
+func TestAdmitEffectSlotRejectsEmptyHeadSHAAndManifestHeadDrift(t *testing.T) {
+	ctx := context.Background()
+	ks := newDeterministicKeySet()
+	now := mustParseTime(t, "2026-12-06T10:10:00Z")
+	eng, _, _, _, _ := newTestEngineWithBeads(t, newMechanismACustody(ks), now, defaultTaskBead(testBeadID, BeadStatusOpen))
+
+	m1, canon1, _ := ParseAndValidateDecisionTermsV1([]byte(manifestG8g1Pretty))
+	targetID := "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e"
+	// Submit target with EMPTY target.HeadSHA so manifest target_head_sha alone still enforces head binding!
+	if _, perr := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-empty-head-1",
+		RunKind: "verb", Verb: "MERGE", BeadID: testBeadID, RunIDHint: targetID, HeadSHA: "",
+	}); perr != nil {
+		t.Fatalf("SubmitRun: %v", perr)
+	}
+	exp := mustParseTime(t, "2026-12-06T12:00:00Z")
+	useCap := mustParseTime(t, "2026-12-06T13:00:00Z")
+	dec, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, BeadID: testBeadID, TargetRef: targetID,
+		CanonicalTermsBytes: canon1, Terms: m1, ExpiresAt: &exp, AbsoluteUseUntilCap: &useCap,
+		OwnerActor: "coordinator", AllowedTextMode: "comment_only", HumanOnly: true, Class: 5,
+	})
+	if perr != nil {
+		t.Fatalf("PublishDecision: %v", perr)
+	}
+	chg, _ := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: dec.DecisionID, Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	pre, _ := (HumanChoiceSigningInput{
+		AuthDigest: dec.AuthDigest, BeadID: testBeadID, BeadIncarnation: 1,
+		ChallengeID: chg.ChallengeID, ChoiceTag: "option", ConfirmNonce: chg.Nonce,
+		DecisionID: dec.DecisionID, Disposition: "answer",
+		ExpiresAt: chg.ExpiresAt.UTC().Format(time.RFC3339), HistoryLineage: testInstallID,
+		InstallationID: testInstallID, IssuedAt: chg.IssuedAt.UTC().Format(time.RFC3339),
+		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
+		Rev: 1, TargetRef: targetID,
+	}).ValidateAndBuildPreimage()
+	ans, perr := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: dec.DecisionID, Rev: 1, ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(ks.choicePriv, pre)},
+	})
+	if perr != nil {
+		t.Fatalf("CommitHumanChoice: %v", perr)
+	}
+
+	// Empty CurrentHeadSHA MUST be refused against frozen manifest target_head_sha!
+	if _, errEmpty := eng.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-merge-1", ReceiptID: ans.Receipt.ReceiptID, Attempt: 1,
+		Kind: "github.pr.merge", CurrentHeadSHA: "", SinkFenceable: true,
+	}); errEmpty == nil || errEmpty.Code != CodeInvalidTransition || errorDetailsMap(t, errEmpty)["reason"] != "head_sha_drifted" {
+		t.Fatalf("empty CurrentHeadSHA must refuse 409 head_sha_drifted, got %v", errEmpty)
+	}
+	// Wrong CurrentHeadSHA MUST be refused!
+	if _, errWrong := eng.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-merge-1", ReceiptID: ans.Receipt.ReceiptID, Attempt: 1,
+		Kind: "github.pr.merge", CurrentHeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SinkFenceable: true,
+	}); errWrong == nil || errWrong.Code != CodeInvalidTransition || errorDetailsMap(t, errWrong)["reason"] != "head_sha_drifted" {
+		t.Fatalf("wrong CurrentHeadSHA must refuse 409 head_sha_drifted, got %v", errWrong)
+	}
+	// Exact matching CurrentHeadSHA succeeds!
+	if _, perr := eng.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-merge-1", ReceiptID: ans.Receipt.ReceiptID, Attempt: 1,
+		Kind: "github.pr.merge", CurrentHeadSHA: testHeadSHA, SinkFenceable: true,
+	}); perr != nil {
+		t.Fatalf("exact matching CurrentHeadSHA failed: %v", perr)
+	}
+}
+
+func TestReopenBeadTerminalizesOpenDecisionWithoutDeadlock(t *testing.T) {
+	ctx := context.Background()
+	now := mustParseTime(t, "2026-12-06T10:00:00Z")
+	b := universeVBead(testBeadID, BeadStatusOpen)
+	eng, store, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, now, b)
+
+	exp := now.Add(time.Hour)
+	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), DecisionID: "dec-1234567890ab", Rev: 1,
+		BeadID: testBeadID, TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: false, Class: 3,
+	}); perr != nil {
+		t.Fatalf("PublishDecision inc1: %v", perr)
+	}
+
+	// ReopenBead while dec-1234567890ab@1 is OPEN MUST terminalize it and clear ActiveDecisionID!
+	reopened, perr := eng.ReopenBead(ctx, ReopenBeadRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), BeadID: testBeadID,
+		NewStatus: BeadStatusOpen, Reason: "reopened for rework",
+	})
+	if perr != nil || reopened.Incarnation != 2 || reopened.ActiveDecisionID != "" {
+		t.Fatalf("ReopenBead failed: %+v err=%v", reopened, perr)
+	}
+	if store.Snapshot().Decisions[DecisionKey("dec-1234567890ab", 1)].State != DecisionTargetCanceled {
+		t.Fatalf("reopen must terminalize prior OPEN decision, got %s", store.Snapshot().Decisions[DecisionKey("dec-1234567890ab", 1)].State)
+	}
+
+	// Publishing a fresh decision on incarnation 2 succeeds (NO decision_already_open deadlock)!
+	dec2, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), DecisionID: "dec-2234567890ab", Rev: 1,
+		BeadID: testBeadID, TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: false, Class: 3,
+	})
+	if perr != nil || dec2.BeadIncarnation != 2 {
+		t.Fatalf("PublishDecision on reopened bead failed: dec=%+v err=%v", dec2, perr)
+	}
+
+	// Reopen once more (incarnation 3) and close directly via standalone verifier (NO open_decision_present deadlock)!
+	if _, perr := eng.ReopenBead(ctx, ReopenBeadRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), BeadID: testBeadID,
+		NewStatus: BeadStatusOpen, Reason: "ready to close cleanly",
+	}); perr != nil {
+		t.Fatalf("second ReopenBead: %v", perr)
+	}
+	bundle := b.EvidenceBundleDigest
+	ctxDig := b.VerifierContextHash
+	if _, perr := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), Mode: CloseModeStandaloneVerifier,
+		WriterKind: "worker", BeadID: testBeadID, AutonomyLevel: 5,
+		CandidateVerdict: &CandidateVerdictInput{
+			VerdictID: "vrd-reopen-close-01", Backend: "agy", Mode: "live-readonly", Verdict: "pass",
+			EvaluatedCriteria:             makeCompletePassCriteria(bundle, ctxDig),
+			EvaluatedDeliverableDigest:    b.DeliverableDigest,
+			EvaluatedEvidenceBundleDigest: bundle,
+			VerifierContextDigest:         ctxDig,
+			EvaluatedAt:                   now, FreshnessUntil: now.Add(time.Hour),
+		},
+	}); perr != nil {
+		t.Fatalf("CloseBead after ReopenBead must not deadlock on prior open decision: %v", perr)
+	}
 }

@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,7 +57,7 @@ var DoltAuthoritySchemaStatements = []string{
 	)`,
 	`DROP TRIGGER IF EXISTS trg_wait_authority_guard_close`,
 	`CREATE TRIGGER trg_wait_authority_guard_close BEFORE UPDATE ON issues FOR EACH ROW BEGIN
-		IF LOWER(NEW.status) = 'closed' AND (OLD.status IS NULL OR LOWER(OLD.status) <> 'closed') THEN
+		IF TRIM(LOWER(NEW.status)) = 'closed' AND (OLD.status IS NULL OR TRIM(LOWER(OLD.status)) <> 'closed') THEN
 			IF NOT EXISTS (SELECT 1 FROM wait_authority_close_guard g WHERE g.bead_id = NEW.id) THEN
 				SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'wait_authority: direct non-closed -> closed transition forbidden outside ApplyWait';
 			END IF;
@@ -62,7 +65,7 @@ var DoltAuthoritySchemaStatements = []string{
 	END`,
 	`DROP TRIGGER IF EXISTS trg_wait_authority_guard_insert_closed`,
 	`CREATE TRIGGER trg_wait_authority_guard_insert_closed BEFORE INSERT ON issues FOR EACH ROW BEGIN
-		IF LOWER(NEW.status) = 'closed' THEN
+		IF TRIM(LOWER(NEW.status)) = 'closed' THEN
 			IF NOT EXISTS (SELECT 1 FROM wait_authority_close_guard g WHERE g.bead_id = NEW.id) THEN
 				SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'wait_authority: direct closed insert forbidden outside ApplyWait';
 			END IF;
@@ -71,11 +74,49 @@ var DoltAuthoritySchemaStatements = []string{
 }
 
 // DoltAuthorityStore implements waitauthority.StorageBackend over a server-mode
-// Dolt SQL database using pure-Go MySQL protocol 41 transactions.
+// Dolt SQL database using pure-Go MySQL protocol 41 transactions serialized via
+// an in-process mutex, SQL advisory locking (GET_LOCK/RELEASE_LOCK), and
+// commit_pos compare-and-swap validation.
 type DoltAuthorityStore struct {
 	cfg                   mysqlConnConfig
 	installationID        string
+	txMu                  sync.Mutex
 	totalProtectedLookups atomic.Int64
+}
+
+func (s *DoltAuthorityStore) advisoryLockName() string {
+	sum := sha256.Sum256([]byte(s.installationID))
+	return "wa:" + hex.EncodeToString(sum[:16])
+}
+
+func advisoryLockTimeoutSeconds(ctx context.Context) int {
+	const defaultTimeout = 10
+	if dl, ok := ctx.Deadline(); ok {
+		rem := int(time.Until(dl).Seconds())
+		if rem < 1 {
+			return 1
+		}
+		if rem > 30 {
+			return 30
+		}
+		return rem
+	}
+	return defaultTimeout
+}
+
+func (s *DoltAuthorityStore) acquireAdvisoryLock(ctx context.Context, conn *mysqlConn) (func(), error) {
+	lockName := s.advisoryLockName()
+	timeoutSec := advisoryLockTimeoutSeconds(ctx)
+	rows, err := conn.query(fmt.Sprintf("SELECT GET_LOCK(%s, %d)", sqlQuote(lockName), timeoutSec))
+	if err != nil {
+		return nil, fmt.Errorf("acquire dolt authority advisory lock: %w", err)
+	}
+	if len(rows) == 0 || len(rows[0]) == 0 || !rows[0][0].valid || rows[0][0].val != "1" {
+		return nil, fmt.Errorf("acquire dolt authority advisory lock %q timed out or refused", lockName)
+	}
+	return func() {
+		_, _ = conn.query("SELECT RELEASE_LOCK(" + sqlQuote(lockName) + ")")
+	}, nil
 }
 
 // NewDoltAuthorityStore constructs a server-mode DoltAuthorityStore.
@@ -127,11 +168,28 @@ func (s *DoltAuthorityStore) SeedSnapshot(ctx context.Context, snap *waitauthori
 		return err
 	}
 	root := waitauthority.ComputeStateRoot(snap)
-	conn, err := dialMySQL(ctx, s.cfg)
+
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dialCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+	conn, err := dialMySQL(dialCtx, s.cfg)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	releaseLock, err := s.acquireAdvisoryLock(dialCtx, conn)
+	if err != nil {
+		return err
+	}
+	defer releaseLock()
 	return conn.withTx(func() error {
 		q := fmt.Sprintf(
 			"REPLACE INTO wait_authority_state (installation_id, history_lineage, epoch, fence_term, commit_pos, barrier_state, state_root, state_json, updated_at) VALUES (%s, %s, %d, %d, %d, %s, %s, %s, %s)",
@@ -227,14 +285,32 @@ func (s *DoltAuthorityStore) Snapshot() *waitauthority.StateSnapshot {
 }
 
 // RunTx executes fn inside a single serialized server-mode Dolt SQL transaction
-// (BEGIN -> SELECT ... FOR UPDATE -> fn -> guarded issues/state updates -> COMMIT,
-// with full ROLLBACK on any error or witness failure).
+// (in-process mutex + SQL GET_LOCK -> BEGIN -> SELECT ... FOR UPDATE -> fn ->
+// guarded issues/state CAS updates -> COMMIT/ROLLBACK -> RELEASE_LOCK).
 func (s *DoltAuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority.StoreTx) error) error {
-	conn, err := dialMySQL(ctx, s.cfg)
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	dialCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+	conn, err := dialMySQL(dialCtx, s.cfg)
 	if err != nil {
 		return fmt.Errorf("dial dolt authority server: %w", err)
 	}
 	defer conn.Close()
+
+	releaseLock, err := s.acquireAdvisoryLock(dialCtx, conn)
+	if err != nil {
+		return err
+	}
+	defer releaseLock()
 
 	if err := conn.begin(); err != nil {
 		return err
@@ -326,7 +402,7 @@ func (s *DoltAuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority
 	}
 	afterRoot := waitauthority.ComputeStateRoot(after)
 	updateStateSQL := fmt.Sprintf(
-		"UPDATE wait_authority_state SET history_lineage = %s, epoch = %d, fence_term = %d, commit_pos = %d, barrier_state = %s, state_root = %s, state_json = %s, updated_at = %s WHERE installation_id = %s",
+		"UPDATE wait_authority_state SET history_lineage = %s, epoch = %d, fence_term = %d, commit_pos = %d, barrier_state = %s, state_root = %s, state_json = %s, updated_at = %s WHERE installation_id = %s AND commit_pos = %d",
 		sqlQuote(after.Meta.HistoryLineage),
 		after.Meta.Epoch,
 		after.Meta.FenceTerm,
@@ -336,10 +412,16 @@ func (s *DoltAuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority
 		sqlQuote(string(afterJSON)),
 		sqlQuote(after.Meta.LastTimeHighWater.UTC().Format(time.RFC3339)),
 		sqlQuote(s.installationID),
+		before.Meta.CommitPos,
 	)
-	if _, err := conn.exec(updateStateSQL); err != nil {
+	updRes, err := conn.exec(updateStateSQL)
+	if err != nil {
 		_ = conn.rollback()
 		return err
+	}
+	if updRes.AffectedRows != 1 {
+		_ = conn.rollback()
+		return fmt.Errorf("wait_authority_state CAS conflict: expected commit_pos=%d (affected=%d)", before.Meta.CommitPos, updRes.AffectedRows)
 	}
 
 	if after.Meta.CommitPos > before.Meta.CommitPos {

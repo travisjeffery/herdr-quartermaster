@@ -350,9 +350,33 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			authDigest = computed
 		}
 
+		ownedTargetID := req.OwnedByTargetID
 		var targetCancelGen uint64
-		if req.OwnedByTargetID != "" {
-			if tr, ok := tx.GetTarget(req.OwnedByTargetID); ok {
+		if ownedTargetID != "" {
+			tr, ok := tx.GetTarget(ownedTargetID)
+			if !ok {
+				outErr = NewError(CodeNotFound, nil, "owning target %q not found", ownedTargetID)
+				return outErr
+			}
+			if tr.Canceled || tr.Terminal {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":    "owning_target_canceled",
+					"target_id": tr.TargetID,
+					"state":     string(tr.State),
+				}, "Cannot publish decision for canceled or terminal owning target %s.", tr.TargetID)
+				return outErr
+			}
+			targetCancelGen = tr.CancelGen
+		} else if req.TargetRef != "" {
+			if tr, ok := tx.GetTarget(req.TargetRef); ok {
+				if tr.Canceled || tr.Terminal {
+					outErr = NewError(CodeInvalidTransition, map[string]any{
+						"reason":    "owning_target_canceled",
+						"target_id": tr.TargetID,
+						"state":     string(tr.State),
+					}, "Cannot publish decision for canceled or terminal target %s.", tr.TargetID)
+					return outErr
+				}
 				targetCancelGen = tr.CancelGen
 			}
 		}
@@ -450,6 +474,17 @@ func (e *Engine) ReopenBead(ctx context.Context, req ReopenBeadRequest) (*BeadRe
 		bead.Incarnation++
 		bead.Status = req.NewStatus
 		bead.ClosedAt = nil
+		bead.ActiveDecisionID = ""
+		bead.LatestVerifierPass = nil
+		// Terminalize any OPEN decisions from the prior incarnation so the
+		// reopened bead cannot deadlock on DecisionOpen / incarnation drift.
+		for _, dec := range tx.ListDecisionsForBead(bead.BeadID) {
+			if dec.State == DecisionOpen {
+				dec.State = DecisionTargetCanceled
+				dec.DispositionHoldReason = "bead_reopened:" + req.Reason
+				tx.PutDecision(dec)
+			}
+		}
 		// Invalidate all non-terminal effect slots on reopen; old approvals never spring back.
 		for _, slot := range tx.ListEffectSlotsForBead(bead.BeadID) {
 			if slot.State == EffectPlanned || slot.State == EffectQueued {
@@ -663,8 +698,8 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 		}
 
 		// Check target cancel_gen if bound to a target.
-		if dec.OwnedByTargetID != "" {
-			if tr, ok := tx.GetTarget(dec.OwnedByTargetID); ok && (tr.Canceled || tr.CancelGen != dec.TargetCancelGen) {
+		if ownedID := effectiveOwningTargetID(dec); ownedID != "" {
+			if tr, ok := tx.GetTarget(ownedID); ok && (tr.Canceled || tr.Terminal || tr.CancelGen != dec.TargetCancelGen) {
 				outErr = NewError(CodeInvalidTransition, map[string]any{
 					"reason":        "target_canceled",
 					"receipt_count": 0,
@@ -948,8 +983,8 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 		return nil, GenericNotAuthorizedError("unauthenticated")
 	}
 
-	// Tap/T2b NEVER resolves RUN: obligations.
-	if req.Ingress.IngressMechanism == MechTap || req.Ingress.RemoteDeviceID != "" {
+	// Tap/T2b and remote devices NEVER resolve RUN: obligations.
+	if req.Ingress.IngressMechanism == MechTap || req.Ingress.IngressMechanism == MechOperatorDevice || req.Ingress.RemoteDeviceID != "" {
 		return nil, GenericNotAuthorizedError("tap_cannot_resolve_command_report")
 	}
 
@@ -1088,9 +1123,12 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 			return outErr
 		}
 
-		// Nonce, expiry, spent check, pending state check BEFORE spend.
-		if chg.Nonce != req.ConfirmNonce || chg.CommandDigest != obl.CommandDigest ||
-			(chg.ReportedOutcomeDigest != "" && chg.ReportedOutcomeDigest != outcomeDigest) {
+		// Nonce, disposition, timestamp, outcome, expiry, spent check, and pending state BEFORE spend.
+		if chg.Nonce != req.ConfirmNonce ||
+			chg.CommandDigest != obl.CommandDigest ||
+			chg.Disposition != req.Disposition ||
+			(chg.ReportedOutcomeDigest != "" && chg.ReportedOutcomeDigest != outcomeDigest) ||
+			(chg.HumanReportedAt != nil && !chg.HumanReportedAt.UTC().Equal(req.HumanReportedAt.UTC())) {
 			outErr = redactForTier(tier, NewError(CodeNotAuthorized, map[string]any{
 				"operation_scope": string(ScopeHumanCommandReport),
 				"reason":          "operator_proof_payload_mismatch",
@@ -1439,7 +1477,9 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 		}
 
 		// When the decision carries structured decision_terms_v1, enforce chosen
-		// option membership, non-hold/non-close action_kind, and slot allowlist.
+		// option membership, non-hold/non-close action_kind, slot allowlist, and
+		// any frozen target_head_sha.
+		var frozenManifestHeadSHA string
 		if dec, decOK := tx.GetDecision(rcpt.DecisionID, rcpt.Rev); decOK && dec.Terms != nil {
 			if rcpt.OptionID == nil {
 				outErr = NewError(CodeInvalidTransition, map[string]any{
@@ -1481,6 +1521,9 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 				}, "Effect slot %q is not authorized by receipt %s option %q.", req.SlotID, rcpt.ReceiptID, matched.OptionID)
 				return outErr
 			}
+			if dec.Terms.TargetBinding.TargetHeadSHA != nil {
+				frozenManifestHeadSHA = *dec.Terms.TargetBinding.TargetHeadSHA
+			}
 		}
 
 		target, ok := tx.GetTarget(req.TargetID)
@@ -1520,12 +1563,25 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 			}, "Attempt %d does not match bound target attempt %d.", req.Attempt, target.Attempt)
 			return outErr
 		}
-		if target.HeadDrifted || (target.HeadSHA != "" && req.CurrentHeadSHA != "" && target.HeadSHA != req.CurrentHeadSHA) {
+		expectedHeadSHA := target.HeadSHA
+		if frozenManifestHeadSHA != "" {
+			if expectedHeadSHA != "" && expectedHeadSHA != frozenManifestHeadSHA {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":      "head_sha_drifted",
+					"expected":    frozenManifestHeadSHA,
+					"target_head": expectedHeadSHA,
+					"current":     req.CurrentHeadSHA,
+				}, "Target head SHA %s does not match frozen manifest head %s.", expectedHeadSHA, frozenManifestHeadSHA)
+				return outErr
+			}
+			expectedHeadSHA = frozenManifestHeadSHA
+		}
+		if target.HeadDrifted || (expectedHeadSHA != "" && req.CurrentHeadSHA != expectedHeadSHA) {
 			outErr = NewError(CodeInvalidTransition, map[string]any{
 				"reason":   "head_sha_drifted",
-				"expected": target.HeadSHA,
+				"expected": expectedHeadSHA,
 				"current":  req.CurrentHeadSHA,
-			}, "Target head SHA drifted from frozen manifest head %s to %s (even returning to H never revives invalidated authority).", target.HeadSHA, req.CurrentHeadSHA)
+			}, "Target head SHA %q drifted or missing against frozen head %s (even returning to H never revives invalidated authority).", req.CurrentHeadSHA, expectedHeadSHA)
 			return outErr
 		}
 
@@ -1978,11 +2034,16 @@ func (e *Engine) CancelObject(ctx context.Context, req CancelObjectRequest) (*Ca
 					tx.PutEffectSlot(slot)
 				}
 			}
+			beadRec, hasBead := tx.GetBead(beadID)
 			for _, dec := range tx.ListDecisionsForBead(beadID) {
-				if dec.State == DecisionOpen && dec.OwnedByTargetID == tr.TargetID {
+				if dec.State == DecisionOpen && (dec.OwnedByTargetID == tr.TargetID || (dec.OwnedByTargetID == "" && dec.TargetRef == tr.TargetID)) {
 					dec.State = DecisionTargetCanceled
 					dec.DispositionHoldReason = "target_canceled:" + req.Reason
 					tx.PutDecision(dec)
+					if hasBead && beadRec.ActiveDecisionID == dec.DecisionID {
+						beadRec.ActiveDecisionID = ""
+						tx.PutBead(beadRec)
+					}
 				}
 			}
 			disposition = "target_canceled"

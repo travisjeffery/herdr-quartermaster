@@ -105,6 +105,7 @@ const (
 	ViaApplyWait      AttestationVia = "apply_wait"
 	ViaOperatorSigner AttestationVia = "operator_signer"
 	ViaOperatorSocket AttestationVia = "operator_socket"
+	ViaOperatorDevice AttestationVia = "operator_device"
 )
 
 type EffectState string
@@ -232,6 +233,7 @@ type ChannelMechanism string
 const (
 	MechOperatorSigner ChannelMechanism = "operator_signer"
 	MechOperatorSocket ChannelMechanism = "operator_socket"
+	MechOperatorDevice ChannelMechanism = "operator_device"
 	MechTap            ChannelMechanism = "tap"
 )
 

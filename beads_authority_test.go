@@ -34,7 +34,8 @@ type fakeDoltAuthorityServer struct {
 
 	// txLock serializes FOR UPDATE transactions just like InnoDB/Dolt row locks
 	// on wait_authority_state(installation_id).
-	txLock sync.Mutex
+	txLock  sync.Mutex
+	advLock sync.Mutex
 
 	mu         sync.Mutex
 	schemaInit map[string]bool
@@ -58,12 +59,13 @@ type doltIssueRow struct {
 }
 
 type doltTxStaging struct {
-	active     bool
-	holdsLock  bool
-	states     map[string]doltStateRow
-	commits    map[string]uint64
-	issues     map[string]doltIssueRow
-	closeGuard map[string]bool
+	active       bool
+	holdsLock    bool
+	holdsAdvLock bool
+	states       map[string]doltStateRow
+	commits      map[string]uint64
+	issues       map[string]doltIssueRow
+	closeGuard   map[string]bool
 }
 
 func startFakeDoltAuthorityServer(t *testing.T) *fakeDoltAuthorityServer {
@@ -164,6 +166,10 @@ func (s *fakeDoltAuthorityServer) handleConn(conn net.Conn) {
 			tx.holdsLock = false
 			s.txLock.Unlock()
 		}
+		if tx.holdsAdvLock {
+			tx.holdsAdvLock = false
+			s.advLock.Unlock()
+		}
 		tx = doltTxStaging{}
 	}
 	defer releaseTx()
@@ -178,7 +184,7 @@ func (s *fakeDoltAuthorityServer) handleConn(conn net.Conn) {
 			return
 		case mysqlComQuery:
 			sql := strings.TrimSpace(string(pkt[1:]))
-			cols, rows, errMsg := s.execSQL(&tx, sql)
+			cols, rows, affected, errMsg := s.execSQL(&tx, sql)
 			if errMsg != "" {
 				errPkt := []byte{0xff, 0x74, 0x06, '#', '4', '5', '0', '0', '0'}
 				errPkt = append(errPkt, errMsg...)
@@ -188,7 +194,7 @@ func (s *fakeDoltAuthorityServer) handleConn(conn net.Conn) {
 				continue
 			}
 			if len(cols) == 0 && len(rows) == 0 {
-				if err := writePkt([]byte{0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00}); err != nil {
+				if err := writePkt([]byte{0x00, byte(affected), 0x00, 0x02, 0x00, 0x00, 0x00}); err != nil {
 					return
 				}
 				continue
@@ -243,10 +249,24 @@ func (s *fakeDoltAuthorityServer) copyStateToTx(tx *doltTxStaging) {
 	}
 }
 
-func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]string, [][]mysqlField, string) {
+func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]string, [][]mysqlField, uint64, string) {
 	upper := strings.ToUpper(sql)
 
 	switch {
+	case strings.HasPrefix(upper, "SELECT GET_LOCK("):
+		if !tx.holdsAdvLock {
+			s.advLock.Lock()
+			tx.holdsAdvLock = true
+		}
+		return []string{"GET_LOCK"}, [][]mysqlField{{{valid: true, val: "1"}}}, 0, ""
+
+	case strings.HasPrefix(upper, "SELECT RELEASE_LOCK("):
+		if tx.holdsAdvLock {
+			tx.holdsAdvLock = false
+			s.advLock.Unlock()
+		}
+		return []string{"RELEASE_LOCK"}, [][]mysqlField{{{valid: true, val: "1"}}}, 0, ""
+
 	case upper == "BEGIN":
 		if !tx.active {
 			s.txLock.Lock()
@@ -254,7 +274,7 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 			tx.active = true
 			s.copyStateToTx(tx)
 		}
-		return nil, nil, ""
+		return nil, nil, 0, ""
 
 	case upper == "COMMIT":
 		if tx.active {
@@ -271,7 +291,7 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 				s.txLock.Unlock()
 			}
 		}
-		return nil, nil, ""
+		return nil, nil, 0, ""
 
 	case upper == "ROLLBACK":
 		if tx.active {
@@ -282,7 +302,7 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 				s.txLock.Unlock()
 			}
 		}
-		return nil, nil, ""
+		return nil, nil, 0, ""
 
 	case strings.HasPrefix(upper, "DROP TRIGGER IF EXISTS "):
 		s.mu.Lock()
@@ -293,32 +313,32 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 			delete(s.schemaInit, "trigger_insert")
 		}
 		s.mu.Unlock()
-		return nil, nil, ""
+		return nil, nil, 0, ""
 
 	case strings.HasPrefix(upper, "CREATE TABLE") || strings.HasPrefix(upper, "CREATE TRIGGER"):
 		s.mu.Lock()
 		if strings.Contains(sql, "trg_wait_authority_guard_close") {
 			if s.schemaInit["trigger_update"] {
 				s.mu.Unlock()
-				return nil, nil, "trigger trg_wait_authority_guard_close already exists"
+				return nil, nil, 0, "trigger trg_wait_authority_guard_close already exists"
 			}
 			s.schemaInit["trigger_update"] = true
 		}
 		if strings.Contains(sql, "trg_wait_authority_guard_insert_closed") {
 			if s.schemaInit["trigger_insert"] {
 				s.mu.Unlock()
-				return nil, nil, "trigger trg_wait_authority_guard_insert_closed already exists"
+				return nil, nil, 0, "trigger trg_wait_authority_guard_insert_closed already exists"
 			}
 			s.schemaInit["trigger_insert"] = true
 		}
 		s.mu.Unlock()
-		return nil, nil, ""
+		return nil, nil, 0, ""
 
 	case strings.HasPrefix(sql, "REPLACE INTO wait_authority_state "):
 		lits := extractSQLStringLiterals(sql)
 		ints := extractSQLUintLiteralsOutsideQuotes(sql)
 		if len(lits) < 5 || len(ints) < 3 {
-			return nil, nil, "invalid REPLACE wait_authority_state"
+			return nil, nil, 0, "invalid REPLACE wait_authority_state"
 		}
 		instID := lits[0]
 		stateJSON := lits[len(lits)-2]
@@ -330,25 +350,37 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 			s.states[instID] = doltStateRow{commitPos: commitPos, stateJSON: stateJSON}
 			s.mu.Unlock()
 		}
-		return nil, nil, ""
+		return nil, nil, 1, ""
 
 	case strings.HasPrefix(sql, "UPDATE wait_authority_state SET "):
 		lits := extractSQLStringLiterals(sql)
 		ints := extractSQLUintLiteralsOutsideQuotes(sql)
 		if len(lits) < 5 || len(ints) < 3 {
-			return nil, nil, "invalid UPDATE wait_authority_state"
+			return nil, nil, 0, "invalid UPDATE wait_authority_state"
 		}
 		instID := lits[len(lits)-1]
 		stateJSON := lits[len(lits)-3]
 		commitPos := ints[2]
+		hasCAS := len(ints) >= 4
+		var expectedPos uint64
+		if hasCAS {
+			expectedPos = ints[3]
+		}
 		if tx.active {
+			if cur, ok := tx.states[instID]; !ok || (hasCAS && cur.commitPos != expectedPos) {
+				return nil, nil, 0, ""
+			}
 			tx.states[instID] = doltStateRow{commitPos: commitPos, stateJSON: stateJSON}
 		} else {
 			s.mu.Lock()
+			if cur, ok := s.states[instID]; !ok || (hasCAS && cur.commitPos != expectedPos) {
+				s.mu.Unlock()
+				return nil, nil, 0, ""
+			}
 			s.states[instID] = doltStateRow{commitPos: commitPos, stateJSON: stateJSON}
 			s.mu.Unlock()
 		}
-		return nil, nil, ""
+		return nil, nil, 1, ""
 
 	case strings.HasPrefix(sql, "REPLACE INTO wait_authority_commits "):
 		lits := extractSQLStringLiterals(sql)
@@ -363,12 +395,12 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 				s.mu.Unlock()
 			}
 		}
-		return nil, nil, ""
+		return nil, nil, 1, ""
 
 	case strings.HasPrefix(sql, "REPLACE INTO wait_authority_close_guard "):
 		lits := extractSQLStringLiterals(sql)
 		if len(lits) < 1 {
-			return nil, nil, "invalid close_guard insert"
+			return nil, nil, 0, "invalid close_guard insert"
 		}
 		if tx.active {
 			tx.closeGuard[lits[0]] = true
@@ -377,7 +409,7 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 			s.closeGuard[lits[0]] = true
 			s.mu.Unlock()
 		}
-		return nil, nil, ""
+		return nil, nil, 1, ""
 
 	case strings.HasPrefix(sql, "DELETE FROM wait_authority_close_guard WHERE bead_id = "):
 		lits := extractSQLStringLiterals(sql)
@@ -390,20 +422,20 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 				s.mu.Unlock()
 			}
 		}
-		return nil, nil, ""
+		return nil, nil, 1, ""
 
 	case strings.HasPrefix(sql, "INSERT INTO issues "):
 		lits := extractSQLStringLiterals(sql)
 		// INSERT INTO issues (id, title, description, design, acceptance_criteria, notes, status, issue_type, close_reason) VALUES (...)
 		if len(lits) < 9 {
-			return nil, nil, "invalid INSERT issues"
+			return nil, nil, 0, "invalid INSERT issues"
 		}
 		beadID, status, issueType, closeReason := lits[0], lits[6], lits[7], lits[8]
 		s.mu.Lock()
 		insertTrigger := s.schemaInit["trigger_insert"]
 		s.mu.Unlock()
 		checkAndPut := func(issues map[string]doltIssueRow, guard map[string]bool) string {
-			if insertTrigger && strings.EqualFold(status, "closed") && !guard[beadID] {
+			if insertTrigger && strings.EqualFold(strings.TrimSpace(status), "closed") && !guard[beadID] {
 				return "wait_authority: direct closed insert forbidden outside ApplyWait"
 			}
 			issues[beadID] = doltIssueRow{status: status, issueType: issueType, closeReason: closeReason}
@@ -411,22 +443,22 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 		}
 		if tx.active {
 			if errMsg := checkAndPut(tx.issues, tx.closeGuard); errMsg != "" {
-				return nil, nil, errMsg
+				return nil, nil, 0, errMsg
 			}
 		} else {
 			s.mu.Lock()
 			errMsg := checkAndPut(s.issues, s.closeGuard)
 			s.mu.Unlock()
 			if errMsg != "" {
-				return nil, nil, errMsg
+				return nil, nil, 0, errMsg
 			}
 		}
-		return nil, nil, ""
+		return nil, nil, 1, ""
 
 	case strings.HasPrefix(sql, "REPLACE INTO issues "):
 		lits := extractSQLStringLiterals(sql)
 		if len(lits) < 4 {
-			return nil, nil, "invalid REPLACE issues"
+			return nil, nil, 0, "invalid REPLACE issues"
 		}
 		row := doltIssueRow{status: lits[1], issueType: lits[2], closeReason: lits[3]}
 		if tx.active {
@@ -436,15 +468,16 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 			s.issues[lits[0]] = row
 			s.mu.Unlock()
 		}
-		return nil, nil, ""
+		return nil, nil, 1, ""
 
 	case strings.HasPrefix(sql, "UPDATE issues SET "):
-		return s.execUpdateIssue(tx, sql)
+		cols, rows, errMsg := s.execUpdateIssue(tx, sql)
+		return cols, rows, 1, errMsg
 
 	case strings.HasPrefix(sql, "SELECT state_json FROM wait_authority_state WHERE installation_id = "):
 		lits := extractSQLStringLiterals(sql)
 		if len(lits) < 1 {
-			return nil, nil, "missing installation_id"
+			return nil, nil, 0, "missing installation_id"
 		}
 		var row doltStateRow
 		var ok bool
@@ -456,9 +489,9 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 			s.mu.Unlock()
 		}
 		if !ok {
-			return []string{"state_json"}, nil, ""
+			return []string{"state_json"}, nil, 0, ""
 		}
-		return []string{"state_json"}, [][]mysqlField{{{valid: true, val: row.stateJSON}}}, ""
+		return []string{"state_json"}, [][]mysqlField{{{valid: true, val: row.stateJSON}}}, 0, ""
 
 	case strings.HasPrefix(sql, "SELECT commit_pos FROM wait_authority_state WHERE installation_id = "):
 		lits := extractSQLStringLiterals(sql)
@@ -472,9 +505,9 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 			s.mu.Unlock()
 		}
 		if !ok {
-			return []string{"commit_pos"}, nil, ""
+			return []string{"commit_pos"}, nil, 0, ""
 		}
-		return []string{"commit_pos"}, [][]mysqlField{{{valid: true, val: strconv.FormatUint(row.commitPos, 10)}}}, ""
+		return []string{"commit_pos"}, [][]mysqlField{{{valid: true, val: strconv.FormatUint(row.commitPos, 10)}}}, 0, ""
 
 	case strings.HasPrefix(sql, "SELECT status FROM issues WHERE id = "):
 		lits := extractSQLStringLiterals(sql)
@@ -488,12 +521,12 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 			s.mu.Unlock()
 		}
 		if !ok {
-			return []string{"status"}, nil, ""
+			return []string{"status"}, nil, 0, ""
 		}
-		return []string{"status"}, [][]mysqlField{{{valid: true, val: row.status}}}, ""
+		return []string{"status"}, [][]mysqlField{{{valid: true, val: row.status}}}, 0, ""
 	}
 
-	return nil, nil, "unsupported mock SQL: " + sql
+	return nil, nil, 0, "unsupported mock SQL: " + sql
 }
 
 func (s *fakeDoltAuthorityServer) execUpdateIssue(tx *doltTxStaging, sql string) ([]string, [][]mysqlField, string) {
@@ -516,8 +549,8 @@ func (s *fakeDoltAuthorityServer) execUpdateIssue(tx *doltTxStaging, sql string)
 		if !ok {
 			return ""
 		}
-		// Enforce trg_wait_authority_guard_close across ALL non-closed statuses (case-insensitive).
-		if triggerActive && strings.EqualFold(newStatus, "closed") && !strings.EqualFold(oldRow.status, "closed") {
+		// Enforce trg_wait_authority_guard_close across ALL non-closed statuses (trimmed, case-insensitive).
+		if triggerActive && strings.EqualFold(strings.TrimSpace(newStatus), "closed") && !strings.EqualFold(strings.TrimSpace(oldRow.status), "closed") {
 			if !guard[beadID] {
 				return "wait_authority: direct non-closed -> closed transition forbidden outside ApplyWait"
 			}
@@ -1227,7 +1260,238 @@ func TestBeadsAuthorityLiveDoltServer(t *testing.T) {
 	if _, err := conn.exec("UPDATE issues SET status = 'CLOSED' WHERE id = " + sqlQuote(created.ID)); err == nil {
 		t.Fatalf("live Dolt uppercase UPDATE status='CLOSED' bypassed trigger!")
 	}
+	if _, err := conn.exec("UPDATE issues SET status = ' closed ' WHERE id = " + sqlQuote(created.ID)); err == nil {
+		t.Fatalf("live Dolt whitespace-padded UPDATE status=' closed ' bypassed trigger!")
+	}
 	if _, err := conn.exec("INSERT INTO issues (id, title, description, design, acceptance_criteria, notes, status, issue_type, close_reason) VALUES ('demo-upper-closed', 'upper', '', '', '', '', 'CLOSED', 'task', 'bypass')"); err == nil {
 		t.Fatalf("live Dolt uppercase INSERT status='CLOSED' bypassed trigger!")
+	}
+	if _, err := conn.exec("INSERT INTO issues (id, title, description, design, acceptance_criteria, notes, status, issue_type, close_reason) VALUES ('demo-ws-closed', 'ws', '', '', '', '', ' closed ', 'task', 'bypass')"); err == nil {
+		t.Fatalf("live Dolt whitespace-padded INSERT status=' closed ' bypassed trigger!")
+	}
+
+	// 7. Live Dolt 2.7.3 concurrent transaction serialization across TWO independent
+	// DoltAuthorityStore instances (proving SQL GET_LOCK/RELEASE_LOCK serializes
+	// across independent connections/processes, not just in-process mutex)!
+	authPeer, perr := NewBeadsAuthority(b, "inst-auth-0000000000000001", waitauthority.EngineConfig{}, witness, waitauthority.NewFixedClock(now))
+	if perr != nil {
+		t.Fatalf("NewBeadsAuthority peer: %v", perr)
+	}
+	posBeforeRaces, err := auth.Store().QueryCommitPos(ctx)
+	if err != nil {
+		t.Fatalf("QueryCommitPos before races: %v", err)
+	}
+	var (
+		wgSub      sync.WaitGroup
+		subSuccess atomic.Int32
+		subErrs    sync.Mutex
+		subErrList []string
+	)
+	startSub := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wgSub.Add(1)
+		go func(idx int) {
+			defer wgSub.Done()
+			<-startSub
+			eng := auth.Engine()
+			if idx%2 == 1 {
+				eng = authPeer.Engine()
+			}
+			_, perr := eng.SubmitRun(ctx, waitauthority.SubmitRunRequest{
+				FenceTerm: 1, Ingress: opIngress,
+				IdempotencyKey: fmt.Sprintf("live-concurrent-sub-%d", idx),
+				RunKind:        "goal", BeadID: "demo-seeded-new",
+			})
+			if perr != nil {
+				subErrs.Lock()
+				subErrList = append(subErrList, fmt.Sprintf("idx=%d err=%v", idx, perr))
+				subErrs.Unlock()
+				return
+			}
+			subSuccess.Add(1)
+		}(i)
+	}
+	close(startSub)
+	wgSub.Wait()
+	if subSuccess.Load() != 8 || len(subErrList) > 0 {
+		t.Fatalf("live Dolt concurrent SubmitRun across two stores failed: success=%d errs=%v", subSuccess.Load(), subErrList)
+	}
+	posAfterSub, err := auth.Store().QueryCommitPos(ctx)
+	if err != nil || posAfterSub != posBeforeRaces+8 {
+		t.Fatalf("live Dolt commit_pos after 8 concurrent SubmitRuns: got %d (err=%v), want %d", posAfterSub, err, posBeforeRaces+8)
+	}
+	if auth.Store().Snapshot().Meta.Barrier != waitauthority.BarrierActive {
+		t.Fatalf("live Dolt barrier unexpectedly entered %s after concurrent SubmitRuns", auth.Store().Snapshot().Meta.Barrier)
+	}
+
+	// 8. Live Dolt 2.7.3 concurrent CommitAgentChoice race on ONE OPEN decision Q
+	// across TWO independent DoltAuthorityStore instances -> exactly 1 winner,
+	// 7 losers with 409 already_answered, ZERO 503 unavailable, barrier stays active!
+	decExp := now.Add(time.Hour)
+	if _, perr := auth.Engine().PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+		FenceTerm: 1, Ingress: opIngress, DecisionID: "dec-778899aabbcc", Rev: 1,
+		BeadID: "demo-seeded-new", TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		ExpiresAt:  &decExp, AbsoluteUseUntilCap: &decExp,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: false, Class: 3,
+	}); perr != nil {
+		t.Fatalf("PublishDecision for live Dolt race: %v", perr)
+	}
+	var (
+		wgRace    sync.WaitGroup
+		winners   atomic.Int32
+		losers    atomic.Int32
+		unavail   atomic.Int32
+		otherErrs sync.Mutex
+		otherList []string
+	)
+	startRace := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wgRace.Add(1)
+		go func(idx int) {
+			defer wgRace.Done()
+			<-startRace
+			eng := auth.Engine()
+			if idx%2 == 1 {
+				eng = authPeer.Engine()
+			}
+			_, perr := eng.CommitAgentChoice(ctx, waitauthority.CommitAgentChoiceRequest{
+				FenceTerm: 1, Ingress: opIngress,
+				DecisionID: "dec-778899aabbcc", Rev: 1, OptionID: "opt-1",
+				AutonomyLevel: 5, AgentName: fmt.Sprintf("coord-%d", idx),
+			})
+			if perr == nil {
+				winners.Add(1)
+			} else if perr.Code == waitauthority.CodeAlreadyAnswered {
+				losers.Add(1)
+			} else if perr.Code == waitauthority.CodeUnavailable {
+				unavail.Add(1)
+			} else {
+				otherErrs.Lock()
+				otherList = append(otherList, fmt.Sprintf("idx=%d err=%v", idx, perr))
+				otherErrs.Unlock()
+			}
+		}(i)
+	}
+	close(startRace)
+	wgRace.Wait()
+	if winners.Load() != 1 || losers.Load() != 7 || unavail.Load() != 0 || len(otherList) > 0 {
+		t.Fatalf("live Dolt concurrent race on Q: winners=%d losers=%d unavail=%d other=%v (want 1/7/0/none)",
+			winners.Load(), losers.Load(), unavail.Load(), otherList)
+	}
+	if auth.Store().Snapshot().Meta.Barrier != waitauthority.BarrierActive {
+		t.Fatalf("live Dolt barrier unexpectedly entered %s after concurrent race on Q", auth.Store().Snapshot().Meta.Barrier)
+	}
+
+	// 9. Live Dolt 2.7.3 concurrent CommitHumanChoice race on ONE OPEN decision Q
+	// with Mechanism A witness sealing across TWO independent DoltAuthorityStore
+	// instances -> exactly 1 winner, 7 losers (409 nonce_spent/already_answered),
+	// ZERO 503 unavailable, barrier stays active!
+	pubKey, privKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	humCust := waitauthority.CustodyConfig{
+		MechanismAConfigured: true,
+		MechanismAKeys: map[string]waitauthority.PinnedOperatorKey{
+			"op-live-signer-1": {
+				OperatorChannelID: "op-live-signer-1",
+				Scope:             waitauthority.ScopeHumanChoice,
+				Algorithm:         "ed25519",
+				PublicKey:         pubKey,
+				OperatorName:      "operator",
+			},
+		},
+	}
+	authHum1, perr := NewBeadsAuthority(b, "inst-auth-0000000000000001", waitauthority.EngineConfig{Custody: humCust}, witness, waitauthority.NewFixedClock(now))
+	if perr != nil {
+		t.Fatalf("NewBeadsAuthority hum1: %v", perr)
+	}
+	authHum2, perr := NewBeadsAuthority(b, "inst-auth-0000000000000001", waitauthority.EngineConfig{Custody: humCust}, witness, waitauthority.NewFixedClock(now))
+	if perr != nil {
+		t.Fatalf("NewBeadsAuthority hum2: %v", perr)
+	}
+	humIngress := waitauthority.IngressContext{
+		Authenticated: true, PrincipalID: "operator", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+		IngressMechanism: waitauthority.MechOperatorSigner, OperatorChannelID: "op-live-signer-1",
+	}
+	authDig := "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037"
+	tRef := "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d"
+	if _, perr := authHum1.Engine().PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+		FenceTerm: 1, Ingress: humIngress, DecisionID: "dec-8899aabbccdd", Rev: 1,
+		BeadID: "demo-seeded-new", TargetRef: tRef, AuthDigest: authDig,
+		ExpiresAt: &decExp, AbsoluteUseUntilCap: &decExp,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: true, Class: 5,
+	}); perr != nil {
+		t.Fatalf("PublishDecision human race: %v", perr)
+	}
+	opt1 := "opt-1"
+	chgHum, perr := authHum1.Engine().IssueChallenge(ctx, waitauthority.IssueChallengeRequest{
+		FenceTerm: 1, Ingress: humIngress, Scope: waitauthority.ScopeHumanChoice,
+		DecisionID: "dec-8899aabbccdd", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: &opt1,
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge human race: %v", perr)
+	}
+	preHum, perr := (waitauthority.HumanChoiceSigningInput{
+		AuthDigest: authDig, BeadID: "demo-seeded-new", BeadIncarnation: 1,
+		ChallengeID: chgHum.ChallengeID, ChoiceTag: "option", ConfirmNonce: chgHum.Nonce,
+		DecisionID: "dec-8899aabbccdd", Disposition: "answer",
+		ExpiresAt: chgHum.ExpiresAt.UTC().Format(time.RFC3339), HistoryLineage: "inst-auth-0000000000000001",
+		InstallationID: "inst-auth-0000000000000001", IssuedAt: chgHum.IssuedAt.UTC().Format(time.RFC3339),
+		OperatorChannelID: "op-live-signer-1", OptionIDOrTextDigest: &opt1, Rev: 1, TargetRef: tRef,
+	}).ValidateAndBuildPreimage()
+	if perr != nil {
+		t.Fatalf("preimage human race: %v", perr)
+	}
+	sigHum := ed25519.Sign(privKey, preHum)
+	var (
+		wgHum      sync.WaitGroup
+		humWinners atomic.Int32
+		humLosers  atomic.Int32
+		humUnavail atomic.Int32
+		humErrsMu  sync.Mutex
+		humErrList []string
+	)
+	startHum := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wgHum.Add(1)
+		go func(idx int) {
+			defer wgHum.Done()
+			<-startHum
+			eng := authHum1.Engine()
+			if idx%2 == 1 {
+				eng = authHum2.Engine()
+			}
+			_, perr := eng.CommitHumanChoice(ctx, waitauthority.CommitHumanChoiceRequest{
+				FenceTerm: 1, Ingress: humIngress,
+				DecisionID: "dec-8899aabbccdd", Rev: 1, ChallengeID: chgHum.ChallengeID, ConfirmNonce: chgHum.Nonce,
+				Disposition: "answer", ChoiceTag: "option", OptionID: &opt1,
+				OperatorProof: &waitauthority.OperatorProof{
+					OperatorChannelID: "op-live-signer-1", Algorithm: "ed25519", Signature: sigHum,
+				},
+			})
+			if perr == nil {
+				humWinners.Add(1)
+			} else if perr.Code == waitauthority.CodeNonceSpent || perr.Code == waitauthority.CodeAlreadyAnswered {
+				humLosers.Add(1)
+			} else if perr.Code == waitauthority.CodeUnavailable {
+				humUnavail.Add(1)
+			} else {
+				humErrsMu.Lock()
+				humErrList = append(humErrList, fmt.Sprintf("idx=%d err=%v", idx, perr))
+				humErrsMu.Unlock()
+			}
+		}(i)
+	}
+	close(startHum)
+	wgHum.Wait()
+	if humWinners.Load() != 1 || humLosers.Load() != 7 || humUnavail.Load() != 0 || len(humErrList) > 0 {
+		t.Fatalf("live Dolt concurrent CommitHumanChoice race: winners=%d losers=%d unavail=%d other=%v (want 1/7/0/none)",
+			humWinners.Load(), humLosers.Load(), humUnavail.Load(), humErrList)
+	}
+	if authHum1.Store().Snapshot().Meta.Barrier != waitauthority.BarrierActive {
+		t.Fatalf("live Dolt barrier unexpectedly entered %s after concurrent CommitHumanChoice race", authHum1.Store().Snapshot().Meta.Barrier)
 	}
 }

@@ -331,6 +331,11 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 		return nil, GenericNotAuthorizedError("tap_scope_forbidden")
 	}
 
+	// Dedicated B2 operator_device ingress is strictly restricted to human_eval.
+	if req.Ingress.IngressMechanism == MechOperatorDevice && req.Scope != ScopeHumanEval {
+		return nil, GenericNotAuthorizedError("operator_device_scope_forbidden")
+	}
+
 	if req.Ingress.IngressMechanism == MechOperatorSocket {
 		if req.Ingress.TransportRelayed || req.Ingress.SocketScope != req.Scope {
 			return nil, GenericNotAuthorizedError("wrong_socket_scope_or_relayed")
@@ -356,7 +361,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 			if tier == TierAUnentitled {
 				return nil, GenericNotAuthorizedError("tier_a_not_authorized")
 			}
-			if req.Ingress.IngressMechanism == MechTap {
+			if req.Ingress.IngressMechanism == MechTap || req.Ingress.IngressMechanism == MechOperatorDevice {
 				if !e.custody.IsProvisionedForScope(req.Scope) {
 					return nil, newUnprovisionedScopeError(req.Scope)
 				}
@@ -382,8 +387,9 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 
 	// Derive authoritative (channel_mechanism, operator_channel_id) from trusted ingress.
 	var (
-		mech      ChannelMechanism
-		channelID string
+		mech           ChannelMechanism
+		channelID      string
+		serverDeviceID string
 	)
 	switch req.Ingress.IngressMechanism {
 	case MechOperatorSocket:
@@ -393,12 +399,24 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 		}
 		mech = MechOperatorSocket
 		channelID = sockCfg.OperatorChannelID
+	case MechOperatorDevice:
+		dev, ok := e.custody.RemoteDevices[req.Ingress.RemoteDeviceID]
+		if !ok || !dev.ExclusiveNonAgentEndpoint || !dev.allowsScope(ScopeHumanEval) {
+			return nil, GenericNotAuthorizedError("operator_device_not_eligible")
+		}
+		mech = MechOperatorDevice
+		serverDeviceID = dev.DeviceID
+		channelID = req.Ingress.OperatorChannelID
+		if channelID == "" {
+			channelID = dev.DeviceID
+		}
 	case MechTap:
 		dev, ok := e.custody.RemoteDevices[req.Ingress.RemoteDeviceID]
 		if !ok || !dev.ExclusiveNonAgentEndpoint || !dev.allowsScope(req.Scope) {
 			return nil, GenericNotAuthorizedError("tap_not_eligible")
 		}
 		mech = MechTap
+		serverDeviceID = dev.DeviceID
 		channelID = req.Ingress.OperatorChannelID
 		if channelID == "" {
 			channelID = dev.DeviceID
@@ -476,6 +494,12 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 		frozenReasonDigest = SHA256Digest([]byte(req.ReasonText))
 	}
 
+	if req.Scope == ScopeHumanCommandReport {
+		if req.CommandDisposition != "resolved" && req.CommandDisposition != "abandoned" {
+			return nil, redactForTier(tier, invalidRequestScopeErr(ScopeHumanCommandReport, "invalid_disposition", "command report challenge requires disposition resolved or abandoned"), "invalid_disposition")
+		}
+	}
+
 	var (
 		minted *ChallengeRecord
 		outErr *ProtocolError
@@ -535,6 +559,17 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 					chg.ExpiresAt = dec.ExpiresAt.UTC()
 				}
 			}
+			if ownedID := effectiveOwningTargetID(dec); ownedID != "" {
+				if tr, ok := tx.GetTarget(ownedID); ok && (tr.Canceled || tr.Terminal || tr.CancelGen != dec.TargetCancelGen) {
+					outErr = redactForTier(tier, NewError(CodeInvalidTransition, map[string]any{
+						"reason":      "owning_target_canceled",
+						"target_id":   tr.TargetID,
+						"decision_id": dec.DecisionID,
+						"rev":         dec.Rev,
+					}, "Cannot issue challenge for decision %s@%d whose owning target %s is canceled or stale.", dec.DecisionID, dec.Rev, tr.TargetID), "owning_target_canceled")
+					return outErr
+				}
+			}
 			chg.BeadID = dec.BeadID
 			chg.BeadIncarnation = dec.BeadIncarnation
 			chg.DecisionID = dec.DecisionID
@@ -542,7 +577,11 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 			chg.AuthDigest = dec.AuthDigest
 			chg.TargetRef = dec.TargetRef
 			chg.Disposition = req.Disposition
-			chg.DeviceID = req.DeviceID
+			if serverDeviceID != "" {
+				chg.DeviceID = serverDeviceID
+			} else {
+				chg.DeviceID = req.DeviceID
+			}
 			chg.PresentationNonce = req.PresentationNonce
 			chg.PresentationExpiresAt = req.PresentationExpiresAt
 
@@ -602,7 +641,10 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 			} else if req.ReportedOutcomeText != "" {
 				chg.ReportedOutcomeDigest = SHA256Digest([]byte(req.ReportedOutcomeText))
 			}
-			chg.HumanReportedAt = req.HumanReportedAt
+			if req.HumanReportedAt != nil && !req.HumanReportedAt.IsZero() {
+				t := req.HumanReportedAt.UTC()
+				chg.HumanReportedAt = &t
+			}
 
 		case ScopeHumanEval:
 			bead, ok := tx.GetBead(req.BeadID)
@@ -619,6 +661,9 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 			chg.BeadIncarnation = bead.Incarnation
 			chg.CriteriaRev = bead.CriteriaRev
 			chg.CriteriaDigest = bead.CriteriaDigest
+			if serverDeviceID != "" {
+				chg.DeviceID = serverDeviceID
+			}
 			chg.EvaluatedDeliverableDigest = req.EvaluatedDeliverableDigest
 			if chg.EvaluatedDeliverableDigest == "" {
 				chg.EvaluatedDeliverableDigest = bead.DeliverableDigest
@@ -785,6 +830,10 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 	// Unconditionally reject tap/T2b on non-answer dispositions (e.g., supersede/withdraw).
 	if req.Ingress.IngressMechanism == MechTap && req.Disposition != "answer" {
 		return nil, GenericNotAuthorizedError("tap_restricted_to_answer")
+	}
+	// Dedicated B2 operator_device ingress is restricted strictly to human_eval.
+	if req.Ingress.IngressMechanism == MechOperatorDevice {
+		return nil, GenericNotAuthorizedError("operator_device_restricted_to_human_eval")
 	}
 
 	// Direct B1 Unix socket auth-before-lookup.
@@ -1191,6 +1240,18 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 			}, "Decision %s@%d is stale or revised.", dec.DecisionID, dec.Rev), "decision_revised")
 			return outErr
 		}
+		if ownedID := effectiveOwningTargetID(dec); ownedID != "" {
+			if tr, ok := tx.GetTarget(ownedID); ok && (tr.Canceled || tr.Terminal || tr.CancelGen != dec.TargetCancelGen) {
+				outErr = redactForTier(tier, NewError(CodeInvalidTransition, map[string]any{
+					"reason":        "owning_target_canceled",
+					"target_id":     tr.TargetID,
+					"decision_id":   dec.DecisionID,
+					"rev":           dec.Rev,
+					"receipt_count": 0,
+				}, "Decision %s@%d owning target %s is canceled or stale.", dec.DecisionID, dec.Rev, tr.TargetID), "owning_target_canceled")
+				return outErr
+			}
+		}
 
 		// Strict RUN:-before-consent guard (§3.3 overrides looser illustrative examples):
 		// pending same-task RUN: refuses confirmation with 409 pending_obligation, receipt_count: 0!
@@ -1454,7 +1515,11 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 			}
 
 		case MechTap:
-			dev := e.custody.RemoteDevices[req.Ingress.RemoteDeviceID]
+			dev, ok := e.custody.RemoteDevices[req.Ingress.RemoteDeviceID]
+			if !ok || !dev.ExclusiveNonAgentEndpoint || chg.DeviceID == "" || chg.DeviceID != dev.DeviceID {
+				outErr = redactForTier(tier, buildChannelMechanismMismatchError(MechTap, chg, dec, receiptCount), "channel_mechanism_mismatch")
+				return outErr
+			}
 			chooser = Actor{
 				Kind:        "operator",
 				Name:        dev.operatorName(),
@@ -1589,6 +1654,18 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 				t, _ := ParseRFC3339UTC(*parsedManifest.Deadlines.AbsoluteUseUntilCap)
 				succCap = &t
 			}
+			succOwnedTargetID := dec.OwnedByTargetID
+			succTargetCancelGen := dec.TargetCancelGen
+			if succOwnedTargetID == "" && parsedManifest.TargetBinding.TargetRef != "" {
+				if tr, ok := tx.GetTarget(parsedManifest.TargetBinding.TargetRef); ok {
+					succOwnedTargetID = tr.TargetID
+					succTargetCancelGen = tr.CancelGen
+				}
+			} else if succOwnedTargetID != "" {
+				if tr, ok := tx.GetTarget(succOwnedTargetID); ok {
+					succTargetCancelGen = tr.CancelGen
+				}
+			}
 			succRec = &DecisionRecord{
 				DecisionID:          parsedManifest.SuccessorDecisionID,
 				Rev:                 int(parsedManifest.SuccessorRev),
@@ -1596,6 +1673,8 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 				BeadIncarnation:     int(parsedManifest.BeadIncarnation),
 				TargetRef:           parsedManifest.TargetBinding.TargetRef,
 				TargetAttempt:       int(parsedManifest.TargetBinding.TargetAttempt),
+				TargetCancelGen:     succTargetCancelGen,
+				OwnedByTargetID:     succOwnedTargetID,
 				AuthDigest:          submittedManifestDigest,
 				CanonicalTermsBytes: append([]byte(nil), rawManifestBytes...),
 				Terms:               parsedManifest,
@@ -2139,6 +2218,16 @@ func validateHumanAnswerOptionsAndTextMode(dec *DecisionRecord, choiceTag string
 		}
 	}
 	return nil
+}
+
+func effectiveOwningTargetID(dec *DecisionRecord) string {
+	if dec == nil {
+		return ""
+	}
+	if dec.OwnedByTargetID != "" {
+		return dec.OwnedByTargetID
+	}
+	return dec.TargetRef
 }
 
 func equalStringPtr(a, b *string) bool {

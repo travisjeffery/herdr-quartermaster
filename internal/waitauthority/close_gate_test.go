@@ -572,6 +572,8 @@ func TestDirectStatusTransitionCaseInsensitiveAnyNonClosed(t *testing.T) {
 		{BeadStatus("custom_state"), BeadStatusClosed, false, true},
 		{BeadStatusOpen, BeadStatus("CLOSED"), false, true},
 		{BeadStatus("deferred"), BeadStatus("Closed"), false, true},
+		{BeadStatus("open"), BeadStatus(" closed "), false, true},
+		{BeadStatus("deferred"), BeadStatus(" CLOSED "), false, true},
 		{BeadStatus(""), BeadStatus("CLOSED"), false, true},
 		{BeadStatusClosed, BeadStatusClosed, false, false},
 		{BeadStatus("CLOSED"), BeadStatus("closed"), false, false},
