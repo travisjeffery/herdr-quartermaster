@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 const (
@@ -1320,4 +1325,104 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 			t.Fatalf("direct capped verdict should escalate at round 1/1: v=%+v err=%v", vCap, err)
 		}
 	})
+}
+
+func TestV2AuthC_ReviewLoopHelperOnlyViaApplyWait(t *testing.T) {
+	base := time.Date(2026, 12, 6, 2, 34, 0, 0, time.UTC)
+
+	// 1. liveReviewLoopEnv.closeBead refuses unconditionally without ApplyWait (503).
+	liveEnv := liveReviewLoopEnv(defaultConfig(), Herdr{})
+	errLive := liveEnv.closeBead("rev-helper-1", "done")
+	var perrLive *waitauthority.ProtocolError
+	if !errors.As(errLive, &perrLive) || perrLive.Code != waitauthority.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
+		t.Fatalf("liveReviewLoopEnv.closeBead without ApplyWait must refuse 503, got %v", errLive)
+	}
+
+	// 2. cleanupSpawnedReviewers via ApplyWait closes ONLY typed internal_review_helper
+	//    with valid frozen SHA-256 artifact digest; rejects kind=="task" across all 5 active
+	//    statuses and rejects mismatched kind=="internal_council_helper" with 403 not_authorized.
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	eng, store, _, _, ingress := newV2AuthCTestEngine(t, base, func(s *waitauthority.StateSnapshot) {
+		s.Beads["rev-helper-1"] = &waitauthority.BeadRecord{
+			BeadID:      "rev-helper-1",
+			Kind:        waitauthority.BeadKindInternalReviewHelper,
+			Incarnation: 1,
+			Status:      waitauthority.BeadStatusInProgress,
+		}
+		s.Beads["coun-helper-1"] = &waitauthority.BeadRecord{
+			BeadID:      "coun-helper-1",
+			Kind:        waitauthority.BeadKindInternalCouncilHelper,
+			Incarnation: 1,
+			Status:      waitauthority.BeadStatusInProgress,
+		}
+		for _, st := range []struct {
+			id   string
+			auth waitauthority.BeadStatus
+		}{
+			{"task-open", waitauthority.BeadStatusOpen},
+			{"task-in_progress", waitauthority.BeadStatusInProgress},
+			{"task-blocked", waitauthority.BeadStatusBlocked},
+			{"task-needs_me", waitauthority.BeadStatusNeedsMe},
+			{"task-paused", waitauthority.BeadStatusPaused},
+		} {
+			s.Beads[st.id] = &waitauthority.BeadRecord{
+				BeadID:      st.id,
+				Kind:        waitauthority.BeadKindTask,
+				Incarnation: 1,
+				Status:      st.auth,
+			}
+		}
+	})
+
+	impl := Bead{ID: "work-0142", Title: "Implementer", Status: StatusInProgress}
+	revHelper := Bead{ID: "rev-helper-1", Title: "Reviewer helper", Status: StatusInProgress, Labels: []string{"role:" + roleReviewer}}
+	spoofedTask := Bead{ID: "task-open", Title: "Task pretending to be reviewer", Status: StatusOpen, Labels: []string{"role:" + roleReviewer}}
+	f := newFakeReviewEnv(impl, revHelper, spoofedTask)
+	env := f.env()
+	env.authority = eng
+	env.fenceTerm = 1
+	env.ingress = ingress
+
+	st := &ReviewLoopState{
+		Bead:             impl.ID,
+		ReviewerBead:     revHelper.ID,
+		ReviewerSpawned:  true,
+		SpawnedReviewers: []string{revHelper.ID, spoofedTask.ID},
+	}
+	round := ReviewRound{Round: 1, HeadSHA: testHeadSHA1, Verdict: reviewVerdictCanMerge, Summary: "LGTM"}
+	var res ReviewVerdictResult
+	cleanupSpawnedReviewers(env, impl, st, round, "coordinator", base, &res)
+
+	if !slices.Equal(res.ReviewerClosed, []string{"rev-helper-1"}) {
+		t.Fatalf("expected only rev-helper-1 closed, got %v (cleanup=%q)", res.ReviewerClosed, res.ReviewerCleanup)
+	}
+	if store.Snapshot().Beads["rev-helper-1"].Status != waitauthority.BeadStatusClosed {
+		t.Fatalf("expected rev-helper-1 closed in authority store")
+	}
+	if store.Snapshot().Beads["task-open"].Status != waitauthority.BeadStatusOpen {
+		t.Fatalf("spoofed task bead must remain open")
+	}
+
+	// Verify direct CloseTypedHelper("reviewloop", ...) refuses every non-review-helper bead
+	// across all 5 active statuses + internal_council_helper with 403 not_authorized & 0 closes.
+	artDigest := waitconsumer.ComputeFrozenArtifactDigest([]byte("review-artifact"))
+	for _, tc := range []struct {
+		id         string
+		wantStatus waitauthority.BeadStatus
+	}{
+		{"task-open", waitauthority.BeadStatusOpen},
+		{"task-in_progress", waitauthority.BeadStatusInProgress},
+		{"task-blocked", waitauthority.BeadStatusBlocked},
+		{"task-needs_me", waitauthority.BeadStatusNeedsMe},
+		{"task-paused", waitauthority.BeadStatusPaused},
+		{"coun-helper-1", waitauthority.BeadStatusInProgress},
+	} {
+		_, perr := waitconsumer.CloseTypedHelper(context.Background(), eng, 1, ingress, "reviewloop", tc.id, "done", artDigest)
+		if perr == nil || perr.Code != waitauthority.CodeNotAuthorized || perr.HTTPStatus() != http.StatusForbidden {
+			t.Fatalf("reviewloop close on %s expected 403 not_authorized, got %v", tc.id, perr)
+		}
+		if store.Snapshot().Beads[tc.id].Status != tc.wantStatus {
+			t.Fatalf("bead %s status mutated to %s", tc.id, store.Snapshot().Beads[tc.id].Status)
+		}
+	}
 }

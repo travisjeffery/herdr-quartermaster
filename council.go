@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,9 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // Multi-model planning council (`quartermaster council`).
@@ -374,6 +378,10 @@ type councilEnv struct {
 	now            func() time.Time
 	shuffle        func(n int, swap func(i, j int))
 	logf           func(format string, args ...any)
+	authority      waitauthority.ApplyWait
+	fenceTerm      uint64
+	ingress        waitauthority.IngressContext
+	artifactDigest func(helperID string, st *CouncilState) string
 }
 
 func liveCouncilEnv(cfg Config, h Herdr, logf func(string, ...any)) councilEnv {
@@ -385,8 +393,8 @@ func liveCouncilEnv(cfg Config, h Herdr, logf func(string, ...any)) councilEnv {
 		note:       bd.Note,
 		createBead: bd.Create,
 		closeBead: func(id, reason string) error {
-			_, err := bd.run("close", id, "--reason", reason)
-			return err
+			_, perr := waitconsumer.CloseTypedHelper(context.Background(), nil, 0, waitauthority.IngressContext{}, "council", id, reason, "")
+			return perr
 		},
 		resolveHelper: func(id string) (string, error) {
 			return resolve(cfg, hh, id, false)
@@ -1148,7 +1156,7 @@ func cleanupCouncilHelpers(env councilEnv, st *CouncilState, closeReason, by str
 		closed := hb.Status == StatusClosed
 		enforced := false
 		if !closed {
-			if env.closeBead == nil {
+			if env.authority == nil && env.closeBead == nil {
 				continue
 			}
 			var prefix string
@@ -1161,8 +1169,33 @@ func cleanupCouncilHelpers(env councilEnv, st *CouncilState, closeReason, by str
 				prefix = p
 				enforced = true
 			}
-			if err := env.closeBead(helperID, closeReason); err != nil {
-				msgs = append(msgs, fmt.Sprintf("close helper %s failed: %v", helperID, err))
+			var closeErr error
+			if env.authority != nil {
+				artDigest := ""
+				if env.artifactDigest != nil {
+					artDigest = env.artifactDigest(helperID, st)
+				} else {
+					rawCouncil, _ := json.Marshal(struct {
+						Bead       string `json:"bead"`
+						HelperID   string `json:"helper_id"`
+						CloseNote  string `json:"close_note"`
+						FinalPhase string `json:"final_phase"`
+					}{
+						Bead:       st.Bead,
+						HelperID:   helperID,
+						CloseNote:  closeReason,
+						FinalPhase: st.Phase,
+					})
+					artDigest = waitconsumer.ComputeFrozenArtifactDigest(rawCouncil)
+				}
+				if _, perr := waitconsumer.CloseTypedHelper(context.Background(), env.authority, env.fenceTerm, env.ingress, "council", helperID, closeReason, artDigest); perr != nil {
+					closeErr = perr
+				}
+			} else {
+				closeErr = env.closeBead(helperID, closeReason)
+			}
+			if closeErr != nil {
+				msgs = append(msgs, fmt.Sprintf("close helper %s failed: %v", helperID, closeErr))
 				continue
 			}
 			closed = true

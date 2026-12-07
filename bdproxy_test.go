@@ -67,6 +67,9 @@ func TestPlanBDRefuses(t *testing.T) {
 		nil,
 		{"--json"},
 		{"--actor"},
+		{"close", "b-1", "--reason", "done"},
+		{"--json", "close", "b-1", "--reason", "done"},
+		{"--actor", "worker", "close", "b-1", "--reason", "done"},
 		{"dolt", "push"},
 		{"sync"},
 		{"init"},
@@ -226,5 +229,32 @@ func writeFile(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), mode); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestV2AuthC_BdProxyDropsCloseUnconditionally(t *testing.T) {
+	if slices.Contains(bdProxyCommands, "close") {
+		t.Fatalf("bdProxyCommands must unconditionally exclude \"close\"")
+	}
+	for _, tc := range []struct {
+		name string
+		argv []string
+	}{
+		{"plain_close", []string{"close", "work-0142"}},
+		{"close_with_reason", []string{"close", "work-0142", "--reason", "done"}},
+		{"close_with_actor", []string{"--actor", "human", "close", "work-0142", "--reason", "done"}},
+		{"close_force", []string{"close", "--force", "work-0142"}},
+		{"bd_prefixed_close", []string{"bd", "close", "work-0142", "--reason", "done"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := planBD("worker-host", tc.argv); err == nil {
+				t.Fatalf("planBD(%q) succeeded, want unconditional refusal for close", tc.argv)
+			}
+		})
+	}
+	// Non-close allowed commands remain functional.
+	req, err := planBD("worker-host", []string{"show", "work-0142"})
+	if err != nil || req.Command != "show" || !slices.Equal(req.Argv, []string{"--actor", "worker-host", "show", "work-0142"}) {
+		t.Fatalf("show unexpectedly blocked: req=%+v err=%v", req, err)
 	}
 }

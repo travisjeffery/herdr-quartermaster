@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,6 +17,9 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 func TestAcceptanceCriteria(t *testing.T) {
@@ -43,24 +49,15 @@ func TestAcceptanceCriteria(t *testing.T) {
 	}
 }
 
-func TestVerifierScope(t *testing.T) {
-	pr := "PR: https://github.com/o/r/pull/7"
-	run := "run https://github.com/o/r/actions/runs/123"
-	for _, c := range []struct {
-		name   string
-		labels []string
-		notes  string
-		want   bool
-	}{
-		{"PR only", nil, pr, false},
-		{"no PR", nil, "audit written up", true},
-		{"rolling out", []string{LabelRollingOut}, pr, true},
-		{"runs noted, label already removed", nil, pr + "\n" + run, true},
-	} {
-		got, why := verifierScope(Bead{Labels: c.labels, Notes: c.notes})
-		if got != c.want {
-			t.Errorf("%s: got %v (%s), want %v", c.name, got, why, c.want)
-		}
+func TestClosePRNoteNoExemption(t *testing.T) {
+	b := noPRBead()
+	b.Notes = "PR: https://github.com/o/r/pull/71"
+	f := &fakeClose{bead: b, outs: []string{passOut}}
+	if err := closeBead(defaultConfig(), f.env(), b.ID, "merged", "worker", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.prompts) != 1 || f.closed != "merged" || !hasNote(f.notes, "VERIFY: pass [verifier]") {
+		t.Fatalf("PR-note exemption must be deleted (verifier must run): closed=%q prompts=%d notes=%q", f.closed, len(f.prompts), f.notes)
 	}
 }
 
@@ -488,22 +485,22 @@ func TestCloseRetryBoundConfigurable(t *testing.T) {
 	}
 }
 
-func TestCloseOutOfScopeSkipsVerifier(t *testing.T) {
+func TestClosePRNotedBeadStillRunsVerifier(t *testing.T) {
 	b := noPRBead()
 	b.Notes = "PR: https://github.com/o/r/pull/7"
-	f := &fakeClose{bead: b}
+	f := &fakeClose{bead: b, outs: []string{passOut}}
 	if err := closeBead(defaultConfig(), f.env(), b.ID, "merged", "worker", io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if f.closed != "merged" || len(f.prompts) != 0 || len(f.journal) != 0 || hasNote(f.notes, "VERIFY:") {
-		t.Fatalf("a PR-only bead closes as before: closed=%q prompts=%d notes=%q", f.closed, len(f.prompts), f.notes)
+	if f.closed != "merged" || len(f.prompts) != 1 || len(f.journal) != 1 || !hasNote(f.notes, "VERIFY: pass") {
+		t.Fatalf("PR-noted bead must run verifier (zero PR-note exemption): closed=%q prompts=%d notes=%q", f.closed, len(f.prompts), f.notes)
 	}
 }
 
 func TestCloseWithoutAcceptanceSection(t *testing.T) {
 	b := noPRBead()
 	b.Description = "Investigate why the thing is slow and write it up."
-	out := `VERDICT {"verdict":"pass","derived":true,"criteria":[{"criterion":"write-up exists","pass":true,"evidence":"docs/x.md"}]}`
+	out := `VERDICT {"verdict":"pass","derived":true,"criteria":[{"criterion":"write-up exists","pass":true,"evidence":"docs/x.md"},{"criterion":"root cause identified","pass":true,"evidence":"trace in docs/x.md"}]}`
 	f := &fakeClose{bead: b, outs: []string{out}}
 	if err := closeBead(defaultConfig(), f.env(), b.ID, "written up", "worker", io.Discard); err != nil {
 		t.Fatal(err)
@@ -1968,4 +1965,463 @@ func TestVerifierLiveReadOnlyCacheBinding(t *testing.T) {
 	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || len(f.prompts) != 2 {
 		t.Fatalf("changed allow_commands reused stale pass: err=%v prompts=%d", err, len(f.prompts))
 	}
+}
+
+func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testing.T) {
+	protoErrDetails := func(t *testing.T, perr *waitauthority.ProtocolError) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(perr.Envelope())
+		if err != nil {
+			t.Fatalf("marshal protocol error envelope: %v", err)
+		}
+		var env struct {
+			Error struct {
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal protocol error envelope: %v", err)
+		}
+		return env.Error.Details
+	}
+	clockNow := func(c *waitauthority.FixedClock) func() time.Time {
+		return func() time.Time {
+			ts, _ := c.Now()
+			return ts
+		}
+	}
+	base := time.Date(2026, 12, 6, 2, 27, 0, 0, time.UTC)
+	priorBundle := waitconsumer.ComputeFrozenArtifactDigest([]byte("evidence-bundle-round-1"))
+	repairedBundle := waitconsumer.ComputeFrozenArtifactDigest([]byte("evidence-bundle-repaired-2"))
+	deliverableDigest := waitconsumer.ComputeFrozenArtifactDigest([]byte("deliverable-v1"))
+
+	// Bead with 2 explicit criteria AND a merged PR #71 note — PR #71 MUST grant
+	// zero exemption (verifierScope / verifierScopeFor deleted).
+	prBead := Bead{
+		ID:          "work-0142",
+		Title:       "Implement consumer fencing",
+		Status:      StatusInProgress,
+		Description: "## Acceptance\n- tests pass\n- lint clean\n",
+		Notes:       "PR: https://github.com/acme/app/pull/71 (merged)\n",
+	}
+
+	type backendSpec struct {
+		name string
+		cfg  func() Config
+	}
+	backends := []backendSpec{
+		{
+			name: "claude",
+			cfg: func() Config {
+				c := defaultConfig()
+				c.Verifier.Backend = "claude"
+				return c
+			},
+		},
+		{
+			name: "agy",
+			cfg: func() Config {
+				c := defaultConfig()
+				c.Verifier.Backend = "agy"
+				return c
+			},
+		},
+		{
+			name: "pi",
+			cfg: func() Config {
+				c := defaultConfig()
+				c.Verifier.Backend = "pi"
+				return c
+			},
+		},
+		{
+			name: "custom",
+			cfg: func() Config {
+				c := defaultConfig()
+				c.Verifier.Backend = ""
+				c.Verifier.Command = []string{"custom-verifier", "--strict"}
+				return c
+			},
+		},
+	}
+
+	incompletePass := `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test passed"}]}`
+	duplicatePass := `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test passed"},{"criterion":"tests pass","pass":true,"evidence":"go test passed again"}]}`
+	substitutedPass := `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test passed"},{"criterion":"docs updated","pass":true,"evidence":"README edited"}]}`
+	derivedOverExplicitPass := `VERDICT {"verdict":"pass","derived":true,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test passed"},{"criterion":"lint clean","pass":true,"evidence":"go vet clean"}]}`
+	badDigestPass := `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test passed","evidence_digest":"not-a-sha256"},{"criterion":"lint clean","pass":true,"evidence":"go vet clean"}]}`
+	completeFail := `VERDICT {"verdict":"fail","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test passed"},{"criterion":"lint clean","pass":false,"status":"fail","evidence":"vet reported unused var"}]}`
+	completePass := `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test passed"},{"criterion":"lint clean","pass":true,"evidence":"go vet clean"}]}`
+
+	// 1. Across ALL 4 backends, verify:
+	//    (a) merged PR #71 gets zero exemption,
+	//    (b) all candidate-PASS defects return 409 close_unproven, verifier=="not_run",
+	//        verdict_stored_as_pass==false, 0 stored passes, 0 closes, 0 rounds spent
+	//        in BOTH local closeBead AND ApplyWait-backed closeBeadAuthoritative,
+	//    (c) genuine complete FAIL spends +1 round and escalates at max_rounds==2.
+	for _, bspec := range backends {
+		t.Run("backend_"+bspec.name, func(t *testing.T) {
+			cfg := bspec.cfg()
+			cfg.Verifier.MaxRounds = 2
+
+			// (a+b) Local closeBead path: candidate PASS defects spend 0 rounds & 0 closes.
+			for name, badOut := range map[string]string{
+				"incomplete_1_of_2":   incompletePass,
+				"duplicate_c1_c1":     duplicatePass,
+				"substituted_text":    substitutedPass,
+				"derived_on_explicit": derivedOverExplicitPass,
+				"bad_evidence_digest": badDigestPass,
+			} {
+				f := &fakeClose{bead: prBead, outs: []string{badOut}}
+				var out bytes.Buffer
+				err := closeBead(cfg, f.env(), prBead.ID, "done", "worker", &out)
+				if !errors.Is(err, errVerifyCoverageRejected) {
+					t.Fatalf("%s local %s: expected errVerifyCoverageRejected, got %v", bspec.name, name, err)
+				}
+				var perr *waitauthority.ProtocolError
+				if !errors.As(err, &perr) || perr.Code != waitauthority.CodeCloseUnproven || perr.HTTPStatus() != http.StatusConflict {
+					t.Fatalf("%s local %s: expected 409 close_unproven, got %v", bspec.name, name, err)
+				}
+				cp, _ := perr.Details["close_proof"].(map[string]any)
+				if perr.Details["verdict_stored_as_pass"] != false || perr.Details["exempt_admissions"] != 0 ||
+					cp["verifier"] != string(waitauthority.VerifierNotRun) {
+					t.Fatalf("%s local %s: unexpected details %+v", bspec.name, name, perr.Details)
+				}
+				if f.closed != "" || len(f.journal) != 0 || len(f.prompts) != 1 {
+					t.Fatalf("%s local %s: must spend 0 rounds, store 0 passes, admit 0 closes (closed=%q journal=%d prompts=%d)",
+						bspec.name, name, f.closed, len(f.journal), len(f.prompts))
+				}
+			}
+
+			// (b2) Authoritative ApplyWait close path: all candidate PASS defects rejected
+			// with 409 close_unproven, verifier=="not_run", 0 rounds spent, 0 closes.
+			eng, store, clock, _, ingress := newV2AuthCTestEngine(t, base, func(s *waitauthority.StateSnapshot) {
+				s.Beads["work-0142"].EvidenceBundleDigest = priorBundle
+				s.Beads["work-0142"].DeliverableDigest = deliverableDigest
+			})
+			snapBefore := store.Snapshot()
+			for name, badOut := range map[string]string{
+				"incomplete_1_of_2":   incompletePass,
+				"duplicate_c1_c1":     duplicatePass,
+				"substituted_text":    substitutedPass,
+				"derived_on_explicit": derivedOverExplicitPass,
+				"bad_evidence_digest": badDigestPass,
+			} {
+				f := &fakeClose{bead: prBead, outs: []string{badOut}}
+				env := f.env()
+				env.now = clockNow(clock)
+				env.authority = eng
+				env.authorityOpts = &closeAuthorityOpts{
+					FenceTerm:                     1,
+					Ingress:                       ingress,
+					AutonomyLevel:                 5,
+					VerdictID:                     "vrd-bad-" + name,
+					EvaluatedDeliverableDigest:    deliverableDigest,
+					EvaluatedEvidenceBundleDigest: priorBundle,
+				}
+				err := closeBead(cfg, env, prBead.ID, "done", "worker", io.Discard)
+				var perr *waitauthority.ProtocolError
+				if !errors.As(err, &perr) || perr.Code != waitauthority.CodeCloseUnproven || perr.HTTPStatus() != http.StatusConflict {
+					t.Fatalf("%s auth %s: expected 409 close_unproven, got %v", bspec.name, name, err)
+				}
+				det := protoErrDetails(t, perr)
+				cp, _ := det["close_proof"].(map[string]any)
+				if det["verdict_stored_as_pass"] != false || cp["verifier"] != string(waitauthority.VerifierNotRun) {
+					t.Fatalf("%s auth %s: unexpected close_proof %+v", bspec.name, name, det)
+				}
+				if store.Snapshot().Beads["work-0142"].ConsecutiveFails != 0 || store.Snapshot().Beads["work-0142"].Status == waitauthority.BeadStatusClosed {
+					t.Fatalf("%s auth %s: defective candidate PASS mutated fails/status", bspec.name, name)
+				}
+			}
+			if !store.Snapshot().Equal(snapBefore) {
+				t.Fatalf("%s auth: defective candidate PASS verdicts must leave store untouched", bspec.name)
+			}
+
+			// (c) Genuine complete FAIL spends +1 round; round 2 (with repair linkage & changed evidence)
+			// hits max_rounds==2 and escalates to needs_me without resetting cap.
+			curEng := eng
+			curStore := store
+			curClock := clock
+			curBundle := priorBundle
+			var prevFailID *string
+			for round := 1; round <= 2; round++ {
+				if round == 2 {
+					curBundle = waitconsumer.ComputeFrozenArtifactDigest([]byte("evidence-bundle-round-2-" + bspec.name))
+					snapR2 := curStore.Snapshot()
+					snapR2.Beads["work-0142"].EvidenceBundleDigest = curBundle
+					storeR2 := waitauthority.NewMemoryStore(snapR2)
+					witnessR2, err := waitauthority.NewInMemoryWitness(snapR2)
+					if err != nil {
+						t.Fatalf("%s round 2 witness: %v", bspec.name, err)
+					}
+					clockR2 := waitauthority.NewFixedClock(base.Add(20 * time.Second))
+					engR2, err := waitauthority.NewEngine(waitauthority.EngineConfig{}, storeR2, witnessR2, clockR2)
+					if err != nil {
+						t.Fatalf("%s round 2 engine: %v", bspec.name, err)
+					}
+					curEng, curStore, curClock = engR2, storeR2, clockR2
+				} else {
+					curClock.Set(base.Add(10 * time.Second))
+				}
+				f := &fakeClose{bead: prBead, outs: []string{completeFail}}
+				env := f.env()
+				env.now = clockNow(curClock)
+				env.authority = curEng
+				vid := fmt.Sprintf("vrd-fail-%d", round)
+				env.authorityOpts = &closeAuthorityOpts{
+					FenceTerm:                     1,
+					Ingress:                       ingress,
+					AutonomyLevel:                 5,
+					VerdictID:                     vid,
+					EvaluatedDeliverableDigest:    deliverableDigest,
+					EvaluatedEvidenceBundleDigest: curBundle,
+					RepairOfVerdictID:             prevFailID,
+				}
+				err := closeBead(cfg, env, prBead.ID, "done", "worker", io.Discard)
+				var perr *waitauthority.ProtocolError
+				if !errors.As(err, &perr) || perr.Code != waitauthority.CodeCloseUnproven {
+					t.Fatalf("%s fail round %d: expected 409 close_unproven, got %v", bspec.name, round, err)
+				}
+				det := protoErrDetails(t, perr)
+				cp, _ := det["close_proof"].(map[string]any)
+				if cp["verifier"] != string(waitauthority.VerifierFail) || det["evaluation_state"] != string(waitauthority.EvalVerifierFailed) {
+					t.Fatalf("%s fail round %d: want verifier=fail & verifier_failed, got %+v", bspec.name, round, det)
+				}
+				if curStore.Snapshot().Beads["work-0142"].ConsecutiveFails != round {
+					t.Fatalf("%s fail round %d: want consecutive_fails=%d, got %d",
+						bspec.name, round, round, curStore.Snapshot().Beads["work-0142"].ConsecutiveFails)
+				}
+				if round == 2 {
+					if f.status != StatusNeedsMe || curStore.Snapshot().Beads["work-0142"].Status != waitauthority.BeadStatusNeedsMe {
+						t.Fatalf("%s fail round 2: expected escalation to StatusNeedsMe, got local=%q store=%s",
+							bspec.name, f.status, curStore.Snapshot().Beads["work-0142"].Status)
+					}
+				}
+				prev := vid
+				prevFailID = &prev
+			}
+		})
+	}
+
+	// 2. Repair linkage + strictly changed evidence bundle digest -> complete 2-of-2 PASS closes cleanly.
+	t.Run("repair_linkage_and_changed_bundle_closes_cleanly", func(t *testing.T) {
+		cfg := defaultConfig()
+		cfg.Verifier.Backend = "agy"
+		eng, store, clock, _, ingress := newV2AuthCTestEngine(t, base, func(s *waitauthority.StateSnapshot) {
+			s.Beads["work-0142"].EvidenceBundleDigest = priorBundle
+			s.Beads["work-0142"].DeliverableDigest = deliverableDigest
+		})
+
+		// Round 1 substantive fail.
+		f1 := &fakeClose{bead: prBead, outs: []string{completeFail}}
+		env1 := f1.env()
+		env1.now = clockNow(clock)
+		env1.authority = eng
+		env1.authorityOpts = &closeAuthorityOpts{
+			FenceTerm:                     1,
+			Ingress:                       ingress,
+			AutonomyLevel:                 5,
+			VerdictID:                     "vrd-1100aa",
+			EvaluatedDeliverableDigest:    deliverableDigest,
+			EvaluatedEvidenceBundleDigest: priorBundle,
+		}
+		if err := closeBead(cfg, env1, prBead.ID, "done", "worker", io.Discard); err == nil {
+			t.Fatalf("expected round 1 fail error")
+		}
+
+		// Repair attempt with UNCHANGED evidence bundle digest must be refused (409 close_unproven).
+		clock.Set(base.Add(30 * time.Second))
+		repairRef := "vrd-1100aa"
+		fSame := &fakeClose{bead: prBead, outs: []string{completePass}}
+		envSame := fSame.env()
+		envSame.now = clockNow(clock)
+		envSame.authority = eng
+		envSame.authorityOpts = &closeAuthorityOpts{
+			FenceTerm:                     1,
+			Ingress:                       ingress,
+			AutonomyLevel:                 5,
+			VerdictID:                     "vrd-same-bundle",
+			EvaluatedDeliverableDigest:    deliverableDigest,
+			EvaluatedEvidenceBundleDigest: priorBundle,
+			RepairOfVerdictID:             &repairRef,
+		}
+		if err := closeBead(cfg, envSame, prBead.ID, "done", "worker", io.Discard); err == nil {
+			t.Fatalf("repair PASS with unchanged evidence bundle must be refused")
+		}
+
+		// Update bead's current evidence bundle digest to repairedBundle (post-fix artifact),
+		// then Round 2 repair pass with strictly changed evidence bundle digest & RepairOfVerdictID closes cleanly.
+		snapRepaired := store.Snapshot()
+		snapRepaired.Beads["work-0142"].EvidenceBundleDigest = repairedBundle
+		store2 := waitauthority.NewMemoryStore(snapRepaired)
+		witness2, err := waitauthority.NewInMemoryWitness(snapRepaired)
+		if err != nil {
+			t.Fatalf("NewInMemoryWitness(repaired): %v", err)
+		}
+		clock2 := waitauthority.NewFixedClock(base.Add(time.Minute))
+		eng2, err := waitauthority.NewEngine(waitauthority.EngineConfig{}, store2, witness2, clock2)
+		if err != nil {
+			t.Fatalf("NewEngine(repaired): %v", err)
+		}
+		f2 := &fakeClose{bead: prBead, outs: []string{completePass}}
+		env2 := f2.env()
+		env2.now = clockNow(clock2)
+		env2.authority = eng2
+		opts2 := &closeAuthorityOpts{
+			FenceTerm:                     1,
+			Ingress:                       ingress,
+			AutonomyLevel:                 5,
+			VerdictID:                     "vrd-2200bb",
+			EvaluatedDeliverableDigest:    deliverableDigest,
+			EvaluatedEvidenceBundleDigest: repairedBundle,
+			RepairOfVerdictID:             &repairRef,
+		}
+		env2.authorityOpts = opts2
+		var out bytes.Buffer
+		if err := closeBead(cfg, env2, prBead.ID, "done", "worker", &out); err != nil {
+			t.Fatalf("repaired complete 2-of-2 PASS failed: %v", err)
+		}
+		if opts2.LastResponse == nil {
+			t.Fatalf("expected LastResponse to be populated")
+		}
+		rec, ok := opts2.LastResponse.StoredRecord.(waitauthority.StandaloneVerifierCloseRecord)
+		if !ok {
+			t.Fatalf("expected StandaloneVerifierCloseRecord, got %T", opts2.LastResponse.StoredRecord)
+		}
+		if rec.ExemptAdmissions != 0 || rec.CloseAdmissions != 1 ||
+			rec.CloseProof.Verifier != waitauthority.VerifierPass ||
+			rec.Authorization.Mode != "dial_auto" || rec.Authorization.Chooser != nil ||
+			store2.Snapshot().Beads["work-0142"].Status != waitauthority.BeadStatusClosed {
+			t.Fatalf("unexpected close record: %+v", rec)
+		}
+	})
+
+	// 3. Strict freshness boundary: freshness_until - 1s succeeds, exact equality now == freshness_until refuses!
+	t.Run("strict_freshness_boundary_local_and_authoritative", func(t *testing.T) {
+		passAt := time.Date(2026, 12, 6, 2, 28, 0, 0, time.UTC)
+		freshnessUntil := passAt.Add(passFresh) // 03:28:00Z
+
+		// Local verifyRounds strict inequality:
+		recs := []journalRecord{{At: passAt, Kind: journalVerify, Bead: "work-0142", Pass: true}}
+		if _, fresh := verifyRounds(recs, "work-0142", freshnessUntil.Add(-time.Second).Add(-passFresh)); !fresh {
+			t.Fatalf("expected fresh at freshness_until - 1s")
+		}
+		if _, fresh := verifyRounds(recs, "work-0142", freshnessUntil.Add(-passFresh)); fresh {
+			t.Fatalf("exact equality now == freshness_until must NOT be fresh")
+		}
+
+		// Authoritative ApplyWait reuse at freshness_until - 1s (succeeds) vs exact equality (refuses 409 verifier="not_run" verdict_expired).
+		vCtx := waitconsumer.ComputeFrozenArtifactDigest([]byte("vctx-fresh"))
+		specs, critDig := waitconsumer.CanonicalCriterionSpecs([]string{"tests pass", "lint clean"})
+		mkSeed := func(s *waitauthority.StateSnapshot) {
+			b := s.Beads["work-0142"]
+			b.DeliverableDigest = deliverableDigest
+			b.EvidenceBundleDigest = repairedBundle
+			b.VerifierContextHash = vCtx
+			b.RequestedCriteria = specs
+			b.CriteriaDigest = critDig
+			b.LatestVerifierPass = &waitauthority.VerifierVerdict{
+				VerdictID:             "vrd-fresh-1",
+				Backend:               "agy",
+				Mode:                  "live-readonly",
+				Outcome:               waitauthority.VerifierPass,
+				BeadIncarnation:       1,
+				CriteriaRev:           1,
+				CriteriaDigest:        critDig,
+				RequestedCriterionIDs: []string{"c1", "c2"},
+				EvaluatedCriteria: []waitauthority.EvaluatedCriterion{
+					{
+						CriterionID: "c1", CriterionText: "tests pass", CriterionDigest: specs[0].CriterionDigest,
+						Pass: true, Status: "pass", Evidence: "ok", EvidenceDigest: waitconsumer.ComputeFrozenArtifactDigest([]byte("e1")),
+						BoundCriteriaRev: 1, BoundEvidenceBundleDigest: repairedBundle, BoundVerifierContextDigest: vCtx,
+					},
+					{
+						CriterionID: "c2", CriterionText: "lint clean", CriterionDigest: specs[1].CriterionDigest,
+						Pass: true, Status: "pass", Evidence: "ok", EvidenceDigest: waitconsumer.ComputeFrozenArtifactDigest([]byte("e2")),
+						BoundCriteriaRev: 1, BoundEvidenceBundleDigest: repairedBundle, BoundVerifierContextDigest: vCtx,
+					},
+				},
+				EvaluatedDeliverableDigest:    deliverableDigest,
+				EvaluatedEvidenceBundleDigest: repairedBundle,
+				VerifierContextDigest:         vCtx,
+				EvaluatedAt:                   passAt,
+				FreshnessUntil:                freshnessUntil,
+			}
+		}
+
+		cfg := defaultConfig()
+		cfg.Verifier.Backend = "agy"
+
+		// At freshness_until - 1s: reuse succeeds!
+		engOK, storeOK, clockOK, _, ingressOK := newV2AuthCTestEngine(t, freshnessUntil.Add(-time.Second), mkSeed)
+		fOK := &fakeClose{bead: prBead}
+		envOK := fOK.env()
+		envOK.now = clockNow(clockOK)
+		envOK.authority = engOK
+		envOK.authorityOpts = &closeAuthorityOpts{
+			FenceTerm:         1,
+			Ingress:           ingressOK,
+			AutonomyLevel:     5,
+			ReusePriorVerdict: true,
+		}
+		if err := closeBead(cfg, envOK, prBead.ID, "done", "worker", io.Discard); err != nil {
+			t.Fatalf("reuse at freshness_until - 1s should succeed, got %v", err)
+		}
+		if storeOK.Snapshot().Beads["work-0142"].Status != waitauthority.BeadStatusClosed {
+			t.Fatalf("expected bead closed on valid reuse")
+		}
+
+		// At exact equality now == freshness_until: refuses 409 close_unproven, verifier=="not_run", unusable_reason=="verdict_expired".
+		engExp, storeExp, clockExp, _, ingressExp := newV2AuthCTestEngine(t, freshnessUntil, mkSeed)
+		fExp := &fakeClose{bead: prBead}
+		envExp := fExp.env()
+		envExp.now = clockNow(clockExp)
+		envExp.authority = engExp
+		envExp.authorityOpts = &closeAuthorityOpts{
+			FenceTerm:         1,
+			Ingress:           ingressExp,
+			AutonomyLevel:     5,
+			ReusePriorVerdict: true,
+		}
+		err := closeBead(cfg, envExp, prBead.ID, "done", "worker", io.Discard)
+		var perr *waitauthority.ProtocolError
+		if !errors.As(err, &perr) || perr.Code != waitauthority.CodeCloseUnproven || perr.HTTPStatus() != http.StatusConflict {
+			t.Fatalf("exact freshness_until equality must refuse 409 close_unproven, got %v", err)
+		}
+		detExp := protoErrDetails(t, perr)
+		cp, _ := detExp["close_proof"].(map[string]any)
+		vd, _ := cp["verifier_detail"].(map[string]any)
+		if cp["verifier"] != string(waitauthority.VerifierNotRun) || vd["unusable_reason"] != "verdict_expired" {
+			t.Fatalf("exact freshness_until must emit verifier=='not_run' (never 'stale') and verdict_expired, got %+v", detExp)
+		}
+		if storeExp.Snapshot().Beads["work-0142"].Status == waitauthority.BeadStatusClosed {
+			t.Fatalf("expired reuse must admit 0 closes")
+		}
+	})
+
+	// 4. Path 1 (--by human) under ApplyWait with unprovisioned single-UID custody refuses 503 fail-closed.
+	t.Run("path1_unprovisioned_custody_refused_503", func(t *testing.T) {
+		cfg := defaultConfig()
+		eng, store, clock, _, ingress := newV2AuthCTestEngine(t, base)
+		f := &fakeClose{bead: prBead}
+		env := f.env()
+		env.now = clockNow(clock)
+		env.authority = eng
+		env.authorityOpts = &closeAuthorityOpts{
+			FenceTerm: 1,
+			Ingress:   ingress,
+			Mode:      waitauthority.CloseModeDirectHumanEval,
+		}
+		err := closeBead(cfg, env, prBead.ID, "human reviewed", "human", io.Discard)
+		var perr *waitauthority.ProtocolError
+		if !errors.As(err, &perr) || perr.Code != waitauthority.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable {
+			t.Fatalf("unprovisioned Path 1 must refuse 503 unsupported_authority, got %v", err)
+		}
+		if perr.Details["reason"] != "operator_provenance_unverified" {
+			t.Fatalf("expected operator_provenance_unverified reason, got %+v", perr.Details)
+		}
+		if store.Snapshot().Beads["work-0142"].Status == waitauthority.BeadStatusClosed {
+			t.Fatalf("unprovisioned Path 1 must admit 0 closes")
+		}
+	})
 }

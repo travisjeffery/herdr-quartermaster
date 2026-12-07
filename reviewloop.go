@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -18,6 +19,9 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // Implementer <-> skeptical reviewer ping-pong loop.
@@ -345,6 +349,10 @@ type reviewLoopEnv struct {
 	event            func(Event) error
 	journal          func(journalRecord) error
 	now              func() time.Time
+	authority        waitauthority.ApplyWait
+	fenceTerm        uint64
+	ingress          waitauthority.IngressContext
+	artifactDigest   func(revID string, r ReviewRound) string
 }
 
 func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
@@ -357,8 +365,8 @@ func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 		setStatus:  bd.SetStatus,
 		createBead: bd.Create,
 		closeBead: func(id, reason string) error {
-			_, err := bd.run("close", id, "--reason", reason)
-			return err
+			_, perr := waitconsumer.CloseTypedHelper(context.Background(), nil, 0, waitauthority.IngressContext{}, "reviewloop", id, reason, "")
+			return perr
 		},
 		resolveReviewer: func(id string) (string, error) {
 			return resolve(cfg, hh, id, false)
@@ -1312,7 +1320,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 		closed := revBead.Status == StatusClosed
 		cleanupEnforced := false
 		if !closed {
-			if env.closeBead == nil {
+			if env.authority == nil && env.closeBead == nil {
 				continue
 			}
 			var prefix string
@@ -1325,8 +1333,23 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 				prefix = p
 				cleanupEnforced = true
 			}
-			if err := env.closeBead(revID, closeReason); err != nil {
-				msgs = append(msgs, fmt.Sprintf("close reviewer %s failed: %v", revID, err))
+			var closeErr error
+			if env.authority != nil {
+				artDigest := ""
+				if env.artifactDigest != nil {
+					artDigest = env.artifactDigest(revID, r)
+				} else {
+					rawRound, _ := json.Marshal(r)
+					artDigest = waitconsumer.ComputeFrozenArtifactDigest(rawRound)
+				}
+				if _, perr := waitconsumer.CloseTypedHelper(context.Background(), env.authority, env.fenceTerm, env.ingress, "reviewloop", revID, closeReason, artDigest); perr != nil {
+					closeErr = perr
+				}
+			} else {
+				closeErr = env.closeBead(revID, closeReason)
+			}
+			if closeErr != nil {
+				msgs = append(msgs, fmt.Sprintf("close reviewer %s failed: %v", revID, closeErr))
 				continue
 			}
 			closed = true

@@ -179,26 +179,7 @@ func parsePiVerifierOutput(out string) (string, error) {
 }
 
 func validatePiVerdict(r verifierResult, criteria []string) error {
-	bad := func(s string) error { return fmt.Errorf("%w: %s", errVerifierOutput, s) }
-	if r.Verdict != "pass" && r.Verdict != "fail" {
-		return bad("verdict must be pass or fail")
-	}
-	if len(criteria) == 0 {
-		if !r.Derived || len(r.Criteria) < 2 || len(r.Criteria) > 4 {
-			return bad("expected 2-4 derived criteria")
-		}
-	} else if r.Derived || len(r.Criteria) != len(criteria) {
-		return bad("verdict must cover every supplied criterion")
-	}
-	for i, c := range r.Criteria {
-		if strings.TrimSpace(c.Criterion) == "" || strings.TrimSpace(c.Evidence) == "" {
-			return bad("criterion and evidence must be nonempty")
-		}
-		if len(criteria) > 0 && c.Criterion != criteria[i] {
-			return bad("criterion text or order differs from the acceptance criteria")
-		}
-	}
-	return nil
+	return validateUniversalVerdict(r, criteria)
 }
 
 // A legacy (or differently scoped) cached pass must not skip the newly

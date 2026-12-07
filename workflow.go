@@ -21,6 +21,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // Durable code-defined rollout workflows built on top of plan.go / executor.go
@@ -215,6 +218,14 @@ type workflowEnv struct {
 	runVerify      func(ctx context.Context, b Bead) (verifierResult, error)
 	now            func() time.Time
 	logf           func(format string, a ...any)
+
+	// Authoritative V2-Auth H1/H3 consumer fields (optional; nil in legacy unit tests).
+	consumer            *waitconsumer.Consumer
+	ingress             waitauthority.IngressContext
+	sink                waitconsumer.ConditionalSink
+	authBinding         *PlanAuthorityBinding
+	cancelKey           string
+	cancelExpectedStamp string
 }
 
 func liveWorkflowEnv(cfg Config) workflowEnv {
@@ -1073,6 +1084,19 @@ func cancelWorkflow(env workflowEnv, ref, reason, by string) (workflowState, err
 		reason = "canceled"
 	}
 	now := env.clock().UTC()
+	if env.consumer != nil {
+		targetID := spec.ID
+		if env.authBinding != nil && env.authBinding.TargetID != "" {
+			targetID = env.authBinding.TargetID
+		}
+		key := env.cancelKey
+		if key == "" {
+			key = fmt.Sprintf("wf-cancel:%s:%d", spec.ID, now.UnixNano())
+		}
+		if _, perr := env.consumer.CancelTarget(context.Background(), env.ingress, spec.Bead, targetID, env.cancelExpectedStamp, reason, key); perr != nil {
+			return st, perr
+		}
+	}
 	if err := appendWorkflowEvent(spec, workflowEvent{
 		At:   now,
 		Kind: wfEventCanceled,
@@ -1141,6 +1165,25 @@ func approveWorkflow(ctx context.Context, env workflowEnv, ref string, stepNum i
 		}
 	}
 	now := env.clock().UTC()
+	if env.consumer != nil && env.consumer.Engine != nil {
+		snap := env.consumer.Engine.Store().Snapshot()
+		if env.authBinding != nil && env.authBinding.TargetID != "" {
+			if tgt, ok := snap.Targets[env.authBinding.TargetID]; ok && (tgt.Canceled || tgt.Terminal) {
+				unlock()
+				return st, waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+					"reason":    "target_already_canceled",
+					"target_id": tgt.TargetID,
+				}, "Workflow target %s is already canceled; approval refused with zero admission.", tgt.TargetID)
+			}
+		}
+		if obls := env.consumer.PendingObligationsForBead(spec.Bead); len(obls) > 0 {
+			unlock()
+			return st, waitauthority.NewError(waitauthority.CodePendingObligation, map[string]any{
+				"obligation_ids": obls,
+				"receipt_count":  0,
+			}, "Pending RUN: obligation(s) %s bar workflow approval on %s.", strings.Join(obls, ", "), spec.Bead)
+		}
+	}
 	if cur := st.Steps[stepNum-1]; cur.Status == "ok" && now.Before(cur.ApprovalExp) {
 		unlock()
 		return st, fmt.Errorf("%w: step %d (%s) is already approved and completed", errWorkflow, stepNum, step.Name)
@@ -1177,7 +1220,9 @@ func approveWorkflow(ctx context.Context, env workflowEnv, ref string, stepNum i
 		_ = env.note(spec.Bead, fmt.Sprintf("WORKFLOW APPROVED [%s] step %d (%s) digest %s by %s until %s", spec.ID, stepNum, step.Name, short(boundDigest), by, now.Add(ttl).Format("15:04")))
 	}
 	if b.Status == StatusNeedsMe && env.setStatus != nil {
-		_ = env.setStatus(spec.Bead, StatusInProgress)
+		if env.consumer == nil || len(env.consumer.PendingObligationsForBead(spec.Bead)) == 0 {
+			_ = env.setStatus(spec.Bead, StatusInProgress)
+		}
 	}
 	unlock()
 	return advanceWorkflow(ctx, env, spec.ID)
@@ -1765,6 +1810,16 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 				Source: "workflow",
 				Steps:  []Step{ps},
 			}
+			if env.consumer != nil {
+				if env.authBinding == nil {
+					return failStep(n, step.Name, 9, "", "", "authoritative workflow step requires bound parent receipt lineage (authBinding missing)")
+				}
+				bindingCopy := *env.authBinding
+				if bindingCopy.SlotID == "" {
+					bindingCopy.SlotID = fmt.Sprintf("slot-%d", n)
+				}
+				p.Authority = &bindingCopy
+			}
 			rawPlan, err := json.Marshal(p)
 			if err != nil {
 				return failStep(n, step.Name, 9, "", "", err.Error())
@@ -1779,6 +1834,69 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 			}
 			planClass, _ := classifyPlan(env.cfg, func(string) (Bead, error) { return b, nil }, parsedPlan)
 			effClass := max(max(planClass, step.Class), gateClass)
+
+			// Authoritative H1 fencing: never settle from cached planDone by
+			// digest alone (prevents attempt2 reuse of cached completions), and
+			// enforce derived materialization invariants before execution.
+			if env.consumer != nil {
+				a := parsedPlan.Authority
+				parentUseUntil := a.UseUntil
+				if env.consumer.Engine != nil && a.ReceiptID != "" {
+					if rcpt, ok := env.consumer.Engine.Store().Snapshot().Receipts[a.ReceiptID]; ok && rcpt.UseUntil != nil {
+						parentUseUntil = rcpt.UseUntil.UTC()
+					}
+				}
+				if perr := validateDerivedPlanMaterialization(
+					parsedPlan,
+					a.DecisionID,
+					a.ReceiptID,
+					a.TargetID,
+					a.Attempt,
+					[]string{a.SlotID},
+					parentUseUntil,
+					now,
+				); perr != nil {
+					return failStep(n, step.Name, effClass, "", planDigest, perr.Error())
+				}
+				if err := storePlan(parsedPlan, planDigest); err != nil {
+					return st, err
+				}
+				if env.execPlan == nil {
+					return failStep(n, step.Name, effClass, "", planDigest, "no plan executor configured")
+				}
+				kind, execErr := env.execPlan(ctx, planDigest)
+				if execErr != nil {
+					if errors.Is(execErr, errBusy) {
+						return st, execErr
+					}
+					return failStep(n, step.Name, effClass, "", planDigest, execErr.Error())
+				}
+				afterEvents, _ := readPlanEvents(planDigest)
+				var evidenceParts []string
+				for _, pe := range currentRun(afterEvents) {
+					if pe.Kind == planOutcome && pe.Result == resultOK && pe.Evidence != "" {
+						evidenceParts = append(evidenceParts, pe.Evidence)
+					}
+				}
+				if kind == planDone {
+					evText := strings.Join(evidenceParts, "; ")
+					if evText == "" {
+						evText = "plan " + short(planDigest) + " done"
+					}
+					if err := record(workflowEvent{
+						Kind:       wfEventStepOK,
+						Step:       n,
+						StepName:   step.Name,
+						Class:      effClass,
+						PlanDigest: planDigest,
+						Evidence:   evText,
+					}); err != nil {
+						return st, err
+					}
+					continue
+				}
+				return failStep(n, step.Name, effClass, "", planDigest, fmt.Sprintf("plan %s ended with %s", short(planDigest), kind))
+			}
 
 			// Crash-safe idempotency: if the child plan already finished, settle step_ok without re-running.
 			existingPlanEvents, err := readPlanEvents(planDigest)
@@ -2021,18 +2139,35 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 					return st, err
 				}
 			case wfVerifyAcceptance:
-				recs, _ := readJournal(time.Time{})
-				if _, fresh := verifyRounds(recs, spec.Bead, now.Add(-passFresh)); fresh {
-					if err := record(workflowEvent{
-						Kind:     wfEventStepOK,
-						Step:     n,
-						StepName: step.Name,
-						Class:    step.Class,
-						Evidence: "fresh acceptance verifier pass in journal",
-					}); err != nil {
-						return st, err
+				if env.consumer != nil && env.consumer.Engine != nil {
+					if beadRec, ok := env.consumer.Engine.Store().Snapshot().Beads[spec.Bead]; ok {
+						if perr := waitauthority.ValidateReusableVerifierPass(beadRec, now); perr == nil {
+							if err := record(workflowEvent{
+								Kind:     wfEventStepOK,
+								Step:     n,
+								StepName: step.Name,
+								Class:    step.Class,
+								Evidence: "fresh bound acceptance verifier pass in authoritative store",
+							}); err != nil {
+								return st, err
+							}
+							continue
+						}
 					}
-					continue
+				} else {
+					recs, _ := readJournal(time.Time{})
+					if _, fresh := verifyRounds(recs, spec.Bead, now.Add(-passFresh)); fresh {
+						if err := record(workflowEvent{
+							Kind:     wfEventStepOK,
+							Step:     n,
+							StepName: step.Name,
+							Class:    step.Class,
+							Evidence: "fresh acceptance verifier pass in journal",
+						}); err != nil {
+							return st, err
+						}
+						continue
+					}
 				}
 				if env.runVerify == nil {
 					return waitStep(n, step.Name, step.Class, -1, "", "", "", "waiting for acceptance verifier pass")
@@ -2040,6 +2175,12 @@ func advanceWorkflow(ctx context.Context, env workflowEnv, ref string) (workflow
 				res, err := env.runVerify(ctx, b)
 				if err != nil {
 					return failStep(n, step.Name, step.Class, "", "", "verifier: "+err.Error())
+				}
+				if res.Verdict == "pass" {
+					if vErr := validateUniversalCandidatePass(res, acceptanceCriteria(b.Description)); vErr != nil {
+						// Rejected candidate PASS: do NOT store as pass, do NOT spend substantive failure round.
+						return failStep(n, step.Name, step.Class, "", "", vErr.Error())
+					}
 				}
 				_ = appendJournal(journalRecord{
 					At:     now,

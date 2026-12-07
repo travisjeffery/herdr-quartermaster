@@ -19,6 +19,9 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // Acceptance and the verifier: the worker that does a bead
@@ -1729,36 +1732,6 @@ func bullet(t string) (string, bool) {
 	return "", false
 }
 
-// verifierScope says whether closing b needs a verifier pass, and why. Its
-// work ends at a merged PR, and so needs none, when its notes link a PR and
-// nothing follows the merge: no rolling-out label and no Actions run noted.
-// The runs count because a worker told to remove the label when the rollout
-// ends may do so before it closes.
-func verifierScope(b Bead) (bool, string) {
-	switch {
-	case b.HasLabel(LabelRollingOut):
-		return true, "labelled " + LabelRollingOut
-	case len(NotedRuns(b.Notes)) > 0:
-		return true, "Actions runs noted after the work"
-	case len(NotedPRs(b.Notes)) == 0:
-		return true, "no PR noted"
-	}
-	return false, "work ends at its PR"
-}
-
-// verifierScopeFor reports whether closing b needs a verifier pass under cfg.
-// When GitHub forge is disabled for b's repository, GitHub PRs and Actions
-// runs do not govern closure, so closing requires the read-only verifier.
-func verifierScopeFor(cfg Config, b Bead) (bool, string) {
-	if !cfg.repoUsesGitHub(cfg.repoFor(b)) {
-		if b.HasLabel(LabelRollingOut) {
-			return true, "labelled " + LabelRollingOut
-		}
-		return true, "GitHub forge disabled for repo"
-	}
-	return verifierScope(b)
-}
-
 // verifierPrompt is everything the verifier sees: the task, the criteria and
 // where to look. It leaves out the worker's notes and close reason, which are
 // the conclusion being checked; only the URLs in them and the results of
@@ -1875,11 +1848,18 @@ Return every supplied criterion exactly once, in order, copying its text exactly
 }
 
 type criterionResult struct {
-	Criterion string `json:"criterion"`
-	Pass      bool   `json:"pass"`
-	Status    string `json:"status,omitempty"`
-	BlockedBy string `json:"blocked_by,omitempty"`
-	Evidence  string `json:"evidence"`
+	CriterionID                string `json:"criterion_id,omitempty"`
+	Criterion                  string `json:"criterion"`
+	CriterionDigest            string `json:"criterion_digest,omitempty"`
+	Pass                       bool   `json:"pass"`
+	Status                     string `json:"status,omitempty"`
+	BlockedBy                  string `json:"blocked_by,omitempty"`
+	Evidence                   string `json:"evidence"`
+	EvidenceRef                string `json:"evidence_ref,omitempty"`
+	EvidenceDigest             string `json:"evidence_digest,omitempty"`
+	BoundCriteriaRev           int    `json:"bound_criteria_rev,omitempty"`
+	BoundEvidenceBundleDigest  string `json:"bound_evidence_bundle_digest,omitempty"`
+	BoundVerifierContextDigest string `json:"bound_verifier_context_digest,omitempty"`
 }
 
 func (c criterionResult) effectiveStatus() (status, blockedBy string) {
@@ -2360,6 +2340,30 @@ type closeEnv struct {
 	// checkAutoresearchClean verifies autoresearch beads have no .auto/ or
 	// autoresearch.* artifacts left in the branch diff before closing.
 	checkAutoresearchClean func(b Bead) error
+
+	// Authoritative V2-Auth storage-owner close wiring (optional; nil in legacy unit tests).
+	authority     waitauthority.ApplyWait
+	authorityOpts *closeAuthorityOpts
+}
+
+// closeAuthorityOpts supplies storage-owner close context for authoritative
+// Path 1 (human_evaluated) and Path 2 (standalone verifier) closes.
+type closeAuthorityOpts struct {
+	FenceTerm                     uint64
+	Ingress                       waitauthority.IngressContext
+	Mode                          waitauthority.CloseMode
+	AutonomyLevel                 int
+	VerdictID                     string
+	EvaluatedDeliverableDigest    string
+	EvaluatedEvidenceBundleDigest string
+	VerifierContextDigest         string
+	RepairOfVerdictID             *string
+	ReusePriorVerdict             bool
+	EvalChallengeID               string
+	EvalNonce                     string
+	PriorFailuresAcknowledged     []string
+	OperatorProof                 *waitauthority.OperatorProof
+	LastResponse                  *waitauthority.CloseBeadResponse
 }
 
 func liveCloseEnv(cfg Config) closeEnv {
@@ -2498,17 +2502,282 @@ func runVerifierContext(ctx context.Context, v VerifierConfig, dir, prompt strin
 // so a close that failed for another reason can be retried without a rerun.
 const passFresh = time.Hour
 
-var errVerifyFailed = errors.New("verifier failed the bead")
+var (
+	errVerifyFailed           = errors.New("verifier failed the bead")
+	errVerifyCoverageRejected = errors.New("verifier candidate pass rejected at coverage/binding boundary")
+)
+
+// validateUniversalCandidatePass enforces universal 1:1 per-criterion coverage
+// and bound non-empty evidence across EVERY verifier backend (claude, agy, pi,
+// or custom — zero backend conditional) BEFORE storing or reusing a candidate
+// PASS verdict. Rejected candidate PASS verdicts return a structured
+// 409 close_unproven ProtocolError with verifier="not_run" and
+// verdict_stored_as_pass=false (0 stored passes, 0 closes, 0 rounds spent).
+func validateUniversalCandidatePass(r verifierResult, criteria []string) *waitauthority.ProtocolError {
+	return validateUniversalCandidatePassForBackend(r, criteria, "", "", "", "", time.Now().UTC())
+}
+
+func validateUniversalCandidatePassForBackend(
+	r verifierResult,
+	criteria []string,
+	backend string,
+	mode string,
+	evidenceBundleDigest string,
+	verifierCtxDigest string,
+	checkedAt time.Time,
+) *waitauthority.ProtocolError {
+	if backend == "" {
+		backend = "verifier"
+	}
+	if mode == "" {
+		mode = "live-readonly"
+	}
+	if checkedAt.IsZero() {
+		checkedAt = time.Now().UTC()
+	} else {
+		checkedAt = checkedAt.UTC()
+	}
+
+	makeErr := func(unusableReason string, missingProof []string, msg string, reqIDs, evalIDs, missingIDs, dupIDs []string) *waitauthority.ProtocolError {
+		if reqIDs == nil {
+			reqIDs = []string{}
+		}
+		if evalIDs == nil {
+			evalIDs = []string{}
+		}
+		if missingIDs == nil {
+			missingIDs = []string{}
+		}
+		if dupIDs == nil {
+			dupIDs = []string{}
+		}
+		_, critDigest := waitconsumer.CanonicalCriterionSpecs(criteria)
+		return waitauthority.NewError(waitauthority.CodeCloseUnproven, map[string]any{
+			"exempt_admissions":      0,
+			"close_admissions":       0,
+			"verdict_stored_as_pass": false,
+			"missing_proof":          missingProof,
+			"close_proof": map[string]any{
+				"own_completed_pr":            string(waitauthority.ProofUnproven),
+				"merged_at_bound_head":        string(waitauthority.ProofUnproven),
+				"remaining_work":              string(waitauthority.RemainingUnknown),
+				"clean_holds_and_obligations": string(waitauthority.ProofProven),
+				"verifier":                    string(waitauthority.VerifierNotRun),
+				"missing_proof":               missingProof,
+				"criteria_digest":             critDigest,
+				"verifier_detail": map[string]any{
+					"backend":                          backend,
+					"mode":                             mode,
+					"unusable_reason":                  unusableReason,
+					"requested_criterion_ids":          reqIDs,
+					"evaluated_criterion_ids":          evalIDs,
+					"missing_criterion_ids":            missingIDs,
+					"duplicate_criterion_ids":          dupIDs,
+					"evaluated_evidence_bundle_digest": evidenceBundleDigest,
+					"verifier_context_digest":          verifierCtxDigest,
+					"checked_at":                       checkedAt.Format(time.RFC3339),
+				},
+			},
+		}, "%s", msg)
+	}
+
+	if r.Verdict != "pass" {
+		return makeErr("incomplete_criterion_coverage", []string{"complete_criterion_coverage"},
+			fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: verdict must be pass, got %q. Not stored as pass.", backend, r.Verdict),
+			nil, nil, nil, nil)
+	}
+
+	if len(criteria) == 0 {
+		if !r.Derived || len(r.Criteria) < 2 || len(r.Criteria) > 4 {
+			return makeErr("incomplete_criterion_coverage", []string{"explicit_acceptance_criteria"},
+				fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: expected 2-4 unique derived criteria when no explicit acceptance criteria exist. Not stored as pass.", backend),
+				nil, nil, nil, nil)
+		}
+		seenText := make(map[string]bool, len(r.Criteria))
+		for i, c := range r.Criteria {
+			txt := strings.TrimSpace(c.Criterion)
+			if txt == "" || (strings.TrimSpace(c.Evidence) == "" && strings.TrimSpace(c.EvidenceRef) == "") {
+				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: derived criterion %d has empty criterion or evidence. Not stored as pass.", backend, i+1),
+					nil, nil, nil, nil)
+			}
+			if seenText[txt] {
+				return makeErr("duplicate_criterion_id", []string{"complete_criterion_coverage"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: duplicate derived criterion %q. Not stored as pass.", backend, txt),
+					nil, nil, nil, []string{txt})
+			}
+			seenText[txt] = true
+			if !c.Pass || (c.Status != "" && c.Status != criterionStatusPass) || strings.TrimSpace(c.BlockedBy) != "" {
+				return makeErr("mismatched_criterion_evidence", []string{"complete_criterion_coverage"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: derived criterion %d is not passing. Not stored as pass.", backend, i+1),
+					nil, nil, nil, nil)
+			}
+			if c.EvidenceDigest != "" && !waitauthority.ValidateSHA256Digest(c.EvidenceDigest) {
+				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: invalid evidence_digest on derived criterion %d. Not stored as pass.", backend, i+1),
+					nil, nil, nil, nil)
+			}
+		}
+		return nil
+	}
+
+	reqIDs := make([]string, len(criteria))
+	reqByID := make(map[string]string, len(criteria))
+	reqIDByText := make(map[string]string, len(criteria))
+	for i, text := range criteria {
+		id := fmt.Sprintf("c%d", i+1)
+		reqIDs[i] = id
+		reqByID[id] = text
+		reqIDByText[text] = id
+	}
+
+	if r.Derived {
+		return makeErr("incomplete_criterion_coverage", []string{"complete_criterion_coverage"},
+			fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: derived criteria substitution is forbidden when explicit acceptance criteria exist. Not stored as pass.", backend),
+			reqIDs, nil, reqIDs, nil)
+	}
+
+	seenID := make(map[string]int, len(r.Criteria))
+	evalIDs := make([]string, 0, len(r.Criteria))
+	var dupIDs []string
+	var extraIDs []string
+	for i, c := range r.Criteria {
+		id := strings.TrimSpace(c.CriterionID)
+		if id == "" {
+			if matchedID, ok := reqIDByText[c.Criterion]; ok {
+				id = matchedID
+			} else if i < len(reqIDs) && strings.TrimSpace(c.Criterion) != "" {
+				id = fmt.Sprintf("unmatched-%d", i+1)
+			} else {
+				id = fmt.Sprintf("empty-%d", i+1)
+			}
+		}
+		evalIDs = append(evalIDs, id)
+		seenID[id]++
+		if seenID[id] == 2 {
+			dupIDs = append(dupIDs, id)
+		}
+		if _, ok := reqByID[id]; !ok {
+			extraIDs = append(extraIDs, id)
+		}
+	}
+	var missingIDs []string
+	for _, id := range reqIDs {
+		if seenID[id] == 0 {
+			missingIDs = append(missingIDs, id)
+		}
+	}
+
+	if len(dupIDs) > 0 {
+		return makeErr("duplicate_criterion_id", []string{"complete_criterion_coverage"},
+			fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: duplicate criterion ID(s) %s. Not stored as pass.", backend, strings.Join(dupIDs, ", ")),
+			reqIDs, evalIDs, missingIDs, dupIDs)
+	}
+
+	// Distinguish a substituted criterion under a matching criterion_id from missing/incomplete coverage.
+	if len(r.Criteria) == len(criteria) && len(missingIDs) == 0 && len(extraIDs) == 0 {
+		for i, c := range r.Criteria {
+			expectedID := reqIDs[i]
+			expectedText := criteria[i]
+			if c.CriterionID != "" && c.CriterionID != expectedID {
+				// Allow lookup by ID while verifying exact text/digest match below.
+				if wantText, ok := reqByID[c.CriterionID]; ok {
+					expectedText = wantText
+				}
+			}
+			if c.Criterion != expectedText {
+				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s text substituted (%q != %q). Not stored as pass.", backend, expectedID, c.Criterion, expectedText),
+					reqIDs, evalIDs, nil, nil)
+			}
+			expectedDigest := waitconsumer.ComputeFrozenArtifactDigest([]byte(expectedText))
+			if c.CriterionDigest != "" && c.CriterionDigest != expectedDigest {
+				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s digest mismatch. Not stored as pass.", backend, expectedID),
+					reqIDs, evalIDs, nil, nil)
+			}
+			if !c.Pass || (c.Status != "" && c.Status != criterionStatusPass) || strings.TrimSpace(c.BlockedBy) != "" {
+				return makeErr("mismatched_criterion_evidence", []string{"complete_criterion_coverage"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s is not passing inside candidate PASS. Not stored as pass.", backend, expectedID),
+					reqIDs, evalIDs, nil, nil)
+			}
+			if strings.TrimSpace(c.Evidence) == "" && strings.TrimSpace(c.EvidenceRef) == "" {
+				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s has empty evidence. Not stored as pass.", backend, expectedID),
+					reqIDs, evalIDs, nil, nil)
+			}
+			if c.EvidenceDigest != "" && !waitauthority.ValidateSHA256Digest(c.EvidenceDigest) {
+				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s has invalid evidence_digest. Not stored as pass.", backend, expectedID),
+					reqIDs, evalIDs, nil, nil)
+			}
+			if evidenceBundleDigest != "" && c.BoundEvidenceBundleDigest != "" && c.BoundEvidenceBundleDigest != evidenceBundleDigest {
+				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s evidence_bundle_digest mismatch. Not stored as pass.", backend, expectedID),
+					reqIDs, evalIDs, nil, nil)
+			}
+			if verifierCtxDigest != "" && c.BoundVerifierContextDigest != "" && c.BoundVerifierContextDigest != verifierCtxDigest {
+				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
+					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s verifier_context_digest mismatch. Not stored as pass.", backend, expectedID),
+					reqIDs, evalIDs, nil, nil)
+			}
+		}
+		return nil
+	}
+
+	// If same length as requested criteria with an unrecognized/substituted criterion text, report mismatched_criterion_evidence.
+	if len(r.Criteria) == len(criteria) && len(extraIDs) > 0 {
+		return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
+			fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion text substituted or unrequested (%s). Not stored as pass.", backend, strings.Join(extraIDs, ", ")),
+			reqIDs, evalIDs, missingIDs, nil)
+	}
+
+	return makeErr("incomplete_criterion_coverage", []string{"complete_criterion_coverage"},
+		fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: incomplete criterion coverage (evaluated %d of %d requested criteria; missing %s). Not stored as pass.", backend, len(r.Criteria), len(criteria), strings.Join(missingIDs, ", ")),
+		reqIDs, evalIDs, missingIDs, nil)
+}
+
+// validateUniversalVerdict checks structural validity for both candidate PASS
+// and FAIL reports across EVERY backend (claude, agy, pi, custom).
+func validateUniversalVerdict(r verifierResult, criteria []string) error {
+	if r.Verdict != "pass" && r.Verdict != "fail" {
+		return fmt.Errorf("%w: verdict must be pass or fail", errVerifierOutput)
+	}
+	if r.Verdict == "pass" {
+		if perr := validateUniversalCandidatePass(r, criteria); perr != nil {
+			return fmt.Errorf("%w: %w", errVerifierOutput, perr)
+		}
+		return nil
+	}
+	// Genuine fail report validation: require at least one criterion with non-empty text and evidence.
+	if len(criteria) == 0 {
+		if !r.Derived || len(r.Criteria) < 2 || len(r.Criteria) > 4 {
+			return fmt.Errorf("%w: expected 2-4 derived criteria", errVerifierOutput)
+		}
+	} else if r.Derived || len(r.Criteria) != len(criteria) {
+		return fmt.Errorf("%w: verdict must cover every supplied criterion", errVerifierOutput)
+	}
+	for i, c := range r.Criteria {
+		if strings.TrimSpace(c.Criterion) == "" || (strings.TrimSpace(c.Evidence) == "" && strings.TrimSpace(c.EvidenceRef) == "") {
+			return fmt.Errorf("%w: criterion and evidence must be nonempty", errVerifierOutput)
+		}
+		if len(criteria) > 0 && c.Criterion != criteria[i] {
+			return fmt.Errorf("%w: criterion text or order differs from the acceptance criteria", errVerifierOutput)
+		}
+	}
+	return nil
+}
 
 // verifyRounds is the bead's verify records since its last pass: the failed
-// rounds in a row, and whether the latest record is a pass at or after since.
+// rounds in a row, and whether the latest record is a pass strictly after since
+// (enforcing strict now < freshness_until; exact equality refuses!).
 func verifyRounds(recs []journalRecord, id string, since time.Time) (fails int, fresh bool) {
 	for _, r := range recs {
 		if r.Kind != journalVerify || r.Bead != id {
 			continue
 		}
 		if r.Pass {
-			fails, fresh = 0, !r.At.Before(since)
+			fails, fresh = 0, r.At.After(since)
 		} else {
 			fails, fresh = fails+1, false
 		}
@@ -2517,11 +2786,10 @@ func verifyRounds(recs []journalRecord, id string, since time.Time) (fails int, 
 }
 
 // closeBead is `quartermaster close <bead> --reason R [--by WHO]`, the close
-// path that keeps a worker from certifying its own in-scope bead. by is who
-// asked: the operator closes as the evaluator and skips the verifier; anyone else needs
-// the dial to allow closing (class 3) and, for an in-scope bead, a verifier
-// pass. A fail goes back to the caller with the failing criteria; maxRounds
-// fails in a row send the bead to the operator.
+// path that keeps a worker from certifying its own bead. Under V2-Auth there
+// is zero PR-note exemption (verifierScope/verifierScopeFor deleted): every
+// non-operator close requires a fresh bound independent read-only verifier
+// passing universal 1:1 per-criterion coverage across every backend.
 func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) error {
 	if strings.TrimSpace(reason) == "" {
 		return errors.New("close needs --reason \"<what shipped and how it was verified>\"")
@@ -2529,6 +2797,10 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 	b, err := env.show(id)
 	if err != nil {
 		return err
+	}
+	// Authoritative V2-Auth storage-owner close path (Path 1 / Path 2 through ApplyWait).
+	if env.authority != nil {
+		return closeBeadAuthoritative(cfg, env, b, reason, by, w)
 	}
 	if b.Status == StatusClosed {
 		return fmt.Errorf("%s is already closed", id)
@@ -2538,24 +2810,23 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 			return err
 		}
 	}
+
 	prefix, err := env.enforce(b, by)
 	if err != nil {
 		return err
 	}
-	inScope, why := verifierScopeFor(cfg, b)
+	why := "universal independent verifier gate"
+	if b.HasLabel(LabelRollingOut) {
+		why = "labelled " + LabelRollingOut
+	}
 	note := func(text string) {
 		if err := env.note(id, text); err != nil {
 			fmt.Fprintf(w, "note %s: %v\n", id, err)
 		}
 	}
-	switch {
-	case cfg.isOperator(by):
-		if inScope {
-			note(fmt.Sprintf("VERIFY: skipped [%s] %s closed it as the evaluator (%s)", by, by, why))
-		}
-	case !inScope:
-		fmt.Fprintf(w, "%s: no verifier (%s)\n", id, why)
-	default:
+	if cfg.isOperator(by) {
+		note(fmt.Sprintf("VERIFY: skipped [%s] %s closed it as the evaluator (%s)", by, by, why))
+	} else {
 		if err := verify(cfg, env, b, reason, why, note, w); err != nil {
 			return err
 		}
@@ -2577,6 +2848,253 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 		note(prefix + " close — " + reason)
 	}
 	fmt.Fprintf(w, "closed %s\n", id)
+	return nil
+}
+
+// closeBeadAuthoritative routes Path 1 (storage-verified separate-custody
+// operator close) and Path 2 (standalone local verifier close with universal
+// 1:1 per-criterion coverage across all backends) directly through ApplyWait.
+func closeBeadAuthoritative(cfg Config, env closeEnv, b Bead, reason, by string, w io.Writer) error {
+	opts := env.authorityOpts
+	if opts == nil {
+		opts = &closeAuthorityOpts{}
+	}
+	ctx := context.Background()
+	now := env.now().UTC()
+	mode := opts.Mode
+	if mode == "" {
+		if cfg.isOperator(by) {
+			mode = waitauthority.CloseModeDirectHumanEval
+		} else {
+			mode = waitauthority.CloseModeStandaloneVerifier
+		}
+	}
+
+	// Path 1: direct operator evaluation close (NEVER trusts cfg.isOperator(by)
+	// alone; ApplyWait enforces separate-custody operator capability or refuses
+	// fail-closed 503 unsupported_authority / sanitized 403 not_authorized).
+	if mode == waitauthority.CloseModeDirectHumanEval {
+		resp, perr := env.authority.CloseBead(ctx, waitauthority.CloseBeadRequest{
+			FenceTerm:                     opts.FenceTerm,
+			Ingress:                       opts.Ingress,
+			Mode:                          waitauthority.CloseModeDirectHumanEval,
+			WriterKind:                    "operator",
+			BeadID:                        b.ID,
+			Reason:                        reason,
+			EvalChallengeID:               opts.EvalChallengeID,
+			EvalNonce:                     opts.EvalNonce,
+			PriorFailuresAcknowledged:     opts.PriorFailuresAcknowledged,
+			EvaluatedDeliverableDigest:    opts.EvaluatedDeliverableDigest,
+			EvaluatedEvidenceBundleDigest: opts.EvaluatedEvidenceBundleDigest,
+			OperatorProof:                 opts.OperatorProof,
+		})
+		if perr != nil {
+			return perr
+		}
+		opts.LastResponse = resp
+		fmt.Fprintf(w, "closed %s\n", b.ID)
+		return nil
+	}
+
+	// Path 2: standalone local verifier close (zero PR-note exemption; universal
+	// 1:1 per-criterion coverage across EVERY backend).
+	actorKind := "worker"
+	if by == "coordinator" {
+		actorKind = "coordinator"
+	}
+	execActor := &waitauthority.Actor{
+		Kind: actorKind,
+		Name: by,
+		Attestation: waitauthority.Attestation{
+			Level: waitauthority.AttestAgent,
+			Via:   waitauthority.ViaCLI,
+		},
+	}
+
+	// Optional reuse of a prior bound verifier pass (enforcing strict now < freshness_until).
+	if opts.ReusePriorVerdict {
+		resp, perr := env.authority.CloseBead(ctx, waitauthority.CloseBeadRequest{
+			FenceTerm:         opts.FenceTerm,
+			Ingress:           opts.Ingress,
+			Mode:              waitauthority.CloseModeStandaloneVerifier,
+			WriterKind:        actorKind,
+			Executor:          execActor,
+			BeadID:            b.ID,
+			Reason:            reason,
+			AutonomyLevel:     opts.AutonomyLevel,
+			ReusePriorVerdict: true,
+		})
+		if perr != nil {
+			return perr
+		}
+		opts.LastResponse = resp
+		fmt.Fprintf(w, "closed %s\n", b.ID)
+		return nil
+	}
+
+	prompt := verifierPrompt(cfg, b)
+	backend := cfg.Verifier.Backend
+	if backend == "" {
+		if len(cfg.Verifier.Command) > 0 {
+			backend = "custom"
+		} else {
+			backend = "claude"
+		}
+	}
+	vCtxDigest := opts.VerifierContextDigest
+	if vCtxDigest == "" {
+		vCtxDigest = waitconsumer.ComputeFrozenArtifactDigest([]byte(backend + "\x00" + cfg.Verifier.Model + "\x00" + prompt))
+	}
+	criteria := acceptanceCriteria(b.Description)
+
+	out, runErr := env.verify(expandHome(cfg.repoFor(b)), prompt)
+	if runErr != nil && !errors.Is(runErr, errVerifierOutput) {
+		return waitauthority.NewError(waitauthority.CodeUnavailable, map[string]any{
+			"exempt_admissions": 0,
+			"close_admissions":  0,
+			"close_proof": map[string]any{
+				"verifier": string(waitauthority.VerifierNotRun),
+				"verifier_detail": map[string]any{
+					"backend":         backend,
+					"unusable_reason": "verifier_unavailable",
+					"checked_at":      now.Format(time.RFC3339),
+				},
+			},
+		}, "Standalone verifier unavailable (backend %s could not run; verifier not run): %v", backend, runErr)
+	}
+	res, parseErr := parseVerdict(out)
+	if runErr != nil {
+		parseErr = runErr
+	}
+	if parseErr != nil {
+		return waitauthority.NewError(waitauthority.CodeCloseUnproven, map[string]any{
+			"exempt_admissions":      0,
+			"close_admissions":       0,
+			"verdict_stored_as_pass": false,
+			"close_proof": map[string]any{
+				"verifier": string(waitauthority.VerifierNotRun),
+				"verifier_detail": map[string]any{
+					"backend":         backend,
+					"unusable_reason": "malformed_verdict",
+					"checked_at":      now.Format(time.RFC3339),
+				},
+			},
+		}, "Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: %v. Not stored as pass.", backend, parseErr)
+	}
+
+	verdictID := opts.VerdictID
+	if verdictID == "" {
+		sum := sha256.Sum256([]byte(b.ID + now.Format(time.RFC3339Nano)))
+		verdictID = fmt.Sprintf("vrd-%06x", sum[:3])
+	}
+	deliverableDigest := opts.EvaluatedDeliverableDigest
+	if deliverableDigest == "" {
+		deliverableDigest = waitconsumer.ComputeFrozenArtifactDigest([]byte(b.ID + ":" + reason))
+	}
+	evidenceBundleDigest := opts.EvaluatedEvidenceBundleDigest
+	if evidenceBundleDigest == "" {
+		evidenceBundleDigest = waitconsumer.ComputeFrozenArtifactDigest([]byte(out))
+	}
+
+	// Build CandidateVerdictInput faithfully without repairing missing, duplicate,
+	// or mismatched criterion IDs/digests so ApplyWait rejects every defect.
+	evals := make([]waitauthority.EvaluatedCriterion, 0, len(res.Criteria))
+	reqIDByText := make(map[string]string, len(criteria))
+	for i, text := range criteria {
+		reqIDByText[text] = fmt.Sprintf("c%d", i+1)
+	}
+	for i, c := range res.Criteria {
+		cid := strings.TrimSpace(c.CriterionID)
+		if cid == "" {
+			if mapped, ok := reqIDByText[c.Criterion]; ok {
+				cid = mapped
+			} else {
+				cid = fmt.Sprintf("c%d", i+1)
+			}
+		}
+		cdig := c.CriterionDigest
+		if cdig == "" && c.Criterion != "" {
+			cdig = waitconsumer.ComputeFrozenArtifactDigest([]byte(c.Criterion))
+		}
+		evDig := c.EvidenceDigest
+		if evDig == "" && (strings.TrimSpace(c.Evidence) != "" || strings.TrimSpace(c.EvidenceRef) != "") {
+			evDig = waitconsumer.ComputeFrozenArtifactDigest([]byte(c.Evidence + "|" + c.EvidenceRef))
+		}
+		st := c.Status
+		if st == "" {
+			if c.Pass {
+				st = criterionStatusPass
+			} else {
+				st, _ = c.effectiveStatus()
+			}
+		}
+		bRev := c.BoundCriteriaRev
+		if bRev == 0 {
+			bRev = 1
+		}
+		bBundle := c.BoundEvidenceBundleDigest
+		if bBundle == "" {
+			bBundle = evidenceBundleDigest
+		}
+		bCtx := c.BoundVerifierContextDigest
+		if bCtx == "" {
+			bCtx = vCtxDigest
+		}
+		evals = append(evals, waitauthority.EvaluatedCriterion{
+			CriterionID:                cid,
+			CriterionText:              c.Criterion,
+			CriterionDigest:            cdig,
+			Pass:                       c.Pass,
+			Status:                     st,
+			BlockedBy:                  c.BlockedBy,
+			Evidence:                   c.Evidence,
+			EvidenceRef:                c.EvidenceRef,
+			EvidenceDigest:             evDig,
+			BoundCriteriaRev:           bRev,
+			BoundEvidenceBundleDigest:  bBundle,
+			BoundVerifierContextDigest: bCtx,
+		})
+	}
+
+	verdictToken := res.Verdict
+	if verdictToken == "fail" && res.failureKind() == "policy" {
+		verdictToken = "policy_blocked"
+	}
+
+	cand := &waitauthority.CandidateVerdictInput{
+		VerdictID:                     verdictID,
+		Backend:                       backend,
+		Mode:                          "live-readonly",
+		Derived:                       res.Derived,
+		Verdict:                       verdictToken,
+		EvaluatedCriteria:             evals,
+		EvaluatedDeliverableDigest:    deliverableDigest,
+		EvaluatedEvidenceBundleDigest: evidenceBundleDigest,
+		VerifierContextDigest:         vCtxDigest,
+		EvaluatedAt:                   now,
+		FreshnessUntil:                now.Add(passFresh),
+		RepairOfVerdictID:             opts.RepairOfVerdictID,
+	}
+
+	resp, perr := env.authority.CloseBead(ctx, waitauthority.CloseBeadRequest{
+		FenceTerm:        opts.FenceTerm,
+		Ingress:          opts.Ingress,
+		Mode:             waitauthority.CloseModeStandaloneVerifier,
+		WriterKind:       actorKind,
+		Executor:         execActor,
+		BeadID:           b.ID,
+		Reason:           reason,
+		AutonomyLevel:    opts.AutonomyLevel,
+		CandidateVerdict: cand,
+	})
+	if perr != nil {
+		if ts, _ := perr.Details["task_state"].(string); ts == string(waitauthority.BeadStatusNeedsMe) && env.setStatus != nil {
+			_ = env.setStatus(b.ID, StatusNeedsMe)
+		}
+		return perr
+	}
+	opts.LastResponse = resp
+	fmt.Fprintf(w, "closed %s\n", b.ID)
 	return nil
 }
 
@@ -2622,8 +3140,23 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 		}
 		err = runErr
 	}
-	if err == nil && cfg.Verifier.Backend == "pi" {
-		err = validatePiVerdict(res, acceptanceCriteria(b.Description))
+	// Universal candidate-PASS 1:1 per-criterion coverage & bound evidence gate
+	// across EVERY verifier backend (claude, agy, pi, custom — zero backend conditional!).
+	// Rejected candidate PASS verdicts spend ZERO substantive failure rounds,
+	// store ZERO passes, admit ZERO closes, and emit verifier="not_run".
+	if err == nil && res.Verdict == "pass" {
+		backend := cfg.Verifier.Backend
+		if backend == "" {
+			if len(cfg.Verifier.Command) > 0 {
+				backend = "custom"
+			} else {
+				backend = "claude"
+			}
+		}
+		if covErr := validateUniversalCandidatePassForBackend(res, acceptanceCriteria(b.Description), backend, "live-readonly", "", verifierContext, now); covErr != nil {
+			fmt.Fprintf(w, "%s: %s\n", b.ID, covErr.Message)
+			return fmt.Errorf("%w: %w", errVerifyCoverageRejected, covErr)
+		}
 	}
 	// The journal reader caps each JSONL record at 1 MiB. Keep summaries
 	// well below that even after JSON escaping, or a verdict could make

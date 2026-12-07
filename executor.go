@@ -21,6 +21,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // The executor (docs/design/execution-plan.md, "Execution and durability")
@@ -78,6 +81,13 @@ type executor struct {
 	now     func() time.Time
 	sleep   func(ctx context.Context, d time.Duration)
 	logf    func(format string, a ...any)
+
+	// Authoritative V2-Auth H1 last-consumer fencing fields (optional; nil in legacy unit tests).
+	consumer    *waitconsumer.Consumer
+	sinks       map[string]waitconsumer.ConditionalSink
+	ingress     waitauthority.IngressContext
+	observeHead func(ctx context.Context, s Step) (string, error)
+	lastAuthErr *waitauthority.ProtocolError
 
 	mu    sync.Mutex
 	socks map[string]net.Listener
@@ -298,6 +308,12 @@ func (x *executor) execPlan(ctx context.Context, digest string) (string, error) 
 		return "", err
 	}
 	if e, ok := lastRun(events); ok && (e.Kind == planDone || e.Kind == planFailed) {
+		if x.consumer != nil && e.Kind == planFailed {
+			x.lastAuthErr = waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+				"reason": "terminal_failed_plan_cannot_restart_under_old_approval",
+			}, "Terminal failed plan %s cannot be restarted under an old approval.", short(digest))
+			return planFailed, x.lastAuthErr
+		}
 		return e.Kind, nil
 	}
 	b, err := x.show(p.Bead)
@@ -308,6 +324,9 @@ func (x *executor) execPlan(ctx context.Context, digest string) (string, error) 
 	for _, s := range p.Steps {
 		c, _ := x.cfg.stepClass(b, s)
 		class = max(class, c)
+	}
+	if x.consumer != nil {
+		return x.execPlanAuthoritative(ctx, digest, p, events, b, class)
 	}
 	// Every step needs a runner before the first one runs, so a plan never
 	// stops halfway for want of one.
@@ -330,6 +349,209 @@ func (x *executor) execPlan(ctx context.Context, digest string) (string, error) 
 		}
 	}
 	return x.end(digest, p, class, planDone, "")
+}
+
+// execPlanAuthoritative runs a plan strictly through waitconsumer.Consumer and
+// conditional sinks, enforcing H1 last-consumer fencing across every step and
+// resume without trusting digest-only planApproved events or cached completions.
+func (x *executor) execPlanAuthoritative(ctx context.Context, digest string, p Plan, events []planEvent, b Bead, class int) (string, error) {
+	x.lastAuthErr = nil
+
+	// Reject standalone spoofing / missing parent receipt lineage.
+	if p.Authority == nil || strings.TrimSpace(p.Authority.ReceiptID) == "" {
+		standalone := p.Authority != nil && p.Authority.Standalone
+		proof := ""
+		targetID := ""
+		if p.Authority != nil {
+			proof = p.Authority.StandaloneProof
+			targetID = p.Authority.TargetID
+		}
+		firstTarget := ""
+		firstKind := ""
+		if len(p.Steps) > 0 {
+			firstTarget = p.Steps[0].Target
+			firstKind = p.Steps[0].Op
+		}
+		perr := x.consumer.CheckStandaloneIndependence(p.Bead, targetID, firstTarget, firstKind, standalone, proof)
+		if perr == nil {
+			perr = waitauthority.NewError(waitauthority.CodeNotAuthorized, map[string]any{
+				"reason": "missing_parent_receipt_lineage",
+			}, "Authoritative plan %s requires parent receipt lineage.", short(digest))
+		}
+		x.lastAuthErr = perr
+		kind, endErr := x.end(digest, p, class, planFailed, perr.Error())
+		if endErr != nil {
+			return kind, endErr
+		}
+		return kind, perr
+	}
+
+	auth := p.Authority
+	beadIncarnation := auth.BeadIncarnation
+	if beadIncarnation <= 0 {
+		beadIncarnation = 1
+	}
+
+	for i, s := range p.Steps {
+		n := i + 1
+		state, attempts := stepState(events, n)
+		if state == resultOK {
+			continue
+		}
+		if state == resultFailed {
+			return x.end(digest, p, class, planFailed, fmt.Sprintf("step %d failed", n))
+		}
+
+		slotID := auth.SlotID
+		if len(auth.SlotIDs) > i && auth.SlotIDs[i] != "" {
+			slotID = auth.SlotIDs[i]
+		}
+		if slotID == "" {
+			slotID = fmt.Sprintf("slot-%d", n)
+		}
+		intentKey := auth.IntentKey
+		if intentKey == "" {
+			intentKey = fmt.Sprintf("plan:%s:%s:step:%d", auth.ChildInstanceID, slotID, n)
+		}
+		manifest := stepToEffectManifest(p, s, beadIncarnation, slotID, intentKey)
+		if perr := manifest.Validate(); perr != nil {
+			x.lastAuthErr = perr
+			kind, endErr := x.end(digest, p, class, planFailed, perr.Error())
+			if endErr != nil {
+				return kind, endErr
+			}
+			return kind, perr
+		}
+
+		observedHead := s.Pre["head_sha"]
+		if x.observeHead != nil {
+			if h, herr := x.observeHead(ctx, s); herr == nil && h != "" {
+				observedHead = h
+			}
+		}
+
+		var sink waitconsumer.ConditionalSink
+		if x.sinks != nil {
+			sink = x.sinks[s.Op]
+		}
+		if sink == nil && x.runners != nil {
+			if mr, ok := x.runners[s.Op].(mergeRunner); ok {
+				sink = mergeConditionalSink{
+					runner:    mr,
+					fenceable: false, // unfenceable unless explicitly wired with a conditional interlock
+					now:       x.now,
+				}
+			}
+		}
+
+		// Resume an IN_DOUBT pending step via correlated read-only probe only.
+		if state == "pending" {
+			recOut, recErr := x.consumer.RecoverInDoubt(ctx, waitconsumer.RecoverRequest{
+				Ingress:      x.ingress,
+				Manifest:     manifest,
+				ObservedHead: observedHead,
+				RetryAllowed: sink != nil && sink.Capabilities().RetrySafe,
+				MaxRetries:   1,
+			}, sink)
+			if recErr != nil {
+				x.lastAuthErr = recErr
+				kind, endErr := x.end(digest, p, class, planNeedsMe, fmt.Sprintf("step %d IN_DOUBT: %s", n, recErr.Error()))
+				if endErr != nil {
+					return kind, endErr
+				}
+				return kind, recErr
+			}
+			if err := x.record(digest, p, planEvent{
+				Kind: planOutcome, Class: class, Step: n, Attempt: max(1, attempts),
+				Result: resultOK, Evidence: recOut.Evidence,
+			}); err != nil {
+				return "", err
+			}
+			continue
+		}
+
+		attempt := attempts + 1
+		if err := x.record(digest, p, planEvent{Kind: planIntent, Class: class, Step: n, Attempt: attempt}); err != nil {
+			return "", err
+		}
+
+		out, perr := x.consumer.AdmitAndExecute(ctx, waitconsumer.ExecuteRequest{
+			Ingress:         x.ingress,
+			Manifest:        manifest,
+			ObservedHeadSHA: observedHead,
+		}, sink)
+		if perr != nil {
+			x.lastAuthErr = perr
+			if perr.Code == waitauthority.CodeEffectIndeterminate {
+				_ = x.record(digest, p, planEvent{Kind: planOutcome, Class: class, Step: n, Attempt: attempt, Result: resultUnknown, Evidence: perr.Error()})
+				kind, endErr := x.end(digest, p, class, planNeedsMe, perr.Error())
+				if endErr != nil {
+					return kind, endErr
+				}
+				return kind, perr
+			}
+			_ = x.record(digest, p, planEvent{Kind: planOutcome, Class: class, Step: n, Attempt: attempt, Result: resultFailed, Evidence: perr.Error()})
+			endKind := planFailed
+			if perr.Code == waitauthority.CodeDecisionExpired {
+				endKind = planExpired
+			}
+			kind, endErr := x.end(digest, p, class, endKind, perr.Error())
+			if endErr != nil {
+				return kind, endErr
+			}
+			return kind, perr
+		}
+
+		if err := x.record(digest, p, planEvent{
+			Kind: planOutcome, Class: class, Step: n, Attempt: attempt,
+			Result: resultOK, Evidence: out.Evidence,
+		}); err != nil {
+			return "", err
+		}
+		events, _ = readPlanEvents(digest)
+	}
+	return x.end(digest, p, class, planDone, "")
+}
+
+func stepToEffectManifest(p Plan, s Step, beadIncarnation int, slotID, intentKey string) waitconsumer.EffectManifest {
+	auth := p.Authority
+	m := waitconsumer.EffectManifest{
+		BeadID:          p.Bead,
+		BeadIncarnation: beadIncarnation,
+		TargetID:        auth.TargetID,
+		Kind:            s.Op,
+		Target:          s.Target,
+		HeadSHA:         s.Pre["head_sha"],
+		PreviewDigest:   s.Pre["plan_digest"],
+		SlotID:          slotID,
+		ChildInstanceID: auth.ChildInstanceID,
+		DecisionID:      auth.DecisionID,
+		DecisionRev:     auth.DecisionRev,
+		ReceiptID:       auth.ReceiptID,
+		Attempt:         auth.Attempt,
+		UseUntil:        auth.UseUntil,
+		IntentKey:       intentKey,
+		Params:          s.Args,
+	}
+	if s.Op == "github.pr.merge" || s.Op == "github.pr.automerge" {
+		m.Verb = "MERGE"
+		m.MergeMethod = s.Args["method"]
+		if m.MergeMethod == "" {
+			m.MergeMethod = "squash"
+		}
+		m.BaseRef = s.Args["base_ref"]
+		if m.BaseRef == "" {
+			m.BaseRef = "main"
+		}
+		if match := githubTarget.FindStringSubmatch(s.Target); match != nil {
+			m.Repo = match[1] + "/" + match[2]
+			_, _ = fmt.Sscanf(match[3], "%d", &m.PRNumber)
+			m.Target = fmt.Sprintf("https://github.com/%s/pull/%d", m.Repo, m.PRNumber)
+		}
+	} else if s.Op == "iac.apply" && m.PreviewDigest != "" && !strings.HasPrefix(m.PreviewDigest, "sha256:") {
+		m.PreviewDigest = "sha256:" + m.PreviewDigest
+	}
+	return m
 }
 
 // runStep takes step n to ok, returning "" and nil, or ends the plan and
@@ -676,6 +898,11 @@ func (x *executor) handle(ctx context.Context, bead string, req execRequest) exe
 		x.close(req.Close)
 		return execResponse{State: "ok"}
 	case req.Resume != "":
+		if x.consumer != nil && !fullSHA64Hex(req.Resume) {
+			return fail(waitauthority.NewError(waitauthority.CodeInvalidRequest, map[string]any{
+				"reason": "digest_prefix_resume_forbidden",
+			}, "Authoritative plan resume requires an exact full 64-hex plan digest, never a digest prefix."))
+		}
 		kind, err := x.execPlan(ctx, req.Resume)
 		if err != nil {
 			return fail(err)
@@ -719,6 +946,25 @@ func (x *executor) submit(ctx context.Context, bead string, raw json.RawMessage)
 	if err != nil {
 		return fail(err)
 	}
+	if x.consumer != nil {
+		// Authoritative mode never relies on digest-only liveApproval or
+		// legacy planRerun of a terminal failed run under an old receipt.
+		if e, ok := lastRun(events); ok && e.Kind == planFailed {
+			return fail(waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+				"reason": "terminal_failed_plan_cannot_restart_under_old_approval",
+			}, "Terminal failed plan %s cannot be restarted under an old approval.", short(digest)))
+		}
+		if err := storePlan(p, digest); err != nil {
+			return fail(err)
+		}
+		kind, err := x.execPlan(ctx, digest)
+		if err != nil {
+			resp := fail(err)
+			resp.Digest = digest
+			return resp
+		}
+		return x.result(digest, kind)
+	}
 	var out strings.Builder
 	if _, ok := liveApproval(events, x.now()); !ok {
 		if err := checkPlanFor(x.cfg, x.show, p, x.now(), &out); err != nil {
@@ -745,6 +991,19 @@ func (x *executor) submit(ctx context.Context, bead string, raw json.RawMessage)
 	resp := x.result(digest, kind)
 	resp.Output = out.String() + resp.Output
 	return resp
+}
+
+func fullSHA64Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // result is a plan's response after a run that ended as kind.

@@ -9,6 +9,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // gateJSON is the actual GraphQL connection shape, not gh pr view's truncated
@@ -420,5 +423,91 @@ func TestMergeApprovalCommentAndBot(t *testing.T) {
 	p.Gate.Reviews = append(p.Gate.Reviews, r)
 	if !readyToMerge(&p, summarizeChecks(p.Checks)) {
 		t.Fatalf("valid independent bot approval rejected: %v", mergeBlockers(&p))
+	}
+}
+
+func TestV2AuthC_MergeConditionalSinkAndAuthoritativePolicy(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	headH := "3d281b0b378cf6013303f6ffa64f32467adac775"
+	headOther := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	prURL := "https://github.com/example/service-api/pull/88"
+
+	// 1. Revocable auto-merge is NOT qualified fenceable and its probe NEVER
+	// treats auto-merge-enabled as proof of irrevocable merge acceptance.
+	autoSink := mergeConditionalSink{
+		runner: mergeRunner{
+			auto: true,
+			gh: func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				return json.Marshal(PR{
+					URL: prURL, Number: 88, State: "OPEN", HeadSHA: headH,
+					AutoMerge: &AutoMerge{Method: "SQUASH"},
+				})
+			},
+		},
+		fenceable: true,
+	}
+	if autoSink.Capabilities().QualifiedFenceable() || !autoSink.Capabilities().RevocableQueueOnly {
+		t.Fatalf("auto-merge without final-consumer fence must report RevocableQueueOnly=true & QualifiedFenceable=false: %+v", autoSink.Capabilities())
+	}
+	probeAuto, err := autoSink.Probe(ctx, waitconsumer.SinkRequest{Target: prURL, HeadSHA: headH})
+	if err != nil || probeAuto.Applied || !probeAuto.Conflicting {
+		t.Fatalf("revocable auto-merge probe must NOT prove irrevocable acceptance: %+v err=%v", probeAuto, err)
+	}
+
+	// 2. Ambiguous external "already merged" at a DIFFERENT head SHA returns Conflicting=true (IN_DOUBT).
+	ambigSink := mergeConditionalSink{
+		runner: mergeRunner{
+			gh: func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				return json.Marshal(PR{URL: prURL, Number: 88, State: "MERGED", HeadSHA: headOther})
+			},
+		},
+		fenceable: true,
+	}
+	probeAmbig, err := ambigSink.Probe(ctx, waitconsumer.SinkRequest{Target: prURL, HeadSHA: headH})
+	if err != nil || probeAmbig.Applied || !probeAmbig.Conflicting {
+		t.Fatalf("ambiguous merge at different head must report Conflicting=true (IN_DOUBT): %+v err=%v", probeAmbig, err)
+	}
+
+	// 3. Correlated merge at exact bound 40-char head SHA returns Applied=true.
+	exactSink := mergeConditionalSink{
+		runner: mergeRunner{
+			gh: func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				return json.Marshal(PR{URL: prURL, Number: 88, State: "MERGED", HeadSHA: headH})
+			},
+		},
+		fenceable: true,
+	}
+	probeExact, err := exactSink.Probe(ctx, waitconsumer.SinkRequest{Target: prURL, HeadSHA: headH})
+	if err != nil || !probeExact.Known || !probeExact.Applied || probeExact.Conflicting {
+		t.Fatalf("exact bound-head merge probe failed: %+v err=%v", probeExact, err)
+	}
+
+	// 4. mergeAuthoritativePolicy enforces strict now < use_until, exact head SHA,
+	// zero pending RUN:, and zero active holds.
+	cfg := defaultConfig()
+	cfg.BranchPrefix = "topic/"
+	bead := Bead{ID: "work-0142", Status: StatusInProgress, Notes: "PR: " + prURL}
+	pr := PR{URL: prURL, Head: "topic/work-0142-fix", HeadSHA: headH}
+	slot := &waitauthority.EffectSlotRecord{
+		SlotID: "slot-1", ReceiptID: "rcpt-88aa77bb66cc", HeadSHA: headH,
+		UseUntil: base.Add(time.Hour), State: waitauthority.EffectAdmitted,
+	}
+	if pol := mergeAuthoritativePolicy(cfg, bead, pr, slot, nil, nil, base.Add(56*time.Minute)); !pol.Allowed {
+		t.Fatalf("expected allowed at 10:56 < 11:00, got %+v", pol)
+	}
+	if pol := mergeAuthoritativePolicy(cfg, bead, pr, slot, nil, nil, base.Add(60*time.Minute)); pol.Allowed {
+		t.Fatalf("exact equality 11:00 must refuse merge: %+v", pol)
+	}
+	if pol := mergeAuthoritativePolicy(cfg, bead, pr, slot, []string{"obl-112233445566"}, nil, base.Add(10*time.Minute)); pol.Allowed {
+		t.Fatalf("pending RUN: obligation must refuse merge: %+v", pol)
+	}
+	if pol := mergeAuthoritativePolicy(cfg, bead, pr, slot, nil, []string{"hold-1"}, base.Add(10*time.Minute)); pol.Allowed {
+		t.Fatalf("active hold must refuse merge: %+v", pol)
+	}
+	prDrift := pr
+	prDrift.HeadSHA = headOther
+	if pol := mergeAuthoritativePolicy(cfg, bead, prDrift, slot, nil, nil, base.Add(10*time.Minute)); pol.Allowed {
+		t.Fatalf("head SHA drift must refuse merge: %+v", pol)
 	}
 }

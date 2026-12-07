@@ -1,12 +1,17 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 var vNow = time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
@@ -167,19 +172,16 @@ func withNote(b Bead, note string) Bead {
 	return b
 }
 
-func TestVerifyOwnMergedPRClosesWithAutoClose(t *testing.T) {
+func TestVerifyOwnMergedPRRefusesDirectClose(t *testing.T) {
 	f := newFake(withNote(x0w5(), "Linear: INF-994\nPR: "+pr14190))
 	f.prs[pr14190] = prRef{URL: pr14190, State: "MERGED"}
 	st := TickerState{}
-	pass(t, f, vcfg(true), &st, vNow)
-	if len(f.closedN) != 1 || !strings.Contains(f.closedN[0], "merged "+pr14190) {
-		t.Fatalf("closed = %v, want backend-x0w5 closed citing its PR", f.closedN)
+	_, err := verifyPass(vcfg(true), f.env(), &st, nil, true, vNow)
+	if err == nil || !strings.Contains(err.Error(), "unsupported_authority") {
+		t.Fatalf("expected 503 unsupported_authority on direct close attempt, got %v", err)
 	}
-	if len(f.events) != 1 || f.events[0].Kind != EventAutoClosed {
-		t.Fatalf("events = %+v, want one auto_closed", f.events)
-	}
-	if len(f.notes) != 1 || !strings.HasPrefix(f.notes[0], "backend-x0w5: AUTO: [verify L3 C3] closed as already done") {
-		t.Fatalf("notes = %q, want the close noted AUTO:", f.notes)
+	if len(f.closedN) != 0 || len(f.events) != 0 {
+		t.Fatalf("verify.go must admit 0 direct closes: closed=%v events=%+v", f.closedN, f.events)
 	}
 }
 
@@ -220,9 +222,16 @@ func TestVerifyMergedPRs(t *testing.T) {
 			f := newFake(withNote(b, note))
 			f.prs = c.prs
 			st := TickerState{}
-			pass(t, f, vcfg(true), &st, vNow)
-			if got := len(f.closedN) == 1; got != c.close {
-				t.Fatalf("closed = %v, want close %v", f.closedN, c.close)
+			_, err := verifyPass(vcfg(true), f.env(), &st, nil, true, vNow)
+			if c.close {
+				if err == nil || !strings.Contains(err.Error(), "unsupported_authority") {
+					t.Fatalf("expected unsupported_authority on excluded direct close, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected verifyPass err: %v", err)
+			}
+			if len(f.closedN) != 0 {
+				t.Fatalf("verify.go must admit 0 direct closes, got %v", f.closedN)
 			}
 		})
 	}
@@ -264,12 +273,15 @@ func TestVerifyCodeGone(t *testing.T) {
 			t.Fatalf("closed %v events %+v, want one flag", f.closedN, f.events)
 		}
 	})
-	t.Run("gone and the workflow passed later closes", func(t *testing.T) {
+	t.Run("gone and the workflow passed later refuses direct close", func(t *testing.T) {
 		f := setup(true)
 		st := TickerState{}
-		pass(t, f, vcfg(true), &st, vNow)
-		if len(f.closedN) != 1 || !strings.Contains(f.closedN[0], "Preview passed") {
-			t.Fatalf("closed = %v", f.closedN)
+		lines, err := verifyPass(vcfg(true), f.env(), &st, nil, true, vNow)
+		if err == nil || !strings.Contains(err.Error(), "unsupported_authority") {
+			t.Fatalf("expected unsupported_authority, got %v", err)
+		}
+		if len(f.closedN) != 0 || !strings.Contains(strings.Join(lines, "\n"), "Preview passed") {
+			t.Fatalf("closed=%v lines=%q", f.closedN, lines)
 		}
 	})
 	t.Run("still on main is no evidence", func(t *testing.T) {
@@ -375,11 +387,14 @@ func TestVerifyIsIncremental(t *testing.T) {
 	}
 	f.merged = nil
 
-	// Its PR merged: closes, without another search.
+	// Its PR merged: refuses direct close without another search.
 	f.calls = map[string]int{}
 	f.prs[pr14190] = prRef{URL: pr14190, State: "MERGED", Head: "bbb"}
-	pass(t, f, cfg, &st, vNow.Add(4*time.Hour))
-	if f.calls["search"] != 0 || len(f.closedN) != 1 {
+	_, err := verifyPass(cfg, f.env(), &st, nil, true, vNow.Add(4*time.Hour))
+	if err == nil || !strings.Contains(err.Error(), "unsupported_authority") {
+		t.Fatalf("expected unsupported_authority on direct close, got %v", err)
+	}
+	if f.calls["search"] != 0 || len(f.closedN) != 0 {
 		t.Fatalf("PR-merged pass calls = %v closed %v", f.calls, f.closedN)
 	}
 }
@@ -808,13 +823,17 @@ func TestVerifyRejectionNeedsNewEvidence(t *testing.T) {
 	if len(f.events) != 1 || st.Verified["backend-x0w5"].Line == "" || !strings.Contains(st.Verified["backend-x0w5"].Line, " none: ") {
 		t.Fatalf("events %+v line %q, want the rejected evidence ignored", f.events, st.Verified["backend-x0w5"].Line)
 	}
-	// Its own PR merging afterwards is new, and closes it.
+	// Its own PR merging afterwards is new evidence, and refuses direct close outside ApplyWait.
 	f.beads[0].Notes += "\nPR: " + pr14190
 	f.beads[0].UpdatedAt = x0w5().UpdatedAt.Add(2 * time.Hour)
 	f.prs[pr14190] = prRef{URL: pr14190, State: "MERGED"}
-	pass(t, f, vcfg(true), &st, vNow.Add(50*time.Hour))
-	if len(f.closedN) != 1 || strings.Contains(f.closedN[0], "INF-994") {
-		t.Fatalf("closed %v, want closed on its PR alone", f.closedN)
+	lines, err := verifyPass(vcfg(true), f.env(), &st, nil, true, vNow.Add(50*time.Hour))
+	if err == nil || !strings.Contains(err.Error(), "unsupported_authority") {
+		t.Fatalf("expected unsupported_authority on direct close, got %v", err)
+	}
+	joined := strings.Join(lines, "\n")
+	if len(f.closedN) != 0 || strings.Contains(joined, "INF-994") || !strings.Contains(joined, pr14190) {
+		t.Fatalf("closed=%v lines=%q", f.closedN, lines)
 	}
 }
 
@@ -934,4 +953,86 @@ func TestVerifyOptInLinear(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
+	base := time.Date(2026, 12, 6, 2, 30, 0, 0, time.UTC)
+
+	// 1. liveVerifyEnv.close unconditionally refuses with 503 unsupported_authority.
+	liveEnv := liveVerifyEnv(defaultConfig(), Herdr{})
+	errLive := liveEnv.close("work-0142", "merged")
+	var perrLive *waitauthority.ProtocolError
+	if !errors.As(errLive, &perrLive) || perrLive.Code != waitauthority.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
+		t.Fatalf("liveVerifyEnv.close must refuse 503 unsupported_authority, got %v", errLive)
+	}
+
+	// 2. Across all 5 active statuses (open, in_progress, blocked, needs_me, paused),
+	//    both applyVerdict (even with auto_close=true + L5 + strong merged PR evidence)
+	//    and ApplyWait via RefuseExcludedCloseWriter admit 0 closes.
+	statuses := []struct {
+		beadStatus string
+		authStatus waitauthority.BeadStatus
+	}{
+		{StatusOpen, waitauthority.BeadStatusOpen},
+		{StatusInProgress, waitauthority.BeadStatusInProgress},
+		{StatusBlocked, waitauthority.BeadStatusBlocked},
+		{StatusNeedsMe, waitauthority.BeadStatusNeedsMe},
+		{"paused", waitauthority.BeadStatusPaused},
+	}
+
+	for _, stCase := range statuses {
+		t.Run("status_"+stCase.beadStatus, func(t *testing.T) {
+			bid := "work-verify-" + stCase.beadStatus
+			eng, store, _, _, ingress := newV2AuthCTestEngine(t, base, func(s *waitauthority.StateSnapshot) {
+				s.Beads[bid] = &waitauthority.BeadRecord{
+					BeadID:      bid,
+					Kind:        waitauthority.BeadKindTask,
+					Incarnation: 1,
+					Status:      stCase.authStatus,
+				}
+			})
+
+			b := Bead{
+				ID:        bid,
+				Title:     "Verify direct-close exclusion",
+				Status:    stCase.beadStatus,
+				Type:      "task",
+				Notes:     "PR: https://github.com/acme/app/pull/71",
+				CreatedAt: base.Add(-48 * time.Hour),
+				UpdatedAt: base.Add(-24 * time.Hour),
+			}
+			f := newFake(b)
+			env := f.env()
+			env.authority = eng
+			env.fenceTerm = 1
+			env.ingress = ingress
+
+			v := verdict{
+				Bead:     b,
+				Evidence: []evidence{{Class: evPR, Strong: true, Detail: "PR #71 merged"}},
+				Action:   "close",
+				Level:    5,
+			}
+			errApply := applyVerdict(env, v, base)
+			var perrApply *waitauthority.ProtocolError
+			if !errors.As(errApply, &perrApply) || perrApply.Code != waitauthority.CodeUnsupportedAuthority || perrApply.HTTPStatus() != http.StatusServiceUnavailable {
+				t.Fatalf("status=%s: applyVerdict(close) expected 503 unsupported_authority, got %v", stCase.beadStatus, errApply)
+			}
+			if len(f.closedN) != 0 {
+				t.Fatalf("status=%s: applyVerdict must admit 0 closes, closed=%v", stCase.beadStatus, f.closedN)
+			}
+			if store.Snapshot().Beads[bid].Status != stCase.authStatus {
+				t.Fatalf("status=%s: bead status mutated to %s", stCase.beadStatus, store.Snapshot().Beads[bid].Status)
+			}
+
+			// Direct excluded-writer refusal through ApplyWait returns 503 unsupported_authority & 0 closes.
+			perr := waitconsumer.RefuseExcludedCloseWriter(context.Background(), eng, 1, ingress, "verify", bid, "strong evidence")
+			if perr == nil || perr.Code != waitauthority.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable {
+				t.Fatalf("status=%s: RefuseExcludedCloseWriter(verify) expected 503 unsupported_authority, got %v", stCase.beadStatus, perr)
+			}
+			if store.Snapshot().Beads[bid].Status != stCase.authStatus {
+				t.Fatalf("status=%s: bead status mutated to %s", stCase.beadStatus, store.Snapshot().Beads[bid].Status)
+			}
+		})
+	}
 }

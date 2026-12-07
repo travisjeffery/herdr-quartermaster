@@ -8,6 +8,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // The merge runners carry out github.pr.merge and github.pr.automerge. They
@@ -212,6 +215,149 @@ func (m mergeRunner) probe(ctx context.Context, s Step, _ string) (bool, bool, s
 		return true, true, fmt.Sprintf("auto-merge on %s at %s", url, short(pr.HeadSHA)), nil
 	}
 	return false, true, "", nil
+}
+
+// mergeConditionalSink adapts mergeRunner to waitconsumer.ConditionalSink.
+// Direct github.pr.merge requires a qualifying conditional interlock
+// (Fenceable=true) and correlates probes strictly against the bound 40-char
+// head SHA (treating an ambiguous "already merged" at a different head as
+// conflicting IN_DOUBT). Auto-merge merely queues revocable downstream work
+// (RevocableQueueOnly=true) and is never treated as irrevocable acceptance
+// unless an explicit final-consumer downstream fence is wired.
+type mergeConditionalSink struct {
+	runner                    mergeRunner
+	fenceable                 bool
+	autoMergeDownstreamFenced bool
+	delayedSendsExcluded      bool
+	method                    string
+	now                       func() time.Time
+}
+
+func (s mergeConditionalSink) Capabilities() waitconsumer.SinkCapabilities {
+	if s.runner.auto && !s.autoMergeDownstreamFenced {
+		return waitconsumer.SinkCapabilities{
+			Fenceable:          false,
+			RevocableQueueOnly: true,
+			RetrySafe:          false,
+			ProbeCapable:       true,
+		}
+	}
+	return waitconsumer.SinkCapabilities{
+		Fenceable:    s.fenceable,
+		RetrySafe:    true,
+		ProbeCapable: true,
+	}
+}
+
+func (s mergeConditionalSink) stepFromReq(req waitconsumer.SinkRequest) Step {
+	op := "github.pr.merge"
+	if s.runner.auto {
+		op = "github.pr.automerge"
+	}
+	method := s.method
+	if m := req.Params["method"]; m != "" {
+		method = m
+	}
+	if method == "" {
+		method = "squash"
+	}
+	target := req.Target
+	if parsed, err := parsePRURL(req.Target, req.HeadSHA); err == nil {
+		target = parsed.target()
+	}
+	return Step{
+		Op:     op,
+		Target: target,
+		Args:   map[string]string{"method": method},
+		Pre:    map[string]string{"head_sha": req.HeadSHA},
+	}
+}
+
+func (s mergeConditionalSink) Admit(ctx context.Context, req waitconsumer.SinkRequest) (waitconsumer.SinkAdmissionResult, error) {
+	if !s.Capabilities().QualifiedFenceable() {
+		return waitconsumer.SinkAdmissionResult{
+			Suppressed: true,
+			Reason:     "unfenceable_merge_sink_disabled",
+		}, nil
+	}
+	if !fullSHA.MatchString(req.HeadSHA) {
+		return waitconsumer.SinkAdmissionResult{
+			Suppressed: true,
+			Reason:     "missing_bound_head_sha",
+		}, nil
+	}
+	clock := s.now
+	if clock == nil {
+		clock = time.Now
+	}
+	if !req.UseUntil.IsZero() && !waitauthority.IsBeforeCutoff(clock().UTC(), req.UseUntil.UTC()) {
+		return waitconsumer.SinkAdmissionResult{
+			Suppressed: true,
+			Reason:     "sink_deadline_reached",
+		}, nil
+	}
+	step := s.stepFromReq(req)
+	ev, err := s.runner.do(ctx, step, req.IntentKey)
+	if err != nil {
+		if errors.Is(err, errStale) || errors.Is(err, errUnmet) {
+			return waitconsumer.SinkAdmissionResult{
+				Suppressed: true,
+				Reason:     err.Error(),
+			}, nil
+		}
+		return waitconsumer.SinkAdmissionResult{
+			InDoubt: true,
+			Reason:  err.Error(),
+		}, err
+	}
+	return waitconsumer.SinkAdmissionResult{
+		Accepted: true,
+		Evidence: ev,
+	}, nil
+}
+
+func (s mergeConditionalSink) Probe(ctx context.Context, req waitconsumer.SinkRequest) (waitconsumer.ProbeResult, error) {
+	step := s.stepFromReq(req)
+	pr, url, err := s.runner.view(ctx, step)
+	if err != nil {
+		return waitconsumer.ProbeResult{Known: false, Reason: err.Error()}, err
+	}
+	if pr.State == "MERGED" {
+		if pr.HeadSHA == req.HeadSHA {
+			return waitconsumer.ProbeResult{
+				Known:    true,
+				Applied:  true,
+				Evidence: fmt.Sprintf("merged %s at %s", url, short(pr.HeadSHA)),
+			}, nil
+		}
+		// Ambiguous external "already merged" at a different head SHA must stay IN_DOUBT!
+		return waitconsumer.ProbeResult{
+			Known:       false,
+			Conflicting: true,
+			Reason:      fmt.Sprintf("ambiguous already-merged PR %s at %s (bound %s)", url, short(pr.HeadSHA), short(req.HeadSHA)),
+		}, nil
+	}
+	if s.runner.auto && pr.State == "OPEN" && pr.AutoMerge != nil {
+		// Enabling revocable auto-merge is NOT proof of irrevocable merge acceptance.
+		return waitconsumer.ProbeResult{
+			Known:       false,
+			Conflicting: true,
+			Reason:      "revocable_automerge_enabled_not_irrevocable_merge",
+		}, nil
+	}
+	if pr.State == "OPEN" && pr.HeadSHA == req.HeadSHA {
+		return waitconsumer.ProbeResult{
+			Known:                true,
+			NotAccepted:          true,
+			DelayedSendsExcluded: s.delayedSendsExcluded,
+			Reason:               "pr_open_at_bound_head",
+		}, nil
+	}
+	return waitconsumer.ProbeResult{
+		Known:       false,
+		Conflicting: true,
+		Reason:      fmt.Sprintf("pr %s state=%s head=%s differs from bound %s", url, pr.State, short(pr.HeadSHA), short(req.HeadSHA)),
+	}, nil
 }
 
 // opaqueRunner runs an opaque step a shim lowered: the tool's argv exactly as

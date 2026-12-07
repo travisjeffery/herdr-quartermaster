@@ -2,16 +2,22 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 type fakeOrphanEnv struct {
@@ -425,43 +431,31 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 		UpdatedAt: now.Add(-20 * time.Minute),
 	}
 
-	t.Run("L3+ auto-closes, resolves clean worktree, emits auto_closed once", func(t *testing.T) {
+	t.Run("L3+ never direct-closes and surfaces deduplicated orphan_finish", func(t *testing.T) {
 		f := newFakeOrphanEnv(3, b)
 		st := TickerState{
 			PRs:     map[string]PR{"task-1": pr},
 			Threads: map[string]Snapshot{"task-1": {Group: GroupMerged, PRNumber: 77, PRState: "MERGED"}},
 		}
 		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now)
-		if len(f.closed) != 1 || !strings.Contains(f.closed[0], "PR #77") {
-			t.Fatalf("closed = %v, want task-1 closed citing PR #77", f.closed)
+		if len(f.closed) != 0 || len(f.resolved) != 0 {
+			t.Fatalf("orphan finisher must admit 0 direct closes: closed=%v resolved=%v", f.closed, f.resolved)
 		}
-		if !slices.Equal(f.resolved, []string{"task-1"}) {
-			t.Fatalf("resolved = %v, want [task-1]", f.resolved)
+		if len(f.events) != 1 || f.events[0].Kind != EventOrphanFinish || !strings.Contains(f.events[0].Summary, "PR #77") {
+			t.Fatalf("events = %+v, want one orphan_finish citing PR #77", f.events)
 		}
-		if len(f.notes) != 1 || !strings.Contains(f.notes[0], "AUTO: [ticker L3 C3]") {
-			t.Fatalf("notes = %v, want AUTO: [ticker L3 C3]", f.notes)
-		}
-		if len(f.events) != 1 || f.events[0].Kind != EventAutoClosed || !strings.Contains(f.events[0].Summary, "removed worktree") {
-			t.Fatalf("events = %+v, want one auto_closed with resolve summary", f.events)
-		}
-		if _, stillTracked := st.Threads["task-1"]; stillTracked {
-			t.Fatal("st.Threads[task-1] should be deleted on auto-close so leftActive does not emit a duplicate closed event")
-		}
-		if !slices.Equal(f.cleared, []string{"task-1"}) {
-			t.Fatalf("cleared outbox = %v, want [task-1]", f.cleared)
-		}
-		if mark := st.Orphans["task-1"]; mark.Action != orphanActionClosed {
-			t.Fatalf("mark = %+v, want action=closed", mark)
+		if mark := st.Orphans["task-1"]; mark.Action != orphanActionNotified {
+			t.Fatalf("mark = %+v, want action=notified", mark)
 		}
 
 		// Re-running with the same stale slice before bd catches up must not duplicate.
 		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now.Add(6*time.Minute))
-		if len(f.closed) != 1 || len(f.events) != 1 {
+		if len(f.closed) != 0 || len(f.events) != 1 {
 			t.Fatalf("second sweep duplicated action: closed=%v events=%+v", f.closed, f.events)
 		}
 	})
 
-	t.Run("below L3 surfaces deduplicated orphan_finish and auto-closes once raised to L3", func(t *testing.T) {
+	t.Run("below L3 surfaces deduplicated orphan_finish and remains flag-only when raised to L3", func(t *testing.T) {
 		f := newFakeOrphanEnv(2, b)
 		st := TickerState{PRs: map[string]PR{"task-1": pr}}
 
@@ -485,36 +479,34 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 			t.Fatalf("second L2 pass duplicated event: events=%+v closed=%v", f.events, f.closed)
 		}
 
-		// Once autonomy is raised to L3+, the next pass auto-closes cleanly.
+		// Raising autonomy to L3+ STILL never direct-closes from ticker (zero close authority).
 		f.level = 3
 		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now.Add(12*time.Minute))
-		if len(f.closed) != 1 || len(f.events) != 2 || f.events[1].Kind != EventAutoClosed {
-			t.Fatalf("expected auto-close after raising level to 3: closed=%v events=%+v", f.closed, f.events)
+		if len(f.closed) != 0 || len(f.events) != 1 {
+			t.Fatalf("ticker must stay flag-only even at L3+: closed=%v events=%+v", f.closed, f.events)
 		}
 	})
 
-	t.Run("failed close is deduplicated and never loops infinitely", func(t *testing.T) {
+	t.Run("repeated sweeps are deduplicated and admit 0 direct closes", func(t *testing.T) {
 		f := newFakeOrphanEnv(4, b)
-		f.closeErr = errors.New("bd database locked")
 		st := TickerState{PRs: map[string]PR{"task-1": pr}}
 
 		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now)
 		if len(f.closed) != 0 || len(f.resolved) != 0 {
-			t.Fatalf("unexpected close/resolve on close error: closed=%v resolved=%v", f.closed, f.resolved)
+			t.Fatalf("unexpected close/resolve: closed=%v resolved=%v", f.closed, f.resolved)
 		}
-		if len(f.events) != 1 || f.events[0].Kind != EventOrphanFinish || !strings.Contains(f.events[0].Summary, "bd database locked") {
-			t.Fatalf("events = %+v, want one orphan_finish mentioning close error", f.events)
+		if len(f.events) != 1 || f.events[0].Kind != EventOrphanFinish {
+			t.Fatalf("events = %+v, want one orphan_finish", f.events)
 		}
-		if mark := st.Orphans["task-1"]; mark.Action != orphanActionCloseFailed || mark.Error == "" {
-			t.Fatalf("mark = %+v, want close_failed", mark)
+		if mark := st.Orphans["task-1"]; mark.Action != orphanActionNotified {
+			t.Fatalf("mark = %+v, want notified", mark)
 		}
 
-		// Subsequent sweeps with same state must NOT retry close or emit more events.
 		showsBefore := f.showCalls
 		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now.Add(6*time.Minute))
 		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now.Add(12*time.Minute))
 		if len(f.events) != 1 || f.showCalls != showsBefore {
-			t.Fatalf("failed close looped: events=%d showCalls=%d->%d", len(f.events), showsBefore, f.showCalls)
+			t.Fatalf("sweep looped: events=%d showCalls=%d->%d", len(f.events), showsBefore, f.showCalls)
 		}
 	})
 }
@@ -546,11 +538,11 @@ func TestOrphanSweepOpenBeadWithMergedPR(t *testing.T) {
 
 	st := TickerState{}
 	orphanFinishPass(cfg, f.env(), &st, []Bead{openOwn, openCited}, nil, true, now)
-	if len(f.closed) != 1 || !strings.HasPrefix(f.closed[0], "task-open:") {
-		t.Fatalf("closed = %v, want only task-open closed", f.closed)
+	if len(f.closed) != 0 {
+		t.Fatalf("orphan finisher must admit 0 direct closes, got %v", f.closed)
 	}
-	if len(f.events) != 1 || f.events[0].Bead != "task-open" || f.events[0].Kind != EventAutoClosed {
-		t.Fatalf("events = %+v, want only task-open auto_closed", f.events)
+	if len(f.events) != 1 || f.events[0].Bead != "task-open" || f.events[0].Kind != EventOrphanFinish {
+		t.Fatalf("events = %+v, want only task-open orphan_finish", f.events)
 	}
 }
 
@@ -724,9 +716,9 @@ func TestOrphanSweepSkipsLiveAgentsGraceWindowAndRespectsMaxPerPass(t *testing.T
 	if f.events[0].Bead != "task-8" || f.events[0].Kind != EventOrphanFinish {
 		t.Fatalf("expected task-8 orphan_finish first, got %+v", f.events[0])
 	}
-	// task-4 (40m old) auto-closed.
-	if f.events[1].Bead != "task-4" || f.events[1].Kind != EventAutoClosed {
-		t.Fatalf("expected task-4 auto_closed second, got %+v", f.events[1])
+	// task-4 (40m old) notified via orphan_finish (0 direct closes).
+	if f.events[1].Bead != "task-4" || f.events[1].Kind != EventOrphanFinish {
+		t.Fatalf("expected task-4 orphan_finish second, got %+v", f.events[1])
 	}
 	// Live agent, grace-window, recent-merge, and held beads were all skipped.
 	for _, ev := range f.events {
@@ -737,10 +729,10 @@ func TestOrphanSweepSkipsLiveAgentsGraceWindowAndRespectsMaxPerPass(t *testing.T
 
 	// Pass 2 picks up the remaining eligible beads (task-5 and task-6) without repeating task-8 or task-4.
 	orphanFinishPass(cfg, f.env(), &st, all, agents, true, now.Add(6*time.Minute))
-	if len(f.events) != 4 {
-		t.Fatalf("pass 2 events = %+v, want 4 total", f.events)
+	if len(f.events) != 4 || len(f.closed) != 0 {
+		t.Fatalf("pass 2 events = %+v closed=%v, want 4 orphan_finish and 0 closes", f.events, f.closed)
 	}
-	if f.events[2].Bead != "task-5" || f.events[2].Kind != EventAutoClosed || f.events[3].Bead != "task-6" || f.events[3].Kind != EventAutoClosed {
+	if f.events[2].Bead != "task-5" || f.events[2].Kind != EventOrphanFinish || f.events[3].Bead != "task-6" || f.events[3].Kind != EventOrphanFinish {
 		t.Fatalf("pass 2 acted on unexpected beads: %+v", f.events[2:])
 	}
 }
@@ -850,28 +842,28 @@ func TestTickerOnceOrphanFinisherEndToEnd(t *testing.T) {
 	if snap := st.Threads["epic-1"]; snap.Group == GroupMerged {
 		t.Fatalf("epic-1 with open child classified as GroupMerged in ticker snapshot: %+v", snap)
 	}
-	// task-done auto-closed & resolved; task-roll surfaced as orphan_finish; epic-1 untouched.
-	if len(f.closed) != 1 || !strings.HasPrefix(f.closed[0], "task-done:") {
-		t.Fatalf("closed = %v, want only task-done", f.closed)
+	// task-done and task-roll surfaced as orphan_finish (0 direct closes); epic-1 untouched.
+	if len(f.closed) != 0 {
+		t.Fatalf("orphan finisher must admit 0 direct closes, got %v", f.closed)
 	}
 	items, err := readInbox()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var gotAutoClosed, gotOrphanFinish bool
+	var gotDoneOrphan, gotRollOrphan bool
 	for _, it := range items {
-		if it.Bead == "task-done" && it.Kind == EventAutoClosed {
-			gotAutoClosed = true
+		if it.Bead == "task-done" && it.Kind == EventOrphanFinish {
+			gotDoneOrphan = true
 		}
 		if it.Bead == "task-roll" && it.Kind == EventOrphanFinish {
-			gotOrphanFinish = true
+			gotRollOrphan = true
 		}
 		if it.Bead == "epic-1" && (it.Kind == EventAutoClosed || it.Kind == EventOrphanFinish) {
 			t.Fatalf("epic-1 should not appear in orphan sweep events: %+v", it)
 		}
 	}
-	if !gotAutoClosed || !gotOrphanFinish {
-		t.Fatalf("inbox items = %+v, want auto_closed for task-done and orphan_finish for task-roll", items)
+	if !gotDoneOrphan || !gotRollOrphan {
+		t.Fatalf("inbox items = %+v, want orphan_finish for task-done and task-roll", items)
 	}
 	if err := saveState(st); err != nil {
 		t.Fatal(err)
@@ -979,5 +971,77 @@ func TestOrphanSweepReopenedBeadAndNotedRunsWithoutRollingOutLabel(t *testing.T)
 	}
 	if f.prLookups != 1 {
 		t.Fatalf("merged PR should stay cached in st.Noted, prLookups = %d", f.prLookups)
+	}
+}
+
+func TestV2AuthC_OrphanFinishDirectCloseExcludedAllActiveStatuses(t *testing.T) {
+	base := time.Date(2026, 12, 6, 2, 32, 0, 0, time.UTC)
+
+	// 1. liveOrphanFinishEnv.closeBead unconditionally refuses with 403 not_authorized.
+	liveEnv := Ticker{cfg: defaultConfig(), log: log.New(io.Discard, "", 0)}.liveOrphanFinishEnv()
+	errLive := liveEnv.closeBead("work-0142", "merged")
+	var perrLive *waitauthority.ProtocolError
+	if !errors.As(errLive, &perrLive) || perrLive.Code != waitauthority.CodeNotAuthorized || perrLive.HTTPStatus() != http.StatusForbidden {
+		t.Fatalf("liveOrphanFinishEnv.closeBead must refuse 403 not_authorized, got %v", errLive)
+	}
+
+	// 2. Across all 5 active statuses (open, in_progress, blocked, needs_me, paused),
+	//    orphanFinishPass with L5 + merged PR admits 0 closes (flags/notifies only),
+	//    and ApplyWait via RefuseExcludedCloseWriter refuses 503 unsupported_authority.
+	statuses := []struct {
+		beadStatus string
+		authStatus waitauthority.BeadStatus
+	}{
+		{StatusOpen, waitauthority.BeadStatusOpen},
+		{StatusInProgress, waitauthority.BeadStatusInProgress},
+		{StatusBlocked, waitauthority.BeadStatusBlocked},
+		{StatusNeedsMe, waitauthority.BeadStatusNeedsMe},
+		{"paused", waitauthority.BeadStatusPaused},
+	}
+
+	cfg := defaultConfig()
+	cfg.BranchPrefix = "topic/"
+	prURL := "https://github.com/acme/app/pull/71"
+
+	for _, stCase := range statuses {
+		t.Run("status_"+stCase.beadStatus, func(t *testing.T) {
+			bid := "work-orphan-" + stCase.beadStatus
+			eng, store, _, _, ingress := newV2AuthCTestEngine(t, base, func(s *waitauthority.StateSnapshot) {
+				s.Beads[bid] = &waitauthority.BeadRecord{
+					BeadID:      bid,
+					Kind:        waitauthority.BeadKindTask,
+					Incarnation: 1,
+					Status:      stCase.authStatus,
+				}
+			})
+
+			b := Bead{
+				ID:        bid,
+				Title:     "Orphan direct-close exclusion",
+				Type:      "task",
+				Status:    stCase.beadStatus,
+				Notes:     "PR: " + prURL,
+				UpdatedAt: base.Add(-20 * time.Minute),
+			}
+			f := newFakeOrphanEnv(5, b)
+			mergedPR := PR{Number: 71, URL: prURL, State: "MERGED", MergedAt: base.Add(-25 * time.Minute)}
+			f.notedPRs[prURL] = mergedPR
+			st := TickerState{
+				PRs: map[string]PR{bid: mergedPR},
+			}
+
+			orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, base)
+			if len(f.closed) != 0 {
+				t.Fatalf("status=%s: orphanFinishPass must admit 0 closes, closed=%v", stCase.beadStatus, f.closed)
+			}
+
+			perr := waitconsumer.RefuseExcludedCloseWriter(context.Background(), eng, 1, ingress, "orphanfinish", bid, "PR merged")
+			if perr == nil || perr.Code != waitauthority.CodeNotAuthorized || perr.HTTPStatus() != http.StatusForbidden {
+				t.Fatalf("status=%s: RefuseExcludedCloseWriter(orphanfinish) expected 403 not_authorized, got %v", stCase.beadStatus, perr)
+			}
+			if store.Snapshot().Beads[bid].Status != stCase.authStatus {
+				t.Fatalf("status=%s: bead status mutated to %s", stCase.beadStatus, store.Snapshot().Beads[bid].Status)
+			}
+		})
 	}
 }
