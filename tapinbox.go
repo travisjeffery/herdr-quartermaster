@@ -682,6 +682,22 @@ func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIden
 }
 
 func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref string, ident tapIdentity) {
+	// Under authoritative_v2, legacy HTML POST /inbox/plan/<digest> must fail
+	// closed before spending any nonce or writing plan approvals directly to
+	// the local plan store outside ApplyWait.
+	if s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil {
+		tapCfg, cerr := s.currentTapConfig()
+		if cerr != nil {
+			s.refuse(w, http.StatusServiceUnavailable, "", "tap policy unavailable")
+			return
+		}
+		if !tapCfg.isExclusiveNonAgentDevice(ident.Device) {
+			s.refuse(w, http.StatusForbidden, "", "shared remote device requires separate-custody operator proof via authoritative ingress")
+			return
+		}
+		s.refuse(w, http.StatusServiceUnavailable, "", "legacy HTML plan approvals are disabled under authoritative_v2; use single-authority ApplyWait ingress")
+		return
+	}
 	now := s.now()
 	r.Body = http.MaxBytesReader(w, r.Body, planPostMaxBytes)
 	if err := r.ParseForm(); err != nil {
@@ -872,6 +888,19 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 }
 
 func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, id, action string, ident tapIdentity) {
+	// Align legacy HTML distill/verifier_allow approvals with shared-device
+	// custody under authoritative_v2 before spending any nonce or mutating state.
+	if s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil {
+		tapCfg, cerr := s.currentTapConfig()
+		if cerr != nil {
+			s.refuse(w, http.StatusServiceUnavailable, "", "tap policy unavailable")
+			return
+		}
+		if !tapCfg.isExclusiveNonAgentDevice(ident.Device) {
+			s.refuse(w, http.StatusForbidden, "", "shared remote device requires separate-custody operator proof via authoritative ingress")
+			return
+		}
+	}
 	now := s.now()
 	r.Body = http.MaxBytesReader(w, r.Body, planPostMaxBytes)
 	if err := r.ParseForm(); err != nil {

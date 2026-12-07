@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // version is set from the release tag at build time.
@@ -680,6 +683,12 @@ func run(args []string) error {
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|%s]", cfg.operatorName())
 		}
+		// Under authoritative_v2, only Path 1 human close (empty or operator --by)
+		// fails closed here; Path 2 standalone local verifier close (--by worker|coordinator)
+		// continues into closeBead.
+		if cfg.isAuthoritativeV2() && (strings.TrimSpace(*by) == "" || cfg.isOperator(*by)) {
+			return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanEval), *jsonFlag, os.Stdout)
+		}
 		return closeBead(cfg, liveCloseEnv(cfg), pos[0], *reasonFlag, *by, os.Stdout)
 	case "sweep":
 		return sweep(cfg, liveSweepEnv(h), *yes, os.Stdout)
@@ -741,6 +750,9 @@ func run(args []string) error {
 	case "answer":
 		if len(pos) != 2 {
 			return fmt.Errorf("usage: quartermaster answer <bead> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|%s] [--class N] [--reason R]", cfg.operatorName())
+		}
+		if cfg.isAuthoritativeV2() {
+			return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanChoice), *jsonFlag, os.Stdout)
 		}
 		var (
 			msg string
@@ -833,4 +845,99 @@ func run(args []string) error {
 		return fmt.Errorf("unknown command %q\n\n%s", cmd, strings.TrimSpace(helpText()))
 	}
 	return nil
+}
+
+// cliCloseAuthoritative wires CLI close through ApplyWait with trusted
+// environment-derived ingress context. A non-exec local worker claiming
+// --by human without separate-custody operator capability fails closed (503/403).
+func cliCloseAuthoritative(
+	ctx context.Context,
+	cfg Config,
+	auth *AuthoritativeIngress,
+	getenv func(string) string,
+	by string,
+	req AuthoritativeCloseRequest,
+) (*waitauthority.CloseBeadResponse, error) {
+	if req.Mode == "" {
+		if by == "" || cfg.isOperator(by) {
+			req.Mode = waitauthority.CloseModeDirectHumanEval
+		} else {
+			req.Mode = waitauthority.CloseModeStandaloneVerifier
+		}
+	}
+	if req.WriterKind == "" {
+		if by == "" || cfg.isOperator(by) {
+			req.WriterKind = "operator"
+		} else {
+			req.WriterKind = strings.TrimSpace(by)
+		}
+	}
+	if !req.Ingress.Authenticated {
+		req.Ingress = LocalIngressContextFromEnv(cfg, getenv, by, "", "", false, nil)
+	}
+	return closeBeadViaAuthority(ctx, auth, req)
+}
+
+// cliAnswerAuthoritative wires CLI human_choice answers through ApplyWait
+// binding disposition, choice_tag, option_id_or_text_digest, comment_present,
+// and comment_digest verbatim.
+func cliAnswerAuthoritative(
+	ctx context.Context,
+	cfg Config,
+	auth *AuthoritativeIngress,
+	getenv func(string) string,
+	by string,
+	mirrorEnv *promptEnv,
+	req AuthoritativeChoiceRequest,
+) (*waitauthority.CommitHumanChoiceResponse, error) {
+	if !req.Ingress.Authenticated {
+		req.Ingress = LocalIngressContextFromEnv(cfg, getenv, by, "", "", false, nil)
+	}
+	return answerNeedsMeAuthoritative(ctx, auth, mirrorEnv, req)
+}
+
+// cliSupersedeAuthoritative wires CLI operator supersede through ApplyWait.
+func cliSupersedeAuthoritative(
+	ctx context.Context,
+	cfg Config,
+	auth *AuthoritativeIngress,
+	getenv func(string) string,
+	by string,
+	req AuthoritativeSupersedeRequest,
+) (*waitauthority.CommitHumanChoiceResponse, error) {
+	if !req.Ingress.Authenticated {
+		req.Ingress = LocalIngressContextFromEnv(cfg, getenv, by, "", "", false, nil)
+	}
+	return supersedeDecisionAuthoritative(ctx, auth, req)
+}
+
+// cliWithdrawAuthoritative wires CLI operator withdraw through ApplyWait.
+func cliWithdrawAuthoritative(
+	ctx context.Context,
+	cfg Config,
+	auth *AuthoritativeIngress,
+	getenv func(string) string,
+	by string,
+	req AuthoritativeWithdrawRequest,
+) (*waitauthority.CommitHumanChoiceResponse, error) {
+	if !req.Ingress.Authenticated {
+		req.Ingress = LocalIngressContextFromEnv(cfg, getenv, by, "", "", false, nil)
+	}
+	return withdrawDecisionAuthoritative(ctx, auth, req)
+}
+
+// cliRanAuthoritative wires CLI RAN: human_command_report through ApplyWait.
+func cliRanAuthoritative(
+	ctx context.Context,
+	cfg Config,
+	auth *AuthoritativeIngress,
+	getenv func(string) string,
+	by string,
+	mirrorEnv *promptEnv,
+	req AuthoritativeCommandReportRequest,
+) (*waitauthority.CommitCommandReportResponse, error) {
+	if !req.Ingress.Authenticated {
+		req.Ingress = LocalIngressContextFromEnv(cfg, getenv, by, "", "", false, nil)
+	}
+	return reportCommandAuthoritative(ctx, auth, mirrorEnv, req)
 }

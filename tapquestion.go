@@ -2,13 +2,18 @@ package main
 
 import (
 	"cmp"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // A needs_me question with enumerated options, written by a worker as one
@@ -400,7 +405,7 @@ func (q NeedsMeQuestion) choose(choice string) (PromptOption, error) {
 // whose notes end in the OPTIONS convention, not a RUN: command and not a
 // worker already working again.
 func liveQuestion(t Thread) (NeedsMeQuestion, bool) {
-	if t.Bead.Status != StatusNeedsMe || answered(t) || runCommand(t) != "" {
+	if t.Bead.Status != StatusNeedsMe || answered(t) || hasPendingRun(t.Bead.Notes) {
 		return NeedsMeQuestion{}, false
 	}
 	return parseNeedsMeQuestion(t.Bead.Notes)
@@ -409,7 +414,7 @@ func liveQuestion(t Thread) (NeedsMeQuestion, bool) {
 // liveTapQuestion is any tappable question of a thread (with or without an
 // OPTIONS block), excluding RUN: commands and workers already working again.
 func liveTapQuestion(t Thread) (NeedsMeQuestion, bool) {
-	if t.Bead.Status != StatusNeedsMe || answered(t) || runCommand(t) != "" {
+	if t.Bead.Status != StatusNeedsMe || answered(t) || hasPendingRun(t.Bead.Notes) {
 		return NeedsMeQuestion{}, false
 	}
 	return parseTappableNeedsMeQuestion(t.Bead.Notes)
@@ -426,8 +431,15 @@ func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
 	if b.Status != StatusNeedsMe {
 		return b, NeedsMeQuestion{}, fmt.Errorf("the question is gone: %s is %s, not needs_me", id, b.Status)
 	}
+	if hasPendingRun(b.Notes) {
+		return b, NeedsMeQuestion{}, qmpErr(qmpPendingObligation, map[string]any{
+			"bead":              id,
+			"receipt_count":     0,
+			"effect_admissions": 0,
+		}, "cannot confirm question on %s while a same-task RUN: obligation is pending; zero receipts committed", id)
+	}
 	q, ok := parseTappableNeedsMeQuestion(b.Notes)
-	if !ok || pendingCommand(b.Notes) != "" {
+	if !ok {
 		return b, NeedsMeQuestion{}, fmt.Errorf("the question is gone: %s no longer has a live question", id)
 	}
 	return b, q, nil
@@ -469,6 +481,9 @@ func answerNeedsMeVia(env promptEnv, id, choice, expect, via string) (string, er
 // option with verbatim free text. Text is assumed already form-normalized and
 // is recorded verbatim without trimming or paraphrasing.
 func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (string, error) {
+	if env.cfg.isAuthoritativeV2() {
+		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
+	}
 	if expect == "" {
 		return "", fmt.Errorf("--expect <hash> is required: read the question with `quartermaster tap links %s` first", id)
 	}
@@ -556,6 +571,9 @@ func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (
 // returns the bead to in_progress, journals the decision, and prompts the idle
 // worker.
 func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason string, class int) (string, error) {
+	if env.cfg.isAuthoritativeV2() {
+		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
+	}
 	if by == "" || env.cfg.isOperator(by) {
 		return answerNeedsMeTextVia(env, id, choice, text, expect, cmp.Or(via, "cli"))
 	}
@@ -652,4 +670,527 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 func notPrompted(env promptEnv, id, why string) string {
 	_ = env.note(id, "the tap answer above was recorded but the worker was not prompted ("+why+"); prompt it with the answer")
 	return "; its worker was not prompted (" + why + ") — the answer is on the bead"
+}
+
+// ---------------------------------------------------------------------------
+// Single-authority operation-specific ingress wiring (CLI, board, relay, tap)
+
+// AuthoritativeIngress binds interactive ingresses (CLI, TUI board, tap/relay)
+// to a single-authority waitauthority.ApplyWait owner.
+type AuthoritativeIngress struct {
+	Engine    waitauthority.ApplyWait
+	FenceTerm uint64
+	Via       string
+}
+
+// LocalB1SocketPeer captures server-verified kernel SO_PEERCRED metadata from
+// a direct 0600 separate-UID human-only Unix socket connection.
+type LocalB1SocketPeer struct {
+	Scope             waitauthority.CapabilityScope
+	Mode              fs.FileMode
+	HasKernelPeerCred bool
+	PeerUID           uint32
+}
+
+// LocalIngressContextFromEnv derives a fail-closed waitauthority.IngressContext
+// from the process environment and authenticated transport. A same-UID local
+// caller (including a non-exec local worker with QUARTERMASTER_LAYER unset and
+// QUARTERMASTER_BEAD unset) claiming --by human NEVER obtains operator
+// provenance without a verified Mechanism A proof or Mechanism B1 separate-UID
+// SO_PEERCRED socket.
+func LocalIngressContextFromEnv(
+	cfg Config,
+	getenv func(string) string,
+	by string,
+	mech waitauthority.ChannelMechanism,
+	channelID string,
+	relayed bool,
+	sockPeer *LocalB1SocketPeer,
+) waitauthority.IngressContext {
+	get := func(k string) string {
+		if getenv == nil {
+			return ""
+		}
+		return strings.TrimSpace(getenv(k))
+	}
+	layer := get(layerEnv)
+	if layer == "" {
+		layer = get(layerEnvLegacy)
+	}
+	bead := get("QUARTERMASTER_BEAD")
+
+	switch mech {
+	case waitauthority.MechOperatorSocket:
+		if relayed || sockPeer == nil {
+			return waitauthority.IngressContext{
+				Authenticated:    true,
+				PrincipalID:      "local:unverified",
+				TransportRelayed: relayed,
+				IngressMechanism: waitauthority.MechOperatorSocket,
+			}
+		}
+		return waitauthority.IngressContext{
+			Authenticated:              true,
+			PrincipalID:                fmt.Sprintf("uid:%d", sockPeer.PeerUID),
+			LookupEntitled:             true,
+			OperatorDiagnosticEntitled: true,
+			TransportRelayed:           false,
+			IngressMechanism:           waitauthority.MechOperatorSocket,
+			OperatorChannelID:          channelID,
+			SocketScope:                sockPeer.Scope,
+			SocketMode:                 sockPeer.Mode,
+			HasKernelPeerCred:          sockPeer.HasKernelPeerCred,
+			KernelPeerUID:              sockPeer.PeerUID,
+		}
+	case waitauthority.MechOperatorSigner:
+		principal := "operator:" + channelID
+		if relayed {
+			principal = "relay:" + cmp.Or(layer, "local")
+		}
+		// On a single-UID host, claiming Mechanism A without kernel separate-UID
+		// B1 auth NEVER grants Tier (c) diagnostic entitlement: callers are
+		// strictly Tier (b) signed-only carriers (generic sanitized 403 on
+		// failure, closed minimal carrier ack on verified signature).
+		return waitauthority.IngressContext{
+			Authenticated:              true,
+			PrincipalID:                principal,
+			LookupEntitled:             true,
+			OperatorDiagnosticEntitled: false,
+			TransportRelayed:           relayed,
+			IngressMechanism:           waitauthority.MechOperatorSigner,
+			OperatorChannelID:          channelID,
+		}
+	default:
+		// Plain same-UID local CLI/board caller (including non-exec local worker
+		// with QUARTERMASTER_LAYER unset and QUARTERMASTER_BEAD unset): never
+		// trusted as separate-custody operator provenance.
+		principal := "local:same-uid"
+		if bead != "" {
+			principal = "worker:" + bead
+		} else if layer != "" {
+			principal = "local:" + layer
+		} else if by != "" && !cfg.isOperator(by) {
+			principal = "local:" + by
+		}
+		return waitauthority.IngressContext{
+			Authenticated:              true,
+			PrincipalID:                principal,
+			LookupEntitled:             false,
+			OperatorDiagnosticEntitled: false,
+			TransportRelayed:           relayed,
+			LocalWorkerClaim:           true,
+		}
+	}
+}
+
+func authorityUnprovisionedErr(scope waitauthority.CapabilityScope) *qmpError {
+	return qmpErr(qmpUnsupportedAuthority, map[string]any{
+		"operation_scope": string(scope),
+		"reason":          "operator_provenance_unverified",
+	}, "human-only %s requires single-authority ApplyWait and separate-custody operator provenance", scope)
+}
+
+// AuthoritativeChoiceRequest carries one typed human_choice answer submission
+// from CLI, board, or relay. CommentText preserves exact form-normalized UTF-8
+// without trimming or paraphrasing.
+type AuthoritativeChoiceRequest struct {
+	Ingress               waitauthority.IngressContext
+	BeadID                string
+	DecisionID            string
+	Rev                   int
+	ChallengeID           string
+	ConfirmNonce          string
+	Disposition           string // "answer" (default) | "workflow_approve"
+	ChoiceTag             string // "option" | "option_with_comment" | "free_text"
+	OptionID              *string
+	FreeText              *string
+	CommentPresent        bool
+	CommentText           *string
+	OperatorProof         *waitauthority.OperatorProof
+	AdditionalUseCeilings []time.Time
+	ReceiptIDHint         string
+}
+
+// enforceMechanismAProofBeforeLookup ensures a non-Tier-(c) Mechanism A commit
+// request carrying no OperatorProof is downgraded to Tier (a) pre-lookup so
+// ApplyWait still checks unprovisioned-host 503 first and otherwise refuses
+// with byte-identical sanitized 403 and protected_lookups == 0, while
+// preserving Tier (c) operator_capability_missing diagnostics for entitled
+// operator callers.
+func enforceMechanismAProofBeforeLookup(in waitauthority.IngressContext, proof *waitauthority.OperatorProof) waitauthority.IngressContext {
+	if in.IngressMechanism == waitauthority.MechOperatorSigner && proof == nil && !in.OperatorDiagnosticEntitled {
+		in.LocalWorkerClaim = true
+	}
+	return in
+}
+
+// answerNeedsMeAuthoritative commits a human_choice answer through ApplyWait
+// with full field and comment binding. It fails closed before touching any
+// local note, bead status, or worker pane whenever provenance is unverified,
+// cross-scoped, payload/comment-mismatched, expired, or blocked by pending RUN:.
+func answerNeedsMeAuthoritative(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	mirrorEnv *promptEnv,
+	req AuthoritativeChoiceRequest,
+) (*waitauthority.CommitHumanChoiceResponse, error) {
+	if auth == nil || auth.Engine == nil {
+		return nil, authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
+	}
+	ingress := enforceMechanismAProofBeforeLookup(req.Ingress, req.OperatorProof)
+	tier := ingress.ClassifyCallerTier()
+
+	disp := strings.TrimSpace(req.Disposition)
+	if disp == "" {
+		disp = "answer"
+	}
+
+	// Run Phase 3a auth/unprovisioned checks via ApplyWait BEFORE local 400
+	// validation so Tier (a) callers with invalid disposition or overlong text
+	// still receive uniform sanitized 403 (or unprovisioned 503) with 0 lookups.
+	if tier == waitauthority.TierAUnentitled {
+		_, perr := auth.Engine.CommitHumanChoice(ctx, waitauthority.CommitHumanChoiceRequest{
+			FenceTerm:      auth.FenceTerm,
+			Ingress:        ingress,
+			DecisionID:     req.DecisionID,
+			Rev:            req.Rev,
+			ChallengeID:    req.ChallengeID,
+			ConfirmNonce:   req.ConfirmNonce,
+			Disposition:    "answer",
+			ChoiceTag:      req.ChoiceTag,
+			OptionID:       req.OptionID,
+			FreeText:       req.FreeText,
+			CommentPresent: req.CommentPresent,
+			CommentText:    req.CommentText,
+			OperatorProof:  req.OperatorProof,
+		})
+		return nil, qmpErrFromAuthority(perr)
+	}
+
+	if disp != "answer" && disp != "workflow_approve" {
+		if tier != waitauthority.TierCEntitledOperator {
+			return nil, qmpErrFromAuthority(waitauthority.GenericNotAuthorizedError("invalid_disposition"))
+		}
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{
+			"field": "disposition",
+		}, "answerNeedsMeAuthoritative requires disposition answer or workflow_approve, got %q", disp)
+	}
+
+	var normFree *string
+	if req.FreeText != nil {
+		s := waitauthority.FormNormalizeCRLF(*req.FreeText)
+		if utf8.RuneCountInString(s) > tapMaxFreeTextRunes {
+			if tier != waitauthority.TierCEntitledOperator {
+				return nil, qmpErrFromAuthority(waitauthority.GenericNotAuthorizedError("free_text_too_long"))
+			}
+			return nil, qmpErr(qmpInvalidRequest, map[string]any{
+				"field": "free_text",
+				"max":   tapMaxFreeTextRunes,
+			}, "free-text answer exceeds %d characters", tapMaxFreeTextRunes)
+		}
+		normFree = &s
+	}
+	var normComment *string
+	if req.CommentText != nil {
+		// Preserve exact form-normalized UTF-8 comment bytes verbatim without trimming.
+		s := waitauthority.FormNormalizeCRLF(*req.CommentText)
+		if utf8.RuneCountInString(s) > tapMaxFreeTextRunes {
+			if tier != waitauthority.TierCEntitledOperator {
+				return nil, qmpErrFromAuthority(waitauthority.GenericNotAuthorizedError("comment_too_long"))
+			}
+			return nil, qmpErr(qmpInvalidRequest, map[string]any{
+				"field": "comment",
+				"max":   tapMaxFreeTextRunes,
+			}, "comment exceeds %d characters", tapMaxFreeTextRunes)
+		}
+		normComment = &s
+	}
+
+	resp, perr := auth.Engine.CommitHumanChoice(ctx, waitauthority.CommitHumanChoiceRequest{
+		FenceTerm:             auth.FenceTerm,
+		Ingress:               ingress,
+		DecisionID:            req.DecisionID,
+		Rev:                   req.Rev,
+		ChallengeID:           req.ChallengeID,
+		ConfirmNonce:          req.ConfirmNonce,
+		Disposition:           disp,
+		ChoiceTag:             req.ChoiceTag,
+		OptionID:              req.OptionID,
+		FreeText:              normFree,
+		CommentPresent:        req.CommentPresent,
+		CommentText:           normComment,
+		OperatorProof:         req.OperatorProof,
+		ReceiptIDHint:         req.ReceiptIDHint,
+		AdditionalUseCeilings: req.AdditionalUseCeilings,
+	})
+	if perr != nil {
+		return nil, qmpErrFromAuthority(perr)
+	}
+
+	// Mirror committed receipt to local presentation callbacks ONLY after
+	// ApplyWait committed R.
+	if mirrorEnv != nil && req.BeadID != "" && resp.Receipt != nil {
+		via := cmp.Or(auth.Via, "cli")
+		op := mirrorEnv.cfg.operatorName()
+		var choiceDesc string
+		switch req.ChoiceTag {
+		case "free_text":
+			choiceDesc = "free text: " + *normFree
+		case "option_with_comment":
+			choiceDesc = fmt.Sprintf("%s: %s", *req.OptionID, *normComment)
+		default:
+			if req.OptionID != nil {
+				choiceDesc = *req.OptionID
+			}
+		}
+		note := fmt.Sprintf("NEEDS_ME ANSWERED: %s [%s/%s] by %s via %s", choiceDesc, req.DecisionID, resp.Receipt.ReceiptID, op, via)
+		if mirrorEnv.note != nil {
+			_ = mirrorEnv.note(req.BeadID, note)
+		}
+		if mirrorEnv.setStatus != nil {
+			_ = mirrorEnv.setStatus(req.BeadID, StatusInProgress)
+		}
+	}
+	return resp, nil
+}
+
+// AuthoritativeSupersedeRequest carries an operator-authorized supersede
+// disposition preserving exact raw successor_terms_manifest octets.
+type AuthoritativeSupersedeRequest struct {
+	Ingress                   waitauthority.IngressContext
+	RawOuterJSON              []byte
+	DecisionID                string
+	Rev                       int
+	ChallengeID               string
+	ConfirmNonce              string
+	SuccessorTermsManifestRaw json.RawMessage
+	ReasonText                string
+	OperatorProof             *waitauthority.OperatorProof
+	ReceiptIDHint             string
+}
+
+// issueSupersedeChallengeAuthoritative mints a <= 5m human_choice supersede
+// challenge freezing canonical decision_terms_v1 bytes and reason digest.
+func issueSupersedeChallengeAuthoritative(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	ingress waitauthority.IngressContext,
+	decisionID string,
+	rev int,
+	proposedManifest json.RawMessage,
+	reasonText string,
+) (*waitauthority.ChallengeRecord, error) {
+	if auth == nil || auth.Engine == nil {
+		return nil, authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
+	}
+	chg, perr := auth.Engine.IssueChallenge(ctx, waitauthority.IssueChallengeRequest{
+		FenceTerm:                      auth.FenceTerm,
+		Ingress:                        ingress,
+		Scope:                          waitauthority.ScopeHumanChoice,
+		DecisionID:                     decisionID,
+		Rev:                            rev,
+		Disposition:                    "supersede",
+		ProposedSuccessorTermsManifest: proposedManifest,
+		ReasonText:                     reasonText,
+	})
+	if perr != nil {
+		return nil, qmpErrFromAuthority(perr)
+	}
+	return chg, nil
+}
+
+// supersedeDecisionAuthoritative commits an atomic human_choice supersede
+// through ApplyWait, preserving raw manifest octets without re-encoding.
+func supersedeDecisionAuthoritative(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	req AuthoritativeSupersedeRequest,
+) (*waitauthority.CommitHumanChoiceResponse, error) {
+	if auth == nil || auth.Engine == nil {
+		return nil, authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
+	}
+	resp, perr := auth.Engine.CommitHumanChoice(ctx, waitauthority.CommitHumanChoiceRequest{
+		FenceTerm:                 auth.FenceTerm,
+		Ingress:                   enforceMechanismAProofBeforeLookup(req.Ingress, req.OperatorProof),
+		RawOuterJSON:              req.RawOuterJSON,
+		DecisionID:                req.DecisionID,
+		Rev:                       req.Rev,
+		ChallengeID:               req.ChallengeID,
+		ConfirmNonce:              req.ConfirmNonce,
+		Disposition:               "supersede",
+		ChoiceTag:                 "none",
+		SuccessorTermsManifestRaw: req.SuccessorTermsManifestRaw,
+		ReasonText:                req.ReasonText,
+		OperatorProof:             req.OperatorProof,
+		ReceiptIDHint:             req.ReceiptIDHint,
+	})
+	if perr != nil {
+		return nil, qmpErrFromAuthority(perr)
+	}
+	return resp, nil
+}
+
+// AuthoritativeWithdrawRequest carries an operator-authorized withdraw
+// disposition binding reason_digest.
+type AuthoritativeWithdrawRequest struct {
+	Ingress       waitauthority.IngressContext
+	DecisionID    string
+	Rev           int
+	ChallengeID   string
+	ConfirmNonce  string
+	ReasonText    string
+	OperatorProof *waitauthority.OperatorProof
+	ReceiptIDHint string
+}
+
+// withdrawDecisionAuthoritative commits an operator human_choice withdrawal
+// through ApplyWait.
+func withdrawDecisionAuthoritative(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	req AuthoritativeWithdrawRequest,
+) (*waitauthority.CommitHumanChoiceResponse, error) {
+	if auth == nil || auth.Engine == nil {
+		return nil, authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
+	}
+	resp, perr := auth.Engine.CommitHumanChoice(ctx, waitauthority.CommitHumanChoiceRequest{
+		FenceTerm:     auth.FenceTerm,
+		Ingress:       enforceMechanismAProofBeforeLookup(req.Ingress, req.OperatorProof),
+		DecisionID:    req.DecisionID,
+		Rev:           req.Rev,
+		ChallengeID:   req.ChallengeID,
+		ConfirmNonce:  req.ConfirmNonce,
+		Disposition:   "withdraw",
+		ChoiceTag:     "none",
+		ReasonText:    req.ReasonText,
+		OperatorProof: req.OperatorProof,
+		ReceiptIDHint: req.ReceiptIDHint,
+	})
+	if perr != nil {
+		return nil, qmpErrFromAuthority(perr)
+	}
+	return resp, nil
+}
+
+// AuthoritativeCommandReportRequest carries a human_command_report (RAN:)
+// submission resolving or abandoning a single versioned obl-* obligation.
+type AuthoritativeCommandReportRequest struct {
+	Ingress               waitauthority.IngressContext
+	BeadID                string
+	Command               string
+	ObligationID          string
+	ObligationVersion     int
+	ChallengeID           string
+	ConfirmNonce          string
+	Disposition           string // "resolved" | "abandoned"
+	ReportedOutcomeText   string
+	ReportedOutcomeDigest string
+	HumanReportedAt       time.Time
+	OperatorProof         *waitauthority.OperatorProof
+}
+
+// reportCommandAuthoritative commits a human_command_report (RAN:) through
+// ApplyWait. Phase 3a auth/custody runs strictly before blank-outcome/schema
+// validation inside ApplyWait so Tier (a) callers receive uniform sanitized 403
+// (G8b Block 1), and blank reported outcomes are always refused (never "ok").
+func reportCommandAuthoritative(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	mirrorEnv *promptEnv,
+	req AuthoritativeCommandReportRequest,
+) (*waitauthority.CommitCommandReportResponse, error) {
+	if auth == nil || auth.Engine == nil {
+		return nil, authorityUnprovisionedErr(waitauthority.ScopeHumanCommandReport)
+	}
+	disp := strings.TrimSpace(req.Disposition)
+	if disp == "" {
+		disp = "resolved"
+	}
+	resp, perr := auth.Engine.CommitCommandReport(ctx, waitauthority.CommitCommandReportRequest{
+		FenceTerm:             auth.FenceTerm,
+		Ingress:               enforceMechanismAProofBeforeLookup(req.Ingress, req.OperatorProof),
+		ObligationID:          req.ObligationID,
+		ObligationVersion:     req.ObligationVersion,
+		ChallengeID:           req.ChallengeID,
+		ConfirmNonce:          req.ConfirmNonce,
+		Disposition:           disp,
+		ReportedOutcomeText:   req.ReportedOutcomeText,
+		ReportedOutcomeDigest: req.ReportedOutcomeDigest,
+		HumanReportedAt:       req.HumanReportedAt.UTC(),
+		OperatorProof:         req.OperatorProof,
+	})
+	if perr != nil {
+		return nil, qmpErrFromAuthority(perr)
+	}
+	if mirrorEnv != nil && req.BeadID != "" && req.Command != "" && req.ReportedOutcomeText != "" {
+		note := fmt.Sprintf("RAN: %s → %s [%s@%d]", req.Command, req.ReportedOutcomeText, req.ObligationID, req.ObligationVersion)
+		if mirrorEnv.note != nil {
+			_ = mirrorEnv.note(req.BeadID, note)
+		}
+		if mirrorEnv.setStatus != nil {
+			_ = mirrorEnv.setStatus(req.BeadID, StatusInProgress)
+		}
+	}
+	return resp, nil
+}
+
+// AuthoritativeCloseRequest carries one non-delegated close request for CLI
+// or TUI board single/bulk/GC close.
+type AuthoritativeCloseRequest struct {
+	Ingress                       waitauthority.IngressContext
+	Mode                          waitauthority.CloseMode
+	WriterKind                    string
+	Executor                      *waitauthority.Actor
+	BeadID                        string
+	Reason                        string
+	EvalChallengeID               string
+	EvalNonce                     string
+	PriorFailuresAcknowledged     []string
+	EvaluatedDeliverableDigest    string
+	EvaluatedEvidenceBundleDigest string
+	OperatorProof                 *waitauthority.OperatorProof
+	AttestationIDHint             string
+	AutonomyLevel                 int
+	CandidateVerdict              *waitauthority.CandidateVerdictInput
+	ReusePriorVerdict             bool
+}
+
+// closeBeadViaAuthority executes a guarded non-delegated close through
+// ApplyWait (Path 1 human_evaluated with distinct per-bead human_eval
+// challenge/nonce & separate-custody capability, or Path 2 standalone verifier).
+// Delegated CLOSE is unconditionally refused fail-closed (503).
+func closeBeadViaAuthority(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	req AuthoritativeCloseRequest,
+) (*waitauthority.CloseBeadResponse, error) {
+	if auth == nil || auth.Engine == nil {
+		if req.Mode == waitauthority.CloseModeDelegated {
+			return nil, qmpErrFromAuthority(waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatusOpen))
+		}
+		return nil, authorityUnprovisionedErr(waitauthority.ScopeHumanEval)
+	}
+	resp, perr := auth.Engine.CloseBead(ctx, waitauthority.CloseBeadRequest{
+		FenceTerm:                     auth.FenceTerm,
+		Ingress:                       enforceMechanismAProofBeforeLookup(req.Ingress, req.OperatorProof),
+		Mode:                          req.Mode,
+		WriterKind:                    req.WriterKind,
+		Executor:                      req.Executor,
+		BeadID:                        req.BeadID,
+		Reason:                        req.Reason,
+		EvalChallengeID:               req.EvalChallengeID,
+		EvalNonce:                     req.EvalNonce,
+		PriorFailuresAcknowledged:     req.PriorFailuresAcknowledged,
+		EvaluatedDeliverableDigest:    req.EvaluatedDeliverableDigest,
+		EvaluatedEvidenceBundleDigest: req.EvaluatedEvidenceBundleDigest,
+		OperatorProof:                 req.OperatorProof,
+		AttestationIDHint:             req.AttestationIDHint,
+		AutonomyLevel:                 req.AutonomyLevel,
+		CandidateVerdict:              req.CandidateVerdict,
+		ReusePriorVerdict:             req.ReusePriorVerdict,
+	})
+	if perr != nil {
+		return nil, qmpErrFromAuthority(perr)
+	}
+	return resp, nil
 }

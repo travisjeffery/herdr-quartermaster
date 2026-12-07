@@ -963,11 +963,13 @@ func formatWorkRunDetail(r WorkRunEnvelope) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s  %s  %s  bead=%s  authority=%s\n",
 		r.RunID, formatWorkKindLabel(r), formatWorkStateLabel(r), orDash(r.Bead), r.AuthorityGrade)
-	aliasNote := ""
-	if r.LegacyRef.AliasUsed {
-		aliasNote = " (alias used)"
+	if r.LegacyRef != nil {
+		aliasNote := ""
+		if r.LegacyRef.AliasUsed {
+			aliasNote = " (alias used)"
+		}
+		fmt.Fprintf(&b, "  legacy: %s/%s%s\n", r.LegacyRef.Store, r.LegacyRef.ID, aliasNote)
 	}
-	fmt.Fprintf(&b, "  legacy: %s/%s%s\n", r.LegacyRef.Store, r.LegacyRef.ID, aliasNote)
 	var stamps []string
 	if r.CreatedAt != nil {
 		stamps = append(stamps, "created="+r.CreatedAt.UTC().Format(time.RFC3339))

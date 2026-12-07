@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 const (
@@ -1931,4 +1933,806 @@ func TestWorkRunWaitLocal(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestV2AuthB_AuthoritativeProjectionDualScopeAsOfLineageCloseProofAndCallerCeilings(t *testing.T) {
+	now := time.Date(2026, 12, 6, 10, 56, 0, 0, time.UTC)
+	rootID := "run-a-1960e5d726649a4b24f6320e4451a295"
+	childID := "run-a-87a1c4e9f2b3d0a5c8e1f4a7b0c3d6e9"
+	heldID := "run-a-bff148359f1d7e06e14a1fbc8b216ac5"
+	decID := "dec-3e4f5a6b7c8d"
+	rcptID := "rcpt-88aa77bb66cc"
+	useUntil := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
+	cursorKey := sha256.Sum256([]byte("qm-v8-offline-synthetic-cursor-test-key-not-live"))
+
+	snap := &waitauthority.StateSnapshot{
+		Meta: waitauthority.InstallationMeta{
+			HistoryLineage:   "inst-auth-0000000000000001",
+			Epoch:            1,
+			Barrier:          waitauthority.BarrierActive,
+			ContinuityProved: true,
+			CommitPos:        42,
+		},
+		Beads: map[string]*waitauthority.BeadRecord{
+			"work-0142": {
+				BeadID:             "work-0142",
+				Incarnation:        1,
+				Status:             waitauthority.BeadStatusOpen,
+				CriteriaRev:        1,
+				CriteriaDigest:     "sha256:" + strings.Repeat("a", 64),
+				LastCloseEvalState: waitauthority.EvalHumanEvaluated,
+				CloseProof: &waitauthority.CloseProofRecord{
+					OwnCompletedPR:           waitauthority.ProofUnproven,
+					MergedAtBoundHead:        waitauthority.ProofUnproven,
+					RemainingWork:            waitauthority.RemainingUnknown,
+					CleanHoldsAndObligations: waitauthority.ProofProven,
+					Verifier:                 waitauthority.VerifierNotRun,
+					MissingProof:             []string{},
+					BeadIncarnation:          1,
+					CriteriaRev:              1,
+					CriteriaDigest:           "sha256:" + strings.Repeat("a", 64),
+					HumanEvaluation: &waitauthority.HumanEvaluationRecord{
+						AttestationID:   "att-112233445566",
+						EvalChallengeID: "chg-112233445566",
+						Channel:         string(waitauthority.MechOperatorSocket),
+						CapabilityKind:  "operator_socket_so_peercred",
+					},
+				},
+				LatestVerifierPass: &waitauthority.VerifierVerdict{
+					VerdictID:             "vrd-2200bb",
+					Outcome:               waitauthority.VerifierPass,
+					Backend:               "pi",
+					RequestedCriterionIDs: []string{"c1", "c2"},
+					EvaluatedCriteria: []waitauthority.EvaluatedCriterion{
+						{CriterionID: "c1", Pass: true, Status: "pass", EvidenceDigest: "sha256:" + strings.Repeat("1", 64)},
+						{CriterionID: "c2", Pass: true, Status: "pass", EvidenceDigest: "sha256:" + strings.Repeat("2", 64)},
+					},
+					FreshnessUntil:                now, // exact equality -> expired -> verifier: "not_run" + verdict_expired
+					EvaluatedEvidenceBundleDigest: "sha256:" + strings.Repeat("b", 64),
+					VerifierContextDigest:         "sha256:" + strings.Repeat("c", 64),
+				},
+			},
+			"work-held": {
+				BeadID:      "work-held",
+				Incarnation: 2,
+				Status:      waitauthority.BeadStatusOpen,
+				Holds: []waitauthority.HoldRecord{
+					{Kind: "executor_rights_insufficient", Reason: "executor lacks merge rights"},
+				},
+			},
+		},
+		Targets: map[string]*waitauthority.TargetRecord{
+			childID: {
+				TargetID:          childID,
+				BeadID:            "work-0142",
+				RunKind:           WorkRunKindVerb,
+				Verb:              JobVerbMerge,
+				State:             waitauthority.RunStateRunning,
+				Depth:             1,
+				ParentRunID:       rootID,
+				RootRunID:         rootID,
+				Slot:              "step2",
+				TriggerDecisionID: decID,
+				TriggerReceiptID:  rcptID,
+				TriggerSlotID:     "slot-1",
+				CreatedAt:         now.Add(-56 * time.Minute),
+				UpdatedAt:         now,
+			},
+			heldID: {
+				TargetID:  heldID,
+				BeadID:    "work-held",
+				RunKind:   WorkRunKindVerb,
+				Verb:      JobVerbMerge,
+				State:     waitauthority.RunStateBlocked,
+				CreatedAt: now.Add(-10 * time.Minute),
+				UpdatedAt: now,
+			},
+		},
+		Receipts: map[string]*waitauthority.ReceiptRecord{
+			rcptID: {
+				ReceiptID:   rcptID,
+				DecisionID:  decID,
+				TargetRef:   childID,
+				BeadID:      "work-0142",
+				Disposition: "answer",
+				Chooser: waitauthority.Actor{
+					Kind: qmpKindOperator,
+					Name: qmpKindOperator,
+					Attestation: waitauthority.Attestation{
+						Level: waitauthority.AttestDevice,
+						Via:   waitauthority.ViaTap,
+					},
+				},
+				UseUntil:   &useUntil,
+				AcceptedAt: now.Add(-time.Minute),
+			},
+		},
+		EffectSlots: map[string]*waitauthority.EffectSlotRecord{
+			childID + ":slot-1": {
+				TargetID:   childID,
+				SlotID:     "slot-1",
+				Kind:       "github.pr.merge",
+				Target:     "https://github.com/example/service-api/pull/88",
+				HeadSHA:    "3d281b0b378cf6013303f6ffa64f32467adac775",
+				Attempt:    1,
+				ReceiptID:  rcptID,
+				UseUntil:   useUntil,
+				State:      waitauthority.EffectAdmitted,
+				Provenance: waitauthority.EffectProvAuthoritativeV2,
+			},
+			heldID + ":slot-1": {
+				TargetID:   heldID,
+				SlotID:     "slot-1",
+				Kind:       "github.pr.merge",
+				Target:     "https://github.com/example/service-api/pull/89",
+				HeadSHA:    "4e392c1c489df7124414f7ffb75f43578bebd886",
+				Attempt:    1,
+				State:      waitauthority.EffectSuppressed,
+				Provenance: waitauthority.EffectProvAuthoritativeV2,
+			},
+		},
+		Obligations: map[string]*waitauthority.ObligationRecord{
+			"obl-112233445566": {
+				ObligationID:  "obl-112233445566",
+				BeadID:        "work-held",
+				State:         waitauthority.ObligationPending,
+				CommandDigest: "sha256:" + strings.Repeat("d", 64),
+				CreatedAt:     now.Add(-5 * time.Minute),
+			},
+		},
+	}
+
+	// 1. Authoritative projection of depth-1 child run: omits legacy_ref, single-period cur1.* position,
+	// depth-1 parent_run_id == root_run_id, and expired verifier pass -> verifier: "not_run" + verdict_expired.
+	opOpts := AuthoritativeProjectOptions{
+		Now: now,
+		Observer: AuthoritativeObserverContext{
+			Authenticated: true,
+			PrincipalID:   "local:operator",
+			IsOperator:    true,
+			Projection:    WorkProjectionLocal,
+		},
+		CursorKey: cursorKey[:],
+	}
+	env, err := ProjectAuthoritativeRun(snap, childID, opOpts)
+	if err != nil {
+		t.Fatalf("ProjectAuthoritativeRun(child): %v", err)
+	}
+	rawJSON, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(rawJSON, &rawMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasLegacy := rawMap["legacy_ref"]; hasLegacy {
+		t.Fatalf("run-a-* JSON must omit legacy_ref, got %s", rawJSON)
+	}
+	if env.AuthorityGrade != WorkAuthorityV2 || !env.AsOf.Authoritative || env.AsOf.Store != WorkRunStoreAuthoritative || env.AsOf.Quality != WorkQualityComplete {
+		t.Fatalf("unexpected authoritative as_of/grade: %+v / %q", env.AsOf, env.AuthorityGrade)
+	}
+	if env.AsOf.Position == nil || !stageECursorRE.MatchString(*env.AsOf.Position) {
+		t.Fatalf("as_of.position = %v, want single-period cur1.<base64url>", env.AsOf.Position)
+	}
+	if env.Lineage == nil || env.Lineage.Depth != 1 || env.Lineage.ParentRunID != rootID || env.Lineage.RootRunID != rootID {
+		t.Fatalf("depth-1 lineage = %+v, want parent==root==%s", env.Lineage, rootID)
+	}
+	// MERGE run (G1) MUST NOT inherit bead's local Path 1 CloseProof, operator_attested, or Evaluator.
+	if env.CloseProof != nil || env.Authorization.Mode != WorkAuthModeHumanReceipt ||
+		env.Authorization.Status != WorkAuthGrantedAttempt || env.Authorization.Evaluator != nil {
+		t.Fatalf("MERGE run wrongly inherited bead close proof or evaluator: close_proof=%+v auth=%+v", env.CloseProof, env.Authorization)
+	}
+
+	// Refused delegated CLOSE run on the same Path-1-closed bead MUST NOT inherit operator_attested/granted_attempt/Evaluator,
+	// while its read-only verifier close_proof projects exact-equality expiry -> verifier="not_run" + verdict_expired.
+	closeRunID := "run-a-cc112233445566778899aabbccddeeff"
+	snap.Targets[closeRunID] = &waitauthority.TargetRecord{
+		TargetID:  closeRunID,
+		BeadID:    "work-0142",
+		RunKind:   WorkRunKindVerb,
+		Verb:      JobVerbClose,
+		State:     waitauthority.RunStateBlocked,
+		CreatedAt: now.Add(-5 * time.Minute),
+		UpdatedAt: now,
+	}
+	closeEnv, err := ProjectAuthoritativeRun(snap, closeRunID, opOpts)
+	if err != nil {
+		t.Fatalf("ProjectAuthoritativeRun(delegated CLOSE): %v", err)
+	}
+	if closeEnv.Authorization.Mode == WorkAuthModeOperatorAttested || closeEnv.Authorization.Status == WorkAuthGrantedAttempt ||
+		closeEnv.Authorization.Evaluator != nil || closeEnv.Authorization.EvaluationState != WorkEvalHeldUnproven ||
+		!slices.Contains(closeEnv.Authorization.Holds, "delegated_close_disabled") {
+		t.Fatalf("delegated CLOSE run wrongly inherited local Path 1 close auth: %+v", closeEnv.Authorization)
+	}
+	if closeEnv.CloseProof == nil || closeEnv.CloseProof.HumanEvaluation != nil || closeEnv.CloseProof.Verifier != WorkVerifierNotRun ||
+		closeEnv.CloseProof.VerifierDetail == nil || closeEnv.CloseProof.VerifierDetail.UnusableReason == nil ||
+		*closeEnv.CloseProof.VerifierDetail.UnusableReason != "verdict_expired" {
+		t.Fatalf("delegated CLOSE verifier freshness projection = %+v, want verifier=not_run + verdict_expired and nil HumanEvaluation", closeEnv.CloseProof)
+	}
+	freshOpts := opOpts
+	freshOpts.Now = now.Add(-time.Second)
+	freshCloseEnv, err := ProjectAuthoritativeRun(snap, closeRunID, freshOpts)
+	if err != nil {
+		t.Fatalf("ProjectAuthoritativeRun(fresh CLOSE): %v", err)
+	}
+	if freshCloseEnv.CloseProof == nil || freshCloseEnv.CloseProof.Verifier != WorkVerifierPass {
+		t.Fatalf("fresh verifier pass = %+v, want verifier=pass", freshCloseEnv.CloseProof)
+	}
+
+	// Non-delegated close-proof projection helper projects verifier freshness directly as well.
+	verifierOnlyBead := *snap.Beads["work-0142"]
+	verifierOnlyBead.CloseProof = nil
+	if cpExp := ProjectAuthoritativeCloseProof(&verifierOnlyBead, now); cpExp == nil || cpExp.Verifier != WorkVerifierNotRun ||
+		cpExp.VerifierDetail == nil || cpExp.VerifierDetail.UnusableReason == nil || *cpExp.VerifierDetail.UnusableReason != "verdict_expired" {
+		t.Fatalf("ProjectAuthoritativeCloseProof(expired) = %+v", cpExp)
+	}
+	if cpFresh := ProjectAuthoritativeCloseProof(&verifierOnlyBead, now.Add(-time.Second)); cpFresh == nil || cpFresh.Verifier != WorkVerifierPass {
+		t.Fatalf("ProjectAuthoritativeCloseProof(fresh) = %+v", cpFresh)
+	}
+
+	// Withdraw and supersede receipts MUST NEVER project as granted_attempt, and open-decision/receipt selection is deterministic.
+	wdRunID := "run-a-dd112233445566778899aabbccddeeff"
+	supRunID := "run-a-ee112233445566778899aabbccddeeff"
+	snap.Targets[wdRunID] = &waitauthority.TargetRecord{
+		TargetID: wdRunID, BeadID: "work-0142", RunKind: WorkRunKindVerb, Verb: JobVerbMerge,
+		State: waitauthority.RunStateBlocked, CreatedAt: now.Add(-3 * time.Minute), UpdatedAt: now,
+	}
+	snap.Targets[supRunID] = &waitauthority.TargetRecord{
+		TargetID: supRunID, BeadID: "work-0142", RunKind: WorkRunKindVerb, Verb: JobVerbMerge,
+		State: waitauthority.RunStateParked, CreatedAt: now.Add(-3 * time.Minute), UpdatedAt: now,
+	}
+	snap.Receipts["rcpt-ab0011223344"] = &waitauthority.ReceiptRecord{
+		ReceiptID: "rcpt-ab0011223344", DecisionID: "dec-111122223333", TargetRef: wdRunID,
+		BeadID: "work-0142", Disposition: "withdraw", AcceptedAt: now.Add(-time.Minute),
+		Chooser: waitauthority.Actor{Kind: qmpKindOperator, Name: qmpKindOperator, Attestation: waitauthority.Attestation{Level: waitauthority.AttestOperatorCapability, Via: waitauthority.ViaOperatorSocket}},
+	}
+	snap.Receipts["rcpt-cd0011223344"] = &waitauthority.ReceiptRecord{
+		ReceiptID: "rcpt-cd0011223344", DecisionID: "dec-444455556666", TargetRef: supRunID,
+		BeadID: "work-0142", Disposition: "supersede", AcceptedAt: now.Add(-time.Minute),
+		Chooser: waitauthority.Actor{Kind: qmpKindOperator, Name: qmpKindOperator, Attestation: waitauthority.Attestation{Level: waitauthority.AttestOperatorCapability, Via: waitauthority.ViaOperatorSocket}},
+	}
+	snap.Decisions = map[string]*waitauthority.DecisionRecord{
+		"dec-444455556666@2": {
+			DecisionID: "dec-444455556666", Rev: 2, BeadID: "work-0142", TargetRef: supRunID,
+			State: waitauthority.DecisionOpen, Class: 5, CreatedAt: now.Add(-30 * time.Second),
+		},
+		"dec-444455556666@1": {
+			DecisionID: "dec-444455556666", Rev: 1, BeadID: "work-0142", TargetRef: supRunID,
+			State: waitauthority.DecisionOpen, Class: 5, CreatedAt: now.Add(-2 * time.Minute),
+		},
+	}
+	wdEnv, err := ProjectAuthoritativeRun(snap, wdRunID, opOpts)
+	if err != nil {
+		t.Fatalf("ProjectAuthoritativeRun(withdraw): %v", err)
+	}
+	if wdEnv.Authorization.Status != WorkAuthWithdrawn || wdEnv.Authorization.UseUntil != nil {
+		t.Fatalf("withdraw receipt projected as %+v, want withdrawn with nil use_until", wdEnv.Authorization)
+	}
+	for iter := 0; iter < 10; iter++ {
+		supEnv, err := ProjectAuthoritativeRun(snap, supRunID, opOpts)
+		if err != nil {
+			t.Fatalf("ProjectAuthoritativeRun(supersede iter %d): %v", iter, err)
+		}
+		if supEnv.Authorization.Status != WorkAuthRequested || supEnv.Wait == nil || supEnv.Wait.Rev != 2 {
+			t.Fatalf("supersede iter %d projected as auth=%+v wait=%+v, want requested + deterministic rev 2", iter, supEnv.Authorization, supEnv.Wait)
+		}
+	}
+
+	// 2. Lineage, closed close_proof.verifier, dual-scope as_of.quality, and authoritative_v2 invariants.
+	if err := ValidateWorkRunLineage(childID, &WorkRunLineage{
+		ParentRunID: rootID,
+		RootRunID:   heldID, // depth-1 parent != root must fail
+		Depth:       1,
+	}); err == nil {
+		t.Fatal("ValidateWorkRunLineage accepted depth-1 parent_run_id != root_run_id")
+	}
+	if err := ValidateWorkRunLineage(childID, &WorkRunLineage{
+		ParentRunID:       rootID,
+		RootRunID:         rootID,
+		Depth:             1,
+		TriggerDecisionID: "dec-merge-0142", // non-canonical decision_id
+	}); err == nil {
+		t.Fatal("ValidateWorkRunLineage accepted non-canonical dec-merge-0142")
+	}
+	if err := ValidateWorkCloseProofVerifier("stale"); err == nil {
+		t.Fatal("ValidateWorkCloseProofVerifier accepted forbidden 'stale' token")
+	}
+	for _, valid := range []string{WorkVerifierPass, WorkVerifierFail, WorkVerifierNotRun} {
+		if err := ValidateWorkCloseProofVerifier(valid); err != nil {
+			t.Fatalf("ValidateWorkCloseProofVerifier(%q) failed: %v", valid, err)
+		}
+	}
+	// Dual-scope as_of.quality: allowed on legacy multi-store list, forbidden on store=authoritative.
+	if err := ValidateWorkAsOf(WorkAsOf{
+		Store:         WorkRunStoreMulti,
+		Quality:       WorkSnapshotBestEffort,
+		Authoritative: false,
+	}, WorkAuthorityLocalStore, true); err != nil {
+		t.Fatalf("ValidateWorkAsOf(legacy multi list local_best_effort) failed: %v", err)
+	}
+	if err := ValidateWorkAsOf(WorkAsOf{
+		Store:         WorkRunStoreAuthoritative,
+		Quality:       WorkSnapshotBestEffort,
+		Authoritative: false,
+		Uncertainty:   &WorkUncertainty{Code: WorkUncertaintyHistoryUnproven},
+	}, WorkAuthorityV2, false); err == nil {
+		t.Fatal("ValidateWorkAsOf accepted local_best_effort on store=authoritative")
+	}
+	// Unreachable exempt_proven and local_claimed rejected under authoritative_v2.
+	badExempt := env
+	badExempt.Authorization.EvaluationState = WorkEvalExemptProven
+	if err := ValidateWorkRunEnvelope(badExempt); err == nil {
+		t.Fatal("ValidateWorkRunEnvelope accepted exempt_proven under authoritative_v2")
+	}
+	badClaimed := env
+	badClaimed.Authorization.Mode = WorkAuthModeLocalClaimed
+	if err := ValidateWorkRunEnvelope(badClaimed); err == nil {
+		t.Fatal("ValidateWorkRunEnvelope accepted local_claimed under authoritative_v2")
+	}
+
+	// 3. STOPPED barrier non-authoritative observation (G2-H2-STOPPED semantics).
+	stoppedSnap := *snap
+	stoppedSnap.Meta.Barrier = waitauthority.BarrierStopped
+	stoppedSnap.Meta.ContinuityProved = false
+	stoppedSnap.Meta.UncertaintyCode = waitauthority.UncertaintyHistoryUnproven
+	stoppedSnap.Meta.UncertaintyReason = "witness_frontier_unverified_after_restore"
+	stoppedEnv, err := ProjectAuthoritativeRun(&stoppedSnap, heldID, opOpts)
+	if err != nil {
+		t.Fatalf("ProjectAuthoritativeRun(stopped): %v", err)
+	}
+	if stoppedEnv.AsOf.Authoritative || stoppedEnv.AsOf.Quality != WorkQualityUnproven ||
+		stoppedEnv.AsOf.Uncertainty == nil || stoppedEnv.AsOf.Uncertainty.Code != WorkUncertaintyHistoryUnproven ||
+		stoppedEnv.AsOf.Uncertainty.AuthoritativeNegativeAllowed ||
+		stoppedEnv.State != WorkStateUnknown || !slices.Equal(stoppedEnv.Authorization.Holds, []string{WorkUncertaintyHistoryUnproven}) ||
+		len(stoppedEnv.Effects) != 1 || stoppedEnv.Effects[0].State != WorkEffectUnknown {
+		t.Fatalf("STOPPED observation = %+v", stoppedEnv)
+	}
+
+	// 4. Caller ceilings: unauthenticated/empty-principal/unentitled zero-disclosure vs permitted observer on held attempt.
+	if _, err := ProjectAuthoritativeRun(snap, heldID, AuthoritativeProjectOptions{Now: now}); err == nil {
+		t.Fatal("unauthenticated observer must fail closed")
+	}
+	// Authenticated=true with empty PrincipalID MUST return uniform 403 for both present and absent targets.
+	for _, targetID := range []string{heldID, "run-a-00000000000000000000000000000001"} {
+		_, errEmptyPrincipal := ProjectAuthoritativeRun(snap, targetID, AuthoritativeProjectOptions{
+			Now: now,
+			Observer: AuthoritativeObserverContext{
+				Authenticated:   true,
+				PrincipalID:     "   ",
+				IsOperator:      true,
+				UniformNotFound: true,
+			},
+		})
+		if qe, ok := asQMPError(errEmptyPrincipal); !ok || qe.Code != qmpNotAuthorized || qe.HTTPStatus() != http.StatusForbidden {
+			t.Fatalf("empty PrincipalID on %s got %v, want uniform 403 not_authorized", targetID, errEmptyPrincipal)
+		}
+	}
+	_, errUnentitled := ProjectAuthoritativeRun(snap, heldID, AuthoritativeProjectOptions{
+		Now: now,
+		Observer: AuthoritativeObserverContext{
+			Authenticated:  true,
+			PrincipalID:    "worker:other",
+			PermittedBeads: []string{"work-other"},
+		},
+	})
+	if qe, ok := asQMPError(errUnentitled); !ok || qe.Code != qmpNotAuthorized || qe.HTTPStatus() != http.StatusForbidden {
+		t.Fatalf("unentitled observer got %v, want 403 not_authorized", errUnentitled)
+	}
+	// Uniform 404 mode masks existing held run identically to nonexistent run.
+	_, errUniformHeld := ProjectAuthoritativeRun(snap, heldID, AuthoritativeProjectOptions{
+		Now: now,
+		Observer: AuthoritativeObserverContext{
+			Authenticated:   true,
+			PrincipalID:     "worker:other",
+			PermittedBeads:  []string{"work-other"},
+			UniformNotFound: true,
+		},
+	})
+	_, errUniformMissing := ProjectAuthoritativeRun(snap, "run-a-00000000000000000000000000000001", AuthoritativeProjectOptions{
+		Now: now,
+		Observer: AuthoritativeObserverContext{
+			Authenticated:   true,
+			PrincipalID:     "worker:other",
+			PermittedBeads:  []string{"work-other"},
+			UniformNotFound: true,
+		},
+	})
+	qeHeld, ok1 := asQMPError(errUniformHeld)
+	qeMiss, ok2 := asQMPError(errUniformMissing)
+	if !ok1 || !ok2 || qeHeld.Code != qmpNotFound || qeMiss.Code != qmpNotFound {
+		t.Fatalf("uniform not_found mismatch: held=%v miss=%v", errUniformHeld, errUniformMissing)
+	}
+
+	// Permitted non-operator observer inspecting held attempt gets 200 OK with held_unproven + redactions.
+	snapBefore, _ := json.Marshal(snap)
+	obsEnv, err := ProjectAuthoritativeRun(snap, heldID, AuthoritativeProjectOptions{
+		Now: now,
+		Observer: AuthoritativeObserverContext{
+			Authenticated:  true,
+			PrincipalID:    "observer:work-held",
+			PermittedBeads: []string{"work-held"},
+			Projection:     WorkProjectionMinimal,
+		},
+	})
+	if err != nil {
+		t.Fatalf("permitted observer inspecting held attempt failed: %v", err)
+	}
+	if obsEnv.Authorization.EvaluationState != WorkEvalHeldUnproven ||
+		!slices.Equal(obsEnv.Authorization.Holds, []string{"executor_rights_insufficient"}) ||
+		len(obsEnv.Effects) != 1 || obsEnv.Effects[0].State != WorkEffectSuppressed ||
+		!slices.Contains(obsEnv.Redactions, "command_payloads") ||
+		!slices.Contains(obsEnv.Redactions, "tap_tokens") {
+		t.Fatalf("permitted observer held projection = %+v", obsEnv)
+	}
+	snapAfter, _ := json.Marshal(snap)
+	if !bytes.Equal(snapBefore, snapAfter) {
+		t.Fatal("ProjectAuthoritativeRun mutated authoritative snapshot")
+	}
+}
+
+func TestV2AuthB_FiveStrictLegacyHistoriesImmutableAndParserStrictness(t *testing.T) {
+	type legacyFixture struct {
+		name           string
+		id             string
+		jobJSON        string
+		eventsJSONL    string
+		wantState      string
+		wantTerminal   bool
+		wantCanceled   bool
+		wantAuthStatus string
+		wantAuthMode   string
+		wantEvalState  string
+		wantEffect     string
+		wantChooser    bool
+		wantResult     bool
+		wantErrText    string
+	}
+	fixtures := []legacyFixture{
+		{
+			name: "G4b-1-unanswered-parked",
+			id:   "2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df",
+			jobJSON: `{
+  "version": 1,
+  "id": "2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df",
+  "key": "v9-legacy-close-unanswered-parked",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0142",
+    "why": "legacy close fixture",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:19:00Z"
+}` + "\n",
+			eventsJSONL: strings.Join([]string{
+				`{"at":"2026-12-06T02:19:00Z","kind":"queued","bead":"work-0142","class":-1,"level":-1,"effective_by":"coordinator"}`,
+				`{"at":"2026-12-06T02:19:05Z","kind":"claimed","bead":"work-0142","class":-1,"level":-1,"effective_by":"coordinator"}`,
+				`{"at":"2026-12-06T02:19:10Z","kind":"parked","bead":"work-0142","bead_status":"needs_me","class":3,"level":2,"target_kind":"needs_me","target_hash":"a1b2c3d4","why":"class 3 exceeds level 2"}`,
+			}, "\n") + "\n",
+			wantState:      JobStateParked,
+			wantTerminal:   false,
+			wantCanceled:   false,
+			wantAuthStatus: WorkAuthRequested,
+			wantAuthMode:   WorkAuthModeLegacyParked,
+			wantEvalState:  WorkEvalPending,
+			wantEffect:     WorkEffectPlanned,
+			wantChooser:    false,
+			wantResult:     false,
+		},
+		{
+			name: "G4b-2a-answered-nonterminal",
+			id:   "0d5e76b05e501f7c16cc1a7fd5ea1dcd27a4ca7375bac24537fddb8c6e4fa19b",
+			jobJSON: `{
+  "version": 1,
+  "id": "0d5e76b05e501f7c16cc1a7fd5ea1dcd27a4ca7375bac24537fddb8c6e4fa19b",
+  "key": "v9-legacy-close-answered-nonterminal",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0142",
+    "why": "legacy close fixture",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:19:00Z"
+}` + "\n",
+			eventsJSONL: strings.Join([]string{
+				`{"at":"2026-12-06T02:19:00Z","kind":"queued","bead":"work-0142","class":-1,"level":-1,"effective_by":"coordinator"}`,
+				`{"at":"2026-12-06T02:19:05Z","kind":"claimed","bead":"work-0142","class":-1,"level":-1,"effective_by":"coordinator"}`,
+				`{"at":"2026-12-06T02:19:10Z","kind":"parked","bead":"work-0142","bead_status":"needs_me","class":3,"level":2,"target_kind":"needs_me","target_hash":"a1b2c3d4","why":"class 3 exceeds level 2"}`,
+				`{"at":"2026-12-06T02:20:00Z","kind":"answer_applied","bead":"work-0142","bead_status":"in_progress","class":3,"level":2,"target_kind":"needs_me","target_hash":"a1b2c3d4","effective_by":"operator","by":"operator","answer_choice":1}`,
+			}, "\n") + "\n",
+			wantState:      "running",
+			wantTerminal:   false,
+			wantCanceled:   false,
+			wantAuthStatus: WorkAuthGrantedAttempt,
+			wantAuthMode:   WorkAuthModeLegacyParked,
+			wantEvalState:  WorkEvalPending,
+			wantEffect:     WorkEffectQueued,
+			wantChooser:    true,
+			wantResult:     false,
+		},
+		{
+			name: "G4b-2b-answered-blocked",
+			id:   "69b852cc62e35603367da24b773e81ea3b5081950aef4a76c0626095f8a534ca",
+			jobJSON: `{
+  "version": 1,
+  "id": "69b852cc62e35603367da24b773e81ea3b5081950aef4a76c0626095f8a534ca",
+  "key": "v9-legacy-close-answered-blocked",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0142",
+    "why": "legacy close fixture",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:19:00Z"
+}` + "\n",
+			eventsJSONL: strings.Join([]string{
+				`{"at":"2026-12-06T02:19:00Z","kind":"queued","bead":"work-0142","class":-1,"level":-1,"effective_by":"coordinator"}`,
+				`{"at":"2026-12-06T02:19:05Z","kind":"claimed","bead":"work-0142","class":-1,"level":-1,"effective_by":"coordinator"}`,
+				`{"at":"2026-12-06T02:19:10Z","kind":"parked","bead":"work-0142","bead_status":"needs_me","class":3,"level":2,"target_kind":"needs_me","target_hash":"a1b2c3d4","why":"class 3 exceeds level 2"}`,
+				`{"at":"2026-12-06T02:20:00Z","kind":"answer_applied","bead":"work-0142","bead_status":"in_progress","class":3,"level":2,"target_kind":"needs_me","target_hash":"a1b2c3d4","effective_by":"operator","by":"operator","answer_choice":2}`,
+				`{"at":"2026-12-06T02:20:30Z","kind":"blocked","bead":"work-0142","bead_status":"open","class":3,"level":2,"why":"declined by operator"}`,
+			}, "\n") + "\n",
+			wantState:      JobStateBlocked,
+			wantTerminal:   true,
+			wantCanceled:   false,
+			wantAuthStatus: WorkAuthDenied,
+			wantAuthMode:   WorkAuthModeLegacyParked,
+			wantEvalState:  WorkEvalHeldUnproven,
+			wantEffect:     WorkEffectSuppressed,
+			wantChooser:    true,
+			wantResult:     true,
+			wantErrText:    "declined by operator",
+		},
+		{
+			name: "G4b-3-never-parked-canceled",
+			id:   "7f4002ac29ca5bf859426d0fc388f2bc9f692704b185f07a69a3e64f27a95a7f",
+			jobJSON: `{
+  "version": 1,
+  "id": "7f4002ac29ca5bf859426d0fc388f2bc9f692704b185f07a69a3e64f27a95a7f",
+  "key": "v9-legacy-close-never-parked-canceled",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0142",
+    "why": "legacy close fixture",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:19:00Z"
+}` + "\n",
+			eventsJSONL: strings.Join([]string{
+				`{"at":"2026-12-06T02:19:00Z","kind":"queued","bead":"work-0142","class":-1,"level":-1,"effective_by":"coordinator"}`,
+				`{"at":"2026-12-06T02:19:20Z","kind":"canceled","bead":"work-0142","class":-1,"level":-1,"why":"canceled prior to execution"}`,
+			}, "\n") + "\n",
+			wantState:      JobStateBlocked,
+			wantTerminal:   true,
+			wantCanceled:   true,
+			wantAuthStatus: WorkAuthWithdrawn,
+			wantAuthMode:   WorkAuthModeNone,
+			wantEvalState:  WorkEvalHeldUnproven,
+			wantEffect:     WorkEffectSuppressed,
+			wantChooser:    false,
+			wantResult:     true,
+			wantErrText:    "canceled prior to execution",
+		},
+		{
+			name: "G4b-4-never-parked-queued",
+			id:   "09610ee381fd900822b35a305a2cf41b7e0b11c57d3e17d418ca566022657c42",
+			jobJSON: `{
+  "version": 1,
+  "id": "09610ee381fd900822b35a305a2cf41b7e0b11c57d3e17d418ca566022657c42",
+  "key": "v9-legacy-close-never-parked-queued",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0142",
+    "why": "legacy close fixture",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:19:00Z"
+}` + "\n",
+			eventsJSONL:    `{"at":"2026-12-06T02:19:00Z","kind":"queued","bead":"work-0142","class":-1,"level":-1,"effective_by":"coordinator"}` + "\n",
+			wantState:      JobStateQueued,
+			wantTerminal:   false,
+			wantCanceled:   false,
+			wantAuthStatus: WorkAuthUnknown,
+			wantAuthMode:   WorkAuthModeUnknown,
+			wantEvalState:  WorkEvalPending,
+			wantEffect:     WorkEffectQueued,
+			wantChooser:    false,
+			wantResult:     false,
+		},
+	}
+
+	stateDir := t.TempDir()
+	now := time.Date(2026, 12, 6, 2, 22, 0, 0, time.UTC)
+	fileHashesBefore := make(map[string]string, len(fixtures)*2)
+	for _, fx := range fixtures {
+		dir := filepath.Join(stateDir, "jobs", fx.id)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		jPath := filepath.Join(dir, "job.json")
+		ePath := filepath.Join(dir, "events.jsonl")
+		if err := os.WriteFile(jPath, []byte(fx.jobJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ePath, []byte(fx.eventsJSONL), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		js := sha256.Sum256([]byte(fx.jobJSON))
+		es := sha256.Sum256([]byte(fx.eventsJSONL))
+		fileHashesBefore[jPath] = hex.EncodeToString(js[:])
+		fileHashesBefore[ePath] = hex.EncodeToString(es[:])
+	}
+
+	opts := WorkRunOptions{
+		StateDir:            stateDir,
+		Now:                 now,
+		InstallationLineage: testUnifiedLineage,
+		InboxURL:            testUnifiedInboxURL,
+		Projection:          WorkProjectionLocal,
+	}
+
+	projBefore := make(map[string][]byte, len(fixtures))
+	for _, fx := range fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			runID := "run-v-" + fx.id
+			env, err := GetRunCanonical(runID, opts)
+			if err != nil {
+				t.Fatalf("GetRunCanonical(%s): %v", runID, err)
+			}
+			if env.AuthorityGrade != WorkAuthorityLocalStore || env.LegacyRef == nil || env.LegacyRef.ID != fx.id || env.LegacyRef.Store != WorkRunStoreJobs {
+				t.Fatalf("legacy ref/grade = %+v / %q", env.LegacyRef, env.AuthorityGrade)
+			}
+			if env.State != fx.wantState || env.Terminal != fx.wantTerminal || env.Canceled != fx.wantCanceled {
+				t.Fatalf("state/terminal/canceled = (%q,%v,%v), want (%q,%v,%v)", env.State, env.Terminal, env.Canceled, fx.wantState, fx.wantTerminal, fx.wantCanceled)
+			}
+			if env.Authorization.Status != fx.wantAuthStatus || env.Authorization.Mode != fx.wantAuthMode ||
+				env.Authorization.EvaluationState != fx.wantEvalState ||
+				env.Authorization.DecisionID != nil || env.Authorization.ReceiptID != nil || env.Authorization.Evaluator != nil {
+				t.Fatalf("authorization = %+v, want status=%q mode=%q eval=%q and nil dec/rcpt/eval", env.Authorization, fx.wantAuthStatus, fx.wantAuthMode, fx.wantEvalState)
+			}
+			if fx.wantChooser {
+				if env.Authorization.Chooser == nil || env.Authorization.Chooser.Kind != qmpKindOperator || env.Authorization.Chooser.Attestation.Level != qmpAttestClaimed {
+					t.Fatalf("chooser = %+v, want operator/claimed", env.Authorization.Chooser)
+				}
+			} else if env.Authorization.Chooser != nil {
+				t.Fatalf("chooser = %+v, want nil", env.Authorization.Chooser)
+			}
+			if len(env.Effects) != 1 || env.Effects[0].State != fx.wantEffect || env.Effects[0].Provenance != WorkAuthorityLocalStore {
+				t.Fatalf("effects = %+v, want single %q/%q", env.Effects, fx.wantEffect, WorkAuthorityLocalStore)
+			}
+			if fx.wantResult {
+				if env.Result == nil || env.Result.Provenance != "legacy_owner_state" || env.Result.Error != fx.wantErrText {
+					t.Fatalf("result = %+v, want legacy_owner_state err=%q", env.Result, fx.wantErrText)
+				}
+			} else if env.Result != nil {
+				t.Fatalf("non-terminal legacy run must keep result=nil, got %+v", env.Result)
+			}
+			raw, err := json.Marshal(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			projBefore[fx.id] = raw
+		})
+	}
+
+	// Verify G7 ListRuns preserves as_of.quality="local_best_effort" on isolated G4b-1 stateDir.
+	g7Dir := t.TempDir()
+	fx1 := fixtures[0]
+	if err := os.MkdirAll(filepath.Join(g7Dir, "jobs", fx1.id), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(g7Dir, "jobs", fx1.id, "job.json"), []byte(fx1.jobJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(g7Dir, "jobs", fx1.id, "events.jsonl"), []byte(fx1.eventsJSONL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g7Opts := opts
+	g7Opts.StateDir = g7Dir
+	listEnv, err := ListRuns(WorkRunListFilter{}, g7Opts)
+	if err != nil {
+		t.Fatalf("ListRuns(G7): %v", err)
+	}
+	if listEnv.AuthorityGrade != WorkAuthorityLocalStore || listEnv.SnapshotQuality != WorkSnapshotBestEffort ||
+		listEnv.AsOf.Store != WorkRunStoreMulti || listEnv.AsOf.Quality != WorkSnapshotBestEffort || listEnv.AsOf.Authoritative ||
+		len(listEnv.Runs) != 1 || listEnv.Runs[0].RunID != "run-v-"+fx1.id || listEnv.Runs[0].Authorization.Chooser != nil || listEnv.Runs[0].Result != nil {
+		t.Fatalf("G7 ListRuns = %+v", listEnv)
+	}
+
+	// Existing golden run_verb_close_unproven.json remains byte-identical.
+	existingClose, err := GetRunCanonical(testVerbCloseDoneCanonical, testUnifiedOpts(testUnifiedStateDir))
+	if err != nil {
+		t.Fatalf("GetRunCanonical(run_verb_close_unproven): %v", err)
+	}
+	assertJSONMatchesGolden(t, existingClose, filepath.Join(testUnifiedGoldenDir, "run_verb_close_unproven.json"))
+
+	// Strict parser enforcement: literal "running" event kind in legacy events.jsonl MUST fail closed.
+	strictDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(strictDir, "jobs", fx1.id), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(strictDir, "jobs", fx1.id, "job.json"), []byte(fx1.jobJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badEvents := fx1.eventsJSONL + `{"at":"2026-12-06T02:19:15Z","kind":"running","bead":"work-0142"}` + "\n"
+	if err := os.WriteFile(filepath.Join(strictDir, "jobs", fx1.id, "events.jsonl"), []byte(badEvents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	strictOpts := opts
+	strictOpts.StateDir = strictDir
+	_, strictErr := GetRunCanonical("run-v-"+fx1.id, strictOpts)
+	ce, ok := IsWorkCorruptRecord(strictErr)
+	if !ok || ce.Reason != "unknown_event_kind" {
+		t.Fatalf("literal 'running' event kind err = %v, want corrupt_record/unknown_event_kind", strictErr)
+	}
+
+	// Witnessed v2 CLOSE refusal & unrelated authoritative bead activity must mutate 0 bytes and 0 projected fields on all 5 legacy histories.
+	clk := waitauthority.NewFixedClock(now)
+	initSnap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+		InstallationID:   "inst-auth-test",
+		HistoryLineage:   "inst-auth-0000000000000001",
+		Mode:             waitauthority.AuthorityGradeAuthoritativeV2,
+		MinVersion:       waitauthority.ProtocolVersion,
+		Epoch:            1,
+		FenceTerm:        1,
+		Barrier:          waitauthority.BarrierActive,
+		ContinuityProved: true,
+	})
+	initSnap.Beads["work-0142"] = &waitauthority.BeadRecord{
+		BeadID:      "work-0142",
+		Kind:        waitauthority.BeadKindTask,
+		Incarnation: 1,
+		Status:      waitauthority.BeadStatusOpen,
+	}
+	store := waitauthority.NewMemoryStore(initSnap)
+	wit, err := waitauthority.NewInMemoryWitness(initSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{}, store, wit, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, perr := eng.CloseBead(context.Background(), waitauthority.CloseBeadRequest{
+		BeadID:     "work-0142",
+		Mode:       waitauthority.CloseModeDelegated,
+		WriterKind: "coordinator",
+		FenceTerm:  1,
+		Ingress: waitauthority.IngressContext{
+			Authenticated: true,
+			PrincipalID:   "coordinator:exec",
+		},
+	})
+	if perr == nil || perr.Code != waitauthority.CodeUnsupportedAuthority {
+		t.Fatalf("witnessed delegated close refusal = %+v, want unsupported_authority", perr)
+	}
+
+	for path, wantHash := range fileHashesBefore {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("re-read %s: %v", path, err)
+		}
+		gotHash := sha256.Sum256(raw)
+		if hex.EncodeToString(gotHash[:]) != wantHash {
+			t.Fatalf("legacy file %s mutated on disk!", path)
+		}
+	}
+	for _, fx := range fixtures {
+		envAfter, err := GetRunCanonical("run-v-"+fx.id, opts)
+		if err != nil {
+			t.Fatalf("re-project %s: %v", fx.id, err)
+		}
+		rawAfter, err := json.Marshal(envAfter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(rawAfter, projBefore[fx.id]) {
+			t.Fatalf("legacy projection mutated for %s:\nbefore=%s\nafter=%s", fx.name, projBefore[fx.id], rawAfter)
+		}
+	}
 }

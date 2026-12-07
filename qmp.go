@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // qmp/1 is the protocol core every noun shares:
@@ -51,16 +53,21 @@ const (
 	qmpKeyConflict          qmpCode = "key_conflict"
 	qmpInvalidTransition    qmpCode = "invalid_transition"
 	qmpAlreadyAdmitted      qmpCode = "already_admitted"
+	qmpEffectIndeterminate  qmpCode = "effect_indeterminate"
+	qmpCloseUnproven        qmpCode = "close_unproven"
+	qmpPendingObligation    qmpCode = "pending_obligation"
 	qmpDecisionAlreadyOpen  qmpCode = "decision_already_open"
 	qmpDecisionRevised      qmpCode = "decision_revised"
 	qmpDecisionNotOpen      qmpCode = "decision_not_open"
 	qmpAlreadyAnswered      qmpCode = "already_answered"
+	qmpNonceSpent           qmpCode = "nonce_spent"
 	qmpWorkerWorking        qmpCode = "worker_working"
 	qmpLeaseHeld            qmpCode = "lease_held"
 	qmpDecisionExpired      qmpCode = "decision_expired"
 	qmpMessageExpired       qmpCode = "message_expired"
 	qmpCursorInvalid        qmpCode = "cursor_invalid"
 	qmpCursorExpired        qmpCode = "cursor_expired"
+	qmpNonceExpired         qmpCode = "nonce_expired"
 	qmpNotAuthorized        qmpCode = "not_authorized"
 	qmpAboveLevel           qmpCode = "above_level"
 	qmpUnavailable          qmpCode = "unavailable"
@@ -97,16 +104,21 @@ var qmpCatalog = map[qmpCode]qmpCodeSpec{
 	qmpKeyConflict:          {http.StatusConflict, qmpExitConflict, false},
 	qmpInvalidTransition:    {http.StatusConflict, qmpExitConflict, false},
 	qmpAlreadyAdmitted:      {http.StatusConflict, qmpExitConflict, false},
+	qmpEffectIndeterminate:  {http.StatusConflict, qmpExitConflict, false},
+	qmpCloseUnproven:        {http.StatusConflict, qmpExitConflict, false},
+	qmpPendingObligation:    {http.StatusConflict, qmpExitConflict, false},
 	qmpDecisionAlreadyOpen:  {http.StatusConflict, qmpExitConflict, false},
 	qmpDecisionRevised:      {http.StatusConflict, qmpExitConflict, false},
 	qmpDecisionNotOpen:      {http.StatusConflict, qmpExitConflict, false},
 	qmpAlreadyAnswered:      {http.StatusConflict, qmpExitConflict, false},
+	qmpNonceSpent:           {http.StatusConflict, qmpExitConflict, false},
 	qmpWorkerWorking:        {http.StatusConflict, qmpExitConflict, false},
 	qmpLeaseHeld:            {http.StatusConflict, qmpExitConflict, true},
 	qmpDecisionExpired:      {http.StatusGone, qmpExitGone, false},
 	qmpMessageExpired:       {http.StatusGone, qmpExitGone, false},
 	qmpCursorInvalid:        {http.StatusBadRequest, qmpExitInvalid, false},
 	qmpCursorExpired:        {http.StatusGone, qmpExitGone, false},
+	qmpNonceExpired:         {http.StatusGone, qmpExitGone, false},
 	qmpNotAuthorized:        {http.StatusForbidden, qmpExitNotPermitted, false},
 	qmpAboveLevel:           {http.StatusForbidden, qmpExitNotPermitted, false},
 	qmpUnavailable:          {http.StatusServiceUnavailable, qmpExitUnavailable, true},
@@ -158,7 +170,37 @@ func asQMPError(err error) (*qmpError, bool) {
 	if errors.As(err, &qe) && qe != nil {
 		return qe, true
 	}
+	var pe *waitauthority.ProtocolError
+	if errors.As(err, &pe) && pe != nil {
+		return qmpErrFromAuthority(pe), true
+	}
 	return nil, false
+}
+
+// qmpErrFromAuthority translates an internal waitauthority.ProtocolError into
+// the matching unified qmpError without losing code, retryability, or details.
+func qmpErrFromAuthority(perr *waitauthority.ProtocolError) *qmpError {
+	if perr == nil {
+		return nil
+	}
+	code := qmpCode(perr.Code)
+	spec, ok := qmpCatalog[code]
+	if !ok {
+		return qmpErr(qmpUnavailable, nil, "%s", perr.Message)
+	}
+	var details map[string]any
+	if len(perr.Details) > 0 {
+		details = make(map[string]any, len(perr.Details))
+		for k, v := range perr.Details {
+			details[k] = v
+		}
+	}
+	return &qmpError{
+		Code:      code,
+		Message:   perr.Message,
+		Retryable: spec.Retryable,
+		Details:   details,
+	}
 }
 
 // qmpExit turns a protocol error into the exit status main() ends with,
@@ -272,16 +314,23 @@ const (
 	qmpAttestAgent = "agent"
 	// qmpAttestSystem: the ticker did it by rule.
 	qmpAttestSystem = "system"
+	// qmpAttestOperatorCapability: storage-verified separate-custody operator proof.
+	qmpAttestOperatorCapability = "operator_capability"
+	// qmpAttestLiveReadonly: live independent read-only verifier evaluation.
+	qmpAttestLiveReadonly = "live_readonly"
 )
 
 // Channels an actor arrived by.
 const (
-	qmpViaTap    = "tap"
-	qmpViaBoard  = "board"
-	qmpViaCLI    = "cli"
-	qmpViaMCP    = "mcp"
-	qmpViaSocket = "socket"
-	qmpViaPane   = "pane"
+	qmpViaTap            = "tap"
+	qmpViaBoard          = "board"
+	qmpViaCLI            = "cli"
+	qmpViaMCP            = "mcp"
+	qmpViaSocket         = "socket"
+	qmpViaPane           = "pane"
+	qmpViaApplyWait      = "apply_wait"
+	qmpViaOperatorSigner = "operator_signer"
+	qmpViaOperatorSocket = "operator_socket"
 )
 
 // qmpActor is who did a step, stamped from the channel it arrived by. A
@@ -672,6 +721,7 @@ const (
 	qmpEventRunFinished        = "run.finished"
 	qmpEventRunAmended         = "run.amended"
 	qmpEventRunReplyRejected   = "run.reply_rejected"
+	qmpEventRunRefused         = "run.refused"
 	qmpEventDecisionOpened     = "decision.opened"
 	qmpEventDecisionRevised    = "decision.revised"
 	qmpEventDecisionAnswered   = "decision.answered"

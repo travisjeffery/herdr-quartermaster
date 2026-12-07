@@ -1125,3 +1125,112 @@ func TestTapInboxFreeTextAndOptionPlusTextEndToEnd(t *testing.T) {
 		t.Fatalf("task-opts told = %q", toldByBead["task-opts"])
 	}
 }
+
+func TestV2AuthB_TapInboxPlanAndDistillAuthoritativeV2Guards(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+
+	authCfg := defaultConfig()
+	authCfg.Operator = "human"
+	authCfg.Authority = WaitAuthorityConfig{Mode: WorkAuthorityV2}
+	authCfg.Tap = TapConfig{
+		Enabled:                  true,
+		Devices:                  []string{"iphone181", "shared-laptop"},
+		ExclusiveNonAgentDevices: []string{"iphone181"},
+	}
+
+	// Stage a checked pending plan in the local plan store.
+	planBead := Bead{ID: "work-0142", Status: StatusOpen}
+	planDoc := Plan{
+		Bead: planBead.ID,
+		Steps: []Step{{
+			Op:     opOpaque,
+			Text:   "pulumi up --stack prod",
+			Target: "pulumi:prod",
+		}},
+	}
+	digest := writeCheckedPlanFixture(t, authCfg, planBead, planDoc, nil, now)
+	evtsBefore, err := readPlanEvents(digest)
+	if err != nil {
+		t.Fatalf("readPlanEvents(before): %v", err)
+	}
+
+	// 1. Legacy HTML POST /inbox/plan/<digest> under authoritative_v2 fails closed
+	// before spending any nonce or writing plan approvals (403 shared, 503 exclusive).
+	for _, tc := range []struct {
+		name       string
+		device     string
+		wantStatus int
+	}{
+		{"shared remote device", "shared-laptop", http.StatusForbidden},
+		{"exclusive remote device", "iphone181", http.StatusServiceUnavailable},
+	} {
+		t.Run("POST /inbox/plan "+tc.name, func(t *testing.T) {
+			penv := promptEnv{
+				cfg:  authCfg,
+				show: func(string) (Bead, error) { return planBead, nil },
+			}
+			s := newTestInboxServer(t, authCfg, penv, &tapInboxEnv{}, tc.device)
+			s.now = func() time.Time { return now }
+			spent := false
+			s.consume = func(string, time.Time, time.Time) (bool, error) {
+				spent = true
+				return false, nil
+			}
+			tok, _, err := mintPlanTapToken(s.secret, digest, "work-0142", tc.device, now)
+			if err != nil {
+				t.Fatalf("mintPlanTapToken: %v", err)
+			}
+			rec := inboxRequest(s, http.MethodPost, "/inbox/plan/"+digest, url.Values{"token": {tok}}.Encode(), tapPhoneAddr)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("POST /inbox/plan (%s) = %d %q, want %d", tc.device, rec.Code, rec.Body.String(), tc.wantStatus)
+			}
+			if spent {
+				t.Fatalf("refused POST /inbox/plan spent legacy nonce")
+			}
+			evts, err := readPlanEvents(digest)
+			if err != nil {
+				t.Fatalf("readPlanEvents: %v", err)
+			}
+			if len(evts) != len(evtsBefore) {
+				t.Fatalf("refused POST /inbox/plan wrote %d new plan events, want 0", len(evts)-len(evtsBefore))
+			}
+		})
+	}
+
+	// 2. Legacy HTML POST /inbox/distill/<id>/approve under authoritative_v2 refuses
+	// shared remote devices (403) before spending any nonce or approving the proposal.
+	p := DistillProposal{
+		ID:        "dp-112233445566",
+		Kind:      distillKindVerifierAllow,
+		Status:    distillStatusPending,
+		Summary:   "Allow safe command",
+		FirstSeen: now,
+		LastSeen:  now,
+	}
+	if err := saveDistillStore(DistillStore{Proposals: []DistillProposal{p}}); err != nil {
+		t.Fatalf("saveDistillStore: %v", err)
+	}
+	sShared := newTestInboxServer(t, authCfg, promptEnv{cfg: authCfg}, &tapInboxEnv{}, "shared-laptop")
+	sShared.now = func() time.Time { return now }
+	spentDistill := false
+	sShared.consume = func(string, time.Time, time.Time) (bool, error) {
+		spentDistill = true
+		return false, nil
+	}
+	dtok, _, err := mintDistillTapToken(sShared.secret, p.ID, "approve", distillTapBindingHash(p, false), "shared-laptop", now)
+	if err != nil {
+		t.Fatalf("mintDistillTapToken: %v", err)
+	}
+	recDistill := inboxRequest(sShared, http.MethodPost, "/inbox/distill/"+p.ID+"/approve", url.Values{"token": {dtok}}.Encode(), tapPhoneAddr)
+	if recDistill.Code != http.StatusForbidden {
+		t.Fatalf("shared POST /inbox/distill/approve = %d %q, want 403", recDistill.Code, recDistill.Body.String())
+	}
+	if spentDistill {
+		t.Fatalf("refused POST /inbox/distill spent legacy nonce")
+	}
+	afterStore, _, err := loadDistillStore()
+	if err != nil || len(afterStore.Proposals) != 1 || afterStore.Proposals[0].Status != distillStatusPending {
+		t.Fatalf("distill proposal mutated by refused shared device: %+v (err=%v)", afterStore, err)
+	}
+}

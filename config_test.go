@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -8,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 func TestLoadConfigVerifierValidation(t *testing.T) {
@@ -990,4 +995,101 @@ escalate_needs_me_seconds = 120
 			t.Fatalf("loadConfig() err = %v, want coordinator home rejection", err)
 		}
 	})
+}
+
+func TestV2AuthB_ConfigDefaultOffT2bAndCustodyValidation(t *testing.T) {
+	def := defaultConfig()
+	if def.Tap.Enabled || def.Tap.V1DecisionAnswerEnabled || len(def.Tap.ExclusiveNonAgentDevices) != 0 {
+		t.Fatalf("default Tap config must keep T2b off and exclusive devices empty: %+v", def.Tap)
+	}
+	if def.isAuthoritativeV2() || def.Authority.Mode != "" {
+		t.Fatalf("default Authority config must be disabled: %+v", def.Authority)
+	}
+
+	cfgBadT2b := Config{Tap: TapConfig{Enabled: false, V1DecisionAnswerEnabled: true}}
+	if err := cfgBadT2b.validateTap(); err == nil {
+		t.Fatalf("expected error enabling v1_decision_answer_enabled while tap is disabled")
+	}
+
+	cfgBadExcl := Config{Tap: TapConfig{
+		Enabled:                  true,
+		Devices:                  []string{"phone-1"},
+		ExclusiveNonAgentDevices: []string{"tablet-2"},
+	}}
+	if err := cfgBadExcl.validateTap(); err == nil {
+		t.Fatalf("expected error listing non-allowlisted device in exclusive_non_agent_devices")
+	}
+
+	pub1, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opUID := uint32(1000)
+
+	cfgOK := Config{
+		Tap: TapConfig{
+			Enabled:                  true,
+			Devices:                  []string{"phone-1", "laptop-shared"},
+			V1DecisionAnswerEnabled:  true,
+			ExclusiveNonAgentDevices: []string{"phone-1"},
+		},
+		Authority: WaitAuthorityConfig{
+			Mode:                  WorkAuthorityV2,
+			InstallationID:        "inst-test-1",
+			HistoryLineage:        "inst-auth-0000000000000001",
+			Epoch:                 1,
+			ConfiguredOperatorUID: &opUID,
+			WorkerUIDs:            []uint32{2001},
+			OperatorKeys: []OperatorKeyConfig{{
+				OperatorChannelID: "op-key-choice-1",
+				Scope:             string(waitauthority.ScopeHumanChoice),
+				Algorithm:         "ed25519",
+				PublicKeyHex:      hex.EncodeToString(pub1),
+			}},
+			OperatorSockets: []OperatorSocketConfig{{
+				OperatorChannelID: "op-sock-choice-1",
+				Scope:             string(waitauthority.ScopeHumanChoice),
+				SocketPath:        "/run/qm-test/choice.sock",
+				Mode:              0o600,
+			}},
+		},
+	}
+	if err := cfgOK.validateTap(); err != nil {
+		t.Fatalf("validateTap: %v", err)
+	}
+	if err := cfgOK.validateAuthority(); err != nil {
+		t.Fatalf("validateAuthority: %v", err)
+	}
+	custody, err := cfgOK.WaitAuthorityCustodyConfig()
+	if err != nil {
+		t.Fatalf("WaitAuthorityCustodyConfig: %v", err)
+	}
+	if !custody.RemoteDevices["phone-1"].ExclusiveNonAgentEndpoint {
+		t.Fatalf("phone-1 should be exclusive_non_agent_endpoint=true")
+	}
+	if custody.RemoteDevices["laptop-shared"].ExclusiveNonAgentEndpoint {
+		t.Fatalf("laptop-shared must default to exclusive_non_agent_endpoint=false")
+	}
+
+	cfgCollide := cfgOK
+	cfgCollide.Authority.OperatorSockets = []OperatorSocketConfig{{
+		OperatorChannelID: "op-key-choice-1",
+		Scope:             string(waitauthority.ScopeHumanChoice),
+		SocketPath:        "/run/qm-test/choice.sock",
+		Mode:              0o600,
+	}}
+	if err := cfgCollide.validateAuthority(); err == nil || !strings.Contains(err.Error(), "disjoint") {
+		t.Fatalf("expected disjoint channel_id rejection, got %v", err)
+	}
+
+	cfgBadMode := cfgOK
+	cfgBadMode.Authority.OperatorSockets = []OperatorSocketConfig{{
+		OperatorChannelID: "op-sock-choice-1",
+		Scope:             string(waitauthority.ScopeHumanChoice),
+		SocketPath:        "/run/qm-test/choice.sock",
+		Mode:              0o660,
+	}}
+	if err := cfgBadMode.validateAuthority(); err == nil || !strings.Contains(err.Error(), "0600") {
+		t.Fatalf("expected 0600 socket mode rejection, got %v", err)
+	}
 }

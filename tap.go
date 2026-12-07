@@ -25,6 +25,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // Approval taps: the operator answers a worker's approval prompt — or its needs_me
@@ -662,6 +664,13 @@ type tapServer struct {
 	v1SSETick         time.Duration
 	v1RevocationGen   func(device string) string
 	v1AfterEventsWait func() // test-only hook invoked right after waitEventLogScoped returns
+	v1Authority       *waitauthority.Engine
+	v1FenceTerm       uint64
+	v1T2bMu           sync.Mutex
+	v1AnswerCommitMu  sync.Mutex
+	v1Presentations   map[string]v1PresentationNonce
+	v1ChallengeMeta   map[string]v1ChallengePresentationBinding
+	v1AnswerIdem      map[string]v1T2bIdemRecord
 	policyMu          sync.RWMutex
 	// mu serializes answers: two links for one prompt are both live until the
 	// prompt clears, and without it two near-simultaneous taps could both
@@ -744,10 +753,11 @@ func (s *tapServer) checkSelfHostIP(peerIP net.IP) (tapSelfIdentity, string, boo
 }
 
 // authenticatePeer checks the fail-closed Tailnet identity boundary. When
-// enforceSelfHost is true, it also resolves this host's own Tailscale identity
+// enforceSelfHost is true, it resolves this host's own Tailscale identity
 // (failing closed on error) and explicitly excludes matching self IPs and node
-// identities before checking devices.
-func (s *tapServer) authenticatePeer(r *http.Request, devices []string, enforceSelfHost bool) (tapIdentity, string, bool) {
+// identities before checking devices. When sanitizeErrors is true (/v1/*),
+// raw whois error text is logged server-side and omitted from wire responses.
+func (s *tapServer) authenticatePeer(r *http.Request, devices []string, enforceSelfHost, sanitizeErrors bool) (tapIdentity, string, bool) {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	peerIP := net.ParseIP(host)
 	if err != nil || !isTailnetIP(peerIP) {
@@ -764,7 +774,7 @@ func (s *tapServer) authenticatePeer(r *http.Request, devices []string, enforceS
 	}
 	ident, err := s.whois(host)
 	if err != nil {
-		if enforceSelfHost {
+		if sanitizeErrors {
 			s.logf("tap: whois failed: %v", err)
 			return tapIdentity{}, "the tapping device could not be identified", false
 		}
@@ -778,7 +788,7 @@ func (s *tapServer) authenticatePeer(r *http.Request, devices []string, enforceS
 	}
 	if !tapDeviceAllowed(devices, ident.Device) {
 		dev := ident.Device
-		if enforceSelfHost {
+		if sanitizeErrors {
 			dev = sanitizeDesktopLine(dev, 64)
 		}
 		return tapIdentity{}, fmt.Sprintf("device %s is not allowed to tap", dev), false
@@ -787,13 +797,13 @@ func (s *tapServer) authenticatePeer(r *http.Request, devices []string, enforceS
 }
 
 // authenticate checks the fail-closed Tailnet identity boundary shared by
-// every tap and Web Inbox route: tailnet source IP, successful `tailscale
-// whois`, and explicit membership in [tap] devices.
+// every tap and Web Inbox route: tailnet source IP, code-level FC-2 self-host
+// exclusion, successful `tailscale whois`, and explicit membership in [tap] devices.
 func (s *tapServer) authenticate(r *http.Request) (tapIdentity, string, bool) {
 	s.policyMu.RLock()
 	devices := append([]string(nil), s.cfg.Devices...)
 	s.policyMu.RUnlock()
-	return s.authenticatePeer(r, devices, false)
+	return s.authenticatePeer(r, devices, true, false)
 }
 
 func (s *tapServer) journalRefusal(bead, reason string) {
@@ -1018,6 +1028,24 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 		if choice != tapChoiceFreeText && strings.TrimSpace(text) == "" {
 			text = ""
 		}
+	}
+
+	// Under authoritative_v2, legacy HTML POST /tap/<token> must fail closed
+	// before spending any nonce or writing directly to Beads/worker panes:
+	// shared remote devices fail 403 (shared_device_requires_operator_proof),
+	// and even exclusive devices fail 503 because writes must go through ApplyWait.
+	if s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil {
+		tapCfg, cerr := s.currentTapConfig()
+		if cerr != nil {
+			s.refuse(w, http.StatusServiceUnavailable, c.Bead, "tap policy unavailable")
+			return
+		}
+		if !tapCfg.isExclusiveNonAgentDevice(ident.Device) {
+			s.refuse(w, http.StatusForbidden, c.Bead, "shared remote device requires separate-custody operator proof via authoritative ingress")
+			return
+		}
+		s.refuse(w, http.StatusServiceUnavailable, c.Bead, "legacy HTML tap answers are disabled under authoritative_v2; use single-authority ApplyWait ingress")
+		return
 	}
 
 	s.mu.Lock()

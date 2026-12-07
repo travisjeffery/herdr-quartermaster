@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // qmpCatalogWant is the error table of the protocol design, written out
@@ -30,16 +32,21 @@ var qmpCatalogWant = map[qmpCode]qmpCodeSpec{
 	"key_conflict":          {409, 12, false},
 	"invalid_transition":    {409, 12, false},
 	"already_admitted":      {409, 12, false},
+	"effect_indeterminate":  {409, 12, false},
+	"close_unproven":        {409, 12, false},
+	"pending_obligation":    {409, 12, false},
 	"decision_already_open": {409, 12, false},
 	"decision_revised":      {409, 12, false},
 	"decision_not_open":     {409, 12, false},
 	"already_answered":      {409, 12, false},
+	"nonce_spent":           {409, 12, false},
 	"worker_working":        {409, 12, false},
 	"lease_held":            {409, 12, true},
 	"decision_expired":      {410, 13, false},
 	"message_expired":       {410, 13, false},
 	"cursor_invalid":        {400, 10, false},
 	"cursor_expired":        {410, 13, false},
+	"nonce_expired":         {410, 13, false},
 	"not_authorized":        {403, 14, false},
 	"above_level":           {403, 14, false},
 	"unavailable":           {503, 15, true},
@@ -638,5 +645,37 @@ func TestQMPEmit(t *testing.T) {
 		if _, err := qmpEmit(qmpEvent{Kind: bad}); err == nil {
 			t.Errorf("emitted kind %q", bad)
 		}
+	}
+}
+
+func TestV2AuthB_QMP27CodeCatalogAndAuthorityTranslation(t *testing.T) {
+	if len(qmpCatalog) != 27 {
+		t.Fatalf("qmpCatalog size = %d, want 27", len(qmpCatalog))
+	}
+	if len(waitauthority.ErrorCatalog) != 27 {
+		t.Fatalf("waitauthority.ErrorCatalog size = %d, want 27", len(waitauthority.ErrorCatalog))
+	}
+	for code, wspec := range waitauthority.ErrorCatalog {
+		qspec, ok := qmpCatalog[qmpCode(code)]
+		if !ok {
+			t.Fatalf("missing qmpCatalog entry for waitauthority code %q", code)
+		}
+		if qspec.HTTP != wspec.HTTP || qspec.Exit != wspec.Exit || qspec.Retryable != wspec.Retryable {
+			t.Fatalf("code %q spec mismatch: qmp=%+v waitauthority=%+v", code, qspec, wspec)
+		}
+	}
+	pe := waitauthority.NewError(waitauthority.CodePendingObligation, map[string]any{
+		"decision_id":   "dec-3e4f5a6b7c8d",
+		"receipt_count": 0,
+	}, "cannot confirm while pending RUN: obligation exists")
+	qe, ok := asQMPError(fmt.Errorf("wrapped: %w", pe))
+	if !ok {
+		t.Fatalf("asQMPError did not unwrap waitauthority.ProtocolError")
+	}
+	if qe.Code != qmpPendingObligation || qe.HTTPStatus() != http.StatusConflict || qe.ExitCode() != qmpExitConflict {
+		t.Fatalf("translated error = %+v, want pending_obligation 409/12", qe)
+	}
+	if qe.Details["receipt_count"] != 0 || qe.Details["decision_id"] != "dec-3e4f5a6b7c8d" {
+		t.Fatalf("translated details = %+v", qe.Details)
 	}
 }

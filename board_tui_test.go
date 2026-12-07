@@ -280,16 +280,26 @@ func TestBoardRunCardCopyAndComplete(t *testing.T) {
 		t.Fatalf("expected copy call, got %v", f.calls)
 	}
 
-	// Complete RUN with d, empty Enter (defaults to "ok"), y to confirm.
-	press(t, m, "d", "\r", "y")
+	// Empty Enter on RUN result must NOT default to "ok": it cancels without calling complete-run.
+	press(t, m, "d", "\r")
+	if m.ask != nil || m.view != viewAnswer {
+		t.Fatalf("empty Enter on RAN should cancel text prompt without leaving viewAnswer, got view=%v ask=%+v", m.view, m.ask)
+	}
+	if len(f.calls) != 1 { // only the earlier copy call
+		t.Fatalf("empty Enter unexpectedly triggered complete-run: %v", f.calls)
+	}
+	// Supply an explicit reported outcome, then y to confirm.
+	press(t, m, "d")
+	typeKeys(t, m, "logged in ok\r")
+	press(t, m, "y")
 	if m.view != viewList {
 		t.Fatalf("expected return to viewList after RUN completion, got view=%v status=%q", m.view, m.status)
 	}
-	if !slices.Contains(f.calls, `complete-run bk-run "aws sso login --profile dev" -> "ok"`) {
-		t.Fatalf("expected complete-run call, got %v", f.calls)
+	if !slices.Contains(f.calls, `complete-run bk-run "aws sso login --profile dev" -> "logged in ok"`) {
+		t.Fatalf("expected explicit complete-run call, got %v", f.calls)
 	}
 
-	// Directly test completeBoardRun helper end-to-end.
+	// Directly test completeBoardRun helper rejects blank result and records explicit outcome.
 	rb := Bead{ID: "bk-run-2", Status: StatusNeedsMe, Notes: "RUN: tofu apply\nwhy: prod"}
 	var notes, told []string
 	pEnv := promptEnv{
@@ -303,6 +313,12 @@ func TestBoardRunCardCopyAndComplete(t *testing.T) {
 		note:      func(id, text string) error { notes = append(notes, text); return nil },
 		setStatus: func(id, s string) error { rb.Status = s; return nil },
 		tell:      func(host string, a *Agent, text string) error { told = append(told, text); return nil },
+	}
+	if _, err := completeBoardRun(pEnv, rb.ID, "tofu apply", "   "); err == nil {
+		t.Fatalf("completeBoardRun unexpectedly accepted blank result")
+	}
+	if rb.Status != StatusNeedsMe || len(notes) != 0 || len(told) != 0 {
+		t.Fatalf("blank completeBoardRun mutated state: status=%s notes=%q told=%q", rb.Status, notes, told)
 	}
 	msg, err := completeBoardRun(pEnv, rb.ID, "tofu apply", "applied 3 updates")
 	if err != nil {

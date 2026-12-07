@@ -323,7 +323,7 @@ func TestWorkSubmitAdmissionVerbPolicyAndInertOnRefusal(t *testing.T) {
 		wantCode      qmpCode
 		wantRedirect  string
 	}{
-		{JobVerbClose, "authoritative_v2", "positive_proof_close", http.StatusServiceUnavailable, qmpExitUnavailable, qmpUnsupportedAuthority, ""},
+		{JobVerbClose, "authoritative_v2", "D1", http.StatusServiceUnavailable, qmpExitUnavailable, qmpUnsupportedAuthority, ""},
 		{JobVerbMerge, "authoritative_v2", "conditional_sink_admission", http.StatusServiceUnavailable, qmpExitUnavailable, qmpUnsupportedAuthority, ""},
 		{JobVerbDispatch, "authoritative_v2", "conditional_sink_admission", http.StatusServiceUnavailable, qmpExitUnavailable, qmpUnsupportedAuthority, ""},
 		{JobVerbHold, "", "management_verb_policy", http.StatusServiceUnavailable, qmpExitUnavailable, qmpUnsupportedAuthority, ""},
@@ -2210,4 +2210,96 @@ func TestWorkReplayHardeningAndNonBlockingRegressions(t *testing.T) {
 			t.Fatalf("stale pending cancel key file was not removed after foreign cancel: err=%v", serr)
 		}
 	})
+}
+
+func TestV2AuthB_NestedAdmissionRoundTripAndD1Close503Answer400(t *testing.T) {
+	// 1. Frozen G0a (deduped:false) and G0b (deduped:true) nested Admission envelopes round-trip cleanly.
+	g0a := `{
+  "v": 1,
+  "kind": "admission",
+  "op": "run.submit",
+  "authority_grade": "authoritative_v2",
+  "admission": {
+    "status": "accepted",
+    "run_id": "run-a-1960e5d726649a4b24f6320e4451a295",
+    "run_kind": "goal",
+    "idempotency_key": "desk-0142-goal-1",
+    "accepted_at": "2026-12-06T10:00:00Z",
+    "deduped": false
+  }
+}`
+	g0b := strings.Replace(g0a, `"deduped": false`, `"deduped": true`, 1)
+
+	envA, err := DecodeWorkAdmissionEnvelopeJSON([]byte(g0a))
+	if err != nil {
+		t.Fatalf("DecodeWorkAdmissionEnvelopeJSON(G0a): %v", err)
+	}
+	envB, err := DecodeWorkAdmissionEnvelopeJSON([]byte(g0b))
+	if err != nil {
+		t.Fatalf("DecodeWorkAdmissionEnvelopeJSON(G0b): %v", err)
+	}
+	if envA.AuthorityGrade != WorkAuthorityV2 || envA.Admission.RunID != "run-a-1960e5d726649a4b24f6320e4451a295" || envA.Admission.LegacyRef != nil || envA.Admission.Deduped {
+		t.Fatalf("unexpected G0a decoded: %+v", envA)
+	}
+	if !envB.Admission.Deduped || envB.Admission.RunID != envA.Admission.RunID || !envB.Admission.AcceptedAt.Equal(envA.Admission.AcceptedAt) {
+		t.Fatalf("unexpected G0b decoded: %+v", envB)
+	}
+	// Re-marshaling run-a-* omits legacy_ref and re-decodes identically.
+	reMarshaled, err := json.Marshal(envA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(reMarshaled), `"legacy_ref"`) {
+		t.Fatalf("run-a-* admission must omit legacy_ref: %s", reMarshaled)
+	}
+	if _, err := DecodeWorkAdmissionEnvelopeJSON(reMarshaled); err != nil {
+		t.Fatalf("round-trip decode failed: %v", err)
+	}
+
+	// Flat admission envelopes MUST be rejected with 400 invalid_request.
+	flat := `{"v":1,"kind":"admission","op":"run.submit","authority_grade":"authoritative_v2","status":"accepted","run_id":"run-a-1960e5d726649a4b24f6320e4451a295","run_kind":"goal","idempotency_key":"desk-0142-goal-1","accepted_at":"2026-12-06T10:00:00Z","deduped":false}`
+	if _, err := DecodeWorkAdmissionEnvelopeJSON([]byte(flat)); err == nil {
+		t.Fatalf("flat admission envelope was accepted")
+	} else {
+		qe := assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+		if qe.Details["reason"] != "flat_admission_envelope_rejected" {
+			t.Fatalf("flat rejection reason = %+v", qe.Details)
+		}
+	}
+
+	// 2. work submit --verb CLOSE returns 503 / exit 15 unsupported_authority (D1 Option 2, delegated_close_disabled).
+	setupWorkWriteTestState(t)
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	_, err = SubmitWorkRun(WorkSubmitRequest{
+		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "k-close-d1",
+		Kind: WorkRunKindVerb, Verb: JobVerbClose, Target: "work-0142", Why: "close task",
+	}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return now }})
+	qeClose := assertQMPCode(t, err, qmpUnsupportedAuthority, http.StatusServiceUnavailable, qmpExitUnavailable)
+	if qeClose.Details["reason"] != "delegated_close_disabled" ||
+		qeClose.Details["required_gate"] != "D1" ||
+		qeClose.Details["exempt_admissions"] != 0 ||
+		qeClose.Details["close_admissions"] != 0 {
+		t.Fatalf("CLOSE refusal details = %+v", qeClose.Details)
+	}
+
+	// Auth (403) precedes Syntax (400) precedes 503.
+	revoked := deskWorkCaller()
+	revoked.Revoked = true
+	_, err = SubmitWorkRun(WorkSubmitRequest{
+		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "k-close-revoked",
+		Kind: WorkRunKindVerb, Verb: JobVerbClose, Target: "work-0142",
+	}, WorkWriteOptions{Caller: revoked, Now: func() time.Time { return now }})
+	assertQMPCode(t, err, qmpNotAuthorized, http.StatusForbidden, qmpExitNotPermitted)
+
+	// 3. Permanent 400 on ANSWER verb (with redirect_operation=decision.answer) and arbitrary argv.
+	_, err = SubmitWorkRun(WorkSubmitRequest{
+		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "k-answer-perm",
+		Kind: WorkRunKindVerb, Verb: JobVerbAnswer, Target: "work-0142",
+	}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return now }})
+	qeAns := assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+	if qeAns.Details["redirect_operation"] != "decision.answer" {
+		t.Fatalf("ANSWER refusal details = %+v", qeAns.Details)
+	}
+	_, err = DecodeWorkSubmitRequestJSON([]byte(`{"v":1,"op":"run.submit","idempotency_key":"k-argv","payload":{"kind":"verb","verb":"STATUS","target":"work-0142","argv":["rm","-rf","/"]}}`))
+	assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
 }

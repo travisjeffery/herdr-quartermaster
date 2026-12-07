@@ -78,6 +78,7 @@ var (
 	eventLogSegRE      = regexp.MustCompile(`^seg-([0-9]{20})-([0-9]{20})\.jsonl$`)
 	eventLogKindFilter = regexp.MustCompile(`^[a-z][a-z0-9_]*\.(?:[a-z][a-z0-9_]*|\*)$`)
 	eventLogAudienceRE = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	stageECursorRE     = regexp.MustCompile(`^cur1\.[A-Za-z0-9_-]+$`)
 )
 
 func eventsDir() string          { return filepath.Join(stateDir(), "events") }
@@ -1330,7 +1331,11 @@ func openEventCursor(key []byte, token string, scope CursorScope, bounds EventCu
 			"cursor is expired or older than retained history; fetch a fresh scoped snapshot and resume after that cut")
 	}
 
-	raw, ok := strings.CutPrefix(strings.TrimSpace(token), cursorPrefix)
+	trimmed := strings.TrimSpace(token)
+	if !stageECursorRE.MatchString(trimmed) {
+		return CursorPayload{}, invalid()
+	}
+	raw, ok := strings.CutPrefix(trimmed, cursorPrefix)
 	if !ok || raw == "" || len(key) != cursorKeyBytes {
 		return CursorPayload{}, invalid()
 	}

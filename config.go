@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 type Config struct {
@@ -208,6 +211,10 @@ type Config struct {
 	// git-coworktree and safe CoW-reflink cloning of gitignored dependency
 	// directories ([worktrees]; coworktree.go, docs/configuration.md).
 	Worktrees WorktreesConfig `toml:"worktrees"`
+
+	// Authority configures opt-in single-authority wait governance and
+	// separate-custody operator provenance ([authority]). Disabled by default.
+	Authority WaitAuthorityConfig `toml:"authority"`
 }
 
 const (
@@ -1247,6 +1254,16 @@ type TapConfig struct {
 	Enabled bool     `toml:"enabled"`
 	Port    int      `toml:"port"` // 0 takes defaultTapPort
 	Devices []string `toml:"devices"`
+	// V1DecisionAnswerEnabled enables opt-in T2b JSON decision confirmation
+	// and answer endpoints (POST /v1/decisions/{id}/confirm and /answer plus
+	// presentation_nonce minting on GET /v1/decisions/{id}). Off by default so
+	// T2a keeps those routes literally unregistered (404) and GET nonce-free.
+	V1DecisionAnswerEnabled bool `toml:"v1_decision_answer_enabled"`
+	// ExclusiveNonAgentDevices names allowlisted Tailscale devices positively
+	// verified to have exclusive non-agent operator custody. Allowlisted
+	// devices absent from this list default to shared-device posture and must
+	// carry independent Mechanism A cryptographic proof on T2b.
+	ExclusiveNonAgentDevices []string `toml:"exclusive_non_agent_devices"`
 }
 
 func (c TapConfig) port() int {
@@ -1254,6 +1271,23 @@ func (c TapConfig) port() int {
 		return defaultTapPort
 	}
 	return c.Port
+}
+
+func normalizeTapDeviceID(device string) string {
+	return strings.ToLower(nodeShortName(strings.TrimSpace(device)))
+}
+
+func (c TapConfig) isExclusiveNonAgentDevice(device string) bool {
+	short := normalizeTapDeviceID(device)
+	if short == "" {
+		return false
+	}
+	for _, d := range c.ExclusiveNonAgentDevices {
+		if normalizeTapDeviceID(d) == short {
+			return true
+		}
+	}
+	return false
 }
 
 // validateTap fails closed: an enabled tap endpoint with no device allowlist
@@ -1265,6 +1299,189 @@ func (c Config) validateTap() error {
 	}
 	if t.Enabled && len(t.Devices) == 0 {
 		return errors.New("[tap] enabled needs devices: the Tailscale node names allowed to tap (see `tailscale status`)")
+	}
+	if t.V1DecisionAnswerEnabled && !t.Enabled {
+		return errors.New("[tap] v1_decision_answer_enabled requires [tap] enabled = true")
+	}
+	for _, d := range t.ExclusiveNonAgentDevices {
+		short := nodeShortName(strings.TrimSpace(d))
+		if short == "" {
+			return errors.New("[tap] exclusive_non_agent_devices entries must be non-empty Tailscale node names")
+		}
+		if len(t.Devices) > 0 && !tapDeviceAllowed(t.Devices, short) {
+			return fmt.Errorf("[tap] exclusive_non_agent_devices entry %q must also appear in [tap] devices", d)
+		}
+	}
+	return nil
+}
+
+// WaitAuthorityConfig is [authority]: opt-in single-authority wait governance
+// and separate-custody operator provenance. Disabled by default.
+type WaitAuthorityConfig struct {
+	Mode                  string                 `toml:"mode"` // "" | "local_store" | "authoritative_v2"
+	InstallationID        string                 `toml:"installation_id"`
+	HistoryLineage        string                 `toml:"history_lineage"`
+	Epoch                 uint64                 `toml:"epoch"`
+	ConfiguredOperatorUID *uint32                `toml:"configured_operator_uid"`
+	WorkerUIDs            []uint32               `toml:"worker_uids"`
+	OperatorKeys          []OperatorKeyConfig    `toml:"operator_keys"`
+	OperatorSockets       []OperatorSocketConfig `toml:"operator_sockets"`
+}
+
+// OperatorKeyConfig configures one Mechanism A Ed25519 separate-custody
+// operator public key bound to a single human-only capability scope.
+type OperatorKeyConfig struct {
+	OperatorChannelID string `toml:"operator_channel_id"`
+	Scope             string `toml:"scope"`     // "human_choice" | "human_command_report" | "human_eval"
+	Algorithm         string `toml:"algorithm"` // "ed25519"
+	PublicKeyHex      string `toml:"public_key_hex"`
+	OperatorName      string `toml:"operator_name"`
+}
+
+// OperatorSocketConfig configures one Mechanism B1 separate-UID SO_PEERCRED
+// Unix domain socket endpoint bound to a single human-only capability scope.
+type OperatorSocketConfig struct {
+	OperatorChannelID string `toml:"operator_channel_id"`
+	Scope             string `toml:"scope"` // "human_choice" | "human_command_report" | "human_eval"
+	SocketPath        string `toml:"socket_path"`
+	Mode              uint32 `toml:"mode"` // 0 defaults to 0600; any explicit non-0600 mode fails closed
+	OperatorName      string `toml:"operator_name"`
+}
+
+func (c Config) isAuthoritativeV2() bool {
+	return strings.TrimSpace(c.Authority.Mode) == WorkAuthorityV2
+}
+
+func parseAuthorityScope(raw string) (waitauthority.CapabilityScope, error) {
+	switch waitauthority.CapabilityScope(strings.TrimSpace(raw)) {
+	case waitauthority.ScopeHumanChoice:
+		return waitauthority.ScopeHumanChoice, nil
+	case waitauthority.ScopeHumanCommandReport:
+		return waitauthority.ScopeHumanCommandReport, nil
+	case waitauthority.ScopeHumanEval:
+		return waitauthority.ScopeHumanEval, nil
+	default:
+		return "", fmt.Errorf("unknown operator capability scope %q", raw)
+	}
+}
+
+// WaitAuthorityCustodyConfig constructs and validates the waitauthority
+// separate-custody configuration from [authority] and [tap].
+func (c Config) WaitAuthorityCustodyConfig() (waitauthority.CustodyConfig, error) {
+	a := c.Authority
+	custody := waitauthority.CustodyConfig{
+		MechanismAKeys: make(map[string]waitauthority.PinnedOperatorKey, len(a.OperatorKeys)),
+		B1Sockets:      make(map[waitauthority.CapabilityScope]waitauthority.B1SocketConfig, len(a.OperatorSockets)),
+		RemoteDevices:  make(map[string]waitauthority.RemoteDeviceConfig, len(c.Tap.Devices)),
+		WorkerUIDs:     slices.Clone(a.WorkerUIDs),
+	}
+
+	if len(a.OperatorKeys) > 0 {
+		custody.MechanismAConfigured = true
+		for _, kc := range a.OperatorKeys {
+			scope, err := parseAuthorityScope(kc.Scope)
+			if err != nil {
+				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_keys %q]: %w", kc.OperatorChannelID, err)
+			}
+			alg := strings.ToLower(strings.TrimSpace(kc.Algorithm))
+			if alg == "" {
+				alg = "ed25519"
+			}
+			if alg != "ed25519" {
+				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_keys %q]: unsupported algorithm %q", kc.OperatorChannelID, kc.Algorithm)
+			}
+			pubBytes, err := hex.DecodeString(strings.TrimSpace(kc.PublicKeyHex))
+			if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_keys %q]: public_key_hex must be 64 hex chars (32-byte Ed25519 public key)", kc.OperatorChannelID)
+			}
+			if _, dup := custody.MechanismAKeys[kc.OperatorChannelID]; dup {
+				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_keys %q]: duplicate operator_channel_id", kc.OperatorChannelID)
+			}
+			opName := strings.TrimSpace(kc.OperatorName)
+			if opName == "" {
+				opName = c.operatorName()
+			}
+			custody.MechanismAKeys[kc.OperatorChannelID] = waitauthority.PinnedOperatorKey{
+				OperatorChannelID: kc.OperatorChannelID,
+				Scope:             scope,
+				Algorithm:         alg,
+				PublicKey:         ed25519.PublicKey(pubBytes),
+				OperatorName:      opName,
+			}
+		}
+	}
+
+	if a.ConfiguredOperatorUID != nil || len(a.OperatorSockets) > 0 {
+		if a.ConfiguredOperatorUID == nil {
+			return waitauthority.CustodyConfig{}, errors.New("[authority] operator_sockets requires configured_operator_uid")
+		}
+		custody.MechanismB1Configured = true
+		custody.ConfiguredOperatorUID = *a.ConfiguredOperatorUID
+		for _, sc := range a.OperatorSockets {
+			scope, err := parseAuthorityScope(sc.Scope)
+			if err != nil {
+				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_sockets %q]: %w", sc.OperatorChannelID, err)
+			}
+			mode := fs.FileMode(sc.Mode)
+			if mode == 0 {
+				mode = 0o600
+			}
+			if mode != 0o600 {
+				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_sockets %q]: socket mode must be 0600, got %#o", sc.OperatorChannelID, mode)
+			}
+			if _, dup := custody.B1Sockets[scope]; dup {
+				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_sockets]: duplicate socket for scope %q", scope)
+			}
+			opName := strings.TrimSpace(sc.OperatorName)
+			if opName == "" {
+				opName = c.operatorName()
+			}
+			custody.B1Sockets[scope] = waitauthority.B1SocketConfig{
+				Scope:             scope,
+				OperatorChannelID: sc.OperatorChannelID,
+				SocketPath:        strings.TrimSpace(sc.SocketPath),
+				Mode:              mode,
+				OperatorName:      opName,
+			}
+		}
+	}
+
+	for _, dev := range c.Tap.Devices {
+		short := normalizeTapDeviceID(dev)
+		if short == "" {
+			continue
+		}
+		custody.RemoteDevices[short] = waitauthority.RemoteDeviceConfig{
+			DeviceID:                  short,
+			OperatorName:              c.operatorName(),
+			TailnetWhoisMatched:       true,
+			FC2SelfHostExcluded:       true,
+			ExclusiveNonAgentEndpoint: c.Tap.isExclusiveNonAgentDevice(short),
+			AllowedScopes:             []waitauthority.CapabilityScope{waitauthority.ScopeHumanChoice},
+		}
+	}
+
+	if err := custody.Validate(); err != nil {
+		return waitauthority.CustodyConfig{}, fmt.Errorf("[authority] %w", err)
+	}
+	return custody, nil
+}
+
+func (c Config) validateAuthority() error {
+	mode := strings.TrimSpace(c.Authority.Mode)
+	if mode != "" && mode != WorkAuthorityLocalStore && mode != WorkAuthorityV2 {
+		return fmt.Errorf("[authority] unsupported mode %q (want %q or %q)", mode, WorkAuthorityLocalStore, WorkAuthorityV2)
+	}
+	if c.Authority.InstallationID != "" && !waitauthority.ValidateIdentifier(c.Authority.InstallationID) {
+		return fmt.Errorf("[authority] invalid installation_id %q", c.Authority.InstallationID)
+	}
+	if c.Authority.HistoryLineage != "" && !waitauthority.ValidateIdentifier(c.Authority.HistoryLineage) {
+		return fmt.Errorf("[authority] invalid history_lineage %q", c.Authority.HistoryLineage)
+	}
+	if len(c.Authority.OperatorKeys) > 0 || len(c.Authority.OperatorSockets) > 0 || c.Authority.ConfiguredOperatorUID != nil || mode == WorkAuthorityV2 {
+		if _, err := c.WaitAuthorityCustodyConfig(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1865,6 +2082,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateTap(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateAuthority(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateDesktop(); err != nil {
