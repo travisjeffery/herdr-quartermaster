@@ -553,9 +553,15 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 			ev = &CardEvidence{}
 		}
 		ev.IAC = iac
-		if ev.PlanDigest == "" {
-			ev.PlanDigest = digest
+		if pre := strings.TrimSpace(ev.PlanDigest); pre != "" && !strings.EqualFold(pre, digest) {
+			return QuestionCard{}, "", qmpErr(qmpInvalidRequest, map[string]any{
+				"field":            "evidence.plan_digest",
+				"reason":           "conflicting_prefilled_digest",
+				"prefilled_digest": pre,
+				"computed_digest":  digest,
+			}, "conflicting prefilled plan_digest %q does not match computed preview digest %q", pre, digest)
 		}
+		ev.PlanDigest = digest
 	} else if ev != nil && ev.IAC != nil {
 		previewClass = iacEvidenceMinClass(cfg.Autonomy, ev.IAC)
 	}

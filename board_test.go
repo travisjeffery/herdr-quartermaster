@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"fmt"
 	"regexp"
 	"slices"
@@ -8,6 +11,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 func testBoard() []boardRow {
@@ -559,5 +564,267 @@ func TestQueuePreservesCursorPositionOnAnswerAndSnooze(t *testing.T) {
 	drive(t, m, inFlight)
 	if it := m.queueSel(); it == nil || it.row.bead.ID != "bk-q2" {
 		t.Fatalf("async queue completion yanked cursor from bk-q2 to %+v", it)
+	}
+}
+
+func TestV2AuthB_BoardCompleteRunNoBlankOkAndBulkGCPerBeadCapabilities(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	pubEval, privEval, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubCmd, privCmd, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	delivDigest := waitauthority.SHA256Digest([]byte("deliverable-v1"))
+	evDigest := waitauthority.SHA256Digest([]byte("evidence-bundle-v1"))
+	critDigest := waitauthority.SHA256Digest([]byte("criteria-v1"))
+
+	meta := waitauthority.InstallationMeta{
+		InstallationID:   "inst-auth-1",
+		HistoryLineage:   "inst-auth-0000000000000001",
+		Epoch:            1,
+		Mode:             waitauthority.AuthorityGrade(WorkAuthorityV2),
+		MinVersion:       1,
+		FenceTerm:        1,
+		CommitPos:        1,
+		Barrier:          waitauthority.BarrierActive,
+		ContinuityProved: true,
+	}
+	snap := waitauthority.NewStateSnapshot(meta)
+	for _, id := range []string{"work-0142", "work-0143", "work-0144"} {
+		snap.Beads[id] = &waitauthority.BeadRecord{
+			BeadID:               id,
+			Kind:                 waitauthority.BeadKindTask,
+			Incarnation:          1,
+			Status:               waitauthority.BeadStatusOpen,
+			CriteriaRev:          1,
+			CriteriaDigest:       critDigest,
+			DeliverableDigest:    delivDigest,
+			EvidenceBundleDigest: evDigest,
+		}
+	}
+	store := waitauthority.NewMemoryStore(snap)
+	wit, err := waitauthority.NewInMemoryWitness(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := waitauthority.NewFixedClock(t0)
+	eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{
+		Custody: waitauthority.CustodyConfig{
+			MechanismAConfigured: true,
+			MechanismAKeys: map[string]waitauthority.PinnedOperatorKey{
+				"op-key-eval-1": {
+					OperatorChannelID: "op-key-eval-1",
+					Scope:             waitauthority.ScopeHumanEval,
+					Algorithm:         "ed25519",
+					PublicKey:         pubEval,
+					OperatorName:      "operator",
+				},
+				"op-key-cmd-1": {
+					OperatorChannelID: "op-key-cmd-1",
+					Scope:             waitauthority.ScopeHumanCommandReport,
+					Algorithm:         "ed25519",
+					PublicKey:         pubCmd,
+					OperatorName:      "operator",
+				},
+			},
+		},
+	}, store, wit, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := &AuthoritativeIngress{Engine: eng, FenceTerm: 1, Via: "board"}
+	cfg := Config{Operator: "human", Authority: WaitAuthorityConfig{Mode: WorkAuthorityV2}}
+
+	// 1. completeBoardRun rejects blank result and fails closed under authoritative_v2.
+	if _, err := completeBoardRun(promptEnv{cfg: Config{}}, "work-0142", "aws sso login", ""); err == nil {
+		t.Fatalf("completeBoardRun accepted blank result")
+	}
+	if _, err := completeBoardRun(promptEnv{cfg: cfg}, "work-0142", "aws sso login", "logged in"); err == nil {
+		t.Fatalf("completeBoardRun allowed raw write under authoritative_v2")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpUnsupportedAuthority {
+		t.Fatalf("completeBoardRun under authoritative_v2 err = %v, want 503 unsupported_authority", err)
+	}
+
+	// 2. Non-exec local worker (QUARTERMASTER_LAYER unset, QUARTERMASTER_BEAD unset, --by human) gets 0 human_evaluated closes.
+	nonExecEnv := func(string) string { return "" }
+	if _, err := cliCloseAuthoritative(context.Background(), cfg, auth, nonExecEnv, "human", AuthoritativeCloseRequest{
+		BeadID: "work-0142",
+		Reason: "claiming human close",
+	}); err == nil {
+		t.Fatalf("non-exec local worker unexpectedly closed work-0142")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized {
+		t.Fatalf("non-exec local worker close err = %v, want 403 not_authorized", err)
+	}
+	if store.Snapshot().Beads["work-0142"].Status != waitauthority.BeadStatusOpen {
+		t.Fatalf("work-0142 status mutated by non-exec worker")
+	}
+
+	// 3. Register a pending RUN: on work-0144 -> Path 1 close MUST fail 409 pending_obligation, leaving RUN: intact.
+	cmdDigest := waitauthority.SHA256Digest([]byte("tofu apply"))
+	_, perr := eng.RegisterObligation(context.Background(), waitauthority.RegisterObligationRequest{
+		FenceTerm:     1,
+		Ingress:       waitauthority.IngressContext{Authenticated: true, PrincipalID: "worker:work-0144", LookupEntitled: true},
+		ObligationID:  "obl-445566778899",
+		BeadID:        "work-0144",
+		Issuer:        "worker:work-0144",
+		TargetRef:     "work-0144",
+		CommandDigest: cmdDigest,
+	})
+	if perr != nil {
+		t.Fatalf("RegisterObligation: %v", perr)
+	}
+
+	signEval := func(beadID string) AuthoritativeCloseRequest {
+		t.Helper()
+		ingress := LocalIngressContextFromEnv(cfg, nonExecEnv, "human", waitauthority.MechOperatorSigner, "op-key-eval-1", false, nil)
+		chg, perr := eng.IssueChallenge(context.Background(), waitauthority.IssueChallengeRequest{
+			FenceTerm:                     1,
+			Ingress:                       ingress,
+			Scope:                         waitauthority.ScopeHumanEval,
+			BeadID:                        beadID,
+			PriorFailuresAcknowledged:     []string{},
+			EvaluatedDeliverableDigest:    delivDigest,
+			EvaluatedEvidenceBundleDigest: evDigest,
+		})
+		if perr != nil {
+			t.Fatalf("IssueChallenge(%s): %v", beadID, perr)
+		}
+		pre, err := waitauthority.CanonicalSigningBytes(waitauthority.ScopeHumanEval, map[string]any{
+			"bead_id":                            beadID,
+			"bead_incarnation":                   1,
+			"criteria_digest":                    critDigest,
+			"criteria_rev":                       1,
+			"eval_challenge_id":                  chg.ChallengeID,
+			"eval_nonce":                         chg.Nonce,
+			"evaluated_deliverable_digest":       delivDigest,
+			"evaluated_evidence_bundle_digest":   evDigest,
+			"expires_at":                         chg.ExpiresAt.UTC().Format(time.RFC3339),
+			"history_lineage":                    "inst-auth-0000000000000001",
+			"installation_id":                    "inst-auth-1",
+			"issued_at":                          chg.IssuedAt.UTC().Format(time.RFC3339),
+			"operator_channel_id":                "op-key-eval-1",
+			"prior_failures_acknowledged_digest": chg.PriorFailuresAcknowledgedDigest,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return AuthoritativeCloseRequest{
+			Ingress:                       ingress,
+			Mode:                          waitauthority.CloseModeDirectHumanEval,
+			WriterKind:                    "operator",
+			BeadID:                        beadID,
+			Reason:                        "operator evaluated",
+			EvalChallengeID:               chg.ChallengeID,
+			EvalNonce:                     chg.Nonce,
+			PriorFailuresAcknowledged:     []string{},
+			EvaluatedDeliverableDigest:    delivDigest,
+			EvaluatedEvidenceBundleDigest: evDigest,
+			OperatorProof: &waitauthority.OperatorProof{
+				OperatorChannelID: "op-key-eval-1",
+				Algorithm:         "ed25519",
+				Signature:         ed25519.Sign(privEval, pre),
+			},
+		}
+	}
+
+	// Bulk/GC close: attempting to reuse bead 1's capability/nonce on bead 2 MUST fail closed for bead 2!
+	req1 := signEval("work-0142")
+	reusedReq2 := req1
+	reusedReq2.BeadID = "work-0143"
+	results, bulkErr := boardBulkCloseAuthoritative(context.Background(), auth, []AuthoritativeCloseRequest{req1, reusedReq2})
+	if bulkErr == nil || len(results) != 2 || results[0].Err != nil || results[1].Err == nil {
+		t.Fatalf("bulk close with reused nonce: results=%+v err=%v", results, bulkErr)
+	}
+	if store.Snapshot().Beads["work-0142"].Status != waitauthority.BeadStatusClosed {
+		t.Fatalf("work-0142 did not close with valid per-bead capability")
+	}
+	if store.Snapshot().Beads["work-0143"].Status != waitauthority.BeadStatusOpen {
+		t.Fatalf("work-0143 closed despite reused bead-1 capability")
+	}
+
+	// Distinct per-bead capability for bead 2 succeeds!
+	req2 := signEval("work-0143")
+	results2, bulkErr2 := boardBulkCloseAuthoritative(context.Background(), auth, []AuthoritativeCloseRequest{req2})
+	if bulkErr2 != nil || len(results2) != 1 || results2[0].Err != nil {
+		t.Fatalf("distinct per-bead close for work-0143 failed: %v", bulkErr2)
+	}
+	b2 := store.Snapshot().Beads["work-0143"]
+	if b2.Status != waitauthority.BeadStatusClosed || b2.CloseAdmissions != 1 || b2.ExemptAdmissions != 0 || b2.CloseProof.Verifier != waitauthority.VerifierNotRun {
+		t.Fatalf("work-0143 close record unexpected: %+v", b2)
+	}
+
+	// Pending RUN: on work-0144 refuses Path 1 close with 409 pending_obligation.
+	req3 := signEval("work-0144")
+	if _, err := boardBulkCloseAuthoritative(context.Background(), auth, []AuthoritativeCloseRequest{req3}); err == nil {
+		t.Fatalf("close with pending RUN: unexpectedly succeeded")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpPendingObligation {
+		t.Fatalf("close with pending RUN: err = %v, want 409 pending_obligation", err)
+	}
+	if store.Snapshot().Obligations["obl-445566778899"].State != waitauthority.ObligationPending {
+		t.Fatalf("RUN: obligation mutated on refused close")
+	}
+
+	// Resolve RUN: via boardCompleteRunAuthoritative with verified human_command_report proof (explicit non-empty outcome).
+	cmdIngress := LocalIngressContextFromEnv(cfg, nonExecEnv, "human", waitauthority.MechOperatorSigner, "op-key-cmd-1", false, nil)
+	repTime := t0.Add(time.Minute)
+	outcome := "applied 3 updates cleanly"
+	cmdChg, perr := eng.IssueChallenge(context.Background(), waitauthority.IssueChallengeRequest{
+		FenceTerm:           1,
+		Ingress:             cmdIngress,
+		Scope:               waitauthority.ScopeHumanCommandReport,
+		ObligationID:        "obl-445566778899",
+		ObligationVersion:   1,
+		CommandDisposition:  "resolved",
+		ReportedOutcomeText: outcome,
+		HumanReportedAt:     &repTime,
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge(cmd): %v", perr)
+	}
+	cmdPre, err := waitauthority.CanonicalSigningBytes(waitauthority.ScopeHumanCommandReport, map[string]any{
+		"bead_id":                 "work-0144",
+		"bead_incarnation":        1,
+		"challenge_id":            cmdChg.ChallengeID,
+		"command_digest":          cmdDigest,
+		"confirm_nonce":           cmdChg.Nonce,
+		"disposition":             "resolved",
+		"expires_at":              cmdChg.ExpiresAt.UTC().Format(time.RFC3339),
+		"history_lineage":         "inst-auth-0000000000000001",
+		"human_reported_at":       repTime.UTC().Format(time.RFC3339),
+		"installation_id":         "inst-auth-1",
+		"issued_at":               cmdChg.IssuedAt.UTC().Format(time.RFC3339),
+		"obligation_id":           "obl-445566778899",
+		"obligation_version":      1,
+		"operator_channel_id":     "op-key-cmd-1",
+		"reported_outcome_digest": waitauthority.SHA256Digest([]byte(outcome)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := boardCompleteRunAuthoritative(context.Background(), auth, nil, AuthoritativeCommandReportRequest{
+		Ingress:             cmdIngress,
+		BeadID:              "work-0144",
+		Command:             "tofu apply",
+		ObligationID:        "obl-445566778899",
+		ObligationVersion:   1,
+		ChallengeID:         cmdChg.ChallengeID,
+		ConfirmNonce:        cmdChg.Nonce,
+		Disposition:         "resolved",
+		ReportedOutcomeText: outcome,
+		HumanReportedAt:     repTime,
+		OperatorProof: &waitauthority.OperatorProof{
+			OperatorChannelID: "op-key-cmd-1",
+			Algorithm:         "ed25519",
+			Signature:         ed25519.Sign(privCmd, cmdPre),
+		},
+	}); err != nil {
+		t.Fatalf("boardCompleteRunAuthoritative: %v", err)
+	}
+	if store.Snapshot().Obligations["obl-445566778899"].State != waitauthority.ObligationResolved {
+		t.Fatalf("RUN: obligation not resolved after valid human_command_report")
 	}
 }

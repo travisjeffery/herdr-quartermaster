@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // Pure, lock-free, strict read-only unified run projector over the two durable
@@ -58,14 +60,19 @@ const (
 	WorkRunStoreMulti         = "multi"
 
 	WorkAuthorityLocalStore = "local_store"
+	WorkAuthorityV2         = "authoritative_v2"
 
 	WorkSnapshotBestEffort = "local_best_effort"
 	WorkQualityComplete    = "complete"
+	WorkQualityUnproven    = "unproven"
 	WorkQualityCorrupt     = "corrupt"
+	WorkQualityQuarantined = "quarantined"
 
 	WorkStateUnknown = "unknown"
 
-	WorkUncertaintyCorruptRecord = "corrupt_record"
+	WorkUncertaintyHistoryUnproven = "history_unproven"
+	WorkUncertaintyCorruptRecord   = "corrupt_record"
+	WorkUncertaintyQuarantined     = "quarantined"
 
 	// Wait kinds: strictly orthogonal and never conflated.
 	WorkWaitInputRequired        = "input_required"
@@ -85,12 +92,13 @@ const (
 	WorkAuthUnknown        = "unknown"
 
 	// Authorization mode values.
-	WorkAuthModeNone         = "none"
-	WorkAuthModeDialAuto     = "dial_auto"
-	WorkAuthModeLocalClaimed = "local_claimed"
-	WorkAuthModeLegacyParked = "legacy_parked_answer"
-	WorkAuthModeHumanReceipt = "human_receipt"
-	WorkAuthModeUnknown      = "unknown"
+	WorkAuthModeNone             = "none"
+	WorkAuthModeDialAuto         = "dial_auto"
+	WorkAuthModeLocalClaimed     = "local_claimed"
+	WorkAuthModeLegacyParked     = "legacy_parked_answer"
+	WorkAuthModeHumanReceipt     = "human_receipt"
+	WorkAuthModeOperatorAttested = "operator_attested"
+	WorkAuthModeUnknown          = "unknown"
 
 	// Evaluation states (distinct from chooser consent).
 	WorkEvalNotApplicable  = "not_applicable"
@@ -128,9 +136,14 @@ const (
 	WorkProvenanceLegacyOwner     = "legacy_owner_state"
 	WorkProvenanceVerifiedIndep   = "verified_independent"
 
-	// Actor attestation levels and local-store via marker.
-	WorkAttestUnknown = "unknown"
-	WorkViaLocalStore = "local_store"
+	// Actor attestation levels and channels.
+	WorkAttestUnknown            = "unknown"
+	WorkAttestOperatorCapability = "operator_capability"
+	WorkAttestLiveReadonly       = "live_readonly"
+	WorkViaLocalStore            = "local_store"
+	WorkViaApplyWait             = "apply_wait"
+	WorkViaOperatorSigner        = "operator_signer"
+	WorkViaOperatorSocket        = "operator_socket"
 
 	workRunMaxSpecBytes      = 1 << 20  // 1 MiB cap for spec/hold JSON files
 	workRunMaxEventsBytes    = 32 << 20 // 32 MiB cap for events.jsonl
@@ -263,14 +276,57 @@ type WorkEffectSlot struct {
 	Evidence   *WorkEffectEvidence `json:"evidence"`
 }
 
-// WorkCloseProof records positive-proof evidence for CLOSE runs.
+// WorkCloseVerifierDetail captures structured non-delegated verifier audit
+// metadata while preserving the closed 3-value close_proof.verifier enum.
+type WorkCloseVerifierDetail struct {
+	VerdictID                     string                             `json:"verdict_id,omitempty"`
+	Outcome                       string                             `json:"outcome,omitempty"`
+	RequestedCriterionIDs         []string                           `json:"requested_criterion_ids,omitempty"`
+	EvaluatedCriteria             []waitauthority.EvaluatedCriterion `json:"evaluated_criteria,omitempty"`
+	UnusableReason                *string                            `json:"unusable_reason,omitempty"`
+	PriorVerdictID                string                             `json:"prior_verdict_id,omitempty"`
+	PriorVerdictOutcome           string                             `json:"prior_verdict_outcome,omitempty"`
+	FreshnessUntil                *time.Time                         `json:"freshness_until,omitempty"`
+	EvaluatedEvidenceBundleDigest string                             `json:"evaluated_evidence_bundle_digest,omitempty"`
+	VerifierContextDigest         string                             `json:"verifier_context_digest,omitempty"`
+}
+
+// WorkCloseHumanEvaluation captures storage-verified Path 1 direct operator
+// evaluation attestation fields on non-delegated local closes.
+type WorkCloseHumanEvaluation struct {
+	AttestationID                   string     `json:"attestation_id"`
+	EvalChallengeID                 string     `json:"eval_challenge_id"`
+	EvalIssuedAt                    time.Time  `json:"eval_issued_at"`
+	EvalExpiresAt                   time.Time  `json:"eval_expires_at"`
+	Channel                         string     `json:"channel"`
+	CapabilityKind                  string     `json:"capability_kind"`
+	KeyFingerprintSHA256            string     `json:"key_fingerprint_sha256,omitempty"`
+	PeerUID                         *uint32    `json:"peer_uid,omitempty"`
+	DeviceID                        string     `json:"device_id,omitempty"`
+	SignedPayloadDigest             *string    `json:"signed_payload_digest"`
+	PriorFailuresAcknowledged       []string   `json:"prior_failures_acknowledged"`
+	PriorFailuresAcknowledgedDigest string     `json:"prior_failures_acknowledged_digest"`
+	EvaluatedDeliverableDigest      string     `json:"evaluated_deliverable_digest"`
+	EvaluatedEvidenceBundleDigest   string     `json:"evaluated_evidence_bundle_digest"`
+	CheckedAt                       *time.Time `json:"checked_at,omitempty"`
+}
+
+// WorkCloseProof records positive-proof evidence for CLOSE runs and
+// non-delegated close observations. Verifier is strictly closed over
+// {"pass", "fail", "not_run"} and never emits "stale".
 type WorkCloseProof struct {
-	OwnCompletedPR           string   `json:"own_completed_pr"`
-	MergedAtBoundHead        string   `json:"merged_at_bound_head"`
-	RemainingWork            string   `json:"remaining_work"`
-	CleanHoldsAndObligations string   `json:"clean_holds_and_obligations"`
-	Verifier                 string   `json:"verifier"`
-	MissingProof             []string `json:"missing_proof"`
+	OwnCompletedPR           string                    `json:"own_completed_pr"`
+	MergedAtBoundHead        string                    `json:"merged_at_bound_head"`
+	RemainingWork            string                    `json:"remaining_work"`
+	CleanHoldsAndObligations string                    `json:"clean_holds_and_obligations"`
+	Verifier                 string                    `json:"verifier"`
+	MissingProof             []string                  `json:"missing_proof"`
+	BeadIncarnation          int                       `json:"bead_incarnation,omitempty"`
+	CriteriaRev              int                       `json:"criteria_rev,omitempty"`
+	CriteriaDigest           string                    `json:"criteria_digest,omitempty"`
+	VerifierDetail           *WorkCloseVerifierDetail  `json:"verifier_detail,omitempty"`
+	HumanEvaluation          *WorkCloseHumanEvaluation `json:"human_evaluation,omitempty"`
+	CheckedAt                *time.Time                `json:"checked_at,omitempty"`
 }
 
 // WorkResultEnvelope is the terminal outcome payload carried by a finished run.
@@ -313,7 +369,7 @@ type WorkRunEnvelope struct {
 	RunID               string              `json:"run_id"`
 	RunKind             string              `json:"run_kind"`
 	Verb                string              `json:"verb,omitempty"`
-	LegacyRef           WorkLegacyRef       `json:"legacy_ref"`
+	LegacyRef           *WorkLegacyRef      `json:"legacy_ref,omitempty"`
 	InstallationLineage string              `json:"installation_lineage"`
 	AuthorityGrade      string              `json:"authority_grade"`
 	State               string              `json:"state"`
@@ -1502,12 +1558,18 @@ func projectDelegationEnvelope(
 	createdAt := spec.CreatedAt.UTC()
 	updatedAt := f.updatedAt.UTC()
 
+	var legacyCopy *WorkLegacyRef
+	if ref.LegacyRef != nil {
+		c := *ref.LegacyRef
+		legacyCopy = &c
+	}
+
 	return WorkRunEnvelope{
 		V:                   qmpVersion,
 		Kind:                WorkEnvelopeKindRun,
 		RunID:               ref.CanonicalID,
 		RunKind:             WorkRunKindGoal,
-		LegacyRef:           *ref.LegacyRef,
+		LegacyRef:           legacyCopy,
 		InstallationLineage: lineage,
 		AuthorityGrade:      WorkAuthorityLocalStore,
 		State:               f.state,
@@ -2294,13 +2356,19 @@ func projectJobEnvelope(
 	createdAt := spec.CreatedAt.UTC()
 	updatedAt := f.updatedAt.UTC()
 
+	var legacyCopy *WorkLegacyRef
+	if ref.LegacyRef != nil {
+		c := *ref.LegacyRef
+		legacyCopy = &c
+	}
+
 	return WorkRunEnvelope{
 		V:                   qmpVersion,
 		Kind:                WorkEnvelopeKindRun,
 		RunID:               ref.CanonicalID,
 		RunKind:             WorkRunKindVerb,
 		Verb:                spec.Request.Verb,
-		LegacyRef:           *ref.LegacyRef,
+		LegacyRef:           legacyCopy,
 		InstallationLineage: lineage,
 		AuthorityGrade:      WorkAuthorityLocalStore,
 		State:               f.state,
@@ -2335,12 +2403,13 @@ func diagnosticCorruptEnvelope(ref WorkRunRef, lineage string, opts WorkRunOptio
 	if ref.LegacyRef != nil {
 		legacyRef = *ref.LegacyRef
 	}
+	legacyCopy := legacyRef
 	return WorkRunEnvelope{
 		V:                   qmpVersion,
 		Kind:                WorkEnvelopeKindRun,
 		RunID:               ref.CanonicalID,
 		RunKind:             ref.Kind,
-		LegacyRef:           legacyRef,
+		LegacyRef:           &legacyCopy,
 		InstallationLineage: lineage,
 		AuthorityGrade:      WorkAuthorityLocalStore,
 		State:               WorkStateUnknown,
@@ -2589,4 +2658,830 @@ func timeValue(t *time.Time) time.Time {
 		return time.Time{}
 	}
 	return *t
+}
+
+// ---------------------------------------------------------------------------
+// Authoritative qmp/1 wire validation & projection (V2-Auth)
+
+// ValidateWorkCloseProofVerifier enforces the closed 3-value verifier enum
+// ("pass" | "fail" | "not_run"), explicitly rejecting "stale" or any 4th token.
+func ValidateWorkCloseProofVerifier(v string) error {
+	switch v {
+	case WorkVerifierPass, WorkVerifierFail, WorkVerifierNotRun:
+		return nil
+	default:
+		return qmpErr(qmpInvalidRequest, map[string]any{
+			"field":   "close_proof.verifier",
+			"value":   v,
+			"allowed": []string{WorkVerifierPass, WorkVerifierFail, WorkVerifierNotRun},
+		}, "close_proof.verifier %q is outside closed enum (pass|fail|not_run)", v)
+	}
+}
+
+// ValidateWorkAsOf enforces the dual-scope as_of.quality and monotonic
+// authority_grade/as_of.authoritative invariants:
+//   - "local_best_effort" is valid ONLY on legacy/multi-store observations
+//     (authority_grade == "local_store", as_of.authoritative == false, and
+//     as_of.store != "authoritative").
+//   - Single-run authoritative observations (as_of.store == "authoritative")
+//     MUST use "complete" (authoritative=true, uncertainty=nil) or
+//     "unproven" | "corrupt" | "quarantined" (authoritative=false, uncertainty!=nil)
+//     and NEVER "local_best_effort".
+func ValidateWorkAsOf(asOf WorkAsOf, authorityGrade string, isList bool) error {
+	if asOf.Position != nil && *asOf.Position != "" {
+		if !stageECursorRE.MatchString(*asOf.Position) {
+			return qmpErr(qmpCursorInvalid, map[string]any{
+				"field": "as_of.position",
+			}, "as_of.position must match single-period cur1.<base64url>")
+		}
+	}
+	switch asOf.Store {
+	case WorkRunStoreDelegations, WorkRunStoreJobs, WorkRunStoreAuthoritative, WorkRunStoreMulti:
+	default:
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "as_of.store"}, "invalid as_of.store %q", asOf.Store)
+	}
+	if asOf.Authoritative {
+		if authorityGrade != WorkAuthorityV2 || asOf.Store != WorkRunStoreAuthoritative || asOf.Quality != WorkQualityComplete || asOf.Uncertainty != nil {
+			return qmpErr(qmpInvalidRequest, map[string]any{
+				"field": "as_of",
+			}, "as_of.authoritative=true requires authority_grade=authoritative_v2, store=authoritative, quality=complete, and uncertainty=null")
+		}
+		return nil
+	}
+	if asOf.Store == WorkRunStoreAuthoritative {
+		switch asOf.Quality {
+		case WorkQualityUnproven, WorkQualityCorrupt, WorkQualityQuarantined:
+			if asOf.Uncertainty == nil {
+				return qmpErr(qmpInvalidRequest, map[string]any{
+					"field": "as_of.uncertainty",
+				}, "non-authoritative store=authoritative observation requires uncertainty object")
+			}
+			switch asOf.Uncertainty.Code {
+			case WorkUncertaintyHistoryUnproven, WorkUncertaintyCorruptRecord, WorkUncertaintyQuarantined:
+				return nil
+			default:
+				return qmpErr(qmpInvalidRequest, map[string]any{
+					"field": "as_of.uncertainty.code",
+				}, "invalid as_of.uncertainty.code %q", asOf.Uncertainty.Code)
+			}
+		default:
+			return qmpErr(qmpInvalidRequest, map[string]any{
+				"field":   "as_of.quality",
+				"store":   asOf.Store,
+				"quality": asOf.Quality,
+			}, "as_of.quality %q is forbidden on store=authoritative", asOf.Quality)
+		}
+	}
+	switch asOf.Quality {
+	case WorkQualityComplete, WorkQualityUnproven, WorkQualityCorrupt, WorkQualityQuarantined:
+		return nil
+	case WorkSnapshotBestEffort:
+		if authorityGrade != WorkAuthorityLocalStore || (!isList && asOf.Store != WorkRunStoreMulti) {
+			return qmpErr(qmpInvalidRequest, map[string]any{
+				"field":   "as_of.quality",
+				"quality": asOf.Quality,
+			}, "as_of.quality local_best_effort is only permitted on legacy multi-store list observations")
+		}
+		return nil
+	default:
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "as_of.quality"}, "invalid as_of.quality %q", asOf.Quality)
+	}
+}
+
+// ValidateWorkRunLineage enforces canonical run_id formats, acyclic depth bounds
+// (1..4), and depth-1 parent_run_id == root_run_id consistency.
+func ValidateWorkRunLineage(runID string, lin *WorkRunLineage) error {
+	if lin == nil {
+		return nil
+	}
+	if lin.Depth < 1 || lin.Depth > 4 {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "lineage.depth"}, "lineage.depth %d out of range 1..4", lin.Depth)
+	}
+	if !waitauthority.ValidateRunID(lin.ParentRunID) || !waitauthority.ValidateRunID(lin.RootRunID) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "lineage"}, "lineage parent_run_id and root_run_id must be canonical run-* IDs")
+	}
+	if lin.ParentRunID == runID || lin.RootRunID == runID {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "lineage"}, "lineage cannot reference its own run_id %q", runID)
+	}
+	if lin.Depth == 1 && lin.ParentRunID != lin.RootRunID {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "lineage"}, "depth-1 lineage requires parent_run_id == root_run_id")
+	}
+	if lin.Depth >= 2 && lin.ParentRunID == lin.RootRunID {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "lineage"}, "depth %d lineage requires parent_run_id != root_run_id", lin.Depth)
+	}
+	if lin.TriggerDecisionID != "" && !waitauthority.ValidateDecisionID(lin.TriggerDecisionID) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "lineage.trigger_decision_id"}, "invalid trigger_decision_id %q", lin.TriggerDecisionID)
+	}
+	if lin.TriggerReceiptID != "" && !waitauthority.ValidateReceiptID(lin.TriggerReceiptID) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "lineage.trigger_receipt_id"}, "invalid trigger_receipt_id %q", lin.TriggerReceiptID)
+	}
+	return nil
+}
+
+// ValidateWorkRunEnvelope validates a projected RunEnvelope against closed
+// qmp/1 wire invariants.
+func ValidateWorkRunEnvelope(env WorkRunEnvelope) error {
+	if err := qmpCheckVersion(env.V); err != nil {
+		return err
+	}
+	if env.Kind != WorkEnvelopeKindRun {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "kind"}, "expected kind=run, got %q", env.Kind)
+	}
+	if !waitauthority.ValidateRunID(env.RunID) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id"}, "invalid canonical run_id %q", env.RunID)
+	}
+	if env.Wait != nil && env.Wait.DecisionID != "" && !waitauthority.ValidateDecisionID(env.Wait.DecisionID) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "wait.decision_id"}, "invalid decision_id %q", env.Wait.DecisionID)
+	}
+	if env.Wait != nil && env.Wait.ObligationID != "" && !waitauthority.ValidateObligationID(env.Wait.ObligationID) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "wait.obligation_id"}, "invalid obligation_id %q", env.Wait.ObligationID)
+	}
+	for _, ob := range env.Obligations {
+		if !waitauthority.ValidateObligationID(ob.ObligationID) {
+			return qmpErr(qmpInvalidRequest, map[string]any{"field": "obligations[].obligation_id"}, "invalid obligation_id %q", ob.ObligationID)
+		}
+	}
+	if env.Authorization.DecisionID != nil && *env.Authorization.DecisionID != "" && !waitauthority.ValidateDecisionID(*env.Authorization.DecisionID) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "authorization.decision_id"}, "invalid decision_id %q", *env.Authorization.DecisionID)
+	}
+	if env.Authorization.ReceiptID != nil && *env.Authorization.ReceiptID != "" && !waitauthority.ValidateReceiptID(*env.Authorization.ReceiptID) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": "authorization.receipt_id"}, "invalid receipt_id %q", *env.Authorization.ReceiptID)
+	}
+	if env.AuthorityGrade == WorkAuthorityV2 {
+		if env.Authorization.EvaluationState == WorkEvalExemptProven {
+			return qmpErr(qmpInvalidRequest, map[string]any{"field": "authorization.evaluation_state"}, "exempt_proven is unreachable under authoritative_v2")
+		}
+		if env.Authorization.Mode == WorkAuthModeLocalClaimed {
+			return qmpErr(qmpInvalidRequest, map[string]any{"field": "authorization.mode"}, "local_claimed cannot authorize under authoritative_v2")
+		}
+		if env.Authorization.Chooser != nil && env.Authorization.Chooser.Attestation.Level == qmpAttestClaimed {
+			return qmpErr(qmpInvalidRequest, map[string]any{"field": "authorization.chooser.attestation.level"}, "claimed attestation cannot authorize chooser under authoritative_v2")
+		}
+	}
+	if env.CloseProof != nil {
+		if err := ValidateWorkCloseProofVerifier(env.CloseProof.Verifier); err != nil {
+			return err
+		}
+	}
+	if err := ValidateWorkRunLineage(env.RunID, env.Lineage); err != nil {
+		return err
+	}
+	return ValidateWorkAsOf(env.AsOf, env.AuthorityGrade, false)
+}
+
+// AuthoritativeObserverContext describes the authenticated caller ceiling for
+// read-only authoritative projections.
+type AuthoritativeObserverContext struct {
+	Authenticated  bool
+	PrincipalID    string
+	IsOperator     bool
+	PermittedBeads []string // empty with IsOperator=false => unentitled unless AllowedRunIDs matches
+	AllowedRunIDs  []string
+	// UniformNotFound masks out-of-scope observations as 404 not_found rather
+	// than 403 not_authorized (zero cross-scope disclosure).
+	UniformNotFound bool
+	Projection      WorkProjectionMode
+}
+
+func (c AuthoritativeObserverContext) canObserve(beadID, runID string) (bool, *qmpError) {
+	if !c.Authenticated || strings.TrimSpace(c.PrincipalID) == "" {
+		return false, qmpErr(qmpNotAuthorized, nil, "caller is not authorized")
+	}
+	if c.IsOperator {
+		return true, nil
+	}
+	if len(c.AllowedRunIDs) > 0 && slices.Contains(c.AllowedRunIDs, runID) {
+		return true, nil
+	}
+	if beadID != "" && len(c.PermittedBeads) > 0 && slices.Contains(c.PermittedBeads, beadID) {
+		return true, nil
+	}
+	if c.UniformNotFound {
+		return false, qmpErr(qmpNotFound, nil, "run %s not found", runID)
+	}
+	return false, qmpErr(qmpNotAuthorized, nil, "caller is not authorized")
+}
+
+// AuthoritativeProjectOptions configures pure read-only authoritative run
+// projection from a committed waitauthority.StateSnapshot.
+type AuthoritativeProjectOptions struct {
+	Now           time.Time
+	Observer      AuthoritativeObserverContext
+	CursorKey     []byte
+	CursorScope   *CursorScope
+	PositionToken string // optional pre-sealed cur1.<base64url> position
+}
+
+func authorityActorToSummary(a *waitauthority.Actor) *WorkActorSummary {
+	if a == nil {
+		return nil
+	}
+	return &WorkActorSummary{
+		Kind: a.Kind,
+		Name: a.Name,
+		Attestation: WorkActorAttestView{
+			Level: string(a.Attestation.Level),
+			Via:   string(a.Attestation.Via),
+		},
+	}
+}
+
+func projectAuthoritativeCloseProof(bead *waitauthority.BeadRecord, now time.Time) *WorkCloseProof {
+	if bead == nil {
+		return nil
+	}
+	if bead.CloseProof != nil {
+		cp := bead.CloseProof
+		verifierToken := string(cp.Verifier)
+		if verifierToken == "" {
+			verifierToken = WorkVerifierNotRun
+		}
+		// Never emit "stale"; normalize defensively to closed 3-value enum.
+		if ValidateWorkCloseProofVerifier(verifierToken) != nil {
+			verifierToken = WorkVerifierNotRun
+		}
+		out := &WorkCloseProof{
+			OwnCompletedPR:           string(cp.OwnCompletedPR),
+			MergedAtBoundHead:        string(cp.MergedAtBoundHead),
+			RemainingWork:            string(cp.RemainingWork),
+			CleanHoldsAndObligations: string(cp.CleanHoldsAndObligations),
+			Verifier:                 verifierToken,
+			MissingProof:             slices.Clone(cp.MissingProof),
+			BeadIncarnation:          cp.BeadIncarnation,
+			CriteriaRev:              cp.CriteriaRev,
+			CriteriaDigest:           cp.CriteriaDigest,
+		}
+		if out.MissingProof == nil {
+			out.MissingProof = []string{}
+		}
+		if cp.CheckedAt != "" {
+			if t, err := waitauthority.ParseRFC3339UTC(cp.CheckedAt); err == nil {
+				out.CheckedAt = &t
+			}
+		}
+		if cp.VerifierDetail != nil {
+			if raw, err := json.Marshal(cp.VerifierDetail); err == nil {
+				var vd WorkCloseVerifierDetail
+				if json.Unmarshal(raw, &vd) == nil {
+					out.VerifierDetail = &vd
+				}
+			}
+		}
+		if cp.HumanEvaluation != nil {
+			he := cp.HumanEvaluation
+			issuedAt, _ := waitauthority.ParseRFC3339UTC(he.EvalIssuedAt)
+			expiresAt, _ := waitauthority.ParseRFC3339UTC(he.EvalExpiresAt)
+			var keyFP, devID string
+			if he.KeyFingerprintSHA256 != nil {
+				keyFP = *he.KeyFingerprintSHA256
+			}
+			if he.DeviceID != nil {
+				devID = *he.DeviceID
+			}
+			out.HumanEvaluation = &WorkCloseHumanEvaluation{
+				AttestationID:                   he.AttestationID,
+				EvalChallengeID:                 he.EvalChallengeID,
+				EvalIssuedAt:                    issuedAt,
+				EvalExpiresAt:                   expiresAt,
+				Channel:                         he.Channel,
+				CapabilityKind:                  he.CapabilityKind,
+				KeyFingerprintSHA256:            keyFP,
+				PeerUID:                         he.PeerUID,
+				DeviceID:                        devID,
+				SignedPayloadDigest:             he.SignedPayloadDigest,
+				PriorFailuresAcknowledged:       slices.Clone(he.PriorFailuresAcknowledged),
+				PriorFailuresAcknowledgedDigest: he.PriorFailuresAcknowledgedDigest,
+				EvaluatedDeliverableDigest:      he.EvaluatedDeliverableDigest,
+				EvaluatedEvidenceBundleDigest:   he.EvaluatedEvidenceBundleDigest,
+			}
+		}
+		return out
+	}
+	if bead.LatestVerifierPass != nil {
+		v := bead.LatestVerifierPass
+		expired := !waitauthority.IsBeforeCutoff(now, v.FreshnessUntil)
+		verifierToken := WorkVerifierNotRun
+		var missing []string
+		var unusable *string
+		if v.Outcome == waitauthority.VerifierPass && !expired {
+			verifierToken = WorkVerifierPass
+			missing = []string{}
+		} else if v.Outcome == waitauthority.VerifierPass && expired {
+			reason := "verdict_expired"
+			unusable = &reason
+			verifierToken = WorkVerifierNotRun
+			missing = []string{"fresh_bound_verifier_pass"}
+		} else if v.Outcome == waitauthority.VerifierFail {
+			verifierToken = WorkVerifierFail
+			missing = []string{"passing_bound_verifier_verdict"}
+		} else {
+			missing = []string{"fresh_bound_verifier_pass"}
+		}
+		ft := v.FreshnessUntil.UTC()
+		checked := now.UTC()
+		return &WorkCloseProof{
+			OwnCompletedPR:           WorkProofUnknown,
+			MergedAtBoundHead:        WorkProofUnknown,
+			RemainingWork:            WorkProofUnknown,
+			CleanHoldsAndObligations: WorkProofUnknown,
+			Verifier:                 verifierToken,
+			MissingProof:             missing,
+			BeadIncarnation:          bead.Incarnation,
+			CriteriaRev:              bead.CriteriaRev,
+			CriteriaDigest:           bead.CriteriaDigest,
+			VerifierDetail: &WorkCloseVerifierDetail{
+				VerdictID:                     v.VerdictID,
+				Outcome:                       string(v.Outcome),
+				RequestedCriterionIDs:         slices.Clone(v.RequestedCriterionIDs),
+				EvaluatedCriteria:             slices.Clone(v.EvaluatedCriteria),
+				UnusableReason:                unusable,
+				PriorVerdictID:                v.VerdictID,
+				PriorVerdictOutcome:           string(v.Outcome),
+				FreshnessUntil:                &ft,
+				EvaluatedEvidenceBundleDigest: v.EvaluatedEvidenceBundleDigest,
+				VerifierContextDigest:         v.VerifierContextDigest,
+			},
+			CheckedAt: &checked,
+		}
+	}
+	return nil
+}
+
+// ProjectAuthoritativeRun projects a single run-a-* target from a committed
+// waitauthority.StateSnapshot strictly read-only with caller-ceiling and
+// non-disclosure enforcement.
+func ProjectAuthoritativeRun(snap *waitauthority.StateSnapshot, runID string, opts AuthoritativeProjectOptions) (WorkRunEnvelope, error) {
+	if !opts.Observer.Authenticated {
+		return WorkRunEnvelope{}, qmpErr(qmpNotAuthorized, nil, "caller is not authorized")
+	}
+	if !waitauthority.ValidateRunID(runID) {
+		return WorkRunEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id"}, "invalid canonical run_id %q", runID)
+	}
+	if snap == nil {
+		return WorkRunEnvelope{}, qmpErr(qmpUnavailable, nil, "authoritative state snapshot unavailable")
+	}
+	now := opts.Now.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	target, ok := snap.Targets[runID]
+	if !ok || target == nil {
+		if !opts.Observer.IsOperator && !opts.Observer.UniformNotFound {
+			return WorkRunEnvelope{}, qmpErr(qmpNotAuthorized, nil, "caller is not authorized")
+		}
+		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", runID)
+	}
+	if allowed, perr := opts.Observer.canObserve(target.BeadID, target.TargetID); !allowed {
+		return WorkRunEnvelope{}, perr
+	}
+
+	if snap.Meta.Barrier != waitauthority.BarrierActive || !snap.Meta.ContinuityProved {
+		uncCode := snap.Meta.UncertaintyCode
+		if uncCode == "" {
+			uncCode = waitauthority.UncertaintyHistoryUnproven
+		}
+		quality := waitauthority.QualityUnproven
+		if snap.Meta.Barrier == waitauthority.BarrierQuarantined || uncCode == waitauthority.UncertaintyQuarantined {
+			uncCode = waitauthority.UncertaintyQuarantined
+			quality = waitauthority.QualityQuarantined
+		}
+		obs := &waitauthority.StoppedObservation{
+			V:                   waitauthority.ProtocolVersion,
+			Kind:                WorkEnvelopeKindRun,
+			RunID:               target.TargetID,
+			RunKind:             target.RunKind,
+			Verb:                target.Verb,
+			InstallationLineage: snap.Meta.HistoryLineage,
+			AuthorityGrade:      waitauthority.AuthorityGrade(WorkAuthorityV2),
+			State:               waitauthority.RunStateUnknown,
+			Bead:                target.BeadID,
+			AsOf: waitauthority.AsOf{
+				Store:         waitauthority.AsOfAuthoritative,
+				Quality:       quality,
+				ObservedAt:    now.Format(time.RFC3339),
+				Authoritative: false,
+				Uncertainty: &waitauthority.Uncertainty{
+					Code:                         uncCode,
+					AuthoritativeNegativeAllowed: false,
+					Reason:                       snap.Meta.UncertaintyReason,
+				},
+			},
+			CreatedAt: target.CreatedAt.UTC().Format(time.RFC3339),
+			UpdatedAt: target.UpdatedAt.UTC().Format(time.RFC3339),
+		}
+		for _, slot := range snap.EffectSlots {
+			if slot != nil && slot.TargetID == target.TargetID {
+				obs.Effects = append(obs.Effects, waitauthority.StoppedEffectRef{
+					SlotID:     slot.SlotID,
+					Kind:       slot.Kind,
+					Target:     slot.Target,
+					Head:       slot.HeadSHA,
+					Attempt:    slot.Attempt,
+					State:      waitauthority.EffectUnknown,
+					Provenance: waitauthority.EffectProvenance(WorkAuthorityV2),
+				})
+			}
+		}
+		sort.Slice(obs.Effects, func(i, j int) bool { return obs.Effects[i].SlotID < obs.Effects[j].SlotID })
+		return ProjectStoppedRunObservation(obs, opts)
+	}
+
+	proj := opts.Observer.Projection
+	if proj == "" {
+		if opts.Observer.IsOperator {
+			proj = WorkProjectionLocal
+		} else {
+			proj = WorkProjectionMinimal
+		}
+	}
+	redactions := newRedactionTracker(proj)
+
+	// Obligations for this bead (command payloads redacted on non-operator views).
+	obligations := []WorkObligation{}
+	for _, ob := range snap.Obligations {
+		if ob == nil || ob.BeadID != target.BeadID {
+			continue
+		}
+		var resolvedAt *time.Time
+		if ob.ResolvedAt != nil {
+			rt := ob.ResolvedAt.UTC()
+			resolvedAt = &rt
+		}
+		obligations = append(obligations, WorkObligation{
+			ObligationID:  ob.ObligationID,
+			Kind:          "human_command",
+			State:         string(ob.State),
+			CommandDigest: ob.CommandDigest,
+			CreatedAt:     ob.CreatedAt.UTC(),
+			ResolvedAt:    resolvedAt,
+		})
+		if !opts.Observer.IsOperator {
+			redactions.add("command_payloads")
+		}
+	}
+	sort.Slice(obligations, func(i, j int) bool { return obligations[i].ObligationID < obligations[j].ObligationID })
+
+	// Active holds on this bead.
+	holds := []string{}
+	if bead := snap.Beads[target.BeadID]; bead != nil {
+		for _, h := range bead.Holds {
+			if h.Kind != "" {
+				holds = append(holds, h.Kind)
+			}
+		}
+	}
+	sort.Strings(holds)
+	holds = slices.Compact(holds)
+
+	// Open decision wait for this target.
+	var wait *WorkWait
+	for _, dec := range snap.Decisions {
+		if dec == nil || dec.State != waitauthority.DecisionOpen {
+			continue
+		}
+		if dec.TargetRef == target.TargetID || dec.OwnedByTargetID == target.TargetID || (dec.BeadID == target.BeadID && target.State == waitauthority.RunStateParked) {
+			c := dec.Class
+			crit := dec.Critical
+			var exp *time.Time
+			if dec.ExpiresAt != nil {
+				et := dec.ExpiresAt.UTC()
+				exp = &et
+			}
+			wait = &WorkWait{
+				Kind:       WorkWaitApprovalRequired,
+				DecisionID: dec.DecisionID,
+				Rev:        dec.Rev,
+				Class:      &c,
+				Critical:   &crit,
+				ExpiresAt:  exp,
+			}
+			break
+		}
+	}
+
+	// Effect slots for this target.
+	effects := []WorkEffectSlot{}
+	for _, sl := range snap.EffectSlots {
+		if sl == nil || sl.TargetID != target.TargetID {
+			continue
+		}
+		var rid *string
+		if sl.ReceiptID != "" {
+			r := sl.ReceiptID
+			rid = &r
+		}
+		var uu *time.Time
+		if !sl.UseUntil.IsZero() {
+			u := sl.UseUntil.UTC()
+			uu = &u
+		}
+		effects = append(effects, WorkEffectSlot{
+			SlotID:     sl.SlotID,
+			Kind:       sl.Kind,
+			Target:     redactions.scrubText(sl.Target),
+			Head:       sl.HeadSHA,
+			Attempt:    sl.Attempt,
+			ReceiptID:  rid,
+			UseUntil:   uu,
+			State:      string(sl.State),
+			Provenance: string(sl.Provenance),
+			Evidence:   nil,
+		})
+	}
+	sort.Slice(effects, func(i, j int) bool { return effects[i].SlotID < effects[j].SlotID })
+
+	// Authorization summary from latest matching receipt or target state.
+	auth := WorkAuthorization{
+		Status:          WorkAuthNotRequired,
+		Mode:            WorkAuthModeNone,
+		EvaluationState: WorkEvalNotApplicable,
+		Holds:           holds,
+	}
+	if len(holds) > 0 {
+		auth.EvaluationState = WorkEvalHeldUnproven
+	}
+	var matchedReceipt *waitauthority.ReceiptRecord
+	for _, r := range snap.Receipts {
+		if r == nil {
+			continue
+		}
+		if (target.TriggerReceiptID != "" && r.ReceiptID == target.TriggerReceiptID) ||
+			(r.TargetRef == target.TargetID && (matchedReceipt == nil || r.AcceptedAt.After(matchedReceipt.AcceptedAt))) {
+			matchedReceipt = r
+		}
+	}
+	if matchedReceipt != nil {
+		did := matchedReceipt.DecisionID
+		rid := matchedReceipt.ReceiptID
+		auth.Status = WorkAuthGrantedAttempt
+		auth.Mode = WorkAuthModeHumanReceipt
+		auth.DecisionID = &did
+		auth.ReceiptID = &rid
+		auth.Chooser = authorityActorToSummary(&matchedReceipt.Chooser)
+		auth.Executor = &WorkActorSummary{
+			Kind: qmpKindCoordinator,
+			Name: qmpKindCoordinator,
+			Attestation: WorkActorAttestView{
+				Level: qmpAttestAgent,
+				Via:   WorkViaApplyWait,
+			},
+		}
+		if matchedReceipt.UseUntil != nil {
+			uu := matchedReceipt.UseUntil.UTC()
+			auth.UseUntil = &uu
+		}
+	} else if wait != nil {
+		did := wait.DecisionID
+		auth.Status = WorkAuthRequested
+		auth.DecisionID = &did
+	}
+
+	var closeProof *WorkCloseProof
+	if bead := snap.Beads[target.BeadID]; bead != nil {
+		if target.Verb == JobVerbClose || bead.CloseProof != nil || bead.LatestVerifierPass != nil {
+			closeProof = projectAuthoritativeCloseProof(bead, now)
+			if bead.CloseProof != nil {
+				if bead.LastCloseEvalState != "" {
+					auth.EvaluationState = string(bead.LastCloseEvalState)
+				}
+				if bead.LastCloseEvalState == waitauthority.EvalHumanEvaluated && bead.CloseProof.HumanEvaluation != nil {
+					he := bead.CloseProof.HumanEvaluation
+					lvl := WorkAttestOperatorCapability
+					if he.Channel == string(waitauthority.MechTap) || he.Channel == string(waitauthority.MechOperatorDevice) {
+						lvl = qmpAttestDevice
+					}
+					auth.Mode = WorkAuthModeOperatorAttested
+					auth.Status = WorkAuthGrantedAttempt
+					auth.Evaluator = &WorkActorSummary{
+						Kind: qmpKindOperator,
+						Name: qmpKindOperator,
+						Attestation: WorkActorAttestView{
+							Level: lvl,
+							Via:   he.Channel,
+						},
+					}
+				} else if bead.LastCloseEvalState == waitauthority.EvalVerifierPassed && bead.LatestVerifierPass != nil {
+					auth.Evaluator = &WorkActorSummary{
+						Kind: qmpKindVerifier,
+						Name: bead.LatestVerifierPass.Backend,
+						Attestation: WorkActorAttestView{
+							Level: WorkAttestLiveReadonly,
+							Via:   WorkViaApplyWait,
+						},
+					}
+				}
+			}
+		}
+	}
+
+	var lineage *WorkRunLineage
+	if target.Depth > 0 {
+		lineage = &WorkRunLineage{
+			ParentRunID:       target.ParentRunID,
+			RootRunID:         target.RootRunID,
+			Depth:             target.Depth,
+			Slot:              target.Slot,
+			TriggerDecisionID: target.TriggerDecisionID,
+			TriggerReceiptID:  target.TriggerReceiptID,
+			TriggerSlotID:     target.TriggerSlotID,
+		}
+	}
+
+	var pos *string
+	if opts.PositionToken != "" {
+		p := opts.PositionToken
+		pos = &p
+	} else if len(opts.CursorKey) == cursorKeyBytes {
+		scope := CursorScope{
+			PrincipalID:   opts.Observer.PrincipalID,
+			RevocationGen: "rgen-1",
+			Projection:    string(proj),
+			StreamKind:    cursorStreamRuns,
+			Sort:          "created_at_asc",
+		}
+		if opts.CursorScope != nil {
+			scope = *opts.CursorScope
+		}
+		bounds := EventCursorBounds{
+			Lineage:   snap.Meta.HistoryLineage,
+			Epoch:     fmt.Sprintf("ep-v2-%d", snap.Meta.Epoch),
+			FloorSeq:  1,
+			HighWater: int64(snap.Meta.CommitPos),
+		}
+		tok, _, err := sealEventCursor(opts.CursorKey, scope, bounds, int64(snap.Meta.CommitPos), target.TargetID, now, cursorDefaultTTL, time.Time{})
+		if err != nil {
+			return WorkRunEnvelope{}, err
+		}
+		pos = &tok
+	}
+
+	created := target.CreatedAt.UTC()
+	updated := target.UpdatedAt.UTC()
+	env := WorkRunEnvelope{
+		V:                   qmpVersion,
+		Kind:                WorkEnvelopeKindRun,
+		RunID:               target.TargetID,
+		RunKind:             target.RunKind,
+		Verb:                target.Verb,
+		LegacyRef:           nil, // run-a-* omits legacy_ref
+		InstallationLineage: snap.Meta.HistoryLineage,
+		AuthorityGrade:      WorkAuthorityV2,
+		State:               string(target.State),
+		Terminal:            target.Terminal,
+		Canceled:            target.Canceled,
+		Bead:                target.BeadID,
+		Wait:                wait,
+		Obligations:         obligations,
+		Authorization:       auth,
+		Effects:             effects,
+		CloseProof:          closeProof,
+		Result:              nil,
+		Lineage:             lineage,
+		AsOf: WorkAsOf{
+			Store:         WorkRunStoreAuthoritative,
+			Position:      pos,
+			Quality:       WorkQualityComplete,
+			ObservedAt:    now,
+			Authoritative: true,
+			Uncertainty:   nil,
+		},
+		CreatedAt:  &created,
+		UpdatedAt:  &updated,
+		FinishedAt: nil,
+		Redactions: redactions.list(),
+	}
+	if err := ValidateWorkRunEnvelope(env); err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	return env, nil
+}
+
+// ProjectStoppedRunObservation projects a waitauthority.StoppedObservation
+// into a non-authoritative qmp/1 RunEnvelope (Golden G2-H2-STOPPED).
+func ProjectStoppedRunObservation(obs *waitauthority.StoppedObservation, opts AuthoritativeProjectOptions) (WorkRunEnvelope, error) {
+	if !opts.Observer.Authenticated {
+		return WorkRunEnvelope{}, qmpErr(qmpNotAuthorized, nil, "caller is not authorized")
+	}
+	if obs == nil {
+		return WorkRunEnvelope{}, qmpErr(qmpUnavailable, nil, "stopped observation unavailable")
+	}
+	if allowed, perr := opts.Observer.canObserve(obs.Bead, obs.RunID); !allowed {
+		return WorkRunEnvelope{}, perr
+	}
+	now := opts.Now.UTC()
+	if obs.AsOf.ObservedAt != "" {
+		if parsed, err := waitauthority.ParseRFC3339UTC(obs.AsOf.ObservedAt); err == nil {
+			now = parsed
+		}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	quality := WorkQualityUnproven
+	uncCode := WorkUncertaintyHistoryUnproven
+	uncReason := ""
+	if obs.AsOf.Uncertainty != nil {
+		uncReason = obs.AsOf.Uncertainty.Reason
+		switch obs.AsOf.Uncertainty.Code {
+		case waitauthority.UncertaintyQuarantined:
+			quality = WorkQualityQuarantined
+			uncCode = WorkUncertaintyQuarantined
+		case waitauthority.UncertaintyCorruptRecord:
+			quality = WorkQualityCorrupt
+			uncCode = WorkUncertaintyCorruptRecord
+		default:
+			quality = WorkQualityUnproven
+			uncCode = WorkUncertaintyHistoryUnproven
+		}
+	}
+
+	effects := make([]WorkEffectSlot, 0, len(obs.Effects))
+	for _, ef := range obs.Effects {
+		effects = append(effects, WorkEffectSlot{
+			SlotID:     ef.SlotID,
+			Kind:       ef.Kind,
+			Target:     ef.Target,
+			Head:       ef.Head,
+			Attempt:    ef.Attempt,
+			ReceiptID:  nil,
+			UseUntil:   nil,
+			State:      WorkEffectUnknown,
+			Provenance: WorkAuthorityV2,
+			Evidence:   nil,
+		})
+	}
+
+	var pos *string
+	if opts.PositionToken != "" {
+		p := opts.PositionToken
+		pos = &p
+	} else if obs.AsOf.Position != "" {
+		p := obs.AsOf.Position
+		pos = &p
+	}
+
+	var createdPtr, updatedPtr *time.Time
+	if obs.CreatedAt != "" {
+		if t, err := waitauthority.ParseRFC3339UTC(obs.CreatedAt); err == nil {
+			createdPtr = &t
+		}
+	}
+	if obs.UpdatedAt != "" {
+		if t, err := waitauthority.ParseRFC3339UTC(obs.UpdatedAt); err == nil {
+			updatedPtr = &t
+		}
+	}
+	env := WorkRunEnvelope{
+		V:                   qmpVersion,
+		Kind:                WorkEnvelopeKindRun,
+		RunID:               obs.RunID,
+		RunKind:             obs.RunKind,
+		Verb:                obs.Verb,
+		LegacyRef:           nil,
+		InstallationLineage: obs.InstallationLineage,
+		AuthorityGrade:      WorkAuthorityV2,
+		State:               WorkStateUnknown,
+		Terminal:            false,
+		Canceled:            false,
+		Bead:                obs.Bead,
+		Wait:                &WorkWait{Kind: WorkWaitUnknown},
+		Obligations:         []WorkObligation{},
+		Authorization: WorkAuthorization{
+			Status:          WorkAuthUnknown,
+			Mode:            WorkAuthModeUnknown,
+			DecisionID:      nil,
+			ReceiptID:       nil,
+			Chooser:         nil,
+			Executor:        nil,
+			Evaluator:       nil,
+			EvaluationState: WorkEvalNotApplicable,
+			UseUntil:        nil,
+			Holds:           []string{uncCode},
+		},
+		Effects:    effects,
+		CloseProof: nil,
+		Result:     nil,
+		Lineage:    nil,
+		AsOf: WorkAsOf{
+			Store:         WorkRunStoreAuthoritative,
+			Position:      pos,
+			Quality:       quality,
+			ObservedAt:    now,
+			Authoritative: false,
+			Uncertainty: &WorkUncertainty{
+				Code:                         uncCode,
+				AuthoritativeNegativeAllowed: false,
+				Reason:                       uncReason,
+			},
+		},
+		CreatedAt:  createdPtr,
+		UpdatedAt:  updatedPtr,
+		FinishedAt: nil,
+		Redactions: []string{"tap_tokens", "host_paths"},
+	}
+	if err := ValidateWorkRunEnvelope(env); err != nil {
+		return WorkRunEnvelope{}, err
+	}
+	return env, nil
 }

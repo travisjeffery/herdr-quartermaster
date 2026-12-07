@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,6 +25,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 const (
@@ -907,7 +912,8 @@ func TestTapV1CrossAdapterGoldenParity(t *testing.T) {
 		if httpEnv.RunID != localEnv.RunID ||
 			httpEnv.RunKind != localEnv.RunKind ||
 			httpEnv.Verb != localEnv.Verb ||
-			httpEnv.LegacyRef != localEnv.LegacyRef ||
+			(httpEnv.LegacyRef == nil) != (localEnv.LegacyRef == nil) ||
+			(httpEnv.LegacyRef != nil && *httpEnv.LegacyRef != *localEnv.LegacyRef) ||
 			httpEnv.InstallationLineage != localEnv.InstallationLineage ||
 			httpEnv.AuthorityGrade != localEnv.AuthorityGrade ||
 			httpEnv.State != localEnv.State ||
@@ -2700,4 +2706,487 @@ func TestTapV1LongPollErrorChecksRevocationFirst(t *testing.T) {
 			t.Fatalf("expected TAP REFUSED: in journal, got %v", texts)
 		}
 	})
+}
+
+func v1JSONPost(s *tapServer, path, body, remoteAddr string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = remoteAddr
+	s.handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestV2AuthB_T2aLiteralRouteAbsenceAndZeroNonces(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
+
+	b := Bead{
+		ID:     "work-0142",
+		Status: StatusNeedsMe,
+		Notes:  "QUESTION: Proceed with rollout? Recommendation: 1 — safe.\nOPTIONS:\n1. Proceed\n2. Hold\nCLASS: 5 — dev rollout",
+	}
+	inbox := &tapInboxEnv{
+		active: func() ([]Bead, error) { return []Bead{b}, nil },
+		agents: func() ([]Agent, error) { return nil, nil },
+	}
+	s := newTestV1Server(t, []string{testV1PeerDevice}, inbox)
+	s.now = func() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC) }
+
+	routes := s.v1RegisteredRoutes(s.cfg)
+	for _, r := range routes {
+		if strings.Contains(r, "/confirm") || strings.Contains(r, "/answer") || strings.HasPrefix(r, "POST ") {
+			t.Fatalf("T2a registered forbidden route %q in %v", r, routes)
+		}
+	}
+
+	decID := "dec-3e4f5a6b7c8d"
+	held := []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodPost, "/v1/decisions/" + decID + "/confirm", http.StatusNotFound},
+		{http.MethodPost, "/v1/decisions/" + decID + "/answer", http.StatusNotFound},
+		{http.MethodPost, "/v1/runs", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/runs/run-a-1960e5d726649a4b24f6320e4451a295/cancel", http.StatusNotFound},
+	}
+	for _, tc := range held {
+		rec := v1Request(s, tc.method, tc.path, testV1PeerAddr, nil)
+		if rec.Code != tc.want {
+			t.Fatalf("T2a %s %s = %d, want %d; body=%s", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+		recSelf := v1Request(s, tc.method, tc.path, testV1HostAddr, nil)
+		if recSelf.Code != http.StatusForbidden {
+			t.Fatalf("T2a self-host %s %s = %d, want 403", tc.method, tc.path, recSelf.Code)
+		}
+	}
+
+	recList := v1Request(s, http.MethodGet, "/v1/decisions", testV1PeerAddr, nil)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("GET /v1/decisions = %d %s", recList.Code, recList.Body.String())
+	}
+	var listEnv TapV1DecisionListEnvelope
+	if err := json.Unmarshal(recList.Body.Bytes(), &listEnv); err != nil {
+		t.Fatal(err)
+	}
+	if len(listEnv.Decisions) != 1 {
+		t.Fatalf("decisions len = %d, want 1", len(listEnv.Decisions))
+	}
+	gotID := listEnv.Decisions[0].DecisionID
+	recGet := v1Request(s, http.MethodGet, "/v1/decisions/"+gotID, testV1PeerAddr, nil)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET /v1/decisions/%s = %d %s", gotID, recGet.Code, recGet.Body.String())
+	}
+	var rawObj map[string]any
+	if err := json.Unmarshal(recGet.Body.Bytes(), &rawObj); err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"presentation_nonce", "presentation_nonce_expires_at", "challenge_id", "confirm_nonce"} {
+		if _, exists := rawObj[forbidden]; exists {
+			t.Fatalf("T2a GET /v1/decisions/%s leaked %q: %s", gotID, forbidden, recGet.Body.String())
+		}
+	}
+	if rawObj["answerable_via_v1"] != false {
+		t.Fatalf("T2a answerable_via_v1 = %v, want false", rawObj["answerable_via_v1"])
+	}
+	if len(s.v1Presentations) != 0 {
+		t.Fatalf("T2a GET minted %d presentation nonces, want 0", len(s.v1Presentations))
+	}
+}
+
+func newTestT2bHarness(t *testing.T, now time.Time) (
+	*tapServer,
+	*waitauthority.Engine,
+	*waitauthority.MemoryStore,
+	*waitauthority.FixedClock,
+	ed25519.PrivateKey,
+) {
+	t.Helper()
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := waitauthority.InstallationMeta{
+		InstallationID:   "inst-auth-1",
+		HistoryLineage:   "inst-auth-0000000000000001",
+		Epoch:            1,
+		Mode:             waitauthority.AuthorityGrade(WorkAuthorityV2),
+		MinVersion:       1,
+		FenceTerm:        1,
+		CommitPos:        1,
+		Barrier:          waitauthority.BarrierActive,
+		ContinuityProved: true,
+	}
+	snap := waitauthority.NewStateSnapshot(meta)
+	snap.Beads["work-0142"] = &waitauthority.BeadRecord{
+		BeadID:      "work-0142",
+		Kind:        waitauthority.BeadKindTask,
+		Incarnation: 1,
+		Status:      waitauthority.BeadStatusNeedsMe,
+	}
+	store := waitauthority.NewMemoryStore(snap)
+	wit, err := waitauthority.NewInMemoryWitness(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := waitauthority.NewFixedClock(now)
+	custody := waitauthority.CustodyConfig{
+		MechanismAConfigured: true,
+		MechanismAKeys: map[string]waitauthority.PinnedOperatorKey{
+			"op-key-choice-1": {
+				OperatorChannelID: "op-key-choice-1",
+				Scope:             waitauthority.ScopeHumanChoice,
+				Algorithm:         "ed25519",
+				PublicKey:         pub,
+				OperatorName:      "operator",
+			},
+		},
+		RemoteDevices: map[string]waitauthority.RemoteDeviceConfig{
+			testV1PeerDevice: {
+				DeviceID:                  testV1PeerDevice,
+				OperatorName:              "operator",
+				TailnetWhoisMatched:       true,
+				FC2SelfHostExcluded:       true,
+				ExclusiveNonAgentEndpoint: true,
+				AllowedScopes:             []waitauthority.CapabilityScope{waitauthority.ScopeHumanChoice},
+			},
+			testV1Peer2Device: {
+				DeviceID:                  testV1Peer2Device,
+				OperatorName:              "operator",
+				TailnetWhoisMatched:       true,
+				FC2SelfHostExcluded:       true,
+				ExclusiveNonAgentEndpoint: false,
+				AllowedScopes:             []waitauthority.CapabilityScope{waitauthority.ScopeHumanChoice},
+			},
+		},
+	}
+	eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{Custody: custody}, store, wit, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestV1Server(t, []string{testV1PeerDevice, testV1Peer2Device}, nil)
+	s.setTapConfig(TapConfig{
+		Enabled:                  true,
+		Devices:                  []string{testV1PeerDevice, testV1Peer2Device},
+		V1DecisionAnswerEnabled:  true,
+		ExclusiveNonAgentDevices: []string{testV1PeerDevice},
+	})
+	s.now = func() time.Time { tNow, _ := clk.Now(); return tNow }
+	s.v1Authority = eng
+	s.v1FenceTerm = 1
+	return s, eng, store, clk, priv
+}
+
+func publishTestT2bDecision(t *testing.T, eng *waitauthority.Engine, decID string, rev int, expiresAt time.Time) *waitauthority.DecisionRecord {
+	t.Helper()
+	terms := &waitauthority.DecisionTermsV1{
+		SchemaVersion:        1,
+		ManifestKind:         "decision_terms_v1",
+		InstallationID:       "inst-auth-1",
+		HistoryLineage:       "inst-auth-0000000000000001",
+		BeadID:               "work-0142",
+		BeadIncarnation:      1,
+		SupersedesDecisionID: "dec-000000000001",
+		SupersedesRev:        1,
+		SuccessorDecisionID:  decID,
+		SuccessorRev:         1,
+		QuestionKind:         "decision",
+		Text:                 "Proceed with deployment?",
+		AllowedTextMode:      "comment_only",
+		OrderIsPriority:      false,
+		Options: []waitauthority.DecisionOptionV1{
+			{OptionID: "opt-1", Ordinal: 1, Label: "Proceed", Description: "Go ahead", ActionKind: "proceed", ActionClass: 5, EffectSlotIDs: []string{}},
+			{OptionID: "opt-2", Ordinal: 2, Label: "Hold", Description: "Wait", ActionKind: "hold", ActionClass: 2, EffectSlotIDs: []string{}},
+		},
+		Recommendation: &waitauthority.RecommendationV1{OptionID: "opt-1", Rationale: "All checks green"},
+		Reasons:        []string{"ready"},
+		ActorBinding:   waitauthority.ActorBindingV1{ChannelScope: "operator_only", OwnerActor: "coordinator"},
+		TargetBinding:  waitauthority.TargetBindingV1{TargetKind: "bead", TargetRef: "work-0142", TargetAttempt: 1},
+		ClassAndCounts: waitauthority.ClassAndCountsV1{StatedClass: 5, ComputedFloorClass: 5, OptionCount: 2, EffectSlotCount: 0},
+		Policy: waitauthority.PolicyV1{
+			AutonomyLevelCeiling: 5,
+			HumanOnly:            true,
+			Critical:             false,
+			PolicyDigest:         waitauthority.SHA256Digest([]byte("policy-v1")),
+		},
+		ObligationBindings: []string{},
+	}
+	rawTerms, err := json.Marshal(terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedAny, err := waitauthority.StrictParseJSON(rawTerms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canon, err := waitauthority.CanonicalJSONUTF8(parsedAny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, perr := eng.PublishDecision(context.Background(), waitauthority.PublishDecisionRequest{
+		FenceTerm:           1,
+		Ingress:             waitauthority.IngressContext{Authenticated: true, PrincipalID: "coordinator", LookupEntitled: true},
+		DecisionID:          decID,
+		Rev:                 rev,
+		BeadID:              "work-0142",
+		TargetRef:           "work-0142",
+		TargetAttempt:       1,
+		AuthDigest:          waitauthority.SHA256Digest(canon),
+		CanonicalTermsBytes: canon,
+		Terms:               terms,
+		ExpiresAt:           &expiresAt,
+		OwnerActor:          "coordinator",
+		AllowedTextMode:     "comment_only",
+		HumanOnly:           true,
+		Class:               5,
+	})
+	if perr != nil {
+		t.Fatalf("PublishDecision(%s@%d): %v", decID, rev, perr)
+	}
+	return dec
+}
+
+func TestV2AuthB_T2bTwoTokenConfirmAnswerSharedDeviceAnd5mExpiry(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	decExp := t0.Add(60 * time.Minute)
+	s, eng, store, clk, priv := newTestT2bHarness(t, t0)
+	dec1 := publishTestT2bDecision(t, eng, "dec-5c6d7e8f9a0b", 1, decExp)
+
+	recGet := v1Request(s, http.MethodGet, "/v1/decisions/"+dec1.DecisionID, testV1PeerAddr, nil)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET decision = %d %s", recGet.Code, recGet.Body.String())
+	}
+	var decEnv TapV1DecisionEnvelope
+	if err := json.Unmarshal(recGet.Body.Bytes(), &decEnv); err != nil {
+		t.Fatal(err)
+	}
+	if !decEnv.AnswerableViaV1 || decEnv.PresentationNonce == "" || decEnv.PresentationNonceExpiresAt == nil {
+		t.Fatalf("GET T2b decision missing presentation_nonce: %+v", decEnv)
+	}
+	if wantExp := t0.Add(15 * time.Minute); !decEnv.PresentationNonceExpiresAt.Equal(wantExp) {
+		t.Fatalf("presentation_nonce_expires_at = %v, want %v", decEnv.PresentationNonceExpiresAt, wantExp)
+	}
+
+	snapBefore := store.Snapshot().Clone()
+	recSharedConfirm := v1JSONPost(s, "/v1/decisions/"+dec1.DecisionID+"/confirm",
+		fmt.Sprintf(`{"v":1,"expect_rev":1,"presentation_nonce":%q,"choice_tag":"option","option_id":"opt-1"}`, decEnv.PresentationNonce),
+		testV1Peer2Addr)
+	if recSharedConfirm.Code != http.StatusForbidden {
+		t.Fatalf("shared device confirm = %d %s, want 403", recSharedConfirm.Code, recSharedConfirm.Body.String())
+	}
+	sharedErr := decodeV1Error(t, recSharedConfirm)
+	if sharedErr.Error.Code != qmpNotAuthorized ||
+		sharedErr.Error.Details["reason"] != "shared_device_requires_operator_proof" ||
+		sharedErr.Error.Details["exclusive_non_agent_endpoint"] != false ||
+		sharedErr.Error.Details["tailnet_whois_matched"] != true ||
+		sharedErr.Error.Details["fc2_self_host_excluded"] != true {
+		t.Fatalf("shared device error = %+v", sharedErr.Error)
+	}
+	if _, leaked := sharedErr.Error.Details["decision_id"]; leaked {
+		t.Fatalf("shared device refusal leaked decision_id: %+v", sharedErr.Error.Details)
+	}
+	if !store.Snapshot().Equal(snapBefore) {
+		t.Fatalf("shared device refusal mutated store")
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{"spoofed actor on confirm", "/v1/decisions/" + dec1.DecisionID + "/confirm", `{"v":1,"actor":"operator","expect_rev":1,"presentation_nonce":"x","choice_tag":"option","option_id":"opt-1"}`},
+		{"spoofed by on answer", "/v1/decisions/" + dec1.DecisionID + "/answer", `{"v":1,"by":"human","idempotency_key":"k1","expect_rev":1,"presentation_nonce":"x","challenge_id":"chg-000000000001","confirm_nonce":"nonce-0123456789abcdef","choice_tag":"option","option_id":"opt-1"}`},
+		{"supersede forbidden on T2b", "/v1/decisions/" + dec1.DecisionID + "/confirm", `{"v":1,"disposition":"supersede","expect_rev":1,"presentation_nonce":"x","choice_tag":"option","option_id":"opt-1"}`},
+		{"RAN obligation forbidden on T2b", "/v1/decisions/" + dec1.DecisionID + "/answer", `{"v":1,"obligation_id":"obl-112233445566","idempotency_key":"k1","expect_rev":1,"presentation_nonce":"x","challenge_id":"chg-000000000001","confirm_nonce":"nonce-0123456789abcdef","choice_tag":"option","option_id":"opt-1"}`},
+		{"CLOSE verb forbidden on T2b", "/v1/decisions/" + dec1.DecisionID + "/answer", `{"v":1,"verb":"CLOSE","idempotency_key":"k1","expect_rev":1,"presentation_nonce":"x","challenge_id":"chg-000000000001","confirm_nonce":"nonce-0123456789abcdef","choice_tag":"option","option_id":"opt-1"}`},
+		{"duplicate key rejected", "/v1/decisions/" + dec1.DecisionID + "/confirm", `{"v":1,"v":1,"expect_rev":1,"presentation_nonce":"x","choice_tag":"option","option_id":"opt-1"}`},
+	} {
+		rec := v1JSONPost(s, tc.path, tc.body, testV1PeerAddr)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s = %d %s, want 400", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	recConf := v1JSONPost(s, "/v1/decisions/"+dec1.DecisionID+"/confirm",
+		fmt.Sprintf(`{"v":1,"expect_rev":1,"presentation_nonce":%q,"choice_tag":"option_with_comment","option_id":"opt-1","comment":"ship to staging first"}`, decEnv.PresentationNonce),
+		testV1PeerAddr)
+	if recConf.Code != http.StatusOK {
+		t.Fatalf("exclusive confirm = %d %s", recConf.Code, recConf.Body.String())
+	}
+	var conf tapV1ConfirmResponse
+	if err := json.Unmarshal(recConf.Body.Bytes(), &conf); err != nil {
+		t.Fatal(err)
+	}
+	if !conf.ActionExpiresAt.Equal(t0.Add(5 * time.Minute)) {
+		t.Fatalf("action_expires_at = %v, want %v", conf.ActionExpiresAt, t0.Add(5*time.Minute))
+	}
+
+	recBadComment := v1JSONPost(s, "/v1/decisions/"+dec1.DecisionID+"/answer",
+		fmt.Sprintf(`{"v":1,"idempotency_key":"ans-bad-comment","expect_rev":1,"presentation_nonce":%q,"challenge_id":%q,"confirm_nonce":%q,"choice_tag":"option_with_comment","option_id":"opt-1","comment":"TAMPERED comment"}`,
+			decEnv.PresentationNonce, conf.ChallengeID, conf.ConfirmNonce),
+		testV1PeerAddr)
+	if recBadComment.Code != http.StatusForbidden {
+		t.Fatalf("comment mismatch = %d %s, want 403", recBadComment.Code, recBadComment.Body.String())
+	}
+	if errEnv := decodeV1Error(t, recBadComment); errEnv.Error.Details["reason"] != "operator_proof_payload_mismatch" {
+		t.Fatalf("comment mismatch details = %+v", errEnv.Error.Details)
+	}
+
+	for _, expTime := range []time.Time{t0.Add(5 * time.Minute), t0.Add(6 * time.Minute)} {
+		clk.Set(expTime)
+		recExp := v1JSONPost(s, "/v1/decisions/"+dec1.DecisionID+"/answer",
+			fmt.Sprintf(`{"v":1,"idempotency_key":"ans-exp-%d","expect_rev":1,"presentation_nonce":%q,"challenge_id":%q,"confirm_nonce":%q,"choice_tag":"option_with_comment","option_id":"opt-1","comment":"ship to staging first"}`,
+				expTime.Minute(), decEnv.PresentationNonce, conf.ChallengeID, conf.ConfirmNonce),
+			testV1PeerAddr)
+		if recExp.Code != http.StatusGone {
+			t.Fatalf("at %v: answer = %d %s, want 410", expTime, recExp.Code, recExp.Body.String())
+		}
+		errEnv := decodeV1Error(t, recExp)
+		if errEnv.Error.Code != qmpNonceExpired || errEnv.Error.Details["expired_token"] != "action_confirm_nonce" || errEnv.Error.Details["decision_state"] != "open" {
+			t.Fatalf("at %v: error = %+v, want 410 nonce_expired action_confirm_nonce", expTime, errEnv.Error)
+		}
+	}
+	if len(store.Snapshot().Receipts) != 0 {
+		t.Fatalf("expired attempts minted %d receipts, want 0", len(store.Snapshot().Receipts))
+	}
+
+	clk.Set(t0.Add(6*time.Minute + 10*time.Second))
+	recConf2 := v1JSONPost(s, "/v1/decisions/"+dec1.DecisionID+"/confirm",
+		fmt.Sprintf(`{"v":1,"expect_rev":1,"presentation_nonce":%q,"choice_tag":"option_with_comment","option_id":"opt-1","comment":"ship to staging first"}`, decEnv.PresentationNonce),
+		testV1PeerAddr)
+	if recConf2.Code != http.StatusOK {
+		t.Fatalf("confirm2 = %d %s", recConf2.Code, recConf2.Body.String())
+	}
+	var conf2 tapV1ConfirmResponse
+	if err := json.Unmarshal(recConf2.Body.Bytes(), &conf2); err != nil {
+		t.Fatal(err)
+	}
+	if _, perr := eng.RegisterObligation(context.Background(), waitauthority.RegisterObligationRequest{
+		FenceTerm:     1,
+		Ingress:       waitauthority.IngressContext{Authenticated: true, PrincipalID: "worker:work-0142", LookupEntitled: true},
+		ObligationID:  "obl-112233445566",
+		BeadID:        "work-0142",
+		Issuer:        "worker:work-0142",
+		TargetRef:     "work-0142",
+		CommandDigest: waitauthority.SHA256Digest([]byte("aws sso login")),
+	}); perr != nil {
+		t.Fatalf("RegisterObligation: %v", perr)
+	}
+	recRunBlocked := v1JSONPost(s, "/v1/decisions/"+dec1.DecisionID+"/answer",
+		fmt.Sprintf(`{"v":1,"idempotency_key":"ans-run-blocked","expect_rev":1,"presentation_nonce":%q,"challenge_id":%q,"confirm_nonce":%q,"choice_tag":"option_with_comment","option_id":"opt-1","comment":"ship to staging first"}`,
+			decEnv.PresentationNonce, conf2.ChallengeID, conf2.ConfirmNonce),
+		testV1PeerAddr)
+	if recRunBlocked.Code != http.StatusConflict {
+		t.Fatalf("pending RUN answer = %d %s, want 409", recRunBlocked.Code, recRunBlocked.Body.String())
+	}
+	if errEnv := decodeV1Error(t, recRunBlocked); errEnv.Error.Code != qmpPendingObligation || errEnv.Error.Details["receipt_count"] != float64(0) {
+		t.Fatalf("pending RUN error = %+v, want pending_obligation receipt_count=0", errEnv.Error)
+	}
+	if len(store.Snapshot().Receipts) != 0 {
+		t.Fatalf("pending RUN minted receipt")
+	}
+
+	s2, eng2, _, clk2, priv2 := newTestT2bHarness(t, t0)
+	_ = priv
+	dec2 := publishTestT2bDecision(t, eng2, "dec-7a8b9c0d1e2f", 1, decExp)
+	recGet2 := v1Request(s2, http.MethodGet, "/v1/decisions/"+dec2.DecisionID, testV1PeerAddr, nil)
+	var decEnv2 TapV1DecisionEnvelope
+	if err := json.Unmarshal(recGet2.Body.Bytes(), &decEnv2); err != nil {
+		t.Fatal(err)
+	}
+	recConfOK := v1JSONPost(s2, "/v1/decisions/"+dec2.DecisionID+"/confirm",
+		fmt.Sprintf(`{"v":1,"expect_rev":1,"presentation_nonce":%q,"choice_tag":"option_with_comment","option_id":"opt-1","comment":"ship now"}`, decEnv2.PresentationNonce),
+		testV1PeerAddr)
+	if recConfOK.Code != http.StatusOK {
+		t.Fatalf("confirm ok = %d %s", recConfOK.Code, recConfOK.Body.String())
+	}
+	var confOK tapV1ConfirmResponse
+	if err := json.Unmarshal(recConfOK.Body.Bytes(), &confOK); err != nil {
+		t.Fatal(err)
+	}
+	clk2.Set(t0.Add(4*time.Minute + 59*time.Second))
+	ansBody := fmt.Sprintf(`{"v":1,"idempotency_key":"ans-ok-1","expect_rev":1,"presentation_nonce":%q,"challenge_id":%q,"confirm_nonce":%q,"choice_tag":"option_with_comment","option_id":"opt-1","comment":"ship now"}`,
+		decEnv2.PresentationNonce, confOK.ChallengeID, confOK.ConfirmNonce)
+	recAns := v1JSONPost(s2, "/v1/decisions/"+dec2.DecisionID+"/answer", ansBody, testV1PeerAddr)
+	if recAns.Code != http.StatusOK {
+		t.Fatalf("exclusive answer at 4m59s = %d %s", recAns.Code, recAns.Body.String())
+	}
+	recReplay := v1JSONPost(s2, "/v1/decisions/"+dec2.DecisionID+"/answer", ansBody, testV1PeerAddr)
+	if recReplay.Code != http.StatusOK || recReplay.Body.String() != recAns.Body.String() {
+		t.Fatalf("idempotent replay = %d, mismatch", recReplay.Code)
+	}
+	conflictBody := fmt.Sprintf(`{"v":1,"idempotency_key":"ans-ok-1","expect_rev":1,"presentation_nonce":%q,"challenge_id":%q,"confirm_nonce":%q,"choice_tag":"option","option_id":"opt-2"}`,
+		decEnv2.PresentationNonce, confOK.ChallengeID, confOK.ConfirmNonce)
+	recConflict := v1JSONPost(s2, "/v1/decisions/"+dec2.DecisionID+"/answer", conflictBody, testV1PeerAddr)
+	if recConflict.Code != http.StatusConflict || decodeV1Error(t, recConflict).Error.Code != qmpKeyConflict {
+		t.Fatalf("key conflict = %d %s, want 409 key_conflict", recConflict.Code, recConflict.Body.String())
+	}
+
+	s3, eng3, _, clk3, priv3 := newTestT2bHarness(t, t0)
+	_ = priv2
+	dec3 := publishTestT2bDecision(t, eng3, "dec-9a8b7c6d5e4f", 1, decExp)
+	clk3.Set(t0)
+	recGet3 := v1Request(s3, http.MethodGet, "/v1/decisions/"+dec3.DecisionID, testV1Peer2Addr, nil)
+	if recGet3.Code != http.StatusOK {
+		t.Fatalf("shared GET dec3 = %d %s", recGet3.Code, recGet3.Body.String())
+	}
+	var decEnv3 TapV1DecisionEnvelope
+	if err := json.Unmarshal(recGet3.Body.Bytes(), &decEnv3); err != nil {
+		t.Fatal(err)
+	}
+	recConf3 := v1JSONPost(s3, "/v1/decisions/"+dec3.DecisionID+"/confirm",
+		fmt.Sprintf(`{"v":1,"expect_rev":1,"presentation_nonce":%q,"choice_tag":"option","option_id":"opt-1","operator_channel_id":"op-key-choice-1"}`, decEnv3.PresentationNonce),
+		testV1Peer2Addr)
+	if recConf3.Code != http.StatusOK {
+		t.Fatalf("shared Mechanism-A confirm = %d %s", recConf3.Code, recConf3.Body.String())
+	}
+	var conf3 tapV1ConfirmResponse
+	if err := json.Unmarshal(recConf3.Body.Bytes(), &conf3); err != nil {
+		t.Fatal(err)
+	}
+	preimage, err := waitauthority.CanonicalSigningBytes(waitauthority.ScopeHumanChoice, map[string]any{
+		"auth_digest":              dec3.AuthDigest,
+		"bead_id":                  dec3.BeadID,
+		"bead_incarnation":         dec3.BeadIncarnation,
+		"challenge_id":             conf3.ChallengeID,
+		"choice_tag":               "option",
+		"comment_digest":           nil,
+		"comment_present":          false,
+		"confirm_nonce":            conf3.ConfirmNonce,
+		"decision_id":              dec3.DecisionID,
+		"disposition":              "answer",
+		"expires_at":               conf3.ActionExpiresAt.UTC().Format(time.RFC3339),
+		"history_lineage":          "inst-auth-0000000000000001",
+		"installation_id":          "inst-auth-1",
+		"issued_at":                conf3.ActionIssuedAt.UTC().Format(time.RFC3339),
+		"operator_channel_id":      "op-key-choice-1",
+		"option_id_or_text_digest": "opt-1",
+		"reason_digest":            nil,
+		"rev":                      1,
+		"successor_terms_digest":   nil,
+		"target_ref":               dec3.TargetRef,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := ed25519.Sign(priv3, preimage)
+	sharedAnsBody := fmt.Sprintf(`{"v":1,"idempotency_key":"ans-shared-a-1","expect_rev":1,"presentation_nonce":%q,"challenge_id":%q,"confirm_nonce":%q,"choice_tag":"option","option_id":"opt-1","operator_proof":{"operator_channel_id":"op-key-choice-1","algorithm":"ed25519","signature_base64":%q}}`,
+		decEnv3.PresentationNonce, conf3.ChallengeID, conf3.ConfirmNonce, base64.StdEncoding.EncodeToString(sig))
+	recSharedAns := v1JSONPost(s3, "/v1/decisions/"+dec3.DecisionID+"/answer", sharedAnsBody, testV1Peer2Addr)
+	if recSharedAns.Code != http.StatusOK {
+		t.Fatalf("shared Mechanism-A answer = %d %s", recSharedAns.Code, recSharedAns.Body.String())
+	}
+	var carrierAck map[string]any
+	if err := json.Unmarshal(recSharedAns.Body.Bytes(), &carrierAck); err != nil {
+		t.Fatal(err)
+	}
+	if carrierAck["status"] != "accepted" || carrierAck["operation_scope"] != "human_choice" || carrierAck["challenge_id"] != conf3.ChallengeID {
+		t.Fatalf("shared Mechanism-A carrier ack = %+v", carrierAck)
+	}
+	if len(carrierAck) != 8 {
+		t.Fatalf("Tier (b) carrier ack key count = %d, want 8: %+v", len(carrierAck), carrierAck)
+	}
 }

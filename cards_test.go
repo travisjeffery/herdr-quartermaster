@@ -640,3 +640,66 @@ console.log(JSON.stringify({ registered, askRes, askStdin, msRes, msStdin, entri
 		t.Errorf("coordinator should not register worker card tools, got %v", coordRes.Registered)
 	}
 }
+
+func TestV2AuthB_CardsConflictingPrefilledDigestAndReadInertness(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
+
+	previewPath := filepath.Join(dir, "plan.json")
+	previewBody := `{"steps":[{"op":"create","urn":"urn:pulumi:dev::app::aws:s3/bucket:Bucket::b1"}]}`
+	if err := os.WriteFile(previewPath, []byte(previewBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := sha256Hex([]byte(previewBody))
+	cfg := Config{Autonomy: AutonomyConfig{Dev: []string{"dev"}, Prod: []string{"prod"}}}
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+
+	cls := 5
+	in := questionCardInput{
+		Question: "Approve dev preview?",
+		Class:    &cls,
+		Options: []CardOption{
+			{Number: 1, Label: "Approve"},
+			{Number: 2, Label: "Hold"},
+		},
+		Evidence: &CardEvidence{
+			PlanDigest: strings.Repeat("0", 64),
+		},
+	}
+	if _, _, err := buildQuestionCard(cfg, "work-0142", in, previewPath, "dev", "", now); err == nil {
+		t.Fatalf("buildQuestionCard accepted conflicting prefilled plan_digest")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpInvalidRequest || qe.Details["reason"] != "conflicting_prefilled_digest" {
+		t.Fatalf("conflicting prefilled digest err = %v, want invalid_request conflicting_prefilled_digest", err)
+	}
+
+	in.Evidence.PlanDigest = wantDigest
+	card, _, err := buildQuestionCard(cfg, "work-0142", in, previewPath, "dev", "", now)
+	if err != nil {
+		t.Fatalf("matching prefilled digest failed: %v", err)
+	}
+	if card.Evidence == nil || card.Evidence.PlanDigest != wantDigest {
+		t.Fatalf("card plan_digest = %+v, want %q", card.Evidence, wantDigest)
+	}
+
+	readDir := filepath.Join(dir, "ro-state")
+	if err := os.MkdirAll(readDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUARTERMASTER_STATE_DIR", readDir)
+	b := Bead{
+		ID:     "work-0142",
+		Status: StatusNeedsMe,
+		Notes:  "QUESTION: Proceed? Recommendation: 1 — safe.\nOPTIONS:\n1. Yes\n2. No\nCLASS: 3 — check",
+	}
+	_, _, _ = evaluateNeedsMeGate(cfg, b, 5)
+	_ = deriveThreadState(Thread{Bead: b})
+	_, _ = loadOutboxLedger()
+	_, _ = loadCardView(cardEnv{show: func(string) (Bead, error) { return b, nil }}, b.ID)
+	entries, err := os.ReadDir(readDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("read-only views created state files: %v", entries)
+	}
+}

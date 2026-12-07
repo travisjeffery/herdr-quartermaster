@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // Unified local CLI bounded write path (quartermaster work submit / cancel)
@@ -103,14 +105,14 @@ type WorkCancelRequest struct {
 // run.submit and run.cancel. Exact-key replays preserve RunID and AcceptedAt
 // verbatim with Deduped=true.
 type WorkAdmission struct {
-	Status         string        `json:"status"`
-	RunID          string        `json:"run_id"`
-	RunKind        string        `json:"run_kind"`
-	Verb           string        `json:"verb,omitempty"`
-	LegacyRef      WorkLegacyRef `json:"legacy_ref"`
-	IdempotencyKey string        `json:"idempotency_key"`
-	AcceptedAt     time.Time     `json:"accepted_at"`
-	Deduped        bool          `json:"deduped"`
+	Status         string         `json:"status"`
+	RunID          string         `json:"run_id"`
+	RunKind        string         `json:"run_kind"`
+	Verb           string         `json:"verb,omitempty"`
+	LegacyRef      *WorkLegacyRef `json:"legacy_ref,omitempty"`
+	IdempotencyKey string         `json:"idempotency_key"`
+	AcceptedAt     time.Time      `json:"accepted_at"`
+	Deduped        bool           `json:"deduped"`
 }
 
 // WorkAdmissionEnvelope is the qmp/1-extended wire envelope for write admissions.
@@ -118,9 +120,185 @@ type WorkAdmissionEnvelope struct {
 	V                   int           `json:"v"`
 	Kind                string        `json:"kind"`
 	Op                  string        `json:"op"`
-	InstallationLineage string        `json:"installation_lineage"`
+	InstallationLineage string        `json:"installation_lineage,omitempty"`
 	AuthorityGrade      string        `json:"authority_grade"`
 	Admission           WorkAdmission `json:"admission"`
+}
+
+func parseStrictJSONInt(raw any, field string) (int, error) {
+	num, ok := raw.(json.Number)
+	if !ok {
+		return 0, qmpErr(qmpInvalidRequest, map[string]any{"field": field}, "%q must be an integer", field)
+	}
+	v, err := strconv.Atoi(num.String())
+	if err != nil {
+		return 0, qmpErr(qmpInvalidRequest, map[string]any{"field": field}, "%q must be an integer", field)
+	}
+	return v, nil
+}
+
+// DecodeWorkAdmissionEnvelopeJSON strictly decodes a nested qmp/1 Admission
+// envelope (G0a/G0b), rejecting flat envelopes, unknown fields, duplicate JSON
+// keys, and non-canonical run IDs.
+func DecodeWorkAdmissionEnvelopeJSON(raw []byte) (WorkAdmissionEnvelope, error) {
+	obj, err := parseStrictWorkJSONObject(raw)
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	// Explicitly reject flat admission envelopes carrying top-level admission fields.
+	for _, flatKey := range []string{"status", "run_id", "run_kind", "idempotency_key", "accepted_at", "deduped"} {
+		if _, hasFlat := obj[flatKey]; hasFlat {
+			return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{
+				"field":  flatKey,
+				"reason": "flat_admission_envelope_rejected",
+			}, "flat admission envelope rejected: %q must appear inside nested \"admission\" object", flatKey)
+		}
+	}
+	if err := checkAllowedObjectFields(obj, "envelope", []string{"v", "kind", "op", "installation_lineage", "authority_grade", "admission"}); err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	vVal, ok := obj["v"]
+	if !ok {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "v"}, `missing required "v"`)
+	}
+	vInt, err := parseStrictJSONInt(vVal, "v")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	if err := qmpCheckVersion(vInt); err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	kind, err := requireStringField(obj, "kind", "envelope")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	if kind != WorkEnvelopeKindAdmission {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "kind"}, "expected kind=%q, got %q", WorkEnvelopeKindAdmission, kind)
+	}
+	op, err := requireStringField(obj, "op", "envelope")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	if op != WorkOpRunSubmit && op != WorkOpRunCancel {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "op"}, "unsupported admission op %q", op)
+	}
+	grade, err := requireStringField(obj, "authority_grade", "envelope")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	if grade != WorkAuthorityLocalStore && grade != WorkAuthorityV2 {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "authority_grade"}, "unsupported authority_grade %q", grade)
+	}
+	lineage, err := optionalStringField(obj, "installation_lineage", "envelope")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	rawAdm, ok := obj["admission"]
+	if !ok {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":  "admission",
+			"reason": "flat_admission_envelope_rejected",
+		}, `missing required nested "admission" object`)
+	}
+	admObj, ok := rawAdm.(map[string]any)
+	if !ok || admObj == nil {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission"}, `"admission" must be a JSON object`)
+	}
+	if err := checkAllowedObjectFields(admObj, "admission", []string{"status", "run_id", "run_kind", "verb", "legacy_ref", "idempotency_key", "accepted_at", "deduped"}); err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	status, err := requireStringField(admObj, "status", "admission")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	if status != WorkAdmissionStatusAccepted && status != WorkAdmissionStatusCanceled {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.status"}, "unsupported admission.status %q", status)
+	}
+	runID, err := requireStringField(admObj, "run_id", "admission")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	if !waitauthority.ValidateRunID(runID) {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.run_id"}, "invalid canonical run_id %q", runID)
+	}
+	runKind, err := requireStringField(admObj, "run_kind", "admission")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	if runKind != WorkRunKindGoal && runKind != WorkRunKindVerb {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.run_kind"}, "invalid run_kind %q", runKind)
+	}
+	verb, err := optionalStringField(admObj, "verb", "admission")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	idemKey, err := requireStringField(admObj, "idempotency_key", "admission")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	if _, err := validateWorkClientKey("admission.idempotency_key", idemKey, true); err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	acceptedRaw, err := requireStringField(admObj, "accepted_at", "admission")
+	if err != nil {
+		return WorkAdmissionEnvelope{}, err
+	}
+	acceptedAt, err := waitauthority.ParseRFC3339UTC(acceptedRaw)
+	if err != nil {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.accepted_at"}, "invalid accepted_at: %v", err)
+	}
+	dedupedRaw, ok := admObj["deduped"]
+	if !ok {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.deduped"}, `missing required "admission.deduped"`)
+	}
+	deduped, ok := dedupedRaw.(bool)
+	if !ok {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.deduped"}, `"admission.deduped" must be a boolean`)
+	}
+	var legacyRef *WorkLegacyRef
+	if rawLeg, hasLeg := admObj["legacy_ref"]; hasLeg && rawLeg != nil {
+		legObj, ok := rawLeg.(map[string]any)
+		if !ok {
+			return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.legacy_ref"}, `"admission.legacy_ref" must be an object`)
+		}
+		if err := checkAllowedObjectFields(legObj, "admission.legacy_ref", []string{"store", "id", "alias_used"}); err != nil {
+			return WorkAdmissionEnvelope{}, err
+		}
+		st, err := requireStringField(legObj, "store", "admission.legacy_ref")
+		if err != nil {
+			return WorkAdmissionEnvelope{}, err
+		}
+		lid, err := requireStringField(legObj, "id", "admission.legacy_ref")
+		if err != nil {
+			return WorkAdmissionEnvelope{}, err
+		}
+		aliasUsed := false
+		if rawAlias, hasAlias := legObj["alias_used"]; hasAlias {
+			b, ok := rawAlias.(bool)
+			if !ok {
+				return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.legacy_ref.alias_used"}, `"alias_used" must be boolean`)
+			}
+			aliasUsed = b
+		}
+		legacyRef = &WorkLegacyRef{Store: st, ID: lid, AliasUsed: aliasUsed}
+	}
+	return WorkAdmissionEnvelope{
+		V:                   vInt,
+		Kind:                kind,
+		Op:                  op,
+		InstallationLineage: lineage,
+		AuthorityGrade:      grade,
+		Admission: WorkAdmission{
+			Status:         status,
+			RunID:          runID,
+			RunKind:        runKind,
+			Verb:           verb,
+			LegacyRef:      legacyRef,
+			IdempotencyKey: idemKey,
+			AcceptedAt:     acceptedAt,
+			Deduped:        deduped,
+		},
+	}, nil
 }
 
 // WorkWriteOptions configures SubmitWorkRun and CancelWorkRun.
@@ -800,8 +978,16 @@ func validateSubmitVerbPolicy(verb string) (string, error) {
 		return JobVerbStatus, nil
 	case JobVerbClose:
 		return "", qmpErr(qmpUnsupportedAuthority,
-			map[string]any{"verb": JobVerbClose, "required_authority": "authoritative_v2", "required_gate": "positive_proof_close"},
-			"verb CLOSE is refused on unified work submit until positive-proof close verification and authoritative transition gates are enabled")
+			map[string]any{
+				"verb":               JobVerbClose,
+				"reason":             "delegated_close_disabled",
+				"required_authority": WorkAuthorityV2,
+				"required_stage":     "V2-Auth",
+				"required_gate":      "D1",
+				"exempt_admissions":  0,
+				"close_admissions":   0,
+			},
+			"Delegated CLOSE is unconditionally disabled under V2-Auth (D1 Option 2); close via standalone verifier close or provisioned direct operator evaluation")
 	case JobVerbMerge, JobVerbDispatch:
 		return "", qmpErr(qmpUnsupportedAuthority,
 			map[string]any{"verb": upper, "required_authority": "authoritative_v2", "required_gate": "conditional_sink_admission"},
@@ -1054,11 +1240,12 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 		if !d.CreatedAt.IsZero() {
 			acceptedAt = d.CreatedAt.UTC()
 		}
+		legCopy := rec.LegacyRef
 		adm := WorkAdmission{
 			Status:         WorkAdmissionStatusAccepted,
 			RunID:          rec.RunID,
 			RunKind:        WorkRunKindGoal,
-			LegacyRef:      rec.LegacyRef,
+			LegacyRef:      &legCopy,
 			IdempotencyKey: key,
 			AcceptedAt:     acceptedAt,
 			Deduped:        false,
@@ -1240,12 +1427,13 @@ func submitWorkVerb(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 		if !jv.CreatedAt.IsZero() {
 			acceptedAt = jv.CreatedAt.UTC()
 		}
+		legCopy := rec.LegacyRef
 		adm := WorkAdmission{
 			Status:         WorkAdmissionStatusAccepted,
 			RunID:          rec.RunID,
 			RunKind:        WorkRunKindVerb,
 			Verb:           verb,
-			LegacyRef:      rec.LegacyRef,
+			LegacyRef:      &legCopy,
 			IdempotencyKey: key,
 			AcceptedAt:     acceptedAt,
 			Deduped:        false,
@@ -1503,12 +1691,13 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 			}
 		}
 
+		legCopy := rec.LegacyRef
 		adm := WorkAdmission{
 			Status:         WorkAdmissionStatusCanceled,
 			RunID:          rec.RunID,
 			RunKind:        rec.RunKind,
 			Verb:           rec.Verb,
-			LegacyRef:      rec.LegacyRef,
+			LegacyRef:      &legCopy,
 			IdempotencyKey: key,
 			AcceptedAt:     acceptedAt,
 			Deduped:        false,

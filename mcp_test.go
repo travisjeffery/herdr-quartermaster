@@ -2213,7 +2213,7 @@ func TestMCPRunSubmitL1GoldenParityIdempotencyAndRefusals(t *testing.T) {
 		{
 			name:     "CLOSE returns unsupported_authority",
 			args:     map[string]any{"v": 1, "kind": "verb", "verb": "CLOSE", "target": "work-0142", "idempotency_key": "ref-close"},
-			wantCode: qmpUnsupportedAuthority, wantField: "required_gate", wantValue: "positive_proof_close",
+			wantCode: qmpUnsupportedAuthority, wantField: "required_gate", wantValue: "D1",
 		},
 		{
 			name:     "MERGE returns unsupported_authority",
@@ -3416,5 +3416,90 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 
 	if len(denied) == 0 {
 		t.Fatal("expected SCOPE_DENIED journal entries for cross-bead signal/lease denials")
+	}
+}
+
+func TestV2AuthB_MCPT0PermanentOmissionAndMinus32602(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+
+	profiles := []struct {
+		name string
+		env  func(string) string
+	}{
+		{roleImplementer, mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142")},
+		{roleReviewer, mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleReviewer)},
+		{roleInvestigator, mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleInvestigator)},
+		{roleRollout, mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleRollout)},
+		{mcpProfileCoordinator, mcpTestEnvMap(layerEnv, layerExec)},
+		{mcpProfileDesk, mcpTestEnvMap(layerEnv, layerDesk)},
+	}
+	t0Forbidden := []string{
+		"decision.answer",
+		"qm_decision_answer",
+		"autonomy.check",
+		"autonomy.set",
+		"qm_autonomy_set",
+		"close",
+		"qm_close",
+		"plan.approve",
+		"qm_plan_approve",
+		"obligation.report",
+		"qm_obligation_report",
+		"tap.links",
+		"qm_tap_links",
+	}
+
+	for _, p := range profiles {
+		t.Run(p.name, func(t *testing.T) {
+			srv := mcpNewTestServer(t, p.name, defaultConfig(), p.env, func(sc *mcpServerConfig) {
+				sc.StateDir = stateDir
+				sc.Now = func() time.Time { return now }
+			})
+			listResp := mcpRoundTrip(t, srv, mcpTestReqJSON(t, "list-"+p.name, "tools/list", map[string]any{"_meta": mcpTestMeta(mcpProtocolVersion)}))
+			if listResp.Error != nil {
+				t.Fatalf("tools/list error: %+v", listResp.Error)
+			}
+			var listResult struct {
+				Tools []struct {
+					Name string `json:"name"`
+				} `json:"tools"`
+			}
+			if err := json.Unmarshal(listResp.Result, &listResult); err != nil {
+				t.Fatal(err)
+			}
+			listed := make(map[string]bool, len(listResult.Tools))
+			for _, tool := range listResult.Tools {
+				listed[tool.Name] = true
+			}
+			for _, verb := range t0Forbidden {
+				if listed[verb] {
+					t.Fatalf("profile %s listed forbidden T0 tool %q", p.name, verb)
+				}
+				callResp := mcpRoundTrip(t, srv, mcpTestCallReq(t, "call-"+verb, mcpProtocolVersion, verb, map[string]any{"v": 1}))
+				if callResp.Error == nil || callResp.Error.Code != mcpErrInvalidParams {
+					t.Fatalf("profile %s direct T0 call %q got %+v, want JSON-RPC -32602", p.name, verb, callResp)
+				}
+			}
+		})
+	}
+
+	// qm_run_submit on desk refuses CLOSE with 503 delegated_close_disabled (D1) and ANSWER with 400.
+	deskSrv := mcpNewTestServer(t, mcpProfileDesk, defaultConfig(), mcpTestEnvMap(layerEnv, layerDesk), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now }
+	})
+	closeErr := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "sub-close", mcpProtocolVersion, "qm_run_submit", map[string]any{
+		"v": 1, "idempotency_key": "mcp-close-d1", "kind": "verb", "verb": "CLOSE", "target": "work-0142",
+	})))
+	if closeErr.Error.Code != qmpUnsupportedAuthority || closeErr.Error.Details["reason"] != "delegated_close_disabled" || closeErr.Error.Details["required_gate"] != "D1" {
+		t.Fatalf("MCP CLOSE refusal = %+v", closeErr.Error)
+	}
+	ansErr := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "sub-ans", mcpProtocolVersion, "qm_run_submit", map[string]any{
+		"v": 1, "idempotency_key": "mcp-ans-400", "kind": "verb", "verb": "ANSWER", "target": "work-0142",
+	})))
+	if ansErr.Error.Code != qmpInvalidRequest {
+		t.Fatalf("MCP ANSWER refusal = %+v, want invalid_request", ansErr.Error)
 	}
 }

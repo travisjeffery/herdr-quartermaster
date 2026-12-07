@@ -18,6 +18,23 @@ import (
 
 const tapPhoneAddr = "100.98.26.119:49152" // any tailnet address; whois is faked
 
+// Deterministic synthetic control-host self-identity for go test runs so legacy
+// tap tests do not shell out to host tailscale while production binaries keep
+// fail-closed tailscaleSelfIdentity(). Individual FC-2 tests override
+// s.selfIdentity or tapOwnIdentity directly.
+func init() {
+	tapOwnIdentity = func() (tapSelfIdentity, error) {
+		return tapSelfIdentity{
+			Device:   "control-host",
+			HostName: "control-host",
+			NodeName: "control-host.example.ts.net",
+			NodeID:   "n-test-control-host",
+			NodeKey:  "nodekey:test-control-host",
+			IPs:      []net.IP{net.ParseIP("100.64.0.10")},
+		}, nil
+	}
+}
+
 // testTapServer builds a tap server over a fake pane, with whois reporting
 // device. The nonce store and journal are the real ones, in a temp state dir.
 func testTapServer(t *testing.T, f *fakePane, device string) *tapServer {
@@ -593,5 +610,139 @@ esac
 	}
 	if name, err := tailscaleDNSName(); err != nil || name != "cli-host.example-tailnet.ts.net" {
 		t.Fatalf("CLI fallback DNS name = %q, err=%v", name, err)
+	}
+}
+
+func TestV2AuthB_FC2SelfHostExcludedBothV1AndLegacyTap(t *testing.T) {
+	bash := screen(t, "claude-bash-4.txt")
+	p, _ := parsePrompt(bash)
+
+	cases := []struct {
+		name       string
+		remoteAddr string
+		boundIP    net.IP
+		selfFn     func() (tapSelfIdentity, error)
+		whoisFn    func(string) (tapIdentity, error)
+		devices    []string
+		headers    map[string]string
+	}{
+		{
+			name:       "matches boundIP",
+			remoteAddr: "100.78.70.17:49152",
+			boundIP:    net.ParseIP("100.78.70.17"),
+			selfFn: func() (tapSelfIdentity, error) {
+				return tapSelfIdentity{Device: "control-host", IPs: []net.IP{net.ParseIP("100.78.70.17")}}, nil
+			},
+			whoisFn: func(string) (tapIdentity, error) { return tapIdentity{Device: "iphone181"}, nil },
+			devices: []string{"iphone181", "control-host"},
+		},
+		{
+			name:       "matches selfIdentity IP with nil boundIP",
+			remoteAddr: "100.78.70.17:49152",
+			selfFn: func() (tapSelfIdentity, error) {
+				return tapSelfIdentity{Device: "control-host", IPs: []net.IP{net.ParseIP("100.78.70.17")}}, nil
+			},
+			whoisFn: func(string) (tapIdentity, error) { return tapIdentity{Device: "iphone181"}, nil },
+			devices: []string{"iphone181"},
+		},
+		{
+			name:       "matches self node identity even if erroneously allowlisted",
+			remoteAddr: "100.98.26.119:49152",
+			selfFn: func() (tapSelfIdentity, error) {
+				return tapSelfIdentity{
+					Device:   "control-host",
+					HostName: "control-host",
+					NodeName: "control-host.example.ts.net",
+					NodeID:   "n-self-1",
+					NodeKey:  "nodekey:self1",
+					IPs:      []net.IP{net.ParseIP("100.78.70.17")},
+				}, nil
+			},
+			whoisFn: func(string) (tapIdentity, error) {
+				return tapIdentity{Device: "control-host", NodeID: "n-self-1", NodeKey: "nodekey:self1"}, nil
+			},
+			devices: []string{"control-host", "iphone181"},
+		},
+		{
+			name:       "unresolved selfIdentity fails closed",
+			remoteAddr: "100.98.26.119:49152",
+			selfFn:     func() (tapSelfIdentity, error) { return tapSelfIdentity{}, errors.New("tailscale down") },
+			whoisFn:    func(string) (tapIdentity, error) { return tapIdentity{Device: "iphone181"}, nil },
+			devices:    []string{"iphone181"},
+		},
+		{
+			name:       "spoofed forwarded headers cannot bypass self-host deny",
+			remoteAddr: "100.78.70.17:49152",
+			selfFn: func() (tapSelfIdentity, error) {
+				return tapSelfIdentity{Device: "control-host", IPs: []net.IP{net.ParseIP("100.78.70.17")}}, nil
+			},
+			whoisFn: func(string) (tapIdentity, error) { return tapIdentity{Device: "iphone181"}, nil },
+			devices: []string{"iphone181"},
+			headers: map[string]string{
+				"X-Forwarded-For": "100.98.26.119",
+				"X-Real-IP":       "100.98.26.119",
+				"Forwarded":       "for=100.98.26.119",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakePane{screens: []string{bash, screen(t, "claude-idle.txt")}}
+			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+			s, err := newTapServer(TapConfig{Enabled: true, Devices: tc.devices}, f.env())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.boundIP = tc.boundIP
+			s.selfIdentity = tc.selfFn
+			s.whois = tc.whoisFn
+			tok := tapTokenFor(t, s, p, "1")
+
+			// 1. Legacy HTML /tap/* GET and POST MUST refuse 403 + TAP REFUSED: without spending nonce.
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(method, "/tap/"+tok, nil)
+				req.RemoteAddr = tc.remoteAddr
+				for k, v := range tc.headers {
+					req.Header.Set(k, v)
+				}
+				s.handler().ServeHTTP(rec, req)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("legacy /tap/ %s = %d %q, want 403", method, rec.Code, rec.Body.String())
+				}
+			}
+
+			// 2. /v1/* MUST ALSO refuse 403 + TAP REFUSED:.
+			for _, path := range []string{"/v1/runs", "/v1/decisions/dec-3e4f5a6b7c8d"} {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.RemoteAddr = tc.remoteAddr
+				for k, v := range tc.headers {
+					req.Header.Set(k, v)
+				}
+				s.handler().ServeHTTP(rec, req)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("v1 %s = %d %q, want 403", path, rec.Code, rec.Body.String())
+				}
+			}
+
+			if len(f.sent) != 0 || len(f.notes) != 0 {
+				t.Fatalf("self-host request mutated worker/bead state: sent=%v notes=%v", f.sent, f.notes)
+			}
+			recs, err := readJournal(time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			refusedCount := 0
+			for _, r := range recs {
+				if r.Kind == journalTap && strings.HasPrefix(r.Text, "TAP REFUSED:") {
+					refusedCount++
+				}
+			}
+			if refusedCount < 4 {
+				t.Fatalf("expected >= 4 TAP REFUSED journal entries across /tap/* and /v1/*, got %d: %+v", refusedCount, recs)
+			}
+		})
 	}
 }

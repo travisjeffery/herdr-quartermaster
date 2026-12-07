@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
 	"net"
@@ -28,6 +30,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // Read-only Tailnet JSON API (/v1/*) and SSE wakeup hints mounted on the
@@ -177,7 +180,7 @@ func (s *tapServer) authenticateV1(r *http.Request) (tapIdentity, TapConfig, str
 		s.logf("tap: secret check failed: %v", err)
 		return tapIdentity{}, TapConfig{}, "tap secret is unavailable or revoked", false
 	}
-	ident, reason, ok := s.authenticatePeer(r, tapCfg.Devices, true)
+	ident, reason, ok := s.authenticatePeer(r, tapCfg.Devices, true, true)
 	if !ok {
 		return tapIdentity{}, TapConfig{}, reason, false
 	}
@@ -462,9 +465,39 @@ func (s *tapServer) handleV1(w http.ResponseWriter, r *http.Request) {
 
 	case strings.HasPrefix(path, "/v1/decisions/"):
 		rest := strings.TrimPrefix(path, "/v1/decisions/")
-		if rest == "" || strings.Contains(rest, "/") || hasEncodedSlash {
-			// Held routes such as POST /v1/decisions/{id}/answer stay unregistered.
+		if rest == "" || hasEncodedSlash {
 			writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "endpoint not found"))
+			return
+		}
+		if strings.Contains(rest, "/") {
+			// In default T2a mode (V1DecisionAnswerEnabled == false), BOTH
+			// POST /v1/decisions/{id}/confirm and POST /v1/decisions/{id}/answer
+			// are literally unregistered and return 404 Not Found.
+			if !tapCfg.V1DecisionAnswerEnabled {
+				writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "endpoint not found"))
+				return
+			}
+			id, sub, ok := strings.Cut(rest, "/")
+			if !ok || id == "" || strings.Contains(sub, "/") {
+				writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "endpoint not found"))
+				return
+			}
+			switch sub {
+			case "confirm":
+				if r.Method != http.MethodPost {
+					writeTapV1MethodNotAllowedAllow(w, http.MethodPost)
+					return
+				}
+				s.handleV1DecisionConfirm(w, r, id, ident, tapCfg)
+			case "answer":
+				if r.Method != http.MethodPost {
+					writeTapV1MethodNotAllowedAllow(w, http.MethodPost)
+					return
+				}
+				s.handleV1DecisionAnswer(w, r, id, ident, tapCfg)
+			default:
+				writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "endpoint not found"))
+			}
 			return
 		}
 		if r.Method != http.MethodGet {
@@ -1649,25 +1682,29 @@ type TapV1DecisionOption struct {
 }
 
 type TapV1DecisionEnvelope struct {
-	V                   int                   `json:"v"`
-	Kind                string                `json:"kind"`
-	DecisionID          string                `json:"decision_id"`
-	InstallationLineage string                `json:"installation_lineage"`
-	AuthorityGrade      string                `json:"authority_grade"`
-	Provenance          string                `json:"provenance"`
-	DecisionKind        string                `json:"decision_kind"`
-	State               string                `json:"state"`
-	Rev                 int                   `json:"rev"`
-	Bead                string                `json:"bead"`
-	WaitKind            string                `json:"wait_kind"`
-	Class               *int                  `json:"class,omitempty"`
-	Critical            bool                  `json:"critical"`
-	TargetHash          string                `json:"target_hash,omitempty"`
-	ReviewURL           string                `json:"review_url,omitempty"`
-	AnswerableViaV1     bool                  `json:"answerable_via_v1"`
-	Options             []TapV1DecisionOption `json:"options"`
-	AsOf                WorkAsOf              `json:"as_of"`
-	Redactions          []string              `json:"redactions"`
+	V                          int                   `json:"v"`
+	Kind                       string                `json:"kind"`
+	DecisionID                 string                `json:"decision_id"`
+	InstallationLineage        string                `json:"installation_lineage"`
+	AuthorityGrade             string                `json:"authority_grade"`
+	Provenance                 string                `json:"provenance"`
+	DecisionKind               string                `json:"decision_kind"`
+	State                      string                `json:"state"`
+	Rev                        int                   `json:"rev"`
+	Bead                       string                `json:"bead"`
+	WaitKind                   string                `json:"wait_kind"`
+	Class                      *int                  `json:"class,omitempty"`
+	Critical                   bool                  `json:"critical"`
+	TargetHash                 string                `json:"target_hash,omitempty"`
+	AuthDigest                 string                `json:"auth_digest,omitempty"`
+	ExpiresAt                  *time.Time            `json:"expires_at,omitempty"`
+	PresentationNonce          string                `json:"presentation_nonce,omitempty"`
+	PresentationNonceExpiresAt *time.Time            `json:"presentation_nonce_expires_at,omitempty"`
+	ReviewURL                  string                `json:"review_url,omitempty"`
+	AnswerableViaV1            bool                  `json:"answerable_via_v1"`
+	Options                    []TapV1DecisionOption `json:"options"`
+	AsOf                       WorkAsOf              `json:"as_of"`
+	Redactions                 []string              `json:"redactions"`
 }
 
 type TapV1DecisionListEnvelope struct {
@@ -2020,7 +2057,7 @@ func (s *tapServer) handleV1DecisionList(w http.ResponseWriter, r *http.Request,
 	})
 }
 
-func (s *tapServer) handleV1DecisionGet(w http.ResponseWriter, r *http.Request, id string, _ tapIdentity, _ TapConfig) {
+func (s *tapServer) handleV1DecisionGet(w http.ResponseWriter, r *http.Request, id string, ident tapIdentity, tapCfg TapConfig) {
 	if _, err := parseTapV1Query(r.URL.RawQuery); err != nil {
 		writeTapV1Error(w, err)
 		return
@@ -2028,6 +2065,10 @@ func (s *tapServer) handleV1DecisionGet(w http.ResponseWriter, r *http.Request, 
 	if !qmpValidID(qmpIDDecision, id) {
 		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "decision_id", "reason": "invalid_format"},
 			"invalid decision_id syntax (want dec-<12 lowercase hex>)"))
+		return
+	}
+	if tapCfg.V1DecisionAnswerEnabled {
+		s.handleV1DecisionGetT2b(w, r, id, ident, tapCfg)
 		return
 	}
 	now := s.now().UTC()
@@ -2506,4 +2547,808 @@ func (s *tapServer) handleV1ObligationList(w http.ResponseWriter, r *http.Reques
 		},
 		Redactions: []string{"host_paths", "operator_free_text", "tap_tokens"},
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in T2b reconciled two-token decision confirmation & answer protocol
+// (Literally route-absent in default T2a mode)
+
+const (
+	tapV1PresentationTTL  = 15 * time.Minute
+	tapV1ActionConfirmTTL = 5 * time.Minute
+)
+
+type v1PresentationNonce struct {
+	Token      string
+	Lineage    string
+	DecisionID string
+	Rev        int
+	AuthDigest string
+	DeviceID   string
+	IssuedAt   time.Time
+	ExpiresAt  time.Time
+}
+
+type v1T2bIdemRecord struct {
+	RequestDigest string
+	Status        int
+	Body          json.RawMessage
+}
+
+type tapV1ConfirmResponse struct {
+	V                          int        `json:"v"`
+	Kind                       string     `json:"kind"`
+	DecisionID                 string     `json:"decision_id"`
+	Rev                        int        `json:"rev"`
+	ChallengeID                string     `json:"challenge_id"`
+	ConfirmNonce               string     `json:"confirm_nonce"`
+	ActionIssuedAt             time.Time  `json:"action_issued_at"`
+	ActionExpiresAt            time.Time  `json:"action_expires_at"`
+	PresentationNonceExpiresAt *time.Time `json:"presentation_nonce_expires_at,omitempty"`
+	ChoiceTag                  string     `json:"choice_tag"`
+	OptionIDOrTextDigest       *string    `json:"option_id_or_text_digest"`
+	CommentPresent             bool       `json:"comment_present"`
+	CommentDigest              *string    `json:"comment_digest"`
+}
+
+func writeTapV1MethodNotAllowedAllow(w http.ResponseWriter, allow string) {
+	w.Header().Set("Allow", allow)
+	qe := &qmpError{
+		Code:      qmpInvalidRequest,
+		Message:   fmt.Sprintf("method not allowed (want %s)", allow),
+		Retryable: false,
+	}
+	writeTapV1JSON(w, http.StatusMethodNotAllowed, qmpErrorEnvelope{V: qmpVersion, Error: qe})
+}
+
+// v1RegisteredRoutes returns the exact route list registered for tapCfg.
+// Used to verify literal T2a route absence of /confirm, /answer, POST /runs,
+// and POST /runs/{id}/cancel.
+func (s *tapServer) v1RegisteredRoutes(tapCfg TapConfig) []string {
+	routes := []string{
+		"GET /v1/runs",
+		"GET /v1/runs/{id}",
+		"GET /v1/events",
+		"GET /v1/decisions",
+		"GET /v1/decisions/{id}",
+		"GET /v1/signals",
+		"GET /v1/leases",
+		"GET /v1/obligations",
+	}
+	if tapCfg.V1DecisionAnswerEnabled {
+		routes = append(routes,
+			"POST /v1/decisions/{id}/confirm",
+			"POST /v1/decisions/{id}/answer",
+		)
+	}
+	return routes
+}
+
+func (s *tapServer) v1AuthoritativeDecision(ctx context.Context, id string) (*waitauthority.StateSnapshot, *waitauthority.DecisionRecord, *qmpError) {
+	if s.v1Authority == nil {
+		return nil, nil, qmpErr(qmpUnsupportedAuthority, map[string]any{
+			"reason":             "authoritative_v2_required",
+			"required_authority": WorkAuthorityV2,
+		}, "T2b decision answering requires single-authority ApplyWait storage")
+	}
+	snap := s.v1Authority.Store().Snapshot()
+	if snap == nil {
+		return nil, nil, qmpErr(qmpUnavailable, nil, "authoritative decision store unavailable")
+	}
+	if snap.Meta.Barrier != waitauthority.BarrierActive || !snap.Meta.ContinuityProved {
+		return nil, nil, qmpErrFromAuthority(waitauthority.NewStoppedBarrierError())
+	}
+	var best *waitauthority.DecisionRecord
+	for _, d := range snap.Decisions {
+		if d == nil || d.DecisionID != id {
+			continue
+		}
+		if best == nil || d.Rev > best.Rev {
+			best = d
+		}
+	}
+	if best == nil {
+		return snap, nil, qmpErr(qmpNotFound, nil, "decision %s not found", id)
+	}
+	return snap, best, nil
+}
+
+func (s *tapServer) handleV1DecisionGetT2b(w http.ResponseWriter, r *http.Request, id string, ident tapIdentity, _ TapConfig) {
+	snap, dec, qerr := s.v1AuthoritativeDecision(r.Context(), id)
+	if qerr != nil {
+		writeTapV1QMPError(w, qerr)
+		return
+	}
+	now := s.now().UTC()
+	if dec.State != waitauthority.DecisionOpen {
+		writeTapV1QMPError(w, qmpErr(qmpDecisionNotOpen, map[string]any{
+			"decision_id": dec.DecisionID,
+			"rev":         dec.Rev,
+			"state":       string(dec.State),
+		}, "decision %s@%d is %s, not open", dec.DecisionID, dec.Rev, dec.State))
+		return
+	}
+	if dec.ExpiresAt != nil && !waitauthority.IsBeforeCutoff(now, *dec.ExpiresAt) {
+		writeTapV1QMPError(w, qmpErr(qmpDecisionExpired, map[string]any{
+			"decision_id": dec.DecisionID,
+			"rev":         dec.Rev,
+		}, "decision %s@%d has expired", dec.DecisionID, dec.Rev))
+		return
+	}
+
+	pExp := now.Add(tapV1PresentationTTL)
+	if dec.ExpiresAt != nil && dec.ExpiresAt.Before(pExp) {
+		pExp = dec.ExpiresAt.UTC()
+	}
+	var rb [16]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		writeTapV1QMPError(w, qmpErr(qmpUnavailable, nil, "could not mint presentation nonce"))
+		return
+	}
+	deviceID := nodeShortName(ident.Device)
+	pToken := "pnonce-" + hex.EncodeToString(rb[:])
+	rec := v1PresentationNonce{
+		Token:      pToken,
+		Lineage:    snap.Meta.HistoryLineage,
+		DecisionID: dec.DecisionID,
+		Rev:        dec.Rev,
+		AuthDigest: dec.AuthDigest,
+		DeviceID:   deviceID,
+		IssuedAt:   now,
+		ExpiresAt:  pExp,
+	}
+	s.v1T2bMu.Lock()
+	if s.v1Presentations == nil {
+		s.v1Presentations = map[string]v1PresentationNonce{}
+	}
+	s.v1Presentations[pToken] = rec
+	s.v1T2bMu.Unlock()
+
+	opts := []TapV1DecisionOption{}
+	if dec.Terms != nil {
+		for _, o := range dec.Terms.Options {
+			c := int(o.ActionClass)
+			isRec := dec.Terms.Recommendation != nil && dec.Terms.Recommendation.OptionID == o.OptionID
+			opts = append(opts, TapV1DecisionOption{
+				OptionID:    o.OptionID,
+				Number:      int(o.Ordinal),
+				Class:       &c,
+				Recommended: isRec,
+			})
+		}
+	}
+	classVal := dec.Class
+	writeTapV1JSON(w, http.StatusOK, TapV1DecisionEnvelope{
+		V:                          qmpVersion,
+		Kind:                       tapV1EnvelopeKindDecision,
+		DecisionID:                 dec.DecisionID,
+		InstallationLineage:        snap.Meta.HistoryLineage,
+		AuthorityGrade:             WorkAuthorityV2,
+		Provenance:                 WorkAuthorityV2,
+		DecisionKind:               "decision",
+		State:                      string(dec.State),
+		Rev:                        dec.Rev,
+		Bead:                       dec.BeadID,
+		WaitKind:                   WorkWaitApprovalRequired,
+		Class:                      &classVal,
+		Critical:                   dec.Critical,
+		AuthDigest:                 dec.AuthDigest,
+		ExpiresAt:                  dec.ExpiresAt,
+		PresentationNonce:          pToken,
+		PresentationNonceExpiresAt: &pExp,
+		ReviewURL:                  s.v1ResolveInboxURL(),
+		AnswerableViaV1:            true,
+		Options:                    opts,
+		AsOf: WorkAsOf{
+			Store:         WorkRunStoreAuthoritative,
+			Position:      nil,
+			Quality:       WorkQualityComplete,
+			ObservedAt:    now,
+			Authoritative: true,
+			Uncertainty:   nil,
+		},
+		Redactions: []string{"host_paths", "tap_tokens"},
+	})
+}
+
+func readTapV1ClosedJSONBody(r *http.Request) (map[string]any, error) {
+	if r.Body == nil {
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"reason": "empty_body"}, "request body is required")
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, workRequestMaxBytes+1))
+	if err != nil {
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"reason": "invalid_json"}, "could not read request body")
+	}
+	if len(raw) > workRequestMaxBytes {
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"reason": "request_too_large"}, "request body exceeds maximum size")
+	}
+	return parseStrictWorkJSONObject(raw)
+}
+
+func parseTapV1ChoiceFields(obj map[string]any) (choiceTag string, optID *string, freeText *string, optOrTextDigest *string, commentPresent bool, commentText *string, err error) {
+	choiceTag, err = requireStringField(obj, "choice_tag", "")
+	if err != nil {
+		return "", nil, nil, nil, false, nil, err
+	}
+	optStr, err := optionalStringField(obj, "option_id", "")
+	if err != nil {
+		return "", nil, nil, nil, false, nil, err
+	}
+	textStr, err := optionalStringField(obj, "text", "")
+	if err != nil {
+		return "", nil, nil, nil, false, nil, err
+	}
+	commentStr, hasCommentKey := "", false
+	if rawC, ok := obj["comment"]; ok && rawC != nil {
+		cs, ok := rawC.(string)
+		if !ok {
+			return "", nil, nil, nil, false, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "comment"}, "comment must be a string")
+		}
+		commentStr = waitauthority.FormNormalizeCRLF(cs)
+		hasCommentKey = true
+	}
+
+	switch choiceTag {
+	case "option":
+		if optStr == "" || textStr != "" || (hasCommentKey && commentStr != "") {
+			return "", nil, nil, nil, false, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "choice_tag"}, "choice_tag=option requires option_id and forbids text/comment")
+		}
+		o := optStr
+		return choiceTag, &o, nil, &o, false, nil, nil
+	case "option_with_comment":
+		if optStr == "" || textStr != "" || !hasCommentKey || commentStr == "" {
+			return "", nil, nil, nil, false, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "choice_tag"}, "choice_tag=option_with_comment requires option_id and non-empty comment")
+		}
+		o := optStr
+		c := commentStr
+		return choiceTag, &o, nil, &o, true, &c, nil
+	case "free_text":
+		if optStr != "" || textStr == "" || (hasCommentKey && commentStr != "") {
+			return "", nil, nil, nil, false, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "choice_tag"}, "choice_tag=free_text requires non-empty text and forbids option_id/comment")
+		}
+		norm := waitauthority.FormNormalizeCRLF(textStr)
+		d := waitauthority.SHA256Digest([]byte(norm))
+		return choiceTag, nil, &norm, &d, false, nil, nil
+	default:
+		return "", nil, nil, nil, false, nil, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":   "choice_tag",
+			"allowed": []string{"option", "option_with_comment", "free_text"},
+		}, "unsupported T2b choice_tag %q (RAN:, supersede, withdraw, cancel, and close are forbidden on T2b)", choiceTag)
+	}
+}
+
+func (s *tapServer) lookupPresentationNonce(token string) (v1PresentationNonce, bool) {
+	s.v1T2bMu.Lock()
+	defer s.v1T2bMu.Unlock()
+	if s.v1Presentations == nil {
+		return v1PresentationNonce{}, false
+	}
+	rec, ok := s.v1Presentations[token]
+	return rec, ok
+}
+
+func (s *tapServer) handleV1DecisionConfirm(w http.ResponseWriter, r *http.Request, id string, ident tapIdentity, tapCfg TapConfig) {
+	if _, err := parseTapV1Query(r.URL.RawQuery); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	if !qmpValidID(qmpIDDecision, id) {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "decision_id", "reason": "invalid_format"},
+			"invalid decision_id syntax (want dec-<12 lowercase hex>)"))
+		return
+	}
+	if s.v1Authority == nil {
+		writeTapV1QMPError(w, qmpErr(qmpUnsupportedAuthority, map[string]any{
+			"reason":             "authoritative_v2_required",
+			"required_authority": WorkAuthorityV2,
+		}, "T2b decision confirmation requires single-authority ApplyWait storage"))
+		return
+	}
+	obj, err := readTapV1ClosedJSONBody(r)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	// Reject forbidden non-answer operations explicitly before general unknown-field errors.
+	for _, k := range []string{"disposition", "verb", "obligation_id", "successor_terms_manifest", "reason", "close_mode"} {
+		if _, exists := obj[k]; exists {
+			writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{
+				"field":  k,
+				"reason": "t2b_answer_only",
+			}, "T2b endpoints accept decision answer choices only; %q is forbidden", k))
+			return
+		}
+	}
+	if err := checkAllowedObjectFields(obj, "confirm", []string{
+		"v", "expect_rev", "presentation_nonce", "choice_tag", "option_id", "text", "comment", "operator_channel_id",
+	}); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	vVal, ok := obj["v"]
+	if !ok {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "v"}, `missing required "v"`))
+		return
+	}
+	vInt, err := parseStrictJSONInt(vVal, "v")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	if err := qmpCheckVersion(vInt); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	revVal, ok := obj["expect_rev"]
+	if !ok {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "expect_rev"}, `missing required "expect_rev"`))
+		return
+	}
+	expectRev, err := parseStrictJSONInt(revVal, "expect_rev")
+	if err != nil || expectRev < 1 {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "expect_rev"}, "expect_rev must be an integer >= 1"))
+		return
+	}
+	pNonce, err := requireStringField(obj, "presentation_nonce", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	opChannelID, err := optionalStringField(obj, "operator_channel_id", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	choiceTag, _, _, optOrTextDigest, commentPresent, commentText, err := parseTapV1ChoiceFields(obj)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+
+	deviceID := nodeShortName(ident.Device)
+	isExclusive := tapCfg.isExclusiveNonAgentDevice(deviceID)
+	ingress := waitauthority.IngressContext{
+		Authenticated:              true,
+		PrincipalID:                "tap:" + deviceID,
+		LookupEntitled:             true,
+		OperatorDiagnosticEntitled: isExclusive,
+		IngressMechanism:           waitauthority.MechTap,
+		OperatorChannelID:          deviceID,
+		RemoteDeviceID:             deviceID,
+		RemoteTailnetWhoisMatched:  true,
+		RemoteFC2SelfHostExcluded:  true,
+	}
+	if opChannelID != "" {
+		ingress.IngressMechanism = waitauthority.MechOperatorSigner
+		ingress.OperatorChannelID = opChannelID
+		ingress.OperatorDiagnosticEntitled = false
+	}
+
+	// Pre-lookup shared-device enforcement: a shared remote allowlisted device
+	// without Mechanism A channel selection fails BEFORE lookup (G8f-1).
+	if !isExclusive && opChannelID == "" {
+		_, perr := s.v1Authority.IssueChallenge(r.Context(), waitauthority.IssueChallengeRequest{
+			FenceTerm:            s.v1FenceTerm,
+			Ingress:              ingress,
+			Scope:                waitauthority.ScopeHumanChoice,
+			DecisionID:           id,
+			Rev:                  expectRev,
+			Disposition:          "answer",
+			ChoiceTag:            choiceTag,
+			OptionIDOrTextDigest: optOrTextDigest,
+			CommentPresent:       commentPresent,
+			CommentText:          commentText,
+			DeviceID:             deviceID,
+		})
+		writeTapV1QMPError(w, qmpErrFromAuthority(perr))
+		return
+	}
+
+	now := s.now().UTC()
+	pRec, found := s.lookupPresentationNonce(pNonce)
+	if !found || pRec.DecisionID != id || pRec.DeviceID != deviceID {
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"operation_scope": string(waitauthority.ScopeHumanChoice),
+			"reason":          "presentation_nonce_invalid",
+		}, "presentation_nonce is invalid or does not match this device and decision"))
+		return
+	}
+	if !waitauthority.IsBeforeCutoff(now, pRec.ExpiresAt) {
+		writeTapV1QMPError(w, qmpErr(qmpNonceExpired, map[string]any{
+			"operation_scope":               string(waitauthority.ScopeHumanChoice),
+			"expired_token":                 "presentation_nonce",
+			"decision_id":                   id,
+			"rev":                           pRec.Rev,
+			"presentation_nonce_expires_at": pRec.ExpiresAt.UTC().Format(time.RFC3339),
+			"checked_at":                    now.Format(time.RFC3339),
+		}, "presentation_nonce expired at %s", pRec.ExpiresAt.UTC().Format(time.RFC3339)))
+		return
+	}
+	if pRec.Rev != expectRev {
+		writeTapV1QMPError(w, qmpErr(qmpDecisionRevised, map[string]any{
+			"decision_id":           id,
+			"expect_rev":            expectRev,
+			"current_rev":           pRec.Rev,
+			"authorization_changed": false,
+		}, "decision %s revision mismatch (expected %d, presentation is rev %d)", id, expectRev, pRec.Rev))
+		return
+	}
+	if _, latestDec, derr := s.v1AuthoritativeDecision(r.Context(), id); derr == nil && latestDec != nil && latestDec.Rev != expectRev {
+		writeTapV1QMPError(w, qmpErr(qmpDecisionRevised, map[string]any{
+			"decision_id":           id,
+			"expect_rev":            expectRev,
+			"current_rev":           latestDec.Rev,
+			"authorization_changed": false,
+		}, "decision %s moved to revision %d (expected %d)", id, latestDec.Rev, expectRev))
+		return
+	}
+
+	pExp := pRec.ExpiresAt.UTC()
+	chg, perr := s.v1Authority.IssueChallenge(r.Context(), waitauthority.IssueChallengeRequest{
+		FenceTerm:             s.v1FenceTerm,
+		Ingress:               ingress,
+		Scope:                 waitauthority.ScopeHumanChoice,
+		DecisionID:            id,
+		Rev:                   expectRev,
+		Disposition:           "answer",
+		ChoiceTag:             choiceTag,
+		OptionIDOrTextDigest:  optOrTextDigest,
+		CommentPresent:        commentPresent,
+		CommentText:           commentText,
+		DeviceID:              deviceID,
+		PresentationNonce:     pNonce,
+		PresentationExpiresAt: &pExp,
+	})
+	if perr != nil {
+		writeTapV1QMPError(w, qmpErrFromAuthority(perr))
+		return
+	}
+	writeTapV1JSON(w, http.StatusOK, tapV1ConfirmResponse{
+		V:                          qmpVersion,
+		Kind:                       "decision_confirm",
+		DecisionID:                 chg.DecisionID,
+		Rev:                        chg.Rev,
+		ChallengeID:                chg.ChallengeID,
+		ConfirmNonce:               chg.Nonce,
+		ActionIssuedAt:             chg.IssuedAt.UTC(),
+		ActionExpiresAt:            chg.ExpiresAt.UTC(),
+		PresentationNonceExpiresAt: &pExp,
+		ChoiceTag:                  chg.ChoiceTag,
+		OptionIDOrTextDigest:       chg.OptionOrTextDigest,
+		CommentPresent:             chg.CommentPresent,
+		CommentDigest:              chg.CommentDigest,
+	})
+}
+
+func parseTapV1OperatorProof(raw any) (*waitauthority.OperatorProof, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	obj, ok := raw.(map[string]any)
+	if !ok || obj == nil {
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "operator_proof"}, "operator_proof must be a JSON object")
+	}
+	if err := checkAllowedObjectFields(obj, "operator_proof", []string{
+		"operator_channel_id", "algorithm", "signature_base64", "signature_hex", "claimed_scope",
+	}); err != nil {
+		return nil, err
+	}
+	chID, err := requireStringField(obj, "operator_channel_id", "operator_proof")
+	if err != nil {
+		return nil, err
+	}
+	alg, err := optionalStringField(obj, "algorithm", "operator_proof")
+	if err != nil {
+		return nil, err
+	}
+	if alg == "" {
+		alg = "ed25519"
+	}
+	sigB64, err := optionalStringField(obj, "signature_base64", "operator_proof")
+	if err != nil {
+		return nil, err
+	}
+	sigHex, err := optionalStringField(obj, "signature_hex", "operator_proof")
+	if err != nil {
+		return nil, err
+	}
+	claimedScope, err := optionalStringField(obj, "claimed_scope", "operator_proof")
+	if err != nil {
+		return nil, err
+	}
+	var sig []byte
+	switch {
+	case sigB64 != "" && sigHex != "":
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "operator_proof"}, "supply exactly one of signature_base64 or signature_hex")
+	case sigB64 != "":
+		sig, err = base64.StdEncoding.DecodeString(sigB64)
+		if err != nil {
+			sig, err = base64.RawURLEncoding.DecodeString(sigB64)
+		}
+		if err != nil {
+			return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "operator_proof.signature_base64"}, "invalid base64 signature")
+		}
+	case sigHex != "":
+		sig, err = hex.DecodeString(sigHex)
+		if err != nil {
+			return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "operator_proof.signature_hex"}, "invalid hex signature")
+		}
+	default:
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "operator_proof"}, "operator_proof requires signature_base64 or signature_hex")
+	}
+	return &waitauthority.OperatorProof{
+		OperatorChannelID: chID,
+		Algorithm:         alg,
+		Signature:         sig,
+		ClaimedScope:      waitauthority.CapabilityScope(claimedScope),
+	}, nil
+}
+
+func (s *tapServer) handleV1DecisionAnswer(w http.ResponseWriter, r *http.Request, id string, ident tapIdentity, tapCfg TapConfig) {
+	if _, err := parseTapV1Query(r.URL.RawQuery); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	if !qmpValidID(qmpIDDecision, id) {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "decision_id", "reason": "invalid_format"},
+			"invalid decision_id syntax (want dec-<12 lowercase hex>)"))
+		return
+	}
+	if s.v1Authority == nil {
+		writeTapV1QMPError(w, qmpErr(qmpUnsupportedAuthority, map[string]any{
+			"reason":             "authoritative_v2_required",
+			"required_authority": WorkAuthorityV2,
+		}, "T2b decision answering requires single-authority ApplyWait storage"))
+		return
+	}
+	obj, err := readTapV1ClosedJSONBody(r)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	for _, k := range []string{"disposition", "verb", "obligation_id", "successor_terms_manifest", "reason", "close_mode"} {
+		if _, exists := obj[k]; exists {
+			writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{
+				"field":  k,
+				"reason": "t2b_answer_only",
+			}, "T2b endpoints accept decision answer choices only; %q is forbidden", k))
+			return
+		}
+	}
+	if err := checkAllowedObjectFields(obj, "answer", []string{
+		"v", "idempotency_key", "expect_rev", "presentation_nonce", "challenge_id", "confirm_nonce",
+		"choice_tag", "option_id", "text", "comment", "operator_proof",
+	}); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	vVal, ok := obj["v"]
+	if !ok {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "v"}, `missing required "v"`))
+		return
+	}
+	vInt, err := parseStrictJSONInt(vVal, "v")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	if err := qmpCheckVersion(vInt); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	idemKey, err := requireStringField(obj, "idempotency_key", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	idemKey, err = validateWorkClientKey("idempotency_key", idemKey, true)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	revVal, ok := obj["expect_rev"]
+	if !ok {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "expect_rev"}, `missing required "expect_rev"`))
+		return
+	}
+	expectRev, err := parseStrictJSONInt(revVal, "expect_rev")
+	if err != nil || expectRev < 1 {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "expect_rev"}, "expect_rev must be an integer >= 1"))
+		return
+	}
+	pNonce, err := requireStringField(obj, "presentation_nonce", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	chgID, err := requireStringField(obj, "challenge_id", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	confirmNonce, err := requireStringField(obj, "confirm_nonce", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	choiceTag, optID, freeText, _, commentPresent, commentText, err := parseTapV1ChoiceFields(obj)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	opProof, err := parseTapV1OperatorProof(obj["operator_proof"])
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+
+	deviceID := nodeShortName(ident.Device)
+	isExclusive := tapCfg.isExclusiveNonAgentDevice(deviceID)
+	ingress := waitauthority.IngressContext{
+		Authenticated:              true,
+		PrincipalID:                "tap:" + deviceID,
+		LookupEntitled:             true,
+		OperatorDiagnosticEntitled: isExclusive,
+		IngressMechanism:           waitauthority.MechTap,
+		OperatorChannelID:          deviceID,
+		RemoteDeviceID:             deviceID,
+		RemoteTailnetWhoisMatched:  true,
+		RemoteFC2SelfHostExcluded:  true,
+	}
+	if opProof != nil {
+		ingress.IngressMechanism = waitauthority.MechOperatorSigner
+		ingress.OperatorChannelID = opProof.OperatorChannelID
+		if !isExclusive {
+			ingress.OperatorDiagnosticEntitled = false
+		}
+	}
+
+	// Pre-lookup shared-device enforcement (G8f-1): shared remote allowlisted
+	// devices lacking Mechanism A proof fail closed at ApplyWait BEFORE any
+	// protected lookup (protected_lookups == 0).
+	if !isExclusive && opProof == nil {
+		_, perr := s.v1Authority.CommitHumanChoice(r.Context(), waitauthority.CommitHumanChoiceRequest{
+			FenceTerm:      s.v1FenceTerm,
+			Ingress:        ingress,
+			DecisionID:     id,
+			Rev:            expectRev,
+			ChallengeID:    chgID,
+			ConfirmNonce:   confirmNonce,
+			Disposition:    "answer",
+			ChoiceTag:      choiceTag,
+			OptionID:       optID,
+			FreeText:       freeText,
+			CommentPresent: commentPresent,
+			CommentText:    commentText,
+		})
+		writeTapV1QMPError(w, qmpErrFromAuthority(perr))
+		return
+	}
+
+	// Scoped idempotency check (after live auth and shared-device custody).
+	lineage, _ := s.v1ResolveLineage()
+	if snap := s.v1Authority.Store().Snapshot(); snap != nil && snap.Meta.HistoryLineage != "" {
+		lineage = snap.Meta.HistoryLineage
+	}
+	reqDigest, derr := workCanonicalPayloadDigest(struct {
+		DecisionID     string  `json:"decision_id"`
+		ExpectRev      int     `json:"expect_rev"`
+		ChallengeID    string  `json:"challenge_id"`
+		ChoiceTag      string  `json:"choice_tag"`
+		OptionID       *string `json:"option_id"`
+		FreeText       *string `json:"free_text"`
+		CommentPresent bool    `json:"comment_present"`
+		CommentText    *string `json:"comment_text"`
+	}{
+		DecisionID:     id,
+		ExpectRev:      expectRev,
+		ChallengeID:    chgID,
+		ChoiceTag:      choiceTag,
+		OptionID:       optID,
+		FreeText:       freeText,
+		CommentPresent: commentPresent,
+		CommentText:    commentText,
+	})
+	if derr != nil {
+		writeTapV1QMPError(w, qmpErr(qmpUnavailable, nil, "could not hash request payload"))
+		return
+	}
+	idemHash := waitauthority.HashIdempotencyKey(lineage, "tap:"+deviceID, qmpFamilyDecisionAnswer, idemKey)
+	s.v1T2bMu.Lock()
+	existing, hasIdem := s.v1AnswerIdem[idemHash]
+	s.v1T2bMu.Unlock()
+	if hasIdem {
+		if existing.RequestDigest != reqDigest {
+			writeTapV1QMPError(w, qmpErr(qmpKeyConflict, map[string]any{
+				"family": qmpFamilyDecisionAnswer,
+				"key":    idemKey,
+			}, "idempotency_key %q was already used for a different decision answer request", idemKey))
+			return
+		}
+		writeTapV1Headers(w, "application/json; charset=utf-8")
+		w.WriteHeader(existing.Status)
+		_, _ = w.Write(existing.Body)
+		return
+	}
+
+	pRec, found := s.lookupPresentationNonce(pNonce)
+	if !found || pRec.DecisionID != id || pRec.DeviceID != deviceID {
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"operation_scope": string(waitauthority.ScopeHumanChoice),
+			"reason":          "presentation_nonce_invalid",
+		}, "presentation_nonce is invalid or does not match this device and decision"))
+		return
+	}
+
+	if _, latestDec, lerr := s.v1AuthoritativeDecision(r.Context(), id); lerr == nil && latestDec != nil && latestDec.Rev != expectRev {
+		writeTapV1QMPError(w, qmpErr(qmpDecisionRevised, map[string]any{
+			"decision_id":           id,
+			"expect_rev":            expectRev,
+			"current_rev":           latestDec.Rev,
+			"authorization_changed": false,
+		}, "decision %s moved to revision %d (expected %d)", id, latestDec.Rev, expectRev))
+		return
+	}
+
+	// Enforce 5m action confirmation expiry (strict now < action_expires_at)
+	// via ApplyWait FIRST so exact 5m equality and 6m expiry report action
+	// confirmation expiry independently of the 15m presentation window.
+	now := s.now().UTC()
+	resp, perr := s.v1Authority.CommitHumanChoice(r.Context(), waitauthority.CommitHumanChoiceRequest{
+		FenceTerm:      s.v1FenceTerm,
+		Ingress:        ingress,
+		DecisionID:     id,
+		Rev:            expectRev,
+		ChallengeID:    chgID,
+		ConfirmNonce:   confirmNonce,
+		Disposition:    "answer",
+		ChoiceTag:      choiceTag,
+		OptionID:       optID,
+		FreeText:       freeText,
+		CommentPresent: commentPresent,
+		CommentText:    commentText,
+		OperatorProof:  opProof,
+	})
+	if perr != nil {
+		if perr.Code != waitauthority.CodeNonceExpired && !waitauthority.IsBeforeCutoff(now, pRec.ExpiresAt) && isExclusive {
+			writeTapV1QMPError(w, qmpErr(qmpNonceExpired, map[string]any{
+				"operation_scope":               string(waitauthority.ScopeHumanChoice),
+				"expired_token":                 "presentation_nonce",
+				"decision_id":                   id,
+				"rev":                           expectRev,
+				"presentation_nonce_expires_at": pRec.ExpiresAt.UTC().Format(time.RFC3339),
+				"checked_at":                    now.Format(time.RFC3339),
+			}, "presentation_nonce expired at %s", pRec.ExpiresAt.UTC().Format(time.RFC3339)))
+			return
+		}
+		writeTapV1QMPError(w, qmpErrFromAuthority(perr))
+		return
+	}
+
+	payload := resp.WireResponse
+	if payload == nil {
+		payload = resp.StoredRecord
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(payload); err != nil {
+		writeTapV1QMPError(w, qmpErr(qmpUnavailable, nil, "could not encode answer response"))
+		return
+	}
+	s.v1T2bMu.Lock()
+	if s.v1AnswerIdem == nil {
+		s.v1AnswerIdem = map[string]v1T2bIdemRecord{}
+	}
+	s.v1AnswerIdem[idemHash] = v1T2bIdemRecord{
+		RequestDigest: reqDigest,
+		Status:        http.StatusOK,
+		Body:          append([]byte(nil), buf.Bytes()...),
+	}
+	s.v1T2bMu.Unlock()
+
+	writeTapV1Headers(w, "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }

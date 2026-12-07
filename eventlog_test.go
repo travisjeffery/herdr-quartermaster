@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1747,9 +1749,17 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		eventLogMaxFileBytes = 512
 		eventLogMaxArchives = 1
 		evictScope := CursorScope{PrincipalID: "worker:task-cl", Bead: "task-cl", Projection: "worker", StreamKind: cursorStreamEvents, Sort: "seq_asc"}
+		evictDone := make(chan struct{})
+		evictStop := make(chan struct{})
 		go func() {
+			defer close(evictDone)
 			time.Sleep(25 * time.Millisecond)
 			for i := 0; i < 30; i++ {
+				select {
+				case <-evictStop:
+					return
+				default:
+				}
 				_, _ = eventLogAppend(qmpEvent{
 					Kind: qmpEventSignalSet, At: t0.Add(time.Duration(i+1) * time.Second),
 					Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-other"},
@@ -1763,6 +1773,8 @@ func TestEventLogReviewRegressions(t *testing.T) {
 			FromLatest: true,
 			Now:        t0,
 		}, 2*time.Second, nil)
+		close(evictStop)
+		<-evictDone
 		if qe, ok := asQMPError(ferr); !ok || qe.Code != qmpCursorExpired || qe.Details["resnapshot_required"] != true {
 			t.Fatalf("mid-wait retention floor eviction got %v, want 410 cursor_expired", ferr)
 		}
@@ -1802,4 +1814,263 @@ func TestEventLogReviewRegressions(t *testing.T) {
 			t.Fatalf("ScopedEvent JSON leaked unexported seq: %s", raw)
 		}
 	})
+}
+
+func TestV2AuthB_StageEG4cCursorContinuation42To43AndNegatives(t *testing.T) {
+	setupEventLogTestEnv(t)
+
+	// Offline synthetic test-vector key (never used in production).
+	keyArr := sha256.Sum256([]byte("qm-v8-offline-synthetic-cursor-test-key-not-live"))
+	key := keyArr[:]
+	if gotHex := hex.EncodeToString(key); gotHex != "9ac57ecae86c8806528c228bd517876743584ebb8a179ea69e25cbc83fbcb012" {
+		t.Fatalf("synthetic key hex = %s", gotHex)
+	}
+
+	const (
+		g4cSinceCursor = "cur1.l9JytyD2yb6uWs4xKO9aV1eg9bKzAphJG_jC4VHnWvHDI4wxv2b23uX_ajgCnFUw8N0KxEl71qZO5qmFKnDDySMFXz5Duj5_cve9h7kEQAoMGBmXTPG9yafJX9TlJAcEnlMHz5r37Qscvl5Vvdo5iGb-ej9WlvWFoKP8aPsZZr8okL6de-Oty0lShmUaaZ_QsZ_k71RZ844rU5x8fFKwMP9LUc1L3nsrzl1gJ0wVhZpXLNIiFaZRmlbRzhrFISpphof2m_GTyxsG4f8CHVr66X9eymCDt-PPxjjbNnxs6_pvyyxgPFBzn0lnUqbzna14ZGZDH_-bZnyOxBY2C14cYMjZ0EAIybgIDBjkK_SrM9bl1fsMqTtp2eXM1pzrtLqgFPQE0MuWuNTtYHmH5FTdhm-dVMPc30KPWM-rvYztuZaBVNbbWipjor8elq0etK4-Zr21wZcHLp6_aJqaxRPfsUCtxhKIIQHn58u9MD2cUe-bG0kd"
+		g4cNextCursor  = "cur1.Z4Dc4FjAMs1GXULolbKyEIjwgJ1thabziRSvN_pdKqp-Z9yORRzPYu-LSNcHClbCctbaGCEyEzjxf_dgD7vQT552J7e6emJSSha-8cYLR_hK_GTwWuvw30aTSE6bcaXclqA7-IoC538KzGhh0uwF1PH-r41Q1FG8amSWK2HnHR6HnRxZnHbBjQE2Py5vobhehd8-DmYVzroIVu7q_eD3y1zxTx6YdfX_eWBFc5W4HNdnSpu811al5-GvCbDH2ytW2oVRQzB0T7fuRJPwWsMgDsXCggkGhn2Rn35G95KNf-obgQP3xyYfqgpAtMrDy_8kT5kYpuAAd4mlOYpLcL7MDzAibWlTtT_8eyMkS7ArhMxXVnKLkOaDWwefNnk9p3Nc-aZ4pMUHY6ERKL4H-cz846-oYd61gCjyiIiuTg_xwHQ16yMLoj6etw3BHEmIoMGuGhQXfc5FzrgrwfN9wnSYA33LAeCGtqkfhrnyg-z2KDZJgcMG"
+		g4cEvtPos      = "cur1.wZY6hIrtThl7YDKCTxbLs7JLTv_cX9-KUy8kKiFLpMdtU9UB71huNa81PIV91Q_QusiYkmtA_TCb3E2mr77yhtqpYSGHszXL1CCoxL5t8CDvYqtG5MCCvfMekTz16CrhifnfMXt1Krh8_ohO1FYC_lq4lyM42yO_GZpLYI_HhrDkcyWDSG7aqCEkWHYVipH3J-1FbhW4X-dZ9A70sF9YuJf4-u0utyfxSTjVsPRiS2A4liBFaUpmCO-0-nhdxYIxphfsIJsyWLFfgEYe3pafD83B5gxBTDq7DXOv0g1kvUu_ifAZwB55PVNbpIUHM6TJZ1PZp2kc_WgNzokazHaH3ykeucHBkNuWpTUCvMtQwqBaBiXw9JNwqzmiPm7s3F_RsJ3C_ObwUlPju2NXQl-mZVuoBBJMIaO25yeuOgfoEqzRv4uzP8CtU89deoG7-9FTr5GZYhK-8YwJw9IJMPSkMl6LXxlzruw8TrI_miEKjHiiKl-U"
+		g1AsOfPos      = "cur1.us7bl8Yl0TNG-w_4wQRZ5J_JIgOFhGBgR2BI5Tboqgl7b5SPjB3MosTSGvjaCRg_vkCEJAXPSETaaoVSHJPOXlTOfqyLwSSRPTIGw_I8EMt8oKyfJRwioxDdFezaOTa0aq84uQQo_kBtMQdymPK0NghBUqpW_nvWvBrI88SK9Mcdru2PQze_0vfmwMN2DinK1h22HgfYQRGHJ5c9E7t3A7CJ_rb_oHBGgPR1UiFeMBfwr_CagNiNsV0EfmCoT4x0vpXqqr7pskM9SoCRNRT9xW3E2vCmWTCqbhlZDhT9sP3sS9IeLluTzDebgQUKPEaQw8qtQaDAtONnBy-RT50PxSWAdvHkaclvUD25Q4MMoK4L7Cw_vpFnluj6OEm15MHWbDQJiDRQDGG5bRBmKVmA2Ecm17mWChAtuDAQGS11EQR8UI3h_8zDg5-58JM-ac-R59aDatcU6IvUGaCdpn6NzCCpi3Aa3JJvBAL4jQT1NVKorcni2ZZQBhmWrnIlCKu0pURF3kfUfVJUnh9I"
+		g2AsOfPos      = "cur1.lwbGhebRdv7YjXTH_FkoiG52sdbDa0li3x5cNvqQ6GPsmDVx53PSTVHKSKMzmV8dSUTlbk2m_MvNrWSRUQD6PtAaMpI_xVi2cUtbO3aFEMH_GXoV7iDomXRF1C9cD4bcQzXCepgVUV9wYONW_KSHfmS-EEMKMDAzyguFnB8BmfChFCOjmrW1wCX0L-C-qAQ9FwkLRbfJTp5ygW0h_ysmv2NYa0PKL4jqbhCcq8SRnqty72ZD199aZ-8yqYJerG2FoJquLsh1-EiU4F0pxHrcG6IgvAuzjohd179JKhazAfj3-ty7OU4ANuQhjmmPVCCkr7fnB3tNGHuOEWZplmXMVOpV-gbTqsUt-5wqCxH2gnLUU1qaOGoQtbCI7ysAfbYxGmpcYI855TP8xILE3E3cxIA-2y6xcJ7KgW8sX0tuTxA3dKEq6XNtqICYLSWGGJn_KLdJzzoIi32feS2yj4GqbiP2-MN1qNoM-sWfVWkukSMAB2aoMTZBzMeOKuu6adHt6bd7-BncfNjAfGhm"
+	)
+
+	// 1. All 5 frozen tokens satisfy single-period Stage E cur1.<base64url> syntax.
+	for name, tok := range map[string]string{
+		"G4c.since_cursor":       g4cSinceCursor,
+		"G4c.next_cursor":        g4cNextCursor,
+		"G4c.events[0].position": g4cEvtPos,
+		"G1.as_of.position":      g1AsOfPos,
+		"G2.as_of.position":      g2AsOfPos,
+	} {
+		if !stageECursorRE.MatchString(tok) || strings.Count(tok, ".") != 1 {
+			t.Fatalf("frozen token %s failed single-period cur1.<base64url> check", name)
+		}
+	}
+
+	g4cScope := CursorScope{
+		PrincipalID:   "local:operator",
+		RevocationGen: "rgen-1",
+		Audience:      "",
+		Bead:          "work-0142",
+		Projection:    "minimal",
+		StreamKind:    cursorStreamEvents,
+		Sort:          "seq_asc",
+		FilterHash:    EventFilter{Bead: "work-0142"}.filterHash(),
+	}
+	if g4cScope.FilterHash != "f86332a141feb147d4cce8dce4320079944367c86fb55c55070d4dff7a0f5a3d" {
+		t.Fatalf("G4c FilterHash = %s", g4cScope.FilterHash)
+	}
+	if g4cScope.principalScopeHash() != "691e234963f4d2d6c5e5d35c50c0fd367648be08524e6ee1ef0b16cbda57e636" {
+		t.Fatalf("G4c PSH = %s", g4cScope.principalScopeHash())
+	}
+	g4cBounds := EventCursorBounds{
+		Lineage:   "inst-auth-0000000000000001",
+		Epoch:     "ep-v2-1",
+		FloorSeq:  1,
+		HighWater: 42,
+	}
+	now42 := time.Date(2026, 12, 6, 2, 22, 0, 0, time.UTC)
+
+	// Unmodified openEventCursor accepts G4c since/next/event tokens.
+	pSince, err := openEventCursor(key, g4cSinceCursor, g4cScope, g4cBounds, now42)
+	if err != nil || pSince.LastPos != 41 {
+		t.Fatalf("openEventCursor(G4c.since_cursor) = (%+v, %v), want LastPos=41", pSince, err)
+	}
+	pNext, err := openEventCursor(key, g4cNextCursor, g4cScope, g4cBounds, now42)
+	if err != nil || pNext.LastPos != 42 || pNext.LastKey != "evt-9f2a4c6e8b0d" {
+		t.Fatalf("openEventCursor(G4c.next_cursor) = (%+v, %v), want LastPos=42 key=evt-9f2a4c6e8b0d", pNext, err)
+	}
+	pEvt, err := openEventCursor(key, g4cEvtPos, g4cScope, g4cBounds, now42)
+	if err != nil || pEvt.LastPos != 42 || pEvt.LastKey != "evt-9f2a4c6e8b0d" {
+		t.Fatalf("openEventCursor(G4c.events[0].position) = (%+v, %v), want LastPos=42", pEvt, err)
+	}
+
+	// Unmodified openEventCursor accepts G1 and G2 as_of.position tokens.
+	runsScope := CursorScope{
+		PrincipalID:   "local:operator",
+		RevocationGen: "rgen-1",
+		Bead:          "work-0142",
+		Projection:    "full",
+		StreamKind:    cursorStreamRuns,
+		Sort:          "created_at_asc",
+		FilterHash:    EventFilter{Bead: "work-0142"}.filterHash(),
+	}
+	runsBounds := EventCursorBounds{
+		Lineage:   "inst-auth-0000000000000001",
+		Epoch:     "ep-v2-1",
+		FloorSeq:  1,
+		HighWater: 100,
+	}
+	if _, err := openEventCursor(key, g1AsOfPos, runsScope, runsBounds, time.Date(2026, 12, 6, 10, 56, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("openEventCursor(G1.as_of.position): %v", err)
+	}
+	if _, err := openEventCursor(key, g2AsOfPos, runsScope, runsBounds, time.Date(2026, 12, 6, 10, 57, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("openEventCursor(G2.as_of.position): %v", err)
+	}
+
+	// 2. End-to-end pollEventLogScoped 42 -> 43 continuation with zero omissions and zero duplicates.
+	if err := os.MkdirAll(eventsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(eventCursorKeyPath(), key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	metaBytes, _ := json.Marshal(eventLogMeta{
+		V:              qmpVersion,
+		Lineage:        "inst-auth-0000000000000001",
+		Epoch:          "ep-v2-1",
+		ActiveFirstSeq: 1,
+		FloorSeq:       1,
+		LatestSeq:      42,
+	})
+	if err := os.WriteFile(eventLogMetaPath(), append(metaBytes, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	for seq := int64(1); seq <= 41; seq++ {
+		ev := qmpEvent{
+			V:       qmpVersion,
+			Seq:     seq,
+			ID:      fmt.Sprintf("evt-%012x", seq),
+			Kind:    qmpEventSignalSet,
+			At:      now42.Add(-time.Duration(42-seq) * time.Second),
+			Subject: qmpSubject{Bead: "work-0142"},
+			Text:    fmt.Sprintf("prior-%d", seq),
+		}
+		line, _ := json.Marshal(ev)
+		logBuf.Write(line)
+		logBuf.WriteByte('\n')
+	}
+	ev42 := qmpEvent{
+		V:    qmpVersion,
+		Seq:  42,
+		ID:   "evt-9f2a4c6e8b0d",
+		Kind: qmpEventRunRefused,
+		At:   now42,
+		Subject: qmpSubject{
+			Bead: "work-0142",
+			Run:  "run-v-2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df",
+		},
+		Data: json.RawMessage(`{"refusal_code":"unsupported_authority","reason":"delegated_close_disabled","required_gate":"D1"}`),
+	}
+	line42, _ := json.Marshal(ev42)
+	logBuf.Write(line42)
+	logBuf.WriteByte('\n')
+	if err := os.WriteFile(eventLogPath(), logBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	page42, err := pollEventLogScoped(ScopedEventPollRequest{
+		Scope:  g4cScope,
+		Cursor: g4cSinceCursor,
+		Key:    key,
+		Now:    now42,
+	})
+	if err != nil {
+		t.Fatalf("pollEventLogScoped(G4c.since_cursor): %v", err)
+	}
+	if len(page42.Events) != 1 || page42.Events[0].ID != "evt-9f2a4c6e8b0d" || page42.Events[0].Kind != qmpEventRunRefused || page42.Events[0].eventSeq() != 42 {
+		t.Fatalf("page42 = %+v, want ONLY seq 42 evt-9f2a4c6e8b0d", page42)
+	}
+
+	// Append seq 43 and resume from frozen G4c.next_cursor -> ONLY seq 43 returned.
+	ev43, err := eventLogAppend(qmpEvent{
+		Kind:    qmpEventSignalSet,
+		At:      now42.Add(time.Second),
+		Subject: qmpSubject{Bead: "work-0142"},
+		Text:    "post-42-continuation",
+	})
+	if err != nil {
+		t.Fatalf("append seq 43: %v", err)
+	}
+	if ev43.Seq != 43 {
+		t.Fatalf("appended seq = %d, want 43", ev43.Seq)
+	}
+	page43, err := pollEventLogScoped(ScopedEventPollRequest{
+		Scope:  g4cScope,
+		Cursor: g4cNextCursor,
+		Key:    key,
+		Now:    now42.Add(2 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("pollEventLogScoped(G4c.next_cursor): %v", err)
+	}
+	if len(page43.Events) != 1 || page43.Events[0].eventSeq() != 43 || page43.Events[0].Text != "post-42-continuation" {
+		t.Fatalf("page43 = %+v, want ONLY seq 43", page43)
+	}
+
+	// 3. Exhaustive negative cases in exact Stage E security order.
+	assertErr := func(name string, err error, wantCode qmpCode, wantStatus int, wantResnapshot bool) {
+		t.Helper()
+		qe, ok := asQMPError(err)
+		if !ok || qe.Code != wantCode || qe.HTTPStatus() != wantStatus {
+			t.Fatalf("%s: got %v, want %d %s", name, err, wantStatus, wantCode)
+		}
+		if wantResnapshot && qe.Details["resnapshot_required"] != true {
+			t.Fatalf("%s: missing resnapshot_required=true in %+v", name, qe.Details)
+		}
+	}
+
+	// Two-period cursor rejected with 400 cursor_invalid.
+	_, err = openEventCursor(key, "cur1.authv2.abc", g4cScope, g4cBounds, now42)
+	assertErr("two-period cursor", err, qmpCursorInvalid, http.StatusBadRequest, false)
+
+	// 1-bit tamper rejected with 400 cursor_invalid.
+	tampered := []byte(g4cSinceCursor)
+	if tampered[len(tampered)-1] == 'A' {
+		tampered[len(tampered)-1] = 'B'
+	} else {
+		tampered[len(tampered)-1] = 'A'
+	}
+	_, err = openEventCursor(key, string(tampered), g4cScope, g4cBounds, now42)
+	assertErr("1-bit tampered cursor", err, qmpCursorInvalid, http.StatusBadRequest, false)
+
+	// Foreign principal EVEN WHEN EXPIRED -> 403 not_authorized (zero cross-scope expiry oracle).
+	foreignScope := g4cScope
+	foreignScope.PrincipalID = "device:other-phone"
+	_, err = openEventCursor(key, g4cSinceCursor, foreignScope, g4cBounds, pSince.ExpiresAt.Add(time.Hour))
+	assertErr("foreign principal even when expired", err, qmpNotAuthorized, http.StatusForbidden, false)
+
+	// Bumped revocation generation EVEN WHEN EXPIRED -> 403 not_authorized.
+	revokedScope := g4cScope
+	revokedScope.RevocationGen = "rgen-2"
+	_, err = openEventCursor(key, g4cSinceCursor, revokedScope, g4cBounds, pSince.ExpiresAt.Add(time.Hour))
+	assertErr("bumped revocation gen even when expired", err, qmpNotAuthorized, http.StatusForbidden, false)
+
+	// Mismatched filter/sort/projection/stream -> 400 cursor_invalid.
+	for name, mutate := range map[string]func(*CursorScope){
+		"filter mismatch": func(s *CursorScope) {
+			s.FilterHash = "0000000000000000000000000000000000000000000000000000000000000000"
+		},
+		"sort mismatch":       func(s *CursorScope) { s.Sort = "seq_desc" },
+		"projection mismatch": func(s *CursorScope) { s.Projection = "full" },
+		"stream mismatch":     func(s *CursorScope) { s.StreamKind = cursorStreamRuns },
+	} {
+		s := g4cScope
+		mutate(&s)
+		_, err = openEventCursor(key, g4cSinceCursor, s, g4cBounds, now42)
+		assertErr(name, err, qmpCursorInvalid, http.StatusBadRequest, false)
+	}
+
+	// Exact equality now == exp -> 410 cursor_expired + resnapshot_required.
+	_, err = openEventCursor(key, g4cSinceCursor, g4cScope, g4cBounds, pSince.ExpiresAt)
+	assertErr("exact equality now == exp", err, qmpCursorExpired, http.StatusGone, true)
+
+	// Retention floor eviction -> 410 cursor_expired + resnapshot_required.
+	evictedBounds := g4cBounds
+	evictedBounds.FloorSeq = 43
+	evictedBounds.HighWater = 43
+	_, err = openEventCursor(key, g4cSinceCursor, g4cScope, evictedBounds, now42)
+	assertErr("retention floor eviction", err, qmpCursorExpired, http.StatusGone, true)
+
+	// Wrong epoch / lineage -> 410 cursor_expired + resnapshot_required.
+	badEpoch := g4cBounds
+	badEpoch.Epoch = "ep-v2-2"
+	_, err = openEventCursor(key, g4cSinceCursor, g4cScope, badEpoch, now42)
+	assertErr("wrong epoch", err, qmpCursorExpired, http.StatusGone, true)
+
+	badLineage := g4cBounds
+	badLineage.Lineage = "inst-auth-9999999999999999"
+	_, err = openEventCursor(key, g4cSinceCursor, g4cScope, badLineage, now42)
+	assertErr("wrong lineage", err, qmpCursorExpired, http.StatusGone, true)
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"maps"
@@ -16,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
@@ -162,14 +164,23 @@ func askBoardCoordinator(cfg Config, listAgents func() ([]Agent, error), send fu
 
 // completeBoardRun records a completed RUN: command as RAN: on the bead,
 // returns the bead to in_progress, and prompts an idle worker to continue.
+// Blank results are rejected (never defaulted to "ok"); in authoritative_v2
+// mode, raw local RAN: writes fail closed unless routed through ApplyWait with
+// storage-verified human_command_report provenance.
 func completeBoardRun(env promptEnv, id, command, result string) (string, error) {
-	b, err := env.show(id)
-	if err != nil {
-		return "", err
+	if env.cfg.isAuthoritativeV2() {
+		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanCommandReport)
 	}
 	res := strings.TrimSpace(result)
 	if res == "" {
-		res = "ok"
+		return "", qmpErr(qmpInvalidRequest, map[string]any{
+			"field":  "result",
+			"reason": "empty_ran_result",
+		}, "RAN result is required (blank result does not default to ok)")
+	}
+	b, err := env.show(id)
+	if err != nil {
+		return "", err
 	}
 	note := fmt.Sprintf("RAN: %s → %s", command, res)
 	if err := env.note(id, note); err != nil {
@@ -196,6 +207,92 @@ func completeBoardRun(env promptEnv, id, command, result string) (string, error)
 		return msg + " (prompting worker failed: " + err.Error() + ")", nil
 	}
 	return msg + "; prompted worker", nil
+}
+
+// boardAnswerNeedsMeAuthoritative wires TUI board needs_me choices (option,
+// option+comment verbatim, or free text) through ApplyWait human_choice.
+func boardAnswerNeedsMeAuthoritative(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	mirrorEnv *promptEnv,
+	req AuthoritativeChoiceRequest,
+) (*waitauthority.CommitHumanChoiceResponse, error) {
+	if auth != nil && auth.Via == "" {
+		cp := *auth
+		cp.Via = "board"
+		auth = &cp
+	}
+	return answerNeedsMeAuthoritative(ctx, auth, mirrorEnv, req)
+}
+
+// boardSupersedeAuthoritative wires TUI board supersede dispositions through
+// ApplyWait human_choice.
+func boardSupersedeAuthoritative(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	req AuthoritativeSupersedeRequest,
+) (*waitauthority.CommitHumanChoiceResponse, error) {
+	return supersedeDecisionAuthoritative(ctx, auth, req)
+}
+
+// boardWithdrawAuthoritative wires TUI board withdrawal dispositions through
+// ApplyWait human_choice.
+func boardWithdrawAuthoritative(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	req AuthoritativeWithdrawRequest,
+) (*waitauthority.CommitHumanChoiceResponse, error) {
+	return withdrawDecisionAuthoritative(ctx, auth, req)
+}
+
+// boardCompleteRunAuthoritative wires TUI board RAN: reports through ApplyWait
+// human_command_report without blank-to-"ok" defaulting.
+func boardCompleteRunAuthoritative(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	mirrorEnv *promptEnv,
+	req AuthoritativeCommandReportRequest,
+) (*waitauthority.CommitCommandReportResponse, error) {
+	return reportCommandAuthoritative(ctx, auth, mirrorEnv, req)
+}
+
+// boardBulkCloseItemResult captures the per-bead outcome of an authoritative
+// single, marked bulk, or GC board close.
+type boardBulkCloseItemResult struct {
+	BeadID   string
+	Response *waitauthority.CloseBeadResponse
+	Err      error
+}
+
+// boardBulkCloseAuthoritative closes one or more beads (single, marked bulk,
+// or GC board close) via ApplyWait human_eval. Every bead MUST supply its own
+// distinct per-bead (eval_challenge_id, eval_nonce) and separate-custody
+// capability proof; reusing bead 1's capability/nonce on bead 2 fails closed.
+func boardBulkCloseAuthoritative(
+	ctx context.Context,
+	auth *AuthoritativeIngress,
+	reqs []AuthoritativeCloseRequest,
+) ([]boardBulkCloseItemResult, error) {
+	results := make([]boardBulkCloseItemResult, 0, len(reqs))
+	var firstErr error
+	for _, req := range reqs {
+		if req.Mode == "" {
+			req.Mode = waitauthority.CloseModeDirectHumanEval
+		}
+		if req.WriterKind == "" {
+			req.WriterKind = "operator"
+		}
+		resp, err := closeBeadAuthoritative(ctx, auth, req)
+		results = append(results, boardBulkCloseItemResult{
+			BeadID:   req.BeadID,
+			Response: resp,
+			Err:      err,
+		})
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return results, firstErr
 }
 
 func liveBoardEnv(cfg Config, h Herdr) boardEnv {
@@ -237,6 +334,9 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return answerPromptVia(pEnv, id, choice, expect, cfg.operatorName(), -1, "board")
 		},
 		answerNeedsMe: func(id, choice, text, expect string) (string, error) {
+			if cfg.isAuthoritativeV2() {
+				return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
+			}
 			return answerNeedsMeTextVia(pEnv, id, choice, text, expect, "board")
 		},
 		completeRun: func(id, command, result string) (string, error) {
@@ -262,6 +362,9 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return err
 		},
 		close: func(id, reason string) error {
+			if cfg.isAuthoritativeV2() {
+				return authorityUnprovisionedErr(waitauthority.ScopeHumanEval)
+			}
 			return closeBead(cfg, liveCloseEnv(cfg), id, reason, cfg.operatorName(), io.Discard)
 		},
 		child: func(parent Bead, title string) (string, error) {

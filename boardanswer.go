@@ -365,9 +365,11 @@ func (m *board) answerKey(k string) []cmd {
 				return nil
 			}
 			id, runCmd, fromQueue := a.beadID, a.runCmd, a.fromQueue
-			m.ask = &ask{prompt: "RAN result for " + id + " (enter for ok): ", text: true, allowEmpty: true, then: func(res string) []cmd {
-				if strings.TrimSpace(res) == "" {
-					res = "ok"
+			m.ask = &ask{prompt: "RAN result for " + id + ": ", text: true, then: func(res string) []cmd {
+				res = strings.TrimSpace(res)
+				if res == "" {
+					m.status = "RAN result is required (blank does not default to ok)"
+					return nil
 				}
 				m.ask = confirm(fmt.Sprintf("record RAN on %s (%s) and resume worker?", id, shortTitle(res, 36)), func() []cmd {
 					if m.guardAnswerInFlight(id) {
