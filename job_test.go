@@ -1349,41 +1349,23 @@ func TestV2AuthC_D1DelegatedCloseRefusalAnd5FrozenLegacyHistories(t *testing.T) 
 	// 1. CLI `job submit --verb CLOSE` and positional `CLOSE` unconditionally
 	// return 503 / exit 15 unsupported_authority (G4a), creating 0 job records.
 	t.Run("job submit CLOSE unconditionally refused 503 with 0 records", func(t *testing.T) {
-		stateDir := t.TempDir()
-		t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
 		for _, tc := range []struct {
-			name string
-			args []string
+			name   string
+			args   []string
+			asJSON bool
 		}{
-			{"flag_verb_close", []string{"--verb", "CLOSE", "--why", "done", "--json", "--", "work-0142"}},
-			{"positional_close", []string{"--why", "done", "--json", "--", "CLOSE", "work-0142"}},
+			{"flag_verb_close_json", []string{"--verb", "CLOSE", "--why", "done", "--key", "close-flag-json", "--json", "work-0142"}, true},
+			{"flag_verb_close_sep_json", []string{"--verb", "CLOSE", "--why", "done", "--json", "--", "work-0142"}, true},
+			{"positional_close_json", []string{"--why", "done", "--json", "--", "CLOSE", "work-0142"}, true},
+			{"flag_verb_close_text", []string{"--verb", "CLOSE", "--why", "done", "--key", "close-flag-text", "work-0142"}, false},
+			{"positional_close_text", []string{"--why", "done", "--", "CLOSE", "work-0142"}, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				stateDir := t.TempDir()
+				t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
 				var out bytes.Buffer
 				err := jobSubmitCmd(tc.args, func() time.Time { return base }, &out)
-				var perr *waitauthority.ProtocolError
-				if !errors.As(err, &perr) {
-					t.Fatalf("expected *waitauthority.ProtocolError, got %T (%v)", err, err)
-				}
-				if perr.Code != waitauthority.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable || perr.ExitCode() != waitauthority.ExitUnavailable {
-					t.Fatalf("unexpected error code/status/exit: %+v (%d/%d)", perr, perr.HTTPStatus(), perr.ExitCode())
-				}
-				var env struct {
-					V     int `json:"v"`
-					Error struct {
-						Code    string         `json:"code"`
-						Details map[string]any `json:"details"`
-					} `json:"error"`
-				}
-				if jerr := json.Unmarshal(out.Bytes(), &env); jerr != nil {
-					t.Fatalf("expected valid G4a JSON error, got %q: %v", out.String(), jerr)
-				}
-				if env.Error.Code != "unsupported_authority" || env.Error.Details["verb"] != "CLOSE" || env.Error.Details["reason"] != "delegated_close_disabled" || env.Error.Details["required_gate"] != "D1" {
-					t.Fatalf("unexpected G4a envelope: %+v", env)
-				}
-				if specs, _ := listJobSpecs(); len(specs) != 0 {
-					t.Fatalf("delegated CLOSE submit must create 0 job records, got %d", len(specs))
-				}
+				assertJobSubmitCloseRefusal(t, stateDir, tc.asJSON, err, out.Bytes())
 			})
 		}
 	})
@@ -1963,4 +1945,147 @@ func TestV2AuthC_JobH1MergeFencingInDoubtAndH3Cancel(t *testing.T) {
 			t.Fatalf("dispatch reconcilePendingJob failed: v=%+v err=%v sends=%d probes=%d", doneDisp, derr, dispSink.SendCount(), dispSink.ProbeCount())
 		}
 	})
+}
+
+func assertDelegatedCloseDetails(t *testing.T, details map[string]any, zeroVal any) {
+	t.Helper()
+	want := map[string]any{
+		"verb":              "CLOSE",
+		"reason":            "delegated_close_disabled",
+		"required_stage":    "V2-Auth",
+		"required_gate":     "D1",
+		"exempt_admissions": zeroVal,
+		"close_admissions":  zeroVal,
+		"task_state":        "open",
+	}
+	for k, wv := range want {
+		if got := details[k]; got != wv {
+			t.Fatalf("details[%q] = %#v, want %#v (all=%+v)", k, got, wv, details)
+		}
+	}
+}
+
+func assertDelegatedCloseEnvelopeJSON(t *testing.T, raw []byte) {
+	t.Helper()
+	var env struct {
+		V     int `json:"v"`
+		Error struct {
+			Code      string         `json:"code"`
+			Message   string         `json:"message"`
+			Retryable bool           `json:"retryable"`
+			Details   map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("expected parseable JSON error envelope, got %q: %v", string(raw), err)
+	}
+	if env.V != 1 || env.Error.Code != string(qmpUnsupportedAuthority) || env.Error.Retryable || env.Error.Message == "" {
+		t.Fatalf("unexpected error envelope: %+v (raw=%s)", env, string(raw))
+	}
+	assertDelegatedCloseDetails(t, env.Error.Details, float64(0))
+}
+
+func assertJobsDirEmpty(t *testing.T, stateDir string) {
+	t.Helper()
+	jobsDir := filepath.Join(stateDir, "jobs")
+	entries, err := os.ReadDir(jobsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		t.Fatalf("readdir %s: %v", jobsDir, err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 files under %s, got %d", jobsDir, len(entries))
+	}
+}
+
+func assertJobSubmitCloseRefusal(t *testing.T, stateDir string, asJSON bool, err error, stdout []byte) {
+	t.Helper()
+	var ee *exitError
+	if !errors.As(err, &ee) {
+		t.Fatalf("expected *exitError, got %T (%v)", err, err)
+	}
+	if ee.code != qmpExitUnavailable {
+		t.Fatalf("exit code = %d, want %d", ee.code, qmpExitUnavailable)
+	}
+	if asJSON {
+		if ee.err != nil {
+			t.Fatalf("--json must return nil inner error so stderr stays empty, got %v", ee.err)
+		}
+		assertDelegatedCloseEnvelopeJSON(t, stdout)
+	} else {
+		if len(stdout) != 0 {
+			t.Fatalf("non---json must not write to stdout, got %q", string(stdout))
+		}
+		var qe *qmpError
+		if !errors.As(err, &qe) {
+			t.Fatalf("non---json expected wrapped *qmpError, got %T (%v)", err, err)
+		}
+		if qe.Code != qmpUnsupportedAuthority || qe.HTTPStatus() != http.StatusServiceUnavailable || qe.ExitCode() != qmpExitUnavailable || qe.Retryable {
+			t.Fatalf("unexpected qmpError code/status/exit/retryable: %+v (%d/%d/%v)", qe, qe.HTTPStatus(), qe.ExitCode(), qe.Retryable)
+		}
+		assertDelegatedCloseDetails(t, qe.Details, 0)
+	}
+	if specs, _ := listJobSpecs(); len(specs) != 0 {
+		t.Fatalf("delegated CLOSE submit must create 0 job records, got %d", len(specs))
+	}
+	assertJobsDirEmpty(t, stateDir)
+}
+
+func TestJobSubmitCloseCLIExitCode(t *testing.T) {
+	bin := buildTestQuartermasterBinary(t)
+
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		asJSON bool
+	}{
+		{
+			name:   "flag_verb_close_json",
+			args:   []string{"job", "submit", "--verb", "CLOSE", "--why", "done", "--key", "cli-close-flag-json", "--json", "work-0142"},
+			asJSON: true,
+		},
+		{
+			name:   "positional_close_json",
+			args:   []string{"job", "submit", "--why", "done", "--key", "cli-close-pos-json", "--json", "--", "CLOSE", "work-0142"},
+			asJSON: true,
+		},
+		{
+			name:   "flag_verb_close_text",
+			args:   []string{"job", "submit", "--verb", "CLOSE", "--why", "done", "--key", "cli-close-flag-text", "work-0142"},
+			asJSON: false,
+		},
+		{
+			name:   "positional_close_text",
+			args:   []string{"job", "submit", "--why", "done", "--key", "cli-close-pos-text", "--", "CLOSE", "work-0142"},
+			asJSON: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			stateDir := t.TempDir()
+			cwd := t.TempDir()
+			env := cleanSubprocessEnv(home, "", "QUARTERMASTER_STATE_DIR="+stateDir)
+
+			stdout, stderr, code := runSubprocess(t, bin, cwd, env, tc.args...)
+			if code != qmpExitUnavailable {
+				t.Fatalf("exit code = %d, want %d\nstdout=%q\nstderr=%q", code, qmpExitUnavailable, stdout, stderr)
+			}
+			if tc.asJSON {
+				if stderr != "" {
+					t.Fatalf("--json stderr must be empty, got %q", stderr)
+				}
+				assertDelegatedCloseEnvelopeJSON(t, []byte(stdout))
+			} else {
+				if stdout != "" {
+					t.Fatalf("non---json stdout must be empty, got %q", stdout)
+				}
+				if !strings.Contains(stderr, string(qmpUnsupportedAuthority)) {
+					t.Fatalf("non---json stderr missing %q, got %q", qmpUnsupportedAuthority, stderr)
+				}
+			}
+			assertJobsDirEmpty(t, stateDir)
+		})
+	}
 }

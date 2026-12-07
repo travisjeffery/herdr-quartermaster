@@ -3867,12 +3867,7 @@ func jobSubmitCmd(args []string, clock func() time.Time, w io.Writer) error {
 	// creating 0 job records, 0 parked Q, 0 R, and 0 close admissions.
 	if req.Verb == JobVerbClose {
 		perr := waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatusOpen)
-		if *jsonFlag {
-			if raw, merr := waitauthority.MarshalWirePretty(perr.Envelope()); merr == nil {
-				_, _ = w.Write(append(raw, '\n'))
-			}
-		}
-		return perr
+		return qmpExit(perr, *jsonFlag, w)
 	}
 	now := time.Now()
 	if clock != nil {
