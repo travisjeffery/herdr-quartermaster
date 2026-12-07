@@ -1,0 +1,3 @@
+{"at":"2026-12-06T02:19:00Z","kind":"queued","bead":"work-0142","class":-1,"level":-1,"effective_by":"coordinator"}
+{"at":"2026-12-06T02:19:05Z","kind":"claimed","bead":"work-0142","class":-1,"level":-1,"effective_by":"coordinator"}
+{"at":"2026-12-06T02:19:10Z","kind":"parked","bead":"work-0142","bead_status":"needs_me","class":3,"level":2,"target_kind":"needs_me","target_hash":"a1b2c3d4","why":"class 3 exceeds level 2"}

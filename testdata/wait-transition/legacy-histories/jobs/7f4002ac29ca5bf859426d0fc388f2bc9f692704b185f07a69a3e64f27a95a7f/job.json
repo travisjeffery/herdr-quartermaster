@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "7f4002ac29ca5bf859426d0fc388f2bc9f692704b185f07a69a3e64f27a95a7f",
+  "key": "v9-legacy-close-never-parked-canceled",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0142",
+    "why": "legacy close fixture",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:19:00Z"
+}

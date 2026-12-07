@@ -1,0 +1,81 @@
+{
+  "v": 1,
+  "kind": "run",
+  "run_id": "run-a-db0bcc462b37a6a927fb128447c5c8c2",
+  "run_kind": "verb",
+  "verb": "MERGE",
+  "installation_lineage": "inst-auth-0000000000000001",
+  "authority_grade": "authoritative_v2",
+  "state": "running",
+  "terminal": false,
+  "canceled": false,
+  "bead": "work-0142",
+  "wait": null,
+  "obligations": [],
+  "authorization": {
+    "status": "granted_attempt",
+    "mode": "human_receipt",
+    "decision_id": "dec-3e4f5a6b7c8d",
+    "receipt_id": "rcpt-88aa77bb66cc",
+    "chooser": {
+      "kind": "operator",
+      "name": "operator",
+      "attestation": {
+        "level": "device",
+        "via": "tap"
+      }
+    },
+    "executor": {
+      "kind": "coordinator",
+      "name": "coordinator",
+      "attestation": {
+        "level": "agent",
+        "via": "apply_wait"
+      }
+    },
+    "evaluator": null,
+    "evaluation_state": "not_applicable",
+    "use_until": "2026-12-06T11:00:00Z",
+    "holds": []
+  },
+  "effects": [
+    {
+      "slot_id": "slot-1",
+      "kind": "github.pr.merge",
+      "target": "https://github.com/example/service-api/pull/88",
+      "head": "3d281b0b378cf6013303f6ffa64f32467adac775",
+      "attempt": 1,
+      "receipt_id": "rcpt-88aa77bb66cc",
+      "use_until": "2026-12-06T11:00:00Z",
+      "state": "admitted",
+      "provenance": "authoritative_v2",
+      "evidence": null
+    }
+  ],
+  "close_proof": null,
+  "result": null,
+  "lineage": {
+    "parent_run_id": "run-a-1960e5d726649a4b24f6320e4451a295",
+    "root_run_id": "run-a-1960e5d726649a4b24f6320e4451a295",
+    "depth": 1,
+    "slot": "step2",
+    "trigger_decision_id": "dec-3e4f5a6b7c8d",
+    "trigger_receipt_id": "rcpt-88aa77bb66cc",
+    "trigger_slot_id": "slot-1"
+  },
+  "as_of": {
+    "store": "authoritative",
+    "position": "cur1.us7bl8Yl0TNG-w_4wQRZ5J_JIgOFhGBgR2BI5Tboqgl7b5SPjB3MosTSGvjaCRg_vkCEJAXPSETaaoVSHJPOXlTOfqyLwSSRPTIGw_I8EMt8oKyfJRwioxDdFezaOTa0aq84uQQo_kBtMQdymPK0NghBUqpW_nvWvBrI88SK9Mcdru2PQze_0vfmwMN2DinK1h22HgfYQRGHJ5c9E7t3A7CJ_rb_oHBGgPR1UiFeMBfwr_CagNiNsV0EfmCoT4x0vpXqqr7pskM9SoCRNRT9xW3E2vCmWTCqbhlZDhT9sP3sS9IeLluTzDebgQUKPEaQw8qtQaDAtONnBy-RT50PxSWAdvHkaclvUD25Q4MMoK4L7Cw_vpFnluj6OEm15MHWbDQJiDRQDGG5bRBmKVmA2Ecm17mWChAtuDAQGS11EQR8UI3h_8zDg5-58JM-ac-R59aDatcU6IvUGaCdpn6NzCCpi3Aa3JJvBAL4jQT1NVKorcni2ZZQBhmWrnIlCKu0pURF3kfUfVJUnh9I",
+    "quality": "complete",
+    "observed_at": "2026-12-06T10:56:00Z",
+    "authoritative": true,
+    "uncertainty": null
+  },
+  "created_at": "2026-12-06T10:00:00Z",
+  "updated_at": "2026-12-06T10:56:00Z",
+  "finished_at": null,
+  "redactions": [
+    "tap_tokens",
+    "host_paths"
+  ]
+}

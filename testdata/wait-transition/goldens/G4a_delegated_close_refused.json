@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "error": {
+    "code": "unsupported_authority",
+    "message": "Delegated CLOSE is unconditionally disabled under V2-Auth (D1 Option 2). Close via standalone verifier close (`quartermaster close --by worker|coordinator`) or, where separate-custody operator capability is provisioned, direct Path 1 operator evaluation.",
+    "retryable": false,
+    "details": {
+      "verb": "CLOSE",
+      "reason": "delegated_close_disabled",
+      "required_stage": "V2-Auth",
+      "required_gate": "D1",
+      "exempt_admissions": 0,
+      "close_admissions": 0,
+      "task_state": "open"
+    }
+  }
+}

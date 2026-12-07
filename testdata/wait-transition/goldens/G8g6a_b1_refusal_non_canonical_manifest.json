@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "Direct B1 supersede refused at ApplyWait: submitted successor_terms_manifest octets (1,998 B non-canonical stock-Go U+2028/U+2029-escaped representation cabf3ea0...) fail common three-way canonical raw-byte equality against canonical_json_utf8(strict_parse(received)) and frozen challenge bytes (1,992 B 8f503b55...) on chg-aabbccddeeff; nonce was NOT spent, decision remains OPEN, zero receipts and zero successor decisions were created.",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "channel_mechanism": "operator_socket",
+      "reason": "operator_proof_payload_mismatch",
+      "mismatch_case": "non_canonical_manifest_bytes",
+      "decision_id": "dec-8e9f0a1b2c3d",
+      "rev": 1,
+      "challenge_id": "chg-aabbccddeeff",
+      "submitted_manifest_byte_length": 1998,
+      "submitted_manifest_digest": "sha256:cabf3ea07a623159e25786c5e3ed544919ae4a52d2abd3d2f399fd160cdf977b",
+      "expected_manifest_byte_length": 1992,
+      "expected_manifest_digest": "sha256:8f503b55ca5e5a374726dc8673acc80e153aa4c4bc04e8435400039cb1a2b732",
+      "nonce_spent": false,
+      "decision_state": "open",
+      "receipt_count": 0,
+      "successor_created": false,
+      "close_admissions": 0
+    }
+  }
+}

@@ -1,0 +1,540 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+)
+
+func waitcutoverRepoRoot(t *testing.T) string {
+	t.Helper()
+	root := os.Getenv("WAITCUTOVER_REPO_ROOT")
+	if root == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("Getwd: %v", err)
+		}
+		root = wd
+	}
+	return root
+}
+
+func readWaitTransitionFile(t *testing.T, rel string) []byte {
+	t.Helper()
+	full := filepath.Join(waitcutoverRepoRoot(t), "testdata", "wait-transition", filepath.FromSlash(rel))
+	b, err := os.ReadFile(full)
+	if err != nil {
+		t.Fatalf("read testdata/wait-transition/%s: %v", rel, err)
+	}
+	return b
+}
+
+// TestV2AuthBridge_LegacyHistoriesAndStageE exercises REAL unmodified
+// GetRunCanonical, ListRuns, openEventCursor, and pollEventLogScoped directly
+// against the frozen fixtures in testdata/wait-transition/.
+func TestV2AuthBridge_LegacyHistoriesAndStageE(t *testing.T) {
+	const (
+		fixedLineage  = "inst-local-0000000000000001"
+		fixedInboxURL = "http://control-host.example.ts.net:8642/inbox"
+	)
+	now := time.Date(2026, 12, 6, 2, 22, 0, 0, time.UTC)
+
+	histories := []struct {
+		name      string
+		digestID  string
+		goldenRel string
+	}{
+		{"G4b-1", "2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df", "goldens/G4b1_unanswered_parked_envelope.json"},
+		{"G4b-2a", "0d5e76b05e501f7c16cc1a7fd5ea1dcd27a4ca7375bac24537fddb8c6e4fa19b", "goldens/G4b2a_answered_nonterminal_envelope.json"},
+		{"G4b-2b", "69b852cc62e35603367da24b773e81ea3b5081950aef4a76c0626095f8a534ca", "goldens/G4b2b_answered_blocked_envelope.json"},
+		{"G4b-3", "7f4002ac29ca5bf859426d0fc388f2bc9f692704b185f07a69a3e64f27a95a7f", "goldens/G4b3_never_parked_canceled_envelope.json"},
+		{"G4b-4", "09610ee381fd900822b35a305a2cf41b7e0b11c57d3e17d418ca566022657c42", "goldens/G4b4_never_parked_queued_envelope.json"},
+	}
+
+	// Stage all 5 frozen legacy histories into an isolated stateDir and record hashes.
+	stateDir := t.TempDir()
+	diskHashes := make(map[string]string, len(histories)*2)
+	for _, h := range histories {
+		jobBytes := readWaitTransitionFile(t, "legacy-histories/jobs/"+h.digestID+"/job.json")
+		evtBytes := readWaitTransitionFile(t, "legacy-histories/jobs/"+h.digestID+"/events.jsonl")
+		dir := filepath.Join(stateDir, "jobs", h.digestID)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		jPath := filepath.Join(dir, "job.json")
+		ePath := filepath.Join(dir, "events.jsonl")
+		if err := os.WriteFile(jPath, jobBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ePath, evtBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		js := sha256.Sum256(jobBytes)
+		es := sha256.Sum256(evtBytes)
+		diskHashes[jPath] = hex.EncodeToString(js[:])
+		diskHashes[ePath] = hex.EncodeToString(es[:])
+	}
+
+	opts := WorkRunOptions{
+		StateDir:            stateDir,
+		Now:                 now,
+		InstallationLineage: fixedLineage,
+		InboxURL:            fixedInboxURL,
+		Projection:          WorkProjectionLocal,
+	}
+
+	// 1. Byte-for-byte parity of unmodified GetRunCanonical against frozen G4b-1..G4b-4 goldens!
+	projBefore := make(map[string][]byte, len(histories))
+	for _, h := range histories {
+		t.Run("exact_byte_parity_"+h.name, func(t *testing.T) {
+			runID := "run-v-" + h.digestID
+			env, err := GetRunCanonical(runID, opts)
+			if err != nil {
+				t.Fatalf("GetRunCanonical(%s): %v", runID, err)
+			}
+			gotPretty, err := json.MarshalIndent(env, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotPretty = append(gotPretty, '\n')
+			wantPretty := readWaitTransitionFile(t, h.goldenRel)
+			if !bytes.Equal(gotPretty, wantPretty) {
+				t.Fatalf("%s byte-for-byte mismatch vs %s:\ngot:\n%s\nwant:\n%s", h.name, h.goldenRel, string(gotPretty), string(wantPretty))
+			}
+			projBefore[h.digestID] = gotPretty
+		})
+	}
+
+	// 2. Byte-for-byte parity of unmodified ListRuns on isolated G4b-1 against frozen G7 golden!
+	t.Run("exact_byte_parity_G7_ListRuns", func(t *testing.T) {
+		g7Dir := t.TempDir()
+		id1 := histories[0].digestID
+		if err := os.MkdirAll(filepath.Join(g7Dir, "jobs", id1), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(g7Dir, "jobs", id1, "job.json"), readWaitTransitionFile(t, "legacy-histories/jobs/"+id1+"/job.json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(g7Dir, "jobs", id1, "events.jsonl"), readWaitTransitionFile(t, "legacy-histories/jobs/"+id1+"/events.jsonl"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		g7Opts := opts
+		g7Opts.StateDir = g7Dir
+		listEnv, err := ListRuns(WorkRunListFilter{}, g7Opts)
+		if err != nil {
+			t.Fatalf("ListRuns(G7): %v", err)
+		}
+		gotPretty, err := json.MarshalIndent(listEnv, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotPretty = append(gotPretty, '\n')
+		wantPretty := readWaitTransitionFile(t, "goldens/G7_legacy_list_quality.json")
+		if !bytes.Equal(gotPretty, wantPretty) {
+			t.Fatalf("G7 ListRuns byte-for-byte mismatch:\ngot:\n%s\nwant:\n%s", string(gotPretty), string(wantPretty))
+		}
+	})
+
+	// 3. Existing repo golden run_verb_close_unproven.json remains untouched and exact.
+	t.Run("existing_repo_golden_run_verb_close_unproven", func(t *testing.T) {
+		existingClose, err := GetRunCanonical(testVerbCloseDoneCanonical, testUnifiedOpts(testUnifiedStateDir))
+		if err != nil {
+			t.Fatalf("GetRunCanonical(run_verb_close_unproven): %v", err)
+		}
+		assertJSONMatchesGolden(t, existingClose, filepath.Join(testUnifiedGoldenDir, "run_verb_close_unproven.json"))
+	})
+
+	// 4. Strict parser enforcement: literal "running" event kind fails closed with unknown_event_kind.
+	t.Run("strict_parser_rejects_literal_running_event", func(t *testing.T) {
+		strictDir := t.TempDir()
+		id1 := histories[0].digestID
+		if err := os.MkdirAll(filepath.Join(strictDir, "jobs", id1), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(strictDir, "jobs", id1, "job.json"), readWaitTransitionFile(t, "legacy-histories/jobs/"+id1+"/job.json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		badEvt := append(readWaitTransitionFile(t, "legacy-histories/jobs/"+id1+"/events.jsonl"),
+			[]byte(`{"at":"2026-12-06T02:19:15Z","kind":"running","bead":"work-0142"}`+"\n")...)
+		if err := os.WriteFile(filepath.Join(strictDir, "jobs", id1, "events.jsonl"), badEvt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		strictOpts := opts
+		strictOpts.StateDir = strictDir
+		_, strictErr := GetRunCanonical("run-v-"+id1, strictOpts)
+		ce, ok := IsWorkCorruptRecord(strictErr)
+		if !ok || ce.Reason != "unknown_event_kind" {
+			t.Fatalf("literal 'running' event err = %v, want unknown_event_kind", strictErr)
+		}
+	})
+
+	// 5. After BOTH a witnessed v2 delegated-CLOSE refusal AND an unrelated external close of work-0142,
+	//    ZERO legacy files and ZERO projected fields mutate across all 5 histories!
+	t.Run("zero_mutation_after_witnessed_v2_refusal_and_external_close", func(t *testing.T) {
+		clk := waitauthority.NewFixedClock(now)
+		initSnap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+			InstallationID: "inst-auth-0000000000000001", HistoryLineage: "inst-auth-0000000000000001",
+			Mode: waitauthority.AuthorityGradeAuthoritativeV2, MinVersion: waitauthority.ProtocolVersion,
+			Epoch: 1, FenceTerm: 1, Barrier: waitauthority.BarrierActive, ContinuityProved: true,
+		})
+		initSnap.Beads["work-0142"] = &waitauthority.BeadRecord{
+			BeadID: "work-0142", Kind: waitauthority.BeadKindTask, Incarnation: 1, Status: waitauthority.BeadStatusOpen,
+		}
+		st := waitauthority.NewMemoryStore(initSnap)
+		wit, err := waitauthority.NewInMemoryWitness(initSnap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{}, st, wit, clk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, perr := eng.CloseBead(context.Background(), waitauthority.CloseBeadRequest{
+			FenceTerm: 1, Mode: waitauthority.CloseModeDelegated, WriterKind: "coordinator", BeadID: "work-0142",
+			Ingress: waitauthority.IngressContext{Authenticated: true, PrincipalID: "coordinator:exec"},
+		})
+		if perr == nil || perr.Code != waitauthority.CodeUnsupportedAuthority {
+			t.Fatalf("witnessed v2 CLOSE refusal = %v, want 503 unsupported_authority", perr)
+		}
+		// Simulate unrelated external close of work-0142 in separate state (never touches legacy jobs/ store).
+		extSnap := st.Snapshot()
+		extSnap.Beads["work-0142"].Status = waitauthority.BeadStatusClosed
+		st.ReplaceStateForFaultInjection(extSnap)
+
+		for p, wantHash := range diskHashes {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotHash := sha256.Sum256(raw)
+			if hex.EncodeToString(gotHash[:]) != wantHash {
+				t.Fatalf("legacy file %s mutated on disk!", p)
+			}
+		}
+		for _, h := range histories {
+			envAfter, err := GetRunCanonical("run-v-"+h.digestID, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotPretty, err := json.MarshalIndent(envAfter, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotPretty = append(gotPretty, '\n')
+			if !bytes.Equal(gotPretty, projBefore[h.digestID]) {
+				t.Fatalf("legacy projection %s mutated after witnessed refusal + external close", h.name)
+			}
+		}
+	})
+
+	// 6. Real unmodified openEventCursor & pollEventLogScoped on Stage E G4c cur1.<base64url> fixture
+	//    (42 -> 43 continuation + full negative suite: 2-period, 1-bit tamper, foreign principal &
+	//     bumped rgen even when expired, filter/sort/proj/stream mismatch, now==exp, floor eviction, wrong epoch).
+	t.Run("stage_e_cur1_continuation_42_to_43_and_negatives", func(t *testing.T) {
+		var fx struct {
+			KeySeed             string `json:"key_seed"`
+			KeySHA256Hex        string `json:"key_sha256_hex"`
+			InstallationLineage string `json:"installation_lineage"`
+			Epoch               string `json:"epoch"`
+			FloorSeq            int64  `json:"floor_seq"`
+			ObservedAt          string `json:"observed_at"`
+			SinceExpiresAt      string `json:"since_expires_at"`
+			NextExpiresAt       string `json:"next_expires_at"`
+			G1ObservedAt        string `json:"g1_observed_at"`
+			G2ObservedAt        string `json:"g2_observed_at"`
+			EventsScope         struct {
+				PrincipalID        string `json:"principal_id"`
+				RevocationGen      string `json:"revocation_gen"`
+				Audience           string `json:"audience"`
+				Bead               string `json:"bead"`
+				Projection         string `json:"projection"`
+				StreamKind         string `json:"stream_kind"`
+				Sort               string `json:"sort"`
+				FilterHash         string `json:"filter_hash"`
+				PrincipalScopeHash string `json:"principal_scope_hash"`
+			} `json:"events_scope"`
+			Tokens struct {
+				G4cSinceCursor    string `json:"g4c_since_cursor"`
+				G4cNextCursor     string `json:"g4c_next_cursor"`
+				G4cEvent0Position string `json:"g4c_event0_position"`
+				G1AsOfPosition    string `json:"g1_as_of_position"`
+				G2AsOfPosition    string `json:"g2_as_of_position"`
+			} `json:"tokens"`
+		}
+		if err := json.Unmarshal(readWaitTransitionFile(t, "stage-e/cur1_continuation_fixture.json"), &fx); err != nil {
+			t.Fatalf("unmarshal stage-e fixture: %v", err)
+		}
+		setupEventLogTestEnv(t)
+		keyArr := sha256.Sum256([]byte(fx.KeySeed))
+		key := keyArr[:]
+		if hex.EncodeToString(key) != fx.KeySHA256Hex {
+			t.Fatalf("stage-e key mismatch")
+		}
+		scope := CursorScope{
+			PrincipalID:   fx.EventsScope.PrincipalID,
+			RevocationGen: fx.EventsScope.RevocationGen,
+			Audience:      fx.EventsScope.Audience,
+			Bead:          fx.EventsScope.Bead,
+			Projection:    fx.EventsScope.Projection,
+			StreamKind:    fx.EventsScope.StreamKind,
+			Sort:          fx.EventsScope.Sort,
+			FilterHash:    EventFilter{Bead: fx.EventsScope.Bead}.filterHash(),
+		}
+		if scope.FilterHash != fx.EventsScope.FilterHash || scope.principalScopeHash() != fx.EventsScope.PrincipalScopeHash {
+			t.Fatalf("stage-e scope hash mismatch")
+		}
+		bounds42 := EventCursorBounds{Lineage: fx.InstallationLineage, Epoch: fx.Epoch, FloorSeq: fx.FloorSeq, HighWater: 42}
+		now42, _ := time.Parse(time.RFC3339, fx.ObservedAt)
+
+		pSince, err := openEventCursor(key, fx.Tokens.G4cSinceCursor, scope, bounds42, now42)
+		if err != nil || pSince.LastPos != 41 {
+			t.Fatalf("openEventCursor(since) = (%+v, %v)", pSince, err)
+		}
+		pNext, err := openEventCursor(key, fx.Tokens.G4cNextCursor, scope, bounds42, now42)
+		if err != nil || pNext.LastPos != 42 || pNext.LastKey != "evt-9f2a4c6e8b0d" {
+			t.Fatalf("openEventCursor(next) = (%+v, %v)", pNext, err)
+		}
+		pEvt, err := openEventCursor(key, fx.Tokens.G4cEvent0Position, scope, bounds42, now42)
+		if err != nil || pEvt.LastPos != 42 {
+			t.Fatalf("openEventCursor(evt0) = (%+v, %v)", pEvt, err)
+		}
+
+		// G1 & G2 as_of.position tokens also open cleanly under runs scope.
+		runsScope := CursorScope{
+			PrincipalID: "local:operator", RevocationGen: "rgen-1", Bead: "work-0142",
+			Projection: "full", StreamKind: cursorStreamRuns, Sort: "created_at_asc",
+			FilterHash: EventFilter{Bead: "work-0142"}.filterHash(),
+		}
+		runsBounds := EventCursorBounds{Lineage: fx.InstallationLineage, Epoch: fx.Epoch, FloorSeq: 1, HighWater: 100}
+		tG1, _ := time.Parse(time.RFC3339, fx.G1ObservedAt)
+		tG2, _ := time.Parse(time.RFC3339, fx.G2ObservedAt)
+		if _, err := openEventCursor(key, fx.Tokens.G1AsOfPosition, runsScope, runsBounds, tG1); err != nil {
+			t.Fatalf("openEventCursor(G1): %v", err)
+		}
+		if _, err := openEventCursor(key, fx.Tokens.G2AsOfPosition, runsScope, runsBounds, tG2); err != nil {
+			t.Fatalf("openEventCursor(G2): %v", err)
+		}
+
+		// End-to-end pollEventLogScoped 42 -> 43 round-trip.
+		if err := os.MkdirAll(eventsDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(eventCursorKeyPath(), key, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		metaBytes, _ := json.Marshal(eventLogMeta{
+			V: qmpVersion, Lineage: fx.InstallationLineage, Epoch: fx.Epoch,
+			ActiveFirstSeq: 1, FloorSeq: 1, LatestSeq: 42,
+		})
+		if err := os.WriteFile(eventLogMetaPath(), append(metaBytes, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logBuf bytes.Buffer
+		for seq := int64(1); seq <= 41; seq++ {
+			ev := qmpEvent{
+				V: qmpVersion, Seq: seq, ID: "evt-000000000000"[:4] + hex.EncodeToString([]byte{0, 0, 0, 0, 0, byte(seq)}),
+				Kind: qmpEventSignalSet, At: now42.Add(-time.Duration(42-seq) * time.Second),
+				Subject: qmpSubject{Bead: "work-0142"}, Text: "prior",
+			}
+			line, _ := json.Marshal(ev)
+			logBuf.Write(line)
+			logBuf.WriteByte('\n')
+		}
+		ev42 := qmpEvent{
+			V: qmpVersion, Seq: 42, ID: "evt-9f2a4c6e8b0d", Kind: qmpEventRunRefused, At: now42,
+			Subject: qmpSubject{
+				Bead: "work-0142",
+				Run:  "run-v-2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df",
+			},
+			Data: json.RawMessage(`{"refusal_code":"unsupported_authority","reason":"delegated_close_disabled","required_gate":"D1"}`),
+		}
+		b42, _ := json.Marshal(ev42)
+		logBuf.Write(b42)
+		logBuf.WriteByte('\n')
+		if err := os.WriteFile(eventLogPath(), logBuf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		page42, err := pollEventLogScoped(ScopedEventPollRequest{
+			Scope: scope, Cursor: fx.Tokens.G4cSinceCursor, Key: key, Limit: 50, Now: now42,
+		})
+		if err != nil || len(page42.Events) != 1 || page42.Events[0].eventSeq() != 42 || page42.Events[0].ID != "evt-9f2a4c6e8b0d" {
+			t.Fatalf("poll(since) = (%+v, %v), want ONLY seq 42", page42, err)
+		}
+		// Append seq 43 and continue from G4c.next_cursor -> ONLY seq 43, 0 omissions, 0 duplicates!
+		now43 := now42.Add(30 * time.Second)
+		meta43, _ := json.Marshal(eventLogMeta{
+			V: qmpVersion, Lineage: fx.InstallationLineage, Epoch: fx.Epoch,
+			ActiveFirstSeq: 1, FloorSeq: 1, LatestSeq: 43,
+		})
+		if err := os.WriteFile(eventLogMetaPath(), append(meta43, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ev43 := qmpEvent{
+			V: qmpVersion, Seq: 43, ID: "evt-1a2b3c4d5e6f", Kind: qmpEventRunRefused, At: now43,
+			Subject: qmpSubject{Bead: "work-0142"},
+		}
+		b43, _ := json.Marshal(ev43)
+		logBuf.Write(b43)
+		logBuf.WriteByte('\n')
+		if err := os.WriteFile(eventLogPath(), logBuf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		page43, err := pollEventLogScoped(ScopedEventPollRequest{
+			Scope: scope, Cursor: fx.Tokens.G4cNextCursor, Key: key, Limit: 50, Now: now43,
+		})
+		if err != nil || len(page43.Events) != 1 || page43.Events[0].eventSeq() != 43 || page43.Events[0].ID != "evt-1a2b3c4d5e6f" {
+			t.Fatalf("poll(next) = (%+v, %v), want ONLY seq 43", page43, err)
+		}
+		if !stageECursorRE.MatchString(page43.NextCursor) || strings.Count(page43.NextCursor, ".") != 1 {
+			t.Fatalf("page43.NextCursor violates single-period cur1 format: %q", page43.NextCursor)
+		}
+
+		// Strict Stage E security-ordered negative suite:
+		// (a) Two-period cur1.authv2.* and 1-bit tamper -> 400 cursor_invalid.
+		if _, err := openEventCursor(key, "cur1.authv2.badtoken", scope, bounds42, now42); err == nil {
+			t.Fatalf("two-period cur1 token accepted")
+		} else {
+			assertQMPCode(t, err, qmpCursorInvalid, http.StatusBadRequest, qmpExitInvalid)
+		}
+		tampered := []byte(fx.Tokens.G4cNextCursor)
+		if tampered[len(tampered)-1] == 'A' {
+			tampered[len(tampered)-1] = 'B'
+		} else {
+			tampered[len(tampered)-1] = 'A'
+		}
+		if _, err := openEventCursor(key, string(tampered), scope, bounds42, now42); err == nil {
+			t.Fatalf("1-bit tampered cursor accepted")
+		} else {
+			assertQMPCode(t, err, qmpCursorInvalid, http.StatusBadRequest, qmpExitInvalid)
+		}
+		// (b) Foreign principal & bumped rgen EVEN WHEN EXPIRED -> 403 not_authorized (zero cross-scope oracle!).
+		expNext, _ := time.Parse(time.RFC3339, fx.NextExpiresAt)
+		foreignScope := scope
+		foreignScope.PrincipalID = "tailnet:other-device"
+		if _, err := openEventCursor(key, fx.Tokens.G4cNextCursor, foreignScope, bounds42, expNext.Add(time.Hour)); err == nil {
+			t.Fatalf("foreign principal expired cursor accepted")
+		} else {
+			assertQMPCode(t, err, qmpNotAuthorized, http.StatusForbidden, qmpExitNotPermitted)
+		}
+		bumpedScope := scope
+		bumpedScope.RevocationGen = "rgen-2"
+		if _, err := openEventCursor(key, fx.Tokens.G4cNextCursor, bumpedScope, bounds42, expNext.Add(time.Hour)); err == nil {
+			t.Fatalf("bumped rgen expired cursor accepted")
+		} else {
+			assertQMPCode(t, err, qmpNotAuthorized, http.StatusForbidden, qmpExitNotPermitted)
+		}
+		// (c) Filter/sort/projection/stream mismatch -> 400 cursor_invalid.
+		badProj := scope
+		badProj.Projection = "full"
+		if _, err := openEventCursor(key, fx.Tokens.G4cNextCursor, badProj, bounds42, now42); err == nil {
+			t.Fatalf("projection mismatch accepted")
+		} else {
+			assertQMPCode(t, err, qmpCursorInvalid, http.StatusBadRequest, qmpExitInvalid)
+		}
+		// (d) Exact equality now == exp, floor eviction, and wrong epoch -> 410 cursor_expired (resnapshot_required=true).
+		for name, fn := range map[string]func() error{
+			"exact_expiry_equality": func() error {
+				_, err := openEventCursor(key, fx.Tokens.G4cNextCursor, scope, bounds42, expNext)
+				return err
+			},
+			"floor_eviction": func() error {
+				b := bounds42
+				b.FloorSeq = 44
+				b.HighWater = 50
+				_, err := openEventCursor(key, fx.Tokens.G4cNextCursor, scope, b, now42)
+				return err
+			},
+			"wrong_epoch": func() error {
+				b := bounds42
+				b.Epoch = "ep-v2-2"
+				_, err := openEventCursor(key, fx.Tokens.G4cNextCursor, scope, b, now42)
+				return err
+			},
+		} {
+			err := fn()
+			qe := assertQMPCode(t, err, qmpCursorExpired, http.StatusGone, qmpExitGone)
+			if qe.Details["resnapshot_required"] != true {
+				t.Fatalf("%s missing resnapshot_required=true: %+v", name, qe.Details)
+			}
+		}
+	})
+}
+
+// TestV2AuthBridge_QMPGatesHTTPAndMCP exercises REAL unmodified T2a, T2b, T3,
+// FC-2, MCP T0, Later L2, nested Admission round-trip, and dual-scope as_of.quality.
+func TestV2AuthBridge_QMPGatesHTTPAndMCP(t *testing.T) {
+	// 1. Frozen G0a/G0b nested Admission round-trip + flat rejection.
+	t.Run("frozen_G0a_G0b_nested_admission_and_flat_rejection", func(t *testing.T) {
+		g0aBytes := readWaitTransitionFile(t, "goldens/G0a_admission_first.json")
+		g0bBytes := readWaitTransitionFile(t, "goldens/G0b_admission_replay.json")
+		envA, err := DecodeWorkAdmissionEnvelopeJSON(g0aBytes)
+		if err != nil || envA.Admission.Deduped || envA.Admission.RunID != "run-a-1960e5d726649a4b24f6320e4451a295" {
+			t.Fatalf("DecodeWorkAdmissionEnvelopeJSON(G0a) = (%+v, %v)", envA, err)
+		}
+		envB, err := DecodeWorkAdmissionEnvelopeJSON(g0bBytes)
+		if err != nil || !envB.Admission.Deduped || envB.Admission.RunID != envA.Admission.RunID || !envB.Admission.AcceptedAt.Equal(envA.Admission.AcceptedAt) {
+			t.Fatalf("DecodeWorkAdmissionEnvelopeJSON(G0b) = (%+v, %v)", envB, err)
+		}
+		flat := `{"v":1,"kind":"admission","op":"run.submit","authority_grade":"authoritative_v2","status":"accepted","run_id":"run-a-1960e5d726649a4b24f6320e4451a295","run_kind":"goal","idempotency_key":"desk-0142-goal-1","accepted_at":"2026-12-06T10:00:00Z","deduped":false}`
+		if _, err := DecodeWorkAdmissionEnvelopeJSON([]byte(flat)); err == nil {
+			t.Fatalf("flat admission envelope unexpectedly accepted")
+		} else {
+			assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+		}
+	})
+
+	// 2. Real T2a literal route absence + FC-2 self-host exclusion on both /v1/* and /tap/*.
+	t.Run("T2a_literal_absence_and_zero_nonces", TestV2AuthB_T2aLiteralRouteAbsenceAndZeroNonces)
+	t.Run("FC2_self_host_excluded_v1_and_legacy_tap", TestV2AuthB_FC2SelfHostExcludedBothV1AndLegacyTap)
+
+	// 3. Real T2b two-token 15m display vs <=5m action-confirm, 5m equality, 6m expiry, comment mismatch, shared device, revised, pending RUN:.
+	t.Run("T2b_two_token_and_security_regressions", TestV2AuthB_T2bTwoTokenConfirmAnswerSharedDeviceAnd5mExpiry)
+
+	// 4. Real T3 default-off D9, enabled auth/FC-2/Later-L2, G0a/G0b replay, CLOSE 503, ANSWER/argv 400, H3 cancel.
+	t.Run("T3_default_off_and_FC2", TestT3_DefaultOffT2aLiteralRouteAbsenceAndFC2SelfHost)
+	t.Run("T3_auth_FC2_shared_device_and_ceiling", TestT3_EnabledAuthFC2SelfHostSharedDeviceAndRightsCeiling)
+	t.Run("T3_delegated_CLOSE_503_and_ANSWER_argv_400", TestT3_DelegatedCloseRefused503AndAnswerArgvRefused400)
+	t.Run("T3_H3_cancel_preserving_receipts_and_RUN", TestT3_H3ObjectSpecificCancelPreservingReceiptsAndRUN)
+
+	// 5. Real MCP T0 permanent omission & -32602.
+	t.Run("MCP_T0_permanent_omission_and_minus32602", TestV2AuthB_MCPT0PermanentOmissionAndMinus32602)
+
+	// 6. Dual-scope as_of.quality + QMP 27-code catalog + authoritative projection.
+	t.Run("dual_scope_as_of_quality_and_authoritative_projection", TestV2AuthB_AuthoritativeProjectionDualScopeAsOfLineageCloseProofAndCallerCeilings)
+	t.Run("QMP_27_code_catalog_parity", TestV2AuthB_QMP27CodeCatalogAndAuthorityTranslation)
+}
+
+// TestV2AuthBridge_WritersAndH1Consumers exercises REAL unmodified storage-owner
+// close-writer exclusions and H1 consumer fencing across root package writers.
+func TestV2AuthBridge_WritersAndH1Consumers(t *testing.T) {
+	t.Run("beads_authority_embedded_refused", TestBeadsAuthorityEmbeddedModeRefused)
+	t.Run("beads_authority_direct_close_exclusions_all_5_statuses", TestBeadsAuthorityDirectCloseExclusionsAllFiveStatuses)
+	t.Run("bdproxy_drops_close", TestV2AuthC_BdProxyDropsCloseUnconditionally)
+	t.Run("verify_direct_close_excluded_all_5_statuses", TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses)
+	t.Run("orphanfinish_direct_close_excluded_all_5_statuses", TestV2AuthC_OrphanFinishDirectCloseExcludedAllActiveStatuses)
+	t.Run("reviewloop_helper_only_via_applywait", TestV2AuthC_ReviewLoopHelperOnlyViaApplyWait)
+	t.Run("council_helper_only_via_applywait", TestV2AuthC_CouncilHelperOnlyViaApplyWait)
+	t.Run("job_D1_delegated_close_refusal_no_synthetic_succeeded", TestV2AuthC_D1DelegatedCloseRefusalAnd5FrozenLegacyHistories)
+	t.Run("board_no_blank_ok_and_bulk_gc_per_bead_caps", TestV2AuthB_BoardCompleteRunNoBlankOkAndBulkGCPerBeadCapabilities)
+	t.Run("workflow_H1_fencing_and_no_cached_digest_reuse", TestV2AuthC_WorkflowH1FencingNoCachedDigestReuseAndH3Cancel)
+	t.Run("plan_no_manual_digest_approve", TestV2AuthC_PlanMaterializationAndManualDigestApproveRefused)
+	t.Run("executor_H1_socket_daemon_resume_standalone_spoof", TestV2AuthC_ExecutorH1LastConsumerSocketResumeStandaloneSpoofAndInDoubt)
+}
+
+// TestV2AuthBridge_StandaloneVerifierAllBackends exercises REAL unmodified
+// accept.go and accept_pi.go across agy, claude, pi, and custom backends with
+// ZERO seeded verifier flags and PR #71 granting zero exemption.
+func TestV2AuthBridge_StandaloneVerifierAllBackends(t *testing.T) {
+	t.Run("universal_coverage_all_backends_and_freshness", TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness)
+	t.Run("accept_pi_parity_with_universal_gate", TestV2AuthC_AcceptPiParityWithUniversalGate)
+}

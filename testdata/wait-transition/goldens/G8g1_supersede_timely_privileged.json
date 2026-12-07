@@ -1,0 +1,74 @@
+{
+  "v": 1,
+  "authority_grade": "authoritative_v2",
+  "operation_scope": "human_choice",
+  "bead": "work-0142",
+  "prestate_pending_obligations": [],
+  "decision_id": "dec-8e9f0a1b2c3d",
+  "rev": 1,
+  "receipt_id": "rcpt-aabbccddeeff",
+  "receipt_count": 1,
+  "authorization": {
+    "status": "requested",
+    "mode": "human_receipt",
+    "decision_id": "dec-8e9f0a1b2c3d",
+    "receipt_id": "rcpt-aabbccddeeff",
+    "chooser": {
+      "kind": "operator",
+      "name": "operator",
+      "attestation": {
+        "level": "operator_capability",
+        "via": "operator_signer"
+      }
+    },
+    "executor": null,
+    "evaluator": null,
+    "evaluation_state": "not_applicable",
+    "use_until": null,
+    "holds": []
+  },
+  "committed_choice": {
+    "disposition": "supersede",
+    "choice_tag": "none",
+    "option_id": null,
+    "comment_present": false,
+    "comment_text": null,
+    "comment_digest": null,
+    "successor_terms_digest": "sha256:8f503b55ca5e5a374726dc8673acc80e153aa4c4bc04e8435400039cb1a2b732",
+    "reason_text": "Rebased target PR onto updated main; re-present with new head SHA.",
+    "reason_digest": "sha256:bca1bdc98c9c5ad18ffe2b93170a886897a3909c79d50a86abd495632d36988c"
+  },
+  "successor_decision": {
+    "decision_id": "dec-8e9f0a1b2c3d",
+    "rev": 2,
+    "manifest_kind": "decision_terms_v1",
+    "canonical_manifest_byte_length": 1992,
+    "auth_digest": "sha256:8f503b55ca5e5a374726dc8673acc80e153aa4c4bc04e8435400039cb1a2b732",
+    "decision_state": "open"
+  },
+  "capability_proof": {
+    "capability_scope": "human_choice",
+    "domain_tag": "qm/v2/human_choice",
+    "challenge_id": "chg-66778899aabb",
+    "action_issued_at": "2026-12-06T10:10:00Z",
+    "action_expires_at": "2026-12-06T10:15:00Z",
+    "committed_at": "2026-12-06T10:12:00Z",
+    "capability_kind": "separate_custody_key",
+    "key_fingerprint_sha256": "sha256:f42d300ccde16b630c02097c34a50b9e0b7930f754645ce00506dc5a808a8482",
+    "auth_digest": "sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449",
+    "signed_payload_digest": "sha256:61df5ee359041df4616a109511d9e783750c7784dd9e2b5401503408b5b8c249",
+    "selected_option_digest": null,
+    "comment_present": false,
+    "comment_digest": null,
+    "successor_terms_digest": "sha256:8f503b55ca5e5a374726dc8673acc80e153aa4c4bc04e8435400039cb1a2b732",
+    "reason_digest": "sha256:bca1bdc98c9c5ad18ffe2b93170a886897a3909c79d50a86abd495632d36988c",
+    "transport_relayed": true,
+    "relay_authenticated_origin": false,
+    "operator_signed_unmodified": true,
+    "cross_scope_reuse_prohibited": true
+  },
+  "other_decisions_affected": 0,
+  "obligations_resolved": 0,
+  "close_admissions": 0,
+  "physical_presence_claimed": false
+}

@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "error": {
+    "code": "pending_obligation",
+    "message": "Cannot confirm dec-3e4f5a6b7c8d@1 while same-task RUN: obligation obl-112233445566 is pending; zero receipts committed.",
+    "retryable": false,
+    "details": {
+      "decision_id": "dec-3e4f5a6b7c8d",
+      "rev": 1,
+      "obligation_ids": [
+        "obl-112233445566"
+      ],
+      "command_digests": [
+        "sha256:9c2cc81191636f2afec2437dd42665ae60dd51ca1a167c88163cdf608ef9bd1c"
+      ],
+      "receipt_count": 0,
+      "effect_admissions": 0
+    }
+  }
+}

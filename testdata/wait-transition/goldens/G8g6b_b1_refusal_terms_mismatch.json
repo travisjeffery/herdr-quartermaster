@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "Direct B1 supersede refused at ApplyWait: submitted canonical successor_terms_manifest octets (2,007 B mutated G8g-2 terms 34e4da16...) do not match frozen challenge bytes (1,992 B 8f503b55...) on chg-aabbccddeeff; nonce was NOT spent, decision remains OPEN, zero receipts and zero successor decisions were created.",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "channel_mechanism": "operator_socket",
+      "reason": "operator_proof_payload_mismatch",
+      "mismatch_case": "supersede_terms_mismatch",
+      "decision_id": "dec-8e9f0a1b2c3d",
+      "rev": 1,
+      "challenge_id": "chg-aabbccddeeff",
+      "submitted_manifest_byte_length": 2007,
+      "submitted_manifest_digest": "sha256:34e4da16fd47d9a13f8ecf5c8d27379633886869e618a9d8813e0af9f6b537cc",
+      "expected_manifest_byte_length": 1992,
+      "expected_manifest_digest": "sha256:8f503b55ca5e5a374726dc8673acc80e153aa4c4bc04e8435400039cb1a2b732",
+      "nonce_spent": false,
+      "decision_state": "open",
+      "receipt_count": 0,
+      "successor_created": false,
+      "close_admissions": 0
+    }
+  }
+}

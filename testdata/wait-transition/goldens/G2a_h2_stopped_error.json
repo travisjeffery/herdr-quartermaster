@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "error": {
+    "code": "unavailable",
+    "message": "Installation is in fail-closed STOPPED barrier: restore continuity to independent frontier F cannot be proved.",
+    "retryable": true,
+    "details": {
+      "barrier_state": "stopped",
+      "uncertainty_code": "history_unproven",
+      "authoritative_negative_allowed": false,
+      "new_receipts_allowed": false,
+      "new_close_admissions": 0
+    }
+  }
+}

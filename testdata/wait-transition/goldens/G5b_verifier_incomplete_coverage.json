@@ -1,0 +1,49 @@
+{
+  "v": 1,
+  "error": {
+    "code": "close_unproven",
+    "message": "Standalone verifier report from backend agy rejected at verdict boundary before store/reuse: incomplete criterion coverage (evaluated 1 of 2 requested criteria; missing c2). Not stored as pass.",
+    "retryable": false,
+    "details": {
+      "task_state": "open",
+      "exempt_admissions": 0,
+      "close_admissions": 0,
+      "verdict_stored_as_pass": false,
+      "missing_proof": [
+        "complete_criterion_coverage"
+      ],
+      "close_proof": {
+        "own_completed_pr": "unproven",
+        "merged_at_bound_head": "unproven",
+        "remaining_work": "unknown",
+        "clean_holds_and_obligations": "proven",
+        "verifier": "not_run",
+        "missing_proof": [
+          "complete_criterion_coverage"
+        ],
+        "bead_incarnation": 1,
+        "criteria_rev": 1,
+        "criteria_digest": "sha256:bca679b4e902049d4d5fdcf6b722e7326a9241cae365dbf7ba2c5be404595b2a",
+        "verifier_detail": {
+          "backend": "agy",
+          "mode": "live-readonly",
+          "unusable_reason": "incomplete_criterion_coverage",
+          "requested_criterion_ids": [
+            "c1",
+            "c2"
+          ],
+          "evaluated_criterion_ids": [
+            "c1"
+          ],
+          "missing_criterion_ids": [
+            "c2"
+          ],
+          "duplicate_criterion_ids": [],
+          "evaluated_evidence_bundle_digest": "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e",
+          "verifier_context_digest": "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1",
+          "checked_at": "2026-12-06T02:27:30Z"
+        }
+      }
+    }
+  }
+}

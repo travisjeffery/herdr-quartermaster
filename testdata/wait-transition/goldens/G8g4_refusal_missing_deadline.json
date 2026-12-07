@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "error": {
+    "code": "invalid_request",
+    "message": "Effectful decision_terms_v1 manifest rejected before protected lookup, challenge issuance, and commit: at least one finite effect-use bound (non-null absolute_use_until_cap > issued_at or positive integer use_ttl_seconds >= 1) is mandatory whenever any option authorizes effect slots (answer_by limits question receipt creation only and is never an effect-use bound).",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "reason": "missing_effect_use_deadline",
+      "effect_slot_count": 1,
+      "answer_by": "2026-12-06T12:00:00Z",
+      "answer_by_is_effect_bound": false,
+      "use_ttl_seconds": null,
+      "absolute_use_until_cap": null,
+      "challenge_minted": false,
+      "successor_created": false
+    }
+  }
+}

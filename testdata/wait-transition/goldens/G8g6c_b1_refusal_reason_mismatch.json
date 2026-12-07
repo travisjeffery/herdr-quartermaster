@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "Direct B1 supersede refused at ApplyWait: submitted supersede reason digest (1b8fa01c...) does not match challenge-bound expected_reason_digest (bca1bdc9...) for chg-aabbccddeeff even with kernel-authenticated operator UID and exact frozen 1,992 B manifest; nonce was NOT spent, decision remains OPEN, zero receipts and zero successor decisions were created.",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "channel_mechanism": "operator_socket",
+      "reason": "operator_proof_payload_mismatch",
+      "mismatch_case": "supersede_reason_mismatch",
+      "decision_id": "dec-8e9f0a1b2c3d",
+      "rev": 1,
+      "challenge_id": "chg-aabbccddeeff",
+      "expected_reason_digest": "sha256:bca1bdc98c9c5ad18ffe2b93170a886897a3909c79d50a86abd495632d36988c",
+      "submitted_reason_digest": "sha256:1b8fa01cce30b86e294c12387ed41c397219f74b65f7e2ffe8112dd9b335bb34",
+      "nonce_spent": false,
+      "decision_state": "open",
+      "receipt_count": 0,
+      "successor_created": false,
+      "close_admissions": 0
+    }
+  }
+}

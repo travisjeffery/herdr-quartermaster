@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "error": {
+    "code": "unsupported_authority",
+    "message": "Path 1 human_evaluated close is disabled fail-closed: no separate-custody operator evaluation capability is configured/verified at storage (same-UID local --by human claims and layer2fence.go do not establish operator provenance).",
+    "retryable": false,
+    "details": {
+      "close_path": "human_evaluated",
+      "operation_scope": "human_eval",
+      "reason": "operator_provenance_unverified"
+    }
+  }
+}

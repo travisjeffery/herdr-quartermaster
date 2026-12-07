@@ -1,0 +1,67 @@
+{
+  "v": 1,
+  "kind": "run",
+  "run_id": "run-a-bff148359f1d7e06e14a1fbc8b216ac5",
+  "run_kind": "verb",
+  "verb": "MERGE",
+  "installation_lineage": "inst-auth-0000000000000001",
+  "authority_grade": "authoritative_v2",
+  "state": "unknown",
+  "terminal": false,
+  "canceled": false,
+  "bead": "work-0142",
+  "wait": {
+    "kind": "unknown"
+  },
+  "obligations": [],
+  "authorization": {
+    "status": "unknown",
+    "mode": "unknown",
+    "decision_id": null,
+    "receipt_id": null,
+    "chooser": null,
+    "executor": null,
+    "evaluator": null,
+    "evaluation_state": "not_applicable",
+    "use_until": null,
+    "holds": [
+      "history_unproven"
+    ]
+  },
+  "effects": [
+    {
+      "slot_id": "slot-1",
+      "kind": "github.pr.merge",
+      "target": "https://github.com/example/service-api/pull/88",
+      "head": "3d281b0b378cf6013303f6ffa64f32467adac775",
+      "attempt": 1,
+      "receipt_id": null,
+      "use_until": null,
+      "state": "unknown",
+      "provenance": "authoritative_v2",
+      "evidence": null
+    }
+  ],
+  "close_proof": null,
+  "result": null,
+  "lineage": null,
+  "as_of": {
+    "store": "authoritative",
+    "position": "cur1.lwbGhebRdv7YjXTH_FkoiG52sdbDa0li3x5cNvqQ6GPsmDVx53PSTVHKSKMzmV8dSUTlbk2m_MvNrWSRUQD6PtAaMpI_xVi2cUtbO3aFEMH_GXoV7iDomXRF1C9cD4bcQzXCepgVUV9wYONW_KSHfmS-EEMKMDAzyguFnB8BmfChFCOjmrW1wCX0L-C-qAQ9FwkLRbfJTp5ygW0h_ysmv2NYa0PKL4jqbhCcq8SRnqty72ZD199aZ-8yqYJerG2FoJquLsh1-EiU4F0pxHrcG6IgvAuzjohd179JKhazAfj3-ty7OU4ANuQhjmmPVCCkr7fnB3tNGHuOEWZplmXMVOpV-gbTqsUt-5wqCxH2gnLUU1qaOGoQtbCI7ysAfbYxGmpcYI855TP8xILE3E3cxIA-2y6xcJ7KgW8sX0tuTxA3dKEq6XNtqICYLSWGGJn_KLdJzzoIi32feS2yj4GqbiP2-MN1qNoM-sWfVWkukSMAB2aoMTZBzMeOKuu6adHt6bd7-BncfNjAfGhm",
+    "quality": "unproven",
+    "observed_at": "2026-12-06T10:57:00Z",
+    "authoritative": false,
+    "uncertainty": {
+      "code": "history_unproven",
+      "authoritative_negative_allowed": false,
+      "reason": "witness_frontier_unverified_after_restore"
+    }
+  },
+  "created_at": "2026-12-06T10:00:00Z",
+  "updated_at": "2026-12-06T10:56:00Z",
+  "finished_at": null,
+  "redactions": [
+    "tap_tokens",
+    "host_paths"
+  ]
+}

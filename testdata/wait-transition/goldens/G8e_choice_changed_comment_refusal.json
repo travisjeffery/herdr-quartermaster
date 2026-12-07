@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "Human choice refused at ApplyWait for entitled authenticated operator: submitted comment_digest does not match challenge-bound expected_comment_digest for dec-7a8b9c0d1e2f@1 on chg-445566778899 (rejected before signature verification); decision remains OPEN and zero receipts were created.",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "reason": "operator_proof_payload_mismatch",
+      "mismatch_case": "changed_comment",
+      "decision_id": "dec-7a8b9c0d1e2f",
+      "rev": 1,
+      "challenge_id": "chg-445566778899",
+      "expected_comment_digest": "sha256:5e09834e057aef8475da9db30fb160da0694dacae3c02b28e0569138200c1e6d",
+      "submitted_comment_digest": "sha256:a1bfd26666f88bcad77b258322fcc0bf6411589e3f9ed8b45a11f5dd22cb1ab3",
+      "decision_state": "open",
+      "receipt_count": 0,
+      "close_admissions": 0
+    }
+  }
+}

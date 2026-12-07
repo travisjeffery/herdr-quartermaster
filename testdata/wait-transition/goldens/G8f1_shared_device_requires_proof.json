@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "Human choice refused at ApplyWait: remote allowlisted Tailnet device lacks verified exclusive non-agent endpoint isolation (exclusive_non_agent_endpoint=false) and supplied no independent Mechanism A operator cryptographic proof.",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "reason": "shared_device_requires_operator_proof",
+      "tailnet_whois_matched": true,
+      "fc2_self_host_excluded": true,
+      "exclusive_non_agent_endpoint": false
+    }
+  }
+}

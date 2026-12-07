@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "09610ee381fd900822b35a305a2cf41b7e0b11c57d3e17d418ca566022657c42",
+  "key": "v9-legacy-close-never-parked-queued",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0142",
+    "why": "legacy close fixture",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:19:00Z"
+}

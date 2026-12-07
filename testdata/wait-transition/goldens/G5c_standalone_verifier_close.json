@@ -1,0 +1,93 @@
+{
+  "v": 1,
+  "authority_grade": "authoritative_v2",
+  "close_mode": "standalone_verifier_cli",
+  "bead": "work-0142",
+  "task_state": "closed",
+  "exempt_admissions": 0,
+  "close_admissions": 1,
+  "user_facing_message": "Standalone close admitted via fresh bound independent verifier PASS (vrd-2200bb, 2/2 unique criteria verified on agy); PR-note exemptions are disabled under D1 Option 2.",
+  "authorization": {
+    "status": "granted_attempt",
+    "mode": "dial_auto",
+    "decision_id": null,
+    "receipt_id": null,
+    "chooser": null,
+    "executor": {
+      "kind": "worker",
+      "name": "worker:work-0142",
+      "attestation": {
+        "level": "agent",
+        "via": "cli"
+      }
+    },
+    "evaluator": {
+      "kind": "verifier",
+      "name": "agy",
+      "attestation": {
+        "level": "live_readonly",
+        "via": "apply_wait"
+      }
+    },
+    "evaluation_state": "verifier_passed",
+    "use_until": null,
+    "holds": []
+  },
+  "close_proof": {
+    "own_completed_pr": "unproven",
+    "merged_at_bound_head": "unproven",
+    "remaining_work": "none",
+    "clean_holds_and_obligations": "proven",
+    "verifier": "pass",
+    "missing_proof": [],
+    "bead_incarnation": 1,
+    "criteria_rev": 1,
+    "criteria_digest": "sha256:bca679b4e902049d4d5fdcf6b722e7326a9241cae365dbf7ba2c5be404595b2a",
+    "verifier_detail": {
+      "verdict_id": "vrd-2200bb",
+      "backend": "agy",
+      "mode": "live-readonly",
+      "derived": false,
+      "round": 2,
+      "max_rounds": 2,
+      "repair_of_verdict_id": "vrd-1100aa",
+      "prior_failed_evidence_bundle_digest": "sha256:dda38f8de923563f552f84b473ecfe07f01433d1397efd30ccdadd0f430a1f05",
+      "requested_criterion_ids": [
+        "c1",
+        "c2"
+      ],
+      "evaluated_criteria": [
+        {
+          "criterion_id": "c1",
+          "criterion_digest": "sha256:2fe686779ef763ec5ec489ddd687eb044404895b69fb87efa0621d4bbcf8a50e",
+          "pass": true,
+          "status": "pass",
+          "evidence_ref": "evid:work-0142/rev1/r2/c1",
+          "evidence_digest": "sha256:4f83e46b154c44871aed0f2804a0197eab3692367f36b7555c6df0bc8b10b92e",
+          "bound_criteria_rev": 1,
+          "bound_evidence_bundle_digest": "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e",
+          "bound_verifier_context_digest": "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1"
+        },
+        {
+          "criterion_id": "c2",
+          "criterion_digest": "sha256:6016677786a98b74890d0cec33ffea39275581b2b3fbe470eb217874b3f15ce6",
+          "pass": true,
+          "status": "pass",
+          "evidence_ref": "evid:work-0142/rev1/r2/c2",
+          "evidence_digest": "sha256:dc63168216896018b3d8ede7a1517c4f9e8933d7ee8571331080a9b451c0e202",
+          "bound_criteria_rev": 1,
+          "bound_evidence_bundle_digest": "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e",
+          "bound_verifier_context_digest": "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1"
+        }
+      ],
+      "evaluated_deliverable_digest": "sha256:e021f3a85dc4d703a35b2fcbc08ab30023ebe10ca11262bccd663f31d0e3e63d",
+      "evaluated_evidence_bundle_digest": "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e",
+      "verifier_context_digest": "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1",
+      "evaluated_at": "2026-12-06T02:28:00Z",
+      "freshness_until": "2026-12-06T03:28:00Z",
+      "unusable_reason": null
+    },
+    "human_evaluation": null,
+    "checked_at": "2026-12-06T02:29:00Z"
+  }
+}

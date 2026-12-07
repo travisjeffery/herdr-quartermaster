@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "69b852cc62e35603367da24b773e81ea3b5081950aef4a76c0626095f8a534ca",
+  "key": "v9-legacy-close-answered-blocked",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0142",
+    "why": "legacy close fixture",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:19:00Z"
+}

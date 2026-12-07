@@ -1,0 +1,103 @@
+{
+  "v": 1,
+  "kind": "run_list",
+  "installation_lineage": "inst-local-0000000000000001",
+  "authority_grade": "local_store",
+  "snapshot_quality": "local_best_effort",
+  "runs": [
+    {
+      "v": 1,
+      "kind": "run",
+      "run_id": "run-v-2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df",
+      "run_kind": "verb",
+      "verb": "CLOSE",
+      "legacy_ref": {
+        "store": "jobs",
+        "id": "2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df",
+        "alias_used": false
+      },
+      "installation_lineage": "inst-local-0000000000000001",
+      "authority_grade": "local_store",
+      "state": "parked",
+      "terminal": false,
+      "canceled": false,
+      "bead": "work-0142",
+      "wait": {
+        "kind": "approval_required",
+        "class": 3,
+        "critical": false,
+        "review_url": "http://control-host.example.ts.net:8642/inbox",
+        "target_hash": "a1b2c3d4"
+      },
+      "obligations": [],
+      "authorization": {
+        "status": "requested",
+        "mode": "legacy_parked_answer",
+        "decision_id": null,
+        "receipt_id": null,
+        "chooser": null,
+        "executor": {
+          "kind": "ticker",
+          "name": "ticker",
+          "attestation": {
+            "level": "system",
+            "via": "local_store"
+          }
+        },
+        "evaluator": null,
+        "evaluation_state": "pending",
+        "use_until": null,
+        "holds": []
+      },
+      "effects": [
+        {
+          "slot_id": "slot-1",
+          "kind": "bead.close",
+          "target": "work-0142",
+          "attempt": 0,
+          "receipt_id": null,
+          "use_until": null,
+          "state": "planned",
+          "provenance": "local_store",
+          "evidence": null
+        }
+      ],
+      "close_proof": {
+        "own_completed_pr": "unknown",
+        "merged_at_bound_head": "unknown",
+        "remaining_work": "unknown",
+        "clean_holds_and_obligations": "unknown",
+        "verifier": "not_run",
+        "missing_proof": [
+          "own_completed_pr",
+          "merged_at_bound_head",
+          "remaining_work",
+          "clean_holds_and_obligations"
+        ]
+      },
+      "result": null,
+      "lineage": null,
+      "as_of": {
+        "store": "jobs",
+        "position": null,
+        "quality": "complete",
+        "observed_at": "2026-12-06T02:22:00Z",
+        "authoritative": false,
+        "uncertainty": null
+      },
+      "created_at": "2026-12-06T02:19:00Z",
+      "updated_at": "2026-12-06T02:19:10Z",
+      "finished_at": null,
+      "redactions": []
+    }
+  ],
+  "as_of": {
+    "store": "multi",
+    "position": null,
+    "quality": "local_best_effort",
+    "observed_at": "2026-12-06T02:22:00Z",
+    "authoritative": false,
+    "uncertainty": null
+  },
+  "redactions": []
+}

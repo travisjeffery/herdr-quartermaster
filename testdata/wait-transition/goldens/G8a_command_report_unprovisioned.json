@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "error": {
+    "code": "unsupported_authority",
+    "message": "Human command report (RAN:) is held fail-closed: no separate-custody human_command_report capability is provisioned at ApplyWait (same-UID local board/CLI echoes do not prove non-agent origin).",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_command_report",
+      "reason": "operator_provenance_unverified"
+    }
+  }
+}
