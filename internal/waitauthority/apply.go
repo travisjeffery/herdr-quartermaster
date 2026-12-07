@@ -155,7 +155,9 @@ func (e *Engine) checkBarrierActive(ctx context.Context) *ProtocolError {
 		m = tx.Meta()
 		return nil
 	}); err != nil {
-		return NewStoppedBarrierError()
+		return NewError(CodeUnavailable, map[string]any{
+			"reason": "storage_unavailable",
+		}, "Storage unavailable while verifying barrier state: %v", err)
 	}
 	if m.Barrier != BarrierActive {
 		return NewStoppedBarrierError()
@@ -184,7 +186,7 @@ func (e *Engine) checkTxBarrierAndFence(tx StoreTx, reqFenceTerm uint64, now tim
 	return nil
 }
 
-func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Time, operation string) *ProtocolError {
+func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Time, operation string, witnessSealed *bool) *ProtocolError {
 	m := tx.Meta()
 	if e.witness == nil {
 		m.CommitPos++
@@ -229,24 +231,38 @@ func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Tim
 		perr.InternalReason = "witness_commit_failed"
 		return perr
 	}
+	if witnessSealed != nil {
+		*witnessSealed = true
+	}
 	return nil
 }
 
 // finalizeTxErr transitions the installation to STOPPED whenever a synchronous
 // witness commit failed OR storage commit failed after witness sealing so that
 // diverged storage/witness state can never serve actionable reads or replays.
-func (e *Engine) finalizeTxErr(ctx context.Context, outErr *ProtocolError, txErr error) *ProtocolError {
+// Pre-witness RunTx failures (caller cancellation, dial error, lock timeout)
+// return retryable 503 unavailable without latching STOPPED barrier.
+func (e *Engine) finalizeTxErr(ctx context.Context, outErr *ProtocolError, txErr error, witnessSealed bool) *ProtocolError {
 	if outErr != nil {
 		if outErr.InternalReason == "witness_commit_failed" {
 			e.forcedStopped.Store(true)
-			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_commit_failed")
+			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = e.EnterStoppedBarrier(persistCtx, UncertaintyHistoryUnproven, "witness_commit_failed")
 		}
 		return outErr
 	}
 	if txErr != nil {
-		e.forcedStopped.Store(true)
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "storage_commit_failed_after_tx")
-		return NewStoppedBarrierError()
+		if witnessSealed {
+			e.forcedStopped.Store(true)
+			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = e.EnterStoppedBarrier(persistCtx, UncertaintyHistoryUnproven, "storage_commit_failed_after_tx")
+			return NewStoppedBarrierError()
+		}
+		return NewError(CodeUnavailable, map[string]any{
+			"reason": "storage_unavailable",
+		}, "Storage transaction failed before witness seal: %v", txErr)
 	}
 	return nil
 }
@@ -354,7 +370,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 	if req.Ingress.RemoteDeviceID != "" {
 		dev, ok := e.custody.RemoteDevices[req.Ingress.RemoteDeviceID]
 		if !ok || !req.Ingress.RemoteTailnetWhoisMatched || !dev.TailnetWhoisMatched ||
-			!req.Ingress.RemoteFC2SelfHostExcluded || !dev.FC2SelfHostExcluded {
+			!req.Ingress.RemoteFC2SelfHostExcluded || !dev.FC2SelfHostExcluded || !dev.allowsScope(req.Scope) {
 			return nil, GenericNotAuthorizedError("remote_device_not_authorized")
 		}
 		if !dev.ExclusiveNonAgentEndpoint {
@@ -501,8 +517,9 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 	}
 
 	var (
-		minted *ChallengeRecord
-		outErr *ProtocolError
+		minted        *ChallengeRecord
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -587,7 +604,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 
 			switch req.Disposition {
 			case "answer", "workflow_approve":
-				if perr := validateHumanAnswerOptionsAndTextMode(dec, req.ChoiceTag, req.OptionIDOrTextDigest, req.CommentPresent); perr != nil {
+				if perr := validateHumanAnswerOptionsAndTextMode(dec, req.ChoiceTag, req.OptionIDOrTextDigest, nil, false, req.CommentPresent, req.CommentText); perr != nil {
 					outErr = redactForTier(tier, perr, string(perr.Code))
 					return outErr
 				}
@@ -688,7 +705,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 			Outcome:    "issued",
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "challenge.issue"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "challenge.issue", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -696,7 +713,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 		minted = &cp
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return minted, nil
@@ -948,8 +965,9 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 	}
 
 	var (
-		resp   *CommitHumanChoiceResponse
-		outErr *ProtocolError
+		resp          *CommitHumanChoiceResponse
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -1290,7 +1308,7 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 			}
 		}
 		if req.Disposition == "answer" || req.Disposition == "workflow_approve" {
-			if perr := validateHumanAnswerOptionsAndTextMode(dec, req.ChoiceTag, req.OptionID, req.CommentPresent); perr != nil {
+			if perr := validateHumanAnswerOptionsAndTextMode(dec, req.ChoiceTag, req.OptionID, req.FreeText, true, req.CommentPresent, req.CommentText); perr != nil {
 				outErr = redactForTier(tier, perr, string(perr.Code))
 				return outErr
 			}
@@ -1629,12 +1647,20 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 			dec.State = DecisionAnswered
 			dec.ReceiptID = rcptID
 			tx.PutDecision(dec)
+			if bead.ActiveDecisionID == dec.DecisionID {
+				bead.ActiveDecisionID = ""
+				tx.PutBead(bead)
+			}
 			authStat = AuthStatusGrantedAttempt
 		case "withdraw":
 			dec.State = DecisionWithdrawn
 			dec.ReceiptID = rcptID
 			dec.DispositionHoldReason = req.ReasonText
 			tx.PutDecision(dec)
+			if bead.ActiveDecisionID == dec.DecisionID {
+				bead.ActiveDecisionID = ""
+				tx.PutBead(bead)
+			}
 			authStat = AuthStatusWithdrawn
 		case "supersede":
 			dec.State = DecisionSuperseded
@@ -1685,9 +1711,9 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 				CreatedAt:           now,
 				OwnerActor:          parsedManifest.ActorBinding.OwnerActor,
 				AllowedTextMode:     parsedManifest.AllowedTextMode,
-				HumanOnly:           parsedManifest.Policy.HumanOnly,
+				HumanOnly:           parsedManifest.Policy.HumanOnly || parsedManifest.ActorBinding.ChannelScope == "operator_only",
 				Critical:            parsedManifest.Policy.Critical,
-				Class:               int(parsedManifest.ClassAndCounts.StatedClass),
+				Class:               max(int(parsedManifest.ClassAndCounts.StatedClass), int(parsedManifest.ClassAndCounts.ComputedFloorClass)),
 			}
 			if parsedManifest.ActorBinding.RecipientID != nil {
 				succRec.RecipientID = *parsedManifest.ActorBinding.RecipientID
@@ -1736,7 +1762,7 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 			Outcome:    rcptID,
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "decision."+req.Disposition); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "decision."+req.Disposition, &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -1813,7 +1839,7 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 		}
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return resp, nil
@@ -2165,10 +2191,30 @@ func validateSupersedeManifestLinkage(tx StoreTx, meta InstallationMeta, dec *De
 	return nil
 }
 
-func validateHumanAnswerOptionsAndTextMode(dec *DecisionRecord, choiceTag string, optionID *string, commentPresent bool) *ProtocolError {
+func validateHumanAnswerOptionsAndTextMode(
+	dec *DecisionRecord,
+	choiceTag string,
+	optionOrDigest *string,
+	freeText *string,
+	requireFreeText bool,
+	commentPresent bool,
+	commentText *string,
+) *ProtocolError {
+	// 1. Enforce closed choice_tag enum across ALL mechanisms (including keyless B1/Tap).
+	switch choiceTag {
+	case "option", "option_with_comment", "free_text":
+	default:
+		return NewError(CodeInvalidOption, map[string]any{
+			"operation_scope": string(ScopeHumanChoice),
+			"reason":          "invalid_choice_tag",
+			"choice_tag":      choiceTag,
+		}, "Answer choice_tag %q must be option, option_with_comment, or free_text.", choiceTag)
+	}
+
+	// 2. Enforce allowed_text_mode.
 	switch dec.AllowedTextMode {
 	case "none":
-		if choiceTag == "free_text" || commentPresent {
+		if choiceTag == "free_text" || choiceTag == "option_with_comment" || commentPresent {
 			return NewError(CodeInvalidOption, map[string]any{
 				"operation_scope":   string(ScopeHumanChoice),
 				"reason":            "text_mode_forbids_text",
@@ -2192,16 +2238,94 @@ func validateHumanAnswerOptionsAndTextMode(dec *DecisionRecord, choiceTag string
 			}, "Decision %s@%d requires free_text (allowed_text_mode=free_text_only).", dec.DecisionID, dec.Rev)
 		}
 	}
-	if dec.Terms != nil && (choiceTag == "option" || choiceTag == "option_with_comment") {
-		if optionID == nil {
+
+	// 3. Enforce exact option / comment / free_text pairing for each choice_tag.
+	switch choiceTag {
+	case "option":
+		if optionOrDigest == nil || !ValidateOptionID(*optionOrDigest) {
 			return NewError(CodeInvalidOption, map[string]any{
 				"operation_scope": string(ScopeHumanChoice),
-				"reason":          "missing_option_id",
+				"reason":          "invalid_option_id",
 			}, "Option choice requires a valid option_id.")
 		}
+		if commentPresent || (commentText != nil && *commentText != "") {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope": string(ScopeHumanChoice),
+				"reason":          "comment_not_allowed_for_option",
+			}, "choice_tag=option forbids comment_present or comment_text.")
+		}
+		if freeText != nil && *freeText != "" {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope": string(ScopeHumanChoice),
+				"reason":          "free_text_not_allowed_for_option",
+			}, "choice_tag=option forbids free_text.")
+		}
+	case "option_with_comment":
+		if optionOrDigest == nil || !ValidateOptionID(*optionOrDigest) {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope": string(ScopeHumanChoice),
+				"reason":          "invalid_option_id",
+			}, "option_with_comment requires a valid option_id.")
+		}
+		if !commentPresent || commentText == nil || strings.TrimSpace(*commentText) == "" {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope": string(ScopeHumanChoice),
+				"reason":          "missing_or_blank_comment",
+			}, "option_with_comment requires comment_present=true and non-blank comment_text.")
+		}
+		if err := ValidateUTF8ScalarString(*commentText); err != nil {
+			return NewError(CodeInvalidRequest, map[string]any{
+				"operation_scope": string(ScopeHumanChoice),
+				"reason":          "invalid_utf8",
+			}, "comment_text violates UTF-8 scalar string invariant: %v", err)
+		}
+		if freeText != nil && *freeText != "" {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope": string(ScopeHumanChoice),
+				"reason":          "free_text_not_allowed_for_option_with_comment",
+			}, "choice_tag=option_with_comment forbids free_text.")
+		}
+	case "free_text":
+		if commentPresent || (commentText != nil && *commentText != "") {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope": string(ScopeHumanChoice),
+				"reason":          "comment_not_allowed_for_free_text",
+			}, "choice_tag=free_text forbids comment_present or comment_text.")
+		}
+		if requireFreeText {
+			if optionOrDigest != nil {
+				return NewError(CodeInvalidOption, map[string]any{
+					"operation_scope": string(ScopeHumanChoice),
+					"reason":          "option_not_allowed_for_free_text",
+				}, "choice_tag=free_text forbids option_id.")
+			}
+			if freeText == nil || strings.TrimSpace(*freeText) == "" {
+				return NewError(CodeInvalidOption, map[string]any{
+					"operation_scope": string(ScopeHumanChoice),
+					"reason":          "missing_or_blank_free_text",
+				}, "choice_tag=free_text requires non-blank free_text.")
+			}
+			if err := ValidateUTF8ScalarString(*freeText); err != nil {
+				return NewError(CodeInvalidRequest, map[string]any{
+					"operation_scope": string(ScopeHumanChoice),
+					"reason":          "invalid_utf8",
+				}, "free_text violates UTF-8 scalar string invariant: %v", err)
+			}
+		} else {
+			if optionOrDigest == nil || !ValidateSHA256Digest(*optionOrDigest) {
+				return NewError(CodeInvalidOption, map[string]any{
+					"operation_scope": string(ScopeHumanChoice),
+					"reason":          "invalid_free_text_digest",
+				}, "free_text challenge requires sha256 option_id_or_text_digest.")
+			}
+		}
+	}
+
+	// 4. Enforce structured decision_terms_v1 option membership & close prohibition.
+	if dec.Terms != nil && (choiceTag == "option" || choiceTag == "option_with_comment") {
 		var matched *DecisionOptionV1
 		for i := range dec.Terms.Options {
-			if dec.Terms.Options[i].OptionID == *optionID {
+			if dec.Terms.Options[i].OptionID == *optionOrDigest {
 				matched = &dec.Terms.Options[i]
 				break
 			}
@@ -2210,8 +2334,8 @@ func validateHumanAnswerOptionsAndTextMode(dec *DecisionRecord, choiceTag string
 			return NewError(CodeInvalidOption, map[string]any{
 				"operation_scope": string(ScopeHumanChoice),
 				"reason":          "unknown_option_id",
-				"option_id":       *optionID,
-			}, "Option %q is not defined on decision %s@%d.", *optionID, dec.DecisionID, dec.Rev)
+				"option_id":       *optionOrDigest,
+			}, "Option %q is not defined on decision %s@%d.", *optionOrDigest, dec.DecisionID, dec.Rev)
 		}
 		if matched.ActionKind == "close" {
 			return NewDelegatedCloseDisabledError(BeadStatusOpen)

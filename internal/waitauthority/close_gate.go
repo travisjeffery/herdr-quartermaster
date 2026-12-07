@@ -227,8 +227,9 @@ func (e *Engine) closeBeadHelperCleanup(ctx context.Context, req CloseBeadReques
 	now = now.UTC()
 
 	var (
-		resp   *CloseBeadResponse
-		outErr *ProtocolError
+		resp          *CloseBeadResponse
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -304,7 +305,7 @@ func (e *Engine) closeBeadHelperCleanup(ctx context.Context, req CloseBeadReques
 			Outcome:    "closed",
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "bead.close.helper_cleanup"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "bead.close.helper_cleanup", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -322,7 +323,7 @@ func (e *Engine) closeBeadHelperCleanup(ctx context.Context, req CloseBeadReques
 		resp = &CloseBeadResponse{StoredRecord: rec, WireResponse: rec}
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return resp, nil
@@ -456,8 +457,9 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 	}
 
 	var (
-		resp   *CloseBeadResponse
-		outErr *ProtocolError
+		resp          *CloseBeadResponse
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -768,7 +770,7 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 			Outcome:    "closed",
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "bead.close.human_eval"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "bead.close.human_eval", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -829,7 +831,7 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 		resp = &CloseBeadResponse{StoredRecord: stored, WireResponse: wire}
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return resp, nil
@@ -904,8 +906,9 @@ func (e *Engine) closeBeadStandaloneVerifier(ctx context.Context, req CloseBeadR
 	}
 
 	var (
-		resp   *CloseBeadResponse
-		outErr *ProtocolError
+		resp          *CloseBeadResponse
+		outErr        *ProtocolError
+		witnessSealed bool
 		// substantiveFailPersisted signals that a genuine FAIL verdict updated
 		// consecutive_fails/verifier_failures and MUST commit cleanly even though
 		// CloseBead returns 409 close_unproven to the caller!
@@ -947,7 +950,7 @@ func (e *Engine) closeBeadStandaloneVerifier(ctx context.Context, req CloseBeadR
 				outErr = perr
 				return perr
 			}
-			return e.commitStandaloneVerifierPass(ctx, tx, bead, bead.LatestVerifierPass, req, now, &resp, &outErr)
+			return e.commitStandaloneVerifierPass(ctx, tx, bead, bead.LatestVerifierPass, req, now, &resp, &outErr, &witnessSealed)
 		}
 
 		// Pre-close guard (c): verifier round cap and repair linkage.
@@ -1084,7 +1087,7 @@ func (e *Engine) closeBeadStandaloneVerifier(ctx context.Context, req CloseBeadR
 				Reason:     in.VerdictID,
 				RecordedAt: now,
 			})
-			if perr := e.sealTxWithWitness(ctx, tx, now, "bead.verifier.fail"); perr != nil {
+			if perr := e.sealTxWithWitness(ctx, tx, now, "bead.verifier.fail", &witnessSealed); perr != nil {
 				outErr = perr
 				return perr
 			}
@@ -1158,7 +1161,7 @@ func (e *Engine) closeBeadStandaloneVerifier(ctx context.Context, req CloseBeadR
 				UnusableReason:                  nil,
 			}
 			bead.LatestVerifierPass = verdict
-			return e.commitStandaloneVerifierPass(ctx, tx, bead, verdict, req, now, &resp, &outErr)
+			return e.commitStandaloneVerifierPass(ctx, tx, bead, verdict, req, now, &resp, &outErr, &witnessSealed)
 
 		default:
 			outErr = NewError(CodeCloseUnproven, map[string]any{
@@ -1171,7 +1174,7 @@ func (e *Engine) closeBeadStandaloneVerifier(ctx context.Context, req CloseBeadR
 		}
 	})
 
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	if substantiveFailErr != nil {
@@ -1189,6 +1192,7 @@ func (e *Engine) commitStandaloneVerifierPass(
 	now time.Time,
 	resp **CloseBeadResponse,
 	outErr **ProtocolError,
+	witnessSealed *bool,
 ) error {
 	type evaluatedWireCriterion struct {
 		CriterionID                string `json:"criterion_id"`
@@ -1301,7 +1305,7 @@ func (e *Engine) commitStandaloneVerifierPass(
 		Reason:     verdict.VerdictID,
 		RecordedAt: now,
 	})
-	if perr := e.sealTxWithWitness(ctx, tx, now, "bead.close.standalone_verifier"); perr != nil {
+	if perr := e.sealTxWithWitness(ctx, tx, now, "bead.close.standalone_verifier", witnessSealed); perr != nil {
 		*outErr = perr
 		return perr
 	}

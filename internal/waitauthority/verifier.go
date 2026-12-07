@@ -37,6 +37,16 @@ type CandidateVerdictInput struct {
 //  5. Fail-closed rejection BEFORE store or reuse with 0 rounds spent and
 //     close_proof.verifier == "not_run" (never "stale", never "fail").
 func ValidateCandidatePassReport(bead *BeadRecord, in CandidateVerdictInput, checkedAt time.Time) *ProtocolError {
+	if !ValidateVerdictID(in.VerdictID) {
+		return closeUnprovenCoverageErr(bead, in, checkedAt, "invalid_verdict_id", []string{"fresh_bound_verifier_pass"},
+			fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: invalid verdict_id %q. Not stored as pass.", in.Backend, in.VerdictID),
+			requestedIDs(bead.RequestedCriteria), evaluatedIDs(in.EvaluatedCriteria), nil)
+	}
+	if in.EvaluatedAt.IsZero() {
+		return closeUnprovenCoverageErr(bead, in, checkedAt, "missing_evaluated_at", []string{"fresh_bound_verifier_pass"},
+			fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: missing evaluated_at timestamp. Not stored as pass.", in.Backend),
+			requestedIDs(bead.RequestedCriteria), evaluatedIDs(in.EvaluatedCriteria), nil)
+	}
 	if len(bead.RequestedCriteria) == 0 {
 		return closeUnprovenCoverageErr(bead, in, checkedAt, "missing_explicit_acceptance_criteria", []string{"explicit_acceptance_criteria"},
 			"Standalone verifier close refused: ordinary task bead lacks explicit acceptance criteria.", nil, nil, nil)
@@ -147,7 +157,7 @@ func ValidateCandidatePassReport(bead *BeadRecord, in CandidateVerdictInput, che
 // genuine complete negative evaluation (valid 1:1 coverage with at least one
 // substantive failing criterion row and not policy_blocked).
 func ValidateSubstantiveFailReport(bead *BeadRecord, in CandidateVerdictInput) (failingIDs []string, ok bool) {
-	if len(bead.RequestedCriteria) == 0 || in.Derived {
+	if !ValidateVerdictID(in.VerdictID) || len(bead.RequestedCriteria) == 0 || in.Derived {
 		return nil, false
 	}
 	reqByID := make(map[string]CriterionSpec, len(bead.RequestedCriteria))

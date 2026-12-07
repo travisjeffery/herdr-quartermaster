@@ -1495,3 +1495,70 @@ func TestBeadsAuthorityLiveDoltServer(t *testing.T) {
 		t.Fatalf("live Dolt barrier unexpectedly entered %s after concurrent CommitHumanChoice race", authHum1.Store().Snapshot().Meta.Barrier)
 	}
 }
+
+func TestBeadsAuthorityPreWitnessCanceledCtxDoesNotBrickStopped(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	bead := &waitauthority.BeadRecord{
+		BeadID: "work-0142", Kind: waitauthority.BeadKindTask, Incarnation: 1, Status: waitauthority.BeadStatusOpen,
+	}
+	auth, _, _, _ := newBeadsAuthorityHarness(t, waitauthority.CustodyConfig{}, now, bead)
+
+	opIngress := waitauthority.IngressContext{
+		Authenticated: true, PrincipalID: "coordinator", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	// Pre-witness canceled context across PublishDecision, SubmitRun, CancelObject,
+	// AdmitEffectSlot, CommitAgentChoice, and CloseBead MUST return retryable 503
+	// unavailable WITHOUT latching STOPPED barrier!
+	exp := now.Add(time.Hour)
+	if _, perr := auth.Engine().PublishDecision(canceledCtx, waitauthority.PublishDecisionRequest{
+		FenceTerm: 1, Ingress: opIngress, DecisionID: "dec-1234567890ab", Rev: 1,
+		BeadID: "work-0142", TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: false, Class: 3,
+	}); perr == nil || perr.Code != waitauthority.CodeUnavailable {
+		t.Fatalf("PublishDecision canceled ctx: expected 503 unavailable, got %v", perr)
+	}
+	if _, perr := auth.Engine().SubmitRun(canceledCtx, waitauthority.SubmitRunRequest{
+		FenceTerm: 1, Ingress: opIngress, IdempotencyKey: "k-canceled-1", RunKind: "goal", BeadID: "work-0142",
+	}); perr == nil || perr.Code != waitauthority.CodeUnavailable {
+		t.Fatalf("SubmitRun canceled ctx: expected 503 unavailable, got %v", perr)
+	}
+	if _, perr := auth.Engine().CancelObject(canceledCtx, waitauthority.CancelObjectRequest{
+		FenceTerm: 1, Ingress: opIngress, TargetKind: waitauthority.ObjectRun,
+		TargetID: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d", BeadID: "work-0142", IdempotencyKey: "k-cnl-canceled", Reason: "test",
+	}); perr == nil || perr.Code != waitauthority.CodeUnavailable {
+		t.Fatalf("CancelObject canceled ctx: expected 503 unavailable, got %v", perr)
+	}
+	if _, perr := auth.Engine().AdmitEffectSlot(canceledCtx, waitauthority.AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: opIngress, TargetID: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+		SlotID: "slot-1", ReceiptID: "rcpt-000000000001", Attempt: 1, Kind: "github.pr.merge", SinkFenceable: true,
+	}); perr == nil || perr.Code != waitauthority.CodeUnavailable {
+		t.Fatalf("AdmitEffectSlot canceled ctx: expected 503 unavailable, got %v", perr)
+	}
+	if _, perr := auth.Engine().CommitAgentChoice(canceledCtx, waitauthority.CommitAgentChoiceRequest{
+		FenceTerm: 1, Ingress: opIngress, DecisionID: "dec-1234567890ab", Rev: 1, OptionID: "opt-1", AutonomyLevel: 5,
+	}); perr == nil || perr.Code != waitauthority.CodeUnavailable {
+		t.Fatalf("CommitAgentChoice canceled ctx: expected 503 unavailable, got %v", perr)
+	}
+	if _, perr := auth.Engine().CloseBead(canceledCtx, waitauthority.CloseBeadRequest{
+		FenceTerm: 1, Ingress: opIngress, Mode: waitauthority.CloseModeStandaloneVerifier,
+		WriterKind: "worker", BeadID: "work-0142", AutonomyLevel: 5,
+	}); perr == nil || perr.Code != waitauthority.CodeUnavailable {
+		t.Fatalf("CloseBead canceled ctx: expected 503 unavailable, got %v", perr)
+	}
+
+	// Installation MUST still be BarrierActive and healthy callers succeed immediately!
+	if snap := auth.Store().Snapshot(); snap.Meta.Barrier != waitauthority.BarrierActive || snap.Meta.CommitPos != 0 {
+		t.Fatalf("pre-witness canceled ctx bricked store: barrier=%s commit_pos=%d", snap.Meta.Barrier, snap.Meta.CommitPos)
+	}
+	if _, perr := auth.Engine().SubmitRun(ctx, waitauthority.SubmitRunRequest{
+		FenceTerm: 1, Ingress: opIngress, IdempotencyKey: "k-healthy-after-cancel", RunKind: "goal", BeadID: "work-0142",
+	}); perr != nil {
+		t.Fatalf("healthy caller after pre-witness canceled ctx failed: %v", perr)
+	}
+}

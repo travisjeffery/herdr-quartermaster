@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -1195,5 +1196,171 @@ func TestB2OperatorDeviceEvalSeparationAndMechTapDeviceBinding(t *testing.T) {
 		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
 	}); perr != nil {
 		t.Fatalf("matching MechTap device commit failed: %v", perr)
+	}
+}
+
+func TestKeylessB1AndTapEnforceClosedChoiceTagAndOptionCommentFreeTextPairing(t *testing.T) {
+	ctx := context.Background()
+	now := mustParseTime(t, "2026-12-06T10:10:00Z")
+	cust := CustodyConfig{
+		MechanismB1Configured: true,
+		ConfiguredOperatorUID: 1000,
+		WorkerUIDs:            []uint32{2000},
+		B1Sockets: map[CapabilityScope]B1SocketConfig{
+			ScopeHumanChoice: {
+				Scope:             ScopeHumanChoice,
+				OperatorChannelID: "op-socket-choice-uid-1000",
+				SocketPath:        "/run/waitauthority/op-choice.sock",
+				Mode:              0o600,
+				OperatorName:      "operator",
+			},
+		},
+		RemoteDevices: map[string]RemoteDeviceConfig{
+			"dev-tap-strict": {
+				DeviceID:                  "dev-tap-strict",
+				OperatorName:              "operator",
+				TailnetWhoisMatched:       true,
+				FC2SelfHostExcluded:       true,
+				ExclusiveNonAgentEndpoint: true,
+				AllowedScopes:             []CapabilityScope{ScopeHumanChoice},
+			},
+			"dev-shared-eval-only": {
+				DeviceID:                  "dev-shared-eval-only",
+				OperatorName:              "operator",
+				TailnetWhoisMatched:       true,
+				FC2SelfHostExcluded:       true,
+				ExclusiveNonAgentEndpoint: false,
+				AllowedScopes:             []CapabilityScope{ScopeHumanEval}, // NOT human_choice!
+			},
+		},
+	}
+
+	b1Ingress := IngressContext{
+		Authenticated: true, PrincipalID: "operator:peercred", LookupEntitled: true,
+		OperatorDiagnosticEntitled: true, IngressMechanism: MechOperatorSocket,
+		SocketScope: ScopeHumanChoice, SocketMode: 0o600,
+		HasKernelPeerCred: true, KernelPeerUID: 1000,
+	}
+	tapIngress := IngressContext{
+		Authenticated: true, PrincipalID: "tap:dev-tap-strict", LookupEntitled: true,
+		OperatorDiagnosticEntitled: true, IngressMechanism: MechTap,
+		RemoteDeviceID: "dev-tap-strict", RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+	}
+
+	// Publish structured Terms with AllowedTextMode="none" (mutating manifestG8g1Pretty to none).
+	noneManifest := strings.Replace(manifestG8g1Pretty, `"allowed_text_mode": "comment_only"`, `"allowed_text_mode": "none"`, 1)
+	_, canonNone, perr := ParseAndValidateDecisionTermsV1([]byte(noneManifest))
+	if perr != nil {
+		t.Fatalf("parse noneManifest: %v", perr)
+	}
+	eng, store, _, _, _ := newTestEngineWithBeads(t, cust, now, defaultTaskBead(testBeadID, BeadStatusOpen), defaultTaskBead("work-ft", BeadStatusOpen))
+	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), DecisionID: "dec-8e9f0a1b2c3d", Rev: 1,
+		BeadID: testBeadID, CanonicalTermsBytes: canonNone,
+	}); perr != nil {
+		t.Fatalf("PublishDecision none: %v", perr)
+	}
+
+	// Non-blocking check: scope-ineligible shared remote device at IssueChallenge MUST fail
+	// with generic sanitized 403 (remote_device_not_authorized), NOT shared_device_requires_operator_proof!
+	_, errSharedWrongScope := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1,
+		Ingress: IngressContext{
+			Authenticated: true, PrincipalID: "remote:shared", LookupEntitled: true,
+			IngressMechanism: MechTap, RemoteDeviceID: "dev-shared-eval-only",
+			RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+		},
+		Scope: ScopeHumanChoice, DecisionID: "dec-8e9f0a1b2c3d", Rev: 1,
+		Disposition: "answer", ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	assertGenericSanitized403(t, errSharedWrongScope)
+
+	// 1. Both B1 and Tap MUST reject empty/invalid ChoiceTag, nil OptionID, and comment/free_text mismatches at IssueChallenge!
+	for _, ing := range []IngressContext{b1Ingress, tapIngress} {
+		for _, bad := range []struct {
+			name string
+			req  IssueChallengeRequest
+		}{
+			{
+				name: "empty_choice_tag",
+				req: IssueChallengeRequest{
+					FenceTerm: 1, Ingress: ing, Scope: ScopeHumanChoice,
+					DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "answer", ChoiceTag: "",
+				},
+			},
+			{
+				name: "unknown_choice_tag",
+				req: IssueChallengeRequest{
+					FenceTerm: 1, Ingress: ing, Scope: ScopeHumanChoice,
+					DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "answer", ChoiceTag: "custom",
+				},
+			},
+			{
+				name: "option_nil_option_id",
+				req: IssueChallengeRequest{
+					FenceTerm: 1, Ingress: ing, Scope: ScopeHumanChoice,
+					DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "answer", ChoiceTag: "option",
+				},
+			},
+			{
+				name: "option_with_comment_on_none_mode",
+				req: IssueChallengeRequest{
+					FenceTerm: 1, Ingress: ing, Scope: ScopeHumanChoice,
+					DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "answer",
+					ChoiceTag: "option_with_comment", OptionIDOrTextDigest: strPtr("opt-1"),
+					CommentPresent: true, CommentText: strPtr("hello"),
+				},
+			},
+		} {
+			if _, errBad := eng.IssueChallenge(ctx, bad.req); errBad == nil || errBad.Code != CodeInvalidOption {
+				t.Fatalf("%s (%s): expected 400 invalid_option, got %v", ing.IngressMechanism, bad.name, errBad)
+			}
+		}
+	}
+
+	// 2. Also verify comment_only rejects blank comment and option+commentPresent mismatch;
+	// and free_text_only rejects blank/nil FreeText and OptionID+free_text!
+	exp := now.Add(time.Hour)
+	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), DecisionID: "dec-111122223333", Rev: 1,
+		BeadID: "work-ft", TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "comment_only", HumanOnly: true, Class: 5,
+	}); perr != nil {
+		t.Fatalf("PublishDecision comment_only: %v", perr)
+	}
+	if _, errBlankCmt := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: b1Ingress, Scope: ScopeHumanChoice,
+		DecisionID: "dec-111122223333", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option_with_comment", OptionIDOrTextDigest: strPtr("opt-1"),
+		CommentPresent: true, CommentText: strPtr("   \t  "),
+	}); errBlankCmt == nil || errBlankCmt.Code != CodeInvalidOption {
+		t.Fatalf("blank comment on option_with_comment must fail 400 invalid_option, got %v", errBlankCmt)
+	}
+
+	// 3. Defense-in-depth at CommitHumanChoice: even if a legacy/corrupted challenge existed
+	// with ChoiceTag="", keyless B1/Tap CommitHumanChoice MUST refuse 400 invalid_option!
+	snapLegacy := store.Snapshot()
+	snapLegacy.Challenges["chg-abcdef123456"] = &ChallengeRecord{
+		ChallengeID: "chg-abcdef123456", Scope: ScopeHumanChoice, Nonce: "nonce-legacy-empty-tag-01",
+		ChannelMechanism: MechOperatorSocket, OperatorChannelID: "op-socket-choice-uid-1000",
+		IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute),
+		InstallationID: testInstallID, HistoryLineage: testInstallID,
+		BeadID: testBeadID, BeadIncarnation: 1, DecisionID: "dec-8e9f0a1b2c3d", Rev: 1,
+		AuthDigest:  snapLegacy.Decisions[DecisionKey("dec-8e9f0a1b2c3d", 1)].AuthDigest,
+		TargetRef:   snapLegacy.Decisions[DecisionKey("dec-8e9f0a1b2c3d", 1)].TargetRef,
+		Disposition: "answer", ChoiceTag: "",
+	}
+	store.ReplaceStateForFaultInjection(snapLegacy)
+	if _, errCommitBad := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: b1Ingress,
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, ChallengeID: "chg-abcdef123456", ConfirmNonce: "nonce-legacy-empty-tag-01",
+		Disposition: "answer", ChoiceTag: "", OptionID: nil,
+	}); errCommitBad == nil || errCommitBad.Code != CodeInvalidOption {
+		t.Fatalf("keyless B1 CommitHumanChoice with empty ChoiceTag must fail 400 invalid_option, got %v", errCommitBad)
+	}
+	if store.Snapshot().Decisions[DecisionKey("dec-8e9f0a1b2c3d", 1)].State != DecisionOpen {
+		t.Fatalf("rejected empty-choice_tag commit must leave decision OPEN")
 	}
 }

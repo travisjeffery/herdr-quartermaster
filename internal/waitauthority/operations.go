@@ -40,8 +40,9 @@ func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*Admissio
 		return nil, GenericNotAuthorizedError("unauthenticated_or_revoked")
 	}
 
-	// Permanent 400 on ANSWER verb or arbitrary argv across every unified surface.
-	if strings.EqualFold(req.Verb, "ANSWER") {
+	// Permanent 400 on ANSWER verb (including whitespace-padded) or arbitrary argv.
+	trimmedVerb := strings.TrimSpace(req.Verb)
+	if strings.EqualFold(trimmedVerb, "ANSWER") {
 		return nil, newOrderedError(
 			CodeInvalidRequest,
 			"Verb ANSWER is permanently forbidden on run submission; use decision.answer.",
@@ -69,8 +70,9 @@ func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*Admissio
 		return nil, perr
 	}
 
-	// Unconditional fail-closed delegated CLOSE refusal under D1 Option 2 (G4a).
-	if strings.EqualFold(req.Verb, "CLOSE") {
+	// Unconditional fail-closed delegated CLOSE refusal under D1 Option 2 (G4a),
+	// including whitespace-padded variants.
+	if strings.EqualFold(trimmedVerb, "CLOSE") {
 		taskState := BeadStatusOpen
 		if req.BeadID != "" {
 			_ = e.store.RunTx(ctx, func(tx StoreTx) error {
@@ -83,6 +85,34 @@ func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*Admissio
 		return nil, NewDelegatedCloseDisabledError(taskState)
 	}
 
+	// Enforce closed verb allowlist (reject empty, padded, or unknown verbs).
+	canonicalVerb := ""
+	switch req.RunKind {
+	case "verb":
+		if req.Verb != trimmedVerb || trimmedVerb == "" {
+			return nil, NewError(CodeInvalidRequest, map[string]any{
+				"reason": "invalid_verb",
+				"verb":   req.Verb,
+			}, "run_kind=verb requires a non-empty, unpadded allowed verb.")
+		}
+		switch strings.ToUpper(trimmedVerb) {
+		case "MERGE", "DISPATCH", "RESUME", "WORKFLOW":
+			canonicalVerb = strings.ToUpper(trimmedVerb)
+		default:
+			return nil, NewError(CodeInvalidRequest, map[string]any{
+				"reason": "invalid_verb",
+				"verb":   req.Verb,
+			}, "Unsupported run verb %q.", req.Verb)
+		}
+	case "goal":
+		if trimmedVerb != "" {
+			return nil, NewError(CodeInvalidRequest, map[string]any{
+				"reason": "verb_forbidden_for_goal",
+				"verb":   req.Verb,
+			}, "run_kind=goal forbids verb %q.", req.Verb)
+		}
+	}
+
 	reqDigest := req.RequestDigest
 	if reqDigest == "" {
 		canon, _ := CanonicalJSONUTF8(map[string]any{
@@ -91,14 +121,15 @@ func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*Admissio
 			"parent_run_id": req.ParentRunID,
 			"run_kind":      req.RunKind,
 			"slot":          req.Slot,
-			"verb":          req.Verb,
+			"verb":          canonicalVerb,
 		})
 		reqDigest = SHA256Digest(canon)
 	}
 
 	var (
-		env    *AdmissionEnvelope
-		outErr *ProtocolError
+		env           *AdmissionEnvelope
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -172,7 +203,7 @@ func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*Admissio
 			TargetID:        runID,
 			RunID:           runID,
 			RunKind:         req.RunKind,
-			Verb:            req.Verb,
+			Verb:            canonicalVerb,
 			BeadID:          req.BeadID,
 			BeadIncarnation: beadInc,
 			Attempt:         1,
@@ -240,14 +271,14 @@ func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*Admissio
 			Outcome:    "accepted",
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "run.submit"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "run.submit", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
 		env = &admitted
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return env, nil
@@ -297,8 +328,9 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 	}
 
 	var (
-		created *DecisionRecord
-		outErr  *ProtocolError
+		created       *DecisionRecord
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -350,6 +382,59 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			authDigest = computed
 		}
 
+		// Derive and enforce authoritative policy/binding/deadline fields from terms
+		// so weak caller flags can never downgrade human_only, critical, operator_only,
+		// class floors, allowed_text_mode, target_attempt, or deadlines.
+		targetRef := req.TargetRef
+		targetAttempt := max(1, req.TargetAttempt)
+		expiresAt := req.ExpiresAt
+		useTTL := req.UseTTLSeconds
+		absCap := req.AbsoluteUseUntilCap
+		ownerActor := req.OwnerActor
+		recipientID := req.RecipientID
+		allowedTextMode := req.AllowedTextMode
+		humanOnly := req.HumanOnly
+		critical := req.Critical
+		class := req.Class
+		if terms != nil {
+			if terms.Policy.HumanOnly || terms.ActorBinding.ChannelScope == "operator_only" {
+				humanOnly = true
+			}
+			if terms.Policy.Critical {
+				critical = true
+			}
+			class = max(class, max(int(terms.ClassAndCounts.StatedClass), int(terms.ClassAndCounts.ComputedFloorClass)))
+			if terms.AllowedTextMode != "" {
+				allowedTextMode = terms.AllowedTextMode
+			}
+			if terms.TargetBinding.TargetAttempt > 0 {
+				targetAttempt = int(terms.TargetBinding.TargetAttempt)
+			}
+			if targetRef == "" {
+				targetRef = terms.TargetBinding.TargetRef
+			}
+			if ownerActor == "" {
+				ownerActor = terms.ActorBinding.OwnerActor
+			}
+			if recipientID == "" && terms.ActorBinding.RecipientID != nil {
+				recipientID = *terms.ActorBinding.RecipientID
+			}
+			if terms.Deadlines.AnswerBy != nil {
+				if parsed, err := ParseRFC3339UTC(*terms.Deadlines.AnswerBy); err == nil {
+					expiresAt = &parsed
+				}
+			}
+			if terms.Deadlines.UseTTLSeconds != nil {
+				v := *terms.Deadlines.UseTTLSeconds
+				useTTL = &v
+			}
+			if terms.Deadlines.AbsoluteUseUntilCap != nil {
+				if parsed, err := ParseRFC3339UTC(*terms.Deadlines.AbsoluteUseUntilCap); err == nil {
+					absCap = &parsed
+				}
+			}
+		}
+
 		ownedTargetID := req.OwnedByTargetID
 		var targetCancelGen uint64
 		if ownedTargetID != "" {
@@ -367,8 +452,8 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 				return outErr
 			}
 			targetCancelGen = tr.CancelGen
-		} else if req.TargetRef != "" {
-			if tr, ok := tx.GetTarget(req.TargetRef); ok {
+		} else if targetRef != "" {
+			if tr, ok := tx.GetTarget(targetRef); ok {
 				if tr.Canceled || tr.Terminal {
 					outErr = NewError(CodeInvalidTransition, map[string]any{
 						"reason":    "owning_target_canceled",
@@ -386,23 +471,23 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			Rev:                 req.Rev,
 			BeadID:              bead.BeadID,
 			BeadIncarnation:     bead.Incarnation,
-			TargetRef:           req.TargetRef,
-			TargetAttempt:       max(1, req.TargetAttempt),
+			TargetRef:           targetRef,
+			TargetAttempt:       targetAttempt,
 			TargetCancelGen:     targetCancelGen,
 			AuthDigest:          authDigest,
 			CanonicalTermsBytes: append([]byte(nil), req.CanonicalTermsBytes...),
 			Terms:               terms,
 			State:               DecisionOpen,
-			ExpiresAt:           req.ExpiresAt,
-			UseTTLSeconds:       req.UseTTLSeconds,
-			AbsoluteUseUntilCap: req.AbsoluteUseUntilCap,
+			ExpiresAt:           expiresAt,
+			UseTTLSeconds:       useTTL,
+			AbsoluteUseUntilCap: absCap,
 			CreatedAt:           now,
-			OwnerActor:          req.OwnerActor,
-			RecipientID:         req.RecipientID,
-			AllowedTextMode:     req.AllowedTextMode,
-			HumanOnly:           req.HumanOnly,
-			Critical:            req.Critical,
-			Class:               req.Class,
+			OwnerActor:          ownerActor,
+			RecipientID:         recipientID,
+			AllowedTextMode:     allowedTextMode,
+			HumanOnly:           humanOnly,
+			Critical:            critical,
+			Class:               class,
 			OwnedByTargetID:     req.OwnedByTargetID,
 		}
 		tx.PutDecision(dec)
@@ -418,7 +503,7 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			Outcome:    "open",
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "decision.publish"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "decision.publish", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -426,7 +511,7 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 		created = &cp
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return created, nil
@@ -458,8 +543,9 @@ func (e *Engine) ReopenBead(ctx context.Context, req ReopenBeadRequest) (*BeadRe
 	}
 
 	var (
-		updated *BeadRecord
-		outErr  *ProtocolError
+		updated       *BeadRecord
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -504,7 +590,7 @@ func (e *Engine) ReopenBead(ctx context.Context, req ReopenBeadRequest) (*BeadRe
 			Reason:     req.Reason,
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "bead.reopen"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "bead.reopen", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -512,7 +598,7 @@ func (e *Engine) ReopenBead(ctx context.Context, req ReopenBeadRequest) (*BeadRe
 		updated = &cp
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return updated, nil
@@ -553,8 +639,9 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 	}
 
 	var (
-		rcpt   *ReceiptRecord
-		outErr *ProtocolError
+		rcpt          *ReceiptRecord
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -604,10 +691,20 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 			}, "Decision %s@%d is %s.", dec.DecisionID, dec.Rev, dec.State)
 			return outErr
 		}
-		if dec.HumanOnly || dec.Critical {
+		isHumanOnly := dec.HumanOnly
+		isCritical := dec.Critical
+		if dec.Terms != nil {
+			if dec.Terms.Policy.HumanOnly || dec.Terms.ActorBinding.ChannelScope == "operator_only" {
+				isHumanOnly = true
+			}
+			if dec.Terms.Policy.Critical {
+				isCritical = true
+			}
+		}
+		if isHumanOnly || isCritical {
 			outErr = NewError(CodeNotAuthorized, map[string]any{
 				"reason": "human_only_decision_requires_operator_capability",
-			}, "Agent dial cannot answer human-only or critical decisions.")
+			}, "Agent dial cannot answer human-only, operator-only, or critical decisions.")
 			return outErr
 		}
 		bead, beadOK := tx.GetBead(dec.BeadID)
@@ -649,7 +746,7 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 				outErr = NewDelegatedCloseDisabledError(bead.Status)
 				return outErr
 			}
-			effClass = max(effClass, max(int(matched.ActionClass), int(dec.Terms.ClassAndCounts.ComputedFloorClass)))
+			effClass = max(effClass, max(int(matched.ActionClass), max(int(dec.Terms.ClassAndCounts.StatedClass), int(dec.Terms.ClassAndCounts.ComputedFloorClass))))
 			if effClass > int(dec.Terms.Policy.AutonomyLevelCeiling) {
 				outErr = NewError(CodeAboveLevel, map[string]any{
 					"effective_class":        effClass,
@@ -770,6 +867,10 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 		dec.State = DecisionAnswered
 		dec.ReceiptID = rcptID
 		tx.PutDecision(dec)
+		if bead.ActiveDecisionID == dec.DecisionID {
+			bead.ActiveDecisionID = ""
+			tx.PutBead(bead)
+		}
 		if sub != nil {
 			sub.State = SubmissionAccepted
 			sub.ReceiptID = rcptID
@@ -784,7 +885,7 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 			Outcome:    rcptID,
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "decision.answer.agent"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "decision.answer.agent", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -792,7 +893,7 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 		rcpt = &cp
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return rcpt, nil
@@ -836,8 +937,9 @@ func (e *Engine) RegisterObligation(ctx context.Context, req RegisterObligationR
 	}
 
 	var (
-		created *ObligationRecord
-		outErr  *ProtocolError
+		created       *ObligationRecord
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -884,7 +986,7 @@ func (e *Engine) RegisterObligation(ctx context.Context, req RegisterObligationR
 			Outcome:    "pending",
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "obligation.register"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "obligation.register", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -892,7 +994,7 @@ func (e *Engine) RegisterObligation(ctx context.Context, req RegisterObligationR
 		created = &cp
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return created, nil
@@ -1046,8 +1148,9 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 	}
 
 	var (
-		resp   *CommitCommandReportResponse
-		outErr *ProtocolError
+		resp          *CommitCommandReportResponse
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -1269,7 +1372,7 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 			Outcome:    string(obl.State),
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "obligation.report"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "obligation.report", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -1343,7 +1446,7 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 		}
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return resp, nil
@@ -1399,8 +1502,9 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 	}
 
 	var (
-		admitted *EffectSlotRecord
-		outErr   *ProtocolError
+		admitted      *EffectSlotRecord
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -1449,7 +1553,15 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 			}, "Bead incarnation drifted since receipt %s.", rcpt.ReceiptID)
 			return outErr
 		}
-		// Check pending and intervening RUN: obligations and holds on bead.
+		if !IsActiveStatus(bead.Status) {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":     "bead_not_active",
+				"task_state": string(bead.Status),
+				"receipt_id": rcpt.ReceiptID,
+			}, "Bead %s is in non-active status %q; derived effect admission refused.", bead.BeadID, bead.Status)
+			return outErr
+		}
+		// Check pending and intervening RUN: obligations, holds, and open decisions on bead.
 		for _, obl := range tx.ListObligationsForBead(bead.BeadID) {
 			if obl.State == ObligationPending {
 				outErr = NewError(CodePendingObligation, map[string]any{
@@ -1475,54 +1587,84 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 			}, "Active hold bars derived effect admission.")
 			return outErr
 		}
+		for _, openDec := range tx.ListDecisionsForBead(bead.BeadID) {
+			if openDec.State == DecisionOpen {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":           "open_decision_present",
+					"open_decision_id": openDec.DecisionID,
+					"open_rev":         openDec.Rev,
+					"receipt_id":       rcpt.ReceiptID,
+				}, "Intervening OPEN decision %s@%d on bead %s bars derived effect admission.", openDec.DecisionID, openDec.Rev, bead.BeadID)
+				return outErr
+			}
+		}
 
-		// When the decision carries structured decision_terms_v1, enforce chosen
-		// option membership, non-hold/non-close action_kind, slot allowlist, and
-		// any frozen target_head_sha.
-		var frozenManifestHeadSHA string
-		if dec, decOK := tx.GetDecision(rcpt.DecisionID, rcpt.Rev); decOK && dec.Terms != nil {
-			if rcpt.OptionID == nil {
-				outErr = NewError(CodeInvalidTransition, map[string]any{
-					"reason":     "receipt_missing_option_id",
-					"receipt_id": rcpt.ReceiptID,
-				}, "Receipt %s lacks an option_id binding for effect slot %s.", rcpt.ReceiptID, req.SlotID)
-				return outErr
+		// Load receipt's decision to bind TargetAttempt and, when structured
+		// decision_terms_v1 exists, chosen option, action_kind, slot allowlist,
+		// and frozen target_head_sha.
+		var (
+			frozenManifestHeadSHA string
+			boundAttempt          int
+		)
+		if dec, decOK := tx.GetDecision(rcpt.DecisionID, rcpt.Rev); decOK {
+			if dec.TargetAttempt > 0 {
+				boundAttempt = dec.TargetAttempt
 			}
-			var matched *DecisionOptionV1
-			for i := range dec.Terms.Options {
-				if dec.Terms.Options[i].OptionID == *rcpt.OptionID {
-					matched = &dec.Terms.Options[i]
-					break
+			if dec.Terms != nil {
+				if rcpt.OptionID == nil {
+					outErr = NewError(CodeInvalidTransition, map[string]any{
+						"reason":     "receipt_missing_option_id",
+						"receipt_id": rcpt.ReceiptID,
+					}, "Receipt %s lacks an option_id binding for effect slot %s.", rcpt.ReceiptID, req.SlotID)
+					return outErr
 				}
-			}
-			if matched == nil {
-				outErr = NewError(CodeInvalidTransition, map[string]any{
-					"reason":     "receipt_option_not_in_terms",
-					"receipt_id": rcpt.ReceiptID,
-					"option_id":  *rcpt.OptionID,
-				}, "Receipt %s option %q is not defined in decision terms.", rcpt.ReceiptID, *rcpt.OptionID)
-				return outErr
-			}
-			if matched.ActionKind == "hold" || matched.ActionKind == "close" {
-				outErr = NewError(CodeInvalidTransition, map[string]any{
-					"reason":      "option_forbids_effect_admission",
-					"receipt_id":  rcpt.ReceiptID,
-					"option_id":   matched.OptionID,
-					"action_kind": matched.ActionKind,
-				}, "Receipt %s option %q (%s) does not authorize derived effect admission.", rcpt.ReceiptID, matched.OptionID, matched.ActionKind)
-				return outErr
-			}
-			if !slices.Contains(matched.EffectSlotIDs, req.SlotID) {
-				outErr = NewError(CodeInvalidTransition, map[string]any{
-					"reason":     "slot_not_authorized_by_receipt",
-					"receipt_id": rcpt.ReceiptID,
-					"option_id":  matched.OptionID,
-					"slot_id":    req.SlotID,
-				}, "Effect slot %q is not authorized by receipt %s option %q.", req.SlotID, rcpt.ReceiptID, matched.OptionID)
-				return outErr
-			}
-			if dec.Terms.TargetBinding.TargetHeadSHA != nil {
-				frozenManifestHeadSHA = *dec.Terms.TargetBinding.TargetHeadSHA
+				var matched *DecisionOptionV1
+				for i := range dec.Terms.Options {
+					if dec.Terms.Options[i].OptionID == *rcpt.OptionID {
+						matched = &dec.Terms.Options[i]
+						break
+					}
+				}
+				if matched == nil {
+					outErr = NewError(CodeInvalidTransition, map[string]any{
+						"reason":     "receipt_option_not_in_terms",
+						"receipt_id": rcpt.ReceiptID,
+						"option_id":  *rcpt.OptionID,
+					}, "Receipt %s option %q is not defined in decision terms.", rcpt.ReceiptID, *rcpt.OptionID)
+					return outErr
+				}
+				if matched.ActionKind == "hold" || matched.ActionKind == "close" {
+					outErr = NewError(CodeInvalidTransition, map[string]any{
+						"reason":      "option_forbids_effect_admission",
+						"receipt_id":  rcpt.ReceiptID,
+						"option_id":   matched.OptionID,
+						"action_kind": matched.ActionKind,
+					}, "Receipt %s option %q (%s) does not authorize derived effect admission.", rcpt.ReceiptID, matched.OptionID, matched.ActionKind)
+					return outErr
+				}
+				if !slices.Contains(matched.EffectSlotIDs, req.SlotID) {
+					outErr = NewError(CodeInvalidTransition, map[string]any{
+						"reason":     "slot_not_authorized_by_receipt",
+						"receipt_id": rcpt.ReceiptID,
+						"option_id":  matched.OptionID,
+						"slot_id":    req.SlotID,
+					}, "Effect slot %q is not authorized by receipt %s option %q.", req.SlotID, rcpt.ReceiptID, matched.OptionID)
+					return outErr
+				}
+				if dec.Terms.TargetBinding.TargetHeadSHA != nil {
+					frozenManifestHeadSHA = *dec.Terms.TargetBinding.TargetHeadSHA
+				}
+				if dec.Terms.TargetBinding.TargetAttempt > 0 {
+					if boundAttempt > 0 && boundAttempt != int(dec.Terms.TargetBinding.TargetAttempt) {
+						outErr = NewError(CodeInvalidTransition, map[string]any{
+							"reason":           "target_attempt_mismatch",
+							"decision_attempt": boundAttempt,
+							"manifest_attempt": dec.Terms.TargetBinding.TargetAttempt,
+						}, "Decision target_attempt %d conflicts with manifest target_attempt %d.", boundAttempt, dec.Terms.TargetBinding.TargetAttempt)
+						return outErr
+					}
+					boundAttempt = int(dec.Terms.TargetBinding.TargetAttempt)
+				}
 			}
 		}
 
@@ -1561,6 +1703,15 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 			outErr = NewError(CodeInvalidTransition, map[string]any{
 				"reason": "target_attempt_mismatch",
 			}, "Attempt %d does not match bound target attempt %d.", req.Attempt, target.Attempt)
+			return outErr
+		}
+		if boundAttempt > 0 && target.Attempt != boundAttempt {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":         "target_attempt_mismatch",
+				"bound_attempt":  boundAttempt,
+				"target_attempt": target.Attempt,
+				"receipt_id":     rcpt.ReceiptID,
+			}, "Target attempt %d does not match receipt-bound decision attempt %d.", target.Attempt, boundAttempt)
 			return outErr
 		}
 		expectedHeadSHA := target.HeadSHA
@@ -1678,7 +1829,7 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 			Outcome:    "admitted",
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "effect.admit"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "effect.admit", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -1686,7 +1837,7 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 		admitted = &cp
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return admitted, nil
@@ -1706,8 +1857,9 @@ func (e *Engine) ObserveTargetHead(ctx context.Context, fenceTerm uint64, ingres
 		return nil, GenericNotAuthorizedError("unauthenticated")
 	}
 	var (
-		updated *TargetRecord
-		outErr  *ProtocolError
+		updated       *TargetRecord
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, fenceTerm, now); perr != nil {
@@ -1739,7 +1891,7 @@ func (e *Engine) ObserveTargetHead(ctx context.Context, fenceTerm uint64, ingres
 				Outcome:    observedHeadSHA,
 				RecordedAt: now,
 			})
-			if perr := e.sealTxWithWitness(ctx, tx, now, "target.head_drifted"); perr != nil {
+			if perr := e.sealTxWithWitness(ctx, tx, now, "target.head_drifted", &witnessSealed); perr != nil {
 				outErr = perr
 				return perr
 			}
@@ -1748,7 +1900,7 @@ func (e *Engine) ObserveTargetHead(ctx context.Context, fenceTerm uint64, ingres
 		updated = &cp
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return updated, nil
@@ -1778,8 +1930,9 @@ func (e *Engine) ReconcileEffectSlot(ctx context.Context, req ReconcileEffectSlo
 	}
 
 	var (
-		updated *EffectSlotRecord
-		outErr  *ProtocolError
+		updated       *EffectSlotRecord
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -1850,6 +2003,13 @@ func (e *Engine) ReconcileEffectSlot(ctx context.Context, req ReconcileEffectSlo
 				}, "Effect slot %s cannot transition from %s to failed.", slot.SlotID, slot.State)
 				return outErr
 			}
+			if slot.State == EffectIndeterminate && (!req.ProbeProvedNotSent || !req.DelayedSendsExcluded) {
+				outErr = NewError(CodeEffectIndeterminate, map[string]any{
+					"slot_id": slot.SlotID,
+					"state":   string(EffectIndeterminate),
+				}, "Indeterminate slot %s requires correlated probe proving non-application and delayed-send exclusion before recording failed.", slot.SlotID)
+				return outErr
+			}
 			slot.State = EffectFailed
 			slot.Evidence = req.Evidence
 		case EffectPlanned:
@@ -1883,7 +2043,7 @@ func (e *Engine) ReconcileEffectSlot(ctx context.Context, req ReconcileEffectSlo
 			Outcome:    string(slot.State),
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "effect.reconcile"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "effect.reconcile", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -1891,7 +2051,7 @@ func (e *Engine) ReconcileEffectSlot(ctx context.Context, req ReconcileEffectSlo
 		updated = &cp
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return updated, nil
@@ -1901,14 +2061,15 @@ func (e *Engine) ReconcileEffectSlot(ctx context.Context, req ReconcileEffectSlo
 // H3 Object-Specific Cancellation (S / Q / T / D / X Preserving RUN:)
 
 type CancelObjectRequest struct {
-	FenceTerm      uint64
-	Ingress        IngressContext
-	TargetKind     ObjectKind
-	TargetID       string
-	SlotID         string // when TargetKind == ObjectEffectSlot
-	BeadID         string
-	IdempotencyKey string
-	Reason         string
+	FenceTerm        uint64
+	Ingress          IngressContext
+	PrincipalRevoked bool
+	TargetKind       ObjectKind
+	TargetID         string
+	SlotID           string // when TargetKind == ObjectEffectSlot
+	BeadID           string
+	IdempotencyKey   string
+	Reason           string
 }
 
 // CancelObject enforces H3 object-specific cancellation across S, Q, T, D, and X,
@@ -1920,8 +2081,8 @@ func (e *Engine) CancelObject(ctx context.Context, req CancelObjectRequest) (*Ca
 	}
 	now = now.UTC()
 
-	if !req.Ingress.Authenticated {
-		return nil, GenericNotAuthorizedError("unauthenticated")
+	if !req.Ingress.Authenticated || req.PrincipalRevoked {
+		return nil, GenericNotAuthorizedError("unauthenticated_or_revoked")
 	}
 	// Tap/T2b has no general cancel/delivery/effect verb.
 	if req.Ingress.IngressMechanism == MechTap {
@@ -1932,8 +2093,9 @@ func (e *Engine) CancelObject(ctx context.Context, req CancelObjectRequest) (*Ca
 	}
 
 	var (
-		rec    *CancellationRecord
-		outErr *ProtocolError
+		rec           *CancellationRecord
+		outErr        *ProtocolError
+		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
 		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
@@ -2155,14 +2317,14 @@ func (e *Engine) CancelObject(ctx context.Context, req CancelObjectRequest) (*Ca
 			Reason:     req.Reason,
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "object.cancel"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "object.cancel", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
 		rec = c
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, txErr); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, txErr, witnessSealed); perr != nil {
 		return nil, perr
 	}
 	return rec, nil

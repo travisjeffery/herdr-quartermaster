@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"net/http"
 	"testing"
+	"time"
 )
 
 func universeVBead(beadID string, status BeadStatus) *BeadRecord {
@@ -658,5 +659,72 @@ func TestSubstantiveVerifierFailClearsPriorPassAndDefaultsZeroEvaluatedAt(t *tes
 	bDirect.VerifierFailures = []VerifierFailureRecord{{VerdictID: "vrd-fail-zero-direct", Backend: "agy", Round: 1}}
 	if errDirect := ValidateReusableVerifierPass(bDirect, now); errDirect == nil || errDirect.Code != CodeCloseUnproven {
 		t.Fatalf("ValidateReusableVerifierPass must reject zero-timestamp failure record, got %v", errDirect)
+	}
+}
+
+func TestVerifierRejectsInvalidVerdictIDAndZeroPassEvaluatedAt(t *testing.T) {
+	ctx := context.Background()
+	bundle := "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e"
+	ctxDig := "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1"
+	now := mustParseTime(t, "2026-12-06T02:30:00Z")
+
+	b := universeVBead(testBeadID, BeadStatusOpen)
+	b.EvidenceBundleDigest = bundle
+	eng, store, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, now, b)
+
+	// 1. Candidate PASS with invalid VerdictID MUST fail before storing!
+	if _, errID := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), Mode: CloseModeStandaloneVerifier,
+		WriterKind: "worker", BeadID: testBeadID, AutonomyLevel: 5,
+		CandidateVerdict: &CandidateVerdictInput{
+			VerdictID: "bad verdict id!", Backend: "agy", Mode: "live-readonly", Verdict: "pass",
+			EvaluatedCriteria:             makeCompletePassCriteria(bundle, ctxDig),
+			EvaluatedDeliverableDigest:    b.DeliverableDigest,
+			EvaluatedEvidenceBundleDigest: bundle,
+			VerifierContextDigest:         ctxDig,
+			EvaluatedAt:                   now, FreshnessUntil: now.Add(time.Hour),
+		},
+	}); errID == nil || errID.Code != CodeCloseUnproven {
+		t.Fatalf("invalid PASS VerdictID must fail 409 close_unproven, got %v", errID)
+	}
+
+	// 2. Candidate PASS with zero EvaluatedAt MUST fail before storing!
+	if _, errZero := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), Mode: CloseModeStandaloneVerifier,
+		WriterKind: "worker", BeadID: testBeadID, AutonomyLevel: 5,
+		CandidateVerdict: &CandidateVerdictInput{
+			VerdictID: "vrd-zero-pass", Backend: "agy", Mode: "live-readonly", Verdict: "pass",
+			EvaluatedCriteria:             makeCompletePassCriteria(bundle, ctxDig),
+			EvaluatedDeliverableDigest:    b.DeliverableDigest,
+			EvaluatedEvidenceBundleDigest: bundle,
+			VerifierContextDigest:         ctxDig,
+			FreshnessUntil:                now.Add(time.Hour),
+		},
+	}); errZero == nil || errZero.Code != CodeCloseUnproven {
+		t.Fatalf("zero EvaluatedAt on PASS must fail 409 close_unproven, got %v", errZero)
+	}
+
+	// 3. Candidate FAIL with invalid VerdictID MUST be rejected as malformed (0 rounds spent, 0 recorded failures)!
+	failCriteria := makeCompletePassCriteria(bundle, ctxDig)
+	failCriteria[0].Pass = false
+	failCriteria[0].Status = "fail"
+	if _, errBadFail := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), Mode: CloseModeStandaloneVerifier,
+		WriterKind: "worker", BeadID: testBeadID, AutonomyLevel: 5,
+		CandidateVerdict: &CandidateVerdictInput{
+			VerdictID: "bad fail id!", Backend: "agy", Mode: "live-readonly", Verdict: "fail",
+			EvaluatedCriteria:             failCriteria,
+			EvaluatedDeliverableDigest:    b.DeliverableDigest,
+			EvaluatedEvidenceBundleDigest: bundle,
+			VerifierContextDigest:         ctxDig,
+			EvaluatedAt:                   now,
+		},
+	}); errBadFail == nil || errBadFail.Code != CodeCloseUnproven {
+		t.Fatalf("invalid FAIL VerdictID must fail 409 close_unproven, got %v", errBadFail)
+	}
+	sb := store.Snapshot().Beads[testBeadID]
+	if sb.ConsecutiveFails != 0 || len(sb.VerifierFailures) != 0 || sb.LatestVerifierPass != nil {
+		t.Fatalf("malformed verifier verdicts must leave 0 fails / 0 stored passes, got fails=%d history=%d pass=%v",
+			sb.ConsecutiveFails, len(sb.VerifierFailures), sb.LatestVerifierPass)
 	}
 }

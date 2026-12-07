@@ -272,7 +272,10 @@ func (e *Engine) ReleaseFromStopped(ctx context.Context, req ReleaseRequest) *Pr
 	}
 	now = now.UTC()
 
-	var outErr *ProtocolError
+	var (
+		outErr        *ProtocolError
+		witnessSealed bool
+	)
 	err := e.store.RunTx(ctx, func(tx StoreTx) error {
 		m := tx.Meta()
 		if !m.ContinuityProved {
@@ -316,13 +319,13 @@ func (e *Engine) ReleaseFromStopped(ctx context.Context, req ReleaseRequest) *Pr
 			Outcome:    "active",
 			RecordedAt: now,
 		})
-		if perr := e.sealTxWithWitness(ctx, tx, now, "barrier.release"); perr != nil {
+		if perr := e.sealTxWithWitness(ctx, tx, now, "barrier.release", &witnessSealed); perr != nil {
 			outErr = perr
 			return perr
 		}
 		return nil
 	})
-	if perr := e.finalizeTxErr(ctx, outErr, err); perr != nil {
+	if perr := e.finalizeTxErr(ctx, outErr, err, witnessSealed); perr != nil {
 		return perr
 	}
 	e.forcedStopped.Store(false)
