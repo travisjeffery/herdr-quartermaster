@@ -1,0 +1,1037 @@
+{
+  "schema_version": 1,
+  "suite": "wait-authority-offline-qualification",
+  "default_verdict": "FAIL",
+  "zero_skip": true,
+  "zero_missing": true,
+  "zero_seeded_flags": true,
+  "golden_block_count": 61,
+  "stage_e_fixture": {
+    "path": "stage-e/cur1_continuation_fixture.json",
+    "bytes": 4260,
+    "sha256": "sha256:75aa33f89638c5af1080896c876ed0800735b579008919b02d6c8499b481b833"
+  },
+  "gate_tests": [
+    {
+      "gate": "gate2",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_Gate2ManifestCompleteness",
+      "allow_skip": false
+    },
+    {
+      "gate": "gate3",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_Gate3ReadinessFailClosed",
+      "allow_skip": false
+    }
+  ],
+  "cases": [
+    {
+      "case_id": "H1/S1",
+      "title": "Exact and separate unused-slot expiry",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_H1_S1",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G1_h1_admission.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer:TestWaitConsumer_H1S1_ExactAdmissionAndSeparateUnusedSlotEqualityRefusal",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestH1_DerivedExecutionFencing_Drift_Reopen_RunAfterConsent_And_InDoubt"
+      ]
+    },
+    {
+      "case_id": "H1/S2",
+      "title": "Intervening state, standalone spoof, and unfenceable sink",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_H1_S2",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G1_h1_admission.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer:TestWaitConsumer_H1S2_InterveningStateStandaloneSpoofAndUnfenceableSink",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestH1_AdmitEffectSlotBinding_UnmaterializedRunAfterConsent_And_ReconcileTransitions"
+      ]
+    },
+    {
+      "case_id": "H1/S3",
+      "title": "Lost sink reply (IN_DOUBT) correlated read and bounded retry",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_H1_S3",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G1_h1_admission.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer:TestWaitConsumer_H1S3_InDoubtCorrelatedProbeAndBoundedRetry",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer:TestWaitConsumer_H1S3_MaxOneRetryStrictBindingAndNoPlannedStranding"
+      ]
+    },
+    {
+      "case_id": "H2/S1",
+      "title": "Certified same-epoch restore with fresh witness quorum and redo",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_H2_S1",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G2a_h2_stopped_error.json",
+        "goldens/G2b_h2_stopped_observation.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestH2_S1_CertifiedRestore_And_S2_UnprovenBarriers_G2",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestVerifyRestoreContinuityAfterWitnessFenceAdvanceAndRelease"
+      ]
+    },
+    {
+      "case_id": "H2/S2",
+      "title": "Unproven restore, split-brain, and close refusal under continuity loss",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_H2_S2",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G2a_h2_stopped_error.json",
+        "goldens/G2b_h2_stopped_observation.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestH2_S1_CertifiedRestore_And_S2_UnprovenBarriers_G2",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestStorageCommitFailureAfterWitnessSealEntersStoppedBarrier"
+      ]
+    },
+    {
+      "case_id": "H3/S1",
+      "title": "Pending submission cancel race vs human confirmation commit",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_H3_S1",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G3a_h3_cancel_already_admitted.json",
+        "goldens/G3b_h3_run_before_consent.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestH3_ObjectSpecificCancellation_And_G3_AlreadyAdmittedAndPendingObligation",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer:TestWaitConsumer_H3_ObjectSpecificCancelAndRunSurvival"
+      ]
+    },
+    {
+      "case_id": "H3/S2",
+      "title": "Target, delivery, and effect cancel preserving RUN obligations",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_H3_S2",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G3a_h3_cancel_already_admitted.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestH3_ObjectSpecificCancellation_And_G3_AlreadyAdmittedAndPendingObligation",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer:TestWaitConsumer_H3_ObjectSpecificCancelAndRunSurvival"
+      ]
+    },
+    {
+      "case_id": "D1/REFUSE-INGRESS",
+      "title": "Unconditional delegated CLOSE refusal, 5 strict legacy histories, and Stage E G4c continuation",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_D1_RefuseIngress",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G4a_delegated_close_refused.json",
+        "legacy-histories/jobs/2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df/job.json",
+        "legacy-histories/jobs/2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df/events.jsonl",
+        "goldens/G4b1_unanswered_parked_envelope.json",
+        "legacy-histories/jobs/0d5e76b05e501f7c16cc1a7fd5ea1dcd27a4ca7375bac24537fddb8c6e4fa19b/job.json",
+        "legacy-histories/jobs/0d5e76b05e501f7c16cc1a7fd5ea1dcd27a4ca7375bac24537fddb8c6e4fa19b/events.jsonl",
+        "goldens/G4b2a_answered_nonterminal_envelope.json",
+        "legacy-histories/jobs/69b852cc62e35603367da24b773e81ea3b5081950aef4a76c0626095f8a534ca/job.json",
+        "legacy-histories/jobs/69b852cc62e35603367da24b773e81ea3b5081950aef4a76c0626095f8a534ca/events.jsonl",
+        "goldens/G4b2b_answered_blocked_envelope.json",
+        "legacy-histories/jobs/7f4002ac29ca5bf859426d0fc388f2bc9f692704b185f07a69a3e64f27a95a7f/job.json",
+        "legacy-histories/jobs/7f4002ac29ca5bf859426d0fc388f2bc9f692704b185f07a69a3e64f27a95a7f/events.jsonl",
+        "goldens/G4b3_never_parked_canceled_envelope.json",
+        "legacy-histories/jobs/09610ee381fd900822b35a305a2cf41b7e0b11c57d3e17d418ca566022657c42/job.json",
+        "legacy-histories/jobs/09610ee381fd900822b35a305a2cf41b7e0b11c57d3e17d418ca566022657c42/events.jsonl",
+        "goldens/G4b4_never_parked_queued_envelope.json",
+        "goldens/G4c_witnessed_refusal_event_page.json",
+        "goldens/G7_legacy_list_quality.json",
+        "stage-e/cur1_continuation_fixture.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestG0_NestedAdmission_Idempotency_Revocation_And_G4a_DelegatedClose",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer:TestWaitConsumer_D1_DelegatedCloseAndWriterExclusions"
+      ]
+    },
+    {
+      "case_id": "D1/WRITERS",
+      "title": "Direct storage-owner close-writer exclusions across all five active statuses",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_D1_Writers",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G4a_delegated_close_refused.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestDirectStorageCloseExclusionsAllFiveActiveStatuses",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestDirectStatusTransitionCaseInsensitiveAnyNonClosed",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer:TestWaitConsumer_D1_DelegatedCloseAndWriterExclusions"
+      ]
+    },
+    {
+      "case_id": "D1/NON-DELEGATED-OP",
+      "title": "Direct local human evaluation provenance vs non-exec local worker and single-UID mode",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_D1_NonDelegatedOp",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G6a_human_eval_unprovisioned.json",
+        "goldens/G6b_sanitized_not_authorized.json",
+        "goldens/G6c_direct_local_human_eval.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestUniverseV_Path1_G6a_G6b_G6c_AndMinimalCarrierEvalAck",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestPath1HumanEvalUnacknowledgedFailuresAndUnsignedRelay"
+      ]
+    },
+    {
+      "case_id": "D1/HUMAN-PROVENANCE",
+      "title": "Three-tier caller separation, 6 Ed25519 vectors, minimal carrier projections, cap<=issued_at 6-step precedence, B1/A binding, shared device custody, and 5m/6m action-nonce expiry",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_D1_HumanProvenance",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G6b_sanitized_not_authorized.json",
+        "goldens/G6c_direct_local_human_eval.json",
+        "goldens/G8a_command_report_unprovisioned.json",
+        "goldens/G8b1_sanitized_not_authorized.json",
+        "goldens/G8b2_scope_mismatch.json",
+        "goldens/G8c1_command_report_privileged.json",
+        "goldens/G8c2_command_report_carrier_ack.json",
+        "goldens/G8d1_choice_option_comment_privileged.json",
+        "goldens/G8d2_choice_option_comment_carrier_ack.json",
+        "goldens/G8e_choice_changed_comment_refusal.json",
+        "goldens/G8f1_shared_device_requires_proof.json",
+        "goldens/G8f2_action_nonce_expired.json",
+        "goldens/G8g1_manifest_supersede_timely.json",
+        "goldens/G8g1_supersede_timely_privileged.json",
+        "goldens/G8g2_manifest_supersede_mutated.json",
+        "goldens/G8g2a_refusal_non_canonical_manifest.json",
+        "goldens/G8g2b_refusal_signature_failed.json",
+        "goldens/G8g2c_refusal_supersede_terms_mismatch.json",
+        "goldens/G8g3_manifest_supersede_absolute_only.json",
+        "goldens/G8g3_supersede_absolute_only_privileged.json",
+        "goldens/G8g4_manifest_missing_deadline.json",
+        "goldens/G8g4_refusal_missing_deadline.json",
+        "goldens/G8g5_manifest_supersede_cap_wins.json",
+        "goldens/G8g5_supersede_cap_wins_privileged.json",
+        "goldens/G8g6_direct_b1_supersede_privileged.json",
+        "goldens/G8g6a_b1_refusal_non_canonical_manifest.json",
+        "goldens/G8g6b_b1_refusal_terms_mismatch.json",
+        "goldens/G8g6c_b1_refusal_reason_mismatch.json",
+        "goldens/G8g6d_b1_refusal_sanitized_403.json",
+        "goldens/G8g6e_b1_refusal_rejected_mech_a_no_fallback.json",
+        "goldens/G8g6f_crossed_mech_a_on_b1_challenge.json",
+        "goldens/G8g6g_crossed_b1_on_mech_a_challenge.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestSignedVectorsAllSixExactBytesAndDigests",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestStrictJSONParserAndPreSignRejection",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestUniverseC_G8a_G8b_G8c_AndCarrierProjectionAcrossSiblings",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestUniverseB_G8d_CarrierProjection_And_G8e_AllFiveNegatives",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestUniverseD_G8f1_SharedDevice_And_G8f2_ActionNonceExpiry",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestLinuxKernelSOPeerCredOverRealUnixSocket",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestUniverseS_G8g1_G8g2_G8g3_G8g5_EndToEnd",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestG8g4_RequestOnlyPreLookupAcrossAllThreePrestatesAndTiers",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestUniverseSB1_G8g6_DirectB1AndSevenRefusalsAndDualCrossedPairs",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestCapNotAfterIssuedAt_SixStepPrecedenceMatrix"
+      ]
+    },
+    {
+      "case_id": "D1/STANDALONE-VERIFIER",
+      "title": "Universal 1:1 per-criterion coverage across all verifier backends, freshness equality, and zero-seeded round cap",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_D1_StandaloneVerifier",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G5a_verifier_exact_expiry.json",
+        "goldens/G5b_verifier_incomplete_coverage.json",
+        "goldens/G5c_standalone_verifier_close.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestUniverseV_Path2_G5a_G5b_G5c_VerifierCoverageAndFreshness",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestReusableVerifierPassSupersededByLaterFailure",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestSubstantiveVerifierFailClearsPriorPassAndDefaultsZeroEvaluatedAt"
+      ]
+    },
+    {
+      "case_id": "D1/RUN-SPLIT",
+      "title": "RUN-before-consent refusal vs RUN-after-consent suppression without spring-back",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_D1_RunSplit",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G3b_h3_run_before_consent.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestH3_ObjectSpecificCancellation_And_G3_AlreadyAdmittedAndPendingObligation",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestH1_AdmitEffectSlotBinding_UnmaterializedRunAfterConsent_And_ReconcileTransitions"
+      ]
+    },
+    {
+      "case_id": "QMP/GATES",
+      "title": "T2a literal route absence, T2b, T3, MCP T0, Later L2, nested Admission, dual-scope as_of.quality, and full golden schema validation",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_QMP_Gates",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G0a_admission_first.json",
+        "goldens/G0b_admission_replay.json",
+        "goldens/G1_h1_admission.json",
+        "goldens/G2b_h2_stopped_observation.json",
+        "goldens/G4c_witnessed_refusal_event_page.json",
+        "goldens/G7_legacy_list_quality.json",
+        "stage-e/cur1_continuation_fixture.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestErrorCatalogParityAndSanitized403Digest",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestG0_NestedAdmission_Idempotency_Revocation_And_G4a_DelegatedClose"
+      ]
+    },
+    {
+      "case_id": "ROLLBACK/AB",
+      "title": "Shadow comparison and Phase A / Phase B fail-closed rollback rehearsals",
+      "package": "github.com/travisjeffery/herdr-quartermaster/tests/waitcutover",
+      "test_name": "TestV2AuthQual_Rollback_AB",
+      "allow_skip": false,
+      "zero_seeded_flags": true,
+      "required_fixtures": [
+        "goldens/G2a_h2_stopped_error.json",
+        "goldens/G2b_h2_stopped_observation.json"
+      ],
+      "supporting_tests": [
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority:TestH2_S1_CertifiedRestore_And_S2_UnprovenBarriers_G2",
+        "github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer:TestWaitConsumer_H1S3_InDoubtCorrelatedProbeAndBoundedRetry"
+      ]
+    }
+  ],
+  "supporting_packages": [
+    {
+      "package": "github.com/travisjeffery/herdr-quartermaster/internal/waitauthority",
+      "allow_skip": false,
+      "required_tests": [
+        "TestAdmitEffectSlotEnforcesTargetAttemptActiveBeadAndNoOpenDecision",
+        "TestAdmitEffectSlotRejectsEmptyHeadSHAAndManifestHeadDrift",
+        "TestB1CommandReportDispositionAndTimestampBinding",
+        "TestB2OperatorDeviceEvalSeparationAndMechTapDeviceBinding",
+        "TestCapNotAfterIssuedAt_SixStepPrecedenceMatrix",
+        "TestCommitAgentChoiceStaleIncarnationHoldOptionClassAndUseUntil",
+        "TestConcurrentRaceOnOneOpenDecisionQ",
+        "TestCrossScopeChallengeReturnsScopeMismatchAndFreeTextOnlyEnforced",
+        "TestDirectStatusTransitionCaseInsensitiveAnyNonClosed",
+        "TestDirectStorageCloseExclusionsAllFiveActiveStatuses",
+        "TestErrorCatalogParityAndSanitized403Digest",
+        "TestG0_NestedAdmission_Idempotency_Revocation_And_G4a_DelegatedClose",
+        "TestG8g4_RequestOnlyPreLookupAcrossAllThreePrestatesAndTiers",
+        "TestH1_AdmitEffectSlotBinding_UnmaterializedRunAfterConsent_And_ReconcileTransitions",
+        "TestH1_DerivedExecutionFencing_Drift_Reopen_RunAfterConsent_And_InDoubt",
+        "TestH2_S1_CertifiedRestore_And_S2_UnprovenBarriers_G2",
+        "TestH3_ObjectSpecificCancellation_And_G3_AlreadyAdmittedAndPendingObligation",
+        "TestHumanChoiceRemoteScopeAndTextModeAndOptionValidation",
+        "TestKeylessB1AndTapEnforceClosedChoiceTagAndOptionCommentFreeTextPairing",
+        "TestLinuxKernelSOPeerCredOverRealUnixSocket",
+        "TestPath1HumanEvalUnacknowledgedFailuresAndUnsignedRelay",
+        "TestPublishDecisionLinkageAndAdmitEffectSlotStrictBindings",
+        "TestPublishDecisionManifestPropagationAndAgentPolicyEnforcement",
+        "TestReconcileIndeterminateToFailedRequiresProbeProofAndCancelChecksRevocation",
+        "TestRegisterObligationRejectsOverwriteAndClosedBead_AndCommandReportBeadBinding",
+        "TestReopenBeadRejectsClosedAndNonActiveStatuses",
+        "TestReopenBeadTerminalizesOpenDecisionWithoutDeadlock",
+        "TestReusableVerifierPassSupersededByLaterFailure",
+        "TestSharedRemoteDeviceNeverPromotesTierAAndEnforcesEffectiveTierProjection",
+        "TestSignedVectorsAllSixExactBytesAndDigests",
+        "TestStorageCommitFailureAfterWitnessSealEntersStoppedBarrier",
+        "TestStrictJSONParserAndPreSignRejection",
+        "TestSubmitRunRejectsPaddedCloseAnswerEmptyAndUnknownVerbs",
+        "TestSubstantiveFailRejectsUnboundDigestsPreventingRepairBypass",
+        "TestSubstantiveVerifierFailClearsPriorPassAndDefaultsZeroEvaluatedAt",
+        "TestSupersedeManifestLinkageAndCollisionRejected",
+        "TestSupersedeTargetOwnershipAndCancelInheritance",
+        "TestUniverseB_G8d_CarrierProjection_And_G8e_AllFiveNegatives",
+        "TestUniverseC_G8a_G8b_G8c_AndCarrierProjectionAcrossSiblings",
+        "TestUniverseD_G8f1_SharedDevice_And_G8f2_ActionNonceExpiry",
+        "TestUniverseSB1_G8g6_DirectB1AndSevenRefusalsAndDualCrossedPairs",
+        "TestUniverseS_G8g1_G8g2_G8g3_G8g5_EndToEnd",
+        "TestUniverseV_Path1_G6a_G6b_G6c_AndMinimalCarrierEvalAck",
+        "TestUniverseV_Path2_G5a_G5b_G5c_VerifierCoverageAndFreshness",
+        "TestVerifierRejectsInvalidVerdictIDAndZeroPassEvaluatedAt",
+        "TestVerifyRestoreContinuityAfterWitnessFenceAdvanceAndRelease",
+        "TestZeroFenceTermRefusedAndNonBlockingGuards"
+      ]
+    },
+    {
+      "package": "github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer",
+      "allow_skip": false,
+      "required_tests": [
+        "TestWaitConsumer_D1_DelegatedCloseAndWriterExclusions",
+        "TestWaitConsumer_H1S1_ExactAdmissionAndSeparateUnusedSlotEqualityRefusal",
+        "TestWaitConsumer_H1S2_InterveningStateStandaloneSpoofAndUnfenceableSink",
+        "TestWaitConsumer_H1S3_InDoubtCorrelatedProbeAndBoundedRetry",
+        "TestWaitConsumer_H1S3_MaxOneRetryStrictBindingAndNoPlannedStranding",
+        "TestWaitConsumer_H3_ObjectSpecificCancelAndRunSurvival"
+      ]
+    }
+  ],
+  "live_prerequisites": [
+    {
+      "id": "L1_SERVER_STORAGE_AND_WITNESS_QUORUM",
+      "summary": "Atomic server-mode Beads storage owner (ApplyWait with live dolt/bd parity) and synchronously durable rollback-independent witness quorum"
+    },
+    {
+      "id": "L2_EXTERNAL_WRITER_AND_CONSUMER_FENCING",
+      "summary": "Monotone external fence terms enforced at actual storage and effect owners across all five active statuses against legacy writers and stale binaries"
+    },
+    {
+      "id": "L3_BOUNDED_CLOCK_AND_ORDERED_POLICY",
+      "summary": "Verifiable bounded authoritative clock at linearization point and authority-ordered revocation/assignment/budget reservations"
+    },
+    {
+      "id": "L4_CONDITIONAL_SINK_ADMISSION",
+      "summary": "Qualified sink-side conditional acceptance (or explicit disabled posture) for every enabled external effect sink"
+    },
+    {
+      "id": "L5_FC2_SELF_HOST_EXCLUSION_ALL_ROUTES",
+      "summary": "Code-level and live-verified FC-2 self-host exclusion across both /v1/* and legacy /tap/* Tailnet routes"
+    },
+    {
+      "id": "L6_SEQUENCED_EVENT_SUBSTRATE_AND_CUR1",
+      "summary": "Live-installed sequenced event substrate E with ApplyWait authoritative event emission and confidential cur1.<base64url> AEAD cursors"
+    },
+    {
+      "id": "L7_SEPARATE_CUSTODY_OPERATOR_PROVENANCE",
+      "summary": "Separate-custody operation-scoped operator provenance and verified exclusive remote endpoint custody for every enabled human-only operation scope"
+    }
+  ],
+  "fixtures": [
+    {
+      "block_index": 1,
+      "id": "G0a",
+      "path": "goldens/G0a_admission_first.json",
+      "format": "json",
+      "universe": "A",
+      "kind": "admission_envelope",
+      "bytes": 334,
+      "sha256": "sha256:efa31794ea15d911ae634ebd62e1b45a377098be9f9d9cbb581ec7e88062ec0b"
+    },
+    {
+      "block_index": 2,
+      "id": "G0b",
+      "path": "goldens/G0b_admission_replay.json",
+      "format": "json",
+      "universe": "A",
+      "kind": "admission_envelope",
+      "bytes": 333,
+      "sha256": "sha256:8d254f1b7b87c24eaed63a2cb4f9112ef61f4888444b535b0f2284c44d4d4c7a"
+    },
+    {
+      "block_index": 3,
+      "id": "G1",
+      "path": "goldens/G1_h1_admission.json",
+      "format": "json",
+      "universe": "A",
+      "kind": "run_envelope",
+      "bytes": 2598,
+      "sha256": "sha256:ef29b3b88b7c0cb551199370e62be62d61afeb17e64122f5d1c8b4bf1f04a7a5"
+    },
+    {
+      "block_index": 4,
+      "id": "G2a",
+      "path": "goldens/G2a_h2_stopped_error.json",
+      "format": "json",
+      "universe": "A",
+      "kind": "error_envelope",
+      "bytes": 429,
+      "sha256": "sha256:7b66352f69b8b8287a01346aaad739523da2dbbe9ebe7d5903dd5769f4590c56"
+    },
+    {
+      "block_index": 5,
+      "id": "G2b",
+      "path": "goldens/G2b_h2_stopped_observation.json",
+      "format": "json",
+      "universe": "A",
+      "kind": "run_envelope",
+      "bytes": 2133,
+      "sha256": "sha256:c98c6838eb56b070d9250cee852af57dc8a7ed8ec9b756d20277702583326a73"
+    },
+    {
+      "block_index": 6,
+      "id": "G3a",
+      "path": "goldens/G3a_h3_cancel_already_admitted.json",
+      "format": "json",
+      "universe": "A",
+      "kind": "error_envelope",
+      "bytes": 492,
+      "sha256": "sha256:1bbcac6463c4711d4a022e679dbfe60b85e8da6acf59d930bde04e61429713dd"
+    },
+    {
+      "block_index": 7,
+      "id": "G3b",
+      "path": "goldens/G3b_h3_run_before_consent.json",
+      "format": "json",
+      "universe": "A",
+      "kind": "error_envelope",
+      "bytes": 542,
+      "sha256": "sha256:f219ec35f891de8e366c2cb6b9ba28de951f6a09cbe5b20aed943ad70bd3be48"
+    },
+    {
+      "block_index": 8,
+      "id": "G4a",
+      "path": "goldens/G4a_delegated_close_refused.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "error_envelope",
+      "bytes": 605,
+      "sha256": "sha256:c60789b8432637dc93f251a6f4aa1e1296426cd1cd9b94693bbb3a69e49f1413"
+    },
+    {
+      "block_index": 9,
+      "id": "G4b-1-job",
+      "path": "legacy-histories/jobs/2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df/job.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "legacy_job_spec",
+      "bytes": 324,
+      "sha256": "sha256:d76725f19102d3a1353d33d1a5c538404f65c364c050bd82f6ac9f0acef57ee0"
+    },
+    {
+      "block_index": 10,
+      "id": "G4b-1-events",
+      "path": "legacy-histories/jobs/2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df/events.jsonl",
+      "format": "jsonl",
+      "universe": "L",
+      "kind": "legacy_job_events",
+      "bytes": 425,
+      "sha256": "sha256:cafaa08cd025e9fccd9ec9abaf944a0fc4b7f2e6c83a47230f894b3e367aeb8a"
+    },
+    {
+      "block_index": 11,
+      "id": "G4b-1",
+      "path": "goldens/G4b1_unanswered_parked_envelope.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "run_envelope",
+      "bytes": 2068,
+      "sha256": "sha256:72e73902b68cb7a5fd51fe948091c9c937f5b44d4da532d578366f579c73bfa1"
+    },
+    {
+      "block_index": 12,
+      "id": "G4b-2a-job",
+      "path": "legacy-histories/jobs/0d5e76b05e501f7c16cc1a7fd5ea1dcd27a4ca7375bac24537fddb8c6e4fa19b/job.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "legacy_job_spec",
+      "bytes": 327,
+      "sha256": "sha256:f44b837b05af48678bdcfb24779b9412b3a97e21fddf760eb6cd001a57d7577e"
+    },
+    {
+      "block_index": 13,
+      "id": "G4b-2a-events",
+      "path": "legacy-histories/jobs/0d5e76b05e501f7c16cc1a7fd5ea1dcd27a4ca7375bac24537fddb8c6e4fa19b/events.jsonl",
+      "format": "jsonl",
+      "universe": "L",
+      "kind": "legacy_job_events",
+      "bytes": 656,
+      "sha256": "sha256:f32559c275785c2e31c699e84bf51630e33531d504eacc696dcf5cf24f18741a"
+    },
+    {
+      "block_index": 14,
+      "id": "G4b-2a",
+      "path": "goldens/G4b2a_answered_nonterminal_envelope.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "run_envelope",
+      "bytes": 2047,
+      "sha256": "sha256:b1f12c44e9609fb736252b21bdc973a126e0c9e4ab72bacbf471e86050dc4c79"
+    },
+    {
+      "block_index": 15,
+      "id": "G4b-2b-job",
+      "path": "legacy-histories/jobs/69b852cc62e35603367da24b773e81ea3b5081950aef4a76c0626095f8a534ca/job.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "legacy_job_spec",
+      "bytes": 323,
+      "sha256": "sha256:d95cc38dd380a9aa0de2af4d0554f18da17e4f6e176bf30d4b5270c6138de0d9"
+    },
+    {
+      "block_index": 16,
+      "id": "G4b-2b-events",
+      "path": "legacy-histories/jobs/69b852cc62e35603367da24b773e81ea3b5081950aef4a76c0626095f8a534ca/events.jsonl",
+      "format": "jsonl",
+      "universe": "L",
+      "kind": "legacy_job_events",
+      "bytes": 792,
+      "sha256": "sha256:d10ff546c3d0375b3c1485273ed7067c11c2ba11810301e54690431ecd087813"
+    },
+    {
+      "block_index": 17,
+      "id": "G4b-2b",
+      "path": "goldens/G4b2b_answered_blocked_envelope.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "run_envelope",
+      "bytes": 2227,
+      "sha256": "sha256:3a1ea480f2759728a7aef7fa5b36da057a23a83fed708bfa07514afd5551436b"
+    },
+    {
+      "block_index": 18,
+      "id": "G4b-3-job",
+      "path": "legacy-histories/jobs/7f4002ac29ca5bf859426d0fc388f2bc9f692704b185f07a69a3e64f27a95a7f/job.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "legacy_job_spec",
+      "bytes": 328,
+      "sha256": "sha256:1d8eae77b1c3f5b8f438e51254f51cea4dbe8accd899449c8b27b377a73622fd"
+    },
+    {
+      "block_index": 19,
+      "id": "G4b-3-events",
+      "path": "legacy-histories/jobs/7f4002ac29ca5bf859426d0fc388f2bc9f692704b185f07a69a3e64f27a95a7f/events.jsonl",
+      "format": "jsonl",
+      "universe": "L",
+      "kind": "legacy_job_events",
+      "bytes": 241,
+      "sha256": "sha256:e6a1d95752990a35283c4f8d011dfd6c2d10349717d9da27d872f7f0e844b4d4"
+    },
+    {
+      "block_index": 20,
+      "id": "G4b-3",
+      "path": "goldens/G4b3_never_parked_canceled_envelope.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "run_envelope",
+      "bytes": 2077,
+      "sha256": "sha256:3a4b4327f402af76d6aa6645bb997be9a5a58c090d44da0b18940c206bed8812"
+    },
+    {
+      "block_index": 21,
+      "id": "G4b-4-job",
+      "path": "legacy-histories/jobs/09610ee381fd900822b35a305a2cf41b7e0b11c57d3e17d418ca566022657c42/job.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "legacy_job_spec",
+      "bytes": 326,
+      "sha256": "sha256:737bd5bfcb669e7cc6427c94f7c2ed057c26ff9416d0197b206b6f9d69bf57e8"
+    },
+    {
+      "block_index": 22,
+      "id": "G4b-4-events",
+      "path": "legacy-histories/jobs/09610ee381fd900822b35a305a2cf41b7e0b11c57d3e17d418ca566022657c42/events.jsonl",
+      "format": "jsonl",
+      "universe": "L",
+      "kind": "legacy_job_events",
+      "bytes": 116,
+      "sha256": "sha256:aeda9e886d93327df6795b2860a6c75fced21187a6feab36c28ab157a19f1d98"
+    },
+    {
+      "block_index": 23,
+      "id": "G4b-4",
+      "path": "goldens/G4b4_never_parked_queued_envelope.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "run_envelope",
+      "bytes": 1882,
+      "sha256": "sha256:68219db7e591b2467ccbf384a5a677193c75ada3cdfc5e0408cf790d5b484658"
+    },
+    {
+      "block_index": 24,
+      "id": "G4c",
+      "path": "goldens/G4c_witnessed_refusal_event_page.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "event_page",
+      "bytes": 2868,
+      "sha256": "sha256:e24f5270ffb3cd8159bd7bc657cb3ca8811be6134bf1a35c6824800e2c023845"
+    },
+    {
+      "block_index": 25,
+      "id": "G5a",
+      "path": "goldens/G5a_verifier_exact_expiry.json",
+      "format": "json",
+      "universe": "V",
+      "kind": "error_envelope",
+      "bytes": 1439,
+      "sha256": "sha256:b6f0b7e1faf11215ed8cb9e06acd7bb49804867dae3b4c33d1bd0911a0baeb90"
+    },
+    {
+      "block_index": 26,
+      "id": "G5b",
+      "path": "goldens/G5b_verifier_incomplete_coverage.json",
+      "format": "json",
+      "universe": "V",
+      "kind": "error_envelope",
+      "bytes": 1696,
+      "sha256": "sha256:1fe9568bd654a3f92b1b392fa22aaab516d8f502ca6ebcb942f2dc1af5e0eb11"
+    },
+    {
+      "block_index": 27,
+      "id": "G5c",
+      "path": "goldens/G5c_standalone_verifier_close.json",
+      "format": "json",
+      "universe": "V",
+      "kind": "close_record",
+      "bytes": 3599,
+      "sha256": "sha256:37debbefa9c738a6c37db46a324cf6851d79d00bbd1088f4419161437423f3cd"
+    },
+    {
+      "block_index": 28,
+      "id": "G6a",
+      "path": "goldens/G6a_human_eval_unprovisioned.json",
+      "format": "json",
+      "universe": "V",
+      "kind": "error_envelope",
+      "bytes": 491,
+      "sha256": "sha256:68e11e7e27a14f90b0285cb3fdbb8ea57607bee35d8c97c987f4e9e20d7ade23"
+    },
+    {
+      "block_index": 29,
+      "id": "G6b",
+      "path": "goldens/G6b_sanitized_not_authorized.json",
+      "format": "json",
+      "universe": "V",
+      "kind": "error_envelope",
+      "bytes": 118,
+      "sha256": "sha256:92a8e0f1d7d9bc6854a3335c066b5d980ffe19d13d2e441ccb27b7fc64f049ef"
+    },
+    {
+      "block_index": 30,
+      "id": "G6c",
+      "path": "goldens/G6c_direct_local_human_eval.json",
+      "format": "json",
+      "universe": "V",
+      "kind": "close_record",
+      "bytes": 2391,
+      "sha256": "sha256:2475836121a489d323a7718e77bc13cae4b4b46de942ed0eb6e86f09ff2cc7f7"
+    },
+    {
+      "block_index": 31,
+      "id": "G7",
+      "path": "goldens/G7_legacy_list_quality.json",
+      "format": "json",
+      "universe": "L",
+      "kind": "run_list",
+      "bytes": 2809,
+      "sha256": "sha256:31cc62bfc221ef714d31b11b055478662cf3e759fb5e55e9185eb4db56e67ed1"
+    },
+    {
+      "block_index": 32,
+      "id": "G8a",
+      "path": "goldens/G8a_command_report_unprovisioned.json",
+      "format": "json",
+      "universe": "C",
+      "kind": "error_envelope",
+      "bytes": 425,
+      "sha256": "sha256:3b4dc67132373d3244834d4e1ca549956f686b070263a84a547696148aabd2e7"
+    },
+    {
+      "block_index": 33,
+      "id": "G8b-1",
+      "path": "goldens/G8b1_sanitized_not_authorized.json",
+      "format": "json",
+      "universe": "C",
+      "kind": "error_envelope",
+      "bytes": 118,
+      "sha256": "sha256:92a8e0f1d7d9bc6854a3335c066b5d980ffe19d13d2e441ccb27b7fc64f049ef"
+    },
+    {
+      "block_index": 34,
+      "id": "G8b-2",
+      "path": "goldens/G8b2_scope_mismatch.json",
+      "format": "json",
+      "universe": "C",
+      "kind": "error_envelope",
+      "bytes": 627,
+      "sha256": "sha256:e5b238c839be8d576cbc73c19f7d4edde057c84e94824435e3442eceecc3bfa1"
+    },
+    {
+      "block_index": 35,
+      "id": "G8c-1",
+      "path": "goldens/G8c1_command_report_privileged.json",
+      "format": "json",
+      "universe": "C",
+      "kind": "command_report_commit",
+      "bytes": 1732,
+      "sha256": "sha256:0155cb74cc33e8aba862759def200be2eb95cff3241c2bdb1cb5f2c5c0ef3984"
+    },
+    {
+      "block_index": 36,
+      "id": "G8c-2",
+      "path": "goldens/G8c2_command_report_carrier_ack.json",
+      "format": "json",
+      "universe": "C",
+      "kind": "minimal_carrier_ack",
+      "bytes": 329,
+      "sha256": "sha256:7c56690088df9e3a6a0ece9616fcb78e7a5bc11fb9bda3077bfc3aacbf4f2b7c"
+    },
+    {
+      "block_index": 37,
+      "id": "G8d-1",
+      "path": "goldens/G8d1_choice_option_comment_privileged.json",
+      "format": "json",
+      "universe": "B",
+      "kind": "human_choice_commit",
+      "bytes": 2334,
+      "sha256": "sha256:0b3df1b08de47fcbdad438c96cfe8a3342c93b6afb8aa5737cc9068262aa728d"
+    },
+    {
+      "block_index": 38,
+      "id": "G8d-2",
+      "path": "goldens/G8d2_choice_option_comment_carrier_ack.json",
+      "format": "json",
+      "universe": "B",
+      "kind": "minimal_carrier_ack",
+      "bytes": 304,
+      "sha256": "sha256:43ea632807da95719a1674225ffccc782c549bd4fe15630d088e68840f17a53f"
+    },
+    {
+      "block_index": 39,
+      "id": "G8e",
+      "path": "goldens/G8e_choice_changed_comment_refusal.json",
+      "format": "json",
+      "universe": "B",
+      "kind": "error_envelope",
+      "bytes": 952,
+      "sha256": "sha256:7b82d838a204a8ed6e623b89b4a7125b7bc0b664ef1849473107200245e95123"
+    },
+    {
+      "block_index": 40,
+      "id": "G8f-1",
+      "path": "goldens/G8f1_shared_device_requires_proof.json",
+      "format": "json",
+      "universe": "D",
+      "kind": "error_envelope",
+      "bytes": 573,
+      "sha256": "sha256:42d962685e124f02f7aecf8861ccfb6f250a8e8b26e60dddf3d66489d0dd9438"
+    },
+    {
+      "block_index": 41,
+      "id": "G8f-2",
+      "path": "goldens/G8f2_action_nonce_expired.json",
+      "format": "json",
+      "universe": "D",
+      "kind": "error_envelope",
+      "bytes": 914,
+      "sha256": "sha256:84f91a2a356006b9d76003f28ede45090bd907f046879ed7b2cb0c92d7700402"
+    },
+    {
+      "block_index": 42,
+      "id": "G8g-1-manifest",
+      "path": "goldens/G8g1_manifest_supersede_timely.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "decision_terms_v1",
+      "bytes": 2401,
+      "sha256": "sha256:06a733aa55bdbf53a46acaf44f8448001281d17a4a84ff704118b883a58bb6c0"
+    },
+    {
+      "block_index": 43,
+      "id": "G8g-1",
+      "path": "goldens/G8g1_supersede_timely_privileged.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "human_choice_commit",
+      "bytes": 2715,
+      "sha256": "sha256:cf9aded443924c8adc4dc4c238e808c3deb9263febc02a426a617186153934d7"
+    },
+    {
+      "block_index": 44,
+      "id": "G8g-2-manifest",
+      "path": "goldens/G8g2_manifest_supersede_mutated.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "decision_terms_v1",
+      "bytes": 2416,
+      "sha256": "sha256:7c62d6b6eee2bf69d245d9837e96c4cc9f9b54f76f308230eabb0cf556eae82c"
+    },
+    {
+      "block_index": 45,
+      "id": "G8g-2a",
+      "path": "goldens/G8g2a_refusal_non_canonical_manifest.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "error_envelope",
+      "bytes": 1285,
+      "sha256": "sha256:75d8cd89429aed90ef924bebf816f77de66531323cb83ec6f19c7dc5b1cf2616"
+    },
+    {
+      "block_index": 46,
+      "id": "G8g-2b",
+      "path": "goldens/G8g2b_refusal_signature_failed.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "error_envelope",
+      "bytes": 1133,
+      "sha256": "sha256:f6735e4c9ce087d24945f353d107fc1f1cb0d4a225b4117d58bc7ebb3e97ff59"
+    },
+    {
+      "block_index": 47,
+      "id": "G8g-2c",
+      "path": "goldens/G8g2c_refusal_supersede_terms_mismatch.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "error_envelope",
+      "bytes": 1216,
+      "sha256": "sha256:3061aa961750141fd09cb62b7466f53fd4a9d0f4581aa88b87daac4ea83f0269"
+    },
+    {
+      "block_index": 48,
+      "id": "G8g-3-manifest",
+      "path": "goldens/G8g3_manifest_supersede_absolute_only.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "decision_terms_v1",
+      "bytes": 2401,
+      "sha256": "sha256:34c32120f6576f285899279b70876d9975f52ca1b12f240a6d65be17c58bbb55"
+    },
+    {
+      "block_index": 49,
+      "id": "G8g-3",
+      "path": "goldens/G8g3_supersede_absolute_only_privileged.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "human_choice_commit",
+      "bytes": 2871,
+      "sha256": "sha256:d8978507380a4f4fce28767e8821a425d80c77c3f95160518571b4b76d2d2f21"
+    },
+    {
+      "block_index": 50,
+      "id": "G8g-4-manifest",
+      "path": "goldens/G8g4_manifest_missing_deadline.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "decision_terms_v1",
+      "bytes": 2383,
+      "sha256": "sha256:d7c21530b65c16540a0b3b6d958ef8558fb40f691f637c8513e6ccc388585a2a"
+    },
+    {
+      "block_index": 51,
+      "id": "G8g-4",
+      "path": "goldens/G8g4_refusal_missing_deadline.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "error_envelope",
+      "bytes": 833,
+      "sha256": "sha256:88b0a9147e33396ae34963ec23ba778c5238ab279f95fe55a879261f8590c98c"
+    },
+    {
+      "block_index": 52,
+      "id": "G8g-5-manifest",
+      "path": "goldens/G8g5_manifest_supersede_cap_wins.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "decision_terms_v1",
+      "bytes": 2401,
+      "sha256": "sha256:9183dca9ed6965660f6af237dcea1593c361e7970123c47ed6382678d4c3007b"
+    },
+    {
+      "block_index": 53,
+      "id": "G8g-5",
+      "path": "goldens/G8g5_supersede_cap_wins_privileged.json",
+      "format": "json",
+      "universe": "S",
+      "kind": "human_choice_commit",
+      "bytes": 2934,
+      "sha256": "sha256:5591f92bd5269304987d987d62277d89a84b9548cd9c3d6da2a14cb2a48c4b73"
+    },
+    {
+      "block_index": 54,
+      "id": "G8g-6",
+      "path": "goldens/G8g6_direct_b1_supersede_privileged.json",
+      "format": "json",
+      "universe": "S-B1",
+      "kind": "human_choice_commit",
+      "bytes": 2910,
+      "sha256": "sha256:31dbed622bbf817da8099850aead07c5a838a63d3b9a90f663e6044bb5a62a30"
+    },
+    {
+      "block_index": 55,
+      "id": "G8g-6a",
+      "path": "goldens/G8g6a_b1_refusal_non_canonical_manifest.json",
+      "format": "json",
+      "universe": "S-B1",
+      "kind": "error_envelope",
+      "bytes": 1315,
+      "sha256": "sha256:9a5f414643324a90bfeeeb93620a719dc2d5099d3bf76341c671d581b6f6f622"
+    },
+    {
+      "block_index": 56,
+      "id": "G8g-6b",
+      "path": "goldens/G8g6b_b1_refusal_terms_mismatch.json",
+      "format": "json",
+      "universe": "S-B1",
+      "kind": "error_envelope",
+      "bytes": 1188,
+      "sha256": "sha256:d5b03f14ab2012c0afbcc64180f3070ab947be31116c90ccb110a916362be1fa"
+    },
+    {
+      "block_index": 57,
+      "id": "G8g-6c",
+      "path": "goldens/G8g6c_b1_refusal_reason_mismatch.json",
+      "format": "json",
+      "universe": "S-B1",
+      "kind": "error_envelope",
+      "bytes": 1137,
+      "sha256": "sha256:13fbd75b4762bc234edf476c543f4f3ab27f5696d6dec179539c971d64b6a3e2"
+    },
+    {
+      "block_index": 58,
+      "id": "G8g-6d",
+      "path": "goldens/G8g6d_b1_refusal_sanitized_403.json",
+      "format": "json",
+      "universe": "S-B1",
+      "kind": "error_envelope",
+      "bytes": 118,
+      "sha256": "sha256:92a8e0f1d7d9bc6854a3335c066b5d980ffe19d13d2e441ccb27b7fc64f049ef"
+    },
+    {
+      "block_index": 59,
+      "id": "G8g-6e",
+      "path": "goldens/G8g6e_b1_refusal_rejected_mech_a_no_fallback.json",
+      "format": "json",
+      "universe": "S-B1",
+      "kind": "error_envelope",
+      "bytes": 995,
+      "sha256": "sha256:a9bdc79702668b5832df2094c3271f4e2a87168cfb7081d9366659e1ab0e1f9a"
+    },
+    {
+      "block_index": 60,
+      "id": "G8g-6f",
+      "path": "goldens/G8g6f_crossed_mech_a_on_b1_challenge.json",
+      "format": "json",
+      "universe": "S-B1",
+      "kind": "error_envelope",
+      "bytes": 1137,
+      "sha256": "sha256:9799b1220fa66c85f61194b6e827957980cc5962d26995c086fab0942da55b67"
+    },
+    {
+      "block_index": 61,
+      "id": "G8g-6g",
+      "path": "goldens/G8g6g_crossed_b1_on_mech_a_challenge.json",
+      "format": "json",
+      "universe": "S-B1",
+      "kind": "error_envelope",
+      "bytes": 1160,
+      "sha256": "sha256:580182b93be751fb8ff510aeaf02aefb978c16b3e44160127ebe15845056bc73"
+    }
+  ]
+}

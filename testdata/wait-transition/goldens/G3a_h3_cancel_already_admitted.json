@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "error": {
+    "code": "already_admitted",
+    "message": "Target effect slot slot-1 was already admitted; committed receipt rcpt-88aa77bb66cc and pending RUN: obligations remain intact.",
+    "retryable": false,
+    "details": {
+      "target_kind": "effect_slot",
+      "target_id": "slot-1",
+      "slot_id": "slot-1",
+      "state": "admitted",
+      "receipt_id": "rcpt-88aa77bb66cc",
+      "pending_obligations_unchanged": [
+        "obl-223344556677"
+      ]
+    }
+  }
+}

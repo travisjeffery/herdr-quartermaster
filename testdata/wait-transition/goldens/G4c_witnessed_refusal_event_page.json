@@ -1,0 +1,45 @@
+{
+  "v": 1,
+  "kind": "event_page",
+  "authority_grade": "authoritative_v2",
+  "since_cursor": "cur1.l9JytyD2yb6uWs4xKO9aV1eg9bKzAphJG_jC4VHnWvHDI4wxv2b23uX_ajgCnFUw8N0KxEl71qZO5qmFKnDDySMFXz5Duj5_cve9h7kEQAoMGBmXTPG9yafJX9TlJAcEnlMHz5r37Qscvl5Vvdo5iGb-ej9WlvWFoKP8aPsZZr8okL6de-Oty0lShmUaaZ_QsZ_k71RZ844rU5x8fFKwMP9LUc1L3nsrzl1gJ0wVhZpXLNIiFaZRmlbRzhrFISpphof2m_GTyxsG4f8CHVr66X9eymCDt-PPxjjbNnxs6_pvyyxgPFBzn0lnUqbzna14ZGZDH_-bZnyOxBY2C14cYMjZ0EAIybgIDBjkK_SrM9bl1fsMqTtp2eXM1pzrtLqgFPQE0MuWuNTtYHmH5FTdhm-dVMPc30KPWM-rvYztuZaBVNbbWipjor8elq0etK4-Zr21wZcHLp6_aJqaxRPfsUCtxhKIIQHn58u9MD2cUe-bG0kd",
+  "next_cursor": "cur1.Z4Dc4FjAMs1GXULolbKyEIjwgJ1thabziRSvN_pdKqp-Z9yORRzPYu-LSNcHClbCctbaGCEyEzjxf_dgD7vQT552J7e6emJSSha-8cYLR_hK_GTwWuvw30aTSE6bcaXclqA7-IoC538KzGhh0uwF1PH-r41Q1FG8amSWK2HnHR6HnRxZnHbBjQE2Py5vobhehd8-DmYVzroIVu7q_eD3y1zxTx6YdfX_eWBFc5W4HNdnSpu811al5-GvCbDH2ytW2oVRQzB0T7fuRJPwWsMgDsXCggkGhn2Rn35G95KNf-obgQP3xyYfqgpAtMrDy_8kT5kYpuAAd4mlOYpLcL7MDzAibWlTtT_8eyMkS7ArhMxXVnKLkOaDWwefNnk9p3Nc-aZ4pMUHY6ERKL4H-cz846-oYd61gCjyiIiuTg_xwHQ16yMLoj6etw3BHEmIoMGuGhQXfc5FzrgrwfN9wnSYA33LAeCGtqkfhrnyg-z2KDZJgcMG",
+  "has_more": false,
+  "as_of": "2026-12-06T02:22:00Z",
+  "events": [
+    {
+      "v": 1,
+      "event_id": "evt-9f2a4c6e8b0d",
+      "kind": "run.refused",
+      "at": "2026-12-06T02:22:00Z",
+      "position": "cur1.wZY6hIrtThl7YDKCTxbLs7JLTv_cX9-KUy8kKiFLpMdtU9UB71huNa81PIV91Q_QusiYkmtA_TCb3E2mr77yhtqpYSGHszXL1CCoxL5t8CDvYqtG5MCCvfMekTz16CrhifnfMXt1Krh8_ohO1FYC_lq4lyM42yO_GZpLYI_HhrDkcyWDSG7aqCEkWHYVipH3J-1FbhW4X-dZ9A70sF9YuJf4-u0utyfxSTjVsPRiS2A4liBFaUpmCO-0-nhdxYIxphfsIJsyWLFfgEYe3pafD83B5gxBTDq7DXOv0g1kvUu_ifAZwB55PVNbpIUHM6TJZ1PZp2kc_WgNzokazHaH3ykeucHBkNuWpTUCvMtQwqBaBiXw9JNwqzmiPm7s3F_RsJ3C_ObwUlPju2NXQl-mZVuoBBJMIaO25yeuOgfoEqzRv4uzP8CtU89deoG7-9FTr5GZYhK-8YwJw9IJMPSkMl6LXxlzruw8TrI_miEKjHiiKl-U",
+      "source": "apply_wait",
+      "subject": {
+        "bead": "work-0142",
+        "run_id": "run-v-2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df"
+      },
+      "data": {
+        "witnessed_authoritative": true,
+        "target_prior_authority_grade": "local_store",
+        "target_prior_state": "parked",
+        "target_prior_authorization_status": "requested",
+        "target_prior_authorization_mode": "legacy_parked_answer",
+        "target_prior_chooser": null,
+        "target_prior_receipt_id": null,
+        "target_prior_result": null,
+        "legacy_history_immutable": true,
+        "retroactive_promotion_prohibited": true,
+        "refusal_code": "unsupported_authority",
+        "reason": "delegated_close_disabled",
+        "required_gate": "D1",
+        "new_receipts_minted": 0,
+        "exempt_admissions": 0,
+        "close_admissions": 0,
+        "evaluator": null,
+        "effects_disposition": "disabled",
+        "task_state": "open"
+      },
+      "redacted": false
+    }
+  ]
+}

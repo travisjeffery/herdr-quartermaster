@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "authority_grade": "authoritative_v2",
+  "operation_scope": "human_choice",
+  "status": "accepted",
+  "decision_id": "dec-7a8b9c0d1e2f",
+  "rev": 1,
+  "challenge_id": "chg-445566778899",
+  "signed_payload_digest": "sha256:580af53e5330d2754ebec63cfbffb7392bb3906e2902775642a82a22f1ba4f5b"
+}

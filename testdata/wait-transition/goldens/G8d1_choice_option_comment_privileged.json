@@ -1,0 +1,65 @@
+{
+  "v": 1,
+  "authority_grade": "authoritative_v2",
+  "operation_scope": "human_choice",
+  "bead": "work-0142",
+  "prestate_pending_obligations": [],
+  "decision_id": "dec-7a8b9c0d1e2f",
+  "rev": 1,
+  "receipt_id": "rcpt-99bb88cc77dd",
+  "receipt_count": 1,
+  "authorization": {
+    "status": "granted_attempt",
+    "mode": "human_receipt",
+    "decision_id": "dec-7a8b9c0d1e2f",
+    "receipt_id": "rcpt-99bb88cc77dd",
+    "chooser": {
+      "kind": "operator",
+      "name": "operator",
+      "attestation": {
+        "level": "operator_capability",
+        "via": "operator_signer"
+      }
+    },
+    "executor": null,
+    "evaluator": null,
+    "evaluation_state": "not_applicable",
+    "use_until": "2026-12-06T11:00:00Z",
+    "holds": []
+  },
+  "committed_choice": {
+    "disposition": "answer",
+    "choice_tag": "option_with_comment",
+    "option_id": "opt-1",
+    "comment_present": true,
+    "comment_text": "proceed only while head stays clean",
+    "comment_digest": "sha256:5e09834e057aef8475da9db30fb160da0694dacae3c02b28e0569138200c1e6d",
+    "successor_terms_digest": null,
+    "reason_digest": null
+  },
+  "capability_proof": {
+    "capability_scope": "human_choice",
+    "domain_tag": "qm/v2/human_choice",
+    "challenge_id": "chg-445566778899",
+    "action_issued_at": "2026-12-06T10:00:00Z",
+    "action_expires_at": "2026-12-06T10:05:00Z",
+    "committed_at": "2026-12-06T10:03:00Z",
+    "capability_kind": "separate_custody_key",
+    "key_fingerprint_sha256": "sha256:f42d300ccde16b630c02097c34a50b9e0b7930f754645ce00506dc5a808a8482",
+    "auth_digest": "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+    "signed_payload_digest": "sha256:580af53e5330d2754ebec63cfbffb7392bb3906e2902775642a82a22f1ba4f5b",
+    "selected_option_digest": "sha256:9a22b90ecaa433f4d420dc4d829ca935565fd26b37ece2add6f8bbfc5697d57d",
+    "comment_present": true,
+    "comment_digest": "sha256:5e09834e057aef8475da9db30fb160da0694dacae3c02b28e0569138200c1e6d",
+    "successor_terms_digest": null,
+    "reason_digest": null,
+    "transport_relayed": true,
+    "relay_authenticated_origin": false,
+    "operator_signed_unmodified": true,
+    "cross_scope_reuse_prohibited": true
+  },
+  "other_decisions_affected": 0,
+  "obligations_resolved": 0,
+  "close_admissions": 0,
+  "physical_presence_claimed": false
+}

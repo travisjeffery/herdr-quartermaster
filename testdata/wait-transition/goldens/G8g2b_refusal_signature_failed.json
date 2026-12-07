@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "Mechanism A supersede refused at ApplyWait: operator signature failed verification against the single expected canonical signing payload (sha256:61df5ee3...) for dec-8e9f0a1b2c3d@1 on chg-66778899aabb (alternate encodings are never verified or accepted); nonce was NOT spent, decision remains OPEN, zero receipts and zero successor decisions were created.",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "channel_mechanism": "operator_signer",
+      "reason": "operator_proof_payload_mismatch",
+      "mismatch_case": "operator_signature_verification_failed",
+      "decision_id": "dec-8e9f0a1b2c3d",
+      "rev": 1,
+      "challenge_id": "chg-66778899aabb",
+      "canonical_manifest_raw_check_passed": true,
+      "expected_signed_payload_digest": "sha256:61df5ee359041df4616a109511d9e783750c7784dd9e2b5401503408b5b8c249",
+      "signature_verified": false,
+      "nonce_spent": false,
+      "decision_state": "open",
+      "receipt_count": 0,
+      "successor_created": false,
+      "close_admissions": 0
+    }
+  }
+}

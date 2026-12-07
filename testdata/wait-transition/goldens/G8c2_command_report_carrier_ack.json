@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "authority_grade": "authoritative_v2",
+  "operation_scope": "human_command_report",
+  "status": "accepted",
+  "obligation_id": "obl-223344556677",
+  "obligation_version": 1,
+  "challenge_id": "chg-112233445566",
+  "signed_payload_digest": "sha256:a46ca514c0f82130e06bbf610c04339850d9cae01618b6f63ea09e14dfac0561"
+}

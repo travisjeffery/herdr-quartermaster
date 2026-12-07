@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "0d5e76b05e501f7c16cc1a7fd5ea1dcd27a4ca7375bac24537fddb8c6e4fa19b",
+  "key": "v9-legacy-close-answered-nonterminal",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0142",
+    "why": "legacy close fixture",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:19:00Z"
+}

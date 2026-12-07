@@ -1,0 +1,51 @@
+{
+  "v": 1,
+  "authority_grade": "authoritative_v2",
+  "operation_scope": "human_command_report",
+  "bead": "work-0142",
+  "prestate_pending_obligations": [
+    "obl-223344556677",
+    "obl-334455667788"
+  ],
+  "obligation": {
+    "obligation_id": "obl-223344556677",
+    "version": 1,
+    "kind": "human_command",
+    "state": "resolved",
+    "command_digest": "sha256:21be59917325447596eeedaa57bca3544cfe2598eff80ba9f0595656718da7fc",
+    "created_at": "2026-12-06T02:21:00Z",
+    "resolved_at": "2026-12-06T02:25:00Z"
+  },
+  "reporter": {
+    "kind": "operator",
+    "name": "operator",
+    "attestation": {
+      "level": "operator_capability",
+      "via": "operator_signer"
+    }
+  },
+  "capability_proof": {
+    "capability_scope": "human_command_report",
+    "domain_tag": "qm/v2/human_command_report",
+    "challenge_id": "chg-112233445566",
+    "action_issued_at": "2026-12-06T02:23:00Z",
+    "action_expires_at": "2026-12-06T02:28:00Z",
+    "capability_kind": "separate_custody_key",
+    "key_fingerprint_sha256": "sha256:b41204734715196917bb119a806b910ff5f36d80a4478468f4f23230a68094b9",
+    "signed_payload_digest": "sha256:a46ca514c0f82130e06bbf610c04339850d9cae01618b6f63ea09e14dfac0561",
+    "reported_outcome_digest": "sha256:a33359a633cec87ca63ae8fd0c8e9e9a3485303ab1d11f76c46a1f2ff0388cc7",
+    "human_reported_at": "2026-12-06T02:24:55Z",
+    "transport_relayed": true,
+    "relay_authenticated_origin": false,
+    "operator_signed_unmodified": true,
+    "cross_scope_reuse_prohibited": true
+  },
+  "sibling_obligations_unchanged": [
+    "obl-334455667788"
+  ],
+  "suppressed_slots_revived": 0,
+  "receipt_count": 0,
+  "close_admissions": 0,
+  "execution_verified": false,
+  "physical_presence_claimed": false
+}

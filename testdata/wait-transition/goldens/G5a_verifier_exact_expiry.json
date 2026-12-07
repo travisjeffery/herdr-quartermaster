@@ -1,0 +1,38 @@
+{
+  "v": 1,
+  "error": {
+    "code": "close_unproven",
+    "message": "Standalone verifier close refused: prior bound verifier pass vrd-2200bb reached freshness cutoff 2026-12-06T03:28:00Z (re-verification required; verifier not run for this attempt).",
+    "retryable": false,
+    "details": {
+      "task_state": "open",
+      "exempt_admissions": 0,
+      "close_admissions": 0,
+      "missing_proof": [
+        "fresh_bound_verifier_pass"
+      ],
+      "close_proof": {
+        "own_completed_pr": "unproven",
+        "merged_at_bound_head": "unproven",
+        "remaining_work": "unknown",
+        "clean_holds_and_obligations": "proven",
+        "verifier": "not_run",
+        "missing_proof": [
+          "fresh_bound_verifier_pass"
+        ],
+        "bead_incarnation": 1,
+        "criteria_rev": 1,
+        "criteria_digest": "sha256:bca679b4e902049d4d5fdcf6b722e7326a9241cae365dbf7ba2c5be404595b2a",
+        "verifier_detail": {
+          "unusable_reason": "verdict_expired",
+          "prior_verdict_id": "vrd-2200bb",
+          "prior_verdict_outcome": "pass",
+          "freshness_until": "2026-12-06T03:28:00Z",
+          "evaluated_evidence_bundle_digest": "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e",
+          "verifier_context_digest": "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1",
+          "checked_at": "2026-12-06T03:28:00Z"
+        }
+      }
+    }
+  }
+}

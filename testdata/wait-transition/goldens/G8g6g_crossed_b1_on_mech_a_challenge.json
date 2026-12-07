@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "Supersede refused at ApplyWait: direct Mechanism B1 (operator_socket) SO_PEERCRED peer cannot consume Mechanism A-bound challenge chg-66778899aabb (frozen for channel_mechanism=operator_signer, operator_channel_id=op-signer-key-1), even when kernel SO_PEERCRED peer_uid matches configured operator_uid; symmetric mechanism binding requires both trusted ingress and matching stored (channel_mechanism, operator_channel_id); nonce was NOT spent, decision remains OPEN, zero receipts and zero successor decisions were created.",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "reason": "channel_mechanism_mismatch",
+      "mismatch_case": "b1_socket_peer_on_mechanism_a_challenge",
+      "ingress_channel_mechanism": "operator_socket",
+      "challenge_channel_mechanism": "operator_signer",
+      "decision_id": "dec-8e9f0a1b2c3d",
+      "rev": 1,
+      "challenge_id": "chg-66778899aabb",
+      "nonce_spent": false,
+      "decision_state": "open",
+      "receipt_count": 0,
+      "successor_created": false,
+      "close_admissions": 0
+    }
+  }
+}

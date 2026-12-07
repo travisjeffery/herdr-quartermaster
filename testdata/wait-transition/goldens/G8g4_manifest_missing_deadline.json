@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "manifest_kind": "decision_terms_v1",
+  "installation_id": "inst-auth-0000000000000001",
+  "history_lineage": "inst-auth-0000000000000001",
+  "bead_id": "work-0142",
+  "bead_incarnation": 1,
+  "supersedes_decision_id": "dec-9f0a1b2c3d4e",
+  "supersedes_rev": 1,
+  "successor_decision_id": "dec-9f0a1b2c3d4e",
+  "successor_rev": 2,
+  "question_kind": "execution_approval",
+  "text": "Re-confirm merge <main> & branch/sha:\u2028select option 1 or 2\u2029after rebase.",
+  "allowed_text_mode": "comment_only",
+  "order_is_priority": false,
+  "options": [
+    {
+      "option_id": "opt-1",
+      "ordinal": 1,
+      "label": "Merge rebased head",
+      "description": "Squash-merge head 4f5e6d7c8b9a0123456789abcdef0123456789ab into main/release.",
+      "action_kind": "merge",
+      "action_class": 5,
+      "effect_slot_ids": [
+        "slot-merge-1"
+      ]
+    },
+    {
+      "option_id": "opt-2",
+      "ordinal": 2,
+      "label": "Hold merge",
+      "description": "Keep PR open without merging.",
+      "action_kind": "hold",
+      "action_class": 2,
+      "effect_slot_ids": []
+    }
+  ],
+  "recommendation": {
+    "option_id": "opt-1",
+    "rationale": "CI green on rebased head <4f5e6d7c> & zero new holds."
+  },
+  "reasons": [
+    "Rebased PR head changed from old SHA to 4f5e6d7c8b9a0123456789abcdef0123456789ab."
+  ],
+  "actor_binding": {
+    "owner_actor": "coordinator",
+    "channel_scope": "operator_only",
+    "recipient_id": "operator"
+  },
+  "target_binding": {
+    "target_kind": "run",
+    "target_ref": "run-a-4c9d5e0f6a1b7c2d8e3f9a0b5c6d7e8f",
+    "target_attempt": 1,
+    "target_head_sha": "4f5e6d7c8b9a0123456789abcdef0123456789ab",
+    "effect_manifest_digest": "sha256:19ae026d73b214f30db10d757f8e451bd72cdee94f48617808335f00792a70f9",
+    "checked_preview_digest": "sha256:f587d5bb1366d4c3589e1c800e0fcd3cc5ffd746e39a17ca1b568873b6a3783f"
+  },
+  "class_and_counts": {
+    "stated_class": 5,
+    "computed_floor_class": 5,
+    "option_count": 2,
+    "effect_slot_count": 1
+  },
+  "deadlines": {
+    "answer_by": "2026-12-06T12:00:00Z",
+    "use_ttl_seconds": null,
+    "absolute_use_until_cap": null
+  },
+  "policy": {
+    "policy_digest": "sha256:71bd328279025332e7a321f6041b2a6b288f2dde9c9a40d0fb42ed0b48fa54cf",
+    "autonomy_level_ceiling": 5,
+    "human_only": true,
+    "critical": false
+  },
+  "obligation_bindings": []
+}

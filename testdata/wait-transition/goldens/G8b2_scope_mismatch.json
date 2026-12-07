@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "Human command report (RAN:) refused for entitled authenticated operator: wrong capability scope supplied for obl-223344556677@1 (human_choice, tap, and human_eval capabilities are rejected for human_command_report); obligation and prior store state are unchanged.",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_command_report",
+      "reason": "operator_capability_scope_mismatch",
+      "obligation_id": "obl-223344556677",
+      "obligation_state": "pending",
+      "receipt_count": 0,
+      "close_admissions": 0
+    }
+  }
+}

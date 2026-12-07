@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "purpose": "Offline synthetic Stage E AES-256-GCM cursor test vectors (never used in production).",
+  "key_seed": "qm-v8-offline-synthetic-cursor-test-key-not-live",
+  "key_sha256_hex": "9ac57ecae86c8806528c228bd517876743584ebb8a179ea69e25cbc83fbcb012",
+  "aad": "cur1",
+  "installation_lineage": "inst-auth-0000000000000001",
+  "epoch": "ep-v2-1",
+  "floor_seq": 1,
+  "events_scope": {
+    "principal_id": "local:operator",
+    "revocation_gen": "rgen-1",
+    "audience": "",
+    "bead": "work-0142",
+    "projection": "minimal",
+    "stream_kind": "events",
+    "sort": "seq_asc",
+    "filter_hash": "f86332a141feb147d4cce8dce4320079944367c86fb55c55070d4dff7a0f5a3d",
+    "principal_scope_hash": "691e234963f4d2d6c5e5d35c50c0fd367648be08524e6ee1ef0b16cbda57e636"
+  },
+  "runs_scope": {
+    "principal_id": "local:operator",
+    "revocation_gen": "rgen-1",
+    "audience": "",
+    "bead": "work-0142",
+    "projection": "full",
+    "stream_kind": "runs",
+    "sort": "created_at_asc",
+    "filter_hash": "f86332a141feb147d4cce8dce4320079944367c86fb55c55070d4dff7a0f5a3d"
+  },
+  "observed_at": "2026-12-06T02:22:00Z",
+  "since_expires_at": "2026-12-06T02:31:00Z",
+  "next_expires_at": "2026-12-06T02:32:00Z",
+  "tokens": {
+    "g4c_since_cursor": "cur1.l9JytyD2yb6uWs4xKO9aV1eg9bKzAphJG_jC4VHnWvHDI4wxv2b23uX_ajgCnFUw8N0KxEl71qZO5qmFKnDDySMFXz5Duj5_cve9h7kEQAoMGBmXTPG9yafJX9TlJAcEnlMHz5r37Qscvl5Vvdo5iGb-ej9WlvWFoKP8aPsZZr8okL6de-Oty0lShmUaaZ_QsZ_k71RZ844rU5x8fFKwMP9LUc1L3nsrzl1gJ0wVhZpXLNIiFaZRmlbRzhrFISpphof2m_GTyxsG4f8CHVr66X9eymCDt-PPxjjbNnxs6_pvyyxgPFBzn0lnUqbzna14ZGZDH_-bZnyOxBY2C14cYMjZ0EAIybgIDBjkK_SrM9bl1fsMqTtp2eXM1pzrtLqgFPQE0MuWuNTtYHmH5FTdhm-dVMPc30KPWM-rvYztuZaBVNbbWipjor8elq0etK4-Zr21wZcHLp6_aJqaxRPfsUCtxhKIIQHn58u9MD2cUe-bG0kd",
+    "g4c_next_cursor": "cur1.Z4Dc4FjAMs1GXULolbKyEIjwgJ1thabziRSvN_pdKqp-Z9yORRzPYu-LSNcHClbCctbaGCEyEzjxf_dgD7vQT552J7e6emJSSha-8cYLR_hK_GTwWuvw30aTSE6bcaXclqA7-IoC538KzGhh0uwF1PH-r41Q1FG8amSWK2HnHR6HnRxZnHbBjQE2Py5vobhehd8-DmYVzroIVu7q_eD3y1zxTx6YdfX_eWBFc5W4HNdnSpu811al5-GvCbDH2ytW2oVRQzB0T7fuRJPwWsMgDsXCggkGhn2Rn35G95KNf-obgQP3xyYfqgpAtMrDy_8kT5kYpuAAd4mlOYpLcL7MDzAibWlTtT_8eyMkS7ArhMxXVnKLkOaDWwefNnk9p3Nc-aZ4pMUHY6ERKL4H-cz846-oYd61gCjyiIiuTg_xwHQ16yMLoj6etw3BHEmIoMGuGhQXfc5FzrgrwfN9wnSYA33LAeCGtqkfhrnyg-z2KDZJgcMG",
+    "g4c_event0_position": "cur1.wZY6hIrtThl7YDKCTxbLs7JLTv_cX9-KUy8kKiFLpMdtU9UB71huNa81PIV91Q_QusiYkmtA_TCb3E2mr77yhtqpYSGHszXL1CCoxL5t8CDvYqtG5MCCvfMekTz16CrhifnfMXt1Krh8_ohO1FYC_lq4lyM42yO_GZpLYI_HhrDkcyWDSG7aqCEkWHYVipH3J-1FbhW4X-dZ9A70sF9YuJf4-u0utyfxSTjVsPRiS2A4liBFaUpmCO-0-nhdxYIxphfsIJsyWLFfgEYe3pafD83B5gxBTDq7DXOv0g1kvUu_ifAZwB55PVNbpIUHM6TJZ1PZp2kc_WgNzokazHaH3ykeucHBkNuWpTUCvMtQwqBaBiXw9JNwqzmiPm7s3F_RsJ3C_ObwUlPju2NXQl-mZVuoBBJMIaO25yeuOgfoEqzRv4uzP8CtU89deoG7-9FTr5GZYhK-8YwJw9IJMPSkMl6LXxlzruw8TrI_miEKjHiiKl-U",
+    "g1_as_of_position": "cur1.us7bl8Yl0TNG-w_4wQRZ5J_JIgOFhGBgR2BI5Tboqgl7b5SPjB3MosTSGvjaCRg_vkCEJAXPSETaaoVSHJPOXlTOfqyLwSSRPTIGw_I8EMt8oKyfJRwioxDdFezaOTa0aq84uQQo_kBtMQdymPK0NghBUqpW_nvWvBrI88SK9Mcdru2PQze_0vfmwMN2DinK1h22HgfYQRGHJ5c9E7t3A7CJ_rb_oHBGgPR1UiFeMBfwr_CagNiNsV0EfmCoT4x0vpXqqr7pskM9SoCRNRT9xW3E2vCmWTCqbhlZDhT9sP3sS9IeLluTzDebgQUKPEaQw8qtQaDAtONnBy-RT50PxSWAdvHkaclvUD25Q4MMoK4L7Cw_vpFnluj6OEm15MHWbDQJiDRQDGG5bRBmKVmA2Ecm17mWChAtuDAQGS11EQR8UI3h_8zDg5-58JM-ac-R59aDatcU6IvUGaCdpn6NzCCpi3Aa3JJvBAL4jQT1NVKorcni2ZZQBhmWrnIlCKu0pURF3kfUfVJUnh9I",
+    "g2_as_of_position": "cur1.lwbGhebRdv7YjXTH_FkoiG52sdbDa0li3x5cNvqQ6GPsmDVx53PSTVHKSKMzmV8dSUTlbk2m_MvNrWSRUQD6PtAaMpI_xVi2cUtbO3aFEMH_GXoV7iDomXRF1C9cD4bcQzXCepgVUV9wYONW_KSHfmS-EEMKMDAzyguFnB8BmfChFCOjmrW1wCX0L-C-qAQ9FwkLRbfJTp5ygW0h_ysmv2NYa0PKL4jqbhCcq8SRnqty72ZD199aZ-8yqYJerG2FoJquLsh1-EiU4F0pxHrcG6IgvAuzjohd179JKhazAfj3-ty7OU4ANuQhjmmPVCCkr7fnB3tNGHuOEWZplmXMVOpV-gbTqsUt-5wqCxH2gnLUU1qaOGoQtbCI7ysAfbYxGmpcYI855TP8xILE3E3cxIA-2y6xcJ7KgW8sX0tuTxA3dKEq6XNtqICYLSWGGJn_KLdJzzoIi32feS2yj4GqbiP2-MN1qNoM-sWfVWkukSMAB2aoMTZBzMeOKuu6adHt6bd7-BncfNjAfGhm"
+  },
+  "expected_positions": {
+    "g4c_since_last_pos": 41,
+    "g4c_next_last_pos": 42,
+    "g4c_next_last_key": "evt-9f2a4c6e8b0d",
+    "g4c_followup_seq": 43,
+    "g4c_followup_event_id": "evt-1a2b3c4d5e6f"
+  },
+  "g1_observed_at": "2026-12-06T10:56:00Z",
+  "g2_observed_at": "2026-12-06T10:57:00Z"
+}

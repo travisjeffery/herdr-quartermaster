@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "Supersede refused at ApplyWait: rejected Mechanism A Ed25519 signature MUST fail closed and MUST NEVER fall back to Mechanism B1 SO_PEERCRED even when the local socket peer UID matches configured operator_uid; nonce was NOT spent, decision remains OPEN, zero receipts and zero successor decisions were created.",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "channel_mechanism": "operator_signer",
+      "reason": "operator_proof_payload_mismatch",
+      "mismatch_case": "rejected_mechanism_a_no_b1_fallback",
+      "decision_id": "dec-8e9f0a1b2c3d",
+      "rev": 1,
+      "challenge_id": "chg-66778899aabb",
+      "signature_verified": false,
+      "b1_fallback_attempted": false,
+      "b1_fallback_prohibited": true,
+      "nonce_spent": false,
+      "decision_state": "open",
+      "receipt_count": 0,
+      "successor_created": false,
+      "close_admissions": 0
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df",
+  "key": "v9-legacy-close-unanswered-parked",
+  "request": {
+    "verb": "CLOSE",
+    "target": "work-0142",
+    "why": "legacy close fixture",
+    "class": 3,
+    "by": "coordinator"
+  },
+  "created_at": "2026-12-06T02:19:00Z"
+}

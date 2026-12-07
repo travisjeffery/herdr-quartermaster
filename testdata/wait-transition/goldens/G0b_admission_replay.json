@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "kind": "admission",
+  "op": "run.submit",
+  "authority_grade": "authoritative_v2",
+  "admission": {
+    "status": "accepted",
+    "run_id": "run-a-1960e5d726649a4b24f6320e4451a295",
+    "run_kind": "goal",
+    "idempotency_key": "desk-0142-goal-1",
+    "accepted_at": "2026-12-06T10:00:00Z",
+    "deduped": true
+  }
+}

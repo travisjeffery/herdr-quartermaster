@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "error": {
+    "code": "not_authorized",
+    "message": "Supersede refused at ApplyWait: Mechanism A (operator_signer) submission cannot consume B1-bound challenge chg-aabbccddeeff (frozen for channel_mechanism=operator_socket, operator_channel_id=op-socket-choice-uid-1000), even with a cryptographically valid Mechanism A Ed25519 signature; symmetric mechanism binding requires both trusted ingress and matching stored (channel_mechanism, operator_channel_id); nonce was NOT spent, decision remains OPEN, zero receipts and zero successor decisions were created.",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "reason": "channel_mechanism_mismatch",
+      "mismatch_case": "mechanism_a_proof_on_b1_challenge",
+      "ingress_channel_mechanism": "operator_signer",
+      "challenge_channel_mechanism": "operator_socket",
+      "decision_id": "dec-8e9f0a1b2c3d",
+      "rev": 1,
+      "challenge_id": "chg-aabbccddeeff",
+      "nonce_spent": false,
+      "decision_state": "open",
+      "receipt_count": 0,
+      "successor_created": false,
+      "close_admissions": 0
+    }
+  }
+}

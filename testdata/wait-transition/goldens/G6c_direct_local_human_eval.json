@@ -1,0 +1,65 @@
+{
+  "v": 1,
+  "authority_grade": "authoritative_v2",
+  "close_mode": "direct_local_operator",
+  "bead": "work-0142",
+  "task_state": "closed",
+  "exempt_admissions": 0,
+  "close_admissions": 1,
+  "user_facing_message": "Direct Path 1 operator close admitted via storage-verified separate-custody operator capability (att-3300cc, challenge chg-778899aabbcc); prior verifier failure vrd-1100aa acknowledged.",
+  "authorization": {
+    "status": "granted_attempt",
+    "mode": "operator_attested",
+    "decision_id": null,
+    "receipt_id": null,
+    "chooser": null,
+    "executor": {
+      "kind": "operator",
+      "name": "operator",
+      "attestation": {
+        "level": "operator_capability",
+        "via": "operator_signer"
+      }
+    },
+    "evaluator": {
+      "kind": "operator",
+      "name": "operator",
+      "attestation": {
+        "level": "operator_capability",
+        "via": "operator_signer"
+      }
+    },
+    "evaluation_state": "human_evaluated",
+    "use_until": null,
+    "holds": []
+  },
+  "close_proof": {
+    "own_completed_pr": "unproven",
+    "merged_at_bound_head": "unproven",
+    "remaining_work": "none",
+    "clean_holds_and_obligations": "proven",
+    "verifier": "not_run",
+    "missing_proof": [],
+    "bead_incarnation": 1,
+    "criteria_rev": 1,
+    "criteria_digest": "sha256:bca679b4e902049d4d5fdcf6b722e7326a9241cae365dbf7ba2c5be404595b2a",
+    "verifier_detail": null,
+    "human_evaluation": {
+      "attestation_id": "att-3300cc",
+      "eval_challenge_id": "chg-778899aabbcc",
+      "eval_issued_at": "2026-12-06T02:32:00Z",
+      "eval_expires_at": "2026-12-06T02:37:00Z",
+      "channel": "operator_signer",
+      "capability_kind": "separate_custody_key",
+      "key_fingerprint_sha256": "sha256:fe67bf64bf0d355af861401745aa99352c395998e381cfcb53a28f41936477c6",
+      "signed_payload_digest": "sha256:c705afcabd5607166c7894ca8e077f3eeac5ac5344e291a381b469ff254dfdcc",
+      "prior_failures_acknowledged": [
+        "vrd-1100aa"
+      ],
+      "prior_failures_acknowledged_digest": "sha256:89b8b4c45c0ee52f3a3d39fef485fa11f9cd7972651b60a956859bad16ac5e9a",
+      "evaluated_deliverable_digest": "sha256:e021f3a85dc4d703a35b2fcbc08ab30023ebe10ca11262bccd663f31d0e3e63d",
+      "evaluated_evidence_bundle_digest": "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e"
+    },
+    "checked_at": "2026-12-06T02:35:00Z"
+  }
+}

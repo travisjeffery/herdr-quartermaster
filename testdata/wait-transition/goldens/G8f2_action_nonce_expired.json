@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "error": {
+    "code": "nonce_expired",
+    "message": "Action confirmation challenge chg-5566778899aa for dec-5c6d7e8f9a0b@1 expired at 2026-12-06T10:05:00Z (5m action-proof limit; strict < inequality refuses exact 5m equality and 6m expiry even while the 15m presentation_nonce and 60m decision remain open).",
+    "retryable": false,
+    "details": {
+      "operation_scope": "human_choice",
+      "expired_token": "action_confirm_nonce",
+      "decision_id": "dec-5c6d7e8f9a0b",
+      "rev": 1,
+      "challenge_id": "chg-5566778899aa",
+      "action_issued_at": "2026-12-06T10:00:00Z",
+      "action_expires_at": "2026-12-06T10:05:00Z",
+      "checked_at": "2026-12-06T10:05:00Z",
+      "presentation_nonce_expires_at": "2026-12-06T10:15:00Z",
+      "decision_expires_at": "2026-12-06T11:00:00Z",
+      "decision_state": "open",
+      "receipt_count": 0,
+      "close_admissions": 0
+    }
+  }
+}
