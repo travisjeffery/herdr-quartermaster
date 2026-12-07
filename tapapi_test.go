@@ -3315,6 +3315,24 @@ func TestV2AuthB_T2bSecurityRegressions(t *testing.T) {
 		if recValidReplay.Code != http.StatusOK || recValidReplay.Body.String() != firstBody {
 			t.Fatalf("valid replay = %d, want cached 200 OK", recValidReplay.Code)
 		}
+
+		// Stale FenceTerm MUST refuse cached idempotency replay with 409 stale_fence_term (NEVER 200 OK).
+		origFence := s.v1FenceTerm
+		s.v1FenceTerm = origFence + 99
+		recStaleFence := v1JSONPost(s, "/v1/decisions/"+dec.DecisionID+"/answer", validBody, testV1Peer2Addr)
+		if recStaleFence.Code != http.StatusConflict || decodeV1Error(t, recStaleFence).Error.Details["reason"] != "stale_fence_term" {
+			t.Fatalf("stale fence idempotent retry = %d %s, want 409 stale_fence_term", recStaleFence.Code, recStaleFence.Body.String())
+		}
+		s.v1FenceTerm = origFence
+
+		// STOPPED barrier MUST refuse cached idempotency replay with 503 unavailable (NEVER 200 OK).
+		if err := eng.EnterStoppedBarrier(context.Background(), waitauthority.UncertaintyHistoryUnproven, "restore_frontier_unverified"); err != nil {
+			t.Fatalf("EnterStoppedBarrier: %v", err)
+		}
+		recStopped := v1JSONPost(s, "/v1/decisions/"+dec.DecisionID+"/answer", validBody, testV1Peer2Addr)
+		if recStopped.Code != http.StatusServiceUnavailable || decodeV1Error(t, recStopped).Error.Code != qmpUnavailable {
+			t.Fatalf("STOPPED barrier idempotent retry = %d %s, want 503 unavailable", recStopped.Code, recStopped.Body.String())
+		}
 	})
 
 	t.Run("Mechanism A 15m presentation expiry at t=16m refuses pre-commit and rev mismatch/Tier (b) stay sanitized", func(t *testing.T) {
@@ -3364,16 +3382,40 @@ func TestV2AuthB_T2bSecurityRegressions(t *testing.T) {
 			t.Fatalf("expired Mechanism A presentation committed %d receipts, want 0", len(store.Snapshot().Receipts))
 		}
 
-		// Presentation pruning: minting a new presentation at t=16m prunes the expired t=0 entry.
+		// Presentation pruning grace window:
+		// 1. At t=16m (1m past 15m expiry, inside grace), an unrelated GET preserves Tier (c) 410 nonce_expired.
+		recGetEx0 := v1Request(s, http.MethodGet, "/v1/decisions/"+dec1.DecisionID, testV1PeerAddr, nil)
+		if recGetEx0.Code != http.StatusOK {
+			t.Fatalf("exclusive GET t=16m = %d %s", recGetEx0.Code, recGetEx0.Body.String())
+		}
+		var envEx16 TapV1DecisionEnvelope
+		if err := json.Unmarshal(recGetEx0.Body.Bytes(), &envEx16); err != nil {
+			t.Fatal(err)
+		}
+		clk.Set(t0.Add(32 * time.Minute)) // envEx16 (exp 31m) is 1m past expiry; t=0 entry (exp 15m) is 17m past expiry (> 15m grace)
 		recGet2 := v1Request(s, http.MethodGet, "/v1/decisions/"+dec1.DecisionID, testV1Peer2Addr, nil)
 		if recGet2.Code != http.StatusOK {
-			t.Fatalf("GET t=16m = %d %s", recGet2.Code, recGet2.Body.String())
+			t.Fatalf("GET t=32m = %d %s", recGet2.Code, recGet2.Body.String())
+		}
+		// Unrelated GET at t=32m pruned the t=0 entry (> grace) while keeping envEx16 (inside grace) -> Tier (c) still gets 410 nonce_expired!
+		recExExp := v1JSONPost(s, "/v1/decisions/"+dec1.DecisionID+"/confirm",
+			fmt.Sprintf(`{"v":1,"expect_rev":1,"presentation_nonce":%q,"choice_tag":"option","option_id":"opt-1"}`, envEx16.PresentationNonce),
+			testV1PeerAddr)
+		if recExExp.Code != http.StatusGone || decodeV1Error(t, recExExp).Error.Code != qmpNonceExpired {
+			t.Fatalf("Tier (c) confirm inside grace window = %d %s, want 410 nonce_expired", recExExp.Code, recExExp.Body.String())
+		}
+		// Past grace window for envEx16 (exp 31m + 15m grace = 46m), minting at t=47m prunes envEx16 (and t=0 entry).
+		clk.Set(t0.Add(47 * time.Minute))
+		if recGet3 := v1Request(s, http.MethodGet, "/v1/decisions/"+dec1.DecisionID, testV1Peer2Addr, nil); recGet3.Code != http.StatusOK {
+			t.Fatalf("GET t=47m = %d %s", recGet3.Code, recGet3.Body.String())
 		}
 		s.v1T2bMu.Lock()
+		_, hasT0 := s.v1Presentations[decEnv.PresentationNonce]
+		_, hasEx16 := s.v1Presentations[envEx16.PresentationNonce]
 		pCount := len(s.v1Presentations)
 		s.v1T2bMu.Unlock()
-		if pCount != 1 {
-			t.Fatalf("v1Presentations len = %d after mint at t=16m, want 1 (expired pruned)", pCount)
+		if hasT0 || hasEx16 || pCount != 2 {
+			t.Fatalf("after mint at t=47m: hasT0=%v hasEx16=%v len=%d, want t0 & ex16 pruned and only t=32m (in grace) + t=47m retained", hasT0, hasEx16, pCount)
 		}
 
 		// Stale rev-1 presentation_nonce submitted after real rev-1 -> rev-2 supersede MUST fail:

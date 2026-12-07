@@ -3018,7 +3018,7 @@ func projectAuthoritativeCloseProof(bead *waitauthority.BeadRecord, now time.Tim
 // waitauthority.StateSnapshot strictly read-only with caller-ceiling and
 // non-disclosure enforcement.
 func ProjectAuthoritativeRun(snap *waitauthority.StateSnapshot, runID string, opts AuthoritativeProjectOptions) (WorkRunEnvelope, error) {
-	if !opts.Observer.Authenticated {
+	if !opts.Observer.Authenticated || strings.TrimSpace(opts.Observer.PrincipalID) == "" {
 		return WorkRunEnvelope{}, qmpErr(qmpNotAuthorized, nil, "caller is not authorized")
 	}
 	if !waitauthority.ValidateRunID(runID) {
@@ -3414,7 +3414,7 @@ func ProjectAuthoritativeRun(snap *waitauthority.StateSnapshot, runID string, op
 // ProjectStoppedRunObservation projects a waitauthority.StoppedObservation
 // into a non-authoritative qmp/1 RunEnvelope (Golden G2-H2-STOPPED).
 func ProjectStoppedRunObservation(obs *waitauthority.StoppedObservation, opts AuthoritativeProjectOptions) (WorkRunEnvelope, error) {
-	if !opts.Observer.Authenticated {
+	if !opts.Observer.Authenticated || strings.TrimSpace(opts.Observer.PrincipalID) == "" {
 		return WorkRunEnvelope{}, qmpErr(qmpNotAuthorized, nil, "caller is not authorized")
 	}
 	if obs == nil {

@@ -811,12 +811,14 @@ type AuthoritativeChoiceRequest struct {
 	ReceiptIDHint         string
 }
 
-// enforceMechanismAProofBeforeLookup ensures a Mechanism A commit request
-// carrying no OperatorProof is downgraded to Tier (a) pre-lookup so ApplyWait
-// still checks unprovisioned-host 503 first and otherwise refuses with
-// byte-identical sanitized 403 and protected_lookups == 0.
+// enforceMechanismAProofBeforeLookup ensures a non-Tier-(c) Mechanism A commit
+// request carrying no OperatorProof is downgraded to Tier (a) pre-lookup so
+// ApplyWait still checks unprovisioned-host 503 first and otherwise refuses
+// with byte-identical sanitized 403 and protected_lookups == 0, while
+// preserving Tier (c) operator_capability_missing diagnostics for entitled
+// operator callers.
 func enforceMechanismAProofBeforeLookup(in waitauthority.IngressContext, proof *waitauthority.OperatorProof) waitauthority.IngressContext {
-	if in.IngressMechanism == waitauthority.MechOperatorSigner && proof == nil {
+	if in.IngressMechanism == waitauthority.MechOperatorSigner && proof == nil && !in.OperatorDiagnosticEntitled {
 		in.LocalWorkerClaim = true
 	}
 	return in

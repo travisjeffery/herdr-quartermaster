@@ -2555,8 +2555,10 @@ func (s *tapServer) handleV1ObligationList(w http.ResponseWriter, r *http.Reques
 // (Literally route-absent in default T2a mode)
 
 const (
-	tapV1PresentationTTL  = 15 * time.Minute
-	tapV1ActionConfirmTTL = 5 * time.Minute
+	tapV1PresentationTTL        = 15 * time.Minute
+	tapV1ActionConfirmTTL       = 5 * time.Minute
+	tapV1PresentationPruneGrace = 15 * time.Minute
+	tapV1PresentationMaxEntries = 4096
 )
 
 type v1PresentationNonce struct {
@@ -2844,12 +2846,25 @@ func parseTapV1ChoiceFields(obj map[string]any) (choiceTag string, optID *string
 }
 
 func (s *tapServer) pruneExpiredPresentationsLocked(now time.Time, keepToken string) {
+	// Retain expired entries through a brief grace window so unrelated GET or
+	// confirm calls do not prematurely convert a Tier (c) 410 nonce_expired
+	// into 403 presentation_nonce_invalid, while bounding long-running memory.
 	for tok, rec := range s.v1Presentations {
 		if tok == keepToken {
 			continue
 		}
-		if !waitauthority.IsBeforeCutoff(now, rec.ExpiresAt) {
+		if !waitauthority.IsBeforeCutoff(now, rec.ExpiresAt.Add(tapV1PresentationPruneGrace)) {
 			delete(s.v1Presentations, tok)
+		}
+	}
+	if len(s.v1Presentations) > tapV1PresentationMaxEntries {
+		for tok, rec := range s.v1Presentations {
+			if tok == keepToken {
+				continue
+			}
+			if !waitauthority.IsBeforeCutoff(now, rec.ExpiresAt) {
+				delete(s.v1Presentations, tok)
+			}
 		}
 	}
 }
@@ -2863,8 +2878,22 @@ func (s *tapServer) pruneExpiredChallengeMetaLocked(now time.Time, keepChallenge
 		if rec.PresentationExpiresAt.After(cutoff) {
 			cutoff = rec.PresentationExpiresAt
 		}
-		if !waitauthority.IsBeforeCutoff(now, cutoff) {
+		if !waitauthority.IsBeforeCutoff(now, cutoff.Add(tapV1PresentationPruneGrace)) {
 			delete(s.v1ChallengeMeta, chgID)
+		}
+	}
+	if len(s.v1ChallengeMeta) > tapV1PresentationMaxEntries {
+		for chgID, rec := range s.v1ChallengeMeta {
+			if chgID == keepChallengeID {
+				continue
+			}
+			cutoff := rec.ActionExpiresAt
+			if rec.PresentationExpiresAt.After(cutoff) {
+				cutoff = rec.PresentationExpiresAt
+			}
+			if !waitauthority.IsBeforeCutoff(now, cutoff) {
+				delete(s.v1ChallengeMeta, chgID)
+			}
 		}
 	}
 }
@@ -3314,8 +3343,34 @@ func (s *tapServer) handleV1DecisionAnswer(w http.ResponseWriter, r *http.Reques
 	s.v1AnswerCommitMu.Lock()
 	defer s.v1AnswerCommitMu.Unlock()
 
+	// Enforce live authority snapshot, active barrier, proved restore
+	// continuity, monotonic time, and active FenceTerm STRICTLY BEFORE serving
+	// any cached idempotency replay or conflict response (v17 §§5.4, 8.1).
+	now := s.now().UTC()
+	snap := s.v1Authority.Store().Snapshot()
+	if snap == nil {
+		writeTapV1QMPError(w, qmpErr(qmpUnavailable, nil, "authoritative state snapshot unavailable"))
+		return
+	}
+	if snap.Meta.Barrier != waitauthority.BarrierActive || !snap.Meta.ContinuityProved {
+		writeTapV1QMPError(w, qmpErrFromAuthority(waitauthority.NewStoppedBarrierError()))
+		return
+	}
+	if !snap.Meta.LastTimeHighWater.IsZero() && now.Before(snap.Meta.LastTimeHighWater) {
+		writeTapV1QMPError(w, qmpErrFromAuthority(waitauthority.NewStoppedBarrierError()))
+		return
+	}
+	if snap.Meta.FenceTerm > 0 && s.v1FenceTerm != snap.Meta.FenceTerm {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidTransition, map[string]any{
+			"reason":             "stale_fence_term",
+			"request_fence_term": s.v1FenceTerm,
+			"active_fence_term":  snap.Meta.FenceTerm,
+		}, "external fence term %d does not match active authority fence term %d", s.v1FenceTerm, snap.Meta.FenceTerm))
+		return
+	}
+
 	lineage, _ := s.v1ResolveLineage()
-	if snap := s.v1Authority.Store().Snapshot(); snap != nil && snap.Meta.HistoryLineage != "" {
+	if snap.Meta.HistoryLineage != "" {
 		lineage = snap.Meta.HistoryLineage
 	}
 	idemPrincipal := "tap:" + deviceID
@@ -3389,7 +3444,6 @@ func (s *tapServer) handleV1DecisionAnswer(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	now := s.now().UTC()
 	idemHash := waitauthority.HashIdempotencyKey(lineage, idemPrincipal, qmpFamilyDecisionAnswer, idemKey)
 	s.v1T2bMu.Lock()
 	existing, hasIdem := s.v1AnswerIdem[idemHash]

@@ -683,13 +683,11 @@ func run(args []string) error {
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|%s]", cfg.operatorName())
 		}
-		if cfg.isAuthoritativeV2() {
-			if *by == "coordinator" {
-				return qmpExit(qmpErrFromAuthority(waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatusOpen)), *jsonFlag, os.Stdout)
-			}
-			if *by == "" || cfg.isOperator(*by) {
-				return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanEval), *jsonFlag, os.Stdout)
-			}
+		// Under authoritative_v2, only Path 1 human close (empty or operator --by)
+		// fails closed here; Path 2 standalone local verifier close (--by worker|coordinator)
+		// continues into closeBead.
+		if cfg.isAuthoritativeV2() && (strings.TrimSpace(*by) == "" || cfg.isOperator(*by)) {
+			return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanEval), *jsonFlag, os.Stdout)
 		}
 		return closeBead(cfg, liveCloseEnv(cfg), pos[0], *reasonFlag, *by, os.Stdout)
 	case "sweep":

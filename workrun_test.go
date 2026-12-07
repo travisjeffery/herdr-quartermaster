@@ -2289,9 +2289,24 @@ func TestV2AuthB_AuthoritativeProjectionDualScopeAsOfLineageCloseProofAndCallerC
 		t.Fatalf("STOPPED observation = %+v", stoppedEnv)
 	}
 
-	// 4. Caller ceilings: unauthenticated/unentitled zero-disclosure vs permitted observer on held attempt.
+	// 4. Caller ceilings: unauthenticated/empty-principal/unentitled zero-disclosure vs permitted observer on held attempt.
 	if _, err := ProjectAuthoritativeRun(snap, heldID, AuthoritativeProjectOptions{Now: now}); err == nil {
 		t.Fatal("unauthenticated observer must fail closed")
+	}
+	// Authenticated=true with empty PrincipalID MUST return uniform 403 for both present and absent targets.
+	for _, targetID := range []string{heldID, "run-a-00000000000000000000000000000001"} {
+		_, errEmptyPrincipal := ProjectAuthoritativeRun(snap, targetID, AuthoritativeProjectOptions{
+			Now: now,
+			Observer: AuthoritativeObserverContext{
+				Authenticated:   true,
+				PrincipalID:     "   ",
+				IsOperator:      true,
+				UniformNotFound: true,
+			},
+		})
+		if qe, ok := asQMPError(errEmptyPrincipal); !ok || qe.Code != qmpNotAuthorized || qe.HTTPStatus() != http.StatusForbidden {
+			t.Fatalf("empty PrincipalID on %s got %v, want uniform 403 not_authorized", targetID, errEmptyPrincipal)
+		}
 	}
 	_, errUnentitled := ProjectAuthoritativeRun(snap, heldID, AuthoritativeProjectOptions{
 		Now: now,

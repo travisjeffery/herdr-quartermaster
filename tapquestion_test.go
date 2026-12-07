@@ -1204,6 +1204,25 @@ func TestV2AuthB_CLIBoardTapProvenanceAndChoiceCommentBinding(t *testing.T) {
 	if store.TotalProtectedLookups() != lookupsBefore {
 		t.Fatalf("missing OperatorProof executed %d protected lookups, want 0", store.TotalProtectedLookups()-lookupsBefore)
 	}
+	// Entitled Tier (c) operator context with nil OperatorProof preserves structured operator_capability_missing diagnostic.
+	tierCMissingProofIngress := waitauthority.IngressContext{
+		Authenticated:              true,
+		PrincipalID:                "operator:entitled",
+		LookupEntitled:             true,
+		OperatorDiagnosticEntitled: true,
+		IngressMechanism:           waitauthority.MechOperatorSigner,
+		OperatorChannelID:          "op-key-choice-1",
+	}
+	if _, err := boardAnswerNeedsMeAuthoritative(context.Background(), auth, nil, AuthoritativeChoiceRequest{
+		Ingress: tierCMissingProofIngress, BeadID: "work-0142", DecisionID: "dec-7a8b9c0d1e2f", Rev: 1,
+		ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+		ChoiceTag: "option_with_comment", OptionID: &opt1, CommentPresent: true, CommentText: &rawComment,
+		OperatorProof: nil,
+	}); err == nil {
+		t.Fatalf("Tier (c) missing OperatorProof accepted")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized || qe.Details["reason"] != "operator_capability_missing" {
+		t.Fatalf("Tier (c) missing OperatorProof err = %v, want structured 403 operator_capability_missing", err)
+	}
 
 	// (b) Mutated or trimmed comment on same-UID Tier (b) carrier -> generic sanitized 403 (zero Tier (c) disclosure) leaving Q OPEN and R=0!
 	trimmedComment := strings.TrimSpace(normComment)
