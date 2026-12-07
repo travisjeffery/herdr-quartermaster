@@ -1,0 +1,669 @@
+package waitauthority
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+func TestG0_NestedAdmission_Idempotency_Revocation_And_G4a_DelegatedClose(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, mustParseTime(t, "2026-12-06T10:00:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+
+	// G0a: First submission -> nested {"v":1,"kind":"admission","op":"run.submit","authority_grade":"authoritative_v2","admission":{...,"deduped":false}}
+	req := SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""),
+		IdempotencyKey: "k-submit-01", RunKind: "verb", Verb: "MERGE",
+		BeadID: testBeadID, HeadSHA: testHeadSHA,
+		RunIDHint: "run-a-bff148359f1d7e06e14a1fbc8b216ac5",
+	}
+	adm1, perr := eng.SubmitRun(ctx, req)
+	if perr != nil {
+		t.Fatalf("SubmitRun(G0a): %v", perr)
+	}
+	raw1, err := MarshalWirePretty(adm1)
+	if err != nil {
+		t.Fatalf("MarshalWirePretty(G0a): %v", err)
+	}
+	var m1 map[string]any
+	if err := json.Unmarshal(raw1, &m1); err != nil {
+		t.Fatalf("unmarshal G0a: %v", err)
+	}
+	if m1["kind"] != "admission" || m1["op"] != "run.submit" || m1["authority_grade"] != "authoritative_v2" {
+		t.Fatalf("G0a top-level fields mismatch: %v", m1)
+	}
+	if _, flat := m1["run_id"]; flat {
+		t.Fatalf("G0a must nest run_id under admission, never flat at top level")
+	}
+	body1 := m1["admission"].(map[string]any)
+	if body1["run_id"] != "run-a-bff148359f1d7e06e14a1fbc8b216ac5" || body1["deduped"] != false {
+		t.Fatalf("G0a nested body mismatch: %v", body1)
+	}
+
+	// G0b: Exact-key replay -> same run_id & accepted_at, deduped: true!
+	adm2, perr := eng.SubmitRun(ctx, req)
+	if perr != nil {
+		t.Fatalf("SubmitRun(G0b replay): %v", perr)
+	}
+	if adm2.Admission.RunID != adm1.Admission.RunID || adm2.Admission.AcceptedAt != adm1.Admission.AcceptedAt || !adm2.Admission.Deduped {
+		t.Fatalf("G0b replay mismatch: %+v vs %+v", adm2.Admission, adm1.Admission)
+	}
+
+	// Same key with conflicting payload -> 409 key_conflict!
+	reqConflict := req
+	reqConflict.HeadSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	_, perrConf := eng.SubmitRun(ctx, reqConflict)
+	if perrConf == nil || perrConf.Code != CodeKeyConflict || perrConf.HTTPStatus() != http.StatusConflict {
+		t.Fatalf("expected 409 key_conflict, got %v", perrConf)
+	}
+
+	// Replay after principal revocation -> 403 not_authorized!
+	reqRevoked := req
+	reqRevoked.PrincipalRevoked = true
+	_, perrRev := eng.SubmitRun(ctx, reqRevoked)
+	assertGenericSanitized403(t, perrRev)
+
+	// Depth-1 child run enforces parent_run_id == root_run_id != run_id.
+	childAdm, perr := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""),
+		IdempotencyKey: "k-child-01", RunKind: "verb", Verb: "DISPATCH",
+		BeadID: testBeadID, ParentRunID: adm1.Admission.RunID,
+	})
+	if perr != nil {
+		t.Fatalf("SubmitRun child: %v", perr)
+	}
+	childTarget := eng.Store().Snapshot().Targets[childAdm.Admission.RunID]
+	if childTarget.Depth != 1 || childTarget.ParentRunID != adm1.Admission.RunID || childTarget.RootRunID != adm1.Admission.RunID {
+		t.Fatalf("depth-1 lineage mismatch: %+v", childTarget)
+	}
+
+	// G4a: Delegated CLOSE unconditionally refused fail-closed with 503 unsupported_authority!
+	_, perrClose := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""),
+		IdempotencyKey: "k-close-01", RunKind: "verb", Verb: "CLOSE", BeadID: testBeadID,
+	})
+	if perrClose == nil || perrClose.Code != CodeUnsupportedAuthority || perrClose.HTTPStatus() != http.StatusServiceUnavailable {
+		t.Fatalf("G4a delegated CLOSE: expected 503 unsupported_authority, got %v", perrClose)
+	}
+	detClose := errorDetailsMap(t, perrClose)
+	if detClose["verb"] != "CLOSE" || detClose["reason"] != "delegated_close_disabled" ||
+		detClose["exempt_admissions"].(float64) != 0 || detClose["close_admissions"].(float64) != 0 {
+		t.Fatalf("G4a details mismatch: %v", detClose)
+	}
+
+	// Permanent 400 on ANSWER verb and arbitrary argv.
+	_, perrAns := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""),
+		IdempotencyKey: "k-ans-01", RunKind: "verb", Verb: "ANSWER", BeadID: testBeadID,
+	})
+	if perrAns == nil || perrAns.Code != CodeInvalidRequest {
+		t.Fatalf("ANSWER verb: expected 400 invalid_request, got %v", perrAns)
+	}
+	_, perrArgv := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""),
+		IdempotencyKey: "k-argv-01", RunKind: "verb", Verb: "DISPATCH", BeadID: testBeadID,
+		Argv: []string{"rm", "-rf", "/"},
+	})
+	if perrArgv == nil || perrArgv.Code != CodeInvalidRequest {
+		t.Fatalf("arbitrary argv: expected 400 invalid_request, got %v", perrArgv)
+	}
+}
+
+func TestConcurrentRaceOnOneOpenDecisionQ(t *testing.T) {
+	ctx := context.Background()
+	ks := newDeterministicKeySet()
+	eng, store, _, _, _ := newTestEngineWithBeads(t, newMechanismACustody(ks), mustParseTime(t, "2026-12-06T10:00:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+
+	exp := mustParseTime(t, "2026-12-06T11:00:00Z")
+	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-1234567890ab", Rev: 1, BeadID: testBeadID,
+		TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: false, Class: 3,
+	}); perr != nil {
+		t.Fatalf("PublishDecision race: %v", perr)
+	}
+
+	// Launch 12 goroutines racing on the exact same OPEN decision Q:
+	// 11 agents calling CommitAgentChoice + 1 operator calling CommitHumanChoice.
+	chg, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-1234567890ab", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge race: %v", perr)
+	}
+	pre, _ := (HumanChoiceSigningInput{
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg.ChallengeID, ChoiceTag: "option",
+		ConfirmNonce: chg.Nonce, DecisionID: "dec-1234567890ab", Disposition: "answer",
+		ExpiresAt: chg.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		HistoryLineage: testInstallID, InstallationID: testInstallID,
+		IssuedAt: chg.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
+		Rev: 1, TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+	}).ValidateAndBuildPreimage()
+	sig := ed25519.Sign(ks.choicePriv, pre)
+
+	var (
+		wg      sync.WaitGroup
+		winners atomic.Int32
+		losers  atomic.Int32
+	)
+	start := make(chan struct{})
+	for i := 0; i < 11; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := eng.CommitAgentChoice(ctx, CommitAgentChoiceRequest{
+				FenceTerm: 1, Ingress: tierCOperatorIngress(""),
+				AgentName: "worker-racer", DecisionID: "dec-1234567890ab", Rev: 1,
+				OptionID: "opt-1", StatedClass: 3, AutonomyLevel: 5,
+			})
+			if err == nil {
+				winners.Add(1)
+			} else {
+				losers.Add(1)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+			FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+			DecisionID: "dec-1234567890ab", Rev: 1, ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+			Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+			OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: sig},
+		})
+		if err == nil {
+			winners.Add(1)
+		} else {
+			losers.Add(1)
+		}
+	}()
+	close(start)
+	wg.Wait()
+
+	if winners.Load() != 1 || losers.Load() != 11 {
+		t.Fatalf("expected exactly 1 winner and 11 losers, got winners=%d losers=%d", winners.Load(), losers.Load())
+	}
+	snap := store.Snapshot()
+	if len(snap.Receipts) != 1 || snap.Decisions[DecisionKey("dec-1234567890ab", 1)].State != DecisionAnswered {
+		t.Fatalf("expected exactly 1 receipt and answered decision, got receipts=%d state=%s", len(snap.Receipts), snap.Decisions[DecisionKey("dec-1234567890ab", 1)].State)
+	}
+}
+
+func TestH1_DerivedExecutionFencing_Drift_Reopen_RunAfterConsent_And_InDoubt(t *testing.T) {
+	ctx := context.Background()
+	ks := newDeterministicKeySet()
+	eng, store, _, clock, _ := newTestEngineWithBeads(t, newMechanismACustody(ks), mustParseTime(t, "2026-12-06T10:00:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+
+	targetID := "run-a-bff148359f1d7e06e14a1fbc8b216ac5"
+	publishOpenDecisionAndTarget(t, eng, "dec-3e4f5a6b7c8d", targetID,
+		"sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037", "2026-12-06T11:00:00Z")
+
+	// Commit answer -> receipt with use_until = 11:00:00Z.
+	chg, _ := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-3e4f5a6b7c8d", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	pre, _ := (HumanChoiceSigningInput{
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg.ChallengeID, ChoiceTag: "option",
+		ConfirmNonce: chg.Nonce, DecisionID: "dec-3e4f5a6b7c8d", Disposition: "answer",
+		ExpiresAt: chg.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		HistoryLineage: testInstallID, InstallationID: testInstallID,
+		IssuedAt: chg.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
+		Rev: 1, TargetRef: targetID,
+	}).ValidateAndBuildPreimage()
+	ans, perr := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-3e4f5a6b7c8d", Rev: 1, ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"), ReceiptIDHint: "rcpt-88aa77bb66cc",
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(ks.choicePriv, pre)},
+	})
+	if perr != nil {
+		t.Fatalf("commit answer: %v", perr)
+	}
+
+	// Unfenceable external sink refused fail-closed (503 unsupported_authority).
+	clock.Set(mustParseTime(t, "2026-12-06T10:55:00Z"))
+	_, perrUnfence := eng.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-unfence", ReceiptID: ans.Receipt.ReceiptID, Attempt: 1,
+		Kind: "github.pr.merge", CurrentHeadSHA: testHeadSHA, SinkFenceable: false,
+	})
+	if perrUnfence == nil || perrUnfence.Code != CodeUnsupportedAuthority {
+		t.Fatalf("unfenceable sink: expected 503 unsupported_authority, got %v", perrUnfence)
+	}
+
+	// History A: 10:56:00Z < 11:00:00Z admits slot-1 with non-reusable child_instance_id.
+	clock.Set(mustParseTime(t, "2026-12-06T10:56:00Z"))
+	slot1, perr := eng.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-1", ChildInstanceID: "child-unique-01", ReceiptID: ans.Receipt.ReceiptID,
+		Attempt: 1, Kind: "github.pr.merge", CurrentHeadSHA: testHeadSHA, SinkFenceable: true,
+	})
+	if perr != nil || slot1.State != EffectAdmitted {
+		t.Fatalf("History A admit at 10:56Z failed: %v", perr)
+	}
+	// Non-reusable child_instance_id reused on a second slot -> 409 already_admitted!
+	_, perrReuse := eng.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-reuse", ChildInstanceID: "child-unique-01", ReceiptID: ans.Receipt.ReceiptID,
+		Attempt: 1, Kind: "github.pr.merge", CurrentHeadSHA: testHeadSHA, SinkFenceable: true,
+	})
+	if perrReuse == nil || perrReuse.Code != CodeAlreadyAdmitted {
+		t.Fatalf("reused child_instance_id: expected 409 already_admitted, got %v", perrReuse)
+	}
+
+	// IN_DOUBT (EffectIndeterminate) refuses blind retry (409 effect_indeterminate), reconciled via correlated probe!
+	if _, perr := eng.ReconcileEffectSlot(ctx, ReconcileEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID, SlotID: "slot-1", Outcome: EffectIndeterminate,
+	}); perr != nil {
+		t.Fatalf("mark slot-1 IN_DOUBT: %v", perr)
+	}
+	_, perrBlind := eng.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-1", ReceiptID: ans.Receipt.ReceiptID, Attempt: 1,
+		Kind: "github.pr.merge", CurrentHeadSHA: testHeadSHA, SinkFenceable: true,
+	})
+	if perrBlind == nil || perrBlind.Code != CodeEffectIndeterminate {
+		t.Fatalf("blind retry on IN_DOUBT: expected 409 effect_indeterminate, got %v", perrBlind)
+	}
+	if _, perr := eng.ReconcileEffectSlot(ctx, ReconcileEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID, SlotID: "slot-1",
+		Outcome: EffectSucceeded, ProbeProvedApplied: true, Evidence: strPtr("merge-sha-ok"),
+	}); perr != nil {
+		t.Fatalf("correlated probe reconcile succeeded: %v", perr)
+	}
+
+	// History B: separate unused slot at exact 11:00:00Z equality refuses 410 decision_expired!
+	clock.Set(mustParseTime(t, "2026-12-06T11:00:00Z"))
+	_, perrEq := eng.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-2", ReceiptID: ans.Receipt.ReceiptID, Attempt: 1,
+		Kind: "github.pr.merge", CurrentHeadSHA: testHeadSHA, SinkFenceable: true,
+	})
+	if perrEq == nil || perrEq.Code != CodeDecisionExpired {
+		t.Fatalf("History B exact 11:00:00Z equality: expected 410 decision_expired, got %v", perrEq)
+	}
+
+	// H -> H2 -> H head drift: permanent invalidation even if head returns to H!
+	engDrift, _, _, clockDrift, _ := newTestEngineWithBeads(t, newMechanismACustody(ks), mustParseTime(t, "2026-12-06T10:00:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+	publishOpenDecisionAndTarget(t, engDrift, "dec-3e4f5a6b7c8d", targetID,
+		"sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037", "2026-12-06T11:00:00Z")
+	chgD, _ := engDrift.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-3e4f5a6b7c8d", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	preD, _ := (HumanChoiceSigningInput{
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chgD.ChallengeID, ChoiceTag: "option",
+		ConfirmNonce: chgD.Nonce, DecisionID: "dec-3e4f5a6b7c8d", Disposition: "answer",
+		ExpiresAt: chgD.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		HistoryLineage: testInstallID, InstallationID: testInstallID,
+		IssuedAt: chgD.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
+		Rev: 1, TargetRef: targetID,
+	}).ValidateAndBuildPreimage()
+	ansD, _ := engDrift.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-3e4f5a6b7c8d", Rev: 1, ChallengeID: chgD.ChallengeID, ConfirmNonce: chgD.Nonce,
+		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(ks.choicePriv, preD)},
+	})
+	// Drift H -> H2, then try admitting back at H -> MUST still refuse!
+	clockDrift.Set(mustParseTime(t, "2026-12-06T10:05:00Z"))
+	if _, perr := engDrift.ObserveTargetHead(ctx, 1, tierCOperatorIngress(""), targetID, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"); perr != nil {
+		t.Fatalf("ObserveTargetHead(H2): %v", perr)
+	}
+	if _, perrBack := engDrift.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-1", ReceiptID: ansD.Receipt.ReceiptID, Attempt: 1,
+		Kind: "github.pr.merge", CurrentHeadSHA: testHeadSHA, SinkFenceable: true,
+	}); perrBack == nil || perrBack.Code != CodeInvalidTransition {
+		t.Fatalf("H->H2->H drift must permanently block admission even back at H, got %v", perrBack)
+	}
+
+	// A -> B -> A reopen produces 3 monotone incarnations (1 -> 2 -> 3) and invalidates prior receipts!
+	b2, perr := eng.ReopenBead(ctx, ReopenBeadRequest{FenceTerm: 1, Ingress: tierCOperatorIngress(""), BeadID: testBeadID, NewStatus: BeadStatusOpen, Reason: "reopen 1"})
+	if perr != nil || b2.Incarnation != 2 {
+		t.Fatalf("first reopen: got %+v err=%v", b2, perr)
+	}
+	b3, perr := eng.ReopenBead(ctx, ReopenBeadRequest{FenceTerm: 1, Ingress: tierCOperatorIngress(""), BeadID: testBeadID, NewStatus: BeadStatusOpen, Reason: "reopen 2"})
+	if perr != nil || b3.Incarnation != 3 {
+		t.Fatalf("second reopen: got %+v err=%v", b3, perr)
+	}
+	_ = store
+
+	// RUN:-after-consent suppresses outstanding planned slot X without revoking R, and resolving RAN: NEVER springs X back!
+	engRun, storeRun, witnessRun, clockRun, _ := newTestEngineWithBeads(t, newMechanismACustody(ks), mustParseTime(t, "2026-12-06T10:00:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+	publishOpenDecisionAndTarget(t, engRun, "dec-3e4f5a6b7c8d", targetID,
+		"sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037", "2026-12-06T11:00:00Z")
+	chgR, _ := engRun.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-3e4f5a6b7c8d", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	preR, _ := (HumanChoiceSigningInput{
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chgR.ChallengeID, ChoiceTag: "option",
+		ConfirmNonce: chgR.Nonce, DecisionID: "dec-3e4f5a6b7c8d", Disposition: "answer",
+		ExpiresAt: chgR.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		HistoryLineage: testInstallID, InstallationID: testInstallID,
+		IssuedAt: chgR.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
+		Rev: 1, TargetRef: targetID,
+	}).ValidateAndBuildPreimage()
+	ansR, _ := engRun.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-3e4f5a6b7c8d", Rev: 1, ChallengeID: chgR.ChallengeID, ConfirmNonce: chgR.Nonce,
+		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(ks.choicePriv, preR)},
+	})
+	// Seed a planned slot into store + fresh witness synced cleanly before RUN:-after-consent.
+	snapPlanned := storeRun.Snapshot()
+	snapPlanned.EffectSlots[EffectSlotKey(targetID, "slot-planned-1")] = &EffectSlotRecord{
+		SlotID: "slot-planned-1", TargetID: targetID, BeadID: testBeadID, BeadIncarnation: 1,
+		Attempt: 1, ReceiptID: ansR.Receipt.ReceiptID, State: EffectPlanned, UseUntil: *ansR.Receipt.UseUntil,
+	}
+	storeRun2 := NewMemoryStore(snapPlanned)
+	witnessRun2, _ := NewInMemoryWitness(snapPlanned)
+	engRun2, _ := NewEngine(EngineConfig{Custody: newMechanismACustody(ks)}, storeRun2, witnessRun2, clockRun)
+	_ = witnessRun
+
+	cmdDig := "sha256:21be59917325447596eeedaa57bca3544cfe2598eff80ba9f0595656718da7fc"
+	if _, perr := engRun2.RegisterObligation(ctx, RegisterObligationRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), ObligationID: "obl-223344556677",
+		BeadID: testBeadID, Issuer: "coordinator", CommandDigest: cmdDig,
+	}); perr != nil {
+		t.Fatalf("RegisterObligation after consent: %v", perr)
+	}
+	// Receipt R stays intact, while slot-planned-1 is permanently suppressed!
+	snapSup := storeRun2.Snapshot()
+	if _, ok := snapSup.Receipts[ansR.Receipt.ReceiptID]; !ok {
+		t.Fatalf("RUN:-after-consent must NOT revoke receipt R")
+	}
+	if !snapSup.EffectSlots[EffectSlotKey(targetID, "slot-planned-1")].Invalidated {
+		t.Fatalf("RUN:-after-consent must suppress planned slot X")
+	}
+	// Resolving obl-223344556677 via signed RAN: NEVER springs slot-planned-1 back!
+	repAt := mustParseTime(t, "2026-12-06T10:01:00Z")
+	outDig := "sha256:a33359a633cec87ca63ae8fd0c8e9e9a3485303ab1d11f76c46a1f2ff0388cc7"
+	chgCmd, _ := engRun2.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-cmd-signer-key-1"), Scope: ScopeHumanCommandReport,
+		ObligationID: "obl-223344556677", ObligationVersion: 1, CommandDisposition: "resolved",
+		ReportedOutcomeDigest: outDig, HumanReportedAt: &repAt,
+	})
+	preCmd, _ := (HumanCommandReportSigningInput{
+		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chgCmd.ChallengeID, CommandDigest: cmdDig,
+		ConfirmNonce: chgCmd.Nonce, Disposition: "resolved",
+		ExpiresAt: chgCmd.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		HistoryLineage: testInstallID, HumanReportedAt: "2026-12-06T10:01:00Z",
+		InstallationID: testInstallID, IssuedAt: chgCmd.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		ObligationID: "obl-223344556677", ObligationVersion: 1, OperatorChannelID: "op-cmd-signer-key-1",
+		ReportedOutcomeDigest: outDig,
+	}).ValidateAndBuildPreimage()
+	clockRun.Set(mustParseTime(t, "2026-12-06T10:02:00Z"))
+	if _, perr := engRun2.CommitCommandReport(ctx, CommitCommandReportRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-cmd-signer-key-1"),
+		ObligationID: "obl-223344556677", ObligationVersion: 1, ChallengeID: chgCmd.ChallengeID,
+		ConfirmNonce: chgCmd.Nonce, Disposition: "resolved", ReportedOutcomeDigest: outDig, HumanReportedAt: repAt,
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-cmd-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(ks.cmdPriv, preCmd)},
+	}); perr != nil {
+		t.Fatalf("resolve RAN: %v", perr)
+	}
+	if _, perrSpring := engRun2.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-planned-1", ReceiptID: ansR.Receipt.ReceiptID, Attempt: 1,
+		Kind: "github.pr.merge", CurrentHeadSHA: testHeadSHA, SinkFenceable: true,
+	}); perrSpring == nil || perrSpring.Code != CodeInvalidTransition {
+		t.Fatalf("invalidated slot X must NEVER spring back after RAN:, got %v", perrSpring)
+	}
+}
+
+func TestH2_S1_CertifiedRestore_And_S2_UnprovenBarriers_G2(t *testing.T) {
+	ctx := context.Background()
+	eng, store, witness, clock, _ := newTestEngineWithBeads(t, CustodyConfig{}, mustParseTime(t, "2026-12-06T10:00:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+
+	// Commit 1 (snapshot point).
+	if _, perr := eng.SubmitRun(ctx, SubmitRunRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-1",
+		RunKind: "verb", Verb: "MERGE", BeadID: testBeadID,
+		RunIDHint: "run-a-bff148359f1d7e06e14a1fbc8b216ac5",
+	}); perr != nil {
+		t.Fatalf("commit 1: %v", perr)
+	}
+	snap1 := store.Snapshot()
+
+	// Commits 2 & 3 after snapshot point.
+	clock.Set(mustParseTime(t, "2026-12-06T10:01:00Z"))
+	_, _ = eng.SubmitRun(ctx, SubmitRunRequest{FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-2", RunKind: "goal", BeadID: testBeadID})
+	clock.Set(mustParseTime(t, "2026-12-06T10:02:00Z"))
+	_, _ = eng.SubmitRun(ctx, SubmitRunRequest{FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-3", RunKind: "goal", BeadID: testBeadID})
+	snap3 := store.Snapshot()
+	if snap3.Meta.CommitPos != 3 {
+		t.Fatalf("expected commit_pos=3, got %d", snap3.Meta.CommitPos)
+	}
+
+	// --- H2/S1: Restore snapshot 1 -> STOPPED -> VerifyRestoreContinuity replays redo to F=3 -> Release with fenceTerm=2 ---
+	store.ReplaceStateForFaultInjection(snap1)
+	if err := eng.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "restore_detected"); err != nil {
+		t.Fatalf("EnterStoppedBarrier: %v", err)
+	}
+	// While STOPPED, mutations refuse with G2 503 unavailable!
+	_, perrStopped := eng.SubmitRun(ctx, SubmitRunRequest{FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-stopped", RunKind: "goal", BeadID: testBeadID})
+	if perrStopped == nil || perrStopped.Code != CodeUnavailable || perrStopped.HTTPStatus() != http.StatusServiceUnavailable {
+		t.Fatalf("STOPPED barrier: expected G2 503 unavailable, got %v", perrStopped)
+	}
+	detG2 := errorDetailsMap(t, perrStopped)
+	if detG2["barrier_state"] != "stopped" || detG2["authoritative_negative_allowed"] != false || detG2["new_receipts_allowed"] != false {
+		t.Fatalf("G2 Block 1 details mismatch: %v", detG2)
+	}
+	// G2 Block 2: ObserveInStoppedBarrier returns non-authoritative history-only observation!
+	obs, perrObs := eng.ObserveInStoppedBarrier(ctx, "run-a-bff148359f1d7e06e14a1fbc8b216ac5", "cur1.testcursor123")
+	if perrObs != nil || obs.AsOf.Authoritative || obs.AsOf.Quality != QualityUnproven || obs.AsOf.Uncertainty == nil || obs.AsOf.Uncertainty.AuthoritativeNegativeAllowed {
+		t.Fatalf("G2 Block 2 stopped observation mismatch: %+v err=%v", obs, perrObs)
+	}
+
+	// VerifyRestoreContinuity replays commits 2 & 3, proves F=3, and stays STOPPED until explicit ReleaseFromStopped!
+	frontier, perrVerify := eng.VerifyRestoreContinuity(ctx)
+	if perrVerify != nil || frontier.FrontierPos != 3 {
+		t.Fatalf("H2/S1 VerifyRestoreContinuity failed: frontier=%+v err=%v", frontier, perrVerify)
+	}
+	if store.Snapshot().Meta.Barrier != BarrierStopped || store.Snapshot().Meta.CommitPos != 3 {
+		t.Fatalf("H2/S1 must advance store to pos 3 while staying STOPPED until release")
+	}
+	// Release with same/lower fence term (1) refused; strictly higher fenceTerm=2 succeeds!
+	if perrBadRel := eng.ReleaseFromStopped(ctx, ReleaseRequest{
+		NewFenceTerm: 1, IsolationConfirmed: true, ValidClockAndConfig: true, IndeterminateDispositionsOwned: true, OperatorPrincipal: "operator",
+	}); perrBadRel == nil {
+		t.Fatalf("ReleaseFromStopped must refuse non-increasing fence term")
+	}
+	if perrRel := eng.ReleaseFromStopped(ctx, ReleaseRequest{
+		NewFenceTerm: 2, IsolationConfirmed: true, ValidClockAndConfig: true, IndeterminateDispositionsOwned: true, OperatorPrincipal: "operator",
+	}); perrRel != nil {
+		t.Fatalf("H2/S1 ReleaseFromStopped(term=2) failed: %v", perrRel)
+	}
+	// Stale old fenceTerm=1 writer fails closed; new fenceTerm=2 writer commits!
+	if _, perrStale := eng.SubmitRun(ctx, SubmitRunRequest{FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-stale", RunKind: "goal", BeadID: testBeadID}); perrStale == nil {
+		t.Fatalf("stale fenceTerm=1 writer must fail closed after release at term=2")
+	}
+	if _, perrFresh := eng.SubmitRun(ctx, SubmitRunRequest{FenceTerm: 2, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-fresh", RunKind: "goal", BeadID: testBeadID}); perrFresh != nil {
+		t.Fatalf("new fenceTerm=2 writer failed: %v", perrFresh)
+	}
+
+	// --- H2/S2: Unproven restore barriers (missing redo, stale witness, wrong epoch, concurrent old writer, witness quorum loss, unbounded clock) ---
+	omitPos := uint64(1)
+	stalePos := uint64(1)
+	wrongEpoch := uint64(99)
+	s2Faults := []struct {
+		name  string
+		fault WitnessFaults
+	}{
+		{"digest_only_missing_redo", WitnessFaults{OmitRedoAfterPos: &omitPos}},
+		{"stale_witness_read", WitnessFaults{ReturnStaleFrontierPos: &stalePos}},
+		{"wrong_epoch", WitnessFaults{OverrideEpoch: &wrongEpoch}},
+		{"concurrent_old_writer", WitnessFaults{ConcurrentOldWriterPresent: true}},
+		{"corrupt_root", WitnessFaults{CorruptFrontierRoot: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}},
+	}
+	for _, tc := range s2Faults {
+		t.Run(tc.name, func(t *testing.T) {
+			store.ReplaceStateForFaultInjection(snap1)
+			_ = eng.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, tc.name)
+			witness.SetFaults(tc.fault)
+			_, perr := eng.VerifyRestoreContinuity(ctx)
+			witness.SetFaults(WitnessFaults{})
+			if perr == nil || perr.Code != CodeUnavailable {
+				t.Fatalf("H2/S2 %s: expected 503 unavailable, got %v", tc.name, perr)
+			}
+			// Release MUST remain refused when ContinuityProved == false!
+			if perrRel := eng.ReleaseFromStopped(ctx, ReleaseRequest{
+				NewFenceTerm: 9, IsolationConfirmed: true, ValidClockAndConfig: true, IndeterminateDispositionsOwned: true, OperatorPrincipal: "operator",
+			}); perrRel == nil {
+				t.Fatalf("H2/S2 %s: ReleaseFromStopped must stay refused without proved continuity", tc.name)
+			}
+		})
+	}
+
+	// DB ahead of attested frontier F (never promote DB ahead of witness!).
+	t.Run("db_ahead_of_attested_frontier", func(t *testing.T) {
+		aheadSnap := store.Snapshot()
+		aheadSnap.Meta.CommitPos = 99
+		store.ReplaceStateForFaultInjection(aheadSnap)
+		_ = eng.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "db_ahead")
+		if _, perr := eng.VerifyRestoreContinuity(ctx); perr == nil || perr.Code != CodeUnavailable {
+			t.Fatalf("H2/S2 db_ahead_of_attested_frontier: expected 503 unavailable, got %v", perr)
+		}
+	})
+
+	// Witness quorum loss during live commit rolls back storage tx and immediately flips barrier to STOPPED!
+	engQ, storeQ, witnessQ, clockQ, _ := newTestEngineWithBeads(t, CustodyConfig{}, mustParseTime(t, "2026-12-06T10:00:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+	witnessQ.SetFaults(WitnessFaults{LoseQuorum: true})
+	_, perrQ := engQ.SubmitRun(ctx, SubmitRunRequest{FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-quorum", RunKind: "goal", BeadID: testBeadID})
+	if perrQ == nil || perrQ.Code != CodeUnavailable {
+		t.Fatalf("witness quorum loss: expected 503 unavailable, got %v", perrQ)
+	}
+	if storeQ.Snapshot().Meta.Barrier != BarrierStopped || len(storeQ.Snapshot().Targets) != 0 {
+		t.Fatalf("witness quorum loss must roll back write and flip barrier to STOPPED")
+	}
+
+	// Unbounded clock refuses fail-closed!
+	clockQ.SetBounded(false)
+	if _, perrClk := engQ.SubmitRun(ctx, SubmitRunRequest{FenceTerm: 1, Ingress: tierCOperatorIngress(""), IdempotencyKey: "k-clk", RunKind: "goal", BeadID: testBeadID}); perrClk == nil || perrClk.Code != CodeUnavailable {
+		t.Fatalf("unbounded clock: expected 503 unavailable, got %v", perrClk)
+	}
+}
+
+func TestH3_ObjectSpecificCancellation_And_G3_AlreadyAdmittedAndPendingObligation(t *testing.T) {
+	ctx := context.Background()
+	ks := newDeterministicKeySet()
+	eng, store, _, _, _ := newTestEngineWithBeads(t, newMechanismACustody(ks), mustParseTime(t, "2026-12-06T10:00:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+
+	targetID := "run-a-bff148359f1d7e06e14a1fbc8b216ac5"
+	publishOpenDecisionAndTarget(t, eng, "dec-3e4f5a6b7c8d", targetID,
+		"sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037", "2026-12-06T11:00:00Z")
+
+	// Register pending RUN: obligation obl-112233445566 -> G3 Block 2: confirming dec@1 refuses 409 pending_obligation, receipt_count: 0!
+	cmdDig := "sha256:9c2cc81191636f2afec2437dd42665ae60dd51ca1a167c88163cdf608ef9bd1c"
+	if _, perr := eng.RegisterObligation(ctx, RegisterObligationRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), ObligationID: "obl-112233445566",
+		BeadID: testBeadID, Issuer: "coordinator", CommandDigest: cmdDig,
+	}); perr != nil {
+		t.Fatalf("RegisterObligation G3: %v", perr)
+	}
+	chg, _ := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-3e4f5a6b7c8d", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	_, perrPend := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-3e4f5a6b7c8d", Rev: 1, ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: make([]byte, 64)},
+	})
+	if perrPend == nil || perrPend.Code != CodePendingObligation || perrPend.HTTPStatus() != http.StatusConflict {
+		t.Fatalf("G3 Block 2: expected 409 pending_obligation, got %v", perrPend)
+	}
+	detPend := errorDetailsMap(t, perrPend)
+	if detPend["decision_id"] != "dec-3e4f5a6b7c8d" || detPend["receipt_count"].(float64) != 0 || detPend["effect_admissions"].(float64) != 0 {
+		t.Fatalf("G3 Block 2 details mismatch: %v", detPend)
+	}
+
+	// Cancel target T preserves pending RUN: obl-112233445566 intact!
+	if _, perr := eng.CancelObject(ctx, CancelObjectRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetKind: ObjectRun,
+		TargetID: targetID, BeadID: testBeadID, IdempotencyKey: "k-cancel-run-1", Reason: "cancel run",
+	}); perr != nil {
+		t.Fatalf("CancelObject(T): %v", perr)
+	}
+	if store.Snapshot().Obligations["obl-112233445566"].State != ObligationPending {
+		t.Fatalf("H3: cancelling target T must preserve pending RUN: obligation intact")
+	}
+
+	// G3 Block 1: Post-admission cancel of admitted slot X refuses 409 already_admitted, keeping receipt & pending RUN: intact!
+	eng2, store2, _, _, _ := newTestEngineWithBeads(t, newMechanismACustody(ks), mustParseTime(t, "2026-12-06T10:00:00Z"), defaultTaskBead(testBeadID, BeadStatusOpen))
+	publishOpenDecisionAndTarget(t, eng2, "dec-3e4f5a6b7c8d", targetID,
+		"sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037", "2026-12-06T11:00:00Z")
+	chg2, _ := eng2.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-3e4f5a6b7c8d", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	pre2, _ := (HumanChoiceSigningInput{
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		BeadID: testBeadID, BeadIncarnation: 1, ChallengeID: chg2.ChallengeID, ChoiceTag: "option",
+		ConfirmNonce: chg2.Nonce, DecisionID: "dec-3e4f5a6b7c8d", Disposition: "answer",
+		ExpiresAt: chg2.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+		HistoryLineage: testInstallID, InstallationID: testInstallID,
+		IssuedAt: chg2.IssuedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
+		Rev: 1, TargetRef: targetID,
+	}).ValidateAndBuildPreimage()
+	ans2, _ := eng2.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-3e4f5a6b7c8d", Rev: 1, ChallengeID: chg2.ChallengeID, ConfirmNonce: chg2.Nonce,
+		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"), ReceiptIDHint: "rcpt-88aa77bb66cc",
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(ks.choicePriv, pre2)},
+	})
+	if _, perr := eng2.AdmitEffectSlot(ctx, AdmitEffectSlotRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetID: targetID,
+		SlotID: "slot-1", ReceiptID: ans2.Receipt.ReceiptID, Attempt: 1,
+		Kind: "github.pr.merge", CurrentHeadSHA: testHeadSHA, SinkFenceable: true,
+	}); perr != nil {
+		t.Fatalf("admit slot-1 for G3: %v", perr)
+	}
+	_, _ = eng2.RegisterObligation(ctx, RegisterObligationRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), ObligationID: "obl-223344556677",
+		BeadID: testBeadID, Issuer: "coordinator", CommandDigest: cmdDig,
+	})
+	_, perrCancelX := eng2.CancelObject(ctx, CancelObjectRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), TargetKind: ObjectEffectSlot,
+		TargetID: targetID, SlotID: "slot-1", BeadID: testBeadID, IdempotencyKey: "k-cancel-slot-1", Reason: "late cancel",
+	})
+	if perrCancelX == nil || perrCancelX.Code != CodeAlreadyAdmitted || perrCancelX.HTTPStatus() != http.StatusConflict {
+		t.Fatalf("G3 Block 1: expected 409 already_admitted, got %v", perrCancelX)
+	}
+	detG3 := errorDetailsMap(t, perrCancelX)
+	if detG3["slot_id"] != "slot-1" || detG3["state"] != "admitted" || detG3["receipt_id"] != "rcpt-88aa77bb66cc" {
+		t.Fatalf("G3 Block 1 details mismatch: %v", detG3)
+	}
+	if store2.Snapshot().Obligations["obl-223344556677"].State != ObligationPending {
+		t.Fatalf("G3 Block 1 must preserve pending RUN: obligation intact")
+	}
+}

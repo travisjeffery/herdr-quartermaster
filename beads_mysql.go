@@ -20,10 +20,11 @@ import (
 	"time"
 )
 
-// Minimal pure-Go MySQL protocol 41 read-only wire client for querying a
-// Dolt SQL server (dolt sql-server) without adding external dependencies to
-// go.mod. Supports TCP and Unix sockets, optional TLS, mysql_native_password
-// and caching_sha2_password authentication, and COM_QUERY text resultsets.
+// Minimal pure-Go MySQL protocol 41 wire client for querying and executing
+// transactions against a Dolt SQL server (dolt sql-server) without adding
+// external dependencies to go.mod. Supports TCP and Unix sockets, optional TLS,
+// mysql_native_password and caching_sha2_password authentication, COM_QUERY
+// text resultsets, OK/ERR exec responses, and BEGIN/COMMIT/ROLLBACK transactions.
 
 const (
 	mysqlMaxPacketLen = 0xffffff
@@ -609,6 +610,81 @@ func (c *mysqlConn) query(sql string) ([][]mysqlField, error) {
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// mysqlExecResult holds the affected-row count and last insert ID returned by
+// a MySQL OK packet.
+type mysqlExecResult struct {
+	AffectedRows uint64
+	LastInsertID uint64
+}
+
+// exec sends a non-resultset COM_QUERY statement (DDL, DML, BEGIN, COMMIT,
+// ROLLBACK) and verifies an OK packet response.
+func (c *mysqlConn) exec(sql string) (mysqlExecResult, error) {
+	c.seq = 0
+	req := make([]byte, 1+len(sql))
+	req[0] = mysqlComQuery
+	copy(req[1:], sql)
+	if err := c.writePacket(req); err != nil {
+		return mysqlExecResult{}, err
+	}
+	p, err := c.readPacket()
+	if err != nil {
+		return mysqlExecResult{}, err
+	}
+	if len(p) == 0 {
+		return mysqlExecResult{}, errors.New("mysql empty exec response")
+	}
+	if p[0] == 0xff {
+		return mysqlExecResult{}, parseMySQLErr(p)
+	}
+	if p[0] != 0x00 {
+		return mysqlExecResult{}, fmt.Errorf("mysql expected OK packet for exec, got 0x%02x", p[0])
+	}
+	var res mysqlExecResult
+	if len(p) > 1 {
+		aff, n1, err := readLenEncInt(p[1:])
+		if err == nil {
+			res.AffectedRows = aff
+			if 1+n1 < len(p) {
+				if ins, _, err2 := readLenEncInt(p[1+n1:]); err2 == nil {
+					res.LastInsertID = ins
+				}
+			}
+		}
+	}
+	return res, nil
+}
+
+func (c *mysqlConn) begin() error {
+	_, err := c.exec("BEGIN")
+	return err
+}
+
+func (c *mysqlConn) commit() error {
+	_, err := c.exec("COMMIT")
+	return err
+}
+
+func (c *mysqlConn) rollback() error {
+	_, err := c.exec("ROLLBACK")
+	return err
+}
+
+func (c *mysqlConn) withTx(fn func() error) error {
+	if err := c.begin(); err != nil {
+		return err
+	}
+	if err := fn(); err != nil {
+		_ = c.rollback()
+		return err
+	}
+	if err := c.commit(); err != nil {
+		_ = c.rollback()
+		return err
+	}
+	return nil
 }
 
 // sqlQuote quotes s as a single-quoted MySQL string literal.

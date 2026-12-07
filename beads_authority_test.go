@@ -1,0 +1,930 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+)
+
+// fakeDoltAuthorityServer speaks MySQL protocol 41 with real connection-scoped
+// transactions (BEGIN / SELECT ... FOR UPDATE row-lock serialization / COMMIT /
+// ROLLBACK) and enforces the storage-layer trg_wait_authority_guard_close
+// BEFORE UPDATE trigger across all five active bead statuses.
+type fakeDoltAuthorityServer struct {
+	ln net.Listener
+
+	// txLock serializes FOR UPDATE transactions just like InnoDB/Dolt row locks
+	// on wait_authority_state(installation_id).
+	txLock sync.Mutex
+
+	mu         sync.Mutex
+	schemaInit map[string]bool
+	states     map[string]doltStateRow
+	commits    map[string]uint64
+	issues     map[string]doltIssueRow
+	closeGuard map[string]bool
+	rollbacks  atomic.Int64
+	commitsOK  atomic.Int64
+}
+
+type doltStateRow struct {
+	commitPos uint64
+	stateJSON string
+}
+
+type doltIssueRow struct {
+	status      string
+	issueType   string
+	closeReason string
+}
+
+type doltTxStaging struct {
+	active     bool
+	holdsLock  bool
+	states     map[string]doltStateRow
+	commits    map[string]uint64
+	issues     map[string]doltIssueRow
+	closeGuard map[string]bool
+}
+
+func startFakeDoltAuthorityServer(t *testing.T) *fakeDoltAuthorityServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &fakeDoltAuthorityServer{
+		ln:         ln,
+		schemaInit: make(map[string]bool),
+		states:     make(map[string]doltStateRow),
+		commits:    make(map[string]uint64),
+		issues:     make(map[string]doltIssueRow),
+		closeGuard: make(map[string]bool),
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go s.serve()
+	return s
+}
+
+func (s *fakeDoltAuthorityServer) port() int {
+	return s.ln.Addr().(*net.TCPAddr).Port
+}
+
+func (s *fakeDoltAuthorityServer) serve() {
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		go s.handleConn(conn)
+	}
+}
+
+func (s *fakeDoltAuthorityServer) handleConn(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	br := bufio.NewReader(conn)
+	var seq byte
+	writePkt := func(payload []byte) error {
+		n := len(payload)
+		hdr := []byte{byte(n), byte(n >> 8), byte(n >> 16), seq}
+		seq++
+		_, err := conn.Write(append(hdr, payload...))
+		return err
+	}
+	readPkt := func() ([]byte, error) {
+		var hdr [4]byte
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			return nil, err
+		}
+		seq = hdr[3] + 1
+		n := int(hdr[0]) | int(hdr[1])<<8 | int(hdr[2])<<16
+		buf := make([]byte, n)
+		_, err := io.ReadFull(br, buf)
+		return buf, err
+	}
+
+	// MySQL 41 initial handshake.
+	scramble := []byte("12345678901234567890")
+	caps := mysqlClientLongPassword | mysqlClientProtocol41 | mysqlClientConnectWithDB |
+		mysqlClientTransactions | mysqlClientSecureConnection | mysqlClientPluginAuth |
+		mysqlClientPluginAuthLenenc | mysqlClientDeprecateEOF
+	plugin := "mysql_native_password"
+	var hs []byte
+	hs = append(hs, 10)
+	hs = append(hs, "8.0.33-dolt-authority-mock"...)
+	hs = append(hs, 0)
+	var cid [4]byte
+	binary.LittleEndian.PutUint32(cid[:], 1)
+	hs = append(hs, cid[:]...)
+	hs = append(hs, scramble[:8]...)
+	hs = append(hs, 0)
+	hs = append(hs, byte(caps), byte(caps>>8))
+	hs = append(hs, mysqlCharsetUTF84)
+	hs = append(hs, 0x02, 0x00)
+	hs = append(hs, byte(caps>>16), byte(caps>>24))
+	hs = append(hs, byte(len(scramble)+1))
+	hs = append(hs, make([]byte, 10)...)
+	hs = append(hs, scramble[8:]...)
+	hs = append(hs, 0)
+	hs = append(hs, plugin...)
+	hs = append(hs, 0)
+	if err := writePkt(hs); err != nil {
+		return
+	}
+	if _, err := readPkt(); err != nil {
+		return
+	}
+	if err := writePkt([]byte{0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00}); err != nil {
+		return
+	}
+
+	var tx doltTxStaging
+	releaseTx := func() {
+		if tx.holdsLock {
+			tx.holdsLock = false
+			s.txLock.Unlock()
+		}
+		tx = doltTxStaging{}
+	}
+	defer releaseTx()
+
+	for {
+		pkt, err := readPkt()
+		if err != nil || len(pkt) == 0 {
+			return
+		}
+		switch pkt[0] {
+		case mysqlComQuit:
+			return
+		case mysqlComQuery:
+			sql := strings.TrimSpace(string(pkt[1:]))
+			cols, rows, errMsg := s.execSQL(&tx, sql)
+			if errMsg != "" {
+				errPkt := []byte{0xff, 0x74, 0x06, '#', '4', '5', '0', '0', '0'}
+				errPkt = append(errPkt, errMsg...)
+				if err := writePkt(errPkt); err != nil {
+					return
+				}
+				continue
+			}
+			if len(cols) == 0 && len(rows) == 0 {
+				if err := writePkt([]byte{0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00}); err != nil {
+					return
+				}
+				continue
+			}
+			if err := writePkt([]byte{byte(len(cols))}); err != nil {
+				return
+			}
+			for _, c := range cols {
+				if err := writePkt(mysqlColDefPkt(c)); err != nil {
+					return
+				}
+			}
+			for _, r := range rows {
+				var rp []byte
+				for _, f := range r {
+					if !f.valid {
+						rp = append(rp, 0xfb)
+					} else {
+						rp = appendLenEncInt(rp, uint64(len(f.val)))
+						rp = append(rp, f.val...)
+					}
+				}
+				if err := writePkt(rp); err != nil {
+					return
+				}
+			}
+			if err := writePkt([]byte{0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00}); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *fakeDoltAuthorityServer) copyStateToTx(tx *doltTxStaging) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx.states = make(map[string]doltStateRow, len(s.states))
+	for k, v := range s.states {
+		tx.states[k] = v
+	}
+	tx.commits = make(map[string]uint64, len(s.commits))
+	for k, v := range s.commits {
+		tx.commits[k] = v
+	}
+	tx.issues = make(map[string]doltIssueRow, len(s.issues))
+	for k, v := range s.issues {
+		tx.issues[k] = v
+	}
+	tx.closeGuard = make(map[string]bool, len(s.closeGuard))
+	for k, v := range s.closeGuard {
+		tx.closeGuard[k] = v
+	}
+}
+
+func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]string, [][]mysqlField, string) {
+	upper := strings.ToUpper(sql)
+
+	switch {
+	case upper == "BEGIN":
+		if !tx.active {
+			s.txLock.Lock()
+			tx.holdsLock = true
+			tx.active = true
+			s.copyStateToTx(tx)
+		}
+		return nil, nil, ""
+
+	case upper == "COMMIT":
+		if tx.active {
+			s.mu.Lock()
+			s.states = tx.states
+			s.commits = tx.commits
+			s.issues = tx.issues
+			s.closeGuard = tx.closeGuard
+			s.mu.Unlock()
+			s.commitsOK.Add(1)
+			tx.active = false
+			if tx.holdsLock {
+				tx.holdsLock = false
+				s.txLock.Unlock()
+			}
+		}
+		return nil, nil, ""
+
+	case upper == "ROLLBACK":
+		if tx.active {
+			s.rollbacks.Add(1)
+			tx.active = false
+			if tx.holdsLock {
+				tx.holdsLock = false
+				s.txLock.Unlock()
+			}
+		}
+		return nil, nil, ""
+
+	case strings.HasPrefix(upper, "CREATE TABLE") || strings.HasPrefix(upper, "CREATE TRIGGER"):
+		s.mu.Lock()
+		if strings.Contains(sql, "trg_wait_authority_guard_close") {
+			s.schemaInit["trigger"] = true
+		}
+		s.mu.Unlock()
+		return nil, nil, ""
+
+	case strings.HasPrefix(sql, "REPLACE INTO wait_authority_state "):
+		lits := extractSQLStringLiterals(sql)
+		ints := extractSQLUintLiteralsOutsideQuotes(sql)
+		if len(lits) < 5 || len(ints) < 3 {
+			return nil, nil, "invalid REPLACE wait_authority_state"
+		}
+		instID := lits[0]
+		stateJSON := lits[len(lits)-2]
+		commitPos := ints[2]
+		if tx.active {
+			tx.states[instID] = doltStateRow{commitPos: commitPos, stateJSON: stateJSON}
+		} else {
+			s.mu.Lock()
+			s.states[instID] = doltStateRow{commitPos: commitPos, stateJSON: stateJSON}
+			s.mu.Unlock()
+		}
+		return nil, nil, ""
+
+	case strings.HasPrefix(sql, "UPDATE wait_authority_state SET "):
+		lits := extractSQLStringLiterals(sql)
+		ints := extractSQLUintLiteralsOutsideQuotes(sql)
+		if len(lits) < 5 || len(ints) < 3 {
+			return nil, nil, "invalid UPDATE wait_authority_state"
+		}
+		instID := lits[len(lits)-1]
+		stateJSON := lits[len(lits)-3]
+		commitPos := ints[2]
+		if tx.active {
+			tx.states[instID] = doltStateRow{commitPos: commitPos, stateJSON: stateJSON}
+		} else {
+			s.mu.Lock()
+			s.states[instID] = doltStateRow{commitPos: commitPos, stateJSON: stateJSON}
+			s.mu.Unlock()
+		}
+		return nil, nil, ""
+
+	case strings.HasPrefix(sql, "REPLACE INTO wait_authority_commits "):
+		lits := extractSQLStringLiterals(sql)
+		ints := extractSQLUintLiteralsOutsideQuotes(sql)
+		if len(lits) >= 1 && len(ints) >= 1 {
+			key := fmt.Sprintf("%s:%d", lits[0], ints[0])
+			if tx.active {
+				tx.commits[key] = ints[0]
+			} else {
+				s.mu.Lock()
+				s.commits[key] = ints[0]
+				s.mu.Unlock()
+			}
+		}
+		return nil, nil, ""
+
+	case strings.HasPrefix(sql, "REPLACE INTO wait_authority_close_guard "):
+		lits := extractSQLStringLiterals(sql)
+		if len(lits) < 1 {
+			return nil, nil, "invalid close_guard insert"
+		}
+		if tx.active {
+			tx.closeGuard[lits[0]] = true
+		} else {
+			s.mu.Lock()
+			s.closeGuard[lits[0]] = true
+			s.mu.Unlock()
+		}
+		return nil, nil, ""
+
+	case strings.HasPrefix(sql, "DELETE FROM wait_authority_close_guard WHERE bead_id = "):
+		lits := extractSQLStringLiterals(sql)
+		if len(lits) >= 1 {
+			if tx.active {
+				delete(tx.closeGuard, lits[0])
+			} else {
+				s.mu.Lock()
+				delete(s.closeGuard, lits[0])
+				s.mu.Unlock()
+			}
+		}
+		return nil, nil, ""
+
+	case strings.HasPrefix(sql, "REPLACE INTO issues "):
+		lits := extractSQLStringLiterals(sql)
+		if len(lits) < 4 {
+			return nil, nil, "invalid REPLACE issues"
+		}
+		row := doltIssueRow{status: lits[1], issueType: lits[2], closeReason: lits[3]}
+		if tx.active {
+			tx.issues[lits[0]] = row
+		} else {
+			s.mu.Lock()
+			s.issues[lits[0]] = row
+			s.mu.Unlock()
+		}
+		return nil, nil, ""
+
+	case strings.HasPrefix(sql, "UPDATE issues SET "):
+		return s.execUpdateIssue(tx, sql)
+
+	case strings.HasPrefix(sql, "SELECT state_json FROM wait_authority_state WHERE installation_id = "):
+		lits := extractSQLStringLiterals(sql)
+		if len(lits) < 1 {
+			return nil, nil, "missing installation_id"
+		}
+		var row doltStateRow
+		var ok bool
+		if tx.active {
+			row, ok = tx.states[lits[0]]
+		} else {
+			s.mu.Lock()
+			row, ok = s.states[lits[0]]
+			s.mu.Unlock()
+		}
+		if !ok {
+			return []string{"state_json"}, nil, ""
+		}
+		return []string{"state_json"}, [][]mysqlField{{{valid: true, val: row.stateJSON}}}, ""
+
+	case strings.HasPrefix(sql, "SELECT commit_pos FROM wait_authority_state WHERE installation_id = "):
+		lits := extractSQLStringLiterals(sql)
+		var row doltStateRow
+		var ok bool
+		if tx.active {
+			row, ok = tx.states[lits[0]]
+		} else {
+			s.mu.Lock()
+			row, ok = s.states[lits[0]]
+			s.mu.Unlock()
+		}
+		if !ok {
+			return []string{"commit_pos"}, nil, ""
+		}
+		return []string{"commit_pos"}, [][]mysqlField{{{valid: true, val: strconv.FormatUint(row.commitPos, 10)}}}, ""
+
+	case strings.HasPrefix(sql, "SELECT status FROM issues WHERE id = "):
+		lits := extractSQLStringLiterals(sql)
+		var row doltIssueRow
+		var ok bool
+		if tx.active {
+			row, ok = tx.issues[lits[0]]
+		} else {
+			s.mu.Lock()
+			row, ok = s.issues[lits[0]]
+			s.mu.Unlock()
+		}
+		if !ok {
+			return []string{"status"}, nil, ""
+		}
+		return []string{"status"}, [][]mysqlField{{{valid: true, val: row.status}}}, ""
+	}
+
+	return nil, nil, "unsupported mock SQL: " + sql
+}
+
+func (s *fakeDoltAuthorityServer) execUpdateIssue(tx *doltTxStaging, sql string) ([]string, [][]mysqlField, string) {
+	lits := extractSQLStringLiterals(sql)
+	if len(lits) < 2 {
+		return nil, nil, "invalid UPDATE issues"
+	}
+	var newStatus, closeReason, beadID string
+	if strings.Contains(sql, "status = 'closed'") {
+		newStatus = "closed"
+		if len(lits) >= 3 {
+			closeReason = lits[1]
+			beadID = lits[2]
+		} else {
+			beadID = lits[1]
+		}
+	} else {
+		newStatus = lits[0]
+		beadID = lits[len(lits)-1]
+	}
+
+	apply := func(issues map[string]doltIssueRow, guard map[string]bool, triggerActive bool) string {
+		oldRow, ok := issues[beadID]
+		if !ok {
+			return ""
+		}
+		// Enforce trg_wait_authority_guard_close across ALL 5 active statuses!
+		if triggerActive && newStatus == "closed" && waitauthority.IsActiveStatus(waitauthority.BeadStatus(oldRow.status)) {
+			if !guard[beadID] {
+				return "wait_authority: direct non-closed -> closed transition forbidden outside ApplyWait"
+			}
+		}
+		oldRow.status = newStatus
+		if closeReason != "" {
+			oldRow.closeReason = closeReason
+		}
+		issues[beadID] = oldRow
+		return ""
+	}
+
+	s.mu.Lock()
+	triggerActive := s.schemaInit["trigger"]
+	s.mu.Unlock()
+
+	if tx.active {
+		if errMsg := apply(tx.issues, tx.closeGuard, triggerActive); errMsg != "" {
+			return nil, nil, errMsg
+		}
+		return nil, nil, ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if errMsg := apply(s.issues, s.closeGuard, triggerActive); errMsg != "" {
+		return nil, nil, errMsg
+	}
+	return nil, nil, ""
+}
+
+// extractSQLStringLiterals extracts single-quoted MySQL string literals in order,
+// unescaping \\, \', \n, \r, \0, \Z produced by sqlQuote.
+func extractSQLStringLiterals(sql string) []string {
+	var out []string
+	for i := 0; i < len(sql); i++ {
+		if sql[i] != '\'' {
+			continue
+		}
+		i++
+		var b strings.Builder
+		for i < len(sql) {
+			if sql[i] == '\\' && i+1 < len(sql) {
+				i++
+				switch sql[i] {
+				case 'n':
+					b.WriteByte('\n')
+				case 'r':
+					b.WriteByte('\r')
+				case '0':
+					b.WriteByte(0)
+				case 'Z':
+					b.WriteByte(0x1a)
+				default:
+					b.WriteByte(sql[i])
+				}
+				i++
+				continue
+			}
+			if sql[i] == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					b.WriteByte('\'')
+					i += 2
+					continue
+				}
+				break
+			}
+			b.WriteByte(sql[i])
+			i++
+		}
+		out = append(out, b.String())
+	}
+	return out
+}
+
+// extractSQLUintLiteralsOutsideQuotes extracts standalone unsigned integer tokens
+// outside single-quoted literals (used to read epoch, fence_term, commit_pos).
+func extractSQLUintLiteralsOutsideQuotes(sql string) []uint64 {
+	var out []uint64
+	inQuote := false
+	for i := 0; i < len(sql); i++ {
+		if inQuote {
+			if sql[i] == '\\' && i+1 < len(sql) {
+				i++
+				continue
+			}
+			if sql[i] == '\'' {
+				inQuote = false
+			}
+			continue
+		}
+		if sql[i] == '\'' {
+			inQuote = true
+			continue
+		}
+		if sql[i] >= '0' && sql[i] <= '9' {
+			// Skip digits embedded inside identifiers (e.g. col1).
+			if i > 0 && ((sql[i-1] >= 'a' && sql[i-1] <= 'z') || (sql[i-1] >= 'A' && sql[i-1] <= 'Z') || sql[i-1] == '_') {
+				continue
+			}
+			j := i
+			for j < len(sql) && sql[j] >= '0' && sql[j] <= '9' {
+				j++
+			}
+			if n, err := strconv.ParseUint(sql[i:j], 10, 64); err == nil {
+				out = append(out, n)
+			}
+			i = j - 1
+		}
+	}
+	return out
+}
+
+func makeServerModeBeadsForTest(t *testing.T, port int) Beads {
+	t.Helper()
+	dir := t.TempDir()
+	beadsDir := filepath.Join(dir, ".beads")
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	meta := map[string]any{
+		"backend":          "dolt",
+		"dolt_mode":        "server",
+		"dolt_server_host": "127.0.0.1",
+		"dolt_server_port": port,
+		"dolt_database":    "beads",
+		"dolt_server_user": "root",
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Beads{dir: beadsDir}
+}
+
+func makeEmbeddedModeBeadsForTest(t *testing.T) Beads {
+	t.Helper()
+	dir := t.TempDir()
+	beadsDir := filepath.Join(dir, ".beads")
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"embedded"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Beads{dir: beadsDir}
+}
+
+func newBeadsAuthorityHarness(t *testing.T, custody waitauthority.CustodyConfig, now time.Time, beads ...*waitauthority.BeadRecord) (*BeadsAuthority, *fakeDoltAuthorityServer, *waitauthority.InMemoryWitness, *waitauthority.FixedClock) {
+	t.Helper()
+	ctx := context.Background()
+	srv := startFakeDoltAuthorityServer(t)
+	b := makeServerModeBeadsForTest(t, srv.port())
+	snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+		InstallationID:    "inst-auth-0000000000000001",
+		HistoryLineage:    "inst-auth-0000000000000001",
+		Mode:              waitauthority.AuthorityGradeAuthoritativeV2,
+		MinVersion:        waitauthority.ProtocolVersion,
+		Epoch:             1,
+		FenceTerm:         1,
+		Barrier:           waitauthority.BarrierActive,
+		LastTimeHighWater: now.UTC(),
+	})
+	for _, rec := range beads {
+		snap.Beads[rec.BeadID] = rec
+	}
+	witness, err := waitauthority.NewInMemoryWitness(snap)
+	if err != nil {
+		t.Fatalf("NewInMemoryWitness: %v", err)
+	}
+	clock := waitauthority.NewFixedClock(now)
+	auth, perr := NewBeadsAuthority(b, "inst-auth-0000000000000001", waitauthority.EngineConfig{Custody: custody}, witness, clock)
+	if perr != nil {
+		t.Fatalf("NewBeadsAuthority: %v", perr)
+	}
+	if err := auth.Store().EnsureSchema(ctx); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	if err := auth.Store().SeedSnapshot(ctx, snap); err != nil {
+		t.Fatalf("SeedSnapshot: %v", err)
+	}
+	return auth, srv, witness, clock
+}
+
+func TestBeadsAuthorityEmbeddedModeRefused(t *testing.T) {
+	embedded := makeEmbeddedModeBeadsForTest(t)
+	snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+		InstallationID: "inst-auth-0000000000000001",
+		HistoryLineage: "inst-auth-0000000000000001",
+		Epoch:          1,
+		FenceTerm:      1,
+		Barrier:        waitauthority.BarrierActive,
+	})
+	witness, _ := waitauthority.NewInMemoryWitness(snap)
+	_, perr := NewBeadsAuthority(embedded, "inst-auth-0000000000000001", waitauthority.EngineConfig{}, witness, waitauthority.NewFixedClock(time.Now().UTC()))
+	if perr == nil || perr.Code != waitauthority.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable {
+		t.Fatalf("embedded mode must fail closed with 503 unsupported_authority, got %v", perr)
+	}
+}
+
+func TestBeadsAuthorityConcurrentRaceOnOneQ(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	bead := &waitauthority.BeadRecord{
+		BeadID: "work-0142", Kind: waitauthority.BeadKindTask, Incarnation: 1, Status: waitauthority.BeadStatusOpen,
+	}
+	auth, srv, _, _ := newBeadsAuthorityHarness(t, waitauthority.CustodyConfig{}, now, bead)
+
+	opIngress := waitauthority.IngressContext{
+		Authenticated: true, PrincipalID: "coordinator", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+	}
+	exp := now.Add(time.Hour)
+	if _, perr := auth.Engine().PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+		FenceTerm: 1, Ingress: opIngress, DecisionID: "dec-1234567890ab", Rev: 1,
+		BeadID: "work-0142", TargetRef: "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d",
+		AuthDigest: "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037",
+		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: false, Class: 3,
+	}); perr != nil {
+		t.Fatalf("PublishDecision over Dolt SQL: %v", perr)
+	}
+
+	// 8 concurrent MySQL connections race on the single OPEN decision Q.
+	var (
+		wg      sync.WaitGroup
+		winners atomic.Int32
+		losers  atomic.Int32
+	)
+	start := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			_, err := auth.Engine().CommitAgentChoice(ctx, waitauthority.CommitAgentChoiceRequest{
+				FenceTerm: 1, Ingress: opIngress, AgentName: fmt.Sprintf("worker-%d", idx),
+				DecisionID: "dec-1234567890ab", Rev: 1, OptionID: "opt-1", StatedClass: 3, AutonomyLevel: 5,
+			})
+			if err == nil {
+				winners.Add(1)
+			} else {
+				losers.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if winners.Load() != 1 || losers.Load() != 7 {
+		t.Fatalf("expected exactly 1 winner and 7 losers over Dolt SQL, got winners=%d losers=%d", winners.Load(), losers.Load())
+	}
+	pos, err := auth.Store().QueryCommitPos(ctx)
+	if err != nil || pos != 2 {
+		t.Fatalf("expected committed pos=2 in wait_authority_state, got pos=%d err=%v", pos, err)
+	}
+	if srv.rollbacks.Load() < 7 {
+		t.Fatalf("expected at least 7 SQL rollbacks from losing racers, got %d", srv.rollbacks.Load())
+	}
+}
+
+func TestBeadsAuthorityDirectCloseExclusionsAllFiveStatuses(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 2, 32, 0, 0, time.UTC)
+
+	// Deterministic Mechanism A human_eval key.
+	seed := sha256.Sum256([]byte("beads-authority-eval-key"))
+	evalPriv := ed25519.NewKeyFromSeed(seed[:])
+	evalPub := evalPriv.Public().(ed25519.PublicKey)
+	custody := waitauthority.CustodyConfig{
+		MechanismAConfigured: true,
+		MechanismAKeys: map[string]waitauthority.PinnedOperatorKey{
+			"op-eval-signer-key-1": {
+				OperatorChannelID: "op-eval-signer-key-1",
+				Scope:             waitauthority.ScopeHumanEval,
+				Algorithm:         "ed25519",
+				PublicKey:         evalPub,
+				OperatorName:      "operator",
+			},
+		},
+	}
+
+	criteriaDigest := "sha256:bca679b4e902049d4d5fdcf6b722e7326a9241cae365dbf7ba2c5be404595b2a"
+	delivDigest := "sha256:e021f3a85dc4d703a35b2fcbc08ab30023ebe10ca11262bccd663f31d0e3e63d"
+	bundleDigest := "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e"
+	ctxDigest := "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1"
+
+	var beads []*waitauthority.BeadRecord
+	for _, st := range waitauthority.ActiveBeadStatuses {
+		beads = append(beads, &waitauthority.BeadRecord{
+			BeadID: "work-" + string(st), Kind: waitauthority.BeadKindTask, Incarnation: 1, Status: st,
+			CriteriaRev: 1, CriteriaDigest: criteriaDigest, DeliverableDigest: delivDigest,
+			EvidenceBundleDigest: bundleDigest, VerifierContextHash: ctxDigest, MaxVerifierRounds: 2,
+			RequestedCriteria: []waitauthority.CriterionSpec{
+				{CriterionID: "c1", CriterionText: "tests pass", CriterionDigest: "sha256:2fe686779ef763ec5ec489ddd687eb044404895b69fb87efa0621d4bbcf8a50e"},
+			},
+		})
+	}
+	auth, _, _, clock := newBeadsAuthorityHarness(t, custody, now, beads...)
+
+	// Raw SQL UPDATE issues SET status='closed' outside ApplyWait MUST fail on ALL 5 active statuses!
+	for _, st := range waitauthority.ActiveBeadStatuses {
+		bid := "work-" + string(st)
+		if err := auth.Store().AttemptRawSQLClose(ctx, bid); err == nil {
+			t.Fatalf("AttemptRawSQLClose(%s) succeeded, expected SQL trigger refusal", bid)
+		}
+		gotStatus, err := auth.Store().QueryIssueStatus(ctx, bid)
+		if err != nil || gotStatus != string(st) {
+			t.Fatalf("after refused raw SQL close, %s status=%q err=%v, want %q", bid, gotStatus, err, st)
+		}
+	}
+
+	opIngress := waitauthority.IngressContext{
+		Authenticated: true, PrincipalID: "operator", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+		IngressMechanism: waitauthority.MechOperatorSigner, OperatorChannelID: "op-eval-signer-key-1",
+	}
+
+	// Valid Path 2 standalone verifier PASS closes work-open and updates issues.status='closed' via guard!
+	_, perrP2 := auth.Engine().CloseBead(ctx, waitauthority.CloseBeadRequest{
+		FenceTerm: 1, Ingress: opIngress, Mode: waitauthority.CloseModeStandaloneVerifier,
+		WriterKind: "worker", BeadID: "work-open", AutonomyLevel: 5,
+		CandidateVerdict: &waitauthority.CandidateVerdictInput{
+			VerdictID: "vrd-p2-01", Backend: "agy", Mode: "live-readonly", Verdict: "pass",
+			EvaluatedCriteria: []waitauthority.EvaluatedCriterion{{
+				CriterionID: "c1", CriterionDigest: "sha256:2fe686779ef763ec5ec489ddd687eb044404895b69fb87efa0621d4bbcf8a50e",
+				Pass: true, Status: "pass", EvidenceRef: "evid:1",
+				EvidenceDigest: "sha256:4f83e46b154c44871aed0f2804a0197eab3692367f36b7555c6df0bc8b10b92e",
+				BoundCriteriaRev: 1, BoundEvidenceBundleDigest: bundleDigest, BoundVerifierContextDigest: ctxDigest,
+			}},
+			EvaluatedDeliverableDigest: delivDigest, EvaluatedEvidenceBundleDigest: bundleDigest,
+			VerifierContextDigest: ctxDigest, EvaluatedAt: now, FreshnessUntil: now.Add(time.Hour),
+		},
+	})
+	if perrP2 != nil {
+		t.Fatalf("Path 2 close over Dolt SQL failed: %v", perrP2)
+	}
+	if st, err := auth.Store().QueryIssueStatus(ctx, "work-open"); err != nil || st != "closed" {
+		t.Fatalf("Path 2 close did not update issues.status=closed: status=%q err=%v", st, err)
+	}
+
+	// Reopening work-open clears close_guard so a subsequent raw SQL close is STILL refused by trigger!
+	if _, perrReopen := auth.Engine().ReopenBead(ctx, waitauthority.ReopenBeadRequest{
+		FenceTerm: 1, Ingress: opIngress, BeadID: "work-open", NewStatus: waitauthority.BeadStatusOpen, Reason: "reopen",
+	}); perrReopen != nil {
+		t.Fatalf("ReopenBead over Dolt SQL: %v", perrReopen)
+	}
+	if err := auth.Store().AttemptRawSQLClose(ctx, "work-open"); err == nil {
+		t.Fatalf("raw SQL close after reopen must still be blocked by trigger")
+	}
+
+	// Valid Path 1 signed human_eval closes work-paused cleanly over Dolt SQL!
+	chg, perrChg := auth.Engine().IssueChallenge(ctx, waitauthority.IssueChallengeRequest{
+		FenceTerm: 1, Ingress: opIngress, Scope: waitauthority.ScopeHumanEval, BeadID: "work-paused",
+	})
+	if perrChg != nil {
+		t.Fatalf("IssueChallenge(human_eval): %v", perrChg)
+	}
+	priorDig, _, _ := waitauthority.ComputePriorFailuresAcknowledgedDigest(nil)
+	pre, perrPre := (waitauthority.HumanEvalSigningInput{
+		BeadID: "work-paused", BeadIncarnation: 1, CriteriaDigest: criteriaDigest, CriteriaRev: 1,
+		EvalChallengeID: chg.ChallengeID, EvalNonce: chg.Nonce,
+		EvaluatedDeliverableDigest: delivDigest, EvaluatedEvidenceBundleDigest: bundleDigest,
+		ExpiresAt: chg.ExpiresAt.UTC().Format(time.RFC3339), HistoryLineage: "inst-auth-0000000000000001",
+		InstallationID: "inst-auth-0000000000000001", IssuedAt: chg.IssuedAt.UTC().Format(time.RFC3339),
+		OperatorChannelID: "op-eval-signer-key-1", PriorFailuresAcknowledgedDigest: priorDig,
+	}).ValidateAndBuildPreimage()
+	if perrPre != nil {
+		t.Fatalf("human_eval preimage: %v", perrPre)
+	}
+	clock.Set(now.Add(time.Minute))
+	_, perrP1 := auth.Engine().CloseBead(ctx, waitauthority.CloseBeadRequest{
+		FenceTerm: 1, Ingress: opIngress, Mode: waitauthority.CloseModeDirectHumanEval, BeadID: "work-paused",
+		EvalChallengeID: chg.ChallengeID, EvalNonce: chg.Nonce,
+		EvaluatedDeliverableDigest: delivDigest, EvaluatedEvidenceBundleDigest: bundleDigest,
+		OperatorProof: &waitauthority.OperatorProof{
+			OperatorChannelID: "op-eval-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(evalPriv, pre),
+		},
+	})
+	if perrP1 != nil {
+		t.Fatalf("Path 1 human_eval close over Dolt SQL failed: %v", perrP1)
+	}
+	if st, err := auth.Store().QueryIssueStatus(ctx, "work-paused"); err != nil || st != "closed" {
+		t.Fatalf("Path 1 close did not update issues.status=closed: status=%q err=%v", st, err)
+	}
+}
+
+func TestBeadsAuthorityRestoreBarriersAndWitnessRollback(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	bead := &waitauthority.BeadRecord{
+		BeadID: "work-0142", Kind: waitauthority.BeadKindTask, Incarnation: 1, Status: waitauthority.BeadStatusOpen,
+	}
+	auth, srv, witness, clock := newBeadsAuthorityHarness(t, waitauthority.CustodyConfig{}, now, bead)
+	opIngress := waitauthority.IngressContext{
+		Authenticated: true, PrincipalID: "coordinator", LookupEntitled: true, OperatorDiagnosticEntitled: true,
+	}
+
+	// Commit 1 (snapshot point), then commits 2 & 3.
+	if _, perr := auth.Engine().SubmitRun(ctx, waitauthority.SubmitRunRequest{
+		FenceTerm: 1, Ingress: opIngress, IdempotencyKey: "k-sql-1", RunKind: "goal", BeadID: "work-0142",
+	}); perr != nil {
+		t.Fatalf("commit 1: %v", perr)
+	}
+	snap1 := auth.Store().Snapshot()
+	clock.Set(now.Add(time.Minute))
+	_, _ = auth.Engine().SubmitRun(ctx, waitauthority.SubmitRunRequest{
+		FenceTerm: 1, Ingress: opIngress, IdempotencyKey: "k-sql-2", RunKind: "goal", BeadID: "work-0142",
+	})
+	clock.Set(now.Add(2 * time.Minute))
+	_, _ = auth.Engine().SubmitRun(ctx, waitauthority.SubmitRunRequest{
+		FenceTerm: 1, Ingress: opIngress, IdempotencyKey: "k-sql-3", RunKind: "goal", BeadID: "work-0142",
+	})
+
+	// H2/S1 certified restore over Dolt SQL: roll DB back to snap1, verify continuity replays to pos 3, release at term=2!
+	if err := auth.Store().SeedSnapshot(ctx, snap1); err != nil {
+		t.Fatalf("simulate SQL snapshot restore: %v", err)
+	}
+	if err := auth.Engine().EnterStoppedBarrier(ctx, waitauthority.UncertaintyHistoryUnproven, "sql_restore"); err != nil {
+		t.Fatalf("EnterStoppedBarrier: %v", err)
+	}
+	frontier, perr := auth.Engine().VerifyRestoreContinuity(ctx)
+	if perr != nil || frontier.FrontierPos != 3 {
+		t.Fatalf("H2/S1 over Dolt SQL failed: frontier=%+v err=%v", frontier, perr)
+	}
+	if perrRel := auth.Engine().ReleaseFromStopped(ctx, waitauthority.ReleaseRequest{
+		NewFenceTerm: 2, IsolationConfirmed: true, ValidClockAndConfig: true,
+		IndeterminateDispositionsOwned: true, OperatorPrincipal: "operator",
+	}); perrRel != nil {
+		t.Fatalf("ReleaseFromStopped over Dolt SQL: %v", perrRel)
+	}
+	// Term=2 write succeeds; term=1 stale write fails closed.
+	if _, perrStale := auth.Engine().SubmitRun(ctx, waitauthority.SubmitRunRequest{
+		FenceTerm: 1, Ingress: opIngress, IdempotencyKey: "k-sql-stale", RunKind: "goal", BeadID: "work-0142",
+	}); perrStale == nil {
+		t.Fatalf("stale term=1 write must fail closed over Dolt SQL")
+	}
+	if _, perrNew := auth.Engine().SubmitRun(ctx, waitauthority.SubmitRunRequest{
+		FenceTerm: 2, Ingress: opIngress, IdempotencyKey: "k-sql-term2", RunKind: "goal", BeadID: "work-0142",
+	}); perrNew != nil {
+		t.Fatalf("term=2 write over Dolt SQL failed: %v", perrNew)
+	}
+
+	// Witness quorum loss triggers SQL ROLLBACK and flips barrier to STOPPED!
+	beforeRollbacks := srv.rollbacks.Load()
+	posBefore, _ := auth.Store().QueryCommitPos(ctx)
+	witness.SetFaults(waitauthority.WitnessFaults{LoseQuorum: true})
+	_, perrLoss := auth.Engine().SubmitRun(ctx, waitauthority.SubmitRunRequest{
+		FenceTerm: 2, Ingress: opIngress, IdempotencyKey: "k-sql-loss", RunKind: "goal", BeadID: "work-0142",
+	})
+	if perrLoss == nil || perrLoss.Code != waitauthority.CodeUnavailable {
+		t.Fatalf("witness loss over Dolt SQL: expected 503 unavailable, got %v", perrLoss)
+	}
+	if srv.rollbacks.Load() <= beforeRollbacks {
+		t.Fatalf("witness loss must trigger SQL ROLLBACK")
+	}
+	posAfter, _ := auth.Store().QueryCommitPos(ctx)
+	if posAfter != posBefore || auth.Store().Snapshot().Meta.Barrier != waitauthority.BarrierStopped {
+		t.Fatalf("witness loss must keep commit_pos=%d (got %d) and flip barrier to STOPPED (got %s)", posBefore, posAfter, auth.Store().Snapshot().Meta.Barrier)
+	}
+}

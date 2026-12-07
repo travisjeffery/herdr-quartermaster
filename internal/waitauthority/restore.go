@@ -1,0 +1,426 @@
+package waitauthority
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// ReleaseRequest carries the explicit separate release-authority confirmation
+// required after continuity is proved before reopening from STOPPED.
+type ReleaseRequest struct {
+	NewFenceTerm                   uint64
+	IsolationConfirmed             bool
+	ValidClockAndConfig            bool
+	IndeterminateDispositionsOwned bool
+	OperatorPrincipal              string
+}
+
+// StoppedObservation is the non-authoritative history-only RunEnvelope emitted
+// when an installation is held in a fail-closed STOPPED barrier (Golden G2).
+type StoppedObservation struct {
+	V                   int                `json:"v"`
+	Kind                string             `json:"kind"`
+	RunID               string             `json:"run_id"`
+	RunKind             string             `json:"run_kind"`
+	Verb                string             `json:"verb,omitempty"`
+	InstallationLineage string             `json:"installation_lineage"`
+	AuthorityGrade      AuthorityGrade     `json:"authority_grade"`
+	State               RunState           `json:"state"`
+	Terminal            bool               `json:"terminal"`
+	Canceled            bool               `json:"canceled"`
+	Bead                string             `json:"bead"`
+	Wait                map[string]any     `json:"wait"`
+	Obligations         []any              `json:"obligations"`
+	Authorization       AuthorizationView  `json:"authorization"`
+	Effects             []StoppedEffectRef `json:"effects"`
+	CloseProof          any                `json:"close_proof"`
+	Result              any                `json:"result"`
+	Lineage             any                `json:"lineage"`
+	AsOf                AsOf               `json:"as_of"`
+	CreatedAt           string             `json:"created_at"`
+	UpdatedAt           string             `json:"updated_at"`
+	FinishedAt          *string            `json:"finished_at"`
+	Redactions          []string           `json:"redactions"`
+}
+
+type StoppedEffectRef struct {
+	SlotID     string           `json:"slot_id"`
+	Kind       string           `json:"kind"`
+	Target     string           `json:"target,omitempty"`
+	Head       string           `json:"head,omitempty"`
+	Attempt    int              `json:"attempt"`
+	ReceiptID  *string          `json:"receipt_id"`
+	UseUntil   *string          `json:"use_until"`
+	State      EffectState      `json:"state"`
+	Provenance EffectProvenance `json:"provenance"`
+	Evidence   any              `json:"evidence"`
+}
+
+// NewStoppedBarrierError builds the exact Golden G2 503 unavailable error.
+func NewStoppedBarrierError() *ProtocolError {
+	return newOrderedError(
+		CodeUnavailable,
+		"Installation is in fail-closed STOPPED barrier: restore continuity to independent frontier F cannot be proved.",
+		detailField{Key: "barrier_state", Val: string(BarrierStopped)},
+		detailField{Key: "uncertainty_code", Val: string(UncertaintyHistoryUnproven)},
+		detailField{Key: "authoritative_negative_allowed", Val: false},
+		detailField{Key: "new_receipts_allowed", Val: false},
+		detailField{Key: "new_close_admissions", Val: 0},
+	)
+}
+
+// EnterStoppedBarrier places the installation into fail-closed STOPPED mode
+// (used on startup, failover, restore, witness loss, or reconnect).
+func (e *Engine) EnterStoppedBarrier(ctx context.Context, code UncertaintyCode, reason string) error {
+	if code == "" {
+		code = UncertaintyHistoryUnproven
+	}
+	return e.store.RunTx(ctx, func(tx StoreTx) error {
+		m := tx.Meta()
+		m.Barrier = BarrierStopped
+		m.ContinuityProved = false
+		m.UncertaintyCode = code
+		m.UncertaintyReason = reason
+		tx.SetMeta(m)
+		return nil
+	})
+}
+
+// VerifyRestoreContinuity executes the H2 restore read-barrier and redo replay
+// verifier against the rollback-independent witness:
+//   - Always enters/remains in STOPPED until explicit separate release.
+//   - If DB is behind F with gap-free authenticated redo to F: replays original
+//     committed transactions read/repair-only (zero re-execution, zero new
+//     receipts/times/effects) and proves state root == F.
+//   - If DB matches F with matching full state root: proves continuity.
+//   - If witness quorum is lost, DB is ahead of F, redo is missing/digest-only,
+//     roots/epochs mismatch, clock rolled back, or concurrent old writers remain:
+//     holds indefinitely STOPPED and returns 503 unavailable (G2).
+func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier, *ProtocolError) {
+	now, bounded := e.clock.Now()
+	if !bounded {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "unbounded_clock")
+		return nil, NewStoppedBarrierError()
+	}
+	now = now.UTC()
+
+	if e.witness == nil {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_unavailable")
+		return nil, NewStoppedBarrierError()
+	}
+
+	var (
+		meta     InstallationMeta
+		currSnap *StateSnapshot
+	)
+	_ = e.store.RunTx(ctx, func(tx StoreTx) error {
+		meta = tx.Meta()
+		currSnap = tx.Snapshot()
+		return nil
+	})
+
+	frontier, err := e.witness.ReadBarrier(ctx, meta.InstallationID, meta.HistoryLineage)
+	if err != nil {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_read_barrier_failed")
+		return nil, NewStoppedBarrierError()
+	}
+	if !frontier.QuorumVerified || !frontier.NoConcurrentOldWriters {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_quorum_or_fencing_unverified")
+		return nil, NewStoppedBarrierError()
+	}
+	if frontier.InstallationID != meta.InstallationID || frontier.HistoryLineage != meta.HistoryLineage {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_lineage_mismatch")
+		return nil, NewStoppedBarrierError()
+	}
+	if frontier.Epoch != meta.Epoch {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_epoch_mismatch")
+		return nil, NewStoppedBarrierError()
+	}
+	if !frontier.TimeHighWater.IsZero() && now.Before(frontier.TimeHighWater) {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "clock_rollback_below_witness_high_water")
+		return nil, NewStoppedBarrierError()
+	}
+	// DB ahead of attested frontier F MUST fail closed (never promote DB).
+	if meta.CommitPos > frontier.FrontierPos {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "db_ahead_of_attested_frontier")
+		return nil, NewStoppedBarrierError()
+	}
+
+	currRoot := ComputeStateRoot(currSnap)
+
+	if meta.CommitPos == frontier.FrontierPos {
+		if currRoot != frontier.FrontierStateRoot {
+			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "state_root_mismatch_at_frontier")
+			return nil, NewStoppedBarrierError()
+		}
+		if err := e.store.RunTx(ctx, func(tx StoreTx) error {
+			m := tx.Meta()
+			m.Barrier = BarrierStopped
+			m.ContinuityProved = true
+			m.UncertaintyCode = ""
+			m.UncertaintyReason = ""
+			if frontier.FenceTerm > m.FenceTerm {
+				m.FenceTerm = frontier.FenceTerm
+			}
+			if frontier.TimeHighWater.After(m.LastTimeHighWater) {
+				m.LastTimeHighWater = frontier.TimeHighWater
+			}
+			tx.SetMeta(m)
+			return nil
+		}); err != nil {
+			return nil, NewStoppedBarrierError()
+		}
+		return &frontier, nil
+	}
+
+	// DB is behind F: verify starting state root and gap-free replayable redo
+	// chain from meta.CommitPos + 1 through frontier.FrontierPos.
+	if meta.CommitPos < frontier.CheckpointPos {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "db_behind_retained_checkpoint")
+		return nil, NewStoppedBarrierError()
+	}
+	expectedStartRoot := frontier.CheckpointRoot
+	if meta.CommitPos > frontier.CheckpointPos {
+		found := false
+		for _, entry := range frontier.RedoEntries {
+			if entry.CommitPos == meta.CommitPos {
+				expectedStartRoot = entry.NewStateRoot
+				found = true
+				break
+			}
+		}
+		if !found {
+			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "missing_base_commit_in_witness")
+			return nil, NewStoppedBarrierError()
+		}
+	}
+	if currRoot != expectedStartRoot {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "restored_snapshot_root_mismatch")
+		return nil, NewStoppedBarrierError()
+	}
+
+	// Replay gap-free entries strictly read/repair-only (no re-execution, no new receipts).
+	prevRoot := currRoot
+	var replayedSnap *StateSnapshot
+	for pos := meta.CommitPos + 1; pos <= frontier.FrontierPos; pos++ {
+		var matched *WitnessCommitRecord
+		for i := range frontier.RedoEntries {
+			if frontier.RedoEntries[i].CommitPos == pos {
+				matched = &frontier.RedoEntries[i]
+				break
+			}
+		}
+		if matched == nil || len(matched.RedoSnapshotJSON) == 0 {
+			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, fmt.Sprintf("missing_replayable_redo_at_pos_%d", pos))
+			return nil, NewStoppedBarrierError()
+		}
+		if matched.Epoch != meta.Epoch || matched.PrevStateRoot != prevRoot {
+			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, fmt.Sprintf("broken_redo_chain_at_pos_%d", pos))
+			return nil, NewStoppedBarrierError()
+		}
+		snap, err := UnmarshalSnapshot(matched.RedoSnapshotJSON)
+		if err != nil {
+			_ = e.EnterStoppedBarrier(ctx, UncertaintyCorruptRecord, fmt.Sprintf("corrupt_redo_payload_at_pos_%d", pos))
+			return nil, NewStoppedBarrierError()
+		}
+		if ComputeStateRoot(snap) != matched.NewStateRoot {
+			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, fmt.Sprintf("redo_root_verification_failed_at_pos_%d", pos))
+			return nil, NewStoppedBarrierError()
+		}
+		prevRoot = matched.NewStateRoot
+		replayedSnap = snap
+	}
+
+	if replayedSnap == nil || prevRoot != frontier.FrontierStateRoot {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "final_replayed_root_mismatch")
+		return nil, NewStoppedBarrierError()
+	}
+
+	// Commit reconstructed state while staying STOPPED until explicit release.
+	if err := e.store.RunTx(ctx, func(tx StoreTx) error {
+		replayedSnap.Meta.Barrier = BarrierStopped
+		replayedSnap.Meta.ContinuityProved = true
+		replayedSnap.Meta.UncertaintyCode = ""
+		replayedSnap.Meta.UncertaintyReason = ""
+		if frontier.FenceTerm > replayedSnap.Meta.FenceTerm {
+			replayedSnap.Meta.FenceTerm = frontier.FenceTerm
+		}
+		if frontier.TimeHighWater.After(replayedSnap.Meta.LastTimeHighWater) {
+			replayedSnap.Meta.LastTimeHighWater = frontier.TimeHighWater
+		}
+		tx.ReplaceSnapshot(replayedSnap)
+		return nil
+	}); err != nil {
+		return nil, NewStoppedBarrierError()
+	}
+	return &frontier, nil
+}
+
+// ReleaseFromStopped performs the explicit separate release transition opening
+// the same logical history under a strictly higher monotone fence term once
+// continuity, isolation, clock/config validity, and indeterminate dispositions
+// are all confirmed.
+func (e *Engine) ReleaseFromStopped(ctx context.Context, req ReleaseRequest) *ProtocolError {
+	now, bounded := e.clock.Now()
+	if !bounded {
+		return NewStoppedBarrierError()
+	}
+	now = now.UTC()
+
+	var outErr *ProtocolError
+	err := e.store.RunTx(ctx, func(tx StoreTx) error {
+		m := tx.Meta()
+		if !m.ContinuityProved {
+			outErr = NewStoppedBarrierError()
+			return outErr
+		}
+		if !req.IsolationConfirmed || !req.ValidClockAndConfig || !req.IndeterminateDispositionsOwned {
+			outErr = NewStoppedBarrierError()
+			return outErr
+		}
+		if req.NewFenceTerm <= m.FenceTerm {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":             "fence_term_must_advance",
+				"current_fence_term": m.FenceTerm,
+				"requested_term":     req.NewFenceTerm,
+			}, "Release requires a strictly higher monotone fence term.")
+			return outErr
+		}
+		if !m.LastTimeHighWater.IsZero() && now.Before(m.LastTimeHighWater) {
+			outErr = NewStoppedBarrierError()
+			return outErr
+		}
+		m.FenceTerm = req.NewFenceTerm
+		m.Barrier = BarrierActive
+		m.UncertaintyCode = ""
+		m.UncertaintyReason = ""
+		tx.SetMeta(m)
+		tx.AppendAudit(AuditEntry{
+			CommitPos:  m.CommitPos + 1,
+			Operation:  "barrier.release",
+			Actor:      req.OperatorPrincipal,
+			ObjectID:   m.InstallationID,
+			Outcome:    "active",
+			RecordedAt: now,
+		})
+		if perr := e.sealTxWithWitness(ctx, tx, now, "barrier.release"); perr != nil {
+			outErr = perr
+			return perr
+		}
+		return nil
+	})
+	return e.finalizeTxErr(ctx, outErr, err)
+}
+
+// ObserveInStoppedBarrier returns a non-authoritative history-only observation
+// (matching Golden G2 Block 2) when the installation is in a STOPPED barrier.
+func (e *Engine) ObserveInStoppedBarrier(ctx context.Context, runID, cursorPos string) (*StoppedObservation, *ProtocolError) {
+	now, _ := e.clock.Now()
+	var obs *StoppedObservation
+	_ = e.store.RunTx(ctx, func(tx StoreTx) error {
+		m := tx.Meta()
+		snap := tx.Snapshot()
+		var target *TargetRecord
+		for _, t := range snap.Targets {
+			if t.RunID == runID {
+				target = t
+				break
+			}
+		}
+		if target == nil {
+			// Even if absent in local snapshot, NEVER emit authoritative negative
+			// while STOPPED; return uncertain unknown observation.
+			obs = &StoppedObservation{
+				V:                   ProtocolVersion,
+				Kind:                "run",
+				RunID:               runID,
+				RunKind:             "verb",
+				InstallationLineage: m.HistoryLineage,
+				AuthorityGrade:      AuthorityGradeAuthoritativeV2,
+				State:               RunStateUnknown,
+				Terminal:            false,
+				Canceled:            false,
+				Wait:                map[string]any{"kind": string(WaitKindUnknown)},
+				Obligations:         []any{},
+				Authorization: AuthorizationView{
+					Status:          AuthStatusUnknown,
+					Mode:            AuthModeUnknown,
+					EvaluationState: EvalNotApplicable,
+					Holds:           []string{string(UncertaintyHistoryUnproven)},
+				},
+				Effects: []StoppedEffectRef{},
+				AsOf: AsOf{
+					Store:         AsOfAuthoritative,
+					Position:      cursorPos,
+					Quality:       QualityUnproven,
+					ObservedAt:    now.UTC().Format(time.RFC3339),
+					Authoritative: false,
+					Uncertainty: &Uncertainty{
+						Code:                         UncertaintyHistoryUnproven,
+						AuthoritativeNegativeAllowed: false,
+						Reason:                       "witness_frontier_unverified_after_restore",
+					},
+				},
+				CreatedAt:  now.UTC().Format(time.RFC3339),
+				UpdatedAt:  now.UTC().Format(time.RFC3339),
+				Redactions: []string{"tap_tokens", "host_paths"},
+			}
+			return nil
+		}
+		effects := make([]StoppedEffectRef, 0)
+		for _, slot := range tx.ListEffectSlotsForTarget(target.TargetID) {
+			effects = append(effects, StoppedEffectRef{
+				SlotID:     slot.SlotID,
+				Kind:       slot.Kind,
+				Target:     slot.Target,
+				Head:       slot.HeadSHA,
+				Attempt:    slot.Attempt,
+				ReceiptID:  nil,
+				UseUntil:   nil,
+				State:      EffectUnknown,
+				Provenance: EffectProvAuthoritativeV2,
+				Evidence:   nil,
+			})
+		}
+		obs = &StoppedObservation{
+			V:                   ProtocolVersion,
+			Kind:                "run",
+			RunID:               target.RunID,
+			RunKind:             target.RunKind,
+			Verb:                target.Verb,
+			InstallationLineage: m.HistoryLineage,
+			AuthorityGrade:      AuthorityGradeAuthoritativeV2,
+			State:               RunStateUnknown,
+			Terminal:            false,
+			Canceled:            false,
+			Bead:                target.BeadID,
+			Wait:                map[string]any{"kind": string(WaitKindUnknown)},
+			Obligations:         []any{},
+			Authorization: AuthorizationView{
+				Status:          AuthStatusUnknown,
+				Mode:            AuthModeUnknown,
+				EvaluationState: EvalNotApplicable,
+				Holds:           []string{string(UncertaintyHistoryUnproven)},
+			},
+			Effects: effects,
+			AsOf: AsOf{
+				Store:         AsOfAuthoritative,
+				Position:      cursorPos,
+				Quality:       QualityUnproven,
+				ObservedAt:    now.UTC().Format(time.RFC3339),
+				Authoritative: false,
+				Uncertainty: &Uncertainty{
+					Code:                         UncertaintyHistoryUnproven,
+					AuthoritativeNegativeAllowed: false,
+					Reason:                       "witness_frontier_unverified_after_restore",
+				},
+			},
+			CreatedAt:  target.CreatedAt.UTC().Format(time.RFC3339),
+			UpdatedAt:  target.UpdatedAt.UTC().Format(time.RFC3339),
+			Redactions: []string{"tap_tokens", "host_paths"},
+		}
+		return nil
+	})
+	return obs, nil
+}
