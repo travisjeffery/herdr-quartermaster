@@ -165,6 +165,9 @@ func decodeWorkCancelDisposition(raw any) (*WorkCancelDisposition, error) {
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(cancelID) == "" || cancelID != strings.TrimSpace(cancelID) {
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "cancel.cancel_id"}, "cancel.cancel_id must be a non-empty, unpadded string")
+	}
 	targetKind, err := requireStringField(cObj, "target_kind", "cancel")
 	if err != nil {
 		return nil, err
@@ -178,9 +181,15 @@ func decodeWorkCancelDisposition(raw any) (*WorkCancelDisposition, error) {
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(targetID) == "" || targetID != strings.TrimSpace(targetID) {
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "cancel.target_id"}, "cancel.target_id must be a non-empty, unpadded string")
+	}
 	slotID, err := optionalStringField(cObj, "slot_id", "cancel")
 	if err != nil {
 		return nil, err
+	}
+	if _, hasSlot := cObj["slot_id"]; hasSlot && (strings.TrimSpace(slotID) == "" || slotID != strings.TrimSpace(slotID)) {
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "cancel.slot_id"}, "cancel.slot_id must be non-empty and unpadded when present")
 	}
 	disposition, err := requireStringField(cObj, "disposition", "cancel")
 	if err != nil {

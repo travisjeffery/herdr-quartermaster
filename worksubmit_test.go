@@ -2384,4 +2384,30 @@ func TestT3_AdmissionEnvelopeCancelDispositionRoundTripAndStrictRejections(t *te
 	} else {
 		assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
 	}
+
+	// Reject empty, whitespace-only, or padded cancel_id, target_id, and slot_id.
+	for _, tc := range []struct {
+		name string
+		old  string
+		rep  string
+	}{
+		{"empty cancel_id", `"cancel_id": "cnl-112233445566"`, `"cancel_id": ""`},
+		{"whitespace cancel_id", `"cancel_id": "cnl-112233445566"`, `"cancel_id": "   "`},
+		{"padded cancel_id", `"cancel_id": "cnl-112233445566"`, `"cancel_id": " cnl-112233445566 "`},
+		{"empty target_id", `"target_id": "run-a-1960e5d726649a4b24f6320e4451a295"`, `"target_id": ""`},
+		{"whitespace target_id", `"target_id": "run-a-1960e5d726649a4b24f6320e4451a295"`, `"target_id": " \t "`},
+		{"padded target_id", `"target_id": "run-a-1960e5d726649a4b24f6320e4451a295"`, `"target_id": " run-a-1960e5d726649a4b24f6320e4451a295 "`},
+		{"empty slot_id", `"slot_id": "slot-1"`, `"slot_id": ""`},
+		{"whitespace slot_id", `"slot_id": "slot-1"`, `"slot_id": "   "`},
+		{"padded slot_id", `"slot_id": "slot-1"`, `"slot_id": " slot-1 "`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := strings.Replace(cancelJSON, tc.old, tc.rep, 1)
+			if _, err := DecodeWorkAdmissionEnvelopeJSON([]byte(bad)); err == nil {
+				t.Fatalf("%s: expected error", tc.name)
+			} else {
+				assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+			}
+		})
+	}
 }
