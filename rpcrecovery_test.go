@@ -207,11 +207,28 @@ func TestRPCResumeRefusesSuspendingAndMismatchedSuspendMetadata(t *testing.T) {
 					SessionID:        "actual-pi-id",
 					SessionPath:      filepath.Join(rpcDir("b-1"), "sessions", "other-session.jsonl"),
 					WaitQuestionHash: "abcd1234",
+					StopGeneration:   "gen-1",
 				}); err != nil {
 					t.Fatal(err)
 				}
 			},
 			wantErr: "does not match suspend metadata",
+		},
+		{
+			name: "missing-stop-generation",
+			mutate: func(t *testing.T, sessionPath string) {
+				if err := writeTestJSON(rpcSuspendPath("b-1"), rpcSuspendRecord{
+					Version:          rpcSuspendVersion,
+					State:            rpcSuspendStateSuspended,
+					BeadID:           "b-1",
+					SessionID:        "actual-pi-id",
+					SessionPath:      sessionPath,
+					WaitQuestionHash: "abcd1234",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "corrupt or incomplete suspend metadata",
 		},
 		{
 			name: "non-graceful-stop-checkpoint",

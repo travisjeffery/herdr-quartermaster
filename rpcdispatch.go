@@ -307,14 +307,21 @@ func rpcResume(cfg Config, id, by string) (string, error) {
 	if err = rpcCleanupBarrier(id); err != nil {
 		return "", err
 	}
+	suspendLock, err := rpcAcquireSuspendLock(id)
+	if err != nil {
+		return "", err
+	}
+	defer suspendLock.Close()
 	if susp, ok, sErr := rpcLoadSuspend(id); sErr != nil {
 		return "", sErr
 	} else if ok {
-		if susp.State == rpcSuspendStateSuspending {
+		switch susp.State {
+		case rpcSuspendStateSuspending:
 			return "", errors.New("hibernation did not complete; inspect suspend.json and status.json before resuming")
-		}
-		if susp.State == rpcSuspendStateSuspended && (b.Status == StatusNeedsMe || hasPendingRun(b.Notes)) {
-			return "", fmt.Errorf("worker is suspended at a needs_me wait boundary [%s]; resolve the wait or use rpc wake once the matching answer receipt lands", susp.WaitQuestionHash)
+		case rpcSuspendStateResuming:
+			return "", errors.New("wake/resume already in progress or interrupted; reconcile with rpc wake or inspect suspend.json and requests/")
+		case rpcSuspendStateSuspended:
+			return "", fmt.Errorf("worker is suspended at a needs_me wait boundary [%s]; use quartermaster rpc wake %s once a matching answer receipt lands", susp.WaitQuestionHash, id)
 		}
 	}
 	auto, err := cfg.enforce(b, "resume", by)
@@ -443,7 +450,7 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 				return err
 			}
 			if susp, ok, sErr := rpcLoadSuspend(id); sErr == nil && ok && susp.State == rpcSuspendStateSuspended &&
-				st.Phase == "stopped" && st.ChildPID == 0 && st.SessionID == susp.SessionID && st.SessionFile == susp.SessionPath && rpcLeaseFree(id) {
+				st.Phase == "stopped" && st.GracefulStopRequested && st.ChildPID == 0 && st.SessionID == susp.SessionID && st.SessionFile == susp.SessionPath && rpcLeaseFree(id) {
 				st.Phase = "suspended"
 				st.Error = ""
 				st.Suspended = susp.summary()

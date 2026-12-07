@@ -1647,3 +1647,507 @@ func TestRPCSuspendNoEscalationSource(t *testing.T) {
 		t.Fatal(violation)
 	}
 }
+
+func TestRPCSuspendReviewRegressions(t *testing.T) {
+	t.Run("expired-snapshot-receipt-cannot-be-bypassed-by-tampered-inbox-copy", func(t *testing.T) {
+		launch := fixtureSupervisor(t)
+		cmd := launch()
+		baseNow := time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC)
+		auth := newSuspendAuthorityHarness(t, baseNow, "b-1")
+		ttl := int64(300)
+		dig := waitauthority.SHA256Digest([]byte("expiry-bypass-test"))
+		dec := auth.publishDecision(t, "b-1", "dec-121212121212", 1, dig, true, true, 8, &ttl)
+		bead := Bead{ID: "b-1", Status: StatusNeedsMe, Notes: "CRITICAL: Prod\nQUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 8 — prod"}
+		env := rpcSuspendEnv{
+			Cfg:               Config{Operator: "alice"},
+			Show:              func(string) (Bead, error) { return bead, nil },
+			Start:             func(string) error { launch(); return nil },
+			Now:               auth.now,
+			Timeout:           5 * time.Second,
+			AuthoritySnapshot: func() *waitauthority.StateSnapshot { return auth.store.Snapshot() },
+		}
+		if _, err := rpcSuspend(env, "b-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Commit valid receipt with UseUntil = baseNow + 6m, then advance clock past expiry.
+		auth.clock.Set(baseNow.Add(time.Minute))
+		rcpt := auth.answerDecisionAsOperator(t, dec, "option", "opt-1", nil)
+		auth.clock.Set(rcpt.UseUntil.Add(time.Second))
+
+		// Drop tampered copies in inbox/receipts/: one with nil UseUntil, one with future UseUntil.
+		nilCopy := *rcpt
+		nilCopy.UseUntil = nil
+		if _, err := rpcWriteInboxReceipt(env.receiptsDir(), rpcInboxReceiptEnvelope{Kind: "decision_receipt", BeadID: "b-1", Receipt: &nilCopy}); err != nil {
+			t.Fatal(err)
+		}
+		futureCopy := *rcpt
+		future := rcpt.UseUntil.Add(time.Hour)
+		futureCopy.UseUntil = &future
+		if _, err := rpcWriteInboxReceipt(env.receiptsDir(), rpcInboxReceiptEnvelope{Kind: "decision_receipt", BeadID: "b-1", Receipt: &futureCopy}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, _, err := rpcWakeFromInbox(env, "b-1"); err == nil || !strings.Contains(err.Error(), "expired") {
+			t.Fatalf("tampered inbox copy bypassed expired snapshot receipt: %v", err)
+		}
+		if _, _, err := rpcWakeWithReceipt(env, "b-1", rpcWaitReceipt{AuthorityReceipt: &nilCopy}); err == nil || !strings.Contains(err.Error(), "does not match authoritative snapshot") {
+			t.Fatalf("nil UseUntil copy matched snapshot: %v", err)
+		}
+		if _, _, err := rpcWakeWithReceipt(env, "b-1", rpcWaitReceipt{AuthorityReceipt: &futureCopy}); err == nil || !strings.Contains(err.Error(), "does not match authoritative snapshot") {
+			t.Fatalf("future UseUntil copy matched snapshot: %v", err)
+		}
+		if !rpcLeaseFree("b-1") {
+			t.Fatal("expired receipt woke worker")
+		}
+	})
+
+	t.Run("repeated-identical-run-and-question-cycles-and-stale-journal-isolation", func(t *testing.T) {
+		launch := fixtureSupervisor(t)
+		cmd := launch()
+		now := time.Date(2026, 12, 7, 17, 0, 0, 0, time.UTC)
+		notes := "RUN: make login\nNeed interactive login"
+		bead := Bead{ID: "b-1", Status: StatusNeedsMe, Notes: notes}
+		var journal []journalRecord
+		env := rpcSuspendEnv{
+			Cfg:         Config{Operator: "alice"},
+			Show:        func(string) (Bead, error) { return bead, nil },
+			Start:       func(string) error { launch(); return nil },
+			Now:         func() time.Time { return now },
+			Timeout:     5 * time.Second,
+			ReadJournal: func(time.Time) ([]journalRecord, error) { return journal, nil },
+		}
+
+		// Cycle 1: suspend RUN: make login, record RAN:, wake -> 1 prompt.
+		rec1, err := rpcSuspend(env, "b-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+		bead.Status = StatusInProgress
+		bead.Notes = notes + "\nRAN: make login → ok"
+		resumed1, woke1, err := rpcWakeFromInbox(env, "b-1")
+		if err != nil || !woke1 {
+			t.Fatalf("cycle 1 wake: woke=%v err=%v", woke1, err)
+		}
+		waitRPC(t, func() bool {
+			_, _, settled := countRPCEvents(t, "b-1")
+			return settled == 1
+		})
+
+		// Cycle 2: identical RUN: make login suspended again!
+		now = now.Add(2 * time.Minute)
+		bead.Status = StatusNeedsMe
+		bead.Notes += "\nRUN: make login\nNeed interactive login"
+		rec2, err := rpcSuspend(env, "b-1")
+		if err != nil {
+			t.Fatalf("cycle 2 suspend: %v", err)
+		}
+		if rec2.StopGeneration == rec1.StopGeneration {
+			t.Fatal("cycle 2 reused cycle 1 stop generation")
+		}
+		// Flipping status without a NEW RAN: after WaitNoteLineCount MUST refuse (Cycle 1 RAN: must not satisfy Cycle 2).
+		bead.Status = StatusInProgress
+		if _, _, err := rpcWakeFromInbox(env, "b-1"); err == nil {
+			t.Fatal("stale cycle 1 RAN: satisfied cycle 2")
+		}
+		// Identical RAN: line appended after Cycle 2 wait -> MUST mint a NEW wake request ID and deliver prompt #2!
+		now = now.Add(time.Minute)
+		bead.Notes += "\nRAN: make login → ok"
+		resumed2, woke2, err := rpcWakeFromInbox(env, "b-1")
+		if err != nil || !woke2 {
+			t.Fatalf("cycle 2 wake failed: woke=%v err=%v", woke2, err)
+		}
+		if resumed2.ResumeRequestID == resumed1.ResumeRequestID {
+			t.Fatalf("cycle 2 collided with cycle 1 request id %s", resumed2.ResumeRequestID)
+		}
+		waitRPC(t, func() bool {
+			_, _, settled := countRPCEvents(t, "b-1")
+			return settled == 2
+		})
+		if prompts, _, settled := countRPCEvents(t, "b-1"); prompts != 2 || settled != 2 {
+			t.Fatalf("cycle 2 skipped delivery: prompts=%d settled=%d", prompts, settled)
+		}
+
+		// Cycle 3 (QUESTION): test pre-existing request receipt refusal + stale journal/inbox isolation.
+		qNotes := "CRITICAL: Rotate key\nQUESTION: Rotate now?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 8 — prod"
+		q, _ := parseNeedsMeQuestion(qNotes)
+		cycle1Ans := fmt.Sprintf("NEEDS_ME ANSWERED: 1 Yes [%s] by alice via tap", q.Hash)
+		// Record an old pre-suspension operator answer in journal AND earlier in notes.
+		journal = append(journal, journalRecord{At: now, Kind: journalNeedsMe, Bead: "b-1", Text: cycle1Ans})
+		now = now.Add(2 * time.Minute)
+		bead.Status = StatusNeedsMe
+		bead.Notes = bead.Notes + "\n" + qNotes + "\n" + cycle1Ans + "\n" + qNotes
+		rec3, err := rpcSuspend(env, "b-1")
+		if err != nil {
+			t.Fatalf("cycle 3 suspend: %v", err)
+		}
+
+		// Stale journal + earlier Cycle 1 note MUST NOT wake Cycle 3 when bead has only a non-operator spoof after Cycle 3!
+		now = now.Add(time.Minute)
+		bead.Status = StatusInProgress
+		spoof := fmt.Sprintf("NEEDS_ME ANSWERED: 1 Yes [%s] by coordinator via job 9999 — approved by alice", q.Hash)
+		bead.Notes = bead.Notes + "\n" + spoof
+		// Also drop a conflicting inbox file with the old operator answer -> MUST be refused because live bead note does not corroborate it!
+		if _, err := rpcWriteInboxReceipt(env.receiptsDir(), rpcInboxReceiptEnvelope{
+			Kind:             "needs_me_answered",
+			BeadID:           "b-1",
+			WaitQuestionHash: q.Hash,
+			AnswerText:       cycle1Ans,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := rpcWakeFromInbox(env, "b-1"); err == nil {
+			t.Fatal("stale journal or uncorroborated inbox file bypassed cycle 3 CRITICAL gate")
+		}
+
+		// Even with a valid operator answer on live bead, a pre-existing request receipt before suspended -> resuming MUST fail closed!
+		realCycle3 := fmt.Sprintf("NEEDS_ME ANSWERED: 2 No [%s] by alice via tap", q.Hash)
+		bead.Notes = bead.Notes + "\n" + realCycle3
+		expectedHash := fmt.Sprintf("%x", rpcSum256("legacy|b-1|"+rec3.StopGeneration+"|"+q.Hash+"|"+realCycle3))
+		expectedReqID := rpcWakeRequestID("b-1", rec3.StopGeneration, q.Hash, "ans-"+expectedHash[:16])
+		preExistPath := filepath.Join(rpcDir("b-1"), "requests", expectedReqID+".json")
+		if err := writeTestJSON(preExistPath, rpcReceipt{ID: expectedReqID, Operation: "prompt", State: "accepted", Hash: "already-there"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := rpcWakeFromInbox(env, "b-1"); err == nil || !strings.Contains(err.Error(), "pre-existing wake prompt receipt") {
+			t.Fatalf("expected pre-existing receipt refusal on suspended -> resuming, got %v", err)
+		}
+		_ = os.Remove(preExistPath)
+
+		// Now wake Cycle 3 cleanly -> delivers prompt #3!
+		if _, woke3, err := rpcWakeFromInbox(env, "b-1"); err != nil || !woke3 {
+			t.Fatalf("cycle 3 clean wake failed: woke=%v err=%v", woke3, err)
+		}
+		waitRPC(t, func() bool {
+			_, _, settled := countRPCEvents(t, "b-1")
+			return settled == 3
+		})
+	})
+
+	t.Run("rpcResume-serializes-and-refuses-suspended-and-resuming", func(t *testing.T) {
+		launch := fixtureSupervisor(t)
+		cmd := launch()
+		qNotes := "QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 4 — merge"
+		q, _ := parseNeedsMeQuestion(qNotes)
+		bead := Bead{ID: "b-1", Status: StatusNeedsMe, Notes: qNotes}
+		env := rpcSuspendEnv{
+			Cfg:     Config{Operator: "alice"},
+			Show:    func(string) (Bead, error) { return bead, nil },
+			Start:   func(string) error { launch(); return nil },
+			Timeout: 5 * time.Second,
+		}
+		susp, err := rpcSuspend(env, "b-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Write fixture bd returning in_progress JSON array so rpcResume reaches its suspend guard even when bead left needs_me.
+		bdScript := "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"b-1\",\"status\":\"in_progress\",\"notes\":\"done\"}]'\n"
+		if err := os.WriteFile(filepath.Join(stateDir(), "bin", "bd"), []byte(bdScript), 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Suspended state -> rpcResume MUST refuse and direct to rpc wake (never leaving suspend.json stuck while live).
+		if _, err := rpcResume(Config{Operator: "alice"}, "b-1", "alice"); err == nil || !strings.Contains(err.Error(), "rpc wake") {
+			t.Fatalf("expected rpcResume refusal while suspended, got %v", err)
+		}
+		if !rpcLeaseFree("b-1") {
+			t.Fatal("rpcResume started supervisor while suspended")
+		}
+
+		// 2. Resuming state -> rpcResume MUST refuse.
+		resuming := *susp
+		resuming.State = rpcSuspendStateResuming
+		resuming.ReceiptID = "ans-1"
+		resuming.ResumeRequestID = "wake-1"
+		if err := rpcSave(rpcSuspendPath("b-1"), resuming); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rpcResume(Config{Operator: "alice"}, "b-1", "alice"); err == nil || !strings.Contains(err.Error(), "wake/resume already in progress") {
+			t.Fatalf("expected rpcResume refusal while resuming, got %v", err)
+		}
+
+		// 3. Held suspend.lock -> rpcResume MUST fail on lock serialization.
+		lock, err := rpcAcquireSuspendLock("b-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rpcResume(Config{Operator: "alice"}, "b-1", "alice"); err == nil || !strings.Contains(err.Error(), "suspend/wake operation in progress") {
+			_ = lock.Close()
+			t.Fatalf("expected rpcResume lock refusal, got %v", err)
+		}
+		_ = lock.Close()
+
+		// 4. Verify rpc status does NOT report "suspended" when GracefulStopRequested is false.
+		if err := rpcSave(rpcSuspendPath("b-1"), *susp); err != nil {
+			t.Fatal(err)
+		}
+		var saved rpcStatus
+		if err := rpcLoad(filepath.Join(rpcDir("b-1"), "status.json"), &saved); err != nil {
+			t.Fatal(err)
+		}
+		saved.GracefulStopRequested = false
+		if err := rpcSave(filepath.Join(rpcDir("b-1"), "status.json"), saved); err != nil {
+			t.Fatal(err)
+		}
+		var statusBuf bytes.Buffer
+		if err := rpcCmd(Config{}, []string{"status", "b-1"}, "", &statusBuf); err != nil {
+			t.Fatal(err)
+		}
+		var stReply rpcReply
+		if err := json.Unmarshal(statusBuf.Bytes(), &stReply); err != nil {
+			t.Fatal(err)
+		}
+		if stReply.Status.Phase == "suspended" {
+			t.Fatalf("rpc status reported suspended without GracefulStopRequested=true: %+v", stReply.Status)
+		}
+		_ = q
+	})
+
+	t.Run("multi-obligation-branch-a-requires-snapshot-and-legacy-refuses-unbound-authority-receipt", func(t *testing.T) {
+		launch := fixtureSupervisor(t)
+		cmd := launch()
+		baseNow := time.Date(2026, 12, 7, 18, 0, 0, 0, time.UTC)
+		auth := newSuspendAuthorityHarness(t, baseNow, "b-1")
+		ttl := int64(600)
+		dig := waitauthority.SHA256Digest([]byte("multi-obl-decision"))
+		dec := auth.publishDecision(t, "b-1", "dec-343434343434", 1, dig, true, true, 8, &ttl)
+		cmdDig1 := waitauthority.SHA256Digest([]byte("cmd-1"))
+		cmdDig2 := waitauthority.SHA256Digest([]byte("cmd-2"))
+		outDig1 := waitauthority.SHA256Digest([]byte("out-1"))
+		outDig2 := waitauthority.SHA256Digest([]byte("out-2"))
+		_ = auth.registerAndResolveObligation(t, "b-1", "obl-111111111111", cmdDig1, outDig1, false)
+		_ = auth.registerAndResolveObligation(t, "b-1", "obl-222222222222", cmdDig2, outDig2, false)
+
+		bead := Bead{ID: "b-1", Status: StatusNeedsMe, Notes: "CRITICAL: Two commands\nRUN: cmd-1\nRUN: cmd-2"}
+		env := rpcSuspendEnv{
+			Cfg:               Config{Operator: "alice"},
+			Show:              func(string) (Bead, error) { return bead, nil },
+			Start:             func(string) error { launch(); return nil },
+			Now:               auth.now,
+			Timeout:           5 * time.Second,
+			AuthoritySnapshot: func() *waitauthority.StateSnapshot { return auth.store.Snapshot() },
+		}
+		susp, err := rpcSuspend(env, "b-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if len(susp.ObligationIDs) != 2 {
+			t.Fatalf("expected 2 tracked obligations, got %v", susp.ObligationIDs)
+		}
+
+		// With snap==nil, supplying decision receipt + only 1 resolved obligation MUST fail closed!
+		opt1 := "opt-1"
+		fakeDecRcpt := &waitauthority.ReceiptRecord{
+			ReceiptID:          "rcpt-111122223333",
+			InstallationID:     auth.installID,
+			HistoryLineage:     auth.installID,
+			Epoch:              1,
+			DecisionID:         dec.DecisionID,
+			Rev:                dec.Rev,
+			BeadID:             "b-1",
+			BeadIncarnation:    1,
+			TargetRef:          dec.TargetRef,
+			AuthDigest:         dig,
+			Disposition:        "answer",
+			ChoiceTag:          "option",
+			OptionID:           &opt1,
+			OptionOrTextDigest: &opt1,
+			AuthMode:           waitauthority.AuthModeHumanReceipt,
+			Chooser: waitauthority.Actor{
+				Kind:        "human",
+				Name:        "alice",
+				Attestation: waitauthority.Attestation{Level: waitauthority.AttestOperatorCapability, Via: waitauthority.ViaOperatorSigner},
+			},
+		}
+		resolvedOne := &waitauthority.ObligationRecord{
+			ObligationID:          "obl-111111111111",
+			Version:               1,
+			BeadID:                "b-1",
+			BeadIncarnation:       1,
+			State:                 waitauthority.ObligationResolved,
+			CommandDigest:         cmdDig1,
+			ReportedOutcomeDigest: outDig1,
+			Reporter: &waitauthority.Actor{
+				Kind:        "human",
+				Name:        "alice",
+				Attestation: waitauthority.Attestation{Level: waitauthority.AttestOperatorCapability, Via: waitauthority.ViaOperatorSigner},
+			},
+		}
+		cleanBead := Bead{ID: "b-1", Status: StatusInProgress, Notes: "RAN: cmd-1 → ok"}
+		if _, err := rpcValidateWaitReceipt(env, *susp, cleanBead, nil, rpcWaitReceipt{
+			AuthorityReceipt:    fakeDecRcpt,
+			AuthorityObligation: resolvedOne,
+		}, baseNow.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "multi-obligation wait") {
+			t.Fatalf("multi-obligation wait bypassed with 1 obligation under snap==nil: %v", err)
+		}
+
+		// Legacy Branch C MUST refuse unbound AuthorityReceipt (even with StatusNeedsMe + answer boundary).
+		legacySusp := *susp
+		legacySusp.DecisionID = ""
+		legacySusp.DecisionRev = 0
+		legacySusp.AuthDigest = ""
+		legacySusp.ObligationIDs = nil
+		legacySusp.PendingRun = false
+		legacySusp.WaitKind = rpcWaitKindQuestion
+		legacySusp.WaitQuestionHash = "deadbeef"
+		forgedLegacyRcpt := *fakeDecRcpt
+		forgedLegacyRcpt.AuthDigest = "deadbeef"
+		needsMeBoundaryBead := Bead{ID: "b-1", Status: StatusNeedsMe, Notes: "CRITICAL: Prod\nDONE: filler"}
+		if _, err := rpcValidateWaitReceipt(env, legacySusp, needsMeBoundaryBead, nil, rpcWaitReceipt{
+			AuthorityReceipt: &forgedLegacyRcpt,
+		}, baseNow.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "unbound authority receipt") {
+			t.Fatalf("legacy wait accepted unbound AuthorityReceipt: %v", err)
+		}
+
+		// Non-blocking checks: snap.Meta lineage/epoch drift on obligation-only wait, empty TargetRef,
+		// dial_auto with non-option ChoiceTag, AuthModeLegacyParkedAnswer on V2-Auth, and exact archive token matching.
+		oblSusp := *susp
+		oblSusp.DecisionID = ""
+		oblSusp.DecisionRev = 0
+		oblSusp.AuthDigest = ""
+		oblSusp.WaitKind = rpcWaitKindRunCommand
+		oblSusp.ObligationIDs = []string{"obl-111111111111"}
+		driftedSnap := auth.store.Snapshot()
+		driftedSnap.Meta.Epoch = 99
+		if _, err := rpcValidateWaitReceipt(env, oblSusp, cleanBead, driftedSnap, rpcWaitReceipt{}, baseNow.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "authority epoch") {
+			t.Fatalf("expected epoch drift refusal on obligation wait, got %v", err)
+		}
+
+		// Tampered caller-supplied AuthorityObligation MUST be rejected even when snap != nil has the resolved obligation.
+		tamperedSnap := auth.store.Snapshot()
+		tamperedSnap.Obligations["obl-111111111111"].State = waitauthority.ObligationResolved
+		tamperedSnap.Obligations["obl-111111111111"].ReportedOutcomeDigest = outDig1
+		tamperedSnap.Obligations["obl-111111111111"].Reporter = resolvedOne.Reporter
+		delete(tamperedSnap.Obligations, "obl-222222222222")
+		delete(tamperedSnap.Decisions, waitauthority.DecisionKey(dec.DecisionID, dec.Rev))
+		tamperedObl := *resolvedOne
+		tamperedObl.ReportedOutcomeDigest = waitauthority.SHA256Digest([]byte("tampered-outcome"))
+		if _, err := rpcValidateWaitReceipt(env, oblSusp, cleanBead, tamperedSnap, rpcWaitReceipt{AuthorityObligation: &tamperedObl}, baseNow.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "does not match authoritative snapshot") {
+			t.Fatalf("tampered caller obligation ignored under snap!=nil: %v", err)
+		}
+
+		// Selected option ActionClass > AutonomyLevelCeiling forces requireHuman on V2-Auth decision receipt.
+		ceilSnap := auth.store.Snapshot()
+		delete(ceilSnap.Obligations, "obl-111111111111")
+		delete(ceilSnap.Obligations, "obl-222222222222")
+		ceilDec := ceilSnap.Decisions[waitauthority.DecisionKey(dec.DecisionID, dec.Rev)]
+		ceilDec.State = waitauthority.DecisionAnswered
+		ceilDec.HumanOnly = false
+		ceilDec.Critical = false
+		ceilDec.Class = 3
+		ceilDec.Terms = &waitauthority.DecisionTermsV1{
+			Policy:         waitauthority.PolicyV1{AutonomyLevelCeiling: 4},
+			ClassAndCounts: waitauthority.ClassAndCountsV1{StatedClass: 3, ComputedFloorClass: 3},
+			Options: []waitauthority.DecisionOptionV1{
+				{OptionID: "opt-1", Ordinal: 1, Label: "High risk", ActionKind: "apply", ActionClass: 6},
+			},
+		}
+		agentOptRcpt := *fakeDecRcpt
+		agentOptRcpt.ReceiptID = "rcpt-555566667777"
+		agentOptRcpt.AuthMode = waitauthority.AuthModeDialAuto
+		agentOptRcpt.Chooser = waitauthority.Actor{
+			Kind:        "coordinator",
+			Name:        "coord",
+			Attestation: waitauthority.Attestation{Level: waitauthority.AttestAgent, Via: waitauthority.ViaApplyWait},
+		}
+		ceilDec.ReceiptID = agentOptRcpt.ReceiptID
+		ceilSnap.Receipts[agentOptRcpt.ReceiptID] = &agentOptRcpt
+		nonHumanDecSusp := *susp
+		nonHumanDecSusp.HumanOnly = false
+		nonHumanDecSusp.Critical = false
+		nonHumanDecSusp.ClassN = 3
+		nonHumanDecSusp.ObligationIDs = nil
+		if _, err := rpcValidateV2AuthReceipt(nonHumanDecSusp, ceilSnap, &agentOptRcpt, baseNow.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "requires human operator receipt") {
+			t.Fatalf("option ActionClass > AutonomyLevelCeiling did not force human-only check: %v", err)
+		}
+
+		emptyTarget := *fakeDecRcpt
+		emptyTarget.TargetRef = ""
+		if _, err := rpcValidateV2AuthReceipt(*susp, nil, &emptyTarget, baseNow.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "target_ref") {
+			t.Fatalf("empty target_ref wildcarded bound target_ref: %v", err)
+		}
+
+		nonHumanSusp := *susp
+		nonHumanSusp.HumanOnly = false
+		nonHumanSusp.Critical = false
+		nonHumanSusp.ClassN = 4
+		comment := "extra"
+		commentDig := waitauthority.SHA256Digest([]byte(comment))
+		dialComment := *fakeDecRcpt
+		dialComment.AuthMode = waitauthority.AuthModeDialAuto
+		dialComment.ChoiceTag = "option_with_comment"
+		dialComment.CommentPresent = true
+		dialComment.CommentText = &comment
+		dialComment.CommentDigest = &commentDig
+		dialComment.Chooser.Attestation.Level = waitauthority.AttestAgent
+		if _, err := rpcValidateV2AuthReceipt(nonHumanSusp, nil, &dialComment, baseNow.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "dial_auto auth_mode requires choice_tag=option") {
+			t.Fatalf("dial_auto accepted non-option choice_tag: %v", err)
+		}
+
+		legacyMode := *fakeDecRcpt
+		legacyMode.AuthMode = waitauthority.AuthModeLegacyParkedAnswer
+		if _, err := rpcValidateV2AuthReceipt(nonHumanSusp, nil, &legacyMode, baseNow.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "unacceptable auth_mode") {
+			t.Fatalf("V2-Auth accepted legacy_parked_answer auth_mode: %v", err)
+		}
+
+		// Exact obligation token matching in rpcArchiveMatchingInboxReceipts (obl-1@1 must NOT match obl-1@10).
+		archiveDir := filepath.Join(t.TempDir(), "receipts")
+		f1, err := rpcWriteInboxReceipt(archiveDir, rpcInboxReceiptEnvelope{
+			Kind:   "obligation_receipt",
+			BeadID: "b-1",
+			Obligation: &waitauthority.ObligationRecord{
+				ObligationID: "obl-111111111111",
+				Version:      1,
+				BeadID:       "b-1",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f10, err := rpcWriteInboxReceipt(archiveDir, rpcInboxReceiptEnvelope{
+			Kind:   "obligation_receipt",
+			BeadID: "b-1",
+			Obligation: &waitauthority.ObligationRecord{
+				ObligationID: "obl-111111111111",
+				Version:      10,
+				BeadID:       "b-1",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rpcArchiveMatchingInboxReceipts(archiveDir, oblSusp, rpcVerifiedReceipt{ReceiptID: "obl-111111111111@10"})
+		if _, err := os.Stat(filepath.Join(archiveDir, "done", f10)); err != nil {
+			t.Fatalf("expected obl@10 archived, got %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(archiveDir, f1)); err != nil {
+			t.Fatalf("substring collision mistakenly archived obl@1: %v", err)
+		}
+	})
+}
+
+func rpcSum256(s string) [32]byte {
+	var out [32]byte
+	h := waitauthority.SHA256Digest([]byte(s))
+	raw, _ := strings.CutPrefix(h, "sha256:")
+	for i := 0; i < 32 && 2*i+1 < len(raw); i++ {
+		var b byte
+		_, _ = fmt.Sscanf(raw[2*i:2*i+2], "%02x", &b)
+		out[i] = b
+	}
+	return out
+}
