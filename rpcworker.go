@@ -114,11 +114,12 @@ type rpcStatus struct {
 	Provider    string    `json:"provider,omitempty"`
 	Model       string    `json:"model,omitempty"`
 
-	Steering              bool   `json:"steering,omitempty"`
-	CoordinatorFence      bool   `json:"coordinator_fence,omitempty"`
-	GracefulStop          bool   `json:"graceful_stop,omitempty"`
-	Generation            string `json:"generation,omitempty"`
-	GracefulStopRequested bool   `json:"graceful_stop_requested,omitempty"`
+	Steering              bool               `json:"steering,omitempty"`
+	CoordinatorFence      bool               `json:"coordinator_fence,omitempty"`
+	GracefulStop          bool               `json:"graceful_stop,omitempty"`
+	Generation            string             `json:"generation,omitempty"`
+	GracefulStopRequested bool               `json:"graceful_stop_requested,omitempty"`
+	Suspended             *rpcSuspendSummary `json:"suspended,omitempty"`
 }
 type rpcReceipt struct {
 	Operation     string    `json:"operation,omitempty"`
@@ -529,6 +530,9 @@ func rpcServe(cfg Config, id string) error {
 			return fmt.Errorf("resume refused: %w", err)
 		}
 	}
+	if err := rpcValidateSuspendForServe(id, prev); err != nil {
+		return err
+	}
 	if w.Handoff != nil && prev.SessionFile == "" {
 		prev.SessionFile, err = handoffSeed(w)
 		if err != nil {
@@ -771,7 +775,7 @@ func rpcPreviousStatus(id string) (rpcStatus, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return prev, fmt.Errorf("cannot read saved session identity: %w", err)
 	}
-	for _, name := range []string{"events.jsonl", "sessions", "requests"} {
+	for _, name := range []string{"events.jsonl", "sessions", "requests", "suspend.json"} {
 		_, err := os.Stat(filepath.Join(rpcDir(id), name))
 		if err == nil {
 			return prev, errors.New("saved session status missing but launch artifacts exist; refusing to create another session")

@@ -145,3 +145,118 @@ func TestRPCFirstLaunchCrashDoesNotCreateAnotherSession(t *testing.T) {
 		t.Fatalf("unsafe recovery: %v", err)
 	}
 }
+
+func TestRPCResumeRefusesSuspendingAndMismatchedSuspendMetadata(t *testing.T) {
+	t.Run("missing-status-with-suspend-json", func(t *testing.T) {
+		_ = fixtureSupervisor(t)
+		if err := writeTestJSON(rpcSuspendPath("b-1"), rpcSuspendRecord{
+			Version:          rpcSuspendVersion,
+			State:            rpcSuspendStateSuspended,
+			BeadID:           "b-1",
+			SessionID:        "actual-pi-id",
+			SessionPath:      filepath.Join(rpcDir("b-1"), "sessions", "actual-session.jsonl"),
+			WaitQuestionHash: "abcd1234",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rpcPreviousStatus("b-1"); err == nil {
+			t.Fatal("missing status.json with suspend.json treated as fresh launch")
+		}
+		if err := rpcServe(Config{}, "b-1"); err == nil {
+			t.Fatal("started pi with suspend.json and missing status.json")
+		}
+	})
+
+	cases := []struct {
+		name    string
+		mutate  func(t *testing.T, sessionPath string)
+		wantErr string
+	}{
+		{
+			name: "incomplete-suspending",
+			mutate: func(t *testing.T, sessionPath string) {
+				if err := writeTestJSON(rpcSuspendPath("b-1"), rpcSuspendRecord{
+					Version:          rpcSuspendVersion,
+					State:            rpcSuspendStateSuspending,
+					BeadID:           "b-1",
+					SessionID:        "actual-pi-id",
+					SessionPath:      sessionPath,
+					WaitQuestionHash: "abcd1234",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "hibernation did not complete",
+		},
+		{
+			name: "corrupt-suspend-json",
+			mutate: func(t *testing.T, _ string) {
+				if err := os.WriteFile(rpcSuspendPath("b-1"), []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "cannot verify suspend metadata",
+		},
+		{
+			name: "mismatched-session-path",
+			mutate: func(t *testing.T, _ string) {
+				if err := writeTestJSON(rpcSuspendPath("b-1"), rpcSuspendRecord{
+					Version:          rpcSuspendVersion,
+					State:            rpcSuspendStateSuspended,
+					BeadID:           "b-1",
+					SessionID:        "actual-pi-id",
+					SessionPath:      filepath.Join(rpcDir("b-1"), "sessions", "other-session.jsonl"),
+					WaitQuestionHash: "abcd1234",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "does not match suspend metadata",
+		},
+		{
+			name: "non-graceful-stop-checkpoint",
+			mutate: func(t *testing.T, sessionPath string) {
+				var st rpcStatus
+				if err := rpcLoad(filepath.Join(rpcDir("b-1"), "status.json"), &st); err != nil {
+					t.Fatal(err)
+				}
+				st.GracefulStopRequested = false
+				if err := rpcSave(filepath.Join(rpcDir("b-1"), "status.json"), st); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeTestJSON(rpcSuspendPath("b-1"), rpcSuspendRecord{
+					Version:          rpcSuspendVersion,
+					State:            rpcSuspendStateSuspended,
+					BeadID:           "b-1",
+					SessionID:        "actual-pi-id",
+					SessionPath:      sessionPath,
+					WaitQuestionHash: "abcd1234",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "graceful-stop checkpoint",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			launch := fixtureSupervisor(t)
+			cmd := launch()
+			st, err := rpcClient("b-1", rpcRequest{Op: "status"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rpcGracefulStop("b-1", 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(t, st.Status.SessionFile)
+			if err := rpcServe(Config{}, "b-1"); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("rpcServe error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
