@@ -23,14 +23,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"weak"
 
 	"github.com/BurntSushi/toml"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // Read-only Tailnet JSON API (/v1/*) and SSE wakeup hints mounted on the
@@ -143,6 +147,17 @@ func (s *tapServer) currentTapConfig() (TapConfig, error) {
 	cfg := s.cfg
 	cfg.Devices = slices.Clone(cfg.Devices)
 	cfg.ExclusiveNonAgentDevices = slices.Clone(cfg.ExclusiveNonAgentDevices)
+	cfg.V1RemoteRunAllowedVerbs = slices.Clone(cfg.V1RemoteRunAllowedVerbs)
+	if len(cfg.V1RemoteRunPolicies) > 0 {
+		policies := make([]TapRemoteRunPolicy, len(cfg.V1RemoteRunPolicies))
+		for i, p := range cfg.V1RemoteRunPolicies {
+			p.AllowedVerbs = slices.Clone(p.AllowedVerbs)
+			p.CancelTargetKinds = slices.Clone(p.CancelTargetKinds)
+			p.AllowedBeads = slices.Clone(p.AllowedBeads)
+			policies[i] = p
+		}
+		cfg.V1RemoteRunPolicies = policies
+	}
 	s.policyMu.RUnlock()
 	return cfg, nil
 }
@@ -431,17 +446,53 @@ func (s *tapServer) handleV1(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case path == "/v1/runs":
-		if r.Method != http.MethodGet {
-			writeTapV1MethodNotAllowed(w)
-			return
+		switch r.Method {
+		case http.MethodGet:
+			s.handleV1RunList(w, r, ident, tapCfg)
+		case http.MethodPost:
+			// In default T2a mode (V1RemoteRunsEnabled == false), POST /v1/runs
+			// remains literally route-absent (405 Method Not Allowed, Allow: GET).
+			if !tapCfg.V1RemoteRunsEnabled {
+				writeTapV1MethodNotAllowed(w)
+				return
+			}
+			s.handleV1RunSubmit(w, r, ident, tapCfg)
+		default:
+			if tapCfg.V1RemoteRunsEnabled {
+				writeTapV1MethodNotAllowedAllow(w, "GET, POST")
+			} else {
+				writeTapV1MethodNotAllowed(w)
+			}
 		}
-		s.handleV1RunList(w, r, ident, tapCfg)
 
 	case strings.HasPrefix(path, "/v1/runs/"):
 		rest := strings.TrimPrefix(path, "/v1/runs/")
-		if rest == "" || strings.Contains(rest, "/") || hasEncodedSlash {
-			// Held routes such as POST /v1/runs/{id}/cancel stay unregistered.
+		if rest == "" || hasEncodedSlash {
 			writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "endpoint not found"))
+			return
+		}
+		if strings.Contains(rest, "/") {
+			// In default T2a mode (V1RemoteRunsEnabled == false),
+			// POST /v1/runs/{id}/cancel remains literally unregistered (404 Not Found).
+			if !tapCfg.V1RemoteRunsEnabled {
+				writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "endpoint not found"))
+				return
+			}
+			id, sub, ok := strings.Cut(rest, "/")
+			if !ok || id == "" || strings.Contains(sub, "/") {
+				writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "endpoint not found"))
+				return
+			}
+			switch sub {
+			case "cancel":
+				if r.Method != http.MethodPost {
+					writeTapV1MethodNotAllowedAllow(w, http.MethodPost)
+					return
+				}
+				s.handleV1RunCancel(w, r, id, ident, tapCfg)
+			default:
+				writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "endpoint not found"))
+			}
 			return
 		}
 		if r.Method != http.MethodGet {
@@ -865,6 +916,11 @@ func (s *tapServer) handleV1RunGet(w http.ResponseWriter, r *http.Request, rawID
 	ref, err := ParseCanonicalRunID(rawID)
 	if err != nil {
 		writeTapV1Error(w, err)
+		return
+	}
+
+	if ref.Store == WorkRunStoreAuthoritative && s.v1Authority != nil {
+		s.handleV1AuthoritativeRunGet(w, r, ref, waitDur, hasWait, ident, tapCfg)
 		return
 	}
 
@@ -2640,6 +2696,12 @@ func (s *tapServer) v1RegisteredRoutes(tapCfg TapConfig) []string {
 			"POST /v1/decisions/{id}/answer",
 		)
 	}
+	if tapCfg.V1RemoteRunsEnabled {
+		routes = append(routes,
+			"POST /v1/runs",
+			"POST /v1/runs/{id}/cancel",
+		)
+	}
 	return routes
 }
 
@@ -3608,4 +3670,1533 @@ func (s *tapServer) handleV1DecisionAnswer(w http.ResponseWriter, r *http.Reques
 	writeTapV1Headers(w, "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf.Bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in T3 bounded remote Tailnet run submission & H3 object-specific cancel
+// (Literally route-absent in default T2a mode behind explicit D9 config gate)
+
+const (
+	tapV1T3IdemRetention  = 24 * time.Hour
+	tapV1T3IdemMaxEntries = 4096
+)
+
+var (
+	tapV1HeadSHA40RE    = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	tapV1RepoSlugRE     = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+	tapV1MergePRShortRE = regexp.MustCompile(`^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#([1-9][0-9]*)$`)
+	v1T3StateStore      sync.Map // weak.Pointer[tapServer] -> *v1T3ServerState
+)
+
+func validateTapV1MergeTarget(target, repo string, pr int) bool {
+	if !tapV1RepoSlugRE.MatchString(repo) || pr <= 0 || strings.Contains(repo, "..") {
+		return false
+	}
+	if m := tapV1MergePRShortRE.FindStringSubmatch(target); m != nil {
+		return m[1] == repo && m[2] == strconv.Itoa(pr)
+	}
+	if m := workSinglePRURLRE.FindStringSubmatch(target); m != nil {
+		return m[1]+"/"+m[2] == repo && m[3] == strconv.Itoa(pr)
+	}
+	return false
+}
+
+type v1T3EffectIdemRecord struct {
+	RequestDigest string
+	Envelope      waitauthority.AdmissionEnvelope
+	RecordedAt    time.Time
+}
+
+type v1T3CancelIdemRecord struct {
+	RequestDigest string
+	RecordedAt    time.Time
+}
+
+type v1T3ServerState struct {
+	mu         sync.Mutex
+	sinks      map[string]waitconsumer.ConditionalSink
+	effectIdem map[string]v1T3EffectIdemRecord
+	cancelIdem map[string]v1T3CancelIdemRecord
+}
+
+func (s *tapServer) v1T3State() *v1T3ServerState {
+	wp := weak.Make(s)
+	if v, ok := v1T3StateStore.Load(wp); ok {
+		return v.(*v1T3ServerState)
+	}
+	st := &v1T3ServerState{}
+	actual, loaded := v1T3StateStore.LoadOrStore(wp, st)
+	if !loaded {
+		runtime.AddCleanup(s, func(k weak.Pointer[tapServer]) {
+			v1T3StateStore.Delete(k)
+		}, wp)
+	}
+	return actual.(*v1T3ServerState)
+}
+
+func (s *tapServer) setV1T3Sink(verb string, sink waitconsumer.ConditionalSink) {
+	upper := strings.ToUpper(strings.TrimSpace(verb))
+	st := s.v1T3State()
+	st.mu.Lock()
+	if st.sinks == nil {
+		st.sinks = make(map[string]waitconsumer.ConditionalSink)
+	}
+	if sink == nil {
+		delete(st.sinks, upper)
+	} else {
+		st.sinks[upper] = sink
+	}
+	st.mu.Unlock()
+}
+
+func (st *v1T3ServerState) sinkForLocked(verb string) waitconsumer.ConditionalSink {
+	if st.sinks == nil {
+		return nil
+	}
+	return st.sinks[strings.ToUpper(strings.TrimSpace(verb))]
+}
+
+func (st *v1T3ServerState) pruneIdemLocked(now time.Time) {
+	for k, rec := range st.effectIdem {
+		if !rec.RecordedAt.IsZero() && !waitauthority.IsBeforeCutoff(now, rec.RecordedAt.Add(tapV1T3IdemRetention)) {
+			delete(st.effectIdem, k)
+		}
+	}
+	if len(st.effectIdem) > tapV1T3IdemMaxEntries {
+		type entry struct {
+			key string
+			at  time.Time
+		}
+		entries := make([]entry, 0, len(st.effectIdem))
+		for k, rec := range st.effectIdem {
+			entries = append(entries, entry{key: k, at: rec.RecordedAt})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if !entries[i].at.Equal(entries[j].at) {
+				return entries[i].at.Before(entries[j].at)
+			}
+			return entries[i].key < entries[j].key
+		})
+		for i := 0; i < len(entries)-tapV1T3IdemMaxEntries; i++ {
+			delete(st.effectIdem, entries[i].key)
+		}
+	}
+	for k, rec := range st.cancelIdem {
+		if !rec.RecordedAt.IsZero() && !waitauthority.IsBeforeCutoff(now, rec.RecordedAt.Add(tapV1T3IdemRetention)) {
+			delete(st.cancelIdem, k)
+		}
+	}
+	if len(st.cancelIdem) > tapV1T3IdemMaxEntries {
+		type entry struct {
+			key string
+			at  time.Time
+		}
+		entries := make([]entry, 0, len(st.cancelIdem))
+		for k, rec := range st.cancelIdem {
+			entries = append(entries, entry{key: k, at: rec.RecordedAt})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if !entries[i].at.Equal(entries[j].at) {
+				return entries[i].at.Before(entries[j].at)
+			}
+			return entries[i].key < entries[j].key
+		})
+		for i := 0; i < len(entries)-tapV1T3IdemMaxEntries; i++ {
+			delete(st.cancelIdem, entries[i].key)
+		}
+	}
+}
+
+type tapServerAuthorityClock struct {
+	now func() time.Time
+}
+
+func (c tapServerAuthorityClock) Now() (time.Time, bool) {
+	if c.now != nil {
+		return c.now().UTC(), true
+	}
+	return time.Now().UTC(), true
+}
+
+func v1T3PrincipalID(deviceID string) string {
+	return "t3:" + normalizeTapDeviceID(deviceID)
+}
+
+func v1T3AuthorityIngress(principalID string) waitauthority.IngressContext {
+	return waitauthority.IngressContext{
+		Authenticated:  true,
+		PrincipalID:    principalID,
+		LookupEntitled: true,
+	}
+}
+
+func canonicalT3RequestDigest(payload map[string]any) (string, error) {
+	canon, err := waitauthority.CanonicalJSONUTF8(payload)
+	if err != nil {
+		if qe, ok := asQMPError(err); ok {
+			return "", qe
+		}
+		return "", qmpErr(qmpInvalidRequest, nil, "could not canonicalize request: %v", err)
+	}
+	return waitauthority.SHA256Digest(canon), nil
+}
+
+// requireV1T3Auth enforces pre-lookup Tailnet exclusive non-agent custody,
+// explicit per-device T3 policy membership, and live revocation status BEFORE
+// any request body decoding or protected storage lookup.
+func (s *tapServer) requireV1T3Auth(w http.ResponseWriter, ident tapIdentity, tapCfg TapConfig, op string) (TapRemoteRunPolicy, string, bool) {
+	deviceID := normalizeTapDeviceID(ident.Device)
+	revGen := strings.TrimSpace(s.v1RevocationGeneration(ident.Device, tapCfg))
+	if revGen == "" || strings.EqualFold(revGen, "revoked") {
+		s.journalRefusal("", fmt.Sprintf("revoked device %q denied on %s", deviceID, op))
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason": "device_revoked",
+		}, "device authorization has been revoked"))
+		return TapRemoteRunPolicy{}, "", false
+	}
+	if !tapCfg.isExclusiveNonAgentDevice(deviceID) {
+		s.journalRefusal("", fmt.Sprintf("shared remote device %q denied on %s", deviceID, op))
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason": "shared_device_not_permitted",
+		}, "remote run operations require an exclusive non-agent operator device"))
+		return TapRemoteRunPolicy{}, "", false
+	}
+	policy, ok := tapCfg.v1RemoteRunPolicy(deviceID)
+	if !ok {
+		s.journalRefusal("", fmt.Sprintf("device %q lacks T3 remote run policy for %s", deviceID, op))
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason": "device_rights_ceiling_exceeded",
+		}, "device is not authorized for remote run operations"))
+		return TapRemoteRunPolicy{}, "", false
+	}
+	return policy, v1T3PrincipalID(deviceID), true
+}
+
+func (s *tapServer) checkV1T3AuthorityReady(now time.Time) (*waitauthority.StateSnapshot, *qmpError) {
+	if s.v1Authority == nil {
+		return nil, qmpErr(qmpUnsupportedAuthority, map[string]any{
+			"reason":             "authoritative_v2_required",
+			"required_authority": WorkAuthorityV2,
+		}, "remote run operations require single-authority ApplyWait storage")
+	}
+	snap := s.v1Authority.Store().Snapshot()
+	if snap == nil {
+		return nil, qmpErr(qmpUnavailable, nil, "authoritative state snapshot unavailable")
+	}
+	if snap.Meta.Barrier != waitauthority.BarrierActive || !snap.Meta.ContinuityProved {
+		return nil, qmpErrFromAuthority(waitauthority.NewStoppedBarrierError())
+	}
+	if !snap.Meta.LastTimeHighWater.IsZero() && now.Before(snap.Meta.LastTimeHighWater) {
+		return nil, qmpErrFromAuthority(waitauthority.NewStoppedBarrierError())
+	}
+	if snap.Meta.FenceTerm > 0 && s.v1FenceTerm != snap.Meta.FenceTerm {
+		return nil, qmpErr(qmpInvalidTransition, map[string]any{
+			"reason": "stale_fence_term",
+		}, "stale authority fence term")
+	}
+	return snap, nil
+}
+
+// handleV1AuthoritativeRunGet projects a single run-a-* from ApplyWait
+// read-only under WorkProjectionMinimal when s.v1Authority is wired.
+func (s *tapServer) handleV1AuthoritativeRunGet(w http.ResponseWriter, r *http.Request, ref WorkRunRef, waitDur time.Duration, hasWait bool, ident tapIdentity, tapCfg TapConfig) {
+	deviceID := normalizeTapDeviceID(ident.Device)
+	revGen := strings.TrimSpace(s.v1RevocationGeneration(ident.Device, tapCfg))
+	if revGen == "" || strings.EqualFold(revGen, "revoked") {
+		s.journalRefusal("", fmt.Sprintf("revoked device %q denied on GET /v1/runs/%s", deviceID, ref.CanonicalID))
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason": "device_revoked",
+		}, "device authorization has been revoked"))
+		return
+	}
+	policy, hasPolicy := tapCfg.v1RemoteRunPolicy(deviceID)
+	projectOnce := func(now time.Time) (WorkRunEnvelope, error) {
+		snap := s.v1Authority.Store().Snapshot()
+		if snap == nil {
+			return WorkRunEnvelope{}, qmpErr(qmpUnavailable, nil, "authoritative state snapshot unavailable")
+		}
+		if snap.Meta.Barrier != waitauthority.BarrierActive || !snap.Meta.ContinuityProved {
+			return WorkRunEnvelope{}, qmpErrFromAuthority(waitauthority.NewStoppedBarrierError())
+		}
+		obs := AuthoritativeObserverContext{
+			Authenticated:   true,
+			PrincipalID:     v1T3PrincipalID(deviceID),
+			IsOperator:      false,
+			UniformNotFound: true,
+			Projection:      WorkProjectionMinimal,
+		}
+		if hasPolicy && len(policy.AllowedBeads) > 0 {
+			obs.PermittedBeads = policy.AllowedBeads
+		} else {
+			obs.AllowedRunIDs = []string{ref.CanonicalID}
+		}
+		env, err := ProjectAuthoritativeRun(snap, ref.CanonicalID, AuthoritativeProjectOptions{
+			Now:       now.UTC(),
+			Observer:  obs,
+			CursorKey: s.v1CursorKey,
+		})
+		if err != nil {
+			return WorkRunEnvelope{}, err
+		}
+		sanitizeV1RunEnvelope(&env)
+		return env, nil
+	}
+
+	if !hasWait {
+		env, err := projectOnce(s.now())
+		if err != nil {
+			writeTapV1Error(w, err)
+			return
+		}
+		writeTapV1JSON(w, http.StatusOK, env)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), waitDur)
+	defer cancel()
+	recheck := s.v1ThrottledRecheckAuthFor(r, ident.Device, revGen)
+	ticker := time.NewTicker(s.v1PollInterval())
+	defer ticker.Stop()
+
+	var (
+		env      WorkRunEnvelope
+		timedOut bool
+		err      error
+	)
+	for {
+		env, err = projectOnce(s.now())
+		if err != nil || env.Terminal {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			if r.Context().Err() != nil {
+				return
+			}
+			timedOut = true
+			env, err = projectOnce(s.now())
+		case <-ticker.C:
+			if rerr := recheck(); rerr != nil {
+				writeTapV1Error(w, rerr)
+				return
+			}
+			continue
+		}
+		break
+	}
+	if err != nil {
+		if r.Context().Err() == nil && tapV1QMPCode(err) != qmpNotAuthorized {
+			if reason, ok := s.authenticateV1For(r, ident.Device, revGen); !ok {
+				s.journalRefusal("", reason)
+				writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, nil, "%s", reason))
+				return
+			}
+		}
+		writeTapV1Error(w, err)
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	if reason, ok := s.authenticateV1For(r, ident.Device, revGen); !ok {
+		s.journalRefusal("", reason)
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, nil, "%s", reason))
+		return
+	}
+	env.AsOf.ObservedAt = s.now().UTC()
+	writeTapV1JSON(w, http.StatusOK, WorkRunWaitEnvelope{
+		WorkRunEnvelope: env,
+		TimedOut:        timedOut,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/runs (T3 bounded remote Tailnet run submission)
+
+func (s *tapServer) handleV1RunSubmit(w http.ResponseWriter, r *http.Request, ident tapIdentity, tapCfg TapConfig) {
+	if _, err := parseTapV1Query(r.URL.RawQuery); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	policy, principalID, ok := s.requireV1T3Auth(w, ident, tapCfg, WorkOpRunSubmit)
+	if !ok {
+		return
+	}
+	obj, err := readTapV1ClosedJSONBody(r)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	vVal, hasV := obj["v"]
+	if !hasV {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "v"}, `missing required "v"`))
+		return
+	}
+	vInt, err := parseStrictJSONInt(vVal, "v")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	if err := qmpCheckVersion(vInt); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	kind, err := requireStringField(obj, "kind", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	switch strings.TrimSpace(kind) {
+	case WorkRunKindGoal:
+		if kind != WorkRunKindGoal {
+			writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "kind"}, "kind must not contain surrounding whitespace"))
+			return
+		}
+		s.handleV1RunSubmitGoal(w, r, obj, policy, principalID)
+	case WorkRunKindVerb:
+		if kind != WorkRunKindVerb {
+			writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "kind"}, "kind must not contain surrounding whitespace"))
+			return
+		}
+		s.handleV1RunSubmitVerb(w, r, obj, policy, principalID, tapCfg)
+	default:
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":   "kind",
+			"allowed": []string{WorkRunKindGoal, WorkRunKindVerb},
+		}, "unsupported run kind %q (want goal or verb)", kind))
+	}
+}
+
+func (s *tapServer) handleV1RunSubmitGoal(w http.ResponseWriter, r *http.Request, obj map[string]any, policy TapRemoteRunPolicy, principalID string) {
+	// Enforce device goal ceiling BEFORE any field/storage inspection.
+	if !policy.AllowGoal {
+		s.journalRefusal("", fmt.Sprintf("device %q denied goal submission by policy", policy.Device))
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason": "device_rights_ceiling_exceeded",
+		}, "device is not authorized to submit goal runs"))
+		return
+	}
+	if err := checkAllowedObjectFields(obj, "run", []string{
+		"v", "idempotency_key", "correlation_tag", "kind", "goal", "bead", "parent_run_id",
+	}); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	idemKey, err := requireStringField(obj, "idempotency_key", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	idemKey, err = validateWorkClientKey("idempotency_key", idemKey, true)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	corr, err := optionalStringField(obj, "correlation_tag", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	if _, err := validateWorkClientKey("correlation_tag", corr, false); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	goalRaw, err := requireStringField(obj, "goal", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	goal, err := qmpText("goal", strings.TrimSpace(goalRaw), delegationMaxTextRunes)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	if goal == "" {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "goal"}, "goal is required"))
+		return
+	}
+	beadRaw, err := optionalStringField(obj, "bead", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	bead, err := validateWorkBeadID("bead", beadRaw)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	parentRunID, err := optionalStringField(obj, "parent_run_id", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	if parentRunID != "" && !waitauthority.ValidateRunID(parentRunID) {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":  "parent_run_id",
+			"reason": "invalid_format",
+		}, "parent_run_id must be a canonical run_id"))
+		return
+	}
+
+	// Enforce bead rights ceiling BEFORE any protected lookup.
+	if !policy.allowsBead(bead) {
+		s.journalRefusal("", fmt.Sprintf("device %q denied goal submission outside allowed beads", policy.Device))
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason": "device_rights_ceiling_exceeded",
+		}, "device is not authorized to submit runs for this bead"))
+		return
+	}
+
+	reqDigest, err := canonicalT3RequestDigest(map[string]any{
+		"bead":          bead,
+		"goal":          goal,
+		"kind":          WorkRunKindGoal,
+		"parent_run_id": parentRunID,
+	})
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+
+	st := s.v1T3State()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	now := s.now().UTC()
+	snap, qerr := s.checkV1T3AuthorityReady(now)
+	if qerr != nil {
+		writeTapV1QMPError(w, qerr)
+		return
+	}
+	st.pruneIdemLocked(now)
+	keyHash := waitauthority.HashIdempotencyKey(snap.Meta.HistoryLineage, principalID, WorkOpRunSubmit, idemKey)
+	if existingEff, hasEff := st.effectIdem[keyHash]; hasEff && existingEff.RequestDigest != reqDigest {
+		writeTapV1QMPError(w, qmpErr(qmpKeyConflict, map[string]any{
+			"idempotency_key": idemKey,
+			"operation":       WorkOpRunSubmit,
+		}, "idempotency_key %q was already used with a different canonical payload", idemKey))
+		return
+	}
+	if parentRunID != "" && len(policy.AllowedBeads) > 0 {
+		if parent, ok := snap.Targets[parentRunID]; ok && !policy.allowsBead(parent.BeadID) {
+			writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "parent run %q not found", parentRunID))
+			return
+		}
+	}
+
+	env, perr := s.v1Authority.SubmitRun(r.Context(), waitauthority.SubmitRunRequest{
+		FenceTerm:      s.v1FenceTerm,
+		Ingress:        v1T3AuthorityIngress(principalID),
+		IdempotencyKey: idemKey,
+		RunKind:        WorkRunKindGoal,
+		BeadID:         bead,
+		ParentRunID:    parentRunID,
+		RequestDigest:  reqDigest,
+	})
+	if perr != nil {
+		writeTapV1QMPError(w, qmpErrFromAuthority(perr))
+		return
+	}
+	writeTapV1JSON(w, http.StatusOK, env)
+}
+
+func (s *tapServer) handleV1RunSubmitVerb(w http.ResponseWriter, r *http.Request, obj map[string]any, policy TapRemoteRunPolicy, principalID string, tapCfg TapConfig) {
+	verbRaw, err := requireStringField(obj, "verb", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	// Permanently refuse ANSWER (redirecting to decision.answer) and arbitrary
+	// shell/argv verbs BEFORE closed-field checks or verb gates.
+	if err := checkForbiddenVerbSyntax(verbRaw); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	trimmedVerb := strings.TrimSpace(verbRaw)
+	// Unconditionally refuse delegated CLOSE (including padded variants) under D1 Option 2.
+	if strings.EqualFold(trimmedVerb, JobVerbClose) {
+		s.handleV1RunSubmitVerbClose(w, obj, policy)
+		return
+	}
+	if verbRaw != trimmedVerb || trimmedVerb == "" {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":  "verb",
+			"reason": "invalid_verb",
+		}, "verb must be a non-empty, unpadded allowed verb"))
+		return
+	}
+	upperVerb := strings.ToUpper(trimmedVerb)
+	switch upperVerb {
+	case JobVerbMerge, JobVerbDispatch:
+		s.handleV1RunSubmitVerbEffect(w, r, obj, upperVerb, policy, principalID, tapCfg)
+	case JobVerbStatus, JobVerbHold, JobVerbResume, JobVerbStop:
+		writeTapV1QMPError(w, qmpErr(qmpUnsupportedAuthority, map[string]any{
+			"verb":   upperVerb,
+			"reason": "verb_not_supported_on_remote_runs",
+		}, "verb %s is not supported on remote /v1/runs", upperVerb))
+	default:
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":  "verb",
+			"reason": "invalid_verb",
+		}, "unsupported run verb %q", verbRaw))
+	}
+}
+
+func (s *tapServer) handleV1RunSubmitVerbClose(w http.ResponseWriter, obj map[string]any, policy TapRemoteRunPolicy) {
+	if err := checkAllowedObjectFields(obj, "run", []string{
+		"v", "idempotency_key", "correlation_tag", "kind", "verb",
+		"bead", "bead_incarnation", "target", "why", "parent_run_id", "slot_id", "receipt_id",
+	}); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	if rawKey, exists := obj["idempotency_key"]; exists && rawKey != nil {
+		ks, ok := rawKey.(string)
+		if !ok {
+			writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{"field": "idempotency_key"}, "idempotency_key must be a string"))
+			return
+		}
+		if strings.TrimSpace(ks) != "" {
+			if _, err := validateWorkClientKey("idempotency_key", ks, true); err != nil {
+				writeTapV1Error(w, err)
+				return
+			}
+		}
+	}
+	corr, err := optionalStringField(obj, "correlation_tag", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	if _, err := validateWorkClientKey("correlation_tag", corr, false); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	beadRaw, err := optionalStringField(obj, "bead", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	bead, err := validateWorkBeadID("bead", beadRaw)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	targetRaw, err := optionalStringField(obj, "target", "")
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	beadRef := bead
+	if beadRef == "" && beadName.MatchString(strings.TrimSpace(targetRaw)) {
+		beadRef = strings.TrimSpace(targetRaw)
+	}
+	if len(policy.AllowedBeads) > 0 && !policy.allowsBead(beadRef) {
+		s.journalRefusal("", fmt.Sprintf("device %q denied CLOSE outside allowed beads", policy.Device))
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason": "device_rights_ceiling_exceeded",
+		}, "device is not authorized for this bead"))
+		return
+	}
+	taskState := waitauthority.BeadStatusOpen
+	if s.v1Authority != nil {
+		snap := s.v1Authority.Store().Snapshot()
+		if snap == nil {
+			writeTapV1QMPError(w, qmpErr(qmpUnavailable, nil, "authoritative state snapshot unavailable"))
+			return
+		}
+		if snap.Meta.Barrier != waitauthority.BarrierActive || !snap.Meta.ContinuityProved {
+			writeTapV1QMPError(w, qmpErrFromAuthority(waitauthority.NewStoppedBarrierError()))
+			return
+		}
+		if beadRef != "" {
+			if b, ok := snap.Beads[beadRef]; ok && b != nil && b.Status != "" {
+				taskState = b.Status
+			}
+		}
+	}
+	writeTapV1QMPError(w, qmpErrFromAuthority(waitauthority.NewDelegatedCloseDisabledError(taskState)))
+}
+
+type parsedTapV1EffectSubmit struct {
+	IdempotencyKey    string
+	CorrelationTag    string
+	Verb              string
+	EffectKind        string
+	Bead              string
+	BeadIncarnation   int
+	ParentRunID       string
+	TargetRunID       string
+	ReceiptID         string
+	SlotID            string
+	ChildInstanceID   string
+	IntentKey         string
+	Attempt           int
+	Target            string
+	Repo              string
+	PRNumber          int
+	HeadSHA           string
+	ObservedHeadSHA   string
+	MergeMethod       string
+	BaseRef           string
+	CheckedPlanDigest string
+	Role              string
+	WorkspaceMode     string
+	Why               string
+}
+
+func parseTapV1EffectManifest(obj map[string]any, verb string) (parsedTapV1EffectSubmit, error) {
+	var allowed []string
+	if verb == JobVerbMerge {
+		allowed = []string{
+			"v", "idempotency_key", "correlation_tag", "kind", "verb",
+			"bead", "bead_incarnation", "parent_run_id", "target_run_id", "receipt_id",
+			"slot_id", "child_instance_id", "intent_key", "attempt",
+			"target", "repo", "pr", "head_sha", "observed_head_sha",
+			"method", "base_ref", "checked_plan_digest", "why",
+		}
+	} else {
+		allowed = []string{
+			"v", "idempotency_key", "correlation_tag", "kind", "verb",
+			"bead", "bead_incarnation", "parent_run_id", "target_run_id", "receipt_id",
+			"slot_id", "child_instance_id", "intent_key", "attempt",
+			"target", "role", "workspace_mode", "why",
+		}
+	}
+	if err := checkAllowedObjectFields(obj, "run", allowed); err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	idemKey, err := requireStringField(obj, "idempotency_key", "")
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	idemKey, err = validateWorkClientKey("idempotency_key", idemKey, true)
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	corr, err := optionalStringField(obj, "correlation_tag", "")
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	if _, err := validateWorkClientKey("correlation_tag", corr, false); err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	beadRaw, err := requireStringField(obj, "bead", "")
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	bead, err := validateWorkBeadID("bead", beadRaw)
+	if err != nil || bead == "" {
+		if err != nil {
+			return parsedTapV1EffectSubmit{}, err
+		}
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "bead is required")
+	}
+	rawInc, hasInc := obj["bead_incarnation"]
+	if !hasInc {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":  "bead_incarnation",
+			"reason": "late_bound_bead_identity",
+		}, "bead_incarnation is required")
+	}
+	beadInc, err := parseStrictJSONInt(rawInc, "bead_incarnation")
+	if err != nil || beadInc < 1 {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":  "bead_incarnation",
+			"reason": "late_bound_bead_identity",
+		}, "bead_incarnation must be an integer >= 1")
+	}
+	slotID, err := requireStringField(obj, "slot_id", "")
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	if !waitauthority.ValidateIdentifier(slotID) {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "slot_id"}, "invalid slot_id %q", slotID)
+	}
+	parentRunID, err := optionalStringField(obj, "parent_run_id", "")
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	if parentRunID != "" && !waitauthority.ValidateRunID(parentRunID) {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "parent_run_id", "reason": "invalid_format"}, "parent_run_id must be a canonical run_id")
+	}
+	targetRunID, err := optionalStringField(obj, "target_run_id", "")
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	if targetRunID != "" && (!waitauthority.ValidateRunID(targetRunID) || !strings.HasPrefix(targetRunID, "run-a-")) {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "target_run_id", "reason": "invalid_format"}, "target_run_id must be a canonical authoritative run-a-* id")
+	}
+	receiptID, err := optionalStringField(obj, "receipt_id", "")
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	if receiptID != "" {
+		if !waitauthority.ValidateReceiptID(receiptID) {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "receipt_id", "reason": "invalid_format"}, "receipt_id must match ^rcpt-[0-9a-f]{12}$")
+		}
+		if targetRunID == "" {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "target_run_id", "reason": "missing_target_run_id"}, "receipt_id requires canonical target_run_id")
+		}
+	} else if targetRunID != "" {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "target_run_id", "reason": "target_run_id_requires_receipt_id"}, "target_run_id requires receipt_id")
+	}
+	childInstanceID, err := optionalStringField(obj, "child_instance_id", "")
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	if childInstanceID != "" && !waitauthority.ValidateIdentifier(childInstanceID) {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "child_instance_id"}, "invalid child_instance_id")
+	}
+	intentKey, err := optionalStringField(obj, "intent_key", "")
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	if intentKey != "" && !waitauthority.ValidateIdentifier(intentKey) {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "intent_key"}, "invalid intent_key")
+	}
+	attempt := 0
+	if rawAtt, hasAtt := obj["attempt"]; hasAtt {
+		a, aerr := parseStrictJSONInt(rawAtt, "attempt")
+		if aerr != nil || a < 1 {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "attempt"}, "attempt must be an integer >= 1")
+		}
+		attempt = a
+	}
+	whyRaw, err := optionalStringField(obj, "why", "")
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	why, err := qmpText("why", strings.TrimSpace(whyRaw), delegationMaxTextRunes)
+	if err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+
+	out := parsedTapV1EffectSubmit{
+		IdempotencyKey:  idemKey,
+		CorrelationTag:  corr,
+		Verb:            verb,
+		Bead:            bead,
+		BeadIncarnation: beadInc,
+		ParentRunID:     parentRunID,
+		TargetRunID:     targetRunID,
+		ReceiptID:       receiptID,
+		SlotID:          slotID,
+		ChildInstanceID: childInstanceID,
+		IntentKey:       intentKey,
+		Attempt:         attempt,
+		Why:             why,
+	}
+
+	if verb == JobVerbMerge {
+		out.EffectKind = "github.pr.merge"
+		if out.Target, err = requireStringField(obj, "target", ""); err != nil {
+			return parsedTapV1EffectSubmit{}, err
+		}
+		if out.Repo, err = requireStringField(obj, "repo", ""); err != nil {
+			return parsedTapV1EffectSubmit{}, err
+		}
+		if !tapV1RepoSlugRE.MatchString(out.Repo) || strings.Contains(out.Repo, "..") {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "repo", "reason": "late_bound_merge_preconditions"}, "MERGE requires pre-bound owner/repo")
+		}
+		rawPR, hasPR := obj["pr"]
+		if !hasPR {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "pr", "reason": "late_bound_merge_preconditions"}, "MERGE requires positive pr number")
+		}
+		prNum, perr := parseStrictJSONInt(rawPR, "pr")
+		if perr != nil || prNum <= 0 {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "pr", "reason": "late_bound_merge_preconditions"}, "pr must be a positive integer")
+		}
+		out.PRNumber = prNum
+		if !validateTapV1MergeTarget(out.Target, out.Repo, out.PRNumber) {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "target", "reason": "late_bound_merge_target"}, "MERGE target must match repo#pr or https://github.com/repo/pull/pr")
+		}
+		if out.HeadSHA, err = requireStringField(obj, "head_sha", ""); err != nil {
+			return parsedTapV1EffectSubmit{}, err
+		}
+		if !tapV1HeadSHA40RE.MatchString(out.HeadSHA) {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "head_sha", "reason": "late_bound_merge_target"}, "head_sha must be a full 40-char lowercase hex SHA")
+		}
+		if out.ObservedHeadSHA, err = optionalStringField(obj, "observed_head_sha", ""); err != nil {
+			return parsedTapV1EffectSubmit{}, err
+		}
+		if out.ObservedHeadSHA != "" && !tapV1HeadSHA40RE.MatchString(out.ObservedHeadSHA) {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "observed_head_sha"}, "observed_head_sha must be a full 40-char lowercase hex SHA")
+		}
+		if out.MergeMethod, err = requireStringField(obj, "method", ""); err != nil {
+			return parsedTapV1EffectSubmit{}, err
+		}
+		if out.MergeMethod != "squash" && out.MergeMethod != "merge" && out.MergeMethod != "rebase" {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "method", "reason": "unsupported_merge_method"}, "method must be squash, merge, or rebase")
+		}
+		if out.BaseRef, err = requireStringField(obj, "base_ref", ""); err != nil {
+			return parsedTapV1EffectSubmit{}, err
+		}
+		if strings.TrimSpace(out.BaseRef) == "" || !waitauthority.ValidateTargetRef(out.BaseRef) {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "base_ref", "reason": "late_bound_merge_preconditions"}, "base_ref is required")
+		}
+		if out.CheckedPlanDigest, err = requireStringField(obj, "checked_plan_digest", ""); err != nil {
+			return parsedTapV1EffectSubmit{}, err
+		}
+		if !waitauthority.ValidateSHA256Digest(out.CheckedPlanDigest) {
+			return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "checked_plan_digest", "reason": "late_bound_preview_digest"}, "checked_plan_digest must match ^sha256:[0-9a-f]{64}$")
+		}
+		return out, nil
+	}
+
+	out.EffectKind = "worker.dispatch"
+	if out.Target, err = optionalStringField(obj, "target", ""); err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	if strings.TrimSpace(out.Target) == "" {
+		out.Target = out.Bead
+	} else if !waitauthority.ValidateTargetRef(out.Target) {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "target"}, "invalid dispatch target")
+	}
+	if out.Role, err = requireStringField(obj, "role", ""); err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	if !waitauthority.ValidateIdentifier(out.Role) {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "role", "reason": "late_bound_dispatch_binding"}, "role is required")
+	}
+	if out.WorkspaceMode, err = requireStringField(obj, "workspace_mode", ""); err != nil {
+		return parsedTapV1EffectSubmit{}, err
+	}
+	if !waitauthority.ValidateIdentifier(out.WorkspaceMode) {
+		return parsedTapV1EffectSubmit{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "workspace_mode", "reason": "late_bound_dispatch_binding"}, "workspace_mode is required")
+	}
+	return out, nil
+}
+
+func (s *tapServer) handleV1RunSubmitVerbEffect(w http.ResponseWriter, r *http.Request, obj map[string]any, verb string, policy TapRemoteRunPolicy, principalID string, tapCfg TapConfig) {
+	// D9 Option 1 server gate: finite single-target verbs must be individually opted in.
+	if !tapCfg.v1RemoteVerbAllowed(verb) {
+		writeTapV1QMPError(w, qmpErr(qmpUnsupportedAuthority, map[string]any{
+			"verb":          verb,
+			"reason":        "remote_verb_not_enabled",
+			"required_gate": "D9",
+		}, "remote verb %s is not enabled under D9 policy", verb))
+		return
+	}
+	// Per-device rights ceiling for this verb (pre-lookup).
+	if !policy.allowsVerb(verb) {
+		s.journalRefusal("", fmt.Sprintf("device %q denied %s by device rights ceiling", policy.Device, verb))
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason": "device_rights_ceiling_exceeded",
+			"verb":   verb,
+		}, "device rights ceiling does not permit verb %s", verb))
+		return
+	}
+	parsed, err := parseTapV1EffectManifest(obj, verb)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	// Enforce bead ceiling BEFORE any protected lookup.
+	if !policy.allowsBead(parsed.Bead) {
+		s.journalRefusal("", fmt.Sprintf("device %q denied %s outside allowed beads", policy.Device, verb))
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason": "device_rights_ceiling_exceeded",
+			"verb":   verb,
+		}, "device is not authorized to submit %s for this bead", verb))
+		return
+	}
+
+	reqDigest, err := canonicalT3RequestDigest(map[string]any{
+		"attempt":             parsed.Attempt,
+		"base_ref":            parsed.BaseRef,
+		"bead":                parsed.Bead,
+		"bead_incarnation":    parsed.BeadIncarnation,
+		"checked_plan_digest": parsed.CheckedPlanDigest,
+		"child_instance_id":   parsed.ChildInstanceID,
+		"head_sha":            parsed.HeadSHA,
+		"intent_key":          parsed.IntentKey,
+		"kind":                WorkRunKindVerb,
+		"method":              parsed.MergeMethod,
+		"observed_head_sha":   parsed.ObservedHeadSHA,
+		"parent_run_id":       parsed.ParentRunID,
+		"pr":                  parsed.PRNumber,
+		"receipt_id":          parsed.ReceiptID,
+		"repo":                parsed.Repo,
+		"role":                parsed.Role,
+		"slot_id":             parsed.SlotID,
+		"target":              parsed.Target,
+		"target_run_id":       parsed.TargetRunID,
+		"verb":                verb,
+		"why":                 parsed.Why,
+		"workspace_mode":      parsed.WorkspaceMode,
+	})
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+
+	st := s.v1T3State()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	now := s.now().UTC()
+	snap, qerr := s.checkV1T3AuthorityReady(now)
+	if qerr != nil {
+		writeTapV1QMPError(w, qerr)
+		return
+	}
+	st.pruneIdemLocked(now)
+	keyHash := waitauthority.HashIdempotencyKey(snap.Meta.HistoryLineage, principalID, WorkOpRunSubmit, parsed.IdempotencyKey)
+
+	if existingEff, hasEff := st.effectIdem[keyHash]; hasEff {
+		if existingEff.RequestDigest != reqDigest {
+			writeTapV1QMPError(w, qmpErr(qmpKeyConflict, map[string]any{
+				"idempotency_key": parsed.IdempotencyKey,
+				"operation":       WorkOpRunSubmit,
+			}, "idempotency_key %q was already used with a different canonical payload", parsed.IdempotencyKey))
+			return
+		}
+		replay := existingEff.Envelope
+		replay.Admission.Deduped = true
+		writeTapV1JSON(w, http.StatusOK, replay)
+		return
+	}
+
+	sink := st.sinkForLocked(verb)
+	if parsed.ReceiptID == "" {
+		// Queued single-target verb run requires a qualified fenceable conditional sink.
+		if sink == nil || !sink.Capabilities().QualifiedFenceable() {
+			writeTapV1QMPError(w, qmpErr(qmpUnsupportedAuthority, map[string]any{
+				"verb":    verb,
+				"slot_id": parsed.SlotID,
+				"state":   string(waitauthority.EffectDisabled),
+				"reason":  "unfenceable_sink_disabled",
+			}, "verb %s sink lacks a qualifying conditional interlock; effect remains disabled", verb))
+			return
+		}
+		if parsed.ParentRunID != "" && len(policy.AllowedBeads) > 0 {
+			if parent, ok := snap.Targets[parsed.ParentRunID]; ok && !policy.allowsBead(parent.BeadID) {
+				writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "parent run %q not found", parsed.ParentRunID))
+				return
+			}
+		}
+		env, perr := s.v1Authority.SubmitRun(r.Context(), waitauthority.SubmitRunRequest{
+			FenceTerm:      s.v1FenceTerm,
+			Ingress:        v1T3AuthorityIngress(principalID),
+			IdempotencyKey: parsed.IdempotencyKey,
+			RunKind:        WorkRunKindVerb,
+			Verb:           verb,
+			BeadID:         parsed.Bead,
+			ParentRunID:    parsed.ParentRunID,
+			Slot:           parsed.SlotID,
+			HeadSHA:        parsed.HeadSHA,
+			RequestDigest:  reqDigest,
+		})
+		if perr != nil {
+			writeTapV1QMPError(w, qmpErrFromAuthority(perr))
+			return
+		}
+		writeTapV1JSON(w, http.StatusOK, env)
+		return
+	}
+
+	// Receipt-backed derived effect admission: verify key has not been bound to
+	// a different run.submit payload in ApplyWait's idempotency table.
+	if existingSubmit, hasSubmit := snap.Idempotency[keyHash]; hasSubmit && existingSubmit.RequestDigest != reqDigest {
+		writeTapV1QMPError(w, qmpErr(qmpKeyConflict, map[string]any{
+			"idempotency_key": parsed.IdempotencyKey,
+			"operation":       WorkOpRunSubmit,
+		}, "idempotency_key %q was already used with a different canonical payload", parsed.IdempotencyKey))
+		return
+	}
+
+	tr, hasTarget := snap.Targets[parsed.TargetRunID]
+	if !hasTarget || tr == nil || !policy.allowsBead(tr.BeadID) {
+		writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "target %q not found", parsed.TargetRunID))
+		return
+	}
+	if tr.BeadID != parsed.Bead {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidTransition, map[string]any{
+			"reason":      "target_bead_mismatch",
+			"target_id":   tr.TargetID,
+			"target_bead": tr.BeadID,
+		}, "target %s does not belong to bead %s", tr.TargetID, parsed.Bead))
+		return
+	}
+	if tr.Verb != "" && !strings.EqualFold(tr.Verb, verb) {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidTransition, map[string]any{
+			"reason":      "target_verb_mismatch",
+			"target_id":   tr.TargetID,
+			"target_verb": tr.Verb,
+			"verb":        verb,
+		}, "target %s is bound to verb %s, not %s", tr.TargetID, tr.Verb, verb))
+		return
+	}
+	if verb == JobVerbMerge && tr.HeadSHA != "" && parsed.HeadSHA != tr.HeadSHA {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidTransition, map[string]any{
+			"reason":   "head_sha_drifted",
+			"expected": tr.HeadSHA,
+			"current":  parsed.HeadSHA,
+		}, "manifest head_sha %s does not match target bound head %s", parsed.HeadSHA, tr.HeadSHA))
+		return
+	}
+	rcpt, hasRcpt := snap.Receipts[parsed.ReceiptID]
+	if !hasRcpt || rcpt == nil || !policy.allowsBead(rcpt.BeadID) {
+		writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "receipt %q not found", parsed.ReceiptID))
+		return
+	}
+	if rcpt.BeadID != parsed.Bead {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidTransition, map[string]any{
+			"reason":       "receipt_bead_mismatch",
+			"receipt_id":   rcpt.ReceiptID,
+			"receipt_bead": rcpt.BeadID,
+		}, "receipt %s does not belong to bead %s", rcpt.ReceiptID, parsed.Bead))
+		return
+	}
+	if dec := snap.Decisions[waitauthority.DecisionKey(rcpt.DecisionID, rcpt.Rev)]; dec != nil && dec.Terms != nil && rcpt.OptionID != nil {
+		for _, opt := range dec.Terms.Options {
+			if opt.OptionID == *rcpt.OptionID {
+				if (verb == JobVerbMerge && opt.ActionKind == "dispatch") || (verb == JobVerbDispatch && opt.ActionKind == "merge") {
+					writeTapV1QMPError(w, qmpErr(qmpInvalidTransition, map[string]any{
+						"reason":      "option_verb_mismatch",
+						"receipt_id":  rcpt.ReceiptID,
+						"action_kind": opt.ActionKind,
+						"verb":        verb,
+					}, "receipt %s option action_kind %q cannot authorize verb %s", rcpt.ReceiptID, opt.ActionKind, verb))
+					return
+				}
+				break
+			}
+		}
+	}
+	if beadRec, ok := snap.Beads[parsed.Bead]; ok && beadRec != nil && beadRec.Incarnation != parsed.BeadIncarnation {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidTransition, map[string]any{
+			"reason": "bead_incarnation_drifted",
+		}, "bead %s incarnation %d does not match manifest incarnation %d", parsed.Bead, beadRec.Incarnation, parsed.BeadIncarnation))
+		return
+	}
+
+	attempt := parsed.Attempt
+	if attempt == 0 {
+		attempt = tr.Attempt
+	}
+	childID := parsed.ChildInstanceID
+	if childID == "" {
+		childID = "chi-" + keyHash[:12]
+	}
+	intentKey := parsed.IntentKey
+	if intentKey == "" {
+		intentKey = "ik-" + keyHash[:16]
+	}
+	var useUntil time.Time
+	if rcpt.UseUntil != nil {
+		useUntil = rcpt.UseUntil.UTC()
+	}
+	manifest := waitconsumer.EffectManifest{
+		BeadID:          parsed.Bead,
+		BeadIncarnation: parsed.BeadIncarnation,
+		TargetID:        parsed.TargetRunID,
+		Verb:            verb,
+		Kind:            parsed.EffectKind,
+		Target:          parsed.Target,
+		Repo:            parsed.Repo,
+		PRNumber:        parsed.PRNumber,
+		HeadSHA:         parsed.HeadSHA,
+		BaseRef:         parsed.BaseRef,
+		MergeMethod:     parsed.MergeMethod,
+		TargetRole:      parsed.Role,
+		WorkspaceMode:   parsed.WorkspaceMode,
+		PreviewDigest:   parsed.CheckedPlanDigest,
+		SlotID:          parsed.SlotID,
+		ChildInstanceID: childID,
+		DecisionID:      rcpt.DecisionID,
+		DecisionRev:     rcpt.Rev,
+		ReceiptID:       parsed.ReceiptID,
+		Attempt:         attempt,
+		UseUntil:        useUntil,
+		IntentKey:       intentKey,
+	}
+	if sink == nil {
+		sink = &waitconsumer.UnfenceableSink{}
+	}
+	consumer := waitconsumer.NewConsumer(s.v1Authority, s.v1FenceTerm, tapServerAuthorityClock{now: s.now})
+	_, perr := consumer.AdmitAndExecute(r.Context(), waitconsumer.ExecuteRequest{
+		Ingress:         v1T3AuthorityIngress(principalID),
+		Manifest:        manifest,
+		ObservedHeadSHA: parsed.ObservedHeadSHA,
+	}, sink)
+	if perr != nil {
+		writeTapV1QMPError(w, qmpErrFromAuthority(perr))
+		return
+	}
+
+	admitted := waitauthority.AdmissionEnvelope{
+		V:              qmpVersion,
+		Kind:           WorkEnvelopeKindAdmission,
+		Op:             WorkOpRunSubmit,
+		AuthorityGrade: waitauthority.AuthorityGradeAuthoritativeV2,
+		Admission: waitauthority.AdmissionBody{
+			Status:         WorkAdmissionStatusAccepted,
+			RunID:          parsed.TargetRunID,
+			RunKind:        WorkRunKindVerb,
+			IdempotencyKey: parsed.IdempotencyKey,
+			AcceptedAt:     now.Format(time.RFC3339),
+			Deduped:        false,
+		},
+	}
+	if st.effectIdem == nil {
+		st.effectIdem = make(map[string]v1T3EffectIdemRecord)
+	}
+	st.effectIdem[keyHash] = v1T3EffectIdemRecord{
+		RequestDigest: reqDigest,
+		Envelope:      admitted,
+		RecordedAt:    now,
+	}
+	writeTapV1JSON(w, http.StatusOK, admitted)
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/runs/{id}/cancel (T3 H3 object-specific cancellation)
+
+type parsedTapV1CancelRequest struct {
+	IdempotencyKey string
+	CorrelationTag string
+	TargetKind     waitauthority.ObjectKind
+	TargetID       string
+	SlotID         string
+	ExpectedStamp  string
+	Reason         string
+}
+
+func parseTapV1CancelRequest(r *http.Request, runID string, policy TapRemoteRunPolicy) (parsedTapV1CancelRequest, error) {
+	obj, err := readTapV1ClosedJSONBody(r)
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	if err := checkAllowedObjectFields(obj, "cancel", []string{
+		"v", "idempotency_key", "correlation_tag", "target_kind", "target_id", "slot_id", "expected_stamp", "reason",
+	}); err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	vVal, hasV := obj["v"]
+	if !hasV {
+		return parsedTapV1CancelRequest{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "v"}, `missing required "v"`)
+	}
+	vInt, err := parseStrictJSONInt(vVal, "v")
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	if err := qmpCheckVersion(vInt); err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	idemKey, err := requireStringField(obj, "idempotency_key", "")
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	idemKey, err = validateWorkClientKey("idempotency_key", idemKey, true)
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	corr, err := optionalStringField(obj, "correlation_tag", "")
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	if _, err := validateWorkClientKey("correlation_tag", corr, false); err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	rawKind, err := optionalStringField(obj, "target_kind", "")
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	kindStr := strings.TrimSpace(rawKind)
+	if kindStr == "" {
+		kindStr = WorkCancelTargetRun
+	}
+	switch strings.ToLower(kindStr) {
+	case "answer", "receipt", "human_answer", "obligation", "run_obligation":
+		return parsedTapV1CancelRequest{}, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":  "target_kind",
+			"reason": "no_cancel_human_answer_verb",
+		}, "there is no verb to cancel a committed human answer, receipt, or RUN: obligation")
+	case WorkCancelTargetDecisionPresentation:
+		return parsedTapV1CancelRequest{}, qmpErr(qmpNotAuthorized, map[string]any{
+			"field":  "target_kind",
+			"reason": "device_cannot_cancel_decision_presentation",
+		}, "remote devices cannot cancel or withdraw decision presentations")
+	}
+	var objKind waitauthority.ObjectKind
+	switch kindStr {
+	case WorkCancelTargetRun:
+		objKind = waitauthority.ObjectRun
+	case WorkCancelTargetEffectSlot:
+		objKind = waitauthority.ObjectEffectSlot
+	case WorkCancelTargetPendingSubmission:
+		objKind = waitauthority.ObjectSubmission
+	case WorkCancelTargetMessageDelivery:
+		objKind = waitauthority.ObjectMessageDelivery
+	default:
+		return parsedTapV1CancelRequest{}, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":   "target_kind",
+			"allowed": []string{WorkCancelTargetRun, WorkCancelTargetEffectSlot, WorkCancelTargetPendingSubmission, WorkCancelTargetMessageDelivery},
+		}, "unsupported cancel target_kind %q", kindStr)
+	}
+	// Enforce device target_kind rights ceiling BEFORE any protected lookup.
+	if !policy.allowsCancelTargetKind(kindStr) {
+		return parsedTapV1CancelRequest{}, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason":      "device_rights_ceiling_exceeded",
+			"target_kind": kindStr,
+		}, "device rights ceiling does not permit canceling %s", kindStr)
+	}
+
+	targetID, err := optionalStringField(obj, "target_id", "")
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	slotID, err := optionalStringField(obj, "slot_id", "")
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	switch objKind {
+	case waitauthority.ObjectRun:
+		if targetID == "" {
+			targetID = runID
+		} else if targetID != runID {
+			return parsedTapV1CancelRequest{}, qmpErr(qmpInvalidRequest, map[string]any{
+				"field":  "target_id",
+				"reason": "target_id_path_mismatch",
+			}, "target_id %q does not match path run_id %q", targetID, runID)
+		}
+		if slotID != "" {
+			return parsedTapV1CancelRequest{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "slot_id"}, "slot_id is only valid for target_kind=effect_slot")
+		}
+	case waitauthority.ObjectEffectSlot:
+		if targetID == "" {
+			targetID = runID
+		} else if targetID != runID {
+			return parsedTapV1CancelRequest{}, qmpErr(qmpInvalidRequest, map[string]any{
+				"field":  "target_id",
+				"reason": "target_id_path_mismatch",
+			}, "target_id %q does not match path run_id %q", targetID, runID)
+		}
+		if slotID == "" || !waitauthority.ValidateIdentifier(slotID) {
+			return parsedTapV1CancelRequest{}, qmpErr(qmpInvalidRequest, map[string]any{
+				"field":  "slot_id",
+				"reason": "missing_effect_slot_id",
+			}, "target_kind=effect_slot requires a valid slot_id")
+		}
+	case waitauthority.ObjectSubmission, waitauthority.ObjectMessageDelivery:
+		if targetID == "" || !waitauthority.ValidateIdentifier(targetID) {
+			return parsedTapV1CancelRequest{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "target_id"}, "target_kind=%s requires explicit target_id", kindStr)
+		}
+		if slotID != "" {
+			return parsedTapV1CancelRequest{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "slot_id"}, "slot_id is only valid for target_kind=effect_slot")
+		}
+	}
+
+	expectedStamp, err := optionalStringField(obj, "expected_stamp", "")
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	if expectedStamp != "" && !waitauthority.ValidateTargetRef(expectedStamp) {
+		return parsedTapV1CancelRequest{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "expected_stamp"}, "invalid expected_stamp")
+	}
+	reasonRaw, err := optionalStringField(obj, "reason", "")
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	reason, err := qmpText("reason", strings.TrimSpace(reasonRaw), delegationMaxTextRunes)
+	if err != nil {
+		return parsedTapV1CancelRequest{}, err
+	}
+	if reason == "" {
+		reason = "canceled"
+	}
+
+	return parsedTapV1CancelRequest{
+		IdempotencyKey: idemKey,
+		CorrelationTag: corr,
+		TargetKind:     objKind,
+		TargetID:       targetID,
+		SlotID:         slotID,
+		ExpectedStamp:  expectedStamp,
+		Reason:         reason,
+	}, nil
+}
+
+func checkV1T3CancelScope(snap *waitauthority.StateSnapshot, runID string, parsed parsedTapV1CancelRequest, policy TapRemoteRunPolicy, principalID string) (*waitauthority.TargetRecord, *qmpError) {
+	tr, ok := snap.Targets[runID]
+	if !ok || tr == nil {
+		return nil, qmpErr(qmpNotFound, nil, "run %s not found", runID)
+	}
+	if !policy.allowsBead(tr.BeadID) {
+		return nil, qmpErr(qmpNotFound, nil, "run %s not found", runID)
+	}
+	if policy.CancelOwnOnly {
+		owned := false
+		for _, sub := range snap.Submissions {
+			if sub != nil && sub.TargetID == runID && sub.PrincipalID == principalID {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			return nil, qmpErr(qmpNotFound, nil, "run %s not found", runID)
+		}
+	}
+	switch parsed.TargetKind {
+	case waitauthority.ObjectSubmission:
+		sub, ok := snap.Submissions[parsed.TargetID]
+		if !ok || sub == nil || sub.TargetID != runID || (policy.CancelOwnOnly && sub.PrincipalID != principalID) {
+			return nil, qmpErr(qmpNotFound, nil, "submission %q not found", parsed.TargetID)
+		}
+	case waitauthority.ObjectMessageDelivery:
+		del, ok := snap.Deliveries[parsed.TargetID]
+		if !ok || del == nil || del.TargetID != runID {
+			return nil, qmpErr(qmpNotFound, nil, "delivery %q not found", parsed.TargetID)
+		}
+	}
+	return tr, nil
+}
+
+func (s *tapServer) handleV1RunCancel(w http.ResponseWriter, r *http.Request, runID string, ident tapIdentity, tapCfg TapConfig) {
+	if _, err := parseTapV1Query(r.URL.RawQuery); err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+	policy, principalID, ok := s.requireV1T3Auth(w, ident, tapCfg, WorkOpRunCancel)
+	if !ok {
+		return
+	}
+	if !policy.AllowCancel {
+		s.journalRefusal("", fmt.Sprintf("device %q denied run.cancel by policy", policy.Device))
+		writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, map[string]any{
+			"reason": "device_rights_ceiling_exceeded",
+		}, "device is not authorized to cancel runs"))
+		return
+	}
+	if !waitauthority.ValidateRunID(runID) {
+		writeTapV1QMPError(w, qmpErr(qmpInvalidRequest, map[string]any{
+			"field":  "run_id",
+			"reason": "invalid_format",
+		}, "invalid canonical run_id %q", runID))
+		return
+	}
+	if !strings.HasPrefix(runID, "run-a-") {
+		writeTapV1QMPError(w, qmpErr(qmpUnsupportedAuthority, map[string]any{
+			"run_id":             runID,
+			"reason":             "legacy_store_read_only",
+			"required_authority": WorkAuthorityV2,
+		}, "remote cancel operates on authoritative run-a-* targets only; legacy stores are immutable"))
+		return
+	}
+
+	parsed, err := parseTapV1CancelRequest(r, runID, policy)
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+
+	fullDigest, err := canonicalT3RequestDigest(map[string]any{
+		"expected_stamp": parsed.ExpectedStamp,
+		"reason":         parsed.Reason,
+		"run_id":         runID,
+		"slot_id":        parsed.SlotID,
+		"target_id":      parsed.TargetID,
+		"target_kind":    string(parsed.TargetKind),
+	})
+	if err != nil {
+		writeTapV1Error(w, err)
+		return
+	}
+
+	st := s.v1T3State()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	now := s.now().UTC()
+	snap, qerr := s.checkV1T3AuthorityReady(now)
+	if qerr != nil {
+		writeTapV1QMPError(w, qerr)
+		return
+	}
+	st.pruneIdemLocked(now)
+
+	tr, scopeErr := checkV1T3CancelScope(snap, runID, parsed, policy, principalID)
+	if scopeErr != nil {
+		writeTapV1QMPError(w, scopeErr)
+		return
+	}
+
+	keyHash := waitauthority.HashIdempotencyKey(snap.Meta.HistoryLineage, principalID, "object.cancel."+string(parsed.TargetKind), parsed.IdempotencyKey)
+	existingSnap, hasExisting := snap.Idempotency[keyHash]
+	existingMeta, hasMeta := st.cancelIdem[keyHash]
+	if hasMeta && existingMeta.RequestDigest != fullDigest {
+		writeTapV1QMPError(w, qmpErr(qmpKeyConflict, map[string]any{
+			"idempotency_key": parsed.IdempotencyKey,
+			"operation":       WorkOpRunCancel,
+		}, "idempotency_key %q was already used with a different cancel payload", parsed.IdempotencyKey))
+		return
+	}
+	expectedStamp := parsed.ExpectedStamp
+	if hasExisting {
+		engineDigest := waitauthority.SHA256Digest([]byte(string(parsed.TargetKind) + ":" + parsed.TargetID + ":" + parsed.SlotID))
+		if existingSnap.RequestDigest == engineDigest && (!hasMeta || existingMeta.RequestDigest == fullDigest) {
+			// Skip pre-check of expected_stamp on verified exact-key replay since
+			// the winning cancel already advanced cancel_gen.
+			expectedStamp = ""
+		}
+	}
+
+	consumer := waitconsumer.NewConsumer(s.v1Authority, s.v1FenceTerm, tapServerAuthorityClock{now: s.now})
+	rec, perr := consumer.CancelObject(r.Context(), waitconsumer.CancelRequest{
+		Ingress:        v1T3AuthorityIngress(principalID),
+		TargetKind:     parsed.TargetKind,
+		TargetID:       parsed.TargetID,
+		SlotID:         parsed.SlotID,
+		BeadID:         tr.BeadID,
+		ExpectedStamp:  expectedStamp,
+		Reason:         parsed.Reason,
+		IdempotencyKey: parsed.IdempotencyKey,
+	})
+	if perr != nil {
+		writeTapV1QMPError(w, qmpErrFromAuthority(perr))
+		return
+	}
+
+	if !hasExisting {
+		if st.cancelIdem == nil {
+			st.cancelIdem = make(map[string]v1T3CancelIdemRecord)
+		}
+		st.cancelIdem[keyHash] = v1T3CancelIdemRecord{
+			RequestDigest: fullDigest,
+			RecordedAt:    now,
+		}
+	}
+
+	admStatus := WorkAdmissionStatusCanceled
+	if rec.Disposition == "delivery_unknown" {
+		admStatus = WorkAdmissionStatusIndeterminate
+	}
+	wireTargetKind := string(rec.TargetKind)
+	if rec.TargetKind == waitauthority.ObjectSubmission {
+		wireTargetKind = WorkCancelTargetPendingSubmission
+	}
+	writeTapV1JSON(w, http.StatusOK, WorkAdmissionEnvelope{
+		V:              qmpVersion,
+		Kind:           WorkEnvelopeKindAdmission,
+		Op:             WorkOpRunCancel,
+		AuthorityGrade: WorkAuthorityV2,
+		Admission: WorkAdmission{
+			Status:         admStatus,
+			RunID:          runID,
+			RunKind:        tr.RunKind,
+			Verb:           tr.Verb,
+			IdempotencyKey: parsed.IdempotencyKey,
+			AcceptedAt:     rec.CreatedAt.UTC(),
+			Deduped:        hasExisting,
+		},
+		Cancel: &WorkCancelDisposition{
+			CancelID:    rec.CancelID,
+			TargetKind:  wireTargetKind,
+			TargetID:    rec.TargetID,
+			SlotID:      parsed.SlotID,
+			Disposition: rec.Disposition,
+		},
+	})
 }

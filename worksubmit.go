@@ -48,8 +48,9 @@ const (
 	WorkFamilySubmitVerb = "submit.verb"
 	WorkFamilyRunCancel  = "run.cancel"
 
-	WorkAdmissionStatusAccepted = "accepted"
-	WorkAdmissionStatusCanceled = "canceled"
+	WorkAdmissionStatusAccepted      = "accepted"
+	WorkAdmissionStatusCanceled      = "canceled"
+	WorkAdmissionStatusIndeterminate = "indeterminate"
 
 	WorkCancelTargetRun                  = "run"
 	WorkCancelTargetPendingSubmission    = "pending_submission"
@@ -115,14 +116,26 @@ type WorkAdmission struct {
 	Deduped        bool           `json:"deduped"`
 }
 
+// WorkCancelDisposition records H3 object-specific cancellation metadata on an
+// authoritative run.cancel admission envelope without erasing committed
+// receipts R or pending RUN: obligations.
+type WorkCancelDisposition struct {
+	CancelID    string `json:"cancel_id"`
+	TargetKind  string `json:"target_kind"`
+	TargetID    string `json:"target_id"`
+	SlotID      string `json:"slot_id,omitempty"`
+	Disposition string `json:"disposition"`
+}
+
 // WorkAdmissionEnvelope is the qmp/1-extended wire envelope for write admissions.
 type WorkAdmissionEnvelope struct {
-	V                   int           `json:"v"`
-	Kind                string        `json:"kind"`
-	Op                  string        `json:"op"`
-	InstallationLineage string        `json:"installation_lineage,omitempty"`
-	AuthorityGrade      string        `json:"authority_grade"`
-	Admission           WorkAdmission `json:"admission"`
+	V                   int                    `json:"v"`
+	Kind                string                 `json:"kind"`
+	Op                  string                 `json:"op"`
+	InstallationLineage string                 `json:"installation_lineage,omitempty"`
+	AuthorityGrade      string                 `json:"authority_grade"`
+	Admission           WorkAdmission          `json:"admission"`
+	Cancel              *WorkCancelDisposition `json:"cancel,omitempty"`
 }
 
 func parseStrictJSONInt(raw any, field string) (int, error) {
@@ -135,6 +148,56 @@ func parseStrictJSONInt(raw any, field string) (int, error) {
 		return 0, qmpErr(qmpInvalidRequest, map[string]any{"field": field}, "%q must be an integer", field)
 	}
 	return v, nil
+}
+
+func decodeWorkCancelDisposition(raw any) (*WorkCancelDisposition, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	cObj, ok := raw.(map[string]any)
+	if !ok || cObj == nil {
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "cancel"}, `"cancel" must be a JSON object`)
+	}
+	if err := checkAllowedObjectFields(cObj, "cancel", []string{"cancel_id", "target_kind", "target_id", "slot_id", "disposition"}); err != nil {
+		return nil, err
+	}
+	cancelID, err := requireStringField(cObj, "cancel_id", "cancel")
+	if err != nil {
+		return nil, err
+	}
+	targetKind, err := requireStringField(cObj, "target_kind", "cancel")
+	if err != nil {
+		return nil, err
+	}
+	switch targetKind {
+	case WorkCancelTargetRun, WorkCancelTargetEffectSlot, WorkCancelTargetPendingSubmission, WorkCancelTargetMessageDelivery:
+	default:
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "cancel.target_kind"}, "unsupported cancel.target_kind %q", targetKind)
+	}
+	targetID, err := requireStringField(cObj, "target_id", "cancel")
+	if err != nil {
+		return nil, err
+	}
+	slotID, err := optionalStringField(cObj, "slot_id", "cancel")
+	if err != nil {
+		return nil, err
+	}
+	disposition, err := requireStringField(cObj, "disposition", "cancel")
+	if err != nil {
+		return nil, err
+	}
+	switch disposition {
+	case "canceled", "target_canceled", "suppressed", "delivery_suppressed", "delivery_unknown":
+	default:
+		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "cancel.disposition"}, "unsupported cancel.disposition %q", disposition)
+	}
+	return &WorkCancelDisposition{
+		CancelID:    cancelID,
+		TargetKind:  targetKind,
+		TargetID:    targetID,
+		SlotID:      slotID,
+		Disposition: disposition,
+	}, nil
 }
 
 // DecodeWorkAdmissionEnvelopeJSON strictly decodes a nested qmp/1 Admission
@@ -154,7 +217,7 @@ func DecodeWorkAdmissionEnvelopeJSON(raw []byte) (WorkAdmissionEnvelope, error) 
 			}, "flat admission envelope rejected: %q must appear inside nested \"admission\" object", flatKey)
 		}
 	}
-	if err := checkAllowedObjectFields(obj, "envelope", []string{"v", "kind", "op", "installation_lineage", "authority_grade", "admission"}); err != nil {
+	if err := checkAllowedObjectFields(obj, "envelope", []string{"v", "kind", "op", "installation_lineage", "authority_grade", "admission", "cancel"}); err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
 	vVal, ok := obj["v"]
@@ -181,6 +244,16 @@ func DecodeWorkAdmissionEnvelopeJSON(raw []byte) (WorkAdmissionEnvelope, error) 
 	}
 	if op != WorkOpRunSubmit && op != WorkOpRunCancel {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "op"}, "unsupported admission op %q", op)
+	}
+	var cancelDisp *WorkCancelDisposition
+	if rawCancel, hasCancel := obj["cancel"]; hasCancel {
+		if op != WorkOpRunCancel {
+			return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "cancel", "reason": "unknown_field"}, `field "cancel" is only valid on op=%q`, WorkOpRunCancel)
+		}
+		cancelDisp, err = decodeWorkCancelDisposition(rawCancel)
+		if err != nil {
+			return WorkAdmissionEnvelope{}, err
+		}
 	}
 	grade, err := requireStringField(obj, "authority_grade", "envelope")
 	if err != nil {
@@ -211,7 +284,9 @@ func DecodeWorkAdmissionEnvelopeJSON(raw []byte) (WorkAdmissionEnvelope, error) 
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	if status != WorkAdmissionStatusAccepted && status != WorkAdmissionStatusCanceled {
+	validStatus := status == WorkAdmissionStatusAccepted || status == WorkAdmissionStatusCanceled ||
+		(status == WorkAdmissionStatusIndeterminate && op == WorkOpRunCancel && cancelDisp != nil && cancelDisp.Disposition == "delivery_unknown")
+	if !validStatus {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.status"}, "unsupported admission.status %q", status)
 	}
 	runID, err := requireStringField(admObj, "run_id", "admission")
@@ -298,6 +373,7 @@ func DecodeWorkAdmissionEnvelopeJSON(raw []byte) (WorkAdmissionEnvelope, error) 
 			AcceptedAt:     acceptedAt,
 			Deduped:        deduped,
 		},
+		Cancel: cancelDisp,
 	}, nil
 }
 

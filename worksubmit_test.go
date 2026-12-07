@@ -2303,3 +2303,85 @@ func TestV2AuthB_NestedAdmissionRoundTripAndD1Close503Answer400(t *testing.T) {
 	_, err = DecodeWorkSubmitRequestJSON([]byte(`{"v":1,"op":"run.submit","idempotency_key":"k-argv","payload":{"kind":"verb","verb":"STATUS","target":"work-0142","argv":["rm","-rf","/"]}}`))
 	assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
 }
+
+func TestT3_AdmissionEnvelopeCancelDispositionRoundTripAndStrictRejections(t *testing.T) {
+	cancelJSON := `{
+  "v": 1,
+  "kind": "admission",
+  "op": "run.cancel",
+  "authority_grade": "authoritative_v2",
+  "admission": {
+    "status": "canceled",
+    "run_id": "run-a-1960e5d726649a4b24f6320e4451a295",
+    "run_kind": "verb",
+    "verb": "MERGE",
+    "idempotency_key": "cancel-slot-1",
+    "accepted_at": "2026-12-06T10:05:00Z",
+    "deduped": false
+  },
+  "cancel": {
+    "cancel_id": "cnl-112233445566",
+    "target_kind": "effect_slot",
+    "target_id": "run-a-1960e5d726649a4b24f6320e4451a295",
+    "slot_id": "slot-1",
+    "disposition": "suppressed"
+  }
+}`
+	env, err := DecodeWorkAdmissionEnvelopeJSON([]byte(cancelJSON))
+	if err != nil {
+		t.Fatalf("DecodeWorkAdmissionEnvelopeJSON(cancel): %v", err)
+	}
+	if env.Op != WorkOpRunCancel || env.Admission.Status != WorkAdmissionStatusCanceled || env.Cancel == nil || env.Cancel.Disposition != "suppressed" || env.Cancel.SlotID != "slot-1" {
+		t.Fatalf("unexpected decoded cancel admission: %+v", env)
+	}
+	reBytes, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeWorkAdmissionEnvelopeJSON(reBytes); err != nil {
+		t.Fatalf("re-decode cancel admission failed: %v", err)
+	}
+
+	// delivery_unknown uses status="indeterminate" instead of falsely claiming "canceled".
+	indetJSON := `{
+  "v": 1,
+  "kind": "admission",
+  "op": "run.cancel",
+  "authority_grade": "authoritative_v2",
+  "admission": {
+    "status": "indeterminate",
+    "run_id": "run-a-1960e5d726649a4b24f6320e4451a295",
+    "run_kind": "goal",
+    "idempotency_key": "cancel-del-1",
+    "accepted_at": "2026-12-06T10:05:00Z",
+    "deduped": false
+  },
+  "cancel": {
+    "cancel_id": "cnl-aabbccddeeff",
+    "target_kind": "message_delivery",
+    "target_id": "del-112233445566",
+    "disposition": "delivery_unknown"
+  }
+}`
+	indEnv, err := DecodeWorkAdmissionEnvelopeJSON([]byte(indetJSON))
+	if err != nil {
+		t.Fatalf("DecodeWorkAdmissionEnvelopeJSON(delivery_unknown): %v", err)
+	}
+	if indEnv.Admission.Status != WorkAdmissionStatusIndeterminate || indEnv.Cancel.Disposition != "delivery_unknown" {
+		t.Fatalf("unexpected indeterminate cancel envelope: %+v", indEnv)
+	}
+
+	// Reject cancel block on op=run.submit and reject indeterminate on non-delivery_unknown.
+	badSubmitCancel := strings.Replace(cancelJSON, `"op": "run.cancel"`, `"op": "run.submit"`, 1)
+	if _, err := DecodeWorkAdmissionEnvelopeJSON([]byte(badSubmitCancel)); err == nil {
+		t.Fatalf("expected error for cancel object on op=run.submit")
+	} else {
+		assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+	}
+	badIndet := strings.Replace(cancelJSON, `"status": "canceled"`, `"status": "indeterminate"`, 1)
+	if _, err := DecodeWorkAdmissionEnvelopeJSON([]byte(badIndet)); err == nil {
+		t.Fatalf("expected error for indeterminate status with disposition=suppressed")
+	} else {
+		assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
+	}
+}

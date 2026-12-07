@@ -1093,3 +1093,248 @@ func TestV2AuthB_ConfigDefaultOffT2bAndCustodyValidation(t *testing.T) {
 		t.Fatalf("expected 0600 socket mode rejection, got %v", err)
 	}
 }
+
+func TestT3_ConfigDefaultOffD9AndDeviceCeilingValidation(t *testing.T) {
+	def := defaultConfig()
+	if def.Tap.V1RemoteRunsEnabled || len(def.Tap.V1RemoteRunAllowedVerbs) != 0 || len(def.Tap.V1RemoteRunPolicies) != 0 {
+		t.Fatalf("default Tap config must keep T3 D9 gate off and policies empty: %+v", def.Tap)
+	}
+
+	validPolicy := TapRemoteRunPolicy{
+		Device:            "phone-1",
+		AllowGoal:         true,
+		AllowedVerbs:      []string{"MERGE"},
+		AllowCancel:       true,
+		CancelTargetKinds: []string{"run", "effect_slot"},
+		AllowedBeads:      []string{"work-0142"},
+	}
+
+	cases := []struct {
+		name    string
+		tap     TapConfig
+		wantErr string
+	}{
+		{
+			name: "t3 enabled without tap enabled",
+			tap: TapConfig{
+				Enabled:             false,
+				V1RemoteRunsEnabled: true,
+				V1RemoteRunPolicies: []TapRemoteRunPolicy{validPolicy},
+			},
+			wantErr: "v1_remote_runs_enabled requires [tap] enabled",
+		},
+		{
+			name: "t3 enabled with zero device policies fails closed",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunsEnabled:      true,
+			},
+			wantErr: "v1_remote_run_policies",
+		},
+		{
+			name: "server allowed verbs forbids delegated CLOSE",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunsEnabled:      true,
+				V1RemoteRunAllowedVerbs:  []string{"CLOSE"},
+				V1RemoteRunPolicies:      []TapRemoteRunPolicy{validPolicy},
+			},
+			wantErr: "forbids CLOSE",
+		},
+		{
+			name: "server allowed verbs forbids ANSWER",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunsEnabled:      true,
+				V1RemoteRunAllowedVerbs:  []string{"ANSWER"},
+				V1RemoteRunPolicies:      []TapRemoteRunPolicy{validPolicy},
+			},
+			wantErr: "forbids ANSWER",
+		},
+		{
+			name: "server allowed verbs rejects unknown or padded verbs",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunAllowedVerbs:  []string{" MERGE "},
+			},
+			wantErr: "unpadded",
+		},
+		{
+			name: "server allowed verbs rejects duplicates",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunAllowedVerbs:  []string{"MERGE", "merge"},
+			},
+			wantErr: "duplicate verb",
+		},
+		{
+			name: "policy forbids shared device missing from exclusive_non_agent_devices",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1", "laptop-shared"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunsEnabled:      true,
+				V1RemoteRunPolicies: []TapRemoteRunPolicy{{
+					Device:    "laptop-shared",
+					AllowGoal: true,
+				}},
+			},
+			wantErr: "exclusive_non_agent_devices",
+		},
+		{
+			name: "policy forbids device absent from tap devices allowlist",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunsEnabled:      true,
+				V1RemoteRunPolicies: []TapRemoteRunPolicy{{
+					Device:    "rogue-2",
+					AllowGoal: true,
+				}},
+			},
+			wantErr: "must also appear in [tap] devices",
+		},
+		{
+			name: "policy forbids CLOSE in device allowed_verbs",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunsEnabled:      true,
+				V1RemoteRunPolicies: []TapRemoteRunPolicy{{
+					Device:       "phone-1",
+					AllowGoal:    true,
+					AllowedVerbs: []string{"CLOSE"},
+				}},
+			},
+			wantErr: "forbids CLOSE",
+		},
+		{
+			name: "policy forbids decision_presentation cancel kind",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunsEnabled:      true,
+				V1RemoteRunPolicies: []TapRemoteRunPolicy{{
+					Device:            "phone-1",
+					AllowCancel:       true,
+					CancelTargetKinds: []string{"decision_presentation"},
+				}},
+			},
+			wantErr: "forbids",
+		},
+		{
+			name: "policy rejects cancel_target_kinds when allow_cancel is false",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunsEnabled:      true,
+				V1RemoteRunPolicies: []TapRemoteRunPolicy{{
+					Device:            "phone-1",
+					AllowGoal:         true,
+					AllowCancel:       false,
+					CancelTargetKinds: []string{"run"},
+				}},
+			},
+			wantErr: "requires allow_cancel",
+		},
+		{
+			name: "policy rejects duplicate devices",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunsEnabled:      true,
+				V1RemoteRunPolicies: []TapRemoteRunPolicy{
+					{Device: "phone-1", AllowGoal: true},
+					{Device: "PHONE-1.example.ts.net", AllowCancel: true},
+				},
+			},
+			wantErr: "duplicate policy",
+		},
+		{
+			name: "policy rejects invalid bead id",
+			tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"phone-1"},
+				ExclusiveNonAgentDevices: []string{"phone-1"},
+				V1RemoteRunsEnabled:      true,
+				V1RemoteRunPolicies: []TapRemoteRunPolicy{{
+					Device:       "phone-1",
+					AllowGoal:    true,
+					AllowedBeads: []string{"../escape"},
+				}},
+			},
+			wantErr: "invalid bead id",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{Tap: tc.tap}
+			err := cfg.validateTap()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validateTap() = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	// Valid TOML load round-trip and helper behavior.
+	dir := t.TempDir()
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+	cfgPath := filepath.Join(dir, "config.toml")
+	raw := `
+repo = "/tmp/repo"
+
+[tap]
+enabled = true
+devices = ["phone-1", "laptop-shared"]
+exclusive_non_agent_devices = ["phone-1"]
+v1_remote_runs_enabled = true
+v1_remote_run_allowed_verbs = ["MERGE", "DISPATCH"]
+
+[[tap.v1_remote_run_policies]]
+device = "phone-1"
+allow_goal = true
+allowed_verbs = ["MERGE"]
+allow_cancel = true
+allowed_beads = ["work-0142"]
+cancel_own_only = true
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig valid T3 config: %v", err)
+	}
+	if !loaded.Tap.V1RemoteRunsEnabled || !loaded.Tap.v1RemoteVerbAllowed("MERGE") || !loaded.Tap.v1RemoteVerbAllowed("DISPATCH") || loaded.Tap.v1RemoteVerbAllowed("CLOSE") {
+		t.Fatalf("unexpected loaded T3 server verbs: %+v", loaded.Tap)
+	}
+	pol, ok := loaded.Tap.v1RemoteRunPolicy("PHONE-1.example.ts.net")
+	if !ok || !pol.AllowGoal || !pol.allowsVerb("MERGE") || pol.allowsVerb("DISPATCH") || pol.allowsVerb("CLOSE") {
+		t.Fatalf("unexpected device policy: ok=%v pol=%+v", ok, pol)
+	}
+	if !pol.allowsBead("work-0142") || pol.allowsBead("work-9999") || pol.allowsBead("") {
+		t.Fatalf("unexpected bead ceiling evaluation for %+v", pol)
+	}
+	if !pol.allowsCancelTargetKind("run") || !pol.allowsCancelTargetKind("effect_slot") || pol.allowsCancelTargetKind("pending_submission") || pol.allowsCancelTargetKind("decision_presentation") {
+		t.Fatalf("unexpected default cancel target kinds for %+v", pol)
+	}
+	if _, sharedOK := loaded.Tap.v1RemoteRunPolicy("laptop-shared"); sharedOK {
+		t.Fatalf("shared device must not have a T3 policy")
+	}
+}
