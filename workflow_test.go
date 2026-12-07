@@ -968,4 +968,34 @@ func TestV2AuthC_WorkflowH1FencingNoCachedDigestReuseAndH3Cancel(t *testing.T) {
 			t.Fatal("receipt R must remain intact after cancelWorkflow")
 		}
 	})
+
+	// 4. Layer-2 defense-in-depth: cancelWorkflow under HERDR_ENV=1 + HERDR_PANE_ID
+	// refuses default-operator claim with 403 not_authorized.
+	t.Run("H3 Layer-2 default operator cancelWorkflow refused", func(t *testing.T) {
+		f, _, clock, consumer, ingress, binding, _ := makeWFAuth(t)
+		clock.Set(base.Add(5 * time.Minute))
+		f.clock = base.Add(5 * time.Minute)
+		env := f.env()
+		env.consumer = consumer
+		env.ingress = ingress
+		env.authBinding = binding
+		env.cancelKey = "wf-cnl-l2"
+		env.cancelExpectedStamp = "cancel_gen:1"
+
+		st, err := startWorkflow(ctx, env, WorkflowSpec{
+			Version: 1, Bead: "work-0142",
+			Steps: []WorkflowStep{
+				{Name: "confirm", Kind: wfStepApproval, Class: 4, AlwaysAsk: true, Question: "Proceed?"},
+			},
+		})
+		if err != nil || st.Status != wfStatusWaiting {
+			t.Fatalf("startWorkflow waiting expected: st=%+v err=%v", st, err)
+		}
+		t.Setenv(layerEnv, layerExec)
+		_, cerr := cancelWorkflow(env, st.ID, "worker trying default operator cancel", "")
+		var perr *waitauthority.ProtocolError
+		if !errors.As(cerr, &perr) || perr.Code != waitauthority.CodeNotAuthorized || perr.Details["reason"] != "layer2_default_operator_refused" {
+			t.Fatalf("Layer-2 default-operator cancelWorkflow expected 403 layer2_default_operator_refused, got %v", cerr)
+		}
+	})
 }

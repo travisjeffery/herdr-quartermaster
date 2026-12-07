@@ -60,6 +60,51 @@ func RefuseDelegatedClose(
 			BeadID:     beadID,
 		})
 	}
+	// If ApplyWait observed the authoritative bead as closed, reflect that in taskState.
+	if perr != nil && perr.Details != nil {
+		if ts, ok := perr.Details["task_state"].(string); ok && ts == string(waitauthority.BeadStatusClosed) {
+			taskState = waitauthority.BeadStatusClosed
+		}
+	}
+
+	isPreExistingLegacy := legacy != nil && legacy.RunID != ""
+	if isPreExistingLegacy && taskState == waitauthority.BeadStatusClosed && (perr == nil || perr.Code == waitauthority.CodeUnsupportedAuthority) {
+		perr = waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+			"reason":              "already_closed_by_other_attempt",
+			"effects_disposition": "disabled",
+			"task_state":          string(waitauthority.BeadStatusClosed),
+			"exempt_admissions":   0,
+			"close_admissions":    0,
+		}, "Pre-existing delegated CLOSE %s targets bead %s which is already closed by another actor (no legacy mutation, no synthetic success).", legacy.RunID, beadID)
+		ev := &WitnessedRefusalEvent{
+			V:                              waitauthority.ProtocolVersion,
+			Kind:                           "run.refused",
+			AuthorityGrade:                 string(waitauthority.AuthorityGradeAuthoritativeV2),
+			RecordedAt:                     now,
+			Bead:                           beadID,
+			LegacyHistoryImmutable:         true,
+			RetroactivePromotionProhibited: true,
+			RefusalCode:                    waitauthority.CodeInvalidTransition,
+			Reason:                         "already_closed_by_other_attempt",
+			RequiredGate:                   "D1",
+			NewReceiptsMinted:              0,
+			ExemptAdmissions:               0,
+			CloseAdmissions:                0,
+			Evaluator:                      nil,
+			EffectsDisposition:             "disabled",
+			TaskState:                      waitauthority.BeadStatusClosed,
+			RunID:                          legacy.RunID,
+			TargetPriorAuthorityGrade:      legacy.PriorAuthorityGrade,
+			TargetPriorState:               legacy.PriorState,
+			TargetPriorAuthorizationStatus: legacy.PriorAuthStatus,
+			TargetPriorAuthorizationMode:   legacy.PriorAuthMode,
+			TargetPriorChooser:             legacy.PriorChooser,
+			TargetPriorReceiptID:           legacy.PriorReceiptID,
+			TargetPriorResult:              legacy.PriorResult,
+		}
+		return ev, perr
+	}
+
 	if perr == nil {
 		perr = waitauthority.NewDelegatedCloseDisabledError(taskState)
 	}

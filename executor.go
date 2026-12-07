@@ -87,7 +87,6 @@ type executor struct {
 	sinks       map[string]waitconsumer.ConditionalSink
 	ingress     waitauthority.IngressContext
 	observeHead func(ctx context.Context, s Step) (string, error)
-	lastAuthErr *waitauthority.ProtocolError
 
 	mu    sync.Mutex
 	socks map[string]net.Listener
@@ -309,10 +308,10 @@ func (x *executor) execPlan(ctx context.Context, digest string) (string, error) 
 	}
 	if e, ok := lastRun(events); ok && (e.Kind == planDone || e.Kind == planFailed) {
 		if x.consumer != nil && e.Kind == planFailed {
-			x.lastAuthErr = waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+			perr := waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
 				"reason": "terminal_failed_plan_cannot_restart_under_old_approval",
 			}, "Terminal failed plan %s cannot be restarted under an old approval.", short(digest))
-			return planFailed, x.lastAuthErr
+			return planFailed, perr
 		}
 		return e.Kind, nil
 	}
@@ -355,8 +354,6 @@ func (x *executor) execPlan(ctx context.Context, digest string) (string, error) 
 // conditional sinks, enforcing H1 last-consumer fencing across every step and
 // resume without trusting digest-only planApproved events or cached completions.
 func (x *executor) execPlanAuthoritative(ctx context.Context, digest string, p Plan, events []planEvent, b Bead, class int) (string, error) {
-	x.lastAuthErr = nil
-
 	// Reject standalone spoofing / missing parent receipt lineage.
 	if p.Authority == nil || strings.TrimSpace(p.Authority.ReceiptID) == "" {
 		standalone := p.Authority != nil && p.Authority.Standalone
@@ -378,7 +375,6 @@ func (x *executor) execPlanAuthoritative(ctx context.Context, digest string, p P
 				"reason": "missing_parent_receipt_lineage",
 			}, "Authoritative plan %s requires parent receipt lineage.", short(digest))
 		}
-		x.lastAuthErr = perr
 		kind, endErr := x.end(digest, p, class, planFailed, perr.Error())
 		if endErr != nil {
 			return kind, endErr
@@ -409,13 +405,26 @@ func (x *executor) execPlanAuthoritative(ctx context.Context, digest string, p P
 		if slotID == "" {
 			slotID = fmt.Sprintf("slot-%d", n)
 		}
-		intentKey := auth.IntentKey
-		if intentKey == "" {
-			intentKey = fmt.Sprintf("plan:%s:%s:step:%d", auth.ChildInstanceID, slotID, n)
+		childInstanceID := auth.ChildInstanceID
+		if len(auth.ChildInstanceIDs) > i && auth.ChildInstanceIDs[i] != "" {
+			childInstanceID = auth.ChildInstanceIDs[i]
+		} else if len(p.Steps) > 1 && childInstanceID != "" {
+			childInstanceID = fmt.Sprintf("%s:%s", childInstanceID, slotID)
 		}
-		manifest := stepToEffectManifest(p, s, beadIncarnation, slotID, intentKey)
+		intentKey := ""
+		if len(auth.IntentKeys) > i && auth.IntentKeys[i] != "" {
+			intentKey = auth.IntentKeys[i]
+		} else if auth.IntentKey != "" {
+			if len(p.Steps) == 1 {
+				intentKey = auth.IntentKey
+			} else {
+				intentKey = fmt.Sprintf("%s:%s", auth.IntentKey, slotID)
+			}
+		} else {
+			intentKey = fmt.Sprintf("plan:%s:%s:step:%d", childInstanceID, slotID, n)
+		}
+		manifest := stepToEffectManifest(p, s, beadIncarnation, slotID, childInstanceID, intentKey)
 		if perr := manifest.Validate(); perr != nil {
-			x.lastAuthErr = perr
 			kind, endErr := x.end(digest, p, class, planFailed, perr.Error())
 			if endErr != nil {
 				return kind, endErr
@@ -425,9 +434,36 @@ func (x *executor) execPlanAuthoritative(ctx context.Context, digest string, p P
 
 		observedHead := s.Pre["head_sha"]
 		if x.observeHead != nil {
-			if h, herr := x.observeHead(ctx, s); herr == nil && h != "" {
-				observedHead = h
+			h, herr := x.observeHead(ctx, s)
+			if herr != nil || strings.TrimSpace(h) == "" {
+				reason := "empty_observed_head_sha"
+				if herr != nil {
+					reason = herr.Error()
+				}
+				if state == "pending" {
+					perr := waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
+						"reason":   "head_observation_unavailable",
+						"slot_id":  slotID,
+						"observer": reason,
+					}, "Cannot observe live head SHA while recovering IN_DOUBT step %d (%s); zero resends performed.", n, reason)
+					kind, endErr := x.end(digest, p, class, planNeedsMe, perr.Error())
+					if endErr != nil {
+						return kind, endErr
+					}
+					return kind, perr
+				}
+				perr := waitauthority.NewError(waitauthority.CodeUnavailable, map[string]any{
+					"reason":   "head_observation_unavailable",
+					"slot_id":  slotID,
+					"observer": reason,
+				}, "Cannot observe live head SHA for step %d (%s); admission refused fail-closed.", n, reason)
+				kind, endErr := x.end(digest, p, class, planFailed, perr.Error())
+				if endErr != nil {
+					return kind, endErr
+				}
+				return kind, perr
 			}
+			observedHead = h
 		}
 
 		var sink waitconsumer.ConditionalSink
@@ -454,7 +490,6 @@ func (x *executor) execPlanAuthoritative(ctx context.Context, digest string, p P
 				MaxRetries:   1,
 			}, sink)
 			if recErr != nil {
-				x.lastAuthErr = recErr
 				kind, endErr := x.end(digest, p, class, planNeedsMe, fmt.Sprintf("step %d IN_DOUBT: %s", n, recErr.Error()))
 				if endErr != nil {
 					return kind, endErr
@@ -467,6 +502,7 @@ func (x *executor) execPlanAuthoritative(ctx context.Context, digest string, p P
 			}); err != nil {
 				return "", err
 			}
+			events, _ = readPlanEvents(digest)
 			continue
 		}
 
@@ -481,7 +517,6 @@ func (x *executor) execPlanAuthoritative(ctx context.Context, digest string, p P
 			ObservedHeadSHA: observedHead,
 		}, sink)
 		if perr != nil {
-			x.lastAuthErr = perr
 			if perr.Code == waitauthority.CodeEffectIndeterminate {
 				_ = x.record(digest, p, planEvent{Kind: planOutcome, Class: class, Step: n, Attempt: attempt, Result: resultUnknown, Evidence: perr.Error()})
 				kind, endErr := x.end(digest, p, class, planNeedsMe, perr.Error())
@@ -513,7 +548,7 @@ func (x *executor) execPlanAuthoritative(ctx context.Context, digest string, p P
 	return x.end(digest, p, class, planDone, "")
 }
 
-func stepToEffectManifest(p Plan, s Step, beadIncarnation int, slotID, intentKey string) waitconsumer.EffectManifest {
+func stepToEffectManifest(p Plan, s Step, beadIncarnation int, slotID, childInstanceID, intentKey string) waitconsumer.EffectManifest {
 	auth := p.Authority
 	m := waitconsumer.EffectManifest{
 		BeadID:          p.Bead,
@@ -524,7 +559,7 @@ func stepToEffectManifest(p Plan, s Step, beadIncarnation int, slotID, intentKey
 		HeadSHA:         s.Pre["head_sha"],
 		PreviewDigest:   s.Pre["plan_digest"],
 		SlotID:          slotID,
-		ChildInstanceID: auth.ChildInstanceID,
+		ChildInstanceID: childInstanceID,
 		DecisionID:      auth.DecisionID,
 		DecisionRev:     auth.DecisionRev,
 		ReceiptID:       auth.ReceiptID,

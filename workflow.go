@@ -1084,7 +1084,9 @@ func cancelWorkflow(env workflowEnv, ref, reason, by string) (workflowState, err
 		reason = "canceled"
 	}
 	now := env.clock().UTC()
+	byProvided := strings.TrimSpace(by) != ""
 	if env.consumer != nil {
+		layer2Refused := layer2Caller(os.Getenv) && (!byProvided || env.cfg.isOperator(by))
 		targetID := spec.ID
 		if env.authBinding != nil && env.authBinding.TargetID != "" {
 			targetID = env.authBinding.TargetID
@@ -1093,7 +1095,16 @@ func cancelWorkflow(env workflowEnv, ref, reason, by string) (workflowState, err
 		if key == "" {
 			key = fmt.Sprintf("wf-cancel:%s:%d", spec.ID, now.UnixNano())
 		}
-		if _, perr := env.consumer.CancelTarget(context.Background(), env.ingress, spec.Bead, targetID, env.cancelExpectedStamp, reason, key); perr != nil {
+		if _, perr := env.consumer.CancelObject(context.Background(), waitconsumer.CancelRequest{
+			Ingress:                      env.ingress,
+			TargetKind:                   waitauthority.ObjectRun,
+			TargetID:                     targetID,
+			BeadID:                       spec.Bead,
+			ExpectedStamp:                env.cancelExpectedStamp,
+			Reason:                       reason,
+			IdempotencyKey:               key,
+			Layer2DefaultOperatorRefused: layer2Refused,
+		}); perr != nil {
 			return st, perr
 		}
 	}

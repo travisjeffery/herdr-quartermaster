@@ -66,6 +66,9 @@ func (c *Consumer) CancelObject(ctx context.Context, req CancelRequest) (*waitau
 		}, "Effect slot cancellation requires explicit slot_id.")
 	}
 
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
 	if req.ExpectedStamp != "" && c.Engine != nil && req.TargetKind == waitauthority.ObjectRun {
 		snap := c.Engine.Store().Snapshot()
 		if tgt, ok := snap.Targets[req.TargetID]; ok {

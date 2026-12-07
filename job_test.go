@@ -1575,8 +1575,15 @@ func TestV2AuthC_D1DelegatedCloseRefusalAnd5FrozenLegacyHistories(t *testing.T) 
 			for _, hx := range histories {
 				_, err := stepJob(context.Background(), env, hx.id)
 				var perr *waitauthority.ProtocolError
-				if !errors.As(err, &perr) || perr.Code != waitauthority.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable {
-					t.Fatalf("%s (bead=%s) expected 503 unsupported_authority, got %v", hx.name, extStatus, err)
+				if extStatus == StatusClosed {
+					if !errors.As(err, &perr) || perr.Code != waitauthority.CodeInvalidTransition || perr.HTTPStatus() != http.StatusConflict ||
+						perr.Details["reason"] != "already_closed_by_other_attempt" || perr.Details["effects_disposition"] != "disabled" {
+						t.Fatalf("%s (bead=closed) expected 409 invalid_transition already_closed_by_other_attempt, got %v", hx.name, err)
+					}
+				} else {
+					if !errors.As(err, &perr) || perr.Code != waitauthority.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable {
+						t.Fatalf("%s (bead=%s) expected 503 unsupported_authority, got %v", hx.name, extStatus, err)
+					}
 				}
 				// Verify probeJobEffect also NEVER synthesizes happened=true even when bead is externally closed!
 				spec, evs, _ := loadJob(hx.id)
@@ -1822,6 +1829,138 @@ func TestV2AuthC_JobH1MergeFencingInDoubtAndH3Cancel(t *testing.T) {
 		}
 		if _, ok := eng.Store().Snapshot().Receipts[binding.ReceiptID]; !ok {
 			t.Fatal("receipt R must remain intact after cancelJob")
+		}
+	})
+
+	// H1/S2 & H1/S3: ViewPR error fails closed on both execMergeJobAuthoritative and
+	// reconcilePendingJob (never falls back to stale BoundHeadSHA), and reconcilePendingJob
+	// recovers IN_DOUBT JobVerbDispatch via DispatchSink.
+	t.Run("ViewPR errors fail closed and reconcilePendingJob handles live ViewPR and DispatchSink", func(t *testing.T) {
+		_, clock, consumer, ingress, binding := setupAuthMerge(t)
+		sink := waitconsumer.NewInMemoryConditionalSink(1, headH, clock)
+		clock.Set(base.Add(5 * time.Minute))
+
+		// 1. execMergeJobAuthoritative fails closed 503 when ViewPR errors (0 sends).
+		jErr, _ := submitJob(JobRequest{Verb: JobVerbMerge, Target: "work-0142", By: "coordinator", Class: 4}, "m-viewpr-err", base.Add(5*time.Minute))
+		envErr := JobEnv{
+			Cfg: defaultConfig(), Show: func(string) (Bead, error) { return Bead{ID: "work-0142", Status: StatusInProgress}, nil },
+			ViewPR: func(context.Context, string) (PR, error) { return PR{}, errors.New("github 502") },
+			Now:    func() time.Time { t0, _ := clock.Now(); return t0 }, Consumer: consumer, Ingress: ingress,
+			MergeSink: sink, AuthBinding: binding, BoundRepo: "example/service-api", BoundPRNumber: 88, BoundBaseRef: "main", BoundMethod: "squash", BoundHeadSHA: headH,
+		}
+		_, err := stepJob(ctx, envErr, jErr.Job)
+		var perr *waitauthority.ProtocolError
+		if !errors.As(err, &perr) || perr.Code != waitauthority.CodeUnavailable || perr.Details["reason"] != "head_observation_unavailable" || sink.SendCount() != 0 {
+			t.Fatalf("ViewPR error must fail closed 503 with 0 sends, got err=%v sends=%d", err, sink.SendCount())
+		}
+
+		// 2. reconcilePendingJob calls ViewPR: fails closed 409 effect_indeterminate on ViewPR error,
+		// and detects head drift when ViewPR returns H2 (0 resends).
+		sink2 := waitconsumer.NewInMemoryConditionalSink(1, headH, clock)
+		sink2.LoseNextReply = true
+		sink2.LoseReplyApplied = false
+		sink2.DelayedSendsExcluded = true
+		jRec, _ := submitJob(JobRequest{Verb: JobVerbMerge, Target: "work-0142", By: "coordinator", Class: 4}, "m-rec-viewpr", base.Add(6*time.Minute))
+		envRec := envErr
+		envRec.MergeSink = sink2
+		envRec.ViewPR = func(context.Context, string) (PR, error) { return PR{HeadSHA: headH}, nil }
+		// Admit & lose reply directly so job has a pending intent event and slot is IN_DOUBT.
+		spec, _, _ := loadJob(jRec.Job)
+		_ = appendJobEvent(spec, jobEvent{At: base.Add(6 * time.Minute), Kind: jobEventIntent, Attempt: 1, Bead: "work-0142", PR: prURL, Head: headH, Class: 4, Level: -1})
+		if _, aerr := consumer.AdmitAndExecute(ctx, waitconsumer.ExecuteRequest{
+			Ingress: ingress, ObservedHeadSHA: headH,
+			Manifest: waitconsumer.EffectManifest{
+				BeadID: "work-0142", BeadIncarnation: 1, TargetID: binding.TargetID,
+				Verb: JobVerbMerge, Kind: "github.pr.merge", Target: prURL,
+				Repo: "example/service-api", PRNumber: 88, HeadSHA: headH, BaseRef: "main", MergeMethod: "squash",
+				SlotID: binding.SlotID, ChildInstanceID: binding.ChildInstanceID, DecisionID: binding.DecisionID,
+				DecisionRev: 1, ReceiptID: binding.ReceiptID, Attempt: 1, UseUntil: binding.UseUntil, IntentKey: binding.IntentKey,
+			},
+		}, sink2); aerr == nil || aerr.Code != waitauthority.CodeEffectIndeterminate {
+			t.Fatalf("expected IN_DOUBT setup, got %v", aerr)
+		}
+		// ViewPR failure during reconcilePendingJob -> 409 effect_indeterminate, 0 resends.
+		viewCalls := 0
+		envRec.ViewPR = func(context.Context, string) (PR, error) {
+			viewCalls++
+			return PR{}, errors.New("github timeout")
+		}
+		vRec := reconstructJob(spec, mustReadJobEvents(spec.ID), base.Add(6*time.Minute))
+		_, rerr := reconcilePendingJob(ctx, envRec, spec, vRec, func(ev jobEvent) error { return appendJobEvent(spec, ev) })
+		if !errors.As(rerr, &perr) || perr.Code != waitauthority.CodeEffectIndeterminate || perr.Details["reason"] != "head_observation_unavailable" || viewCalls != 1 || sink2.SendCount() != 1 {
+			t.Fatalf("reconcilePendingJob ViewPR failure expected 409 effect_indeterminate with 0 resends, got err=%v calls=%d sends=%d", rerr, viewCalls, sink2.SendCount())
+		}
+		// ViewPR returns drifted head H2 -> permanently taints target, 0 resends.
+		envRec.ViewPR = func(context.Context, string) (PR, error) {
+			viewCalls++
+			return PR{HeadSHA: headH2}, nil
+		}
+		_, rerrDrift := reconcilePendingJob(ctx, envRec, spec, vRec, func(ev jobEvent) error { return appendJobEvent(spec, ev) })
+		if !errors.As(rerrDrift, &perr) || perr.Code != waitauthority.CodeEffectIndeterminate || sink2.SendCount() != 1 {
+			t.Fatalf("reconcilePendingJob drifted head expected 409 effect_indeterminate with 0 resends, got err=%v sends=%d", rerrDrift, sink2.SendCount())
+		}
+
+		// 3. reconcilePendingJob handles IN_DOUBT JobVerbDispatch via DispatchSink (0 resends when applied).
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		engD, _, clockD, consumerD, ingressD := newV2AuthCTestEngine(t, base)
+		admD, perrD := engD.SubmitRun(ctx, waitauthority.SubmitRunRequest{
+			FenceTerm: 1, Ingress: ingressD, IdempotencyKey: "job-disp-1",
+			RunKind: "verb", Verb: "DISPATCH", BeadID: "work-0142",
+		})
+		if perrD != nil {
+			t.Fatalf("SubmitRun dispatch: %v", perrD)
+		}
+		ttlD := int64(3600)
+		decD, perrD := engD.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+			FenceTerm: 1, Ingress: ingressD, DecisionID: "dec-4e5f6a7b8c9d", Rev: 1,
+			BeadID: "work-0142", TargetRef: admD.Admission.RunID, TargetAttempt: 1,
+			OwnedByTargetID: admD.Admission.RunID, UseTTLSeconds: &ttlD, Class: 3,
+			OwnerActor: "coordinator", RecipientID: "worker:work-0142",
+		})
+		if perrD != nil {
+			t.Fatalf("PublishDecision dispatch: %v", perrD)
+		}
+		rcptD, perrD := engD.CommitAgentChoice(ctx, waitauthority.CommitAgentChoiceRequest{
+			FenceTerm: 1, Ingress: ingressD, AgentName: "coordinator",
+			DecisionID: decD.DecisionID, Rev: decD.Rev, OptionID: "1", StatedClass: 3, AutonomyLevel: 5,
+		})
+		if perrD != nil {
+			t.Fatalf("CommitAgentChoice dispatch: %v", perrD)
+		}
+		dispSink := waitconsumer.NewInMemoryConditionalSink(1, "", clockD)
+		dispSink.LoseNextReply = true
+		dispSink.LoseReplyApplied = true
+		clockD.Set(base.Add(5 * time.Minute))
+		dispBind := &PlanAuthorityBinding{
+			BeadIncarnation: 1, ChildInstanceID: "disp-child-1",
+			DecisionID: decD.DecisionID, DecisionRev: 1, ReceiptID: rcptD.ReceiptID,
+			TargetID: admD.Admission.RunID, Attempt: 1, SlotID: "slot-1",
+			UseUntil: rcptD.UseUntil.UTC(), IntentKey: "disp-intent-1",
+		}
+		jDisp, _ := submitJob(JobRequest{Verb: JobVerbDispatch, Target: "work-0142", By: "coordinator", Class: 3}, "d-indoubt", base.Add(5*time.Minute))
+		envDisp := JobEnv{
+			Cfg: defaultConfig(), Show: func(string) (Bead, error) { return Bead{ID: "work-0142", Status: StatusInProgress}, nil },
+			Now: func() time.Time { t0, _ := clockD.Now(); return t0 }, Consumer: consumerD, Ingress: ingressD,
+			DispatchSink: dispSink, AuthBinding: dispBind, BoundRole: "implementer", BoundWorkspaceMode: "worktree",
+		}
+		specD, _, _ := loadJob(jDisp.Job)
+		_ = appendJobEvent(specD, jobEvent{At: base.Add(5 * time.Minute), Kind: jobEventIntent, Attempt: 1, Bead: "work-0142", Class: 3, Level: -1})
+		if _, aerr := consumerD.AdmitAndExecute(ctx, waitconsumer.ExecuteRequest{
+			Ingress: ingressD,
+			Manifest: waitconsumer.EffectManifest{
+				BeadID: "work-0142", BeadIncarnation: 1, TargetID: dispBind.TargetID,
+				Verb: JobVerbDispatch, Kind: "worker.dispatch", Target: "work-0142",
+				TargetRole: "implementer", WorkspaceMode: "worktree",
+				SlotID: dispBind.SlotID, ChildInstanceID: dispBind.ChildInstanceID, DecisionID: dispBind.DecisionID,
+				DecisionRev: 1, ReceiptID: dispBind.ReceiptID, Attempt: 1, UseUntil: dispBind.UseUntil, IntentKey: dispBind.IntentKey,
+			},
+		}, dispSink); aerr == nil || aerr.Code != waitauthority.CodeEffectIndeterminate {
+			t.Fatalf("expected dispatch IN_DOUBT setup, got %v", aerr)
+		}
+		vDisp := reconstructJob(specD, mustReadJobEvents(specD.ID), base.Add(5*time.Minute))
+		doneDisp, derr := reconcilePendingJob(ctx, envDisp, specD, vDisp, func(ev jobEvent) error { return appendJobEvent(specD, ev) })
+		if derr != nil || doneDisp.State != JobStateDone || dispSink.SendCount() != 1 || dispSink.ProbeCount() != 1 {
+			t.Fatalf("dispatch reconcilePendingJob failed: v=%+v err=%v sends=%d probes=%d", doneDisp, derr, dispSink.SendCount(), dispSink.ProbeCount())
 		}
 	})
 }

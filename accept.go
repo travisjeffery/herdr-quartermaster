@@ -2353,6 +2353,7 @@ type closeAuthorityOpts struct {
 	Ingress                       waitauthority.IngressContext
 	Mode                          waitauthority.CloseMode
 	AutonomyLevel                 int
+	CriteriaRev                   int
 	VerdictID                     string
 	EvaluatedDeliverableDigest    string
 	EvaluatedEvidenceBundleDigest string
@@ -2682,6 +2683,7 @@ func validateUniversalCandidatePassForBackend(
 			if c.CriterionID != "" && c.CriterionID != expectedID {
 				// Allow lookup by ID while verifying exact text/digest match below.
 				if wantText, ok := reqByID[c.CriterionID]; ok {
+					expectedID = c.CriterionID
 					expectedText = wantText
 				}
 			}
@@ -2932,6 +2934,14 @@ func closeBeadAuthoritative(cfg Config, env closeEnv, b Bead, reason, by string,
 		return nil
 	}
 
+	// §7.4 Path 2 pre-close guards MUST run BEFORE invoking env.verify so guard
+	// failures are never masked as 503 verifier_unavailable and no unnecessary
+	// verifier subprocess is spawned.
+	currentCriteriaRev, guardErr := precheckPath2CloseGuards(env.authority, opts, actorKind, b.ID)
+	if guardErr != nil {
+		return guardErr
+	}
+
 	prompt := verifierPrompt(cfg, b)
 	backend := cfg.Verifier.Backend
 	if backend == "" {
@@ -3030,7 +3040,7 @@ func closeBeadAuthoritative(cfg Config, env closeEnv, b Bead, reason, by string,
 		}
 		bRev := c.BoundCriteriaRev
 		if bRev == 0 {
-			bRev = 1
+			bRev = currentCriteriaRev
 		}
 		bBundle := c.BoundEvidenceBundleDigest
 		if bBundle == "" {
@@ -3096,6 +3106,163 @@ func closeBeadAuthoritative(cfg Config, env closeEnv, b Bead, reason, by string,
 	opts.LastResponse = resp
 	fmt.Fprintf(w, "closed %s\n", b.ID)
 	return nil
+}
+
+// precheckPath2CloseGuards enforces §7.4 Path 2 pre-close guards BEFORE
+// spawning env.verify and returns the authoritative bead's current CriteriaRev
+// so candidate PASS verdicts bind to the live criteria revision instead of a
+// hardcoded 1.
+func precheckPath2CloseGuards(
+	authority waitauthority.ApplyWait,
+	opts *closeAuthorityOpts,
+	actorKind string,
+	beadID string,
+) (int, *waitauthority.ProtocolError) {
+	if !opts.Ingress.Authenticated {
+		return 0, waitauthority.GenericNotAuthorizedError("unauthenticated")
+	}
+	if opts.Ingress.IngressMechanism == waitauthority.MechTap ||
+		opts.Ingress.IngressMechanism == waitauthority.MechOperatorDevice ||
+		opts.Ingress.RemoteDeviceID != "" {
+		return 0, waitauthority.GenericNotAuthorizedError("remote_carrier_cannot_close_non_human_eval")
+	}
+	if actorKind != "worker" && actorKind != "coordinator" {
+		return 0, waitauthority.NewError(waitauthority.CodeNotAuthorized, map[string]any{
+			"reason":            "invalid_standalone_verifier_caller",
+			"exempt_admissions": 0,
+			"close_admissions":  0,
+		}, "Standalone verifier close requires worker or coordinator caller.")
+	}
+	if opts.AutonomyLevel < 3 {
+		return 0, waitauthority.NewError(waitauthority.CodeAboveLevel, map[string]any{
+			"required_class":    3,
+			"autonomy_level":    opts.AutonomyLevel,
+			"exempt_admissions": 0,
+			"close_admissions":  0,
+		}, "Standalone close (class 3) exceeds effective autonomy level %d.", opts.AutonomyLevel)
+	}
+
+	criteriaRev := opts.CriteriaRev
+	if criteriaRev <= 0 {
+		criteriaRev = 1
+	}
+	eng, ok := authority.(*waitauthority.Engine)
+	if !ok || eng == nil {
+		return criteriaRev, nil
+	}
+
+	snap := eng.Store().Snapshot()
+	if snap.Meta.Barrier != waitauthority.BarrierActive {
+		return 0, waitauthority.NewStoppedBarrierError()
+	}
+	if snap.Meta.FenceTerm > 0 && opts.FenceTerm != snap.Meta.FenceTerm {
+		return 0, waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+			"reason":             "stale_fence_term",
+			"request_fence_term": opts.FenceTerm,
+			"active_fence_term":  snap.Meta.FenceTerm,
+			"exempt_admissions":  0,
+			"close_admissions":   0,
+		}, "External fence term %d does not match active authority fence term %d.", opts.FenceTerm, snap.Meta.FenceTerm)
+	}
+	authBead, exists := snap.Beads[beadID]
+	if !exists {
+		return 0, waitauthority.NewError(waitauthority.CodeNotFound, nil, "bead %q not found", beadID)
+	}
+	if !waitauthority.IsActiveStatus(authBead.Status) {
+		return 0, waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+			"task_state":        string(authBead.Status),
+			"exempt_admissions": 0,
+			"close_admissions":  0,
+		}, "bead %q is not in an active non-closed status", beadID)
+	}
+
+	var pendingIDs, cmdDigests []string
+	for _, obl := range snap.Obligations {
+		if obl.BeadID == authBead.BeadID && obl.State == waitauthority.ObligationPending {
+			pendingIDs = append(pendingIDs, obl.ObligationID)
+			cmdDigests = append(cmdDigests, obl.CommandDigest)
+		}
+	}
+	if len(pendingIDs) > 0 {
+		return 0, waitauthority.NewError(waitauthority.CodePendingObligation, map[string]any{
+			"bead":             authBead.BeadID,
+			"obligation_ids":   pendingIDs,
+			"command_digests":  cmdDigests,
+			"close_admissions": 0,
+		}, "Cannot close %s while same-task RUN: obligation %s is pending.", authBead.BeadID, strings.Join(pendingIDs, ", "))
+	}
+	if len(authBead.Holds) > 0 {
+		return 0, waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+			"reason":           "active_hold_present",
+			"close_admissions": 0,
+		}, "Cannot close %s while an active hold is present.", authBead.BeadID)
+	}
+	for _, d := range snap.Decisions {
+		if d.BeadID == authBead.BeadID && d.State == waitauthority.DecisionOpen {
+			return 0, waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+				"reason":           "open_decision_present",
+				"decision_id":      d.DecisionID,
+				"rev":              d.Rev,
+				"close_admissions": 0,
+			}, "Cannot close %s while decision %s@%d is still OPEN.", authBead.BeadID, d.DecisionID, d.Rev)
+		}
+	}
+
+	maxRounds := authBead.MaxVerifierRounds
+	if maxRounds <= 0 {
+		maxRounds = 2
+	}
+	if authBead.ConsecutiveFails >= maxRounds {
+		return 0, waitauthority.NewError(waitauthority.CodeCloseUnproven, map[string]any{
+			"task_state":        string(authBead.Status),
+			"exempt_admissions": 0,
+			"close_admissions":  0,
+			"consecutive_fails": authBead.ConsecutiveFails,
+			"max_rounds":        maxRounds,
+			"verifier":          string(waitauthority.VerifierNotRun),
+			"missing_proof":     []string{"fresh_bound_verifier_pass"},
+		}, "Standalone verifier close refused: round cap (%d/%d) exhausted; escalated to needs_me without resetting cap.", authBead.ConsecutiveFails, maxRounds)
+	}
+
+	if authBead.ConsecutiveFails > 0 {
+		if len(authBead.VerifierFailures) == 0 {
+			return 0, waitauthority.NewError(waitauthority.CodeCloseUnproven, map[string]any{
+				"task_state":        string(authBead.Status),
+				"exempt_admissions": 0,
+				"close_admissions":  0,
+				"verifier":          string(waitauthority.VerifierNotRun),
+			}, "Prior failure history inconsistent; verifier not run.")
+		}
+		latestFail := authBead.VerifierFailures[len(authBead.VerifierFailures)-1]
+		if opts.RepairOfVerdictID == nil || *opts.RepairOfVerdictID != latestFail.VerdictID {
+			return 0, waitauthority.NewError(waitauthority.CodeCloseUnproven, map[string]any{
+				"task_state":        string(authBead.Status),
+				"exempt_admissions": 0,
+				"close_admissions":  0,
+				"verifier":          string(waitauthority.VerifierNotRun),
+				"reason":            "missing_repair_of_verdict_id",
+				"expected_prior_id": latestFail.VerdictID,
+			}, "Standalone verifier close refused: retry after failure %s requires explicit repair_of_verdict_id linkage (verifier not run).", latestFail.VerdictID)
+		}
+		effectiveBundle := opts.EvaluatedEvidenceBundleDigest
+		if effectiveBundle == "" {
+			effectiveBundle = authBead.EvidenceBundleDigest
+		}
+		if effectiveBundle != "" && effectiveBundle == latestFail.EvaluatedEvidenceBundleDigest {
+			return 0, waitauthority.NewError(waitauthority.CodeCloseUnproven, map[string]any{
+				"task_state":        string(authBead.Status),
+				"exempt_admissions": 0,
+				"close_admissions":  0,
+				"verifier":          string(waitauthority.VerifierNotRun),
+				"reason":            "unchanged_evidence_bundle",
+			}, "Standalone verifier close refused: retry after failure %s requires strictly changed evaluated_evidence_bundle_digest (verifier not run).", latestFail.VerdictID)
+		}
+	}
+
+	if authBead.CriteriaRev > 0 {
+		criteriaRev = authBead.CriteriaRev
+	}
+	return criteriaRev, nil
 }
 
 // verify runs the verifier on an in-scope bead unless a fresh pass is on

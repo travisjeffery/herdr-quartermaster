@@ -783,7 +783,7 @@ func TestWaitConsumer_D1_DelegatedCloseAndWriterExclusions(t *testing.T) {
 		}
 	})
 
-	// 1. Delegated CLOSE unconditionally returns 503 unsupported_authority & effects_disposition=disabled.
+	// 1. Delegated CLOSE on non-closed bead returns 503 unsupported_authority & effects_disposition=disabled.
 	ev, perr := RefuseDelegatedClose(ctx, f.engine, 1, f.ingress, "work-0142", &LegacyCloseContext{
 		RunID:                 "run-v-2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df",
 		PriorAuthorityGrade:   "local_store",
@@ -797,6 +797,29 @@ func TestWaitConsumer_D1_DelegatedCloseAndWriterExclusions(t *testing.T) {
 	}
 	if ev.EffectsDisposition != "disabled" || ev.CloseAdmissions != 0 || ev.ExemptAdmissions != 0 || ev.NewReceiptsMinted != 0 || ev.Evaluator != nil {
 		t.Fatalf("unexpected refusal event: %+v", ev)
+	}
+
+	// 1b. Pre-existing legacy JobVerbClose targeting an externally closed bead returns
+	// 409 invalid_transition (details.reason=already_closed_by_other_attempt, effects_disposition=disabled),
+	// while new delegated CLOSE ingress (RunID == "") STILL returns 503 unsupported_authority.
+	evExt, perrExt := RefuseDelegatedClose(ctx, f.engine, 1, f.ingress, "work-0142", &LegacyCloseContext{
+		RunID:                 "run-v-2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df",
+		PriorAuthorityGrade:   "local_store",
+		PriorState:            "parked",
+		ExternalBeadTaskState: waitauthority.BeadStatusClosed,
+	}, base)
+	if perrExt == nil || perrExt.Code != waitauthority.CodeInvalidTransition || perrExt.HTTPStatus() != http.StatusConflict {
+		t.Fatalf("externally closed legacy JobVerbClose expected 409 invalid_transition, got %v", perrExt)
+	}
+	if perrExt.Details["reason"] != "already_closed_by_other_attempt" || perrExt.Details["effects_disposition"] != "disabled" ||
+		evExt.RefusalCode != waitauthority.CodeInvalidTransition || evExt.Reason != "already_closed_by_other_attempt" || evExt.EffectsDisposition != "disabled" {
+		t.Fatalf("unexpected externally-closed refusal details/event: err=%+v ev=%+v", perrExt.Details, evExt)
+	}
+	_, perrNewClosed := RefuseDelegatedClose(ctx, f.engine, 1, f.ingress, "work-0142", &LegacyCloseContext{
+		ExternalBeadTaskState: waitauthority.BeadStatusClosed,
+	}, base)
+	if perrNewClosed == nil || perrNewClosed.Code != waitauthority.CodeUnsupportedAuthority || perrNewClosed.HTTPStatus() != http.StatusServiceUnavailable {
+		t.Fatalf("new delegated CLOSE submit against closed bead must still return 503 unsupported_authority, got %v", perrNewClosed)
 	}
 
 	// 2. Excluded writers refused across all 5 active statuses.
@@ -831,4 +854,181 @@ func TestWaitConsumer_D1_DelegatedCloseAndWriterExclusions(t *testing.T) {
 		f.store.Snapshot().Beads["ccl-helper-1"].Status != waitauthority.BeadStatusClosed {
 		t.Fatal("typed helper sub-beads should be closed via ApplyWait")
 	}
+}
+
+func TestWaitConsumer_H1S3_MaxOneRetryStrictBindingAndNoPlannedStranding(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+
+	// 1. Repeated RecoverInDoubt calls strictly enforce max-1 same-key retry
+	// across calls (even when MaxRetries > 1), keep slot IN_DOUBT (never planned),
+	// and STILL allow a later correlated probe proving applied to reconcile succeeded.
+	t.Run("max 1 retry across repeated calls and no planned stranding", func(t *testing.T) {
+		f := newConsumerFixture(t, base)
+		sink := NewInMemoryConditionalSink(1, testHeadH, f.clock)
+		sink.LoseNextReply = true
+		sink.LoseReplyApplied = false
+		sink.DelayedSendsExcluded = true
+
+		f.clock.Set(base.Add(5 * time.Minute))
+		manifest := f.mergeManifest("child-max1", "slot-1", "intent-max1", 1)
+		if _, perr := f.consumer.AdmitAndExecute(ctx, ExecuteRequest{
+			Ingress: f.ingress, Manifest: manifest, ObservedHeadSHA: testHeadH,
+		}, sink); perr == nil || perr.Code != waitauthority.CodeEffectIndeterminate {
+			t.Fatalf("initial lost reply expected 409 effect_indeterminate, got %v", perr)
+		}
+
+		// Retry #1 ALSO loses reply -> total sends = 2 (initial + 1 retry), slot back in IN_DOUBT.
+		sink.LoseNextReply = true
+		sink.LoseReplyApplied = false
+		if _, recErr := f.consumer.RecoverInDoubt(ctx, RecoverRequest{
+			Ingress: f.ingress, Manifest: manifest, ObservedHead: testHeadH,
+			RetryAllowed: true, MaxRetries: 1,
+		}, sink); recErr == nil || recErr.Code != waitauthority.CodeEffectIndeterminate {
+			t.Fatalf("retry #1 lost reply expected 409 effect_indeterminate, got %v", recErr)
+		}
+		if sink.SendCount() != 2 {
+			t.Fatalf("expected 2 sends after initial + max-1 retry, got %d", sink.SendCount())
+		}
+
+		// Second RecoverInDoubt call (even with MaxRetries: 5) MUST refuse 409
+		// in_doubt_retry_budget_exhausted with 0 additional sends, keeping slot IN_DOUBT!
+		_, recErr2 := f.consumer.RecoverInDoubt(ctx, RecoverRequest{
+			Ingress: f.ingress, Manifest: manifest, ObservedHead: testHeadH,
+			RetryAllowed: true, MaxRetries: 5,
+		}, sink)
+		if recErr2 == nil || recErr2.Code != waitauthority.CodeEffectIndeterminate || recErr2.Details["reason"] != "in_doubt_retry_budget_exhausted" {
+			t.Fatalf("2nd retry must be refused with in_doubt_retry_budget_exhausted, got %v", recErr2)
+		}
+		if sink.SendCount() != 2 {
+			t.Fatalf("2nd recovery must perform 0 resends (sendCount=2), got %d", sink.SendCount())
+		}
+		slotKey := waitauthority.EffectSlotKey(f.targetID, "slot-1")
+		if st := f.store.Snapshot().EffectSlots[slotKey].State; st != waitauthority.EffectIndeterminate {
+			t.Fatalf("slot must remain EffectIndeterminate (never EffectPlanned), got %s", st)
+		}
+
+		// Even after retry budget is exhausted, a correlated probe proving applied
+		// reconciles cleanly to EffectSucceeded with 0 extra sends.
+		sink.mu.Lock()
+		sink.admittedByKey[manifest.IntentKey] = SinkRequest{
+			IntentKey: manifest.IntentKey,
+			Target:    manifest.Target,
+			HeadSHA:   manifest.HeadSHA,
+			ReceiptID: manifest.ReceiptID,
+		}
+		sink.mu.Unlock()
+		recOut3, recErr3 := f.consumer.RecoverInDoubt(ctx, RecoverRequest{
+			Ingress: f.ingress, Manifest: manifest, ObservedHead: testHeadH,
+			RetryAllowed: false, MaxRetries: 0,
+		}, sink)
+		if recErr3 != nil || recOut3.State != waitauthority.EffectSucceeded || sink.SendCount() != 2 {
+			t.Fatalf("probe-proved-applied reconciliation after retry cap failed: out=%+v err=%v sends=%d", recOut3, recErr3, sink.SendCount())
+		}
+	})
+
+	// 2. Mismatched ReceiptID, IntentKey, Attempt, Target, Kind, or HeadSHA on
+	// RecoverInDoubt refuses 409 effect_indeterminate with 0 probes and 0 resends.
+	t.Run("mismatched receipt or changed manifest bytes refused without silent overwrite", func(t *testing.T) {
+		f := newConsumerFixture(t, base)
+		sink := NewInMemoryConditionalSink(1, testHeadH, f.clock)
+		sink.LoseNextReply = true
+		sink.LoseReplyApplied = false
+		sink.DelayedSendsExcluded = true
+
+		f.clock.Set(base.Add(5 * time.Minute))
+		manifest := f.mergeManifest("child-mm", "slot-1", "intent-mm", 1)
+		if _, perr := f.consumer.AdmitAndExecute(ctx, ExecuteRequest{
+			Ingress: f.ingress, Manifest: manifest, ObservedHeadSHA: testHeadH,
+		}, sink); perr == nil || perr.Code != waitauthority.CodeEffectIndeterminate {
+			t.Fatalf("expected initial IN_DOUBT, got %v", perr)
+		}
+
+		mutations := []struct {
+			name   string
+			mutate func(*EffectManifest)
+		}{
+			{"new_receipt", func(m *EffectManifest) { m.ReceiptID = "rcpt-different" }},
+			{"new_intent_key", func(m *EffectManifest) { m.IntentKey = "intent-other" }},
+			{"new_attempt", func(m *EffectManifest) { m.Attempt = 2 }},
+			{"changed_target", func(m *EffectManifest) { m.Target = "https://github.com/example/other/pull/99" }},
+			{"changed_kind", func(m *EffectManifest) { m.Kind = "worker.dispatch" }},
+			{"changed_head", func(m *EffectManifest) { m.HeadSHA = testHeadH2 }},
+		}
+		for _, tc := range mutations {
+			t.Run(tc.name, func(t *testing.T) {
+				bad := manifest
+				tc.mutate(&bad)
+				_, recErr := f.consumer.RecoverInDoubt(ctx, RecoverRequest{
+					Ingress: f.ingress, Manifest: bad, ObservedHead: testHeadH,
+					RetryAllowed: true, MaxRetries: 1,
+				}, sink)
+				if recErr == nil || recErr.Code != waitauthority.CodeEffectIndeterminate {
+					t.Fatalf("%s expected 409 effect_indeterminate, got %v", tc.name, recErr)
+				}
+				if sink.SendCount() != 1 || sink.ProbeCount() != 0 {
+					t.Fatalf("%s must perform 0 probes and 0 resends, got sends=%d probes=%d", tc.name, sink.SendCount(), sink.ProbeCount())
+				}
+			})
+		}
+	})
+
+	// 3. Consumer with Engine == nil or terminal target refuses retry WITHOUT
+	// stranding an IN_DOUBT slot in EffectPlanned (so CancelEffectSlot cannot suppress it).
+	t.Run("nil engine and terminal target never strand IN_DOUBT in planned", func(t *testing.T) {
+		f := newConsumerFixture(t, base)
+		sink := NewInMemoryConditionalSink(1, testHeadH, f.clock)
+		sink.LoseNextReply = true
+		sink.LoseReplyApplied = false
+		sink.DelayedSendsExcluded = true
+
+		f.clock.Set(base.Add(5 * time.Minute))
+		manifest := f.mergeManifest("child-strand", "slot-1", "intent-strand", 1)
+		if _, perr := f.consumer.AdmitAndExecute(ctx, ExecuteRequest{
+			Ingress: f.ingress, Manifest: manifest, ObservedHeadSHA: testHeadH,
+		}, sink); perr == nil || perr.Code != waitauthority.CodeEffectIndeterminate {
+			t.Fatalf("expected initial IN_DOUBT, got %v", perr)
+		}
+
+		// Bare consumer with Engine == nil refuses fail-closed before touching storage.
+		bare := &Consumer{Authority: f.engine, Engine: nil, FenceTerm: 1, Clock: f.clock}
+		if _, recErr := bare.RecoverInDoubt(ctx, RecoverRequest{
+			Ingress: f.ingress, Manifest: manifest, ObservedHead: testHeadH,
+			RetryAllowed: true, MaxRetries: 1,
+		}, sink); recErr == nil || recErr.Code != waitauthority.CodeEffectIndeterminate {
+			t.Fatalf("Engine==nil recovery expected 409 effect_indeterminate, got %v", recErr)
+		}
+		slotKey := waitauthority.EffectSlotKey(f.targetID, "slot-1")
+		if st := f.store.Snapshot().EffectSlots[slotKey].State; st != waitauthority.EffectIndeterminate {
+			t.Fatalf("slot must remain EffectIndeterminate after Engine==nil refusal, got %s", st)
+		}
+
+		// Mark target terminal in a fresh witness-synced snapshot and verify retry refuses
+		// BEFORE ReconcileEffectSlot(EffectPlanned), keeping slot IN_DOUBT (and uncancellable).
+		snapTerm := f.store.Snapshot()
+		snapTerm.Targets[f.targetID].Terminal = true
+		storeT := waitauthority.NewMemoryStore(snapTerm)
+		witnessT, err := waitauthority.NewInMemoryWitness(snapTerm)
+		if err != nil {
+			t.Fatalf("NewInMemoryWitness: %v", err)
+		}
+		engT, err := waitauthority.NewEngine(waitauthority.EngineConfig{}, storeT, witnessT, f.clock)
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		consT := NewConsumer(engT, 1, f.clock)
+		if _, recErr := consT.RecoverInDoubt(ctx, RecoverRequest{
+			Ingress: f.ingress, Manifest: manifest, ObservedHead: testHeadH,
+			RetryAllowed: true, MaxRetries: 1,
+		}, sink); recErr == nil || recErr.Code != waitauthority.CodeEffectIndeterminate {
+			t.Fatalf("terminal target recovery expected 409 effect_indeterminate, got %v", recErr)
+		}
+		if st := storeT.Snapshot().EffectSlots[slotKey].State; st != waitauthority.EffectIndeterminate {
+			t.Fatalf("terminal target must NOT strand slot in EffectPlanned, got %s", st)
+		}
+		// Confirm CancelEffectSlot cannot suppress the unreconciled IN_DOUBT slot.
+		if _, cerr := consT.CancelEffectSlot(ctx, f.ingress, "work-0142", f.targetID, "slot-1", "try suppress", "cnl-indoubt-1"); cerr == nil || cerr.Code != waitauthority.CodeEffectIndeterminate {
+			t.Fatalf("CancelEffectSlot on IN_DOUBT slot must fail 409 effect_indeterminate, got %v", cerr)
+		}
+	})
 }

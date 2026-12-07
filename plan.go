@@ -31,19 +31,21 @@ import (
 // authoritative ApplyWait parent receipt, target occurrence, attempt, slot(s),
 // non-reusable child_instance_id, and finite use_until deadline.
 type PlanAuthorityBinding struct {
-	BeadIncarnation int       `json:"bead_incarnation,omitempty"`
-	ChildInstanceID string    `json:"child_instance_id,omitempty"`
-	DecisionID      string    `json:"decision_id,omitempty"`
-	DecisionRev     int       `json:"decision_rev,omitempty"`
-	ReceiptID       string    `json:"receipt_id,omitempty"`
-	TargetID        string    `json:"target_id,omitempty"`
-	Attempt         int       `json:"attempt,omitempty"`
-	SlotID          string    `json:"slot_id,omitempty"`
-	SlotIDs         []string  `json:"slot_ids,omitempty"`
-	IntentKey       string    `json:"intent_key,omitempty"`
-	UseUntil        time.Time `json:"use_until,omitzero"`
-	Standalone      bool      `json:"standalone,omitempty"`
-	StandaloneProof string    `json:"standalone_proof,omitempty"`
+	BeadIncarnation  int       `json:"bead_incarnation,omitempty"`
+	ChildInstanceID  string    `json:"child_instance_id,omitempty"`
+	ChildInstanceIDs []string  `json:"child_instance_ids,omitempty"`
+	DecisionID       string    `json:"decision_id,omitempty"`
+	DecisionRev      int       `json:"decision_rev,omitempty"`
+	ReceiptID        string    `json:"receipt_id,omitempty"`
+	TargetID         string    `json:"target_id,omitempty"`
+	Attempt          int       `json:"attempt,omitempty"`
+	SlotID           string    `json:"slot_id,omitempty"`
+	SlotIDs          []string  `json:"slot_ids,omitempty"`
+	IntentKey        string    `json:"intent_key,omitempty"`
+	IntentKeys       []string  `json:"intent_keys,omitempty"`
+	UseUntil         time.Time `json:"use_until,omitzero"`
+	Standalone       bool      `json:"standalone,omitempty"`
+	StandaloneProof  string    `json:"standalone_proof,omitempty"`
 }
 
 // A Plan is what a worker proposes and quartermaster checks and approves.
@@ -569,22 +571,6 @@ func validateDerivedPlanMaterialization(
 			"use_until":  a.UseUntil.UTC().Format(time.RFC3339),
 			"checked_at": now.UTC().Format(time.RFC3339),
 		}, "Derived plan use_until %s reached at %s (strict < required).", a.UseUntil.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
-	}
-	return nil
-}
-
-// approvePlanAuthoritative rejects manual digest-only `plan approve <digest>`
-// for authoritative derived plans: derived execution must be authorized via
-// ApplyWait receipt lineage rather than a standalone digest approval event.
-func approvePlanAuthoritative(ref string) error {
-	p, _, err := loadPlan(ref)
-	if err != nil {
-		return err
-	}
-	if p.Authority != nil && (p.Authority.ReceiptID != "" || p.Authority.TargetID != "" || p.Authority.ChildInstanceID != "") {
-		return waitauthority.NewError(waitauthority.CodeNotAuthorized, map[string]any{
-			"reason": "manual_digest_approve_forbidden_for_derived_plan",
-		}, "Manual digest-only plan approve is forbidden for authoritative derived plan %s; obtain fresh bound ApplyWait receipt authority.", short(ref))
 	}
 	return nil
 }

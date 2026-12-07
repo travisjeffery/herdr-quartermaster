@@ -2,7 +2,9 @@ package waitconsumer
 
 import (
 	"context"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
@@ -16,6 +18,11 @@ type Consumer struct {
 	Engine    *waitauthority.Engine // optional; enables ObserveTargetHead and snapshot checks
 	FenceTerm uint64
 	Clock     waitauthority.Clock
+
+	// opMu serializes CancelObject against RecoverInDoubt's reset-and-readmit
+	// critical section so CancelObject can never observe a transient
+	// EffectPlanned state during a bounded IN_DOUBT retry.
+	opMu sync.Mutex
 }
 
 // NewConsumer constructs a Consumer bound to auth at fenceTerm. If auth is a
@@ -265,68 +272,106 @@ func (c *Consumer) RecoverInDoubt(ctx context.Context, req RecoverRequest, sink 
 		}, "Effect slot %s remains IN_DOUBT: no trusted correlated read-only probe is available.", req.Manifest.SlotID)
 	}
 
+	// Require authoritative snapshot access so we can enforce immutable slot
+	// binding, exact prior-admit retry counting (max 1), and complete original
+	// gate parity before any reset/re-admission.
+	if c.Engine == nil {
+		return nil, waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
+			"slot_id":   req.Manifest.SlotID,
+			"target_id": req.Manifest.TargetID,
+			"state":     string(waitauthority.EffectIndeterminate),
+			"reason":    "retry_requires_authoritative_gate_snapshot",
+		}, "Effect slot %s remains IN_DOUBT: authoritative engine snapshot is required for correlated recovery.", req.Manifest.SlotID)
+	}
+
 	now, bounded := c.Clock.Now()
 	if !bounded {
 		return nil, waitauthority.NewStoppedBarrierError()
 	}
 	now = now.UTC()
 
-	// Observe any head drift before probing/retrying.
+	slotKey := waitauthority.EffectSlotKey(req.Manifest.TargetID, req.Manifest.SlotID)
+	snap := c.Engine.Store().Snapshot()
+	existing, ok := snap.EffectSlots[slotKey]
+	if !ok {
+		return nil, waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
+			"slot_id":   req.Manifest.SlotID,
+			"target_id": req.Manifest.TargetID,
+			"state":     string(waitauthority.EffectIndeterminate),
+			"reason":    "effect_slot_not_found",
+		}, "Effect slot %s not found in authoritative snapshot.", req.Manifest.SlotID)
+	}
+	if existing.State == waitauthority.EffectSucceeded {
+		ev := ""
+		if existing.Evidence != nil {
+			ev = *existing.Evidence
+		}
+		return &ExecutionOutcome{Slot: existing, State: existing.State, Evidence: ev}, nil
+	}
+	if existing.State != waitauthority.EffectIndeterminate {
+		return nil, waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+			"slot_id":   existing.SlotID,
+			"target_id": existing.TargetID,
+			"state":     string(existing.State),
+			"reason":    "slot_not_indeterminate",
+		}, "Effect slot %s is in state %s, not IN_DOUBT.", existing.SlotID, existing.State)
+	}
+
+	// Refuse ANY new-receipt or changed-byte retry attempt on an IN_DOUBT slot
+	// (409 effect_indeterminate, 0 resends) rather than silently overwriting
+	// mismatched fields with existing slot metadata.
+	if perr := validateInDoubtRetryBinding(existing, req.Manifest); perr != nil {
+		return nil, perr
+	}
+
+	// Observe any head drift before probing/retrying (strictly using canonical
+	// existing slot HeadSHA if caller did not supply ObservedHead).
 	currentHead := req.ObservedHead
 	if currentHead == "" {
-		currentHead = req.Manifest.HeadSHA
+		currentHead = existing.HeadSHA
 	}
-	if c.Engine != nil && req.Manifest.TargetID != "" && currentHead != "" {
-		if _, perr := c.Engine.ObserveTargetHead(ctx, c.FenceTerm, req.Ingress, req.Manifest.TargetID, currentHead); perr != nil {
+	if existing.TargetID != "" && currentHead != "" {
+		if _, perr := c.Engine.ObserveTargetHead(ctx, c.FenceTerm, req.Ingress, existing.TargetID, currentHead); perr != nil {
 			return nil, perr
 		}
 	}
 
-	// Load existing slot from snapshot if available to bind original intent key & receipt.
-	intentKey := req.Manifest.IntentKey
-	useUntil := req.Manifest.UseUntil
-	receiptID := req.Manifest.ReceiptID
-	attempt := req.Manifest.Attempt
-	if c.Engine != nil {
-		snap := c.Engine.Store().Snapshot()
-		if existing, ok := snap.EffectSlots[waitauthority.EffectSlotKey(req.Manifest.TargetID, req.Manifest.SlotID)]; ok {
-			if existing.State != waitauthority.EffectIndeterminate {
-				return &ExecutionOutcome{Slot: existing, State: existing.State}, nil
-			}
-			if existing.IntentKey != "" {
-				intentKey = existing.IntentKey
-			}
-			if !existing.UseUntil.IsZero() {
-				useUntil = existing.UseUntil
-			}
-			if existing.ReceiptID != "" {
-				receiptID = existing.ReceiptID
-			}
-			if existing.Attempt > 0 {
-				attempt = existing.Attempt
-			}
-		}
-	}
+	// Build probe request strictly from verified canonical stored slot bytes.
+	canonicalManifest := req.Manifest
+	canonicalManifest.BeadID = existing.BeadID
+	canonicalManifest.BeadIncarnation = existing.BeadIncarnation
+	canonicalManifest.TargetID = existing.TargetID
+	canonicalManifest.SlotID = existing.SlotID
+	canonicalManifest.ChildInstanceID = existing.ChildInstanceID
+	canonicalManifest.DecisionID = existing.DecisionID
+	canonicalManifest.DecisionRev = existing.DecisionRev
+	canonicalManifest.ReceiptID = existing.ReceiptID
+	canonicalManifest.Attempt = existing.Attempt
+	canonicalManifest.Kind = existing.Kind
+	canonicalManifest.Target = existing.Target
+	canonicalManifest.HeadSHA = existing.HeadSHA
+	canonicalManifest.IntentKey = existing.IntentKey
+	canonicalManifest.UseUntil = existing.UseUntil
 
 	probeReq := SinkRequest{
 		FenceTerm:       c.FenceTerm,
-		BeadID:          req.Manifest.BeadID,
-		BeadIncarnation: req.Manifest.BeadIncarnation,
-		TargetID:        req.Manifest.TargetID,
-		SlotID:          req.Manifest.SlotID,
-		ChildInstanceID: req.Manifest.ChildInstanceID,
-		DecisionID:      req.Manifest.DecisionID,
-		DecisionRev:     req.Manifest.DecisionRev,
-		ReceiptID:       receiptID,
-		Attempt:         attempt,
-		Kind:            req.Manifest.Kind,
-		Target:          req.Manifest.Target,
-		HeadSHA:         req.Manifest.HeadSHA,
-		PreviewDigest:   req.Manifest.PreviewDigest,
-		IntentKey:       intentKey,
-		UseUntil:        useUntil,
+		BeadID:          existing.BeadID,
+		BeadIncarnation: existing.BeadIncarnation,
+		TargetID:        existing.TargetID,
+		SlotID:          existing.SlotID,
+		ChildInstanceID: existing.ChildInstanceID,
+		DecisionID:      existing.DecisionID,
+		DecisionRev:     existing.DecisionRev,
+		ReceiptID:       existing.ReceiptID,
+		Attempt:         existing.Attempt,
+		Kind:            existing.Kind,
+		Target:          existing.Target,
+		HeadSHA:         existing.HeadSHA,
+		PreviewDigest:   canonicalManifest.PreviewDigest,
+		IntentKey:       existing.IntentKey,
+		UseUntil:        existing.UseUntil,
 		CheckedAt:       now,
-		Params:          req.Manifest.Params,
+		Params:          canonicalManifest.Params,
 	}
 
 	probeRes, err := sink.Probe(ctx, probeReq)
@@ -344,11 +389,11 @@ func (c *Consumer) RecoverInDoubt(ctx context.Context, req RecoverRequest, sink 
 			reason = "probe_indeterminate"
 		}
 		return nil, waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
-			"slot_id":   req.Manifest.SlotID,
-			"target_id": req.Manifest.TargetID,
+			"slot_id":   existing.SlotID,
+			"target_id": existing.TargetID,
 			"state":     string(waitauthority.EffectIndeterminate),
 			"reason":    reason,
-		}, "Effect slot %s remains IN_DOUBT (%s); visible hold maintained with zero resends.", req.Manifest.SlotID, reason)
+		}, "Effect slot %s remains IN_DOUBT (%s); visible hold maintained with zero resends.", existing.SlotID, reason)
 	}
 
 	// Case 1: Proven applied -> record original succeeded outcome, 0 resends!
@@ -357,8 +402,8 @@ func (c *Consumer) RecoverInDoubt(ctx context.Context, req RecoverRequest, sink 
 		doneSlot, recErr := c.Authority.ReconcileEffectSlot(ctx, waitauthority.ReconcileEffectSlotRequest{
 			FenceTerm:          c.FenceTerm,
 			Ingress:            req.Ingress,
-			TargetID:           req.Manifest.TargetID,
-			SlotID:             req.Manifest.SlotID,
+			TargetID:           existing.TargetID,
+			SlotID:             existing.SlotID,
 			Outcome:            waitauthority.EffectSucceeded,
 			ProbeProvedApplied: true,
 			Evidence:           &ev,
@@ -376,8 +421,9 @@ func (c *Consumer) RecoverInDoubt(ctx context.Context, req RecoverRequest, sink 
 	}
 
 	// Case 2: Proven NOT accepted. Retry ONLY if delayed prior sends are excluded,
-	// sink is retry-safe & fenceable, caller permits retry (<= 1), and ALL original
-	// gates + strict now < use_until still hold at final admission!
+	// sink is retry-safe & fenceable, caller permits retry (hard cap max 1 across
+	// repeated recovery calls), and ALL original gates + strict now < use_until
+	// still hold at final admission!
 	if !probeRes.NotAccepted || !probeRes.DelayedSendsExcluded || !sink.Capabilities().RetrySafe || !sink.Capabilities().QualifiedFenceable() || !req.RetryAllowed || req.MaxRetries <= 0 {
 		reason := "retry_not_permitted_for_in_doubt_slot"
 		if !probeRes.DelayedSendsExcluded {
@@ -386,25 +432,58 @@ func (c *Consumer) RecoverInDoubt(ctx context.Context, req RecoverRequest, sink 
 			reason = "sink_not_retry_safe"
 		}
 		return nil, waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
-			"slot_id":   req.Manifest.SlotID,
-			"target_id": req.Manifest.TargetID,
+			"slot_id":   existing.SlotID,
+			"target_id": existing.TargetID,
 			"state":     string(waitauthority.EffectIndeterminate),
 			"reason":    reason,
-		}, "Effect slot %s remains IN_DOUBT (%s); zero resends performed.", req.Manifest.SlotID, reason)
+		}, "Effect slot %s remains IN_DOUBT (%s); zero resends performed.", existing.SlotID, reason)
 	}
 
-	// Re-check live gates BEFORE resetting slot to planned so changed gates
-	// (RUN:, hold, cancel, head drift, expired use_until) leave the slot
-	// indeterminate with 0 resends.
-	if perr := c.verifyOriginalGatesForRetry(req.Manifest.TargetID, req.Manifest.SlotID, currentHead, now); perr != nil {
+	// Serialize reset-and-readmit against CancelObject and check retry budget +
+	// 100% of AdmitEffectSlot gates BEFORE transitioning IN_DOUBT -> planned so
+	// an IN_DOUBT slot is never stranded in planned state.
+	c.opMu.Lock()
+	retryNow, retryBounded := c.Clock.Now()
+	if !retryBounded {
+		c.opMu.Unlock()
+		return nil, waitauthority.NewStoppedBarrierError()
+	}
+	retryNow = retryNow.UTC()
+	freshSnap := c.Engine.Store().Snapshot()
+
+	// Enforce hard cap of at most 1 same-key retry across all recovery calls by
+	// counting committed effect.admit entries for this slot in authoritative audit.
+	priorAdmits := countSlotAdmissions(freshSnap, slotKey)
+	priorRetries := 0
+	if priorAdmits > 1 {
+		priorRetries = priorAdmits - 1
+	}
+	maxAllowedRetries := req.MaxRetries
+	if maxAllowedRetries > 1 {
+		maxAllowedRetries = 1
+	}
+	if priorRetries >= maxAllowedRetries {
+		c.opMu.Unlock()
 		return nil, waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
-			"slot_id":     req.Manifest.SlotID,
-			"target_id":   req.Manifest.TargetID,
+			"slot_id":       existing.SlotID,
+			"target_id":     existing.TargetID,
+			"state":         string(waitauthority.EffectIndeterminate),
+			"reason":        "in_doubt_retry_budget_exhausted",
+			"prior_admits":  priorAdmits,
+			"prior_retries": priorRetries,
+		}, "Effect slot %s remains IN_DOUBT: max-1 same-key retry already exhausted (%d prior admits); zero resends performed.", existing.SlotID, priorAdmits)
+	}
+
+	if perr := c.verifyOriginalGatesForRetry(freshSnap, existing.TargetID, existing.SlotID, currentHead, retryNow); perr != nil {
+		c.opMu.Unlock()
+		return nil, waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
+			"slot_id":     existing.SlotID,
+			"target_id":   existing.TargetID,
 			"state":       string(waitauthority.EffectIndeterminate),
 			"reason":      "original_gate_changed_before_retry",
 			"gate_code":   string(perr.Code),
 			"gate_reason": perr.Message,
-		}, "Effect slot %s remains IN_DOUBT: original gate no longer holds (%s); zero resends performed.", req.Manifest.SlotID, perr.Message)
+		}, "Effect slot %s remains IN_DOUBT: original gate no longer holds (%s); zero resends performed.", existing.SlotID, perr.Message)
 	}
 
 	// Reset slot from indeterminate -> planned strictly under ApplyWait proof.
@@ -412,48 +491,50 @@ func (c *Consumer) RecoverInDoubt(ctx context.Context, req RecoverRequest, sink 
 	if _, perr := c.Authority.ReconcileEffectSlot(ctx, waitauthority.ReconcileEffectSlotRequest{
 		FenceTerm:            c.FenceTerm,
 		Ingress:              req.Ingress,
-		TargetID:             req.Manifest.TargetID,
-		SlotID:               req.Manifest.SlotID,
+		TargetID:             existing.TargetID,
+		SlotID:               existing.SlotID,
 		Outcome:              waitauthority.EffectPlanned,
 		ProbeProvedNotSent:   true,
 		DelayedSendsExcluded: true,
 		Evidence:             &evReset,
 	}); perr != nil {
+		c.opMu.Unlock()
 		return nil, waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
-			"slot_id":   req.Manifest.SlotID,
-			"target_id": req.Manifest.TargetID,
+			"slot_id":   existing.SlotID,
+			"target_id": existing.TargetID,
 			"state":     string(waitauthority.EffectIndeterminate),
 			"reason":    perr.Message,
-		}, "Effect slot %s could not reset for retry: %s", req.Manifest.SlotID, perr.Message)
+		}, "Effect slot %s could not reset for retry: %s", existing.SlotID, perr.Message)
 	}
 
-	// Re-admit the exact same slot with the exact same intent key (do NOT claim a
-	// fresh child_instance_id; same logical slot, max 1 same-key retry).
+	// Re-admit the exact same slot with the exact same canonical bytes & intent
+	// key (do NOT claim a fresh child_instance_id; max 1 same-key retry).
 	slot, perr := c.Authority.AdmitEffectSlot(ctx, waitauthority.AdmitEffectSlotRequest{
 		FenceTerm:       c.FenceTerm,
 		Ingress:         req.Ingress,
-		TargetID:        req.Manifest.TargetID,
-		SlotID:          req.Manifest.SlotID,
+		TargetID:        existing.TargetID,
+		SlotID:          existing.SlotID,
 		ChildInstanceID: "", // same logical slot already claimed its child_instance_id on initial admission
-		ReceiptID:       receiptID,
-		Attempt:         attempt,
-		Kind:            req.Manifest.Kind,
-		Target:          req.Manifest.Target,
+		ReceiptID:       existing.ReceiptID,
+		Attempt:         existing.Attempt,
+		Kind:            existing.Kind,
+		Target:          existing.Target,
 		CurrentHeadSHA:  currentHead,
 		SinkFenceable:   true,
-		IntentKey:       intentKey,
+		IntentKey:       existing.IntentKey,
 	})
+	c.opMu.Unlock()
 	if perr != nil {
 		return nil, waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
-			"slot_id":     req.Manifest.SlotID,
-			"target_id":   req.Manifest.TargetID,
+			"slot_id":     existing.SlotID,
+			"target_id":   existing.TargetID,
 			"state":       string(waitauthority.EffectIndeterminate),
 			"reason":      "final_admission_gate_failed_on_retry",
 			"gate_reason": perr.Message,
-		}, "Effect slot %s retry refused at final admission (%s); zero resends performed.", req.Manifest.SlotID, perr.Message)
+		}, "Effect slot %s retry refused at final admission (%s); zero resends performed.", existing.SlotID, perr.Message)
 	}
 
-	sinkReq := c.buildSinkRequest(slot, req.Manifest, now)
+	sinkReq := c.buildSinkRequest(slot, canonicalManifest, retryNow)
 	sinkRes, sinkErr := sink.Admit(ctx, sinkReq)
 	if sinkErr != nil || sinkRes.InDoubt {
 		ev := "lost sink reply on retry"
@@ -592,11 +673,72 @@ func (c *Consumer) CheckStandaloneIndependence(beadID, targetID, target, kind st
 	return nil
 }
 
-func (c *Consumer) verifyOriginalGatesForRetry(targetID, slotID, currentHead string, now time.Time) *waitauthority.ProtocolError {
-	if c.Engine == nil {
-		return nil
+func validateInDoubtRetryBinding(existing *waitauthority.EffectSlotRecord, m EffectManifest) *waitauthority.ProtocolError {
+	if m.ReceiptID != "" && existing.ReceiptID != "" && m.ReceiptID != existing.ReceiptID {
+		return waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
+			"slot_id":              existing.SlotID,
+			"target_id":            existing.TargetID,
+			"state":                string(waitauthority.EffectIndeterminate),
+			"reason":               "in_doubt_cannot_resend_under_new_receipt",
+			"existing_receipt_id":  existing.ReceiptID,
+			"submitted_receipt_id": m.ReceiptID,
+		}, "Effect slot %s is IN_DOUBT under receipt %s; retrying under different receipt %s is forbidden.", existing.SlotID, existing.ReceiptID, m.ReceiptID)
 	}
-	snap := c.Engine.Store().Snapshot()
+	if m.IntentKey != "" && existing.IntentKey != "" && m.IntentKey != existing.IntentKey {
+		return waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
+			"slot_id":             existing.SlotID,
+			"target_id":           existing.TargetID,
+			"state":               string(waitauthority.EffectIndeterminate),
+			"reason":              "in_doubt_intent_key_mismatch",
+			"existing_intent_key": existing.IntentKey,
+		}, "Effect slot %s is IN_DOUBT; recovery must use the original intent_key.", existing.SlotID)
+	}
+	if m.Attempt > 0 && existing.Attempt > 0 && m.Attempt != existing.Attempt {
+		return waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
+			"slot_id":   existing.SlotID,
+			"target_id": existing.TargetID,
+			"state":     string(waitauthority.EffectIndeterminate),
+			"reason":    "in_doubt_attempt_mismatch",
+		}, "Effect slot %s is IN_DOUBT on attempt %d; recovery on attempt %d is forbidden.", existing.SlotID, existing.Attempt, m.Attempt)
+	}
+	mismatch := (m.Kind != "" && existing.Kind != "" && m.Kind != existing.Kind) ||
+		(m.Target != "" && existing.Target != "" && m.Target != existing.Target) ||
+		(m.HeadSHA != "" && existing.HeadSHA != "" && m.HeadSHA != existing.HeadSHA) ||
+		(m.BeadID != "" && existing.BeadID != "" && m.BeadID != existing.BeadID) ||
+		(m.BeadIncarnation > 0 && existing.BeadIncarnation > 0 && m.BeadIncarnation != existing.BeadIncarnation) ||
+		(m.DecisionID != "" && existing.DecisionID != "" && m.DecisionID != existing.DecisionID) ||
+		(m.DecisionRev > 0 && existing.DecisionRev > 0 && m.DecisionRev != existing.DecisionRev) ||
+		(m.ChildInstanceID != "" && existing.ChildInstanceID != "" && m.ChildInstanceID != existing.ChildInstanceID)
+	if mismatch {
+		return waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
+			"slot_id":   existing.SlotID,
+			"target_id": existing.TargetID,
+			"state":     string(waitauthority.EffectIndeterminate),
+			"reason":    "in_doubt_manifest_mismatch",
+		}, "Effect slot %s is IN_DOUBT; changed-byte retry manifest is forbidden.", existing.SlotID)
+	}
+	return nil
+}
+
+func countSlotAdmissions(snap *waitauthority.StateSnapshot, slotKey string) int {
+	n := 0
+	for _, entry := range snap.Audit {
+		if entry.Operation == "effect.admit" && entry.ObjectID == slotKey && entry.Outcome == "admitted" {
+			n++
+		}
+	}
+	return n
+}
+
+// verifyOriginalGatesForRetry enforces 100% parity with ApplyWait.AdmitEffectSlot
+// BEFORE resetting an IN_DOUBT slot to EffectPlanned, preventing any missed gate
+// check from stranding an unreconciled IN_DOUBT slot in EffectPlanned.
+func (c *Consumer) verifyOriginalGatesForRetry(snap *waitauthority.StateSnapshot, targetID, slotID, currentHead string, now time.Time) *waitauthority.ProtocolError {
+	if c.Engine == nil {
+		return waitauthority.NewError(waitauthority.CodeEffectIndeterminate, map[string]any{
+			"reason": "retry_requires_authoritative_gate_snapshot",
+		}, "authoritative engine snapshot required for IN_DOUBT retry")
+	}
 	if snap.Meta.Barrier != waitauthority.BarrierActive {
 		return waitauthority.NewStoppedBarrierError()
 	}
@@ -611,18 +753,75 @@ func (c *Consumer) verifyOriginalGatesForRetry(targetID, slotID, currentHead str
 	if !ok {
 		return waitauthority.NewError(waitauthority.CodeNotFound, nil, "effect slot not found")
 	}
+	if slot.State != waitauthority.EffectIndeterminate {
+		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "effect slot is %s, not indeterminate", slot.State)
+	}
 	if slot.Invalidated {
 		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "effect slot invalidated: %s", slot.InvalidReason)
 	}
 	if !waitauthority.IsBeforeCutoff(now, slot.UseUntil) {
-		return waitauthority.NewError(waitauthority.CodeDecisionExpired, nil, "use_until cutoff reached")
+		return waitauthority.NewError(waitauthority.CodeDecisionExpired, nil, "slot use_until cutoff reached")
 	}
 	rcpt, ok := snap.Receipts[slot.ReceiptID]
 	if !ok {
 		return waitauthority.NewError(waitauthority.CodeNotFound, nil, "receipt not found")
 	}
-	bead, ok := snap.Beads[slot.BeadID]
-	if !ok || !waitauthority.IsActiveStatus(bead.Status) || bead.Incarnation != slot.BeadIncarnation {
+	if rcpt.Disposition != "answer" && rcpt.Disposition != "workflow_approve" {
+		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "non-positive receipt disposition %q", rcpt.Disposition)
+	}
+	if rcpt.ChoiceTag == "free_text" || rcpt.OptionID == nil || *rcpt.OptionID == "" {
+		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "receipt choice_tag %q forbids effect admission", rcpt.ChoiceTag)
+	}
+	if rcpt.UseUntil == nil || !waitauthority.IsBeforeCutoff(now, *rcpt.UseUntil) {
+		return waitauthority.NewError(waitauthority.CodeDecisionExpired, nil, "receipt use_until cutoff reached")
+	}
+
+	dec, ok := snap.Decisions[waitauthority.DecisionKey(rcpt.DecisionID, rcpt.Rev)]
+	if !ok {
+		return waitauthority.NewError(waitauthority.CodeNotFound, nil, "decision not found for receipt")
+	}
+	if dec.State != waitauthority.DecisionAnswered {
+		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "decision state is %q, not answered", dec.State)
+	}
+	var (
+		frozenManifestHeadSHA string
+		boundAttempt          int
+	)
+	if dec.TargetAttempt > 0 {
+		boundAttempt = dec.TargetAttempt
+	}
+	if dec.Terms != nil {
+		var matched *waitauthority.DecisionOptionV1
+		for i := range dec.Terms.Options {
+			if dec.Terms.Options[i].OptionID == *rcpt.OptionID {
+				matched = &dec.Terms.Options[i]
+				break
+			}
+		}
+		if matched == nil {
+			return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "receipt option not in decision terms")
+		}
+		switch matched.ActionKind {
+		case "proceed", "merge", "dispatch":
+		default:
+			return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "option action_kind %q forbids effect admission", matched.ActionKind)
+		}
+		if !slices.Contains(matched.EffectSlotIDs, slot.SlotID) {
+			return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "slot %q not authorized by receipt option", slot.SlotID)
+		}
+		if dec.Terms.TargetBinding.TargetHeadSHA != nil {
+			frozenManifestHeadSHA = *dec.Terms.TargetBinding.TargetHeadSHA
+		}
+		if dec.Terms.TargetBinding.TargetAttempt > 0 {
+			if boundAttempt > 0 && boundAttempt != int(dec.Terms.TargetBinding.TargetAttempt) {
+				return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "decision target_attempt conflicts with manifest target_attempt")
+			}
+			boundAttempt = int(dec.Terms.TargetBinding.TargetAttempt)
+		}
+	}
+
+	bead, ok := snap.Beads[rcpt.BeadID]
+	if !ok || !waitauthority.IsActiveStatus(bead.Status) || bead.Incarnation != rcpt.BeadIncarnation || bead.Incarnation != slot.BeadIncarnation {
 		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "bead no longer active or incarnation drifted")
 	}
 	if len(bead.Holds) > 0 {
@@ -640,17 +839,43 @@ func (c *Consumer) verifyOriginalGatesForRetry(targetID, slotID, currentHead str
 			return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "intervening RUN: obligation %s invalidated receipt", obl.ObligationID)
 		}
 	}
-	for _, dec := range snap.Decisions {
-		if dec.BeadID == bead.BeadID && dec.State == waitauthority.DecisionOpen {
-			return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "open decision %s present on bead", dec.DecisionID)
+	for _, openDec := range snap.Decisions {
+		if openDec.BeadID == bead.BeadID && openDec.State == waitauthority.DecisionOpen {
+			return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "open decision %s present on bead", openDec.DecisionID)
 		}
 	}
+
 	tgt, ok := snap.Targets[targetID]
-	if !ok || tgt.Canceled || tgt.HeadDrifted {
-		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "target canceled or head drifted")
+	if !ok {
+		return waitauthority.NewError(waitauthority.CodeNotFound, nil, "target not found")
 	}
-	if tgt.HeadSHA != "" && currentHead != "" && tgt.HeadSHA != currentHead {
-		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "target head SHA changed")
+	if tgt.BeadID != rcpt.BeadID {
+		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "target bead mismatch")
+	}
+	boundRefs := []string{rcpt.TargetRef, dec.TargetRef, dec.OwnedByTargetID}
+	if dec.Terms != nil {
+		boundRefs = append(boundRefs, dec.Terms.TargetBinding.TargetRef)
+	}
+	for _, ref := range boundRefs {
+		if ref != "" && ref != tgt.TargetID && ref != tgt.RunID {
+			return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "target ref mismatch")
+		}
+	}
+	if tgt.Canceled || tgt.Terminal || tgt.HeadDrifted || tgt.BeadIncarnation != rcpt.BeadIncarnation {
+		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "target canceled, terminal, head drifted, or incarnation stale")
+	}
+	if slot.Attempt != tgt.Attempt || (boundAttempt > 0 && tgt.Attempt != boundAttempt) {
+		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "target attempt mismatch")
+	}
+	expectedHeadSHA := tgt.HeadSHA
+	if frozenManifestHeadSHA != "" {
+		if expectedHeadSHA != "" && expectedHeadSHA != frozenManifestHeadSHA {
+			return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "target head SHA conflicts with frozen manifest head")
+		}
+		expectedHeadSHA = frozenManifestHeadSHA
+	}
+	if expectedHeadSHA != "" && currentHead != expectedHeadSHA {
+		return waitauthority.NewError(waitauthority.CodeInvalidTransition, nil, "target head SHA changed or missing")
 	}
 	return nil
 }

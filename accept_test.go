@@ -2424,4 +2424,120 @@ func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testin
 			t.Fatalf("unprovisioned Path 1 must admit 0 closes")
 		}
 	})
+
+	// 5. Path 2 pre-close guards run BEFORE spawning env.verify (so guard failures are
+	// never masked as 503 verifier_unavailable) AND CriteriaRev > 1 binds dynamically.
+	t.Run("path2_preclose_guards_before_verify_and_criteria_rev_gt_1", func(t *testing.T) {
+		cfg := defaultConfig()
+		cfg.Verifier.Backend = "agy"
+
+		assertPrecheckBlocksWithoutVerify := func(t *testing.T, name string, wantCode waitauthority.Code, seed func(*waitauthority.StateSnapshot), optsMod func(*closeAuthorityOpts)) {
+			t.Helper()
+			eng, _, clock, _, ingress := newV2AuthCTestEngine(t, base, seed)
+			verifyCalls := 0
+			f := &fakeClose{bead: prBead}
+			env := f.env()
+			env.now = clockNow(clock)
+			env.authority = eng
+			env.verify = func(string, string) (string, error) {
+				verifyCalls++
+				return "", errors.New("verifier binary crashed")
+			}
+			opts := &closeAuthorityOpts{
+				FenceTerm:                     1,
+				Ingress:                       ingress,
+				AutonomyLevel:                 5,
+				EvaluatedDeliverableDigest:    deliverableDigest,
+				EvaluatedEvidenceBundleDigest: priorBundle,
+			}
+			if optsMod != nil {
+				optsMod(opts)
+			}
+			env.authorityOpts = opts
+			err := closeBead(cfg, env, prBead.ID, "done", "worker", io.Discard)
+			var perr *waitauthority.ProtocolError
+			if !errors.As(err, &perr) || perr.Code != wantCode {
+				t.Fatalf("%s: expected %s, got %v", name, wantCode, err)
+			}
+			if verifyCalls != 0 {
+				t.Fatalf("%s: env.verify must NOT be invoked when pre-close guard fails (calls=%d)", name, verifyCalls)
+			}
+		}
+
+		assertPrecheckBlocksWithoutVerify(t, "autonomy_below_3", waitauthority.CodeAboveLevel, nil, func(o *closeAuthorityOpts) {
+			o.AutonomyLevel = 2
+		})
+		assertPrecheckBlocksWithoutVerify(t, "pending_run_obligation", waitauthority.CodePendingObligation, func(s *waitauthority.StateSnapshot) {
+			s.Obligations["obl-precheck-1"] = &waitauthority.ObligationRecord{
+				ObligationID:  "obl-precheck-1",
+				BeadID:        "work-0142",
+				State:         waitauthority.ObligationPending,
+				CommandDigest: waitconsumer.ComputeFrozenArtifactDigest([]byte("run-cmd")),
+			}
+		}, nil)
+		assertPrecheckBlocksWithoutVerify(t, "active_hold", waitauthority.CodeInvalidTransition, func(s *waitauthority.StateSnapshot) {
+			s.Beads["work-0142"].Holds = []waitauthority.HoldRecord{{Kind: "operator", Reason: "operator-hold", CreatedAt: base}}
+		}, nil)
+		assertPrecheckBlocksWithoutVerify(t, "open_decision", waitauthority.CodeInvalidTransition, func(s *waitauthority.StateSnapshot) {
+			s.Decisions[waitauthority.DecisionKey("dec-open-1", 1)] = &waitauthority.DecisionRecord{
+				DecisionID: "dec-open-1", Rev: 1, BeadID: "work-0142", State: waitauthority.DecisionOpen,
+			}
+		}, nil)
+		assertPrecheckBlocksWithoutVerify(t, "exhausted_round_cap", waitauthority.CodeCloseUnproven, func(s *waitauthority.StateSnapshot) {
+			s.Beads["work-0142"].ConsecutiveFails = 2
+			s.Beads["work-0142"].MaxVerifierRounds = 2
+		}, nil)
+		assertPrecheckBlocksWithoutVerify(t, "missing_repair_linkage", waitauthority.CodeCloseUnproven, func(s *waitauthority.StateSnapshot) {
+			s.Beads["work-0142"].ConsecutiveFails = 1
+			s.Beads["work-0142"].VerifierFailures = []waitauthority.VerifierFailureRecord{{
+				VerdictID: "vrd-prev-1", EvaluatedEvidenceBundleDigest: priorBundle,
+			}}
+		}, nil)
+		assertPrecheckBlocksWithoutVerify(t, "unchanged_evidence_bundle", waitauthority.CodeCloseUnproven, func(s *waitauthority.StateSnapshot) {
+			s.Beads["work-0142"].ConsecutiveFails = 1
+			s.Beads["work-0142"].VerifierFailures = []waitauthority.VerifierFailureRecord{{
+				VerdictID: "vrd-prev-1", EvaluatedEvidenceBundleDigest: priorBundle,
+			}}
+		}, func(o *closeAuthorityOpts) {
+			prev := "vrd-prev-1"
+			o.RepairOfVerdictID = &prev
+			o.EvaluatedEvidenceBundleDigest = priorBundle
+		})
+
+		// Bead with CriteriaRev == 3 (> 1) closes cleanly when verifier omits bound_criteria_rev.
+		engRev3, storeRev3, clockRev3, _, ingressRev3 := newV2AuthCTestEngine(t, base, func(s *waitauthority.StateSnapshot) {
+			s.Beads["work-0142"].CriteriaRev = 3
+			s.Beads["work-0142"].DeliverableDigest = deliverableDigest
+			s.Beads["work-0142"].EvidenceBundleDigest = repairedBundle
+		})
+		fRev3 := &fakeClose{bead: prBead, outs: []string{completePass}}
+		envRev3 := fRev3.env()
+		envRev3.now = clockNow(clockRev3)
+		envRev3.authority = engRev3
+		envRev3.authorityOpts = &closeAuthorityOpts{
+			FenceTerm:                     1,
+			Ingress:                       ingressRev3,
+			AutonomyLevel:                 5,
+			VerdictID:                     "vrd-rev3-pass",
+			EvaluatedDeliverableDigest:    deliverableDigest,
+			EvaluatedEvidenceBundleDigest: repairedBundle,
+		}
+		if err := closeBead(cfg, envRev3, prBead.ID, "done", "worker", io.Discard); err != nil {
+			t.Fatalf("CriteriaRev=3 complete PASS failed: %v", err)
+		}
+		if storeRev3.Snapshot().Beads["work-0142"].Status != waitauthority.BeadStatusClosed {
+			t.Fatalf("expected CriteriaRev=3 bead closed")
+		}
+
+		// Reordered-by-ID text substitution names c.CriterionID ("c2"), not positional "c1".
+		reorderedBad := `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion_id":"c2","criterion":"wrong text","pass":true,"evidence":"e2"},{"criterion_id":"c1","criterion":"tests pass","pass":true,"evidence":"e1"}]}`
+		resReord, err := parseVerdict(reorderedBad)
+		if err != nil {
+			t.Fatalf("parseVerdict reordered: %v", err)
+		}
+		perrReord := validateUniversalCandidatePassForBackend(resReord, []string{"tests pass", "lint clean"}, "agy", "live-readonly", "", "", base)
+		if perrReord == nil || !strings.Contains(perrReord.Message, "criterion c2 text substituted") {
+			t.Fatalf("expected error naming criterion c2, got %v", perrReord)
+		}
+	})
 }
