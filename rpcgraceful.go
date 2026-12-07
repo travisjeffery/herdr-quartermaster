@@ -137,6 +137,32 @@ func (s *rpcSupervisor) stopGraceful(req rpcRequest) rpcReply {
 	return rpcReply{OK: true}
 }
 
+func rpcSendGracefulStop(id string, selection rpcStopIdentity) error {
+	if _, err := rpcClient(id, rpcRequest{Op: "stop-graceful", Expected: &selection}); err != nil {
+		return fmt.Errorf("%w; stop may be refused or accepted: inspect live status/receipts before any further lifecycle action; never replay or force cleanup", err)
+	}
+	return nil
+}
+
+// rpcConfirmStopped probes whether the inherited session lease is free and the
+// durable status matches the exact stopped generation and session identity.
+func rpcConfirmStopped(id string, st rpcStatus) (rpcStatus, bool, error) {
+	lease, err := rpcLease(id)
+	if err != nil {
+		return rpcStatus{}, false, nil
+	}
+	var final rpcStatus
+	err = rpcLoad(filepath.Join(rpcDir(id), "status.json"), &final)
+	lease.Close()
+	if err != nil {
+		return rpcStatus{}, true, err
+	}
+	if final.Generation != st.Generation || final.SessionID != st.SessionID || final.SessionFile != st.SessionFile || final.Phase != "stopped" || final.ChildPID != 0 {
+		return rpcStatus{}, true, errors.New("shutdown outcome/identity changed; inspect, do not resume automatically")
+	}
+	return final, true, nil
+}
+
 // Never fall back to the old stop operation: old binaries silently ignore new
 // request fields, so a flag attached to "stop" would be unsafe.
 func rpcGracefulStop(id string, timeout time.Duration) (rpcReply, error) {
@@ -149,23 +175,16 @@ func rpcGracefulStop(id string, timeout time.Duration) (rpcReply, error) {
 	}
 	st := *r.Status
 	selection := rpcStopSelection(st, st.Phase == "parked")
-	if _, err := rpcClient(id, rpcRequest{Op: "stop-graceful", Expected: &selection}); err != nil {
-		return rpcReply{}, fmt.Errorf("%w; stop may be refused or accepted: inspect live status/receipts before any further lifecycle action; never replay or force cleanup", err)
+	if err := rpcSendGracefulStop(id, selection); err != nil {
+		return rpcReply{}, err
 	}
 	deadline := time.Now().Add(timeout)
 	for {
 		// Only the free inherited lease plus the same generation's durable
 		// terminal state proves completion. A disconnected socket is not exit.
-		lease, err := rpcLease(id)
-		if err == nil {
-			var final rpcStatus
-			err = rpcLoad(filepath.Join(rpcDir(id), "status.json"), &final)
-			lease.Close()
+		if final, released, err := rpcConfirmStopped(id, st); released {
 			if err != nil {
 				return rpcReply{}, err
-			}
-			if final.Generation != st.Generation || final.SessionID != st.SessionID || final.SessionFile != st.SessionFile || final.Phase != "stopped" || final.ChildPID != 0 {
-				return rpcReply{}, errors.New("shutdown outcome/identity changed; inspect, do not resume automatically")
 			}
 			return rpcReply{OK: true, Status: &final}, nil
 		}

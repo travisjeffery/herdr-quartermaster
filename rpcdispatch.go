@@ -307,6 +307,23 @@ func rpcResume(cfg Config, id, by string) (string, error) {
 	if err = rpcCleanupBarrier(id); err != nil {
 		return "", err
 	}
+	suspendLock, err := rpcAcquireSuspendLock(id)
+	if err != nil {
+		return "", err
+	}
+	defer suspendLock.Close()
+	if susp, ok, sErr := rpcLoadSuspend(id); sErr != nil {
+		return "", sErr
+	} else if ok {
+		switch susp.State {
+		case rpcSuspendStateSuspending:
+			return "", errors.New("hibernation did not complete; inspect suspend.json and status.json before resuming")
+		case rpcSuspendStateResuming:
+			return "", errors.New("wake/resume already in progress or interrupted; reconcile with rpc wake or inspect suspend.json and requests/")
+		case rpcSuspendStateSuspended:
+			return "", fmt.Errorf("worker is suspended at a needs_me wait boundary [%s]; use quartermaster rpc wake %s once a matching answer receipt lands", susp.WaitQuestionHash, id)
+		}
+	}
 	auto, err := cfg.enforce(b, "resume", by)
 	if err != nil {
 		return "", err
@@ -347,7 +364,7 @@ func rpcAssistantText(raw []byte) string {
 // switching, arbitrary shell execution, or approval responses.
 func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 	if len(pos) < 2 {
-		return errors.New("usage: quartermaster rpc view|inspect|history|feed|status|output|events|receipt|tell|steer|fork|fork-status|cancel|stop|stop-graceful|resume|retain|cleanup <bead> [arguments]")
+		return errors.New("usage: quartermaster rpc view|inspect|history|feed|status|output|events|receipt|tell|steer|fork|fork-status|cancel|stop|stop-graceful|suspend|suspend-status|wake|resume|retain|cleanup <bead> [arguments]")
 	}
 	op, id := pos[0], pos[1]
 	if !rpcIDRE.MatchString(id) {
@@ -432,11 +449,63 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 			if loadErr := rpcLoad(filepath.Join(rpcDir(id), "status.json"), &st); loadErr != nil {
 				return err
 			}
-			st.Phase = "disconnected"
-			st.Error = "supervisor unreachable; saved status only; use rpc resume, never replay uncertain requests"
+			if susp, ok, sErr := rpcLoadSuspend(id); sErr == nil && ok && susp.State == rpcSuspendStateSuspended &&
+				st.Phase == "stopped" && st.GracefulStopRequested && st.ChildPID == 0 && st.SessionID == susp.SessionID && st.SessionFile == susp.SessionPath && rpcLeaseFree(id) {
+				st.Phase = "suspended"
+				st.Error = ""
+				st.Suspended = susp.summary()
+			} else {
+				st.Phase = "disconnected"
+				st.Error = "supervisor unreachable; saved status only; use rpc resume, never replay uncertain requests"
+			}
 			r = rpcReply{OK: true, Status: &st}
 		}
 		return json.NewEncoder(out).Encode(r)
+	case "suspend-status":
+		if len(pos) != 2 {
+			return errors.New("usage: rpc suspend-status <bead>")
+		}
+		info, err := rpcSuspendStatus(id)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(info)
+	case "suspend":
+		if len(pos) != 2 {
+			return errors.New("usage: rpc suspend <bead>")
+		}
+		b, err := (Beads{}).Show(id)
+		if err != nil {
+			return err
+		}
+		if _, err := cfg.enforce(b, "resume", by); err != nil {
+			return err
+		}
+		rec, err := rpcSuspend(defaultRPCSuspendEnv(cfg), id)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(rec)
+	case "wake":
+		if len(pos) != 2 {
+			return errors.New("usage: rpc wake <bead>")
+		}
+		b, err := (Beads{}).Show(id)
+		if err != nil {
+			return err
+		}
+		if _, err := cfg.enforce(b, "resume", by); err != nil {
+			return err
+		}
+		rec, woke, err := rpcWakeFromInbox(defaultRPCSuspendEnv(cfg), id)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(struct {
+			OK     bool              `json:"ok"`
+			Woke   bool              `json:"woke"`
+			Record *rpcSuspendRecord `json:"record"`
+		}{OK: true, Woke: woke, Record: rec})
 	case "receipt":
 		if len(pos) != 3 || !rpcIDRE.MatchString(pos[2]) {
 			return errors.New("receipt needs request-id")
