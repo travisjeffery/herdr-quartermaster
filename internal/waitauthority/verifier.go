@@ -202,7 +202,7 @@ func ValidateReusableVerifierPass(bead *BeadRecord, checkedAt time.Time) *Protoc
 		return NewExpiredVerifierPassError(bead, v.VerdictID, v.FreshnessUntil, v.EvaluatedEvidenceBundleDigest, v.VerifierContextDigest, checkedAt)
 	}
 	for _, f := range bead.VerifierFailures {
-		if !f.EvaluatedAt.Before(v.EvaluatedAt) {
+		if f.EvaluatedAt.IsZero() || !f.EvaluatedAt.Before(v.EvaluatedAt) {
 			return NewError(CodeCloseUnproven, map[string]any{
 				"task_state":        string(bead.Status),
 				"exempt_admissions": 0,

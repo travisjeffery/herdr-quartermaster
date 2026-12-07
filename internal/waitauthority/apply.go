@@ -352,11 +352,20 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 			!req.Ingress.RemoteFC2SelfHostExcluded || !dev.FC2SelfHostExcluded {
 			return nil, GenericNotAuthorizedError("remote_device_not_authorized")
 		}
-		if !dev.ExclusiveNonAgentEndpoint && req.Ingress.IngressMechanism == MechTap {
-			if !e.custody.IsProvisionedForScope(req.Scope) {
-				return nil, newUnprovisionedScopeError(req.Scope)
+		if !dev.ExclusiveNonAgentEndpoint {
+			if tier == TierAUnentitled {
+				return nil, GenericNotAuthorizedError("tier_a_not_authorized")
 			}
-			return nil, newSharedDeviceError(req.Scope)
+			if req.Ingress.IngressMechanism == MechTap {
+				if !e.custody.IsProvisionedForScope(req.Scope) {
+					return nil, newUnprovisionedScopeError(req.Scope)
+				}
+				return nil, newSharedDeviceError(req.Scope)
+			}
+			// Shared remote devices are never Tier (c) diagnostic endpoints.
+			if tier == TierCEntitledOperator {
+				tier = TierBSignedCarrier
+			}
 		}
 	}
 
@@ -807,6 +816,10 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 			return nil, GenericNotAuthorizedError("remote_device_not_authorized")
 		}
 		if !dev.ExclusiveNonAgentEndpoint {
+			// Never promote Tier (a) unentitled/local-worker callers on shared remote devices.
+			if tier == TierAUnentitled {
+				return nil, GenericNotAuthorizedError("tier_a_not_authorized")
+			}
 			if req.OperatorProof == nil {
 				if !e.custody.IsProvisionedForScope(ScopeHumanChoice) {
 					return nil, newUnprovisionedScopeError(ScopeHumanChoice)
@@ -814,8 +827,11 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 				// Exact Golden G8f-1 pre-lookup zero-decision-state 403.
 				return nil, newSharedDeviceError(ScopeHumanChoice)
 			}
-			// Shared remote device carrying Mechanism A proof is Tier (b) signed-only carrier.
-			tier = TierBSignedCarrier
+			// Shared remote device carrying Mechanism A proof is downgraded to
+			// Tier (b) signed-only carrier (never promoted from Tier (a)).
+			if tier == TierCEntitledOperator {
+				tier = TierBSignedCarrier
+			}
 		}
 	}
 
@@ -897,7 +913,7 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 		// (protected_lookups >= 1). Refuses absent challenge WITHOUT inventing issued_at!
 		// =====================================================================
 		chg, chgOK := tx.GetChallenge(req.ChallengeID)
-		if !chgOK || chg.DecisionID != req.DecisionID || chg.Rev != req.Rev {
+		if !chgOK {
 			outErr = redactForTier(tier, NewError(CodeNotFound, map[string]any{
 				"decision_id":  req.DecisionID,
 				"rev":          req.Rev,
@@ -912,6 +928,14 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 				detailField{Key: "operation_scope", Val: string(ScopeHumanChoice)},
 				detailField{Key: "reason", Val: "operator_capability_scope_mismatch"},
 			), "operator_capability_scope_mismatch")
+			return outErr
+		}
+		if chg.DecisionID != req.DecisionID || chg.Rev != req.Rev {
+			outErr = redactForTier(tier, NewError(CodeNotFound, map[string]any{
+				"decision_id":  req.DecisionID,
+				"rev":          req.Rev,
+				"challenge_id": req.ChallengeID,
+			}, "challenge %s for %s@%d not found", req.ChallengeID, req.DecisionID, req.Rev), "not_found")
 			return outErr
 		}
 		if req.OperatorProof != nil && req.OperatorProof.ClaimedScope != "" && req.OperatorProof.ClaimedScope != ScopeHumanChoice {
@@ -1686,7 +1710,7 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 		// Tier (b) signed-only carriers without an explicit separate rich read
 		// grant receive ONLY the closed 8-key MinimalCarrierAckChoice!
 		var wire any = stored
-		if !req.Ingress.CanReceivePrivilegedProjection() && tier == TierBSignedCarrier {
+		if !canReceivePrivilegedProjection(tier, req.Ingress) && tier == TierBSignedCarrier {
 			sd := ""
 			if signedPayloadDigest != nil {
 				sd = *signedPayloadDigest
@@ -2079,6 +2103,14 @@ func validateHumanAnswerOptionsAndTextMode(dec *DecisionRecord, choiceTag string
 				"reason":            "text_mode_forbids_free_text",
 				"allowed_text_mode": dec.AllowedTextMode,
 			}, "Decision %s@%d forbids free_text (allowed_text_mode=comment_only).", dec.DecisionID, dec.Rev)
+		}
+	case "free_text_only":
+		if choiceTag != "free_text" {
+			return NewError(CodeInvalidOption, map[string]any{
+				"operation_scope":   string(ScopeHumanChoice),
+				"reason":            "text_mode_requires_free_text",
+				"allowed_text_mode": dec.AllowedTextMode,
+			}, "Decision %s@%d requires free_text (allowed_text_mode=free_text_only).", dec.DecisionID, dec.Rev)
 		}
 	}
 	if dec.Terms != nil && (choiceTag == "option" || choiceTag == "option_with_comment") {

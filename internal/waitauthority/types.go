@@ -698,6 +698,7 @@ type ObligationRecord struct {
 	CommandDigest         string          `json:"command_digest"`
 	EvidenceRequirement   string          `json:"evidence_requirement,omitempty"`
 	CreatedAt             time.Time       `json:"created_at"`
+	CreatedCommitPos      uint64          `json:"created_commit_pos,omitempty"`
 	ResolvedAt            *time.Time      `json:"resolved_at,omitempty"`
 	HumanReportedAt       *time.Time      `json:"human_reported_at,omitempty"`
 	ReportedOutcomeDigest string          `json:"reported_outcome_digest,omitempty"`

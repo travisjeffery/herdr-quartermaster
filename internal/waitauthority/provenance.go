@@ -233,10 +233,17 @@ func (in IngressContext) ClassifyCallerTier() CallerTier {
 // full stored / privileged-operator success envelope instead of the closed
 // minimal Tier (b) signed-only carrier acknowledgment.
 func (in IngressContext) CanReceivePrivilegedProjection() bool {
-	if in.ClassifyCallerTier() == TierCEntitledOperator {
+	return canReceivePrivilegedProjection(in.ClassifyCallerTier(), in)
+}
+
+// canReceivePrivilegedProjection evaluates wire projection entitlement against
+// the effective post-custody caller tier so shared remote devices downgraded to
+// Tier (b) never inherit privileged Tier (c) wire projections.
+func canReceivePrivilegedProjection(tier CallerTier, in IngressContext) bool {
+	if tier == TierCEntitledOperator {
 		return true
 	}
-	return in.ClassifyCallerTier() == TierBSignedCarrier && in.HasRichReadGrant
+	return tier == TierBSignedCarrier && in.HasRichReadGrant
 }
 
 // Canonical signing input types for all three human-only operation scopes.

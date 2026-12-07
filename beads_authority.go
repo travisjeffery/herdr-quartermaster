@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -53,7 +54,7 @@ var DoltAuthoritySchemaStatements = []string{
 	)`,
 	`DROP TRIGGER IF EXISTS trg_wait_authority_guard_close`,
 	`CREATE TRIGGER trg_wait_authority_guard_close BEFORE UPDATE ON issues FOR EACH ROW BEGIN
-		IF NEW.status = 'closed' AND OLD.status IN ('open', 'in_progress', 'blocked', 'needs_me', 'paused') THEN
+		IF LOWER(NEW.status) = 'closed' AND (OLD.status IS NULL OR LOWER(OLD.status) <> 'closed') THEN
 			IF NOT EXISTS (SELECT 1 FROM wait_authority_close_guard g WHERE g.bead_id = NEW.id) THEN
 				SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'wait_authority: direct non-closed -> closed transition forbidden outside ApplyWait';
 			END IF;
@@ -61,7 +62,7 @@ var DoltAuthoritySchemaStatements = []string{
 	END`,
 	`DROP TRIGGER IF EXISTS trg_wait_authority_guard_insert_closed`,
 	`CREATE TRIGGER trg_wait_authority_guard_insert_closed BEFORE INSERT ON issues FOR EACH ROW BEGIN
-		IF NEW.status = 'closed' THEN
+		IF LOWER(NEW.status) = 'closed' THEN
 			IF NOT EXISTS (SELECT 1 FROM wait_authority_close_guard g WHERE g.bead_id = NEW.id) THEN
 				SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'wait_authority: direct closed insert forbidden outside ApplyWait';
 			END IF;
@@ -152,7 +153,7 @@ func (s *DoltAuthorityStore) SeedSnapshot(ctx context.Context, snap *waitauthori
 			if err != nil {
 				return err
 			}
-			needsGuard := b.Status == waitauthority.BeadStatusClosed
+			needsGuard := strings.EqualFold(string(b.Status), string(waitauthority.BeadStatusClosed))
 			if needsGuard {
 				stamp := fmt.Sprintf("aw-seed:%s:%d:%d", snap.Meta.InstallationID, snap.Meta.FenceTerm, snap.Meta.CommitPos)
 				guardSQL := fmt.Sprintf(
@@ -275,7 +276,8 @@ func (s *DoltAuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority
 	// before COMMIT so external reopens can never inherit a stale bypass token.
 	for id, afterBead := range after.Beads {
 		prevBead := before.Beads[id]
-		if afterBead.Status == waitauthority.BeadStatusClosed && (prevBead == nil || prevBead.Status != waitauthority.BeadStatusClosed) {
+		if strings.EqualFold(string(afterBead.Status), string(waitauthority.BeadStatusClosed)) &&
+			(prevBead == nil || !strings.EqualFold(string(prevBead.Status), string(waitauthority.BeadStatusClosed))) {
 			stamp := fmt.Sprintf("aw:%s:%d:%d", s.installationID, after.Meta.FenceTerm, after.Meta.CommitPos)
 			guardSQL := fmt.Sprintf(
 				"REPLACE INTO wait_authority_close_guard (bead_id, incarnation, fence_term, commit_pos, eval_state, write_stamp) VALUES (%s, %d, %d, %d, %s, %s)",

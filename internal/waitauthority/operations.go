@@ -826,6 +826,7 @@ func (e *Engine) RegisterObligation(ctx context.Context, req RegisterObligationR
 			CommandDigest:       req.CommandDigest,
 			EvidenceRequirement: req.EvidenceRequirement,
 			CreatedAt:           now,
+			CreatedCommitPos:    tx.Meta().CommitPos + 1,
 		}
 		tx.PutObligation(obl)
 
@@ -1043,12 +1044,16 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 		}
 
 		chg, chgOK := tx.GetChallenge(req.ChallengeID)
-		if !chgOK || chg.ObligationID != obl.ObligationID || chg.ObligationVersion != obl.Version {
+		if !chgOK {
 			outErr = redactForTier(tier, NewError(CodeNotFound, nil, "challenge %s for %s@%d not found", req.ChallengeID, obl.ObligationID, obl.Version), "not_found")
 			return outErr
 		}
 		if chg.Scope != ScopeHumanCommandReport {
 			outErr = redactForTier(tier, buildCommandReportScopeMismatchError(obl), "operator_capability_scope_mismatch")
+			return outErr
+		}
+		if chg.ObligationID != obl.ObligationID || chg.ObligationVersion != obl.Version {
+			outErr = redactForTier(tier, NewError(CodeNotFound, nil, "challenge %s for %s@%d not found", req.ChallengeID, obl.ObligationID, obl.Version), "not_found")
 			return outErr
 		}
 
@@ -1276,7 +1281,7 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 		// ONLY the closed 8-key MinimalCarrierAckCommandReport (G8c Block 2),
 		// strictly excluding sibling obligations and all non-target state!
 		var wire any = stored
-		if !req.Ingress.CanReceivePrivilegedProjection() && tier == TierBSignedCarrier {
+		if !canReceivePrivilegedProjection(tier, req.Ingress) && tier == TierBSignedCarrier {
 			sd := ""
 			if signedPayloadDigest != nil {
 				sd = *signedPayloadDigest
@@ -1406,12 +1411,23 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 			}, "Bead incarnation drifted since receipt %s.", rcpt.ReceiptID)
 			return outErr
 		}
-		// Check pending RUN: obligations and holds on bead.
+		// Check pending and intervening RUN: obligations and holds on bead.
 		for _, obl := range tx.ListObligationsForBead(bead.BeadID) {
 			if obl.State == ObligationPending {
 				outErr = NewError(CodePendingObligation, map[string]any{
 					"obligation_id": obl.ObligationID,
 				}, "Pending RUN: obligation %s bars derived effect admission.", obl.ObligationID)
+				return outErr
+			}
+			// RUN:-after-consent permanently invalidates prior receipts' derived
+			// effect admission even for slots not yet materialized before RAN:.
+			if (obl.CreatedCommitPos > 0 && rcpt.CommitPos > 0 && obl.CreatedCommitPos > rcpt.CommitPos) ||
+				obl.CreatedAt.After(rcpt.AcceptedAt) {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":        "intervening_obligation_invalidated_receipt",
+					"obligation_id": obl.ObligationID,
+					"receipt_id":    rcpt.ReceiptID,
+				}, "Intervening RUN: obligation %s registered after receipt %s permanently invalidated derived effect admission.", obl.ObligationID, rcpt.ReceiptID)
 				return outErr
 			}
 		}
@@ -1422,9 +1438,74 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 			return outErr
 		}
 
+		// When the decision carries structured decision_terms_v1, enforce chosen
+		// option membership, non-hold/non-close action_kind, and slot allowlist.
+		if dec, decOK := tx.GetDecision(rcpt.DecisionID, rcpt.Rev); decOK && dec.Terms != nil {
+			if rcpt.OptionID == nil {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":     "receipt_missing_option_id",
+					"receipt_id": rcpt.ReceiptID,
+				}, "Receipt %s lacks an option_id binding for effect slot %s.", rcpt.ReceiptID, req.SlotID)
+				return outErr
+			}
+			var matched *DecisionOptionV1
+			for i := range dec.Terms.Options {
+				if dec.Terms.Options[i].OptionID == *rcpt.OptionID {
+					matched = &dec.Terms.Options[i]
+					break
+				}
+			}
+			if matched == nil {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":     "receipt_option_not_in_terms",
+					"receipt_id": rcpt.ReceiptID,
+					"option_id":  *rcpt.OptionID,
+				}, "Receipt %s option %q is not defined in decision terms.", rcpt.ReceiptID, *rcpt.OptionID)
+				return outErr
+			}
+			if matched.ActionKind == "hold" || matched.ActionKind == "close" {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":      "option_forbids_effect_admission",
+					"receipt_id":  rcpt.ReceiptID,
+					"option_id":   matched.OptionID,
+					"action_kind": matched.ActionKind,
+				}, "Receipt %s option %q (%s) does not authorize derived effect admission.", rcpt.ReceiptID, matched.OptionID, matched.ActionKind)
+				return outErr
+			}
+			if !slices.Contains(matched.EffectSlotIDs, req.SlotID) {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":     "slot_not_authorized_by_receipt",
+					"receipt_id": rcpt.ReceiptID,
+					"option_id":  matched.OptionID,
+					"slot_id":    req.SlotID,
+				}, "Effect slot %q is not authorized by receipt %s option %q.", req.SlotID, rcpt.ReceiptID, matched.OptionID)
+				return outErr
+			}
+		}
+
 		target, ok := tx.GetTarget(req.TargetID)
 		if !ok {
 			outErr = NewError(CodeNotFound, nil, "target %q not found", req.TargetID)
+			return outErr
+		}
+		if target.BeadID != rcpt.BeadID {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":       "target_bead_mismatch",
+				"receipt_bead": rcpt.BeadID,
+				"target_bead":  target.BeadID,
+				"target_id":    target.TargetID,
+				"receipt_id":   rcpt.ReceiptID,
+			}, "Target %s belongs to bead %s, not receipt %s bead %s.", target.TargetID, target.BeadID, rcpt.ReceiptID, rcpt.BeadID)
+			return outErr
+		}
+		if rcpt.TargetRef != "" && rcpt.TargetRef != target.TargetID && rcpt.TargetRef != target.RunID {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":      "target_ref_mismatch",
+				"receipt_ref": rcpt.TargetRef,
+				"target_id":   target.TargetID,
+				"run_id":      target.RunID,
+				"receipt_id":  rcpt.ReceiptID,
+			}, "Target %s (run %s) does not match receipt %s target_ref %s.", target.TargetID, target.RunID, rcpt.ReceiptID, rcpt.TargetRef)
 			return outErr
 		}
 		if target.Canceled || target.Terminal || target.BeadIncarnation != rcpt.BeadIncarnation {
@@ -1655,18 +1736,45 @@ func (e *Engine) ReconcileEffectSlot(ctx context.Context, req ReconcileEffectSlo
 			return outErr
 		}
 		// Once admitted, NEVER transition to suppressed/canceled!
-		if req.Outcome == EffectSuppressed && (slot.State == EffectAdmitted || slot.State == EffectSucceeded || slot.State == EffectIndeterminate) {
-			outErr = NewError(CodeAlreadyAdmitted, map[string]any{
-				"slot_id":    slot.SlotID,
-				"state":      string(slot.State),
-				"receipt_id": slot.ReceiptID,
-			}, "Admitted or indeterminate slot %s cannot transition to suppressed.", slot.SlotID)
+		if req.Outcome == EffectSuppressed {
+			if slot.State == EffectAdmitted || slot.State == EffectSucceeded || slot.State == EffectIndeterminate {
+				outErr = NewError(CodeAlreadyAdmitted, map[string]any{
+					"slot_id":    slot.SlotID,
+					"state":      string(slot.State),
+					"receipt_id": slot.ReceiptID,
+				}, "Admitted or indeterminate slot %s cannot transition to suppressed.", slot.SlotID)
+				return outErr
+			}
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":  "invalid_effect_reconcile_transition",
+				"slot_id": slot.SlotID,
+				"from":    string(slot.State),
+				"to":      string(req.Outcome),
+			}, "Effect slot %s cannot reconcile from %s to %s.", slot.SlotID, slot.State, req.Outcome)
 			return outErr
 		}
 		switch req.Outcome {
 		case EffectIndeterminate:
+			if slot.State != EffectAdmitted && slot.State != EffectIndeterminate {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":  "invalid_effect_reconcile_transition",
+					"slot_id": slot.SlotID,
+					"from":    string(slot.State),
+					"to":      string(req.Outcome),
+				}, "Effect slot %s cannot transition from %s to indeterminate.", slot.SlotID, slot.State)
+				return outErr
+			}
 			slot.State = EffectIndeterminate
 		case EffectSucceeded:
+			if slot.State != EffectAdmitted && slot.State != EffectIndeterminate {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":  "invalid_effect_reconcile_transition",
+					"slot_id": slot.SlotID,
+					"from":    string(slot.State),
+					"to":      string(req.Outcome),
+				}, "Effect slot %s cannot transition from %s to succeeded.", slot.SlotID, slot.State)
+				return outErr
+			}
 			if slot.State == EffectIndeterminate && !req.ProbeProvedApplied {
 				outErr = NewError(CodeEffectIndeterminate, map[string]any{
 					"slot_id": slot.SlotID,
@@ -1677,10 +1785,28 @@ func (e *Engine) ReconcileEffectSlot(ctx context.Context, req ReconcileEffectSlo
 			slot.State = EffectSucceeded
 			slot.Evidence = req.Evidence
 		case EffectFailed:
+			if slot.State != EffectAdmitted && slot.State != EffectIndeterminate {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":  "invalid_effect_reconcile_transition",
+					"slot_id": slot.SlotID,
+					"from":    string(slot.State),
+					"to":      string(req.Outcome),
+				}, "Effect slot %s cannot transition from %s to failed.", slot.SlotID, slot.State)
+				return outErr
+			}
 			slot.State = EffectFailed
 			slot.Evidence = req.Evidence
 		case EffectPlanned:
-			if slot.State == EffectIndeterminate && (!req.ProbeProvedNotSent || !req.DelayedSendsExcluded || !IsBeforeCutoff(now, slot.UseUntil)) {
+			if slot.State != EffectIndeterminate || slot.Invalidated {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":  "cannot_reset_slot_to_planned",
+					"slot_id": slot.SlotID,
+					"from":    string(slot.State),
+					"to":      string(EffectPlanned),
+				}, "Effect slot %s in state %s cannot be reset to planned.", slot.SlotID, slot.State)
+				return outErr
+			}
+			if !req.ProbeProvedNotSent || !req.DelayedSendsExcluded || !IsBeforeCutoff(now, slot.UseUntil) {
 				outErr = NewError(CodeEffectIndeterminate, map[string]any{
 					"slot_id": slot.SlotID,
 					"state":   string(EffectIndeterminate),

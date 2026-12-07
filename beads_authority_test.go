@@ -403,7 +403,7 @@ func (s *fakeDoltAuthorityServer) execSQL(tx *doltTxStaging, sql string) ([]stri
 		insertTrigger := s.schemaInit["trigger_insert"]
 		s.mu.Unlock()
 		checkAndPut := func(issues map[string]doltIssueRow, guard map[string]bool) string {
-			if insertTrigger && status == "closed" && !guard[beadID] {
+			if insertTrigger && strings.EqualFold(status, "closed") && !guard[beadID] {
 				return "wait_authority: direct closed insert forbidden outside ApplyWait"
 			}
 			issues[beadID] = doltIssueRow{status: status, issueType: issueType, closeReason: closeReason}
@@ -502,14 +502,10 @@ func (s *fakeDoltAuthorityServer) execUpdateIssue(tx *doltTxStaging, sql string)
 		return nil, nil, "invalid UPDATE issues"
 	}
 	var newStatus, closeReason, beadID string
-	if strings.Contains(sql, "status = 'closed'") {
-		newStatus = "closed"
-		if len(lits) >= 3 {
-			closeReason = lits[1]
-			beadID = lits[2]
-		} else {
-			beadID = lits[1]
-		}
+	if strings.Contains(sql, "close_reason =") && len(lits) >= 3 {
+		newStatus = lits[0]
+		closeReason = lits[1]
+		beadID = lits[2]
 	} else {
 		newStatus = lits[0]
 		beadID = lits[len(lits)-1]
@@ -520,8 +516,8 @@ func (s *fakeDoltAuthorityServer) execUpdateIssue(tx *doltTxStaging, sql string)
 		if !ok {
 			return ""
 		}
-		// Enforce trg_wait_authority_guard_close across ALL 5 active statuses!
-		if triggerActive && newStatus == "closed" && waitauthority.IsActiveStatus(waitauthority.BeadStatus(oldRow.status)) {
+		// Enforce trg_wait_authority_guard_close across ALL non-closed statuses (case-insensitive).
+		if triggerActive && strings.EqualFold(newStatus, "closed") && !strings.EqualFold(oldRow.status, "closed") {
 			if !guard[beadID] {
 				return "wait_authority: direct non-closed -> closed transition forbidden outside ApplyWait"
 			}
@@ -1212,5 +1208,26 @@ func TestBeadsAuthorityLiveDoltServer(t *testing.T) {
 	bdCloseCmd.Env = append(os.Environ(), "BEADS_DIR="+beadsDir)
 	if out, err := bdCloseCmd.CombinedOutput(); err == nil {
 		t.Fatalf("live Dolt bd close after external reopen bypassed trigger! output:\n%s", string(out))
+	}
+
+	// 6. Standard bd update --status deferred -> bd close AND uppercase 'CLOSED' UPDATE/INSERT MUST all be blocked on live Dolt!
+	runCmd(bdBin, "update", created.ID, "--status", "deferred")
+	if st, err := auth.Store().QueryIssueStatus(ctx, created.ID); err != nil || st != "deferred" {
+		t.Fatalf("expected status=deferred after bd update, got %q err=%v", st, err)
+	}
+	bdCloseDefCmd := exec.Command(bdBin, "close", created.ID, "--reason", "deferred bypass attempt")
+	bdCloseDefCmd.Dir = root
+	bdCloseDefCmd.Env = append(os.Environ(), "BEADS_DIR="+beadsDir)
+	if out, err := bdCloseDefCmd.CombinedOutput(); err == nil {
+		t.Fatalf("live Dolt bd close from deferred bypassed trigger! output:\n%s", string(out))
+	}
+	if st, err := auth.Store().QueryIssueStatus(ctx, created.ID); err != nil || st != "deferred" {
+		t.Fatalf("deferred issue status must stay deferred after blocked bd close, got %q err=%v", st, err)
+	}
+	if _, err := conn.exec("UPDATE issues SET status = 'CLOSED' WHERE id = " + sqlQuote(created.ID)); err == nil {
+		t.Fatalf("live Dolt uppercase UPDATE status='CLOSED' bypassed trigger!")
+	}
+	if _, err := conn.exec("INSERT INTO issues (id, title, description, design, acceptance_criteria, notes, status, issue_type, close_reason) VALUES ('demo-upper-closed', 'upper', '', '', '', '', 'CLOSED', 'task', 'bypass')"); err == nil {
+		t.Fatalf("live Dolt uppercase INSERT status='CLOSED' bypassed trigger!")
 	}
 }

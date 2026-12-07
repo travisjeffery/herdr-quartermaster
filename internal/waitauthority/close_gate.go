@@ -121,16 +121,16 @@ func NewDelegatedCloseDisabledError(taskState BeadStatus) *ProtocolError {
 }
 
 // ValidateDirectStatusTransition enforces the storage-owner close gate against
-// any direct non-closed -> closed transition outside ApplyWait across all five
-// active statuses (open, in_progress, blocked, needs_me, paused).
+// any direct non-closed -> closed transition outside ApplyWait across any
+// non-closed status (case-insensitive).
 func ValidateDirectStatusTransition(from, to BeadStatus, hasApplyWaitStamp bool) *ProtocolError {
-	if to != BeadStatusClosed {
+	if !strings.EqualFold(string(to), string(BeadStatusClosed)) {
 		return nil
 	}
 	if hasApplyWaitStamp {
 		return nil
 	}
-	if IsActiveStatus(from) || from == "" {
+	if !strings.EqualFold(string(from), string(BeadStatusClosed)) {
 		return NewError(CodeNotAuthorized, map[string]any{
 			"reason":            "direct_close_forbidden",
 			"from_status":       string(from),
@@ -372,6 +372,10 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 			return nil, GenericNotAuthorizedError("remote_device_not_authorized")
 		}
 		if !dev.ExclusiveNonAgentEndpoint {
+			// Never promote Tier (a) unentitled/local-worker callers on shared remote devices.
+			if tier == TierAUnentitled {
+				return nil, GenericNotAuthorizedError("tier_a_not_authorized")
+			}
 			if req.OperatorProof == nil {
 				if !e.custody.IsProvisionedForScope(ScopeHumanEval) {
 					return nil, newHumanEvalUnprovisionedError()
@@ -386,8 +390,11 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 					detailField{Key: "exclusive_non_agent_endpoint", Val: false},
 				)
 			}
-			// Shared remote device carrying Mechanism A proof is Tier (b) signed-only carrier.
-			tier = TierBSignedCarrier
+			// Shared remote device carrying Mechanism A proof is downgraded to
+			// Tier (b) signed-only carrier (never promoted from Tier (a)).
+			if tier == TierCEntitledOperator {
+				tier = TierBSignedCarrier
+			}
 		}
 	}
 
@@ -786,7 +793,7 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 		}
 
 		var wire any = stored
-		if !req.Ingress.CanReceivePrivilegedProjection() && tier == TierBSignedCarrier {
+		if !canReceivePrivilegedProjection(tier, req.Ingress) && tier == TierBSignedCarrier {
 			sd := ""
 			if signedDigest != nil {
 				sd = *signedDigest
@@ -1025,9 +1032,16 @@ func (e *Engine) closeBeadStandaloneVerifier(ctx context.Context, req CloseBeadR
 			// Genuine complete negative report: ALWAYS record as substantive verifier failure,
 			// increment consecutive_fails, persist round cap without reset, and escalate to
 			// needs_me when consecutive_fails reaches max_rounds!
+			evalAt := in.EvaluatedAt.UTC()
+			if evalAt.IsZero() {
+				evalAt = now
+			}
 			bead.ConsecutiveFails++
 			round := bead.ConsecutiveFails
 			bead.LastCloseEvalState = EvalVerifierFailed
+			// Any persisted substantive verifier failure clears prior LatestVerifierPass
+			// so ReusePriorVerdict can never reuse an earlier PASS after a failure.
+			bead.LatestVerifierPass = nil
 			bead.VerifierFailures = append(bead.VerifierFailures, VerifierFailureRecord{
 				VerdictID:                     in.VerdictID,
 				Backend:                       in.Backend,
@@ -1035,7 +1049,7 @@ func (e *Engine) closeBeadStandaloneVerifier(ctx context.Context, req CloseBeadR
 				EvaluatedEvidenceBundleDigest: in.EvaluatedEvidenceBundleDigest,
 				VerifierContextDigest:         in.VerifierContextDigest,
 				FailingCriterionIDs:           failingIDs,
-				EvaluatedAt:                   in.EvaluatedAt.UTC(),
+				EvaluatedAt:                   evalAt,
 			})
 			if bead.ConsecutiveFails >= maxRounds {
 				bead.Status = BeadStatusNeedsMe

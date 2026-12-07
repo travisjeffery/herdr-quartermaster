@@ -560,3 +560,101 @@ func TestReusableVerifierPassSupersededByLaterFailure(t *testing.T) {
 		t.Fatalf("PASS superseded by later failure must refuse 409 close_unproven, got %v", perr)
 	}
 }
+
+func TestDirectStatusTransitionCaseInsensitiveAnyNonClosed(t *testing.T) {
+	for _, tc := range []struct {
+		from  BeadStatus
+		to    BeadStatus
+		stamp bool
+		block bool
+	}{
+		{BeadStatus("deferred"), BeadStatusClosed, false, true},
+		{BeadStatus("custom_state"), BeadStatusClosed, false, true},
+		{BeadStatusOpen, BeadStatus("CLOSED"), false, true},
+		{BeadStatus("deferred"), BeadStatus("Closed"), false, true},
+		{BeadStatus(""), BeadStatus("CLOSED"), false, true},
+		{BeadStatusClosed, BeadStatusClosed, false, false},
+		{BeadStatus("CLOSED"), BeadStatus("closed"), false, false},
+		{BeadStatus("deferred"), BeadStatus("CLOSED"), true, false},
+	} {
+		err := ValidateDirectStatusTransition(tc.from, tc.to, tc.stamp)
+		if tc.block && (err == nil || err.Code != CodeNotAuthorized) {
+			t.Fatalf("from=%q to=%q stamp=%v: expected 403 not_authorized, got %v", tc.from, tc.to, tc.stamp, err)
+		}
+		if !tc.block && err != nil {
+			t.Fatalf("from=%q to=%q stamp=%v: expected nil, got %v", tc.from, tc.to, tc.stamp, err)
+		}
+	}
+}
+
+func TestSubstantiveVerifierFailClearsPriorPassAndDefaultsZeroEvaluatedAt(t *testing.T) {
+	ctx := context.Background()
+	bundle := "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e"
+	ctxDig := "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1"
+	now := mustParseTime(t, "2026-12-06T02:30:00Z")
+
+	b := universeVBead(testBeadID, BeadStatusOpen)
+	b.EvidenceBundleDigest = bundle
+	b.LatestVerifierPass = &VerifierVerdict{
+		VerdictID:                     "vrd-pass-prior",
+		Backend:                       "agy",
+		Mode:                          "live-readonly",
+		Outcome:                       VerifierPass,
+		BeadIncarnation:               1,
+		CriteriaRev:                   1,
+		CriteriaDigest:                b.CriteriaDigest,
+		RequestedCriterionIDs:         []string{"c1", "c2"},
+		EvaluatedCriteria:             makeCompletePassCriteria(bundle, ctxDig),
+		EvaluatedDeliverableDigest:    b.DeliverableDigest,
+		EvaluatedEvidenceBundleDigest: bundle,
+		VerifierContextDigest:         ctxDig,
+		EvaluatedAt:                   mustParseTime(t, "2026-12-06T02:28:00Z"),
+		FreshnessUntil:                mustParseTime(t, "2026-12-06T03:28:00Z"),
+	}
+	eng, store, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, now, b)
+
+	// Record a substantive verifier FAIL with zero EvaluatedAt (time.Time{}).
+	failCriteria := makeCompletePassCriteria(bundle, ctxDig)
+	failCriteria[1].Pass = false
+	failCriteria[1].Status = "fail"
+	_, errFail := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), Mode: CloseModeStandaloneVerifier,
+		WriterKind: "worker", BeadID: testBeadID, AutonomyLevel: 5,
+		CandidateVerdict: &CandidateVerdictInput{
+			VerdictID: "vrd-fail-zero-ts", Backend: "claude", Verdict: "fail",
+			EvaluatedCriteria:             failCriteria,
+			EvaluatedDeliverableDigest:    b.DeliverableDigest,
+			EvaluatedEvidenceBundleDigest: bundle,
+			VerifierContextDigest:         ctxDig,
+			// Intentionally omit EvaluatedAt (zero time.Time{}).
+		},
+	})
+	if errFail == nil || errFail.Code != CodeCloseUnproven {
+		t.Fatalf("substantive fail: expected 409 close_unproven, got %v", errFail)
+	}
+
+	storedBead := store.Snapshot().Beads[testBeadID]
+	if storedBead.LatestVerifierPass != nil {
+		t.Fatalf("substantive verifier fail must clear LatestVerifierPass, got %+v", storedBead.LatestVerifierPass)
+	}
+	if len(storedBead.VerifierFailures) != 1 || !storedBead.VerifierFailures[0].EvaluatedAt.Equal(now) {
+		t.Fatalf("substantive verifier fail must default zero EvaluatedAt to now (%s), got %+v", now, storedBead.VerifierFailures)
+	}
+
+	// Subsequent ReusePriorVerdict=true MUST refuse (cannot close with cleared PASS)!
+	if _, errReuse := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), Mode: CloseModeStandaloneVerifier,
+		WriterKind: "worker", BeadID: testBeadID, AutonomyLevel: 5, ReusePriorVerdict: true,
+	}); errReuse == nil || errReuse.Code != CodeCloseUnproven {
+		t.Fatalf("ReusePriorVerdict after substantive fail must fail 409 close_unproven, got %v", errReuse)
+	}
+
+	// Defense-in-depth: ValidateReusableVerifierPass also rejects if a stored VerifierFailureRecord has zero EvaluatedAt.
+	bDirect := universeVBead(testBeadID, BeadStatusOpen)
+	bDirect.EvidenceBundleDigest = bundle
+	bDirect.LatestVerifierPass = b.LatestVerifierPass
+	bDirect.VerifierFailures = []VerifierFailureRecord{{VerdictID: "vrd-fail-zero-direct", Backend: "agy", Round: 1}}
+	if errDirect := ValidateReusableVerifierPass(bDirect, now); errDirect == nil || errDirect.Code != CodeCloseUnproven {
+		t.Fatalf("ValidateReusableVerifierPass must reject zero-timestamp failure record, got %v", errDirect)
+	}
+}

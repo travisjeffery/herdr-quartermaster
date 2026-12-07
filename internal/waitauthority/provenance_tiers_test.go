@@ -765,3 +765,175 @@ func TestLinuxKernelSOPeerCredOverRealUnixSocket(t *testing.T) {
 		t.Fatalf("unexpected B1 commit result: rcpt=%+v succ=%+v", resp.Receipt, resp.Successor)
 	}
 }
+
+func TestSharedRemoteDeviceNeverPromotesTierAAndEnforcesEffectiveTierProjection(t *testing.T) {
+	ctx := context.Background()
+	ks := newDeterministicKeySet()
+	cust := newMechanismACustody(ks)
+	cust.RemoteDevices = map[string]RemoteDeviceConfig{
+		"dev-shared-laptop": {
+			DeviceID:                  "dev-shared-laptop",
+			OperatorName:              "operator",
+			TailnetWhoisMatched:       true,
+			FC2SelfHostExcluded:       true,
+			ExclusiveNonAgentEndpoint: false,
+			AllowedScopes:             []CapabilityScope{ScopeHumanChoice, ScopeHumanEval},
+		},
+	}
+
+	now := mustParseTime(t, "2026-12-06T10:00:00Z")
+	b1 := universeVBead("work-0142", BeadStatusOpen)
+	b2 := universeVBead("work-0143", BeadStatusOpen)
+	eng, store, _, clock, _ := newTestEngineWithBeads(t, cust, now, b1, b2)
+
+	authDigest := "sha256:5affd47d2443606359f3fc290df3e7d35e4dc1d0d9abb024b5ceb191ee64d037"
+	targetRef := "run-a-2a7b3c8d4e9f5a0b6c1d7e2f8a3b9c4d"
+	decExp := mustParseTime(t, "2026-12-06T11:00:00Z")
+	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-5c6d7e8f9a0b", Rev: 1, BeadID: "work-0142", TargetRef: targetRef,
+		AuthDigest: authDigest, ExpiresAt: &decExp, AbsoluteUseUntilCap: &decExp,
+		OwnerActor: "coordinator", AllowedTextMode: "none", HumanOnly: true, Class: 5,
+	}); perr != nil {
+		t.Fatalf("PublishDecision: %v", perr)
+	}
+
+	chgChoice, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-5c6d7e8f9a0b", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge choice: %v", perr)
+	}
+	preChoice, _ := (HumanChoiceSigningInput{
+		AuthDigest: authDigest, BeadID: "work-0142", BeadIncarnation: 1,
+		ChallengeID: chgChoice.ChallengeID, ChoiceTag: "option",
+		ConfirmNonce: chgChoice.Nonce, DecisionID: "dec-5c6d7e8f9a0b", Disposition: "answer",
+		ExpiresAt: chgChoice.ExpiresAt.UTC().Format(time.RFC3339), HistoryLineage: testInstallID,
+		InstallationID: testInstallID, IssuedAt: chgChoice.IssuedAt.UTC().Format(time.RFC3339),
+		OperatorChannelID: "op-signer-key-1", OptionIDOrTextDigest: strPtr("opt-1"),
+		Rev: 1, TargetRef: targetRef,
+	}).ValidateAndBuildPreimage()
+	validChoiceProof := &OperatorProof{
+		OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(ks.choicePriv, preChoice),
+	}
+
+	chgEval, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-eval-signer-key-1"), Scope: ScopeHumanEval,
+		BeadID: "work-0143", PriorFailuresAcknowledged: []string{},
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge eval: %v", perr)
+	}
+	priorEmptyDig, _, _ := ComputePriorFailuresAcknowledgedDigest(nil)
+	preEval, _ := (HumanEvalSigningInput{
+		BeadID: "work-0143", BeadIncarnation: 1, CriteriaDigest: b2.CriteriaDigest, CriteriaRev: 1,
+		EvalChallengeID: chgEval.ChallengeID, EvalNonce: chgEval.Nonce,
+		EvaluatedDeliverableDigest: b2.DeliverableDigest, EvaluatedEvidenceBundleDigest: b2.EvidenceBundleDigest,
+		ExpiresAt: chgEval.ExpiresAt.UTC().Format(time.RFC3339), HistoryLineage: testInstallID,
+		InstallationID: testInstallID, IssuedAt: chgEval.IssuedAt.UTC().Format(time.RFC3339),
+		OperatorChannelID: "op-eval-signer-key-1", PriorFailuresAcknowledgedDigest: priorEmptyDig,
+	}).ValidateAndBuildPreimage()
+	validEvalProof := &OperatorProof{
+		OperatorChannelID: "op-eval-signer-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(ks.evalPriv, preEval),
+	}
+
+	clock.Set(mustParseTime(t, "2026-12-06T10:02:00Z"))
+	snapBefore := store.Snapshot()
+
+	// 1. Tier (a) unentitled or local-worker callers on a shared remote device carrying
+	// a VALID Mechanism A proof MUST NEVER be promoted to Tier (b); they fail pre-lookup
+	// (protected_lookups == 0) with exact generic sanitized 403!
+	tierASharedCases := []struct {
+		name    string
+		ingress IngressContext
+	}{
+		{
+			name: "lookup_entitled_false",
+			ingress: IngressContext{
+				Authenticated: true, PrincipalID: "remote:unentitled", LookupEntitled: false,
+				IngressMechanism: MechOperatorSigner, OperatorChannelID: "op-signer-key-1",
+				RemoteDeviceID: "dev-shared-laptop", RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+			},
+		},
+		{
+			name: "local_worker_claim_true",
+			ingress: IngressContext{
+				Authenticated: true, PrincipalID: "worker:local", LookupEntitled: true, LocalWorkerClaim: true,
+				IngressMechanism: MechOperatorSigner, OperatorChannelID: "op-signer-key-1",
+				RemoteDeviceID: "dev-shared-laptop", RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+			},
+		},
+	}
+	for _, tc := range tierASharedCases {
+		store.ResetProtectedLookups()
+		_, errCh := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+			FenceTerm: 1, Ingress: tc.ingress,
+			DecisionID: "dec-5c6d7e8f9a0b", Rev: 1, ChallengeID: chgChoice.ChallengeID, ConfirmNonce: chgChoice.Nonce,
+			Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+			OperatorProof: validChoiceProof,
+		})
+		assertGenericSanitized403(t, errCh)
+		if store.TotalProtectedLookups() != 0 {
+			t.Fatalf("%s human_choice: Tier (a) on shared device must have protected_lookups==0, got %d", tc.name, store.TotalProtectedLookups())
+		}
+
+		evalIng := tc.ingress
+		evalIng.OperatorChannelID = "op-eval-signer-key-1"
+		store.ResetProtectedLookups()
+		_, errEv := eng.CloseBead(ctx, CloseBeadRequest{
+			FenceTerm: 1, Ingress: evalIng, Mode: CloseModeDirectHumanEval, BeadID: "work-0143",
+			EvalChallengeID: chgEval.ChallengeID, EvalNonce: chgEval.Nonce,
+			EvaluatedDeliverableDigest: b2.DeliverableDigest, EvaluatedEvidenceBundleDigest: b2.EvidenceBundleDigest,
+			OperatorProof: validEvalProof,
+		})
+		assertGenericSanitized403(t, errEv)
+		if store.TotalProtectedLookups() != 0 {
+			t.Fatalf("%s human_eval: Tier (a) on shared device must have protected_lookups==0, got %d", tc.name, store.TotalProtectedLookups())
+		}
+	}
+	if !store.Snapshot().Equal(snapBefore) {
+		t.Fatalf("Tier (a) shared-device attempts must leave store completely unchanged")
+	}
+
+	// 2. Shared remote device caller with OperatorDiagnosticEntitled=true and HasRichReadGrant=false
+	// is downgraded to effective Tier (b) and MUST receive ONLY MinimalCarrierAckChoice / MinimalCarrierAckEval!
+	downgradedChoiceIngress := IngressContext{
+		Authenticated: true, PrincipalID: "remote:shared-op", LookupEntitled: true,
+		OperatorDiagnosticEntitled: true, HasRichReadGrant: false,
+		IngressMechanism: MechOperatorSigner, OperatorChannelID: "op-signer-key-1",
+		RemoteDeviceID: "dev-shared-laptop", RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+	}
+	respChoice, perr := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: downgradedChoiceIngress,
+		DecisionID: "dec-5c6d7e8f9a0b", Rev: 1, ChallengeID: chgChoice.ChallengeID, ConfirmNonce: chgChoice.Nonce,
+		Disposition: "answer", ChoiceTag: "option", OptionID: strPtr("opt-1"),
+		OperatorProof: validChoiceProof,
+	})
+	if perr != nil {
+		t.Fatalf("downgraded shared-device CommitHumanChoice failed: %v", perr)
+	}
+	if _, ok := respChoice.WireResponse.(MinimalCarrierAckChoice); !ok {
+		t.Fatalf("downgraded shared-device human_choice must return MinimalCarrierAckChoice without HasRichReadGrant, got %T", respChoice.WireResponse)
+	}
+
+	downgradedEvalIngress := IngressContext{
+		Authenticated: true, PrincipalID: "remote:shared-op", LookupEntitled: true,
+		OperatorDiagnosticEntitled: true, HasRichReadGrant: false,
+		IngressMechanism: MechOperatorSigner, OperatorChannelID: "op-eval-signer-key-1",
+		RemoteDeviceID: "dev-shared-laptop", RemoteTailnetWhoisMatched: true, RemoteFC2SelfHostExcluded: true,
+	}
+	respEval, perr := eng.CloseBead(ctx, CloseBeadRequest{
+		FenceTerm: 1, Ingress: downgradedEvalIngress, Mode: CloseModeDirectHumanEval, BeadID: "work-0143",
+		EvalChallengeID: chgEval.ChallengeID, EvalNonce: chgEval.Nonce,
+		EvaluatedDeliverableDigest: b2.DeliverableDigest, EvaluatedEvidenceBundleDigest: b2.EvidenceBundleDigest,
+		OperatorProof: validEvalProof,
+	})
+	if perr != nil {
+		t.Fatalf("downgraded shared-device human_eval failed: %v", perr)
+	}
+	if _, ok := respEval.WireResponse.(MinimalCarrierAckEval); !ok {
+		t.Fatalf("downgraded shared-device human_eval must return MinimalCarrierAckEval without HasRichReadGrant, got %T", respEval.WireResponse)
+	}
+}

@@ -1065,3 +1065,82 @@ func TestHumanChoiceRemoteScopeAndTextModeAndOptionValidation(t *testing.T) {
 		t.Fatalf("unknown option_id: expected 400 invalid_option, got %v", errUnknownOpt)
 	}
 }
+
+func TestCrossScopeChallengeReturnsScopeMismatchAndFreeTextOnlyEnforced(t *testing.T) {
+	ctx := context.Background()
+	ks := newDeterministicKeySet()
+	now := mustParseTime(t, "2026-12-06T10:10:00Z")
+	eng, _, _, _, _ := newTestEngineWithBeads(t, newMechanismACustody(ks), now, defaultTaskBead(testBeadID, BeadStatusOpen))
+
+	exp := mustParseTime(t, "2026-12-06T12:00:00Z")
+	if _, perr := eng.PublishDecision(ctx, PublishDecisionRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, BeadID: testBeadID,
+		TargetRef:  "run-a-3b8c4d9e5f0a6b1c7d2e8f3a9b4c5d6e",
+		AuthDigest: "sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449",
+		ExpiresAt:  &exp, AbsoluteUseUntilCap: &exp,
+		OwnerActor: "coordinator", AllowedTextMode: "free_text_only", HumanOnly: true, Class: 5,
+	}); perr != nil {
+		t.Fatalf("PublishDecision free_text_only: %v", perr)
+	}
+
+	// 1. free_text_only rejects choice_tag=="option" with 400 invalid_option, while allowing "free_text"!
+	_, errOpt := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "answer",
+		ChoiceTag: "option", OptionIDOrTextDigest: strPtr("opt-1"),
+	})
+	if errOpt == nil || errOpt.Code != CodeInvalidOption || errorDetailsMap(t, errOpt)["reason"] != "text_mode_requires_free_text" {
+		t.Fatalf("free_text_only rejecting option: expected 400 text_mode_requires_free_text, got %v", errOpt)
+	}
+	txtDig := SHA256Digest([]byte("ship after canary"))
+	chgChoice, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"), Scope: ScopeHumanChoice,
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1, Disposition: "answer",
+		ChoiceTag: "free_text", OptionIDOrTextDigest: strPtr(txtDig),
+	})
+	if perr != nil {
+		t.Fatalf("free_text_only allowing free_text: %v", perr)
+	}
+
+	// 2. Cross-scope challenge presented to CommitCommandReport (human_choice challenge) -> 403 operator_capability_scope_mismatch (NOT 404)!
+	cmdDig := "sha256:21be59917325447596eeedaa57bca3544cfe2598eff80ba9f0595656718da7fc"
+	if _, perr := eng.RegisterObligation(ctx, RegisterObligationRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress(""), ObligationID: "obl-112233445566",
+		BeadID: testBeadID, Issuer: "coordinator", CommandDigest: cmdDig,
+	}); perr != nil {
+		t.Fatalf("RegisterObligation: %v", perr)
+	}
+	repAt := now
+	outDig := "sha256:a33359a633cec87ca63ae8fd0c8e9e9a3485303ab1d11f76c46a1f2ff0388cc7"
+	chgCmd, perr := eng.IssueChallenge(ctx, IssueChallengeRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-cmd-signer-key-1"), Scope: ScopeHumanCommandReport,
+		ObligationID: "obl-112233445566", ObligationVersion: 1, CommandDisposition: "resolved",
+		ReportedOutcomeDigest: outDig, HumanReportedAt: &repAt,
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge cmd: %v", perr)
+	}
+	_, errCrossCmd := eng.CommitCommandReport(ctx, CommitCommandReportRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-cmd-signer-key-1"),
+		ObligationID: "obl-112233445566", ObligationVersion: 1,
+		ChallengeID: chgChoice.ChallengeID, ConfirmNonce: chgChoice.Nonce,
+		Disposition: "resolved", ReportedOutcomeDigest: outDig, HumanReportedAt: repAt,
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-cmd-signer-key-1", Algorithm: "ed25519", Signature: make([]byte, 64)},
+	})
+	if errCrossCmd == nil || errCrossCmd.Code != CodeNotAuthorized || errorDetailsMap(t, errCrossCmd)["reason"] != "operator_capability_scope_mismatch" {
+		t.Fatalf("cross-scope challenge on CommitCommandReport: expected 403 operator_capability_scope_mismatch, got %v", errCrossCmd)
+	}
+
+	// 3. Cross-scope challenge presented to CommitHumanChoice (human_command_report challenge) -> 403 operator_capability_scope_mismatch (NOT 404)!
+	_, errCrossChoice := eng.CommitHumanChoice(ctx, CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: tierCOperatorIngress("op-signer-key-1"),
+		DecisionID: "dec-8e9f0a1b2c3d", Rev: 1,
+		ChallengeID: chgCmd.ChallengeID, ConfirmNonce: chgCmd.Nonce,
+		Disposition: "answer", ChoiceTag: "free_text", FreeText: strPtr("ship after canary"),
+		OperatorProof: &OperatorProof{OperatorChannelID: "op-signer-key-1", Algorithm: "ed25519", Signature: make([]byte, 64)},
+	})
+	if errCrossChoice == nil || errCrossChoice.Code != CodeNotAuthorized || errorDetailsMap(t, errCrossChoice)["reason"] != "operator_capability_scope_mismatch" {
+		t.Fatalf("cross-scope challenge on CommitHumanChoice: expected 403 operator_capability_scope_mismatch, got %v", errCrossChoice)
+	}
+}
