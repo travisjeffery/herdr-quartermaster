@@ -728,3 +728,54 @@ func TestVerifierRejectsInvalidVerdictIDAndZeroPassEvaluatedAt(t *testing.T) {
 			sb.ConsecutiveFails, len(sb.VerifierFailures), sb.LatestVerifierPass)
 	}
 }
+
+func TestSubstantiveFailRejectsUnboundDigestsPreventingRepairBypass(t *testing.T) {
+	ctx := context.Background()
+	bundle := "sha256:b9caae967a5c6eb8ee1df0a695204f3686b15950dc6da4bb4314f441e375d25e"
+	ctxDig := "sha256:ec43f8c5c199024004fe5bd6c456653d76171b8d13f9a6178b062159c26565c1"
+	wrongDig := "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+	now := mustParseTime(t, "2026-12-06T02:30:00Z")
+
+	b := universeVBead(testBeadID, BeadStatusOpen)
+	b.EvidenceBundleDigest = bundle
+	eng, store, _, _, _ := newTestEngineWithBeads(t, CustodyConfig{}, now, b)
+
+	failCriteria := makeCompletePassCriteria(bundle, ctxDig)
+	failCriteria[1].Pass = false
+	failCriteria[1].Status = "fail"
+
+	cases := []struct {
+		name  string
+		deliv string
+		bund  string
+		vctx  string
+	}{
+		{"empty_evidence_bundle", b.DeliverableDigest, "", ctxDig},
+		{"mismatched_evidence_bundle", b.DeliverableDigest, wrongDig, ctxDig},
+		{"empty_deliverable", "", bundle, ctxDig},
+		{"mismatched_deliverable", wrongDig, bundle, ctxDig},
+		{"empty_verifier_context", b.DeliverableDigest, bundle, ""},
+		{"mismatched_verifier_context", b.DeliverableDigest, bundle, wrongDig},
+	}
+	for _, tc := range cases {
+		_, errFail := eng.CloseBead(ctx, CloseBeadRequest{
+			FenceTerm: 1, Ingress: tierCOperatorIngress(""), Mode: CloseModeStandaloneVerifier,
+			WriterKind: "worker", BeadID: testBeadID, AutonomyLevel: 5,
+			CandidateVerdict: &CandidateVerdictInput{
+				VerdictID: "vrd-unbound-fail", Backend: "agy", Mode: "live-readonly", Verdict: "fail",
+				EvaluatedCriteria:             failCriteria,
+				EvaluatedDeliverableDigest:    tc.deliv,
+				EvaluatedEvidenceBundleDigest: tc.bund,
+				VerifierContextDigest:         tc.vctx,
+				EvaluatedAt:                   now,
+			},
+		})
+		if errFail == nil || errFail.Code != CodeCloseUnproven {
+			t.Fatalf("%s: expected 409 close_unproven, got %v", tc.name, errFail)
+		}
+		sb := store.Snapshot().Beads[testBeadID]
+		if sb.ConsecutiveFails != 0 || len(sb.VerifierFailures) != 0 {
+			t.Fatalf("%s: unbound FAIL must not persist substantive failure (got fails=%d history=%d)", tc.name, sb.ConsecutiveFails, len(sb.VerifierFailures))
+		}
+	}
+}

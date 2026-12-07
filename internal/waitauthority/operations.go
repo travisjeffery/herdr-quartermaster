@@ -28,6 +28,16 @@ type SubmitRunRequest struct {
 	RunIDHint        string // optional deterministic test hint
 }
 
+// rejectRemoteHumanOnlyIngress blocks restricted remote/tap human-only carriers
+// (MechTap, MechOperatorDevice, or any RemoteDeviceID) from invoking internal
+// coordinator or non-human-only operations.
+func rejectRemoteHumanOnlyIngress(ingress IngressContext, reason string) *ProtocolError {
+	if ingress.IngressMechanism == MechTap || ingress.IngressMechanism == MechOperatorDevice || ingress.RemoteDeviceID != "" {
+		return GenericNotAuthorizedError(reason)
+	}
+	return nil
+}
+
 func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*AdmissionEnvelope, *ProtocolError) {
 	now, bounded := e.clock.Now()
 	if !bounded {
@@ -38,6 +48,10 @@ func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*Admissio
 	// Auth first (including live revocation check on replay!).
 	if !req.Ingress.Authenticated || req.PrincipalRevoked {
 		return nil, GenericNotAuthorizedError("unauthenticated_or_revoked")
+	}
+	// Tap/T2b and B2 operator_device cannot submit runs.
+	if perr := rejectRemoteHumanOnlyIngress(req.Ingress, "tap_cannot_submit_run"); perr != nil {
+		return nil, perr
 	}
 
 	// Permanent 400 on ANSWER verb (including whitespace-padded) or arbitrary argv.
@@ -174,6 +188,14 @@ func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*Admissio
 			parent, ok := tx.GetTarget(req.ParentRunID)
 			if !ok {
 				outErr = NewError(CodeNotFound, nil, "parent run %q not found", req.ParentRunID)
+				return outErr
+			}
+			if parent.Canceled || parent.Terminal {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":        "parent_target_canceled_or_terminal",
+					"parent_run_id": parent.RunID,
+					"state":         string(parent.State),
+				}, "Parent run %s is canceled or terminal (%s).", parent.RunID, parent.State)
 				return outErr
 			}
 			if parent.RunID == runID {
@@ -320,6 +342,9 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
 	}
+	if perr := rejectRemoteHumanOnlyIngress(req.Ingress, "remote_carrier_cannot_publish_decision"); perr != nil {
+		return nil, perr
+	}
 	if !ValidateDecisionID(req.DecisionID) {
 		return nil, NewError(CodeInvalidRequest, nil, "decision_id %q must match ^dec-[0-9a-f]{12}$", req.DecisionID)
 	}
@@ -342,6 +367,14 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			outErr = NewError(CodeNotFound, nil, "bead %q not found", req.BeadID)
 			return outErr
 		}
+		if !IsActiveStatus(bead.Status) {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":     "bead_not_active",
+				"task_state": string(bead.Status),
+				"bead":       bead.BeadID,
+			}, "Cannot publish OPEN decision on non-active bead %s (status=%s).", bead.BeadID, bead.Status)
+			return outErr
+		}
 		if _, exists := tx.GetDecision(req.DecisionID, req.Rev); exists {
 			outErr = NewError(CodeInvalidTransition, map[string]any{
 				"reason":      "decision_already_exists",
@@ -362,9 +395,10 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			}
 		}
 
-		// Parse/validate terms if raw bytes supplied.
+		// Parse/validate terms if raw bytes supplied; always persist canonical bytes.
 		authDigest := req.AuthDigest
 		terms := req.Terms
+		var canonTermsBytes []byte
 		if len(req.CanonicalTermsBytes) > 0 {
 			m, canon, perr := ParseAndValidateDecisionTermsV1(req.CanonicalTermsBytes)
 			if perr != nil {
@@ -372,6 +406,7 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 				return perr
 			}
 			terms = m
+			canonTermsBytes = append([]byte(nil), canon...)
 			computed := SHA256Digest(canon)
 			if authDigest != "" && authDigest != computed {
 				outErr = NewError(CodeInvalidRequest, map[string]any{
@@ -380,6 +415,31 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 				return outErr
 			}
 			authDigest = computed
+		}
+
+		// Validate decision_terms_v1 linkage against installation, bead, and target bindings.
+		meta := tx.Meta()
+		if terms != nil {
+			if terms.InstallationID != meta.InstallationID || terms.HistoryLineage != meta.HistoryLineage {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason": "terms_installation_lineage_mismatch",
+				}, "Decision terms installation_id/history_lineage does not match this installation.")
+				return outErr
+			}
+			if terms.BeadID != bead.BeadID || int(terms.BeadIncarnation) != bead.Incarnation {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason": "terms_bead_mismatch",
+				}, "Decision terms bead (%s#%d) does not match target bead (%s#%d).", terms.BeadID, terms.BeadIncarnation, bead.BeadID, bead.Incarnation)
+				return outErr
+			}
+			if req.TargetRef != "" && terms.TargetBinding.TargetRef != "" && req.TargetRef != terms.TargetBinding.TargetRef {
+				outErr = NewError(CodeInvalidRequest, map[string]any{
+					"reason":          "conflicting_target_ref",
+					"request_target":  req.TargetRef,
+					"manifest_target": terms.TargetBinding.TargetRef,
+				}, "Request target_ref %q conflicts with manifest target_ref %q.", req.TargetRef, terms.TargetBinding.TargetRef)
+				return outErr
+			}
 		}
 
 		// Derive and enforce authoritative policy/binding/deadline fields from terms
@@ -410,7 +470,7 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			if terms.TargetBinding.TargetAttempt > 0 {
 				targetAttempt = int(terms.TargetBinding.TargetAttempt)
 			}
-			if targetRef == "" {
+			if terms.TargetBinding.TargetRef != "" {
 				targetRef = terms.TargetBinding.TargetRef
 			}
 			if ownerActor == "" {
@@ -443,6 +503,32 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 				outErr = NewError(CodeNotFound, nil, "owning target %q not found", ownedTargetID)
 				return outErr
 			}
+			if tr.BeadID != "" && tr.BeadID != bead.BeadID {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":      "target_bead_mismatch",
+					"target_id":   tr.TargetID,
+					"target_bead": tr.BeadID,
+					"bead":        bead.BeadID,
+				}, "Owning target %s belongs to bead %s, not %s.", tr.TargetID, tr.BeadID, bead.BeadID)
+				return outErr
+			}
+			if terms != nil && terms.TargetBinding.TargetRef != "" &&
+				terms.TargetBinding.TargetRef != tr.TargetID && terms.TargetBinding.TargetRef != tr.RunID {
+				outErr = NewError(CodeInvalidRequest, map[string]any{
+					"reason":          "conflicting_owning_target",
+					"owning_target":   ownedTargetID,
+					"manifest_target": terms.TargetBinding.TargetRef,
+				}, "Owning target %q conflicts with manifest target_ref %q.", ownedTargetID, terms.TargetBinding.TargetRef)
+				return outErr
+			}
+			if targetRef != "" && targetRef != tr.TargetID && targetRef != tr.RunID {
+				outErr = NewError(CodeInvalidRequest, map[string]any{
+					"reason":        "conflicting_owning_target",
+					"owning_target": ownedTargetID,
+					"target_ref":    targetRef,
+				}, "Owning target %q conflicts with target_ref %q.", ownedTargetID, targetRef)
+				return outErr
+			}
 			if tr.Canceled || tr.Terminal {
 				outErr = NewError(CodeInvalidTransition, map[string]any{
 					"reason":    "owning_target_canceled",
@@ -454,6 +540,15 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			targetCancelGen = tr.CancelGen
 		} else if targetRef != "" {
 			if tr, ok := tx.GetTarget(targetRef); ok {
+				if tr.BeadID != "" && tr.BeadID != bead.BeadID {
+					outErr = NewError(CodeInvalidTransition, map[string]any{
+						"reason":      "target_bead_mismatch",
+						"target_id":   tr.TargetID,
+						"target_bead": tr.BeadID,
+						"bead":        bead.BeadID,
+					}, "Target %s belongs to bead %s, not %s.", tr.TargetID, tr.BeadID, bead.BeadID)
+					return outErr
+				}
 				if tr.Canceled || tr.Terminal {
 					outErr = NewError(CodeInvalidTransition, map[string]any{
 						"reason":    "owning_target_canceled",
@@ -475,7 +570,7 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			TargetAttempt:       targetAttempt,
 			TargetCancelGen:     targetCancelGen,
 			AuthDigest:          authDigest,
-			CanonicalTermsBytes: append([]byte(nil), req.CanonicalTermsBytes...),
+			CanonicalTermsBytes: canonTermsBytes,
 			Terms:               terms,
 			State:               DecisionOpen,
 			ExpiresAt:           expiresAt,
@@ -538,8 +633,17 @@ func (e *Engine) ReopenBead(ctx context.Context, req ReopenBeadRequest) (*BeadRe
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
 	}
-	if req.NewStatus == "" || req.NewStatus == BeadStatusClosed {
+	if perr := rejectRemoteHumanOnlyIngress(req.Ingress, "remote_carrier_cannot_reopen_bead"); perr != nil {
+		return nil, perr
+	}
+	if req.NewStatus == "" {
 		req.NewStatus = BeadStatusOpen
+	}
+	if !IsActiveStatus(req.NewStatus) {
+		return nil, NewError(CodeInvalidRequest, map[string]any{
+			"reason":     "invalid_reopen_status",
+			"new_status": string(req.NewStatus),
+		}, "ReopenBead new_status %q must be an active non-closed status (open, in_progress, blocked, needs_me, paused).", req.NewStatus)
 	}
 
 	var (
@@ -634,6 +738,9 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
 	}
+	if perr := rejectRemoteHumanOnlyIngress(req.Ingress, "remote_carrier_cannot_commit_agent_choice"); perr != nil {
+		return nil, perr
+	}
 	if !ValidateOptionID(req.OptionID) {
 		return nil, NewError(CodeInvalidOption, nil, "agent choice requires a valid enumerated option_id")
 	}
@@ -714,6 +821,29 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 				"rev":                   dec.Rev,
 				"authorization_changed": false,
 			}, "Decision %s@%d is stale for current bead incarnation.", dec.DecisionID, dec.Rev)
+			return outErr
+		}
+		if !IsActiveStatus(bead.Status) {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":     "bead_not_active",
+				"task_state": string(bead.Status),
+				"bead":       bead.BeadID,
+			}, "Cannot answer %s@%d on non-active bead %s (status=%s).", dec.DecisionID, dec.Rev, bead.BeadID, bead.Status)
+			return outErr
+		}
+		if sub != nil && (sub.BeadID != dec.BeadID || (sub.DecisionID != "" && sub.DecisionID != dec.DecisionID)) {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":        "submission_decision_mismatch",
+				"submission_id": sub.SubmissionID,
+				"decision_id":   dec.DecisionID,
+			}, "Submission %s does not match decision %s@%d.", sub.SubmissionID, dec.DecisionID, dec.Rev)
+			return outErr
+		}
+		if dec.AllowedTextMode == "free_text_only" {
+			outErr = NewError(CodeInvalidOption, map[string]any{
+				"reason":            "text_mode_requires_free_text",
+				"allowed_text_mode": dec.AllowedTextMode,
+			}, "Decision %s@%d requires free_text (agent dial may select enumerated options only).", dec.DecisionID, dec.Rev)
 			return outErr
 		}
 		if len(bead.Holds) > 0 {
@@ -928,6 +1058,9 @@ func (e *Engine) RegisterObligation(ctx context.Context, req RegisterObligationR
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
 	}
+	if perr := rejectRemoteHumanOnlyIngress(req.Ingress, "remote_carrier_cannot_register_obligation"); perr != nil {
+		return nil, perr
+	}
 	oblID := req.ObligationID
 	if oblID == "" {
 		oblID = e.nextID("obl")
@@ -949,6 +1082,23 @@ func (e *Engine) RegisterObligation(ctx context.Context, req RegisterObligationR
 		bead, ok := tx.GetBead(req.BeadID)
 		if !ok {
 			outErr = NewError(CodeNotFound, nil, "bead %q not found", req.BeadID)
+			return outErr
+		}
+		if !IsActiveStatus(bead.Status) {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":     "bead_not_active",
+				"task_state": string(bead.Status),
+				"bead":       bead.BeadID,
+			}, "Cannot register RUN: obligation on non-active bead %s (status=%s).", bead.BeadID, bead.Status)
+			return outErr
+		}
+		if existing, exists := tx.GetObligation(oblID); exists {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":           "obligation_already_exists",
+				"obligation_id":    existing.ObligationID,
+				"existing_bead":    existing.BeadID,
+				"obligation_state": string(existing.State),
+			}, "Obligation %s already exists (bead=%s state=%s); refusing overwrite.", existing.ObligationID, existing.BeadID, existing.State)
 			return outErr
 		}
 		obl := &ObligationRecord{
@@ -1192,6 +1342,13 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 		}
 		if chg.ObligationID != obl.ObligationID || chg.ObligationVersion != obl.Version {
 			outErr = redactForTier(tier, NewError(CodeNotFound, nil, "challenge %s for %s@%d not found", req.ChallengeID, obl.ObligationID, obl.Version), "not_found")
+			return outErr
+		}
+		if chg.BeadID != obl.BeadID || chg.BeadIncarnation != obl.BeadIncarnation {
+			outErr = redactForTier(tier, NewError(CodeNotAuthorized, map[string]any{
+				"operation_scope": string(ScopeHumanCommandReport),
+				"reason":          "operator_proof_payload_mismatch",
+			}, "command report challenge bead/incarnation does not match obligation"), "operator_proof_payload_mismatch")
 			return outErr
 		}
 
@@ -1500,6 +1657,9 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
 	}
+	if perr := rejectRemoteHumanOnlyIngress(req.Ingress, "remote_carrier_cannot_admit_effect_slot"); perr != nil {
+		return nil, perr
+	}
 
 	var (
 		admitted      *EffectSlotRecord
@@ -1599,72 +1759,101 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 			}
 		}
 
-		// Load receipt's decision to bind TargetAttempt and, when structured
-		// decision_terms_v1 exists, chosen option, action_kind, slot allowlist,
-		// and frozen target_head_sha.
+		// Free-text or nil-option receipts NEVER authorize irrevocable derived effect slots.
+		if rcpt.ChoiceTag == "free_text" {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":     "free_text_forbids_effect_admission",
+				"receipt_id": rcpt.ReceiptID,
+			}, "Free-text receipt %s cannot authorize derived effect admission.", rcpt.ReceiptID)
+			return outErr
+		}
+		if rcpt.OptionID == nil {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":     "receipt_missing_option_id",
+				"receipt_id": rcpt.ReceiptID,
+			}, "Receipt %s lacks an option_id binding for effect slot %s.", rcpt.ReceiptID, req.SlotID)
+			return outErr
+		}
+
+		// Load receipt's decision (REQUIRED) to bind TargetAttempt, target refs, and
+		// when structured decision_terms_v1 exists, chosen option, positive effectful
+		// action_kind, slot allowlist, and frozen target_head_sha.
+		dec, decOK := tx.GetDecision(rcpt.DecisionID, rcpt.Rev)
+		if !decOK {
+			outErr = NewError(CodeNotFound, map[string]any{
+				"reason":      "decision_not_found",
+				"decision_id": rcpt.DecisionID,
+				"rev":         rcpt.Rev,
+				"receipt_id":  rcpt.ReceiptID,
+			}, "Decision %s@%d for receipt %s not found.", rcpt.DecisionID, rcpt.Rev, rcpt.ReceiptID)
+			return outErr
+		}
+		if dec.State != DecisionAnswered {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":         "decision_not_answered",
+				"decision_id":    dec.DecisionID,
+				"rev":            dec.Rev,
+				"decision_state": string(dec.State),
+				"receipt_id":     rcpt.ReceiptID,
+			}, "Decision %s@%d is in state %q (expected answered) for receipt %s.", dec.DecisionID, dec.Rev, dec.State, rcpt.ReceiptID)
+			return outErr
+		}
 		var (
 			frozenManifestHeadSHA string
 			boundAttempt          int
 		)
-		if dec, decOK := tx.GetDecision(rcpt.DecisionID, rcpt.Rev); decOK {
-			if dec.TargetAttempt > 0 {
-				boundAttempt = dec.TargetAttempt
+		if dec.TargetAttempt > 0 {
+			boundAttempt = dec.TargetAttempt
+		}
+		if dec.Terms != nil {
+			var matched *DecisionOptionV1
+			for i := range dec.Terms.Options {
+				if dec.Terms.Options[i].OptionID == *rcpt.OptionID {
+					matched = &dec.Terms.Options[i]
+					break
+				}
 			}
-			if dec.Terms != nil {
-				if rcpt.OptionID == nil {
+			if matched == nil {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":     "receipt_option_not_in_terms",
+					"receipt_id": rcpt.ReceiptID,
+					"option_id":  *rcpt.OptionID,
+				}, "Receipt %s option %q is not defined in decision terms.", rcpt.ReceiptID, *rcpt.OptionID)
+				return outErr
+			}
+			switch matched.ActionKind {
+			case "proceed", "merge", "dispatch":
+			default:
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":      "option_forbids_effect_admission",
+					"receipt_id":  rcpt.ReceiptID,
+					"option_id":   matched.OptionID,
+					"action_kind": matched.ActionKind,
+				}, "Receipt %s option %q (%s) does not authorize derived effect admission.", rcpt.ReceiptID, matched.OptionID, matched.ActionKind)
+				return outErr
+			}
+			if !slices.Contains(matched.EffectSlotIDs, req.SlotID) {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":     "slot_not_authorized_by_receipt",
+					"receipt_id": rcpt.ReceiptID,
+					"option_id":  matched.OptionID,
+					"slot_id":    req.SlotID,
+				}, "Effect slot %q is not authorized by receipt %s option %q.", req.SlotID, rcpt.ReceiptID, matched.OptionID)
+				return outErr
+			}
+			if dec.Terms.TargetBinding.TargetHeadSHA != nil {
+				frozenManifestHeadSHA = *dec.Terms.TargetBinding.TargetHeadSHA
+			}
+			if dec.Terms.TargetBinding.TargetAttempt > 0 {
+				if boundAttempt > 0 && boundAttempt != int(dec.Terms.TargetBinding.TargetAttempt) {
 					outErr = NewError(CodeInvalidTransition, map[string]any{
-						"reason":     "receipt_missing_option_id",
-						"receipt_id": rcpt.ReceiptID,
-					}, "Receipt %s lacks an option_id binding for effect slot %s.", rcpt.ReceiptID, req.SlotID)
+						"reason":           "target_attempt_mismatch",
+						"decision_attempt": boundAttempt,
+						"manifest_attempt": dec.Terms.TargetBinding.TargetAttempt,
+					}, "Decision target_attempt %d conflicts with manifest target_attempt %d.", boundAttempt, dec.Terms.TargetBinding.TargetAttempt)
 					return outErr
 				}
-				var matched *DecisionOptionV1
-				for i := range dec.Terms.Options {
-					if dec.Terms.Options[i].OptionID == *rcpt.OptionID {
-						matched = &dec.Terms.Options[i]
-						break
-					}
-				}
-				if matched == nil {
-					outErr = NewError(CodeInvalidTransition, map[string]any{
-						"reason":     "receipt_option_not_in_terms",
-						"receipt_id": rcpt.ReceiptID,
-						"option_id":  *rcpt.OptionID,
-					}, "Receipt %s option %q is not defined in decision terms.", rcpt.ReceiptID, *rcpt.OptionID)
-					return outErr
-				}
-				if matched.ActionKind == "hold" || matched.ActionKind == "close" {
-					outErr = NewError(CodeInvalidTransition, map[string]any{
-						"reason":      "option_forbids_effect_admission",
-						"receipt_id":  rcpt.ReceiptID,
-						"option_id":   matched.OptionID,
-						"action_kind": matched.ActionKind,
-					}, "Receipt %s option %q (%s) does not authorize derived effect admission.", rcpt.ReceiptID, matched.OptionID, matched.ActionKind)
-					return outErr
-				}
-				if !slices.Contains(matched.EffectSlotIDs, req.SlotID) {
-					outErr = NewError(CodeInvalidTransition, map[string]any{
-						"reason":     "slot_not_authorized_by_receipt",
-						"receipt_id": rcpt.ReceiptID,
-						"option_id":  matched.OptionID,
-						"slot_id":    req.SlotID,
-					}, "Effect slot %q is not authorized by receipt %s option %q.", req.SlotID, rcpt.ReceiptID, matched.OptionID)
-					return outErr
-				}
-				if dec.Terms.TargetBinding.TargetHeadSHA != nil {
-					frozenManifestHeadSHA = *dec.Terms.TargetBinding.TargetHeadSHA
-				}
-				if dec.Terms.TargetBinding.TargetAttempt > 0 {
-					if boundAttempt > 0 && boundAttempt != int(dec.Terms.TargetBinding.TargetAttempt) {
-						outErr = NewError(CodeInvalidTransition, map[string]any{
-							"reason":           "target_attempt_mismatch",
-							"decision_attempt": boundAttempt,
-							"manifest_attempt": dec.Terms.TargetBinding.TargetAttempt,
-						}, "Decision target_attempt %d conflicts with manifest target_attempt %d.", boundAttempt, dec.Terms.TargetBinding.TargetAttempt)
-						return outErr
-					}
-					boundAttempt = int(dec.Terms.TargetBinding.TargetAttempt)
-				}
+				boundAttempt = int(dec.Terms.TargetBinding.TargetAttempt)
 			}
 		}
 
@@ -1683,15 +1872,21 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 			}, "Target %s belongs to bead %s, not receipt %s bead %s.", target.TargetID, target.BeadID, rcpt.ReceiptID, rcpt.BeadID)
 			return outErr
 		}
-		if rcpt.TargetRef != "" && rcpt.TargetRef != target.TargetID && rcpt.TargetRef != target.RunID {
-			outErr = NewError(CodeInvalidTransition, map[string]any{
-				"reason":      "target_ref_mismatch",
-				"receipt_ref": rcpt.TargetRef,
-				"target_id":   target.TargetID,
-				"run_id":      target.RunID,
-				"receipt_id":  rcpt.ReceiptID,
-			}, "Target %s (run %s) does not match receipt %s target_ref %s.", target.TargetID, target.RunID, rcpt.ReceiptID, rcpt.TargetRef)
-			return outErr
+		boundRefs := []string{rcpt.TargetRef, dec.TargetRef, dec.OwnedByTargetID}
+		if dec.Terms != nil {
+			boundRefs = append(boundRefs, dec.Terms.TargetBinding.TargetRef)
+		}
+		for _, ref := range boundRefs {
+			if ref != "" && ref != target.TargetID && ref != target.RunID {
+				outErr = NewError(CodeInvalidTransition, map[string]any{
+					"reason":      "target_ref_mismatch",
+					"receipt_ref": ref,
+					"target_id":   target.TargetID,
+					"run_id":      target.RunID,
+					"receipt_id":  rcpt.ReceiptID,
+				}, "Target %s (run %s) does not match bound target_ref %s for receipt %s.", target.TargetID, target.RunID, ref, rcpt.ReceiptID)
+				return outErr
+			}
 		}
 		if target.Canceled || target.Terminal || target.BeadIncarnation != rcpt.BeadIncarnation {
 			outErr = NewError(CodeInvalidTransition, map[string]any{
@@ -1856,6 +2051,9 @@ func (e *Engine) ObserveTargetHead(ctx context.Context, fenceTerm uint64, ingres
 	if !ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
 	}
+	if perr := rejectRemoteHumanOnlyIngress(ingress, "remote_carrier_cannot_observe_target_head"); perr != nil {
+		return nil, perr
+	}
 	var (
 		updated       *TargetRecord
 		outErr        *ProtocolError
@@ -1927,6 +2125,9 @@ func (e *Engine) ReconcileEffectSlot(ctx context.Context, req ReconcileEffectSlo
 
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
+	}
+	if perr := rejectRemoteHumanOnlyIngress(req.Ingress, "remote_carrier_cannot_reconcile_effect_slot"); perr != nil {
+		return nil, perr
 	}
 
 	var (
@@ -2084,9 +2285,9 @@ func (e *Engine) CancelObject(ctx context.Context, req CancelObjectRequest) (*Ca
 	if !req.Ingress.Authenticated || req.PrincipalRevoked {
 		return nil, GenericNotAuthorizedError("unauthenticated_or_revoked")
 	}
-	// Tap/T2b has no general cancel/delivery/effect verb.
-	if req.Ingress.IngressMechanism == MechTap {
-		return nil, GenericNotAuthorizedError("tap_cannot_cancel")
+	// Tap/T2b and remote devices have no general cancel/delivery/effect verb.
+	if perr := rejectRemoteHumanOnlyIngress(req.Ingress, "tap_cannot_cancel"); perr != nil {
+		return nil, perr
 	}
 	if req.IdempotencyKey == "" {
 		return nil, NewError(CodeInvalidRequest, nil, "idempotency_key is required for cancellation")

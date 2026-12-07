@@ -155,6 +155,11 @@ func (e *Engine) CloseBead(ctx context.Context, req CloseBeadRequest) (*CloseBea
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
 	}
+	// Tap/T2b and remote human-eval devices may only use CloseModeDirectHumanEval
+	// (and tap never closes at all); never helper cleanup, verifier, or delegated close.
+	if perr := rejectRemoteHumanOnlyIngress(req.Ingress, "remote_carrier_cannot_close_non_human_eval"); perr != nil {
+		return nil, perr
+	}
 
 	// Unconditionally reject delegated CLOSE (D1 Option 2) and exempt_proven.
 	if req.Mode == CloseModeDelegated || req.WriterKind == "job" {

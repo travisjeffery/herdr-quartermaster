@@ -173,7 +173,7 @@ func (e *Engine) checkTxBarrierAndFence(tx StoreTx, reqFenceTerm uint64, now tim
 	if m.Barrier != BarrierActive {
 		return NewStoppedBarrierError()
 	}
-	if reqFenceTerm > 0 && reqFenceTerm != m.FenceTerm {
+	if m.FenceTerm > 0 && reqFenceTerm != m.FenceTerm {
 		return NewError(CodeInvalidTransition, map[string]any{
 			"reason":             "stale_fence_term",
 			"request_fence_term": reqFenceTerm,

@@ -160,6 +160,18 @@ func ValidateSubstantiveFailReport(bead *BeadRecord, in CandidateVerdictInput) (
 	if !ValidateVerdictID(in.VerdictID) || len(bead.RequestedCriteria) == 0 || in.Derived {
 		return nil, false
 	}
+	if !ValidateSHA256Digest(in.EvaluatedDeliverableDigest) ||
+		(bead.DeliverableDigest != "" && in.EvaluatedDeliverableDigest != bead.DeliverableDigest) {
+		return nil, false
+	}
+	if !ValidateSHA256Digest(in.EvaluatedEvidenceBundleDigest) ||
+		(bead.EvidenceBundleDigest != "" && in.EvaluatedEvidenceBundleDigest != bead.EvidenceBundleDigest) {
+		return nil, false
+	}
+	if !ValidateSHA256Digest(in.VerifierContextDigest) ||
+		(bead.VerifierContextHash != "" && in.VerifierContextDigest != bead.VerifierContextHash) {
+		return nil, false
+	}
 	reqByID := make(map[string]CriterionSpec, len(bead.RequestedCriteria))
 	for _, rc := range bead.RequestedCriteria {
 		reqByID[rc.CriterionID] = rc
@@ -177,7 +189,7 @@ func ValidateSubstantiveFailReport(bead *BeadRecord, in CandidateVerdictInput) (
 			return nil, false
 		}
 		seen[ec.CriterionID] = struct{}{}
-		if ec.CriterionDigest != rc.CriterionDigest {
+		if ec.CriterionDigest != rc.CriterionDigest || (ec.CriterionText != "" && rc.CriterionText != "" && ec.CriterionText != rc.CriterionText) {
 			return nil, false
 		}
 		if ec.Status == "policy_blocked" || ec.BlockedBy != "" {

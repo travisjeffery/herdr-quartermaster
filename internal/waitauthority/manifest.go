@@ -2,6 +2,7 @@ package waitauthority
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"time"
 )
@@ -477,8 +478,9 @@ func ParseAndValidateDecisionTermsV1(raw []byte) (*DecisionTermsV1, []byte, *Pro
 	if m.Deadlines.UseTTLSeconds, perr = optInt(dlObj, "use_ttl_seconds"); perr != nil {
 		return nil, nil, perr
 	}
-	if m.Deadlines.UseTTLSeconds != nil && *m.Deadlines.UseTTLSeconds <= 0 {
-		return nil, nil, newRequestOnlyInvalidError("invalid_use_ttl_seconds", "deadlines.use_ttl_seconds must be a positive integer >= 1")
+	const maxUseTTLSeconds = math.MaxInt64 / int64(time.Second)
+	if m.Deadlines.UseTTLSeconds != nil && (*m.Deadlines.UseTTLSeconds <= 0 || *m.Deadlines.UseTTLSeconds > maxUseTTLSeconds) {
+		return nil, nil, newRequestOnlyInvalidError("invalid_use_ttl_seconds", "deadlines.use_ttl_seconds must be a positive integer within supported duration range")
 	}
 	if m.Deadlines.AbsoluteUseUntilCap, perr = optString(dlObj, "absolute_use_until_cap"); perr != nil {
 		return nil, nil, perr
@@ -639,8 +641,12 @@ func DeriveEffectUseUntil(acceptedAt time.Time, dl DeadlinesV1, ceilings ...time
 		clamp(capTime)
 	}
 	if dl.UseTTLSeconds != nil {
-		if *dl.UseTTLSeconds <= 0 {
-			return time.Time{}, NewError(CodeInvalidRequest, nil, "use_ttl_seconds must be positive")
+		const maxUseTTLSeconds = math.MaxInt64 / int64(time.Second)
+		if *dl.UseTTLSeconds <= 0 || *dl.UseTTLSeconds > maxUseTTLSeconds {
+			return time.Time{}, NewError(CodeInvalidRequest, map[string]any{
+				"reason":          "invalid_use_ttl_seconds",
+				"use_ttl_seconds": *dl.UseTTLSeconds,
+			}, "use_ttl_seconds %d must be positive and within supported duration range", *dl.UseTTLSeconds)
 		}
 		clamp(acceptedAt.Add(time.Duration(*dl.UseTTLSeconds) * time.Second))
 	}

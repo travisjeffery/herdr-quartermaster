@@ -211,7 +211,7 @@ func (s *DoltAuthorityStore) SeedSnapshot(ctx context.Context, snap *waitauthori
 			if err != nil {
 				return err
 			}
-			needsGuard := strings.EqualFold(string(b.Status), string(waitauthority.BeadStatusClosed))
+			needsGuard := strings.EqualFold(strings.TrimSpace(string(b.Status)), string(waitauthority.BeadStatusClosed))
 			if needsGuard {
 				stamp := fmt.Sprintf("aw-seed:%s:%d:%d", snap.Meta.InstallationID, snap.Meta.FenceTerm, snap.Meta.CommitPos)
 				guardSQL := fmt.Sprintf(
@@ -352,8 +352,17 @@ func (s *DoltAuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority
 	// before COMMIT so external reopens can never inherit a stale bypass token.
 	for id, afterBead := range after.Beads {
 		prevBead := before.Beads[id]
-		if strings.EqualFold(string(afterBead.Status), string(waitauthority.BeadStatusClosed)) &&
-			(prevBead == nil || !strings.EqualFold(string(prevBead.Status), string(waitauthority.BeadStatusClosed))) {
+		afterClosed := strings.EqualFold(strings.TrimSpace(string(afterBead.Status)), string(waitauthority.BeadStatusClosed))
+		prevClosed := prevBead != nil && strings.EqualFold(strings.TrimSpace(string(prevBead.Status)), string(waitauthority.BeadStatusClosed))
+		prevCloseAdmissions := 0
+		if prevBead != nil {
+			prevCloseAdmissions = prevBead.CloseAdmissions
+		}
+		if afterClosed && !prevClosed {
+			if afterBead.CloseAdmissions <= prevCloseAdmissions {
+				_ = conn.rollback()
+				return fmt.Errorf("wait_authority: refusing unauthorized closed transition for %s without close admission", afterBead.BeadID)
+			}
 			stamp := fmt.Sprintf("aw:%s:%d:%d", s.installationID, after.Meta.FenceTerm, after.Meta.CommitPos)
 			guardSQL := fmt.Sprintf(
 				"REPLACE INTO wait_authority_close_guard (bead_id, incarnation, fence_term, commit_pos, eval_state, write_stamp) VALUES (%s, %d, %d, %d, %s, %s)",

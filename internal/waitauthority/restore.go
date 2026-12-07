@@ -337,7 +337,7 @@ func (e *Engine) ReleaseFromStopped(ctx context.Context, req ReleaseRequest) *Pr
 func (e *Engine) ObserveInStoppedBarrier(ctx context.Context, runID, cursorPos string) (*StoppedObservation, *ProtocolError) {
 	now, _ := e.clock.Now()
 	var obs *StoppedObservation
-	_ = e.store.RunTx(ctx, func(tx StoreTx) error {
+	if err := e.store.RunTx(ctx, func(tx StoreTx) error {
 		m := tx.Meta()
 		snap := tx.Snapshot()
 		var target *TargetRecord
@@ -440,6 +440,8 @@ func (e *Engine) ObserveInStoppedBarrier(ctx context.Context, runID, cursorPos s
 			Redactions: []string{"tap_tokens", "host_paths"},
 		}
 		return nil
-	})
+	}); err != nil {
+		return nil, NewStoppedBarrierError()
+	}
 	return obs, nil
 }

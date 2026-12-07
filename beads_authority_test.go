@@ -1494,6 +1494,24 @@ func TestBeadsAuthorityLiveDoltServer(t *testing.T) {
 	if authHum1.Store().Snapshot().Meta.Barrier != waitauthority.BarrierActive {
 		t.Fatalf("live Dolt barrier unexpectedly entered %s after concurrent CommitHumanChoice race", authHum1.Store().Snapshot().Meta.Barrier)
 	}
+
+	// 10. Live Dolt 2.7.3 ReopenBead close-gate bypass prevention:
+	// NewStatus="CLOSED" / "closed" / " closed " / "deferred" MUST all refuse 400 invalid_request
+	// without minting a wait_authority_close_guard row or closing the issue!
+	for _, badStatus := range []waitauthority.BeadStatus{"CLOSED", "closed", " closed ", "deferred", "custom"} {
+		if _, errReopen := auth.Engine().ReopenBead(ctx, waitauthority.ReopenBeadRequest{
+			FenceTerm: 1, Ingress: opIngress, BeadID: "demo-seeded-new",
+			NewStatus: badStatus, Reason: "attempted close bypass",
+		}); errReopen == nil || errReopen.Code != waitauthority.CodeInvalidRequest {
+			t.Fatalf("live Dolt ReopenBead(NewStatus=%q) must fail 400 invalid_request, got %v", badStatus, errReopen)
+		}
+	}
+	if st, err := auth.Store().QueryIssueStatus(ctx, "demo-seeded-new"); err != nil || st == "closed" || strings.EqualFold(strings.TrimSpace(st), "closed") {
+		t.Fatalf("live Dolt demo-seeded-new must stay non-closed after rejected ReopenBead attempts, got %q err=%v", st, err)
+	}
+	if rows, err := conn.query("SELECT COUNT(*) FROM wait_authority_close_guard"); err != nil || len(rows) == 0 || rows[0][0].val != "0" {
+		t.Fatalf("live Dolt wait_authority_close_guard must remain empty, got rows=%+v err=%v", rows, err)
+	}
 }
 
 func TestBeadsAuthorityPreWitnessCanceledCtxDoesNotBrickStopped(t *testing.T) {
