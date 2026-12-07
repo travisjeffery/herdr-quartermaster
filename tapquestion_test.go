@@ -1184,7 +1184,28 @@ func TestV2AuthB_CLIBoardTapProvenanceAndChoiceCommentBinding(t *testing.T) {
 		t.Fatalf("cross-scope err = %v, want 403 not_authorized", err)
 	}
 
-	// (b) Mutated or trimmed comment -> 403 operator_proof_payload_mismatch leaving Q OPEN and R=0!
+	// Verify same-UID Mechanism A LocalIngressContextFromEnv is strictly Tier (b) (NEVER Tier (c)).
+	if opIngress.OperatorDiagnosticEntitled || opIngress.ClassifyCallerTier() != waitauthority.TierBSignedCarrier {
+		t.Fatalf("same-UID MechOperatorSigner must be Tier (b) signed-only carrier, got %+v (tier=%v)", opIngress, opIngress.ClassifyCallerTier())
+	}
+
+	// Missing OperatorProof on same-UID MechOperatorSigner fails pre-lookup with generic sanitized 403 (protected_lookups == 0).
+	lookupsBefore := store.TotalProtectedLookups()
+	if _, err := boardAnswerNeedsMeAuthoritative(context.Background(), auth, nil, AuthoritativeChoiceRequest{
+		Ingress: opIngress, BeadID: "work-0142", DecisionID: "dec-7a8b9c0d1e2f", Rev: 1,
+		ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+		ChoiceTag: "option_with_comment", OptionID: &opt1, CommentPresent: true, CommentText: &rawComment,
+		OperatorProof: nil,
+	}); err == nil {
+		t.Fatalf("missing OperatorProof on MechOperatorSigner accepted")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized || len(qe.Details) != 0 {
+		t.Fatalf("missing OperatorProof err = %v, want pure sanitized 403", err)
+	}
+	if store.TotalProtectedLookups() != lookupsBefore {
+		t.Fatalf("missing OperatorProof executed %d protected lookups, want 0", store.TotalProtectedLookups()-lookupsBefore)
+	}
+
+	// (b) Mutated or trimmed comment on same-UID Tier (b) carrier -> generic sanitized 403 (zero Tier (c) disclosure) leaving Q OPEN and R=0!
 	trimmedComment := strings.TrimSpace(normComment)
 	if _, err := boardAnswerNeedsMeAuthoritative(context.Background(), auth, nil, AuthoritativeChoiceRequest{
 		Ingress: opIngress, BeadID: "work-0142", DecisionID: "dec-7a8b9c0d1e2f", Rev: 1,
@@ -1195,14 +1216,14 @@ func TestV2AuthB_CLIBoardTapProvenanceAndChoiceCommentBinding(t *testing.T) {
 		},
 	}); err == nil {
 		t.Fatalf("trimmed comment unexpectedly accepted")
-	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized || qe.Details["reason"] != "operator_proof_payload_mismatch" {
-		t.Fatalf("comment mismatch err = %v, want 403 operator_proof_payload_mismatch", err)
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized || len(qe.Details) != 0 {
+		t.Fatalf("Tier (b) comment mismatch err = %v, want generic sanitized 403", err)
 	}
 	if len(store.Snapshot().Receipts) != 0 {
 		t.Fatalf("mismatched comment minted receipt")
 	}
 
-	// (c) Exact verbatim form-normalized comment commits R cleanly and mirrors note!
+	// (c) Exact verbatim form-normalized comment commits R cleanly, returns closed 8-key Tier (b) WireResponse, and mirrors note!
 	var mirroredNotes []string
 	var mirroredStatus string
 	mirrorEnv := &promptEnv{
@@ -1223,6 +1244,28 @@ func TestV2AuthB_CLIBoardTapProvenanceAndChoiceCommentBinding(t *testing.T) {
 	}
 	if ansResp.Receipt == nil || ansResp.Receipt.CommentText == nil || *ansResp.Receipt.CommentText != normComment {
 		t.Fatalf("committed receipt did not preserve verbatim comment: %+v", ansResp.Receipt)
+	}
+	if ackRaw, err := json.Marshal(ansResp.WireResponse); err != nil {
+		t.Fatal(err)
+	} else {
+		var ackMap map[string]any
+		_ = json.Unmarshal(ackRaw, &ackMap)
+		if len(ackMap) != 8 || ackMap["status"] != "accepted" {
+			t.Fatalf("same-UID MechOperatorSigner WireResponse must be 8-key Tier (b) ack, got %s", ackRaw)
+		}
+	}
+	// Replay on spent challenge by same-UID Tier (b) carrier MUST return generic sanitized 403 (NOT 409 nonce_spent).
+	if _, err := cliAnswerAuthoritative(context.Background(), cfg, auth, nonExecEnv, "human", nil, AuthoritativeChoiceRequest{
+		Ingress: opIngress, BeadID: "work-0142", DecisionID: "dec-7a8b9c0d1e2f", Rev: 1,
+		ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce,
+		ChoiceTag: "option_with_comment", OptionID: &opt1, CommentPresent: true, CommentText: &rawComment,
+		OperatorProof: &waitauthority.OperatorProof{
+			OperatorChannelID: "op-key-choice-1", Algorithm: "ed25519", Signature: sigChoice,
+		},
+	}); err == nil {
+		t.Fatalf("replayed challenge accepted")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized || len(qe.Details) != 0 {
+		t.Fatalf("Tier (b) spent replay err = %v, want pure sanitized 403 (not 409 nonce_spent)", err)
 	}
 	if mirroredStatus != StatusInProgress || len(mirroredNotes) != 1 || !strings.Contains(mirroredNotes[0], normComment) {
 		t.Fatalf("mirrored status=%q notes=%q", mirroredStatus, mirroredNotes)
@@ -1428,5 +1471,117 @@ func TestV2AuthB_CLIBoardTapProvenanceAndChoiceCommentBinding(t *testing.T) {
 	}
 	if _, err := pq.choose("RAN"); err == nil {
 		t.Fatalf("text \"RAN\" must not select an option")
+	}
+
+	// 6. Phase 3a auth before local 400 validation: Tier (a) caller submitting blank RAN:
+	// or invalid disposition receives uniform sanitized 403 with 0 protected lookups (G8b Block 1).
+	lookupsPre3a := store.TotalProtectedLookups()
+	if _, err := cliRanAuthoritative(context.Background(), cfg, auth, nonExecEnv, "human", nil, AuthoritativeCommandReportRequest{
+		BeadID: "work-0142", Command: "aws sso login", ObligationID: "obl-334455667788", ObligationVersion: 1,
+		ChallengeID: "chg-000000000001", ConfirmNonce: "nonce-0123456789abcdef",
+		Disposition: "resolved", ReportedOutcomeText: "", HumanReportedAt: t0,
+	}); err == nil {
+		t.Fatalf("Tier (a) blank RAN: unexpectedly succeeded")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized || len(qe.Details) != 0 {
+		t.Fatalf("Tier (a) blank RAN: err = %v, want sanitized 403 not_authorized (not 400)", err)
+	}
+	if _, err := cliAnswerAuthoritative(context.Background(), cfg, auth, nonExecEnv, "human", nil, AuthoritativeChoiceRequest{
+		BeadID: "work-0142", DecisionID: "dec-7a8b9c0d1e2f", Rev: 1,
+		ChallengeID: "chg-000000000001", ConfirmNonce: "nonce-0123456789abcdef",
+		Disposition: "bogus_disposition", ChoiceTag: "option", OptionID: &opt1,
+	}); err == nil {
+		t.Fatalf("Tier (a) invalid disposition unexpectedly succeeded")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized || len(qe.Details) != 0 {
+		t.Fatalf("Tier (a) invalid disposition err = %v, want sanitized 403 not_authorized (not 400)", err)
+	}
+	if store.TotalProtectedLookups() != lookupsPre3a {
+		t.Fatalf("Tier (a) pre-lookup checks executed %d lookups, want 0", store.TotalProtectedLookups()-lookupsPre3a)
+	}
+}
+
+func TestV2AuthB_LegacyInteractiveBypassesRefusedUnderAuthoritativeV2(t *testing.T) {
+	q, ok := parseNeedsMeQuestion(questionNotes)
+	if !ok {
+		t.Fatal("expected question fixture to parse")
+	}
+	authCfg := Config{
+		Operator:  "human",
+		Authority: WaitAuthorityConfig{Mode: WorkAuthorityV2},
+		Tap: TapConfig{
+			Enabled:                  true,
+			Devices:                  []string{"iphone181", "shared-laptop"},
+			ExclusiveNonAgentDevices: []string{"iphone181"},
+		},
+	}
+
+	// 1. Legacy HTML POST /tap/<token> under authoritative_v2:
+	// shared remote device -> 403 (0 notes, 0 status mutations, nonce unspent);
+	// exclusive remote device -> 503 (0 notes, 0 status mutations, nonce unspent).
+	for _, tc := range []struct {
+		name       string
+		device     string
+		wantStatus int
+	}{
+		{"shared remote device", "shared-laptop", http.StatusForbidden},
+		{"exclusive remote device", "iphone181", http.StatusServiceUnavailable},
+	} {
+		t.Run("legacy HTML POST /tap "+tc.name, func(t *testing.T) {
+			f := newFakeQuestion("idle")
+			s := testQuestionTapServer(t, f, tc.device)
+			s.fullCfg = authCfg
+			s.cfg = authCfg.Tap
+			s.env.cfg = authCfg
+			spent := false
+			s.consume = func(string, time.Time, time.Time) (bool, error) {
+				spent = true
+				return false, nil
+			}
+			tok := questionTokenFor(t, s, q, "1")
+			code, _ := tapRequest(s, http.MethodPost, tok, tapPhoneAddr)
+			if code != tc.wantStatus {
+				t.Fatalf("POST /tap under authoritative_v2 (%s) = %d, want %d", tc.device, code, tc.wantStatus)
+			}
+			if spent || len(f.notes) != 0 || f.bead.Status != StatusNeedsMe || len(f.told) != 0 {
+				t.Fatalf("refused legacy HTML POST /tap mutated state: spent=%v notes=%q status=%s told=%q", spent, f.notes, f.bead.Status, f.told)
+			}
+		})
+	}
+
+	// 2. Direct answerNeedsMeTextVia and answerNeedsMeBy (including --by coordinator/worker) refuse under authoritative_v2.
+	f := newFakeQuestion("idle")
+	pEnv := f.env()
+	pEnv.cfg = authCfg
+	if _, err := answerNeedsMeTextVia(pEnv, f.bead.ID, "1", "", q.Hash, "cli"); err == nil {
+		t.Fatalf("answerNeedsMeTextVia bypassed authoritative_v2")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpUnsupportedAuthority {
+		t.Fatalf("answerNeedsMeTextVia err = %v, want 503 unsupported_authority", err)
+	}
+	for _, by := range []string{"", "human", "coordinator", "worker"} {
+		if _, err := answerNeedsMeBy(pEnv, f.bead.ID, "1", "", q.Hash, by, "cli", "reason", 2); err == nil {
+			t.Fatalf("answerNeedsMeBy(--by %q) bypassed authoritative_v2", by)
+		} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpUnsupportedAuthority {
+			t.Fatalf("answerNeedsMeBy(--by %q) err = %v, want 503 unsupported_authority", by, err)
+		}
+	}
+	if len(f.notes) != 0 || f.bead.Status != StatusNeedsMe {
+		t.Fatalf("refused answerNeedsMe* mutated state: notes=%q status=%s", f.notes, f.bead.Status)
+	}
+
+	// 3. liveBoardEnv.answerPrompt, answerNeedsMe, and close ALL refuse under authoritative_v2.
+	bEnv := liveBoardEnv(authCfg, Herdr{})
+	if _, err := bEnv.answerPrompt("work-0142", "1", q.Hash); err == nil {
+		t.Fatalf("liveBoardEnv.answerPrompt bypassed authoritative_v2")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpUnsupportedAuthority {
+		t.Fatalf("liveBoardEnv.answerPrompt err = %v, want 503 unsupported_authority", err)
+	}
+	if _, err := bEnv.answerNeedsMe("work-0142", "1", "", q.Hash); err == nil {
+		t.Fatalf("liveBoardEnv.answerNeedsMe bypassed authoritative_v2")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpUnsupportedAuthority {
+		t.Fatalf("liveBoardEnv.answerNeedsMe err = %v, want 503 unsupported_authority", err)
+	}
+	if err := bEnv.close("work-0142", "done"); err == nil {
+		t.Fatalf("liveBoardEnv.close bypassed authoritative_v2")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpUnsupportedAuthority {
+		t.Fatalf("liveBoardEnv.close err = %v, want 503 unsupported_authority", err)
 	}
 }

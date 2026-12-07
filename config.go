@@ -1273,13 +1273,17 @@ func (c TapConfig) port() int {
 	return c.Port
 }
 
+func normalizeTapDeviceID(device string) string {
+	return strings.ToLower(nodeShortName(strings.TrimSpace(device)))
+}
+
 func (c TapConfig) isExclusiveNonAgentDevice(device string) bool {
-	short := nodeShortName(strings.TrimSpace(device))
+	short := normalizeTapDeviceID(device)
 	if short == "" {
 		return false
 	}
 	for _, d := range c.ExclusiveNonAgentDevices {
-		if strings.EqualFold(nodeShortName(strings.TrimSpace(d)), short) {
+		if normalizeTapDeviceID(d) == short {
 			return true
 		}
 	}
@@ -1443,7 +1447,7 @@ func (c Config) WaitAuthorityCustodyConfig() (waitauthority.CustodyConfig, error
 	}
 
 	for _, dev := range c.Tap.Devices {
-		short := nodeShortName(strings.TrimSpace(dev))
+		short := normalizeTapDeviceID(dev)
 		if short == "" {
 			continue
 		}

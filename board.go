@@ -331,6 +331,9 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return p, err
 		},
 		answerPrompt: func(id, choice, expect string) (string, error) {
+			if cfg.isAuthoritativeV2() {
+				return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
+			}
 			return answerPromptVia(pEnv, id, choice, expect, cfg.operatorName(), -1, "board")
 		},
 		answerNeedsMe: func(id, choice, text, expect string) (string, error) {

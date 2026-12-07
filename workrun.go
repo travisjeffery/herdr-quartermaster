@@ -2886,6 +2886,13 @@ func authorityActorToSummary(a *waitauthority.Actor) *WorkActorSummary {
 	}
 }
 
+// ProjectAuthoritativeCloseProof projects a bead's non-delegated close proof
+// (local Path 1 human_evaluated or Path 2 standalone verifier) using the closed
+// 3-value verifier enum (never emitting "stale").
+func ProjectAuthoritativeCloseProof(bead *waitauthority.BeadRecord, now time.Time) *WorkCloseProof {
+	return projectAuthoritativeCloseProof(bead, now)
+}
+
 func projectAuthoritativeCloseProof(bead *waitauthority.BeadRecord, now time.Time) *WorkCloseProof {
 	if bead == nil {
 		return nil
@@ -3134,29 +3141,48 @@ func ProjectAuthoritativeRun(snap *waitauthority.StateSnapshot, runID string, op
 	sort.Strings(holds)
 	holds = slices.Compact(holds)
 
-	// Open decision wait for this target.
-	var wait *WorkWait
+	// Open decision wait for this target (deterministic order across map entries).
+	var openDecs []*waitauthority.DecisionRecord
 	for _, dec := range snap.Decisions {
 		if dec == nil || dec.State != waitauthority.DecisionOpen {
 			continue
 		}
 		if dec.TargetRef == target.TargetID || dec.OwnedByTargetID == target.TargetID || (dec.BeadID == target.BeadID && target.State == waitauthority.RunStateParked) {
-			c := dec.Class
-			crit := dec.Critical
-			var exp *time.Time
-			if dec.ExpiresAt != nil {
-				et := dec.ExpiresAt.UTC()
-				exp = &et
-			}
-			wait = &WorkWait{
-				Kind:       WorkWaitApprovalRequired,
-				DecisionID: dec.DecisionID,
-				Rev:        dec.Rev,
-				Class:      &c,
-				Critical:   &crit,
-				ExpiresAt:  exp,
-			}
-			break
+			openDecs = append(openDecs, dec)
+		}
+	}
+	sort.Slice(openDecs, func(i, j int) bool {
+		a, b := openDecs[i], openDecs[j]
+		aExact := a.TargetRef == target.TargetID || a.OwnedByTargetID == target.TargetID
+		bExact := b.TargetRef == target.TargetID || b.OwnedByTargetID == target.TargetID
+		if aExact != bExact {
+			return aExact
+		}
+		if a.Rev != b.Rev {
+			return a.Rev > b.Rev
+		}
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.After(b.CreatedAt)
+		}
+		return a.DecisionID < b.DecisionID
+	})
+	var wait *WorkWait
+	if len(openDecs) > 0 {
+		dec := openDecs[0]
+		c := dec.Class
+		crit := dec.Critical
+		var exp *time.Time
+		if dec.ExpiresAt != nil {
+			et := dec.ExpiresAt.UTC()
+			exp = &et
+		}
+		wait = &WorkWait{
+			Kind:       WorkWaitApprovalRequired,
+			DecisionID: dec.DecisionID,
+			Rev:        dec.Rev,
+			Class:      &c,
+			Critical:   &crit,
+			ExpiresAt:  exp,
 		}
 	}
 
@@ -3191,7 +3217,8 @@ func ProjectAuthoritativeRun(snap *waitauthority.StateSnapshot, runID string, op
 	}
 	sort.Slice(effects, func(i, j int) bool { return effects[i].SlotID < effects[j].SlotID })
 
-	// Authorization summary from latest matching receipt or target state.
+	// Authorization summary from latest matching receipt (deterministic order,
+	// disposition-aware so withdraw/supersede never project as granted_attempt).
 	auth := WorkAuthorization{
 		Status:          WorkAuthNotRequired,
 		Mode:            WorkAuthModeNone,
@@ -3202,34 +3229,70 @@ func ProjectAuthoritativeRun(snap *waitauthority.StateSnapshot, runID string, op
 		auth.EvaluationState = WorkEvalHeldUnproven
 	}
 	var matchedReceipt *waitauthority.ReceiptRecord
-	for _, r := range snap.Receipts {
-		if r == nil {
-			continue
-		}
-		if (target.TriggerReceiptID != "" && r.ReceiptID == target.TriggerReceiptID) ||
-			(r.TargetRef == target.TargetID && (matchedReceipt == nil || r.AcceptedAt.After(matchedReceipt.AcceptedAt))) {
+	if target.TriggerReceiptID != "" {
+		if r := snap.Receipts[target.TriggerReceiptID]; r != nil {
 			matchedReceipt = r
+		}
+	}
+	if matchedReceipt == nil {
+		var targetReceipts []*waitauthority.ReceiptRecord
+		for _, r := range snap.Receipts {
+			if r != nil && r.TargetRef == target.TargetID {
+				targetReceipts = append(targetReceipts, r)
+			}
+		}
+		sort.Slice(targetReceipts, func(i, j int) bool {
+			if !targetReceipts[i].AcceptedAt.Equal(targetReceipts[j].AcceptedAt) {
+				return targetReceipts[i].AcceptedAt.After(targetReceipts[j].AcceptedAt)
+			}
+			return targetReceipts[i].ReceiptID < targetReceipts[j].ReceiptID
+		})
+		if len(targetReceipts) > 0 {
+			matchedReceipt = targetReceipts[0]
 		}
 	}
 	if matchedReceipt != nil {
 		did := matchedReceipt.DecisionID
 		rid := matchedReceipt.ReceiptID
-		auth.Status = WorkAuthGrantedAttempt
-		auth.Mode = WorkAuthModeHumanReceipt
-		auth.DecisionID = &did
-		auth.ReceiptID = &rid
-		auth.Chooser = authorityActorToSummary(&matchedReceipt.Chooser)
-		auth.Executor = &WorkActorSummary{
-			Kind: qmpKindCoordinator,
-			Name: qmpKindCoordinator,
-			Attestation: WorkActorAttestView{
-				Level: qmpAttestAgent,
-				Via:   WorkViaApplyWait,
-			},
-		}
-		if matchedReceipt.UseUntil != nil {
-			uu := matchedReceipt.UseUntil.UTC()
-			auth.UseUntil = &uu
+		switch matchedReceipt.Disposition {
+		case "answer", "workflow_approve":
+			auth.Status = WorkAuthGrantedAttempt
+			auth.Mode = WorkAuthModeHumanReceipt
+			auth.DecisionID = &did
+			auth.ReceiptID = &rid
+			auth.Chooser = authorityActorToSummary(&matchedReceipt.Chooser)
+			auth.Executor = &WorkActorSummary{
+				Kind: qmpKindCoordinator,
+				Name: qmpKindCoordinator,
+				Attestation: WorkActorAttestView{
+					Level: qmpAttestAgent,
+					Via:   WorkViaApplyWait,
+				},
+			}
+			if matchedReceipt.UseUntil != nil {
+				uu := matchedReceipt.UseUntil.UTC()
+				auth.UseUntil = &uu
+			}
+		case "withdraw":
+			auth.Status = WorkAuthWithdrawn
+			auth.Mode = WorkAuthModeHumanReceipt
+			auth.DecisionID = &did
+			auth.ReceiptID = &rid
+			auth.Chooser = authorityActorToSummary(&matchedReceipt.Chooser)
+		case "supersede":
+			if wait != nil {
+				wdid := wait.DecisionID
+				auth.Status = WorkAuthRequested
+				auth.DecisionID = &wdid
+			} else {
+				auth.Status = WorkAuthWithdrawn
+				auth.DecisionID = &did
+				auth.ReceiptID = &rid
+				auth.Chooser = authorityActorToSummary(&matchedReceipt.Chooser)
+			}
+		default:
+			auth.Status = WorkAuthUnknown
+			auth.Mode = WorkAuthModeUnknown
 		}
 	} else if wait != nil {
 		did := wait.DecisionID
@@ -3237,41 +3300,32 @@ func ProjectAuthoritativeRun(snap *waitauthority.StateSnapshot, runID string, op
 		auth.DecisionID = &did
 	}
 
+	// Non-CLOSE delegated runs (e.g. MERGE / G1) MUST NOT inherit bead-level
+	// CloseProof, operator_attested, granted_attempt, or Evaluator from a local
+	// Path 1/Path 2 bead close. Under D1 Option 2, delegated CLOSE runs are
+	// unconditionally disabled and local Path 1 human_evaluated closes are
+	// strictly non-transferable onto delegated CLOSE runs.
 	var closeProof *WorkCloseProof
-	if bead := snap.Beads[target.BeadID]; bead != nil {
-		if target.Verb == JobVerbClose || bead.CloseProof != nil || bead.LatestVerifierPass != nil {
-			closeProof = projectAuthoritativeCloseProof(bead, now)
-			if bead.CloseProof != nil {
-				if bead.LastCloseEvalState != "" {
-					auth.EvaluationState = string(bead.LastCloseEvalState)
-				}
-				if bead.LastCloseEvalState == waitauthority.EvalHumanEvaluated && bead.CloseProof.HumanEvaluation != nil {
-					he := bead.CloseProof.HumanEvaluation
-					lvl := WorkAttestOperatorCapability
-					if he.Channel == string(waitauthority.MechTap) || he.Channel == string(waitauthority.MechOperatorDevice) {
-						lvl = qmpAttestDevice
-					}
-					auth.Mode = WorkAuthModeOperatorAttested
-					auth.Status = WorkAuthGrantedAttempt
-					auth.Evaluator = &WorkActorSummary{
-						Kind: qmpKindOperator,
-						Name: qmpKindOperator,
-						Attestation: WorkActorAttestView{
-							Level: lvl,
-							Via:   he.Channel,
-						},
-					}
-				} else if bead.LastCloseEvalState == waitauthority.EvalVerifierPassed && bead.LatestVerifierPass != nil {
-					auth.Evaluator = &WorkActorSummary{
-						Kind: qmpKindVerifier,
-						Name: bead.LatestVerifierPass.Backend,
-						Attestation: WorkActorAttestView{
-							Level: WorkAttestLiveReadonly,
-							Via:   WorkViaApplyWait,
-						},
-					}
-				}
+	if target.Verb == JobVerbClose {
+		auth.Evaluator = nil
+		auth.EvaluationState = WorkEvalHeldUnproven
+		if auth.Status == WorkAuthGrantedAttempt {
+			auth.Status = WorkAuthDenied
+		}
+		if !slices.Contains(auth.Holds, "delegated_close_disabled") {
+			auth.Holds = append(auth.Holds, "delegated_close_disabled")
+			sort.Strings(auth.Holds)
+		}
+		if bead := snap.Beads[target.BeadID]; bead != nil && bead.LatestVerifierPass != nil {
+			// Project only read-only verifier freshness without transferring local Path 1 human_evaluated proof.
+			verifierOnly := &waitauthority.BeadRecord{
+				BeadID:             bead.BeadID,
+				Incarnation:        bead.Incarnation,
+				CriteriaRev:        bead.CriteriaRev,
+				CriteriaDigest:     bead.CriteriaDigest,
+				LatestVerifierPass: bead.LatestVerifierPass,
 			}
+			closeProof = projectAuthoritativeCloseProof(verifierOnly, now)
 		}
 	}
 

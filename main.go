@@ -683,8 +683,13 @@ func run(args []string) error {
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|%s]", cfg.operatorName())
 		}
-		if cfg.isAuthoritativeV2() && (*by == "" || cfg.isOperator(*by)) {
-			return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanEval), *jsonFlag, os.Stdout)
+		if cfg.isAuthoritativeV2() {
+			if *by == "coordinator" {
+				return qmpExit(qmpErrFromAuthority(waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatusOpen)), *jsonFlag, os.Stdout)
+			}
+			if *by == "" || cfg.isOperator(*by) {
+				return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanEval), *jsonFlag, os.Stdout)
+			}
 		}
 		return closeBead(cfg, liveCloseEnv(cfg), pos[0], *reasonFlag, *by, os.Stdout)
 	case "sweep":
@@ -748,14 +753,14 @@ func run(args []string) error {
 		if len(pos) != 2 {
 			return fmt.Errorf("usage: quartermaster answer <bead> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|%s] [--class N] [--reason R]", cfg.operatorName())
 		}
+		if cfg.isAuthoritativeV2() {
+			return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanChoice), *jsonFlag, os.Stdout)
+		}
 		var (
 			msg string
 			err error
 		)
 		if *questionFlag && pos[0] != layer2Target {
-			if cfg.isAuthoritativeV2() && (*by == "" || cfg.isOperator(*by)) {
-				return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanChoice), *jsonFlag, os.Stdout)
-			}
 			msg, err = answerNeedsMeBy(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], "", *expect, *by, "cli", *reasonFlag, *classFlag)
 		} else {
 			msg, err = answerPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], *expect, *by, *classFlag)

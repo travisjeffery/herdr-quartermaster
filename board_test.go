@@ -631,6 +631,18 @@ func TestV2AuthB_BoardCompleteRunNoBlankOkAndBulkGCPerBeadCapabilities(t *testin
 					OperatorName:      "operator",
 				},
 			},
+			MechanismB1Configured: true,
+			ConfiguredOperatorUID: 1000,
+			WorkerUIDs:            []uint32{2001},
+			B1Sockets: map[waitauthority.CapabilityScope]waitauthority.B1SocketConfig{
+				waitauthority.ScopeHumanEval: {
+					Scope:             waitauthority.ScopeHumanEval,
+					OperatorChannelID: "op-sock-eval-1",
+					SocketPath:        "/run/qm-test/eval.sock",
+					Mode:              0o600,
+					OperatorName:      "operator",
+				},
+			},
 		},
 	}, store, wit, clk)
 	if err != nil {
@@ -757,12 +769,45 @@ func TestV2AuthB_BoardCompleteRunNoBlankOkAndBulkGCPerBeadCapabilities(t *testin
 		t.Fatalf("work-0143 close record unexpected: %+v", b2)
 	}
 
-	// Pending RUN: on work-0144 refuses Path 1 close with 409 pending_obligation.
+	// Pending RUN: on work-0144 refuses Path 1 close:
+	// - Same-UID Mechanism A Tier (b) carrier gets pure sanitized 403 not_authorized (zero pending_obligation leak);
+	// - Separate-UID B1 socket Tier (c) operator gets structured 409 pending_obligation.
 	req3 := signEval("work-0144")
 	if _, err := boardBulkCloseAuthoritative(context.Background(), auth, []AuthoritativeCloseRequest{req3}); err == nil {
 		t.Fatalf("close with pending RUN: unexpectedly succeeded")
+	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotAuthorized || len(qe.Details) != 0 {
+		t.Fatalf("Tier (b) close with pending RUN: err = %v, want pure sanitized 403", err)
+	}
+	b1EvalIngress := LocalIngressContextFromEnv(cfg, nonExecEnv, "human", waitauthority.MechOperatorSocket, "op-sock-eval-1", false, &LocalB1SocketPeer{
+		Scope: waitauthority.ScopeHumanEval, Mode: 0o600, HasKernelPeerCred: true, PeerUID: 1000,
+	})
+	b1Chg, perr := eng.IssueChallenge(context.Background(), waitauthority.IssueChallengeRequest{
+		FenceTerm:                     1,
+		Ingress:                       b1EvalIngress,
+		Scope:                         waitauthority.ScopeHumanEval,
+		BeadID:                        "work-0144",
+		PriorFailuresAcknowledged:     []string{},
+		EvaluatedDeliverableDigest:    delivDigest,
+		EvaluatedEvidenceBundleDigest: evDigest,
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge(b1 work-0144): %v", perr)
+	}
+	if _, err := boardBulkCloseAuthoritative(context.Background(), auth, []AuthoritativeCloseRequest{{
+		Ingress:                       b1EvalIngress,
+		Mode:                          waitauthority.CloseModeDirectHumanEval,
+		WriterKind:                    "operator",
+		BeadID:                        "work-0144",
+		Reason:                        "operator evaluated",
+		EvalChallengeID:               b1Chg.ChallengeID,
+		EvalNonce:                     b1Chg.Nonce,
+		PriorFailuresAcknowledged:     []string{},
+		EvaluatedDeliverableDigest:    delivDigest,
+		EvaluatedEvidenceBundleDigest: evDigest,
+	}}); err == nil {
+		t.Fatalf("B1 close with pending RUN: unexpectedly succeeded")
 	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpPendingObligation {
-		t.Fatalf("close with pending RUN: err = %v, want 409 pending_obligation", err)
+		t.Fatalf("B1 Tier (c) close with pending RUN: err = %v, want 409 pending_obligation", err)
 	}
 	if store.Snapshot().Obligations["obl-445566778899"].State != waitauthority.ObligationPending {
 		t.Fatalf("RUN: obligation mutated on refused close")

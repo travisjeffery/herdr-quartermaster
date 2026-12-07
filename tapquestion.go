@@ -481,6 +481,9 @@ func answerNeedsMeVia(env promptEnv, id, choice, expect, via string) (string, er
 // option with verbatim free text. Text is assumed already form-normalized and
 // is recorded verbatim without trimming or paraphrasing.
 func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (string, error) {
+	if env.cfg.isAuthoritativeV2() {
+		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
+	}
 	if expect == "" {
 		return "", fmt.Errorf("--expect <hash> is required: read the question with `quartermaster tap links %s` first", id)
 	}
@@ -568,6 +571,9 @@ func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (
 // returns the bead to in_progress, journals the decision, and prompts the idle
 // worker.
 func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason string, class int) (string, error) {
+	if env.cfg.isAuthoritativeV2() {
+		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
+	}
 	if by == "" || env.cfg.isOperator(by) {
 		return answerNeedsMeTextVia(env, id, choice, text, expect, cmp.Or(via, "cli"))
 	}
@@ -741,11 +747,15 @@ func LocalIngressContextFromEnv(
 		if relayed {
 			principal = "relay:" + cmp.Or(layer, "local")
 		}
+		// On a single-UID host, claiming Mechanism A without kernel separate-UID
+		// B1 auth NEVER grants Tier (c) diagnostic entitlement: callers are
+		// strictly Tier (b) signed-only carriers (generic sanitized 403 on
+		// failure, closed minimal carrier ack on verified signature).
 		return waitauthority.IngressContext{
 			Authenticated:              true,
 			PrincipalID:                principal,
 			LookupEntitled:             true,
-			OperatorDiagnosticEntitled: !relayed && !layer2Caller(getenv) && bead == "",
+			OperatorDiagnosticEntitled: false,
 			TransportRelayed:           relayed,
 			IngressMechanism:           waitauthority.MechOperatorSigner,
 			OperatorChannelID:          channelID,
@@ -801,6 +811,17 @@ type AuthoritativeChoiceRequest struct {
 	ReceiptIDHint         string
 }
 
+// enforceMechanismAProofBeforeLookup ensures a Mechanism A commit request
+// carrying no OperatorProof is downgraded to Tier (a) pre-lookup so ApplyWait
+// still checks unprovisioned-host 503 first and otherwise refuses with
+// byte-identical sanitized 403 and protected_lookups == 0.
+func enforceMechanismAProofBeforeLookup(in waitauthority.IngressContext, proof *waitauthority.OperatorProof) waitauthority.IngressContext {
+	if in.IngressMechanism == waitauthority.MechOperatorSigner && proof == nil {
+		in.LocalWorkerClaim = true
+	}
+	return in
+}
+
 // answerNeedsMeAuthoritative commits a human_choice answer through ApplyWait
 // with full field and comment binding. It fails closed before touching any
 // local note, bead status, or worker pane whenever provenance is unverified,
@@ -814,11 +835,40 @@ func answerNeedsMeAuthoritative(
 	if auth == nil || auth.Engine == nil {
 		return nil, authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
 	}
+	ingress := enforceMechanismAProofBeforeLookup(req.Ingress, req.OperatorProof)
+	tier := ingress.ClassifyCallerTier()
+
 	disp := strings.TrimSpace(req.Disposition)
 	if disp == "" {
 		disp = "answer"
 	}
+
+	// Run Phase 3a auth/unprovisioned checks via ApplyWait BEFORE local 400
+	// validation so Tier (a) callers with invalid disposition or overlong text
+	// still receive uniform sanitized 403 (or unprovisioned 503) with 0 lookups.
+	if tier == waitauthority.TierAUnentitled {
+		_, perr := auth.Engine.CommitHumanChoice(ctx, waitauthority.CommitHumanChoiceRequest{
+			FenceTerm:      auth.FenceTerm,
+			Ingress:        ingress,
+			DecisionID:     req.DecisionID,
+			Rev:            req.Rev,
+			ChallengeID:    req.ChallengeID,
+			ConfirmNonce:   req.ConfirmNonce,
+			Disposition:    "answer",
+			ChoiceTag:      req.ChoiceTag,
+			OptionID:       req.OptionID,
+			FreeText:       req.FreeText,
+			CommentPresent: req.CommentPresent,
+			CommentText:    req.CommentText,
+			OperatorProof:  req.OperatorProof,
+		})
+		return nil, qmpErrFromAuthority(perr)
+	}
+
 	if disp != "answer" && disp != "workflow_approve" {
+		if tier != waitauthority.TierCEntitledOperator {
+			return nil, qmpErrFromAuthority(waitauthority.GenericNotAuthorizedError("invalid_disposition"))
+		}
 		return nil, qmpErr(qmpInvalidRequest, map[string]any{
 			"field": "disposition",
 		}, "answerNeedsMeAuthoritative requires disposition answer or workflow_approve, got %q", disp)
@@ -828,6 +878,9 @@ func answerNeedsMeAuthoritative(
 	if req.FreeText != nil {
 		s := waitauthority.FormNormalizeCRLF(*req.FreeText)
 		if utf8.RuneCountInString(s) > tapMaxFreeTextRunes {
+			if tier != waitauthority.TierCEntitledOperator {
+				return nil, qmpErrFromAuthority(waitauthority.GenericNotAuthorizedError("free_text_too_long"))
+			}
 			return nil, qmpErr(qmpInvalidRequest, map[string]any{
 				"field": "free_text",
 				"max":   tapMaxFreeTextRunes,
@@ -840,6 +893,9 @@ func answerNeedsMeAuthoritative(
 		// Preserve exact form-normalized UTF-8 comment bytes verbatim without trimming.
 		s := waitauthority.FormNormalizeCRLF(*req.CommentText)
 		if utf8.RuneCountInString(s) > tapMaxFreeTextRunes {
+			if tier != waitauthority.TierCEntitledOperator {
+				return nil, qmpErrFromAuthority(waitauthority.GenericNotAuthorizedError("comment_too_long"))
+			}
 			return nil, qmpErr(qmpInvalidRequest, map[string]any{
 				"field": "comment",
 				"max":   tapMaxFreeTextRunes,
@@ -850,7 +906,7 @@ func answerNeedsMeAuthoritative(
 
 	resp, perr := auth.Engine.CommitHumanChoice(ctx, waitauthority.CommitHumanChoiceRequest{
 		FenceTerm:             auth.FenceTerm,
-		Ingress:               req.Ingress,
+		Ingress:               ingress,
 		DecisionID:            req.DecisionID,
 		Rev:                   req.Rev,
 		ChallengeID:           req.ChallengeID,
@@ -953,7 +1009,7 @@ func supersedeDecisionAuthoritative(
 	}
 	resp, perr := auth.Engine.CommitHumanChoice(ctx, waitauthority.CommitHumanChoiceRequest{
 		FenceTerm:                 auth.FenceTerm,
-		Ingress:                   req.Ingress,
+		Ingress:                   enforceMechanismAProofBeforeLookup(req.Ingress, req.OperatorProof),
 		RawOuterJSON:              req.RawOuterJSON,
 		DecisionID:                req.DecisionID,
 		Rev:                       req.Rev,
@@ -997,7 +1053,7 @@ func withdrawDecisionAuthoritative(
 	}
 	resp, perr := auth.Engine.CommitHumanChoice(ctx, waitauthority.CommitHumanChoiceRequest{
 		FenceTerm:     auth.FenceTerm,
-		Ingress:       req.Ingress,
+		Ingress:       enforceMechanismAProofBeforeLookup(req.Ingress, req.OperatorProof),
 		DecisionID:    req.DecisionID,
 		Rev:           req.Rev,
 		ChallengeID:   req.ChallengeID,
@@ -1032,7 +1088,9 @@ type AuthoritativeCommandReportRequest struct {
 }
 
 // reportCommandAuthoritative commits a human_command_report (RAN:) through
-// ApplyWait. Blank reported outcomes are always rejected (never defaulted to "ok").
+// ApplyWait. Phase 3a auth/custody runs strictly before blank-outcome/schema
+// validation inside ApplyWait so Tier (a) callers receive uniform sanitized 403
+// (G8b Block 1), and blank reported outcomes are always refused (never "ok").
 func reportCommandAuthoritative(
 	ctx context.Context,
 	auth *AuthoritativeIngress,
@@ -1042,19 +1100,13 @@ func reportCommandAuthoritative(
 	if auth == nil || auth.Engine == nil {
 		return nil, authorityUnprovisionedErr(waitauthority.ScopeHumanCommandReport)
 	}
-	if strings.TrimSpace(req.ReportedOutcomeText) == "" && strings.TrimSpace(req.ReportedOutcomeDigest) == "" {
-		return nil, qmpErr(qmpInvalidRequest, map[string]any{
-			"field":  "reported_outcome",
-			"reason": "empty_ran_result",
-		}, "RAN result is required (blank result never defaults to ok)")
-	}
 	disp := strings.TrimSpace(req.Disposition)
 	if disp == "" {
 		disp = "resolved"
 	}
 	resp, perr := auth.Engine.CommitCommandReport(ctx, waitauthority.CommitCommandReportRequest{
 		FenceTerm:             auth.FenceTerm,
-		Ingress:               req.Ingress,
+		Ingress:               enforceMechanismAProofBeforeLookup(req.Ingress, req.OperatorProof),
 		ObligationID:          req.ObligationID,
 		ObligationVersion:     req.ObligationVersion,
 		ChallengeID:           req.ChallengeID,
@@ -1118,7 +1170,7 @@ func closeBeadAuthoritative(
 	}
 	resp, perr := auth.Engine.CloseBead(ctx, waitauthority.CloseBeadRequest{
 		FenceTerm:                     auth.FenceTerm,
-		Ingress:                       req.Ingress,
+		Ingress:                       enforceMechanismAProofBeforeLookup(req.Ingress, req.OperatorProof),
 		Mode:                          req.Mode,
 		WriterKind:                    req.WriterKind,
 		Executor:                      req.Executor,

@@ -3190,3 +3190,374 @@ func TestV2AuthB_T2bTwoTokenConfirmAnswerSharedDeviceAnd5mExpiry(t *testing.T) {
 		t.Fatalf("Tier (b) carrier ack key count = %d, want 8: %+v", len(carrierAck), carrierAck)
 	}
 }
+
+func TestV2AuthB_T2bSecurityRegressions(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	decExp := t0.Add(60 * time.Minute)
+
+	signChoice := func(priv ed25519.PrivateKey, dec *waitauthority.DecisionRecord, conf tapV1ConfirmResponse, chID, optID string) string {
+		pre, err := waitauthority.CanonicalSigningBytes(waitauthority.ScopeHumanChoice, map[string]any{
+			"auth_digest":              dec.AuthDigest,
+			"bead_id":                  dec.BeadID,
+			"bead_incarnation":         dec.BeadIncarnation,
+			"challenge_id":             conf.ChallengeID,
+			"choice_tag":               "option",
+			"comment_digest":           nil,
+			"comment_present":          false,
+			"confirm_nonce":            conf.ConfirmNonce,
+			"decision_id":              dec.DecisionID,
+			"disposition":              "answer",
+			"expires_at":               conf.ActionExpiresAt.UTC().Format(time.RFC3339),
+			"history_lineage":          "inst-auth-0000000000000001",
+			"installation_id":          "inst-auth-1",
+			"issued_at":                conf.ActionIssuedAt.UTC().Format(time.RFC3339),
+			"operator_channel_id":      chID,
+			"option_id_or_text_digest": optID,
+			"reason_digest":            nil,
+			"rev":                      dec.Rev,
+			"successor_terms_digest":   nil,
+			"target_ref":               dec.TargetRef,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.StdEncoding.EncodeToString(ed25519.Sign(priv, pre))
+	}
+
+	assertPureSanitized403 := func(t *testing.T, label string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: status = %d %s, want 403", label, rec.Code, rec.Body.String())
+		}
+		env := decodeV1Error(t, rec)
+		if env.Error.Code != qmpNotAuthorized || len(env.Error.Details) != 0 {
+			t.Fatalf("%s: leaked non-generic 403 details: %+v", label, env.Error)
+		}
+	}
+
+	t.Run("shared device idempotency forgery, key oracle, and concurrent retries", func(t *testing.T) {
+		s, eng, store, clk, priv := newTestT2bHarness(t, t0)
+		dec := publishTestT2bDecision(t, eng, "dec-1a2b3c4d5e6f", 1, decExp)
+		clk.Set(t0)
+
+		recGet := v1Request(s, http.MethodGet, "/v1/decisions/"+dec.DecisionID, testV1Peer2Addr, nil)
+		if recGet.Code != http.StatusOK {
+			t.Fatalf("GET = %d %s", recGet.Code, recGet.Body.String())
+		}
+		var decEnv TapV1DecisionEnvelope
+		if err := json.Unmarshal(recGet.Body.Bytes(), &decEnv); err != nil {
+			t.Fatal(err)
+		}
+		recConf := v1JSONPost(s, "/v1/decisions/"+dec.DecisionID+"/confirm",
+			fmt.Sprintf(`{"v":1,"expect_rev":1,"presentation_nonce":%q,"choice_tag":"option","option_id":"opt-1","text":null,"comment":null,"operator_channel_id":"op-key-choice-1"}`, decEnv.PresentationNonce),
+			testV1Peer2Addr)
+		if recConf.Code != http.StatusOK {
+			t.Fatalf("confirm with explicit JSON null text/comment = %d %s", recConf.Code, recConf.Body.String())
+		}
+		var conf tapV1ConfirmResponse
+		if err := json.Unmarshal(recConf.Body.Bytes(), &conf); err != nil {
+			t.Fatal(err)
+		}
+		validSig := signChoice(priv, dec, conf, "op-key-choice-1", "opt-1")
+		validBody := fmt.Sprintf(`{"v":1,"idempotency_key":"shared-idem-1","expect_rev":1,"presentation_nonce":%q,"challenge_id":%q,"confirm_nonce":%q,"choice_tag":"option","option_id":"opt-1","text":null,"comment":null,"operator_proof":{"operator_channel_id":"op-key-choice-1","algorithm":"ed25519","signature_base64":%q}}`,
+			decEnv.PresentationNonce, conf.ChallengeID, conf.ConfirmNonce, validSig)
+
+		// 8 concurrent identical valid retries must serialize cleanly -> 8x identical 200 OK and exactly 1 receipt.
+		const workers = 8
+		type retryRes struct {
+			code int
+			body string
+		}
+		resCh := make(chan retryRes, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rec := v1JSONPost(s, "/v1/decisions/"+dec.DecisionID+"/answer", validBody, testV1Peer2Addr)
+				resCh <- retryRes{code: rec.Code, body: rec.Body.String()}
+			}()
+		}
+		wg.Wait()
+		close(resCh)
+		var firstBody string
+		count := 0
+		for r := range resCh {
+			if count == 0 {
+				firstBody = r.body
+			}
+			if r.code != http.StatusOK || r.body != firstBody {
+				t.Fatalf("concurrent retry %d = %d %s, want identical 200 OK", count, r.code, r.body)
+			}
+			count++
+		}
+		if len(store.Snapshot().Receipts) != 1 {
+			t.Fatalf("concurrent retries committed %d receipts, want 1", len(store.Snapshot().Receipts))
+		}
+
+		// Co-resident attacker on the same shared device guessing idempotency_key with forged proof + bogus nonces
+		// MUST get pure sanitized 403 (NEVER cached 200 OK and NEVER 409 key_conflict).
+		forgedSig := base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+		recForgedBogus := v1JSONPost(s, "/v1/decisions/"+dec.DecisionID+"/answer",
+			fmt.Sprintf(`{"v":1,"idempotency_key":"shared-idem-1","expect_rev":1,"presentation_nonce":"pnonce-bogus","challenge_id":"chg-000000000000","confirm_nonce":"nonce-bogus-01234567","choice_tag":"option","option_id":"opt-1","operator_proof":{"operator_channel_id":"op-key-choice-1","algorithm":"ed25519","signature_base64":%q}}`, forgedSig),
+			testV1Peer2Addr)
+		assertPureSanitized403(t, "forged proof + bogus nonces", recForgedBogus)
+
+		// Forged proof even with real challenge/nonces MUST get pure sanitized 403.
+		recForgedRealNonce := v1JSONPost(s, "/v1/decisions/"+dec.DecisionID+"/answer",
+			fmt.Sprintf(`{"v":1,"idempotency_key":"shared-idem-1","expect_rev":1,"presentation_nonce":%q,"challenge_id":%q,"confirm_nonce":%q,"choice_tag":"option","option_id":"opt-1","operator_proof":{"operator_channel_id":"op-key-choice-1","algorithm":"ed25519","signature_base64":%q}}`,
+				decEnv.PresentationNonce, conf.ChallengeID, conf.ConfirmNonce, forgedSig),
+			testV1Peer2Addr)
+		assertPureSanitized403(t, "forged proof + real nonces", recForgedRealNonce)
+
+		// Exact byte-identical valid retry still replays cached 200 OK cleanly.
+		recValidReplay := v1JSONPost(s, "/v1/decisions/"+dec.DecisionID+"/answer", validBody, testV1Peer2Addr)
+		if recValidReplay.Code != http.StatusOK || recValidReplay.Body.String() != firstBody {
+			t.Fatalf("valid replay = %d, want cached 200 OK", recValidReplay.Code)
+		}
+	})
+
+	t.Run("Mechanism A 15m presentation expiry at t=16m refuses pre-commit and rev mismatch/Tier (b) stay sanitized", func(t *testing.T) {
+		s, eng, store, clk, priv := newTestT2bHarness(t, t0)
+		dec1 := publishTestT2bDecision(t, eng, "dec-2b3c4d5e6f7a", 1, decExp)
+		clk.Set(t0)
+
+		// GET at t=0 -> presentation expires at t+15m.
+		recGet := v1Request(s, http.MethodGet, "/v1/decisions/"+dec1.DecisionID, testV1Peer2Addr, nil)
+		if recGet.Code != http.StatusOK {
+			t.Fatalf("GET t=0 = %d %s", recGet.Code, recGet.Body.String())
+		}
+		var decEnv TapV1DecisionEnvelope
+		if err := json.Unmarshal(recGet.Body.Bytes(), &decEnv); err != nil {
+			t.Fatal(err)
+		}
+
+		// Shared device with unregistered operator_channel_id gets pure sanitized 403 (never structured details).
+		recBadCh := v1JSONPost(s, "/v1/decisions/"+dec1.DecisionID+"/confirm",
+			fmt.Sprintf(`{"v":1,"expect_rev":1,"presentation_nonce":%q,"choice_tag":"option","option_id":"opt-1","operator_channel_id":"op-unregistered"}`, decEnv.PresentationNonce),
+			testV1Peer2Addr)
+		assertPureSanitized403(t, "unregistered channel on shared confirm", recBadCh)
+
+		// Confirm at t=13m -> action challenge expires at t=18m (> presentation expiry t=15m).
+		clk.Set(t0.Add(13 * time.Minute))
+		recConf := v1JSONPost(s, "/v1/decisions/"+dec1.DecisionID+"/confirm",
+			fmt.Sprintf(`{"v":1,"expect_rev":1,"presentation_nonce":%q,"choice_tag":"option","option_id":"opt-1","operator_channel_id":"op-key-choice-1"}`, decEnv.PresentationNonce),
+			testV1Peer2Addr)
+		if recConf.Code != http.StatusOK {
+			t.Fatalf("confirm at t=13m = %d %s", recConf.Code, recConf.Body.String())
+		}
+		var conf tapV1ConfirmResponse
+		if err := json.Unmarshal(recConf.Body.Bytes(), &conf); err != nil {
+			t.Fatal(err)
+		}
+
+		// Answer at t=16m (after 15m presentation expiry, before 18m action expiry) with valid Mechanism A signature:
+		// MUST refuse pre-commit with pure sanitized 403 and 0 receipts committed!
+		clk.Set(t0.Add(16 * time.Minute))
+		sig16 := signChoice(priv, dec1, conf, "op-key-choice-1", "opt-1")
+		recAns16 := v1JSONPost(s, "/v1/decisions/"+dec1.DecisionID+"/answer",
+			fmt.Sprintf(`{"v":1,"idempotency_key":"ans-t16","expect_rev":1,"presentation_nonce":%q,"challenge_id":%q,"confirm_nonce":%q,"choice_tag":"option","option_id":"opt-1","operator_proof":{"operator_channel_id":"op-key-choice-1","algorithm":"ed25519","signature_base64":%q}}`,
+				decEnv.PresentationNonce, conf.ChallengeID, conf.ConfirmNonce, sig16),
+			testV1Peer2Addr)
+		assertPureSanitized403(t, "Mechanism A answer after 15m presentation expiry", recAns16)
+		if len(store.Snapshot().Receipts) != 0 {
+			t.Fatalf("expired Mechanism A presentation committed %d receipts, want 0", len(store.Snapshot().Receipts))
+		}
+
+		// Presentation pruning: minting a new presentation at t=16m prunes the expired t=0 entry.
+		recGet2 := v1Request(s, http.MethodGet, "/v1/decisions/"+dec1.DecisionID, testV1Peer2Addr, nil)
+		if recGet2.Code != http.StatusOK {
+			t.Fatalf("GET t=16m = %d %s", recGet2.Code, recGet2.Body.String())
+		}
+		s.v1T2bMu.Lock()
+		pCount := len(s.v1Presentations)
+		s.v1T2bMu.Unlock()
+		if pCount != 1 {
+			t.Fatalf("v1Presentations len = %d after mint at t=16m, want 1 (expired pruned)", pCount)
+		}
+
+		// Stale rev-1 presentation_nonce submitted after real rev-1 -> rev-2 supersede MUST fail:
+		// Tier (b) shared device gets pure sanitized 403 (never 409 decision_revised leaking current_rev);
+		// exclusive device mixing rev-1 presentation_nonce with rev-2 challenge gets 403 with 0 receipts.
+		sRev, engRev, storeRev, clkRev, privRev := newTestT2bHarness(t, t0)
+		decRev := publishTestT2bDecision(t, engRev, "dec-3c4d5e6f7a8b", 1, decExp)
+		clkRev.Set(t0)
+
+		recGetShR1 := v1Request(sRev, http.MethodGet, "/v1/decisions/"+decRev.DecisionID, testV1Peer2Addr, nil)
+		if recGetShR1.Code != http.StatusOK {
+			t.Fatalf("shared GET rev 1 = %d %s", recGetShR1.Code, recGetShR1.Body.String())
+		}
+		var envShR1 TapV1DecisionEnvelope
+		if err := json.Unmarshal(recGetShR1.Body.Bytes(), &envShR1); err != nil {
+			t.Fatal(err)
+		}
+		recGetExR1 := v1Request(sRev, http.MethodGet, "/v1/decisions/"+decRev.DecisionID, testV1PeerAddr, nil)
+		if recGetExR1.Code != http.StatusOK {
+			t.Fatalf("exclusive GET rev 1 = %d %s", recGetExR1.Code, recGetExR1.Body.String())
+		}
+		var envExR1 TapV1DecisionEnvelope
+		if err := json.Unmarshal(recGetExR1.Body.Bytes(), &envExR1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Supersede decRev rev 1 -> rev 2 cleanly via ApplyWait Mechanism A.
+		succManifestObj := map[string]any{
+			"schema_version":         1,
+			"manifest_kind":          "decision_terms_v1",
+			"installation_id":        "inst-auth-1",
+			"history_lineage":        "inst-auth-0000000000000001",
+			"bead_id":                "work-0142",
+			"bead_incarnation":       1,
+			"supersedes_decision_id": decRev.DecisionID,
+			"supersedes_rev":         1,
+			"successor_decision_id":  decRev.DecisionID,
+			"successor_rev":          2,
+			"question_kind":          "decision",
+			"text":                   "Revised terms v2",
+			"allowed_text_mode":      "option_or_free_text",
+			"order_is_priority":      false,
+			"options": []any{
+				map[string]any{"option_id": "opt-1", "ordinal": 1, "label": "Proceed", "description": "Go ahead", "action_kind": "proceed", "action_class": 5, "effect_slot_ids": []any{}},
+			},
+			"recommendation":      map[string]any{"option_id": "opt-1", "rationale": "Updated"},
+			"reasons":             []any{"updated scope"},
+			"actor_binding":       map[string]any{"channel_scope": "operator_only", "owner_actor": "coordinator", "recipient_id": nil},
+			"target_binding":      map[string]any{"target_kind": "bead", "target_ref": "work-0142", "target_attempt": 1, "target_head_sha": nil, "checked_preview_digest": nil, "effect_manifest_digest": nil},
+			"class_and_counts":    map[string]any{"stated_class": 5, "computed_floor_class": 5, "option_count": 1, "effect_slot_count": 0},
+			"deadlines":           map[string]any{"answer_by": decExp.UTC().Format(time.RFC3339), "use_ttl_seconds": nil, "absolute_use_until_cap": nil},
+			"policy":              map[string]any{"autonomy_level_ceiling": 5, "human_only": true, "critical": false, "policy_digest": waitauthority.SHA256Digest([]byte("policy-v1"))},
+			"obligation_bindings": []any{},
+		}
+		succCanon, err := waitauthority.CanonicalJSONUTF8(succManifestObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		supReason := "revise scope"
+		supIngress := waitauthority.IngressContext{
+			Authenticated:     true,
+			PrincipalID:       "operator:op-key-choice-1",
+			LookupEntitled:    true,
+			IngressMechanism:  waitauthority.MechOperatorSigner,
+			OperatorChannelID: "op-key-choice-1",
+		}
+		supChg, perr := engRev.IssueChallenge(context.Background(), waitauthority.IssueChallengeRequest{
+			FenceTerm:                      1,
+			Ingress:                        supIngress,
+			Scope:                          waitauthority.ScopeHumanChoice,
+			DecisionID:                     decRev.DecisionID,
+			Rev:                            1,
+			Disposition:                    "supersede",
+			ProposedSuccessorTermsManifest: succCanon,
+			ReasonText:                     supReason,
+		})
+		if perr != nil {
+			t.Fatalf("IssueChallenge(supersede): %v", perr)
+		}
+		supPre, err := waitauthority.CanonicalSigningBytes(waitauthority.ScopeHumanChoice, map[string]any{
+			"auth_digest":              decRev.AuthDigest,
+			"bead_id":                  decRev.BeadID,
+			"bead_incarnation":         decRev.BeadIncarnation,
+			"challenge_id":             supChg.ChallengeID,
+			"choice_tag":               "none",
+			"comment_digest":           nil,
+			"comment_present":          false,
+			"confirm_nonce":            supChg.Nonce,
+			"decision_id":              decRev.DecisionID,
+			"disposition":              "supersede",
+			"expires_at":               supChg.ExpiresAt.UTC().Format(time.RFC3339),
+			"history_lineage":          "inst-auth-0000000000000001",
+			"installation_id":          "inst-auth-1",
+			"issued_at":                supChg.IssuedAt.UTC().Format(time.RFC3339),
+			"operator_channel_id":      "op-key-choice-1",
+			"option_id_or_text_digest": nil,
+			"reason_digest":            waitauthority.SHA256Digest([]byte(supReason)),
+			"rev":                      1,
+			"successor_terms_digest":   waitauthority.SHA256Digest(succCanon),
+			"target_ref":               decRev.TargetRef,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, perr := engRev.CommitHumanChoice(context.Background(), waitauthority.CommitHumanChoiceRequest{
+			FenceTerm:                 1,
+			Ingress:                   supIngress,
+			DecisionID:                decRev.DecisionID,
+			Rev:                       1,
+			ChallengeID:               supChg.ChallengeID,
+			ConfirmNonce:              supChg.Nonce,
+			Disposition:               "supersede",
+			ChoiceTag:                 "none",
+			SuccessorTermsManifestRaw: succCanon,
+			ReasonText:                supReason,
+			OperatorProof: &waitauthority.OperatorProof{
+				OperatorChannelID: "op-key-choice-1",
+				Algorithm:         "ed25519",
+				Signature:         ed25519.Sign(privRev, supPre),
+			},
+		}); perr != nil {
+			t.Fatalf("CommitHumanChoice(supersede): %v", perr)
+		}
+		receiptsAfterSup := len(storeRev.Snapshot().Receipts)
+
+		// Shared device trying stale rev-1 confirm (either expect_rev=1 or expect_rev=2) gets pure sanitized 403!
+		recConfStale1 := v1JSONPost(sRev, "/v1/decisions/"+decRev.DecisionID+"/confirm",
+			fmt.Sprintf(`{"v":1,"expect_rev":1,"presentation_nonce":%q,"choice_tag":"option","option_id":"opt-1","operator_channel_id":"op-key-choice-1"}`, envShR1.PresentationNonce),
+			testV1Peer2Addr)
+		assertPureSanitized403(t, "shared confirm stale expect_rev=1 after supersede", recConfStale1)
+		recConfStale2 := v1JSONPost(sRev, "/v1/decisions/"+decRev.DecisionID+"/confirm",
+			fmt.Sprintf(`{"v":1,"expect_rev":2,"presentation_nonce":%q,"choice_tag":"option","option_id":"opt-1","operator_channel_id":"op-key-choice-1"}`, envShR1.PresentationNonce),
+			testV1Peer2Addr)
+		assertPureSanitized403(t, "shared confirm rev-1 presentation on expect_rev=2", recConfStale2)
+
+		// Exclusive device GET rev 2, confirm with explicit null option_id/comment, then try mixing rev-1 presentation_nonce on answer -> 403, 0 new receipts!
+		recGetExR2 := v1Request(sRev, http.MethodGet, "/v1/decisions/"+decRev.DecisionID, testV1PeerAddr, nil)
+		if recGetExR2.Code != http.StatusOK {
+			t.Fatalf("exclusive GET rev 2 = %d %s", recGetExR2.Code, recGetExR2.Body.String())
+		}
+		var envExR2 TapV1DecisionEnvelope
+		if err := json.Unmarshal(recGetExR2.Body.Bytes(), &envExR2); err != nil {
+			t.Fatal(err)
+		}
+		recConfExR2 := v1JSONPost(sRev, "/v1/decisions/"+decRev.DecisionID+"/confirm",
+			fmt.Sprintf(`{"v":1,"expect_rev":2,"presentation_nonce":%q,"choice_tag":"free_text","option_id":null,"text":"custom answer","comment":null}`, envExR2.PresentationNonce),
+			testV1PeerAddr)
+		if recConfExR2.Code != http.StatusOK {
+			t.Fatalf("exclusive confirm with option_id=null = %d %s", recConfExR2.Code, recConfExR2.Body.String())
+		}
+		var confExR2 tapV1ConfirmResponse
+		if err := json.Unmarshal(recConfExR2.Body.Bytes(), &confExR2); err != nil {
+			t.Fatal(err)
+		}
+		recMix := v1JSONPost(sRev, "/v1/decisions/"+decRev.DecisionID+"/answer",
+			fmt.Sprintf(`{"v":1,"idempotency_key":"mix-pnonce","expect_rev":2,"presentation_nonce":%q,"challenge_id":%q,"confirm_nonce":%q,"choice_tag":"free_text","option_id":null,"text":"custom answer","comment":null}`,
+				envExR1.PresentationNonce, confExR2.ChallengeID, confExR2.ConfirmNonce),
+			testV1PeerAddr)
+		if recMix.Code != http.StatusConflict && recMix.Code != http.StatusForbidden {
+			t.Fatalf("stale rev-1 presentation_nonce on rev-2 challenge = %d %s, want 409/403", recMix.Code, recMix.Body.String())
+		}
+		if len(storeRev.Snapshot().Receipts) != receiptsAfterSup {
+			t.Fatalf("stale rev-1 presentation_nonce minted receipt")
+		}
+	})
+
+	t.Run("mixed-case Tap.Devices normalized in WaitAuthorityCustodyConfig", func(t *testing.T) {
+		cfg := Config{
+			Operator: "human",
+			Tap: TapConfig{
+				Enabled:                  true,
+				Devices:                  []string{"MyPhone.example.ts.net", "WorkMac"},
+				ExclusiveNonAgentDevices: []string{"MYPHONE"},
+			},
+		}
+		cust, err := cfg.WaitAuthorityCustodyConfig()
+		if err != nil {
+			t.Fatalf("WaitAuthorityCustodyConfig: %v", err)
+		}
+		if dev, ok := cust.RemoteDevices["myphone"]; !ok || dev.DeviceID != "myphone" || !dev.ExclusiveNonAgentEndpoint {
+			t.Fatalf("normalized exclusive device = %+v (ok=%v)", dev, ok)
+		}
+		if dev, ok := cust.RemoteDevices["workmac"]; !ok || dev.DeviceID != "workmac" || dev.ExclusiveNonAgentEndpoint {
+			t.Fatalf("normalized shared device = %+v (ok=%v)", dev, ok)
+		}
+	})
+}

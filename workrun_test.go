@@ -1955,11 +1955,29 @@ func TestV2AuthB_AuthoritativeProjectionDualScopeAsOfLineageCloseProofAndCallerC
 		},
 		Beads: map[string]*waitauthority.BeadRecord{
 			"work-0142": {
-				BeadID:         "work-0142",
-				Incarnation:    1,
-				Status:         waitauthority.BeadStatusOpen,
-				CriteriaRev:    1,
-				CriteriaDigest: "sha256:" + strings.Repeat("a", 64),
+				BeadID:             "work-0142",
+				Incarnation:        1,
+				Status:             waitauthority.BeadStatusOpen,
+				CriteriaRev:        1,
+				CriteriaDigest:     "sha256:" + strings.Repeat("a", 64),
+				LastCloseEvalState: waitauthority.EvalHumanEvaluated,
+				CloseProof: &waitauthority.CloseProofRecord{
+					OwnCompletedPR:           waitauthority.ProofUnproven,
+					MergedAtBoundHead:        waitauthority.ProofUnproven,
+					RemainingWork:            waitauthority.RemainingUnknown,
+					CleanHoldsAndObligations: waitauthority.ProofProven,
+					Verifier:                 waitauthority.VerifierNotRun,
+					MissingProof:             []string{},
+					BeadIncarnation:          1,
+					CriteriaRev:              1,
+					CriteriaDigest:           "sha256:" + strings.Repeat("a", 64),
+					HumanEvaluation: &waitauthority.HumanEvaluationRecord{
+						AttestationID:   "att-112233445566",
+						EvalChallengeID: "chg-112233445566",
+						Channel:         string(waitauthority.MechOperatorSocket),
+						CapabilityKind:  "operator_socket_so_peercred",
+					},
+				},
 				LatestVerifierPass: &waitauthority.VerifierVerdict{
 					VerdictID:             "vrd-2200bb",
 					Outcome:               waitauthority.VerifierPass,
@@ -2012,10 +2030,11 @@ func TestV2AuthB_AuthoritativeProjectionDualScopeAsOfLineageCloseProofAndCallerC
 		},
 		Receipts: map[string]*waitauthority.ReceiptRecord{
 			rcptID: {
-				ReceiptID:  rcptID,
-				DecisionID: decID,
-				TargetRef:  childID,
-				BeadID:     "work-0142",
+				ReceiptID:   rcptID,
+				DecisionID:  decID,
+				TargetRef:   childID,
+				BeadID:      "work-0142",
+				Disposition: "answer",
 				Chooser: waitauthority.Actor{
 					Kind: qmpKindOperator,
 					Name: qmpKindOperator,
@@ -2099,19 +2118,105 @@ func TestV2AuthB_AuthoritativeProjectionDualScopeAsOfLineageCloseProofAndCallerC
 	if env.Lineage == nil || env.Lineage.Depth != 1 || env.Lineage.ParentRunID != rootID || env.Lineage.RootRunID != rootID {
 		t.Fatalf("depth-1 lineage = %+v, want parent==root==%s", env.Lineage, rootID)
 	}
-	if env.CloseProof == nil || env.CloseProof.Verifier != WorkVerifierNotRun || env.CloseProof.VerifierDetail == nil ||
-		env.CloseProof.VerifierDetail.UnusableReason == nil || *env.CloseProof.VerifierDetail.UnusableReason != "verdict_expired" {
-		t.Fatalf("exact-equality expired verifier pass = %+v, want verifier=not_run + verdict_expired", env.CloseProof)
+	// MERGE run (G1) MUST NOT inherit bead's local Path 1 CloseProof, operator_attested, or Evaluator.
+	if env.CloseProof != nil || env.Authorization.Mode != WorkAuthModeHumanReceipt ||
+		env.Authorization.Status != WorkAuthGrantedAttempt || env.Authorization.Evaluator != nil {
+		t.Fatalf("MERGE run wrongly inherited bead close proof or evaluator: close_proof=%+v auth=%+v", env.CloseProof, env.Authorization)
 	}
-	// Earlier timestamp strictly before freshness_until projects verifier="pass".
+
+	// Refused delegated CLOSE run on the same Path-1-closed bead MUST NOT inherit operator_attested/granted_attempt/Evaluator,
+	// while its read-only verifier close_proof projects exact-equality expiry -> verifier="not_run" + verdict_expired.
+	closeRunID := "run-a-cc112233445566778899aabbccddeeff"
+	snap.Targets[closeRunID] = &waitauthority.TargetRecord{
+		TargetID:  closeRunID,
+		BeadID:    "work-0142",
+		RunKind:   WorkRunKindVerb,
+		Verb:      JobVerbClose,
+		State:     waitauthority.RunStateBlocked,
+		CreatedAt: now.Add(-5 * time.Minute),
+		UpdatedAt: now,
+	}
+	closeEnv, err := ProjectAuthoritativeRun(snap, closeRunID, opOpts)
+	if err != nil {
+		t.Fatalf("ProjectAuthoritativeRun(delegated CLOSE): %v", err)
+	}
+	if closeEnv.Authorization.Mode == WorkAuthModeOperatorAttested || closeEnv.Authorization.Status == WorkAuthGrantedAttempt ||
+		closeEnv.Authorization.Evaluator != nil || closeEnv.Authorization.EvaluationState != WorkEvalHeldUnproven ||
+		!slices.Contains(closeEnv.Authorization.Holds, "delegated_close_disabled") {
+		t.Fatalf("delegated CLOSE run wrongly inherited local Path 1 close auth: %+v", closeEnv.Authorization)
+	}
+	if closeEnv.CloseProof == nil || closeEnv.CloseProof.HumanEvaluation != nil || closeEnv.CloseProof.Verifier != WorkVerifierNotRun ||
+		closeEnv.CloseProof.VerifierDetail == nil || closeEnv.CloseProof.VerifierDetail.UnusableReason == nil ||
+		*closeEnv.CloseProof.VerifierDetail.UnusableReason != "verdict_expired" {
+		t.Fatalf("delegated CLOSE verifier freshness projection = %+v, want verifier=not_run + verdict_expired and nil HumanEvaluation", closeEnv.CloseProof)
+	}
 	freshOpts := opOpts
 	freshOpts.Now = now.Add(-time.Second)
-	freshEnv, err := ProjectAuthoritativeRun(snap, childID, freshOpts)
+	freshCloseEnv, err := ProjectAuthoritativeRun(snap, closeRunID, freshOpts)
 	if err != nil {
-		t.Fatalf("ProjectAuthoritativeRun(fresh): %v", err)
+		t.Fatalf("ProjectAuthoritativeRun(fresh CLOSE): %v", err)
 	}
-	if freshEnv.CloseProof == nil || freshEnv.CloseProof.Verifier != WorkVerifierPass {
-		t.Fatalf("fresh verifier pass = %+v, want verifier=pass", freshEnv.CloseProof)
+	if freshCloseEnv.CloseProof == nil || freshCloseEnv.CloseProof.Verifier != WorkVerifierPass {
+		t.Fatalf("fresh verifier pass = %+v, want verifier=pass", freshCloseEnv.CloseProof)
+	}
+
+	// Non-delegated close-proof projection helper projects verifier freshness directly as well.
+	verifierOnlyBead := *snap.Beads["work-0142"]
+	verifierOnlyBead.CloseProof = nil
+	if cpExp := ProjectAuthoritativeCloseProof(&verifierOnlyBead, now); cpExp == nil || cpExp.Verifier != WorkVerifierNotRun ||
+		cpExp.VerifierDetail == nil || cpExp.VerifierDetail.UnusableReason == nil || *cpExp.VerifierDetail.UnusableReason != "verdict_expired" {
+		t.Fatalf("ProjectAuthoritativeCloseProof(expired) = %+v", cpExp)
+	}
+	if cpFresh := ProjectAuthoritativeCloseProof(&verifierOnlyBead, now.Add(-time.Second)); cpFresh == nil || cpFresh.Verifier != WorkVerifierPass {
+		t.Fatalf("ProjectAuthoritativeCloseProof(fresh) = %+v", cpFresh)
+	}
+
+	// Withdraw and supersede receipts MUST NEVER project as granted_attempt, and open-decision/receipt selection is deterministic.
+	wdRunID := "run-a-dd112233445566778899aabbccddeeff"
+	supRunID := "run-a-ee112233445566778899aabbccddeeff"
+	snap.Targets[wdRunID] = &waitauthority.TargetRecord{
+		TargetID: wdRunID, BeadID: "work-0142", RunKind: WorkRunKindVerb, Verb: JobVerbMerge,
+		State: waitauthority.RunStateBlocked, CreatedAt: now.Add(-3 * time.Minute), UpdatedAt: now,
+	}
+	snap.Targets[supRunID] = &waitauthority.TargetRecord{
+		TargetID: supRunID, BeadID: "work-0142", RunKind: WorkRunKindVerb, Verb: JobVerbMerge,
+		State: waitauthority.RunStateParked, CreatedAt: now.Add(-3 * time.Minute), UpdatedAt: now,
+	}
+	snap.Receipts["rcpt-ab0011223344"] = &waitauthority.ReceiptRecord{
+		ReceiptID: "rcpt-ab0011223344", DecisionID: "dec-111122223333", TargetRef: wdRunID,
+		BeadID: "work-0142", Disposition: "withdraw", AcceptedAt: now.Add(-time.Minute),
+		Chooser: waitauthority.Actor{Kind: qmpKindOperator, Name: qmpKindOperator, Attestation: waitauthority.Attestation{Level: waitauthority.AttestOperatorCapability, Via: waitauthority.ViaOperatorSocket}},
+	}
+	snap.Receipts["rcpt-cd0011223344"] = &waitauthority.ReceiptRecord{
+		ReceiptID: "rcpt-cd0011223344", DecisionID: "dec-444455556666", TargetRef: supRunID,
+		BeadID: "work-0142", Disposition: "supersede", AcceptedAt: now.Add(-time.Minute),
+		Chooser: waitauthority.Actor{Kind: qmpKindOperator, Name: qmpKindOperator, Attestation: waitauthority.Attestation{Level: waitauthority.AttestOperatorCapability, Via: waitauthority.ViaOperatorSocket}},
+	}
+	snap.Decisions = map[string]*waitauthority.DecisionRecord{
+		"dec-444455556666@2": {
+			DecisionID: "dec-444455556666", Rev: 2, BeadID: "work-0142", TargetRef: supRunID,
+			State: waitauthority.DecisionOpen, Class: 5, CreatedAt: now.Add(-30 * time.Second),
+		},
+		"dec-444455556666@1": {
+			DecisionID: "dec-444455556666", Rev: 1, BeadID: "work-0142", TargetRef: supRunID,
+			State: waitauthority.DecisionOpen, Class: 5, CreatedAt: now.Add(-2 * time.Minute),
+		},
+	}
+	wdEnv, err := ProjectAuthoritativeRun(snap, wdRunID, opOpts)
+	if err != nil {
+		t.Fatalf("ProjectAuthoritativeRun(withdraw): %v", err)
+	}
+	if wdEnv.Authorization.Status != WorkAuthWithdrawn || wdEnv.Authorization.UseUntil != nil {
+		t.Fatalf("withdraw receipt projected as %+v, want withdrawn with nil use_until", wdEnv.Authorization)
+	}
+	for iter := 0; iter < 10; iter++ {
+		supEnv, err := ProjectAuthoritativeRun(snap, supRunID, opOpts)
+		if err != nil {
+			t.Fatalf("ProjectAuthoritativeRun(supersede iter %d): %v", iter, err)
+		}
+		if supEnv.Authorization.Status != WorkAuthRequested || supEnv.Wait == nil || supEnv.Wait.Rev != 2 {
+			t.Fatalf("supersede iter %d projected as auth=%+v wait=%+v, want requested + deterministic rev 2", iter, supEnv.Authorization, supEnv.Wait)
+		}
 	}
 
 	// 2. Lineage, closed close_proof.verifier, dual-scope as_of.quality, and authoritative_v2 invariants.

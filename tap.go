@@ -667,7 +667,9 @@ type tapServer struct {
 	v1Authority       *waitauthority.Engine
 	v1FenceTerm       uint64
 	v1T2bMu           sync.Mutex
+	v1AnswerCommitMu  sync.Mutex
 	v1Presentations   map[string]v1PresentationNonce
+	v1ChallengeMeta   map[string]v1ChallengePresentationBinding
 	v1AnswerIdem      map[string]v1T2bIdemRecord
 	policyMu          sync.RWMutex
 	// mu serializes answers: two links for one prompt are both live until the
@@ -1026,6 +1028,24 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 		if choice != tapChoiceFreeText && strings.TrimSpace(text) == "" {
 			text = ""
 		}
+	}
+
+	// Under authoritative_v2, legacy HTML POST /tap/<token> must fail closed
+	// before spending any nonce or writing directly to Beads/worker panes:
+	// shared remote devices fail 403 (shared_device_requires_operator_proof),
+	// and even exclusive devices fail 503 because writes must go through ApplyWait.
+	if s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil {
+		tapCfg, cerr := s.currentTapConfig()
+		if cerr != nil {
+			s.refuse(w, http.StatusServiceUnavailable, c.Bead, "tap policy unavailable")
+			return
+		}
+		if !tapCfg.isExclusiveNonAgentDevice(ident.Device) {
+			s.refuse(w, http.StatusForbidden, c.Bead, "shared remote device requires separate-custody operator proof via authoritative ingress")
+			return
+		}
+		s.refuse(w, http.StatusServiceUnavailable, c.Bead, "legacy HTML tap answers are disabled under authoritative_v2; use single-authority ApplyWait ingress")
+		return
 	}
 
 	s.mu.Lock()
