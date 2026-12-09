@@ -332,12 +332,12 @@ A raise counts only as far as the worker's checks pass; a lower level counts at 
 
 Quartermaster surfaces real operational clocks directly from the configured limits and live state — without adding synthetic token caps or changing enforcement behavior:
 
-- **Lease TTLs:** `quartermaster autonomy level`, `quartermaster context`, and mid-flight worker notices show remaining time on active level 8/9 leases (e.g. `until Nov 8 13:42 (expires in 1h42m)`, `12m`, `<1m`, or `expired`).
-- **Rolling-hour `[autonomy.budget]` headroom:** `quartermaster context` and worker/coordinator clock headers show remaining `dispatches` (global), `steps`, and `applies` (per bead) in the current 1-hour rolling window read from `journal.jsonl`, including when the next slot rolls off (`next in 18m`), or `unlimited` when a limit is `0`.
+- **Lease TTLs:** `quartermaster autonomy level`, `quartermaster context`, and mid-flight worker notices show remaining time on active level 8/9 leases (e.g. `until Nov 8 13:42 (expires in 1h42m)`, `12m`, `<1m`, or `expired`; worker notices also include the absolute UTC `until` time so delayed outbox delivery never overstates remaining TTL).
+- **Rolling-hour `[autonomy.budget]` headroom:** `quartermaster context` and worker/coordinator clock headers show remaining `dispatches` (global), `steps`, and `applies` (per bead) in the current 1-hour rolling window read from `journal.jsonl`, including when the next slot rolls off (`next in 18m`), `unlimited` when a limit is `0`, or `unavailable` (failing closed) when `journal.jsonl` cannot be read.
 - **Verifier time limit (`[verifier] minutes`):** surfaced directly from the configured per-run timeout (default `15m`) and `max_rounds` (default `2`).
-- **Active delegation waits/deadlines:** open delegations with a persisted deadline or an active `--wait` caller surface their live countdown in `quartermaster context` and wakeup clock headers.
+- **Active delegation waits/deadlines:** open delegations with a persisted deadline or an active, unexpired `--wait` caller surface their live countdown in `quartermaster context` and wakeup clock headers (expired wait sidecars from crashed callers are ignored).
 
-Worker autonomy notices (`tellWorker`) and coordinator wakeup headers attach these clocks on a single `[quartermaster.clocks]` metadata line after line 1 so every existing line-1 machine-parsed prefix stays unchanged. See [docs/thread-state.md](thread-state.md#real-time-and-resource-clocks) for full text, compact, and JSON layout details.
+Worker autonomy notices (`tellWorker`) and live coordinator wakeup messages (pi-rpc inbox, delegation, recovery, and dialog-answer prompts in `coordinator_exec.go`, plus non-pi ticker inbox nudges in `ticker.go`) attach these clocks on a single `[quartermaster.clocks]` metadata line after line 1 so every existing line-1 machine-parsed prefix stays unchanged. See [docs/thread-state.md](thread-state.md#real-time-and-resource-clocks) for full text, compact, and JSON layout details.
 
 ## Worker hosts
 

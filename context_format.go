@@ -435,7 +435,7 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 		autoState, autoErr = loadAutonomy()
 		journalRecs, journalErr = readJournal(now.Add(-budgetWindow))
 		activeDlgs, _ = ActiveDelegations()
-		dlgWaits = loadDelegationWaits(activeDlgs)
+		dlgWaits = loadDelegationWaits(activeDlgs, now)
 	}
 
 	if opts.Sections.has(ctxAutonomy) {
@@ -449,6 +449,9 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 			Delegations: activeDlgs,
 			WaitByID:    dlgWaits,
 		}, now)
+		if opts.Compact && opts.JSON {
+			snap = compactClockSnapshot(snap)
+		}
 		a, full := buildContextAutonomyFromState(cfg.Autonomy, autoState, autoErr, &snap, now, opts.Compact)
 		doc.Autonomy = &a
 		doc.autonomyFull = full
@@ -806,11 +809,18 @@ func enforceCompactBudget(doc *contextDoc, sizeFn func(*contextDoc) int) {
 		return
 	}
 
-	// 1. Ready list first.
+	// 1. Ready list first, then compact resource clocks so optional clock
+	// metadata never starves threads or inbox items under the 4 KB budget.
 	if doc.Ready != nil && len(*doc.Ready) > 0 {
 		doc.readyOmitted += len(*doc.Ready)
 		empty := []contextBead{}
 		doc.Ready = &empty
+		if !over() {
+			return
+		}
+	}
+	if doc.Autonomy != nil && doc.Autonomy.Clocks != nil {
+		doc.Autonomy.Clocks = nil
 		if !over() {
 			return
 		}

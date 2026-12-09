@@ -613,7 +613,7 @@ func TestDelegationDeadlinePersistenceAndWaitSidecar(t *testing.T) {
 	var seenShort bool
 	for range 200 {
 		if entries, err := os.ReadDir(delegationWaitsDir(plain.ID)); err == nil && len(entries) == 2 {
-			st, ok := readDelegationWait(plain.ID)
+			st, ok := readDelegationWait(plain.ID, time.Now())
 			if ok && st.Deadline.Equal(shortDeadline.UTC()) {
 				seenShort = true
 				break
@@ -630,22 +630,94 @@ func TestDelegationDeadlinePersistenceAndWaitSidecar(t *testing.T) {
 	if err := <-doneShort; !errors.Is(err, context.Canceled) {
 		t.Fatalf("short waiter err = %v, want context.Canceled", err)
 	}
-	stAfterShort, ok := readDelegationWait(plain.ID)
+	stAfterShort, ok := readDelegationWait(plain.ID, time.Now())
 	if !ok || !stAfterShort.Deadline.Equal(longDeadline.UTC()) {
 		t.Fatalf("after short waiter exited: readDelegationWait = (%+v, %v), want %v", stAfterShort, ok, longDeadline.UTC())
 	}
 
-	// Finishing the delegation exits the remaining waiter and cleans up the waits directory.
+	// Finishing the delegation exits the remaining waiter and removes its wait sidecar.
 	if _, err := ReplyDelegation(plain.ID, DelegationReply{State: DelegationDone, Summary: "completed"}, time.Time{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-doneLong; err != nil {
 		t.Fatalf("long waiter err = %v, want nil", err)
 	}
-	if _, ok := readDelegationWait(plain.ID); ok {
+	if _, ok := readDelegationWait(plain.ID, time.Now()); ok {
 		t.Fatalf("wait sidecar remained after all waiters exited")
 	}
-	if _, err := os.Stat(delegationWaitsDir(plain.ID)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("waits dir not cleaned up after all waiters exited: %v", err)
+	if entries, err := os.ReadDir(delegationWaitsDir(plain.ID)); err != nil || len(entries) != 0 {
+		t.Fatalf("waits dir entries after all waiters exited = %v, err = %v; want empty", entries, err)
+	}
+}
+
+func TestDelegationWaitExpiredSidecarIgnoredAndConcurrentCleanupsSafe(t *testing.T) {
+	delegationStateDir(t)
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+
+	plain, err := CreateDelegation(DelegationRequest{Goal: "plain", Bead: "task-1"}, now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureDL := now.Add(30 * time.Minute)
+	withFutureDL, err := CreateDelegation(DelegationRequest{Goal: "future deadline", Bead: "task-2", Deadline: &futureDL}, now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pastDL := now.Add(-5 * time.Minute)
+	withPastDL, err := CreateDelegation(DelegationRequest{Goal: "past deadline", Bead: "task-3", Deadline: &pastDL}, now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an orphaned sidecar left behind by a SIGKILL'd --wait process.
+	expiredAt := now.Add(-10 * time.Minute)
+	orphanJSON := `{"deadline":"` + expiredAt.Format(time.RFC3339Nano) + `","nonce":"deadbeef01"}` + "\n"
+	for _, id := range []string{plain.ID, withFutureDL.ID} {
+		path := filepath.Join(delegationWaitsDir(id), "deadbeef01.json")
+		if err := writeAtomicPrivate(path, []byte(orphanJSON)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Expired wait sidecars are ignored by readDelegationWait and never shadow live waiters or persisted deadlines.
+	if st, ok := readDelegationWait(plain.ID, now); ok {
+		t.Fatalf("readDelegationWait returned expired sidecar: %+v", st)
+	}
+	if dl, src, ok := delegationEffectiveDeadline(plain, &delegationWaitState{Deadline: expiredAt}, now); ok {
+		t.Fatalf("expired wait sidecar produced deadline (%v, %s) without persisted deadline", dl, src)
+	}
+	if dl, src, ok := delegationEffectiveDeadline(withFutureDL, &delegationWaitState{Deadline: expiredAt}, now); !ok || src != "deadline" || !dl.Equal(futureDL) {
+		t.Fatalf("expired wait sidecar shadowed persisted deadline: got (%v, %s, %v), want (%v, deadline, true)", dl, src, ok, futureDL)
+	}
+	// Persisted spec deadlines in the past continue reporting expired.
+	if dl, src, ok := delegationEffectiveDeadline(withPastDL, nil, now); !ok || src != "deadline" || !dl.Equal(pastDL) {
+		t.Fatalf("past persisted deadline = (%v, %s, %v), want (%v, deadline, true)", dl, src, ok, pastDL)
+	}
+
+	// Registering a subsequent live waiter succeeds and is returned despite the orphaned sidecar.
+	liveDeadline := now.Add(8 * time.Minute)
+	cleanupLive := registerDelegationWait(plain.ID, liveDeadline)
+	defer cleanupLive()
+	st, ok := readDelegationWait(plain.ID, now)
+	if !ok || !st.Deadline.Equal(liveDeadline) {
+		t.Fatalf("live waiter shadowed by orphan: got (%+v, %v), want %v", st, ok, liveDeadline)
+	}
+
+	// Concurrent register/unregister churn must never remove the waits/ directory under an active waiter.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := range 25 {
+				c := registerDelegationWait(plain.ID, now.Add(time.Duration(20+i+j)*time.Minute))
+				c()
+			}
+		}(i)
+	}
+	wg.Wait()
+	stAfter, ok := readDelegationWait(plain.ID, now)
+	if !ok || !stAfter.Deadline.Equal(liveDeadline) {
+		t.Fatalf("concurrent churn dropped live waiter: got (%+v, %v), want %v", stAfter, ok, liveDeadline)
 	}
 }

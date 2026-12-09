@@ -120,14 +120,19 @@ state without adding synthetic token caps or altering any enforcement gate:
   (`queued`, `running`, `parked`) delegations that carry a persisted `deadline`
   in `spec.json` or an active `WaitDelegation` `--wait` caller (recorded in a
   temporary per-waiter sidecar under `delegations/<id>/waits/` and cleaned up
-  on exit).
+  on exit). Expired or orphaned wait sidecars from crashed callers are ignored
+  so they never shadow subsequent waiters or persisted deadlines, while past
+  persisted spec deadlines continue reporting `expired`.
 - **Verifier time limit:** per-run timeout and consecutive failure cap sourced
   directly from `[verifier]` (`minutes`, default `15m`, and `max_rounds`,
   default `2`).
 - **Rolling-hour autonomy budget headroom:** remaining capacity and next-slot
   rolloff countdown over the 1-hour rolling window read from `journal.jsonl`
   against `[autonomy.budget]` (`dispatches` globally, plus `steps` and
-  `applies` per bead, or `unlimited` when a limit is `0`).
+  `applies` per bead, or `unlimited` when a limit is `0`). When `journal.jsonl`
+  cannot be read, budget clocks fail closed as `unavailable` (with `remaining`
+  omitted) to match autonomy enforcement rather than advertising synthetic full
+  headroom.
 
 Where clocks surface:
 
@@ -136,15 +141,19 @@ Where clocks surface:
   `## Autonomy` (plus a per-thread `clocks:` line under `## Threads` only when
   a thread has an active lease, delegation wait/deadline, or rolling-hour step
   usage). Compact text emits a single `clocks:` summary line inside
-  `## Autonomy` (dropped only in the final fallback pass if needed to stay
-  under the 4 KB compact budget). JSON exposes structured `autonomy.clocks`,
-  per-lease `remaining`/`remaining_seconds`, and per-thread `clocks` without
-  adding top-level section keys.
-- **Worker notices (`tellWorker`) and coordinator wakeups (`picoordinator.go`):**
+  `## Autonomy`. JSON exposes structured `autonomy.clocks`, per-lease
+  `remaining`/`remaining_seconds`, and per-thread `clocks` without adding
+  top-level section keys; compact JSON caps `autonomy.clocks` leases and
+  delegations to the 2 soonest entries and sheds `autonomy.clocks` right after
+  `Ready` if needed to stay under the 4 KB compact budget.
+- **Worker notices (`tellWorker`) and coordinator wakeups (`coordinator_exec.go`, `ticker.go`):**
   attach a single compact `[quartermaster.clocks] ...` metadata line
-  immediately after line 1 whenever relevant clocks are active. Line 1
-  machine-parsed prefixes (`[quartermaster.inbox]`,
+  immediately after line 1 whenever relevant clocks are active. Worker notices
+  include absolute UTC `until` timestamps alongside active lease and delegation
+  countdowns so notices queued in `outbox/` never overstate remaining time on
+  delayed delivery. Line 1 machine-parsed prefixes (`[quartermaster.inbox]`,
   `[quartermaster.delegation]`, `[quartermaster.delegation-recovery]`,
-  `[quartermaster.dialog-answer]`, `[quartermaster autonomy: level ...]`) stay
-  verbatim, and the pi coordinator inbox socket keeps its watermark-only
-  request invariant (carrying clocks only on the returned readiness status).
+  `[quartermaster.dialog-answer]`, `[quartermaster autonomy: level ...]`, and
+  the non-pi `[quartermaster ticker: ...]` nudge) stay verbatim, and the pi
+  coordinator inbox socket (`picoordinator.go`) keeps its watermark-only
+  request invariant without per-tick clock scans.

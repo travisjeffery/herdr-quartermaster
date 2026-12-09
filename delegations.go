@@ -192,9 +192,6 @@ func delegationSpecPath(id string) string {
 func delegationEventsPath(id string) string {
 	return filepath.Join(delegationDir(id), "events.jsonl")
 }
-func delegationWaitPath(id string) string {
-	return filepath.Join(delegationDir(id), "wait.json")
-}
 func delegationWaitsDir(id string) string {
 	return filepath.Join(delegationDir(id), "waits")
 }
@@ -1258,7 +1255,8 @@ func newDelegationWaitNonce() (string, error) {
 
 // registerDelegationWait publishes an active --wait caller's deadline in a
 // per-waiter sidecar file under delegations/<id>/waits/ and returns a cleanup
-// function that removes only that waiter's file. Writing the sidecar is
+// function that removes only that waiter's file (leaving waits/ in place so
+// concurrent waiters never race on directory removal). Writing the sidecar is
 // best-effort and never blocks or fails WaitDelegation.
 func registerDelegationWait(id string, deadline time.Time) func() {
 	if validDelegationID(id) != nil || deadline.IsZero() {
@@ -1282,7 +1280,6 @@ func registerDelegationWait(id string, deadline time.Time) func() {
 	}
 	return func() {
 		_ = os.Remove(path)
-		_ = os.Remove(dir) // succeeds only once no other waiter files remain
 	}
 }
 
@@ -1299,44 +1296,45 @@ func readDelegationWaitFile(path string) (delegationWaitState, bool) {
 	return st, true
 }
 
-// readDelegationWait returns the earliest active wait deadline recorded for
-// delegation id across wait.json and waits/*.json, if any.
-func readDelegationWait(id string) (delegationWaitState, bool) {
+// readDelegationWait returns the earliest active (unexpired at now) wait
+// deadline recorded for delegation id under waits/*.json, if any. Expired or
+// orphaned sidecars from crashed waiters are ignored so they never shadow
+// live waiters or persisted deadlines.
+func readDelegationWait(id string, now time.Time) (delegationWaitState, bool) {
 	if validDelegationID(id) != nil {
+		return delegationWaitState{}, false
+	}
+	entries, err := os.ReadDir(delegationWaitsDir(id))
+	if err != nil {
 		return delegationWaitState{}, false
 	}
 	var best delegationWaitState
 	found := false
-	consider := func(st delegationWaitState) {
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		st, ok := readDelegationWaitFile(filepath.Join(delegationWaitsDir(id), e.Name()))
+		if !ok || !now.Before(st.Deadline) {
+			continue
+		}
 		if !found || st.Deadline.Before(best.Deadline) {
 			best = st
 			found = true
 		}
 	}
-	if st, ok := readDelegationWaitFile(delegationWaitPath(id)); ok {
-		consider(st)
-	}
-	if entries, err := os.ReadDir(delegationWaitsDir(id)); err == nil {
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-				continue
-			}
-			if st, ok := readDelegationWaitFile(filepath.Join(delegationWaitsDir(id), e.Name())); ok {
-				consider(st)
-			}
-		}
-	}
 	return best, found
 }
 
-// loadDelegationWaits reads active wait sidecars for every open delegation in ds.
-func loadDelegationWaits(ds []Delegation) map[string]delegationWaitState {
+// loadDelegationWaits reads active (unexpired at now) wait sidecars for every
+// open delegation in ds.
+func loadDelegationWaits(ds []Delegation, now time.Time) map[string]delegationWaitState {
 	var out map[string]delegationWaitState
 	for _, d := range ds {
 		if d.Terminal {
 			continue
 		}
-		if st, ok := readDelegationWait(d.ID); ok {
+		if st, ok := readDelegationWait(d.ID, now); ok {
 			if out == nil {
 				out = map[string]delegationWaitState{}
 			}
@@ -1347,9 +1345,10 @@ func loadDelegationWaits(ds []Delegation) map[string]delegationWaitState {
 }
 
 // delegationEffectiveDeadline returns the earliest active deadline for an open
-// delegation, combining its persisted spec Deadline and any live --wait
-// sidecar. Terminal delegations return false.
-func delegationEffectiveDeadline(d Delegation, wait *delegationWaitState) (deadline time.Time, source string, ok bool) {
+// delegation, combining its persisted spec Deadline (which continues reporting
+// expired once passed) and any live, unexpired --wait sidecar at now. Terminal
+// delegations return false.
+func delegationEffectiveDeadline(d Delegation, wait *delegationWaitState, now time.Time) (deadline time.Time, source string, ok bool) {
 	if d.Terminal {
 		return time.Time{}, "", false
 	}
@@ -1360,7 +1359,7 @@ func delegationEffectiveDeadline(d Delegation, wait *delegationWaitState) (deadl
 	}
 	if wait != nil && !wait.Deadline.IsZero() {
 		w := wait.Deadline.UTC()
-		if !ok || !w.After(deadline) {
+		if now.Before(w) && (!ok || !w.After(deadline)) {
 			deadline = w
 			source = "wait"
 			ok = true

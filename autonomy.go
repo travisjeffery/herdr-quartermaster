@@ -1221,7 +1221,7 @@ func setLevel(cfg Config, env autonomyEnv, id string, n int, d time.Duration, by
 func attachWorkerClocksHeader(notice string, cfg Config, s autonomyState, b Bead, now time.Time) string {
 	recs, jErr := readJournal(now.Add(-budgetWindow))
 	ds, _ := ActiveDelegations()
-	waits := loadDelegationWaits(ds)
+	waits := loadDelegationWaits(ds, now)
 	bCopy := b
 	snap := buildClockSnapshot(clockInputs{
 		Cfg:         cfg,

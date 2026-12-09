@@ -898,4 +898,68 @@ func TestContextResourceClocksTextCompactAndJSON(t *testing.T) {
 			t.Errorf("app-quiet thread should have empty clocks, got %q", th.Clocks)
 		}
 	}
+
+	// Compact JSON caps autonomy.clocks leases/delegations to 2 while compact
+	// text preserves the full remaining count, and large-fleet compact JSON
+	// sheds autonomy.clocks early before starving threads or inbox items.
+	if err := saveAutonomy(autonomyState{
+		Leases: map[string]autonomyLease{
+			"app-1": {Level: 8, Until: now.Add(10 * time.Minute)},
+			"app-2": {Level: 8, Until: now.Add(20 * time.Minute)},
+			"app-3": {Level: 8, Until: now.Add(30 * time.Minute)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dl2 := now.Add(25 * time.Minute)
+	dl3 := now.Add(35 * time.Minute)
+	if _, err := CreateDelegation(DelegationRequest{Goal: "second", Bead: "app-2", Deadline: &dl2}, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateDelegation(DelegationRequest{Goal: "third", Bead: "app-3", Deadline: &dl3}, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	multiText, err := renderContextWith(cfg, threads, nil, nil, nil, TickerState{}, nil, now, ContextOptions{Compact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(multiText, "lease L8 app-1 expires in 10m (+2)") {
+		t.Errorf("compact text did not preserve full lease count (+2):\n%s", multiText)
+	}
+	multiJSON, err := renderContextWith(cfg, threads, nil, nil, nil, TickerState{}, nil, now, ContextOptions{Compact: true, JSON: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var multiParsed struct {
+		Autonomy struct {
+			Clocks *ClockSnapshot `json:"clocks"`
+		} `json:"autonomy"`
+	}
+	if err := json.Unmarshal([]byte(multiJSON), &multiParsed); err != nil {
+		t.Fatalf("unmarshal compact multi JSON: %v", err)
+	}
+	if multiParsed.Autonomy.Clocks == nil || len(multiParsed.Autonomy.Clocks.Leases) != 2 || len(multiParsed.Autonomy.Clocks.Delegations) != 2 {
+		t.Fatalf("compact JSON autonomy.clocks not capped to 2: %+v", multiParsed.Autonomy.Clocks)
+	}
+
+	bigCfg, bigThreads, bigNext, bigReady, bigInbox, _ := largeFleetFixture(t, 15, 120)
+	bigJS, err := renderContextWith(bigCfg, bigThreads, bigNext, bigReady, bigInbox, TickerState{}, nil, now, ContextOptions{Compact: true, JSON: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bigJS) >= compactContextBudget {
+		t.Fatalf("large-fleet compact JSON with clocks = %d bytes, want < %d", len(bigJS), compactContextBudget)
+	}
+	var bigParsed struct {
+		Autonomy struct {
+			Clocks *ClockSnapshot `json:"clocks"`
+		} `json:"autonomy"`
+		Inbox []contextInboxItem `json:"inbox"`
+	}
+	if err := json.Unmarshal([]byte(bigJS), &bigParsed); err != nil {
+		t.Fatalf("unmarshal large-fleet compact JSON: %v", err)
+	}
+	if bigParsed.Autonomy.Clocks != nil {
+		t.Errorf("expected large-fleet compact JSON to shed autonomy.clocks early under 4KB budget: %+v", bigParsed.Autonomy.Clocks)
+	}
 }

@@ -1529,8 +1529,8 @@ func TestTellWorkerAndSetLevelClocksHeader(t *testing.T) {
 		t.Fatalf("line 2 = %q, want %s header", lines[1], clocksHeaderTag)
 	}
 	for _, want := range []string{
-		"lease L8 expires in 1h42m",
-		"delegation " + dlg.ID + " deadline 14m",
+		"lease L8 expires in 1h42m (until 16:42Z)",
+		"delegation " + dlg.ID + " deadline 14m (until 15:14Z)",
 		"budget steps 9/10 left/hr (next in 40m), applies 1/2 left/hr (next in 40m)",
 		"verifier 25m/run",
 	} {

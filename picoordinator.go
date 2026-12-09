@@ -18,15 +18,14 @@ import (
 func piCoordinatorSocket() string { return piControlSocket("coordinator-inbox") }
 
 // piCoordinatorStatus is the privacy-safe readiness snapshot returned by a
-// live local pi coordinator's inbox socket. It carries only fixed state enums,
-// idle durations, and operational clock metadata, never editor text or user input.
+// live local pi coordinator's inbox socket. It carries only fixed state enums
+// and idle durations, never editor text or user input.
 type piCoordinatorStatus struct {
 	Session   string
 	Ack       string
 	Queued    bool
 	WakeState string
 	IdleMs    *int64
-	Clocks    string
 }
 
 // coordinatorWakeupClocksHeader builds the compact [quartermaster.clocks]
@@ -139,7 +138,6 @@ func (t Ticker) nudgePiCoordinator(st *TickerState, coord Agent, now time.Time) 
 		return nil
 	}
 	status := piCoordinatorStatusFromResponse(res)
-	status.Clocks = coordinatorWakeupClocksHeader(effectiveCfg, now)
 	// Only a transcript-backed delivery ack advances the ticker. Acceptance
 	// alone must be retried/re-addressed if the coordinator switches sessions.
 	// The receiver shares a bounded ack journal across those replacements.

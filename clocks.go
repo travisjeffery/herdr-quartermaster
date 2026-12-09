@@ -50,6 +50,7 @@ type BudgetBucketClock struct {
 	Limit       int        `json:"limit"`
 	Remaining   *int       `json:"remaining,omitempty"`
 	Unlimited   bool       `json:"unlimited,omitempty"`
+	Unavailable bool       `json:"unavailable,omitempty"`
 	NextResetAt *time.Time `json:"next_reset_at,omitempty"`
 	NextResetIn string     `json:"next_reset_in,omitempty"`
 }
@@ -58,6 +59,7 @@ type BudgetBucketClock struct {
 // journal ledger over budgetWindow.
 type BudgetClock struct {
 	WindowSeconds int64              `json:"window_seconds"`
+	Unavailable   bool               `json:"unavailable,omitempty"`
 	Dispatches    BudgetBucketClock  `json:"dispatches"`
 	StepsLimit    int                `json:"steps_limit"`
 	AppliesLimit  int                `json:"applies_limit"`
@@ -167,13 +169,12 @@ func buildLeaseClocks(s autonomyState, bead *Bead, now time.Time) []LeaseClock {
 		return nil
 	}
 	if bead != nil {
+		// Match AutonomyConfig.level / levelMark: per-bead leases only apply
+		// when the bead carries an own-level label; otherwise the global lease
+		// applies.
 		key := ""
 		if _, own := ownLevel(*bead); own {
 			key = bead.ID
-		} else if bead.ID != "" {
-			if _, ok := s.Leases[bead.ID]; ok {
-				key = bead.ID
-			}
 		}
 		l, ok := s.Leases[key]
 		if !ok {
@@ -211,7 +212,7 @@ func buildDelegationWaitClocks(ds []Delegation, waits map[string]delegationWaitS
 			stCopy := st
 			w = &stCopy
 		}
-		dl, src, ok := delegationEffectiveDeadline(d, w)
+		dl, src, ok := delegationEffectiveDeadline(d, w, now)
 		if !ok {
 			continue
 		}
@@ -275,47 +276,81 @@ func buildBudgetBucket(used, limit int, oldest time.Time, now time.Time) BudgetB
 	return out
 }
 
-func buildBudgetClock(cfg BudgetConfig, recs []journalRecord, journalErr error, beadID string, now time.Time) BudgetClock {
-	var (
-		dispatches, steps, applies int
-		oldestDispatch, oldestStep time.Time
-		oldestApply                time.Time
-	)
-	if journalErr == nil {
-		windowStart := now.Add(-budgetWindow)
-		trackOldest := func(cur *time.Time, at time.Time) {
-			if cur.IsZero() || at.Before(*cur) {
-				*cur = at
-			}
+func buildUnavailableBudgetBucket(limit int) BudgetBucketClock {
+	return BudgetBucketClock{
+		Limit:       limit,
+		Unavailable: true,
+	}
+}
+
+type budgetCounts struct {
+	dispatches, steps, applies int
+	oldestDispatch             time.Time
+	oldestStep                 time.Time
+	oldestApply                time.Time
+}
+
+func trackOldestTime(cur *time.Time, at time.Time) {
+	if cur.IsZero() || at.Before(*cur) {
+		*cur = at
+	}
+}
+
+func countBudgetJournal(recs []journalRecord, beadID string, now time.Time) budgetCounts {
+	var c budgetCounts
+	windowStart := now.Add(-budgetWindow)
+	for _, r := range recs {
+		if r.At.Before(windowStart) || r.At.After(now) {
+			continue
 		}
-		for _, r := range recs {
-			if r.At.Before(windowStart) || r.At.After(now) {
-				continue
-			}
-			switch {
-			case r.Kind == journalCheck && r.Pass && r.Action == "dispatch":
-				dispatches++
-				trackOldest(&oldestDispatch, r.At)
-			case beadID != "" && r.Kind == journalAuto && r.Bead == beadID:
-				steps++
-				trackOldest(&oldestStep, r.At)
-				if r.Class >= 6 {
-					applies++
-					trackOldest(&oldestApply, r.At)
-				}
+		if r.Kind == journalCheck && r.Pass && r.Action == "dispatch" {
+			c.dispatches++
+			trackOldestTime(&c.oldestDispatch, r.At)
+			continue
+		}
+		if beadID != "" && r.Kind == journalAuto && r.Bead == beadID {
+			c.steps++
+			trackOldestTime(&c.oldestStep, r.At)
+			if r.Class >= 6 {
+				c.applies++
+				trackOldestTime(&c.oldestApply, r.At)
 			}
 		}
 	}
+	return c
+}
+
+func buildBudgetClock(cfg BudgetConfig, recs []journalRecord, journalErr error, beadID string, now time.Time) BudgetClock {
+	if journalErr != nil {
+		// Fail closed: autonomy check/enforce refuse steps when journal.jsonl
+		// cannot be read, so never advertise synthetic full headroom.
+		bc := BudgetClock{
+			WindowSeconds: int64(budgetWindow / time.Second),
+			Unavailable:   true,
+			Dispatches:    buildUnavailableBudgetBucket(cfg.Dispatches),
+			StepsLimit:    cfg.Steps,
+			AppliesLimit:  cfg.Applies,
+		}
+		if beadID != "" {
+			bc.Bead = beadID
+			sBucket := buildUnavailableBudgetBucket(cfg.Steps)
+			aBucket := buildUnavailableBudgetBucket(cfg.Applies)
+			bc.Steps = &sBucket
+			bc.Applies = &aBucket
+		}
+		return bc
+	}
+	c := countBudgetJournal(recs, beadID, now)
 	bc := BudgetClock{
 		WindowSeconds: int64(budgetWindow / time.Second),
-		Dispatches:    buildBudgetBucket(dispatches, cfg.Dispatches, oldestDispatch, now),
+		Dispatches:    buildBudgetBucket(c.dispatches, cfg.Dispatches, c.oldestDispatch, now),
 		StepsLimit:    cfg.Steps,
 		AppliesLimit:  cfg.Applies,
 	}
 	if beadID != "" {
 		bc.Bead = beadID
-		sBucket := buildBudgetBucket(steps, cfg.Steps, oldestStep, now)
-		aBucket := buildBudgetBucket(applies, cfg.Applies, oldestApply, now)
+		sBucket := buildBudgetBucket(c.steps, cfg.Steps, c.oldestStep, now)
+		aBucket := buildBudgetBucket(c.applies, cfg.Applies, c.oldestApply, now)
 		bc.Steps = &sBucket
 		bc.Applies = &aBucket
 	}
@@ -353,7 +388,7 @@ func loadClockSnapshot(cfg Config, bead *Bead, now time.Time) ClockSnapshot {
 	s, sErr := loadAutonomy()
 	recs, jErr := readJournal(now.Add(-budgetWindow))
 	ds, _ := ActiveDelegations()
-	waits := loadDelegationWaits(ds)
+	waits := loadDelegationWaits(ds, now)
 	return buildClockSnapshot(clockInputs{
 		Cfg:         cfg,
 		Autonomy:    s,
@@ -366,7 +401,24 @@ func loadClockSnapshot(cfg Config, bead *Bead, now time.Time) ClockSnapshot {
 	}, now)
 }
 
+// compactClockSnapshot trims leases and delegations to a bounded preview for
+// compact context JSON so compact payloads stay small before truncation kicks in.
+func compactClockSnapshot(snap ClockSnapshot) ClockSnapshot {
+	const maxCompactItems = 2
+	out := snap
+	if len(out.Leases) > maxCompactItems {
+		out.Leases = slices.Clone(out.Leases[:maxCompactItems])
+	}
+	if len(out.Delegations) > maxCompactItems {
+		out.Delegations = slices.Clone(out.Delegations[:maxCompactItems])
+	}
+	return out
+}
+
 func formatBudgetBucketText(name string, b BudgetBucketClock, suffix string) string {
+	if b.Unavailable {
+		return name + " unavailable"
+	}
 	if b.Unlimited {
 		return name + " unlimited"
 	}
@@ -498,17 +550,34 @@ func formatThreadClocksLine(cfg Config, s autonomyState, sErr error, recs []jour
 	return strings.Join(parts, " · ")
 }
 
+func formatLeaseClockWithUntil(l LeaseClock, includeTarget bool, now time.Time) string {
+	base := formatLeaseClockShort(l, includeTarget)
+	if l.Expired || l.Until.IsZero() {
+		return base
+	}
+	return fmt.Sprintf("%s (until %s)", base, messageClock(l.Until, now))
+}
+
+func formatDelegationWaitWithUntil(d DelegationWaitClock, includeBead, includeState bool, now time.Time) string {
+	base := formatDelegationWaitText(d, includeBead, includeState)
+	if d.Expired || d.Deadline.IsZero() {
+		return base
+	}
+	return fmt.Sprintf("%s (until %s)", base, messageClock(d.Deadline, now))
+}
+
 // formatWorkerClocksHeader builds a compact single-line metadata header for a
-// worker notice. When includeConfigured is false, only active bead-specific
-// clocks (lease TTL or delegation deadline) are emitted; returns "" when none
-// are active.
+// worker notice. Active lease and delegation countdowns include their absolute
+// UTC deadline so delayed outbox delivery never overstates remaining time. When
+// includeConfigured is false, only active bead-specific clocks (lease TTL or
+// delegation deadline) are emitted; returns "" when none are active.
 func formatWorkerClocksHeader(snap ClockSnapshot, includeConfigured bool) string {
 	var parts []string
 	for _, l := range snap.Leases {
-		parts = append(parts, "lease "+formatLeaseClockShort(l, l.Target == "global"))
+		parts = append(parts, "lease "+formatLeaseClockWithUntil(l, l.Target == "global", snap.Now))
 	}
 	for _, d := range snap.Delegations {
-		parts = append(parts, "delegation "+formatDelegationWaitText(d, false, false))
+		parts = append(parts, "delegation "+formatDelegationWaitWithUntil(d, false, false, snap.Now))
 	}
 	if includeConfigured {
 		var budgetParts []string

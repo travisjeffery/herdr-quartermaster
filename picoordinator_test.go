@@ -306,14 +306,21 @@ func TestPiCoordinatorWakeupHeaderClocks(t *testing.T) {
 	}
 
 	st := TickerState{}
+	loadsBefore := autonomyLoadCount.Load()
 	got := ticker.nudgePiCoordinator(&st, coord, now)
 	if got == nil {
 		t.Fatal("nudgePiCoordinator returned nil")
 	}
-	// Preserve the no-arbitrary-text security invariant on the inbox socket.
+	// Preserve the no-arbitrary-text security invariant on the inbox socket and
+	// avoid wasted per-tick clock/autonomy disk scans during inbox nudges/polls.
 	if seenReq.Op != "inbox" || seenReq.Text != "" {
 		t.Fatalf("inbox socket request violated watermark-only invariant: %+v", seenReq)
 	}
+	if delta := autonomyLoadCount.Load() - loadsBefore; delta != 0 {
+		t.Fatalf("nudgePiCoordinator triggered %d loadAutonomy calls, want 0", delta)
+	}
+
+	clocksLine := coordinatorWakeupClocksHeader(ticker.cfg, now)
 	for _, want := range []string{
 		clocksHeaderTag + " ",
 		"lease L8 task-1 expires in 1h42m",
@@ -321,8 +328,8 @@ func TestPiCoordinatorWakeupHeaderClocks(t *testing.T) {
 		"dispatches 4/5 left/hr (next in 50m)",
 		"verifier 18m/run",
 	} {
-		if !strings.Contains(got.Clocks, want) {
-			t.Errorf("status.Clocks missing %q: %q", want, got.Clocks)
+		if !strings.Contains(clocksLine, want) {
+			t.Errorf("coordinatorWakeupClocksHeader missing %q: %q", want, clocksLine)
 		}
 	}
 
@@ -335,9 +342,9 @@ func TestPiCoordinatorWakeupHeaderClocks(t *testing.T) {
 		wrapped := formatCoordinatorWakeupHeader(raw, ticker.cfg, now)
 		rawFirst := strings.SplitN(raw, "\n", 2)[0]
 		lines := strings.Split(wrapped, "\n")
-		if len(lines) < 2 || lines[0] != rawFirst || lines[1] != got.Clocks {
+		if len(lines) < 2 || lines[0] != rawFirst || lines[1] != clocksLine {
 			t.Fatalf("formatCoordinatorWakeupHeader broke prefix:\nline0=%q (want %q)\nline1=%q (want %q)",
-				lines[0], rawFirst, lines[1], got.Clocks)
+				lines[0], rawFirst, lines[1], clocksLine)
 		}
 	}
 }

@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -114,6 +116,23 @@ func TestBuildClockSnapshotLeaseTTLs(t *testing.T) {
 		t.Errorf("leased bead = %+v, want task-1 12m", leasedSnap.Leases)
 	}
 
+	// Bead without an own-level label follows AutonomyConfig.level: ignores a
+	// stray per-bead lease entry and uses the global lease (or none if no global lease).
+	strayNoOwn := Bead{ID: "task-1"}
+	straySnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: state, Bead: &strayNoOwn}, now)
+	if len(straySnap.Leases) != 1 || straySnap.Leases[0].Target != "global" || straySnap.Leases[0].Remaining != "1h42m" {
+		t.Errorf("bead without ownLevel with stray per-bead lease = %+v, want global 1h42m", straySnap.Leases)
+	}
+	onlyPerBead := autonomyState{
+		Leases: map[string]autonomyLease{
+			"task-1": {Level: 9, Until: now.Add(12 * time.Minute)},
+		},
+	}
+	noGlobalSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: onlyPerBead, Bead: &strayNoOwn}, now)
+	if len(noGlobalSnap.Leases) != 0 {
+		t.Errorf("bead without ownLevel matched per-bead lease without global lease: %+v", noGlobalSnap.Leases)
+	}
+
 	// Corrupt autonomy state fails safe with zero leases.
 	errSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: state, AutonomyErr: errors.New("corrupt")}, now)
 	if len(errSnap.Leases) != 0 {
@@ -132,16 +151,20 @@ func TestBuildClockSnapshotDelegationWaits(t *testing.T) {
 		{ID: "dlg-333333333333", Bead: "task-1", State: DelegationDone, Terminal: true, Deadline: &dl8},
 		{ID: "dlg-444444444444", Bead: "task-3", State: DelegationRunning, Deadline: &dlPast},
 		{ID: "dlg-555555555555", Bead: "task-4", State: DelegationQueued}, // no wait or deadline
+		{ID: "dlg-666666666666", Bead: "task-5", State: DelegationRunning, Deadline: &dl45},
+		{ID: "dlg-777777777777", Bead: "task-6", State: DelegationQueued},
 	}
 	waits := map[string]delegationWaitState{
-		"dlg-111111111111": {Deadline: dl8},                       // earlier than persisted 45m deadline
-		"dlg-222222222222": {Deadline: now.Add(25 * time.Minute)}, // live --wait only
-		"dlg-333333333333": {Deadline: now.Add(2 * time.Minute)},  // terminal: ignored
+		"dlg-111111111111": {Deadline: dl8},                        // earlier than persisted 45m deadline
+		"dlg-222222222222": {Deadline: now.Add(25 * time.Minute)},  // live --wait only
+		"dlg-333333333333": {Deadline: now.Add(2 * time.Minute)},   // terminal: ignored
+		"dlg-666666666666": {Deadline: now.Add(-10 * time.Minute)}, // expired wait sidecar: falls back to persisted 45m deadline
+		"dlg-777777777777": {Deadline: now.Add(-10 * time.Minute)}, // expired wait sidecar with no persisted deadline: omitted
 	}
 
 	snap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Delegations: ds, WaitByID: waits}, now)
-	if len(snap.Delegations) != 3 {
-		t.Fatalf("delegation clocks len = %d, want 3: %+v", len(snap.Delegations), snap.Delegations)
+	if len(snap.Delegations) != 4 {
+		t.Fatalf("delegation clocks len = %d, want 4: %+v", len(snap.Delegations), snap.Delegations)
 	}
 	if snap.Delegations[0].ID != "dlg-111111111111" || snap.Delegations[0].Source != "wait" || snap.Delegations[0].Remaining != "8m" || snap.Delegations[0].Expired {
 		t.Errorf("delegation[0] = %+v, want dlg-111111111111 wait 8m", snap.Delegations[0])
@@ -149,8 +172,11 @@ func TestBuildClockSnapshotDelegationWaits(t *testing.T) {
 	if snap.Delegations[1].ID != "dlg-222222222222" || snap.Delegations[1].Source != "wait" || snap.Delegations[1].Remaining != "25m" {
 		t.Errorf("delegation[1] = %+v, want dlg-222222222222 wait 25m", snap.Delegations[1])
 	}
-	if snap.Delegations[2].ID != "dlg-444444444444" || snap.Delegations[2].Source != "deadline" || !snap.Delegations[2].Expired || snap.Delegations[2].Remaining != "expired" {
-		t.Errorf("delegation[2] = %+v, want dlg-444444444444 expired", snap.Delegations[2])
+	if snap.Delegations[2].ID != "dlg-666666666666" || snap.Delegations[2].Source != "deadline" || snap.Delegations[2].Remaining != "45m" || snap.Delegations[2].Expired {
+		t.Errorf("delegation[2] = %+v, want dlg-666666666666 persisted deadline 45m", snap.Delegations[2])
+	}
+	if snap.Delegations[3].ID != "dlg-444444444444" || snap.Delegations[3].Source != "deadline" || !snap.Delegations[3].Expired || snap.Delegations[3].Remaining != "expired" {
+		t.Errorf("delegation[3] = %+v, want dlg-444444444444 expired", snap.Delegations[3])
 	}
 
 	// Bead-scoped snapshot includes only delegations for that bead.
@@ -348,5 +374,115 @@ func TestLoadClockSnapshotEndToEnd(t *testing.T) {
 	}
 	if roundTrip.Verifier.Timeout != "20m" || roundTrip.Budget.Dispatches.Used != 1 || *roundTrip.Budget.Dispatches.Remaining != 4 {
 		t.Errorf("verifier/budget = %+v / %+v", roundTrip.Verifier, roundTrip.Budget)
+	}
+}
+
+func TestBuildClockSnapshotBudgetFailsClosedOnJournalError(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	cfg := defaultConfig()
+	cfg.Autonomy.Budget = BudgetConfig{Steps: 10, Applies: 2, Dispatches: 5}
+	b := Bead{ID: "task-1"}
+
+	snap := buildClockSnapshot(clockInputs{
+		Cfg:        cfg,
+		JournalErr: errors.New("read journal: permission denied"),
+		Bead:       &b,
+	}, now)
+	if !snap.Budget.Unavailable {
+		t.Fatalf("Budget.Unavailable = false, want true: %+v", snap.Budget)
+	}
+	if !snap.Budget.Dispatches.Unavailable || snap.Budget.Dispatches.Remaining != nil {
+		t.Fatalf("Dispatches = %+v, want Unavailable=true Remaining=nil", snap.Budget.Dispatches)
+	}
+	if snap.Budget.Steps == nil || !snap.Budget.Steps.Unavailable || snap.Budget.Steps.Remaining != nil {
+		t.Fatalf("Steps = %+v, want Unavailable=true Remaining=nil", snap.Budget.Steps)
+	}
+	if snap.Budget.Applies == nil || !snap.Budget.Applies.Unavailable || snap.Budget.Applies.Remaining != nil {
+		t.Fatalf("Applies = %+v, want Unavailable=true Remaining=nil", snap.Budget.Applies)
+	}
+
+	// Rendered context text and wakeup headers must never falsely advertise full headroom.
+	for name, out := range map[string]string{
+		"context full":    renderContextClocksText(snap, false),
+		"context compact": renderContextClocksText(snap, true),
+		"worker header":   formatWorkerClocksHeader(snap, true),
+		"coord header":    formatCoordinatorClocksHeader(snap),
+	} {
+		if !strings.Contains(out, "unavailable") {
+			t.Errorf("%s missing unavailable marker: %q", name, out)
+		}
+		if strings.Contains(out, "left") {
+			t.Errorf("%s falsely advertised budget headroom on journal error: %q", name, out)
+		}
+	}
+
+	// End-to-end: an overlong (>1 MiB) journal line causes readJournal to return
+	// bufio.ErrTooLong, and loadClockSnapshot must fail closed as unavailable.
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(journalPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	overlong := strings.Repeat("x", 1024*1024+32) + "\n"
+	if err := os.WriteFile(journalPath(), []byte(overlong), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live := loadClockSnapshot(cfg, &b, now)
+	if !live.Budget.Unavailable || !live.Budget.Dispatches.Unavailable || live.Budget.Dispatches.Remaining != nil ||
+		live.Budget.Steps == nil || !live.Budget.Steps.Unavailable || live.Budget.Steps.Remaining != nil {
+		t.Fatalf("loadClockSnapshot on overlong journal did not fail closed: %+v", live.Budget)
+	}
+}
+
+func TestCompactClockSnapshotAndWorkerHeaderUntil(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	dl1 := now.Add(5 * time.Minute)
+	dl2 := now.Add(15 * time.Minute)
+	dl3 := now.Add(25 * time.Minute)
+	snap := buildClockSnapshot(clockInputs{
+		Cfg: defaultConfig(),
+		Autonomy: autonomyState{
+			Leases: map[string]autonomyLease{
+				"b-1": {Level: 8, Until: now.Add(10 * time.Minute)},
+				"b-2": {Level: 8, Until: now.Add(20 * time.Minute)},
+				"b-3": {Level: 8, Until: now.Add(30 * time.Minute)},
+			},
+		},
+		Delegations: []Delegation{
+			{ID: "dlg-111111111111", Bead: "b-1", State: DelegationRunning, Deadline: &dl1},
+			{ID: "dlg-222222222222", Bead: "b-2", State: DelegationRunning, Deadline: &dl2},
+			{ID: "dlg-333333333333", Bead: "b-3", State: DelegationRunning, Deadline: &dl3},
+		},
+	}, now)
+	comp := compactClockSnapshot(snap)
+	if len(comp.Leases) != 2 || comp.Leases[0].Target != "b-1" || comp.Leases[1].Target != "b-2" {
+		t.Fatalf("compactClockSnapshot leases = %+v, want [b-1 b-2]", comp.Leases)
+	}
+	if len(comp.Delegations) != 2 || comp.Delegations[0].ID != "dlg-111111111111" || comp.Delegations[1].ID != "dlg-222222222222" {
+		t.Fatalf("compactClockSnapshot delegations = %+v, want first 2", comp.Delegations)
+	}
+
+	// Worker headers include absolute UTC until timestamps so delayed outbox
+	// delivery cannot overstate remaining TTL.
+	b := Bead{ID: "b-1", Labels: []string{"autonomy:8"}}
+	beadSnap := buildClockSnapshot(clockInputs{
+		Cfg: defaultConfig(),
+		Autonomy: autonomyState{
+			Leases: map[string]autonomyLease{
+				"b-1": {Level: 8, Until: now.Add(24 * time.Hour)},
+			},
+		},
+		Delegations: []Delegation{
+			{ID: "dlg-111111111111", Bead: "b-1", State: DelegationRunning, Deadline: &dl1},
+		},
+		Bead: &b,
+	}, now)
+	hdr := formatWorkerClocksHeader(beadSnap, false)
+	for _, want := range []string{
+		"lease L8 expires in 1d (until 2026-12-10 15:00Z)",
+		"delegation dlg-111111111111 deadline 5m (until 15:05Z)",
+	} {
+		if !strings.Contains(hdr, want) {
+			t.Errorf("worker header missing %q: %q", want, hdr)
+		}
 	}
 }
