@@ -49,35 +49,33 @@ func briefWithForge(b Bead, branch, path, linear, instructions string, useGitHub
 	var s strings.Builder
 	fmt.Fprintf(&s, "You are the quartermaster worker for bead %s: %s\n", b.ID, b.Title)
 	fmt.Fprintf(&s, "It is already claimed for you. Worktree %s on branch %s.\n", path, branch)
-	fmt.Fprintf(&s, "Start with `bd prime` unless its output (\"Beads Workflow Context\") is already in your context from a session hook, then `bd show %s`.\n\n", b.ID)
-	s.WriteString("How this thread reports (the quartermaster ticker and coordinator read these, not your chat):\n")
+	fmt.Fprintf(&s, "Start with `bd prime` (skip if already injected by a session hook), then `bd show %s`.\n\n", b.ID)
+	s.WriteString("Reporting (ticker and coordinator read bead state, not your chat):\n")
 	s.WriteString("- Keep the bead current with `bd note`: findings, decisions, blockers.\n")
 	if useGitHub {
-		s.WriteString("- When you open a PR, `bd note " + b.ID + " \"PR: <url>\"` so the ticker follows it. It will prompt you when checks fail, review feedback lands, or it merges.\n")
-		s.WriteString("- Turn on auto-merge for every non-draft PR you open, and for a draft when you mark it ready, on repositories where GitHub requires an approving review on the base branch, once `quartermaster autonomy check " + b.ID + " --action merge` passes: `gh pr merge <url> --auto --squash`. Do not arm `--auto` when the base branch requires no approving review: `--auto` can merge immediately without approval, and the executor refuses it there. For a direct merge (`gh pr merge <url> --squash --match-head-commit <sha>`), first require your own task-associated PR, an independent approval of the exact current head within 7 days from a write-capable reviewer (human or app), complete review/thread evidence with every thread resolved (including outdated threads), no changes requested, required reviews/checks satisfied and no pending checks, and then run `quartermaster autonomy check " + b.ID + " --action merge`; never use `--admin`. If the check fails, leave merging to the user. Leave auto-merge off on drafts and on a PR that needs a human decision; turn it off (`gh pr merge <url> --disable-auto`) if a PR comes to need one. If the repo refuses (auto-merge not allowed), note that on the bead and carry on; never retry through a bypass.\n")
+		s.WriteString("- After opening a PR, run `bd note " + b.ID + " \"PR: <url>\"` so the ticker tracks checks, reviews, and merge.\n")
+		s.WriteString("- Auto-merge: on non-draft PRs where the base branch requires an approving review, arm `gh pr merge <url> --auto --squash` once `quartermaster autonomy check " + b.ID + " --action merge` passes. Do not arm `--auto` when the base branch requires no approving review. Leave auto-merge off on drafts or PRs needing a human decision (`gh pr merge <url> --disable-auto` if needed); if disallowed, note that on the bead and carry on. Direct merge (`gh pr merge <url> --squash --match-head-commit <sha>`): require your own PR, an independent approval of the exact current head within 7 days, all threads resolved (including outdated), no changes requested, and green checks with none pending, and then run `quartermaster autonomy check " + b.ID + " --action merge`; never use `--admin`. If the check fails, leave merging to the user.\n")
 	} else {
 		branchTarget := "your branch"
 		if branch != "" {
 			branchTarget = "branch `" + branch + "`"
 		}
-		s.WriteString("- This repository is not using GitHub forge automation: push commits on " + branchTarget + " (once `quartermaster autonomy check " + b.ID + " --class 2` passes) and record your branch, commit SHA, or change-review URL in `bd note " + b.ID + "`.\n")
-		s.WriteString("- Before merging or integrating your branch into the target branch, verify tests and required reviews on the current commit, then run `quartermaster autonomy check " + b.ID + " --action merge`. If the check fails or review is required, stop and leave merging to the user.\n")
+		s.WriteString("- This repository is not using GitHub forge automation: push on " + branchTarget + " after `quartermaster autonomy check " + b.ID + " --class 2` passes, and record branch, SHA, or review URL in `bd note " + b.ID + "`.\n")
+		s.WriteString("- Before merging into the target branch, verify tests and required reviews on the current commit, then run `quartermaster autonomy check " + b.ID + " --action merge`; if it fails or review is required, leave merging to the user.\n")
 	}
-	s.WriteString("- Do not stop at `needs_me` for routine choices that pass `quartermaster autonomy check`: follow your recommendation, note `AUTO:`, and keep going. Stop at `needs_me` only when the step exceeds your level, requires human-only input (`RUN:`, taste/voice, external people, conflicting/missing evidence), or is `CRITICAL:`. When you do need a human decision: put the exact question and options in a note, run `bd update " + b.ID + " --status needs_me`, and stop. When the decision has enumerated options, write that note as `QUESTION: <question> Recommendation: <n> — <why>`, then `OPTIONS:`, then one `<n>. <option>` line each, then `CLASS: <n> — <step>` (one multi-line note): the user can then answer it by tapping a link, which notes `NEEDS_ME ANSWERED: ...` on the bead, returns it to in_progress, and prompts you with the answer. Free text still works when the options aren't enumerable. When the user answers you, directly in this pane or otherwise, run `bd update " + b.ID + " --status in_progress` first.\n")
-	s.WriteString("- If a step needs the user to run a command themselves (a permission or classifier denial, an interactive login, a production change they must make): `bd note " + b.ID + " \"RUN: <exact command>\"`, a one-line note of why, `bd update " + b.ID + " --status needs_me`, and stop. Once they report the result, record it with `bd note " + b.ID + " \"RAN: <command> → <result>\"` before anything else, then continue and `bd update " + b.ID + " --status in_progress`.\n")
+	s.WriteString("- Human decisions (when stopped per Autonomy below): note the question and run `bd update " + b.ID + " --status needs_me`, then stop. For enumerable options, use one multi-line note: `QUESTION: <question> Recommendation: <n> — <why>`, `OPTIONS:` (`<n>. <option>` lines), `CLASS: <n> — <step>` (tappable; answers note `NEEDS_ME ANSWERED: ...`). Free text still works. When the user answers you, directly in this pane or otherwise, run `bd update " + b.ID + " --status in_progress` first.\n")
+	s.WriteString("- Human-only commands (denials, logins, prod steps): `bd note " + b.ID + " \"RUN: <exact command>\"` plus why, `bd update " + b.ID + " --status needs_me`, and stop. On return, note `RAN: <command> → <result>` and run `bd update " + b.ID + " --status in_progress`.\n")
 	if useGitHub {
-		s.WriteString("- Don't close the bead before the PR merges; after it merges, verify and `quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how it was verified>\"`. Close only that way, never with `bd close`.\n")
-		s.WriteString("- If steps remain after the merge (a deploy dispatch, canary, provision, rollout), `bd label add " + b.ID + " rolling-out` and note each Actions run URL so the ticker follows it. Keep the label until the rollout is finished and verified, then close as above; close removes it.\n")
-		s.WriteString("- A bead labelled rolling-out, with Actions runs noted, or with no PR doesn't close on your word: close first runs a read-only verifier that checks the bead's \"## Acceptance\" criteria against live evidence. A fail prints the failing criteria and leaves the bead with you: fix what they name and run close again. After 2 failed rounds it sets the bead to needs_me for the user with both sides' evidence; stop then. A bead whose work ends at a merged PR closes without a verifier.\n")
+		s.WriteString("- Close only after merge and verification via `quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how verified>\"` (never `bd close`). If post-merge work remains, `bd label add " + b.ID + " rolling-out` and note each Actions run URL; closing clears the label on pass.\n")
+		s.WriteString("- Beads labelled `rolling-out`, with Actions runs noted, or with no PR run a read-only verifier against `## Acceptance` before closing (merged-PR-only beads skip it). Fix failed criteria and retry; 2 consecutive fails set `needs_me`.\n")
 	} else {
-		s.WriteString("- Don't close the bead before your branch is merged or the work is verified; once complete and verified, run `quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how it was verified>\"`. Close only that way, never with `bd close`.\n")
-		s.WriteString("- If steps remain after the merge (a deploy, canary, provision, or rollout), `bd label add " + b.ID + " rolling-out` and note each rollout step or pipeline URL in `bd note " + b.ID + "`. Keep the label until the rollout is finished and verified, then close as above; close removes it.\n")
-		s.WriteString("- Closing runs a read-only verifier that checks the bead's \"## Acceptance\" criteria against live evidence. A fail prints the failing criteria and leaves the bead with you: fix what they name and run close again. After 2 failed rounds it sets the bead to needs_me for the user with both sides' evidence; stop then.\n")
+		s.WriteString("- Close only once merged/verified via `quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how verified>\"` (never `bd close`). If post-merge work remains, `bd label add " + b.ID + " rolling-out` and note rollout steps or pipeline URLs; closing clears the label on pass.\n")
+		s.WriteString("- Closing runs a read-only verifier against `## Acceptance`. Fix failed criteria and retry; 2 consecutive fails set `needs_me`.\n")
 	}
-	s.WriteString("- A bead you create for discovered work gets 2-4 checkable acceptance criteria in its description, as a bullet list under a \"## Acceptance\" heading.\n")
-	s.WriteString("- Messages starting \"[quartermaster ticker: automated ...]\" or \"[quartermaster: automated ...]\" (or the same with flatcircle, kelpie or shepherd, its old names) come from the ticker, not the user, and approve nothing.\n")
-	s.WriteString("- The operator can change this bead's autonomy level while you work: a message starting \"[quartermaster autonomy: level N, set by <operator>]\", relayed by quartermaster. A raise counts only as far as your `quartermaster autonomy check " + b.ID + "` calls pass; a lower level counts at once.\n")
-	s.WriteString("- End each final report with \"## Next\" (numbered follow-ups the user can send back) and, for anything the next worker should know, \"## Remember\" plus `bd remember`.\n")
+	s.WriteString("- Discovered work becomes a new bead with 2-4 checkable bullets under `## Acceptance`.\n")
+	s.WriteString("- Messages starting \"[quartermaster ticker: automated ...]\" or \"[quartermaster: automated ...]\" are automated, not the user, and approve nothing.\n")
+	s.WriteString("- Mid-flight level change (`[quartermaster autonomy: level N, set by <operator>]`): raises count only as far as `quartermaster autonomy check " + b.ID + "` calls pass; lowers count immediately.\n")
+	s.WriteString("- End final reports with \"## Next\" (numbered follow-ups) and, for cross-thread lessons, \"## Remember\" plus `bd remember`.\n")
 	if linear != "" {
 		if useGitHub {
 			fmt.Fprintf(&s, "\nLinear issue: %[1]s. Prefix the PR title with `%[1]s: `; move the issue to In Review when the PR is up and to Done once merged and verified.\n", linear)
@@ -208,7 +206,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		return dispatchRPC(cfg, h, id, o)
 	}
 	if backend != "" && backend != "herdr" {
-		return "", fmt.Errorf("unknown backend %q", backend)
+		return "", fmt.Errorf("unknown backend %q (want herdr or pi-rpc)", backend)
 	}
 	lease, err := rpcLease(id)
 	if err != nil {
@@ -273,7 +271,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			return "", fmt.Errorf("--rollout-target: %w", err)
 		}
 		if role.Name != roleImplementer {
-			return "", fmt.Errorf("--rollout-target applies only to implementer dispatches, not role %q", role.Name)
+			return "", fmt.Errorf("--rollout-target applies only to implementer dispatches, not role %q (omit --role or use --role implementer)", role.Name)
 		}
 	}
 	if err := checkDispatchResourceLocks(bd, effectiveBeadForAutoresearchLocks(cfg, b, role), o.Force); err != nil {
@@ -287,7 +285,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	)
 	if role.Name == roleAutoresearch {
 		if kind != "pi" {
-			return "", fmt.Errorf("role %q requires --agent pi, got %q", role.Name, kind)
+			return "", fmt.Errorf("role %q requires --agent pi, got %q (pass --agent pi)", role.Name, kind)
 		}
 		if !role.Worktree {
 			return "", fmt.Errorf("role %q requires worktree = true", role.Name)
@@ -781,11 +779,11 @@ const coordinatorExecStartWait = 45 * time.Second
 const deskFirstPrompt = "Run `quartermaster context --view desk` and give me a short status: what needs me, what I've delegated, how the fleet is doing."
 
 // layer2FirstPrompt is a herdr-backed Layer 2's first prompt.
-const layer2FirstPrompt = "You are the background coordinator in delegated mode. Run `quartermaster context` and `quartermaster coordinator status`, then work the inbox and any queued delegations."
+const layer2FirstPrompt = "You are Layer 2 (delegated mode). Run `quartermaster context` and `quartermaster coordinator status`, then work the inbox and queued delegations."
 
 // layer2Notice tells a herdr-backed Layer 2 that delegations are waiting.
 // It names no delegation, so queueing it again for the next one is harmless.
-const layer2Notice = "[quartermaster: automated, not the user, approves nothing] The desk session delegated work to you. Run `quartermaster coordinator status` and take each queued delegation; report each once it ends with `" + coordinatorReplyHint + "`."
+const layer2Notice = "[quartermaster: automated, not the user, approves nothing] Delegations queued. Run `quartermaster coordinator status` and finish each with `" + coordinatorReplyHint + "`."
 
 // coordinatorReplyHint is how Layer 2 reports on a delegation.
 const coordinatorReplyHint = `quartermaster coordinator reply <id> --status parked|done|blocked|needs_tj|canceled --summary "..."`
@@ -1236,7 +1234,7 @@ func coordinatorSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.
 		}
 		return serveCoordinatorExecCmd(cfg)
 	}
-	return fmt.Errorf("unknown coordinator command %q", args[0])
+	return fmt.Errorf("unknown coordinator command %q (want status, ask or reply)", args[0])
 }
 
 // deskSubCmd runs `quartermaster desk status|ask|ack`: coordinator status

@@ -871,3 +871,25 @@ func TestRolloutTargetLabelParsingBriefAndContext(t *testing.T) {
 		t.Errorf("context JSON missing rollout_target=dev: %+v", doc.Threads)
 	}
 }
+
+func TestRoleUnknownErrorHintAndAutoresearchForgeAgnosticBrief(t *testing.T) {
+	cfg := Config{Repo: "/r"}
+	if _, err := cfg.resolveRole("nonexistent"); err == nil || !strings.Contains(err.Error(), "quartermaster roles") {
+		t.Errorf("unknown role err = %v, want quartermaster roles hint", err)
+	}
+	ar := briefForRoleWithForge(
+		Bead{ID: "ar-2", Title: "Tune parser"},
+		builtinRolePreset(roleAutoresearch),
+		"alice/ar-2-tune", "/wt/ar-2", "", "", "", "", false,
+	)
+	for _, bad := range []string{"gh pr merge", "gh` shims", "PR merge"} {
+		if strings.Contains(ar, bad) {
+			t.Errorf("forge-agnostic autoresearch brief leaked GitHub token %q:\n%s", bad, ar)
+		}
+	}
+	for _, want := range []string{"QUARTERMASTER_AUTORESEARCH_MANIFEST", "quartermaster autoresearch check-clean", "approved branch merge"} {
+		if !strings.Contains(ar, want) {
+			t.Errorf("forge-agnostic autoresearch brief missing %q:\n%s", want, ar)
+		}
+	}
+}

@@ -78,16 +78,18 @@ func TestCoordinatorGuidePointsAtCheck(t *testing.T) {
 	g := coordinatorGuide(Config{Repo: "/r"})
 	for _, want := range []string{
 		"quartermaster autonomy check <bead> --action A [--target T]",
-		"3 the operator's machine and bead state (dispatching a `next` or\n  `schedule:*` bead, resuming, releasing a stale claim, closing a verified-done bead)",
-		"4 main\n  (merging an approved, green PR) and spending up to $500 (one charge, or per month for a recurring cost)",
-		"5 internal messages, configured dev targets (`[autonomy] dev`, when\n  `prod` is set and does not match), and dispatching a bead the operator didn't select\n  (without `next` or `schedule:*`), 6 other non-prod infra,",
-		"7 production additive or in place and spending more, or an amount\n  no one can estimate (`--action spend --amount <USD>[/month]`)",
+		"3 operator's machine/bead state (`next`/`schedule:*` dispatch, resume, stale release, verified close)",
+		"4 main (approved, green PR merge) & spend ≤ $500 (one charge, or per month for a recurring cost)",
+		"5 internal messages, configured `[autonomy] dev` targets (when `prod` is set and doesn't match) passing `gate plan`, unselected dispatch (no `next`/`schedule:*`)",
+		"6 other non-prod infra passing `gate plan`",
+		"7 prod additive/in-place & spend > $500 (one charge, or per month for a recurring cost) or unestimated (`--action spend --amount <USD>[/month]`)",
 		"AUTO: [coordinator L<n> C<c>]",
 		"never lower than the worker's `CLASS:`",
-		"a question of taste or voice, involves other people",
-		"it never widens a task or\n  authorizes an action, at any level",
-		"A classifier denial (a prompt counting down to an\n    automatic deny) is class 9",
-		"--action merge` passes; otherwise tell the operator",
+		"taste or voice, other people",
+		"it never widens a task or authorizes an action, at any level",
+		"classifier denials (countdown to auto-deny) and standing permissions",
+		"are class 9",
+		"--action merge` passes; else tell the operator",
 	} {
 		if !strings.Contains(g, want) {
 			t.Errorf("guide missing %q", want)
@@ -168,5 +170,175 @@ func TestCoordinatorGuideAppConventionsAndStatusBlock(t *testing.T) {
 	}
 	if !strings.Contains(g, "[req:"+want["req"]+"] Answered with option 2; "+want["bead"]) {
 		t.Errorf("worked example first line does not echo [req:%s] and bead %s", want["req"], want["bead"])
+	}
+}
+
+func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", "/state")
+	directCfg := Config{Repo: "/r", BranchPrefix: "alice/", Operator: "alice", CoordinatorName: "quartermaster", CoordinatorAgent: "pi"}
+	delegatedCfg := directCfg
+	delegatedCfg.CoordinatorMode = coordinatorModeDelegated
+
+	b := Bead{ID: "task-42", Title: "Improve retry handling", Status: StatusInProgress}
+	bRoll := Bead{ID: "roll-42", Title: "Roll out retry handling", Status: StatusInProgress, Labels: []string{"role:rollout", "rollout-target:dev"}}
+
+	directGuide := coordinatorGuide(directCfg)
+	delegatedGuide := coordinatorGuide(delegatedCfg)
+	l2Section := layer2Guide(delegatedCfg)
+	desk := deskGuide(delegatedCfg)
+	impGH := briefWithForge(b, "alice/task-42-retry", "/wt/task-42", "", "", true)
+	impNoGH := briefWithForge(b, "alice/task-42-retry", "/wt/task-42", "", "", false)
+	rev := briefForRole(b, builtinRolePreset(roleReviewer), "", "/state/roles/task-42", "/r", "", "", "")
+	inv := briefForRole(b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-42", "/r", "", "", "")
+	roll := briefForRole(bRoll, builtinRolePreset(roleRollout), "", "/state/roles/roll-42", "/r", "", "", "")
+	ar := briefForRole(b, builtinRolePreset(roleAutoresearch), "alice/task-42-opt", "/wt/task-42", "", "", "", "")
+
+	noLinearDial := strings.ReplaceAll(dialBrief(b.ID), " When the bead has an issue in Linear, comment there for a decision, an apply or a merge.", "")
+	// Size budgets guard against re-bloating generated prompts.
+	budgets := []struct {
+		name     string
+		text     string
+		maxBytes int
+	}{
+		{"coordinatorGuide(direct)", directGuide, 12500},
+		{"coordinatorGuide(delegated)", delegatedGuide, 10800},
+		{"layer2Guide", l2Section, 2000},
+		{"coordinatorAppGuide", coordinatorAppGuide, 3400},
+		{"deskGuide", desk, 2500},
+		{"brief(github=true) body", strings.TrimSuffix(impGH, noLinearDial), 3500},
+		{"brief(github=false) body", strings.TrimSuffix(impNoGH, forgeAgnosticDialBrief(noLinearDial, b.ID)), 3200},
+		{"reviewerBrief", rev, 5000},
+		{"investigatorBrief", inv, 4200},
+		{"rolloutBrief(target=dev)", roll, 5000},
+		{"autoresearchBrief", ar, 4800},
+		{"deskFirstPrompt", deskFirstPrompt, 160},
+		{"layer2FirstPrompt", layer2FirstPrompt, 160},
+		{"layer2Notice", layer2Notice, 280},
+	}
+	for _, tc := range budgets {
+		t.Logf("%-28s %6d / %6d bytes (%d words)", tc.name, len(tc.text), tc.maxBytes, len(strings.Fields(tc.text)))
+		if len(tc.text) > tc.maxBytes {
+			t.Errorf("%s grew to %d bytes, exceeding budget %d", tc.name, len(tc.text), tc.maxBytes)
+		}
+	}
+
+	// Legacy predecessor aliases and superseded historical prose stay out of all generated prompts.
+	allPrompts := map[string]string{
+		"coordinatorGuide(direct)":    directGuide,
+		"coordinatorGuide(delegated)": delegatedGuide,
+		"deskGuide":                   desk,
+		"brief(github=true)":          impGH,
+		"brief(github=false)":         impNoGH,
+		"reviewerBrief":               rev,
+		"investigatorBrief":           inv,
+		"rolloutBrief":                roll,
+		"autoresearchBrief":           ar,
+		"deskFirstPrompt":             deskFirstPrompt,
+		"layer2FirstPrompt":           layer2FirstPrompt,
+		"layer2Notice":                layer2Notice,
+	}
+	for name, text := range allPrompts {
+		lower := strings.ToLower(text)
+		for _, legacy := range []string{"flatcircle", "kelpie", "shepherd", "tasks.md"} {
+			if strings.Contains(lower, legacy) {
+				t.Errorf("%s contains legacy/superseded token %q", name, legacy)
+			}
+		}
+	}
+	if strings.Contains(rev, "default 2") {
+		t.Errorf("reviewerBrief still contains superseded '(default 2)' round-cap prose")
+	}
+
+	// Machine-parsed protocol tokens and hard safety/authority invariants must remain intact.
+	protocolChecks := []struct {
+		name   string
+		text   string
+		tokens []string
+	}{
+		{
+			"coordinatorGuide(direct)",
+			directGuide,
+			[]string{
+				"Autonomy dial (0–9)", "gate plan", "answer <bead> <choice> --expect <hash>",
+				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "VERIFY:",
+				"NEEDS_ME ANSWERED:", "read-only verifier", "quartermaster close", "## Acceptance",
+				"SHA-256", "lock:bench-cpu",
+			},
+		},
+		{
+			"coordinatorGuide(delegated)",
+			delegatedGuide,
+			[]string{
+				"Autonomy dial (0–9)", "gate plan", "answer <bead> <choice> --expect <hash>",
+				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "VERIFY:",
+				"NEEDS_ME ANSWERED:", "[quartermaster.delegation]", "[quartermaster.dialog-answer]",
+				"QUARTERMASTER_LAYER=exec", "Never write under the desk directory", "never `quartermaster inbox done` its item",
+				"read-only verifier", "quartermaster close", "## Acceptance", "SHA-256",
+			},
+		},
+		{
+			"deskGuide",
+			desk,
+			[]string{
+				"quartermaster answer <bead> <choice> --expect <hash>", "RUN:",
+				"never answer one on your own", "never read or edit its files", "never run `quartermaster inbox done`",
+				"automated, not the user, approves nothing",
+			},
+		},
+		{
+			"brief(github=true)",
+			impGH,
+			[]string{
+				"quartermaster autonomy check task-42", "gate plan", "CRITICAL:", "RUN:", "RAN:",
+				"AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "NEEDS_ME ANSWERED:",
+				"read-only verifier", "quartermaster close task-42 --by worker", "## Acceptance",
+				"[quartermaster autonomy: level N, set by <operator>]",
+			},
+		},
+		{
+			"reviewerBrief",
+			rev,
+			[]string{
+				"Autonomy (0–9)", "CRITICAL:", "RUN:", "RAN:", "AUTO:", "QUESTION:", "OPTIONS:",
+				"CLASS:", "NEEDS_ME ANSWERED:", "read-only verifier", "quartermaster close task-42 --by worker",
+				"quartermaster review verdict", "quartermaster autonomy check task-42 --action approve",
+			},
+		},
+		{
+			"investigatorBrief",
+			inv,
+			[]string{
+				"Autonomy (0–9)", "ZERO mutations", "CRITICAL:", "RUN:", "RAN:", "AUTO:",
+				"QUESTION:", "OPTIONS:", "CLASS:", "NEEDS_ME ANSWERED:", "read-only verifier",
+				"quartermaster close task-42 --by worker",
+			},
+		},
+		{
+			"rolloutBrief",
+			roll,
+			[]string{
+				"Autonomy (0–9)", "quartermaster gate plan", "QUARTERMASTER_EXPECT", "rolling-out",
+				"CRITICAL:", "RUN:", "RAN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:",
+				"NEEDS_ME ANSWERED:", "read-only verifier", "quartermaster close roll-42 --by worker",
+			},
+		},
+		{
+			"autoresearchBrief",
+			ar,
+			[]string{
+				"Autonomy (0–9)", "QUARTERMASTER_AUTORESEARCH_MANIFEST", "lock:bench-cpu",
+				"autoresearch:running", "/autoresearch finalize", "quartermaster autoresearch check-clean",
+				"CRITICAL:", "RUN:", "RAN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:",
+				"NEEDS_ME ANSWERED:", "quartermaster close task-42 --by worker",
+				"[quartermaster autonomy: level N, set by <operator>]",
+			},
+		},
+	}
+	for _, tc := range protocolChecks {
+		for _, tok := range tc.tokens {
+			if !strings.Contains(tc.text, tok) {
+				t.Errorf("%s missing required protocol/safety token %q", tc.name, tok)
+			}
+		}
 	}
 }
