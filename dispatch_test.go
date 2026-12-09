@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -881,5 +882,14 @@ func TestOpenCoordinatorDirectRefusesDeskSession(t *testing.T) {
 	}
 	if got := herdrCalls(t, calls); got != "agent list\n" {
 		t.Errorf("herdr calls:\n%s", got)
+	}
+}
+
+func TestDispatchAndCoordinatorActionableCLIErrors(t *testing.T) {
+	if _, err := dispatch(Config{}, Herdr{}, "b-1", DispatchOpts{Backend: "bogus"}); err == nil || !strings.Contains(err.Error(), "want herdr or pi-rpc") {
+		t.Errorf("unknown backend err = %v, want actionable hint", err)
+	}
+	if err := coordinatorSubCmd(Config{}, coordinatorCLIEnv{}, []string{"bogus"}, io.Discard); err == nil || !strings.Contains(err.Error(), "want status, ask or reply") {
+		t.Errorf("unknown coordinator command err = %v, want actionable hint", err)
 	}
 }
