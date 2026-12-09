@@ -18,27 +18,28 @@ func TestBuiltinRolePresetsAndOverrides(t *testing.T) {
 		name     string
 		worktree bool
 		agent    string
+		thinking string
 		brief    string
 	}{
-		{roleImplementer, true, "", roleImplementer},
-		{roleReviewer, false, "", roleReviewer},
-		{roleInvestigator, false, "", roleInvestigator},
-		{roleRollout, false, "", roleRollout},
-		{roleAutoresearch, true, "pi", roleAutoresearch},
+		{roleImplementer, true, "", "", roleImplementer},
+		{roleReviewer, false, "", effortHigh, roleReviewer},
+		{roleInvestigator, false, "", effortMedium, roleInvestigator},
+		{roleRollout, false, "", effortLow, roleRollout},
+		{roleAutoresearch, true, "pi", effortHigh, roleAutoresearch},
 	}
 	for _, want := range wantBuiltins {
 		got, err := cfg.resolveRole(want.name)
 		if err != nil {
 			t.Fatalf("resolveRole(%q): %v", want.name, err)
 		}
-		if got.Name != want.name || got.Worktree != want.worktree || got.Agent != want.agent || got.Brief != want.brief || got.Custom || got.Configured {
-			t.Errorf("resolveRole(%q) = %+v, want worktree=%v agent=%q brief=%q custom=false configured=false", want.name, got, want.worktree, want.agent, want.brief)
+		if got.Name != want.name || got.Worktree != want.worktree || got.Agent != want.agent || got.Thinking != want.thinking || got.Brief != want.brief || got.Custom || got.Configured {
+			t.Errorf("resolveRole(%q) = %+v, want worktree=%v agent=%q thinking=%q brief=%q custom=false configured=false", want.name, got, want.worktree, want.agent, want.thinking, want.brief)
 		}
 	}
 
-	// Empty role name defaults to implementer.
+	// Empty role name defaults to implementer with no forced thinking override.
 	def, err := cfg.resolveRole("")
-	if err != nil || def.Name != roleImplementer || !def.Worktree || def.Brief != roleImplementer {
+	if err != nil || def.Name != roleImplementer || !def.Worktree || def.Thinking != "" || def.Brief != roleImplementer {
 		t.Fatalf("resolveRole(\"\") = %+v, %v", def, err)
 	}
 
@@ -104,20 +105,56 @@ instructions = "Report findings with CWE references."
 		t.Errorf("custom role = %+v", custom)
 	}
 
-	// Custom role with no worktree/brief explicitly set defaults to implementer behavior.
+	// Custom role with no worktree/brief/effort explicitly set defaults to implementer behavior (no forced effort).
 	loaded.Roles["custom-default"] = RoleConfig{Model: "sonnet"}
 	cd, err := loaded.resolveRole("custom-default")
 	if err != nil {
 		t.Fatalf("resolveRole(custom-default): %v", err)
 	}
-	if !cd.Worktree || cd.Brief != roleImplementer || !cd.Custom {
-		t.Errorf("custom-default = %+v, want worktree=true brief=implementer custom=true", cd)
+	if !cd.Worktree || cd.Brief != roleImplementer || cd.Thinking != "" || !cd.Custom {
+		t.Errorf("custom-default = %+v, want worktree=true brief=implementer thinking=\"\" custom=true", cd)
 	}
 
-	// Overriding a built-in worktree=false role to worktree=true works.
+	// effort alias, "inherit" opt-out, and calibrated custom-role defaults.
+	loaded.Review.SecurityRole = "appsec"
+	loaded.Roles[roleRollout] = RoleConfig{Effort: effortInherit}
+	loaded.Roles[roleImplementer] = RoleConfig{Effort: effortMedium}
+	loaded.Roles["appsec"] = RoleConfig{Worktree: boolPtr(false), Brief: roleInvestigator}
+	loaded.Roles["security-cleanup"] = RoleConfig{}
+	loaded.Roles["housekeeping"] = RoleConfig{}
+	loaded.Roles["repo-cleanup"] = RoleConfig{}
+	loaded.Roles["chore-sweep"] = RoleConfig{}
+	loaded.Roles["triage"] = RoleConfig{Worktree: boolPtr(false), Brief: roleInvestigator}
+	loaded.Roles["deploy"] = RoleConfig{Worktree: boolPtr(false), Brief: roleRollout}
+	loaded.Roles["deep-review"] = RoleConfig{Worktree: boolPtr(false), Brief: roleReviewer}
+	loaded.Roles["bench-opt"] = RoleConfig{Brief: roleAutoresearch}
+	wantEfforts := map[string]string{
+		roleRollout:        "",
+		roleImplementer:    effortMedium,
+		"appsec":           effortHigh,
+		"security-cleanup": effortHigh,
+		"housekeeping":     effortLow,
+		"repo-cleanup":     effortLow,
+		"chore-sweep":      effortLow,
+		"triage":           effortMedium,
+		"deploy":           effortLow,
+		"deep-review":      effortHigh,
+		"bench-opt":        effortHigh,
+	}
+	for name, wantThinking := range wantEfforts {
+		got, err := loaded.resolveRole(name)
+		if err != nil {
+			t.Fatalf("resolveRole(%q): %v", name, err)
+		}
+		if got.Thinking != wantThinking {
+			t.Errorf("resolveRole(%q).Thinking = %q, want %q", name, got.Thinking, wantThinking)
+		}
+	}
+
+	// Overriding a built-in worktree=false role to worktree=true preserves calibrated effort.
 	loaded.Roles["reviewer"] = RoleConfig{Worktree: boolPtr(true)}
 	revWT, err := loaded.resolveRole("reviewer")
-	if err != nil || !revWT.Worktree {
+	if err != nil || !revWT.Worktree || revWT.Thinking != effortHigh {
 		t.Errorf("reviewer worktree=true override: %+v, %v", revWT, err)
 	}
 }
@@ -136,12 +173,21 @@ func TestValidateRolesFailClosed(t *testing.T) {
 		{"unknown brief", map[string]RoleConfig{"custom": {Brief: "architect"}}, "unknown brief"},
 		{"model whitespace", map[string]RoleConfig{"reviewer": {Model: "a b"}}, "invalid model"},
 		{"thinking invalid token", map[string]RoleConfig{"reviewer": {Thinking: "HIGH!"}}, "invalid thinking"},
+		{"effort invalid token", map[string]RoleConfig{"reviewer": {Effort: "HIGH!"}}, "invalid effort"},
+		{"both thinking and effort", map[string]RoleConfig{"reviewer": {Thinking: "high", Effort: "low"}}, "set at most one of thinking or effort"},
 		{"pi invalid thinking", map[string]RoleConfig{"reviewer": {Agent: "pi", Thinking: "turbo"}}, "invalid pi thinking level"},
+		{"pi invalid effort", map[string]RoleConfig{"reviewer": {Agent: "pi", Effort: "turbo"}}, "invalid pi effort level"},
+		{"autoresearch implicit pi invalid effort", map[string]RoleConfig{roleAutoresearch: {Effort: "turbo"}}, "invalid pi effort level"},
 		{"exclude_tools empty", map[string]RoleConfig{"reviewer": {ExcludeTools: []string{""}}}, "invalid exclude_tools"},
 		{"exclude_tools comma", map[string]RoleConfig{"reviewer": {ExcludeTools: []string{"edit,write"}}}, "invalid exclude_tools"},
 		{"exclude_tools space", map[string]RoleConfig{"reviewer": {ExcludeTools: []string{"edit write"}}}, "invalid exclude_tools"},
 		{"instructions_file whitespace", map[string]RoleConfig{"reviewer": {InstructionsFile: "   "}}, "instructions_file"},
 		{"valid auto agent", map[string]RoleConfig{"custom": {Agent: "auto", Brief: "rollout", Thinking: "high", ExcludeTools: []string{"edit", "mcp__mem__*"}}}, ""},
+		{"valid effort inherit on pi and autoresearch", map[string]RoleConfig{
+			roleReviewer:     {Agent: "pi", Effort: effortInherit},
+			roleAutoresearch: {Effort: effortInherit},
+			roleRollout:      {Effort: effortLow},
+		}, ""},
 	}
 	for _, tc := range cases {
 		cfg := defaultConfig()
@@ -255,16 +301,22 @@ func TestBriefGenerationInvariants(t *testing.T) {
 
 	// Role-specific semantic requirements.
 	revText := briefForRole(b, builtinRolePreset(roleReviewer), "", "/state/roles/task-42", "/src/app", "", "", "")
-	for _, must := range []string{"skeptical", "head commit SHA", "needs_me", "file/line", "never include bead IDs"} {
+	for _, must := range []string{"skeptical", "head commit SHA", "needs_me", "file/line", "never include bead IDs", "only when"} {
 		if !strings.Contains(strings.ToLower(revText), strings.ToLower(must)) {
 			t.Errorf("reviewer brief missing %q", must)
 		}
 	}
+	if strings.Contains(revText, "ONLY when") {
+		t.Errorf("reviewer brief still contains shouted prose booster ONLY")
+	}
 	invText := briefForRole(b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-42", "/src/app", "", "", "")
-	for _, must := range []string{"strictly read-only", "ZERO mutations", "follow-up beads"} {
+	for _, must := range []string{"strictly read-only", "Make no mutations", "follow-up beads"} {
 		if !strings.Contains(invText, must) {
 			t.Errorf("investigator brief missing %q", must)
 		}
+	}
+	if strings.Contains(invText, "ZERO mutations") {
+		t.Errorf("investigator brief still contains shouted prose booster ZERO")
 	}
 	rollText := briefForRole(b, builtinRolePreset(roleRollout), "", "/state/roles/task-42", "/src/app", "", "", "")
 	for _, must := range []string{"rolling-out", "Actions run URL", "quartermaster gate plan", "Acceptance"} {
@@ -355,11 +407,16 @@ func TestWorkerArgsMergingAndPiExcludeTools(t *testing.T) {
 		t.Errorf("muse workerArgs:\n got %q\nwant %q", gotMuse, wantMuse)
 	}
 
-	// codex: replaces -m with --model and -c model_reasoning_effort=..., keeps resume --last at end.
+	// codex: replaces -m with --model and -c model_reasoning_effort=... (both space and = forms), keeps resume --last at end.
 	gotCodex := cfg.workerArgs("codex", false, EffectiveRole{Model: "o4", Thinking: "high"}, resumeArgs["codex"]...)
 	wantCodex := []string{"--model", "o4", "-c", "model_reasoning_effort=high", "resume", "--last"}
 	if !slices.Equal(gotCodex, wantCodex) {
 		t.Errorf("codex workerArgs:\n got %q\nwant %q", gotCodex, wantCodex)
+	}
+	gotCodexEq := applyRoleArgs("codex", []string{"-c=model_reasoning_effort=low"}, EffectiveRole{Thinking: "high"})
+	wantCodexEq := []string{"-c", "model_reasoning_effort=high"}
+	if !slices.Equal(gotCodexEq, wantCodexEq) {
+		t.Errorf("codex -c= replacement:\n got %q\nwant %q", gotCodexEq, wantCodexEq)
 	}
 
 	// agy: replaces --model and appends --effort.
@@ -367,6 +424,44 @@ func TestWorkerArgsMergingAndPiExcludeTools(t *testing.T) {
 	wantAgy := []string{"--mode", "auto", "--model", "gemini-4-neon-xhigh", "--effort", "xhigh", "--continue"}
 	if !slices.Equal(gotAgy, wantAgy) {
 		t.Errorf("agy workerArgs:\n got %q\nwant %q", gotAgy, wantAgy)
+	}
+
+	// Calibrated role presets wire cleanly across all agent kinds, while implementer and
+	// "inherit" opt-outs preserve base [agents.<kind>] effort settings.
+	cleanCfg := defaultConfig()
+	cleanCfg.Agents = map[string]AgentConfig{
+		"claude": {Effort: effortMedium},
+	}
+	cleanCfg.Roles = map[string]RoleConfig{
+		roleRollout: {Effort: effortInherit},
+	}
+	revRole, _ := cleanCfg.resolveRole(roleReviewer)
+	invRole, _ := cleanCfg.resolveRole(roleInvestigator)
+	rollInherit, _ := cleanCfg.resolveRole(roleRollout)
+	impRole, _ := cleanCfg.resolveRole(roleImplementer)
+	if got := cleanCfg.workerArgs("claude", false, revRole); !slices.Equal(got, []string{"--effort", "high"}) {
+		t.Errorf("claude reviewer calibrated args = %q", got)
+	}
+	if got := cleanCfg.workerArgs("claude", false, invRole); !slices.Equal(got, []string{"--effort", "medium"}) {
+		t.Errorf("claude investigator calibrated args = %q", got)
+	}
+	if got := cleanCfg.workerArgs("claude", false, rollInherit); !slices.Equal(got, []string{"--effort", "medium"}) {
+		t.Errorf("claude rollout inherit args = %q, want base [--effort medium]", got)
+	}
+	if got := cleanCfg.workerArgs("claude", false, impRole); !slices.Equal(got, []string{"--effort", "medium"}) {
+		t.Errorf("claude implementer args = %q, want base [--effort medium]", got)
+	}
+	if got := defaultConfig().workerArgs("codex", false, builtinRolePreset(roleRollout)); !slices.Equal(got, []string{"-c", "model_reasoning_effort=low"}) {
+		t.Errorf("codex rollout calibrated args = %q", got)
+	}
+	if got := defaultConfig().workerArgs("muse", false, builtinRolePreset(roleReviewer)); !slices.Contains(got, "--reasoning-effort") || !slices.Contains(got, "high") {
+		t.Errorf("muse reviewer calibrated args = %q", got)
+	}
+	if got := defaultConfig().workerArgs("agy", false, builtinRolePreset(roleInvestigator)); !slices.Equal(got, []string{"--mode", "auto", "--effort", "medium"}) {
+		t.Errorf("agy investigator calibrated args = %q", got)
+	}
+	if got := defaultConfig().workerArgs("pi", false, builtinRolePreset(roleReviewer)); !slices.Contains(got, "--thinking") || !slices.Contains(got, "high") {
+		t.Errorf("pi reviewer calibrated args = %q", got)
 	}
 }
 
@@ -581,6 +676,9 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 	if !hasLine(herdrLog, "workspace create --cwd "+rdir8+" --label task-8 --no-focus") {
 		t.Errorf("resume did not open workspace at role dir:\n%s", strings.Join(herdrLog, "\n"))
 	}
+	if !hasLine(herdrLog, "agent start task-8 --kind pi --pane w5:p1 --timeout 30000 -- --approve --model quartermaster/worker-auto --exclude-tools mcp__memory__memory_delete --thinking medium") {
+		t.Errorf("resume did not apply investigator calibrated effort (--thinking medium):\n%s", strings.Join(herdrLog, "\n"))
+	}
 	if hasLine(herdrLog, "worktree open") {
 		t.Errorf("resume called worktree open for worktree=false bead:\n%s", strings.Join(herdrLog, "\n"))
 	}
@@ -693,33 +791,33 @@ func TestRolesCmdTextAndJSON(t *testing.T) {
 	for _, r := range got {
 		byName[r.Name] = r
 	}
-	if r := byName[roleImplementer]; !r.Worktree || r.Brief != roleImplementer || r.Custom {
+	if r := byName[roleImplementer]; !r.Worktree || r.Thinking != "" || r.Brief != roleImplementer || r.Custom {
 		t.Errorf("implementer = %+v", r)
 	}
 	if r := byName[roleReviewer]; r.Worktree || r.Agent != "pi" || r.Model != "anthropic/claude-opus-5-5" ||
-		r.Thinking != "high" || r.Brief != roleReviewer || !slices.Equal(r.ExcludeTools, []string{"edit", "write"}) || r.Custom || !r.Configured {
+		r.Thinking != effortHigh || r.Brief != roleReviewer || !slices.Equal(r.ExcludeTools, []string{"edit", "write"}) || r.Custom || !r.Configured {
 		t.Errorf("reviewer = %+v", r)
 	}
-	if r := byName[roleInvestigator]; r.Worktree || r.Brief != roleInvestigator || r.Custom {
+	if r := byName[roleInvestigator]; r.Worktree || r.Thinking != effortMedium || r.Brief != roleInvestigator || r.Custom {
 		t.Errorf("investigator = %+v", r)
 	}
-	if r := byName[roleRollout]; r.Worktree || r.Brief != roleRollout || r.Custom {
+	if r := byName[roleRollout]; r.Worktree || r.Thinking != effortLow || r.Brief != roleRollout || r.Custom {
 		t.Errorf("rollout = %+v", r)
 	}
-	if r := byName[roleAutoresearch]; !r.Worktree || r.Agent != "pi" || r.Brief != roleAutoresearch || r.Custom {
+	if r := byName[roleAutoresearch]; !r.Worktree || r.Agent != "pi" || r.Thinking != effortHigh || r.Brief != roleAutoresearch || r.Custom {
 		t.Errorf("autoresearch = %+v", r)
 	}
-	if r := byName["triage"]; r.Worktree || r.Agent != "claude" || r.Model != "sonnet" || r.Brief != roleInvestigator || !r.Custom || !r.Configured {
+	if r := byName["triage"]; r.Worktree || r.Agent != "claude" || r.Model != "sonnet" || r.Thinking != effortMedium || r.Brief != roleInvestigator || !r.Custom || !r.Configured {
 		t.Errorf("triage = %+v", r)
 	}
 
-	// Text table output includes headers and roles.
+	// Text table output includes headers, calibrated effort levels, and roles.
 	var textBuf bytes.Buffer
 	if err := rolesCmd(cfg, nil, false, &textBuf); err != nil {
 		t.Fatalf("rolesCmd text: %v", err)
 	}
 	txt := textBuf.String()
-	for _, want := range []string{"ROLE", "WORKTREE", "EXCLUDE_TOOLS", "CUSTOM", "implementer", "reviewer", "investigator", "rollout", "autoresearch", "triage", "edit,write"} {
+	for _, want := range []string{"ROLE", "WORKTREE", "THINKING", "EXCLUDE_TOOLS", "CUSTOM", "implementer", "reviewer", "investigator", "rollout", "autoresearch", "triage", "edit,write", effortHigh, effortMedium, effortLow} {
 		if !strings.Contains(txt, want) {
 			t.Errorf("roles table missing %q:\n%s", want, txt)
 		}
@@ -923,7 +1021,7 @@ func TestStreamlinedRoleGuidanceAndNoMandatoryHandoffs(t *testing.T) {
 	for _, want := range []string{
 		"strict read-only isolation boundary",
 		"one implementer can own the fix end-to-end",
-		"ZERO mutations",
+		"Make no mutations",
 	} {
 		if !strings.Contains(inv, want) {
 			t.Errorf("investigatorBrief missing %q:\n%s", want, inv)

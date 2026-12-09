@@ -10,13 +10,44 @@ worktrees or sending PR-authoring instructions to non-coding workers.
 Five roles are always available with zero configuration and can be customized
 under `[roles.<name>]` in `~/.config/quartermaster/config.toml`:
 
-| Role | Default `worktree` | Default `brief` | Purpose |
-| --- | --- | --- | --- |
-| `implementer` | `true` | `implementer` | Default coding worker. Owns diagnosis, implementation, testing, PR authoring, and auto-merge end-to-end in one context without splitting a separate investigator handoff. |
-| `reviewer` | `false` | `reviewer` | Skeptical, evidence-first PR or pre-PR reviewer reserved for high-risk `security_paths` diffs, pre-PR checks, or explicit opt-in reviews (avoiding redundant stacking on routine PRs already covered by an automated review gate). Inspects full diff, tests/CI checks, and all review threads against the target bead's description, design notes, and `## Acceptance` criteria; records structured `can_merge` / `cannot_merge` verdicts via `quartermaster review verdict` (routing findings back to the implementer via `quartermaster tell`, and escalating to `needs_me` if an optional positive `max_rounds` cap is configured and reached); omits PR-authoring/auto-merge boilerplate; approves at the exact verified head SHA only when explicitly authorized with zero blocking findings. Never includes internal tracking IDs or tooling mentions in public reviews. |
-| `investigator` | `false` | `investigator` | Strictly read-only triage and root-cause diagnosis reserved for tasks that genuinely require a read-only isolation boundary (live incident triage, audits, planning councils, or read-only research). Gathers live evidence with zero mutations to repos, PRs, or infrastructure; summarizes findings and self-contained follow-up beads with `## Acceptance` criteria so one implementer can own any fix end-to-end. |
-| `rollout` | `false` | `rollout` | Post-merge rollout and live verification. Uses `rolling-out`, optional `rollout-target:<target>` target-class dial gating (Class 5 for configured `[autonomy] dev`, Class 6 for other non-prod, Class 7 for prod/unmatched), and Actions run URLs; validates IaC previews with `quartermaster gate plan`, respects autonomy dial and `needs_me` gates, verifies live acceptance criteria, and closes via `quartermaster close`. |
-| `autoresearch` | `true` | `autoresearch` | Constraint-gated `pi-autoresearch` optimization worker (`agent = "pi"`). Requires a pinned `[autoresearch] extension_path`, explicit `maxIterations` and autonomy spend bounds, and `lock:bench-cpu` serialization; enforces immutable harness & `frozen_paths` SHA-256 verification via `pi/quartermaster.ts`, skips `bd prime` compaction bloat, suppresses `review:required` auto-trigger while `autoresearch:running` is set, bridges milestones/stops via `.auto/hooks/after.sh`, and enforces clean `.auto/`-free branch diffs before PR creation or `quartermaster close`. |
+| Role | Default `worktree` | Default `brief` | Default `effort` | Purpose |
+| --- | --- | --- | --- | --- |
+| `implementer` | `true` | `implementer` | *(agent default)* | Default coding worker. Owns diagnosis, implementation, testing, PR authoring, and auto-merge end-to-end in one context without splitting a separate investigator handoff. |
+| `reviewer` | `false` | `reviewer` | `high` | Skeptical, evidence-first PR or pre-PR reviewer reserved for high-risk `security_paths` diffs, pre-PR checks, or explicit opt-in reviews (avoiding redundant stacking on routine PRs already covered by an automated review gate). Inspects full diff, tests/CI checks, and all review threads against the target bead's description, design notes, and `## Acceptance` criteria; records structured `can_merge` / `cannot_merge` verdicts via `quartermaster review verdict` (routing findings back to the implementer via `quartermaster tell`, and escalating to `needs_me` if an optional positive `max_rounds` cap is configured and reached); omits PR-authoring/auto-merge boilerplate; approves at the exact verified head SHA only when explicitly authorized with zero blocking findings. Never includes internal tracking IDs or tooling mentions in public reviews. |
+| `investigator` | `false` | `investigator` | `medium` | Strictly read-only triage and root-cause diagnosis reserved for tasks that genuinely require a read-only isolation boundary (live incident triage, audits, planning councils, or read-only research). Gathers live evidence with zero mutations to repos, PRs, or infrastructure; summarizes findings and self-contained follow-up beads with `## Acceptance` criteria so one implementer can own any fix end-to-end. |
+| `rollout` | `false` | `rollout` | `low` | Post-merge rollout and live verification. Uses `rolling-out`, optional `rollout-target:<target>` target-class dial gating (Class 5 for configured `[autonomy] dev`, Class 6 for other non-prod, Class 7 for prod/unmatched), and Actions run URLs; validates IaC previews with `quartermaster gate plan`, respects autonomy dial and `needs_me` gates, verifies live acceptance criteria, and closes via `quartermaster close`. |
+| `autoresearch` | `true` | `autoresearch` | `high` | Constraint-gated `pi-autoresearch` optimization worker (`agent = "pi"`). Requires a pinned `[autoresearch] extension_path`, explicit `maxIterations` and autonomy spend bounds, and `lock:bench-cpu` serialization; enforces immutable harness & `frozen_paths` SHA-256 verification via `pi/quartermaster.ts`, skips `bd prime` compaction bloat, suppresses `review:required` auto-trigger while `autoresearch:running` is set, bridges milestones/stops via `.auto/hooks/after.sh`, and enforces clean `.auto/`-free branch diffs before PR creation or `quartermaster close`. |
+
+## Effort-first calibration
+
+Control reasoning depth through explicit per-role and per-agent effort settings
+instead of adding uncalibrated prose boosters (such as shouted `IMPORTANT:`,
+`MUST`, `ONLY`, `ZERO`, or "be extra careful") to prompts. Generated briefs keep
+concrete scope boundaries and machine-parsed protocol tokens (`CRITICAL:`,
+`RUN:`, `RAN:`, `AUTO:`, `QUESTION:`, `OPTIONS:`, `CLASS:`, `VERIFY:`,
+`NEEDS_ME ANSWERED:`, `[quartermaster.*]`, `## Acceptance`, `gate plan`) intact
+without emphasis inflation.
+
+When `[roles.<name>]` leaves both `effort` and `thinking` unset, Quartermaster
+applies calibrated defaults that work across every supported agent CLI:
+
+- **High (`high`):** `reviewer`, `autoresearch`, roles matching `[review] security_role` (default `security-review`), custom roles containing a `security` name token (for example `security-audit` or `security-cleanup`), and custom roles using `brief = "reviewer"` or `brief = "autoresearch"`.
+- **Medium (`medium`):** `investigator` and custom roles using `brief = "investigator"`.
+- **Low (`low`):** `rollout`, custom roles using `brief = "rollout"`, and custom roles containing `housekeeping`, `chore`, or `cleanup` name tokens (security tokens take precedence when combined).
+- **Agent default (unset):** `implementer` and other custom roles inherit the base `[agents.<kind>]` effort or agent CLI default.
+
+Override any preset by setting `effort` (or its alias `thinking` — set at most
+one per role) under `[roles.<name>]`. Set `effort = "inherit"` (or
+`thinking = "inherit"`) to opt out of a calibrated default and inherit the base
+agent args instead. Quartermaster maps the resolved level to each agent CLI:
+`--thinking` (`pi`), `--effort` (`claude`, `agy`), `--reasoning-effort`
+(`muse`), and `-c model_reasoning_effort=<val>` (`codex`), replacing any base
+effort flag from `[agents.<kind>]`.
+
+For `pi` virtual auto models (`quartermaster/worker-auto` and
+`quartermaster/coordinator-auto`), a router chain entry with an explicit
+`:thinking` suffix overrides the launch `--thinking` flag for that model; entries
+without a suffix use the launch `--thinking` level.
 
 ## Choosing when to split roles (avoid mandatory handoffs)
 
@@ -65,21 +96,24 @@ Override built-in presets or add custom roles in
 [roles.reviewer]
 agent = "pi"
 model = "anthropic/claude-opus-5-5"
-thinking = "high"
+effort = "high"                  # calibrated default for reviewer; alias for thinking
 exclude_tools = ["edit", "write"]
 instructions = "Verify every edge case and concurrency invariant."
 instructions_file = "~/prompts/review-checklist.md"
 
 [roles.investigator]
 agent = "pi"
-thinking = "xhigh"
+effort = "xhigh"                 # overrides calibrated default (medium)
 exclude_tools = ["edit", "write"]
+
+[roles.rollout]
+effort = "inherit"               # opts out of calibrated default (low) and inherits [agents.<kind>]
 
 [roles.security-audit]
 worktree = false
 agent = "claude"
 model = "claude-opus-5-5"
-thinking = "max"
+effort = "max"                   # overrides calibrated security default (high)
 brief = "investigator"
 args = ["--verbose"]
 instructions = "Cite exact file paths and reproduction steps."
@@ -92,7 +126,7 @@ instructions = "Cite exact file paths and reproduction steps."
 | `worktree` | `bool` | Overrides whether dispatch creates a git worktree and branch. Unset defaults to `true` for `implementer` and custom roles, and `false` for built-in `reviewer`, `investigator`, and `rollout`. |
 | `agent` | `string` | Optional agent kind override: `claude`, `codex`, `muse`, `pi`, `agy`, or `auto`. Overridden by an explicit `--agent` CLI flag. |
 | `model` | `string` | Optional model override. Replaces any existing `--model` (or `-m` for `codex`) flag in `[agents.<kind>] args`, or appends `--model <val>`. |
-| `thinking` | `string` | Optional thinking/effort override: `--thinking` for `pi`, `--effort` for `claude` and `agy`, `--reasoning-effort` for `muse`, `-c model_reasoning_effort=<val>` for `codex`. Replaces any existing equivalent flag before resume subcommands. |
+| `effort` / `thinking` | `string` | Optional reasoning effort/thinking override (aliases; set at most one): `--thinking` for `pi`, `--effort` for `claude` and `agy`, `--reasoning-effort` for `muse`, `-c model_reasoning_effort=<val>` for `codex`. Replaces any existing equivalent flag before resume subcommands. Set `"inherit"` to clear a calibrated role default and inherit `[agents.<kind>]` or the agent's own default. |
 | `args` | `[]string` | Optional extra CLI arguments appended to the worker launch args (before resume subcommands). |
 | `exclude_tools` | `[]string` | `pi`-only list of tool names or patterns (for example `edit`, `write`, `mcp__server__*`) merged into `--exclude-tools` without dropping base `[agents.pi]` exclusions and without duplicates. |
 | `brief` | `string` | Brief template: `"implementer"`, `"reviewer"`, `"investigator"`, `"rollout"`, or `"autoresearch"`. Defaults to the role name for built-in presets, else `"implementer"`. |
@@ -100,8 +134,10 @@ instructions = "Cite exact file paths and reproduction steps."
 | `instructions_file` | `string` | Optional path (`~`-expanded) appended under `Role instructions (<name>):`. Missing or unreadable files fail dispatch closed. |
 
 Role names must match `^[a-z0-9][a-z0-9_-]*$`. Invalid names, unknown `agent`
-or `brief` values, whitespace in `model`, invalid `thinking` levels, or
-comma/whitespace-containing `exclude_tools` entries fail config loading closed.
+or `brief` values, whitespace in `model`, setting both `thinking` and `effort`,
+invalid `effort`/`thinking` levels (including non-`pi` levels on `agent = "pi"`
+or `autoresearch`), or comma/whitespace-containing `exclude_tools` entries fail
+config loading closed.
 
 ## `worktree = false` directory lifecycle
 

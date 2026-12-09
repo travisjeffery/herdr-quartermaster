@@ -910,3 +910,141 @@ func TestBriefSingleWorkerDiagnosisToFixGuidance(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchCalibratedRoleEffortWiring(t *testing.T) {
+	dir := fakeRoleTools(t)
+	fakePiTool(t, dir, piAutoListing, 0)
+
+	cases := []struct {
+		name      string
+		kind      string
+		role      string
+		rolesCfg  map[string]RoleConfig
+		wantFlag  string
+		forbidStr string
+	}{
+		{
+			name:     "claude reviewer calibrated high",
+			kind:     "claude",
+			role:     roleReviewer,
+			wantFlag: "--effort high",
+		},
+		{
+			name:     "pi investigator calibrated medium",
+			kind:     "pi",
+			role:     roleInvestigator,
+			wantFlag: "--thinking medium",
+		},
+		{
+			name:     "codex rollout calibrated low",
+			kind:     "codex",
+			role:     roleRollout,
+			wantFlag: "-c model_reasoning_effort=low",
+		},
+		{
+			name:      "claude implementer leaves effort unset by default",
+			kind:      "claude",
+			role:      roleImplementer,
+			forbidStr: "--effort",
+		},
+		{
+			name:      "claude rollout inherit clears calibrated low",
+			kind:      "claude",
+			role:      roleRollout,
+			rolesCfg:  map[string]RoleConfig{roleRollout: {Effort: effortInherit}},
+			forbidStr: "--effort",
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(filepath.Join(dir, "herdr.log"))
+			_ = os.Remove(filepath.Join(dir, "bd.log"))
+			cfg := hostsConfig()
+			cfg.WorkerAgent = tc.kind
+			cfg.Roles = tc.rolesCfg
+			beadID := "eff-" + strconv.Itoa(i+1)
+			t.Setenv("FAKE_BEAD", `[{"id":"`+beadID+`","title":"Calibrated effort test","status":"open","labels":["next"]}]`)
+			if _, err := dispatch(cfg, newHerdr(), beadID, DispatchOpts{Role: tc.role}); err != nil {
+				t.Fatalf("dispatch(%s, %s): %v", tc.kind, tc.role, err)
+			}
+			var startLine string
+			for _, l := range logLines(t, dir, "herdr") {
+				if strings.HasPrefix(l, "agent start "+beadID+" ") {
+					startLine = l
+					break
+				}
+			}
+			if startLine == "" {
+				t.Fatalf("missing agent start line in herdr.log:\n%s", strings.Join(logLines(t, dir, "herdr"), "\n"))
+			}
+			if tc.wantFlag != "" && !strings.Contains(startLine, tc.wantFlag) {
+				t.Errorf("agent start = %q, want %q", startLine, tc.wantFlag)
+			}
+			if tc.forbidStr != "" && strings.Contains(startLine, tc.forbidStr) {
+				t.Errorf("agent start = %q, unexpectedly contains %q", startLine, tc.forbidStr)
+			}
+		})
+	}
+}
+
+func TestCoordinatorAndDeskEffortLaunchWiring(t *testing.T) {
+	t.Run("direct coordinator passes coordinator_effort", func(t *testing.T) {
+		cfg, bin, calls := startCoordinatorHarness(t, "")
+		cfg.Agents = map[string]AgentConfig{
+			"claude": {CoordinatorEffort: effortHigh},
+		}
+		withHandoffLookup(t, "")
+		if _, err := openCoordinator(cfg, Herdr{bin: bin}, ""); err != nil {
+			t.Fatalf("openCoordinator: %v", err)
+		}
+		got := herdrCalls(t, calls)
+		if !strings.Contains(got, "agent start quartermaster --kind claude --pane w5:p1 --timeout 30000 -- --effort high\n") {
+			t.Fatalf("direct coordinator did not wire --effort high:\n%s", got)
+		}
+	})
+
+	t.Run("delegated desk passes desk_effort and herdr Layer 2 passes coordinator_effort", func(t *testing.T) {
+		cfg := delegatedTestConfig("claude")
+		cfg.Agents = map[string]AgentConfig{
+			"claude": {CoordinatorEffort: effortHigh},
+		}
+		cfg.DelegatedConfig.DeskEffort = effortLow
+		bin, calls, _ := delegatedHarness(t, cfg, `[]`, nil)
+		if _, err := openDeskSession(cfg, Herdr{bin: bin}, ""); err != nil {
+			t.Fatalf("openDeskSession: %v", err)
+		}
+		got := herdrCalls(t, calls)
+		if !strings.Contains(got, "agent start quartermaster --kind claude --pane w5:p1 --timeout 30000 -- --effort high\n") {
+			t.Errorf("herdr Layer 2 did not wire --effort high:\n%s", got)
+		}
+		if !strings.Contains(got, "agent start quartermaster-desk --kind claude --pane w5:p1 --timeout 30000 -- --effort low\n") {
+			t.Errorf("desk session did not wire --effort low:\n%s", got)
+		}
+	})
+
+	t.Run("desk_effort inherit clears coordinator_effort", func(t *testing.T) {
+		cfg := delegatedTestConfig("pi")
+		cfg.Agents = map[string]AgentConfig{
+			"claude": {CoordinatorEffort: effortHigh},
+		}
+		cfg.DelegatedConfig.DeskEffort = effortInherit
+		bin, calls, _ := delegatedHarness(t, cfg, `[]`, nil)
+		if _, err := openDeskSession(cfg, Herdr{bin: bin}, ""); err != nil {
+			t.Fatalf("openDeskSession: %v", err)
+		}
+		got := herdrCalls(t, calls)
+		if !strings.Contains(got, "agent start quartermaster-desk --kind claude --pane w5:p1 --timeout 30000\n") {
+			t.Fatalf("desk session did not clear coordinator effort via inherit:\n%s", got)
+		}
+	})
+
+	t.Run("openDesk fails closed when --agent pi conflicts with invalid desk_effort", func(t *testing.T) {
+		cfg := delegatedTestConfig("pi")
+		cfg.DelegatedConfig.DeskEffort = "turbo"
+		bin, _, _ := delegatedHarness(t, cfg, `[]`, nil)
+		if _, err := openDeskSession(cfg, Herdr{bin: bin}, "pi"); err == nil || !strings.Contains(err.Error(), "invalid pi desk_effort level") {
+			t.Fatalf("openDeskSession(--agent pi) err = %v, want invalid pi desk_effort level", err)
+		}
+	})
+}

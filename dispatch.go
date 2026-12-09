@@ -254,6 +254,9 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if !validKinds[kind] {
 		return "", fmt.Errorf("unknown agent kind %q (%s)", kind, kindList("auto"))
 	}
+	if err := cfg.validateAgentThinking(kind); err != nil {
+		return "", err
+	}
 	if kind == "pi" && role.Thinking != "" && !isValidPiThinkingLevel(role.Thinking) {
 		return "", fmt.Errorf("role %q: invalid pi thinking level %q (want %s)", role.Name, role.Thinking, strings.Join(piThinkingLevels, ", "))
 	}
@@ -704,6 +707,9 @@ func openDirectCoordinator(cfg Config, h Herdr, kind string) (string, error) {
 	if !validKinds[kind] {
 		return "", fmt.Errorf("unknown agent kind %q (%s)", kind, kindList())
 	}
+	if err := cfg.validateAgentThinking(kind); err != nil {
+		return "", err
+	}
 	home := coordinatorHome()
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		return "", err
@@ -1014,6 +1020,9 @@ func startHerdrLayer2(cfg Config, h Herdr, kind string, focus bool) (string, err
 	if !validKinds[kind] {
 		return "", fmt.Errorf("unknown coordinator_agent %q (%s)", kind, kindList())
 	}
+	if err := cfg.validateAgentThinking(kind); err != nil {
+		return "", err
+	}
 	home := coordinatorHome()
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		return "", err
@@ -1101,6 +1110,12 @@ func openDesk(cfg Config, h Herdr, kind string, byName map[string]Agent) (string
 	if !validKinds[kind] {
 		return "", fmt.Errorf("unknown agent kind %q (%s)", kind, kindList())
 	}
+	if _, _, err := validateThinkingPair("[delegated]", kind, "desk_thinking", cfg.DelegatedConfig.DeskThinking, "desk_effort", cfg.DelegatedConfig.DeskEffort); err != nil {
+		return "", err
+	}
+	if err := cfg.validateAgentThinking(kind); err != nil {
+		return "", err
+	}
 	dir := cfg.deskDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -1110,7 +1125,7 @@ func openDesk(cfg Config, h Herdr, kind string, byName map[string]Agent) (string
 			return "", err
 		}
 	}
-	args := cfg.coordinatorArgs(kind)
+	args := cfg.deskArgs(kind)
 	if kind == "pi" {
 		var err error
 		if args, err = cfg.piLaunch(localHost, args, piDeskRole, ""); err != nil {
