@@ -23,6 +23,10 @@ quartermaster distill approve dp-abcdef012345 --by human --apply-config # round-
 
 # Permanently dismiss a proposal so future scans skip it
 quartermaster distill dismiss dp-0123456789ab --reason "one-off environment issue"
+
+# Report non-blocking harness or environment friction into <state dir>/friction.jsonl
+quartermaster friction --category tooling --tool go --summary "go test cache permission error"
+quartermaster friction list --since 7d
 ```
 
 ## How signals are extracted
@@ -38,6 +42,7 @@ quartermaster distill dismiss dp-0123456789ab --reason "one-off environment issu
 | `<state dir>/journal.jsonl` | Repeated `checks_failing` / `ci_rerun` failure retries (excluding routine housekeeping notes like `Acknowledged checks_failing inbox item...`) | `harness_bead` | `max(2, min_occurrences)` distinct beads (default `2`) |
 | `<state dir>/journal.jsonl` | Same-bead autonomy check refusal retry loops for the same `action+class` (normal cross-bead above-level dial refusals are ignored) | `harness_bead` | `max(3, min_occurrences)` refusals on the same bead |
 | `<state dir>/journal.jsonl` | Repeated stall-retry, review-loop, or schedule escalations | `harness_bead` | `min_occurrences` (default `2`) |
+| `<state dir>/friction.jsonl` | Non-blocking harness/environment friction reports (`quartermaster friction` CLI and `qm_report_friction` MCP tool), grouped deterministically by `category` + normalized summary | `harness_bead` (`bd create` with `## Acceptance`) | `min_occurrences` (default `2`) |
 | Recently closed bead notes | Explicit `Remember:` / `LESSON:` notes (supports optional `[explicit-key]` prefix) | `memory` (`bd remember`) | `1` bead (deduplicated across beads) |
 
 ### Signal-to-noise filters
@@ -49,7 +54,7 @@ quartermaster distill dismiss dp-0123456789ab --reason "one-off environment issu
 
 ### Secret scrubbing & deterministic deduplication
 
-- **Secret scrubbing before persistence:** Every extracted summary, evidence snippet, lesson value, and dismiss reason passes through Quartermaster's credential and token redactor (redacting Bearer/Basic headers, API/PAT tokens, cloud access keys, PEM private keys, cookies, credential connection strings, URL query strings, tap URLs, and tailnet addresses) **before** normalization, hashing, or truncation. Pure-secret notes are dropped entirely.
+- **Secret scrubbing before persistence:** Every extracted summary, evidence snippet, lesson value, dismiss reason, and `friction.jsonl` entry passes through Quartermaster's credential and token redactor (redacting Bearer/Basic/Token headers, API/PAT tokens, cloud access keys, PEM private keys, cookies, credential connection strings, URL userinfo/query strings, CLI credential flags, tap URLs, and tailnet addresses) **before** normalization, hashing, or truncation. Pure-secret entries are rejected on write and dropped on scan; malformed or oversized lines in `friction.jsonl` are skipped safely.
 - **Deterministic IDs & zero-churn queue:** Proposals are persisted atomically (`0700`/`0600` temp+rename under `run/locks/distill.lock`) in `<state dir>/distill/proposals.json`. Each proposal gets a stable ID (`dp-<12-hex>`) derived from `kind + normalized_key` plus per-observation fingerprints:
   - Repeated scans over unchanged artifacts perform **zero disk writes** (zero churn).
   - New matching observations increment `occurrences`, update `last_seen`, and append newly observed source bead IDs.

@@ -61,11 +61,11 @@ launcher environment at startup and on every `tools/call`:
 
 | `--profile` | Required launcher environment | Scope | Tools exposed |
 | --- | --- | --- | --- |
-| `investigator`, `reviewer`, or custom `[roles.<name>]` with `brief = "investigator" \| "reviewer"` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned bead only (read-only) | `qm_run_get`, `qm_run_list`, `qm_events_poll`, `qm_decision_get`, `qm_obligation_list`, `qm_signal_get`, `qm_signal_list`, `qm_lease_show`, `qm_ask`, `qm_milestone` |
+| `investigator`, `reviewer`, or custom `[roles.<name>]` with `brief = "investigator" \| "reviewer"` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned bead only (read-only) | `qm_run_get`, `qm_run_list`, `qm_events_poll`, `qm_decision_get`, `qm_obligation_list`, `qm_signal_get`, `qm_signal_list`, `qm_lease_show`, `qm_ask`, `qm_milestone`, `qm_report_friction` |
 | `implementer` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE` unset or `"implementer"` (no layer env) | Assigned bead only | Read-only worker set above + own-bead `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` |
 | `rollout`, `autoresearch`, or custom mutating `[roles.<name>]` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned bead only | Same mutating worker tool set above (own bead only) |
-| `coordinator` | `QUARTERMASTER_LAYER=exec` (or `QUARTERMASTER_COORDINATOR_LAYER=exec`), no `QUARTERMASTER_BEAD` | Fleet coordination | Fleet read set + `qm_ask`, `qm_run_cancel` (non-operator queued runs), `qm_run_reply`, `qm_tell`, `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` (no `qm_run_submit`, no `qm_milestone`) |
-| `desk` | `QUARTERMASTER_LAYER=desk`, no `QUARTERMASTER_BEAD` | Fleet read + own run submit/cancel | Fleet read set + `qm_run_submit` (bounded `goal` + single-target `STATUS`) + `qm_run_cancel` (own queued runs only) |
+| `coordinator` | `QUARTERMASTER_LAYER=exec` (or `QUARTERMASTER_COORDINATOR_LAYER=exec`), no `QUARTERMASTER_BEAD` | Fleet coordination | Fleet read set + `qm_ask`, `qm_report_friction`, `qm_run_cancel` (non-operator queued runs), `qm_run_reply`, `qm_tell`, `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` (no `qm_run_submit`, no `qm_milestone`) |
+| `desk` | `QUARTERMASTER_LAYER=desk`, no `QUARTERMASTER_BEAD` | Fleet read + own run submit/cancel | Fleet read set + `qm_report_friction`, `qm_run_submit` (bounded `goal` + single-target `STATUS`) + `qm_run_cancel` (own queued runs only) |
 | `verifier`, `inbox-runner` | **Forbidden** | None | **Fails startup closed** (even if listed in `[roles.<name>]` or when `QUARTERMASTER_INBOX_RUNNER` / `QUARTERMASTER_VERIFIER` is set) |
 
 Built-in `investigator` and `reviewer` remain strictly read-only even if a
@@ -114,6 +114,15 @@ outside the active profile's static allowlist fails with JSON-RPC `-32602`
 - **`qm_milestone`**: appends a structured milestone record and mirrored
   `MILESTONE [...]` note identical to `quartermaster card milestone` (worker
   profiles, own bead only), scrubbing summary and evidence link labels.
+- **`qm_report_friction`** (worker, `coordinator`, and `desk` profiles):
+  appends a non-blocking, secret-scrubbed friction record (`category` in
+  `env`/`tooling`/`harness`/`docs`/`ci`/`other`, required `summary`, optional
+  `detail`, `tool`, and `bead`) with `0600` permissions and bounded lengths to
+  `<state dir>/friction.jsonl` for downstream `quartermaster distill scan`
+  aggregation. Worker profiles default `bead` to their assigned bead and reject
+  cross-bead reports with `not_authorized` (journaling `SCOPE_DENIED`); `role`
+  is always derived from the profile, never caller-supplied. Pure-secret
+  summaries fail with `invalid_request` without writing to disk.
 - **`qm_run_submit`** (`desk` profile only): submits a bounded `goal` run
   (`run-g-<12hex>`) or single-target `STATUS` verb run (`run-v-<64hex>`, single
   bead ID or strictly anchored GitHub PR URL; fleet `STATUS` is refused) under

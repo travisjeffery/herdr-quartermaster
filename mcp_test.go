@@ -597,6 +597,7 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_lease_show",
 		"qm_milestone",
 		"qm_obligation_list",
+		"qm_report_friction",
 		"qm_run_get",
 		"qm_run_list",
 		"qm_signal_get",
@@ -612,6 +613,7 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_lease_show",
 		"qm_milestone",
 		"qm_obligation_list",
+		"qm_report_friction",
 		"qm_run_get",
 		"qm_run_list",
 		"qm_signal_emit",
@@ -627,6 +629,7 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_lease_renew",
 		"qm_lease_show",
 		"qm_obligation_list",
+		"qm_report_friction",
 		"qm_run_cancel",
 		"qm_run_get",
 		"qm_run_list",
@@ -641,6 +644,7 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_events_poll",
 		"qm_lease_show",
 		"qm_obligation_list",
+		"qm_report_friction",
 		"qm_run_cancel",
 		"qm_run_get",
 		"qm_run_list",
@@ -3501,5 +3505,202 @@ func TestV2AuthB_MCPT0PermanentOmissionAndMinus32602(t *testing.T) {
 	})))
 	if ansErr.Error.Code != qmpInvalidRequest {
 		t.Fatalf("MCP ANSWER refusal = %+v, want invalid_request", ansErr.Error)
+	}
+}
+
+func TestMCPReportFriction(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	now := time.Date(2026, 12, 9, 17, 0, 0, 0, time.UTC)
+
+	var deniedEvents []string
+	journalDenied := func(bead, tool, detail string) {
+		deniedEvents = append(deniedEvents, bead+":"+tool+":"+detail)
+	}
+
+	// 1. Read-only worker (investigator) reports friction with secrets -> scrubbed, scoped to own bead, 0600 perms.
+	invSrv := mcpNewTestServer(t, roleInvestigator, defaultConfig(), mcpTestEnvMap(
+		"QUARTERMASTER_BEAD", "work-0142",
+		"QUARTERMASTER_ROLE", roleInvestigator,
+	), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now }
+		sc.JournalScopeDenied = journalDenied
+	})
+
+	resp := mcpRoundTrip(t, invSrv, mcpTestCallReq(t, "fr-1", mcpProtocolVersion, "qm_report_friction", map[string]any{
+		"v":        1,
+		"category": "env",
+		"summary":  "go test failed with token " + "ghp" + "_mcpsecret1234567890",
+		"detail":   "Authorization: Bearer " + "sk" + "-proj-mcpsecretvalue999999 while fetching module",
+		"tool":     "go",
+	}))
+	res := mcpDecodeToolCallResult(t, resp)
+	if res.IsError {
+		t.Fatalf("investigator qm_report_friction failed: %s", res.Content[0].Text)
+	}
+	var frRes mcpFrictionResult
+	if err := json.Unmarshal(res.StructuredContent, &frRes); err != nil {
+		t.Fatalf("unmarshal friction result: %v", err)
+	}
+	if frRes.Kind != "friction" || frRes.Record.Bead != "work-0142" || frRes.Record.Role != roleInvestigator || frRes.Record.Source != "mcp" {
+		t.Fatalf("unexpected friction result: %+v", frRes)
+	}
+	if !slices.Contains(frRes.Redactions, "secrets") {
+		t.Fatalf("expected secrets redaction tag, got %v", frRes.Redactions)
+	}
+	if strings.Contains(res.Content[0].Text, "mcpsecret") {
+		t.Fatalf("secret leaked in MCP response: %s", res.Content[0].Text)
+	}
+
+	// 2. Worker cross-bead friction report is refused with not_authorized and journals SCOPE_DENIED.
+	crossResp := mcpRoundTrip(t, invSrv, mcpTestCallReq(t, "fr-cross", mcpProtocolVersion, "qm_report_friction", map[string]any{
+		"v":        1,
+		"category": "tooling",
+		"summary":  "cross-bead attempt",
+		"bead":     "work-9999",
+	}))
+	crossErr := mcpDecodeDomainError(t, crossResp)
+	if crossErr.Error.Code != qmpNotAuthorized {
+		t.Fatalf("cross-bead qm_report_friction code = %q, want not_authorized", crossErr.Error.Code)
+	}
+	if len(deniedEvents) != 1 || !strings.Contains(deniedEvents[0], "work-0142:qm_report_friction:") {
+		t.Fatalf("expected SCOPE_DENIED journal event, got %v", deniedEvents)
+	}
+
+	// 3. Coordinator and desk can report friction with or without optional bead.
+	coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, defaultConfig(), mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now.Add(time.Minute) }
+	})
+	coordRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "fr-coord", mcpProtocolVersion, "qm_report_friction", map[string]any{
+		"v":        1,
+		"category": "harness",
+		"summary":  "dispatch worktree cleanup lag",
+	})))
+	if coordRes.IsError {
+		t.Fatalf("coordinator qm_report_friction failed: %s", coordRes.Content[0].Text)
+	}
+	var coordFr mcpFrictionResult
+	if err := json.Unmarshal(coordRes.StructuredContent, &coordFr); err != nil {
+		t.Fatal(err)
+	}
+	if coordFr.Record.Role != mcpProfileCoordinator || coordFr.Record.Bead != "" {
+		t.Fatalf("unexpected coordinator friction record: %+v", coordFr.Record)
+	}
+
+	deskSrv := mcpNewTestServer(t, mcpProfileDesk, defaultConfig(), mcpTestEnvMap(layerEnv, layerDesk), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now.Add(2 * time.Minute) }
+	})
+	deskRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "fr-desk", mcpProtocolVersion, "qm_report_friction", map[string]any{
+		"v":        1,
+		"category": "docs",
+		"summary":  "docs missing friction flag",
+		"bead":     "work-0143",
+	})))
+	if deskRes.IsError {
+		t.Fatalf("desk qm_report_friction failed: %s", deskRes.Content[0].Text)
+	}
+	var deskFr mcpFrictionResult
+	if err := json.Unmarshal(deskRes.StructuredContent, &deskFr); err != nil {
+		t.Fatal(err)
+	}
+	if deskFr.Record.Role != mcpProfileDesk || deskFr.Record.Bead != "work-0143" {
+		t.Fatalf("unexpected desk friction record: %+v", deskFr.Record)
+	}
+
+	// 4. Protocol & schema rejections (-32602): missing required, unknown/case-variant, spoofed privilege, forbidden argv.
+	protoBad := []struct {
+		name string
+		args map[string]any
+	}{
+		{"missing category", map[string]any{"summary": "no category"}},
+		{"missing summary", map[string]any{"category": "env"}},
+		{"unknown role field", map[string]any{"category": "env", "summary": "x", "role": "coordinator"}},
+		{"case-variant field", map[string]any{"Category": "env", "summary": "x"}},
+		{"spoofed actor", map[string]any{"category": "env", "summary": "x", "actor": "operator"}},
+		{"spoofed by", map[string]any{"category": "env", "summary": "x", "by": "human"}},
+		{"forbidden command field", map[string]any{"category": "env", "summary": "x", "command": "go test"}},
+		{"forbidden cmd field", map[string]any{"category": "env", "summary": "x", "cmd": "go test"}},
+	}
+	for _, tc := range protoBad {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mcpRoundTrip(t, invSrv, mcpTestCallReq(t, "bad-"+tc.name, mcpProtocolVersion, "qm_report_friction", tc.args))
+			if r.Error == nil || r.Error.Code != mcpErrInvalidParams {
+				t.Fatalf("%s: got result=%s err=%+v, want -32602", tc.name, string(r.Result), r.Error)
+			}
+		})
+	}
+
+	// 5. Domain validation errors: invalid category, invalid bead, pure-secret summary, state dir mismatch.
+	for _, tc := range []struct {
+		name     string
+		args     map[string]any
+		wantCode qmpCode
+	}{
+		{"invalid category", map[string]any{"category": "bogus", "summary": "something"}, qmpInvalidRequest},
+		{"invalid bead", map[string]any{"category": "env", "summary": "something", "bead": "bad bead!"}, qmpInvalidRequest},
+		{"pure-secret summary", map[string]any{"category": "env", "summary": "ghp" + "_puresecret1234567890"}, qmpInvalidRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "dom-"+tc.name, mcpProtocolVersion, "qm_report_friction", tc.args)))
+			if errEnv.Error.Code != tc.wantCode {
+				t.Fatalf("%s: code = %q, want %q", tc.name, errEnv.Error.Code, tc.wantCode)
+			}
+		})
+	}
+
+	// Verify persisted friction.jsonl contains exactly the 3 valid records, 0600 perms, and zero secrets.
+	// Also verify mutating worker (implementer) with explicit matching bead and state_dir mismatch fail-closed.
+	implSrv := mcpNewTestServer(t, roleImplementer, defaultConfig(), mcpTestEnvMap(
+		"QUARTERMASTER_BEAD", "work-0144",
+	), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.Now = func() time.Time { return now.Add(3 * time.Minute) }
+	})
+	implRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, implSrv, mcpTestCallReq(t, "fr-impl", mcpProtocolVersion, "qm_report_friction", map[string]any{
+		"v":        1,
+		"category": "ci",
+		"summary":  "ci cache restore timeout",
+		"bead":     "work-0144",
+	})))
+	if implRes.IsError {
+		t.Fatalf("implementer qm_report_friction failed: %s", implRes.Content[0].Text)
+	}
+	mismatchSrv := mcpNewTestServer(t, mcpProfileCoordinator, defaultConfig(), mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
+		sc.StateDir = t.TempDir()
+		sc.Now = func() time.Time { return now.Add(4 * time.Minute) }
+	})
+	mismatchErr := mcpDecodeDomainError(t, mcpRoundTrip(t, mismatchSrv, mcpTestCallReq(t, "fr-mismatch", mcpProtocolVersion, "qm_report_friction", map[string]any{
+		"v":        1,
+		"category": "env",
+		"summary":  "should fail closed on state dir mismatch",
+	})))
+	if mismatchErr.Error.Code != qmpUnavailable {
+		t.Fatalf("state_dir mismatch code = %q, want unavailable", mismatchErr.Error.Code)
+	}
+
+	fPath := frictionPathInDir(stateDir)
+	info, err := os.Stat(fPath)
+	if err != nil {
+		t.Fatalf("stat friction.jsonl: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("friction.jsonl perm = %#o, want 0600", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(fPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "mcpsecret") || strings.Contains(string(raw), "puresecret") {
+		t.Fatalf("secret leaked on disk: %s", string(raw))
+	}
+	recs, err := readFrictionFromDir(stateDir, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 4 {
+		t.Fatalf("persisted %d friction records, want 4: %+v", len(recs), recs)
 	}
 }

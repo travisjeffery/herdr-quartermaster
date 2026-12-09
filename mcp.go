@@ -119,6 +119,7 @@ var (
 		"qm_events_poll",
 		"qm_lease_show",
 		"qm_obligation_list",
+		"qm_report_friction",
 		"qm_run_cancel",
 		"qm_run_get",
 		"qm_run_list",
@@ -135,6 +136,7 @@ var (
 		"qm_lease_renew",
 		"qm_lease_show",
 		"qm_obligation_list",
+		"qm_report_friction",
 		"qm_run_cancel",
 		"qm_run_get",
 		"qm_run_list",
@@ -151,6 +153,7 @@ var (
 		"qm_lease_show",
 		"qm_milestone",
 		"qm_obligation_list",
+		"qm_report_friction",
 		"qm_run_get",
 		"qm_run_list",
 		"qm_signal_get",
@@ -166,6 +169,7 @@ var (
 		"qm_lease_show",
 		"qm_milestone",
 		"qm_obligation_list",
+		"qm_report_friction",
 		"qm_run_get",
 		"qm_run_list",
 		"qm_signal_emit",
@@ -1311,6 +1315,8 @@ func (s *mcpServer) dispatchTool(ctx context.Context, name string, raw json.RawM
 		return s.toolAsk(raw, keys)
 	case "qm_milestone":
 		return s.toolMilestone(raw, keys)
+	case "qm_report_friction":
+		return s.toolReportFriction(raw, keys)
 	case "qm_run_submit":
 		return s.toolRunSubmit(ctx, raw, keys)
 	case "qm_run_cancel":
@@ -2518,6 +2524,86 @@ func scrubMilestoneRecord(rec MilestoneRecord, red *redactionTracker) MilestoneR
 		rec.Evidence = &ev
 	}
 	return rec
+}
+
+// 10b. qm_report_friction (non-blocking friction log; workers, coordinator, desk)
+type mcpFrictionResult struct {
+	V          int            `json:"v"`
+	Kind       string         `json:"kind"`
+	Record     FrictionRecord `json:"record"`
+	Redactions []string       `json:"redactions"`
+}
+
+func (s *mcpServer) toolReportFriction(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
+	var in struct {
+		V        *int   `json:"v"`
+		Category string `json:"category"`
+		Summary  string `json:"summary"`
+		Detail   string `json:"detail"`
+		Tool     string `json:"tool"`
+		Bead     string `json:"bead"`
+	}
+	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
+		return nil, rpcErr, nil
+	}
+	if _, ok := keys["category"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"category\""}, nil
+	}
+	if _, ok := keys["summary"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"summary\""}, nil
+	}
+	if err := checkMCPArgVersion(in.V); err != nil {
+		return nil, nil, err
+	}
+
+	targetBead := strings.TrimSpace(in.Bead)
+	if targetBead == "" {
+		targetBead = s.profile.BeadScope
+	}
+	if targetBead != "" && (len(targetBead) > frictionMaxBeadRunes || !beadName.MatchString(targetBead)) {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead id %q", targetBead)
+	}
+	if s.profile.BeadScope != "" && targetBead != s.profile.BeadScope {
+		s.journalScopeDenied(s.profile.BeadScope, "qm_report_friction", "cross-bead friction report refused")
+		return nil, nil, qmpErr(qmpNotAuthorized, nil, "worker may only report friction on its own assigned bead")
+	}
+
+	stateRoot, err := s.checkWriteStateDir()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	rec, redacted, err := recordFrictionInDir(stateRoot, FrictionInput{
+		Category: in.Category,
+		Summary:  in.Summary,
+		Detail:   in.Detail,
+		Tool:     in.Tool,
+		Bead:     targetBead,
+		Role:     s.profile.Name,
+		Source:   "mcp",
+		At:       s.now().UTC(),
+	})
+	if err != nil {
+		var verr *frictionValidationError
+		if errors.As(err, &verr) {
+			return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": verr.Field}, "%s", verr.Message)
+		}
+		return nil, nil, qmpErr(qmpUnavailable, nil, "could not persist friction record")
+	}
+
+	red := newRedactionTracker(WorkProjectionAgent)
+	rec.Summary = red.scrubText(rec.Summary)
+	rec.Detail = red.scrubText(rec.Detail)
+	rec.Tool = red.scrubText(rec.Tool)
+	if redacted {
+		red.add("secrets")
+	}
+	return mcpFrictionResult{
+		V:          qmpVersion,
+		Kind:       "friction",
+		Record:     rec,
+		Redactions: red.list(),
+	}, nil, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -4099,6 +4185,25 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 					},
 				},
 				"required": []string{"phase", "summary"},
+			},
+			Annotations: wrAnn,
+		},
+		"qm_report_friction": {
+			Name:        "qm_report_friction",
+			Title:       "Report Harness or Environment Friction",
+			Description: "Append a non-blocking, secret-scrubbed friction entry to friction.jsonl for downstream distill aggregation. Never blocks, prompts, or mutates task authority.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":        map[string]any{"type": "integer", "const": qmpVersion},
+					"category": map[string]any{"type": "string", "enum": slices.Clone(frictionCategories)},
+					"summary":  map[string]any{"type": "string", "description": "Concise description of the harness, tooling, or environment friction."},
+					"detail":   map[string]any{"type": "string", "description": "Optional additional context or sanitized error excerpt."},
+					"tool":     map[string]any{"type": "string", "description": "Optional tool or CLI name involved."},
+					"bead":     map[string]any{"type": "string", "description": "Optional bead ID (workers are scoped to their own assigned bead)."},
+				},
+				"required": []string{"category", "summary"},
 			},
 			Annotations: wrAnn,
 		},
