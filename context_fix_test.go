@@ -263,6 +263,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "VERIFY:",
 				"NEEDS_ME ANSWERED:", "read-only verifier", "quartermaster close", "## Acceptance",
 				"SHA-256", "lock:bench-cpu",
+				"diagnosis→fix", "read-only isolation", "security_paths", "automated review gate",
 			},
 		},
 		{
@@ -274,6 +275,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 				"NEEDS_ME ANSWERED:", "[quartermaster.delegation]", "[quartermaster.dialog-answer]",
 				"QUARTERMASTER_LAYER=exec", "Never write under the desk directory", "never `quartermaster inbox done` its item",
 				"read-only verifier", "quartermaster close", "## Acceptance", "SHA-256",
+				"diagnosis→fix", "read-only isolation", "security_paths", "automated review gate",
 			},
 		},
 		{

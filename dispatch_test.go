@@ -893,3 +893,20 @@ func TestDispatchAndCoordinatorActionableCLIErrors(t *testing.T) {
 		t.Errorf("unknown coordinator command err = %v, want actionable hint", err)
 	}
 }
+
+func TestBriefSingleWorkerDiagnosisToFixGuidance(t *testing.T) {
+	b := Bead{ID: "task-77", Title: "Diagnose and fix flaky retry", Status: StatusInProgress}
+	for name, useGitHub := range map[string]bool{"github": true, "forge-agnostic": false} {
+		got := briefWithForge(b, "alice/task-77-retry", "/wt/task-77", "", "", useGitHub)
+		for _, want := range []string{
+			"Own diagnosis, implementation, and verification end-to-end in this worker",
+			"avoid unnecessary investigator handoffs",
+			"## Acceptance",
+			"read-only verifier",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s brief missing %q:\n%s", name, want, got)
+			}
+		}
+	}
+}

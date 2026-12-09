@@ -893,3 +893,50 @@ func TestRoleUnknownErrorHintAndAutoresearchForgeAgnosticBrief(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamlinedRoleGuidanceAndNoMandatoryHandoffs(t *testing.T) {
+	directCfg := Config{Repo: "/r", Operator: "alice"}
+	delegatedCfg := directCfg
+	delegatedCfg.CoordinatorMode = coordinatorModeDelegated
+
+	for name, guide := range map[string]string{
+		"direct":    coordinatorGuide(directCfg),
+		"delegated": coordinatorGuide(delegatedCfg),
+	} {
+		for _, want := range []string{
+			"Keep diagnosis→fix in one `implementer` worker by default",
+			"strict read-only isolation",
+			"rather than mandatory investigator→implementer handoffs",
+			"avoid stacking intermediate review loops on routine PRs already covered by an automated review gate",
+			"high-risk `security_paths`",
+			"auto-trigger skips routine non-`security_paths` PRs covered by an automated review gate while always escalating `security_paths`",
+			"read-only verifier",
+		} {
+			if !strings.Contains(guide, want) {
+				t.Errorf("%s coordinatorGuide missing streamlined guidance %q", name, want)
+			}
+		}
+	}
+
+	b := Bead{ID: "task-stream", Title: "Diagnose and fix cache race", Status: StatusInProgress}
+	inv := briefForRole(b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-stream", "/r", "", "", "")
+	for _, want := range []string{
+		"strict read-only isolation boundary",
+		"one implementer can own the fix end-to-end",
+		"ZERO mutations",
+	} {
+		if !strings.Contains(inv, want) {
+			t.Errorf("investigatorBrief missing %q:\n%s", want, inv)
+		}
+	}
+
+	rev := briefForRole(b, builtinRolePreset(roleReviewer), "", "/state/roles/task-stream", "/r", "", "", "")
+	for _, want := range []string{
+		"avoid redundant churn over passing automated checks",
+		"respect any configured review-loop round cap",
+	} {
+		if !strings.Contains(rev, want) {
+			t.Errorf("reviewerBrief missing %q:\n%s", want, rev)
+		}
+	}
+}

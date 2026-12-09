@@ -12,11 +12,20 @@ under `[roles.<name>]` in `~/.config/quartermaster/config.toml`:
 
 | Role | Default `worktree` | Default `brief` | Purpose |
 | --- | --- | --- | --- |
-| `implementer` | `true` | `implementer` | Default coding worker. Preserves existing worktree, branch, PR-authoring, and auto-merge workflow verbatim. |
-| `reviewer` | `false` | `reviewer` | Skeptical, evidence-first PR or pre-PR reviewer. Inspects full diff, tests/CI checks, and all review threads against the target bead's description, design notes, and `## Acceptance` criteria; records structured `can_merge` / `cannot_merge` verdicts via `quartermaster review verdict` (routing findings back to the implementer via `quartermaster tell`, and escalating to `needs_me` if an optional positive `max_rounds` cap is configured and reached); omits PR-authoring/auto-merge boilerplate; approves at the exact verified head SHA only when explicitly authorized with zero blocking findings. Never includes bead IDs or AI tooling mentions in public reviews. |
-| `investigator` | `false` | `investigator` | Strictly read-only triage and root-cause diagnosis. Gathers live evidence with zero mutations to repos, PRs, or infrastructure; summarizes findings and recommended follow-up beads with `## Acceptance` criteria. |
+| `implementer` | `true` | `implementer` | Default coding worker. Owns diagnosis, implementation, testing, PR authoring, and auto-merge end-to-end in one context without splitting a separate investigator handoff. |
+| `reviewer` | `false` | `reviewer` | Skeptical, evidence-first PR or pre-PR reviewer reserved for high-risk `security_paths` diffs, pre-PR checks, or explicit opt-in reviews (avoiding redundant stacking on routine PRs already covered by an automated review gate). Inspects full diff, tests/CI checks, and all review threads against the target bead's description, design notes, and `## Acceptance` criteria; records structured `can_merge` / `cannot_merge` verdicts via `quartermaster review verdict` (routing findings back to the implementer via `quartermaster tell`, and escalating to `needs_me` if an optional positive `max_rounds` cap is configured and reached); omits PR-authoring/auto-merge boilerplate; approves at the exact verified head SHA only when explicitly authorized with zero blocking findings. Never includes internal tracking IDs or tooling mentions in public reviews. |
+| `investigator` | `false` | `investigator` | Strictly read-only triage and root-cause diagnosis reserved for tasks that genuinely require a read-only isolation boundary (live incident triage, audits, planning councils, or read-only research). Gathers live evidence with zero mutations to repos, PRs, or infrastructure; summarizes findings and self-contained follow-up beads with `## Acceptance` criteria so one implementer can own any fix end-to-end. |
 | `rollout` | `false` | `rollout` | Post-merge rollout and live verification. Uses `rolling-out`, optional `rollout-target:<target>` target-class dial gating (Class 5 for configured `[autonomy] dev`, Class 6 for other non-prod, Class 7 for prod/unmatched), and Actions run URLs; validates IaC previews with `quartermaster gate plan`, respects autonomy dial and `needs_me` gates, verifies live acceptance criteria, and closes via `quartermaster close`. |
 | `autoresearch` | `true` | `autoresearch` | Constraint-gated `pi-autoresearch` optimization worker (`agent = "pi"`). Requires a pinned `[autoresearch] extension_path`, explicit `maxIterations` and autonomy spend bounds, and `lock:bench-cpu` serialization; enforces immutable harness & `frozen_paths` SHA-256 verification via `pi/quartermaster.ts`, skips `bd prime` compaction bloat, suppresses `review:required` auto-trigger while `autoresearch:running` is set, bridges milestones/stops via `.auto/hooks/after.sh`, and enforces clean `.auto/`-free branch diffs before PR creation or `quartermaster close`. |
+
+## Choosing when to split roles (avoid mandatory handoffs)
+
+Keep work in one worker unless a role boundary provides real isolation or risk control:
+
+- **Diagnosis → fix stays in one `implementer` worker by default:** when a bug or feature requires inspecting code/logs and then shipping a fix, dispatch a single `implementer` worker. Avoid splitting an `investigator` bead just to diagnose before creating an `implementer` bead to fix it—the handoff duplicates context without adding safety.
+- **Reserve `investigator` for strict read-only isolation:** use `--role investigator` when mutations must be prevented by construction—live production incident triage, security/architecture audits, multi-model planning councils, or read-only research where no code edit is planned. When an investigation does uncover a concrete fix, capture crisp facts once so a single `implementer` can ship it end-to-end.
+- **Reserve `reviewer` / `review:required` for high-risk or opt-in passes:** avoid stacking intermediate review loops on routine PRs when CI or an automated PR review gate already covers the commit. Use `review:required` and `[review] security_paths` for sensitive paths (auth, IAM, workflows, migrations), pre-PR validation of complex changes, or explicit opt-in reviews via `quartermaster review request`. Completion-time acceptance verification for `rolling-out`, Actions-run, and no-PR beads remains enforced independently by the read-only verifier on `quartermaster close`.
+- **Use `rollout` for distinct post-merge target stages:** attach `role:rollout` + `rollout-target:<target>` when post-merge deployment, provisioning, or live environment verification needs target-class autonomy gating (`dev` Class 5, other non-prod Class 6, `prod` Class 7).
 
 ## Selecting and persisting a role
 
@@ -135,12 +144,17 @@ containing `name`, `worktree`, `agent`, `model`, `thinking`, `args`, `brief`,
 Two built-in workflow helpers build directly on `reviewer` and `rollout` roles:
 
 - **Implementer ↔ reviewer ping-pong (`quartermaster review`)**: runs a
-  worktree-free `role:reviewer` pass against an implementer bead's exact head
-  commit SHA, tracks rounds and head-SHA dedup in
-  `<state>/review-loops/<bead>.json`, routes blocking `cannot_merge` findings
-  back to the implementer via `quartermaster tell`, and is uncapped by default
-  (`max_rounds = 0`), escalating to `needs_me` only when an explicit positive
-  `max_rounds` cap (`[review] max_rounds` or `--max-rounds N`) is reached.
+  worktree-free `role:reviewer` (or path-escalated `security-review`) pass
+  against an implementer bead's exact head commit SHA, tracks rounds and
+  active-cycle head-SHA dedup in `<state>/review-loops/<bead>.json`, routes
+  blocking `cannot_merge` findings back to the implementer via
+  `quartermaster tell`, and avoids stacking redundant auto-triggered reviewers
+  on routine non-`security_paths` PRs already covered by an automated PR review
+  gate while always escalating `[review] security_paths` diffs. Rounds are
+  uncapped by default (`max_rounds = 0`), escalating to `needs_me` when an
+  explicit positive `max_rounds` cap (`[review] max_rounds` or
+  `--max-rounds N`) is reached; automated callers cannot raise, uncap, or reset
+  an active positive cap.
 - **Chained implement → rollout (`quartermaster rollout chain`,
   `quartermaster dispatch --rollout-target <target>`)**: attaches a dependent
   worktree-free `role:rollout` bead with `rollout-target:<target>` and a
