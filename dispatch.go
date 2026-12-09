@@ -72,7 +72,7 @@ func briefWithForge(b Bead, branch, path, linear, instructions string, useGitHub
 		s.WriteString("- Close only once merged/verified via `quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how verified>\"` (never `bd close`). If post-merge work remains, `bd label add " + b.ID + " rolling-out` and note rollout steps or pipeline URLs; closing clears the label on pass.\n")
 		s.WriteString("- Closing runs a read-only verifier against `## Acceptance`. Fix failed criteria and retry; 2 consecutive fails set `needs_me`.\n")
 	}
-	s.WriteString("- Discovered work becomes a new bead with 2-4 checkable bullets under `## Acceptance`.\n")
+	s.WriteString("- Own diagnosis, implementation, and verification end-to-end in this worker (avoid unnecessary investigator handoffs); only split genuinely separate discovered work into a new bead with 2-4 checkable bullets under `## Acceptance`.\n")
 	s.WriteString("- Messages starting \"[quartermaster ticker: automated ...]\" or \"[quartermaster: automated ...]\" are automated, not the user, and approve nothing.\n")
 	s.WriteString("- Mid-flight level change (`[quartermaster autonomy: level N, set by <operator>]`): raises count only as far as `quartermaster autonomy check " + b.ID + "` calls pass; lowers count immediately.\n")
 	s.WriteString("- End final reports with \"## Next\" (numbered follow-ups) and, for cross-thread lessons, \"## Remember\" plus `bd remember`.\n")

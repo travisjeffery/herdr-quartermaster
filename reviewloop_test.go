@@ -1426,3 +1426,686 @@ func TestV2AuthC_ReviewLoopHelperOnlyViaApplyWait(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	noWorktree := false
+	secPatterns := []string{"**/auth/**", "**/migrations/**"}
+
+	t.Run("skips routine PR covered by pending then passing automated review check, and explicit request still overrides", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		cfg.Autonomy.Level = 5
+		cfg.Review.SecurityPaths = secPatterns
+		cfg.Roles = map[string]RoleConfig{
+			"security-review": {Worktree: &noWorktree, Brief: roleReviewer},
+		}
+
+		impl := Bead{ID: "task-routine", Title: "Polish cache metrics", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		f := newFakeReviewEnv(impl)
+		f.changedFiles[testHeadSHA1] = []string{"pkg/cache/metrics.go"}
+		f.tellErr["rev-1"] = errors.New("not running")
+
+		autoCalls := 0
+		diffCalls := 0
+		var events []Event
+		trigEnv := reviewLoopTriggerEnv{
+			resolveHead: resolveOpenPRReviewHead,
+			changedFiles: func(th Thread, headSHA string) ([]string, error) {
+				diffCalls++
+				return []string{"pkg/cache/metrics.go"}, nil
+			},
+			autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+				autoCalls++
+				return requestReview(cfg, f.env(), b.ID, ReviewRequestOpts{HeadSHA: headSHA, PRURL: prURL, SpawnReviewer: true, By: "ticker"})
+			},
+			event: func(e Event) error { events = append(events, e); return nil },
+		}
+
+		pr := &PR{
+			State:   "OPEN",
+			HeadSHA: testHeadSHA1,
+			URL:     "https://github.com/example/repo/pull/101",
+			Checks: []Check{
+				{Name: "go test", Status: "COMPLETED", Conclusion: "SUCCESS"},
+				{Name: "PR Review", Status: "IN_PROGRESS"},
+			},
+		}
+		threads := []Thread{{Bead: impl, PR: pr, Agent: &Agent{Name: "task-routine", Status: "idle"}}}
+
+		// Tick 1: pending automated review check defers without spawning or emitting review_needed.
+		lines1 := checkReviewLoopsPass(cfg, trigEnv, threads, now)
+		if autoCalls != 0 || diffCalls != 1 || len(events) != 0 || len(lines1) != 1 || !strings.Contains(lines1[0], "skipped redundant review") || !strings.Contains(lines1[0], "pending") {
+			t.Fatalf("pending gate tick unexpected: autoCalls=%d diffCalls=%d events=%+v lines=%v", autoCalls, diffCalls, events, lines1)
+		}
+		st, ok, err := loadReviewLoop("task-routine")
+		if err != nil || !ok || st.SkippedHeadSHA != testHeadSHA1 || st.NotifiedHeadSHA != "" {
+			t.Fatalf("pending skip state = %+v (ok=%v err=%v), want SkippedHeadSHA set and NotifiedHeadSHA empty", st, ok, err)
+		}
+
+		// Tick 2 while still pending: silent no-op and does not repeat git diff.
+		linesDup := checkReviewLoopsPass(cfg, trigEnv, threads, now.Add(time.Minute))
+		if len(linesDup) != 0 || autoCalls != 0 || diffCalls != 1 || len(events) != 0 {
+			t.Fatalf("repeated pending tick should be silent no-op without re-diffing: lines=%v autoCalls=%d diffCalls=%d events=%+v", linesDup, autoCalls, diffCalls, events)
+		}
+
+		// Tick 3: automated review check finishes SUCCESS -> records conclusive skip with NotifiedHeadSHA.
+		pr.Checks[1] = Check{Name: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"}
+		linesDone := checkReviewLoopsPass(cfg, trigEnv, threads, now.Add(2*time.Minute))
+		if autoCalls != 0 || len(events) != 0 || len(linesDone) != 1 || !strings.Contains(linesDone[0], "success") {
+			t.Fatalf("completed gate tick unexpected: autoCalls=%d events=%+v lines=%v", autoCalls, events, linesDone)
+		}
+		st, ok, err = loadReviewLoop("task-routine")
+		if err != nil || !ok || st.NotifiedHeadSHA != testHeadSHA1 || st.SkippedHeadSHA != testHeadSHA1 {
+			t.Fatalf("conclusive skip state = %+v (ok=%v err=%v)", st, ok, err)
+		}
+
+		// review status (single and table) clearly surfaces cap and skipped automated gate.
+		var statusBuf bytes.Buffer
+		if err := reviewCmd(cfg, f.env(), []string{"status", "task-routine"}, strings.NewReader(""), &statusBuf); err != nil {
+			t.Fatalf("review status single: %v", err)
+		}
+		if !strings.Contains(statusBuf.String(), "cap:      uncapped") || !strings.Contains(statusBuf.String(), "skipped:  @1111111") {
+			t.Fatalf("review status single missing cap/skipped details:\n%s", statusBuf.String())
+		}
+		statusBuf.Reset()
+		if err := reviewCmd(cfg, f.env(), []string{"status"}, strings.NewReader(""), &statusBuf); err != nil {
+			t.Fatalf("review status table: %v", err)
+		}
+		if !strings.Contains(statusBuf.String(), "skipped_gate") || !strings.Contains(statusBuf.String(), "1111111") {
+			t.Fatalf("review status table missing skipped_gate:\n%s", statusBuf.String())
+		}
+
+		// Explicit manual review request still overrides an earlier automated-gate skip.
+		reqRes, err := requestReview(cfg, f.env(), "task-routine", ReviewRequestOpts{
+			HeadSHA:       testHeadSHA1,
+			PRURL:         pr.URL,
+			SpawnReviewer: true,
+			By:            "coordinator",
+		})
+		if err != nil || reqRes.Deduplicated || reqRes.State.CurrentRound != 1 || reqRes.State.SkippedHeadSHA != "" || reqRes.State.SkippedGate != "" {
+			t.Fatalf("explicit manual request after auto-skip failed: res=%+v err=%v", reqRes, err)
+		}
+	})
+
+	t.Run("pending automated review check turning SKIPPED or TIMED_OUT falls back to triggering review", func(t *testing.T) {
+		for _, conclusion := range []string{"SKIPPED", "TIMED_OUT"} {
+			t.Run(conclusion, func(t *testing.T) {
+				t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+				cfg := defaultConfig()
+				cfg.Autonomy.Level = 5
+				impl := Bead{ID: "task-fall", Title: "Routine PR", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+				f := newFakeReviewEnv(impl)
+				f.tellErr["rev-1"] = errors.New("not running")
+
+				autoCalls := 0
+				trigEnv := reviewLoopTriggerEnv{
+					resolveHead: resolveOpenPRReviewHead,
+					autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+						autoCalls++
+						return requestReview(cfg, f.env(), b.ID, ReviewRequestOpts{HeadSHA: headSHA, PRURL: prURL, SpawnReviewer: true, By: "ticker"})
+					},
+				}
+				pr := &PR{
+					State:   "OPEN",
+					HeadSHA: testHeadSHA1,
+					URL:     "https://github.com/example/repo/pull/102",
+					Checks:  []Check{{Name: "PR Review", Status: "IN_PROGRESS"}},
+				}
+				threads := []Thread{{Bead: impl, PR: pr, Agent: &Agent{Name: "task-fall", Status: "idle"}}}
+
+				checkReviewLoopsPass(cfg, trigEnv, threads, now)
+				if autoCalls != 0 {
+					t.Fatalf("pending review check should defer first tick, got %d calls", autoCalls)
+				}
+
+				pr.Checks[0] = Check{Name: "PR Review", Status: "COMPLETED", Conclusion: conclusion}
+				lines := checkReviewLoopsPass(cfg, trigEnv, threads, now.Add(time.Minute))
+				if autoCalls != 1 || len(lines) != 1 || !strings.Contains(lines[0], "auto-triggered:") {
+					t.Fatalf("check conclusion %s should fall back to auto-trigger: calls=%d lines=%v", conclusion, autoCalls, lines)
+				}
+			})
+		}
+	})
+
+	t.Run("skips on current-head bot review or fresh approval, but never on non-code-review checks, ignored checks, truncated gates, or stale bot reviews", func(t *testing.T) {
+		cfg := defaultConfig()
+		cfg.IgnoreChecks = []string{"PR Review"}
+
+		// Non-code-review checks (Dependency Review, license-review, assign-reviewer,
+		// request-review, review-required, require-review, policy/human checks,
+		// preview/review-app environments), ignored matching checks, and stale bot
+		// reviews MUST NOT count as coverage.
+		notCovered := Thread{
+			PR: &PR{
+				State:   "OPEN",
+				HeadSHA: testHeadSHA2,
+				Checks: []Check{
+					{Name: "go test", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "Dependency Review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "dependency-review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "review", WorkflowName: "Dependency Review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "license-review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "assign-reviewer", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "auto-assign-reviewer", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "request-review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "review-required", Status: "COMPLETED", Conclusion: "FAILURE"},
+					{Name: "require-review", Status: "COMPLETED", Conclusion: "FAILURE"},
+					{Name: "codeowners-review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "manual-review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "Schema Review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "deploy-preview", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "Deploy Review App", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "review-env", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"}, // excluded via cfg.IgnoreChecks
+				},
+				Reviews: []Review{
+					{Author: struct {
+						Login string `json:"login"`
+					}{Login: "review-bot[bot]"}, State: "COMMENTED", Bot: true, Commit: struct {
+						OID string `json:"oid"`
+					}{OID: testHeadSHA1}},
+				},
+			},
+		}
+		if reason, concl := automatedPRReviewGate(cfg, notCovered, testHeadSHA2); reason != "" || concl {
+			t.Fatalf("non-code-review/ignored/stale signals must not count as coverage: reason=%q concl=%v", reason, concl)
+		}
+
+		// Truncated review history (MoreReviews) or ReviewProblem must NOT count as conclusive current-head approval.
+		baseApproval := Review{
+			Author: struct {
+				Login string `json:"login"`
+			}{Login: "bob"},
+			State:       "APPROVED",
+			SubmittedAt: now.Add(-time.Hour),
+			Commit: struct {
+				OID string `json:"oid"`
+			}{OID: testHeadSHA2},
+			CanPush: true,
+		}
+		for name, gate := range map[string]*MergeGate{
+			"truncated more_reviews": {Head: testHeadSHA2, Author: "alice", Viewer: "alice", At: now, MoreReviews: true, Reviews: []Review{baseApproval}},
+			"review_problem":         {Head: testHeadSHA2, Author: "alice", Viewer: "alice", At: now, ReviewProblem: "deleted reviewer", Reviews: []Review{baseApproval}},
+		} {
+			th := Thread{PR: &PR{State: "OPEN", HeadSHA: testHeadSHA2, Gate: gate}}
+			if reason, concl := automatedPRReviewGate(defaultConfig(), th, testHeadSHA2); reason != "" || concl {
+				t.Fatalf("%s gate must not count as approval coverage: reason=%q concl=%v", name, reason, concl)
+			}
+		}
+
+		// Current-head bot review covers testHeadSHA2 conclusively.
+		botCovered := Thread{
+			PR: &PR{
+				State:   "OPEN",
+				HeadSHA: testHeadSHA2,
+				Reviews: []Review{
+					{Author: struct {
+						Login string `json:"login"`
+					}{Login: "review-bot[bot]"}, State: "COMMENTED", Bot: true, Commit: struct {
+						OID string `json:"oid"`
+					}{OID: testHeadSHA2}},
+				},
+			},
+		}
+		if reason, concl := automatedPRReviewGate(cfg, botCovered, testHeadSHA2); !concl || !strings.Contains(reason, "review-bot[bot]") {
+			t.Fatalf("current-head bot review should cover conclusively: reason=%q concl=%v", reason, concl)
+		}
+
+		// Fresh independent current-head approval with complete review history covers testHeadSHA2 conclusively.
+		approved := Thread{
+			PR: &PR{
+				State:   "OPEN",
+				HeadSHA: testHeadSHA2,
+				Gate: &MergeGate{
+					Head:    testHeadSHA2,
+					Author:  "alice",
+					Viewer:  "alice",
+					At:      now,
+					Reviews: []Review{baseApproval},
+				},
+			},
+		}
+		if reason, concl := automatedPRReviewGate(cfg, approved, testHeadSHA2); !concl || !strings.Contains(reason, "approval") {
+			t.Fatalf("fresh current-head approval should cover conclusively: reason=%q concl=%v", reason, concl)
+		}
+	})
+
+	t.Run("multi-job PR review workflow does not prematurely conclude on preflight or partial jobs", func(t *testing.T) {
+		cfg := defaultConfig()
+
+		// Preflight job should-run=SUCCESS with actual review job IN_PROGRESS -> pending (not conclusive).
+		wfPending := Thread{
+			PR: &PR{
+				State:   "OPEN",
+				HeadSHA: testHeadSHA1,
+				Checks: []Check{
+					{Name: "should-run", WorkflowName: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "review", WorkflowName: "PR Review", Status: "IN_PROGRESS"},
+				},
+			},
+		}
+		if reason, concl := automatedPRReviewGate(cfg, wfPending, testHeadSHA1); concl || !strings.Contains(reason, "pending") {
+			t.Fatalf("multi-job workflow with pending review job must stay non-conclusive: reason=%q concl=%v", reason, concl)
+		}
+
+		// Preflight job should-run=SUCCESS with actual review job SKIPPED or TIMED_OUT -> NOT covered (fallback triggers).
+		for _, conclusion := range []string{"SKIPPED", "TIMED_OUT"} {
+			wfIncomplete := Thread{
+				PR: &PR{
+					State:   "OPEN",
+					HeadSHA: testHeadSHA1,
+					Checks: []Check{
+						{Name: "should-run", WorkflowName: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+						{Name: "review", WorkflowName: "PR Review", Status: "COMPLETED", Conclusion: conclusion},
+					},
+				},
+			}
+			if reason, concl := automatedPRReviewGate(cfg, wfIncomplete, testHeadSHA1); reason != "" || concl {
+				t.Fatalf("multi-job workflow with should-run=SUCCESS and review=%s must not count as coverage: reason=%q concl=%v", conclusion, reason, concl)
+			}
+		}
+
+		// Two matched review checks in the same workflow where one is SUCCESS and one is IN_PROGRESS or TIMED_OUT.
+		wfTwoJobsPending := Thread{
+			PR: &PR{
+				State:   "OPEN",
+				HeadSHA: testHeadSHA1,
+				Checks: []Check{
+					{Name: "code-review-fast", WorkflowName: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "pr-review", WorkflowName: "PR Review", Status: "IN_PROGRESS"},
+				},
+			},
+		}
+		if reason, concl := automatedPRReviewGate(cfg, wfTwoJobsPending, testHeadSHA1); concl || !strings.Contains(reason, "pending") {
+			t.Fatalf("multi-job review workflow with second job pending must defer: reason=%q concl=%v", reason, concl)
+		}
+		wfTwoJobsTimedOut := Thread{
+			PR: &PR{
+				State:   "OPEN",
+				HeadSHA: testHeadSHA1,
+				Checks: []Check{
+					{Name: "code-review-fast", WorkflowName: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "pr-review", WorkflowName: "PR Review", Status: "COMPLETED", Conclusion: "TIMED_OUT"},
+				},
+			},
+		}
+		if reason, concl := automatedPRReviewGate(cfg, wfTwoJobsTimedOut, testHeadSHA1); reason != "" || concl {
+			t.Fatalf("multi-job review workflow with timed-out review job must fall back: reason=%q concl=%v", reason, concl)
+		}
+
+		// Review job SUCCESS while sibling post-job in the same workflow is still IN_PROGRESS -> defer.
+		wfSiblingPending := Thread{
+			PR: &PR{
+				State:   "OPEN",
+				HeadSHA: testHeadSHA1,
+				Checks: []Check{
+					{Name: "review", WorkflowName: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "publish", WorkflowName: "PR Review", Status: "IN_PROGRESS"},
+				},
+			},
+		}
+		if reason, concl := automatedPRReviewGate(cfg, wfSiblingPending, testHeadSHA1); concl || !strings.Contains(reason, "pending") {
+			t.Fatalf("review workflow with pending sibling job must stay non-conclusive: reason=%q concl=%v", reason, concl)
+		}
+
+		// Multi-job workflow where both should-run and review completed SUCCESS -> conclusive coverage.
+		wfDone := Thread{
+			PR: &PR{
+				State:   "OPEN",
+				HeadSHA: testHeadSHA1,
+				Checks: []Check{
+					{Name: "should-run", WorkflowName: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+					{Name: "review", WorkflowName: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"},
+				},
+			},
+		}
+		if reason, concl := automatedPRReviewGate(cfg, wfDone, testHeadSHA1); !concl || !strings.Contains(reason, "review (success)") {
+			t.Fatalf("completed multi-job review workflow should cover conclusively: reason=%q concl=%v", reason, concl)
+		}
+	})
+
+	t.Run("security_paths diff always escalates even when automated PR review gate is present, and missing diff fails closed", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		cfg.Autonomy.Level = 5
+		cfg.Review.SecurityPaths = secPatterns
+		cfg.Roles = map[string]RoleConfig{
+			"security-review": {Worktree: &noWorktree, Brief: roleReviewer},
+		}
+
+		implSec := Bead{ID: "task-sec-pr", Title: "Harden OIDC check", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		implFailClosed := Bead{ID: "task-fail-closed", Title: "Unknown diff PR", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		f := newFakeReviewEnv(implSec, implFailClosed)
+		f.changedFiles[testHeadSHA1] = []string{"pkg/auth/oidc.go"}
+		f.tellErr["rev-1"] = errors.New("not running")
+		f.tellErr["rev-2"] = errors.New("not running")
+
+		prGate := func(sha string) *PR {
+			return &PR{
+				State:   "OPEN",
+				HeadSHA: sha,
+				URL:     "https://github.com/example/repo/pull/205",
+				Checks:  []Check{{Name: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"}},
+				Reviews: []Review{{
+					Author: struct {
+						Login string `json:"login"`
+					}{Login: "review-bot[bot]"},
+					State: "COMMENTED",
+					Bot:   true,
+					Commit: struct {
+						OID string `json:"oid"`
+					}{OID: sha},
+				}},
+			}
+		}
+
+		trigEnv := reviewLoopTriggerEnv{
+			resolveHead: resolveOpenPRReviewHead,
+			changedFiles: func(th Thread, headSHA string) ([]string, error) {
+				if th.Bead.ID == "task-fail-closed" {
+					return nil, errors.New("git diff unavailable")
+				}
+				return []string{"pkg/auth/oidc.go"}, nil
+			},
+			autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+				return requestReview(cfg, f.env(), b.ID, ReviewRequestOpts{HeadSHA: headSHA, PRURL: prURL, SpawnReviewer: true, By: "ticker"})
+			},
+		}
+
+		lines := checkReviewLoopsPass(cfg, trigEnv, []Thread{
+			{Bead: implSec, PR: prGate(testHeadSHA1), Agent: &Agent{Name: "task-sec-pr", Status: "idle"}},
+			{Bead: implFailClosed, PR: prGate(testHeadSHA2), Agent: &Agent{Name: "task-fail-closed", Status: "idle"}},
+		}, now)
+		if len(lines) != 2 || !strings.Contains(lines[0], "auto-triggered:") || !strings.Contains(lines[1], "auto-triggered:") {
+			t.Fatalf("security_paths and fail-closed diff error must both trigger review: lines=%v", lines)
+		}
+		if len(f.dispatches) != 2 || f.dispatches[0].Role != "security-review" {
+			t.Fatalf("expected security-review escalation on task-sec-pr, got dispatches=%+v", f.dispatches)
+		}
+		// Even when security-review role is unconfigured (fallback to reviewer), matched security paths stay visible.
+		cfgFallback := defaultConfig()
+		cfgFallback.Review.SecurityPaths = secPatterns
+		implFB := Bead{ID: "task-sec-fb", Title: "Update migration", Status: StatusInProgress}
+		fFB := newFakeReviewEnv(implFB)
+		fFB.changedFiles[testHeadSHA3] = []string{"db/migrations/004_idx.sql"}
+		fFB.tellErr["rev-1"] = errors.New("not running")
+		resFB, err := requestReview(cfgFallback, fFB.env(), "task-sec-fb", ReviewRequestOpts{HeadSHA: testHeadSHA3, SpawnReviewer: true})
+		if err != nil || resFB.ReviewerRole != roleReviewer || !strings.Contains(resFB.Prompt, "db/migrations/004_idx.sql") {
+			t.Fatalf("fallback reviewer should still highlight matched security paths: res=%+v err=%v", resFB, err)
+		}
+	})
+
+	t.Run("active changes_requested loop is never skipped by an automated PR review gate", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		cfg.Autonomy.Level = 5
+		impl := Bead{ID: "task-active-cr", Title: "Fix retry bug", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		f := newFakeReviewEnv(impl)
+		f.tellErr["rev-1"] = errors.New("not running")
+
+		if _, err := requestReview(cfg, f.env(), "task-active-cr", ReviewRequestOpts{HeadSHA: testHeadSHA1, SpawnReviewer: true}); err != nil {
+			t.Fatalf("round 1 request: %v", err)
+		}
+		if _, err := recordReviewVerdict(f.env(), "task-active-cr", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA1,
+			Summary:  "Missing nil guard",
+			Findings: []ReviewFinding{{File: "retry.go", Line: 22, Summary: "nil deref"}},
+		}); err != nil {
+			t.Fatalf("round 1 verdict: %v", err)
+		}
+		delete(f.tellErr, "rev-1")
+
+		pr := &PR{
+			State:   "OPEN",
+			HeadSHA: testHeadSHA2,
+			URL:     "https://github.com/example/repo/pull/210",
+			Checks:  []Check{{Name: "PR Review", Status: "COMPLETED", Conclusion: "SUCCESS"}},
+		}
+		trigEnv := reviewLoopTriggerEnv{
+			resolveHead: resolveOpenPRReviewHead,
+			autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+				return requestReview(cfg, f.env(), b.ID, ReviewRequestOpts{HeadSHA: headSHA, PRURL: prURL, SpawnReviewer: true, By: "ticker"})
+			},
+		}
+		lines := checkReviewLoopsPass(cfg, trigEnv, []Thread{{Bead: impl, PR: pr, Agent: &Agent{Name: "task-active-cr", Status: "idle"}}}, now)
+		if len(lines) != 1 || !strings.Contains(lines[0], "auto-triggered:") {
+			t.Fatalf("active changes_requested round 2 must not be skipped: lines=%v", lines)
+		}
+	})
+
+	t.Run("draft PR defers auto-review while worker is working and triggers once idle or ready", func(t *testing.T) {
+		draftWorking := Thread{
+			PR:    &PR{State: "OPEN", IsDraft: true, HeadSHA: testHeadSHA1},
+			Agent: &Agent{Name: "task-draft", Status: "working"},
+		}
+		if sha, ok := resolveOpenPRReviewHead(draftWorking); ok || sha != "" {
+			t.Fatalf("draft PR with working agent should defer: sha=%q ok=%v", sha, ok)
+		}
+		draftIdle := Thread{
+			PR:    &PR{State: "OPEN", IsDraft: true, HeadSHA: testHeadSHA1},
+			Agent: &Agent{Name: "task-draft", Status: "idle"},
+		}
+		if sha, ok := resolveOpenPRReviewHead(draftIdle); !ok || sha != testHeadSHA1 {
+			t.Fatalf("draft PR with idle agent should resolve head: sha=%q ok=%v", sha, ok)
+		}
+		readyWorking := Thread{
+			PR:    &PR{State: "OPEN", IsDraft: false, HeadSHA: testHeadSHA1},
+			Agent: &Agent{Name: "task-draft", Status: "working"},
+		}
+		if sha, ok := resolveOpenPRReviewHead(readyWorking); !ok || sha != testHeadSHA1 {
+			t.Fatalf("non-draft PR should resolve head: sha=%q ok=%v", sha, ok)
+		}
+	})
+}
+
+func TestReviewActiveCycleDedupAndMidLoopCapSafety(t *testing.T) {
+	t.Run("rejects reverted cannot_merge head and deduplicates reverted can_merge head within active cycle", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		impl := Bead{ID: "task-dedup", Title: "Cycle head dedup", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		f := newFakeReviewEnv(impl)
+
+		// Round 1 on sha1 -> cannot_merge; Round 2 on sha2 -> cannot_merge.
+		if _, err := requestReview(cfg, f.env(), "task-dedup", ReviewRequestOpts{HeadSHA: testHeadSHA1}); err != nil {
+			t.Fatalf("round 1 request: %v", err)
+		}
+		if _, err := recordReviewVerdict(f.env(), "task-dedup", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA1,
+			Summary:  "Bug 1",
+			Findings: []ReviewFinding{{File: "a.go", Line: 1, Summary: "bug 1"}},
+		}); err != nil {
+			t.Fatalf("round 1 verdict: %v", err)
+		}
+		if _, err := requestReview(cfg, f.env(), "task-dedup", ReviewRequestOpts{HeadSHA: testHeadSHA2}); err != nil {
+			t.Fatalf("round 2 request: %v", err)
+		}
+		if _, err := recordReviewVerdict(f.env(), "task-dedup", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA2,
+			Summary:  "Bug 2",
+			Findings: []ReviewFinding{{File: "a.go", Line: 2, Summary: "bug 2"}},
+		}); err != nil {
+			t.Fatalf("round 2 verdict: %v", err)
+		}
+
+		// Re-requesting earlier failing sha1 in the same cycle must fail closed.
+		if _, err := requestReview(cfg, f.env(), "task-dedup", ReviewRequestOpts{HeadSHA: testHeadSHA1}); err == nil || !strings.Contains(err.Error(), "already received cannot_merge in round 1") {
+			t.Fatalf("reverted failing head sha1 should be rejected, got %v", err)
+		}
+		// Ticker seeing reverted sha1 must also no-op.
+		var tickerEvents []Event
+		trigEnv := reviewLoopTriggerEnv{
+			resolveHead: func(th Thread) (string, bool) { return testHeadSHA1, true },
+			event:       func(e Event) error { tickerEvents = append(tickerEvents, e); return nil },
+		}
+		lines := checkReviewLoopsPass(cfg, trigEnv, []Thread{{Bead: impl}}, f.now.Add(time.Minute))
+		if len(lines) != 0 || len(tickerEvents) != 0 {
+			t.Fatalf("ticker on already-reviewed active-cycle sha1 should no-op: lines=%v events=%+v", lines, tickerEvents)
+		}
+
+		// Round 3 on sha3 -> can_merge; Round 4 on sha4 -> cannot_merge; reverting to sha3 deduplicates cleanly.
+		if _, err := requestReview(cfg, f.env(), "task-dedup", ReviewRequestOpts{HeadSHA: testHeadSHA3}); err != nil {
+			t.Fatalf("round 3 request: %v", err)
+		}
+		if _, err := recordReviewVerdict(f.env(), "task-dedup", ReviewVerdictInput{
+			Verdict: "can_merge",
+			HeadSHA: testHeadSHA3,
+			Summary: "Clean",
+		}); err != nil {
+			t.Fatalf("round 3 verdict: %v", err)
+		}
+		if _, err := requestReview(cfg, f.env(), "task-dedup", ReviewRequestOpts{HeadSHA: testHeadSHA4}); err != nil {
+			t.Fatalf("round 4 request: %v", err)
+		}
+		if _, err := recordReviewVerdict(f.env(), "task-dedup", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA4,
+			Summary:  "Regression",
+			Findings: []ReviewFinding{{File: "a.go", Line: 4, Summary: "regression"}},
+		}); err != nil {
+			t.Fatalf("round 4 verdict: %v", err)
+		}
+		dup3, err := requestReview(cfg, f.env(), "task-dedup", ReviewRequestOpts{HeadSHA: testHeadSHA3})
+		if err != nil || !dup3.Deduplicated {
+			t.Fatalf("reverted can_merge head sha3 should deduplicate: res=%+v err=%v", dup3, err)
+		}
+		if dup3.State.State != reviewStateApproved || dup3.State.LastHeadSHA != testHeadSHA3 || dup3.State.PassedHeadSHA != testHeadSHA3 {
+			t.Fatalf("reverting to active-cycle can_merge head sha3 should restore approved state: %+v", dup3.State)
+		}
+		if ctxLine := reviewLoopContextLine("task-dedup"); !strings.Contains(ctxLine, "can_merge @3333333") {
+			t.Fatalf("context line after reverting to can_merge sha3 = %q, want can_merge @3333333", ctxLine)
+		}
+
+		// Operator --reset starts a fresh cycle where sha1 can be reviewed again.
+		resReset, err := requestReview(cfg, f.env(), "task-dedup", ReviewRequestOpts{HeadSHA: testHeadSHA1, Reset: true, By: "human"})
+		if err != nil || resReset.Deduplicated || resReset.State.CurrentRound != 1 {
+			t.Fatalf("operator --reset should start fresh cycle on sha1: res=%+v err=%v", resReset, err)
+		}
+	})
+
+	t.Run("superseded verdict-less head is never treated as pending when branch reverts to it", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		impl := Bead{ID: "task-superseded", Title: "Superseded unreviewed head", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		f := newFakeReviewEnv(impl)
+
+		// Round 1 starts on sha1 with no verdict recorded, then round 2 supersedes on sha2 and fails.
+		if _, err := requestReview(cfg, f.env(), "task-superseded", ReviewRequestOpts{HeadSHA: testHeadSHA1}); err != nil {
+			t.Fatalf("round 1 request: %v", err)
+		}
+		if _, err := requestReview(cfg, f.env(), "task-superseded", ReviewRequestOpts{HeadSHA: testHeadSHA2}); err != nil {
+			t.Fatalf("round 2 superseding request: %v", err)
+		}
+		if _, err := recordReviewVerdict(f.env(), "task-superseded", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA2,
+			Summary:  "Broken change on sha2",
+			Findings: []ReviewFinding{{File: "s.go", Line: 8, Summary: "broken"}},
+		}); err != nil {
+			t.Fatalf("round 2 verdict: %v", err)
+		}
+
+		// Branch reverts to unreviewed sha1: ticker must trigger (not permanently skip),
+		// and requestReview must start a real review round (not falsely deduplicate as pending).
+		var events []Event
+		off := false
+		cfgNoAuto := cfg
+		cfgNoAuto.Review.AutoTrigger = &off
+		trigEnv := reviewLoopTriggerEnv{
+			resolveHead: func(th Thread) (string, bool) { return testHeadSHA1, true },
+			event:       func(e Event) error { events = append(events, e); return nil },
+		}
+		lines := checkReviewLoopsPass(cfgNoAuto, trigEnv, []Thread{{Bead: impl}}, f.now.Add(time.Minute))
+		if len(lines) != 1 || len(events) != 1 || events[0].Kind != EventReviewNeeded || events[0].Clears.Key != testHeadSHA1 {
+			t.Fatalf("reverted unreviewed sha1 must trigger review_needed: lines=%v events=%+v", lines, events)
+		}
+		res3, err := requestReview(cfg, f.env(), "task-superseded", ReviewRequestOpts{HeadSHA: testHeadSHA1})
+		if err != nil || res3.Deduplicated || res3.State.CurrentRound != 3 || res3.State.State != reviewStatePending || res3.State.LastHeadSHA != testHeadSHA1 {
+			t.Fatalf("reverted unreviewed sha1 should start round 3 pending: res=%+v err=%v", res3, err)
+		}
+	})
+
+	t.Run("automated callers cannot raise or uncap an active positive cap mid-loop, while tightening and operator overrides work", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		cfg := defaultConfig()
+		impl := Bead{ID: "task-cap-guard", Title: "Mid-loop cap guard", Status: StatusInProgress}
+		f := newFakeReviewEnv(impl)
+
+		r1, err := requestReview(cfg, f.env(), "task-cap-guard", ReviewRequestOpts{HeadSHA: testHeadSHA1, MaxRounds: 3, MaxRoundsSet: true, By: "coordinator"})
+		if err != nil || r1.State.MaxRounds != 3 || !strings.Contains(r1.Prompt, "Retry bound: round 1 of 3") {
+			t.Fatalf("round 1 request unexpected: res=%+v err=%v", r1, err)
+		}
+		if _, err := recordReviewVerdict(f.env(), "task-cap-guard", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA1,
+			Summary:  "Bug 1",
+			Findings: []ReviewFinding{{File: "b.go", Line: 10, Summary: "bug"}},
+		}); err != nil {
+			t.Fatalf("round 1 verdict: %v", err)
+		}
+
+		// Automated caller cannot uncap (0) or raise (5) active cap 3.
+		if _, err := requestReview(cfg, f.env(), "task-cap-guard", ReviewRequestOpts{HeadSHA: testHeadSHA2, MaxRounds: 0, MaxRoundsSet: true, By: "coordinator"}); err == nil || !strings.Contains(err.Error(), "cannot raise or remove active review round cap (3)") {
+			t.Fatalf("automated caller uncapping active cap should fail: err=%v", err)
+		}
+		if _, err := requestReview(cfg, f.env(), "task-cap-guard", ReviewRequestOpts{HeadSHA: testHeadSHA2, MaxRounds: 5, MaxRoundsSet: true, By: "ticker"}); err == nil || !strings.Contains(err.Error(), "cannot raise or remove active review round cap (3)") {
+			t.Fatalf("automated caller raising active cap should fail: err=%v", err)
+		}
+
+		// Tightening active cap (3 -> 2) is allowed, and review status + prompt reflect the tighter cap.
+		r2, err := requestReview(cfg, f.env(), "task-cap-guard", ReviewRequestOpts{HeadSHA: testHeadSHA2, MaxRounds: 2, MaxRoundsSet: true, By: "coordinator"})
+		if err != nil || r2.State.MaxRounds != 2 || !strings.Contains(r2.Prompt, "Retry bound: round 2 of 2") {
+			t.Fatalf("tightening cap to 2 failed: res=%+v err=%v", r2, err)
+		}
+		var statusBuf bytes.Buffer
+		if err := reviewCmd(cfg, f.env(), []string{"status", "task-cap-guard"}, strings.NewReader(""), &statusBuf); err != nil {
+			t.Fatalf("review status: %v", err)
+		}
+		if !strings.Contains(statusBuf.String(), "cap:      2 rounds (remaining: 0; escalates to needs_me at cap)") {
+			t.Fatalf("review status missing cap line:\n%s", statusBuf.String())
+		}
+
+		// Final-round warning in feedback prompt when cap=2 on round 1.
+		fb := buildReviewFeedbackPrompt(impl, ReviewRound{
+			Round:    1,
+			HeadSHA:  testHeadSHA1,
+			Summary:  "Defect",
+			Findings: []ReviewFinding{{File: "b.go", Line: 10, Summary: "bug"}},
+		}, 2)
+		if !strings.Contains(fb, "round 2/2 (final round before needs_me escalation)") {
+			t.Fatalf("feedback prompt missing final-round escalation notice:\n%s", fb)
+		}
+
+		// Operator (--by human) can raise active cap mid-loop (2 -> 4).
+		if _, err := recordReviewVerdict(f.env(), "task-cap-guard", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA2,
+			Summary:  "Still broken",
+			Findings: []ReviewFinding{{File: "b.go", Line: 12, Summary: "bug 2"}},
+		}); err != nil {
+			t.Fatalf("round 2 escalate verdict: %v", err)
+		}
+		b := f.beads["task-cap-guard"]
+		b.Status = StatusInProgress
+		f.beads["task-cap-guard"] = b
+		rReset, err := requestReview(cfg, f.env(), "task-cap-guard", ReviewRequestOpts{HeadSHA: testHeadSHA3, Reset: true, MaxRounds: 4, MaxRoundsSet: true, By: "human"})
+		if err != nil || rReset.State.MaxRounds != 4 || rReset.State.CurrentRound != 1 {
+			t.Fatalf("operator reset with MaxRounds=4 failed: res=%+v err=%v", rReset, err)
+		}
+		if _, err := recordReviewVerdict(f.env(), "task-cap-guard", ReviewVerdictInput{
+			Verdict:  "cannot_merge",
+			HeadSHA:  testHeadSHA3,
+			Summary:  "One more",
+			Findings: []ReviewFinding{{File: "b.go", Line: 15, Summary: "bug 3"}},
+		}); err != nil {
+			t.Fatalf("post-reset round 1 verdict: %v", err)
+		}
+		rRaise, err := requestReview(cfg, f.env(), "task-cap-guard", ReviewRequestOpts{HeadSHA: testHeadSHA4, MaxRounds: 6, MaxRoundsSet: true, By: "human"})
+		if err != nil || rRaise.State.MaxRounds != 6 || rRaise.State.CurrentRound != 2 {
+			t.Fatalf("operator raising active cap mid-loop failed: res=%+v err=%v", rRaise, err)
+		}
+	})
+}

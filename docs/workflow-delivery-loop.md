@@ -1,31 +1,36 @@
 # End-to-end delivery loop: design → ping-pong review → merge → chained rollout
 
-Quartermaster supports a complete, bounded autonomous delivery loop that connects
-implementation, skeptical pre-PR or new-head review, pull request landing, and
-post-merge rollout verification:
+Quartermaster supports a streamlined, bounded autonomous delivery loop that
+keeps routine diagnosis → fix work inside a single implementer worker, reserves
+intermediate skeptical review loops for high-risk `security_paths` or explicit
+opt-in passes, and preserves completion-time read-only verification and
+post-merge rollout gating:
 
 ```text
 design (bead description + ## Acceptance)
   │
   ▼
-implement (role:implementer, git worktree)
+implement (role:implementer, git worktree — owns diagnosis → fix → tests)
   │  ▲
-  │  │  quartermaster tell (blocking findings only; optional max_rounds cap)
+  │  │  high-risk security_paths, pre-PR pass, or explicit opt-in only
+  │  │  (skipped on routine non-security_paths PRs with an automated PR review gate)
   ▼  │
-skeptical reviewer (role:reviewer, worktree-free, head-SHA tracked)
+skeptical reviewer (role:reviewer or security-review, worktree-free, head-SHA tracked)
   │  verdict: can_merge (or escalate to needs_me if positive max_rounds cap is reached)
   ▼
-PR / CI / required review / merge → implementer bead closes
-  │
+PR / CI / automated + required review / merge → implementer bead closes
+  │  (rolling-out, Actions-run, and no-PR beads always pass completion-time read-only verifier)
   ▼  unblocked auto-dispatch (gated by [autonomy] target class)
 chained rollout (role:rollout + rollout-target:<target>, worktree-free)
-  │  watch build/deploy runs → gate plan → live verify → quartermaster close
+  │  watch build/deploy runs → gate plan → live verify → quartermaster close (read-only verifier)
   ▼
 verified done
 ```
 
 Every transition is durable, idempotent, deduplicated, and bounded by the
-autonomy dial.
+autonomy dial. Avoid splitting mandatory `investigator → implementer` handoffs
+for routine bugs or features; reserve `role:investigator` for strict read-only
+isolation boundaries (see [docs/roles.md](roles.md#choosing-when-to-split-roles-avoid-mandatory-handoffs)).
 
 ## Stage 1: Design and acceptance criteria
 
@@ -48,21 +53,24 @@ EOF
 )"
 ```
 
-To enable automatic pre-PR and new-head implementer ↔ reviewer ping-pong
-whenever the implementer settles on a new clean head commit (pre-PR or on an
-open PR), label the bead:
+For routine changes in repositories with an automated PR review gate, let the
+implementer diagnose, fix, verify locally, and open the PR directly rather than
+stacking an extra intermediate review loop. To opt in to pre-PR or high-risk
+implementer ↔ reviewer ping-pong (with automatic `[review] security_paths`
+escalation), label the bead:
 
 ```sh
 bd label add task-10 review:required
 ```
 
-## Stage 2: Implementer ↔ reviewer ping-pong (`quartermaster review`)
+## Stage 2: Targeted implementer ↔ reviewer ping-pong (`quartermaster review`)
 
-Instead of pushing straight to GitHub review without a skeptical pass against
-the bead's design and acceptance criteria, run a review loop using a
-worktree-free `--role reviewer` (or path-escalated security-review) worker.
-Rounds are uncapped by default (`max_rounds = 0`); set a positive `[review]
-max_rounds` or pass `--max-rounds N` when you want a hard round cap.
+Use `quartermaster review` where an independent skeptical pass adds genuine
+risk reduction—diffs matching `[review] security_paths`, pre-PR checks on
+complex changes, or explicit opt-in reviews—rather than duplicating passing
+automated PR review gates on routine PRs. Rounds are uncapped by default
+(`max_rounds = 0`); set a positive `[review] max_rounds` or pass
+`--max-rounds N` when you want a hard round cap.
 
 ### Automatic trigger and risk-path role routing (`[review]`)
 
@@ -89,16 +97,37 @@ security_paths = [
 
 How automatic triggering and routing work:
 
-- **Automatic pre-PR & new-head trigger**: when an active `role:implementer`
-  bead labelled `review:required` reaches a new clean head commit (either an
-  open PR head or an at-rest clean worktree with commits ahead of `base_branch`)
+- **Automatic pre-PR & new-head trigger (without redundant routine-PR stacking)**:
+  when an active `role:implementer` bead labelled `review:required` reaches a
+  new clean head commit (either a non-draft open PR head, an at-rest draft PR
+  head, or an at-rest clean pre-PR worktree with commits ahead of `base_branch`)
   while uncapped (`max_rounds = 0`) or under a configured cap
-  (`current_round < max_rounds`), the ticker automatically invokes
-  `quartermaster review request <bead> --head <sha> --spawn --by ticker`, gated
-  by autonomy Class 3 (`dispatch`/`wake`), rolling-hour budgets, and head-SHA
-  deduplication. If auto-trigger is skipped or fails (for example below Class 3,
-  over budget, held, or `auto_trigger = false`), Quartermaster emits one
-  deduplicated `review_needed` inbox event instead.
+  (`current_round < max_rounds`), the ticker evaluates whether an internal
+  review pass is needed:
+  - **Routine non-`security_paths` PR with an automated review gate**: if the
+    open PR is not in an active `changes_requested` follow-up cycle, does not
+    match `[review] security_paths`, and already has an automated PR review gate
+    covering that exact head SHA (a non-ignored automated code/PR review check
+    — excluding dependency/license/policy/reviewer-assignment checks, preview
+    environments, and workflow preflight jobs, and waiting for multi-job review
+    workflows to settle cleanly — a submitted non-dismissed bot review on that
+    head SHA, or a fresh independent current-head approval with complete review
+    history), auto-trigger skips spawning a redundant intermediate reviewer and
+    emits no `review_needed` event (recording the skip reason in
+    `quartermaster review status`). If a pending automated review check (or a
+    review job in a multi-job workflow) ends as `SKIPPED`, `CANCELLED`,
+    `NEUTRAL`, `TIMED_OUT`, `STARTUP_FAILURE`, or `ERROR`, the next tick falls
+    back to triggering internal review cleanly.
+  - **Fail-closed `security_paths` enforcement**: when `[review] security_paths`
+    is configured, any diff matching a security path—or any inability to inspect
+    changed files—never skips, even if an automated PR review gate is present.
+  - **Draft PRs while working**: draft PRs whose worker is still actively
+    working defer auto-review until the worker is at rest or the PR is ready.
+  - **Active `changes_requested` follow-ups & pre-PR worktrees**: always trigger
+    normally, invoking `quartermaster review request <bead> --head <sha> --spawn
+    --by ticker` (gated by autonomy Class 3, rolling-hour budgets, and active-
+    cycle head-SHA deduplication), or falling back to one deduplicated
+    `review_needed` inbox event when auto-trigger is skipped, disabled, or fails.
 - **Headless `inbox-runner` auto-trigger**: when a `review_needed` inbox item
   for an active `review:required` implementer bead is processed by
   `inbox-runner`, it invokes `quartermaster review request <bead> --head <sha>
@@ -110,9 +139,11 @@ How automatic triggering and routing work:
   matches `[review] security_paths` (supporting `**` across directories and
   `path.Match` segment wildcards) and `security_role` exists in config,
   Quartermaster spawns and dispatches a `role:<security_role>` sibling bead;
-  otherwise it falls back cleanly to `role:reviewer`. If a later ping-pong round
-  introduces changes matching `security_paths`, Quartermaster upgrades from a
-  plain `role:reviewer` to `role:<security_role>`.
+  otherwise it falls back cleanly to `role:reviewer` while still highlighting
+  the matched security paths in the review prompt, bead description, note, and
+  `quartermaster review status`. If a later ping-pong round introduces changes
+  matching `security_paths`, Quartermaster upgrades from a plain `role:reviewer`
+  to `role:<security_role>`.
 
 ### Requesting a review round manually
 
@@ -130,11 +161,24 @@ What `review request` guarantees:
 - **Durable per-bead state** in `<state>/review-loops/<bead>.json` (`0700` dir,
   `0600` atomic writes, exclusive per-bead `flock`), mirrored to `REVIEW REQUEST:`
   notes and `journal.jsonl`.
-- **Head-SHA deduplication**:
+- **Active-cycle head-SHA deduplication**:
   - Requesting a head that is already `pending` or already passed (`can_merge`)
-    is an idempotent no-op.
-  - Requesting the exact same head that previously received `cannot_merge` is
-    refused until the implementer commits or pushes a new head SHA.
+    in the active cycle is an idempotent no-op.
+  - Requesting any unchanged or reverted head that previously received
+    `cannot_merge` in the active cycle is refused until the implementer commits
+    or pushes a new head SHA (or the operator runs `--reset --by <operator>`).
+- **Safe retry bounds (`max_rounds`)**:
+  - Rounds are uncapped by default (`max_rounds = 0`). When a positive cap is
+    configured via `[review] max_rounds` or `--max-rounds N`, `review status`
+    and review prompts display the active cap and remaining rounds explicitly.
+  - Once a positive cap is active on a running loop, automated callers may
+    tighten it but cannot raise, uncap, or reset it; only explicit operator
+    action (`--by <operator>`, or `--reset --by <operator>` after escalation)
+    can raise, uncap, or reset the cap.
+- **Explicit opt-in overrides auto-skip**: manually running
+  `quartermaster review request <bead>` always starts the requested review pass
+  even if ticker auto-trigger previously skipped that head due to an automated
+  PR review gate.
 - **No parent-child deadlock**: spawned reviewer beads share the implementer's
   parent (if any) rather than parenting under the implementer bead, so they
   never hold the implementer out of `merged` state.
@@ -178,12 +222,14 @@ Verdict safety invariants:
   inbox event if the implementer worker is offline).
 - **Optional round cap and `needs_me` escalation**: rounds are uncapped by
   default (`max_rounds = 0`). When a positive `max_rounds > 0` cap is configured
-  (via `[review] max_rounds` or `--max-rounds N`) and `verdict == cannot_merge`
-  at `current_round >= max_rounds`, Quartermaster stops routing back to the
-  implementer, records `REVIEW ESCALATED:`, appends a structured
-  `QUESTION:` / `OPTIONS:` / `CLASS: 3` note, and sets the implementer bead to
-  `needs_me`. Automated callers cannot reset the cap; only explicit human action
-  (`quartermaster review request <bead> --reset --by TJ`) resets it.
+  (via `[review] max_rounds` or `--max-rounds N`), feedback prompts warn when
+  entering the final round before escalation, and `verdict == cannot_merge` at
+  `current_round >= max_rounds` stops routing back to the implementer, records
+  `REVIEW ESCALATED:`, appends a structured `QUESTION:` / `OPTIONS:` /
+  `CLASS: 3` note, and sets the implementer bead to `needs_me`. Automated
+  callers cannot raise, uncap, or reset an active cap; only explicit operator
+  action (`quartermaster review request <bead> --reset --by <operator>`) resets
+  it.
 - **Automatic sibling reviewer cleanup on `can_merge`**: when
   `quartermaster review verdict <bead> --verdict can_merge` records a passing
   verdict for a spawned sibling reviewer bead, Quartermaster automatically

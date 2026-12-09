@@ -33,13 +33,20 @@ import (
 //
 // Guarantees:
 //   - Head-SHA deduplication: the same 40-char commit SHA is never reviewed
-//     twice (whether pending, already passed, or awaiting fixes after
-//     cannot_merge).
+//     twice within an active cycle (whether pending, already passed, or
+//     awaiting fixes after cannot_merge).
+//   - Routine PR automated-gate awareness: automatic triggering for
+//     review:required beads avoids stacking a redundant intermediate reviewer
+//     on routine non-security_paths open PRs already covered by an automated
+//     PR review gate (check, bot review, or current-head approval), while
+//     always escalating diffs matching [review] security_paths and always
+//     honoring active changes_requested follow-ups and explicit requests.
 //   - Optional round cap: uncapped by default (max_rounds = 0). When an
 //     explicit positive cap is configured via [review] max_rounds or
 //     --max-rounds N, reaching max_rounds on a cannot_merge verdict escalates
 //     cleanly to needs_me with a structured QUESTION/OPTIONS/CLASS note instead
-//     of spinning forever. Automated callers cannot reset the cap.
+//     of spinning forever. Automated callers cannot raise, uncap, or reset an
+//     active positive cap.
 //   - Worktree-free reviewer integration: a companion role:reviewer bead runs
 //     without creating a git worktree and routes structured blocking findings
 //     back to the implementer via quartermaster tell.
@@ -134,10 +141,315 @@ type ReviewLoopState struct {
 	LastHeadSHA         string        `json:"last_head_sha,omitempty"`
 	PassedHeadSHA       string        `json:"passed_head_sha,omitempty"`
 	NotifiedHeadSHA     string        `json:"notified_head_sha,omitempty"`
+	SkippedHeadSHA      string        `json:"skipped_head_sha,omitempty"`
+	SkippedGate         string        `json:"skipped_gate,omitempty"`
 	EscalatedAt         time.Time     `json:"escalated_at,omitzero"`
 	EscalatedWhy        string        `json:"escalated_why,omitempty"`
 	UpdatedAt           time.Time     `json:"updated_at"`
 	Rounds              []ReviewRound `json:"rounds,omitempty"`
+}
+
+// activeCycleRounds returns the rounds belonging to the current (post-reset)
+// review cycle. Rounds recorded before an operator --reset remain in st.Rounds
+// for audit history without blocking a freshly reset cycle.
+func activeCycleRounds(st ReviewLoopState) []ReviewRound {
+	if st.CurrentRound <= 0 || len(st.Rounds) == 0 {
+		return nil
+	}
+	if st.CurrentRound >= len(st.Rounds) {
+		return st.Rounds
+	}
+	return st.Rounds[len(st.Rounds)-st.CurrentRound:]
+}
+
+// activeCycleVerdictForHead returns the latest round in the active cycle that
+// recorded a verdict (can_merge or cannot_merge) for headSHA. Superseded
+// verdict-less rounds (Verdict == "") are not treated as pending or reviewed.
+func activeCycleVerdictForHead(st ReviewLoopState, headSHA string) (ReviewRound, bool) {
+	rounds := activeCycleRounds(st)
+	for i := len(rounds) - 1; i >= 0; i-- {
+		if rounds[i].Verdict != "" && strings.EqualFold(rounds[i].HeadSHA, headSHA) {
+			return rounds[i], true
+		}
+	}
+	return ReviewRound{}, false
+}
+
+func reviewLoopHasActiveVerdict(st ReviewLoopState, headSHA string) bool {
+	_, ok := activeCycleVerdictForHead(st, headSHA)
+	return ok
+}
+
+// resolveOpenPRReviewHead returns the open PR head SHA eligible for automatic
+// review-loop triggering. Draft PRs defer auto-review while their worker is
+// still actively running so half-finished pushes do not spawn redundant passes.
+func resolveOpenPRReviewHead(th Thread) (string, bool) {
+	if th.PR == nil || th.PR.State != "OPEN" {
+		return "", false
+	}
+	sha := strings.ToLower(strings.TrimSpace(th.PR.HeadSHA))
+	if !fullSHA.MatchString(sha) {
+		return "", false
+	}
+	if th.PR.IsDraft && th.Agent != nil && !agentReady(th.Agent) {
+		return "", false
+	}
+	return sha, true
+}
+
+func tokenizeCheckText(s string) []string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return nil
+	}
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+}
+
+var nonCodeReviewTokens = map[string]bool{
+	"dependency": true, "dependencies": true, "dep": true, "deps": true,
+	"license": true, "licenses": true, "licensing": true, "legal": true,
+	"compliance": true, "sbom": true, "sca": true, "cve": true,
+	"vulnerability": true, "vulnerabilities": true, "billing": true, "cost": true, "budget": true,
+	"assign": true, "assigned": true, "assignment": true, "assigner": true,
+	"requested": true, "requester": true,
+	"require": true, "required": true, "requires": true, "requirement": true, "requirements": true,
+	"enforce": true, "enforced": true, "enforcement": true, "policy": true,
+	"approval": true, "approvals": true, "approve": true, "approved": true, "approver": true, "approvers": true,
+	"codeowner": true, "codeowners": true, "owner": true, "owners": true, "maintainer": true, "maintainers": true,
+	"human": true, "manual": true, "peer": true, "quorum": true,
+	"needed": true, "missing": true, "await": true, "awaiting": true, "wait": true, "waiting": true,
+	"remind": true, "reminder": true, "bump": true, "notify": true, "notifier": true, "notification": true,
+	"ping": true, "label": true, "labels": true, "triage": true, "checklist": true,
+	"app": true, "apps": true, "env": true, "environment": true, "environments": true,
+	"deploy": true, "deployed": true, "deployment": true, "preview": true, "staging": true, "ephemeral": true, "sandbox": true,
+	"doc": true, "docs": true, "documentation": true, "copy": true, "design": true, "rfc": true, "adr": true,
+	"a11y": true, "accessibility": true, "ux": true, "ui": true, "product": true,
+	"release": true, "changelog": true, "version": true, "ticket": true, "issue": true,
+	"preflight": true, "precheck": true, "prepare": true, "prep": true, "setup": true, "init": true,
+	"filter": true, "detect": true, "eligible": true, "eligibility": true, "should": true, "decide": true,
+	"paths": true, "changed": true, "changes": true, "guard": true, "gatekeeper": true,
+	"plan": true, "skip": true, "cleanup": true, "teardown": true, "summary": true, "publish": true,
+	"post": true, "comment": true, "status": true, "sync": true, "fetch": true,
+	"upload": true, "download": true, "artifact": true, "artifacts": true, "cache": true, "checkout": true, "matrix": true,
+}
+
+var codeReviewQualifiers = map[string]bool{
+	"pr": true, "code": true, "diff": true, "patch": true,
+	"automated": true, "auto": true, "bot": true,
+	"static": true, "skeptical": true,
+}
+
+func tokensHaveNonCodeReviewDisqualifier(tokens []string) bool {
+	for i, tok := range tokens {
+		if tok == "request" {
+			// "pull request review" is valid; "request-review" is a reviewer-request helper.
+			if i == 0 || tokens[i-1] != "pull" {
+				return true
+			}
+			continue
+		}
+		if nonCodeReviewTokens[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+func tokensHaveCodeReviewSignal(tokens []string) (hasReview bool, hasQualifier bool, bareReviewOnly bool) {
+	if len(tokens) == 0 {
+		return false, false, false
+	}
+	nonReview := 0
+	for i, tok := range tokens {
+		if tok == "review" || tok == "reviewer" {
+			hasReview = true
+			if i+1 < len(tokens) && tokens[i+1] == "gate" {
+				hasQualifier = true
+			}
+			continue
+		}
+		nonReview++
+		if codeReviewQualifiers[tok] {
+			hasQualifier = true
+		}
+		if tok == "request" && i > 0 && tokens[i-1] == "pull" {
+			hasQualifier = true
+		}
+	}
+	return hasReview, hasQualifier, hasReview && nonReview == 0
+}
+
+// isAutomatedReviewCheck reports whether c's own check Name or Context denotes
+// an automated PR/code review check (rather than a dependency/license/policy/
+// reviewer-assignment check, preview environment, or workflow preflight job).
+// WorkflowName is used only to disqualify non-code-review workflows (such as
+// "Dependency Review") or to qualify an otherwise bare "review"/"reviewer" job
+// name inside an explicit code/PR review workflow.
+func isAutomatedReviewCheck(c Check) bool {
+	wfTokens := tokenizeCheckText(c.WorkflowName)
+	if tokensHaveNonCodeReviewDisqualifier(wfTokens) {
+		return false
+	}
+	_, wfQualified, _ := tokensHaveCodeReviewSignal(wfTokens)
+
+	checkLabel := func(raw string) bool {
+		tokens := tokenizeCheckText(raw)
+		if len(tokens) == 0 || tokensHaveNonCodeReviewDisqualifier(tokens) {
+			return false
+		}
+		hasReview, hasQualifier, bare := tokensHaveCodeReviewSignal(tokens)
+		if !hasReview {
+			return false
+		}
+		return hasQualifier || (bare && wfQualified)
+	}
+	return checkLabel(c.Name) || checkLabel(c.Context)
+}
+
+func botReviewOnHead(reviews []Review, headSHA string) string {
+	for _, r := range reviews {
+		if !r.isBot() || !strings.EqualFold(strings.TrimSpace(r.Commit.OID), headSHA) {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(r.State)) {
+		case "APPROVED", "COMMENTED", "CHANGES_REQUESTED":
+			who := strings.TrimSpace(r.Author.Login)
+			if who == "" {
+				who = "bot"
+			}
+			return "automated PR review from " + who
+		}
+	}
+	return ""
+}
+
+// automatedPRReviewGate reports whether th's open PR already has an automated
+// PR review gate (or fresh independent current-head approval) covering headSHA.
+// When conclusive is true, the gate already reviewed or completed on headSHA;
+// when conclusive is false with a non-empty reason, an automated review check
+// (or a sibling job in the same review workflow) is still pending on headSHA so
+// auto-trigger defers rather than stacking a second reviewer. Multi-job review
+// workflows are aggregated across all checks in the workflow so a passing
+// preflight or partial job never masks a pending, skipped, or timed-out review
+// job. Skipped/cancelled/timed-out/errored review checks do not count as
+// coverage so internal review still runs if the gate failed to run.
+func automatedPRReviewGate(cfg Config, th Thread, headSHA string) (reason string, conclusive bool) {
+	pr := th.PR
+	if pr == nil || pr.State != "OPEN" || !strings.EqualFold(strings.TrimSpace(pr.HeadSHA), headSHA) {
+		return "", false
+	}
+	if pr.Gate != nil && strings.EqualFold(pr.Gate.Head, headSHA) &&
+		!pr.Gate.MoreReviews && pr.Gate.ReviewProblem == "" &&
+		freshApproval(pr.Gate.Reviews, pr.Gate) {
+		return "current-head approval present", true
+	}
+	if why := botReviewOnHead(pr.Reviews, headSHA); why != "" {
+		return why, true
+	}
+	if pr.Gate != nil && strings.EqualFold(pr.Gate.Head, headSHA) {
+		if why := botReviewOnHead(pr.Gate.Reviews, headSHA); why != "" {
+			return why, true
+		}
+	}
+
+	workflowPending := map[string]string{}
+	for _, c := range pr.Checks {
+		if checkIgnored(c, cfg.IgnoreChecks) || !checkPending(c) {
+			continue
+		}
+		if wf := strings.ToLower(strings.TrimSpace(c.WorkflowName)); wf != "" && workflowPending[wf] == "" {
+			workflowPending[wf] = c.label()
+		}
+	}
+
+	type reviewGroup struct {
+		pendingLabel     string
+		hasIncomplete    bool
+		conclusiveLabel  string
+		conclusiveResult string
+	}
+	var groupOrder []string
+	groups := map[string]*reviewGroup{}
+	for idx, c := range pr.Checks {
+		if checkIgnored(c, cfg.IgnoreChecks) || !isAutomatedReviewCheck(c) {
+			continue
+		}
+		wf := strings.ToLower(strings.TrimSpace(c.WorkflowName))
+		key := "wf:" + wf
+		if wf == "" {
+			key = fmt.Sprintf("check:%d", idx)
+		}
+		g := groups[key]
+		if g == nil {
+			g = &reviewGroup{}
+			groups[key] = g
+			groupOrder = append(groupOrder, key)
+		}
+		if wf != "" {
+			if sib := workflowPending[wf]; sib != "" && g.pendingLabel == "" {
+				g.pendingLabel = sib
+			}
+		}
+		if checkPending(c) {
+			g.pendingLabel = c.label()
+			continue
+		}
+		result := strings.ToUpper(strings.TrimSpace(c.Conclusion))
+		if result == "" {
+			result = strings.ToUpper(strings.TrimSpace(c.State))
+		}
+		switch result {
+		case "SUCCESS", "FAILURE", "ACTION_REQUIRED":
+			if g.conclusiveLabel == "" {
+				g.conclusiveLabel = c.label()
+				g.conclusiveResult = strings.ToLower(result)
+			}
+		default:
+			g.hasIncomplete = true
+		}
+	}
+
+	var firstPending string
+	var firstConclusive string
+	for _, key := range groupOrder {
+		g := groups[key]
+		if g.pendingLabel != "" {
+			if firstPending == "" {
+				firstPending = "automated PR review check " + g.pendingLabel + " (pending)"
+			}
+			continue
+		}
+		if !g.hasIncomplete && g.conclusiveLabel != "" && firstConclusive == "" {
+			firstConclusive = "automated PR review check " + g.conclusiveLabel + " (" + g.conclusiveResult + ")"
+		}
+	}
+	if firstPending != "" {
+		return firstPending, false
+	}
+	if firstConclusive != "" {
+		return firstConclusive, true
+	}
+	return "", false
+}
+
+// matchesSecurityPathsForTrigger reports whether headSHA touches any pattern in
+// [review] security_paths. When security_paths are configured, any inability to
+// inspect changed files fails closed (returns true) so automated PR review
+// gates never suppress security_paths escalation.
+func matchesSecurityPathsForTrigger(cfg Config, env reviewLoopTriggerEnv, th Thread, headSHA string) bool {
+	if len(cfg.Review.SecurityPaths) == 0 {
+		return false
+	}
+	if env.changedFiles == nil {
+		return true
+	}
+	files, err := env.changedFiles(th, headSHA)
+	if err != nil {
+		return true
+	}
+	return len(matchedSecurityPaths(cfg.Review.SecurityPaths, files)) > 0
 }
 
 func reviewLoopsDir() string { return filepath.Join(stateDir(), "review-loops") }
@@ -723,6 +1035,8 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		st.LastHeadSHA = ""
 		st.PassedHeadSHA = ""
 		st.NotifiedHeadSHA = ""
+		st.SkippedHeadSHA = ""
+		st.SkippedGate = ""
 		st.EscalatedAt = time.Time{}
 		st.EscalatedWhy = ""
 	}
@@ -743,7 +1057,33 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		return ReviewRequestResult{}, fmt.Errorf("%w: head %s already received cannot_merge in round %s; commit/push a new head SHA before starting round %s",
 			errReviewLoop, short(info.HeadSHA), formatReviewRound(st.CurrentRound, st.MaxRounds), formatReviewRound(st.CurrentRound+1, st.MaxRounds))
 	}
+	if prev, found := activeCycleVerdictForHead(st, info.HeadSHA); found {
+		switch prev.Verdict {
+		case reviewVerdictCanMerge:
+			if st.State != reviewStateApproved || st.LastHeadSHA != info.HeadSHA || st.PassedHeadSHA != info.HeadSHA {
+				st.State = reviewStateApproved
+				st.LastHeadSHA = info.HeadSHA
+				st.PassedHeadSHA = info.HeadSHA
+				st.NotifiedHeadSHA = info.HeadSHA
+				st.SkippedHeadSHA = ""
+				st.SkippedGate = ""
+				st.UpdatedAt = now
+				if err := saveReviewLoop(st); err != nil {
+					return ReviewRequestResult{}, err
+				}
+			}
+			msg := fmt.Sprintf("%s already passed skeptical review (can_merge) at %s in round %s", id, short(info.HeadSHA), formatReviewRound(prev.Round, st.MaxRounds))
+			return ReviewRequestResult{State: st, Deduplicated: true, Message: msg}, nil
+		case reviewVerdictCannotMerge:
+			return ReviewRequestResult{}, fmt.Errorf("%w: head %s already received cannot_merge in round %s; commit/push a new head SHA before starting round %s",
+				errReviewLoop, short(info.HeadSHA), formatReviewRound(prev.Round, st.MaxRounds), formatReviewRound(st.CurrentRound+1, st.MaxRounds))
+		}
+	}
 	if exists && hasExplicitMaxRounds {
+		if !opts.Reset && st.CurrentRound > 0 && st.MaxRounds > 0 && (opts.MaxRounds == 0 || opts.MaxRounds > st.MaxRounds) && !cfg.isOperator(by) {
+			return ReviewRequestResult{}, fmt.Errorf("%w: cannot raise or remove active review round cap (%d) for %s without --by %s",
+				errReviewLoop, st.MaxRounds, id, op)
+		}
 		st.MaxRounds = opts.MaxRounds
 	}
 	if reviewRoundCapReached(st.CurrentRound, st.MaxRounds) {
@@ -760,6 +1100,10 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	var matchedSec []string
 	if opts.SpawnReviewer {
 		selectedRole, matchedSec = selectReviewRole(cfg, env, b, info)
+	} else if len(cfg.Review.SecurityPaths) > 0 && env.changedFiles != nil {
+		if files, ferr := env.changedFiles(b, info); ferr == nil {
+			matchedSec = matchedSecurityPaths(cfg.Review.SecurityPaths, files)
+		}
 	}
 
 	explicitReviewer := strings.TrimSpace(opts.ReviewerBead)
@@ -899,6 +1243,8 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	st.State = reviewStatePending
 	st.LastHeadSHA = info.HeadSHA
 	st.NotifiedHeadSHA = info.HeadSHA
+	st.SkippedHeadSHA = ""
+	st.SkippedGate = ""
 	st.UpdatedAt = now
 	st.Rounds = append(st.Rounds, round)
 	if err := saveReviewLoop(st); err != nil {
@@ -913,7 +1259,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	if selectedRole != "" && selectedRole != roleReviewer {
 		noteText += " role=" + selectedRole
 	}
-	if len(matchedSec) > 0 && selectedRole != roleReviewer {
+	if len(matchedSec) > 0 {
 		noteText += " security_paths=" + strings.Join(matchedSec, ",")
 	}
 	if info.PRURL != "" {
@@ -1078,7 +1424,7 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 		}
 		roundIdx = len(st.Rounds) - 1
 	} else {
-		for _, prev := range st.Rounds {
+		for _, prev := range activeCycleRounds(st) {
 			if prev.HeadSHA == headSHA && prev.Verdict != "" {
 				return ReviewVerdictResult{}, fmt.Errorf("%w: head %s already recorded verdict %s in round %s",
 					errReviewLoop, short(headSHA), prev.Verdict, formatReviewRound(prev.Round, st.MaxRounds))
@@ -1108,6 +1454,8 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 	r.VerdictBy = by
 	st.LastHeadSHA = headSHA
 	st.NotifiedHeadSHA = headSHA
+	st.SkippedHeadSHA = ""
+	st.SkippedGate = ""
 	st.UpdatedAt = now
 
 	verdictLabel := "can merge"
@@ -1428,8 +1776,11 @@ func buildReviewerBeadDescription(impl Bead, info reviewHeadInfo, round, maxRoun
 	if selectedRole != "" && selectedRole != roleReviewer {
 		fmt.Fprintf(&s, "- Review role: `%s`\n", selectedRole)
 	}
-	if len(matchedSec) > 0 && selectedRole != roleReviewer {
+	if len(matchedSec) > 0 {
 		fmt.Fprintf(&s, "- Security-sensitive paths matched: %s\n", strings.Join(matchedSec, ", "))
+	}
+	if maxRounds > 0 {
+		fmt.Fprintf(&s, "- Retry bound: round %d of %d (escalates to needs_me if cannot_merge at cap)\n", round, maxRounds)
 	}
 	if info.Branch != "" {
 		fmt.Fprintf(&s, "- Branch: `%s`\n", info.Branch)
@@ -1456,8 +1807,11 @@ func buildReviewPassPrompt(impl Bead, st ReviewLoopState, round int, info review
 	if selectedRole != "" && selectedRole != roleReviewer {
 		fmt.Fprintf(&s, "- Review role: `%s`\n", selectedRole)
 	}
-	if len(matchedSec) > 0 && selectedRole != roleReviewer {
+	if len(matchedSec) > 0 {
 		fmt.Fprintf(&s, "- Security-sensitive paths matched: %s\n", strings.Join(matchedSec, ", "))
+	}
+	if st.MaxRounds > 0 {
+		fmt.Fprintf(&s, "- Retry bound: round %d of %d (escalates to needs_me if cannot_merge at cap)\n", round, st.MaxRounds)
 	}
 	if info.Branch != "" {
 		fmt.Fprintf(&s, "- Branch: `%s`\n", info.Branch)
@@ -1499,7 +1853,11 @@ func buildReviewFeedbackPrompt(impl Bead, r ReviewRound, maxRounds int) string {
 			fmt.Fprintf(&s, "- %s\n", l)
 		}
 	}
-	fmt.Fprintf(&s, "\nAddress every valid blocking finding (or reply with concrete evidence if invalid), verify tests, commit/push a new head SHA, and note the updated head for round %s.", formatReviewRound(r.Round+1, maxRounds))
+	fmt.Fprintf(&s, "\nAddress every valid blocking finding (or reply with concrete evidence if invalid), verify tests, commit/push a new head SHA, and note the updated head for round %s", formatReviewRound(r.Round+1, maxRounds))
+	if maxRounds > 0 && r.Round+1 == maxRounds {
+		s.WriteString(" (final round before needs_me escalation)")
+	}
+	s.WriteString(".")
 	return s.String()
 }
 
@@ -1516,6 +1874,7 @@ func buildReviewPassedPrompt(impl Bead, r ReviewRound, maxRounds int) string {
 // reviewLoopTriggerEnv injects git/event/request lookup for deterministic ticker tests.
 type reviewLoopTriggerEnv struct {
 	resolveHead     func(th Thread) (string, bool) // headSHA, readyForReview
+	changedFiles    func(th Thread, headSHA string) ([]string, error)
 	autoRequest     func(b Bead, headSHA, prURL string) (ReviewRequestResult, error)
 	resolveReviewer func(id string) (string, error)
 	show            func(id string) (Bead, error)
@@ -1611,11 +1970,16 @@ func reviewLoopEligibleRole(name string) bool {
 // checkReviewLoopsPass inspects active implementer/autoresearch threads with
 // either an existing changes_requested review loop or the opt-in review:required
 // label. Beads labelled autoresearch:running are skipped so intermediate .auto/
-// commits never spam review rounds. Whenever a new clean head SHA appears (and
-// no positive max_rounds cap has been reached), it automatically triggers
-// `review request --spawn` for review:required beads (gated by autonomy class 3
-// + budget + head-SHA dedup), falling back to one deduplicated review_needed
-// inbox event when auto-trigger is skipped, disabled, or fails.
+// commits never spam review rounds. For routine non-security_paths open PRs
+// that are not in an active changes_requested cycle, auto-trigger skips
+// stacking a redundant intermediate reviewer when an automated PR review gate
+// (or fresh current-head approval) already covers the head SHA; diffs matching
+// [review] security_paths always escalate fail-closed. Whenever a new clean
+// head SHA needs review (and no positive max_rounds cap has been reached), it
+// automatically triggers `review request --spawn` for review:required beads
+// (gated by autonomy class 3 + budget + head-SHA dedup), falling back to one
+// deduplicated review_needed inbox event when auto-trigger is skipped, disabled,
+// or fails.
 func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread, now time.Time) []string {
 	lines := drainPendingReviewerResolves(env, now)
 	for _, th := range threads {
@@ -1636,9 +2000,11 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 			}
 			continue
 		}
+		inChangesRequested := false
 		needsCheck := false
 		switch {
 		case exists && st.State == reviewStateChanges && !reviewRoundCapReached(st.CurrentRound, st.MaxRounds):
+			inChangesRequested = true
 			needsCheck = true
 		case b.HasLabel(reviewRequiredLabel):
 			if !exists || (st.State != reviewStatePending && st.State != reviewStateEscalated && !reviewRoundCapReached(st.CurrentRound, st.MaxRounds)) {
@@ -1662,8 +2028,26 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 			continue
 		}
 		if exists {
-			if headSHA == st.LastHeadSHA || headSHA == st.PassedHeadSHA || headSHA == st.NotifiedHeadSHA {
+			if headSHA == st.LastHeadSHA || headSHA == st.PassedHeadSHA || headSHA == st.NotifiedHeadSHA || reviewLoopHasActiveVerdict(st, headSHA) {
 				continue
+			}
+		}
+
+		var gateReason string
+		var gateConclusive bool
+		if !inChangesRequested {
+			gateReason, gateConclusive = automatedPRReviewGate(cfg, th, headSHA)
+			if gateReason != "" {
+				// While the exact same pending automated review gate is still
+				// running for headSHA, skip repeating git diff every tick until
+				// the check transitions to conclusive or disappears.
+				if exists && !gateConclusive && st.SkippedHeadSHA == headSHA && st.SkippedGate == gateReason {
+					continue
+				}
+				if matchesSecurityPathsForTrigger(cfg, env, th, headSHA) {
+					gateReason = ""
+					gateConclusive = false
+				}
 			}
 		}
 
@@ -1685,11 +2069,35 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 			}
 		}
 		if cur.State == reviewStatePending || cur.State == reviewStateEscalated || reviewRoundCapReached(cur.CurrentRound, cur.MaxRounds) ||
-			headSHA == cur.LastHeadSHA || headSHA == cur.PassedHeadSHA || headSHA == cur.NotifiedHeadSHA {
+			headSHA == cur.LastHeadSHA || headSHA == cur.PassedHeadSHA || headSHA == cur.NotifiedHeadSHA || reviewLoopHasActiveVerdict(cur, headSHA) {
 			unlock()
 			continue
 		}
+		if gateReason != "" && cur.State != reviewStateChanges {
+			if cur.SkippedHeadSHA == headSHA && cur.SkippedGate == gateReason {
+				unlock()
+				continue
+			}
+			cur.SkippedHeadSHA = headSHA
+			cur.SkippedGate = gateReason
+			if gateConclusive {
+				cur.NotifiedHeadSHA = headSHA
+			}
+			cur.UpdatedAt = now
+			if err := saveReviewLoop(cur); err != nil {
+				unlock()
+				if env.logf != nil {
+					env.logf("review loop %s save: %v", b.ID, err)
+				}
+				continue
+			}
+			unlock()
+			lines = append(lines, fmt.Sprintf("skipped redundant review for %s at %s (%s)", b.ID, short(headSHA), gateReason))
+			continue
+		}
 		cur.NotifiedHeadSHA = headSHA
+		cur.SkippedHeadSHA = ""
+		cur.SkippedGate = ""
 		cur.UpdatedAt = now
 		if err := saveReviewLoop(cur); err != nil {
 			unlock()
@@ -1757,8 +2165,11 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 func (t Ticker) checkReviewLoops(threads []Thread, now time.Time) {
 	env := reviewLoopTriggerEnv{
 		resolveHead: func(th Thread) (string, bool) {
-			if th.PR != nil && th.PR.State == "OPEN" && fullSHA.MatchString(strings.ToLower(th.PR.HeadSHA)) {
-				return strings.ToLower(th.PR.HeadSHA), true
+			if sha, ok := resolveOpenPRReviewHead(th); ok {
+				return sha, true
+			}
+			if th.PR != nil && th.PR.State == "OPEN" {
+				return "", false
 			}
 			// Pre-PR worktree head triggers only when the worker is at rest
 			// with a clean working tree and at least one commit ahead of base
@@ -1778,6 +2189,13 @@ func (t Ticker) checkReviewLoops(threads []Thread, now time.Time) {
 				return "", false
 			}
 			return sha, true
+		},
+		changedFiles: func(th Thread, headSHA string) ([]string, error) {
+			info := reviewHeadInfo{HeadSHA: headSHA}
+			if wt, _, err := linkedWorktree(t.cfg, t.herdr, th.Bead); err == nil && wt != nil {
+				info.Workdir = wt.Path
+			}
+			return liveChangedFiles(t.cfg, th.Bead, info)
 		},
 		autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
 			return requestReview(t.cfg, liveReviewLoopEnv(t.cfg, t.herdr), b.ID, ReviewRequestOpts{
@@ -1991,8 +2409,14 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "BEAD\tSTATE\tROUND\tHEAD\tREVIEWER")
 		for _, st := range loops {
+			state := st.State
+			head := short(st.LastHeadSHA)
+			if state == "" && st.SkippedHeadSHA != "" {
+				state = "skipped_gate"
+				head = short(st.SkippedHeadSHA)
+			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
-				st.Bead, orDash(st.State), formatReviewRound(st.CurrentRound, st.MaxRounds), orDash(short(st.LastHeadSHA)), orDash(st.ReviewerBead))
+				st.Bead, orDash(state), formatReviewRound(st.CurrentRound, st.MaxRounds), orDash(head), orDash(st.ReviewerBead))
 		}
 		return tw.Flush()
 
@@ -2005,11 +2429,23 @@ func writeReviewLoopStatusText(w io.Writer, st ReviewLoopState) {
 	fmt.Fprintf(w, "bead:     %s\n", st.Bead)
 	fmt.Fprintf(w, "state:    %s\n", orDash(st.State))
 	fmt.Fprintf(w, "rounds:   %s\n", formatReviewRound(st.CurrentRound, st.MaxRounds))
+	if st.MaxRounds > 0 {
+		rem := st.MaxRounds - st.CurrentRound
+		if rem < 0 {
+			rem = 0
+		}
+		fmt.Fprintf(w, "cap:      %d rounds (remaining: %d; escalates to needs_me at cap)\n", st.MaxRounds, rem)
+	} else {
+		fmt.Fprintln(w, "cap:      uncapped (set [review] max_rounds or --max-rounds N to cap)")
+	}
 	if st.LastHeadSHA != "" {
 		fmt.Fprintf(w, "head:     %s\n", st.LastHeadSHA)
 	}
 	if st.PassedHeadSHA != "" {
 		fmt.Fprintf(w, "passed:   %s\n", st.PassedHeadSHA)
+	}
+	if st.SkippedHeadSHA != "" {
+		fmt.Fprintf(w, "skipped:  @%s (%s)\n", short(st.SkippedHeadSHA), orDash(st.SkippedGate))
 	}
 	if st.ReviewerBead != "" {
 		if st.ReviewerRole != "" && st.ReviewerRole != roleReviewer {
@@ -2037,7 +2473,7 @@ func writeReviewLoopStatusText(w io.Writer, st ReviewLoopState) {
 			fmt.Fprintf(w, " — %s", r.Summary)
 		}
 		fmt.Fprintln(w)
-		if len(r.MatchedSecurityPaths) > 0 && r.ReviewerRole != roleReviewer {
+		if len(r.MatchedSecurityPaths) > 0 {
 			fmt.Fprintf(w, "    security paths: %s\n", strings.Join(r.MatchedSecurityPaths, ", "))
 		}
 		for i, f := range r.Findings {
