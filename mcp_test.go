@@ -592,65 +592,41 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 
 	roWorkerTools := []string{
 		"qm_ask",
-		"qm_decision_get",
 		"qm_events_poll",
-		"qm_lease_show",
 		"qm_milestone",
-		"qm_obligation_list",
+		"qm_query",
 		"qm_report_friction",
-		"qm_run_get",
-		"qm_run_list",
-		"qm_signal_get",
-		"qm_signal_list",
 	}
 	mutatingWorkerTools := []string{
 		"qm_ask",
-		"qm_decision_get",
 		"qm_events_poll",
 		"qm_lease_acquire",
 		"qm_lease_release",
 		"qm_lease_renew",
-		"qm_lease_show",
 		"qm_milestone",
-		"qm_obligation_list",
+		"qm_query",
 		"qm_report_friction",
-		"qm_run_get",
-		"qm_run_list",
 		"qm_signal_emit",
-		"qm_signal_get",
-		"qm_signal_list",
 	}
 	coordinatorTools := []string{
 		"qm_ask",
-		"qm_decision_get",
 		"qm_events_poll",
 		"qm_lease_acquire",
 		"qm_lease_release",
 		"qm_lease_renew",
-		"qm_lease_show",
-		"qm_obligation_list",
+		"qm_query",
 		"qm_report_friction",
 		"qm_run_cancel",
-		"qm_run_get",
-		"qm_run_list",
 		"qm_run_reply",
 		"qm_signal_emit",
-		"qm_signal_get",
-		"qm_signal_list",
 		"qm_tell",
 	}
 	deskTools := []string{
-		"qm_decision_get",
 		"qm_events_poll",
-		"qm_lease_show",
-		"qm_obligation_list",
+		"qm_query",
 		"qm_report_friction",
 		"qm_run_cancel",
-		"qm_run_get",
-		"qm_run_list",
 		"qm_run_submit",
-		"qm_signal_get",
-		"qm_signal_list",
 	}
 
 	// Permanently forbidden operator verbs (T0), qm_run_wait, and unexposed tools
@@ -788,9 +764,21 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 				if td.InputSchema["type"] != "object" || td.InputSchema["additionalProperties"] != false {
 					t.Fatalf("tool %s schema must be closed object: %#v", td.Name, td.InputSchema)
 				}
+				if td.Name == "qm_query" || td.Name == "qm_events_poll" {
+					if !td.Annotations.ReadOnlyHint || td.Annotations.DestructiveHint {
+						t.Fatalf("read-only tool %s must carry readOnlyHint=true destructiveHint=false: %+v", td.Name, td.Annotations)
+					}
+				} else if td.Annotations.ReadOnlyHint {
+					t.Fatalf("authority/write tool %s must not claim readOnlyHint=true: %+v", td.Name, td.Annotations)
+				}
 			}
 			if !slices.Equal(gotNames, p.wantTools) {
 				t.Fatalf("tools/list = %v\nwant:       %v", gotNames, p.wantTools)
+			}
+			for alias := range mcpReadOnlyLookupAliases {
+				if slices.Contains(gotNames, alias) {
+					t.Fatalf("profile %s advertised deprecated read-only alias %q in tools/list", p.name, alias)
+				}
 			}
 
 			// 2. Direct tools/call on EVERY permanently forbidden tool AND every
@@ -2038,8 +2026,11 @@ func TestMCPCmdRegistryServeAndNoNetworkImports(t *testing.T) {
 	if err := mcpCmd(mcpCmdEnv{Stdout: &helpOut}, []string{"help"}); err != nil {
 		t.Fatalf("mcpCmd help: %v", err)
 	}
-	if !strings.Contains(helpOut.String(), "quartermaster mcp serve --profile") {
-		t.Fatalf("help text missing serve synopsis: %q", helpOut.String())
+	if !strings.Contains(helpOut.String(), "quartermaster mcp serve --profile") ||
+		!strings.Contains(helpOut.String(), "qm_query") ||
+		!strings.Contains(helpOut.String(), "qm_events_poll") ||
+		!strings.Contains(helpOut.String(), "qm_report_friction") {
+		t.Fatalf("help text missing expected consolidated usage: %q", helpOut.String())
 	}
 
 	// Static AST check: mcp.go and mcp_cmd.go MUST NOT import net, net/http, or net/rpc.
@@ -3702,5 +3693,466 @@ func TestMCPReportFriction(t *testing.T) {
 	}
 	if len(recs) != 4 {
 		t.Fatalf("persisted %d friction records, want 4: %+v", len(recs), recs)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 16. Consolidated Read-Only Lookup Surface (qm_query) & Compatibility Aliases
+
+func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	copyFixtureTree(t, filepath.Join("testdata", "protocol", "unified", "state"), stateDir)
+
+	cfg := defaultConfig()
+	cfg.Tap.Enabled = true
+
+	store := newFakeCardStore(
+		Bead{
+			ID:     "work-0143",
+			Status: StatusNeedsMe,
+			Notes:  "RUN: kubectl apply -f staging.yaml\nNeeds human confirmation",
+		},
+		Bead{
+			ID:     "work-0142",
+			Status: StatusNeedsMe,
+			Notes:  "RUN: aws iam update-role\nForeign obligation",
+		},
+	)
+	store.now = fixedNow
+
+	if _, err := writeQuestionCard(cfg, store.env(), "work-0143", questionCardInput{
+		Question: "Deploy release? See http://control-host.example.ts.net:8642/tap/secret-leak",
+		Class:    func() *int { c := 5; return &c }(),
+		Options:  []CardOption{{Label: "Deploy"}, {Label: "Wait"}},
+	}, "", "", ""); err != nil {
+		t.Fatalf("seed card work-0143: %v", err)
+	}
+	if _, err := writeQuestionCard(cfg, store.env(), "work-0142", questionCardInput{
+		Question: "Foreign question?",
+		Class:    func() *int { c := 5; return &c }(),
+		Options:  []CardOption{{Label: "A"}, {Label: "B"}},
+	}, "", "", ""); err != nil {
+		t.Fatalf("seed card work-0142: %v", err)
+	}
+	// Preserve pending RUN: notes on work-0143 after card ask appended QUESTION:.
+	b143 := store.beads["work-0143"]
+	b143.Notes += "\nRUN: kubectl apply -f staging.yaml\n"
+	store.beads["work-0143"] = b143
+
+	actor143 := qmpActor{Kind: qmpKindWorker, Bead: "work-0143"}
+	actor142 := qmpActor{Kind: qmpKindWorker, Bead: "work-0142"}
+	if _, _, err := emitSignal(signalEmitRequest{
+		V: qmpVersion, Bead: "work-0143", Name: "build", Value: "running",
+		Source: signalAsserted, Note: "first http://control-host.example.ts.net:8642/tap/tok0",
+	}, &actor143, fixedNow); err != nil {
+		t.Fatalf("emitSignal work-0143 #1: %v", err)
+	}
+	if _, _, err := emitSignal(signalEmitRequest{
+		V: qmpVersion, Bead: "work-0143", Name: "build", Value: "green",
+		Source: signalAsserted, Note: "ok http://control-host.example.ts.net:8642/tap/tok1",
+	}, &actor143, fixedNow.Add(time.Minute)); err != nil {
+		t.Fatalf("emitSignal work-0143 #2: %v", err)
+	}
+	if _, _, err := emitSignal(signalEmitRequest{
+		V: qmpVersion, Bead: "work-0142", Name: "build", Value: "red",
+		Source: signalAsserted, Note: "foreign signal",
+	}, &actor142, fixedNow); err != nil {
+		t.Fatalf("emitSignal work-0142: %v", err)
+	}
+	if _, err := acquireLease(leaseAcquireRequest{
+		V: qmpVersion, Resource: "iac:staging", Bead: "work-0143", TTLSeconds: 1800,
+		Purpose: "apply http://control-host.example.ts.net:8642/tap/tok2",
+	}, &actor143, fixedNow); err != nil {
+		t.Fatalf("acquireLease work-0143: %v", err)
+	}
+	if _, err := acquireLease(leaseAcquireRequest{
+		V: qmpVersion, Resource: "iac:prod", Bead: "work-0142", TTLSeconds: 1800,
+		Purpose: "foreign lease",
+	}, &actor142, fixedNow); err != nil {
+		t.Fatalf("acquireLease work-0142: %v", err)
+	}
+
+	var denied []string
+	revoked := false
+	wEnv := mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0143", "QUARTERMASTER_ROLE", roleInvestigator)
+	wSrv := mcpNewTestServer(t, roleInvestigator, cfg, wEnv, func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.InstallationLineage = "inst-local-0000000000000001"
+		sc.Now = func() time.Time { return fixedNow }
+		sc.CardEnv = store.env()
+		sc.BeadShow = store.env().show
+		sc.BeadList = func() ([]Bead, error) {
+			return []Bead{store.beads["work-0143"], store.beads["work-0142"]}, nil
+		}
+		sc.JournalScopeDenied = func(bead, tool, detail string) {
+			denied = append(denied, bead+":"+tool+":"+detail)
+		}
+		sc.Recheck = func(context.Context, mcpProfile) error {
+			if revoked {
+				return errors.New("worker session revoked")
+			}
+			return nil
+		}
+	})
+	coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, cfg, mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.InstallationLineage = "inst-local-0000000000000001"
+		sc.Now = func() time.Time { return fixedNow }
+		sc.CardEnv = store.env()
+		sc.BeadShow = store.env().show
+		sc.BeadList = func() ([]Bead, error) {
+			return []Bead{store.beads["work-0143"], store.beads["work-0142"]}, nil
+		}
+	})
+	deskSrv := mcpNewTestServer(t, mcpProfileDesk, cfg, mcpTestEnvMap(layerEnv, layerDesk), func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+		sc.InstallationLineage = "inst-local-0000000000000001"
+		sc.Now = func() time.Time { return fixedNow }
+		sc.CardEnv = store.env()
+		sc.BeadShow = store.env().show
+		sc.BeadList = func() ([]Bead, error) {
+			return []Bead{store.beads["work-0143"], store.beads["work-0142"]}, nil
+		}
+	})
+
+	// 1. Byte-for-byte structuredContent parity between qm_query and all 7 legacy read-only aliases.
+	parityCases := []struct {
+		name       string
+		srv        *mcpServer
+		queryArgs  map[string]any
+		legacyTool string
+		legacyArgs map[string]any
+	}{
+		{
+			name:       "worker run get goal",
+			srv:        wSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "run", "run_id": "run-g-112233445566"},
+			legacyTool: "qm_run_get",
+			legacyArgs: map[string]any{"v": 1, "run_id": "run-g-112233445566"},
+		},
+		{
+			name:       "worker run get verb",
+			srv:        wSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "run", "run_id": "run-v-66075f8a4fc9e3847a7b74dda3460bd6b49198539181b30c6b65155c4bcf7aec"},
+			legacyTool: "qm_run_get",
+			legacyArgs: map[string]any{"v": 1, "run_id": "run-v-66075f8a4fc9e3847a7b74dda3460bd6b49198539181b30c6b65155c4bcf7aec"},
+		},
+		{
+			name:       "worker run list own",
+			srv:        wSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "run", "run_kind": "goal", "limit": 10},
+			legacyTool: "qm_run_list",
+			legacyArgs: map[string]any{"v": 1, "kind": "goal", "limit": 10},
+		},
+		{
+			name:       "fleet run list all",
+			srv:        coordSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "run"},
+			legacyTool: "qm_run_list",
+			legacyArgs: map[string]any{"v": 1},
+		},
+		{
+			name:       "worker decision get own",
+			srv:        wSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "decision"},
+			legacyTool: "qm_decision_get",
+			legacyArgs: map[string]any{"v": 1},
+		},
+		{
+			name:       "desk decision get explicit bead",
+			srv:        deskSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "decision", "bead": "work-0142"},
+			legacyTool: "qm_decision_get",
+			legacyArgs: map[string]any{"v": 1, "bead": "work-0142"},
+		},
+		{
+			name:       "worker obligation list own",
+			srv:        wSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "obligation"},
+			legacyTool: "qm_obligation_list",
+			legacyArgs: map[string]any{"v": 1},
+		},
+		{
+			name:       "fleet obligation list all",
+			srv:        coordSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "obligation"},
+			legacyTool: "qm_obligation_list",
+			legacyArgs: map[string]any{"v": 1},
+		},
+		{
+			name:       "worker signal get by name with history",
+			srv:        wSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "signal", "name": "build", "history": true},
+			legacyTool: "qm_signal_get",
+			legacyArgs: map[string]any{"v": 1, "name": "build", "history": true},
+		},
+		{
+			name:       "fleet signal get by signal address",
+			srv:        coordSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "signal", "signal": "work-0142/build"},
+			legacyTool: "qm_signal_get",
+			legacyArgs: map[string]any{"v": 1, "signal": "work-0142/build"},
+		},
+		{
+			name:       "worker signal list own",
+			srv:        wSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "signal"},
+			legacyTool: "qm_signal_list",
+			legacyArgs: map[string]any{"v": 1},
+		},
+		{
+			name:       "fleet signal list all",
+			srv:        deskSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "signal"},
+			legacyTool: "qm_signal_list",
+			legacyArgs: map[string]any{"v": 1},
+		},
+		{
+			name:       "worker lease get own",
+			srv:        wSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "lease", "resource": "iac:staging"},
+			legacyTool: "qm_lease_show",
+			legacyArgs: map[string]any{"v": 1, "resource": "iac:staging"},
+		},
+		{
+			name:       "worker lease list own",
+			srv:        wSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "lease"},
+			legacyTool: "qm_lease_show",
+			legacyArgs: map[string]any{"v": 1},
+		},
+		{
+			name:       "fleet lease list all",
+			srv:        coordSrv,
+			queryArgs:  map[string]any{"v": 1, "kind": "lease"},
+			legacyTool: "qm_lease_show",
+			legacyArgs: map[string]any{"v": 1},
+		},
+	}
+	for _, tc := range parityCases {
+		t.Run("parity_"+tc.name, func(t *testing.T) {
+			qRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, tc.srv, mcpTestCallReq(t, "q-"+tc.name, mcpProtocolVersion, "qm_query", tc.queryArgs)))
+			lRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, tc.srv, mcpTestCallReq(t, "l-"+tc.name, mcpProtocolVersion, tc.legacyTool, tc.legacyArgs)))
+			if qRes.IsError || lRes.IsError {
+				t.Fatalf("unexpected error: query=%s legacy=%s", qRes.Content[0].Text, lRes.Content[0].Text)
+			}
+			if qRes.Content[0].Text != lRes.Content[0].Text {
+				t.Fatalf("qm_query diverged from %s:\n  qm_query: %s\n  legacy:   %s", tc.legacyTool, qRes.Content[0].Text, lRes.Content[0].Text)
+			}
+			if strings.Contains(qRes.Content[0].Text, "/tap/") {
+				t.Fatalf("qm_query leaked /tap/ URL: %s", qRes.Content[0].Text)
+			}
+		})
+	}
+
+	// Verify obligation projection never leaks raw RUN: commands and worker lease list excludes foreign leases.
+	oblRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "q-obl-check", mcpProtocolVersion, "qm_query", map[string]any{"v": 1, "kind": "obligation"})))
+	if strings.Contains(oblRes.Content[0].Text, "kubectl") || strings.Contains(oblRes.Content[0].Text, "aws iam") || !strings.Contains(oblRes.Content[0].Text, `"command_digest":"sha256:`) {
+		t.Fatalf("qm_query obligation leaked raw command or omitted digest: %s", oblRes.Content[0].Text)
+	}
+	wLeaseList := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "q-lse-list", mcpProtocolVersion, "qm_query", map[string]any{"v": 1, "kind": "lease"})))
+	if strings.Contains(wLeaseList.Content[0].Text, "iac:prod") || strings.Contains(wLeaseList.Content[0].Text, "work-0142") {
+		t.Fatalf("worker qm_query lease list leaked foreign lease: %s", wLeaseList.Content[0].Text)
+	}
+
+	// 2. Worker cross-bead isolation across every kind (uniform not_found for point lookups, not_authorized for list filters)
+	//    and SCOPE_DENIED journaling attributed to qm_query.
+	denied = nil
+	crossCases := []struct {
+		name     string
+		args     map[string]any
+		wantCode qmpCode
+	}{
+		{"foreign run goal", map[string]any{"v": 1, "kind": "run", "run_id": "run-g-9a1b2c3d4e5f"}, qmpNotFound},
+		{"foreign run verb", map[string]any{"v": 1, "kind": "run", "run_id": "run-v-0a3b2cce5ec63094a6fbea1397c8202f135541d310df2a967e7e5fd39259c92f"}, qmpNotFound},
+		{"foreign run list", map[string]any{"v": 1, "kind": "run", "bead": "work-0142"}, qmpNotAuthorized},
+		{"foreign decision", map[string]any{"v": 1, "kind": "decision", "bead": "work-0142"}, qmpNotFound},
+		{"foreign obligation list", map[string]any{"v": 1, "kind": "obligation", "bead": "work-0142"}, qmpNotAuthorized},
+		{"foreign signal get", map[string]any{"v": 1, "kind": "signal", "signal": "work-0142/build"}, qmpNotFound},
+		{"foreign signal list", map[string]any{"v": 1, "kind": "signal", "bead": "work-0142"}, qmpNotAuthorized},
+		{"foreign lease get", map[string]any{"v": 1, "kind": "lease", "resource": "iac:prod"}, qmpNotFound},
+	}
+	for _, tc := range crossCases {
+		t.Run("cross_"+tc.name, func(t *testing.T) {
+			errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "x-"+tc.name, mcpProtocolVersion, "qm_query", tc.args)))
+			if errEnv.Error.Code != tc.wantCode {
+				t.Fatalf("%s: code = %q, want %q", tc.name, errEnv.Error.Code, tc.wantCode)
+			}
+		})
+	}
+	if len(denied) != len(crossCases) {
+		t.Fatalf("expected %d SCOPE_DENIED journal entries, got %d: %v", len(crossCases), len(denied), denied)
+	}
+	for _, entry := range denied {
+		if !strings.HasPrefix(entry, "work-0143:qm_query:") {
+			t.Fatalf("expected SCOPE_DENIED attributed to qm_query, got %q", entry)
+		}
+	}
+
+	// Uniform not_found parity: foreign vs absent run and lease errors must be identical.
+	foreignLeaseErr := mcpDecodeDomainError(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "u-l1", mcpProtocolVersion, "qm_query", map[string]any{"v": 1, "kind": "lease", "resource": "iac:prod"})))
+	absentLeaseErr := mcpDecodeDomainError(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "u-l2", mcpProtocolVersion, "qm_query", map[string]any{"v": 1, "kind": "lease", "resource": "iac:never-leased"})))
+	if !reflect.DeepEqual(foreignLeaseErr, absentLeaseErr) {
+		t.Fatalf("qm_query lease not_found oracle: foreign=%+v absent=%+v", foreignLeaseErr.Error, absentLeaseErr.Error)
+	}
+
+	// 3. Protocol rejections (-32602): missing kind, fleet missing required bead, mutually exclusive signal params,
+	//    unknown/case-variant fields, spoofed privilege fields, forbidden argv fields, null values.
+	protoBad := []struct {
+		name string
+		srv  *mcpServer
+		args map[string]any
+	}{
+		{"missing kind", wSrv, map[string]any{"v": 1}},
+		{"fleet decision missing bead", coordSrv, map[string]any{"v": 1, "kind": "decision"}},
+		{"fleet signal by name missing bead", deskSrv, map[string]any{"v": 1, "kind": "signal", "name": "build"}},
+		{"signal history without signal or name", wSrv, map[string]any{"v": 1, "kind": "signal", "history": true}},
+		{"signal combined with name", wSrv, map[string]any{"v": 1, "kind": "signal", "signal": "work-0143/build", "name": "build"}},
+		{"signal combined with bead", wSrv, map[string]any{"v": 1, "kind": "signal", "signal": "work-0143/build", "bead": "work-0143"}},
+		{"unknown field", wSrv, map[string]any{"v": 1, "kind": "run", "bogus": true}},
+		{"case-variant Kind", wSrv, map[string]any{"v": 1, "Kind": "run"}},
+		{"case-variant Run_ID", wSrv, map[string]any{"v": 1, "kind": "run", "Run_ID": "run-g-112233445566"}},
+		{"spoofed actor", wSrv, map[string]any{"v": 1, "kind": "run", "actor": "operator"}},
+		{"spoofed scope", wSrv, map[string]any{"v": 1, "kind": "run", "scope": "fleet"}},
+		{"forbidden command", wSrv, map[string]any{"v": 1, "kind": "run", "command": "ls"}},
+		{"null kind", wSrv, map[string]any{"v": 1, "kind": nil}},
+		{"wrong type limit", wSrv, map[string]any{"v": 1, "kind": "run", "limit": "ten"}},
+	}
+	for _, tc := range protoBad {
+		t.Run("proto_"+tc.name, func(t *testing.T) {
+			resp := mcpRoundTrip(t, tc.srv, mcpTestCallReq(t, "pb-"+tc.name, mcpProtocolVersion, "qm_query", tc.args))
+			if resp.Error == nil || resp.Error.Code != mcpErrInvalidParams {
+				t.Fatalf("%s: got result=%s err=%+v, want -32602", tc.name, string(resp.Result), resp.Error)
+			}
+		})
+	}
+
+	// 4. Domain validation rejections: invalid kind, unsupported v, cross-kind fields, empty run_id/signal/name (no silent list fallback).
+	domainBad := []struct {
+		name     string
+		args     map[string]any
+		wantCode qmpCode
+	}{
+		{"unsupported v=2", map[string]any{"v": 2, "kind": "run"}, qmpUnsupportedVersion},
+		{"unknown kind events", map[string]any{"v": 1, "kind": "events"}, qmpInvalidRequest},
+		{"uppercase kind RUN", map[string]any{"v": 1, "kind": "RUN"}, qmpInvalidRequest},
+		{"empty kind", map[string]any{"v": 1, "kind": ""}, qmpInvalidRequest},
+		{"run_id combined with limit", map[string]any{"v": 1, "kind": "run", "run_id": "run-g-112233445566", "limit": 5}, qmpInvalidRequest},
+		{"run_id combined with bead", map[string]any{"v": 1, "kind": "run", "run_id": "run-g-112233445566", "bead": "work-0143"}, qmpInvalidRequest},
+		{"empty run_id does not fall back to list", map[string]any{"v": 1, "kind": "run", "run_id": ""}, qmpInvalidRequest},
+		{"bare legacy dlg id rejected", map[string]any{"v": 1, "kind": "run", "run_id": "dlg-112233445566"}, qmpInvalidRequest},
+		{"run with lease resource", map[string]any{"v": 1, "kind": "run", "resource": "iac:staging"}, qmpInvalidRequest},
+		{"decision with run_id", map[string]any{"v": 1, "kind": "decision", "run_id": "run-g-112233445566"}, qmpInvalidRequest},
+		{"obligation with active", map[string]any{"v": 1, "kind": "obligation", "active": true}, qmpInvalidRequest},
+		{"signal with run_id", map[string]any{"v": 1, "kind": "signal", "run_id": "run-g-112233445566"}, qmpInvalidRequest},
+		{"empty signal does not fall back to list", map[string]any{"v": 1, "kind": "signal", "signal": ""}, qmpInvalidRequest},
+		{"empty name does not fall back to list", map[string]any{"v": 1, "kind": "signal", "name": ""}, qmpInvalidRequest},
+		{"empty resource does not fall back to list", map[string]any{"v": 1, "kind": "lease", "resource": ""}, qmpInvalidRequest},
+		{"lease with bead", map[string]any{"v": 1, "kind": "lease", "bead": "work-0143"}, qmpInvalidRequest},
+	}
+	for _, tc := range domainBad {
+		t.Run("domain_"+tc.name, func(t *testing.T) {
+			errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "db-"+tc.name, mcpProtocolVersion, "qm_query", tc.args)))
+			if errEnv.Error.Code != tc.wantCode {
+				t.Fatalf("%s: code = %q, want %q (msg=%q)", tc.name, errEnv.Error.Code, tc.wantCode, errEnv.Error.Message)
+			}
+		})
+	}
+
+	// 5. Mid-session revocation denies both qm_query and legacy read-only aliases.
+	revoked = true
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"qm_query", map[string]any{"v": 1, "kind": "run"}},
+		{"qm_run_list", map[string]any{"v": 1}},
+		{"qm_lease_show", map[string]any{"v": 1}},
+	} {
+		errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "rev-"+tc.tool, mcpProtocolVersion, tc.tool, tc.args)))
+		if errEnv.Error.Code != qmpNotAuthorized {
+			t.Fatalf("revoked %s code = %q, want not_authorized", tc.tool, errEnv.Error.Code)
+		}
+	}
+}
+
+func TestMCPReadOnlyLookupAliasesStrictSchemaAndNoEscalation(t *testing.T) {
+	// 1. Alias registry invariants: every alias maps strictly to read-only qm_query,
+	//    has an explicit closed-key table, and never overlaps any write/authority tool.
+	if len(mcpReadOnlyLookupAliases) != len(mcpReadOnlyLookupAliasAllowedKeys) {
+		t.Fatalf("alias count (%d) != alias key table count (%d)", len(mcpReadOnlyLookupAliases), len(mcpReadOnlyLookupAliasAllowedKeys))
+	}
+	writeTools := map[string]bool{
+		"qm_ask": true, "qm_milestone": true, "qm_report_friction": true,
+		"qm_run_submit": true, "qm_run_cancel": true, "qm_run_reply": true,
+		"qm_tell": true, "qm_signal_emit": true,
+		"qm_lease_acquire": true, "qm_lease_renew": true, "qm_lease_release": true,
+	}
+	for alias, target := range mcpReadOnlyLookupAliases {
+		if target != "qm_query" {
+			t.Fatalf("alias %q targets %q, want qm_query", alias, target)
+		}
+		if writeTools[alias] || writeTools[target] {
+			t.Fatalf("alias %q -> %q must never touch write/authority tools", alias, target)
+		}
+		if len(mcpReadOnlyLookupAliasAllowedKeys[alias]) == 0 {
+			t.Fatalf("alias %q missing closed allowed-key table", alias)
+		}
+	}
+
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	wEnv := mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleInvestigator)
+	wSrv := mcpNewTestServer(t, roleInvestigator, defaultConfig(), wEnv, func(sc *mcpServerConfig) {
+		sc.StateDir = stateDir
+	})
+
+	// 2. Every deprecated read-only alias still enforces exact-case closed keys (-32602).
+	aliasBadKeys := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"qm_run_get", map[string]any{"Run_ID": "run-g-112233445566"}},
+		{"qm_run_list", map[string]any{"Limit": 5}},
+		{"qm_decision_get", map[string]any{"Bead": "work-0142"}},
+		{"qm_obligation_list", map[string]any{"Bead": "work-0142"}},
+		{"qm_signal_get", map[string]any{"Signal": "work-0142/build"}},
+		{"qm_signal_list", map[string]any{"Bead": "work-0142"}},
+		{"qm_lease_show", map[string]any{"Resource": "iac:staging"}},
+	}
+	for _, tc := range aliasBadKeys {
+		t.Run("case_"+tc.tool, func(t *testing.T) {
+			resp := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "ak-"+tc.tool, mcpProtocolVersion, tc.tool, tc.args))
+			if resp.Error == nil || resp.Error.Code != mcpErrInvalidParams {
+				t.Fatalf("%s case-variant key got result=%s err=%+v, want -32602", tc.tool, string(resp.Result), resp.Error)
+			}
+		})
+	}
+
+	// 3. A profile whose AllowedTools excludes qm_query MUST refuse every deprecated alias with -32602.
+	noQueryProfile := mcpProfile{
+		Name:         roleInvestigator,
+		Kind:         mcpProfileKindWorker,
+		BeadScope:    "work-0142",
+		PrincipalID:  "mcp:worker:investigator:work-0142",
+		Projection:   WorkProjectionAgent,
+		AllowedTools: []string{"qm_events_poll"},
+	}
+	restrictedSrv, err := newMCPServer(mcpServerConfig{
+		Cfg:      defaultConfig(),
+		Profile:  noQueryProfile,
+		StateDir: stateDir,
+		Getenv:   wEnv,
+	})
+	if err != nil {
+		t.Fatalf("newMCPServer: %v", err)
+	}
+	for alias := range mcpReadOnlyLookupAliases {
+		resp := mcpRoundTrip(t, restrictedSrv, mcpTestCallReq(t, "noq-"+alias, mcpProtocolVersion, alias, map[string]any{"v": 1}))
+		if resp.Error == nil || resp.Error.Code != mcpErrInvalidParams {
+			t.Fatalf("profile without qm_query accepted alias %q: result=%s err=%+v", alias, string(resp.Result), resp.Error)
+		}
 	}
 }

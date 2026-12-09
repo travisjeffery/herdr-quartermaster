@@ -62,7 +62,22 @@ const (
 
 	mcpEnvInboxRunner = "QUARTERMASTER_INBOX_RUNNER"
 	mcpEnvVerifier    = "QUARTERMASTER_VERIFIER"
+
+	// Consolidated read-only lookup kinds for qm_query.
+	mcpQueryKindRun        = "run"
+	mcpQueryKindDecision   = "decision"
+	mcpQueryKindObligation = "obligation"
+	mcpQueryKindSignal     = "signal"
+	mcpQueryKindLease      = "lease"
 )
+
+var mcpQueryAllowedKinds = []string{
+	mcpQueryKindRun,
+	mcpQueryKindDecision,
+	mcpQueryKindObligation,
+	mcpQueryKindSignal,
+	mcpQueryKindLease,
+}
 
 // mcpForbiddenRoles are permanently forbidden from MCP stdio startup, even if
 // referenced in [roles.<name>] configuration.
@@ -110,71 +125,81 @@ type mcpProfile struct {
 }
 
 func (p mcpProfile) allows(tool string) bool {
-	return p.allowedSet[tool]
+	if p.allowedSet[tool] {
+		return true
+	}
+	if canonical, ok := mcpReadOnlyLookupAliases[tool]; ok {
+		return p.allowedSet[canonical]
+	}
+	return false
 }
 
 var (
+	// mcpReadOnlyLookupAliases maps deprecated narrow read-only lookup tool
+	// names to their consolidated canonical tool ("qm_query"). Aliases are
+	// omitted from tools/list to keep the model-visible tool list compact and
+	// are accepted on tools/call only when the active profile's static
+	// allowlist grants "qm_query". Write/authority tools never have aliases.
+	mcpReadOnlyLookupAliases = map[string]string{
+		"qm_decision_get":    "qm_query",
+		"qm_lease_show":      "qm_query",
+		"qm_obligation_list": "qm_query",
+		"qm_run_get":         "qm_query",
+		"qm_run_list":        "qm_query",
+		"qm_signal_get":      "qm_query",
+		"qm_signal_list":     "qm_query",
+	}
+
+	// mcpReadOnlyLookupAliasAllowedKeys preserves the exact-case closed
+	// top-level argument schemas for deprecated read-only lookup aliases even
+	// though those aliases are omitted from tools/list.
+	mcpReadOnlyLookupAliasAllowedKeys = map[string]map[string]bool{
+		"qm_run_get":         {"v": true, "run_id": true},
+		"qm_run_list":        {"v": true, "bead": true, "state": true, "kind": true, "active": true, "limit": true},
+		"qm_decision_get":    {"v": true, "bead": true},
+		"qm_obligation_list": {"v": true, "bead": true},
+		"qm_signal_get":      {"v": true, "signal": true, "bead": true, "name": true, "history": true},
+		"qm_signal_list":     {"v": true, "bead": true},
+		"qm_lease_show":      {"v": true, "resource": true},
+	}
+
 	mcpDeskTools = []string{
-		"qm_decision_get",
 		"qm_events_poll",
-		"qm_lease_show",
-		"qm_obligation_list",
+		"qm_query",
 		"qm_report_friction",
 		"qm_run_cancel",
-		"qm_run_get",
-		"qm_run_list",
 		"qm_run_submit",
-		"qm_signal_get",
-		"qm_signal_list",
 	}
 	mcpCoordinatorTools = []string{
 		"qm_ask",
-		"qm_decision_get",
 		"qm_events_poll",
 		"qm_lease_acquire",
 		"qm_lease_release",
 		"qm_lease_renew",
-		"qm_lease_show",
-		"qm_obligation_list",
+		"qm_query",
 		"qm_report_friction",
 		"qm_run_cancel",
-		"qm_run_get",
-		"qm_run_list",
 		"qm_run_reply",
 		"qm_signal_emit",
-		"qm_signal_get",
-		"qm_signal_list",
 		"qm_tell",
 	}
 	mcpROWorkerTools = []string{
 		"qm_ask",
-		"qm_decision_get",
 		"qm_events_poll",
-		"qm_lease_show",
 		"qm_milestone",
-		"qm_obligation_list",
+		"qm_query",
 		"qm_report_friction",
-		"qm_run_get",
-		"qm_run_list",
-		"qm_signal_get",
-		"qm_signal_list",
 	}
 	mcpMutatingWorkerTools = []string{
 		"qm_ask",
-		"qm_decision_get",
 		"qm_events_poll",
 		"qm_lease_acquire",
 		"qm_lease_release",
 		"qm_lease_renew",
-		"qm_lease_show",
 		"qm_milestone",
-		"qm_obligation_list",
+		"qm_query",
 		"qm_report_friction",
-		"qm_run_get",
-		"qm_run_list",
 		"qm_signal_emit",
-		"qm_signal_get",
-		"qm_signal_list",
 	}
 )
 
@@ -712,12 +737,12 @@ func newMCPServer(sc mcpServerConfig) (*mcpServer, error) {
 		recheck:             sc.Recheck,
 	}
 	s.toolDefs = buildMCPToolDefs(profile)
-	s.toolAllowedKeys = buildMCPToolAllowedKeys(s.toolDefs)
+	s.toolAllowedKeys = buildMCPToolAllowedKeys(s.toolDefs, profile)
 	return s, nil
 }
 
-func buildMCPToolAllowedKeys(defs []mcpToolDef) map[string]map[string]bool {
-	out := make(map[string]map[string]bool, len(defs))
+func buildMCPToolAllowedKeys(defs []mcpToolDef, profile mcpProfile) map[string]map[string]bool {
+	out := make(map[string]map[string]bool, len(defs)+len(mcpReadOnlyLookupAliases))
 	for _, td := range defs {
 		props, _ := td.InputSchema["properties"].(map[string]any)
 		keys := make(map[string]bool, len(props))
@@ -725,6 +750,18 @@ func buildMCPToolAllowedKeys(defs []mcpToolDef) map[string]map[string]bool {
 			keys[k] = true
 		}
 		out[td.Name] = keys
+	}
+	for alias, canonical := range mcpReadOnlyLookupAliases {
+		if !profile.allowedSet[canonical] {
+			continue
+		}
+		if schemaKeys := mcpReadOnlyLookupAliasAllowedKeys[alias]; schemaKeys != nil {
+			keys := make(map[string]bool, len(schemaKeys))
+			for k := range schemaKeys {
+				keys[k] = true
+			}
+			out[alias] = keys
+		}
 	}
 	return out
 }
@@ -1283,18 +1320,22 @@ func (s *mcpServer) dispatchTool(ctx context.Context, name string, raw json.RawM
 	}
 	// Enforce exact-case top-level argument keys against the closed tool schema
 	// so case-variant keys (e.g. "Goal" vs "goal") cannot bypass strict decoding.
-	if allowed := s.toolAllowedKeys[name]; allowed != nil {
-		for _, k := range sortedMapKeys(keys) {
-			if !allowed[k] {
-				return nil, &mcpRPCError{
-					Code:    mcpErrInvalidParams,
-					Message: fmt.Sprintf("unknown parameter %q for tool %s", k, name),
-					Data:    map[string]any{"field": k, "reason": "unknown_field"},
-				}, nil
-			}
+	allowed := s.toolAllowedKeys[name]
+	if allowed == nil {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: fmt.Sprintf("Unknown tool: %s", name)}, nil
+	}
+	for _, k := range sortedMapKeys(keys) {
+		if !allowed[k] {
+			return nil, &mcpRPCError{
+				Code:    mcpErrInvalidParams,
+				Message: fmt.Sprintf("unknown parameter %q for tool %s", k, name),
+				Data:    map[string]any{"field": k, "reason": "unknown_field"},
+			}, nil
 		}
 	}
 	switch name {
+	case "qm_query":
+		return s.toolQuery(raw, keys)
 	case "qm_run_get":
 		return s.toolRunGet(raw, keys)
 	case "qm_run_list":
@@ -1338,7 +1379,107 @@ func (s *mcpServer) dispatchTool(ctx context.Context, name string, raw json.RawM
 	}
 }
 
-// 1. qm_run_get
+func checkMCPQueryAllowedKeys(contextLabel string, keys map[string]json.RawMessage, allowed ...string) *qmpError {
+	allowSet := make(map[string]bool, len(allowed)+2)
+	allowSet["v"] = true
+	allowSet["kind"] = true
+	for _, k := range allowed {
+		allowSet[k] = true
+	}
+	for _, k := range sortedMapKeys(keys) {
+		if !allowSet[k] {
+			return qmpErr(qmpInvalidRequest,
+				map[string]any{"field": k, "reason": "unknown_field"},
+				"field %q is not permitted for %s", k, contextLabel)
+		}
+	}
+	return nil
+}
+
+// 0. qm_query (consolidated read-only lookup across run, decision, obligation, signal, lease)
+func (s *mcpServer) toolQuery(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
+	var in struct {
+		V        *int   `json:"v"`
+		Kind     string `json:"kind"`
+		Bead     string `json:"bead"`
+		RunID    string `json:"run_id"`
+		State    string `json:"state"`
+		RunKind  string `json:"run_kind"`
+		Active   bool   `json:"active"`
+		Limit    int    `json:"limit"`
+		Signal   string `json:"signal"`
+		Name     string `json:"name"`
+		History  bool   `json:"history"`
+		Resource string `json:"resource"`
+	}
+	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
+		return nil, rpcErr, nil
+	}
+	if _, ok := keys["kind"]; !ok {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"kind\""}, nil
+	}
+	if err := checkMCPArgVersion(in.V); err != nil {
+		return nil, nil, err
+	}
+
+	kind := strings.TrimSpace(in.Kind)
+	switch kind {
+	case mcpQueryKindRun:
+		if _, hasRunID := keys["run_id"]; hasRunID {
+			if err := checkMCPQueryAllowedKeys("kind=run with run_id", keys, "run_id"); err != nil {
+				return nil, nil, err
+			}
+			return s.execRunGet("qm_query", in.RunID)
+		}
+		if err := checkMCPQueryAllowedKeys("kind=run", keys, "bead", "state", "run_kind", "active", "limit"); err != nil {
+			return nil, nil, err
+		}
+		return s.execRunList("qm_query", in.Bead, in.State, in.RunKind, in.Active, in.Limit)
+
+	case mcpQueryKindDecision:
+		if err := checkMCPQueryAllowedKeys("kind=decision", keys, "bead"); err != nil {
+			return nil, nil, err
+		}
+		_, hasBead := keys["bead"]
+		return s.execDecisionGet("qm_query", in.Bead, hasBead)
+
+	case mcpQueryKindObligation:
+		if err := checkMCPQueryAllowedKeys("kind=obligation", keys, "bead"); err != nil {
+			return nil, nil, err
+		}
+		return s.execObligationList("qm_query", in.Bead)
+
+	case mcpQueryKindSignal:
+		_, hasSignal := keys["signal"]
+		_, hasName := keys["name"]
+		_, hasBead := keys["bead"]
+		_, hasHistory := keys["history"]
+		if hasSignal || hasName || hasHistory {
+			if err := checkMCPQueryAllowedKeys("kind=signal", keys, "signal", "bead", "name", "history"); err != nil {
+				return nil, nil, err
+			}
+			return s.execSignalGet("qm_query", in.Signal, in.Bead, in.Name, in.History, hasSignal, hasBead, hasName)
+		}
+		if err := checkMCPQueryAllowedKeys("kind=signal", keys, "bead"); err != nil {
+			return nil, nil, err
+		}
+		return s.execSignalList("qm_query", in.Bead)
+
+	case mcpQueryKindLease:
+		if err := checkMCPQueryAllowedKeys("kind=lease", keys, "resource"); err != nil {
+			return nil, nil, err
+		}
+		_, hasResource := keys["resource"]
+		return s.execLeaseShow("qm_query", in.Resource, hasResource)
+
+	default:
+		return nil, nil, qmpErr(qmpInvalidRequest,
+			map[string]any{"field": "kind", "allowed": slices.Clone(mcpQueryAllowedKinds)},
+			"unknown query kind %q (want run, decision, obligation, signal, or lease)", in.Kind)
+	}
+}
+
+// 1. qm_run_get (deprecated read-only alias for qm_query kind=run with run_id)
 func (s *mcpServer) toolRunGet(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
 	var in struct {
 		V     *int   `json:"v"`
@@ -1353,16 +1494,19 @@ func (s *mcpServer) toolRunGet(raw json.RawMessage, keys map[string]json.RawMess
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
+	return s.execRunGet("qm_run_get", in.RunID)
+}
 
+func (s *mcpServer) execRunGet(auditTool, runID string) (any, *mcpRPCError, error) {
 	opts := s.workRunOptions()
 	// Canonical run_id ONLY with opts.BeadScope intact so workrun.go enforces
 	// scope BEFORE reading foreign events.jsonl or holds (zero corruption oracle).
-	env, err := GetRunCanonical(in.RunID, opts)
+	env, err := GetRunCanonical(runID, opts)
 	if err != nil {
 		if opts.BeadScope != "" {
 			if qe, ok := asQMPError(err); ok && qe.Code == qmpNotFound {
-				if ref, perr := ParseCanonicalRunID(in.RunID); perr == nil && isForeignRunSpec(opts.StateDir, ref, opts.BeadScope) {
-					s.journalScopeDenied(opts.BeadScope, "qm_run_get", "cross-bead run access refused")
+				if ref, perr := ParseCanonicalRunID(runID); perr == nil && isForeignRunSpec(opts.StateDir, ref, opts.BeadScope) {
+					s.journalScopeDenied(opts.BeadScope, auditTool, "cross-bead run access refused")
 				}
 			}
 		}
@@ -1409,7 +1553,7 @@ func isForeignRunSpec(stateRoot string, ref WorkRunRef, ownBead string) bool {
 	}
 }
 
-// 2. qm_run_list
+// 2. qm_run_list (deprecated read-only alias for qm_query kind=run)
 func (s *mcpServer) toolRunList(raw json.RawMessage) (any, *mcpRPCError, error) {
 	var in struct {
 		V      *int   `json:"v"`
@@ -1425,28 +1569,32 @@ func (s *mcpServer) toolRunList(raw json.RawMessage) (any, *mcpRPCError, error) 
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
-	if in.Limit < 0 || in.Limit > mcpRunListMaxLimit {
+	return s.execRunList("qm_run_list", in.Bead, in.State, in.Kind, in.Active, in.Limit)
+}
+
+func (s *mcpServer) execRunList(auditTool, rawBead, rawState, rawKind string, active bool, limit int) (any, *mcpRPCError, error) {
+	if limit < 0 || limit > mcpRunListMaxLimit {
 		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "limit", "max": mcpRunListMaxLimit},
-			"limit %d: want 0 to %d", in.Limit, mcpRunListMaxLimit)
+			"limit %d: want 0 to %d", limit, mcpRunListMaxLimit)
 	}
-	beadFilter := strings.TrimSpace(in.Bead)
+	beadFilter := strings.TrimSpace(rawBead)
 	if beadFilter != "" && !beadName.MatchString(beadFilter) {
 		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead filter %q", beadFilter)
 	}
 	opts := s.workRunOptions()
 	if opts.BeadScope != "" {
 		if beadFilter != "" && beadFilter != opts.BeadScope {
-			s.journalScopeDenied(opts.BeadScope, "qm_run_list", "cross-bead list filter refused")
+			s.journalScopeDenied(opts.BeadScope, auditTool, "cross-bead list filter refused")
 			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
 		}
 		beadFilter = opts.BeadScope
 	}
 	list, err := ListRuns(WorkRunListFilter{
-		Kind:       strings.TrimSpace(in.Kind),
-		State:      strings.TrimSpace(in.State),
-		ActiveOnly: in.Active,
+		Kind:       strings.TrimSpace(rawKind),
+		State:      strings.TrimSpace(rawState),
+		ActiveOnly: active,
 		Bead:       beadFilter,
-		Limit:      in.Limit,
+		Limit:      limit,
 	}, opts)
 	if err != nil {
 		return nil, nil, err
@@ -1718,7 +1866,7 @@ func pollWorkerEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, erro
 	}, nil
 }
 
-// 4. qm_decision_get (read-only; non-secret /inbox review_url; zero nonces)
+// 4. qm_decision_get (deprecated read-only alias for qm_query kind=decision; non-secret /inbox review_url; zero nonces)
 type mcpDecisionEnvelope struct {
 	V              int                 `json:"v"`
 	Kind           string              `json:"kind"`
@@ -1750,16 +1898,22 @@ func (s *mcpServer) toolDecisionGet(raw json.RawMessage, keys map[string]json.Ra
 	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
 		return nil, rpcErr, nil
 	}
-	if s.profile.BeadScope == "" {
-		if _, ok := keys["bead"]; !ok {
-			return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
-		}
+	_, hasBead := keys["bead"]
+	if s.profile.BeadScope == "" && !hasBead {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
 	}
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
+	return s.execDecisionGet("qm_decision_get", in.Bead, hasBead)
+}
 
-	targetBead := strings.TrimSpace(in.Bead)
+func (s *mcpServer) execDecisionGet(auditTool, rawBead string, hasBeadArg bool) (any, *mcpRPCError, error) {
+	if s.profile.BeadScope == "" && !hasBeadArg {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+	}
+
+	targetBead := strings.TrimSpace(rawBead)
 	if targetBead == "" {
 		targetBead = s.profile.BeadScope
 	}
@@ -1767,7 +1921,7 @@ func (s *mcpServer) toolDecisionGet(raw json.RawMessage, keys map[string]json.Ra
 		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead id %q", targetBead)
 	}
 	if s.profile.BeadScope != "" && targetBead != s.profile.BeadScope {
-		s.journalScopeDenied(s.profile.BeadScope, "qm_decision_get", "cross-bead decision lookup refused")
+		s.journalScopeDenied(s.profile.BeadScope, auditTool, "cross-bead decision lookup refused")
 		return nil, nil, qmpErr(qmpNotFound, nil, "decision not found")
 	}
 
@@ -1949,7 +2103,7 @@ func scrubOptionalURL(raw string, red *redactionTracker) string {
 	return raw
 }
 
-// 5. qm_obligation_list (read-only pre-v2 legacy_note_unverified projection)
+// 5. qm_obligation_list (deprecated read-only alias for qm_query kind=obligation; pre-v2 legacy_note_unverified projection)
 type mcpObligationView struct {
 	ObligationID  string `json:"obligation_id"`
 	Bead          string `json:"bead"`
@@ -1979,14 +2133,17 @@ func (s *mcpServer) toolObligationList(raw json.RawMessage) (any, *mcpRPCError, 
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
+	return s.execObligationList("qm_obligation_list", in.Bead)
+}
 
-	beadFilter := strings.TrimSpace(in.Bead)
+func (s *mcpServer) execObligationList(auditTool, rawBead string) (any, *mcpRPCError, error) {
+	beadFilter := strings.TrimSpace(rawBead)
 	if beadFilter != "" && !beadName.MatchString(beadFilter) {
 		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead id %q", beadFilter)
 	}
 	if s.profile.BeadScope != "" {
 		if beadFilter != "" && beadFilter != s.profile.BeadScope {
-			s.journalScopeDenied(s.profile.BeadScope, "qm_obligation_list", "cross-bead obligation list refused")
+			s.journalScopeDenied(s.profile.BeadScope, auditTool, "cross-bead obligation list refused")
 			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
 		}
 		beadFilter = s.profile.BeadScope
@@ -2071,7 +2228,7 @@ func extractPendingRunCommands(notes string) []string {
 	return out
 }
 
-// 6. qm_signal_get
+// 6. qm_signal_get (deprecated read-only alias for qm_query kind=signal with signal/name)
 type mcpSignalGetEnvelope struct {
 	V          int            `json:"v"`
 	Kind       string         `json:"kind"`
@@ -2104,20 +2261,30 @@ func (s *mcpServer) toolSignalGet(raw json.RawMessage, keys map[string]json.RawM
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
+	return s.execSignalGet("qm_signal_get", in.Signal, in.Bead, in.Name, in.History, hasSignal, hasBead, hasName)
+}
+
+func (s *mcpServer) execSignalGet(auditTool, rawSignal, rawBead, rawName string, history, hasSignal, hasBead, hasName bool) (any, *mcpRPCError, error) {
+	if !hasSignal && !hasName {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "provide either \"signal\" (<bead>/<name>) or \"name\""}, nil
+	}
+	if hasSignal && (hasName || hasBead) {
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "\"signal\" cannot be combined with \"bead\" or \"name\""}, nil
+	}
 
 	var bead, name string
 	if hasSignal {
 		var err error
-		bead, name, err = parseSignalAddr(strings.TrimSpace(in.Signal))
+		bead, name, err = parseSignalAddr(strings.TrimSpace(rawSignal))
 		if err != nil {
 			return nil, nil, err
 		}
 	} else {
-		name = strings.TrimSpace(in.Name)
+		name = strings.TrimSpace(rawName)
 		if err := checkSignalWord("name", name); err != nil {
 			return nil, nil, err
 		}
-		bead = strings.TrimSpace(in.Bead)
+		bead = strings.TrimSpace(rawBead)
 		if bead == "" {
 			if s.profile.BeadScope == "" {
 				return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
@@ -2130,7 +2297,7 @@ func (s *mcpServer) toolSignalGet(raw json.RawMessage, keys map[string]json.RawM
 	}
 
 	if s.profile.BeadScope != "" && bead != s.profile.BeadScope {
-		s.journalScopeDenied(s.profile.BeadScope, "qm_signal_get", "cross-bead signal lookup refused")
+		s.journalScopeDenied(s.profile.BeadScope, auditTool, "cross-bead signal lookup refused")
 		return nil, nil, qmpErr(qmpNotFound, nil, "signal not found")
 	}
 
@@ -2154,13 +2321,13 @@ func (s *mcpServer) toolSignalGet(raw json.RawMessage, keys map[string]json.RawM
 		Current:    scrubbed[len(scrubbed)-1],
 		Redactions: red.list(),
 	}
-	if in.History {
+	if history {
 		out.History = scrubbed
 	}
 	return out, nil, nil
 }
 
-// 7. qm_signal_list
+// 7. qm_signal_list (deprecated read-only alias for qm_query kind=signal)
 type mcpSignalListEnvelope struct {
 	V          int            `json:"v"`
 	Kind       string         `json:"kind"`
@@ -2179,8 +2346,11 @@ func (s *mcpServer) toolSignalList(raw json.RawMessage) (any, *mcpRPCError, erro
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
+	return s.execSignalList("qm_signal_list", in.Bead)
+}
 
-	beadFilter := strings.TrimSpace(in.Bead)
+func (s *mcpServer) execSignalList(auditTool, rawBead string) (any, *mcpRPCError, error) {
+	beadFilter := strings.TrimSpace(rawBead)
 	if beadFilter != "" {
 		if err := checkCoordBead("bead", beadFilter); err != nil {
 			return nil, nil, err
@@ -2188,7 +2358,7 @@ func (s *mcpServer) toolSignalList(raw json.RawMessage) (any, *mcpRPCError, erro
 	}
 	if s.profile.BeadScope != "" {
 		if beadFilter != "" && beadFilter != s.profile.BeadScope {
-			s.journalScopeDenied(s.profile.BeadScope, "qm_signal_list", "cross-bead signal list refused")
+			s.journalScopeDenied(s.profile.BeadScope, auditTool, "cross-bead signal list refused")
 			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
 		}
 		beadFilter = s.profile.BeadScope
@@ -2237,7 +2407,7 @@ func scrubSignalRecord(rec signalRecord, red *redactionTracker) signalRecord {
 	return rec
 }
 
-// 8. qm_lease_show
+// 8. qm_lease_show (deprecated read-only alias for qm_query kind=lease)
 type mcpLeaseEnvelope struct {
 	V          int         `json:"v"`
 	Kind       string      `json:"kind"`
@@ -2263,10 +2433,13 @@ func (s *mcpServer) toolLeaseShow(raw json.RawMessage) (any, *mcpRPCError, error
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
+	return s.execLeaseShow("qm_lease_show", in.Resource, strings.TrimSpace(in.Resource) != "")
+}
 
+func (s *mcpServer) execLeaseShow(auditTool, rawResource string, singleLookup bool) (any, *mcpRPCError, error) {
 	red := newRedactionTracker(WorkProjectionAgent)
-	res := strings.TrimSpace(in.Resource)
-	if res != "" {
+	res := strings.TrimSpace(rawResource)
+	if singleLookup {
 		l, err := showLease(res)
 		if err != nil {
 			if qe, ok := asQMPError(err); ok && qe.Code == qmpNotFound {
@@ -2276,7 +2449,7 @@ func (s *mcpServer) toolLeaseShow(raw json.RawMessage) (any, *mcpRPCError, error
 			return nil, nil, err
 		}
 		if s.profile.BeadScope != "" && l.Holder.Bead != s.profile.BeadScope {
-			s.journalScopeDenied(s.profile.BeadScope, "qm_lease_show", "cross-bead lease lookup refused")
+			s.journalScopeDenied(s.profile.BeadScope, auditTool, "cross-bead lease lookup refused")
 			return nil, nil, qmpErr(qmpNotFound, nil, "lease not found")
 		}
 		return mcpLeaseEnvelope{
@@ -3953,36 +4126,33 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 	}
 
 	catalog := map[string]mcpToolDef{
-		"qm_run_get": {
-			Name:        "qm_run_get",
-			Title:       "Get Run",
-			Description: "Inspect a single goal or verb run by canonical run_id (run-g-<12hex> or run-v-<64hex>). Read-only and role-scoped.",
+		"qm_query": {
+			Name:  "qm_query",
+			Title: "Query Quartermaster State",
+			Description: "Read-only state lookup within caller scope. Select kind: " +
+				"\"run\" (get by canonical run_id or list by bead/state/run_kind/active/limit), " +
+				"\"decision\" (open or stale needs_me decision for bead; non-secret /inbox review_url only, zero nonces), " +
+				"\"obligation\" (pending RUN: command digests only), " +
+				"\"signal\" (get by signal or bead+name with optional history, or list by bead), " +
+				"or \"lease\" (get by resource or list leases). Use qm_events_poll for cursor-paged event streams.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"v":      map[string]any{"type": "integer", "const": qmpVersion},
-					"run_id": map[string]any{"type": "string", "description": "Canonical run_id (run-g-<12hex> or run-v-<64hex>)."},
+					"v":        map[string]any{"type": "integer", "const": qmpVersion},
+					"kind":     map[string]any{"type": "string", "enum": slices.Clone(mcpQueryAllowedKinds)},
+					"bead":     map[string]any{"type": "string", "description": "Bead ID filter or target (workers are scoped to their assigned bead; required on fleet profiles for kind=decision or kind=signal with name)."},
+					"run_id":   map[string]any{"type": "string", "description": "Canonical run_id (run-g-<12hex> or run-v-<64hex>) for single-run lookup (kind=run)."},
+					"state":    map[string]any{"type": "string", "enum": []string{"queued", "running", "parked", "done", "blocked", "needs_tj"}, "description": "Run state filter when listing kind=run."},
+					"run_kind": map[string]any{"type": "string", "enum": []string{WorkRunKindGoal, WorkRunKindVerb}, "description": "Run kind filter (goal or verb) when listing kind=run."},
+					"active":   map[string]any{"type": "boolean", "description": "Active-only filter when listing kind=run."},
+					"limit":    map[string]any{"type": "integer", "minimum": 0, "maximum": mcpRunListMaxLimit, "description": "Max run count when listing kind=run."},
+					"signal":   map[string]any{"type": "string", "description": "Signal address <bead>/<name> for single-signal lookup (kind=signal)."},
+					"name":     map[string]any{"type": "string", "description": "Signal name for single-signal lookup (kind=signal; cannot combine with signal)."},
+					"history":  map[string]any{"type": "boolean", "description": "Include full signal history on single-signal lookup (kind=signal)."},
+					"resource": map[string]any{"type": "string", "description": "Lease resource name for single-lease lookup (kind=lease; omit to list leases)."},
 				},
-				"required": []string{"run_id"},
-			},
-			Annotations: roAnn,
-		},
-		"qm_run_list": {
-			Name:        "qm_run_list",
-			Title:       "List Runs",
-			Description: "List runs across goal and verb stores within caller scope. Read-only.",
-			InputSchema: map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"v":      map[string]any{"type": "integer", "const": qmpVersion},
-					"bead":   map[string]any{"type": "string"},
-					"state":  map[string]any{"type": "string", "enum": []string{"queued", "running", "parked", "done", "blocked", "needs_tj"}},
-					"kind":   map[string]any{"type": "string", "enum": []string{WorkRunKindGoal, WorkRunKindVerb}},
-					"active": map[string]any{"type": "boolean"},
-					"limit":  map[string]any{"type": "integer", "minimum": 0, "maximum": mcpRunListMaxLimit},
-				},
+				"required": []string{"kind"},
 			},
 			Annotations: roAnn,
 		},
@@ -4000,85 +4170,6 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 					"audiences": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"bead":      map[string]any{"type": "string"},
 					"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": eventLogScopedMaxLimit},
-				},
-			},
-			Annotations: roAnn,
-		},
-		"qm_decision_get": {
-			Name:        "qm_decision_get",
-			Title:       "Get Open Decision",
-			Description: "Inspect an open needs_me question/decision within caller scope. Returns only non-secret /inbox review_url and never mints confirmation nonces.",
-			InputSchema: func() map[string]any {
-				s := map[string]any{
-					"type":                 "object",
-					"additionalProperties": false,
-					"properties": map[string]any{
-						"v":    map[string]any{"type": "integer", "const": qmpVersion},
-						"bead": map[string]any{"type": "string"},
-					},
-				}
-				if p.BeadScope == "" {
-					s["required"] = []string{"bead"}
-				}
-				return s
-			}(),
-			Annotations: roAnn,
-		},
-		"qm_obligation_list": {
-			Name:        "qm_obligation_list",
-			Title:       "List Pending Human Obligations",
-			Description: "List pending RUN: human command obligations (command digests only) within caller scope. Read-only.",
-			InputSchema: map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"v":    map[string]any{"type": "integer", "const": qmpVersion},
-					"bead": map[string]any{"type": "string"},
-				},
-			},
-			Annotations: roAnn,
-		},
-		"qm_signal_get": {
-			Name:        "qm_signal_get",
-			Title:       "Get Signal",
-			Description: "Read the latest value (or history) of a typed coordination signal within caller scope. Read-only.",
-			InputSchema: map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"v":       map[string]any{"type": "integer", "const": qmpVersion},
-					"signal":  map[string]any{"type": "string", "description": "Signal address <bead>/<name>."},
-					"bead":    map[string]any{"type": "string"},
-					"name":    map[string]any{"type": "string"},
-					"history": map[string]any{"type": "boolean"},
-				},
-			},
-			Annotations: roAnn,
-		},
-		"qm_signal_list": {
-			Name:        "qm_signal_list",
-			Title:       "List Signals",
-			Description: "List latest coordination signals within caller scope. Read-only.",
-			InputSchema: map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"v":    map[string]any{"type": "integer", "const": qmpVersion},
-					"bead": map[string]any{"type": "string"},
-				},
-			},
-			Annotations: roAnn,
-		},
-		"qm_lease_show": {
-			Name:        "qm_lease_show",
-			Title:       "Show Lease",
-			Description: "Inspect step-scoped resource lease state within caller scope. Read-only.",
-			InputSchema: map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"v":        map[string]any{"type": "integer", "const": qmpVersion},
-					"resource": map[string]any{"type": "string"},
 				},
 			},
 			Annotations: roAnn,

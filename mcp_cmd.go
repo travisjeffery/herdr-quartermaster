@@ -27,19 +27,30 @@ const mcpUsage = `usage:
 Run the stateless MCP 2026-07-28 stdio-only server for one functional role
 profile, cross-checked against the launcher environment:
 
-  Worker roles (QUARTERMASTER_BEAD + matching QUARTERMASTER_ROLE):
-    investigator, reviewer, implementer, rollout, autoresearch, or configured [roles.<name>]
-    Tools: qm_run_get, qm_run_list, qm_events_poll, qm_decision_get,
-           qm_obligation_list, qm_signal_get, qm_signal_list, qm_lease_show,
-           qm_ask, qm_milestone
+  Read-only worker roles (QUARTERMASTER_BEAD + matching QUARTERMASTER_ROLE):
+    investigator, reviewer, or read-only configured [roles.<name>]
+    Tools: qm_query, qm_events_poll, qm_ask, qm_milestone, qm_report_friction
+
+  Mutating worker roles (QUARTERMASTER_BEAD + matching QUARTERMASTER_ROLE; implementer may omit QUARTERMASTER_ROLE):
+    implementer, rollout, autoresearch, or mutating configured [roles.<name>]
+    Tools: read-only worker set + own-bead qm_signal_emit, qm_lease_acquire,
+           qm_lease_renew, qm_lease_release
 
   Coordinator (QUARTERMASTER_LAYER=exec):
     coordinator
-    Tools: fleet-scoped read set + qm_ask
+    Tools: fleet-scoped qm_query, qm_events_poll + qm_ask, qm_report_friction,
+           qm_run_cancel, qm_run_reply, qm_tell, qm_signal_emit,
+           qm_lease_acquire, qm_lease_renew, qm_lease_release
 
   Desk (QUARTERMASTER_LAYER=desk):
     desk
-    Tools: fleet-scoped read set
+    Tools: fleet-scoped qm_query, qm_events_poll + qm_report_friction,
+           qm_run_submit, qm_run_cancel
+
+Deprecated narrow read-only lookup aliases (qm_run_get, qm_run_list,
+qm_decision_get, qm_obligation_list, qm_signal_get, qm_signal_list,
+qm_lease_show) remain accepted on tools/call for compatibility and are omitted
+from tools/list.
 
 Forbidden roles (fail startup closed): verifier, inbox-runner.
 Permanently absent across all profiles: all operator verbs (decision.answer,
