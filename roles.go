@@ -24,6 +24,11 @@ const (
 	roleLabel           = "role:"
 	rolloutTargetLabel  = "rollout-target:"
 	reviewRequiredLabel = "review:required"
+
+	effortLow     = "low"
+	effortMedium  = "medium"
+	effortHigh    = "high"
+	effortInherit = "inherit"
 )
 
 var (
@@ -62,8 +67,12 @@ type RoleConfig struct {
 	Model string `toml:"model"`
 	// Thinking optionally overrides the thinking/effort flag passed to the
 	// worker CLI (--thinking for pi, --effort for claude/agy,
-	// --reasoning-effort for muse, -c model_reasoning_effort=... for codex).
+	// --reasoning-effort for muse, --config model_reasoning_effort=... for codex).
+	// Set to "inherit" to clear a role's calibrated default and defer to
+	// [agents.<kind>] args or the CLI's own default.
 	Thinking string `toml:"thinking"`
+	// Effort is an alias for Thinking; set at most one of effort or thinking.
+	Effort string `toml:"effort"`
 	// Args appends extra CLI arguments to the worker launch args.
 	Args []string `toml:"args"`
 	// ExcludeTools appends tool names or patterns to pi's --exclude-tools
@@ -105,16 +114,98 @@ func isValidBriefTemplate(name string) bool {
 	return slices.Contains(validBriefTemplates, name)
 }
 
+func hasRoleToken(name string, tokens ...string) bool {
+	if name == "" {
+		return false
+	}
+	parts := strings.FieldsFunc(name, func(r rune) bool { return r == '-' || r == '_' })
+	for _, part := range parts {
+		if slices.Contains(tokens, part) {
+			return true
+		}
+	}
+	return false
+}
+
+// defaultRoleThinking returns the calibrated default thinking/effort preset for
+// a role when [roles.<name>] sets neither thinking nor effort:
+//   - high for reviewer, autoresearch, [review] security_role, and security-* roles
+//   - medium for investigator
+//   - low for rollout and mechanical/housekeeping roles (housekeeping, chore, cleanup)
+//   - "" for implementer and generic custom roles (inherits agent/router default)
+func defaultRoleThinking(name, brief, securityRole string) string {
+	if name != "" && (name == securityRole || hasRoleToken(name, "security")) {
+		return effortHigh
+	}
+	switch brief {
+	case roleReviewer, roleAutoresearch:
+		return effortHigh
+	case roleInvestigator:
+		return effortMedium
+	case roleRollout:
+		return effortLow
+	}
+	if hasRoleToken(name, "housekeeping", "chore", "cleanup") {
+		return effortLow
+	}
+	return ""
+}
+
+// resolveThinkingPair extracts the effective thinking/effort value from a
+// thinking/effort alias pair. "inherit" marks the pair as explicitly set to ""
+// so callers clear any built-in preset and defer to agent/CLI defaults.
+func resolveThinkingPair(thinking, effort string) (val string, set bool) {
+	raw := thinking
+	if effort != "" {
+		raw = effort
+	}
+	if raw == "" {
+		return "", false
+	}
+	if raw == effortInherit {
+		return "", true
+	}
+	return raw, true
+}
+
+// validateThinkingPair validates an optional thinking/effort alias pair,
+// failing closed when both fields are set, when the token is malformed, or when
+// kind is "pi" and the level is outside piThinkingLevels (excluding "inherit").
+func validateThinkingPair(scope, kind, thinkingField, thinking, effortField, effort string) (val string, set bool, err error) {
+	if thinking != "" && effort != "" {
+		return "", false, fmt.Errorf("%s set at most one of %s or %s", scope, thinkingField, effortField)
+	}
+	field := thinkingField
+	raw := thinking
+	if effort != "" {
+		field = effortField
+		raw = effort
+	}
+	if raw == "" {
+		return "", false, nil
+	}
+	if raw == effortInherit {
+		return "", true, nil
+	}
+	if !thinkingTokenRE.MatchString(raw) {
+		return "", false, fmt.Errorf("%s invalid %s %q (want lowercase letters, digits, '-' or '_')", scope, field, raw)
+	}
+	if kind == "pi" && !isValidPiThinkingLevel(raw) {
+		return "", false, fmt.Errorf("%s invalid pi %s level %q (want %s or %s)", scope, field, raw, strings.Join(piThinkingLevels, ", "), effortInherit)
+	}
+	return raw, true, nil
+}
+
 func builtinRolePreset(name string) EffectiveRole {
 	switch name {
 	case roleReviewer:
-		return EffectiveRole{Name: roleReviewer, Worktree: false, Brief: roleReviewer}
+		return EffectiveRole{Name: roleReviewer, Worktree: false, Thinking: effortHigh, Brief: roleReviewer}
 	case roleInvestigator:
-		return EffectiveRole{Name: roleInvestigator, Worktree: false, Brief: roleInvestigator}
+		return EffectiveRole{Name: roleInvestigator, Worktree: false, Thinking: effortMedium, Brief: roleInvestigator}
 	case roleRollout:
-		return EffectiveRole{Name: roleRollout, Worktree: false, Brief: roleRollout}
+		return EffectiveRole{Name: roleRollout, Worktree: false, Thinking: effortLow, Brief: roleRollout}
 	case roleAutoresearch:
-		return EffectiveRole{Name: roleAutoresearch, Worktree: true, Agent: "pi", Brief: roleAutoresearch}
+		return EffectiveRole{Name: roleAutoresearch, Worktree: true, Agent: "pi", Thinking: effortHigh, Brief: roleAutoresearch}
 	default:
 		return EffectiveRole{Name: roleImplementer, Worktree: true, Brief: roleImplementer}
 	}
@@ -133,13 +224,12 @@ func validateRoleConfig(name string, r RoleConfig) error {
 	if r.Model != "" && (strings.TrimSpace(r.Model) != r.Model || strings.ContainsAny(r.Model, " \t\r\n")) {
 		return fmt.Errorf("[roles.%s] invalid model %q (must not contain whitespace)", name, r.Model)
 	}
-	if r.Thinking != "" {
-		if !thinkingTokenRE.MatchString(r.Thinking) {
-			return fmt.Errorf("[roles.%s] invalid thinking %q (want lowercase letters, digits, '-' or '_')", name, r.Thinking)
-		}
-		if r.Agent == "pi" && !isValidPiThinkingLevel(r.Thinking) {
-			return fmt.Errorf("[roles.%s] invalid pi thinking level %q (want %s)", name, r.Thinking, strings.Join(piThinkingLevels, ", "))
-		}
+	effAgent := r.Agent
+	if effAgent == "" && isBuiltinRole(name) {
+		effAgent = builtinRolePreset(name).Agent
+	}
+	if _, _, err := validateThinkingPair(fmt.Sprintf("[roles.%s]", name), effAgent, "thinking", r.Thinking, "effort", r.Effort); err != nil {
+		return err
 	}
 	for _, tool := range r.ExcludeTools {
 		if tool == "" || strings.TrimSpace(tool) != tool || strings.ContainsAny(tool, ", \t\r\n") {
@@ -225,6 +315,7 @@ func (c Config) resolveRole(name string) (EffectiveRole, error) {
 		}
 	}
 	eff.Configured = configured
+	thinkingSet := false
 	if configured {
 		if rc.Worktree != nil {
 			eff.Worktree = *rc.Worktree
@@ -234,9 +325,6 @@ func (c Config) resolveRole(name string) (EffectiveRole, error) {
 		}
 		if rc.Model != "" {
 			eff.Model = rc.Model
-		}
-		if rc.Thinking != "" {
-			eff.Thinking = rc.Thinking
 		}
 		if len(rc.Args) > 0 {
 			eff.Args = slices.Clone(rc.Args)
@@ -253,6 +341,16 @@ func (c Config) resolveRole(name string) (EffectiveRole, error) {
 		if rc.InstructionsFile != "" {
 			eff.InstructionsFile = expandHome(rc.InstructionsFile)
 		}
+		if rc.Thinking != "" && rc.Effort != "" {
+			return EffectiveRole{}, fmt.Errorf("[roles.%s] set at most one of thinking or effort", eff.Name)
+		}
+		if val, set := resolveThinkingPair(rc.Thinking, rc.Effort); set {
+			eff.Thinking = val
+			thinkingSet = true
+		}
+	}
+	if !thinkingSet {
+		eff.Thinking = defaultRoleThinking(eff.Name, eff.Brief, c.Review.effectiveSecurityRole())
 	}
 	return eff, nil
 }
@@ -550,7 +648,7 @@ func setCodexReasoningEffort(args []string, thinking string) []string {
 		tok := args[i]
 		if (tok == "-c" || tok == "--config") && i+1 < len(args) && strings.HasPrefix(args[i+1], prefix) {
 			if !inserted {
-				out = append(out, "-c", prefix+thinking)
+				out = append(out, "--config", prefix+thinking)
 				inserted = true
 			}
 			i++
@@ -558,7 +656,14 @@ func setCodexReasoningEffort(args []string, thinking string) []string {
 		}
 		if rest, ok := strings.CutPrefix(tok, "--config="); ok && strings.HasPrefix(rest, prefix) {
 			if !inserted {
-				out = append(out, "-c", prefix+thinking)
+				out = append(out, "--config", prefix+thinking)
+				inserted = true
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(tok, "-c="); ok && strings.HasPrefix(rest, prefix) {
+			if !inserted {
+				out = append(out, "--config", prefix+thinking)
 				inserted = true
 			}
 			continue
@@ -566,7 +671,7 @@ func setCodexReasoningEffort(args []string, thinking string) []string {
 		out = append(out, tok)
 	}
 	if !inserted {
-		out = append(out, "-c", prefix+thinking)
+		out = append(out, "--config", prefix+thinking)
 	}
 	return out
 }
@@ -857,7 +962,7 @@ func reviewerBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear,
 - Lead with ` + "`can merge`" + ` or ` + "`cannot merge`" + `. Block only on concrete defects with a triggering case and consequence (correctness, security/auth/privacy, data loss, unsafe migration/billing, broken checks, requirement violations); put optional polish under ` + "`Later`" + `, avoid redundant churn over passing automated checks, and respect any configured review-loop round cap.
 - In a ping-pong loop, record your verdict via ` + "`quartermaster review verdict <target-bead> --head <40-char-sha> --verdict can_merge|cannot_merge --summary \"...\" [--finding \"file:line: defect — consequence\"] [--later \"...\"]`" + `.
 - Never create branches, push, open PRs, or merge.
-- Approve at the exact verified head commit SHA ONLY when explicitly authorized, all required checks pass, zero blockers remain, and ` + "`quartermaster autonomy check " + b.ID + " --action approve`" + ` passes. Outside a ping-pong handoff, if anything blocks or approval is unauthorized, note exact file/line findings + draft comment in ` + "`bd note " + b.ID + "`" + ` and stop at ` + "`needs_me`" + ` with ` + "`CLASS:`" + `.
+- Approve at the exact verified head commit SHA only when explicitly authorized, all required checks pass, zero blockers remain, and ` + "`quartermaster autonomy check " + b.ID + " --action approve`" + ` passes. Outside a ping-pong handoff, if anything blocks or approval is unauthorized, note exact file/line findings + draft comment in ` + "`bd note " + b.ID + "`" + ` and stop at ` + "`needs_me`" + ` with ` + "`CLASS:`" + `.
 - Keep public reviews strictly neutral: never include bead IDs, internal tracking keys, or tooling mentions.
 
 `)
@@ -875,7 +980,7 @@ func investigatorBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, lin
 	writeRoleHeader(&s, "investigator", b, role, branch, workdir, repoRef)
 	s.WriteString(`Role mandate (strictly read-only investigator):
 - Reserved for tasks requiring a strict read-only isolation boundary: perform read-only triage and root-cause analysis from live evidence (code, git history, logs, metrics, CI runs, read-only infra/cloud queries).
-- Make ZERO mutations to repos, branches, PRs, external issues/comments, or live infrastructure.
+- Make no mutations to repos, branches, PRs, external issues/comments, or live infrastructure.
 - Separate observed facts from hypotheses with exact citations (paths, commands, timestamps, log lines, resource IDs).
 - Record root cause, impact, and self-contained follow-up beads (2-4 checkable ` + "`## Acceptance`" + ` criteria each, so one implementer can own the fix end-to-end) in ` + "`bd note " + b.ID + "`" + `; run ` + "`bd create`" + ` only when ` + "`quartermaster autonomy check " + b.ID + " --class 3`" + ` passes.
 

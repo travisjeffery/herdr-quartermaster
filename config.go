@@ -132,8 +132,9 @@ type Config struct {
 	Agents map[string]AgentConfig `toml:"agents"`
 
 	// Roles configures named worker roles ([roles.<name>]); built-in presets
-	// (implementer, reviewer, investigator, rollout) are always available and
-	// can be overridden here (roles.go, docs/roles.md).
+	// (implementer, reviewer, investigator, rollout, autoresearch) are always
+	// available with calibrated effort/thinking defaults and can be overridden
+	// here (roles.go, docs/roles.md).
 	Roles map[string]RoleConfig `toml:"roles"`
 
 	// Councils configures named multi-model planning council panels
@@ -242,6 +243,11 @@ type DelegatedConfig struct {
 	// DeskAgent is the agent kind the desk session runs (default: the
 	// coordinator_agent).
 	DeskAgent string `toml:"desk_agent"`
+	// DeskThinking optionally overrides the desk session's thinking/effort
+	// level ("inherit" clears any coordinator thinking/effort setting).
+	DeskThinking string `toml:"desk_thinking"`
+	// DeskEffort is an alias for DeskThinking; set at most one.
+	DeskEffort string `toml:"desk_effort"`
 	// DeskName is the desk session's herdr agent name (default:
 	// <coordinator_name>-desk). The background coordinator keeps
 	// coordinator_name.
@@ -358,6 +364,9 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 	d := c.DelegatedConfig
 	if d.DeskAgent != "" && (strings.TrimSpace(d.DeskAgent) != d.DeskAgent || strings.ContainsAny(d.DeskAgent, " \t\r\n/\\\x00")) {
 		return fmt.Errorf("[delegated] desk_agent %q must be an agent kind such as pi or claude", d.DeskAgent)
+	}
+	if _, _, err := validateThinkingPair("[delegated]", c.deskAgent(), "desk_thinking", d.DeskThinking, "desk_effort", d.DeskEffort); err != nil {
+		return err
 	}
 	switch d.ExecBackend {
 	case "", execBackendHerdr:
@@ -1719,6 +1728,16 @@ type AgentConfig struct {
 	// CoordinatorArgs replace Args when this kind runs the coordinator, such
 	// as a different model from the workers'; unset uses Args.
 	CoordinatorArgs []string `toml:"coordinator_args"`
+	// Thinking optionally sets the default worker thinking/effort level for
+	// this agent kind (overridden by a role's calibrated or configured level).
+	Thinking string `toml:"thinking"`
+	// Effort is an alias for Thinking; set at most one.
+	Effort string `toml:"effort"`
+	// CoordinatorThinking optionally sets the coordinator's thinking/effort
+	// level ("inherit" clears any worker Thinking/Effort on the coordinator).
+	CoordinatorThinking string `toml:"coordinator_thinking"`
+	// CoordinatorEffort is an alias for CoordinatorThinking; set at most one.
+	CoordinatorEffort string `toml:"coordinator_effort"`
 	// BypassArgs follow Args when a worker starts under a 9 lease, turning
 	// the agent's own permission checks off; unset takes the kind's default,
 	// and [] keeps a kind off bypass. The coordinator never gets them.
@@ -1763,7 +1782,7 @@ type RouterProviderConfig struct {
 	Recover   *float64 `toml:"recover"`
 }
 
-// defaultAgentArgs apply to a kind with no [agents.<kind>] table. Muse's
+// defaultAgentArgs apply to a kind when [agents.<kind>] args is unset. Muse's
 // sandbox scrubs the environment (BEADS_DIR) and blocks gh's credentials, so
 // a sandboxed Muse worker can't use bd or open a PR. Its :auto-review profile
 // keeps the approval judge but lets the judge, not a human, decide, so an
@@ -1782,8 +1801,8 @@ var defaultAgentArgs = map[string][]string{
 	"pi": {"--approve", "--model", piWorkerVirtualModel},
 }
 
-// defaultCoordinatorArgs apply when a kind runs the coordinator and has no
-// [agents.<kind>] table.
+// defaultCoordinatorArgs apply when a kind runs the coordinator and neither
+// coordinator_args nor args is set.
 var defaultCoordinatorArgs = map[string][]string{
 	"pi": {"--approve", "--model", piCoordinatorVirtualModel},
 }
@@ -1819,6 +1838,28 @@ func (c Config) agentEnvOn(host, kind string) string {
 
 var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+func (c Config) validateAgentThinking(kind string) error {
+	a, ok := c.Agents[kind]
+	if !ok {
+		return nil
+	}
+	scope := fmt.Sprintf("[agents.%s]", kind)
+	if _, _, err := validateThinkingPair(scope, kind, "thinking", a.Thinking, "effort", a.Effort); err != nil {
+		return err
+	}
+	if _, _, err := validateThinkingPair(scope, kind, "coordinator_thinking", a.CoordinatorThinking, "coordinator_effort", a.CoordinatorEffort); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c Config) validateDeskThinking(kind string) error {
+	if _, _, err := validateThinkingPair("[delegated]", kind, "desk_thinking", c.DelegatedConfig.DeskThinking, "desk_effort", c.DelegatedConfig.DeskEffort); err != nil {
+		return err
+	}
+	return c.validateAgentThinking(kind)
+}
+
 // validateAgents checks each [agents.<kind>] env entry is NAME=value with a
 // name the shell can export unquoted. BEADS_ACTOR and BEADS_DIR are
 // quartermaster's to set: a remote pane must not get BEADS_DIR.
@@ -1832,7 +1873,11 @@ func (c Config) validateAgents() error {
 	if err := c.validatePiRouter(); err != nil {
 		return err
 	}
-	for kind, a := range c.Agents {
+	for _, kind := range slices.Sorted(maps.Keys(c.Agents)) {
+		if err := c.validateAgentThinking(kind); err != nil {
+			return err
+		}
+		a := c.Agents[kind]
 		for _, e := range a.Env {
 			k, _, ok := strings.Cut(e, "=")
 			if !ok || !envNameRE.MatchString(k) {
@@ -1849,34 +1894,77 @@ func (c Config) validateAgents() error {
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // agentArgs is what a kind starts with: its configured args (else the
-// default), its bypass args when bypass, then extra, such as a resume
-// subcommand. Configured args go first because codex takes its root options
-// before a subcommand.
+// default), any kind-level thinking/effort setting, its bypass args when
+// bypass, then extra, such as a resume subcommand. Configured args go first
+// because codex takes its root options before a subcommand.
 func (c Config) agentArgs(kind string, bypass bool, extra ...string) []string {
 	args := defaultAgentArgs[kind]
+	var thinking string
 	if a, ok := c.Agents[kind]; ok {
-		args = a.Args
+		if a.Args != nil {
+			args = a.Args
+		}
+		if val, set := resolveThinkingPair(a.Thinking, a.Effort); set {
+			thinking = val
+		}
 	}
 	args = slices.Clone(args)
+	if thinking != "" {
+		args = setThinkingArg(kind, args, thinking)
+	}
 	if bypass {
 		args = append(args, c.bypassArgs(kind)...)
 	}
 	return append(args, extra...)
 }
 
-// coordinatorArgs is what a kind starts the coordinator with: its
-// coordinator_args if set, else its default coordinator args when it has no
-// [agents.<kind>] table, else what a worker of that kind starts with. The
-// coordinator never gets bypass args.
-func (c Config) coordinatorArgs(kind string) []string {
-	a, ok := c.Agents[kind]
-	switch {
-	case ok && a.CoordinatorArgs != nil:
-		return slices.Clone(a.CoordinatorArgs)
-	case !ok && defaultCoordinatorArgs[kind] != nil:
+func (c Config) coordinatorBaseArgs(kind string) []string {
+	if a, ok := c.Agents[kind]; ok {
+		if a.CoordinatorArgs != nil {
+			return slices.Clone(a.CoordinatorArgs)
+		}
+		if a.Args != nil {
+			return slices.Clone(a.Args)
+		}
+	}
+	if defaultCoordinatorArgs[kind] != nil {
 		return slices.Clone(defaultCoordinatorArgs[kind])
 	}
-	return c.agentArgs(kind, false)
+	return slices.Clone(defaultAgentArgs[kind])
+}
+
+// coordinatorArgs is what a kind starts the coordinator with: its
+// coordinator_args if set, else its default coordinator args when args is
+// unset, else what a worker of that kind starts with, plus any configured
+// coordinator thinking/effort setting. The coordinator never gets bypass args.
+func (c Config) coordinatorArgs(kind string) []string {
+	args := c.coordinatorBaseArgs(kind)
+	if a, ok := c.Agents[kind]; ok {
+		if coordVal, coordSet := resolveThinkingPair(a.CoordinatorThinking, a.CoordinatorEffort); coordSet {
+			if coordVal != "" {
+				args = setThinkingArg(kind, args, coordVal)
+			}
+		} else if a.CoordinatorArgs == nil {
+			if workerVal, workerSet := resolveThinkingPair(a.Thinking, a.Effort); workerSet && workerVal != "" {
+				args = setThinkingArg(kind, args, workerVal)
+			}
+		}
+	}
+	return args
+}
+
+// deskArgs is what a kind starts the delegated desk session with:
+// coordinatorArgs unless [delegated] desk_thinking / desk_effort overrides
+// (or clears via "inherit") the thinking/effort flag.
+func (c Config) deskArgs(kind string) []string {
+	if deskVal, deskSet := resolveThinkingPair(c.DelegatedConfig.DeskThinking, c.DelegatedConfig.DeskEffort); deskSet {
+		args := c.coordinatorBaseArgs(kind)
+		if deskVal != "" {
+			args = setThinkingArg(kind, args, deskVal)
+		}
+		return args
+	}
+	return c.coordinatorArgs(kind)
 }
 
 func (c Config) bypassArgs(kind string) []string {
@@ -2290,6 +2378,9 @@ func loadConfig() (Config, error) {
 	if err := cfg.validateAgents(); err != nil {
 		return cfg, err
 	}
+	if err := cfg.validateReview(); err != nil {
+		return cfg, err
+	}
 	if err := cfg.validateRoles(); err != nil {
 		return cfg, err
 	}
@@ -2345,9 +2436,6 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateCIRerun(); err != nil {
-		return cfg, err
-	}
-	if err := cfg.validateReview(); err != nil {
 		return cfg, err
 	}
 	if cfg.Autoresearch.ExtensionPath != "" {

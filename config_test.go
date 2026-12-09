@@ -1338,3 +1338,205 @@ cancel_own_only = true
 		t.Fatalf("shared device must not have a T3 policy")
 	}
 }
+
+func TestAgentCoordinatorAndDeskEffortConfig(t *testing.T) {
+	writeCfg := func(t *testing.T, body string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("TOML round-trip preserves default args and applies effort hierarchy", func(t *testing.T) {
+		writeCfg(t, `
+repo = "/tmp/repo"
+coordinator_mode = "delegated"
+coordinator_agent = "pi"
+
+[agents.pi]
+effort = "medium"
+coordinator_effort = "high"
+
+[agents.agy]
+args = []
+thinking = "low"
+coordinator_thinking = "inherit"
+
+[delegated]
+desk_agent = "pi"
+desk_effort = "low"
+
+[review]
+security_role = "appsec"
+
+[roles.appsec]
+worktree = false
+brief = "investigator"
+
+[roles.housekeeping]
+worktree = false
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+
+		// Omitting args on [agents.pi] preserves defaultAgentArgs["pi"] and adds --thinking medium.
+		wantPiWorker := []string{"--approve", "--model", piWorkerVirtualModel, "--thinking", "medium"}
+		if got := cfg.agentArgs("pi", false); !slices.Equal(got, wantPiWorker) {
+			t.Errorf("agentArgs(pi) = %q, want %q", got, wantPiWorker)
+		}
+		// Coordinator applies coordinator_effort = "high" on default coordinator args.
+		wantPiCoord := []string{"--approve", "--model", piCoordinatorVirtualModel, "--thinking", "high"}
+		if got := cfg.coordinatorArgs("pi"); !slices.Equal(got, wantPiCoord) {
+			t.Errorf("coordinatorArgs(pi) = %q, want %q", got, wantPiCoord)
+		}
+		// Desk applies [delegated] desk_effort = "low" over coordinatorArgs.
+		wantPiDesk := []string{"--approve", "--model", piCoordinatorVirtualModel, "--thinking", "low"}
+		if got := cfg.deskArgs("pi"); !slices.Equal(got, wantPiDesk) {
+			t.Errorf("deskArgs(pi) = %q, want %q", got, wantPiDesk)
+		}
+
+		// Explicit args = [] clears non-empty defaults (agy defaults to ["--mode", "auto"]) while still applying thinking; coordinator_thinking = "inherit" clears worker effort.
+		if got := cfg.agentArgs("agy", false); !slices.Equal(got, []string{"--effort", "low"}) {
+			t.Errorf("agentArgs(agy) = %q, want [--effort low]", got)
+		}
+		if got := cfg.coordinatorArgs("agy"); len(got) != 0 {
+			t.Errorf("coordinatorArgs(agy) = %q, want empty after args=[] and inherit", got)
+		}
+
+		// Custom [review] security_role gets high effort; housekeeping gets low effort.
+		appsec, err := cfg.resolveRole("appsec")
+		if err != nil || appsec.Thinking != effortHigh {
+			t.Errorf("resolveRole(appsec) = %+v, %v; want thinking=high", appsec, err)
+		}
+		hk, err := cfg.resolveRole("housekeeping")
+		if err != nil || hk.Thinking != effortLow {
+			t.Errorf("resolveRole(housekeeping) = %+v, %v; want thinking=low", hk, err)
+		}
+	})
+
+	t.Run("coordinator inherits worker effort when unset and desk inherit clears coordinator effort", func(t *testing.T) {
+		writeCfg(t, `
+repo = "/tmp/repo"
+coordinator_mode = "delegated"
+coordinator_agent = "claude"
+
+[agents.claude]
+effort = "medium"
+
+[delegated]
+desk_agent = "claude"
+desk_effort = "inherit"
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if got := cfg.coordinatorArgs("claude"); !slices.Equal(got, []string{"--effort", "medium"}) {
+			t.Errorf("coordinatorArgs(claude) = %q, want inherited [--effort medium]", got)
+		}
+		if got := cfg.deskArgs("claude"); len(got) != 0 {
+			t.Errorf("deskArgs(claude) = %q, want empty after desk_effort=inherit", got)
+		}
+	})
+
+	t.Run("coordinator_args explicit skips worker effort fallback unless coordinator_effort set", func(t *testing.T) {
+		cfg := defaultConfig()
+		cfg.Agents = map[string]AgentConfig{
+			"claude": {
+				Effort:          effortLow,
+				CoordinatorArgs: []string{"--model", "opus"},
+			},
+		}
+		if got := cfg.coordinatorArgs("claude"); !slices.Equal(got, []string{"--model", "opus"}) {
+			t.Errorf("coordinatorArgs(claude) = %q, want [--model opus]", got)
+		}
+	})
+
+	t.Run("codex coordinator effort survives inboxRunnerCommand without stripping flag", func(t *testing.T) {
+		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+		cfg := defaultConfig()
+		cfg.CoordinatorAgent = "codex"
+		cfg.Agents = map[string]AgentConfig{
+			"codex": {CoordinatorEffort: effortHigh},
+		}
+		argv, err := inboxRunnerCommand(cfg, false, now)
+		if err != nil {
+			t.Fatalf("inboxRunnerCommand(codex coordinator_effort): %v", err)
+		}
+		want := []string{"codex", "exec", "--config", "model_reasoning_effort=high", "-"}
+		if !slices.Equal(argv, want) {
+			t.Errorf("inboxRunnerCommand(codex coordinator_effort) = %q, want %q", argv, want)
+		}
+
+		cfg.Agents = map[string]AgentConfig{
+			"codex": {Effort: effortMedium},
+		}
+		argv, err = inboxRunnerCommand(cfg, false, now)
+		if err != nil {
+			t.Fatalf("inboxRunnerCommand(codex worker effort): %v", err)
+		}
+		want = []string{"codex", "exec", "--config", "model_reasoning_effort=medium", "-"}
+		if !slices.Equal(argv, want) {
+			t.Errorf("inboxRunnerCommand(codex worker effort) = %q, want %q", argv, want)
+		}
+	})
+
+	invalid := map[string]struct {
+		toml string
+		want string
+	}{
+		"agent both thinking and effort": {
+			toml: "repo = \"/tmp/repo\"\n[agents.pi]\nthinking = \"medium\"\neffort = \"high\"\n",
+			want: "set at most one of thinking or effort",
+		},
+		"agent both coordinator_thinking and coordinator_effort": {
+			toml: "repo = \"/tmp/repo\"\n[agents.claude]\ncoordinator_thinking = \"medium\"\ncoordinator_effort = \"high\"\n",
+			want: "set at most one of coordinator_thinking or coordinator_effort",
+		},
+		"pi agent invalid effort": {
+			toml: "repo = \"/tmp/repo\"\n[agents.pi]\neffort = \"turbo\"\n",
+			want: "invalid pi effort level",
+		},
+		"pi agent invalid coordinator_effort": {
+			toml: "repo = \"/tmp/repo\"\n[agents.pi]\ncoordinator_effort = \"turbo\"\n",
+			want: "invalid pi coordinator_effort level",
+		},
+		"claude agent invalid effort token": {
+			toml: "repo = \"/tmp/repo\"\n[agents.claude]\neffort = \"HIGH!\"\n",
+			want: "invalid effort",
+		},
+		"delegated both desk_thinking and desk_effort": {
+			toml: "repo = \"/tmp/repo\"\n[delegated]\ndesk_thinking = \"low\"\ndesk_effort = \"medium\"\n",
+			want: "set at most one of desk_thinking or desk_effort",
+		},
+		"delegated invalid desk_effort token": {
+			toml: "repo = \"/tmp/repo\"\n[delegated]\ndesk_effort = \"LOW!\"\n",
+			want: "invalid desk_effort",
+		},
+		"delegated invalid pi desk_effort via desk_agent": {
+			toml: "repo = \"/tmp/repo\"\n[delegated]\ndesk_agent = \"pi\"\ndesk_effort = \"turbo\"\n",
+			want: "invalid pi desk_effort level",
+		},
+		"delegated invalid pi desk_effort via fallback coordinator_agent": {
+			toml: "repo = \"/tmp/repo\"\ncoordinator_agent = \"pi\"\n[delegated]\ndesk_effort = \"turbo\"\n",
+			want: "invalid pi desk_effort level",
+		},
+		"invalid review security_role rejected before roles": {
+			toml: "repo = \"/tmp/repo\"\n[review]\nsecurity_role = \"Bad Role!\"\n",
+			want: "security_role",
+		},
+	}
+	for name, tc := range invalid {
+		t.Run("reject/"+name, func(t *testing.T) {
+			writeCfg(t, tc.toml)
+			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("loadConfig() err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

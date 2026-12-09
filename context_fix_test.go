@@ -226,6 +226,8 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 	allPrompts := map[string]string{
 		"coordinatorGuide(direct)":    directGuide,
 		"coordinatorGuide(delegated)": delegatedGuide,
+		"layer2Guide":                 l2Section,
+		"coordinatorAppGuide":         coordinatorAppGuide,
 		"deskGuide":                   desk,
 		"brief(github=true)":          impGH,
 		"brief(github=false)":         impNoGH,
@@ -244,6 +246,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 				t.Errorf("%s contains legacy/superseded token %q", name, legacy)
 			}
 		}
+		assertNoUncalibratedProseBoosters(t, name, text)
 	}
 	if strings.Contains(rev, "default 2") {
 		t.Errorf("reviewerBrief still contains superseded '(default 2)' round-cap prose")
@@ -262,7 +265,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 				"Autonomy dial (0–9)", "gate plan", "answer <bead> <choice> --expect <hash>",
 				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "VERIFY:",
 				"NEEDS_ME ANSWERED:", "read-only verifier", "quartermaster close", "## Acceptance",
-				"SHA-256", "lock:bench-cpu",
+				"SHA-256", "lock:bench-cpu", "calibrated effort levels",
 				"diagnosis→fix", "read-only isolation", "security_paths", "automated review gate",
 			},
 		},
@@ -274,7 +277,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "VERIFY:",
 				"NEEDS_ME ANSWERED:", "[quartermaster.delegation]", "[quartermaster.dialog-answer]",
 				"QUARTERMASTER_LAYER=exec", "Never write under the desk directory", "never `quartermaster inbox done` its item",
-				"read-only verifier", "quartermaster close", "## Acceptance", "SHA-256",
+				"read-only verifier", "quartermaster close", "## Acceptance", "SHA-256", "calibrated effort levels",
 				"diagnosis→fix", "read-only isolation", "security_paths", "automated review gate",
 			},
 		},
@@ -310,7 +313,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 			"investigatorBrief",
 			inv,
 			[]string{
-				"Autonomy (0–9)", "ZERO mutations", "CRITICAL:", "RUN:", "RAN:", "AUTO:",
+				"Autonomy (0–9)", "Make no mutations", "CRITICAL:", "RUN:", "RAN:", "AUTO:",
 				"QUESTION:", "OPTIONS:", "CLASS:", "NEEDS_ME ANSWERED:", "read-only verifier",
 				"quartermaster close task-42 --by worker",
 			},
@@ -342,5 +345,24 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 				t.Errorf("%s missing required protocol/safety token %q", tc.name, tok)
 			}
 		}
+	}
+}
+
+var (
+	shoutedProseBoosterRE = regexp.MustCompile(`\b(IMPORTANT|MUST|ALWAYS|NEVER|ONLY|ZERO|STRICTLY|MANDATORY|ATTENTION|CAUTION|REMEMBER|DO NOT)\b`)
+	softProseBoosterRE    = regexp.MustCompile(`(?i)\b(be extra careful|be very careful|double-check everything|think very carefully|take a deep breath|ultra[- ]careful|super careful)\b`)
+)
+
+// assertNoUncalibratedProseBoosters guards generated prompts against shouting or
+// uncalibrated prose boosters while allowing machine-parsed protocol markers
+// (CRITICAL:, RUN:, RAN:, AUTO:, QUESTION:, OPTIONS:, CLASS:, VERIFY:,
+// NEEDS_ME ANSWERED:) and CLI/env constants.
+func assertNoUncalibratedProseBoosters(t *testing.T, name, text string) {
+	t.Helper()
+	if m := shoutedProseBoosterRE.FindString(text); m != "" {
+		t.Errorf("%s contains shouted prose booster %q; tune per-role effort instead of inflating prompt emphasis", name, m)
+	}
+	if m := softProseBoosterRE.FindString(text); m != "" {
+		t.Errorf("%s contains uncalibrated prose booster %q; tune per-role effort instead of adding filler emphasis", name, m)
 	}
 }

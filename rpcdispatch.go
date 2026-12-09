@@ -16,10 +16,20 @@ import (
 // rpcLaunchArgs reuses model preflight, guard extension and ask configuration.
 // Native sessions get a private directory and their exact file on resume.
 func rpcLaunchArgs(cfg Config, id string) ([]string, error) {
-	return rpcLaunchArgsForRole(cfg, id, builtinRolePreset(roleImplementer))
+	role, err := cfg.resolveRole(roleImplementer)
+	if err != nil {
+		return nil, err
+	}
+	return rpcLaunchArgsForRole(cfg, id, role)
 }
 
 func rpcLaunchArgsForRole(cfg Config, id string, role EffectiveRole) ([]string, error) {
+	if err := cfg.validateAgentThinking("pi"); err != nil {
+		return nil, err
+	}
+	if role.Thinking != "" && !isValidPiThinkingLevel(role.Thinking) {
+		return nil, fmt.Errorf("role %q: invalid pi thinking level %q (want %s)", role.Name, role.Thinking, strings.Join(piThinkingLevels, ", "))
+	}
 	args := cfg.workerArgs("pi", false, role)
 	for _, a := range args {
 		key, _, _ := strings.Cut(a, "=")

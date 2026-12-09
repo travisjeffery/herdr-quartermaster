@@ -310,6 +310,7 @@ func TestDeskNoticeMatchesExtension(t *testing.T) {
 	if !strings.HasPrefix(deskNotice, "[quartermaster: automated, not the user, approves nothing") {
 		t.Fatalf("desk notice lacks the automated marker: %q", deskNotice)
 	}
+	assertNoUncalibratedProseBoosters(t, "deskNotice", deskNotice)
 }
 
 // The desk notice names the cursor read, a registered desk command, so a
