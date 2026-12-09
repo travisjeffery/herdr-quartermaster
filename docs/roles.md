@@ -41,7 +41,7 @@ one per role) under `[roles.<name>]`. Set `effort = "inherit"` (or
 `thinking = "inherit"`) to opt out of a calibrated default and inherit the base
 agent args instead. Quartermaster maps the resolved level to each agent CLI:
 `--thinking` (`pi`), `--effort` (`claude`, `agy`), `--reasoning-effort`
-(`muse`), and `-c model_reasoning_effort=<val>` (`codex`), replacing any base
+(`muse`), and `--config model_reasoning_effort=<val>` (`codex`), replacing any base
 effort flag from `[agents.<kind>]`.
 
 For `pi` virtual auto models (`quartermaster/worker-auto` and
@@ -126,7 +126,7 @@ instructions = "Cite exact file paths and reproduction steps."
 | `worktree` | `bool` | Overrides whether dispatch creates a git worktree and branch. Unset defaults to `true` for `implementer` and custom roles, and `false` for built-in `reviewer`, `investigator`, and `rollout`. |
 | `agent` | `string` | Optional agent kind override: `claude`, `codex`, `muse`, `pi`, `agy`, or `auto`. Overridden by an explicit `--agent` CLI flag. |
 | `model` | `string` | Optional model override. Replaces any existing `--model` (or `-m` for `codex`) flag in `[agents.<kind>] args`, or appends `--model <val>`. |
-| `effort` / `thinking` | `string` | Optional reasoning effort/thinking override (aliases; set at most one): `--thinking` for `pi`, `--effort` for `claude` and `agy`, `--reasoning-effort` for `muse`, `-c model_reasoning_effort=<val>` for `codex`. Replaces any existing equivalent flag before resume subcommands. Set `"inherit"` to clear a calibrated role default and inherit `[agents.<kind>]` or the agent's own default. |
+| `effort` / `thinking` | `string` | Optional reasoning effort/thinking override (aliases; set at most one): `--thinking` for `pi`, `--effort` for `claude` and `agy`, `--reasoning-effort` for `muse`, `--config model_reasoning_effort=<val>` for `codex`. Replaces any existing equivalent flag before resume subcommands. Set `"inherit"` to clear a calibrated role default and inherit `[agents.<kind>]` or the agent's own default. |
 | `args` | `[]string` | Optional extra CLI arguments appended to the worker launch args (before resume subcommands). |
 | `exclude_tools` | `[]string` | `pi`-only list of tool names or patterns (for example `edit`, `write`, `mcp__server__*`) merged into `--exclude-tools` without dropping base `[agents.pi]` exclusions and without duplicates. |
 | `brief` | `string` | Brief template: `"implementer"`, `"reviewer"`, `"investigator"`, `"rollout"`, or `"autoresearch"`. Defaults to the role name for built-in presets, else `"implementer"`. |

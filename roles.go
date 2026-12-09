@@ -67,7 +67,7 @@ type RoleConfig struct {
 	Model string `toml:"model"`
 	// Thinking optionally overrides the thinking/effort flag passed to the
 	// worker CLI (--thinking for pi, --effort for claude/agy,
-	// --reasoning-effort for muse, -c model_reasoning_effort=... for codex).
+	// --reasoning-effort for muse, --config model_reasoning_effort=... for codex).
 	// Set to "inherit" to clear a role's calibrated default and defer to
 	// [agents.<kind>] args or the CLI's own default.
 	Thinking string `toml:"thinking"`
@@ -648,7 +648,7 @@ func setCodexReasoningEffort(args []string, thinking string) []string {
 		tok := args[i]
 		if (tok == "-c" || tok == "--config") && i+1 < len(args) && strings.HasPrefix(args[i+1], prefix) {
 			if !inserted {
-				out = append(out, "-c", prefix+thinking)
+				out = append(out, "--config", prefix+thinking)
 				inserted = true
 			}
 			i++
@@ -656,14 +656,14 @@ func setCodexReasoningEffort(args []string, thinking string) []string {
 		}
 		if rest, ok := strings.CutPrefix(tok, "--config="); ok && strings.HasPrefix(rest, prefix) {
 			if !inserted {
-				out = append(out, "-c", prefix+thinking)
+				out = append(out, "--config", prefix+thinking)
 				inserted = true
 			}
 			continue
 		}
 		if rest, ok := strings.CutPrefix(tok, "-c="); ok && strings.HasPrefix(rest, prefix) {
 			if !inserted {
-				out = append(out, "-c", prefix+thinking)
+				out = append(out, "--config", prefix+thinking)
 				inserted = true
 			}
 			continue
@@ -671,7 +671,7 @@ func setCodexReasoningEffort(args []string, thinking string) []string {
 		out = append(out, tok)
 	}
 	if !inserted {
-		out = append(out, "-c", prefix+thinking)
+		out = append(out, "--config", prefix+thinking)
 	}
 	return out
 }

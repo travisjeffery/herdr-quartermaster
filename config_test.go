@@ -1359,7 +1359,7 @@ coordinator_agent = "pi"
 effort = "medium"
 coordinator_effort = "high"
 
-[agents.claude]
+[agents.agy]
 args = []
 thinking = "low"
 coordinator_thinking = "inherit"
@@ -1399,12 +1399,12 @@ worktree = false
 			t.Errorf("deskArgs(pi) = %q, want %q", got, wantPiDesk)
 		}
 
-		// Explicit args = [] clears defaults while still applying thinking; coordinator_thinking = "inherit" clears worker effort.
-		if got := cfg.agentArgs("claude", false); !slices.Equal(got, []string{"--effort", "low"}) {
-			t.Errorf("agentArgs(claude) = %q, want [--effort low]", got)
+		// Explicit args = [] clears non-empty defaults (agy defaults to ["--mode", "auto"]) while still applying thinking; coordinator_thinking = "inherit" clears worker effort.
+		if got := cfg.agentArgs("agy", false); !slices.Equal(got, []string{"--effort", "low"}) {
+			t.Errorf("agentArgs(agy) = %q, want [--effort low]", got)
 		}
-		if got := cfg.coordinatorArgs("claude"); len(got) != 0 {
-			t.Errorf("coordinatorArgs(claude) = %q, want empty after inherit", got)
+		if got := cfg.coordinatorArgs("agy"); len(got) != 0 {
+			t.Errorf("coordinatorArgs(agy) = %q, want empty after args=[] and inherit", got)
 		}
 
 		// Custom [review] security_role gets high effort; housekeeping gets low effort.
@@ -1453,6 +1453,36 @@ desk_effort = "inherit"
 		}
 		if got := cfg.coordinatorArgs("claude"); !slices.Equal(got, []string{"--model", "opus"}) {
 			t.Errorf("coordinatorArgs(claude) = %q, want [--model opus]", got)
+		}
+	})
+
+	t.Run("codex coordinator effort survives inboxRunnerCommand without stripping flag", func(t *testing.T) {
+		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+		cfg := defaultConfig()
+		cfg.CoordinatorAgent = "codex"
+		cfg.Agents = map[string]AgentConfig{
+			"codex": {CoordinatorEffort: effortHigh},
+		}
+		argv, err := inboxRunnerCommand(cfg, false, now)
+		if err != nil {
+			t.Fatalf("inboxRunnerCommand(codex coordinator_effort): %v", err)
+		}
+		want := []string{"codex", "exec", "--config", "model_reasoning_effort=high", "-"}
+		if !slices.Equal(argv, want) {
+			t.Errorf("inboxRunnerCommand(codex coordinator_effort) = %q, want %q", argv, want)
+		}
+
+		cfg.Agents = map[string]AgentConfig{
+			"codex": {Effort: effortMedium},
+		}
+		argv, err = inboxRunnerCommand(cfg, false, now)
+		if err != nil {
+			t.Fatalf("inboxRunnerCommand(codex worker effort): %v", err)
+		}
+		want = []string{"codex", "exec", "--config", "model_reasoning_effort=medium", "-"}
+		if !slices.Equal(argv, want) {
+			t.Errorf("inboxRunnerCommand(codex worker effort) = %q, want %q", argv, want)
 		}
 	})
 

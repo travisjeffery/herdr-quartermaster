@@ -1782,7 +1782,7 @@ type RouterProviderConfig struct {
 	Recover   *float64 `toml:"recover"`
 }
 
-// defaultAgentArgs apply to a kind with no [agents.<kind>] table. Muse's
+// defaultAgentArgs apply to a kind when [agents.<kind>] args is unset. Muse's
 // sandbox scrubs the environment (BEADS_DIR) and blocks gh's credentials, so
 // a sandboxed Muse worker can't use bd or open a PR. Its :auto-review profile
 // keeps the approval judge but lets the judge, not a human, decide, so an
@@ -1801,8 +1801,8 @@ var defaultAgentArgs = map[string][]string{
 	"pi": {"--approve", "--model", piWorkerVirtualModel},
 }
 
-// defaultCoordinatorArgs apply when a kind runs the coordinator and has no
-// [agents.<kind>] table.
+// defaultCoordinatorArgs apply when a kind runs the coordinator and neither
+// coordinator_args nor args is set.
 var defaultCoordinatorArgs = map[string][]string{
 	"pi": {"--approve", "--model", piCoordinatorVirtualModel},
 }
@@ -1851,6 +1851,13 @@ func (c Config) validateAgentThinking(kind string) error {
 		return err
 	}
 	return nil
+}
+
+func (c Config) validateDeskThinking(kind string) error {
+	if _, _, err := validateThinkingPair("[delegated]", kind, "desk_thinking", c.DelegatedConfig.DeskThinking, "desk_effort", c.DelegatedConfig.DeskEffort); err != nil {
+		return err
+	}
+	return c.validateAgentThinking(kind)
 }
 
 // validateAgents checks each [agents.<kind>] env entry is NAME=value with a

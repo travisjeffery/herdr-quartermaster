@@ -407,16 +407,22 @@ func TestWorkerArgsMergingAndPiExcludeTools(t *testing.T) {
 		t.Errorf("muse workerArgs:\n got %q\nwant %q", gotMuse, wantMuse)
 	}
 
-	// codex: replaces -m with --model and -c model_reasoning_effort=... (both space and = forms), keeps resume --last at end.
+	// codex: replaces -m with --model and -c/-c=/--config/--config= model_reasoning_effort=... with --config, keeps resume --last at end.
 	gotCodex := cfg.workerArgs("codex", false, EffectiveRole{Model: "o4", Thinking: "high"}, resumeArgs["codex"]...)
-	wantCodex := []string{"--model", "o4", "-c", "model_reasoning_effort=high", "resume", "--last"}
+	wantCodex := []string{"--model", "o4", "--config", "model_reasoning_effort=high", "resume", "--last"}
 	if !slices.Equal(gotCodex, wantCodex) {
 		t.Errorf("codex workerArgs:\n got %q\nwant %q", gotCodex, wantCodex)
 	}
-	gotCodexEq := applyRoleArgs("codex", []string{"-c=model_reasoning_effort=low"}, EffectiveRole{Thinking: "high"})
-	wantCodexEq := []string{"-c", "model_reasoning_effort=high"}
-	if !slices.Equal(gotCodexEq, wantCodexEq) {
-		t.Errorf("codex -c= replacement:\n got %q\nwant %q", gotCodexEq, wantCodexEq)
+	for _, in := range [][]string{
+		{"-c=model_reasoning_effort=low"},
+		{"--config", "model_reasoning_effort=low"},
+		{"--config=model_reasoning_effort=low"},
+	} {
+		got := applyRoleArgs("codex", in, EffectiveRole{Thinking: "high"})
+		want := []string{"--config", "model_reasoning_effort=high"}
+		if !slices.Equal(got, want) {
+			t.Errorf("codex replacement for %q:\n got %q\nwant %q", in, got, want)
+		}
 	}
 
 	// agy: replaces --model and appends --effort.
@@ -451,7 +457,7 @@ func TestWorkerArgsMergingAndPiExcludeTools(t *testing.T) {
 	if got := cleanCfg.workerArgs("claude", false, impRole); !slices.Equal(got, []string{"--effort", "medium"}) {
 		t.Errorf("claude implementer args = %q, want base [--effort medium]", got)
 	}
-	if got := defaultConfig().workerArgs("codex", false, builtinRolePreset(roleRollout)); !slices.Equal(got, []string{"-c", "model_reasoning_effort=low"}) {
+	if got := defaultConfig().workerArgs("codex", false, builtinRolePreset(roleRollout)); !slices.Equal(got, []string{"--config", "model_reasoning_effort=low"}) {
 		t.Errorf("codex rollout calibrated args = %q", got)
 	}
 	if got := defaultConfig().workerArgs("muse", false, builtinRolePreset(roleReviewer)); !slices.Contains(got, "--reasoning-effort") || !slices.Contains(got, "high") {

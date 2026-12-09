@@ -1086,6 +1086,18 @@ func openDeskSession(cfg Config, h Herdr, kind string) (string, error) {
 	if kind != "" && !validKinds[kind] {
 		return "", fmt.Errorf("unknown agent kind %q (%s)", kind, kindList())
 	}
+	if _, exists := byName[cfg.deskName()]; !exists {
+		deskKind := kind
+		if deskKind == "" {
+			deskKind = cfg.deskAgent()
+		}
+		if !validKinds[deskKind] {
+			return "", fmt.Errorf("unknown agent kind %q (%s)", deskKind, kindList())
+		}
+		if err := cfg.validateDeskThinking(deskKind); err != nil {
+			return "", err
+		}
+	}
 	_ = tickerStart(cfg)
 	l2, l2err := ensureLayer2(cfg, h, byName)
 	msg, err := openDesk(cfg, h, kind, byName)
@@ -1110,10 +1122,7 @@ func openDesk(cfg Config, h Herdr, kind string, byName map[string]Agent) (string
 	if !validKinds[kind] {
 		return "", fmt.Errorf("unknown agent kind %q (%s)", kind, kindList())
 	}
-	if _, _, err := validateThinkingPair("[delegated]", kind, "desk_thinking", cfg.DelegatedConfig.DeskThinking, "desk_effort", cfg.DelegatedConfig.DeskEffort); err != nil {
-		return "", err
-	}
-	if err := cfg.validateAgentThinking(kind); err != nil {
+	if err := cfg.validateDeskThinking(kind); err != nil {
 		return "", err
 	}
 	dir := cfg.deskDir()

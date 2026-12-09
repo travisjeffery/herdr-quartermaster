@@ -939,7 +939,7 @@ func TestDispatchCalibratedRoleEffortWiring(t *testing.T) {
 			name:     "codex rollout calibrated low",
 			kind:     "codex",
 			role:     roleRollout,
-			wantFlag: "-c model_reasoning_effort=low",
+			wantFlag: "--config model_reasoning_effort=low",
 		},
 		{
 			name:      "claude implementer leaves effort unset by default",
@@ -1039,12 +1039,15 @@ func TestCoordinatorAndDeskEffortLaunchWiring(t *testing.T) {
 		}
 	})
 
-	t.Run("openDesk fails closed when --agent pi conflicts with invalid desk_effort", func(t *testing.T) {
+	t.Run("openDesk fails closed before starting Layer 2 when --agent pi conflicts with invalid desk_effort", func(t *testing.T) {
 		cfg := delegatedTestConfig("pi")
 		cfg.DelegatedConfig.DeskEffort = "turbo"
-		bin, _, _ := delegatedHarness(t, cfg, `[]`, nil)
+		bin, _, starts := delegatedHarness(t, cfg, `[]`, nil)
 		if _, err := openDeskSession(cfg, Herdr{bin: bin}, "pi"); err == nil || !strings.Contains(err.Error(), "invalid pi desk_effort level") {
 			t.Fatalf("openDeskSession(--agent pi) err = %v, want invalid pi desk_effort level", err)
+		}
+		if *starts != 0 {
+			t.Fatalf("openDeskSession started Layer 2 %d times before failing desk effort validation, want 0", *starts)
 		}
 	})
 }
