@@ -2424,3 +2424,240 @@ func TestDistillOperatorPrefProposeApproveAndApply(t *testing.T) {
 		t.Fatalf("expected successful Class 9 dismiss journal record for %s, got %+v", disRes.Proposal.ID, journals)
 	}
 }
+
+func TestDistillFrictionAggregation(t *testing.T) {
+	stateRoot, _ := setupDistillTestDirs(t)
+	now := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	since := now.AddDate(0, 0, -7)
+
+	// 1. Record recurring tooling friction across two beads (with varying bead IDs and PR/SHA refs -> same normalized key).
+	if _, _, err := recordFrictionInDir(stateRoot, FrictionInput{
+		Category: "tooling",
+		Summary:  "go test cache permission error on PR #12 @abcdef1234567 in task-101",
+		Detail:   "open /cache/go-build: permission denied",
+		Tool:     "go",
+		Bead:     "task-101",
+		Role:     "implementer",
+		Source:   "cli",
+		At:       now.Add(-4 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := recordFrictionInDir(stateRoot, FrictionInput{
+		Category: "tooling",
+		Summary:  "go test cache permission error on PR #45 @1234567abcdef in task-102",
+		Detail:   "repeated cache lock error",
+		Tool:     "go",
+		Bead:     "task-102",
+		Role:     "reviewer",
+		Source:   "mcp",
+		At:       now.Add(-3 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Single occurrence in another category -> stays below default threshold (2).
+	if _, _, err := recordFrictionInDir(stateRoot, FrictionInput{
+		Category: "ci",
+		Summary:  "go test cache permission error",
+		Bead:     "task-103",
+		Source:   "cli",
+		At:       now.Add(-2 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Two beadless friction entries from coordinator/desk -> still aggregate cleanly at threshold 2.
+	if _, _, err := recordFrictionInDir(stateRoot, FrictionInput{
+		Category: "env",
+		Summary:  "local nix shell takes over 45s on cold start",
+		Role:     "coordinator",
+		Source:   "mcp",
+		At:       now.Add(-90 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := recordFrictionInDir(stateRoot, FrictionInput{
+		Category: "env",
+		Summary:  "local nix shell takes over 45s on cold start",
+		Role:     "desk",
+		Source:   "mcp",
+		At:       now.Add(-30 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Inject malformed JSONL lines, oversized line, out-of-window entry, raw secret entry, and pure-secret entry directly on disk.
+	rawSecret1, _ := json.Marshal(FrictionRecord{
+		Version:  1,
+		At:       now.Add(-50 * time.Minute),
+		Category: "harness",
+		Summary:  "proxy auth failed with " + "ghp" + "_rawdisksecret12345678",
+		Detail:   "Authorization: Bearer " + "sk" + "-proj-rawdiskbearer999999",
+		Bead:     "task-201",
+	})
+	rawSecret2, _ := json.Marshal(FrictionRecord{
+		Version:  1,
+		At:       now.Add(-40 * time.Minute),
+		Category: "harness",
+		Summary:  "proxy auth failed with " + "ghp" + "_rawdisksecret87654321",
+		Detail:   "Cookie: sid=rawcookie999",
+		Bead:     "task-202",
+	})
+	pureSecret, _ := json.Marshal(FrictionRecord{
+		Version:  1,
+		At:       now.Add(-20 * time.Minute),
+		Category: "env",
+		Summary:  "ghp" + "_onlysecretneveremit9999",
+		Bead:     "task-203",
+	})
+	tooOld, _ := json.Marshal(FrictionRecord{
+		Version:  1,
+		At:       now.AddDate(0, 0, -20),
+		Category: "docs",
+		Summary:  "stale out-of-window friction",
+		Bead:     "task-001",
+	})
+	extraLines := strings.Join([]string{
+		"{malformed json",
+		"",
+		`{"v":1,"category":"env","summary":"no timestamp"}`,
+		`{"v":1,"at":"2026-12-09T17:00:00Z","category":"env","summary":"` + strings.Repeat("z", frictionMaxLineBytes+32) + `"}`,
+		string(tooOld),
+		string(rawSecret1),
+		string(rawSecret2),
+		string(pureSecret),
+	}, "\n") + "\n"
+	f, err := os.OpenFile(frictionPathInDir(stateRoot), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(extraLines); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	env := distillEnv{
+		cfg:          defaultConfig(),
+		readFriction: readFriction,
+		now:          func() time.Time { return now },
+	}
+
+	// Threshold 3 suppresses all 2-occurrence groups.
+	highRes, err := distillScan(env, since, 3)
+	if err != nil {
+		t.Fatalf("distillScan(min=3) failed: %v", err)
+	}
+	if highRes.New != 0 || highRes.TotalPending != 0 || highRes.Changed {
+		t.Fatalf("min=3 should emit 0 proposals, got %+v", highRes)
+	}
+
+	// Default threshold (2) emits exactly 3 deterministic harness_bead proposals: tooling, env (beadless), and harness (secret-redacted).
+	res, err := distillScan(env, since, 0)
+	if err != nil {
+		t.Fatalf("distillScan(default) failed: %v", err)
+	}
+	if res.New != 3 || res.TotalPending != 3 || !res.Changed {
+		t.Fatalf("got new=%d pending=%d changed=%v, want 3/3/true (proposals=%+v)", res.New, res.TotalPending, res.Changed, res.Proposals)
+	}
+
+	bySignalKey := map[string]DistillProposal{}
+	for _, p := range res.Proposals {
+		if p.Kind != distillKindHarnessBead || p.Class != distillClassStandard || p.Signal != "friction" {
+			t.Fatalf("unexpected proposal metadata: %+v", p)
+		}
+		if !strings.Contains(p.Action.BeadDescription, acceptHeading) {
+			t.Fatalf("proposal %s missing acceptance heading: %s", p.ID, p.Action.BeadDescription)
+		}
+		bySignalKey[p.NormalizedKey] = p
+	}
+
+	// Verify tooling proposal grouped across beads task-101 and task-102.
+	var toolingProp *DistillProposal
+	var envProp *DistillProposal
+	var harnessProp *DistillProposal
+	for i := range res.Proposals {
+		p := &res.Proposals[i]
+		switch {
+		case strings.HasPrefix(p.NormalizedKey, "friction:tooling:"):
+			toolingProp = p
+		case strings.HasPrefix(p.NormalizedKey, "friction:env:"):
+			envProp = p
+		case strings.HasPrefix(p.NormalizedKey, "friction:harness:"):
+			harnessProp = p
+		}
+	}
+	if toolingProp == nil || toolingProp.Occurrences != 2 || !slices.Equal(toolingProp.SourceBeads, []string{"task-101", "task-102"}) {
+		t.Fatalf("unexpected tooling proposal: %+v", toolingProp)
+	}
+	if envProp == nil || envProp.Occurrences != 2 || len(envProp.SourceBeads) != 0 {
+		t.Fatalf("unexpected beadless env proposal: %+v", envProp)
+	}
+	if harnessProp == nil || harnessProp.Occurrences != 2 {
+		t.Fatalf("unexpected secret-scrubbed harness proposal: %+v", harnessProp)
+	}
+
+	// Defense-in-depth: zero raw secrets anywhere in persisted proposals.json.
+	propBytes, err := os.ReadFile(distillProposalsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leaked := range []string{"rawdisksecret", "rawdiskbearer", "rawcookie999", "onlysecretneveremit"} {
+		if strings.Contains(string(propBytes), leaked) {
+			t.Fatalf("secret %q leaked into distill proposals.json: %s", leaked, string(propBytes))
+		}
+	}
+
+	// Zero-churn idempotency: second scan over unchanged friction.jsonl writes nothing.
+	res2, err := distillScan(env, since, 0)
+	if err != nil {
+		t.Fatalf("second distillScan failed: %v", err)
+	}
+	if res2.New != 0 || res2.Updated != 0 || res2.Changed || res2.TotalPending != 3 {
+		t.Fatalf("expected zero-churn second scan, got %+v", res2)
+	}
+	propBytes2, err := os.ReadFile(distillProposalsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(propBytes, propBytes2) {
+		t.Fatal("proposals.json changed on idempotent rescan")
+	}
+
+	// Incremental update: adding a 3rd tooling occurrence increments occurrences to 3 and appends task-104.
+	if _, _, err := recordFrictionInDir(stateRoot, FrictionInput{
+		Category: "tooling",
+		Summary:  "go test cache permission error on PR #88 @deadbeef1234 in task-104",
+		Tool:     "go",
+		Bead:     "task-104",
+		Source:   "cli",
+		At:       now.Add(-10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := distillScan(env, since, 0)
+	if err != nil {
+		t.Fatalf("third distillScan failed: %v", err)
+	}
+	if res3.New != 0 || res3.Updated != 1 || !res3.Changed {
+		t.Fatalf("expected 1 updated proposal, got %+v", res3)
+	}
+	if len(res3.Proposals) != 1 || res3.Proposals[0].ID != toolingProp.ID || res3.Proposals[0].Occurrences != 3 || !slices.Equal(res3.Proposals[0].SourceBeads, []string{"task-101", "task-102", "task-104"}) {
+		t.Fatalf("unexpected updated tooling proposal: %+v", res3.Proposals)
+	}
+
+	// Dismissing a proposal prevents it from re-surfacing on subsequent scans.
+	if _, err := distillDismiss(env, envProp.ID, "known local cache warmup", "human", "cli"); err != nil {
+		t.Fatalf("distillDismiss failed: %v", err)
+	}
+	res4, err := distillScan(env, since, 0)
+	if err != nil {
+		t.Fatalf("fourth distillScan failed: %v", err)
+	}
+	if res4.New != 0 || res4.Updated != 0 || res4.Skipped != 1 || res4.TotalPending != 2 {
+		t.Fatalf("expected dismissed friction proposal skipped, got %+v", res4)
+	}
+}

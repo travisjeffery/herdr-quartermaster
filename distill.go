@@ -27,8 +27,9 @@ import (
 // Closed-loop post-mortem distillation (`quartermaster distill`):
 //
 // Scans existing durable Quartermaster artifacts (review loops, verifier
-// failures & policy blocks, journal friction, and explicit Remember:/LESSON:
-// notes on closed beads) deterministically without LLM calls, scrubs secrets
+// failures & policy blocks, journal friction, friction.jsonl reports, and
+// explicit Remember:/LESSON: notes on closed beads) deterministically without
+// LLM calls, scrubs secrets
 // and tokens before persistence, deduplicates into an atomic proposal queue
 // (<state dir>/distill/proposals.json), and gates approvals by impact class:
 //   - memory (`bd remember`) and harness_bead (`bd create`): Class 3
@@ -195,6 +196,7 @@ type distillEnv struct {
 	listOpen        func() ([]Bead, error)
 	listReviewLoops func() ([]ReviewLoopState, error)
 	readJournal     func(since time.Time) ([]journalRecord, error)
+	readFriction    func(since time.Time) ([]FrictionRecord, error)
 	remember        func(key, value string) error
 	createBead      func(opts BeadCreateOpts) (Bead, error)
 	configPath      func() string
@@ -215,6 +217,7 @@ func liveDistillEnv(cfg Config) distillEnv {
 		listOpen:        readBD.NonClosed,
 		listReviewLoops: listReviewLoops,
 		readJournal:     readJournal,
+		readFriction:    readFriction,
 		remember:        bd.Remember,
 		createBead:      bd.Create,
 		configPath:      func() string { return filepath.Join(configDir(), "config.toml") },
@@ -1471,6 +1474,100 @@ func extractJournalFrictionSignals(col *distillCollector, recs []journalRecord, 
 	}
 }
 
+// extractFrictionSignals aggregates recurring harness and environment friction
+// entries from <state dir>/friction.jsonl into deterministic harness_bead
+// proposals grouped by category + normalized summary. Every field is
+// secret-scrubbed before normalization, hashing, or evidence formatting.
+func extractFrictionSignals(col *distillCollector, recs []FrictionRecord, since time.Time, minOcc int) {
+	for _, r := range recs {
+		if r.At.IsZero() || (!since.IsZero() && r.At.Before(since)) {
+			continue
+		}
+		cleanSummary, _ := sanitizeFrictionLine(r.Summary, frictionMaxSummaryRunes)
+		if cleanSummary == "" || isOnlyRedacted(cleanSummary) {
+			continue
+		}
+		cleanDetail, _ := sanitizeFrictionLine(r.Detail, frictionMaxDetailRunes)
+		if cleanDetail != "" && isOnlyRedacted(cleanDetail) {
+			cleanDetail = ""
+		}
+		cleanTool, _ := sanitizeFrictionLine(r.Tool, frictionMaxToolRunes)
+		if cleanTool != "" && isOnlyRedacted(cleanTool) {
+			cleanTool = ""
+		}
+
+		cat := canonicalFrictionCategory(r.Category)
+		cleanBead := strings.TrimSpace(r.Bead)
+		if cleanBead != "" && (len(cleanBead) > frictionMaxBeadRunes || !beadName.MatchString(cleanBead)) {
+			cleanBead = ""
+		}
+		cleanRole := strings.ToLower(strings.TrimSpace(r.Role))
+		if cleanRole != "" && (len(cleanRole) > frictionMaxRoleRunes || !roleNameRE.MatchString(cleanRole)) {
+			cleanRole = ""
+		}
+
+		norm := normalizeDistillPhrase(cleanSummary, cleanBead)
+		if norm == "" {
+			norm = normalizeDistillPhrase(cleanTool, cleanBead)
+		}
+		if norm == "" {
+			continue
+		}
+
+		normKey := "friction:" + cat + ":" + norm
+		title := fmt.Sprintf("Resolve recurring %s friction: %s", cat, truncateDesktopLine(cleanSummary, 76))
+		desc := distillHarnessDescription(
+			fmt.Sprintf("Recurring %s friction reported in friction log: %s.", cat, cleanSummary),
+			"Investigate the underlying environment, tooling, or harness bottleneck and add a durable fix, guardrail, or documentation update.",
+			nil,
+			nil,
+			[]string{
+				fmt.Sprintf("Root cause of the recurring %s friction is identified and resolved.", cat),
+				"A regression test, script, or documentation update prevents the friction from recurring.",
+			},
+		)
+
+		meta := []string{cat}
+		if cleanRole != "" {
+			meta = append(meta, "role="+cleanRole)
+		}
+		if cleanTool != "" {
+			meta = append(meta, "tool="+cleanTool)
+		}
+		meta = append(meta, r.At.UTC().Format("2006-01-02 15:04Z"))
+		evBody := cleanSummary
+		if cleanDetail != "" {
+			evBody += " — " + truncateDesktopLine(cleanDetail, 120)
+		}
+		ev := fmt.Sprintf("friction (%s): %s", strings.Join(meta, ", "), truncateDesktopLine(evBody, 200))
+		if cleanBead != "" {
+			ev = cleanBead + " " + ev
+		}
+
+		ts := strconv.FormatInt(r.At.UnixNano(), 10)
+		col.add(distillGroup{
+			Kind:          distillKindHarnessBead,
+			Class:         distillClassStandard,
+			Signal:        "friction",
+			NormalizedKey: normKey,
+			Summary:       truncateDesktopLine(title, distillMaxSummaryRunes),
+			MinThreshold:  minOcc,
+			Action: DistillAction{
+				BeadTitle:       truncateDesktopLine(title, 110),
+				BeadType:        "task",
+				BeadPriority:    2,
+				BeadLabels:      []string{"harness", "distill"},
+				BeadDescription: desc,
+			},
+		}, distillObs{
+			Fingerprint: distillFingerprint("friction", normKey, cleanBead, cleanRole, cleanTool, cleanSummary, cleanDetail, ts),
+			Bead:        cleanBead,
+			At:          r.At,
+			Evidence:    ev,
+		})
+	}
+}
+
 // extractLessonNoteSignals extracts explicit `Remember:` / `LESSON:` notes
 // across recently closed beads into candidate `memory` proposals.
 func extractLessonNoteSignals(col *distillCollector, closed []Bead, since time.Time) {
@@ -1564,6 +1661,7 @@ func distillScan(env distillEnv, since time.Time, minOccurrences int) (DistillSc
 	var closed, openBeads []Bead
 	var loops []ReviewLoopState
 	var recs []journalRecord
+	var frictionRecs []FrictionRecord
 
 	if env.listClosed != nil {
 		got, err := env.listClosed(since)
@@ -1597,6 +1695,14 @@ func distillScan(env distillEnv, since time.Time, minOccurrences int) (DistillSc
 			recs = got
 		}
 	}
+	if env.readFriction != nil {
+		got, err := env.readFriction(since)
+		if err != nil {
+			warnings = append(warnings, "friction: "+err.Error())
+		} else {
+			frictionRecs = got
+		}
+	}
 
 	closedByID := make(map[string]Bead, len(closed))
 	allBeads := make([]Bead, 0, len(closed)+len(openBeads))
@@ -1619,6 +1725,7 @@ func distillScan(env distillEnv, since time.Time, minOccurrences int) (DistillSc
 	extractReviewLoopSignals(col, loops, closedByID, since)
 	extractVerifySignals(col, env.cfg, allBeads, recs, since, minOccurrences)
 	extractJournalFrictionSignals(col, recs, since, minOccurrences)
+	extractFrictionSignals(col, frictionRecs, since, minOccurrences)
 	extractLessonNoteSignals(col, closed, since)
 	extractOperatorPrefNoteSignals(col, allBeads, since)
 
