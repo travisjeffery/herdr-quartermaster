@@ -107,14 +107,17 @@ How automatic triggering and routing work:
   - **Routine non-`security_paths` PR with an automated review gate**: if the
     open PR is not in an active `changes_requested` follow-up cycle, does not
     match `[review] security_paths`, and already has an automated PR review gate
-    covering that exact head SHA (a non-ignored pending or completed
-    `SUCCESS`/`FAILURE`/`ACTION_REQUIRED` PR review check, a submitted
-    non-dismissed bot review on that head SHA, or a fresh independent
-    current-head approval), auto-trigger skips spawning a redundant intermediate
-    reviewer and emits no `review_needed` event (recording the skip reason in
-    `quartermaster review status`). If a pending automated review check later
-    ends as `SKIPPED`, `CANCELLED`, `NEUTRAL`, `TIMED_OUT`, `STARTUP_FAILURE`,
-    or `ERROR`, the next tick falls back to triggering internal review cleanly.
+    covering that exact head SHA (a non-ignored automated code/PR review check
+    — excluding dependency/license/policy/reviewer-assignment checks, preview
+    environments, and workflow preflight jobs, and waiting for multi-job review
+    workflows to settle cleanly — a submitted non-dismissed bot review on that
+    head SHA, or a fresh independent current-head approval with complete review
+    history), auto-trigger skips spawning a redundant intermediate reviewer and
+    emits no `review_needed` event (recording the skip reason in
+    `quartermaster review status`). If a pending automated review check (or a
+    review job in a multi-job workflow) ends as `SKIPPED`, `CANCELLED`,
+    `NEUTRAL`, `TIMED_OUT`, `STARTUP_FAILURE`, or `ERROR`, the next tick falls
+    back to triggering internal review cleanly.
   - **Fail-closed `security_paths` enforcement**: when `[review] security_paths`
     is configured, any diff matching a security path—or any inability to inspect
     changed files—never skips, even if an automated PR review gate is present.

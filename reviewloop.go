@@ -162,18 +162,21 @@ func activeCycleRounds(st ReviewLoopState) []ReviewRound {
 	return st.Rounds[len(st.Rounds)-st.CurrentRound:]
 }
 
-func activeCycleRoundForHead(st ReviewLoopState, headSHA string) (ReviewRound, bool) {
+// activeCycleVerdictForHead returns the latest round in the active cycle that
+// recorded a verdict (can_merge or cannot_merge) for headSHA. Superseded
+// verdict-less rounds (Verdict == "") are not treated as pending or reviewed.
+func activeCycleVerdictForHead(st ReviewLoopState, headSHA string) (ReviewRound, bool) {
 	rounds := activeCycleRounds(st)
 	for i := len(rounds) - 1; i >= 0; i-- {
-		if strings.EqualFold(rounds[i].HeadSHA, headSHA) {
+		if rounds[i].Verdict != "" && strings.EqualFold(rounds[i].HeadSHA, headSHA) {
 			return rounds[i], true
 		}
 	}
 	return ReviewRound{}, false
 }
 
-func reviewLoopHasActiveHead(st ReviewLoopState, headSHA string) bool {
-	_, ok := activeCycleRoundForHead(st, headSHA)
+func reviewLoopHasActiveVerdict(st ReviewLoopState, headSHA string) bool {
+	_, ok := activeCycleVerdictForHead(st, headSHA)
 	return ok
 }
 
@@ -194,87 +197,203 @@ func resolveOpenPRReviewHead(th Thread) (string, bool) {
 	return sha, true
 }
 
-// textHasReviewGateToken reports whether s contains a standalone "review" or
-// "reviewer" token (delimited by non-alphanumerics) that denotes an automated
-// PR review gate rather than a preview environment ("preview", "review-app",
-// "review-env").
-func textHasReviewGateToken(s string) bool {
+func tokenizeCheckText(s string) []string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if s == "" {
-		return false
+		return nil
 	}
-	tokens := strings.FieldsFunc(s, func(r rune) bool {
+	return strings.FieldsFunc(s, func(r rune) bool {
 		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
 	})
+}
+
+var nonCodeReviewTokens = map[string]bool{
+	"dependency": true, "dependencies": true, "dep": true, "deps": true,
+	"license": true, "licenses": true, "licensing": true, "legal": true,
+	"compliance": true, "sbom": true, "sca": true, "cve": true,
+	"vulnerability": true, "vulnerabilities": true, "billing": true, "cost": true, "budget": true,
+	"assign": true, "assigned": true, "assignment": true, "assigner": true,
+	"requested": true, "requester": true,
+	"require": true, "required": true, "requires": true, "requirement": true, "requirements": true,
+	"enforce": true, "enforced": true, "enforcement": true, "policy": true,
+	"approval": true, "approvals": true, "approve": true, "approved": true, "approver": true, "approvers": true,
+	"codeowner": true, "codeowners": true, "owner": true, "owners": true, "maintainer": true, "maintainers": true,
+	"human": true, "manual": true, "peer": true, "quorum": true,
+	"needed": true, "missing": true, "await": true, "awaiting": true, "wait": true, "waiting": true,
+	"remind": true, "reminder": true, "bump": true, "notify": true, "notifier": true, "notification": true,
+	"ping": true, "label": true, "labels": true, "triage": true, "checklist": true,
+	"app": true, "apps": true, "env": true, "environment": true, "environments": true,
+	"deploy": true, "deployed": true, "deployment": true, "preview": true, "staging": true, "ephemeral": true, "sandbox": true,
+	"doc": true, "docs": true, "documentation": true, "copy": true, "design": true, "rfc": true, "adr": true,
+	"a11y": true, "accessibility": true, "ux": true, "ui": true, "product": true,
+	"release": true, "changelog": true, "version": true, "ticket": true, "issue": true,
+	"preflight": true, "precheck": true, "prepare": true, "prep": true, "setup": true, "init": true,
+	"filter": true, "detect": true, "eligible": true, "eligibility": true, "should": true, "decide": true,
+	"paths": true, "changed": true, "changes": true, "guard": true, "gatekeeper": true,
+	"plan": true, "skip": true, "cleanup": true, "teardown": true, "summary": true, "publish": true,
+	"post": true, "comment": true, "status": true, "sync": true, "fetch": true,
+	"upload": true, "download": true, "artifact": true, "artifacts": true, "cache": true, "checkout": true, "matrix": true,
+}
+
+var codeReviewQualifiers = map[string]bool{
+	"pr": true, "code": true, "diff": true, "patch": true,
+	"automated": true, "auto": true, "bot": true,
+	"static": true, "skeptical": true,
+}
+
+func tokensHaveNonCodeReviewDisqualifier(tokens []string) bool {
 	for i, tok := range tokens {
-		if tok != "review" && tok != "reviewer" {
+		if tok == "request" {
+			// "pull request review" is valid; "request-review" is a reviewer-request helper.
+			if i == 0 || tokens[i-1] != "pull" {
+				return true
+			}
 			continue
 		}
-		if i+1 < len(tokens) {
-			switch tokens[i+1] {
-			case "app", "apps", "env", "environment", "deploy", "deployment":
-				continue
-			}
+		if nonCodeReviewTokens[tok] {
+			return true
 		}
-		return true
 	}
 	return false
 }
 
+func tokensHaveCodeReviewSignal(tokens []string) (hasReview bool, hasQualifier bool, bareReviewOnly bool) {
+	if len(tokens) == 0 {
+		return false, false, false
+	}
+	nonReview := 0
+	for i, tok := range tokens {
+		if tok == "review" || tok == "reviewer" {
+			hasReview = true
+			if i+1 < len(tokens) && tokens[i+1] == "gate" {
+				hasQualifier = true
+			}
+			continue
+		}
+		nonReview++
+		if codeReviewQualifiers[tok] {
+			hasQualifier = true
+		}
+		if tok == "request" && i > 0 && tokens[i-1] == "pull" {
+			hasQualifier = true
+		}
+	}
+	return hasReview, hasQualifier, hasReview && nonReview == 0
+}
+
+// isAutomatedReviewCheck reports whether c's own check Name or Context denotes
+// an automated PR/code review check (rather than a dependency/license/policy/
+// reviewer-assignment check, preview environment, or workflow preflight job).
+// WorkflowName is used only to disqualify non-code-review workflows (such as
+// "Dependency Review") or to qualify an otherwise bare "review"/"reviewer" job
+// name inside an explicit code/PR review workflow.
 func isAutomatedReviewCheck(c Check) bool {
-	return textHasReviewGateToken(c.Name) ||
-		textHasReviewGateToken(c.Context) ||
-		textHasReviewGateToken(c.WorkflowName)
+	wfTokens := tokenizeCheckText(c.WorkflowName)
+	if tokensHaveNonCodeReviewDisqualifier(wfTokens) {
+		return false
+	}
+	_, wfQualified, _ := tokensHaveCodeReviewSignal(wfTokens)
+
+	checkLabel := func(raw string) bool {
+		tokens := tokenizeCheckText(raw)
+		if len(tokens) == 0 || tokensHaveNonCodeReviewDisqualifier(tokens) {
+			return false
+		}
+		hasReview, hasQualifier, bare := tokensHaveCodeReviewSignal(tokens)
+		if !hasReview {
+			return false
+		}
+		return hasQualifier || (bare && wfQualified)
+	}
+	return checkLabel(c.Name) || checkLabel(c.Context)
+}
+
+func botReviewOnHead(reviews []Review, headSHA string) string {
+	for _, r := range reviews {
+		if !r.isBot() || !strings.EqualFold(strings.TrimSpace(r.Commit.OID), headSHA) {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(r.State)) {
+		case "APPROVED", "COMMENTED", "CHANGES_REQUESTED":
+			who := strings.TrimSpace(r.Author.Login)
+			if who == "" {
+				who = "bot"
+			}
+			return "automated PR review from " + who
+		}
+	}
+	return ""
 }
 
 // automatedPRReviewGate reports whether th's open PR already has an automated
 // PR review gate (or fresh independent current-head approval) covering headSHA.
 // When conclusive is true, the gate already reviewed or completed on headSHA;
 // when conclusive is false with a non-empty reason, an automated review check
-// is still pending on headSHA so auto-trigger defers rather than stacking a
-// second reviewer. Skipped/cancelled/timed-out/errored review checks do not
-// count as coverage so internal review still runs if the gate failed to run.
+// (or a sibling job in the same review workflow) is still pending on headSHA so
+// auto-trigger defers rather than stacking a second reviewer. Multi-job review
+// workflows are aggregated across all checks in the workflow so a passing
+// preflight or partial job never masks a pending, skipped, or timed-out review
+// job. Skipped/cancelled/timed-out/errored review checks do not count as
+// coverage so internal review still runs if the gate failed to run.
 func automatedPRReviewGate(cfg Config, th Thread, headSHA string) (reason string, conclusive bool) {
 	pr := th.PR
 	if pr == nil || pr.State != "OPEN" || !strings.EqualFold(strings.TrimSpace(pr.HeadSHA), headSHA) {
 		return "", false
 	}
-	if pr.Gate != nil && strings.EqualFold(pr.Gate.Head, headSHA) && freshApproval(pr.Gate.Reviews, pr.Gate) {
+	if pr.Gate != nil && strings.EqualFold(pr.Gate.Head, headSHA) &&
+		!pr.Gate.MoreReviews && pr.Gate.ReviewProblem == "" &&
+		freshApproval(pr.Gate.Reviews, pr.Gate) {
 		return "current-head approval present", true
 	}
-	checkBotReviews := func(reviews []Review) string {
-		for _, r := range reviews {
-			if !r.isBot() || !strings.EqualFold(strings.TrimSpace(r.Commit.OID), headSHA) {
-				continue
-			}
-			switch strings.ToUpper(strings.TrimSpace(r.State)) {
-			case "APPROVED", "COMMENTED", "CHANGES_REQUESTED":
-				who := strings.TrimSpace(r.Author.Login)
-				if who == "" {
-					who = "bot"
-				}
-				return "automated PR review from " + who
-			}
-		}
-		return ""
-	}
-	if why := checkBotReviews(pr.Reviews); why != "" {
+	if why := botReviewOnHead(pr.Reviews, headSHA); why != "" {
 		return why, true
 	}
 	if pr.Gate != nil && strings.EqualFold(pr.Gate.Head, headSHA) {
-		if why := checkBotReviews(pr.Gate.Reviews); why != "" {
+		if why := botReviewOnHead(pr.Gate.Reviews, headSHA); why != "" {
 			return why, true
 		}
 	}
-	var pendingLabel string
+
+	workflowPending := map[string]string{}
 	for _, c := range pr.Checks {
+		if checkIgnored(c, cfg.IgnoreChecks) || !checkPending(c) {
+			continue
+		}
+		if wf := strings.ToLower(strings.TrimSpace(c.WorkflowName)); wf != "" && workflowPending[wf] == "" {
+			workflowPending[wf] = c.label()
+		}
+	}
+
+	type reviewGroup struct {
+		pendingLabel     string
+		hasIncomplete    bool
+		conclusiveLabel  string
+		conclusiveResult string
+	}
+	var groupOrder []string
+	groups := map[string]*reviewGroup{}
+	for idx, c := range pr.Checks {
 		if checkIgnored(c, cfg.IgnoreChecks) || !isAutomatedReviewCheck(c) {
 			continue
 		}
-		if checkPending(c) {
-			if pendingLabel == "" {
-				pendingLabel = c.label()
+		wf := strings.ToLower(strings.TrimSpace(c.WorkflowName))
+		key := "wf:" + wf
+		if wf == "" {
+			key = fmt.Sprintf("check:%d", idx)
+		}
+		g := groups[key]
+		if g == nil {
+			g = &reviewGroup{}
+			groups[key] = g
+			groupOrder = append(groupOrder, key)
+		}
+		if wf != "" {
+			if sib := workflowPending[wf]; sib != "" && g.pendingLabel == "" {
+				g.pendingLabel = sib
 			}
+		}
+		if checkPending(c) {
+			g.pendingLabel = c.label()
 			continue
 		}
 		result := strings.ToUpper(strings.TrimSpace(c.Conclusion))
@@ -283,11 +402,34 @@ func automatedPRReviewGate(cfg Config, th Thread, headSHA string) (reason string
 		}
 		switch result {
 		case "SUCCESS", "FAILURE", "ACTION_REQUIRED":
-			return "automated PR review check " + c.label() + " (" + strings.ToLower(result) + ")", true
+			if g.conclusiveLabel == "" {
+				g.conclusiveLabel = c.label()
+				g.conclusiveResult = strings.ToLower(result)
+			}
+		default:
+			g.hasIncomplete = true
 		}
 	}
-	if pendingLabel != "" {
-		return "automated PR review check " + pendingLabel + " (pending)", false
+
+	var firstPending string
+	var firstConclusive string
+	for _, key := range groupOrder {
+		g := groups[key]
+		if g.pendingLabel != "" {
+			if firstPending == "" {
+				firstPending = "automated PR review check " + g.pendingLabel + " (pending)"
+			}
+			continue
+		}
+		if !g.hasIncomplete && g.conclusiveLabel != "" && firstConclusive == "" {
+			firstConclusive = "automated PR review check " + g.conclusiveLabel + " (" + g.conclusiveResult + ")"
+		}
+	}
+	if firstPending != "" {
+		return firstPending, false
+	}
+	if firstConclusive != "" {
+		return firstConclusive, true
 	}
 	return "", false
 }
@@ -915,17 +1057,26 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		return ReviewRequestResult{}, fmt.Errorf("%w: head %s already received cannot_merge in round %s; commit/push a new head SHA before starting round %s",
 			errReviewLoop, short(info.HeadSHA), formatReviewRound(st.CurrentRound, st.MaxRounds), formatReviewRound(st.CurrentRound+1, st.MaxRounds))
 	}
-	if prev, found := activeCycleRoundForHead(st, info.HeadSHA); found {
+	if prev, found := activeCycleVerdictForHead(st, info.HeadSHA); found {
 		switch prev.Verdict {
 		case reviewVerdictCanMerge:
+			if st.State != reviewStateApproved || st.LastHeadSHA != info.HeadSHA || st.PassedHeadSHA != info.HeadSHA {
+				st.State = reviewStateApproved
+				st.LastHeadSHA = info.HeadSHA
+				st.PassedHeadSHA = info.HeadSHA
+				st.NotifiedHeadSHA = info.HeadSHA
+				st.SkippedHeadSHA = ""
+				st.SkippedGate = ""
+				st.UpdatedAt = now
+				if err := saveReviewLoop(st); err != nil {
+					return ReviewRequestResult{}, err
+				}
+			}
 			msg := fmt.Sprintf("%s already passed skeptical review (can_merge) at %s in round %s", id, short(info.HeadSHA), formatReviewRound(prev.Round, st.MaxRounds))
 			return ReviewRequestResult{State: st, Deduplicated: true, Message: msg}, nil
 		case reviewVerdictCannotMerge:
 			return ReviewRequestResult{}, fmt.Errorf("%w: head %s already received cannot_merge in round %s; commit/push a new head SHA before starting round %s",
 				errReviewLoop, short(info.HeadSHA), formatReviewRound(prev.Round, st.MaxRounds), formatReviewRound(st.CurrentRound+1, st.MaxRounds))
-		case "":
-			msg := fmt.Sprintf("review round %s already pending for %s at %s", formatReviewRound(prev.Round, st.MaxRounds), id, short(info.HeadSHA))
-			return ReviewRequestResult{State: st, Deduplicated: true, Message: msg}, nil
 		}
 	}
 	if exists && hasExplicitMaxRounds {
@@ -1877,7 +2028,7 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 			continue
 		}
 		if exists {
-			if headSHA == st.LastHeadSHA || headSHA == st.PassedHeadSHA || headSHA == st.NotifiedHeadSHA || reviewLoopHasActiveHead(st, headSHA) {
+			if headSHA == st.LastHeadSHA || headSHA == st.PassedHeadSHA || headSHA == st.NotifiedHeadSHA || reviewLoopHasActiveVerdict(st, headSHA) {
 				continue
 			}
 		}
@@ -1886,9 +2037,17 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 		var gateConclusive bool
 		if !inChangesRequested {
 			gateReason, gateConclusive = automatedPRReviewGate(cfg, th, headSHA)
-			if gateReason != "" && matchesSecurityPathsForTrigger(cfg, env, th, headSHA) {
-				gateReason = ""
-				gateConclusive = false
+			if gateReason != "" {
+				// While the exact same pending automated review gate is still
+				// running for headSHA, skip repeating git diff every tick until
+				// the check transitions to conclusive or disappears.
+				if exists && !gateConclusive && st.SkippedHeadSHA == headSHA && st.SkippedGate == gateReason {
+					continue
+				}
+				if matchesSecurityPathsForTrigger(cfg, env, th, headSHA) {
+					gateReason = ""
+					gateConclusive = false
+				}
 			}
 		}
 
@@ -1910,7 +2069,7 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 			}
 		}
 		if cur.State == reviewStatePending || cur.State == reviewStateEscalated || reviewRoundCapReached(cur.CurrentRound, cur.MaxRounds) ||
-			headSHA == cur.LastHeadSHA || headSHA == cur.PassedHeadSHA || headSHA == cur.NotifiedHeadSHA || reviewLoopHasActiveHead(cur, headSHA) {
+			headSHA == cur.LastHeadSHA || headSHA == cur.PassedHeadSHA || headSHA == cur.NotifiedHeadSHA || reviewLoopHasActiveVerdict(cur, headSHA) {
 			unlock()
 			continue
 		}
