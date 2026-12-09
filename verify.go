@@ -1338,6 +1338,18 @@ func verifyDue(cfg Config, st TickerState, now time.Time) bool {
 	return every > 0 && now.Sub(st.LastVerify) >= every
 }
 
+// verifierTimeLimit returns the real per-run verifier timeout sourced directly
+// from Config.Verifier (the single source of truth in accept.go).
+func verifierTimeLimit(cfg Config) time.Duration {
+	return cfg.Verifier.timeout()
+}
+
+// verifierMaxRounds returns the real consecutive verifier failure cap sourced
+// directly from Config.Verifier (the single source of truth in accept.go).
+func verifierMaxRounds(cfg Config) int {
+	return cfg.Verifier.maxRounds()
+}
+
 // verify runs the ticker's pass. A pass skipped for budget is retried after a
 // quarter of the interval.
 func (t Ticker) verify(st *TickerState, now time.Time) {

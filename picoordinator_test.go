@@ -270,3 +270,74 @@ func TestPiDeskChannelNoticeNamesCursorRead(t *testing.T) {
 		t.Fatalf("coordinator channel notice = %q", got.Coordinator)
 	}
 }
+
+func TestPiCoordinatorWakeupHeaderClocks(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	var seenReq piRequest
+	ticker, coord, _ := coordinatorFixture(t, func(req piRequest) piResponse {
+		seenReq = req
+		return piResponse{
+			OK:        true,
+			Session:   req.Session,
+			Queued:    req.Op == "inbox",
+			WakeState: "ready",
+		}
+	})
+	ticker.cfg.Autonomy.Budget = BudgetConfig{Steps: 30, Applies: 3, Dispatches: 5}
+	ticker.cfg.Verifier.Minutes = 18
+
+	if err := saveAutonomy(autonomyState{
+		Leases: map[string]autonomyLease{
+			"task-1": {Level: 8, Until: now.Add(1*time.Hour + 42*time.Minute)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendJournal(journalRecord{At: now.Add(-10 * time.Minute), Kind: journalCheck, Action: "dispatch", Pass: true}); err != nil {
+		t.Fatal(err)
+	}
+	dl := now.Add(9 * time.Minute)
+	dlg, err := CreateDelegation(DelegationRequest{Goal: "triage queue", Bead: "task-1", Deadline: &dl}, now.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeEvent(Event{At: now.Add(-30 * time.Second), Bead: "task-1", Kind: EventMerged}); err != nil {
+		t.Fatal(err)
+	}
+
+	st := TickerState{}
+	got := ticker.nudgePiCoordinator(&st, coord, now)
+	if got == nil {
+		t.Fatal("nudgePiCoordinator returned nil")
+	}
+	// Preserve the no-arbitrary-text security invariant on the inbox socket.
+	if seenReq.Op != "inbox" || seenReq.Text != "" {
+		t.Fatalf("inbox socket request violated watermark-only invariant: %+v", seenReq)
+	}
+	for _, want := range []string{
+		clocksHeaderTag + " ",
+		"lease L8 task-1 expires in 1h42m",
+		"delegation " + dlg.ID + " (task-1) deadline 9m",
+		"dispatches 4/5 left/hr (next in 50m)",
+		"verifier 18m/run",
+	} {
+		if !strings.Contains(got.Clocks, want) {
+			t.Errorf("status.Clocks missing %q: %q", want, got.Clocks)
+		}
+	}
+
+	// formatCoordinatorWakeupHeader preserves machine-parsed line-1 prefixes verbatim.
+	for _, raw := range []string{
+		coordinatorExecInboxPrompt("0000000000000000001"),
+		coordinatorExecDelegationPrompt(dlg),
+		coordinatorExecRecoveryPrompt([]Delegation{dlg}),
+	} {
+		wrapped := formatCoordinatorWakeupHeader(raw, ticker.cfg, now)
+		rawFirst := strings.SplitN(raw, "\n", 2)[0]
+		lines := strings.Split(wrapped, "\n")
+		if len(lines) < 2 || lines[0] != rawFirst || lines[1] != got.Clocks {
+			t.Fatalf("formatCoordinatorWakeupHeader broke prefix:\nline0=%q (want %q)\nline1=%q (want %q)",
+				lines[0], rawFirst, lines[1], got.Clocks)
+		}
+	}
+}

@@ -140,11 +140,13 @@ type contextSummary struct {
 }
 
 type contextAutonomyLease struct {
-	Target  string    `json:"target"`
-	Level   int       `json:"level"`
-	Until   time.Time `json:"until"`
-	Prev    *int      `json:"prev,omitempty"`
-	Expired bool      `json:"expired,omitempty"`
+	Target           string    `json:"target"`
+	Level            int       `json:"level"`
+	Until            time.Time `json:"until"`
+	Remaining        string    `json:"remaining,omitempty"`
+	RemainingSeconds int64     `json:"remaining_seconds,omitempty"`
+	Prev             *int      `json:"prev,omitempty"`
+	Expired          bool      `json:"expired,omitempty"`
 }
 
 type contextAutonomy struct {
@@ -155,6 +157,7 @@ type contextAutonomy struct {
 	Stopped   bool                   `json:"stopped,omitempty"`
 	Reporting string                 `json:"reporting,omitempty"`
 	Leases    []contextAutonomyLease `json:"leases,omitempty"`
+	Clocks    *ClockSnapshot         `json:"clocks,omitempty"`
 	Warning   string                 `json:"warning,omitempty"`
 }
 
@@ -196,6 +199,7 @@ type contextThread struct {
 	Question      string     `json:"question,omitempty"`
 	Options       string     `json:"options,omitempty"`
 	Watches       string     `json:"watches,omitempty"`
+	Clocks        string     `json:"clocks,omitempty"`
 	NoAgentKind   string     `json:"no_agent_kind,omitempty"`
 
 	Folded bool     `json:"folded,omitempty"`
@@ -414,8 +418,38 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 		doc.Summary = sum
 	}
 
+	var (
+		clockDataLoaded bool
+		autoState       autonomyState
+		autoErr         error
+		journalRecs     []journalRecord
+		journalErr      error
+		activeDlgs      []Delegation
+		dlgWaits        map[string]delegationWaitState
+	)
+	ensureClockData := func() {
+		if clockDataLoaded {
+			return
+		}
+		clockDataLoaded = true
+		autoState, autoErr = loadAutonomy()
+		journalRecs, journalErr = readJournal(now.Add(-budgetWindow))
+		activeDlgs, _ = ActiveDelegations()
+		dlgWaits = loadDelegationWaits(activeDlgs)
+	}
+
 	if opts.Sections.has(ctxAutonomy) {
-		a, full := buildContextAutonomy(cfg.Autonomy, now, opts.Compact)
+		ensureClockData()
+		snap := buildClockSnapshot(clockInputs{
+			Cfg:         cfg,
+			Autonomy:    autoState,
+			AutonomyErr: autoErr,
+			Journal:     journalRecs,
+			JournalErr:  journalErr,
+			Delegations: activeDlgs,
+			WaitByID:    dlgWaits,
+		}, now)
+		a, full := buildContextAutonomyFromState(cfg.Autonomy, autoState, autoErr, &snap, now, opts.Compact)
 		doc.Autonomy = &a
 		doc.autonomyFull = full
 	}
@@ -442,6 +476,7 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 		shownWatches := map[string]bool{}
 		if !opts.Compact {
 			watchesByBead = activeWatchesByBead()
+			ensureClockData()
 		}
 		items := make([]contextThread, 0, len(threads))
 		noAgentCount := 0
@@ -468,6 +503,9 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 				if ws := watchesByBead[t.Bead.ID]; len(ws) > 0 {
 					ct.Watches = formatThreadWatches(ws)
 				}
+				if !opts.Compact {
+					ct.Clocks = formatThreadClocksLine(cfg, autoState, autoErr, journalRecs, journalErr, activeDlgs, dlgWaits, t.Bead, now)
+				}
 				items = append(items, ct)
 				continue
 			}
@@ -488,6 +526,9 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 			if ws := watchesByBead[t.Bead.ID]; len(ws) > 0 {
 				ct.Watches = formatThreadWatches(ws)
 				shownWatches[t.Bead.ID] = true
+			}
+			if !opts.Compact {
+				ct.Clocks = formatThreadClocksLine(cfg, autoState, autoErr, journalRecs, journalErr, activeDlgs, dlgWaits, t.Bead, now)
 			}
 			items = append(items, ct)
 		}
@@ -630,9 +671,13 @@ func deriveReadyBeads(all []Bead, limit int) []Bead {
 
 func buildContextAutonomy(a AutonomyConfig, now time.Time, compact bool) (contextAutonomy, string) {
 	s, err := loadAutonomy()
+	return buildContextAutonomyFromState(a, s, err, nil, now, compact)
+}
+
+func buildContextAutonomyFromState(a AutonomyConfig, s autonomyState, err error, clocks *ClockSnapshot, now time.Time, compact bool) (contextAutonomy, string) {
 	if err != nil {
 		warn := fmt.Sprintf("%v; every bead reads as level 0 until it is fixed", err)
-		return contextAutonomy{Level: 0, Max: a.Max, Warning: warn},
+		return contextAutonomy{Level: 0, Max: a.Max, Clocks: clocks, Warning: warn},
 			fmt.Sprintf("WARNING: %s\n", warn)
 	}
 	stopped := autonomyStopped()
@@ -645,6 +690,7 @@ func buildContextAutonomy(a AutonomyConfig, now time.Time, compact bool) (contex
 		Level:   g,
 		Max:     a.Max,
 		Stopped: stopped,
+		Clocks:  clocks,
 	}
 	if !compact {
 		ca.Source = src
@@ -653,19 +699,21 @@ func buildContextAutonomy(a AutonomyConfig, now time.Time, compact bool) (contex
 	}
 	for _, key := range slices.Sorted(maps.Keys(s.Leases)) {
 		l := s.Leases[key]
-		target := key
-		if target == "" {
-			target = "global"
-		}
+		lc := makeLeaseClock(key, l, now)
 		ca.Leases = append(ca.Leases, contextAutonomyLease{
-			Target:  target,
-			Level:   l.Level,
-			Until:   l.Until,
-			Prev:    l.Prev,
-			Expired: !now.Before(l.Until),
+			Target:           lc.Target,
+			Level:            lc.Level,
+			Until:            lc.Until,
+			Remaining:        lc.Remaining,
+			RemainingSeconds: lc.RemainingSeconds,
+			Prev:             l.Prev,
+			Expired:          lc.Expired,
 		})
 	}
 	full := autonomyStatus(a, s, stopped, nil, now) + "reporting: " + reportingMode(g) + "\n"
+	if clocks != nil {
+		full += renderContextClocksText(*clocks, false)
+	}
 	return ca, full
 }
 
@@ -819,12 +867,13 @@ func enforceCompactBudget(doc *contextDoc, sizeFn func(*contextDoc) int) {
 		return
 	}
 
-	// 7. Extreme fallback: drop autonomy leases, pack parked needs_me IDs first
+	// 7. Extreme fallback: drop autonomy leases and clocks, pack parked needs_me IDs first
 	// (keeping active needs_me threads individual when possible), then pack any
 	// remaining needs_me IDs onto a single folded entry so every needs_me bead
 	// stays named under 4 KB.
-	if doc.Autonomy != nil && len(doc.Autonomy.Leases) > 0 {
+	if doc.Autonomy != nil && (len(doc.Autonomy.Leases) > 0 || doc.Autonomy.Clocks != nil) {
 		doc.Autonomy.Leases = nil
+		doc.Autonomy.Clocks = nil
 		if !over() {
 			return
 		}
@@ -1105,6 +1154,9 @@ func renderAutonomyText(doc *contextDoc) string {
 			fmt.Fprintf(&s, ", %d lease(s)", len(a.Leases))
 		}
 		s.WriteByte('\n')
+		if a.Clocks != nil {
+			s.WriteString(renderContextClocksText(*a.Clocks, true))
+		}
 		return s.String()
 	}
 	s.WriteString("## Autonomy (`quartermaster autonomy level`)\n")
@@ -1212,6 +1264,9 @@ func renderThreadsText(doc *contextDoc) string {
 		}
 		if t.Watches != "" {
 			fmt.Fprintf(&s, "  watches: %s\n", t.Watches)
+		}
+		if t.Clocks != "" {
+			fmt.Fprintf(&s, "  clocks: %s\n", t.Clocks)
 		}
 	}
 

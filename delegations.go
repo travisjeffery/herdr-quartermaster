@@ -96,13 +96,14 @@ func validDelegationState(state string) bool {
 
 // DelegationSpec is stored immutably at <state dir>/delegations/<id>/spec.json.
 type DelegationSpec struct {
-	Version   int       `json:"version"`
-	ID        string    `json:"id"`
-	Key       string    `json:"key,omitempty"`
-	Goal      string    `json:"goal"`
-	Bead      string    `json:"bead,omitempty"`
-	CreatedBy string    `json:"created_by"`
-	CreatedAt time.Time `json:"created_at"`
+	Version   int        `json:"version"`
+	ID        string     `json:"id"`
+	Key       string     `json:"key,omitempty"`
+	Goal      string     `json:"goal"`
+	Bead      string     `json:"bead,omitempty"`
+	CreatedBy string     `json:"created_by"`
+	CreatedAt time.Time  `json:"created_at"`
+	Deadline  *time.Time `json:"deadline,omitempty"`
 }
 
 // DelegationEvent is one fsynced record in events.jsonl. A record with State
@@ -132,6 +133,7 @@ type DelegationRequest struct {
 	Goal      string
 	Bead      string
 	CreatedBy string
+	Deadline  *time.Time
 }
 
 // DelegationReply is the terminal report ReplyDelegation records. Its states
@@ -158,6 +160,7 @@ type Delegation struct {
 	Bead       string            `json:"bead,omitempty"`
 	CreatedBy  string            `json:"created_by"`
 	CreatedAt  time.Time         `json:"created_at"`
+	Deadline   *time.Time        `json:"deadline,omitempty"`
 	State      string            `json:"state"`
 	Terminal   bool              `json:"terminal"`
 	Canceled   bool              `json:"canceled,omitempty"`
@@ -189,6 +192,19 @@ func delegationSpecPath(id string) string {
 func delegationEventsPath(id string) string {
 	return filepath.Join(delegationDir(id), "events.jsonl")
 }
+func delegationWaitPath(id string) string {
+	return filepath.Join(delegationDir(id), "wait.json")
+}
+func delegationWaitsDir(id string) string {
+	return filepath.Join(delegationDir(id), "waits")
+}
+
+// delegationWaitState records an active --wait caller's deadline for an open
+// delegation so context and wakeup headers can surface its live countdown.
+type delegationWaitState struct {
+	Deadline time.Time `json:"deadline"`
+	Nonce    string    `json:"nonce,omitempty"`
+}
 
 func validDelegationID(id string) error {
 	if !delegationIDRE.MatchString(id) {
@@ -204,6 +220,14 @@ func delegationKeyPath(key string) (string, error) {
 		return "", fmt.Errorf("%w: invalid idempotency key %q (want [A-Za-z0-9][A-Za-z0-9._-]{0,63})", errDelegation, key)
 	}
 	return filepath.Join(delegationKeysDir(), sha256Hex([]byte(key))+".json"), nil
+}
+
+func utcTimePtr(t *time.Time) *time.Time {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	u := t.UTC()
+	return &u
 }
 
 func newDelegationID() (string, error) {
@@ -360,6 +384,7 @@ func CreateDelegation(req DelegationRequest, now time.Time) (Delegation, error) 
 			Bead:      req.Bead,
 			CreatedBy: req.CreatedBy,
 			CreatedAt: now,
+			Deadline:  utcTimePtr(req.Deadline),
 		})
 		if err != nil && fresh && req.Key == "" {
 			// Nothing names an unkeyed id yet: don't leave its directory.
@@ -703,6 +728,7 @@ func foldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
 		Bead:      spec.Bead,
 		CreatedBy: spec.CreatedBy,
 		CreatedAt: spec.CreatedAt,
+		Deadline:  utcTimePtr(spec.Deadline),
 		State:     DelegationQueued,
 		UpdatedAt: spec.CreatedAt,
 		Events:    events,
@@ -1222,27 +1248,164 @@ func notifyDelegationLocked(cur Delegation, onTerminal func(Delegation) error) (
 	return GetDelegation(cur.ID)
 }
 
+func newDelegationWaitNonce() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// registerDelegationWait publishes an active --wait caller's deadline in a
+// per-waiter sidecar file under delegations/<id>/waits/ and returns a cleanup
+// function that removes only that waiter's file. Writing the sidecar is
+// best-effort and never blocks or fails WaitDelegation.
+func registerDelegationWait(id string, deadline time.Time) func() {
+	if validDelegationID(id) != nil || deadline.IsZero() {
+		return func() {}
+	}
+	nonce, err := newDelegationWaitNonce()
+	if err != nil {
+		return func() {}
+	}
+	dir := delegationWaitsDir(id)
+	path := filepath.Join(dir, nonce+".json")
+	b, err := json.Marshal(delegationWaitState{
+		Deadline: deadline.UTC(),
+		Nonce:    nonce,
+	})
+	if err != nil {
+		return func() {}
+	}
+	if err := writeAtomicPrivate(path, append(b, '\n')); err != nil {
+		return func() {}
+	}
+	return func() {
+		_ = os.Remove(path)
+		_ = os.Remove(dir) // succeeds only once no other waiter files remain
+	}
+}
+
+func readDelegationWaitFile(path string) (delegationWaitState, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return delegationWaitState{}, false
+	}
+	var st delegationWaitState
+	if json.Unmarshal(b, &st) != nil || st.Deadline.IsZero() {
+		return delegationWaitState{}, false
+	}
+	st.Deadline = st.Deadline.UTC()
+	return st, true
+}
+
+// readDelegationWait returns the earliest active wait deadline recorded for
+// delegation id across wait.json and waits/*.json, if any.
+func readDelegationWait(id string) (delegationWaitState, bool) {
+	if validDelegationID(id) != nil {
+		return delegationWaitState{}, false
+	}
+	var best delegationWaitState
+	found := false
+	consider := func(st delegationWaitState) {
+		if !found || st.Deadline.Before(best.Deadline) {
+			best = st
+			found = true
+		}
+	}
+	if st, ok := readDelegationWaitFile(delegationWaitPath(id)); ok {
+		consider(st)
+	}
+	if entries, err := os.ReadDir(delegationWaitsDir(id)); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			if st, ok := readDelegationWaitFile(filepath.Join(delegationWaitsDir(id), e.Name())); ok {
+				consider(st)
+			}
+		}
+	}
+	return best, found
+}
+
+// loadDelegationWaits reads active wait sidecars for every open delegation in ds.
+func loadDelegationWaits(ds []Delegation) map[string]delegationWaitState {
+	var out map[string]delegationWaitState
+	for _, d := range ds {
+		if d.Terminal {
+			continue
+		}
+		if st, ok := readDelegationWait(d.ID); ok {
+			if out == nil {
+				out = map[string]delegationWaitState{}
+			}
+			out[d.ID] = st
+		}
+	}
+	return out
+}
+
+// delegationEffectiveDeadline returns the earliest active deadline for an open
+// delegation, combining its persisted spec Deadline and any live --wait
+// sidecar. Terminal delegations return false.
+func delegationEffectiveDeadline(d Delegation, wait *delegationWaitState) (deadline time.Time, source string, ok bool) {
+	if d.Terminal {
+		return time.Time{}, "", false
+	}
+	if d.Deadline != nil && !d.Deadline.IsZero() {
+		deadline = d.Deadline.UTC()
+		source = "deadline"
+		ok = true
+	}
+	if wait != nil && !wait.Deadline.IsZero() {
+		w := wait.Deadline.UTC()
+		if !ok || !w.After(deadline) {
+			deadline = w
+			source = "wait"
+			ok = true
+		}
+	}
+	return deadline, source, ok
+}
+
 // WaitDelegation polls a delegation every pollInterval (500ms when zero or
 // less) until it finishes or ctx ends, returning the last state read and,
-// on cancellation, ctx's error.
+// on cancellation, ctx's error. When ctx carries a deadline and the delegation
+// is still open, WaitDelegation publishes a temporary wait sidecar so context
+// and wakeup headers can surface the live countdown while it waits.
 func WaitDelegation(ctx context.Context, id string, pollInterval time.Duration) (Delegation, error) {
 	if pollInterval <= 0 {
 		pollInterval = delegationDefaultPoll
 	}
+	d, err := GetDelegation(id)
+	if err != nil {
+		return d, err
+	}
+	if d.Terminal {
+		return d, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return d, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		unregister := registerDelegationWait(id, deadline)
+		defer unregister()
+	}
 	t := time.NewTicker(pollInterval)
 	defer t.Stop()
 	for {
-		d, err := GetDelegation(id)
+		select {
+		case <-ctx.Done():
+			return d, ctx.Err()
+		case <-t.C:
+		}
+		d, err = GetDelegation(id)
 		if err != nil {
 			return d, err
 		}
 		if d.Terminal {
 			return d, nil
-		}
-		select {
-		case <-ctx.Done():
-			return d, ctx.Err()
-		case <-t.C:
 		}
 	}
 }

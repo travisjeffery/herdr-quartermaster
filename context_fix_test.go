@@ -52,7 +52,10 @@ func TestContextShowsDial(t *testing.T) {
 		"## Autonomy",
 		"level: 4 (global, from [autonomy] level), max 7",
 		"lease: b-1 at 8 until",
+		"(expires in 1h)",
 		"reporting: one line per update listing the AUTO: steps since the last",
+		"budget (rolling 1h): dispatches unlimited · steps unlimited · applies unlimited",
+		"verifier: 15m/run (max 2 rounds)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("context missing %q:\n%s", want, out)

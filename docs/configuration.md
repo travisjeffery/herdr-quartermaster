@@ -328,6 +328,17 @@ Setting the level:
 
 A raise counts only as far as the worker's checks pass; a lower level counts at once. A worker that is working or at an approval prompt is never interrupted: the notice waits in the outbox until it is idle. While the bead is at `needs_me`, a notice below 7 also waits, so it can't read as your answer; one at 7 or above goes through, and the worker takes its recommendation if the question isn't `CRITICAL:` and its check now passes. The ticker never raises a level. `[autonomy.budget]` and the circuit breaker (see [docs/commands.md](commands.md#cli-commands)) cap how much runs without you. See [docs/design/autonomy-dial.md](design/autonomy-dial.md).
 
+### Live time and resource clocks
+
+Quartermaster surfaces real operational clocks directly from the configured limits and live state — without adding synthetic token caps or changing enforcement behavior:
+
+- **Lease TTLs:** `quartermaster autonomy level`, `quartermaster context`, and mid-flight worker notices show remaining time on active level 8/9 leases (e.g. `until Nov 8 13:42 (expires in 1h42m)`, `12m`, `<1m`, or `expired`).
+- **Rolling-hour `[autonomy.budget]` headroom:** `quartermaster context` and worker/coordinator clock headers show remaining `dispatches` (global), `steps`, and `applies` (per bead) in the current 1-hour rolling window read from `journal.jsonl`, including when the next slot rolls off (`next in 18m`), or `unlimited` when a limit is `0`.
+- **Verifier time limit (`[verifier] minutes`):** surfaced directly from the configured per-run timeout (default `15m`) and `max_rounds` (default `2`).
+- **Active delegation waits/deadlines:** open delegations with a persisted deadline or an active `--wait` caller surface their live countdown in `quartermaster context` and wakeup clock headers.
+
+Worker autonomy notices (`tellWorker`) and coordinator wakeup headers attach these clocks on a single `[quartermaster.clocks]` metadata line after line 1 so every existing line-1 machine-parsed prefix stays unchanged. See [docs/thread-state.md](thread-state.md#real-time-and-resource-clocks) for full text, compact, and JSON layout details.
+
 ## Worker hosts
 
 Workers can run on other machines, each running a headless herdr server that the desktop's herdr reaches as a saved machine (`herdr machine add --label server server.local`); see [docs/design/worker-hosts.md](design/worker-hosts.md). Only dispatch and queued briefs know about hosts so far; the ticker, resume, resolve and sweep still act on `local`.

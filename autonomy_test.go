@@ -1451,3 +1451,124 @@ func TestEnforceScheduleAllowActions(t *testing.T) {
 		t.Errorf("enforce while stopped: %v", err)
 	}
 }
+
+func TestAutonomyStatusAndGlobalLeaseCountdowns(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	cfg := defaultConfig()
+	s := autonomyState{
+		Leases: map[string]autonomyLease{
+			"task-1": {Level: 8, Until: now.Add(1*time.Hour + 42*time.Minute + 30*time.Second), Prev: ptr(4)},
+			"task-2": {Level: 9, Until: now.Add(12 * time.Minute), Prev: ptr(5)},
+			"task-3": {Level: 8, Until: now.Add(40 * time.Second)},
+			"task-4": {Level: 8, Until: now.Add(-time.Minute)},
+		},
+	}
+	got := autonomyStatus(cfg.Autonomy, s, false, nil, now)
+	for _, want := range []string{
+		"lease: task-1 at 8 until ",
+		"(expires in 1h42m), then 4\n",
+		"(expires in 12m), then 5\n",
+		"(expires in <1m), then its global level\n",
+		"lease: task-4 at 8 expired, then its global level\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("autonomyStatus missing %q:\n%s", want, got)
+		}
+	}
+	msg, err := setGlobalLevel(cfg, 8, 90*time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "level 8 until") || !strings.Contains(msg, "(expires in 1h30m)") {
+		t.Errorf("setGlobalLevel = %q, want countdown", msg)
+	}
+}
+
+func TestTellWorkerAndSetLevelClocksHeader(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	cfg := defaultConfig()
+	cfg.Autonomy.Budget = BudgetConfig{Steps: 10, Applies: 2, Dispatches: 5}
+	cfg.Verifier.Minutes = 25
+
+	if err := appendJournal(journalRecord{At: now.Add(-20 * time.Minute), Kind: journalAuto, Bead: "task-1", Class: 6}); err != nil {
+		t.Fatal(err)
+	}
+	dl := now.Add(14 * time.Minute)
+	dlg, err := CreateDelegation(DelegationRequest{Goal: "complete verification", Bead: "task-1", Deadline: &dl}, now.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var delivered string
+	f := &fakeAutonomy{
+		bead:  Bead{ID: "task-1", Status: StatusInProgress},
+		agent: &Agent{Name: "task-1", PaneID: "w1:p1", Status: "idle"},
+	}
+	env := f.env()
+	env.prompt = func(_ string, _ Agent, text string) error {
+		delivered = text
+		return nil
+	}
+
+	if _, err := setLevel(cfg, env, "task-1", 8, 1*time.Hour+42*time.Minute, "alice", now); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(delivered, "\n")
+	if len(lines) < 3 {
+		t.Fatalf("unexpected notice shape:\n%s", delivered)
+	}
+	if !strings.HasPrefix(lines[0], levelTag+"8, set by alice]") {
+		t.Errorf("line 1 prefix broken: %q", lines[0])
+	}
+	if heldNotice(delivered, true) {
+		t.Errorf("heldNotice misclassified level 8 notice with clocks line")
+	}
+	if !strings.HasPrefix(lines[1], clocksHeaderTag+" ") {
+		t.Fatalf("line 2 = %q, want %s header", lines[1], clocksHeaderTag)
+	}
+	for _, want := range []string{
+		"lease L8 expires in 1h42m",
+		"delegation " + dlg.ID + " deadline 14m",
+		"budget steps 9/10 left/hr (next in 40m), applies 1/2 left/hr (next in 40m)",
+		"verifier 25m/run",
+	} {
+		if !strings.Contains(lines[1], want) {
+			t.Errorf("clocks line missing %q:\n%s", want, lines[1])
+		}
+	}
+
+	// Direct tellWorker with configured env attaches clocks when missing; bare env without active clocks stays untouched.
+	var directDelivered string
+	directEnv := f.env()
+	directEnv.cfg = &cfg
+	directEnv.now = func() time.Time { return now }
+	directEnv.prompt = func(_ string, _ Agent, text string) error {
+		directDelivered = text
+		return nil
+	}
+	rawNotice := "[quartermaster: automated, not the user, approves nothing] Resume verification.\nDetails here."
+	if _, err := tellWorker(directEnv, Bead{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:8"}}, rawNotice); err != nil {
+		t.Fatal(err)
+	}
+	dLines := strings.Split(directDelivered, "\n")
+	if dLines[0] != "[quartermaster: automated, not the user, approves nothing] Resume verification." || !strings.HasPrefix(dLines[1], clocksHeaderTag+" ") {
+		t.Fatalf("direct tellWorker header = %q", directDelivered)
+	}
+
+	var quietDelivered string
+	quietEnv := f.env()
+	quietEnv.now = func() time.Time { return now }
+	quietEnv.prompt = func(_ string, _ Agent, text string) error {
+		quietDelivered = text
+		return nil
+	}
+	quietNotice := "[quartermaster: automated, not the user, approves nothing] Ping."
+	if _, err := tellWorker(quietEnv, Bead{ID: "task-quiet", Status: StatusInProgress}, quietNotice); err != nil {
+		t.Fatal(err)
+	}
+	if quietDelivered != quietNotice {
+		t.Fatalf("quiet bare tellWorker should remain untouched, got %q", quietDelivered)
+	}
+}

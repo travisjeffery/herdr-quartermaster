@@ -557,3 +557,95 @@ func delegationIDs(ds []Delegation) []string {
 	}
 	return out
 }
+
+func TestDelegationDeadlinePersistenceAndWaitSidecar(t *testing.T) {
+	delegationStateDir(t)
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+
+	// Without Deadline, spec.json omits the field completely for prior-binary compatibility.
+	plain, err := CreateDelegation(DelegationRequest{Goal: "plain delegation", Bead: "task-1"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specBytes, err := os.ReadFile(delegationSpecPath(plain.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(specBytes), `"deadline"`) {
+		t.Fatalf("nil deadline should be omitted from spec.json: %s", string(specBytes))
+	}
+
+	// With Deadline, spec.json stores it in UTC and GetDelegation folds it back.
+	dl := now.Add(35 * time.Minute).In(time.FixedZone("EST", -5*3600))
+	withDL, err := CreateDelegation(DelegationRequest{Goal: "deadlined delegation", Bead: "task-2", Deadline: &dl}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetDelegation(withDL.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Deadline == nil || !got.Deadline.Equal(dl.UTC()) || got.Deadline.Location() != time.UTC {
+		t.Fatalf("got.Deadline = %v, want %v UTC", got.Deadline, dl.UTC())
+	}
+
+	// Live WaitDelegation publishes a temporary wait sidecar while waiting and cleans it up on return.
+	ctxLong, cancelLong := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelLong()
+	ctxShort, cancelShort := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelShort()
+
+	doneLong := make(chan error, 1)
+	go func() {
+		_, err := WaitDelegation(ctxLong, plain.ID, 5*time.Millisecond)
+		doneLong <- err
+	}()
+	doneShort := make(chan error, 1)
+	go func() {
+		_, err := WaitDelegation(ctxShort, plain.ID, 5*time.Millisecond)
+		doneShort <- err
+	}()
+
+	shortDeadline, _ := ctxShort.Deadline()
+	longDeadline, _ := ctxLong.Deadline()
+
+	// Wait until both concurrent waiters are registered and verify the earliest deadline wins.
+	var seenShort bool
+	for range 200 {
+		if entries, err := os.ReadDir(delegationWaitsDir(plain.ID)); err == nil && len(entries) == 2 {
+			st, ok := readDelegationWait(plain.ID)
+			if ok && st.Deadline.Equal(shortDeadline.UTC()) {
+				seenShort = true
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !seenShort {
+		t.Fatalf("expected concurrent waiters to surface earliest wait deadline %v", shortDeadline)
+	}
+
+	// Canceling the shorter waiter leaves the longer waiter's deadline intact.
+	cancelShort()
+	if err := <-doneShort; !errors.Is(err, context.Canceled) {
+		t.Fatalf("short waiter err = %v, want context.Canceled", err)
+	}
+	stAfterShort, ok := readDelegationWait(plain.ID)
+	if !ok || !stAfterShort.Deadline.Equal(longDeadline.UTC()) {
+		t.Fatalf("after short waiter exited: readDelegationWait = (%+v, %v), want %v", stAfterShort, ok, longDeadline.UTC())
+	}
+
+	// Finishing the delegation exits the remaining waiter and cleans up the waits directory.
+	if _, err := ReplyDelegation(plain.ID, DelegationReply{State: DelegationDone, Summary: "completed"}, time.Time{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-doneLong; err != nil {
+		t.Fatalf("long waiter err = %v, want nil", err)
+	}
+	if _, ok := readDelegationWait(plain.ID); ok {
+		t.Fatalf("wait sidecar remained after all waiters exited")
+	}
+	if _, err := os.Stat(delegationWaitsDir(plain.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("waits dir not cleaned up after all waiters exited: %v", err)
+	}
+}

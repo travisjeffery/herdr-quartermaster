@@ -1036,3 +1036,23 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifierTimeLimitAndMaxRounds(t *testing.T) {
+	defCfg := defaultConfig()
+	if got, want := verifierTimeLimit(defCfg), defCfg.Verifier.timeout(); got != want || got != 15*time.Minute {
+		t.Fatalf("default verifierTimeLimit = %v, want %v (15m)", got, want)
+	}
+	if got, want := verifierMaxRounds(defCfg), defCfg.Verifier.maxRounds(); got != want || got != 2 {
+		t.Fatalf("default verifierMaxRounds = %d, want %d (2)", got, want)
+	}
+
+	custom := defaultConfig()
+	custom.Verifier.Minutes = 30
+	custom.Verifier.MaxRounds = 5
+	if got, want := verifierTimeLimit(custom), custom.Verifier.timeout(); got != want || got != 30*time.Minute {
+		t.Fatalf("custom verifierTimeLimit = %v, want %v (30m)", got, want)
+	}
+	if got, want := verifierMaxRounds(custom), custom.Verifier.maxRounds(); got != want || got != 5 {
+		t.Fatalf("custom verifierMaxRounds = %d, want %d (5)", got, want)
+	}
+}
