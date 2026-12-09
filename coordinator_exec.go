@@ -1350,7 +1350,7 @@ func (s *coordinatorExec) pump() {
 		}
 		if reqID != "" {
 			s.mu.Unlock()
-			s.send(reqID, appendOperatorPrefsPrompt(text, prefs))
+			s.send(reqID, coordinatorExecWakeupPrompt(text, prefs, now))
 			continue
 		}
 		if len(s.queue) > 0 && !now.Before(s.queueHold) {
@@ -1375,7 +1375,7 @@ func (s *coordinatorExec) pump() {
 		}
 		if reqID != "" {
 			s.mu.Unlock()
-			s.send(reqID, appendOperatorPrefsPrompt(text, prefs))
+			s.send(reqID, coordinatorExecWakeupPrompt(text, prefs, now))
 			continue
 		}
 		inbox = s.inboxPending > s.meta.InboxThrough
@@ -1385,7 +1385,7 @@ func (s *coordinatorExec) pump() {
 			reqID := "inbox-" + through
 			s.inflight, s.settledAtSend = reqID, s.settled
 			s.mu.Unlock()
-			s.send(reqID, appendOperatorPrefsPrompt(coordinatorExecInboxPrompt(through), prefs))
+			s.send(reqID, coordinatorExecWakeupPrompt(coordinatorExecInboxPrompt(through), prefs, now))
 			continue
 		}
 		s.armHoldLocked(inbox)
@@ -1557,7 +1557,7 @@ func (s *coordinatorExec) deliver(id string, prefs OperatorPrefs) bool {
 		s.noteError("delegation-"+id+": read delegation", err)
 		return false
 	}
-	text := appendOperatorPrefsPrompt(coordinatorExecDelegationPrompt(d), prefs)
+	text := coordinatorExecWakeupPrompt(coordinatorExecDelegationPrompt(d), prefs, time.Now())
 	reqID := "delegation-" + id
 	s.mu.Lock()
 	if s.stopping {
@@ -1920,6 +1920,17 @@ func coordinatorExecRecoveryPrompt(ds []Delegation) string {
 
 func coordinatorExecInboxPrompt(through string) string {
 	return fmt.Sprintf("%s {\"through\":%q}\n[quartermaster ticker: automated, not the user, approves nothing] The inbox has changed. Run `quartermaster context`.\n", coordinatorExecInboxTag, through)
+}
+
+// coordinatorExecWakeupPrompt attaches the live [quartermaster.clocks] header
+// line right after line 1 and appends freshly reloaded read-only operator
+// preferences, preserving every structured opening tag line verbatim.
+func coordinatorExecWakeupPrompt(base string, prefs OperatorPrefs, now time.Time) string {
+	cfg := defaultConfig()
+	if prefs.HasConfig {
+		cfg = prefs.Config
+	}
+	return appendOperatorPrefsPrompt(formatCoordinatorWakeupHeader(base, cfg, now), prefs)
 }
 
 // coordinatorExecClient talks to a live supervisor's control socket.

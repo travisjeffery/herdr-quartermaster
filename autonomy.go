@@ -910,7 +910,7 @@ func autonomyStatus(a AutonomyConfig, s autonomyState, stopped bool, active []Be
 		if l.Prev != nil {
 			back = strconv.Itoa(*l.Prev)
 		}
-		state := "until " + l.Until.Local().Format("Jan 2 15:04")
+		state := fmt.Sprintf("until %s (expires in %s)", l.Until.Local().Format("Jan 2 15:04"), formatClockCountdown(l.Until.Sub(now)))
 		if !now.Before(l.Until) {
 			state = "expired"
 		}
@@ -1082,7 +1082,7 @@ func setGlobalLevel(cfg Config, n int, d time.Duration, now time.Time) (string, 
 	g, why := cfg.Autonomy.capped(s, "", cfg.Autonomy.global(s), autonomyStopped(), now)
 	out := fmt.Sprintf("global autonomy level %d", g)
 	if d > 0 {
-		out += " until " + now.Add(d).Local().Format("Jan 2 15:04")
+		out += fmt.Sprintf(" until %s (expires in %s)", now.Add(d).Local().Format("Jan 2 15:04"), formatClockCountdown(d))
 	}
 	if why != "" {
 		out += " (capped by " + why + ")"
@@ -1103,10 +1103,15 @@ type autonomyEnv struct {
 	// bypassed reports a worker running with its kind's bypass args; nil
 	// reads as no.
 	bypassed func(host string, a Agent) bool
+	// cfg and now, when set, supply config and clock injection for resource
+	// clock metadata lines on worker notices.
+	cfg *Config
+	now func() time.Time
 }
 
 func liveAutonomyEnv(cfg Config, h Herdr) autonomyEnv {
 	bd := Beads{}
+	cfgCopy := cfg
 	return autonomyEnv{
 		show:     bd.Show,
 		setLabel: bd.SetLabel,
@@ -1123,6 +1128,8 @@ func liveAutonomyEnv(cfg Config, h Herdr) autonomyEnv {
 			argv, err := cfg.herdrOn(h, host).ForegroundArgv(a.PaneID)
 			return err == nil && launchedWith(argv, cfg.bypassArgs(a.Kind))
 		},
+		cfg: &cfgCopy,
+		now: time.Now,
 	}
 }
 
@@ -1206,8 +1213,26 @@ func setLevel(cfg Config, env autonomyEnv, id string, n int, d time.Duration, by
 	if why != "" {
 		out += " (capped by " + why + ")"
 	}
-	told, err := tellWorker(env, b, levelNotice(id, lvl, by))
+	notice := attachWorkerClocksHeader(levelNotice(id, lvl, by), cfg, s, b, now)
+	told, err := tellWorker(env, b, notice)
 	return out + "; " + told, err
+}
+
+func attachWorkerClocksHeader(notice string, cfg Config, s autonomyState, b Bead, now time.Time) string {
+	recs, jErr := readJournal(now.Add(-budgetWindow))
+	ds, _ := ActiveDelegations()
+	waits := loadDelegationWaits(ds, now)
+	bCopy := b
+	snap := buildClockSnapshot(clockInputs{
+		Cfg:         cfg,
+		Autonomy:    s,
+		Journal:     recs,
+		JournalErr:  jErr,
+		Delegations: ds,
+		WaitByID:    waits,
+		Bead:        &bCopy,
+	}, now)
+	return attachClocksHeader(notice, formatWorkerClocksHeader(snap, true))
 }
 
 // expireLeases puts each lapsed 8 or 9 back to the level it replaced, notes
@@ -1257,9 +1282,30 @@ func expireLeases(cfg Config, env autonomyEnv, now time.Time) ([]Event, error) {
 	return events, nil
 }
 
+func enrichWorkerNotice(env autonomyEnv, b Bead, notice string) string {
+	if strings.Contains(notice, clocksHeaderTag) {
+		return notice
+	}
+	now := time.Now()
+	if env.now != nil {
+		now = env.now()
+	}
+	bCopy := b
+	var cfg Config
+	includeConfigured := false
+	if env.cfg != nil {
+		cfg = *env.cfg
+		includeConfigured = true
+	}
+	snap := loadClockSnapshot(cfg, &bCopy, now)
+	return attachClocksHeader(notice, formatWorkerClocksHeader(snap, includeConfigured))
+}
+
 // tellWorker delivers the notice to the bead's worker now if it is idle,
 // else queues it. An open bead has no worker yet: its brief carries the
-// level at dispatch.
+// level at dispatch. When relevant resource clocks are active for b and the
+// notice does not already carry a clocks line, tellWorker inserts a compact
+// [quartermaster.clocks] line after line 1, preserving line-1 prefixes.
 func tellWorker(env autonomyEnv, b Bead, notice string) (string, error) {
 	host, name := beadHost(b), agentName(b.ID)
 	if host == "" {
@@ -1270,6 +1316,7 @@ func tellWorker(env autonomyEnv, b Bead, notice string) (string, error) {
 		_ = os.Remove(path)
 		return "no worker yet; its brief will carry it", nil
 	}
+	notice = enrichWorkerNotice(env, b, notice)
 	a, err := env.agent(host, name)
 	if err != nil {
 		return "", fmt.Errorf("find the worker%s: %w", onHost(host), err)

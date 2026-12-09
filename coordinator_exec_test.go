@@ -730,7 +730,13 @@ func TestCoordinatorExecTransientRefusalRecovers(t *testing.T) {
 	h.start()
 	d := mustCreateDelegation(t, DelegationRequest{Goal: "pi is FLAKY at first (compacting)"})
 	mustEnqueue(t, d)
-	execEventually(t, "the third offer is accepted", func() bool { return delegationState(t, d.ID) == DelegationRunning })
+	execEventually(t, "the third offer is accepted", func() bool {
+		if delegationState(t, d.ID) != DelegationRunning {
+			return false
+		}
+		r, err := loadCoordinatorExecReceipt(d.ID)
+		return err == nil && r.Applied
+	})
 	if r, _ := loadCoordinatorExecReceipt(d.ID); r.Refusals != 2 || r.State != execReceiptAccepted || !r.Applied {
 		t.Fatalf("receipt = %+v", r)
 	}
@@ -1780,5 +1786,128 @@ func TestCoordinatorExecOperatorPrefsFailClosedAndRecovery(t *testing.T) {
 	}
 	if items := parseContextDegradedJSON(t, rawAfter); len(items) != 0 {
 		t.Fatalf("expected degraded_sources empty after recovery, got %+v", items)
+	}
+}
+
+func TestCoordinatorExecWakeupHeaderClocks(t *testing.T) {
+	cfgDir := t.TempDir()
+	repoDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	cfgBody := fmt.Sprintf("repo = %q\n[autonomy.budget]\ndispatches = 5\n[verifier]\nminutes = 23\n", repoDir)
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newExecHarness(t)
+	h.opts.RequireOperatorPrefs = true
+
+	now := time.Now().UTC()
+	if err := saveAutonomy(autonomyState{
+		Leases: map[string]autonomyLease{
+			"task-1": {Level: 8, Until: now.Add(90 * time.Minute)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendJournal(journalRecord{At: now.Add(-10 * time.Minute), Kind: journalCheck, Action: "dispatch", Pass: true}); err != nil {
+		t.Fatal(err)
+	}
+	dl := now.Add(15 * time.Minute)
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "verify wakeup clocks", Bead: "task-1", Deadline: &dl})
+
+	h.start()
+
+	// 1. Live delegation wakeup emits [quartermaster.clocks] on line 2 while preserving line 1.
+	mustEnqueue(t, d)
+	execEventually(t, "delegation delivered", func() bool { return delegationState(t, d.ID) == DelegationRunning })
+	execEventually(t, "delegation turn settled", func() bool { return !execStatus(t).Busy })
+
+	var dlgPrompt string
+	for _, p := range h.prompts() {
+		if strings.HasPrefix(p, coordinatorExecDelegationTag) && strings.Contains(p, d.ID) {
+			dlgPrompt = p
+		}
+	}
+	if dlgPrompt == "" {
+		t.Fatalf("missing delegation prompt in %v", h.prompts())
+	}
+	if delegationPromptID(dlgPrompt) != d.ID {
+		t.Fatalf("delegationPromptID failed after attaching clocks header:\n%s", dlgPrompt)
+	}
+	dlgLines := strings.Split(dlgPrompt, "\n")
+	if len(dlgLines) < 2 || !strings.HasPrefix(dlgLines[1], clocksHeaderTag+" ") {
+		t.Fatalf("delegation wakeup missing clocks line 2:\n%s", dlgPrompt)
+	}
+	for _, want := range []string{
+		"lease L8 task-1 expires in ",
+		"delegation " + d.ID + " (task-1) deadline ",
+		"dispatches 4/5 left/hr",
+		"verifier 23m/run",
+	} {
+		if !strings.Contains(dlgLines[1], want) {
+			t.Errorf("delegation wakeup clocks line missing %q: %q", want, dlgLines[1])
+		}
+	}
+
+	// 2. Live inbox wakeup emits [quartermaster.clocks] on line 2 while preserving line 1.
+	cursor := fmt.Sprintf("%019d", time.Now().UnixNano())
+	if _, _, err := notifyCoordinatorExecInbox(cursor); err != nil {
+		t.Fatalf("notifyCoordinatorExecInbox: %v", err)
+	}
+	execEventually(t, "inbox cursor acked", func() bool { return execStatus(t).InboxThrough == cursor })
+
+	var inboxPrompt string
+	for _, p := range h.prompts() {
+		if strings.HasPrefix(p, coordinatorExecInboxTag) && strings.Contains(p, cursor) {
+			inboxPrompt = p
+		}
+	}
+	if inboxPrompt == "" {
+		t.Fatalf("missing inbox prompt in %v", h.prompts())
+	}
+	inboxLines := strings.Split(inboxPrompt, "\n")
+	wantInboxLine1 := fmt.Sprintf("%s {\"through\":%q}", coordinatorExecInboxTag, cursor)
+	if len(inboxLines) < 2 || inboxLines[0] != wantInboxLine1 || !strings.HasPrefix(inboxLines[1], clocksHeaderTag+" ") {
+		t.Fatalf("inbox wakeup header malformed:\nline0=%q (want %q)\nline1=%q", inboxLines[0], wantInboxLine1, inboxLines[1])
+	}
+	for _, want := range []string{"lease L8 task-1 expires in ", "dispatches 4/5 left/hr", "verifier 23m/run"} {
+		if !strings.Contains(inboxLines[1], want) {
+			t.Errorf("inbox wakeup clocks line missing %q: %q", want, inboxLines[1])
+		}
+	}
+
+	// 3. Recovery and dialog-answer prompts preserve line-1 structured tags and operator prefs.
+	fixedNow := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	if err := saveAutonomy(autonomyState{
+		Leases: map[string]autonomyLease{
+			"task-1": {Level: 8, Until: fixedNow.Add(1*time.Hour + 42*time.Minute)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prefs := OperatorPrefs{
+		HasConfig:        true,
+		Config:           defaultConfig(),
+		CoordinatorRules: []string{"Keep headers intact."},
+	}
+	prefs.Config.Verifier.Minutes = 23
+	prefs.Hash = "abcdef1234567890"
+	for _, raw := range []string{
+		coordinatorExecRecoveryPrompt([]Delegation{d}),
+		coordinatorExecAnswerPrompt([]layer2Decision{{Hash: "deadbeef", Answer: &layer2Answer{Choice: 1, Label: "allow", Expires: fixedNow.Add(time.Hour)}}}),
+	} {
+		out := coordinatorExecWakeupPrompt(raw, prefs, fixedNow)
+		lines := strings.Split(out, "\n")
+		rawLine1 := strings.SplitN(raw, "\n", 2)[0]
+		if len(lines) < 2 || lines[0] != rawLine1 || !strings.HasPrefix(lines[1], clocksHeaderTag+" ") {
+			t.Fatalf("coordinatorExecWakeupPrompt broke line 1/2:\n%s", out)
+		}
+		if !strings.Contains(lines[1], "lease L8 task-1 expires in 1h42m") || !strings.Contains(lines[1], "verifier 23m/run") {
+			t.Errorf("clocks line missing expected clocks: %q", lines[1])
+		}
+		if !strings.Contains(out, coordinatorExecOperatorPrefsTag) || !strings.Contains(out, "Keep headers intact.") {
+			t.Errorf("operator prefs block lost:\n%s", out)
+		}
 	}
 }

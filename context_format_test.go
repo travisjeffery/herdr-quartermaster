@@ -782,3 +782,184 @@ func TestContextDegradedSourcesTextAndJSON(t *testing.T) {
 		t.Errorf("recovered compact JSON still included degraded_sources:\n%s", recoveredJS)
 	}
 }
+
+func TestContextResourceClocksTextCompactAndJSON(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	cfg := defaultConfig()
+	cfg.Repo = "/r"
+	cfg.Autonomy.Level = 4
+	cfg.Autonomy.Max = 7
+	cfg.Autonomy.Budget = BudgetConfig{Steps: 20, Applies: 3, Dispatches: 5}
+	cfg.Verifier.Minutes = 22
+	cfg.Verifier.MaxRounds = 3
+
+	if err := saveAutonomy(autonomyState{
+		Leases: map[string]autonomyLease{
+			"app-ask": {Level: 8, Until: now.Add(1*time.Hour + 42*time.Minute), Prev: ptr(4)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendJournal(journalRecord{At: now.Add(-15 * time.Minute), Kind: journalCheck, Action: "dispatch", Pass: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendJournal(journalRecord{At: now.Add(-10 * time.Minute), Kind: journalAuto, Bead: "app-ask", Class: 6}); err != nil {
+		t.Fatal(err)
+	}
+	dl := now.Add(12 * time.Minute)
+	dlg, err := CreateDelegation(DelegationRequest{Goal: "ship verification", Bead: "app-ask", Deadline: &dl}, now.Add(-2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	askBead := Bead{
+		ID:     "app-ask",
+		Title:  "Verify regional rollout",
+		Status: StatusInProgress,
+		Labels: []string{"autonomy:8"},
+	}
+	quietBead := Bead{
+		ID:     "app-quiet",
+		Title:  "Routine cleanup",
+		Status: StatusInProgress,
+	}
+	threads := []Thread{
+		thread(askBead, agent("working", 1), nil),
+		thread(quietBead, agent("idle", 1), nil),
+	}
+
+	fullText, err := renderContextWith(cfg, threads, nil, nil, nil, TickerState{}, nil, now, ContextOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"lease: app-ask at 8 until ",
+		"(expires in 1h42m), then 4",
+		"budget (rolling 1h): dispatches 4/5 left (next in 45m) · steps 20/hr per bead · applies 3/hr per bead",
+		"verifier: 22m/run (max 3 rounds)",
+		"delegation waits: " + dlg.ID + " (app-ask, queued) deadline 12m",
+		"  clocks: lease L8 expires in 1h42m · delegation " + dlg.ID + " deadline 12m · budget steps 19/20 left/hr (next in 50m), applies 2/3 left/hr (next in 50m)",
+	} {
+		if !strings.Contains(fullText, want) {
+			t.Errorf("full context missing %q:\n%s", want, fullText)
+		}
+	}
+
+	compactText, err := renderContextWith(cfg, threads, nil, nil, nil, TickerState{}, nil, now, ContextOptions{Compact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compactText) >= compactContextBudget {
+		t.Fatalf("compact text = %d bytes, want < %d", len(compactText), compactContextBudget)
+	}
+	for _, want := range []string{
+		"clocks: lease L8 app-ask expires in 1h42m · delegation " + dlg.ID + " deadline 12m · dispatches 4/5 left/hr (next in 45m) · verifier 22m/run",
+	} {
+		if !strings.Contains(compactText, want) {
+			t.Errorf("compact context missing %q:\n%s", want, compactText)
+		}
+	}
+
+	fullJSON, err := renderContextWith(cfg, threads, nil, nil, nil, TickerState{}, nil, now, ContextOptions{JSON: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Preserve section parity: clocks live under autonomy, never adding unexpected top-level keys.
+	if gotT, gotJ := presentTextSections(fullText), jsonTopKeys(t, fullJSON); !slices.Equal(gotT, gotJ) {
+		t.Errorf("section parity mismatch: text=%v json=%v", gotT, gotJ)
+	}
+	var parsed struct {
+		Autonomy struct {
+			Leases []contextAutonomyLease `json:"leases"`
+			Clocks *ClockSnapshot         `json:"clocks"`
+		} `json:"autonomy"`
+		Threads []struct {
+			Bead   string `json:"bead"`
+			Clocks string `json:"clocks"`
+		} `json:"threads"`
+	}
+	if err := json.Unmarshal([]byte(fullJSON), &parsed); err != nil {
+		t.Fatalf("unmarshal full JSON: %v", err)
+	}
+	if len(parsed.Autonomy.Leases) != 1 || parsed.Autonomy.Leases[0].Remaining != "1h42m" {
+		t.Errorf("JSON autonomy.leases = %+v, want remaining 1h42m", parsed.Autonomy.Leases)
+	}
+	if parsed.Autonomy.Clocks == nil || parsed.Autonomy.Clocks.Verifier.Timeout != "22m" ||
+		parsed.Autonomy.Clocks.Budget.Dispatches.Remaining == nil || *parsed.Autonomy.Clocks.Budget.Dispatches.Remaining != 4 ||
+		len(parsed.Autonomy.Clocks.Delegations) != 1 || parsed.Autonomy.Clocks.Delegations[0].Remaining != "12m" {
+		t.Errorf("JSON autonomy.clocks = %+v", parsed.Autonomy.Clocks)
+	}
+	for _, th := range parsed.Threads {
+		if th.Bead == "app-ask" && !strings.Contains(th.Clocks, "lease L8 expires in 1h42m") {
+			t.Errorf("app-ask thread clocks = %q", th.Clocks)
+		}
+		if th.Bead == "app-quiet" && th.Clocks != "" {
+			t.Errorf("app-quiet thread should have empty clocks, got %q", th.Clocks)
+		}
+	}
+
+	// Compact JSON caps autonomy.clocks leases/delegations to 2 while compact
+	// text preserves the full remaining count, and large-fleet compact JSON
+	// sheds autonomy.clocks early before starving threads or inbox items.
+	if err := saveAutonomy(autonomyState{
+		Leases: map[string]autonomyLease{
+			"app-1": {Level: 8, Until: now.Add(10 * time.Minute)},
+			"app-2": {Level: 8, Until: now.Add(20 * time.Minute)},
+			"app-3": {Level: 8, Until: now.Add(30 * time.Minute)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dl2 := now.Add(25 * time.Minute)
+	dl3 := now.Add(35 * time.Minute)
+	if _, err := CreateDelegation(DelegationRequest{Goal: "second", Bead: "app-2", Deadline: &dl2}, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateDelegation(DelegationRequest{Goal: "third", Bead: "app-3", Deadline: &dl3}, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	multiText, err := renderContextWith(cfg, threads, nil, nil, nil, TickerState{}, nil, now, ContextOptions{Compact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(multiText, "lease L8 app-1 expires in 10m (+2)") {
+		t.Errorf("compact text did not preserve full lease count (+2):\n%s", multiText)
+	}
+	multiJSON, err := renderContextWith(cfg, threads, nil, nil, nil, TickerState{}, nil, now, ContextOptions{Compact: true, JSON: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var multiParsed struct {
+		Autonomy struct {
+			Clocks *ClockSnapshot `json:"clocks"`
+		} `json:"autonomy"`
+	}
+	if err := json.Unmarshal([]byte(multiJSON), &multiParsed); err != nil {
+		t.Fatalf("unmarshal compact multi JSON: %v", err)
+	}
+	if multiParsed.Autonomy.Clocks == nil || len(multiParsed.Autonomy.Clocks.Leases) != 2 || len(multiParsed.Autonomy.Clocks.Delegations) != 2 {
+		t.Fatalf("compact JSON autonomy.clocks not capped to 2: %+v", multiParsed.Autonomy.Clocks)
+	}
+
+	bigCfg, bigThreads, bigNext, bigReady, bigInbox, _ := largeFleetFixture(t, 15, 120)
+	bigJS, err := renderContextWith(bigCfg, bigThreads, bigNext, bigReady, bigInbox, TickerState{}, nil, now, ContextOptions{Compact: true, JSON: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bigJS) >= compactContextBudget {
+		t.Fatalf("large-fleet compact JSON with clocks = %d bytes, want < %d", len(bigJS), compactContextBudget)
+	}
+	var bigParsed struct {
+		Autonomy struct {
+			Clocks *ClockSnapshot `json:"clocks"`
+		} `json:"autonomy"`
+		Inbox []contextInboxItem `json:"inbox"`
+	}
+	if err := json.Unmarshal([]byte(bigJS), &bigParsed); err != nil {
+		t.Fatalf("unmarshal large-fleet compact JSON: %v", err)
+	}
+	if bigParsed.Autonomy.Clocks != nil {
+		t.Errorf("expected large-fleet compact JSON to shed autonomy.clocks early under 4KB budget: %+v", bigParsed.Autonomy.Clocks)
+	}
+}

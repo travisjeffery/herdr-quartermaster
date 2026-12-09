@@ -28,6 +28,23 @@ type piCoordinatorStatus struct {
 	IdleMs    *int64
 }
 
+// coordinatorWakeupClocksHeader builds the compact [quartermaster.clocks]
+// metadata line for coordinator wakeups at now (active lease TTLs, active
+// delegation wait/deadlines, rolling-hour dispatch budget headroom, and
+// verifier time limit).
+func coordinatorWakeupClocksHeader(cfg Config, now time.Time) string {
+	return formatCoordinatorClocksHeader(loadClockSnapshot(cfg, nil, now))
+}
+
+// formatCoordinatorWakeupHeader attaches the compact [quartermaster.clocks]
+// metadata line after line 1 of a coordinator wakeup message, preserving every
+// existing machine-parsed line-1 prefix ([quartermaster.inbox],
+// [quartermaster.delegation], [quartermaster.delegation-recovery],
+// [quartermaster.dialog-answer], etc.) verbatim.
+func formatCoordinatorWakeupHeader(header string, cfg Config, now time.Time) string {
+	return attachClocksHeader(header, coordinatorWakeupClocksHeader(cfg, now))
+}
+
 func piCoordinatorStatusFromResponse(res piResponse) *piCoordinatorStatus {
 	var idleMs *int64
 	if res.IdleMs != nil {
