@@ -69,7 +69,7 @@ func (r *BDBeadsReader) runBD(ctx context.Context, args ...string) ([]byte, erro
 
 // Fingerprint captures the observable integrity fingerprint of BeadsDir.
 func (r *BDBeadsReader) Fingerprint(_ context.Context) (BeadsFingerprint, error) {
-	return CaptureBeadsDirFingerprint(r.BeadsDir, "")
+	return CaptureBeadsDirFingerprint(r.BeadsDir, "", "")
 }
 
 // Read loads all tasks (including closed), ready task IDs, and memories via

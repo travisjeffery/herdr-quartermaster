@@ -85,10 +85,11 @@ type FileDigest struct {
 
 // BeadsFingerprint captures the integrity fingerprint of the legacy Dolt/Beads store.
 type BeadsFingerprint struct {
-	BeadsDir string       `json:"beads_dir,omitempty"`
-	DoltHead string       `json:"dolt_head,omitempty"`
-	Files    []FileDigest `json:"files,omitempty"`
-	Digest   string       `json:"digest"`
+	BeadsDir    string       `json:"beads_dir,omitempty"`
+	DoltHead    string       `json:"dolt_head,omitempty"`
+	DoltWorking string       `json:"dolt_working,omitempty"`
+	Files       []FileDigest `json:"files,omitempty"`
+	Digest      string       `json:"digest"`
 }
 
 // StateFingerprint captures the integrity fingerprint of the legacy state dir.

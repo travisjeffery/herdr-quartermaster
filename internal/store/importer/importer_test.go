@@ -132,7 +132,7 @@ func startSharedCluster(initdb, pgCtl, psql string) (*sharedCluster, error) {
 		Database:               dbName,
 		ExpectedInstallationID: installID,
 		ExpectedPGData:         pgData,
-		AllowEmptyIdentity:     true,
+		AllowEmptyIdentity:     false,
 	})
 	if err != nil {
 		_ = exec.Command(pgCtl, "-D", pgData, "-m", "fast", "-w", "stop").Run()
@@ -178,7 +178,7 @@ func (c *sharedCluster) openRole(t *testing.T, role string) *postgres.DB {
 		Role:                   role,
 		ExpectedInstallationID: c.installationID,
 		ExpectedPGData:         c.pgData,
-		AllowEmptyIdentity:     true,
+		AllowEmptyIdentity:     false,
 	})
 	if err != nil {
 		t.Fatalf("open role %q: %v", role, err)
@@ -219,13 +219,14 @@ func (c *sharedCluster) reset(t *testing.T) {
 
 // fixtureBeadsReader supplies deterministic BeadsData + real beadsDir fingerprinting.
 type fixtureBeadsReader struct {
-	beadsDir string
-	doltHead string
-	data     importer.BeadsData
+	beadsDir    string
+	doltHead    string
+	doltWorking string
+	data        importer.BeadsData
 }
 
 func (f *fixtureBeadsReader) Fingerprint(_ context.Context) (importer.BeadsFingerprint, error) {
-	return importer.CaptureBeadsDirFingerprint(f.beadsDir, f.doltHead)
+	return importer.CaptureBeadsDirFingerprint(f.beadsDir, f.doltHead, f.doltWorking)
 }
 
 func (f *fixtureBeadsReader) Read(_ context.Context) (importer.BeadsData, error) {
@@ -1509,6 +1510,34 @@ func TestImportMidImportMutationAbortsWithZeroPartialWrites(t *testing.T) {
 			t.Fatalf("mid-import abort left %d store_import_runs rows", n)
 		}
 	})
+
+	t.Run("dolt working-set hash mutated mid-import with unchanged HEAD", func(t *testing.T) {
+		testCluster.reset(t)
+		fx := buildFullLegacyFixture(t)
+		fx.reader.doltWorking = "work-initial-111"
+		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromBeads:      fx.beadsDir,
+			FromState:      fx.stateDir,
+			InstallationID: fx.installationID,
+			ExpectedPGData: testCluster.pgData,
+			BeadsReader:    fx.reader,
+			Now:            func() time.Time { return fx.now },
+			BeforeCommitHook: func(context.Context) error {
+				fx.reader.doltWorking = "work-mutated-222"
+				return nil
+			},
+		})
+		if !errors.Is(err, importer.ErrSourceMutated) {
+			t.Fatalf("mid-import working-set mutation err = %v, want ErrSourceMutated", err)
+		}
+		var n int
+		if err := testCluster.adminDB.Pool().QueryRow(ctx, `SELECT count(*) FROM qm_core.tasks`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("mid-import working-set abort left %d partial task rows", n)
+		}
+	})
 }
 
 func TestImportKeyHygieneRefusesSecretsInsidePGDATA(t *testing.T) {
@@ -1586,7 +1615,7 @@ func TestImportDryRunOnUnmigratedDatabaseZeroWrites(t *testing.T) {
 		Database:               unmigratedDBName,
 		ExpectedInstallationID: testCluster.installationID,
 		ExpectedPGData:         testCluster.pgData,
-		AllowEmptyIdentity:     true,
+		AllowEmptyIdentity:     false,
 	})
 	if err != nil {
 		t.Fatalf("open unmigrated db: %v", err)
@@ -1766,4 +1795,596 @@ func TestExportLegacyRollbackDeltaAndReplayScript(t *testing.T) {
 	if allRep.SinceSource != "all" || allRep.TaskCount != len(fx.reader.data.Tasks)+1 || allRep.MemoryCount != len(fx.reader.data.Memories)+1 {
 		t.Fatalf("unexpected --all export counts: %+v", allRep)
 	}
+}
+
+func TestImportParentCycleTopologicalBreaking(t *testing.T) {
+	testCluster.reset(t)
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	reader := &fixtureBeadsReader{
+		beadsDir: t.TempDir(),
+		doltHead: "head-cycles",
+		data: importer.BeadsData{
+			BackendMode: "fixture",
+			Tasks: []store.Task{
+				// 2-node parent cycle: cycle-a <-> cycle-b
+				{ID: "cycle-a", Title: "Cycle A", Status: store.StatusOpen, Priority: 1, Type: "task", Parent: "cycle-b", CreatedAt: now, UpdatedAt: now},
+				{ID: "cycle-b", Title: "Cycle B", Status: store.StatusOpen, Priority: 1, Type: "task", Parent: "cycle-a", CreatedAt: now, UpdatedAt: now},
+				// 3-node parent cycle: tri-a -> tri-b -> tri-c -> tri-a
+				{ID: "tri-a", Title: "Tri A", Status: store.StatusOpen, Priority: 2, Type: "task", Parent: "tri-b", CreatedAt: now, UpdatedAt: now},
+				{ID: "tri-b", Title: "Tri B", Status: store.StatusOpen, Priority: 2, Type: "task", Parent: "tri-c", CreatedAt: now, UpdatedAt: now},
+				{ID: "tri-c", Title: "Tri C", Status: store.StatusOpen, Priority: 2, Type: "task", Parent: "tri-a", CreatedAt: now, UpdatedAt: now},
+			},
+			ReadyIDs: []string{"cycle-a", "cycle-b", "tri-a", "tri-b", "tri-c"},
+		},
+	}
+
+	rep, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+		FromBeads:      reader.beadsDir,
+		FromState:      t.TempDir(),
+		FromSnapshot:   true,
+		InstallationID: testCluster.installationID,
+		ExpectedPGData: testCluster.pgData,
+		BeadsReader:    reader,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Import with parent cycles failed: %v", err)
+	}
+	if !rep.OK || !rep.Verified || !rep.Committed || rep.TableCounts["tasks"] != 5 {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+
+	// Verify both cycles were broken on the back-edge and reported in DanglingReferences.
+	var cycleRefs []string
+	for _, d := range rep.DanglingReferences {
+		if d.Disposition == "nulled_parent_cycle" {
+			cycleRefs = append(cycleRefs, d.RecordID+"->"+d.MissingID)
+		}
+	}
+	if !slices.Equal(cycleRefs, []string{"cycle-b->cycle-a", "tri-c->tri-a"}) {
+		t.Fatalf("nulled_parent_cycle refs = %v, want [cycle-b->cycle-a tri-c->tri-a]", cycleRefs)
+	}
+
+	// Confirm non-cyclic links persisted cleanly in qm_core.tasks.
+	gotParent := map[string]string{}
+	rows, err := testCluster.adminDB.Pool().Query(ctx, `SELECT id, COALESCE(parent_id, '') FROM qm_core.tasks`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, par string
+		if err := rows.Scan(&id, &par); err != nil {
+			t.Fatal(err)
+		}
+		gotParent[id] = par
+	}
+	wantParent := map[string]string{
+		"cycle-a": "cycle-b",
+		"cycle-b": "",
+		"tri-a":   "tri-b",
+		"tri-b":   "tri-c",
+		"tri-c":   "",
+	}
+	for id, want := range wantParent {
+		if gotParent[id] != want {
+			t.Errorf("task %s parent_id = %q, want %q", id, gotParent[id], want)
+		}
+	}
+}
+
+func TestImportStoreIdentityConflictFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	seedIdentity := func(t *testing.T, id, lineage string, epoch int64) {
+		t.Helper()
+		testCluster.reset(t)
+		if _, err := testCluster.adminDB.Pool().Exec(ctx, `
+			INSERT INTO qm_core.store_identity (id, installation_id, history_lineage, schema_epoch)
+			VALUES (1, $1, $2, $3)`, id, lineage, epoch); err != nil {
+			t.Fatalf("seed store_identity: %v", err)
+		}
+	}
+
+	makeAuthReader := func(instID, lineage string) *fixtureBeadsReader {
+		snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+			InstallationID:    instID,
+			HistoryLineage:    lineage,
+			Epoch:             1,
+			Mode:              waitauthority.AuthorityGradeAuthoritativeV2,
+			MinVersion:        1,
+			FenceTerm:         1,
+			CommitPos:         0,
+			Barrier:           waitauthority.BarrierActive,
+			ContinuityProved:  true,
+			LastTimeHighWater: now,
+		})
+		return &fixtureBeadsReader{
+			beadsDir: t.TempDir(),
+			data: importer.BeadsData{
+				BackendMode: "fixture",
+				Authority:   &importer.AuthorityData{Snapshot: snap},
+			},
+		}
+	}
+
+	t.Run("explicit installation_id disagrees with existing store_identity", func(t *testing.T) {
+		seedIdentity(t, "qm-existing", "lin-existing", 1)
+		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromState:      t.TempDir(),
+			FromSnapshot:   true,
+			InstallationID: "qm-different",
+			ExpectedPGData: testCluster.pgData,
+			Now:            func() time.Time { return now },
+		})
+		if !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("err = %v, want store.ErrConflict", err)
+		}
+		var epoch int64
+		if err := testCluster.adminDB.Pool().QueryRow(ctx, `SELECT schema_epoch FROM qm_core.store_identity WHERE id = 1`).Scan(&epoch); err != nil || epoch != 1 {
+			t.Fatalf("store_identity mutated on conflict: epoch=%d err=%v", epoch, err)
+		}
+	})
+
+	t.Run("explicit history_lineage disagrees with existing store_identity", func(t *testing.T) {
+		seedIdentity(t, "qm-existing", "lin-existing", 1)
+		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromState:      t.TempDir(),
+			FromSnapshot:   true,
+			InstallationID: "qm-existing",
+			HistoryLineage: "lin-different",
+			ExpectedPGData: testCluster.pgData,
+			Now:            func() time.Time { return now },
+		})
+		if !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("err = %v, want store.ErrConflict", err)
+		}
+	})
+
+	t.Run("authority snapshot installation_id disagrees with existing store_identity", func(t *testing.T) {
+		seedIdentity(t, "qm-existing", "lin-existing", 1)
+		r := makeAuthReader("qm-auth-other", "lin-existing")
+		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromBeads:      r.beadsDir,
+			FromState:      t.TempDir(),
+			FromSnapshot:   true,
+			ExpectedPGData: testCluster.pgData,
+			BeadsReader:    r,
+			Now:            func() time.Time { return now },
+		})
+		if !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("err = %v, want store.ErrConflict", err)
+		}
+	})
+
+	t.Run("authority snapshot history_lineage disagrees with existing store_identity", func(t *testing.T) {
+		seedIdentity(t, "qm-existing", "lin-existing", 1)
+		r := makeAuthReader("qm-existing", "lin-auth-other")
+		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromBeads:      r.beadsDir,
+			FromState:      t.TempDir(),
+			FromSnapshot:   true,
+			ExpectedPGData: testCluster.pgData,
+			BeadsReader:    r,
+			Now:            func() time.Time { return now },
+		})
+		if !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("err = %v, want store.ErrConflict", err)
+		}
+	})
+
+	t.Run("explicit option disagrees with authority snapshot on empty store_identity", func(t *testing.T) {
+		testCluster.reset(t)
+		r := makeAuthReader("qm-auth", "lin-auth")
+		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromBeads:      r.beadsDir,
+			FromState:      t.TempDir(),
+			FromSnapshot:   true,
+			InstallationID: "qm-opt-other",
+			ExpectedPGData: testCluster.pgData,
+			BeadsReader:    r,
+			Now:            func() time.Time { return now },
+		})
+		if !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("err = %v, want store.ErrConflict", err)
+		}
+	})
+
+	t.Run("matching identity bumps schema_epoch cleanly", func(t *testing.T) {
+		seedIdentity(t, "qm-existing", "lin-existing", 3)
+		r := makeAuthReader("qm-existing", "lin-existing")
+		rep, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromBeads:      r.beadsDir,
+			FromState:      t.TempDir(),
+			FromSnapshot:   true,
+			InstallationID: "qm-existing",
+			HistoryLineage: "lin-existing",
+			ExpectedPGData: testCluster.pgData,
+			BeadsReader:    r,
+			Now:            func() time.Time { return now },
+		})
+		if err != nil || !rep.Committed || rep.SchemaEpoch != 4 {
+			t.Fatalf("matching identity import failed: err=%v rep=%+v", err, rep)
+		}
+	})
+}
+
+func TestImportPrunedEventLogAdvancesSequenceToFloor(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name      string
+		floorSeq  int64
+		latestSeq int64
+		wantNext  int64
+	}{
+		{name: "floor_50_empty_log", floorSeq: 50, latestSeq: 49, wantNext: 50},
+		{name: "floor_50_latest_65_empty_log", floorSeq: 50, latestSeq: 65, wantNext: 66},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testCluster.reset(t)
+			stateDir := t.TempDir()
+			evDir := filepath.Join(stateDir, "events")
+			if err := os.MkdirAll(evDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			metaBytes, err := json.Marshal(store.EventLogMeta{
+				V:         store.ProtocolVersion,
+				Lineage:   "lin-pruned",
+				Epoch:     "ep-pruned-old",
+				FloorSeq:  tc.floorSeq,
+				LatestSeq: tc.latestSeq,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(evDir, "meta.json"), metaBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Empty log.jsonl (0 retained rows after pruning).
+			if err := os.WriteFile(filepath.Join(evDir, "log.jsonl"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cursorKey := filepath.Join(evDir, "cursor.key")
+			if err := os.WriteFile(cursorKey, make([]byte, 32), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			rep, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+				FromState:      stateDir,
+				FromSnapshot:   true,
+				InstallationID: testCluster.installationID,
+				ExpectedPGData: testCluster.pgData,
+				CursorKeyPath:  cursorKey,
+				Now:            func() time.Time { return now },
+			})
+			if err != nil || !rep.OK || !rep.Verified || !rep.Committed {
+				t.Fatalf("pruned event log import failed: err=%v rep=%+v", err, rep)
+			}
+			if rep.EventLogEpoch == "" || rep.EventLogEpoch == "ep-pruned-old" {
+				t.Fatalf("event epoch not rotated: %q", rep.EventLogEpoch)
+			}
+
+			// Verify --verify-only passes on the pruned event log too.
+			vrep, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+				FromState:      stateDir,
+				VerifyOnly:     true,
+				InstallationID: testCluster.installationID,
+				ExpectedPGData: testCluster.pgData,
+				CursorKeyPath:  cursorKey,
+				Now:            func() time.Time { return now },
+			})
+			if err != nil || !vrep.OK || !vrep.Verified {
+				t.Fatalf("verify-only on pruned event log failed: err=%v rep=%+v", err, vrep)
+			}
+
+			// Appending the very next event via real Postgres EventStore must receive
+			// seq == wantNext (>= floor_seq) and be visible via Poll / Bounds!
+			appDB := testCluster.openRole(t, postgres.RoleApp)
+			es, err := postgres.NewEventStore(appDB, postgres.EventStoreConfig{CursorKeyPath: cursorKey})
+			if err != nil {
+				t.Fatalf("NewEventStore: %v", err)
+			}
+			defer es.Close()
+
+			appended, err := es.Append(ctx, store.ProtocolEvent{
+				Kind:     store.EventKindRunCreated,
+				Audience: []string{"desk"},
+				Text:     "first post-prune event",
+			})
+			if err != nil {
+				t.Fatalf("EventStore.Append after pruned import: %v", err)
+			}
+			if appended.Seq != tc.wantNext {
+				t.Fatalf("post-prune appended seq = %d, want %d (must stay >= floor_seq %d)", appended.Seq, tc.wantNext, tc.floorSeq)
+			}
+			page, err := es.Poll(ctx, store.EventPollRequest{Since: tc.wantNext - 1, Limit: 10})
+			if err != nil {
+				t.Fatalf("EventStore.Poll: %v", err)
+			}
+			if len(page.Events) != 1 || page.Events[0].Seq != tc.wantNext {
+				t.Fatalf("Poll after pruned import returned %+v, want single event seq=%d", page.Events, tc.wantNext)
+			}
+		})
+	}
+}
+
+func TestExportLegacyReplayOrderingAndFlagEscaping(t *testing.T) {
+	testCluster.reset(t)
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// Insert tasks where child ("a-child") sorts BEFORE parent ("z-parent") and
+	// dependent ("a-dependent") sorts BEFORE blocker ("z-blocker"), plus a note
+	// beginning with '-' that would be parsed as a CLI flag without `--`.
+	if _, err := testCluster.adminDB.Pool().Exec(ctx, `
+		DO $$
+		BEGIN
+			SET LOCAL ROLE qm_authority;
+			INSERT INTO qm_core.tasks (id, title, status, priority, issue_type, parent_id, created_at, updated_at)
+			VALUES
+				('z-parent', 'Parent task', 'open', 1, 'epic', NULL, now(), now()),
+				('a-child', 'Child task', 'open', 1, 'task', 'z-parent', now(), now()),
+				('z-blocker', 'Blocker task', 'open', 1, 'task', NULL, now(), now()),
+				('a-dependent', 'Dependent task', 'open', 2, 'task', NULL, now(), now());
+			INSERT INTO qm_core.task_dependencies (task_id, depends_on_task_id, dep_type, created_at)
+			VALUES ('a-dependent', 'z-blocker', 'blocks', now());
+			INSERT INTO qm_core.task_notes (task_id, seq, actor, body, created_at)
+			VALUES ('a-child', 1, 'worker', '- leading dash note --help', now());
+		END
+		$$;`); err != nil {
+		t.Fatalf("seed export ordering fixture: %v", err)
+	}
+
+	outDir := filepath.Join(t.TempDir(), "ordered-export")
+	expRep, err := importer.ExportLegacy(ctx, testCluster.adminDB, importer.ExportOptions{
+		OutDir: outDir,
+		All:    true,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil || !expRep.OK || expRep.TaskCount != 4 || expRep.DepCount != 1 || expRep.NoteCount != 1 {
+		t.Fatalf("ExportLegacy failed: err=%v rep=%+v", err, expRep)
+	}
+
+	replayRaw, err := os.ReadFile(filepath.Join(outDir, "replay.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayStr := string(replayRaw)
+
+	idxParent := strings.Index(replayStr, "bd create --id z-parent")
+	idxChild := strings.Index(replayStr, "bd create --id a-child")
+	idxDepTask := strings.Index(replayStr, "bd create --id a-dependent")
+	idxBlocker := strings.Index(replayStr, "bd create --id z-blocker")
+	idxDepAdd := strings.Index(replayStr, "bd dep add a-dependent z-blocker")
+	if idxParent < 0 || idxChild < 0 || idxParent >= idxChild {
+		t.Fatalf("replay.sh must emit parent z-parent before child a-child:\n%s", replayStr)
+	}
+	if idxDepTask < 0 || idxBlocker < 0 || idxDepAdd < 0 || idxDepAdd <= idxDepTask || idxDepAdd <= idxBlocker {
+		t.Fatalf("replay.sh must emit bd dep add in second pass after all tasks exist:\n%s", replayStr)
+	}
+	if !strings.Contains(replayStr, "bd note a-child -- '- leading dash note --help'") {
+		t.Fatalf("replay.sh must emit '--' before note body:\n%s", replayStr)
+	}
+
+	// Execute replay.sh under bash with a strict stub `bd` that enforces:
+	//  - --parent target must already exist
+	//  - `bd dep add` source and target must both already exist
+	//  - `bd note` must pass `--` before any note starting with '-'
+	stubDir := t.TempDir()
+	stateFile := filepath.Join(stubDir, "created.txt")
+	notesFile := filepath.Join(stubDir, "notes.txt")
+	depsFile := filepath.Join(stubDir, "deps.txt")
+	bdStub := "#!/usr/bin/env bash\n" +
+		"set -euo pipefail\n" +
+		"STATE=" + strconv.Quote(stateFile) + "\n" +
+		"NOTES=" + strconv.Quote(notesFile) + "\n" +
+		"DEPS=" + strconv.Quote(depsFile) + "\n" +
+		"touch \"$STATE\" \"$NOTES\" \"$DEPS\"\n" +
+		"cmd=\"$1\"; shift\n" +
+		"case \"$cmd\" in\n" +
+		"  show) grep -Fxq \"$1\" \"$STATE\" ;;\n" +
+		"  create)\n" +
+		"    id=\"\"; parent=\"\"\n" +
+		"    while [[ $# -gt 0 ]]; do\n" +
+		"      case \"$1\" in\n" +
+		"        --id) id=\"$2\"; shift 2 ;;\n" +
+		"        --parent) parent=\"$2\"; shift 2 ;;\n" +
+		"        *) shift ;;\n" +
+		"      esac\n" +
+		"    done\n" +
+		"    if [[ -n \"$parent\" ]] && ! grep -Fxq \"$parent\" \"$STATE\"; then\n" +
+		"      echo \"missing parent $parent before creating $id\" >&2; exit 10\n" +
+		"    fi\n" +
+		"    echo \"$id\" >> \"$STATE\"\n" +
+		"    ;;\n" +
+		"  dep)\n" +
+		"    shift # add\n" +
+		"    src=\"$1\"; dst=\"$2\"\n" +
+		"    grep -Fxq \"$src\" \"$STATE\" || { echo \"missing dep src $src\" >&2; exit 11; }\n" +
+		"    grep -Fxq \"$dst\" \"$STATE\" || { echo \"missing dep dst $dst\" >&2; exit 12; }\n" +
+		"    echo \"$src->$dst\" >> \"$DEPS\"\n" +
+		"    ;;\n" +
+		"  note)\n" +
+		"    id=\"$1\"; shift\n" +
+		"    grep -Fxq \"$id\" \"$STATE\" || { echo \"missing note task $id\" >&2; exit 13; }\n" +
+		"    if [[ \"$1\" == \"--\" ]]; then shift; elif [[ \"$1\" == -* ]]; then echo \"unescaped flag in bd note: $1\" >&2; exit 14; fi\n" +
+		"    echo \"$id:$1\" >> \"$NOTES\"\n" +
+		"    ;;\n" +
+		"  *)\n" +
+		"    echo \"unexpected bd cmd: $cmd $*\" >&2; exit 15 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(stubDir, "bd"), []byte(bdStub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, "bash", filepath.Join(outDir, "replay.sh"))
+	cmd.Env = append(os.Environ(), "PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("executing replay.sh failed: %v\noutput: %s\nscript:\n%s", err, string(out), replayStr)
+	}
+	gotNotes, _ := os.ReadFile(notesFile)
+	if !strings.Contains(string(gotNotes), "a-child:- leading dash note --help") {
+		t.Fatalf("replayed notes = %q, missing leading-dash note", string(gotNotes))
+	}
+	gotDeps, _ := os.ReadFile(depsFile)
+	if !strings.Contains(string(gotDeps), "a-dependent->z-blocker") {
+		t.Fatalf("replayed deps = %q, missing a-dependent->z-blocker", string(gotDeps))
+	}
+}
+
+func TestImportReviewLoopResetDropsPreResetRoundTwo(t *testing.T) {
+	testCluster.reset(t)
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	stateDir := t.TempDir()
+
+	leg, err := legacy.Open(legacy.Config{StateDir: stateDir, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shaA := strings.Repeat("1", 40)
+	shaB := strings.Repeat("2", 40)
+	shaC := strings.Repeat("3", 40)
+	// Loop ran round 1 (shaA), round 2 (shaB), then reset back to round 1 (shaC, CurrentRound=1).
+	if err := leg.Reviews().Save(ctx, store.ReviewLoopState{
+		Version:      store.ReviewLoopSchemaVersion,
+		Bead:         "rev-task",
+		State:        store.ReviewStatePending,
+		CurrentRound: 1,
+		LastHeadSHA:  shaC,
+		UpdatedAt:    now,
+		Rounds: []store.ReviewRound{
+			{Round: 1, HeadSHA: shaA, RequestedAt: now.Add(-2 * time.Hour), Verdict: store.ReviewVerdictCannotMerge},
+			{Round: 2, HeadSHA: shaB, RequestedAt: now.Add(-1 * time.Hour), Verdict: store.ReviewVerdictCannotMerge},
+			{Round: 1, HeadSHA: shaC, RequestedAt: now, Verdict: ""},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = leg.Close()
+
+	reader := &fixtureBeadsReader{
+		beadsDir: t.TempDir(),
+		data: importer.BeadsData{
+			BackendMode: "fixture",
+			Tasks:       []store.Task{{ID: "rev-task", Title: "Review task", Status: store.StatusInProgress, Priority: 1, Type: "task", CreatedAt: now, UpdatedAt: now}},
+		},
+	}
+
+	rep, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+		FromBeads:      reader.beadsDir,
+		FromState:      stateDir,
+		FromSnapshot:   true,
+		InstallationID: testCluster.installationID,
+		ExpectedPGData: testCluster.pgData,
+		BeadsReader:    reader,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil || !rep.OK || !rep.Verified || !rep.Committed {
+		t.Fatalf("import failed: err=%v rep=%+v", err, rep)
+	}
+	if rep.TableCounts["review_rounds"] != 1 {
+		t.Fatalf("review_rounds count = %d, want 1 (stale pre-reset round 2 must be dropped)", rep.TableCounts["review_rounds"])
+	}
+	if len(rep.DedupedReviewRounds) != 2 {
+		t.Fatalf("DedupedReviewRounds = %+v, want 2 pre-reset entries", rep.DedupedReviewRounds)
+	}
+	var gotRound int
+	var gotSHA string
+	if err := testCluster.adminDB.Pool().QueryRow(ctx, `SELECT round, head_sha FROM qm_core.review_rounds WHERE task_id = 'rev-task'`).Scan(&gotRound, &gotSHA); err != nil {
+		t.Fatal(err)
+	}
+	if gotRound != 1 || gotSHA != shaC {
+		t.Fatalf("imported review round = (round=%d, sha=%s), want (1, %s)", gotRound, gotSHA, shaC)
+	}
+}
+
+func TestImportKeyPermissionsAbsoluteDoltDataDirAndStandaloneNonEmptyChecks(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("VerifyKeyHygiene refuses 0644 and symlinked key files", func(t *testing.T) {
+		stateDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(stateDir, "tap"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tapPath := filepath.Join(stateDir, "tap", "secret")
+		if err := os.WriteFile(tapPath, []byte("world-readable-key"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := importer.VerifyKeyHygiene(importer.Options{FromState: stateDir, ExpectedPGData: testCluster.pgData}, testCluster.pgData); !errors.Is(err, importer.ErrKeyHygiene) {
+			t.Fatalf("0644 tap/secret err = %v, want ErrKeyHygiene", err)
+		}
+		if err := os.Chmod(tapPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(stateDir, "events"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(t.TempDir(), "real.key")
+		if err := os.WriteFile(target, make([]byte, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(stateDir, "events", "cursor.key")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := importer.VerifyKeyHygiene(importer.Options{FromState: stateDir, ExpectedPGData: testCluster.pgData}, testCluster.pgData); !errors.Is(err, importer.ErrKeyHygiene) {
+			t.Fatalf("symlinked cursor.key err = %v, want ErrKeyHygiene", err)
+		}
+	})
+
+	t.Run("CaptureBeadsDirFingerprint tracks absolute dolt_data_dir manifest", func(t *testing.T) {
+		beadsDir := t.TempDir()
+		absDoltDir := t.TempDir()
+		manifestPath := filepath.Join(absDoltDir, "beads_db", ".dolt", "noms", "manifest")
+		if err := os.MkdirAll(filepath.Dir(manifestPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(manifestPath, []byte("v1-manifest"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		metaJSON := fmt.Sprintf(`{"backend":"dolt","dolt_mode":"embedded","dolt_database":"beads_db","dolt_data_dir":%q}`, absDoltDir)
+		if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(metaJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fp1, err := importer.CaptureBeadsDirFingerprint(beadsDir, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(manifestPath, []byte("v2-manifest-mutated"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fp2, err := importer.CaptureBeadsDirFingerprint(beadsDir, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fp1.Digest == fp2.Digest {
+			t.Fatalf("absolute dolt_data_dir manifest mutation was not detected: %s", fp1.Digest)
+		}
+	})
+
+	t.Run("checkTargetEmpty refuses pre-populated standalone operational tables", func(t *testing.T) {
+		testCluster.reset(t)
+		if _, err := testCluster.adminDB.Pool().Exec(ctx, `
+			INSERT INTO qm_core.autonomy_config (id, level, stopped, updated_at)
+			VALUES (1, 3, false, now())`); err != nil {
+			t.Fatalf("seed autonomy_config: %v", err)
+		}
+		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromState:      t.TempDir(),
+			FromSnapshot:   true,
+			InstallationID: testCluster.installationID,
+			ExpectedPGData: testCluster.pgData,
+			Now:            func() time.Time { return now },
+		})
+		if !errors.Is(err, importer.ErrTargetNotEmpty) || !strings.Contains(err.Error(), "qm_core.autonomy_config") {
+			t.Fatalf("pre-populated autonomy_config err = %v, want ErrTargetNotEmpty naming qm_core.autonomy_config", err)
+		}
+	})
 }

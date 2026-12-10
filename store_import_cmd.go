@@ -67,9 +67,11 @@ func storeImportCmd(e storeOpsEnv, args []string) error {
 	installID := strings.TrimSpace(*installIDFlag)
 	if installID == "" {
 		installID = expectedID
+	} else if expectedID != "" && installID != expectedID {
+		return emitStoreImportError(e.Stdout, *asJSON, fmt.Errorf("%w: --installation-id %q conflicts with cluster metadata installation_id %q", store.ErrConflict, installID, expectedID))
 	}
 
-	db, err := openImportPostgresDB(e.Ctx, paths, expectedID, strings.TrimSpace(*userFlag), *verifyOnly)
+	db, err := openImportPostgresDB(e.Ctx, paths, installID, strings.TrimSpace(*userFlag), *verifyOnly)
 	if err != nil {
 		return emitStoreImportError(e.Stdout, *asJSON, err)
 	}
@@ -285,7 +287,7 @@ func openImportPostgresDB(ctx context.Context, paths storePaths, expectedID, rol
 		ExpectedInstallationID: expectedID,
 		ExpectedPGData:         paths.PGData,
 		RequireIdentityTable:   requireIdentity,
-		AllowEmptyIdentity:     !requireIdentity,
+		AllowEmptyIdentity:     false,
 	})
 }
 
@@ -360,7 +362,18 @@ func (r *doltServerBeadsReader) Fingerprint(ctx context.Context) (importer.Beads
 	if head == "" {
 		return importer.BeadsFingerprint{}, fmt.Errorf("%w: dolt_hashof('HEAD') returned empty commit hash", store.ErrUnavailable)
 	}
-	return importer.CaptureBeadsDirFingerprint(r.beadsDir, head)
+	wrows, err := conn.query("SHOW VARIABLES WHERE Variable_name = CONCAT(database(), '_working')")
+	if err != nil {
+		return importer.BeadsFingerprint{}, fmt.Errorf("query dolt working-set hash: %w", err)
+	}
+	working := ""
+	if len(wrows) > 0 && len(wrows[0]) >= 2 && wrows[0][1].valid {
+		working = strings.TrimSpace(wrows[0][1].val)
+	}
+	if working == "" {
+		return importer.BeadsFingerprint{}, fmt.Errorf("%w: dolt working-set hash variable returned empty", store.ErrUnavailable)
+	}
+	return importer.CaptureBeadsDirFingerprint(r.beadsDir, head, working)
 }
 
 func (r *doltServerBeadsReader) Read(ctx context.Context) (importer.BeadsData, error) {
@@ -372,11 +385,13 @@ func (r *doltServerBeadsReader) Read(ctx context.Context) (importer.BeadsData, e
 
 	// Discover optional extended issue columns so older schemas never error.
 	cols := map[string]bool{}
-	if colRows, cerr := conn.query("SHOW COLUMNS FROM issues"); cerr == nil {
-		for _, cr := range colRows {
-			if len(cr) > 0 && cr[0].valid {
-				cols[strings.ToLower(strings.TrimSpace(cr[0].val))] = true
-			}
+	colRows, err := conn.query("SHOW COLUMNS FROM issues")
+	if err != nil {
+		return importer.BeadsData{}, fmt.Errorf("query dolt issues columns: %w", err)
+	}
+	for _, cr := range colRows {
+		if len(cr) > 0 && cr[0].valid {
+			cols[strings.ToLower(strings.TrimSpace(cr[0].val))] = true
 		}
 	}
 	optCol := func(name, fallback string) string {
@@ -435,68 +450,76 @@ func (r *doltServerBeadsReader) Read(ctx context.Context) (importer.BeadsData, e
 		tasks = append(tasks, t)
 	}
 
-	if lblRows, lerr := conn.query("SELECT issue_id, label FROM labels ORDER BY issue_id, label"); lerr == nil {
-		for _, lr := range lblRows {
-			if len(lr) >= 2 && lr[1].valid {
-				if idx, ok := idxByID[lr[0].val]; ok {
-					tasks[idx].Labels = append(tasks[idx].Labels, lr[1].val)
-				}
+	lblRows, err := conn.query("SELECT issue_id, label FROM labels ORDER BY issue_id, label")
+	if err != nil {
+		return importer.BeadsData{}, fmt.Errorf("query dolt labels: %w", err)
+	}
+	for _, lr := range lblRows {
+		if len(lr) >= 2 && lr[1].valid {
+			if idx, ok := idxByID[lr[0].val]; ok {
+				tasks[idx].Labels = append(tasks[idx].Labels, lr[1].val)
 			}
 		}
 	}
 
-	if depRows, derr := conn.query("SELECT issue_id, type, COALESCE(depends_on_issue_id, ''), COALESCE(depends_on_wisp_id, ''), COALESCE(depends_on_external, '') FROM dependencies ORDER BY issue_id, id"); derr == nil {
-		for _, dr := range depRows {
-			if len(dr) < 5 {
-				continue
-			}
-			idx, ok := idxByID[dr[0].val]
-			if !ok {
-				continue
-			}
-			depType := dr[1].val
-			depID := dr[2].val
-			isExt := false
-			if depID == "" {
-				depID = dr[3].val
-			}
-			if depID == "" && dr[4].val != "" {
-				depID = dr[4].val
-				isExt = true
-			}
-			if depID == "" {
-				continue
-			}
-			tasks[idx].Dependencies = append(tasks[idx].Dependencies, store.Dependency{
-				DependsOn:  depID,
-				Type:       depType,
-				IsExternal: isExt,
-			})
-			if depType == store.DepParentChild && tasks[idx].Parent == "" && !isExt {
-				tasks[idx].Parent = depID
-			}
+	depRows, err := conn.query("SELECT issue_id, type, COALESCE(depends_on_issue_id, ''), COALESCE(depends_on_wisp_id, ''), COALESCE(depends_on_external, '') FROM dependencies ORDER BY issue_id, id")
+	if err != nil {
+		return importer.BeadsData{}, fmt.Errorf("query dolt dependencies: %w", err)
+	}
+	for _, dr := range depRows {
+		if len(dr) < 5 {
+			continue
+		}
+		idx, ok := idxByID[dr[0].val]
+		if !ok {
+			continue
+		}
+		depType := dr[1].val
+		depID := dr[2].val
+		isExt := false
+		if depID == "" {
+			depID = dr[3].val
+		}
+		if depID == "" && dr[4].val != "" {
+			depID = dr[4].val
+			isExt = true
+		}
+		if depID == "" {
+			continue
+		}
+		tasks[idx].Dependencies = append(tasks[idx].Dependencies, store.Dependency{
+			DependsOn:  depID,
+			Type:       depType,
+			IsExternal: isExt,
+		})
+		if depType == store.DepParentChild && tasks[idx].Parent == "" && !isExt {
+			tasks[idx].Parent = depID
 		}
 	}
 
 	var readyIDs []string
-	if readyRows, rerr := conn.query("SELECT id FROM ready_issues WHERE status = 'open' AND (is_template = 0 OR is_template IS NULL) AND (pinned = 0 OR pinned IS NULL) ORDER BY priority ASC, created_at ASC, id ASC"); rerr == nil {
-		for _, rr := range readyRows {
-			if len(rr) > 0 && rr[0].valid && rr[0].val != "" {
-				readyIDs = append(readyIDs, rr[0].val)
-			}
+	readyRows, err := conn.query("SELECT id FROM ready_issues WHERE status = 'open' AND (is_template = 0 OR is_template IS NULL) AND (pinned = 0 OR pinned IS NULL) ORDER BY priority ASC, created_at ASC, id ASC")
+	if err != nil {
+		return importer.BeadsData{}, fmt.Errorf("query dolt ready_issues: %w", err)
+	}
+	for _, rr := range readyRows {
+		if len(rr) > 0 && rr[0].valid && rr[0].val != "" {
+			readyIDs = append(readyIDs, rr[0].val)
 		}
 	}
 
 	var memories []store.Memory
-	if memRows, merr := conn.query("SELECT `key`, value FROM config WHERE `key` LIKE 'kv.memory.%' ORDER BY `key` ASC"); merr == nil {
-		for _, mr := range memRows {
-			if len(mr) < 2 || !mr[0].valid {
-				continue
-			}
-			k := strings.TrimPrefix(mr[0].val, "kv.memory.")
-			if k != "" {
-				memories = append(memories, store.Memory{Key: k, Value: mr[1].val})
-			}
+	memRows, err := conn.query("SELECT `key`, value FROM config WHERE `key` LIKE 'kv.memory.%' ORDER BY `key` ASC")
+	if err != nil {
+		return importer.BeadsData{}, fmt.Errorf("query dolt memories: %w", err)
+	}
+	for _, mr := range memRows {
+		if len(mr) < 2 || !mr[0].valid {
+			continue
+		}
+		k := strings.TrimPrefix(mr[0].val, "kv.memory.")
+		if k != "" {
+			memories = append(memories, store.Memory{Key: k, Value: mr[1].val})
 		}
 	}
 
@@ -516,7 +539,10 @@ func (r *doltServerBeadsReader) Read(ctx context.Context) (importer.BeadsData, e
 
 func readDoltAuthorityTables(conn *mysqlConn) (*importer.AuthorityData, error) {
 	tables, err := conn.query("SHOW TABLES LIKE 'wait_authority_state'")
-	if err != nil || len(tables) == 0 {
+	if err != nil {
+		return nil, fmt.Errorf("query dolt wait_authority_state presence: %w", err)
+	}
+	if len(tables) == 0 {
 		return nil, nil
 	}
 	stateRows, err := conn.query("SELECT installation_id, state_json FROM wait_authority_state ORDER BY installation_id ASC")
@@ -539,7 +565,11 @@ func readDoltAuthorityTables(conn *mysqlConn) (*importer.AuthorityData, error) {
 	}
 	auth := &importer.AuthorityData{Snapshot: &snap}
 
-	if ctables, cerr := conn.query("SHOW TABLES LIKE 'wait_authority_commits'"); cerr == nil && len(ctables) > 0 {
+	ctables, err := conn.query("SHOW TABLES LIKE 'wait_authority_commits'")
+	if err != nil {
+		return nil, fmt.Errorf("query dolt wait_authority_commits presence: %w", err)
+	}
+	if len(ctables) > 0 {
 		crows, err := conn.query("SELECT installation_id, commit_pos, fence_term, state_root, committed_at FROM wait_authority_commits WHERE installation_id = " + sqlQuote(snap.Meta.InstallationID) + " ORDER BY commit_pos ASC")
 		if err != nil {
 			return nil, fmt.Errorf("query wait_authority_commits: %w", err)

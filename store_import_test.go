@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,10 +85,18 @@ func TestStoreImportDoltServerReaderMock(t *testing.T) {
 	f := func(s string) mysqlField { return mysqlField{valid: true, val: s} }
 	nullF := mysqlField{}
 
+	var workMu sync.Mutex
+	workingHash := "work111initial"
+
 	srv := startFakeMySQLServer(t, "mysql_native_password", "", true, func(q string) ([]string, [][]mysqlField, string) {
 		switch {
 		case strings.Contains(q, "dolt_hashof"):
 			return []string{"h"}, [][]mysqlField{{f("abc123head")}}, ""
+		case strings.Contains(q, "SHOW VARIABLES") && strings.Contains(q, "_working"):
+			workMu.Lock()
+			wh := workingHash
+			workMu.Unlock()
+			return []string{"Variable_name", "Value"}, [][]mysqlField{{f("demo_working"), f(wh)}}, ""
 		case strings.HasPrefix(q, "SHOW COLUMNS FROM issues"):
 			cols := []string{"id", "title", "notes", "description", "design", "acceptance_criteria",
 				"created_at", "status", "priority", "issue_type", "assignee", "updated_at",
@@ -152,9 +162,22 @@ func TestStoreImportDoltServerReaderMock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fingerprint: %v", err)
 	}
-	if fp.DoltHead != "abc123head" || fp.Digest == "" {
+	if fp.DoltHead != "abc123head" || fp.DoltWorking != "work111initial" || fp.Digest == "" {
 		t.Fatalf("unexpected fingerprint: %+v", fp)
 	}
+	// Mutating only the working-set hash (without changing dolt_hashof('HEAD'))
+	// must change Fingerprint().Digest so uncommitted SQL writes trigger ErrSourceMutated.
+	workMu.Lock()
+	workingHash = "work222uncommitted"
+	workMu.Unlock()
+	fp2, err := r.Fingerprint(ctx)
+	if err != nil {
+		t.Fatalf("Fingerprint after working-set change: %v", err)
+	}
+	if fp2.DoltHead != fp.DoltHead || fp2.DoltWorking != "work222uncommitted" || fp2.Digest == fp.Digest {
+		t.Fatalf("working-set mutation with unchanged HEAD did not alter fingerprint: before=%+v after=%+v", fp, fp2)
+	}
+
 	data, err := r.Read(ctx)
 	if err != nil {
 		t.Fatalf("Read: %v", err)
@@ -387,5 +410,203 @@ func TestStoreImportAndExportLegacyEndToEndCLI(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(exportDir, name)); err != nil {
 			t.Errorf("missing export file %s: %v", name, err)
 		}
+	}
+
+	// 5. Mismatched cluster metadata or conflicting --installation-id must fail closed.
+	wrongCfgDir := t.TempDir()
+	wrongMeta := storeClusterMeta{
+		Version:        1,
+		InstallationID: "qm-other-installation",
+		PGMajor:        fx.bins.Major,
+		PGData:         fx.paths.PGData,
+		Database:       fx.flags.database,
+	}
+	wrongMetaRaw, err := json.Marshal(wrongMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wrongCfgDir, "cluster.json"), wrongMetaRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrongMetaFlags := []string{
+		"--data-dir", fx.flags.dataDir,
+		"--config-dir", wrongCfgDir,
+		"--backup-dir", fx.flags.backupDir,
+		"--socket-dir", fx.flags.socketDir,
+		"--database", fx.flags.database,
+		"--port", strconv.Itoa(fx.flags.port),
+	}
+	if err := storeCmd(storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}},
+		append([]string{"import", "--dry-run", "--from-beads", beadsDir, "--from-state", stateDir, "--from-snapshot"}, wrongMetaFlags...)); !errors.Is(err, postgres.ErrForeignInstance) {
+		t.Fatalf("store import with mismatched cluster.json installation_id err = %v, want ErrForeignInstance", err)
+	}
+	if err := storeCmd(storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}},
+		append([]string{"import", "--installation-id", "qm-wrong-id", "--from-beads", beadsDir, "--from-state", stateDir, "--from-snapshot"}, commonArgs...)); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("store import with conflicting --installation-id err = %v, want ErrConflict", err)
+	}
+}
+
+func TestStoreImportRefusesUnmarkedForeignClusterBeforeMigrate(t *testing.T) {
+	bins := requireLocalPostgres(t)
+	root, err := mkShortTempDir("qmf", storeDefaultPort)
+	if err != nil {
+		t.Fatalf("mkShortTempDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+
+	pgData := filepath.Join(root, "pg")
+	sockDir := filepath.Join(root, "s")
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	// Initialize an ordinary fsync=on, data_checksums=on PostgreSQL cluster with
+	// NO Quartermaster database ownership marker and NO qm_core.store_identity.
+	if out, err := runPGCmd(ctx, nil, bins.InitDB, "-D", pgData, "--auth=peer", "--encoding=UTF8", "--data-checksums", "--no-instructions"); err != nil {
+		t.Fatalf("initdb foreign cluster: %v\n%s", err, string(out))
+	}
+	logFile := filepath.Join(root, "pg.log")
+	opts := "-c listen_addresses='' -c unix_socket_directories=" + pgConfQuote(sockDir) +
+		" -c unix_socket_permissions=0700 -c port=5432 -c fsync=on -c synchronous_commit=on -c full_page_writes=on -c shared_buffers=32MB"
+	if out, err := runPGCmd(ctx, nil, bins.PGCtl, "-D", pgData, "-l", logFile, "-w", "-t", "30", "-o", opts, "start"); err != nil {
+		t.Fatalf("start foreign cluster: %v\n%s", err, string(out))
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stopCancel()
+		_, _ = runPGCmd(stopCtx, nil, bins.PGCtl, "-D", pgData, "-m", "fast", "-w", "-t", "30", "stop")
+	})
+
+	if _, stderr, err := runPGCmdSplit(ctx, nil, "CREATE DATABASE foreign_app;", bins.PSQL,
+		"-h", sockDir, "-p", "5432", "-d", "postgres", "-X", "-v", "ON_ERROR_STOP=1"); err != nil {
+		t.Fatalf("create foreign_app db: %v (%s)", err, strings.TrimSpace(stderr))
+	}
+
+	emptyCfgDir := t.TempDir()
+	foreignArgs := []string{
+		"--pgdata", pgData,
+		"--config-dir", emptyCfgDir,
+		"--backup-dir", t.TempDir(),
+		"--socket-dir", sockDir,
+		"--database", "foreign_app",
+		"--port", "5432",
+	}
+	stateDir := t.TempDir()
+
+	if err := storeCmd(storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}},
+		append([]string{"import", "--dry-run", "--from-state", stateDir, "--from-snapshot"}, foreignArgs...)); !errors.Is(err, postgres.ErrForeignInstance) {
+		t.Fatalf("store import --dry-run on unmarked foreign cluster err = %v, want ErrForeignInstance", err)
+	}
+	if err := storeCmd(storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}},
+		append([]string{"import", "--from-state", stateDir, "--from-snapshot"}, foreignArgs...)); !errors.Is(err, postgres.ErrForeignInstance) {
+		t.Fatalf("store import on unmarked foreign cluster err = %v, want ErrForeignInstance", err)
+	}
+	// Verify db.Migrate did NOT execute against the unmarked foreign database.
+	stdout, stderr, err := runPGCmdSplit(ctx, nil,
+		"SELECT CASE WHEN to_regclass('qm_core.tasks') IS NULL THEN 'clean' ELSE 'migrated' END;",
+		bins.PSQL, "-h", sockDir, "-p", "5432", "-d", "foreign_app", "-X", "-v", "ON_ERROR_STOP=1")
+	if err != nil {
+		t.Fatalf("inspect foreign_app: %v (%s)", err, strings.TrimSpace(stderr))
+	}
+	if !strings.Contains(stdout, "clean") {
+		t.Fatalf("store import leaked migrations into unmarked foreign cluster: %s", stdout)
+	}
+	if err := storeCmd(storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}},
+		append([]string{"export-legacy", "--out", filepath.Join(t.TempDir(), "forbid")}, foreignArgs...)); !errors.Is(err, postgres.ErrForeignInstance) {
+		t.Fatalf("store export-legacy on unmarked foreign cluster err = %v, want ErrForeignInstance", err)
+	}
+}
+
+func TestStoreImportDoltServerReaderPropagatesAllQueryErrors(t *testing.T) {
+	f := func(s string) mysqlField { return mysqlField{valid: true, val: s} }
+	snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+		InstallationID: "qm-err-test",
+		HistoryLineage: "lin-err-test",
+		Epoch:          1,
+		Mode:           waitauthority.AuthorityGradeAuthoritativeV2,
+		MinVersion:     1,
+		FenceTerm:      1,
+		CommitPos:      0,
+		Barrier:        waitauthority.BarrierActive,
+	})
+	snapRaw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	failCases := []struct {
+		name     string
+		match    string
+		callFP   bool
+		wantPart string
+	}{
+		{name: "working_set_fingerprint", match: "SHOW VARIABLES", callFP: true, wantPart: "working-set"},
+		{name: "show_columns", match: "SHOW COLUMNS FROM issues", wantPart: "issues columns"},
+		{name: "labels", match: "FROM labels", wantPart: "labels"},
+		{name: "dependencies", match: "FROM dependencies", wantPart: "dependencies"},
+		{name: "ready_issues", match: "FROM ready_issues", wantPart: "ready_issues"},
+		{name: "memories_config", match: "FROM config", wantPart: "memories"},
+		{name: "wait_authority_state_show", match: "SHOW TABLES LIKE 'wait_authority_state'", wantPart: "wait_authority_state"},
+		{name: "wait_authority_commits_show", match: "SHOW TABLES LIKE 'wait_authority_commits'", wantPart: "wait_authority_commits"},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startFakeMySQLServer(t, "mysql_native_password", "", true, func(q string) ([]string, [][]mysqlField, string) {
+				if strings.Contains(q, tc.match) {
+					return nil, nil, "injected SQL failure for " + tc.name
+				}
+				switch {
+				case strings.Contains(q, "dolt_hashof"):
+					return []string{"h"}, [][]mysqlField{{f("head123")}}, ""
+				case strings.Contains(q, "SHOW VARIABLES"):
+					return []string{"Variable_name", "Value"}, [][]mysqlField{{f("demo_working"), f("work123")}}, ""
+				case strings.HasPrefix(q, "SHOW COLUMNS FROM issues"):
+					return []string{"Field"}, [][]mysqlField{{f("id")}}, ""
+				case strings.Contains(q, "FROM issues ORDER BY id"):
+					return []string{"id", "title", "notes", "description", "design", "acceptance_criteria",
+						"created_at", "status", "priority", "issue_type", "assignee", "updated_at",
+						"closed_at", "close_reason", "defer_until", "pinned", "ephemeral", "is_template"}, nil, ""
+				case strings.Contains(q, "FROM labels"):
+					return []string{"issue_id", "label"}, nil, ""
+				case strings.Contains(q, "FROM dependencies"):
+					return []string{"issue_id", "type", "d1", "d2", "d3"}, nil, ""
+				case strings.Contains(q, "FROM ready_issues"):
+					return []string{"id"}, nil, ""
+				case strings.Contains(q, "FROM config"):
+					return []string{"key", "value"}, nil, ""
+				case strings.Contains(q, "SHOW TABLES LIKE 'wait_authority_state'"):
+					return []string{"t"}, [][]mysqlField{{f("wait_authority_state")}}, ""
+				case strings.Contains(q, "FROM wait_authority_state"):
+					return []string{"installation_id", "state_json"}, [][]mysqlField{{f("qm-err-test"), f(string(snapRaw))}}, ""
+				case strings.Contains(q, "SHOW TABLES LIKE 'wait_authority_commits'"):
+					return []string{"t"}, nil, ""
+				default:
+					return nil, nil, "unexpected query: " + q
+				}
+			})
+
+			r := &doltServerBeadsReader{
+				beadsDir: t.TempDir(),
+				cfg: mysqlConnConfig{
+					Host:     "127.0.0.1",
+					Port:     srv.port(),
+					User:     "root",
+					Database: "demo",
+				},
+			}
+			ctx := context.Background()
+			var gotErr error
+			if tc.callFP {
+				_, gotErr = r.Fingerprint(ctx)
+			} else {
+				_, gotErr = r.Read(ctx)
+			}
+			if gotErr == nil || !strings.Contains(gotErr.Error(), tc.wantPart) {
+				t.Fatalf("%s: err = %v, want error containing %q", tc.name, gotErr, tc.wantPart)
+			}
+		})
 	}
 }

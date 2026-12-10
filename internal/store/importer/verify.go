@@ -612,7 +612,7 @@ func verifyPlanInTx(ctx context.Context, tx pgx.Tx, plan *importPlan, rep *Impor
 				failures = append(failures, fmt.Sprintf("tier3 event_log_meta.epoch %q was not rotated past legacy epoch", pgEventEpoch))
 			}
 		}
-		if plan.EventMaxSeq > 0 {
+		if targetSeq := plan.targetEventSeq(); targetSeq > 0 {
 			var lastVal int64
 			var isCalled bool
 			if err := tx.QueryRow(ctx, `SELECT last_value, is_called FROM qm_core.events_seq_seq`).Scan(&lastVal, &isCalled); err != nil {
@@ -622,11 +622,11 @@ func verifyPlanInTx(ctx context.Context, tx pgx.Tx, plan *importPlan, rep *Impor
 					failures = append(failures, fmt.Sprintf("tier3 events sequence lookup failed: %v", err))
 				} else if qerr := tx.QueryRow(ctx, `SELECT last_value, is_called FROM `+seqName).Scan(&lastVal, &isCalled); qerr != nil {
 					failures = append(failures, fmt.Sprintf("tier3 events sequence read failed: %v", qerr))
-				} else if !isCalled || lastVal < plan.EventMaxSeq {
-					failures = append(failures, fmt.Sprintf("tier3 events sequence last_value=%d (called=%v) < max_seq=%d", lastVal, isCalled, plan.EventMaxSeq))
+				} else if !isCalled || lastVal < targetSeq {
+					failures = append(failures, fmt.Sprintf("tier3 events sequence last_value=%d (called=%v) < target_seq=%d", lastVal, isCalled, targetSeq))
 				}
-			} else if !isCalled || lastVal < plan.EventMaxSeq {
-				failures = append(failures, fmt.Sprintf("tier3 events sequence last_value=%d (called=%v) < max_seq=%d", lastVal, isCalled, plan.EventMaxSeq))
+			} else if !isCalled || lastVal < targetSeq {
+				failures = append(failures, fmt.Sprintf("tier3 events sequence last_value=%d (called=%v) < target_seq=%d", lastVal, isCalled, targetSeq))
 			}
 		}
 	}

@@ -81,7 +81,7 @@ func Import(ctx context.Context, db *postgres.DB, opts Options) (ImportReport, e
 			return rep, fmt.Errorf("pre-read beads fingerprint: %w", err)
 		}
 	} else {
-		preBeadsFP, err = CaptureBeadsDirFingerprint(opts.FromBeads, "")
+		preBeadsFP, err = CaptureBeadsDirFingerprint(opts.FromBeads, "", "")
 		if err != nil {
 			rep.CompletedAt = normTime(nowFn())
 			return rep, fmt.Errorf("pre-read beads fingerprint: %w", err)
@@ -232,7 +232,7 @@ func Import(ctx context.Context, db *postgres.DB, opts Options) (ImportReport, e
 		rep.CompletedAt = normTime(nowFn())
 		return rep, err
 	}
-	eventEpoch, err := writeEventsTx(ctx, tx, plan, schemaEpoch)
+	eventEpoch, err := writeEventsTx(ctx, tx, plan, schemaEpoch, lineage)
 	if err != nil {
 		rep.CompletedAt = normTime(nowFn())
 		return rep, err
@@ -306,7 +306,7 @@ func checkSourceUnchanged(ctx context.Context, beadsReader BeadsReader, opts Opt
 	if beadsReader != nil {
 		curBeads, err = beadsReader.Fingerprint(ctx)
 	} else {
-		curBeads, err = CaptureBeadsDirFingerprint(opts.FromBeads, "")
+		curBeads, err = CaptureBeadsDirFingerprint(opts.FromBeads, "", "")
 	}
 	if err != nil {
 		return fmt.Errorf("re-check beads fingerprint: %w", err)
@@ -389,20 +389,58 @@ func checkTargetEmptyTx(ctx context.Context, tx pgx.Tx) error {
 		label string
 		sql   string
 	}{
-		{"qm_core.tasks", `SELECT count(*) FROM qm_core.tasks`},
-		{"qm_core.events", `SELECT count(*) FROM qm_core.events`},
-		{"qm_core.memories", `SELECT count(*) FROM qm_core.memories`},
-		{"qm_auth.installations", `SELECT count(*) FROM qm_auth.installations`},
-		{"qm_core.store_import_runs", `SELECT count(*) FROM qm_core.store_import_runs WHERE verified`},
+		{"qm_core.tasks", `SELECT EXISTS (SELECT 1 FROM qm_core.tasks)`},
+		{"qm_core.events", `SELECT EXISTS (SELECT 1 FROM qm_core.events)`},
+		{"qm_core.event_log_meta", `SELECT EXISTS (SELECT 1 FROM qm_core.event_log_meta)`},
+		{"qm_core.memories", `SELECT EXISTS (SELECT 1 FROM qm_core.memories)`},
+		{"qm_core.delegations", `SELECT EXISTS (SELECT 1 FROM qm_core.delegations)`},
+		{"qm_core.jobs", `SELECT EXISTS (SELECT 1 FROM qm_core.jobs)`},
+		{"qm_core.idempotency_keys", `SELECT EXISTS (SELECT 1 FROM qm_core.idempotency_keys)`},
+		{"qm_core.outbox_messages", `SELECT EXISTS (SELECT 1 FROM qm_core.outbox_messages)`},
+		{"qm_core.outbox_channel_cursors", `SELECT EXISTS (SELECT 1 FROM qm_core.outbox_channel_cursors)`},
+		{"qm_core.outbox_ledger_entries", `SELECT EXISTS (SELECT 1 FROM qm_core.outbox_ledger_entries)`},
+		{"qm_core.verify_repos", `SELECT EXISTS (SELECT 1 FROM qm_core.verify_repos)`},
+		{"qm_core.distill_proposals", `SELECT EXISTS (SELECT 1 FROM qm_core.distill_proposals)`},
+		{"qm_core.distill_scan_state", `SELECT EXISTS (SELECT 1 FROM qm_core.distill_scan_state)`},
+		{"qm_core.friction_reports", `SELECT EXISTS (SELECT 1 FROM qm_core.friction_reports)`},
+		{"qm_core.inbox_items", `SELECT EXISTS (SELECT 1 FROM qm_core.inbox_items)`},
+		{"qm_core.desk_events", `SELECT EXISTS (SELECT 1 FROM qm_core.desk_events)`},
+		{"qm_core.desk_escalations", `SELECT EXISTS (SELECT 1 FROM qm_core.desk_escalations)`},
+		{"qm_core.desk_cursors", `SELECT EXISTS (SELECT 1 FROM qm_core.desk_cursors)`},
+		{"qm_core.ticker_meta", `SELECT EXISTS (SELECT 1 FROM qm_core.ticker_meta)`},
+		{"qm_core.ticker_snapshots", `SELECT EXISTS (SELECT 1 FROM qm_core.ticker_snapshots)`},
+		{"qm_core.autonomy_config", `SELECT EXISTS (SELECT 1 FROM qm_core.autonomy_config)`},
+		{"qm_core.autonomy_leases", `SELECT EXISTS (SELECT 1 FROM qm_core.autonomy_leases)`},
+		{"qm_core.autonomy_breakers", `SELECT EXISTS (SELECT 1 FROM qm_core.autonomy_breakers)`},
+		{"qm_core.journal_entries", `SELECT EXISTS (SELECT 1 FROM qm_core.journal_entries)`},
+		{"qm_core.worker_messages", `SELECT EXISTS (SELECT 1 FROM qm_core.worker_messages)`},
+		{"qm_core.resource_leases", `SELECT EXISTS (SELECT 1 FROM qm_core.resource_leases)`},
+		{"qm_core.watches", `SELECT EXISTS (SELECT 1 FROM qm_core.watches)`},
+		{"qm_core.timers", `SELECT EXISTS (SELECT 1 FROM qm_core.timers)`},
+		{"qm_core.schedule_runs", `SELECT EXISTS (SELECT 1 FROM qm_core.schedule_runs)`},
+		{"qm_core.source_health", `SELECT EXISTS (SELECT 1 FROM qm_core.source_health)`},
+		{"qm_core.execution_plans", `SELECT EXISTS (SELECT 1 FROM qm_core.execution_plans)`},
+		{"qm_core.workflows", `SELECT EXISTS (SELECT 1 FROM qm_core.workflows)`},
+		{"qm_core.councils", `SELECT EXISTS (SELECT 1 FROM qm_core.councils)`},
+		{"qm_core.tap_used_nonces", `SELECT EXISTS (SELECT 1 FROM qm_core.tap_used_nonces)`},
+		{"qm_core.notify_deliveries", `SELECT EXISTS (SELECT 1 FROM qm_core.notify_deliveries)`},
+		{"qm_core.desktop_notifications", `SELECT EXISTS (SELECT 1 FROM qm_core.desktop_notifications)`},
+		{"qm_core.inbox_runner_state", `SELECT EXISTS (SELECT 1 FROM qm_core.inbox_runner_state)`},
+		{"qm_core.digest_state", `SELECT EXISTS (SELECT 1 FROM qm_core.digest_state)`},
+		{"qm_core.layer2_decisions", `SELECT EXISTS (SELECT 1 FROM qm_core.layer2_decisions)`},
+		{"qm_auth.installations", `SELECT EXISTS (SELECT 1 FROM qm_auth.installations)`},
+		{"qm_auth.commits", `SELECT EXISTS (SELECT 1 FROM qm_auth.commits)`},
+		{"qm_auth.close_proofs", `SELECT EXISTS (SELECT 1 FROM qm_auth.close_proofs)`},
+		{"qm_core.store_import_runs", `SELECT EXISTS (SELECT 1 FROM qm_core.store_import_runs WHERE verified)`},
 	}
 	var nonEmpty []string
 	for _, c := range checks {
-		var n int64
-		if err := tx.QueryRow(ctx, c.sql).Scan(&n); err != nil {
+		var hasRows bool
+		if err := tx.QueryRow(ctx, c.sql).Scan(&hasRows); err != nil {
 			return fmt.Errorf("check empty %s: %w", c.label, err)
 		}
-		if n > 0 {
-			nonEmpty = append(nonEmpty, fmt.Sprintf("%s=%d", c.label, n))
+		if hasRows {
+			nonEmpty = append(nonEmpty, c.label)
 		}
 	}
 	if len(nonEmpty) > 0 {
@@ -966,6 +1004,26 @@ func bumpStoreIdentityTx(ctx context.Context, tx pgx.Tx, p *importPlan) (int64, 
 	if err != nil {
 		return 0, "", "", fmt.Errorf("query qm_core.store_identity: %w", err)
 	}
+	if p.ExplicitInstallationID != "" && existingID != p.ExplicitInstallationID {
+		return 0, "", "", fmt.Errorf("%w: existing qm_core.store_identity installation_id=%q conflicts with requested %q",
+			store.ErrConflict, existingID, p.ExplicitInstallationID)
+	}
+	if p.ExplicitHistoryLineage != "" && existingLineage != p.ExplicitHistoryLineage {
+		return 0, "", "", fmt.Errorf("%w: existing qm_core.store_identity history_lineage=%q conflicts with requested %q",
+			store.ErrConflict, existingLineage, p.ExplicitHistoryLineage)
+	}
+	if p.AuthSnapshot != nil {
+		authID := strings.TrimSpace(p.AuthSnapshot.Meta.InstallationID)
+		authLin := strings.TrimSpace(p.AuthSnapshot.Meta.HistoryLineage)
+		if authID != "" && existingID != authID {
+			return 0, "", "", fmt.Errorf("%w: existing qm_core.store_identity installation_id=%q conflicts with wait_authority snapshot %q",
+				store.ErrConflict, existingID, authID)
+		}
+		if authLin != "" && existingLineage != authLin {
+			return 0, "", "", fmt.Errorf("%w: existing qm_core.store_identity history_lineage=%q conflicts with wait_authority snapshot %q",
+				store.ErrConflict, existingLineage, authLin)
+		}
+	}
 	nextEpoch := existingEpoch + 1
 	if _, err := tx.Exec(ctx, `UPDATE qm_core.store_identity SET schema_epoch = $1 WHERE id = 1`, nextEpoch); err != nil {
 		return 0, "", "", fmt.Errorf("bump qm_core.store_identity.schema_epoch: %w", err)
@@ -985,9 +1043,13 @@ func writeMemoriesTx(ctx context.Context, tx pgx.Tx, p *importPlan) error {
 	return nil
 }
 
-func writeEventsTx(ctx context.Context, tx pgx.Tx, p *importPlan, schemaEpoch int64) (string, error) {
+func writeEventsTx(ctx context.Context, tx pgx.Tx, p *importPlan, schemaEpoch int64, storeLineage string) (string, error) {
 	if len(p.Events) == 0 && p.SourceEventMeta == nil {
 		return "", nil
+	}
+	eventLineage := p.EventLineage
+	if (p.SourceEventMeta == nil || strings.TrimSpace(p.SourceEventMeta.Lineage) == "") && strings.TrimSpace(storeLineage) != "" {
+		eventLineage = strings.TrimSpace(storeLineage)
 	}
 	// Mint a rotated post-cutover event epoch guaranteed != legacy meta.Epoch
 	// so any pre-cutover cur1.* cursor returns cursor_expired cleanly.
@@ -1031,7 +1093,7 @@ func writeEventsTx(ctx context.Context, tx pgx.Tx, p *importPlan, schemaEpoch in
 				seq, event_id, lineage, epoch, kind, audience, audiences, task_id, run_id, actor, payload, created_at
 			) OVERRIDING SYSTEM VALUE
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '', $10, $11)`,
-			ev.Seq, ev.ID, p.EventLineage, newEpoch, ev.Kind, strings.Join(audiences, ","), audiences,
+			ev.Seq, ev.ID, eventLineage, newEpoch, ev.Kind, strings.Join(audiences, ","), audiences,
 			taskID, ev.Subject.Run, payload, ev.At); err != nil {
 			return "", fmt.Errorf("insert event seq %d: %w", ev.Seq, err)
 		}
@@ -1040,8 +1102,8 @@ func writeEventsTx(ctx context.Context, tx pgx.Tx, p *importPlan, schemaEpoch in
 		}
 	}
 
-	if p.EventMaxSeq > 0 {
-		if _, err := tx.Exec(ctx, `SELECT setval(pg_get_serial_sequence('qm_core.events', 'seq'), $1, true)`, p.EventMaxSeq); err != nil {
+	if targetSeq := p.targetEventSeq(); targetSeq > 0 {
+		if _, err := tx.Exec(ctx, `SELECT setval(pg_get_serial_sequence('qm_core.events', 'seq'), $1, true)`, targetSeq); err != nil {
 			return "", fmt.Errorf("advance qm_core.events seq: %w", err)
 		}
 	}
@@ -1058,7 +1120,7 @@ func writeEventsTx(ctx context.Context, tx pgx.Tx, p *importPlan, schemaEpoch in
 		ON CONFLICT (id) DO UPDATE SET lineage = EXCLUDED.lineage, epoch = EXCLUDED.epoch,
 			floor_seq = EXCLUDED.floor_seq, notify_count = EXCLUDED.notify_count,
 			notify_synced_seq = EXCLUDED.notify_synced_seq, updated_at = now()`,
-		p.EventLineage, newEpoch, p.EventFloorSeq, notifyCount, notifySyncedSeq); err != nil {
+		eventLineage, newEpoch, p.EventFloorSeq, notifyCount, notifySyncedSeq); err != nil {
 		return "", fmt.Errorf("insert qm_core.event_log_meta: %w", err)
 	}
 	return newEpoch, nil

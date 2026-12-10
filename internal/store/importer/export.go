@@ -111,6 +111,8 @@ func ExportLegacy(ctx context.Context, db *postgres.DB, opts ExportOptions) (Exp
 		return ExportReport{}, fmt.Errorf("close export read tx: %w", err)
 	}
 
+	tasks = orderExportTasksParentFirst(tasks)
+
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		return ExportReport{}, fmt.Errorf("create export dir %s: %w", outDir, err)
 	}
@@ -358,8 +360,9 @@ func renderLegacyReplayScript(rep ExportReport, tasks []ExportedTask, notes []st
 	b.WriteString("set -euo pipefail\n\n")
 
 	if len(tasks) > 0 {
+		orderedTasks := orderExportTasksParentFirst(tasks)
 		b.WriteString("# --- Tasks ---\n")
-		for _, t := range tasks {
+		for _, t := range orderedTasks {
 			b.WriteString("# Task " + t.ID + " (" + t.Status + ", p" + strconv.Itoa(t.Priority) + ")\n")
 			common := []string{"--title", t.Title, "-p", strconv.Itoa(t.Priority), "-t", t.Type}
 			if t.Status != store.StatusClosed {
@@ -393,13 +396,6 @@ func renderLegacyReplayScript(rep ExportReport, tasks []ExportedTask, notes []st
 			for _, lbl := range t.Labels {
 				b.WriteString(joinShellCmd([]string{"bd", "label", "add", t.ID, lbl}) + "\n")
 			}
-			for _, dep := range t.Dependencies {
-				args := []string{"bd", "dep", "add", t.ID, dep.DependsOn}
-				if dep.Type != "" && dep.Type != store.DepBlocks {
-					args = append(args, "--type", dep.Type)
-				}
-				b.WriteString(joinShellCmd(args) + "\n")
-			}
 			if t.Status == store.StatusClosed {
 				closedAtStr := ""
 				if t.ClosedAt != nil {
@@ -410,12 +406,33 @@ func renderLegacyReplayScript(rep ExportReport, tasks []ExportedTask, notes []st
 			}
 			b.WriteByte('\n')
 		}
+
+		// Emit dependencies in a second pass after every task in the delta exists
+		// so forward references (e.g. task A depending on task Z) never fail under
+		// set -euo pipefail.
+		var depLines []string
+		for _, t := range orderedTasks {
+			for _, dep := range t.Dependencies {
+				args := []string{"bd", "dep", "add", t.ID, dep.DependsOn}
+				if dep.Type != "" && dep.Type != store.DepBlocks {
+					args = append(args, "--type", dep.Type)
+				}
+				depLines = append(depLines, joinShellCmd(args))
+			}
+		}
+		if len(depLines) > 0 {
+			b.WriteString("# --- Dependencies ---\n")
+			for _, line := range depLines {
+				b.WriteString(line + "\n")
+			}
+			b.WriteByte('\n')
+		}
 	}
 
 	if len(notes) > 0 {
 		b.WriteString("# --- Notes ---\n")
 		for _, n := range notes {
-			args := []string{"bd", "note", n.TaskID, n.Body}
+			args := []string{"bd", "note", n.TaskID, "--", n.Body}
 			b.WriteString(joinShellCmd(args) + "\n")
 		}
 		b.WriteByte('\n')
@@ -431,6 +448,42 @@ func renderLegacyReplayScript(rep ExportReport, tasks []ExportedTask, notes []st
 	}
 
 	return []byte(b.String())
+}
+
+// orderExportTasksParentFirst returns a deterministic topological ordering of
+// exported tasks with every in-delta parent emitted before its children.
+func orderExportTasksParentFirst(tasks []ExportedTask) []ExportedTask {
+	if len(tasks) <= 1 {
+		return tasks
+	}
+	byID := make(map[string]ExportedTask, len(tasks))
+	ids := make([]string, 0, len(tasks))
+	for _, t := range tasks {
+		byID[t.ID] = t
+		ids = append(ids, t.ID)
+	}
+	sort.Strings(ids)
+	ordered := make([]ExportedTask, 0, len(tasks))
+	visited := make(map[string]int, len(tasks)) // 0=unvisited, 1=visiting, 2=done
+	var visit func(id string)
+	visit = func(id string) {
+		if visited[id] != 0 {
+			return
+		}
+		visited[id] = 1
+		t := byID[id]
+		if t.Parent != "" {
+			if _, ok := byID[t.Parent]; ok && visited[t.Parent] == 0 {
+				visit(t.Parent)
+			}
+		}
+		visited[id] = 2
+		ordered = append(ordered, t)
+	}
+	for _, id := range ids {
+		visit(id)
+	}
+	return ordered
 }
 
 func joinShellCmd(args []string) string {

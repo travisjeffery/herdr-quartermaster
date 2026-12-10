@@ -116,48 +116,76 @@ func isFlockHeldReadOnly(path string) (bool, error) {
 	return false, nil
 }
 
+type beadsCandidateFile struct {
+	abs string
+	rel string
+}
+
+func collectBeadsCandidates(beadsDir string) []beadsCandidateFile {
+	candidates := []beadsCandidateFile{
+		{abs: filepath.Join(beadsDir, "last-touched"), rel: "last-touched"},
+		{abs: filepath.Join(beadsDir, "metadata.json"), rel: "metadata.json"},
+		{abs: filepath.Join(beadsDir, "config.yaml"), rel: "config.yaml"},
+		{abs: filepath.Join(beadsDir, "dolt", ".dolt", "noms", "manifest"), rel: "dolt/.dolt/noms/manifest"},
+	}
+	metaBytes, err := os.ReadFile(filepath.Join(beadsDir, "metadata.json"))
+	if err != nil {
+		return candidates
+	}
+	var meta struct {
+		DoltDatabase string `json:"dolt_database"`
+		DoltDataDir  string `json:"dolt_data_dir"`
+	}
+	if json.Unmarshal(metaBytes, &meta) != nil {
+		return candidates
+	}
+	dbName := strings.TrimSpace(meta.DoltDatabase)
+	dataDir := strings.TrimSpace(meta.DoltDataDir)
+	if dbName != "" {
+		candidates = append(candidates, beadsCandidateFile{
+			abs: filepath.Join(beadsDir, "dolt", dbName, ".dolt", "noms", "manifest"),
+			rel: filepath.ToSlash(filepath.Join("dolt", dbName, ".dolt", "noms", "manifest")),
+		})
+	}
+	if dataDir == "" {
+		return candidates
+	}
+	baseAbs := filepath.Join(beadsDir, dataDir)
+	relPrefix := dataDir
+	if filepath.IsAbs(dataDir) {
+		baseAbs = filepath.Clean(dataDir)
+		relPrefix = "dolt_data_dir"
+	}
+	candidates = append(candidates, beadsCandidateFile{
+		abs: filepath.Join(baseAbs, ".dolt", "noms", "manifest"),
+		rel: filepath.ToSlash(filepath.Clean(filepath.Join(relPrefix, ".dolt", "noms", "manifest"))),
+	})
+	if dbName != "" {
+		candidates = append(candidates, beadsCandidateFile{
+			abs: filepath.Join(baseAbs, dbName, ".dolt", "noms", "manifest"),
+			rel: filepath.ToSlash(filepath.Clean(filepath.Join(relPrefix, dbName, ".dolt", "noms", "manifest"))),
+		})
+	}
+	return candidates
+}
+
 // CaptureBeadsDirFingerprint hashes the observable mutation indicators of a
-// legacy .beads directory together with an optional Dolt HEAD commit hash.
-func CaptureBeadsDirFingerprint(beadsDir, doltHead string) (BeadsFingerprint, error) {
+// legacy .beads directory together with optional Dolt HEAD commit and working-set hashes.
+func CaptureBeadsDirFingerprint(beadsDir, doltHead, doltWorking string) (BeadsFingerprint, error) {
 	fp := BeadsFingerprint{
-		BeadsDir: strings.TrimSpace(beadsDir),
-		DoltHead: strings.TrimSpace(doltHead),
+		BeadsDir:    strings.TrimSpace(beadsDir),
+		DoltHead:    strings.TrimSpace(doltHead),
+		DoltWorking: strings.TrimSpace(doltWorking),
 	}
 	if fp.BeadsDir != "" {
-		candidates := []string{
-			"last-touched",
-			"metadata.json",
-			"config.yaml",
-			filepath.Join("dolt", ".dolt", "noms", "manifest"),
-		}
-		// If metadata.json names a dolt_database or dolt_data_dir, include its
-		// embedded noms manifest as well so embedded Dolt commits are detected.
-		if metaBytes, err := os.ReadFile(filepath.Join(fp.BeadsDir, "metadata.json")); err == nil {
-			var meta struct {
-				DoltDatabase string `json:"dolt_database"`
-				DoltDataDir  string `json:"dolt_data_dir"`
-			}
-			if json.Unmarshal(metaBytes, &meta) == nil {
-				if meta.DoltDatabase != "" {
-					candidates = append(candidates, filepath.Join("dolt", meta.DoltDatabase, ".dolt", "noms", "manifest"))
-				}
-				if meta.DoltDataDir != "" && !filepath.IsAbs(meta.DoltDataDir) {
-					candidates = append(candidates, filepath.Join(meta.DoltDataDir, ".dolt", "noms", "manifest"))
-					if meta.DoltDatabase != "" {
-						candidates = append(candidates, filepath.Join(meta.DoltDataDir, meta.DoltDatabase, ".dolt", "noms", "manifest"))
-					}
-				}
-			}
-		}
-		seen := map[string]bool{}
-		for _, rel := range candidates {
-			rel = filepath.ToSlash(filepath.Clean(rel))
-			if seen[rel] {
+		seenAbs := map[string]bool{}
+		for _, cand := range collectBeadsCandidates(fp.BeadsDir) {
+			abs := filepath.Clean(cand.abs)
+			if seenAbs[abs] {
 				continue
 			}
-			seen[rel] = true
-			abs := filepath.Join(fp.BeadsDir, filepath.FromSlash(rel))
-			fd, ok, err := digestRegularFile(abs, rel)
+			seenAbs[abs] = true
+			fd, ok, err := digestRegularFile(abs, cand.rel)
 			if err != nil {
 				return BeadsFingerprint{}, err
 			}
@@ -168,11 +196,13 @@ func CaptureBeadsDirFingerprint(beadsDir, doltHead string) (BeadsFingerprint, er
 		sort.Slice(fp.Files, func(i, j int) bool { return fp.Files[i].RelPath < fp.Files[j].RelPath })
 	}
 	digest, err := store.CanonicalSHA256(struct {
-		DoltHead string       `json:"dolt_head"`
-		Files    []FileDigest `json:"files"`
+		DoltHead    string       `json:"dolt_head"`
+		DoltWorking string       `json:"dolt_working"`
+		Files       []FileDigest `json:"files"`
 	}{
-		DoltHead: fp.DoltHead,
-		Files:    fp.Files,
+		DoltHead:    fp.DoltHead,
+		DoltWorking: fp.DoltWorking,
+		Files:       fp.Files,
 	})
 	if err != nil {
 		return BeadsFingerprint{}, fmt.Errorf("hash beads fingerprint: %w", err)
@@ -331,32 +361,35 @@ func VerifyKeyHygiene(opts Options, livePGData string) (KeyHygieneReport, error)
 	}
 
 	var violations []string
-	if tapPath != "" {
-		if _, err := os.Lstat(tapPath); err == nil {
-			rep.TapSecretExists = true
-			rep.ExcludedKeyFiles = append(rep.ExcludedKeyFiles, "tap/secret")
+	checkKeyFile := func(label, path string, exists *bool, outside *bool) {
+		if path == "" {
+			return
+		}
+		fi, err := os.Lstat(path)
+		if err == nil {
+			*exists = true
+			rep.ExcludedKeyFiles = append(rep.ExcludedKeyFiles, label)
+			if !fi.Mode().IsRegular() {
+				rep.OK = false
+				violations = append(violations, fmt.Sprintf("%s %s must be a regular file (mode %s)", label, path, fi.Mode()))
+			} else if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+				rep.OK = false
+				violations = append(violations, fmt.Sprintf("%s %s has permissions %04o (require 0600 or stricter, no group/other access)", label, path, perm))
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			rep.OK = false
+			violations = append(violations, fmt.Sprintf("stat %s %s: %v", label, path, err))
 		}
 		for _, dir := range pgDirs {
-			if pathWithinDir(tapPath, dir) {
-				rep.TapSecretOutsidePGData = false
+			if pathWithinDir(path, dir) {
+				*outside = false
 				rep.OK = false
-				violations = append(violations, fmt.Sprintf("tap/secret %s must live outside PGDATA %s", tapPath, dir))
+				violations = append(violations, fmt.Sprintf("%s %s must live outside PGDATA %s", label, path, dir))
 			}
 		}
 	}
-	if cursorPath != "" {
-		if _, err := os.Lstat(cursorPath); err == nil {
-			rep.CursorKeyExists = true
-			rep.ExcludedKeyFiles = append(rep.ExcludedKeyFiles, "events/cursor.key")
-		}
-		for _, dir := range pgDirs {
-			if pathWithinDir(cursorPath, dir) {
-				rep.CursorKeyOutsidePGData = false
-				rep.OK = false
-				violations = append(violations, fmt.Sprintf("events/cursor.key %s must live outside PGDATA %s", cursorPath, dir))
-			}
-		}
-	}
+	checkKeyFile("tap/secret", tapPath, &rep.TapSecretExists, &rep.TapSecretOutsidePGData)
+	checkKeyFile("events/cursor.key", cursorPath, &rep.CursorKeyExists, &rep.CursorKeyOutsidePGData)
 	sort.Strings(rep.ExcludedKeyFiles)
 	if len(violations) > 0 {
 		return rep, fmt.Errorf("%w: %s", ErrKeyHygiene, strings.Join(violations, "; "))

@@ -82,10 +82,12 @@ type plannedAutonomy struct {
 }
 
 type importPlan struct {
-	Now            time.Time
-	SourceBackend  string
-	InstallationID string
-	HistoryLineage string
+	Now                    time.Time
+	SourceBackend          string
+	InstallationID         string
+	HistoryLineage         string
+	ExplicitInstallationID string
+	ExplicitHistoryLineage string
 
 	Tasks                  []plannedTask // parent-before-child topological order
 	TaskSet                map[string]bool
@@ -213,8 +215,22 @@ func buildImportPlan(beads BeadsData, state StateData, opts Options, now time.Ti
 		p.StateRoot = waitauthority.ComputeStateRoot(authSnap)
 	}
 
-	// 2. Resolve InstallationID and HistoryLineage.
-	p.InstallationID = strings.TrimSpace(opts.InstallationID)
+	// 2. Resolve InstallationID and HistoryLineage (fail closed on explicit vs authority conflict).
+	p.ExplicitInstallationID = strings.TrimSpace(opts.InstallationID)
+	p.ExplicitHistoryLineage = strings.TrimSpace(opts.HistoryLineage)
+	if authSnap != nil {
+		authID := strings.TrimSpace(authSnap.Meta.InstallationID)
+		authLin := strings.TrimSpace(authSnap.Meta.HistoryLineage)
+		if p.ExplicitInstallationID != "" && authID != "" && p.ExplicitInstallationID != authID {
+			return nil, fmt.Errorf("%w: requested installation_id %q conflicts with wait_authority snapshot %q",
+				store.ErrConflict, p.ExplicitInstallationID, authID)
+		}
+		if p.ExplicitHistoryLineage != "" && authLin != "" && p.ExplicitHistoryLineage != authLin {
+			return nil, fmt.Errorf("%w: requested history_lineage %q conflicts with wait_authority snapshot %q",
+				store.ErrConflict, p.ExplicitHistoryLineage, authLin)
+		}
+	}
+	p.InstallationID = p.ExplicitInstallationID
 	if p.InstallationID == "" && authSnap != nil {
 		p.InstallationID = strings.TrimSpace(authSnap.Meta.InstallationID)
 	}
@@ -225,7 +241,7 @@ func buildImportPlan(beads BeadsData, state StateData, opts Options, now time.Ti
 		}
 		p.InstallationID = tag
 	}
-	p.HistoryLineage = strings.TrimSpace(opts.HistoryLineage)
+	p.HistoryLineage = p.ExplicitHistoryLineage
 	if p.HistoryLineage == "" && authSnap != nil {
 		p.HistoryLineage = strings.TrimSpace(authSnap.Meta.HistoryLineage)
 	}
@@ -605,20 +621,22 @@ func (p *importPlan) planTasksAndAuthority(beads BeadsData, preNormRoot string) 
 		if visited[id] == 2 {
 			return
 		}
-		if visited[id] == 1 {
-			// Break parent cycle cleanly by clearing the cyclic back-edge.
-			pt := plannedByID[id]
-			p.addDangling("qm_core.tasks", id, "parent_id", pt.ParentID, "nulled_parent_cycle")
-			pt.ParentID = ""
-			pt.Task.Parent = ""
-			plannedByID[id] = pt
-			return
-		}
 		visited[id] = 1
 		pt := plannedByID[id]
 		if pt.ParentID != "" {
 			if _, ok := plannedByID[pt.ParentID]; ok {
-				visit(pt.ParentID)
+				if visited[pt.ParentID] == 1 {
+					// Break parent cycle cleanly on the caller's back-edge (not the
+					// ancestor's edge), so this node inserts with parent_id = NULL
+					// before the ancestor that points to it.
+					origParent := pt.ParentID
+					p.addDangling("qm_core.tasks", id, "parent_id", origParent, "nulled_parent_cycle")
+					pt.ParentID = ""
+					pt.Task.Parent = ""
+					plannedByID[id] = pt
+				} else {
+					visit(pt.ParentID)
+				}
 			}
 		}
 		visited[id] = 2
@@ -879,7 +897,7 @@ func (p *importPlan) planOperational(state StateData) error {
 		}
 		rl.EscalatedAt = normTime(rl.EscalatedAt)
 		rl.UpdatedAt = normTime(rl.UpdatedAt)
-		rl.Rounds = p.normalizeReviewRounds(rl.Bead, rl.Rounds)
+		rl.Rounds = p.normalizeReviewRounds(rl.Bead, rl.CurrentRound, rl.Rounds)
 		p.ReviewLoops = append(p.ReviewLoops, plannedReviewLoop{State: rl})
 	}
 
@@ -1258,18 +1276,62 @@ func (p *importPlan) planOperational(state StateData) error {
 	return nil
 }
 
-// normalizeReviewRounds collapses pre-reset duplicate round numbers and
-// duplicate head SHAs (preferring the latest/active-cycle entry) and normalizes
-// head SHAs to lowercase 40-char hex so qm_core.review_rounds' UNIQUE (task_id,
-// round), UNIQUE (task_id, head_sha), and head_sha CHECK constraints always hold.
-func (p *importPlan) normalizeReviewRounds(taskID string, rounds []store.ReviewRound) []store.ReviewRound {
+// targetEventSeq returns the minimum last_value for qm_core.events_seq_seq so
+// the next EventStore.Append is strictly monotonic above both retained events
+// and any pruned event_log_meta floor_seq / latest_seq watermark.
+func (p *importPlan) targetEventSeq() int64 {
+	seq := p.EventMaxSeq
+	if p.EventFloorSeq-1 > seq {
+		seq = p.EventFloorSeq - 1
+	}
+	if p.SourceEventMeta != nil && p.SourceEventMeta.LatestSeq > seq {
+		seq = p.SourceEventMeta.LatestSeq
+	}
+	return seq
+}
+
+// normalizeReviewRounds scopes rounds to the active post-reset cycle, drops
+// pre-reset history (so a reset from round 2 back to round 1 cannot retain a
+// stale pre-reset round 2 row), collapses any remaining duplicate round numbers
+// or head SHAs, and normalizes head SHAs to lowercase 40-char hex so
+// qm_core.review_rounds' UNIQUE and CHECK constraints always hold.
+func (p *importPlan) normalizeReviewRounds(taskID string, currentRound int, rounds []store.ReviewRound) []store.ReviewRound {
 	if len(rounds) == 0 {
 		return nil
 	}
+	activeStart := 0
+	for i := 1; i < len(rounds); i++ {
+		if rounds[i].Round > 0 && rounds[i-1].Round > 0 && rounds[i].Round <= rounds[i-1].Round {
+			activeStart = i
+		}
+	}
+	if currentRound > 0 && len(rounds) > currentRound {
+		if tailStart := len(rounds) - currentRound; tailStart > activeStart {
+			activeStart = tailStart
+		}
+	}
+	for i := 0; i < activeStart; i++ {
+		rd := rounds[i]
+		sha := strings.ToLower(strings.TrimSpace(rd.HeadSHA))
+		reason := "pre_reset_round"
+		if !sha1HexRE.MatchString(sha) {
+			sha = rd.HeadSHA
+			reason = "invalid_head_sha"
+		} else if rd.Round < 1 {
+			reason = "invalid_round_number"
+		}
+		p.DedupedRounds = append(p.DedupedRounds, DedupedReviewRound{
+			TaskID:  taskID,
+			Round:   rd.Round,
+			HeadSHA: sha,
+			Reason:  reason,
+		})
+	}
+
 	seenRound := map[int]bool{}
 	seenSHA := map[string]bool{}
 	var keptRev []store.ReviewRound
-	for i := len(rounds) - 1; i >= 0; i-- {
+	for i := len(rounds) - 1; i >= activeStart; i-- {
 		rd := rounds[i]
 		sha := strings.ToLower(strings.TrimSpace(rd.HeadSHA))
 		if !sha1HexRE.MatchString(sha) {
