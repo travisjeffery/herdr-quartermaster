@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -58,7 +60,6 @@ type EventStore struct {
 	cfg EventStoreConfig
 
 	keyMu sync.Mutex
-	key   []byte
 
 	listenOnce sync.Once
 	listener   *Listener
@@ -161,8 +162,16 @@ func pgevMintTag(prefix string, nBytes int) (string, error) {
 // Cursor key (local 0600 file, never in PostgreSQL)
 // ---------------------------------------------------------------------------
 
-func (e *EventStore) readCursorKeyLocked() ([]byte, error) {
-	fi, err := os.Lstat(e.cfg.CursorKeyPath)
+func (e *EventStore) readCursorKey() ([]byte, error) {
+	f, err := os.OpenFile(e.cfg.CursorKeyPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%w: event cursor key %s is not a regular file", store.ErrCorrupt, e.cfg.CursorKeyPath)
+		}
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +181,7 @@ func (e *EventStore) readCursorKeyLocked() ([]byte, error) {
 	if fi.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("%w: event cursor key %s has mode %04o; want 0600", store.ErrCorrupt, e.cfg.CursorKeyPath, fi.Mode().Perm())
 	}
-	b, err := os.ReadFile(e.cfg.CursorKeyPath)
+	b, err := io.ReadAll(io.LimitReader(f, store.CursorKeyBytes+1))
 	if err != nil {
 		return nil, err
 	}
@@ -182,18 +191,15 @@ func (e *EventStore) readCursorKeyLocked() ([]byte, error) {
 	return b, nil
 }
 
-// cursorKey returns the cached cursor key, loading it from disk and, when
-// create is set and the store is writable, creating it with mode 0600.
+// cursorKey loads the local cursor key from disk on each call so external
+// rotation, removal, or permission drift takes effect immediately. When create
+// is set and the store is writable, a missing key is generated in a private
+// 0600 temp file, fsynced, and published atomically via link(2) so concurrent
+// processes never observe a 0-byte key or overwrite each other.
 // A missing key with create unset returns (nil, nil).
 func (e *EventStore) cursorKey(create bool) ([]byte, error) {
-	e.keyMu.Lock()
-	defer e.keyMu.Unlock()
-	if len(e.key) == store.CursorKeyBytes {
-		return e.key, nil
-	}
-	b, err := e.readCursorKeyLocked()
+	b, err := e.readCursorKey()
 	if err == nil {
-		e.key = b
 		return b, nil
 	}
 	if !errors.Is(err, fs.ErrNotExist) {
@@ -202,34 +208,53 @@ func (e *EventStore) cursorKey(create bool) ([]byte, error) {
 	if !create || e.cfg.ReadOnly {
 		return nil, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(e.cfg.CursorKeyPath), 0o700); err != nil {
+	e.keyMu.Lock()
+	defer e.keyMu.Unlock()
+	if b, err := e.readCursorKey(); err == nil {
+		return b, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	return e.createCursorKeyLocked()
+}
+
+func (e *EventStore) createCursorKeyLocked() ([]byte, error) {
+	dir := filepath.Dir(e.cfg.CursorKeyPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	key := make([]byte, store.CursorKeyBytes)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(e.cfg.CursorKeyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if errors.Is(err, fs.ErrExist) {
-		b, rerr := e.readCursorKeyLocked()
-		if rerr != nil {
-			return nil, rerr
-		}
-		e.key = b
-		return b, nil
-	}
+	tmp, err := os.CreateTemp(dir, ".cursor.key.tmp-*")
 	if err != nil {
 		return nil, err
 	}
-	_, werr := f.Write(key)
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+
+	_, werr := tmp.Write(key)
 	if werr == nil {
-		werr = f.Sync()
+		werr = tmp.Chmod(0o600)
 	}
-	if err := errors.Join(werr, f.Close()); err != nil {
-		_ = os.Remove(e.cfg.CursorKeyPath)
+	if werr == nil {
+		werr = tmp.Sync()
+	}
+	if err := errors.Join(werr, tmp.Close()); err != nil {
 		return nil, err
 	}
-	e.key = key
+	if err := os.Link(tmpName, e.cfg.CursorKeyPath); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return e.readCursorKey()
+		}
+		return nil, err
+	}
+	_ = os.Remove(tmpName)
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
 	return key, nil
 }
 
@@ -349,11 +374,14 @@ func pgevReadBounds(ctx context.Context, q pgevQuerier) (pgevSnapshot, error) {
 	if snap.meta.floorSeq > 1 && snap.latestSeq < snap.meta.floorSeq-1 {
 		snap.latestSeq = snap.meta.floorSeq - 1
 	}
+	// event_log_meta.floor_seq is the authoritative retention floor when meta
+	// exists. A Postgres IDENTITY column leaves sequence gaps on rolled-back
+	// inserts, so min(seq) must only be used as a fallback when meta is absent.
 	switch {
-	case lo != nil:
-		snap.floorSeq = max(*lo, snap.meta.floorSeq)
-	case snap.meta.floorSeq > 0:
+	case snap.meta.ok && snap.meta.floorSeq > 0:
 		snap.floorSeq = snap.meta.floorSeq
+	case lo != nil:
+		snap.floorSeq = *lo
 	case snap.latestSeq > 0:
 		snap.floorSeq = snap.latestSeq + 1
 	}
@@ -588,11 +616,22 @@ func (e *EventStore) Poll(ctx context.Context, req store.EventPollRequest) (stor
 	}, nil
 }
 
-// waitLoop runs subscribe-then-catch-up until poll reports a result or the
-// deadline passes. poll returns done=true to stop.
+// waitLoop runs validation and an initial read before starting LISTEN, then
+// follows subscribe-then-catch-up until poll reports a result or the deadline
+// passes. poll returns done=true to stop.
 func (e *EventStore) waitLoop(ctx context.Context, timeout time.Duration, poll func() (bool, error)) (timedOut bool, err error) {
-	ln, lerr := e.Listener()
 	deadline := time.Now().Add(timeout)
+	done, err := poll()
+	if err != nil {
+		return false, err
+	}
+	if done {
+		return false, nil
+	}
+	if time.Until(deadline) <= 0 {
+		return true, nil
+	}
+	ln, lerr := e.Listener()
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -608,7 +647,12 @@ func (e *EventStore) waitLoop(ctx context.Context, timeout time.Duration, poll f
 			live bool
 		)
 		if lerr == nil {
-			wake, live = ln.Subscribe(ctx)
+			subCtx, cancel := context.WithDeadline(ctx, deadline)
+			wake, live = ln.Subscribe(subCtx)
+			cancel()
+		}
+		if ctx.Err() != nil {
+			return true, nil
 		}
 		// 2. Catch up from the durable position.
 		done, err := poll()
@@ -618,7 +662,11 @@ func (e *EventStore) waitLoop(ctx context.Context, timeout time.Duration, poll f
 		if done {
 			return false, nil
 		}
-		// 3. Block on a wakeup with a bounded safety net.
+		// 3. Block on a wakeup with a bounded safety net, never past deadline.
+		remaining = time.Until(deadline)
+		if remaining <= 0 {
+			return true, nil
+		}
 		interval := e.cfg.SafetyNet
 		if !live {
 			interval = e.cfg.DegradedPoll
@@ -765,7 +813,7 @@ func (e *EventStore) pollScoped(ctx context.Context, req store.ScopedEventPollRe
 	if err != nil {
 		return store.ScopedEventPage{}, store.EventBounds{}, pgevUnavailable(err)
 	}
-	if !initSnap.meta.ok && !readOnly && !hasCursor {
+	if (!initSnap.meta.ok || initSnap.meta.lineage == "" || initSnap.meta.epoch == "") && !readOnly && !hasCursor {
 		if merr := e.ensureMeta(ctx); merr != nil {
 			return store.ScopedEventPage{}, store.EventBounds{}, store.NewCodedError("unavailable", store.ErrUnavailable, true, nil, "could not initialize event cursor state: %v", merr)
 		}
@@ -814,7 +862,7 @@ func (e *EventStore) pollScoped(ctx context.Context, req store.ScopedEventPollRe
 		// Re-check against the page snapshot: lineage/epoch rotation or floor
 		// advance between the two reads must expire the cursor, not misalign it.
 		if bounds.Lineage != initSnap.meta.lineage || bounds.Epoch != initSnap.meta.epoch ||
-			(bounds.FloorSeq > 1 && startAfter < bounds.FloorSeq-1) {
+			startAfter > bounds.HighWater || (bounds.FloorSeq > 1 && startAfter < bounds.FloorSeq-1) {
 			return store.ScopedEventPage{}, store.EventBounds{}, pgevCursorExpired()
 		}
 	}

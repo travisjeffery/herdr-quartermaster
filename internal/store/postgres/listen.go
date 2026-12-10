@@ -103,13 +103,17 @@ func (l *Listener) Channel() string { return l.channel }
 // reconnects, or closed) the caller must fall back to a short bounded poll.
 func (l *Listener) Subscribe(ctx context.Context) (<-chan struct{}, bool) {
 	l.start()
-	timer := time.NewTimer(listenReadyTimeout)
 	select {
 	case <-l.ready:
-	case <-ctx.Done():
-	case <-timer.C:
+	default:
+		timer := time.NewTimer(listenReadyTimeout)
+		defer timer.Stop()
+		select {
+		case <-l.ready:
+		case <-ctx.Done():
+		case <-timer.C:
+		}
 	}
-	timer.Stop()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.wake, l.live && !l.closed
@@ -179,6 +183,7 @@ func (l *Listener) broadcastLocked() {
 func (l *Listener) setState(live bool, pid uint32) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	changed := l.live != live || (live && l.pid != pid)
 	if live {
 		l.connects++
 	} else if l.live {
@@ -186,9 +191,13 @@ func (l *Listener) setState(live bool, pid uint32) {
 	}
 	l.live = live
 	l.pid = pid
-	// A state change always wakes subscribers: notifications sent while the
-	// connection was down are lost, so every waiter must re-run catch-up.
-	l.broadcastLocked()
+	// Only an actual state transition wakes subscribers: a disconnect moves
+	// waiters to DegradedPoll, and a reconnect triggers catch-up for any
+	// notifications lost while down. Repeated failed reconnects keep
+	// live=false and must not wake waiters or bypass DegradedPoll.
+	if changed {
+		l.broadcastLocked()
+	}
 }
 
 func (l *Listener) run(ctx context.Context) {
