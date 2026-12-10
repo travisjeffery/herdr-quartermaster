@@ -1,0 +1,13 @@
+# Installed by `quartermaster store install`, which also writes a drop-in
+# (quartermaster-pg-restore-verify.service.d/quartermaster.conf) with PATH.
+[Unit]
+Description=quartermaster: verify latest PostgreSQL store backup in throwaway instance
+Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/design/postgres-store-rfc.md
+After=quartermaster-postgres.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/.local/bin/quartermaster store restore-verify
+TimeoutStartSec=15min
+Nice=10

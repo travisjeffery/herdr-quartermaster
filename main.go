@@ -345,7 +345,7 @@ func run(args []string) error {
 			cfg = defaultConfig()
 		} else if errors.Is(err, errNoRepo) && len(args) > 0 && (args[0] == "roles" || args[0] == "autoresearch") {
 			// keep cfg so configured [roles.<name>] and [autoresearch] entries still apply
-		} else if errors.Is(err, errNoRepo) && (isWorkInvocation(args) || isFrictionInvocation(args)) {
+		} else if errors.Is(err, errNoRepo) && (isWorkInvocation(args) || isFrictionInvocation(args) || isStoreInvocation(args)) {
 			// keep cfg so configured operator name still applies to layer2OperatorFence
 		} else if !(errors.Is(err, errNoRepo) && len(args) > 0 && args[0] == "configure") {
 			return err
