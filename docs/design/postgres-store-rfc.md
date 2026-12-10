@@ -1,8 +1,9 @@
 # Dedicated Postgres Store: Unifying Tasks and Quartermaster State
 
-Status: **proposed** (2026-12-09) — design and migration plan RFC awaiting
-operator sign-off on [Open decisions (D1–D9)](#61-open-decisions-for-operator-sign-off).
-This document changes no code, dependencies, live databases, or host services.
+Status: **accepted** (2026-12-09), not yet implemented. All decisions
+([D1–D9](#61-decisions-accepted-2026-12-09)) are **Accepted (2026-12-09)** with
+Option 1 recommended defaults. This document changes no code, dependencies,
+live databases, or host services.
 
 ## Summary
 
@@ -55,8 +56,8 @@ This RFC specifies:
    (Section 4).
 5. A least-privilege `qm_readonly` role and secret-safe curated views for
    agent telemetry and history queries (Section 5).
-6. Numbered open decisions (`D1`–`D9`) for operator sign-off and a
-   dependency-ordered sequence of small, file-disjoint implementation PR
+6. Accepted design decisions (`D1`–`D9`, all accepted with Option 1 defaults)
+   and a dependency-ordered sequence of small, file-disjoint implementation PR
    slices (Section 6).
 
 ---
@@ -1464,14 +1465,14 @@ type Store interface {
 
 | Option | `go.mod` & binary impact | Operational & architectural trade-offs |
 |---|---|---|
-| **A. `github.com/jackc/pgx/v5` (Postgres-only for new SQL store)** *(Recommended — D1/D2)* | Adds ~6 small pure-Go modules (`pgx/v5`, `pgpassfile`, `pgservicefile`, `puddle/v2`, `x/crypto`, `x/sync`, `x/text`), **zero CGo**, ~2–3 MiB binary delta; **deletes** ~2,482 LOC across `beads_mysql.go`, `beads_dolt.go`, `beads_cache.go`, `beads_authority.go`, `bdproxy.go` | Full binary protocol, parameterized queries, `pgxpool`, native `WaitForNotification`, Unix socket (`host=/run/...`), TLS 1.3 + mTLS, SCRAM-SHA-256, native roles/RLS. One SQL dialect to test and maintain. |
+| **A. `github.com/jackc/pgx/v5` (Postgres-only for new SQL store)** *(Accepted — D1/D2)* | Adds ~6 small pure-Go modules (`pgx/v5`, `pgpassfile`, `pgservicefile`, `puddle/v2`, `x/crypto`, `x/sync`, `x/text`), **zero CGo**, ~2–3 MiB binary delta; **deletes** ~2,482 LOC across `beads_mysql.go`, `beads_dolt.go`, `beads_cache.go`, `beads_authority.go`, `bdproxy.go` | Full binary protocol, parameterized queries, `pgxpool`, native `WaitForNotification`, Unix socket (`host=/run/...`), TLS 1.3 + mTLS, SCRAM-SHA-256, native roles/RLS. One SQL dialect to test and maintain. |
 | **B. Postgres + optional SQLite fallback (`modernc.org/sqlite`) for zero-daemon OSS installs** | Adds `pgx/v5` **plus** `modernc.org/sqlite` (heavy transpiled C-to-Go runtime, ~10+ MiB binary bloat, slower builds) or CGo `mattn/go-sqlite3` (breaks static cross-compilation) | Doubles SQL migration & test surface (two DDL dialects, no `JSONB`/`TEXT[]`/native RLS/roles/cross-process `LISTEN/NOTIFY`, no remote worker TCP/mTLS). Recreates today's embedded-vs-server split where SQLite would have to fail closed (`503 unsupported_authority`) for `authoritative_v2` and fall back to polling for events. |
 | **C. Hand-rolled pure-Go Postgres wire v3 client (zero new deps)** | Zero `go.mod` additions | Rebuilds `beads_mysql.go`'s maintenance burden: SCRAM-SHA-256 + channel binding, TLS 1.3 + client certs, connection pooling, prepared statements, `CopyFrom`, async `NotificationResponse` framing, and protocol edge cases — high bug surface for minimal savings. |
 
-**Recommendation (D1, D2):** Adopt `github.com/jackc/pgx/v5` and target
-**Postgres-only** for the new SQL `Store`, keeping the existing legacy
-Dolt+state-dir backend behind `internal/store/legacy` strictly for staged
-cutover and rollback. If casual zero-daemon OSS users later request a
+**Decision (D1, D2 — Accepted, 2026-12-09):** Adopt `github.com/jackc/pgx/v5`
+and target **Postgres-only** for the new SQL `Store`, keeping the existing
+legacy Dolt+state-dir backend behind `internal/store/legacy` strictly for
+staged cutover and rollback. If casual zero-daemon OSS users later request a
 no-Postgres mode, evaluate either an explicitly `local_store`-only SQLite
 adapter (behind a build tag so default builds stay slim) or a one-command
 `quartermaster store init` bootstrapper that provisions the user Postgres unit
@@ -1582,7 +1583,8 @@ Cutover is **strictly non-destructive**:
 
 ### 4.5 Staged retirement of legacy code and Dolt
 
-1. **Phase 0 (This RFC):** Operator signs off on open decisions `D1`–`D9`.
+1. **Phase 0 (This RFC — Accepted, 2026-12-09):** All decisions `D1`–`D9`
+   accepted with Option 1 defaults.
 2. **Phase 1 (Postgres ops):** Land `systemd/quartermaster-postgres.service`,
    backup/restore-verify timers, and `quartermaster store init|doctor|backup|restore-verify`
    (`backend` remains `"legacy"` everywhere; zero behavior change).
@@ -1784,24 +1786,24 @@ quartermaster query "SELECT category, fingerprint, count(*) AS n, min(summary)
 
 ---
 
-## 6. Open decisions & PR-sized implementation slices
+## 6. Decisions & PR-sized implementation slices
 
-### 6.1 Open decisions for operator sign-off
+### 6.1 Decisions (accepted, 2026-12-09)
 
-No code, `go.mod`, or host Postgres changes will start until the operator signs
-off on these nine decisions:
+**Decision Status: Accepted (2026-12-09).** All nine decisions (`D1`–`D9`) are
+accepted with Option 1 (recommended defaults):
 
-| # | Decision | Options | Recommended default | Why |
+| # | Decision | Options | Accepted (2026-12-09) | Why |
 |---|---|---|---|---|
-| **D1** | **New SQL store backend scope** | **1.** Postgres-only for the new SQL store (legacy Dolt+state-dir kept during cutover)<br>**2.** Postgres + optional SQLite (`modernc.org/sqlite`) fallback for casual zero-daemon OSS installs | **1 — Postgres-only** | Avoids maintaining two SQL dialects, heavy `modernc.org/sqlite` bloat (~10+ MiB), and recreating today's embedded-vs-server authority split. A build-tagged `local_store`-only SQLite adapter can be evaluated later if OSS demand justifies it. |
-| **D2** | **Go Postgres driver** | **1.** `github.com/jackc/pgx/v5` (`pgxpool` + `WaitForNotification`)<br>**2.** Hand-rolled pure-Go PG wire v3 client (zero new deps) | **1 — `jackc/pgx/v5`** | ~6 small pure-Go modules, zero CGo, battle-tested SCRAM/TLS/pooling/`LISTEN`, and lets us delete ~2,482 LOC of custom MySQL/cache/proxy code. |
-| **D3** | **Local Postgres OS user & auth model** | **1.** Single-UID `systemd --user` with Unix socket + `peer`/`pg_ident` by default; optional dedicated service UID / SCRAM for separate-UID `authoritative_v2` custody<br>**2.** Require dedicated OS service UID + SCRAM passwords on every install | **1 — Single-UID `systemd --user` default + optional separate-UID custody** | Keeps local workstation setup zero-password and frictionless while preserving strict OS-level privilege separation when `[authority] configured_operator_uid` is provisioned. |
-| **D4** | **Remote worker host DB access** | **1.** Direct Tailnet TLS 1.3 + mTLS (`clientcert=verify-full`, per-host cert → `qm_worker`), retiring SSH `bd-proxy` after cutover<br>**2.** Keep SSH `bd-proxy` (re-targeted to Postgres) as the only remote path | **1 — Direct Tailnet mTLS** (keeping re-targeted `bd-proxy` only as opt-in fallback) | Eliminates custom shell splitting (`splitCommand`) and 40-subcommand allowlist drift; Postgres roles + RLS enforce boundaries natively with per-host cert revocation and ~2–5 ms latency. |
-| **D5** | **Task CLI surface & `bd` compatibility lifecycle** | **1.** Add first-class `quartermaster task` / `quartermaster memory` AND ship a thin `shims/bd` (`quartermaster bd-compat`) during cutover, deprecating the shim after burn-in<br>**2.** Flag-day switch to `quartermaster task` only (no `bd` shim) | **1 — Both `quartermaster task` and thin `shims/bd` during cutover** | Prevents breaking existing hooks (`bd prime`), scripts, and worker prompts on cutover day while keeping `bd close` fail-closed. |
-| **D6** | **Task notes schema** | **1.** Normalized `qm_core.task_notes (task_id, seq, actor, body, created_at)` rows with compatibility newline serializer<br>**2.** Single `notes TEXT` column mirroring Dolt `issues.notes` | **1 — Normalized `task_notes` rows** | Gives every note an immutable timestamp, actor, and sequence number; eliminates concurrent string-concatenation races while preserving full `Bead.Notes` read compatibility. |
-| **D7** | **H2 rollback-independent Witness placement (`authoritative_v2`)** | **1.** Keep `waitauthority.Witness` outside PGDATA (separate append-only witness log/failure domain)<br>**2.** Store witness commits inside Postgres only | **1 — Keep Witness outside PGDATA** | A table inside PGDATA cannot detect a filesystem snapshot rollback of PGDATA itself; keeping `Witness` external preserves H2 restore-continuity proofs (`internal/waitauthority/restore.go`). |
-| **D8** | **Cutover & rollback strategy** | **1.** Quiesced one-shot verified import (`store import --verify`) + dry-run rehearsal + config flip + 7–14 day burn-in keeping frozen legacy archives intact (+ `store export-legacy` escape hatch)<br>**2.** Live dual-write shadow mode writing both Dolt/state-dir and Postgres | **1 — Quiesced verified one-shot cutover (no dual-write)** | Live dual-write reintroduces split-brain on partial failures; quiesced verified import with frozen legacy archives gives deterministic parity proof and clean rollback. |
-| **D9** | **Cryptographic key storage (`tap/secret`, `events/cursor.key`)** | **1.** Keep local `0600` files outside PGDATA (never in `pg_dump` backups)<br>**2.** Store keys inside a Postgres table | **1 — Keep local `0600` files outside PGDATA** | Ensures `pg_dump` archives never contain live HMAC tap-signing or AEAD cursor-decryption keys. |
+| **D1** | **New SQL store backend scope** | **1.** Postgres-only for the new SQL store (legacy Dolt+state-dir kept during cutover)<br>**2.** Postgres + optional SQLite (`modernc.org/sqlite`) fallback for casual zero-daemon OSS installs | **Accepted — Option 1: Postgres-only new SQL store** (legacy Dolt+state-dir kept during cutover) | Avoids maintaining two SQL dialects, heavy `modernc.org/sqlite` bloat (~10+ MiB), and recreating today's embedded-vs-server authority split. A build-tagged `local_store`-only SQLite adapter can be evaluated later if OSS demand justifies it. |
+| **D2** | **Go Postgres driver** | **1.** `github.com/jackc/pgx/v5` (`pgxpool` + `WaitForNotification`)<br>**2.** Hand-rolled pure-Go PG wire v3 client (zero new deps) | **Accepted — Option 1: `github.com/jackc/pgx/v5`** | ~6 small pure-Go modules, zero CGo, battle-tested SCRAM/TLS/pooling/`LISTEN`, and lets us delete ~2,482 LOC of custom MySQL/cache/proxy code. |
+| **D3** | **Local Postgres OS user & auth model** | **1.** Single-UID `systemd --user` with Unix socket + `peer`/`pg_ident` by default; optional dedicated service UID / SCRAM for separate-UID `authoritative_v2` custody<br>**2.** Require dedicated OS service UID + SCRAM passwords on every install | **Accepted — Option 1: Single-UID `systemd --user` `peer`/`pg_ident` default + optional dedicated UID/SCRAM for `authoritative_v2`** | Keeps local workstation setup zero-password and frictionless while preserving strict OS-level privilege separation when `[authority] configured_operator_uid` is provisioned. |
+| **D4** | **Remote worker host DB access** | **1.** Direct Tailnet TLS 1.3 + mTLS (`clientcert=verify-full`, per-host cert → `qm_worker`), keeping re-targeted `bd-proxy` as opt-in fallback<br>**2.** Keep SSH `bd-proxy` (re-targeted to Postgres) as the only remote path | **Accepted — Option 1: Tailnet TLS 1.3 mTLS with `bd-proxy` opt-in fallback** | Eliminates custom shell splitting (`splitCommand`) and 40-subcommand allowlist drift; Postgres roles + RLS enforce boundaries natively with per-host cert revocation and ~2–5 ms latency. |
+| **D5** | **Task CLI surface & `bd` compatibility lifecycle** | **1.** Add first-class `quartermaster task` / `quartermaster memory` AND ship a thin `shims/bd` (`quartermaster bd-compat`) during cutover, deprecating the shim after burn-in<br>**2.** Flag-day switch to `quartermaster task` only (no `bd` shim) | **Accepted — Option 1: `quartermaster task`/`memory` CLI + thin `shims/bd` compat shim during cutover** | Prevents breaking existing hooks (`bd prime`), scripts, and worker prompts on cutover day while keeping `bd close` fail-closed. |
+| **D6** | **Task notes schema** | **1.** Normalized `qm_core.task_notes (task_id, seq, actor, body, created_at)` rows with compatibility newline serializer<br>**2.** Single `notes TEXT` column mirroring Dolt `issues.notes` | **Accepted — Option 1: Normalized `qm_core.task_notes` rows** | Gives every note an immutable timestamp, actor, and sequence number; eliminates concurrent string-concatenation races while preserving full `Bead.Notes` read compatibility. |
+| **D7** | **H2 rollback-independent Witness placement (`authoritative_v2`)** | **1.** Keep `waitauthority.Witness` outside PGDATA (separate append-only witness log/failure domain)<br>**2.** Store witness commits inside Postgres only | **Accepted — Option 1: External `waitauthority.Witness` outside PGDATA** | A table inside PGDATA cannot detect a filesystem snapshot rollback of PGDATA itself; keeping `Witness` external preserves H2 restore-continuity proofs (`internal/waitauthority/restore.go`). |
+| **D8** | **Cutover & rollback strategy** | **1.** Quiesced one-shot verified import (`store import --verify`) + dry-run rehearsal + config flip + 7–14 day burn-in keeping frozen legacy archives intact (+ `store export-legacy` escape hatch)<br>**2.** Live dual-write shadow mode writing both Dolt/state-dir and Postgres | **Accepted — Option 1: Quiesced verified one-shot import + 7–14d burn-in with frozen legacy archives** | Live dual-write reintroduces split-brain on partial failures; quiesced verified import with frozen legacy archives gives deterministic parity proof and clean rollback. |
+| **D9** | **Cryptographic key storage (`tap/secret`, `events/cursor.key`)** | **1.** Keep local `0600` files outside PGDATA (never in `pg_dump` backups)<br>**2.** Store keys inside a Postgres table | **Accepted — Option 1: Local `0600` tap/cursor keys outside PGDATA** | Ensures `pg_dump` archives never contain live HMAC tap-signing or AEAD cursor-decryption keys. |
 
 ### 6.2 Dependency-ordered, file-disjoint implementation PR slices
 
@@ -1836,8 +1838,8 @@ PR 2 (Store interface) ┘         │
 
 | PR | Scope | Owned files / packages | Depends on | Verification gate |
 |---|---|---|---|---|
-| **PR 1** | Dedicated `systemd --user` Postgres unit, backup & restore-verify timers, `quartermaster store init\|doctor\|backup\|restore-verify` | `systemd/quartermaster-postgres.service`, `systemd/quartermaster-pg-backup.{service,timer}`, `systemd/quartermaster-pg-restore-verify.{service,timer}`, `launchd/*postgres*`, `store_ops.go`, `store_ops_test.go` | Sign-off (D1–D9) | Integration test spinning up ephemeral `initdb --data-checksums` + `postgres`, verifying `fsync=on` fail-closed preflight, `pg_dump` + `restore-verify`, and `SIGINT` fast shutdown |
-| **PR 2** | `internal/store/` interfaces + thin `internal/store/legacy/` wrapper over current Dolt/state-dir code (zero behavior change) | `internal/store/*.go`, `internal/store/legacy/*.go` | Sign-off (D1) | `go test ./...` green with zero behavioral diff |
+| **PR 1** | Dedicated `systemd --user` Postgres unit, backup & restore-verify timers, `quartermaster store init\|doctor\|backup\|restore-verify` | `systemd/quartermaster-postgres.service`, `systemd/quartermaster-pg-backup.{service,timer}`, `systemd/quartermaster-pg-restore-verify.{service,timer}`, `launchd/*postgres*`, `store_ops.go`, `store_ops_test.go` | Accepted (D1–D9) | Integration test spinning up ephemeral `initdb --data-checksums` + `postgres`, verifying `fsync=on` fail-closed preflight, `pg_dump` + `restore-verify`, and `SIGINT` fast shutdown |
+| **PR 2** | `internal/store/` interfaces + thin `internal/store/legacy/` wrapper over current Dolt/state-dir code (zero behavior change) | `internal/store/*.go`, `internal/store/legacy/*.go` | Accepted (D1) | `go test ./...` green with zero behavioral diff |
 | **PR 3** | Add `pgx/v5` to `go.mod`, embedded SQL migration runner (`qm_core`, `qm_auth`, `qm_views`), 6-role bootstrap, RLS & close-guard DDL, durability preflight on open | `go.mod`, `go.sum`, `internal/store/postgres/db.go`, `internal/store/postgres/migrations/*.sql`, `internal/store/postgres/migrate_test.go` | PR 1, PR 2 (D2, D3) | Ephemeral Postgres test: migrations apply cleanly, idempotent re-run, `fsync=off` rejected fail-closed, role privilege & RLS negative tests pass |
 | **PR 4** | Postgres `TaskStore` (`tasks`, `task_notes`, `task_labels`, `task_dependencies`, `memories`, `ready_tasks`), `quartermaster task` + `quartermaster memory` write commands, and `shims/bd` (`quartermaster bd-compat`) | `internal/store/postgres/tasks.go`, `task_cmd.go`, `bdcompat.go`, `shim.go` (bd shim entry), tests | PR 3 (D5, D6) | Round-trip JSON parity tests against `Bead` wire shape; `bd close` / `bd sql` refused; `qm_worker` cannot close or drop triggers |
 | **PR 5** | Postgres `waitauthority.StorageBackend` replacing monolithic `state_json` with normalized `qm_auth.*` tables + storage-level close gate | `internal/store/postgres/authority.go`, `internal/store/postgres/authority_test.go`, `tests/waitcutover/` adapter | PR 3 (D7) | Full `internal/waitauthority` + `tests/waitcutover` qualification suite passes against ephemeral Postgres (all 5 active statuses, G0–G8 goldens, raw SQL close/insert bypass rejected) |
