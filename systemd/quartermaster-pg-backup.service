@@ -1,0 +1,13 @@
+# Installed by `quartermaster store install`, which also writes a drop-in
+# (quartermaster-pg-backup.service.d/quartermaster.conf) with PATH.
+[Unit]
+Description=quartermaster: compressed pg_dump backup of dedicated PostgreSQL store
+Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/design/postgres-store-rfc.md
+After=quartermaster-postgres.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/.local/bin/quartermaster store backup
+TimeoutStartSec=10min
+Nice=10

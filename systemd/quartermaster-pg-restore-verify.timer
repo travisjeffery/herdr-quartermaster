@@ -1,0 +1,11 @@
+[Unit]
+Description=quartermaster: weekly restore verification of dedicated PostgreSQL store backup
+
+[Timer]
+OnCalendar=Sun 04:15:00
+# A verification missed while the machine slept or was off runs at the next boot.
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

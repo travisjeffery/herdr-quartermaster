@@ -1,0 +1,33 @@
+# Installed by `quartermaster store install`, which also writes a drop-in
+# (quartermaster-postgres.service.d/quartermaster.conf) with the resolved
+# postgres binary path, versioned PGDATA, config paths, and PATH.
+[Unit]
+Description=quartermaster: dedicated PostgreSQL store (fsync=on)
+Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/design/postgres-store-rfc.md
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+UMask=0077
+RuntimeDirectory=qm-pg
+RuntimeDirectoryMode=0700
+Environment=PGDATA=%h/.local/share/quartermaster/pg/pg18
+ExecStart=/usr/bin/postgres \
+  -D ${PGDATA} \
+  -c config_file=%h/.config/quartermaster/pg/postgresql.conf \
+  -c hba_file=%h/.config/quartermaster/pg/pg_hba.conf \
+  -c ident_file=%h/.config/quartermaster/pg/pg_ident.conf \
+  -c unix_socket_directories=%t/qm-pg
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGINT = PostgreSQL Fast Shutdown (disconnects LISTEN clients cleanly and checkpoints).
+# Never use SIGTERM (Smart Shutdown), which waits forever for active LISTEN sessions.
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target

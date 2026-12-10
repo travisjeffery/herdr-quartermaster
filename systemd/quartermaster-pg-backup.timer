@@ -1,0 +1,11 @@
+[Unit]
+Description=quartermaster: daily compressed backup of dedicated PostgreSQL store
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+# A backup missed while the machine slept or was off runs at the next boot.
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
