@@ -34,6 +34,30 @@ urgency:
 Snoozed non-prompt, non-`CRITICAL:` items are hidden by default (`H` toggles
 them back into view).
 
+### Filtering the queue (`/`)
+
+Press `/` in the Decision Queue to narrow it by bead ID or title. Every word
+must appear, in any case, so `/beta flag` finds `Beta rename fixture flag`.
+The queue keeps its usual urgency order, and snoozed or just-answered items
+stay hidden.
+
+- While you type, every key edits the query, including `1`–`9`, `f`, `t`,
+  `z`, `y`, `c`, `space` and `q`. Nothing is picked, confirmed, copied or
+  snoozed, and taps and scrolling are ignored. `⌫`, `^w` and `^u` edit.
+- `↵` keeps the filter and goes back to moving through the queue. It never
+  opens or answers anything. `esc` clears the query.
+- A kept filter is shown under the title as `/query  (esc clears)`, and the
+  title counts matches as `2 of 5 waiting`. Press `esc` once to clear it.
+  The next `esc` leaves the queue.
+- When nothing matches but items are still waiting, the queue says
+  `no waiting item matches /query`. That is different from `all caught up`.
+- Only matching items can be selected, opened, answered or tapped. `]`/`[`
+  and auto-advance in the Answer view step through the matches only.
+- The selection follows its bead across refreshes and reordering. If an edit
+  to the query hides the selected item, the most urgent match is selected.
+- The queue filter is separate from the main board's `/` filter. Neither
+  narrows nor changes the other.
+
 ### Zero-friction triage actions
 
 - **Direct `1`–`9` option picking everywhere:** press `1`–`9` (or tap/click an

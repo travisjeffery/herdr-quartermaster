@@ -19,6 +19,9 @@ func renderBoard(m *board, w, hgt int) string {
 	if line := filterLine(m.filter); line != "" && m.view != viewGC && m.view != viewEvents && m.view != viewAnswer && m.view != viewQueue {
 		add(ansiCyan, line)
 	}
+	if line := filterLine(m.queueFilter); line != "" && m.view == viewQueue {
+		add(ansiCyan, line)
+	}
 	// The bottom three lines: the selected bead's latest note, the status or
 	// question being asked, and the key hint.
 	rowOffset := len(lines)
@@ -188,10 +191,11 @@ func (m *board) titleLine() string {
 		}
 		return strings.Join(parts, " · ")
 	case viewQueue:
-		parts = []string{
-			"quartermaster queue",
-			fmt.Sprintf("%d waiting", len(m.queue)),
+		waiting := fmt.Sprintf("%d waiting", len(m.queue))
+		if m.queueFilterActive() {
+			waiting = fmt.Sprintf("%d of %d waiting", len(m.queue), m.queueUnfiltered)
 		}
+		parts = []string{"quartermaster queue", waiting}
 		if m.queueSnoozed > 0 {
 			parts = append(parts, fmt.Sprintf("%d snoozed", m.queueSnoozed))
 		}
@@ -203,6 +207,10 @@ func (m *board) titleLine() string {
 		if m.ans != nil {
 			if m.ans.fromQueue && m.ans.queueTotal > 0 {
 				parts = append(parts, queuePositionTag(m.ans.queueIdx, m.ans.queueTotal))
+				if m.queueFilterActive() {
+					// ]/[ and auto-advance step through the filtered queue.
+					parts = append(parts, "/"+m.queueFilter.query)
+				}
 			}
 			parts = append(parts, m.ans.beadID)
 			switch m.ans.kind {
@@ -264,6 +272,8 @@ func (m *board) hintFor(w int) string {
 		return "press a key above (or tap y/n), anything else cancels"
 	case m.filter.typing:
 		return "type to filter  ↵ keep  esc clear  ⌫ edit"
+	case m.queueFilter.typing && m.view == viewQueue:
+		return "type an id or title  ↵ keep  esc clear  ⌫ edit"
 	case m.view == viewHelp:
 		return "any key returns"
 	case m.view == viewGC:
@@ -278,9 +288,9 @@ func (m *board) hintFor(w int) string {
 		return "j/k move  ↵ jump to bead  i ack inbox  r refresh  E/esc back  ? help"
 	case m.view == viewQueue:
 		if compact {
-			return "1-9 pick  f ★rec  ↵ full  t text  z snooze  Q"
+			return "1-9 pick  f ★rec  ↵ full  t text  z snooze  / find  Q"
 		}
-		return "1-9 pick  f ★rec  t text  ↵/A full  z snooze  H snoozed  o PR  @ coord  L layout  Q board  ? help"
+		return "1-9 pick  f ★rec  t text  ↵/A full  z snooze  / filter  H snoozed  o PR  @ coord  L layout  Q board  ? help"
 	case m.view == viewAnswer:
 		if m.ans != nil && m.ans.kind == answerKindPrompt {
 			if compact {
@@ -559,10 +569,12 @@ func helpLinesFor(v boardView) []string {
 			"  ↵, A, space  open full prompt / question / RUN card (auto-advances after answer)",
 			"  z            snooze (2h, 4h, 1d, 3d, 1w, custom, or clear)",
 			"  H            show/hide snoozed items in queue",
+			"  /            filter by bead id or title (every word); while typing, every",
+			"               key edits the query: ↵ keeps it, esc clears it",
 			"  c / p / y    copy RUN command / bead id (OSC 52 works over SSH)",
 			"  o / l        open PR / Linear (or copy URL over SSH via OSC 52)",
 			"  L            cycle layout: auto, compact (<80), standard, wide (>=130 split)",
-			"  Q, esc       return to full board",
+			"  Q, esc       return to full board (esc first clears a kept filter)",
 		}
 	case viewAnswer:
 		return []string{

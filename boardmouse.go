@@ -92,11 +92,16 @@ func parseSGRMouse(k string) (mouseEvent, bool) {
 // touch taps (Moshi) and mouse clicks/scrolls (Ghostty/Rex) map cleanly to rows,
 // answer options, and confirmation actions.
 type boardHits struct {
-	width       int
-	height      int
-	splitCol    int // >0 when side-by-side wide split is active
-	rowTargets  map[int]int
-	optionRows  map[int]int
+	width      int
+	height     int
+	splitCol   int // >0 when side-by-side wide split is active
+	rowTargets map[int]int
+	// rowIDs names the bead drawn on each queue row, so a tap acts on what
+	// was drawn even if the queue was rebuilt or refiltered since.
+	rowIDs     map[int]string
+	optionRows map[int]int
+	// optionBead is the bead whose options the preview pane drew.
+	optionBead  string
 	confirmRow  int
 	confirmKeys map[string][2]int // key -> [startCol, endCol)
 }
@@ -106,7 +111,9 @@ func (h *boardHits) reset(w, hgt int) {
 	h.height = hgt
 	h.splitCol = 0
 	h.rowTargets = map[int]int{}
+	h.rowIDs = map[int]string{}
 	h.optionRows = map[int]int{}
+	h.optionBead = ""
 	h.confirmRow = -1
 	h.confirmKeys = map[string][2]int{}
 }
@@ -116,6 +123,36 @@ func (h *boardHits) recordRow(screenRow, idx int) {
 		h.rowTargets = map[int]int{}
 	}
 	h.rowTargets[screenRow] = idx
+}
+
+// recordQueueRow records a Decision Queue card row: its index in the visible
+// queue and the bead drawn there.
+func (h *boardHits) recordQueueRow(screenRow, idx int, id string) {
+	h.recordRow(screenRow, idx)
+	if h.rowIDs == nil {
+		h.rowIDs = map[int]string{}
+	}
+	h.rowIDs[screenRow] = id
+}
+
+// queueHit resolves a tap on screen row to the index of the bead drawn there
+// in the visible queue now, wherever a rebuild has moved it. ok is false when
+// nothing was drawn there or that bead is no longer visible.
+func (m *board) queueHit(row int) (int, bool) {
+	idx, ok := m.hits.rowTargets[row]
+	id := m.hits.rowIDs[row]
+	if !ok || id == "" {
+		return 0, false
+	}
+	if idx >= 0 && idx < len(m.queue) && m.queue[idx].row.bead.ID == id {
+		return idx, true
+	}
+	for i, it := range m.queue {
+		if it.row.bead.ID == id {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 func (h *boardHits) recordOption(screenRow, optNum int) {
@@ -128,6 +165,11 @@ func (h *boardHits) recordOption(screenRow, optNum int) {
 // handleMouse maps a parsed SGR mouse/touch event to board navigation/actions.
 func (m *board) handleMouse(ev mouseEvent) []cmd {
 	if ev.release {
+		return nil
+	}
+	// While the queue's '/' query is being typed, taps and wheel scrolls
+	// neither type nor act.
+	if m.queueFilter.typing && m.view == viewQueue {
 		return nil
 	}
 	inRightPane := m.hits.splitCol > 0 && ev.col > m.hits.splitCol
@@ -198,11 +240,22 @@ func (m *board) handleMouse(ev mouseEvent) []cmd {
 	case viewQueue:
 		if inRightPane {
 			if opt, ok := m.hits.optionRows[ev.row]; ok && opt >= 1 && opt <= 9 {
+				// The options drawn belong to optionBead: never send the
+				// digit to a different selection.
+				if it := m.queueSel(); it == nil || it.row.bead.ID != m.hits.optionBead {
+					m.status = "queue changed since it was drawn; tap again"
+					return nil
+				}
 				return m.key(strconv.Itoa(opt))
 			}
 			return nil
 		}
-		if idx, ok := m.hits.rowTargets[ev.row]; ok && idx >= 0 && idx < len(m.queue) {
+		if _, drawn := m.hits.rowIDs[ev.row]; drawn {
+			idx, ok := m.queueHit(ev.row)
+			if !ok {
+				m.status = "that item is no longer in the queue view"
+				return nil
+			}
 			if idx == m.queueCur {
 				return m.key("\r")
 			}
@@ -485,6 +538,7 @@ func (m *board) wideSplitLines(w, body, rowOffset int, forQueue bool) []string {
 		if selRow.bead.ID != m.scrolledOn {
 			m.scroll, m.scrolledOn = 0, selRow.bead.ID
 		}
+		m.hits.optionBead = selRow.bead.ID
 		dec := m.decisionPreviewLines(*selRow, rightW)
 		detail := make([]previewLine, 0, len(dec)+32)
 		detail = append(detail, dec...)
