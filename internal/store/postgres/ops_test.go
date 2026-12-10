@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -202,18 +203,19 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	if cur, err := o.LoadDeskCursor(ctx); err != nil || cur.Last != de3.At.UnixNano() || cur.Version != 1 {
 		t.Fatalf("LoadDeskCursor: %+v err=%v", cur, err)
 	}
-	// Out-of-range numeric prefix rows in desk_events must not defeat the
-	// monotonic cursor for valid int64 timestamp prefixes.
+	// Non-numeric and out-of-range numeric prefix rows in desk_events must
+	// neither error nor defeat the monotonic cursor for valid int64 timestamps.
 	e.exec(t, `INSERT INTO qm_core.desk_events (id, kind, payload_json)
-		VALUES ('9999999999999999999-bad-decision_needed.json', 'decision_needed', '{}'::jsonb)`)
+		VALUES ('not-a-timestamp-decision_needed.json', 'decision_needed', '{}'::jsonb),
+		       ('9999999999999999999-bad-decision_needed.json', 'decision_needed', '{}'::jsonb)`)
 	if err := o.SaveDeskCursor(ctx, store.DeskCursor{Last: 1}); err != nil {
 		t.Fatalf("SaveDeskCursor rewind 2: %v", err)
 	}
 	de4, id4, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Bead: "task-1", At: now})
 	if err != nil || !de4.At.After(de3.At) || id4 == id3 {
-		t.Fatalf("WriteDeskEvent with out-of-range prefix row: %v %q err=%v", de4.At, id4, err)
+		t.Fatalf("WriteDeskEvent with non-numeric/out-of-range prefix rows: %v %q err=%v", de4.At, id4, err)
 	}
-	e.exec(t, `DELETE FROM qm_core.desk_events WHERE id IN ($1, '9999999999999999999-bad-decision_needed.json')`, id4)
+	e.exec(t, `DELETE FROM qm_core.desk_events WHERE id IN ($1, 'not-a-timestamp-decision_needed.json', '9999999999999999999-bad-decision_needed.json')`, id4)
 	if err := o.SaveDeskCursor(ctx, store.DeskCursor{Last: de3.At.UnixNano()}); err != nil {
 		t.Fatalf("SaveDeskCursor restore: %v", err)
 	}
@@ -646,8 +648,13 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	if ds, err := o.ListPlanDigests(ctx); err != nil || len(ds) != 1 || ds[0] != planDigest {
 		t.Fatalf("ListPlanDigests: %v err=%v", ds, err)
 	}
-	if err := o.SaveWorkflow(ctx, store.WorkflowSpec{ID: "wf-1", Bead: "task-1", Steps: []store.WorkflowStep{{Name: "s1", Kind: "milestone"}}}); err != nil {
+	wfCreated := now.Add(-time.Hour)
+	if err := o.SaveWorkflow(ctx, store.WorkflowSpec{ID: "wf-1", Bead: "task-1", Created: wfCreated, Steps: []store.WorkflowStep{{Name: "s1", Kind: "milestone"}}}); err != nil {
 		t.Fatalf("SaveWorkflow: %v", err)
+	}
+	var wfRowCreated time.Time
+	if err := e.admin.Pool().QueryRow(ctx, `SELECT created_at FROM qm_core.workflows WHERE id = 'wf-1'`).Scan(&wfRowCreated); err != nil || !wfRowCreated.UTC().Equal(wfCreated) {
+		t.Fatalf("workflows.created_at = %v (err=%v), want %v", wfRowCreated, err, wfCreated)
 	}
 	if err := o.AppendWorkflowEvent(ctx, "wf-1", store.WorkflowEvent{At: now, Kind: "started"}); err != nil {
 		t.Fatalf("AppendWorkflowEvent: %v", err)
@@ -1044,6 +1051,124 @@ func opxTestOpsStoreReadOnlyAndLocks(t *testing.T, e *opxEnv) {
 	slices.Sort(smallFences)
 	if len(smallFences) != 8 || smallFences[0] != 1 || smallFences[7] != 8 {
 		t.Fatalf("small pool fences = %v, want 1..8", smallFences)
+	}
+
+	// Callback-locking helpers (WithScheduleLock, WithOutboxLedgerLock,
+	// MutateSnoozeState, UpdateSourceHealth) run caller callbacks under a
+	// session advisory lock outside any DB transaction: under MaxConns=2 with
+	// 8 concurrent waiters, nested DB queries on the same pool must not starve,
+	// zero connections may be idle in transaction during the callback, and
+	// every read-modify-write mutation must persist.
+	e.tasks(t, "sn-0", "sn-1", "sn-2", "sn-3", "sn-4", "sn-5", "sn-6", "sn-7")
+	assertNoIdleInTx := func(label string) error {
+		var idle int
+		if err := e.admin.Pool().QueryRow(ctx,
+			`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction'`).Scan(&idle); err != nil {
+			return fmt.Errorf("%s pg_stat_activity: %w", label, err)
+		}
+		if idle != 0 {
+			return fmt.Errorf("%s held %d idle-in-transaction session(s) across callback", label, idle)
+		}
+		return nil
+	}
+	const cbWorkers = 8
+	var cbWG sync.WaitGroup
+	for i := range cbWorkers {
+		cbWG.Add(1)
+		go func(idx int) {
+			defer cbWG.Done()
+			lctx, lcancel := context.WithTimeout(ctx, 10*time.Second)
+			defer lcancel()
+			if err := smallOps.WithScheduleLock(lctx, func(st *store.ScheduleState) (bool, error) {
+				if _, err := smallOps.LoadTickerState(lctx); err != nil {
+					return false, err
+				}
+				if err := assertNoIdleInTx("WithScheduleLock"); err != nil {
+					return false, err
+				}
+				st.Schedules[fmt.Sprintf("sched-%d", idx)] = store.ScheduleStateEntry{LastOutcome: "ok", LastFiredAt: now}
+				return true, nil
+			}); err != nil {
+				t.Errorf("small pool WithScheduleLock %d: %v", idx, err)
+			}
+		}(i)
+	}
+	cbWG.Wait()
+	if sst, err := smallOps.LoadScheduleState(ctx); err != nil || len(sst.Schedules) != cbWorkers {
+		t.Fatalf("small pool WithScheduleLock persisted %d schedules (err=%v), want %d", len(sst.Schedules), err, cbWorkers)
+	}
+	for i := range cbWorkers {
+		cbWG.Add(1)
+		go func(idx int) {
+			defer cbWG.Done()
+			lctx, lcancel := context.WithTimeout(ctx, 10*time.Second)
+			defer lcancel()
+			if err := smallOps.WithOutboxLedgerLock(lctx, func(l *store.OutboxLedger) (bool, error) {
+				if _, err := smallOps.LoadTickerState(lctx); err != nil {
+					return false, err
+				}
+				if err := assertNoIdleInTx("WithOutboxLedgerLock"); err != nil {
+					return false, err
+				}
+				l.Channels[fmt.Sprintf("ch-%d", idx)] = store.OutboxSurfaceState{Cursor: "c", UpdatedAt: now}
+				return true, nil
+			}); err != nil {
+				t.Errorf("small pool WithOutboxLedgerLock %d: %v", idx, err)
+			}
+		}(i)
+	}
+	cbWG.Wait()
+	if led, err := smallOps.LoadOutboxLedger(ctx); err != nil || len(led.Channels) != cbWorkers {
+		t.Fatalf("small pool WithOutboxLedgerLock persisted %d channels (err=%v), want %d", len(led.Channels), err, cbWorkers)
+	}
+	for i := range cbWorkers {
+		cbWG.Add(1)
+		go func(idx int) {
+			defer cbWG.Done()
+			lctx, lcancel := context.WithTimeout(ctx, 10*time.Second)
+			defer lcancel()
+			if err := smallOps.MutateSnoozeState(lctx, now, func(st *store.SnoozeState) error {
+				if _, err := smallOps.LoadTickerState(lctx); err != nil {
+					return err
+				}
+				if err := assertNoIdleInTx("MutateSnoozeState"); err != nil {
+					return err
+				}
+				st.Beads[fmt.Sprintf("sn-%d", idx)] = store.SnoozeEntry{Until: now.Add(time.Hour), CreatedAt: now}
+				return nil
+			}); err != nil {
+				t.Errorf("small pool MutateSnoozeState %d: %v", idx, err)
+			}
+		}(i)
+	}
+	cbWG.Wait()
+	if sn, err := smallOps.LoadSnoozeState(ctx); err != nil || len(sn.Beads) != cbWorkers {
+		t.Fatalf("small pool MutateSnoozeState persisted %d snoozes (err=%v), want %d", len(sn.Beads), err, cbWorkers)
+	}
+	for i := range cbWorkers {
+		cbWG.Add(1)
+		go func(idx int) {
+			defer cbWG.Done()
+			lctx, lcancel := context.WithTimeout(ctx, 10*time.Second)
+			defer lcancel()
+			if err := smallOps.UpdateSourceHealth(lctx, func(st *store.SourceHealthState) (bool, error) {
+				if _, err := smallOps.LoadTickerState(lctx); err != nil {
+					return false, err
+				}
+				if err := assertNoIdleInTx("UpdateSourceHealth"); err != nil {
+					return false, err
+				}
+				src := fmt.Sprintf("src-%d", idx)
+				st.Sources[src] = store.SourceHealth{Source: src, State: store.SourceStateHealthy, LastOKAt: &now}
+				return true, nil
+			}); err != nil {
+				t.Errorf("small pool UpdateSourceHealth %d: %v", idx, err)
+			}
+		}(i)
+	}
+	cbWG.Wait()
+	if sh, err := smallOps.LoadSourceHealth(ctx); err != nil || len(sh.Sources) != cbWorkers {
+		t.Fatalf("small pool UpdateSourceHealth persisted %d sources (err=%v), want %d", len(sh.Sources), err, cbWorkers)
 	}
 }
 

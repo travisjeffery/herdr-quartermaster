@@ -825,10 +825,15 @@ func (o *OpsStore) WriteDeskEvent(ctx context.Context, ev store.DeskEvent) (stor
 		}
 		// Like the legacy writer, never reuse a timestamp already present in an
 		// active or archived event id, even if the stored cursor was lowered.
+		// Nested CASE guarantees the regex guard evaluates before any numeric cast.
 		var maxID *int64
-		if err := tx.QueryRow(ctx, `SELECT max(split_part(id, '-', 1)::bigint)
-			FROM qm_core.desk_events
-			WHERE id ~ '^[0-9]{1,19}-' AND split_part(id, '-', 1)::numeric <= 9223372036854775807`).Scan(&maxID); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT max(CASE
+			WHEN id ~ '^[0-9]{1,19}-' THEN
+				CASE WHEN split_part(id, '-', 1)::numeric <= 9223372036854775807
+					THEN split_part(id, '-', 1)::bigint
+				END
+		END)
+		FROM qm_core.desk_events`).Scan(&maxID); err != nil {
 			return err
 		}
 		if maxID != nil && *maxID > last {
@@ -1326,14 +1331,8 @@ func (o *OpsStore) SaveOutboxLedger(ctx context.Context, ledger store.OutboxLedg
 }
 
 func (o *OpsStore) WithOutboxLedgerLock(ctx context.Context, fn func(*store.OutboxLedger) (bool, error)) error {
-	if err := o.begin(ctx); err != nil {
-		return err
-	}
-	return o.inTx(ctx, func(tx pgx.Tx) error {
-		if err := opxXactLock(ctx, tx, "outbox-ledger"); err != nil {
-			return err
-		}
-		l, err := o.loadLedger(ctx, tx)
+	return o.withSessionLock(ctx, "outbox-ledger", false, "", func() error {
+		l, err := o.LoadOutboxLedger(ctx)
 		if err != nil {
 			return err
 		}
@@ -1342,7 +1341,7 @@ func (o *OpsStore) WithOutboxLedgerLock(ctx context.Context, fn func(*store.Outb
 			return err
 		}
 		if dirty {
-			return o.saveLedger(ctx, tx, l)
+			return o.SaveOutboxLedger(ctx, l)
 		}
 		return nil
 	})
@@ -2508,28 +2507,22 @@ func (o *OpsStore) SaveScheduleState(ctx context.Context, st store.ScheduleState
 }
 
 // WithScheduleLock saves a dirty state even when fn fails, matching the legacy
-// store, and joins both errors.
+// store, and joins both errors. Runs fn outside any database transaction so
+// slow schedule executions cannot hit idle_in_transaction_session_timeout or
+// starve the connection pool.
 func (o *OpsStore) WithScheduleLock(ctx context.Context, fn func(*store.ScheduleState) (bool, error)) error {
-	if err := o.begin(ctx); err != nil {
-		return err
-	}
-	var fnErr error
-	err := o.inTx(ctx, func(tx pgx.Tx) error {
-		if err := opxXactLock(ctx, tx, "schedules"); err != nil {
-			return err
-		}
-		st, err := o.loadSchedules(ctx, tx)
+	return o.withSessionLock(ctx, "schedules", false, "", func() error {
+		st, err := o.LoadScheduleState(ctx)
 		if err != nil {
 			return err
 		}
-		dirty, ferr := fn(&st)
-		fnErr = ferr
+		dirty, fnErr := fn(&st)
+		var saveErr error
 		if dirty {
-			return o.saveSchedules(ctx, tx, st)
+			saveErr = o.SaveScheduleState(ctx, st)
 		}
-		return nil
+		return errors.Join(fnErr, saveErr)
 	})
-	return errors.Join(fnErr, err)
 }
 
 // ---------------------------------------------------------------------------
@@ -2599,17 +2592,11 @@ func (o *OpsStore) SaveSnoozeState(ctx context.Context, st store.SnoozeState) er
 }
 
 func (o *OpsStore) MutateSnoozeState(ctx context.Context, now time.Time, fn func(*store.SnoozeState) error) error {
-	if err := o.begin(ctx); err != nil {
-		return err
-	}
 	if now.IsZero() {
 		now = o.now()
 	}
-	return o.inTx(ctx, func(tx pgx.Tx) error {
-		if err := opxXactLock(ctx, tx, "snooze"); err != nil {
-			return err
-		}
-		st, err := o.loadSnoozes(ctx, tx)
+	return o.withSessionLock(ctx, "snooze", false, "", func() error {
+		st, err := o.LoadSnoozeState(ctx)
 		if err != nil {
 			return err
 		}
@@ -2621,7 +2608,7 @@ func (o *OpsStore) MutateSnoozeState(ctx context.Context, now time.Time, fn func
 		if err := fn(&st); err != nil {
 			return err
 		}
-		return o.saveSnoozes(ctx, tx, st)
+		return o.SaveSnoozeState(ctx, st)
 	})
 }
 
@@ -2698,14 +2685,8 @@ func (o *OpsStore) SaveSourceHealth(ctx context.Context, st store.SourceHealthSt
 }
 
 func (o *OpsStore) UpdateSourceHealth(ctx context.Context, fn func(*store.SourceHealthState) (bool, error)) error {
-	if err := o.begin(ctx); err != nil {
-		return err
-	}
-	return o.inTx(ctx, func(tx pgx.Tx) error {
-		if err := opxXactLock(ctx, tx, "source-health"); err != nil {
-			return err
-		}
-		st, err := o.loadSourceHealth(ctx, tx)
+	return o.withSessionLock(ctx, "source-health", false, "", func() error {
+		st, err := o.LoadSourceHealth(ctx)
 		if err != nil {
 			return err
 		}
@@ -2714,7 +2695,7 @@ func (o *OpsStore) UpdateSourceHealth(ctx context.Context, fn func(*store.Source
 			return err
 		}
 		if dirty {
-			return o.saveSourceHealth(ctx, tx, st)
+			return o.SaveSourceHealth(ctx, st)
 		}
 		return nil
 	})
@@ -2901,10 +2882,14 @@ func (o *OpsStore) SaveWorkflow(ctx context.Context, spec store.WorkflowSpec) er
 	if err != nil {
 		return err
 	}
+	createdAt := spec.Created
+	if createdAt.IsZero() {
+		createdAt = o.now()
+	}
 	tag, err := q.Exec(ctx, `
 		INSERT INTO qm_core.workflows (id, task_id, digest, spec_json, created_at)
-		VALUES ($1, `+opxTaskRefExpr("$2")+`, $3, $4, now())
-		ON CONFLICT (id) DO NOTHING`, spec.ID, spec.Bead, spec.Digest, raw)
+		VALUES ($1, `+opxTaskRefExpr("$2")+`, $3, $4, $5)
+		ON CONFLICT (id) DO NOTHING`, spec.ID, spec.Bead, spec.Digest, raw, opxTime(createdAt))
 	if err != nil {
 		return opxMapErr(err)
 	}

@@ -132,6 +132,9 @@ func (d *DistillStore) Save(ctx context.Context, st store.DistillState) error {
 		return fmt.Errorf("%w: distill state version %d is unsupported", store.ErrInvalidInput, st.Version)
 	}
 	return d.inTx(ctx, func(tx pgx.Tx) error {
+		if err := opxXactLock(ctx, tx, "distill"); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM qm_core.distill_proposals`); err != nil {
 			return err
 		}
@@ -183,7 +186,12 @@ func (d *DistillStore) UpsertProposal(ctx context.Context, p store.DistillPropos
 		p.ID = store.DistillProposalID(p.Kind, p.NormalizedKey)
 	}
 	return d.WithLock(ctx, func() error {
-		return d.inTx(ctx, func(tx pgx.Tx) error { return opxUpsertDistill(ctx, tx, p) })
+		return d.inTx(ctx, func(tx pgx.Tx) error {
+			if err := opxXactLock(ctx, tx, "distill"); err != nil {
+				return err
+			}
+			return opxUpsertDistill(ctx, tx, p)
+		})
 	})
 }
 
@@ -221,13 +229,14 @@ func (d *DistillStore) SetLastScanAt(ctx context.Context, at time.Time) error {
 		return err
 	}
 	return d.WithLock(ctx, func() error {
-		pool, err := d.pool()
-		if err != nil {
+		return d.inTx(ctx, func(tx pgx.Tx) error {
+			if err := opxXactLock(ctx, tx, "distill"); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO qm_core.distill_scan_state (id, last_scan_at) VALUES (1, $1)
+				ON CONFLICT (id) DO UPDATE SET last_scan_at = EXCLUDED.last_scan_at`, opxNullTime(at))
 			return err
-		}
-		_, err = pool.Exec(ctx, `INSERT INTO qm_core.distill_scan_state (id, last_scan_at) VALUES (1, $1)
-			ON CONFLICT (id) DO UPDATE SET last_scan_at = EXCLUDED.last_scan_at`, opxNullTime(at))
-		return opxMapErr(err)
+		})
 	})
 }
 

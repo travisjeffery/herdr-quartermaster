@@ -3,7 +3,9 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -218,6 +220,77 @@ func TestReviewVerifyDistillAndFrictionStores(t *testing.T) {
 	}
 	if err := e.distill.UpsertProposal(ctx, store.DistillProposal{}); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("UpsertProposal empty = %v, want ErrInvalidInput", err)
+	}
+
+	// Concurrent Save vs Save and Save vs UpsertProposal/SetLastScanAt must be
+	// serialized by the transaction advisory lock so full-replace Save never
+	// resurrects pruned rows or fails with spurious ErrConflict.
+	if err := e.distill.Save(ctx, store.DistillState{
+		Proposals: []store.DistillProposal{mk("seed-a", "a", 1), mk("seed-b", "b", 1)},
+	}); err != nil {
+		t.Fatalf("Distill.Save seed: %v", err)
+	}
+	const saveRacers = 8
+	var saveWG sync.WaitGroup
+	saveStart := make(chan struct{})
+	for i := range saveRacers {
+		saveWG.Add(1)
+		go func(idx int) {
+			defer saveWG.Done()
+			<-saveStart
+			for round := range 4 {
+				key := fmt.Sprintf("only-writer-%d-%d", idx, round)
+				if err := e.distill.Save(ctx, store.DistillState{
+					LastScanAt: now.Add(time.Duration(idx) * time.Second),
+					Proposals:  []store.DistillProposal{mk(key, key, 1)},
+				}); err != nil {
+					t.Errorf("concurrent Distill.Save(%d,%d): %v", idx, round, err)
+					return
+				}
+			}
+		}(i)
+	}
+	close(saveStart)
+	saveWG.Wait()
+	afterSaves, err := e.distill.ListProposals(ctx, "")
+	if err != nil || len(afterSaves) != 1 {
+		t.Fatalf("concurrent Distill.Save resurrected rows: got %d (%+v), err=%v, want exactly 1", len(afterSaves), afterSaves, err)
+	}
+	var mixWG sync.WaitGroup
+	mixStart := make(chan struct{})
+	for i := range 6 {
+		mixWG.Add(1)
+		go func(idx int) {
+			defer mixWG.Done()
+			<-mixStart
+			for round := range 4 {
+				switch idx % 3 {
+				case 0:
+					if err := e.distill.Save(ctx, store.DistillState{
+						LastScanAt: now.Add(time.Duration(round) * time.Second),
+						Proposals:  []store.DistillProposal{mk("shared-key", fmt.Sprintf("save-%d-%d", idx, round), round+1)},
+					}); err != nil {
+						t.Errorf("mixed Distill.Save: %v", err)
+						return
+					}
+				case 1:
+					if err := e.distill.UpsertProposal(ctx, mk("shared-key", fmt.Sprintf("upsert-%d-%d", idx, round), round+1)); err != nil {
+						t.Errorf("mixed Distill.UpsertProposal: %v", err)
+						return
+					}
+				case 2:
+					if err := e.distill.SetLastScanAt(ctx, now.Add(time.Duration(round)*time.Minute)); err != nil {
+						t.Errorf("mixed Distill.SetLastScanAt: %v", err)
+						return
+					}
+				}
+			}
+		}(i)
+	}
+	close(mixStart)
+	mixWG.Wait()
+	if afterMix, err := e.distill.ListProposals(ctx, ""); err != nil || len(afterMix) != 1 || afterMix[0].NormalizedKey != "shared-key" {
+		t.Fatalf("mixed concurrent distill state: %+v err=%v", afterMix, err)
 	}
 
 	// FrictionStore: record with redaction, list filtering and limit.

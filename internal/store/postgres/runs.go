@@ -766,10 +766,10 @@ func (r *RunStore) appendJobEvent(ctx context.Context, tx pgx.Tx, spec store.Job
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE qm_core.jobs SET state = $2, terminal = $3, canceled = $4, attempts = $5, result_json = $6,
-			updated_at = $7, finished_at = $8
+			updated_at = $7, finished_at = $8, task_id = COALESCE(task_id, `+opxTaskRefExpr("$9")+`)
 		WHERE id = $1`,
 		spec.ID, view.State, view.Terminal, view.Canceled, max(view.Attempts, 0), status,
-		opxLedgerTime(view.UpdatedAt), opxNullTimePtr(view.FinishedAt)); err != nil {
+		opxLedgerTime(view.UpdatedAt), opxNullTimePtr(view.FinishedAt), view.Bead); err != nil {
 		return store.JobView{}, err
 	}
 	return view, nil

@@ -154,6 +154,14 @@ func opxTestRunStoreDelegationsJobsClaimsHoldsAndKeys(t *testing.T, e *opxEnv) {
 	if err != nil || other.Bead != "" {
 		t.Fatalf("CreateJob non-task target: %+v err=%v", other, err)
 	}
+	// Backfill jobs.task_id when a non-task-targeted job later resolves a known task.
+	if err := r.AppendJobEvent(ctx, store.JobSpec{ID: other.Job}, store.JobEvent{At: now.Add(2 * time.Second), Kind: store.JobEventClaimed, Bead: "task-10"}); err != nil {
+		t.Fatalf("AppendJobEvent backfill task_id: %v", err)
+	}
+	var backfilledTask string
+	if err := e.admin.Pool().QueryRow(ctx, `SELECT COALESCE(task_id, '') FROM qm_core.jobs WHERE id = $1`, other.Job).Scan(&backfilledTask); err != nil || backfilledTask != "task-10" {
+		t.Fatalf("backfilled jobs.task_id = %q (err=%v), want task-10", backfilledTask, err)
+	}
 	if _, _, err := r.CreateJob(ctx, store.JobSpec{Key: "k", Request: store.JobRequest{Verb: "NOPE"}}); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("CreateJob bad verb = %v, want ErrInvalidInput", err)
 	}
