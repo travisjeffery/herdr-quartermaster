@@ -335,7 +335,9 @@ func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 	if arManifestPath != "" {
 		env += " QUARTERMASTER_AUTORESEARCH_MANIFEST=" + shellQuote(arManifestPath)
 	}
-	env += execEnv(id)
+	if ex := execEnv(id); ex != "" && !strings.Contains(env, ex) {
+		env += ex
+	}
 	_ = h.Run(pane, env)
 	if err := h.AgentStart(name, kind, pane, args...); err != nil {
 		if !strings.Contains(err.Error(), "agent_not_ready") {

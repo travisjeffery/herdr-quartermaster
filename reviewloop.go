@@ -20,6 +20,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
@@ -465,6 +466,11 @@ func lockReviewLoop(id string) (func(), error) {
 	if !beadName.MatchString(id) {
 		return nil, fmt.Errorf("%w: invalid bead id %q", errReviewLoop, id)
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		return rt.acquireAdvisoryLock(context.Background(), "review:"+id, true, fmt.Sprintf("review loop for %s is already updating", id))
+	}
 	dir := filepath.Join(runDir(), "locks")
 	if err := ensurePrivateDir(dir); err != nil {
 		return nil, err
@@ -484,6 +490,28 @@ func lockReviewLoop(id string) (func(), error) {
 }
 
 func loadReviewLoop(id string) (ReviewLoopState, bool, error) {
+	if !beadName.MatchString(id) {
+		return ReviewLoopState{}, false, fmt.Errorf("%w: invalid bead id %q", errReviewLoop, id)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return ReviewLoopState{}, false, err
+	} else if ok {
+		sst, found, gerr := rt.reviews.Get(context.Background(), id)
+		if gerr != nil || !found {
+			return ReviewLoopState{}, false, gerr
+		}
+		out, cerr := storeConvert[ReviewLoopState](sst)
+		if cerr != nil {
+			return ReviewLoopState{}, false, cerr
+		}
+		if out.Version == 0 {
+			out.Version = reviewLoopSchemaVersion
+		}
+		if out.MaxRounds < 0 {
+			out.MaxRounds = defaultReviewMaxRounds
+		}
+		return out, true, nil
+	}
 	p, err := reviewLoopPath(id)
 	if err != nil {
 		return ReviewLoopState{}, false, err
@@ -508,16 +536,65 @@ func loadReviewLoop(id string) (ReviewLoopState, bool, error) {
 	return st, true, nil
 }
 
+// pgReviewRoundsForSave returns the active-cycle rounds deduplicated by both
+// round number and head SHA (keeping the latest entry) so qm_core.review_rounds
+// UNIQUE (task_id, round) and UNIQUE (task_id, head_sha) constraints are always
+// satisfied. Pre-reset cycle history is preserved in audit journal records and
+// append-only task notes.
+func pgReviewRoundsForSave(rounds []ReviewRound) []ReviewRound {
+	if len(rounds) == 0 {
+		return nil
+	}
+	start := 0
+	for i := len(rounds) - 1; i >= 0; i-- {
+		if rounds[i].Round == 1 {
+			start = i
+			break
+		}
+	}
+	active := rounds[start:]
+	var rev []ReviewRound
+	seenRound := map[int]bool{}
+	seenHead := map[string]bool{}
+	for i := len(active) - 1; i >= 0; i-- {
+		r := active[i]
+		head := strings.ToLower(strings.TrimSpace(r.HeadSHA))
+		if r.Round < 1 || head == "" || seenRound[r.Round] || seenHead[head] {
+			continue
+		}
+		seenRound[r.Round] = true
+		seenHead[head] = true
+		r.HeadSHA = head
+		rev = append(rev, r)
+	}
+	slices.Reverse(rev)
+	return rev
+}
+
 func saveReviewLoop(st ReviewLoopState) error {
-	p, err := reviewLoopPath(st.Bead)
-	if err != nil {
-		return err
+	if !beadName.MatchString(st.Bead) {
+		return fmt.Errorf("%w: invalid bead id %q", errReviewLoop, st.Bead)
 	}
 	if st.Version == 0 {
 		st.Version = reviewLoopSchemaVersion
 	}
 	if st.MaxRounds < 0 {
 		st.MaxRounds = defaultReviewMaxRounds
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		pgState := st
+		pgState.Rounds = pgReviewRoundsForSave(st.Rounds)
+		sst, cerr := storeConvert[store.ReviewLoopState](pgState)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.reviews.Save(context.Background(), sst)
+	}
+	p, err := reviewLoopPath(st.Bead)
+	if err != nil {
+		return err
 	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -527,6 +604,18 @@ func saveReviewLoop(st ReviewLoopState) error {
 }
 
 func listReviewLoops() ([]ReviewLoopState, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.reviews.List(context.Background())
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(list) == 0 {
+			return nil, nil
+		}
+		return storeConvert[[]ReviewLoopState](list)
+	}
 	entries, err := os.ReadDir(reviewLoopsDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -1029,6 +1118,26 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	if opts.Reset {
 		if !cfg.isOperator(by) {
 			return ReviewRequestResult{}, fmt.Errorf("%w: --reset requires --by %s; automated callers cannot bypass the review round cap", errReviewLoop, op)
+		}
+		if pg, pgErr := runtimeStoreIsPostgres(); pgErr == nil && pg && len(st.Rounds) > 0 {
+			parts := make([]string, 0, len(st.Rounds))
+			for _, r := range st.Rounds {
+				v := r.Verdict
+				if v == "" {
+					v = "pending"
+				}
+				parts = append(parts, fmt.Sprintf("r%d@%s=%s", r.Round, short(r.HeadSHA), v))
+			}
+			_ = appendJournal(journalRecord{
+				At:     now,
+				Kind:   journalReview,
+				Bead:   id,
+				Class:  -1,
+				Action: "reset",
+				Pass:   true,
+				Text:   fmt.Sprintf("review loop reset by %s; archived prior cycle (%s)", by, strings.Join(parts, ", ")),
+			})
+			st.Rounds = nil
 		}
 		st.State = ""
 		st.CurrentRound = 0

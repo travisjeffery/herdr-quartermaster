@@ -19,6 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 const (
@@ -210,6 +212,11 @@ func notifyStatusPath() string { return filepath.Join(notifyDir(), "status.json"
 func notifyLeasePath() string  { return filepath.Join(notifyDir(), "lease") }
 
 func withNotifyLock(fn func() error) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.ops.WithNotifyLock(context.Background(), fn)
+	}
 	if err := rpcPrivateDir(notifyDir()); err != nil {
 		return err
 	}
@@ -226,6 +233,28 @@ func withNotifyLock(fn func() error) error {
 }
 
 func loadNotifyStatus() (notifyStatusFile, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return notifyStatusFile{}, err
+	} else if ok {
+		sst, lerr := rt.ops.LoadNotifyStatus(context.Background())
+		if lerr != nil {
+			return notifyStatusFile{}, lerr
+		}
+		st, cerr := storeConvert[notifyStatusFile](sst)
+		if cerr != nil {
+			return notifyStatusFile{}, cerr
+		}
+		if st.Version == 0 {
+			st.Version = notifyStatusVersion
+		}
+		if st.Sinks == nil {
+			st.Sinks = map[string]notifySinkState{}
+		}
+		if st.Episodes == nil {
+			st.Episodes = map[string]notifyEpisode{}
+		}
+		return st, nil
+	}
 	var st notifyStatusFile
 	b, err := os.ReadFile(notifyStatusPath())
 	if errors.Is(err, os.ErrNotExist) {
@@ -262,6 +291,15 @@ func saveNotifyStatus(st notifyStatusFile) error {
 	}
 	if st.Episodes == nil {
 		st.Episodes = map[string]notifyEpisode{}
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sst, cerr := storeConvert[store.NotifyStatusFile](st)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveNotifyStatus(context.Background(), sst)
 	}
 	if err := rpcPrivateDir(notifyDir()); err != nil {
 		return err
@@ -1104,8 +1142,14 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 			}
 		}
 		if !hasReason {
-			if _, err := os.Stat(notifyStatusPath()); errors.Is(err, os.ErrNotExist) {
-				return nil
+			pg, pgErr := runtimeStoreIsPostgres()
+			if pgErr != nil {
+				return pgErr
+			}
+			if !pg {
+				if _, err := os.Stat(notifyStatusPath()); errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
 			}
 		}
 	}

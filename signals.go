@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Signals are named facts a worker sets on its own bead for other workers to
@@ -216,6 +219,11 @@ func validateSignalEmit(req *signalEmitRequest) error {
 // withSignalLock runs fn holding the signal's flock: emits of one signal
 // serialize, so seq rises by one per value.
 func withSignalLock(bead, name string, fn func() error) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.withAdvisoryLock(context.Background(), "signal:"+bead+"/"+name, fn)
+	}
 	dir := filepath.Join(signalsDir(), bead)
 	return withFlock(dir, filepath.Join(dir, name+".lock"), fn)
 }
@@ -223,6 +231,18 @@ func withSignalLock(bead, name string, fn func() error) error {
 // readSignalHistory is every value of bead/name, oldest first; nil when it
 // was never set. A line that does not parse (a write cut short) is skipped.
 func readSignalHistory(bead, name string) ([]signalRecord, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListSignals(context.Background(), bead, name)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(list) == 0 {
+			return nil, nil
+		}
+		return storeConvert[[]signalRecord](list)
+	}
 	b, err := os.ReadFile(signalPath(bead, name))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -287,6 +307,20 @@ func emitSignal(req signalEmitRequest, by *qmpActor, now time.Time) (signalRecor
 				Seq: seq + 1, Source: req.Source, By: by, Evidence: req.Evidence, Note: req.Note, At: now,
 			}
 			fresh = true
+			if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+				return rerr
+			} else if ok {
+				srec, cerr := storeConvert[store.SignalRecord](rec)
+				if cerr != nil {
+					return cerr
+				}
+				stored, aerr := rt.ops.AppendSignal(context.Background(), srec)
+				if aerr != nil {
+					return aerr
+				}
+				rec, cerr = storeConvert[signalRecord](stored)
+				return cerr
+			}
 			return appendPrivateJSONL(signalPath(req.Bead, req.Name), rec)
 		})
 		if err != nil {
@@ -308,6 +342,11 @@ func emitSignal(req signalEmitRequest, by *qmpActor, now time.Time) (signalRecor
 // listSignals is the latest value of every signal, of one bead when bead is
 // set, ordered by bead and name.
 func listSignals(bead string) ([]signalRecord, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		return rt.listLatestSignals(context.Background(), bead)
+	}
 	beads, err := os.ReadDir(signalsDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

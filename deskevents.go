@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Desk events are the delegated desk session's inbox (coordinator_mode =
@@ -230,6 +233,11 @@ var deskCursorMu sync.Mutex
 // withDeskCursorLock runs fn holding the desk cursor lock. Never run slow
 // subprocesses or network calls inside fn.
 func withDeskCursorLock(fn func() error) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.withAdvisoryLock(context.Background(), "desk-cursor", fn)
+	}
 	deskCursorMu.Lock()
 	defer deskCursorMu.Unlock()
 	if err := rpcPrivateDir(deskStateDir()); err != nil {
@@ -248,6 +256,15 @@ type deskCursor struct {
 // lock). Without a readable cursor file it is the newest event's, pending
 // or archived, read from their file names.
 func loadDeskCursor() time.Time {
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		c, cerr := rt.ops.LoadDeskCursor(context.Background())
+		if cerr == nil && c.Last > 0 {
+			return time.Unix(0, c.Last)
+		}
+		return time.Time{}
+	} else if err != nil {
+		return time.Time{}
+	}
 	var c deskCursor
 	if rpcLoad(deskCursorPath(), &c) == nil && c.Last > 0 {
 		return time.Unix(0, c.Last)
@@ -282,6 +299,11 @@ func prepareDeskEvent(e *DeskEvent) error {
 	}
 	if err := validateDeskEvent(*e); err != nil {
 		return err
+	}
+	if pg, err := runtimeStoreIsPostgres(); err != nil {
+		return err
+	} else if pg {
+		return nil
 	}
 	if err := rpcPrivateDir(deskStateDir()); err != nil {
 		return err
@@ -320,6 +342,23 @@ func storeDeskEvent(e DeskEvent) (DeskEvent, string, error) {
 // the cursor lock. The cursor moves first: a crash before the event is
 // stored leaves a gap, never a later event stamped at or below it.
 func storeDeskEventLocked(e DeskEvent) (DeskEvent, string, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return DeskEvent{}, "", err
+	} else if ok {
+		se, cerr := storeConvert[store.DeskEvent](e)
+		if cerr != nil {
+			return DeskEvent{}, "", cerr
+		}
+		stored, name, werr := rt.ops.WriteDeskEvent(context.Background(), se)
+		if werr != nil {
+			return DeskEvent{}, "", werr
+		}
+		out, cerr := storeConvert[DeskEvent](stored)
+		if cerr != nil {
+			return DeskEvent{}, "", cerr
+		}
+		return out, name, nil
+	}
 	if last := loadDeskCursor(); !e.At.After(last) {
 		e.At = last.Add(time.Nanosecond)
 	}
@@ -344,8 +383,14 @@ func storeDeskEventLocked(e DeskEvent) (DeskEvent, string, error) {
 // taken from them never passes over an event it did not see. With no desk
 // inbox it lists nothing and creates nothing.
 func pendingDeskWake(after, now time.Time) ([]DeskEventItem, error) {
-	if _, err := os.Lstat(deskEventsDir()); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+	pg, pgErr := runtimeStoreIsPostgres()
+	if pgErr != nil {
+		return nil, pgErr
+	}
+	if !pg {
+		if _, err := os.Lstat(deskEventsDir()); errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
 	}
 	var out []DeskEventItem
 	err := withDeskCursorLock(func() error {
@@ -374,6 +419,27 @@ func deskWatermark(after time.Time, items []DeskEventItem) time.Time {
 // readDeskEvents lists the pending desk events, oldest first. A missing
 // directory is an empty inbox: reading never creates it.
 func readDeskEvents() ([]DeskEventItem, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListDeskEvents(context.Background())
+		if lerr != nil {
+			return nil, lerr
+		}
+		items := make([]DeskEventItem, 0, len(list))
+		for _, raw := range list {
+			ev, cerr := storeConvert[DeskEvent](raw.DeskEvent)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if !knownDeskEventKind(ev.Kind) {
+				continue
+			}
+			items = append(items, DeskEventItem{DeskEvent: ev, File: raw.ID})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].File < items[j].File })
+		return items, nil
+	}
 	entries, err := os.ReadDir(deskEventsDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -407,6 +473,11 @@ func deskEventsDoneFiles(files []string) (int, error) {
 	if len(files) == 0 {
 		return 0, nil
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return 0, err
+	} else if ok {
+		return rt.ops.ArchiveDeskEvents(context.Background(), files)
+	}
 	if err := rpcPrivateDir(deskEventsDoneDir()); err != nil {
 		return 0, err
 	}
@@ -428,6 +499,12 @@ func deskEventsDoneFiles(files []string) (int, error) {
 // whose watermark is cursor: the desk session's acknowledgement must name a
 // real event, never a bare cursor.
 func deskEventExists(cursor string, at time.Time) bool {
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		found, ferr := rt.deskEventExists(context.Background(), cursor, at)
+		return ferr == nil && found
+	} else if err != nil {
+		return false
+	}
 	for _, dir := range []string{deskEventsDir(), deskEventsDoneDir()} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -475,6 +552,25 @@ type deskEscalations struct {
 func deskEscalationsPath() string { return filepath.Join(deskStateDir(), deskEscalationsFile) }
 
 func loadDeskEscalations() (deskEscalations, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return deskEscalations{Version: 2, Seen: map[string]time.Time{}, Routed: map[string]string{}}, err
+	} else if ok {
+		se, lerr := rt.ops.LoadDeskEscalations(context.Background())
+		if lerr != nil {
+			return deskEscalations{Version: 2, Seen: map[string]time.Time{}, Routed: map[string]string{}}, lerr
+		}
+		r, cerr := storeConvert[deskEscalations](se)
+		if cerr != nil {
+			return deskEscalations{Version: 2, Seen: map[string]time.Time{}, Routed: map[string]string{}}, cerr
+		}
+		if r.Seen == nil {
+			r.Seen = map[string]time.Time{}
+		}
+		if r.Routed == nil {
+			r.Routed = map[string]string{}
+		}
+		return r, nil
+	}
 	r := deskEscalations{Version: 2, Seen: map[string]time.Time{}, Routed: map[string]string{}}
 	err := rpcLoad(deskEscalationsPath(), &r)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -493,6 +589,15 @@ func loadDeskEscalations() (deskEscalations, error) {
 }
 
 func (r deskEscalations) save() error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		se, cerr := storeConvert[store.DeskEscalations](r)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveDeskEscalations(context.Background(), se)
+	}
 	if err := rpcPrivateDir(deskStateDir()); err != nil {
 		return err
 	}
@@ -637,6 +742,25 @@ func deskAlertItems(pending []InboxItem, now time.Time) []InboxItem {
 			out = append(out, it)
 			seen[it.File] = true
 		}
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		archived, aerr := rt.ops.ListArchivedInbox(context.Background(), now.Add(-deskArchivedAlertWindow))
+		if aerr != nil {
+			return out
+		}
+		for _, raw := range archived {
+			if seen[raw.ID] {
+				continue
+			}
+			ev, cerr := storeConvert[Event](raw.InboxEvent)
+			if cerr == nil && slices.Contains(deskAlertKinds, ev.Kind) {
+				out = append(out, InboxItem{Event: ev, File: raw.ID})
+				seen[raw.ID] = true
+			}
+		}
+		return out
+	} else if err != nil {
+		return out
 	}
 	done := filepath.Join(inboxDir(), "done")
 	entries, err := os.ReadDir(done)
@@ -842,7 +966,13 @@ func retireDeskDecisions() (int, error) {
 		}
 	}
 	n, err := deskEventsDoneFiles(files)
-	if rerr := os.Remove(deskEscalationsPath()); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		err = errors.Join(err, rerr)
+	} else if ok {
+		if derr := rt.deleteDeskEscalations(context.Background()); derr != nil {
+			err = errors.Join(err, derr)
+		}
+	} else if rerr := os.Remove(deskEscalationsPath()); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 		err = errors.Join(err, rerr)
 	}
 	return n, err
@@ -924,6 +1054,15 @@ func emitDeskDelegationEvent(d Delegation, now time.Time) (DeskEvent, bool, erro
 // (<stamp>-<id>-<kind>.json) is found by name first, and one named for its
 // bead, as results were before, by reading the rest.
 func findDeskDelegationEvent(id string, kind DeskEventKind) (DeskEvent, bool) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return DeskEvent{}, false
+	} else if ok {
+		ev, found, ferr := rt.findDeskDelegationEvent(context.Background(), id, kind)
+		if ferr != nil || !found {
+			return DeskEvent{}, false
+		}
+		return ev, true
+	}
 	suffix := "-" + string(kind) + deskEventFileSuffix
 	named := "-" + deskEventSlug(DeskEvent{Kind: kind, DelegationID: id}) + suffix
 	var legacy []string
@@ -1063,6 +1202,19 @@ func matchDeskAck(raw string, items []DeskEventItem) (deskAck, error) {
 // deskEventArchived reports a desk event, or a delegation's result, that
 // is archived already.
 func deskEventArchived(id string) bool {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return false
+	} else if ok {
+		if archived, aerr := rt.deskEventArchivedByID(context.Background(), id); aerr == nil && archived {
+			return true
+		}
+		for _, kind := range []DeskEventKind{DeskDelegationDone, DeskDelegationFailed} {
+			if _, ok := findDeskDelegationEvent(id, kind); ok {
+				return true
+			}
+		}
+		return false
+	}
 	if _, err := os.Lstat(filepath.Join(deskEventsDoneDir(), id+deskEventFileSuffix)); err == nil {
 		return true
 	}

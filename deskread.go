@@ -334,8 +334,14 @@ func deskReadPageEnd(items []DeskEventItem, limit int) int {
 // listed and after the newest stamp issued. With no desk inbox it lists
 // nothing and creates nothing.
 func pendingDeskEventsAfter(after int64) (out []DeskEventItem, pending int, issued int64, err error) {
-	if _, err := os.Lstat(deskEventsDir()); errors.Is(err, fs.ErrNotExist) {
-		return nil, 0, 0, nil
+	pg, pgErr := runtimeStoreIsPostgres()
+	if pgErr != nil {
+		return nil, 0, 0, pgErr
+	}
+	if !pg {
+		if _, err := os.Lstat(deskEventsDir()); errors.Is(err, fs.ErrNotExist) {
+			return nil, 0, 0, nil
+		}
 	}
 	err = withDeskCursorLock(func() error {
 		items, err := readDeskEvents()

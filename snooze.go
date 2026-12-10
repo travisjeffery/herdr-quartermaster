@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // defaultNeedsMeParkedDays is how long an agentless, non-critical needs_me bead
@@ -43,6 +46,23 @@ func snoozeLockPath() string { return filepath.Join(stateDir(), "snooze.lock") }
 
 func loadSnoozeState() SnoozeState {
 	st := SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}}
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		sst, lerr := rt.ops.LoadSnoozeState(context.Background())
+		if lerr == nil {
+			if conv, cerr := storeConvert[SnoozeState](sst); cerr == nil {
+				st = conv
+			}
+		}
+		if st.Version == 0 {
+			st.Version = 1
+		}
+		if st.Beads == nil {
+			st.Beads = map[string]SnoozeEntry{}
+		}
+		return st
+	} else if err != nil {
+		return st
+	}
 	b, err := os.ReadFile(snoozePath())
 	if err != nil {
 		return st
@@ -66,6 +86,15 @@ func saveSnoozeState(st SnoozeState) error {
 	if st.Beads == nil {
 		st.Beads = map[string]SnoozeEntry{}
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sst, cerr := storeConvert[store.SnoozeState](st)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveSnoozeState(context.Background(), sst)
+	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
@@ -74,6 +103,31 @@ func saveSnoozeState(st SnoozeState) error {
 }
 
 func mutateSnoozeState(now time.Time, fn func(*SnoozeState) error) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.ops.MutateSnoozeState(context.Background(), now, func(sst *store.SnoozeState) error {
+			st, cerr := storeConvert[SnoozeState](*sst)
+			if cerr != nil {
+				return cerr
+			}
+			if st.Version == 0 {
+				st.Version = 1
+			}
+			if st.Beads == nil {
+				st.Beads = map[string]SnoozeEntry{}
+			}
+			if ferr := fn(&st); ferr != nil {
+				return ferr
+			}
+			conv, cerr := storeConvert[store.SnoozeState](st)
+			if cerr != nil {
+				return cerr
+			}
+			*sst = conv
+			return nil
+		})
+	}
 	if err := os.MkdirAll(stateDir(), 0o755); err != nil {
 		return err
 	}

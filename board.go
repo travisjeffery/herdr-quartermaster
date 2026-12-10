@@ -357,13 +357,10 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return strings.TrimSpace(buf.String()), err
 		},
 
-		note:      bd.Note,
-		setStatus: bd.SetStatus,
-		setLabel:  bd.SetLabel,
-		setPriority: func(id string, p int) error {
-			_, err := bd.run("update", id, "--priority", fmt.Sprint(p))
-			return err
-		},
+		note:        bd.Note,
+		setStatus:   bd.SetStatus,
+		setLabel:    bd.SetLabel,
+		setPriority: bd.SetPriority,
 		close: func(id, reason string) error {
 			if cfg.isAuthoritativeV2() {
 				return authorityUnprovisionedErr(waitauthority.ScopeHumanEval)
@@ -371,11 +368,15 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return closeBead(cfg, liveCloseEnv(cfg), id, reason, cfg.operatorName(), io.Discard)
 		},
 		child: func(parent Bead, title string) (string, error) {
-			out, err := bd.run("create", title, "-t", "task", "-p", fmt.Sprint(parent.Priority), "--parent", parent.ID, "--silent")
-			return strings.TrimSpace(string(out)), err
+			created, err := bd.Create(BeadCreateOpts{
+				Title:    title,
+				Type:     "task",
+				Priority: parent.Priority,
+				Parent:   parent.ID,
+			})
+			return created.ID, err
 		},
 		create: func(title, repo, role string) (string, error) {
-			args := []string{"create", title, "-t", "task", "-p", "2"}
 			var labels []string
 			if repo != "" {
 				labels = append(labels, repoLabel+repo)
@@ -383,12 +384,13 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			if role != "" && role != roleImplementer {
 				labels = append(labels, roleLabel+role)
 			}
-			if len(labels) > 0 {
-				args = append(args, "-l", strings.Join(labels, ","))
-			}
-			args = append(args, "--silent")
-			out, err := bd.run(args...)
-			return strings.TrimSpace(string(out)), err
+			created, err := bd.Create(BeadCreateOpts{
+				Title:    title,
+				Type:     "task",
+				Priority: 2,
+				Labels:   labels,
+			})
+			return created.ID, err
 		},
 		prompt: h.Prompt,
 		askCoordinator: func(text string) (string, error) {

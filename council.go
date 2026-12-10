@@ -22,6 +22,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
@@ -243,6 +244,17 @@ func lockCouncil(id string) (func(), error) {
 	if !beadName.MatchString(id) {
 		return nil, fmt.Errorf("%w: invalid bead id %q", errCouncil, id)
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		ctx, cancel := context.WithTimeout(context.Background(), councilLockTimeout)
+		defer cancel()
+		unlock, aerr := rt.acquireAdvisoryLock(ctx, "council:"+id, false, fmt.Sprintf("council for %s is busy", id))
+		if errors.Is(aerr, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: council for %s is busy", errBusy, id)
+		}
+		return unlock, aerr
+	}
 	dir := filepath.Join(runDir(), "locks")
 	if err := ensurePrivateDir(dir); err != nil {
 		return nil, err
@@ -280,6 +292,25 @@ func lockCouncil(id string) (func(), error) {
 }
 
 func loadCouncil(id string) (CouncilState, bool, error) {
+	if !beadName.MatchString(id) {
+		return CouncilState{}, false, fmt.Errorf("%w: invalid bead id %q", errCouncil, id)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return CouncilState{}, false, err
+	} else if ok {
+		sst, found, gerr := rt.ops.GetCouncil(context.Background(), id)
+		if gerr != nil || !found {
+			return CouncilState{}, false, gerr
+		}
+		st, cerr := storeConvert[CouncilState](sst)
+		if cerr != nil {
+			return CouncilState{}, false, cerr
+		}
+		if st.Version == 0 {
+			st.Version = councilSchemaVersion
+		}
+		return st, true, nil
+	}
 	p, err := councilStatePath(id)
 	if err != nil {
 		return CouncilState{}, false, err
@@ -302,12 +333,24 @@ func loadCouncil(id string) (CouncilState, bool, error) {
 }
 
 func saveCouncil(st CouncilState) error {
-	p, err := councilStatePath(st.Bead)
-	if err != nil {
-		return err
+	if !beadName.MatchString(st.Bead) {
+		return fmt.Errorf("%w: invalid bead id %q", errCouncil, st.Bead)
 	}
 	if st.Version == 0 {
 		st.Version = councilSchemaVersion
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sst, cerr := storeConvert[store.CouncilState](st)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveCouncil(context.Background(), sst)
+	}
+	p, err := councilStatePath(st.Bead)
+	if err != nil {
+		return err
 	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -317,6 +360,23 @@ func saveCouncil(st CouncilState) error {
 }
 
 func listCouncils() ([]CouncilState, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListCouncils(context.Background())
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(list) == 0 {
+			return nil, nil
+		}
+		out, cerr := storeConvert[[]CouncilState](list)
+		if cerr != nil {
+			return nil, cerr
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Bead < out[j].Bead })
+		return out, nil
+	}
 	entries, err := os.ReadDir(councilsDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

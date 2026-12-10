@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Durable per-source health tracking (<state>/source-health.json) so failed or
@@ -81,6 +84,32 @@ var sourceHealthMu sync.Mutex
 // withSourceHealthLock serializes updates across goroutines and processes while
 // performing atomic write-and-rename updates to source-health.json.
 func withSourceHealthLock(fn func(*sourceHealthStore) (bool, error)) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.ops.UpdateSourceHealth(context.Background(), func(sh *store.SourceHealthState) (bool, error) {
+			s, cerr := storeConvert[sourceHealthStore](*sh)
+			if cerr != nil {
+				return false, cerr
+			}
+			if s.Version == 0 {
+				s.Version = sourceHealthVersion
+			}
+			if s.Sources == nil {
+				s.Sources = map[string]SourceHealth{}
+			}
+			dirty, ferr := fn(&s)
+			if ferr != nil || !dirty {
+				return false, ferr
+			}
+			conv, cerr := storeConvert[store.SourceHealthState](s)
+			if cerr != nil {
+				return false, cerr
+			}
+			*sh = conv
+			return true, nil
+		})
+	}
 	sourceHealthMu.Lock()
 	defer sourceHealthMu.Unlock()
 
@@ -116,6 +145,25 @@ func withSourceHealthLock(fn func(*sourceHealthStore) (bool, error)) error {
 }
 
 func readSourceHealthFile() (sourceHealthStore, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return sourceHealthStore{}, err
+	} else if ok {
+		sh, lerr := rt.ops.LoadSourceHealth(context.Background())
+		if lerr != nil {
+			return sourceHealthStore{}, lerr
+		}
+		s, cerr := storeConvert[sourceHealthStore](sh)
+		if cerr != nil {
+			return sourceHealthStore{}, cerr
+		}
+		if s.Version == 0 {
+			s.Version = sourceHealthVersion
+		}
+		if s.Sources == nil {
+			s.Sources = map[string]SourceHealth{}
+		}
+		return s, nil
+	}
 	b, err := os.ReadFile(sourceHealthPath())
 	if errors.Is(err, fs.ErrNotExist) {
 		return sourceHealthStore{
@@ -329,8 +377,14 @@ func recordSourceStale(source string, reason string, lastOKAt time.Time, at time
 // clearSourceHealth removes source from source-health.json when that source is
 // disabled. It is a no-op if source-health.json does not exist.
 func clearSourceHealth(source string) error {
-	if _, err := os.Stat(sourceHealthPath()); errors.Is(err, fs.ErrNotExist) {
-		return nil
+	pg, pgErr := runtimeStoreIsPostgres()
+	if pgErr != nil {
+		return pgErr
+	}
+	if !pg {
+		if _, err := os.Stat(sourceHealthPath()); errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 	}
 	return withSourceHealthLock(func(s *sourceHealthStore) (bool, error) {
 		if _, ok := s.Sources[source]; !ok {

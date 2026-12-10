@@ -386,10 +386,14 @@ func withoutPiArg(args []string, flag string) []string {
 // Beads attribution and [agents.pi] env. QUARTERMASTER_COORDINATOR_LAYER
 // tells its tools which layer they serve.
 func coordinatorExecEnv(cfg Config) []string {
+	pg := cfg.isPostgresStore(os.Getenv)
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(k, "HERDR_") || strings.HasPrefix(k, "PI_SESSION_") {
+			continue
+		}
+		if pg && k == "BEADS_DIR" {
 			continue
 		}
 		switch k {
@@ -402,8 +406,15 @@ func coordinatorExecEnv(cfg Config) []string {
 	}
 	env = append(env, cfg.Agents["pi"].Env...)
 	env = append(env, "BEADS_ACTOR=pi", "QUARTERMASTER_STATE_DIR="+stateDir(), "QUARTERMASTER_COORDINATOR_LAYER=exec")
-	if cfg.BeadsDir != "" {
+	if !pg && cfg.BeadsDir != "" {
 		env = append(env, "BEADS_DIR="+cfg.BeadsDir)
+	}
+	if pg {
+		if qm, err := shimBinary(); err == nil {
+			if dir, err := writeBDShimFor(qm, true); err == nil {
+				env = prependPathEnv(env, dir)
+			}
+		}
 	}
 	return env
 }

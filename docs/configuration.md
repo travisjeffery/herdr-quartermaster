@@ -32,6 +32,9 @@ review_bump_hours = 4         # emit at most one review_bump per head after this
                               # REVIEW_REQUIRED without a new human review; 0 disables
 nudge = true              # prompt the coordinator when there's news
 repos = { infra = "~/src/infra", model = "~/src/model" }
+# [repo_prefixes]         # optional short task ID prefixes per [repos] key (Postgres store; lowercase [a-z][a-z0-9-]*, max 24 chars)
+# infra = "inf"
+# model = "mdl"
 tracker = "none"          # "none" (default, strictly opt-in) or "linear"
 linear_prefixes = ["ENG"] # Linear team keys to recognise when tracker = "linear" (also enables Linear if tracker is unset)
 linear_workspace = "acme" # linear.app/<this>/issue/KEY: where the board's `l` opens issues
@@ -220,6 +223,16 @@ enabled = true            # default true; false disables scan, digest surfacing,
 window_days = 7           # default lookback window in days when --since is omitted (1..365)
 min_occurrences = 2       # minimum repeated occurrences for pattern-grouped friction signals (>= 1)
 
+# [store]                 # persistence backend (docs/design/postgres-store-rfc.md)
+# backend = "legacy"      # "legacy" (default; zero Postgres connections/files) or "postgres" (opt-in managed PG)
+# data_dir = "~/.local/share/quartermaster/pg"  # optional PG data root override
+# pgdata = ""             # optional explicit PGDATA directory override
+# config_dir = ""         # optional managed postgresql.conf/pg_hba.conf directory override
+# backup_dir = ""         # optional pg_dump backup directory override
+# socket_dir = ""         # optional Unix socket directory override (must satisfy sun_path length)
+# database = "quartermaster"  # optional database name override
+# port = 5432             # optional Unix-socket port number (1-65535)
+
 [worktrees]               # local copy-on-write (CoW) worktrees via git-coworktree + safe ignored-path reflinks
 cow = "auto"              # "auto" (default: use git-coworktree when on PATH, fall back to herdr), "always" (fail closed), or "off"
 # directory = "/data/worktrees"  # optional override; defaults to Herdr's [worktrees] directory, else ~/.herdr/worktrees
@@ -294,6 +307,81 @@ password = your-password
 ```
 
 If the Dolt SQL server is unreachable, authentication fails, a `show`/`recall` lookup misses (for example a wisp or partial ID), or a query uses an unsupported filter, Quartermaster falls back transparently to the `.beads/last-touched` cache and `bd` CLI. In embedded mode (`dolt_mode` unset or `"embedded"`), Dolt server discovery returns immediately with zero network or credentials overhead.
+
+## Storage backend (`[store]`), task ID prefixes (`[repo_prefixes]`), and Postgres cutover
+
+Quartermaster supports two persistence backends controlled by `[store] backend` in `config.toml` (and overridden by `QUARTERMASTER_STORE=legacy|postgres`):
+
+- **`"legacy"` (default):** Uses `.beads/` (Dolt) plus state-dir JSON/JSONL files. When `[store]` is omitted or `backend = "legacy"`, Quartermaster opens zero PostgreSQL connections, creates zero Postgres files or directories, and writes zero Postgres state.
+- **`"postgres"` (opt-in):** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, autonomy dial/leases/breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, distillation, friction, tap replay nonces, and single-authority `ApplyWait` governance through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed rather than silently falling back to legacy files.
+
+Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`) let non-default or test clusters live outside the standard XDG paths (`~/.local/share/quartermaster/pg` by default). Daemon, CLI, and `quartermaster query` commands inherit these `[store]` overrides from `config.toml`; lifecycle subcommands (`store init|doctor|backup|restore-verify|import|export-legacy`) resolve from the standard XDG paths unless passed explicit `--data-dir` / `--pgdata` / `--socket-dir` / `--database` / `--port` flags. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
+
+All safety and authority gates remain unchanged across backends: the 0–9 autonomy dial, `gate plan`, `answer --expect`, `CRITICAL:`/`RUN:`/`AUTO:` markers, `waitauthority` invariants, completion-time read-only verifier, autoresearch SHA-256 manifests, and database-enforced guarded closes (`quartermaster close` commits a `qm_auth.close_proofs` row as `qm_authority`, while `quartermaster task update --status closed` and `bd close` through `shims/bd` fail closed).
+
+### Short task ID prefixes (`[repo_prefixes]`)
+
+When creating new tasks under `[store] backend = "postgres"`, Quartermaster assigns immutable short task IDs of the form `<prefix>-<short>` (for top-level and cross-repo child tasks) or `<parent>.<N>` (for same-repo child tasks):
+
+```toml
+[repos]
+app = "~/src/app"
+infra = "~/src/infra"
+
+[repo_prefixes]
+app = "app"
+infra = "inf"
+```
+
+- Every key in `[repo_prefixes]` must name a configured `[repos]` key.
+- Prefix values are normalized to lowercase `[a-z0-9-]` starting with `[a-z]` (max 24 bytes, matching Herdr agent naming rules); invalid values fail config loading closed.
+- Prefix precedence on `quartermaster task create`, `quartermaster bd-compat create`, and internal task creation: explicit `--prefix` → `[repo_prefixes][<repo>]` → `[repos]` key (normalized) → primary repo key → `"t"`.
+- **Routing invariance:** Repository routing always uses the explicit `repo:<key>` label, never by parsing the task ID prefix back into a repo key.
+- **No aliases or renames:** Imported legacy task IDs remain verbatim and unchanged forever; there is no separate display key, alias table, or task ID rename operation.
+
+### Cutover runbook (`legacy` → `postgres`)
+
+Cutover is strictly non-destructive: `.beads/` and legacy state-dir JSON/JSONL files are left untouched during import and burn-in.
+
+1. **Initialize and verify the managed Postgres cluster** (while `[store] backend = "legacy"`):
+   ```bash
+   quartermaster store init
+   quartermaster store doctor
+   ```
+2. **Rehearse the import dry-run:**
+   ```bash
+   quartermaster store import --dry-run
+   ```
+3. **Quiesce writers** before the final snapshot: stop `quartermaster ticker` and any headless executor/inbox services (`quartermaster ticker stop`).
+4. **Run the live import and parity verification:**
+   ```bash
+   quartermaster store import
+   quartermaster store import --verify-only
+   ```
+5. **Flip the backend** in `~/.config/quartermaster/config.toml`:
+   ```toml
+   [store]
+   backend = "postgres"
+   ```
+6. **Restart services and smoke-check:**
+   ```bash
+   quartermaster ticker start
+   quartermaster store doctor
+   quartermaster task list
+   quartermaster query "SELECT status, count(*) FROM qm_views.tasks_v GROUP BY status"
+   ```
+   Worker, coordinator, and desk environments automatically prepend the `bd` shim (`shims/bd` when the executor is running, or `bd-shims/bd` otherwise) on `PATH` and omit `BEADS_DIR` while `[store] backend = "postgres"` is active so `bd` always routes through `quartermaster bd-compat`.
+
+### Rollback runbook (`postgres` → `legacy`)
+
+1. **Stop services** (`quartermaster ticker stop` and any headless services).
+2. **Preserve post-cutover deltas (if live writes happened in Postgres):**
+   ```bash
+   quartermaster store export-legacy --out /tmp/qm-export-legacy
+   ```
+   (If rolling back immediately before live writes, RPO is zero — frozen `.beads/` and state-dir files are already identical to pre-cutover state.)
+3. **Switch back to legacy** by setting `backend = "legacy"` in `[store]` (or temporarily overriding with `QUARTERMASTER_STORE=legacy` for a single command).
+4. **Restart legacy services** (`dolt sql-server` if stopped, then `quartermaster ticker start`). Running shim refresh removes `shims/bd` cleanly so worker panes invoke the legacy `bd` binary directly. Leave PGDATA intact for inspection.
 
 ## The autonomy dial
 

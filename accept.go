@@ -2341,6 +2341,11 @@ type closeEnv struct {
 	// autoresearch.* artifacts left in the branch diff before closing.
 	checkAutoresearchClean func(b Bead) error
 
+	// closeWithBy optionally overrides close with caller actor metadata so
+	// guarded Postgres closes record direct_local_operator vs
+	// standalone_verifier_cli close proofs under qm_authority.
+	closeWithBy func(id, reason, by string) error
+
 	// Authoritative V2-Auth storage-owner close wiring (optional; nil in legacy unit tests).
 	authority     waitauthority.ApplyWait
 	authorityOpts *closeAuthorityOpts
@@ -2369,9 +2374,23 @@ type closeAuthorityOpts struct {
 
 func liveCloseEnv(cfg Config) closeEnv {
 	bd := Beads{}
+	legacyClose := func(id, reason string) error {
+		_, err := bd.run("close", id, "--reason", reason)
+		return err
+	}
 	return closeEnv{
-		show:                   bd.Show,
-		close:                  func(id, reason string) error { _, err := bd.run("close", id, "--reason", reason); return err },
+		show:  bd.Show,
+		close: legacyClose,
+		closeWithBy: func(id, reason, by string) error {
+			rt, pg, err := openRuntimePG(context.Background())
+			if err != nil {
+				return err
+			}
+			if !pg {
+				return legacyClose(id, reason)
+			}
+			return rt.closeTaskAsAuthority(context.Background(), id, reason, by, cfg.isOperator(by))
+		},
 		note:                   bd.Note,
 		setStatus:              bd.SetStatus,
 		setLabel:               bd.SetLabel,
@@ -2843,8 +2862,14 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 			return err
 		}
 	}
-	if err := env.close(id, reason); err != nil {
-		return err
+	var closeErr error
+	if env.closeWithBy != nil {
+		closeErr = env.closeWithBy(id, reason, by)
+	} else {
+		closeErr = env.close(id, reason)
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	if prefix != "" {
 		note(prefix + " close — " + reason)

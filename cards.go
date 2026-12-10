@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Structured ask_user and report_milestone cards.
@@ -206,6 +209,28 @@ func appendPrivateJSONL(path string, v any) error {
 
 // readQuestionCard loads a bead's question.json, returning fs.ErrNotExist if absent.
 func readQuestionCard(bead string) (QuestionCard, error) {
+	if !beadName.MatchString(bead) {
+		return QuestionCard{}, fmt.Errorf("invalid bead id %q", bead)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return QuestionCard{}, err
+	} else if ok {
+		sc, found, gerr := rt.ops.GetQuestionCard(context.Background(), bead)
+		if gerr != nil {
+			return QuestionCard{}, gerr
+		}
+		if !found {
+			return QuestionCard{}, fs.ErrNotExist
+		}
+		c, cerr := storeConvert[QuestionCard](sc)
+		if cerr != nil {
+			return QuestionCard{}, cerr
+		}
+		if c.Version == 0 {
+			c.Version = cardSchemaVersion
+		}
+		return c, nil
+	}
 	p, err := questionCardPath(bead)
 	if err != nil {
 		return QuestionCard{}, err
@@ -226,6 +251,14 @@ func readQuestionCard(bead string) (QuestionCard, error) {
 
 // clearQuestionCard removes a bead's active question.json.
 func clearQuestionCard(bead string) error {
+	if !beadName.MatchString(bead) {
+		return fmt.Errorf("invalid bead id %q", bead)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.ops.ClearQuestionCard(context.Background(), bead)
+	}
 	p, err := questionCardPath(bead)
 	if err != nil {
 		return err
@@ -261,6 +294,21 @@ func questionCardLive(card QuestionCard, b Bead) (bool, string) {
 
 // readMilestones reads all valid MilestoneRecord lines for bead.
 func readMilestones(bead string) ([]MilestoneRecord, error) {
+	if !beadName.MatchString(bead) {
+		return nil, fmt.Errorf("invalid bead id %q", bead)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListMilestones(context.Background(), bead)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(list) == 0 {
+			return nil, nil
+		}
+		return storeConvert[[]MilestoneRecord](list)
+	}
 	p, err := milestonesPath(bead)
 	if err != nil {
 		return nil, err
@@ -629,16 +677,28 @@ func writeQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInpu
 	if err != nil {
 		return QuestionCard{}, err
 	}
-	p, err := questionCardPath(bead)
-	if err != nil {
-		return QuestionCard{}, err
-	}
-	data, err := json.MarshalIndent(card, "", "  ")
-	if err != nil {
-		return QuestionCard{}, err
-	}
-	if err := writeAtomicPrivate(p, append(data, '\n')); err != nil {
-		return QuestionCard{}, err
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		return QuestionCard{}, rerr
+	} else if ok {
+		sc, cerr := storeConvert[store.QuestionCard](card)
+		if cerr != nil {
+			return QuestionCard{}, cerr
+		}
+		if serr := rt.ops.SaveQuestionCard(context.Background(), sc); serr != nil {
+			return QuestionCard{}, serr
+		}
+	} else {
+		p, err := questionCardPath(bead)
+		if err != nil {
+			return QuestionCard{}, err
+		}
+		data, err := json.MarshalIndent(card, "", "  ")
+		if err != nil {
+			return QuestionCard{}, err
+		}
+		if err := writeAtomicPrivate(p, append(data, '\n')); err != nil {
+			return QuestionCard{}, err
+		}
 	}
 	if env.note != nil {
 		if err := env.note(bead, note); err != nil {
@@ -728,12 +788,24 @@ func appendMilestone(env cardEnv, bead string, in milestoneInput) (MilestoneReco
 		Summary:  summary,
 		Evidence: in.Evidence,
 	}
-	p, err := milestonesPath(bead)
-	if err != nil {
-		return MilestoneRecord{}, err
-	}
-	if err := appendPrivateJSONL(p, rec); err != nil {
-		return MilestoneRecord{}, err
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		return MilestoneRecord{}, rerr
+	} else if ok {
+		srec, cerr := storeConvert[store.MilestoneRecord](rec)
+		if cerr != nil {
+			return MilestoneRecord{}, cerr
+		}
+		if aerr := rt.ops.AppendMilestone(context.Background(), srec); aerr != nil {
+			return MilestoneRecord{}, aerr
+		}
+	} else {
+		p, err := milestonesPath(bead)
+		if err != nil {
+			return MilestoneRecord{}, err
+		}
+		if err := appendPrivateJSONL(p, rec); err != nil {
+			return MilestoneRecord{}, err
+		}
 	}
 	note := fmt.Sprintf("MILESTONE [%s]: %s", phase, summary)
 	if env.note != nil {
@@ -785,6 +857,11 @@ func loadCardView(env cardEnv, bead string) (cardView, error) {
 }
 
 func listCardBeads() ([]string, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		return rt.listCardBeads(context.Background())
+	}
 	entries, err := os.ReadDir(cardsDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

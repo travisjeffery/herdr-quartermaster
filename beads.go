@@ -14,6 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
 
 type Bead struct {
@@ -196,7 +199,50 @@ func (b Beads) run(args ...string) ([]byte, error) {
 	return stdout, nil
 }
 
+func (b Beads) effectiveActor() string {
+	if a := strings.TrimSpace(b.actor); a != "" {
+		return a
+	}
+	if a := strings.TrimSpace(os.Getenv("BEADS_ACTOR")); a != "" {
+		return a
+	}
+	return toolName
+}
+
+func tasksToBeads(tasks []store.Task) []Bead {
+	if len(tasks) == 0 {
+		return nil
+	}
+	out := make([]Bead, 0, len(tasks))
+	for _, t := range tasks {
+		out = append(out, taskToBead(t))
+	}
+	return out
+}
+
+func taskFilterFromBDListArgs(args []string) (store.TaskFilter, error) {
+	a, err := parseCLIArgs(args, filterSpec())
+	if err != nil {
+		return store.TaskFilter{}, err
+	}
+	return filterFrom(a)
+}
+
 func (b Beads) list(args ...string) ([]Bead, error) {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		f, ferr := taskFilterFromBDListArgs(args)
+		if ferr != nil {
+			return nil, ferr
+		}
+		tasks, terr := rt.tasks.List(context.Background(), f)
+		if terr != nil {
+			return nil, terr
+		}
+		return tasksToBeads(tasks), nil
+	}
 	beadsDir := b.resolvedDir()
 	allowAmbientEnv := b.dir == ""
 	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
@@ -239,6 +285,16 @@ func (b Beads) listCachedOrCLI(beadsDir string, args ...string) ([]Bead, error) 
 
 // Active is every bead a worker could be on or a human could be owed.
 func (b Beads) Active() ([]Bead, error) {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		tasks, terr := rt.tasks.Active(context.Background())
+		if terr != nil {
+			return nil, terr
+		}
+		return tasksToBeads(tasks), nil
+	}
 	args := []string{"--status", strings.Join([]string{StatusInProgress, StatusNeedsMe, StatusBlocked}, ",")}
 	beadsDir := b.resolvedDir()
 	allowAmbientEnv := b.dir == ""
@@ -263,10 +319,30 @@ func (b Beads) Active() ([]Bead, error) {
 
 // NonClosed is every open, in_progress, needs_me, or blocked bead.
 func (b Beads) NonClosed() ([]Bead, error) {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		tasks, terr := rt.tasks.NonClosed(context.Background())
+		if terr != nil {
+			return nil, terr
+		}
+		return tasksToBeads(tasks), nil
+	}
 	return b.list("--status", strings.Join(boardStatuses, ","))
 }
 
 func (b Beads) Next() ([]Bead, error) {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		tasks, terr := rt.tasks.Next(context.Background())
+		if terr != nil {
+			return nil, terr
+		}
+		return tasksToBeads(tasks), nil
+	}
 	args := []string{"--status", StatusOpen, "--label", LabelNext}
 	beadsDir := b.resolvedDir()
 	allowAmbientEnv := b.dir == ""
@@ -290,6 +366,16 @@ func (b Beads) Next() ([]Bead, error) {
 }
 
 func (b Beads) Ready() ([]Bead, error) {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		tasks, terr := rt.tasks.Ready(context.Background(), 30)
+		if terr != nil {
+			return nil, terr
+		}
+		return tasksToBeads(tasks), nil
+	}
 	beadsDir := b.resolvedDir()
 	allowAmbientEnv := b.dir == ""
 	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
@@ -327,6 +413,19 @@ func (b Beads) Ready() ([]Bead, error) {
 func (b Beads) Show(id string) (Bead, error) {
 	if strings.TrimSpace(id) == "" {
 		return Bead{}, errors.New("bead id is required")
+	}
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return Bead{}, err
+		}
+		t, terr := rt.tasks.Get(context.Background(), id)
+		if terr != nil {
+			if errors.Is(terr, store.ErrTaskNotFound) {
+				return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+			}
+			return Bead{}, terr
+		}
+		return taskToBead(t), nil
 	}
 	beadsDir := b.resolvedDir()
 	allowAmbientEnv := b.dir == ""
@@ -377,6 +476,19 @@ func (b Beads) Recall(key string) (string, error) {
 	if strings.TrimSpace(key) == "" {
 		return "", errors.New("memory key is required")
 	}
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return "", err
+		}
+		v, terr := rt.tasks.RecallMemory(context.Background(), key)
+		if terr != nil {
+			if errors.Is(terr, store.ErrMemoryNotFound) {
+				return "", fmt.Errorf("%w: %s", errMemoryNotFound, key)
+			}
+			return "", terr
+		}
+		return v, nil
+	}
 	beadsDir := b.resolvedDir()
 	allowAmbientEnv := b.dir == ""
 	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
@@ -424,6 +536,12 @@ func (b Beads) Remember(key, value string) error {
 	if value == "" {
 		return errors.New("memory value is required")
 	}
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return err
+		}
+		return rt.tasks.RememberMemory(context.Background(), key, value, b.effectiveActor())
+	}
 	_, err := b.run("remember", "--key", key, "--", value)
 	if err == nil {
 		invalidateBeadsCache(b.resolvedDir())
@@ -432,6 +550,12 @@ func (b Beads) Remember(key, value string) error {
 }
 
 func (b Beads) Claim(id string) error {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return err
+		}
+		return rt.tasks.Claim(context.Background(), id, b.effectiveActor())
+	}
 	_, err := b.run("update", id, "--claim")
 	if err == nil {
 		invalidateBeadsCache(b.resolvedDir())
@@ -440,6 +564,12 @@ func (b Beads) Claim(id string) error {
 }
 
 func (b Beads) SetStatus(id, status string) error {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return err
+		}
+		return rt.tasks.SetStatus(context.Background(), id, status)
+	}
 	_, err := b.run("update", id, "--status", status)
 	if err == nil {
 		invalidateBeadsCache(b.resolvedDir())
@@ -447,7 +577,29 @@ func (b Beads) SetStatus(id, status string) error {
 	return err
 }
 
+func (b Beads) SetPriority(id string, priority int) error {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return err
+		}
+		_, terr := rt.tasks.Update(context.Background(), id, store.TaskUpdateInput{Priority: &priority})
+		return terr
+	}
+	_, err := b.run("update", id, "--priority", strconv.Itoa(priority))
+	if err == nil {
+		invalidateBeadsCache(b.resolvedDir())
+	}
+	return err
+}
+
 func (b Beads) Note(id, text string) error {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return err
+		}
+		_, terr := rt.tasks.AddNote(context.Background(), id, b.effectiveActor(), text)
+		return terr
+	}
 	_, err := b.run("note", id, text)
 	if err == nil {
 		invalidateBeadsCache(b.resolvedDir())
@@ -456,6 +608,12 @@ func (b Beads) Note(id, text string) error {
 }
 
 func (b Beads) SetLabel(id, label string, on bool) error {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return err
+		}
+		return rt.tasks.SetLabel(context.Background(), id, label, on)
+	}
 	op := "add"
 	if !on {
 		op = "remove"
@@ -487,6 +645,26 @@ func (b Beads) Create(opts BeadCreateOpts) (Bead, error) {
 	issueType := opts.Type
 	if issueType == "" {
 		issueType = "task"
+	}
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return Bead{}, err
+		}
+		in := store.TaskCreateInput{
+			Title:       title,
+			Type:        issueType,
+			Priority:    opts.Priority,
+			Description: opts.Description,
+			Parent:      opts.Parent,
+			Labels:      slices.Clone(opts.Labels),
+			BlockedBy:   slices.Clone(opts.BlockedBy),
+			IDPrefix:    rt.getRepoCfg().resolveTaskIDPrefix("", postgres.RepoKeyFromLabels(opts.Labels)),
+		}
+		t, terr := rt.tasks.Create(context.Background(), in)
+		if terr != nil {
+			return Bead{}, terr
+		}
+		return taskToBead(t), nil
 	}
 	args := []string{"create", title, "--json", "-t", issueType, "-p", strconv.Itoa(opts.Priority)}
 	if opts.Description != "" {
@@ -527,6 +705,12 @@ func (b Beads) Create(opts BeadCreateOpts) (Bead, error) {
 }
 
 func (b Beads) AddDep(id, dependsOn string) error {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return err
+		}
+		return rt.tasks.AddDep(context.Background(), id, dependsOn, store.DepBlocks)
+	}
 	_, err := b.run("dep", "add", id, dependsOn)
 	if err == nil {
 		invalidateBeadsCache(b.resolvedDir())

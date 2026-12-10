@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -24,6 +23,10 @@ import (
 // secret-safe qm_views.* surface strictly as PostgreSQL role qm_readonly over
 // the local Unix socket (never accepting connection strings or privileged roles).
 // Registered via cmdregistry.go with zero edits to main.go.
+
+func isQueryInvocation(args []string) bool {
+	return len(args) > 0 && args[0] == "query"
+}
 
 func init() {
 	registerCommand(registeredCommand{
@@ -76,6 +79,7 @@ func liveQueryEnv(env commandEnv) queryEnv {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
+	storeCfg := env.Cfg.Store
 	return queryEnv{
 		Ctx:      context.Background(),
 		Getenv:   getenv,
@@ -84,7 +88,7 @@ func liveQueryEnv(env commandEnv) queryEnv {
 		Stderr:   env.Stderr,
 		MaxBytes: postgres.DefaultQueryMaxBytes,
 		Open: func(ctx context.Context) (queryExecutor, func(), error) {
-			return openReadOnlyQueryRunner(ctx, getenv)
+			return openReadOnlyQueryRunner(ctx, storeCfg, getenv)
 		},
 	}
 }
@@ -111,7 +115,8 @@ func (e queryEnv) withDefaults() queryEnv {
 	if e.Open == nil {
 		getenv := e.Getenv
 		e.Open = func(ctx context.Context) (queryExecutor, func(), error) {
-			return openReadOnlyQueryRunner(ctx, getenv)
+			_, storeCfg, _, _ := runtimeStoreResolution(getenv)
+			return openReadOnlyQueryRunner(ctx, storeCfg, getenv)
 		}
 	}
 	return e
@@ -119,31 +124,15 @@ func (e queryEnv) withDefaults() queryEnv {
 
 // openReadOnlyQueryRunner opens the local managed Postgres cluster strictly as
 // role qm_readonly over its Unix socket with the installation ownership marker enforced.
-func openReadOnlyQueryRunner(ctx context.Context, getenv func(string) string) (queryExecutor, func(), error) {
-	p := defaultPlatform
-	p.getenv = getenv
-	paths, err := resolveStorePathsOn(p, storePathFlags{
-		database: storeDefaultDatabase,
-		port:     storeDefaultPort,
-	}, 0)
+func openReadOnlyQueryRunner(ctx context.Context, storeCfg StoreConfig, getenv func(string) string) (queryExecutor, func(), error) {
+	paths, meta, err := resolveConfiguredStorePaths(storeCfg, getenv)
 	if err != nil {
 		return nil, nil, err
-	}
-	meta, ok, err := loadStoreClusterMeta(paths.ClusterMetaPath())
-	if err != nil {
-		return nil, nil, err
-	}
-	if !ok || strings.TrimSpace(meta.InstallationID) == "" {
-		return nil, nil, fmt.Errorf("%w: no Postgres store at %s (run `quartermaster store init`)", store.ErrUnavailable, filepath.Dir(paths.ClusterMetaPath()))
-	}
-	database := paths.Database
-	if strings.TrimSpace(meta.Database) != "" {
-		database = meta.Database
 	}
 	db, err := postgres.OpenReadOnly(ctx, postgres.Config{
 		SocketDir:              paths.SocketDir,
 		Port:                   paths.Port,
-		Database:               database,
+		Database:               paths.Database,
 		ExpectedInstallationID: meta.InstallationID,
 		ApplicationName:        "quartermaster-query",
 		MaxConns:               2,

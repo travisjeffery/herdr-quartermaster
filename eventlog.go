@@ -26,6 +26,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Sequenced event log (<state>/events/log.jsonl) and confidential, scope-bound
@@ -168,6 +170,22 @@ func eventLogWakeChan(dir string) <-chan struct{} {
 		eventLogWakeChans[dir] = ch
 	}
 	return ch
+}
+
+// eventLogWakeChanFor returns a wakeup channel backed by PostgreSQL LISTEN
+// qm_events when Postgres is active, falling back to the in-process wake map
+// under legacy or when LISTEN cannot be opened.
+func eventLogWakeChanFor(ctx context.Context, dir string) <-chan struct{} {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if rt, ok, err := openRuntimePG(ctx); err == nil && ok {
+		if ln, lerr := rt.events.Listener(); lerr == nil {
+			ch, _ := ln.Subscribe(ctx)
+			return ch
+		}
+	}
+	return eventLogWakeChan(dir)
 }
 
 func eventLogBroadcastWake(dir string) {
@@ -490,6 +508,18 @@ func eventLogAppend(e qmpEvent) (qmpEvent, error) {
 	if err != nil {
 		return e, err
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return e, err
+	} else if ok {
+		sev := toStoreProtocolEvent(e)
+		w, aerr := rt.events.Append(context.Background(), sev)
+		if aerr != nil {
+			return e, qmpErrFromStore(aerr)
+		}
+		out := fromStoreProtocolEvent(w)
+		eventLogBroadcastWake(eventsDir())
+		return out, nil
+	}
 	var written qmpEvent
 	err = withEventLogWriteLock(func() error {
 		var err error
@@ -500,6 +530,137 @@ func eventLogAppend(e qmpEvent) (qmpEvent, error) {
 		eventLogBroadcastWake(eventsDir())
 	}
 	return written, err
+}
+
+func toStoreProtocolEvent(e qmpEvent) store.ProtocolEvent {
+	return store.ProtocolEvent{
+		V:        e.V,
+		Seq:      e.Seq,
+		ID:       e.ID,
+		Kind:     e.Kind,
+		At:       e.At,
+		Audience: slices.Clone(e.Audience),
+		Subject: store.EventSubject{
+			Bead:     e.Subject.Bead,
+			Run:      e.Subject.Run,
+			Decision: e.Subject.Decision,
+			Message:  e.Subject.Message,
+			Signal:   e.Subject.Signal,
+			Lease:    e.Subject.Lease,
+		},
+		Data: slices.Clone(e.Data),
+		Text: e.Text,
+	}
+}
+
+func fromStoreProtocolEvent(e store.ProtocolEvent) qmpEvent {
+	return qmpEvent{
+		V:        e.V,
+		Seq:      e.Seq,
+		ID:       e.ID,
+		Kind:     e.Kind,
+		At:       e.At,
+		Audience: slices.Clone(e.Audience),
+		Subject: qmpSubject{
+			Bead:     e.Subject.Bead,
+			Run:      e.Subject.Run,
+			Decision: e.Subject.Decision,
+			Message:  e.Subject.Message,
+			Signal:   e.Subject.Signal,
+			Lease:    e.Subject.Lease,
+		},
+		Data: slices.Clone(e.Data),
+		Text: e.Text,
+	}
+}
+
+func toStoreEventPollRequest(req EventPollRequest) store.EventPollRequest {
+	return store.EventPollRequest{
+		Since: req.Since,
+		Limit: req.Limit,
+		Filter: store.EventFilter{
+			Kinds:     slices.Clone(req.Filter.Kinds),
+			Audiences: slices.Clone(req.Filter.Audiences),
+			Bead:      req.Filter.Bead,
+		},
+	}
+}
+
+func fromStoreEventPollResponse(r store.EventPollResponse) EventPollResponse {
+	evs := make([]qmpEvent, len(r.Events))
+	for i, ev := range r.Events {
+		evs[i] = fromStoreProtocolEvent(ev)
+	}
+	return EventPollResponse{
+		V:         r.V,
+		Events:    evs,
+		NextSince: r.NextSince,
+		LatestSeq: r.LatestSeq,
+		HasMore:   r.HasMore,
+		Truncated: r.Truncated,
+		TimedOut:  r.TimedOut,
+	}
+}
+
+func toStoreScopedPollRequest(req ScopedEventPollRequest) store.ScopedEventPollRequest {
+	return store.ScopedEventPollRequest{
+		Scope: store.CursorScope{
+			PrincipalID:   req.Scope.PrincipalID,
+			RevocationGen: req.Scope.RevocationGen,
+			Audience:      req.Scope.Audience,
+			Bead:          req.Scope.Bead,
+			Projection:    req.Scope.Projection,
+			StreamKind:    req.Scope.StreamKind,
+			Sort:          req.Scope.Sort,
+			FilterHash:    req.Scope.FilterHash,
+		},
+		Filter: store.EventFilter{
+			Kinds:     slices.Clone(req.Filter.Kinds),
+			Audiences: slices.Clone(req.Filter.Audiences),
+			Bead:      req.Filter.Bead,
+		},
+		Cursor:         req.Cursor,
+		Limit:          req.Limit,
+		FromLatest:     req.FromLatest,
+		TTL:            req.TTL,
+		GrantExpiresAt: req.GrantExpiresAt,
+		Now:            req.Now,
+		NowFn:          req.NowFn,
+		Key:            req.Key,
+		ReadOnly:       req.ReadOnly,
+	}
+}
+
+func fromStoreScopedPage(p store.ScopedEventPage) ScopedEventPage {
+	evs := make([]ScopedEvent, len(p.Events))
+	for i, se := range p.Events {
+		evs[i] = ScopedEvent{
+			V:        se.V,
+			ID:       se.ID,
+			Kind:     se.Kind,
+			At:       se.At,
+			Audience: slices.Clone(se.Audience),
+			Subject: qmpSubject{
+				Bead:     se.Subject.Bead,
+				Run:      se.Subject.Run,
+				Decision: se.Subject.Decision,
+				Message:  se.Subject.Message,
+				Signal:   se.Subject.Signal,
+				Lease:    se.Subject.Lease,
+			},
+			Data: slices.Clone(se.Data),
+			Text: se.Text,
+			seq:  se.Seq(),
+		}
+	}
+	return ScopedEventPage{
+		V:          p.V,
+		Events:     evs,
+		NextCursor: p.NextCursor,
+		HasMore:    p.HasMore,
+		TimedOut:   p.TimedOut,
+		AsOf:       p.AsOf,
+	}
 }
 
 func eventLogAppendLocked(e qmpEvent) (qmpEvent, error) {
@@ -676,6 +837,27 @@ type eventLogSnapshot struct {
 // readEventLogBounds returns the log's metadata, floor_seq, and latest_seq
 // without reading archived event segments. Strictly read-only.
 func readEventLogBounds() (eventLogSnapshot, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return eventLogSnapshot{}, err
+	} else if ok {
+		b, berr := rt.events.Bounds(context.Background())
+		if berr != nil {
+			return eventLogSnapshot{}, berr
+		}
+		return eventLogSnapshot{
+			Meta: eventLogMeta{
+				V:           eventLogVersion,
+				Lineage:     b.Lineage,
+				Epoch:       b.Epoch,
+				LatestSeq:   b.HighWater,
+				FloorSeq:    b.FloorSeq,
+				NotifyCount: b.NotifyCount,
+			},
+			HasMeta:   b.Lineage != "",
+			LatestSeq: b.HighWater,
+			FloorSeq:  b.FloorSeq,
+		}, nil
+	}
 	var snap eventLogSnapshot
 	err := withEventLogReadLock(func() error {
 		dir := eventsDir()
@@ -736,6 +918,11 @@ func readEventLogBounds() (eventLogSnapshot, error) {
 }
 
 func readEventLogSnapshot(minSeq int64) (eventLogSnapshot, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return eventLogSnapshot{}, err
+	} else if ok {
+		return rt.readEventSnapshot(context.Background(), minSeq)
+	}
 	var snap eventLogSnapshot
 	err := withEventLogReadLock(func() error {
 		var rerr error
@@ -955,6 +1142,15 @@ type EventPollResponse struct {
 }
 
 func pollEventLog(req EventPollRequest) (EventPollResponse, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return EventPollResponse{}, qmpErr(qmpUnavailable, nil, "could not read event log: %v", err)
+	} else if ok {
+		resp, perr := rt.events.Poll(context.Background(), toStoreEventPollRequest(req))
+		if perr != nil {
+			return EventPollResponse{}, qmpErrFromStore(perr)
+		}
+		return fromStoreEventPollResponse(resp), nil
+	}
 	if req.Since < 0 {
 		return EventPollResponse{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "since"},
 			"--since must be a non-negative integer")
@@ -1017,6 +1213,15 @@ func pollEventLog(req EventPollRequest) (EventPollResponse, error) {
 // ctx cancels, or timeout elapses. recheck, when non-nil, is called at open, on
 // every wake, and immediately before returning any response.
 func waitEventLog(ctx context.Context, req EventPollRequest, timeout time.Duration, recheck func() error) (EventPollResponse, bool, error) {
+	if rt, ok, err := openRuntimePG(ctx); err != nil {
+		return EventPollResponse{}, false, qmpErr(qmpUnavailable, nil, "could not read event log: %v", err)
+	} else if ok {
+		resp, timedOut, werr := rt.events.Wait(ctx, toStoreEventPollRequest(req), timeout, recheck)
+		if werr != nil {
+			return EventPollResponse{}, false, qmpErrFromStore(werr)
+		}
+		return fromStoreEventPollResponse(resp), timedOut, nil
+	}
 	if timeout <= 0 || timeout > eventLogMaxWait {
 		return EventPollResponse{}, false, qmpErr(qmpInvalidRequest, map[string]any{"field": "timeout", "max": eventLogMaxWait.String()},
 			"--timeout %s: want > 0 and <= %s", timeout, eventLogMaxWait)
@@ -1216,6 +1421,11 @@ func loadOrCreateEventCursorKey() ([]byte, error) {
 // disk, initializing meta.json + cursor.key if needed (only when minting a
 // cursor on an empty state dir and readOnly is false).
 func ensureEventLogMetaAndKey() (eventLogMeta, []byte, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return eventLogMeta{}, nil, err
+	} else if ok {
+		return rt.ensureEventMetaAndKey(context.Background())
+	}
 	var (
 		meta eventLogMeta
 		key  []byte
@@ -1671,6 +1881,17 @@ func pollEventLogScopedWithBounds(req ScopedEventPollRequest) (ScopedEventPage, 
 // and caller-supplied cursor TTL at open, on every wake, and immediately before
 // emitting a response.
 func waitEventLogScoped(ctx context.Context, req ScopedEventPollRequest, timeout time.Duration, recheck func() error) (ScopedEventPage, bool, error) {
+	if !req.cutPinned && req.startAfterSeq == 0 {
+		if rt, ok, err := openRuntimePG(ctx); err != nil {
+			return ScopedEventPage{}, false, qmpErr(qmpUnavailable, nil, "could not read event log: %v", err)
+		} else if ok {
+			page, timedOut, werr := rt.events.WaitScoped(ctx, toStoreScopedPollRequest(req), timeout, recheck)
+			if werr != nil {
+				return ScopedEventPage{}, false, qmpErrFromStore(werr)
+			}
+			return fromStoreScopedPage(page), timedOut, nil
+		}
+	}
 	if timeout <= 0 || timeout > eventLogMaxWait {
 		return ScopedEventPage{}, false, qmpErr(qmpInvalidRequest, map[string]any{"field": "timeout", "max": eventLogMaxWait.String()},
 			"--timeout %s: want > 0 and <= %s", timeout, eventLogMaxWait)
@@ -1745,7 +1966,7 @@ func waitEventLogScoped(ctx context.Context, req ScopedEventPollRequest, timeout
 			page.TimedOut = true
 			return page, true, nil
 		}
-		ch := eventLogWakeChan(dir)
+		ch := eventLogWakeChanFor(ctx, dir)
 		if recheck != nil {
 			if err := recheck(); err != nil {
 				return ScopedEventPage{}, false, err

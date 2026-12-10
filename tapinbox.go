@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"encoding/base64"
@@ -11,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -134,18 +134,7 @@ type tapMilestoneCard struct {
 func tapCardsDir() string             { return filepath.Join(stateDir(), "cards") }
 func tapBeadCardDir(id string) string { return filepath.Join(tapCardsDir(), id) }
 
-func loadQuestionCard(id string) (*tapQuestionCard, bool) {
-	if !beadName.MatchString(id) {
-		return nil, false
-	}
-	b, err := os.ReadFile(filepath.Join(tapBeadCardDir(id), "question.json"))
-	if err != nil {
-		return nil, false
-	}
-	var card tapQuestionCard
-	if err := json.Unmarshal(b, &card); err != nil {
-		return nil, false
-	}
+func normalizeTapQuestionCard(id string, card tapQuestionCard) (*tapQuestionCard, bool) {
 	if card.Version != 0 && card.Version != 1 {
 		return nil, false
 	}
@@ -166,9 +155,66 @@ func loadQuestionCard(id string) (*tapQuestionCard, bool) {
 	return &card, true
 }
 
+func loadQuestionCard(id string) (*tapQuestionCard, bool) {
+	if !beadName.MatchString(id) {
+		return nil, false
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, false
+	} else if ok {
+		sc, found, gerr := rt.ops.GetQuestionCard(context.Background(), id)
+		if gerr != nil || !found {
+			return nil, false
+		}
+		card, cerr := storeConvert[tapQuestionCard](sc)
+		if cerr != nil {
+			return nil, false
+		}
+		return normalizeTapQuestionCard(id, card)
+	}
+	b, err := os.ReadFile(filepath.Join(tapBeadCardDir(id), "question.json"))
+	if err != nil {
+		return nil, false
+	}
+	var card tapQuestionCard
+	if err := json.Unmarshal(b, &card); err != nil {
+		return nil, false
+	}
+	return normalizeTapQuestionCard(id, card)
+}
+
 func loadMilestones(id string, limit int) []tapMilestoneCard {
 	if !beadName.MatchString(id) {
 		return nil
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil
+	} else if ok {
+		list, lerr := rt.ops.ListMilestones(context.Background(), id)
+		if lerr != nil || len(list) == 0 {
+			return nil
+		}
+		var out []tapMilestoneCard
+		for _, sm := range list {
+			m, cerr := storeConvert[tapMilestoneCard](sm)
+			if cerr != nil {
+				continue
+			}
+			if m.Version != 0 && m.Version != 1 {
+				continue
+			}
+			if m.Bead != "" && m.Bead != id {
+				continue
+			}
+			if strings.TrimSpace(m.Summary) == "" && strings.TrimSpace(m.Phase) == "" {
+				continue
+			}
+			out = append(out, m)
+		}
+		if limit > 0 && len(out) > limit {
+			out = out[len(out)-limit:]
+		}
+		return out
 	}
 	b, err := os.ReadFile(filepath.Join(tapBeadCardDir(id), "milestones.jsonl"))
 	if err != nil {
@@ -1493,19 +1539,14 @@ func (s *tapServer) buildReadyPRItem(th Thread) inboxReadyPR {
 }
 
 func (s *tapServer) collectPendingPlans(activeByID map[string]Bead, now time.Time) []inboxPlan {
-	entries, err := os.ReadDir(plansDir())
+	digests, err := listPlanDigests()
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			s.logf("tap: read plans dir: %v", err)
-		}
+		s.logf("tap: list plans: %v", err)
 		return []inboxPlan{}
 	}
 	out := []inboxPlan{}
-	for _, e := range entries {
-		if !e.IsDir() || len(e.Name()) < 8 {
-			continue
-		}
-		p, digest, err := loadPlan(e.Name())
+	for _, digestRef := range digests {
+		p, digest, err := loadPlan(digestRef)
 		if err != nil {
 			continue
 		}

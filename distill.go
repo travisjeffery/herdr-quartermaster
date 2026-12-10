@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,8 @@ import (
 	"unicode"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Closed-loop post-mortem distillation (`quartermaster distill`):
@@ -261,6 +264,11 @@ func distillDir() string           { return filepath.Join(stateDir(), "distill")
 func distillProposalsPath() string { return filepath.Join(distillDir(), "proposals.json") }
 
 func lockDistill() (func(), error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		return rt.acquireAdvisoryLock(context.Background(), "distill", false, "distill store is busy")
+	}
 	dir := filepath.Join(runDir(), "locks")
 	if err := ensurePrivateDir(dir); err != nil {
 		return nil, err
@@ -277,6 +285,28 @@ func lockDistill() (func(), error) {
 }
 
 func loadDistillStore() (DistillStore, bool, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return DistillStore{}, false, err
+	} else if ok {
+		sst, found, lerr := rt.distill.Load(context.Background())
+		if lerr != nil {
+			return DistillStore{}, false, lerr
+		}
+		if !found {
+			return DistillStore{Version: distillSchemaVersion, Proposals: []DistillProposal{}}, false, nil
+		}
+		out, cerr := storeConvert[DistillStore](sst)
+		if cerr != nil {
+			return DistillStore{}, false, cerr
+		}
+		if out.Version == 0 {
+			out.Version = distillSchemaVersion
+		}
+		if out.Proposals == nil {
+			out.Proposals = []DistillProposal{}
+		}
+		return out, true, nil
+	}
 	p := distillProposalsPath()
 	b, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -306,6 +336,15 @@ func saveDistillStore(st DistillStore) error {
 		st.Proposals = []DistillProposal{}
 	}
 	sortDistillProposals(st.Proposals)
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sst, cerr := storeConvert[store.DistillState](st)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.distill.Save(context.Background(), sst)
+	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err

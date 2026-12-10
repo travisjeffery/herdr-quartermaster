@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Section is where a bead sits in the digest. The order is the digest's order:
@@ -126,6 +129,17 @@ func digestStatePath() string { return filepath.Join(stateDir(), "digest-state.j
 
 func loadDigestState() digestState {
 	var s digestState
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		sst, found, lerr := rt.ops.LoadDigestState(context.Background())
+		if lerr == nil && found {
+			if conv, cerr := storeConvert[digestState](sst); cerr == nil {
+				return conv
+			}
+		}
+		return s
+	} else if err != nil {
+		return s
+	}
 	if b, err := os.ReadFile(digestStatePath()); err == nil {
 		_ = json.Unmarshal(b, &s)
 	}
@@ -133,6 +147,15 @@ func loadDigestState() digestState {
 }
 
 func saveDigestState(s digestState) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sst, cerr := storeConvert[store.DigestState](s)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveDigestState(context.Background(), sst)
+	}
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err

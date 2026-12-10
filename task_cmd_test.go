@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -769,5 +771,127 @@ func TestRunTaskStoreCommandsWithoutRepo(t *testing.T) {
 	}
 	if err := run([]string{"memory", "get", "k"}); !errors.Is(err, errNoRepo) {
 		t.Fatalf("run(memory get) without repo under legacy = %v, want errNoRepo", err)
+	}
+}
+
+func TestTaskCmdConfigBackendRepoPrefixesAndShims(t *testing.T) {
+	cfgDir := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	t.Setenv(storeBackendEnv, "")
+	t.Cleanup(closeRuntimeStores)
+
+	cfgTOML := `repo = "/tmp/my-app"
+
+[repos]
+my-app = "/tmp/my-app"
+infra = "/tmp/infra"
+model = "/tmp/model"
+
+[repo_prefixes]
+my-app = "app"
+infra = "inf"
+model = "mdl"
+
+[store]
+backend = "postgres"
+`
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+
+	// Config [store] backend = "postgres" activates Postgres without QUARTERMASTER_STORE env var,
+	// and writeShims installs shims/bd.
+	if got, err := storeBackend(os.Getenv); err != nil || got != storeBackendPG {
+		t.Fatalf("storeBackend(config postgres) = (%q, %v), want (%q, nil)", got, err, storeBackendPG)
+	}
+	qmBin := filepath.Join(t.TempDir(), "quartermaster")
+	if _, err := writeShims(qmBin); err != nil {
+		t.Fatalf("writeShims(postgres): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "shims", "bd")); err != nil {
+		t.Fatalf("expected shims/bd under [store] backend=postgres: %v", err)
+	}
+
+	// [repo_prefixes] flows through task create & bd-compat create (top-level, cross-repo child,
+	// default primary repo, explicit --prefix override; dotted same-repo child IDs are covered
+	// against real Postgres in store_cutover_e2e_test.go).
+	h := newTaskHarness(storeBackendPG)
+	out, err := h.run(t, cfg, nil, "create", "Top infra task", "--label", "repo:infra", "--json")
+	if err != nil {
+		t.Fatalf("task create infra: %v", err)
+	}
+	var topInfra store.Task
+	if err := json.Unmarshal([]byte(out), &topInfra); err != nil {
+		t.Fatalf("parse topInfra: %v", err)
+	}
+	if !strings.HasPrefix(topInfra.ID, "inf-") {
+		t.Fatalf("topInfra.ID = %q, want inf-*", topInfra.ID)
+	}
+
+	out, err = h.run(t, cfg, nil, "create", "Cross-repo child", "--parent", topInfra.ID, "--label", "repo:model", "--json")
+	if err != nil {
+		t.Fatalf("task create cross-repo child: %v", err)
+	}
+	var crossChild store.Task
+	if err := json.Unmarshal([]byte(out), &crossChild); err != nil {
+		t.Fatalf("parse crossChild: %v", err)
+	}
+	if !strings.HasPrefix(crossChild.ID, "mdl-") {
+		t.Fatalf("crossChild.ID = %q, want mdl-*", crossChild.ID)
+	}
+
+	out, err = h.run(t, cfg, nil, "create", "Default repo task", "--json")
+	if err != nil {
+		t.Fatalf("task create default repo: %v", err)
+	}
+	var defTask store.Task
+	if err := json.Unmarshal([]byte(out), &defTask); err != nil {
+		t.Fatalf("parse defTask: %v", err)
+	}
+	if !strings.HasPrefix(defTask.ID, "app-") {
+		t.Fatalf("defTask.ID = %q, want app-*", defTask.ID)
+	}
+
+	out, err = h.run(t, cfg, nil, "create", "Explicit prefix task", "--prefix", "custom", "--label", "repo:infra", "--json")
+	if err != nil {
+		t.Fatalf("task create explicit prefix: %v", err)
+	}
+	var customTask store.Task
+	if err := json.Unmarshal([]byte(out), &customTask); err != nil {
+		t.Fatalf("parse customTask: %v", err)
+	}
+	if !strings.HasPrefix(customTask.ID, "custom-") {
+		t.Fatalf("customTask.ID = %q, want custom-*", customTask.ID)
+	}
+
+	// bd-compat create honors [repo_prefixes] too.
+	h.out.Reset()
+	if err := bdCompatCmd(bdCompatEnv{taskEnv: h.env(cfg, nil)}, []string{"create", "Compat infra task", "--label", "repo:infra", "--json"}); err != nil {
+		t.Fatalf("bd-compat create infra: %v", err)
+	}
+	var compatTask store.Task
+	if err := json.Unmarshal(h.out.Bytes(), &compatTask); err != nil {
+		t.Fatalf("parse compatTask: %v", err)
+	}
+	if !strings.HasPrefix(compatTask.ID, "inf-") {
+		t.Fatalf("compatTask.ID = %q, want inf-*", compatTask.ID)
+	}
+
+	// QUARTERMASTER_STORE=legacy overrides [store] backend = "postgres" and removes stale shims/bd.
+	t.Setenv(storeBackendEnv, storeBackendLegacy)
+	if got, err := storeBackend(os.Getenv); err != nil || got != storeBackendLegacy {
+		t.Fatalf("storeBackend(env legacy) = (%q, %v), want (legacy, nil)", got, err)
+	}
+	if _, err := writeShims(qmBin); err != nil {
+		t.Fatalf("writeShims(legacy rollback): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "shims", "bd")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected shims/bd removed on rollback to legacy, stat err = %v", err)
 	}
 }

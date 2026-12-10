@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -292,6 +293,44 @@ func loadNotifyFeedLocked() (notifyFeedFile, int64, error) {
 // GET /events and `quartermaster notify events` stay strictly read-only and
 // byte-identical in JSON shape.
 func loadNotifyFeed() (notifyFeedFile, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return notifyFeedFile{}, err
+	} else if ok {
+		snap, serr := rt.readEventSnapshot(context.Background(), 0)
+		if serr != nil {
+			return notifyFeedFile{}, serr
+		}
+		var envs []NotifyEnvelope
+		for _, ev := range snap.Events {
+			if env, ok := qmpEventToNotifyEnvelope(ev); ok {
+				envs = append(envs, env)
+			}
+		}
+		if len(envs) == 0 {
+			return notifyFeedFile{Version: notifyFeedVersion, LatestSeq: snap.Meta.NotifyCount, Events: []NotifyFeedEvent{}}, nil
+		}
+		total := snap.Meta.NotifyCount
+		if uint64(len(envs)) > total {
+			total = uint64(len(envs))
+		}
+		baseSeq := total - uint64(len(envs))
+		start := 0
+		if len(envs) > notifyFeedMaxEvents {
+			start = len(envs) - notifyFeedMaxEvents
+		}
+		events := make([]NotifyFeedEvent, 0, len(envs)-start)
+		for i := start; i < len(envs); i++ {
+			events = append(events, NotifyFeedEvent{
+				Seq:            baseSeq + uint64(i) + 1,
+				NotifyEnvelope: envs[i],
+			})
+		}
+		return notifyFeedFile{
+			Version:   notifyFeedVersion,
+			LatestSeq: total,
+			Events:    events,
+		}, nil
+	}
 	var f notifyFeedFile
 	err := withEventLogReadLock(func() error {
 		var rerr error
@@ -374,6 +413,17 @@ func appendNotifyFeedEvents(envelopes []NotifyEnvelope) error {
 		}
 		cleanBatch = append(cleanBatch, clean)
 		qmpBatch = append(qmpBatch, prepared)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		for _, ev := range qmpBatch {
+			if _, aerr := rt.events.Append(context.Background(), toStoreProtocolEvent(ev)); aerr != nil {
+				return qmpErrFromStore(aerr)
+			}
+		}
+		eventLogBroadcastWake(eventsDir())
+		return nil
 	}
 	appended := false
 	err := withNotifyLock(func() error {

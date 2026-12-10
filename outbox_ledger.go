@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 const (
@@ -103,6 +106,12 @@ func (l *OutboxLedger) normalize() {
 // outboxLedgerExists checks read-only whether outbox-ledger.json exists on
 // disk without creating directories or lock files.
 func outboxLedgerExists() bool {
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		l, lerr := rt.ops.LoadOutboxLedger(context.Background())
+		return lerr == nil && len(l.Channels) > 0
+	} else if err != nil {
+		return false
+	}
 	_, err := os.Lstat(outboxLedgerPath())
 	return err == nil
 }
@@ -111,6 +120,20 @@ func outboxLedgerExists() bool {
 // missing file returns an empty ledger and nil error without creating any
 // files or directories.
 func loadOutboxLedger() (OutboxLedger, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return newOutboxLedger(), err
+	} else if ok {
+		sl, lerr := rt.ops.LoadOutboxLedger(context.Background())
+		if lerr != nil {
+			return newOutboxLedger(), lerr
+		}
+		l, cerr := storeConvert[OutboxLedger](sl)
+		if cerr != nil {
+			return newOutboxLedger(), cerr
+		}
+		l.normalize()
+		return l, nil
+	}
 	b, err := os.ReadFile(outboxLedgerPath())
 	if errors.Is(err, fs.ErrNotExist) {
 		return newOutboxLedger(), nil
@@ -129,6 +152,11 @@ func loadOutboxLedger() (OutboxLedger, error) {
 // withOutboxLedgerLock serializes in-process and cross-process mutations to
 // outbox-ledger.json. Never invoke slow network calls or subprocesses inside fn.
 func withOutboxLedgerLock(fn func() error) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.withAdvisoryLock(context.Background(), "outbox-ledger", fn)
+	}
 	outboxLedgerMu.Lock()
 	defer outboxLedgerMu.Unlock()
 	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
@@ -154,6 +182,15 @@ func withOutboxLedgerLock(fn func() error) error {
 // the outbox ledger lock.
 func saveOutboxLedgerLocked(l OutboxLedger) error {
 	l.normalize()
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sl, cerr := storeConvert[store.OutboxLedger](l)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveOutboxLedger(context.Background(), sl)
+	}
 	data, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
 		return err

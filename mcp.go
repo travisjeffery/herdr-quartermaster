@@ -1525,6 +1525,26 @@ func isForeignRunSpec(stateRoot string, ref WorkRunRef, ownBead string) bool {
 	if stateRoot == "" {
 		stateRoot = stateDir()
 	}
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+		return false
+	} else if pg {
+		switch ref.Store {
+		case WorkRunStoreDelegations:
+			spec, found, rerr := rt.readDelegationSpec(context.Background(), ref.NativeID)
+			if rerr != nil || !found {
+				return false
+			}
+			return spec.ID == ref.NativeID && spec.Bead != ownBead
+		case WorkRunStoreJobs:
+			spec, found, rerr := rt.readJobSpec(context.Background(), ref.NativeID)
+			if rerr != nil || !found {
+				return false
+			}
+			return spec.ID == ref.NativeID && spec.Request.Target != ownBead
+		default:
+			return false
+		}
+	}
 	switch ref.Store {
 	case WorkRunStoreDelegations:
 		path := filepath.Join(stateRoot, "delegations", ref.NativeID, "spec.json")
@@ -2878,8 +2898,12 @@ func (s *mcpServer) scopedMCPKey(stateRoot, family, clientKey string) (string, e
 	}
 	lineage := s.installationLineage
 	if lineage == "" {
-		if err := ensurePrivateDir(stateRoot); err != nil {
-			return "", qmpErr(qmpUnavailable, map[string]any{"reason": "state_dir_unwritable"}, "state directory could not be prepared")
+		if _, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+			return "", qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
+		} else if !pg {
+			if err := ensurePrivateDir(stateRoot); err != nil {
+				return "", qmpErr(qmpUnavailable, map[string]any{"reason": "state_dir_unwritable"}, "state directory could not be prepared")
+			}
 		}
 		var err error
 		lineage, err = WorkInstallationLineage(stateRoot)
@@ -2905,6 +2929,41 @@ func sanitizeMCPKeyConflict(op, clientKey string, err error) error {
 // files, and oversized specs without creating files or reading events.jsonl),
 // returning (creator, exists, err).
 func inspectRunCreator(stateRoot string, ref WorkRunRef) (string, bool, error) {
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+		return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
+	} else if pg {
+		switch ref.Store {
+		case WorkRunStoreDelegations:
+			spec, found, rerr := rt.readDelegationSpec(context.Background(), ref.NativeID)
+			if rerr != nil {
+				return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification could not be read")
+			}
+			if !found {
+				return "", false, nil
+			}
+			if spec.Version != delegationSchemaVersion || spec.ID != ref.NativeID {
+				return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification is corrupt")
+			}
+			return strings.TrimSpace(spec.CreatedBy), true, nil
+		case WorkRunStoreJobs:
+			spec, found, rerr := rt.readJobSpec(context.Background(), ref.NativeID)
+			if rerr != nil {
+				return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification could not be read")
+			}
+			if !found {
+				return "", false, nil
+			}
+			if spec.Version != jobSchemaVersion || spec.ID != ref.NativeID {
+				return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification is corrupt")
+			}
+			if digest, derr := spec.digest(); derr != nil || digest != ref.NativeID {
+				return "", false, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord}, "run specification digest mismatch")
+			}
+			return strings.TrimSpace(spec.Request.By), true, nil
+		default:
+			return "", false, nil
+		}
+	}
 	var storeDir, runDir, specPath, relFile string
 	switch ref.Store {
 	case WorkRunStoreDelegations:

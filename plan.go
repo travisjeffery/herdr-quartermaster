@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
@@ -358,6 +360,15 @@ func planDir(digest string) string { return filepath.Join(plansDir(), digest) }
 // storePlan writes p under its digest. The file is immutable: the digest
 // names its content, so one already there is left alone.
 func storePlan(p Plan, digest string) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sp, cerr := storeConvert[store.ExecutionPlan](p)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SavePlan(context.Background(), digest, sp)
+	}
 	path := filepath.Join(planDir(digest), "plan.json")
 	if _, err := os.Stat(path); err == nil {
 		return nil
@@ -372,6 +383,15 @@ func storePlan(p Plan, digest string) error {
 // appendPlanEvent adds e to digest's event log and syncs it, so an approval
 // that was reported survives a crash.
 func appendPlanEvent(digest string, e planEvent) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		se, cerr := storeConvert[store.PlanEvent](e)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.AppendPlanEvent(context.Background(), digest, se)
+	}
 	b, err := json.Marshal(e)
 	if err != nil {
 		return err
@@ -391,6 +411,18 @@ func appendPlanEvent(digest string, e planEvent) error {
 }
 
 func readPlanEvents(digest string) ([]planEvent, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListPlanEvents(context.Background(), digest)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(list) == 0 {
+			return nil, nil
+		}
+		return storeConvert[[]planEvent](list)
+	}
 	b, err := os.ReadFile(filepath.Join(planDir(digest), "events.jsonl"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -409,9 +441,67 @@ func readPlanEvents(digest string) ([]planEvent, error) {
 }
 
 // loadPlan finds a stored plan by its digest or a unique prefix of 8 or more.
+func listPlanDigests() ([]string, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		return rt.ops.ListPlanDigests(context.Background())
+	}
+	entries, err := os.ReadDir(plansDir())
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var digests []string
+	for _, e := range entries {
+		if e.IsDir() && len(e.Name()) >= 8 {
+			digests = append(digests, e.Name())
+		}
+	}
+	return digests, nil
+}
+
 func loadPlan(ref string) (Plan, string, error) {
 	if len(ref) < 8 {
 		return Plan{}, "", fmt.Errorf("%w: give at least 8 characters of the digest", errPlan)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return Plan{}, "", err
+	} else if ok {
+		digests, lerr := rt.ops.ListPlanDigests(context.Background())
+		if lerr != nil {
+			return Plan{}, "", lerr
+		}
+		var found []string
+		for _, d := range digests {
+			if strings.HasPrefix(d, ref) {
+				found = append(found, d)
+			}
+		}
+		switch len(found) {
+		case 0:
+			return Plan{}, "", fmt.Errorf("%w: no checked plan %s; run quartermaster plan check first", errPlan, ref)
+		case 1:
+		default:
+			return Plan{}, "", fmt.Errorf("%w: %s names %d plans; give more of the digest", errPlan, ref, len(found))
+		}
+		sp, exists, gerr := rt.ops.GetPlan(context.Background(), found[0])
+		if gerr != nil {
+			return Plan{}, "", gerr
+		}
+		if !exists {
+			return Plan{}, "", fmt.Errorf("%w: no checked plan %s; run quartermaster plan check first", errPlan, ref)
+		}
+		p, cerr := storeConvert[Plan](sp)
+		if cerr != nil {
+			return Plan{}, "", cerr
+		}
+		if d, err := p.digest(); err != nil || d != found[0] {
+			return Plan{}, "", fmt.Errorf("%w: %s/plan.json doesn't hash to its name", errPlan, short(found[0]))
+		}
+		return p, found[0], nil
 	}
 	entries, err := os.ReadDir(plansDir())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

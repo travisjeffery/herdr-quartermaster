@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // One-shot agent follow-up timers (`quartermaster timer`): durable, single-fire
@@ -126,6 +129,11 @@ func validTimerStatus(s TimerStatus) bool {
 // withTimersLock serializes in-process goroutines on the store's lock path
 // before taking the cross-process flock.
 func withTimersLock(fn func() error) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.ops.WithTimersLock(context.Background(), fn)
+	}
 	lockPath := timersLockPath()
 	m, _ := timersLocks.LoadOrStore(lockPath, &sync.Mutex{})
 	mu := m.(*sync.Mutex)
@@ -179,6 +187,15 @@ func readTimerFile(path, expectedID string) (Timer, error) {
 }
 
 func writeTimer(rec Timer) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		st, cerr := storeConvert[store.Timer](rec)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveTimer(context.Background(), st)
+	}
 	p, err := timerPath(rec.ID)
 	if err != nil {
 		return err
@@ -242,11 +259,26 @@ func addTimer(req timerAddRequest) (Timer, error) {
 
 	var rec Timer
 	err = withTimersLock(func() error {
+		rt, pg, rerr := openRuntimePG(context.Background())
+		if rerr != nil {
+			return rerr
+		}
 		var id string
 		for range timerIDMintAttempts {
 			cand, merr := newTimerID()
 			if merr != nil {
 				return merr
+			}
+			if pg {
+				_, exists, gerr := rt.ops.GetTimer(context.Background(), cand)
+				if gerr != nil {
+					return gerr
+				}
+				if !exists {
+					id = cand
+					break
+				}
+				continue
 			}
 			p, perr := timerPath(cand)
 			if perr != nil {
@@ -288,6 +320,30 @@ func listTimers(filter timerListFilter) ([]Timer, error) {
 		if err := checkCoordBead("bead", filterBead); err != nil {
 			return nil, err
 		}
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListTimers(context.Background())
+		if lerr != nil {
+			return nil, lerr
+		}
+		var out []Timer
+		for _, st := range list {
+			rec, cerr := storeConvert[Timer](st)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if !filter.All && rec.Status != TimerStatusPending {
+				continue
+			}
+			if filterBead != "" && rec.Bead != filterBead {
+				continue
+			}
+			out = append(out, rec)
+		}
+		sortTimers(out)
+		return out, nil
 	}
 	entries, err := os.ReadDir(timersDir())
 	if errors.Is(err, fs.ErrNotExist) {
@@ -348,8 +404,14 @@ func cancelTimer(id, ownBead string, now time.Time) (Timer, bool, error) {
 	}
 	now = now.UTC()
 
-	if _, err := os.Stat(timersDir()); errors.Is(err, fs.ErrNotExist) {
-		return Timer{}, false, qmpErr(qmpNotFound, map[string]any{"timer": id}, "timer %s not found", id)
+	rt, pg, rerr := openRuntimePG(context.Background())
+	if rerr != nil {
+		return Timer{}, false, rerr
+	}
+	if !pg {
+		if _, err := os.Stat(timersDir()); errors.Is(err, fs.ErrNotExist) {
+			return Timer{}, false, qmpErr(qmpNotFound, map[string]any{"timer": id}, "timer %s not found", id)
+		}
 	}
 
 	var (
@@ -357,7 +419,22 @@ func cancelTimer(id, ownBead string, now time.Time) (Timer, bool, error) {
 		already bool
 	)
 	err = withTimersLock(func() error {
-		rec, rerr := readTimerFile(p, id)
+		var (
+			rec  Timer
+			rerr error
+		)
+		if pg {
+			st, exists, gerr := rt.ops.GetTimer(context.Background(), id)
+			if gerr != nil {
+				return gerr
+			}
+			if !exists {
+				return qmpErr(qmpNotFound, map[string]any{"timer": id}, "timer %s not found", id)
+			}
+			rec, rerr = storeConvert[Timer](st)
+		} else {
+			rec, rerr = readTimerFile(p, id)
+		}
 		if errors.Is(rerr, fs.ErrNotExist) {
 			return qmpErr(qmpNotFound, map[string]any{"timer": id}, "timer %s not found", id)
 		}
@@ -409,6 +486,31 @@ func formatTimerDueSummary(t Timer) string {
 func scanTimerInbox() (emitted map[string]time.Time, usedNames map[string]bool) {
 	emitted = map[string]time.Time{}
 	usedNames = map[string]bool{}
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		collect := func(list []store.InboxItem) {
+			for _, raw := range list {
+				usedNames[raw.ID] = true
+				ev, cerr := storeConvert[Event](raw.InboxEvent)
+				if cerr != nil {
+					continue
+				}
+				if ev.Kind == EventTimerDue && ev.Clears != nil && validTimerID(ev.Clears.Key) {
+					if _, seen := emitted[ev.Clears.Key]; !seen {
+						emitted[ev.Clears.Key] = ev.At.UTC()
+					}
+				}
+			}
+		}
+		if pending, lerr := rt.ops.ListInbox(context.Background()); lerr == nil {
+			collect(pending)
+		}
+		if archived, lerr := rt.ops.ListArchivedInbox(context.Background(), time.Time{}); lerr == nil {
+			collect(archived)
+		}
+		return emitted, usedNames
+	} else if err != nil {
+		return emitted, usedNames
+	}
 	for _, dir := range []string{inboxDir(), filepath.Join(inboxDir(), "done")} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -441,15 +543,21 @@ func scanTimerInbox() (emitted map[string]time.Time, usedNames map[string]bool) 
 // timer emits one idempotent timer_due inbox event and marks itself fired
 // atomically under the timers lock.
 func fireDueTimers(env timerTickEnv) ([]Timer, error) {
-	entries, err := os.ReadDir(timersDir())
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+	rt, pg, rerr := openRuntimePG(context.Background())
+	if rerr != nil {
+		return nil, rerr
 	}
-	if err != nil {
-		return nil, err
-	}
-	if !hasTimerFiles(entries) {
-		return nil, nil
+	if !pg {
+		entries, err := os.ReadDir(timersDir())
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !hasTimerFiles(entries) {
+			return nil, nil
+		}
 	}
 	now := env.now
 	if now.IsZero() {
@@ -470,29 +578,46 @@ func fireDueTimers(env timerTickEnv) ([]Timer, error) {
 		errs  []error
 	)
 	lockErr := withTimersLock(func() error {
-		curEntries, rerr := os.ReadDir(timersDir())
-		if errors.Is(rerr, fs.ErrNotExist) {
-			return nil
-		}
-		if rerr != nil {
-			return rerr
-		}
 		var due []Timer
-		for _, ent := range curEntries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
-				continue
-			}
-			id := strings.TrimSuffix(ent.Name(), ".json")
-			if !validTimerID(id) {
-				continue
-			}
-			rec, lerr := readTimerFile(filepath.Join(timersDir(), ent.Name()), id)
+		if pg {
+			list, lerr := rt.ops.ListTimers(context.Background())
 			if lerr != nil {
-				errs = append(errs, lerr)
-				continue
+				return lerr
 			}
-			if rec.Status == TimerStatusPending && !rec.DueAt.After(now) {
-				due = append(due, rec)
+			for _, st := range list {
+				rec, cerr := storeConvert[Timer](st)
+				if cerr != nil {
+					errs = append(errs, cerr)
+					continue
+				}
+				if rec.Status == TimerStatusPending && !rec.DueAt.After(now) {
+					due = append(due, rec)
+				}
+			}
+		} else {
+			curEntries, rerr := os.ReadDir(timersDir())
+			if errors.Is(rerr, fs.ErrNotExist) {
+				return nil
+			}
+			if rerr != nil {
+				return rerr
+			}
+			for _, ent := range curEntries {
+				if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+					continue
+				}
+				id := strings.TrimSuffix(ent.Name(), ".json")
+				if !validTimerID(id) {
+					continue
+				}
+				rec, lerr := readTimerFile(filepath.Join(timersDir(), ent.Name()), id)
+				if lerr != nil {
+					errs = append(errs, lerr)
+					continue
+				}
+				if rec.Status == TimerStatusPending && !rec.DueAt.After(now) {
+					due = append(due, rec)
+				}
 			}
 		}
 		if len(due) == 0 {

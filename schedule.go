@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,6 +18,8 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Standing recurring scheduled missions ([schedules.<name>] + `quartermaster schedule`).
@@ -479,6 +482,25 @@ func emptyScheduleState() ScheduleState {
 // loadScheduleState reads `<state dir>/schedules.json`. A missing file returns
 // an empty state with nil error; corrupt JSON or read errors fail closed.
 func loadScheduleState() (ScheduleState, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return ScheduleState{}, err
+	} else if ok {
+		sst, lerr := rt.ops.LoadScheduleState(context.Background())
+		if lerr != nil {
+			return ScheduleState{}, lerr
+		}
+		st, cerr := storeConvert[ScheduleState](sst)
+		if cerr != nil {
+			return ScheduleState{}, cerr
+		}
+		if st.Version == 0 {
+			st.Version = 1
+		}
+		if st.Schedules == nil {
+			st.Schedules = map[string]ScheduleStateEntry{}
+		}
+		return st, nil
+	}
 	b, err := os.ReadFile(scheduleStatePath())
 	if errors.Is(err, fs.ErrNotExist) {
 		return emptyScheduleState(), nil
@@ -507,6 +529,15 @@ func saveScheduleState(st ScheduleState) error {
 	if st.Schedules == nil {
 		st.Schedules = map[string]ScheduleStateEntry{}
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sst, cerr := storeConvert[store.ScheduleState](st)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveScheduleState(context.Background(), sst)
+	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
@@ -518,6 +549,31 @@ func saveScheduleState(st ScheduleState) error {
 // schedules.json, runs fn, and writes schedules.json atomically only when
 // dirty is true.
 func withScheduleLock(fn func(*ScheduleState) (dirty bool, err error)) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.ops.WithScheduleLock(context.Background(), func(sst *store.ScheduleState) (bool, error) {
+			st, cerr := storeConvert[ScheduleState](*sst)
+			if cerr != nil {
+				return false, cerr
+			}
+			if st.Version == 0 {
+				st.Version = 1
+			}
+			if st.Schedules == nil {
+				st.Schedules = map[string]ScheduleStateEntry{}
+			}
+			dirty, ferr := fn(&st)
+			if dirty {
+				conv, cerr := storeConvert[store.ScheduleState](st)
+				if cerr != nil {
+					return false, errors.Join(ferr, cerr)
+				}
+				*sst = conv
+			}
+			return dirty, ferr
+		})
+	}
 	if err := os.MkdirAll(stateDir(), 0o755); err != nil {
 		return err
 	}

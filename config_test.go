@@ -1540,3 +1540,260 @@ desk_effort = "inherit"
 		})
 	}
 }
+
+func TestStoreConfigValidationAndPrecedence(t *testing.T) {
+	writeCfg := func(t *testing.T, body string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("default backend is legacy when store omitted", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STORE", "")
+		writeCfg(t, "repo = \"/tmp/repo\"\n")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if cfg.Store.effectiveBackend() != storeBackendLegacy {
+			t.Fatalf("effectiveBackend = %q, want legacy", cfg.Store.effectiveBackend())
+		}
+		if b, err := cfg.resolvedStoreBackend(os.Getenv); err != nil || b != storeBackendLegacy {
+			t.Fatalf("resolvedStoreBackend = (%q, %v), want (legacy, nil)", b, err)
+		}
+		if cfg.isPostgresStore(os.Getenv) {
+			t.Fatalf("isPostgresStore = true, want false")
+		}
+	})
+
+	t.Run("explicit postgres backend and tilde path expansion", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("QUARTERMASTER_STORE", "")
+		writeCfg(t, `
+repo = "/tmp/repo"
+
+[store]
+backend = "postgres"
+data_dir = "~/qm-data"
+pgdata = "~/qm-data/pgdata"
+config_dir = "~/qm-cfg"
+backup_dir = "~/qm-bak"
+socket_dir = "/tmp/qm-sock"
+database = "qm_custom"
+port = 55432
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if cfg.Store.effectiveBackend() != storeBackendPG || !cfg.isPostgresStore(os.Getenv) {
+			t.Fatalf("expected postgres backend, got %+v", cfg.Store)
+		}
+		if cfg.Store.DataDir != filepath.Join(home, "qm-data") {
+			t.Fatalf("DataDir = %q", cfg.Store.DataDir)
+		}
+		if cfg.Store.PGData != filepath.Join(home, "qm-data", "pgdata") {
+			t.Fatalf("PGData = %q", cfg.Store.PGData)
+		}
+		if cfg.Store.ConfigDir != filepath.Join(home, "qm-cfg") {
+			t.Fatalf("ConfigDir = %q", cfg.Store.ConfigDir)
+		}
+		if cfg.Store.BackupDir != filepath.Join(home, "qm-bak") {
+			t.Fatalf("BackupDir = %q", cfg.Store.BackupDir)
+		}
+		if cfg.Store.SocketDir != "/tmp/qm-sock" || cfg.Store.Database != "qm_custom" || cfg.Store.Port != 55432 {
+			t.Fatalf("unexpected store overrides: %+v", cfg.Store)
+		}
+		flags := cfg.Store.pathFlags()
+		if flags.database != "qm_custom" || flags.port != 55432 || flags.socketDir != "/tmp/qm-sock" {
+			t.Fatalf("pathFlags = %+v", flags)
+		}
+	})
+
+	t.Run("QUARTERMASTER_STORE overrides config backend in both directions", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\n[store]\nbackend = \"postgres\"\n")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		t.Setenv("QUARTERMASTER_STORE", "legacy")
+		if b, err := cfg.resolvedStoreBackend(os.Getenv); err != nil || b != storeBackendLegacy {
+			t.Fatalf("env legacy override = (%q, %v), want (legacy, nil)", b, err)
+		}
+		if cfg.isPostgresStore(os.Getenv) {
+			t.Fatalf("expected isPostgresStore=false with QUARTERMASTER_STORE=legacy")
+		}
+
+		writeCfg(t, "repo = \"/tmp/repo\"\n[store]\nbackend = \"legacy\"\n")
+		cfgLegacy, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		t.Setenv("QUARTERMASTER_STORE", "POSTGRES")
+		if b, err := cfgLegacy.resolvedStoreBackend(os.Getenv); err != nil || b != storeBackendPG {
+			t.Fatalf("env postgres override = (%q, %v), want (postgres, nil)", b, err)
+		}
+
+		t.Setenv("QUARTERMASTER_STORE", "sqlite")
+		if _, err := cfgLegacy.resolvedStoreBackend(os.Getenv); err == nil || !strings.Contains(err.Error(), "QUARTERMASTER_STORE") {
+			t.Fatalf("invalid env err = %v, want QUARTERMASTER_STORE error", err)
+		}
+
+		// QUARTERMASTER_STORE=postgres must still fail closed if config.toml has an invalid [store] setting.
+		writeCfg(t, "repo = \"/tmp/repo\"\n[store]\nport = 70000\n")
+		t.Setenv("QUARTERMASTER_STORE", "postgres")
+		if _, _, _, err := runtimeStoreResolution(os.Getenv); err == nil || !strings.Contains(err.Error(), "between 1 and 65535") {
+			t.Fatalf("runtimeStoreResolution(env postgres + invalid [store]) err = %v, want port error", err)
+		}
+	})
+
+	invalid := map[string]struct {
+		toml string
+		want string
+	}{
+		"unknown backend": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"sqlite\"\n",
+			want: "unknown backend",
+		},
+		"unknown store key": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"legacy\"\nunknown_opt = true\n",
+			want: "unknown setting",
+		},
+		"relative data_dir": {
+			toml: "repo = \"/tmp/repo\"\n[store]\ndata_dir = \"relative/path\"\n",
+			want: "must be an absolute path",
+		},
+		"whitespace in pgdata": {
+			toml: "repo = \"/tmp/repo\"\n[store]\npgdata = \" /tmp/pgdata \"\n",
+			want: "surrounding whitespace",
+		},
+		"invalid database name": {
+			toml: "repo = \"/tmp/repo\"\n[store]\ndatabase = \"bad-db!\"\n",
+			want: "invalid database",
+		},
+		"port zero explicitly set": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nport = 0\n",
+			want: "between 1 and 65535",
+		},
+		"port out of range": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nport = 70000\n",
+			want: "between 1 and 65535",
+		},
+		"socket_dir exceeds unix socket path limit": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nsocket_dir = \"/" + strings.Repeat("a", maxSocketPath) + "\"\n",
+			want: "Unix socket path",
+		},
+	}
+	for name, tc := range invalid {
+		t.Run("reject/"+name, func(t *testing.T) {
+			writeCfg(t, tc.toml)
+			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("loadConfig() err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRepoPrefixesValidationPrecedenceAndRoutingInvariance(t *testing.T) {
+	writeCfg := func(t *testing.T, body string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("valid aliases normalize and follow precedence without affecting repo routing", func(t *testing.T) {
+		writeCfg(t, `
+repo = "/tmp/service-api"
+
+[repos]
+service-api = "/tmp/service-api"
+herdr-quartermaster = "/tmp/herdr-quartermaster"
+docs-site = "/tmp/docs-site"
+
+[repo_prefixes]
+herdr-quartermaster = "QM"
+service-api = "Api_Svc"
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if got := cfg.repoIDPrefix("herdr-quartermaster"); got != "qm" {
+			t.Fatalf("repoIDPrefix(herdr-quartermaster) = %q, want qm", got)
+		}
+		if got := cfg.repoIDPrefix("service-api"); got != "api-svc" {
+			t.Fatalf("repoIDPrefix(service-api) = %q, want api-svc", got)
+		}
+		if got := cfg.repoIDPrefix("docs-site"); got != "" {
+			t.Fatalf("repoIDPrefix(docs-site) = %q, want empty", got)
+		}
+
+		// Precedence: explicit --prefix > [repo_prefixes] > repo:<key> (empty returns "" so TaskStore handles it) > default repo alias/key.
+		if got := cfg.resolveTaskIDPrefix("custom", "herdr-quartermaster"); got != "custom" {
+			t.Fatalf("explicit prefix = %q, want custom", got)
+		}
+		if got := cfg.resolveTaskIDPrefix("", "herdr-quartermaster"); got != "qm" {
+			t.Fatalf("aliased repo prefix = %q, want qm", got)
+		}
+		if got := cfg.resolveTaskIDPrefix("", "docs-site"); got != "" {
+			t.Fatalf("unaliased repo prefix = %q, want empty (TaskStore derives from repo label)", got)
+		}
+		if got := cfg.resolveTaskIDPrefix("", ""); got != "api-svc" {
+			t.Fatalf("default repo aliased prefix = %q, want api-svc", got)
+		}
+
+		// Routing invariance: repoName and repoFor inspect only repo:<key>, never task ID prefix.
+		bAliased := Bead{ID: "qm-abc123", Labels: []string{"repo:herdr-quartermaster"}}
+		if name, ok := cfg.repoName(bAliased); !ok || name != "herdr-quartermaster" {
+			t.Fatalf("repoName(aliased) = (%q, %v)", name, ok)
+		}
+		if got := cfg.repoFor(bAliased); got != "/tmp/herdr-quartermaster" {
+			t.Fatalf("repoFor(aliased) = %q, want /tmp/herdr-quartermaster", got)
+		}
+		// A task whose ID happens to start with an alias prefix but has no repo: label routes to primary repo.
+		bNoLabel := Bead{ID: "qm-xyz999"}
+		if name, ok := cfg.repoName(bNoLabel); !ok || name != "" {
+			t.Fatalf("repoName(no label) = (%q, %v), want (\"\", true)", name, ok)
+		}
+		if got := cfg.repoFor(bNoLabel); got != "/tmp/service-api" {
+			t.Fatalf("repoFor(no label) = %q, want primary /tmp/service-api", got)
+		}
+	})
+
+	invalid := map[string]struct {
+		toml string
+		want string
+	}{
+		"unknown repo key": {
+			toml: "repo = \"/tmp/repo\"\n[repos]\napp = \"/tmp/app\"\n[repo_prefixes]\nmissing = \"ms\"\n",
+			want: "unknown repo",
+		},
+		"starts with digit": {
+			toml: "repo = \"/tmp/repo\"\n[repos]\napp = \"/tmp/app\"\n[repo_prefixes]\napp = \"9app\"\n",
+			want: "starting with an ASCII letter",
+		},
+		"empty alias": {
+			toml: "repo = \"/tmp/repo\"\n[repos]\napp = \"/tmp/app\"\n[repo_prefixes]\napp = \"   \"\n",
+			want: "starting with an ASCII letter",
+		},
+		"exceeds 24 bytes": {
+			toml: "repo = \"/tmp/repo\"\n[repos]\napp = \"/tmp/app\"\n[repo_prefixes]\napp = \"" + strings.Repeat("a", 25) + "\"\n",
+			want: "max 24 bytes",
+		},
+	}
+	for name, tc := range invalid {
+		t.Run("reject/"+name, func(t *testing.T) {
+			writeCfg(t, tc.toml)
+			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("loadConfig() err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

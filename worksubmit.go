@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
@@ -926,6 +928,13 @@ func workKeyPath(stateRoot, tupleHash string) string {
 var workKeyLocks sync.Map // lock path -> *sync.Mutex
 
 func withWorkKeyLock(stateRoot, tupleHash string, fn func() error) error {
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+			return err
+		} else if ok {
+			return rt.withAdvisoryLock(context.Background(), "work-key:"+tupleHash, fn)
+		}
+	}
 	dir := workKeysDir(stateRoot)
 	lockPath := filepath.Join(dir, tupleHash+".lock")
 	m, _ := workKeyLocks.LoadOrStore(lockPath, &sync.Mutex{})
@@ -936,6 +945,38 @@ func withWorkKeyLock(stateRoot, tupleHash string, fn func() error) error {
 }
 
 func readWorkKeyRecord(stateRoot, tupleHash, lineage, principalID, family, key string) (*workKeyRecord, error) {
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+			return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "key_store_unreadable"}, "idempotency record could not be read")
+		} else if ok {
+			srec, gerr := rt.runs.GetIdempotencyKey(context.Background(), "work", tupleHash)
+			if gerr != nil {
+				return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "key_store_unreadable"}, "idempotency record could not be read")
+			}
+			if srec == nil {
+				return nil, nil
+			}
+			var rec workKeyRecord
+			if json.Unmarshal(srec.Result, &rec) != nil ||
+				rec.V != qmpVersion ||
+				rec.Lineage != lineage ||
+				rec.PrincipalID != principalID ||
+				rec.Family != family ||
+				rec.Key != key ||
+				rec.RequestDigest == "" ||
+				(rec.State != workKeyStatePending && rec.State != workKeyStateDone) {
+				return nil, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord},
+					"idempotency record for key %q is corrupt", key)
+			}
+			if rec.ErrorCode != "" {
+				if _, ok := qmpCatalog[rec.ErrorCode]; !ok {
+					return nil, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord},
+						"idempotency record for key %q has unknown error code", key)
+				}
+			}
+			return &rec, nil
+		}
+	}
 	path := workKeyPath(stateRoot, tupleHash)
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -970,7 +1011,62 @@ func writeWorkKeyRecord(stateRoot, tupleHash string, rec workKeyRecord) error {
 	if err != nil {
 		return err
 	}
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+			return rerr
+		} else if ok {
+			state := store.IdempotencyKeyPending
+			if rec.State == workKeyStateDone {
+				state = store.IdempotencyKeyDone
+			}
+			return rt.runs.PutIdempotencyKey(context.Background(), store.IdempotencyKeyRecord{
+				V:             rec.V,
+				Family:        "work",
+				Key:           tupleHash,
+				RequestDigest: rec.RequestDigest,
+				ID:            rec.RunID,
+				State:         state,
+				Result:        json.RawMessage(b),
+				CreatedAt:     rec.AcceptedAt,
+				DoneAt:        rec.DoneAt,
+			})
+		}
+	}
 	return writeAtomicPrivate(workKeyPath(stateRoot, tupleHash), append(b, '\n'))
+}
+
+func workKeyExists(stateRoot, tupleHash string) (bool, error) {
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+			return false, err
+		} else if ok {
+			srec, gerr := rt.runs.GetIdempotencyKey(context.Background(), "work", tupleHash)
+			if gerr != nil {
+				return false, gerr
+			}
+			return srec != nil, nil
+		}
+	}
+	_, err := os.Stat(workKeyPath(stateRoot, tupleHash))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func deleteWorkKeyRecord(stateRoot, tupleHash string) {
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+			return
+		} else if ok {
+			_ = rt.runs.DeleteIdempotencyKey(context.Background(), "work", tupleHash)
+			return
+		}
+	}
+	_ = os.Remove(workKeyPath(stateRoot, tupleHash))
 }
 
 func workCanonicalPayloadDigest(payload any) (string, error) {
@@ -1227,8 +1323,12 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	if err := ensurePrivateDir(stateRoot); err != nil {
-		return WorkAdmissionEnvelope{}, err
+	if _, pg, perr := openWorkRuntimePG(stateRoot); perr != nil {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
+	} else if !pg {
+		if err := ensurePrivateDir(stateRoot); err != nil {
+			return WorkAdmissionEnvelope{}, err
+		}
 	}
 	lineage, err := resolveWorkWriteLineage(stateRoot, opts)
 	if err != nil {
@@ -1401,8 +1501,12 @@ func submitWorkVerb(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	if err := ensurePrivateDir(stateRoot); err != nil {
-		return WorkAdmissionEnvelope{}, err
+	if _, pg, perr := openWorkRuntimePG(stateRoot); perr != nil {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
+	} else if !pg {
+		if err := ensurePrivateDir(stateRoot); err != nil {
+			return WorkAdmissionEnvelope{}, err
+		}
 	}
 	lineage, err := resolveWorkWriteLineage(stateRoot, opts)
 	if err != nil {
@@ -1637,12 +1741,18 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	// If state dir does not exist on disk, no run or prior cancel key can exist:
-	// return 404 not_found without creating any directory or lock file.
-	if _, serr := os.Stat(stateRoot); errors.Is(serr, fs.ErrNotExist) {
-		return WorkAdmissionEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
-	} else if serr != nil {
-		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "unreadable_state_dir"}, "state directory could not be inspected")
+	// Under legacy mode, if state dir does not exist on disk no run or prior
+	// cancel key can exist: return 404 not_found without creating any directory
+	// or lock file. Under Postgres, runs and keys live in the database even when
+	// stateRoot has never been materialized on disk.
+	if _, pg, perr := openWorkRuntimePG(stateRoot); perr != nil {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
+	} else if !pg {
+		if _, serr := os.Stat(stateRoot); errors.Is(serr, fs.ErrNotExist) {
+			return WorkAdmissionEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+		} else if serr != nil {
+			return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "unreadable_state_dir"}, "state directory could not be inspected")
+		}
 	}
 
 	lineage, err := resolveWorkWriteLineage(stateRoot, opts)
@@ -1653,7 +1763,7 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 
 	// Fast inert check: if no key record exists yet AND target is absent or
 	// corrupt, fail closed before creating <state>/keys/work/.
-	if _, kerr := os.Stat(workKeyPath(stateRoot, tupleHash)); errors.Is(kerr, fs.ErrNotExist) {
+	if exists, kerr := workKeyExists(stateRoot, tupleHash); kerr == nil && !exists {
 		if _, gerr := GetRunLocal(req.TargetID, WorkRunOptions{
 			StateDir:            stateRoot,
 			Now:                 now,
@@ -1761,12 +1871,12 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 					return persistCancelErrorWinner(stateRoot, tupleHash, rec, qe, now)
 				}
 				if qe.Code == qmpInvalidTransition || qe.Code == qmpUnsupportedAuthority || qe.Code == qmpNotFound {
-					_ = os.Remove(workKeyPath(stateRoot, tupleHash))
+					deleteWorkKeyRecord(stateRoot, tupleHash)
 					return cerr
 				}
 			}
 			if fresh {
-				_ = os.Remove(workKeyPath(stateRoot, tupleHash))
+				deleteWorkKeyRecord(stateRoot, tupleHash)
 			}
 			return cerr
 		}

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
@@ -523,13 +524,16 @@ func (s *DoltAuthorityStore) QueryCommitPos(ctx context.Context) (uint64, error)
 // BeadsAuthority binds a server-mode Beads handle to a single-authority
 // waitauthority.Engine backed by DoltAuthorityStore.
 type BeadsAuthority struct {
-	beads  Beads
-	store  *DoltAuthorityStore
-	engine *waitauthority.Engine
+	beads   Beads
+	store   *DoltAuthorityStore
+	backend waitauthority.StorageBackend
+	engine  *waitauthority.Engine
 }
 
-// NewBeadsAuthority opens a server-mode Beads single-authority handle.
-// Embedded mode fails closed with 503 unsupported_authority (server_mode_required).
+// NewBeadsAuthority opens a single-authority handle for the active backend:
+// PostgresAuthorityStore (as qm_authority) when [store] backend = "postgres",
+// or server-mode DoltAuthorityStore under legacy. Embedded Dolt mode fails
+// closed with 503 unsupported_authority (server_mode_required).
 func NewBeadsAuthority(
 	b Beads,
 	installationID string,
@@ -537,6 +541,27 @@ func NewBeadsAuthority(
 	witness waitauthority.Witness,
 	clock waitauthority.Clock,
 ) (*BeadsAuthority, *waitauthority.ProtocolError) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, waitauthority.NewError(waitauthority.CodeUnavailable, nil, "%v", err)
+	} else if ok {
+		authDB, aerr := rt.authorityDB(context.Background())
+		if aerr != nil {
+			return nil, waitauthority.NewError(waitauthority.CodeUnavailable, nil, "%v", aerr)
+		}
+		pgStore, serr := postgres.NewAuthorityStore(context.Background(), authDB, installationID)
+		if serr != nil {
+			return nil, waitauthority.NewError(waitauthority.CodeInvalidRequest, nil, "%v", serr)
+		}
+		eng, eerr := waitauthority.NewEngine(cfg, pgStore, witness, clock)
+		if eerr != nil {
+			return nil, waitauthority.NewError(waitauthority.CodeInvalidRequest, nil, "%v", eerr)
+		}
+		return &BeadsAuthority{
+			beads:   b,
+			backend: pgStore,
+			engine:  eng,
+		}, nil
+	}
 	mysqlCfg, ok := beadsServerConfig(b)
 	if !ok {
 		return nil, waitauthority.NewError(
@@ -557,11 +582,13 @@ func NewBeadsAuthority(
 		return nil, waitauthority.NewError(waitauthority.CodeInvalidRequest, nil, "%v", err)
 	}
 	return &BeadsAuthority{
-		beads:  b,
-		store:  store,
-		engine: eng,
+		beads:   b,
+		store:   store,
+		backend: store,
+		engine:  eng,
 	}, nil
 }
 
-func (a *BeadsAuthority) Engine() *waitauthority.Engine { return a.engine }
-func (a *BeadsAuthority) Store() *DoltAuthorityStore    { return a.store }
+func (a *BeadsAuthority) Engine() *waitauthority.Engine         { return a.engine }
+func (a *BeadsAuthority) Store() *DoltAuthorityStore            { return a.store }
+func (a *BeadsAuthority) Backend() waitauthority.StorageBackend { return a.backend }

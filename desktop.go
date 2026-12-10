@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Operational delivery receipts only. Beads/worker state remains task truth;
@@ -64,6 +66,25 @@ func desktopDir() string  { return filepath.Join(stateDir(), "desktop") }
 func desktopPath() string { return filepath.Join(desktopDir(), "notifications.json") }
 
 func loadDesktop() (desktopJournal, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return desktopJournal{}, err
+	} else if ok {
+		sj, lerr := rt.ops.LoadDesktopJournal(context.Background())
+		if lerr != nil {
+			return desktopJournal{}, lerr
+		}
+		j, cerr := storeConvert[desktopJournal](sj)
+		if cerr != nil {
+			return desktopJournal{}, cerr
+		}
+		if j.Version == 0 {
+			j.Version = 1
+		}
+		if j.Items == nil {
+			j.Items = map[string]desktopReceipt{}
+		}
+		return j, nil
+	}
 	var j desktopJournal
 	err := rpcLoad(desktopPath(), &j)
 	if errors.Is(err, os.ErrNotExist) {
@@ -562,20 +583,43 @@ func reconcileDesktop(threads []Thread, now time.Time, submit func() desktopResu
 	})
 }
 
+func saveDesktop(j desktopJournal) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sj, cerr := storeConvert[store.DesktopJournal](j)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveDesktopJournal(context.Background(), sj)
+	}
+	return rpcSave(desktopPath(), j)
+}
+
 func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg DesktopConfig, now time.Time, submit func(title, body string) desktopResult) error {
 	if !cfg.enabled() {
 		return nil
 	}
-	if err := rpcPrivateDir(desktopDir()); err != nil {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return err
-	}
-	lock, err := os.OpenFile(filepath.Join(desktopDir(), "lease"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("desktop notifications already reconciling: %w", err)
+	} else if ok {
+		unlock, aerr := rt.acquireAdvisoryLock(context.Background(), "desktop", true, "desktop notifications already reconciling")
+		if aerr != nil {
+			return fmt.Errorf("desktop notifications already reconciling: %w", aerr)
+		}
+		defer unlock()
+	} else {
+		if err := rpcPrivateDir(desktopDir()); err != nil {
+			return err
+		}
+		lock, err := os.OpenFile(filepath.Join(desktopDir(), "lease"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			return fmt.Errorf("desktop notifications already reconciling: %w", err)
+		}
 	}
 	j, err := loadDesktop()
 	if err != nil {
@@ -659,7 +703,7 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 	for i := 256; i < len(inactive); i++ {
 		delete(j.Items, inactive[i])
 	}
-	if err := rpcSave(desktopPath(), j); err != nil {
+	if err := saveDesktop(j); err != nil {
 		return err // no submission without durable detection
 	}
 	if cooldown := cfg.cooldown(); cooldown > 0 && !j.LastTry.IsZero() && now.Sub(j.LastTry) < cooldown {
@@ -682,7 +726,7 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 		r.Attempts++
 		j.Items[id] = r
 	}
-	if err := rpcSave(desktopPath(), j); err != nil {
+	if err := saveDesktop(j); err != nil {
 		return err // no submission without durable intent
 	}
 	result := submit(title, body)
@@ -704,7 +748,7 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 		}
 		j.Items[id] = r
 	}
-	if err := rpcSave(desktopPath(), j); err != nil {
+	if err := saveDesktop(j); err != nil {
 		return err // durable intent will report unknown on recovery
 	}
 	if result.State != "submitted" {

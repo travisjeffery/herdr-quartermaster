@@ -24,6 +24,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
@@ -304,6 +305,11 @@ var jobStoreMu sync.Mutex
 // withJobStoreLock runs fn while holding an exclusive flock on jobs.lock.
 // Never run slow subprocesses or network calls inside fn.
 func withJobStoreLock(fn func() error) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.withAdvisoryLock(context.Background(), "jobs-store", fn)
+	}
 	jobStoreMu.Lock()
 	defer jobStoreMu.Unlock()
 
@@ -331,6 +337,11 @@ func withJobStoreLock(fn func() error) error {
 func lockJob(id string) (func(), error) {
 	if !jobIDRE.MatchString(id) {
 		return nil, fmt.Errorf("%w: invalid job id %q", errJob, id)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		return rt.acquireAdvisoryLock(context.Background(), "job:"+id, true, fmt.Sprintf("job %s is currently executing", short(id)))
 	}
 	dir := filepath.Join(runDir(), "locks")
 	if err := ensurePrivateDir(dir); err != nil {
@@ -376,6 +387,22 @@ func appendJobEvent(spec JobSpec, e jobEvent) error {
 	}
 	if e.Kind == "" {
 		return fmt.Errorf("%w: empty job event kind", errJob)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sspec, cerr := storeConvert[store.JobSpec](spec)
+		if cerr != nil {
+			return cerr
+		}
+		sev, cerr := storeConvert[store.JobEvent](e)
+		if cerr != nil {
+			return cerr
+		}
+		if aerr := rt.runs.AppendJobEvent(context.Background(), sspec, sev); aerr != nil {
+			return aerr
+		}
+		return emitJobEventTelemetry(spec, e)
 	}
 	p := filepath.Join(jobDir(spec.ID), "events.jsonl")
 	if err := appendPrivateJSONL(p, e); err != nil {
@@ -445,6 +472,21 @@ func readJobEvents(id string) ([]jobEvent, error) {
 	if !jobIDRE.MatchString(id) {
 		return nil, fmt.Errorf("%w: invalid job id %q", errJob, id)
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		_, evs, _, gerr := rt.runs.GetJob(context.Background(), id)
+		if errors.Is(gerr, store.ErrJobNotFound) {
+			return nil, nil
+		}
+		if gerr != nil {
+			return nil, gerr
+		}
+		if len(evs) == 0 {
+			return nil, nil
+		}
+		return storeConvert[[]jobEvent](evs)
+	}
 	f, err := os.Open(filepath.Join(jobDir(id), "events.jsonl"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -473,6 +515,18 @@ func readJobSpecByID(id string) (JobSpec, error) {
 	if !jobIDRE.MatchString(id) {
 		return JobSpec{}, fmt.Errorf("%w: invalid job id %q", errJob, id)
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return JobSpec{}, err
+	} else if ok {
+		sSpec, _, _, gerr := rt.runs.GetJob(context.Background(), id)
+		if errors.Is(gerr, store.ErrJobNotFound) {
+			return JobSpec{}, fs.ErrNotExist
+		}
+		if gerr != nil {
+			return JobSpec{}, gerr
+		}
+		return storeConvert[JobSpec](sSpec)
+	}
 	b, err := os.ReadFile(filepath.Join(jobDir(id), "job.json"))
 	if err != nil {
 		return JobSpec{}, err
@@ -500,6 +554,32 @@ func loadJob(ref string) (JobSpec, []jobEvent, error) {
 	ref = strings.ToLower(strings.TrimSpace(ref))
 	if !jobPrefixRE.MatchString(ref) {
 		return JobSpec{}, nil, fmt.Errorf("%w: give at least 6 hex characters of the job id, not %q", errJob, ref)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return JobSpec{}, nil, err
+	} else if ok {
+		sSpec, sEvs, _, gerr := rt.runs.GetJob(context.Background(), ref)
+		if gerr != nil {
+			if errors.Is(gerr, store.ErrJobNotFound) {
+				return JobSpec{}, nil, fmt.Errorf("%w: no job %s", errJob, ref)
+			}
+			if errors.Is(gerr, store.ErrConflict) {
+				return JobSpec{}, nil, fmt.Errorf("%w: %v", errJob, gerr)
+			}
+			return JobSpec{}, nil, gerr
+		}
+		spec, cerr := storeConvert[JobSpec](sSpec)
+		if cerr != nil {
+			return JobSpec{}, nil, cerr
+		}
+		var evs []jobEvent
+		if len(sEvs) > 0 {
+			evs, cerr = storeConvert[[]jobEvent](sEvs)
+			if cerr != nil {
+				return JobSpec{}, nil, cerr
+			}
+		}
+		return spec, evs, nil
 	}
 	entries, err := os.ReadDir(jobsDir())
 	if errors.Is(err, fs.ErrNotExist) {
@@ -541,6 +621,11 @@ func loadJob(ref string) (JobSpec, []jobEvent, error) {
 
 // listJobSpecs loads all valid jobs, sorted newest first.
 func listJobSpecs() ([]JobSpec, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		return rt.listJobSpecs(context.Background())
+	}
 	entries, err := os.ReadDir(jobsDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -573,6 +658,11 @@ func listJobSpecs() ([]JobSpec, error) {
 func claimJobAnswer(kind, bead, hash, jobID string, now time.Time) (owner string, claimed bool, err error) {
 	if kind == "" || bead == "" || hash == "" || jobID == "" {
 		return "", false, fmt.Errorf("%w: incomplete claim key", errJob)
+	}
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		return "", false, rerr
+	} else if ok {
+		return rt.runs.ClaimJobAnswer(context.Background(), kind, bead, hash, jobID, now)
 	}
 	err = withJobStoreLock(func() error {
 		p := jobClaimPath(kind, bead, hash)
@@ -608,6 +698,19 @@ func claimJobAnswer(kind, bead, hash, jobID string, now time.Time) (owner string
 }
 
 func isJobHeld(bead string) (jobHoldRecord, bool) {
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		h, found, herr := rt.runs.GetTaskHold(context.Background(), bead)
+		if herr != nil || !found {
+			return jobHoldRecord{}, false
+		}
+		out, cerr := storeConvert[jobHoldRecord](h)
+		if cerr != nil {
+			return jobHoldRecord{}, false
+		}
+		return out, true
+	} else if err != nil {
+		return jobHoldRecord{}, false
+	}
 	p, err := jobHoldPath(bead)
 	if err != nil {
 		return jobHoldRecord{}, false
@@ -624,6 +727,15 @@ func isJobHeld(bead string) (jobHoldRecord, bool) {
 }
 
 func setJobHold(rec jobHoldRecord) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		h, cerr := storeConvert[store.TaskHold](rec)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.runs.SetTaskHold(context.Background(), h)
+	}
 	p, err := jobHoldPath(rec.Bead)
 	if err != nil {
 		return err
@@ -638,6 +750,11 @@ func setJobHold(rec jobHoldRecord) error {
 }
 
 func clearJobHold(bead string) (bool, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return false, err
+	} else if ok {
+		return rt.runs.ClearTaskHold(context.Background(), bead)
+	}
 	p, err := jobHoldPath(bead)
 	if err != nil {
 		return false, err
@@ -1098,6 +1215,50 @@ func submitJob(req JobRequest, key string, now time.Time) (JobView, error) {
 	}
 	spec.ID = id
 
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		return JobView{}, rerr
+	} else if ok {
+		sspec, cerr := storeConvert[store.JobSpec](spec)
+		if cerr != nil {
+			return JobView{}, cerr
+		}
+		sv, existed, cerr := rt.runs.CreateJob(context.Background(), sspec)
+		if cerr != nil {
+			if errors.Is(cerr, store.ErrKeyConflict) {
+				return JobView{}, fmt.Errorf("%w: %v", errJobKeyConflict, cerr)
+			}
+			if errors.Is(cerr, store.ErrInvalidInput) {
+				return JobView{}, fmt.Errorf("%w: %v", errJob, cerr)
+			}
+			return JobView{}, cerr
+		}
+		if !existed {
+			bead := ""
+			if beadName.MatchString(spec.Request.Target) {
+				bead = spec.Request.Target
+			}
+			if terr := emitJobEventTelemetry(spec, jobEvent{
+				At:          sv.CreatedAt,
+				Kind:        jobEventQueued,
+				Bead:        bead,
+				Class:       -1,
+				Level:       -1,
+				EffectiveBy: spec.Request.By,
+			}); terr != nil {
+				return JobView{}, terr
+			}
+		}
+		view, cerr := storeConvert[JobView](sv)
+		if cerr != nil {
+			return JobView{}, cerr
+		}
+		view.Age = age(view.CreatedAt, now)
+		if view.ParkedAt != nil && view.State == JobStateParked {
+			view.ParkedAge = age(*view.ParkedAt, now)
+		}
+		return view, nil
+	}
+
 	var view JobView
 	err = withJobStoreLock(func() error {
 		// 1. Check existing idempotency key binding.
@@ -1196,6 +1357,11 @@ func writeQueuedJobWithSpec(spec JobSpec, onAfterEvents func() error) (JobView, 
 		return JobView{}, false, fmt.Errorf("%w: job spec digest mismatch", errJob)
 	}
 	spec.CreatedAt = spec.CreatedAt.UTC()
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		return JobView{}, false, rerr
+	} else if ok {
+		return rt.writeQueuedJobWithSpec(context.Background(), spec, onAfterEvents)
+	}
 
 	var view JobView
 	existed := false

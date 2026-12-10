@@ -20,6 +20,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Durable delegations: open-ended requests the Desk Session hands to the
@@ -258,6 +260,14 @@ func withDelegationLock(id string, fn func() error) error {
 	if err := validDelegationID(id); err != nil {
 		return err
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		if _, gerr := GetDelegation(id); gerr != nil {
+			return gerr
+		}
+		return rt.withAdvisoryLock(context.Background(), "delegation:"+id, fn)
+	}
 	m, _ := delegationLocks.LoadOrStore(id, &sync.Mutex{})
 	mu := m.(*sync.Mutex)
 	mu.Lock()
@@ -347,6 +357,35 @@ func CreateDelegation(req DelegationRequest, now time.Time) (Delegation, error) 
 		now = time.Now()
 	}
 	now = now.UTC()
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		return Delegation{}, rerr
+	} else if ok {
+		sreq := store.DelegationRequest{
+			Key:       req.Key,
+			Goal:      req.Goal,
+			Bead:      req.Bead,
+			CreatedBy: req.CreatedBy,
+			Deadline:  utcTimePtr(req.Deadline),
+		}
+		sd, cerr := rt.runs.CreateDelegation(context.Background(), sreq, now)
+		if cerr != nil {
+			if errors.Is(cerr, store.ErrKeyConflict) {
+				return Delegation{}, fmt.Errorf("%w: %v", errDelegationKeyConflict, cerr)
+			}
+			if errors.Is(cerr, store.ErrInvalidInput) {
+				return Delegation{}, fmt.Errorf("%w: %v", errDelegation, cerr)
+			}
+			return Delegation{}, cerr
+		}
+		out, convErr := storeConvert[Delegation](sd)
+		if convErr != nil {
+			return Delegation{}, convErr
+		}
+		if !out.Deduped {
+			emitDelegationLifecycleEvent(qmpEventRunCreated, out, out.CreatedAt, out.CreatedBy, out.Goal)
+		}
+		return out, nil
+	}
 	digest, err := delegationRequestDigest(req.Goal, req.Bead)
 	if err != nil {
 		return Delegation{}, err
@@ -503,6 +542,24 @@ func syncDirBestEffort(dir string) {
 // Keeping the live directory absent until atomic rename guarantees lock-free
 // strict readers (ListRuns) never observe a spec-less delegation directory.
 func mintUnusedDelegationID() (string, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return "", err
+	} else if ok {
+		for range 8 {
+			cand, merr := newDelegationID()
+			if merr != nil {
+				return "", merr
+			}
+			_, gerr := rt.runs.GetDelegation(context.Background(), cand)
+			if errors.Is(gerr, store.ErrDelegationNotFound) {
+				return cand, nil
+			}
+			if gerr != nil {
+				return "", gerr
+			}
+		}
+		return "", fmt.Errorf("%w: could not allocate an unused delegation id", errDelegation)
+	}
 	var id string
 	err := withDelegationStoreLock(func() error {
 		for range 8 {
@@ -531,6 +588,11 @@ func mintUnusedDelegationID() (string, error) {
 func writeDelegationAtReservedID(spec DelegationSpec, onAfterEvents func() error) (Delegation, bool, error) {
 	if err := validDelegationID(spec.ID); err != nil {
 		return Delegation{}, false, err
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return Delegation{}, false, err
+	} else if ok {
+		return rt.writeDelegationAtReservedID(context.Background(), spec, onAfterEvents)
 	}
 	var out Delegation
 	existed := false
@@ -634,6 +696,19 @@ func writeDelegation(spec DelegationSpec) (Delegation, error) {
 // last line, left by a crash or a full disk, is closed off first so the new
 // record never fuses with it; readers skip the torn line.
 func appendDelegationEvent(id string, ev DelegationEvent) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sev, cerr := storeConvert[store.DelegationEvent](ev)
+		if cerr != nil {
+			return cerr
+		}
+		_, aerr := rt.runs.AppendDelegationEvent(context.Background(), id, sev)
+		if errors.Is(aerr, store.ErrDelegationNotFound) {
+			return fmt.Errorf("%w: %s", errDelegationNotFound, id)
+		}
+		return aerr
+	}
 	b, err := json.Marshal(ev)
 	if err != nil {
 		return err
@@ -782,7 +857,23 @@ func foldDelegationMarker(d *Delegation, e DelegationEvent) {
 
 // GetDelegation reads one delegation by its full id.
 func GetDelegation(id string) (Delegation, error) {
-	spec, err := readDelegationSpec(strings.TrimSpace(id))
+	id = strings.TrimSpace(id)
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return Delegation{}, err
+	} else if ok {
+		if verr := validDelegationID(id); verr != nil {
+			return Delegation{}, verr
+		}
+		sd, gerr := rt.runs.GetDelegation(context.Background(), id)
+		if gerr != nil {
+			if errors.Is(gerr, store.ErrDelegationNotFound) {
+				return Delegation{}, fmt.Errorf("%w: %s", errDelegationNotFound, id)
+			}
+			return Delegation{}, gerr
+		}
+		return storeConvert[Delegation](sd)
+	}
+	spec, err := readDelegationSpec(id)
 	if err != nil {
 		return Delegation{}, err
 	}
@@ -796,6 +887,18 @@ func GetDelegation(id string) (Delegation, error) {
 // ListDelegations reads every stored delegation, newest first. A delegation
 // whose spec can't be read is skipped rather than failing the listing.
 func ListDelegations() ([]Delegation, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.runs.ListDelegations(context.Background(), false)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(list) == 0 {
+			return nil, nil
+		}
+		return storeConvert[[]Delegation](list)
+	}
 	entries, err := os.ReadDir(delegationsDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -1266,8 +1369,6 @@ func registerDelegationWait(id string, deadline time.Time) func() {
 	if err != nil {
 		return func() {}
 	}
-	dir := delegationWaitsDir(id)
-	path := filepath.Join(dir, nonce+".json")
 	b, err := json.Marshal(delegationWaitState{
 		Deadline: deadline.UTC(),
 		Nonce:    nonce,
@@ -1275,6 +1376,28 @@ func registerDelegationWait(id string, deadline time.Time) func() {
 	if err != nil {
 		return func() {}
 	}
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		return func() {}
+	} else if ok {
+		key := id + ":" + nonce
+		if perr := rt.runs.PutIdempotencyKey(context.Background(), store.IdempotencyKeyRecord{
+			V:             store.ProtocolVersion,
+			Family:        "delegation-wait",
+			Key:           key,
+			RequestDigest: sha256Hex(b),
+			ID:            id,
+			State:         store.IdempotencyKeyPending,
+			Result:        json.RawMessage(b),
+			CreatedAt:     time.Now().UTC(),
+		}); perr != nil {
+			return func() {}
+		}
+		return func() {
+			_ = rt.runs.DeleteIdempotencyKey(context.Background(), "delegation-wait", key)
+		}
+	}
+	dir := delegationWaitsDir(id)
+	path := filepath.Join(dir, nonce+".json")
 	if err := writeAtomicPrivate(path, append(b, '\n')); err != nil {
 		return func() {}
 	}
@@ -1303,6 +1426,26 @@ func readDelegationWaitFile(path string) (delegationWaitState, bool) {
 func readDelegationWait(id string, now time.Time) (delegationWaitState, bool) {
 	if validDelegationID(id) != nil {
 		return delegationWaitState{}, false
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return delegationWaitState{}, false
+	} else if ok {
+		waits, lerr := rt.listDelegationWaits(context.Background(), id)
+		if lerr != nil {
+			return delegationWaitState{}, false
+		}
+		var best delegationWaitState
+		found := false
+		for _, st := range waits {
+			if st.Deadline.IsZero() || !now.Before(st.Deadline) {
+				continue
+			}
+			if !found || st.Deadline.Before(best.Deadline) {
+				best = st
+				found = true
+			}
+		}
+		return best, found
 	}
 	entries, err := os.ReadDir(delegationWaitsDir(id))
 	if err != nil {

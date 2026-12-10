@@ -38,17 +38,12 @@ func init() {
 	})
 }
 
-// storeBackend is the task store backend QUARTERMASTER_STORE selects:
-// legacy (the default) or postgres.
+// storeBackend is the task store backend resolved from QUARTERMASTER_STORE
+// (highest precedence) or [store] backend in config.toml: legacy (default) or
+// postgres.
 func storeBackend(getenv func(string) string) (string, error) {
-	switch v := strings.ToLower(strings.TrimSpace(getenv(storeBackendEnv))); v {
-	case "", storeBackendLegacy:
-		return storeBackendLegacy, nil
-	case storeBackendPG:
-		return storeBackendPG, nil
-	default:
-		return "", fmt.Errorf("%s=%q: want %q or %q", storeBackendEnv, v, storeBackendLegacy, storeBackendPG)
-	}
+	backend, _, _, err := runtimeStoreResolution(getenv)
+	return backend, err
 }
 
 // taskEnv is what the task, memory, and bd-compat commands run with.
@@ -77,7 +72,7 @@ func liveTaskEnv(env commandEnv) taskEnv {
 		Getenv:  getenv,
 		Stdout:  env.Stdout,
 		Stderr:  env.Stderr,
-		Backend: func() (string, error) { return storeBackend(getenv) },
+		Backend: func() (string, error) { return cfg.resolvedStoreBackend(getenv) },
 		Open: func(ctx context.Context, backend, actor string) (store.TaskStore, func(), error) {
 			return openTaskStore(ctx, cfg, getenv, backend, actor)
 		},
@@ -99,8 +94,13 @@ func (e taskEnv) withDefaults() taskEnv {
 		e.Stderr = os.Stderr
 	}
 	if e.Backend == nil {
-		getenv := e.Getenv
-		e.Backend = func() (string, error) { return storeBackend(getenv) }
+		cfg, getenv := e.Cfg, e.Getenv
+		e.Backend = func() (string, error) {
+			if cfg.Store.Backend != "" {
+				return cfg.resolvedStoreBackend(getenv)
+			}
+			return storeBackend(getenv)
+		}
 	}
 	if e.Open == nil {
 		cfg, getenv := e.Cfg, e.Getenv
@@ -140,29 +140,17 @@ func openTaskStore(ctx context.Context, cfg Config, getenv func(string) string, 
 		}
 		return s.Tasks(), func() { _ = s.Close() }, nil
 	case storeBackendPG:
-		p := defaultPlatform
-		p.getenv = getenv
-		paths, err := resolveStorePathsOn(p, storePathFlags{database: storeDefaultDatabase, port: storeDefaultPort}, 0)
+		paths, meta, err := resolveConfiguredStorePaths(cfg.Store, getenv)
 		if err != nil {
 			return nil, nil, err
-		}
-		meta, ok, err := loadStoreClusterMeta(paths.ClusterMetaPath())
-		if err != nil {
-			return nil, nil, err
-		}
-		if !ok || strings.TrimSpace(meta.InstallationID) == "" {
-			return nil, nil, fmt.Errorf("%w: no Postgres store at %s (run `quartermaster store init`)", store.ErrUnavailable, filepath.Dir(paths.ClusterMetaPath()))
-		}
-		database := paths.Database
-		if strings.TrimSpace(meta.Database) != "" {
-			database = meta.Database
 		}
 		db, err := postgres.Open(ctx, postgres.Config{
 			SocketDir:              paths.SocketDir,
 			Port:                   paths.Port,
-			Database:               database,
+			Database:               paths.Database,
 			Role:                   postgres.RoleWorker,
 			ExpectedInstallationID: meta.InstallationID,
+			ExpectedPGData:         meta.PGData,
 			ApplicationName:        "quartermaster-task",
 			MaxConns:               4,
 		})
@@ -309,7 +297,7 @@ func parsePriority(raw string) (int, error) {
 // isTaskStoreInvocation reports whether argv invokes `task`, `bd-compat`, or
 // `memory` on the Postgres store, all of which operate without a configured
 // primary repo.
-func isTaskStoreInvocation(args []string, getenv func(string) string) bool {
+func isTaskStoreInvocation(cfg Config, args []string, getenv func(string) string) bool {
 	if len(args) == 0 {
 		return false
 	}
@@ -317,7 +305,7 @@ func isTaskStoreInvocation(args []string, getenv func(string) string) bool {
 	case "task", "bd-compat":
 		return true
 	case "memory":
-		backend, err := storeBackend(getenv)
+		backend, err := cfg.resolvedStoreBackend(getenv)
 		return err != nil || backend == storeBackendPG
 	default:
 		return false
@@ -734,10 +722,8 @@ func (r taskRun) create(a cliArgs) error {
 			in.Labels = append(in.Labels, repoLabel+repo)
 		}
 	}
-	in.IDPrefix, _ = a.str("prefix")
-	if in.IDPrefix == "" && postgres.RepoKeyFromLabels(in.Labels) == "" {
-		in.IDPrefix = defaultRepoKey(r.cfg)
-	}
+	explicitPrefix, _ := a.str("prefix")
+	in.IDPrefix = r.cfg.resolveTaskIDPrefix(explicitPrefix, postgres.RepoKeyFromLabels(in.Labels))
 	t, err := r.ts.Create(r.ctx, in)
 	if err != nil {
 		return err
@@ -1077,11 +1063,12 @@ const taskUsage = `usage:
   quartermaster task dep add|remove <id> <depends-on> [--type T]
   quartermaster task prime
 
-The backend is QUARTERMASTER_STORE (legacy, the default, or postgres); the
-Postgres store is the local cluster from ` + "`quartermaster store init`" + `, reached as
-qm_worker. New Postgres task IDs are <prefix>-<short-id>, the prefix taken from
---prefix, the --repo / repo:<key> label, the primary repo's [repos] key, or "t";
-same-repo children are <parent>.<N>. Tasks never close here: use
+The backend is [store] backend in config.toml or QUARTERMASTER_STORE (legacy,
+the default, or postgres); the Postgres store is the local cluster from
+` + "`quartermaster store init`" + `, reached as qm_worker. New Postgres task IDs are
+<prefix>-<short-id>, the prefix taken from --prefix, [repo_prefixes], the
+--repo / repo:<key> label, the primary repo's [repos] key, or "t"; same-repo
+children are <parent>.<N>. Tasks never close here: use
 ` + "`quartermaster close <id> --by <you> --reason ...`" + `.
 `
 

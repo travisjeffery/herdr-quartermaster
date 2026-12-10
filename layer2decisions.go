@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Layer 2's decisions. quartermaster-exec runs pi headless, so nobody is at
@@ -175,6 +178,11 @@ func (a layer2Answer) String() string {
 // withLayer2Decisions runs fn holding the decisions' lock: the supervisor
 // and every answering process read, change and write them under it.
 func withLayer2Decisions(fn func() error) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.withAdvisoryLock(context.Background(), "layer2-decisions", fn)
+	}
 	if err := rpcPrivateDir(coordinatorExecDir()); err != nil {
 		return err
 	}
@@ -198,6 +206,18 @@ func loadLayer2Decision(hash string) (layer2Decision, error) {
 	if !layer2HashRE.MatchString(hash) {
 		return d, fmt.Errorf("%q is not a decision hash (8 hex digits)", hash)
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return d, err
+	} else if ok {
+		sd, found, gerr := rt.ops.GetLayer2Decision(context.Background(), hash)
+		if gerr != nil {
+			return d, gerr
+		}
+		if !found {
+			return d, fs.ErrNotExist
+		}
+		return storeConvert[layer2Decision](sd)
+	}
 	err := rpcLoad(layer2DecisionPath(hash), &d)
 	return d, err
 }
@@ -205,6 +225,15 @@ func loadLayer2Decision(hash string) (layer2Decision, error) {
 func saveLayer2Decision(d layer2Decision) error {
 	if !layer2HashRE.MatchString(d.Hash) {
 		return fmt.Errorf("%q is not a decision hash", d.Hash)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sd, cerr := storeConvert[store.Layer2Decision](d)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveLayer2Decision(context.Background(), sd)
 	}
 	return rpcSave(layer2DecisionPath(d.Hash), d)
 }
@@ -246,15 +275,45 @@ func takeLayer2Dialog(dlg layer2Dialog, now time.Time) (d layer2Decision, replay
 // on the operator.
 func pruneLayer2DecisionsLocked(now time.Time) {
 	all, _ := listLayer2Decisions()
+	rt, pg, rerr := openRuntimePG(context.Background())
+	if rerr != nil {
+		return
+	}
 	for _, d := range all {
 		if d.Answer != nil && !d.replayable(now) && now.Sub(d.Answer.At) > layer2DecisionKeep {
-			_ = os.Remove(layer2DecisionPath(d.Hash))
+			if pg {
+				_ = rt.ops.DeleteLayer2Decision(context.Background(), d.Hash)
+			} else {
+				_ = os.Remove(layer2DecisionPath(d.Hash))
+			}
 		}
 	}
 }
 
 // listLayer2Decisions is every decision on record, oldest first.
 func listLayer2Decisions() ([]layer2Decision, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListLayer2Decisions(context.Background())
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(list) == 0 {
+			return nil, nil
+		}
+		out, cerr := storeConvert[[]layer2Decision](list)
+		if cerr != nil {
+			return nil, cerr
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if !out[i].RaisedAt.Equal(out[j].RaisedAt) {
+				return out[i].RaisedAt.Before(out[j].RaisedAt)
+			}
+			return out[i].Hash < out[j].Hash
+		})
+		return out, nil
+	}
 	entries, err := os.ReadDir(layer2DecisionsDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

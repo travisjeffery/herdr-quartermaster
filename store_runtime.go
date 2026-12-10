@@ -1,0 +1,1609 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
+)
+
+// store_runtime.go manages the process-wide persistence backend selection and
+// pooled PostgreSQL connections when [store] backend = "postgres" (or
+// QUARTERMASTER_STORE=postgres) is active.
+//
+// Invariant: when the resolved backend is "legacy" (the default), nothing in
+// this file opens a Postgres connection, reads cluster.json, creates files, or
+// writes Postgres state. When the resolved backend is "postgres", callers fail
+// closed on durability, identity, or connectivity errors rather than silently
+// falling back to legacy Dolt or state-dir files.
+
+type runtimeConfigSlice struct {
+	Repo         string            `toml:"repo"`
+	Repos        map[string]string `toml:"repos"`
+	RepoPrefixes map[string]string `toml:"repo_prefixes"`
+	Store        StoreConfig       `toml:"store"`
+}
+
+type runtimeConfigCacheEntry struct {
+	mtimeNS int64
+	size    int64
+	mode    fs.FileMode
+	exists  bool
+	slice   runtimeConfigSlice
+	err     error
+	lastPG  *runtimeConfigSlice
+}
+
+var (
+	runtimeCfgCacheMu sync.RWMutex
+	runtimeCfgCache   = map[string]runtimeConfigCacheEntry{}
+
+	pgRuntimeMu    sync.Mutex
+	pgRuntimeCache = map[pgRuntimeKey]*pgRuntime{}
+)
+
+type pgRuntimeKey struct {
+	socketDir      string
+	port           int
+	database       string
+	installationID string
+	stateDir       string
+	defaultRepoKey string
+}
+
+type pgRuntime struct {
+	key      pgRuntimeKey
+	paths    storePaths
+	meta     storeClusterMeta
+	repoCfg  atomic.Pointer[Config]
+	appDB    *postgres.DB
+	tasks    *postgres.TaskStore
+	events   *postgres.EventStore
+	runs     *postgres.RunStore
+	reviews  *postgres.ReviewStore
+	verify   *postgres.VerifyStore
+	distill  *postgres.DistillStore
+	friction *postgres.FrictionStore
+	ops      *postgres.OpsStore
+
+	authMu sync.Mutex
+	authDB *postgres.DB
+
+	tickerListenMu sync.Mutex
+	tickerLn       *postgres.Listener
+}
+
+// configDirWith resolves quartermaster's config directory strictly from getenv.
+// When getenv has neither a *_CONFIG_DIR nor XDG_CONFIG_HOME nor HOME, it
+// returns "" so synthetic test getenv closures never read the host user's live
+// ~/.config/quartermaster/config.toml.
+func configDirWith(getenv func(string) string) string {
+	if getenv == nil {
+		return configDir()
+	}
+	for _, k := range envNames("CONFIG_DIR") {
+		if d := strings.TrimSpace(getenv(k)); d != "" {
+			return d
+		}
+	}
+	var base string
+	if d := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); filepath.IsAbs(d) {
+		base = d
+	} else if home := strings.TrimSpace(getenv("HOME")); home != "" {
+		base = filepath.Join(home, ".config")
+	} else {
+		return ""
+	}
+	return pickDir(base)
+}
+
+func readRuntimeConfigSlice(configPath string) (runtimeConfigSlice, bool, error) {
+	if configPath == "" {
+		return runtimeConfigSlice{}, false, nil
+	}
+	fi, statErr := os.Stat(configPath)
+	if errors.Is(statErr, fs.ErrNotExist) {
+		runtimeCfgCacheMu.Lock()
+		delete(runtimeCfgCache, configPath)
+		runtimeCfgCacheMu.Unlock()
+		return runtimeConfigSlice{}, false, nil
+	}
+	if statErr != nil {
+		return runtimeConfigSlice{}, false, statErr
+	}
+	mtimeNS := fi.ModTime().UnixNano()
+	size := fi.Size()
+	mode := fi.Mode()
+
+	runtimeCfgCacheMu.RLock()
+	cached, ok := runtimeCfgCache[configPath]
+	runtimeCfgCacheMu.RUnlock()
+	if ok && cached.exists && cached.mtimeNS == mtimeNS && cached.size == size && cached.mode == mode {
+		return cached.slice, true, cached.err
+	}
+
+	var slice runtimeConfigSlice
+	_, decodeErr := toml.DecodeFile(configPath, &slice)
+	if decodeErr != nil {
+		// Unreadable or syntactically broken config.toml fails closed in
+		// loadConfig() and operator_prefs reload. Low-level store lookups
+		// (such as recording SourceOperatorPrefs degradation in source-health)
+		// keep the last valid Postgres config if this process was already on
+		// Postgres, and otherwise fall back to legacy so source-health.json
+		// can still record the failure.
+		if ok && cached.lastPG != nil {
+			lp := *cached.lastPG
+			return lp, true, nil
+		}
+		return runtimeConfigSlice{}, false, nil
+	}
+
+	slice.Repo = expandHome(slice.Repo)
+	for k, p := range slice.Repos {
+		slice.Repos[k] = expandHome(p)
+	}
+	tmpCfg := Config{
+		Repo:         slice.Repo,
+		Repos:        slice.Repos,
+		RepoPrefixes: slice.RepoPrefixes,
+		Store:        slice.Store,
+	}
+	var err error
+	if verr := tmpCfg.validateStore(nil); verr != nil {
+		err = verr
+	} else {
+		slice.Store = tmpCfg.Store
+	}
+
+	var lastPG *runtimeConfigSlice
+	if ok && cached.lastPG != nil {
+		lastPG = cached.lastPG
+	}
+	if err == nil && slice.Store.effectiveBackend() == storeBackendPG {
+		cp := slice
+		lastPG = &cp
+	} else if err == nil {
+		lastPG = nil
+	}
+
+	runtimeCfgCacheMu.Lock()
+	runtimeCfgCache[configPath] = runtimeConfigCacheEntry{
+		mtimeNS: mtimeNS,
+		size:    size,
+		mode:    mode,
+		exists:  true,
+		slice:   slice,
+		err:     err,
+		lastPG:  lastPG,
+	}
+	runtimeCfgCacheMu.Unlock()
+	return slice, true, err
+}
+
+// runtimeStoreResolution returns the active backend ("legacy" or "postgres"),
+// [store] overrides, and lightweight repo/prefix metadata resolved from getenv
+// and config.toml. QUARTERMASTER_STORE overrides [store] backend; default is
+// "legacy".
+func runtimeStoreResolution(getenv func(string) string) (string, StoreConfig, Config, error) {
+	if getenv != nil {
+		if raw := strings.TrimSpace(getenv(storeBackendEnv)); raw != "" {
+			switch strings.ToLower(raw) {
+			case storeBackendLegacy:
+				return storeBackendLegacy, StoreConfig{}, Config{}, nil
+			case storeBackendPG:
+				cfgDir := configDirWith(getenv)
+				if cfgDir != "" {
+					slice, ok, err := readRuntimeConfigSlice(filepath.Join(cfgDir, "config.toml"))
+					if err != nil {
+						return "", StoreConfig{}, Config{}, err
+					}
+					if ok {
+						repoCfg := Config{Repo: slice.Repo, Repos: slice.Repos, RepoPrefixes: slice.RepoPrefixes, Store: slice.Store}
+						return storeBackendPG, slice.Store, repoCfg, nil
+					}
+				}
+				return storeBackendPG, StoreConfig{Backend: storeBackendPG}, Config{}, nil
+			default:
+				return "", StoreConfig{}, Config{}, fmt.Errorf("%s=%q: want %q or %q", storeBackendEnv, raw, storeBackendLegacy, storeBackendPG)
+			}
+		}
+	}
+	cfgDir := configDirWith(getenv)
+	if cfgDir == "" {
+		return storeBackendLegacy, StoreConfig{}, Config{}, nil
+	}
+	slice, ok, err := readRuntimeConfigSlice(filepath.Join(cfgDir, "config.toml"))
+	if err != nil {
+		return "", StoreConfig{}, Config{}, err
+	}
+	if !ok || slice.Store.effectiveBackend() != storeBackendPG {
+		return storeBackendLegacy, StoreConfig{}, Config{}, nil
+	}
+	repoCfg := Config{Repo: slice.Repo, Repos: slice.Repos, RepoPrefixes: slice.RepoPrefixes, Store: slice.Store}
+	return storeBackendPG, slice.Store, repoCfg, nil
+}
+
+// runtimeStoreIsPostgres reports whether the active store backend is Postgres
+// without opening any database connection.
+func runtimeStoreIsPostgres() (bool, error) {
+	backend, _, _, err := runtimeStoreResolution(os.Getenv)
+	if err != nil {
+		return false, err
+	}
+	return backend == storeBackendPG, nil
+}
+
+func resolveConfiguredStorePaths(storeCfg StoreConfig, getenv func(string) string) (storePaths, storeClusterMeta, error) {
+	p := defaultPlatform
+	if getenv != nil {
+		p.getenv = getenv
+	}
+	paths, err := resolveStorePathsOn(p, storeCfg.pathFlags(), 0)
+	if err != nil {
+		return storePaths{}, storeClusterMeta{}, err
+	}
+	meta, ok, err := loadStoreClusterMeta(paths.ClusterMetaPath())
+	if err != nil {
+		return storePaths{}, storeClusterMeta{}, err
+	}
+	if !ok || strings.TrimSpace(meta.InstallationID) == "" {
+		return storePaths{}, storeClusterMeta{}, fmt.Errorf("%w: no Postgres store at %s (run `quartermaster store init`)", store.ErrUnavailable, filepath.Dir(paths.ClusterMetaPath()))
+	}
+	if strings.TrimSpace(meta.Database) != "" && strings.TrimSpace(storeCfg.Database) == "" {
+		paths.Database = meta.Database
+	}
+	return paths, meta, nil
+}
+
+// openRuntimePG returns the pooled Postgres runtime handle when the active
+// backend is "postgres", or (nil, false, nil) when the active backend is
+// "legacy". Under "legacy", no Postgres socket, file, or pool is ever touched.
+func openRuntimePG(ctx context.Context) (*pgRuntime, bool, error) {
+	backend, storeCfg, repoCfg, err := runtimeStoreResolution(os.Getenv)
+	if err != nil {
+		return nil, false, err
+	}
+	if backend != storeBackendPG {
+		return nil, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	paths, meta, err := resolveConfiguredStorePaths(storeCfg, os.Getenv)
+	if err != nil {
+		return nil, true, err
+	}
+	stDir := filepath.Clean(stateDir())
+	defRepo := defaultRepoKey(repoCfg)
+	key := pgRuntimeKey{
+		socketDir:      paths.SocketDir,
+		port:           paths.Port,
+		database:       paths.Database,
+		installationID: meta.InstallationID,
+		stateDir:       stDir,
+		defaultRepoKey: defRepo,
+	}
+
+	pgRuntimeMu.Lock()
+	if cached, ok := pgRuntimeCache[key]; ok {
+		cached.setRepoCfg(repoCfg)
+		pgRuntimeMu.Unlock()
+		return cached, true, nil
+	}
+	pgRuntimeMu.Unlock()
+
+	openCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	appDB, err := postgres.Open(openCtx, postgres.Config{
+		SocketDir:              paths.SocketDir,
+		Port:                   paths.Port,
+		Database:               paths.Database,
+		Role:                   postgres.RoleApp,
+		ExpectedInstallationID: meta.InstallationID,
+		ExpectedPGData:         meta.PGData,
+		ApplicationName:        "quartermaster",
+		MaxConns:               16,
+	})
+	if err != nil {
+		return nil, true, err
+	}
+	tasks, err := postgres.NewTaskStore(appDB, postgres.TaskStoreOptions{
+		DefaultRepoKey: defRepo,
+	})
+	if err != nil {
+		appDB.Close()
+		return nil, true, err
+	}
+	cursorKeyPath := filepath.Join(stDir, "events", "cursor.key")
+	events, err := postgres.NewEventStore(appDB, postgres.EventStoreConfig{
+		CursorKeyPath: cursorKeyPath,
+	})
+	if err != nil {
+		appDB.Close()
+		return nil, true, err
+	}
+	opOpts := postgres.OperationalOptions{}
+	rt := &pgRuntime{
+		key:      key,
+		paths:    paths,
+		meta:     meta,
+		appDB:    appDB,
+		tasks:    tasks,
+		events:   events,
+		runs:     postgres.NewRunStore(appDB, opOpts),
+		reviews:  postgres.NewReviewStore(appDB, opOpts),
+		verify:   postgres.NewVerifyStore(appDB, opOpts),
+		distill:  postgres.NewDistillStore(appDB, opOpts),
+		friction: postgres.NewFrictionStore(appDB, opOpts),
+		ops:      postgres.NewOpsStore(appDB, opOpts),
+	}
+	rt.setRepoCfg(repoCfg)
+
+	pgRuntimeMu.Lock()
+	if existing, ok := pgRuntimeCache[key]; ok {
+		existing.setRepoCfg(repoCfg)
+		pgRuntimeMu.Unlock()
+		rt.close()
+		return existing, true, nil
+	}
+	pgRuntimeCache[key] = rt
+	pgRuntimeMu.Unlock()
+	return rt, true, nil
+}
+
+func cloneRuntimeRepoCfg(c Config) *Config {
+	cp := c
+	if c.Repos != nil {
+		cp.Repos = maps.Clone(c.Repos)
+	}
+	if c.RepoPrefixes != nil {
+		cp.RepoPrefixes = maps.Clone(c.RepoPrefixes)
+	}
+	return &cp
+}
+
+func (rt *pgRuntime) setRepoCfg(c Config) {
+	if rt == nil {
+		return
+	}
+	rt.repoCfg.Store(cloneRuntimeRepoCfg(c))
+}
+
+func (rt *pgRuntime) getRepoCfg() Config {
+	if rt == nil {
+		return Config{}
+	}
+	if p := rt.repoCfg.Load(); p != nil {
+		return *p
+	}
+	return Config{}
+}
+
+func (rt *pgRuntime) close() {
+	if rt == nil {
+		return
+	}
+	rt.tickerListenMu.Lock()
+	if rt.tickerLn != nil {
+		rt.tickerLn.Close()
+		rt.tickerLn = nil
+	}
+	rt.tickerListenMu.Unlock()
+	if rt.events != nil {
+		rt.events.Close()
+	}
+	rt.authMu.Lock()
+	if rt.authDB != nil {
+		rt.authDB.Close()
+		rt.authDB = nil
+	}
+	rt.authMu.Unlock()
+	if rt.appDB != nil {
+		rt.appDB.Close()
+	}
+}
+
+func (rt *pgRuntime) tickerListener() (*postgres.Listener, error) {
+	if rt == nil || rt.appDB == nil {
+		return nil, fmt.Errorf("%w: postgres runtime is nil", store.ErrUnavailable)
+	}
+	rt.tickerListenMu.Lock()
+	defer rt.tickerListenMu.Unlock()
+	if rt.tickerLn != nil {
+		return rt.tickerLn, nil
+	}
+	ln, err := postgres.NewListener(rt.appDB, postgres.ChannelTicker)
+	if err != nil {
+		return nil, err
+	}
+	rt.tickerLn = ln
+	return ln, nil
+}
+
+// closeRuntimeStores closes all cached Postgres pools and LISTEN sessions and
+// clears the config slice cache. Safe to call repeatedly and a no-op under
+// the legacy backend.
+func closeRuntimeStores() {
+	pgRuntimeMu.Lock()
+	handles := make([]*pgRuntime, 0, len(pgRuntimeCache))
+	for k, rt := range pgRuntimeCache {
+		handles = append(handles, rt)
+		delete(pgRuntimeCache, k)
+	}
+	pgRuntimeMu.Unlock()
+	for _, rt := range handles {
+		rt.close()
+	}
+	runtimeCfgCacheMu.Lock()
+	clear(runtimeCfgCache)
+	runtimeCfgCacheMu.Unlock()
+}
+
+// authorityDB lazily opens a qm_authority pool for guarded task closes,
+// reopens, and single-authority wait governance.
+func (rt *pgRuntime) authorityDB(ctx context.Context) (*postgres.DB, error) {
+	if rt == nil {
+		return nil, fmt.Errorf("%w: postgres runtime is nil", store.ErrUnavailable)
+	}
+	rt.authMu.Lock()
+	if rt.authDB != nil {
+		db := rt.authDB
+		rt.authMu.Unlock()
+		return db, nil
+	}
+	rt.authMu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	openCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	db, err := postgres.Open(openCtx, postgres.Config{
+		SocketDir:              rt.paths.SocketDir,
+		Port:                   rt.paths.Port,
+		Database:               rt.paths.Database,
+		Role:                   postgres.RoleAuthority,
+		ExpectedInstallationID: rt.meta.InstallationID,
+		ExpectedPGData:         rt.meta.PGData,
+		ApplicationName:        "quartermaster-authority",
+		MaxConns:               4,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	rt.authMu.Lock()
+	if rt.authDB != nil {
+		existing := rt.authDB
+		rt.authMu.Unlock()
+		db.Close()
+		return existing, nil
+	}
+	rt.authDB = db
+	rt.authMu.Unlock()
+	return db, nil
+}
+
+// closeTaskAsAuthority transitions taskID into status = 'closed' through
+// qm_authority with a matching qm_auth.close_proofs row in one ACID
+// transaction, satisfying qm_core.guard_task_lifecycle(). Callers must run
+// all autonomy, autoresearch, and verifier gates before invoking this method.
+func (rt *pgRuntime) closeTaskAsAuthority(ctx context.Context, taskID, reason, by string, isOperator bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	taskID = strings.TrimSpace(taskID)
+	if !store.ValidTaskID(taskID) {
+		return fmt.Errorf("%w: invalid task id %q", store.ErrInvalidInput, taskID)
+	}
+	authDB, err := rt.authorityDB(ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := authDB.Pool().Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin authority close tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	var (
+		status          string
+		incarnation     int
+		closeAdmissions int
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT status, incarnation, close_admissions
+		FROM qm_core.tasks
+		WHERE id = $1
+		FOR UPDATE`, taskID).Scan(&status, &incarnation, &closeAdmissions)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: %s", errBeadNotFound, taskID)
+	}
+	if err != nil {
+		return fmt.Errorf("lock task %s for close: %w", taskID, err)
+	}
+	if status == store.StatusClosed {
+		return fmt.Errorf("%s is already closed", taskID)
+	}
+
+	closeMode := "standalone_verifier_cli"
+	evalState := "verified_pass"
+	verifierStatus := "pass"
+	if isOperator {
+		closeMode = "direct_local_operator"
+		evalState = "operator_eval"
+		verifierStatus = "not_run"
+	}
+	proofRaw, err := json.Marshal(map[string]any{
+		"task_id":         taskID,
+		"incarnation":     incarnation,
+		"close_mode":      closeMode,
+		"by":              strings.TrimSpace(by),
+		"reason":          reason,
+		"verifier_status": verifierStatus,
+	})
+	if err != nil {
+		return fmt.Errorf("encode close proof: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO qm_auth.close_proofs (
+			task_id, task_incarnation, close_mode, eval_state,
+			commit_pos, fence_term, verifier_status, proof_json
+		) VALUES ($1, $2, $3, $4, 0, 0, $5, $6)`,
+		taskID, incarnation, closeMode, evalState, verifierStatus, proofRaw); err != nil {
+		return fmt.Errorf("insert close proof for %s: %w", taskID, err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE qm_core.tasks
+		SET status = 'closed',
+			close_admissions = $2,
+			close_reason = $3,
+			closed_at = now(),
+			last_close_eval_state = $4,
+			updated_at = now()
+		WHERE id = $1`,
+		taskID, closeAdmissions+1, reason, evalState); err != nil {
+		return fmt.Errorf("close task %s: %w", taskID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit close task %s: %w", taskID, err)
+	}
+	return nil
+}
+
+// storeConvert round-trips JSON-aligned wire DTOs between package main and
+// internal/store.
+func storeConvert[Dst any](src any) (Dst, error) {
+	var dst Dst
+	b, err := json.Marshal(src)
+	if err != nil {
+		return dst, err
+	}
+	if err := json.Unmarshal(b, &dst); err != nil {
+		return dst, err
+	}
+	return dst, nil
+}
+
+// qmpErrFromStore translates a *store.CodedError into the matching *qmpError
+// without losing code, retryability, or details. Non-coded errors pass through.
+func qmpErrFromStore(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ce *store.CodedError
+	if !errors.As(err, &ce) || ce == nil {
+		return err
+	}
+	code := qmpCode(ce.Code)
+	spec, ok := qmpCatalog[code]
+	if !ok {
+		return qmpErr(qmpUnavailable, nil, "%s", ce.Message)
+	}
+	var details map[string]any
+	if len(ce.Details) > 0 {
+		details = make(map[string]any, len(ce.Details))
+		for k, v := range ce.Details {
+			details[k] = v
+		}
+	}
+	return &qmpError{
+		Code:      code,
+		Message:   ce.Message,
+		Retryable: spec.Retryable,
+		Details:   details,
+	}
+}
+
+// ensureLocalCursorKey loads <state>/events/cursor.key or creates a fresh
+// 32-byte 0600 key atomically via temp+link without touching events/lock.
+func ensureLocalCursorKey(path string) ([]byte, error) {
+	if b, err := loadEventCursorKey(); err == nil {
+		return b, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	dir := filepath.Dir(path)
+	if err := ensurePrivateDir(dir); err != nil {
+		return nil, err
+	}
+	key := make([]byte, cursorKeyBytes)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(dir, ".cursor.key.tmp-*")
+	if err != nil {
+		return nil, err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	_, werr := tmp.Write(key)
+	if werr == nil {
+		werr = tmp.Chmod(0o600)
+	}
+	if werr == nil {
+		werr = tmp.Sync()
+	}
+	if err := errors.Join(werr, tmp.Close()); err != nil {
+		return nil, err
+	}
+	if err := os.Link(tmpName, path); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return loadEventCursorKey()
+		}
+		return nil, err
+	}
+	_ = os.Remove(tmpName)
+	syncDir(dir)
+	return key, nil
+}
+
+// ensureEventMetaAndKey initializes qm_core.event_log_meta (when absent) and
+// the local 0600 <state>/events/cursor.key outside PGDATA.
+func (rt *pgRuntime) ensureEventMetaAndKey(ctx context.Context) (eventLogMeta, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key, err := ensureLocalCursorKey(eventCursorKeyPath())
+	if err != nil {
+		return eventLogMeta{}, nil, err
+	}
+	lin, err := mintHexTag("lin", 8)
+	if err != nil {
+		return eventLogMeta{}, nil, err
+	}
+	ep, err := mintHexTag("ep", 8)
+	if err != nil {
+		return eventLogMeta{}, nil, err
+	}
+	tx, err := rt.appDB.Pool().Begin(ctx)
+	if err != nil {
+		return eventLogMeta{}, nil, err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO qm_core.event_log_meta (id, lineage, epoch)
+		VALUES (1, $1, $2)
+		ON CONFLICT (id) DO NOTHING`, lin, ep); err != nil {
+		return eventLogMeta{}, nil, err
+	}
+	var (
+		lineage, epoch        string
+		floorSeq, notifyCount int64
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT lineage, epoch, floor_seq, notify_count
+		FROM qm_core.event_log_meta WHERE id = 1
+		FOR UPDATE`).Scan(&lineage, &epoch, &floorSeq, &notifyCount); err != nil {
+		return eventLogMeta{}, nil, err
+	}
+	if lineage == "" || epoch == "" {
+		if lineage == "" {
+			lineage = lin
+		}
+		if epoch == "" {
+			epoch = ep
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE qm_core.event_log_meta SET lineage = $1, epoch = $2, updated_at = now() WHERE id = 1`,
+			lineage, epoch); err != nil {
+			return eventLogMeta{}, nil, err
+		}
+	}
+	var latestSeq *int64
+	if err := tx.QueryRow(ctx, `SELECT max(seq) FROM qm_core.events`).Scan(&latestSeq); err != nil {
+		return eventLogMeta{}, nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return eventLogMeta{}, nil, err
+	}
+	var hi int64
+	if latestSeq != nil {
+		hi = *latestSeq
+	}
+	if floorSeq > 1 && hi < floorSeq-1 {
+		hi = floorSeq - 1
+	}
+	return eventLogMeta{
+		V:           eventLogVersion,
+		Lineage:     lineage,
+		Epoch:       epoch,
+		LatestSeq:   hi,
+		FloorSeq:    floorSeq,
+		NotifyCount: uint64(max(notifyCount, 0)),
+	}, key, nil
+}
+
+// readEventSnapshot reads event bounds and all events with seq > minSeq from
+// one REPEATABLE READ read-only transaction.
+func (rt *pgRuntime) readEventSnapshot(ctx context.Context, minSeq int64) (eventLogSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := rt.appDB.Pool().BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return eventLogSnapshot{}, err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	var (
+		lin, ep       *string
+		floor, notify *int64
+		lo, hi        *int64
+		snap          eventLogSnapshot
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT m.lineage, m.epoch, m.floor_seq, m.notify_count, e.lo, e.hi
+		FROM (SELECT min(seq) AS lo, max(seq) AS hi FROM qm_core.events) e
+		LEFT JOIN qm_core.event_log_meta m ON m.id = 1`).Scan(&lin, &ep, &floor, &notify, &lo, &hi); err != nil {
+		return eventLogSnapshot{}, err
+	}
+	if lin != nil {
+		snap.HasMeta = true
+		snap.Meta = eventLogMeta{
+			V:           eventLogVersion,
+			Lineage:     *lin,
+			Epoch:       *ep,
+			FloorSeq:    *floor,
+			NotifyCount: uint64(max(*notify, 0)),
+		}
+	}
+	if hi != nil {
+		snap.LatestSeq = *hi
+	}
+	if snap.HasMeta && snap.Meta.FloorSeq > 1 && snap.LatestSeq < snap.Meta.FloorSeq-1 {
+		snap.LatestSeq = snap.Meta.FloorSeq - 1
+	}
+	switch {
+	case snap.HasMeta && snap.Meta.FloorSeq > 0:
+		snap.FloorSeq = snap.Meta.FloorSeq
+	case lo != nil:
+		snap.FloorSeq = *lo
+	case snap.LatestSeq > 0:
+		snap.FloorSeq = snap.LatestSeq + 1
+	}
+	snap.Meta.LatestSeq = snap.LatestSeq
+	snap.Meta.FloorSeq = snap.FloorSeq
+
+	rows, err := tx.Query(ctx, `SELECT seq, payload FROM qm_core.events WHERE seq > $1 ORDER BY seq`, minSeq)
+	if err != nil {
+		return eventLogSnapshot{}, err
+	}
+	for rows.Next() {
+		var (
+			seq     int64
+			payload []byte
+		)
+		if err := rows.Scan(&seq, &payload); err != nil {
+			rows.Close()
+			return eventLogSnapshot{}, err
+		}
+		var ev qmpEvent
+		if err := json.Unmarshal(payload, &ev); err != nil {
+			rows.Close()
+			return eventLogSnapshot{}, fmt.Errorf("event seq %d payload: %w", seq, err)
+		}
+		ev.Seq = seq
+		snap.Events = append(snap.Events, ev)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return eventLogSnapshot{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return eventLogSnapshot{}, err
+	}
+	return snap, nil
+}
+
+type mainLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
+var (
+	mainAdvisoryMu  sync.Mutex
+	mainAdvisoryMap = map[string]*mainLockEntry{}
+)
+
+func mainAdvisoryKeyID(key string) int64 {
+	sum := sha256.Sum256([]byte("qm:main:" + key))
+	return int64(binary.BigEndian.Uint64(sum[:8]))
+}
+
+func acquireLocalMainLock(ctx context.Context, key string, try bool, busyMsg string) (func(), error) {
+	mainAdvisoryMu.Lock()
+	e := mainAdvisoryMap[key]
+	if e == nil {
+		e = &mainLockEntry{ch: make(chan struct{}, 1)}
+		mainAdvisoryMap[key] = e
+	}
+	e.refs++
+	mainAdvisoryMu.Unlock()
+
+	releaseRef := func() {
+		mainAdvisoryMu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(mainAdvisoryMap, key)
+		}
+		mainAdvisoryMu.Unlock()
+	}
+
+	if try {
+		select {
+		case e.ch <- struct{}{}:
+		default:
+			releaseRef()
+			return nil, fmt.Errorf("%w: %s", errBusy, busyMsg)
+		}
+	} else {
+		select {
+		case e.ch <- struct{}{}:
+		case <-ctx.Done():
+			releaseRef()
+			return nil, ctx.Err()
+		}
+	}
+	return func() {
+		<-e.ch
+		releaseRef()
+	}, nil
+}
+
+// acquireAdvisoryLock takes a PostgreSQL session advisory lock on a dedicated
+// pooled connection and returns an unlock closure. When try is true, contention
+// returns errBusy with busyMsg.
+func (rt *pgRuntime) acquireAdvisoryLock(ctx context.Context, key string, try bool, busyMsg string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	localKey := rt.key.installationID + ":" + key
+	localUnlock, err := acquireLocalMainLock(ctx, localKey, try, busyMsg)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := rt.appDB.Pool().Acquire(ctx)
+	if err != nil {
+		localUnlock()
+		return nil, err
+	}
+	lockID := mainAdvisoryKeyID(key)
+	if try {
+		var ok bool
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, lockID).Scan(&ok); err != nil {
+			conn.Release()
+			localUnlock()
+			return nil, err
+		}
+		if !ok {
+			conn.Release()
+			localUnlock()
+			return nil, fmt.Errorf("%w: %s", errBusy, busyMsg)
+		}
+	} else if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, lockID); err != nil {
+		_ = conn.Conn().Close(context.Background())
+		conn.Release()
+		localUnlock()
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var released bool
+			if err := conn.QueryRow(unlockCtx, `SELECT pg_advisory_unlock($1)`, lockID).Scan(&released); err != nil || !released {
+				_ = conn.Conn().Close(context.Background())
+			}
+			conn.Release()
+			localUnlock()
+		})
+	}, nil
+}
+
+func (rt *pgRuntime) withAdvisoryLock(ctx context.Context, key string, fn func() error) error {
+	unlock, err := rt.acquireAdvisoryLock(ctx, key, false, key)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
+// writeDelegationAtReservedID publishes a queued delegation at spec.ID in a
+// single ACID transaction (used by bounded work submit).
+func (rt *pgRuntime) writeDelegationAtReservedID(ctx context.Context, spec DelegationSpec, onAfterEvents func() error) (Delegation, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validDelegationID(spec.ID); err != nil {
+		return Delegation{}, false, err
+	}
+	spec.CreatedAt = spec.CreatedAt.UTC().Truncate(time.Microsecond)
+	if spec.Deadline != nil {
+		d := spec.Deadline.UTC().Truncate(time.Microsecond)
+		spec.Deadline = &d
+	}
+	var (
+		out     Delegation
+		existed bool
+	)
+	tx, err := rt.appDB.Pool().Begin(ctx)
+	if err != nil {
+		return Delegation{}, false, err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	var existingGoal, existingBy string
+	var existingBead *string
+	var existingCreated time.Time
+	err = tx.QueryRow(ctx, `SELECT goal, task_id, created_by, created_at FROM qm_core.delegations WHERE id = $1 FOR UPDATE`, spec.ID).
+		Scan(&existingGoal, &existingBead, &existingBy, &existingCreated)
+	if err == nil {
+		eb := ""
+		if existingBead != nil {
+			eb = *existingBead
+		}
+		wantBead := ""
+		if spec.Bead != "" {
+			var resolved *string
+			if rerr := tx.QueryRow(ctx, `SELECT t.id FROM qm_core.tasks t WHERE t.id = $1`, spec.Bead).Scan(&resolved); rerr == nil && resolved != nil {
+				wantBead = *resolved
+			}
+		}
+		if existingGoal == spec.Goal && (eb == spec.Bead || eb == wantBead) && existingBy == spec.CreatedBy &&
+			existingCreated.UTC().Truncate(time.Microsecond).Equal(spec.CreatedAt) {
+			_ = tx.Commit(ctx)
+			d, gerr := rt.runs.GetDelegation(ctx, spec.ID)
+			if gerr != nil {
+				return Delegation{}, false, gerr
+			}
+			out, gerr = storeConvert[Delegation](d)
+			return out, true, gerr
+		}
+		return Delegation{}, false, fmt.Errorf("%w: delegation id %s already exists with different spec", errDelegation, spec.ID)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Delegation{}, false, err
+	}
+	var keyPtr *string
+	if strings.TrimSpace(spec.Key) != "" {
+		k := strings.TrimSpace(spec.Key)
+		keyPtr = &k
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO qm_core.delegations (id, client_key, goal, task_id, created_by, state, created_at, updated_at, deadline)
+		VALUES ($1, $2, $3, (SELECT t.id FROM qm_core.tasks t WHERE t.id = NULLIF($4, '')), $5, 'queued', $6, $6, $7)`,
+		spec.ID, keyPtr, spec.Goal, spec.Bead, spec.CreatedBy, spec.CreatedAt, spec.Deadline); err != nil {
+		return Delegation{}, false, err
+	}
+	ev := DelegationEvent{At: spec.CreatedAt, State: DelegationQueued, By: spec.CreatedBy}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO qm_core.delegation_events (delegation_id, at, state, by_actor)
+		VALUES ($1, $2, $3, $4)`,
+		spec.ID, ev.At, ev.State, ev.By); err != nil {
+		return Delegation{}, false, err
+	}
+	if onAfterEvents != nil {
+		if err := onAfterEvents(); err != nil {
+			return Delegation{}, false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Delegation{}, false, err
+	}
+	out = foldDelegation(spec, []DelegationEvent{ev})
+	emitDelegationLifecycleEvent(qmpEventRunCreated, out, spec.CreatedAt, spec.CreatedBy, spec.Goal)
+	return out, existed, nil
+}
+
+// writeQueuedJobWithSpec publishes a content-addressed queued job in a single
+// ACID transaction (used by bounded work submit).
+func (rt *pgRuntime) writeQueuedJobWithSpec(ctx context.Context, spec JobSpec, onAfterEvents func() error) (JobView, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	spec.CreatedAt = spec.CreatedAt.UTC().Truncate(time.Microsecond)
+	reqRaw, err := json.Marshal(spec.Request)
+	if err != nil {
+		return JobView{}, false, err
+	}
+	tx, err := rt.appDB.Pool().Begin(ctx)
+	if err != nil {
+		return JobView{}, false, err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	var existingID string
+	err = tx.QueryRow(ctx, `SELECT id FROM qm_core.jobs WHERE id = $1 FOR UPDATE`, spec.ID).Scan(&existingID)
+	if err == nil {
+		_ = tx.Commit(ctx)
+		sSpec, sEvs, _, gerr := rt.runs.GetJob(ctx, spec.ID)
+		if gerr != nil {
+			return JobView{}, false, gerr
+		}
+		ms, cerr := storeConvert[JobSpec](sSpec)
+		if cerr != nil {
+			return JobView{}, false, cerr
+		}
+		me, cerr := storeConvert[[]jobEvent](sEvs)
+		if cerr != nil {
+			return JobView{}, false, cerr
+		}
+		return reconstructJob(ms, me, ms.CreatedAt), true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return JobView{}, false, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO qm_core.jobs (id, client_key, verb, target, task_id, request_json, state, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, (SELECT t.id FROM qm_core.tasks t WHERE t.id = NULLIF($4, '')), $5, 'queued', $6, $6)`,
+		spec.ID, spec.Key, spec.Request.Verb, spec.Request.Target, reqRaw, spec.CreatedAt); err != nil {
+		return JobView{}, false, err
+	}
+	bead := ""
+	if beadName.MatchString(spec.Request.Target) {
+		bead = spec.Request.Target
+	}
+	queuedEv := jobEvent{
+		At:          spec.CreatedAt,
+		Kind:        jobEventQueued,
+		Bead:        bead,
+		Class:       -1,
+		Level:       -1,
+		EffectiveBy: spec.Request.By,
+	}
+	evRaw, err := json.Marshal(queuedEv)
+	if err != nil {
+		return JobView{}, false, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO qm_core.job_events (job_id, kind, payload, created_at)
+		VALUES ($1, $2, $3, $4)`,
+		spec.ID, queuedEv.Kind, evRaw, queuedEv.At); err != nil {
+		return JobView{}, false, err
+	}
+	if onAfterEvents != nil {
+		if err := onAfterEvents(); err != nil {
+			return JobView{}, false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return JobView{}, false, err
+	}
+	if terr := emitJobEventTelemetry(spec, queuedEv); terr != nil {
+		return JobView{}, false, terr
+	}
+	return reconstructJob(spec, []jobEvent{queuedEv}, spec.CreatedAt), false, nil
+}
+
+func (rt *pgRuntime) listJobSpecs(ctx context.Context) ([]JobSpec, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := rt.appDB.Pool().Query(ctx, `SELECT id, client_key, request_json, created_at FROM qm_core.jobs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var specs []JobSpec
+	for rows.Next() {
+		var (
+			spec    JobSpec
+			reqRaw  []byte
+			created time.Time
+		)
+		if err := rows.Scan(&spec.ID, &spec.Key, &reqRaw, &created); err != nil {
+			return nil, err
+		}
+		spec.Version = jobSchemaVersion
+		spec.CreatedAt = created.UTC()
+		if err := json.Unmarshal(reqRaw, &spec.Request); err != nil {
+			continue
+		}
+		if want, derr := spec.digest(); derr != nil || want != spec.ID {
+			continue
+		}
+		specs = append(specs, spec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(specs, func(i, j int) bool {
+		if !specs[i].CreatedAt.Equal(specs[j].CreatedAt) {
+			return specs[i].CreatedAt.After(specs[j].CreatedAt)
+		}
+		return specs[i].ID > specs[j].ID
+	})
+	return specs, nil
+}
+
+func (rt *pgRuntime) listOutboxRemoteHosts(ctx context.Context) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := rt.appDB.Pool().Query(ctx, `
+		SELECT DISTINCT host FROM qm_core.outbox_messages
+		WHERE delivered_at IS NULL AND host <> 'local'
+		ORDER BY host`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var hosts []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, h)
+	}
+	return hosts, rows.Err()
+}
+
+func (rt *pgRuntime) deskEventExists(ctx context.Context, cursor string, at time.Time) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := rt.appDB.Pool().Query(ctx, `
+		SELECT id, payload_json FROM qm_core.desk_events
+		WHERE starts_with(id, $1)`, cursor+"-")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			id  string
+			raw []byte
+		)
+		if err := rows.Scan(&id, &raw); err != nil {
+			return false, err
+		}
+		var e DeskEvent
+		if json.Unmarshal(raw, &e) == nil && e.At.Equal(at) && deskEventNamed(id, e) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (rt *pgRuntime) listCardBeads(ctx context.Context) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := rt.appDB.Pool().Query(ctx, `
+		SELECT task_id FROM qm_core.question_cards
+		UNION
+		SELECT DISTINCT task_id FROM qm_core.task_milestones
+		ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (rt *pgRuntime) listLatestSignals(ctx context.Context, bead string) ([]signalRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if bead != "" {
+		rows, err = rt.appDB.Pool().Query(ctx, `
+			SELECT DISTINCT ON (task_id, name)
+				signal_id, task_id, name, seq, value, source, by_json, evidence_json, note, created_at
+			FROM qm_core.signals
+			WHERE task_id = $1
+			ORDER BY task_id, name, id DESC`, bead)
+	} else {
+		rows, err = rt.appDB.Pool().Query(ctx, `
+			SELECT DISTINCT ON (task_id, name)
+				signal_id, task_id, name, seq, value, source, by_json, evidence_json, note, created_at
+			FROM qm_core.signals
+			ORDER BY task_id, name, id DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []signalRecord
+	for rows.Next() {
+		var (
+			r      signalRecord
+			by, ev []byte
+			at     time.Time
+		)
+		r.V = qmpVersion
+		if err := rows.Scan(&r.ID, &r.Bead, &r.Name, &r.Seq, &r.Value, &r.Source, &by, &ev, &r.Note, &at); err != nil {
+			return nil, err
+		}
+		r.At = at.UTC()
+		if len(by) > 0 {
+			var a qmpActor
+			if json.Unmarshal(by, &a) == nil {
+				r.By = &a
+			}
+		}
+		if len(ev) > 0 {
+			_ = json.Unmarshal(ev, &r.Evidence)
+			if len(r.Evidence) == 0 {
+				r.Evidence = nil
+			}
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (rt *pgRuntime) setLeaseFence(ctx context.Context, resource string, n int64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, err := rt.appDB.Pool().Exec(ctx, `
+		INSERT INTO qm_core.resource_leases (resource, fencing, updated_at)
+		VALUES ($1, $2, now())
+		ON CONFLICT (resource) DO UPDATE SET fencing = GREATEST(qm_core.resource_leases.fencing, EXCLUDED.fencing), updated_at = now()`,
+		resource, n)
+	return err
+}
+
+func (rt *pgRuntime) findLease(ctx context.Context, id string) (leaseFound, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		res string
+		raw []byte
+	)
+	err := rt.appDB.Pool().QueryRow(ctx, `
+		SELECT resource, lease_json FROM qm_core.resource_leases
+		WHERE lease_id = $1 LIMIT 1`, id).Scan(&res, &raw)
+	if err == nil && len(raw) > 0 {
+		var l leaseRecord
+		if uerr := json.Unmarshal(raw, &l); uerr != nil {
+			return leaseFound{}, false, uerr
+		}
+		return leaseFound{Dir: leaseDirFor(res), Resource: res, Current: &l}, true, nil
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return leaseFound{}, false, err
+	}
+	var evRaw []byte
+	err = rt.appDB.Pool().QueryRow(ctx, `
+		SELECT resource, payload_json FROM qm_core.resource_lease_events
+		WHERE lease_id = $1 ORDER BY id DESC LIMIT 1`, id).Scan(&res, &evRaw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return leaseFound{}, false, nil
+	}
+	if err != nil {
+		return leaseFound{}, false, err
+	}
+	var ev leaseEvent
+	if uerr := json.Unmarshal(evRaw, &ev); uerr != nil {
+		return leaseFound{}, false, uerr
+	}
+	var cur *leaseRecord
+	if sl, gerr := rt.ops.GetLease(ctx, res); gerr == nil && sl != nil {
+		if conv, cerr := storeConvert[leaseRecord](sl); cerr == nil {
+			cur = &conv
+		}
+	}
+	return leaseFound{Dir: leaseDirFor(res), Resource: res, Current: cur, Last: &ev}, true, nil
+}
+
+func (rt *pgRuntime) inboxEventExists(ctx context.Context, cursor string, at time.Time) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := rt.appDB.Pool().Query(ctx, `
+		SELECT id, COALESCE(task_id, ''), kind, created_at FROM qm_core.inbox_items
+		WHERE starts_with(id, $1)`, cursor+"-")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	wantPrefix := fmt.Sprintf("%d-", at.UnixNano())
+	wantMicro := at.UTC().Truncate(time.Microsecond)
+	for rows.Next() {
+		var (
+			id, bead, kind string
+			createdAt      time.Time
+		)
+		if err := rows.Scan(&id, &bead, &kind, &createdAt); err != nil {
+			return false, err
+		}
+		if !strings.HasPrefix(id, wantPrefix) || !strings.HasSuffix(id, "-"+kind+".json") {
+			continue
+		}
+		if !createdAt.UTC().Truncate(time.Microsecond).Equal(wantMicro) {
+			continue
+		}
+		if bead == "" || id == fmt.Sprintf("%d-%s-%s.json", at.UnixNano(), agentName(bead), kind) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (rt *pgRuntime) listDelegationIDs(ctx context.Context) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := rt.appDB.Pool().Query(ctx, `SELECT id FROM qm_core.delegations ORDER BY created_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (rt *pgRuntime) readDelegationSpec(ctx context.Context, id string) (DelegationSpec, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		spec     DelegationSpec
+		key      string
+		bead     string
+		created  time.Time
+		deadline *time.Time
+	)
+	spec.Version = delegationSchemaVersion
+	err := rt.appDB.Pool().QueryRow(ctx, `
+		SELECT id, COALESCE(client_key, ''), goal, COALESCE(task_id, ''), created_by, created_at, deadline
+		FROM qm_core.delegations
+		WHERE id = $1`, id).
+		Scan(&spec.ID, &key, &spec.Goal, &bead, &spec.CreatedBy, &created, &deadline)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DelegationSpec{}, false, nil
+	}
+	if err != nil {
+		return DelegationSpec{}, false, err
+	}
+	spec.Key = key
+	spec.Bead = bead
+	spec.CreatedAt = created.UTC()
+	if deadline != nil {
+		d := deadline.UTC()
+		spec.Deadline = &d
+	}
+	return spec, true, nil
+}
+
+func (rt *pgRuntime) readDelegationSpecAndEvents(ctx context.Context, id string) (DelegationSpec, []DelegationEvent, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	spec, found, err := rt.readDelegationSpec(ctx, id)
+	if err != nil || !found {
+		return DelegationSpec{}, nil, found, err
+	}
+
+	rows, err := rt.appDB.Pool().Query(ctx, `
+		SELECT at, state, canceled, notified, amended, summary, beads, error_text, by_actor, result_json
+		FROM qm_core.delegation_events
+		WHERE delegation_id = $1
+		ORDER BY id`, id)
+	if err != nil {
+		return DelegationSpec{}, nil, false, err
+	}
+	defer rows.Close()
+	var events []DelegationEvent
+	for rows.Next() {
+		var (
+			ev     DelegationEvent
+			at     time.Time
+			beads  []string
+			resRaw []byte
+		)
+		if err := rows.Scan(&at, &ev.State, &ev.Canceled, &ev.Notified, &ev.Amended, &ev.Summary, &beads, &ev.Error, &ev.By, &resRaw); err != nil {
+			return DelegationSpec{}, nil, false, err
+		}
+		ev.At = at.UTC()
+		if len(beads) > 0 {
+			ev.Beads = beads
+		}
+		if len(resRaw) > 0 {
+			var res RunResult
+			if uerr := json.Unmarshal(resRaw, &res); uerr != nil {
+				return DelegationSpec{}, nil, false, uerr
+			}
+			ev.Result = &res
+		}
+		events = append(events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return DelegationSpec{}, nil, false, err
+	}
+	return spec, events, true, nil
+}
+
+func (rt *pgRuntime) readJobSpec(ctx context.Context, id string) (JobSpec, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		spec    JobSpec
+		reqRaw  []byte
+		created time.Time
+	)
+	spec.Version = jobSchemaVersion
+	err := rt.appDB.Pool().QueryRow(ctx, `
+		SELECT id, client_key, request_json, created_at
+		FROM qm_core.jobs
+		WHERE id = $1`, id).
+		Scan(&spec.ID, &spec.Key, &reqRaw, &created)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return JobSpec{}, false, nil
+	}
+	if err != nil {
+		return JobSpec{}, false, err
+	}
+	spec.CreatedAt = created.UTC()
+	if err := json.Unmarshal(reqRaw, &spec.Request); err != nil {
+		return JobSpec{}, false, err
+	}
+	return spec, true, nil
+}
+
+func (rt *pgRuntime) listDelegationWaits(ctx context.Context, id string) ([]delegationWaitState, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := rt.appDB.Pool().Query(ctx, `
+		SELECT result_json FROM qm_core.idempotency_keys
+		WHERE family = 'delegation-wait' AND object_id = $1`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []delegationWaitState
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var st delegationWaitState
+		if json.Unmarshal(raw, &st) != nil || st.Deadline.IsZero() {
+			continue
+		}
+		st.Deadline = st.Deadline.UTC()
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+func (rt *pgRuntime) listJobIDs(ctx context.Context) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := rt.appDB.Pool().Query(ctx, `SELECT id FROM qm_core.jobs ORDER BY created_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (rt *pgRuntime) hasWatches(ctx context.Context) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var exists bool
+	err := rt.appDB.Pool().QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM qm_core.watches LIMIT 1)`).Scan(&exists)
+	return exists, err
+}
+
+func (rt *pgRuntime) deleteDeskEscalations(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, err := rt.appDB.Pool().Exec(ctx, `DELETE FROM qm_core.desk_escalations WHERE id = 1`)
+	return err
+}
+
+func (rt *pgRuntime) findDeskDelegationEvent(ctx context.Context, id string, kind DeskEventKind) (DeskEvent, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var raw []byte
+	err := rt.appDB.Pool().QueryRow(ctx, `
+		SELECT payload_json FROM qm_core.desk_events
+		WHERE kind = $1 AND (delegation_id = $2 OR payload_json->>'delegation_id' = $2)
+		ORDER BY created_at DESC
+		LIMIT 1`, string(kind), id).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DeskEvent{}, false, nil
+	}
+	if err != nil {
+		return DeskEvent{}, false, err
+	}
+	var e DeskEvent
+	if uerr := json.Unmarshal(raw, &e); uerr != nil {
+		return DeskEvent{}, false, uerr
+	}
+	return e, e.Kind == kind && e.DelegationID == id, nil
+}
+
+func (rt *pgRuntime) deskEventArchivedByID(ctx context.Context, id string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var exists bool
+	err := rt.appDB.Pool().QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM qm_core.desk_events
+			WHERE archived_at IS NOT NULL AND (id = $1 OR id = $2)
+		)`, id+deskEventFileSuffix, id).Scan(&exists)
+	return exists, err
+}
