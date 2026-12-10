@@ -1,0 +1,594 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+)
+
+// fakeTaskStore is an in-memory store.TaskStore for CLI tests.
+type fakeTaskStore struct {
+	mu       sync.Mutex
+	tasks    map[string]*store.Task
+	notes    map[string][]store.TaskNote
+	memories map[string]store.Memory
+	created  []store.TaskCreateInput
+	calls    []string
+}
+
+var _ store.TaskStore = (*fakeTaskStore)(nil)
+
+func newFakeTaskStore() *fakeTaskStore {
+	return &fakeTaskStore{tasks: map[string]*store.Task{}, notes: map[string][]store.TaskNote{}, memories: map[string]store.Memory{}}
+}
+
+func (f *fakeTaskStore) call(s string) { f.calls = append(f.calls, s) }
+
+func (f *fakeTaskStore) get(id string) (*store.Task, error) {
+	t, ok := f.tasks[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", store.ErrTaskNotFound, id)
+	}
+	return t, nil
+}
+
+func (f *fakeTaskStore) snapshot(t *store.Task) store.Task {
+	c := *t
+	c.Labels = slices.Clone(t.Labels)
+	c.Dependencies = slices.Clone(t.Dependencies)
+	c.Notes = store.FormatTaskNotes(f.notes[t.ID])
+	return c
+}
+
+func (f *fakeTaskStore) Get(_ context.Context, id string) (store.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.call("get " + id)
+	t, err := f.get(id)
+	if err != nil {
+		return store.Task{}, err
+	}
+	return f.snapshot(t), nil
+}
+
+func (f *fakeTaskStore) List(_ context.Context, filter store.TaskFilter) ([]store.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.call(fmt.Sprintf("list %+v", filter))
+	var out []store.Task
+	for _, id := range slices.Sorted(func(yield func(string) bool) {
+		for k := range f.tasks {
+			if !yield(k) {
+				return
+			}
+		}
+	}) {
+		t := f.tasks[id]
+		if len(filter.Statuses) > 0 && !slices.Contains(filter.Statuses, t.Status) {
+			continue
+		}
+		if len(filter.Statuses) == 0 && !filter.IncludeClosed && t.Status == store.StatusClosed {
+			continue
+		}
+		if filter.ParentID != "" && t.Parent != filter.ParentID {
+			continue
+		}
+		match := true
+		for _, l := range filter.Labels {
+			match = match && t.HasLabel(l)
+		}
+		if !match || (filter.Query != "" && !strings.Contains(strings.ToLower(t.Title), strings.ToLower(filter.Query))) {
+			continue
+		}
+		out = append(out, f.snapshot(t))
+	}
+	return out, nil
+}
+
+func (f *fakeTaskStore) Active(ctx context.Context) ([]store.Task, error) {
+	return f.List(ctx, store.TaskFilter{Statuses: store.ActiveTaskStatuses})
+}
+func (f *fakeTaskStore) NonClosed(ctx context.Context) ([]store.Task, error) {
+	return f.List(ctx, store.TaskFilter{Statuses: store.NonClosedTaskStatuses})
+}
+func (f *fakeTaskStore) Next(ctx context.Context) ([]store.Task, error) {
+	return f.List(ctx, store.TaskFilter{Statuses: []string{store.StatusOpen}, Labels: []string{store.LabelNext}})
+}
+func (f *fakeTaskStore) Ready(ctx context.Context, limit int) ([]store.Task, error) {
+	f.call(fmt.Sprintf("ready %d", limit))
+	return f.List(ctx, store.TaskFilter{Statuses: []string{store.StatusOpen}})
+}
+func (f *fakeTaskStore) Search(ctx context.Context, q string, filter store.TaskFilter) ([]store.Task, error) {
+	filter.Query = q
+	return f.List(ctx, filter)
+}
+func (f *fakeTaskStore) ListChildren(ctx context.Context, parent string) ([]store.Task, error) {
+	return f.List(ctx, store.TaskFilter{ParentID: parent, IncludeClosed: true})
+}
+func (f *fakeTaskStore) ListNotes(_ context.Context, id string) ([]store.TaskNote, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.notes[id]), nil
+}
+
+func (f *fakeTaskStore) Create(_ context.Context, in store.TaskCreateInput) (store.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.created = append(f.created, in)
+	prefix := store.NormalizeTaskIDPrefix(in.IDPrefix)
+	if prefix == "" {
+		for _, l := range in.Labels {
+			if k, ok := strings.CutPrefix(l, "repo:"); ok {
+				prefix = store.NormalizeTaskIDPrefix(k)
+			}
+		}
+	}
+	if prefix == "" {
+		prefix = store.FallbackTaskIDPrefix
+	}
+	id := fmt.Sprintf("%s-f%04d", prefix, len(f.created))
+	typ := in.Type
+	if typ == "" {
+		typ = "task"
+	}
+	t := &store.Task{
+		ID: id, Title: in.Title, Description: in.Description, Status: store.StatusOpen,
+		Priority: in.Priority, Type: typ, Assignee: in.Assignee, Labels: in.Labels, Parent: in.Parent,
+		CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), UpdatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
+	if in.Parent != "" {
+		t.Dependencies = append(t.Dependencies, store.Dependency{DependsOn: in.Parent, Type: store.DepParentChild})
+	}
+	for _, b := range in.BlockedBy {
+		t.Dependencies = append(t.Dependencies, store.Dependency{DependsOn: b, Type: store.DepBlocks})
+	}
+	f.tasks[id] = t
+	return f.snapshot(t), nil
+}
+
+func (f *fakeTaskStore) Update(_ context.Context, id string, in store.TaskUpdateInput) (store.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.call("update " + id)
+	t, err := f.get(id)
+	if err != nil {
+		return store.Task{}, err
+	}
+	if in.Status != nil {
+		if *in.Status == store.StatusClosed {
+			return store.Task{}, store.ErrCloseRequiresAuthority
+		}
+		t.Status = *in.Status
+	}
+	if in.Title != nil {
+		t.Title = *in.Title
+	}
+	if in.Assignee != nil {
+		t.Assignee = *in.Assignee
+	}
+	if in.Priority != nil {
+		t.Priority = *in.Priority
+	}
+	return f.snapshot(t), nil
+}
+
+func (f *fakeTaskStore) Claim(_ context.Context, id, actor string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.call("claim " + id + " " + actor)
+	t, err := f.get(id)
+	if err != nil {
+		return err
+	}
+	if t.Assignee != "" && t.Assignee != actor {
+		return store.ErrConflict
+	}
+	t.Assignee, t.Status = actor, store.StatusInProgress
+	return nil
+}
+
+func (f *fakeTaskStore) Unclaim(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, err := f.get(id)
+	if err != nil {
+		return err
+	}
+	t.Assignee, t.Status = "", store.StatusOpen
+	return nil
+}
+
+func (f *fakeTaskStore) SetStatus(ctx context.Context, id, status string) error {
+	_, err := f.Update(ctx, id, store.TaskUpdateInput{Status: &status})
+	return err
+}
+
+func (f *fakeTaskStore) Reopen(_ context.Context, id, _, _ string) error {
+	f.call("reopen " + id)
+	return store.ErrUnauthorized
+}
+
+func (f *fakeTaskStore) AddNote(_ context.Context, id, actor, body string) (store.TaskNote, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, err := f.get(id); err != nil {
+		return store.TaskNote{}, err
+	}
+	n := store.TaskNote{TaskID: id, Seq: len(f.notes[id]) + 1, Actor: actor, Body: body}
+	f.notes[id] = append(f.notes[id], n)
+	return n, nil
+}
+
+func (f *fakeTaskStore) SetLabel(_ context.Context, id, label string, on bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, err := f.get(id)
+	if err != nil {
+		return err
+	}
+	t.Labels = slices.DeleteFunc(t.Labels, func(l string) bool { return l == label })
+	if on {
+		t.Labels = append(t.Labels, label)
+	}
+	return nil
+}
+
+func (f *fakeTaskStore) AddDep(_ context.Context, id, dep, typ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, err := f.get(id)
+	if err != nil {
+		return err
+	}
+	if typ == "" {
+		typ = store.DepBlocks
+	}
+	t.Dependencies = append(t.Dependencies, store.Dependency{DependsOn: dep, Type: typ})
+	return nil
+}
+
+func (f *fakeTaskStore) RemoveDep(_ context.Context, id, dep, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, err := f.get(id)
+	if err != nil {
+		return err
+	}
+	t.Dependencies = slices.DeleteFunc(t.Dependencies, func(d store.Dependency) bool { return d.DependsOn == dep })
+	return nil
+}
+
+func (f *fakeTaskStore) RecallMemory(_ context.Context, key string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m, ok := f.memories[key]
+	if !ok {
+		return "", store.ErrMemoryNotFound
+	}
+	return m.Value, nil
+}
+
+func (f *fakeTaskStore) RememberMemory(_ context.Context, key, value, actor string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.memories[strings.TrimSpace(key)] = store.Memory{Key: strings.TrimSpace(key), Value: strings.TrimSpace(value), UpdatedBy: actor}
+	return nil
+}
+
+func (f *fakeTaskStore) ListMemories(context.Context) ([]store.Memory, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []store.Memory
+	for _, k := range slices.Sorted(func(yield func(string) bool) {
+		for k := range f.memories {
+			if !yield(k) {
+				return
+			}
+		}
+	}) {
+		out = append(out, f.memories[k])
+	}
+	return out, nil
+}
+
+func (f *fakeTaskStore) DeleteMemory(_ context.Context, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.memories[key]; !ok {
+		return store.ErrMemoryNotFound
+	}
+	delete(f.memories, key)
+	return nil
+}
+
+type taskHarness struct {
+	fs      *fakeTaskStore
+	out     *bytes.Buffer
+	opened  []string
+	backend string
+}
+
+func newTaskHarness(backend string) *taskHarness {
+	return &taskHarness{fs: newFakeTaskStore(), out: &bytes.Buffer{}, backend: backend}
+}
+
+func (h *taskHarness) env(cfg Config, extraEnv map[string]string) taskEnv {
+	return taskEnv{
+		Cfg:    cfg,
+		Getenv: func(k string) string { return extraEnv[k] },
+		Stdout: h.out,
+		Stderr: &bytes.Buffer{},
+		Backend: func() (string, error) {
+			return h.backend, nil
+		},
+		Open: func(_ context.Context, backend, actor string) (store.TaskStore, func(), error) {
+			h.opened = append(h.opened, backend+" as "+actor)
+			return h.fs, func() {}, nil
+		},
+		User: func() (string, error) { return "osuser", nil },
+	}
+}
+
+func (h *taskHarness) run(t *testing.T, cfg Config, env map[string]string, args ...string) (string, error) {
+	t.Helper()
+	h.out.Reset()
+	err := taskCmd(h.env(cfg, env), args)
+	return h.out.String(), err
+}
+
+func TestStoreBackendSelection(t *testing.T) {
+	for _, tc := range []struct {
+		val, want string
+		bad       bool
+	}{
+		{"", storeBackendLegacy, false},
+		{"legacy", storeBackendLegacy, false},
+		{" Postgres ", storeBackendPG, false},
+		{"dolt", "", true},
+	} {
+		got, err := storeBackend(func(string) string { return tc.val })
+		if (err != nil) != tc.bad || got != tc.want {
+			t.Errorf("storeBackend(%q) = %q, %v", tc.val, got, err)
+		}
+	}
+}
+
+func TestTaskCmdCreateRepoPrefixAndDefaults(t *testing.T) {
+	h := newTaskHarness(storeBackendPG)
+	cfg := Config{Repo: "/src/main", Repos: map[string]string{"main-ws": "/src/main", "acme-widgets": "/src/acme/widgets", "other-widgets": "/src/other/widgets"}}
+
+	// No repo: the primary repo's [repos] key is the prefix (never the path basename).
+	out, err := h.run(t, cfg, nil, "create", "Primary", "task", "-p", "P1", "-t", "bug", "--json")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	var created store.Task
+	if err := json.Unmarshal([]byte(out), &created); err != nil {
+		t.Fatalf("create --json: %v\n%s", err, out)
+	}
+	if created.Title != "Primary task" || created.Priority != 1 || created.Type != "bug" || !strings.HasPrefix(created.ID, "main-ws-") {
+		t.Fatalf("created = %+v", created)
+	}
+	if in := h.fs.created[0]; in.IDPrefix != "main-ws" || len(in.Labels) != 0 {
+		t.Fatalf("create input = %+v", in)
+	}
+
+	// --repo adds the routing label; the store derives the prefix from it.
+	if _, err := h.run(t, cfg, nil, "create", "--title", "Widgets", "--repo", "acme-widgets", "-l", "next,review:required", "--deps", "x-1,blocked-by:x-2"); err != nil {
+		t.Fatalf("create --repo: %v", err)
+	}
+	in := h.fs.created[1]
+	if in.IDPrefix != "" || !slices.Equal(in.Labels, []string{"next", "review:required", "repo:acme-widgets"}) || !slices.Equal(in.BlockedBy, []string{"x-1", "x-2"}) {
+		t.Fatalf("create --repo input = %+v", in)
+	}
+	if !strings.Contains(h.out.String(), "Created issue: acme-widgets-") {
+		t.Fatalf("create text output = %q", h.out.String())
+	}
+
+	// Explicit --prefix wins; unknown repo keys and conflicting labels are refused.
+	if _, err := h.run(t, cfg, nil, "create", "X", "--prefix", "Scratch"); err != nil || h.fs.created[2].IDPrefix != "Scratch" {
+		t.Fatalf("create --prefix: %v %+v", err, h.fs.created)
+	}
+	if _, err := h.run(t, cfg, nil, "create", "X", "--repo", "nope"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("unknown --repo error = %v", err)
+	}
+	if _, err := h.run(t, cfg, nil, "create", "X", "--repo", "acme-widgets", "-l", "repo:other-widgets"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("conflicting --repo error = %v", err)
+	}
+	if _, err := h.run(t, cfg, nil, "create", "X", "--title", "Y"); err == nil {
+		t.Fatalf("double title accepted")
+	}
+	if _, err := h.run(t, cfg, nil, "create", "X", "-p", "7"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("bad priority error = %v", err)
+	}
+
+	// A repo label without --repo leaves the prefix to the store.
+	if _, err := h.run(t, cfg, nil, "create", "Labelled", "-l", "repo:other-widgets"); err != nil || h.fs.created[3].IDPrefix != "" {
+		t.Fatalf("create with repo label: %v %+v", err, h.fs.created[3])
+	}
+	// Ambiguous or unnamed primary repos fall back to the store default.
+	if got := defaultRepoKey(Config{Repo: "/src/main"}); got != "" {
+		t.Fatalf("defaultRepoKey without [repos] = %q", got)
+	}
+	if got := defaultRepoKey(Config{Repo: "/src/main", Repos: map[string]string{"a": "/src/main", "b": "/src/main/"}}); got != "" {
+		t.Fatalf("ambiguous defaultRepoKey = %q", got)
+	}
+}
+
+func TestTaskCmdVerbsAndCloseRefusal(t *testing.T) {
+	h := newTaskHarness(storeBackendPG)
+	cfg := Config{}
+	if _, err := h.run(t, cfg, map[string]string{"BEADS_ACTOR": "worker-x"}, "create", "First"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	taskID := "t-f0001"
+	if _, err := h.run(t, cfg, map[string]string{"BEADS_ACTOR": "worker-x"}, "claim", taskID); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if h.fs.tasks[taskID].Assignee != "worker-x" || h.opened[len(h.opened)-1] != "postgres as worker-x" {
+		t.Fatalf("claim actor = %q opened %v", h.fs.tasks[taskID].Assignee, h.opened)
+	}
+	if _, err := h.run(t, cfg, nil, "update", taskID, "--status", "blocked", "--add-label", "next", "--append-notes", "why", "--actor", "me"); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	got := h.fs.tasks[taskID]
+	if got.Status != store.StatusBlocked || !got.HasLabel("next") || h.fs.notes[taskID][0].Body != "why" || h.fs.notes[taskID][0].Actor != "me" {
+		t.Fatalf("after update = %+v notes %+v", got, h.fs.notes[taskID])
+	}
+	if _, err := h.run(t, cfg, nil, "note", taskID, "two", "words"); err != nil || h.fs.notes[taskID][1].Body != "two words" || h.fs.notes[taskID][1].Actor != "osuser" {
+		t.Fatalf("note: %v %+v", err, h.fs.notes[taskID])
+	}
+	if _, err := h.run(t, cfg, nil, "label", "remove", taskID, "next"); err != nil || got.HasLabel("next") {
+		t.Fatalf("label remove: %v %v", err, got.Labels)
+	}
+	if _, err := h.run(t, cfg, nil, "dep", "add", taskID, "t-zzz", "--type", "related"); err != nil {
+		t.Fatalf("dep add: %v", err)
+	}
+	if _, err := h.run(t, cfg, nil, "status", taskID, "needs_me"); err != nil || got.Status != store.StatusNeedsMe {
+		t.Fatalf("status: %v %q", err, got.Status)
+	}
+	out, err := h.run(t, cfg, nil, "show", taskID, "--json")
+	if err != nil {
+		t.Fatalf("show --json: %v", err)
+	}
+	var shown []store.Task
+	if err := json.Unmarshal([]byte(out), &shown); err != nil || len(shown) != 1 || shown[0].Notes != "why\ntwo words" {
+		t.Fatalf("show --json = %s, %v", out, err)
+	}
+	if out, err := h.run(t, cfg, nil, "show", taskID); err != nil || !strings.Contains(out, "Notes:\n- why\n- two words") {
+		t.Fatalf("show text = %q, %v", out, err)
+	}
+	if out, err := h.run(t, cfg, nil, "list", "--status", "needs_me", "--json"); err != nil || !strings.Contains(out, taskID) {
+		t.Fatalf("list = %q, %v", out, err)
+	}
+	if out, err := h.run(t, cfg, nil, "list", "--status", "open", "--json"); err != nil || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("empty list json = %q, %v", out, err)
+	}
+	if out, err := h.run(t, cfg, nil, "search", "first", "--all"); err != nil || !strings.Contains(out, taskID+" [P2] [needs_me] First") {
+		t.Fatalf("search = %q, %v", out, err)
+	}
+
+	// Close is never served here, through any verb.
+	for _, args := range [][]string{
+		{"close", taskID},
+		{"update", taskID, "--status", "closed"},
+		{"status", taskID, "closed"},
+	} {
+		if _, err := h.run(t, cfg, nil, args...); !errors.Is(err, store.ErrCloseRequiresAuthority) || !strings.Contains(err.Error(), "quartermaster close") {
+			t.Fatalf("%v error = %v", args, err)
+		}
+	}
+	if got.Status == store.StatusClosed {
+		t.Fatalf("task was closed")
+	}
+	if _, err := h.run(t, cfg, nil, "reopen", taskID, "--reason", "x"); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("reopen error = %v", err)
+	}
+	if _, err := h.run(t, cfg, nil, "frobnicate"); err == nil {
+		t.Fatalf("unknown verb accepted")
+	}
+	if _, err := h.run(t, cfg, nil, "list", "--bogus"); err == nil {
+		t.Fatalf("unknown flag accepted")
+	}
+	if out, err := h.run(t, cfg, nil, "help"); err != nil || !strings.Contains(out, "quartermaster task create") {
+		t.Fatalf("help = %q, %v", out, err)
+	}
+	h.fs.memories["lesson"] = store.Memory{Key: "lesson", Value: "remember this"}
+	if out, err := h.run(t, cfg, nil, "prime"); err != nil || !strings.Contains(out, "quartermaster close <id>") || !strings.Contains(out, "### lesson\nremember this") {
+		t.Fatalf("prime = %q, %v", out, err)
+	}
+}
+
+func TestMemoryCLIBackends(t *testing.T) {
+	h := newTaskHarness(storeBackendPG)
+	env := h.env(Config{}, map[string]string{"BEADS_ACTOR": "w1"})
+	if err := memoryCLI(Config{}, env, []string{"set", "deploy", "always", "verify"}, false); err != nil {
+		t.Fatalf("memory set: %v", err)
+	}
+	if m := h.fs.memories["deploy"]; m.Value != "always verify" || m.UpdatedBy != "w1" {
+		t.Fatalf("memory = %+v", m)
+	}
+	h.out.Reset()
+	if err := memoryCLI(Config{}, env, []string{"get", "deploy"}, true); err != nil {
+		t.Fatalf("memory get: %v", err)
+	}
+	var got memoryOutput
+	if err := json.Unmarshal(h.out.Bytes(), &got); err != nil || got != (memoryOutput{Key: "deploy", Value: "always verify"}) {
+		t.Fatalf("memory get --json = %s, %v", h.out.String(), err)
+	}
+	h.out.Reset()
+	if err := memoryCLI(Config{}, env, []string{"list"}, false); err != nil || h.out.String() != "deploy: always verify\n" {
+		t.Fatalf("memory list = %q, %v", h.out.String(), err)
+	}
+	if err := memoryCLI(Config{}, env, []string{"delete", "deploy"}, false); err != nil {
+		t.Fatalf("memory delete: %v", err)
+	}
+	if err := memoryCLI(Config{}, env, []string{"delete", "deploy"}, false); !errors.Is(err, store.ErrMemoryNotFound) {
+		t.Fatalf("memory delete missing = %v", err)
+	}
+	if err := memoryCLI(Config{}, env, []string{"bogus"}, false); err == nil {
+		t.Fatalf("memory bogus accepted")
+	}
+
+	// Under the legacy backend memory stays the read-only bd reader: writes are refused
+	// before any store opens.
+	lh := newTaskHarness(storeBackendLegacy)
+	if err := memoryCLI(Config{}, lh.env(Config{}, nil), []string{"set", "k", "v"}, false); err == nil || !strings.Contains(err.Error(), "writes stay in bd") {
+		t.Fatalf("legacy memory set error = %v", err)
+	}
+	if len(lh.opened) != 0 {
+		t.Fatalf("legacy memory opened a store: %v", lh.opened)
+	}
+}
+
+func TestParseCLIArgs(t *testing.T) {
+	spec := newFlagSpec().flag("json", false, "--json").flag("label", true, "--label", "-l").flag("limit", true, "--limit")
+	a, err := parseCLIArgs([]string{"x", "--label=a,b", "-l", "c", "--json", "y", "--limit", "3", "--", "--literal"}, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(a.pos, []string{"x", "y", "--literal"}) || !slices.Equal(a.list("label"), []string{"a", "b", "c"}) || !a.bools["json"] {
+		t.Fatalf("parsed = %+v", a)
+	}
+	if v, _ := a.str("limit"); v != "3" {
+		t.Fatalf("limit = %q", v)
+	}
+	if _, err := parseCLIArgs([]string{"--limit"}, spec); err == nil {
+		t.Fatalf("missing value accepted")
+	}
+	if _, err := parseCLIArgs([]string{"--json=maybe"}, spec); err == nil {
+		t.Fatalf("bad bool accepted")
+	}
+	for raw, want := range map[string]int{"0": 0, "P3": 3, "p4": 4} {
+		if got, err := parsePriority(raw); err != nil || got != want {
+			t.Errorf("parsePriority(%q) = %d, %v", raw, got, err)
+		}
+	}
+	if _, err := parsePriority("5"); err == nil {
+		t.Fatalf("priority 5 accepted")
+	}
+	if tm, err := parseDeferTime("2026-03-04"); err != nil || !tm.Equal(time.Date(2026, 3, 4, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("parseDeferTime = %v, %v", tm, err)
+	}
+}
+
+func TestOpenTaskStorePostgresNeedsInitializedCluster(t *testing.T) {
+	cfgDir, home := t.TempDir(), t.TempDir()
+	env := map[string]string{"QUARTERMASTER_CONFIG_DIR": cfgDir, "HOME": home, "XDG_RUNTIME_DIR": t.TempDir()}
+	_, _, err := openTaskStore(context.Background(), Config{}, func(k string) string { return env[k] }, storeBackendPG, "w")
+	if !errors.Is(err, store.ErrUnavailable) || !strings.Contains(err.Error(), "quartermaster store init") {
+		t.Fatalf("openTaskStore without a cluster = %v", err)
+	}
+	if _, _, err := openTaskStore(context.Background(), Config{}, func(string) string { return "" }, "dolt", "w"); err == nil {
+		t.Fatalf("unknown backend accepted")
+	}
+}

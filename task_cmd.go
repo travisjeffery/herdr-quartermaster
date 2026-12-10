@@ -1,0 +1,1154 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/legacy"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
+)
+
+// `quartermaster task` and `quartermaster memory set|list|delete` read and
+// write tasks through store.TaskStore, so the same commands run against the
+// legacy bd/Dolt backend or the dedicated Postgres store (connecting as the
+// least-privilege qm_worker role). Neither surface can close a task: closing
+// stays on the guarded `quartermaster close` gate.
+
+const (
+	storeBackendEnv    = "QUARTERMASTER_STORE"
+	storeBackendLegacy = "legacy"
+	storeBackendPG     = "postgres"
+)
+
+func init() {
+	registerCommand(registeredCommand{
+		Name:  "task",
+		Usage: "list|ready|search|show|children|create|update|claim|unclaim|reopen|status|note|label|dep|prime ...   tasks in the configured store (quartermaster task help)",
+		Run:   func(env commandEnv, args []string) error { return taskCmd(liveTaskEnv(env), args) },
+	})
+}
+
+// storeBackend is the task store backend QUARTERMASTER_STORE selects:
+// legacy (the default) or postgres.
+func storeBackend(getenv func(string) string) (string, error) {
+	switch v := strings.ToLower(strings.TrimSpace(getenv(storeBackendEnv))); v {
+	case "", storeBackendLegacy:
+		return storeBackendLegacy, nil
+	case storeBackendPG:
+		return storeBackendPG, nil
+	default:
+		return "", fmt.Errorf("%s=%q: want %q or %q", storeBackendEnv, v, storeBackendLegacy, storeBackendPG)
+	}
+}
+
+// taskEnv is what the task, memory, and bd-compat commands run with.
+type taskEnv struct {
+	Cfg     Config
+	Ctx     context.Context
+	Getenv  func(string) string
+	Stdout  io.Writer
+	Stderr  io.Writer
+	Backend func() (string, error)
+	// Open returns the task store for backend and a func releasing it.
+	Open func(ctx context.Context, backend, actor string) (store.TaskStore, func(), error)
+	// User is the OS user name, the last actor fallback.
+	User func() (string, error)
+}
+
+func liveTaskEnv(env commandEnv) taskEnv {
+	getenv := env.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	cfg := env.Cfg
+	return taskEnv{
+		Cfg:     cfg,
+		Ctx:     context.Background(),
+		Getenv:  getenv,
+		Stdout:  env.Stdout,
+		Stderr:  env.Stderr,
+		Backend: func() (string, error) { return storeBackend(getenv) },
+		Open: func(ctx context.Context, backend, actor string) (store.TaskStore, func(), error) {
+			return openTaskStore(ctx, cfg, getenv, backend, actor)
+		},
+		User: defaultStoreCurrentUser,
+	}
+}
+
+func (e taskEnv) withDefaults() taskEnv {
+	if e.Ctx == nil {
+		e.Ctx = context.Background()
+	}
+	if e.Getenv == nil {
+		e.Getenv = os.Getenv
+	}
+	if e.Stdout == nil {
+		e.Stdout = os.Stdout
+	}
+	if e.Stderr == nil {
+		e.Stderr = os.Stderr
+	}
+	if e.Backend == nil {
+		getenv := e.Getenv
+		e.Backend = func() (string, error) { return storeBackend(getenv) }
+	}
+	if e.Open == nil {
+		cfg, getenv := e.Cfg, e.Getenv
+		e.Open = func(ctx context.Context, backend, actor string) (store.TaskStore, func(), error) {
+			return openTaskStore(ctx, cfg, getenv, backend, actor)
+		}
+	}
+	if e.User == nil {
+		e.User = defaultStoreCurrentUser
+	}
+	return e
+}
+
+// actor is who writes: an explicit --actor, else BEADS_ACTOR, else the OS user.
+func (e taskEnv) actor(explicit string) string {
+	if a := strings.TrimSpace(explicit); a != "" {
+		return a
+	}
+	if a := strings.TrimSpace(e.Getenv("BEADS_ACTOR")); a != "" {
+		return a
+	}
+	if u, err := e.User(); err == nil {
+		return u
+	}
+	return ""
+}
+
+// openTaskStore opens backend's TaskStore. The Postgres store is the local
+// dedicated cluster `quartermaster store init` made, reached over its Unix
+// socket as qm_worker with the cluster's installation marker enforced.
+func openTaskStore(ctx context.Context, cfg Config, getenv func(string) string, backend, actor string) (store.TaskStore, func(), error) {
+	switch backend {
+	case storeBackendLegacy:
+		s, err := legacy.Open(legacy.Config{StateDir: stateDir(), BeadsDir: cfg.beadsDir(), Actor: actor})
+		if err != nil {
+			return nil, nil, err
+		}
+		return s.Tasks(), func() { _ = s.Close() }, nil
+	case storeBackendPG:
+		p := defaultPlatform
+		p.getenv = getenv
+		paths, err := resolveStorePathsOn(p, storePathFlags{database: storeDefaultDatabase, port: storeDefaultPort}, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		meta, ok, err := loadStoreClusterMeta(paths.ClusterMetaPath())
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok || strings.TrimSpace(meta.InstallationID) == "" {
+			return nil, nil, fmt.Errorf("%w: no Postgres store at %s (run `quartermaster store init`)", store.ErrUnavailable, filepath.Dir(paths.ClusterMetaPath()))
+		}
+		database := paths.Database
+		if strings.TrimSpace(meta.Database) != "" {
+			database = meta.Database
+		}
+		db, err := postgres.Open(ctx, postgres.Config{
+			SocketDir:              paths.SocketDir,
+			Port:                   paths.Port,
+			Database:               database,
+			Role:                   postgres.RoleWorker,
+			ExpectedInstallationID: meta.InstallationID,
+			ApplicationName:        "quartermaster-task",
+			MaxConns:               4,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		ts, err := postgres.NewTaskStore(db, postgres.TaskStoreOptions{Actor: actor})
+		if err != nil {
+			db.Close()
+			return nil, nil, err
+		}
+		return ts, db.Close, nil
+	}
+	return nil, nil, fmt.Errorf("unknown store backend %q", backend)
+}
+
+// defaultRepoKey is the [repos] key naming the primary repo, "" when none
+// (or more than one) does. It never derives a key from a path basename.
+func defaultRepoKey(cfg Config) string {
+	if cfg.Repo == "" {
+		return ""
+	}
+	want := filepath.Clean(cfg.Repo)
+	var match string
+	for name, path := range cfg.Repos {
+		if filepath.Clean(path) == want {
+			if match != "" {
+				return ""
+			}
+			match = name
+		}
+	}
+	return match
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing shared by task and bd-compat
+// ---------------------------------------------------------------------------
+
+// flagSpec maps every accepted flag spelling to its canonical name; value
+// reports whether the canonical flag takes a value.
+type flagSpec struct {
+	names map[string]string
+	value map[string]bool
+}
+
+func newFlagSpec() *flagSpec {
+	return &flagSpec{names: map[string]string{}, value: map[string]bool{}}
+}
+
+// flag registers canonical with its spellings ("--status", "-s").
+func (s *flagSpec) flag(canonical string, takesValue bool, spellings ...string) *flagSpec {
+	s.value[canonical] = takesValue
+	for _, sp := range spellings {
+		s.names[sp] = canonical
+	}
+	return s
+}
+
+type cliArgs struct {
+	pos   []string
+	vals  map[string][]string
+	bools map[string]bool
+}
+
+func (a cliArgs) has(name string) bool { return a.bools[name] || len(a.vals[name]) > 0 }
+
+// str is the last value given for name.
+func (a cliArgs) str(name string) (string, bool) {
+	v := a.vals[name]
+	if len(v) == 0 {
+		return "", false
+	}
+	return v[len(v)-1], true
+}
+
+// list is every comma-separated value given for name.
+func (a cliArgs) list(name string) []string {
+	var out []string
+	for _, v := range a.vals[name] {
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// parseCLIArgs parses interspersed flags and positionals; "--" ends flags.
+func parseCLIArgs(args []string, spec *flagSpec) (cliArgs, error) {
+	out := cliArgs{vals: map[string][]string{}, bools: map[string]bool{}}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			out.pos = append(out.pos, args[i+1:]...)
+			break
+		}
+		if a == "-" || !strings.HasPrefix(a, "-") {
+			out.pos = append(out.pos, a)
+			continue
+		}
+		name, val, hasVal := strings.Cut(a, "=")
+		canonical, ok := spec.names[name]
+		if !ok {
+			return cliArgs{}, fmt.Errorf("unknown flag %s", name)
+		}
+		if !spec.value[canonical] {
+			if hasVal {
+				b, err := strconv.ParseBool(val)
+				if err != nil {
+					return cliArgs{}, fmt.Errorf("flag %s takes no value", name)
+				}
+				out.bools[canonical] = b
+				continue
+			}
+			out.bools[canonical] = true
+			continue
+		}
+		if !hasVal {
+			if i+1 >= len(args) {
+				return cliArgs{}, fmt.Errorf("flag %s needs a value", name)
+			}
+			i++
+			val = args[i]
+		}
+		out.vals[canonical] = append(out.vals[canonical], val)
+	}
+	return out, nil
+}
+
+func parsePriority(raw string) (int, error) {
+	s := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(raw), "P"), "p")
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 || n > 4 {
+		return 0, fmt.Errorf("%w: priority %q (want 0-4 or P0-P4)", store.ErrInvalidInput, raw)
+	}
+	return n, nil
+}
+
+func parseDeferTime(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04", "2006-01-02"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("%w: defer time %q (want RFC3339 or YYYY-MM-DD)", store.ErrInvalidInput, raw)
+}
+
+// ---------------------------------------------------------------------------
+// Verbs shared by task and bd-compat
+// ---------------------------------------------------------------------------
+
+// taskRun is one invocation's context.
+type taskRun struct {
+	ctx      context.Context
+	ts       store.TaskStore
+	out      io.Writer
+	json     bool
+	bd       bool // emit bd's Bead wire JSON and bd-style text
+	actor    string
+	cfg      Config
+	readonly bool
+}
+
+func taskToBead(t store.Task) Bead {
+	deps := make([]Dependency, 0, len(t.Dependencies))
+	for _, d := range t.Dependencies {
+		deps = append(deps, Dependency{DependsOn: d.DependsOn, Type: d.Type})
+	}
+	return Bead{
+		ID: t.ID, Title: t.Title, Notes: t.Notes, Description: t.Description,
+		CreatedAt: t.CreatedAt, Status: t.Status, Priority: t.Priority, Type: t.Type,
+		Assignee: t.Assignee, Labels: t.Labels, Parent: t.Parent, UpdatedAt: t.UpdatedAt,
+		ClosedAt: t.ClosedAt, CloseReason: t.CloseReason, Dependencies: deps,
+	}
+}
+
+func (r taskRun) writeJSON(v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(r.out, "%s\n", data)
+	return err
+}
+
+// emitTasks writes tasks as a JSON array (Bead wire shape under bd) or one
+// summary line each.
+func (r taskRun) emitTasks(tasks []store.Task) error {
+	if r.json {
+		if r.bd {
+			beads := make([]Bead, 0, len(tasks))
+			for _, t := range tasks {
+				beads = append(beads, taskToBead(t))
+			}
+			return r.writeJSON(beads)
+		}
+		if tasks == nil {
+			tasks = []store.Task{}
+		}
+		return r.writeJSON(tasks)
+	}
+	if len(tasks) == 0 {
+		_, err := fmt.Fprintln(r.out, "No tasks found.")
+		return err
+	}
+	for _, t := range tasks {
+		line := fmt.Sprintf("%s [P%d] [%s] %s", t.ID, t.Priority, t.Status, t.Title)
+		if t.Assignee != "" {
+			line += " (" + t.Assignee + ")"
+		}
+		if _, err := fmt.Fprintln(r.out, line); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// emitTask writes one task: a JSON object, or the show rendering.
+func (r taskRun) emitTask(t store.Task, verb string) error {
+	if r.json {
+		if r.bd {
+			return r.writeJSON(taskToBead(t))
+		}
+		return r.writeJSON(t)
+	}
+	switch verb {
+	case "create":
+		_, err := fmt.Fprintf(r.out, "✓ Created issue: %s\n", t.ID)
+		return err
+	case "update":
+		_, err := fmt.Fprintf(r.out, "✓ Updated issue: %s\n", t.ID)
+		return err
+	}
+	_, err := io.WriteString(r.out, formatBeadShow(taskToBead(t)))
+	return err
+}
+
+func (r taskRun) ok(format string, args ...any) error {
+	if r.json {
+		return r.writeJSON(map[string]any{"ok": true, "message": fmt.Sprintf(format, args...)})
+	}
+	_, err := fmt.Fprintf(r.out, "✓ "+format+"\n", args...)
+	return err
+}
+
+func (r taskRun) writable() error {
+	if r.readonly {
+		return fmt.Errorf("%w: refusing a write under --readonly", store.ErrReadOnly)
+	}
+	return nil
+}
+
+// closeRefusal is the error for every close attempt outside the guarded gate.
+func closeRefusal(via string) error {
+	return fmt.Errorf("%w: %s refused; close tasks through `quartermaster close <id> --by <you> --reason \"<what shipped and how verified>\"`", store.ErrCloseRequiresAuthority, via)
+}
+
+func explainClose(err error) error {
+	if errors.Is(err, store.ErrCloseRequiresAuthority) && !strings.Contains(err.Error(), "quartermaster close") {
+		return fmt.Errorf("%w (use `quartermaster close <id> --by <you> --reason ...`)", err)
+	}
+	return err
+}
+
+func filterSpec() *flagSpec {
+	return newFlagSpec().
+		flag("status", true, "--status", "-s").
+		flag("all", false, "--all").
+		flag("label", true, "--label", "-l", "--labels").
+		flag("assignee", true, "--assignee", "-a").
+		flag("parent", true, "--parent").
+		flag("limit", true, "--limit", "-n")
+}
+
+func filterFrom(a cliArgs) (store.TaskFilter, error) {
+	f := store.TaskFilter{
+		Statuses:      a.list("status"),
+		Labels:        a.list("label"),
+		IncludeClosed: a.bools["all"],
+	}
+	if slices.Contains(f.Statuses, "all") {
+		f.Statuses, f.IncludeClosed = nil, true
+	}
+	f.Assignee, _ = a.str("assignee")
+	f.ParentID, _ = a.str("parent")
+	if v, ok := a.str("limit"); ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return f, fmt.Errorf("%w: --limit %q", store.ErrInvalidInput, v)
+		}
+		f.Limit = n
+	}
+	return f, nil
+}
+
+func (r taskRun) show(a cliArgs) error {
+	if len(a.pos) == 0 {
+		return errors.New("usage: show <id>...")
+	}
+	var tasks []store.Task
+	for _, id := range a.pos {
+		t, err := r.ts.Get(r.ctx, id)
+		if err != nil {
+			return err
+		}
+		tasks = append(tasks, t)
+	}
+	if r.json {
+		return r.emitTasks(tasks)
+	}
+	for i, t := range tasks {
+		if i > 0 {
+			fmt.Fprintln(r.out)
+		}
+		if err := r.emitTask(t, "show"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r taskRun) list(a cliArgs, query string) error {
+	f, err := filterFrom(a)
+	if err != nil {
+		return err
+	}
+	var tasks []store.Task
+	if strings.TrimSpace(query) != "" {
+		tasks, err = r.ts.Search(r.ctx, query, f)
+	} else {
+		tasks, err = r.ts.List(r.ctx, f)
+	}
+	if err != nil {
+		return err
+	}
+	return r.emitTasks(tasks)
+}
+
+func (r taskRun) count(a cliArgs) error {
+	f, err := filterFrom(a)
+	if err != nil {
+		return err
+	}
+	f.Brief = true
+	tasks, err := r.ts.List(r.ctx, f)
+	if err != nil {
+		return err
+	}
+	if r.json {
+		return r.writeJSON(map[string]int{"count": len(tasks)})
+	}
+	_, err = fmt.Fprintln(r.out, len(tasks))
+	return err
+}
+
+func (r taskRun) ready(a cliArgs) error {
+	limit := 0
+	if v, ok := a.str("limit"); ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("%w: --limit %q", store.ErrInvalidInput, v)
+		}
+		limit = n
+	}
+	tasks, err := r.ts.Ready(r.ctx, limit)
+	if err != nil {
+		return err
+	}
+	return r.emitTasks(tasks)
+}
+
+// blocked lists non-closed tasks with a blocks edge to a non-closed task.
+func (r taskRun) blocked() error {
+	open, err := r.ts.NonClosed(r.ctx)
+	if err != nil {
+		return err
+	}
+	live := make(map[string]bool, len(open))
+	for _, t := range open {
+		live[t.ID] = true
+	}
+	var out []store.Task
+	for _, t := range open {
+		for _, d := range t.Dependencies {
+			if d.Type == store.DepBlocks && !d.IsExternal && live[d.DependsOn] {
+				out = append(out, t)
+				break
+			}
+		}
+	}
+	return r.emitTasks(out)
+}
+
+func (r taskRun) children(a cliArgs) error {
+	if len(a.pos) != 1 {
+		return errors.New("usage: children <id>")
+	}
+	tasks, err := r.ts.ListChildren(r.ctx, a.pos[0])
+	if err != nil {
+		return err
+	}
+	return r.emitTasks(tasks)
+}
+
+func createSpec() *flagSpec {
+	return newFlagSpec().
+		flag("title", true, "--title").
+		flag("type", true, "--type", "-t").
+		flag("priority", true, "--priority", "-p").
+		flag("description", true, "--description", "-d", "--desc").
+		flag("design", true, "--design").
+		flag("acceptance", true, "--acceptance").
+		flag("parent", true, "--parent").
+		flag("assignee", true, "--assignee", "-a").
+		flag("label", true, "--labels", "-l", "--label").
+		flag("deps", true, "--deps").
+		flag("defer", true, "--defer").
+		flag("repo", true, "--repo").
+		flag("prefix", true, "--prefix", "--id-prefix")
+}
+
+// create builds a TaskCreateInput: --repo adds repo:<key>; the ID prefix is
+// --prefix, else the repo key, else the [repos] key of the primary repo, else
+// the store's fallback.
+func (r taskRun) create(a cliArgs) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	title, _ := a.str("title")
+	if title == "" {
+		title = strings.Join(a.pos, " ")
+	} else if len(a.pos) > 0 {
+		return errors.New("create: give the title once (positional or --title)")
+	}
+	in := store.TaskCreateInput{Title: title, Priority: store.DefaultTaskPriority, Labels: a.list("label")}
+	in.Type, _ = a.str("type")
+	if v, ok := a.str("priority"); ok {
+		p, err := parsePriority(v)
+		if err != nil {
+			return err
+		}
+		in.Priority = p
+	}
+	in.Description, _ = a.str("description")
+	in.Design, _ = a.str("design")
+	in.AcceptanceCriteria, _ = a.str("acceptance")
+	in.Parent, _ = a.str("parent")
+	in.Assignee, _ = a.str("assignee")
+	if v, ok := a.str("defer"); ok && strings.TrimSpace(v) != "" {
+		t, err := parseDeferTime(v)
+		if err != nil {
+			return err
+		}
+		in.DeferUntil = &t
+	}
+	for _, d := range a.list("deps") {
+		kind, target, found := strings.Cut(d, ":")
+		switch {
+		case !found:
+			in.BlockedBy = append(in.BlockedBy, d)
+		case kind == "blocked-by" || kind == "blocks-on":
+			in.BlockedBy = append(in.BlockedBy, target)
+		case kind == "external":
+			in.BlockedBy = append(in.BlockedBy, d)
+		default:
+			return fmt.Errorf("%w: --deps %q (want <id> or blocked-by:<id>)", store.ErrInvalidInput, d)
+		}
+	}
+	if repo, ok := a.str("repo"); ok {
+		repo = strings.TrimSpace(repo)
+		if repo == "" {
+			return fmt.Errorf("%w: --repo needs a [repos] key", store.ErrInvalidInput)
+		}
+		if len(r.cfg.Repos) > 0 {
+			if _, known := r.cfg.Repos[repo]; !known {
+				return fmt.Errorf("%w: --repo %q is not a configured [repos] key", store.ErrInvalidInput, repo)
+			}
+		}
+		if existing := postgres.RepoKeyFromLabels(in.Labels); existing != "" && existing != repo {
+			return fmt.Errorf("%w: --repo %q conflicts with label repo:%s", store.ErrInvalidInput, repo, existing)
+		}
+		if !slices.Contains(in.Labels, repoLabel+repo) {
+			in.Labels = append(in.Labels, repoLabel+repo)
+		}
+	}
+	in.IDPrefix, _ = a.str("prefix")
+	if in.IDPrefix == "" && postgres.RepoKeyFromLabels(in.Labels) == "" {
+		in.IDPrefix = defaultRepoKey(r.cfg)
+	}
+	t, err := r.ts.Create(r.ctx, in)
+	if err != nil {
+		return err
+	}
+	return r.emitTask(t, "create")
+}
+
+func updateSpec() *flagSpec {
+	return newFlagSpec().
+		flag("claim", false, "--claim").
+		flag("status", true, "--status", "-s").
+		flag("title", true, "--title").
+		flag("description", true, "--description", "-d", "--desc").
+		flag("design", true, "--design").
+		flag("acceptance", true, "--acceptance").
+		flag("priority", true, "--priority", "-p").
+		flag("type", true, "--type", "-t").
+		flag("assignee", true, "--assignee", "-a").
+		flag("parent", true, "--parent").
+		flag("defer", true, "--defer").
+		flag("add-label", true, "--add-label").
+		flag("remove-label", true, "--remove-label").
+		flag("append-notes", true, "--append-notes")
+}
+
+func (r taskRun) update(a cliArgs) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if len(a.pos) != 1 {
+		return errors.New("usage: update <id> [--claim] [--status S] [--title T] [-d D] [-p N] [-t TYPE] [--assignee A] [--parent P] [--defer T] [--add-label L] [--remove-label L] [--append-notes N]")
+	}
+	id := a.pos[0]
+	if a.bools["claim"] {
+		if err := r.ts.Claim(r.ctx, id, r.actor); err != nil {
+			return err
+		}
+	}
+	var in store.TaskUpdateInput
+	str := func(name string) *string {
+		if v, ok := a.str(name); ok {
+			return &v
+		}
+		return nil
+	}
+	in.Status, in.Title, in.Description = str("status"), str("title"), str("description")
+	in.Design, in.AcceptanceCriteria, in.Type = str("design"), str("acceptance"), str("type")
+	in.Assignee, in.Parent = str("assignee"), str("parent")
+	if in.Status != nil && strings.TrimSpace(*in.Status) == store.StatusClosed {
+		return closeRefusal("update --status closed")
+	}
+	if v, ok := a.str("priority"); ok {
+		p, err := parsePriority(v)
+		if err != nil {
+			return err
+		}
+		in.Priority = &p
+	}
+	if v, ok := a.str("defer"); ok {
+		if strings.TrimSpace(v) == "" {
+			in.ClearDefer = true
+		} else {
+			t, err := parseDeferTime(v)
+			if err != nil {
+				return err
+			}
+			in.DeferUntil = &t
+		}
+	}
+	t, err := r.ts.Update(r.ctx, id, in)
+	if err != nil {
+		return explainClose(err)
+	}
+	for _, l := range a.list("add-label") {
+		if err := r.ts.SetLabel(r.ctx, id, l, true); err != nil {
+			return err
+		}
+	}
+	for _, l := range a.list("remove-label") {
+		if err := r.ts.SetLabel(r.ctx, id, l, false); err != nil {
+			return err
+		}
+	}
+	if v, ok := a.str("append-notes"); ok {
+		if _, err := r.ts.AddNote(r.ctx, id, r.actor, v); err != nil {
+			return err
+		}
+	}
+	if a.has("add-label") || a.has("remove-label") || a.has("append-notes") {
+		if t, err = r.ts.Get(r.ctx, id); err != nil {
+			return err
+		}
+	}
+	return r.emitTask(t, "update")
+}
+
+func (r taskRun) claim(a cliArgs) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if len(a.pos) != 1 {
+		return errors.New("usage: claim <id>")
+	}
+	if err := r.ts.Claim(r.ctx, a.pos[0], r.actor); err != nil {
+		return err
+	}
+	return r.ok("Claimed %s as %s", a.pos[0], r.actor)
+}
+
+func (r taskRun) unclaim(a cliArgs) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if len(a.pos) != 1 {
+		return errors.New("usage: unclaim <id>")
+	}
+	if err := r.ts.Unclaim(r.ctx, a.pos[0]); err != nil {
+		return err
+	}
+	return r.ok("Released %s", a.pos[0])
+}
+
+func (r taskRun) assign(a cliArgs) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if len(a.pos) != 2 {
+		return errors.New("usage: assign <id> <assignee>")
+	}
+	who := a.pos[1]
+	t, err := r.ts.Update(r.ctx, a.pos[0], store.TaskUpdateInput{Assignee: &who})
+	if err != nil {
+		return err
+	}
+	return r.emitTask(t, "update")
+}
+
+func (r taskRun) setStatus(a cliArgs) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if len(a.pos) != 2 {
+		return errors.New("usage: status <id> <open|in_progress|blocked|needs_me|paused>")
+	}
+	if strings.TrimSpace(a.pos[1]) == store.StatusClosed {
+		return closeRefusal("status closed")
+	}
+	if err := r.ts.SetStatus(r.ctx, a.pos[0], a.pos[1]); err != nil {
+		return explainClose(err)
+	}
+	return r.ok("%s is %s", a.pos[0], a.pos[1])
+}
+
+func (r taskRun) reopen(a cliArgs) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if len(a.pos) != 1 {
+		return errors.New("usage: reopen <id> [--reason R]")
+	}
+	reason, _ := a.str("reason")
+	if err := r.ts.Reopen(r.ctx, a.pos[0], r.actor, reason); err != nil {
+		return err
+	}
+	return r.ok("Reopened %s", a.pos[0])
+}
+
+func (r taskRun) note(a cliArgs) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if len(a.pos) < 2 {
+		return errors.New("usage: note <id> <text>")
+	}
+	n, err := r.ts.AddNote(r.ctx, a.pos[0], r.actor, strings.Join(a.pos[1:], " "))
+	if err != nil {
+		return err
+	}
+	if r.json {
+		return r.writeJSON(n)
+	}
+	_, err = fmt.Fprintf(r.out, "✓ Added note to %s\n", a.pos[0])
+	return err
+}
+
+func (r taskRun) label(a cliArgs) error {
+	if len(a.pos) < 1 {
+		return errors.New("usage: label add|remove <id> <label>...")
+	}
+	sub, rest := a.pos[0], a.pos[1:]
+	switch sub {
+	case "add", "remove":
+	case "list":
+		if len(rest) != 1 {
+			return errors.New("usage: label list <id>")
+		}
+		t, err := r.ts.Get(r.ctx, rest[0])
+		if err != nil {
+			return err
+		}
+		if r.json {
+			labels := t.Labels
+			if labels == nil {
+				labels = []string{}
+			}
+			return r.writeJSON(labels)
+		}
+		for _, l := range t.Labels {
+			fmt.Fprintln(r.out, l)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown label command %q (add|remove|list)", sub)
+	}
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if len(rest) < 2 {
+		return fmt.Errorf("usage: label %s <id> <label>...", sub)
+	}
+	for _, l := range rest[1:] {
+		if err := r.ts.SetLabel(r.ctx, rest[0], l, sub == "add"); err != nil {
+			return err
+		}
+	}
+	verb := "Added"
+	if sub == "remove" {
+		verb = "Removed"
+	}
+	return r.ok("%s %s on %s", verb, strings.Join(rest[1:], ", "), rest[0])
+}
+
+func (r taskRun) dep(a cliArgs) error {
+	if len(a.pos) != 3 || (a.pos[0] != "add" && a.pos[0] != "remove" && a.pos[0] != "rm") {
+		return errors.New("usage: dep add|remove <id> <depends-on> [--type blocks|parent-child|related|discovered-from]")
+	}
+	if err := r.writable(); err != nil {
+		return err
+	}
+	depType, _ := a.str("type")
+	if a.pos[0] == "add" {
+		if err := r.ts.AddDep(r.ctx, a.pos[1], a.pos[2], depType); err != nil {
+			return err
+		}
+		return r.ok("Added dependency: %s depends on %s", a.pos[1], a.pos[2])
+	}
+	if err := r.ts.RemoveDep(r.ctx, a.pos[1], a.pos[2], depType); err != nil {
+		return err
+	}
+	return r.ok("Removed dependency: %s no longer depends on %s", a.pos[1], a.pos[2])
+}
+
+// prime renders the session-start task workflow and every memory.
+func (r taskRun) prime(cmd string) error {
+	mems, err := r.ts.ListMemories(r.ctx)
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	b.WriteString("# Task workflow\n\n")
+	fmt.Fprintf(&b, "- Read: `%s show <id>`, `%s ready`, `%s list`, `%s search <text>`.\n", cmd, cmd, cmd, cmd)
+	fmt.Fprintf(&b, "- Write: `%s create \"<title>\"`, `%s update <id> --claim`, `%s note <id> \"<text>\"`, `%s label add <id> <label>`, `%s dep add <id> <blocker>`.\n", cmd, cmd, cmd, cmd, cmd)
+	b.WriteString("- Close only through the guarded gate: `quartermaster close <id> --by <you> --reason \"<what shipped>\"`.\n")
+	if len(mems) > 0 {
+		b.WriteString("\n## Memories\n")
+		for _, m := range mems {
+			fmt.Fprintf(&b, "\n### %s\n%s\n", m.Key, m.Value)
+		}
+	}
+	_, err = io.WriteString(r.out, b.String())
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// quartermaster task
+// ---------------------------------------------------------------------------
+
+const taskUsage = `usage:
+  quartermaster task list [--status S,...] [--all] [--label L,...] [--assignee A] [--parent ID] [--limit N] [--json]
+  quartermaster task ready [--limit N] [--json]
+  quartermaster task search <text> [list filters] [--json]
+  quartermaster task show <id>... [--json]
+  quartermaster task children <id> [--json]
+  quartermaster task blocked|count [list filters] [--json]
+  quartermaster task create <title> [-t TYPE] [-p N] [-d TEXT] [--design T] [--acceptance T]
+                            [--parent ID] [--assignee A] [-l L,...] [--deps ID,...] [--defer T]
+                            [--repo KEY] [--prefix P] [--json]
+  quartermaster task update <id> [--claim] [--status S] [--title T] [-d T] [-p N] [-t TYPE]
+                            [--assignee A] [--parent ID] [--defer T] [--add-label L] [--remove-label L] [--json]
+  quartermaster task claim|unclaim <id>
+  quartermaster task status <id> <open|in_progress|blocked|needs_me|paused>
+  quartermaster task reopen <id> [--reason R]
+  quartermaster task note <id> <text>
+  quartermaster task label add|remove|list <id> [<label>...]
+  quartermaster task dep add|remove <id> <depends-on> [--type T]
+  quartermaster task prime
+
+The backend is QUARTERMASTER_STORE (legacy, the default, or postgres); the
+Postgres store is the local cluster from ` + "`quartermaster store init`" + `, reached as
+qm_worker. New Postgres task IDs are <prefix>-<short-id>, the prefix taken from
+--prefix, the --repo / repo:<key> label, the primary repo's [repos] key, or "t";
+same-repo children are <parent>.<N>. Tasks never close here: use
+` + "`quartermaster close <id> --by <you> --reason ...`" + `.
+`
+
+func taskSpecFor(verb string) *flagSpec {
+	var s *flagSpec
+	switch verb {
+	case "list", "search", "count", "blocked":
+		s = filterSpec()
+	case "ready":
+		s = newFlagSpec().flag("limit", true, "--limit", "-n")
+	case "create":
+		s = createSpec()
+	case "update":
+		s = updateSpec()
+	case "reopen":
+		s = newFlagSpec().flag("reason", true, "--reason", "-r")
+	case "dep":
+		s = newFlagSpec().flag("type", true, "--type", "-t")
+	default:
+		s = newFlagSpec()
+	}
+	return s.flag("json", false, "--json").flag("actor", true, "--actor")
+}
+
+func taskCmd(e taskEnv, args []string) error {
+	e = e.withDefaults()
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		_, err := io.WriteString(e.Stdout, taskUsage)
+		return err
+	}
+	verb := args[0]
+	switch verb {
+	case "close":
+		return closeRefusal("quartermaster task close")
+	case "list", "ready", "search", "show", "children", "blocked", "count", "create", "update",
+		"claim", "unclaim", "status", "reopen", "note", "label", "dep", "prime":
+	default:
+		return fmt.Errorf("unknown task command %q\n%s", verb, taskUsage)
+	}
+	a, err := parseCLIArgs(args[1:], taskSpecFor(verb))
+	if err != nil {
+		return fmt.Errorf("task %s: %w", verb, err)
+	}
+	backend, err := e.Backend()
+	if err != nil {
+		return err
+	}
+	actorFlag, _ := a.str("actor")
+	actor := e.actor(actorFlag)
+	ts, release, err := e.Open(e.Ctx, backend, actor)
+	if err != nil {
+		return err
+	}
+	defer release()
+	r := taskRun{ctx: e.Ctx, ts: ts, out: e.Stdout, json: a.bools["json"], actor: actor, cfg: e.Cfg}
+	switch verb {
+	case "list":
+		return r.list(a, "")
+	case "search":
+		if len(a.pos) == 0 {
+			return errors.New("usage: quartermaster task search <text>")
+		}
+		q := strings.Join(a.pos, " ")
+		a.pos = nil
+		return r.list(a, q)
+	case "ready":
+		return r.ready(a)
+	case "show":
+		return r.show(a)
+	case "children":
+		return r.children(a)
+	case "blocked":
+		return r.blocked()
+	case "count":
+		return r.count(a)
+	case "create":
+		return r.create(a)
+	case "update":
+		return r.update(a)
+	case "claim":
+		return r.claim(a)
+	case "unclaim":
+		return r.unclaim(a)
+	case "status":
+		return r.setStatus(a)
+	case "reopen":
+		return r.reopen(a)
+	case "note":
+		return r.note(a)
+	case "label":
+		return r.label(a)
+	case "dep":
+		return r.dep(a)
+	case "prime":
+		return r.prime("quartermaster task")
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// quartermaster memory get|set|list|delete
+// ---------------------------------------------------------------------------
+
+const memoryUsage = "usage: quartermaster memory get <key> | set <key> <value> | list | delete <key> [--json]"
+
+// memoryCLI is `quartermaster memory`. Under the legacy backend it is the
+// read-only memoryCmd (writes stay in bd); under the Postgres store it reads
+// and writes qm_core.memories as qm_worker.
+func memoryCLI(cfg Config, e taskEnv, pos []string, asJSON bool) error {
+	e = e.withDefaults()
+	backend, err := e.Backend()
+	if err != nil {
+		return err
+	}
+	if backend == storeBackendLegacy {
+		return memoryCmd(cfg.readBeads().Recall, pos, asJSON, e.Stdout)
+	}
+	if len(pos) == 0 {
+		return errors.New(memoryUsage)
+	}
+	actor := e.actor("")
+	ts, release, err := e.Open(e.Ctx, backend, actor)
+	if err != nil {
+		return err
+	}
+	defer release()
+	r := taskRun{ctx: e.Ctx, ts: ts, out: e.Stdout, json: asJSON, actor: actor, cfg: cfg}
+	switch pos[0] {
+	case "get":
+		if len(pos) != 2 {
+			return errors.New(memoryUsage)
+		}
+		return memoryCmd(func(k string) (string, error) { return ts.RecallMemory(e.Ctx, k) }, pos, asJSON, e.Stdout)
+	case "set":
+		if len(pos) < 3 {
+			return errors.New(memoryUsage)
+		}
+		return r.remember(pos[1], strings.Join(pos[2:], " "))
+	case "list":
+		if len(pos) != 1 {
+			return errors.New(memoryUsage)
+		}
+		return r.memories()
+	case "delete":
+		if len(pos) != 2 {
+			return errors.New(memoryUsage)
+		}
+		return r.forget(pos[1])
+	}
+	return fmt.Errorf("unknown memory command %q\n%s", pos[0], memoryUsage)
+}
+
+func (r taskRun) remember(key, value string) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if err := r.ts.RememberMemory(r.ctx, key, value, r.actor); err != nil {
+		return err
+	}
+	if r.json {
+		return r.writeJSON(memoryOutput{Key: strings.TrimSpace(key), Value: strings.TrimSpace(value)})
+	}
+	_, err := fmt.Fprintf(r.out, "✓ Remembered %s\n", strings.TrimSpace(key))
+	return err
+}
+
+func (r taskRun) memories() error {
+	mems, err := r.ts.ListMemories(r.ctx)
+	if err != nil {
+		return err
+	}
+	if r.json {
+		out := make([]memoryOutput, 0, len(mems))
+		for _, m := range mems {
+			out = append(out, memoryOutput{Key: m.Key, Value: m.Value})
+		}
+		return r.writeJSON(out)
+	}
+	for _, m := range mems {
+		if _, err := fmt.Fprintf(r.out, "%s: %s\n", m.Key, m.Value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r taskRun) forget(key string) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if err := r.ts.DeleteMemory(r.ctx, key); err != nil {
+		return err
+	}
+	return r.ok("Forgot %s", strings.TrimSpace(key))
+}

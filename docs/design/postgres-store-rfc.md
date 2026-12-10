@@ -599,6 +599,28 @@ string blob. A deterministic compatibility projection
 (`string_agg(body, E'\n' ORDER BY seq)`) preserves exact `Bead.Notes` shape for
 existing parsers and the `bd` compatibility shim.
 
+**Addendum (Option 1): repo-prefixed immutable task IDs.** Tasks created in
+the Postgres store (`quartermaster task create`, `bd-compat create`) get an
+immutable generated ID:
+
+- Top-level tasks are `<prefix>-<short-id>` (five base-36 characters). The
+  prefix is the caller's `TaskCreateInput.IDPrefix` (`--prefix`), else the
+  task's unique `[repos]` key (`--repo <key>` or a `repo:<key>` label), else
+  the `[repos]` key naming the primary repo, else `t`. It is never a raw
+  repository basename, so two owners with same-named repositories stay
+  distinct through their `[repos]` keys.
+- Prefixes normalize to lowercase `[a-z0-9-]`, start with an ASCII letter, and
+  are capped at 24 bytes, so every generated ID is a valid agent name.
+- A child in its parent's repo (no repo, which inherits the parent's
+  `repo:<key>` label, or the same one) is `<parent>.<N>`. A child naming a
+  different repo gets its own `<child-prefix>-<short-id>`; `parent_id` and the
+  `parent-child` edge still point at the parent.
+- The prefix is human context only and is never parsed back out of an ID:
+  routing reads the explicit `repo:<key>` label. The `PRIMARY KEY` guarantees
+  global uniqueness; a collision retries with a fresh ID.
+- Imported legacy tasks keep their IDs verbatim. Display keys, ID aliases,
+  and renames are out of scope.
+
 ### 3.3 Normalized `wait_authority` schema (`qm_auth`)
 
 Replaces `beads_authority.go`'s monolithic `wait_authority_state.state_json`

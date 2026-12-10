@@ -252,6 +252,54 @@ type TaskCreateInput struct {
 	BlockedBy          []string
 	DeferUntil         *time.Time
 	TaskKind           string
+	// IDPrefix optionally sets the human-context prefix of a generated
+	// <prefix>-<short-id> task ID (normalized with NormalizeTaskIDPrefix).
+	// Backends that generate IDs fall back to the task's repo:<key> label and
+	// then FallbackTaskIDPrefix. The prefix is never parsed back out of an ID
+	// for routing; routing reads explicit repo:<key> metadata.
+	IDPrefix string
+}
+
+const (
+	// FallbackTaskIDPrefix prefixes generated IDs of tasks with no repo.
+	FallbackTaskIDPrefix = "t"
+	// MaxTaskIDPrefixLen bounds a normalized ID prefix so a generated
+	// <prefix>-<short-id> stays a valid 32-byte agent name.
+	MaxTaskIDPrefixLen = 24
+)
+
+// NormalizeTaskIDPrefix lowercases raw and maps it onto [a-z0-9-]: every
+// other byte becomes '-', runs of '-' collapse, leading bytes before the first
+// ASCII letter and trailing '-' are dropped, and the result is truncated to
+// MaxTaskIDPrefixLen. It returns "" when nothing usable remains, so callers
+// can fall back (for example to FallbackTaskIDPrefix).
+func NormalizeTaskIDPrefix(raw string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(raw) {
+		switch {
+		case r >= 'a' && r <= 'z':
+			b.WriteRune(r)
+			dash = false
+		case r >= '0' && r <= '9':
+			if b.Len() == 0 {
+				continue // must start with a letter
+			}
+			b.WriteRune(r)
+			dash = false
+		default:
+			if b.Len() == 0 || dash {
+				continue
+			}
+			b.WriteByte('-')
+			dash = true
+		}
+	}
+	out := b.String()
+	if len(out) > MaxTaskIDPrefixLen {
+		out = out[:MaxTaskIDPrefixLen]
+	}
+	return strings.TrimRight(out, "-")
 }
 
 // TaskUpdateInput carries partial updates for an existing non-closed task.
