@@ -169,7 +169,10 @@ func openTaskStore(ctx context.Context, cfg Config, getenv func(string) string, 
 		if err != nil {
 			return nil, nil, err
 		}
-		ts, err := postgres.NewTaskStore(db, postgres.TaskStoreOptions{Actor: actor})
+		ts, err := postgres.NewTaskStore(db, postgres.TaskStoreOptions{
+			Actor:          actor,
+			DefaultRepoKey: defaultRepoKey(cfg),
+		})
 		if err != nil {
 			db.Close()
 			return nil, nil, err
@@ -303,14 +306,36 @@ func parsePriority(raw string) (int, error) {
 	return n, nil
 }
 
-func parseDeferTime(raw string) (time.Time, error) {
+// isTaskStoreInvocation reports whether argv invokes `task`, `bd-compat`, or
+// `memory` on the Postgres store, all of which operate without a configured
+// primary repo.
+func isTaskStoreInvocation(args []string, getenv func(string) string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "task", "bd-compat":
+		return true
+	case "memory":
+		backend, err := storeBackend(getenv)
+		return err != nil || backend == storeBackendPG
+	default:
+		return false
+	}
+}
+
+func parseTimeFlag(what, raw string) (time.Time, error) {
 	raw = strings.TrimSpace(raw)
-	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04", "2006-01-02"} {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04", "2006-01-02"} {
 		if t, err := time.Parse(layout, raw); err == nil {
 			return t.UTC(), nil
 		}
 	}
-	return time.Time{}, fmt.Errorf("%w: defer time %q (want RFC3339 or YYYY-MM-DD)", store.ErrInvalidInput, raw)
+	return time.Time{}, fmt.Errorf("%w: %s %q (want RFC3339 or YYYY-MM-DD)", store.ErrInvalidInput, what, raw)
+}
+
+func parseDeferTime(raw string) (time.Time, error) {
+	return parseTimeFlag("defer time", raw)
 }
 
 // ---------------------------------------------------------------------------
@@ -437,20 +462,47 @@ func filterSpec() *flagSpec {
 		flag("label", true, "--label", "-l", "--labels").
 		flag("assignee", true, "--assignee", "-a").
 		flag("parent", true, "--parent").
+		flag("closed-after", true, "--closed-after").
+		flag("brief", false, "--brief").
 		flag("limit", true, "--limit", "-n")
 }
 
 func filterFrom(a cliArgs) (store.TaskFilter, error) {
 	f := store.TaskFilter{
-		Statuses:      a.list("status"),
 		Labels:        a.list("label"),
 		IncludeClosed: a.bools["all"],
+		Brief:         a.bools["brief"],
 	}
-	if slices.Contains(f.Statuses, "all") {
+	var (
+		statuses []string
+		sawAll   bool
+	)
+	for _, st := range a.list("status") {
+		if st == "all" {
+			sawAll = true
+			continue
+		}
+		if !store.IsValidTaskStatus(st) {
+			return f, fmt.Errorf("%w: invalid task status %q", store.ErrInvalidInput, st)
+		}
+		if !slices.Contains(statuses, st) {
+			statuses = append(statuses, st)
+		}
+	}
+	if sawAll {
 		f.Statuses, f.IncludeClosed = nil, true
+	} else {
+		f.Statuses = statuses
 	}
 	f.Assignee, _ = a.str("assignee")
 	f.ParentID, _ = a.str("parent")
+	if v, ok := a.str("closed-after"); ok {
+		t, err := parseTimeFlag("closed-after time", v)
+		if err != nil {
+			return f, err
+		}
+		f.ClosedAfter = t
+	}
 	if v, ok := a.str("limit"); ok {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 {
@@ -469,6 +521,9 @@ func (r taskRun) show(a cliArgs) error {
 	for _, id := range a.pos {
 		t, err := r.ts.Get(r.ctx, id)
 		if err != nil {
+			if r.bd && r.json && errors.Is(err, store.ErrTaskNotFound) {
+				_ = r.writeJSON(map[string]any{"error": fmt.Sprintf("no issues found matching %s", id)})
+			}
 			return err
 		}
 		tasks = append(tasks, t)
@@ -537,23 +592,51 @@ func (r taskRun) ready(a cliArgs) error {
 	return r.emitTasks(tasks)
 }
 
-// blocked lists non-closed tasks with a blocks edge to a non-closed task.
-func (r taskRun) blocked() error {
-	open, err := r.ts.NonClosed(r.ctx)
+// blocked lists tasks matching the filter that have a blocks edge to a
+// non-closed task. Without --status or --all, only non-closed tasks are
+// considered; --limit caps the blocked results after filtering.
+func (r taskRun) blocked(a cliArgs) error {
+	f, err := filterFrom(a)
 	if err != nil {
 		return err
+	}
+	limit := f.Limit
+	f.Limit = 0
+	var candidates, open []store.Task
+	if len(f.Statuses) == 0 && !f.IncludeClosed && len(f.Labels) == 0 &&
+		f.Assignee == "" && f.ParentID == "" && f.ClosedAfter.IsZero() && !f.Brief {
+		open, err = r.ts.NonClosed(r.ctx)
+		if err != nil {
+			return err
+		}
+		candidates = open
+	} else {
+		candidates, err = r.ts.List(r.ctx, f)
+		if err != nil {
+			return err
+		}
+		if len(candidates) == 0 {
+			return r.emitTasks(nil)
+		}
+		open, err = r.ts.NonClosed(r.ctx)
+		if err != nil {
+			return err
+		}
 	}
 	live := make(map[string]bool, len(open))
 	for _, t := range open {
 		live[t.ID] = true
 	}
 	var out []store.Task
-	for _, t := range open {
+	for _, t := range candidates {
 		for _, d := range t.Dependencies {
 			if d.Type == store.DepBlocks && !d.IsExternal && live[d.DependsOn] {
 				out = append(out, t)
 				break
 			}
+		}
+		if limit > 0 && len(out) == limit {
+			break
 		}
 	}
 	return r.emitTasks(out)
@@ -687,11 +770,9 @@ func (r taskRun) update(a cliArgs) error {
 	if len(a.pos) != 1 {
 		return errors.New("usage: update <id> [--claim] [--status S] [--title T] [-d D] [-p N] [-t TYPE] [--assignee A] [--parent P] [--defer T] [--add-label L] [--remove-label L] [--append-notes N]")
 	}
-	id := a.pos[0]
-	if a.bools["claim"] {
-		if err := r.ts.Claim(r.ctx, id, r.actor); err != nil {
-			return err
-		}
+	id := strings.TrimSpace(a.pos[0])
+	if !store.ValidTaskID(id) {
+		return fmt.Errorf("%w: invalid task id %q", store.ErrInvalidInput, a.pos[0])
 	}
 	var in store.TaskUpdateInput
 	str := func(name string) *string {
@@ -703,8 +784,31 @@ func (r taskRun) update(a cliArgs) error {
 	in.Status, in.Title, in.Description = str("status"), str("title"), str("description")
 	in.Design, in.AcceptanceCriteria, in.Type = str("design"), str("acceptance"), str("type")
 	in.Assignee, in.Parent = str("assignee"), str("parent")
-	if in.Status != nil && strings.TrimSpace(*in.Status) == store.StatusClosed {
-		return closeRefusal("update --status closed")
+	if in.Status != nil {
+		st := strings.TrimSpace(*in.Status)
+		if st == store.StatusClosed {
+			return closeRefusal("update --status closed")
+		}
+		if !store.IsValidTaskStatus(st) {
+			return fmt.Errorf("%w: invalid task status %q", store.ErrInvalidInput, st)
+		}
+		in.Status = &st
+	}
+	if in.Title != nil && strings.TrimSpace(*in.Title) == "" {
+		return fmt.Errorf("%w: task title cannot be empty", store.ErrInvalidInput)
+	}
+	if in.Type != nil && strings.TrimSpace(*in.Type) == "" {
+		return fmt.Errorf("%w: issue type cannot be empty", store.ErrInvalidInput)
+	}
+	if in.Parent != nil {
+		p := strings.TrimSpace(*in.Parent)
+		if p == id {
+			return fmt.Errorf("%w: task %s cannot be its own parent", store.ErrInvalidInput, id)
+		}
+		if p != "" && !store.ValidTaskID(p) {
+			return fmt.Errorf("%w: invalid parent task id %q", store.ErrInvalidInput, p)
+		}
+		in.Parent = &p
 	}
 	if v, ok := a.str("priority"); ok {
 		p, err := parsePriority(v)
@@ -724,26 +828,47 @@ func (r taskRun) update(a cliArgs) error {
 			in.DeferUntil = &t
 		}
 	}
+	addLabels := a.list("add-label")
+	removeLabels := a.list("remove-label")
+	for _, l := range append(slices.Clone(addLabels), removeLabels...) {
+		if strings.ContainsAny(l, "\n\r\x00") {
+			return fmt.Errorf("%w: invalid label %q", store.ErrInvalidInput, l)
+		}
+	}
+	appendNote, hasNote := a.str("append-notes")
+	if hasNote {
+		if strings.TrimSpace(appendNote) == "" {
+			return fmt.Errorf("%w: note body is required", store.ErrInvalidInput)
+		}
+		if strings.ContainsRune(appendNote, 0) {
+			return fmt.Errorf("%w: note body contains NUL", store.ErrInvalidInput)
+		}
+	}
+	if a.bools["claim"] {
+		if err := r.ts.Claim(r.ctx, id, r.actor); err != nil {
+			return err
+		}
+	}
 	t, err := r.ts.Update(r.ctx, id, in)
 	if err != nil {
 		return explainClose(err)
 	}
-	for _, l := range a.list("add-label") {
+	for _, l := range addLabels {
 		if err := r.ts.SetLabel(r.ctx, id, l, true); err != nil {
 			return err
 		}
 	}
-	for _, l := range a.list("remove-label") {
+	for _, l := range removeLabels {
 		if err := r.ts.SetLabel(r.ctx, id, l, false); err != nil {
 			return err
 		}
 	}
-	if v, ok := a.str("append-notes"); ok {
-		if _, err := r.ts.AddNote(r.ctx, id, r.actor, v); err != nil {
+	if hasNote {
+		if _, err := r.ts.AddNote(r.ctx, id, r.actor, appendNote); err != nil {
 			return err
 		}
 	}
-	if a.has("add-label") || a.has("remove-label") || a.has("append-notes") {
+	if len(addLabels) > 0 || len(removeLabels) > 0 || hasNote {
 		if t, err = r.ts.Get(r.ctx, id); err != nil {
 			return err
 		}
@@ -933,7 +1058,7 @@ func (r taskRun) prime(cmd string) error {
 // ---------------------------------------------------------------------------
 
 const taskUsage = `usage:
-  quartermaster task list [--status S,...] [--all] [--label L,...] [--assignee A] [--parent ID] [--limit N] [--json]
+  quartermaster task list [--status S,...] [--all] [--label L,...] [--assignee A] [--parent ID] [--closed-after T] [--brief] [--limit N] [--json]
   quartermaster task ready [--limit N] [--json]
   quartermaster task search <text> [list filters] [--json]
   quartermaster task show <id>... [--json]
@@ -1029,7 +1154,7 @@ func taskCmd(e taskEnv, args []string) error {
 	case "children":
 		return r.children(a)
 	case "blocked":
-		return r.blocked()
+		return r.blocked(a)
 	case "count":
 		return r.count(a)
 	case "create":

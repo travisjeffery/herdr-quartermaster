@@ -76,10 +76,46 @@ func closeAsAuthority(t *testing.T, ctx context.Context, authDB *DB, id string) 
 
 var shortIDSuffix = `-[0-9a-z]{5}$`
 
-func TestPostgresTaskStoreRepoPrefixedIDs(t *testing.T) {
-	t.Parallel()
+func resetTaskTables(t *testing.T, ctx context.Context, adminDB *DB) {
+	t.Helper()
+	if _, err := adminDB.Pool().Exec(ctx, `TRUNCATE qm_auth.close_proofs, qm_core.task_dependencies, qm_core.task_labels, qm_core.task_notes, qm_core.tasks, qm_core.memories CASCADE`); err != nil {
+		t.Fatalf("truncate task tables: %v", err)
+	}
+}
+
+// TestPostgresTaskStore shares one ephemeral Postgres cluster across subtests
+// so the task store tests do not contend with migrate_test.go's parallel initdb
+// clusters during full `go test -race -count=1 ./...` runs.
+func TestPostgresTaskStore(t *testing.T) {
 	pg := startEphemeralPG(t, pgClusterOpts{})
 	pg.migrateAndSeedIdentity(t)
+	adminDB := pg.openAdmin(t)
+	reset := func(t *testing.T) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		resetTaskTables(t, ctx, adminDB)
+	}
+
+	t.Run("RepoPrefixedIDs", func(t *testing.T) {
+		reset(t)
+		testPostgresTaskStoreRepoPrefixedIDs(t, pg)
+	})
+	t.Run("IDCollisionRetry", func(t *testing.T) {
+		reset(t)
+		testPostgresTaskStoreIDCollisionRetry(t, pg)
+	})
+	t.Run("RoundTripNotesLabelsDepsMemories", func(t *testing.T) {
+		reset(t)
+		testPostgresTaskStoreRoundTripNotesLabelsDepsMemories(t, pg)
+	})
+	t.Run("WorkerCloseGuard", func(t *testing.T) {
+		reset(t)
+		testPostgresTaskStoreWorkerCloseGuard(t, pg)
+	})
+}
+
+func testPostgresTaskStoreRepoPrefixedIDs(t *testing.T, pg *ephemeralPG) {
 	ts := newTaskStoreAs(t, pg, RoleWorker, "worker-a")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -157,6 +193,42 @@ func TestPostgresTaskStoreRepoPrefixedIDs(t *testing.T) {
 		t.Fatalf("repo-less child = %q labels %v", rc.ID, rc.Labels)
 	}
 
+	// Primary-repo parent (no repo: label, prefix from DefaultRepoKey): a child
+	// explicitly naming the primary repo still gets a dotted ID, while a child
+	// naming a different repo gets that repo's prefix.
+	primaryTS := newTaskStoreAs(t, pg, RoleWorker, "worker-a", func(o *TaskStoreOptions) {
+		o.DefaultRepoKey = "main-ws"
+	})
+	primaryParent, err := primaryTS.Create(ctx, store.TaskCreateInput{Title: "Primary parent"})
+	if err != nil {
+		t.Fatalf("Create primary parent: %v", err)
+	}
+	if !regexp.MustCompile(`^main-ws`+shortIDSuffix).MatchString(primaryParent.ID) || RepoKeyFromLabels(primaryParent.Labels) != "" {
+		t.Fatalf("primary parent = %q labels %v", primaryParent.ID, primaryParent.Labels)
+	}
+	samePrimaryChild, err := primaryTS.Create(ctx, store.TaskCreateInput{
+		Title:  "Explicit primary child",
+		Parent: primaryParent.ID,
+		Labels: []string{"repo:main-ws"},
+	})
+	if err != nil {
+		t.Fatalf("Create explicit primary child: %v", err)
+	}
+	if samePrimaryChild.ID != primaryParent.ID+".1" {
+		t.Fatalf("explicit primary child id = %q, want %s.1", samePrimaryChild.ID, primaryParent.ID)
+	}
+	otherRepoChild, err := primaryTS.Create(ctx, store.TaskCreateInput{
+		Title:  "Cross repo child of primary",
+		Parent: primaryParent.ID,
+		Labels: []string{"repo:org-b-widgets"},
+	})
+	if err != nil {
+		t.Fatalf("Create cross repo child of primary: %v", err)
+	}
+	if !regexp.MustCompile(`^org-b-widgets` + shortIDSuffix).MatchString(otherRepoChild.ID) {
+		t.Fatalf("cross repo child of primary id = %q, want org-b-widgets-<short>", otherRepoChild.ID)
+	}
+
 	// The parent filter runs in SQL (parent_id or parent-child edge), including cross-repo children.
 	kids, err := ts.ListChildren(ctx, orgA.ID)
 	if err != nil {
@@ -183,10 +255,7 @@ func TestPostgresTaskStoreRepoPrefixedIDs(t *testing.T) {
 	}
 }
 
-func TestPostgresTaskStoreIDCollisionRetry(t *testing.T) {
-	t.Parallel()
-	pg := startEphemeralPG(t, pgClusterOpts{})
-	pg.migrateAndSeedIdentity(t)
+func testPostgresTaskStoreIDCollisionRetry(t *testing.T, pg *ephemeralPG) {
 	r := &seqRand{fill: []byte{0, 0, 1}}
 	ts := newTaskStoreAs(t, pg, RoleWorker, "worker-a", func(o *TaskStoreOptions) { o.Rand = r })
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -204,20 +273,22 @@ func TestPostgresTaskStoreIDCollisionRetry(t *testing.T) {
 		t.Fatalf("ids = %q, %q; want t-00000 then a retried t-11111", a.ID, b.ID)
 	}
 
-	// Concurrent same-repo children never collide on dotted ids.
+	// Concurrent same-repo children (>taskIDAttempts) serialize via per-parent
+	// advisory lock and never collide on dotted ids.
+	const nChildren = 16
 	type created struct {
 		id  string
 		err error
 	}
-	results := make(chan created, 8)
-	for i := range 8 {
+	results := make(chan created, nChildren)
+	for i := range nChildren {
 		go func(i int) {
 			c, err := ts.Create(ctx, store.TaskCreateInput{Title: fmt.Sprintf("kid %d", i), Parent: a.ID})
 			results <- created{id: c.ID, err: err}
 		}(i)
 	}
 	var ids []string
-	for range 8 {
+	for range nChildren {
 		r := <-results
 		if r.err != nil {
 			t.Fatalf("concurrent child: %v", r.err)
@@ -229,16 +300,13 @@ func TestPostgresTaskStoreIDCollisionRetry(t *testing.T) {
 		t.Fatalf("duplicate child ids: %v", ids)
 	}
 	for _, id := range ids {
-		if !regexp.MustCompile(`^t-00000\.[1-8]$`).MatchString(id) {
+		if !regexp.MustCompile(`^t-00000\.([1-9]|1[0-6])$`).MatchString(id) {
 			t.Fatalf("unexpected child id %q", id)
 		}
 	}
 }
 
-func TestPostgresTaskStoreRoundTripNotesLabelsDepsMemories(t *testing.T) {
-	t.Parallel()
-	pg := startEphemeralPG(t, pgClusterOpts{})
-	pg.migrateAndSeedIdentity(t)
+func testPostgresTaskStoreRoundTripNotesLabelsDepsMemories(t *testing.T, pg *ephemeralPG) {
 	ts := newTaskStoreAs(t, pg, RoleWorker, "worker-a")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -518,10 +586,7 @@ func TestPostgresTaskStoreRoundTripNotesLabelsDepsMemories(t *testing.T) {
 	}
 }
 
-func TestPostgresTaskStoreWorkerCloseGuard(t *testing.T) {
-	t.Parallel()
-	pg := startEphemeralPG(t, pgClusterOpts{})
-	pg.migrateAndSeedIdentity(t)
+func testPostgresTaskStoreWorkerCloseGuard(t *testing.T, pg *ephemeralPG) {
 	ts := newTaskStoreAs(t, pg, RoleWorker, "worker-a")
 	authDB := pg.openRole(t, RoleAuthority)
 	authTS, err := NewTaskStore(authDB, TaskStoreOptions{Actor: "authority"})
@@ -602,11 +667,21 @@ func TestPostgresTaskStoreWorkerCloseGuard(t *testing.T) {
 		t.Fatalf("closed child after note/label = %+v", got)
 	}
 
-	// Default lists hide closed tasks; children and ClosedAfter include them.
+	// Default lists (and an all-whitespace Statuses slice) hide closed tasks;
+	// children and ClosedAfter include them.
 	nonClosed, _ := ts.NonClosed(ctx)
 	for _, task := range nonClosed {
 		if task.ID == child.ID {
 			t.Fatalf("NonClosed includes closed task")
+		}
+	}
+	blankStatuses, err := ts.List(ctx, store.TaskFilter{Statuses: []string{" ", ""}})
+	if err != nil {
+		t.Fatalf("List blank statuses: %v", err)
+	}
+	for _, task := range blankStatuses {
+		if task.ID == child.ID {
+			t.Fatalf("all-whitespace Statuses leaked closed task")
 		}
 	}
 	kids, _ := ts.ListChildren(ctx, parent.ID)
@@ -631,20 +706,33 @@ func TestPostgresTaskStoreWorkerCloseGuard(t *testing.T) {
 
 func TestMapPGErrorAndPrefixHelpers(t *testing.T) {
 	cases := []struct {
-		err  error
-		want error
+		err     error
+		want    error
+		notWant error
 	}{
-		{&pgconn.PgError{Code: "42501", Message: "wait_authority: direct non-closed -> closed transition forbidden"}, store.ErrCloseRequiresAuthority},
-		{&pgconn.PgError{Code: "42501", Message: "permission denied for table tasks"}, store.ErrUnauthorized},
-		{&pgconn.PgError{Code: "23505"}, store.ErrConflict},
-		{&pgconn.PgError{Code: "23503"}, store.ErrTaskNotFound},
-		{&pgconn.PgError{Code: "23514"}, store.ErrInvalidInput},
-		{&pgconn.PgError{Code: "40001"}, store.ErrBusy},
-		{&pgconn.PgError{Code: "08006"}, store.ErrUnavailable},
+		{&pgconn.PgError{Code: "42501", Message: "wait_authority: direct non-closed -> closed transition forbidden"}, store.ErrCloseRequiresAuthority, nil},
+		{&pgconn.PgError{Code: "42501", Message: "wait_authority: direct closed insert forbidden for role qm_worker"}, store.ErrCloseRequiresAuthority, nil},
+		{&pgconn.PgError{Code: "42501", Message: "wait_authority: closed insert requires close_admissions > 0"}, store.ErrCloseRequiresAuthority, nil},
+		{&pgconn.PgError{Code: "42501", Message: "wait_authority: close transition requires non-null closed_at"}, store.ErrCloseRequiresAuthority, nil},
+		{&pgconn.PgError{Code: "42501", Message: "wait_authority: missing close_proof for task t-1 incarnation 1"}, store.ErrCloseRequiresAuthority, nil},
+		{&pgconn.PgError{Code: "42501", Message: "wait_authority: reopen of closed task t-1 requires qm_authority"}, store.ErrUnauthorized, store.ErrCloseRequiresAuthority},
+		{&pgconn.PgError{Code: "42501", Message: "wait_authority: updating closed task t-1 requires qm_authority"}, store.ErrUnauthorized, store.ErrCloseRequiresAuthority},
+		{&pgconn.PgError{Code: "42501", Message: "wait_authority: cannot change incarnation while task t-1 remains closed"}, store.ErrUnauthorized, store.ErrCloseRequiresAuthority},
+		{&pgconn.PgError{Code: "42501", Message: "wait_authority: close_admissions change on task t-1 requires qm_authority"}, store.ErrUnauthorized, store.ErrCloseRequiresAuthority},
+		{&pgconn.PgError{Code: "42501", Message: "permission denied for table tasks"}, store.ErrUnauthorized, store.ErrCloseRequiresAuthority},
+		{&pgconn.PgError{Code: "23505"}, store.ErrConflict, nil},
+		{&pgconn.PgError{Code: "23503"}, store.ErrTaskNotFound, nil},
+		{&pgconn.PgError{Code: "23514"}, store.ErrInvalidInput, nil},
+		{&pgconn.PgError{Code: "40001"}, store.ErrBusy, nil},
+		{&pgconn.PgError{Code: "08006"}, store.ErrUnavailable, nil},
 	}
 	for _, tc := range cases {
-		if got := mapPGError(tc.err, "op"); !errors.Is(got, tc.want) {
+		got := mapPGError(tc.err, "op")
+		if !errors.Is(got, tc.want) {
 			t.Errorf("mapPGError(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+		if tc.notWant != nil && errors.Is(got, tc.notWant) {
+			t.Errorf("mapPGError(%v) = %v, must not match %v", tc.err, got, tc.notWant)
 		}
 	}
 	if mapPGError(nil, "op") != nil {

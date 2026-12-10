@@ -79,7 +79,13 @@ func (f *fakeTaskStore) List(_ context.Context, filter store.TaskFilter) ([]stor
 		if len(filter.Statuses) == 0 && !filter.IncludeClosed && t.Status == store.StatusClosed {
 			continue
 		}
+		if filter.Assignee != "" && t.Assignee != filter.Assignee {
+			continue
+		}
 		if filter.ParentID != "" && t.Parent != filter.ParentID {
+			continue
+		}
+		if !filter.ClosedAfter.IsZero() && !t.ClosedAt.After(filter.ClosedAfter) {
 			continue
 		}
 		match := true
@@ -89,7 +95,14 @@ func (f *fakeTaskStore) List(_ context.Context, filter store.TaskFilter) ([]stor
 		if !match || (filter.Query != "" && !strings.Contains(strings.ToLower(t.Title), strings.ToLower(filter.Query))) {
 			continue
 		}
-		out = append(out, f.snapshot(t))
+		snap := f.snapshot(t)
+		if filter.Brief {
+			snap.Notes = ""
+		}
+		out = append(out, snap)
+		if filter.Limit > 0 && len(out) == filter.Limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -590,5 +603,171 @@ func TestOpenTaskStorePostgresNeedsInitializedCluster(t *testing.T) {
 	}
 	if _, _, err := openTaskStore(context.Background(), Config{}, func(string) string { return "" }, "dolt", "w"); err == nil {
 		t.Fatalf("unknown backend accepted")
+	}
+}
+
+func TestTaskCmdUpdateClaimValidatesBeforeMutating(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr error
+	}{
+		{"claim with status closed", []string{"update", "t-1", "--claim", "--status", "closed"}, store.ErrCloseRequiresAuthority},
+		{"claim with invalid status", []string{"update", "t-1", "--claim", "--status", "bogus"}, store.ErrInvalidInput},
+		{"claim with invalid priority", []string{"update", "t-1", "--claim", "--priority", "9"}, store.ErrInvalidInput},
+		{"claim with invalid defer", []string{"update", "t-1", "--claim", "--defer", "not-a-date"}, store.ErrInvalidInput},
+		{"claim with empty title", []string{"update", "t-1", "--claim", "--title", "   "}, store.ErrInvalidInput},
+		{"claim with self parent", []string{"update", "t-1", "--claim", "--parent", "t-1"}, store.ErrInvalidInput},
+		{"claim with blank note", []string{"update", "t-1", "--claim", "--append-notes", "  "}, store.ErrInvalidInput},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTaskHarness(storeBackendPG)
+			h.fs.tasks["t-1"] = &store.Task{ID: "t-1", Title: "Open task", Status: store.StatusOpen, Priority: 2}
+			_, err := h.run(t, Config{}, map[string]string{"BEADS_ACTOR": "worker-a"}, tc.args...)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("update %v error = %v, want %v", tc.args, err, tc.wantErr)
+			}
+			if got := h.fs.tasks["t-1"]; got.Status != store.StatusOpen || got.Assignee != "" {
+				t.Fatalf("failed update mutated task: %+v", got)
+			}
+			if len(h.fs.calls) != 0 {
+				t.Fatalf("failed update reached store: %v", h.fs.calls)
+			}
+		})
+	}
+}
+
+func TestTaskCmdBlockedAppliesFiltersAndLimit(t *testing.T) {
+	h := newTaskHarness(storeBackendPG)
+	// Blocker outside every task filter (no parent, no label, no assignee).
+	h.fs.tasks["t-0-blocker"] = &store.Task{ID: "t-0-blocker", Title: "Live blocker", Status: store.StatusOpen}
+	h.fs.tasks["t-0-done"] = &store.Task{ID: "t-0-done", Title: "Closed blocker", Status: store.StatusClosed}
+	// Unblocked task sorts first so we verify --limit runs after blocked filtering.
+	h.fs.tasks["t-1-free"] = &store.Task{
+		ID: "t-1-free", Title: "Unblocked", Status: store.StatusOpen, Parent: "p-1",
+		Labels: []string{"repo:a"}, Assignee: "alice",
+		Dependencies: []store.Dependency{{DependsOn: "t-0-done", Type: store.DepBlocks}},
+	}
+	h.fs.tasks["t-2-blk"] = &store.Task{
+		ID: "t-2-blk", Title: "Blocked 1", Status: store.StatusOpen, Parent: "p-1",
+		Labels: []string{"repo:a"}, Assignee: "alice",
+		Dependencies: []store.Dependency{{DependsOn: "t-0-blocker", Type: store.DepBlocks}},
+	}
+	h.fs.tasks["t-3-blk"] = &store.Task{
+		ID: "t-3-blk", Title: "Blocked 2", Status: store.StatusInProgress, Parent: "p-1",
+		Labels: []string{"repo:a"}, Assignee: "bob",
+		Dependencies: []store.Dependency{{DependsOn: "t-0-blocker", Type: store.DepBlocks}},
+	}
+	h.fs.tasks["t-4-other"] = &store.Task{
+		ID: "t-4-other", Title: "Other parent", Status: store.StatusOpen, Parent: "p-2",
+		Labels: []string{"repo:b"}, Assignee: "alice",
+		Dependencies: []store.Dependency{{DependsOn: "t-0-blocker", Type: store.DepBlocks}},
+	}
+
+	readIDs := func(args ...string) []string {
+		t.Helper()
+		out, err := h.run(t, Config{}, nil, append(args, "--json")...)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		var tasks []store.Task
+		if err := json.Unmarshal([]byte(out), &tasks); err != nil {
+			t.Fatalf("%v json: %v\n%s", args, err, out)
+		}
+		ids := make([]string, 0, len(tasks))
+		for _, tk := range tasks {
+			ids = append(ids, tk.ID)
+		}
+		return ids
+	}
+
+	if got := readIDs("blocked"); !slices.Equal(got, []string{"t-2-blk", "t-3-blk", "t-4-other"}) {
+		t.Fatalf("blocked = %v", got)
+	}
+	if got := readIDs("blocked", "--parent", "p-1"); !slices.Equal(got, []string{"t-2-blk", "t-3-blk"}) {
+		t.Fatalf("blocked --parent p-1 = %v", got)
+	}
+	if got := readIDs("blocked", "--label", "repo:b"); !slices.Equal(got, []string{"t-4-other"}) {
+		t.Fatalf("blocked --label repo:b = %v", got)
+	}
+	if got := readIDs("blocked", "--assignee", "bob"); !slices.Equal(got, []string{"t-3-blk"}) {
+		t.Fatalf("blocked --assignee bob = %v", got)
+	}
+	if got := readIDs("blocked", "--status", "in_progress"); !slices.Equal(got, []string{"t-3-blk"}) {
+		t.Fatalf("blocked --status in_progress = %v", got)
+	}
+	if got := readIDs("blocked", "--parent", "p-1", "--limit", "1"); !slices.Equal(got, []string{"t-2-blk"}) {
+		t.Fatalf("blocked --parent p-1 --limit 1 = %v, want [t-2-blk]", got)
+	}
+	if _, err := h.run(t, Config{}, nil, "blocked", "--limit", "-1"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("blocked --limit -1 error = %v", err)
+	}
+	if _, err := h.run(t, Config{}, nil, "blocked", "--status", "bogus"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("blocked --status bogus error = %v", err)
+	}
+}
+
+func TestTaskCmdListClosedAfterAndBrief(t *testing.T) {
+	h := newTaskHarness(storeBackendPG)
+	tOld := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	h.fs.tasks["t-old"] = &store.Task{ID: "t-old", Title: "Old", Status: store.StatusClosed, ClosedAt: tOld}
+	h.fs.tasks["t-new"] = &store.Task{ID: "t-new", Title: "New", Status: store.StatusClosed, ClosedAt: tNew}
+	h.fs.notes["t-new"] = []store.TaskNote{{TaskID: "t-new", Seq: 1, Body: "detailed note"}}
+
+	out, err := h.run(t, Config{}, nil, "list", "--status", "closed", "--closed-after", "2026-01-15T00:00:00Z", "--json")
+	if err != nil {
+		t.Fatalf("list --closed-after: %v", err)
+	}
+	var got []store.Task
+	if err := json.Unmarshal([]byte(out), &got); err != nil || len(got) != 1 || got[0].ID != "t-new" || got[0].Notes != "detailed note" {
+		t.Fatalf("list --closed-after = %+v, %v", got, err)
+	}
+
+	out, err = h.run(t, Config{}, nil, "list", "--status", "closed", "--closed-after", "2026-01-15T00:00:00Z", "--brief", "--json")
+	if err != nil {
+		t.Fatalf("list --brief: %v", err)
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil || len(got) != 1 || got[0].ID != "t-new" || got[0].Notes != "" {
+		t.Fatalf("list --brief = %+v, %v", got, err)
+	}
+
+	if _, err := h.run(t, Config{}, nil, "list", "--closed-after", "not-a-time"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("invalid --closed-after error = %v", err)
+	}
+}
+
+func TestRunTaskStoreCommandsWithoutRepo(t *testing.T) {
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", t.TempDir())
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+
+	// task help works without any repo in config.toml.
+	if err := run([]string{"task", "help"}); err != nil {
+		t.Fatalf("run(task help) without repo = %v", err)
+	}
+
+	// Under Postgres, task, memory, and bd-compat bypass errNoRepo and reach their handlers.
+	t.Setenv(storeBackendEnv, storeBackendPG)
+	if err := run([]string{"task", "list"}); !errors.Is(err, store.ErrUnavailable) {
+		t.Fatalf("run(task list) without repo under postgres = %v, want store.ErrUnavailable", err)
+	}
+	if err := run([]string{"memory", "set", "k", "v"}); !errors.Is(err, store.ErrUnavailable) {
+		t.Fatalf("run(memory set) without repo under postgres = %v, want store.ErrUnavailable", err)
+	}
+	if err := run([]string{"bd-compat", "close", "t-1"}); !errors.Is(err, store.ErrCloseRequiresAuthority) {
+		t.Fatalf("run(bd-compat close) without repo under postgres = %v, want ErrCloseRequiresAuthority", err)
+	}
+
+	// Under legacy, bd-compat bypasses errNoRepo (reaches realBinary lookup, not errNoRepo),
+	// while legacy memory still requires a configured repo.
+	t.Setenv(storeBackendEnv, storeBackendLegacy)
+	t.Setenv("PATH", t.TempDir())
+	if err := run([]string{"bd-compat", "list"}); err == nil || errors.Is(err, errNoRepo) {
+		t.Fatalf("run(bd-compat list) without repo under legacy = %v, want non-errNoRepo realBinary error", err)
+	}
+	if err := run([]string{"memory", "get", "k"}); !errors.Is(err, errNoRepo) {
+		t.Fatalf("run(memory get) without repo under legacy = %v, want errNoRepo", err)
 	}
 }

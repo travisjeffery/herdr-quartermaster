@@ -170,7 +170,7 @@ func bdCompatCmd(e bdCompatEnv, args []string) error {
 	case "children":
 		return r.children(a)
 	case "blocked":
-		return r.blocked()
+		return r.blocked(a)
 	case "count":
 		return r.count(a)
 	case "create":
@@ -205,6 +205,9 @@ func bdCompatCmd(e bdCompatEnv, args []string) error {
 		}
 		v, err := ts.RecallMemory(e.Ctx, a.pos[0])
 		if err != nil {
+			if r.json && errors.Is(err, store.ErrMemoryNotFound) {
+				_ = r.writeJSON(map[string]any{"found": false, "key": a.pos[0], "value": ""})
+			}
 			return err
 		}
 		if r.json {

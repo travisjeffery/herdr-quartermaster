@@ -37,6 +37,10 @@ type TaskStoreOptions struct {
 	// Actor is recorded on notes and memories and used by Claim when the
 	// caller supplies no actor.
 	Actor string
+	// DefaultRepoKey is the [repos] key naming the primary repository (empty
+	// when none is configured). A task without a repo:<key> label belongs to
+	// this repository for child-ID grouping and default ID prefixes.
+	DefaultRepoKey string
 	// Rand supplies randomness for generated short IDs (crypto/rand by default).
 	Rand io.Reader
 }
@@ -48,9 +52,10 @@ type TaskStoreOptions struct {
 // database, while the qm_owner-owned guard trigger and RLS enforce the same
 // boundary in storage.
 type TaskStore struct {
-	db    *DB
-	actor string
-	rand  io.Reader
+	db             *DB
+	actor          string
+	defaultRepoKey string
+	rand           io.Reader
 }
 
 // NewTaskStore returns a TaskStore over db.
@@ -62,12 +67,30 @@ func NewTaskStore(db *DB, opts TaskStoreOptions) (*TaskStore, error) {
 	if r == nil {
 		r = rand.Reader
 	}
-	return &TaskStore{db: db, actor: strings.TrimSpace(opts.Actor), rand: r}, nil
+	return &TaskStore{
+		db:             db,
+		actor:          strings.TrimSpace(opts.Actor),
+		defaultRepoKey: strings.TrimSpace(opts.DefaultRepoKey),
+		rand:           r,
+	}, nil
 }
 
 // ---------------------------------------------------------------------------
 // Error mapping
 // ---------------------------------------------------------------------------
+
+func isCloseAuthorityPGError(msg string) bool {
+	rest, ok := strings.CutPrefix(strings.ToLower(msg), "wait_authority:")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	return strings.HasPrefix(rest, "direct closed insert forbidden") ||
+		strings.HasPrefix(rest, "closed insert requires ") ||
+		strings.HasPrefix(rest, "direct non-closed -> closed transition forbidden") ||
+		strings.HasPrefix(rest, "close transition requires ") ||
+		strings.HasPrefix(rest, "missing close_proof")
+}
 
 // mapPGError translates PostgreSQL errors into shared store sentinels.
 func mapPGError(err error, what string) error {
@@ -78,8 +101,7 @@ func mapPGError(err error, what string) error {
 	if errors.As(err, &pgErr) {
 		switch {
 		case pgErr.Code == "42501":
-			msg := strings.ToLower(pgErr.Message)
-			if strings.HasPrefix(msg, "wait_authority:") && strings.Contains(msg, "close") {
+			if isCloseAuthorityPGError(pgErr.Message) {
 				return fmt.Errorf("%s: %w: %s", what, store.ErrCloseRequiresAuthority, pgErr.Message)
 			}
 			return fmt.Errorf("%s: %w: %s", what, store.ErrUnauthorized, pgErr.Message)
@@ -346,23 +368,21 @@ func (w *sqlWhere) sql() string {
 // parent-child dependency edge.
 func buildFilter(filter store.TaskFilter, query string) (*sqlWhere, error) {
 	w := &sqlWhere{}
-	if len(filter.Statuses) > 0 {
-		var statuses []string
-		for _, raw := range filter.Statuses {
-			st := strings.TrimSpace(raw)
-			if st == "" {
-				continue
-			}
-			if !store.IsValidTaskStatus(st) {
-				return nil, fmt.Errorf("%w: invalid task status %q", store.ErrInvalidInput, st)
-			}
-			if !slices.Contains(statuses, st) {
-				statuses = append(statuses, st)
-			}
+	var statuses []string
+	for _, raw := range filter.Statuses {
+		st := strings.TrimSpace(raw)
+		if st == "" {
+			continue
 		}
-		if len(statuses) > 0 {
-			w.add(`t.status = ANY(?)`, statuses)
+		if !store.IsValidTaskStatus(st) {
+			return nil, fmt.Errorf("%w: invalid task status %q", store.ErrInvalidInput, st)
 		}
+		if !slices.Contains(statuses, st) {
+			statuses = append(statuses, st)
+		}
+	}
+	if len(statuses) > 0 {
+		w.add(`t.status = ANY(?)`, statuses)
 	} else if !filter.IncludeClosed {
 		w.conds = append(w.conds, `t.status <> 'closed'`)
 	}
@@ -513,7 +533,8 @@ func (s *TaskStore) shortID() (string, error) {
 }
 
 // idPrefix picks the generated ID prefix: the caller's IDPrefix, else the
-// task's repo key, else FallbackTaskIDPrefix, all normalized.
+// task's repo key, else the configured defaultRepoKey, else
+// FallbackTaskIDPrefix, all normalized.
 func idPrefix(explicit, repoKey string) string {
 	if p := store.NormalizeTaskIDPrefix(explicit); p != "" {
 		return p
@@ -629,14 +650,23 @@ func (s *TaskStore) Create(ctx context.Context, in store.TaskCreateInput) (store
 				return mapPGError(err, "iterate parent labels")
 			}
 			parentRepo := RepoKeyFromLabels(parentLabels)
+			effParentRepo := parentRepo
+			if effParentRepo == "" {
+				effParentRepo = s.defaultRepoKey
+			}
 			switch {
 			case childRepo == "":
 				dotted = true
 				if parentRepo != "" {
 					labels = append(labels, repoLabelPrefix+parentRepo)
 				}
-			case childRepo == parentRepo:
+			case childRepo == parentRepo || childRepo == effParentRepo:
 				dotted = true
+			}
+		}
+		if dotted {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('qm_task_children:' || $1, 0))`, parent); err != nil {
+				return mapPGError(err, "lock parent task children")
 			}
 		}
 
@@ -650,7 +680,11 @@ func (s *TaskStore) Create(ctx context.Context, in store.TaskCreateInput) (store
 			} else {
 				var short string
 				short, err = s.shortID()
-				cand = idPrefix(in.IDPrefix, childRepo) + "-" + short
+				repoForPrefix := childRepo
+				if repoForPrefix == "" {
+					repoForPrefix = s.defaultRepoKey
+				}
+				cand = idPrefix(in.IDPrefix, repoForPrefix) + "-" + short
 			}
 			if err != nil {
 				return err

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
@@ -71,6 +72,12 @@ func TestBDCompatRefusesCloseSQLAndAdmin(t *testing.T) {
 	if _, err := h.run(t, nil, "update", "t-1", "--status", "closed"); !errors.Is(err, store.ErrCloseRequiresAuthority) {
 		t.Fatalf("bd update --status closed error = %v", err)
 	}
+	if _, err := h.run(t, nil, "update", "t-1", "--claim", "--status", "closed"); !errors.Is(err, store.ErrCloseRequiresAuthority) {
+		t.Fatalf("bd update --claim --status closed error = %v", err)
+	}
+	if _, err := h.run(t, nil, "update", "t-1", "--claim", "--priority", "9"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("bd update --claim --priority 9 error = %v", err)
+	}
 	if _, err := h.run(t, nil, "show", "t-1", "--db", "/tmp/other"); err == nil {
 		t.Fatalf("bd --db override accepted")
 	}
@@ -80,12 +87,12 @@ func TestBDCompatRefusesCloseSQLAndAdmin(t *testing.T) {
 	if _, err := h.run(t, nil); err == nil {
 		t.Fatalf("empty bd-compat accepted")
 	}
-	if h.fs.tasks["t-1"].Status != store.StatusOpen || len(h.replaced) != 0 {
+	if h.fs.tasks["t-1"].Status != store.StatusOpen || h.fs.tasks["t-1"].Assignee != "" || len(h.replaced) != 0 {
 		t.Fatalf("refusals changed state: %+v replaced %v", h.fs.tasks["t-1"], h.replaced)
 	}
-	// update --status closed is refused before it reaches the store.
-	if slices.ContainsFunc(h.fs.calls, func(c string) bool { return strings.HasPrefix(c, "update") }) {
-		t.Fatalf("closed status reached the store: %v", h.fs.calls)
+	// update --claim --status closed / invalid flags are refused before reaching the store.
+	if slices.ContainsFunc(h.fs.calls, func(c string) bool { return strings.HasPrefix(c, "update") || strings.HasPrefix(c, "claim") }) {
+		t.Fatalf("refused update/claim reached the store: %v", h.fs.calls)
 	}
 }
 
@@ -158,6 +165,38 @@ func TestBDCompatBeadWireParity(t *testing.T) {
 	if out, err := h.run(t, env, "count", "--all", "--json"); err != nil || !strings.Contains(out, `"count": 1`) {
 		t.Fatalf("bd count = %q, %v", out, err)
 	}
+
+	// bd list --status closed --closed-after <ts> and --brief work through bd-compat.
+	h.fs.tasks["t-closed-old"] = &store.Task{ID: "t-closed-old", Title: "Old", Status: store.StatusClosed, ClosedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	h.fs.tasks["t-closed-new"] = &store.Task{ID: "t-closed-new", Title: "New", Status: store.StatusClosed, ClosedAt: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)}
+	h.fs.notes["t-closed-new"] = []store.TaskNote{{TaskID: "t-closed-new", Seq: 1, Body: "note"}}
+	if out, err := h.run(t, env, "list", "--status", "closed", "--closed-after", "2026-01-15T00:00:00Z", "--brief", "--json"); err != nil {
+		t.Fatalf("bd list --closed-after --brief: %v", err)
+	} else {
+		var closed []Bead
+		if err := json.Unmarshal([]byte(out), &closed); err != nil || len(closed) != 1 || closed[0].ID != "t-closed-new" || closed[0].Notes != "" {
+			t.Fatalf("bd list --closed-after --brief = %+v, %v", closed, err)
+		}
+	}
+
+	// bd blocked honors list filters.
+	h.fs.tasks["acme-zzzzz"] = &store.Task{ID: "acme-zzzzz", Title: "Blocker", Status: store.StatusOpen}
+	if out, err := h.run(t, env, "blocked", "--label", "repo:acme", "--limit", "1", "--json"); err != nil {
+		t.Fatalf("bd blocked --label: %v", err)
+	} else {
+		var blk []Bead
+		if err := json.Unmarshal([]byte(out), &blk); err != nil || len(blk) != 1 || blk[0].ID != id {
+			t.Fatalf("bd blocked --label = %+v, %v", blk, err)
+		}
+	}
+	if out, err := h.run(t, env, "blocked", "--label", "repo:other", "--json"); err != nil || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("bd blocked --label repo:other = %q, %v", out, err)
+	}
+
+	// bd show <missing> --json emits bd's JSON error payload before returning ErrTaskNotFound.
+	if out, err := h.run(t, env, "show", "missing-1", "--json"); !errors.Is(err, store.ErrTaskNotFound) || !isBeadNotFound([]byte(out), nil) {
+		t.Fatalf("bd show missing --json = %q, err=%v", out, err)
+	}
 }
 
 func TestBDCompatMemories(t *testing.T) {
@@ -186,6 +225,18 @@ func TestBDCompatMemories(t *testing.T) {
 	}
 	if _, err := h.run(t, nil, "recall", "missing"); !errors.Is(err, store.ErrMemoryNotFound) {
 		t.Fatalf("bd recall missing error = %v", err)
+	}
+	if out, err := h.run(t, nil, "recall", "missing", "--json"); !errors.Is(err, store.ErrMemoryNotFound) {
+		t.Fatalf("bd recall missing --json error = %v", err)
+	} else {
+		var miss struct {
+			Found *bool  `json:"found"`
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal([]byte(out), &miss); err != nil || miss.Found == nil || *miss.Found || miss.Key != "missing" || miss.Value != "" {
+			t.Fatalf("bd recall missing --json payload = %q, %v", out, err)
+		}
 	}
 	if out, err := h.run(t, nil, "prime"); err != nil || !strings.Contains(out, "### k1\nvalue one") || !strings.Contains(out, "`bd show <id>`") {
 		t.Fatalf("bd prime = %q, %v", out, err)
