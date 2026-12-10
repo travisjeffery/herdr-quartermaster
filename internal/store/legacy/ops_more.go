@@ -71,6 +71,9 @@ func (o *OpsStore) WithWatchesLock(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := o.s.checkWritable(); err != nil {
+		return err
+	}
 	return withFlock(o.watchesDir(), o.watchesLockPath(), fn)
 }
 
@@ -179,6 +182,9 @@ func (o *OpsStore) DeleteTimer(ctx context.Context, id string) error {
 
 func (o *OpsStore) WithTimersLock(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := o.s.checkWritable(); err != nil {
 		return err
 	}
 	return withFlock(o.timersDir(), o.timersLockPath(), fn)
@@ -435,11 +441,25 @@ func (o *OpsStore) SavePlan(ctx context.Context, digest string, plan store.Execu
 	if err != nil {
 		return err
 	}
+	wantDigest, err := plan.Digest()
+	if err != nil {
+		return err
+	}
+	if wantDigest != digest {
+		return fmt.Errorf("%w: plan digest mismatch (got %s, want %s)", store.ErrInvalidInput, digest, wantDigest)
+	}
+	p := filepath.Join(dir, "plan.json")
+	if _, err := os.Stat(p); err == nil {
+		// Plans are content-addressed and immutable once stored.
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	b, err := json.MarshalIndent(plan, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeAtomicPrivate(filepath.Join(dir, "plan.json"), append(b, '\n'))
+	return writeAtomicPrivate(p, append(b, '\n'))
 }
 
 func (o *OpsStore) GetPlan(ctx context.Context, digest string) (store.ExecutionPlan, bool, error) {
@@ -460,6 +480,9 @@ func (o *OpsStore) GetPlan(ctx context.Context, digest string) (store.ExecutionP
 	var p store.ExecutionPlan
 	if err := json.Unmarshal(b, &p); err != nil {
 		return store.ExecutionPlan{}, false, fmt.Errorf("%w: plan %s: %v", store.ErrCorrupt, digest, err)
+	}
+	if d, err := p.Digest(); err != nil || d != digest {
+		return store.ExecutionPlan{}, false, fmt.Errorf("%w: plan %s digest mismatch", store.ErrCorrupt, digest)
 	}
 	return p, true, nil
 }
@@ -558,11 +581,26 @@ func (o *OpsStore) SaveWorkflow(ctx context.Context, spec store.WorkflowSpec) er
 	if spec.Version == 0 {
 		spec.Version = 1
 	}
+	wantDigest, err := spec.ComputeDigest()
+	if err != nil {
+		return err
+	}
+	if spec.Digest == "" {
+		spec.Digest = wantDigest
+	} else if spec.Digest != wantDigest {
+		return fmt.Errorf("%w: workflow %s digest mismatch", store.ErrInvalidInput, spec.ID)
+	}
+	p := filepath.Join(dir, "spec.json")
+	if _, err := os.Stat(p); err == nil {
+		return fmt.Errorf("%w: workflow %s already exists", store.ErrAlreadyExists, spec.ID)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	b, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeAtomicPrivate(filepath.Join(dir, "spec.json"), append(b, '\n'))
+	return writeAtomicPrivate(p, append(b, '\n'))
 }
 
 func (o *OpsStore) GetWorkflow(ctx context.Context, id string) (store.WorkflowSpec, bool, error) {
@@ -583,6 +621,12 @@ func (o *OpsStore) GetWorkflow(ctx context.Context, id string) (store.WorkflowSp
 	var spec store.WorkflowSpec
 	if err := json.Unmarshal(b, &spec); err != nil {
 		return store.WorkflowSpec{}, false, fmt.Errorf("%w: workflow %s: %v", store.ErrCorrupt, id, err)
+	}
+	if spec.ID != id {
+		return store.WorkflowSpec{}, false, fmt.Errorf("%w: workflow %s id mismatch (%s)", store.ErrCorrupt, id, spec.ID)
+	}
+	if wantDigest, err := spec.ComputeDigest(); err != nil || wantDigest != spec.Digest {
+		return store.WorkflowSpec{}, false, fmt.Errorf("%w: workflow %s digest mismatch", store.ErrCorrupt, id)
 	}
 	return spec, true, nil
 }
@@ -802,23 +846,23 @@ func (o *OpsStore) LoadNotifyStatus(ctx context.Context) (store.NotifyStatusFile
 	if err := ctx.Err(); err != nil {
 		return store.NotifyStatusFile{}, err
 	}
-	st := store.NotifyStatusFile{
-		Version:  1,
-		Sinks:    map[string]store.NotifySinkState{},
-		Episodes: map[string]store.NotifyEpisode{},
-	}
 	b, err := os.ReadFile(o.notifyStatusPath())
 	if errors.Is(err, fs.ErrNotExist) {
-		return st, nil
+		return store.NotifyStatusFile{
+			Version:  1,
+			Sinks:    map[string]store.NotifySinkState{},
+			Episodes: map[string]store.NotifyEpisode{},
+		}, nil
 	}
 	if err != nil {
 		return store.NotifyStatusFile{}, err
 	}
+	var st store.NotifyStatusFile
 	if err := json.Unmarshal(b, &st); err != nil {
 		return store.NotifyStatusFile{}, fmt.Errorf("%w: parse %s: %v", store.ErrCorrupt, o.notifyStatusPath(), err)
 	}
-	if st.Version == 0 {
-		st.Version = 1
+	if st.Version != 1 {
+		return store.NotifyStatusFile{}, fmt.Errorf("%w: unsupported notify status version %d", store.ErrCorrupt, st.Version)
 	}
 	if st.Sinks == nil {
 		st.Sinks = map[string]store.NotifySinkState{}
@@ -850,11 +894,16 @@ func (o *OpsStore) WithNotifyLock(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := o.s.checkWritable(); err != nil {
+		return err
+	}
 	return withFlock(o.notifyDir(), o.notifyLeasePath(), fn)
 }
 
 // ---------------------------------------------------------------------------
 // DesktopOps (desktop/notifications.json, desktop/lease)
+
+const desktopMaxAttempts = 3
 
 func (o *OpsStore) desktopDir() string  { return filepath.Join(o.s.cfg.StateDir, "desktop") }
 func (o *OpsStore) desktopPath() string { return filepath.Join(o.desktopDir(), "notifications.json") }
@@ -863,22 +912,29 @@ func (o *OpsStore) LoadDesktopJournal(ctx context.Context) (store.DesktopJournal
 	if err := ctx.Err(); err != nil {
 		return store.DesktopJournal{}, err
 	}
-	j := store.DesktopJournal{Version: 1, Items: map[string]store.DesktopReceipt{}}
 	b, err := os.ReadFile(o.desktopPath())
 	if errors.Is(err, fs.ErrNotExist) {
-		return j, nil
+		return store.DesktopJournal{Version: 1, Items: map[string]store.DesktopReceipt{}}, nil
 	}
 	if err != nil {
 		return store.DesktopJournal{}, err
 	}
+	var j store.DesktopJournal
 	if err := json.Unmarshal(b, &j); err != nil {
 		return store.DesktopJournal{}, fmt.Errorf("%w: parse %s: %v", store.ErrCorrupt, o.desktopPath(), err)
 	}
-	if j.Version == 0 {
-		j.Version = 1
+	if j.Version != 1 || j.Items == nil {
+		return store.DesktopJournal{}, fmt.Errorf("%w: invalid desktop notification journal", store.ErrCorrupt)
 	}
-	if j.Items == nil {
-		j.Items = map[string]store.DesktopReceipt{}
+	for _, r := range j.Items {
+		switch r.State {
+		case "detected", "attempting", "submitted", "failed", "unknown":
+		default:
+			return store.DesktopJournal{}, fmt.Errorf("%w: invalid desktop notification state %q", store.ErrCorrupt, r.State)
+		}
+		if r.Attempts < 0 || r.Attempts > desktopMaxAttempts || r.Detected.IsZero() {
+			return store.DesktopJournal{}, fmt.Errorf("%w: invalid desktop notification receipt", store.ErrCorrupt)
+		}
 	}
 	return j, nil
 }
@@ -893,6 +949,9 @@ func (o *OpsStore) SaveDesktopJournal(ctx context.Context, j store.DesktopJourna
 	if j.Version == 0 {
 		j.Version = 1
 	}
+	if j.Items == nil {
+		j.Items = map[string]store.DesktopReceipt{}
+	}
 	b, err := json.MarshalIndent(j, "", "  ")
 	if err != nil {
 		return err
@@ -904,7 +963,10 @@ func (o *OpsStore) WithDesktopLock(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return withFlock(o.desktopDir(), filepath.Join(o.desktopDir(), "lease"), fn)
+	if err := o.s.checkWritable(); err != nil {
+		return err
+	}
+	return withFlockNB(o.desktopDir(), filepath.Join(o.desktopDir(), "lease"), "desktop notifications already reconciling", fn)
 }
 
 // ---------------------------------------------------------------------------

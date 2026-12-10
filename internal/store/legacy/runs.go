@@ -577,70 +577,79 @@ func (r *RunStore) MarkDelegationNotified(ctx context.Context, id string, now ti
 	return out, err
 }
 
-func (r *RunStore) AmendDelegation(ctx context.Context, id string, amend store.DelegationAmend, now time.Time) (store.Delegation, error) {
+func (r *RunStore) AmendDelegation(ctx context.Context, id string, amend store.DelegationAmend, now time.Time) (store.Delegation, []string, error) {
 	if err := ctx.Err(); err != nil {
-		return store.Delegation{}, err
+		return store.Delegation{}, nil, err
 	}
 	if err := r.s.checkWritable(); err != nil {
-		return store.Delegation{}, err
+		return store.Delegation{}, nil, err
 	}
 	if now.IsZero() {
 		now = r.s.now()
 	}
-	var out store.Delegation
+	var (
+		out     store.Delegation
+		changed []string
+	)
 	err := r.withDelegationLock(id, func() error {
 		cur, err := r.GetDelegation(ctx, id)
 		if err != nil {
 			return err
 		}
-		if !cur.Terminal || cur.Canceled || cur.Result == nil {
-			return fmt.Errorf("%w: delegation %s cannot be amended", store.ErrInvalidTransition, id)
+		out = cur
+		switch {
+		case !cur.Terminal:
+			return store.NewCodedError("invalid_request", store.ErrInvalidTransition, false,
+				map[string]any{"run": id, "state": cur.State},
+				"%s is %s: an amend corrects a finished delegation's result; finish it with a reply first", id, cur.State)
+		case cur.Canceled:
+			return store.NewCodedError("invalid_request", store.ErrInvalidTransition, false,
+				map[string]any{"run": id, "state": "canceled"},
+				"%s was canceled: a canceled delegation has no result to amend", id)
 		}
-		raw, err := json.Marshal(cur.Result)
+		merged, fields, err := store.AmendRunResult(store.DelegationResult(cur), amend.Patch)
 		if err != nil {
 			return err
 		}
-		var doc map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return err
+		if merged.Outcome != cur.State {
+			return store.NewCodedError("invalid_request", store.ErrInvalidInput, false,
+				map[string]any{"field": "outcome", "run": id, "state": cur.State},
+				"an amend never changes the outcome: %s stays %s", id, cur.State)
 		}
-		for k, v := range amend.Patch {
-			if k == "outcome" {
-				continue
-			}
-			if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-				delete(doc, k)
-			} else {
-				doc[k] = v
-			}
+		if merged.Summary == "" {
+			return fmt.Errorf("%w: a result needs a summary", store.ErrInvalidInput)
 		}
-		merged, err := json.Marshal(doc)
-		if err != nil {
-			return err
-		}
-		var next store.RunResult
-		if err := json.Unmarshal(merged, &next); err != nil {
-			return fmt.Errorf("%w: amend patch: %v", store.ErrInvalidInput, err)
-		}
-		next.Outcome = cur.State
 		if amend.Validate != nil {
-			if err := amend.Validate(next); err != nil {
+			if err := amend.Validate(merged); err != nil {
 				return err
 			}
+		}
+		if len(fields) == 0 {
+			out.Deduped = true
+			return nil
 		}
 		ev := store.DelegationEvent{
 			At:      now.UTC(),
 			Amended: true,
+			Summary: merged.Summary,
+			Beads:   merged.Beads,
+			Error:   merged.Error,
 			By:      store.OneLine(amend.By),
-			Result:  &next,
+			Result:  &merged,
 		}
 		if err := appendPrivateJSONL(r.delegationEventsPath(id), ev); err != nil {
 			return err
 		}
-		out, err = r.GetDelegation(ctx, id)
-		return err
+		if out, err = r.GetDelegation(ctx, id); err != nil {
+			return err
+		}
+		if out.Result == nil || !store.RunResultEqual(*out.Result, merged) {
+			return fmt.Errorf("%w: %s did not record its amend", store.ErrCorrupt, id)
+		}
+		changed = fields
+		return nil
 	})
-	return out, err
+	return out, changed, err
 }
 
 // ---------------------------------------------------------------------------
@@ -964,6 +973,9 @@ func (r *RunStore) AppendJobEvent(ctx context.Context, spec store.JobSpec, ev st
 	}
 	if !store.JobIDRE.MatchString(spec.ID) || strings.TrimSpace(ev.Kind) == "" {
 		return fmt.Errorf("%w: invalid job id or empty event kind", store.ErrInvalidInput)
+	}
+	if _, err := r.readJobSpecByID(spec.ID); err != nil {
+		return err
 	}
 	if ev.At.IsZero() {
 		ev.At = r.s.now()

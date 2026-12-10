@@ -157,6 +157,9 @@ func (d *DistillStore) WithLock(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := d.s.checkWritable(); err != nil {
+		return err
+	}
 	locksDir := filepath.Join(d.s.runDir(), "locks")
 	return withFlock(locksDir, filepath.Join(locksDir, "distill.lock"), fn)
 }

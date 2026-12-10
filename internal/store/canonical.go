@@ -72,7 +72,11 @@ func writeCanonicalJSON(buf *bytes.Buffer, v any) error {
 		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
 			buf.WriteString(strconv.FormatInt(i, 10))
 		} else if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			buf.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+			b, merr := json.Marshal(f)
+			if merr != nil {
+				return merr
+			}
+			buf.Write(b)
 		} else {
 			buf.WriteString(s)
 		}

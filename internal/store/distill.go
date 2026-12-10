@@ -115,6 +115,11 @@ func SortDistillProposals(ps []DistillProposal) {
 }
 
 // DistillStore persists closed-loop distillation proposals and scan watermarks.
+//
+// Concurrency contract: UpsertProposal and SetLastScanAt acquire WithLock
+// internally (which is non-reentrant). Callers already executing inside a
+// WithLock callback must use Load/Save instead of calling UpsertProposal or
+// SetLastScanAt.
 type DistillStore interface {
 	Load(ctx context.Context) (DistillState, bool, error)
 	Save(ctx context.Context, st DistillState) error

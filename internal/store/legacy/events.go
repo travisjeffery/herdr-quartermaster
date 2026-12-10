@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -330,7 +329,7 @@ func (e *EventStore) Append(ctx context.Context, ev store.ProtocolEvent) (store.
 	}
 	ev.V = store.ProtocolVersion
 	if ev.ID == "" {
-		id, err := mintHexTag("ev", 6)
+		id, err := mintHexTag(store.EventIDPrefix, 6)
 		if err != nil {
 			return store.ProtocolEvent{}, err
 		}
@@ -340,16 +339,7 @@ func (e *EventStore) Append(ctx context.Context, ev store.ProtocolEvent) (store.
 		ev.At = e.s.now()
 	}
 	ev.At = ev.At.UTC()
-	if len(ev.Audience) > 0 {
-		clean := make([]string, 0, len(ev.Audience))
-		for _, a := range ev.Audience {
-			a = strings.TrimSpace(a)
-			if a != "" && store.EventAudienceRE.MatchString(a) && !slices.Contains(clean, a) {
-				clean = append(clean, a)
-			}
-		}
-		ev.Audience = clean
-	}
+	ev = store.SanitizeProtocolEvent(ev)
 
 	var written store.ProtocolEvent
 	err := e.withWriteLock(func() error {
@@ -390,6 +380,15 @@ func (e *EventStore) Append(ctx context.Context, ev store.ProtocolEvent) (store.
 		for _, seg := range segs {
 			if seg.LastSeq > meta.LatestSeq {
 				segAhead = true
+				segEvs, _, _, serr := readEventFile(seg.Path, meta.LatestSeq)
+				if serr != nil {
+					return serr
+				}
+				for _, rev := range segEvs {
+					if store.IsDeviceNotifyEvent(rev) {
+						meta.NotifyCount++
+					}
+				}
 				meta.LatestSeq = seg.LastSeq
 			}
 		}
@@ -401,11 +400,17 @@ func (e *EventStore) Append(ctx context.Context, ev store.ProtocolEvent) (store.
 			activeFirst = meta.ActiveFirstSeq
 			activeLast = meta.LatestSeq
 		} else {
-			_, activeFirst, activeLast, err = readEventFile(logPath, meta.LatestSeq)
+			var activeEvs []store.ProtocolEvent
+			activeEvs, activeFirst, activeLast, err = readEventFile(logPath, meta.LatestSeq)
 			if err != nil {
 				return err
 			}
 			if activeLast > meta.LatestSeq {
+				for _, rev := range activeEvs {
+					if store.IsDeviceNotifyEvent(rev) {
+						meta.NotifyCount++
+					}
+				}
 				meta.LatestSeq = activeLast
 			}
 		}
@@ -474,6 +479,9 @@ func (e *EventStore) Append(ctx context.Context, ev store.ProtocolEvent) (store.
 		} else {
 			meta.FloorSeq = meta.ActiveFirstSeq
 		}
+		if store.IsDeviceNotifyEvent(ev) {
+			meta.NotifyCount++
+		}
 		if err := e.writeMeta(meta); err != nil {
 			return err
 		}
@@ -506,9 +514,10 @@ func (e *EventStore) readBounds() (eventSnapshot, error) {
 		if err != nil {
 			return err
 		}
+		metaLatest := meta.LatestSeq
 		snap.Meta = meta
 		snap.HasMeta = hasMeta
-		snap.LatestSeq = meta.LatestSeq
+		snap.LatestSeq = metaLatest
 
 		segs, err := e.listSegments()
 		if err != nil {
@@ -517,21 +526,42 @@ func (e *EventStore) readBounds() (eventSnapshot, error) {
 		var floorSeq, maxSegLast int64
 		if len(segs) > 0 {
 			floorSeq = segs[0].FirstSeq
-			maxSegLast = segs[len(segs)-1].LastSeq
-			if maxSegLast > snap.LatestSeq {
-				snap.LatestSeq = maxSegLast
+			for _, seg := range segs {
+				if seg.LastSeq > maxSegLast {
+					maxSegLast = seg.LastSeq
+				}
+				if seg.LastSeq > snap.LatestSeq {
+					segEvs, _, _, serr := readEventFile(seg.Path, snap.LatestSeq)
+					if serr != nil {
+						return serr
+					}
+					for _, rev := range segEvs {
+						if store.IsDeviceNotifyEvent(rev) {
+							snap.Meta.NotifyCount++
+						}
+					}
+					snap.LatestSeq = seg.LastSeq
+				}
 			}
 		}
 		fi, statErr := os.Stat(e.logPath())
 		var activeFirst, activeLast int64
-		if hasMeta && maxSegLast <= meta.LatestSeq && statErr == nil &&
-			fi.Size() == meta.ActiveSize && meta.ActiveFirstSeq > 0 && meta.LatestSeq >= meta.ActiveFirstSeq {
+		if hasMeta && maxSegLast <= metaLatest && statErr == nil &&
+			fi.Size() == meta.ActiveSize && meta.ActiveFirstSeq > 0 && metaLatest >= meta.ActiveFirstSeq {
 			activeFirst = meta.ActiveFirstSeq
-			activeLast = meta.LatestSeq
+			activeLast = metaLatest
 		} else {
-			_, activeFirst, activeLast, err = readEventFile(e.logPath(), snap.LatestSeq)
+			var activeEvs []store.ProtocolEvent
+			activeEvs, activeFirst, activeLast, err = readEventFile(e.logPath(), snap.LatestSeq)
 			if err != nil {
 				return err
+			}
+			if activeLast > snap.LatestSeq {
+				for _, rev := range activeEvs {
+					if store.IsDeviceNotifyEvent(rev) {
+						snap.Meta.NotifyCount++
+					}
+				}
 			}
 		}
 		if floorSeq == 0 && activeFirst > 0 {
@@ -564,9 +594,10 @@ func (e *EventStore) readSnapshot(minSeq int64) (eventSnapshot, error) {
 		if err != nil {
 			return err
 		}
+		metaLatest := meta.LatestSeq
 		snap.Meta = meta
 		snap.HasMeta = hasMeta
-		snap.LatestSeq = meta.LatestSeq
+		snap.LatestSeq = metaLatest
 
 		segs, err := e.listSegments()
 		if err != nil {
@@ -612,6 +643,13 @@ func (e *EventStore) readSnapshot(minSeq int64) (eventSnapshot, error) {
 			}
 		}
 		sort.Slice(snap.Events, func(i, j int) bool { return snap.Events[i].Seq < snap.Events[j].Seq })
+		if snap.LatestSeq > metaLatest && minSeq <= metaLatest {
+			for _, ev := range snap.Events {
+				if ev.Seq > metaLatest && store.IsDeviceNotifyEvent(ev) {
+					snap.Meta.NotifyCount++
+				}
+			}
+		}
 		if floorSeq > 0 {
 			snap.FloorSeq = floorSeq
 		} else if meta.FloorSeq > 0 {
@@ -633,10 +671,11 @@ func (e *EventStore) Bounds(ctx context.Context) (store.EventBounds, error) {
 		return store.EventBounds{}, err
 	}
 	return store.EventBounds{
-		Lineage:   snap.Meta.Lineage,
-		Epoch:     snap.Meta.Epoch,
-		FloorSeq:  snap.FloorSeq,
-		HighWater: snap.LatestSeq,
+		Lineage:     snap.Meta.Lineage,
+		Epoch:       snap.Meta.Epoch,
+		FloorSeq:    snap.FloorSeq,
+		HighWater:   snap.LatestSeq,
+		NotifyCount: snap.Meta.NotifyCount,
 	}, nil
 }
 
@@ -873,10 +912,11 @@ func (e *EventStore) pollScopedInternal(ctx context.Context, req store.ScopedEve
 	}
 
 	bounds := store.EventBounds{
-		Lineage:   initSnap.Meta.Lineage,
-		Epoch:     initSnap.Meta.Epoch,
-		FloorSeq:  initSnap.FloorSeq,
-		HighWater: initSnap.LatestSeq,
+		Lineage:     initSnap.Meta.Lineage,
+		Epoch:       initSnap.Meta.Epoch,
+		FloorSeq:    initSnap.FloorSeq,
+		HighWater:   initSnap.LatestSeq,
+		NotifyCount: initSnap.Meta.NotifyCount,
 	}
 
 	checkPinnedExpired := func(b store.EventBounds) error {
@@ -917,10 +957,11 @@ func (e *EventStore) pollScopedInternal(ctx context.Context, req store.ScopedEve
 		snap.HasMeta = true
 	}
 	bounds = store.EventBounds{
-		Lineage:   snap.Meta.Lineage,
-		Epoch:     snap.Meta.Epoch,
-		FloorSeq:  snap.FloorSeq,
-		HighWater: snap.LatestSeq,
+		Lineage:     snap.Meta.Lineage,
+		Epoch:       snap.Meta.Epoch,
+		FloorSeq:    snap.FloorSeq,
+		HighWater:   snap.LatestSeq,
+		NotifyCount: snap.Meta.NotifyCount,
 	}
 	if hasCursor && bounds.FloorSeq > 1 && startAfter < bounds.FloorSeq-1 {
 		return store.ScopedEventPage{}, store.EventBounds{}, store.NewCodedError("cursor_expired", store.ErrCursorExpired, false,

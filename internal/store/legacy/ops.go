@@ -596,14 +596,25 @@ func (o *OpsStore) ConsumeOutbox(ctx context.Context, host, agent, kind string) 
 		return store.OutboxMessage{}, false, err
 	}
 	p := filepath.Join(dir, agent+ext)
-	b, err := os.ReadFile(p)
-	if errors.Is(err, fs.ErrNotExist) {
-		return store.OutboxMessage{}, false, nil
-	}
+	claimTag, err := mintHexTag("consume", 6)
 	if err != nil {
 		return store.OutboxMessage{}, false, err
 	}
-	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	// Atomically claim the outbox file with a same-directory rename so at most
+	// one concurrent consumer receives ok=true (zero double-delivery).
+	claimPath := filepath.Join(dir, "."+agent+ext+"."+claimTag)
+	if err := os.Rename(p, claimPath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return store.OutboxMessage{}, false, nil
+		}
+		return store.OutboxMessage{}, false, err
+	}
+	b, err := os.ReadFile(claimPath)
+	if err != nil {
+		_ = os.Rename(claimPath, p)
+		return store.OutboxMessage{}, false, err
+	}
+	if err := os.Remove(claimPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return store.OutboxMessage{}, false, err
 	}
 	normHost := host
@@ -915,6 +926,9 @@ func (o *OpsStore) GetQuestionCard(ctx context.Context, taskID string) (store.Qu
 	var c store.QuestionCard
 	if err := json.Unmarshal(b, &c); err != nil {
 		return store.QuestionCard{}, false, fmt.Errorf("%w: question card for %s: %v", store.ErrCorrupt, taskID, err)
+	}
+	if c.Version != 1 {
+		return store.QuestionCard{}, false, fmt.Errorf("%w: question card for %s: unsupported version %d", store.ErrCorrupt, taskID, c.Version)
 	}
 	return c, true, nil
 }
@@ -1439,6 +1453,9 @@ func (o *OpsStore) ListLeaseEvents(ctx context.Context, resource string) ([]stor
 
 func (o *OpsStore) WithLeaseLock(ctx context.Context, resource string, fn func() error) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := o.s.checkWritable(); err != nil {
 		return err
 	}
 	dir, err := o.leaseDir(resource)

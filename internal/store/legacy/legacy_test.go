@@ -458,12 +458,12 @@ func TestLegacyRunStoreDelegationsJobsClaimsHoldsAndKeys(t *testing.T) {
 	if err != nil || !dDone.Terminal || dDone.State != store.RunStateDone {
 		t.Fatalf("ReplyDelegation: %+v err=%v", dDone, err)
 	}
-	dAmend, err := s.Runs().AmendDelegation(ctx, d1.ID, store.DelegationAmend{
+	dAmend, changedFields, err := s.Runs().AmendDelegation(ctx, d1.ID, store.DelegationAmend{
 		By:    "coord",
 		Patch: map[string]json.RawMessage{"summary": json.RawMessage(`"shipped v2"`)},
 	}, now.Add(4*time.Minute))
-	if err != nil || dAmend.Summary != "shipped v2" {
-		t.Fatalf("AmendDelegation: %+v err=%v", dAmend, err)
+	if err != nil || dAmend.Summary != "shipped v2" || len(changedFields) != 1 || changedFields[0] != "summary" {
+		t.Fatalf("AmendDelegation: %+v changed=%v err=%v", dAmend, changedFields, err)
 	}
 	dNotif, err := s.Runs().MarkDelegationNotified(ctx, d1.ID, now.Add(5*time.Minute))
 	if err != nil || !dNotif.Notified {
@@ -861,10 +861,15 @@ func TestLegacyOpsStoreAllOperationalDomains(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpdateSourceHealth: %v", err)
 	}
-	if err := s.Ops().SavePlan(ctx, "deadbeef01", store.ExecutionPlan{Bead: "task-1", Steps: []store.PlanStep{{Op: "github.pr.merge"}}}); err != nil {
+	plan := store.ExecutionPlan{Bead: "task-1", Steps: []store.PlanStep{{Op: "github.pr.merge"}}}
+	planDigest, err := plan.Digest()
+	if err != nil {
+		t.Fatalf("plan.Digest: %v", err)
+	}
+	if err := s.Ops().SavePlan(ctx, planDigest, plan); err != nil {
 		t.Fatalf("SavePlan: %v", err)
 	}
-	if err := s.Ops().AppendPlanEvent(ctx, "deadbeef01", store.PlanEvent{At: now, Kind: "checked", Class: 4, Level: 5, Pass: true}); err != nil {
+	if err := s.Ops().AppendPlanEvent(ctx, planDigest, store.PlanEvent{At: now, Kind: "checked", Class: 4, Level: 5, Pass: true}); err != nil {
 		t.Fatalf("AppendPlanEvent: %v", err)
 	}
 	if err := s.Ops().SaveWorkflow(ctx, store.WorkflowSpec{ID: "wf-1", Bead: "task-1", Steps: []store.WorkflowStep{{Name: "s1", Kind: "milestone"}}}); err != nil {
@@ -936,8 +941,8 @@ func TestLegacyOpsStoreAllOperationalDomains(t *testing.T) {
 		filepath.Join("leases", store.SHA256Hex([]byte("deploy:svc-a")), "fence"),
 		filepath.Join("watches", "watches.json"),
 		filepath.Join("timers", "tm-1.json"),
-		filepath.Join("plans", "deadbeef01", "plan.json"),
-		filepath.Join("plans", "deadbeef01", "events.jsonl"),
+		filepath.Join("plans", planDigest, "plan.json"),
+		filepath.Join("plans", planDigest, "events.jsonl"),
 		filepath.Join("workflows", "wf-1", "spec.json"),
 		filepath.Join("workflows", "wf-1", "events.jsonl"),
 		filepath.Join("councils", "task-1", "state.json"),
@@ -1201,5 +1206,486 @@ func TestLegacyReadOnlyCorruptAndPathTraversalGuards(t *testing.T) {
 	_, err = dbErrStore.Tasks().Get(ctx, "task-1")
 	if err == nil || errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("database stderr must not be misclassified as ErrTaskNotFound: %v", err)
+	}
+}
+
+func TestLegacyTaskStoreLiveBDCLICompatibility(t *testing.T) {
+	ctx := context.Background()
+	var calls [][]string
+	s, _ := openTestStore(t, func(cfg *legacy.Config) {
+		cfg.BDRunner = func(_ context.Context, _ []string, args ...string) ([]byte, []byte, error) {
+			calls = append(calls, slices.Clone(args))
+			switch args[0] {
+			case "search":
+				return []byte(`[
+					{"id":"task-1","title":"auth fix 1","status":"open","parent":"epic-1"},
+					{"id":"task-2","title":"auth fix 2","status":"open","parent":"epic-2"},
+					{"id":"task-3","title":"auth fix 3","status":"open","dependencies":[{"depends_on_id":"epic-1","type":"parent-child"}]}
+				]`), nil, nil
+			case "list":
+				return []byte(`[]`), nil, nil
+			default:
+				return []byte(`{}`), nil, nil
+			}
+		}
+	})
+
+	// 1. NonClosed must never pass "paused" to live bd list --status.
+	if _, err := s.Tasks().NonClosed(ctx); err != nil {
+		t.Fatalf("NonClosed: %v", err)
+	}
+	last := calls[len(calls)-1]
+	if !slices.Contains(last, "open,in_progress,needs_me,blocked") || strings.Contains(strings.Join(last, " "), "paused") {
+		t.Fatalf("NonClosed args = %v, want open,in_progress,needs_me,blocked without paused", last)
+	}
+
+	// Filtering exclusively for paused returns empty without invoking bd.
+	beforeCalls := len(calls)
+	pausedOnly, err := s.Tasks().List(ctx, store.TaskFilter{Statuses: []string{store.StatusPaused}})
+	if err != nil || len(pausedOnly) != 0 || len(calls) != beforeCalls {
+		t.Fatalf("List(paused only) = %v err=%v calls delta=%d", pausedOnly, err, len(calls)-beforeCalls)
+	}
+
+	// 2. Unclaim uses top-level `bd unclaim <id>`, not `bd update --unclaim`.
+	if err := s.Tasks().Unclaim(ctx, "task-1"); err != nil {
+		t.Fatalf("Unclaim: %v", err)
+	}
+	last = calls[len(calls)-1]
+	if len(last) != 2 || last[0] != "unclaim" || last[1] != "task-1" {
+		t.Fatalf("Unclaim args = %v, want [unclaim task-1]", last)
+	}
+
+	// 3. Update(Pinned) fails closed without invoking bd with nonexistent --pin/--unpin.
+	beforeCalls = len(calls)
+	pinned := true
+	if _, err := s.Tasks().Update(ctx, "task-1", store.TaskUpdateInput{Pinned: &pinned}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("Update(Pinned) err = %v, want ErrInvalidInput", err)
+	}
+	if len(calls) != beforeCalls {
+		t.Fatalf("Update(Pinned) must not invoke bd, got %d extra calls", len(calls)-beforeCalls)
+	}
+
+	// 4. RemoveDep omits --type (live `bd dep remove` takes no --type flag).
+	if err := s.Tasks().RemoveDep(ctx, "task-1", "task-2", store.DepRelated); err != nil {
+		t.Fatalf("RemoveDep: %v", err)
+	}
+	last = calls[len(calls)-1]
+	if len(last) != 4 || last[0] != "dep" || last[1] != "remove" || last[2] != "task-1" || last[3] != "task-2" {
+		t.Fatalf("RemoveDep args = %v, want [dep remove task-1 task-2]", last)
+	}
+
+	// 5. Search narrows status when IncludeClosed is false and honors Assignee, ClosedAfter, ParentID, and Limit.
+	closedAfter := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	found, err := s.Tasks().Search(ctx, "auth", store.TaskFilter{
+		Assignee:    "alice",
+		ParentID:    "epic-1",
+		ClosedAfter: closedAfter,
+		Limit:       1,
+	})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	last = calls[len(calls)-1]
+	joined := strings.Join(last, " ")
+	for _, want := range []string{"--status open,in_progress,needs_me,blocked", "--assignee alice", "--closed-after 2026-06-01T00:00:00Z", "--limit 0"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("Search args %q missing %q", joined, want)
+		}
+	}
+	if len(found) != 1 || found[0].ID != "task-1" {
+		t.Fatalf("Search filtered by ParentID+Limit = %+v, want [task-1]", found)
+	}
+}
+
+func TestLegacyEventStoreIDSanitizationAndNotifyCountRecovery(t *testing.T) {
+	ctx := context.Background()
+	s, stateDir := openTestStore(t)
+
+	ev1, err := s.Events().Append(ctx, store.ProtocolEvent{
+		Kind:     "notify.needs_me",
+		Audience: []string{"device"},
+		Subject:  store.EventSubject{Bead: "\x1b[31mtask-1\x1b[0m"},
+		Text:     "Secret Bearer tok_supersecret_999999999999 https://box.ts.net/tap/signed-abc",
+		Data:     json.RawMessage(`{"version":1,"event":"needs_me","title":"Alert","body":"token=ghp_1234567890abcdef123456","inbox_url":"https://box.example.com/inbox"}`),
+	})
+	if err != nil {
+		t.Fatalf("Append notify.needs_me: %v", err)
+	}
+	if !store.EventIDRE.MatchString(ev1.ID) {
+		t.Fatalf("minted event ID %q does not match evt-<12 hex>", ev1.ID)
+	}
+	rawLog, err := os.ReadFile(filepath.Join(stateDir, "events", "log.jsonl"))
+	if err != nil {
+		t.Fatalf("read log.jsonl: %v", err)
+	}
+	for _, leak := range []string{"tok_supersecret", "ghp_1234567890", "/tap/", "\x1b["} {
+		if strings.Contains(string(rawLog), leak) {
+			t.Fatalf("log.jsonl leaked unsanitized %q: %s", leak, rawLog)
+		}
+	}
+	// Non-device notify event must not increment NotifyCount.
+	if _, err := s.Events().Append(ctx, store.ProtocolEvent{
+		Kind:     "notify.needs_me",
+		Audience: []string{"desk"},
+		Text:     "desk only",
+	}); err != nil {
+		t.Fatalf("Append non-device: %v", err)
+	}
+	bounds, err := s.Events().Bounds(ctx)
+	if err != nil || bounds.NotifyCount != 1 {
+		t.Fatalf("Bounds after 1 device notify + 1 desk notify = %+v err=%v, want NotifyCount=1", bounds, err)
+	}
+
+	// Simulate an interrupted write where meta.json lags behind log.jsonl by 1 device notify event.
+	metaPath := filepath.Join(stateDir, "events", "meta.json")
+	metaBytes, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("read meta.json: %v", err)
+	}
+	var staleMeta store.EventLogMeta
+	if err := json.Unmarshal(metaBytes, &staleMeta); err != nil {
+		t.Fatalf("unmarshal meta.json: %v", err)
+	}
+	staleMeta.LatestSeq = 0
+	staleMeta.ActiveSize = 0
+	staleMeta.ActiveFirstSeq = 0
+	staleMeta.NotifyCount = 0
+	staleBytes, _ := json.MarshalIndent(staleMeta, "", "  ")
+	if err := os.WriteFile(metaPath, staleBytes, 0o600); err != nil {
+		t.Fatalf("write stale meta.json: %v", err)
+	}
+
+	// Bounds() must recover NotifyCount=1 from log.jsonl without mutating disk.
+	recoveredBounds, err := s.Events().Bounds(ctx)
+	if err != nil || recoveredBounds.NotifyCount != 1 || recoveredBounds.HighWater != 2 {
+		t.Fatalf("Bounds recovery = %+v err=%v, want NotifyCount=1 HighWater=2", recoveredBounds, err)
+	}
+	// Next Append() must also recover NotifyCount=1 and increment to 2 on a second device notify event.
+	if _, err := s.Events().Append(ctx, store.ProtocolEvent{
+		Kind:     "notify.pr_ready",
+		Audience: []string{"device"},
+		Text:     "PR ready",
+	}); err != nil {
+		t.Fatalf("Append second device notify: %v", err)
+	}
+	finalBounds, err := s.Events().Bounds(ctx)
+	if err != nil || finalBounds.NotifyCount != 2 {
+		t.Fatalf("Bounds after crash-recovered Append = %+v err=%v, want NotifyCount=2", finalBounds, err)
+	}
+}
+
+func TestLegacyAmendDelegationInvariantsAndAppendJobEvent(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 3, 10, 0, 0, 0, time.UTC)
+	s, stateDir := openTestStore(t)
+
+	// 1. Legacy prose-only delegation (Result == nil) can be amended, and event carries Summary/Beads/Error.
+	dLegacy, err := s.Runs().CreateDelegation(ctx, store.DelegationRequest{Goal: "Legacy prose reply", Bead: "task-1"}, now)
+	if err != nil {
+		t.Fatalf("CreateDelegation legacy: %v", err)
+	}
+	if _, err := s.Runs().ReplyDelegation(ctx, dLegacy.ID, store.DelegationReply{
+		State:   store.RunStateDone,
+		Summary: "Initial prose finish",
+		Beads:   []string{"task-1"},
+		By:      "coord",
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("ReplyDelegation legacy: %v", err)
+	}
+	dLegacyAmended, changed, err := s.Runs().AmendDelegation(ctx, dLegacy.ID, store.DelegationAmend{
+		By:    "coord",
+		Patch: map[string]json.RawMessage{"summary": json.RawMessage(`"Amended prose finish"`), "beads": json.RawMessage(`["task-1","task-2"]`)},
+	}, now.Add(2*time.Minute))
+	if err != nil || dLegacyAmended.Summary != "Amended prose finish" || len(dLegacyAmended.Beads) != 2 {
+		t.Fatalf("AmendDelegation legacy prose: %+v changed=%v err=%v", dLegacyAmended, changed, err)
+	}
+	lastEv := dLegacyAmended.Events[len(dLegacyAmended.Events)-1]
+	if !lastEv.Amended || lastEv.Summary != "Amended prose finish" || len(lastEv.Beads) != 2 {
+		t.Fatalf("expected amended DelegationEvent to carry Summary/Beads, got %+v", lastEv)
+	}
+
+	// 2. Typed delegation with Verified entries: forgery refused, outcome change refused, empty summary refused,
+	//    mutating changes strips invalidated Verified entry while keeping untouched entries, no-op is Deduped.
+	dTyped, err := s.Runs().CreateDelegation(ctx, store.DelegationRequest{Goal: "Typed verified", Bead: "task-3"}, now)
+	if err != nil {
+		t.Fatalf("CreateDelegation typed: %v", err)
+	}
+	if _, err := s.Runs().ReplyDelegation(ctx, dTyped.ID, store.DelegationReply{
+		State:   store.RunStateDone,
+		Summary: "Shipped PR",
+		Beads:   []string{"task-3"},
+		By:      "coord",
+		Result: &store.RunResult{
+			Outcome: store.RunStateDone,
+			Summary: "Shipped PR",
+			Beads:   []string{"task-3"},
+			Changes: []store.RunChange{{Kind: "pr", State: "open", Source: "asserted"}},
+			Artifacts: []store.RunArtifact{
+				{Path: "report.txt", SHA256: strings.Repeat("b", 64)},
+			},
+			Verified: []store.RunVerification{
+				{Field: "changes[0].state", By: "ticker", At: now},
+				{Field: "artifacts[0].sha256", By: "verifier", At: now},
+			},
+		},
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("ReplyDelegation typed: %v", err)
+	}
+
+	if _, _, err := s.Runs().AmendDelegation(ctx, dTyped.ID, store.DelegationAmend{
+		By:    "coord",
+		Patch: map[string]json.RawMessage{"verified": json.RawMessage(`[{"field":"summary","by":"attacker","at":"2026-06-03T10:00:00Z"}]`)},
+	}, now.Add(2*time.Minute)); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("verified forgery must fail with ErrInvalidInput, got %v", err)
+	}
+	if _, _, err := s.Runs().AmendDelegation(ctx, dTyped.ID, store.DelegationAmend{
+		By:    "coord",
+		Patch: map[string]json.RawMessage{"outcome": json.RawMessage(`"blocked"`)},
+	}, now.Add(2*time.Minute)); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("outcome change must fail with ErrInvalidInput, got %v", err)
+	}
+	if _, _, err := s.Runs().AmendDelegation(ctx, dTyped.ID, store.DelegationAmend{
+		By:    "coord",
+		Patch: map[string]json.RawMessage{"summary": json.RawMessage(`""`)},
+	}, now.Add(2*time.Minute)); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("empty summary must fail with ErrInvalidInput, got %v", err)
+	}
+
+	dStripped, changed, err := s.Runs().AmendDelegation(ctx, dTyped.ID, store.DelegationAmend{
+		By:    "coord",
+		Patch: map[string]json.RawMessage{"changes": json.RawMessage(`[{"kind":"pr","state":"merged","source":"asserted"}]`)},
+	}, now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("AmendDelegation changes: %v", err)
+	}
+	if dStripped.Result == nil || len(dStripped.Result.Verified) != 1 || dStripped.Result.Verified[0].Field != "artifacts[0].sha256" {
+		t.Fatalf("expected invalidated changes verification stripped, got %+v", dStripped.Result)
+	}
+	if !slices.Contains(changed, "changes") || !slices.Contains(changed, "verified") {
+		t.Fatalf("changed = %v, want changes and verified", changed)
+	}
+
+	// No-op amend returns Deduped without appending a new event.
+	evCountBefore := len(dStripped.Events)
+	dNoop, noopChanged, err := s.Runs().AmendDelegation(ctx, dTyped.ID, store.DelegationAmend{
+		By:    "coord",
+		Patch: map[string]json.RawMessage{"summary": json.RawMessage(`"Shipped PR"`)},
+	}, now.Add(4*time.Minute))
+	if err != nil || !dNoop.Deduped || len(noopChanged) != 0 || len(dNoop.Events) != evCountBefore {
+		t.Fatalf("no-op amend = %+v changed=%v err=%v", dNoop, noopChanged, err)
+	}
+
+	// 3. AppendJobEvent refuses nonexistent job with ErrJobNotFound and leaves no orphan events.jsonl.
+	missingJobID := strings.Repeat("c", 64)
+	if err := s.Runs().AppendJobEvent(ctx, store.JobSpec{ID: missingJobID}, store.JobEvent{Kind: store.JobEventClaimed}); !errors.Is(err, store.ErrJobNotFound) {
+		t.Fatalf("AppendJobEvent missing job = %v, want ErrJobNotFound", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "jobs", missingJobID, "events.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("AppendJobEvent must not create orphan events.jsonl, stat err=%v", err)
+	}
+}
+
+func TestLegacyReadOnlyLocksDesktopBusyAndConsumeOutboxRace(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. All With*Lock helpers refuse writes on ReadOnly store and never create stateDir.
+	ro, roStateDir := openTestStore(t, func(cfg *legacy.Config) {
+		cfg.ReadOnly = true
+	})
+	lockChecks := []struct {
+		name string
+		err  error
+	}{
+		{"Reviews.WithLock", ro.Reviews().WithLock(ctx, "task-1", func() error { return nil })},
+		{"Distill.WithLock", ro.Distill().WithLock(ctx, func() error { return nil })},
+		{"Ops.WithOutboxLedgerLock", ro.Ops().WithOutboxLedgerLock(ctx, func(*store.OutboxLedger) (bool, error) { return false, nil })},
+		{"Ops.WithLeaseLock", ro.Ops().WithLeaseLock(ctx, "deploy:a", func() error { return nil })},
+		{"Ops.WithWatchesLock", ro.Ops().WithWatchesLock(ctx, func() error { return nil })},
+		{"Ops.WithTimersLock", ro.Ops().WithTimersLock(ctx, func() error { return nil })},
+		{"Ops.WithScheduleLock", ro.Ops().WithScheduleLock(ctx, func(*store.ScheduleState) (bool, error) { return false, nil })},
+		{"Ops.WithNotifyLock", ro.Ops().WithNotifyLock(ctx, func() error { return nil })},
+		{"Ops.WithDesktopLock", ro.Ops().WithDesktopLock(ctx, func() error { return nil })},
+	}
+	for _, tc := range lockChecks {
+		if !errors.Is(tc.err, store.ErrReadOnly) {
+			t.Errorf("%s on ReadOnly store = %v, want ErrReadOnly", tc.name, tc.err)
+		}
+	}
+	if _, err := os.Stat(roStateDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadOnly With*Lock calls mutated empty stateDir %s (stat err=%v)", roStateDir, err)
+	}
+
+	// 2. WithDesktopLock is non-blocking and returns ErrBusy on concurrent contention.
+	rw, _ := openTestStore(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- rw.Ops().WithDesktopLock(ctx, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	if err := rw.Ops().WithDesktopLock(ctx, func() error { return nil }); !errors.Is(err, store.ErrBusy) {
+		close(release)
+		t.Fatalf("concurrent WithDesktopLock = %v, want ErrBusy", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("holder WithDesktopLock: %v", err)
+	}
+
+	// 3. ConsumeOutbox atomically delivers a queued message to at most one concurrent consumer.
+	if err := rw.Ops().QueueOutbox(ctx, store.OutboxMessage{
+		Host:  store.OutboxHostLocal,
+		Agent: "worker-race",
+		Kind:  store.OutboxKindBrief,
+		Body:  "deliver once",
+	}); err != nil {
+		t.Fatalf("QueueOutbox: %v", err)
+	}
+	const racers = 16
+	start := make(chan struct{})
+	wonCh := make(chan int, racers)
+	errCh := make(chan error, racers)
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			msg, ok, err := rw.Ops().ConsumeOutbox(ctx, store.OutboxHostLocal, "worker-race", store.OutboxKindBrief)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if ok {
+				if msg.Body != "deliver once" {
+					errCh <- errors.New("unexpected body: " + msg.Body)
+					return
+				}
+				wonCh <- 1
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(wonCh)
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("ConsumeOutbox race error: %v", err)
+	}
+	wins := 0
+	for w := range wonCh {
+		wins += w
+	}
+	if wins != 1 {
+		t.Fatalf("ConsumeOutbox concurrent winners = %d, want exactly 1", wins)
+	}
+}
+
+func TestLegacyStrictValidationImmutabilityAndVerifyLock(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	s, stateDir := openTestStore(t)
+
+	// 1. Strict version & DesktopReceipt validation on load.
+	if err := os.MkdirAll(filepath.Join(stateDir, "cards", "task-badver"), 0o700); err != nil {
+		t.Fatalf("mkdir card: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "cards", "task-badver", "question.json"), []byte(`{"version":2,"bead":"task-badver"}`), 0o600); err != nil {
+		t.Fatalf("write bad card: %v", err)
+	}
+	if _, _, err := s.Ops().GetQuestionCard(ctx, "task-badver"); !errors.Is(err, store.ErrCorrupt) {
+		t.Fatalf("GetQuestionCard bad version = %v, want ErrCorrupt", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(stateDir, "notify"), 0o700); err != nil {
+		t.Fatalf("mkdir notify: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "notify", "status.json"), []byte(`{"version":2,"sinks":{}}`), 0o600); err != nil {
+		t.Fatalf("write bad notify status: %v", err)
+	}
+	if _, err := s.Ops().LoadNotifyStatus(ctx); !errors.Is(err, store.ErrCorrupt) {
+		t.Fatalf("LoadNotifyStatus bad version = %v, want ErrCorrupt", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(stateDir, "desktop"), 0o700); err != nil {
+		t.Fatalf("mkdir desktop: %v", err)
+	}
+	for _, bad := range []string{
+		`{"version":2,"items":{}}`,
+		`{"version":1}`,
+		`{"version":1,"items":{"k":{"reason":"needs_me","state":"bogus","detected":"2026-06-03T12:00:00Z"}}}`,
+		`{"version":1,"items":{"k":{"reason":"needs_me","state":"failed","attempts":4,"detected":"2026-06-03T12:00:00Z"}}}`,
+		`{"version":1,"items":{"k":{"reason":"needs_me","state":"detected","attempts":0}}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(stateDir, "desktop", "notifications.json"), []byte(bad), 0o600); err != nil {
+			t.Fatalf("write bad desktop journal: %v", err)
+		}
+		if _, err := s.Ops().LoadDesktopJournal(ctx); !errors.Is(err, store.ErrCorrupt) {
+			t.Fatalf("LoadDesktopJournal(%s) = %v, want ErrCorrupt", bad, err)
+		}
+	}
+
+	// 2. Plan & workflow immutability and digest verification.
+	plan := store.ExecutionPlan{Bead: "task-1", Steps: []store.PlanStep{{Op: "github.pr.merge"}}}
+	digest, err := plan.Digest()
+	if err != nil {
+		t.Fatalf("plan.Digest: %v", err)
+	}
+	if err := s.Ops().SavePlan(ctx, "wrongdigest", plan); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("SavePlan digest mismatch = %v, want ErrInvalidInput", err)
+	}
+	if err := s.Ops().SavePlan(ctx, digest, plan); err != nil {
+		t.Fatalf("SavePlan: %v", err)
+	}
+	if _, ok, err := s.Ops().GetPlan(ctx, digest); err != nil || !ok {
+		t.Fatalf("GetPlan: ok=%v err=%v", ok, err)
+	}
+	// Tampering plan.json on disk fails closed with ErrCorrupt.
+	if err := os.WriteFile(filepath.Join(stateDir, "plans", digest, "plan.json"), []byte(`{"bead":"tampered","steps":[]}`), 0o600); err != nil {
+		t.Fatalf("tamper plan.json: %v", err)
+	}
+	if _, _, err := s.Ops().GetPlan(ctx, digest); !errors.Is(err, store.ErrCorrupt) {
+		t.Fatalf("GetPlan tampered = %v, want ErrCorrupt", err)
+	}
+
+	wf := store.WorkflowSpec{ID: "wf-immut", Bead: "task-1", Steps: []store.WorkflowStep{{Name: "s1", Kind: "milestone"}}}
+	if err := s.Ops().SaveWorkflow(ctx, wf); err != nil {
+		t.Fatalf("SaveWorkflow: %v", err)
+	}
+	if err := s.Ops().SaveWorkflow(ctx, wf); !errors.Is(err, store.ErrAlreadyExists) {
+		t.Fatalf("SaveWorkflow duplicate = %v, want ErrAlreadyExists", err)
+	}
+	if loaded, ok, err := s.Ops().GetWorkflow(ctx, "wf-immut"); err != nil || !ok || loaded.Digest == "" {
+		t.Fatalf("GetWorkflow: %+v ok=%v err=%v", loaded, ok, err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "workflows", "wf-immut", "spec.json"), []byte(`{"version":1,"id":"wf-immut","bead":"tampered","digest":"bad","steps":[]}`), 0o600); err != nil {
+		t.Fatalf("tamper spec.json: %v", err)
+	}
+	if _, _, err := s.Ops().GetWorkflow(ctx, "wf-immut"); !errors.Is(err, store.ErrCorrupt) {
+		t.Fatalf("GetWorkflow tampered = %v, want ErrCorrupt", err)
+	}
+
+	// 3. Concurrent VerifyStore.PutMark writes are serialized without lost updates.
+	const nMarks = 10
+	var wg sync.WaitGroup
+	for i := 0; i < nMarks; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := "task-v-" + string(rune('a'+idx))
+			if err := s.Verify().PutMark(ctx, id, store.VerifyMark{At: now}); err != nil {
+				t.Errorf("PutMark %s: %v", id, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	vst, err := s.Verify().Load(ctx)
+	if err != nil || len(vst.Verified) != nMarks {
+		t.Fatalf("Verify().Load after concurrent PutMark = %d marks (err=%v), want %d", len(vst.Verified), err, nMarks)
 	}
 }

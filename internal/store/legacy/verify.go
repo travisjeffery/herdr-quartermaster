@@ -24,6 +24,7 @@ type VerifyStore struct {
 }
 
 func (v *VerifyStore) path() string      { return filepath.Join(v.s.cfg.StateDir, "verify-state.json") }
+func (v *VerifyStore) lockPath() string  { return filepath.Join(v.s.cfg.StateDir, "verify-state.lock") }
 func (v *VerifyStore) statePath() string { return filepath.Join(v.s.cfg.StateDir, "state.json") }
 
 func (v *VerifyStore) Load(ctx context.Context) (store.VerifyState, error) {
@@ -98,12 +99,14 @@ func (v *VerifyStore) PutMark(ctx context.Context, taskID string, mark store.Ver
 	if strings.TrimSpace(taskID) == "" {
 		return fmt.Errorf("%w: task id is required", store.ErrInvalidInput)
 	}
-	st, err := v.Load(ctx)
-	if err != nil {
-		return err
-	}
-	st.Verified[taskID] = mark
-	return v.Save(ctx, st)
+	return withFlock(v.s.cfg.StateDir, v.lockPath(), func() error {
+		st, err := v.Load(ctx)
+		if err != nil {
+			return err
+		}
+		st.Verified[taskID] = mark
+		return v.Save(ctx, st)
+	})
 }
 
 func (v *VerifyStore) DeleteMark(ctx context.Context, taskID string) error {
@@ -113,15 +116,17 @@ func (v *VerifyStore) DeleteMark(ctx context.Context, taskID string) error {
 	if err := v.s.checkWritable(); err != nil {
 		return err
 	}
-	st, err := v.Load(ctx)
-	if err != nil {
-		return err
-	}
-	if _, ok := st.Verified[taskID]; !ok {
-		return nil
-	}
-	delete(st.Verified, taskID)
-	return v.Save(ctx, st)
+	return withFlock(v.s.cfg.StateDir, v.lockPath(), func() error {
+		st, err := v.Load(ctx)
+		if err != nil {
+			return err
+		}
+		if _, ok := st.Verified[taskID]; !ok {
+			return nil
+		}
+		delete(st.Verified, taskID)
+		return v.Save(ctx, st)
+	})
 }
 
 func (v *VerifyStore) GetRepo(ctx context.Context, repoSlug string) (store.VerifyRepo, bool, error) {
@@ -143,10 +148,12 @@ func (v *VerifyStore) PutRepo(ctx context.Context, repoSlug string, repo store.V
 	if strings.TrimSpace(repoSlug) == "" {
 		return fmt.Errorf("%w: repo slug is required", store.ErrInvalidInput)
 	}
-	st, err := v.Load(ctx)
-	if err != nil {
-		return err
-	}
-	st.VerifyRepos[repoSlug] = repo
-	return v.Save(ctx, st)
+	return withFlock(v.s.cfg.StateDir, v.lockPath(), func() error {
+		st, err := v.Load(ctx)
+		if err != nil {
+			return err
+		}
+		st.VerifyRepos[repoSlug] = repo
+		return v.Save(ctx, st)
+	})
 }

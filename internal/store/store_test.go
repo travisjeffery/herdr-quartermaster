@@ -371,4 +371,118 @@ func TestCanonicalJSONDeterminism(t *testing.T) {
 	if !strings.Contains(string(raw), `"<tag>&ok"`) {
 		t.Fatalf("CanonicalJSON unexpectedly HTML-escaped output: %s", raw)
 	}
+	// Float formatting must match encoding/json (no scientific notation at 1e6)
+	// while preserving exact 64-bit integers.
+	numRaw, err := store.CanonicalJSON(map[string]any{
+		"f": 1000000.5,
+		"i": int64(9007199254740993),
+	})
+	if err != nil {
+		t.Fatalf("CanonicalJSON(numbers): %v", err)
+	}
+	if want := `{"f":1000000.5,"i":9007199254740993}`; string(numRaw) != want {
+		t.Fatalf("CanonicalJSON(numbers) = %s, want %s", numRaw, want)
+	}
+}
+
+func TestSanitizeProtocolEventAndDeviceNotify(t *testing.T) {
+	ev := store.ProtocolEvent{
+		V:        store.ProtocolVersion,
+		Kind:     "notify.needs_me",
+		Audience: []string{"device", "device", "BAD AUDIENCE", "desk"},
+		Subject: store.EventSubject{
+			Bead: "\x1b[31mtask-1\x1b[0m",
+		},
+		Text: "Bearer secret_token_1234567890 https://host.ts.net/tap/tok-abc",
+		Data: json.RawMessage(`{"version":1,"event":"needs_me","at":"2026-06-01T10:00:00Z","title":"Need \u001b[31mhelp\u001b[0m","body":"tap: https://100.64.0.1:8080/tap/abc","inbox_url":"https://box.example.com/inbox"}`),
+	}
+	clean := store.SanitizeProtocolEvent(ev)
+	if !store.IsDeviceNotifyEvent(clean) {
+		t.Fatalf("expected IsDeviceNotifyEvent=true for %+v", clean)
+	}
+	if strings.Contains(clean.Text, "secret_token") || strings.Contains(clean.Text, "/tap/") {
+		t.Fatalf("expected Text redacted, got %q", clean.Text)
+	}
+	if clean.Subject.Bead != "task-1" {
+		t.Fatalf("expected ANSI stripped from Subject.Bead, got %q", clean.Subject.Bead)
+	}
+	if len(clean.Audience) != 2 || clean.Audience[0] != "device" || clean.Audience[1] != "desk" {
+		t.Fatalf("unexpected sanitized Audience: %v", clean.Audience)
+	}
+	var env store.NotifyEnvelope
+	if err := json.Unmarshal(clean.Data, &env); err != nil {
+		t.Fatalf("unmarshal sanitized NotifyEnvelope: %v", err)
+	}
+	if env.InboxURL != "https://box.example.com/inbox" {
+		t.Fatalf("expected safe /inbox URL preserved, got %q", env.InboxURL)
+	}
+	if strings.Contains(env.Body, "/tap/") || strings.Contains(env.Title, "\x1b") {
+		t.Fatalf("expected NotifyEnvelope sanitized, got %+v", env)
+	}
+
+	// Tap URL in inbox_url must be dropped.
+	evTap := store.ProtocolEvent{
+		Kind: "notify.needs_me",
+		Data: json.RawMessage(`{"version":1,"event":"needs_me","title":"t","body":"b","inbox_url":"https://box.example.com/tap/signed"}`),
+	}
+	cleanTap := store.SanitizeProtocolEvent(evTap)
+	var envTap store.NotifyEnvelope
+	if err := json.Unmarshal(cleanTap.Data, &envTap); err != nil {
+		t.Fatalf("unmarshal envTap: %v", err)
+	}
+	if envTap.InboxURL != "" {
+		t.Fatalf("expected /tap/ inbox_url rejected, got %q", envTap.InboxURL)
+	}
+
+	if store.IsDeviceNotifyEvent(store.ProtocolEvent{Kind: "notify.needs_me", Audience: []string{"desk"}}) {
+		t.Fatalf("non-device audience must not count as device notify")
+	}
+	if store.IsDeviceNotifyEvent(store.ProtocolEvent{Kind: "notify.unknown", Audience: []string{"device"}}) {
+		t.Fatalf("unknown notify subtype must not count as device notify")
+	}
+}
+
+func TestAmendRunResultInvariants(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+	base := store.RunResult{
+		Outcome: store.RunStateDone,
+		Summary: "Initial shipped summary",
+		Beads:   []string{"task-1"},
+		Changes: []store.RunChange{{Kind: "pr", URL: "https://example.com/pr/1", State: "open", Source: "asserted"}},
+		Artifacts: []store.RunArtifact{
+			{Path: "out.txt", SHA256: strings.Repeat("a", 64)},
+		},
+		Verified: []store.RunVerification{
+			{Field: "changes[0].state", By: "ticker", At: t0},
+			{Field: "artifacts[0].sha256", By: "verifier", At: t0},
+		},
+	}
+
+	// Patching verified is strictly refused.
+	if _, _, err := store.AmendRunResult(base, map[string]json.RawMessage{
+		"verified": json.RawMessage(`[{"field":"summary","by":"forged","at":"2026-06-01T09:00:00Z"}]`),
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for verified patch, got %v", err)
+	}
+
+	// Forging changes[].source="verified" is strictly refused.
+	if _, _, err := store.AmendRunResult(base, map[string]json.RawMessage{
+		"changes": json.RawMessage(`[{"kind":"pr","source":"verified"}]`),
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for forged change source, got %v", err)
+	}
+
+	// Amending changes strips changes[0].state verification while retaining untouched artifacts verification.
+	merged, changed, err := store.AmendRunResult(base, map[string]json.RawMessage{
+		"changes": json.RawMessage(`[{"kind":"pr","url":"https://example.com/pr/1","state":"merged","source":"asserted"}]`),
+	})
+	if err != nil {
+		t.Fatalf("AmendRunResult(changes): %v", err)
+	}
+	if len(merged.Verified) != 1 || merged.Verified[0].Field != "artifacts[0].sha256" {
+		t.Fatalf("expected only untouched artifacts verification retained, got %+v", merged.Verified)
+	}
+	if len(changed) != 2 || changed[0] != "changes" || changed[1] != "verified" {
+		t.Fatalf("changed = %v, want [changes verified]", changed)
+	}
 }

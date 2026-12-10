@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -11,16 +12,20 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Sequenced protocol event log and confidential AEAD cursor (cur1.*) constants.
 const (
 	ProtocolVersion            = 1
 	EventLogVersion            = 1
+	EventIDPrefix              = "evt"
 	EventLogDefaultLimit       = 50
 	EventLogMaxLimit           = 500
 	EventLogScopedDefaultLimit = 50
@@ -64,6 +69,7 @@ const (
 )
 
 var (
+	EventIDRE         = regexp.MustCompile(`^evt-[0-9a-f]{12}$`)
 	EventKindRE       = regexp.MustCompile(`^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$`)
 	EventKindFilterRE = regexp.MustCompile(`^[a-z][a-z0-9_]*\.(?:[a-z][a-z0-9_]*|\*)$`)
 	EventAudienceRE   = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
@@ -109,10 +115,11 @@ type EventLogMeta struct {
 
 // EventBounds describes the current live sequence bounds of the event log.
 type EventBounds struct {
-	Lineage   string
-	Epoch     string
-	FloorSeq  int64
-	HighWater int64
+	Lineage     string
+	Epoch       string
+	FloorSeq    int64
+	HighWater   int64
+	NotifyCount uint64
 }
 
 // EventFilter narrows protocol event queries by kind, audience, and subject task.
@@ -488,6 +495,272 @@ func OpenEventCursor(key []byte, token string, scope CursorScope, bounds EventBo
 		return CursorPayload{}, expired()
 	}
 	return p, nil
+}
+
+// Known device notify event subtypes matching config.go:notifyKnownEvents.
+var knownDeviceNotifyEvents = map[string]bool{
+	"pr_merged":      true,
+	"pr_green":       true,
+	"pr_ready":       true,
+	"needs_me":       true,
+	"blocked":        true,
+	"worker_blocked": true,
+	"inbox_runner":   true,
+}
+
+// IsDeviceNotifyEvent reports whether e is a device-audience notification event
+// counted in EventLogMeta.NotifyCount (matching eventlog.go:isDeviceNotifyEvent).
+func IsDeviceNotifyEvent(e ProtocolEvent) bool {
+	if !slices.Contains(e.Audience, "device") {
+		return false
+	}
+	kind, ok := strings.CutPrefix(e.Kind, "notify.")
+	return ok && knownDeviceNotifyEvents[kind]
+}
+
+const (
+	notifyEnvelopeVersion = 1
+	notifyMaxTitleRunes   = 200
+	notifyMaxBodyRunes    = 1000
+	notifyMaxSummaryRunes = 240
+)
+
+var (
+	eventANSIRe         = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
+	eventTapLabeledRe   = regexp.MustCompile(`(?i)\btap(?:\s+(?:link|links|url))?\s*[:=]\s*(?:(?:https?|wss?|ftp)://|/(?:tap|tap-links|inbox(?:/(?:plan|distill))?)/)[^\s<>"'\x60)\]]+`)
+	eventTapURLRe       = regexp.MustCompile(`(?i)(?:https?|wss?|ftp)://[^\s<>"'\x60)\]]*/(?:tap|tap-links|inbox(?:/(?:plan|distill))?)(?:/[^\s<>"'\x60)\]]*)?`)
+	eventTapPathRe      = regexp.MustCompile(`(?i)(?:^|\s)/(?:tap|tap-links|inbox/(?:plan|distill))/[^\s<>"'\x60)\]]+`)
+	eventTailnetAddrRe  = regexp.MustCompile(`(?i)\b100\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+(?:/[^\s<>"'\x60)\]]*)?`)
+	eventTailnetDNSRe   = regexp.MustCompile(`(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net(?::\d+)?(?:/[^\s<>"'\x60)\]]*)?`)
+	eventTailnetV6URLRe = regexp.MustCompile(`(?i)(?:https?|wss?)://\[fd7a:115c:a1e0:[^\]]*\][^\s<>"'\x60)\]]*`)
+	eventConnStringRe   = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@[^\s<>"'\x60)\]]+`)
+	eventGenericURLRe   = regexp.MustCompile(`(?i)\b(?:https?|wss?|ftp)://[^\s<>"'\x60)\]]+`)
+	eventCredentialRes  = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\b(?:set-cookie|cookie)\s*:\s*[^\r\n]+`),
+		regexp.MustCompile(`(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`),
+		regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_=.\-]+`),
+		regexp.MustCompile(`(?i)(?:[a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|credential|signature)[a-z0-9_.-]*)["']?\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&]+)`),
+		regexp.MustCompile(`(?i)https?://[^\s/@]+:[^\s/@]+@`),
+		regexp.MustCompile(`\b(?:sk-[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9_]{12,}|github_pat_[a-zA-Z0-9_]+|xox[baprs]-[a-zA-Z0-9-]+|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b`),
+	}
+	eventExtraSecretRes = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)--(?:token|password|passwd|secret|api[-_]?key|apikey|auth|cookie|credential|private[-_]?key)(?:=|\s+)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&]+)`),
+		regexp.MustCompile(`(?i)(?:[a-z0-9_.-]*(?:access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|webhook|dsn|auth[_-]?token|bearer)[a-z0-9_.-]*)["']?\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&]+)`),
+		regexp.MustCompile(`\b(?:sk_(?:live|test)_[A-Za-z0-9]{12,}|xapp-[A-Za-z0-9-]+|lin_api_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{12,}|npm_[A-Za-z0-9]{12,}|pypi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,}|dop_v1_[A-Za-z0-9]{12,})\b`),
+		regexp.MustCompile(`\b[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,}\b`),
+	}
+	eventDupRedactedRe = regexp.MustCompile(`(?:\[redacted\]\s*){2,}`)
+)
+
+// SanitizeDesktopText redacts secrets, tokens, URLs, tap links, ANSI escapes,
+// and control/bidi characters BEFORE truncation, matching desktop.go:sanitizeDesktopText.
+func SanitizeDesktopText(raw string) string {
+	s := eventANSIRe.ReplaceAllString(raw, "")
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = eventTapLabeledRe.ReplaceAllString(s, " ")
+	s = eventTapURLRe.ReplaceAllString(s, " ")
+	s = eventTailnetV6URLRe.ReplaceAllString(s, " ")
+	s = eventTapPathRe.ReplaceAllString(s, " ")
+	s = eventTailnetAddrRe.ReplaceAllString(s, " ")
+	s = eventTailnetDNSRe.ReplaceAllString(s, " ")
+	s = eventConnStringRe.ReplaceAllString(s, "[redacted]")
+	s = eventGenericURLRe.ReplaceAllString(s, "[redacted]")
+	for _, re := range eventCredentialRes {
+		s = re.ReplaceAllString(s, "[redacted]")
+	}
+	for _, re := range eventExtraSecretRes {
+		s = re.ReplaceAllString(s, "[redacted]")
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	s = eventDupRedactedRe.ReplaceAllString(s, "[redacted] ")
+	s = strings.TrimSpace(s)
+	s = strings.TrimRight(s, ":-—;")
+	return strings.TrimSpace(s)
+}
+
+func truncateEventLine(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	cut := string(runes[:maxRunes])
+	if i := strings.LastIndex(cut, " "); i > 0 {
+		cut = cut[:i]
+	}
+	return strings.TrimRight(cut, " ,:;-—") + "…"
+}
+
+// SanitizeDesktopLine sanitizes and truncates raw to at most maxRunes.
+func SanitizeDesktopLine(raw string, maxRunes int) string {
+	return truncateEventLine(SanitizeDesktopText(raw), maxRunes)
+}
+
+// ValidateSafeInboxURL accepts ONLY a non-secret bookmarkable /inbox URL
+// (http:// or https://, host present, no userinfo, no query, no fragment,
+// exact path "/inbox"), matching notify.go:validateSafeInboxURL.
+func ValidateSafeInboxURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	if u.Path != "/inbox" {
+		return ""
+	}
+	return u.String()
+}
+
+// SanitizeNotifyEnvelope enforces privacy sanitization across every text field
+// of a NotifyEnvelope, matching notify.go:sanitizeNotifyEnvelope.
+func SanitizeNotifyEnvelope(ev NotifyEnvelope) NotifyEnvelope {
+	ev.Version = notifyEnvelopeVersion
+	ev.Event = SanitizeDesktopLine(ev.Event, 64)
+	ev.Title = SanitizeDesktopLine(ev.Title, notifyMaxTitleRunes)
+	ev.Body = SanitizeDesktopLine(ev.Body, notifyMaxBodyRunes)
+	ev.InboxURL = ValidateSafeInboxURL(ev.InboxURL)
+	if len(ev.Items) > 0 {
+		clean := make([]NotifyItem, 0, len(ev.Items))
+		for _, it := range ev.Items {
+			var classPtr *int
+			if it.Class != nil && *it.Class >= 0 && *it.Class <= 9 {
+				v := *it.Class
+				classPtr = &v
+			}
+			clean = append(clean, NotifyItem{
+				Bead:    SanitizeDesktopLine(it.Bead, 120),
+				Reason:  SanitizeDesktopLine(it.Reason, 64),
+				Summary: SanitizeDesktopLine(it.Summary, notifyMaxSummaryRunes),
+				PR:      SanitizeDesktopLine(it.PR, 120),
+				Class:   classPtr,
+			})
+		}
+		ev.Items = clean
+	}
+	if ev.Runner != nil {
+		r := *ev.Runner
+		r.ExitStatus = SanitizeDesktopLine(r.ExitStatus, 32)
+		if len(r.Kinds) > 0 {
+			kinds := make([]string, 0, len(r.Kinds))
+			for _, k := range r.Kinds {
+				if sk := SanitizeDesktopLine(k, 64); sk != "" {
+					kinds = append(kinds, sk)
+				}
+			}
+			r.Kinds = kinds
+		}
+		ev.Runner = &r
+	}
+	return ev
+}
+
+func sanitizeNotifyAt(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if _, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return s
+	}
+	return SanitizeDesktopLine(s, 64)
+}
+
+func sanitizeEventData(kind string, raw json.RawMessage) json.RawMessage {
+	if strings.HasPrefix(kind, "notify.") {
+		var env NotifyEnvelope
+		if err := json.Unmarshal(raw, &env); err == nil && strings.TrimSpace(env.Event) != "" {
+			clean := SanitizeNotifyEnvelope(env)
+			clean.At = sanitizeNotifyAt(clean.At)
+			if b, merr := MarshalNoEscape(clean); merr == nil {
+				return b
+			}
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil
+	}
+	sanitized := sanitizeEventJSONValue("", v)
+	b, err := MarshalNoEscape(sanitized)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func sanitizeEventJSONValue(key string, v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			ck := SanitizeDesktopText(k)
+			if ck == "" {
+				continue
+			}
+			out[ck] = sanitizeEventJSONValue(ck, val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = sanitizeEventJSONValue(key, val)
+		}
+		return out
+	case string:
+		if key == "inbox_url" || key == "review_url" {
+			return ValidateSafeInboxURL(x)
+		}
+		if _, err := time.Parse(time.RFC3339Nano, x); err == nil {
+			return x
+		}
+		return SanitizeDesktopText(x)
+	default:
+		return v
+	}
+}
+
+// SanitizeProtocolEvent sanitizes e's text, subject fields, audience list, and
+// JSON data payload before persistence, matching eventlog.go:sanitizeEventLogEvent.
+func SanitizeProtocolEvent(e ProtocolEvent) ProtocolEvent {
+	e.Text = SanitizeDesktopText(e.Text)
+	e.Subject = EventSubject{
+		Bead:     SanitizeDesktopText(e.Subject.Bead),
+		Run:      SanitizeDesktopText(e.Subject.Run),
+		Decision: SanitizeDesktopText(e.Subject.Decision),
+		Message:  SanitizeDesktopText(e.Subject.Message),
+		Signal:   SanitizeDesktopText(e.Subject.Signal),
+		Lease:    SanitizeDesktopText(e.Subject.Lease),
+	}
+	if len(e.Audience) > 0 {
+		cleanAud := make([]string, 0, len(e.Audience))
+		for _, a := range e.Audience {
+			a = strings.TrimSpace(a)
+			if a != "" && EventAudienceRE.MatchString(a) && !slices.Contains(cleanAud, a) {
+				cleanAud = append(cleanAud, a)
+			}
+		}
+		e.Audience = cleanAud
+	}
+	if len(e.Data) > 0 {
+		e.Data = sanitizeEventData(e.Kind, e.Data)
+	}
+	return e
 }
 
 // EventStore persists sequenced protocol events and serves both unscoped and

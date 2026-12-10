@@ -151,6 +151,35 @@ func (t *TaskStore) Get(ctx context.Context, id string) (store.Task, error) {
 	return tasks[0], nil
 }
 
+// legacyBoardStatuses matches root boarddata.go's boardStatuses: every
+// non-closed status accepted by live `bd list --status` and `bd search --status`.
+// (StatusPaused is an RFC/waitauthority status not accepted by live bd CLI.)
+var legacyBoardStatuses = []string{
+	store.StatusOpen,
+	store.StatusInProgress,
+	store.StatusNeedsMe,
+	store.StatusBlocked,
+}
+
+func filterLegacyBDStatuses(statuses []string) (filtered []string, onlyUnsupported bool) {
+	if len(statuses) == 0 {
+		return nil, false
+	}
+	for _, raw := range statuses {
+		s := strings.TrimSpace(raw)
+		if s == "" || s == store.StatusPaused {
+			continue
+		}
+		if !slices.Contains(filtered, s) {
+			filtered = append(filtered, s)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, true
+	}
+	return filtered, false
+}
+
 func (t *TaskStore) List(ctx context.Context, filter store.TaskFilter) ([]store.Task, error) {
 	limit := "0"
 	if filter.Limit > 0 {
@@ -161,7 +190,11 @@ func (t *TaskStore) List(ctx context.Context, filter store.TaskFilter) ([]store.
 		args = append(args, "--readonly")
 	}
 	if len(filter.Statuses) > 0 {
-		args = append(args, "--status", strings.Join(filter.Statuses, ","))
+		filtered, onlyUnsupported := filterLegacyBDStatuses(filter.Statuses)
+		if onlyUnsupported {
+			return nil, nil
+		}
+		args = append(args, "--status", strings.Join(filtered, ","))
 	} else if filter.IncludeClosed {
 		args = append(args, "--all")
 	}
@@ -205,7 +238,7 @@ func (t *TaskStore) Active(ctx context.Context) ([]store.Task, error) {
 }
 
 func (t *TaskStore) NonClosed(ctx context.Context) ([]store.Task, error) {
-	return t.List(ctx, store.TaskFilter{Statuses: store.NonClosedTaskStatuses})
+	return t.List(ctx, store.TaskFilter{Statuses: legacyBoardStatuses})
 }
 
 func (t *TaskStore) Next(ctx context.Context) ([]store.Task, error) {
@@ -246,15 +279,36 @@ func (t *TaskStore) Search(ctx context.Context, query string, filter store.TaskF
 		args = append(args, "--readonly")
 	}
 	if len(filter.Statuses) > 0 {
-		args = append(args, "--status", strings.Join(filter.Statuses, ","))
+		filtered, onlyUnsupported := filterLegacyBDStatuses(filter.Statuses)
+		if onlyUnsupported {
+			return nil, nil
+		}
+		args = append(args, "--status", strings.Join(filtered, ","))
 	} else if filter.IncludeClosed {
 		args = append(args, "--status", "all")
+	} else {
+		// Live `bd search` includes closed issues by default; narrow explicitly
+		// to non-closed board statuses unless IncludeClosed or Statuses is set.
+		args = append(args, "--status", strings.Join(legacyBoardStatuses, ","))
 	}
 	if len(filter.Labels) > 0 {
 		args = append(args, "--label", strings.Join(filter.Labels, ","))
 	}
-	if filter.Limit > 0 {
+	if filter.Assignee != "" {
+		args = append(args, "--assignee", filter.Assignee)
+	}
+	if !filter.ClosedAfter.IsZero() {
+		args = append(args, "--closed-after", filter.ClosedAfter.UTC().Format(time.RFC3339))
+	}
+	parentID := strings.TrimSpace(filter.ParentID)
+	if parentID != "" {
+		// `bd search` has no --parent flag; fetch unfiltered up to unlimited
+		// rows and apply ParentID and Limit locally.
+		args = append(args, "--limit", "0")
+	} else if filter.Limit > 0 {
 		args = append(args, "--limit", strconv.Itoa(filter.Limit))
+	} else {
+		args = append(args, "--limit", "0")
 	}
 	out, err := t.run(ctx, "", args...)
 	if err != nil {
@@ -264,6 +318,14 @@ func (t *TaskStore) Search(ctx context.Context, query string, filter store.TaskF
 	if len(bytes.TrimSpace(out)) > 0 {
 		if err := json.Unmarshal(out, &tasks); err != nil {
 			return nil, err
+		}
+	}
+	if parentID != "" {
+		tasks = slices.DeleteFunc(tasks, func(item store.Task) bool {
+			return !slices.Contains(item.ParentIDs(), parentID)
+		})
+		if filter.Limit > 0 && len(tasks) > filter.Limit {
+			tasks = tasks[:filter.Limit]
 		}
 	}
 	return tasks, nil
@@ -404,11 +466,7 @@ func (t *TaskStore) Update(ctx context.Context, id string, in store.TaskUpdateIn
 		args = append(args, "--defer", in.DeferUntil.UTC().Format(time.RFC3339))
 	}
 	if in.Pinned != nil {
-		if *in.Pinned {
-			args = append(args, "--pin")
-		} else {
-			args = append(args, "--unpin")
-		}
+		return store.Task{}, fmt.Errorf("%w: updating pinned is not supported by the legacy bd backend", store.ErrInvalidInput)
 	}
 	if len(args) == 2 {
 		return t.Get(ctx, id)
@@ -443,7 +501,7 @@ func (t *TaskStore) Unclaim(ctx context.Context, id string) error {
 	if id == "" {
 		return fmt.Errorf("%w: task id is required", store.ErrInvalidInput)
 	}
-	if _, err := t.run(ctx, "", "update", id, "--unclaim"); err != nil {
+	if _, err := t.run(ctx, "", "unclaim", id); err != nil {
 		return err
 	}
 	t.invalidateCache()
@@ -567,14 +625,15 @@ func (t *TaskStore) RemoveDep(ctx context.Context, taskID, dependsOn, depType st
 	}
 	taskID = strings.TrimSpace(taskID)
 	dependsOn = strings.TrimSpace(dependsOn)
+	depType = strings.TrimSpace(depType)
 	if taskID == "" || dependsOn == "" {
 		return fmt.Errorf("%w: task id and dependsOn are required", store.ErrInvalidInput)
 	}
-	args := []string{"dep", "remove", taskID, dependsOn}
-	if strings.TrimSpace(depType) != "" && depType != store.DepBlocks {
-		args = append(args, "--type", strings.TrimSpace(depType))
+	if depType != "" && !store.IsValidDepType(depType) {
+		return fmt.Errorf("%w: invalid dependency type %q", store.ErrInvalidInput, depType)
 	}
-	if _, err := t.run(ctx, "", args...); err != nil {
+	// Live `bd dep remove <issue-id> <depends-on-id>` takes no --type flag.
+	if _, err := t.run(ctx, "", "dep", "remove", taskID, dependsOn); err != nil {
 		return err
 	}
 	t.invalidateCache()

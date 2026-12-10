@@ -131,6 +131,9 @@ func (r *ReviewStore) WithLock(ctx context.Context, taskID string, fn func() err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := r.s.checkWritable(); err != nil {
+		return err
+	}
 	if !store.ValidTaskID(taskID) {
 		return fmt.Errorf("%w: invalid task id %q", store.ErrInvalidInput, taskID)
 	}

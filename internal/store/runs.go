@@ -1,12 +1,16 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Shared run lifecycle states (delegations and coordinator jobs).
@@ -134,6 +138,307 @@ func CloneRunResult(r *RunResult) *RunResult {
 	cp.Next = slices.Clone(r.Next)
 	cp.Verified = slices.Clone(r.Verified)
 	return &cp
+}
+
+const (
+	runResultMaxItems       = 100
+	runResultMaxBytes       = 64 << 10
+	runResultMaxTextRunes   = 4000
+	runResultSourceAsserted = "asserted"
+	runFloorVerified        = "verified"
+)
+
+var (
+	runResultSHA256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	runResultFields   = []string{
+		"outcome", "summary", "beads", "changes", "artifacts",
+		"open_decisions", "nothing_changed", "next", "error", "verified",
+	}
+)
+
+// DelegationResult returns a finished delegation's typed RunResult, or
+// synthesizes one from its legacy prose summary, beads, and error fields.
+func DelegationResult(d Delegation) RunResult {
+	if d.Result != nil {
+		return *CloneRunResult(d.Result)
+	}
+	return RunResult{
+		Outcome: d.State,
+		Summary: d.Summary,
+		Beads:   slices.Clone(d.Beads),
+		Error:   d.Error,
+	}
+}
+
+func runQuote(s string) string {
+	if r := []rune(s); len(r) > 64 {
+		return strconv.Quote(string(r[:64])) + "..."
+	}
+	return strconv.Quote(s)
+}
+
+func runResultText(field, s string, maxRunes int) (string, error) {
+	if !utf8.ValidString(s) || strings.ContainsRune(s, 0) {
+		return "", NewCodedError("invalid_request", ErrInvalidInput, false,
+			map[string]any{"field": field}, "%s must be valid UTF-8 text without NUL bytes", field)
+	}
+	if maxRunes > 0 && utf8.RuneCountInString(s) > maxRunes {
+		return "", NewCodedError("invalid_request", ErrInvalidInput, false,
+			map[string]any{"field": field, "max": maxRunes}, "%s exceeds %d characters", field, maxRunes)
+	}
+	return s, nil
+}
+
+func runResultLine(field, s string, maxRunes int) (string, error) {
+	if _, err := runResultText(field, s, 0); err != nil {
+		return "", err
+	}
+	return runResultText(field, OneLine(s), maxRunes)
+}
+
+// NormalizeRunResult validates and normalizes r into its canonical stored form
+// matching root runresult.go:normalizeRunResult.
+func NormalizeRunResult(r RunResult) (RunResult, error) {
+	out := RunResult{NothingChanged: r.NothingChanged}
+	out.Outcome = strings.ToLower(strings.TrimSpace(r.Outcome))
+	if !IsTerminalRunState(out.Outcome) {
+		return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
+			map[string]any{"field": "outcome", "allowed": []string{RunStateDone, RunStateBlocked, RunStateNeedsTJ}},
+			"outcome %s is not done, blocked or needs_tj", runQuote(r.Outcome))
+	}
+	var err error
+	if out.Summary, err = runResultText("summary", strings.TrimSpace(r.Summary), runResultMaxTextRunes); err != nil {
+		return RunResult{}, err
+	}
+	if out.Error, err = runResultText("error", strings.TrimSpace(r.Error), runResultMaxTextRunes); err != nil {
+		return RunResult{}, err
+	}
+	for _, list := range []struct {
+		field string
+		n     int
+	}{
+		{"beads", len(r.Beads)},
+		{"changes", len(r.Changes)},
+		{"artifacts", len(r.Artifacts)},
+		{"open_decisions", len(r.OpenDecisions)},
+		{"next", len(r.Next)},
+		{"verified", len(r.Verified)},
+	} {
+		if list.n > runResultMaxItems {
+			return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
+				map[string]any{"field": list.field, "max": runResultMaxItems},
+				"%s lists %d items; the maximum is %d", list.field, list.n, runResultMaxItems)
+		}
+	}
+	for _, b := range r.Beads {
+		b = strings.TrimSpace(b)
+		if b == "" {
+			continue
+		}
+		if !ValidTaskID(b) {
+			return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
+				map[string]any{"field": "beads"}, "invalid task id %s", runQuote(b))
+		}
+		if !slices.Contains(out.Beads, b) {
+			out.Beads = append(out.Beads, b)
+		}
+	}
+	for i, c := range r.Changes {
+		at := func(f string) string { return fmt.Sprintf("changes[%d].%s", i, f) }
+		var n RunChange
+		if n.Kind, err = runResultLine(at("kind"), c.Kind, 64); err != nil {
+			return RunResult{}, err
+		}
+		if n.Kind == "" {
+			return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
+				map[string]any{"field": at("kind")}, "%s is required", at("kind"))
+		}
+		if n.URL, err = runResultLine(at("url"), c.URL, 2048); err != nil {
+			return RunResult{}, err
+		}
+		if n.State, err = runResultLine(at("state"), c.State, 64); err != nil {
+			return RunResult{}, err
+		}
+		if n.Head, err = runResultLine(at("head"), c.Head, 128); err != nil {
+			return RunResult{}, err
+		}
+		switch src := strings.ToLower(strings.TrimSpace(c.Source)); src {
+		case "", runResultSourceAsserted:
+			n.Source = runResultSourceAsserted
+		default:
+			return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
+				map[string]any{"field": at("source"), "allowed": []string{runResultSourceAsserted}},
+				"%s is %s: source must be %q", at("source"), runQuote(c.Source), runResultSourceAsserted)
+		}
+		out.Changes = append(out.Changes, n)
+	}
+	for i, a := range r.Artifacts {
+		at := func(f string) string { return fmt.Sprintf("artifacts[%d].%s", i, f) }
+		var n RunArtifact
+		if n.Path, err = runResultLine(at("path"), a.Path, 1024); err != nil {
+			return RunResult{}, err
+		}
+		if n.Path == "" {
+			return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
+				map[string]any{"field": at("path")}, "%s is required", at("path"))
+		}
+		n.SHA256 = strings.ToLower(strings.TrimSpace(a.SHA256))
+		if n.SHA256 != "" && !runResultSHA256RE.MatchString(n.SHA256) {
+			return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
+				map[string]any{"field": at("sha256")}, "%s is not 64 hex characters", at("sha256"))
+		}
+		out.Artifacts = append(out.Artifacts, n)
+	}
+	for i, s := range r.OpenDecisions {
+		field := fmt.Sprintf("open_decisions[%d]", i)
+		if s, err = runResultLine(field, s, 200); err != nil {
+			return RunResult{}, err
+		}
+		if s != "" && !slices.Contains(out.OpenDecisions, s) {
+			out.OpenDecisions = append(out.OpenDecisions, s)
+		}
+	}
+	for i, s := range r.Next {
+		if s, err = runResultText(fmt.Sprintf("next[%d]", i), strings.TrimSpace(s), 1000); err != nil {
+			return RunResult{}, err
+		}
+		if s != "" {
+			out.Next = append(out.Next, s)
+		}
+	}
+	for i, v := range r.Verified {
+		field := fmt.Sprintf("verified[%d]", i)
+		var n RunVerification
+		if n.Field, err = runResultLine(field+".field", v.Field, 200); err != nil {
+			return RunResult{}, err
+		}
+		if n.By, err = runResultLine(field+".by", v.By, 64); err != nil {
+			return RunResult{}, err
+		}
+		if n.Field == "" || n.By == "" || v.At.IsZero() {
+			return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
+				map[string]any{"field": field}, "%s needs field, by and at", field)
+		}
+		n.At = v.At.UTC()
+		out.Verified = append(out.Verified, n)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if len(b) > runResultMaxBytes {
+		return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
+			map[string]any{"field": "result", "max_bytes": runResultMaxBytes},
+			"result is %d bytes of JSON; the maximum is %d", len(b), runResultMaxBytes)
+	}
+	return out, nil
+}
+
+func runResultFieldMap(r RunResult) (map[string]json.RawMessage, error) {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return nil, err
+	}
+	out := make(map[string]json.RawMessage, len(raw))
+	for k, v := range raw {
+		var x any
+		if err := json.Unmarshal(v, &x); err != nil {
+			return nil, err
+		}
+		c, err := CanonicalJSON(x)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = c
+	}
+	return out, nil
+}
+
+// RunResultEqual reports whether a and b are field-for-field canonically equal.
+func RunResultEqual(a, b RunResult) bool {
+	ma, err1 := runResultFieldMap(a)
+	mb, err2 := runResultFieldMap(b)
+	if err1 != nil || err2 != nil || len(ma) != len(mb) {
+		return false
+	}
+	for k, v := range ma {
+		if !bytes.Equal(v, mb[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+// AmendRunResult applies patch onto base, refusing any patch naming "verified",
+// normalizing the result, computing the changed top-level fields, and stripping
+// any Verified entries whose top-level field changed (matching runresult.go:amendRunResult).
+func AmendRunResult(base RunResult, patch map[string]json.RawMessage) (RunResult, []string, error) {
+	if _, ok := patch["verified"]; ok {
+		return RunResult{}, nil, NewCodedError("invalid_result", ErrInvalidInput, false,
+			map[string]any{"floor": runFloorVerified, "floors": []string{runFloorVerified}, "field": "verified"},
+			"verified is written only by the ticker and the verifier, never by the replier: leave it out")
+	}
+	if nb, err := NormalizeRunResult(base); err == nil {
+		base = nb
+	}
+	before, err := runResultFieldMap(base)
+	if err != nil {
+		return RunResult{}, nil, err
+	}
+	m := make(map[string]json.RawMessage, len(before))
+	for k, v := range before {
+		m[k] = v
+	}
+	for k, v := range patch {
+		if !slices.Contains(runResultFields, k) {
+			continue
+		}
+		if string(bytes.TrimSpace(v)) == "null" {
+			delete(m, k)
+		} else {
+			m[k] = v
+		}
+	}
+	mb, err := json.Marshal(m)
+	if err != nil {
+		return RunResult{}, nil, err
+	}
+	var merged RunResult
+	if err := json.Unmarshal(mb, &merged); err != nil {
+		return RunResult{}, nil, NewCodedError("invalid_request", ErrInvalidInput, false, nil,
+			"amend does not match the result schema: %v", err)
+	}
+	if merged, err = NormalizeRunResult(merged); err != nil {
+		return RunResult{}, nil, err
+	}
+	after, err := runResultFieldMap(merged)
+	if err != nil {
+		return RunResult{}, nil, err
+	}
+	var changed []string
+	for _, f := range runResultFields {
+		if !bytes.Equal(before[f], after[f]) {
+			changed = append(changed, f)
+		}
+	}
+	if n := len(merged.Verified); n > 0 && len(changed) > 0 {
+		merged.Verified = slices.DeleteFunc(merged.Verified, func(v RunVerification) bool {
+			top, _, _ := strings.Cut(v.Field, ".")
+			top, _, _ = strings.Cut(top, "[")
+			return slices.Contains(changed, top)
+		})
+		if len(merged.Verified) == 0 {
+			merged.Verified = nil
+		}
+		if len(merged.Verified) != n {
+			changed = append(changed, "verified")
+		}
+	}
+	return merged, changed, nil
 }
 
 // DelegationSpec is the immutable specification persisted in delegations/<id>/spec.json.
@@ -615,7 +920,7 @@ type RunStore interface {
 	ReplyDelegation(ctx context.Context, id string, reply DelegationReply, now time.Time) (Delegation, error)
 	CancelDelegation(ctx context.Context, id, reason, by string, now time.Time) (Delegation, error)
 	MarkDelegationNotified(ctx context.Context, id string, now time.Time) (Delegation, error)
-	AmendDelegation(ctx context.Context, id string, amend DelegationAmend, now time.Time) (Delegation, error)
+	AmendDelegation(ctx context.Context, id string, amend DelegationAmend, now time.Time) (Delegation, []string, error)
 
 	CreateJob(ctx context.Context, spec JobSpec) (JobView, bool, error)
 	GetJob(ctx context.Context, idOrPrefix string) (JobSpec, []JobEvent, JobView, error)

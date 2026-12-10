@@ -767,6 +767,12 @@ type ExecutionPlan struct {
 	Steps     []PlanStep            `json:"steps"`
 }
 
+// Digest returns the lowercase SHA-256 hex digest of p's canonical JSON,
+// matching root plan.go:Plan.digest().
+func (p ExecutionPlan) Digest() (string, error) {
+	return CanonicalSHA256(p)
+}
+
 type PlanEvent struct {
 	At       time.Time `json:"at"`
 	Kind     string    `json:"kind"`
@@ -816,6 +822,25 @@ type WorkflowSpec struct {
 	Created  time.Time         `json:"created_at,omitzero"`
 	Digest   string            `json:"digest,omitempty"`
 	Steps    []WorkflowStep    `json:"steps"`
+}
+
+// ComputeDigest hashes the immutable definition of s (excluding runtime ID,
+// Created, and Digest), matching root workflow.go:WorkflowSpec.digest().
+func (s WorkflowSpec) ComputeDigest() (string, error) {
+	body := struct {
+		Version  int               `json:"version"`
+		Bead     string            `json:"bead"`
+		Template string            `json:"template,omitempty"`
+		Vars     map[string]string `json:"vars,omitempty"`
+		Steps    []WorkflowStep    `json:"steps"`
+	}{
+		Version:  s.Version,
+		Bead:     s.Bead,
+		Template: s.Template,
+		Vars:     s.Vars,
+		Steps:    s.Steps,
+	}
+	return CanonicalSHA256(body)
 }
 
 type WorkflowEvent struct {
@@ -882,6 +907,29 @@ type CouncilState struct {
 
 // ---------------------------------------------------------------------------
 // Notify, Desktop, Inbox Runner, Digest, Layer 2 Decisions
+
+// NotifyEnvelope is the sanitized wire payload for outbound notifications and
+// notify.* protocol events.
+type NotifyEnvelope struct {
+	Version  int               `json:"version"`
+	Event    string            `json:"event"`
+	At       string            `json:"at"`
+	Title    string            `json:"title"`
+	Body     string            `json:"body"`
+	InboxURL string            `json:"inbox_url,omitempty"`
+	Items    []NotifyItem      `json:"items,omitempty"`
+	Runner   *NotifyRunnerInfo `json:"runner,omitempty"`
+}
+
+// NotifyItem summarizes one sanitized ticker milestone or blocker item inside
+// a NotifyEnvelope.
+type NotifyItem struct {
+	Bead    string `json:"bead,omitempty"`
+	Reason  string `json:"reason"`
+	Summary string `json:"summary,omitempty"`
+	PR      string `json:"pr,omitempty"`
+	Class   *int   `json:"class,omitempty"`
+}
 
 type NotifyRunnerInfo struct {
 	ExitStatus string   `json:"exit_status"`
