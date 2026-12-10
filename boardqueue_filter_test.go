@@ -644,6 +644,57 @@ func TestQueueFilterWidePreviewOptionsTargetTheDrawnBead(t *testing.T) {
 	}
 }
 
+func TestQueueFilterWidePreviewLoadsDetailsOnceTypingEnds(t *testing.T) {
+	f := filterDecisionFleet()
+	m := queueFilterModel(t, f, nil)
+	press(t, m, "Q")
+	_ = renderBoard(m, 140, 30)
+	if effectiveLayout(m.layout, m.hits.width) != layoutWide {
+		t.Fatalf("want the wide layout, width %d", m.hits.width)
+	}
+	press(t, m, "/")
+	typeKeys(t, m, "beta")
+	// Typing moved the selection but loads nothing per keystroke.
+	if queueSelID(m) != "bk-beta1" || m.details["bk-beta1"] != nil {
+		t.Fatalf("sel %s, details loaded while typing: %v", queueSelID(m), m.details["bk-beta1"])
+	}
+	press(t, m, "\r")
+	if d := m.details["bk-beta1"]; d == nil || d.full == nil || d.full.ID != "bk-beta1" {
+		t.Fatalf("Enter should load the new selection's details for the preview, got %+v", d)
+	}
+	// Esc clearing while typing loads the (unchanged or new) selection too.
+	press(t, m, "/", "\x15")
+	typeKeys(t, m, "gamma")
+	if queueSelID(m) != "bk-gamma" || m.details["bk-gamma"] != nil {
+		t.Fatalf("sel %s, details loaded while typing", queueSelID(m))
+	}
+	press(t, m, "\x1b")
+	if d := m.details["bk-gamma"]; d == nil || d.full == nil {
+		t.Fatalf("Esc should load the selection's details, got %+v", d)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("unexpected calls: %v", f.calls)
+	}
+}
+
+func TestQueueFilterTypingNeverTrapsAnotherView(t *testing.T) {
+	f := filterDecisionFleet()
+	m := queueFilterModel(t, f, nil)
+	press(t, m, "Q", "/")
+	typeKeys(t, m, "beta")
+	// Were the view ever to change mid-edit, the next key drives that view
+	// instead of typing invisibly; the query is kept.
+	m.view = viewList
+	before := m.cur
+	press(t, m, "j")
+	if m.queueFilter.typing || m.queueFilter.query != "beta" || m.cur == before {
+		t.Fatalf("typing trapped the list: typing=%v query=%q cur %d->%d", m.queueFilter.typing, m.queueFilter.query, before, m.cur)
+	}
+	if h := m.hintFor(100); strings.Contains(h, "type an id or title") {
+		t.Fatalf("list shows the queue typing hint: %q", h)
+	}
+}
+
 func TestQueueFilterConfirmationCancelsBeforeTyping(t *testing.T) {
 	f := filterDecisionFleet()
 	m := queueFilterModel(t, f, nil)

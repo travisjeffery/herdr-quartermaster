@@ -1261,6 +1261,11 @@ func (m *board) key(k string) []cmd {
 			if m.queueFilter.key(k) {
 				m.refilterQueue()
 			}
+			if !m.queueFilter.typing {
+				// Kept or cleared: the wide preview loads the selection's
+				// details now, once, rather than on every keystroke.
+				return m.loadDetailIfWide()
+			}
 			return nil
 		}
 		m.queueFilter.typing = false
