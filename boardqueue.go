@@ -59,6 +59,9 @@ type queueItem struct {
 	snoozed   bool
 	snoozeExp time.Time
 	summary   string
+	// search is the lowercased text the queue's '/' filter matches: the bead
+	// ID and title only, so a query narrows by what the card names.
+	search string
 }
 
 // buildQueueItems extracts every bead currently waiting on user input, sorted
@@ -114,6 +117,7 @@ func classifyQueueRow(r boardRow) queueItem {
 	it := queueItem{
 		row:    r,
 		classN: -1,
+		search: searchText(r.bead.ID, r.bead.Title),
 	}
 	if r.agent != nil && r.agent.Status == "blocked" {
 		it.kind = queueKindPrompt
@@ -165,7 +169,48 @@ func classifyQueueRow(r boardRow) queueItem {
 	return it
 }
 
+// filterQueueItems keeps the items whose ID or title contains every word of
+// query, case-insensitively (the board filter's matching), in their queue
+// order. It never aliases items.
+func filterQueueItems(items []queueItem, query string) []queueItem {
+	words := strings.Fields(strings.ToLower(query))
+	if len(words) == 0 {
+		return items
+	}
+	out := make([]queueItem, 0, len(items))
+	for _, it := range items {
+		if matchesAll(it.search, words) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// queueFilterActive reports whether the queue's '/' query narrows anything.
+func (m *board) queueFilterActive() bool {
+	return len(strings.Fields(m.queueFilter.query)) > 0
+}
+
+// queueNoMatches reports whether items are waiting but the '/' query hides
+// them all, as opposed to an empty queue.
+func (m *board) queueNoMatches() bool {
+	return len(m.queue) == 0 && m.queueUnfiltered > 0 && m.queueFilterActive()
+}
+
+// rebuildQueue rebuilds m.queue, the visible queue: every waiting item, less
+// snoozed and just-answered ones, narrowed by the queue's '/' query. The
+// selection follows its bead ID, else keeps its index (the next item moves up).
 func (m *board) rebuildQueue() {
+	m.rebuildQueueWith(false)
+}
+
+// refilterQueue applies an edited '/' query: the selected item stays selected
+// while it still matches, otherwise the most urgent match is selected.
+func (m *board) refilterQueue() {
+	m.rebuildQueueWith(true)
+}
+
+func (m *board) rebuildQueueWith(topOnMiss bool) {
 	prevCur := m.queueCur
 	var prevID string
 	if it := m.queueSel(); it != nil {
@@ -186,7 +231,8 @@ func (m *board) rebuildQueue() {
 		}
 		items = filtered
 	}
-	m.queue = items
+	m.queueUnfiltered = len(items)
+	m.queue = filterQueueItems(items, m.queueFilter.query)
 	m.queueSnoozed = hidden
 	if len(m.queue) == 0 {
 		m.queueCur = 0
@@ -202,9 +248,13 @@ func (m *board) rebuildQueue() {
 			}
 		}
 	}
-	if found >= 0 {
+	switch {
+	case found >= 0:
 		m.queueCur = found
-	} else {
+	case topOnMiss:
+		m.queueCur = 0
+		prevScroll, prevTopID = 0, ""
+	default:
 		m.queueCur = max(0, min(prevCur, len(m.queue)-1))
 	}
 	scroll := prevScroll
@@ -330,11 +380,21 @@ func (m *board) queueKey(k string) []cmd {
 		m.view = viewList
 		return nil
 	case "q", "\x1b":
+		// Esc clears a kept filter before it leaves the queue.
+		if k == "\x1b" && m.queueFilter.query != "" {
+			m.queueFilter.query = ""
+			m.rebuildQueue()
+			m.status = "queue filter cleared"
+			return m.loadDetailIfWide()
+		}
 		if m.queueHome && k == "q" {
 			m.quit = true
 			return nil
 		}
 		m.view = viewList
+		return nil
+	case "/":
+		m.queueFilter.typing = true
 		return nil
 	case "?":
 		m.back, m.view = viewQueue, viewHelp
@@ -485,6 +545,9 @@ func (m *board) openQueueStep(idx int) []cmd {
 		m.view = viewQueue
 		m.ans = nil
 		m.status = "all caught up — 0 items waiting on you"
+		if m.queueNoMatches() {
+			m.status = fmt.Sprintf("no more items match /%s — esc clears the filter (%d waiting)", m.queueFilter.query, m.queueUnfiltered)
+		}
 		return nil
 	}
 	idx = max(0, min(idx, len(m.queue)-1))
@@ -496,6 +559,10 @@ func (m *board) openQueueStep(idx int) []cmd {
 // narrow mobile terminals and clean inside wide desktop split panes). It also
 // records screen-row hit targets for touch/mouse interaction.
 func (m *board) queueLines(w, body, rowOffset int) []string {
+	if m.queueNoMatches() {
+		msg := fmt.Sprintf("  no waiting item matches /%s — %d waiting (esc clears)", m.queueFilter.query, m.queueUnfiltered)
+		return []string{ansiYellow + fit(msg, w) + ansiReset}
+	}
 	if len(m.queue) == 0 {
 		msg := "  all caught up — nothing waiting on you"
 		if m.queueSnoozed > 0 {
@@ -548,7 +615,7 @@ func (m *board) queueLines(w, body, rowOffset int) []string {
 		}
 
 		scrRow1 := rowOffset + len(out)
-		m.hits.recordRow(scrRow1, i)
+		m.hits.recordQueueRow(scrRow1, i, r.bead.ID)
 		if i == m.queueCur {
 			out = append(out, ansiInvert+rpcViewFit("▌ "+meta, w)+ansiReset)
 		} else {
@@ -557,7 +624,7 @@ func (m *board) queueLines(w, body, rowOffset int) []string {
 		}
 		if len(out) < body {
 			scrRow2 := rowOffset + len(out)
-			m.hits.recordRow(scrRow2, i)
+			m.hits.recordQueueRow(scrRow2, i, r.bead.ID)
 			subStyle := ansiDim
 			if r.pending != nil {
 				subStyle = ansiGreen + ansiBold

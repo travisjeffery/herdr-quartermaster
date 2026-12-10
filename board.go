@@ -551,8 +551,13 @@ type board struct {
 	hits   boardHits
 
 	// Decision Queue (Q / --queue) state: prioritized items needing user input.
+	// queue is what's shown and what queueCur indexes: the waiting items
+	// narrowed by queueFilter, the queue's own '/' prompt (independent of the
+	// board's filter); queueUnfiltered counts them before that narrowing.
 	queueHome        bool
 	queue            []queueItem
+	queueFilter      boardFilter
+	queueUnfiltered  int
 	queueCur         int
 	queueScroll      int
 	queueCardsFit    int
@@ -1250,6 +1255,22 @@ func (m *board) key(k string) []cmd {
 			m.listScroll = 0
 		}
 		return nil
+	}
+	if m.queueFilter.typing {
+		// Every key edits the queue's query (digits and action keys included);
+		// none reaches queueKey until Enter keeps it or Esc clears it.
+		if m.view == viewQueue {
+			if m.queueFilter.key(k) {
+				m.refilterQueue()
+			}
+			if !m.queueFilter.typing {
+				// Kept or cleared: the wide preview loads the selection's
+				// details now, once, rather than on every keystroke.
+				return m.loadDetailIfWide()
+			}
+			return nil
+		}
+		m.queueFilter.typing = false
 	}
 	m.status = ""
 	switch m.view {
