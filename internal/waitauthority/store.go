@@ -266,6 +266,7 @@ type MemTx struct {
 	prevRoot        string
 	lookups         int64
 	replayedCommits []WitnessCommitRecord
+	preSealHook     func(ctx context.Context, snap *StateSnapshot) error
 }
 
 // NewMemTx wraps an already-cloned working StateSnapshot (used by SQL stores
@@ -301,6 +302,21 @@ func (t *MemTx) ReplayedCommits() []WitnessCommitRecord {
 		return nil
 	}
 	return append([]WitnessCommitRecord(nil), t.replayedCommits...)
+}
+
+// SetPreSealHook registers an optional storage-staging callback invoked by
+// Engine.sealTxWithWitness after CommitPos advances and BEFORE Witness.AppendCommit.
+// Returning an error aborts the transaction cleanly before sealing the witness.
+func (t *MemTx) SetPreSealHook(fn func(ctx context.Context, snap *StateSnapshot) error) {
+	t.preSealHook = fn
+}
+
+// RunPreSeal invokes the registered pre-seal storage staging hook, if any.
+func (t *MemTx) RunPreSeal(ctx context.Context) error {
+	if t.preSealHook == nil {
+		return nil
+	}
+	return t.preSealHook(ctx, t.Snapshot())
 }
 
 func (t *MemTx) GetBead(beadID string) (*BeadRecord, bool) {

@@ -18,13 +18,31 @@ type Clock interface {
 	Now() (now time.Time, bounded bool)
 }
 
+// normalizeStoredTime normalizes a persisted timestamp to UTC whole
+// microseconds so timestamps survive storage backends (PostgreSQL TIMESTAMPTZ)
+// without altering ComputeStateRoot. Zero timestamps stay zero.
+func normalizeStoredTime(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Time{}
+	}
+	return t.UTC().Truncate(time.Microsecond)
+}
+
+func normalizeStoredTimePtr(p *time.Time) *time.Time {
+	if p == nil {
+		return nil
+	}
+	t := normalizeStoredTime(*p)
+	return &t
+}
+
 // SystemClock returns real UTC time with bounded=true, truncated to whole
 // microseconds so committed timestamps survive storage backends (PostgreSQL
 // TIMESTAMPTZ) without changing the sealed state root.
 type SystemClock struct{}
 
 func (SystemClock) Now() (time.Time, bool) {
-	return time.Now().UTC().Truncate(time.Microsecond), true
+	return normalizeStoredTime(time.Now()), true
 }
 
 // FixedClock is a controllable, thread-safe UTC clock for deterministic tests.
@@ -190,15 +208,6 @@ func (e *Engine) checkTxBarrierAndFence(tx StoreTx, reqFenceTerm uint64, now tim
 
 func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Time, operation string, witnessSealed *bool) *ProtocolError {
 	m := tx.Meta()
-	if e.witness == nil {
-		m.CommitPos++
-		if now.After(m.LastTimeHighWater) {
-			m.LastTimeHighWater = now
-		}
-		tx.SetMeta(m)
-		return nil
-	}
-
 	// Capture prev root from the pre-tx snapshot recorded at tx start (no lock re-entry).
 	prevRoot := tx.PrevStateRoot()
 
@@ -207,6 +216,13 @@ func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Tim
 		m.LastTimeHighWater = now
 	}
 	tx.SetMeta(m)
+
+	if perr := runPreSealHook(ctx, tx); perr != nil {
+		return perr
+	}
+	if e.witness == nil {
+		return nil
+	}
 
 	redoJSON, err := MarshalSnapshotDeterministic(tx.Snapshot())
 	if err != nil {
@@ -237,6 +253,23 @@ func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Tim
 		*witnessSealed = true
 	}
 	return nil
+}
+
+func runPreSealHook(ctx context.Context, tx StoreTx) *ProtocolError {
+	ps, ok := tx.(interface{ RunPreSeal(context.Context) error })
+	if !ok {
+		return nil
+	}
+	err := ps.RunPreSeal(ctx)
+	if err == nil {
+		return nil
+	}
+	if perr, ok := err.(*ProtocolError); ok {
+		return perr
+	}
+	return NewError(CodeUnavailable, map[string]any{
+		"reason": "storage_preseal_failed",
+	}, "Storage staging failed before witness seal: %v", err)
 }
 
 // finalizeTxErr transitions the installation to STOPPED whenever a synchronous
@@ -337,7 +370,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	// Phase 3a: Auth & custody BEFORE any protected lookup (protected_lookups == 0).
 	if !req.Ingress.Authenticated {
@@ -575,7 +608,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 					return outErr
 				}
 				if dec.ExpiresAt.Before(chg.ExpiresAt) {
-					chg.ExpiresAt = dec.ExpiresAt.UTC()
+					chg.ExpiresAt = normalizeStoredTime(*dec.ExpiresAt)
 				}
 			}
 			if ownedID := effectiveOwningTargetID(dec); ownedID != "" {
@@ -602,7 +635,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 				chg.DeviceID = req.DeviceID
 			}
 			chg.PresentationNonce = req.PresentationNonce
-			chg.PresentationExpiresAt = req.PresentationExpiresAt
+			chg.PresentationExpiresAt = normalizeStoredTimePtr(req.PresentationExpiresAt)
 
 			switch req.Disposition {
 			case "answer", "workflow_approve":
@@ -661,8 +694,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 				chg.ReportedOutcomeDigest = SHA256Digest([]byte(req.ReportedOutcomeText))
 			}
 			if req.HumanReportedAt != nil && !req.HumanReportedAt.IsZero() {
-				t := req.HumanReportedAt.UTC()
-				chg.HumanReportedAt = &t
+				chg.HumanReportedAt = normalizeStoredTimePtr(req.HumanReportedAt)
 			}
 
 		case ScopeHumanEval:
@@ -836,7 +868,7 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	// =========================================================================
 	// STEP 1 (Phase 3a): Transport auth & custody STRICTLY BEFORE lookup
@@ -1675,11 +1707,13 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 			var succExp *time.Time
 			if parsedManifest.Deadlines.AnswerBy != nil {
 				t, _ := ParseRFC3339UTC(*parsedManifest.Deadlines.AnswerBy)
+				t = normalizeStoredTime(t)
 				succExp = &t
 			}
 			var succCap *time.Time
 			if parsedManifest.Deadlines.AbsoluteUseUntilCap != nil {
 				t, _ := ParseRFC3339UTC(*parsedManifest.Deadlines.AbsoluteUseUntilCap)
+				t = normalizeStoredTime(t)
 				succCap = &t
 			}
 			succOwnedTargetID := dec.OwnedByTargetID

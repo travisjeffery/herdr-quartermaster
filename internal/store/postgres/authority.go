@@ -27,8 +27,9 @@ import (
 //	BEGIN -> pg_advisory_xact_lock(installation) -> SELECT installations FOR UPDATE
 //	-> load normalized state (authority task rows locked FOR NO KEY UPDATE)
 //	-> fn(tx) over an in-memory working copy
-//	-> write only the changed rows -> commit_pos compare-and-swap
-//	-> reload and require an exact round trip -> COMMIT.
+//	-> pre-seal hook stages changed rows + commit_pos CAS + SET CONSTRAINTS ALL IMMEDIATE
+//	   + exact reload round-trip check BEFORE Witness.AppendCommit
+//	-> Witness.AppendCommit -> COMMIT.
 //
 // The storage-level close gate is qm_core.guard_task_lifecycle(): a task row can
 // only enter status = 'closed' as qm_authority, with an incremented
@@ -128,6 +129,9 @@ func (s *AuthorityStore) SeedSnapshot(ctx context.Context, snap *waitauthority.S
 		return fmt.Errorf("%w: begin seed tx: %v", store.ErrUnavailable, err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := authLock(ctx, tx, authSeedLockKey); err != nil {
+		return err
+	}
 	if err := authLock(ctx, tx, s.lockKey); err != nil {
 		return err
 	}
@@ -145,6 +149,9 @@ func (s *AuthorityStore) SeedSnapshot(ctx context.Context, snap *waitauthority.S
 	empty := waitauthority.NewStateSnapshot(want.Meta)
 	if err := authWriteEntities(ctx, tx, empty, want, true); err != nil {
 		return err
+	}
+	if _, err := tx.Exec(ctx, `SET CONSTRAINTS ALL IMMEDIATE`); err != nil {
+		return fmt.Errorf("validate deferred constraints: %w", err)
 	}
 	if err := authVerifyRoundTrip(ctx, tx, s.installationID, want); err != nil {
 		return err
@@ -197,6 +204,17 @@ func (s *AuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority.Sto
 		return err
 	}
 	mtx := waitauthority.NewMemTx(before.Clone())
+	var stagedSnap *waitauthority.StateSnapshot
+	mtx.SetPreSealHook(func(hookCtx context.Context, snap *waitauthority.StateSnapshot) error {
+		if snap.Equal(before) {
+			return nil
+		}
+		if err := authCommitWorkingState(hookCtx, tx, s.installationID, before, snap, mtx.ReplayedCommits()); err != nil {
+			return authPreSealProtocolError(err)
+		}
+		stagedSnap = snap
+		return nil
+	})
 	fnErr := fn(mtx)
 	s.totalProtectedLookups.Add(mtx.ProtectedLookups())
 	if fnErr != nil {
@@ -204,19 +222,26 @@ func (s *AuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority.Sto
 	}
 
 	after := mtx.Snapshot()
-	if after.Equal(before) {
-		if err := tx.Commit(ctx); err != nil {
-			return fmt.Errorf("%w: commit read-only authority tx: %v", store.ErrUnavailable, err)
-		}
-		return nil
-	}
-	if err := authCommitWorkingState(ctx, tx, s.installationID, before, after, mtx.ReplayedCommits()); err != nil {
+	if err := authFinalizeWorkingState(ctx, tx, s.installationID, before, stagedSnap, after, mtx.ReplayedCommits()); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("%w: commit authority tx: %v", store.ErrUnavailable, err)
 	}
 	return nil
+}
+
+func authFinalizeWorkingState(ctx context.Context, q authQuerier, installationID string, before, stagedSnap, after *waitauthority.StateSnapshot, replayed []waitauthority.WitnessCommitRecord) error {
+	if stagedSnap != nil {
+		if !after.Equal(stagedSnap) {
+			return fmt.Errorf("%w: authority state mutated after pre-seal validation", ErrAuthorityUnsupported)
+		}
+		return nil
+	}
+	if after.Equal(before) {
+		return nil
+	}
+	return authCommitWorkingState(ctx, q, installationID, before, after, replayed)
 }
 
 func authCommitWorkingState(ctx context.Context, q authQuerier, installationID string, before, after *waitauthority.StateSnapshot, replayed []waitauthority.WitnessCommitRecord) error {
@@ -235,7 +260,50 @@ func authCommitWorkingState(ctx context.Context, q authQuerier, installationID s
 			return err
 		}
 	}
+	if _, err := q.Exec(ctx, `SET CONSTRAINTS ALL IMMEDIATE`); err != nil {
+		return fmt.Errorf("validate deferred constraints: %w", err)
+	}
 	return authVerifyRoundTrip(ctx, q, installationID, after)
+}
+
+// authPreSealProtocolError maps a pre-seal staging failure into a structured
+// ProtocolError (never setting witness_commit_failed) so deterministic SQL,
+// constraint, or round-trip rejections abort cleanly before Witness.AppendCommit
+// and leave the installation ACTIVE.
+func authPreSealProtocolError(err error) *waitauthority.ProtocolError {
+	if errors.Is(err, store.ErrUnavailable) {
+		return waitauthority.NewError(waitauthority.CodeUnavailable, map[string]any{
+			"reason": "storage_unavailable",
+		}, "Storage unavailable before witness seal: %v", err)
+	}
+	if errors.Is(err, store.ErrConflict) {
+		return waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
+			"reason": "storage_conflict",
+		}, "Storage conflict before witness seal: %v", err)
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		if pgErr.Code == "42501" {
+			return waitauthority.NewError(waitauthority.CodeNotAuthorized, map[string]any{
+				"reason":   "storage_close_gate_rejected",
+				"sqlstate": pgErr.Code,
+			}, "Storage close gate rejected transition before witness seal: %v", err)
+		}
+		if strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "23") {
+			return waitauthority.NewError(waitauthority.CodeInvalidRequest, map[string]any{
+				"reason":   "storage_constraint_rejected",
+				"sqlstate": pgErr.Code,
+			}, "Storage constraint rejected transition before witness seal: %v", err)
+		}
+	}
+	if errors.Is(err, ErrAuthorityUnsupported) || errors.Is(err, ErrAuthorityRoundTrip) || errors.Is(err, store.ErrInvalidInput) {
+		return waitauthority.NewError(waitauthority.CodeInvalidRequest, map[string]any{
+			"reason": "storage_validation_rejected",
+		}, "Storage validation rejected transition before witness seal: %v", err)
+	}
+	return waitauthority.NewError(waitauthority.CodeUnavailable, map[string]any{
+		"reason": "storage_preseal_failed",
+	}, "Storage staging failed before witness seal: %v", err)
 }
 
 // ReplaceStateForFaultInjection simulates an out-of-band restore of PGDATA to
@@ -375,7 +443,7 @@ func NormalizeLegacyClosedForImport(snap *waitauthority.StateSnapshot, at time.T
 			changed = true
 		}
 		if b.ClosedAt == nil {
-			t := at.UTC()
+			t := at.UTC().Truncate(time.Microsecond)
 			b.ClosedAt = &t
 			changed = true
 		}
@@ -396,7 +464,10 @@ type authQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-const authUnclaimedChildPrefix = "~unclaimed:"
+const (
+	authUnclaimedChildPrefix = "~unclaimed:"
+	authSeedLockKey          = "quartermaster:wait_authority:seed"
+)
 
 func authLock(ctx context.Context, q authQuerier, key string) error {
 	if _, err := q.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
@@ -913,17 +984,20 @@ func authWriteTaskAuthority(ctx context.Context, q authQuerier, b *waitauthority
 	return nil
 }
 
-// authWriteVerifierVerdicts records normalized pass and failure verdicts into
-// qm_auth.verifier_verdicts whenever a bead's verifier state changes.
+// authWriteVerifierVerdicts appends normalized pass and failure verdicts into
+// qm_auth.verifier_verdicts whenever a bead's verifier state changes. Existing
+// verdict rows are immutable (ON CONFLICT DO NOTHING) so prior-incarnation
+// failure history can never be overwritten after ReopenBead.
 func authWriteVerifierVerdicts(ctx context.Context, q authQuerier, prev, b *waitauthority.BeadRecord) error {
-	sql := authUpsertSQL("qm_auth.verifier_verdicts", []string{"verdict_id"}, []string{
-		"verdict_id", "task_id", "task_incarnation", "round", "outcome", "backend",
-		"evidence_bundle_digest", "verifier_context_digest", "verdict_json", "evaluated_at", "freshness_until",
-	})
-	if err := authWriteVerifierPass(ctx, q, sql, prev, b); err != nil {
+	const insertSQL = `INSERT INTO qm_auth.verifier_verdicts
+			(verdict_id, task_id, task_incarnation, round, outcome, backend,
+			 evidence_bundle_digest, verifier_context_digest, verdict_json, evaluated_at, freshness_until)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		ON CONFLICT (verdict_id) DO NOTHING`
+	if err := authWriteVerifierPass(ctx, q, insertSQL, prev, b); err != nil {
 		return err
 	}
-	return authWriteVerifierFailures(ctx, q, sql, prev, b)
+	return authWriteVerifierFailures(ctx, q, insertSQL, prev, b)
 }
 
 func authWriteVerifierPass(ctx context.Context, q authQuerier, sql string, prev, b *waitauthority.BeadRecord) error {
@@ -941,7 +1015,7 @@ func authWriteVerifierPass(ctx context.Context, q authQuerier, sql string, prev,
 	}
 	if _, err := q.Exec(ctx, sql, v.VerdictID, b.BeadID, inc, v.Round, authVerdictOutcome(v.Outcome), v.Backend,
 		v.EvaluatedEvidenceBundleDigest, v.VerifierContextDigest, raw, v.EvaluatedAt, v.FreshnessUntil); err != nil {
-		return fmt.Errorf("upsert qm_auth.verifier_verdicts %s: %w", v.VerdictID, err)
+		return fmt.Errorf("insert qm_auth.verifier_verdicts %s: %w", v.VerdictID, err)
 	}
 	return nil
 }
@@ -950,8 +1024,17 @@ func authWriteVerifierFailures(ctx context.Context, q authQuerier, sql string, p
 	if len(b.VerifierFailures) == 0 || (prev != nil && authSameJSON(prev.VerifierFailures, b.VerifierFailures)) {
 		return nil
 	}
+	seen := make(map[string]struct{})
+	if prev != nil {
+		for _, f := range prev.VerifierFailures {
+			seen[f.VerdictID] = struct{}{}
+		}
+	}
 	for _, f := range b.VerifierFailures {
 		if f.VerdictID == "" {
+			continue
+		}
+		if _, already := seen[f.VerdictID]; already {
 			continue
 		}
 		raw, err := authJSON(f)
@@ -960,7 +1043,7 @@ func authWriteVerifierFailures(ctx context.Context, q authQuerier, sql string, p
 		}
 		if _, err := q.Exec(ctx, sql, f.VerdictID, b.BeadID, b.Incarnation, f.Round, string(waitauthority.VerifierFail),
 			f.Backend, f.EvaluatedEvidenceBundleDigest, f.VerifierContextDigest, raw, f.EvaluatedAt, f.EvaluatedAt); err != nil {
-			return fmt.Errorf("upsert qm_auth.verifier_verdicts %s: %w", f.VerdictID, err)
+			return fmt.Errorf("insert qm_auth.verifier_verdicts %s: %w", f.VerdictID, err)
 		}
 	}
 	return nil

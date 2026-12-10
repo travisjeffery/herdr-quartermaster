@@ -43,7 +43,7 @@ func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*Admissio
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	// Auth first (including live revocation check on replay!).
 	if !req.Ingress.Authenticated || req.PrincipalRevoked {
@@ -337,7 +337,7 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
@@ -447,9 +447,9 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 		// class floors, allowed_text_mode, target_attempt, or deadlines.
 		targetRef := req.TargetRef
 		targetAttempt := max(1, req.TargetAttempt)
-		expiresAt := req.ExpiresAt
+		expiresAt := normalizeStoredTimePtr(req.ExpiresAt)
 		useTTL := req.UseTTLSeconds
-		absCap := req.AbsoluteUseUntilCap
+		absCap := normalizeStoredTimePtr(req.AbsoluteUseUntilCap)
 		ownerActor := req.OwnerActor
 		recipientID := req.RecipientID
 		allowedTextMode := req.AllowedTextMode
@@ -481,6 +481,7 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			}
 			if terms.Deadlines.AnswerBy != nil {
 				if parsed, err := ParseRFC3339UTC(*terms.Deadlines.AnswerBy); err == nil {
+					parsed = normalizeStoredTime(parsed)
 					expiresAt = &parsed
 				}
 			}
@@ -490,6 +491,7 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 			}
 			if terms.Deadlines.AbsoluteUseUntilCap != nil {
 				if parsed, err := ParseRFC3339UTC(*terms.Deadlines.AbsoluteUseUntilCap); err == nil {
+					parsed = normalizeStoredTime(parsed)
 					absCap = &parsed
 				}
 			}
@@ -628,7 +630,7 @@ func (e *Engine) ReopenBead(ctx context.Context, req ReopenBeadRequest) (*BeadRe
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
@@ -733,7 +735,7 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
@@ -1053,7 +1055,7 @@ func (e *Engine) RegisterObligation(ctx context.Context, req RegisterObligationR
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
@@ -1228,7 +1230,7 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	// Phase 3a: Transport auth & custody STRICTLY BEFORE lookup (protected_lookups == 0).
 	if !req.Ingress.Authenticated {
@@ -1383,12 +1385,13 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 			return outErr
 		}
 
+		reportedAt := normalizeStoredTime(req.HumanReportedAt)
 		// Nonce, disposition, timestamp, outcome, expiry, spent check, and pending state BEFORE spend.
 		if chg.Nonce != req.ConfirmNonce ||
 			chg.CommandDigest != obl.CommandDigest ||
 			chg.Disposition != req.Disposition ||
 			(chg.ReportedOutcomeDigest != "" && chg.ReportedOutcomeDigest != outcomeDigest) ||
-			(chg.HumanReportedAt != nil && !chg.HumanReportedAt.UTC().Equal(req.HumanReportedAt.UTC())) {
+			(chg.HumanReportedAt != nil && !chg.HumanReportedAt.UTC().Equal(reportedAt)) {
 			outErr = redactForTier(tier, NewError(CodeNotAuthorized, map[string]any{
 				"operation_scope": string(ScopeHumanCommandReport),
 				"reason":          "operator_proof_payload_mismatch",
@@ -1508,7 +1511,6 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 		tx.PutChallenge(chg)
 
 		resolvedAt := now
-		reportedAt := req.HumanReportedAt.UTC()
 		if req.Disposition == "abandoned" {
 			obl.State = ObligationAbandoned
 		} else {
@@ -1652,7 +1654,7 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
@@ -1997,7 +1999,7 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 			Kind:            req.Kind,
 			Target:          req.Target,
 			HeadSHA:         req.CurrentHeadSHA,
-			UseUntil:        rcpt.UseUntil.UTC(),
+			UseUntil:        normalizeStoredTime(*rcpt.UseUntil),
 			UseGen:          1,
 			State:           EffectAdmitted,
 			Provenance:      EffectProvAuthoritativeV2,
@@ -2047,7 +2049,7 @@ func (e *Engine) ObserveTargetHead(ctx context.Context, fenceTerm uint64, ingres
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 	if !ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
 	}
@@ -2121,7 +2123,7 @@ func (e *Engine) ReconcileEffectSlot(ctx context.Context, req ReconcileEffectSlo
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	if !req.Ingress.Authenticated {
 		return nil, GenericNotAuthorizedError("unauthenticated")
@@ -2280,7 +2282,7 @@ func (e *Engine) CancelObject(ctx context.Context, req CancelObjectRequest) (*Ca
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	if !req.Ingress.Authenticated || req.PrincipalRevoked {
 		return nil, GenericNotAuthorizedError("unauthenticated_or_revoked")

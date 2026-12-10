@@ -104,7 +104,7 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "unbounded_clock")
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	if e.witness == nil {
 		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_unavailable")
@@ -167,8 +167,8 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 			if frontier.FenceTerm > m.WitnessFenceTermFloor {
 				m.WitnessFenceTermFloor = frontier.FenceTerm
 			}
-			if frontier.TimeHighWater.After(m.WitnessTimeHighWaterFloor) {
-				m.WitnessTimeHighWaterFloor = frontier.TimeHighWater
+			if hw := normalizeStoredTime(frontier.TimeHighWater); hw.After(m.WitnessTimeHighWaterFloor) {
+				m.WitnessTimeHighWaterFloor = hw
 			}
 			tx.SetMeta(m)
 			return nil
@@ -254,8 +254,8 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 		if frontier.FenceTerm > replayedSnap.Meta.WitnessFenceTermFloor {
 			replayedSnap.Meta.WitnessFenceTermFloor = frontier.FenceTerm
 		}
-		if frontier.TimeHighWater.After(replayedSnap.Meta.WitnessTimeHighWaterFloor) {
-			replayedSnap.Meta.WitnessTimeHighWaterFloor = frontier.TimeHighWater
+		if hw := normalizeStoredTime(frontier.TimeHighWater); hw.After(replayedSnap.Meta.WitnessTimeHighWaterFloor) {
+			replayedSnap.Meta.WitnessTimeHighWaterFloor = hw
 		}
 		tx.ReplaceSnapshot(replayedSnap)
 		recordReplayedCommits(tx, replayedCommits)
@@ -281,7 +281,7 @@ func (e *Engine) ReleaseFromStopped(ctx context.Context, req ReleaseRequest) *Pr
 	if !bounded {
 		return NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	var (
 		outErr        *ProtocolError

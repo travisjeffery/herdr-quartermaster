@@ -377,9 +377,16 @@ func (s *qualPGStore) rawSQLCloseAttempts(beadID string) map[string]error {
 			SET status = 'closed', close_admissions = close_admissions + 1, closed_at = now(), close_reason = 'raw bypass'
 			WHERE id = $1`, beadID)
 		out[role+"/update"] = err
+		_, err = db.Pool().Exec(ctx, `UPDATE qm_core.tasks
+			SET status = 'closed'
+			WHERE id = $1`, beadID)
+		out[role+"/update_status_only"] = err
 		_, err = db.Pool().Exec(ctx, `INSERT INTO qm_core.tasks (id, title, status, close_admissions, closed_at)
 			VALUES ($1, 'raw closed insert', 'closed', 1, now())`, beadID+"-raw-"+strings.ReplaceAll(role, "_", "-"))
 		out[role+"/insert"] = err
+		_, err = db.Pool().Exec(ctx, `INSERT INTO qm_core.tasks (id, title, status)
+			VALUES ($1, 'raw status-only insert', 'closed')`, beadID+"-raw-min-"+strings.ReplaceAll(role, "_", "-"))
+		out[role+"/insert_status_only"] = err
 	}
 	return out
 }

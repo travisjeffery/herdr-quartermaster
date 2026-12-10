@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -230,6 +231,10 @@ func TestAuthorityStore(t *testing.T) {
 	t.Run("PreservesExistingTaskColumnsAndDirectHumanEval", func(t *testing.T) { authTestPreservesExistingTaskColumnsAndDirectHumanEval(t, c) })
 	t.Run("MultiCommitRestoreReplayCloseReopenReclose", func(t *testing.T) { authTestMultiCommitRestoreReplayCloseReopenReclose(t, c) })
 	t.Run("RejectsSecondInstallationAndCommitPosRegression", func(t *testing.T) { authTestRejectsSecondInstallationAndCommitPosRegression(t, c) })
+	t.Run("PreSealRejectionsDoNotBrickInstallation", func(t *testing.T) { authTestPreSealRejectionsDoNotBrickInstallation(t, c) })
+	t.Run("NormalizesNonUTCAndSubMicrosecondTimestamps", func(t *testing.T) { authTestNormalizesNonUTCAndSubMicrosecondTimestamps(t, c) })
+	t.Run("VerifierFailurePreservesPriorIncarnationRows", func(t *testing.T) { authTestVerifierFailurePreservesPriorIncarnationRows(t, c) })
+	t.Run("ConcurrentSeedSnapshotSingleInstallation", func(t *testing.T) { authTestConcurrentSeedSnapshotSingleInstallation(t, c) })
 }
 
 func authTestRequiresAuthorityRole(t *testing.T, c *authTestCluster) {
@@ -463,13 +468,26 @@ func authAssertRawSQLCloseRejected(t *testing.T, ctx context.Context, writers ma
 		if _, err := db.Pool().Exec(ctx, `
 			UPDATE qm_core.tasks
 			SET status = 'closed', close_admissions = close_admissions + 1, closed_at = now(), close_reason = 'raw bypass'
-			WHERE id = $1`, beadID); err == nil {
-			t.Fatalf("%s raw SQL close of %s (%s) succeeded", name, beadID, label)
+			WHERE id = $1`, beadID); !isPGCode(err, "42501") {
+			t.Fatalf("%s raw SQL close of %s (%s): want 42501, got %v", name, beadID, label, err)
+		}
+		// Status-only UPDATE bypasses column privilege checks on qm_worker/qm_app
+		// so RLS WITH CHECK and guard_task_lifecycle() are exercised directly.
+		if _, err := db.Pool().Exec(ctx, `
+			UPDATE qm_core.tasks
+			SET status = 'closed'
+			WHERE id = $1`, beadID); !isPGCode(err, "42501") {
+			t.Fatalf("%s status-only raw SQL close of %s (%s): want 42501, got %v", name, beadID, label, err)
 		}
 		if _, err := db.Pool().Exec(ctx, `
 			INSERT INTO qm_core.tasks (id, title, status, close_admissions, closed_at)
-			VALUES ($1, 'raw insert', 'closed', 1, now())`, beadID+"-inserted-"+name); err == nil {
-			t.Fatalf("%s raw closed INSERT (%s) succeeded", name, label)
+			VALUES ($1, 'raw insert', 'closed', 1, now())`, beadID+"-inserted-"+name); !isPGCode(err, "42501") {
+			t.Fatalf("%s raw closed INSERT (%s): want 42501, got %v", name, label, err)
+		}
+		if _, err := db.Pool().Exec(ctx, `
+			INSERT INTO qm_core.tasks (id, title, status)
+			VALUES ($1, 'raw status-only insert', 'closed')`, beadID+"-min-inserted-"+name); !isPGCode(err, "42501") {
+			t.Fatalf("%s minimal raw closed INSERT (%s): want 42501, got %v", name, label, err)
 		}
 	}
 }
@@ -1032,5 +1050,485 @@ func authTestRejectsSecondInstallationAndCommitPosRegression(t *testing.T, c *au
 	}
 	if !env.store.Snapshot().Equal(before) {
 		t.Fatalf("refused commit_pos regression mutated storage")
+	}
+}
+
+func authTestPreSealRejectionsDoNotBrickInstallation(t *testing.T, c *authTestCluster) {
+	now := authTestTime(t, "2026-12-06T10:00:00Z")
+	env := c.newEnv(t, now, authTestBead("qm-preseal", waitauthority.BeadStatusOpen))
+	ctx := context.Background()
+	ing := authTestIngress()
+	before := env.store.Snapshot()
+	seedRoot := waitauthority.ComputeStateRoot(before)
+
+	assertUnchanged := func(label string) {
+		t.Helper()
+		snap := env.store.Snapshot()
+		if !snap.Equal(before) {
+			t.Fatalf("%s mutated storage snapshot", label)
+		}
+		if snap.Meta.Barrier != waitauthority.BarrierActive || snap.Meta.CommitPos != 0 {
+			t.Fatalf("%s latched barrier=%s pos=%d, want active/0", label, snap.Meta.Barrier, snap.Meta.CommitPos)
+		}
+		frontier, err := env.witness.ReadBarrier(ctx, env.pg.installationID, env.pg.historyLineage)
+		if err != nil {
+			t.Fatalf("%s ReadBarrier: %v", label, err)
+		}
+		if frontier.FrontierPos != 0 || frontier.FrontierStateRoot != seedRoot {
+			t.Fatalf("%s advanced witness frontier to pos=%d root=%s (want 0/%s)", label, frontier.FrontierPos, frontier.FrontierStateRoot, seedRoot)
+		}
+	}
+
+	// Missing task_id violates qm_auth.targets FK (23503) during pre-seal staging.
+	if _, perr := env.engine.SubmitRun(ctx, waitauthority.SubmitRunRequest{
+		FenceTerm: 1, Ingress: ing, IdempotencyKey: "k-bad-fk", RunKind: "goal", BeadID: "",
+	}); perr == nil || perr.Code != waitauthority.CodeInvalidRequest || perr.HTTPStatus() != http.StatusBadRequest {
+		t.Fatalf("SubmitRun empty BeadID: want 400 invalid_request, got %v", perr)
+	}
+	assertUnchanged("SubmitRun FK rejection")
+
+	// Out-of-range class violates qm_auth.decisions CHECK (23514) during pre-seal staging.
+	if _, perr := env.engine.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+		FenceTerm: 1, Ingress: ing, DecisionID: "dec-bad000000001", Rev: 1, BeadID: "qm-preseal",
+		Class: 10, OwnerActor: "coordinator", RecipientID: "worker",
+	}); perr == nil || perr.Code != waitauthority.CodeInvalidRequest || perr.HTTPStatus() != http.StatusBadRequest {
+		t.Fatalf("PublishDecision class=10: want 400 invalid_request, got %v", perr)
+	}
+	assertUnchanged("PublishDecision CHECK rejection")
+
+	// Valid writes immediately afterwards must still commit cleanly and match witness.
+	adm, perr := env.engine.SubmitRun(ctx, waitauthority.SubmitRunRequest{
+		FenceTerm: 1, Ingress: ing, IdempotencyKey: "k-good-1", RunKind: "verb", Verb: "MERGE",
+		BeadID: "qm-preseal", HeadSHA: authTestHead, RunIDHint: authTestRunID,
+	})
+	if perr != nil {
+		t.Fatalf("valid SubmitRun after pre-seal rejections: %v", perr)
+	}
+	ttl := int64(3600)
+	if _, perr := env.engine.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+		FenceTerm: 1, Ingress: ing, DecisionID: "dec-aabbccddeeff", Rev: 1, BeadID: "qm-preseal",
+		TargetRef: adm.Admission.RunID, TargetAttempt: 1, OwnedByTargetID: adm.Admission.RunID,
+		UseTTLSeconds: &ttl, Class: 4, OwnerActor: "coordinator", RecipientID: "worker",
+	}); perr != nil {
+		t.Fatalf("valid PublishDecision after pre-seal rejections: %v", perr)
+	}
+	snap := env.store.Snapshot()
+	if snap.Meta.Barrier != waitauthority.BarrierActive || snap.Meta.CommitPos != 2 {
+		t.Fatalf("post-recovery state: barrier=%s pos=%d, want active/2", snap.Meta.Barrier, snap.Meta.CommitPos)
+	}
+	if err := env.engine.EnterStoppedBarrier(ctx, waitauthority.UncertaintyHistoryUnproven, "continuity_check"); err != nil {
+		t.Fatalf("EnterStoppedBarrier: %v", err)
+	}
+	frontier, perr := env.engine.VerifyRestoreContinuity(ctx)
+	if perr != nil || frontier.FrontierPos != 2 || frontier.FrontierStateRoot != waitauthority.ComputeStateRoot(snap) {
+		t.Fatalf("VerifyRestoreContinuity after pre-seal rejections: frontier=%+v err=%v", frontier, perr)
+	}
+}
+
+func authTestNormalizesNonUTCAndSubMicrosecondTimestamps(t *testing.T, c *authTestCluster) {
+	est := time.FixedZone("EST", -5*3600)
+	baseUTC := authTestTime(t, "2026-12-06T10:00:00Z")
+	baseEST := baseUTC.In(est)
+
+	c.reset(t)
+	ctx := context.Background()
+	st, err := NewAuthorityStore(ctx, c.authDB, c.pg.installationID)
+	if err != nil {
+		t.Fatalf("NewAuthorityStore: %v", err)
+	}
+	snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+		InstallationID: c.pg.installationID, HistoryLineage: c.pg.historyLineage,
+		Mode: waitauthority.AuthorityGradeAuthoritativeV2, MinVersion: waitauthority.ProtocolVersion,
+		Epoch: 1, FenceTerm: 1, Barrier: waitauthority.BarrierActive,
+	})
+	for _, id := range []string{"qm-ts-est", "qm-ts-ns", "qm-ts-sup", "qm-ts-cmd", "qm-ts-verdict"} {
+		snap.Beads[id] = authTestBead(id, waitauthority.BeadStatusOpen)
+	}
+	snap.Beads["qm-ts-legacy"] = authTestBead("qm-ts-legacy", waitauthority.BeadStatusClosed)
+	NormalizeLegacyClosedForImport(snap, baseEST.Add(777*time.Nanosecond))
+	if err := st.SeedSnapshot(ctx, snap); err != nil {
+		t.Fatalf("SeedSnapshot with normalized legacy closed: %v", err)
+	}
+	wit, err := waitauthority.NewInMemoryWitness(snap)
+	if err != nil {
+		t.Fatalf("NewInMemoryWitness: %v", err)
+	}
+	clock := waitauthority.NewFixedClock(baseEST.Add(999 * time.Nanosecond))
+	choicePub, choicePriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey(choice): %v", err)
+	}
+	cmdPub, cmdPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey(cmd): %v", err)
+	}
+	custody := waitauthority.CustodyConfig{
+		MechanismAConfigured: true,
+		MechanismAKeys: map[string]waitauthority.PinnedOperatorKey{
+			"op-choice-key-1": {
+				OperatorChannelID: "op-choice-key-1", Scope: waitauthority.ScopeHumanChoice,
+				Algorithm: "ed25519", PublicKey: choicePub, OperatorName: "operator",
+			},
+			"op-cmd-key-1": {
+				OperatorChannelID: "op-cmd-key-1", Scope: waitauthority.ScopeHumanCommandReport,
+				Algorithm: "ed25519", PublicKey: cmdPub, OperatorName: "operator",
+			},
+		},
+	}
+	eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{Custody: custody}, st, wit, clock)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	ing := authTestIngress()
+	// (a) PublishDecision with whole-second EST ExpiresAt and AbsoluteUseUntilCap.
+	estExp := baseEST.Add(2 * time.Hour)
+	estCap := baseEST.Add(3 * time.Hour)
+	decEST, perr := eng.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+		FenceTerm: 1, Ingress: ing, DecisionID: "dec-111111111111", Rev: 1, BeadID: "qm-ts-est",
+		ExpiresAt: &estExp, AbsoluteUseUntilCap: &estCap, Class: 3, OwnerActor: "coordinator", RecipientID: "worker",
+	})
+	if perr != nil {
+		t.Fatalf("PublishDecision(EST): %v", perr)
+	}
+	if !decEST.ExpiresAt.Equal(estExp.UTC()) || decEST.ExpiresAt.Location() != time.UTC {
+		t.Fatalf("EST ExpiresAt not normalized to UTC: %v", decEST.ExpiresAt)
+	}
+
+	// (b) PublishDecision with +123ns UTC ExpiresAt/Cap + CommitAgentChoice with EST +321ns AdditionalUseCeilings.
+	nsExp := baseUTC.Add(2*time.Hour + 123*time.Nanosecond)
+	nsCap := baseUTC.Add(3*time.Hour + 123*time.Nanosecond)
+	ttl := int64(3600)
+	if _, perr := eng.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+		FenceTerm: 1, Ingress: ing, DecisionID: "dec-222222222222", Rev: 1, BeadID: "qm-ts-ns",
+		ExpiresAt: &nsExp, UseTTLSeconds: &ttl, AbsoluteUseUntilCap: &nsCap, Class: 3, OwnerActor: "coordinator", RecipientID: "worker",
+	}); perr != nil {
+		t.Fatalf("PublishDecision(+123ns): %v", perr)
+	}
+	estCeiling := baseEST.Add(30*time.Minute + 321*time.Nanosecond)
+	rcpt, perr := eng.CommitAgentChoice(ctx, waitauthority.CommitAgentChoiceRequest{
+		FenceTerm: 1, Ingress: ing, AgentName: "coordinator", DecisionID: "dec-222222222222", Rev: 1,
+		OptionID: "1", StatedClass: 3, AutonomyLevel: 5, AdditionalUseCeilings: []time.Time{estCeiling},
+	})
+	if perr != nil {
+		t.Fatalf("CommitAgentChoice(EST+321ns ceiling): %v", perr)
+	}
+	if rcpt.UseUntil == nil || rcpt.UseUntil.Nanosecond()%1000 != 0 || rcpt.UseUntil.Location() != time.UTC {
+		t.Fatalf("rcpt.UseUntil not normalized to UTC micros: %v", rcpt.UseUntil)
+	}
+
+	// (c) IssueChallenge(PresentationExpiresAt EST+456ns) + CommitHumanChoice(supersede fractional-ns manifest).
+	authTestTimestampHumanChoiceAndSupersede(t, ctx, eng, st, c.pg.installationID, c.pg.historyLineage, choicePriv, est, baseUTC)
+
+	// (d) IssueChallenge + CommitCommandReport with EST+789ns HumanReportedAt.
+	authTestTimestampCommandReport(t, ctx, eng, cmdPriv, est, baseUTC)
+
+	// (e) Standalone verifier close with EST+654ns EvaluatedAt and FreshnessUntil.
+	authMustStandaloneClose(t, eng, "qm-ts-verdict", "vrd-ts-pass", "agy", "verified",
+		baseEST.Add(654*time.Nanosecond), baseEST.Add(time.Hour+654*time.Nanosecond))
+
+	finalSnap := st.Snapshot()
+	if finalSnap.Meta.Barrier != waitauthority.BarrierActive {
+		t.Fatalf("barrier after normalized timestamp ops = %s, want active", finalSnap.Meta.Barrier)
+	}
+	reloaded, err := st.LoadSnapshot(ctx)
+	if err != nil || !reloaded.Equal(finalSnap) {
+		t.Fatalf("final snapshot round-trip mismatch: err=%v", err)
+	}
+	frontier, err := wit.ReadBarrier(ctx, c.pg.installationID, c.pg.historyLineage)
+	if err != nil || frontier.FrontierStateRoot != waitauthority.ComputeStateRoot(finalSnap) {
+		t.Fatalf("witness frontier mismatch after timestamp normalization: frontier=%+v err=%v", frontier, err)
+	}
+}
+
+func authTestTimestampHumanChoiceAndSupersede(t *testing.T, ctx context.Context, eng *waitauthority.Engine, st *AuthorityStore, installID, lineage string, choicePriv ed25519.PrivateKey, est *time.Location, baseUTC time.Time) {
+	t.Helper()
+	ing := authTestIngress()
+	adm, perr := eng.SubmitRun(ctx, waitauthority.SubmitRunRequest{
+		FenceTerm: 1, Ingress: ing, IdempotencyKey: "k-ts-sup", RunKind: "verb", Verb: "MERGE",
+		BeadID: "qm-ts-sup", HeadSHA: authTestHead, RunIDHint: authTestRunID,
+	})
+	if perr != nil {
+		t.Fatalf("SubmitRun(supersede): %v", perr)
+	}
+	exp := baseUTC.Add(2 * time.Hour)
+	decAuth := "sha256:c3d383028227faf94e4579063ee417b4ede571a3c9aaf514f5787c3cd48a5449"
+	if _, perr := eng.PublishDecision(ctx, waitauthority.PublishDecisionRequest{
+		FenceTerm: 1, Ingress: ing, DecisionID: "dec-333333333333", Rev: 1, BeadID: "qm-ts-sup",
+		TargetRef: adm.Admission.RunID, TargetAttempt: 1, AuthDigest: decAuth,
+		ExpiresAt: &exp, AbsoluteUseUntilCap: &exp, OwnerActor: "coordinator",
+		AllowedTextMode: "comment_only", HumanOnly: true, Class: 5,
+	}); perr != nil {
+		t.Fatalf("PublishDecision(supersede base): %v", perr)
+	}
+	manifestJSON := fmt.Sprintf(`{
+		"schema_version": 1, "manifest_kind": "decision_terms_v1",
+		"installation_id": %q, "history_lineage": %q,
+		"bead_id": "qm-ts-sup", "bead_incarnation": 1,
+		"supersedes_decision_id": "dec-333333333333", "supersedes_rev": 1,
+		"successor_decision_id": "dec-333333333333", "successor_rev": 2,
+		"question_kind": "execution_approval", "text": "Confirm merge after rebase.",
+		"allowed_text_mode": "comment_only", "order_is_priority": false,
+		"options": [
+			{"option_id":"opt-1","ordinal":1,"label":"Merge","description":"Merge head.","action_kind":"merge","action_class":5,"effect_slot_ids":["slot-merge-1"]},
+			{"option_id":"opt-2","ordinal":2,"label":"Hold","description":"Hold merge.","action_kind":"hold","action_class":2,"effect_slot_ids":[]}
+		],
+		"recommendation": {"option_id":"opt-1","rationale":"CI green."},
+		"reasons": ["Rebased head."],
+		"actor_binding": {"owner_actor":"coordinator","channel_scope":"operator_only","recipient_id":"operator"},
+		"target_binding": {
+			"target_kind":"run","target_ref":%q,"target_attempt":1,"target_head_sha":%q,
+			"effect_manifest_digest":"sha256:19ae026d73b214f30db10d757f8e451bd72cdee94f48617808335f00792a70f9",
+			"checked_preview_digest":"sha256:f587d5bb1366d4c3589e1c800e0fcd3cc5ffd746e39a17ca1b568873b6a3783f"
+		},
+		"class_and_counts": {"stated_class":5,"computed_floor_class":5,"option_count":2,"effect_slot_count":1},
+		"deadlines": {
+			"answer_by":"2026-12-06T12:00:00.123456789Z",
+			"use_ttl_seconds":3600,
+			"absolute_use_until_cap":"2026-12-06T13:00:00.987654321Z"
+		},
+		"policy": {"policy_digest":"sha256:71bd328279025332e7a321f6041b2a6b288f2dde9c9a40d0fb42ed0b48fa54cf","autonomy_level_ceiling":5,"human_only":true,"critical":false},
+		"obligation_bindings": []
+	}`, installID, lineage, adm.Admission.RunID, authTestHead)
+	_, canonManifest, perr := waitauthority.ParseAndValidateDecisionTermsV1([]byte(manifestJSON))
+	if perr != nil {
+		t.Fatalf("ParseAndValidateDecisionTermsV1: %v", perr)
+	}
+	opIng := waitauthority.IngressContext{
+		Authenticated: true, PrincipalID: "operator",
+		IngressMechanism: waitauthority.MechOperatorSigner, OperatorChannelID: "op-choice-key-1",
+		LookupEntitled: true, OperatorDiagnosticEntitled: true, HasRichReadGrant: true,
+	}
+	presExp := baseUTC.In(est).Add(10*time.Minute + 456*time.Nanosecond)
+	reason := "Rebased target PR; supersede with fractional deadlines."
+	chg, perr := eng.IssueChallenge(ctx, waitauthority.IssueChallengeRequest{
+		FenceTerm: 1, Ingress: opIng, Scope: waitauthority.ScopeHumanChoice,
+		DecisionID: "dec-333333333333", Rev: 1, Disposition: "supersede",
+		ProposedSuccessorTermsManifest: canonManifest, ReasonText: reason,
+		PresentationExpiresAt: &presExp,
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge(supersede EST+456ns): %v", perr)
+	}
+	if chg.PresentationExpiresAt == nil || chg.PresentationExpiresAt.Nanosecond()%1000 != 0 || chg.PresentationExpiresAt.Location() != time.UTC {
+		t.Fatalf("PresentationExpiresAt not normalized: %v", chg.PresentationExpiresAt)
+	}
+	_, sig, _, perr := waitauthority.PrepareAndSignSupersede(choicePriv, canonManifest, reason, waitauthority.HumanChoiceSigningInput{
+		AuthDigest: decAuth, BeadID: "qm-ts-sup", BeadIncarnation: 1,
+		ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce, DecisionID: "dec-333333333333",
+		ExpiresAt: chg.ExpiresAt.UTC().Format(time.RFC3339), HistoryLineage: chg.HistoryLineage,
+		InstallationID: chg.InstallationID, IssuedAt: chg.IssuedAt.UTC().Format(time.RFC3339),
+		OperatorChannelID: "op-choice-key-1", Rev: 1, TargetRef: adm.Admission.RunID,
+	})
+	if perr != nil {
+		t.Fatalf("PrepareAndSignSupersede: %v", perr)
+	}
+	if _, perr := eng.CommitHumanChoice(ctx, waitauthority.CommitHumanChoiceRequest{
+		FenceTerm: 1, Ingress: opIng, DecisionID: "dec-333333333333", Rev: 1,
+		ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce, Disposition: "supersede",
+		SuccessorTermsManifestRaw: canonManifest, ReasonText: reason,
+		OperatorProof: &waitauthority.OperatorProof{OperatorChannelID: "op-choice-key-1", Algorithm: "ed25519", Signature: sig},
+	}); perr != nil {
+		t.Fatalf("CommitHumanChoice(supersede fractional-ns): %v", perr)
+	}
+	succ := st.Snapshot().Decisions[waitauthority.DecisionKey("dec-333333333333", 2)]
+	if succ == nil || succ.ExpiresAt == nil || succ.ExpiresAt.Nanosecond() != 123456000 || succ.AbsoluteUseUntilCap == nil || succ.AbsoluteUseUntilCap.Nanosecond() != 987654000 {
+		t.Fatalf("successor deadlines not truncated to UTC microseconds: %+v", succ)
+	}
+}
+
+func authTestTimestampCommandReport(t *testing.T, ctx context.Context, eng *waitauthority.Engine, cmdPriv ed25519.PrivateKey, est *time.Location, baseUTC time.Time) {
+	t.Helper()
+	cmdDigest := "sha256:21be59917325447596eeedaa57bca3544cfe2598eff80ba9f0595656718da7fc"
+	obl, perr := eng.RegisterObligation(ctx, waitauthority.RegisterObligationRequest{
+		FenceTerm: 1, Ingress: authTestIngress(), ObligationID: "obl-444444444444",
+		BeadID: "qm-ts-cmd", Issuer: "worker", CommandDigest: cmdDigest,
+	})
+	if perr != nil {
+		t.Fatalf("RegisterObligation: %v", perr)
+	}
+	opIng := waitauthority.IngressContext{
+		Authenticated: true, PrincipalID: "operator",
+		IngressMechanism: waitauthority.MechOperatorSigner, OperatorChannelID: "op-cmd-key-1",
+		LookupEntitled: true, OperatorDiagnosticEntitled: true, HasRichReadGrant: true,
+	}
+	outcomeText := "migration applied cleanly"
+	outcomeDigest := waitauthority.SHA256Digest([]byte(outcomeText))
+	reportedAtEST := baseUTC.In(est).Add(789 * time.Nanosecond)
+	chg, perr := eng.IssueChallenge(ctx, waitauthority.IssueChallengeRequest{
+		FenceTerm: 1, Ingress: opIng, Scope: waitauthority.ScopeHumanCommandReport,
+		ObligationID: obl.ObligationID, ObligationVersion: obl.Version,
+		CommandDisposition: "resolved", ReportedOutcomeText: outcomeText, HumanReportedAt: &reportedAtEST,
+	})
+	if perr != nil {
+		t.Fatalf("IssueChallenge(command_report EST+789ns): %v", perr)
+	}
+	pre, perr := (waitauthority.HumanCommandReportSigningInput{
+		BeadID: obl.BeadID, BeadIncarnation: int64(obl.BeadIncarnation),
+		ChallengeID: chg.ChallengeID, CommandDigest: cmdDigest, ConfirmNonce: chg.Nonce,
+		Disposition: "resolved", ExpiresAt: chg.ExpiresAt.UTC().Format(time.RFC3339),
+		HistoryLineage: chg.HistoryLineage, HumanReportedAt: reportedAtEST.UTC().Format(time.RFC3339),
+		InstallationID: chg.InstallationID, IssuedAt: chg.IssuedAt.UTC().Format(time.RFC3339),
+		ObligationID: obl.ObligationID, ObligationVersion: int64(obl.Version),
+		OperatorChannelID: "op-cmd-key-1", ReportedOutcomeDigest: outcomeDigest,
+	}).ValidateAndBuildPreimage()
+	if perr != nil {
+		t.Fatalf("HumanCommandReportSigningInput: %v", perr)
+	}
+	res, perr := eng.CommitCommandReport(ctx, waitauthority.CommitCommandReportRequest{
+		FenceTerm: 1, Ingress: opIng, ObligationID: obl.ObligationID, ObligationVersion: obl.Version,
+		ChallengeID: chg.ChallengeID, ConfirmNonce: chg.Nonce, Disposition: "resolved",
+		ReportedOutcomeText: outcomeText, HumanReportedAt: reportedAtEST,
+		OperatorProof: &waitauthority.OperatorProof{
+			OperatorChannelID: "op-cmd-key-1", Algorithm: "ed25519", Signature: ed25519.Sign(cmdPriv, pre),
+		},
+	})
+	if perr != nil {
+		t.Fatalf("CommitCommandReport(EST+789ns): %v", perr)
+	}
+	if res.Obligation.HumanReportedAt == nil || res.Obligation.HumanReportedAt.Location() != time.UTC || res.Obligation.HumanReportedAt.Nanosecond()%1000 != 0 {
+		t.Fatalf("HumanReportedAt not normalized to UTC micros: %v", res.Obligation.HumanReportedAt)
+	}
+}
+
+func authTestVerifierFailurePreservesPriorIncarnationRows(t *testing.T, c *authTestCluster) {
+	now := authTestTime(t, "2026-12-06T10:00:00Z")
+	bundle1 := "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	bundle2 := "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	b := authTestBead("qm-inc-verdict", waitauthority.BeadStatusOpen)
+	b.MaxVerifierRounds = 3
+	b.EvidenceBundleDigest = bundle1
+	env := c.newEnv(t, now, b)
+	ctx := context.Background()
+
+	mkFail := func(bundle string) []waitauthority.EvaluatedCriterion {
+		crit := authTestPassCriteria()
+		crit[0].BoundEvidenceBundleDigest = bundle
+		crit[1].BoundEvidenceBundleDigest = bundle
+		crit[1].Pass = false
+		crit[1].Status = "fail"
+		return crit
+	}
+
+	// Incarnation 1 substantive verifier failure.
+	if _, perr := env.engine.CloseBead(ctx, waitauthority.CloseBeadRequest{
+		FenceTerm: 1, Ingress: authTestIngress(), Mode: waitauthority.CloseModeStandaloneVerifier, WriterKind: "worker",
+		BeadID: "qm-inc-verdict", AutonomyLevel: 5,
+		CandidateVerdict: &waitauthority.CandidateVerdictInput{
+			VerdictID: "vrd-fail-inc1", Backend: "claude", Mode: "live-readonly", Verdict: "fail",
+			EvaluatedCriteria: mkFail(bundle1), EvaluatedDeliverableDigest: authTestDeliv,
+			EvaluatedEvidenceBundleDigest: bundle1, VerifierContextDigest: authTestCtxDigest, EvaluatedAt: now,
+		},
+	}); perr == nil || perr.Code != waitauthority.CodeCloseUnproven {
+		t.Fatalf("incarnation-1 fail: want 409 close_unproven, got %v", perr)
+	}
+
+	// Reopen to incarnation 2 (preserves VerifierFailures), update bundle, record incarnation-2 failure.
+	env.clock.Set(now.Add(time.Minute))
+	reopened, perr := env.engine.ReopenBead(ctx, waitauthority.ReopenBeadRequest{
+		FenceTerm: 1, Ingress: authTestIngress(), BeadID: "qm-inc-verdict", NewStatus: waitauthority.BeadStatusOpen, Reason: "retry inc 2",
+	})
+	if perr != nil || reopened.Incarnation != 2 {
+		t.Fatalf("ReopenBead = %+v err=%v", reopened, perr)
+	}
+	eng2 := authRebaseEvidenceBundle(t, env, "qm-inc-verdict", bundle2)
+	env.clock.Set(now.Add(2 * time.Minute))
+	repairOf := "vrd-fail-inc1"
+	if _, perr := eng2.CloseBead(ctx, waitauthority.CloseBeadRequest{
+		FenceTerm: 1, Ingress: authTestIngress(), Mode: waitauthority.CloseModeStandaloneVerifier, WriterKind: "worker",
+		BeadID: "qm-inc-verdict", AutonomyLevel: 5,
+		CandidateVerdict: &waitauthority.CandidateVerdictInput{
+			VerdictID: "vrd-fail-inc2", Backend: "agy", Mode: "live-readonly", Verdict: "fail",
+			RepairOfVerdictID: &repairOf, EvaluatedCriteria: mkFail(bundle2), EvaluatedDeliverableDigest: authTestDeliv,
+			EvaluatedEvidenceBundleDigest: bundle2, VerifierContextDigest: authTestCtxDigest, EvaluatedAt: now.Add(2 * time.Minute),
+		},
+	}); perr == nil || perr.Code != waitauthority.CodeCloseUnproven {
+		t.Fatalf("incarnation-2 fail: want 409 close_unproven, got %v", perr)
+	}
+
+	rows, err := env.admin.Pool().Query(ctx,
+		`SELECT verdict_id, task_incarnation, round FROM qm_auth.verifier_verdicts WHERE task_id = 'qm-inc-verdict' ORDER BY round`)
+	if err != nil {
+		t.Fatalf("query verifier_verdicts: %v", err)
+	}
+	defer rows.Close()
+	type row struct {
+		id    string
+		inc   int
+		round int
+	}
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.inc, &r.round); err != nil {
+			t.Fatalf("scan verifier_verdicts: %v", err)
+		}
+		got = append(got, r)
+	}
+	want := []row{{"vrd-fail-inc1", 1, 1}, {"vrd-fail-inc2", 2, 2}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("verifier_verdicts incarnations = %+v, want %+v", got, want)
+	}
+}
+
+func authTestConcurrentSeedSnapshotSingleInstallation(t *testing.T, c *authTestCluster) {
+	ctx := context.Background()
+	authDB2 := c.pg.openRole(t, RoleAuthority)
+	pools := []*DB{c.authDB, authDB2}
+	installIDs := []string{"inst-seed-race-1", "inst-seed-race-2", "inst-seed-race-3", "inst-seed-race-4"}
+
+	for iter := 0; iter < 3; iter++ {
+		c.reset(t)
+		stores := make([]*AuthorityStore, len(installIDs))
+		snaps := make([]*waitauthority.StateSnapshot, len(installIDs))
+		for i, id := range installIDs {
+			st, err := NewAuthorityStore(ctx, pools[i%len(pools)], id)
+			if err != nil {
+				t.Fatalf("iter %d NewAuthorityStore(%s): %v", iter, id, err)
+			}
+			stores[i] = st
+			snaps[i] = waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+				InstallationID: id, HistoryLineage: "lin-" + id,
+				Mode: waitauthority.AuthorityGradeAuthoritativeV2, MinVersion: waitauthority.ProtocolVersion,
+				Epoch: 1, FenceTerm: 1, Barrier: waitauthority.BarrierActive,
+			})
+		}
+
+		var (
+			wg        sync.WaitGroup
+			winners   atomic.Int32
+			conflicts atomic.Int32
+			otherErr  atomic.Value
+		)
+		start := make(chan struct{})
+		for i := range stores {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				err := stores[idx].SeedSnapshot(ctx, snaps[idx])
+				switch {
+				case err == nil:
+					winners.Add(1)
+				case errors.Is(err, store.ErrConflict):
+					conflicts.Add(1)
+				default:
+					otherErr.Store(err)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		if err := otherErr.Load(); err != nil {
+			t.Fatalf("iter %d unexpected SeedSnapshot error: %v", iter, err)
+		}
+		if winners.Load() != 1 || int(conflicts.Load()) != len(installIDs)-1 {
+			t.Fatalf("iter %d concurrent seed winners=%d conflicts=%d, want 1/%d", iter, winners.Load(), conflicts.Load(), len(installIDs)-1)
+		}
+		var n int
+		if err := c.admin.Pool().QueryRow(ctx, `SELECT count(*) FROM qm_auth.installations`).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("iter %d installations count = %d err=%v, want 1", iter, n, err)
+		}
 	}
 }
