@@ -1399,7 +1399,7 @@ func (rt *pgRuntime) listDelegationIDs(ctx context.Context) ([]string, error) {
 	return ids, rows.Err()
 }
 
-func (rt *pgRuntime) readDelegationSpecAndEvents(ctx context.Context, id string) (DelegationSpec, []DelegationEvent, bool, error) {
+func (rt *pgRuntime) readDelegationSpec(ctx context.Context, id string) (DelegationSpec, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1417,10 +1417,10 @@ func (rt *pgRuntime) readDelegationSpecAndEvents(ctx context.Context, id string)
 		WHERE id = $1`, id).
 		Scan(&spec.ID, &key, &spec.Goal, &bead, &spec.CreatedBy, &created, &deadline)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return DelegationSpec{}, nil, false, nil
+		return DelegationSpec{}, false, nil
 	}
 	if err != nil {
-		return DelegationSpec{}, nil, false, err
+		return DelegationSpec{}, false, err
 	}
 	spec.Key = key
 	spec.Bead = bead
@@ -1428,6 +1428,17 @@ func (rt *pgRuntime) readDelegationSpecAndEvents(ctx context.Context, id string)
 	if deadline != nil {
 		d := deadline.UTC()
 		spec.Deadline = &d
+	}
+	return spec, true, nil
+}
+
+func (rt *pgRuntime) readDelegationSpecAndEvents(ctx context.Context, id string) (DelegationSpec, []DelegationEvent, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	spec, found, err := rt.readDelegationSpec(ctx, id)
+	if err != nil || !found {
+		return DelegationSpec{}, nil, found, err
 	}
 
 	rows, err := rt.appDB.Pool().Query(ctx, `
@@ -1469,6 +1480,61 @@ func (rt *pgRuntime) readDelegationSpecAndEvents(ctx context.Context, id string)
 	return spec, events, true, nil
 }
 
+func (rt *pgRuntime) readJobSpec(ctx context.Context, id string) (JobSpec, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		spec    JobSpec
+		reqRaw  []byte
+		created time.Time
+	)
+	spec.Version = jobSchemaVersion
+	err := rt.appDB.Pool().QueryRow(ctx, `
+		SELECT id, client_key, request_json, created_at
+		FROM qm_core.jobs
+		WHERE id = $1`, id).
+		Scan(&spec.ID, &spec.Key, &reqRaw, &created)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return JobSpec{}, false, nil
+	}
+	if err != nil {
+		return JobSpec{}, false, err
+	}
+	spec.CreatedAt = created.UTC()
+	if err := json.Unmarshal(reqRaw, &spec.Request); err != nil {
+		return JobSpec{}, false, err
+	}
+	return spec, true, nil
+}
+
+func (rt *pgRuntime) listDelegationWaits(ctx context.Context, id string) ([]delegationWaitState, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := rt.appDB.Pool().Query(ctx, `
+		SELECT result_json FROM qm_core.idempotency_keys
+		WHERE family = 'delegation-wait' AND object_id = $1`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []delegationWaitState
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var st delegationWaitState
+		if json.Unmarshal(raw, &st) != nil || st.Deadline.IsZero() {
+			continue
+		}
+		st.Deadline = st.Deadline.UTC()
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
 func (rt *pgRuntime) listJobIDs(ctx context.Context) ([]string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1487,26 +1553,6 @@ func (rt *pgRuntime) listJobIDs(ctx context.Context) ([]string, error) {
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
-}
-
-func (rt *pgRuntime) listPlanDigests(ctx context.Context) ([]string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	rows, err := rt.appDB.Pool().Query(ctx, `SELECT digest FROM qm_core.execution_plans ORDER BY digest`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var digests []string
-	for rows.Next() {
-		var d string
-		if err := rows.Scan(&d); err != nil {
-			return nil, err
-		}
-		digests = append(digests, d)
-	}
-	return digests, rows.Err()
 }
 
 func (rt *pgRuntime) hasWatches(ctx context.Context) (bool, error) {

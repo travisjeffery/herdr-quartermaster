@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
 
 func testFileSHA256(t *testing.T, path string) string {
@@ -359,6 +363,41 @@ port = 55499
 	if _, err := (Beads{}).Create(BeadCreateOpts{Title: "must fail"}); err == nil {
 		t.Errorf("Beads.Create unexpectedly succeeded with PG down")
 	}
+	cleanupWait := registerDelegationWait("dlg-0123456789ab", now.Add(5*time.Minute))
+	cleanupWait()
+	if _, ok := readDelegationWait("dlg-0123456789ab", now); ok {
+		t.Errorf("readDelegationWait unexpectedly returned a wait when PG was down")
+	}
+	if _, _, err := inspectRunCreator(stDir, WorkRunRef{
+		CanonicalID: "run-g-0123456789ab",
+		Kind:        WorkRunKindGoal,
+		Store:       WorkRunStoreDelegations,
+		NativeID:    "dlg-0123456789ab",
+	}); err == nil {
+		t.Errorf("inspectRunCreator unexpectedly succeeded when PG was down")
+	}
+	if isForeignRunSpec(stDir, WorkRunRef{
+		CanonicalID: "run-g-0123456789ab",
+		Kind:        WorkRunKindGoal,
+		Store:       WorkRunStoreDelegations,
+		NativeID:    "dlg-0123456789ab",
+	}, "leg-1") {
+		t.Errorf("isForeignRunSpec unexpectedly returned true when PG was down")
+	}
+	if _, err := CancelWorkRun(WorkCancelRequest{
+		V:              qmpVersion,
+		Op:             WorkOpRunCancel,
+		IdempotencyKey: "fc-cancel-1",
+		TargetKind:     WorkCancelTargetRun,
+		TargetID:       "run-g-0123456789ab",
+		Reason:         "must fail",
+	}, WorkWriteOptions{
+		StateDir: stDir,
+		Now:      func() time.Time { return now },
+		Caller:   WorkCaller{PrincipalID: "test:coord", ActorName: coordinatorExecActor},
+	}); err == nil {
+		t.Errorf("CancelWorkRun unexpectedly succeeded when PG was down")
+	}
 
 	// Entire frozen state-dir and .beads trees must be 100% byte-for-byte identical.
 	afterState := testTreeSHA256(t, stDir)
@@ -522,4 +561,376 @@ func TestStorePostgresBDShimsNeverReachLegacyBD(t *testing.T) {
 	if ghBytes, err := os.ReadFile(ghLog); err != nil || !strings.Contains(string(ghBytes), "real-gh pr status") {
 		t.Fatalf("expected real gh to run without executor, got %q err=%v", string(ghBytes), err)
 	}
+}
+
+// TestStorePostgresRound2RegressionSuite verifies the Postgres-mode runtime
+// regressions caught during round-2 review against a live PostgreSQL cluster:
+//  1. MCP qm_run_cancel ownership (not_run_owner) and operator protection
+//     (operator_run_protected) plus cross-bead qm_run_get SCOPE_DENIED
+//     journaling for both delegations and jobs.
+//  2. Tailnet T3 target manifests and idempotency keys stay in Postgres with
+//     zero writes under <state>/keys/t3/.
+//  3. registerDelegationWait / readDelegationWait track concurrent deadlines in
+//     Postgres without touching <state>/delegations/ or breaking post-rollback
+//     legacy ListRuns.
+//  4. CancelWorkRun succeeds for Postgres delegations and jobs even when
+//     QUARTERMASTER_STATE_DIR has never been materialized on disk.
+func TestStorePostgresRound2RegressionSuite(t *testing.T) {
+	closeRuntimeStores()
+	t.Cleanup(closeRuntimeStores)
+
+	fx := newEphemeralStoreFixture(t)
+	opsEnv := storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	initRes, err := storeInit(opsEnv, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit: %v", err)
+	}
+	fx.startPG(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	adminDB, err := postgres.Open(ctx, postgres.Config{
+		SocketDir:              fx.paths.SocketDir,
+		Port:                   fx.paths.Port,
+		Database:               fx.paths.Database,
+		ExpectedInstallationID: initRes.InstallationID,
+		ExpectedPGData:         fx.paths.PGData,
+	})
+	if err != nil {
+		t.Fatalf("open admin db: %v", err)
+	}
+	if _, err := adminDB.Migrate(ctx); err != nil {
+		adminDB.Close()
+		t.Fatalf("Migrate: %v", err)
+	}
+	if _, err := adminDB.EnsureIdentity(ctx, initRes.InstallationID, "lin-round2-reg"); err != nil {
+		adminDB.Close()
+		t.Fatalf("EnsureIdentity: %v", err)
+	}
+	adminDB.Close()
+
+	cfgDir := filepath.Join(fx.root, "qm-cfg")
+	beadsDir := filepath.Join(fx.root, "legacy-beads")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(beadsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", fx.stateDir)
+	t.Setenv(storeBackendEnv, "")
+
+	writeBackend := func(backend string) Config {
+		t.Helper()
+		cfgBody := fmt.Sprintf(`repo = %q
+beads_dir = %q
+operator = "alice"
+
+[store]
+backend = %q
+data_dir = %q
+pgdata = %q
+config_dir = %q
+backup_dir = %q
+socket_dir = %q
+database = %q
+port = %d
+`, fx.root, beadsDir, backend, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig(%s): %v", backend, err)
+		}
+		return cfg
+	}
+
+	cfg := writeBackend("postgres")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	targetTask, err := (Beads{}).Create(BeadCreateOpts{Title: "Target task for PG round-2 tests", Type: "task", Priority: 2})
+	if err != nil {
+		t.Fatalf("Beads.Create(target): %v", err)
+	}
+	targetBead := targetTask.ID
+	workerTask, err := (Beads{}).Create(BeadCreateOpts{Title: "Worker scope task for PG round-2 tests", Type: "task", Priority: 2})
+	if err != nil {
+		t.Fatalf("Beads.Create(worker): %v", err)
+	}
+	workerBead := workerTask.ID
+
+	// 1. MCP qm_run_cancel authorization & cross-bead qm_run_get SCOPE_DENIED.
+	t.Run("mcp_run_cancel_auth_and_scope_denied", func(t *testing.T) {
+		var deniedLogs []string
+		logDenied := func(bead, tool, detail string) {
+			deniedLogs = append(deniedLogs, bead+":"+tool+":"+detail)
+		}
+		deskSrv := mcpNewTestServer(t, mcpProfileDesk, cfg, mcpTestEnvMap(layerEnv, layerDesk), func(sc *mcpServerConfig) {
+			sc.StateDir = fx.stateDir
+			sc.Now = func() time.Time { return now }
+			sc.JournalScopeDenied = logDenied
+		})
+		coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, cfg, mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
+			sc.StateDir = fx.stateDir
+			sc.Now = func() time.Time { return now }
+			sc.JournalScopeDenied = logDenied
+		})
+		workerEnv := mcpTestEnvMap("QUARTERMASTER_BEAD", workerBead, "QUARTERMASTER_ROLE", roleInvestigator)
+		workerSrv := mcpNewTestServer(t, roleInvestigator, cfg, workerEnv, func(sc *mcpServerConfig) {
+			sc.StateDir = fx.stateDir
+			sc.Now = func() time.Time { return now }
+			sc.JournalScopeDenied = logDenied
+		})
+
+		deskDlg, err := CreateDelegation(DelegationRequest{Goal: "Desk owned PG goal", Bead: targetBead, CreatedBy: qmpKindDesk}, now)
+		if err != nil {
+			t.Fatalf("CreateDelegation(desk): %v", err)
+		}
+		deskRunID, _ := CanonicalDelegationRunID(deskDlg.ID)
+
+		coordDlg, err := CreateDelegation(DelegationRequest{Goal: "Coord owned PG goal", Bead: targetBead, CreatedBy: coordinatorExecActor}, now)
+		if err != nil {
+			t.Fatalf("CreateDelegation(coord): %v", err)
+		}
+		coordRunID, _ := CanonicalDelegationRunID(coordDlg.ID)
+
+		opDlg, err := CreateDelegation(DelegationRequest{Goal: "Operator owned PG goal", Bead: targetBead, CreatedBy: "alice"}, now)
+		if err != nil {
+			t.Fatalf("CreateDelegation(op): %v", err)
+		}
+		opRunID, _ := CanonicalDelegationRunID(opDlg.ID)
+
+		opJob, err := submitJob(JobRequest{Verb: JobVerbStatus, Target: targetBead, Why: "op status", Class: -1, By: "alice"}, "pg-op-job-1", now)
+		if err != nil {
+			t.Fatalf("submitJob(op): %v", err)
+		}
+		opJobRunID, _ := CanonicalJobRunID(opJob.Job)
+
+		// Desk cannot cancel coordinator-owned or operator-owned runs.
+		for _, foreignID := range []string{coordRunID, opRunID, opJobRunID} {
+			errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "desk-"+foreignID, mcpProtocolVersion, "qm_run_cancel", map[string]any{
+				"v": 1, "run_id": foreignID, "idempotency_key": "pg-desk-deny-" + foreignID[len(foreignID)-6:], "reason": "no",
+			})))
+			if errEnv.Error.Code != qmpNotAuthorized {
+				t.Fatalf("desk canceling %s got %q, want not_authorized", foreignID, errEnv.Error.Code)
+			}
+			if got := fmt.Sprint(errEnv.Error.Details["reason"]); got != "not_run_owner" {
+				t.Fatalf("desk canceling %s reason = %q, want not_run_owner", foreignID, got)
+			}
+		}
+
+		// Coordinator cannot cancel operator-owned delegation or job.
+		for _, opID := range []string{opRunID, opJobRunID} {
+			errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "coord-"+opID, mcpProtocolVersion, "qm_run_cancel", map[string]any{
+				"v": 1, "run_id": opID, "idempotency_key": "pg-coord-deny-" + opID[len(opID)-6:], "reason": "no",
+			})))
+			if errEnv.Error.Code != qmpNotAuthorized {
+				t.Fatalf("coordinator canceling %s got %q, want not_authorized", opID, errEnv.Error.Code)
+			}
+			if got := fmt.Sprint(errEnv.Error.Details["reason"]); got != "operator_run_protected" {
+				t.Fatalf("coordinator canceling %s reason = %q, want operator_run_protected", opID, got)
+			}
+		}
+
+		// Verify refused runs remained queued in Postgres.
+		if cur, err := GetDelegation(opDlg.ID); err != nil || cur.State != DelegationQueued {
+			t.Fatalf("operator delegation mutated after refused cancel: %+v err=%v", cur, err)
+		}
+		if cur, err := GetDelegation(coordDlg.ID); err != nil || cur.State != DelegationQueued {
+			t.Fatalf("coordinator delegation mutated after refused cancel: %+v err=%v", cur, err)
+		}
+
+		// Desk CAN cancel its own queued PG delegation.
+		cancelRes := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "desk-own-ok", mcpProtocolVersion, "qm_run_cancel", map[string]any{
+			"v": 1, "run_id": deskRunID, "idempotency_key": "pg-desk-own-cancel", "reason": "superseded",
+		})))
+		var adm WorkAdmissionEnvelope
+		if err := json.Unmarshal(cancelRes.StructuredContent, &adm); err != nil {
+			t.Fatalf("unmarshal cancel admission: %v", err)
+		}
+		if adm.Admission.Status != WorkAdmissionStatusCanceled {
+			t.Fatalf("desk cancel own run status = %q, want canceled", adm.Admission.Status)
+		}
+
+		// Cross-bead worker qm_run_get on PG delegation and PG job returns not_found and journals SCOPE_DENIED.
+		beforeDenied := len(deniedLogs)
+		for _, foreignID := range []string{opRunID, opJobRunID} {
+			errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, workerSrv, mcpTestCallReq(t, "w-"+foreignID, mcpProtocolVersion, "qm_run_get", map[string]any{
+				"v": 1, "run_id": foreignID,
+			})))
+			if errEnv.Error.Code != qmpNotFound {
+				t.Fatalf("worker foreign qm_run_get(%s) code = %q, want not_found", foreignID, errEnv.Error.Code)
+			}
+		}
+		if len(deniedLogs) != beforeDenied+2 {
+			t.Fatalf("expected 2 SCOPE_DENIED logs for cross-bead PG delegation + job, got %v", deniedLogs[beforeDenied:])
+		}
+		for _, entry := range deniedLogs[beforeDenied:] {
+			if !strings.Contains(entry, workerBead+":qm_run_get:") {
+				t.Fatalf("unexpected SCOPE_DENIED log entry %q", entry)
+			}
+		}
+	})
+
+	// 2. Tailnet T3 frozen target manifests & idempotency keys live in Postgres only.
+	t.Run("tap_t3_manifests_and_keys_in_postgres", func(t *testing.T) {
+		lineage, err := WorkInstallationLineage(fx.stateDir)
+		if err != nil {
+			t.Fatalf("WorkInstallationLineage: %v", err)
+		}
+		runID := "run-a-0123456789abcdef0123456789abcdef"
+		manifest := tapV1T3TargetManifest{
+			V:          qmpVersion,
+			Lineage:    lineage,
+			RunID:      runID,
+			Verb:       JobVerbMerge,
+			EffectKind: "github.pr.merge",
+			Target:     "github:owner/repo#42",
+		}
+		if err := writeTapV1T3TargetManifest(fx.stateDir, manifest); err != nil {
+			t.Fatalf("writeTapV1T3TargetManifest: %v", err)
+		}
+		exists, err := tapV1T3TargetExists(fx.stateDir, runID)
+		if err != nil || !exists {
+			t.Fatalf("tapV1T3TargetExists = (%v, %v), want (true, nil)", exists, err)
+		}
+		gotM, err := readTapV1T3TargetManifest(fx.stateDir, lineage, runID)
+		if err != nil || gotM == nil || gotM.Target != manifest.Target {
+			t.Fatalf("readTapV1T3TargetManifest = (%+v, %v), want target %q", gotM, err, manifest.Target)
+		}
+
+		keyHash := sha256Hex([]byte("t3-key-1"))
+		krec := tapV1T3KeyRecord{
+			V:             qmpVersion,
+			Lineage:       lineage,
+			PrincipalID:   "t3:phone-1",
+			Family:        WorkOpRunCancel,
+			Key:           "k-t3-1",
+			RequestDigest: sha256Hex([]byte("payload")),
+			AcceptedAt:    now,
+		}
+		if err := writeTapV1T3KeyRecord(fx.stateDir, keyHash, krec); err != nil {
+			t.Fatalf("writeTapV1T3KeyRecord: %v", err)
+		}
+		gotK, err := readTapV1T3KeyRecord(fx.stateDir, keyHash, lineage, "t3:phone-1", WorkOpRunCancel, "k-t3-1")
+		if err != nil || gotK == nil || gotK.RequestDigest != krec.RequestDigest {
+			t.Fatalf("readTapV1T3KeyRecord = (%+v, %v), want digest %q", gotK, err, krec.RequestDigest)
+		}
+		if _, err := os.Stat(filepath.Join(fx.stateDir, "keys", "t3")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected <state>/keys/t3 to remain absent under Postgres, got err=%v", err)
+		}
+	})
+
+	// 3. registerDelegationWait / readDelegationWait stay in Postgres and never break rollback ListRuns.
+	t.Run("delegation_waits_in_postgres_rollback_clean", func(t *testing.T) {
+		dlg, err := CreateDelegation(DelegationRequest{Goal: "Wait sidecar test", Bead: targetBead, CreatedBy: qmpKindDesk}, now)
+		if err != nil {
+			t.Fatalf("CreateDelegation: %v", err)
+		}
+		sooner := now.Add(2 * time.Minute)
+		later := now.Add(5 * time.Minute)
+		expired := now.Add(-1 * time.Minute)
+
+		cleanExpired := registerDelegationWait(dlg.ID, expired)
+		defer cleanExpired()
+		cleanLater := registerDelegationWait(dlg.ID, later)
+		cleanSooner := registerDelegationWait(dlg.ID, sooner)
+
+		if _, err := os.Stat(filepath.Join(fx.stateDir, "delegations", dlg.ID)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("registerDelegationWait created legacy dir under Postgres: err=%v", err)
+		}
+		st, ok := readDelegationWait(dlg.ID, now)
+		if !ok || !st.Deadline.Equal(sooner) {
+			t.Fatalf("readDelegationWait = (%+v, %v), want sooner %v", st, ok, sooner)
+		}
+		cleanSooner()
+		st, ok = readDelegationWait(dlg.ID, now)
+		if !ok || !st.Deadline.Equal(later) {
+			t.Fatalf("after removing sooner wait: readDelegationWait = (%+v, %v), want later %v", st, ok, later)
+		}
+		cleanLater()
+		if st, ok := readDelegationWait(dlg.ID, now); ok {
+			t.Fatalf("expected no active waits after cleanup, got %+v", st)
+		}
+
+		// Flip temporarily to legacy and prove ListRuns sees zero missing_spec corrupt records.
+		writeBackend("legacy")
+		t.Cleanup(func() { writeBackend("postgres") })
+		listEnv, err := ListRuns(WorkRunListFilter{}, WorkRunOptions{StateDir: fx.stateDir, Now: now})
+		if err != nil {
+			t.Fatalf("legacy ListRuns after Postgres waits: %v", err)
+		}
+		if listEnv.AsOf.Uncertainty != nil {
+			t.Fatalf("legacy ListRuns reported corrupt diagnostics after Postgres waits: quality=%q uncertainty=%+v", listEnv.AsOf.Quality, listEnv.AsOf.Uncertainty)
+		}
+		writeBackend("postgres")
+	})
+
+	// 4. CancelWorkRun succeeds under Postgres even when stateRoot does not exist on disk.
+	t.Run("cancel_work_run_unmaterialized_state_dir", func(t *testing.T) {
+		dlg, err := CreateDelegation(DelegationRequest{Goal: "Unmaterialized cancel goal", Bead: targetBead, CreatedBy: coordinatorExecActor}, now)
+		if err != nil {
+			t.Fatalf("CreateDelegation: %v", err)
+		}
+		dlgRunID, _ := CanonicalDelegationRunID(dlg.ID)
+
+		jv, err := submitJob(JobRequest{Verb: JobVerbStatus, Target: targetBead, Why: "unmat status", Class: -1, By: coordinatorExecActor}, "unmat-job-1", now)
+		if err != nil {
+			t.Fatalf("submitJob: %v", err)
+		}
+		jobRunID, _ := CanonicalJobRunID(jv.Job)
+
+		unmatState := filepath.Join(fx.root, "never-materialized-state")
+		t.Setenv("QUARTERMASTER_STATE_DIR", unmatState)
+		if _, err := os.Stat(unmatState); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("precondition failed: %s exists (%v)", unmatState, err)
+		}
+
+		wopts := WorkWriteOptions{
+			StateDir: unmatState,
+			Now:      func() time.Time { return now },
+			Caller:   WorkCaller{PrincipalID: "test:coord", ActorName: coordinatorExecActor},
+		}
+		// Absent run returns not_found without creating unmatState.
+		if _, err := CancelWorkRun(WorkCancelRequest{
+			V:              qmpVersion,
+			Op:             WorkOpRunCancel,
+			IdempotencyKey: "unmat-cancel-missing",
+			TargetKind:     WorkCancelTargetRun,
+			TargetID:       "run-g-000000000000",
+			Reason:         "absent",
+		}, wopts); err == nil {
+			t.Fatalf("expected not_found canceling absent run")
+		} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpNotFound {
+			t.Fatalf("expected qmpNotFound canceling absent run, got %v", err)
+		}
+		if _, err := os.Stat(unmatState); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("absent CancelWorkRun materialized %s on disk: err=%v", unmatState, err)
+		}
+
+		// Queued Postgres delegation and job both cancel cleanly when unmatState does not exist on disk.
+		for i, runID := range []string{dlgRunID, jobRunID} {
+			adm, err := CancelWorkRun(WorkCancelRequest{
+				V:              qmpVersion,
+				Op:             WorkOpRunCancel,
+				IdempotencyKey: fmt.Sprintf("unmat-cancel-%d", i),
+				TargetKind:     WorkCancelTargetRun,
+				TargetID:       runID,
+				Reason:         "cancel without local state dir",
+			}, wopts)
+			if err != nil {
+				t.Fatalf("CancelWorkRun(%s) against unmaterialized stateDir: %v", runID, err)
+			}
+			if adm.Admission.Status != WorkAdmissionStatusCanceled {
+				t.Fatalf("CancelWorkRun(%s) status = %q, want canceled", runID, adm.Admission.Status)
+			}
+		}
+		for _, sub := range []string{"delegations", "jobs", "keys"} {
+			if _, err := os.Stat(filepath.Join(unmatState, sub)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("CancelWorkRun created legacy %s dir under Postgres: err=%v", sub, err)
+			}
+		}
+	})
 }

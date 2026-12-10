@@ -1369,8 +1369,6 @@ func registerDelegationWait(id string, deadline time.Time) func() {
 	if err != nil {
 		return func() {}
 	}
-	dir := delegationWaitsDir(id)
-	path := filepath.Join(dir, nonce+".json")
 	b, err := json.Marshal(delegationWaitState{
 		Deadline: deadline.UTC(),
 		Nonce:    nonce,
@@ -1378,6 +1376,28 @@ func registerDelegationWait(id string, deadline time.Time) func() {
 	if err != nil {
 		return func() {}
 	}
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		return func() {}
+	} else if ok {
+		key := id + ":" + nonce
+		if perr := rt.runs.PutIdempotencyKey(context.Background(), store.IdempotencyKeyRecord{
+			V:             store.ProtocolVersion,
+			Family:        "delegation-wait",
+			Key:           key,
+			RequestDigest: sha256Hex(b),
+			ID:            id,
+			State:         store.IdempotencyKeyPending,
+			Result:        json.RawMessage(b),
+			CreatedAt:     time.Now().UTC(),
+		}); perr != nil {
+			return func() {}
+		}
+		return func() {
+			_ = rt.runs.DeleteIdempotencyKey(context.Background(), "delegation-wait", key)
+		}
+	}
+	dir := delegationWaitsDir(id)
+	path := filepath.Join(dir, nonce+".json")
 	if err := writeAtomicPrivate(path, append(b, '\n')); err != nil {
 		return func() {}
 	}
@@ -1406,6 +1426,26 @@ func readDelegationWaitFile(path string) (delegationWaitState, bool) {
 func readDelegationWait(id string, now time.Time) (delegationWaitState, bool) {
 	if validDelegationID(id) != nil {
 		return delegationWaitState{}, false
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return delegationWaitState{}, false
+	} else if ok {
+		waits, lerr := rt.listDelegationWaits(context.Background(), id)
+		if lerr != nil {
+			return delegationWaitState{}, false
+		}
+		var best delegationWaitState
+		found := false
+		for _, st := range waits {
+			if st.Deadline.IsZero() || !now.Before(st.Deadline) {
+				continue
+			}
+			if !found || st.Deadline.Before(best.Deadline) {
+				best = st
+				found = true
+			}
+		}
+		return best, found
 	}
 	entries, err := os.ReadDir(delegationWaitsDir(id))
 	if err != nil {

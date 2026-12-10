@@ -1323,8 +1323,12 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	if err := ensurePrivateDir(stateRoot); err != nil {
-		return WorkAdmissionEnvelope{}, err
+	if _, pg, perr := openWorkRuntimePG(stateRoot); perr != nil {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
+	} else if !pg {
+		if err := ensurePrivateDir(stateRoot); err != nil {
+			return WorkAdmissionEnvelope{}, err
+		}
 	}
 	lineage, err := resolveWorkWriteLineage(stateRoot, opts)
 	if err != nil {
@@ -1497,8 +1501,12 @@ func submitWorkVerb(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	if err := ensurePrivateDir(stateRoot); err != nil {
-		return WorkAdmissionEnvelope{}, err
+	if _, pg, perr := openWorkRuntimePG(stateRoot); perr != nil {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
+	} else if !pg {
+		if err := ensurePrivateDir(stateRoot); err != nil {
+			return WorkAdmissionEnvelope{}, err
+		}
 	}
 	lineage, err := resolveWorkWriteLineage(stateRoot, opts)
 	if err != nil {
@@ -1733,12 +1741,18 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	// If state dir does not exist on disk, no run or prior cancel key can exist:
-	// return 404 not_found without creating any directory or lock file.
-	if _, serr := os.Stat(stateRoot); errors.Is(serr, fs.ErrNotExist) {
-		return WorkAdmissionEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
-	} else if serr != nil {
-		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "unreadable_state_dir"}, "state directory could not be inspected")
+	// Under legacy mode, if state dir does not exist on disk no run or prior
+	// cancel key can exist: return 404 not_found without creating any directory
+	// or lock file. Under Postgres, runs and keys live in the database even when
+	// stateRoot has never been materialized on disk.
+	if _, pg, perr := openWorkRuntimePG(stateRoot); perr != nil {
+		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
+	} else if !pg {
+		if _, serr := os.Stat(stateRoot); errors.Is(serr, fs.ErrNotExist) {
+			return WorkAdmissionEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+		} else if serr != nil {
+			return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "unreadable_state_dir"}, "state directory could not be inspected")
+		}
 	}
 
 	lineage, err := resolveWorkWriteLineage(stateRoot, opts)
