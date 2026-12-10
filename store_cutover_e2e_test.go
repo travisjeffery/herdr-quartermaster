@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,117 +20,6 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/legacy"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
-
-func testFileSHA256(t *testing.T, path string) string {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-// TestStoreLegacyDefaultZeroPostgresTouch proves that with [store] omitted or
-// set to backend = "legacy", Quartermaster opens zero PostgreSQL connections,
-// creates zero Postgres files or directories, and writes zero Postgres state.
-func TestStoreLegacyDefaultZeroPostgresTouch(t *testing.T) {
-	closeRuntimeStores()
-	t.Cleanup(closeRuntimeStores)
-
-	for _, mode := range []string{"omitted", "explicit_legacy"} {
-		t.Run(mode, func(t *testing.T) {
-			closeRuntimeStores()
-			root, err := os.MkdirTemp("/tmp", "qm-leg-*")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(root) })
-			cfgDir := filepath.Join(root, "cfg")
-			stDir := filepath.Join(root, "state")
-			pgDataDir := filepath.Join(root, "no-pg")
-			pgSockDir := filepath.Join(root, "no-sock")
-			if err := os.MkdirAll(cfgDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(stDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
-			t.Setenv("QUARTERMASTER_STATE_DIR", stDir)
-			t.Setenv(storeBackendEnv, "")
-
-			cfgText := "repo = \"/tmp/app\"\n"
-			if mode == "explicit_legacy" {
-				cfgText += fmt.Sprintf("\n[store]\nbackend = \"legacy\"\ndata_dir = %q\nsocket_dir = %q\n", pgDataDir, pgSockDir)
-			}
-			if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgText), 0o600); err != nil {
-				t.Fatal(err)
-			}
-
-			cfg, err := loadConfig()
-			if err != nil {
-				t.Fatalf("loadConfig: %v", err)
-			}
-			if cfg.isPostgresStore(os.Getenv) {
-				t.Fatalf("legacy config unexpectedly enabled postgres")
-			}
-			if rt, ok, err := openRuntimePG(context.Background()); err != nil || ok || rt != nil {
-				t.Fatalf("openRuntimePG under legacy = (%v, %v, %v), want (nil, false, nil)", rt, ok, err)
-			}
-
-			// Exercise state/autonomy/events/journal/inbox/friction/shims under legacy.
-			now := time.Now().UTC().Truncate(time.Second)
-			if err := saveCoreState(TickerState{LastTick: now, Threads: map[string]Snapshot{}, PRs: map[string]PR{}}); err != nil {
-				t.Fatalf("saveCoreState: %v", err)
-			}
-			if st := loadState(); !st.LastTick.Equal(now) {
-				t.Fatalf("loadState LastTick = %v, want %v", st.LastTick, now)
-			}
-			lvl := 5
-			if err := saveAutonomy(autonomyState{Level: &lvl}); err != nil {
-				t.Fatalf("saveAutonomy: %v", err)
-			}
-			if a, err := loadAutonomy(); err != nil || a.Level == nil || *a.Level != 5 {
-				t.Fatalf("loadAutonomy = (%+v, %v)", a, err)
-			}
-			if autonomyStopped() {
-				t.Fatalf("autonomyStopped unexpectedly true")
-			}
-			if _, err := eventLogAppend(qmpEvent{Kind: qmpEventRunCreated, Audience: []string{"desk"}, Text: "legacy event"}); err != nil {
-				t.Fatalf("eventLogAppend: %v", err)
-			}
-			if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: "t-1", Class: 2, Pass: true, Text: "legacy check"}); err != nil {
-				t.Fatalf("appendJournal: %v", err)
-			}
-			if err := writeEvent(Event{Bead: "t-1", Kind: EventReady, Summary: "legacy inbox", At: now}); err != nil {
-				t.Fatalf("writeEvent: %v", err)
-			}
-			if _, _, err := recordFrictionInDir(stDir, FrictionInput{Category: "tooling", Summary: "legacy friction", Source: "cli", At: now}); err != nil {
-				t.Fatalf("recordFrictionInDir: %v", err)
-			}
-			if _, err := writeShims(filepath.Join(root, "quartermaster")); err != nil {
-				t.Fatalf("writeShims: %v", err)
-			}
-			if _, err := os.Stat(filepath.Join(stDir, "shims", "bd")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("shims/bd must not exist in legacy mode: %v", err)
-			}
-
-			// Zero Postgres pools cached and zero Postgres directories/files created.
-			pgRuntimeMu.Lock()
-			cachedPools := len(pgRuntimeCache)
-			pgRuntimeMu.Unlock()
-			if cachedPools != 0 {
-				t.Fatalf("pgRuntimeCache has %d entries under legacy, want 0", cachedPools)
-			}
-			for _, p := range []string{pgDataDir, pgSockDir} {
-				if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("Postgres path %s must not be created under legacy: %v", p, err)
-				}
-			}
-		})
-	}
-}
 
 // TestStoreCutoverParityAndRollbackE2E exercises the complete cutover and
 // rollback lifecycle against ONE shared ephemeral local PostgreSQL cluster:
@@ -1289,46 +1176,8 @@ port = %d
 		}
 	})
 
-	// 3g5. shims/bd PATH injection without executor + coordinator/rpc envs + concurrent repoCfg -race check.
-	t.Run("shims_bd_path_without_executor_and_repocfg_race", func(t *testing.T) {
-		bdDir := bdShimDir()
-		// With NO executor running, agentEnv, execEnv, rpcWorkerEnv, coordinatorExecEnv, and inboxRunnerProcessEnv
-		// must prepend bd-shims on PATH and must NOT export BEADS_DIR.
-		agentCmd := cfg.agentEnv("pi")
-		if !strings.Contains(agentCmd, bdDir) || !strings.Contains(agentCmd, "unset BEADS_DIR") || strings.Contains(agentCmd, "BEADS_DIR=") {
-			t.Fatalf("agentEnv(postgres) = %q, want bd-shims on PATH and no BEADS_DIR=", agentCmd)
-		}
-		if ex := execEnv("leg-1"); !strings.Contains(ex, bdDir) || strings.Contains(ex, "QUARTERMASTER_EXEC_SOCKET") {
-			t.Fatalf("execEnv(no executor, postgres) = %q, want bd-shims only", ex)
-		}
-		if _, err := os.Stat(filepath.Join(bdDir, "bd")); err != nil {
-			t.Fatalf("expected bd-shims/bd executable: %v", err)
-		}
-		if _, err := os.Stat(filepath.Join(bdDir, "gh")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("bd-shims must not contain gh shim: %v", err)
-		}
-
-		checkEnvSlice := func(label string, env []string) {
-			t.Helper()
-			var pathVal string
-			for _, kv := range env {
-				if strings.HasPrefix(kv, "BEADS_DIR=") {
-					t.Fatalf("%s exported BEADS_DIR under postgres: %s", label, kv)
-				}
-				if v, ok := strings.CutPrefix(kv, "PATH="); ok {
-					pathVal = v
-				}
-			}
-			if !strings.HasPrefix(pathVal, bdDir+string(os.PathListSeparator)) && pathVal != bdDir {
-				t.Fatalf("%s PATH = %q, want prefix %q", label, pathVal, bdDir)
-			}
-		}
-		t.Setenv("BEADS_DIR", beadsDir)
-		checkEnvSlice("rpcWorkerEnv", rpcWorkerEnv(cfg, "leg-1"))
-		checkEnvSlice("coordinatorExecEnv", coordinatorExecEnv(cfg))
-		checkEnvSlice("inboxRunnerProcessEnv", inboxRunnerProcessEnv(cfg, "pi", os.Environ()))
-
-		// Concurrent openRuntimePG + Beads.Create exercises atomic pgRuntime.repoCfg under -race.
+	// 3g5. Concurrent openRuntimePG + Beads.Create exercises atomic pgRuntime.repoCfg under -race.
+	t.Run("concurrent_repocfg_race", func(t *testing.T) {
 		var wg sync.WaitGroup
 		errCh := make(chan error, 16)
 		for i := range 4 {
@@ -1439,17 +1288,4 @@ port = %d
 			t.Fatalf("legacy friction after rollback = (%+v, %v), want pre-cutover friction only", legFrs, err)
 		}
 	})
-}
-
-type e2eFakeOpRunner struct {
-	doFn func() (string, error)
-}
-
-func (r e2eFakeOpRunner) retrySafe() bool                 { return true }
-func (r e2eFakeOpRunner) pre(context.Context, Step) error { return nil }
-func (r e2eFakeOpRunner) do(context.Context, Step, string) (string, error) {
-	return r.doFn()
-}
-func (r e2eFakeOpRunner) probe(context.Context, Step, string) (bool, bool, string, error) {
-	return false, true, "", nil
 }

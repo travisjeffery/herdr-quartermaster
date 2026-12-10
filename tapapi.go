@@ -33,6 +33,7 @@ import (
 	"weak"
 
 	"github.com/BurntSushi/toml"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
@@ -3867,16 +3868,51 @@ func withTapV1T3RunCancelMemLock(stateRoot, runID string, fn func()) {
 	withTapV1T3MemLock(filepath.Join(tapV1T3TargetsDir(stateRoot), runID+".cancel.lock"), fn)
 }
 
+func tapV1T3TargetExists(stateRoot, runID string) (bool, error) {
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+		return false, err
+	} else if pg {
+		srec, gerr := rt.runs.GetIdempotencyKey(context.Background(), "t3-target", runID)
+		if gerr != nil {
+			return false, gerr
+		}
+		return srec != nil, nil
+	}
+	_, err := os.Stat(tapV1T3TargetPath(stateRoot, runID))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func readTapV1T3TargetManifest(stateRoot, lineage, runID string) (*tapV1T3TargetManifest, error) {
 	if !waitauthority.ValidateRunID(runID) {
 		return nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "target_run_id"}, "invalid canonical run_id %q", runID)
 	}
-	b, err := os.ReadFile(tapV1T3TargetPath(stateRoot, runID))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
+	var b []byte
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
 		return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "target_manifest_unreadable"}, "frozen target manifest could not be read")
+	} else if pg {
+		srec, gerr := rt.runs.GetIdempotencyKey(context.Background(), "t3-target", runID)
+		if gerr != nil {
+			return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "target_manifest_unreadable"}, "frozen target manifest could not be read")
+		}
+		if srec == nil {
+			return nil, nil
+		}
+		b = srec.Result
+	} else {
+		var rerr error
+		b, rerr = os.ReadFile(tapV1T3TargetPath(stateRoot, runID))
+		if errors.Is(rerr, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if rerr != nil {
+			return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "target_manifest_unreadable"}, "frozen target manifest could not be read")
+		}
 	}
 	var rec tapV1T3TargetManifest
 	if json.Unmarshal(b, &rec) != nil ||
@@ -3895,6 +3931,23 @@ func writeTapV1T3TargetManifest(stateRoot string, rec tapV1T3TargetManifest) err
 	if !waitauthority.ValidateRunID(rec.RunID) {
 		return qmpErr(qmpInvalidRequest, map[string]any{"field": "run_id"}, "invalid canonical run_id %q", rec.RunID)
 	}
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+		return err
+	} else if pg {
+		b, merr := json.MarshalIndent(rec, "", "  ")
+		if merr != nil {
+			return merr
+		}
+		return rt.runs.PutIdempotencyKey(context.Background(), store.IdempotencyKeyRecord{
+			V:             rec.V,
+			Family:        "t3-target",
+			Key:           rec.RunID,
+			RequestDigest: sha256Hex(b),
+			ID:            rec.RunID,
+			State:         store.IdempotencyKeyDone,
+			Result:        json.RawMessage(b),
+		})
+	}
 	dir := tapV1T3TargetsDir(stateRoot)
 	lockPath := filepath.Join(dir, rec.RunID+".lock")
 	return withFlock(dir, lockPath, func() error {
@@ -3907,12 +3960,27 @@ func writeTapV1T3TargetManifest(stateRoot string, rec tapV1T3TargetManifest) err
 }
 
 func readTapV1T3KeyRecord(stateRoot, keyHash, lineage, principalID, family, key string) (*tapV1T3KeyRecord, error) {
-	b, err := os.ReadFile(tapV1T3KeyPath(stateRoot, keyHash))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
+	var b []byte
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
 		return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "key_store_unreadable"}, "idempotency record could not be read")
+	} else if pg {
+		srec, gerr := rt.runs.GetIdempotencyKey(context.Background(), "t3", keyHash)
+		if gerr != nil {
+			return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "key_store_unreadable"}, "idempotency record could not be read")
+		}
+		if srec == nil {
+			return nil, nil
+		}
+		b = srec.Result
+	} else {
+		var rerr error
+		b, rerr = os.ReadFile(tapV1T3KeyPath(stateRoot, keyHash))
+		if errors.Is(rerr, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if rerr != nil {
+			return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "key_store_unreadable"}, "idempotency record could not be read")
+		}
 	}
 	var rec tapV1T3KeyRecord
 	if json.Unmarshal(b, &rec) != nil ||
@@ -3931,6 +3999,24 @@ func readTapV1T3KeyRecord(stateRoot, keyHash, lineage, principalID, family, key 
 }
 
 func writeTapV1T3KeyRecord(stateRoot, keyHash string, rec tapV1T3KeyRecord) error {
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+		return err
+	} else if pg {
+		b, merr := json.MarshalIndent(rec, "", "  ")
+		if merr != nil {
+			return merr
+		}
+		return rt.runs.PutIdempotencyKey(context.Background(), store.IdempotencyKeyRecord{
+			V:             rec.V,
+			Family:        "t3",
+			Key:           keyHash,
+			RequestDigest: rec.RequestDigest,
+			ID:            keyHash,
+			State:         store.IdempotencyKeyDone,
+			Result:        json.RawMessage(b),
+			CreatedAt:     rec.AcceptedAt,
+		})
+	}
 	dir := tapV1T3KeysDir(stateRoot)
 	lockPath := filepath.Join(dir, keyHash+".lock")
 	return withFlock(dir, lockPath, func() error {
@@ -5251,7 +5337,7 @@ func (s *tapServer) handleV1RunSubmitVerbEffect(w http.ResponseWriter, r *http.R
 			}
 			needWriteTarget := !env.Admission.Deduped
 			if !needWriteTarget {
-				if _, statErr := os.Stat(tapV1T3TargetPath(stateRoot, env.Admission.RunID)); errors.Is(statErr, fs.ErrNotExist) {
+				if exists, serr := tapV1T3TargetExists(stateRoot, env.Admission.RunID); serr == nil && !exists {
 					needWriteTarget = true
 				}
 			}

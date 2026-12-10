@@ -293,7 +293,9 @@ func (s *tickerStateStore) invalidate() {
 }
 
 func (s *tickerStateStore) load() TickerState {
-	if pg, err := runtimeStoreIsPostgres(); err == nil && pg {
+	if pg, err := runtimeStoreIsPostgres(); err != nil {
+		return TickerState{Threads: map[string]Snapshot{}, PRs: map[string]PR{}}
+	} else if pg {
 		st := loadState()
 		s.hasLegacyVer = len(st.Verified) > 0 || len(st.VerifyRepos) > 0
 		s.lastCore, _ = coreStateBytes(st)
@@ -340,7 +342,9 @@ func (s *tickerStateStore) save(st TickerState) (wroteState bool, err error) {
 		s.lastCore = curCore
 		s.lastTick = st.LastTick
 		s.lastState = st
-		if pg, pgErr := runtimeStoreIsPostgres(); pgErr == nil && pg {
+		if pg, pgErr := runtimeStoreIsPostgres(); pgErr != nil {
+			s.loaded = false
+		} else if pg {
 			s.diskSize = 1
 			s.loaded = true
 		} else if fi, statErr := os.Stat(statePath()); statErr == nil {
