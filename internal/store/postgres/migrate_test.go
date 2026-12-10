@@ -384,12 +384,21 @@ func TestMigrationsIdempotentOwnershipAndChecks(t *testing.T) {
 	defer cancel()
 
 	// 1. Initial migration run applies all embedded migrations cleanly.
+	migsAll, err := LoadMigrations()
+	if err != nil {
+		t.Fatalf("LoadMigrations: %v", err)
+	}
+	wantAll := make([]int, len(migsAll))
+	for i, m := range migsAll {
+		wantAll[i] = m.Version
+	}
+	wantHead := wantAll[len(wantAll)-1]
+
 	res1, err := db.Migrate(ctx)
 	if err != nil {
 		t.Fatalf("first Migrate failed: %v", err)
 	}
-	wantAll := []int{1, 2, 3, 4}
-	if !slices.Equal(res1.Applied, wantAll) || len(res1.AlreadyApplied) != 0 || res1.CurrentVersion != 4 {
+	if !slices.Equal(res1.Applied, wantAll) || len(res1.AlreadyApplied) != 0 || res1.CurrentVersion != wantHead {
 		t.Fatalf("unexpected first Migrate result: %+v", res1)
 	}
 
@@ -398,7 +407,7 @@ func TestMigrationsIdempotentOwnershipAndChecks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Migrate failed: %v", err)
 	}
-	if len(res2.Applied) != 0 || !slices.Equal(res2.AlreadyApplied, wantAll) || res2.CurrentVersion != 4 {
+	if len(res2.Applied) != 0 || !slices.Equal(res2.AlreadyApplied, wantAll) || res2.CurrentVersion != wantHead {
 		t.Fatalf("unexpected second Migrate result: %+v", res2)
 	}
 
@@ -605,7 +614,7 @@ func TestMigrationsIdempotentOwnershipAndChecks(t *testing.T) {
 	// 8. Verify a failing migration rolls back completely (no partial table, no migration row).
 	failing := append(slices.Clone(migs), Migration{
 		Version:  len(migs) + 1,
-		Name:     "0005_failing_rollback_test",
+		Name:     fmt.Sprintf("%04d_failing_rollback_test", len(migs)+1),
 		SQL:      "CREATE TABLE qm_core.should_rollback (id int); SELECT 1 / 0;",
 		Checksum: strings.Repeat("f", 64),
 	})
@@ -1326,9 +1335,14 @@ func TestBackupRolePGDumpAndRestoreWithRLSEnabled(t *testing.T) {
 	`).Scan(&restoredTasks, &restoredNotes, &restoredProofs, &maxVer, &rlsEnabled, &rlsForced); err != nil {
 		t.Fatalf("verify restored state: %v", err)
 	}
-	if restoredTasks != 2 || restoredNotes != 2 || restoredProofs != 1 || maxVer != 4 || !rlsEnabled || !rlsForced {
-		t.Fatalf("unexpected restored state: tasks=%d notes=%d proofs=%d maxVer=%d rls=%v/%v",
-			restoredTasks, restoredNotes, restoredProofs, maxVer, rlsEnabled, rlsForced)
+	migsAll, err := LoadMigrations()
+	if err != nil {
+		t.Fatalf("LoadMigrations: %v", err)
+	}
+	wantHead := migsAll[len(migsAll)-1].Version
+	if restoredTasks != 2 || restoredNotes != 2 || restoredProofs != 1 || maxVer != wantHead || !rlsEnabled || !rlsForced {
+		t.Fatalf("unexpected restored state: tasks=%d notes=%d proofs=%d maxVer=%d (want %d) rls=%v/%v",
+			restoredTasks, restoredNotes, restoredProofs, maxVer, wantHead, rlsEnabled, rlsForced)
 	}
 
 	// Verify restored close-guard still rejects qm_worker close attempts.
