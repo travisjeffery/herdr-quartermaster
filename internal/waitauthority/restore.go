@@ -206,7 +206,10 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 
 	// Replay gap-free entries strictly read/repair-only (no re-execution, no new receipts).
 	prevRoot := currRoot
-	var replayedSnap *StateSnapshot
+	var (
+		replayedSnap    *StateSnapshot
+		replayedCommits []WitnessCommitRecord
+	)
 	for pos := meta.CommitPos + 1; pos <= frontier.FrontierPos; pos++ {
 		var matched *WitnessCommitRecord
 		for i := range frontier.RedoEntries {
@@ -234,6 +237,7 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 		}
 		prevRoot = matched.NewStateRoot
 		replayedSnap = snap
+		replayedCommits = append(replayedCommits, *matched)
 	}
 
 	if replayedSnap == nil || prevRoot != frontier.FrontierStateRoot {
@@ -254,11 +258,18 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 			replayedSnap.Meta.WitnessTimeHighWaterFloor = frontier.TimeHighWater
 		}
 		tx.ReplaceSnapshot(replayedSnap)
+		recordReplayedCommits(tx, replayedCommits)
 		return nil
 	}); err != nil {
 		return nil, NewStoppedBarrierError()
 	}
 	return &frontier, nil
+}
+
+func recordReplayedCommits(tx StoreTx, commits []WitnessCommitRecord) {
+	if rtx, ok := tx.(interface{ SetReplayedCommits([]WitnessCommitRecord) }); ok {
+		rtx.SetReplayedCommits(commits)
+	}
 }
 
 // ReleaseFromStopped performs the explicit separate release transition opening

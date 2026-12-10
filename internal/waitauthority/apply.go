@@ -18,11 +18,13 @@ type Clock interface {
 	Now() (now time.Time, bounded bool)
 }
 
-// SystemClock returns real UTC time with bounded=true.
+// SystemClock returns real UTC time with bounded=true, truncated to whole
+// microseconds so committed timestamps survive storage backends (PostgreSQL
+// TIMESTAMPTZ) without changing the sealed state root.
 type SystemClock struct{}
 
 func (SystemClock) Now() (time.Time, bool) {
-	return time.Now().UTC(), true
+	return time.Now().UTC().Truncate(time.Microsecond), true
 }
 
 // FixedClock is a controllable, thread-safe UTC clock for deterministic tests.

@@ -45,7 +45,13 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	stopPG, err := qualPGStartIfEnabled()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "waitcutover: start postgres authority backend: %v\n", err)
+		os.Exit(2)
+	}
 	code := m.Run()
+	stopPG()
 	qualTempRootMu.Lock()
 	dir := qualTempRoot
 	qualTempRootMu.Unlock()
@@ -299,12 +305,22 @@ func defaultQualTaskBead(beadID string, status waitauthority.BeadStatus) *waitau
 	}
 }
 
-func newQualEngine(t *testing.T, custody waitauthority.CustodyConfig, now time.Time, beads ...*waitauthority.BeadRecord) (*waitauthority.Engine, *waitauthority.MemoryStore, *waitauthority.InMemoryWitness, *waitauthority.FixedClock, *atomic.Int64) {
+// qualStore is the storage surface the qualification suite drives: the
+// in-memory reference backend by default, or the PostgreSQL authority store
+// when QM_WAITCUTOVER_STORE=postgres.
+type qualStore interface {
+	waitauthority.StorageBackend
+	ResetProtectedLookups()
+	TotalProtectedLookups() int64
+	ReplaceStateForFaultInjection(snap *waitauthority.StateSnapshot)
+}
+
+func newQualEngine(t *testing.T, custody waitauthority.CustodyConfig, now time.Time, beads ...*waitauthority.BeadRecord) (*waitauthority.Engine, qualStore, *waitauthority.InMemoryWitness, *waitauthority.FixedClock, *atomic.Int64) {
 	t.Helper()
 	return newQualEngineWithSeed(t, custody, now, nil, beads...)
 }
 
-func newQualEngineWithSeed(t *testing.T, custody waitauthority.CustodyConfig, now time.Time, seed func(*waitauthority.StateSnapshot), beads ...*waitauthority.BeadRecord) (*waitauthority.Engine, *waitauthority.MemoryStore, *waitauthority.InMemoryWitness, *waitauthority.FixedClock, *atomic.Int64) {
+func newQualEngineWithSeed(t *testing.T, custody waitauthority.CustodyConfig, now time.Time, seed func(*waitauthority.StateSnapshot), beads ...*waitauthority.BeadRecord) (*waitauthority.Engine, qualStore, *waitauthority.InMemoryWitness, *waitauthority.FixedClock, *atomic.Int64) {
 	t.Helper()
 	snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
 		InstallationID: qualInstallID,
@@ -321,7 +337,7 @@ func newQualEngineWithSeed(t *testing.T, custody waitauthority.CustodyConfig, no
 	if seed != nil {
 		seed(snap)
 	}
-	store := waitauthority.NewMemoryStore(snap)
+	store := newQualStoreFromSnapshot(t, snap, now)
 	witness, err := waitauthority.NewInMemoryWitness(snap)
 	if err != nil {
 		t.Fatalf("NewInMemoryWitness: %v", err)
@@ -338,11 +354,29 @@ func newQualEngineWithSeed(t *testing.T, custody waitauthority.CustodyConfig, no
 	return eng, store, witness, clock, &verifyCalls
 }
 
+// newQualStoreFromSnapshot seeds a fresh backend-selected store (in-memory by
+// default, or Postgres when QM_WAITCUTOVER_STORE=postgres) from snap.
+func newQualStoreFromSnapshot(t *testing.T, snap *waitauthority.StateSnapshot, now time.Time) qualStore {
+	t.Helper()
+	if qualPGMode() {
+		// The witness stays outside PGDATA (here, process memory), anchored to
+		// the same seeded state the Postgres store holds.
+		return newQualPGStore(t, snap, now)
+	}
+	return waitauthority.NewMemoryStore(snap)
+}
+
 // runRootBridge compiles a cached root-package test binary using Go's -overlay
 // mechanism over 100% unmodified repository source files, then executes the
 // exact requested bridge test function and asserts zero skips and zero failures.
 func runRootBridge(t *testing.T, bridgeTestName string, extraEnv map[string]string) {
 	t.Helper()
+	if qualPGMode() {
+		// Root bridges exercise root-package code paths that never touch the
+		// authority StorageBackend; the default in-memory run executes them.
+		t.Logf("postgres backend run: root bridge %s is store-independent and verified by the default run", bridgeTestName)
+		return
+	}
 	root := repoRoot(t)
 	tmpRoot := sharedQualTempDir(t)
 
