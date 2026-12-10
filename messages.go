@@ -1097,10 +1097,12 @@ func (env messageEnv) post(id string, b Bead, req messageRequest, from qmpActor,
 		out, err = env.attempt(m, b, p, perr, attemptOpts{AtSend: true, Push: m.NotAfter == nil, By: by})
 		return err
 	})
-	if _, serr := os.Stat(messagePath(id)); errors.Is(serr, fs.ErrNotExist) {
-		// Refused before anything was recorded: leave no empty directory.
-		_ = os.Remove(filepath.Join(messageDir(id), "lock"))
-		_ = os.Remove(messageDir(id))
+	if pg, pgErr := runtimeStoreIsPostgres(); pgErr == nil && !pg {
+		if _, serr := os.Stat(messagePath(id)); errors.Is(serr, fs.ErrNotExist) {
+			// Refused before anything was recorded: leave no empty directory.
+			_ = os.Remove(filepath.Join(messageDir(id), "lock"))
+			_ = os.Remove(messageDir(id))
+		}
 	}
 	return out, err
 }

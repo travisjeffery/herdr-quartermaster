@@ -441,6 +441,28 @@ func readPlanEvents(digest string) ([]planEvent, error) {
 }
 
 // loadPlan finds a stored plan by its digest or a unique prefix of 8 or more.
+func listPlanDigests() ([]string, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		return rt.ops.ListPlanDigests(context.Background())
+	}
+	entries, err := os.ReadDir(plansDir())
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var digests []string
+	for _, e := range entries {
+		if e.IsDir() && len(e.Name()) >= 8 {
+			digests = append(digests, e.Name())
+		}
+	}
+	return digests, nil
+}
+
 func loadPlan(ref string) (Plan, string, error) {
 	if len(ref) < 8 {
 		return Plan{}, "", fmt.Errorf("%w: give at least 8 characters of the digest", errPlan)

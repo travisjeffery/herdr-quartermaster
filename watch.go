@@ -1312,13 +1312,32 @@ func (f watchFilter) takes(w Watch) bool {
 	return (f.Bead == "" || w.Bead == f.Bead) && (len(f.Kinds) == 0 || slices.Contains(f.Kinds, w.Kind))
 }
 
+func watchStoreExists() (bool, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return false, err
+	} else if ok {
+		return rt.hasWatches(context.Background())
+	}
+	_, err := os.Stat(watchesPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // runWatchesPassOf is runWatchesPass over the watches filter takes: a tick
 // hook that just changed what a local kind reads (a lease ended) runs it for
 // that kind, so the waiters are woken in the same pass.
 func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[string]Agent, filter watchFilter, force bool) ([]watchCheckOutcome, error) {
 	now := env.now()
 	// Fast path when no store exists yet so quiet ticks do zero extra work.
-	if _, err := os.Stat(watchesPath()); errors.Is(err, fs.ErrNotExist) {
+	if exists, err := watchStoreExists(); err != nil {
+		_ = recordSourceError(SourceWatch, err, now, true)
+		return nil, err
+	} else if !exists {
 		_ = clearSourceHealthIfDegraded(SourceWatch)
 		return nil, nil
 	}
@@ -1960,7 +1979,9 @@ func addLocalWatch(cfg Config, env WatchEnv, w Watch, same func(Watch) bool, upd
 // itself), so none of them wakes it later. It returns how many it retired,
 // and never creates the watch store.
 func settleLocalWatches(bead string, kind WatchKind, match func(Watch) bool, evidence string) (int, error) {
-	if _, err := os.Stat(watchesPath()); errors.Is(err, fs.ErrNotExist) {
+	if exists, err := watchStoreExists(); err != nil {
+		return 0, err
+	} else if !exists {
 		return 0, nil
 	}
 	n := 0

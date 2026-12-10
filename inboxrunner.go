@@ -1402,7 +1402,8 @@ func inboxRunnerProcessEnv(cfg Config, kind string, base []string) []string {
 		"CLAUDECODE":                          true,
 		"BEADS_ACTOR":                         true,
 	}
-	if cfg.BeadsDir != "" {
+	pg := cfg.isPostgresStore(os.Getenv)
+	if pg || cfg.BeadsDir != "" {
 		stripKeys["BEADS_DIR"] = true
 	}
 	extra := map[string]string{}
@@ -1428,8 +1429,15 @@ func inboxRunnerProcessEnv(cfg Config, kind string, base []string) []string {
 		actor = "inbox-runner"
 	}
 	out = append(out, "BEADS_ACTOR="+actor, "QUARTERMASTER_INBOX_RUNNER=1")
-	if cfg.BeadsDir != "" {
+	if !pg && cfg.BeadsDir != "" {
 		out = append(out, "BEADS_DIR="+cfg.BeadsDir)
+	}
+	if pg {
+		if qm, err := shimBinary(); err == nil {
+			if dir, err := writeBDShimFor(qm, true); err == nil {
+				out = prependPathEnv(out, dir)
+			}
+		}
 	}
 	keys := make([]string, 0, len(extra))
 	for k := range extra {

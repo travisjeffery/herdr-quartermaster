@@ -1352,6 +1352,19 @@ func enrichWorkerNotice(env autonomyEnv, b Bead, notice string) string {
 // tellWorker delivers the notice to the bead's worker now if it is idle,
 // else queues it. An open bead has no worker yet: its brief carries the
 // level at dispatch. When relevant resource clocks are active for b and the
+func clearAutonomyNotice(host, name string) {
+	if host == "" {
+		host = localHost
+	}
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		return
+	} else if ok {
+		_, _, _ = rt.ops.ConsumeOutbox(context.Background(), host, name, "autonomy")
+		return
+	}
+	_ = os.Remove(noticePath(host, name))
+}
+
 // notice does not already carry a clocks line, tellWorker inserts a compact
 // [quartermaster.clocks] line after line 1, preserving line-1 prefixes.
 func tellWorker(env autonomyEnv, b Bead, notice string) (string, error) {
@@ -1360,13 +1373,7 @@ func tellWorker(env autonomyEnv, b Bead, notice string) (string, error) {
 		host = localHost
 	}
 	path := noticePath(host, name)
-	clearNotice := func() {
-		if rt, ok, rerr := openRuntimePG(context.Background()); rerr == nil && ok {
-			_, _, _ = rt.ops.ConsumeOutbox(context.Background(), host, name, "autonomy")
-			return
-		}
-		_ = os.Remove(path)
-	}
+	clearNotice := func() { clearAutonomyNotice(host, name) }
 	if b.Status == StatusOpen {
 		clearNotice()
 		return "no worker yet; its brief will carry it", nil

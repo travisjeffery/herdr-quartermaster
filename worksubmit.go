@@ -1035,6 +1035,40 @@ func writeWorkKeyRecord(stateRoot, tupleHash string, rec workKeyRecord) error {
 	return writeAtomicPrivate(workKeyPath(stateRoot, tupleHash), append(b, '\n'))
 }
 
+func workKeyExists(stateRoot, tupleHash string) (bool, error) {
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+			return false, err
+		} else if ok {
+			srec, gerr := rt.runs.GetIdempotencyKey(context.Background(), "work", tupleHash)
+			if gerr != nil {
+				return false, gerr
+			}
+			return srec != nil, nil
+		}
+	}
+	_, err := os.Stat(workKeyPath(stateRoot, tupleHash))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func deleteWorkKeyRecord(stateRoot, tupleHash string) {
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+			return
+		} else if ok {
+			_ = rt.runs.DeleteIdempotencyKey(context.Background(), "work", tupleHash)
+			return
+		}
+	}
+	_ = os.Remove(workKeyPath(stateRoot, tupleHash))
+}
+
 func workCanonicalPayloadDigest(payload any) (string, error) {
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -1715,7 +1749,7 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 
 	// Fast inert check: if no key record exists yet AND target is absent or
 	// corrupt, fail closed before creating <state>/keys/work/.
-	if _, kerr := os.Stat(workKeyPath(stateRoot, tupleHash)); errors.Is(kerr, fs.ErrNotExist) {
+	if exists, kerr := workKeyExists(stateRoot, tupleHash); kerr == nil && !exists {
 		if _, gerr := GetRunLocal(req.TargetID, WorkRunOptions{
 			StateDir:            stateRoot,
 			Now:                 now,
@@ -1823,12 +1857,12 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 					return persistCancelErrorWinner(stateRoot, tupleHash, rec, qe, now)
 				}
 				if qe.Code == qmpInvalidTransition || qe.Code == qmpUnsupportedAuthority || qe.Code == qmpNotFound {
-					_ = os.Remove(workKeyPath(stateRoot, tupleHash))
+					deleteWorkKeyRecord(stateRoot, tupleHash)
 					return cerr
 				}
 			}
 			if fresh {
-				_ = os.Remove(workKeyPath(stateRoot, tupleHash))
+				deleteWorkKeyRecord(stateRoot, tupleHash)
 			}
 			return cerr
 		}

@@ -658,7 +658,7 @@ func (b Beads) Create(opts BeadCreateOpts) (Bead, error) {
 			Parent:      opts.Parent,
 			Labels:      slices.Clone(opts.Labels),
 			BlockedBy:   slices.Clone(opts.BlockedBy),
-			IDPrefix:    rt.repoCfg.resolveTaskIDPrefix("", postgres.RepoKeyFromLabels(opts.Labels)),
+			IDPrefix:    rt.getRepoCfg().resolveTaskIDPrefix("", postgres.RepoKeyFromLabels(opts.Labels)),
 		}
 		t, terr := rt.tasks.Create(context.Background(), in)
 		if terr != nil {

@@ -276,9 +276,12 @@ func takeLayer2Dialog(dlg layer2Dialog, now time.Time) (d layer2Decision, replay
 func pruneLayer2DecisionsLocked(now time.Time) {
 	all, _ := listLayer2Decisions()
 	rt, pg, rerr := openRuntimePG(context.Background())
+	if rerr != nil {
+		return
+	}
 	for _, d := range all {
 		if d.Answer != nil && !d.replayable(now) && now.Sub(d.Answer.At) > layer2DecisionKeep {
-			if rerr == nil && pg {
+			if pg {
 				_ = rt.ops.DeleteLayer2Decision(context.Background(), d.Hash)
 			} else {
 				_ = os.Remove(layer2DecisionPath(d.Hash))

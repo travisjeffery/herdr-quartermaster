@@ -225,7 +225,7 @@ min_occurrences = 2       # minimum repeated occurrences for pattern-grouped fri
 
 # [store]                 # persistence backend (docs/design/postgres-store-rfc.md)
 # backend = "legacy"      # "legacy" (default; zero Postgres connections/files) or "postgres" (opt-in managed PG)
-# data_dir = "~/.local/share/quartermaster/postgres"  # optional PG data root override
+# data_dir = "~/.local/share/quartermaster/pg"  # optional PG data root override
 # pgdata = ""             # optional explicit PGDATA directory override
 # config_dir = ""         # optional managed postgresql.conf/pg_hba.conf directory override
 # backup_dir = ""         # optional pg_dump backup directory override
@@ -315,7 +315,7 @@ Quartermaster supports two persistence backends controlled by `[store] backend` 
 - **`"legacy"` (default):** Uses `.beads/` (Dolt) plus state-dir JSON/JSONL files. When `[store]` is omitted or `backend = "legacy"`, Quartermaster opens zero PostgreSQL connections, creates zero Postgres files or directories, and writes zero Postgres state.
 - **`"postgres"` (opt-in):** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, autonomy dial/leases/breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, distillation, friction, tap replay nonces, and single-authority `ApplyWait` governance through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed rather than silently falling back to legacy files.
 
-Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`) let non-default or test clusters live outside the standard XDG paths. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
+Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`) let non-default or test clusters live outside the standard XDG paths (`~/.local/share/quartermaster/pg` by default). Daemon, CLI, and `quartermaster query` commands inherit these `[store]` overrides from `config.toml`; lifecycle subcommands (`store init|doctor|backup|restore-verify|import|export-legacy`) resolve from the standard XDG paths unless passed explicit `--data-dir` / `--pgdata` / `--socket-dir` / `--database` / `--port` flags. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
 
 All safety and authority gates remain unchanged across backends: the 0–9 autonomy dial, `gate plan`, `answer --expect`, `CRITICAL:`/`RUN:`/`AUTO:` markers, `waitauthority` invariants, completion-time read-only verifier, autoresearch SHA-256 manifests, and database-enforced guarded closes (`quartermaster close` commits a `qm_auth.close_proofs` row as `qm_authority`, while `quartermaster task update --status closed` and `bd close` through `shims/bd` fail closed).
 
@@ -368,9 +368,9 @@ Cutover is strictly non-destructive: `.beads/` and legacy state-dir JSON/JSONL f
    quartermaster ticker start
    quartermaster store doctor
    quartermaster task list
-   quartermaster query "SELECT status, count(*) FROM qm_views.tasks GROUP BY status"
+   quartermaster query "SELECT status, count(*) FROM qm_views.tasks_v GROUP BY status"
    ```
-   Worker shims (`shims/bd`) automatically route through `quartermaster bd-compat` while `[store] backend = "postgres"` is active.
+   Worker, coordinator, and desk environments automatically prepend the `bd` shim (`shims/bd` when the executor is running, or `bd-shims/bd` otherwise) on `PATH` and omit `BEADS_DIR` while `[store] backend = "postgres"` is active so `bd` always routes through `quartermaster bd-compat`.
 
 ### Rollback runbook (`postgres` → `legacy`)
 

@@ -697,21 +697,21 @@ func (x *executor) runStep(ctx context.Context, digest string, p Plan, class, n 
 
 // resumeAll resumes every plan a run left unfinished.
 func (x *executor) resumeAll(ctx context.Context) {
-	entries, err := os.ReadDir(plansDir())
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	digests, err := listPlanDigests()
+	if err != nil {
 		x.logf("resume: %v", err)
 		return
 	}
-	for _, e := range entries {
-		events, err := readPlanEvents(e.Name())
+	for _, digest := range digests {
+		events, err := readPlanEvents(digest)
 		if err != nil || !unfinished(events) {
 			continue
 		}
-		x.logf("resume: plan %s", short(e.Name()))
-		if kind, err := x.execPlan(ctx, e.Name()); err != nil && !errors.Is(err, errBusy) {
-			x.logf("resume: plan %s: %v", short(e.Name()), err)
+		x.logf("resume: plan %s", short(digest))
+		if kind, err := x.execPlan(ctx, digest); err != nil && !errors.Is(err, errBusy) {
+			x.logf("resume: plan %s: %v", short(digest), err)
 		} else if kind != "" {
-			x.logf("resume: plan %s: %s", short(e.Name()), kind)
+			x.logf("resume: plan %s: %s", short(digest), kind)
 		}
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -260,11 +261,30 @@ func TestStoreCutoverParityAndRollbackE2E(t *testing.T) {
 	}
 	cursorKeyPath := filepath.Join(fx.stateDir, "events", "cursor.key")
 
+	// Seed frozen legacy desk/escalations.json and outbox notice files to prove
+	// Postgres operations never delete or mutate frozen legacy state-dir files.
+	legacyEscPath := deskEscalationsPath()
+	if err := os.MkdirAll(filepath.Dir(legacyEscPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyEscPath, []byte(`{"version":1,"seen":{},"routed":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyNoticePath := noticePath(localHost, "leg-1")
+	if err := os.MkdirAll(filepath.Dir(legacyNoticePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyNoticePath, []byte("frozen legacy notice\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	// Capture checksums of frozen legacy files before cutover.
 	frozenFiles := []string{
 		filepath.Join(fx.stateDir, "autonomy.json"),
 		filepath.Join(fx.stateDir, "events", "log.jsonl"),
 		filepath.Join(fx.stateDir, "friction.jsonl"),
+		legacyEscPath,
+		legacyNoticePath,
 		tapSecretPath,
 		cursorKeyPath,
 	}
@@ -911,6 +931,432 @@ port = %d
 		}
 	})
 
+	// 3g2. Strict work run reads (ListRuns/GetRunLocal/GetRunCanonical), CancelWorkRun, and absent-bead delegation retry.
+	t.Run("work_runs_strict_and_cancel", func(t *testing.T) {
+		caller := WorkCaller{PrincipalID: "local:test", ActorKind: qmpKindCoordinator, ActorName: "coordinator"}
+		wOpts := WorkWriteOptions{StateDir: fx.stateDir, Now: func() time.Time { return now }, Caller: caller}
+		subGoal, err := SubmitWorkRun(WorkSubmitRequest{
+			V:              qmpVersion,
+			Op:             WorkOpRunSubmit,
+			IdempotencyKey: "sub-goal-e2e-1",
+			Kind:           WorkRunKindGoal,
+			Goal:           "Verify Postgres strict work run reads",
+			Bead:           "leg-1",
+		}, wOpts)
+		if err != nil {
+			t.Fatalf("SubmitWorkRun(goal): %v", err)
+		}
+		subVerb, err := SubmitWorkRun(WorkSubmitRequest{
+			V:              qmpVersion,
+			Op:             WorkOpRunSubmit,
+			IdempotencyKey: "sub-verb-e2e-1",
+			Kind:           WorkRunKindVerb,
+			Verb:           JobVerbStatus,
+			Target:         "leg-1",
+		}, wOpts)
+		if err != nil {
+			t.Fatalf("SubmitWorkRun(verb): %v", err)
+		}
+
+		// ListRuns / GetRunLocal / GetRunCanonical must see Postgres runs with zero legacy files.
+		listEnv, err := ListRuns(WorkRunListFilter{}, WorkRunOptions{StateDir: fx.stateDir, Now: now})
+		if err != nil {
+			t.Fatalf("ListRuns: %v", err)
+		}
+		var sawGoal, sawVerb bool
+		for _, r := range listEnv.Runs {
+			if r.RunID == subGoal.Admission.RunID {
+				sawGoal = true
+			}
+			if r.RunID == subVerb.Admission.RunID {
+				sawVerb = true
+			}
+		}
+		if !sawGoal || !sawVerb {
+			t.Fatalf("ListRuns missing submitted Postgres runs: goal=%v verb=%v total=%d", sawGoal, sawVerb, len(listEnv.Runs))
+		}
+		gotGoal, err := GetRunCanonical(subGoal.Admission.RunID, WorkRunOptions{StateDir: fx.stateDir, Now: now})
+		if err != nil || gotGoal.State != DelegationQueued {
+			t.Fatalf("GetRunCanonical(goal) = (%+v, %v)", gotGoal, err)
+		}
+		gotVerb, err := GetRunLocal(subVerb.Admission.LegacyRef.ID, WorkRunOptions{StateDir: fx.stateDir, Now: now})
+		if err != nil || gotVerb.State != JobStateQueued {
+			t.Fatalf("GetRunLocal(verb) = (%+v, %v)", gotVerb, err)
+		}
+
+		// CancelWorkRun cancels queued Postgres goal run and records done idempotency key in Postgres.
+		canceled, err := CancelWorkRun(WorkCancelRequest{
+			V:              qmpVersion,
+			Op:             WorkOpRunCancel,
+			IdempotencyKey: "cancel-goal-e2e-1",
+			TargetKind:     WorkCancelTargetRun,
+			TargetID:       subGoal.Admission.RunID,
+			Reason:         "cutover cancel check",
+		}, wOpts)
+		if err != nil || canceled.Admission.Status != WorkAdmissionStatusCanceled {
+			t.Fatalf("CancelWorkRun = (%+v, %v)", canceled, err)
+		}
+		afterCancel, err := GetRunCanonical(subGoal.Admission.RunID, WorkRunOptions{StateDir: fx.stateDir, Now: now})
+		if err != nil || !afterCancel.Canceled || !afterCancel.Terminal {
+			t.Fatalf("GetRunCanonical after cancel = (%+v, %v)", afterCancel, err)
+		}
+
+		// Failed cancel against an already-terminal run must NOT leave a stuck pending Postgres idempotency key.
+		if _, err := CancelWorkRun(WorkCancelRequest{
+			V:              qmpVersion,
+			Op:             WorkOpRunCancel,
+			IdempotencyKey: "cancel-terminal-retry-1",
+			TargetKind:     WorkCancelTargetRun,
+			TargetID:       subGoal.Admission.RunID,
+			Reason:         "already terminal",
+		}, wOpts); err == nil {
+			t.Fatalf("expected CancelWorkRun on terminal run to fail")
+		}
+		lineage, err := WorkInstallationLineage(fx.stateDir)
+		if err != nil {
+			t.Fatalf("WorkInstallationLineage: %v", err)
+		}
+		failHash := WorkScopedKeyHash(lineage, caller.PrincipalID, WorkFamilyRunCancel, "cancel-terminal-retry-1")
+		if exists, err := workKeyExists(fx.stateDir, failHash); err != nil || exists {
+			t.Fatalf("workKeyExists after failed cancel = (%v, %v), want (false, nil)", exists, err)
+		}
+
+		// writeDelegationAtReservedID idempotent retry when spec.Bead is absent from qm_core.tasks.
+		rt, ok, err := openRuntimePG(ctx)
+		if err != nil || !ok {
+			t.Fatalf("openRuntimePG: ok=%v err=%v", ok, err)
+		}
+		absSpec := DelegationSpec{
+			Version:   delegationSchemaVersion,
+			ID:        "dlg-aabbccddeeff",
+			Goal:      "Absent task idempotent retry",
+			Bead:      "missing-999",
+			CreatedBy: "coordinator",
+			CreatedAt: now,
+		}
+		if _, existed, err := rt.writeDelegationAtReservedID(ctx, absSpec, nil); err != nil || existed {
+			t.Fatalf("first writeDelegationAtReservedID = (existed=%v, err=%v)", existed, err)
+		}
+		if _, existed, err := rt.writeDelegationAtReservedID(ctx, absSpec, nil); err != nil || !existed {
+			t.Fatalf("retry writeDelegationAtReservedID = (existed=%v, err=%v), want (true, nil)", existed, err)
+		}
+	})
+
+	// 3g3. Tap Inbox cards/milestones/plans and executor.resumeAll over Postgres without legacy dirs.
+	t.Run("tapinbox_cards_plans_and_executor_resume", func(t *testing.T) {
+		cardTarget, err := (Beads{}).Create(BeadCreateOpts{Title: "Tap card target"})
+		if err != nil {
+			t.Fatalf("Create card target: %v", err)
+		}
+		classTwo := 2
+		if _, err := writeQuestionCard(cfg, cardEnv{
+			show:      Beads{}.Show,
+			note:      Beads{}.Note,
+			setStatus: Beads{}.SetStatus,
+			now:       func() time.Time { return now },
+		}, cardTarget.ID, questionCardInput{
+			Question: "Proceed with Postgres tap card?",
+			Class:    &classTwo,
+			Options:  []CardOption{{Number: 1, Label: "Yes"}, {Number: 2, Label: "No"}},
+		}, "", "", ""); err != nil {
+			t.Fatalf("writeQuestionCard: %v", err)
+		}
+		if _, err := appendMilestone(cardEnv{now: func() time.Time { return now }}, cardTarget.ID, milestoneInput{
+			Phase: "verified", Summary: "tap milestone visible",
+		}); err != nil {
+			t.Fatalf("appendMilestone: %v", err)
+		}
+		if qc, ok := loadQuestionCard(cardTarget.ID); !ok || qc.Question != "Proceed with Postgres tap card?" {
+			t.Fatalf("tap loadQuestionCard = (%+v, %v)", qc, ok)
+		}
+		if ms := loadMilestones(cardTarget.ID, 5); len(ms) != 1 || ms[0].Summary != "tap milestone visible" {
+			t.Fatalf("tap loadMilestones = %+v", ms)
+		}
+
+		// Tap collectPendingPlans discovers checked pending plan stored only in Postgres.
+		pendingPlan := Plan{
+			Bead: cardTarget.ID,
+			Steps: []Step{{
+				Op:     "github.pr.merge",
+				Target: "github:org/repo#42",
+				Pre:    map[string]string{"head_sha": strings.Repeat("c", 40)},
+			}},
+		}
+		pendingDigest, err := pendingPlan.digest()
+		if err != nil {
+			t.Fatalf("pendingPlan.digest: %v", err)
+		}
+		if err := storePlan(pendingPlan, pendingDigest); err != nil {
+			t.Fatalf("storePlan(pending): %v", err)
+		}
+		if err := appendPlanEvent(pendingDigest, planEvent{At: now, Kind: planChecked, Class: 4, Level: 2, Pass: false, Why: "needs operator"}); err != nil {
+			t.Fatalf("appendPlanEvent(pending): %v", err)
+		}
+		srv := &tapServer{fullCfg: cfg, env: promptEnv{show: Beads{}.Show}, logf: func(string, ...any) {}}
+		pendingItems := srv.collectPendingPlans(map[string]Bead{cardTarget.ID: cardTarget}, now)
+		foundPending := false
+		for _, it := range pendingItems {
+			if it.Digest == pendingDigest {
+				foundPending = true
+				break
+			}
+		}
+		if !foundPending {
+			t.Fatalf("tapServer.collectPendingPlans missed Postgres plan %s: got %+v", pendingDigest, pendingItems)
+		}
+
+		// executor.resumeAll discovers and completes an unfinished Postgres plan without legacy plans/.
+		resumePlan := Plan{
+			Bead: cardTarget.ID,
+			Steps: []Step{{
+				Op:     "github.pr.merge",
+				Target: "github:org/repo#43",
+				Pre:    map[string]string{"head_sha": strings.Repeat("d", 40)},
+			}},
+		}
+		resumeDigest, err := resumePlan.digest()
+		if err != nil {
+			t.Fatalf("resumePlan.digest: %v", err)
+		}
+		if err := storePlan(resumePlan, resumeDigest); err != nil {
+			t.Fatalf("storePlan(resume): %v", err)
+		}
+		if err := appendPlanEvent(resumeDigest, planEvent{At: now, Kind: planChecked, Class: 4, Level: 8, Pass: true}); err != nil {
+			t.Fatalf("appendPlanEvent(checked): %v", err)
+		}
+		if err := appendPlanEvent(resumeDigest, planEvent{At: now, Kind: planApproved, Class: 4, Level: 8, By: "alice", Expires: now.Add(time.Hour)}); err != nil {
+			t.Fatalf("appendPlanEvent(approved): %v", err)
+		}
+		// Record an in-flight intent so unfinished(events) is true (simulating crash mid-step).
+		if err := appendPlanEvent(resumeDigest, planEvent{At: now, Kind: planIntent, Class: 4, Step: 1, Attempt: 1}); err != nil {
+			t.Fatalf("appendPlanEvent(intent): %v", err)
+		}
+		var ranStep bool
+		x := &executor{
+			cfg:    cfg,
+			show:   Beads{}.Show,
+			active: Beads{}.Active,
+			needsMe: func(id, note string) error {
+				return nil
+			},
+			runners: map[string]opRunner{
+				"github.pr.merge": e2eFakeOpRunner{doFn: func() (string, error) {
+					ranStep = true
+					return "merged", nil
+				}},
+			},
+			now:   func() time.Time { return now },
+			sleep: func(context.Context, time.Duration) {},
+			logf:  func(string, ...any) {},
+		}
+		x.resumeAll(ctx)
+		if !ranStep {
+			t.Fatalf("executor.resumeAll did not resume unfinished Postgres plan %s", resumeDigest)
+		}
+		resumeEvs, err := readPlanEvents(resumeDigest)
+		if err != nil || unfinished(resumeEvs) {
+			t.Fatalf("plan %s still unfinished after executor.resumeAll: evs=%+v err=%v", resumeDigest, resumeEvs, err)
+		}
+	})
+
+	// 3g4. Watch pass/settle, desk pending/archive/retire, source-health clear, notify reconcile, and autonomy notice clearing.
+	t.Run("watch_desk_sourcehealth_notify_and_notice_guards", func(t *testing.T) {
+		wTarget, err := (Beads{}).Create(BeadCreateOpts{Title: "Watch target"})
+		if err != nil {
+			t.Fatalf("Create watch target: %v", err)
+		}
+		if _, _, err := emitSignal(signalEmitRequest{V: qmpVersion, Bead: wTarget.ID, Name: "ready", Value: "yes", Source: "asserted"}, nil, now); err != nil {
+			t.Fatalf("emitSignal: %v", err)
+		}
+		if err := withWatchStoreLock(func(s *watchStore) (bool, error) {
+			s.Watches = append(s.Watches,
+				Watch{ID: "w-pg-trig", Bead: wTarget.ID, Kind: WatchKindSignal, Label: "ready", Params: WatchParams{Signal: &SignalWatchParams{Bead: wTarget.ID, Name: "ready", Values: []string{"yes"}}}, Status: WatchStatusActive, OnTrigger: WatchOnTriggerInbox, Every: "30s", CreatedAt: now, NextCheck: now},
+				Watch{ID: "w-pg-settle", Bead: wTarget.ID, Kind: WatchKindSignal, Label: "other", Params: WatchParams{Signal: &SignalWatchParams{Bead: wTarget.ID, Name: "other", Values: []string{"wait"}}}, Status: WatchStatusActive, OnTrigger: WatchOnTriggerInbox, Every: "30s", CreatedAt: now, NextCheck: now.Add(time.Hour)},
+			)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("seed watches: %v", err)
+		}
+		wEnv := WatchEnv{
+			Now:  func() time.Time { return now },
+			Show: Beads{}.Show,
+			Note: Beads{}.Note,
+			Logf: func(string, ...any) {},
+		}
+		outcomes, err := runWatchesPassOf(cfg, wEnv, []Thread{{Bead: wTarget}}, nil, watchFilter{Kinds: []WatchKind{WatchKindSignal}}, true)
+		if err != nil {
+			t.Fatalf("runWatchesPassOf: %v", err)
+		}
+		triggered := false
+		for _, o := range outcomes {
+			if o.Watch.ID == "w-pg-trig" && o.Action == "triggered" {
+				triggered = true
+			}
+		}
+		if !triggered {
+			t.Fatalf("expected w-pg-trig to trigger under Postgres without watches.json, got %+v", outcomes)
+		}
+		settled, err := settleLocalWatches(wTarget.ID, WatchKindSignal, func(w Watch) bool { return w.ID == "w-pg-settle" }, "settled in test")
+		if err != nil || settled != 1 {
+			t.Fatalf("settleLocalWatches = (%d, %v), want (1, nil)", settled, err)
+		}
+
+		// Desk pendingDeskEventsAfter, emitDeskDelegationEvent dedup, deskEventArchived, and retireDeskDecisions.
+		dFin, err := CreateDelegation(DelegationRequest{Key: "desk-dedup-k1", Goal: "Desk dedup", Bead: wTarget.ID, CreatedBy: "desk"}, now)
+		if err != nil {
+			t.Fatalf("CreateDelegation(desk): %v", err)
+		}
+		if _, err := TransitionDelegation(dFin.ID, DelegationRunning, "go", "coordinator", now); err != nil {
+			t.Fatalf("TransitionDelegation: %v", err)
+		}
+		dFin, err = ReplyDelegation(dFin.ID, DelegationReply{State: DelegationDone, Summary: "ok", By: "coordinator"}, now, nil)
+		if err != nil {
+			t.Fatalf("ReplyDelegation: %v", err)
+		}
+		if _, wrote, err := emitDeskDelegationEvent(dFin, now); err != nil || !wrote {
+			t.Fatalf("first emitDeskDelegationEvent = (wrote=%v, err=%v)", wrote, err)
+		}
+		if _, wrote, err := emitDeskDelegationEvent(dFin, now.Add(time.Second)); err != nil || wrote {
+			t.Fatalf("second emitDeskDelegationEvent = (wrote=%v, err=%v), want dedup (false, nil)", wrote, err)
+		}
+		pendItems, pendCount, issued, err := pendingDeskEventsAfter(0)
+		if err != nil || pendCount == 0 || len(pendItems) == 0 || issued == 0 {
+			t.Fatalf("pendingDeskEventsAfter(0) = (%d items, pending=%d, issued=%d, err=%v)", len(pendItems), pendCount, issued, err)
+		}
+		// Add a decision_needed desk event + escalation entry, then retireDeskDecisions().
+		decFile, err := writeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: wTarget.ID, Key: "k-retire", Question: "Q?", At: now.Add(2 * time.Second)})
+		if err != nil || decFile == "" {
+			t.Fatalf("writeDeskEvent(decision): %v", err)
+		}
+		if err := (deskEscalations{Version: 1, Seen: map[string]time.Time{"k-retire": now}, Routed: map[string]string{"k-retire": decFile}}).save(); err != nil {
+			t.Fatalf("deskEscalations.save: %v", err)
+		}
+		if retiredN, err := retireDeskDecisions(); err != nil || retiredN < 1 {
+			t.Fatalf("retireDeskDecisions = (%d, %v)", retiredN, err)
+		}
+		if !deskEventArchived(deskEventID(decFile)) {
+			t.Fatalf("deskEventArchived(%s) = false after retireDeskDecisions", deskEventID(decFile))
+		}
+		escAfter, err := loadDeskEscalations()
+		if err != nil || len(escAfter.Seen) != 0 || len(escAfter.Routed) != 0 {
+			t.Fatalf("deskEscalations after retireDeskDecisions = (%+v, %v), want empty", escAfter, err)
+		}
+
+		// clearSourceHealth removes Postgres row when source-health.json is absent.
+		if err := recordSourceError(SourceWatch, errors.New("boom"), now, true); err != nil {
+			t.Fatalf("recordSourceError: %v", err)
+		}
+		if err := clearSourceHealth(SourceWatch); err != nil {
+			t.Fatalf("clearSourceHealth: %v", err)
+		}
+		shAfter, err := loadSourceHealth()
+		if err != nil {
+			t.Fatalf("loadSourceHealth: %v", err)
+		}
+		if _, still := shAfter.Sources[SourceWatch]; still {
+			t.Fatalf("expected SourceWatch cleared from Postgres source_health, got %+v", shAfter.Sources)
+		}
+
+		// reconcileNotifyWith clears resolved Postgres episodes even when notify/status.json is absent.
+		if err := saveNotifyStatus(notifyStatusFile{
+			Version: notifyStatusVersion,
+			Sinks:   map[string]notifySinkState{},
+			Episodes: map[string]notifyEpisode{
+				wTarget.ID: {Bead: wTarget.ID, Reason: "needs_me", Detected: now, Active: true},
+			},
+		}); err != nil {
+			t.Fatalf("saveNotifyStatus(active ep): %v", err)
+		}
+		if err := reconcileNotifyWith(ctx, cfg, notifyEnv{}, nil, nil, now.Add(time.Minute), nil); err != nil {
+			t.Fatalf("reconcileNotifyWith: %v", err)
+		}
+		nsAfter, err := loadNotifyStatus()
+		if err != nil || nsAfter.Episodes[wTarget.ID].Active {
+			t.Fatalf("expected resolved episode inactive after reconcileNotifyWith, got %+v err=%v", nsAfter.Episodes, err)
+		}
+
+		// clearAutonomyNotice consumes Postgres autonomy outbox row without deleting frozen legacy notice file.
+		rt, ok, err := openRuntimePG(ctx)
+		if err != nil || !ok {
+			t.Fatalf("openRuntimePG: ok=%v err=%v", ok, err)
+		}
+		if err := rt.ops.QueueOutbox(ctx, store.OutboxMessage{Host: localHost, Agent: "leg-1", Kind: "autonomy", Body: "level 8"}); err != nil {
+			t.Fatalf("QueueOutbox(autonomy): %v", err)
+		}
+		clearAutonomyNotice(localHost, "leg-1")
+		if _, had, err := rt.ops.ConsumeOutbox(ctx, localHost, "leg-1", "autonomy"); err != nil || had {
+			t.Fatalf("expected autonomy outbox consumed by clearAutonomyNotice, got had=%v err=%v", had, err)
+		}
+	})
+
+	// 3g5. shims/bd PATH injection without executor + coordinator/rpc envs + concurrent repoCfg -race check.
+	t.Run("shims_bd_path_without_executor_and_repocfg_race", func(t *testing.T) {
+		bdDir := bdShimDir()
+		// With NO executor running, agentEnv, execEnv, rpcWorkerEnv, coordinatorExecEnv, and inboxRunnerProcessEnv
+		// must prepend bd-shims on PATH and must NOT export BEADS_DIR.
+		agentCmd := cfg.agentEnv("pi")
+		if !strings.Contains(agentCmd, bdDir) || !strings.Contains(agentCmd, "unset BEADS_DIR") || strings.Contains(agentCmd, "BEADS_DIR=") {
+			t.Fatalf("agentEnv(postgres) = %q, want bd-shims on PATH and no BEADS_DIR=", agentCmd)
+		}
+		if ex := execEnv("leg-1"); !strings.Contains(ex, bdDir) || strings.Contains(ex, "QUARTERMASTER_EXEC_SOCKET") {
+			t.Fatalf("execEnv(no executor, postgres) = %q, want bd-shims only", ex)
+		}
+		if _, err := os.Stat(filepath.Join(bdDir, "bd")); err != nil {
+			t.Fatalf("expected bd-shims/bd executable: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(bdDir, "gh")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("bd-shims must not contain gh shim: %v", err)
+		}
+
+		checkEnvSlice := func(label string, env []string) {
+			t.Helper()
+			var pathVal string
+			for _, kv := range env {
+				if strings.HasPrefix(kv, "BEADS_DIR=") {
+					t.Fatalf("%s exported BEADS_DIR under postgres: %s", label, kv)
+				}
+				if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+					pathVal = v
+				}
+			}
+			if !strings.HasPrefix(pathVal, bdDir+string(os.PathListSeparator)) && pathVal != bdDir {
+				t.Fatalf("%s PATH = %q, want prefix %q", label, pathVal, bdDir)
+			}
+		}
+		t.Setenv("BEADS_DIR", beadsDir)
+		checkEnvSlice("rpcWorkerEnv", rpcWorkerEnv(cfg, "leg-1"))
+		checkEnvSlice("coordinatorExecEnv", coordinatorExecEnv(cfg))
+		checkEnvSlice("inboxRunnerProcessEnv", inboxRunnerProcessEnv(cfg, "pi", os.Environ()))
+
+		// Concurrent openRuntimePG + Beads.Create exercises atomic pgRuntime.repoCfg under -race.
+		var wg sync.WaitGroup
+		errCh := make(chan error, 16)
+		for i := range 4 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				for j := range 5 {
+					if _, ok, err := openRuntimePG(ctx); err != nil || !ok {
+						errCh <- fmt.Errorf("openRuntimePG: ok=%v err=%v", ok, err)
+						return
+					}
+					if _, err := (Beads{}).Create(BeadCreateOpts{
+						Title:  fmt.Sprintf("Concurrent task %d-%d", idx, j),
+						Labels: []string{"repo:infra"},
+					}); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent openRuntimePG/Create error: %v", err)
+		}
+	})
+
 	// 3h. Read-only `quartermaster query` using configured [store] paths.
 	t.Run("readonly_query", func(t *testing.T) {
 		var qOut bytes.Buffer
@@ -970,6 +1416,9 @@ port = %d
 		if _, err := os.Stat(filepath.Join(fx.stateDir, "shims", "bd")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected shims/bd removed on rollback, stat err = %v", err)
 		}
+		if _, err := os.Stat(filepath.Join(fx.stateDir, "bd-shims", "bd")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected bd-shims/bd removed on rollback, stat err = %v", err)
+		}
 
 		// Config rollback to backend = "legacy" + stopping Postgres resumes cleanly on frozen legacy files.
 		t.Setenv(storeBackendEnv, "")
@@ -990,4 +1439,17 @@ port = %d
 			t.Fatalf("legacy friction after rollback = (%+v, %v), want pre-cutover friction only", legFrs, err)
 		}
 	})
+}
+
+type e2eFakeOpRunner struct {
+	doFn func() (string, error)
+}
+
+func (r e2eFakeOpRunner) retrySafe() bool                 { return true }
+func (r e2eFakeOpRunner) pre(context.Context, Step) error { return nil }
+func (r e2eFakeOpRunner) do(context.Context, Step, string) (string, error) {
+	return r.doFn()
+}
+func (r e2eFakeOpRunner) probe(context.Context, Step, string) (bool, bool, string, error) {
+	return false, true, "", nil
 }

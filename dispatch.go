@@ -421,7 +421,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	tab := opened.PaneID[:strings.LastIndex(opened.PaneID, ":")] + ":t1"
 	_ = hh.TabRename(tab, shortTitle(b.Title, 34))
 	// The brief says how to check the level, so an older notice is moot.
-	_ = os.Remove(noticePath(host, name))
+	clearAutonomyNotice(host, name)
 	text := briefForRoleWithForge(b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
 	if auto != "" {
 		// The step is done once the worktree/role workspace is up; a failed
@@ -446,7 +446,9 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if host == localHost {
 		// The bead's own socket to the executor and the shims, if one is
 		// running (S1: advisory routing).
-		env += execEnv(id)
+		if ex := execEnv(id); ex != "" && !strings.Contains(env, ex) {
+			env += ex
+		}
 	}
 	_ = hh.Run(opened.PaneID, env)
 	where := opened.PaneID + onHost(host)

@@ -2065,8 +2065,11 @@ var defaultBypassArgs = map[string][]string{
 func (c Config) agentEnv(kind string) string { return c.agentEnvOn(localHost, kind) }
 
 func (c Config) agentEnvOn(host, kind string) string {
+	pg := host == localHost && c.isPostgresStore(os.Getenv)
 	cmd := "export BEADS_ACTOR=" + shellQuote(kind)
-	if c.BeadsDir != "" && host == localHost {
+	if pg {
+		cmd = "unset BEADS_DIR && " + cmd + bdShimEnvFor(true)
+	} else if c.BeadsDir != "" && host == localHost {
 		cmd += " BEADS_DIR=" + shellQuote(c.BeadsDir)
 	}
 	for _, e := range c.Agents[kind].Env {
@@ -2706,8 +2709,10 @@ func loadConfig() (Config, error) {
 		cfg.BeadsDir = filepath.Join(cfg.Repo, ".beads")
 	}
 	// Keybindings and plugin actions run in the herdr server's environment,
-	// which has no BEADS_DIR; without this bd silently opens another database.
-	if os.Getenv("BEADS_DIR") == "" {
+	// which has no BEADS_DIR; without this bd silently opens another database
+	// under legacy mode. Under Postgres, leave BEADS_DIR unset so nothing points
+	// at frozen legacy .beads/ state.
+	if !cfg.isPostgresStore(os.Getenv) && os.Getenv("BEADS_DIR") == "" {
 		os.Setenv("BEADS_DIR", cfg.BeadsDir)
 	}
 	setActiveOperator(cfg.Operator)

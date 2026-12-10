@@ -1142,8 +1142,14 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 			}
 		}
 		if !hasReason {
-			if _, err := os.Stat(notifyStatusPath()); errors.Is(err, os.ErrNotExist) {
-				return nil
+			pg, pgErr := runtimeStoreIsPostgres()
+			if pgErr != nil {
+				return pgErr
+			}
+			if !pg {
+				if _, err := os.Stat(notifyStatusPath()); errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
 			}
 		}
 	}

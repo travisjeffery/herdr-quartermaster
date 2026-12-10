@@ -300,6 +300,11 @@ func prepareDeskEvent(e *DeskEvent) error {
 	if err := validateDeskEvent(*e); err != nil {
 		return err
 	}
+	if pg, err := runtimeStoreIsPostgres(); err != nil {
+		return err
+	} else if pg {
+		return nil
+	}
 	if err := rpcPrivateDir(deskStateDir()); err != nil {
 		return err
 	}
@@ -318,37 +323,6 @@ func writeDeskEvent(e DeskEvent) (string, error) {
 
 // storeDeskEvent is writeDeskEvent, returning the event as stamped.
 func storeDeskEvent(e DeskEvent) (DeskEvent, string, error) {
-	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
-		return DeskEvent{}, "", err
-	} else if ok {
-		if e.Clears == nil {
-			e.Clears = &InboxCondition{Kind: "manual", Bead: e.Bead}
-		}
-		if err := validateDeskEvent(e); err != nil {
-			return DeskEvent{}, "", err
-		}
-		se, cerr := storeConvert[store.DeskEvent](e)
-		if cerr != nil {
-			return DeskEvent{}, "", cerr
-		}
-		var (
-			stored store.DeskEvent
-			name   string
-		)
-		werr := withDeskCursorLock(func() error {
-			var err error
-			stored, name, err = rt.ops.WriteDeskEvent(context.Background(), se)
-			return err
-		})
-		if werr != nil {
-			return DeskEvent{}, "", werr
-		}
-		out, cerr := storeConvert[DeskEvent](stored)
-		if cerr != nil {
-			return DeskEvent{}, "", cerr
-		}
-		return out, name, nil
-	}
 	if err := prepareDeskEvent(&e); err != nil {
 		return DeskEvent{}, "", err
 	}
@@ -368,6 +342,23 @@ func storeDeskEvent(e DeskEvent) (DeskEvent, string, error) {
 // the cursor lock. The cursor moves first: a crash before the event is
 // stored leaves a gap, never a later event stamped at or below it.
 func storeDeskEventLocked(e DeskEvent) (DeskEvent, string, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return DeskEvent{}, "", err
+	} else if ok {
+		se, cerr := storeConvert[store.DeskEvent](e)
+		if cerr != nil {
+			return DeskEvent{}, "", cerr
+		}
+		stored, name, werr := rt.ops.WriteDeskEvent(context.Background(), se)
+		if werr != nil {
+			return DeskEvent{}, "", werr
+		}
+		out, cerr := storeConvert[DeskEvent](stored)
+		if cerr != nil {
+			return DeskEvent{}, "", cerr
+		}
+		return out, name, nil
+	}
 	if last := loadDeskCursor(); !e.At.After(last) {
 		e.At = last.Add(time.Nanosecond)
 	}
@@ -975,7 +966,13 @@ func retireDeskDecisions() (int, error) {
 		}
 	}
 	n, err := deskEventsDoneFiles(files)
-	if rerr := os.Remove(deskEscalationsPath()); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		err = errors.Join(err, rerr)
+	} else if ok {
+		if derr := rt.deleteDeskEscalations(context.Background()); derr != nil {
+			err = errors.Join(err, derr)
+		}
+	} else if rerr := os.Remove(deskEscalationsPath()); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 		err = errors.Join(err, rerr)
 	}
 	return n, err
@@ -1057,6 +1054,15 @@ func emitDeskDelegationEvent(d Delegation, now time.Time) (DeskEvent, bool, erro
 // (<stamp>-<id>-<kind>.json) is found by name first, and one named for its
 // bead, as results were before, by reading the rest.
 func findDeskDelegationEvent(id string, kind DeskEventKind) (DeskEvent, bool) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return DeskEvent{}, false
+	} else if ok {
+		ev, found, ferr := rt.findDeskDelegationEvent(context.Background(), id, kind)
+		if ferr != nil || !found {
+			return DeskEvent{}, false
+		}
+		return ev, true
+	}
 	suffix := "-" + string(kind) + deskEventFileSuffix
 	named := "-" + deskEventSlug(DeskEvent{Kind: kind, DelegationID: id}) + suffix
 	var legacy []string
@@ -1196,6 +1202,19 @@ func matchDeskAck(raw string, items []DeskEventItem) (deskAck, error) {
 // deskEventArchived reports a desk event, or a delegation's result, that
 // is archived already.
 func deskEventArchived(id string) bool {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return false
+	} else if ok {
+		if archived, aerr := rt.deskEventArchivedByID(context.Background(), id); aerr == nil && archived {
+			return true
+		}
+		for _, kind := range []DeskEventKind{DeskDelegationDone, DeskDelegationFailed} {
+			if _, ok := findDeskDelegationEvent(id, kind); ok {
+				return true
+			}
+		}
+		return false
+	}
 	if _, err := os.Lstat(filepath.Join(deskEventsDoneDir(), id+deskEventFileSuffix)); err == nil {
 		return true
 	}

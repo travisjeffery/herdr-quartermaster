@@ -1003,7 +1003,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 	// Clear any stale queued outbox briefs/notices for this worker so old
 	// prompts never land on the fresh-context replacement.
 	_ = clearQueuedOutbox(name)
-	_ = os.Remove(noticePath(host, name))
+	clearAutonomyNotice(host, name)
 
 	// Cleanly stop the current worker pane (never removing the worktree or branch).
 	prevWorkspaceID := wtWorkspaceID
@@ -1035,7 +1035,9 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		envCmd += " QUARTERMASTER_AUTORESEARCH_MANIFEST=" + shellQuote(arManifestPath)
 	}
 	if host == localHost {
-		envCmd += execEnv(id)
+		if ex := execEnv(id); ex != "" && !strings.Contains(envCmd, ex) {
+			envCmd += ex
+		}
 	}
 	if reusedExistingPane {
 		envCmd = "cd " + shellQuote(workdir) + " && " + envCmd

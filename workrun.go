@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
@@ -1215,10 +1216,74 @@ func validateStrictJSONObjectBytes(raw []byte, store, runID, nativeID, relFile s
 	return trimmed, nil
 }
 
+func openWorkRuntimePG(stateRoot string) (*pgRuntime, bool, error) {
+	if filepath.Clean(stateRoot) != filepath.Clean(stateDir()) {
+		return nil, false, nil
+	}
+	return openRuntimePG(context.Background())
+}
+
+func marshalJSONLines[T any](items []T) ([]byte, error) {
+	var buf bytes.Buffer
+	for _, it := range items {
+		b, err := json.Marshal(it)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	return buf.Bytes(), nil
+}
+
 // ---------------------------------------------------------------------------
 // Strict delegation store projection (run-g-*)
 
 func listDelegationRunsStrict(stateRoot, lineage string, opts WorkRunOptions, now time.Time) ([]WorkRunEnvelope, []WorkCorruptDiagnostic) {
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+		ce := newWorkCorruptError(WorkRunStoreDelegations, "", "", "delegations", 0, "unreadable_store_dir", "could not open postgres delegations store")
+		return nil, ce.Diagnostics
+	} else if pg {
+		ids, lerr := rt.listDelegationIDs(context.Background())
+		if lerr != nil {
+			ce := newWorkCorruptError(WorkRunStoreDelegations, "", "", "delegations", 0, "unreadable_store_dir", "could not list delegations from postgres")
+			return nil, ce.Diagnostics
+		}
+		var runs []WorkRunEnvelope
+		var diags []WorkCorruptDiagnostic
+		for _, name := range ids {
+			if !delegationIDRE.MatchString(name) {
+				continue
+			}
+			canon := "run-g-" + strings.TrimPrefix(name, "dlg-")
+			ref := WorkRunRef{
+				CanonicalID: canon,
+				Kind:        WorkRunKindGoal,
+				Store:       WorkRunStoreDelegations,
+				NativeID:    name,
+				LegacyRef: &WorkLegacyRef{
+					Store:     WorkRunStoreDelegations,
+					ID:        name,
+					AliasUsed: false,
+				},
+			}
+			env, rerr := readDelegationRunStrict(stateRoot, ref, lineage, opts, now)
+			if rerr != nil {
+				if ce, ok := IsWorkCorruptRecord(rerr); ok {
+					diags = append(diags, ce.Diagnostics...)
+					continue
+				}
+				if qe, ok := asQMPError(rerr); ok && qe.Code == qmpNotFound {
+					continue
+				}
+				ce := newWorkCorruptError(WorkRunStoreDelegations, canon, name, name, 0, "unreadable_record", "delegation could not be read")
+				diags = append(diags, ce.Diagnostics...)
+				continue
+			}
+			runs = append(runs, env)
+		}
+		return runs, diags
+	}
 	dRoot := filepath.Join(stateRoot, "delegations")
 	exists, err := checkStrictStoreDir(dRoot, WorkRunStoreDelegations)
 	if err != nil {
@@ -1276,6 +1341,63 @@ func listDelegationRunsStrict(stateRoot, lineage string, opts WorkRunOptions, no
 }
 
 func readDelegationRunStrict(stateRoot string, ref WorkRunRef, lineage string, opts WorkRunOptions, now time.Time) (WorkRunEnvelope, error) {
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+		return WorkRunEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres delegations store unavailable")
+	} else if pg {
+		spec, events, found, gerr := rt.readDelegationSpecAndEvents(context.Background(), ref.NativeID)
+		if gerr != nil {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, ref.NativeID, 0, "unreadable_record", "delegation could not be read from postgres")
+		}
+		if !found {
+			return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+		}
+		if spec.Version != delegationSchemaVersion {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "unsupported_spec_version", fmt.Sprintf("unsupported spec version %d", spec.Version))
+		}
+		if spec.ID != ref.NativeID {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "spec_id_mismatch", "spec.json id does not match directory")
+		}
+		if strings.TrimSpace(spec.Goal) == "" {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_goal", "spec.json goal is empty")
+		}
+		if spec.Bead != "" && !beadName.MatchString(spec.Bead) {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_bead", "spec.json bead id is invalid")
+		}
+		if spec.Key != "" && (!delegationKeyRE.MatchString(spec.Key) || strings.Contains(spec.Key, "..")) {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_key", "spec.json idempotency key is invalid")
+		}
+		if spec.CreatedAt.IsZero() {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "missing_created_at", "spec.json created_at is zero")
+		}
+		if opts.BeadScope != "" && spec.Bead != opts.BeadScope {
+			return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+		}
+		if len(events) == 0 {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "events.jsonl", 0, "missing_events", "events.jsonl is missing; refusing queued fallback")
+		}
+		eventsBytes, merr := marshalJSONLines(events)
+		if merr != nil {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "events.jsonl", 0, "corrupt_event_line", "malformed delegation event JSON")
+		}
+		folded, ferr := foldDelegationEventsStrict(spec, eventsBytes, ref.CanonicalID)
+		if ferr != nil {
+			return WorkRunEnvelope{}, ferr
+		}
+		var holds []string
+		if spec.Bead != "" {
+			hold, hasHold, herr := readHoldStrict(stateRoot, spec.Bead, ref.CanonicalID, ref.NativeID)
+			if herr != nil {
+				return WorkRunEnvelope{}, herr
+			}
+			if hasHold && hold.Bead == spec.Bead {
+				holds = []string{"hold:" + spec.Bead}
+			}
+		}
+		if holds == nil {
+			holds = []string{}
+		}
+		return projectDelegationEnvelope(spec, folded, ref, lineage, holds, opts, now), nil
+	}
 	dRoot := filepath.Join(stateRoot, "delegations")
 	storeExists, err := checkStrictStoreDir(dRoot, WorkRunStoreDelegations)
 	if err != nil {
@@ -1619,6 +1741,50 @@ func projectDelegationEnvelope(
 // Strict job store projection (run-v-*)
 
 func listJobRunsStrict(stateRoot, lineage string, opts WorkRunOptions, now time.Time) ([]WorkRunEnvelope, []WorkCorruptDiagnostic) {
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+		ce := newWorkCorruptError(WorkRunStoreJobs, "", "", "jobs", 0, "unreadable_store_dir", "could not open postgres jobs store")
+		return nil, ce.Diagnostics
+	} else if pg {
+		ids, lerr := rt.listJobIDs(context.Background())
+		if lerr != nil {
+			ce := newWorkCorruptError(WorkRunStoreJobs, "", "", "jobs", 0, "unreadable_store_dir", "could not list jobs from postgres")
+			return nil, ce.Diagnostics
+		}
+		var runs []WorkRunEnvelope
+		var diags []WorkCorruptDiagnostic
+		for _, name := range ids {
+			if !jobIDRE.MatchString(name) {
+				continue
+			}
+			canon := "run-v-" + name
+			ref := WorkRunRef{
+				CanonicalID: canon,
+				Kind:        WorkRunKindVerb,
+				Store:       WorkRunStoreJobs,
+				NativeID:    name,
+				LegacyRef: &WorkLegacyRef{
+					Store:     WorkRunStoreJobs,
+					ID:        name,
+					AliasUsed: false,
+				},
+			}
+			env, rerr := readJobRunStrict(stateRoot, ref, lineage, opts, now)
+			if rerr != nil {
+				if ce, ok := IsWorkCorruptRecord(rerr); ok {
+					diags = append(diags, ce.Diagnostics...)
+					continue
+				}
+				if qe, ok := asQMPError(rerr); ok && qe.Code == qmpNotFound {
+					continue
+				}
+				ce := newWorkCorruptError(WorkRunStoreJobs, canon, name, name, 0, "unreadable_record", "job could not be read")
+				diags = append(diags, ce.Diagnostics...)
+				continue
+			}
+			runs = append(runs, env)
+		}
+		return runs, diags
+	}
 	jRoot := filepath.Join(stateRoot, "jobs")
 	exists, err := checkStrictStoreDir(jRoot, WorkRunStoreJobs)
 	if err != nil {
@@ -1674,6 +1840,74 @@ func listJobRunsStrict(stateRoot, lineage string, opts WorkRunOptions, now time.
 }
 
 func readJobRunStrict(stateRoot string, ref WorkRunRef, lineage string, opts WorkRunOptions, now time.Time) (WorkRunEnvelope, error) {
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+		return WorkRunEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres jobs store unavailable")
+	} else if pg {
+		sSpec, sEvs, _, gerr := rt.runs.GetJob(context.Background(), ref.NativeID)
+		if gerr != nil {
+			if errors.Is(gerr, store.ErrJobNotFound) || errors.Is(gerr, store.ErrNotFound) {
+				return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+			}
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, ref.NativeID, 0, "unreadable_record", "job could not be read from postgres")
+		}
+		spec, cerr := storeConvert[JobSpec](sSpec)
+		if cerr != nil {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "invalid_spec_json", "job spec failed decode")
+		}
+		if spec.Version == 0 {
+			spec.Version = jobSchemaVersion
+		}
+		if spec.Version != jobSchemaVersion {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "unsupported_spec_version", fmt.Sprintf("unsupported job spec version %d", spec.Version))
+		}
+		if spec.ID != ref.NativeID {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "spec_id_mismatch", "job.json id does not match directory")
+		}
+		if !slices.Contains(validJobVerbs, spec.Request.Verb) {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "unknown_verb", fmt.Sprintf("unrecognized job verb %q", spec.Request.Verb))
+		}
+		if spec.Request.Class < -1 || spec.Request.Class > 9 {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "invalid_spec_class", "job class out of range")
+		}
+		if strings.TrimSpace(spec.Key) == "" {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "invalid_spec_key", "job key is empty")
+		}
+		if spec.CreatedAt.IsZero() {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "missing_created_at", "job.json created_at is zero")
+		}
+		wantDigest, derr := spec.digest()
+		if derr != nil || wantDigest != ref.NativeID {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "spec_digest_mismatch", "job.json canonical digest does not match id")
+		}
+		if opts.BeadScope != "" && beadName.MatchString(spec.Request.Target) && spec.Request.Target != opts.BeadScope {
+			return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+		}
+		evs, cerr := storeConvert[[]jobEvent](sEvs)
+		if cerr != nil || len(evs) == 0 {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "events.jsonl", 0, "missing_events", "events.jsonl is missing; refusing queued fallback")
+		}
+		eventsBytes, merr := marshalJSONLines(evs)
+		if merr != nil {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "events.jsonl", 0, "corrupt_event_line", "malformed job event JSON")
+		}
+		folded, ferr := foldJobEventsStrict(spec, eventsBytes, ref.CanonicalID)
+		if ferr != nil {
+			return WorkRunEnvelope{}, ferr
+		}
+		if opts.BeadScope != "" && folded.bead != opts.BeadScope {
+			return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
+		}
+		var holdRec jobHoldRecord
+		hasHold := false
+		if folded.bead != "" && folded.bead != "-" && beadName.MatchString(folded.bead) {
+			var herr error
+			holdRec, hasHold, herr = readHoldStrict(stateRoot, folded.bead, ref.CanonicalID, ref.NativeID)
+			if herr != nil {
+				return WorkRunEnvelope{}, herr
+			}
+		}
+		return projectJobEnvelope(spec, folded, ref, lineage, holdRec, hasHold, opts, now), nil
+	}
 	jRoot := filepath.Join(stateRoot, "jobs")
 	storeExists, err := checkStrictStoreDir(jRoot, WorkRunStoreJobs)
 	if err != nil {
@@ -2013,6 +2247,22 @@ func foldJobEventsStrict(spec JobSpec, raw []byte, runID string) (foldedJobStric
 }
 
 func readHoldStrict(stateRoot, bead, runID, nativeID string) (jobHoldRecord, bool, error) {
+	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
+		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds/"+bead+".json", 0, "corrupt_hold_record", "postgres hold store unavailable")
+	} else if pg {
+		sh, found, herr := rt.runs.GetTaskHold(context.Background(), bead)
+		if herr != nil {
+			return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds/"+bead+".json", 0, "corrupt_hold_record", "hold record could not be read safely")
+		}
+		if !found {
+			return jobHoldRecord{}, false, nil
+		}
+		rec, cerr := storeConvert[jobHoldRecord](sh)
+		if cerr != nil || rec.Bead != bead {
+			return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds/"+bead+".json", 0, "corrupt_hold_record", "hold record failed validation")
+		}
+		return rec, true, nil
+	}
 	jobsRoot := filepath.Join(stateRoot, "jobs")
 	jobsExists, err := checkStrictStoreDir(jobsRoot, WorkRunStoreJobs)
 	if err != nil {

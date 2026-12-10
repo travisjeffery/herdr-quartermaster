@@ -1642,6 +1642,13 @@ port = 55432
 		if _, err := cfgLegacy.resolvedStoreBackend(os.Getenv); err == nil || !strings.Contains(err.Error(), "QUARTERMASTER_STORE") {
 			t.Fatalf("invalid env err = %v, want QUARTERMASTER_STORE error", err)
 		}
+
+		// QUARTERMASTER_STORE=postgres must still fail closed if config.toml has an invalid [store] setting.
+		writeCfg(t, "repo = \"/tmp/repo\"\n[store]\nport = 70000\n")
+		t.Setenv("QUARTERMASTER_STORE", "postgres")
+		if _, _, _, err := runtimeStoreResolution(os.Getenv); err == nil || !strings.Contains(err.Error(), "between 1 and 65535") {
+			t.Fatalf("runtimeStoreResolution(env postgres + invalid [store]) err = %v, want port error", err)
+		}
 	})
 
 	invalid := map[string]struct {

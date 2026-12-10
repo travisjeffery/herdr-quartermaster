@@ -377,8 +377,14 @@ func recordSourceStale(source string, reason string, lastOKAt time.Time, at time
 // clearSourceHealth removes source from source-health.json when that source is
 // disabled. It is a no-op if source-health.json does not exist.
 func clearSourceHealth(source string) error {
-	if _, err := os.Stat(sourceHealthPath()); errors.Is(err, fs.ErrNotExist) {
-		return nil
+	pg, pgErr := runtimeStoreIsPostgres()
+	if pgErr != nil {
+		return pgErr
+	}
+	if !pg {
+		if _, err := os.Stat(sourceHealthPath()); errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 	}
 	return withSourceHealthLock(func(s *sourceHealthStore) (bool, error) {
 		if _, ok := s.Sources[source]; !ok {
