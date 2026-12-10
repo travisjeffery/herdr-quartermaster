@@ -42,13 +42,36 @@ func shimScript(qm, tool string) string {
 	return "#!/bin/sh\n# " + shimMarker + " (docs/design/execution-plan.md): " + tool + "'s argv goes to the executor.\nexec " + shellQuote(qm) + " run -- " + tool + " \"$@\"\n"
 }
 
+// bdShimScript is shims/bd: it runs `quartermaster bd-compat`, which execs
+// the real bd under the legacy store and serves bd's task commands from the
+// Postgres store otherwise (bdcompat.go).
+func bdShimScript(qm string) string {
+	return "#!/bin/sh\n# " + shimMarker + " (docs/design/postgres-store-rfc.md): bd runs through bd-compat.\nexec " + shellQuote(qm) + " bd-compat \"$@\"\n"
+}
+
 // writeShims writes the shims into shimDir, running the quartermaster binary
-// at qm, and returns the directory.
+// at qm, and returns the directory. shims/bd is written only while the
+// Postgres store is selected (QUARTERMASTER_STORE=postgres); under the legacy
+// store a stale bd shim is removed, so workers run the real bd directly.
 func writeShims(qm string) (string, error) {
 	dir := shimDir()
+	scripts := make(map[string]string, len(shimTools)+1)
+	tools := slices.Clone(shimTools)
 	for _, tool := range shimTools {
+		scripts[tool] = shimScript(qm, tool)
+	}
+	bdPath := filepath.Join(dir, "bd")
+	if backend, err := storeBackend(os.Getenv); err == nil && backend == storeBackendPG {
+		scripts["bd"] = bdShimScript(qm)
+		tools = append(tools, "bd")
+	} else if isShim(bdPath) {
+		if err := os.Remove(bdPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+	}
+	for _, tool := range tools {
 		path := filepath.Join(dir, tool)
-		want := shimScript(qm, tool)
+		want := scripts[tool]
 		if b, err := os.ReadFile(path); err == nil && string(b) == want {
 			continue
 		}

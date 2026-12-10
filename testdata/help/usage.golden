@@ -71,6 +71,8 @@ Usage:
                                                        --view desk is the delegated desk session's three sections
   quartermaster show <bead> [--json]                   show one bead from the configured Beads workspace (read-only)
   quartermaster memory get <key> [--json]              read one stored bd remember memory by key (read-only)
+  quartermaster memory set <key> <value>|list|delete <key> [--json]
+                                                       write memories (QUARTERMASTER_STORE=postgres; legacy writes stay in bd)
   quartermaster report [--since 24h|7d|YYYY-MM-DD]     Markdown of what shipped, merged, is in flight, needs you
   quartermaster digest [--deliver T,...] [--always] [--json]    every open bead by state, what changed since the last run;
                                                        writes digest.md, notifies when something changed or needs you

@@ -91,6 +91,8 @@ Usage:
                                                        --view desk is the delegated desk session's three sections
   quartermaster show <bead> [--json]                   show one bead from the configured Beads workspace (read-only)
   quartermaster memory get <key> [--json]              read one stored bd remember memory by key (read-only)
+  quartermaster memory set <key> <value>|list|delete <key> [--json]
+                                                       write memories (QUARTERMASTER_STORE=postgres; legacy writes stay in bd)
   quartermaster report [--since 24h|7d|YYYY-MM-DD]     Markdown of what shipped, merged, is in flight, needs you
   quartermaster digest [--deliver T,...] [--always] [--json]    every open bead by state, what changed since the last run;
                                                        writes digest.md, notifies when something changed or needs you
@@ -345,8 +347,8 @@ func run(args []string) error {
 			cfg = defaultConfig()
 		} else if errors.Is(err, errNoRepo) && len(args) > 0 && (args[0] == "roles" || args[0] == "autoresearch") {
 			// keep cfg so configured [roles.<name>] and [autoresearch] entries still apply
-		} else if errors.Is(err, errNoRepo) && (isWorkInvocation(args) || isFrictionInvocation(args) || isStoreInvocation(args)) {
-			// keep cfg so configured operator name still applies to layer2OperatorFence
+		} else if errors.Is(err, errNoRepo) && (isWorkInvocation(args) || isFrictionInvocation(args) || isStoreInvocation(args) || isTaskStoreInvocation(args, os.Getenv)) {
+			// keep cfg so configured operator name and [repos] still apply
 		} else if !(errors.Is(err, errNoRepo) && len(args) > 0 && args[0] == "configure") {
 			return err
 		}
@@ -635,7 +637,7 @@ func run(args []string) error {
 	case "show":
 		return showCmd(cfg.readBeads().Show, pos, *jsonFlag, os.Stdout)
 	case "memory":
-		return memoryCmd(cfg.readBeads().Recall, pos, *jsonFlag, os.Stdout)
+		return memoryCLI(cfg, liveTaskEnv(commandEnv{Cfg: cfg, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}), pos, *jsonFlag) // task_cmd.go
 	case "report":
 		now := time.Now()
 		since, err := parseSince(*sinceFlag, now)
