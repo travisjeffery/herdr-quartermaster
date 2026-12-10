@@ -146,6 +146,47 @@ func TestStorePathsResolution(t *testing.T) {
 			t.Errorf("expected error for out-of-range port")
 		}
 	})
+
+	t.Run("resolves relative path flags to absolute paths", func(t *testing.T) {
+		tmp, err := mkShortTempDir("qmp", 5432)
+		if err != nil {
+			t.Fatalf("mkShortTempDir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+		t.Chdir(tmp)
+		p := platformEnv{
+			goos:    "linux",
+			homeDir: func() (string, error) { return tmp, nil },
+			getuid:  func() int { return 1000 },
+			getenv:  fakeEnv(nil),
+		}
+		got, err := resolveStorePathsOn(p, storePathFlags{
+			dataDir:   "./d",
+			pgData:    "./d/pg",
+			configDir: "./c",
+			backupDir: "./b",
+			socketDir: "./s",
+			database:  "quartermaster",
+			port:      5432,
+		}, 18)
+		if err != nil {
+			t.Fatalf("resolveStorePathsOn(relative): %v", err)
+		}
+		for label, path := range map[string]string{
+			"DataDir":   got.DataDir,
+			"PGData":    got.PGData,
+			"ConfigDir": got.ConfigDir,
+			"BackupDir": got.BackupDir,
+			"SocketDir": got.SocketDir,
+		} {
+			if !filepath.IsAbs(path) {
+				t.Errorf("%s = %q is not absolute", label, path)
+			}
+		}
+		if got.SocketDir != filepath.Join(tmp, "s") {
+			t.Errorf("SocketDir = %q, want %q", got.SocketDir, filepath.Join(tmp, "s"))
+		}
+	})
 }
 
 func TestStoreConfigRendering(t *testing.T) {
@@ -400,11 +441,77 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 			t.Errorf("drop-in should keep %%t/qm-pg when socket-dir not overridden:\n%s", dropIn)
 		}
 
+		for _, helper := range []struct{ svc, subcmd string }{
+			{storeBackupService, "backup"},
+			{storeRestoreVerifyService, "restore-verify"},
+		} {
+			hRaw, err := os.ReadFile(filepath.Join(unitDir, helper.svc+".d", toolName+".conf"))
+			if err != nil {
+				t.Fatalf("read %s drop-in: %v", helper.svc, err)
+			}
+			hStr := string(hRaw)
+			if strings.Contains(hStr, "Environment=PGDATA=") {
+				t.Errorf("%s drop-in should not set unused PGDATA env:\n%s", helper.svc, hStr)
+			}
+			if !strings.Contains(hStr, "ExecStart=\nExecStart="+qmBin+" store "+helper.subcmd) {
+				t.Errorf("%s drop-in missing ExecStart override:\n%s", helper.svc, hStr)
+			}
+			if !strings.Contains(hStr, "--socket-dir %t/qm-pg") || !strings.Contains(hStr, "--database quartermaster --port 5432") {
+				t.Errorf("%s drop-in missing default flags:\n%s", helper.svc, hStr)
+			}
+		}
+
+		// Re-install with custom paths, database, port, and env vars; verify all drop-ins propagate them.
+		customEnv := env
+		customEnv.Platform.getenv = fakeEnv(map[string]string{
+			"XDG_RUNTIME_DIR":          "/run/user/1000",
+			"QUARTERMASTER_CONFIG_DIR": "/srv/qm/cfg",
+			"QUARTERMASTER_STATE_DIR":  "/srv/qm/state",
+		})
+		customFlags := storePathFlags{
+			dataDir:   filepath.Join(tmp, "custom-data"),
+			pgData:    filepath.Join(tmp, "custom-data", "pg17-custom"),
+			configDir: filepath.Join(tmp, "custom-cfg"),
+			backupDir: filepath.Join(tmp, "custom-bak"),
+			socketDir: "/tmp/qm-custom-sock",
+			database:  "custom_db",
+			port:      55432,
+		}
+		if _, err := storeInstallOn(customEnv, customFlags, unitDir, true); err != nil {
+			t.Fatalf("storeInstallOn(linux custom): %v", err)
+		}
+		for _, helper := range []struct{ svc, subcmd string }{
+			{storeBackupService, "backup"},
+			{storeRestoreVerifyService, "restore-verify"},
+		} {
+			hRaw, err := os.ReadFile(filepath.Join(unitDir, helper.svc+".d", toolName+".conf"))
+			if err != nil {
+				t.Fatalf("read custom %s drop-in: %v", helper.svc, err)
+			}
+			hStr := string(hRaw)
+			for _, wantSub := range []string{
+				"Environment=QUARTERMASTER_CONFIG_DIR=/srv/qm/cfg",
+				"Environment=QUARTERMASTER_STATE_DIR=/srv/qm/state",
+				"--data-dir " + customFlags.dataDir,
+				"--pgdata " + customFlags.pgData,
+				"--config-dir " + customFlags.configDir,
+				"--backup-dir " + customFlags.backupDir,
+				"--socket-dir " + customFlags.socketDir,
+				"--database custom_db",
+				"--port 55432",
+			} {
+				if !strings.Contains(hStr, wantSub) {
+					t.Errorf("custom %s drop-in missing %q:\n%s", helper.svc, wantSub, hStr)
+				}
+			}
+		}
+
 		wantCalls := [][]string{
 			{"daemon-reload"},
 			{"enable", "--now", storePostgresService},
 			{"enable", "--now", storeBackupTimer},
 			{"enable", "--now", storeRestoreVerifyTimer},
+			{"daemon-reload"},
 		}
 		if !slices.EqualFunc(ctlCalls, wantCalls, slices.Equal) {
 			t.Errorf("systemctl calls = %v, want %v", ctlCalls, wantCalls)
@@ -449,7 +556,10 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 				goos:    "darwin",
 				homeDir: func() (string, error) { return home, nil },
 				getuid:  func() int { return 501 },
-				getenv:  fakeEnv(nil),
+				getenv: fakeEnv(map[string]string{
+					"QUARTERMASTER_CONFIG_DIR": "/Users/alice/qm-cfg",
+					"QUARTERMASTER_STATE_DIR":  "/Users/alice/qm-state",
+				}),
 				lookPath: func(name string) (string, error) {
 					cand := filepath.Join(binDir, name)
 					if _, err := os.Stat(cand); err == nil {
@@ -473,8 +583,25 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 			},
 		}
 
-		if _, err := storeInstallOn(env, storePathFlags{}, launchDir, false); err != nil {
+		customDarwinFlags := storePathFlags{
+			dataDir:   filepath.Join(tmp, "mac-data"),
+			pgData:    filepath.Join(tmp, "mac-data", "pg18-custom"),
+			configDir: filepath.Join(tmp, "mac-cfg"),
+			backupDir: filepath.Join(tmp, "mac-bak"),
+			socketDir: "/tmp/qm-mac-sock",
+			database:  "mac_db",
+			port:      55433,
+		}
+		if _, err := storeInstallOn(env, customDarwinFlags, launchDir, false); err != nil {
 			t.Fatalf("storeInstallOn(darwin): %v", err)
+		}
+
+		assertFlagPair := func(t *testing.T, args []string, flagName, wantVal string) {
+			t.Helper()
+			idx := slices.Index(args, flagName)
+			if idx < 0 || idx+1 >= len(args) || args[idx+1] != wantVal {
+				t.Errorf("ProgramArguments %v missing %s %s", args, flagName, wantVal)
+			}
 		}
 
 		pgPlistRaw, err := os.ReadFile(filepath.Join(launchDir, launchdPostgresLabel+".plist"))
@@ -498,6 +625,14 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 		if len(progArgs) < 4 || progArgs[0] != qmBin || progArgs[1] != "store" || progArgs[2] != "serve" {
 			t.Errorf("ProgramArguments = %v", progArgs)
 		}
+		assertFlagPair(t, progArgs, "--port", "55433")
+		assertFlagPair(t, progArgs, "--database", "mac_db")
+		assertFlagPair(t, progArgs, "--pgdata", customDarwinFlags.pgData)
+		assertFlagPair(t, progArgs, "--socket-dir", customDarwinFlags.socketDir)
+		pgEnvVars, _ := pgDict["EnvironmentVariables"].(map[string]any)
+		if pgEnvVars["QUARTERMASTER_CONFIG_DIR"] != "/Users/alice/qm-cfg" || pgEnvVars["QUARTERMASTER_STATE_DIR"] != "/Users/alice/qm-state" {
+			t.Errorf("postgres plist EnvironmentVariables = %+v", pgEnvVars)
+		}
 
 		bakRaw, err := os.ReadFile(filepath.Join(launchDir, launchdPostgresBackupLabel+".plist"))
 		if err != nil {
@@ -508,6 +643,18 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 		if bakSched["Hour"] != 3 || bakSched["Minute"] != 30 {
 			t.Errorf("backup StartCalendarInterval = %+v", bakSched)
 		}
+		bakArgs, _ := bakDict["ProgramArguments"].([]string)
+		assertFlagPair(t, bakArgs, "--data-dir", customDarwinFlags.dataDir)
+		assertFlagPair(t, bakArgs, "--pgdata", customDarwinFlags.pgData)
+		assertFlagPair(t, bakArgs, "--config-dir", customDarwinFlags.configDir)
+		assertFlagPair(t, bakArgs, "--backup-dir", customDarwinFlags.backupDir)
+		assertFlagPair(t, bakArgs, "--socket-dir", customDarwinFlags.socketDir)
+		assertFlagPair(t, bakArgs, "--database", "mac_db")
+		assertFlagPair(t, bakArgs, "--port", "55433")
+		bakEnvVars, _ := bakDict["EnvironmentVariables"].(map[string]any)
+		if bakEnvVars["QUARTERMASTER_CONFIG_DIR"] != "/Users/alice/qm-cfg" || bakEnvVars["QUARTERMASTER_STATE_DIR"] != "/Users/alice/qm-state" {
+			t.Errorf("backup plist EnvironmentVariables = %+v", bakEnvVars)
+		}
 
 		rvRaw, err := os.ReadFile(filepath.Join(launchDir, launchdPostgresRestoreVerifyLabel+".plist"))
 		if err != nil {
@@ -517,6 +664,16 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 		rvSched, _ := rvDict["StartCalendarInterval"].(map[string]any)
 		if rvSched["Weekday"] != 0 || rvSched["Hour"] != 4 || rvSched["Minute"] != 15 {
 			t.Errorf("restore-verify StartCalendarInterval = %+v", rvSched)
+		}
+		rvArgs, _ := rvDict["ProgramArguments"].([]string)
+		assertFlagPair(t, rvArgs, "--data-dir", customDarwinFlags.dataDir)
+		assertFlagPair(t, rvArgs, "--backup-dir", customDarwinFlags.backupDir)
+		assertFlagPair(t, rvArgs, "--socket-dir", customDarwinFlags.socketDir)
+		assertFlagPair(t, rvArgs, "--database", "mac_db")
+		assertFlagPair(t, rvArgs, "--port", "55433")
+		rvEnvVars, _ := rvDict["EnvironmentVariables"].(map[string]any)
+		if rvEnvVars["QUARTERMASTER_CONFIG_DIR"] != "/Users/alice/qm-cfg" || rvEnvVars["QUARTERMASTER_STATE_DIR"] != "/Users/alice/qm-state" {
+			t.Errorf("restore-verify plist EnvironmentVariables = %+v", rvEnvVars)
 		}
 
 		if len(ctlCalls) != 6 {
@@ -589,10 +746,11 @@ func TestStoreEvaluateDurability(t *testing.T) {
 		t.Errorf("explicit Tailnet listen_addresses should pass, failed: %v", failedNames(checks))
 	}
 
-	// qm_core.store_identity table row passes when valid and matching.
+	// qm_core.store_identity table row passes when readable, valid, and matching.
 	sIdent := baseSnap
 	sIdent.DatabaseComment = ""
 	sIdent.HasStoreIdentity = true
+	sIdent.CanReadStoreIdentity = true
 	sIdent.IdentityRowCount = 1
 	sIdent.IdentityID = "qm-abc123"
 	if checks := evaluateStoreDurability(sIdent, storeDurabilityPolicy{
@@ -601,6 +759,16 @@ func TestStoreEvaluateDurability(t *testing.T) {
 		RequireIdentityTable:   true,
 	}); !allOK(checks) {
 		t.Errorf("valid qm_core.store_identity should pass, failed: %v", failedNames(checks))
+	}
+
+	// Unprivileged role (e.g. qm_readonly) without SELECT on qm_core.store_identity
+	// falls back cleanly to database_comment when RequireIdentityTable is false.
+	sReadonly := baseSnap
+	sReadonly.HasStoreIdentity = true
+	sReadonly.CanReadStoreIdentity = false
+	sReadonly.CurrentUser = "qm_readonly"
+	if checks := evaluateStoreDurability(sReadonly, basePolicy); !allOK(checks) {
+		t.Errorf("qm_readonly fallback to database_comment should pass, failed: %v", failedNames(checks))
 	}
 
 	negCases := []struct {
@@ -627,7 +795,14 @@ func TestStoreEvaluateDurability(t *testing.T) {
 		{"require store_identity table missing", func(_ *storeDurabilitySnapshot, p *storeDurabilityPolicy) { p.RequireIdentityTable = true }, "store_identity"},
 		{"empty store_identity table", func(s *storeDurabilitySnapshot, _ *storeDurabilityPolicy) {
 			s.HasStoreIdentity = true
+			s.CanReadStoreIdentity = true
 			s.IdentityRowCount = 0
+		}, "store_identity"},
+		{"require store_identity without privilege", func(s *storeDurabilitySnapshot, p *storeDurabilityPolicy) {
+			s.HasStoreIdentity = true
+			s.CanReadStoreIdentity = false
+			s.CurrentUser = "qm_readonly"
+			p.RequireIdentityTable = true
 		}, "store_identity"},
 	}
 	for _, tc := range negCases {
@@ -1005,6 +1180,46 @@ func TestStoreIntegrationInitDoctorAndIdempotency(t *testing.T) {
 		t.Fatalf("sentinel row missing after idempotent storeInit: %q", got)
 	}
 
+	// Deleting cluster.json on an existing initialized PGDATA recovers the
+	// original installation_id instead of minting a mismatched random ID (both
+	// while running and while stopped).
+	if err := os.Remove(fx.paths.ClusterMetaPath()); err != nil {
+		t.Fatal(err)
+	}
+	recRunning, err := storeInit(env, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit recovering cluster.json while running: %v", err)
+	}
+	if !recRunning.AlreadyInit || recRunning.InstallationID != res.InstallationID {
+		t.Fatalf("recovered running installation_id = %q, want %q", recRunning.InstallationID, res.InstallationID)
+	}
+	if docAfter, derr := storeDoctor(env, fx.flags, "", false); derr != nil || !docAfter.OK {
+		t.Fatalf("storeDoctor failed after running cluster.json recovery: err=%v rep=%+v", derr, docAfter)
+	}
+
+	// Relative path flags must resolve to absolute paths so libpq uses Unix
+	// sockets and postmaster.pid / data_directory checks pass cleanly.
+	t.Chdir(fx.root)
+	relFlags := storePathFlags{
+		dataDir:   "./d",
+		configDir: "./c",
+		backupDir: "./b",
+		socketDir: "./s",
+		database:  fx.flags.database,
+		port:      fx.flags.port,
+	}
+	if relRep, rerr := storeDoctor(env, relFlags, "", false); rerr != nil || !relRep.OK {
+		t.Fatalf("storeDoctor with relative path flags failed: err=%v rep=%+v", rerr, relRep)
+	}
+	relBak, rberr := storeBackup(env, relFlags, "", "", false)
+	if rberr != nil || !relBak.OK {
+		t.Fatalf("storeBackup with relative path flags failed: err=%v res=%+v", rberr, relBak)
+	}
+	relArchiveArg := filepath.Join(".", "b", filepath.Base(relBak.Archive))
+	if relRV, rvErr := storeRestoreVerify(env, relFlags, relArchiveArg, false, false); rvErr != nil || !relRV.OK {
+		t.Fatalf("storeRestoreVerify with relative path flags failed: err=%v res=%+v", rvErr, relRV)
+	}
+
 	// Loosening postgresql.conf to 0644 makes doctor fail closed.
 	if err := os.Chmod(fx.paths.PostgreSQLConf(), 0o644); err != nil {
 		t.Fatal(err)
@@ -1015,6 +1230,19 @@ func TestStoreIntegrationInitDoctorAndIdempotency(t *testing.T) {
 	}
 	if err := os.Chmod(fx.paths.PostgreSQLConf(), 0o600); err != nil {
 		t.Fatal(err)
+	}
+
+	// Also verify cluster.json recovery when PGDATA is cleanly stopped.
+	fx.stopPG()
+	if err := os.Remove(fx.paths.ClusterMetaPath()); err != nil {
+		t.Fatal(err)
+	}
+	recStopped, err := storeInit(env, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit recovering cluster.json while stopped: %v", err)
+	}
+	if !recStopped.AlreadyInit || recStopped.InstallationID != res.InstallationID {
+		t.Fatalf("recovered stopped installation_id = %q, want %q", recStopped.InstallationID, res.InstallationID)
 	}
 }
 
@@ -1167,6 +1395,9 @@ func TestStoreIntegrationDurabilityAndForeignFailClosed(t *testing.T) {
 		if _, berr := storeBackup(env, fx.flags, "", "", false); berr == nil {
 			t.Fatalf("storeBackup must fail closed on foreign unmarked DB")
 		}
+		if _, ierr := storeInit(env, fx.flags, false); ierr == nil || !strings.Contains(ierr.Error(), "lacks Quartermaster ownership marker") {
+			t.Fatalf("storeInit must fail closed on foreign unmarked PGDATA without cluster.json, got %v", ierr)
+		}
 	})
 }
 
@@ -1272,6 +1503,7 @@ SELECT id, title, status FROM qm_core.tasks;
 ALTER VIEW qm_views.tasks_v OWNER TO qm_owner;
 
 REVOKE ALL ON SCHEMA public, qm_core, qm_auth FROM qm_readonly;
+GRANT CONNECT ON DATABASE quartermaster TO qm_readonly;
 GRANT USAGE ON SCHEMA qm_views TO qm_readonly;
 GRANT SELECT ON ALL TABLES IN SCHEMA qm_views TO qm_readonly;
 
@@ -1287,6 +1519,48 @@ GRANT SELECT ON ALL SEQUENCES IN SCHEMA qm_core, qm_auth TO qm_backup;
 	docRep, err := storeDoctor(env, fx.flags, "", true)
 	if err != nil || !docRep.OK {
 		t.Fatalf("storeDoctor(--require-identity) failed: err=%v rep=%+v", err, docRep)
+	}
+
+	// Doctor as unprivileged qm_readonly must NOT crash on to_regclass('qm_core.store_identity'):
+	// without --require-identity it evaluates durability and falls back cleanly to database_comment;
+	// with --require-identity it fails cleanly on store_identity rather than durability_query.
+	roRep, err := storeDoctor(env, fx.flags, "qm_readonly", false)
+	if err != nil || !roRep.OK {
+		t.Fatalf("storeDoctor(--user qm_readonly) failed: err=%v rep=%+v", err, roRep)
+	}
+	roReqRep, err := storeDoctor(env, fx.flags, "qm_readonly", true)
+	if err != nil {
+		t.Fatalf("storeDoctor(--user qm_readonly --require-identity) err: %v", err)
+	}
+	if roReqRep.OK || hasFailedCheck(roReqRep.Checks, "durability_query") || !hasFailedCheck(roReqRep.Checks, "store_identity") {
+		t.Fatalf("expected clean store_identity failure for qm_readonly --require-identity, got ok=%v checks=%+v", roReqRep.OK, roReqRep.Checks)
+	}
+
+	// Corrupt or empty cluster.json and mismatched PGDATA postmaster.pid must
+	// fail closed in storeBackup (never silently falling back to expectedID="").
+	origMeta, err := os.ReadFile(fx.paths.ClusterMetaPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStorePrivateFile(fx.paths.ClusterMetaPath(), []byte("{corrupt json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, berr := storeBackup(env, fx.flags, "", "", false); berr == nil || !strings.Contains(berr.Error(), "cluster metadata") {
+		t.Fatalf("storeBackup must fail closed on corrupt cluster.json, got %v", berr)
+	}
+	if err := writeStorePrivateFile(fx.paths.ClusterMetaPath(), []byte(`{"version":1,"installation_id":""}`+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, berr := storeBackup(env, fx.flags, "", "", false); berr == nil || !strings.Contains(berr.Error(), "empty installation_id") {
+		t.Fatalf("storeBackup must fail closed on empty installation_id in cluster.json, got %v", berr)
+	}
+	if err := writeStorePrivateFile(fx.paths.ClusterMetaPath(), origMeta); err != nil {
+		t.Fatal(err)
+	}
+	wrongPGFlags := fx.flags
+	wrongPGFlags.pgData = filepath.Join(fx.root, "other-pgdata")
+	if _, berr := storeBackup(env, wrongPGFlags, "", "", false); berr == nil || !strings.Contains(berr.Error(), "postmaster.pid") {
+		t.Fatalf("storeBackup must fail closed when postmaster.pid does not match PGDATA, got %v", berr)
 	}
 
 	// Backup automatically uses qm_backup, writes 0600 dump + .sha256, and marks pg_backup healthy.
@@ -1569,6 +1843,19 @@ func TestStoreVerifyArchiveSHA256Errors(t *testing.T) {
 	got, err := verifyArchiveSHA256(archive)
 	if err != nil || got != hexSum {
 		t.Fatalf("verifyArchiveSHA256 = (%q, %v), want %q", got, err, hexSum)
+	}
+}
+
+func TestStoreCheckPGDataChecksumsFailsClosedWhenLineMissing(t *testing.T) {
+	dir := t.TempDir()
+	fakeCtrl := filepath.Join(dir, "pg_controldata")
+	script := "#!/bin/sh\necho 'pg_control version number:            1800'\n"
+	if err := os.WriteFile(fakeCtrl, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := checkPGDataChecksums(context.Background(), fakeCtrl, dir)
+	if err == nil || !strings.Contains(err.Error(), "missing Data page checksum version") {
+		t.Fatalf("expected fail-closed error when checksum line is omitted, got %v", err)
 	}
 }
 

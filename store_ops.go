@@ -254,6 +254,17 @@ func bindStorePathFlags(fs *flag.FlagSet, f *storePathFlags) {
 	fs.IntVar(&f.port, "port", storeDefaultPort, "local Unix socket port number")
 }
 
+func absStorePath(raw string) (string, error) {
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw), nil
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute path %q: %w", raw, err)
+	}
+	return filepath.Clean(abs), nil
+}
+
 func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePaths, error) {
 	p = p.withDefaults()
 	home, err := p.homeDir()
@@ -274,6 +285,9 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 			dataDir = filepath.Join(base, toolName, "pg")
 		}
 	}
+	if dataDir, err = absStorePath(dataDir); err != nil {
+		return storePaths{}, err
+	}
 
 	cfgDir := strings.TrimSpace(f.configDir)
 	if cfgDir == "" {
@@ -283,10 +297,16 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 			cfgDir = filepath.Join(p.configBaseDir(), toolName, "pg")
 		}
 	}
+	if cfgDir, err = absStorePath(cfgDir); err != nil {
+		return storePaths{}, err
+	}
 
 	backupDir := strings.TrimSpace(f.backupDir)
 	if backupDir == "" {
 		backupDir = filepath.Join(dataDir, "backups")
+	}
+	if backupDir, err = absStorePath(backupDir); err != nil {
+		return storePaths{}, err
 	}
 
 	socketDir := strings.TrimSpace(f.socketDir)
@@ -304,6 +324,9 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 			socketDir = fmt.Sprintf("/tmp/qm-pg-%d", p.getuid())
 		}
 	}
+	if socketDir, err = absStorePath(socketDir); err != nil {
+		return storePaths{}, err
+	}
 
 	if pgMajor <= 0 {
 		pgMajor = 18
@@ -311,6 +334,9 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 	pgData := strings.TrimSpace(f.pgData)
 	if pgData == "" {
 		pgData = filepath.Join(dataDir, fmt.Sprintf("pg%d", pgMajor))
+	}
+	if pgData, err = absStorePath(pgData); err != nil {
+		return storePaths{}, err
 	}
 
 	db := strings.TrimSpace(f.database)
@@ -323,11 +349,11 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 	}
 
 	paths := storePaths{
-		DataDir:   filepath.Clean(dataDir),
-		PGData:    filepath.Clean(pgData),
-		BackupDir: filepath.Clean(backupDir),
-		ConfigDir: filepath.Clean(cfgDir),
-		SocketDir: filepath.Clean(socketDir),
+		DataDir:   dataDir,
+		PGData:    pgData,
+		BackupDir: backupDir,
+		ConfigDir: cfgDir,
+		SocketDir: socketDir,
 		Database:  db,
 		Port:      port,
 		PGMajor:   pgMajor,
@@ -933,15 +959,9 @@ func storeInit(e storeOpsEnv, pf storePathFlags, forceConfig bool) (storeInitRes
 	if err != nil {
 		return storeInitResult{}, err
 	}
-	installID := meta.InstallationID
-	if installID == "" {
-		installID, err = newStoreInstallationID()
-		if err != nil {
-			return storeInitResult{}, err
-		}
-	}
+	installID := strings.TrimSpace(meta.InstallationID)
 
-	alreadyInit, err := storeInitCluster(e.Ctx, bins, paths, uid, installID)
+	alreadyInit, installID, err := storeInitCluster(e.Ctx, bins, paths, uid, installID)
 	if err != nil {
 		return storeInitResult{}, err
 	}
@@ -1009,30 +1029,45 @@ func storeInit(e storeOpsEnv, pf storePathFlags, forceConfig bool) (storeInitRes
 	}, nil
 }
 
-func storeInitCluster(ctx context.Context, bins storeBinaries, paths storePaths, uid int, installID string) (bool, error) {
+func storeInitCluster(ctx context.Context, bins storeBinaries, paths storePaths, uid int, installID string) (bool, string, error) {
 	pgVerPath := filepath.Join(paths.PGData, "PG_VERSION")
 	if entries, err := os.ReadDir(paths.PGData); err == nil && len(entries) > 0 {
 		verBytes, verr := os.ReadFile(pgVerPath)
 		if verr != nil {
-			return false, fmt.Errorf("refusing to initialize non-empty directory %s without PG_VERSION", paths.PGData)
+			return false, "", fmt.Errorf("refusing to initialize non-empty directory %s without PG_VERSION", paths.PGData)
 		}
 		verStr := strings.TrimSpace(string(verBytes))
 		diskMajor, perr := strconv.Atoi(verStr)
 		if perr != nil {
-			return false, fmt.Errorf("invalid PG_VERSION %q in %s", verStr, paths.PGData)
+			return false, "", fmt.Errorf("invalid PG_VERSION %q in %s", verStr, paths.PGData)
 		}
 		if diskMajor != bins.Major {
-			return false, fmt.Errorf("PGDATA %s is PostgreSQL %d but installed binary is PostgreSQL %d; initialize a new pg%d directory for a versioned upgrade", paths.PGData, diskMajor, bins.Major, bins.Major)
+			return false, "", fmt.Errorf("PGDATA %s is PostgreSQL %d but installed binary is PostgreSQL %d; initialize a new pg%d directory for a versioned upgrade", paths.PGData, diskMajor, bins.Major, bins.Major)
 		}
 		if err := checkStorePrivateDir(paths.PGData, uid); err != nil {
-			return false, err
+			return false, "", err
 		}
 		if err := checkPGDataChecksums(ctx, bins.PGControlData, paths.PGData); err != nil {
-			return false, err
+			return false, "", err
 		}
-		return true, nil
+		if installID == "" {
+			recovered, rerr := discoverExistingStoreInstallationID(ctx, bins, paths)
+			if rerr != nil {
+				return false, "", rerr
+			}
+			installID = recovered
+		}
+		return true, installID, nil
 	} else if err != nil && !os.IsNotExist(err) {
-		return false, err
+		return false, "", err
+	}
+
+	if installID == "" {
+		var idErr error
+		installID, idErr = newStoreInstallationID()
+		if idErr != nil {
+			return false, "", idErr
+		}
 	}
 
 	// Initialize into a sibling staging directory and atomically rename into place
@@ -1040,11 +1075,11 @@ func storeInitCluster(ctx context.Context, bins storeBinaries, paths storePaths,
 	// partial failure can never leave a half-initialized PGDATA behind.
 	var randBuf [6]byte
 	if _, err := rand.Read(randBuf[:]); err != nil {
-		return false, fmt.Errorf("generate staging suffix: %w", err)
+		return false, "", fmt.Errorf("generate staging suffix: %w", err)
 	}
 	stageDir := filepath.Join(filepath.Dir(paths.PGData), fmt.Sprintf(".%s-init-%s", filepath.Base(paths.PGData), hex.EncodeToString(randBuf[:])))
 	if err := ensureStorePrivateDir(stageDir, uid); err != nil {
-		return false, fmt.Errorf("prepare staging PGDATA %s: %w", stageDir, err)
+		return false, "", fmt.Errorf("prepare staging PGDATA %s: %w", stageDir, err)
 	}
 	cleanupStage := true
 	defer func() {
@@ -1063,30 +1098,30 @@ func storeInitCluster(ctx context.Context, bins storeBinaries, paths storePaths,
 		"-D", stageDir,
 	)
 	if err != nil {
-		return false, fmt.Errorf("initdb failed: %v: %s", err, strings.TrimSpace(string(initOut)))
+		return false, "", fmt.Errorf("initdb failed: %v: %s", err, strings.TrimSpace(string(initOut)))
 	}
 	if err := os.Chmod(stageDir, 0o700); err != nil {
-		return false, err
+		return false, "", err
 	}
 
 	// Bootstrap the target database and Quartermaster ownership marker via a
 	// short-lived private Unix socket (never opening TCP or touching any live socket).
 	tmpDir, err := mkShortTempDir("qmi", paths.Port)
 	if err != nil {
-		return false, fmt.Errorf("create bootstrap temp dir: %w", err)
+		return false, "", fmt.Errorf("create bootstrap temp dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	tmpSock := filepath.Join(tmpDir, "s")
 	if err := os.MkdirAll(tmpSock, 0o700); err != nil {
-		return false, err
+		return false, "", err
 	}
 	tmpLog := filepath.Join(tmpDir, "bootstrap.log")
 	opts := fmt.Sprintf("-c listen_addresses='' -c unix_socket_directories=%s -c unix_socket_permissions=0700 -c port=%d -c fsync=on -c synchronous_commit=on -c full_page_writes=on -c shared_buffers=32MB -c max_connections=16",
 		pgConfQuote(tmpSock), paths.Port)
 	if out, err := runPGCmd(ctx, nil, bins.PGCtl, "-D", stageDir, "-l", tmpLog, "-w", "-t", "30", "-o", opts, "start"); err != nil {
 		logTail, _ := os.ReadFile(tmpLog)
-		return false, fmt.Errorf("start bootstrap postgres: %v: %s\n%s", err, strings.TrimSpace(string(out)), strings.TrimSpace(string(logTail)))
+		return false, "", fmt.Errorf("start bootstrap postgres: %v: %s\n%s", err, strings.TrimSpace(string(out)), strings.TrimSpace(string(logTail)))
 	}
 	pgStopped := false
 	defer func() {
@@ -1104,35 +1139,114 @@ func storeInitCluster(ctx context.Context, bins storeBinaries, paths storePaths,
 	if _, stderr, err := runPGCmdSplit(ctx, nil, createSQL, bins.PSQL,
 		"-h", tmpSock, "-p", strconv.Itoa(paths.Port), "-d", "postgres",
 		"-X", "-v", "ON_ERROR_STOP=1", "-q"); err != nil {
-		return false, fmt.Errorf("bootstrap database %q: %v: %s", paths.Database, err, strings.TrimSpace(stderr))
+		return false, "", fmt.Errorf("bootstrap database %q: %v: %s", paths.Database, err, strings.TrimSpace(stderr))
 	}
 
 	hardenSQL := "REVOKE CREATE ON SCHEMA public FROM PUBLIC;\n"
 	if _, stderr, err := runPGCmdSplit(ctx, nil, hardenSQL, bins.PSQL,
 		"-h", tmpSock, "-p", strconv.Itoa(paths.Port), "-d", paths.Database,
 		"-X", "-v", "ON_ERROR_STOP=1", "-q"); err != nil {
-		return false, fmt.Errorf("harden schema public in %q: %v: %s", paths.Database, err, strings.TrimSpace(stderr))
+		return false, "", fmt.Errorf("harden schema public in %q: %v: %s", paths.Database, err, strings.TrimSpace(stderr))
 	}
 
 	if out, err := runPGCmd(ctx, nil, bins.PGCtl, "-D", stageDir, "-m", "fast", "-w", "-t", "30", "stop"); err != nil {
-		return false, fmt.Errorf("stop bootstrap postgres: %v: %s", err, strings.TrimSpace(string(out)))
+		return false, "", fmt.Errorf("stop bootstrap postgres: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	pgStopped = true
 
 	// If paths.PGData already existed as an empty directory, remove it before atomic rename.
 	if fi, serr := os.Lstat(paths.PGData); serr == nil {
 		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-			return false, fmt.Errorf("PGDATA path %s exists and is not an empty directory", paths.PGData)
+			return false, "", fmt.Errorf("PGDATA path %s exists and is not an empty directory", paths.PGData)
 		}
 		if rerr := os.Remove(paths.PGData); rerr != nil {
-			return false, fmt.Errorf("remove empty PGDATA placeholder %s: %w", paths.PGData, rerr)
+			return false, "", fmt.Errorf("remove empty PGDATA placeholder %s: %w", paths.PGData, rerr)
 		}
 	}
 	if err := os.Rename(stageDir, paths.PGData); err != nil {
-		return false, fmt.Errorf("publish PGDATA %s: %w", paths.PGData, err)
+		return false, "", fmt.Errorf("publish PGDATA %s: %w", paths.PGData, err)
 	}
 	cleanupStage = false
-	return false, nil
+	return false, installID, nil
+}
+
+// discoverExistingStoreInstallationID reads the installation_id from an
+// already-initialized Quartermaster PGDATA when cluster.json is absent so
+// `store init` never mints a mismatched random ID or adopts a foreign cluster.
+func discoverExistingStoreInstallationID(ctx context.Context, bins storeBinaries, paths storePaths) (string, error) {
+	extract := func(snap storeDurabilitySnapshot) (string, error) {
+		if snap.HasStoreIdentity && snap.CanReadStoreIdentity && snap.IdentityRowCount == 1 && strings.TrimSpace(snap.IdentityID) != "" {
+			return strings.TrimSpace(snap.IdentityID), nil
+		}
+		if commentID, ok := strings.CutPrefix(strings.TrimSpace(snap.DatabaseComment), storeIdentityCommentPrefix); ok && strings.TrimSpace(commentID) != "" {
+			return strings.TrimSpace(commentID), nil
+		}
+		return "", fmt.Errorf("existing PGDATA %s lacks Quartermaster ownership marker in database %q; refusing to adopt foreign cluster or mint a mismatched cluster.json", paths.PGData, paths.Database)
+	}
+
+	// If this PGDATA is already running, read from its active socket.
+	pidPath := filepath.Join(paths.PGData, "postmaster.pid")
+	if raw, err := os.ReadFile(pidPath); err == nil {
+		lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+		if len(lines) >= 5 {
+			pid, perr := strconv.Atoi(strings.TrimSpace(lines[0]))
+			pidPort, portErr := strconv.Atoi(strings.TrimSpace(lines[3]))
+			pidSock := strings.TrimSpace(lines[4])
+			if perr == nil && pid > 0 && syscall.Kill(pid, 0) == nil && portErr == nil && pidPort > 0 && pidSock != "" {
+				probePaths := paths
+				probePaths.SocketDir = pidSock
+				probePaths.Port = pidPort
+				snap, qerr := queryStoreDurability(ctx, bins.PSQL, probePaths, "")
+				if qerr != nil {
+					return "", fmt.Errorf("cluster.json is missing for running PGDATA %s and probing ownership failed: %w", paths.PGData, qerr)
+				}
+				return extract(snap)
+			}
+		}
+		return "", fmt.Errorf("cluster.json is missing for PGDATA %s and postmaster.pid is stale or malformed", paths.PGData)
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("read %s: %w", pidPath, err)
+	}
+
+	// Stopped existing PGDATA: briefly start read-only on a private temp socket
+	// to recover the Quartermaster ownership marker without modifying data.
+	tmpDir, err := mkShortTempDir("qmr", paths.Port)
+	if err != nil {
+		return "", fmt.Errorf("create recovery temp dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	tmpSock := filepath.Join(tmpDir, "s")
+	if err := os.MkdirAll(tmpSock, 0o700); err != nil {
+		return "", err
+	}
+	tmpLog := filepath.Join(tmpDir, "recover.log")
+	opts := fmt.Sprintf("-c listen_addresses='' -c unix_socket_directories=%s -c unix_socket_permissions=0700 -c port=%d -c fsync=on -c synchronous_commit=on -c full_page_writes=on -c shared_buffers=32MB -c max_connections=16 -c default_transaction_read_only=on",
+		pgConfQuote(tmpSock), paths.Port)
+	if out, serr := runPGCmd(ctx, nil, bins.PGCtl, "-D", paths.PGData, "-l", tmpLog, "-w", "-t", "30", "-o", opts, "start"); serr != nil {
+		logTail, _ := os.ReadFile(tmpLog)
+		return "", fmt.Errorf("cluster.json is missing for PGDATA %s and read-only probe start failed: %v: %s\n%s", paths.PGData, serr, strings.TrimSpace(string(out)), strings.TrimSpace(string(logTail)))
+	}
+	pgStopped := false
+	defer func() {
+		if !pgStopped {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, _ = runPGCmd(stopCtx, nil, bins.PGCtl, "-D", paths.PGData, "-m", "fast", "-w", "-t", "30", "stop")
+		}
+	}()
+
+	probePaths := paths
+	probePaths.SocketDir = tmpSock
+	snap, qerr := queryStoreDurability(ctx, bins.PSQL, probePaths, "")
+	if out, serr := runPGCmd(ctx, nil, bins.PGCtl, "-D", paths.PGData, "-m", "fast", "-w", "-t", "30", "stop"); serr != nil {
+		return "", fmt.Errorf("stop recovery probe postgres: %v: %s", serr, strings.TrimSpace(string(out)))
+	}
+	pgStopped = true
+	if qerr != nil {
+		return "", fmt.Errorf("cluster.json is missing for PGDATA %s and probing ownership failed: %w", paths.PGData, qerr)
+	}
+	return extract(snap)
 }
 
 // ============================================================================
@@ -1146,22 +1260,23 @@ type storeCheckResult struct {
 }
 
 type storeDurabilitySnapshot struct {
-	FSync             string `json:"fsync"`
-	SynchronousCommit string `json:"synchronous_commit"`
-	FullPageWrites    string `json:"full_page_writes"`
-	DataChecksums     string `json:"data_checksums"`
-	ServerVersionNum  int    `json:"server_version_num"`
-	ServerVersion     string `json:"server_version"`
-	ListenAddresses   string `json:"listen_addresses"`
-	DataDirectory     string `json:"data_directory,omitempty"`
-	DatabaseComment   string `json:"database_comment,omitempty"`
-	HasStoreIdentity  bool   `json:"has_store_identity"`
-	IdentityID        string `json:"identity_installation_id,omitempty"`
-	IdentityLineage   string `json:"identity_history_lineage,omitempty"`
-	IdentityRowCount  int    `json:"identity_row_count"`
-	HasQMBackupRole   bool   `json:"has_qm_backup_role"`
-	QMBackupCanConn   bool   `json:"qm_backup_can_connect"`
-	CurrentUser       string `json:"current_user"`
+	FSync                string `json:"fsync"`
+	SynchronousCommit    string `json:"synchronous_commit"`
+	FullPageWrites       string `json:"full_page_writes"`
+	DataChecksums        string `json:"data_checksums"`
+	ServerVersionNum     int    `json:"server_version_num"`
+	ServerVersion        string `json:"server_version"`
+	ListenAddresses      string `json:"listen_addresses"`
+	DataDirectory        string `json:"data_directory,omitempty"`
+	DatabaseComment      string `json:"database_comment,omitempty"`
+	HasStoreIdentity     bool   `json:"has_store_identity"`
+	CanReadStoreIdentity bool   `json:"can_read_store_identity"`
+	IdentityID           string `json:"identity_installation_id,omitempty"`
+	IdentityLineage      string `json:"identity_history_lineage,omitempty"`
+	IdentityRowCount     int    `json:"identity_row_count"`
+	HasQMBackupRole      bool   `json:"has_qm_backup_role"`
+	QMBackupCanConn      bool   `json:"qm_backup_can_connect"`
+	CurrentUser          string `json:"current_user"`
 }
 
 type storeDurabilityPolicy struct {
@@ -1249,8 +1364,12 @@ func storeDoctor(e storeOpsEnv, pf storePathFlags, role string, requireIdentity 
 	if metaErr != nil {
 		addCheck("cluster_meta", false, metaErr.Error())
 	} else if hasMeta {
-		expectedID = meta.InstallationID
-		addCheck("cluster_meta", true, fmt.Sprintf("installation_id=%s", expectedID))
+		expectedID = strings.TrimSpace(meta.InstallationID)
+		if expectedID == "" {
+			addCheck("cluster_meta", false, fmt.Sprintf("%s has empty installation_id", paths.ClusterMetaPath()))
+		} else {
+			addCheck("cluster_meta", true, fmt.Sprintf("installation_id=%s", expectedID))
+		}
 	}
 
 	if err := checkStorePrivateDir(paths.SocketDir, uid); err != nil {
@@ -1384,76 +1503,54 @@ func checkLayoutPermissions(ctx context.Context, report *storeDoctorReport, bins
 	}
 }
 
-func checkPostmasterPID(report *storeDoctorReport, paths storePaths) {
+func verifyPostmasterPID(paths storePaths) (string, error) {
 	pidPath := filepath.Join(paths.PGData, "postmaster.pid")
 	raw, err := os.ReadFile(pidPath)
 	if err != nil {
-		report.Checks = append(report.Checks, storeCheckResult{
-			Name:   "postmaster_pid",
-			OK:     false,
-			Detail: fmt.Sprintf("cannot read %s (store not running or foreign socket): %v", pidPath, err),
-		})
-		return
+		return "", fmt.Errorf("cannot read %s (store not running or foreign socket): %v", pidPath, err)
 	}
 	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
 	if len(lines) < 5 {
-		report.Checks = append(report.Checks, storeCheckResult{
-			Name:   "postmaster_pid",
-			OK:     false,
-			Detail: fmt.Sprintf("malformed %s (%d lines)", pidPath, len(lines)),
-		})
-		return
+		return "", fmt.Errorf("malformed %s (%d lines)", pidPath, len(lines))
 	}
 	pid, perr := strconv.Atoi(strings.TrimSpace(lines[0]))
 	if perr != nil || pid <= 0 {
-		report.Checks = append(report.Checks, storeCheckResult{
-			Name:   "postmaster_pid",
-			OK:     false,
-			Detail: fmt.Sprintf("invalid pid %q in %s", lines[0], pidPath),
-		})
-		return
+		return "", fmt.Errorf("invalid pid %q in %s", lines[0], pidPath)
 	}
 	if err := syscall.Kill(pid, 0); err != nil {
-		report.Checks = append(report.Checks, storeCheckResult{
-			Name:   "postmaster_pid",
-			OK:     false,
-			Detail: fmt.Sprintf("postmaster pid %d is not running: %v", pid, err),
-		})
-		return
+		return "", fmt.Errorf("postmaster pid %d is not running: %v", pid, err)
 	}
 	pidData := evalSymlinksOrClean(strings.TrimSpace(lines[1]))
 	wantData := evalSymlinksOrClean(paths.PGData)
 	if pidData != wantData {
-		report.Checks = append(report.Checks, storeCheckResult{
-			Name:   "postmaster_pid",
-			OK:     false,
-			Detail: fmt.Sprintf("postmaster.pid data dir %q != configured PGDATA %q", pidData, wantData),
-		})
-		return
+		return "", fmt.Errorf("postmaster.pid data dir %q != configured PGDATA %q", pidData, wantData)
 	}
 	pidPort, portErr := strconv.Atoi(strings.TrimSpace(lines[3]))
 	if portErr != nil || pidPort != paths.Port {
-		report.Checks = append(report.Checks, storeCheckResult{
-			Name:   "postmaster_pid",
-			OK:     false,
-			Detail: fmt.Sprintf("postmaster.pid port %q != configured port %d", strings.TrimSpace(lines[3]), paths.Port),
-		})
-		return
+		return "", fmt.Errorf("postmaster.pid port %q != configured port %d", strings.TrimSpace(lines[3]), paths.Port)
 	}
 	pidSock := evalSymlinksOrClean(strings.TrimSpace(lines[4]))
 	wantSock := evalSymlinksOrClean(paths.SocketDir)
 	if pidSock != wantSock {
+		return "", fmt.Errorf("postmaster.pid socket dir %q != configured socket dir %q", pidSock, wantSock)
+	}
+	return fmt.Sprintf("pid=%d port=%d data=%s socket=%s", pid, pidPort, pidData, pidSock), nil
+}
+
+func checkPostmasterPID(report *storeDoctorReport, paths storePaths) {
+	detail, err := verifyPostmasterPID(paths)
+	if err != nil {
 		report.Checks = append(report.Checks, storeCheckResult{
 			Name:   "postmaster_pid",
 			OK:     false,
-			Detail: fmt.Sprintf("postmaster.pid socket dir %q != configured socket dir %q", pidSock, wantSock),
+			Detail: err.Error(),
 		})
 		return
 	}
 	report.Checks = append(report.Checks, storeCheckResult{
 		Name:   "postmaster_pid",
 		OK:     true,
-		Detail: fmt.Sprintf("pid=%d port=%d data=%s socket=%s", pid, pidPort, pidData, pidSock),
+		Detail: detail,
 	})
 }
 
@@ -1474,7 +1571,7 @@ func checkPGDataChecksums(ctx context.Context, pgControlDataBin, pgData string) 
 			return nil
 		}
 	}
-	return nil
+	return fmt.Errorf("pg_controldata %s output missing Data page checksum version line", pgData)
 }
 
 func evalSymlinksOrClean(path string) string {
@@ -1505,7 +1602,28 @@ SELECT json_build_object(
         FROM pg_database d
         WHERE d.datname = current_database()
     ), ''),
-    'has_store_identity', (to_regclass('qm_core.store_identity') IS NOT NULL),
+    'has_store_identity', EXISTS (
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'qm_core'
+          AND c.relname = 'store_identity'
+          AND c.relkind IN ('r', 'p', 'v', 'm')
+    ),
+    'can_read_store_identity', CASE
+        WHEN EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'qm_core')
+         AND has_schema_privilege(current_user, 'qm_core', 'USAGE')
+         AND EXISTS (
+             SELECT 1
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'qm_core'
+               AND c.relname = 'store_identity'
+               AND c.relkind IN ('r', 'p', 'v', 'm')
+         )
+        THEN has_table_privilege(current_user, 'qm_core.store_identity', 'SELECT')
+        ELSE false
+    END,
     'has_qm_backup_role', EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qm_backup'),
     'qm_backup_can_connect', CASE
         WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qm_backup')
@@ -1536,7 +1654,7 @@ SELECT json_build_object(
 		return storeDurabilitySnapshot{}, fmt.Errorf("parse durability snapshot: %w (raw=%q)", err, strings.TrimSpace(stdout))
 	}
 
-	if snap.HasStoreIdentity {
+	if snap.HasStoreIdentity && snap.CanReadStoreIdentity {
 		idQuery := `
 SELECT json_build_object(
     'count', (SELECT count(*) FROM qm_core.store_identity),
@@ -1618,7 +1736,7 @@ func evaluateStoreDurability(snap storeDurabilitySnapshot, policy storeDurabilit
 	}
 
 	switch {
-	case snap.HasStoreIdentity:
+	case snap.HasStoreIdentity && snap.CanReadStoreIdentity:
 		switch {
 		case snap.IdentityRowCount != 1 || strings.TrimSpace(snap.IdentityID) == "":
 			add("store_identity", false, fmt.Sprintf("qm_core.store_identity invalid (rows=%d, installation_id=%q)", snap.IdentityRowCount, snap.IdentityID))
@@ -1628,7 +1746,11 @@ func evaluateStoreDurability(snap storeDurabilitySnapshot, policy storeDurabilit
 			add("store_identity", true, fmt.Sprintf("qm_core.store_identity verified (installation_id=%s)", snap.IdentityID))
 		}
 	case policy.RequireIdentityTable:
-		add("store_identity", false, "qm_core.store_identity table is missing")
+		if !snap.HasStoreIdentity {
+			add("store_identity", false, "qm_core.store_identity table is missing")
+		} else {
+			add("store_identity", false, fmt.Sprintf("role %q lacks USAGE/SELECT on qm_core.store_identity", snap.CurrentUser))
+		}
 	default:
 		commentID, ok := strings.CutPrefix(strings.TrimSpace(snap.DatabaseComment), storeIdentityCommentPrefix)
 		commentID = strings.TrimSpace(commentID)
@@ -1735,13 +1857,23 @@ func storeBackup(e storeOpsEnv, pf storePathFlags, tag, explicitUser string, rec
 	if err := checkStorePrivateDir(paths.SocketDir, uid); err != nil {
 		return fail(fmt.Errorf("socket directory check failed: %w", err))
 	}
+	if _, err := verifyPostmasterPID(paths); err != nil {
+		return fail(fmt.Errorf("postmaster.pid check failed: %w", err))
+	}
+	meta, hasMeta, merr := loadStoreClusterMeta(paths.ClusterMetaPath())
+	if merr != nil {
+		return fail(fmt.Errorf("cluster metadata check failed: %w", merr))
+	}
+	expectedID := ""
+	if hasMeta {
+		expectedID = strings.TrimSpace(meta.InstallationID)
+		if expectedID == "" {
+			return fail(fmt.Errorf("cluster metadata %s has empty installation_id", paths.ClusterMetaPath()))
+		}
+	}
 	snap, err := queryStoreDurability(e.Ctx, bins.PSQL, paths, explicitUser)
 	if err != nil {
 		return fail(err)
-	}
-	expectedID := ""
-	if meta, ok, merr := loadStoreClusterMeta(paths.ClusterMetaPath()); merr == nil && ok {
-		expectedID = meta.InstallationID
 	}
 	policy := storeDurabilityPolicy{
 		ExpectedPGData:         paths.PGData,
@@ -1830,16 +1962,26 @@ func storeBackup(e storeOpsEnv, pf storePathFlags, tag, explicitUser string, rec
 	}
 	digest := hex.EncodeToString(hasher.Sum(nil))
 
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		return fail(fmt.Errorf("publish backup archive: %w", err))
-	}
-	cleanupTmp = false
-
+	// Write and fsync the companion .sha256 manifest BEFORE atomically renaming
+	// the staged .dump into place so concurrent restore-verify never observes a
+	// published archive without its manifest.
 	shaPath := finalPath + ".sha256"
 	shaLine := fmt.Sprintf("%s  %s\n", digest, filepath.Base(finalPath))
 	if err := writeStorePrivateFile(shaPath, []byte(shaLine)); err != nil {
 		return fail(fmt.Errorf("write sha256 manifest: %w", err))
 	}
+	cleanupSHA := true
+	defer func() {
+		if cleanupSHA {
+			_ = os.Remove(shaPath)
+		}
+	}()
+
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return fail(fmt.Errorf("publish backup archive: %w", err))
+	}
+	cleanupTmp = false
+	cleanupSHA = false
 	if d, err := os.Open(paths.BackupDir); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
@@ -2135,8 +2277,15 @@ func verifyArchiveSHA256(archivePath string) (string, error) {
 }
 
 func querySchemaMigrationHead(ctx context.Context, psqlBin, socketDir string, port int, database string) (bool, int, error) {
-	// Avoid referencing qm_core.schema_migrations before checking its existence.
-	checkSQL := `SELECT json_build_object('exists', to_regclass('qm_core.schema_migrations') IS NOT NULL)::text;`
+	// Use system catalogs so roles without USAGE on qm_core never crash on to_regclass.
+	checkSQL := `SELECT json_build_object('exists', EXISTS (
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'qm_core'
+          AND c.relname = 'schema_migrations'
+          AND c.relkind IN ('r', 'p')
+    ))::text;`
 	out, stderr, err := runPGCmdSplit(ctx, nil, "", psqlBin,
 		"-h", socketDir, "-p", strconv.Itoa(port), "-d", database,
 		"-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", checkSQL)
@@ -2199,6 +2348,8 @@ func storeRestoreVerify(e storeOpsEnv, pf storePathFlags, archiveOverride string
 		if err != nil {
 			return fail("select_archive", err)
 		}
+	} else if archivePath, err = absStorePath(archivePath); err != nil {
+		return fail("select_archive", err)
 	}
 	res.Archive = archivePath
 
@@ -2267,10 +2418,13 @@ func storeRestoreVerify(e storeOpsEnv, pf storePathFlags, archiveOverride string
 		logTail, _ := os.ReadFile(tmpLog)
 		return fail("throwaway_start", fmt.Errorf("start throwaway postgres: %v: %s\n%s", serr, strings.TrimSpace(string(out)), strings.TrimSpace(string(logTail))))
 	}
+	pgStopped := false
 	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_, _ = runPGCmd(stopCtx, nil, bins.PGCtl, "-D", tmpData, "-m", "fast", "-w", "-t", "30", "stop")
+		if !pgStopped {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, _ = runPGCmd(stopCtx, nil, bins.PGCtl, "-D", tmpData, "-m", "fast", "-w", "-t", "30", "stop")
+		}
 	}()
 
 	// Pre-create Quartermaster roles and target database in the throwaway cluster so
@@ -2358,6 +2512,7 @@ func storeRestoreVerify(e storeOpsEnv, pf storePathFlags, archiveOverride string
 	if out, serr := runPGCmd(e.Ctx, nil, bins.PGCtl, "-D", tmpData, "-m", "fast", "-w", "-t", "30", "stop"); serr != nil {
 		return fail("throwaway_stop", fmt.Errorf("stop throwaway postgres: %v: %s", serr, strings.TrimSpace(string(out))))
 	}
+	pgStopped = true
 	add("throwaway_stop", true, "throwaway postgres stopped cleanly via fast shutdown")
 
 	res.OK = true
@@ -2466,7 +2621,15 @@ WHERE c.contype IN ('c', 'f')
 // (prev_state_root -> new_state_root) is gap-free and matches qm_auth.installations.commit_pos.
 // Returns -1 if qm_auth tables are not yet present in the archive.
 func verifyRestoredAuthHashChain(ctx context.Context, psqlBin, socketDir string, port int, database string) (int, error) {
-	checkSQL := `SELECT json_build_object('exists', to_regclass('qm_auth.commits') IS NOT NULL AND to_regclass('qm_auth.installations') IS NOT NULL)::text;`
+	checkSQL := `SELECT json_build_object('exists',
+        EXISTS (
+            SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'qm_auth' AND c.relname = 'commits' AND c.relkind IN ('r', 'p')
+        ) AND EXISTS (
+            SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'qm_auth' AND c.relname = 'installations' AND c.relkind IN ('r', 'p')
+        )
+    )::text;`
 	out, stderr, err := runPGCmdSplit(ctx, nil, "", psqlBin,
 		"-h", socketDir, "-p", strconv.Itoa(port), "-d", database,
 		"-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", checkSQL)
@@ -2662,9 +2825,15 @@ type storeLaunchdPlistData struct {
 	Label       string
 	Binary      string
 	PostgresBin string
+	DataDir     string
 	PGData      string
 	ConfigDir   string
+	BackupDir   string
 	SocketDir   string
+	Database    string
+	Port        string
+	ConfigEnv   string
+	StateEnv    string
 	Path        string
 	LogPath     string
 }
@@ -2730,18 +2899,33 @@ func storePostgresDropIn(postgresBin string, paths storePaths, explicitSocketDir
 	return s.String()
 }
 
-func storeHelperDropIn(p platformEnv, searchPath []string, paths storePaths) string {
+func storeHelperDropIn(p platformEnv, qmBin, subcmd string, paths storePaths, explicitSocketDir string, searchPath []string) string {
+	socketArg := "%t/qm-pg"
+	if strings.TrimSpace(explicitSocketDir) != "" {
+		socketArg = systemdEscapeLiteral(paths.SocketDir)
+	}
 	var s strings.Builder
 	s.WriteString("# Written by `quartermaster store install`; run it again to refresh.\n")
 	s.WriteString("[Service]\n")
 	fmt.Fprintf(&s, "Environment=%s\n", systemdEscapeLiteral("PATH="+strings.Join(searchPath, ":")))
-	fmt.Fprintf(&s, "Environment=%s\n", systemdEscapeLiteral("PGDATA="+paths.PGData))
 	if cfgEnv := strings.TrimSpace(p.getenv("QUARTERMASTER_CONFIG_DIR")); cfgEnv != "" {
 		fmt.Fprintf(&s, "Environment=%s\n", systemdEscapeLiteral("QUARTERMASTER_CONFIG_DIR="+cfgEnv))
 	}
 	if stateEnv := strings.TrimSpace(p.getenv("QUARTERMASTER_STATE_DIR")); stateEnv != "" {
 		fmt.Fprintf(&s, "Environment=%s\n", systemdEscapeLiteral("QUARTERMASTER_STATE_DIR="+stateEnv))
 	}
+	s.WriteString("ExecStart=\n")
+	fmt.Fprintf(&s, "ExecStart=%s store %s --data-dir %s --pgdata %s --config-dir %s --backup-dir %s --socket-dir %s --database %s --port %d\n",
+		systemdEscapeLiteral(qmBin),
+		subcmd,
+		systemdEscapeLiteral(paths.DataDir),
+		systemdEscapeLiteral(paths.PGData),
+		systemdEscapeLiteral(paths.ConfigDir),
+		systemdEscapeLiteral(paths.BackupDir),
+		socketArg,
+		systemdEscapeLiteral(paths.Database),
+		paths.Port,
+	)
 	return s.String()
 }
 
@@ -2827,10 +3011,16 @@ func storeInstallOn(e storeOpsEnv, pf storePathFlags, dir string, noStart bool) 
 		}
 		lines = append(lines, "wrote "+pgDropIn)
 
-		helperBody := []byte(storeHelperDropIn(p, searchPath, paths))
-		for _, svc := range []string{storeBackupService, storeRestoreVerifyService} {
-			dropIn := filepath.Join(dir, svc+".d", toolName+".conf")
-			if err := writeAtomic(dropIn, helperBody); err != nil {
+		for _, helper := range []struct {
+			svc    string
+			subcmd string
+		}{
+			{storeBackupService, "backup"},
+			{storeRestoreVerifyService, "restore-verify"},
+		} {
+			dropIn := filepath.Join(dir, helper.svc+".d", toolName+".conf")
+			body := storeHelperDropIn(p, qmBin, helper.subcmd, paths, pf.socketDir, searchPath)
+			if err := writeAtomic(dropIn, []byte(body)); err != nil {
 				return lines, err
 			}
 			lines = append(lines, "wrote "+dropIn)
@@ -2878,9 +3068,15 @@ func storeInstallOn(e storeOpsEnv, pf storePathFlags, dir string, noStart bool) 
 				Label:       spec.label,
 				Binary:      qmBin,
 				PostgresBin: bins.Postgres,
+				DataDir:     paths.DataDir,
 				PGData:      paths.PGData,
 				ConfigDir:   paths.ConfigDir,
+				BackupDir:   paths.BackupDir,
 				SocketDir:   paths.SocketDir,
+				Database:    paths.Database,
+				Port:        strconv.Itoa(paths.Port),
+				ConfigEnv:   strings.TrimSpace(p.getenv("QUARTERMASTER_CONFIG_DIR")),
+				StateEnv:    strings.TrimSpace(p.getenv("QUARTERMASTER_STATE_DIR")),
 				Path:        strings.Join(searchPath, ":"),
 				LogPath:     filepath.Join(logDir, spec.logName),
 			})
@@ -3053,6 +3249,14 @@ func storeServe(e storeOpsEnv, pf storePathFlags, postgresOverride string) error
 		return fmt.Errorf("prepare socket dir %s: %w", paths.SocketDir, err)
 	}
 
+	if err := e.Ctx.Err(); err != nil {
+		return err
+	}
+
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+
 	cmd := exec.Command(bins.Postgres,
 		"-D", paths.PGData,
 		"-c", "config_file="+paths.PostgreSQLConf(),
@@ -3068,10 +3272,6 @@ func storeServe(e storeOpsEnv, pf storePathFlags, postgresOverride string) error
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start postgres: %w", err)
 	}
-
-	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigCh)
 
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- cmd.Wait() }()

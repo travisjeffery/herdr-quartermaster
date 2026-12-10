@@ -15,12 +15,20 @@
 		<string>serve</string>
 		<string>--postgres-bin</string>
 		<string>{{xml .PostgresBin}}</string>
+		<string>--data-dir</string>
+		<string>{{xml .DataDir}}</string>
 		<string>--pgdata</string>
 		<string>{{xml .PGData}}</string>
 		<string>--config-dir</string>
 		<string>{{xml .ConfigDir}}</string>
+		<string>--backup-dir</string>
+		<string>{{xml .BackupDir}}</string>
 		<string>--socket-dir</string>
 		<string>{{xml .SocketDir}}</string>
+		<string>--database</string>
+		<string>{{xml .Database}}</string>
+		<string>--port</string>
+		<string>{{xml .Port}}</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -39,6 +47,14 @@
 	<dict>
 		<key>PGDATA</key>
 		<string>{{xml .PGData}}</string>
+{{- if .ConfigEnv}}
+		<key>QUARTERMASTER_CONFIG_DIR</key>
+		<string>{{xml .ConfigEnv}}</string>
+{{- end}}
+{{- if .StateEnv}}
+		<key>QUARTERMASTER_STATE_DIR</key>
+		<string>{{xml .StateEnv}}</string>
+{{- end}}
 		<key>PATH</key>
 		<string>{{xml .Path}}</string>
 	</dict>
