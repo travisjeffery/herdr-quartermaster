@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	qmstore "github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 func setupEventLogTestEnv(t *testing.T) string {
@@ -2073,4 +2075,57 @@ func TestV2AuthB_StageEG4cCursorContinuation42To43AndNegatives(t *testing.T) {
 	badLineage.Lineage = "inst-auth-9999999999999999"
 	_, err = openEventCursor(key, g4cSinceCursor, g4cScope, badLineage, now42)
 	assertErr("wrong lineage", err, qmpCursorExpired, http.StatusGone, true)
+}
+
+// TestEventLogCursorCodecMatchesStoreCodec proves cur1.* continuity across
+// event store backends: a cursor sealed by this file's codec opens with the
+// shared store codec (used by the Postgres backend) and vice versa, given the
+// same events/cursor.key and lineage/epoch.
+func TestEventLogCursorCodecMatchesStoreCodec(t *testing.T) {
+	key := make([]byte, qmstore.CursorKeyBytes)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	scope := CursorScope{
+		PrincipalID: "worker:task-7", RevocationGen: "g3", Audience: "worker", Bead: "task-7",
+		Projection: "minimal", StreamKind: "events", Sort: "seq_asc", FilterHash: strings.Repeat("ab", 32),
+	}
+	sscope := qmstore.CursorScope{
+		PrincipalID: scope.PrincipalID, RevocationGen: scope.RevocationGen, Audience: scope.Audience, Bead: scope.Bead,
+		Projection: scope.Projection, StreamKind: scope.StreamKind, Sort: scope.Sort, FilterHash: scope.FilterHash,
+	}
+	bounds := EventCursorBounds{Lineage: "lin-0011223344556677", Epoch: "ep-8899aabbccddeeff", FloorSeq: 3, HighWater: 42}
+	sbounds := qmstore.EventBounds{Lineage: bounds.Lineage, Epoch: bounds.Epoch, FloorSeq: bounds.FloorSeq, HighWater: bounds.HighWater}
+
+	tok, _, err := sealEventCursor(key, scope, bounds, 17, "evt-000000000017", now, 0, time.Time{})
+	if err != nil {
+		t.Fatalf("sealEventCursor: %v", err)
+	}
+	p, err := qmstore.OpenEventCursor(key, tok, sscope, sbounds, now)
+	if err != nil || p.LastPos != 17 || p.LastKey != "evt-000000000017" || p.SnapshotHighWater != 42 {
+		t.Fatalf("store codec open of legacy token = %+v, %v", p, err)
+	}
+
+	stok, _, err := qmstore.SealEventCursor(key, sscope, sbounds, 23, "evt-000000000023", now, 0, time.Time{})
+	if err != nil {
+		t.Fatalf("store SealEventCursor: %v", err)
+	}
+	lp, err := openEventCursor(key, stok, scope, bounds, now)
+	if err != nil || lp.LastPos != 23 || lp.LastKey != "evt-000000000023" {
+		t.Fatalf("legacy codec open of store token = %+v, %v", lp, err)
+	}
+
+	// Scope binding survives the crossing: another principal is refused.
+	other := sscope
+	other.PrincipalID = "worker:task-8"
+	if _, err := qmstore.OpenEventCursor(key, tok, other, sbounds, now); !errors.Is(err, qmstore.ErrUnauthorized) {
+		t.Fatalf("foreign principal err = %v", err)
+	}
+	// An epoch bump (verified import) expires pre-cutover cursors cleanly.
+	bumped := sbounds
+	bumped.Epoch = "ep-0000000000000001"
+	if _, err := qmstore.OpenEventCursor(key, tok, sscope, bumped, now); !errors.Is(err, qmstore.ErrCursorExpired) {
+		t.Fatalf("epoch-bumped err = %v", err)
+	}
 }
