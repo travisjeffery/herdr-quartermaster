@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
@@ -305,6 +306,11 @@ func workflowDir(id string) (string, error) {
 func lockWorkflow(id string) (func(), error) {
 	if !beadName.MatchString(id) {
 		return nil, fmt.Errorf("%w: invalid workflow id %q", errWorkflow, id)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		return rt.acquireAdvisoryLock(context.Background(), "workflow:"+id, true, fmt.Sprintf("workflow %s is already advancing", id))
 	}
 	dir := filepath.Join(runDir(), "locks")
 	if err := ensurePrivateDir(dir); err != nil {
@@ -734,6 +740,23 @@ func buildTemplateSpec(ctx context.Context, env workflowEnv, bead, template stri
 }
 
 func storeWorkflowSpec(spec WorkflowSpec) error {
+	if !beadName.MatchString(spec.ID) {
+		return fmt.Errorf("%w: invalid workflow id %q", errWorkflow, spec.ID)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		if _, exists, gerr := rt.ops.GetWorkflow(context.Background(), spec.ID); gerr != nil {
+			return gerr
+		} else if exists {
+			return fmt.Errorf("%w: workflow %s already exists", errWorkflow, spec.ID)
+		}
+		ss, cerr := storeConvert[store.WorkflowSpec](spec)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveWorkflow(context.Background(), ss)
+	}
 	dir, err := workflowDir(spec.ID)
 	if err != nil {
 		return err
@@ -750,12 +773,27 @@ func storeWorkflowSpec(spec WorkflowSpec) error {
 }
 
 func appendWorkflowEvent(spec WorkflowSpec, e workflowEvent) error {
-	dir, err := workflowDir(spec.ID)
-	if err != nil {
-		return err
+	if !beadName.MatchString(spec.ID) {
+		return fmt.Errorf("%w: invalid workflow id %q", errWorkflow, spec.ID)
 	}
-	if err := appendPrivateJSONL(filepath.Join(dir, "events.jsonl"), e); err != nil {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return err
+	} else if ok {
+		se, cerr := storeConvert[store.WorkflowEvent](e)
+		if cerr != nil {
+			return cerr
+		}
+		if aerr := rt.ops.AppendWorkflowEvent(context.Background(), spec.ID, se); aerr != nil {
+			return aerr
+		}
+	} else {
+		dir, err := workflowDir(spec.ID)
+		if err != nil {
+			return err
+		}
+		if err := appendPrivateJSONL(filepath.Join(dir, "events.jsonl"), e); err != nil {
+			return err
+		}
 	}
 	text := fmt.Sprintf("workflow %s %s", spec.ID, e.Kind)
 	if e.Step > 0 {
@@ -783,6 +821,21 @@ func appendWorkflowEvent(spec WorkflowSpec, e workflowEvent) error {
 }
 
 func readWorkflowEvents(id string) ([]workflowEvent, error) {
+	if !beadName.MatchString(id) {
+		return nil, fmt.Errorf("%w: invalid workflow id %q", errWorkflow, id)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListWorkflowEvents(context.Background(), id)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(list) == 0 {
+			return nil, nil
+		}
+		return storeConvert[[]workflowEvent](list)
+	}
 	dir, err := workflowDir(id)
 	if err != nil {
 		return nil, err
@@ -814,6 +867,44 @@ func readWorkflowEvents(id string) ([]workflowEvent, error) {
 func loadWorkflow(ref string) (WorkflowSpec, []workflowEvent, error) {
 	if strings.TrimSpace(ref) == "" {
 		return WorkflowSpec{}, nil, fmt.Errorf("%w: workflow id is required", errWorkflow)
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return WorkflowSpec{}, nil, err
+	} else if ok {
+		all, lerr := rt.ops.ListWorkflows(context.Background())
+		if lerr != nil {
+			return WorkflowSpec{}, nil, lerr
+		}
+		var found []store.WorkflowSpec
+		for _, s := range all {
+			if s.ID == ref {
+				found = []store.WorkflowSpec{s}
+				break
+			}
+			if len(ref) >= 4 && strings.HasPrefix(s.ID, ref) {
+				found = append(found, s)
+			}
+		}
+		switch len(found) {
+		case 0:
+			return WorkflowSpec{}, nil, fmt.Errorf("%w: no workflow %s", errWorkflow, ref)
+		case 1:
+		default:
+			return WorkflowSpec{}, nil, fmt.Errorf("%w: %s matches %d workflows; give a longer prefix", errWorkflow, ref, len(found))
+		}
+		spec, cerr := storeConvert[WorkflowSpec](found[0])
+		if cerr != nil {
+			return WorkflowSpec{}, nil, cerr
+		}
+		wantDigest, derr := spec.digest()
+		if derr != nil || wantDigest != spec.Digest {
+			return WorkflowSpec{}, nil, fmt.Errorf("%w: %s/spec.json digest mismatch", errWorkflow, spec.ID)
+		}
+		events, eerr := readWorkflowEvents(spec.ID)
+		if eerr != nil {
+			return WorkflowSpec{}, nil, eerr
+		}
+		return spec, events, nil
 	}
 	entries, err := os.ReadDir(workflowsDir())
 	if errors.Is(err, fs.ErrNotExist) {
@@ -869,6 +960,32 @@ func loadWorkflow(ref string) (WorkflowSpec, []workflowEvent, error) {
 }
 
 func listWorkflowSpecs() ([]WorkflowSpec, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		all, lerr := rt.ops.ListWorkflows(context.Background())
+		if lerr != nil {
+			return nil, lerr
+		}
+		var specs []WorkflowSpec
+		for _, s := range all {
+			spec, cerr := storeConvert[WorkflowSpec](s)
+			if cerr != nil {
+				continue
+			}
+			if wantDigest, derr := spec.digest(); derr != nil || wantDigest != spec.Digest {
+				continue
+			}
+			specs = append(specs, spec)
+		}
+		sort.Slice(specs, func(i, j int) bool {
+			if !specs[i].Created.Equal(specs[j].Created) {
+				return specs[i].Created.After(specs[j].Created)
+			}
+			return specs[i].ID > specs[j].ID
+		})
+		return specs, nil
+	}
 	entries, err := os.ReadDir(workflowsDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Coordinator handoffs (`quartermaster coordinator --handoff`).
@@ -198,6 +201,16 @@ func liveCoordinatorHandoffEnv(cfg Config, h Herdr) coordinatorHandoffEnv {
 
 // setTitleAndDescription replaces a bead's title and description.
 func (b Beads) setTitleAndDescription(id, title, description string) error {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return err
+		}
+		_, terr := rt.tasks.Update(context.Background(), id, store.TaskUpdateInput{
+			Title:       &title,
+			Description: &description,
+		})
+		return terr
+	}
 	_, err := b.run("update", id, "--title", title, "--description="+description)
 	if err == nil {
 		invalidateBeadsCache(b.resolvedDir())

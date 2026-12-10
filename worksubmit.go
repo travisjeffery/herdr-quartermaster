@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
@@ -926,6 +928,13 @@ func workKeyPath(stateRoot, tupleHash string) string {
 var workKeyLocks sync.Map // lock path -> *sync.Mutex
 
 func withWorkKeyLock(stateRoot, tupleHash string, fn func() error) error {
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+			return err
+		} else if ok {
+			return rt.withAdvisoryLock(context.Background(), "work-key:"+tupleHash, fn)
+		}
+	}
 	dir := workKeysDir(stateRoot)
 	lockPath := filepath.Join(dir, tupleHash+".lock")
 	m, _ := workKeyLocks.LoadOrStore(lockPath, &sync.Mutex{})
@@ -936,6 +945,38 @@ func withWorkKeyLock(stateRoot, tupleHash string, fn func() error) error {
 }
 
 func readWorkKeyRecord(stateRoot, tupleHash, lineage, principalID, family, key string) (*workKeyRecord, error) {
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+			return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "key_store_unreadable"}, "idempotency record could not be read")
+		} else if ok {
+			srec, gerr := rt.runs.GetIdempotencyKey(context.Background(), "work", tupleHash)
+			if gerr != nil {
+				return nil, qmpErr(qmpUnavailable, map[string]any{"reason": "key_store_unreadable"}, "idempotency record could not be read")
+			}
+			if srec == nil {
+				return nil, nil
+			}
+			var rec workKeyRecord
+			if json.Unmarshal(srec.Result, &rec) != nil ||
+				rec.V != qmpVersion ||
+				rec.Lineage != lineage ||
+				rec.PrincipalID != principalID ||
+				rec.Family != family ||
+				rec.Key != key ||
+				rec.RequestDigest == "" ||
+				(rec.State != workKeyStatePending && rec.State != workKeyStateDone) {
+				return nil, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord},
+					"idempotency record for key %q is corrupt", key)
+			}
+			if rec.ErrorCode != "" {
+				if _, ok := qmpCatalog[rec.ErrorCode]; !ok {
+					return nil, qmpErr(qmpUnavailable, map[string]any{"reason": WorkUncertaintyCorruptRecord},
+						"idempotency record for key %q has unknown error code", key)
+				}
+			}
+			return &rec, nil
+		}
+	}
 	path := workKeyPath(stateRoot, tupleHash)
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -969,6 +1010,27 @@ func writeWorkKeyRecord(stateRoot, tupleHash string, rec workKeyRecord) error {
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return err
+	}
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+			return rerr
+		} else if ok {
+			state := store.IdempotencyKeyPending
+			if rec.State == workKeyStateDone {
+				state = store.IdempotencyKeyDone
+			}
+			return rt.runs.PutIdempotencyKey(context.Background(), store.IdempotencyKeyRecord{
+				V:             rec.V,
+				Family:        "work",
+				Key:           tupleHash,
+				RequestDigest: rec.RequestDigest,
+				ID:            rec.RunID,
+				State:         state,
+				Result:        json.RawMessage(b),
+				CreatedAt:     rec.AcceptedAt,
+				DoneAt:        rec.DoneAt,
+			})
+		}
 	}
 	return writeAtomicPrivate(workKeyPath(stateRoot, tupleHash), append(b, '\n'))
 }

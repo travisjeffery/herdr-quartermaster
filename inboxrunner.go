@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 const (
@@ -279,6 +281,23 @@ func inboxRunnerStatePath() string { return filepath.Join(stateDir(), "inbox-run
 
 func loadInboxRunnerState() InboxRunnerState {
 	st := InboxRunnerState{Version: 1, Attempts: map[string]InboxRunnerAttempt{}}
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		sst, lerr := rt.ops.LoadInboxRunnerState(context.Background())
+		if lerr == nil {
+			if conv, cerr := storeConvert[InboxRunnerState](sst); cerr == nil {
+				st = conv
+			}
+		}
+		if st.Version == 0 {
+			st.Version = 1
+		}
+		if st.Attempts == nil {
+			st.Attempts = map[string]InboxRunnerAttempt{}
+		}
+		return st
+	} else if err != nil {
+		return st
+	}
 	b, err := os.ReadFile(inboxRunnerStatePath())
 	if err != nil {
 		return st
@@ -302,6 +321,15 @@ func saveInboxRunnerState(st InboxRunnerState) error {
 	}
 	if st.Attempts == nil {
 		st.Attempts = map[string]InboxRunnerAttempt{}
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sst, cerr := storeConvert[store.InboxRunnerState](st)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveInboxRunnerState(context.Background(), sst)
 	}
 	path := inboxRunnerStatePath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

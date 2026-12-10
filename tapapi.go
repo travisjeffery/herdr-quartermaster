@@ -1664,7 +1664,7 @@ func (s *tapServer) handleV1EventsSSE(
 				return
 			}
 		} else {
-			wakeCh := eventLogWakeChan(dir)
+			wakeCh := eventLogWakeChanFor(ctx, dir)
 			select {
 			case <-ctx.Done():
 				return

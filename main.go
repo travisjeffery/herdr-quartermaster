@@ -336,6 +336,7 @@ func run(args []string) error {
 	if isReadOnlyWorkBypass(args) {
 		return runReadOnlyWorkBypass(args)
 	}
+	defer closeRuntimeStores()
 	for _, msg := range migrateDirs() {
 		fmt.Fprintln(os.Stderr, "quartermaster:", msg)
 	}
@@ -347,8 +348,8 @@ func run(args []string) error {
 			cfg = defaultConfig()
 		} else if errors.Is(err, errNoRepo) && len(args) > 0 && (args[0] == "roles" || args[0] == "autoresearch") {
 			// keep cfg so configured [roles.<name>] and [autoresearch] entries still apply
-		} else if errors.Is(err, errNoRepo) && (isWorkInvocation(args) || isFrictionInvocation(args) || isStoreInvocation(args) || isTaskStoreInvocation(args, os.Getenv)) {
-			// keep cfg so configured operator name and [repos] still apply
+		} else if errors.Is(err, errNoRepo) && (isWorkInvocation(args) || isFrictionInvocation(args) || isStoreInvocation(args) || isTaskStoreInvocation(cfg, args, os.Getenv) || isQueryInvocation(args)) {
+			// keep cfg so configured operator name, [store], [repos], and [repo_prefixes] still apply
 		} else if !(errors.Is(err, errNoRepo) && len(args) > 0 && args[0] == "configure") {
 			return err
 		}

@@ -24,6 +24,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Declarative per-bead watches (`quartermaster watch`).
@@ -190,6 +192,38 @@ var watchStoreMu sync.Mutex
 // withWatchStoreLock runs fn while holding an exclusive flock on watches.lock.
 // Never call slow network or subprocess probes inside fn.
 func withWatchStoreLock(fn func(*watchStore) (bool, error)) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.ops.WithWatchesLock(context.Background(), func() error {
+			ws, lerr := rt.ops.LoadWatches(context.Background())
+			if lerr != nil {
+				return lerr
+			}
+			var watches []Watch
+			if len(ws) > 0 {
+				watches, lerr = storeConvert[[]Watch](ws)
+				if lerr != nil {
+					return lerr
+				}
+			} else {
+				watches = []Watch{}
+			}
+			st := &watchStore{Version: watchStoreVersion, Watches: watches}
+			dirty, ferr := fn(st)
+			if ferr != nil {
+				return ferr
+			}
+			if !dirty {
+				return nil
+			}
+			sw, cerr := storeConvert[[]store.Watch](st.Watches)
+			if cerr != nil {
+				return cerr
+			}
+			return rt.ops.SaveWatches(context.Background(), sw)
+		})
+	}
 	watchStoreMu.Lock()
 	defer watchStoreMu.Unlock()
 
@@ -291,6 +325,18 @@ func writeWatchStoreLocked(s *watchStore) error {
 
 // loadWatches returns a snapshot of persisted watches without mutating them.
 func loadWatches() ([]Watch, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		ws, lerr := rt.ops.LoadWatches(context.Background())
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(ws) == 0 {
+			return nil, nil
+		}
+		return storeConvert[[]Watch](ws)
+	}
 	if _, err := os.Stat(watchesPath()); errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}

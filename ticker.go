@@ -20,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 type TickerState struct {
@@ -89,6 +91,19 @@ type tickerHeartbeat struct {
 }
 
 func loadTickerHeartbeat() (tickerHeartbeat, bool) {
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		hb, found, herr := rt.ops.LoadTickerHeartbeat(context.Background())
+		if herr != nil || !found || hb.LastTick.IsZero() {
+			return tickerHeartbeat{}, false
+		}
+		out, cerr := storeConvert[tickerHeartbeat](hb)
+		if cerr != nil || out.LastTick.IsZero() {
+			return tickerHeartbeat{}, false
+		}
+		return out, true
+	} else if err != nil {
+		return tickerHeartbeat{}, false
+	}
 	var hb tickerHeartbeat
 	b, err := os.ReadFile(heartbeatPath())
 	if err != nil || json.Unmarshal(b, &hb) != nil || hb.LastTick.IsZero() {
@@ -98,6 +113,15 @@ func loadTickerHeartbeat() (tickerHeartbeat, bool) {
 }
 
 func saveTickerHeartbeat(lastTick time.Time, iv *Intervals) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		hb, cerr := storeConvert[store.TickerHeartbeat](tickerHeartbeat{LastTick: lastTick, Intervals: iv})
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveTickerHeartbeat(context.Background(), hb)
+	}
 	b, err := json.Marshal(tickerHeartbeat{LastTick: lastTick, Intervals: iv})
 	if err != nil {
 		return err
@@ -112,6 +136,20 @@ func loadVerifyStateInto(st *TickerState) {
 	if st == nil {
 		return
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		vs, verr := rt.verify.Load(context.Background())
+		if verr != nil {
+			return
+		}
+		conv, cerr := storeConvert[verifyState](vs)
+		if cerr == nil {
+			st.Verified = conv.Verified
+			st.VerifyRepos = conv.VerifyRepos
+		}
+		return
+	} else if err != nil {
+		return
+	}
 	b, err := os.ReadFile(verifyStatePath())
 	if err != nil {
 		return
@@ -124,6 +162,18 @@ func loadVerifyStateInto(st *TickerState) {
 }
 
 func saveVerifyState(s TickerState) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		vs, cerr := storeConvert[store.VerifyState](verifyState{
+			Verified:    s.Verified,
+			VerifyRepos: s.VerifyRepos,
+		})
+		if cerr != nil {
+			return cerr
+		}
+		return rt.verify.Save(context.Background(), vs)
+	}
 	b, err := json.Marshal(verifyState{
 		Verified:    s.Verified,
 		VerifyRepos: s.VerifyRepos,
@@ -136,6 +186,23 @@ func saveVerifyState(s TickerState) error {
 
 func loadState() TickerState {
 	s := TickerState{Threads: map[string]Snapshot{}, PRs: map[string]PR{}}
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		st, lerr := rt.ops.LoadTickerState(context.Background())
+		if lerr == nil {
+			if conv, cerr := storeConvert[TickerState](st); cerr == nil {
+				s = conv
+			}
+		}
+		if s.Threads == nil {
+			s.Threads = map[string]Snapshot{}
+		}
+		if s.PRs == nil {
+			s.PRs = map[string]PR{}
+		}
+		return s
+	} else if err != nil {
+		return s
+	}
 	b, err := os.ReadFile(statePath())
 	if err == nil {
 		_ = json.Unmarshal(b, &s)
@@ -178,6 +245,15 @@ func saveCoreState(s TickerState) error {
 	core := s
 	core.Verified = nil
 	core.VerifyRepos = nil
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		st, cerr := storeConvert[store.TickerState](core)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveTickerState(context.Background(), st)
+	}
 	b, err := json.Marshal(core)
 	if err != nil {
 		return err
@@ -217,6 +293,16 @@ func (s *tickerStateStore) invalidate() {
 }
 
 func (s *tickerStateStore) load() TickerState {
+	if pg, err := runtimeStoreIsPostgres(); err == nil && pg {
+		st := loadState()
+		s.hasLegacyVer = len(st.Verified) > 0 || len(st.VerifyRepos) > 0
+		s.lastCore, _ = coreStateBytes(st)
+		s.lastTick = st.LastTick
+		s.lastState = st
+		s.diskSize = 1
+		s.loaded = true
+		return st
+	}
 	fi, err := os.Stat(statePath())
 	if s.loaded && err == nil && fi.ModTime().UnixNano() == s.diskMtimeNS && fi.Size() == s.diskSize {
 		return s.lastState
@@ -254,7 +340,10 @@ func (s *tickerStateStore) save(st TickerState) (wroteState bool, err error) {
 		s.lastCore = curCore
 		s.lastTick = st.LastTick
 		s.lastState = st
-		if fi, statErr := os.Stat(statePath()); statErr == nil {
+		if pg, pgErr := runtimeStoreIsPostgres(); pgErr == nil && pg {
+			s.diskSize = 1
+			s.loaded = true
+		} else if fi, statErr := os.Stat(statePath()); statErr == nil {
 			s.diskMtimeNS = fi.ModTime().UnixNano()
 			s.diskSize = fi.Size()
 			s.loaded = true
@@ -1693,6 +1782,7 @@ func tickerArgs(args string) bool {
 }
 
 func tickerRun(cfg Config) error {
+	defer closeRuntimeStores()
 	if pid := runningPID(); pid != 0 && pid != os.Getpid() {
 		return fmt.Errorf("ticker already running (pid %d)", pid)
 	}
@@ -1769,6 +1859,12 @@ func tickerRun(cfg Config) error {
 				store.invalidate()
 			}
 		}
+		var pgWake <-chan struct{}
+		if rt, ok, err := openRuntimePG(runnerCtx); err == nil && ok {
+			if ln, lerr := rt.tickerListener(); lerr == nil {
+				pgWake, _ = ln.Subscribe(runnerCtx)
+			}
+		}
 		select {
 		case <-sig:
 			logger.Printf("ticker stopping")
@@ -1777,6 +1873,20 @@ func tickerRun(cfg Config) error {
 			runnerWG.Wait()
 			notifyWG.Wait()
 			return nil
+		case <-pgWake:
+			// Brief coalesce so rapid multi-row transactions collapse into one tick.
+			coalesce := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-sig:
+				coalesce.Stop()
+				logger.Printf("ticker stopping")
+				cancelRunner()
+				cancelNotify()
+				runnerWG.Wait()
+				notifyWG.Wait()
+				return nil
+			case <-coalesce.C:
+			}
 		case <-timer.C:
 		}
 	}
@@ -1897,6 +2007,16 @@ func writeEvent(e Event) error {
 	if e.Clears == nil {
 		e.Clears = defaultInboxCondition(e)
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sev, cerr := storeConvert[store.InboxEvent](e)
+		if cerr != nil {
+			return cerr
+		}
+		_, werr := rt.ops.WriteInboxEvent(context.Background(), sev)
+		return werr
+	}
 	if err := os.MkdirAll(inboxDir(), 0o700); err != nil {
 		return err
 	}
@@ -1914,6 +2034,24 @@ type InboxItem struct {
 }
 
 func readInbox() ([]InboxItem, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListInbox(context.Background())
+		if lerr != nil {
+			return nil, lerr
+		}
+		items := make([]InboxItem, 0, len(list))
+		for _, raw := range list {
+			ev, cerr := storeConvert[Event](raw.InboxEvent)
+			if cerr != nil {
+				return nil, cerr
+			}
+			items = append(items, InboxItem{Event: ev, File: raw.ID})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].File < items[j].File })
+		return items, nil
+	}
 	entries, err := os.ReadDir(inboxDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

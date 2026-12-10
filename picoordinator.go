@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -167,6 +168,12 @@ func (t Ticker) nudgePiCoordinator(st *TickerState, coord Agent, now time.Time) 
 }
 
 func coordinatorEventExists(cursor string, at time.Time) bool {
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		found, ferr := rt.inboxEventExists(context.Background(), cursor, at)
+		return ferr == nil && found
+	} else if err != nil {
+		return false
+	}
 	for _, dir := range []string{inboxDir(), filepath.Join(inboxDir(), "done")} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {

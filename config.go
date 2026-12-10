@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
@@ -109,6 +110,14 @@ type Config struct {
 	// Repos are named repositories a bead selects with a repo:<name> label;
 	// Repo is the default.
 	Repos map[string]string `toml:"repos"`
+
+	// RepoPrefixes optionally maps a [repos] key to a short human-context task
+	// ID prefix alias (for example `herdr-quartermaster = "qm"`). Aliases are
+	// normalized to lowercase [a-z0-9-] starting with an ASCII letter [a-z] so
+	// generated task IDs remain valid agent names. Prefixes are human context
+	// only and are never parsed back into repo keys; routing always uses
+	// explicit repo:<key> labels.
+	RepoPrefixes map[string]string `toml:"repo_prefixes"`
 
 	// Schedule is how dispatch picks a host when none is given; only
 	// "manual" (local unless --host or a host: label) exists so far.
@@ -216,6 +225,237 @@ type Config struct {
 	// Authority configures opt-in single-authority wait governance and
 	// separate-custody operator provenance ([authority]). Disabled by default.
 	Authority WaitAuthorityConfig `toml:"authority"`
+
+	// Store selects the persistence backend ([store] backend = "legacy" | "postgres")
+	// and optional dedicated Postgres path/socket overrides. Defaults to "legacy".
+	Store StoreConfig `toml:"store"`
+}
+
+// StoreConfig is [store] in config.toml. Backend defaults to "legacy" when
+// unset; setting backend = "postgres" routes Quartermaster persistence through
+// the dedicated local PostgreSQL cluster created by `quartermaster store init`.
+// QUARTERMASTER_STORE in the environment overrides Backend for one invocation
+// (for example QUARTERMASTER_STORE=legacy during an emergency rollback).
+type StoreConfig struct {
+	Backend   string `toml:"backend"`
+	DataDir   string `toml:"data_dir"`
+	PGData    string `toml:"pgdata"`
+	ConfigDir string `toml:"config_dir"`
+	BackupDir string `toml:"backup_dir"`
+	SocketDir string `toml:"socket_dir"`
+	Database  string `toml:"database"`
+	Port      int    `toml:"port"`
+}
+
+// effectiveBackend returns the configured store backend ("legacy" when unset).
+func (s StoreConfig) effectiveBackend() string {
+	if s.Backend == storeBackendPG {
+		return storeBackendPG
+	}
+	return storeBackendLegacy
+}
+
+// pathFlags converts optional [store] path/connection overrides into the
+// storePathFlags used by store path resolution.
+func (s StoreConfig) pathFlags() storePathFlags {
+	db := strings.TrimSpace(s.Database)
+	if db == "" {
+		db = storeDefaultDatabase
+	}
+	port := s.Port
+	if port <= 0 {
+		port = storeDefaultPort
+	}
+	return storePathFlags{
+		dataDir:   strings.TrimSpace(s.DataDir),
+		pgData:    strings.TrimSpace(s.PGData),
+		configDir: strings.TrimSpace(s.ConfigDir),
+		backupDir: strings.TrimSpace(s.BackupDir),
+		socketDir: strings.TrimSpace(s.SocketDir),
+		database:  db,
+		port:      port,
+	}
+}
+
+// resolvedStoreBackend resolves the active backend with QUARTERMASTER_STORE
+// taking precedence over [store] backend, defaulting to "legacy".
+func (c Config) resolvedStoreBackend(getenv func(string) string) (string, error) {
+	if getenv != nil {
+		if raw := strings.TrimSpace(getenv(storeBackendEnv)); raw != "" {
+			switch v := strings.ToLower(raw); v {
+			case storeBackendLegacy:
+				return storeBackendLegacy, nil
+			case storeBackendPG:
+				return storeBackendPG, nil
+			default:
+				return "", fmt.Errorf("%s=%q: want %q or %q", storeBackendEnv, raw, storeBackendLegacy, storeBackendPG)
+			}
+		}
+	}
+	switch c.Store.Backend {
+	case "", storeBackendLegacy:
+		return storeBackendLegacy, nil
+	case storeBackendPG:
+		return storeBackendPG, nil
+	default:
+		return "", fmt.Errorf("[store] backend=%q: want %q or %q", c.Store.Backend, storeBackendLegacy, storeBackendPG)
+	}
+}
+
+// isPostgresStore reports whether the resolved backend for c is "postgres".
+func (c Config) isPostgresStore(getenv func(string) string) bool {
+	b, err := c.resolvedStoreBackend(getenv)
+	return err == nil && b == storeBackendPG
+}
+
+func validateStoreConfigPath(field, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if strings.TrimSpace(raw) != raw {
+		return "", fmt.Errorf("[store] %s %q must not have surrounding whitespace", field, raw)
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("[store] %s contains NUL byte", field)
+	}
+	expanded := filepath.Clean(expandHome(raw))
+	if !filepath.IsAbs(expanded) {
+		return "", fmt.Errorf("[store] %s %q must be an absolute path or start with ~/", field, raw)
+	}
+	return expanded, nil
+}
+
+func (c *Config) validateStore(md *toml.MetaData) error {
+	if md != nil {
+		for _, k := range md.Undecoded() {
+			if len(k) > 1 && k[0] == "store" {
+				return fmt.Errorf("[store] unknown setting %q", strings.Join(k[1:], "."))
+			}
+		}
+	}
+	switch c.Store.Backend {
+	case "", storeBackendLegacy, storeBackendPG:
+	default:
+		return fmt.Errorf("[store] unknown backend %q (%q or %q)", c.Store.Backend, storeBackendLegacy, storeBackendPG)
+	}
+	var err error
+	if c.Store.DataDir, err = validateStoreConfigPath("data_dir", c.Store.DataDir); err != nil {
+		return err
+	}
+	if c.Store.PGData, err = validateStoreConfigPath("pgdata", c.Store.PGData); err != nil {
+		return err
+	}
+	if c.Store.ConfigDir, err = validateStoreConfigPath("config_dir", c.Store.ConfigDir); err != nil {
+		return err
+	}
+	if c.Store.BackupDir, err = validateStoreConfigPath("backup_dir", c.Store.BackupDir); err != nil {
+		return err
+	}
+	if c.Store.SocketDir, err = validateStoreConfigPath("socket_dir", c.Store.SocketDir); err != nil {
+		return err
+	}
+	if c.Store.Database != "" {
+		if strings.TrimSpace(c.Store.Database) != c.Store.Database || !storeDBNameRE.MatchString(c.Store.Database) {
+			return fmt.Errorf("[store] invalid database %q", c.Store.Database)
+		}
+	}
+	portDefined := md != nil && md.IsDefined("store", "port")
+	if (portDefined || c.Store.Port != 0) && (c.Store.Port < 1 || c.Store.Port > 65535) {
+		return fmt.Errorf("[store] port %d must be between 1 and 65535", c.Store.Port)
+	}
+	if c.Store.SocketDir != "" {
+		port := c.Store.Port
+		if port <= 0 {
+			port = storeDefaultPort
+		}
+		sock := filepath.Join(c.Store.SocketDir, fmt.Sprintf(".s.PGSQL.%d", port))
+		if len(sock) > maxSocketPath {
+			return fmt.Errorf("[store] socket_dir %q yields Unix socket path %q (%d bytes > limit %d)", c.Store.SocketDir, sock, len(sock), maxSocketPath)
+		}
+	}
+	return nil
+}
+
+// validateRepoPrefixes validates and normalizes [repo_prefixes] aliases so
+// every entry targets a configured [repos] key and normalizes to a bounded
+// lowercase [a-z][a-z0-9-]* prefix valid for Herdr agent names.
+func (c *Config) validateRepoPrefixes() error {
+	if len(c.RepoPrefixes) == 0 {
+		return nil
+	}
+	normalized := make(map[string]string, len(c.RepoPrefixes))
+	for _, repoKey := range slices.Sorted(maps.Keys(c.RepoPrefixes)) {
+		raw := c.RepoPrefixes[repoKey]
+		if strings.TrimSpace(repoKey) == "" || strings.TrimSpace(repoKey) != repoKey {
+			return fmt.Errorf("[repo_prefixes] invalid repo key %q", repoKey)
+		}
+		if _, ok := c.Repos[repoKey]; !ok {
+			return fmt.Errorf("[repo_prefixes] unknown repo %q (must match a key in [repos])", repoKey)
+		}
+		if strings.ContainsAny(raw, "\r\n\x00") {
+			return fmt.Errorf("[repo_prefixes] %s alias %q contains invalid control characters", repoKey, raw)
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return fmt.Errorf("[repo_prefixes] %s alias %q must normalize to lowercase [a-z0-9-] starting with an ASCII letter (max %d bytes)", repoKey, raw, store.MaxTaskIDPrefixLen)
+		}
+		if len(trimmed) > store.MaxTaskIDPrefixLen {
+			return fmt.Errorf("[repo_prefixes] %s alias %q exceeds max %d bytes", repoKey, raw, store.MaxTaskIDPrefixLen)
+		}
+		cand := strings.ReplaceAll(strings.ToLower(trimmed), "_", "-")
+		norm := store.NormalizeTaskIDPrefix(trimmed)
+		if norm == "" || cand != norm || len(norm) > store.MaxTaskIDPrefixLen || !herdrNameRE.MatchString(norm) {
+			return fmt.Errorf("[repo_prefixes] %s alias %q must normalize to lowercase [a-z0-9-] starting with an ASCII letter (max %d bytes)", repoKey, raw, store.MaxTaskIDPrefixLen)
+		}
+		normalized[repoKey] = norm
+	}
+	c.RepoPrefixes = normalized
+	return nil
+}
+
+// repoIDPrefix returns the normalized [repo_prefixes] alias for repoKey, or ""
+// when none is configured.
+func (c Config) repoIDPrefix(repoKey string) string {
+	if repoKey == "" || len(c.RepoPrefixes) == 0 {
+		return ""
+	}
+	raw, ok := c.RepoPrefixes[repoKey]
+	if !ok {
+		return ""
+	}
+	norm := store.NormalizeTaskIDPrefix(raw)
+	if norm == "" || len(norm) > store.MaxTaskIDPrefixLen || !herdrNameRE.MatchString(norm) {
+		return ""
+	}
+	return norm
+}
+
+// resolveTaskIDPrefix picks the TaskCreateInput.IDPrefix for task creation:
+//  1. explicit --prefix when non-empty
+//  2. [repo_prefixes] alias for explicit repoKey when set (leaving "" when
+//     unaliased so TaskStore derives from repo:<key> and preserves same-repo
+//     dotted child IDs)
+//  3. when repoKey is empty (primary/default repo), [repo_prefixes] alias for
+//     defaultRepoKey(c), else defaultRepoKey(c), else "" (TaskStore falls back
+//     to "t").
+//
+// Routing never parses this prefix back into a repo key; routing always reads
+// explicit repo:<key> labels.
+func (c Config) resolveTaskIDPrefix(explicitPrefix, repoKey string) string {
+	if strings.TrimSpace(explicitPrefix) != "" {
+		return explicitPrefix
+	}
+	if repoKey != "" {
+		return c.repoIDPrefix(repoKey)
+	}
+	defKey := defaultRepoKey(c)
+	if defKey == "" {
+		return ""
+	}
+	if alias := c.repoIDPrefix(defKey); alias != "" {
+		return alias
+	}
+	return defKey
 }
 
 const (
@@ -2403,6 +2643,12 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateAuthority(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateStore(&md); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateRepoPrefixes(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateDesktop(); err != nil {

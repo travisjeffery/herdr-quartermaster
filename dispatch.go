@@ -17,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // kinds are the agents quartermaster starts, by their Herdr kind, which is
@@ -1732,6 +1734,20 @@ func startLayer2Live(cfg Config, env coordinatorCLIEnv, byName map[string]Agent,
 // (its first prompt, at a startup prompt) is left alone: that prompt sends
 // it to `coordinator status` anyway. It reports whether it queued.
 func notifyHerdrLayer2(cfg Config) (bool, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return false, err
+	} else if ok {
+		msgs, lerr := rt.ops.ListOutbox(context.Background(), localHost)
+		if lerr != nil {
+			return false, lerr
+		}
+		for _, m := range msgs {
+			if m.Agent == cfg.CoordinatorName && m.Kind == "brief" && len(m.Body) > 0 {
+				return false, nil
+			}
+		}
+		return true, queueBrief(cfg.CoordinatorName, layer2Notice)
+	}
 	path := filepath.Join(outboxDir(), cfg.CoordinatorName+".md")
 	if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
 		return false, nil
@@ -2318,6 +2334,20 @@ func outboxDirOn(host string) string {
 func queueBrief(agent, text string) error { return queueBriefOn(localHost, agent, text) }
 
 func queueBriefOn(host, agent, text string) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		h := host
+		if h == "" {
+			h = localHost
+		}
+		return rt.ops.QueueOutbox(context.Background(), store.OutboxMessage{
+			Host:  h,
+			Agent: agent,
+			Kind:  "brief",
+			Body:  text,
+		})
+	}
 	return writeAtomic(filepath.Join(outboxDirOn(host), agent+".md"), []byte(text))
 }
 
@@ -2325,6 +2355,11 @@ func queueBriefOn(host, agent, text string) error {
 // every host (including hosts removed from config). It never removes a host
 // directory or another agent's files.
 func clearQueuedOutbox(agent string) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.ops.ClearOutbox(context.Background(), agent)
+	}
 	dirs := []string{outboxDir()}
 	entries, err := os.ReadDir(outboxDir())
 	if err != nil && !os.IsNotExist(err) {
@@ -2348,6 +2383,12 @@ func clearQueuedOutbox(agent string) error {
 // moveQueuedBrief follows a renamed agent with its queued brief, which is
 // delivered by agent name. A brief already queued under the new name wins.
 func moveQueuedBrief(from, to string) {
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		_ = rt.ops.MoveOutbox(context.Background(), from, to)
+		return
+	} else if err != nil {
+		return
+	}
 	for _, ext := range []string{".md", ".autonomy"} {
 		src, dst := filepath.Join(outboxDir(), from+ext), filepath.Join(outboxDir(), to+ext)
 		if _, err := os.Stat(dst); err == nil {
@@ -2364,6 +2405,33 @@ func moveQueuedBrief(from, to string) {
 // host-qualified when remote.
 func deliverOutbox(cfg Config, h Herdr, agents map[string]Agent, needsMe, relaunch map[string]bool) []string {
 	sent := deliverQueued(h, localHost, agents, needsMe, relaunch)
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		hosts, herr := rt.listOutboxRemoteHosts(context.Background())
+		if herr != nil {
+			return sent
+		}
+		for _, host := range hosts {
+			hc, ok := cfg.host(host)
+			if host == localHost || !ok || !hc.enabled() {
+				continue
+			}
+			hh := cfg.herdrOn(h, host)
+			list, err := hh.Agents()
+			if err != nil {
+				continue
+			}
+			byName := map[string]Agent{}
+			for _, a := range list {
+				byName[a.Name] = a
+			}
+			for _, name := range deliverQueued(hh, host, byName, needsMe, nil) {
+				sent = append(sent, name+onHost(host))
+			}
+		}
+		return sent
+	} else if err != nil {
+		return sent
+	}
 	entries, _ := os.ReadDir(outboxDir())
 	for _, e := range entries {
 		host := e.Name()
@@ -2395,6 +2463,38 @@ func deliverOutbox(cfg Config, h Herdr, agents map[string]Agent, needsMe, relaun
 // the agent is busy with the brief. A worker due a relaunch gets nothing
 // until it has restarted.
 func deliverQueued(h Herdr, host string, agents map[string]Agent, needsMe, relaunch map[string]bool) []string {
+	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+		outboxHost := host
+		if outboxHost == "" {
+			outboxHost = localHost
+		}
+		msgs, lerr := rt.ops.ListOutbox(context.Background(), outboxHost)
+		if lerr != nil {
+			return nil
+		}
+		var sent []string
+		for _, kind := range []string{"brief", "autonomy"} {
+			for _, m := range msgs {
+				if m.Kind != kind || slices.Contains(sent, m.Agent) {
+					continue
+				}
+				a, ok := agents[m.Agent]
+				if !ok || !agentReady(&a) || relaunch[m.Agent] {
+					continue
+				}
+				if kind == "autonomy" && heldNotice(m.Body, needsMe[m.Agent]) {
+					continue
+				}
+				if _, err := promptPiAgent(h, a, m.Body); err == nil {
+					_, _, _ = rt.ops.ConsumeOutbox(context.Background(), outboxHost, m.Agent, kind)
+					sent = append(sent, m.Agent)
+				}
+			}
+		}
+		return sent
+	} else if err != nil {
+		return nil
+	}
 	dir := outboxDirOn(host)
 	entries, err := os.ReadDir(dir)
 	if err != nil {

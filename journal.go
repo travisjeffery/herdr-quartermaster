@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // The journal is the dial's audit trail (docs/design/autonomy-dial.md,
@@ -83,6 +86,15 @@ func journalPath() string { return filepath.Join(stateDir(), "journal.jsonl") }
 // appendJournal adds r as one line. O_APPEND keeps concurrent writers (the
 // ticker and workers' checks) from overwriting each other's lines.
 func appendJournal(r journalRecord) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sr, cerr := storeConvert[store.JournalRecord](r)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.AppendJournal(context.Background(), sr)
+	}
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
@@ -102,6 +114,18 @@ func appendJournal(r journalRecord) error {
 // doesn't parse is skipped rather than failing every check. shortcut: it reads
 // the whole file; rotate it if checks get slow.
 func readJournal(since time.Time) ([]journalRecord, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ReadJournal(context.Background(), since)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(list) == 0 {
+			return nil, nil
+		}
+		return storeConvert[[]journalRecord](list)
+	}
 	f, err := os.Open(journalPath())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

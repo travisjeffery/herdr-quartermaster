@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // The autonomy dial: every bead has a level from 0 to 9, and every action an
@@ -121,8 +124,35 @@ var (
 
 func autonomyStopped() bool {
 	autonomyStopCount.Add(1)
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return true // fail closed when Postgres backend cannot be opened
+	} else if ok {
+		stopped, serr := rt.ops.IsAutonomyStopped(context.Background())
+		if serr != nil {
+			return true // fail closed on store read error
+		}
+		return stopped
+	}
 	_, err := os.Stat(autonomyStopPath())
 	return err == nil
+}
+
+func setAutonomyStopped(stopped bool, now time.Time) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.ops.SetAutonomyStopped(context.Background(), stopped, now)
+	}
+	if !stopped {
+		if err := os.Remove(autonomyStopPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err := os.MkdirAll(stateDir(), 0o755); err != nil {
+		return err
+	}
+	return writeAtomic(autonomyStopPath(), []byte(now.Format(time.RFC3339)+"\n"))
 }
 
 // autonomyState is the dial's state file: the global level when `autonomy
@@ -147,6 +177,18 @@ func autonomyStatePath() string { return filepath.Join(stateDir(), "autonomy.jso
 
 func loadAutonomy() (autonomyState, error) {
 	autonomyLoadCount.Add(1)
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return autonomyState{}, err
+	} else if ok {
+		st, found, lerr := rt.ops.LoadAutonomy(context.Background())
+		if lerr != nil {
+			return autonomyState{}, lerr
+		}
+		if !found {
+			return autonomyState{}, nil
+		}
+		return storeConvert[autonomyState](st)
+	}
 	var s autonomyState
 	b, err := os.ReadFile(autonomyStatePath())
 	if errors.Is(err, fs.ErrNotExist) {
@@ -165,6 +207,15 @@ func loadAutonomy() (autonomyState, error) {
 // ticker expiring a lease while the operator sets a level) lose one write; lock it if
 // that is ever seen.
 func saveAutonomy(s autonomyState) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		st, cerr := storeConvert[store.AutonomyState](s)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveAutonomy(context.Background(), st)
+	}
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -713,15 +764,12 @@ func autonomyCmd(cfg Config, env autonomyEnv, pos []string, o autonomyOpts, w io
 	op := cfg.operatorName()
 	switch pos[0] {
 	case "on":
-		if err := os.Remove(autonomyStopPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := setAutonomyStopped(false, now); err != nil {
 			return err
 		}
 		fmt.Fprintln(w, "autonomy on: beads go ahead up to their level (`quartermaster autonomy level`)")
 	case "off":
-		if err := os.MkdirAll(stateDir(), 0o755); err != nil {
-			return err
-		}
-		if err := writeAtomic(autonomyStopPath(), []byte(now.Format(time.RFC3339)+"\n")); err != nil {
+		if err := setAutonomyStopped(true, now); err != nil {
 			return err
 		}
 		fmt.Fprintf(w, "autonomy off: every bead is capped at level %d, so its worker stops for %s at its next step above it\n", stopCap, op)
@@ -1312,8 +1360,15 @@ func tellWorker(env autonomyEnv, b Bead, notice string) (string, error) {
 		host = localHost
 	}
 	path := noticePath(host, name)
-	if b.Status == StatusOpen {
+	clearNotice := func() {
+		if rt, ok, rerr := openRuntimePG(context.Background()); rerr == nil && ok {
+			_, _, _ = rt.ops.ConsumeOutbox(context.Background(), host, name, "autonomy")
+			return
+		}
 		_ = os.Remove(path)
+	}
+	if b.Status == StatusOpen {
+		clearNotice()
 		return "no worker yet; its brief will carry it", nil
 	}
 	notice = enrichWorkerNotice(env, b, notice)
@@ -1329,14 +1384,27 @@ func tellWorker(env autonomyEnv, b Bead, notice string) (string, error) {
 		if err := env.prompt(host, *a, notice); err != nil {
 			return "", fmt.Errorf("tell %s: %w", name, err)
 		}
-		_ = os.Remove(path)
+		clearNotice()
 		return "told " + name + onHost(host), nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", err
-	}
-	if err := writeAtomic(path, []byte(notice)); err != nil {
-		return "", err
+	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+		return "", rerr
+	} else if ok {
+		if qerr := rt.ops.QueueOutbox(context.Background(), store.OutboxMessage{
+			Host:  host,
+			Agent: name,
+			Kind:  "autonomy",
+			Body:  notice,
+		}); qerr != nil {
+			return "", qerr
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return "", err
+		}
+		if err := writeAtomic(path, []byte(notice)); err != nil {
+			return "", err
+		}
 	}
 	switch {
 	case a == nil:

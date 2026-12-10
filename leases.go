@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Leases are step-scoped holds on a shared resource ("iac:example-stack"),
@@ -165,6 +168,77 @@ func withLeaseLock(dir string, fn func() error) error {
 	return withFlock(dir, filepath.Join(dir, "lock"), fn)
 }
 
+func withLeaseLockFor(resource, dir string, fn func() error) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.ops.WithLeaseLock(context.Background(), resource, fn)
+	}
+	return withLeaseLock(dir, fn)
+}
+
+func readLeaseFor(resource, dir string) (*leaseRecord, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		sl, gerr := rt.ops.GetLease(context.Background(), resource)
+		if gerr != nil || sl == nil {
+			return nil, gerr
+		}
+		l, cerr := storeConvert[leaseRecord](sl)
+		if cerr != nil {
+			return nil, cerr
+		}
+		return &l, nil
+	}
+	return readLease(dir)
+}
+
+func writeLeaseFor(resource, dir string, l leaseRecord) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sl, cerr := storeConvert[store.ResourceLease](l)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveLease(context.Background(), sl)
+	}
+	return writeLease(dir, l)
+}
+
+func readFenceFor(resource, dir string) (int64, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return 0, err
+	} else if ok {
+		return rt.ops.ReadLeaseFence(context.Background(), resource)
+	}
+	return readFence(dir)
+}
+
+func writeFenceFor(resource, dir string, n int64) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.setLeaseFence(context.Background(), resource, n)
+	}
+	return writeFence(dir, n)
+}
+
+func appendLeaseEventFor(resource, dir string, e leaseEvent) error {
+	e.V = qmpVersion
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		se, cerr := storeConvert[store.ResourceLeaseEvent](e)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.AppendLeaseEvent(context.Background(), resource, se)
+	}
+	return appendLeaseEvent(dir, e)
+}
+
 // readLease is dir's lease.json, nil when none was ever written.
 func readLease(dir string) (*leaseRecord, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "lease.json"))
@@ -266,11 +340,11 @@ func emitLeaseEvent(e leaseEvent, text string) {
 func endLeaseLocked(dir string, l *leaseRecord, state, reason string, by *qmpActor, now time.Time) (leaseEvent, error) {
 	ended := now
 	l.State, l.EndReason, l.EndedAt, l.HolderMissingSince = state, reason, &ended, nil
-	if err := writeLease(dir, *l); err != nil {
+	if err := writeLeaseFor(l.Resource, dir, *l); err != nil {
 		return leaseEvent{}, err
 	}
 	e := leaseEvent{At: now, Event: state, Lease: l.ID, Resource: l.Resource, Holder: l.Holder.Bead, Fencing: l.Fencing, Reason: reason, By: by}
-	return e, appendLeaseEvent(dir, e)
+	return e, appendLeaseEventFor(l.Resource, dir, e)
 }
 
 // leaseHeldError is lease_held for l, which holds what the caller asked for.
@@ -323,8 +397,8 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 	res, deduped, err := qmpIdempotent(qmpFamilyLease, req.Key, req, qmpIDLease, now, func(id string) (leaseResult, error) {
 		var res leaseResult
 		var announce []leaseEvent
-		err := withLeaseLock(dir, func() error {
-			cur, err := readLease(dir)
+		err := withLeaseLockFor(req.Resource, dir, func() error {
+			cur, err := readLeaseFor(req.Resource, dir)
 			if err != nil {
 				return err
 			}
@@ -347,7 +421,7 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 				}
 				announce = append(announce, e)
 			}
-			fence, err := readFence(dir)
+			fence, err := readFenceFor(req.Resource, dir)
 			if err != nil {
 				return err
 			}
@@ -365,15 +439,15 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 			}
 			// The fence goes down first: a crash after it skips a token, and
 			// a skipped token still rises.
-			if err := writeFence(dir, l.Fencing); err != nil {
+			if err := writeFenceFor(req.Resource, dir, l.Fencing); err != nil {
 				return err
 			}
-			if err := writeLease(dir, l); err != nil {
+			if err := writeLeaseFor(req.Resource, dir, l); err != nil {
 				return err
 			}
 			exp := l.ExpiresAt
 			e := leaseEvent{At: now, Event: "acquired", Lease: l.ID, Resource: l.Resource, Holder: l.Holder.Bead, Fencing: l.Fencing, ExpiresAt: &exp, By: by}
-			if err := appendLeaseEvent(dir, e); err != nil {
+			if err := appendLeaseEventFor(req.Resource, dir, e); err != nil {
 				return err
 			}
 			announce = append(announce, e)
@@ -427,8 +501,9 @@ func leaseEventText(e leaseEvent) string {
 
 // leaseFound is where findLease found a lease id.
 type leaseFound struct {
-	Dir     string
-	Current *leaseRecord // the resource's lease.json
+	Dir      string
+	Resource string
+	Current  *leaseRecord // the resource's lease.json
 	// Last is the id's last transition, when the id is no longer current.
 	Last *leaseEvent
 }
@@ -436,6 +511,11 @@ type leaseFound struct {
 // findLease finds lease id: as a resource's current lease, or in a
 // resource's history. ok is false when no resource ever had it.
 func findLease(id string) (leaseFound, bool, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return leaseFound{}, false, err
+	} else if ok {
+		return rt.findLease(context.Background(), id)
+	}
 	entries, err := os.ReadDir(leasesDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return leaseFound{}, false, nil
@@ -513,8 +593,14 @@ func releaseLease(id, bead string, by *qmpActor, now time.Time) (leaseResult, er
 	}
 	var res leaseResult
 	var announce *leaseEvent
-	err = withLeaseLock(found.Dir, func() error {
-		cur, err := readLease(found.Dir)
+	foundRes := found.Resource
+	if foundRes == "" && found.Current != nil {
+		foundRes = found.Current.Resource
+	} else if foundRes == "" && found.Last != nil {
+		foundRes = found.Last.Resource
+	}
+	err = withLeaseLockFor(foundRes, found.Dir, func() error {
+		cur, err := readLeaseFor(foundRes, found.Dir)
 		if err != nil {
 			return err
 		}
@@ -585,8 +671,14 @@ func renewLease(id, bead string, ttl time.Duration, by *qmpActor, now time.Time)
 	}
 	var res leaseResult
 	var announce *leaseEvent
-	err = withLeaseLock(found.Dir, func() error {
-		cur, err := readLease(found.Dir)
+	foundRes := found.Resource
+	if foundRes == "" && found.Current != nil {
+		foundRes = found.Current.Resource
+	} else if foundRes == "" && found.Last != nil {
+		foundRes = found.Last.Resource
+	}
+	err = withLeaseLockFor(foundRes, found.Dir, func() error {
+		cur, err := readLeaseFor(foundRes, found.Dir)
 		if err != nil {
 			return err
 		}
@@ -624,12 +716,12 @@ func renewLease(id, bead string, ttl time.Duration, by *qmpActor, now time.Time)
 		if cur.HolderSeenAt == nil && leaseByHolder(by, bead) {
 			cur.HolderSeenAt = &renewed
 		}
-		if err := writeLease(found.Dir, *cur); err != nil {
+		if err := writeLeaseFor(cur.Resource, found.Dir, *cur); err != nil {
 			return err
 		}
 		exp := cur.ExpiresAt
 		e := leaseEvent{At: now, Event: "renewed", Lease: cur.ID, Resource: cur.Resource, Holder: cur.Holder.Bead, Fencing: cur.Fencing, ExpiresAt: &exp, By: by}
-		if err := appendLeaseEvent(found.Dir, e); err != nil {
+		if err := appendLeaseEventFor(cur.Resource, found.Dir, e); err != nil {
 			return err
 		}
 		announce = &e
@@ -648,7 +740,7 @@ func showLease(resource string) (leaseRecord, error) {
 	if err := checkLeaseResource(resource); err != nil {
 		return leaseRecord{}, err
 	}
-	l, err := readLease(leaseDirFor(resource))
+	l, err := readLeaseFor(resource, leaseDirFor(resource))
 	if err != nil {
 		return leaseRecord{}, err
 	}
@@ -660,6 +752,23 @@ func showLease(resource string) (leaseRecord, error) {
 
 // listLeases is every resource's current (or last) lease, by resource.
 func listLeases() ([]leaseRecord, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListLeases(context.Background())
+		if lerr != nil {
+			return nil, lerr
+		}
+		if len(list) == 0 {
+			return nil, nil
+		}
+		out, cerr := storeConvert[[]leaseRecord](list)
+		if cerr != nil {
+			return nil, cerr
+		}
+		slices.SortFunc(out, func(a, b leaseRecord) int { return strings.Compare(a.Resource, b.Resource) })
+		return out, nil
+	}
 	entries, err := os.ReadDir(leasesDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -695,8 +804,14 @@ func init() {
 // workers waiting on them in the same pass. A state directory without
 // leases is not touched.
 func leaseTickHook(t Ticker, p tickPass) error {
-	if _, err := os.Stat(leasesDir()); errors.Is(err, fs.ErrNotExist) {
-		return nil
+	pg, pgErr := runtimeStoreIsPostgres()
+	if pgErr != nil {
+		return pgErr
+	}
+	if !pg {
+		if _, err := os.Stat(leasesDir()); errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 	}
 	env := t.leaseWatchEnv(p.Now)
 	ended, err := reapLeases(p, env.Show)
@@ -789,12 +904,40 @@ func leaseHolderState(p tickPass, bead string, nonClosed map[string]Bead, thread
 // returns the leases it ended. Each decision is re-checked under the
 // resource's lock against the lease it was made for.
 func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, error) {
-	entries, err := os.ReadDir(leasesDir())
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
+	var (
+		candidates []leaseRecord
+		errs       []error
+	)
+	if pg, pgErr := runtimeStoreIsPostgres(); pgErr != nil {
+		return nil, pgErr
+	} else if pg {
+		list, lerr := listLeases()
+		if lerr != nil {
+			return nil, lerr
+		}
+		candidates = list
+	} else {
+		entries, err := os.ReadDir(leasesDir())
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			dir := filepath.Join(leasesDir(), ent.Name())
+			l, rerr := readLease(dir)
+			if rerr != nil {
+				errs = append(errs, rerr)
+				continue
+			}
+			if l != nil && ent.Name() == sha256Hex([]byte(l.Resource)) {
+				candidates = append(candidates, *l)
+			}
+		}
 	}
 	now := p.Now.UTC()
 	nonClosed := make(map[string]Bead, len(p.AllBeads))
@@ -806,20 +949,12 @@ func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, err
 		threads[th.Bead.ID] = th
 	}
 	var ended []leaseRecord
-	var errs []error
-	for _, ent := range entries {
-		if !ent.IsDir() {
+	for i := range candidates {
+		l := &candidates[i]
+		if l.State != leaseHeld {
 			continue
 		}
-		dir := filepath.Join(leasesDir(), ent.Name())
-		l, err := readLease(dir)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if l == nil || l.State != leaseHeld || ent.Name() != sha256Hex([]byte(l.Resource)) {
-			continue
-		}
+		dir := leaseDirFor(l.Resource)
 		state, reason, holder := leaseExpired, "", holderUnknown
 		if !now.Before(l.ExpiresAt) {
 			reason = leaseEndTTL
@@ -837,8 +972,8 @@ func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, err
 			}
 		}
 		var announce *leaseEvent
-		err = withLeaseLock(dir, func() error {
-			cur, err := readLease(dir)
+		err := withLeaseLockFor(l.Resource, dir, func() error {
+			cur, err := readLeaseFor(l.Resource, dir)
 			if err != nil || cur == nil || cur.ID != l.ID || cur.State != leaseHeld || !cur.ExpiresAt.Equal(l.ExpiresAt) {
 				return err // it moved on since it was read
 			}
@@ -868,7 +1003,7 @@ func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, err
 			default:
 				return nil
 			}
-			return writeLease(dir, *cur)
+			return writeLeaseFor(cur.Resource, dir, *cur)
 		})
 		if err != nil {
 			errs = append(errs, err)
@@ -903,7 +1038,7 @@ func evalLeaseWatch(env WatchEnv, w Watch) (watchEvalResult, error) {
 	if p == nil {
 		return watchEvalResult{}, errors.New("missing lease params")
 	}
-	l, err := readLease(leaseDirFor(p.Resource))
+	l, err := readLeaseFor(p.Resource, leaseDirFor(p.Resource))
 	if err != nil {
 		return watchEvalResult{}, err
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,8 @@ import (
 	"text/tabwriter"
 	"time"
 	"unicode"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Non-blocking harness and environment friction reporting:
@@ -331,6 +334,21 @@ func recordFrictionInDir(stateRoot string, in FrictionInput) (FrictionRecord, bo
 		Fingerprint: frictionPatternFingerprint(cat, norm),
 	}
 
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+			return FrictionRecord{}, false, rerr
+		} else if ok {
+			srec, cerr := storeConvert[store.FrictionRecord](rec)
+			if cerr != nil {
+				return FrictionRecord{}, false, cerr
+			}
+			if aerr := rt.friction.AppendRaw(context.Background(), srec); aerr != nil {
+				return FrictionRecord{}, false, aerr
+			}
+			return rec, sumRedacted || detailRedacted || toolRedacted, nil
+		}
+	}
+
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return FrictionRecord{}, false, err
@@ -372,6 +390,20 @@ func appendFrictionJSONL(path string, line []byte) error {
 // Blank, malformed, timeless, or oversized lines are skipped so a damaged line
 // never blocks reading or distillation of valid entries.
 func readFrictionFromDir(stateRoot string, since time.Time) ([]FrictionRecord, error) {
+	if filepath.Clean(stateRoot) == filepath.Clean(stateDir()) {
+		if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
+			return nil, rerr
+		} else if ok {
+			list, lerr := rt.friction.List(context.Background(), store.FrictionFilter{Since: since})
+			if lerr != nil {
+				return nil, lerr
+			}
+			if len(list) == 0 {
+				return nil, nil
+			}
+			return storeConvert[[]FrictionRecord](list)
+		}
+	}
 	f, err := os.Open(frictionPathInDir(stateRoot))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

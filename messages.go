@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/term"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // A message is a relay to one bead's worker: what `tell` sends when it is
@@ -159,6 +162,22 @@ func readMessage(id string) (*messageRecord, error) {
 	if err := checkMessageID(id); err != nil {
 		return nil, err
 	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		sm, found, gerr := rt.ops.GetMessage(context.Background(), id)
+		if gerr != nil {
+			return nil, gerr
+		}
+		if !found {
+			return nil, qmpErr(qmpNotFound, map[string]any{"message": id}, "there is no message %s", id)
+		}
+		m, cerr := storeConvert[messageRecord](sm)
+		if cerr != nil {
+			return nil, cerr
+		}
+		return &m, nil
+	}
 	b, err := os.ReadFile(messagePath(id))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, qmpErr(qmpNotFound, map[string]any{"message": id}, "there is no message %s", id)
@@ -174,6 +193,15 @@ func readMessage(id string) (*messageRecord, error) {
 }
 
 func writeMessage(m messageRecord) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		sm, cerr := storeConvert[store.WorkerMessage](m)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.SaveMessage(context.Background(), sm)
+	}
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -182,6 +210,15 @@ func writeMessage(m messageRecord) error {
 }
 
 func appendMessageEvent(id string, e messageEvent) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		se, cerr := storeConvert[store.WorkerMessageEvent](e)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.ops.AppendMessageEvent(context.Background(), id, se)
+	}
 	return appendPrivateJSONL(messageEventsPath(id), e)
 }
 
@@ -199,6 +236,19 @@ var messageLocks sync.Map
 func withMessageLock(id string, wait bool, fn func() error) error {
 	if err := checkMessageID(id); err != nil {
 		return err
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		unlock, aerr := rt.acquireAdvisoryLock(context.Background(), "message:"+id, !wait, errMessageBusy.Error())
+		if aerr != nil {
+			if errors.Is(aerr, errBusy) {
+				return errMessageBusy
+			}
+			return aerr
+		}
+		defer unlock()
+		return fn()
 	}
 	v, _ := messageLocks.LoadOrStore(id, &sync.Mutex{})
 	mu := v.(*sync.Mutex)
@@ -238,6 +288,31 @@ func withMessageLock(id string, wait bool, fn func() error) error {
 // queuedMessages is every message still queued, oldest first: the order
 // they were sent in, which is the order they are delivered in.
 func queuedMessages() ([]messageRecord, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		list, lerr := rt.ops.ListMessages(context.Background())
+		if lerr != nil {
+			return nil, lerr
+		}
+		var out []messageRecord
+		for _, sm := range list {
+			if sm.State != messageQueued {
+				continue
+			}
+			m, cerr := storeConvert[messageRecord](sm)
+			if cerr == nil {
+				out = append(out, m)
+			}
+		}
+		slices.SortStableFunc(out, func(a, b messageRecord) int {
+			if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+				return c
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
+		return out, nil
+	}
 	entries, err := os.ReadDir(messagesDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

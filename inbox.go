@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -258,6 +259,21 @@ func inboxDoneFiles(files []string) (int, error) {
 	want := make(map[string]bool, len(files))
 	for _, file := range files {
 		want[file] = true
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return 0, err
+	} else if ok {
+		var archiveIDs []string
+		for _, it := range items {
+			if !want[it.File] || headlessOwned(it.Bead) {
+				continue // verifier-owned events require verified outcomes
+			}
+			archiveIDs = append(archiveIDs, it.File)
+		}
+		if len(archiveIDs) == 0 {
+			return 0, nil
+		}
+		return rt.ops.ArchiveInbox(context.Background(), archiveIDs)
 	}
 	n := 0
 	var errs []error

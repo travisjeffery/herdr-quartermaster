@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
@@ -579,6 +581,11 @@ func qmpKeyPath(family, key string) string {
 var qmpKeyLocks sync.Map
 
 func withQMPKeyLock(family, key string, fn func() error) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.withAdvisoryLock(context.Background(), "qmp-key:"+family+":"+key, fn)
+	}
 	path := qmpKeyPath(family, key)
 	m, _ := qmpKeyLocks.LoadOrStore(path, &sync.Mutex{})
 	mu := m.(*sync.Mutex)
@@ -588,6 +595,22 @@ func withQMPKeyLock(family, key string, fn func() error) error {
 }
 
 func readQMPKey(family, key string) (*qmpKeyRecord, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil, err
+	} else if ok {
+		rec, gerr := rt.runs.GetIdempotencyKey(context.Background(), family, key)
+		if gerr != nil {
+			return nil, gerr
+		}
+		if rec == nil {
+			return nil, nil
+		}
+		out, cerr := storeConvert[qmpKeyRecord](rec)
+		if cerr != nil {
+			return nil, cerr
+		}
+		return &out, nil
+	}
 	b, err := os.ReadFile(qmpKeyPath(family, key))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -606,11 +629,29 @@ func readQMPKey(family, key string) (*qmpKeyRecord, error) {
 }
 
 func writeQMPKey(rec qmpKeyRecord) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		srec, cerr := storeConvert[store.IdempotencyKeyRecord](rec)
+		if cerr != nil {
+			return cerr
+		}
+		return rt.runs.PutIdempotencyKey(context.Background(), srec)
+	}
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return err
 	}
 	return writeAtomicPrivate(qmpKeyPath(rec.Family, rec.Key), append(b, '\n'))
+}
+
+func deleteQMPKey(family, key string) error {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return err
+	} else if ok {
+		return rt.runs.DeleteIdempotencyKey(context.Background(), family, key)
+	}
+	return os.Remove(qmpKeyPath(family, key))
 }
 
 // qmpIdempotent runs do at most once per key in family and returns its
@@ -692,7 +733,7 @@ func qmpIdempotent[T any](family, key string, req any, idKind string, now time.T
 		res, derr := do(rec.ID)
 		if derr != nil {
 			if fresh {
-				_ = os.Remove(qmpKeyPath(family, key))
+				_ = deleteQMPKey(family, key)
 			}
 			return derr
 		}

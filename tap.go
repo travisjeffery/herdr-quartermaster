@@ -182,6 +182,11 @@ func parseTapToken(secret []byte, token string, now time.Time) (tapClaims, error
 // spent. Spent nonces are kept only until their link would have expired:
 // past that the expiry check refuses the replay on its own.
 func consumeTapNonce(nonce string, exp time.Time, now time.Time) (bool, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return false, err
+	} else if ok {
+		return rt.ops.ConsumeTapNonce(context.Background(), nonce, exp, now)
+	}
 	if err := rpcPrivateDir(tapDir()); err != nil {
 		return false, err
 	}
