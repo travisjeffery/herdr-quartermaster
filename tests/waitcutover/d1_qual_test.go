@@ -304,6 +304,15 @@ func TestV2AuthQual_D1_Writers(t *testing.T) {
 				t.Fatalf("status=%s helper %q on ordinary task expected 403, got %v", st, helperWriter, perr)
 			}
 		}
+		// SQL-backed storage: raw UPDATE/INSERT into closed outside ApplyWait is
+		// rejected by the storage close gate itself.
+		if probe, ok := store.(qualRawSQLProbe); ok {
+			for attempt, err := range probe.rawSQLCloseAttempts(qualBeadID) {
+				if err == nil {
+					t.Fatalf("status=%s raw SQL close bypass %s succeeded", st, attempt)
+				}
+			}
+		}
 		if !store.Snapshot().Equal(snapBefore) {
 			t.Fatalf("status=%s excluded writers mutated store", st)
 		}
@@ -992,7 +1001,7 @@ func TestV2AuthQual_D1_StandaloneVerifier(t *testing.T) {
 			round2Bundle := "sha256:2222222222222222222222222222222222222222222222222222222222222222"
 			snapR2 := store.Snapshot()
 			snapR2.Beads[qualBeadID].EvidenceBundleDigest = round2Bundle
-			storeR2 := waitauthority.NewMemoryStore(snapR2)
+			storeR2 := newQualStoreFromSnapshot(t, snapR2, t0228)
 			witR2, err := waitauthority.NewInMemoryWitness(snapR2)
 			if err != nil {
 				t.Fatalf("NewInMemoryWitness(R2): %v", err)
@@ -1030,7 +1039,7 @@ func TestV2AuthQual_D1_StandaloneVerifier(t *testing.T) {
 	//     unusable_reason="verdict_expired" (G5a), and 1-byte deliverable mutation refuses!
 	t.Run("freshness_boundary_032759_vs_032800_and_deliverable_mutation", func(t *testing.T) {
 		// Produce a real stored verifier pass via ApplyWait (not seeded!) then reopen/reuse at 03:27:59 vs 03:28:00.
-		buildPassingHistory := func(t *testing.T, checkAt time.Time, mutateDeliverable bool) (*waitauthority.Engine, *waitauthority.MemoryStore) {
+		buildPassingHistory := func(t *testing.T, checkAt time.Time, mutateDeliverable bool) (*waitauthority.Engine, qualStore) {
 			t.Helper()
 			b := universeVBeadQual(qualBeadID, waitauthority.BeadStatusOpen)
 			b.EvidenceBundleDigest = repairedBundle
@@ -1217,12 +1226,14 @@ func TestV2AuthQual_D1_RunSplit(t *testing.T) {
 	// (2) Post-consent: R intact (receipt_count=1), RUN obl-223344556677 suppresses X,
 	//     and recording verified RAN: resolves obl-223344556677 ONLY — X NEVER springs back!
 	t.Run("post_consent_RUN_suppresses_X_and_RAN_never_springs_X_back", func(t *testing.T) {
-		h := newH1QualHarnessWithSeed(t, t1000, newMechACustody(ks), func(s *waitauthority.StateSnapshot) {
-			s.EffectSlots[waitauthority.EffectSlotKey("run-a-db0bcc462b37a6a927fb128447c5c8c2", "slot-merge-1")] = &waitauthority.EffectSlotRecord{
-				SlotID: "slot-merge-1", BeadID: qualBeadID, TargetID: "run-a-db0bcc462b37a6a927fb128447c5c8c2",
-				Kind: "github.pr.merge", Target: h1PRURL, Attempt: 1, State: waitauthority.EffectPlanned,
-				Provenance: waitauthority.EffectProvAuthoritativeV2,
-			}
+		// Planned slot X under receipt R, materialized after R exists (the
+		// normalized store binds every slot to its target and receipt rows).
+		h := newH1QualHarness(t, t1000, newMechACustody(ks))
+		h.rebaseWithPlannedSlot(t, newMechACustody(ks), &waitauthority.EffectSlotRecord{
+			SlotID: "slot-merge-1", BeadID: qualBeadID, BeadIncarnation: 1, TargetID: h.targetID,
+			DecisionID: h.decID, DecisionRev: 1, ReceiptID: h.rcptID,
+			Kind: "github.pr.merge", Target: h1PRURL, Attempt: 1, State: waitauthority.EffectPlanned,
+			Provenance: waitauthority.EffectProvAuthoritativeV2, UseUntil: h.useUntil,
 		})
 		cmdDig := "sha256:21be59917325447596eeedaa57bca3544cfe2598eff80ba9f0595656718da7fc"
 

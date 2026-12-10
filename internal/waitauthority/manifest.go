@@ -597,12 +597,13 @@ func IsBeforeCutoff(now, cutoff time.Time) bool {
 // absolute_use_until_cap (acceptedAt < cap). Exact equality refuses with
 // 410 decision_expired.
 func DeriveEffectUseUntil(acceptedAt time.Time, dl DeadlinesV1, ceilings ...time.Time) (time.Time, *ProtocolError) {
-	acceptedAt = acceptedAt.UTC()
+	acceptedAt = normalizeStoredTime(acceptedAt)
 	if dl.AnswerBy != nil {
 		answerBy, err := ParseRFC3339UTC(*dl.AnswerBy)
 		if err != nil {
 			return time.Time{}, NewError(CodeInvalidRequest, nil, "invalid answer_by: %v", err)
 		}
+		answerBy = normalizeStoredTime(answerBy)
 		if !IsBeforeCutoff(acceptedAt, answerBy) {
 			return time.Time{}, NewError(CodeDecisionExpired, map[string]any{
 				"reason":        "decision_answer_by_reached",
@@ -618,7 +619,7 @@ func DeriveEffectUseUntil(acceptedAt time.Time, dl DeadlinesV1, ceilings ...time
 		useUntil time.Time
 	)
 	clamp := func(t time.Time) {
-		t = t.UTC()
+		t = normalizeStoredTime(t)
 		if !hasBound || t.Before(useUntil) {
 			useUntil = t
 			hasBound = true
@@ -630,6 +631,7 @@ func DeriveEffectUseUntil(acceptedAt time.Time, dl DeadlinesV1, ceilings ...time
 		if err != nil {
 			return time.Time{}, NewError(CodeInvalidRequest, nil, "invalid absolute_use_until_cap: %v", err)
 		}
+		capTime = normalizeStoredTime(capTime)
 		if !IsBeforeCutoff(acceptedAt, capTime) {
 			return time.Time{}, NewError(CodeDecisionExpired, map[string]any{
 				"reason":                 "absolute_use_until_cap_reached",

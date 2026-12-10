@@ -229,7 +229,7 @@ func (e *Engine) closeBeadHelperCleanup(ctx context.Context, req CloseBeadReques
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	var (
 		resp          *CloseBeadResponse
@@ -342,7 +342,7 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	// Phase 3a: Transport auth, operation-socket/remote-device custody, and
 	// provisioning check STRICTLY BEFORE any protected bead/challenge lookup
@@ -891,7 +891,7 @@ func (e *Engine) closeBeadStandaloneVerifier(ctx context.Context, req CloseBeadR
 	if !bounded {
 		return nil, NewStoppedBarrierError()
 	}
-	now = now.UTC()
+	now = normalizeStoredTime(now)
 
 	// Pre-close guard (a): live caller identity & autonomy dial (class 3).
 	if req.WriterKind != "worker" && req.WriterKind != "coordinator" {
@@ -983,6 +983,8 @@ func (e *Engine) closeBeadStandaloneVerifier(ctx context.Context, req CloseBeadR
 			return outErr
 		}
 		in := *req.CandidateVerdict
+		in.EvaluatedAt = normalizeStoredTime(in.EvaluatedAt)
+		in.FreshnessUntil = normalizeStoredTime(in.FreshnessUntil)
 
 		// Repair linkage when prior failure exists.
 		var priorFailedBundle *string

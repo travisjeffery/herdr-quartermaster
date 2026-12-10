@@ -19,7 +19,7 @@ const (
 
 type h1QualHarness struct {
 	engine   *waitauthority.Engine
-	store    *waitauthority.MemoryStore
+	store    qualStore
 	witness  *waitauthority.InMemoryWitness
 	clock    *waitauthority.FixedClock
 	consumer *waitconsumer.Consumer
@@ -112,6 +112,29 @@ func newH1QualHarnessWithSeed(t *testing.T, baseNow time.Time, custody waitautho
 		rcptID:   rcpt.ReceiptID,
 		useUntil: rcpt.UseUntil.UTC(),
 	}
+}
+
+// rebaseWithPlannedSlot writes a planned (not yet admitted) effect slot
+// directly into storage, then re-anchors a fresh witness and engine at the
+// resulting state, mirroring a slot planned out-of-band before admission.
+func (h *h1QualHarness) rebaseWithPlannedSlot(t *testing.T, custody waitauthority.CustodyConfig, slot *waitauthority.EffectSlotRecord) {
+	t.Helper()
+	if err := h.store.RunTx(context.Background(), func(tx waitauthority.StoreTx) error {
+		tx.PutEffectSlot(slot)
+		return nil
+	}); err != nil {
+		t.Fatalf("plant effect slot: %v", err)
+	}
+	snap := h.store.Snapshot()
+	witness, err := waitauthority.NewInMemoryWitness(snap)
+	if err != nil {
+		t.Fatalf("NewInMemoryWitness(rebase): %v", err)
+	}
+	eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{Custody: custody}, h.store, witness, h.clock)
+	if err != nil {
+		t.Fatalf("NewEngine(rebase): %v", err)
+	}
+	h.engine, h.witness, h.consumer = eng, witness, waitconsumer.NewConsumer(eng, 1, h.clock)
 }
 
 func (h *h1QualHarness) mergeManifest(childID, slotID, intentKey string, attempt int) waitconsumer.EffectManifest {

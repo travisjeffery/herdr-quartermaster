@@ -262,9 +262,11 @@ func (m *MemoryStore) RunTx(_ context.Context, fn func(tx StoreTx) error) error 
 
 // MemTx implements StoreTx over a cloned working StateSnapshot.
 type MemTx struct {
-	state    *StateSnapshot
-	prevRoot string
-	lookups  int64
+	state           *StateSnapshot
+	prevRoot        string
+	lookups         int64
+	replayedCommits []WitnessCommitRecord
+	preSealHook     func(ctx context.Context, snap *StateSnapshot) error
 }
 
 // NewMemTx wraps an already-cloned working StateSnapshot (used by SQL stores
@@ -285,6 +287,36 @@ func (t *MemTx) Snapshot() *StateSnapshot   { return t.state.Clone() }
 func (t *MemTx) PrevStateRoot() string      { return t.prevRoot }
 func (t *MemTx) ReplaceSnapshot(s *StateSnapshot) {
 	t.state = s.Clone()
+}
+
+// SetReplayedCommits records the validated witness redo entries replayed inside
+// this transaction during H2 restore continuity so SQL backends can apply each
+// committed transition and reconstruct a gap-free commit log atomically.
+func (t *MemTx) SetReplayedCommits(commits []WitnessCommitRecord) {
+	t.replayedCommits = append([]WitnessCommitRecord(nil), commits...)
+}
+
+// ReplayedCommits returns a copy of the witness redo entries recorded for this tx.
+func (t *MemTx) ReplayedCommits() []WitnessCommitRecord {
+	if len(t.replayedCommits) == 0 {
+		return nil
+	}
+	return append([]WitnessCommitRecord(nil), t.replayedCommits...)
+}
+
+// SetPreSealHook registers an optional storage-staging callback invoked by
+// Engine.sealTxWithWitness after CommitPos advances and BEFORE Witness.AppendCommit.
+// Returning an error aborts the transaction cleanly before sealing the witness.
+func (t *MemTx) SetPreSealHook(fn func(ctx context.Context, snap *StateSnapshot) error) {
+	t.preSealHook = fn
+}
+
+// RunPreSeal invokes the registered pre-seal storage staging hook, if any.
+func (t *MemTx) RunPreSeal(ctx context.Context) error {
+	if t.preSealHook == nil {
+		return nil
+	}
+	return t.preSealHook(ctx, t.Snapshot())
 }
 
 func (t *MemTx) GetBead(beadID string) (*BeadRecord, bool) {
