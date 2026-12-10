@@ -1,0 +1,391 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/importer"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/legacy"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+)
+
+func TestStoreImportCLIValidation(t *testing.T) {
+	t.Run("help lists import and export-legacy", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := storeCmd(storeOpsEnv{Stdout: &out, Stderr: &bytes.Buffer{}}, []string{"help"}); err != nil {
+			t.Fatalf("store help: %v", err)
+		}
+		text := out.String()
+		for _, want := range []string{"quartermaster store import", "quartermaster store export-legacy"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("store help missing %q", want)
+			}
+		}
+	})
+
+	t.Run("import rejects --dry-run with --verify-only", func(t *testing.T) {
+		err := storeCmd(storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}},
+			[]string{"import", "--dry-run", "--verify-only"})
+		if err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+			t.Fatalf("expected mutually exclusive error, got %v", err)
+		}
+	})
+
+	t.Run("export-legacy requires --out and rejects --all with --since", func(t *testing.T) {
+		if err := storeCmd(storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}},
+			[]string{"export-legacy"}); err == nil || !strings.Contains(err.Error(), "--out") {
+			t.Fatalf("expected --out required error, got %v", err)
+		}
+		if err := storeCmd(storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}},
+			[]string{"export-legacy", "--out", t.TempDir(), "--all", "--since", "2026-01-01T00:00:00Z"}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+			t.Fatalf("expected mutually exclusive error, got %v", err)
+		}
+	})
+}
+
+func TestStoreImportDoltServerReaderMock(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	t0 := now.Add(-time.Hour)
+	snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+		InstallationID:    "qm-mock-dolt",
+		HistoryLineage:    "lin-mock-dolt",
+		Epoch:             1,
+		Mode:              waitauthority.AuthorityGradeAuthoritativeV2,
+		MinVersion:        1,
+		FenceTerm:         2,
+		CommitPos:         1,
+		Barrier:           waitauthority.BarrierActive,
+		ContinuityProved:  true,
+		LastTimeHighWater: now,
+	})
+	snap.Beads["demo-1"] = &waitauthority.BeadRecord{
+		BeadID:      "demo-1",
+		Kind:        waitauthority.BeadKindTask,
+		Incarnation: 1,
+		Status:      waitauthority.BeadStatusOpen,
+	}
+	snapRaw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := waitauthority.ComputeStateRoot(snap)
+
+	f := func(s string) mysqlField { return mysqlField{valid: true, val: s} }
+	nullF := mysqlField{}
+
+	srv := startFakeMySQLServer(t, "mysql_native_password", "", true, func(q string) ([]string, [][]mysqlField, string) {
+		switch {
+		case strings.Contains(q, "dolt_hashof"):
+			return []string{"h"}, [][]mysqlField{{f("abc123head")}}, ""
+		case strings.HasPrefix(q, "SHOW COLUMNS FROM issues"):
+			cols := []string{"id", "title", "notes", "description", "design", "acceptance_criteria",
+				"created_at", "status", "priority", "issue_type", "assignee", "updated_at",
+				"closed_at", "close_reason", "defer_until", "pinned", "ephemeral", "is_template"}
+			rows := make([][]mysqlField, len(cols))
+			for i, c := range cols {
+				rows[i] = []mysqlField{f(c)}
+			}
+			return []string{"Field"}, rows, ""
+		case strings.Contains(q, "FROM issues ORDER BY id"):
+			return []string{"id", "title", "notes", "description", "design", "acceptance_criteria",
+					"created_at", "status", "priority", "issue_type", "assignee", "updated_at",
+					"closed_at", "close_reason", "defer_until", "pinned", "ephemeral", "is_template"},
+				[][]mysqlField{
+					{
+						f("demo-1"), f("First"), f("note-a\nnote-b"), f("desc"), f("design-1"), f("acc-1"),
+						f(t0.Format("2006-01-02 15:04:05")), f("open"), f("1"), f("task"), f("alice"),
+						f(now.Format("2006-01-02 15:04:05")), nullF, f(""), nullF, f("0"), f("0"), f("0"),
+					},
+					{
+						f("demo-2"), f("Closed"), f(""), f(""), f(""), f(""),
+						f(t0.Format("2006-01-02 15:04:05")), f("closed"), f("2"), f("bug"), f(""),
+						f(now.Format("2006-01-02 15:04:05")), f(now.Format("2006-01-02 15:04:05")), f("done"),
+						nullF, f("0"), f("0"), f("0"),
+					},
+				}, ""
+		case strings.Contains(q, "FROM labels"):
+			return []string{"issue_id", "label"}, [][]mysqlField{{f("demo-1"), f("repo:core")}}, ""
+		case strings.Contains(q, "FROM dependencies"):
+			return []string{"issue_id", "type", "d1", "d2", "d3"}, [][]mysqlField{
+				{f("demo-1"), f("blocks"), f("demo-2"), f(""), f("")},
+				{f("demo-1"), f("related"), f(""), f(""), f("external:org/repo#9")},
+			}, ""
+		case strings.Contains(q, "FROM ready_issues"):
+			return []string{"id"}, [][]mysqlField{{f("demo-1")}}, ""
+		case strings.Contains(q, "FROM config"):
+			return []string{"key", "value"}, [][]mysqlField{{f("kv.memory.prefs"), f("use postgres")}}, ""
+		case strings.Contains(q, "SHOW TABLES LIKE 'wait_authority_state'"):
+			return []string{"t"}, [][]mysqlField{{f("wait_authority_state")}}, ""
+		case strings.Contains(q, "FROM wait_authority_state"):
+			return []string{"installation_id", "state_json"}, [][]mysqlField{{f("qm-mock-dolt"), f(string(snapRaw))}}, ""
+		case strings.Contains(q, "SHOW TABLES LIKE 'wait_authority_commits'"):
+			return []string{"t"}, [][]mysqlField{{f("wait_authority_commits")}}, ""
+		case strings.Contains(q, "FROM wait_authority_commits"):
+			return []string{"installation_id", "commit_pos", "fence_term", "state_root", "committed_at"}, [][]mysqlField{
+				{f("qm-mock-dolt"), f("0"), f("1"), f("sha256:gen"), f(t0.Format(time.RFC3339))},
+				{f("qm-mock-dolt"), f("1"), f("2"), f(root), f(now.Format(time.RFC3339))},
+			}, ""
+		default:
+			return nil, nil, "unexpected query: " + q
+		}
+	})
+
+	beadsDir := t.TempDir()
+	metaJSON := `{"backend":"dolt","dolt_mode":"server","dolt_database":"demo","dolt_server_host":"127.0.0.1","dolt_server_port":` + strconv.Itoa(srv.port()) + `,"dolt_server_user":"root"}`
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(metaJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	r := buildLegacyBeadsReader(ctx, beadsDir, false)
+	fp, err := r.Fingerprint(ctx)
+	if err != nil {
+		t.Fatalf("Fingerprint: %v", err)
+	}
+	if fp.DoltHead != "abc123head" || fp.Digest == "" {
+		t.Fatalf("unexpected fingerprint: %+v", fp)
+	}
+	data, err := r.Read(ctx)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if data.BackendMode != "dolt-server" || len(data.Tasks) != 2 || !slices.Equal(data.ReadyIDs, []string{"demo-1"}) {
+		t.Fatalf("unexpected Dolt server data: mode=%q tasks=%d ready=%v", data.BackendMode, len(data.Tasks), data.ReadyIDs)
+	}
+	if data.Tasks[0].Design != "design-1" || data.Tasks[0].AcceptanceCriteria != "acc-1" || len(data.Tasks[0].Dependencies) != 2 {
+		t.Fatalf("unexpected task[0]: %+v", data.Tasks[0])
+	}
+	if len(data.Memories) != 1 || data.Memories[0].Key != "prefs" || data.Memories[0].Value != "use postgres" {
+		t.Fatalf("unexpected memories: %+v", data.Memories)
+	}
+	if data.Authority == nil || data.Authority.Snapshot == nil || len(data.Authority.Commits) != 2 {
+		t.Fatalf("unexpected authority data: %+v", data.Authority)
+	}
+	if got := waitauthority.ComputeStateRoot(data.Authority.Snapshot); got != root {
+		t.Fatalf("authority snapshot root = %s, want %s", got, root)
+	}
+}
+
+func TestStoreImportAndExportLegacyEndToEndCLI(t *testing.T) {
+	// One shared ephemeral dedicated Postgres cluster initialized via real `storeInit` + `startPG`.
+	fx := newEphemeralStoreFixture(t)
+	env := storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	initRes, err := storeInit(env, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit: %v", err)
+	}
+	fx.startPG(t)
+
+	// Build an isolated legacy snapshot directory (beadsDir + stateDir) and stub `bd`
+	// so the CLI exercises `BDBeadsReader` (`bd --readonly`) end-to-end without
+	// touching any live host .beads/ or state directory.
+	snapRoot := t.TempDir()
+	beadsDir := filepath.Join(snapRoot, "beads")
+	stateDir := filepath.Join(snapRoot, "state")
+	binDir := filepath.Join(snapRoot, "bin")
+	for _, d := range []string{beadsDir, stateDir, binDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "last-touched"), []byte("1730000001\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"embedded"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	t0 := now.Add(-30 * time.Minute)
+	tasksJSON, err := json.Marshal([]store.Task{
+		{
+			ID: "cli-1", Title: "Ready CLI task", Notes: "n1\nn2",
+			Status: store.StatusOpen, Priority: 1, Type: "task", Labels: []string{"repo:cli"},
+			CreatedAt: t0, UpdatedAt: t0,
+		},
+		{
+			ID: "cli-2", Title: "Closed legacy CLI task", Status: store.StatusClosed,
+			Priority: 2, Type: "bug", CloseReason: "shipped", CreatedAt: t0, UpdatedAt: t0,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyJSON, err := json.Marshal([]store.Task{
+		{ID: "cli-1", Title: "Ready CLI task", Status: store.StatusOpen, Priority: 1, CreatedAt: t0, UpdatedAt: t0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	memJSON := `[{"key":"cli.mem","value":"hello"}]`
+
+	if err := os.WriteFile(filepath.Join(snapRoot, "tasks.json"), tasksJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapRoot, "ready.json"), readyJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapRoot, "memories.json"), []byte(memJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake `bd` enforcing --readonly and returning the fixture JSONs.
+	bdStub := "#!/usr/bin/env bash\n" +
+		"set -euo pipefail\n" +
+		"if [[ \"${1:-}\" != \"--readonly\" ]]; then echo \"expected --readonly\" >&2; exit 2; fi\n" +
+		"shift\n" +
+		"case \"${1:-}\" in\n" +
+		"  list) cat " + strconv.Quote(filepath.Join(snapRoot, "tasks.json")) + " ;;\n" +
+		"  ready) cat " + strconv.Quote(filepath.Join(snapRoot, "ready.json")) + " ;;\n" +
+		"  memories) cat " + strconv.Quote(filepath.Join(snapRoot, "memories.json")) + " ;;\n" +
+		"  *) echo \"unexpected bd subcommand: $*\" >&2; exit 2 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(bdStub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Populate legacy stateDir with events, autonomy (global "" scope), friction, and D9 tap/secret.
+	ctx := context.Background()
+	leg, err := legacy.Open(legacy.Config{StateDir: stateDir, Now: func() time.Time { return t0 }})
+	if err != nil {
+		t.Fatalf("legacy.Open: %v", err)
+	}
+	if _, err := leg.Events().Append(ctx, store.ProtocolEvent{
+		Kind: store.EventKindRunCreated, Audience: []string{"desk"}, Subject: store.EventSubject{Bead: "cli-1"}, Text: "cli evt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lv := 4
+	if err := leg.Ops().SaveAutonomy(ctx, store.AutonomyState{
+		Level:  &lv,
+		Leases: map[string]store.AutonomyLease{"": {Level: 5, Until: now.Add(time.Hour)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stateDir, "tap"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "tap", "secret"), []byte("cli-tap-secret-stays-local"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = leg.Close()
+
+	commonArgs := []string{
+		"--data-dir", fx.flags.dataDir,
+		"--config-dir", fx.flags.configDir,
+		"--backup-dir", fx.flags.backupDir,
+		"--socket-dir", fx.flags.socketDir,
+		"--database", fx.flags.database,
+		"--port", strconv.Itoa(fx.flags.port),
+	}
+
+	// 1. CLI `store import --dry-run --json` on freshly `store init`'d (unmigrated) cluster.
+	var dryBuf bytes.Buffer
+	dryArgs := append([]string{"import", "--dry-run", "--from-beads", beadsDir, "--from-state", stateDir, "--from-snapshot", "--json"}, commonArgs...)
+	if err := storeCmd(storeOpsEnv{Stdout: &dryBuf, Stderr: &bytes.Buffer{}}, dryArgs); err != nil {
+		t.Fatalf("store import --dry-run failed: %v\nout: %s", err, dryBuf.String())
+	}
+	var dryRep importer.ImportReport
+	if err := json.Unmarshal(dryBuf.Bytes(), &dryRep); err != nil {
+		t.Fatalf("parse dry-run JSON: %v\nraw: %s", err, dryBuf.String())
+	}
+	if !dryRep.OK || !dryRep.Verified || dryRep.Committed || dryRep.Mode != "dry-run" || !dryRep.ReadyTasksParity || !dryRep.KeyHygiene.OK {
+		t.Fatalf("unexpected dry-run report: %+v", dryRep)
+	}
+	if dryRep.InstallationID != initRes.InstallationID {
+		t.Fatalf("dry-run installation_id = %q, want %q", dryRep.InstallationID, initRes.InstallationID)
+	}
+	// Confirm zero schema persisted after dry-run on freshly init'd DB.
+	checkOut := strings.TrimSpace(fx.execSQL(t, "SELECT CASE WHEN to_regclass('qm_core.tasks') IS NULL THEN 'clean' ELSE 'leaked' END;"))
+	if !strings.Contains(checkOut, "clean") {
+		t.Fatalf("dry-run leaked schema into live DB: %s", checkOut)
+	}
+
+	// 2. CLI `store import --json` (auto-migrates + imports atomically + records store_import_runs).
+	var impBuf bytes.Buffer
+	impArgs := append([]string{"import", "--from-beads", beadsDir, "--from-state", stateDir, "--from-snapshot", "--json"}, commonArgs...)
+	if err := storeCmd(storeOpsEnv{Stdout: &impBuf, Stderr: &bytes.Buffer{}}, impArgs); err != nil {
+		t.Fatalf("store import failed: %v\nout: %s", err, impBuf.String())
+	}
+	var impRep importer.ImportReport
+	if err := json.Unmarshal(impBuf.Bytes(), &impRep); err != nil {
+		t.Fatalf("parse import JSON: %v", err)
+	}
+	if !impRep.OK || !impRep.Verified || !impRep.Committed || impRep.Mode != "import" || impRep.TableCounts["tasks"] != 2 {
+		t.Fatalf("unexpected import report: %+v", impRep)
+	}
+
+	// 3. CLI `store import --verify-only --json`.
+	var verBuf bytes.Buffer
+	verArgs := append([]string{"import", "--verify-only", "--from-beads", beadsDir, "--from-state", stateDir, "--json"}, commonArgs...)
+	if err := storeCmd(storeOpsEnv{Stdout: &verBuf, Stderr: &bytes.Buffer{}}, verArgs); err != nil {
+		t.Fatalf("store import --verify-only failed: %v\nout: %s", err, verBuf.String())
+	}
+	var verRep importer.ImportReport
+	if err := json.Unmarshal(verBuf.Bytes(), &verRep); err != nil {
+		t.Fatalf("parse verify-only JSON: %v", err)
+	}
+	if !verRep.OK || !verRep.Verified || verRep.Committed || verRep.Mode != "verify-only" {
+		t.Fatalf("unexpected verify-only report: %+v", verRep)
+	}
+
+	// 4. Write a post-cutover task, note, and memory, then run `store export-legacy --out <dir> --json`.
+	time.Sleep(10 * time.Millisecond)
+	appDB, err := postgres.Open(ctx, postgres.Config{
+		SocketDir:              fx.paths.SocketDir,
+		Port:                   fx.paths.Port,
+		Database:               fx.paths.Database,
+		Role:                   postgres.RoleApp,
+		ExpectedInstallationID: initRes.InstallationID,
+		ExpectedPGData:         fx.paths.PGData,
+	})
+	if err != nil {
+		t.Fatalf("open qm_app: %v", err)
+	}
+	defer appDB.Close()
+
+	ts, err := postgres.NewTaskStore(appDB, postgres.TaskStoreOptions{Actor: "cli-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	postTask, err := ts.Create(ctx, store.TaskCreateInput{Title: "Post-cutover CLI task", Priority: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.AddNote(ctx, postTask.ID, "cli-test", "post-cutover note"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.RememberMemory(ctx, "post.cli", "exported cleanly", "cli-test"); err != nil {
+		t.Fatal(err)
+	}
+
+	exportDir := filepath.Join(t.TempDir(), "legacy-export")
+	var expBuf bytes.Buffer
+	expArgs := append([]string{"export-legacy", "--out", exportDir, "--json"}, commonArgs...)
+	if err := storeCmd(storeOpsEnv{Stdout: &expBuf, Stderr: &bytes.Buffer{}}, expArgs); err != nil {
+		t.Fatalf("store export-legacy failed: %v\nout: %s", err, expBuf.String())
+	}
+	var expRep importer.ExportReport
+	if err := json.Unmarshal(expBuf.Bytes(), &expRep); err != nil {
+		t.Fatalf("parse export-legacy JSON: %v", err)
+	}
+	if !expRep.OK || expRep.SinceSource != "latest_import_run" || expRep.TaskCount != 1 || expRep.NoteCount != 1 || expRep.MemoryCount != 1 {
+		t.Fatalf("unexpected export-legacy report: %+v", expRep)
+	}
+	for _, name := range []string{"tasks.jsonl", "notes.jsonl", "memories.jsonl", "replay.sh", "manifest.json"} {
+		if _, err := os.Stat(filepath.Join(exportDir, name)); err != nil {
+			t.Errorf("missing export file %s: %v", name, err)
+		}
+	}
+}

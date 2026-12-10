@@ -86,7 +86,7 @@ var (
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "store",
-		Usage: "init|doctor|backup|restore-verify|install|uninstall|serve ...   manage the dedicated PostgreSQL store (quartermaster store help)",
+		Usage: "init|doctor|backup|restore-verify|import|export-legacy|install|uninstall|serve ...   manage the dedicated PostgreSQL store (quartermaster store help)",
 		Run:   func(env commandEnv, args []string) error { return storeCmd(liveStoreOpsEnv(env), args) },
 	})
 }
@@ -101,6 +101,8 @@ const storeUsage = `usage:
   quartermaster store doctor [options] [--require-identity] [--json]
   quartermaster store backup [options] [--tag NAME] [--user ROLE] [--no-health] [--json]
   quartermaster store restore-verify [options] [--file PATH] [--offline] [--no-health] [--json]
+  quartermaster store import [options] [--from-beads DIR] [--from-state DIR] [--from-snapshot] [--dry-run|--verify-only] [--json]
+  quartermaster store export-legacy [options] --out DIR [--since RFC3339|--all] [--json]
   quartermaster store install [options] [--no-start] [--json]
   quartermaster store uninstall [options] [--json]
   quartermaster store serve [options] [--postgres-bin PATH]
@@ -855,6 +857,10 @@ func storeCmd(e storeOpsEnv, args []string) error {
 		return storeBackupCmd(e, rest)
 	case "restore-verify":
 		return storeRestoreVerifyCmd(e, rest)
+	case "import":
+		return storeImportCmd(e, rest)
+	case "export-legacy":
+		return storeExportLegacyCmd(e, rest)
 	case "install":
 		return storeInstallCmd(e, rest)
 	case "uninstall":
@@ -862,7 +868,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "serve":
 		return storeServeCmd(e, rest)
 	default:
-		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, restore-verify, install, uninstall, serve, help)", sub)
+		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, restore-verify, import, export-legacy, install, uninstall, serve, help)", sub)
 	}
 }
 
