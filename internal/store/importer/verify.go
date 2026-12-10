@@ -613,20 +613,21 @@ func verifyPlanInTx(ctx context.Context, tx pgx.Tx, plan *importPlan, rep *Impor
 			}
 		}
 		if targetSeq := plan.targetEventSeq(); targetSeq > 0 {
-			var lastVal int64
-			var isCalled bool
-			if err := tx.QueryRow(ctx, `SELECT last_value, is_called FROM qm_core.events_seq_seq`).Scan(&lastVal, &isCalled); err != nil {
-				// Fallback via pg_get_serial_sequence if sequence name differs.
-				var seqName string
-				if serr := tx.QueryRow(ctx, `SELECT pg_get_serial_sequence('qm_core.events', 'seq')`).Scan(&seqName); serr != nil || seqName == "" {
-					failures = append(failures, fmt.Sprintf("tier3 events sequence lookup failed: %v", err))
-				} else if qerr := tx.QueryRow(ctx, `SELECT last_value, is_called FROM `+seqName).Scan(&lastVal, &isCalled); qerr != nil {
-					failures = append(failures, fmt.Sprintf("tier3 events sequence read failed: %v", qerr))
-				} else if !isCalled || lastVal < targetSeq {
-					failures = append(failures, fmt.Sprintf("tier3 events sequence last_value=%d (called=%v) < target_seq=%d", lastVal, isCalled, targetSeq))
+			var lastVal *int64
+			err := tx.QueryRow(ctx, `
+				SELECT s.last_value
+				FROM pg_sequences s
+				JOIN pg_namespace n ON n.nspname = s.schemaname
+				JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = s.sequencename
+				WHERE c.oid = pg_get_serial_sequence('qm_core.events', 'seq')::regclass`).Scan(&lastVal)
+			if err != nil {
+				failures = append(failures, fmt.Sprintf("tier3 events sequence read failed: %v", err))
+			} else if lastVal == nil || *lastVal < targetSeq {
+				got := int64(0)
+				if lastVal != nil {
+					got = *lastVal
 				}
-			} else if !isCalled || lastVal < targetSeq {
-				failures = append(failures, fmt.Sprintf("tier3 events sequence last_value=%d (called=%v) < target_seq=%d", lastVal, isCalled, targetSeq))
+				failures = append(failures, fmt.Sprintf("tier3 events sequence last_value=%d (called=%v) < target_seq=%d", got, lastVal != nil, targetSeq))
 			}
 		}
 	}

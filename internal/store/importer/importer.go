@@ -117,11 +117,13 @@ func Import(ctx context.Context, db *postgres.DB, opts Options) (ImportReport, e
 	}
 
 	// 6. Build deterministic normalized import plan.
-	// In --verify-only mode without an explicit clock override, align the plan
-	// normalization timestamp with the latest verified import run's started_at so
-	// legacy closed beads normalized during import produce identical state roots.
+	// In --verify-only mode, align the plan normalization timestamp with the
+	// latest verified import run's started_at so legacy closed beads and records
+	// whose missing timestamps were defaulted during import produce identical
+	// state roots and canonical hashes even when --verify-only runs later under
+	// a live wall clock.
 	planNow := startedAt
-	if opts.VerifyOnly && opts.Now == nil {
+	if opts.VerifyOnly {
 		var prevStarted time.Time
 		if qerr := db.Pool().QueryRow(ctx, `
 			SELECT started_at FROM qm_core.store_import_runs
@@ -1011,18 +1013,6 @@ func bumpStoreIdentityTx(ctx context.Context, tx pgx.Tx, p *importPlan) (int64, 
 	if p.ExplicitHistoryLineage != "" && existingLineage != p.ExplicitHistoryLineage {
 		return 0, "", "", fmt.Errorf("%w: existing qm_core.store_identity history_lineage=%q conflicts with requested %q",
 			store.ErrConflict, existingLineage, p.ExplicitHistoryLineage)
-	}
-	if p.AuthSnapshot != nil {
-		authID := strings.TrimSpace(p.AuthSnapshot.Meta.InstallationID)
-		authLin := strings.TrimSpace(p.AuthSnapshot.Meta.HistoryLineage)
-		if authID != "" && existingID != authID {
-			return 0, "", "", fmt.Errorf("%w: existing qm_core.store_identity installation_id=%q conflicts with wait_authority snapshot %q",
-				store.ErrConflict, existingID, authID)
-		}
-		if authLin != "" && existingLineage != authLin {
-			return 0, "", "", fmt.Errorf("%w: existing qm_core.store_identity history_lineage=%q conflicts with wait_authority snapshot %q",
-				store.ErrConflict, existingLineage, authLin)
-		}
 	}
 	nextEpoch := existingEpoch + 1
 	if _, err := tx.Exec(ctx, `UPDATE qm_core.store_identity SET schema_epoch = $1 WHERE id = 1`, nextEpoch); err != nil {

@@ -215,21 +215,12 @@ func buildImportPlan(beads BeadsData, state StateData, opts Options, now time.Ti
 		p.StateRoot = waitauthority.ComputeStateRoot(authSnap)
 	}
 
-	// 2. Resolve InstallationID and HistoryLineage (fail closed on explicit vs authority conflict).
+	// 2. Resolve qm_core.store_identity InstallationID and HistoryLineage.
+	// Cluster identity (store_identity / cluster.json / database comment) is
+	// distinct from legacy WaitAuthority installation_id (qm_auth.installations),
+	// which is preserved verbatim from authSnap.Meta.
 	p.ExplicitInstallationID = strings.TrimSpace(opts.InstallationID)
 	p.ExplicitHistoryLineage = strings.TrimSpace(opts.HistoryLineage)
-	if authSnap != nil {
-		authID := strings.TrimSpace(authSnap.Meta.InstallationID)
-		authLin := strings.TrimSpace(authSnap.Meta.HistoryLineage)
-		if p.ExplicitInstallationID != "" && authID != "" && p.ExplicitInstallationID != authID {
-			return nil, fmt.Errorf("%w: requested installation_id %q conflicts with wait_authority snapshot %q",
-				store.ErrConflict, p.ExplicitInstallationID, authID)
-		}
-		if p.ExplicitHistoryLineage != "" && authLin != "" && p.ExplicitHistoryLineage != authLin {
-			return nil, fmt.Errorf("%w: requested history_lineage %q conflicts with wait_authority snapshot %q",
-				store.ErrConflict, p.ExplicitHistoryLineage, authLin)
-		}
-	}
 	p.InstallationID = p.ExplicitInstallationID
 	if p.InstallationID == "" && authSnap != nil {
 		p.InstallationID = strings.TrimSpace(authSnap.Meta.InstallationID)
@@ -890,6 +881,19 @@ func (p *importPlan) planOperational(state StateData) error {
 		if !p.TaskSet[rl.Bead] {
 			p.addDangling("qm_core.review_loops", rl.Bead, "task_id", rl.Bead, "skipped_missing_task")
 			continue
+		}
+		if rl.State == "" && rl.CurrentRound == 0 && len(rl.Rounds) == 0 {
+			// Legacy review-loops/<id>.json files persisted before round 1 to
+			// record an automated-gate skip or initial head notification have an
+			// empty state, which violates qm_core.review_loops_state_check.
+			p.addDangling("qm_core.review_loops", rl.Bead, "state", "", "skipped_stateless_marker")
+			continue
+		}
+		switch rl.State {
+		case store.ReviewStatePending, store.ReviewStateCanMerge, store.ReviewStateChangesRequested, store.ReviewStateEscalated:
+		default:
+			return fmt.Errorf("%w: review loop %s has invalid state %q (current_round=%d, rounds=%d)",
+				store.ErrCorrupt, rl.Bead, rl.State, rl.CurrentRound, len(rl.Rounds))
 		}
 		if rl.ReviewerBead != "" && !p.TaskSet[rl.ReviewerBead] {
 			p.addDangling("qm_core.review_loops", rl.Bead, "reviewer_task_id", rl.ReviewerBead, "nulled_fk")

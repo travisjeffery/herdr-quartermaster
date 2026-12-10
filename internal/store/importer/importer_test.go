@@ -1944,52 +1944,58 @@ func TestImportStoreIdentityConflictFailsClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("authority snapshot installation_id disagrees with existing store_identity", func(t *testing.T) {
-		seedIdentity(t, "qm-existing", "lin-existing", 1)
-		r := makeAuthReader("qm-auth-other", "lin-existing")
-		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+	t.Run("distinct wait_authority installation_id preserved independently from cluster store_identity", func(t *testing.T) {
+		seedIdentity(t, "qm-cluster-init", "lin-cluster-init", 1)
+		r := makeAuthReader("qm-legacy-witness", "lin-legacy-witness")
+		rep, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
 			FromBeads:      r.beadsDir,
 			FromState:      t.TempDir(),
 			FromSnapshot:   true,
+			InstallationID: "qm-cluster-init",
+			HistoryLineage: "lin-cluster-init",
 			ExpectedPGData: testCluster.pgData,
 			BeadsReader:    r,
 			Now:            func() time.Time { return now },
 		})
-		if !errors.Is(err, store.ErrConflict) {
-			t.Fatalf("err = %v, want store.ErrConflict", err)
+		if err != nil || !rep.Committed || !rep.Verified || !rep.StateRootParity {
+			t.Fatalf("distinct cluster vs authority identity import failed: err=%v rep=%+v", err, rep)
+		}
+		if rep.InstallationID != "qm-cluster-init" || rep.HistoryLineage != "lin-cluster-init" || rep.SchemaEpoch != 2 {
+			t.Fatalf("unexpected store_identity in report: %+v", rep)
+		}
+		var authInstID, authLineage string
+		if err := testCluster.adminDB.Pool().QueryRow(ctx, `SELECT installation_id, history_lineage FROM qm_auth.installations`).Scan(&authInstID, &authLineage); err != nil {
+			t.Fatalf("read qm_auth.installations: %v", err)
+		}
+		if authInstID != "qm-legacy-witness" || authLineage != "lin-legacy-witness" {
+			t.Fatalf("qm_auth.installations = (%q, %q), want (qm-legacy-witness, lin-legacy-witness)", authInstID, authLineage)
 		}
 	})
 
-	t.Run("authority snapshot history_lineage disagrees with existing store_identity", func(t *testing.T) {
-		seedIdentity(t, "qm-existing", "lin-existing", 1)
-		r := makeAuthReader("qm-existing", "lin-auth-other")
-		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
-			FromBeads:      r.beadsDir,
-			FromState:      t.TempDir(),
-			FromSnapshot:   true,
-			ExpectedPGData: testCluster.pgData,
-			BeadsReader:    r,
-			Now:            func() time.Time { return now },
-		})
-		if !errors.Is(err, store.ErrConflict) {
-			t.Fatalf("err = %v, want store.ErrConflict", err)
-		}
-	})
-
-	t.Run("explicit option disagrees with authority snapshot on empty store_identity", func(t *testing.T) {
+	t.Run("fresh empty store_identity with explicit cluster ID preserves distinct wait_authority installation_id", func(t *testing.T) {
 		testCluster.reset(t)
-		r := makeAuthReader("qm-auth", "lin-auth")
-		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+		r := makeAuthReader("qm-legacy-witness", "lin-legacy-witness")
+		rep, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
 			FromBeads:      r.beadsDir,
 			FromState:      t.TempDir(),
 			FromSnapshot:   true,
-			InstallationID: "qm-opt-other",
+			InstallationID: "qm-cluster-random",
 			ExpectedPGData: testCluster.pgData,
 			BeadsReader:    r,
 			Now:            func() time.Time { return now },
 		})
-		if !errors.Is(err, store.ErrConflict) {
-			t.Fatalf("err = %v, want store.ErrConflict", err)
+		if err != nil || !rep.Committed || !rep.Verified || !rep.StateRootParity {
+			t.Fatalf("import with store-init cluster ID + distinct authority ID failed: err=%v rep=%+v", err, rep)
+		}
+		if rep.InstallationID != "qm-cluster-random" {
+			t.Fatalf("rep.InstallationID = %q, want qm-cluster-random", rep.InstallationID)
+		}
+		var authInstID string
+		if err := testCluster.adminDB.Pool().QueryRow(ctx, `SELECT installation_id FROM qm_auth.installations`).Scan(&authInstID); err != nil {
+			t.Fatal(err)
+		}
+		if authInstID != "qm-legacy-witness" {
+			t.Fatalf("qm_auth.installations.installation_id = %q, want qm-legacy-witness", authInstID)
 		}
 	})
 
@@ -2134,7 +2140,9 @@ func TestExportLegacyReplayOrderingAndFlagEscaping(t *testing.T) {
 				('z-blocker', 'Blocker task', 'open', 1, 'task', NULL, now(), now()),
 				('a-dependent', 'Dependent task', 'open', 2, 'task', NULL, now(), now());
 			INSERT INTO qm_core.task_dependencies (task_id, depends_on_task_id, dep_type, created_at)
-			VALUES ('a-dependent', 'z-blocker', 'blocks', now());
+			VALUES
+				('a-dependent', 'z-blocker', 'blocks', now()),
+				('a-child', 'z-parent', 'parent-child', now());
 			INSERT INTO qm_core.task_notes (task_id, seq, actor, body, created_at)
 			VALUES ('a-child', 1, 'worker', '- leading dash note --help', now());
 		END
@@ -2148,7 +2156,7 @@ func TestExportLegacyReplayOrderingAndFlagEscaping(t *testing.T) {
 		All:    true,
 		Now:    func() time.Time { return now },
 	})
-	if err != nil || !expRep.OK || expRep.TaskCount != 4 || expRep.DepCount != 1 || expRep.NoteCount != 1 {
+	if err != nil || !expRep.OK || expRep.TaskCount != 4 || expRep.DepCount != 2 || expRep.NoteCount != 1 {
 		t.Fatalf("ExportLegacy failed: err=%v rep=%+v", err, expRep)
 	}
 
@@ -2168,6 +2176,9 @@ func TestExportLegacyReplayOrderingAndFlagEscaping(t *testing.T) {
 	}
 	if idxDepTask < 0 || idxBlocker < 0 || idxDepAdd < 0 || idxDepAdd <= idxDepTask || idxDepAdd <= idxBlocker {
 		t.Fatalf("replay.sh must emit bd dep add in second pass after all tasks exist:\n%s", replayStr)
+	}
+	if strings.Contains(replayStr, "bd dep add a-child z-parent") {
+		t.Fatalf("replay.sh should deduplicate parent-child dep already passed via --parent:\n%s", replayStr)
 	}
 	if !strings.Contains(replayStr, "bd note a-child -- '- leading dash note --help'") {
 		t.Fatalf("replay.sh must emit '--' before note body:\n%s", replayStr)
@@ -2387,4 +2398,247 @@ func TestImportKeyPermissionsAbsoluteDoltDataDirAndStandaloneNonEmptyChecks(t *t
 			t.Fatalf("pre-populated autonomy_config err = %v, want ErrTargetNotEmpty naming qm_core.autonomy_config", err)
 		}
 	})
+}
+
+func TestImportStatelessLegacyReviewLoopMarkers(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("skips gate-skipped and notified-only empty-state markers cleanly", func(t *testing.T) {
+		testCluster.reset(t)
+		stateDir := t.TempDir()
+		rlDir := filepath.Join(stateDir, "review-loops")
+		if err := os.MkdirAll(rlDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sha1 := strings.Repeat("a", 40)
+		sha2 := strings.Repeat("b", 40)
+		sha3 := strings.Repeat("c", 40)
+
+		writeLoop := func(st store.ReviewLoopState) {
+			raw, err := json.Marshal(st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(rlDir, st.Bead+".json"), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 1. Empty-state marker from automated PR review gate skip (before any round starts).
+		writeLoop(store.ReviewLoopState{
+			Version:         store.ReviewLoopSchemaVersion,
+			Bead:            "task-gate-skip",
+			MaxRounds:       3,
+			State:           "",
+			CurrentRound:    0,
+			SkippedHeadSHA:  sha1,
+			SkippedGate:     "automated-check-green",
+			NotifiedHeadSHA: sha1,
+			UpdatedAt:       now,
+		})
+		// 2. Empty-state marker from initial head notification (before round 1).
+		writeLoop(store.ReviewLoopState{
+			Version:         store.ReviewLoopSchemaVersion,
+			Bead:            "task-notified-only",
+			MaxRounds:       3,
+			State:           "",
+			CurrentRound:    0,
+			NotifiedHeadSHA: sha2,
+			UpdatedAt:       now,
+		})
+		// 3. Normal active review loop that must be imported.
+		writeLoop(store.ReviewLoopState{
+			Version:      store.ReviewLoopSchemaVersion,
+			Bead:         "task-active-loop",
+			MaxRounds:    3,
+			State:        store.ReviewStatePending,
+			CurrentRound: 1,
+			LastHeadSHA:  sha3,
+			UpdatedAt:    now,
+			Rounds: []store.ReviewRound{
+				{Round: 1, HeadSHA: sha3, RequestedAt: now},
+			},
+		})
+
+		reader := &fixtureBeadsReader{
+			beadsDir: t.TempDir(),
+			data: importer.BeadsData{
+				BackendMode: "fixture",
+				Tasks: []store.Task{
+					{ID: "task-gate-skip", Title: "Gate skip", Status: store.StatusInProgress, Priority: 2, Type: "task", CreatedAt: now, UpdatedAt: now},
+					{ID: "task-notified-only", Title: "Notified only", Status: store.StatusInProgress, Priority: 2, Type: "task", CreatedAt: now, UpdatedAt: now},
+					{ID: "task-active-loop", Title: "Active loop", Status: store.StatusInProgress, Priority: 1, Type: "task", CreatedAt: now, UpdatedAt: now},
+				},
+			},
+		}
+
+		rep, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromBeads:      reader.beadsDir,
+			FromState:      stateDir,
+			FromSnapshot:   true,
+			InstallationID: testCluster.installationID,
+			ExpectedPGData: testCluster.pgData,
+			BeadsReader:    reader,
+			Now:            func() time.Time { return now },
+		})
+		if err != nil || !rep.OK || !rep.Verified || !rep.Committed {
+			t.Fatalf("import with stateless review-loop markers failed: err=%v rep=%+v", err, rep)
+		}
+		if rep.TableCounts["review_loops"] != 1 || rep.TableCounts["review_rounds"] != 1 {
+			t.Fatalf("review_loops=%d review_rounds=%d, want 1 and 1", rep.TableCounts["review_loops"], rep.TableCounts["review_rounds"])
+		}
+		var skipped []string
+		for _, d := range rep.DanglingReferences {
+			if d.Table == "qm_core.review_loops" && d.Disposition == "skipped_stateless_marker" {
+				skipped = append(skipped, d.RecordID)
+			}
+		}
+		if !slices.Equal(skipped, []string{"task-gate-skip", "task-notified-only"}) {
+			t.Fatalf("skipped_stateless_marker records = %v, want [task-gate-skip task-notified-only]", skipped)
+		}
+
+		// Verify --verify-only also passes cleanly.
+		vrep, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromBeads:      reader.beadsDir,
+			FromState:      stateDir,
+			VerifyOnly:     true,
+			InstallationID: testCluster.installationID,
+			ExpectedPGData: testCluster.pgData,
+			BeadsReader:    reader,
+		})
+		if err != nil || !vrep.OK || !vrep.Verified {
+			t.Fatalf("verify-only failed: err=%v rep=%+v", err, vrep)
+		}
+	})
+
+	t.Run("rejects corrupted review loop with invalid non-empty state", func(t *testing.T) {
+		testCluster.reset(t)
+		stateDir := t.TempDir()
+		rlDir := filepath.Join(stateDir, "review-loops")
+		if err := os.MkdirAll(rlDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(store.ReviewLoopState{
+			Version: store.ReviewLoopSchemaVersion,
+			Bead:    "task-bad",
+			State:   "bogus_state",
+		})
+		if err := os.WriteFile(filepath.Join(rlDir, "task-bad.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reader := &fixtureBeadsReader{
+			beadsDir: t.TempDir(),
+			data: importer.BeadsData{
+				BackendMode: "fixture",
+				Tasks:       []store.Task{{ID: "task-bad", Title: "Bad", Status: store.StatusOpen, Priority: 2, Type: "task", CreatedAt: now, UpdatedAt: now}},
+			},
+		}
+		_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+			FromBeads:      reader.beadsDir,
+			FromState:      stateDir,
+			FromSnapshot:   true,
+			InstallationID: testCluster.installationID,
+			ExpectedPGData: testCluster.pgData,
+			BeadsReader:    reader,
+			Now:            func() time.Time { return now },
+		})
+		if !errors.Is(err, store.ErrCorrupt) {
+			t.Fatalf("corrupted review loop state err = %v, want store.ErrCorrupt", err)
+		}
+	})
+}
+
+func TestImportStateFingerprintIgnoresNonImportedLocalDiskPaths(t *testing.T) {
+	testCluster.reset(t)
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	stateDir := t.TempDir()
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(stateDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Imported legacy operational files.
+	writeFile("friction.jsonl", `{"version":1,"at":"2026-06-01T12:00:00Z","category":"env","summary":"kept"}`+"\n")
+	writeFile("coordinator/exec/decisions/d1.json", `{"version":1,"id":"d1","kind":"route","summary":"keep"}`)
+
+	// Non-imported local-disk runtime/workspace paths that live outside Postgres.
+	nonImported := []string{
+		"roles/worker-1/workspace.txt",
+		"rpc/call-1.json",
+		"shims/gh",
+		"pi/session.jsonl",
+		"bin/helper",
+		"handoffs/h1.md",
+		"autoresearch/run-1.json",
+		"iac/plan.json",
+		"board.json",
+		"digest.md",
+		"coordinator/scratch.txt",
+		"coordinator/exec/other.json",
+	}
+	for _, rel := range nonImported {
+		writeFile(rel, "v1-"+rel)
+	}
+
+	fp1, err := importer.CaptureStateFingerprint(stateDir)
+	if err != nil {
+		t.Fatalf("CaptureStateFingerprint 1: %v", err)
+	}
+	gotPaths := make([]string, 0, len(fp1.Files))
+	for _, fd := range fp1.Files {
+		gotPaths = append(gotPaths, fd.RelPath)
+	}
+	wantPaths := []string{"coordinator/exec/decisions/d1.json", "friction.jsonl"}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("fingerprinted paths = %v, want %v", gotPaths, wantPaths)
+	}
+
+	// Mutating every non-imported local-disk path must NOT change the fingerprint
+	// and must NOT abort an import or --verify-only with ErrSourceMutated.
+	for _, rel := range nonImported {
+		writeFile(rel, "v2-mutated-"+rel)
+	}
+	fp2, err := importer.CaptureStateFingerprint(stateDir)
+	if err != nil {
+		t.Fatalf("CaptureStateFingerprint 2: %v", err)
+	}
+	if fp1.Digest != fp2.Digest {
+		t.Fatalf("non-imported local-disk writes changed state fingerprint: %s != %s", fp1.Digest, fp2.Digest)
+	}
+
+	rep, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+		FromState:      stateDir,
+		FromSnapshot:   true,
+		InstallationID: testCluster.installationID,
+		ExpectedPGData: testCluster.pgData,
+		Now:            func() time.Time { return now },
+		BeforeCommitHook: func(context.Context) error {
+			writeFile("rpc/live-call.json", `{"ok":true}`)
+			writeFile("pi/live.jsonl", `{"ev":"tick"}`+"\n")
+			writeFile("roles/worker-1/workspace.txt", "live-edit")
+			writeFile("board.json", `{"updated":true}`)
+			return nil
+		},
+	})
+	if err != nil || !rep.OK || !rep.Verified || !rep.Committed {
+		t.Fatalf("import failed after non-imported local-disk writes: err=%v rep=%+v", err, rep)
+	}
+
+	// Mutating an imported path (coordinator/exec/decisions) MUST still alter the fingerprint.
+	writeFile("coordinator/exec/decisions/d1.json", `{"version":1,"id":"d1","kind":"route","summary":"changed"}`)
+	fp3, err := importer.CaptureStateFingerprint(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp3.Digest == fp2.Digest {
+		t.Fatalf("imported coordinator/exec/decisions mutation was not detected")
+	}
 }

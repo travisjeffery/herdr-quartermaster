@@ -25,6 +25,7 @@ import (
 // ============================================================================
 
 func storeImportCmd(e storeOpsEnv, args []string) error {
+	explicitNow := e.Now
 	e = e.withDefaults()
 	fs := flag.NewFlagSet("store import", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -101,7 +102,7 @@ func storeImportCmd(e storeOpsEnv, args []string) error {
 		HistoryLineage: strings.TrimSpace(*lineageFlag),
 		ExpectedPGData: paths.PGData,
 		BeadsReader:    reader,
-		Now:            e.Now,
+		Now:            explicitNow,
 	}
 
 	rep, err := importer.Import(e.Ctx, db, opts)
@@ -166,6 +167,7 @@ func writeStoreImportHuman(w io.Writer, rep importer.ImportReport) {
 // ============================================================================
 
 func storeExportLegacyCmd(e storeOpsEnv, args []string) error {
+	explicitNow := e.Now
 	e = e.withDefaults()
 	fs := flag.NewFlagSet("store export-legacy", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -219,7 +221,7 @@ func storeExportLegacyCmd(e storeOpsEnv, args []string) error {
 		OutDir: strings.TrimSpace(*outDir),
 		Since:  since,
 		All:    *allFlag,
-		Now:    e.Now,
+		Now:    explicitNow,
 	})
 	if err != nil {
 		return emitStoreImportError(e.Stdout, *asJSON, err)

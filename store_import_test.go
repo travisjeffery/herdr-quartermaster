@@ -610,3 +610,195 @@ func TestStoreImportDoltServerReaderPropagatesAllQueryErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreImportCLIWithStoreInitAndWaitAuthorityVerifyOnly(t *testing.T) {
+	// Exercise the real `store init` cluster lifecycle (random qm-<24hex> in
+	// cluster.json + database comment) importing from a server-mode Dolt carrying
+	// an independent wait_authority_state installation_id AND a legacy closed bead
+	// lacking ClosedAt, then certifying with CLI `--verify-only` at a different
+	// wall-clock time (e.Now == nil -> aligns planNow with store_import_runs.started_at).
+	fx := newEphemeralStoreFixture(t)
+	initRes, err := storeInit(storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit: %v", err)
+	}
+	fx.startPG(t)
+
+	importTime := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Hour)
+	t0 := importTime.Add(-30 * time.Minute)
+	const (
+		legacyAuthID      = "qm-legacy-witness-42"
+		legacyAuthLineage = "lin-legacy-witness-42"
+	)
+	if legacyAuthID == initRes.InstallationID {
+		t.Fatal("test invariant: legacy authority installation_id must differ from store init cluster ID")
+	}
+
+	snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+		InstallationID:    legacyAuthID,
+		HistoryLineage:    legacyAuthLineage,
+		Epoch:             2,
+		Mode:              waitauthority.AuthorityGradeAuthoritativeV2,
+		MinVersion:        1,
+		FenceTerm:         5,
+		CommitPos:         1,
+		Barrier:           waitauthority.BarrierActive,
+		ContinuityProved:  true,
+		LastTimeHighWater: t0,
+	})
+	snap.Beads["auth-open"] = &waitauthority.BeadRecord{
+		BeadID:      "auth-open",
+		Kind:        waitauthority.BeadKindTask,
+		Incarnation: 1,
+		Status:      waitauthority.BeadStatusOpen,
+	}
+	// Legacy closed bead missing ClosedAt and CloseProof: NormalizeLegacyClosedForImport
+	// stamps ClosedAt = planNow, so CLI --verify-only MUST align planNow to
+	// store_import_runs.started_at rather than the current wall clock.
+	snap.Beads["auth-closed-no-ts"] = &waitauthority.BeadRecord{
+		BeadID:      "auth-closed-no-ts",
+		Kind:        waitauthority.BeadKindTask,
+		Incarnation: 1,
+		Status:      waitauthority.BeadStatusClosed,
+	}
+	snapRaw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preNormRoot := waitauthority.ComputeStateRoot(snap)
+
+	f := func(s string) mysqlField { return mysqlField{valid: true, val: s} }
+	nullF := mysqlField{}
+
+	srv := startFakeMySQLServer(t, "mysql_native_password", "", true, func(q string) ([]string, [][]mysqlField, string) {
+		switch {
+		case strings.Contains(q, "dolt_hashof"):
+			return []string{"h"}, [][]mysqlField{{f("head-auth-cli-1")}}, ""
+		case strings.Contains(q, "SHOW VARIABLES") && strings.Contains(q, "_working"):
+			return []string{"Variable_name", "Value"}, [][]mysqlField{{f("demo_working"), f("work-auth-cli-1")}}, ""
+		case strings.HasPrefix(q, "SHOW COLUMNS FROM issues"):
+			cols := []string{"id", "title", "notes", "description", "design", "acceptance_criteria",
+				"created_at", "status", "priority", "issue_type", "assignee", "updated_at",
+				"closed_at", "close_reason", "defer_until", "pinned", "ephemeral", "is_template"}
+			rows := make([][]mysqlField, len(cols))
+			for i, c := range cols {
+				rows[i] = []mysqlField{f(c)}
+			}
+			return []string{"Field"}, rows, ""
+		case strings.Contains(q, "FROM issues ORDER BY id"):
+			return []string{"id", "title", "notes", "description", "design", "acceptance_criteria",
+					"created_at", "status", "priority", "issue_type", "assignee", "updated_at",
+					"closed_at", "close_reason", "defer_until", "pinned", "ephemeral", "is_template"},
+				[][]mysqlField{
+					{
+						f("auth-open"), f("Open auth task"), f(""), f(""), f(""), f(""),
+						f(t0.Format("2006-01-02 15:04:05")), f("open"), f("1"), f("task"), f(""),
+						f(t0.Format("2006-01-02 15:04:05")), nullF, f(""), nullF, f("0"), f("0"), f("0"),
+					},
+					{
+						f("auth-closed-no-ts"), f("Legacy closed missing ClosedAt"), f(""), f(""), f(""), f(""),
+						f(t0.Format("2006-01-02 15:04:05")), f("closed"), f("2"), f("task"), f(""),
+						f(t0.Format("2006-01-02 15:04:05")), nullF, f("legacy done"), nullF, f("0"), f("0"), f("0"),
+					},
+				}, ""
+		case strings.Contains(q, "FROM labels"):
+			return []string{"issue_id", "label"}, nil, ""
+		case strings.Contains(q, "FROM dependencies"):
+			return []string{"issue_id", "type", "d1", "d2", "d3"}, nil, ""
+		case strings.Contains(q, "FROM ready_issues"):
+			return []string{"id"}, [][]mysqlField{{f("auth-open")}}, ""
+		case strings.Contains(q, "FROM config"):
+			return []string{"key", "value"}, [][]mysqlField{{f("kv.memory.auth"), f("preserved")}}, ""
+		case strings.Contains(q, "SHOW TABLES LIKE 'wait_authority_state'"):
+			return []string{"t"}, [][]mysqlField{{f("wait_authority_state")}}, ""
+		case strings.Contains(q, "FROM wait_authority_state"):
+			return []string{"installation_id", "state_json"}, [][]mysqlField{{f(legacyAuthID), f(string(snapRaw))}}, ""
+		case strings.Contains(q, "SHOW TABLES LIKE 'wait_authority_commits'"):
+			return []string{"t"}, [][]mysqlField{{f("wait_authority_commits")}}, ""
+		case strings.Contains(q, "FROM wait_authority_commits"):
+			return []string{"installation_id", "commit_pos", "fence_term", "state_root", "committed_at"}, [][]mysqlField{
+				{f(legacyAuthID), f("0"), f("1"), f("sha256:gen"), f(t0.Add(-time.Hour).Format(time.RFC3339))},
+				{f(legacyAuthID), f("1"), f("5"), f(preNormRoot), f(t0.Format(time.RFC3339))},
+			}, ""
+		default:
+			return nil, nil, "unexpected query: " + q
+		}
+	})
+
+	beadsDir := t.TempDir()
+	stateDir := t.TempDir()
+	metaJSON := `{"backend":"dolt","dolt_mode":"server","dolt_database":"demo","dolt_server_host":"127.0.0.1","dolt_server_port":` + strconv.Itoa(srv.port()) + `,"dolt_server_user":"root"}`
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(metaJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	commonArgs := []string{
+		"--data-dir", fx.flags.dataDir,
+		"--config-dir", fx.flags.configDir,
+		"--backup-dir", fx.flags.backupDir,
+		"--socket-dir", fx.flags.socketDir,
+		"--database", fx.flags.database,
+		"--port", strconv.Itoa(fx.flags.port),
+	}
+
+	// 1. CLI `store import --dry-run --json` with NO --installation-id flag must succeed
+	// even though cluster.json has storeInit's random ID and Dolt has legacyAuthID.
+	var dryBuf bytes.Buffer
+	if err := storeCmd(storeOpsEnv{Stdout: &dryBuf, Stderr: &bytes.Buffer{}, Now: func() time.Time { return importTime }},
+		append([]string{"import", "--dry-run", "--from-beads", beadsDir, "--from-state", stateDir, "--from-snapshot", "--json"}, commonArgs...)); err != nil {
+		t.Fatalf("store import --dry-run failed: %v\nout: %s", err, dryBuf.String())
+	}
+	var dryRep importer.ImportReport
+	if err := json.Unmarshal(dryBuf.Bytes(), &dryRep); err != nil {
+		t.Fatalf("parse dry-run JSON: %v", err)
+	}
+	if !dryRep.OK || !dryRep.Verified || dryRep.Committed || !dryRep.StateRootParity || dryRep.InstallationID != initRes.InstallationID {
+		t.Fatalf("unexpected dry-run report: %+v", dryRep)
+	}
+
+	// 2. Live CLI `store import --json` at importTime (2 hours ago).
+	var impBuf bytes.Buffer
+	if err := storeCmd(storeOpsEnv{Stdout: &impBuf, Stderr: &bytes.Buffer{}, Now: func() time.Time { return importTime }},
+		append([]string{"import", "--from-beads", beadsDir, "--from-state", stateDir, "--from-snapshot", "--json"}, commonArgs...)); err != nil {
+		t.Fatalf("store import failed: %v\nout: %s", err, impBuf.String())
+	}
+	var impRep importer.ImportReport
+	if err := json.Unmarshal(impBuf.Bytes(), &impRep); err != nil {
+		t.Fatalf("parse import JSON: %v", err)
+	}
+	if !impRep.OK || !impRep.Verified || !impRep.Committed || !impRep.StateRootParity || impRep.InstallationID != initRes.InstallationID {
+		t.Fatalf("unexpected import report: %+v", impRep)
+	}
+	if !slices.Equal(impRep.NormalizedLegacyClosed, []string{"auth-closed-no-ts"}) {
+		t.Fatalf("NormalizedLegacyClosed = %v, want [auth-closed-no-ts]", impRep.NormalizedLegacyClosed)
+	}
+
+	// Confirm cluster store_identity kept initRes.InstallationID while qm_auth.installations
+	// preserved legacyAuthID verbatim.
+	idCheck := strings.TrimSpace(fx.execSQL(t, "SELECT installation_id FROM qm_core.store_identity WHERE id = 1;"))
+	if !strings.Contains(idCheck, initRes.InstallationID) {
+		t.Fatalf("qm_core.store_identity = %q, want %q", idCheck, initRes.InstallationID)
+	}
+	authCheck := strings.TrimSpace(fx.execSQL(t, "SELECT installation_id FROM qm_auth.installations;"))
+	if !strings.Contains(authCheck, legacyAuthID) {
+		t.Fatalf("qm_auth.installations = %q, want %q", authCheck, legacyAuthID)
+	}
+
+	// 3. CLI `store import --verify-only --json` through the real production
+	// liveStoreOpsEnv (where Now: time.Now is ~2 hours AFTER importTime). Must
+	// align planNow to store_import_runs.started_at and pass 3-tier parity
+	// including ComputeStateRoot and memory CreatedAt!
+	var verBuf bytes.Buffer
+	liveEnv := liveStoreOpsEnv(commandEnv{Stdout: &verBuf, Stderr: &bytes.Buffer{}})
+	if err := storeCmd(liveEnv,
+		append([]string{"import", "--verify-only", "--from-beads", beadsDir, "--from-state", stateDir, "--json"}, commonArgs...)); err != nil {
+		t.Fatalf("store import --verify-only (liveStoreOpsEnv wall clock) failed: %v\nout: %s", err, verBuf.String())
+	}
+	var verRep importer.ImportReport
+	if err := json.Unmarshal(verBuf.Bytes(), &verRep); err != nil {
+		t.Fatalf("parse verify-only JSON: %v", err)
+	}
+	if !verRep.OK || !verRep.Verified || verRep.Committed || !verRep.StateRootParity || verRep.StateRootTarget != impRep.StateRootTarget {
+		t.Fatalf("unexpected verify-only report: %+v (import root=%s)", verRep, impRep.StateRootTarget)
+	}
+}

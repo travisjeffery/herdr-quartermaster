@@ -211,10 +211,59 @@ func CaptureBeadsDirFingerprint(beadsDir, doltHead, doltWorking string) (BeadsFi
 	return fp, nil
 }
 
+// importedStateFiles and importedStateDirs enumerate the exact legacy state-dir
+// paths read by ReadStateDir. Non-imported local-disk runtime/workspace paths
+// (roles/, rpc/, shims/, pi/, bin/, handoffs/, autoresearch/, iac/, beads-cache/,
+// run/, headless/, board.json, digest.md, coordinator/ outside
+// coordinator/exec/decisions/) are never walked or hashed.
+var importedStateFiles = []string{
+	"state.json",
+	"ticker-heartbeat.json",
+	"verify-state.json",
+	"distill/proposals.json",
+	"friction.jsonl",
+	"desk/escalations.json",
+	"desk/cursor.json",
+	"outbox-ledger.json",
+	"autonomy.json",
+	"autonomy-off",
+	"journal.jsonl",
+	"watches/watches.json",
+	"schedules.json",
+	"snooze.json",
+	"source-health.json",
+	"tap/used.json",
+	"notify/status.json",
+	"desktop/notifications.json",
+	"inbox-runner.json",
+	"digest-state.json",
+}
+
+var importedStateDirs = []string{
+	"events",
+	"delegations",
+	"jobs",
+	"keys",
+	"review-loops",
+	"inbox",
+	"desk/events",
+	"outbox",
+	"cards",
+	"messages",
+	"signals",
+	"leases",
+	"timers",
+	"plans",
+	"workflows",
+	"councils",
+	"coordinator/exec/decisions",
+}
+
 // CaptureStateFingerprint hashes every importable legacy file under stateDir
-// (explicitly skipping secret key files tap/secret and events/cursor.key, lock
-// files, volatile caches, runtime sockets, and temp files) so mid-import writes
-// are detected deterministically.
+// matching ReadStateDir's scope (explicitly skipping secret key files tap/secret
+// and events/cursor.key, keys/t3, lock/tmp/log files, and all non-imported
+// local-disk runtime/workspace paths) so mid-import writes are detected
+// deterministically without false positives from unrelated local state.
 func CaptureStateFingerprint(stateDir string) (StateFingerprint, error) {
 	stateDir = strings.TrimSpace(stateDir)
 	fp := StateFingerprint{StateDir: stateDir}
@@ -231,42 +280,65 @@ func CaptureStateFingerprint(stateDir string) (StateFingerprint, error) {
 		return StateFingerprint{}, fmt.Errorf("stat state dir %s: %w", stateDir, err)
 	}
 
-	err := filepath.WalkDir(stateDir, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if path == stateDir {
+	seen := map[string]bool{}
+	addFile := func(absPath, relSlash string) error {
+		if seen[relSlash] || shouldSkipStateFile(relSlash, filepath.Base(absPath)) {
 			return nil
 		}
-		rel, err := filepath.Rel(stateDir, path)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(rel)
-		if d.IsDir() {
-			if shouldSkipStateDir(relSlash, d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		if shouldSkipStateFile(relSlash, d.Name()) {
-			return nil
-		}
-		fd, ok, err := digestRegularFile(path, relSlash)
+		fd, ok, err := digestRegularFile(absPath, relSlash)
 		if err != nil {
 			return err
 		}
 		if ok {
+			seen[relSlash] = true
 			fp.Files = append(fp.Files, fd)
 		}
 		return nil
-	})
-	if err != nil {
-		return StateFingerprint{}, fmt.Errorf("walk state dir %s: %w", stateDir, err)
 	}
+
+	for _, relSlash := range importedStateFiles {
+		if err := addFile(filepath.Join(stateDir, filepath.FromSlash(relSlash)), relSlash); err != nil {
+			return StateFingerprint{}, err
+		}
+	}
+
+	for _, relDir := range importedStateDirs {
+		absDir := filepath.Join(stateDir, filepath.FromSlash(relDir))
+		fi, err := os.Lstat(absDir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return StateFingerprint{}, fmt.Errorf("stat state dir %s: %w", absDir, err)
+		}
+		if !fi.IsDir() {
+			continue
+		}
+		err = filepath.WalkDir(absDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			rel, err := filepath.Rel(stateDir, path)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			if d.IsDir() {
+				if shouldSkipStateDir(relSlash, d.Name()) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			return addFile(path, relSlash)
+		})
+		if err != nil {
+			return StateFingerprint{}, fmt.Errorf("walk state dir %s: %w", absDir, err)
+		}
+	}
+
 	sort.Slice(fp.Files, func(i, j int) bool { return fp.Files[i].RelPath < fp.Files[j].RelPath })
 	fp.FileCount = len(fp.Files)
 	digest, err := store.CanonicalSHA256(fp.Files)
@@ -281,11 +353,7 @@ func shouldSkipStateDir(relSlash, name string) bool {
 	if strings.HasPrefix(name, ".") {
 		return true
 	}
-	switch relSlash {
-	case "beads-cache", "run", "headless", "keys/t3":
-		return true
-	}
-	return false
+	return relSlash == "keys/t3"
 }
 
 func shouldSkipStateFile(relSlash, name string) bool {

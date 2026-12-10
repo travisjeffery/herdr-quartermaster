@@ -413,6 +413,10 @@ func renderLegacyReplayScript(rep ExportReport, tasks []ExportedTask, notes []st
 		var depLines []string
 		for _, t := range orderedTasks {
 			for _, dep := range t.Dependencies {
+				if !dep.IsExternal && dep.Type == store.DepParentChild && dep.DependsOn == t.Parent && t.Parent != "" {
+					// Pass 1 already passes --parent to bd create/update.
+					continue
+				}
 				args := []string{"bd", "dep", "add", t.ID, dep.DependsOn}
 				if dep.Type != "" && dep.Type != store.DepBlocks {
 					args = append(args, "--type", dep.Type)
