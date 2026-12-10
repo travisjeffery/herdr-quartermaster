@@ -446,32 +446,47 @@ func (r *RunStore) ReplyDelegation(ctx context.Context, id string, reply store.D
 	if err := r.s.checkWritable(); err != nil {
 		return store.Delegation{}, err
 	}
-	state := strings.TrimSpace(reply.State)
+	// Typed result: normalize it and take state, summary, beads and error from
+	// it (matching root delegations.go replyResult).
+	var result *store.RunResult
 	if reply.Result != nil {
-		if state == "" {
-			state = reply.Result.Outcome
-		} else if reply.Result.Outcome != "" && reply.Result.Outcome != state {
-			return store.Delegation{}, fmt.Errorf("%w: reply state %q does not match result outcome %q", store.ErrInvalidInput, state, reply.Result.Outcome)
+		res, err := store.NormalizeRunResult(*reply.Result)
+		if err != nil {
+			return store.Delegation{}, err
 		}
+		if s := strings.TrimSpace(reply.State); s != "" && s != res.Outcome {
+			return store.Delegation{}, fmt.Errorf("%w: reply state %q differs from its result's outcome %q", store.ErrInvalidInput, s, res.Outcome)
+		}
+		reply.State, reply.Summary, reply.Beads, reply.Error = res.Outcome, res.Summary, slices.Clone(res.Beads), res.Error
+		result = &res
 	}
+	state := strings.TrimSpace(reply.State)
 	if !store.IsTerminalRunState(state) {
-		return store.Delegation{}, fmt.Errorf("%w: reply state %q must be terminal", store.ErrInvalidInput, state)
+		return store.Delegation{}, fmt.Errorf("%w: reply state must be done, blocked or needs_tj, not %q", store.ErrInvalidInput, state)
 	}
-	summary := reply.Summary
-	beads := reply.Beads
-	errText := reply.Error
-	if reply.Result != nil {
-		summary = reply.Result.Summary
-		beads = reply.Result.Beads
-		errText = reply.Result.Error
-	}
-	summary, err := checkDelegationText("summary", summary)
+	summary, err := checkDelegationText("summary", reply.Summary)
 	if err != nil {
 		return store.Delegation{}, err
 	}
-	errText, err = checkDelegationText("error", errText)
+	if summary == "" {
+		return store.Delegation{}, fmt.Errorf("%w: a reply needs a summary", store.ErrInvalidInput)
+	}
+	errText, err := checkDelegationText("error", reply.Error)
 	if err != nil {
 		return store.Delegation{}, err
+	}
+	var beads []string
+	for _, b := range reply.Beads {
+		b = strings.TrimSpace(b)
+		if b == "" {
+			continue
+		}
+		if !store.ValidTaskID(b) {
+			return store.Delegation{}, fmt.Errorf("%w: invalid task id %q", store.ErrInvalidInput, b)
+		}
+		if !slices.Contains(beads, b) {
+			beads = append(beads, b)
+		}
 	}
 	if now.IsZero() {
 		now = r.s.now()
@@ -483,22 +498,39 @@ func (r *RunStore) ReplyDelegation(ctx context.Context, id string, reply store.D
 			return err
 		}
 		if cur.Terminal {
-			return fmt.Errorf("%w: %s is %s", store.ErrTerminal, id, cur.State)
+			out = cur
+			// A repeated reply with the recorded outcome is an at-least-once
+			// retry: report Deduped without appending. A different outcome, or a
+			// canceled delegation, never changes.
+			if cur.State != state || cur.Canceled {
+				what := cur.State
+				if cur.Canceled {
+					what = "canceled"
+				}
+				return fmt.Errorf("%w: %s is already %s", store.ErrTerminal, id, what)
+			}
+			out.Deduped = true
+			return nil
 		}
 		ev := store.DelegationEvent{
 			At:      now.UTC(),
 			State:   state,
 			Summary: summary,
-			Beads:   slices.Clone(beads),
+			Beads:   beads,
 			Error:   errText,
 			By:      store.OneLine(reply.By),
-			Result:  store.CloneRunResult(reply.Result),
+			Result:  result,
 		}
 		if err := appendPrivateJSONL(r.delegationEventsPath(id), ev); err != nil {
 			return err
 		}
-		out, err = r.GetDelegation(ctx, id)
-		return err
+		if out, err = r.GetDelegation(ctx, id); err != nil {
+			return err
+		}
+		if !out.Terminal || out.State != state {
+			return fmt.Errorf("%w: %s did not record its %s reply", store.ErrCorrupt, id, state)
+		}
+		return nil
 	})
 	return out, err
 }

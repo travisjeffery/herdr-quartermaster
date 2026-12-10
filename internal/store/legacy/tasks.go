@@ -181,8 +181,11 @@ func filterLegacyBDStatuses(statuses []string) (filtered []string, onlyUnsupport
 }
 
 func (t *TaskStore) List(ctx context.Context, filter store.TaskFilter) ([]store.Task, error) {
+	query := strings.ToLower(strings.TrimSpace(filter.Query))
 	limit := "0"
-	if filter.Limit > 0 {
+	if filter.Limit > 0 && query == "" {
+		// With a local Query filter, fetch unlimited rows and apply Limit after
+		// filtering so matches beyond the first Limit rows are not dropped.
 		limit = strconv.Itoa(filter.Limit)
 	}
 	args := []string{"list", "--json", "--limit", limit}
@@ -223,12 +226,15 @@ func (t *TaskStore) List(ctx context.Context, filter store.TaskFilter) ([]store.
 			return nil, err
 		}
 	}
-	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
+	if query != "" {
 		tasks = slices.DeleteFunc(tasks, func(item store.Task) bool {
-			return !strings.Contains(strings.ToLower(item.Title), q) &&
-				!strings.Contains(strings.ToLower(item.Description), q) &&
-				!strings.Contains(strings.ToLower(item.ID), q)
+			return !strings.Contains(strings.ToLower(item.Title), query) &&
+				!strings.Contains(strings.ToLower(item.Description), query) &&
+				!strings.Contains(strings.ToLower(item.ID), query)
 		})
+		if filter.Limit > 0 && len(tasks) > filter.Limit {
+			tasks = tasks[:filter.Limit]
+		}
 	}
 	return tasks, nil
 }
@@ -321,8 +327,18 @@ func (t *TaskStore) Search(ctx context.Context, query string, filter store.TaskF
 		}
 	}
 	if parentID != "" {
+		// Live `bd search --json` rows omit parent and dependencies, so the
+		// parent filter is the intersection with `bd list --parent` children.
+		children, err := t.ListChildren(ctx, parentID)
+		if err != nil {
+			return nil, err
+		}
+		childIDs := make(map[string]bool, len(children))
+		for _, c := range children {
+			childIDs[c.ID] = true
+		}
 		tasks = slices.DeleteFunc(tasks, func(item store.Task) bool {
-			return !slices.Contains(item.ParentIDs(), parentID)
+			return !childIDs[item.ID]
 		})
 		if filter.Limit > 0 && len(tasks) > filter.Limit {
 			tasks = tasks[:filter.Limit]

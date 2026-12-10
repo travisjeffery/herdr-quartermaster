@@ -1217,13 +1217,28 @@ func TestLegacyTaskStoreLiveBDCLICompatibility(t *testing.T) {
 			calls = append(calls, slices.Clone(args))
 			switch args[0] {
 			case "search":
+				// Live `bd search --json` rows omit parent and dependencies.
 				return []byte(`[
-					{"id":"task-1","title":"auth fix 1","status":"open","parent":"epic-1"},
-					{"id":"task-2","title":"auth fix 2","status":"open","parent":"epic-2"},
-					{"id":"task-3","title":"auth fix 3","status":"open","dependencies":[{"depends_on_id":"epic-1","type":"parent-child"}]}
+					{"id":"task-1","title":"auth fix 1","status":"open"},
+					{"id":"task-2","title":"auth fix 2","status":"open"},
+					{"id":"task-3","title":"auth fix 3","status":"open"}
 				]`), nil, nil
 			case "list":
-				return []byte(`[]`), nil, nil
+				if slices.Contains(args, "--parent") && slices.Contains(args, "epic-1") {
+					return []byte(`[
+						{"id":"task-1","title":"auth fix 1","status":"open"},
+						{"id":"task-3","title":"auth fix 3","status":"closed"},
+						{"id":"task-9","title":"unrelated child","status":"open"}
+					]`), nil, nil
+				}
+				if slices.Contains(args, "--limit") && !slices.Contains(args, "0") {
+					return nil, nil, errors.New("List with Query must not pass a nonzero --limit to bd")
+				}
+				return []byte(`[
+					{"id":"task-a","title":"other","status":"open"},
+					{"id":"task-b","title":"needle one","status":"open"},
+					{"id":"task-c","title":"needle two","status":"open"}
+				]`), nil, nil
 			default:
 				return []byte(`{}`), nil, nil
 			}
@@ -1285,15 +1300,125 @@ func TestLegacyTaskStoreLiveBDCLICompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	last = calls[len(calls)-1]
-	joined := strings.Join(last, " ")
+	var searchCall, childrenCall []string
+	for _, c := range calls {
+		switch {
+		case c[0] == "search":
+			searchCall = c
+		case c[0] == "list" && slices.Contains(c, "--parent"):
+			childrenCall = c
+		}
+	}
+	joined := strings.Join(searchCall, " ")
 	for _, want := range []string{"--status open,in_progress,needs_me,blocked", "--assignee alice", "--closed-after 2026-06-01T00:00:00Z", "--limit 0"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("Search args %q missing %q", joined, want)
 		}
 	}
+	if cj := strings.Join(childrenCall, " "); !strings.Contains(cj, "--parent epic-1") || !strings.Contains(cj, "--all") {
+		t.Fatalf("Search(ParentID) must intersect with `bd list --parent epic-1 --all`, got %q", cj)
+	}
 	if len(found) != 1 || found[0].ID != "task-1" {
 		t.Fatalf("Search filtered by ParentID+Limit = %+v, want [task-1]", found)
+	}
+	all, err := s.Tasks().Search(ctx, "auth", store.TaskFilter{ParentID: "epic-1"})
+	if err != nil || len(all) != 2 || all[0].ID != "task-1" || all[1].ID != "task-3" {
+		t.Fatalf("Search(ParentID) without Limit = %+v err=%v, want [task-1 task-3]", all, err)
+	}
+
+	// 6. List with Query fetches unlimited rows from bd and applies Limit after local filtering.
+	listed, err := s.Tasks().List(ctx, store.TaskFilter{Query: "needle", Limit: 1})
+	if err != nil || len(listed) != 1 || listed[0].ID != "task-b" {
+		t.Fatalf("List(Query, Limit) = %+v err=%v, want [task-b]", listed, err)
+	}
+}
+
+func TestLegacyReplyDelegationParity(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 4, 10, 0, 0, 0, time.UTC)
+	s, stateDir := openTestStore(t)
+
+	newDlg := func(goal string) store.Delegation {
+		d, err := s.Runs().CreateDelegation(ctx, store.DelegationRequest{Goal: goal, Bead: "task-1"}, now)
+		if err != nil {
+			t.Fatalf("CreateDelegation: %v", err)
+		}
+		return d
+	}
+	evCount := func(id string) int {
+		b, err := os.ReadFile(filepath.Join(stateDir, "delegations", id, "events.jsonl"))
+		if err != nil {
+			t.Fatalf("read events.jsonl: %v", err)
+		}
+		return strings.Count(string(b), "\n")
+	}
+
+	d := newDlg("Reply validation")
+	base := evCount(d.ID)
+	bad := []struct {
+		name  string
+		reply store.DelegationReply
+	}{
+		{"empty summary", store.DelegationReply{State: store.RunStateDone, Summary: "   "}},
+		{"invalid bead", store.DelegationReply{State: store.RunStateDone, Summary: "done work here", Beads: []string{"../evil"}}},
+		{"forged change source", store.DelegationReply{Result: &store.RunResult{
+			Outcome: store.RunStateDone, Summary: "shipped the change",
+			Changes: []store.RunChange{{Kind: "pr", Source: "verified"}},
+		}}},
+		{"malformed sha256", store.DelegationReply{Result: &store.RunResult{
+			Outcome: store.RunStateDone, Summary: "shipped the change",
+			Artifacts: []store.RunArtifact{{Path: "a.txt", SHA256: "nothex"}},
+		}}},
+		{"empty typed summary", store.DelegationReply{Result: &store.RunResult{Outcome: store.RunStateDone, Summary: ""}}},
+		{"state/outcome mismatch", store.DelegationReply{State: store.RunStateBlocked, Result: &store.RunResult{
+			Outcome: store.RunStateDone, Summary: "shipped the change",
+		}}},
+		{"non-terminal state", store.DelegationReply{State: store.RunStateRunning, Summary: "still going"}},
+	}
+	for _, tc := range bad {
+		if _, err := s.Runs().ReplyDelegation(ctx, d.ID, tc.reply, now.Add(time.Minute)); !errors.Is(err, store.ErrInvalidInput) {
+			t.Errorf("%s: err = %v, want ErrInvalidInput", tc.name, err)
+		}
+	}
+	if got := evCount(d.ID); got != base {
+		t.Fatalf("rejected replies appended %d events to events.jsonl", got-base)
+	}
+
+	// Typed reply is normalized (beads deduped/trimmed, change source defaulted) and drives summary/beads/error.
+	done, err := s.Runs().ReplyDelegation(ctx, d.ID, store.DelegationReply{By: "coord", Result: &store.RunResult{
+		Outcome: " DONE ", Summary: "  shipped the change  ",
+		Beads:   []string{" task-1 ", "task-1", "task-2"},
+		Changes: []store.RunChange{{Kind: "pr", URL: "https://example.com/pr/1"}},
+	}}, now.Add(2*time.Minute))
+	if err != nil || !done.Terminal || done.State != store.RunStateDone || done.Deduped {
+		t.Fatalf("ReplyDelegation typed: %+v err=%v", done, err)
+	}
+	if done.Summary != "shipped the change" || len(done.Beads) != 2 || done.Result == nil || done.Result.Changes[0].Source != "asserted" {
+		t.Fatalf("typed reply not normalized: summary=%q beads=%v result=%+v", done.Summary, done.Beads, done.Result)
+	}
+	afterDone := evCount(d.ID)
+
+	// At-least-once retry with the recorded outcome is Deduped and appends nothing.
+	retry, err := s.Runs().ReplyDelegation(ctx, d.ID, store.DelegationReply{State: store.RunStateDone, Summary: "retry after crash"}, now.Add(3*time.Minute))
+	if err != nil || !retry.Deduped || retry.State != store.RunStateDone || retry.Summary != "shipped the change" {
+		t.Fatalf("same-state retry = %+v err=%v, want Deduped with original summary", retry, err)
+	}
+	if got := evCount(d.ID); got != afterDone {
+		t.Fatalf("deduped retry appended %d events", got-afterDone)
+	}
+
+	// A different outcome on a finished delegation fails with ErrTerminal.
+	if _, err := s.Runs().ReplyDelegation(ctx, d.ID, store.DelegationReply{State: store.RunStateBlocked, Summary: "actually blocked", Error: "x"}, now.Add(4*time.Minute)); !errors.Is(err, store.ErrTerminal) {
+		t.Fatalf("different-outcome reply = %v, want ErrTerminal", err)
+	}
+
+	// A canceled delegation never accepts a reply, even blocked (its stored state).
+	c := newDlg("Canceled one")
+	if _, err := s.Runs().CancelDelegation(ctx, c.ID, "stop", "operator", now.Add(time.Minute)); err != nil {
+		t.Fatalf("CancelDelegation: %v", err)
+	}
+	if _, err := s.Runs().ReplyDelegation(ctx, c.ID, store.DelegationReply{State: store.RunStateBlocked, Summary: "blocked reply", Error: "x"}, now.Add(2*time.Minute)); !errors.Is(err, store.ErrTerminal) {
+		t.Fatalf("reply to canceled delegation = %v, want ErrTerminal", err)
 	}
 }
 
