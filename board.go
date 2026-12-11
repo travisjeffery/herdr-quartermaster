@@ -564,6 +564,9 @@ type board struct {
 	queueSnoozed     int
 	queueShowSnoozed bool
 	queueDone        map[string]int
+	// located is the question `board --decision` opened on, until it changes
+	// or is answered (navigation only; see boardlocate.go).
+	located *decisionPin
 
 	// Live Events / Inbox view (E) state.
 	feed      []NotifyFeedEvent
@@ -876,6 +879,7 @@ func (m *board) rebuild() {
 	m.cur = restoreCursor(m.rows, anchor)
 	m.listScroll = restoreListScroll(m.rows, m.cur, sa, m.listHeight, m.listCompact)
 	m.rebuildQueue()
+	m.checkLocated()
 }
 
 func (m *board) sel() *boardRow {
@@ -2662,6 +2666,9 @@ func (p *wakePipe) close() {
 // boardRunOpts configures the initial mode of `quartermaster board`.
 type boardRunOpts struct {
 	Queue bool
+	// Decision is an opaque dec-<12 hex> locator to open the Decision Queue
+	// on (navigation only; see boardlocate.go).
+	Decision string
 }
 
 // startBoard is the board's first state: beads from the last board's cache,
@@ -2694,6 +2701,14 @@ func runBoard(cfg Config) error {
 }
 
 func runBoardWithOpts(cfg Config, opts boardRunOpts) error {
+	// The same server the ticker reads, so focus and dispatch act on the agents shown.
+	h := newHerdr().on(cfg.coordSocket())
+	// Resolve a locator before the terminal changes: one that names no single
+	// live question leaves nothing opened.
+	located, err := liveDecisionBoard(cfg, h, opts.Decision)
+	if err != nil {
+		return err
+	}
 	fd := int(os.Stdin.Fd())
 	old, err := term.MakeRaw(fd)
 	if err != nil {
@@ -2727,13 +2742,14 @@ func runBoardWithOpts(cfg Config, opts boardRunOpts) error {
 		close(stopWinch)
 	}()
 
-	// The same server the ticker reads, so focus and dispatch act on the agents shown.
-	h := newHerdr().on(cfg.coordSocket())
-	m := startBoard(cfg, liveBoardEnv(cfg, h), boardCachePath(), time.Now)
-	if opts.Queue {
-		m.queueHome = true
-		m.view = viewQueue
-		m.rebuildQueue()
+	m := located
+	if m == nil {
+		m = startBoard(cfg, liveBoardEnv(cfg, h), boardCachePath(), time.Now)
+		if opts.Queue {
+			m.queueHome = true
+			m.view = viewQueue
+			m.rebuildQueue()
+		}
 	}
 
 	results := make(chan msg, 64)
