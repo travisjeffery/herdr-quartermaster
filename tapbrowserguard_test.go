@@ -78,6 +78,17 @@ func tapGuardDo(s *tapServer, method, target string, form url.Values, h http.Hea
 	return rec
 }
 
+// tapGuardDeniesFraming fails t unless rec denies every framing ancestor.
+func tapGuardDeniesFraming(t *testing.T, what string, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if got := rec.Header().Values("Content-Security-Policy"); !slices.Equal(got, []string{"frame-ancestors 'none'"}) {
+		t.Errorf("%s: Content-Security-Policy = %q", what, got)
+	}
+	if got := rec.Header().Values("X-Frame-Options"); !slices.Equal(got, []string{"DENY"}) {
+		t.Errorf("%s: X-Frame-Options = %q", what, got)
+	}
+}
+
 func tapGuardRefusals(t *testing.T) []journalRecord {
 	t.Helper()
 	recs, err := readJournal(time.Time{})
@@ -216,120 +227,134 @@ func TestTapBrowserGuardQuestionAnswer(t *testing.T) {
 	}
 }
 
-// The inbox's own state-changing POSTs, plan approval and proposal review,
-// take the same guard before their tokens are read or spent.
-func TestTapBrowserGuardInboxPosts(t *testing.T) {
-	t.Run("plan approval", func(t *testing.T) {
-		tmp := t.TempDir()
-		t.Setenv("QUARTERMASTER_STATE_DIR", tmp)
-		now := time.Now().UTC().Truncate(time.Second)
-		cfg := defaultConfig()
-		cfg.Autonomy.Level = 4
-		cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-		b := Bead{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply a change"}
-		digest := writeCheckedPlanFixture(t, cfg, b, Plan{Bead: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo change"}}}, []planEvent{
-			{At: now.Add(-time.Minute), Kind: planNeedsMe, Class: 8, Why: "waiting"},
-		}, now)
-		s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Bead, error) { return b, nil }}, &tapInboxEnv{
-			active: func() ([]Bead, error) { return []Bead{b}, nil },
-		}, "iphone181")
-		s.now = func() time.Time { return now }
-		spent := tapGuardCountSpends(s)
-		own := s.base
+// Plan approval, an inbox POST, takes the same guard before its token is
+// read or spent.
+func TestTapBrowserGuardPlanApproval(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", tmp)
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := defaultConfig()
+	cfg.Autonomy.Level = 4
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	b := Bead{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply a change"}
+	digest := writeCheckedPlanFixture(t, cfg, b, Plan{Bead: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo change"}}}, []planEvent{
+		{At: now.Add(-time.Minute), Kind: planNeedsMe, Class: 8, Why: "waiting"},
+	}, now)
+	s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Bead, error) { return b, nil }}, &tapInboxEnv{
+		active: func() ([]Bead, error) { return []Bead{b}, nil },
+	}, "iphone181")
+	s.now = func() time.Time { return now }
+	spent := tapGuardCountSpends(s)
+	own := s.base
 
-		// Reviewing is a GET and may arrive cross-site (a link opened from
-		// chat); it renders and spends nothing.
-		get := tapGuardDo(s, http.MethodGet, own+"/inbox/plan/"+digest, nil, tapGuardHeaders("Sec-Fetch-Site", "cross-site"), tapPhoneAddr)
-		if get.Code != http.StatusOK {
-			t.Fatalf("GET = %d %q", get.Code, get.Body.String())
+	// Reviewing is a GET and may arrive cross-site (a link opened from
+	// chat); it renders and spends nothing.
+	get := tapGuardDo(s, http.MethodGet, own+"/inbox/plan/"+digest, nil, tapGuardHeaders("Sec-Fetch-Site", "cross-site"), tapPhoneAddr)
+	if get.Code != http.StatusOK {
+		t.Fatalf("GET = %d %q", get.Code, get.Body.String())
+	}
+	tapGuardDeniesFraming(t, "plan confirm page", get)
+	form := url.Values{"token": {extractHiddenToken(t, get.Body.String())}}
+	approved := func() bool {
+		events, _ := readPlanEvents(digest)
+		_, ok := liveApproval(events, now)
+		return ok
+	}
+	for name, h := range map[string]http.Header{
+		"cross-site": tapGuardHeaders("Origin", "http://other.example"),
+		"no origin":  tapGuardHeaders(),
+		"framed":     tapGuardHeaders("Origin", own, "Sec-Fetch-Dest", "iframe"),
+	} {
+		rec := tapGuardDo(s, http.MethodPost, own+"/inbox/plan/"+digest, form, h, tapPhoneAddr)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "nothing was spent") {
+			t.Fatalf("%s POST = %d %q", name, rec.Code, rec.Body.String())
 		}
-		form := url.Values{"token": {extractHiddenToken(t, get.Body.String())}}
-		approved := func() bool {
-			events, _ := readPlanEvents(digest)
-			_, ok := liveApproval(events, now)
-			return ok
+		if approved() || *spent != 0 {
+			t.Fatalf("%s POST approved=%v spent=%d", name, approved(), *spent)
 		}
-		for name, h := range map[string]http.Header{
-			"cross-site": tapGuardHeaders("Origin", "http://other.example"),
-			"no origin":  tapGuardHeaders(),
-			"framed":     tapGuardHeaders("Origin", own, "Sec-Fetch-Dest", "iframe"),
-		} {
-			rec := tapGuardDo(s, http.MethodPost, own+"/inbox/plan/"+digest, form, h, tapPhoneAddr)
-			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "nothing was spent") {
-				t.Fatalf("%s POST = %d %q", name, rec.Code, rec.Body.String())
-			}
-			if approved() || *spent != 0 {
-				t.Fatalf("%s POST approved=%v spent=%d", name, approved(), *spent)
-			}
-		}
-		rec := tapGuardDo(s, http.MethodPost, own+"/inbox/plan/"+digest, form, tapGuardHeaders("Origin", own), tapPhoneAddr)
-		if rec.Code != http.StatusOK || !approved() || *spent != 1 {
-			t.Fatalf("same-origin POST = %d %q, approved=%v spent=%d", rec.Code, rec.Body.String(), approved(), *spent)
-		}
-	})
+	}
+	rec := tapGuardDo(s, http.MethodPost, own+"/inbox/plan/"+digest, form, tapGuardHeaders("Origin", own), tapPhoneAddr)
+	if rec.Code != http.StatusOK || !approved() || *spent != 1 {
+		t.Fatalf("same-origin POST = %d %q, approved=%v spent=%d", rec.Code, rec.Body.String(), approved(), *spent)
+	}
+	tapGuardDeniesFraming(t, "plan approved page", rec)
+}
 
-	t.Run("proposal review", func(t *testing.T) {
-		_, cfgDir := setupDistillTestDirs(t)
-		now := time.Date(2026, 11, 30, 19, 0, 0, 0, time.UTC)
-		cfg := defaultConfig()
-		cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-		prop := DistillProposal{
-			ID:            distillProposalID(distillKindMemory, "lesson:example"),
-			Kind:          distillKindMemory,
-			Status:        distillStatusPending,
-			Class:         3,
-			Signal:        "lesson",
-			NormalizedKey: "lesson:example",
-			Summary:       "Remember an example lesson",
-			Occurrences:   1,
-			FirstSeen:     now.Add(-time.Hour),
-			LastSeen:      now.Add(-time.Hour),
-			Action:        DistillAction{MemoryKey: "lesson-example", MemoryValue: "an example lesson"},
-		}
-		if err := saveDistillStore(DistillStore{Version: 1, Proposals: []DistillProposal{prop}}); err != nil {
-			t.Fatal(err)
-		}
-		var remembered []string
-		dEnv := distillEnv{
-			cfg:        cfg,
-			now:        func() time.Time { return now },
-			configPath: func() string { return cfgDir + "/config.toml" },
-			remember:   func(key, value string) error { remembered = append(remembered, key); return nil },
-			journal:    appendJournal,
-		}
-		s := newTestInboxServer(t, cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-			active:     func() ([]Bead, error) { return nil, nil },
-			agents:     func() ([]Agent, error) { return nil, nil },
-			loadState:  func() TickerState { return TickerState{} },
-			loadSnooze: func() SnoozeState { return SnoozeState{} },
-			distill:    &dEnv,
-		}, "iphone181")
-		s.now = func() time.Time { return now }
-		spent := tapGuardCountSpends(s)
-		own := s.base
-		path := own + "/inbox/distill/" + prop.ID + "/approve"
+// Proposal review, the other inbox POST, takes the same guard before its
+// token is read or spent.
+func TestTapBrowserGuardProposalReview(t *testing.T) {
+	_, cfgDir := setupDistillTestDirs(t)
+	now := time.Date(2026, 11, 30, 19, 0, 0, 0, time.UTC)
+	cfg := defaultConfig()
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	prop := DistillProposal{
+		ID:            distillProposalID(distillKindMemory, "lesson:example"),
+		Kind:          distillKindMemory,
+		Status:        distillStatusPending,
+		Class:         3,
+		Signal:        "lesson",
+		NormalizedKey: "lesson:example",
+		Summary:       "Remember an example lesson",
+		Occurrences:   1,
+		FirstSeen:     now.Add(-time.Hour),
+		LastSeen:      now.Add(-time.Hour),
+		Action:        DistillAction{MemoryKey: "lesson-example", MemoryValue: "an example lesson"},
+	}
+	if err := saveDistillStore(DistillStore{Version: 1, Proposals: []DistillProposal{prop}}); err != nil {
+		t.Fatal(err)
+	}
+	var remembered []string
+	dEnv := distillEnv{
+		cfg:        cfg,
+		now:        func() time.Time { return now },
+		configPath: func() string { return cfgDir + "/config.toml" },
+		remember:   func(key, value string) error { remembered = append(remembered, key); return nil },
+		journal:    appendJournal,
+	}
+	s := newTestInboxServer(t, cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:     func() ([]Bead, error) { return nil, nil },
+		agents:     func() ([]Agent, error) { return nil, nil },
+		loadState:  func() TickerState { return TickerState{} },
+		loadSnooze: func() SnoozeState { return SnoozeState{} },
+		distill:    &dEnv,
+	}, "iphone181")
+	s.now = func() time.Time { return now }
+	spent := tapGuardCountSpends(s)
+	own := s.base
+	path := own + "/inbox/distill/" + prop.ID + "/approve"
 
-		get := tapGuardDo(s, http.MethodGet, path, nil, nil, tapPhoneAddr)
-		if get.Code != http.StatusOK {
-			t.Fatalf("GET = %d %q", get.Code, get.Body.String())
-		}
-		form := url.Values{"token": {extractHiddenToken(t, get.Body.String())}}
-		pending := func() bool {
-			store, _, err := loadDistillStore()
-			return err == nil && len(store.Proposals) == 1 && store.Proposals[0].Status == distillStatusPending
-		}
-		rec := tapGuardDo(s, http.MethodPost, path, form, tapGuardHeaders("Origin", own, "Sec-Fetch-Site", "cross-site"), tapPhoneAddr)
-		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "Sec-Fetch-Site is not same-origin") {
-			t.Fatalf("cross-site POST = %d %q", rec.Code, rec.Body.String())
+	get := tapGuardDo(s, http.MethodGet, path, nil, nil, tapPhoneAddr)
+	if get.Code != http.StatusOK {
+		t.Fatalf("GET = %d %q", get.Code, get.Body.String())
+	}
+	tapGuardDeniesFraming(t, "proposal confirm page", get)
+	form := url.Values{"token": {extractHiddenToken(t, get.Body.String())}}
+	pending := func() bool {
+		store, _, err := loadDistillStore()
+		return err == nil && len(store.Proposals) == 1 && store.Proposals[0].Status == distillStatusPending
+	}
+	for _, tc := range []struct {
+		name, want string
+		h          http.Header
+	}{
+		{"cross-site", "Sec-Fetch-Site is not same-origin", tapGuardHeaders("Origin", own, "Sec-Fetch-Site", "cross-site")},
+		{"foreign origin", "Origin is not this tap endpoint", tapGuardHeaders("Origin", "http://other.example")},
+		{"no origin", "no Origin header", tapGuardHeaders()},
+		{"framed", "framed request", tapGuardHeaders("Origin", own, "Sec-Fetch-Dest", "iframe")},
+	} {
+		rec := tapGuardDo(s, http.MethodPost, path, form, tc.h, tapPhoneAddr)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("%s POST = %d %q", tc.name, rec.Code, rec.Body.String())
 		}
 		if !pending() || len(remembered) != 0 || *spent != 0 {
-			t.Fatalf("a refused POST acted: pending=%v remembered=%q spent=%d", pending(), remembered, *spent)
+			t.Fatalf("%s POST acted: pending=%v remembered=%q spent=%d", tc.name, pending(), remembered, *spent)
 		}
-		rec = tapGuardDo(s, http.MethodPost, path, form, tapGuardHeaders("Origin", own, "Sec-Fetch-Site", "same-origin"), tapPhoneAddr)
-		if rec.Code != http.StatusOK || pending() || !slices.Equal(remembered, []string{"lesson-example"}) || *spent != 1 {
-			t.Fatalf("same-origin POST = %d %q, pending=%v remembered=%q spent=%d", rec.Code, rec.Body.String(), pending(), remembered, *spent)
-		}
-	})
+	}
+	rec := tapGuardDo(s, http.MethodPost, path, form, tapGuardHeaders("Origin", own, "Sec-Fetch-Site", "same-origin"), tapPhoneAddr)
+	if rec.Code != http.StatusOK || pending() || !slices.Equal(remembered, []string{"lesson-example"}) || *spent != 1 {
+		t.Fatalf("same-origin POST = %d %q, pending=%v remembered=%q spent=%d", rec.Code, rec.Body.String(), pending(), remembered, *spent)
+	}
+	tapGuardDeniesFraming(t, "proposal result page", rec)
 }
 
 // The guard comes after the unchanged tailnet identity checks: an
@@ -461,12 +486,7 @@ func TestTapBrowserGuardDeniesFraming(t *testing.T) {
 			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.page) {
 				t.Fatalf("%s %s = %d %q, want %d with %q", tc.method, tc.path, rec.Code, rec.Body.String(), tc.status, tc.page)
 			}
-			if got := rec.Header().Values("Content-Security-Policy"); !slices.Equal(got, []string{"frame-ancestors 'none'"}) {
-				t.Errorf("Content-Security-Policy = %q", got)
-			}
-			if got := rec.Header().Values("X-Frame-Options"); !slices.Equal(got, []string{"DENY"}) {
-				t.Errorf("X-Frame-Options = %q", got)
-			}
+			tapGuardDeniesFraming(t, tc.method+" "+tc.path, rec)
 		})
 	}
 	if len(f.sent) != 0 || len(fq.notes) != 0 {
@@ -496,6 +516,7 @@ func TestTapBrowserOrigins(t *testing.T) {
 		{"address base, MagicDNS off", tapGuardIP, tapTestIP, 0, []string{tapGuardIP}},
 		{"custom port from the base", "http://" + tapTestDNSName + ":9000", tapTestIP, 8642, []string{"http://" + tapTestDNSName + ":9000", "http://" + tapTestIP + ":9000"}},
 		{"address only, configured port", "", tapTestIP, 9001, []string{"http://" + tapTestIP + ":9001"}},
+		{"base without a port", "http://" + tapTestDNSName, tapTestIP, 8642, []string{"http://" + tapTestDNSName + ":80", "http://" + tapTestIP + ":80"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s.base, s.boundIP = tc.base, nil
@@ -528,7 +549,7 @@ func TestCanonicalTapOrigin(t *testing.T) {
 		"http://", "http://:8642", "http://host.example:", "http://host.example:0",
 		"http://host.example:65536", "http://host.example:08642", "http://host.example:x",
 		"http://user@host.example:8642", "http://host.example:8642/inbox",
-		"http://host.example:8642?x=1", "http://host.example:8642?", "http://host.example:8642#x",
+		"http://host.example:8642?x=1", "http://host.example:8642?", "http://host.example:8642#x", "http://host.example:8642#",
 		"mailto:someone@host.example", "file:///etc/hosts",
 	} {
 		if got, ok := canonicalTapOrigin(raw); ok {
@@ -543,7 +564,7 @@ func TestCanonicalTapOrigin(t *testing.T) {
 			t.Errorf("tapRefererOrigin(%q) = %q, %v; want %q", raw, got, ok, want)
 		}
 	}
-	for _, raw := range []string{"not a url", "/inbox", "http://user@host.example/", tapGuardName + "/#frag"} {
+	for _, raw := range []string{"not a url", "/inbox", "http://user@host.example/", tapGuardName + "/#frag", tapGuardName + "/inbox#"} {
 		if got, ok := tapRefererOrigin(raw); ok {
 			t.Errorf("tapRefererOrigin(%q) = %q, want refused", raw, got)
 		}

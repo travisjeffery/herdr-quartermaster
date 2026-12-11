@@ -39,7 +39,9 @@ import (
 //     address, each with the listening port. They are never taken from the
 //     request's Host or forwarded headers. A server that never bound has no
 //     origin of its own and refuses every such POST. A MagicDNS name that
-//     appears only after the listener bound is picked up on restart.
+//     appears only after the listener bound is picked up on restart. The
+//     MagicDNS short name, which no link carries, is not one of them: a
+//     page opened by hand on it can review but not answer.
 //   - Sec-Fetch-Site is optional: browsers send fetch metadata only to
 //     potentially trustworthy (HTTPS or loopback) URLs, and this endpoint is
 //     plain HTTP on the tailnet. When present it must be exactly
@@ -84,13 +86,13 @@ func (s *tapServer) tapBrowserOrigins() []string {
 		}
 	}
 	port := 0
-	if s.base != "" {
-		if u, err := url.Parse(s.base); err == nil {
-			if p, err := strconv.Atoi(u.Port()); err == nil {
-				port = p
-			}
+	if o, ok := canonicalTapOrigin(s.base); ok {
+		// The listening port is the base's, explicit or the scheme default;
+		// a canonical origin always ends in it.
+		if p, err := strconv.Atoi(o[strings.LastIndexByte(o, ':')+1:]); err == nil {
+			port = p
 		}
-		add(s.base)
+		add(o)
 	}
 	if s.boundIP != nil {
 		if port == 0 {
@@ -106,10 +108,10 @@ func (s *tapServer) tapBrowserOrigins() []string {
 // canonicalTapOrigin is raw's origin as "scheme://host:port": scheme and
 // host lowercased and the default port made explicit. It is false for
 // anything that is not a bare http or https origin ("null", a path, a query,
-// userinfo, an opaque or relative URL, or a bad port).
+// userinfo, a fragment, an opaque or relative URL, or a bad port).
 func canonicalTapOrigin(raw string) (string, bool) {
 	u, err := url.Parse(raw)
-	if err != nil || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+	if err != nil || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") || (u.Path != "" && u.Path != "/") {
 		return "", false
 	}
 	return tapURLOrigin(u)
@@ -120,7 +122,7 @@ func canonicalTapOrigin(raw string) (string, bool) {
 // either is refused.
 func tapRefererOrigin(raw string) (string, bool) {
 	u, err := url.Parse(raw)
-	if err != nil || u.User != nil || u.Opaque != "" || u.Fragment != "" {
+	if err != nil || u.User != nil || u.Opaque != "" || strings.Contains(raw, "#") {
 		return "", false
 	}
 	return tapURLOrigin(u)
