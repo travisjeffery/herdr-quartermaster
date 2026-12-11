@@ -470,6 +470,13 @@ type fencedFrontierRestore struct {
 
 func newFencedFrontierRestore(t *testing.T) *fencedFrontierRestore {
 	t.Helper()
+	return newFencedFrontierRestoreWith(t, nil)
+}
+
+// newFencedFrontierRestoreWith runs target before the restored target is
+// fenced, for restrictions an operator imposes on the target independently.
+func newFencedFrontierRestoreWith(t *testing.T, target func(admin *DB, db string)) *fencedFrontierRestore {
+	t.Helper()
 	x := &fencedFrontierRestore{}
 	x.src = startEphemeralPG(t, pgClusterOpts{})
 	x.srcAdmin = x.src.migrateAndSeedIdentity(t)
@@ -513,6 +520,9 @@ func newFencedFrontierRestore(t *testing.T) *fencedFrontierRestore {
 	}
 	copyF := pgDumpArchive(t, x.src)
 	x.dst, x.dstAdmin = restoreInPlace(t, x.src, copyF)
+	if target != nil {
+		target(x.dstAdmin, x.dst.database)
+	}
 	if _, err := newTestReopener(t, x.dstAdmin, x.journal).Fence(ctx, "private restore target"); err != nil {
 		t.Fatal(err)
 	}

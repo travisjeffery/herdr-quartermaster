@@ -62,6 +62,7 @@ type Frontier struct {
 	InstallationID     string                     `json:"installation_id"`
 	HistoryLineage     string                     `json:"history_lineage"`
 	BarrierID          string                     `json:"barrier_id"`
+	CapStamp           string                     `json:"cap_stamp"`
 	ConnectionLimit    int32                      `json:"connection_limit"`
 	RecordedAt         time.Time                  `json:"recorded_at"`
 	Incarnation        Incarnation                `json:"incarnation"`
@@ -111,7 +112,7 @@ func (f Frontier) validate() error {
 	if !f.Incarnation.valid() {
 		bad = append(bad, "missing incarnation")
 	}
-	if f.ConnectionLimit < -1 || f.ConnectionLimit == 0 {
+	if f.CapStamp == "" || f.ConnectionLimit < -1 || f.ConnectionLimit == 0 {
 		bad = append(bad, "unknown or disabled source database connection policy")
 	}
 	if f.SchemaHead < 1 || len(f.Tables) == 0 {

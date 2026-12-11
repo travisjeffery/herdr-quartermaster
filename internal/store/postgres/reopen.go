@@ -151,6 +151,7 @@ type Barrier struct {
 	Reason              string         `json:"reason"`
 	Detail              string         `json:"detail,omitempty"`
 	ObservedIncarnation Incarnation    `json:"observed_incarnation"`
+	CapStamp            string         `json:"cap_stamp"`
 	OriginalConnLimit   int32          `json:"original_connection_limit"`
 	BoundIncarnation    *Incarnation   `json:"bound_incarnation,omitempty"`
 	FrontierSHA256      string         `json:"frontier_sha256,omitempty"`
@@ -214,9 +215,10 @@ type VerifyReport struct {
 
 // TapNonceWindow is the recorded tap nonce rejection window.
 type TapNonceWindow struct {
-	Start time.Time `json:"start"`
-	End   time.Time `json:"end"`
-	TTL   string    `json:"ttl"`
+	Pending bool      `json:"pending,omitempty"`
+	Start   time.Time `json:"start"`
+	End     time.Time `json:"end"`
+	TTL     string    `json:"ttl"`
 }
 
 // ReleaseReport records what a release did.
@@ -338,7 +340,7 @@ func readGate(ctx context.Context, tx pgx.Tx) (gateSnapshot, error) {
 	return snap, nil
 }
 
-const barrierColumns = `id, state, reason, detail, observed_incarnation, original_conn_limit, bound_incarnation, frontier_sha256,
+const barrierColumns = `id, state, reason, detail, observed_incarnation, cap_stamp, original_conn_limit, bound_incarnation, frontier_sha256,
 	opened_at, updated_at, released_at, verify_report, release_report`
 
 func scanBarrier(row pgx.Row) (Barrier, error) {
@@ -347,7 +349,7 @@ func scanBarrier(row pgx.Row) (Barrier, error) {
 		observed, bound       []byte
 		verifyRaw, releaseRaw []byte
 	)
-	if err := row.Scan(&b.ID, &b.State, &b.Reason, &b.Detail, &observed, &b.OriginalConnLimit, &bound, &b.FrontierSHA256,
+	if err := row.Scan(&b.ID, &b.State, &b.Reason, &b.Detail, &observed, &b.CapStamp, &b.OriginalConnLimit, &bound, &b.FrontierSHA256,
 		&b.OpenedAt, &b.UpdatedAt, &b.ReleasedAt, &verifyRaw, &releaseRaw); err != nil {
 		return Barrier{}, err
 	}
@@ -527,8 +529,6 @@ func (r *Reopener) Status(ctx context.Context) (ReopenStatus, error) {
 // refused. It waits until no writer session remains.
 func (r *Reopener) Fence(ctx context.Context, detail string) (Barrier, error) {
 	var out Barrier
-	var opened bool
-	var installationID string
 	err := r.inTx(ctx, true, func(tx pgx.Tx) error {
 		snap, err := readGate(ctx, tx)
 		if err != nil {
@@ -538,35 +538,15 @@ func (r *Reopener) Fence(ctx context.Context, detail string) (Barrier, error) {
 		if err != nil {
 			return err
 		}
-		// A copied barrier describes the source's connection policy. Observe
-		// the target's independent cap under the admin-only restore fence;
-		// never broaden a narrower cap when we later release it.
-		if !b.ObservedIncarnation.Equal(*snap.Live) {
-			observed, err := json.Marshal(snap.Live)
-			if err != nil {
-				return err
-			}
-			b2, err := scanBarrier(tx.QueryRow(ctx, `UPDATE qm_core.restore_barriers SET
-				state='fenced', verify_report=NULL, frontier_sha256='', observed_incarnation=$2::jsonb,
-				original_conn_limit=(SELECT datconnlimit FROM pg_catalog.pg_database WHERE datname=current_database()), updated_at=now()
-				WHERE id=$1 RETURNING `+barrierColumns, b.ID, string(observed)))
-			if err != nil {
-				return err
-			}
-			b = &b2
-		}
-		out, opened = *b, created
-		if err := setDatabaseConnectionLimit(ctx, tx, 0); err != nil {
-			return err
-		}
-		return tx.QueryRow(ctx, `SELECT installation_id FROM qm_core.store_identity WHERE id = 1`).Scan(&installationID)
+		out, err = r.bindDatabaseFence(ctx, tx, snap, *b, created)
+		return err
 	})
 	if err != nil {
 		return Barrier{}, err
 	}
-	// The connection cap is committed before draining. Serialize the drain
-	// with any competing release; never disconnect clients of a new epoch.
-	if err := r.inTx(ctx, true, func(tx pgx.Tx) error {
+	// A crash between the cap commit and this drain is recoverable on the
+	// bound source. Revalidate inside the lock; targets never author receipts.
+	err = r.inTx(ctx, true, func(tx pgx.Tx) error {
 		open, err := openBarrierForUpdate(ctx, tx)
 		if err != nil {
 			return err
@@ -574,17 +554,30 @@ func (r *Reopener) Fence(ctx context.Context, detail string) (Barrier, error) {
 		if open == nil || open.ID != out.ID {
 			return ErrNoBarrier
 		}
-		return r.terminateWriters(ctx, tx)
-	}); err != nil {
-		return out, err
-	}
-	if opened && r.opts.Journal != nil {
-		obs := out.ObservedIncarnation
-		if _, err := r.opts.Journal.Append(ReopenJournalEntry{
-			Kind: JournalFence, InstallationID: installationID, BarrierID: out.ID, Incarnation: &obs,
-		}); err != nil {
-			return out, fmt.Errorf("barrier %s is open but the journal append failed: %w", out.ID, err)
+		if err := r.terminateWriters(ctx, tx); err != nil {
+			return err
 		}
+		if err := checkCapStamp(ctx, tx, open.CapStamp); err != nil {
+			return err
+		}
+		if r.opts.Journal == nil {
+			return nil
+		}
+		snap, err := readGate(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if open.Reason != BarrierReasonOperator || snap.Bound == nil || !open.ObservedIncarnation.Equal(*snap.Live) || !snap.Bound.Equal(*snap.Live) || open.BoundIncarnation == nil || !open.BoundIncarnation.Equal(*snap.Live) {
+			return nil
+		}
+		var installationID, lastRelease string
+		if err := tx.QueryRow(ctx, `SELECT s.installation_id,b.barrier_id FROM qm_core.store_identity s JOIN qm_core.store_incarnation b USING(id) WHERE s.id=1`).Scan(&installationID, &lastRelease); err != nil {
+			return err
+		}
+		return r.opts.Journal.ensureSourceFence(installationID, lastRelease, *open, *snap.Live)
+	})
+	if err != nil {
+		return out, err
 	}
 	return out, nil
 }
@@ -658,7 +651,10 @@ func (r *Reopener) RecordFrontier(ctx context.Context) (Frontier, string, error)
 			return err
 		}
 		f = newFrontier(facts, open.ID, now, *snap.Live)
-		f.ConnectionLimit = open.OriginalConnLimit
+		if err := checkCapStamp(ctx, tx, open.CapStamp); err != nil {
+			return err
+		}
+		f.ConnectionLimit, f.CapStamp = open.OriginalConnLimit, open.CapStamp
 		if r.opts.CaptureArchive != nil {
 			f.Archive = r.opts.CaptureArchive(ctx, f)
 		}
@@ -723,6 +719,9 @@ func (r *Reopener) evaluate(ctx context.Context, tx pgx.Tx, b *Barrier, snap gat
 	rep.FrontierRecordedAt = &ra
 	if !b.ObservedIncarnation.Equal(*snap.Live) || snap.Bound == nil || !snap.Bound.Equal(f.Incarnation) || now.Before(f.RecordedAt) {
 		rep.Failures = append(rep.Failures, "restored binding or clock does not match the recorded source")
+	}
+	if err := checkCapStamp(ctx, tx, b.CapStamp); err != nil {
+		rep.Failures = append(rep.Failures, err.Error())
 	}
 	if err := verifyDatabaseFence(ctx, tx); err != nil {
 		rep.Failures = append(rep.Failures, err.Error())
@@ -901,6 +900,13 @@ func (r *Reopener) Release(ctx context.Context, barrierID string) (ReleaseReport
 	if err != nil {
 		return ReleaseReport{}, err
 	}
+	// Only a transaction *after* the writer release committed can observe a
+	// safe upper endpoint for the nonce window. Until then no overlapping
+	// token can be spent, even across a slow COMMIT or process crash.
+	rep, err = r.finishTapWindow(ctx, rep)
+	if err != nil {
+		return rep, fmt.Errorf("writer barrier committed; nonce exclusion remains fail-closed: %w", err)
+	}
 	if alreadyDone {
 		return rep, nil
 	}
@@ -982,11 +988,10 @@ func (r *Reopener) applyRelease(ctx context.Context, tx pgx.Tx, b *Barrier, snap
 		return rep, fmt.Errorf("stop autonomy: %w", err)
 	}
 	rep.AutonomyStopped = true
-	tag, err := tx.Exec(ctx, `DELETE FROM qm_core.autonomy_leases`)
+	rep.LeasesDropped, err = revertRestoreLeases(ctx, tx)
 	if err != nil {
-		return rep, fmt.Errorf("drop autonomy leases: %w", err)
+		return rep, err
 	}
-	rep.LeasesDropped = tag.RowsAffected()
 	for _, scope := range sortedKeys(f.AutonomyBreakers) {
 		br := f.AutonomyBreakers[scope]
 		tag, err := tx.Exec(ctx, `INSERT INTO qm_core.autonomy_breakers (scope, at, reason) VALUES ($1, $2, $3) ON CONFLICT (scope) DO NOTHING`,
@@ -1016,12 +1021,12 @@ func (r *Reopener) applyRelease(ctx context.Context, tx pgx.Tx, b *Barrier, snap
 	var window TapNonceWindow
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO qm_core.tap_nonce_windows (barrier_id, window_start, window_end, token_ttl)
-		VALUES ($1, $2, now() + $3::interval, $4::interval)
-		RETURNING window_start, window_end, token_ttl::text`,
-		b.ID, start, pgInterval(r.opts.TapClockSkew), pgInterval(r.opts.TapTokenTTL)).Scan(&window.Start, &window.End, &window.TTL); err != nil {
+		VALUES ($1, $2, NULL, $3::interval)
+		RETURNING window_start, token_ttl::text`,
+		b.ID, start, pgInterval(r.opts.TapTokenTTL)).Scan(&window.Start, &window.TTL); err != nil {
 		return rep, fmt.Errorf("record tap nonce window: %w", err)
 	}
-	window.Start, window.End = window.Start.UTC(), window.End.UTC()
+	window.Start, window.Pending = window.Start.UTC(), true
 	rep.TapWindow = window
 
 	// 6. Restore hooks.
@@ -1149,8 +1154,8 @@ func checkReleasePostconditions(ctx context.Context, tx pgx.Tx, barrierID string
 		return checks, errors.New("reapplied circuit breakers differ from the exact source digest")
 	}
 	checks = append(checks, "autonomy_breakers_present")
-	// Probe the tap nonce trigger with synthetic nonces under a savepoint: one
-	// valid inside the window must be refused, one minted after it accepted.
+	// The window has no upper endpoint yet; even a future synthetic token
+	// must be refused until a subsequent transaction observes this commit.
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return checks, err
@@ -1170,9 +1175,9 @@ func checkReleasePostconditions(ctx context.Context, tx pgx.Tx, barrierID string
 		}
 		return tag.RowsAffected(), nil
 	}
-	inside, err = probe(`window_end + token_ttl / 2`)
+	inside, err = probe(`window_start + token_ttl / 2`)
 	if err == nil {
-		after, err = probe(`window_end + token_ttl + interval '1 minute'`)
+		after, err = probe(`clock_timestamp() + token_ttl + interval '1 day'`)
 	}
 	if rerr := sp.Rollback(ctx); err == nil {
 		err = rerr
@@ -1180,7 +1185,7 @@ func checkReleasePostconditions(ctx context.Context, tx pgx.Tx, barrierID string
 	if err != nil {
 		return checks, fmt.Errorf("probe tap nonce window: %w", err)
 	}
-	if inside != 0 || after != 1 {
+	if inside != 0 || after != 0 {
 		return checks, fmt.Errorf("tap nonce window probe: inside accepted=%d after accepted=%d", inside, after)
 	}
 	checks = append(checks, "tap_nonce_window_enforced")

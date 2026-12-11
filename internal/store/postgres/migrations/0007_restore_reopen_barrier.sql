@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS qm_core.restore_barriers (
                          CHECK (reason IN ('operator_fence', 'incarnation_changed', 'incarnation_unbound')),
     detail               TEXT NOT NULL DEFAULT '',
     observed_incarnation JSONB NOT NULL,
+    cap_stamp            TEXT NOT NULL DEFAULT '',
     original_conn_limit  INTEGER NOT NULL CHECK (original_conn_limit >= -1),
     bound_incarnation    JSONB,
     frontier_sha256      TEXT NOT NULL DEFAULT ''
@@ -73,7 +74,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_restore_barriers_one_open
 CREATE TABLE IF NOT EXISTS qm_core.tap_nonce_windows (
     barrier_id   TEXT PRIMARY KEY REFERENCES qm_core.restore_barriers(id),
     window_start TIMESTAMPTZ NOT NULL,
-    window_end   TIMESTAMPTZ NOT NULL,
+    -- NULL while release has not yet been observed committed: fail closed.
+    window_end   TIMESTAMPTZ,
     token_ttl    INTERVAL NOT NULL CHECK (token_ttl > interval '0'),
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (window_end >= window_start)
@@ -91,7 +93,7 @@ BEGIN
         SELECT 1
         FROM qm_core.tap_nonce_windows w
         WHERE NEW.expires_at >= w.window_start
-          AND NEW.expires_at - w.token_ttl <= w.window_end
+          AND (w.window_end IS NULL OR NEW.expires_at - w.token_ttl <= w.window_end)
     ) THEN
         RETURN NULL;
     END IF;

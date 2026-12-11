@@ -223,65 +223,34 @@ func parseReopenJournal(raw []byte) ([]ReopenJournalEntry, int, error) {
 	return out, complete, nil
 }
 
-// Append durably appends e (assigning V, Seq and At) and returns it. It holds
-// an exclusive lock on the file and fsyncs both the file and its directory.
-func (j *ReopenJournal) Append(e ReopenJournalEntry) (ReopenJournalEntry, error) {
+// locked opens the journal under an exclusive lock and hands fn the parsed
+// entries. fn returns the entry to append (nil appends nothing).
+func (j *ReopenJournal) locked(fn func(entries []ReopenJournalEntry) (*ReopenJournalEntry, error)) (ReopenJournalEntry, error) {
 	dir := filepath.Dir(j.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return e, err
+		return ReopenJournalEntry{}, err
 	}
 	f, err := os.OpenFile(j.path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
-		return e, err
+		return ReopenJournalEntry{}, err
 	}
 	defer func() { _ = f.Close() }()
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return e, err
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		return e, err
-	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o077 != 0 {
-		return e, fmt.Errorf("%w: reopen journal %s must be a private regular file", store.ErrCorrupt, j.path)
+		return ReopenJournalEntry{}, err
 	}
 	raw, err := readJournalFile(f)
 	if err != nil {
-		return e, err
+		return ReopenJournalEntry{}, err
 	}
 	entries, complete, err := parseReopenJournal(raw)
 	if err != nil {
-		return e, err
+		return ReopenJournalEntry{}, err
 	}
-	if e.Kind == JournalReleaseIntent {
-		// Compare-and-consume under the same exclusive journal lock, even if
-		// the other releaser is attached to a different database.
-		_, idx, err := latestFrontier(entries, e.InstallationID)
-		if err != nil {
-			return e, err
-		}
-		if entries[idx].FrontierSHA256 != e.FrontierSHA256 {
-			return e, ErrFrontierStale
-		}
-		if err := checkFrontierFresh(entries, idx, Incarnation{}, ""); err != nil {
-			return e, err
-		}
+	ep, err := fn(entries)
+	if err != nil || ep == nil {
+		return ReopenJournalEntry{}, err
 	}
-	if e.Kind == JournalFrontier {
-		if e.Frontier == nil || e.Incarnation == nil {
-			return e, ErrFrontierMissing
-		}
-		var previous *ReopenJournalEntry
-		for i := len(entries) - 1; i >= 0; i-- {
-			if entries[i].InstallationID == e.InstallationID {
-				previous = &entries[i]
-				break
-			}
-		}
-		if previous == nil || (previous.Kind != JournalFence && previous.Kind != JournalFrontier) || previous.BarrierID != e.BarrierID || previous.Incarnation == nil || !previous.Incarnation.Equal(*e.Incarnation) {
-			return e, fmt.Errorf("%w: frontier does not extend the current source fence", ErrFrontierStale)
-		}
-	}
+	e := *ep
 	e.V = reopenJournalVersion
 	e.Seq = int64(len(entries)) + 1
 	if e.At.IsZero() {
@@ -306,11 +275,85 @@ func (j *ReopenJournal) Append(e ReopenJournalEntry) (ReopenJournalEntry, error)
 	if err != nil {
 		return e, err
 	}
-	defer d.Close()
-	if err := d.Sync(); err != nil {
-		return e, err
-	}
-	return e, nil
+	defer func() { _ = d.Close() }()
+	return e, d.Sync()
+}
+
+// Append durably appends e (assigning V, Seq and At) and returns it. It holds
+// an exclusive lock on the file and fsyncs both the file and its directory.
+func (j *ReopenJournal) Append(e ReopenJournalEntry) (ReopenJournalEntry, error) {
+	return j.locked(func(entries []ReopenJournalEntry) (*ReopenJournalEntry, error) {
+		if e.Kind == JournalReleaseIntent {
+			// Compare-and-consume under the same exclusive journal lock, even if
+			// the other releaser is attached to a different database.
+			_, idx, err := latestFrontier(entries, e.InstallationID)
+			if err != nil {
+				return nil, err
+			}
+			if entries[idx].FrontierSHA256 != e.FrontierSHA256 {
+				return nil, ErrFrontierStale
+			}
+			if err := checkFrontierFresh(entries, idx, Incarnation{}, ""); err != nil {
+				return nil, err
+			}
+		}
+		if e.Kind == JournalFrontier {
+			if e.Frontier == nil || e.Incarnation == nil {
+				return nil, ErrFrontierMissing
+			}
+			var previous *ReopenJournalEntry
+			for i := len(entries) - 1; i >= 0; i-- {
+				if entries[i].InstallationID == e.InstallationID {
+					previous = &entries[i]
+					break
+				}
+			}
+			if previous == nil || (previous.Kind != JournalFence && previous.Kind != JournalFrontier) || previous.BarrierID != e.BarrierID || previous.Incarnation == nil || !previous.Incarnation.Equal(*e.Incarnation) {
+				return nil, fmt.Errorf("%w: frontier does not extend the current source fence", ErrFrontierStale)
+			}
+		}
+		return &e, nil
+	})
+}
+
+// ensureSourceFence journals the fence of open, the barrier a bound source
+// committed in its database, unless the journal already has it. It is the
+// retry path for a crash or failed append after the fence committed. It
+// refuses a barrier the journal shows was released (that database is a
+// stale copy) and a database whose last release is not the journal's latest,
+// so a copy restored to before a later release cannot author a fence.
+func (j *ReopenJournal) ensureSourceFence(installationID, lastRelease string, open Barrier, live Incarnation) error {
+	_, err := j.locked(func(entries []ReopenJournalEntry) (*ReopenJournalEntry, error) {
+		latestRelease := ""
+		for _, e := range entries {
+			if e.InstallationID != installationID {
+				continue
+			}
+			switch e.Kind {
+			case JournalReleaseIntent, JournalReleased:
+				if e.BarrierID == open.ID {
+					return nil, fmt.Errorf("%w: barrier %s was already released per the journal; this database is a stale copy", ErrReopenRefused, open.ID)
+				}
+				latestRelease = e.BarrierID
+			}
+		}
+		if latestRelease != lastRelease {
+			return nil, fmt.Errorf("%w: database was last released under %q but the journal's latest release is %q", ErrReopenRefused, lastRelease, latestRelease)
+		}
+		for i := len(entries) - 1; i >= 0; i-- {
+			e := entries[i]
+			if e.InstallationID != installationID {
+				continue
+			}
+			if (e.Kind == JournalFence || e.Kind == JournalFrontier) && e.BarrierID == open.ID && e.Incarnation != nil && e.Incarnation.Equal(live) {
+				return nil, nil
+			}
+			break
+		}
+		inc := live
+		return &ReopenJournalEntry{Kind: JournalFence, InstallationID: installationID, BarrierID: open.ID, Incarnation: &inc}, nil
+	})
+	return err
 }
 
 // latestFrontier returns the last frontier recorded for installationID and
