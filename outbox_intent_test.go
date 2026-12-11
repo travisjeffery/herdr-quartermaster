@@ -239,7 +239,7 @@ func checkOutboxAfterCrash(t *testing.T, counter, item string, wantDeliveries in
 		t.Fatal(err)
 	}
 	cand := outboxCrashCandidate(item)
-	effect := outboxEffectID(OutboxSurfaceDesk, item, cand.Status, cand.ContentHash)
+	effect := outboxEffectID(OutboxSurfaceDesk, item, cand.Status, cand.ContentHash, t0)
 	var states []string
 	for _, r := range recs {
 		if r.ItemID == item {
@@ -585,16 +585,17 @@ func TestDeskDeltaHeldAfterCrash(t *testing.T) {
 }
 
 func TestOutboxEffectIDAndRecords(t *testing.T) {
-	id := outboxEffectID("desk", "item", "needs_you", "h")
-	if id != outboxEffectID("desk", "item", "needs_you", "h") || len(id) != 64 {
-		t.Fatalf("effect id not stable: %s", id)
+	id := outboxEffectID("desk", "item", "needs_you", "h", t0)
+	if id != outboxEffectID("desk", "item", "needs_you", "h", t0.Add(400*time.Nanosecond)) || len(id) != 64 {
+		t.Fatalf("effect id not stable (to the microsecond): %s", id)
 	}
 	for _, other := range []string{
-		outboxEffectID("digest", "item", "needs_you", "h"),
-		outboxEffectID("desk", "item2", "needs_you", "h"),
-		outboxEffectID("desk", "item", "needs_you:x", "h"),
-		outboxEffectID("desk", "item", "needs_you", "h2"),
-		outboxEffectID("desk", "item\x00needs_you", "", "h"),
+		outboxEffectID("digest", "item", "needs_you", "h", t0),
+		outboxEffectID("desk", "item2", "needs_you", "h", t0),
+		outboxEffectID("desk", "item", "needs_you:x", "h", t0),
+		outboxEffectID("desk", "item", "needs_you", "h2", t0),
+		outboxEffectID("desk", "item\x00needs_you", "", "h", t0),
+		outboxEffectID("desk", "item", "needs_you", "h", t0.Add(time.Microsecond)), // a later occurrence
 	} {
 		if other == id {
 			t.Fatalf("effect ids collide: %s", id)
@@ -609,11 +610,11 @@ func TestOutboxEffectIDAndRecords(t *testing.T) {
 	if len(recs) != 2 {
 		t.Fatalf("records = %+v", recs)
 	}
-	if r := recs[0]; r.Surface != "desk" || r.ItemID != "a" || r.State != OutboxDeliveryDelivered || r.Evidence != OutboxEvidenceSenderLedger || r.EffectID != outboxEffectID("desk", "a", "s", "h") {
+	if r := recs[0]; r.Surface != "desk" || r.ItemID != "a" || r.State != OutboxDeliveryDelivered || r.Evidence != OutboxEvidenceSenderLedger || r.EffectID != outboxEffectID("desk", "a", "s", "h", t0) {
 		t.Fatalf("delivered record = %+v", r)
 	}
 	if r := recs[1]; r.Surface != slackCh || r.ItemID != "b" || r.State != OutboxDeliveryHeld || r.Evidence != "" || !r.At.Equal(t0.Add(time.Microsecond)) ||
-		r.EffectID != outboxEffectID(slackCh, "b", "s2", "h2") {
+		r.EffectID != outboxEffectID(slackCh, "b", "s2", "h2", t0.Add(time.Microsecond)) {
 		t.Fatalf("held record = %+v (recorded time kept to the microsecond)", r)
 	}
 	if got := outboxDeliveryRecords(l, "desk"); len(got) != 1 || got[0].ItemID != "a" {
@@ -623,7 +624,7 @@ func TestOutboxEffectIDAndRecords(t *testing.T) {
 		t.Fatalf("digest records (with destinations) = %+v", got)
 	}
 	// The same item announced on two destinations is two effects.
-	if outboxEffectID(slackCh, "b", "s2", "h2") == outboxEffectID(outboxDigestChannel(OutboxDestDesktop), "b", "s2", "h2") {
+	if outboxEffectID(slackCh, "b", "s2", "h2", t0) == outboxEffectID(outboxDigestChannel(OutboxDestDesktop), "b", "s2", "h2", t0) {
 		t.Fatal("per-destination effect ids collide")
 	}
 }
@@ -881,8 +882,10 @@ func TestOutboxReceiverEvidenceSettlesHeldDeliveries(t *testing.T) {
 				return saveOutboxLedgerLocked(l)
 			})
 		}
-		if got, rel, err := reconcileOutboxReceipts(OutboxSurfaceDesk, r, t0.Add(2*time.Minute)); err != nil || got+rel != 0 {
-			t.Fatalf("reconcile settled a superseded intent: received=%d released=%d err=%v", got, rel, err)
+		// The receiver vouches for the first delivery only; a newer one
+		// recorded meanwhile is a separate record and stays held.
+		if got, rel, err := reconcileOutboxReceipts(OutboxSurfaceDesk, r, t0.Add(2*time.Minute)); err != nil || got != 1 || rel != 0 {
+			t.Fatalf("reconcile: received=%d released=%d err=%v, want 1 received", got, rel, err)
 		}
 		held, _ := listOutboxHeld("")
 		if len(held) != 1 || held[0].ContentHash != "h2" {
@@ -1130,15 +1133,19 @@ func TestDeskEventsUnreadableLedgerWithholds(t *testing.T) {
 	}
 }
 
-func TestDigestRenderViewNewestIntentWins(t *testing.T) {
+// digest.md lists an item held on any destination as held, for whichever
+// content each destination holds.
+func TestDigestRenderViewHoldsEveryDestination(t *testing.T) {
 	l := newOutboxLedger()
 	old := OutboxIntent{Surface: outboxDigestChannel(OutboxDestSlack), ItemID: "x", Status: "s", ContentHash: "v1", RecordedAt: t0.Add(time.Hour)}
 	newer := OutboxIntent{Surface: outboxDigestChannel(OutboxDestDesktop), ItemID: "x", Status: "s", ContentHash: "v2", RecordedAt: t0.Add(2 * time.Hour)}
 	putOutboxIntent(&l, newer, t0)
 	putOutboxIntent(&l, old, t0)
-	in, ok := outboxIntentFor(digestRenderView(l), OutboxSurfaceDigest, "x")
-	if !ok || in.ContentHash != "v2" {
-		t.Fatalf("render view intent = %+v, want the newest (v2)", in)
+	view := digestRenderView(l)
+	for _, h := range []string{"v1", "v2"} {
+		if ev := evaluateOutboxCandidate(view, OutboxSurfaceDigest, OutboxCandidate{ItemID: "x", Status: "s", ContentHash: h}, t0.Add(3*time.Hour)); ev.Delta != OutboxDeltaHeld {
+			t.Fatalf("render view classifies %s as %q, want held", h, ev.Delta)
+		}
 	}
 }
 
@@ -1241,7 +1248,13 @@ func TestOutboxReleaseRestoresSupersededHeld(t *testing.T) {
 		}
 		outboxPanicCrash(t, "delivered", func() error { return outboxBasisPass(t, []OutboxCandidate{v2}, t0.Add(time.Hour), true, sent) })
 		outboxPanicCrash(t, "delivered", func() error { return outboxBasisPass(t, []OutboxCandidate{v1}, t0.Add(2*time.Hour), true, sent) })
-		if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, "item-f", outboxReconcileRedeliver, "", t0.Add(3*time.Hour)); err != nil {
+		// Two held deliveries of item-f (v2, then the change back to v1): the
+		// operator names the one to settle.
+		if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, "item-f", outboxReconcileRedeliver, "", t0.Add(3*time.Hour)); err == nil || !strings.Contains(err.Error(), "holds 2 deliveries") {
+			t.Fatalf("ambiguous reconcile = %v", err)
+		}
+		v1Back := outboxEffectID(OutboxSurfaceDesk, "item-f", v1.Status, v1.ContentHash, t0.Add(2*time.Hour))
+		if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, "item-f", outboxReconcileRedeliver, v1Back[:12], t0.Add(3*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 		if err := outboxBasisPass(t, []OutboxCandidate{v1}, t0.Add(4*time.Hour), true, sent); err != nil {
@@ -1253,10 +1266,11 @@ func TestOutboxReleaseRestoresSupersededHeld(t *testing.T) {
 	})
 }
 
-// A pass whose own receipt lands below a record a later clock advanced (the
-// clock stepped back, or another host runs ahead) still records it, so the
-// item is not announced again.
-func TestOutboxOwnReceiptSurvivesNewerRecord(t *testing.T) {
+// Another content observed after this pass's inputs (by a pass that read
+// later, or because the clock stepped back) makes the pass refuse rather
+// than risk announcing stale content: nothing is sent or recorded, and once
+// its clock passes that observation it announces the change once.
+func TestOutboxLaterObservationRefusesUntilClockPasses(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	v1 := outboxCrashCandidate("item-c")
 	v2 := v1
@@ -1265,18 +1279,19 @@ func TestOutboxOwnReceiptSurvivesNewerRecord(t *testing.T) {
 	if err := outboxBasisPass(t, []OutboxCandidate{v1}, t0, true, sent); err != nil {
 		t.Fatal(err)
 	}
-	if err := outboxBasisPass(t, []OutboxCandidate{v1}, t0.Add(2*time.Hour), true, sent); err != nil { // repeat, ahead
+	if err := outboxBasisPass(t, []OutboxCandidate{v1}, t0.Add(2*time.Hour), true, sent); err != nil { // repeat, observed later
 		t.Fatal(err)
 	}
-	if err := outboxBasisPass(t, []OutboxCandidate{v2}, t0.Add(time.Hour), true, sent); err != nil {
-		t.Fatal(err)
+	if err := outboxBasisPass(t, []OutboxCandidate{v2}, t0.Add(time.Hour), true, sent); !errors.Is(err, errOutboxSuperseded) {
+		t.Fatalf("pass behind a later observation: err=%v, want errOutboxSuperseded", err)
 	}
-	l, _ := loadOutboxLedger()
-	if e := l.Channels[OutboxSurfaceDesk].Entries["item-c"]; e.ContentHash != v2.ContentHash || !e.LastReportedAt.Equal(t0.Add(2*time.Hour)) {
-		t.Fatalf("own receipt under a newer record = %+v, want v2 clamped to the newer time", e)
+	if held, _ := listOutboxHeld(""); len(held) != 0 || sent["item-c@"+v2.ContentHash] != 0 {
+		t.Fatalf("refused pass left held=%+v sent=%v", held, sent)
 	}
-	if err := outboxBasisPass(t, []OutboxCandidate{v2}, t0.Add(90*time.Minute), true, sent); err != nil {
-		t.Fatal(err)
+	for _, at := range []time.Duration{3 * time.Hour, 4 * time.Hour} {
+		if err := outboxBasisPass(t, []OutboxCandidate{v2}, t0.Add(at), true, sent); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if n := sent["item-c@"+v2.ContentHash]; n != 1 {
 		t.Fatalf("v2 announced %d times, want 1", n)
@@ -1329,7 +1344,7 @@ func TestOutboxReconcileGraceAndEffectMatch(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cand := outboxCrashCandidate("item-e")
 	outboxPanicCrash(t, "delivered", func() error { return outboxBasisPass(t, []OutboxCandidate{cand}, t0, true, nil) })
-	effect := outboxEffectID(OutboxSurfaceDesk, cand.ItemID, cand.Status, cand.ContentHash)
+	effect := outboxEffectID(OutboxSurfaceDesk, cand.ItemID, cand.Status, cand.ContentHash, t0)
 	if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, "item-e", outboxReconcileDelivered, "", t0.Add(10*time.Second)); err == nil || !strings.Contains(err.Error(), "may still be delivering") {
 		t.Fatalf("reconcile inside the grace = %v", err)
 	}
@@ -1343,5 +1358,114 @@ func TestOutboxReconcileGraceAndEffectMatch(t *testing.T) {
 	e := commandEnv{Cfg: Config{Operator: "tj"}, Stdout: &out, Stderr: &out, Getenv: func(string) string { return "" }}
 	if err := outboxCmd(e, []string{"reconcile", "desk", "item-e", "--effect", effect[:12], "--delivered"}); err == nil || !strings.Contains(err.Error(), "no held delivery") {
 		t.Fatalf("CLI --effect parse/settled = %v", err)
+	}
+}
+
+// Two unconfirmed deliveries of one item in a row: the first is never lost,
+// so settling the second, or a concurrent pass, cannot announce the first's
+// content twice or drop a change back to the receipted content.
+func TestOutboxSeveralHeldDeliveriesPerItem(t *testing.T) {
+	a := outboxCrashCandidate("item-m")
+	b, c := a, a
+	b.ContentHash, c.ContentHash = outboxContentHash("b"), outboxContentHash("c")
+	effectAt := func(cand OutboxCandidate, at time.Time) string {
+		return outboxEffectID(OutboxSurfaceDesk, cand.ItemID, cand.Status, cand.ContentHash, at)[:12]
+	}
+
+	t.Run("flap back after a second unconfirmed attempt is not announced again", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		sent := map[string]int{}
+		outboxPanicCrash(t, "delivered", func() error { return outboxBasisPass(t, []OutboxCandidate{a}, t0, true, sent) })
+		outboxPanicCrash(t, "intent-committed", func() error { return outboxBasisPass(t, []OutboxCandidate{b}, t0.Add(time.Hour), true, sent) })
+		if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, "item-m", outboxReconcileRedeliver, effectAt(b, t0.Add(time.Hour)), t0.Add(2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := outboxBasisPass(t, []OutboxCandidate{a}, t0.Add(3*time.Hour), true, sent); err != nil {
+			t.Fatal(err)
+		}
+		if n := sent["item-m@"+a.ContentHash]; n != 1 {
+			t.Fatalf("a announced %d times, want 1 (still held)", n)
+		}
+	})
+
+	t.Run("change back after a second unconfirmed attempt is announced", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		sent := map[string]int{}
+		if err := outboxBasisPass(t, []OutboxCandidate{a}, t0, true, sent); err != nil {
+			t.Fatal(err)
+		}
+		outboxPanicCrash(t, "delivered", func() error { return outboxBasisPass(t, []OutboxCandidate{b}, t0.Add(time.Hour), true, sent) })
+		outboxPanicCrash(t, "intent-committed", func() error { return outboxBasisPass(t, []OutboxCandidate{c}, t0.Add(2*time.Hour), true, sent) })
+		if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, "item-m", outboxReconcileRedeliver, effectAt(c, t0.Add(2*time.Hour)), t0.Add(3*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := outboxBasisPass(t, []OutboxCandidate{a}, t0.Add(4*time.Hour), true, sent); err != nil {
+			t.Fatal(err)
+		}
+		if n := sent["item-m@"+a.ContentHash]; n != 2 {
+			t.Fatalf("a announced %d times, want 2 (first, then the change back past held b)", n)
+		}
+	})
+
+	t.Run("a concurrent pass sees the earlier held delivery", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		sent := map[string]int{}
+		outboxPanicCrash(t, "delivered", func() error { return outboxBasisPass(t, []OutboxCandidate{a}, t0, true, sent) })
+		outboxAtStage(t, "intent-committed", func() {
+			if err := outboxBasisPass(t, []OutboxCandidate{a}, t0.Add(2*time.Hour), true, sent); err != nil {
+				t.Fatalf("concurrent pass: %v", err)
+			}
+		})
+		l, _ := loadOutboxLedger()
+		_, err := outboxPass{Surface: OutboxSurfaceDesk, Candidates: []OutboxCandidate{b}, Now: t0.Add(time.Hour), Basis: &l, ReplaceActive: true}.run(func() error {
+			return errors.New("connection refused")
+		})
+		if err == nil {
+			t.Fatal("want delivery error")
+		}
+		if n := sent["item-m@"+a.ContentHash]; n != 1 {
+			t.Fatalf("a announced %d times, want 1", n)
+		}
+		if held, _ := listOutboxHeld(""); len(held) != 1 || held[0].ContentHash != a.ContentHash {
+			t.Fatalf("held = %+v, want a only", held)
+		}
+	})
+
+	t.Run("a confirmed later delivery clears the earlier unconfirmed ones", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		outboxPanicCrash(t, "delivered", func() error { return outboxBasisPass(t, []OutboxCandidate{a}, t0, true, nil) })
+		if err := outboxBasisPass(t, []OutboxCandidate{b}, t0.Add(time.Hour), true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if held, _ := listOutboxHeld(""); len(held) != 0 {
+			t.Fatalf("held after b was confirmed = %+v", held)
+		}
+	})
+}
+
+// A qualified receiver tells a change back from the earlier delivery of the
+// same content: each occurrence is its own effect, so an unsent change back
+// is not mistaken for the first, already-received one.
+func TestOutboxReceiverTellsOccurrencesApart(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	a := outboxCrashCandidate("item-o")
+	b := a
+	b.ContentHash = outboxContentHash("b")
+	r := &outboxFixtureReceiver{dir: t.TempDir(), vouch: true}
+	if err := outboxReceiverPass(r, a, t0); err != nil {
+		t.Fatal(err)
+	}
+	outboxPanicCrash(t, "delivered", func() error { return outboxReceiverPass(r, b, t0.Add(time.Hour)) })
+	outboxPanicCrash(t, "intent-committed", func() error { return outboxReceiverPass(r, a, t0.Add(2*time.Hour)) })
+	for i := 3; i <= 5; i++ {
+		if err := outboxReceiverPass(r, a, t0.Add(time.Duration(i)*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readOutboxCounter(t, filepath.Join(r.dir, "counter.json"))["item-o"]; got != 3 {
+		t.Fatalf("effects applied = %d, want 3 (a, b, then the change back to a once)", got)
+	}
+	if held, _ := listOutboxHeld(""); len(held) != 0 {
+		t.Fatalf("held = %+v, want none", held)
 	}
 }

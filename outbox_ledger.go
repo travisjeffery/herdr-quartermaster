@@ -299,11 +299,12 @@ func evaluateOutboxCandidate(ledger OutboxLedger, surface string, cand OutboxCan
 	}
 	ch := ledger.Channels[surface]
 	prev, ok := ch.Entries[cand.ItemID]
-	in, hasIntent := outboxIntentFor(ledger, surface, cand.ItemID)
-	if hasIntent && in.matches(cand) {
+	intents := outboxIntentsFor(ledger, surface, cand.ItemID)
+	hasIntent := len(intents) > 0
+	if i := slices.IndexFunc(intents, func(in OutboxIntent) bool { return in.matches(cand) }); i >= 0 {
 		// An earlier pass recorded the intent to announce exactly this and
 		// never recorded a receipt: whether it arrived is unknown.
-		days := outboxDayCount(in.RecordedAt, now, 1)
+		days := outboxDayCount(intents[i].RecordedAt, now, 1)
 		return OutboxEvaluation{
 			ItemID:       cand.ItemID,
 			Delta:        OutboxDeltaHeld,
@@ -582,13 +583,8 @@ func digestRenderView(l OutboxLedger) OutboxLedger {
 			continue
 		}
 		for _, in := range outboxIntents(l, ch) {
-			// The newest intent per item wins: an older one may be for content
-			// the item has since moved past.
-			if cur, ok := union.Entries[in.ItemID]; ok && !in.RecordedAt.After(cur.FirstReportedAt) {
-				continue
-			}
 			in.Surface = OutboxSurfaceDigest
-			union.Entries[in.ItemID] = in.entry()
+			union.Entries[in.key()] = in.entry()
 		}
 	}
 	key := outboxIntentChannel(OutboxSurfaceDigest)

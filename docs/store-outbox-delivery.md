@@ -69,7 +69,7 @@ Every pass that makes an external delivery (`outboxPass` in
 | Delivery outcome | Intents | Next pass |
 | --- | --- | --- |
 | succeeded, receipt saved | removed with the ledger advance | `repeat` |
-| failed definitely (nothing was sent) | removed (a held intent it replaced is put back) | announces again: a retry, not a duplicate |
+| failed definitely (nothing was sent) | removed (any other held delivery of the item stays) | announces again: a retry, not a duplicate |
 | failed with an unknown outcome | kept | `held` |
 | process died before the receipt saved | kept | `held` |
 | process died after the receipt saved | removed | `repeat` |
@@ -91,10 +91,13 @@ reached its sink. Its item is classified `held`:
 
 A held delivery stops being held when:
 
-- the item's status or content changes, which is a different effect: the new
-  content is announced once and supersedes the held intent (including a
-  change back to the last receipted content, since the sink may show the
-  held content last);
+- a later delivery of the item is confirmed: the sink has that one, so
+  earlier unconfirmed ones no longer matter. Until then a change to other
+  content is announced once and recorded as a further intent beside the held
+  one, never over it; an item can hold several unconfirmed deliveries, and
+  content matching any of them stays held. A change back to the last
+  receipted content counts as a change, since the sink may show a held
+  content last;
 - the item stops being pending on a full render (desk view, digest), at least
   15 minutes after the intent, so a concurrent pass still delivering is not
   disturbed;
@@ -110,9 +113,12 @@ quartermaster outbox reconcile <channel> <item-id> --redeliver   # it did not: a
 `<channel>` is `desk`, `digest/stdout`, `digest/desktop` or `digest/slack`;
 `--redeliver` re-sends to that destination only (when the receipted entry
 already has the held content, it is dropped too, so the next pass announces
-it). `outbox held` lists each delivery's effect ID; `--effect <prefix>`
-settles it only if it is still that delivery. An intent recorded less than 30
-seconds ago is refused, since a live pass may still be delivering it.
+it; for `desk`, the next full desk view announces it, since a desk delta
+does not go back past its cursor). `outbox held` lists each delivery's
+effect ID; `--effect <prefix>` settles only that delivery, and is required
+when an item holds several. Confirming one delivered also clears the item's
+earlier held ones. An intent recorded less than 30 seconds ago is refused,
+since a live pass may still be delivering it.
 
 Each reconciliation is journaled. Whether a notification reached the operator
 is the operator's call, so Layer 2 (the exec coordinator) is refused
@@ -182,13 +188,13 @@ is an ordinary ledger entry in its intent channel:
 | Ledger field (`qm_core.outbox_ledger_entries` column) | Intent meaning |
 | --- | --- |
 | `channel` | `intent:` + delivery channel |
-| `item_id` | the item (or `event:<hash>` for a change line) |
+| `item_id` | the item (or `event:<hash>` for a change line), `#`, and the first 16 hex digits of the effect ID, so an item can hold several |
 | `last_reported_status` | the status being announced (the line, for an event) |
 | `content_hash` | the content hash being announced |
 | `first_reported_at`, `last_reported_at` | when the intent was recorded, to the microsecond |
 | `day_count` | always 1 |
 
-At most one intent exists per item and delivery channel. The intent channel is removed
+Each unconfirmed delivery of an item is its own row. The intent channel is removed
 (including its `qm_core.outbox_channel_cursors` row) when its last intent is,
 so a ledger with no intents is identical to one that never had any.
 
@@ -196,10 +202,13 @@ so a ledger with no intents is identical to one that never had any.
 
 `outbox_intent.go` exposes, for restore and recovery checks:
 
-- `outboxEffectID(channel, itemID, status, contentHash)`: the stable identity
-  of one logical delivery to one destination, a SHA-256 over a versioned,
-  NUL-separated tuple. The same announcement to the same destination always
-  has the same effect ID; the same item on two destinations is two effects.
+- `outboxEffectID(channel, itemID, status, contentHash, occurred)`: the
+  stable identity of one logical delivery to one destination, a SHA-256 over
+  a versioned, NUL-separated tuple ending in the time the delivery was first
+  intended (to the microsecond; the receipted entry's first-reported time).
+  Resending the same intent keeps the same ID; the same item on two
+  destinations is two effects, and a change back to content announced
+  before is a new effect, so a receiver can tell it from the first.
 - `outboxDeliveryRecords(ledger, filter)` and `listOutboxDeliveries(filter)`:
   every effect on a channel (`digest` also matches its destinations) with its
   effect ID and state: `delivered` (a receipted ledger entry, the item's last
@@ -241,10 +250,10 @@ outside the restored database; it is not part of this model.
   Non-decision events (delegation results) are not ledger items; a reader
   resumes them from its own cursor. `quartermaster desk events`, a read-only
   view, lists decisions withheld when the ledger cannot be read.
-- **One held content per item.** An item holds at most one unconfirmed
-  delivery per destination. If a second delivery of other content is also
-  left unconfirmed and the item then changes back to the first content, that
-  first content may be announced once more.
+- **Clock steps fail safe.** Recency between passes is judged by wall clock.
+  When a pass's inputs predate another content's report or intent (a newer
+  pass, or a clock that stepped back), it refuses: nothing is sent or
+  recorded and it exits with an error until its clock passes that record.
 - **JSON carries the marker, not a redaction.** Desk and digest JSON keep a
   decision's full fields for `repeat`, `held` and `withheld` items, as they
   always did for repeats; `outbox_delta` says whether it is an announcement.
@@ -254,9 +263,9 @@ outside the restored database; it is not part of this model.
   notification sent for another reason.
 - **Concurrent passes.** A pass rendered from a ledger snapshot that has
   changed refuses before delivering and re-renders, up to three attempts;
-  one whose inputs are older than another pass's record refuses outright.
-  Recency between passes is judged by their clocks, so passes on hosts
-  with skewed clocks share one ledger less safely.
+  one whose inputs are older than another pass's record of other content
+  refuses outright. Passes on hosts with skewed clocks share one ledger less
+  safely: they refuse more often.
 
 ## Tests
 
@@ -277,5 +286,6 @@ unknown and definite failures, upgrade seeding, unreadable ledger), operator
 reconciliation, a qualified fixture destination's evidence, and concurrent
 passes (superseded receipts, a slower full render, stale content over a
 newer hold or record, a release after the render, a revert past a held
-delivery, a failed attempt over a held delivery, a backward clock step) are
-covered end to end.
+delivery, several unconfirmed deliveries of one item, a failed attempt over a
+held delivery, a later observation or clock step) and a qualified receiver
+telling occurrences of the same content apart are covered end to end.
