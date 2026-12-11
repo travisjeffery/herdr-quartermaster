@@ -28,6 +28,10 @@ type StateSnapshot struct {
 	Outbox        map[string]*OutboxRecord       `json:"outbox"`
 	// UsedChildInstances enforces global non-reusable child_instance_id uniqueness.
 	UsedChildInstances map[string]string `json:"used_child_instances"`
+	// DirectCloses holds witness-sealed direct task closes (keyed by
+	// DirectCloseKey). omitempty keeps state roots of installations without
+	// direct closes byte-identical to earlier releases.
+	DirectCloses map[string]*DirectCloseRecord `json:"direct_closes,omitempty"`
 }
 
 func NewStateSnapshot(meta InstallationMeta) *StateSnapshot {
@@ -75,6 +79,9 @@ func (s *StateSnapshot) ensureMaps() {
 	}
 	if s.UsedChildInstances == nil {
 		s.UsedChildInstances = make(map[string]string)
+	}
+	if s.DirectCloses == nil {
+		s.DirectCloses = make(map[string]*DirectCloseRecord)
 	}
 }
 
@@ -178,6 +185,9 @@ type StoreTx interface {
 	PutCancellation(c *CancellationRecord)
 	AppendAudit(entry AuditEntry)
 	PutOutbox(rec *OutboxRecord)
+
+	GetDirectClose(key string) (*DirectCloseRecord, bool)
+	PutDirectClose(rec *DirectCloseRecord)
 
 	// RecordProtectedLookup increments protected_lookups explicitly when needed.
 	RecordProtectedLookup()
@@ -525,4 +535,14 @@ func (t *MemTx) AppendAudit(entry AuditEntry) {
 
 func (t *MemTx) PutOutbox(rec *OutboxRecord) {
 	t.state.Outbox[rec.OutboxID] = rec
+}
+
+func (t *MemTx) GetDirectClose(key string) (*DirectCloseRecord, bool) {
+	t.lookups++
+	rec, ok := t.state.DirectCloses[key]
+	return rec, ok
+}
+
+func (t *MemTx) PutDirectClose(rec *DirectCloseRecord) {
+	t.state.DirectCloses[DirectCloseKey(rec.TaskID, rec.Incarnation)] = rec
 }

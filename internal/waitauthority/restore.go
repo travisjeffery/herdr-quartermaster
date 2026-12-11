@@ -173,6 +173,7 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 			tx.SetMeta(m)
 			return nil
 		}); err != nil {
+			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "continuity_record_failed")
 			return nil, NewStoppedBarrierError()
 		}
 		return &frontier, nil
@@ -261,6 +262,9 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 		recordReplayedCommits(tx, replayedCommits)
 		return nil
 	}); err != nil {
+		// Storage refused the witness redo (for example a row the replay needs
+		// was lost with the restore): continuity stays unproven and STOPPED.
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "redo_replay_rejected_by_storage")
 		return nil, NewStoppedBarrierError()
 	}
 	return &frontier, nil

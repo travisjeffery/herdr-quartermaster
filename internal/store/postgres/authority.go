@@ -281,6 +281,11 @@ func authPreSealProtocolError(err error) *waitauthority.ProtocolError {
 			"reason": "storage_conflict",
 		}, "Storage conflict before witness seal: %v", err)
 	}
+	if errors.Is(err, store.ErrNotFound) {
+		return waitauthority.NewError(waitauthority.CodeInvalidRequest, map[string]any{
+			"reason": "storage_not_found",
+		}, "Storage row missing before witness seal: %v", err)
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		if pgErr.Code == "42501" {
@@ -762,6 +767,7 @@ func authWriteEntities(ctx context.Context, q authQuerier, before, after *waitau
 	}
 	steps := []func(context.Context, authQuerier, *waitauthority.StateSnapshot, *waitauthority.StateSnapshot, bool) error{
 		authWriteBeads,
+		authWriteDirectCloses,
 		authWriteTargets,
 		authWriteDecisions,
 		authWriteReceipts,
@@ -1501,6 +1507,7 @@ func authLoadSnapshot(ctx context.Context, q authQuerier, installationID string,
 		authLoadBeads, authLoadDecisions, authLoadReceipts, authLoadSubmissions, authLoadTargets,
 		authLoadDeliveries, authLoadEffectSlots, authLoadObligations, authLoadChallenges,
 		authLoadIdempotency, authLoadCancellations, authLoadAudit, authLoadOutbox, authLoadUsedChildren,
+		authLoadDirectCloses,
 	}
 	for _, load := range loaders {
 		if err := load(ctx, q, snap, lock); err != nil {
@@ -2047,6 +2054,7 @@ func authDescribeDiff(want, got *waitauthority.StateSnapshot) string {
 		{"challenges", want.Challenges, got.Challenges}, {"idempotency", want.Idempotency, got.Idempotency},
 		{"cancellations", want.Cancellations, got.Cancellations}, {"audit", want.Audit, got.Audit},
 		{"outbox", want.Outbox, got.Outbox}, {"used_child_instances", want.UsedChildInstances, got.UsedChildInstances},
+		{"direct_closes", want.DirectCloses, got.DirectCloses},
 	}
 	var diffs []string
 	for _, s := range sections {

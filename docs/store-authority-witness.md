@@ -1,0 +1,196 @@
+# Postgres store: authority witness outside PGDATA
+
+With `[store] backend = "postgres"`, every authority write is sealed against a
+durable witness log that lives outside PGDATA, on a different device. After a
+PGDATA restore, the witness shows whether PostgreSQL still holds every
+acknowledged authority commit. If it does not, the runtime stops authority
+writes and keeps them stopped until an operator releases them. This is RFC
+decision D7 in `docs/design/postgres-store-rfc.md`.
+
+The legacy backend is unchanged: nothing here runs unless the Postgres backend
+is selected.
+
+## What is sealed
+
+The authority state is the `waitauthority` snapshot that
+`postgres.AuthorityStore` loads from `qm_auth.*` and the authority columns of
+`qm_core.tasks`. Its state root is `ComputeStateRoot`. Every committed change
+advances `qm_auth.installations.commit_pos`, appends a `qm_auth.commits` row
+(`prev_state_root` -> `new_state_root`), and appends one witness record that
+carries the same position, roots, fence term, time, and full redo snapshot.
+
+The CLI close (`quartermaster close` on the Postgres backend) is the production
+authority write path. It still runs every autonomy, autoresearch, and verifier
+gate first, then calls `Engine.CommitDirectClose`. That adds a
+`DirectCloseRecord` (task, incarnation, mode, eval state, verifier status,
+actor, reason, commit position, fence term, close time) to the snapshot. The
+store writes it as a `qm_auth.close_proofs` row (with `proof_json.authority_path
+= "direct_close_v1"` and the exact record), closes the task through
+`guard_task_lifecycle()`, and verifies that the rows read back to exactly the
+sealed snapshot. Close modes, actor attribution, the close guard, and role
+grants are unchanged. Proof rows written before sealing (commit position 0)
+and legacy import proofs have no marker, so they are not part of the
+authority snapshot. No migration is needed.
+
+## Ordering and uncertain outcomes
+
+Each sealed commit runs in one PostgreSQL transaction as `qm_authority`:
+
+1. Take the installation advisory lock, then lock the installation row and
+   the task row.
+2. Stage the rows, advance `commit_pos`, write `qm_auth.commits`, and verify
+   the round trip.
+3. Append the witness frame and `fsync` it. Concurrent appenders are
+   serialized by an `flock` on the witness lock file.
+4. `COMMIT`.
+
+| Failure | Result |
+| --- | --- |
+| Storage rejects the change before step 3 (row missing, stale incarnation, already closed, constraint) | Rollback. Nothing reaches the witness, and the installation stays ACTIVE. |
+| The witness rejects the record (gap, root mismatch, stale fence, clock rollback, foreign installation) | Rollback, and the installation latches STOPPED. |
+| The witness write or `fsync` fails | The outcome is uncertain. The witness handle is poisoned for the rest of the process, the storage transaction rolls back, and the installation latches STOPPED. The next process sees the witness one commit ahead and follows the restore path below. The commit is never admitted twice. |
+| `COMMIT` fails after the witness append | The installation latches STOPPED (`storage_commit_failed_after_tx`). |
+
+## Witness log format and fail-closed reads
+
+`$DIR/authority-witness.log` is a list of frames. Each frame is `QMW1`, a
+uint32 length, a CRC-32C, and a JSON payload. The payload carries a sequence
+number and the SHA-256 of the previous payload. Frame 0 is the genesis
+checkpoint: witness id, installation, lineage, epoch, fence term, checkpoint
+position, root, and snapshot. Every later frame is one commit, and its redo
+digest must equal its new state root.
+
+Every open, append, and read barrier reads the whole log from disk and checks
+it again. Each of these fails closed:
+
+- the directory or log is missing
+- the log is empty
+- a header or frame is torn, including a partial tail left by a crash during an
+  append
+- a CRC fails, or the frame chain is broken (a frame deleted, reordered, or
+  spliced, even with a recomputed checksum)
+- a commit does not chain: wrong installation, lineage, or epoch; a fence-term
+  regression; a commit-position gap; a root mismatch; missing redo; or a clock
+  rollback
+- the log names a different witness id than the one this handle opened
+- an unknown field appears
+
+Nothing truncates, re-anchors, or re-enrolls a log.
+
+Compaction keeps the log bounded. Past 64 MiB, it rewrites the log as a
+next-generation genesis checkpoint that keeps the last 64 commits as
+replayable redo. The new log is written to a temporary file, synced, renamed
+into place, and the directory is synced. Compaction preserves the frontier,
+fence term, time high-water mark, and witness id. Storage restored to before
+the retained checkpoint fails closed.
+
+## Independence of the witness location
+
+`OpenFileWitness` and `InitFileWitness` reject a witness location that does not
+meet all of these:
+
+- the path is absolute and has no symlinks
+- the directory is `0700`, and the log and lock files are owner-only, all owned
+  by the effective uid
+- every ancestor directory is owned by root or the effective uid, and none is
+  writable by group or others unless it is sticky
+- the directory is not inside PGDATA and does not contain it
+- the directory is on a different device (`st_dev`) from PGDATA
+
+`FileWitnessOptions.AllowSameDevice` is a test-only override for isolated
+fixtures. It is a Go field with no environment or config switch. Production
+never sets it, and when it applies the report shows
+`independence.same_device_override = true`. In that case `Verified()` on the
+continuity report is false.
+
+A different `st_dev` is the strongest check available locally. It cannot prove
+that two filesystems are on different physical media or hosts. The operator
+still chooses a location that does not share PGDATA's failure domain.
+
+## Startup gate
+
+The first authority use in each process opens the witness and runs
+`Engine.CheckContinuity`. That check reads the storage snapshot and the
+witness read barrier inside one storage transaction that changes nothing, under
+the installation lock, so a commit in flight never looks like a gap. The
+results are:
+
+| Status | Meaning |
+| --- | --- |
+| `verified` | ACTIVE, and storage matches the witness frontier (position, root, installation, lineage, epoch). The witness id must also equal the id sealed at enrollment. Writes proceed. |
+| `stopped` | A STOPPED barrier is already stored. Writes are refused. |
+| `behind` / `ahead` / `diverged` / `foreign` / `unavailable` (witness or clock) | The gate latches STOPPED with `EnterStoppedBarrier`, then runs `Engine.VerifyRestoreContinuity`. With gap-free witnessed redo, that replays the lost commits read/repair-only and records `continuity_proved`. Otherwise it records why continuity is unproven. Either way, writes stay refused. |
+| `unavailable` (storage) | A transient error. Nothing is latched. |
+
+A failed gate is never cached. A missing, torn, corrupt, insecure, or foreign
+witness, or a missing directory setting, refuses the write in that process
+without latching a barrier, because the problem might be local to that process.
+Every authority write still needs a witness that opens and verifies.
+
+Release is a separate, explicit step: `ReleaseFromStopped`, which
+`releaseAuthorityBarrier` wraps. It requires proved continuity and the
+operator's confirmations of isolation, clock and config, and ownership of
+indeterminate dispositions. It reopens the same history under a strictly
+higher fence term and seals the release against the witness. If continuity is
+unproven (for example, the lost interval needs a task row that the restored
+PGDATA never had), release is refused.
+
+## Read-only frontier contract for restore and reopen gates
+
+`pgRuntime.authorityContinuityStatus(ctx)` returns `authorityContinuityReport`
+and never writes:
+
+- `continuity`: `waitauthority.ContinuityResult`, containing the status and
+  reason; installation, lineage, and epoch; storage commit position, root,
+  fence term, barrier, uncertainty, and whether continuity was proved; the
+  witness frontier position, root, fence term, checkpoint position, and time
+  high-water mark; whether the redo can be replayed; and the uncovered
+  interval (`uncovered_from..uncovered_to`)
+- `witness_id` and `enrolled_witness_id`
+- `independence`: the directory, the resolved protected paths,
+  `separate_device`, `same_device_override`, and `owner_only`
+
+`report.Verified()` is true only when continuity is `verified`, the witness is
+the enrolled one, and its location qualifies with no override. Restore and
+reopen gates must treat anything else as unproven.
+
+## Configuration and enrollment
+
+- Directory: set `QUARTERMASTER_AUTHORITY_WITNESS_DIR` (or a legacy prefix from
+  `envNames`) to an absolute, owner-only directory on a different device from
+  PGDATA. If it is unset, Postgres closes are refused.
+- Enrollment: `pgRuntime.enrollAuthorityWitness(ctx, dir, actor)` is explicit
+  and one-shot. If no `qm_auth.installations` row exists, it seeds one using
+  the cluster installation id. It refuses a STOPPED installation and any
+  directory that already holds a log. It anchors the witness at the current
+  committed snapshot, then seals a `witness.enroll` audit entry that names the
+  witness id. An installation that already has an enrollment entry refuses any
+  further enrollment, so a lost witness cannot be quietly replaced. Before
+  enrollment, Postgres closes are refused.
+
+## Limitations
+
+- **No CLI or config key yet.** Enrollment, status, explicit re-verification,
+  and release are Go entry points (`enrollAuthorityWitness`,
+  `authorityContinuityStatus`, `verifyAuthorityContinuity`,
+  `releaseAuthorityBarrier`). They still need a `quartermaster store witness
+  {init,status,verify,release}` command branch and a `[store]
+  authority_witness_dir` key, and those files belong to other work. Until both
+  exist, a live Postgres install cannot enroll from the CLI, so Postgres
+  closes are refused.
+- **One local witness.** There is no quorum. `QuorumVerified` means the log was
+  read from fsync'd storage under the witness lock after full validation.
+- **No torn-tail repair.** Recovering from a torn tail is an operator decision,
+  and there is no tool for it. The installation stays refused until the log is
+  repaired from a verified copy.
+- **Redo only covers sealed authority state.** Writes made by the app and worker
+  roles (task creation, notes, and other `qm_core` and operational rows) are
+  not in the witness. If replay needs a row that the restore lost, replay is
+  refused and continuity stays unproven. Reconciling those writes belongs to
+  the restore and reopen work.
+- **Cost grows with history.** Each authority transaction loads every sealed
+  direct close (a JSON-filtered scan of `qm_auth.close_proofs`), and each
+  witness record carries the full snapshot. Compaction bounds the log, but not
+  the per-commit cost.
+- **Unix only.** Ownership, device ids, and `flock` are Unix features. On other
+  platforms, opening the witness fails closed.

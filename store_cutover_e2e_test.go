@@ -322,6 +322,20 @@ port = %d
 		if err := run([]string{"bd-compat", "close", "leg-1"}); !errors.Is(err, store.ErrCloseRequiresAuthority) {
 			t.Fatalf("bd-compat close err = %v, want ErrCloseRequiresAuthority", err)
 		}
+		// Postgres closes are sealed against an explicitly enrolled authority
+		// witness outside PGDATA (same-device override: isolated fixture only).
+		witnessDir := filepath.Join(fx.root, "authority-witness")
+		t.Setenv(envNames(authorityWitnessDirSuffix)[0], witnessDir)
+		prevSameDevice := authorityWitnessAllowSameDevice
+		authorityWitnessAllowSameDevice = true
+		t.Cleanup(func() { authorityWitnessAllowSameDevice = prevSameDevice })
+		rt, _, err := openRuntimePG(context.Background())
+		if err != nil {
+			t.Fatalf("openRuntimePG: %v", err)
+		}
+		if _, err := rt.enrollAuthorityWitness(context.Background(), witnessDir, "alice"); err != nil {
+			t.Fatalf("enrollAuthorityWitness: %v", err)
+		}
 		// Operator close via closeBead succeeds through qm_authority and writes qm_auth.close_proofs.
 		var out bytes.Buffer
 		env := liveCloseEnv(cfg)
