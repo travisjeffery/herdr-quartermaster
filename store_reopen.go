@@ -192,7 +192,7 @@ func openStoreReopener(e storeOpsEnv, pf storePathFlags, role string) (*postgres
 			var out bytes.Buffer
 			probe := e
 			probe.Ctx, probe.Stdout, probe.Stderr = ctx, &out, io.Discard
-			args := []string{"wal", "status", "--pgdata", paths.PGData, "--data-dir", paths.DataDir, "--config-dir", paths.ConfigDir, "--backup-dir", paths.BackupDir, "--socket-dir", paths.SocketDir, "--database", paths.Database, "--port", strconv.Itoa(paths.Port), "--ack-lsn", f.WALLSN, "--json"}
+			args := []string{"wal", "status", "--pgdata", paths.PGData, "--data-dir", paths.DataDir, "--config-dir", paths.ConfigDir, "--backup-dir", paths.BackupDir, "--socket-dir", paths.SocketDir, "--database", paths.Database, "--port", strconv.Itoa(paths.Port), "--ack-lsn", f.WALLSN, "--wait", "65s", "--json"}
 			if err := storeCmd(probe, args); err != nil {
 				return nil
 			}
