@@ -86,12 +86,6 @@ func (e *Engine) CommitDirectClose(ctx context.Context, req DirectCloseRequest) 
 		perr.InternalReason = "witness_unavailable"
 		return nil, perr
 	}
-	now, bounded := e.clock.Now()
-	if !bounded {
-		return nil, NewStoppedBarrierError()
-	}
-	now = normalizeStoredTime(now)
-
 	mode, eval, verifier := DirectCloseModeVerifier, DirectCloseEvalVerified, string(VerifierPass)
 	if req.Operator {
 		mode, eval, verifier = DirectCloseModeOperator, DirectCloseEvalOperator, string(VerifierNotRun)
@@ -102,10 +96,24 @@ func (e *Engine) CommitDirectClose(ctx context.Context, req DirectCloseRequest) 
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
+		// Sample the clock under the storage owner's lock so a writer that
+		// committed while this one waited can never look like a clock rollback.
+		now, perr := e.lockedNow()
+		if perr != nil {
+			outErr = perr
+			return perr
+		}
 		m := tx.Meta()
 		if perr := e.checkTxBarrierAndFence(tx, m.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
+		}
+		if _, governed := tx.GetBead(req.TaskID); governed {
+			outErr = NewError(CodeInvalidTransition, map[string]any{
+				"reason":  "authority_governed_task",
+				"task_id": req.TaskID,
+			}, "Task %s is governed by the wait authority; close it through the authority close path.", req.TaskID)
+			return outErr
 		}
 		if _, exists := tx.GetDirectClose(DirectCloseKey(req.TaskID, req.Incarnation)); exists {
 			outErr = NewError(CodeInvalidTransition, map[string]any{
@@ -162,16 +170,21 @@ func (e *Engine) RecordWitnessEnrollment(ctx context.Context, witnessID, actor s
 	if e.witness == nil || !ValidateIdentifier(witnessID) {
 		return NewStoppedBarrierError()
 	}
-	now, bounded := e.clock.Now()
-	if !bounded {
-		return NewStoppedBarrierError()
+	if id := witnessIdentity(e.witness); id != "" && id != witnessID {
+		return NewError(CodeInvalidRequest, map[string]any{
+			"reason": "witness_identity_mismatch",
+		}, "Enrollment names witness %s but the engine seals against %s.", witnessID, id)
 	}
-	now = normalizeStoredTime(now)
 	var (
 		outErr        *ProtocolError
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
+		now, perr := e.lockedNow()
+		if perr != nil {
+			outErr = perr
+			return perr
+		}
 		m := tx.Meta()
 		if perr := e.checkTxBarrierAndFence(tx, m.FenceTerm, now); perr != nil {
 			outErr = perr
@@ -211,6 +224,28 @@ func EnrolledWitnessID(snap *StateSnapshot) string {
 		if snap.Audit[i].Operation == OperationWitnessEnroll {
 			return snap.Audit[i].ObjectID
 		}
+	}
+	return ""
+}
+
+// lockedNow samples the engine clock; callers invoke it inside RunTx.
+func (e *Engine) lockedNow() (time.Time, *ProtocolError) {
+	now, bounded := e.clock.Now()
+	if !bounded {
+		return time.Time{}, NewStoppedBarrierError()
+	}
+	return normalizeStoredTime(now), nil
+}
+
+// identifiedWitness is implemented by witnesses with a durable identity minted
+// at enrollment (FileWitness).
+type identifiedWitness interface {
+	ID() string
+}
+
+func witnessIdentity(w Witness) string {
+	if iw, ok := w.(identifiedWitness); ok {
+		return iw.ID()
 	}
 	return ""
 }

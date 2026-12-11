@@ -167,11 +167,15 @@ func (rt *pgRuntime) authority(ctx context.Context) (*pgAuthority, error) {
 	if err != nil {
 		return nil, err
 	}
-	res := a.engine.CheckContinuity(ctx)
+	// GateContinuity reads storage, witness, and clock under the storage
+	// owner's lock and, in the same transaction, latches STOPPED only for a
+	// positive storage mismatch (behind/ahead/diverged) with the enrolled
+	// witness. Process-local faults refuse without latching.
+	res, latched := a.engine.GateContinuity(ctx)
 	a.gate = res
 	if res.Verified() {
-		if enrolled := rt.enrolledWitnessID(ctx, a); enrolled != a.witness.ID() {
-			return nil, fmt.Errorf("%w: witness %s is not the enrolled witness %q", errAuthorityStopped, a.witness.ID(), enrolled)
+		if res.EnrolledWitnessID == "" || res.EnrolledWitnessID != a.witness.ID() {
+			return nil, fmt.Errorf("%w: storage records enrolled witness %q, opened %s", errAuthorityNotEnrolled, res.EnrolledWitnessID, a.witness.ID())
 		}
 		rt.authEng = a
 		return a, nil
@@ -179,22 +183,12 @@ func (rt *pgRuntime) authority(ctx context.Context) (*pgAuthority, error) {
 	if res.Status == waitauthority.ContinuityUnavailable && strings.HasPrefix(res.Reason, "storage_unavailable") {
 		return nil, fmt.Errorf("%w: %s", store.ErrUnavailable, res.Reason)
 	}
-	if res.Status != waitauthority.ContinuityStopped {
-		// Positive mismatch against the witness: latch STOPPED durably first,
-		// then let the H2 verifier prove (and, with full redo, replay) the
+	if latched {
+		// Let the H2 verifier prove (and, with full redo, replay) the
 		// frontier. Either way writes stay refused until explicit release.
-		_ = a.engine.EnterStoppedBarrier(ctx, waitauthority.UncertaintyHistoryUnproven, "startup_continuity_"+string(res.Status))
 		_, _ = a.engine.VerifyRestoreContinuity(ctx)
 	}
 	return nil, fmt.Errorf("%w: %s (%s)", errAuthorityStopped, res.Status, res.Reason)
-}
-
-func (rt *pgRuntime) enrolledWitnessID(ctx context.Context, a *pgAuthority) string {
-	snap, err := a.store.LoadSnapshot(ctx)
-	if err != nil {
-		return ""
-	}
-	return waitauthority.EnrolledWitnessID(snap)
 }
 
 // authorityContinuityStatus returns the read-only verified frontier and
@@ -208,13 +202,13 @@ func (rt *pgRuntime) authorityContinuityStatus(ctx context.Context) (authorityCo
 		}}, err
 	}
 	indep := a.witness.Independence()
-	rep := authorityContinuityReport{
-		Continuity:   a.engine.CheckContinuity(ctx),
+	res := a.engine.CheckContinuity(ctx)
+	return authorityContinuityReport{
+		Continuity:   res,
 		WitnessID:    a.witness.ID(),
-		EnrolledID:   rt.enrolledWitnessID(ctx, a),
+		EnrolledID:   res.EnrolledWitnessID,
 		Independence: &indep,
-	}
-	return rep, nil
+	}, nil
 }
 
 // verifyAuthorityContinuity is the explicit operator re-verification after a
@@ -343,6 +337,12 @@ func (rt *pgRuntime) closeTaskAsAuthority(ctx context.Context, taskID, reason, b
 	if !store.ValidTaskID(taskID) {
 		return fmt.Errorf("%w: invalid task id %q", store.ErrInvalidInput, taskID)
 	}
+	// Gate first: never answer from storage that has not been verified
+	// against the witness (it may be a restored older copy).
+	a, err := rt.authority(ctx)
+	if err != nil {
+		return err
+	}
 	authDB, err := rt.authorityDB(ctx)
 	if err != nil {
 		return err
@@ -360,10 +360,6 @@ func (rt *pgRuntime) closeTaskAsAuthority(ctx context.Context, taskID, reason, b
 	}
 	if status == store.StatusClosed {
 		return fmt.Errorf("%s is already closed", taskID)
-	}
-	a, err := rt.authority(ctx)
-	if err != nil {
-		return err
 	}
 	if _, perr := a.engine.CommitDirectClose(ctx, waitauthority.DirectCloseRequest{
 		TaskID:      taskID,

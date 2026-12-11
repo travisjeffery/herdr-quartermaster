@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"os"
 )
 
 // The durable file witness relies on POSIX ownership, device ids, and flock;
@@ -25,4 +26,8 @@ func checkTrustedAncestor(path string, _ fs.FileInfo) error {
 
 func (w *FileWitness) lockFile(context.Context, bool) (func(), error) {
 	return nil, fmt.Errorf("%w: file locking unsupported on this platform", ErrWitnessInsecure)
+}
+
+func openNoFollow(path string, _ int, _ os.FileMode) (*os.File, error) {
+	return nil, fmt.Errorf("%w: no-follow open unsupported on this platform (%s)", ErrWitnessInsecure, path)
 }

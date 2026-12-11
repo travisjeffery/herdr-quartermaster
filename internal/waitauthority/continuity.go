@@ -60,6 +60,12 @@ type ContinuityResult struct {
 	UncoveredFrom uint64 `json:"uncovered_from,omitempty"`
 	UncoveredTo   uint64 `json:"uncovered_to,omitempty"`
 
+	// WitnessID is the identity of the witness read (empty for witnesses
+	// without one); EnrolledWitnessID is the identity sealed into storage at
+	// enrollment. A mismatch is reported as ContinuityForeign.
+	WitnessID         string `json:"witness_id,omitempty"`
+	EnrolledWitnessID string `json:"enrolled_witness_id,omitempty"`
+
 	CheckedAt time.Time `json:"checked_at"`
 }
 
@@ -68,45 +74,91 @@ type ContinuityResult struct {
 func (r ContinuityResult) Verified() bool { return r.Status == ContinuityVerified }
 
 // CheckContinuity compares committed storage with a fresh witness read barrier
-// and classifies the result. Both are read inside one storage transaction that
-// changes nothing, so the storage owner's serialization lock (held by every
-// writer from witness append through commit) keeps an in-flight commit from
-// looking like a gap. It never enters or leaves a barrier, replays, or
-// appends. Callers that see anything other than ContinuityVerified must refuse
-// authority writes; the startup gate then calls EnterStoppedBarrier and
-// VerifyRestoreContinuity.
+// and classifies the result. Storage, witness, and clock are all read inside
+// one storage transaction that changes nothing, so the storage owner's
+// serialization lock (held by every writer from witness append through commit)
+// keeps an in-flight commit from looking like a gap or a clock rollback. It
+// never enters or leaves a barrier, replays, or appends. Callers that see
+// anything other than ContinuityVerified must refuse authority writes.
 func (e *Engine) CheckContinuity(ctx context.Context) ContinuityResult {
-	now, bounded := e.clock.Now()
-	res := ContinuityResult{CheckedAt: normalizeStoredTime(now)}
+	res, _ := e.compareContinuity(ctx, false)
+	return res
+}
+
+// GateContinuity is the startup gate: it classifies like CheckContinuity and,
+// in the same storage transaction, latches the STOPPED barrier when an ACTIVE
+// installation positively disagrees with a correctly identified witness
+// (behind, ahead, or diverged). Process-local problems (witness unreadable or
+// foreign, clock unbounded or behind, storage unavailable) are reported but
+// never latched, so one misconfigured process cannot stop the installation.
+// latched reports whether this call performed the ACTIVE -> STOPPED transition.
+func (e *Engine) GateContinuity(ctx context.Context) (res ContinuityResult, latched bool) {
+	return e.compareContinuity(ctx, true)
+}
+
+func (e *Engine) compareContinuity(ctx context.Context, latch bool) (ContinuityResult, bool) {
 	var (
-		snap *StateSnapshot
-		f    WitnessFrontier
-		ferr error
+		res     ContinuityResult
+		latched bool
 	)
-	if err := e.store.RunTx(ctx, func(tx StoreTx) error {
-		snap = tx.Snapshot()
+	err := e.store.RunTx(ctx, func(tx StoreTx) error {
+		snap := tx.Snapshot()
+		var (
+			f    WitnessFrontier
+			ferr error
+		)
 		if e.witness != nil {
 			f, ferr = e.witness.ReadBarrier(ctx, snap.Meta.InstallationID, snap.Meta.HistoryLineage)
 		}
+		// Sample the clock after the read barrier, under the lock.
+		now, bounded := e.clock.Now()
+		res = classifyContinuity(snap, e.witness, f, ferr, normalizeStoredTime(now), bounded)
+		if !latch || snap.Meta.Barrier != BarrierActive {
+			return nil
+		}
+		switch res.Status {
+		case ContinuityBehind, ContinuityAhead, ContinuityDiverged:
+			m := tx.Meta()
+			m.Barrier = BarrierStopped
+			m.ContinuityProved = false
+			m.UncertaintyCode = UncertaintyHistoryUnproven
+			m.UncertaintyReason = "startup_continuity_" + string(res.Status)
+			tx.SetMeta(m)
+			latched = true
+		}
 		return nil
-	}); err != nil {
-		res.Status, res.Reason = ContinuityUnavailable, "storage_unavailable: "+err.Error()
-		return res
+	})
+	if err != nil {
+		return ContinuityResult{
+			Status:    ContinuityUnavailable,
+			Reason:    "storage_unavailable: " + err.Error(),
+			CheckedAt: normalizeStoredTime(time.Now()),
+		}, false
 	}
+	if latched {
+		e.forcedStopped.Store(true)
+	}
+	return res, latched
+}
+
+func classifyContinuity(snap *StateSnapshot, w Witness, f WitnessFrontier, ferr error, now time.Time, bounded bool) ContinuityResult {
 	m := snap.Meta
+	res := ContinuityResult{CheckedAt: now}
 	res.InstallationID, res.HistoryLineage, res.Epoch = m.InstallationID, m.HistoryLineage, m.Epoch
 	res.StorageCommitPos, res.StorageFenceTerm = m.CommitPos, m.FenceTerm
 	res.StorageStateRoot = ComputeStateRoot(snap)
 	res.StorageBarrier, res.StorageUncertainty = m.Barrier, m.UncertaintyCode
 	res.StorageContinuityProved = m.ContinuityProved
+	res.EnrolledWitnessID = EnrolledWitnessID(snap)
 
-	if e.witness == nil {
+	if w == nil {
 		res.Status, res.Reason = ContinuityUnavailable, "witness_unavailable"
 		return withStoredBarrier(res, m)
 	}
-	if err := ferr; err != nil {
-		res.Status, res.Reason = ContinuityUnavailable, "witness_read_barrier_failed: "+err.Error()
-		if errors.Is(err, ErrWitnessForeign) {
+	res.WitnessID = witnessIdentity(w)
+	if ferr != nil {
+		res.Status, res.Reason = ContinuityUnavailable, "witness_read_barrier_failed: "+ferr.Error()
+		if errors.Is(ferr, ErrWitnessForeign) {
 			res.Status = ContinuityForeign
 		}
 		return withStoredBarrier(res, m)
@@ -123,6 +175,8 @@ func (e *Engine) CheckContinuity(ctx context.Context) ContinuityResult {
 		res.Status, res.Reason = ContinuityUnavailable, "witness_quorum_or_fencing_unverified"
 	case f.InstallationID != m.InstallationID || f.HistoryLineage != m.HistoryLineage:
 		res.Status, res.Reason = ContinuityForeign, "witness_lineage_mismatch"
+	case res.EnrolledWitnessID != "" && res.WitnessID != "" && res.EnrolledWitnessID != res.WitnessID:
+		res.Status, res.Reason = ContinuityForeign, "witness_identity_mismatch"
 	case f.Epoch != m.Epoch:
 		res.Status, res.Reason = ContinuityDiverged, "witness_epoch_mismatch"
 	case !f.TimeHighWater.IsZero() && now.Before(f.TimeHighWater):

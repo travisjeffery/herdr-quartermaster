@@ -2,6 +2,7 @@ package waitauthority
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -115,15 +116,23 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 		meta     InstallationMeta
 		currSnap *StateSnapshot
 	)
-	_ = e.store.RunTx(ctx, func(tx StoreTx) error {
+	if err := e.store.RunTx(ctx, func(tx StoreTx) error {
 		meta = tx.Meta()
 		currSnap = tx.Snapshot()
 		return nil
-	})
+	}); err != nil {
+		// Storage could not be read: nothing was learned about continuity and
+		// nothing can be latched; report unavailable and stay refused.
+		return nil, NewStoppedBarrierError()
+	}
 
 	frontier, err := e.witness.ReadBarrier(ctx, meta.InstallationID, meta.HistoryLineage)
 	if err != nil {
 		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_read_barrier_failed")
+		return nil, NewStoppedBarrierError()
+	}
+	if id, enrolled := witnessIdentity(e.witness), EnrolledWitnessID(currSnap); id != "" && enrolled != "" && id != enrolled {
+		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_identity_mismatch")
 		return nil, NewStoppedBarrierError()
 	}
 	if !frontier.QuorumVerified || !frontier.NoConcurrentOldWriters {
@@ -156,6 +165,9 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 			return nil, NewStoppedBarrierError()
 		}
 		if err := e.store.RunTx(ctx, func(tx StoreTx) error {
+			if err := sameCommittedState(tx, meta.CommitPos, currRoot); err != nil {
+				return err
+			}
 			m := tx.Meta()
 			m.Barrier = BarrierStopped
 			m.ContinuityProved = true
@@ -173,7 +185,9 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 			tx.SetMeta(m)
 			return nil
 		}); err != nil {
-			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "continuity_record_failed")
+			if !errors.Is(err, errContinuityRaced) {
+				_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "continuity_record_failed")
+			}
 			return nil, NewStoppedBarrierError()
 		}
 		return &frontier, nil
@@ -248,6 +262,9 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 
 	// Commit reconstructed state while staying STOPPED until explicit release.
 	if err := e.store.RunTx(ctx, func(tx StoreTx) error {
+		if err := sameCommittedState(tx, meta.CommitPos, currRoot); err != nil {
+			return err
+		}
 		replayedSnap.Meta.Barrier = BarrierStopped
 		replayedSnap.Meta.ContinuityProved = true
 		replayedSnap.Meta.UncertaintyCode = ""
@@ -264,10 +281,26 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 	}); err != nil {
 		// Storage refused the witness redo (for example a row the replay needs
 		// was lost with the restore): continuity stays unproven and STOPPED.
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "redo_replay_rejected_by_storage")
+		// A concurrent verifier that already moved storage is not a rejection.
+		if !errors.Is(err, errContinuityRaced) {
+			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "redo_replay_rejected_by_storage")
+		}
 		return nil, NewStoppedBarrierError()
 	}
 	return &frontier, nil
+}
+
+// errContinuityRaced aborts a continuity transaction whose storage changed
+// after it was verified (another verifier or a release got there first).
+var errContinuityRaced = errors.New("storage changed during continuity verification")
+
+// sameCommittedState requires storage to still be at the commit position and
+// state root that the verifier compared against the witness.
+func sameCommittedState(tx StoreTx, pos uint64, root string) error {
+	if tx.Meta().CommitPos != pos || tx.PrevStateRoot() != root {
+		return errContinuityRaced
+	}
+	return nil
 }
 
 func recordReplayedCommits(tx StoreTx, commits []WitnessCommitRecord) {

@@ -64,11 +64,14 @@ func (w *FileWitness) lockFile(ctx context.Context, exclusive bool) (func(), err
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	f, err := os.OpenFile(w.lockPath, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := openNoFollow(w.lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("open witness lock: %w", err)
+		return nil, fmt.Errorf("%w: open witness lock: %v", ErrWitnessInsecure, err)
 	}
 	fi, err := f.Stat()
+	if err == nil && !fi.Mode().IsRegular() {
+		err = fmt.Errorf("%w: %s is not a regular file", ErrWitnessInsecure, w.lockPath)
+	}
 	if err == nil && fi.Mode().Perm()&0o077 != 0 {
 		err = fmt.Errorf("%w: %s has mode %04o (want owner-only)", ErrWitnessInsecure, w.lockPath, fi.Mode().Perm())
 	}
@@ -103,4 +106,9 @@ func (w *FileWitness) lockFile(ctx context.Context, exclusive bool) (func(), err
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
+}
+
+// openNoFollow opens path without following a final symlink.
+func openNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
+	return os.OpenFile(path, flag|syscall.O_NOFOLLOW, perm)
 }

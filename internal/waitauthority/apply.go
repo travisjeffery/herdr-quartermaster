@@ -221,6 +221,12 @@ func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Tim
 		return perr
 	}
 	if e.witness == nil {
+		// An installation enrolled with a witness never advances unsealed.
+		if EnrolledWitnessID(tx.Snapshot()) != "" {
+			perr := NewStoppedBarrierError()
+			perr.InternalReason = "witness_unavailable"
+			return perr
+		}
 		return nil
 	}
 

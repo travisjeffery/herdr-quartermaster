@@ -385,6 +385,38 @@ func TestStoreAuthorityWitnessRefusesMissingCorruptOrUnconfiguredWitness(t *test
 	if _, err := env.runtime(t).enrollAuthorityWitness(ctx, otherDir, "alice"); err == nil || !strings.Contains(err.Error(), "re-enrollment is refused") {
 		t.Fatalf("re-enrollment with a new witness err = %v", err)
 	}
+	// An unenrolled witness anchored at the same installation and state (for
+	// example a re-created directory) is refused without latching a barrier.
+	rt := env.runtime(t)
+	authDB, err := rt.authorityDB(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instID, _, err := authorityInstallationID(ctx, authDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := postgres.NewAuthorityStore(ctx, authDB, instID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := waitauthority.InitFileWitness(rt.witnessOptions(otherDir), snap, time.Now()); err != nil {
+		t.Fatalf("init impostor witness: %v", err)
+	}
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], otherDir)
+	env.restart()
+	if err := env.close(t1); !errors.Is(err, errAuthorityStopped) || !strings.Contains(err.Error(), "witness_identity_mismatch") {
+		t.Fatalf("impostor witness err = %v, want STOPPED/witness_identity_mismatch", err)
+	}
+	if got := env.sql(t, "SELECT barrier_state FROM qm_auth.installations;"); got != "active" {
+		t.Fatalf("impostor witness latched the barrier: %q", got)
+	}
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], env.witnessDir)
+
 	if err := os.WriteFile(logPath, good, 0o600); err != nil {
 		t.Fatal(err)
 	}

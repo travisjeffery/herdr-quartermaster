@@ -140,9 +140,13 @@ func TestFileWitnessSealsDirectClosesDurablyAcrossReopen(t *testing.T) {
 	if _, perr := e.CommitDirectClose(context.Background(), DirectCloseRequest{TaskID: "task-0", Incarnation: 1, Operator: true}); perr == nil || perr.Code != CodeInvalidTransition {
 		t.Fatalf("duplicate close err = %v, want invalid_transition", perr)
 	}
-	// Re-enrollment of the same installation is refused even with a new witness.
-	if perr := e.RecordWitnessEnrollment(context.Background(), "wit-other", "op"); perr == nil || perr.Code != CodeInvalidTransition {
+	// Re-enrollment of an enrolled installation is refused, and an enrollment
+	// naming a witness other than the sealing one is rejected outright.
+	if perr := e.RecordWitnessEnrollment(context.Background(), w.ID(), "op"); perr == nil || perr.Code != CodeInvalidTransition {
 		t.Fatalf("second enrollment err = %v, want invalid_transition", perr)
+	}
+	if perr := e.RecordWitnessEnrollment(context.Background(), "wit-other", "op"); perr == nil || perr.Code != CodeInvalidRequest {
+		t.Fatalf("mismatched enrollment err = %v, want invalid_request", perr)
 	}
 }
 
@@ -719,5 +723,226 @@ func TestFileWitnessCompactionPreservesFrontier(t *testing.T) {
 	fr2, err := w2.ReadBarrier(context.Background(), "inst-fw-0001", "lin-fw-0001")
 	if err != nil || fr2.FrontierPos != 6 || fr2.CheckpointPos != 5 || fr2.FenceTerm != fr.FenceTerm || !fr2.TimeHighWater.Equal(fr.TimeHighWater) {
 		t.Fatalf("after explicit compaction: %+v, %v", fr2, err)
+	}
+}
+
+// With a real clock, concurrent writers and continuity checks must never
+// observe one another as a clock rollback or a gap: the clock is sampled under
+// the storage owner's lock.
+func TestFileWitnessConcurrentWritersAndChecksWithSystemClock(t *testing.T) {
+	f := newFileWitnessFixture(t)
+	f.store.ReplaceStateForFaultInjection(func() *StateSnapshot {
+		s := f.store.Snapshot()
+		s.Meta.LastTimeHighWater = time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+		return s
+	}())
+	w := f.enroll(t)
+	e, err := NewEngine(EngineConfig{}, f.store, w, SystemClock{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const writers, perWriter = 3, 10
+	var wg sync.WaitGroup
+	errs := make(chan error, writers+1)
+	stop := make(chan struct{})
+	for i := range writers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := range perWriter {
+				if _, perr := e.CommitDirectClose(context.Background(), DirectCloseRequest{TaskID: fmt.Sprintf("w%d-%d", i, j), Incarnation: 1, Operator: true}); perr != nil {
+					errs <- fmt.Errorf("writer %d close %d: %v", i, j, perr)
+					return
+				}
+			}
+		}(i)
+	}
+	checkerDone := make(chan struct{})
+	go func() {
+		defer close(checkerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if res := e.CheckContinuity(context.Background()); !res.Verified() {
+				errs <- fmt.Errorf("continuity during concurrent writes: %+v", res)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(stop)
+	<-checkerDone
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if m := f.store.Snapshot().Meta; m.CommitPos != writers*perWriter || m.Barrier != BarrierActive {
+		t.Fatalf("after concurrent writers: %+v", m)
+	}
+}
+
+func TestGateContinuityLatchesOnlyPositiveStorageMismatch(t *testing.T) {
+	f := newFileWitnessFixture(t)
+	w := f.enroll(t)
+	e := f.engine(t, w)
+	if perr := e.RecordWitnessEnrollment(context.Background(), w.ID(), "op"); perr != nil {
+		t.Fatal(perr)
+	}
+	f.closeTasks(t, e, "g", 2)
+	latest := f.store.Snapshot()
+
+	if res, latched := e.GateContinuity(context.Background()); !res.Verified() || latched || res.EnrolledWitnessID != w.ID() || res.WitnessID != w.ID() {
+		t.Fatalf("gate on healthy storage = %+v latched=%v", res, latched)
+	}
+
+	// A different witness for the same installation and lineage (for example
+	// a re-created directory) is foreign: refused, never latched.
+	other := filepath.Join(f.root, "witness2")
+	o := f.opts()
+	o.Dir = other
+	w2, err := InitFileWitness(o, latest, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2 := f.engine(t, w2)
+	res, latched := e2.GateContinuity(context.Background())
+	if res.Status != ContinuityForeign || res.Reason != "witness_identity_mismatch" || latched {
+		t.Fatalf("gate with unenrolled witness = %+v latched=%v", res, latched)
+	}
+	if m := f.store.Snapshot().Meta; m.Barrier != BarrierActive {
+		t.Fatalf("foreign witness latched the barrier: %+v", m)
+	}
+	if _, perr := e2.VerifyRestoreContinuity(context.Background()); perr == nil {
+		t.Fatal("VerifyRestoreContinuity accepted an unenrolled witness")
+	}
+	if m := f.store.Snapshot().Meta; m.Barrier != BarrierStopped || m.UncertaintyReason != "witness_identity_mismatch" {
+		t.Fatalf("explicit verify with wrong witness: %+v", m)
+	}
+
+	// Behind with the enrolled witness: the gate latches atomically.
+	g := newFileWitnessFixture(t)
+	gw := g.enroll(t)
+	ge := g.engine(t, gw)
+	if perr := ge.RecordWitnessEnrollment(context.Background(), gw.ID(), "op"); perr != nil {
+		t.Fatal(perr)
+	}
+	older := g.store.Snapshot()
+	g.closeTasks(t, ge, "h", 1)
+	g.store.ReplaceStateForFaultInjection(older)
+	fresh := g.engine(t, gw)
+	res, latched = fresh.GateContinuity(context.Background())
+	if res.Status != ContinuityBehind || !latched {
+		t.Fatalf("gate behind = %+v latched=%v", res, latched)
+	}
+	if m := g.store.Snapshot().Meta; m.Barrier != BarrierStopped || m.UncertaintyReason != "startup_continuity_behind" {
+		t.Fatalf("latched meta = %+v", m)
+	}
+	if res, latched := fresh.GateContinuity(context.Background()); res.Status != ContinuityStopped || latched {
+		t.Fatalf("second gate = %+v latched=%v, want stopped and not re-latched", res, latched)
+	}
+}
+
+func TestDirectCloseRefusesAuthorityGovernedTask(t *testing.T) {
+	f := newFileWitnessFixture(t)
+	s := f.store.Snapshot()
+	s.Beads["gov-1"] = &BeadRecord{BeadID: "gov-1", Kind: BeadKindTask, Incarnation: 1, Status: BeadStatusOpen}
+	f.store.ReplaceStateForFaultInjection(s)
+	e := f.engine(t, f.enroll(t))
+	_, perr := e.CommitDirectClose(context.Background(), DirectCloseRequest{TaskID: "gov-1", Incarnation: 1, Operator: true})
+	if perr == nil || perr.Code != CodeInvalidTransition || perr.Details["reason"] != "authority_governed_task" {
+		t.Fatalf("direct close of governed task = %v", perr)
+	}
+	if m := f.store.Snapshot().Meta; m.CommitPos != 0 || m.Barrier != BarrierActive {
+		t.Fatalf("meta after refusal = %+v", m)
+	}
+}
+
+func TestEnrolledInstallationNeverSealsWithoutWitness(t *testing.T) {
+	f := newFileWitnessFixture(t)
+	w := f.enroll(t)
+	e := f.engine(t, w)
+	if perr := e.RecordWitnessEnrollment(context.Background(), w.ID(), "op"); perr != nil {
+		t.Fatal(perr)
+	}
+	if err := e.EnterStoppedBarrier(context.Background(), UncertaintyHistoryUnproven, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, perr := e.VerifyRestoreContinuity(context.Background()); perr != nil {
+		t.Fatalf("VerifyRestoreContinuity: %v", perr)
+	}
+	before := f.store.Snapshot().Meta
+	noWitness := f.engine(t, nil)
+	if perr := noWitness.ReleaseFromStopped(context.Background(), ReleaseRequest{NewFenceTerm: 5, IsolationConfirmed: true, ValidClockAndConfig: true, IndeterminateDispositionsOwned: true}); perr == nil {
+		t.Fatal("release sealed without a witness on an enrolled installation")
+	}
+	if after := f.store.Snapshot().Meta; after.CommitPos != before.CommitPos || after.Barrier != BarrierStopped {
+		t.Fatalf("meta after witnessless release = %+v", after)
+	}
+}
+
+func TestFileWitnessRefusesSymlinkedFilesAndPreQualifiesBeforeCreate(t *testing.T) {
+	f := newFileWitnessFixture(t)
+	inside := filepath.Join(f.protected, "w")
+	if _, err := InitFileWitness(FileWitnessOptions{Dir: inside, ProtectedPaths: []string{f.protected}, AllowSameDevice: true}, f.store.Snapshot(), f.now); !errors.Is(err, ErrWitnessNotIndependent) {
+		t.Fatalf("init inside PGDATA err = %v", err)
+	}
+	if _, err := os.Lstat(inside); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected witness dir was created inside PGDATA: %v", err)
+	}
+	w := f.enroll(t)
+	elsewhere := filepath.Join(f.root, "elsewhere")
+	if err := os.WriteFile(elsewhere, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(f.dir, fileWitnessLockName)
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, lock); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ReadBarrier(context.Background(), "inst-fw-0001", "lin-fw-0001"); !errors.Is(err, ErrWitnessInsecure) {
+		t.Fatalf("symlinked lock file err = %v, want ErrWitnessInsecure", err)
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(f.logPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(f.root, "real-log")
+	if err := os.WriteFile(real, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f.logPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, f.logPath()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenFileWitness(f.opts()); !errors.Is(err, ErrWitnessInsecure) {
+		t.Fatalf("symlinked log err = %v, want ErrWitnessInsecure", err)
+	}
+}
+
+func TestFileWitnessCompactKeepNoneCheckpointsAtFrontier(t *testing.T) {
+	f := newFileWitnessFixture(t)
+	w := f.enroll(t)
+	e := f.engine(t, w)
+	f.closeTasks(t, e, "k", 3)
+	if err := w.Compact(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	fr, err := w.ReadBarrier(context.Background(), "inst-fw-0001", "lin-fw-0001")
+	if err != nil || fr.FrontierPos != 3 || fr.CheckpointPos != 3 || len(fr.RedoEntries) != 0 || fr.FrontierStateRoot != ComputeStateRoot(f.store.Snapshot()) {
+		t.Fatalf("keep-none compaction = %+v, %v", fr, err)
+	}
+	f.closeTasks(t, e, "after", 1)
+	if res := e.CheckContinuity(context.Background()); !res.Verified() || res.WitnessFrontierPos != 4 {
+		t.Fatalf("after append past compacted checkpoint: %+v", res)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -176,6 +177,9 @@ type fileWitnessState struct {
 	lastDigest    string
 	nextSeq       uint64
 	size          int64
+	// file identifies the log inode that was validated, so an append lands
+	// in exactly that file.
+	file fs.FileInfo
 }
 
 func (s *fileWitnessState) latestPos() uint64 {
@@ -258,7 +262,17 @@ func InitFileWitness(opts FileWitnessOptions, snap *StateSnapshot, now time.Time
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+	// Qualify the parent and the planned path before creating anything, so a
+	// rejected location (inside PGDATA, under a shared or symlinked parent)
+	// is never touched.
+	if err := prequalifyWitnessDir(dir, opts.ProtectedPaths); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(dir, 0o700); err == nil {
+		if err := syncDir(filepath.Dir(dir)); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, fs.ErrExist) {
 		return nil, fmt.Errorf("create witness dir: %w", err)
 	}
 	opts.Dir = dir
@@ -401,7 +415,7 @@ func (w *FileWitness) AppendCommit(ctx context.Context, rec WitnessCommitRecord)
 	if err != nil {
 		return WitnessAttestation{}, err
 	}
-	if err := w.appendDurable(buf, st.size); err != nil {
+	if err := w.appendDurable(buf, st); err != nil {
 		w.poisoned = fmt.Errorf("%w: %v", ErrWitnessUncertain, err)
 		return WitnessAttestation{}, w.poisoned
 	}
@@ -410,7 +424,7 @@ func (w *FileWitness) AppendCommit(ctx context.Context, rec WitnessCommitRecord)
 	if w.shouldCompact(st) {
 		// The commit is already durable; a failed compaction leaves the
 		// uncompacted log in place and is retried on a later append.
-		_ = w.compactLocked(st)
+		_ = w.compactLocked(st, w.retain())
 	}
 	return WitnessAttestation{
 		CommitPos:      rec.CommitPos,
@@ -422,9 +436,10 @@ func (w *FileWitness) AppendCommit(ctx context.Context, rec WitnessCommitRecord)
 	}, nil
 }
 
-// appendDurable writes buf at the expected end of the log and fsyncs it.
-func (w *FileWitness) appendDurable(buf []byte, wantSize int64) error {
-	f, err := os.OpenFile(w.logPath, os.O_WRONLY|os.O_APPEND, 0)
+// appendDurable writes buf at the end of the exact log inode st validated and
+// fsyncs it.
+func (w *FileWitness) appendDurable(buf []byte, st *fileWitnessState) error {
+	f, err := openNoFollow(w.logPath, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		return fmt.Errorf("open witness log for append: %w", err)
 	}
@@ -433,9 +448,9 @@ func (w *FileWitness) appendDurable(buf []byte, wantSize int64) error {
 		_ = f.Close()
 		return fmt.Errorf("stat witness log: %w", err)
 	}
-	if fi.Size() != wantSize {
+	if st.file == nil || !os.SameFile(fi, st.file) || fi.Size() != st.size {
 		_ = f.Close()
-		return fmt.Errorf("witness log changed size under lock (%d != %d)", fi.Size(), wantSize)
+		return fmt.Errorf("witness log changed under lock (size %d, want %d)", fi.Size(), st.size)
 	}
 	n, err := f.Write(buf)
 	if err == nil && n != len(buf) {
@@ -504,9 +519,10 @@ func (w *FileWitness) ReadBarrier(ctx context.Context, installationID, historyLi
 }
 
 // Compact rewrites the log as a new-generation genesis checkpoint keeping the
-// last retain commits replayable. The frontier, fence term, and time
-// high-water are preserved exactly; only redo older than the retained window
-// is dropped (storage restored to before the checkpoint then fails closed).
+// last retain commits replayable (retain <= 0 keeps none). The frontier, fence
+// term, and time high-water are preserved exactly; only redo older than the
+// retained window is dropped (storage restored to before the checkpoint then
+// fails closed).
 func (w *FileWitness) Compact(ctx context.Context, retain int) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -522,10 +538,7 @@ func (w *FileWitness) Compact(ctx context.Context, retain int) error {
 	if err != nil {
 		return err
 	}
-	saved := w.opts.RetainEntries
-	w.opts.RetainEntries = retain
-	defer func() { w.opts.RetainEntries = saved }()
-	return w.compactLocked(st)
+	return w.compactLocked(st, max(retain, 0))
 }
 
 func (w *FileWitness) shouldCompact(st *fileWitnessState) bool {
@@ -546,8 +559,7 @@ func (w *FileWitness) retain() int {
 	return defaultWitnessRetain
 }
 
-func (w *FileWitness) compactLocked(st *fileWitnessState) error {
-	keep := w.retain()
+func (w *FileWitness) compactLocked(st *fileWitnessState, keep int) error {
 	if len(st.entries) <= keep {
 		return nil
 	}
@@ -615,13 +627,25 @@ func (w *FileWitness) compactLocked(st *fileWitnessState) error {
 
 // loadLocked reads and validates the full log. The caller holds the flock.
 func (w *FileWitness) loadLocked() (*fileWitnessState, error) {
-	if err := checkWitnessFile(w.logPath); err != nil {
+	if err := checkOwnerOnlyDir(w.dir); err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(w.logPath)
+	f, err := openNoFollow(w.logPath, os.O_RDONLY, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%w: %s", ErrWitnessMissing, w.logPath)
 	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: open witness log: %v", ErrWitnessInsecure, err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat witness log: %w", err)
+	}
+	if err := checkWitnessFileInfo(w.logPath, fi); err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("read witness log: %w", err)
 	}
@@ -629,6 +653,7 @@ func (w *FileWitness) loadLocked() (*fileWitnessState, error) {
 	if err != nil {
 		return nil, err
 	}
+	st.file = fi
 	if w.witnessID != "" && st.genesis.WitnessID != w.witnessID {
 		return nil, fmt.Errorf("%w: witness id changed from %s to %s", ErrWitnessForeign, w.witnessID, st.genesis.WitnessID)
 	}
@@ -850,14 +875,37 @@ func pathWithin(parent, child string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func checkWitnessFile(path string) error {
-	fi, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("%w: %s", ErrWitnessMissing, path)
-	}
+// prequalifyWitnessDir checks a witness directory that may not exist yet: its
+// parent must exist without symlinks under trusted ancestors, and the planned
+// path must not overlap a protected path.
+func prequalifyWitnessDir(dir string, protected []string) error {
+	parent := filepath.Dir(dir)
+	real, err := filepath.EvalSymlinks(parent)
 	if err != nil {
-		return fmt.Errorf("stat %s: %w", path, err)
+		return fmt.Errorf("resolve witness parent %s: %w", parent, err)
 	}
+	if real != parent {
+		return fmt.Errorf("%w: witness parent %s resolves through a symlink to %s", ErrWitnessInsecure, parent, real)
+	}
+	if err := checkSecureAncestors(parent); err != nil {
+		return err
+	}
+	for _, p := range protected {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		rp, err := filepath.EvalSymlinks(filepath.Clean(p))
+		if err != nil {
+			return fmt.Errorf("%w: cannot resolve protected path %s: %v", ErrWitnessNotIndependent, p, err)
+		}
+		if pathWithin(rp, dir) || pathWithin(dir, rp) {
+			return fmt.Errorf("%w: witness %s overlaps protected path %s", ErrWitnessNotIndependent, dir, rp)
+		}
+	}
+	return nil
+}
+
+func checkWitnessFileInfo(path string, fi fs.FileInfo) error {
 	if !fi.Mode().IsRegular() {
 		return fmt.Errorf("%w: %s is not a regular file", ErrWitnessInsecure, path)
 	}

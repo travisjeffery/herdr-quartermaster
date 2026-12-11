@@ -28,7 +28,9 @@ store writes it as a `qm_auth.close_proofs` row (with `proof_json.authority_path
 = "direct_close_v1"` and the exact record), closes the task through
 `guard_task_lifecycle()`, and verifies that the rows read back to exactly the
 sealed snapshot. Close modes, actor attribution, the close guard, and role
-grants are unchanged. Proof rows written before sealing (commit position 0)
+grants are unchanged. A task that already has a `qm_auth.task_authority` row is
+governed by the wait authority's own close path, so a direct close of that task
+is refused (`authority_governed_task`). Proof rows written before sealing (commit position 0)
 and legacy import proofs have no marker, so they are not part of the
 authority snapshot. No migration is needed.
 
@@ -61,7 +63,10 @@ position, root, and snapshot. Every later frame is one commit, and its redo
 digest must equal its new state root.
 
 Every open, append, and read barrier reads the whole log from disk and checks
-it again. Each of these fails closed:
+it again. The log and lock files are opened without following symlinks, and
+the opened file descriptor is checked: it must be a regular, owner-only file
+owned by the effective uid. An append is refused unless it targets the same
+inode and size that was just validated. Each of these fails closed:
 
 - the directory or log is missing
 - the log is empty
@@ -97,6 +102,9 @@ meet all of these:
 - the directory is not inside PGDATA and does not contain it
 - the directory is on a different device (`st_dev`) from PGDATA
 
+Enrollment checks the parent directory and the planned path before it creates
+anything, then fsyncs the parent after creating the directory.
+
 `FileWitnessOptions.AllowSameDevice` is a test-only override for isolated
 fixtures. It is a Go field with no environment or config switch. Production
 never sets it, and when it applies the report shows
@@ -110,22 +118,31 @@ still chooses a location that does not share PGDATA's failure domain.
 ## Startup gate
 
 The first authority use in each process opens the witness and runs
-`Engine.CheckContinuity`. That check reads the storage snapshot and the
-witness read barrier inside one storage transaction that changes nothing, under
-the installation lock, so a commit in flight never looks like a gap. The
-results are:
+`Engine.GateContinuity`, before it reads any task row. Storage, the witness
+read barrier, and the clock are all read inside one storage transaction under
+the installation lock. Every writer holds that lock from the witness append
+through `COMMIT`, so a commit in flight never looks like a gap or a clock
+rollback. Writers also sample the clock under the lock.
 
-| Status | Meaning |
+| Status | Gate action |
 | --- | --- |
-| `verified` | ACTIVE, and storage matches the witness frontier (position, root, installation, lineage, epoch). The witness id must also equal the id sealed at enrollment. Writes proceed. |
-| `stopped` | A STOPPED barrier is already stored. Writes are refused. |
-| `behind` / `ahead` / `diverged` / `foreign` / `unavailable` (witness or clock) | The gate latches STOPPED with `EnterStoppedBarrier`, then runs `Engine.VerifyRestoreContinuity`. With gap-free witnessed redo, that replays the lost commits read/repair-only and records `continuity_proved`. Otherwise it records why continuity is unproven. Either way, writes stay refused. |
-| `unavailable` (storage) | A transient error. Nothing is latched. |
+| `verified` | Proceed, but only if the witness id equals the id sealed at enrollment. Otherwise refuse as not enrolled. |
+| `behind` / `ahead` / `diverged` (storage positively disagrees with the enrolled witness) | Latch STOPPED in the same transaction, then run `Engine.VerifyRestoreContinuity`. With gap-free witnessed redo, that replays the lost commits read/repair-only and records `continuity_proved`. Otherwise it records why continuity is unproven. Writes stay refused. |
+| `stopped` | A STOPPED barrier is already stored. Refuse. |
+| `foreign` (another installation or lineage, or a witness id other than the enrolled one) | Refuse without latching. |
+| `unavailable` (witness unreadable, clock unbounded or behind the witness, storage error) | Refuse without latching. |
 
-A failed gate is never cached. A missing, torn, corrupt, insecure, or foreign
-witness, or a missing directory setting, refuses the write in that process
-without latching a barrier, because the problem might be local to that process.
-Every authority write still needs a witness that opens and verifies.
+A failed gate is never cached. A missing, torn, corrupt, insecure, foreign, or
+unenrolled witness, or a missing directory setting, refuses the write in that
+process without latching a barrier, because one misconfigured process must
+not stop the installation. Every authority write still needs a witness that
+opens and verifies. An engine with no witness also refuses to seal any commit
+for an installation that has an enrollment record.
+
+`VerifyRestoreContinuity` refuses a witness whose id differs from the enrolled
+one. Its final transaction rechecks that storage is still at the position and
+root it compared against, so a verifier racing another verifier or a release
+does not record a false rejection.
 
 Release is a separate, explicit step: `ReleaseFromStopped`, which
 `releaseAuthorityBarrier` wraps. It requires proved continuity and the
@@ -146,7 +163,8 @@ and never writes:
   witness frontier position, root, fence term, checkpoint position, and time
   high-water mark; whether the redo can be replayed; and the uncovered
   interval (`uncovered_from..uncovered_to`)
-- `witness_id` and `enrolled_witness_id`
+- `witness_id` and `enrolled_witness_id`, read under the same lock as the
+  continuity result
 - `independence`: the directory, the resolved protected paths,
   `separate_device`, `same_device_override`, and `owner_only`
 
@@ -192,5 +210,15 @@ reopen gates must treat anything else as unproven.
   direct close (a JSON-filtered scan of `qm_auth.close_proofs`), and each
   witness record carries the full snapshot. Compaction bounds the log, but not
   the per-commit cost.
+- **Close side effects before sealing.** `closeBead` writes its verifier or
+  operator note and clears rollout and autoresearch labels before it calls the
+  sealed close. If the authority refuses the close, those notes and label
+  changes stay on a task that is still open. Fixing this needs a preflight in
+  `accept.go`, which belongs to other work.
+- **Failed enrollment needs manual cleanup.** If `RecordWitnessEnrollment`
+  fails after `InitFileWitness` has written the genesis log, retrying
+  enrollment in the same directory is refused (`ErrWitnessExists`). The
+  operator must first confirm that storage has no enrollment record, then
+  remove that directory.
 - **Unix only.** Ownership, device ids, and `flock` are Unix features. On other
   platforms, opening the witness fails closed.

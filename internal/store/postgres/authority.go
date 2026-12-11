@@ -1568,7 +1568,8 @@ func authLoadBeads(ctx context.Context, q authQuerier, snap *waitauthority.State
 			a.write_stamp, a.recipient_incarnation, a.requested_criteria_json, a.noted_prs, a.holds_json,
 			a.active_decision_id, a.consecutive_fails, a.max_verifier_rounds, a.verifier_failures_json,
 			a.latest_verifier_pass_json,
-			(SELECT p.proof_json FROM qm_auth.close_proofs p WHERE p.task_id = t.id ORDER BY p.id DESC LIMIT 1)
+			(SELECT p.proof_json FROM qm_auth.close_proofs p WHERE p.task_id = t.id
+				AND COALESCE(p.proof_json->>'authority_path', '') <> 'direct_close_v1' ORDER BY p.id DESC LIMIT 1)
 		FROM qm_auth.task_authority a
 		JOIN qm_core.tasks t ON t.id = a.task_id
 		ORDER BY t.id`
