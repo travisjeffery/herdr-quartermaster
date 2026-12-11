@@ -130,6 +130,16 @@ rows = [["state_icon", { token = "$sh_title" }],
                                           { starts_with = "ready to merge", fg = "#f9e2af" },
                                           { starts_with = "rolling out", fg = "#f9e2af" },
                                           { starts_with = "merged", fg = "#a6e3a1" }] }]]
+
+[[keys.command]]
+key = "prefix+j"
+type = "plugin_action"
+command = "quartermaster.board"
+
+[[keys.command]]
+key = "prefix+shift+j"
+type = "plugin_action"
+command = "quartermaster.coordinator"
 ```
 
 Row 1 (`$sh_title`) is a concise, human-readable title for the work plus
@@ -146,16 +156,6 @@ that worker's pane after a 10-minute grace period. The pane you are
 focused on, the coordinator and desk panes, and any agent still working
 are never closed, and closing a pane keeps its worktree, branch and
 session logs on disk.
-[[keys.command]]
-key = "prefix+j"
-type = "plugin_action"
-command = "quartermaster.board"
-
-[[keys.command]]
-key = "prefix+shift+j"
-type = "plugin_action"
-command = "quartermaster.coordinator"
-```
 
 `quartermaster.focus-clipboard` (Claude), `quartermaster.focus-clipboard-codex`, `quartermaster.focus-clipboard-muse`, `quartermaster.focus-clipboard-pi` and `quartermaster.focus-clipboard-agy` focus or start the bead whose id is on the clipboard, if you want keys for those too.
 

@@ -21,6 +21,7 @@ func TestPlanPaneReapsGraceFocusedAndWorking(t *testing.T) {
 		"task-working": {Since: old, Reason: "role done"},
 		"task-blocked": {Since: old, Reason: "closed"},
 		"task-gone":    {Since: old, Reason: "closed"},
+		"task-unseen":  {Since: now.Add(-time.Minute), Reason: "closed"},
 		"task-rpc":     {Since: old, Reason: "closed"},
 	}
 	rpcAgent := reapAgent("task-rpc", "done", false)
@@ -42,7 +43,7 @@ func TestPlanPaneReapsGraceFocusedAndWorking(t *testing.T) {
 	if len(actions) != 1 || actions[0].Bead != "task-done" || actions[0].Pane != "w1:p-task-done" {
 		t.Fatalf("actions = %+v, want only task-done after grace", actions)
 	}
-	for _, kept := range []string{"task-grace", "task-focused", "task-working", "task-blocked"} {
+	for _, kept := range []string{"task-grace", "task-focused", "task-working", "task-blocked", "task-unseen"} {
 		if _, ok := keep[kept]; !ok {
 			t.Errorf("keep missing %s (grace, focused and busy panes must survive): %+v", kept, keep)
 		}
@@ -59,8 +60,8 @@ func TestClosedReapMarkReasons(t *testing.T) {
 	closedAt := now.Add(-time.Hour)
 
 	rev := Bead{ID: "task-rev", Status: StatusClosed, ClosedAt: closedAt, Labels: []string{"role:reviewer"}}
-	if mark, ok := closedReapMark(rev, Snapshot{}, now); !ok || mark.Reason != "role done" || !mark.Since.Equal(closedAt) {
-		t.Errorf("reviewer mark = %+v, %v; want role done since ClosedAt", mark, ok)
+	if mark, ok := closedReapMark(rev, Snapshot{}, now); !ok || mark.Reason != "role done" || !mark.Since.Equal(now) {
+		t.Errorf("reviewer mark = %+v, %v; want role done with grace from first observation, not the old ClosedAt", mark, ok)
 	}
 	ver := Bead{ID: "task-ver", Status: StatusClosed, Labels: []string{"role:verifier"}}
 	if mark, ok := closedReapMark(ver, Snapshot{}, now); !ok || mark.Reason != "role done" || !mark.Since.Equal(now) {
@@ -80,11 +81,25 @@ func TestMergedReapMarkFromThread(t *testing.T) {
 	mergedAt := now.Add(-2 * time.Hour)
 	th := thread(bead(StatusInProgress), agent("done", 1), nil)
 	th.Merged = []PR{{Number: 7, State: "MERGED", MergedAt: mergedAt}}
-	if mark, ok := mergedReapMark(th, now); !ok || mark.Reason != "merged" || !mark.Since.Equal(mergedAt) {
-		t.Errorf("merged mark = %+v, %v; want merged since MergedAt", mark, ok)
+	if mark, ok := mergedReapMark(th, now); !ok || mark.Reason != "merged" || !mark.Since.Equal(now) {
+		t.Errorf("merged mark = %+v, %v; want merged with grace from first observation, not the old MergedAt", mark, ok)
 	}
 	if _, ok := mergedReapMark(thread(bead(StatusInProgress), agent("working", 1), openPR()), now); ok {
 		t.Error("open PR thread got a merged reap mark")
+	}
+	// An earlier PR merged behind a still-open picked PR: the worker is
+	// mid-delivery and its pane must survive idle gaps between turns.
+	behind := thread(bead(StatusInProgress), agent("idle", 1), openPR())
+	behind.Merged = []PR{{Number: 3, State: "MERGED", MergedAt: mergedAt}}
+	if _, ok := mergedReapMark(behind, now); ok {
+		t.Error("merged-behind-open-PR thread got a reap mark; its live pane would close between turns")
+	}
+	// Open children still to deliver likewise keep the pane.
+	parent := th
+	parent.OpenChildren = 2
+	parent.state = nil
+	if _, ok := mergedReapMark(parent, now); ok {
+		t.Error("thread with open children got a merged reap mark")
 	}
 	rolling := th
 	rolling.Bead.Labels = []string{LabelRollingOut}

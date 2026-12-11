@@ -39,9 +39,12 @@ type paneReapAction struct {
 }
 
 // planPaneReaps decides which marked panes to close now. It returns the
-// close actions plus the marks to keep: a mark is dropped when its agent
-// is gone or has no closable pane, and kept while the grace period runs,
-// the pane is focused, or the agent is still finishing a turn.
+// close actions plus the marks to keep: a mark is kept while the grace
+// period runs, the pane is focused, or the agent is still finishing a
+// turn, and dropped when its agent has no closable pane. An agent
+// missing from one pass's listing keeps its mark through the grace
+// window, so a discovery gap on the departure pass cannot leak the
+// pane; only a pane still unseen after the grace counts as gone.
 func planPaneReaps(marks map[string]paneReapMark, agents map[string]Agent, protected map[string]bool, now time.Time, grace time.Duration) ([]paneReapAction, map[string]paneReapMark) {
 	keep := map[string]paneReapMark{}
 	var actions []paneReapAction
@@ -51,8 +54,14 @@ func planPaneReaps(marks map[string]paneReapMark, agents map[string]Agent, prote
 			continue
 		}
 		a, ok := agents[name]
-		if !ok || a.PaneID == "" || a.Backend == rpcBackend {
-			continue // pane already gone, or no terminal pane to close
+		if !ok {
+			if now.Sub(mark.Since) < grace {
+				keep[id] = mark
+			}
+			continue
+		}
+		if a.PaneID == "" || a.Backend == rpcBackend {
+			continue // no terminal pane to close
 		}
 		switch {
 		case a.Focused:
@@ -69,6 +78,17 @@ func planPaneReaps(marks map[string]paneReapMark, agents map[string]Agent, prote
 	return actions, keep
 }
 
+// graceStart anchors the grace period at first observation: the later
+// of the finishing event and now. A bead that finished while the
+// ticker was down therefore still gets its full readable window, and a
+// future-stamped event (clock skew) cannot shorten it below zero.
+func graceStart(event, now time.Time) time.Time {
+	if event.After(now) {
+		return event
+	}
+	return now
+}
+
 // closedReapMark is the mark for a bead the ticker saw leave the active
 // set closed: reviewer and verifier role beads close when their work
 // completes, implementer beads when their PR merged or the work ended.
@@ -76,10 +96,7 @@ func closedReapMark(b Bead, prev Snapshot, now time.Time) (paneReapMark, bool) {
 	if b.Status != StatusClosed {
 		return paneReapMark{}, false
 	}
-	since := b.ClosedAt
-	if since.IsZero() {
-		since = now
-	}
+	since := graceStart(b.ClosedAt, now)
 	reason := "closed"
 	if role, err := beadRole(b); err == nil && (role == "reviewer" || role == "verifier") {
 		reason = "role done"
@@ -89,28 +106,25 @@ func closedReapMark(b Bead, prev Snapshot, now time.Time) (paneReapMark, bool) {
 	return paneReapMark{Since: since, Reason: reason}, true
 }
 
-// mergedReapMark is the mark for a still-open thread whose PR has
-// merged: the work is delivered even though the bead has not been
-// closed yet. ok is false while no PR of the thread's has merged, and
-// while the thread is rolling out — a rollout worker idles between
-// steps and must keep its pane until the bead closes.
+// mergedReapMark is the mark for a still-open thread whose delivery
+// has merged: the work is delivered even though the bead has not been
+// closed yet. It mirrors the thread derivation's merged case — an
+// earlier PR merged behind a still-open picked PR, or open children
+// still to deliver, means the worker is mid-flight and its pane must
+// survive idle gaps between turns. Rolling-out threads likewise keep
+// their pane until the bead closes.
 func mergedReapMark(t Thread, now time.Time) (paneReapMark, bool) {
-	if t.derived().RollingOut {
+	if t.derived().RollingOut || t.OpenChildren > 0 {
+		return paneReapMark{}, false
+	}
+	if t.PR != nil && t.PR.State == "OPEN" {
 		return paneReapMark{}, false
 	}
 	for _, pr := range t.Merged {
-		since := pr.MergedAt
-		if since.IsZero() {
-			since = now
-		}
-		return paneReapMark{Since: since, Reason: "merged"}, true
+		return paneReapMark{Since: graceStart(pr.MergedAt, now), Reason: "merged"}, true
 	}
 	if t.PR != nil && t.PR.State == "MERGED" {
-		since := t.PR.MergedAt
-		if since.IsZero() {
-			since = now
-		}
-		return paneReapMark{Since: since, Reason: "merged"}, true
+		return paneReapMark{Since: graceStart(t.PR.MergedAt, now), Reason: "merged"}, true
 	}
 	return paneReapMark{}, false
 }

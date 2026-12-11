@@ -1434,12 +1434,15 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 	a, hasAgent := agents[agentName(id)]
 	if hasAgent {
 		t.herdr.ClearState(a.PaneID)
-		if mark, ok := closedReapMark(b, prev, now); ok {
-			if st.PaneReaps == nil {
-				st.PaneReaps = map[string]paneReapMark{}
-			}
-			st.PaneReaps[id] = mark
+	}
+	// Mark for reaping even when this pass did not list the agent: the
+	// planner keeps the mark through the grace window so a discovery
+	// gap on the departure pass cannot leak the finished pane.
+	if mark, ok := closedReapMark(b, prev, now); ok {
+		if st.PaneReaps == nil {
+			st.PaneReaps = map[string]paneReapMark{}
 		}
+		st.PaneReaps[id] = mark
 	}
 	if b.Status == StatusClosed {
 		summary := fmt.Sprintf("%s closed", id)
