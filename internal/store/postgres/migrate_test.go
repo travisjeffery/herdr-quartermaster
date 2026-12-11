@@ -1206,7 +1206,7 @@ func TestBackupRolePGDumpAndRestoreWithRLSEnabled(t *testing.T) {
 
 	workerDB := pg.openRole(t, RoleWorker)
 	authDB := pg.openRole(t, RoleAuthority)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	// Populate open task, closed task with close_proof, notes, and auth commit chain.
@@ -1293,6 +1293,15 @@ func TestBackupRolePGDumpAndRestoreWithRLSEnabled(t *testing.T) {
 		t.Fatalf("pg_dump -U qm_backup with FORCE RLS failed: %v\nstderr:\n%s", err, stderr)
 	}
 
+	// Snapshot the source under a server-side fence after the qm_backup dump.
+	reopener := newTestReopener(t, adminDB, newReopenJournal(t, pg))
+	if _, err := reopener.Fence(ctx, "backup before restore"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reopener.RecordFrontier(ctx); err != nil {
+		t.Fatal(err)
+	}
+
 	// Restore dump into a brand-new throwaway PostgreSQL cluster and verify data,
 	// migrations, RLS, and close-guard triggers all survive intact.
 	targetPG := startEphemeralPG(t, pgClusterOpts{
@@ -1343,6 +1352,22 @@ func TestBackupRolePGDumpAndRestoreWithRLSEnabled(t *testing.T) {
 	if restoredTasks != 2 || restoredNotes != 2 || restoredProofs != 1 || maxVer != wantHead || !rlsEnabled || !rlsForced {
 		t.Fatalf("unexpected restored state: tasks=%d notes=%d proofs=%d maxVer=%d (want %d) rls=%v/%v",
 			restoredTasks, restoredNotes, restoredProofs, maxVer, wantHead, rlsEnabled, rlsForced)
+	}
+
+	// Writers stay fenced on the restored copy until it is verified and released.
+	if _, err := openRoleErr(ctx, targetPG, RoleWorker); !errors.Is(err, ErrRestoreBarrier) {
+		t.Fatalf("qm_worker must be fenced on the restored database, got %v", err)
+	}
+	targetReopener := newTestReopener(t, targetAdmin, reopener.opts.Journal)
+	barrier, err := targetReopener.Fence(ctx, "private restore target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := targetReopener.Verify(ctx); err != nil {
+		t.Fatalf("verify restored database: %v", err)
+	}
+	if _, err := targetReopener.Release(ctx, barrier.ID); err != nil {
+		t.Fatalf("release restored database: %v", err)
 	}
 
 	// Verify restored close-guard still rejects qm_worker close attempts.

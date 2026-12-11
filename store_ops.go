@@ -114,6 +114,7 @@ const storeUsage = `usage:
   quartermaster store uninstall [options] [--json]
   quartermaster store serve [options] [--postgres-bin PATH]
   quartermaster store tls enable|issue|revoke|refresh-crl|disable|status|check ...
+  quartermaster store reopen status|fence|record-frontier|verify|release ...
 
 Operate Quartermaster's dedicated fsync=on PostgreSQL store.
 store tls adds optional remote worker hosts over Tailnet TLS 1.3 with
@@ -936,6 +937,10 @@ func mkShortTempDir(prefix string, port int) (string, error) {
 	return cand, nil
 }
 
+// storeSubcommands holds store subcommands registered from their own files
+// (by init) rather than listed in storeCmd's switch.
+var storeSubcommands = map[string]func(storeOpsEnv, []string) error{}
+
 // storeCmd dispatches `quartermaster store <subcommand> ...`.
 func storeCmd(e storeOpsEnv, args []string) error {
 	e = e.withDefaults()
@@ -972,6 +977,9 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "tls":
 		return storeTLSCmd(e, rest)
 	default:
+		if run, ok := storeSubcommands[sub]; ok {
+			return run(e, rest)
+		}
 		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, wal, restore-verify, import, export-legacy, install, uninstall, serve, tls, help)", sub)
 	}
 }
