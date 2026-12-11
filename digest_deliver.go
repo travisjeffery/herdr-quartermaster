@@ -5,9 +5,12 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,85 +85,200 @@ func runDigestWith(cfg Config, env digestEnv, delivery digestDelivery, deliver s
 	if err != nil {
 		return err
 	}
-	d, next := buildDigestFor(in, prev, cfg, now)
-	d.Warnings = warnings
-	applyDigestPreSurfaceRecheck(&d, prev, &next, in.branch, digestPreSurfaceChecker(env, in))
-	ledger, ledgerErr := loadOutboxLedger()
-	if ledgerErr != nil {
-		d.Warnings = append(d.Warnings, "outbox ledger: "+ledgerErr.Error())
-	}
-	candidates := applyDigestOutboxLedger(&d, ledger, now)
-	text := renderDigest(d)
-	if err := writeAtomic(digestPath(), []byte(text)); err != nil {
-		return err
-	}
-	if asJSON {
-		b, err := renderDigestJSON(d)
-		if err != nil {
-			return err
-		}
-		if _, err := stdout.Write(b); err != nil {
-			return err
-		}
-	} else if targets["stdout"] {
-		if _, err := io.WriteString(stdout, text); err != nil {
-			return err
-		}
-	}
-	// From 7 up the digest is all the operator hears, so it arrives even when empty:
-	// quiet must look different from broken.
-	notify := always || d.worthNotifying() || digestOnly(cfg)
-	var sent []string
-	var errs []string
-	if notify && targets["desktop"] {
-		title, body := d.summary(3)
-		if err := delivery.desktop(title, body+"\n\nFull digest: "+digestPath()); err != nil {
-			errs = append(errs, "desktop: "+err.Error())
-		} else {
-			sent = append(sent, "desktop")
-		}
-	}
-	if notify && targets["slack"] {
-		title, body := d.summary(10)
-		msg := title + "\n" + body + "\n\nFull digest: " + digestPath()
-		if err := delivery.slack(msg); err != nil {
-			errs = append(errs, "slack: "+err.Error())
-		} else {
-			sent = append(sent, "slack")
-		}
-	}
-	status := "not notified (nothing changed, nothing needs you)"
-	if len(sent) > 0 {
-		status = "notified " + strings.Join(sent, ", ")
-	} else if notify {
-		status = "no notification target"
-	}
-	if len(errs) > 0 {
-		if !asJSON && !targets["stdout"] {
-			fmt.Fprintf(stdout, "%s · %d changes · %d PRs in %d GraphQL queries · %s · wrote %s in %s\n",
-				d.headline(), len(d.Changes), in.asked, in.queries, status, digestPath(), time.Since(start).Round(10*time.Millisecond))
-		}
-		return fmt.Errorf("delivery failed: %s", strings.Join(errs, "; "))
-	}
-	// Commit-after-delivery: advance the outbox ledger and digest state cursor
-	// only after all requested deliveries have been confirmed.
-	if err := commitDigestOutboxAndState(ledgerErr, candidates, next, now); err != nil {
-		return err
-	}
-	if !asJSON && !targets["stdout"] {
+	built, next := buildDigestFor(in, prev, cfg, now)
+	built.Warnings = warnings
+	applyDigestPreSurfaceRecheck(&built, prev, &next, in.branch, digestPreSurfaceChecker(env, in))
+	run := &digestRun{cfg: cfg, built: built, delivery: delivery, targets: targets, always: always, asJSON: asJSON, now: now, stdout: stdout}
+	err = run.deliver()
+	if !errors.Is(err, errDigestNotDelivered) && !asJSON && !targets["stdout"] {
 		fmt.Fprintf(stdout, "%s · %d changes · %d PRs in %d GraphQL queries · %s · wrote %s in %s\n",
-			d.headline(), len(d.Changes), in.asked, in.queries, status, digestPath(), time.Since(start).Round(10*time.Millisecond))
+			run.render.headline(), len(run.render.Changes), in.asked, in.queries, run.status(), digestPath(), time.Since(start).Round(10*time.Millisecond))
+	}
+	if err != nil {
+		return err
+	}
+	// Advance the digest state cursor only after every destination's
+	// deliveries and outbox receipts are recorded.
+	return saveDigestState(next)
+}
+
+// errDigestNotDelivered marks a digest run that stopped before attempting
+// any delivery.
+var errDigestNotDelivered = errors.New("digest not delivered")
+
+// digestRun delivers one digest. Each destination (stdout or JSON output,
+// desktop, Slack) is its own two-phase outbox pass on its own delivery
+// channel, "digest/<dest>" (outbox_intent.go), so it settles its own
+// deliveries: an item reaching desktop and failing on Slack is receipted on
+// desktop and retried (or held) on Slack only. Each destination's message is
+// classified against its own channel, seeded the first time from the shared
+// "digest" channel, which digest.md is rendered from and which advances once
+// every destination succeeded.
+type digestRun struct {
+	cfg      Config
+	built    Digest
+	delivery digestDelivery
+	targets  map[string]bool
+	always   bool
+	asJSON   bool
+	now      time.Time
+	stdout   io.Writer
+
+	render     Digest // as digest.md shows it
+	sent, errs []string
+}
+
+func (r *digestRun) cursor() string { return r.now.UTC().Format(outboxCursorTimeFormat) }
+
+// deliver writes digest.md and delivers to every requested destination. With
+// an unreadable outbox ledger it sends nothing: no intent could be recorded,
+// so a send might repeat an earlier one.
+func (r *digestRun) deliver() error {
+	ledger, err := loadOutboxLedger()
+	if err != nil {
+		r.render = cloneDigest(r.built)
+		r.render.Warnings = append(r.render.Warnings, "outbox ledger: "+err.Error()+"; nothing was sent")
+		if werr := writeAtomic(digestPath(), []byte(renderDigest(r.render))); werr != nil {
+			return errors.Join(fmt.Errorf("%w: outbox ledger: %w", errDigestNotDelivered, err), werr)
+		}
+		return fmt.Errorf("%w: outbox ledger unreadable, so nothing was sent (see %s): %w", errDigestNotDelivered, digestPath(), err)
+	}
+	r.render = cloneDigest(r.built)
+	view := digestRenderView(ledger)
+	renderCands := applyDigestOutboxLedgerOn(&r.render, view, OutboxSurfaceDigest, r.now)
+	renderCands = append(renderCands, applyDigestChangeOutboxOn(&r.render, view, OutboxSurfaceDigest, r.now)...)
+	if err := writeAtomic(digestPath(), []byte(renderDigest(r.render))); err != nil {
+		return fmt.Errorf("%w: %w", errDigestNotDelivered, err)
+	}
+	if r.asJSON || r.targets["stdout"] {
+		r.deliverTo(OutboxDestStdout)
+	}
+	if r.targets["desktop"] {
+		r.deliverTo(OutboxDestDesktop)
+	}
+	if r.targets["slack"] {
+		r.deliverTo(OutboxDestSlack)
+	}
+	if len(r.errs) > 0 {
+		return fmt.Errorf("delivery failed: %s", strings.Join(r.errs, "; "))
+	}
+	if len(renderCands) > 0 || outboxLedgerExists() {
+		return commitDigestRender(renderCands, r.cursor(), r.now)
 	}
 	return nil
 }
 
-func commitDigestOutboxAndState(ledgerErr error, candidates []OutboxCandidate, next digestState, now time.Time) error {
-	if ledgerErr == nil && (len(candidates) > 0 || outboxLedgerExists()) {
-		if _, err := commitOutboxSurface(OutboxSurfaceDigest, candidates, now.UTC().Format(outboxCursorTimeFormat), true, now); err != nil {
-			return err
+// deliverTo runs dest's outbox pass, re-rendering its message when a
+// concurrent pass changed its channel first.
+func (r *digestRun) deliverTo(dest string) {
+	for attempt := 1; ; attempt++ {
+		err := r.deliverOnce(dest)
+		if errors.Is(err, errOutboxStale) && attempt < outboxRenderAttempts {
+			continue
+		}
+		if err != nil {
+			r.errs = append(r.errs, dest+": "+err.Error())
+		}
+		return
+	}
+}
+
+func (r *digestRun) deliverOnce(dest string) error {
+	ch := outboxDigestChannel(dest)
+	l, err := loadOutboxLedger()
+	if err != nil {
+		return err
+	}
+	view := seededOutboxView(l, ch, OutboxSurfaceDigest, r.now)
+	d := cloneDigest(r.built)
+	cands := applyDigestOutboxLedgerOn(&d, view, ch, r.now)
+	cands = append(cands, applyDigestChangeOutboxOn(&d, view, ch, r.now)...)
+	// From 7 up the digest is all the operator hears, so it arrives even when
+	// empty: quiet must look different from broken. Output asked for on stdout
+	// is always written.
+	if dest != OutboxDestStdout && !r.always && !d.worthNotifying() && !digestOnly(r.cfg) {
+		// Nothing to announce here: prune what stopped pending, as a full
+		// render does, without sending.
+		return commitOutboxChannel(ch, OutboxSurfaceDigest, cands, r.cursor(), r.now)
+	}
+	_, err = outboxPass{
+		Surface: ch, Candidates: cands, Cursor: r.cursor(), ReplaceActive: true, Now: r.now,
+		Basis: &view, SeedFrom: OutboxSurfaceDigest,
+	}.run(func() error { return r.send(dest, d) })
+	if err == nil {
+		r.sent = append(r.sent, dest)
+	}
+	return err
+}
+
+func (r *digestRun) send(dest string, d Digest) error {
+	switch dest {
+	case OutboxDestStdout:
+		out := []byte(renderDigest(d))
+		if r.asJSON {
+			b, err := renderDigestJSON(d)
+			if err != nil {
+				return err
+			}
+			out = b
+		}
+		_, err := r.stdout.Write(out)
+		return err
+	case OutboxDestDesktop:
+		title, body := d.summary(3)
+		return r.delivery.desktop(title, body+"\n\nFull digest: "+digestPath())
+	case OutboxDestSlack:
+		title, body := d.summary(10)
+		return r.delivery.slack(title + "\n" + body + "\n\nFull digest: " + digestPath())
+	}
+	return fmt.Errorf("unknown digest destination %q", dest)
+}
+
+func (r *digestRun) status() string {
+	var sent []string
+	for _, s := range r.sent {
+		if s != OutboxDestStdout {
+			sent = append(sent, s)
 		}
 	}
-	return saveDigestState(next)
+	wantNotify := r.always || r.render.worthNotifying() || digestOnly(r.cfg)
+	switch {
+	case len(sent) > 0:
+		return "notified " + strings.Join(sent, ", ")
+	case len(r.errs) > 0:
+		return "notification failed"
+	case wantNotify && !r.targets["desktop"] && !r.targets["slack"]:
+		return "no notification target"
+	case wantNotify:
+		return "not notified (nothing new for its targets)"
+	}
+	return "not notified (nothing changed, nothing needs you)"
+}
+
+// cloneDigest copies d so annotating the copy for one channel leaves d and
+// other copies alone.
+func cloneDigest(d Digest) Digest {
+	d.Warnings = slices.Clone(d.Warnings)
+	d.Changes = slices.Clone(d.Changes)
+	d.HeldChanges = nil
+	return d
+}
+
+// commitOutboxChannel records a pass over channel (seeded from seedFrom the
+// first time) that sent nothing: repeats advance and what stopped pending is
+// pruned, but nothing is recorded as newly reported, so an item released for
+// redelivery meanwhile is still announced by the next pass that sends.
+func commitOutboxChannel(channel, seedFrom string, candidates []OutboxCandidate, cursor string, now time.Time) error {
+	now = outboxIntentTime(now)
+	return withOutboxLedgerLock(func() error {
+		l, err := loadOutboxLedger()
+		if err != nil {
+			return err
+		}
+		seedOutboxChannel(&l, channel, seedFrom, now)
+		applyOutboxCommit(&l, channel, candidates, func(string) bool { return false }, cursor, true, now)
+		return saveOutboxLedgerLocked(l)
+	})
 }
 
 // digestOnly says whether the global dial is in its digest-only reporting
@@ -188,7 +306,7 @@ func sendSlack(msg string, getenv func(string) string, post func(url string, hea
 	if hook := getenv(envSlackWebhook); hook != "" {
 		body, _ := json.Marshal(map[string]string{"text": msg})
 		_, err := post(hook, http.Header{"Content-Type": {"application/json"}}, body)
-		return err
+		return slackPostOutcome(err)
 	}
 	token, channel := getenv(envSlackToken), getenv(envSlackChannel)
 	if token == "" || channel == "" {
@@ -200,19 +318,41 @@ func sendSlack(msg string, getenv func(string) string, post func(url string, hea
 		"Authorization": {"Bearer " + token},
 	}, body)
 	if err != nil {
-		return err
+		return slackPostOutcome(err)
 	}
 	var resp struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
-		return err
+		// Slack answered 2xx with something unreadable: it may have posted.
+		return outboxDeliveryUnknown(err)
 	}
 	if !resp.OK {
 		return fmt.Errorf("chat.postMessage: %s", resp.Error)
 	}
 	return nil
+}
+
+// slackPostOutcome marks a Slack POST error whose outcome is unknown: a
+// transport error after the connection was made (a timeout or reset while
+// Slack may already have the message). An HTTP error status, a DNS failure or
+// a refused connection means it was not posted.
+func slackPostOutcome(err error) error {
+	if err == nil {
+		return nil
+	}
+	var dns *net.DNSError
+	var op *net.OpError
+	if errors.As(err, &dns) || (errors.As(err, &op) && op.Op == "dial") {
+		return err
+	}
+	var ue *url.Error
+	var ne net.Error
+	if errors.As(err, &ue) || errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return outboxDeliveryUnknown(err)
+	}
+	return err
 }
 
 func httpPost(url string, header http.Header, body []byte) ([]byte, error) {

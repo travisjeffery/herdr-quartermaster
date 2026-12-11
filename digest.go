@@ -106,6 +106,10 @@ type Digest struct {
 	// PreSurfaceResolved lists non-guarded waiting items cleared on live
 	// re-check right before surfacing.
 	PreSurfaceResolved []PreSurfaceNote
+	// HeldChanges are change lines an interrupted delivery may or may not
+	// have sent: listed here, never sent again until reconciled
+	// (outbox_intent.go).
+	HeldChanges []string
 }
 
 // digestState is what the digest remembers between runs: each bead's section,
@@ -805,6 +809,7 @@ func renderDigest(d Digest) string {
 	for _, c := range d.Changes {
 		fmt.Fprintf(&s, "- %s\n", c)
 	}
+	writeDigestHeldChanges(&s, d.HeldChanges)
 	writeDigestPreSurfaceResolved(&s, d.PreSurfaceResolved)
 	if len(d.DistillPending) > 0 {
 		fmt.Fprintf(&s, "\n## Pending distill proposals (%d)\n\n", len(d.DistillPending))
@@ -898,6 +903,7 @@ type digestJSON struct {
 	Summary            digestSummaryJSON `json:"summary"`
 	Warnings           []string          `json:"warnings,omitempty"`
 	Changes            []string          `json:"changes"`
+	HeldChanges        []string          `json:"held_changes,omitempty"`
 	PreSurfaceResolved []PreSurfaceNote  `json:"presurface_resolved,omitempty"`
 	NeedsYou           []digestItemJSON  `json:"needs_you"`
 	NeedsYouParked     []digestItemJSON  `json:"needs_you_parked"`
@@ -913,13 +919,24 @@ type digestJSON struct {
 
 func splitNeedsYouByOutbox(active []DigestItem) (prominent, repeating []DigestItem) {
 	for _, it := range active {
-		if it.OutboxDelta == OutboxDeltaRepeat {
+		if outboxDeltaCollapsed(it.OutboxDelta) {
 			repeating = append(repeating, it)
 		} else {
 			prominent = append(prominent, it)
 		}
 	}
 	return prominent, repeating
+}
+
+func writeDigestHeldChanges(s *strings.Builder, held []string) {
+	if len(held) == 0 {
+		return
+	}
+	fmt.Fprintf(s, "\n## Delivery unconfirmed, held (%d)\n\n", len(held))
+	s.WriteString("_An interrupted delivery may or may not have sent these; they are not sent again. Settle them with `quartermaster outbox held`._\n\n")
+	for _, c := range held {
+		fmt.Fprintf(s, "- %s\n", c)
+	}
 }
 
 func writeDigestPreSurfaceResolved(s *strings.Builder, notes []PreSurfaceNote) {
@@ -1038,6 +1055,7 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 		},
 		Warnings:           d.Warnings,
 		Changes:            changes,
+		HeldChanges:        d.HeldChanges,
 		PreSurfaceResolved: d.PreSurfaceResolved,
 		NeedsYou:           encodeItems(activeNeeds),
 		NeedsYouParked:     encodeItems(parkedNeeds),
@@ -1069,6 +1087,9 @@ func (d Digest) summary(top int) (string, string) {
 			break
 		}
 		body = append(body, c)
+	}
+	if len(d.HeldChanges) > 0 {
+		body = append(body, fmt.Sprintf("(%d change(s) from an interrupted delivery held unconfirmed: quartermaster outbox held)", len(d.HeldChanges)))
 	}
 	needs, parked, _, _ := d.needsYouSplit()
 	prominent, repeating := splitNeedsYouByOutbox(needs)

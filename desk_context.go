@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -367,7 +369,7 @@ func renderDeskContext(doc deskContextDoc, now time.Time, asJSON bool) (string, 
 	}
 	var repeats []deskDecisionView
 	for _, d := range doc.NeedsYourDecision {
-		if d.OutboxDelta == OutboxDeltaRepeat {
+		if outboxDeltaCollapsed(d.OutboxDelta) {
 			repeats = append(repeats, d)
 			continue
 		}
@@ -452,7 +454,7 @@ func writeDeskDecision(b *strings.Builder, d deskDecisionView, now time.Time) {
 }
 
 func writeDeskDecisionOrRepeat(b *strings.Builder, d deskDecisionView, now time.Time) {
-	if d.OutboxDelta == OutboxDeltaRepeat {
+	if outboxDeltaCollapsed(d.OutboxDelta) {
 		writeDeskDecisionRepeat(b, d)
 		return
 	}
@@ -631,37 +633,67 @@ func deskContextCmd(cfg Config, asJSON bool, out io.Writer) error {
 	return deskContextCmdWith(cfg, in, asJSON, out)
 }
 
+// withholdDeskAnnouncements lists every decision collapsed when the outbox
+// ledger cannot be read: whether one was already announced is unknown, so
+// announcing it in full could repeat it. Each stays listed, never dropped.
+func withholdDeskAnnouncements(decisions []deskDecisionView) {
+	for i := range decisions {
+		decisions[i].OutboxDelta = OutboxDeltaWithheld
+		decisions[i].StillWaiting = "outbox ledger unreadable, full text withheld"
+	}
+}
+
+// outboxRenderAttempts bounds re-rendering a desk or digest payload when a
+// concurrent pass changes the outbox ledger between render and delivery.
+const outboxRenderAttempts = 3
+
 // deskContextCmdWith renders the desk view against the outbox ledger and
-// commits the desk outbox ledger entries and delivery cursor only after the
-// rendered output is written without error.
+// delivers it as a two-phase outbox pass (outbox_intent.go): delivery
+// intents for the decisions it announces in full are recorded before the
+// output is written, and the desk ledger entries and delivery cursor only
+// after it is written without error.
 func deskContextCmdWith(cfg Config, in deskContextInput, asJSON bool, out io.Writer) error {
 	now := in.now
 	if now.IsZero() {
 		now = time.Now()
 		in.now = now
 	}
-	ledger, ledgerErr := loadOutboxLedger()
-	if ledgerErr != nil {
-		in.warnings = append(in.warnings, "outbox ledger: "+ledgerErr.Error())
-	} else {
-		in.ledger = &ledger
-	}
-	doc := buildDeskContext(cfg, in)
-	s, err := renderDeskContext(doc, now, asJSON)
-	if err != nil {
+	base := in
+	for attempt := 1; ; attempt++ {
+		in := base
+		in.warnings = slices.Clone(base.warnings)
+		ledger, ledgerErr := loadOutboxLedger()
+		if ledgerErr != nil {
+			in.warnings = append(in.warnings, "outbox ledger: "+ledgerErr.Error()+"; decisions are marked withheld and not announced as new (quartermaster show <bead>)")
+		} else {
+			in.ledger = &ledger
+		}
+		doc := buildDeskContext(cfg, in)
+		if ledgerErr != nil {
+			withholdDeskAnnouncements(doc.NeedsYourDecision)
+		}
+		s, err := renderDeskContext(doc, now, asJSON)
+		if err != nil {
+			return err
+		}
+		cands := deskDecisionOutboxCandidates(doc.NeedsYourDecision)
+		cursor := ""
+		if wm := deskWatermark(time.Time{}, in.events); !wm.IsZero() {
+			cursor = deskStamp(wm.UnixNano())
+		}
+		if ledgerErr != nil || (len(cands) == 0 && cursor == "" && !outboxLedgerExists()) {
+			_, err = io.WriteString(out, s)
+			return err
+		}
+		_, err = outboxPass{
+			Surface: OutboxSurfaceDesk, Candidates: cands, Cursor: cursor, ReplaceActive: true, Now: now, Basis: &ledger,
+		}.run(func() error {
+			_, err := io.WriteString(out, s)
+			return err
+		})
+		if errors.Is(err, errOutboxStale) && attempt < outboxRenderAttempts {
+			continue
+		}
 		return err
 	}
-	cands := deskDecisionOutboxCandidates(doc.NeedsYourDecision)
-	cursor := ""
-	if wm := deskWatermark(time.Time{}, in.events); !wm.IsZero() {
-		cursor = deskStamp(wm.UnixNano())
-	}
-	if ledgerErr != nil || (len(cands) == 0 && cursor == "" && !outboxLedgerExists()) {
-		_, err = io.WriteString(out, s)
-		return err
-	}
-	return deliverAndCommitOutbox(OutboxSurfaceDesk, cands, cursor, true, now, func() error {
-		_, err := io.WriteString(out, s)
-		return err
-	})
 }
