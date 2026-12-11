@@ -406,6 +406,11 @@ func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
 	// explicit release lets authority writes resume under a new fence term.
 	t6 := env.create(t, "close lost by a cold-copy restore and replayed")
 	t7 := env.create(t, "close attempted while stopped")
+	const bindingSQL = "SELECT b.system_identifier || '/' || b.timeline_id || '/' || b.anchor_oid || '/' || (l.system_identifier = b.system_identifier AND l.timeline_id = b.timeline_id AND l.anchor_oid = b.anchor_oid) FROM qm_core.store_incarnation b, qm_core.live_store_incarnation() l;"
+	bindingBefore := env.sql(t, bindingSQL)
+	if !strings.HasSuffix(bindingBefore, "/true") {
+		t.Fatalf("store not bound to the live incarnation before the cold copy: %q", bindingBefore)
+	}
 	backupA2 := env.snapshotPGData(t, "pgdata-a2")
 	if err := env.close(t6); err != nil {
 		t.Fatalf("sealed close %s: %v", t6, err)
@@ -413,6 +418,14 @@ func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
 	env.restorePGData(t, backupA2, "pgdata-before-a2")
 	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t6+"';"); got != "open" {
 		t.Fatalf("restored %s status = %q, want open (older PGDATA)", t6, got)
+	}
+	// The premise: the cold copy kept the incarnation, so the barrier is not
+	// involved and only the witness catches the lost close.
+	if got := env.sql(t, bindingSQL); got != bindingBefore {
+		t.Fatalf("cold copy changed the incarnation binding: %q, was %q", got, bindingBefore)
+	}
+	if got := env.sql(t, "SELECT count(*) FROM qm_core.restore_barriers;"); got != "0" {
+		t.Fatalf("cold copy opened %s restore barrier(s)", got)
 	}
 	if err := env.close(t7); !errors.Is(err, errAuthorityStopped) {
 		t.Fatalf("close after cold-copy restore err = %v, want errAuthorityStopped", err)
@@ -429,8 +442,9 @@ func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
 			t.Fatalf("close while STOPPED err = %v, want errAuthorityStopped", err)
 		}
 		rep := env.status(t)
-		if rep.Continuity.Status != waitauthority.ContinuityStopped || !rep.Continuity.StorageContinuityProved {
-			t.Fatalf("status while STOPPED = %+v", rep.Continuity)
+		if rep.Continuity.Status != waitauthority.ContinuityStopped || !rep.Continuity.StorageContinuityProved ||
+			rep.Continuity.StorageCommitPos != 5 || rep.Continuity.WitnessFrontierPos != 5 {
+			t.Fatalf("status while STOPPED = %+v, want storage and witness both at 5", rep.Continuity)
 		}
 	}
 	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t7+"';"); got != "open" {
