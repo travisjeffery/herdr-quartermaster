@@ -1266,12 +1266,15 @@ func TestOutboxReleaseRestoresSupersededHeld(t *testing.T) {
 	})
 }
 
-// Another content observed after this pass's inputs (by a pass that read
-// later, or because the clock stepped back) makes the pass refuse rather
-// than risk announcing stale content: nothing is sent or recorded, and once
-// its clock passes that observation it announces the change once.
+// Another content observed after this pass's inputs by a genuinely newer pass
+// (when the wall clock is already at or past that observation) makes the pass
+// refuse rather than risk announcing stale content: nothing is sent or
+// recorded, and once a pass reads fresh inputs after that observation it
+// announces the change once.
 func TestOutboxLaterObservationRefusesUntilClockPasses(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	clock := t0.Add(3 * time.Hour)
+	setOutboxWallClock(t, &clock)
 	v1 := outboxCrashCandidate("item-c")
 	v2 := v1
 	v2.ContentHash = outboxContentHash("v2")
@@ -1289,6 +1292,7 @@ func TestOutboxLaterObservationRefusesUntilClockPasses(t *testing.T) {
 		t.Fatalf("refused pass left held=%+v sent=%v", held, sent)
 	}
 	for _, at := range []time.Duration{3 * time.Hour, 4 * time.Hour} {
+		clock = t0.Add(at)
 		if err := outboxBasisPass(t, []OutboxCandidate{v2}, t0.Add(at), true, sent); err != nil {
 			t.Fatal(err)
 		}
@@ -1324,13 +1328,19 @@ func TestCommitDigestRenderSkipsShownCollapsedAndHeld(t *testing.T) {
 	shown := outboxCrashCandidate("item-shown")
 	collapsed := outboxCrashCandidate("item-collapsed")
 	heldOnSlack := outboxCrashCandidate("item-held")
+	heldOlder := outboxCrashCandidate("item-multi-held")
+	heldNewer := heldOlder
+	heldNewer.ContentHash = outboxContentHash("newer-held")
 	l := newOutboxLedger()
-	putOutboxIntent(&l, OutboxIntent{Surface: outboxDigestChannel(OutboxDestSlack), ItemID: heldOnSlack.ItemID, Status: heldOnSlack.Status, ContentHash: heldOnSlack.ContentHash, RecordedAt: t0}, t0)
+	slackCh := outboxDigestChannel(OutboxDestSlack)
+	putOutboxIntent(&l, OutboxIntent{Surface: slackCh, ItemID: heldOnSlack.ItemID, Status: heldOnSlack.Status, ContentHash: heldOnSlack.ContentHash, RecordedAt: t0}, t0)
+	putOutboxIntent(&l, OutboxIntent{Surface: slackCh, ItemID: heldOlder.ItemID, Status: heldOlder.Status, ContentHash: heldOlder.ContentHash, RecordedAt: t0}, t0)
+	putOutboxIntent(&l, OutboxIntent{Surface: slackCh, ItemID: heldNewer.ItemID, Status: heldNewer.Status, ContentHash: heldNewer.ContentHash, RecordedAt: t0.Add(time.Hour)}, t0.Add(time.Hour))
 	if err := withOutboxLedgerLock(func() error { return saveOutboxLedgerLocked(l) }); err != nil {
 		t.Fatal(err)
 	}
-	announced := map[string]bool{shown.ItemID: true, heldOnSlack.ItemID: true}
-	if err := commitDigestRender([]OutboxCandidate{shown, collapsed, heldOnSlack}, announced, "", t0); err != nil {
+	announced := map[string]bool{shown.ItemID: true, heldOnSlack.ItemID: true, heldOlder.ItemID: true}
+	if err := commitDigestRender([]OutboxCandidate{shown, collapsed, heldOnSlack, heldOlder}, announced, "", t0.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	l, _ = loadOutboxLedger()
@@ -1467,5 +1477,521 @@ func TestOutboxReceiverTellsOccurrencesApart(t *testing.T) {
 	}
 	if held, _ := listOutboxHeld(""); len(held) != 0 {
 		t.Fatalf("held = %+v, want none", held)
+	}
+}
+
+func setOutboxWallClock(t *testing.T, clock *time.Time) {
+	t.Helper()
+	prev := outboxWallNow
+	outboxWallNow = func() time.Time { return *clock }
+	t.Cleanup(func() { outboxWallNow = prev })
+}
+
+// A host clock that ran ahead and then stepped back (e.g. NTP correction)
+// leaves records dated in the future relative to the current wall clock at
+// classify/commit: those are clock skew, not newer passes, so desk and digest
+// passes must not wedge and receipts must not carry a future LastReportedAt
+// forward.
+func TestOutboxBackwardClockStepDoesNotWedge(t *testing.T) {
+	v1 := outboxCrashCandidate("item-a")
+	v2, v3 := v1, v1
+	v2.ContentHash = outboxContentHash("v2")
+	v3.ContentHash = outboxContentHash("v3")
+	unrelated := outboxCrashCandidate("item-b")
+
+	t.Run("first reported or repeated under fast clock then stepped back", func(t *testing.T) {
+		for _, mode := range []string{"first-reported", "repeat", "basis-less"} {
+			for _, stepAt := range []time.Duration{5 * time.Minute, time.Hour, 119 * time.Minute} {
+				t.Run(fmt.Sprintf("%s/%s", mode, stepAt), func(t *testing.T) {
+					t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+					clock := t0.Add(-24 * time.Hour)
+					setOutboxWallClock(t, &clock)
+					sent := map[string]int{}
+					if mode != "first-reported" {
+						if err := outboxBasisPass(t, []OutboxCandidate{v1}, clock, true, sent); err != nil {
+							t.Fatal(err)
+						}
+					}
+					// Fast clock runs ahead to t0+2h and records v1 (first report or repeat).
+					clock = t0.Add(2 * time.Hour)
+					if err := outboxBasisPass(t, []OutboxCandidate{v1}, clock, true, sent); err != nil {
+						t.Fatal(err)
+					}
+					// Clock steps back to t0+stepAt: changed v2 plus unrelated item-b must deliver.
+					clock = t0.Add(stepAt)
+					if mode == "basis-less" {
+						delivered := 0
+						if err := deliverAndCommitOutbox(OutboxSurfaceDesk, []OutboxCandidate{v2, unrelated}, "", true, clock, func() error {
+							delivered++
+							return nil
+						}); err != nil {
+							t.Fatalf("basis-less pass after clock step-back: %v", err)
+						}
+						if delivered != 1 {
+							t.Fatalf("delivered = %d, want 1", delivered)
+						}
+					} else {
+						if err := outboxBasisPass(t, []OutboxCandidate{v2, unrelated}, clock, true, sent); err != nil {
+							t.Fatalf("pass after clock step-back: %v", err)
+						}
+						if sent["item-a@"+v2.ContentHash] != 1 || sent["item-b@"+unrelated.ContentHash] != 1 {
+							t.Fatalf("sent = %v, want v2 and item-b delivered once", sent)
+						}
+					}
+					l, _ := loadOutboxLedger()
+					e := l.Channels[OutboxSurfaceDesk].Entries["item-a"]
+					if e.ContentHash != v2.ContentHash || !e.LastReportedAt.Equal(outboxIntentTime(clock)) {
+						t.Fatalf("receipt after clock step-back = %+v, want v2 at %v", e, clock)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("own receipt does not carry future LastReportedAt forward", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		clock := t0
+		setOutboxWallClock(t, &clock)
+		sent := map[string]int{}
+		if err := outboxBasisPass(t, []OutboxCandidate{v1}, clock, true, sent); err != nil {
+			t.Fatal(err)
+		}
+		clock = t0.Add(2 * time.Hour) // fast clock repeat
+		if err := outboxBasisPass(t, []OutboxCandidate{v1}, clock, true, sent); err != nil {
+			t.Fatal(err)
+		}
+		clock = t0.Add(time.Hour) // stepped back: deliver v2
+		if err := outboxBasisPass(t, []OutboxCandidate{v2}, clock, true, sent); err != nil {
+			t.Fatalf("v2 after clock step-back: %v", err)
+		}
+		l, _ := loadOutboxLedger()
+		e := l.Channels[OutboxSurfaceDesk].Entries["item-a"]
+		if !e.FirstReportedAt.Equal(t0.Add(time.Hour)) || !e.LastReportedAt.Equal(t0.Add(time.Hour)) {
+			t.Fatalf("v2 receipt carried future time: first=%v last=%v, want %v", e.FirstReportedAt, e.LastReportedAt, t0.Add(time.Hour))
+		}
+		// Even after wall clock passes t0+2h, a pass with inputs at t0+90m
+		// carrying v3 must succeed because v2 did not keep t0+2h.
+		clock = t0.Add(3 * time.Hour)
+		if err := outboxBasisPass(t, []OutboxCandidate{v3}, t0.Add(90*time.Minute), true, sent); err != nil {
+			t.Fatalf("v3 at t0+90m after v2 receipt: %v", err)
+		}
+		if sent["item-a@"+v2.ContentHash] != 1 || sent["item-a@"+v3.ContentHash] != 1 {
+			t.Fatalf("sent = %v", sent)
+		}
+	})
+
+	t.Run("desk view and digest do not wedge after fast-clock repeat", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		clock := t0.Add(-24 * time.Hour)
+		setOutboxWallClock(t, &clock)
+		gateV1 := outboxCrashGate()
+		var out bytes.Buffer
+		if err := deskContextCmdWith(outboxCrashDeskCfg(), deskContextInput{events: []DeskEventItem{gateV1}, now: clock}, false, &out); err != nil {
+			t.Fatal(err)
+		}
+		clock = t0.Add(2 * time.Hour) // fast clock repeat
+		out.Reset()
+		if err := deskContextCmdWith(outboxCrashDeskCfg(), deskContextInput{events: []DeskEventItem{gateV1}, now: clock}, false, &out); err != nil {
+			t.Fatal(err)
+		}
+		clock = t0.Add(time.Hour) // stepped back, decision updated
+		gateV2 := outboxCrashGate()
+		gateV2.Question = "QUESTION: Apply plan v2?\nOPTIONS:\n1. Apply\n2. Hold"
+		gateV2.ExpectHash = "h2"
+		out.Reset()
+		if err := deskContextCmdWith(outboxCrashDeskCfg(), deskContextInput{events: []DeskEventItem{gateV2}, now: clock}, false, &out); err != nil {
+			t.Fatalf("desk view wedged after clock step-back: %v", err)
+		}
+		if !strings.Contains(out.String(), "QUESTION: Apply plan v2?") {
+			t.Fatalf("desk view missing updated decision:\n%s", out.String())
+		}
+
+		// Same on digest/slack.
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		var msgs []string
+		deliv := digestDelivery{slack: func(m string) error { msgs = append(msgs, m); return nil }}
+		clock = t0.Add(-24 * time.Hour)
+		if err := runDigestWith(Config{Repo: "/r"}, outboxDigestEnv(), deliv, "slack", false, false, clock, &out); err != nil {
+			t.Fatal(err)
+		}
+		clock = t0.Add(2 * time.Hour) // fast clock repeat
+		if err := runDigestWith(Config{Repo: "/r"}, outboxDigestEnv(), deliv, "slack", false, false, clock, &out); err != nil {
+			t.Fatal(err)
+		}
+		clock = t0.Add(time.Hour) // stepped back, question changed
+		changedEnv := outboxDigestEnv()
+		changedEnv.open = func() ([]Bead, error) {
+			return []Bead{{ID: "task-ask", Title: "Pick rollout order", Status: StatusNeedsMe, Priority: 1,
+				Notes: "QUESTION: ship region B instead?", UpdatedAt: clock}}, nil
+		}
+		if err := runDigestWith(Config{Repo: "/r"}, changedEnv, deliv, "slack", false, false, clock, &out); err != nil {
+			t.Fatalf("digest wedged after clock step-back: %v", err)
+		}
+		if len(msgs) != 3 || !digestAnnounces(msgs[2], "task-ask") {
+			t.Fatalf("digest messages after step-back = %v", msgs)
+		}
+	})
+
+	t.Run("real wall clock default treats future record as skew", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		base := time.Now().UTC().Truncate(time.Microsecond)
+		sent := map[string]int{}
+		if err := outboxBasisPass(t, []OutboxCandidate{v1}, base.Add(2*time.Hour), true, sent); err != nil {
+			t.Fatal(err)
+		}
+		if err := outboxBasisPass(t, []OutboxCandidate{v2, unrelated}, base, true, sent); err != nil {
+			t.Fatalf("real-clock pass after future record: %v", err)
+		}
+		if sent["item-a@"+v2.ContentHash] != 1 || sent["item-b@"+unrelated.ContentHash] != 1 {
+			t.Fatalf("sent = %v", sent)
+		}
+	})
+
+	t.Run("small cross-host skew within grace still supersedes, beyond grace does not", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		clock := t0
+		setOutboxWallClock(t, &clock)
+		if err := outboxBasisPass(t, []OutboxCandidate{v1}, t0.Add(15*time.Second), true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := outboxBasisPass(t, []OutboxCandidate{v2}, t0, true, nil); !errors.Is(err, errOutboxSuperseded) {
+			t.Fatalf("within 30s cross-host skew: err=%v, want errOutboxSuperseded", err)
+		}
+
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		if err := outboxBasisPass(t, []OutboxCandidate{v1}, t0.Add(31*time.Second), true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := outboxBasisPass(t, []OutboxCandidate{v2}, t0, true, nil); err != nil {
+			t.Fatalf("beyond 30s skew: err=%v, want nil", err)
+		}
+	})
+
+	t.Run("fast-clock held intent stays held for same content, clears on change, and can be reconciled", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		clock := t0.Add(2 * time.Hour)
+		setOutboxWallClock(t, &clock)
+		outboxPanicCrash(t, "delivered", func() error { return outboxBasisPass(t, []OutboxCandidate{v1}, clock, true, nil) })
+		clock = t0.Add(time.Hour)
+		// Same content stays held (no duplicate).
+		l, _ := loadOutboxLedger()
+		if ev := evaluateOutboxCandidate(l, OutboxSurfaceDesk, v1, clock); ev.Delta != OutboxDeltaHeld {
+			t.Fatalf("same content after step-back = %q, want held", ev.Delta)
+		}
+		// Changed content delivers and clears the skewed earlier held intent.
+		if err := outboxBasisPass(t, []OutboxCandidate{v2}, clock, true, nil); err != nil {
+			t.Fatalf("change after fast-clock hold: %v", err)
+		}
+		if held, _ := listOutboxHeld(""); len(held) != 0 {
+			t.Fatalf("skewed held intent not cleared by confirmed change: %+v", held)
+		}
+
+		// Operator reconcile is not blocked by the 30s grace on a fast-clock intent.
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		clock = t0.Add(2 * time.Hour)
+		outboxPanicCrash(t, "delivered", func() error { return outboxBasisPass(t, []OutboxCandidate{v1}, clock, true, nil) })
+		clock = t0.Add(time.Hour)
+		if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, "item-a", outboxReconcileDelivered, "", clock); err != nil {
+			t.Fatalf("reconcile fast-clock intent: %v", err)
+		}
+	})
+}
+
+// A pass announcing different content for an item while another delivery for
+// that item is still within outboxReceiptGrace refuses with errOutboxBusy (no
+// retry, nothing delivered, in-flight intent intact) so concurrent deliveries
+// cannot reorder at the sink.
+func TestOutboxConcurrentDifferentContentRefusesBusy(t *testing.T) {
+	v1 := outboxCrashCandidate("item-busy")
+	v2 := v1
+	v2.ContentHash = outboxContentHash("v2")
+	other := outboxCrashCandidate("item-other")
+
+	t.Run("in-flight delivery blocks concurrent different content within grace", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		sent := map[string]int{}
+		basisBefore, _ := loadOutboxLedger()
+		var busyBasisBefore, busyBasisAfter, busyBasisLess, otherErr error
+		outboxAtStage(t, "intent-committed", func() {
+			// Concurrent pass with basis loaded before I1.
+			_, busyBasisBefore = (outboxPass{
+				Surface: OutboxSurfaceDesk, Candidates: []OutboxCandidate{v2},
+				Now: t0.Add(5 * time.Second), Basis: &basisBefore, ReplaceActive: true,
+			}).run(func() error { sent["bad-before"]++; return nil })
+			// Concurrent pass with basis loaded after I1.
+			busyBasisAfter = outboxBasisPass(t, []OutboxCandidate{v2}, t0.Add(5*time.Second), true, sent)
+			// Basis-less concurrent pass.
+			busyBasisLess = deliverAndCommitOutbox(OutboxSurfaceDesk, []OutboxCandidate{v2}, "", true, t0.Add(5*time.Second), func() error {
+				sent["bad-basisless"]++
+				return nil
+			})
+			// Unrelated item on the same channel is not blocked.
+			otherErr = outboxBasisPass(t, []OutboxCandidate{other}, t0.Add(5*time.Second), false, sent)
+		})
+		if err := outboxBasisPass(t, []OutboxCandidate{v1}, t0, false, sent); err != nil {
+			t.Fatalf("first pass: %v", err)
+		}
+		for name, err := range map[string]error{"before": busyBasisBefore, "after": busyBasisAfter, "basisless": busyBasisLess} {
+			if !errors.Is(err, errOutboxBusy) || errors.Is(err, errOutboxStale) {
+				t.Errorf("%s: err=%v, want errOutboxBusy (not errOutboxStale)", name, err)
+			}
+		}
+		if otherErr != nil {
+			t.Fatalf("unrelated item blocked by item-busy: %v", otherErr)
+		}
+		if sent["bad-before"] != 0 || sent["bad-basisless"] != 0 || sent["item-busy@"+v2.ContentHash] != 0 {
+			t.Fatalf("blocked pass delivered anyway: %v", sent)
+		}
+		if sent["item-busy@"+v1.ContentHash] != 1 || sent["item-other@"+other.ContentHash] != 1 {
+			t.Fatalf("sent = %v, want v1 and item-other once each", sent)
+		}
+	})
+
+	t.Run("desk view does not retry errOutboxBusy and succeeds past grace", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		gateV1 := outboxCrashGate()
+		outboxPanicCrash(t, "delivered", func() error {
+			return deskContextCmdWith(outboxCrashDeskCfg(), deskContextInput{events: []DeskEventItem{gateV1}, now: t0}, false, io.Discard)
+		})
+		gateV2 := outboxCrashGate()
+		gateV2.Question = "QUESTION: Apply plan v2?\nOPTIONS:\n1. Apply\n2. Hold"
+		gateV2.ExpectHash = "h2"
+		var out bytes.Buffer
+		err := deskContextCmdWith(outboxCrashDeskCfg(), deskContextInput{events: []DeskEventItem{gateV2}, now: t0.Add(29 * time.Second)}, false, &out)
+		if !errors.Is(err, errOutboxBusy) || out.Len() != 0 {
+			t.Fatalf("inside 30s grace: err=%v out=%q, want errOutboxBusy with nothing written", err, out.String())
+		}
+		if err := deskContextCmdWith(outboxCrashDeskCfg(), deskContextInput{events: []DeskEventItem{gateV2}, now: t0.Add(outboxReceiptGrace)}, false, &out); err != nil {
+			t.Fatalf("at 30s grace boundary: %v", err)
+		}
+		if !strings.Contains(out.String(), "QUESTION: Apply plan v2?") {
+			t.Fatalf("desk view past grace:\n%s", out.String())
+		}
+	})
+}
+
+// Batch receiver release of multiple held intents for one item must not depend
+// on release order: a matching receipted entry is dropped only if the item
+// still holds another unconfirmed delivery after all settlements in the batch.
+func TestOutboxBatchReceiverReleaseOrderIndependent(t *testing.T) {
+	v1 := outboxCrashCandidate("item-batch")
+	v2 := v1
+	v2.ContentHash = outboxContentHash("v2")
+
+	seed := func(t *testing.T) (OutboxLedger, OutboxIntent, OutboxIntent) {
+		t.Helper()
+		l := newOutboxLedger()
+		applyOutboxCommit(&l, OutboxSurfaceDesk, []OutboxCandidate{v1}, func(string) bool { return true }, "", true, t0)
+		inV2 := OutboxIntent{Surface: OutboxSurfaceDesk, ItemID: v1.ItemID, Status: v2.Status, ContentHash: v2.ContentHash, RecordedAt: t0.Add(time.Hour)}
+		inV1Back := OutboxIntent{Surface: OutboxSurfaceDesk, ItemID: v1.ItemID, Status: v1.Status, ContentHash: v1.ContentHash, RecordedAt: t0.Add(2 * time.Hour)}
+		putOutboxIntent(&l, inV2, t0.Add(time.Hour))
+		putOutboxIntent(&l, inV1Back, t0.Add(2*time.Hour))
+		return l, inV2, inV1Back
+	}
+
+	t.Run("all released false keeps prior receipted entry regardless of order", func(t *testing.T) {
+		for _, reversed := range []bool{false, true} {
+			l, inV2, inV1Back := seed(t)
+			held := []OutboxIntent{inV2, inV1Back}
+			if reversed {
+				held = []OutboxIntent{inV1Back, inV2}
+			}
+			got := map[string]bool{inV2.EffectID(): false, inV1Back.EffectID(): false}
+			rec, rel := applyOutboxReceipts(&l, OutboxSurfaceDesk, held, got, t0.Add(3*time.Hour))
+			if rec != 0 || rel != 2 {
+				t.Fatalf("reversed=%v: received=%d released=%d, want 0, 2", reversed, rec, rel)
+			}
+			if e, ok := l.Channels[OutboxSurfaceDesk].Entries[v1.ItemID]; !ok || e.ContentHash != v1.ContentHash {
+				t.Fatalf("reversed=%v: prior receipted v1 entry lost: %+v", reversed, l.Channels[OutboxSurfaceDesk].Entries)
+			}
+			if ev := evaluateOutboxCandidate(l, OutboxSurfaceDesk, v1, t0.Add(4*time.Hour)); ev.Delta != OutboxDeltaRepeat {
+				t.Fatalf("reversed=%v: next pass delta = %q, want repeat (no duplicate)", reversed, ev.Delta)
+			}
+		}
+	})
+
+	t.Run("end-to-end receiver pass does not duplicate v1 when neither v2 nor revert arrived", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		r := &outboxFixtureReceiver{dir: t.TempDir(), vouch: true}
+		if err := outboxReceiverPass(r, v1, t0); err != nil {
+			t.Fatal(err)
+		}
+		outboxPanicCrash(t, "intent-committed", func() error { return outboxReceiverPass(r, v2, t0.Add(time.Hour)) })
+		outboxPanicCrash(t, "intent-committed", func() error { return outboxReceiverPass(r, v1, t0.Add(2*time.Hour)) })
+		if err := outboxReceiverPass(r, v1, t0.Add(3*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if got := readOutboxCounter(t, filepath.Join(r.dir, "counter.json"))[v1.ItemID]; got != 1 {
+			t.Fatalf("effects applied = %d, want 1 (sink still had original v1)", got)
+		}
+		if held, _ := listOutboxHeld(""); len(held) != 0 {
+			t.Fatalf("held = %+v, want none", held)
+		}
+	})
+
+	t.Run("releasing revert while earlier intent remains held drops matching entry", func(t *testing.T) {
+		l, _, inV1Back := seed(t)
+		got := map[string]bool{inV1Back.EffectID(): false} // inV2 unvouched -> stays held
+		rec, rel := applyOutboxReceipts(&l, OutboxSurfaceDesk, []OutboxIntent{inV1Back}, got, t0.Add(3*time.Hour))
+		if rec != 0 || rel != 1 {
+			t.Fatalf("received=%d released=%d, want 0, 1", rec, rel)
+		}
+		if _, ok := l.Channels[OutboxSurfaceDesk].Entries[v1.ItemID]; ok {
+			t.Fatalf("matching entry kept despite remaining held delivery: %+v", l.Channels[OutboxSurfaceDesk].Entries)
+		}
+		if ev := evaluateOutboxCandidate(l, OutboxSurfaceDesk, v1, t0.Add(4*time.Hour)); !outboxAnnounces(ev.Delta) {
+			t.Fatalf("next pass delta = %q, want announcing", ev.Delta)
+		}
+	})
+
+	t.Run("confirming v2 and releasing revert keeps v2 entry regardless of order", func(t *testing.T) {
+		for _, reversed := range []bool{false, true} {
+			l, inV2, inV1Back := seed(t)
+			held := []OutboxIntent{inV2, inV1Back}
+			if reversed {
+				held = []OutboxIntent{inV1Back, inV2}
+			}
+			got := map[string]bool{inV2.EffectID(): true, inV1Back.EffectID(): false}
+			rec, rel := applyOutboxReceipts(&l, OutboxSurfaceDesk, held, got, t0.Add(3*time.Hour))
+			if rec != 1 || rel != 1 {
+				t.Fatalf("reversed=%v: received=%d released=%d, want 1, 1", reversed, rec, rel)
+			}
+			if e, ok := l.Channels[OutboxSurfaceDesk].Entries[v1.ItemID]; !ok || e.ContentHash != v2.ContentHash {
+				t.Fatalf("reversed=%v: entry = %+v, want v2", reversed, l.Channels[OutboxSurfaceDesk].Entries)
+			}
+		}
+	})
+}
+
+// Legacy bare intent keys (without the #effect suffix) carry their stored key
+// so reconcile, receiver settlement, clearOlder, pruning, and digestRenderView
+// all address and clean them up cleanly.
+func TestOutboxLegacyBareIntentKeySettled(t *testing.T) {
+	v1 := outboxCrashCandidate("item-legacy")
+	v2 := v1
+	v2.ContentHash = outboxContentHash("v2")
+	writeLegacy := func(t *testing.T, surface string, cand OutboxCandidate, at time.Time) OutboxIntent {
+		t.Helper()
+		in := OutboxIntent{Surface: surface, ItemID: cand.ItemID, Status: cand.Status, ContentHash: cand.ContentHash, RecordedAt: at, storedKey: cand.ItemID}
+		if err := withOutboxLedgerLock(func() error {
+			l, err := loadOutboxLedger()
+			if err != nil {
+				return err
+			}
+			l.normalize()
+			chKey := outboxIntentChannel(surface)
+			ch := l.Channels[chKey]
+			if ch.Entries == nil {
+				ch.Entries = map[string]OutboxEntry{}
+			}
+			ch.Entries[cand.ItemID] = in.entry() // bare legacy key
+			l.Channels[chKey] = ch
+			return saveOutboxLedgerLocked(l)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return in
+	}
+
+	for _, outcome := range []string{outboxReconcileDelivered, outboxReconcileRedeliver} {
+		t.Run("reconcile/"+outcome, func(t *testing.T) {
+			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+			writeLegacy(t, OutboxSurfaceDesk, v1, t0)
+			if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, v1.ItemID, outcome, "", t0.Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			if held, _ := listOutboxHeld(""); len(held) != 0 {
+				t.Fatalf("legacy key left behind after %s: %+v", outcome, held)
+			}
+		})
+	}
+
+	t.Run("cleared by confirmed change and vanished prune", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		writeLegacy(t, OutboxSurfaceDesk, v1, t0)
+		if err := outboxBasisPass(t, []OutboxCandidate{v2}, t0.Add(time.Hour), true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if held, _ := listOutboxHeld(""); len(held) != 0 {
+			t.Fatalf("legacy key not cleared by confirmed change: %+v", held)
+		}
+
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		writeLegacy(t, OutboxSurfaceDesk, v1, t0)
+		if _, err := commitOutboxSurface(OutboxSurfaceDesk, nil, "", true, t0.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if held, _ := listOutboxHeld(""); len(held) != 0 {
+			t.Fatalf("legacy key not pruned when vanished: %+v", held)
+		}
+	})
+
+	t.Run("settled by receiver evidence and unioned in digestRenderView", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		in := writeLegacy(t, OutboxSurfaceDesk, v1, t0)
+		l, _ := loadOutboxLedger()
+		rec, rel := applyOutboxReceipts(&l, OutboxSurfaceDesk, outboxIntents(l, OutboxSurfaceDesk), map[string]bool{in.EffectID(): true}, t0.Add(time.Hour))
+		if rec != 1 || rel != 0 || len(outboxIntents(l, OutboxSurfaceDesk)) != 0 {
+			t.Fatalf("receiver settle legacy key: rec=%d rel=%d rem=%+v", rec, rel, outboxIntents(l, OutboxSurfaceDesk))
+		}
+
+		// Two destinations holding legacy bare keys for the same item with
+		// different content do not collide in digestRenderView.
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		writeLegacy(t, outboxDigestChannel(OutboxDestSlack), v1, t0)
+		writeLegacy(t, outboxDigestChannel(OutboxDestDesktop), v2, t0)
+		l, _ = loadOutboxLedger()
+		view := digestRenderView(l)
+		for _, c := range []OutboxCandidate{v1, v2} {
+			if ev := evaluateOutboxCandidate(view, OutboxSurfaceDigest, c, t0.Add(time.Hour)); ev.Delta != OutboxDeltaHeld {
+				t.Fatalf("digestRenderView legacy collision for %s: delta=%q", c.ContentHash, ev.Delta)
+			}
+		}
+	})
+}
+
+// Intents and delivery records with identical timestamps and item IDs always
+// sort deterministically, so sameAs never reports a spurious stale basis and
+// outbox held output does not reorder across runs.
+func TestOutboxStableOrderingTieBreakers(t *testing.T) {
+	l := newOutboxLedger()
+	for i := 0; i < 6; i++ {
+		h := outboxContentHash(fmt.Sprintf("tie-%d", i))
+		putOutboxIntent(&l, OutboxIntent{
+			Surface: OutboxSurfaceDesk, ItemID: "item-tie", Status: "needs_you",
+			ContentHash: h, RecordedAt: t0,
+		}, t0)
+	}
+	wantIntents := outboxIntents(l, OutboxSurfaceDesk)
+	wantRecs := outboxDeliveryRecords(l, OutboxSurfaceDesk)
+	if len(wantIntents) != 6 || len(wantRecs) != 6 {
+		t.Fatalf("intents=%d recs=%d, want 6", len(wantIntents), len(wantRecs))
+	}
+	for i := 1; i < len(wantIntents); i++ {
+		if wantIntents[i-1].key() >= wantIntents[i].key() {
+			t.Fatalf("intents not strictly sorted by key: %s >= %s", wantIntents[i-1].key(), wantIntents[i].key())
+		}
+		if wantRecs[i-1].EffectID >= wantRecs[i].EffectID {
+			t.Fatalf("records not strictly sorted by effect_id: %s >= %s", wantRecs[i-1].EffectID, wantRecs[i].EffectID)
+		}
+	}
+	for iter := 0; iter < 50; iter++ {
+		gotIntents := outboxIntents(l, OutboxSurfaceDesk)
+		gotFor := outboxIntentsFor(l, OutboxSurfaceDesk, "item-tie")
+		gotIdx := outboxIntentIndex(l, OutboxSurfaceDesk)["item-tie"]
+		gotRecs := outboxDeliveryRecords(l, OutboxSurfaceDesk)
+		for i := range wantIntents {
+			if !gotIntents[i].sameRecord(wantIntents[i]) || !gotFor[i].sameRecord(wantIntents[i]) || !gotIdx[i].sameRecord(wantIntents[i]) {
+				t.Fatalf("iter %d: nondeterministic intent order", iter)
+			}
+			if gotRecs[i].EffectID != wantRecs[i].EffectID {
+				t.Fatalf("iter %d: nondeterministic delivery record order", iter)
+			}
+		}
+		a := outboxItemStateFrom(l.Channels[OutboxSurfaceDesk], gotFor, "item-tie")
+		b := outboxItemStateFrom(l.Channels[OutboxSurfaceDesk], wantIntents, "item-tie")
+		if !a.sameAs(b) {
+			t.Fatalf("iter %d: sameAs reported false for identical tied intents", iter)
+		}
 	}
 }

@@ -53,18 +53,23 @@ Every pass that makes an external delivery (`outboxPass` in
    starts. If any item's receipted content or intent changed since the
    render (a concurrent pass got there first, or a held delivery was
    released), the pass records and delivers nothing and the caller
-   re-renders, up to three times. If a pass that read its inputs later has
-   recorded other content for an item (before or after this pass read its
-   basis), re-rendering from the same inputs would announce stale content, so
-   the pass refuses outright and the caller reports an error; the next run
-   reads fresh inputs.
+   re-renders, up to three times. If a genuinely newer pass has recorded other
+   content for an item (before or after this pass read its basis), re-rendering
+   from the same inputs would announce stale content, so the pass refuses
+   outright (`errOutboxSuperseded`) and the caller reports an error; the next
+   run reads fresh inputs. If another pass recorded a delivery intent for an
+   item within 30 seconds (`outboxReceiptGrace`) and may still be delivering
+   it, announcing different content for that item also refuses outright
+   (`errOutboxBusy`, no immediate retry) so concurrent deliveries cannot
+   reorder at the sink.
 2. **Receipt.** When delivery returns nil, one atomic save advances the ledger
    entries and delivery cursor and removes the pass's intents. On Postgres
    this is one transaction; on the legacy backend it is one file rename.
    Only intents still the pass's own count: one a newer pass superseded
    meanwhile is that pass's to settle. A pass never overwrites, or prunes
-   on a full render, an entry recorded by a pass newer than it; its own
-   receipt is kept even when the clock stepped back past the previous record.
+   on a full render, an entry recorded by a genuinely newer pass; its own
+   receipt records the pass's timestamp and never carries a skewed future
+   timestamp forward.
 
 | Delivery outcome | Intents | Next pass |
 | --- | --- | --- |
@@ -112,13 +117,23 @@ quartermaster outbox reconcile <channel> <item-id> --redeliver   # it did not: a
 
 `<channel>` is `desk`, `digest/stdout`, `digest/desktop` or `digest/slack`;
 `--redeliver` re-sends to that destination only (when the receipted entry
-already has the held content, it is dropped too, so the next pass announces
-it; for `desk`, the next full desk view announces it, since a desk delta
-does not go back past its cursor). `outbox held` lists each delivery's
-effect ID; `--effect <prefix>` settles only that delivery, and is required
-when an item holds several. Confirming one delivered also clears the item's
-earlier held ones. An intent recorded less than 30 seconds ago is refused,
-since a live pass may still be delivering it.
+already has the held content and the item still holds another unconfirmed
+delivery, the entry is dropped too so the next pass announces it; when no
+other delivery remains held, the prior receipted entry stands so the sink's
+last confirmed content is not duplicated; for `desk`, the next full desk view
+announces it, since a desk delta does not go back past its cursor).
+`outbox held` lists each delivery's effect ID; `--effect <prefix>` settles
+only that delivery, and is required when an item holds several. Confirming one
+delivered also clears the item's earlier held ones. An intent recorded less
+than 30 seconds ago is refused, since a live pass may still be delivering it.
+
+Under sustained unknown outcomes (repeated crashes before receipts or repeated
+Slack transport timeouts while an item's content keeps changing), intents
+accumulate one row per unconfirmed attempt because each may have reached the
+sink and needs settling; they are not silently capped or evicted. They clear
+together as soon as any later delivery of the item succeeds, when the item
+stops being pending (after 15 minutes on a full render), via qualified receiver
+evidence, or via `quartermaster outbox reconcile`.
 
 Each reconciliation is journaled. Whether a notification reached the operator
 is the operator's call, so Layer 2 (the exec coordinator) is refused
@@ -250,10 +265,12 @@ outside the restored database; it is not part of this model.
   Non-decision events (delegation results) are not ledger items; a reader
   resumes them from its own cursor. `quartermaster desk events`, a read-only
   view, lists decisions withheld when the ledger cannot be read.
-- **Clock steps fail safe.** Recency between passes is judged by wall clock.
-  When a pass's inputs predate another content's report or intent (a newer
-  pass, or a clock that stepped back), it refuses: nothing is sent or
-  recorded and it exits with an error until its clock passes that record.
+- **Clock steps and skew.** Recency between passes is judged by wall clock,
+  with a 30-second tolerance (`outboxReceiptGrace`) for small cross-host skew.
+  A record dated further ahead of the current wall clock at classify or commit
+  is treated as clock skew from a fast clock that stepped back, not as a newer
+  pass, so a backward clock step does not wedge desk or digest passes and
+  receipts never carry a future `LastReportedAt` forward.
 - **JSON carries the marker, not a redaction.** Desk and digest JSON keep a
   decision's full fields for `repeat`, `held` and `withheld` items, as they
   always did for repeats; `outbox_delta` says whether it is an announcement.
@@ -263,9 +280,11 @@ outside the restored database; it is not part of this model.
   notification sent for another reason.
 - **Concurrent passes.** A pass rendered from a ledger snapshot that has
   changed refuses before delivering and re-renders, up to three attempts;
-  one whose inputs are older than another pass's record of other content
-  refuses outright. Passes on hosts with skewed clocks share one ledger less
-  safely: they refuse more often.
+  one whose inputs are older than a genuinely newer pass's record of other
+  content refuses outright (`errOutboxSuperseded`), and one that would announce
+  different content for an item while another delivery of that item is still
+  within the 30-second grace refuses outright (`errOutboxBusy`) so concurrent
+  deliveries cannot reorder at the sink.
 
 ## Tests
 
@@ -283,9 +302,11 @@ the basis-less `deliverAndCommitOutbox` refuses a held item. Both matrices run
 on the legacy file backend and on a private ephemeral Postgres cluster. The
 desk view, desk delta, digest (change lines, per-destination partial,
 unknown and definite failures, upgrade seeding, unreadable ledger), operator
-reconciliation, a qualified fixture destination's evidence, and concurrent
-passes (superseded receipts, a slower full render, stale content over a
-newer hold or record, a release after the render, a revert past a held
-delivery, several unconfirmed deliveries of one item, a failed attempt over a
-held delivery, a later observation or clock step) and a qualified receiver
+reconciliation, a qualified fixture destination's evidence (including
+order-independent batch releases), legacy bare intent keys, stable tie-breaker
+ordering, and concurrent passes (superseded receipts, a slower full render,
+stale content over a newer hold or record, busy refusal on concurrent in-flight
+different content, a release after the render, a revert past a held delivery,
+several unconfirmed deliveries of one item, a failed attempt over a held
+delivery, a later observation, and backward clock steps) and a qualified receiver
 telling occurrences of the same content apart are covered end to end.

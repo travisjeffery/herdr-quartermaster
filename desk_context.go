@@ -655,7 +655,7 @@ const outboxRenderAttempts = 3
 func deskContextCmdWith(cfg Config, in deskContextInput, asJSON bool, out io.Writer) error {
 	now := in.now
 	if now.IsZero() {
-		now = time.Now()
+		now = outboxWallNow()
 		in.now = now
 	}
 	base := in

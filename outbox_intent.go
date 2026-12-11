@@ -80,6 +80,11 @@ var (
 	// again. Nothing was delivered or recorded. Do not re-render from the
 	// same inputs; read them again.
 	errOutboxSuperseded = errors.New("a newer pass recorded a different state for an item")
+	// errOutboxBusy means another pass recorded a delivery intent for an item
+	// within outboxReceiptGrace and may still be delivering it: announcing
+	// different content concurrently could reorder at the sink. Nothing was
+	// delivered or recorded; do not retry immediately.
+	errOutboxBusy = errors.New("another delivery for an item may still be in flight")
 	// errOutboxHeld means a payload rendered without a basis would announce
 	// an item whose earlier delivery is unconfirmed: nothing was delivered.
 	errOutboxHeld = errors.New("outbox delivery held for reconciliation")
@@ -87,6 +92,11 @@ var (
 	// may or may not have the payload (a timeout after sending, a partial
 	// multi-target delivery). The pass's intents stay held.
 	errOutboxDeliveryUnknown = errors.New("outbox delivery outcome unknown")
+
+	// outboxWallNow returns the current wall clock at classify and commit time.
+	// Tests may override it to simulate host clock steps without touching the
+	// system clock.
+	outboxWallNow = time.Now
 )
 
 // outboxUnknownError wraps a deliver error whose outcome is unknown while
@@ -127,6 +137,10 @@ type OutboxIntent struct {
 	Status      string    `json:"status"`
 	ContentHash string    `json:"content_hash"`
 	RecordedAt  time.Time `json:"recorded_at"`
+	// storedKey carries the exact map key an intent was loaded under (including
+	// any legacy bare item-ID key), so lookups and deletions always address the
+	// stored entry.
+	storedKey string
 }
 
 // EffectID is this occurrence's stable effect identity: a resend of the same
@@ -136,9 +150,13 @@ func (in OutboxIntent) EffectID() string {
 	return outboxEffectID(in.Surface, in.ItemID, in.Status, in.ContentHash, in.RecordedAt)
 }
 
-// key is the intent's ledger key: the item and its effect, so an item can
-// hold several unconfirmed deliveries at once.
+// key is the intent's ledger key: the stored key it was loaded under if set,
+// or the item and its effect so an item can hold several unconfirmed
+// deliveries at once.
 func (in OutboxIntent) key() string {
+	if in.storedKey != "" {
+		return in.storedKey
+	}
 	return in.ItemID + outboxIntentKeySep + in.EffectID()[:outboxIntentKeySuffixLen]
 }
 
@@ -213,23 +231,64 @@ func outboxIntentFromEntry(surface, key string, e OutboxEntry) OutboxIntent {
 		Status:      e.LastReportedStatus,
 		ContentHash: e.ContentHash,
 		RecordedAt:  outboxIntentTime(e.FirstReportedAt),
+		storedKey:   key,
 	}
+}
+
+func sortOutboxIntents(out []OutboxIntent) {
+	slices.SortFunc(out, func(a, b OutboxIntent) int {
+		if c := a.RecordedAt.Compare(b.RecordedAt); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.ItemID, b.ItemID); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.key(), b.key()); c != 0 {
+			return c
+		}
+		return strings.Compare(a.EffectID(), b.EffectID())
+	})
+}
+
+// outboxIntentIndex groups surface's intents by item ID, each item's slice
+// sorted oldest first, in one pass over the intent channel.
+func outboxIntentIndex(l OutboxLedger, surface string) map[string][]OutboxIntent {
+	ch := l.Channels[outboxIntentChannel(surface)]
+	if len(ch.Entries) == 0 {
+		return nil
+	}
+	idx := make(map[string][]OutboxIntent, len(ch.Entries))
+	for key, e := range ch.Entries {
+		in := outboxIntentFromEntry(surface, key, e)
+		idx[in.ItemID] = append(idx[in.ItemID], in)
+	}
+	for id, ins := range idx {
+		if len(ins) > 1 {
+			sortOutboxIntents(ins)
+			idx[id] = ins
+		}
+	}
+	return idx
 }
 
 // outboxIntentsFor is every unconfirmed delivery recorded for itemID on
 // surface, oldest first.
 func outboxIntentsFor(l OutboxLedger, surface, itemID string) []OutboxIntent {
-	return slices.DeleteFunc(outboxIntents(l, surface), func(in OutboxIntent) bool { return in.ItemID != itemID })
-}
-
-// outboxIntentFor is the newest intent recorded for itemID on surface, if
-// any.
-func outboxIntentFor(l OutboxLedger, surface, itemID string) (OutboxIntent, bool) {
-	ins := outboxIntentsFor(l, surface, itemID)
-	if len(ins) == 0 {
-		return OutboxIntent{}, false
+	ch := l.Channels[outboxIntentChannel(surface)]
+	if len(ch.Entries) == 0 {
+		return nil
 	}
-	return ins[len(ins)-1], true
+	var out []OutboxIntent
+	for key, e := range ch.Entries {
+		if outboxIntentItem(key) != itemID {
+			continue
+		}
+		out = append(out, outboxIntentFromEntry(surface, key, e))
+	}
+	if len(out) > 1 {
+		sortOutboxIntents(out)
+	}
+	return out
 }
 
 // outboxIntentRecord is the stored intent at in's key, if it is still there.
@@ -249,12 +308,7 @@ func outboxIntents(l OutboxLedger, surface string) []OutboxIntent {
 	for key, e := range ch.Entries {
 		out = append(out, outboxIntentFromEntry(surface, key, e))
 	}
-	slices.SortFunc(out, func(a, b OutboxIntent) int {
-		if c := a.RecordedAt.Compare(b.RecordedAt); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ItemID, b.ItemID)
-	})
+	sortOutboxIntents(out)
 	return out
 }
 
@@ -292,11 +346,13 @@ func deleteOutboxIntent(l *OutboxLedger, in OutboxIntent) bool {
 }
 
 // clearOlderOutboxIntents drops itemID's unconfirmed deliveries recorded
-// before a delivery of it that is now confirmed: the sink has that later
-// one, so whether the earlier ones arrived no longer matters.
-func clearOlderOutboxIntents(l *OutboxLedger, surface, itemID string, confirmed time.Time) {
+// before a delivery of it that is now confirmed (and, when wallNow is set,
+// skewed intents dated further ahead of wallNow than outboxReceiptGrace from
+// a clock that stepped back): the sink has that later one, so earlier
+// unconfirmed ones no longer matter.
+func clearOlderOutboxIntents(l *OutboxLedger, surface, itemID string, confirmed, wallNow time.Time) {
 	for _, in := range outboxIntentsFor(*l, surface, itemID) {
-		if in.RecordedAt.Before(confirmed) {
+		if in.RecordedAt.Before(confirmed) || (!wallNow.IsZero() && in.RecordedAt.After(wallNow.Add(outboxReceiptGrace))) {
 			deleteOutboxIntent(l, in)
 		}
 	}
@@ -326,8 +382,11 @@ func pruneVanishedOutboxIntents(l *OutboxLedger, surface string, active map[stri
 		if active[in.ItemID] || isOutboxEventID(in.ItemID) {
 			continue
 		}
-		if !now.IsZero() && now.Sub(in.RecordedAt) < outboxIntentPruneGrace {
-			continue
+		if !now.IsZero() {
+			age := now.Sub(in.RecordedAt)
+			if age >= -outboxReceiptGrace && age < outboxIntentPruneGrace {
+				continue
+			}
 		}
 		deleteOutboxIntent(l, in)
 	}
@@ -395,7 +454,7 @@ func (p outboxPass) run(deliver func() error) (outboxPassResult, error) {
 func (p outboxPass) runEffects(deliver func([]OutboxIntent) error) (outboxPassResult, error) {
 	now := p.Now
 	if now.IsZero() {
-		now = time.Now()
+		now = outboxWallNow()
 	}
 	now = outboxIntentTime(now)
 	var res outboxPassResult
@@ -406,7 +465,7 @@ func (p outboxPass) runEffects(deliver func([]OutboxIntent) error) (outboxPassRe
 		}
 		l.normalize()
 		seeded := p.SeedFrom != "" && seedOutboxChannel(&l, p.Surface, p.SeedFrom, now)
-		intents, err := p.classify(l, now)
+		intents, err := p.classify(l, now, outboxIntentTime(outboxWallNow()))
 		if err != nil {
 			return err
 		}
@@ -444,13 +503,14 @@ func (p outboxPass) runEffects(deliver func([]OutboxIntent) error) (outboxPassRe
 		if p.SeedFrom != "" {
 			seedOutboxChannel(&l, p.Surface, p.SeedFrom, now)
 		}
+		commitWall := outboxIntentTime(outboxWallNow())
 		// Only an intent still this pass's own is its receipt: one a newer
 		// pass superseded meanwhile is that pass's to settle.
 		owned := removeOwnedOutboxIntents(&l, p.Surface, res.Intents)
 		for id := range owned {
-			clearOlderOutboxIntents(&l, p.Surface, id, now)
+			clearOlderOutboxIntents(&l, p.Surface, id, now, commitWall)
 		}
-		applyOutboxCommit(&l, p.Surface, p.Candidates, func(id string) bool { return owned[id] }, p.Cursor, p.ReplaceActive, now)
+		applyOutboxCommitAt(&l, p.Surface, p.Candidates, func(id string) bool { return owned[id] }, p.Cursor, p.ReplaceActive, now, commitWall)
 		outboxFault("commit-before-save")
 		return saveOutboxLedgerLocked(l)
 	})
@@ -469,10 +529,10 @@ type outboxItemState struct {
 	intents  []OutboxIntent
 }
 
-func outboxItemStateOf(l OutboxLedger, surface, itemID string) outboxItemState {
+func outboxItemStateFrom(ch OutboxSurfaceState, intents []OutboxIntent, itemID string) outboxItemState {
 	var st outboxItemState
-	st.entry, st.hasEntry = l.Channels[surface].Entries[itemID]
-	st.intents = outboxIntentsFor(l, surface, itemID)
+	st.entry, st.hasEntry = ch.Entries[itemID]
+	st.intents = intents
 	return st
 }
 
@@ -494,69 +554,122 @@ func (a outboxItemState) sameAs(b outboxItemState) bool {
 	return true
 }
 
-// newerThan reports whether s holds, from after now, content other than
-// cand's: a pass that read its inputs later than this one reported or
-// attempted it (even as a repeat), so cand may be stale.
-func (s outboxItemState) newerThan(cand OutboxCandidate, now time.Time) bool {
-	if s.hasEntry && s.entry.LastReportedAt.After(now) &&
+// outboxRecordIsNewer reports whether a stored timestamp recordAt came from a
+// genuinely newer pass than passNow, as opposed to clock skew: recordAt must
+// be strictly after passNow, and no further ahead of the current wall clock
+// (wallNow) than outboxReceiptGrace. A record dated further in the future than
+// wallNow + outboxReceiptGrace is skew from a clock that stepped back (or a
+// badly fast peer host), not a newer pass.
+func outboxRecordIsNewer(recordAt, passNow, wallNow time.Time) bool {
+	if !recordAt.After(passNow) {
+		return false
+	}
+	if !wallNow.IsZero() && recordAt.After(wallNow.Add(outboxReceiptGrace)) {
+		return false
+	}
+	return true
+}
+
+// outboxIntentInFlight reports whether an intent recorded at recordedAt may
+// still belong to a live pass delivering at now: within outboxReceiptGrace
+// before now, or up to outboxReceiptGrace ahead for small cross-host skew. An
+// intent further in the future is skew from a clock that stepped back.
+func outboxIntentInFlight(recordedAt, now time.Time) bool {
+	if now.IsZero() {
+		return false
+	}
+	age := now.Sub(recordedAt)
+	return age >= -outboxReceiptGrace && age < outboxReceiptGrace
+}
+
+// newerThan reports whether s holds, from a genuinely newer pass after passNow,
+// content other than cand's: a pass that read its inputs later than this one
+// reported or attempted it (even as a repeat), so cand may be stale. Records
+// dated further ahead of wallNow than outboxReceiptGrace are clock skew, not
+// newer passes.
+func (s outboxItemState) newerThan(cand OutboxCandidate, passNow, wallNow time.Time) bool {
+	if s.hasEntry && outboxRecordIsNewer(s.entry.LastReportedAt, passNow, wallNow) &&
 		(s.entry.LastReportedStatus != cand.Status || s.entry.ContentHash != cand.ContentHash) {
 		return true
 	}
-	return slices.ContainsFunc(s.intents, func(in OutboxIntent) bool { return in.RecordedAt.After(now) && !in.matches(cand) })
+	return slices.ContainsFunc(s.intents, func(in OutboxIntent) bool {
+		return outboxRecordIsNewer(in.RecordedAt, passNow, wallNow) && !in.matches(cand)
+	})
+}
+
+// hasInFlightOther reports whether s holds another intent for the item
+// recorded within outboxReceiptGrace of now: another pass may still be
+// delivering it, so announcing different content concurrently could reorder at
+// the sink.
+func (s outboxItemState) hasInFlightOther(cand OutboxCandidate, now time.Time) bool {
+	return slices.ContainsFunc(s.intents, func(in OutboxIntent) bool {
+		return !in.matches(cand) && outboxIntentInFlight(in.RecordedAt, now)
+	})
 }
 
 // classify checks that the ledger still says, for every candidate, what the
 // payload was classified against (the basis), and returns the intents to
 // record for the candidates it announces. It refuses, recording nothing, when
-// an item's state changed since the render (errOutboxStale: re-render), or
-// when a pass with newer inputs recorded other content for it
-// (errOutboxSuperseded: re-read the inputs).
-func (p outboxPass) classify(fresh OutboxLedger, now time.Time) ([]OutboxIntent, error) {
+// an item's state changed since the render (errOutboxStale: re-render), when a
+// pass with newer inputs recorded other content for it (errOutboxSuperseded:
+// re-read the inputs), or when another delivery for an item it would announce
+// is still within outboxReceiptGrace (errOutboxBusy: fail-safe, no retry).
+func (p outboxPass) classify(fresh OutboxLedger, now, wallNow time.Time) ([]OutboxIntent, error) {
 	var intents []OutboxIntent
-	var stale, superseded, held []string
+	var stale, superseded, busy, held []string
 	recordedAt := outboxIntentTime(now)
+	freshCh := fresh.Channels[p.Surface]
+	freshIdx := outboxIntentIndex(fresh, p.Surface)
+	var basisCh OutboxSurfaceState
+	var basisIdx map[string][]OutboxIntent
+	if p.Basis != nil {
+		basisCh = p.Basis.Channels[p.Surface]
+		basisIdx = outboxIntentIndex(*p.Basis, p.Surface)
+	}
 	for _, cand := range p.Candidates {
 		if cand.ItemID == "" {
 			continue
 		}
-		f := evaluateOutboxCandidate(fresh, p.Surface, cand, now)
-		fs := outboxItemStateOf(fresh, p.Surface, cand.ItemID)
-		if p.Basis == nil {
-			switch {
-			case fs.newerThan(cand, now):
-				superseded = append(superseded, cand.ItemID)
-			case f.Delta == OutboxDeltaHeld:
-				held = append(held, cand.ItemID)
-			case outboxAnnounces(f.Delta):
-				intents = append(intents, OutboxIntent{Surface: p.Surface, ItemID: cand.ItemID, Status: cand.Status, ContentHash: cand.ContentHash, RecordedAt: recordedAt})
-			}
+		f := evaluateOutboxCandidateIntents(freshCh, freshIdx[cand.ItemID], cand, now)
+		fs := outboxItemStateFrom(freshCh, freshIdx[cand.ItemID], cand.ItemID)
+		if fs.newerThan(cand, now, wallNow) {
+			superseded = append(superseded, cand.ItemID)
 			continue
 		}
-		// A classification reads only the item's entry and intent, so with
-		// both unchanged since the render the payload classified it as the
-		// ledger does now.
-		// A record newer than this pass's inputs means they are stale, whether
-		// it landed before the basis was read or after.
-		bs := outboxItemStateOf(*p.Basis, p.Surface, cand.ItemID)
-		switch {
-		case fs.newerThan(cand, now):
-			superseded = append(superseded, cand.ItemID)
-		case !bs.sameAs(fs):
+		if p.Basis == nil && f.Delta == OutboxDeltaHeld {
+			held = append(held, cand.ItemID)
+			continue
+		}
+		if outboxAnnounces(f.Delta) && fs.hasInFlightOther(cand, now) {
+			busy = append(busy, cand.ItemID)
+			continue
+		}
+		if p.Basis != nil && !outboxItemStateFrom(basisCh, basisIdx[cand.ItemID], cand.ItemID).sameAs(fs) {
 			stale = append(stale, cand.ItemID)
-		case outboxAnnounces(f.Delta):
+			continue
+		}
+		if outboxAnnounces(f.Delta) {
 			intents = append(intents, OutboxIntent{Surface: p.Surface, ItemID: cand.ItemID, Status: cand.Status, ContentHash: cand.ContentHash, RecordedAt: recordedAt})
 		}
 	}
-	if len(superseded) > 0 {
-		return nil, &outboxRetryError{kind: errOutboxSuperseded, surface: p.Surface, items: superseded}
-	}
-	if len(stale) > 0 {
-		return nil, &outboxRetryError{kind: errOutboxStale, surface: p.Surface, items: stale}
-	}
-	if len(held) > 0 {
-		return nil, &outboxRetryError{kind: errOutboxHeld, surface: p.Surface, items: held}
+	if err := outboxClassifyError(p.Surface, superseded, busy, stale, held); err != nil {
+		return nil, err
 	}
 	return intents, nil
+}
+
+func outboxClassifyError(surface string, superseded, busy, stale, held []string) error {
+	switch {
+	case len(superseded) > 0:
+		return &outboxRetryError{kind: errOutboxSuperseded, surface: surface, items: superseded}
+	case len(busy) > 0:
+		return &outboxRetryError{kind: errOutboxBusy, surface: surface, items: busy}
+	case len(stale) > 0:
+		return &outboxRetryError{kind: errOutboxStale, surface: surface, items: stale}
+	case len(held) > 0:
+		return &outboxRetryError{kind: errOutboxHeld, surface: surface, items: held}
+	}
+	return nil
 }
 
 // seedOutboxChannel starts channel, the first time it is used, from a copy of
@@ -621,11 +734,11 @@ func reconcileOutboxReceipts(surface string, src outboxReceiptSource, now time.T
 		return 0, 0, err
 	}
 	if now.IsZero() {
-		now = time.Now()
+		now = outboxWallNow()
 	}
 	now = outboxIntentTime(now)
 	// An intent younger than the grace may belong to a pass still delivering.
-	held := slices.DeleteFunc(outboxIntents(l, surface), func(in OutboxIntent) bool { return now.Sub(in.RecordedAt) < outboxReceiptGrace })
+	held := slices.DeleteFunc(outboxIntents(l, surface), func(in OutboxIntent) bool { return outboxIntentInFlight(in.RecordedAt, now) })
 	if len(held) == 0 {
 		return 0, 0, nil
 	}
@@ -660,22 +773,35 @@ func reconcileOutboxReceipts(surface string, src outboxReceiptSource, now time.T
 }
 
 // applyOutboxReceipts settles, in l, each held intent the destination vouched
-// for and that is still the same record.
+// for and that is still the same record. Releases drop a matching prior
+// receipted entry only if the item still holds another unconfirmed delivery
+// after all releases in the batch, so the result does not depend on order.
 func applyOutboxReceipts(l *OutboxLedger, surface string, held []OutboxIntent, got map[string]bool, now time.Time) (received, released int) {
-	for _, in := range held {
+	ordered := slices.Clone(held)
+	sortOutboxIntents(ordered)
+	var releasedIntents []OutboxIntent
+	confirmedItems := map[string]bool{}
+	for _, in := range ordered {
 		has, vouched := got[in.EffectID()]
 		if live, ok := outboxIntentRecord(*l, in); !vouched || !ok || !live.sameRecord(in) {
 			continue
 		}
 		if !has {
-			releaseOutboxForRedelivery(l, in)
+			deleteOutboxIntent(l, in)
+			releasedIntents = append(releasedIntents, in)
 			released++
 			continue
 		}
 		deleteOutboxIntent(l, in)
-		clearOlderOutboxIntents(l, surface, in.ItemID, in.RecordedAt)
+		clearOlderOutboxIntents(l, surface, in.ItemID, in.RecordedAt, time.Time{})
 		received++
+		confirmedItems[in.ItemID] = true
 		recordOutboxIntentDelivered(l, in, now)
+	}
+	for _, in := range releasedIntents {
+		if !confirmedItems[in.ItemID] {
+			dropReleasedRevertEntry(l, in)
+		}
 	}
 	return received, released
 }
@@ -715,11 +841,20 @@ func releaseOutboxIntents(surface string, owned []OutboxIntent) error {
 }
 
 // releaseOutboxForRedelivery drops in's held intent so the next pass
-// announces its content in full: when the receipted entry already has that
-// content (a change back after an unconfirmed delivery of other content),
-// the entry goes too, or the next pass would read a reminder.
+// announces its content in full when needed: if the item still holds another
+// unconfirmed delivery and the receipted entry already has in's content (a
+// change back past that other held delivery), the entry goes too so the next
+// pass announces it; if no other delivery remains held, the receipted entry
+// still reflects what the sink last received and stays.
 func releaseOutboxForRedelivery(l *OutboxLedger, in OutboxIntent) {
 	deleteOutboxIntent(l, in)
+	dropReleasedRevertEntry(l, in)
+}
+
+func dropReleasedRevertEntry(l *OutboxLedger, in OutboxIntent) {
+	if len(outboxIntentsFor(*l, in.Surface, in.ItemID)) == 0 {
+		return
+	}
 	ch := l.Channels[in.Surface]
 	if e, ok := ch.Entries[in.ItemID]; ok && e.LastReportedStatus == in.Status && e.ContentHash == in.ContentHash {
 		delete(ch.Entries, in.ItemID)
@@ -736,43 +871,35 @@ func releaseOutboxForRedelivery(l *OutboxLedger, in OutboxIntent) {
 // delta), candidates merge into existing entries and the cursor advances
 // monotonically.
 func applyOutboxCommit(l *OutboxLedger, surface string, candidates []OutboxCandidate, announced func(string) bool, cursor string, replaceActive bool, now time.Time) OutboxSurfaceState {
+	return applyOutboxCommitAt(l, surface, candidates, announced, cursor, replaceActive, now, outboxIntentTime(outboxWallNow()))
+}
+
+func applyOutboxCommitAt(l *OutboxLedger, surface string, candidates []OutboxCandidate, announced func(string) bool, cursor string, replaceActive bool, now, wallNow time.Time) OutboxSurfaceState {
 	l.normalize()
+	if wallNow.IsZero() {
+		wallNow = outboxIntentTime(outboxWallNow())
+	}
 	prev := l.Channels[surface]
 	nextEntries := map[string]OutboxEntry{}
 	for k, v := range prev.Entries {
 		// A full render prunes entries for items it does not list, but never
-		// one a pass with newer inputs recorded meanwhile.
-		if !replaceActive || v.LastReportedAt.After(now) {
+		// one a genuinely newer pass recorded meanwhile.
+		if !replaceActive || outboxRecordIsNewer(v.LastReportedAt, now, wallNow) {
 			nextEntries[k] = v
 		}
 	}
+	intentIdx := outboxIntentIndex(*l, surface)
 	active := make(map[string]bool, len(candidates))
 	for _, cand := range candidates {
 		if cand.ItemID == "" {
 			continue
 		}
 		active[cand.ItemID] = true
-		eval := evaluateOutboxCandidate(*l, surface, cand, now)
+		eval := evaluateOutboxCandidateIntents(prev, intentIdx[cand.ItemID], cand, now)
 		pe, hasPrev := prev.Entries[cand.ItemID]
-		newer := hasPrev && pe.LastReportedAt.After(now)
-		switch {
-		case outboxAnnounces(eval.Delta) && announced(cand.ItemID):
-			// This pass's own receipt: no newer pass announced the item, or
-			// its intent would have replaced this one. Kept even if the clock
-			// stepped back past the previous record.
-			// FirstReportedAt stays this pass's time (it names the effect);
-			// only LastReportedAt keeps the newer record's.
-			e := eval.NextEntry
-			if newer {
-				e.LastReportedAt = pe.LastReportedAt
-			}
-			nextEntries[cand.ItemID] = e
-		case newer:
-			nextEntries[cand.ItemID] = pe // a newer pass's record stands
-		case eval.Delta == OutboxDeltaRepeat:
-			nextEntries[cand.ItemID] = eval.NextEntry
-		case hasPrev:
-			nextEntries[cand.ItemID] = pe
+		newer := hasPrev && outboxRecordIsNewer(pe.LastReportedAt, now, wallNow)
+		if entry, keep := nextOutboxCommitEntry(eval, cand, pe, hasPrev, newer, announced(cand.ItemID)); keep {
+			nextEntries[cand.ItemID] = entry
 		}
 	}
 	if replaceActive {
@@ -789,6 +916,24 @@ func applyOutboxCommit(l *OutboxLedger, surface string, candidates []OutboxCandi
 	}
 	l.Channels[surface] = updated
 	return updated
+}
+
+func nextOutboxCommitEntry(eval OutboxEvaluation, cand OutboxCandidate, pe OutboxEntry, hasPrev, newer, announced bool) (OutboxEntry, bool) {
+	sameContent := hasPrev && pe.LastReportedStatus == cand.Status && pe.ContentHash == cand.ContentHash
+	switch {
+	case outboxAnnounces(eval.Delta) && announced && (!newer || sameContent):
+		// This pass's own receipt: record now without carrying any skewed
+		// future LastReportedAt forward.
+		return eval.NextEntry, true
+	case newer:
+		return pe, true // a newer pass's record stands
+	case eval.Delta == OutboxDeltaRepeat:
+		return eval.NextEntry, true
+	case hasPrev:
+		return pe, true
+	default:
+		return OutboxEntry{}, false
+	}
 }
 
 // Outbox delivery states for the read-only receipt interface.
@@ -880,7 +1025,13 @@ func outboxDeliveryRecords(l OutboxLedger, surface string) []OutboxDeliveryRecor
 		}
 	}
 	slices.SortFunc(out, func(a, b OutboxDeliveryRecord) int {
-		return cmpStrings(a.Surface, b.Surface, a.ItemID, b.ItemID, a.State, b.State)
+		if c := cmpStrings(a.Surface, b.Surface, a.ItemID, b.ItemID, a.State, b.State); c != 0 {
+			return c
+		}
+		if c := a.At.Compare(b.At); c != 0 {
+			return c
+		}
+		return strings.Compare(a.EffectID, b.EffectID)
 	})
 	return out
 }
@@ -938,7 +1089,7 @@ func reconcileOutboxIntent(surface, itemID, outcome, effectPrefix string, now ti
 		return OutboxIntent{}, fmt.Errorf("outbox reconcile: %s is a change line, which can't be sent again; its text is in `quartermaster outbox held`; confirm it with --delivered", itemID)
 	}
 	if now.IsZero() {
-		now = time.Now()
+		now = outboxWallNow()
 	}
 	now = outboxIntentTime(now)
 	var got OutboxIntent
@@ -952,13 +1103,17 @@ func reconcileOutboxIntent(surface, itemID, outcome, effectPrefix string, now ti
 		if err != nil {
 			return err
 		}
-		if now.Sub(in.RecordedAt) < outboxReceiptGrace {
-			return fmt.Errorf("outbox reconcile: %s on %s was recorded %s ago and may still be delivering; try again shortly", itemID, surface, now.Sub(in.RecordedAt).Round(time.Second))
+		if outboxIntentInFlight(in.RecordedAt, now) {
+			if age := now.Sub(in.RecordedAt); age < 0 {
+				return fmt.Errorf("outbox reconcile: %s on %s was just recorded and may still be delivering; try again shortly", itemID, surface)
+			} else {
+				return fmt.Errorf("outbox reconcile: %s on %s was recorded %s ago and may still be delivering; try again shortly", itemID, surface, age.Round(time.Second))
+			}
 		}
 		got = in
 		if outcome == outboxReconcileDelivered {
 			deleteOutboxIntent(&l, in)
-			clearOlderOutboxIntents(&l, surface, itemID, in.RecordedAt)
+			clearOlderOutboxIntents(&l, surface, itemID, in.RecordedAt, time.Time{})
 			recordOutboxIntentDelivered(&l, in, now)
 		} else {
 			releaseOutboxForRedelivery(&l, in)

@@ -294,12 +294,16 @@ func outboxContentHash(v any) string {
 // evaluateOutboxCandidate classifies cand against ledger for surface at now
 // without mutating ledger.
 func evaluateOutboxCandidate(ledger OutboxLedger, surface string, cand OutboxCandidate, now time.Time) OutboxEvaluation {
+	return evaluateOutboxCandidateIntents(ledger.Channels[surface], outboxIntentsFor(ledger, surface, cand.ItemID), cand, now)
+}
+
+// evaluateOutboxCandidateIntents is evaluateOutboxCandidate using pre-indexed
+// channel state and item intents, avoiding per-candidate intent channel scans.
+func evaluateOutboxCandidateIntents(ch OutboxSurfaceState, intents []OutboxIntent, cand OutboxCandidate, now time.Time) OutboxEvaluation {
 	if !now.IsZero() {
 		now = now.UTC()
 	}
-	ch := ledger.Channels[surface]
 	prev, ok := ch.Entries[cand.ItemID]
-	intents := outboxIntentsFor(ledger, surface, cand.ItemID)
 	hasIntent := len(intents) > 0
 	if i := slices.IndexFunc(intents, func(in OutboxIntent) bool { return in.matches(cand) }); i >= 0 {
 		// An earlier pass recorded the intent to announce exactly this and
@@ -499,13 +503,15 @@ func applyDigestOutboxLedgerOn(d *Digest, ledger OutboxLedger, channel string, n
 	if len(items) == 0 {
 		return nil
 	}
+	ch := ledger.Channels[channel]
+	intentIdx := outboxIntentIndex(ledger, channel)
 	var cands []OutboxCandidate
 	for i := range items {
 		if items[i].Parked {
 			continue
 		}
 		cand := digestItemOutboxCandidate(items[i])
-		eval := evaluateOutboxCandidate(ledger, channel, cand, now)
+		eval := evaluateOutboxCandidateIntents(ch, intentIdx[cand.ItemID], cand, now)
 		items[i].OutboxDelta = eval.Delta
 		items[i].DayCount = eval.DayCount
 		items[i].StillWaiting = eval.StillWaiting
@@ -543,6 +549,8 @@ func applyDigestChangeOutboxOn(d *Digest, ledger OutboxLedger, channel string, n
 	var cands []OutboxCandidate
 	kept := make([]string, 0, len(d.Changes))
 	seen := map[string]bool{}
+	ch := ledger.Channels[channel]
+	intentIdx := outboxIntentIndex(ledger, channel)
 	for _, line := range d.Changes {
 		cand := digestChangeOutboxCandidate(line)
 		if seen[cand.ItemID] {
@@ -550,7 +558,7 @@ func applyDigestChangeOutboxOn(d *Digest, ledger OutboxLedger, channel string, n
 		}
 		seen[cand.ItemID] = true
 		cands = append(cands, cand)
-		switch evaluateOutboxCandidate(ledger, channel, cand, now).Delta {
+		switch evaluateOutboxCandidateIntents(ch, intentIdx[cand.ItemID], cand, now).Delta {
 		case OutboxDeltaHeld:
 			d.HeldChanges = append(d.HeldChanges, line)
 		case OutboxDeltaRepeat:
@@ -584,6 +592,7 @@ func digestRenderView(l OutboxLedger) OutboxLedger {
 		}
 		for _, in := range outboxIntents(l, ch) {
 			in.Surface = OutboxSurfaceDigest
+			in.storedKey = ""
 			union.Entries[in.key()] = in.entry()
 		}
 	}
@@ -685,8 +694,10 @@ func applyDeskOutboxLedger(decisions []deskDecisionView, ledger OutboxLedger, no
 	}
 	cands := deskDecisionOutboxCandidates(decisions)
 	out := slices.Clone(decisions)
+	ch := ledger.Channels[OutboxSurfaceDesk]
+	intentIdx := outboxIntentIndex(ledger, OutboxSurfaceDesk)
 	for i, cand := range cands {
-		eval := evaluateOutboxCandidate(ledger, OutboxSurfaceDesk, cand, now)
+		eval := evaluateOutboxCandidateIntents(ch, intentIdx[cand.ItemID], cand, now)
 		out[i].OutboxDelta = eval.Delta
 		out[i].DayCount = eval.DayCount
 		out[i].StillWaiting = eval.StillWaiting
@@ -1514,12 +1525,20 @@ func commitDigestRender(candidates []OutboxCandidate, announced map[string]bool,
 		if err != nil {
 			return err
 		}
+		heldByItem := map[string][]OutboxIntent{}
+		for _, ch := range outboxDeliveryChannels {
+			if !outboxChannelMatches(ch, OutboxSurfaceDigest) {
+				continue
+			}
+			for key, e := range l.Channels[outboxIntentChannel(ch)].Entries {
+				in := outboxIntentFromEntry(ch, key, e)
+				heldByItem[in.ItemID] = append(heldByItem[in.ItemID], in)
+			}
+		}
 		heldSomewhere := map[string]bool{}
 		for _, cand := range candidates {
-			for _, ch := range outboxDeliveryChannels {
-				if in, ok := outboxIntentFor(l, ch, cand.ItemID); ok && outboxChannelMatches(ch, OutboxSurfaceDigest) && in.matches(cand) {
-					heldSomewhere[cand.ItemID] = true
-				}
+			if slices.ContainsFunc(heldByItem[cand.ItemID], func(in OutboxIntent) bool { return in.matches(cand) }) {
+				heldSomewhere[cand.ItemID] = true
 			}
 		}
 		applyOutboxCommit(&l, OutboxSurfaceDigest, candidates, func(id string) bool { return announced[id] && !heldSomewhere[id] }, cursor, true, now)

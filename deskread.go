@@ -303,7 +303,7 @@ func buildDeskReadDecisions(cfg Config, decisions []DeskEventItem, checker *PreS
 // announced again by the full desk view, not by a later delta.
 func deliverDeskDelta(cfg Config, after int64, limit int, checker *PreSurfaceChecker, now time.Time, deliver func(deskReadDoc) error) (deskReadDoc, error) {
 	if now.IsZero() {
-		now = time.Now()
+		now = outboxWallNow()
 	}
 	for attempt := 1; ; attempt++ {
 		ledger, err := loadOutboxLedger()
