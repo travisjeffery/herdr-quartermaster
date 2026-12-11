@@ -246,6 +246,7 @@ func TestStoreConfigRendering(t *testing.T) {
 	wantHBA := [][]string{
 		{"local", "quartermaster", "all", "peer", "map=qm_local"},
 		{"local", "postgres", "alice", "peer"},
+		{"local", "replication", "alice", "peer"},
 		{"local", "all", "all", "reject"},
 		{"host", "all", "all", "0.0.0.0/0", "reject"},
 		{"host", "all", "all", "::/0", "reject"},
