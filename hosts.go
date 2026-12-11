@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,6 +52,16 @@ type HostConfig struct {
 	// certificate that maps to qm_worker; quartermaster store tls). Local
 	// always uses the Unix socket and takes no store_access.
 	StoreAccess string `toml:"store_access"`
+	// TailnetNode is the host's Tailscale node name as `tailscale status`
+	// lists it ("server") or its MagicDNS name
+	// ("server.example-tailnet.ts.net"). It is the one field that names a
+	// worker host's tailnet node: a worker host runs agents, so [tap]
+	// validation refuses its node in [tap] devices and
+	// exclusive_non_agent_devices. Optional, and never derived from machine,
+	// ssh or the table name, which are labels and connection details rather
+	// than node identities. Local takes none: the tap's self-host exclusion
+	// covers this machine.
+	TailnetNode string `toml:"tailnet_node"`
 }
 
 const (
@@ -92,6 +103,9 @@ func (c Config) validateHosts() error {
 			if h.StoreAccess != "" {
 				return fmt.Errorf("hosts.local: local takes no store_access; it reaches the store over its Unix socket")
 			}
+			if h.TailnetNode != "" {
+				return fmt.Errorf("hosts.local: local takes no tailnet_node; the tap's self-host exclusion already refuses this machine's own node")
+			}
 			continue
 		}
 		if err := validateRemoteHost(name, h); err != nil {
@@ -116,12 +130,63 @@ func validateRemoteHost(name string, h HostConfig) error {
 	default:
 		return fmt.Errorf("hosts.%s: store_access = %q: want %q or %q", name, h.StoreAccess, storeAccessBDProxy, storeAccessTailnetMTLS)
 	}
+	if h.TailnetNode != "" && !validTailnetNode(h.TailnetNode) {
+		return fmt.Errorf("hosts.%s: tailnet_node = %q: want the host's Tailscale node name as `tailscale status` lists it, or its MagicDNS name (no address, user@, port or scheme)", name, h.TailnetNode)
+	}
 	for repo, path := range h.Repos {
 		if !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "~/") {
 			return fmt.Errorf("hosts.%s: repos.%s = %q: herdr needs an absolute or ~/ path on the host", name, repo, path)
 		}
 	}
 	return nil
+}
+
+// tailnetLabelRE is one ASCII DNS label of a Tailscale node or MagicDNS
+// name, either case.
+var tailnetLabelRE = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+// validTailnetNode reports whether raw is a Tailscale node name: a short
+// name or a MagicDNS name of ASCII labels, with an optional trailing dot.
+// Padding, non-ASCII, user@, a port or a scheme fails the label check. An IP
+// address is not a node name, nor is anything whose last label is all
+// digits ("100.64.7", "100.064.0.7"), which is an address-like typo that
+// would otherwise name node "100".
+func validTailnetNode(raw string) bool {
+	name := strings.TrimSuffix(raw, ".")
+	if len(name) > 253 || net.ParseIP(name) != nil {
+		return false
+	}
+	labels := strings.Split(name, ".")
+	for _, label := range labels {
+		if !tailnetLabelRE.MatchString(label) {
+			return false
+		}
+	}
+	last := labels[len(labels)-1]
+	return len(labels) == 1 || strings.Trim(last, "0123456789") != ""
+}
+
+// workerHostOnNode names the configured host whose tailnet_node is device's
+// tailnet node. Nodes compare by short name with strings.EqualFold, exactly
+// as the tap matches a `tailscale whois` node against [tap] devices
+// (tapDeviceAllowed), so "server", "SERVER" and
+// "server.example-tailnet.ts.net." are one node, and so is any entry that
+// Unicode case folding makes equal. Padding is trimmed first, which can only
+// refuse more. Disabled hosts count: disabling a host stops dispatch to it,
+// not the agents its node can run. Only tailnet_node is consulted; a host
+// without one is unknown here.
+func (c Config) workerHostOnNode(device string) (string, bool) {
+	want := nodeShortName(strings.TrimSpace(device))
+	if want == "" {
+		return "", false
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Hosts)) {
+		node := nodeShortName(strings.TrimSpace(c.Hosts[name].TailnetNode))
+		if node != "" && strings.EqualFold(node, want) {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // host is the named host's config, with local always present.

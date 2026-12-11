@@ -12,9 +12,12 @@ enumerated options (see "needs_me questions" below).
 ```toml
 [tap]
 enabled = true
-devices = ["iphone181"]   # Tailscale node names allowed to tap (`tailscale status`)
+devices = ["iphone181"]   # Tailscale node names allowed to tap (`tailscale status`); human-only devices
 # port = 8642             # on this machine's Tailscale address only
 ```
+
+Every device listed must be one a human operates and that runs no agents;
+see "Devices must be human-only" below.
 
 With `[tap]` on, the ticker also serves a small HTTP endpoint bound to this
 machine's Tailscale IPv4 address (never `0.0.0.0`; no tailnet, no listener).
@@ -304,8 +307,9 @@ a failure at any step spends nothing and is journalled (`TAP REFUSED: …` in
    address, so LAN requests cannot even connect; this check also keeps a
    future non-tailnet bind from accepting them.
 3. **Allowed device.** `tailscale whois` names the source node, and it must
-   be in `[tap] devices`. This is the identity proof, and it is what a leaked
-   link does not survive: links sit in the inbox event on this machine, where
+   be in `[tap] devices`, a list of human-only devices (next section). This
+   is the identity proof, and it is what a leaked link does not survive:
+   links sit in the inbox event on this machine, where
    a worker could in principle read one — but a tap from this machine is the
    wrong device and is refused before anything is spent.
 4. **One use.** The nonce is spent atomically before the answer is attempted;
@@ -322,6 +326,70 @@ A tap answers as TJ (`--by TJ` semantics): it is not gated by the bead's
 autonomy level or the class of the command it releases, because it *is* TJ
 deciding, with the command in front of him. Coordinator answers keep their
 class gate; nothing about `quartermaster answer` changes.
+
+## Devices must be human-only
+
+Step 3 is a precondition on the config, not something the request can
+prove: a request from a listed device is taken as TJ. So every entry in
+`[tap] devices`, and in `exclusive_non_agent_devices` (the subset attested to
+be in TJ's exclusive, non-agent custody), must be a device a human operates
+and that runs no agents. Any node that runs agents can send a request from
+its own tailnet address, and listing it lets those agents tap as TJ.
+
+Two kinds of agent node are refused by quartermaster itself:
+
+- **This machine** is refused at request time by the tap's self-host
+  exclusion (its own tailnet addresses and node identity), on every route,
+  even if its name is listed.
+- **Remote worker hosts** (`[hosts.<name>]`) are refused by config
+  validation when the host names its tailnet node:
+
+  ```toml
+  [hosts.server]
+  machine = "server"
+  ssh = "server.local"
+  tailnet_node = "build-box"   # its Tailscale node name or MagicDNS name
+  ```
+
+  A `[tap] devices` or `exclusive_non_agent_devices` entry naming that node
+  fails validation, whether the host is enabled or not (disabling a host
+  stops dispatch, not what its node runs) and whether `[tap]` is on or not.
+  The check runs when the config loads, and again before the tap listener
+  starts, before `quartermaster tap links` mints and before `quartermaster
+  tap url` prints, so a refused list never goes live. Nodes compare by short
+  name with the same case folding the tap uses to match a `tailscale whois`
+  node against `[tap] devices`, so any entry the tap would accept for the
+  host's node is refused: with `tailnet_node = "build-box"`, the entries
+  `build-box`, `Build-Box`, `build-box.example-tailnet.ts.net` and
+  `build-box.other-tailnet.ts.net.` are all refused, and `build-box-2` is
+  not. `tailnet_node` takes an ASCII node name only: an address (or an
+  address-like name whose last label is all digits), `user@`, a port or a
+  scheme is a config error, and `local` takes none.
+
+What static config cannot establish:
+
+- **A host's node, unless `tailnet_node` says it.** `ssh` targets
+  (`user@address`, `.local` names, IPs, `ssh_config` aliases, even a
+  MagicDNS name), the herdr `machine` label and the `[hosts.<name>]` key are
+  connection details and display labels, not node identities, and
+  validation never infers a node from them. A host without `tailnet_node`
+  is not checked; set it on every worker host that is on the tailnet.
+- **Whether a name is true.** Validation does no network lookup (no
+  `tailscale status` or `whois` at load), so it cannot tell whether
+  `tailnet_node` is the node the host really is, or follow a rename.
+- **Whether any other device runs agents.** A laptop running an agent, or a
+  tablet someone else uses, passes validation. Passing proves only that no
+  listed device is a configured worker host's node; keeping the lists
+  human-only remains TJ's attestation, as `exclusive_non_agent_devices`
+  already is.
+- **Edits picked up live.** The running tap server re-reads `[tap]` on
+  every `/v1/*` request so that a removed device or `enabled = false` takes
+  effect at once. That re-read covers `[tap]` alone and does not repeat this
+  check, so a device added while the ticker runs is live on `/v1/*` before
+  any load has checked it. Add devices with the ticker stopped
+  (`quartermaster ticker stop`, edit, `quartermaster ticker start`): every
+  config load, the ticker's included, refuses a list that names a worker
+  host's node, so the tap never starts with it.
 
 ## Transport decision
 
@@ -454,8 +522,11 @@ for TJ, and a tap *is* TJ. The coordinator's own rules for answering
 The endpoint is reachable only from devices on TJ's tailnet. Another tailnet
 device holding a link (say a laptop) is refused by the device allowlist. A
 worker on this machine is refused the same way, which is the case that
-matters, since workers can read the inbox. What this does not defend against
-is the standing advisory limit: an agent running as TJ on this machine can
+matters, since workers can read the inbox. A worker on a remote worker host
+is refused only while its node stays out of `[tap] devices`, which is why
+the list must stay human-only (validation refuses a host's configured
+`tailnet_node`). What this does not defend against is the standing
+advisory limit: an agent running as TJ on this machine can
 read `tap/secret`, mint its own links, or simply run `quartermaster answer
 --by TJ` — taps neither widen nor narrow that, and `--by TJ` remains a label
 until the executor owns credentials. The prompt text a tap page renders is

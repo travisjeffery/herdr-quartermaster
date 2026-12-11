@@ -1519,7 +1519,9 @@ type TapRemoteRunPolicy struct {
 // TapConfig is [tap]: the approval-tap endpoint the ticker runs. Devices are
 // the Tailscale node names (the part before the tailnet domain) allowed to
 // tap; a tap from anywhere else, this machine included, is refused. The
-// listener binds this machine's Tailscale IPv4 only.
+// listener binds this machine's Tailscale IPv4 only. Devices must be
+// human-only: a worker host's tailnet_node is refused here and in
+// ExclusiveNonAgentDevices (validateTapHumanOnlyDevices).
 type TapConfig struct {
 	Enabled bool     `toml:"enabled"`
 	Port    int      `toml:"port"` // 0 takes defaultTapPort
@@ -1779,6 +1781,9 @@ func (c Config) validateTap() error {
 	if t.V1DecisionAnswerEnabled && !t.Enabled {
 		return errors.New("[tap] v1_decision_answer_enabled requires [tap] enabled = true")
 	}
+	if err := c.validateTapHumanOnlyDevices(); err != nil {
+		return err
+	}
 	for _, d := range t.ExclusiveNonAgentDevices {
 		short := nodeShortName(strings.TrimSpace(d))
 		if short == "" {
@@ -1789,6 +1794,30 @@ func (c Config) validateTap() error {
 		}
 	}
 	return validateTapRemoteRuns(t)
+}
+
+// validateTapHumanOnlyDevices refuses a worker host's tailnet node in [tap]
+// devices or exclusive_non_agent_devices. A listed device is trusted as the
+// operator, so both lists must name human-only devices that run no agents,
+// and a worker host runs agents. It runs whether or not [tap] is enabled, so
+// turning [tap] on later never activates an unchecked list. Static config only knows the
+// nodes [hosts.<name>] tailnet_node names: passing proves nothing about a
+// host without one, or about other devices (see docs/approval-taps.md).
+func (c Config) validateTapHumanOnlyDevices() error {
+	for _, list := range []struct {
+		field   string
+		entries []string
+	}{
+		{"devices", c.Tap.Devices},
+		{"exclusive_non_agent_devices", c.Tap.ExclusiveNonAgentDevices},
+	} {
+		for _, d := range list.entries {
+			if host, ok := c.workerHostOnNode(d); ok {
+				return fmt.Errorf("[tap] %s entry %q is worker host %q's tailnet node (hosts.%s.tailnet_node = %q): worker hosts run agents, and [tap] devices must be human-only", list.field, d, host, host, c.Hosts[host].TailnetNode)
+			}
+		}
+	}
+	return nil
 }
 
 // WaitAuthorityConfig is [authority]: opt-in single-authority wait governance
