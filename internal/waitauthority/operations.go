@@ -146,7 +146,7 @@ func (e *Engine) SubmitRun(ctx context.Context, req SubmitRunRequest) (*Admissio
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -358,7 +358,7 @@ func (e *Engine) PublishDecision(ctx context.Context, req PublishDecisionRequest
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -654,7 +654,7 @@ func (e *Engine) ReopenBead(ctx context.Context, req ReopenBeadRequest) (*BeadRe
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -753,7 +753,7 @@ func (e *Engine) CommitAgentChoice(ctx context.Context, req CommitAgentChoiceReq
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -1077,7 +1077,7 @@ func (e *Engine) RegisterObligation(ctx context.Context, req RegisterObligationR
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -1305,7 +1305,7 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -1669,7 +1669,7 @@ func (e *Engine) AdmitEffectSlot(ctx context.Context, req AdmitEffectSlotRequest
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -2062,7 +2062,7 @@ func (e *Engine) ObserveTargetHead(ctx context.Context, fenceTerm uint64, ingres
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, fenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, fenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -2138,7 +2138,7 @@ func (e *Engine) ReconcileEffectSlot(ctx context.Context, req ReconcileEffectSlo
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -2301,7 +2301,7 @@ func (e *Engine) CancelObject(ctx context.Context, req CancelObjectRequest) (*Ca
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}

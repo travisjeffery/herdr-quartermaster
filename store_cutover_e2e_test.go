@@ -322,6 +322,20 @@ port = %d
 		if err := run([]string{"bd-compat", "close", "leg-1"}); !errors.Is(err, store.ErrCloseRequiresAuthority) {
 			t.Fatalf("bd-compat close err = %v, want ErrCloseRequiresAuthority", err)
 		}
+		// Postgres closes are sealed against an explicitly enrolled authority
+		// witness outside PGDATA (same-device override: isolated fixture only).
+		witnessDir := filepath.Join(fx.root, "authority-witness")
+		t.Setenv(envNames(authorityWitnessDirSuffix)[0], witnessDir)
+		prevSameDevice := authorityWitnessAllowSameDevice
+		authorityWitnessAllowSameDevice = true
+		t.Cleanup(func() { authorityWitnessAllowSameDevice = prevSameDevice })
+		rt, _, err := openRuntimePG(context.Background())
+		if err != nil {
+			t.Fatalf("openRuntimePG: %v", err)
+		}
+		if _, err := rt.enrollAuthorityWitness(context.Background(), witnessDir, "alice"); err != nil {
+			t.Fatalf("enrollAuthorityWitness: %v", err)
+		}
 		// Operator close via closeBead succeeds through qm_authority and writes qm_auth.close_proofs.
 		var out bytes.Buffer
 		env := liveCloseEnv(cfg)
@@ -337,21 +351,7 @@ port = %d
 			t.Fatalf("expected close_proofs row for leg-1, psql output = %q", proofCount)
 		}
 		// NewBeadsAuthority opens PostgresAuthorityStore (never embedded Dolt error).
-		snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
-			InstallationID:    "inst-pg-e2e-0001",
-			HistoryLineage:    "inst-pg-e2e-0001",
-			Mode:              waitauthority.AuthorityGradeAuthoritativeV2,
-			MinVersion:        waitauthority.ProtocolVersion,
-			Epoch:             1,
-			FenceTerm:         1,
-			Barrier:           waitauthority.BarrierActive,
-			LastTimeHighWater: now,
-		})
-		wit, werr := waitauthority.NewInMemoryWitness(snap)
-		if werr != nil {
-			t.Fatalf("NewInMemoryWitness: %v", werr)
-		}
-		auth, perr := NewBeadsAuthority(Beads{}, "inst-pg-e2e-0001", waitauthority.EngineConfig{}, wit, waitauthority.NewFixedClock(now))
+		auth, perr := NewBeadsAuthority(Beads{}, rt.meta.InstallationID, waitauthority.EngineConfig{}, nil, nil)
 		if perr != nil || auth == nil || auth.Engine() == nil || auth.Backend() == nil {
 			t.Fatalf("NewBeadsAuthority under postgres = (%v, %v)", auth, perr)
 		}

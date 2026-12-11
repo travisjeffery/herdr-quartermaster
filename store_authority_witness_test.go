@@ -1,0 +1,447 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+)
+
+// authorityWitnessTestEnv points the production runtime at an isolated
+// ephemeral store fixture and an isolated witness directory. Both sit in the
+// fixture's private temp root (same device), so the test-only same-device
+// override is enabled and the continuity report must show it.
+type authorityWitnessTestEnv struct {
+	fx         *ephemeralPGFixture
+	cfg        Config
+	witnessDir string
+}
+
+func newAuthorityWitnessTestEnv(t *testing.T) *authorityWitnessTestEnv {
+	t.Helper()
+	closeRuntimeStores()
+	t.Cleanup(closeRuntimeStores)
+	fx := newEphemeralStoreFixture(t)
+	initRes, err := storeInit(storeOpsEnv{Stdout: io.Discard, Stderr: io.Discard}, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit: %v", err)
+	}
+	fx.startPG(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	adminDB, err := postgres.Open(ctx, postgres.Config{
+		SocketDir:              fx.paths.SocketDir,
+		Port:                   fx.paths.Port,
+		Database:               fx.paths.Database,
+		ExpectedInstallationID: initRes.InstallationID,
+		ExpectedPGData:         fx.paths.PGData,
+	})
+	if err != nil {
+		t.Fatalf("open admin db: %v", err)
+	}
+	if _, err := adminDB.Migrate(ctx); err != nil {
+		adminDB.Close()
+		t.Fatalf("Migrate: %v", err)
+	}
+	if _, err := adminDB.EnsureIdentity(ctx, initRes.InstallationID, "lin-witness-fixture"); err != nil {
+		adminDB.Close()
+		t.Fatalf("EnsureIdentity: %v", err)
+	}
+	adminDB.Close()
+
+	cfgDir := filepath.Join(fx.root, "qcfg")
+	repoDir := filepath.Join(fx.root, "repo")
+	for _, d := range []string{cfgDir, repoDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", fx.stateDir)
+	t.Setenv(storeBackendEnv, "")
+	body := fmt.Sprintf(`repo = %q
+operator = "alice"
+
+[repos]
+app = %q
+
+[repo_prefixes]
+app = "wt"
+
+[store]
+backend = "postgres"
+data_dir = %q
+pgdata = %q
+config_dir = %q
+backup_dir = %q
+socket_dir = %q
+database = %q
+port = %d
+`, repoDir, repoDir, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir,
+		fx.flags.socketDir, fx.flags.database, fx.flags.port)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if !cfg.isPostgresStore(os.Getenv) {
+		t.Fatal("fixture config did not select the postgres store")
+	}
+	witnessDir := filepath.Join(fx.root, "wit")
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], witnessDir)
+	prev := authorityWitnessAllowSameDevice
+	authorityWitnessAllowSameDevice = true
+	t.Cleanup(func() { authorityWitnessAllowSameDevice = prev })
+	return &authorityWitnessTestEnv{fx: fx, cfg: cfg, witnessDir: witnessDir}
+}
+
+func (e *authorityWitnessTestEnv) runtime(t *testing.T) *pgRuntime {
+	t.Helper()
+	rt, ok, err := openRuntimePG(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("openRuntimePG = (%v, %v)", ok, err)
+	}
+	return rt
+}
+
+func (e *authorityWitnessTestEnv) create(t *testing.T, title string) string {
+	t.Helper()
+	b, err := Beads{}.Create(BeadCreateOpts{Title: title, Type: "task", Labels: []string{"repo:app"}})
+	if err != nil {
+		t.Fatalf("Create %q: %v", title, err)
+	}
+	return b.ID
+}
+
+// close runs the production CLI close path (gates, notes, sealed authority
+// close) as the configured operator.
+func (e *authorityWitnessTestEnv) close(id string) error {
+	return closeBead(e.cfg, liveCloseEnv(e.cfg), id, "fixture close of "+id, "alice", io.Discard)
+}
+
+// restart simulates a new process: every pooled runtime and its cached
+// authority engine are dropped.
+func (e *authorityWitnessTestEnv) restart() { closeRuntimeStores() }
+
+func (e *authorityWitnessTestEnv) sql(t *testing.T, q string) string {
+	t.Helper()
+	return strings.TrimSpace(e.fx.execSQL(t, "\\set QUIET on\n\\pset format unaligned\n\\pset tuples_only on\n"+q))
+}
+
+// snapshotPGData takes a cold file-level copy of PGDATA (a filesystem backup).
+func (e *authorityWitnessTestEnv) snapshotPGData(t *testing.T, name string) string {
+	t.Helper()
+	e.restart()
+	e.fx.stopPG()
+	dst := filepath.Join(e.fx.root, name)
+	copyTreeForTest(t, e.fx.paths.PGData, dst)
+	e.fx.startPG(t)
+	return dst
+}
+
+// restorePGData replaces PGDATA with an older cold copy, as a media restore
+// would; the witness directory is untouched.
+func (e *authorityWitnessTestEnv) restorePGData(t *testing.T, from, keepAs string) {
+	t.Helper()
+	e.restart()
+	e.fx.stopPG()
+	if err := os.Rename(e.fx.paths.PGData, filepath.Join(e.fx.root, keepAs)); err != nil {
+		t.Fatal(err)
+	}
+	copyTreeForTest(t, from, e.fx.paths.PGData)
+	e.fx.startPG(t)
+}
+
+func copyTreeForTest(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			return os.MkdirAll(target, info.Mode().Perm())
+		case d.Type()&fs.ModeSymlink != 0:
+			link, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		default:
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(target, raw, info.Mode().Perm())
+		}
+	})
+	if err != nil {
+		t.Fatalf("copy %s -> %s: %v", src, dst, err)
+	}
+}
+
+func (e *authorityWitnessTestEnv) status(t *testing.T) authorityContinuityReport {
+	t.Helper()
+	rep, err := e.runtime(t).authorityContinuityStatus(context.Background())
+	if err != nil {
+		t.Fatalf("authorityContinuityStatus: %v", err)
+	}
+	return rep
+}
+
+func (e *authorityWitnessTestEnv) release(t *testing.T) error {
+	t.Helper()
+	return e.runtime(t).releaseAuthorityBarrier(context.Background(), waitauthority.ReleaseRequest{
+		IsolationConfirmed:             true,
+		ValidClockAndConfig:            true,
+		IndeterminateDispositionsOwned: true,
+		OperatorPrincipal:              "alice",
+	})
+}
+
+// TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease drives the
+// production close path and startup gate against a real ephemeral PostgreSQL
+// cluster, then restores PGDATA from older cold copies and proves the runtime
+// holds STOPPED until an explicit release (and cannot be released at all when
+// the lost interval is not replayable).
+func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
+	env := newAuthorityWitnessTestEnv(t)
+	ctx := context.Background()
+	t1 := env.create(t, "first sealed close")
+	t2 := env.create(t, "close lost by restore and replayed")
+	t3 := env.create(t, "close attempted while stopped")
+
+	// Not enrolled: the Postgres close path fails closed.
+	if err := env.close(t1); !errors.Is(err, errAuthorityNotEnrolled) {
+		t.Fatalf("close before enrollment err = %v, want errAuthorityNotEnrolled", err)
+	}
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t1+"';"); got != "open" {
+		t.Fatalf("%s status after refused close = %q", t1, got)
+	}
+
+	witID, err := env.runtime(t).enrollAuthorityWitness(ctx, env.witnessDir, "alice")
+	if err != nil {
+		t.Fatalf("enrollAuthorityWitness: %v", err)
+	}
+	if _, err := env.runtime(t).enrollAuthorityWitness(ctx, env.witnessDir, "alice"); err == nil {
+		t.Fatal("second enrollment accepted")
+	}
+
+	if err := env.close(t1); err != nil {
+		t.Fatalf("sealed close %s: %v", t1, err)
+	}
+	if got := env.sql(t, "SELECT commit_pos || '/' || fence_term || '/' || close_mode || '/' || (proof_json->>'authority_path') FROM qm_auth.close_proofs WHERE task_id = '"+t1+"';"); got != "2/1/direct_local_operator/direct_close_v1" {
+		t.Fatalf("%s close proof = %q, want sealed at commit 2 fence 1", t1, got)
+	}
+	rep := env.status(t)
+	if !rep.Continuity.Verified() || rep.WitnessID != witID || rep.EnrolledID != witID || rep.Continuity.WitnessFrontierPos != 2 {
+		t.Fatalf("status after first close = %+v", rep)
+	}
+	if rep.Independence == nil || !rep.Independence.SameDeviceOverride || rep.Verified() {
+		t.Fatalf("same-device fixture witness must not qualify: %+v", rep.Independence)
+	}
+
+	// Scenario A: restore loses a sealed close whose redo the witness holds.
+	backupA := filepath.Join(env.fx.root, "checkpoint.dump")
+	p := env.fx.paths
+	port := fmt.Sprint(p.Port)
+	if out, err := runPGCmd(ctx, nil, env.fx.bins.PGDump, "-h", p.SocketDir, "-p", port, "-d", p.Database, "-Fc", "-f", backupA); err != nil {
+		t.Fatalf("dump fixture: %v: %s", err, out)
+	}
+	if err := env.close(t2); err != nil {
+		t.Fatalf("sealed close %s: %v", t2, err)
+	}
+	// Keep the newer database untouched under another name. Restore the
+	// dump into a fresh database on the fixture socket, including its marker.
+	env.restart()
+	if out, err := runPGCmd(ctx, nil, env.fx.bins.PSQL, "-X", "-h", p.SocketDir, "-p", port, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "ALTER DATABASE "+pgSQLIdent(p.Database)+" RENAME TO retained_newer"); err != nil {
+		t.Fatalf("retain newer fixture database: %v: %s", err, out)
+	}
+	if out, err := runPGCmd(ctx, nil, env.fx.bins.PGRestore, "--exit-on-error", "--create", "-h", p.SocketDir, "-p", port, "-d", "postgres", backupA); err != nil {
+		t.Fatalf("restore checkpoint into fresh fixture database: %v: %s", err, out)
+	}
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t2+"';"); got != "open" {
+		t.Fatalf("restored %s status = %q, want open (older PGDATA)", t2, got)
+	}
+	// First authority use in the new process runs the startup gate: behind
+	// the witness, latch STOPPED, prove by replaying the witnessed close.
+	if err := env.close(t3); !errors.Is(err, errAuthorityStopped) {
+		t.Fatalf("close after restore err = %v, want errAuthorityStopped", err)
+	}
+	if got := env.sql(t, "SELECT barrier_state || '/' || continuity_proved || '/' || commit_pos FROM qm_auth.installations;"); got != "stopped/true/3" {
+		t.Fatalf("installation after startup gate = %q, want stopped/true/3", got)
+	}
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t2+"';"); got != "closed" {
+		t.Fatalf("%s after witness replay = %q, want closed", t2, got)
+	}
+	for range 2 {
+		env.restart()
+		if err := env.close(t3); !errors.Is(err, errAuthorityStopped) {
+			t.Fatalf("close while STOPPED err = %v, want errAuthorityStopped", err)
+		}
+		rep := env.status(t)
+		if rep.Continuity.Status != waitauthority.ContinuityStopped || !rep.Continuity.StorageContinuityProved {
+			t.Fatalf("status while STOPPED = %+v", rep.Continuity)
+		}
+	}
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t3+"';"); got != "open" {
+		t.Fatalf("%s closed while STOPPED: %q", t3, got)
+	}
+	if err := env.release(t); err != nil {
+		t.Fatalf("explicit release: %v", err)
+	}
+	if err := env.close(t3); err != nil {
+		t.Fatalf("close after release: %v", err)
+	}
+	if got := env.sql(t, "SELECT commit_pos || '/' || fence_term FROM qm_auth.close_proofs WHERE task_id = '"+t3+"';"); got != "5/2" {
+		t.Fatalf("%s proof after release = %q, want commit 5 under fence 2", t3, got)
+	}
+
+	// Scenario B: the lost interval needs a task row the older PGDATA never
+	// had, so the redo cannot be replayed. The runtime stays STOPPED and
+	// refuses release.
+	backupB := env.snapshotPGData(t, "pgdata-b")
+	t4 := env.create(t, "created and closed after the backup")
+	if err := env.close(t4); err != nil {
+		t.Fatalf("sealed close %s: %v", t4, err)
+	}
+	env.restorePGData(t, backupB, "pgdata-before-b")
+	if got := env.sql(t, "SELECT count(*) FROM qm_core.tasks WHERE id = '"+t4+"';"); got != "0" {
+		t.Fatalf("restored PGDATA still has %s (%s)", t4, got)
+	}
+	t5 := env.create(t, "close attempted after unreplayable restore")
+	if err := env.close(t5); !errors.Is(err, errAuthorityStopped) {
+		t.Fatalf("close after unreplayable restore err = %v, want errAuthorityStopped", err)
+	}
+	if got := env.sql(t, "SELECT barrier_state || '/' || continuity_proved || '/' || commit_pos || '/' || uncertainty_reason FROM qm_auth.installations;"); got != "stopped/false/5/redo_replay_rejected_by_storage" {
+		t.Fatalf("installation after unreplayable restore = %q", got)
+	}
+	rep = env.status(t)
+	if rep.Continuity.Status != waitauthority.ContinuityStopped || rep.Continuity.StorageContinuityProved ||
+		rep.Continuity.StorageCommitPos != 5 || rep.Continuity.WitnessFrontierPos != 6 {
+		t.Fatalf("status after unreplayable restore = %+v", rep.Continuity)
+	}
+	if err := env.release(t); err == nil {
+		t.Fatal("release accepted without proved continuity")
+	}
+	if _, err := env.runtime(t).verifyAuthorityContinuity(ctx); err == nil {
+		t.Fatal("explicit re-verification proved continuity without the lost task row")
+	}
+	env.restart()
+	if err := env.close(t5); !errors.Is(err, errAuthorityStopped) {
+		t.Fatalf("close after restart err = %v, want errAuthorityStopped", err)
+	}
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t5+"';"); got != "open" {
+		t.Fatalf("%s closed while STOPPED: %q", t5, got)
+	}
+}
+
+// TestStoreAuthorityWitnessRefusesMissingCorruptOrUnconfiguredWitness covers
+// the fail-closed open paths of the production close.
+func TestStoreAuthorityWitnessRefusesMissingCorruptOrUnconfiguredWitness(t *testing.T) {
+	env := newAuthorityWitnessTestEnv(t)
+	ctx := context.Background()
+	t1 := env.create(t, "witness fault target")
+	if _, err := env.runtime(t).enrollAuthorityWitness(ctx, env.witnessDir, "alice"); err != nil {
+		t.Fatalf("enrollAuthorityWitness: %v", err)
+	}
+	logPath := filepath.Join(env.witnessDir, "authority-witness.log")
+	good, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], "")
+	env.restart()
+	if err := env.close(t1); !errors.Is(err, errAuthorityWitnessNotConfigured) {
+		t.Fatalf("unconfigured witness err = %v", err)
+	}
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], env.witnessDir)
+
+	if err := os.WriteFile(logPath, good[:len(good)-3], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.restart()
+	if err := env.close(t1); !errors.Is(err, errAuthorityStopped) || !strings.Contains(err.Error(), "corrupt") {
+		t.Fatalf("torn witness err = %v, want STOPPED/corrupt", err)
+	}
+	if err := os.Rename(logPath, logPath+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	env.restart()
+	if err := env.close(t1); !errors.Is(err, errAuthorityStopped) || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("missing witness err = %v, want STOPPED/missing", err)
+	}
+	// A fresh witness cannot be enrolled for an already enrolled installation.
+	otherDir := filepath.Join(env.fx.root, "wit2")
+	if _, err := env.runtime(t).enrollAuthorityWitness(ctx, otherDir, "alice"); err == nil || !strings.Contains(err.Error(), "re-enrollment is refused") {
+		t.Fatalf("re-enrollment with a new witness err = %v", err)
+	}
+	// An unenrolled witness anchored at the same installation and state (for
+	// example a re-created directory) is refused without latching a barrier.
+	rt := env.runtime(t)
+	authDB, err := rt.authorityDB(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instID, _, err := authorityInstallationID(ctx, authDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := postgres.NewAuthorityStore(ctx, authDB, instID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := waitauthority.InitFileWitness(rt.witnessOptions(otherDir), snap, time.Now()); err != nil {
+		t.Fatalf("init impostor witness: %v", err)
+	}
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], otherDir)
+	env.restart()
+	if err := env.close(t1); !errors.Is(err, errAuthorityStopped) || !strings.Contains(err.Error(), "witness_identity_mismatch") {
+		t.Fatalf("impostor witness err = %v, want STOPPED/witness_identity_mismatch", err)
+	}
+	if got := env.sql(t, "SELECT barrier_state FROM qm_auth.installations;"); got != "active" {
+		t.Fatalf("impostor witness latched the barrier: %q", got)
+	}
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], env.witnessDir)
+
+	if err := os.WriteFile(logPath, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(logPath + ".moved"); err != nil {
+		t.Fatal(err)
+	}
+	env.restart()
+	var out bytes.Buffer
+	if err := closeBead(env.cfg, liveCloseEnv(env.cfg), t1, "close with intact witness", "alice", &out); err != nil {
+		t.Fatalf("close with restored intact witness: %v", err)
+	}
+	if got := env.sql(t, "SELECT barrier_state FROM qm_auth.installations;"); got != "active" {
+		t.Fatalf("open-path refusals must not latch a barrier: %q", got)
+	}
+}

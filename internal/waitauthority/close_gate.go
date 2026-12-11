@@ -237,7 +237,7 @@ func (e *Engine) closeBeadHelperCleanup(ctx context.Context, req CloseBeadReques
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -467,7 +467,7 @@ func (e *Engine) closeBeadHumanEval(ctx context.Context, req CloseBeadRequest) (
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -921,7 +921,7 @@ func (e *Engine) closeBeadStandaloneVerifier(ctx context.Context, req CloseBeadR
 	)
 
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}

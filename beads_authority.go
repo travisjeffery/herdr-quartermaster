@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
@@ -544,21 +543,21 @@ func NewBeadsAuthority(
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return nil, waitauthority.NewError(waitauthority.CodeUnavailable, nil, "%v", err)
 	} else if ok {
-		authDB, aerr := rt.authorityDB(context.Background())
+		a, aerr := rt.authority(context.Background())
 		if aerr != nil {
 			return nil, waitauthority.NewError(waitauthority.CodeUnavailable, nil, "%v", aerr)
 		}
-		pgStore, serr := postgres.NewAuthorityStore(context.Background(), authDB, installationID)
-		if serr != nil {
-			return nil, waitauthority.NewError(waitauthority.CodeInvalidRequest, nil, "%v", serr)
+		if installationID != a.store.InstallationID() || witness != nil || clock != nil {
+			return nil, waitauthority.NewError(waitauthority.CodeInvalidRequest, nil, "Postgres authority requires the enrolled installation, configured witness and system clock.")
 		}
-		eng, eerr := waitauthority.NewEngine(cfg, pgStore, witness, clock)
+		cfg.RequireWitnessEnrollment = true
+		eng, eerr := waitauthority.NewEngine(cfg, a.store, a.witness, nil)
 		if eerr != nil {
 			return nil, waitauthority.NewError(waitauthority.CodeInvalidRequest, nil, "%v", eerr)
 		}
 		return &BeadsAuthority{
 			beads:   b,
-			backend: pgStore,
+			backend: a.store,
 			engine:  eng,
 		}, nil
 	}

@@ -51,6 +51,7 @@ type WitnessFrontier struct {
 	TimeHighWater          time.Time             `json:"time_high_water"`
 	QuorumVerified         bool                  `json:"quorum_verified"`
 	NoConcurrentOldWriters bool                  `json:"no_concurrent_old_writers"`
+	PendingConfirmation    bool                  `json:"pending_confirmation,omitempty"`
 }
 
 // Witness is the rollback-independent commit log and read-barrier custodian.

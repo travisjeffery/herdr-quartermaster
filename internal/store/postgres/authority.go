@@ -184,9 +184,13 @@ func (s *AuthorityStore) LoadSnapshot(ctx context.Context) (*waitauthority.State
 }
 
 // RunTx executes fn inside one serialized PostgreSQL transaction (see the type
-// documentation). Any error, including a failed round-trip check, rolls the
-// whole transaction back.
+// documentation). Pre-seal rejection rolls back. After sealing, only a
+// confirmed COMMIT may clear the independent pending marker.
 func (s *AuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority.StoreTx) error) error {
+	return s.runTx(ctx, fn, pgx.Tx.Commit)
+}
+
+func (s *AuthorityStore) runTx(ctx context.Context, fn func(waitauthority.StoreTx) error, commit func(pgx.Tx, context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -203,7 +207,15 @@ func (s *AuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority.Sto
 	if err != nil {
 		return err
 	}
-	mtx := waitauthority.NewMemTx(before.Clone())
+	mtx := waitauthority.NewSealingTx(before.Clone())
+	var storedRoot string
+	if err := tx.QueryRow(ctx, `SELECT state_root FROM qm_auth.installations WHERE installation_id=$1`, s.installationID).Scan(&storedRoot); err != nil {
+		return err
+	}
+	if storedRoot != mtx.PrevStateRoot() {
+		return fmt.Errorf("%w: saved authority root differs from normalized state", store.ErrCorrupt)
+	}
+	defer mtx.Finish(false)
 	var stagedSnap *waitauthority.StateSnapshot
 	mtx.SetPreSealHook(func(hookCtx context.Context, snap *waitauthority.StateSnapshot) error {
 		if snap.Equal(before) {
@@ -225,10 +237,10 @@ func (s *AuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority.Sto
 	if err := authFinalizeWorkingState(ctx, tx, s.installationID, before, stagedSnap, after, mtx.ReplayedCommits()); err != nil {
 		return err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := commit(tx, ctx); err != nil {
 		return fmt.Errorf("%w: commit authority tx: %v", store.ErrUnavailable, err)
 	}
-	return nil
+	return mtx.Finish(true)
 }
 
 func authFinalizeWorkingState(ctx context.Context, q authQuerier, installationID string, before, stagedSnap, after *waitauthority.StateSnapshot, replayed []waitauthority.WitnessCommitRecord) error {
@@ -280,6 +292,11 @@ func authPreSealProtocolError(err error) *waitauthority.ProtocolError {
 		return waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
 			"reason": "storage_conflict",
 		}, "Storage conflict before witness seal: %v", err)
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return waitauthority.NewError(waitauthority.CodeInvalidRequest, map[string]any{
+			"reason": "storage_not_found",
+		}, "Storage row missing before witness seal: %v", err)
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
@@ -762,6 +779,7 @@ func authWriteEntities(ctx context.Context, q authQuerier, before, after *waitau
 	}
 	steps := []func(context.Context, authQuerier, *waitauthority.StateSnapshot, *waitauthority.StateSnapshot, bool) error{
 		authWriteBeads,
+		authWriteDirectCloses,
 		authWriteTargets,
 		authWriteDecisions,
 		authWriteReceipts,
@@ -1501,6 +1519,7 @@ func authLoadSnapshot(ctx context.Context, q authQuerier, installationID string,
 		authLoadBeads, authLoadDecisions, authLoadReceipts, authLoadSubmissions, authLoadTargets,
 		authLoadDeliveries, authLoadEffectSlots, authLoadObligations, authLoadChallenges,
 		authLoadIdempotency, authLoadCancellations, authLoadAudit, authLoadOutbox, authLoadUsedChildren,
+		authLoadDirectCloses,
 	}
 	for _, load := range loaders {
 		if err := load(ctx, q, snap, lock); err != nil {
@@ -1561,7 +1580,8 @@ func authLoadBeads(ctx context.Context, q authQuerier, snap *waitauthority.State
 			a.write_stamp, a.recipient_incarnation, a.requested_criteria_json, a.noted_prs, a.holds_json,
 			a.active_decision_id, a.consecutive_fails, a.max_verifier_rounds, a.verifier_failures_json,
 			a.latest_verifier_pass_json,
-			(SELECT p.proof_json FROM qm_auth.close_proofs p WHERE p.task_id = t.id ORDER BY p.id DESC LIMIT 1)
+			(SELECT p.proof_json FROM qm_auth.close_proofs p WHERE p.task_id = t.id
+				AND COALESCE(p.proof_json->>'authority_path', '') <> 'direct_close_v1' ORDER BY p.id DESC LIMIT 1)
 		FROM qm_auth.task_authority a
 		JOIN qm_core.tasks t ON t.id = a.task_id
 		ORDER BY t.id`
@@ -2047,6 +2067,7 @@ func authDescribeDiff(want, got *waitauthority.StateSnapshot) string {
 		{"challenges", want.Challenges, got.Challenges}, {"idempotency", want.Idempotency, got.Idempotency},
 		{"cancellations", want.Cancellations, got.Cancellations}, {"audit", want.Audit, got.Audit},
 		{"outbox", want.Outbox, got.Outbox}, {"used_child_instances", want.UsedChildInstances, got.UsedChildInstances},
+		{"direct_closes", want.DirectCloses, got.DirectCloses},
 	}
 	var diffs []string
 	for _, s := range sections {

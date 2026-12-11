@@ -99,6 +99,9 @@ type ApplyWait interface {
 // EngineConfig configures the single-authority ApplyWait engine.
 type EngineConfig struct {
 	Custody CustodyConfig
+	// RequireWitnessEnrollment makes a missing enrollment a hard refusal, even
+	// if both copies appear to match. The one-shot enrollment path is separate.
+	RequireWitnessEnrollment bool
 	// VerifyCalls optionally counts Ed25519 signature verification invocations
 	// so tests can prove verify_calls == 0 on early raw-byte/frozen-equality
 	// rejections and verify_calls == 1 on single-message signature failures.
@@ -109,13 +112,14 @@ type EngineConfig struct {
 
 // Engine is the transactional single-authority implementation of ApplyWait.
 type Engine struct {
-	store         StorageBackend
-	witness       Witness
-	clock         Clock
-	custody       CustodyConfig
-	verifyCalls   *atomic.Int64
-	idGen         func(prefix string) string
-	forcedStopped atomic.Bool
+	store             StorageBackend
+	witness           Witness
+	clock             Clock
+	custody           CustodyConfig
+	verifyCalls       *atomic.Int64
+	idGen             func(prefix string) string
+	forcedStopped     atomic.Bool
+	requireEnrollment bool
 }
 
 // NewEngine validates custody configuration and returns a new ApplyWait Engine.
@@ -130,12 +134,13 @@ func NewEngine(cfg EngineConfig, store StorageBackend, witness Witness, clock Cl
 		clock = SystemClock{}
 	}
 	return &Engine{
-		store:       store,
-		witness:     witness,
-		clock:       clock,
-		custody:     cfg.Custody,
-		verifyCalls: cfg.VerifyCalls,
-		idGen:       cfg.IDGenerator,
+		store:             store,
+		witness:           witness,
+		clock:             clock,
+		custody:           cfg.Custody,
+		verifyCalls:       cfg.VerifyCalls,
+		idGen:             cfg.IDGenerator,
+		requireEnrollment: cfg.RequireWitnessEnrollment,
 	}, nil
 }
 
@@ -185,13 +190,25 @@ func (e *Engine) checkBarrierActive(ctx context.Context) *ProtocolError {
 	return nil
 }
 
-func (e *Engine) checkTxBarrierAndFence(tx StoreTx, reqFenceTerm uint64, now time.Time) *ProtocolError {
+func (e *Engine) checkTxBarrierAndFence(ctx context.Context, tx StoreTx, reqFenceTerm uint64, now time.Time) *ProtocolError {
 	if e.forcedStopped.Load() {
 		return NewStoppedBarrierError()
 	}
 	m := tx.Meta()
 	if m.Barrier != BarrierActive {
 		return NewStoppedBarrierError()
+	}
+	if e.requireEnrollment {
+		// Even a cached handle must not serve an idempotent replay or an
+		// authoritative negative while another writer's COMMIT is uncertain.
+		id := txEnrolledWitnessID(tx)
+		if id == "" || witnessIdentity(e.witness) != id {
+			return NewStoppedBarrierError()
+		}
+		f, err := e.witness.ReadBarrier(ctx, m.InstallationID, m.HistoryLineage)
+		if err != nil || f.PendingConfirmation || !f.QuorumVerified || !f.NoConcurrentOldWriters || f.FrontierPos != m.CommitPos || f.FrontierStateRoot != tx.PrevStateRoot() || f.Epoch != m.Epoch || f.FenceTerm != m.FenceTerm {
+			return NewStoppedBarrierError()
+		}
 	}
 	if m.FenceTerm > 0 && reqFenceTerm != m.FenceTerm {
 		return NewError(CodeInvalidTransition, map[string]any{
@@ -207,6 +224,24 @@ func (e *Engine) checkTxBarrierAndFence(tx StoreTx, reqFenceTerm uint64, now tim
 }
 
 func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Time, operation string, witnessSealed *bool) *ProtocolError {
+	// An installation enrolled with a witness only ever advances by sealing
+	// against that same witness: never unsealed, never against another one.
+	// Refusing here aborts the tx without latching STOPPED.
+	if enrolled := txEnrolledWitnessID(tx); enrolled != "" || e.requireEnrollment {
+		if enrolled == "" {
+			return NewStoppedBarrierError()
+		}
+		if e.witness == nil {
+			perr := NewStoppedBarrierError()
+			perr.InternalReason = "witness_unavailable"
+			return perr
+		}
+		if witnessIdentity(e.witness) != enrolled {
+			perr := NewStoppedBarrierError()
+			perr.InternalReason = "witness_identity_mismatch"
+			return perr
+		}
+	}
 	m := tx.Meta()
 	// Capture prev root from the pre-tx snapshot recorded at tx start (no lock re-entry).
 	prevRoot := tx.PrevStateRoot()
@@ -230,7 +265,7 @@ func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Tim
 	}
 	newRoot := SHA256Digest(redoJSON)
 
-	att, err := e.witness.AppendCommit(ctx, WitnessCommitRecord{
+	att, err := e.appendSealed(ctx, tx, WitnessCommitRecord{
 		InstallationID:   m.InstallationID,
 		HistoryLineage:   m.HistoryLineage,
 		Epoch:            m.Epoch,
@@ -242,7 +277,7 @@ func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Tim
 		Operation:        operation,
 		RedoSnapshotJSON: redoJSON,
 	})
-	if err != nil || !att.QuorumVerified {
+	if err != nil || !att.QuorumVerified || att.CommitPos != m.CommitPos || att.Epoch != m.Epoch || att.FenceTerm != m.FenceTerm || att.StateRoot != newRoot || !att.CommittedAt.Equal(now) {
 		// Witness failure aborts the storage tx (caller will rollback) and we
 		// mark InternalReason so finalizeTxErr flips the installation to STOPPED.
 		perr := NewStoppedBarrierError()
@@ -557,7 +592,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -1004,7 +1039,7 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}

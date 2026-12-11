@@ -28,6 +28,10 @@ type StateSnapshot struct {
 	Outbox        map[string]*OutboxRecord       `json:"outbox"`
 	// UsedChildInstances enforces global non-reusable child_instance_id uniqueness.
 	UsedChildInstances map[string]string `json:"used_child_instances"`
+	// DirectCloses holds witness-sealed direct task closes (keyed by
+	// DirectCloseKey). omitempty keeps state roots of installations without
+	// direct closes byte-identical to earlier releases.
+	DirectCloses map[string]*DirectCloseRecord `json:"direct_closes,omitempty"`
 }
 
 func NewStateSnapshot(meta InstallationMeta) *StateSnapshot {
@@ -75,6 +79,9 @@ func (s *StateSnapshot) ensureMaps() {
 	}
 	if s.UsedChildInstances == nil {
 		s.UsedChildInstances = make(map[string]string)
+	}
+	if s.DirectCloses == nil {
+		s.DirectCloses = make(map[string]*DirectCloseRecord)
 	}
 }
 
@@ -179,6 +186,9 @@ type StoreTx interface {
 	AppendAudit(entry AuditEntry)
 	PutOutbox(rec *OutboxRecord)
 
+	GetDirectClose(key string) (*DirectCloseRecord, bool)
+	PutDirectClose(rec *DirectCloseRecord)
+
 	// RecordProtectedLookup increments protected_lookups explicitly when needed.
 	RecordProtectedLookup()
 	// ProtectedLookups returns the number of protected state lookups performed in this tx.
@@ -249,7 +259,8 @@ func (m *MemoryStore) RunTx(_ context.Context, fn func(tx StoreTx) error) error 
 	defer m.mu.Unlock()
 
 	working := m.state.Clone()
-	tx := NewMemTx(working)
+	tx := NewSealingTx(working)
+	defer tx.Finish(false)
 	err := fn(tx)
 	m.totalProtectedLookups.Add(tx.lookups)
 	if err != nil {
@@ -257,7 +268,7 @@ func (m *MemoryStore) RunTx(_ context.Context, fn func(tx StoreTx) error) error 
 		return err
 	}
 	m.state = tx.state
-	return nil
+	return tx.Finish(true)
 }
 
 // MemTx implements StoreTx over a cloned working StateSnapshot.
@@ -525,4 +536,14 @@ func (t *MemTx) AppendAudit(entry AuditEntry) {
 
 func (t *MemTx) PutOutbox(rec *OutboxRecord) {
 	t.state.Outbox[rec.OutboxID] = rec
+}
+
+func (t *MemTx) GetDirectClose(key string) (*DirectCloseRecord, bool) {
+	t.lookups++
+	rec, ok := t.state.DirectCloses[key]
+	return rec, ok
+}
+
+func (t *MemTx) PutDirectClose(rec *DirectCloseRecord) {
+	t.state.DirectCloses[DirectCloseKey(rec.TaskID, rec.Incarnation)] = rec
 }

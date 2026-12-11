@@ -87,6 +87,11 @@ type pgRuntime struct {
 	authMu sync.Mutex
 	authDB *postgres.DB
 
+	// authEngMu guards authEng, the process's witness-sealed authority engine
+	// (set only after its startup continuity gate verified).
+	authEngMu sync.Mutex
+	authEng   *pgAuthority
+
 	tickerListenMu sync.Mutex
 	tickerLn       *postgres.Listener
 }
@@ -356,6 +361,12 @@ func openRuntimePG(ctx context.Context) (*pgRuntime, bool, error) {
 		ops:      postgres.NewOpsStore(appDB, opOpts),
 	}
 	rt.setRepoCfg(repoCfg)
+	// Initialize the authority gate before publishing the runtime. An authority
+	// refusal does not select legacy or grant authority to app connections;
+	// authority() rechecks a failed gate before every authority use.
+	if authorityWitnessDir(os.Getenv) != "" {
+		_, _ = rt.authority(openCtx)
+	}
 
 	pgRuntimeMu.Lock()
 	if existing, ok := pgRuntimeCache[key]; ok {
@@ -410,6 +421,7 @@ func (rt *pgRuntime) close() {
 	if rt.events != nil {
 		rt.events.Close()
 	}
+	rt.dropAuthority()
 	rt.authMu.Lock()
 	if rt.authDB != nil {
 		rt.authDB.Close()
@@ -500,93 +512,6 @@ func (rt *pgRuntime) authorityDB(ctx context.Context) (*postgres.DB, error) {
 	rt.authDB = db
 	rt.authMu.Unlock()
 	return db, nil
-}
-
-// closeTaskAsAuthority transitions taskID into status = 'closed' through
-// qm_authority with a matching qm_auth.close_proofs row in one ACID
-// transaction, satisfying qm_core.guard_task_lifecycle(). Callers must run
-// all autonomy, autoresearch, and verifier gates before invoking this method.
-func (rt *pgRuntime) closeTaskAsAuthority(ctx context.Context, taskID, reason, by string, isOperator bool) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	taskID = strings.TrimSpace(taskID)
-	if !store.ValidTaskID(taskID) {
-		return fmt.Errorf("%w: invalid task id %q", store.ErrInvalidInput, taskID)
-	}
-	authDB, err := rt.authorityDB(ctx)
-	if err != nil {
-		return err
-	}
-	tx, err := authDB.Pool().Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin authority close tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-
-	var (
-		status          string
-		incarnation     int
-		closeAdmissions int
-	)
-	err = tx.QueryRow(ctx, `
-		SELECT status, incarnation, close_admissions
-		FROM qm_core.tasks
-		WHERE id = $1
-		FOR UPDATE`, taskID).Scan(&status, &incarnation, &closeAdmissions)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("%w: %s", errBeadNotFound, taskID)
-	}
-	if err != nil {
-		return fmt.Errorf("lock task %s for close: %w", taskID, err)
-	}
-	if status == store.StatusClosed {
-		return fmt.Errorf("%s is already closed", taskID)
-	}
-
-	closeMode := "standalone_verifier_cli"
-	evalState := "verified_pass"
-	verifierStatus := "pass"
-	if isOperator {
-		closeMode = "direct_local_operator"
-		evalState = "operator_eval"
-		verifierStatus = "not_run"
-	}
-	proofRaw, err := json.Marshal(map[string]any{
-		"task_id":         taskID,
-		"incarnation":     incarnation,
-		"close_mode":      closeMode,
-		"by":              strings.TrimSpace(by),
-		"reason":          reason,
-		"verifier_status": verifierStatus,
-	})
-	if err != nil {
-		return fmt.Errorf("encode close proof: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO qm_auth.close_proofs (
-			task_id, task_incarnation, close_mode, eval_state,
-			commit_pos, fence_term, verifier_status, proof_json
-		) VALUES ($1, $2, $3, $4, 0, 0, $5, $6)`,
-		taskID, incarnation, closeMode, evalState, verifierStatus, proofRaw); err != nil {
-		return fmt.Errorf("insert close proof for %s: %w", taskID, err)
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE qm_core.tasks
-		SET status = 'closed',
-			close_admissions = $2,
-			close_reason = $3,
-			closed_at = now(),
-			last_close_eval_state = $4,
-			updated_at = now()
-		WHERE id = $1`,
-		taskID, closeAdmissions+1, reason, evalState); err != nil {
-		return fmt.Errorf("close task %s: %w", taskID, err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit close task %s: %w", taskID, err)
-	}
-	return nil
 }
 
 // storeConvert round-trips JSON-aligned wire DTOs between package main and
