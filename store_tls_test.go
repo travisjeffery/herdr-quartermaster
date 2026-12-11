@@ -1022,3 +1022,63 @@ func TestStoreTLSLockSerializesCommands(t *testing.T) {
 		t.Errorf("lock file: %v", err)
 	}
 }
+
+func TestStoreTLSFileProblemsOnlyWhileEnabled(t *testing.T) {
+	paths := tlsTestPaths(t)
+	uid := os.Getuid()
+	now := time.Now().UTC()
+	ca, caPEM, keyPEM, err := createStoreTLSCA("qm-test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs := paths.CertsDir()
+	for name, data := range map[string][]byte{storeTLSCACertName: caPEM, storeTLSCAKeyName: keyPEM} {
+		if err := writeStorePrivateFile(filepath.Join(certs, name), data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A CRL that went stale a year after being signed.
+	stale, err := ca.signCRL(1, nil, now.Add(-400*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStorePrivateFile(filepath.Join(certs, storeTLSCRLName), stale); err != nil {
+		t.Fatal(err)
+	}
+	if got := storeTLSFileProblems(paths, uid, storeTLSState{}, now); len(got) != 0 {
+		t.Errorf("disabled remote hosts reported %q", got)
+	}
+	listen := []netip.Addr{netip.MustParseAddr("100.64.1.2")}
+	serverPEM, serverKeyPEM, err := ca.issueServer(listen, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{storeTLSServerCertName: serverPEM, storeTLSServerKeyName: serverKeyPEM} {
+		if err := writeStorePrivateFile(filepath.Join(certs, name), data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := now
+	enabled := storeTLSState{
+		Remote: &storeTLSRemote{Listen: []string{"100.64.1.2"}},
+		Certs:  []storeTLSIssued{{Host: "server", CN: "qm-host-server", Serial: "77", RevokedAt: &at}},
+	}
+	if got := strings.Join(storeTLSFileProblems(paths, uid, enabled, now), "; "); !strings.Contains(got, "CRL expired") {
+		t.Errorf("enabled with a stale CRL: %q", got)
+	}
+	fresh, err := ca.signCRL(2, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStorePrivateFile(filepath.Join(certs, storeTLSCRLName), fresh); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(storeTLSFileProblems(paths, uid, enabled, now), "; "); !strings.Contains(got, "missing from the CRL") {
+		t.Errorf("revocation missing from the CRL not reported: %q", got)
+	}
+	enabled.Remote.Listen = []string{"100.64.1.3"}
+	enabled.Certs = nil
+	if got := strings.Join(storeTLSFileProblems(paths, uid, enabled, now), "; "); !strings.Contains(got, "does not cover listen address 100.64.1.3") {
+		t.Errorf("server certificate not covering a listen address: %q", got)
+	}
+}

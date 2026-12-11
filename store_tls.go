@@ -1096,10 +1096,10 @@ func storeTLSEnable(e storeOpsEnv, pf storePathFlags, opts storeTLSEnableOptions
 	if err := writeStorePrivateFile(filepath.Join(certs, storeTLSServerCertName), serverPEM); err != nil {
 		return storeTLSEnableResult{}, err
 	}
-	if _, err := os.Lstat(filepath.Join(certs, storeTLSCRLName)); errors.Is(err, os.ErrNotExist) || !haveCA {
-		if err := c.writeCRL(ca, now); err != nil {
-			return storeTLSEnableResult{}, err
-		}
+	// Re-sign the CRL from the recorded revocations on every enable, so a
+	// CRL that aged while remote hosts were disabled never comes back stale.
+	if err := c.writeCRL(ca, now); err != nil {
+		return storeTLSEnableResult{}, err
 	}
 
 	addrs := make([]string, len(listen))
@@ -1697,6 +1697,11 @@ func storeTLSFileProblems(paths storePaths, uid int, st storeTLSState, now time.
 		}
 		return nil
 	}
+	if st.Remote == nil {
+		// Disabled: nothing listens, so an aging CRL is not a problem; the
+		// next enable re-signs it.
+		return nil
+	}
 	var out []string
 	if ca.Cert.NotAfter.Before(now.Add(storeTLSRenewWithin)) {
 		out = append(out, fmt.Sprintf("worker CA expires %s", ca.Cert.NotAfter.Format(time.DateOnly)))
@@ -1721,9 +1726,6 @@ func storeTLSFileProblems(paths storePaths, uid int, st storeTLSState, now time.
 				out = append(out, fmt.Sprintf("revoked certificate %s (%s) is missing from the CRL: run `quartermaster store tls refresh-crl`", c.Serial, c.CN))
 			}
 		}
-	}
-	if st.Remote == nil {
-		return out
 	}
 	raw, err := os.ReadFile(filepath.Join(paths.CertsDir(), storeTLSServerCertName))
 	if err != nil {
