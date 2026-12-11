@@ -163,7 +163,7 @@ func (r *digestRun) deliver() error {
 		return fmt.Errorf("delivery failed: %s", strings.Join(r.errs, "; "))
 	}
 	if len(renderCands) > 0 || outboxLedgerExists() {
-		return commitDigestRender(renderCands, r.cursor(), r.now)
+		return commitDigestRender(renderCands, digestRenderAnnounced(r.render), r.cursor(), r.now)
 	}
 	return nil
 }

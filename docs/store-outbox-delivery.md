@@ -54,20 +54,22 @@ Every pass that makes an external delivery (`outboxPass` in
    render (a concurrent pass got there first, or a held delivery was
    released), the pass records and delivers nothing and the caller
    re-renders, up to three times. If a pass that read its inputs later has
-   recorded other content for an item, re-rendering from the same inputs
-   would announce stale content, so the pass refuses outright and the caller
-   reports an error; the next run reads fresh inputs.
+   recorded other content for an item (before or after this pass read its
+   basis), re-rendering from the same inputs would announce stale content, so
+   the pass refuses outright and the caller reports an error; the next run
+   reads fresh inputs.
 2. **Receipt.** When delivery returns nil, one atomic save advances the ledger
    entries and delivery cursor and removes the pass's intents. On Postgres
    this is one transaction; on the legacy backend it is one file rename.
    Only intents still the pass's own count: one a newer pass superseded
    meanwhile is that pass's to settle. A pass never overwrites, or prunes
-   on a full render, an entry recorded by a pass newer than it.
+   on a full render, an entry recorded by a pass newer than it; its own
+   receipt is kept even when the clock stepped back past the previous record.
 
 | Delivery outcome | Intents | Next pass |
 | --- | --- | --- |
 | succeeded, receipt saved | removed with the ledger advance | `repeat` |
-| failed definitely (nothing was sent) | removed | announces again: a retry, not a duplicate |
+| failed definitely (nothing was sent) | removed (a held intent it replaced is put back) | announces again: a retry, not a duplicate |
 | failed with an unknown outcome | kept | `held` |
 | process died before the receipt saved | kept | `held` |
 | process died after the receipt saved | removed | `repeat` |
@@ -106,7 +108,11 @@ quartermaster outbox reconcile <channel> <item-id> --redeliver   # it did not: a
 ```
 
 `<channel>` is `desk`, `digest/stdout`, `digest/desktop` or `digest/slack`;
-`--redeliver` re-sends to that destination only.
+`--redeliver` re-sends to that destination only (when the receipted entry
+already has the held content, it is dropped too, so the next pass announces
+it). `outbox held` lists each delivery's effect ID; `--effect <prefix>`
+settles it only if it is still that delivery. An intent recorded less than 30
+seconds ago is refused, since a live pass may still be delivering it.
 
 Each reconciliation is journaled. Whether a notification reached the operator
 is the operator's call, so Layer 2 (the exec coordinator) is refused
@@ -229,13 +235,16 @@ outside the restored database; it is not part of this model.
 - **The digest file is not an external delivery.** `digest.md`, and a digest
   run with no notification or output target, records items as reported
   without an intent, as before.
-- **Desk delta cursor.** A desk delta's cursor stops before its first held
-  decision, so a reader resuming from it reads the decision again (held)
-  until it is settled, and in full once released; events after it come back
-  as reminders. Non-decision events (delegation results) are not ledger
-  items; a reader resumes them from its own cursor. `quartermaster desk
-  events`, a read-only view, lists decisions withheld when the ledger cannot
-  be read.
+- **Desk delta cursor.** A desk delta's cursor moves past a held decision,
+  so paging always progresses; a decision released for redelivery behind it
+  is announced again by the full desk view, not by a later delta.
+  Non-decision events (delegation results) are not ledger items; a reader
+  resumes them from its own cursor. `quartermaster desk events`, a read-only
+  view, lists decisions withheld when the ledger cannot be read.
+- **One held content per item.** An item holds at most one unconfirmed
+  delivery per destination. If a second delivery of other content is also
+  left unconfirmed and the item then changes back to the first content, that
+  first content may be announced once more.
 - **JSON carries the marker, not a redaction.** Desk and digest JSON keep a
   decision's full fields for `repeat`, `held` and `withheld` items, as they
   always did for repeats; `outbox_delta` says whether it is an announcement.
@@ -267,5 +276,6 @@ desk view, desk delta, digest (change lines, per-destination partial,
 unknown and definite failures, upgrade seeding, unreadable ledger), operator
 reconciliation, a qualified fixture destination's evidence, and concurrent
 passes (superseded receipts, a slower full render, stale content over a
-newer hold, a release after the render, a revert past a held delivery) are
+newer hold or record, a release after the render, a revert past a held
+delivery, a failed attempt over a held delivery, a backward clock step) are
 covered end to end.

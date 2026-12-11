@@ -298,7 +298,9 @@ func buildDeskReadDecisions(cfg Config, decisions []DeskEventItem, checker *PreS
 // pass (outbox_intent.go): delivery intents for the decisions it announces
 // in full are recorded before deliver runs, and the desk surface's outbox
 // ledger entries and delivery cursor only after deliver succeeds. Decisions
-// whose earlier delivery is unconfirmed come back held, never in full.
+// whose earlier delivery is unconfirmed come back held, never in full. The
+// cursor moves on regardless: a decision released for redelivery behind it is
+// announced again by the full desk view, not by a later delta.
 func deliverDeskDelta(cfg Config, after int64, limit int, checker *PreSurfaceChecker, now time.Time, deliver func(deskReadDoc) error) (deskReadDoc, error) {
 	if now.IsZero() {
 		now = time.Now()
@@ -312,7 +314,6 @@ func deliverDeskDelta(cfg Config, after int64, limit int, checker *PreSurfaceChe
 		if err != nil {
 			return deskReadDoc{}, err
 		}
-		holdDeskCursorBeforeHeld(&doc)
 		var decisions []deskDecisionView
 		for _, e := range doc.Events {
 			if e.Decision != nil {
@@ -330,27 +331,6 @@ func deliverDeskDelta(cfg Config, after int64, limit int, checker *PreSurfaceChe
 			return deskReadDoc{}, err
 		}
 		return doc, nil
-	}
-}
-
-// holdDeskCursorBeforeHeld keeps a delta's cursor from moving past its first
-// held decision, so a reader resuming from the cursor reads it again (held,
-// collapsed) until it is settled, and in full once it is released for
-// redelivery. Events after it are re-read as reminders, never re-announced.
-func holdDeskCursorBeforeHeld(doc *deskReadDoc) {
-	for i, e := range doc.Events {
-		if e.Decision == nil || e.Decision.OutboxDelta != OutboxDeltaHeld {
-			continue
-		}
-		next := doc.Since
-		for j := i - 1; j >= 0; j-- {
-			if doc.Events[j].Stamp < e.Stamp {
-				next = doc.Events[j].Stamp
-				break
-			}
-		}
-		doc.NextSince, doc.HasMore = next, true
-		return
 	}
 }
 

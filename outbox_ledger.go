@@ -1489,25 +1489,44 @@ func applyDeskPreSurfaceRecheck(events []DeskEventItem, decisions []deskDecision
 	return kept, resolved
 }
 
+// digestRenderAnnounced is the candidates d (classified for digest.md)
+// shows in full: active needs-you items new or changed, and the change lines
+// it still lists as changes.
+func digestRenderAnnounced(d Digest) map[string]bool {
+	out := map[string]bool{}
+	for _, it := range d.Sections[SecNeedsYou] {
+		if !it.Parked && outboxAnnounces(it.OutboxDelta) {
+			out[digestItemOutboxCandidate(it).ItemID] = true
+		}
+	}
+	for _, line := range d.Changes {
+		out[digestChangeOutboxCandidate(line).ItemID] = true
+	}
+	return out
+}
+
 // commitDigestRender records what digest.md reported on the digest's render
-// channel, once every requested destination succeeded. It is classified
-// against digestRenderView, so an item or change line any destination holds
-// keeps its earlier entry: the render channel, which seeds a destination's
-// channel the first time it is used, never lists an unconfirmed delivery as
-// reported.
-func commitDigestRender(candidates []OutboxCandidate, cursor string, now time.Time) error {
+// channel, once every requested destination succeeded: repeats advance, and
+// an item or change line is recorded as reported only when digest.md showed
+// it in full (announced) and no digest destination holds an intent for that
+// same content. The render channel, which seeds a destination's channel the
+// first time it is used, so never lists an unconfirmed delivery as reported.
+func commitDigestRender(candidates []OutboxCandidate, announced map[string]bool, cursor string, now time.Time) error {
 	now = outboxIntentTime(now)
 	return withOutboxLedgerLock(func() error {
 		l, err := loadOutboxLedger()
 		if err != nil {
 			return err
 		}
-		key := outboxIntentChannel(OutboxSurfaceDigest)
-		if held, ok := digestRenderView(l).Channels[key]; ok {
-			l.Channels[key] = held
+		heldSomewhere := map[string]bool{}
+		for _, cand := range candidates {
+			for _, ch := range outboxDeliveryChannels {
+				if in, ok := outboxIntentFor(l, ch, cand.ItemID); ok && outboxChannelMatches(ch, OutboxSurfaceDigest) && in.matches(cand) {
+					heldSomewhere[cand.ItemID] = true
+				}
+			}
 		}
-		applyOutboxCommit(&l, OutboxSurfaceDigest, candidates, func(string) bool { return true }, cursor, true, now)
-		delete(l.Channels, key) // the render channel holds no intents of its own
+		applyOutboxCommit(&l, OutboxSurfaceDigest, candidates, func(id string) bool { return announced[id] && !heldSomewhere[id] }, cursor, true, now)
 		return saveOutboxLedgerLocked(l)
 	})
 }

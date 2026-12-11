@@ -142,7 +142,7 @@ func TestDigestCrashAfterSlackNeverAnnouncesTwice(t *testing.T) {
 		if isOutboxEventID(h.ItemID) {
 			outcome = outboxReconcileDelivered
 		}
-		if _, err := reconcileOutboxIntent(h.Surface, h.ItemID, outcome, t0.Add(4*time.Hour)); err != nil {
+		if _, err := reconcileOutboxIntent(h.Surface, h.ItemID, outcome, "", t0.Add(4*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 	}

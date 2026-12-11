@@ -326,6 +326,9 @@ type outboxPassResult struct {
 	// Intents are the effects the pass announced; after a successful pass
 	// they are receipted, after an unknown outcome they are held.
 	Intents []OutboxIntent
+	// superseded are the held intents the pass's own replaced, restored if
+	// its delivery definitely failed: their outcome is still unknown.
+	superseded map[string]OutboxIntent
 }
 
 // run records the pass's intents, delivers, and then records the receipt
@@ -360,6 +363,12 @@ func (p outboxPass) runEffects(deliver func([]OutboxIntent) error) (outboxPassRe
 			return nil
 		}
 		for _, in := range intents {
+			if prior, ok := outboxIntentFor(l, p.Surface, in.ItemID); ok {
+				if res.superseded == nil {
+					res.superseded = map[string]OutboxIntent{}
+				}
+				res.superseded[in.ItemID] = prior
+			}
 			putOutboxIntent(&l, in, now)
 		}
 		return saveOutboxLedgerLocked(l)
@@ -372,7 +381,7 @@ func (p outboxPass) runEffects(deliver func([]OutboxIntent) error) (outboxPassRe
 		if errors.Is(derr, errOutboxDeliveryUnknown) {
 			return res, derr
 		}
-		if rerr := releaseOutboxIntents(p.Surface, res.Intents); rerr != nil {
+		if rerr := releaseOutboxIntents(p.Surface, res.Intents, res.superseded, now); rerr != nil {
 			return res, errors.Join(derr, fmt.Errorf("release outbox intents (left held): %w", rerr))
 		}
 		return res, derr
@@ -467,9 +476,11 @@ func (p outboxPass) classify(fresh OutboxLedger, now time.Time) ([]OutboxIntent,
 		// A classification reads only the item's entry and intent, so with
 		// both unchanged since the render the payload classified it as the
 		// ledger does now.
+		// A record newer than this pass's inputs means they are stale, whether
+		// it landed before the basis was read or after.
 		bs, fs := outboxItemStateOf(*p.Basis, p.Surface, cand.ItemID), outboxItemStateOf(fresh, p.Surface, cand.ItemID)
 		switch {
-		case !bs.sameAs(fs) && fs.newerThan(cand, now):
+		case fs.newerThan(cand, now):
 			superseded = append(superseded, cand.ItemID)
 		case !bs.sameAs(fs):
 			stale = append(stale, cand.ItemID)
@@ -597,11 +608,12 @@ func applyOutboxReceipts(l *OutboxLedger, surface string, held []OutboxIntent, g
 		if live, ok := outboxIntentFor(*l, surface, in.ItemID); !vouched || !ok || !live.sameRecord(in) {
 			continue
 		}
-		deleteOutboxIntent(l, surface, in.ItemID)
 		if !has {
+			releaseOutboxForRedelivery(l, in)
 			released++
 			continue
 		}
+		deleteOutboxIntent(l, surface, in.ItemID)
 		received++
 		recordOutboxIntentDelivered(l, in, now)
 	}
@@ -623,7 +635,11 @@ func recordOutboxIntentDelivered(l *OutboxLedger, in OutboxIntent, now time.Time
 	l.Channels[in.Surface] = ch
 }
 
-func releaseOutboxIntents(surface string, owned []OutboxIntent) error {
+// releaseOutboxIntents undoes a pass's intents after its delivery definitely
+// failed: each still its own is removed, or, where it had replaced a held
+// intent, that held intent is put back, since whether it arrived is still
+// unknown.
+func releaseOutboxIntents(surface string, owned []OutboxIntent, superseded map[string]OutboxIntent, now time.Time) error {
 	if len(owned) == 0 {
 		return nil
 	}
@@ -633,11 +649,30 @@ func releaseOutboxIntents(surface string, owned []OutboxIntent) error {
 			return err
 		}
 		l.normalize()
-		if len(removeOwnedOutboxIntents(&l, surface, owned)) == 0 {
+		removed := removeOwnedOutboxIntents(&l, surface, owned)
+		if len(removed) == 0 {
 			return nil
+		}
+		for id := range removed {
+			if prior, ok := superseded[id]; ok {
+				putOutboxIntent(&l, prior, now)
+			}
 		}
 		return saveOutboxLedgerLocked(l)
 	})
+}
+
+// releaseOutboxForRedelivery drops in's held intent so the next pass
+// announces its content in full: when the receipted entry already has that
+// content (a change back after an unconfirmed delivery of other content),
+// the entry goes too, or the next pass would read a reminder.
+func releaseOutboxForRedelivery(l *OutboxLedger, in OutboxIntent) {
+	deleteOutboxIntent(l, in.Surface, in.ItemID)
+	ch := l.Channels[in.Surface]
+	if e, ok := ch.Entries[in.ItemID]; ok && e.LastReportedStatus == in.Status && e.ContentHash == in.ContentHash {
+		delete(ch.Entries, in.ItemID)
+		l.Channels[in.Surface] = ch
+	}
 }
 
 // applyOutboxCommit advances surface's entries and delivery cursor in l.
@@ -665,17 +700,25 @@ func applyOutboxCommit(l *OutboxLedger, surface string, candidates []OutboxCandi
 			continue
 		}
 		active[cand.ItemID] = true
-		if e, ok := prev.Entries[cand.ItemID]; ok && e.LastReportedAt.After(now) {
-			continue // a newer pass's record stands
-		}
 		eval := evaluateOutboxCandidate(*l, surface, cand, now)
+		pe, hasPrev := prev.Entries[cand.ItemID]
+		newer := hasPrev && pe.LastReportedAt.After(now)
 		switch {
-		case eval.Delta == OutboxDeltaRepeat, outboxAnnounces(eval.Delta) && announced(cand.ItemID):
-			nextEntries[cand.ItemID] = eval.NextEntry
-		default:
-			if e, ok := prev.Entries[cand.ItemID]; ok {
-				nextEntries[cand.ItemID] = e
+		case outboxAnnounces(eval.Delta) && announced(cand.ItemID):
+			// This pass's own receipt: no newer pass announced the item, or
+			// its intent would have replaced this one. Kept even if the clock
+			// stepped back past the previous record.
+			e := eval.NextEntry
+			if newer {
+				e.FirstReportedAt, e.LastReportedAt = pe.LastReportedAt, pe.LastReportedAt
 			}
+			nextEntries[cand.ItemID] = e
+		case newer:
+			nextEntries[cand.ItemID] = pe // a newer pass's record stands
+		case eval.Delta == OutboxDeltaRepeat:
+			nextEntries[cand.ItemID] = eval.NextEntry
+		case hasPrev:
+			nextEntries[cand.ItemID] = pe
 		}
 	}
 	if replaceActive {
@@ -829,7 +872,7 @@ const (
 // reconcileOutboxIntent settles itemID's held delivery on surface. An event
 // (a digest change line) cannot be redelivered: it is recomputed only until
 // the digest's baseline moves, so it can only be confirmed.
-func reconcileOutboxIntent(surface, itemID, outcome string, now time.Time) (OutboxIntent, error) {
+func reconcileOutboxIntent(surface, itemID, outcome, effectPrefix string, now time.Time) (OutboxIntent, error) {
 	if !slices.Contains(outboxDeliveryChannels, surface) {
 		return OutboxIntent{}, fmt.Errorf("outbox reconcile: %q: want one of %s", surface, strings.Join(outboxDeliveryChannels, ", "))
 	}
@@ -854,10 +897,18 @@ func reconcileOutboxIntent(surface, itemID, outcome string, now time.Time) (Outb
 		if !ok {
 			return fmt.Errorf("outbox reconcile: no held delivery for %s on %s", itemID, surface)
 		}
+		if effectPrefix != "" && !strings.HasPrefix(in.EffectID(), effectPrefix) {
+			return fmt.Errorf("outbox reconcile: %s on %s is now effect %s, not %s: list it again with `quartermaster outbox held`", itemID, surface, in.EffectID()[:12], effectPrefix)
+		}
+		if now.Sub(in.RecordedAt) < outboxReceiptGrace {
+			return fmt.Errorf("outbox reconcile: %s on %s was recorded %s ago and may still be delivering; try again shortly", itemID, surface, now.Sub(in.RecordedAt).Round(time.Second))
+		}
 		got = in
-		deleteOutboxIntent(&l, surface, itemID)
 		if outcome == outboxReconcileDelivered {
+			deleteOutboxIntent(&l, surface, itemID)
 			recordOutboxIntentDelivered(&l, in, now)
+		} else {
+			releaseOutboxForRedelivery(&l, in)
 		}
 		return saveOutboxLedgerLocked(l)
 	})
@@ -872,12 +923,12 @@ func reconcileOutboxIntent(surface, itemID, outcome string, now time.Time) (Outb
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "outbox",
-		Usage: "held [--surface S] [--json] | reconcile <desk|digest/DEST> <item-id> --delivered|--redeliver",
+		Usage: "held [--surface S] [--json] | reconcile <desk|digest/DEST> <item-id> --delivered|--redeliver [--effect E]",
 		Run:   outboxCmd,
 	})
 }
 
-const outboxUsage = "usage: quartermaster outbox held [--surface desk|digest|digest/DEST] [--json]\n       quartermaster outbox reconcile <desk|digest/stdout|digest/desktop|digest/slack> <item-id> --delivered|--redeliver"
+const outboxUsage = "usage: quartermaster outbox held [--surface desk|digest|digest/DEST] [--json]\n       quartermaster outbox reconcile <desk|digest/stdout|digest/desktop|digest/slack> <item-id> --delivered|--redeliver [--effect E]"
 
 func outboxCmd(env commandEnv, args []string) error {
 	if len(args) == 0 {
@@ -923,14 +974,14 @@ func outboxHeldCmd(env commandEnv, args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(env.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "SURFACE\tITEM\tSINCE\tSTATUS")
+	fmt.Fprintln(tw, "SURFACE\tITEM\tEFFECT\tSINCE\tSTATUS")
 	for _, r := range held {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", r.Surface, r.ItemID, r.At.Format(time.RFC3339), oneLine(r.Status))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.Surface, r.ItemID, r.EffectID[:12], r.At.Format(time.RFC3339), oneLine(r.Status))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	_, err = io.WriteString(env.Stdout, "\nEach may or may not have reached its sink. Settle one with\n`quartermaster outbox reconcile <surface> <item> --delivered` (it arrived) or `--redeliver` (it did not).\n")
+	_, err = io.WriteString(env.Stdout, "\nEach may or may not have reached its sink. Settle one with\n`quartermaster outbox reconcile <surface> <item> --delivered` (it arrived) or `--redeliver` (it did not);\nadd `--effect <EFFECT>` to settle it only if it is still that delivery.\n")
 	return err
 }
 
@@ -939,6 +990,7 @@ func outboxReconcileCmd(env commandEnv, args []string) error {
 	fs.SetOutput(io.Discard)
 	delivered := fs.Bool("delivered", false, "the held delivery arrived")
 	redeliver := fs.Bool("redeliver", false, "the held delivery did not arrive; announce it again")
+	effect := fs.String("effect", "", "settle it only if its effect id starts with this")
 	// Flags may come before, between or after the positionals; after "--"
 	// everything is positional, so an item id may start with "-".
 	var pos []string
@@ -948,9 +1000,14 @@ func outboxReconcileCmd(env commandEnv, args []string) error {
 			break
 		}
 		if strings.HasPrefix(args[0], "-") {
-			if err := fs.Parse(args[:1]); err != nil {
+			n := 1
+			if (args[0] == "--effect" || args[0] == "-effect") && len(args) > 1 {
+				n = 2
+			}
+			if err := fs.Parse(args[:n]); err != nil {
 				return errors.New(outboxUsage)
 			}
+			args = args[n-1:]
 		} else {
 			pos = append(pos, args[0])
 		}
@@ -967,7 +1024,7 @@ func outboxReconcileCmd(env commandEnv, args []string) error {
 	if *redeliver {
 		outcome = outboxReconcileRedeliver
 	}
-	in, err := reconcileOutboxIntent(pos[0], pos[1], outcome, time.Time{})
+	in, err := reconcileOutboxIntent(pos[0], pos[1], outcome, *effect, time.Time{})
 	if err != nil {
 		return err
 	}
