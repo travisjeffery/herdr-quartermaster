@@ -47,6 +47,9 @@ type boardData struct {
 	// Layer2 are the questions the delegated background coordinator's own
 	// pi raised that wait on the operator (layer2decisions.go).
 	Layer2 []layer2Decision `json:"-"`
+	// Health is the pinned health strip's verdict (boardhealth.go);
+	// Applicable only in delegated mode.
+	Health boardHealth `json:"-"`
 }
 
 func boardCachePath() string { return filepath.Join(stateDir(), "board.json") }

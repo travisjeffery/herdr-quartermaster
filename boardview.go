@@ -16,6 +16,22 @@ func renderBoard(m *board, w, hgt int) string {
 	add := func(style, text string) { lines = append(lines, style+fit(text, w)+ansiReset) }
 
 	add(ansiBold, m.titleLine())
+	// The pinned health strip (boardhealth.go): under the title in every
+	// view, so a dead Layer 2 or an exhausted router is visible wherever
+	// the operator is standing.
+	if main, detail := m.data.Health.stripLines(); main != "" {
+		style := ansiDim
+		switch {
+		case m.data.Health.bad():
+			style = ansiRed + ansiBold
+		case detail != "":
+			style = ansiYellow
+		}
+		add(style, main)
+		if detail != "" {
+			add(style, detail)
+		}
+	}
 	if line := filterLine(m.filter); line != "" && m.view != viewGC && m.view != viewEvents && m.view != viewAnswer && m.view != viewQueue {
 		add(ansiCyan, line)
 	}
@@ -25,7 +41,7 @@ func renderBoard(m *board, w, hgt int) string {
 	// The bottom three lines: the selected bead's latest note, the status or
 	// question being asked, and the key hint.
 	rowOffset := len(lines)
-	body := hgt - len(lines) - 3
+	body := max(0, hgt-len(lines)-3)
 	switch m.view {
 	case viewHelp:
 		for i, l := range helpLinesFor(m.back) {
@@ -317,7 +333,7 @@ func (m *board) hintFor(w int) string {
 	if compact {
 		return "Q queue  A act  f ★rec  z snooze  N new  @ coord  ?"
 	}
-	return "Q queue  ↵ focus/start  space detail  A answer  f ★rec  z snooze  D role  E events  N new  @ coord  L layout  ? help"
+	return "Q queue  ↵ focus/start  space detail  A answer  f ★rec  z snooze  D role  E events  H health  N new  @ coord  L layout  ? help"
 }
 
 // agentGlyph is the agent column: working, idle or done, waiting on an
@@ -604,6 +620,8 @@ func helpLinesFor(v boardView) []string {
 		"  ; M       mark/unmark row                   *     toggle/clear section marks",
 		"  esc q     close pane, clear filter/marks, or quit",
 		"  r         refresh now    T    tidy view     E     live events / inbox view",
+		"  H         health: Layer 2 state, model and last error, stalled delegations,",
+		"            router quota and L8/L9 leases (R restart, n re-nudge stalled)",
 		"",
 		"  ↵         view native RPC history; otherwise focus/start (confirms; r picks role)",
 		"  V         read-only native history (including parked/stopped workers)",

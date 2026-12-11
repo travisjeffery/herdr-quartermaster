@@ -144,7 +144,7 @@ func desktopReasonFor(th Thread, cfg DesktopConfig) string {
 
 func isDesktopMilestoneReason(reason string) bool {
 	switch reason {
-	case "pr_merged", "pr_green", "pr_ready":
+	case "pr_merged", "pr_green", "pr_ready", desktopReasonDelegationStalled:
 		return true
 	default:
 		return false
@@ -427,14 +427,16 @@ func desktopReasonPriority(reason string) int {
 		return 1
 	case "blocked":
 		return 2
-	case "pr_ready":
+	case desktopReasonDelegationStalled:
 		return 3
-	case "pr_merged":
+	case "pr_ready":
 		return 4
-	case "pr_green":
+	case "pr_merged":
 		return 5
-	default:
+	case "pr_green":
 		return 6
+	default:
+		return 7
 	}
 }
 
@@ -491,6 +493,8 @@ func formatDesktopNotification(due []string, items map[string]desktopReceipt, cf
 			return "Quartermaster: PR ready to merge", r.Summary
 		case "pr_green":
 			return "Quartermaster: PR green, awaiting review", r.Summary
+		case desktopReasonDelegationStalled:
+			return "Quartermaster: delegation stalled", r.Summary
 		default:
 			return desktopTitle, desktopBody
 		}
@@ -525,6 +529,8 @@ func formatDesktopNotification(due []string, items map[string]desktopReceipt, cf
 		case r.Reason == "pr_green":
 			prCount++
 			lines = append(lines, "green "+r.Summary)
+		case r.Reason == desktopReasonDelegationStalled:
+			lines = append(lines, r.Summary)
 		}
 	}
 	if genericCount > 0 {
@@ -660,7 +666,9 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 		j.Items[id], active[id] = r, true
 	}
 	for _, m := range milestones {
-		if !cfg.allowsMilestone(m.Reason) {
+		// A stalled delegation has no [desktop] toggle of its own; the
+		// master switch above is its only gate, like a needs_me toast's.
+		if m.Reason != desktopReasonDelegationStalled && !cfg.allowsMilestone(m.Reason) {
 			continue
 		}
 		if _, exists := j.Items[m.Key]; exists {

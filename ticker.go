@@ -1047,6 +1047,30 @@ func prOwner(cfg Config, active []Bead, mine map[string][]PR) func(PR) string {
 
 func rank(g Group, id string) string { return fmt.Sprintf("%d-%s", int(g), id) }
 
+// deskHealthRow is the desk session's Herdr sidebar row while Layer 2 or
+// the router is in trouble, and only then: no row is published when
+// health is fine, so the badge lapses with its tokens once things
+// recover. The desk session gets no ordinary sidebar row; this badge is
+// the one exception, ranking just under the coordinator's.
+func deskHealthRow(cfg Config, h boardHealth, agents map[string]Agent) (sidebarRow, bool) {
+	badge := h.badge()
+	if badge == "" {
+		return sidebarRow{}, false
+	}
+	desk, ok := agents[cfg.deskName()]
+	if !ok || desk.PaneID == "" {
+		return sidebarRow{}, false
+	}
+	return sidebarRow{
+		Name: cfg.deskName(),
+		Pane: desk.PaneID,
+		Tokens: map[string]string{
+			"sh_rank":  "!desk",
+			"sh_state": badge,
+		},
+	}, true
+}
+
 // once runs one pass: sidebar rows, events, prompts to threads, a nudge to the
 // coordinator, and closing up beads that left the active set.
 func (t Ticker) once(st *TickerState) error {
@@ -1226,6 +1250,14 @@ func (t Ticker) once(st *TickerState) error {
 		}
 		st.Threads[id] = snap
 	}
+	// Delegated mode only: one health verdict for this pass drives the
+	// stall flip (and its single toast each, through the milestone list
+	// below) and the desk row's badge.
+	var health boardHealth
+	if t.cfg.delegated() {
+		health = computeBoardHealth(t.cfg, now, agents)
+		desktopMilestones = append(desktopMilestones, flipStalledDelegations(health.Stalled, now, t.log.Printf)...)
+	}
 	if err := reconcileInbox(alertThreads, t.beads.Show); err != nil {
 		t.log.Printf("inbox reconciliation: %v", err)
 	}
@@ -1238,6 +1270,9 @@ func (t Ticker) once(st *TickerState) error {
 		inbox, _ := readInbox()
 		tokens := map[string]string{"sh_rank": coordinatorRank, "sh_state": coordinatorLine(threads, len(inbox))}
 		rows = append(rows, sidebarRow{Name: t.cfg.CoordinatorName, Pane: coord.PaneID, Tokens: tokens})
+	}
+	if row, ok := deskHealthRow(t.cfg, health, agents); ok {
+		rows = append(rows, row)
 	}
 	// Set before leftActive clears departed panes, so a refresh can't bring
 	// their tokens back.
