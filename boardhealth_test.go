@@ -89,7 +89,7 @@ func TestBoardHealthLayer2States(t *testing.T) {
 
 	t.Run("a stalled running delegation stalls Layer 2", func(t *testing.T) {
 		in := healthInputs(now)
-		in.delegations = []Delegation{{ID: "dlg-aaaaaaaaaaaa", State: DelegationRunning, UpdatedAt: now.Add(-10 * time.Minute)}}
+		in.delegations = []Delegation{{ID: "dlg-example", State: DelegationRunning, UpdatedAt: now.Add(-10 * time.Minute)}}
 		h := buildBoardHealth(cfg, in, now)
 		if len(h.Stalled) != 1 || h.Layer2.State != layer2Stalled || !h.Layer2.Bad {
 			t.Fatalf("health = %+v stalled %+v", h.Layer2, h.Stalled)
@@ -423,7 +423,7 @@ func TestBoardHealthStripAndActions(t *testing.T) {
 			Model: "provider/model-x", LastError: "pi exited on its own", Bad: true,
 		},
 		Stalled: []stalledDelegation{{
-			Delegation: Delegation{ID: "dlg-aaaaaaaaaaaa", Bead: "bk-1", State: DelegationParked},
+			Delegation: Delegation{ID: "dlg-example", Bead: "bk-1", State: DelegationParked},
 			Reason:     "stalled: no progress for 9m", Flipped: true,
 		}},
 		Router: routerHealth{Applicable: true, Stale: true, Warnings: []string{"claude quota stale"}},
@@ -436,7 +436,7 @@ func TestBoardHealthStripAndActions(t *testing.T) {
 	for _, want := range []string{
 		"Layer 2 errored · provider/model-x", "1 stalled", "router stale",
 		"L8 1h30m left", "last error: pi exited on its own",
-		"dlg-aaaaaaaaaaaa (bk-1) stalled: no progress for 9m", "claude quota stale",
+		"dlg-example (bk-1) stalled: no progress for 9m", "claude quota stale",
 	} {
 		if !strings.Contains(screen, want) {
 			t.Errorf("strip missing %q:\n%s", want, screen)
@@ -463,7 +463,7 @@ func TestBoardHealthStripAndActions(t *testing.T) {
 	if len(cmds) != 1 {
 		t.Fatalf("n started %d cmds", len(cmds))
 	}
-	if dm, ok := cmds[0]().(doneMsg); !ok || dm.err != nil || len(renudged) != 1 || renudged[0] != "dlg-aaaaaaaaaaaa" {
+	if dm, ok := cmds[0]().(doneMsg); !ok || dm.err != nil || len(renudged) != 1 || renudged[0] != "dlg-example" {
 		t.Fatalf("re-nudge = %+v renudged %v", dm, renudged)
 	}
 
