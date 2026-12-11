@@ -609,6 +609,20 @@ func TestFileWitnessSeparateDeviceQualifies(t *testing.T) {
 	if ind := w.Independence(); !ind.Qualified() || !ind.SeparateDevice || ind.SameDeviceOverride {
 		t.Fatalf("separate-device independence = %+v, want qualified", ind)
 	}
+	// The opened inode must be on that mount too. A file-level mount from
+	// the protected device cannot inherit its parent directory's qualification.
+	fdata, err := os.CreateTemp(f.protected, "row")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fdata.Close()
+	fi, err := fdata.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWitnessFileInfo(w.logPath, fi); !errors.Is(err, ErrWitnessNotIndependent) {
+		t.Fatalf("foreign file device accepted: %v", err)
+	}
 }
 
 func TestFileWitnessConcurrentHandlesSerializeAppends(t *testing.T) {

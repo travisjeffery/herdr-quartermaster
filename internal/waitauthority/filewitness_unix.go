@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -39,6 +40,20 @@ func checkOwnedByUs(path string, fi fs.FileInfo) error {
 	}
 	if int(st.Uid) != os.Geteuid() {
 		return fmt.Errorf("%w: %s is owned by uid %d, not %d", ErrWitnessInsecure, path, st.Uid, os.Geteuid())
+	}
+	if fi.Mode().IsRegular() {
+		// A separate mount for the directory does not qualify a file bind-
+		// mounted from another device. Check the opened inode, not its name.
+		dev, err := pathDevice(filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		if uint64(st.Dev) != dev {
+			return fmt.Errorf("%w: witness file is not on its directory device", ErrWitnessNotIndependent)
+		}
+		if st.Nlink != 1 {
+			return fmt.Errorf("%w: witness file must have exactly one directory entry", ErrWitnessInsecure)
+		}
 	}
 	return nil
 }
