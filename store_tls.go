@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
@@ -865,6 +866,7 @@ type storeTLSContext struct {
 	uid    int
 	osUser string
 	state  storeTLSState
+	unlock func()
 }
 
 func openStoreTLSContext(e storeOpsEnv, pf storePathFlags) (storeTLSContext, error) {
@@ -894,10 +896,42 @@ func openStoreTLSContext(e storeOpsEnv, pf storePathFlags) (storeTLSContext, err
 	if err := ensureStorePrivateDir(c.paths.CertsDir(), c.uid); err != nil {
 		return c, fmt.Errorf("prepare %s: %w", c.paths.CertsDir(), err)
 	}
+	// One store tls command at a time: each reads tls.json, changes it and
+	// rebuilds the CRL and mappings from it, so two at once could lose an
+	// issued certificate or a revocation.
+	if c.unlock, err = lockStoreTLS(c.paths); err != nil {
+		return c, err
+	}
 	if c.state, _, err = loadStoreTLSState(c.paths); err != nil {
+		c.close()
 		return c, err
 	}
 	return c, nil
+}
+
+// close releases the store tls lock.
+func (c *storeTLSContext) close() {
+	if c.unlock != nil {
+		c.unlock()
+		c.unlock = nil
+	}
+}
+
+// lockStoreTLS takes an exclusive advisory lock on certs/tls.lock, waiting
+// for another store tls command to finish.
+func lockStoreTLS(paths storePaths) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(paths.CertsDir(), "tls.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open store tls lock: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("lock store tls state: %w", err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 // apply saves the state, renders and writes the managed config files, and
@@ -1013,6 +1047,7 @@ func storeTLSEnable(e storeOpsEnv, pf storePathFlags, opts storeTLSEnableOptions
 	if err != nil {
 		return storeTLSEnableResult{}, err
 	}
+	defer c.close()
 	now := e.Now().UTC()
 	certs := c.paths.CertsDir()
 
@@ -1169,6 +1204,7 @@ func storeTLSIssue(e storeOpsEnv, pf storePathFlags, o storeTLSIssueOptions, pol
 	if err != nil {
 		return storeTLSIssueResult{}, err
 	}
+	defer c.close()
 	if c.state.Remote == nil {
 		return storeTLSIssueResult{}, errors.New("remote worker hosts are not enabled: run `quartermaster store tls enable` first")
 	}
@@ -1325,6 +1361,7 @@ func storeTLSRevoke(e storeOpsEnv, pf storePathFlags, host, serial string, noRel
 	if err != nil {
 		return storeTLSRevokeResult{}, err
 	}
+	defer c.close()
 	ca, ok, err := loadStoreTLSCA(c.paths, c.uid)
 	if err != nil {
 		return storeTLSRevokeResult{}, err
@@ -1427,6 +1464,7 @@ func storeTLSRefreshCRL(e storeOpsEnv, pf storePathFlags, noReload bool, policy 
 	if err != nil {
 		return storeTLSRefreshResult{}, err
 	}
+	defer c.close()
 	ca, ok, err := loadStoreTLSCA(c.paths, c.uid)
 	if err != nil {
 		return storeTLSRefreshResult{}, err
@@ -1481,6 +1519,7 @@ func storeTLSDisable(e storeOpsEnv, pf storePathFlags, noReload bool, policy sto
 	if err != nil {
 		return storeTLSDisableResult{}, err
 	}
+	defer c.close()
 	c.state.Remote = nil
 	var res storeTLSDisableResult
 	if res.Reload, err = c.apply(e, policy, noReload); err != nil {

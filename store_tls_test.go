@@ -989,3 +989,36 @@ func mustBundleFor(t *testing.T, host string) string {
 	editBundleMeta(t, dir, func(b *storeTLSBundle) { b.Port = 1 })
 	return dir
 }
+
+func TestStoreTLSLockSerializesCommands(t *testing.T) {
+	paths := tlsTestPaths(t)
+	unlock, err := lockStoreTLS(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan struct{})
+	go func() {
+		second, err := lockStoreTLS(paths)
+		if err != nil {
+			t.Error(err)
+			close(got)
+			return
+		}
+		second()
+		close(got)
+	}()
+	select {
+	case <-got:
+		t.Fatal("second store tls command took the lock while the first held it")
+	case <-time.After(150 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second store tls command never got the lock")
+	}
+	if err := checkStorePrivateFile(filepath.Join(paths.CertsDir(), "tls.lock"), os.Getuid()); err != nil {
+		t.Errorf("lock file: %v", err)
+	}
+}
