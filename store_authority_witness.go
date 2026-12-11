@@ -133,7 +133,7 @@ func (rt *pgRuntime) openAuthority(ctx context.Context) (*pgAuthority, error) {
 	if !ok {
 		return nil, errAuthorityNotEnrolled
 	}
-	wit, err := waitauthority.OpenFileWitness(rt.witnessOptions(dir))
+	wit, err := waitauthority.OpenFileWitnessContext(ctx, rt.witnessOptions(dir))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errAuthorityStopped, err)
 	}
@@ -160,13 +160,16 @@ func (rt *pgRuntime) authority(ctx context.Context) (*pgAuthority, error) {
 	}
 	rt.authEngMu.Lock()
 	defer rt.authEngMu.Unlock()
-	if rt.authEng != nil {
-		return rt.authEng, nil
+	a := rt.authEng
+	if a == nil || a.witness.Dir() != authorityWitnessDir(os.Getenv) {
+		var err error
+		a, err = rt.openAuthority(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
-	a, err := rt.openAuthority(ctx)
-	if err != nil {
-		return nil, err
-	}
+	// Cache the handle, never its authorization to answer from current state.
+	rt.authEng = nil
 	// GateContinuity reads storage, witness, and clock under the storage
 	// owner's lock and, in the same transaction, latches STOPPED only for a
 	// positive storage mismatch (behind/ahead/diverged) with the enrolled

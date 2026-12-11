@@ -79,6 +79,11 @@ func (w *FileWitness) lockFile(ctx context.Context, exclusive bool) (func(), err
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, err := openNoFollow(w.lockPath, os.O_RDONLY, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrWitnessMissing

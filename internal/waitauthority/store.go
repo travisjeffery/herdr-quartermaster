@@ -259,7 +259,8 @@ func (m *MemoryStore) RunTx(_ context.Context, fn func(tx StoreTx) error) error 
 	defer m.mu.Unlock()
 
 	working := m.state.Clone()
-	tx := NewMemTx(working)
+	tx := NewSealingTx(working)
+	defer tx.Finish(false)
 	err := fn(tx)
 	m.totalProtectedLookups.Add(tx.lookups)
 	if err != nil {
@@ -267,7 +268,7 @@ func (m *MemoryStore) RunTx(_ context.Context, fn func(tx StoreTx) error) error 
 		return err
 	}
 	m.state = tx.state
-	return nil
+	return tx.Finish(true)
 }
 
 // MemTx implements StoreTx over a cloned working StateSnapshot.

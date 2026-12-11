@@ -483,7 +483,7 @@ func (s rejectReplayStore) RunTx(ctx context.Context, fn func(tx StoreTx) error)
 		if err := fn(tx); err != nil {
 			return err
 		}
-		if mt, ok := tx.(*MemTx); ok && len(mt.ReplayedCommits()) > 0 {
+		if mt, ok := tx.(interface{ ReplayedCommits() []WitnessCommitRecord }); ok && len(mt.ReplayedCommits()) > 0 {
 			return errors.New("replay rejected by storage")
 		}
 		return nil

@@ -108,7 +108,7 @@ func (e *Engine) CommitDirectClose(ctx context.Context, req DirectCloseRequest) 
 			return perr
 		}
 		m := tx.Meta()
-		if perr := e.checkTxBarrierAndFence(tx, m.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, m.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -192,7 +192,7 @@ func (e *Engine) RecordWitnessEnrollment(ctx context.Context, witnessID, actor s
 			return perr
 		}
 		m := tx.Meta()
-		if perr := e.checkTxBarrierAndFence(tx, m.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, m.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -241,7 +241,10 @@ func enrolledWitnessInAudit(audit []AuditEntry) string {
 // txEnrolledWitnessID reads the enrolled witness id from the working state
 // without cloning the snapshot when the transaction allows it.
 func txEnrolledWitnessID(tx StoreTx) string {
-	if mt, ok := tx.(*MemTx); ok {
+	switch mt := tx.(type) {
+	case *MemTx:
+		return enrolledWitnessInAudit(mt.state.Audit)
+	case *SealingTx:
 		return enrolledWitnessInAudit(mt.state.Audit)
 	}
 	return EnrolledWitnessID(tx.Snapshot())

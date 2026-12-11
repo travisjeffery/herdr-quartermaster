@@ -184,9 +184,13 @@ func (s *AuthorityStore) LoadSnapshot(ctx context.Context) (*waitauthority.State
 }
 
 // RunTx executes fn inside one serialized PostgreSQL transaction (see the type
-// documentation). Any error, including a failed round-trip check, rolls the
-// whole transaction back.
+// documentation). Pre-seal rejection rolls back. After sealing, only a
+// confirmed COMMIT may clear the independent pending marker.
 func (s *AuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority.StoreTx) error) error {
+	return s.runTx(ctx, fn, pgx.Tx.Commit)
+}
+
+func (s *AuthorityStore) runTx(ctx context.Context, fn func(waitauthority.StoreTx) error, commit func(pgx.Tx, context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -203,7 +207,15 @@ func (s *AuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority.Sto
 	if err != nil {
 		return err
 	}
-	mtx := waitauthority.NewMemTx(before.Clone())
+	mtx := waitauthority.NewSealingTx(before.Clone())
+	var storedRoot string
+	if err := tx.QueryRow(ctx, `SELECT state_root FROM qm_auth.installations WHERE installation_id=$1`, s.installationID).Scan(&storedRoot); err != nil {
+		return err
+	}
+	if storedRoot != mtx.PrevStateRoot() {
+		return fmt.Errorf("%w: saved authority root differs from normalized state", store.ErrCorrupt)
+	}
+	defer mtx.Finish(false)
 	var stagedSnap *waitauthority.StateSnapshot
 	mtx.SetPreSealHook(func(hookCtx context.Context, snap *waitauthority.StateSnapshot) error {
 		if snap.Equal(before) {
@@ -225,10 +237,10 @@ func (s *AuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority.Sto
 	if err := authFinalizeWorkingState(ctx, tx, s.installationID, before, stagedSnap, after, mtx.ReplayedCommits()); err != nil {
 		return err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := commit(tx, ctx); err != nil {
 		return fmt.Errorf("%w: commit authority tx: %v", store.ErrUnavailable, err)
 	}
-	return nil
+	return mtx.Finish(true)
 }
 
 func authFinalizeWorkingState(ctx context.Context, q authQuerier, installationID string, before, stagedSnap, after *waitauthority.StateSnapshot, replayed []waitauthority.WitnessCommitRecord) error {

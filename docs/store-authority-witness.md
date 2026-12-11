@@ -42,16 +42,24 @@ Each sealed commit runs in one PostgreSQL transaction as `qm_authority`:
    the task row.
 2. Stage the rows, advance `commit_pos`, write `qm_auth.commits`, and verify
    the round trip.
-3. Append the witness frame and `fsync` it. Concurrent appenders are
-   serialized by an `flock` on the witness lock file.
-4. `COMMIT`.
+3. Under exclusive `flock`, atomically write and sync a **pending** cursor in
+   `authority-witness.status`, anchored at the current position and root. Then
+   append the redo frame and `fsync` the log.
+4. `COMMIT` while still holding the witness lock. Only a successful database
+   reply allows the store to replace the cursor with a synced **confirmed**
+   cursor at the new frontier. Only then release the lock and acknowledge.
+
+A crash releases the lock, not the pending state. A fresh process that sees a
+pending cursor must enter STOPPED **even if both state roots match**. Only a
+verified, explicit higher-fence release can seal on that pending frontier.
+Missing, corrupt, or mismatched status never initializes a new cursor.
 
 | Failure | Result |
 | --- | --- |
 | Storage rejects the change before step 3 (row missing, stale incarnation, already closed, constraint) | Rollback. Nothing reaches the witness, and the installation stays ACTIVE. |
 | The witness rejects the record (gap, root mismatch, stale fence, clock rollback, foreign installation) | Rollback, and the installation latches STOPPED. |
-| The witness write or `fsync` fails | The outcome is uncertain. The witness handle is poisoned for the rest of the process, the storage transaction rolls back, and the installation latches STOPPED. The next process sees the witness one commit ahead and follows the restore path below. The commit is never admitted twice. |
-| `COMMIT` fails after the witness append | The installation latches STOPPED (`storage_commit_failed_after_tx`). |
+| The witness write or `fsync` fails | The outcome is uncertain. The witness handle is poisoned for the rest of the process, the storage transaction rolls back, and the installation latches STOPPED. The next process finds a pending cursor or a torn log and refuses authority writes. The commit is never admitted twice. |
+| `COMMIT` fails after the witness append | The independent pending cursor holds STOPPED even if PG cannot persist a barrier or the caller lost a successful COMMIT reply. |
 
 ## Witness log format and fail-closed reads
 
@@ -131,6 +139,7 @@ rollback. Writers also sample the clock under the lock.
 | --- | --- |
 | `verified` | Proceed, but only if the witness id equals the id sealed at enrollment. Otherwise refuse as not enrolled. |
 | `behind` / `ahead` / `diverged` (storage positively disagrees with the enrolled witness) | Latch STOPPED in the same transaction, then run `Engine.VerifyRestoreContinuity`. With gap-free witnessed redo, that replays the lost commits read/repair-only and records `continuity_proved`. Otherwise it records why continuity is unproven. Writes stay refused. |
+| `unconfirmed` | The witness has not confirmed the database commit. Latch STOPPED even at equal roots; require verified explicit release. |
 | `stopped` | A STOPPED barrier is already stored. Refuse. |
 | `foreign` (another installation or lineage, or a witness id other than the enrolled one) | Refuse without latching. |
 | `unavailable` (witness unreadable, clock unbounded or behind the witness, storage error) | Refuse without latching. |

@@ -190,13 +190,25 @@ func (e *Engine) checkBarrierActive(ctx context.Context) *ProtocolError {
 	return nil
 }
 
-func (e *Engine) checkTxBarrierAndFence(tx StoreTx, reqFenceTerm uint64, now time.Time) *ProtocolError {
+func (e *Engine) checkTxBarrierAndFence(ctx context.Context, tx StoreTx, reqFenceTerm uint64, now time.Time) *ProtocolError {
 	if e.forcedStopped.Load() {
 		return NewStoppedBarrierError()
 	}
 	m := tx.Meta()
 	if m.Barrier != BarrierActive {
 		return NewStoppedBarrierError()
+	}
+	if e.requireEnrollment {
+		// Even a cached handle must not serve an idempotent replay or an
+		// authoritative negative while another writer's COMMIT is uncertain.
+		id := txEnrolledWitnessID(tx)
+		if id == "" || witnessIdentity(e.witness) != id {
+			return NewStoppedBarrierError()
+		}
+		f, err := e.witness.ReadBarrier(ctx, m.InstallationID, m.HistoryLineage)
+		if err != nil || f.PendingConfirmation || !f.QuorumVerified || !f.NoConcurrentOldWriters || f.FrontierPos != m.CommitPos || f.FrontierStateRoot != tx.PrevStateRoot() || f.Epoch != m.Epoch || f.FenceTerm != m.FenceTerm {
+			return NewStoppedBarrierError()
+		}
 	}
 	if m.FenceTerm > 0 && reqFenceTerm != m.FenceTerm {
 		return NewError(CodeInvalidTransition, map[string]any{
@@ -253,7 +265,7 @@ func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Tim
 	}
 	newRoot := SHA256Digest(redoJSON)
 
-	att, err := e.witness.AppendCommit(ctx, WitnessCommitRecord{
+	att, err := e.appendSealed(ctx, tx, WitnessCommitRecord{
 		InstallationID:   m.InstallationID,
 		HistoryLineage:   m.HistoryLineage,
 		Epoch:            m.Epoch,
@@ -580,7 +592,7 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}
@@ -1027,7 +1039,7 @@ func (e *Engine) CommitHumanChoice(ctx context.Context, req CommitHumanChoiceReq
 		witnessSealed bool
 	)
 	txErr := e.store.RunTx(ctx, func(tx StoreTx) error {
-		if perr := e.checkTxBarrierAndFence(tx, req.FenceTerm, now); perr != nil {
+		if perr := e.checkTxBarrierAndFence(ctx, tx, req.FenceTerm, now); perr != nil {
 			outErr = perr
 			return perr
 		}

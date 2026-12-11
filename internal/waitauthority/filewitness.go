@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -45,7 +44,7 @@ import (
 // error. Nothing in this type truncates, re-anchors, or re-enrolls a log;
 // InitFileWitness refuses a directory that already holds one.
 type FileWitness struct {
-	mu        sync.Mutex
+	mu        chan struct{}
 	dir       string
 	logPath   string
 	lockPath  string
@@ -179,7 +178,8 @@ type fileWitnessState struct {
 	size          int64
 	// file identifies the log inode that was validated, so an append lands
 	// in exactly that file.
-	file fs.FileInfo
+	file    fs.FileInfo
+	pending bool
 }
 
 func (s *fileWitnessState) latestPos() uint64 {
@@ -337,6 +337,9 @@ func InitFileWitness(opts FileWitnessOptions, snap *StateSnapshot, now time.Time
 	if err := writeFileAtomic(dir, fileWitnessLogName, fileWitnessTmpName, buf); err != nil {
 		return nil, err
 	}
+	if err := w.saveStatus(&fileWitnessState{genesis: g}, false); err != nil {
+		return nil, err
+	}
 	w.witnessID = g.WitnessID
 	return w, nil
 }
@@ -345,6 +348,11 @@ func InitFileWitness(opts FileWitnessOptions, snap *StateSnapshot, now time.Time
 // validates the whole log. Missing, insecure, non-independent, torn, or
 // corrupt witnesses are errors.
 func OpenFileWitness(opts FileWitnessOptions) (*FileWitness, error) {
+	return OpenFileWitnessContext(context.Background(), opts)
+}
+
+// OpenFileWitnessContext observes the caller's deadline while waiting for a writer.
+func OpenFileWitnessContext(ctx context.Context, opts FileWitnessOptions) (*FileWitness, error) {
 	dir, err := cleanWitnessDir(opts.Dir)
 	if err != nil {
 		return nil, err
@@ -358,7 +366,7 @@ func OpenFileWitness(opts FileWitnessOptions) (*FileWitness, error) {
 		return nil, err
 	}
 	w := newFileWitness(opts, indep)
-	unlock, err := w.lockFile(context.Background(), false)
+	unlock, err := w.lockFile(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -373,6 +381,7 @@ func OpenFileWitness(opts FileWitnessOptions) (*FileWitness, error) {
 
 func newFileWitness(opts FileWitnessOptions, indep WitnessIndependence) *FileWitness {
 	return &FileWitness{
+		mu:       make(chan struct{}, 1),
 		dir:      opts.Dir,
 		logPath:  filepath.Join(opts.Dir, fileWitnessLogName),
 		lockPath: filepath.Join(opts.Dir, fileWitnessLockName),
@@ -405,23 +414,57 @@ func (w *FileWitness) Independence() WitnessIndependence { return w.indep }
 // and fsyncs before returning. Concurrent appenders (other processes included)
 // are serialized by an exclusive flock.
 func (w *FileWitness) AppendCommit(ctx context.Context, rec WitnessCommitRecord) (WitnessAttestation, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.poisoned != nil {
-		return WitnessAttestation{}, w.poisoned
-	}
-	unlock, err := w.lockFile(ctx, true)
+	att, finish, err := w.prepareCommit(ctx, rec, false)
 	if err != nil {
 		return WitnessAttestation{}, err
 	}
-	defer unlock()
+	return att, finish(true)
+}
+
+func (w *FileWitness) acquire(ctx context.Context, exclusive bool) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	select {
+	case w.mu <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if w.poisoned != nil {
+		err := w.poisoned
+		<-w.mu
+		return nil, err
+	}
+	unlock, err := w.lockFile(ctx, exclusive)
+	if err != nil {
+		<-w.mu
+		return nil, err
+	}
+	return func() { unlock(); <-w.mu }, nil
+}
+
+func (w *FileWitness) prepareCommit(ctx context.Context, rec WitnessCommitRecord, release bool) (_ WitnessAttestation, finish func(bool) error, _ error) {
+	unlock, err := w.acquire(ctx, true)
+	if err != nil {
+		return WitnessAttestation{}, nil, err
+	}
+	defer func() {
+		if finish == nil {
+			unlock()
+		}
+	}()
 	st, err := w.loadLocked()
 	if err != nil {
-		return WitnessAttestation{}, err
+		return WitnessAttestation{}, nil, err
+	}
+	if st.pending && !(release && rec.FenceTerm > st.fenceTerm) {
+		return WitnessAttestation{}, nil, ErrWitnessUncertain
 	}
 	rec.CommittedAt = normalizeStoredTime(rec.CommittedAt)
 	if err := st.validateNext(rec); err != nil {
-		return WitnessAttestation{}, fmt.Errorf("%w: %v", ErrWitnessRejected, err)
+		return WitnessAttestation{}, nil, fmt.Errorf("%w: %v", ErrWitnessRejected, err)
 	}
 	cp := rec
 	buf, _, err := encodeFileWitnessFrame(fileWitnessFrame{
@@ -431,18 +474,29 @@ func (w *FileWitness) AppendCommit(ctx context.Context, rec WitnessCommitRecord)
 		Commit:          &cp,
 	})
 	if err != nil {
-		return WitnessAttestation{}, err
+		return WitnessAttestation{}, nil, err
+	}
+	if err := w.saveStatus(st, true); err != nil {
+		return WitnessAttestation{}, nil, err
 	}
 	if err := w.appendDurable(buf, st); err != nil {
 		w.poisoned = fmt.Errorf("%w: %v", ErrWitnessUncertain, err)
-		return WitnessAttestation{}, w.poisoned
+		return WitnessAttestation{}, nil, w.poisoned
 	}
 	st.apply(rec)
 	st.size += int64(len(buf))
-	if w.shouldCompact(st) {
-		// The commit is already durable; a failed compaction leaves the
-		// uncompacted log in place and is retried on a later append.
-		_ = w.compactLocked(st, w.retain())
+	finish = func(committed bool) error {
+		defer unlock()
+		if !committed {
+			return nil
+		} // retain durable pending marker
+		if err := w.saveStatus(st, false); err != nil {
+			return fmt.Errorf("%w: confirm storage commit: %v", ErrWitnessUncertain, err)
+		}
+		if w.shouldCompact(st) {
+			_ = w.compactLocked(st, w.retain())
+		}
+		return nil
 	}
 	return WitnessAttestation{
 		CommitPos:      rec.CommitPos,
@@ -451,7 +505,7 @@ func (w *FileWitness) AppendCommit(ctx context.Context, rec WitnessCommitRecord)
 		FenceTerm:      rec.FenceTerm,
 		QuorumVerified: true,
 		CommittedAt:    rec.CommittedAt,
-	}, nil
+	}, finish, nil
 }
 
 // appendDurable writes buf at the end of the exact log inode st validated and
@@ -494,12 +548,7 @@ func (w *FileWitness) appendDurable(buf []byte, st *fileWitnessState) error {
 // peers, so QuorumVerified means "read from fsync'd storage under the witness
 // lock after full validation".
 func (w *FileWitness) ReadBarrier(ctx context.Context, installationID, historyLineage string) (WitnessFrontier, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.poisoned != nil {
-		return WitnessFrontier{}, w.poisoned
-	}
-	unlock, err := w.lockFile(ctx, false)
+	unlock, err := w.acquire(ctx, false)
 	if err != nil {
 		return WitnessFrontier{}, err
 	}
@@ -526,6 +575,7 @@ func (w *FileWitness) ReadBarrier(ctx context.Context, installationID, historyLi
 		FenceTerm:              st.fenceTerm,
 		FrontierPos:            st.latestPos(),
 		FrontierStateRoot:      st.latestRoot(),
+		PendingConfirmation:    st.pending,
 		CheckpointPos:          g.CheckpointPos,
 		CheckpointRoot:         g.CheckpointRoot,
 		CheckpointSnapshotJSON: append([]byte(nil), g.CheckpointSnapshotJSON...),
@@ -542,12 +592,7 @@ func (w *FileWitness) ReadBarrier(ctx context.Context, installationID, historyLi
 // retained window is dropped (storage restored to before the checkpoint then
 // fails closed).
 func (w *FileWitness) Compact(ctx context.Context, retain int) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.poisoned != nil {
-		return w.poisoned
-	}
-	unlock, err := w.lockFile(ctx, true)
+	unlock, err := w.acquire(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -555,6 +600,9 @@ func (w *FileWitness) Compact(ctx context.Context, retain int) error {
 	st, err := w.loadLocked()
 	if err != nil {
 		return err
+	}
+	if st.pending {
+		return ErrWitnessUncertain
 	}
 	return w.compactLocked(st, max(retain, 0))
 }
@@ -680,6 +728,9 @@ func (w *FileWitness) loadLocked() (*fileWitnessState, error) {
 		return nil, err
 	}
 	st.file = fi
+	if err := w.readStatus(st); err != nil {
+		return nil, err
+	}
 	if w.witnessID != "" && st.genesis.WitnessID != w.witnessID {
 		return nil, fmt.Errorf("%w: witness id changed from %s to %s", ErrWitnessForeign, w.witnessID, st.genesis.WitnessID)
 	}

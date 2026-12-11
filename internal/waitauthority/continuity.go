@@ -29,6 +29,7 @@ const (
 	// ContinuityUnavailable: storage, witness, or clock could not be read or
 	// validated (missing, torn, corrupt, insecure witness; unbounded clock).
 	ContinuityUnavailable ContinuityStatus = "unavailable"
+	ContinuityUnconfirmed ContinuityStatus = "unconfirmed" // DB commit outcome needs explicit release
 )
 
 // ContinuityResult is the read-only verified-frontier report consumed by
@@ -133,7 +134,7 @@ func (e *Engine) compareContinuity(ctx context.Context, latch bool) (ContinuityR
 			return nil
 		}
 		switch res.Status {
-		case ContinuityBehind, ContinuityAhead, ContinuityDiverged:
+		case ContinuityBehind, ContinuityAhead, ContinuityDiverged, ContinuityUnconfirmed:
 			m := tx.Meta()
 			m.Barrier = BarrierStopped
 			m.ContinuityProved = false
@@ -205,6 +206,8 @@ func classifyContinuity(snap *StateSnapshot, w Witness, f WitnessFrontier, ferr 
 		res.UncoveredFrom, res.UncoveredTo = m.CommitPos+1, f.FrontierPos
 	case res.StorageStateRoot != f.FrontierStateRoot:
 		res.Status, res.Reason = ContinuityDiverged, "state_root_mismatch_at_frontier"
+	case f.PendingConfirmation:
+		res.Status, res.Reason = ContinuityUnconfirmed, "witness_commit_unconfirmed"
 	default:
 		res.Status = ContinuityVerified
 	}

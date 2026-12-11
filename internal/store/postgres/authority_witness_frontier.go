@@ -36,7 +36,7 @@ func VerifyAuthorityFrontier(ctx context.Context, tx pgx.Tx, witnessDir string) 
 	if root != waitauthority.ComputeStateRoot(snap) {
 		return refuse(errors.New("stored authority root differs from normalized state"))
 	}
-	w, err := waitauthority.OpenFileWitness(waitauthority.FileWitnessOptions{Dir: witnessDir, ProtectedPaths: []string{pgdata}})
+	w, err := waitauthority.OpenFileWitnessContext(ctx, waitauthority.FileWitnessOptions{Dir: witnessDir, ProtectedPaths: []string{pgdata}})
 	if err != nil {
 		return refuse(err)
 	}
