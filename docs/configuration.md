@@ -383,6 +383,27 @@ Cutover is strictly non-destructive: `.beads/` and legacy state-dir JSON/JSONL f
 3. **Switch back to legacy** by setting `backend = "legacy"` in `[store]` (or temporarily overriding with `QUARTERMASTER_STORE=legacy` for a single command).
 4. **Restart legacy services** (`dolt sql-server` if stopped, then `quartermaster ticker start`). Running shim refresh removes `shims/bd` cleanly so worker panes invoke the legacy `bd` binary directly. Leave PGDATA intact for inspection.
 
+### Remote worker hosts over Tailnet TLS 1.3 (`store tls`)
+
+Off by default: the store listens on its Unix socket only. A remote worker host (see [Worker hosts](#worker-hosts)) can be given direct access to the store as the least-privileged `qm_worker` role, which can create and update open tasks, notes, labels, dependencies and memories but can never close a task, write `qm_auth` or take another role ([docs/design/worker-hosts.md §5.1](design/worker-hosts.md#51-the-postgres-store-direct-tailnet-mtls-with-the-proxy-as-fallback), RFC §2.4):
+
+```bash
+quartermaster store tls enable                    # Tailnet addresses from `tailscale ip`, or --listen 100.x.y.z; --server-name <magicdns-name>
+systemctl --user restart quartermaster-postgres.service   # once, to bind the Tailnet addresses
+quartermaster store tls issue --host server --out ~/server-store-bundle   # or --csr server.csr
+quartermaster store tls check                     # on the host, with the bundle at /run/qm-secrets/pg
+quartermaster store tls status
+quartermaster store tls revoke --host server      # CRL + pg_ident.conf + live sessions, other hosts untouched
+quartermaster store tls refresh-crl               # the CRL is valid for a year; doctor warns 30 days out
+quartermaster store tls disable                   # back to local-only (keeps the CA and certificate records)
+```
+
+- The store listens only on Tailnet addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`; never a wildcard), with `ssl = on` and `ssl_min_protocol_version = 'TLSv1.3'`.
+- `pg_hba.conf` gains exactly `hostssl <db> qm_worker <tailnet-range> cert clientcert=verify-full map=qm_hosts` ahead of the existing reject rules; every other TCP connection (other roles, other sources, plaintext, passwords) is rejected.
+- Each host's certificate has CN `qm-host-<name>`, which `pg_ident.conf`'s `qm_hosts` map turns into `qm_worker`. `issue` requires `[hosts.<name>] store_access = "tailnet-mtls"`.
+- The CA, server certificate, CRL and `tls.json` (the record of every issued certificate) live in `<config_dir>/pg/certs/` (0700, files 0600). `store init --force-config` keeps the remote sections; `store doctor` checks the certificates, the CRL and that the live server listens only where `store tls` put it.
+- `enable`, `issue`, `revoke`, `refresh-crl` and `disable` rewrite the managed `postgresql.conf`, `pg_hba.conf` and `pg_ident.conf` (as `store init --force-config` does) and reload the running store unless `--no-reload`.
+
 ## The autonomy dial
 
 **Advisory.** Workers hold their own credentials (`gh`, cloud roles), so quartermaster enforces the dial only in the commands it owns: `dispatch`, `resume`, `answer`, `stale --release`, the ticker's auto-close and launch modes. Everything else rests on the worker running the check, and `autonomy level` says so. A later phase moves side-effecting credentials into an executor that checks before it acts.
@@ -451,12 +472,15 @@ ram_gib = 15              # slots = 0 derives min(cores/4, (ram_gib-3)/4) = 3
 labels = ["go-heavy"]
 repos = { herdr-quartermaster = "~/src/herdr-quartermaster" }  # name -> path on the host
 runtime = "podman"        # podman (default) or docker; container = "qm-worker"
+# store_access = "bd-proxy"  # Postgres store: "bd-proxy" (default) or "tailnet-mtls" (quartermaster store tls)
 
 [repo_needs]              # host labels every bead in a repo needs
 infra = ["aws"]
 ```
 
-`quartermaster dispatch <bead> --host server` fetches the base branch in the host's clone (`ssh server.local podman exec -i qm-worker git -C ... fetch`), creates the worktree and starts the worker through `herdr --machine server`, and labels the bead `host:server`. Later dispatches and `focus` go to the host the label names; `--host` moves it. A host must be enabled, list the bead's repo (the default repo by its directory name) and carry every label the bead needs (`needs:<label>` labels and `repo_needs`); `--force` skips the label check. On a remote host the pane gets `BEADS_ACTOR` only: `bd` there is the shim to the desktop's database. Briefs for a remote agent that is not ready queue in `outbox/<host>/<agent>.md`. `quartermaster host list` prints the registry with each host's slots.
+`quartermaster dispatch <bead> --host server` fetches the base branch in the host's clone (`ssh server.local podman exec -i qm-worker git -C ... fetch`), creates the worktree and starts the worker through `herdr --machine server`, and labels the bead `host:server`. Later dispatches and `focus` go to the host the label names; `--host` moves it. A host must be enabled, list the bead's repo (the default repo by its directory name) and carry every label the bead needs (`needs:<label>` labels and `repo_needs`); `--force` skips the label check. On a remote host the pane gets `BEADS_ACTOR` only: `bd` there is the shim to the desktop's database. Briefs for a remote agent that is not ready queue in `outbox/<host>/<agent>.md`. `quartermaster host list` prints the registry with each host's slots and how it reaches the store (`store=socket` on local, `store=bd-proxy` or `store=tailnet-mtls` on remote hosts).
+
+`store_access` says how a remote host's workers reach tasks once `[store] backend = "postgres"`: `"bd-proxy"` (the default and the fallback) keeps the forced-command SSH proxy, re-targeted at the store's `bd` shim (`--bd ~/.local/state/quartermaster/bd-shims/bd` in the key's forced command); `"tailnet-mtls"` lets `quartermaster store tls issue` give the host a client certificate for direct Tailnet TLS 1.3 access as `qm_worker` (see [Remote worker hosts over Tailnet TLS 1.3](#remote-worker-hosts-over-tailnet-tls-13-store-tls)). `local` takes no `store_access`; it always uses the Unix socket.
 
 ## Feature-specific configuration guides
 

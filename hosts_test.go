@@ -46,6 +46,10 @@ func TestValidateHosts(t *testing.T) {
 		}, "absolute or ~/"},
 		{"bad name", func(c *Config) { c.Hosts["Server"] = serverHost() }, "host name"},
 		{"local with machine", func(c *Config) { c.Hosts["local"] = HostConfig{Machine: "x"} }, "local takes no machine"},
+		{"bd-proxy store access", func(c *Config) { h := c.Hosts["server"]; h.StoreAccess = "bd-proxy"; c.Hosts["server"] = h }, ""},
+		{"tailnet-mtls store access", func(c *Config) { h := c.Hosts["server"]; h.StoreAccess = "tailnet-mtls"; c.Hosts["server"] = h }, ""},
+		{"bad store access", func(c *Config) { h := c.Hosts["server"]; h.StoreAccess = "tcp"; c.Hosts["server"] = h }, "store_access"},
+		{"local with store access", func(c *Config) { c.Hosts["local"] = HostConfig{StoreAccess: "tailnet-mtls"} }, "local takes no store_access"},
 	} {
 		cfg := hostsConfig()
 		c.edit(&cfg)
@@ -122,6 +126,30 @@ func TestHostFor(t *testing.T) {
 	cfg.Hosts["local"] = HostConfig{Labels: []string{"go-heavy"}}
 	if _, err := cfg.hostFor(bead("repo:infra"), "", false); err == nil || !strings.Contains(err.Error(), "lacks label aws") {
 		t.Errorf("repo_needs on a labelled local: %v", err)
+	}
+}
+
+func TestHostStoreAccess(t *testing.T) {
+	off := false
+	cfg := hostsConfig()
+	cfg.Hosts["edge"] = HostConfig{Machine: "edge", SSH: "edge", StoreAccess: storeAccessTailnetMTLS}
+	cfg.Hosts["parked"] = HostConfig{Machine: "parked", SSH: "parked", StoreAccess: storeAccessTailnetMTLS, Enabled: &off}
+	for name, want := range map[string]string{"local": "", "server": storeAccessBDProxy, "edge": storeAccessTailnetMTLS, "parked": storeAccessTailnetMTLS} {
+		if got := cfg.storeAccess(name); got != want {
+			t.Errorf("storeAccess(%s) = %q, want %q", name, got, want)
+		}
+	}
+	if got := cfg.tailnetStoreHosts(); !slices.Equal(got, []string{"edge"}) {
+		t.Errorf("tailnetStoreHosts = %q, want only the enabled edge", got)
+	}
+	if got := storeHostCN("edge"); got != "qm-host-edge" {
+		t.Errorf("storeHostCN = %q", got)
+	}
+	list := hostList(cfg)
+	for _, want := range []string{"store=socket\n", "server     machine=server", "store=bd-proxy\n", "store=tailnet-mtls\n"} {
+		if !strings.Contains(list, want) {
+			t.Errorf("host list lacks %q:\n%s", want, list)
+		}
 	}
 }
 
