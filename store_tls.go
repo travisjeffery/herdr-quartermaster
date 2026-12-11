@@ -640,6 +640,10 @@ func storePSQL(ctx context.Context, bins storeBinaries, paths storePaths, sql st
 	return strings.TrimSpace(stdout), nil
 }
 
+// errStoreConfigRejected means the running server's own parse of the new
+// config files found errors, so they were not loaded.
+var errStoreConfigRejected = errors.New("the server would reject the new config, so it was not reloaded")
+
 type storeTLSReload struct {
 	Running           bool     `json:"running"`
 	Reloaded          bool     `json:"reloaded"`
@@ -682,7 +686,7 @@ SELECT string_agg(e, '; ') FROM (
 		return res, err
 	}
 	if bad != "" {
-		return res, fmt.Errorf("the server would reject the new config, so it was not reloaded: %s", bad)
+		return res, fmt.Errorf("%w: %s", errStoreConfigRejected, bad)
 	}
 	if _, err := storePSQL(ctx, bins, paths, `SELECT pg_reload_conf()`); err != nil {
 		return res, err
@@ -941,6 +945,12 @@ func (c *storeTLSContext) apply(e storeOpsEnv, policy storeTLSNetPolicy, noReloa
 	if err != nil {
 		return storeTLSReload{}, err
 	}
+	var previous []storeManagedConfig
+	for _, cfg := range cfgs {
+		if raw, err := os.ReadFile(cfg.Path); err == nil {
+			previous = append(previous, storeManagedConfig{Path: cfg.Path, Content: string(raw)})
+		}
+	}
 	if err := saveStoreTLSState(c.paths, c.state); err != nil {
 		return storeTLSReload{}, err
 	}
@@ -950,7 +960,16 @@ func (c *storeTLSContext) apply(e storeOpsEnv, policy storeTLSNetPolicy, noReloa
 	if noReload {
 		return storeTLSReload{ReloadSkippedHint: "not reloaded (--no-reload): run `systemctl --user reload " + storePostgresService + "`"}, nil
 	}
-	return reloadStore(e.Ctx, c.bins, c.paths)
+	res, err := reloadStore(e.Ctx, c.bins, c.paths)
+	if errors.Is(err, errStoreConfigRejected) {
+		// Put back the files the server is running on, so the next restart
+		// does not trip over ones it would refuse.
+		if _, rerr := writeManagedStoreConfigs(previous); rerr != nil {
+			return res, fmt.Errorf("%w; restoring the previous files also failed: %v", err, rerr)
+		}
+		return res, fmt.Errorf("%w; restored the previous postgresql.conf, pg_hba.conf and pg_ident.conf", err)
+	}
+	return res, err
 }
 
 func (c *storeTLSContext) writeCRL(ca storeTLSCA, now time.Time) error {
