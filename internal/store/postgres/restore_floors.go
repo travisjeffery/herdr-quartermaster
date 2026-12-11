@@ -39,9 +39,12 @@ func checkOperationalRestoreRows(ctx context.Context, tx pgx.Tx) error {
 			OR l.lease_json->>'resource' IS DISTINCT FROM l.resource
 			OR l.lease_json->>'state' IS DISTINCT FROM l.state
 			OR jsonb_typeof(l.lease_json->'fencing') IS DISTINCT FROM 'number'
-			OR NOT ((l.lease_json->>'fencing')::bigint BETWEEN 1 AND l.fencing)))
-		OR EXISTS (SELECT FROM qm_core.resource_lease_events e
-			WHERE e.resource = l.resource AND e.fencing > l.fencing))`).Scan(&inconsistent)
+			OR CASE WHEN (l.lease_json->>'fencing') ~ '^[1-9][0-9]{0,18}$'
+				THEN (l.lease_json->>'fencing')::numeric > l.fencing ELSE true END))
+		OR EXISTS (SELECT FROM qm_core.resource_lease_events e WHERE e.resource = l.resource AND (
+			e.fencing > l.fencing OR e.payload_json->'fencing' IS DISTINCT FROM to_jsonb(e.fencing)
+			OR e.payload_json->>'event' IS DISTINCT FROM e.event OR e.payload_json->>'resource' IS DISTINCT FROM e.resource
+			OR e.payload_json->>'lease' IS DISTINCT FROM e.lease_id)))`).Scan(&inconsistent)
 	if err != nil {
 		return fmt.Errorf("inspect recovered lease counters: %w", err)
 	}
@@ -58,7 +61,7 @@ func checkOperationalRestoreRows(ctx context.Context, tx pgx.Tx) error {
 		SELECT FROM qm_core.idempotency_keys k
 		WHERE k.family = 'lease' AND NOT EXISTS (
 			SELECT FROM qm_core.resource_leases l
-			WHERE l.resource = k.result_json->>'resource' AND l.lease_id = k.result_json->>'id'
+			WHERE l.state = 'held' AND l.resource = k.result_json->>'resource' AND l.lease_id = k.result_json->>'id'
 			AND l.lease_json->'fencing' = k.result_json->'fencing')
 		AND NOT COALESCE((SELECT e.payload_json->>'event' IN ('released','expired')
 			AND e.resource = k.result_json->>'resource' AND e.payload_json->'fencing' = k.result_json->'fencing'

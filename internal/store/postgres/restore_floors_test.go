@@ -91,6 +91,14 @@ func TestOperationalFloorRefusalsDoNotMutate(t *testing.T) {
 		"exhausted counter": `UPDATE qm_core.resource_leases SET fencing = 9223372036854775806`,
 		"encoded counter above row": `UPDATE qm_core.resource_leases SET lease_id = 'a', state = 'held',
 			lease_json = '{"id":"a","state":"held","resource":"resource","fencing":5}'`,
+		"malformed token": `UPDATE qm_core.resource_leases SET lease_id = 'a', state = 'held',
+			lease_json = '{"id":"a","state":"held","resource":"resource","fencing":"bad"}'`,
+		"terminal row missing terminal event": `UPDATE qm_core.resource_leases SET lease_id = 'a', state = 'expired',
+			lease_json = '{"id":"a","state":"expired","resource":"resource","fencing":4}';
+			INSERT INTO qm_core.idempotency_keys (family,client_key,request_digest,state,result_json)
+			VALUES ('lease','k','synthetic','done','{"id":"a","resource":"resource","fencing":4,"state":"held"}')`,
+		"divergent event payload": `INSERT INTO qm_core.resource_lease_events(resource,event,lease_id,fencing,payload_json)
+			VALUES ('resource','expired','a',4,'{"resource":"different","event":"expired","lease":"a","fencing":4}')`,
 		"history above counter": `INSERT INTO qm_core.resource_lease_events(resource,event,fencing) VALUES ('resource','acquired',5)`,
 	} {
 		t.Run(name, func(t *testing.T) {
