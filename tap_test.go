@@ -62,9 +62,29 @@ func tapFormRequest(s *tapServer, method, token string, form url.Values, remoteA
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
+	if method == http.MethodPost {
+		req.Header.Set("Origin", tapTestSameOrigin(s))
+	}
 	req.RemoteAddr = remoteAddr
 	s.handler().ServeHTTP(rec, req)
 	return rec.Code, rec.Body.String()
+}
+
+// tapTestBoundIP is the tailnet address a test server is taken to listen on
+// when a test never set one: the synthetic self address of the init above,
+// so a peer on it was already refused as the host itself.
+const tapTestBoundIP = "100.64.0.10"
+
+// tapTestSameOrigin is the Origin a browser sends when it posts a form from
+// a page s served: the first of s's own origins (tapbrowserguard.go). A test
+// server built with newTapServer never bound a listener and so has no origin
+// of its own; it gets the one startTapServer would have given it, on
+// tapTestBoundIP. Tests of the guard itself set literal headers instead.
+func tapTestSameOrigin(s *tapServer) string {
+	if s.base == "" && s.boundIP == nil {
+		s.boundIP = net.ParseIP(tapTestBoundIP)
+	}
+	return s.tapBrowserOrigins()[0]
 }
 
 func tapTokenFor(t *testing.T, s *tapServer, p ApprovalPrompt, choice string) string {
@@ -193,6 +213,9 @@ func TestTapURLsUseMagicDNSNameWithIPFallback(t *testing.T) {
 // The host is not part of a tap link's signature: a link minted on the
 // tailnet address before links named the MagicDNS host still reviews and
 // answers, and so does one on the name, whichever host the request carries.
+// The answer is posted from the confirm page it was reviewed on, so it
+// carries that page's origin: a listener bound on the tailnet address with
+// the MagicDNS name as its base owns both.
 func TestTapLinkWorksOnNameAndIPHost(t *testing.T) {
 	bash := screen(t, "claude-bash-4.txt")
 	p, _ := parsePrompt(bash)
@@ -206,6 +229,7 @@ func TestTapLinkWorksOnNameAndIPHost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakePane{screens: []string{bash, screen(t, "claude-idle.txt")}}
 			s := testTapServer(t, f, "iphone181")
+			s.base, s.boundIP = nameBase, net.ParseIP(tapTestIP)
 			links, err := mintTapLinks(s.secret, tc.minted, "backend-ab12", p, time.Now())
 			if err != nil {
 				t.Fatal(err)
@@ -217,6 +241,9 @@ func TestTapLinkWorksOnNameAndIPHost(t *testing.T) {
 			path := strings.TrimPrefix(link, tc.minted)
 			do := func(method, base string) (int, string) {
 				req := httptest.NewRequest(method, base+path, nil)
+				if method == http.MethodPost {
+					req.Header.Set("Origin", base)
+				}
 				req.RemoteAddr = tapPhoneAddr
 				rec := httptest.NewRecorder()
 				s.handler().ServeHTTP(rec, req)

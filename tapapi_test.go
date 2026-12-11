@@ -1766,7 +1766,7 @@ func TestTapV1LegacyRoutesRemainUntouched(t *testing.T) {
 	if recGet.Code != http.StatusOK || !strings.Contains(recGet.Body.String(), "Answer 1.") {
 		t.Fatalf("GET /tap/<tok> = %d %s", recGet.Code, recGet.Body.String())
 	}
-	recPost := v1Request(s, http.MethodPost, "/tap/"+tok, testV1PeerAddr, nil)
+	recPost := v1Request(s, http.MethodPost, "/tap/"+tok, testV1PeerAddr, map[string]string{"Origin": tapTestSameOrigin(s)})
 	if recPost.Code != http.StatusOK {
 		t.Fatalf("POST /tap/<tok> = %d %s", recPost.Code, recPost.Body.String())
 	}

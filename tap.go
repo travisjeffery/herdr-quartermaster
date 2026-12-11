@@ -713,17 +713,19 @@ func newTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv) (*tap
 
 func (s *tapServer) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/tap/", s.handleTap)
-	mux.HandleFunc("/tap-links", s.handleTapLinks)
-	mux.HandleFunc("/tap-links/", s.handleTapLinks)
-	mux.HandleFunc("/inbox", s.handleInbox)
-	mux.HandleFunc("/inbox.json", s.handleInboxJSON)
-	mux.HandleFunc("/inbox/plan/", s.handleInboxPlan)
-	mux.HandleFunc("/inbox/distill/", s.handleInboxDistill)
-	mux.HandleFunc("/events", s.handleEvents)
+	// Every legacy route a browser may display denies framing
+	// (tapbrowserguard.go); /v1/* is the non-browser qmp/1 protocol.
+	mux.HandleFunc("/tap/", tapDenyFraming(s.handleTap))
+	mux.HandleFunc("/tap-links", tapDenyFraming(s.handleTapLinks))
+	mux.HandleFunc("/tap-links/", tapDenyFraming(s.handleTapLinks))
+	mux.HandleFunc("/inbox", tapDenyFraming(s.handleInbox))
+	mux.HandleFunc("/inbox.json", tapDenyFraming(s.handleInboxJSON))
+	mux.HandleFunc("/inbox/plan/", tapDenyFraming(s.handleInboxPlan))
+	mux.HandleFunc("/inbox/distill/", tapDenyFraming(s.handleInboxDistill))
+	mux.HandleFunc("/events", tapDenyFraming(s.handleEvents))
 	mux.HandleFunc("/v1", s.handleV1)
 	mux.HandleFunc("/v1/", s.handleV1)
-	mux.HandleFunc("/", s.handleRoot)
+	mux.HandleFunc("/", tapDenyFraming(s.handleRoot))
 	return mux
 }
 
@@ -874,6 +876,10 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 			s.confirm(w, claims, ident)
 		}
 	case http.MethodPost:
+		// Same-origin before the form is read or the nonce spent.
+		if !s.requireSameOriginPost(w, r, claims.Bead) {
+			return
+		}
 		s.answer(w, r, claims, ident)
 	default:
 		s.refuse(w, http.StatusMethodNotAllowed, claims.Bead, "taps are GET to review, POST to answer")

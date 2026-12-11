@@ -24,6 +24,9 @@ func inboxRequest(s *tapServer, method, path, body, remoteAddr string) *httptest
 	} else {
 		r = httptest.NewRequest(method, path, nil)
 	}
+	if method == http.MethodPost {
+		r.Header.Set("Origin", tapTestSameOrigin(s))
+	}
 	r.RemoteAddr = remoteAddr
 	rec := httptest.NewRecorder()
 	s.handler().ServeHTTP(rec, r)
