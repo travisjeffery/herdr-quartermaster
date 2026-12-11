@@ -120,6 +120,10 @@ type ReopenOptions struct {
 type Reopener struct {
 	db   *DB
 	opts ReopenOptions
+	// afterReleaseCommit, when set (tests only), runs after the release
+	// commits and before the nonce window is finished; an error stands in
+	// for a crash between the two.
+	afterReleaseCommit func() error
 }
 
 // NewReopener returns a Reopener over db, which must be a cluster admin
@@ -903,6 +907,11 @@ func (r *Reopener) Release(ctx context.Context, barrierID string) (ReleaseReport
 	// Only a transaction *after* the writer release committed can observe a
 	// safe upper endpoint for the nonce window. Until then no overlapping
 	// token can be spent, even across a slow COMMIT or process crash.
+	if r.afterReleaseCommit != nil && !alreadyDone {
+		if err := r.afterReleaseCommit(); err != nil {
+			return rep, err
+		}
+	}
 	rep, err = r.finishTapWindow(ctx, rep)
 	if err != nil {
 		return rep, fmt.Errorf("writer barrier committed; nonce exclusion remains fail-closed: %w", err)

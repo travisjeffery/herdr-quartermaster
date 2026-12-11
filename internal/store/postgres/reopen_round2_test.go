@@ -217,18 +217,59 @@ func TestReopenSlowReleaseCoversNonceWindow(t *testing.T) {
 		t.Fatalf("a token minted during the slow release must be refused: spent=%v err=%v", spent, err)
 	}
 
-	// Before the window is finalized every token that could overlap is refused.
-	if _, err := x.dstAdmin.Pool().Exec(ctx, `UPDATE qm_core.tap_nonce_windows SET window_end = NULL`); err != nil {
+	// Liveness: a token minted after the window ends is accepted once.
+	after := rel.TapWindow.End.Add(reopenTestTapTTL + time.Minute)
+	if spent, err := ops.ConsumeTapNonce(ctx, "minted-after-slow-window", after, time.Now()); err != nil || spent {
+		t.Fatalf("a token minted after the window must be accepted: spent=%v err=%v", spent, err)
+	}
+}
+
+// A crash between the release commit and finishing the nonce window leaves
+// the window open-ended: writers are back but every token that could
+// overlap is refused. Re-running release finishes it.
+func TestReopenInterruptedReleaseFinishesNonceWindow(t *testing.T) {
+	t.Parallel()
+	x := newFencedFrontierRestore(t)
+	ctx := reopenCtx(t)
+	r := newTestReopener(t, x.dstAdmin, x.journal)
+	r.afterReleaseCommit = func() error { return errors.New("synthetic crash after commit") }
+	if _, err := r.Verify(ctx); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if _, err := r.Release(ctx, x.barrierID); err == nil {
+		t.Fatal("the interrupted release must report the crash")
+	}
+	var pending bool
+	var end *time.Time
+	if err := x.dstAdmin.Pool().QueryRow(ctx, `SELECT (b.release_report->'tap_window'->>'pending')::boolean, w.window_end
+		FROM qm_core.restore_barriers b JOIN qm_core.tap_nonce_windows w ON w.barrier_id = b.id WHERE b.id = $1`, x.barrierID).Scan(&pending, &end); err != nil {
 		t.Fatal(err)
 	}
-	far := time.Now().Add(24 * time.Hour)
-	if spent, err := ops.ConsumeTapNonce(ctx, "pending-window", far, time.Now()); err != nil || !spent {
-		t.Fatalf("a pending window must refuse every later token: spent=%v err=%v", spent, err)
+	if !pending || end != nil {
+		t.Fatalf("interrupted window: pending=%v end=%v", pending, end)
 	}
-	// Re-running release finalizes it again, never earlier than before.
+	app := x.dst.openRole(t, RoleApp) // the release itself committed
+	ops := NewOpsStore(app, OperationalOptions{})
+	far := time.Now().Add(24 * time.Hour)
+	if spent, err := ops.ConsumeTapNonce(ctx, "while-pending", far, time.Now()); err != nil || !spent {
+		t.Fatalf("an unfinished window must refuse every later token: spent=%v err=%v", spent, err)
+	}
+	before := time.Now().UTC()
+	r.afterReleaseCommit = nil
+	rel, err := r.Release(ctx, x.barrierID)
+	if err != nil || rel.TapWindow.Pending || rel.TapWindow.End.Before(before) {
+		t.Fatalf("finished window %+v (want end after %s): %v", rel.TapWindow, before, err)
+	}
 	again, err := r.Release(ctx, x.barrierID)
-	if err != nil || again.TapWindow.Pending || again.TapWindow.End.Before(rel.TapWindow.End) {
-		t.Fatalf("re-finalized window %+v (was %+v): %v", again.TapWindow, rel.TapWindow, err)
+	if err != nil || !again.TapWindow.End.Equal(rel.TapWindow.End) {
+		t.Fatalf("a finished window must not move: %+v vs %+v (%v)", again.TapWindow, rel.TapWindow, err)
+	}
+	after := rel.TapWindow.End.Add(reopenTestTapTTL + time.Minute)
+	if spent, err := ops.ConsumeTapNonce(ctx, "minted-after-finished-window", after, time.Now()); err != nil || spent {
+		t.Fatalf("a token minted after the finished window must be accepted: spent=%v err=%v", spent, err)
+	}
+	if spent, err := ops.ConsumeTapNonce(ctx, "minted-after-finished-window", after, time.Now()); err != nil || !spent {
+		t.Fatalf("its replay must be refused: spent=%v err=%v", spent, err)
 	}
 }
 
@@ -370,8 +411,8 @@ func TestReopenPhysicalRecoveryInheritsSourceFence(t *testing.T) {
 	dst.openRole(t, RoleApp)
 }
 
-// A restriction imposed on the target independently of the source fence is
-// kept: an extra zero cap refuses release, a narrower cap survives it.
+// A narrower connection limit imposed on the target independently of the
+// source fence survives release.
 func TestReopenTargetRestrictionsSurviveRelease(t *testing.T) {
 	t.Parallel()
 	x := newFencedFrontierRestoreWith(t, func(admin *DB, db string) {
@@ -390,5 +431,40 @@ func TestReopenTargetRestrictionsSurviveRelease(t *testing.T) {
 	var limit int32
 	if err := x.dstAdmin.Pool().QueryRow(ctx, `SELECT datconnlimit FROM pg_database WHERE datname = current_database()`).Scan(&limit); err != nil || limit != 3 {
 		t.Fatalf("narrower target policy not kept: %d %v", limit, err)
+	}
+}
+
+// A zero connection limit set on the target after the restore is a
+// restriction of its own, not the source fence: release refuses and rolls
+// back, writers stay out, and the frontier is not consumed.
+func TestReopenTargetZeroCapRefusesRelease(t *testing.T) {
+	t.Parallel()
+	x := newFencedFrontierRestoreWith(t, func(admin *DB, db string) {
+		if _, err := admin.Pool().Exec(context.Background(), `ALTER DATABASE `+pgx.Identifier{db}.Sanitize()+` CONNECTION LIMIT 0`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	ctx := reopenCtx(t)
+	r := newTestReopener(t, x.dstAdmin, x.journal)
+	if _, err := r.Verify(ctx); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	epoch := eventEpoch(t, x.dstAdmin)
+	if _, err := r.Release(ctx, x.barrierID); !errors.Is(err, ErrReopenRefused) {
+		t.Fatalf("a target zero cap must refuse release, got %v", err)
+	}
+	if got := eventEpoch(t, x.dstAdmin); got != epoch {
+		t.Fatalf("a refused release rotated the epoch: %s -> %s", epoch, got)
+	}
+	_, err := openRoleErr(ctx, x.dst, RoleApp)
+	requireBarrierRefusal(t, err, GateBarrierOpen)
+	entries, err := x.journal.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Kind == JournalReleaseIntent || e.Kind == JournalReleased {
+			t.Fatalf("a refused release consumed the frontier: %+v", e)
+		}
 	}
 }
