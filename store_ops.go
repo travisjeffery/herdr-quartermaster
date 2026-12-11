@@ -86,7 +86,7 @@ var (
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "store",
-		Usage: "init|doctor|backup|restore-verify|import|export-legacy|install|uninstall|serve ...   manage the dedicated PostgreSQL store (quartermaster store help)",
+		Usage: "init|doctor|backup|restore-verify|import|export-legacy|install|uninstall|serve|tls ...   manage the dedicated PostgreSQL store (quartermaster store help)",
 		Run:   func(env commandEnv, args []string) error { return storeCmd(liveStoreOpsEnv(env), args) },
 	})
 }
@@ -106,8 +106,11 @@ const storeUsage = `usage:
   quartermaster store install [options] [--no-start] [--json]
   quartermaster store uninstall [options] [--json]
   quartermaster store serve [options] [--postgres-bin PATH]
+  quartermaster store tls enable|issue|revoke|refresh-crl|disable|status|check ...
 
 Operate Quartermaster's dedicated fsync=on PostgreSQL store.
+store tls adds optional remote worker hosts over Tailnet TLS 1.3 with
+per-host client certificates (quartermaster store tls help).
 
 Common options:
   --data-dir DIR      root directory for versioned PGDATA and backups
@@ -124,11 +127,15 @@ Safety invariants:
   - Fails closed if fsync != on, synchronous_commit not in (on, remote_write, remote_apply),
     full_page_writes != on, data_checksums != on, or server_version_num < 160000.
   - Never connects over TCP or ambient PGHOST/PGPORT, and refuses foreign or unmarked clusters.
+  - Listens on TCP only when store tls enable names Tailnet addresses, and then only
+    for qm_worker with a client certificate over TLS 1.3.
   - Enforces 0700 directories and 0600 config/backup files.
   - Uses SIGINT (PostgreSQL Fast Shutdown) rather than SIGTERM (Smart Shutdown).
 `
 
 type storeOpsEnv struct {
+	// Cfg is the loaded config.toml; store tls reads its [hosts] registry.
+	Cfg               Config
 	Platform          platformEnv
 	Stdout            io.Writer
 	Stderr            io.Writer
@@ -146,6 +153,7 @@ func liveStoreOpsEnv(env commandEnv) storeOpsEnv {
 		p.getenv = env.Getenv
 	}
 	return storeOpsEnv{
+		Cfg:               env.Cfg,
 		Platform:          p,
 		Stdout:            env.Stdout,
 		Stderr:            env.Stderr,
@@ -867,8 +875,10 @@ func storeCmd(e storeOpsEnv, args []string) error {
 		return storeUninstallCmd(e, rest)
 	case "serve":
 		return storeServeCmd(e, rest)
+	case "tls":
+		return storeTLSCmd(e, rest)
 	default:
-		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, restore-verify, import, export-legacy, install, uninstall, serve, help)", sub)
+		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, restore-verify, import, export-legacy, install, uninstall, serve, tls, help)", sub)
 	}
 }
 
@@ -972,31 +982,21 @@ func storeInit(e storeOpsEnv, pf storePathFlags, forceConfig bool) (storeInitRes
 		return storeInitResult{}, err
 	}
 
-	configFiles := []struct {
-		path    string
-		content string
-	}{
-		{paths.PostgreSQLConf(), renderPostgreSQLConf(paths, bins.Zstd)},
-		{paths.PGHBAConf(), renderPGHBAConf(paths.Database, osUser)},
-		{paths.PGIdentConf(), renderPGIdentConf(osUser)},
-		{paths.PGServiceConf(), renderPGServiceConf(paths, osUser)},
+	// Remote worker hosts (store tls) stay enabled across --force-config:
+	// the server files render from the recorded TLS state, and render exactly
+	// as before when remote hosts were never enabled.
+	tlsState, _, err := loadStoreTLSState(paths)
+	if err != nil {
+		return storeInitResult{}, err
 	}
-	var written []string
-	for _, cf := range configFiles {
-		_, statErr := os.Lstat(cf.path)
-		if statErr == nil && !forceConfig {
-			if err := checkStorePrivateFile(cf.path, uid); err != nil {
-				return storeInitResult{}, fmt.Errorf("existing config file %s: %w", cf.path, err)
-			}
-			continue
-		}
-		if statErr != nil && !os.IsNotExist(statErr) {
-			return storeInitResult{}, statErr
-		}
-		if err := writeStorePrivateFile(cf.path, []byte(cf.content)); err != nil {
-			return storeInitResult{}, fmt.Errorf("write %s: %w", cf.path, err)
-		}
-		written = append(written, cf.path)
+	configFiles, err := renderManagedStoreConfigs(paths, bins.Zstd, osUser, tlsState, tailnetStorePolicy)
+	if err != nil {
+		return storeInitResult{}, err
+	}
+	configFiles = append(configFiles, storeManagedConfig{Path: paths.PGServiceConf(), Content: renderPGServiceConf(paths, osUser)})
+	written, err := writeStoreInitConfigs(configFiles, uid, forceConfig)
+	if err != nil {
+		return storeInitResult{}, err
 	}
 
 	if !hasMeta || forceConfig || meta.PGData != paths.PGData || meta.Database != paths.Database || meta.PGMajor != bins.Major {
@@ -1033,6 +1033,29 @@ func storeInit(e storeOpsEnv, pf storePathFlags, forceConfig bool) (storeInitRes
 		Paths:          paths,
 		ConfigWritten:  written,
 	}, nil
+}
+
+// writeStoreInitConfigs writes each managed config file that is missing (or
+// every one with forceConfig), and checks the ones it keeps are private.
+func writeStoreInitConfigs(configFiles []storeManagedConfig, uid int, forceConfig bool) ([]string, error) {
+	var written []string
+	for _, cf := range configFiles {
+		_, statErr := os.Lstat(cf.Path)
+		if statErr == nil && !forceConfig {
+			if err := checkStorePrivateFile(cf.Path, uid); err != nil {
+				return nil, fmt.Errorf("existing config file %s: %w", cf.Path, err)
+			}
+			continue
+		}
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return nil, statErr
+		}
+		if err := writeStorePrivateFile(cf.Path, []byte(cf.Content)); err != nil {
+			return nil, fmt.Errorf("write %s: %w", cf.Path, err)
+		}
+		written = append(written, cf.Path)
+	}
+	return written, nil
 }
 
 func storeInitCluster(ctx context.Context, bins storeBinaries, paths storePaths, uid int, installID string) (bool, string, error) {
@@ -1273,6 +1296,8 @@ type storeDurabilitySnapshot struct {
 	ServerVersionNum     int    `json:"server_version_num"`
 	ServerVersion        string `json:"server_version"`
 	ListenAddresses      string `json:"listen_addresses"`
+	SSL                  string `json:"ssl,omitempty"`
+	SSLMinProtocol       string `json:"ssl_min_protocol_version,omitempty"`
 	DataDirectory        string `json:"data_directory,omitempty"`
 	DatabaseComment      string `json:"database_comment,omitempty"`
 	HasStoreIdentity     bool   `json:"has_store_identity"`
@@ -1364,6 +1389,7 @@ func storeDoctor(e storeOpsEnv, pf storePathFlags, role string, requireIdentity 
 
 	uid := e.Platform.getuid()
 	checkLayoutPermissions(e.Ctx, &report, bins, paths, uid)
+	tlsState, tlsErr := checkStoreRemoteTLSFiles(&report, paths, uid, e.Now().UTC())
 
 	meta, hasMeta, metaErr := loadStoreClusterMeta(paths.ClusterMetaPath())
 	expectedID := ""
@@ -1411,6 +1437,9 @@ func storeDoctor(e storeOpsEnv, pf storePathFlags, role string, requireIdentity 
 	}
 	for _, c := range evaluateStoreDurability(snap, policy) {
 		report.Checks = append(report.Checks, c)
+	}
+	if tlsErr == nil {
+		report.Checks = append(report.Checks, evaluateStoreRemoteListen(snap, tlsState, tailnetStorePolicy)...)
 	}
 
 	report.OK = true
@@ -1597,6 +1626,13 @@ SELECT json_build_object(
     'server_version_num', current_setting('server_version_num')::int,
     'server_version', current_setting('server_version'),
     'listen_addresses', current_setting('listen_addresses'),
+    'ssl', current_setting('ssl'),
+    'ssl_min_protocol_version', CASE
+        WHEN current_setting('is_superuser') = 'on'
+          OR pg_has_role(current_user, 'pg_read_all_settings', 'USAGE')
+        THEN current_setting('ssl_min_protocol_version')
+        ELSE ''
+    END,
     'data_directory', CASE
         WHEN current_setting('is_superuser') = 'on'
           OR pg_has_role(current_user, 'pg_read_all_settings', 'USAGE')

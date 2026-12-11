@@ -26,7 +26,10 @@ The shape:
   every host instead of one.
 - **Beads stays one database.** Workers everywhere read and write the
   desktop's database through a narrow, forced-command SSH proxy; there is no
-  second copy and no sync loop.
+  second copy and no sync loop. Once tasks live in the dedicated Postgres
+  store, a host can instead reach it directly over the Tailnet with TLS 1.3
+  and its own client certificate, as the least-privileged `qm_worker` role
+  (§5.1); the proxy stays the default and the fallback.
 - **A host registry and a scheduler** pick the host for each dispatch:
   explicit `--host`, then repo/label constraints, then least loaded, with
   `local` as the fallback. Hosts are health-checked and can be drained.
@@ -333,6 +336,100 @@ Details for A:
   failed".
 - Ticker sees remote writes immediately: they land in the same DB.
 
+### 5.1 The Postgres store: direct Tailnet mTLS, with the proxy as fallback
+
+Under `[store] backend = "postgres"` (docs/design/postgres-store-rfc.md),
+tasks live in the desktop's dedicated PostgreSQL cluster, and PostgreSQL's
+own roles and row-level security enforce what a worker may do: `qm_worker`
+can create and update open tasks, notes, labels, dependencies and memories,
+and cannot close a task, write `qm_auth`, take another role or touch the
+close-guard trigger. That makes a direct connection safe to offer a remote
+host (RFC §2.4, decision D4), so each host picks how it reaches tasks:
+
+```toml
+[hosts.server]
+# ...
+store_access = "tailnet-mtls"   # or "bd-proxy" (the default)
+```
+
+**`bd-proxy` (default, fallback).** The forced-command proxy above,
+re-targeted at the Postgres store: point the key's forced command at the
+store's `bd` shim, so `bd` on the desktop runs `quartermaster bd-compat` as
+`qm_worker` instead of the frozen Dolt database:
+
+```text
+command="quartermaster bd-proxy --host server --bd ~/.local/state/quartermaster/bd-shims/bd",restrict ssh-ed25519 AAAA… qm-beads@server
+```
+
+Use it for a host that cannot reach the desktop over the Tailnet.
+
+**`tailnet-mtls` (opt-in).** The host's workers talk to Postgres itself:
+
+- **Off until enabled.** The store listens on its Unix socket only.
+  `quartermaster store tls enable [--listen <tailnet-ip>]... [--server-name
+  <magicdns-name>]` (addresses default to `tailscale ip`) creates the
+  worker CA (ECDSA P-256) and an empty CRL in
+  `~/.config/quartermaster/pg/certs/` (0700, keys 0600), issues the server
+  certificate for those addresses and names, and renders:
+  - `postgresql.conf`: `listen_addresses` set to the Tailnet addresses
+    only (never `*` or `0.0.0.0`; anything outside `100.64.0.0/10` and
+    `fd7a:115c:a1e0::/48` is refused), `ssl = on`,
+    `ssl_min_protocol_version = 'TLSv1.3'`, and the CA and CRL files.
+  - `pg_hba.conf`: before the existing reject-everything rules, exactly
+    `hostssl <db> qm_worker 100.64.0.0/10 cert clientcert=verify-full map=qm_hosts`
+    and the same for `fd7a:115c:a1e0::/48`. No other role, no other source,
+    no plaintext, no password.
+  - `pg_ident.conf`: one `qm_hosts qm-host-<name> qm_worker` line per host
+    holding an unrevoked certificate.
+
+  Binding the new addresses takes one store restart; everything else
+  reloads. `store init --force-config` keeps these sections, since it
+  renders from the same recorded state (`certs/tls.json`).
+- **One certificate per host.** `quartermaster store tls issue --host
+  <name> --out <new-dir>` requires `[hosts.<name>] store_access =
+  "tailnet-mtls"`, records the certificate (CN `qm-host-<name>`, client
+  auth only, 365 days by default) before it is handed out, maps it, reloads,
+  and writes a bundle: `ca.crt`, `client.crt`, `client.key` and
+  `store.json` (address, port, database, role `qm_worker`, installation id).
+  `--csr <file>` signs a request made on the host instead, so the host's key
+  never leaves it. The bundle goes into the host's secrets directory, which
+  the worker container mounts read-only at `/run/qm-secrets/pg` (§9).
+- **The host side.** `quartermaster store tls check` (on the host) loads the
+  bundle, refuses a store address outside the Tailnet (resolving a name
+  itself, so a name that points elsewhere is never dialed), connects over
+  TLS 1.3 only with the host's certificate, trusting only the worker CA and
+  checking the server's name, and runs the store's fail-closed preflight
+  (fsync, checksums, the cluster's installation id). It confirms the session
+  is `qm_worker` over TLS 1.3. Every libpq setting is pinned, so no ambient
+  `PG*` variable, service file or password file can redirect or weaken the
+  connection, and `require_auth=none` refuses any password exchange.
+- **Revoking one host** leaves the others alone: `quartermaster store tls
+  revoke --host <name>` (or `--serial <n>` for one certificate) adds the
+  host's certificates to the CRL, drops its `pg_ident.conf` line, reloads,
+  and terminates its live sessions (matched by certificate serial in
+  `pg_stat_ssl`). The CRL alone keeps a revoked certificate out; the mapping
+  removal is a second lock. Revoking again converges the CRL and mappings
+  from the recorded state after any partial failure.
+- **The CRL expires.** It is signed for a year; `store doctor` and `store
+  tls status` warn 30 days ahead, and `quartermaster store tls
+  refresh-crl` re-signs it. An expired CRL makes PostgreSQL refuse every
+  client certificate: fail closed, never open.
+- **Doctor.** With remote hosts enabled, `store doctor` checks the CA, the
+  server certificate (it covers every listen address and chains to the CA)
+  and the CRL (signed by the CA, fresh, listing every recorded revocation),
+  and that the live server listens only on the recorded Tailnet addresses
+  with `ssl = on` and TLS 1.3. A TCP listen address while remote hosts are
+  disabled fails the check.
+- **Back to local-only.** `quartermaster store tls disable` re-renders the
+  local-only files, reloads (the `hostssl` rules go at once), ends live TCP
+  sessions, and drops the listen addresses at the next restart. The CA and
+  the certificate records stay for a later `enable`.
+
+Not yet: the worker-side runtime (`quartermaster task`, `bd-compat` and the
+image's `bd`) still reaches the store through the proxy. Routing them
+through the bundle, and the pane environment that points them at it, comes
+next; until then `store tls check` is how a host proves its direct path.
+
 ## 6. The worker image
 
 Hosts must not depend on what's installed on them. Everything a worker uses
@@ -511,6 +608,7 @@ Injected at container start, from a per-host directory on the host
 | Git commit signing | **per-host SSH signing key**, registered on GitHub as a signing key named for the host | existing key | key file mounted; revoke one host by removing its key on GitHub |
 | Agent CLI logins (Claude, Codex, Muse OAuth) | per host, stored in `qm-agents` | existing | logged in once per host interactively (`podman exec -it qm-worker claude /login`, `codex login --device-auth`); persist on the volume; revoke from each vendor's sessions page |
 | Beads proxy key | yes, can only run `bd` (§5) | n/a | key file; remove the `authorized_keys` line to revoke |
+| Postgres client certificate (`store_access = "tailnet-mtls"` only) | yes: CN `qm-host-<name>`, maps to `qm_worker` only, over the Tailnet with TLS 1.3 (§5.1) | n/a (Unix socket) | `store tls issue` bundle, or `--csr` so the key is made on the host; `store tls revoke --host <name>` (CRL + mapping + live sessions) |
 | Linear / Slack / other MCP | claude.ai-hosted connectors follow the Claude login; anything needing a local token: none on remote by default | as today | add per need, as a mounted file |
 | AWS | only on hosts labelled `aws`: short-lived viewer/developer credentials from the desktop's broker (§9.1); no AWS secrets stored on the host | SSO profiles, admin break-glass | admin is never brokered; revoke a host by removing its broker key |
 | Kubernetes | only on hosts labelled `aws` *and* with network reach to the cluster API: kubeconfigs that call `aws eks get-token` with the brokered profile | as today | follows the AWS broker; no static kube credentials on any host |
@@ -756,6 +854,9 @@ Not now: only after `server` works end to end. Then, as its own phase:
 | Network blip | Ticker misses ticks for that host | Kept snapshot; no `agent_gone`; Herdr forwarding may have applied a mutation that "failed": dispatch re-lists before retrying |
 | Desktop asleep / off | Remote workers lose `bd` and the coordinator; they keep coding; `bd` calls fail | The brief tells workers to retry a failed `bd note` rather than proceed silently; a later improvement is a small local queue in the shim that replays notes. Practical mitigation: don't suspend the desktop while remote workers run (an inhibitor held by the ticker while any remote worker is active) |
 | Beads proxy key revoked/misconfigured | `bd` fails on that host | Readiness probe marks the host unschedulable before more work lands there |
+| Store certificate revoked or expired | That host's direct store connections are refused; others are unaffected | `store tls status` lists it; reissue with `store tls issue`, or fall back to `store_access = "bd-proxy"` |
+| Store CRL expired | The store refuses every client certificate (fails closed); local workers are unaffected | `store tls refresh-crl`; `store doctor` warns 30 days ahead |
+| Tailnet down when the store starts | PostgreSQL cannot bind its Tailnet address and exits; systemd retries for about 15 s | Start tailscaled before the user session (or allow non-local binds with `net.ipv4.ip_nonlocal_bind`); `store tls disable` returns the store to local-only |
 | Image regression | New container misbehaves | Canary one host; roll back by tag |
 | Disk full on a host | Builds fail | Probe threshold makes it unschedulable; `sweep --host` clears merged worktrees; cache volume can be pruned |
 | Herdr version skew | Forwarding refuses | Image pins Herdr; updating Herdr on `local` is paired with an image bump |
@@ -788,6 +889,7 @@ re-running converges. Steps that need the user stop with the exact command
 | 4 | Registry access | `podman pull <image>` | `podman login ghcr.io` with a per-host read-only (`read:packages`) token, runtime only | **you** (create token) |
 | 5 | Secrets present | files exist | print what to create | **you**: GitHub fine-grained token; generate the signing key (`ssh-keygen` on the host) and add it to GitHub as a signing key |
 | 6 | Beads proxy | `bd` via shim answers `bd show <id>` | generate `qm-beads` key on host, append forced-command line to `local`'s `authorized_keys`, pin `local`'s host key | auto (it edits `local`'s `authorized_keys`: you confirm once) |
+| 6a | Direct store access (hosts with `store_access = "tailnet-mtls"` only) | `quartermaster store tls check` on the host connects as `qm_worker` over TLS 1.3 | `store tls enable` once on `local`; `store tls issue --host <name>` (or `--csr`), copy the bundle into the host's secrets directory | auto (you confirm the store restart once) |
 | 7 | Container | `systemctl --user is-active qm-worker`, image digest matches | write the Quadlet unit (§6), `systemctl --user daemon-reload && systemctl --user start qm-worker` | auto |
 | 8 | Herdr wrapper on host + machine profile on `local` | `herdr --machine <name> agent list` | install wrapper; `herdr machine add --label <name> <ssh>` | auto (Herdr prompts if a server is incompatible: answer no) |
 | 9 | Repos | each `repos` entry cloned, `origin` reachable | `gh repo clone` inside the container | auto |
@@ -847,3 +949,8 @@ the same day.
    `host:` label); `auto` comes after remote workers have run for a while.
 6. **Image recipe**: lives in the dotfiles repo, next to the dotfiles it
    bakes in.
+7. **Tasks on the Postgres store** (added with the store, RFC decision D4):
+   a host may reach the store directly over the Tailnet with TLS 1.3 and a
+   per-host client certificate mapped to `qm_worker` (§5.1); the
+   forced-command proxy, re-targeted at the store's `bd` shim, stays the
+   default and the fallback.

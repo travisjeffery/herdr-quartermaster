@@ -44,6 +44,13 @@ type HostConfig struct {
 	Container string `toml:"container"`
 	// Enabled defaults to true; false keeps the host in config but out of use.
 	Enabled *bool `toml:"enabled"`
+	// StoreAccess is how the host's workers reach tasks once [store] backend
+	// = "postgres": "bd-proxy" (the default, the forced-command SSH proxy
+	// re-targeted at the Postgres bd shim) or "tailnet-mtls" (straight to the
+	// desktop's Postgres over the Tailnet with TLS 1.3 and a per-host client
+	// certificate that maps to qm_worker; quartermaster store tls). Local
+	// always uses the Unix socket and takes no store_access.
+	StoreAccess string `toml:"store_access"`
 }
 
 const (
@@ -51,6 +58,14 @@ const (
 	scheduleAuto   = "auto"
 	hostLabel      = "host:"
 	needsLabel     = "needs:"
+
+	// storeAccessBDProxy and storeAccessTailnetMTLS are the values of
+	// [hosts.<name>] store_access.
+	storeAccessBDProxy     = "bd-proxy"
+	storeAccessTailnetMTLS = "tailnet-mtls"
+	// storeHostCNPrefix starts the subject CN of a host's Postgres client
+	// certificate, qm-host-<name>; pg_ident.conf maps that CN to qm_worker.
+	storeHostCNPrefix = "qm-host-"
 )
 
 var hostKeyRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
@@ -74,20 +89,36 @@ func (c Config) validateHosts() error {
 			if h.Machine != "" || h.SSH != "" {
 				return fmt.Errorf("hosts.local: local takes no machine or ssh")
 			}
+			if h.StoreAccess != "" {
+				return fmt.Errorf("hosts.local: local takes no store_access; it reaches the store over its Unix socket")
+			}
 			continue
 		}
-		if h.Machine == "" || h.SSH == "" {
-			return fmt.Errorf("hosts.%s: set machine (the herdr machine label) and ssh", name)
+		if err := validateRemoteHost(name, h); err != nil {
+			return err
 		}
-		switch h.Runtime {
-		case "", "podman", "docker":
-		default:
-			return fmt.Errorf("hosts.%s: runtime = %q: want podman or docker", name, h.Runtime)
-		}
-		for repo, path := range h.Repos {
-			if !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "~/") {
-				return fmt.Errorf("hosts.%s: repos.%s = %q: herdr needs an absolute or ~/ path on the host", name, repo, path)
-			}
+	}
+	return nil
+}
+
+// validateRemoteHost checks one [hosts.<name>] table other than local.
+func validateRemoteHost(name string, h HostConfig) error {
+	if h.Machine == "" || h.SSH == "" {
+		return fmt.Errorf("hosts.%s: set machine (the herdr machine label) and ssh", name)
+	}
+	switch h.Runtime {
+	case "", "podman", "docker":
+	default:
+		return fmt.Errorf("hosts.%s: runtime = %q: want podman or docker", name, h.Runtime)
+	}
+	switch h.StoreAccess {
+	case "", storeAccessBDProxy, storeAccessTailnetMTLS:
+	default:
+		return fmt.Errorf("hosts.%s: store_access = %q: want %q or %q", name, h.StoreAccess, storeAccessBDProxy, storeAccessTailnetMTLS)
+	}
+	for repo, path := range h.Repos {
+		if !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "~/") {
+			return fmt.Errorf("hosts.%s: repos.%s = %q: herdr needs an absolute or ~/ path on the host", name, repo, path)
 		}
 	}
 	return nil
@@ -127,6 +158,36 @@ func (h HostConfig) runtime() string {
 		return h.Runtime
 	}
 	return "podman"
+}
+
+// storeAccess is how a remote host reaches tasks under the Postgres store:
+// bd-proxy unless the host opts into tailnet-mtls. Local has none.
+func (c Config) storeAccess(name string) string {
+	if name == localHost {
+		return ""
+	}
+	h, _ := c.host(name)
+	if h.StoreAccess != "" {
+		return h.StoreAccess
+	}
+	return storeAccessBDProxy
+}
+
+// storeHostCN is the client-certificate subject CN for a worker host's
+// direct Postgres access, the name pg_ident.conf's qm_hosts map knows it by.
+func storeHostCN(name string) string { return storeHostCNPrefix + name }
+
+// tailnetStoreHosts are the enabled remote hosts set to reach Postgres
+// directly over the Tailnet, sorted.
+func (c Config) tailnetStoreHosts() []string {
+	var out []string
+	for _, name := range c.hostNames() {
+		h, _ := c.host(name)
+		if name != localHost && h.enabled() && c.storeAccess(name) == storeAccessTailnetMTLS {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // slots is the cap on concurrent workers: the configured value, else
@@ -333,10 +394,12 @@ func hostList(c Config) string {
 			labels = strings.Join(hc.Labels, ",")
 		}
 		repos := "all"
+		storeAccess := "socket"
 		if name != localHost {
 			repos = strings.Join(slices.Sorted(maps.Keys(hc.Repos)), ",")
+			storeAccess = c.storeAccess(name)
 		}
-		fmt.Fprintf(&s, "%-10s machine=%s slots=%d %s labels=%s repos=%s\n", name, machine, c.slots(name), state, labels, repos)
+		fmt.Fprintf(&s, "%-10s machine=%s slots=%d %s labels=%s repos=%s store=%s\n", name, machine, c.slots(name), state, labels, repos, storeAccess)
 	}
 	return s.String()
 }
