@@ -11,8 +11,8 @@ A backup is not proof of the last write a client saw. Before reopening, the rest
 
 ## Maintenance transaction
 
-`internal/store/postgres/restore_floors.go` contains the lease and key portion of reconciliation. It is not a command, a writer admission check, or a source of independent evidence. It adds no schema, receipt writer or changes to normal acquisition and submission. There is no production caller on its standalone base.
+`store reopen verify` runs the registered `restore_floors` hook on the barrier's maintenance transaction. It compares operational table digests with the bound source frontier and checks lease and key consistency. The hook adds no schema, journal or normal writer path. **Release is disabled:** until the delivery side supplies independent per-destination outcomes, verification reports them as unproved, and the apply hook returns an error without writing.
 
 Only after the barrier proves exact parity and independent delivery coverage may its release transaction retire the restored leases. The helper advances every resource counter and records an `expired` event for each held lease, keeping the old ID and token as history. This matters because a holder asking again would otherwise receive its existing token, and a keyed acquire can consult the last event for an old lease ID. Counter advancement and retirement roll back with the caller's transaction. Jobs, delegations, key results and delivery ledgers are not modified.
 
-The isolated tests cover this transaction, rollback, the next token, preserved key identity, and refusal on inconsistent or pending state. They do **not** establish that a restore reached the acknowledged frontier or that a destination acknowledged a delivery. Without those proofs the store must not reopen.
+The transaction tests cover rollback, the next token, preserved key identity, and refusal on inconsistent or pending state. Dump/restore tests run the real barrier against a copy missing an acknowledged job and a copy at exact table parity. In both cases writers remain fenced and no key is fabricated. These tests do not establish a delivery outcome.
