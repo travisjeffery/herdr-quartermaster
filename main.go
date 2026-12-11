@@ -453,6 +453,7 @@ func run(args []string) error {
 	probeFlag := fs.Bool("probe", false, "autonomy check: read-only check that never journals or counts toward the circuit breaker")
 	questionsFlag := fs.Bool("questions", false, "inbox: list live approval prompts and needs_me OPTIONS questions")
 	queueFlag := fs.Bool("queue", false, "board: open directly in the Needs You Decision Queue")
+	decisionFlag := fs.String("decision", "", "board: open the Decision Queue on one exact pending question by its opaque dec-<12 hex> id; navigation only, nothing is selected or sent")
 	jsonFlag := fs.Bool("json", false, "context, digest, inbox, show, memory, roles: emit JSON output")
 	reasonFlag := fs.String("reason", "", "close: what shipped and how it was verified")
 	handoffFlag := fs.Bool("handoff", false, "coordinator: record a handoff for the next coordinator; never stops the running one")
@@ -773,7 +774,7 @@ func run(args []string) error {
 	case "tap":
 		return tapCmd(cfg, livePromptEnv(cfg, h.on(cfg.coordSocket())), pos)
 	case "board":
-		return runBoardWithOpts(cfg, boardRunOpts{Queue: *queueFlag})
+		return runBoardWithOpts(cfg, boardRunOpts{Queue: *queueFlag, Decision: *decisionFlag})
 	case "action":
 		// Plugin actions: open one of this plugin's panes.
 		if len(pos) != 1 {

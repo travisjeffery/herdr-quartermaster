@@ -18,6 +18,9 @@ quartermaster board
 
 # Decision Queue directly (only items waiting on your input)
 quartermaster board --queue
+
+# Decision Queue with the cursor on one exact pending question
+quartermaster board --decision dec-0123456789ab
 ```
 
 ## Decision Queue (`Q` / `--queue`)
@@ -57,6 +60,39 @@ stay hidden.
   to the query hides the selected item, the most urgent match is selected.
 - The queue filter is separate from the main board's `/` filter. Neither
   narrows nor changes the other.
+
+### Opening one exact question (`--decision`)
+
+`quartermaster board --decision <dec-id>` opens the Decision Queue with the
+cursor on one pending `needs_me` question, numbered or free-text. The id is
+the opaque decision id `GET /v1/decisions` reports. It is derived from this
+installation, the bead, and the question's hash. It carries no question text,
+options, class, or answer.
+
+The flag only moves the cursor:
+
+- Nothing is selected, typed, sent, noted, or minted. To answer, use the
+  board's usual keys and confirmation: `1`–`9` then `y`, or `t`, the text,
+  then `y`. The answer applies to the question as it reads at that moment.
+- The board refuses, and opens nothing, unless the id names exactly one live
+  question. It never falls back to the bead's current question. It refuses
+  when:
+  - the id is malformed, unknown, or from another installation;
+  - the question was edited, answered, or left `needs_me`;
+  - the question is waiting behind a `RUN:` command;
+  - the bead's worker is working again, or is also waiting at an approval
+    prompt;
+  - there is no interactive terminal.
+- If that question changes while the board is open, the status line says the
+  id no longer names it.
+- Ids for approval prompts are refused, because a prompt's hash exists only
+  on the worker's screen.
+- If the same question is asked again after an answer, it gets the same id.
+
+A question you open this way is no more verified than any other board answer.
+The board is a local surface that any process running as you can drive, so
+`--decision` is not a check of who is answering. It adds no HTTP route, and the
+tap server still refuses requests from this machine, including loopback.
 
 ### Zero-friction triage actions
 
