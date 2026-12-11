@@ -86,7 +86,8 @@ The flag only moves the cursor:
 - If that question changes while the board is open, the status line says the
   id no longer names it.
 - Ids for approval prompts are refused, because a prompt's hash exists only
-  on the worker's screen.
+  on the worker's screen. Ids for decisions that exist only as a structured
+  question card, with no `QUESTION:` note on the bead, are also refused.
 - If the same question is asked again after an answer, it gets the same id.
 
 A question you open this way is no more verified than any other board answer.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -389,12 +390,24 @@ func TestDecisionLocatorReleasesWhenTheQuestionChanges(t *testing.T) {
 }
 
 // The locator is the id GET /v1/decisions already reports for a question, so
-// every question it lists opens on that exact bead, while the HTTP side gives
-// the host, loopback and a raw locator nothing.
+// every question it lists from the bead's notes opens on that exact bead. A
+// decision that exists only as a structured card is listed but refused. The
+// HTTP side gives the host, loopback and a raw locator nothing.
 func TestDecisionLocatorMatchesV1AndGrantsNothingOverHTTP(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("QUARTERMASTER_STATE_DIR", state)
 	f := queueFixtureFleet()
+	f.beads = append(f.beads, Bead{
+		ID: "bk-card", Title: "Card-only decision", Status: StatusNeedsMe, Priority: 2, UpdatedAt: t0.Add(-5 * time.Minute),
+		Notes: "Waiting on the structured card.",
+	})
+	if err := os.MkdirAll(tapBeadCardDir("bk-card"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	card := `{"version":1,"bead":"bk-card","question":"Pick a rollout window?","options":[{"number":1,"label":"Tonight"},{"number":2,"label":"Tomorrow"}]}`
+	if err := os.WriteFile(filepath.Join(tapBeadCardDir("bk-card"), "question.json"), []byte(card), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	// The worker at an approval prompt is read over herdr; leave it out here.
 	var active []Bead
 	for _, b := range f.beads {
@@ -419,6 +432,14 @@ func TestDecisionLocatorMatchesV1AndGrantsNothingOverHTTP(t *testing.T) {
 		if d.DecisionKind != "question" {
 			continue
 		}
+		if d.Bead == "bk-card" {
+			if m, err := openLocated(t, f, nil, d.DecisionID); err == nil || m != nil || !strings.Contains(err.Error(), "not pending as linked") {
+				t.Fatalf("card-only %s opened %v, %v; want a refusal", d.DecisionID, m, err)
+			}
+			assertInert(t, f, nil)
+			located = append(located, "refused:"+d.Bead)
+			continue
+		}
 		m, err := openLocated(t, f, nil, d.DecisionID)
 		if err != nil {
 			t.Fatalf("%s (%s): %v", d.DecisionID, d.Bead, err)
@@ -430,7 +451,7 @@ func TestDecisionLocatorMatchesV1AndGrantsNothingOverHTTP(t *testing.T) {
 		located = append(located, d.Bead)
 	}
 	slices.Sort(located)
-	if want := []string{"bk-crit", "bk-decide", "bk-free", "bk-snoozed"}; !slices.Equal(located, want) {
+	if want := []string{"bk-crit", "bk-decide", "bk-free", "bk-snoozed", "refused:bk-card"}; !slices.Equal(located, want) {
 		t.Fatalf("located %v, want %v", located, want)
 	}
 
