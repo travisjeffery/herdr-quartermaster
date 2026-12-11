@@ -10,8 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
@@ -201,6 +205,39 @@ func copyTreeForTest(t *testing.T, src, dst string) {
 	}
 }
 
+// writerFenced reports a writer refused by the restore barrier: by the
+// driver gate, or by the server's zero connection limit once fenced.
+func writerFenced(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.Is(err, postgres.ErrRestoreBarrier) || (errors.As(err, &pgErr) && pgErr.Code == "53300")
+}
+
+// useIndependentWitnessDir moves the witness (before enrollment) to a
+// directory on a device other than PGDATA's when the host has one, and
+// reports whether it did.
+func (e *authorityWitnessTestEnv) useIndependentWitnessDir(t *testing.T) bool {
+	t.Helper()
+	var data syscall.Stat_t
+	if err := syscall.Stat(e.fx.paths.PGData, &data); err != nil {
+		t.Fatal(err)
+	}
+	for _, base := range []string{"/dev/shm", "/var/tmp"} {
+		var st syscall.Stat_t
+		if err := syscall.Stat(base, &st); err != nil || st.Dev == data.Dev {
+			continue
+		}
+		d, err := os.MkdirTemp(base, "qmw")
+		if err != nil {
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(d) })
+		e.witnessDir = filepath.Join(d, "w")
+		t.Setenv(envNames(authorityWitnessDirSuffix)[0], e.witnessDir)
+		return true
+	}
+	return false
+}
+
 func (e *authorityWitnessTestEnv) status(t *testing.T) authorityContinuityReport {
 	t.Helper()
 	rep, err := e.runtime(t).authorityContinuityStatus(context.Background())
@@ -222,15 +259,21 @@ func (e *authorityWitnessTestEnv) release(t *testing.T) error {
 
 // TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease drives the
 // production close path and startup gate against a real ephemeral PostgreSQL
-// cluster, then restores PGDATA from older cold copies and proves the runtime
-// holds STOPPED until an explicit release (and cannot be released at all when
-// the lost interval is not replayable).
+// cluster. A logical restore behind the witness changes the cluster
+// incarnation, so the restore barrier fences every writer and refuses to
+// reopen while the witness shows the authority behind. A cold PGDATA copy
+// keeps the incarnation, so only the witness catches it: the runtime holds
+// STOPPED and cannot be released when the lost interval is not replayable.
 func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
 	env := newAuthorityWitnessTestEnv(t)
 	ctx := context.Background()
 	t1 := env.create(t, "first sealed close")
 	t2 := env.create(t, "close lost by restore and replayed")
-	t3 := env.create(t, "close attempted while stopped")
+	t3 := env.create(t, "close attempted while fenced")
+	// The maintenance-path witness check only classifies a witness on a
+	// device independent of PGDATA; use one when the host has it.
+	independent := env.useIndependentWitnessDir(t)
+	t.Logf("witness on a device independent of PGDATA: %v", independent)
 
 	// Not enrolled: the Postgres close path fails closed.
 	if err := env.close(t1); !errors.Is(err, errAuthorityNotEnrolled) {
@@ -258,7 +301,10 @@ func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
 	if !rep.Continuity.Verified() || rep.WitnessID != witID || rep.EnrolledID != witID || rep.Continuity.WitnessFrontierPos != 2 {
 		t.Fatalf("status after first close = %+v", rep)
 	}
-	if rep.Independence == nil || !rep.Independence.SameDeviceOverride || rep.Verified() {
+	switch {
+	case independent && (rep.Independence == nil || rep.Independence.SameDeviceOverride || !rep.Verified()):
+		t.Fatalf("witness on a separate device must qualify: %+v", rep.Independence)
+	case !independent && (rep.Independence == nil || !rep.Independence.SameDeviceOverride || rep.Verified()):
 		t.Fatalf("same-device fixture witness must not qualify: %+v", rep.Independence)
 	}
 
@@ -284,38 +330,71 @@ func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
 	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t2+"';"); got != "open" {
 		t.Fatalf("restored %s status = %q, want open (older PGDATA)", t2, got)
 	}
-	// First authority use in the new process runs the startup gate: behind
-	// the witness, latch STOPPED, prove by replaying the witnessed close.
-	if err := env.close(t3); !errors.Is(err, errAuthorityStopped) {
-		t.Fatalf("close after restore err = %v, want errAuthorityStopped", err)
+	// The logical restore recreated the store tables, so the cluster
+	// incarnation changed: the restore barrier fences every writer role,
+	// qm_authority included, before the authority startup gate can run.
+	if err := env.close(t3); !errors.Is(err, postgres.ErrRestoreBarrier) {
+		t.Fatalf("close after logical restore err = %v, want ErrRestoreBarrier", err)
 	}
-	if got := env.sql(t, "SELECT barrier_state || '/' || continuity_proved || '/' || commit_pos FROM qm_auth.installations;"); got != "stopped/true/3" {
-		t.Fatalf("installation after startup gate = %q, want stopped/true/3", got)
+	// On the maintenance path the witness shows the restored authority is
+	// behind; the barrier refuses verification and release.
+	maint, err := postgres.Open(ctx, postgres.Config{SocketDir: p.SocketDir, Port: p.Port, Database: p.Database, ExpectedPGData: p.PGData, RequireIdentityTable: true, MaxConns: 2})
+	if err != nil {
+		t.Fatalf("open maintenance db: %v", err)
 	}
-	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t2+"';"); got != "closed" {
-		t.Fatalf("%s after witness replay = %q, want closed", t2, got)
+	tx, err := maint.Pool().BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for range 2 {
-		env.restart()
-		if err := env.close(t3); !errors.Is(err, errAuthorityStopped) {
-			t.Fatalf("close while STOPPED err = %v, want errAuthorityStopped", err)
-		}
-		rep := env.status(t)
-		if rep.Continuity.Status != waitauthority.ContinuityStopped || !rep.Continuity.StorageContinuityProved {
-			t.Fatalf("status while STOPPED = %+v", rep.Continuity)
-		}
+	cont, cerr := postgres.VerifyAuthorityFrontier(ctx, tx, env.witnessDir)
+	_ = tx.Rollback(ctx)
+	maint.Close()
+	if cerr == nil || cont.Verified() {
+		t.Fatalf("VerifyAuthorityFrontier on the restored store = %+v, %v; want refused", cont, cerr)
+	}
+	if independent && (cont.Status != waitauthority.ContinuityBehind || cont.StorageCommitPos != 2 || cont.WitnessFrontierPos != 3) {
+		t.Fatalf("restored authority must be behind the witness (storage 2, witness 3): %+v", cont)
+	}
+	cli := &reopenCLIFixture{fx: env.fx, flags: []string{
+		"--data-dir", env.fx.flags.dataDir, "--config-dir", env.fx.flags.configDir, "--backup-dir", env.fx.flags.backupDir,
+		"--socket-dir", env.fx.flags.socketDir, "--database", env.fx.flags.database, "--port", port,
+	}}
+	var barrier postgres.Barrier
+	if err := cli.runJSON(t, &barrier, "fence", "--reason", "restored behind the witness"); err != nil {
+		t.Fatalf("fence restored store: %v", err)
+	}
+	var vrep postgres.VerifyReport
+	if err := cli.runJSON(t, &vrep, "verify"); err == nil || vrep.OK {
+		t.Fatalf("verify accepted a restore behind the witness: %+v", vrep)
+	}
+	if err := cli.runJSON(t, nil, "release", "--barrier", barrier.ID); err == nil {
+		t.Fatal("release accepted a restore behind the witness")
+	}
+	// Fenced, the server itself now refuses writer logins (connection
+	// limit 0) before the driver gate runs.
+	env.restart()
+	if err := env.close(t3); !writerFenced(err) {
+		t.Fatalf("close after refused reopen err = %v, want a fenced writer", err)
 	}
 	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t3+"';"); got != "open" {
-		t.Fatalf("%s closed while STOPPED: %q", t3, got)
+		t.Fatalf("%s closed while fenced: %q", t3, got)
 	}
-	if err := env.release(t); err != nil {
-		t.Fatalf("explicit release: %v", err)
+	// Discard the fenced restore and resume on the retained original, which
+	// never changed incarnation and still matches the witness.
+	env.restart()
+	for _, stmt := range []string{
+		"DROP DATABASE " + pgSQLIdent(p.Database) + " WITH (FORCE)",
+		"ALTER DATABASE retained_newer RENAME TO " + pgSQLIdent(p.Database),
+	} {
+		if out, err := runPGCmd(ctx, nil, env.fx.bins.PSQL, "-X", "-h", p.SocketDir, "-p", port, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", stmt); err != nil {
+			t.Fatalf("%s: %v: %s", stmt, err, out)
+		}
 	}
 	if err := env.close(t3); err != nil {
-		t.Fatalf("close after release: %v", err)
+		t.Fatalf("close on the retained original: %v", err)
 	}
-	if got := env.sql(t, "SELECT commit_pos || '/' || fence_term FROM qm_auth.close_proofs WHERE task_id = '"+t3+"';"); got != "5/2" {
-		t.Fatalf("%s proof after release = %q, want commit 5 under fence 2", t3, got)
+	if got := env.sql(t, "SELECT commit_pos || '/' || fence_term FROM qm_auth.close_proofs WHERE task_id = '"+t3+"';"); got != "4/1" {
+		t.Fatalf("%s proof on the retained original = %q, want commit 4 under fence 1", t3, got)
 	}
 
 	// Scenario B: the lost interval needs a task row the older PGDATA never
@@ -334,12 +413,12 @@ func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
 	if err := env.close(t5); !errors.Is(err, errAuthorityStopped) {
 		t.Fatalf("close after unreplayable restore err = %v, want errAuthorityStopped", err)
 	}
-	if got := env.sql(t, "SELECT barrier_state || '/' || continuity_proved || '/' || commit_pos || '/' || uncertainty_reason FROM qm_auth.installations;"); got != "stopped/false/5/redo_replay_rejected_by_storage" {
+	if got := env.sql(t, "SELECT barrier_state || '/' || continuity_proved || '/' || commit_pos || '/' || uncertainty_reason FROM qm_auth.installations;"); got != "stopped/false/4/redo_replay_rejected_by_storage" {
 		t.Fatalf("installation after unreplayable restore = %q", got)
 	}
 	rep = env.status(t)
 	if rep.Continuity.Status != waitauthority.ContinuityStopped || rep.Continuity.StorageContinuityProved ||
-		rep.Continuity.StorageCommitPos != 5 || rep.Continuity.WitnessFrontierPos != 6 {
+		rep.Continuity.StorageCommitPos != 4 || rep.Continuity.WitnessFrontierPos != 5 {
 		t.Fatalf("status after unreplayable restore = %+v", rep.Continuity)
 	}
 	if err := env.release(t); err == nil {
