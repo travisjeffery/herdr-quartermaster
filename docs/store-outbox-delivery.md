@@ -116,12 +116,13 @@ quartermaster outbox reconcile <channel> <item-id> --redeliver   # it did not: a
 ```
 
 `<channel>` is `desk`, `digest/stdout`, `digest/desktop` or `digest/slack`;
-`--redeliver` re-sends to that destination only (when the receipted entry
-already has the held content and the item still holds another unconfirmed
-delivery, the entry is dropped too so the next pass announces it; when no
-other delivery remains held, the prior receipted entry stands so the sink's
-last confirmed content is not duplicated; for `desk`, the next full desk view
-announces it, since a desk delta does not go back past its cursor).
+`--redeliver` drops that held intent so the destination announces the item
+again whenever needed: if the item still holds another unconfirmed delivery
+and reverts to the receipted content, that change back still classifies as
+`changed`; if all held deliveries of an item are released without reaching
+the sink, the prior receipted entry stays intact so the sink's last confirmed
+content is not duplicated (for `desk`, the next full desk view announces a
+released item again, since a desk delta does not go back past its cursor).
 `outbox held` lists each delivery's effect ID; `--effect <prefix>` settles
 only that delivery, and is required when an item holds several. Confirming one
 delivered also clears the item's earlier held ones. An intent recorded less

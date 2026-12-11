@@ -1829,19 +1829,64 @@ func TestOutboxBatchReceiverReleaseOrderIndependent(t *testing.T) {
 		}
 	})
 
-	t.Run("releasing revert while earlier intent remains held drops matching entry", func(t *testing.T) {
+	t.Run("releasing revert while earlier intent remains held keeps prior entry and still announces revert", func(t *testing.T) {
 		l, _, inV1Back := seed(t)
 		got := map[string]bool{inV1Back.EffectID(): false} // inV2 unvouched -> stays held
 		rec, rel := applyOutboxReceipts(&l, OutboxSurfaceDesk, []OutboxIntent{inV1Back}, got, t0.Add(3*time.Hour))
 		if rec != 0 || rel != 1 {
 			t.Fatalf("received=%d released=%d, want 0, 1", rec, rel)
 		}
-		if _, ok := l.Channels[OutboxSurfaceDesk].Entries[v1.ItemID]; ok {
-			t.Fatalf("matching entry kept despite remaining held delivery: %+v", l.Channels[OutboxSurfaceDesk].Entries)
+		if e, ok := l.Channels[OutboxSurfaceDesk].Entries[v1.ItemID]; !ok || e.ContentHash != v1.ContentHash {
+			t.Fatalf("prior receipted v1 entry lost while v2 still held: %+v", l.Channels[OutboxSurfaceDesk].Entries)
 		}
-		if ev := evaluateOutboxCandidate(l, OutboxSurfaceDesk, v1, t0.Add(4*time.Hour)); !outboxAnnounces(ev.Delta) {
-			t.Fatalf("next pass delta = %q, want announcing", ev.Delta)
+		if ev := evaluateOutboxCandidate(l, OutboxSurfaceDesk, v1, t0.Add(4*time.Hour)); ev.Delta != OutboxDeltaChanged {
+			t.Fatalf("next pass delta = %q, want changed (reverted past held v2)", ev.Delta)
 		}
+	})
+
+	t.Run("sequential operator --redeliver or receiver passes never duplicate v1 in either order", func(t *testing.T) {
+		for _, revertFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("operator/revertFirst=%v", revertFirst), func(t *testing.T) {
+				t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+				sent := map[string]int{}
+				if err := outboxBasisPass(t, []OutboxCandidate{v1}, t0, true, sent); err != nil {
+					t.Fatal(err)
+				}
+				outboxPanicCrash(t, "intent-committed", func() error { return outboxBasisPass(t, []OutboxCandidate{v2}, t0.Add(time.Hour), true, sent) })
+				outboxPanicCrash(t, "intent-committed", func() error { return outboxBasisPass(t, []OutboxCandidate{v1}, t0.Add(2*time.Hour), true, sent) })
+				eV2 := outboxEffectID(OutboxSurfaceDesk, v1.ItemID, v2.Status, v2.ContentHash, t0.Add(time.Hour))[:12]
+				eV1 := outboxEffectID(OutboxSurfaceDesk, v1.ItemID, v1.Status, v1.ContentHash, t0.Add(2*time.Hour))[:12]
+				order := []string{eV2, eV1}
+				if revertFirst {
+					order = []string{eV1, eV2}
+				}
+				for i, eff := range order {
+					if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, v1.ItemID, outboxReconcileRedeliver, eff, t0.Add(time.Duration(3+i)*time.Hour)); err != nil {
+						t.Fatalf("reconcile %d (%s): %v", i, eff, err)
+					}
+				}
+				if err := outboxBasisPass(t, []OutboxCandidate{v1}, t0.Add(5*time.Hour), true, sent); err != nil {
+					t.Fatal(err)
+				}
+				if n := sent[v1.ItemID+"@"+v1.ContentHash]; n != 1 {
+					t.Fatalf("revertFirst=%v: v1 announced %d times, want 1 (sink still has original v1)", revertFirst, n)
+				}
+			})
+		}
+
+		// Two separate receiver passes vouching revert=false first, then v2=false.
+		t.Run("sequential-receiver-passes", func(t *testing.T) {
+			l, inV2, inV1Back := seed(t)
+			if rec, rel := applyOutboxReceipts(&l, OutboxSurfaceDesk, []OutboxIntent{inV1Back}, map[string]bool{inV1Back.EffectID(): false}, t0.Add(3*time.Hour)); rec != 0 || rel != 1 {
+				t.Fatalf("pass 1: rec=%d rel=%d", rec, rel)
+			}
+			if rec, rel := applyOutboxReceipts(&l, OutboxSurfaceDesk, []OutboxIntent{inV2}, map[string]bool{inV2.EffectID(): false}, t0.Add(4*time.Hour)); rec != 0 || rel != 1 {
+				t.Fatalf("pass 2: rec=%d rel=%d", rec, rel)
+			}
+			if ev := evaluateOutboxCandidate(l, OutboxSurfaceDesk, v1, t0.Add(5*time.Hour)); ev.Delta != OutboxDeltaRepeat {
+				t.Fatalf("after both false releases: delta=%q, want repeat", ev.Delta)
+			}
+		})
 	})
 
 	t.Run("confirming v2 and releasing revert keeps v2 entry regardless of order", func(t *testing.T) {
@@ -1994,4 +2039,264 @@ func TestOutboxStableOrderingTieBreakers(t *testing.T) {
 			t.Fatalf("iter %d: sameAs reported false for identical tied intents", iter)
 		}
 	}
+}
+
+// A slower full render committing >30s after it started must not prune a
+// genuinely newer pass's in-flight or held intent for an item not in the
+// slower pass's active set (zero clock skew).
+func TestOutboxSlowFullRenderDoesNotPruneNewerIntent(t *testing.T) {
+	itemA := outboxCrashCandidate("item-a")
+	itemNew := outboxCrashCandidate("item-new")
+
+	t.Run("newer pass in flight when slower full render commits", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		clock := t0
+		setOutboxWallClock(t, &clock)
+		sent := map[string]int{}
+		bDone := make(chan error, 1)
+		bIntentCommitted := make(chan struct{})
+		releaseB := make(chan struct{})
+
+		outboxAtStage(t, "delivered", func() {
+			clock = t0.Add(35 * time.Second)
+			lB, err := loadOutboxLedger()
+			if err != nil {
+				bDone <- err
+				return
+			}
+			go func() {
+				_, err := (outboxPass{
+					Surface: OutboxSurfaceDesk, Candidates: []OutboxCandidate{itemA, itemNew},
+					Now: t0.Add(35 * time.Second), Basis: &lB, ReplaceActive: true,
+				}).runEffects(func(effects []OutboxIntent) error {
+					for _, in := range effects {
+						sent[in.ItemID]++
+					}
+					close(bIntentCommitted)
+					<-releaseB
+					return nil
+				})
+				bDone <- err
+			}()
+			<-bIntentCommitted
+			clock = t0.Add(36 * time.Second)
+		})
+
+		if err := outboxBasisPass(t, []OutboxCandidate{itemA}, t0, true, nil); err != nil {
+			t.Fatalf("slow Pass A: %v", err)
+		}
+		// Pass B's in-flight intent must still be present when Pass A finishes.
+		held, err := listOutboxHeld(OutboxSurfaceDesk)
+		if err != nil || len(held) != 1 || held[0].ItemID != itemNew.ItemID {
+			t.Fatalf("slow Pass A pruned Pass B's in-flight intent: held=%+v err=%v", held, err)
+		}
+		close(releaseB)
+		if err := <-bDone; err != nil {
+			t.Fatalf("Pass B: %v", err)
+		}
+		clock = t0.Add(40 * time.Second)
+		if err := outboxBasisPass(t, []OutboxCandidate{itemA, itemNew}, clock, true, sent); err != nil {
+			t.Fatalf("Pass C: %v", err)
+		}
+		if sent[itemNew.ItemID] != 1 || sent[itemNew.ItemID+"@"+itemNew.ContentHash] != 0 {
+			t.Fatalf("item-new deliveries = %v, want exactly 1", sent)
+		}
+	})
+
+	t.Run("newer pass crashed holding intent when slower full render commits", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		clock := t0
+		setOutboxWallClock(t, &clock)
+		sent := map[string]int{}
+		outboxAtStage(t, "delivered", func() {
+			clock = t0.Add(35 * time.Second)
+			outboxPanicCrash(t, "delivered", func() error {
+				return outboxBasisPass(t, []OutboxCandidate{itemA, itemNew}, clock, true, sent)
+			})
+			clock = t0.Add(36 * time.Second)
+		})
+		if err := outboxBasisPass(t, []OutboxCandidate{itemA}, t0, true, nil); err != nil {
+			t.Fatalf("slow Pass A: %v", err)
+		}
+		held, _ := listOutboxHeld(OutboxSurfaceDesk)
+		if len(held) != 1 || held[0].ItemID != itemNew.ItemID {
+			t.Fatalf("slow Pass A pruned Pass B's held intent: held=%+v", held)
+		}
+		clock = t0.Add(2 * time.Minute)
+		if err := outboxBasisPass(t, []OutboxCandidate{itemA, itemNew}, clock, true, sent); err != nil {
+			t.Fatalf("Pass C: %v", err)
+		}
+		if n := sent[itemNew.ItemID+"@"+itemNew.ContentHash]; n != 1 {
+			t.Fatalf("item-new announced %d times, want 1 (still held)", n)
+		}
+	})
+
+	t.Run("skewed fast-clock vanished intent is still pruned after step-back", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		clock := t0.Add(2 * time.Hour)
+		setOutboxWallClock(t, &clock)
+		outboxPanicCrash(t, "delivered", func() error {
+			return outboxBasisPass(t, []OutboxCandidate{itemNew}, clock, true, nil)
+		})
+		clock = t0.Add(time.Hour)
+		if err := outboxBasisPass(t, []OutboxCandidate{itemA}, clock, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if held, _ := listOutboxHeld(OutboxSurfaceDesk); len(held) != 0 {
+			t.Fatalf("skewed vanished intent not pruned: %+v", held)
+		}
+	})
+}
+
+// A confirmed change back to previously receipted content past a held delivery
+// must record the new occurrence's EffectID (FirstReportedAt=now) and
+// DayCount=1, not carry over the old FirstReportedAt/DayCount as a repeat.
+func TestOutboxRevertPastHeldRecordsFreshEffectAndDayCount(t *testing.T) {
+	v1 := outboxCrashCandidate("item-rev")
+	v2 := v1
+	v2.ContentHash = outboxContentHash("v2")
+
+	for _, clearBeforeCommit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("clearBeforeCommit=%v", clearBeforeCommit), func(t *testing.T) {
+			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+			if err := outboxBasisPass(t, []OutboxCandidate{v1}, t0, true, nil); err != nil {
+				t.Fatal(err)
+			}
+			outboxPanicCrash(t, "delivered", func() error {
+				return outboxBasisPass(t, []OutboxCandidate{v2}, t0.Add(24*time.Hour), true, nil)
+			})
+			revertAt := t0.Add(96 * time.Hour)
+			l, err := loadOutboxLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var deliveredEffect string
+			_, err = (outboxPass{
+				Surface: OutboxSurfaceDesk, Candidates: []OutboxCandidate{v1},
+				Now: revertAt, Basis: &l, ReplaceActive: true,
+			}).runEffects(func(effects []OutboxIntent) error {
+				if len(effects) != 1 {
+					t.Fatalf("revert effects = %+v, want 1", effects)
+				}
+				deliveredEffect = effects[0].EffectID()
+				if clearBeforeCommit {
+					v2Eff := outboxEffectID(OutboxSurfaceDesk, v2.ItemID, v2.Status, v2.ContentHash, t0.Add(24*time.Hour))[:12]
+					if _, rerr := reconcileOutboxIntent(OutboxSurfaceDesk, v2.ItemID, outboxReconcileRedeliver, v2Eff, revertAt); rerr != nil {
+						return rerr
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("revert pass: %v", err)
+			}
+			wantEffect := outboxEffectID(OutboxSurfaceDesk, v1.ItemID, v1.Status, v1.ContentHash, revertAt)
+			if deliveredEffect != wantEffect {
+				t.Fatalf("delivered effect = %s, want %s", deliveredEffect, wantEffect)
+			}
+			if held, _ := listOutboxHeld(OutboxSurfaceDesk); len(held) != 0 {
+				t.Fatalf("held after revert commit = %+v", held)
+			}
+			l, _ = loadOutboxLedger()
+			e := l.Channels[OutboxSurfaceDesk].Entries[v1.ItemID]
+			if !e.FirstReportedAt.Equal(revertAt) || !e.LastReportedAt.Equal(revertAt) || e.DayCount != 1 {
+				t.Fatalf("ledger entry after revert = %+v, want FirstReportedAt=%v LastReportedAt=%v DayCount=1", e, revertAt, revertAt)
+			}
+			recs, err := listOutboxDeliveries(OutboxSurfaceDesk)
+			if err != nil || len(recs) != 1 || recs[0].EffectID != deliveredEffect || !recs[0].At.Equal(revertAt) {
+				t.Fatalf("delivery records = %+v (%v), want EffectID=%s At=%v", recs, err, deliveredEffect, revertAt)
+			}
+			if ev := evaluateOutboxCandidate(l, OutboxSurfaceDesk, v1, revertAt.Add(time.Hour)); ev.Delta != OutboxDeltaRepeat || ev.DayCount != 1 {
+				t.Fatalf("next pass eval = %+v, want repeat day 1", ev)
+			}
+		})
+	}
+}
+
+// Confirming a post-step-back held delivery via operator reconcile or receiver
+// evidence must clear an earlier fast-clock skewed held intent (preventing a
+// spurious revertedPastHeld re-announcement), while confirming the older skewed
+// intent must not clear a genuinely newer non-skewed intent.
+func TestOutboxConfirmClearsSkewedOlderIntentAndKeepsNewer(t *testing.T) {
+	v1 := outboxCrashCandidate("item-skew")
+	v2 := v1
+	v2.ContentHash = outboxContentHash("v2")
+
+	seedBoth := func(t *testing.T, clock *time.Time) (string, string) {
+		t.Helper()
+		*clock = t0.Add(2 * time.Hour) // fast clock crashes after delivering v1
+		outboxPanicCrash(t, "delivered", func() error {
+			return outboxBasisPass(t, []OutboxCandidate{v1}, *clock, true, nil)
+		})
+		*clock = t0.Add(time.Hour) // stepped back, crashes after delivering v2
+		outboxPanicCrash(t, "delivered", func() error {
+			return outboxBasisPass(t, []OutboxCandidate{v2}, *clock, true, nil)
+		})
+		return outboxEffectID(OutboxSurfaceDesk, v1.ItemID, v1.Status, v1.ContentHash, t0.Add(2*time.Hour)),
+			outboxEffectID(OutboxSurfaceDesk, v2.ItemID, v2.Status, v2.ContentHash, t0.Add(time.Hour))
+	}
+
+	t.Run("operator --delivered on v2 clears earlier skewed v1", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		var clock time.Time
+		setOutboxWallClock(t, &clock)
+		_, eV2 := seedBoth(t, &clock)
+		clock = t0.Add(time.Hour + 5*time.Minute)
+		if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, v2.ItemID, outboxReconcileDelivered, eV2[:12], clock); err != nil {
+			t.Fatal(err)
+		}
+		if held, _ := listOutboxHeld(OutboxSurfaceDesk); len(held) != 0 {
+			t.Fatalf("skewed v1 intent left held after confirming v2: %+v", held)
+		}
+		clock = t0.Add(time.Hour + 10*time.Minute)
+		sent := map[string]int{}
+		if err := outboxBasisPass(t, []OutboxCandidate{v2}, clock, true, sent); err != nil {
+			t.Fatal(err)
+		}
+		if sent[v2.ItemID+"@"+v2.ContentHash] != 0 {
+			t.Fatalf("v2 re-announced after confirmation: %v", sent)
+		}
+	})
+
+	t.Run("receiver confirmation of v2 clears earlier skewed v1", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		var clock time.Time
+		setOutboxWallClock(t, &clock)
+		_, eV2 := seedBoth(t, &clock)
+		clock = t0.Add(time.Hour + 5*time.Minute)
+		l, _ := loadOutboxLedger()
+		rec, rel := applyOutboxReceipts(&l, OutboxSurfaceDesk, outboxIntents(l, OutboxSurfaceDesk), map[string]bool{eV2: true}, clock)
+		if rec != 1 || rel != 0 || len(outboxIntents(l, OutboxSurfaceDesk)) != 0 {
+			t.Fatalf("applyOutboxReceipts: rec=%d rel=%d rem=%+v", rec, rel, outboxIntents(l, OutboxSurfaceDesk))
+		}
+		if ev := evaluateOutboxCandidate(l, OutboxSurfaceDesk, v2, clock.Add(5*time.Minute)); ev.Delta != OutboxDeltaRepeat {
+			t.Fatalf("after receiver confirm of v2: delta=%q, want repeat", ev.Delta)
+		}
+	})
+
+	t.Run("confirming older skewed v1 keeps genuinely newer post-step-back v2", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		var clock time.Time
+		setOutboxWallClock(t, &clock)
+		eV1, _ := seedBoth(t, &clock)
+		clock = t0.Add(time.Hour + 5*time.Minute)
+		if _, err := reconcileOutboxIntent(OutboxSurfaceDesk, v1.ItemID, outboxReconcileDelivered, eV1[:12], clock); err != nil {
+			t.Fatal(err)
+		}
+		held, _ := listOutboxHeld(OutboxSurfaceDesk)
+		if len(held) != 1 || held[0].ContentHash != v2.ContentHash {
+			t.Fatalf("held after confirming older skewed v1 = %+v, want v2 kept", held)
+		}
+
+		// Same via applyOutboxReceipts.
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		eV1, _ = seedBoth(t, &clock)
+		clock = t0.Add(time.Hour + 5*time.Minute)
+		l, _ := loadOutboxLedger()
+		rec, rel := applyOutboxReceipts(&l, OutboxSurfaceDesk, outboxIntents(l, OutboxSurfaceDesk), map[string]bool{eV1: true}, clock)
+		rem := outboxIntents(l, OutboxSurfaceDesk)
+		if rec != 1 || rel != 0 || len(rem) != 1 || rem[0].ContentHash != v2.ContentHash {
+			t.Fatalf("receiver confirm skewed v1: rec=%d rel=%d rem=%+v, want v2 kept", rec, rel, rem)
+		}
+	})
 }

@@ -346,13 +346,24 @@ func deleteOutboxIntent(l *OutboxLedger, in OutboxIntent) bool {
 }
 
 // clearOlderOutboxIntents drops itemID's unconfirmed deliveries recorded
-// before a delivery of it that is now confirmed (and, when wallNow is set,
-// skewed intents dated further ahead of wallNow than outboxReceiptGrace from
-// a clock that stepped back): the sink has that later one, so earlier
-// unconfirmed ones no longer matter.
+// before a delivery of it that is now confirmed (taking clock step-backs into
+// account via wallNow): when confirmed is not skewed (> wallNow+grace), both
+// earlier non-skewed intents and pre-step-back skewed intents are cleared; when
+// confirmed itself is skewed, non-skewed intents recorded after the step-back
+// are newer and kept.
 func clearOlderOutboxIntents(l *OutboxLedger, surface, itemID string, confirmed, wallNow time.Time) {
+	isSkewed := func(t time.Time) bool {
+		return !wallNow.IsZero() && t.After(wallNow.Add(outboxReceiptGrace))
+	}
+	confirmedSkewed := isSkewed(confirmed)
 	for _, in := range outboxIntentsFor(*l, surface, itemID) {
-		if in.RecordedAt.Before(confirmed) || (!wallNow.IsZero() && in.RecordedAt.After(wallNow.Add(outboxReceiptGrace))) {
+		inSkewed := isSkewed(in.RecordedAt)
+		switch {
+		case confirmedSkewed && !inSkewed:
+			continue
+		case !confirmedSkewed && inSkewed:
+			deleteOutboxIntent(l, in)
+		case in.RecordedAt.Before(confirmed):
 			deleteOutboxIntent(l, in)
 		}
 	}
@@ -375,16 +386,19 @@ func removeOwnedOutboxIntents(l *OutboxLedger, surface string, owned []OutboxInt
 
 // pruneVanishedOutboxIntents drops, on a full render, held intents for items
 // that are no longer pending: their delivery outcome no longer matters.
-// Event intents and intents recorded within outboxIntentPruneGrace (a
-// concurrent pass may still be delivering) stay.
-func pruneVanishedOutboxIntents(l *OutboxLedger, surface string, active map[string]bool, now time.Time) {
+// Event intents, intents from genuinely newer passes (even when this pass
+// took longer than outboxReceiptGrace to commit), and recent intents within
+// outboxIntentPruneGrace stay.
+func pruneVanishedOutboxIntents(l *OutboxLedger, surface string, active map[string]bool, now, wallNow time.Time) {
 	for _, in := range outboxIntents(*l, surface) {
 		if active[in.ItemID] || isOutboxEventID(in.ItemID) {
 			continue
 		}
 		if !now.IsZero() {
-			age := now.Sub(in.RecordedAt)
-			if age >= -outboxReceiptGrace && age < outboxIntentPruneGrace {
+			if outboxRecordIsNewer(in.RecordedAt, now, wallNow) {
+				continue
+			}
+			if !in.RecordedAt.After(now) && now.Sub(in.RecordedAt) < outboxIntentPruneGrace {
 				continue
 			}
 		}
@@ -510,7 +524,7 @@ func (p outboxPass) runEffects(deliver func([]OutboxIntent) error) (outboxPassRe
 		for id := range owned {
 			clearOlderOutboxIntents(&l, p.Surface, id, now, commitWall)
 		}
-		applyOutboxCommitAt(&l, p.Surface, p.Candidates, func(id string) bool { return owned[id] }, p.Cursor, p.ReplaceActive, now, commitWall)
+		applyOutboxCommitAt(&l, p.Surface, p.Candidates, func(id string) bool { return owned[id] }, owned, p.Cursor, p.ReplaceActive, now, commitWall)
 		outboxFault("commit-before-save")
 		return saveOutboxLedgerLocked(l)
 	})
@@ -773,35 +787,24 @@ func reconcileOutboxReceipts(surface string, src outboxReceiptSource, now time.T
 }
 
 // applyOutboxReceipts settles, in l, each held intent the destination vouched
-// for and that is still the same record. Releases drop a matching prior
-// receipted entry only if the item still holds another unconfirmed delivery
-// after all releases in the batch, so the result does not depend on order.
+// for and that is still the same record.
 func applyOutboxReceipts(l *OutboxLedger, surface string, held []OutboxIntent, got map[string]bool, now time.Time) (received, released int) {
 	ordered := slices.Clone(held)
 	sortOutboxIntents(ordered)
-	var releasedIntents []OutboxIntent
-	confirmedItems := map[string]bool{}
 	for _, in := range ordered {
 		has, vouched := got[in.EffectID()]
 		if live, ok := outboxIntentRecord(*l, in); !vouched || !ok || !live.sameRecord(in) {
 			continue
 		}
 		if !has {
-			deleteOutboxIntent(l, in)
-			releasedIntents = append(releasedIntents, in)
+			releaseOutboxForRedelivery(l, in)
 			released++
 			continue
 		}
 		deleteOutboxIntent(l, in)
-		clearOlderOutboxIntents(l, surface, in.ItemID, in.RecordedAt, time.Time{})
+		clearOlderOutboxIntents(l, surface, in.ItemID, in.RecordedAt, now)
 		received++
-		confirmedItems[in.ItemID] = true
 		recordOutboxIntentDelivered(l, in, now)
-	}
-	for _, in := range releasedIntents {
-		if !confirmedItems[in.ItemID] {
-			dropReleasedRevertEntry(l, in)
-		}
 	}
 	return received, released
 }
@@ -840,26 +843,14 @@ func releaseOutboxIntents(surface string, owned []OutboxIntent) error {
 	})
 }
 
-// releaseOutboxForRedelivery drops in's held intent so the next pass
-// announces its content in full when needed: if the item still holds another
-// unconfirmed delivery and the receipted entry already has in's content (a
-// change back past that other held delivery), the entry goes too so the next
-// pass announces it; if no other delivery remains held, the receipted entry
-// still reflects what the sink last received and stays.
+// releaseOutboxForRedelivery drops in's held intent. Any prior receipted entry
+// stays intact: if the item still holds another unconfirmed delivery,
+// evaluateOutboxCandidateIntents already classifies a change back to that
+// entry's content as OutboxDeltaChanged (revertedPastHeld); if all held
+// deliveries are released without reaching the sink, the prior receipted entry
+// still reflects what the sink last received and prevents a duplicate.
 func releaseOutboxForRedelivery(l *OutboxLedger, in OutboxIntent) {
 	deleteOutboxIntent(l, in)
-	dropReleasedRevertEntry(l, in)
-}
-
-func dropReleasedRevertEntry(l *OutboxLedger, in OutboxIntent) {
-	if len(outboxIntentsFor(*l, in.Surface, in.ItemID)) == 0 {
-		return
-	}
-	ch := l.Channels[in.Surface]
-	if e, ok := ch.Entries[in.ItemID]; ok && e.LastReportedStatus == in.Status && e.ContentHash == in.ContentHash {
-		delete(ch.Entries, in.ItemID)
-		l.Channels[in.Surface] = ch
-	}
 }
 
 // applyOutboxCommit advances surface's entries and delivery cursor in l.
@@ -871,11 +862,14 @@ func dropReleasedRevertEntry(l *OutboxLedger, in OutboxIntent) {
 // delta), candidates merge into existing entries and the cursor advances
 // monotonically.
 func applyOutboxCommit(l *OutboxLedger, surface string, candidates []OutboxCandidate, announced func(string) bool, cursor string, replaceActive bool, now time.Time) OutboxSurfaceState {
-	return applyOutboxCommitAt(l, surface, candidates, announced, cursor, replaceActive, now, outboxIntentTime(outboxWallNow()))
+	return applyOutboxCommitAt(l, surface, candidates, announced, nil, cursor, replaceActive, now, outboxIntentTime(outboxWallNow()))
 }
 
-func applyOutboxCommitAt(l *OutboxLedger, surface string, candidates []OutboxCandidate, announced func(string) bool, cursor string, replaceActive bool, now, wallNow time.Time) OutboxSurfaceState {
+func applyOutboxCommitAt(l *OutboxLedger, surface string, candidates []OutboxCandidate, announced func(string) bool, receipted map[string]bool, cursor string, replaceActive bool, now, wallNow time.Time) OutboxSurfaceState {
 	l.normalize()
+	if !now.IsZero() {
+		now = outboxIntentTime(now)
+	}
 	if wallNow.IsZero() {
 		wallNow = outboxIntentTime(outboxWallNow())
 	}
@@ -898,12 +892,12 @@ func applyOutboxCommitAt(l *OutboxLedger, surface string, candidates []OutboxCan
 		eval := evaluateOutboxCandidateIntents(prev, intentIdx[cand.ItemID], cand, now)
 		pe, hasPrev := prev.Entries[cand.ItemID]
 		newer := hasPrev && outboxRecordIsNewer(pe.LastReportedAt, now, wallNow)
-		if entry, keep := nextOutboxCommitEntry(eval, cand, pe, hasPrev, newer, announced(cand.ItemID)); keep {
+		if entry, keep := nextOutboxCommitEntry(eval, cand, pe, hasPrev, newer, announced(cand.ItemID), receipted[cand.ItemID], now); keep {
 			nextEntries[cand.ItemID] = entry
 		}
 	}
 	if replaceActive {
-		pruneVanishedOutboxIntents(l, surface, active, now)
+		pruneVanishedOutboxIntents(l, surface, active, now, wallNow)
 	}
 	nextCursor := prev.Cursor
 	if cursor != "" && (nextCursor == "" || cursor > nextCursor) {
@@ -918,12 +912,25 @@ func applyOutboxCommitAt(l *OutboxLedger, surface string, candidates []OutboxCan
 	return updated
 }
 
-func nextOutboxCommitEntry(eval OutboxEvaluation, cand OutboxCandidate, pe OutboxEntry, hasPrev, newer, announced bool) (OutboxEntry, bool) {
+func nextOutboxCommitEntry(eval OutboxEvaluation, cand OutboxCandidate, pe OutboxEntry, hasPrev, newer, announced, receipted bool, now time.Time) (OutboxEntry, bool) {
 	sameContent := hasPrev && pe.LastReportedStatus == cand.Status && pe.ContentHash == cand.ContentHash
 	switch {
+	case receipted && (!newer || sameContent):
+		// This pass delivered an announcement whose intent it still owns:
+		// always record the fresh occurrence (FirstReportedAt=now, DayCount=1)
+		// so the receipted EffectID matches the delivered effect even when a
+		// prior held intent was cleared before commit.
+		return OutboxEntry{
+			ItemID:             cand.ItemID,
+			LastReportedStatus: cand.Status,
+			FirstReportedAt:    now,
+			LastReportedAt:     now,
+			DayCount:           1,
+			ContentHash:        cand.ContentHash,
+		}, true
 	case outboxAnnounces(eval.Delta) && announced && (!newer || sameContent):
-		// This pass's own receipt: record now without carrying any skewed
-		// future LastReportedAt forward.
+		// Render-only commit: record now without carrying any skewed future
+		// LastReportedAt forward.
 		return eval.NextEntry, true
 	case newer:
 		return pe, true // a newer pass's record stands
@@ -1113,7 +1120,7 @@ func reconcileOutboxIntent(surface, itemID, outcome, effectPrefix string, now ti
 		got = in
 		if outcome == outboxReconcileDelivered {
 			deleteOutboxIntent(&l, in)
-			clearOlderOutboxIntents(&l, surface, itemID, in.RecordedAt, time.Time{})
+			clearOlderOutboxIntents(&l, surface, itemID, in.RecordedAt, now)
 			recordOutboxIntentDelivered(&l, in, now)
 		} else {
 			releaseOutboxForRedelivery(&l, in)
