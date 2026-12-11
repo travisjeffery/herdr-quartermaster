@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -293,7 +294,7 @@ func TestStoreReopenCLIRestoreEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rep postgres.VerifyReport
-	if err := c.runJSON(t, &rep, "verify"); err == nil || rep.OK || !strings.Contains(strings.Join(rep.Failures, ";"), "evidence validator unavailable") {
+	if err := c.runJSON(t, &rep, "verify"); err == nil || rep.OK || rep.State != postgres.BarrierRefused || len(rep.Failures) == 0 || strings.Contains(strings.Join(rep.Failures, ";"), "evidence validator unavailable") {
 		t.Fatalf("CLI must keep writers fenced without independent validation: %v %+v", err, rep)
 	}
 	// Qualify the transaction against the fixture's independent post-backup
@@ -323,8 +324,8 @@ func TestStoreReopenCLIRestoreEndToEnd(t *testing.T) {
 	if err := c.runJSON(t, &st, "status"); err != nil || !st.WritersAllowed || st.LastReleased == nil || st.LastReleased.ReleaseReport == nil {
 		t.Fatalf("status after release: %v %+v", err, st)
 	}
-	if hooks := st.LastReleased.ReleaseReport.Hooks; len(hooks) == 0 || hooks[0] != "event_cursor_refusal" {
-		t.Fatalf("the cursor self-check hook did not run: %v", hooks)
+	if hooks := st.LastReleased.ReleaseReport.Hooks; !slices.Contains(hooks, "event_cursor_refusal") || !slices.Contains(hooks, "restore_floors") {
+		t.Fatalf("expected event_cursor_refusal and restore_floors hooks to run: %v", hooks)
 	}
 
 	// Writers are back. New writes pass the cursor's position, and the cursor
