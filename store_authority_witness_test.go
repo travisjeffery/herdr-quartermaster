@@ -263,11 +263,24 @@ func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
 	}
 
 	// Scenario A: restore loses a sealed close whose redo the witness holds.
-	backupA := env.snapshotPGData(t, "pgdata-a")
+	backupA := filepath.Join(env.fx.root, "checkpoint.dump")
+	p := env.fx.paths
+	port := fmt.Sprint(p.Port)
+	if out, err := runPGCmd(ctx, nil, env.fx.bins.PGDump, "-h", p.SocketDir, "-p", port, "-d", p.Database, "-Fc", "-f", backupA); err != nil {
+		t.Fatalf("dump fixture: %v: %s", err, out)
+	}
 	if err := env.close(t2); err != nil {
 		t.Fatalf("sealed close %s: %v", t2, err)
 	}
-	env.restorePGData(t, backupA, "pgdata-before-a")
+	// Keep the newer database untouched under another name. Restore the
+	// dump into a fresh database on the fixture socket, including its marker.
+	env.restart()
+	if out, err := runPGCmd(ctx, nil, env.fx.bins.PSQL, "-X", "-h", p.SocketDir, "-p", port, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "ALTER DATABASE "+pgSQLIdent(p.Database)+" RENAME TO retained_newer"); err != nil {
+		t.Fatalf("retain newer fixture database: %v: %s", err, out)
+	}
+	if out, err := runPGCmd(ctx, nil, env.fx.bins.PGRestore, "--exit-on-error", "--create", "-h", p.SocketDir, "-p", port, "-d", "postgres", backupA); err != nil {
+		t.Fatalf("restore checkpoint into fresh fixture database: %v: %s", err, out)
+	}
 	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t2+"';"); got != "open" {
 		t.Fatalf("restored %s status = %q, want open (older PGDATA)", t2, got)
 	}

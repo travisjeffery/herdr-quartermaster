@@ -28,16 +28,18 @@ const (
 // restore that loses it is detected and, when the witness still holds its
 // redo, replayed read/repair-only.
 type DirectCloseRecord struct {
-	TaskID         string    `json:"task_id"`
-	Incarnation    int       `json:"incarnation"`
-	CloseMode      string    `json:"close_mode"`
-	EvalState      string    `json:"eval_state"`
-	VerifierStatus string    `json:"verifier_status"`
-	Actor          string    `json:"actor"`
-	Reason         string    `json:"reason"`
-	CommitPos      uint64    `json:"commit_pos"`
-	FenceTerm      uint64    `json:"fence_term"`
-	ClosedAt       time.Time `json:"closed_at"`
+	TaskID          string    `json:"task_id"`
+	Incarnation     int       `json:"incarnation"`
+	CloseMode       string    `json:"close_mode"`
+	EvalState       string    `json:"eval_state"`
+	VerifierStatus  string    `json:"verifier_status"`
+	Actor           string    `json:"actor"`
+	Reason          string    `json:"reason"`
+	CommitPos       uint64    `json:"commit_pos"`
+	FenceTerm       uint64    `json:"fence_term"`
+	ClosedAt        time.Time `json:"closed_at"`
+	TaskCreatedAt   time.Time `json:"task_created_at"`
+	PriorAdmissions int       `json:"prior_admissions"`
 }
 
 // DirectCloseKey is the snapshot key of a direct close: one per task incarnation.
@@ -49,8 +51,10 @@ func DirectCloseKey(taskID string, incarnation int) string {
 // Incarnation. The storage owner re-checks, under its row lock, that the task
 // still exists at that incarnation and is not closed.
 type DirectCloseRequest struct {
-	TaskID      string
-	Incarnation int
+	TaskID          string
+	Incarnation     int
+	TaskCreatedAt   time.Time
+	PriorAdmissions int
 	// Operator selects direct_local_operator/operator_eval/not_run; otherwise
 	// standalone_verifier_cli/verified_pass/pass.
 	Operator bool
@@ -124,16 +128,18 @@ func (e *Engine) CommitDirectClose(ctx context.Context, req DirectCloseRequest) 
 			return outErr
 		}
 		rec := &DirectCloseRecord{
-			TaskID:         req.TaskID,
-			Incarnation:    req.Incarnation,
-			CloseMode:      mode,
-			EvalState:      eval,
-			VerifierStatus: verifier,
-			Actor:          strings.TrimSpace(req.Actor),
-			Reason:         req.Reason,
-			CommitPos:      m.CommitPos + 1,
-			FenceTerm:      m.FenceTerm,
-			ClosedAt:       now,
+			TaskID:          req.TaskID,
+			Incarnation:     req.Incarnation,
+			CloseMode:       mode,
+			EvalState:       eval,
+			VerifierStatus:  verifier,
+			Actor:           strings.TrimSpace(req.Actor),
+			Reason:          req.Reason,
+			CommitPos:       m.CommitPos + 1,
+			FenceTerm:       m.FenceTerm,
+			ClosedAt:        now,
+			TaskCreatedAt:   normalizeStoredTime(req.TaskCreatedAt),
+			PriorAdmissions: req.PriorAdmissions,
 		}
 		tx.PutDirectClose(rec)
 		tx.AppendAudit(AuditEntry{
@@ -190,7 +196,7 @@ func (e *Engine) RecordWitnessEnrollment(ctx context.Context, witnessID, actor s
 			outErr = perr
 			return perr
 		}
-		if prior := EnrolledWitnessID(tx.Snapshot()); prior != "" {
+		if prior := txEnrolledWitnessID(tx); prior != "" {
 			outErr = NewError(CodeInvalidTransition, map[string]any{
 				"reason":     "witness_already_enrolled",
 				"witness_id": prior,
@@ -220,12 +226,25 @@ func EnrolledWitnessID(snap *StateSnapshot) string {
 	if snap == nil {
 		return ""
 	}
-	for i := len(snap.Audit) - 1; i >= 0; i-- {
-		if snap.Audit[i].Operation == OperationWitnessEnroll {
-			return snap.Audit[i].ObjectID
+	return enrolledWitnessInAudit(snap.Audit)
+}
+
+func enrolledWitnessInAudit(audit []AuditEntry) string {
+	for i := len(audit) - 1; i >= 0; i-- {
+		if audit[i].Operation == OperationWitnessEnroll {
+			return audit[i].ObjectID
 		}
 	}
 	return ""
+}
+
+// txEnrolledWitnessID reads the enrolled witness id from the working state
+// without cloning the snapshot when the transaction allows it.
+func txEnrolledWitnessID(tx StoreTx) string {
+	if mt, ok := tx.(*MemTx); ok {
+		return enrolledWitnessInAudit(mt.state.Audit)
+	}
+	return EnrolledWitnessID(tx.Snapshot())
 }
 
 // lockedNow samples the engine clock; callers invoke it inside RunTx.

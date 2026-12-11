@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -32,8 +33,14 @@ type authDirectCloseProof struct {
 
 func authLoadDirectCloses(ctx context.Context, q authQuerier, snap *waitauthority.StateSnapshot, _ bool) error {
 	rows, err := q.Query(ctx, `SELECT task_id, task_incarnation, close_mode, eval_state, commit_pos, fence_term,
-			verifier_status, proof_json
-		FROM qm_auth.close_proofs WHERE proof_json->>'authority_path' = $1 ORDER BY id`, authDirectClosePath)
+			verifier_status, proof_json, COALESCE(t.created_at = (proof_json->'record'->>'task_created_at')::timestamptz
+			AND t.incarnation >= task_incarnation
+			AND t.close_admissions >= 1+(proof_json->'record'->>'prior_admissions')::integer
+			AND (t.incarnation > task_incarnation OR (t.status='closed' AND t.closed_at=(proof_json->'record'->>'closed_at')::timestamptz
+			 AND t.close_reason=proof_json->'record'->>'reason' AND t.last_close_eval_state=p.eval_state
+			 AND t.close_admissions=1+(proof_json->'record'->>'prior_admissions')::integer)), false)
+		FROM qm_auth.close_proofs p LEFT JOIN qm_core.tasks t ON t.id=p.task_id
+		WHERE proof_json->>'authority_path' = $1 ORDER BY p.id`, authDirectClosePath)
 	if err != nil {
 		return fmt.Errorf("%w: load direct closes: %v", store.ErrUnavailable, err)
 	}
@@ -44,8 +51,9 @@ func authLoadDirectCloses(ctx context.Context, q authQuerier, snap *waitauthorit
 			inc                          int
 			pos, term                    int64
 			raw                          []byte
+			rowMatches                   bool
 		)
-		if err := rows.Scan(&taskID, &inc, &mode, &eval, &pos, &term, &verifier, &raw); err != nil {
+		if err := rows.Scan(&taskID, &inc, &mode, &eval, &pos, &term, &verifier, &raw, &rowMatches); err != nil {
 			return fmt.Errorf("%w: scan direct close: %v", store.ErrCorrupt, err)
 		}
 		var p authDirectCloseProof
@@ -54,7 +62,7 @@ func authLoadDirectCloses(ctx context.Context, q authQuerier, snap *waitauthorit
 		}
 		r := p.Record
 		r.ClosedAt = r.ClosedAt.UTC()
-		if r.TaskID != taskID || r.Incarnation != inc || r.CloseMode != mode || r.EvalState != eval ||
+		if !rowMatches || p.TaskID != taskID || p.Incarnation != inc || p.CloseMode != mode || p.By != r.Actor || p.Reason != r.Reason || p.VerifierStatus != verifier || r.TaskID != taskID || r.Incarnation != inc || r.CloseMode != mode || r.EvalState != eval ||
 			r.VerifierStatus != verifier || pos < 0 || term < 0 || r.CommitPos != uint64(pos) || r.FenceTerm != uint64(term) {
 			return fmt.Errorf("%w: direct close proof columns disagree with its record for %s#%d", store.ErrCorrupt, taskID, inc)
 		}
@@ -119,9 +127,10 @@ func authApplyDirectClose(ctx context.Context, q authQuerier, r *waitauthority.D
 		status          string
 		incarnation     int
 		closeAdmissions int
+		created         time.Time
 	)
-	err := q.QueryRow(ctx, `SELECT status, incarnation, close_admissions FROM qm_core.tasks WHERE id = $1 FOR UPDATE`,
-		r.TaskID).Scan(&status, &incarnation, &closeAdmissions)
+	err := q.QueryRow(ctx, `SELECT status, incarnation, close_admissions, created_at FROM qm_core.tasks WHERE id = $1 FOR UPDATE`,
+		r.TaskID).Scan(&status, &incarnation, &closeAdmissions, &created)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("task %s: %w", r.TaskID, store.ErrTaskNotFound)
 	}
@@ -132,6 +141,13 @@ func authApplyDirectClose(ctx context.Context, q authQuerier, r *waitauthority.D
 		return fmt.Errorf("%w: task %s is at incarnation %d, close was sealed for %d", store.ErrConflict, r.TaskID, incarnation, r.Incarnation)
 	}
 	alreadyClosed := status == store.StatusClosed
+	want := r.PriorAdmissions
+	if seed && alreadyClosed {
+		want++
+	}
+	if !created.Equal(r.TaskCreatedAt) || closeAdmissions != want {
+		return fmt.Errorf("%w: task %s does not match the sealed close preconditions", store.ErrConflict, r.TaskID)
+	}
 	if alreadyClosed && !seed {
 		return fmt.Errorf("%w: task %s is already closed", store.ErrConflict, r.TaskID)
 	}

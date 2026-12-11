@@ -23,14 +23,14 @@ func TestAuthorityWitnessDirectClose(t *testing.T) {
 	c.reset(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	now := time.Date(2026, 4, 2, 9, 30, 0, 0, time.UTC)
 	// wt-3 sits at incarnation 2, so a close sealed for incarnation 1 is stale.
 	for id, inc := range map[string]int{"wt-1": 1, "wt-2": 1, "wt-3": 2} {
-		if _, err := c.admin.Pool().Exec(ctx, `INSERT INTO qm_core.tasks (id, title, incarnation) VALUES ($1, $1, $2)`, id, inc); err != nil {
+		if _, err := c.admin.Pool().Exec(ctx, `INSERT INTO qm_core.tasks (id, title, incarnation, created_at) VALUES ($1, $1, $2, $3)`, id, inc, now); err != nil {
 			t.Fatalf("insert %s: %v", id, err)
 		}
 	}
 
-	now := time.Date(2026, 4, 2, 9, 30, 0, 0, time.UTC)
 	clock := waitauthority.NewFixedClock(now)
 	st, err := NewAuthorityStore(ctx, c.authDB, c.pg.installationID)
 	if err != nil {
@@ -71,11 +71,11 @@ func TestAuthorityWitnessDirectClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, perr := eng.CommitDirectClose(ctx, waitauthority.DirectCloseRequest{TaskID: "wt-1", Incarnation: 1, Operator: true, Actor: "alice", Reason: "shipped"}); perr != nil {
+	if _, perr := eng.CommitDirectClose(ctx, waitauthority.DirectCloseRequest{TaskID: "wt-1", TaskCreatedAt: now, Incarnation: 1, Operator: true, Actor: "alice", Reason: "shipped"}); perr != nil {
 		t.Fatalf("close wt-1: %v", perr)
 	}
 	clock.Set(now.Add(time.Minute))
-	if _, perr := eng.CommitDirectClose(ctx, waitauthority.DirectCloseRequest{TaskID: "wt-2", Incarnation: 1, Actor: "verifier", Reason: "verified"}); perr != nil {
+	if _, perr := eng.CommitDirectClose(ctx, waitauthority.DirectCloseRequest{TaskID: "wt-2", TaskCreatedAt: now, Incarnation: 1, Actor: "verifier", Reason: "verified"}); perr != nil {
 		t.Fatalf("close wt-2: %v", perr)
 	}
 
@@ -146,8 +146,8 @@ func TestAuthorityWitnessDirectClose(t *testing.T) {
 	if _, err := c.admin.Pool().Exec(ctx, `UPDATE qm_auth.close_proofs SET proof_json = jsonb_set(proof_json, '{record,reason}', '"forged"') WHERE task_id = 'wt-1'`); err != nil {
 		t.Fatal(err)
 	}
-	if res := eng.CheckContinuity(ctx); res.Status != waitauthority.ContinuityDiverged {
-		t.Fatalf("forged reason: %+v, want diverged", res)
+	if res := eng.CheckContinuity(ctx); res.Status != waitauthority.ContinuityUnavailable {
+		t.Fatalf("inconsistent sealed reason: %+v, want unavailable", res)
 	}
 	if _, err := c.admin.Pool().Exec(ctx, `UPDATE qm_auth.close_proofs SET proof_json = jsonb_set(proof_json, '{record,reason}', '"shipped"'), commit_pos = 7 WHERE task_id = 'wt-1'`); err != nil {
 		t.Fatal(err)
@@ -177,7 +177,8 @@ func TestAuthorityWitnessDirectClose(t *testing.T) {
 	// commit as a gap: both reads happen under the storage owner's lock.
 	const n = 12
 	for i := range n {
-		if _, err := c.admin.Pool().Exec(ctx, `INSERT INTO qm_core.tasks (id, title) VALUES ($1, $1)`, fmt.Sprintf("wc-%d", i)); err != nil {
+		id := fmt.Sprintf("wc-%d", i)
+		if _, err := c.admin.Pool().Exec(ctx, `INSERT INTO qm_core.tasks (id, title, created_at) VALUES ($1, $1, $2)`, id, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -196,7 +197,7 @@ func TestAuthorityWitnessDirectClose(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		for i := range n {
-			if _, perr := eng.CommitDirectClose(ctx, waitauthority.DirectCloseRequest{TaskID: fmt.Sprintf("wc-%d", i), Incarnation: 1, Operator: true}); perr != nil {
+			if _, perr := eng.CommitDirectClose(ctx, waitauthority.DirectCloseRequest{TaskID: fmt.Sprintf("wc-%d", i), TaskCreatedAt: now, Incarnation: 1, Operator: true}); perr != nil {
 				done <- perr
 				return
 			}

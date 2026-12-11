@@ -637,7 +637,7 @@ func TestFileWitnessConcurrentHandlesSerializeAppends(t *testing.T) {
 				}
 				snap := NewStateSnapshot(InstallationMeta{
 					InstallationID: "inst-fw-0001", HistoryLineage: "lin-fw-0001", Epoch: 1, FenceTerm: 1,
-					CommitPos: fr.FrontierPos + 1, Mode: AuthorityGradeAuthoritativeV2, MinVersion: ProtocolVersion,
+					CommitPos: fr.FrontierPos + 1, Mode: AuthorityGradeAuthoritativeV2, MinVersion: ProtocolVersion, LastTimeHighWater: f.now.Add(time.Hour),
 				})
 				snap.Audit = append(snap.Audit, AuditEntry{Operation: fmt.Sprintf("h%d-%d", i, done)})
 				redo, _ := MarshalSnapshotDeterministic(snap)
@@ -874,9 +874,21 @@ func TestEnrolledInstallationNeverSealsWithoutWitness(t *testing.T) {
 		t.Fatalf("VerifyRestoreContinuity: %v", perr)
 	}
 	before := f.store.Snapshot().Meta
-	noWitness := f.engine(t, nil)
-	if perr := noWitness.ReleaseFromStopped(context.Background(), ReleaseRequest{NewFenceTerm: 5, IsolationConfirmed: true, ValidClockAndConfig: true, IndeterminateDispositionsOwned: true}); perr == nil {
-		t.Fatal("release sealed without a witness on an enrolled installation")
+	other := f.opts()
+	other.Dir = filepath.Join(f.root, "another")
+	otherWitness, err := InitFileWitness(other, f.store.Snapshot(), f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memoryWitness, err := NewInMemoryWitness(f.store.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wrong := range []Witness{nil, memoryWitness, otherWitness} {
+		eng := f.engine(t, wrong)
+		if perr := eng.ReleaseFromStopped(context.Background(), ReleaseRequest{NewFenceTerm: 5, IsolationConfirmed: true, ValidClockAndConfig: true, IndeterminateDispositionsOwned: true}); perr == nil {
+			t.Fatal("release accepted without the enrolled witness")
+		}
 	}
 	if after := f.store.Snapshot().Meta; after.CommitPos != before.CommitPos || after.Barrier != BarrierStopped {
 		t.Fatalf("meta after witnessless release = %+v", after)
@@ -908,6 +920,9 @@ func TestFileWitnessRefusesSymlinkedFilesAndPreQualifiesBeforeCreate(t *testing.
 		t.Fatalf("symlinked lock file err = %v, want ErrWitnessInsecure", err)
 	}
 	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(f.logPath())

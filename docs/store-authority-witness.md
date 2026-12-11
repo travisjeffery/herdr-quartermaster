@@ -113,12 +113,15 @@ continuity report is false.
 
 A different `st_dev` is the strongest check available locally. It cannot prove
 that two filesystems are on different physical media or hosts. The operator
-still chooses a location that does not share PGDATA's failure domain.
+must attest that the mount is durable, survives loss or rewind of PGDATA, and
+is never restored alongside it. Use a trusted OS identity: mode bits cannot
+isolate an untrusted worker running under the witness owner's uid. These
+checks do not attest media placement, replication, or custody for an installer.
 
 ## Startup gate
 
-The first authority use in each process opens the witness and runs
-`Engine.GateContinuity`, before it reads any task row. Storage, the witness
+The Postgres runtime runs `Engine.GateContinuity` at startup when a witness
+is configured, and requires a successful gate before handing out authority. Storage, the witness
 read barrier, and the clock are all read inside one storage transaction under
 the installation lock. Every writer holds that lock from the witness append
 through `COMMIT`, so a commit in flight never looks like a gap or a clock
@@ -154,8 +157,17 @@ PGDATA never had), release is refused.
 
 ## Read-only frontier contract for restore and reopen gates
 
+For offline restore verification, call `postgres.VerifyAuthorityFrontier(ctx, tx,
+ witnessDir)` in the maintenance transaction while writers are fenced. It reads
+PGDATA from the connected server and checks the enrolled witness against the
+normalized authority rows and saved root. Require **both** a nil error and
+`result.Verified()`; a missing installation is not a verified empty frontier.
+This function cannot enroll, replay, release, or dial a writer. Recheck inside
+the release transaction. Deployment still needs independent custody, a durable
+mount, and proof that old writers have been fenced.
+
 `pgRuntime.authorityContinuityStatus(ctx)` returns `authorityContinuityReport`
-and never writes:
+without changing the authority or witness history:
 
 - `continuity`: `waitauthority.ContinuityResult`, containing the status and
   reason; installation, lineage, and epoch; storage commit position, root,
@@ -196,7 +208,8 @@ reopen gates must treat anything else as unproven.
   authority_witness_dir` key, and those files belong to other work. Until both
   exist, a live Postgres install cannot enroll from the CLI, so Postgres
   closes are refused.
-- **One local witness.** There is no quorum. `QuorumVerified` means the log was
+- **One local witness.** There is no distributed quorum or cross-host fence.
+  The filesystem must implement reliable local flock, fsync, and atomic rename. `QuorumVerified` means the log was
   read from fsync'd storage under the witness lock after full validation.
 - **No torn-tail repair.** Recovering from a torn tail is an operator decision,
   and there is no tool for it. The installation stays refused until the log is
@@ -218,7 +231,8 @@ reopen gates must treat anything else as unproven.
 - **Failed enrollment needs manual cleanup.** If `RecordWitnessEnrollment`
   fails after `InitFileWitness` has written the genesis log, retrying
   enrollment in the same directory is refused (`ErrWitnessExists`). The
-  operator must first confirm that storage has no enrollment record, then
-  remove that directory.
+  operator must preserve both copies and investigate the last durable frame
+  and storage transaction. Absence of a database record alone does not prove
+  that an append failed. There is no automatic reset or re-enrollment.
 - **Unix only.** Ownership, device ids, and `flock` are Unix features. On other
   platforms, opening the witness fails closed.

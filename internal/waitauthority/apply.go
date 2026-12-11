@@ -99,6 +99,9 @@ type ApplyWait interface {
 // EngineConfig configures the single-authority ApplyWait engine.
 type EngineConfig struct {
 	Custody CustodyConfig
+	// RequireWitnessEnrollment makes a missing enrollment a hard refusal, even
+	// if both copies appear to match. The one-shot enrollment path is separate.
+	RequireWitnessEnrollment bool
 	// VerifyCalls optionally counts Ed25519 signature verification invocations
 	// so tests can prove verify_calls == 0 on early raw-byte/frozen-equality
 	// rejections and verify_calls == 1 on single-message signature failures.
@@ -109,13 +112,14 @@ type EngineConfig struct {
 
 // Engine is the transactional single-authority implementation of ApplyWait.
 type Engine struct {
-	store         StorageBackend
-	witness       Witness
-	clock         Clock
-	custody       CustodyConfig
-	verifyCalls   *atomic.Int64
-	idGen         func(prefix string) string
-	forcedStopped atomic.Bool
+	store             StorageBackend
+	witness           Witness
+	clock             Clock
+	custody           CustodyConfig
+	verifyCalls       *atomic.Int64
+	idGen             func(prefix string) string
+	forcedStopped     atomic.Bool
+	requireEnrollment bool
 }
 
 // NewEngine validates custody configuration and returns a new ApplyWait Engine.
@@ -130,12 +134,13 @@ func NewEngine(cfg EngineConfig, store StorageBackend, witness Witness, clock Cl
 		clock = SystemClock{}
 	}
 	return &Engine{
-		store:       store,
-		witness:     witness,
-		clock:       clock,
-		custody:     cfg.Custody,
-		verifyCalls: cfg.VerifyCalls,
-		idGen:       cfg.IDGenerator,
+		store:             store,
+		witness:           witness,
+		clock:             clock,
+		custody:           cfg.Custody,
+		verifyCalls:       cfg.VerifyCalls,
+		idGen:             cfg.IDGenerator,
+		requireEnrollment: cfg.RequireWitnessEnrollment,
 	}, nil
 }
 
@@ -207,6 +212,24 @@ func (e *Engine) checkTxBarrierAndFence(tx StoreTx, reqFenceTerm uint64, now tim
 }
 
 func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Time, operation string, witnessSealed *bool) *ProtocolError {
+	// An installation enrolled with a witness only ever advances by sealing
+	// against that same witness: never unsealed, never against another one.
+	// Refusing here aborts the tx without latching STOPPED.
+	if enrolled := txEnrolledWitnessID(tx); enrolled != "" || e.requireEnrollment {
+		if enrolled == "" {
+			return NewStoppedBarrierError()
+		}
+		if e.witness == nil {
+			perr := NewStoppedBarrierError()
+			perr.InternalReason = "witness_unavailable"
+			return perr
+		}
+		if witnessIdentity(e.witness) != enrolled {
+			perr := NewStoppedBarrierError()
+			perr.InternalReason = "witness_identity_mismatch"
+			return perr
+		}
+	}
 	m := tx.Meta()
 	// Capture prev root from the pre-tx snapshot recorded at tx start (no lock re-entry).
 	prevRoot := tx.PrevStateRoot()
@@ -221,12 +244,6 @@ func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Tim
 		return perr
 	}
 	if e.witness == nil {
-		// An installation enrolled with a witness never advances unsealed.
-		if EnrolledWitnessID(tx.Snapshot()) != "" {
-			perr := NewStoppedBarrierError()
-			perr.InternalReason = "witness_unavailable"
-			return perr
-		}
 		return nil
 	}
 
@@ -248,7 +265,7 @@ func (e *Engine) sealTxWithWitness(ctx context.Context, tx StoreTx, now time.Tim
 		Operation:        operation,
 		RedoSnapshotJSON: redoJSON,
 	})
-	if err != nil || !att.QuorumVerified {
+	if err != nil || !att.QuorumVerified || att.CommitPos != m.CommitPos || att.Epoch != m.Epoch || att.FenceTerm != m.FenceTerm || att.StateRoot != newRoot || !att.CommittedAt.Equal(now) {
 		// Witness failure aborts the storage tx (caller will rollback) and we
 		// mark InternalReason so finalizeTxErr flips the installation to STOPPED.
 		perr := NewStoppedBarrierError()

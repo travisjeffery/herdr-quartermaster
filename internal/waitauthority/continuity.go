@@ -85,6 +85,22 @@ func (e *Engine) CheckContinuity(ctx context.Context) ContinuityResult {
 	return res
 }
 
+// VerifyEnrolledSnapshot compares a frozen storage snapshot in maintenance
+// mode. Unlike CheckContinuity, it never accepts a fixture location or an
+// installation that lacks a witness enrollment record.
+func (w *FileWitness) VerifyEnrolledSnapshot(ctx context.Context, snap *StateSnapshot) (ContinuityResult, error) {
+	if snap == nil || !w.Independence().Qualified() || EnrolledWitnessID(snap) != w.ID() {
+		return ContinuityResult{Status: ContinuityUnavailable}, errors.New("independent witness enrollment not verified")
+	}
+	f, err := w.ReadBarrier(ctx, snap.Meta.InstallationID, snap.Meta.HistoryLineage)
+	now, bounded := (SystemClock{}).Now()
+	r := classifyContinuity(snap, w, f, err, now, bounded)
+	if !r.Verified() {
+		return r, errors.New("authority continuity not verified: " + r.Reason)
+	}
+	return r, nil
+}
+
 // GateContinuity is the startup gate: it classifies like CheckContinuity and,
 // in the same storage transaction, latches the STOPPED barrier when an ACTIVE
 // installation positively disagrees with a correctly identified witness
@@ -175,7 +191,7 @@ func classifyContinuity(snap *StateSnapshot, w Witness, f WitnessFrontier, ferr 
 		res.Status, res.Reason = ContinuityUnavailable, "witness_quorum_or_fencing_unverified"
 	case f.InstallationID != m.InstallationID || f.HistoryLineage != m.HistoryLineage:
 		res.Status, res.Reason = ContinuityForeign, "witness_lineage_mismatch"
-	case res.EnrolledWitnessID != "" && res.WitnessID != "" && res.EnrolledWitnessID != res.WitnessID:
+	case res.EnrolledWitnessID != "" && res.EnrolledWitnessID != res.WitnessID:
 		res.Status, res.Reason = ContinuityForeign, "witness_identity_mismatch"
 	case f.Epoch != m.Epoch:
 		res.Status, res.Reason = ContinuityDiverged, "witness_epoch_mismatch"

@@ -64,7 +64,10 @@ func (w *FileWitness) lockFile(ctx context.Context, exclusive bool) (func(), err
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	f, err := openNoFollow(w.lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NONBLOCK, 0o600)
+	f, err := openNoFollow(w.lockPath, os.O_RDONLY, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrWitnessMissing
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: open witness lock: %v", ErrWitnessInsecure, err)
 	}
@@ -108,7 +111,9 @@ func (w *FileWitness) lockFile(ctx context.Context, exclusive bool) (func(), err
 	}, nil
 }
 
-// openNoFollow opens path without following a final symlink.
+// openNoFollow opens path without following a final symlink and without
+// blocking on a FIFO or device planted in its place (O_NONBLOCK has no effect
+// on the regular files the callers then require).
 func openNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
-	return os.OpenFile(path, flag|syscall.O_NOFOLLOW, perm)
+	return os.OpenFile(path, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
 }

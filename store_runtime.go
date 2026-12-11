@@ -361,6 +361,12 @@ func openRuntimePG(ctx context.Context) (*pgRuntime, bool, error) {
 		ops:      postgres.NewOpsStore(appDB, opOpts),
 	}
 	rt.setRepoCfg(repoCfg)
+	// Initialize the authority gate before publishing the runtime. An authority
+	// refusal does not select legacy or grant authority to app connections;
+	// authority() rechecks a failed gate before every authority use.
+	if authorityWitnessDir(os.Getenv) != "" {
+		_, _ = rt.authority(openCtx)
+	}
 
 	pgRuntimeMu.Lock()
 	if existing, ok := pgRuntimeCache[key]; ok {

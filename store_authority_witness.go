@@ -141,7 +141,7 @@ func (rt *pgRuntime) openAuthority(ctx context.Context) (*pgAuthority, error) {
 	if err != nil {
 		return nil, err
 	}
-	eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{}, st, wit, nil)
+	eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{RequireWitnessEnrollment: true}, st, wit, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -348,10 +348,11 @@ func (rt *pgRuntime) closeTaskAsAuthority(ctx context.Context, taskID, reason, b
 		return err
 	}
 	var (
-		status      string
-		incarnation int
+		status                  string
+		incarnation, admissions int
+		created                 time.Time
 	)
-	err = authDB.Pool().QueryRow(ctx, `SELECT status, incarnation FROM qm_core.tasks WHERE id = $1`, taskID).Scan(&status, &incarnation)
+	err = authDB.Pool().QueryRow(ctx, `SELECT status, incarnation, created_at, close_admissions FROM qm_core.tasks WHERE id = $1`, taskID).Scan(&status, &incarnation, &created, &admissions)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: %s", errBeadNotFound, taskID)
 	}
@@ -362,11 +363,13 @@ func (rt *pgRuntime) closeTaskAsAuthority(ctx context.Context, taskID, reason, b
 		return fmt.Errorf("%s is already closed", taskID)
 	}
 	if _, perr := a.engine.CommitDirectClose(ctx, waitauthority.DirectCloseRequest{
-		TaskID:      taskID,
-		Incarnation: incarnation,
-		Operator:    isOperator,
-		Actor:       by,
-		Reason:      reason,
+		TaskID:          taskID,
+		Incarnation:     incarnation,
+		TaskCreatedAt:   created,
+		PriorAdmissions: admissions,
+		Operator:        isOperator,
+		Actor:           by,
+		Reason:          reason,
 	}); perr != nil {
 		if perr.Code == waitauthority.CodeUnavailable {
 			rt.dropAuthority()

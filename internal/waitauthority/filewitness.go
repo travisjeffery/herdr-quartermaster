@@ -224,6 +224,12 @@ func (s *fileWitnessState) validateNext(rec WitnessCommitRecord) error {
 	if got := SHA256Digest(rec.RedoSnapshotJSON); got != rec.NewStateRoot {
 		return fmt.Errorf("redo digest %s does not match new_state_root %s", got, rec.NewStateRoot)
 	}
+	var redo struct {
+		Meta InstallationMeta `json:"meta"`
+	}
+	if err := json.Unmarshal(rec.RedoSnapshotJSON, &redo); err != nil || redo.Meta.InstallationID != g.InstallationID || redo.Meta.HistoryLineage != g.HistoryLineage || redo.Meta.Epoch != rec.Epoch || redo.Meta.CommitPos != rec.CommitPos || redo.Meta.FenceTerm != rec.FenceTerm || !redo.Meta.LastTimeHighWater.Equal(rec.CommittedAt) {
+		return errors.New("redo snapshot metadata does not match the commit")
+	}
 	if rec.CommittedAt.IsZero() {
 		return errors.New("commit has no committed_at")
 	}
@@ -265,8 +271,10 @@ func InitFileWitness(opts FileWitnessOptions, snap *StateSnapshot, now time.Time
 	// Qualify the parent and the planned path before creating anything, so a
 	// rejected location (inside PGDATA, under a shared or symlinked parent)
 	// is never touched.
-	if err := prequalifyWitnessDir(dir, opts.ProtectedPaths); err != nil {
-		return nil, err
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		if err := prequalifyWitnessDir(dir, opts); err != nil {
+			return nil, err
+		}
 	}
 	if err := os.Mkdir(dir, 0o700); err == nil {
 		if err := syncDir(filepath.Dir(dir)); err != nil {
@@ -281,6 +289,16 @@ func InitFileWitness(opts FileWitnessOptions, snap *StateSnapshot, now time.Time
 		return nil, err
 	}
 	w := newFileWitness(opts, indep)
+	marker, err := openNoFollow(w.lockPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return nil, ErrWitnessExists
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := marker.Close(); err != nil {
+		return nil, err
+	}
 	unlock, err := w.lockFile(context.Background(), true)
 	if err != nil {
 		return nil, err
@@ -627,7 +645,7 @@ func (w *FileWitness) compactLocked(st *fileWitnessState, keep int) error {
 
 // loadLocked reads and validates the full log. The caller holds the flock.
 func (w *FileWitness) loadLocked() (*fileWitnessState, error) {
-	if err := checkOwnerOnlyDir(w.dir); err != nil {
+	if _, err := checkWitnessLocation(w.opts); err != nil {
 		return nil, err
 	}
 	f, err := openNoFollow(w.logPath, os.O_RDONLY, 0)
@@ -643,6 +661,14 @@ func (w *FileWitness) loadLocked() (*fileWitnessState, error) {
 		return nil, fmt.Errorf("stat witness log: %w", err)
 	}
 	if err := checkWitnessFileInfo(w.logPath, fi); err != nil {
+		return nil, err
+	}
+	// A previous process may have died after write but before fsync. Never
+	// certify page-cache bytes (or a pending compaction rename) as durable.
+	if err := f.Sync(); err != nil {
+		return nil, err
+	}
+	if err := syncDir(w.dir); err != nil {
 		return nil, err
 	}
 	raw, err := io.ReadAll(f)
@@ -705,8 +731,8 @@ func parseFileWitnessLog(raw []byte) (*fileWitnessState, error) {
 		var f fileWitnessFrame
 		dec := json.NewDecoder(bytes.NewReader(payload))
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(&f); err != nil {
-			return nil, fmt.Errorf("%w: decode frame at offset %d: %v", ErrWitnessCorrupt, off, err)
+		if err := dec.Decode(&f); err != nil || dec.Decode(&struct{}{}) != io.EOF {
+			return nil, fmt.Errorf("%w: invalid frame JSON at offset %d", ErrWitnessCorrupt, off)
 		}
 		if f.Seq != st.nextSeq || f.PrevFrameDigest != st.lastDigest {
 			return nil, fmt.Errorf("%w: frame chain broken at seq %d (offset %d)", ErrWitnessCorrupt, f.Seq, off)
@@ -745,7 +771,7 @@ func (s *fileWitnessState) applyFrame(f fileWitnessFrame) error {
 			return fmt.Errorf("decode genesis checkpoint: %v", err)
 		}
 		if m := snap.Meta; m.InstallationID != g.InstallationID || m.HistoryLineage != g.HistoryLineage ||
-			m.Epoch != g.Epoch || m.CommitPos != g.CheckpointPos {
+			m.Epoch != g.Epoch || m.CommitPos != g.CheckpointPos || m.FenceTerm != g.FenceTerm || !m.LastTimeHighWater.Equal(g.TimeHighWater) {
 			return errors.New("genesis checkpoint snapshot does not match its header")
 		}
 		s.genesis = g
@@ -877,8 +903,9 @@ func pathWithin(parent, child string) bool {
 
 // prequalifyWitnessDir checks a witness directory that may not exist yet: its
 // parent must exist without symlinks under trusted ancestors, and the planned
-// path must not overlap a protected path.
-func prequalifyWitnessDir(dir string, protected []string) error {
+// path must not overlap a protected path or (unless overridden) share its
+// device, since a new directory inherits its parent's device.
+func prequalifyWitnessDir(dir string, opts FileWitnessOptions) error {
 	parent := filepath.Dir(dir)
 	real, err := filepath.EvalSymlinks(parent)
 	if err != nil {
@@ -890,10 +917,16 @@ func prequalifyWitnessDir(dir string, protected []string) error {
 	if err := checkSecureAncestors(parent); err != nil {
 		return err
 	}
-	for _, p := range protected {
+	parentDev, err := pathDevice(parent)
+	if err != nil {
+		return err
+	}
+	seen := 0
+	for _, p := range opts.ProtectedPaths {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
+		seen++
 		rp, err := filepath.EvalSymlinks(filepath.Clean(p))
 		if err != nil {
 			return fmt.Errorf("%w: cannot resolve protected path %s: %v", ErrWitnessNotIndependent, p, err)
@@ -901,6 +934,16 @@ func prequalifyWitnessDir(dir string, protected []string) error {
 		if pathWithin(rp, dir) || pathWithin(dir, rp) {
 			return fmt.Errorf("%w: witness %s overlaps protected path %s", ErrWitnessNotIndependent, dir, rp)
 		}
+		pDev, err := pathDevice(rp)
+		if err != nil {
+			return err
+		}
+		if pDev == parentDev && !opts.AllowSameDevice {
+			return fmt.Errorf("%w: witness parent %s is on the same device as protected path %s", ErrWitnessNotIndependent, parent, rp)
+		}
+	}
+	if seen == 0 {
+		return fmt.Errorf("%w: no protected data directory supplied to qualify against", ErrWitnessNotIndependent)
 	}
 	return nil
 }

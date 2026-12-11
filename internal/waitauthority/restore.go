@@ -100,18 +100,6 @@ func (e *Engine) EnterStoppedBarrier(ctx context.Context, code UncertaintyCode, 
 //     roots/epochs mismatch, clock rolled back, or concurrent old writers remain:
 //     holds indefinitely STOPPED and returns 503 unavailable (G2).
 func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier, *ProtocolError) {
-	now, bounded := e.clock.Now()
-	if !bounded {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "unbounded_clock")
-		return nil, NewStoppedBarrierError()
-	}
-	now = normalizeStoredTime(now)
-
-	if e.witness == nil {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_unavailable")
-		return nil, NewStoppedBarrierError()
-	}
-
 	var (
 		meta     InstallationMeta
 		currSnap *StateSnapshot
@@ -125,44 +113,57 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 		// nothing can be latched; report unavailable and stay refused.
 		return nil, NewStoppedBarrierError()
 	}
+	if e.requireEnrollment && (meta.Barrier != BarrierStopped || EnrolledWitnessID(currSnap) == "" || EnrolledWitnessID(currSnap) != witnessIdentity(e.witness)) {
+		// A delayed verifier must not re-stop an installation already released
+		// by another process. A pre-enrollment restore cannot authenticate redo.
+		return nil, NewStoppedBarrierError()
+	}
+	currRoot := ComputeStateRoot(currSnap)
+	// Every latch below is conditional on storage still being at the position
+	// and root read above, so a stale verifier never stops storage that
+	// another verifier or an explicit release has since moved on.
+	latch := func(code UncertaintyCode, reason string) *ProtocolError {
+		e.latchIfUnchanged(ctx, meta.CommitPos, currRoot, code, reason)
+		return NewStoppedBarrierError()
+	}
 
+	if e.witness == nil {
+		return nil, latch(UncertaintyHistoryUnproven, "witness_unavailable")
+	}
 	frontier, err := e.witness.ReadBarrier(ctx, meta.InstallationID, meta.HistoryLineage)
 	if err != nil {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_read_barrier_failed")
-		return nil, NewStoppedBarrierError()
+		return nil, latch(UncertaintyHistoryUnproven, "witness_read_barrier_failed")
 	}
-	if id, enrolled := witnessIdentity(e.witness), EnrolledWitnessID(currSnap); id != "" && enrolled != "" && id != enrolled {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_identity_mismatch")
-		return nil, NewStoppedBarrierError()
+	if enrolled := EnrolledWitnessID(currSnap); enrolled != "" && witnessIdentity(e.witness) != enrolled {
+		return nil, latch(UncertaintyHistoryUnproven, "witness_identity_mismatch")
 	}
+	// Sample the clock after the read barrier so a commit sealed while this
+	// verifier waited is never mistaken for a clock rollback.
+	now, bounded := e.clock.Now()
+	if !bounded {
+		return nil, latch(UncertaintyHistoryUnproven, "unbounded_clock")
+	}
+	now = normalizeStoredTime(now)
 	if !frontier.QuorumVerified || !frontier.NoConcurrentOldWriters {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_quorum_or_fencing_unverified")
-		return nil, NewStoppedBarrierError()
+		return nil, latch(UncertaintyHistoryUnproven, "witness_quorum_or_fencing_unverified")
 	}
 	if frontier.InstallationID != meta.InstallationID || frontier.HistoryLineage != meta.HistoryLineage {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_lineage_mismatch")
-		return nil, NewStoppedBarrierError()
+		return nil, latch(UncertaintyHistoryUnproven, "witness_lineage_mismatch")
 	}
 	if frontier.Epoch != meta.Epoch {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "witness_epoch_mismatch")
-		return nil, NewStoppedBarrierError()
+		return nil, latch(UncertaintyHistoryUnproven, "witness_epoch_mismatch")
 	}
 	if !frontier.TimeHighWater.IsZero() && now.Before(frontier.TimeHighWater) {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "clock_rollback_below_witness_high_water")
-		return nil, NewStoppedBarrierError()
+		return nil, latch(UncertaintyHistoryUnproven, "clock_rollback_below_witness_high_water")
 	}
 	// DB ahead of attested frontier F MUST fail closed (never promote DB).
 	if meta.CommitPos > frontier.FrontierPos {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "db_ahead_of_attested_frontier")
-		return nil, NewStoppedBarrierError()
+		return nil, latch(UncertaintyHistoryUnproven, "db_ahead_of_attested_frontier")
 	}
-
-	currRoot := ComputeStateRoot(currSnap)
 
 	if meta.CommitPos == frontier.FrontierPos {
 		if currRoot != frontier.FrontierStateRoot {
-			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "state_root_mismatch_at_frontier")
-			return nil, NewStoppedBarrierError()
+			return nil, latch(UncertaintyHistoryUnproven, "state_root_mismatch_at_frontier")
 		}
 		if err := e.store.RunTx(ctx, func(tx StoreTx) error {
 			if err := sameCommittedState(tx, meta.CommitPos, currRoot); err != nil {
@@ -186,7 +187,7 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 			return nil
 		}); err != nil {
 			if !errors.Is(err, errContinuityRaced) {
-				_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "continuity_record_failed")
+				return nil, latch(UncertaintyHistoryUnproven, "continuity_record_failed")
 			}
 			return nil, NewStoppedBarrierError()
 		}
@@ -196,8 +197,7 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 	// DB is behind F: verify starting state root and gap-free replayable redo
 	// chain from meta.CommitPos + 1 through frontier.FrontierPos.
 	if meta.CommitPos < frontier.CheckpointPos {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "db_behind_retained_checkpoint")
-		return nil, NewStoppedBarrierError()
+		return nil, latch(UncertaintyHistoryUnproven, "db_behind_retained_checkpoint")
 	}
 	expectedStartRoot := frontier.CheckpointRoot
 	if meta.CommitPos > frontier.CheckpointPos {
@@ -210,13 +210,11 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 			}
 		}
 		if !found {
-			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "missing_base_commit_in_witness")
-			return nil, NewStoppedBarrierError()
+			return nil, latch(UncertaintyHistoryUnproven, "missing_base_commit_in_witness")
 		}
 	}
 	if currRoot != expectedStartRoot {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "restored_snapshot_root_mismatch")
-		return nil, NewStoppedBarrierError()
+		return nil, latch(UncertaintyHistoryUnproven, "restored_snapshot_root_mismatch")
 	}
 
 	// Replay gap-free entries strictly read/repair-only (no re-execution, no new receipts).
@@ -234,21 +232,17 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 			}
 		}
 		if matched == nil || len(matched.RedoSnapshotJSON) == 0 {
-			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, fmt.Sprintf("missing_replayable_redo_at_pos_%d", pos))
-			return nil, NewStoppedBarrierError()
+			return nil, latch(UncertaintyHistoryUnproven, fmt.Sprintf("missing_replayable_redo_at_pos_%d", pos))
 		}
 		if matched.Epoch != meta.Epoch || matched.PrevStateRoot != prevRoot {
-			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, fmt.Sprintf("broken_redo_chain_at_pos_%d", pos))
-			return nil, NewStoppedBarrierError()
+			return nil, latch(UncertaintyHistoryUnproven, fmt.Sprintf("broken_redo_chain_at_pos_%d", pos))
 		}
 		snap, err := UnmarshalSnapshot(matched.RedoSnapshotJSON)
 		if err != nil {
-			_ = e.EnterStoppedBarrier(ctx, UncertaintyCorruptRecord, fmt.Sprintf("corrupt_redo_payload_at_pos_%d", pos))
-			return nil, NewStoppedBarrierError()
+			return nil, latch(UncertaintyCorruptRecord, fmt.Sprintf("corrupt_redo_payload_at_pos_%d", pos))
 		}
 		if ComputeStateRoot(snap) != matched.NewStateRoot {
-			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, fmt.Sprintf("redo_root_verification_failed_at_pos_%d", pos))
-			return nil, NewStoppedBarrierError()
+			return nil, latch(UncertaintyHistoryUnproven, fmt.Sprintf("redo_root_verification_failed_at_pos_%d", pos))
 		}
 		prevRoot = matched.NewStateRoot
 		replayedSnap = snap
@@ -256,8 +250,11 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 	}
 
 	if replayedSnap == nil || prevRoot != frontier.FrontierStateRoot {
-		_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "final_replayed_root_mismatch")
-		return nil, NewStoppedBarrierError()
+		return nil, latch(UncertaintyHistoryUnproven, "final_replayed_root_mismatch")
+	}
+	// Replayed history that records an enrollment must name this witness.
+	if enrolled := EnrolledWitnessID(replayedSnap); enrolled != "" && witnessIdentity(e.witness) != enrolled {
+		return nil, latch(UncertaintyHistoryUnproven, "witness_identity_mismatch")
 	}
 
 	// Commit reconstructed state while staying STOPPED until explicit release.
@@ -283,11 +280,33 @@ func (e *Engine) VerifyRestoreContinuity(ctx context.Context) (*WitnessFrontier,
 		// was lost with the restore): continuity stays unproven and STOPPED.
 		// A concurrent verifier that already moved storage is not a rejection.
 		if !errors.Is(err, errContinuityRaced) {
-			_ = e.EnterStoppedBarrier(ctx, UncertaintyHistoryUnproven, "redo_replay_rejected_by_storage")
+			return nil, latch(UncertaintyHistoryUnproven, "redo_replay_rejected_by_storage")
 		}
 		return nil, NewStoppedBarrierError()
 	}
 	return &frontier, nil
+}
+
+// latchIfUnchanged enters STOPPED (clearing proved continuity) only while
+// storage is still at commit position pos with state root root.
+func (e *Engine) latchIfUnchanged(ctx context.Context, pos uint64, root string, code UncertaintyCode, reason string) {
+	latched := false
+	_ = e.store.RunTx(ctx, func(tx StoreTx) error {
+		if err := sameCommittedState(tx, pos, root); err != nil {
+			return err
+		}
+		m := tx.Meta()
+		m.Barrier = BarrierStopped
+		m.ContinuityProved = false
+		m.UncertaintyCode = code
+		m.UncertaintyReason = reason
+		tx.SetMeta(m)
+		latched = true
+		return nil
+	})
+	if latched {
+		e.forcedStopped.Store(true)
+	}
 }
 
 // errContinuityRaced aborts a continuity transaction whose storage changed
@@ -326,7 +345,7 @@ func (e *Engine) ReleaseFromStopped(ctx context.Context, req ReleaseRequest) *Pr
 	)
 	err := e.store.RunTx(ctx, func(tx StoreTx) error {
 		m := tx.Meta()
-		if !m.ContinuityProved {
+		if m.Barrier != BarrierStopped || !m.ContinuityProved {
 			outErr = NewStoppedBarrierError()
 			return outErr
 		}
