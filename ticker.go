@@ -44,10 +44,13 @@ type TickerState struct {
 	Verified          map[string]VerifyMark `json:"verified,omitempty"`     // legacy; persisted in verify-state.json
 	VerifyRepos       map[string]VerifyRepo `json:"verify_repos,omitempty"` // legacy; persisted in verify-state.json
 	LastOrphanFinish  time.Time             `json:"last_orphan_finish,omitempty"`
-	Orphans           map[string]OrphanMark `json:"orphans,omitempty"`
-	Blockers          BlockerState          `json:"blockers,omitempty"`
-	GHLeft            int                   `json:"gh_left"`    // GraphQL points left, as of GHLeftAt
-	GHLeftAt          time.Time             `json:"gh_left_at"` // when a verify pass last read GHLeft
+	// PaneReaps holds finished panes waiting out the reaper's grace
+	// period (panereap.go), by bead id.
+	PaneReaps map[string]paneReapMark `json:"pane_reaps,omitempty"`
+	Orphans   map[string]OrphanMark   `json:"orphans,omitempty"`
+	Blockers  BlockerState            `json:"blockers,omitempty"`
+	GHLeft    int                     `json:"gh_left"`    // GraphQL points left, as of GHLeftAt
+	GHLeftAt  time.Time               `json:"gh_left_at"` // when a verify pass last read GHLeft
 	// Intervals are the running ticker's, which a config edit since it
 	// started doesn't change: status measures lateness against these.
 	Intervals *Intervals `json:"intervals,omitempty"`
@@ -296,6 +299,7 @@ type Ticker struct {
 	notifyWG       *sync.WaitGroup
 	execEnv        *coordinatorExecWatchEnv
 	linearPoll     func([]string) (map[string]linearIssue, error)
+	paneReapClose  func(host, pane string) error
 	now            func() time.Time
 }
 
@@ -1128,7 +1132,7 @@ func (t Ticker) once(st *TickerState) error {
 			promptedThisTick[id] = true
 		}
 		if th.Agent != nil {
-			tokens := map[string]string{"sh_state": stateLine(th), "sh_rank": rank(classify(th), id)}
+			tokens := map[string]string{"sh_title": sidebarTitle(th), "sh_state": sidebarState(th), "sh_rank": rank(classify(th), id)}
 			rows = append(rows, sidebarRow{Name: id, Pane: th.Agent.PaneID, Tokens: tokens})
 		}
 		st.Threads[id] = snap
@@ -1143,7 +1147,7 @@ func (t Ticker) once(st *TickerState) error {
 	watchOutcomes := t.checkWatches(threads, agents, now)
 	if coord, ok := agents[t.cfg.CoordinatorName]; ok {
 		inbox, _ := readInbox()
-		tokens := map[string]string{"sh_rank": coordinatorRank, "sh_state": coordinatorLine(threads, len(inbox))}
+		tokens := map[string]string{"sh_rank": coordinatorRank, "sh_title": "Coordinator", "sh_state": coordinatorLine(threads, len(inbox))}
 		rows = append(rows, sidebarRow{Name: t.cfg.CoordinatorName, Pane: coord.PaneID, Tokens: tokens})
 	}
 	// Set before leftActive clears departed panes, so a refresh can't bring
@@ -1155,6 +1159,7 @@ func (t Ticker) once(st *TickerState) error {
 		}
 		t.leftActive(st, id, prev, agents, now)
 	}
+	t.reapPanes(st, threads, agents, now)
 	if verifyDue(t.cfg, *st, now) {
 		t.verifyWithHealth(st, now)
 	}
@@ -1429,6 +1434,12 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 	a, hasAgent := agents[agentName(id)]
 	if hasAgent {
 		t.herdr.ClearState(a.PaneID)
+		if mark, ok := closedReapMark(b, prev, now); ok {
+			if st.PaneReaps == nil {
+				st.PaneReaps = map[string]paneReapMark{}
+			}
+			st.PaneReaps[id] = mark
+		}
 	}
 	if b.Status == StatusClosed {
 		summary := fmt.Sprintf("%s closed", id)
