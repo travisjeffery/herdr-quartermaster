@@ -419,6 +419,9 @@ func TestStoreWALRestoreCommandExitCodes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(archive, "000000010000000000000004.gz"), []byte("corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(root, "qm-required-wal"), []byte("000000010000000000000007\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cmd := storeWALRestoreCommand(archive, gzipBin, cpBin)
 	run := func(f string) (int, []byte) {
 		t.Helper()
@@ -438,6 +441,9 @@ func TestStoreWALRestoreCommandExitCodes(t *testing.T) {
 	}
 	if code, _ := run("000000010000000000000009"); code != 1 {
 		t.Fatalf("missing file: exit %d, want 1 (end of archive)", code)
+	}
+	if code, _ := run("000000010000000000000007"); code != storeWALRestoreFatalExit {
+		t.Fatalf("missing required file: exit %d, want fatal", code)
 	}
 	if code, _ := run("000000010000000000000004"); code != storeWALRestoreFatalExit {
 		t.Fatalf("corrupt file: exit %d, want %d (abort recovery)", code, storeWALRestoreFatalExit)

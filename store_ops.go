@@ -401,7 +401,7 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 	if err := paths.Validate(); err != nil {
 		return storePaths{}, err
 	}
-	if err := resolveStoreWALPaths(&paths, f.archiveDir); err != nil {
+	if err := resolveStoreWALPaths(&paths, f.archiveDir, f.backupDir); err != nil {
 		return storePaths{}, err
 	}
 	return paths, nil
@@ -411,7 +411,7 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 // wal_archive recorded in cluster.json. An unreadable cluster.json is left
 // to the callers that load it; values that could not be embedded safely in
 // archive_command are an error.
-func resolveStoreWALPaths(paths *storePaths, archiveFlag string) error {
+func resolveStoreWALPaths(paths *storePaths, archiveFlag, backupFlag string) error {
 	var recorded *storeWALArchiveConfig
 	if meta, ok, err := loadStoreClusterMeta(paths.ClusterMetaPath()); err == nil && ok {
 		recorded = meta.WALArchive
@@ -420,6 +420,12 @@ func resolveStoreWALPaths(paths *storePaths, archiveFlag string) error {
 	if recorded != nil {
 		if archiveDir == "" {
 			archiveDir = recorded.ArchiveDir
+		}
+		if backupFlag == "" && recorded.BackupDir != "" {
+			if !filepath.IsAbs(recorded.BackupDir) {
+				return errors.New("recorded backup directory is not absolute")
+			}
+			paths.BackupDir = filepath.Clean(recorded.BackupDir)
 		}
 		paths.WALHelper = recorded.Helper
 		paths.ArchiveTimeoutSec = recorded.ArchiveTimeoutSec
@@ -1223,7 +1229,7 @@ func prepareStoreInitWAL(e storeOpsEnv, paths *storePaths, opts storeInitOptions
 		return nil, fmt.Errorf("WAL helper %s is not an executable file (pass --wal-helper)", helper)
 	}
 	paths.WALHelper = helper
-	return &storeWALArchiveConfig{ArchiveDir: paths.ArchiveDir, Helper: paths.WALHelper, ArchiveTimeoutSec: paths.ArchiveTimeoutSec}, nil
+	return &storeWALArchiveConfig{ArchiveDir: paths.ArchiveDir, BackupDir: paths.BackupDir, Helper: paths.WALHelper, ArchiveTimeoutSec: paths.ArchiveTimeoutSec}, nil
 }
 
 func describeStoreWALConfig(c *storeWALArchiveConfig) string {
@@ -1542,7 +1548,7 @@ func storeDoctorCmd(e storeOpsEnv, args []string) error {
 	bindStorePathFlags(fs, &pf)
 	userFlag := fs.String("user", "", "PostgreSQL connection role")
 	requireIdentity := fs.Bool("require-identity", false, "require qm_core.store_identity table row")
-	requireWAL := fs.Bool("require-wal-archive", false, "fail unless continuous WAL archiving is configured and healthy")
+	requireWAL := fs.Bool("require-wal-archive", true, "require continuous WAL archiving (always enforced for store doctor)")
 	allowSameDevice := fs.Bool("allow-same-device", false, "pass the failure-domain checks with the archive or backup dir on PGDATA's device (still not media-loss protected)")
 	asJSON := fs.Bool("json", false, "emit JSON output")
 
@@ -1558,6 +1564,9 @@ func storeDoctorCmd(e storeOpsEnv, args []string) error {
 		return fmt.Errorf("store doctor takes no positional arguments, got %q", pos)
 	}
 
+	if !*requireWAL {
+		return errors.New("store doctor requires WAL archiving; --allow-same-device only overrides the device check")
+	}
 	report, err := storeDoctorWith(e, pf, storeDoctorOptions{
 		Role:              strings.TrimSpace(*userFlag),
 		RequireIdentity:   *requireIdentity,
@@ -1753,14 +1762,15 @@ func checkLayoutPermissions(ctx context.Context, report *storeDoctorReport, bins
 						continue
 					}
 					check := checkStorePrivateFile
-					if ent.IsDir() {
-						// base/ (store basebackup) or a WAL archive kept inside it.
+					if ent.Name() == storeBaseBackupSubdir || filepath.Join(paths.BackupDir, ent.Name()) == paths.ArchiveDir {
 						check = checkStorePrivateDir
 					}
 					if err := check(filepath.Join(paths.BackupDir, ent.Name()), uid); err != nil {
 						bad = append(bad, err.Error())
 					}
 				}
+			} else {
+				bad = append(bad, rerr.Error())
 			}
 			if len(bad) > 0 {
 				add("backup_permissions", false, strings.Join(bad, "; "))

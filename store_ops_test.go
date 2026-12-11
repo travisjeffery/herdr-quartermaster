@@ -1140,7 +1140,8 @@ func TestStoreIntegrationInitDoctorAndIdempotency(t *testing.T) {
 		t.Fatalf("storeDoctor should fail closed when postgres is not running")
 	}
 
-	// Start dedicated ephemeral postgres and verify doctor passes via CLI --json.
+	// A cluster initialized without an archive still passes the local durability
+	// checks, but the public doctor command must refuse media-loss readiness.
 	fx.startPG(t)
 	var docBuf bytes.Buffer
 	docEnv := storeOpsEnv{Stdout: &docBuf, Stderr: &bytes.Buffer{}}
@@ -1152,15 +1153,15 @@ func TestStoreIntegrationInitDoctorAndIdempotency(t *testing.T) {
 		"--socket-dir", fx.flags.socketDir,
 		"--database", fx.flags.database,
 		"--port", strconv.Itoa(fx.flags.port),
-	}); err != nil {
-		t.Fatalf("store doctor --json failed: %v\noutput:\n%s", err, docBuf.String())
+	}); err == nil {
+		t.Fatalf("store doctor --json accepted a cluster without archiving: %s", docBuf.String())
 	}
 	var docRep storeDoctorReport
 	if err := json.Unmarshal(docBuf.Bytes(), &docRep); err != nil {
 		t.Fatalf("unmarshal doctor JSON: %v\n%s", err, docBuf.String())
 	}
-	if !docRep.OK || docRep.Durability == nil {
-		t.Fatalf("doctor report not OK: %+v", docRep)
+	if docRep.OK || docRep.Durability == nil || !hasFailedCheck(docRep.Checks, "wal_archive") {
+		t.Fatalf("doctor did not report missing archiving: %+v", docRep)
 	}
 	if docRep.Durability.FSync != "on" || docRep.Durability.SynchronousCommit != "on" ||
 		docRep.Durability.FullPageWrites != "on" || docRep.Durability.DataChecksums != "on" ||

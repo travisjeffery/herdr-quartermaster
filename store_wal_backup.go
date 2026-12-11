@@ -75,6 +75,9 @@ func (m storeBaseBackupManifest) validate() error {
 	if m.DataDir != storeBaseBackupDataDir {
 		return fmt.Errorf("data_dir %q, want %q", m.DataDir, storeBaseBackupDataDir)
 	}
+	if m.Cluster.InstallationID != m.InstallationID {
+		return errors.New("cluster metadata differs from base backup installation identity")
+	}
 	if m.InstallationID == "" || m.SystemIdentifier == "" || m.Timeline == 0 || !validWALSegmentSize(m.WALSegmentSize) {
 		return errors.New("missing identity, timeline or segment size")
 	}
@@ -412,6 +415,15 @@ func storeBaseBackup(e storeOpsEnv, pf storePathFlags, o storeBaseBackupOptions)
 		}
 	}()
 	data := filepath.Join(stage, storeBaseBackupDataDir)
+	// Plain-format pg_basebackup otherwise targets external tablespaces at
+	// their original absolute paths. The dedicated store supports none.
+	count, stderr, err := runPGCmdSplit(e.Ctx, nil, "", bins.PSQL, "-XAtw", "-v", "ON_ERROR_STOP=1", "-h", paths.SocketDir, "-p", strconv.Itoa(paths.Port), "-d", paths.Database, "-c", "SELECT count(*) FROM pg_tablespace WHERE pg_tablespace_location(oid) <> ''")
+	if err != nil || strings.TrimSpace(count) != "0" {
+		return storeBaseBackupManifest{}, fmt.Errorf("cannot take physical backup with external or unknown tablespaces: count=%q err=%v %s", strings.TrimSpace(count), err, strings.TrimSpace(stderr))
+	}
+	if err := storeBaseDevice(paths, stage); err != nil {
+		return storeBaseBackupManifest{}, err
+	}
 
 	if out, err := runPGCmd(e.Ctx, nil, pgBaseBackup,
 		"-h", paths.SocketDir, "-p", strconv.Itoa(paths.Port),
@@ -420,7 +432,7 @@ func storeBaseBackup(e storeOpsEnv, pf storePathFlags, o storeBaseBackupOptions)
 	); err != nil {
 		return storeBaseBackupManifest{}, fmt.Errorf("pg_basebackup failed: %v: %s (pg_hba.conf needs the managed `local replication` line: rerun store init --force-config)", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := runPGCmd(e.Ctx, nil, pgVerifyBackup, "-n", data); err != nil {
+	if out, err := runPGCmd(e.Ctx, nil, pgVerifyBackup, data); err != nil {
 		return storeBaseBackupManifest{}, fmt.Errorf("pg_verifybackup failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	labelRaw, err := os.ReadFile(filepath.Join(data, "backup_label"))
@@ -499,8 +511,10 @@ func storeBaseBackup(e storeOpsEnv, pf storePathFlags, o storeBaseBackupOptions)
 		return storeBaseBackupManifest{}, fmt.Errorf("publish base backup: %w", err)
 	}
 	keep = true
-	if err := fsyncStorePath(root); err != nil {
-		return storeBaseBackupManifest{}, err
+	for _, dir := range []string{root, paths.BackupDir} {
+		if err := fsyncStorePath(dir); err != nil {
+			return storeBaseBackupManifest{}, err
+		}
 	}
 	return m, nil
 }
@@ -544,6 +558,37 @@ type storeRecoverResult struct {
 	Drill              *storeRecoverDrill `json:"drill,omitempty"`
 	Checks             []storeCheckResult `json:"checks"`
 	NextSteps          []string           `json:"next_steps,omitempty"`
+}
+
+// Verify both the PostgreSQL backup and the fields we use to plan replay.
+// pg_verifybackup covers backup_manifest/data, not our adjacent manifest.json.
+func verifyStorePhysicalBase(e storeOpsEnv, bins storeBinaries, b storeBaseBackupManifest) error {
+	verify, err := findPGBin(e.Platform, "pg_verifybackup", filepath.Dir(bins.Postgres))
+	if err != nil {
+		return err
+	}
+	sysID, size, err := pgControlFacts(e.Ctx, bins.PGControlData, b.dataPath())
+	if err != nil {
+		return err
+	}
+	if sysID != b.SystemIdentifier || size != b.WALSegmentSize {
+		return errors.New("physical base system identifier or segment size differs from manifest")
+	}
+	if out, err := runPGCmd(e.Ctx, nil, verify, b.dataPath()); err != nil {
+		return fmt.Errorf("pg_verifybackup: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	raw, err := os.ReadFile(filepath.Join(b.dataPath(), "backup_manifest"))
+	if err != nil {
+		return err
+	}
+	tli, start, end, err := parsePGBackupManifestWAL(raw)
+	if err != nil {
+		return err
+	}
+	if tli != b.Timeline || start.String() != b.StartLSN || end.String() != b.StopLSN {
+		return errors.New("base manifest timeline or WAL range differs from PostgreSQL's verified backup manifest")
+	}
+	return nil
 }
 
 func storeRecoverCmd(e storeOpsEnv, args []string) error {
@@ -648,10 +693,6 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 	if err != nil {
 		return fail("binaries", err)
 	}
-	pgVerifyBackup, err := findPGBin(e.Platform, "pg_verifybackup", filepath.Dir(bins.Postgres))
-	if err != nil {
-		return fail("binaries", err)
-	}
 	gzipBin, err := e.Platform.lookPath("gzip")
 	if err != nil {
 		return fail("binaries", fmt.Errorf("gzip (restore_command): %w", err))
@@ -678,6 +719,10 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 	meta, hasMeta, err := loadStoreClusterMeta(paths.ClusterMetaPath())
 	if err != nil {
 		return fail("cluster_meta", err)
+	}
+
+	if !hasMeta && o.Base == "" {
+		return fail("cluster_meta", errors.New("cluster.json is missing: specify an independently identified --base ID; refusing to guess a cluster from the newest backup"))
 	}
 
 	// Choose and verify the base backup.
@@ -722,15 +767,9 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 	if res.Target == "lsn" && target < baseStop {
 		return fail("base_backup", fmt.Errorf("target %s is before base backup %s is consistent (%s); pick an older base backup", target, base.ID, base.StopLSN))
 	}
-	sysID, segSize, err := pgControlFacts(e.Ctx, bins.PGControlData, base.dataPath())
-	if err != nil {
+	segSize := base.WALSegmentSize
+	if err := verifyStorePhysicalBase(e, bins, base); err != nil {
 		return fail("base_backup", err)
-	}
-	if sysID != base.SystemIdentifier || segSize != base.WALSegmentSize {
-		return fail("base_backup", fmt.Errorf("base backup %s data (system %s, segment %d) does not match its manifest (system %s, segment %d)", base.ID, sysID, segSize, base.SystemIdentifier, base.WALSegmentSize))
-	}
-	if out, err := runPGCmd(e.Ctx, nil, pgVerifyBackup, "-n", base.dataPath()); err != nil {
-		return fail("base_backup", fmt.Errorf("pg_verifybackup %s: %v: %s", base.dataPath(), err, strings.TrimSpace(string(out))))
 	}
 	add("base_backup", true, fmt.Sprintf("%s verified (timeline %d, consistent at %s)", base.ID, base.Timeline, base.StopLSN))
 
@@ -746,8 +785,8 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 			return fail("required_wal", fmt.Errorf("--target-timeline %q: want latest or a positive number", o.TargetTimeline))
 		}
 		tli = uint32(n)
-		res.TargetTimeline = strconv.FormatUint(n, 10)
 	}
+	res.TargetTimeline = strconv.FormatUint(uint64(tli), 10) // pin the branch we checked
 	path, err := archive.timelinePath(tli)
 	if err != nil {
 		return fail("required_wal", err)
@@ -768,6 +807,9 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 	if res.Target == "lsn" {
 		needSeg = max(needSeg, walSegNo(target, segSize))
 	} else if ok {
+		if archive.hasLaterSegment(path, last, segSize) {
+			return fail("required_wal", fmt.Errorf("archive contains WAL after missing segment %s; refusing a partial latest restore", missing))
+		}
 		needSeg = max(needSeg, last)
 	}
 	res.RequiredThrough = walSegmentName(walTimelineForSegment(path, needSeg, segSize), needSeg, segSize)
@@ -784,7 +826,10 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 		}
 		return fail("required_wal", fmt.Errorf("the archive holds %s from %s; recovery to the target needs %s through %s, and %s is missing: refusing to restore a point that is not covered%s", got, res.RequiredFrom, res.RequiredFrom, res.RequiredThrough, missing, hint))
 	}
-	add("required_wal", true, fmt.Sprintf("%s through %s present along timeline %d (archived frontier %s)", res.RequiredFrom, res.RequiredThrough, tli, res.ArchivedLSN))
+	if err := archive.verifySegments(path, startSeg, needSeg, segSize, base.SystemIdentifier); err != nil {
+		return fail("required_wal", err)
+	}
+	add("required_wal", true, fmt.Sprintf("%s through %s verified along timeline %d (archived frontier %s)", res.RequiredFrom, res.RequiredThrough, tli, res.ArchivedLSN))
 
 	// Where to restore.
 	uid := e.Platform.getuid()
@@ -803,6 +848,9 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 		return fail("into", err)
 	}
 	res.Into = into
+	if storePathWithin(into, paths.BackupDir) || storePathWithin(into, base.Path) || storePathWithin(into, paths.ArchiveDir) {
+		return fail("into", errors.New("restore destination must be outside the base backup and WAL archive"))
+	}
 	intoIsStore := evalSymlinksOrClean(into) == evalSymlinksOrClean(paths.PGData)
 	if entries, err := os.ReadDir(into); err == nil && len(entries) > 0 {
 		return fail("into", fmt.Errorf("%s is not empty: store recover never restores over existing data", into))
@@ -814,7 +862,16 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 	res.ArchiveModeOff = o.Drill || !intoIsStore
 
 	restoreCmd := storeWALRestoreCommand(paths.ArchiveDir, gzipBin, cpBin)
-	if err := storeRecoverLayDown(base, into, uid, storeRecoverAutoConf(base, res, restoreCmd, e.Now().UTC())); err != nil {
+	var required strings.Builder
+	for n := startSeg; n <= needSeg; n++ {
+		fmt.Fprintln(&required, walSegmentName(walTimelineForSegment(path, n, segSize), n, segSize))
+	}
+	for _, t := range path {
+		if t.TLI != 1 {
+			fmt.Fprintln(&required, walHistoryFileName(t.TLI))
+		}
+	}
+	if err := storeRecoverLayDown(base, into, uid, storeRecoverAutoConf(base, res, restoreCmd, e.Now().UTC()), required.String()); err != nil {
 		return fail("restore", err)
 	}
 	add("restore", true, fmt.Sprintf("base backup %s restored into %s with recovery.signal", base.ID, into))
@@ -823,9 +880,10 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 		// cluster.json was lost with the volume: put back the one recorded in
 		// the base backup so `store init` re-renders the configs for it.
 		m := base.Cluster
+		m.PGData = into
 		if m.WALArchive != nil {
 			w := *m.WALArchive
-			w.ArchiveDir = paths.ArchiveDir
+			w.ArchiveDir, w.BackupDir = paths.ArchiveDir, paths.BackupDir
 			m.WALArchive = &w
 		}
 		if err := ensureStorePrivateDir(paths.ConfigDir, uid); err != nil {
@@ -889,7 +947,7 @@ func storeRecoverAutoConf(base storeBaseBackupManifest, res storeRecoverResult, 
 // storeRecoverLayDown copies the base backup into a staging sibling of into,
 // fsyncing every file, adds recovery.signal and the recovery settings, and
 // renames it into place, so into is either absent/empty or complete.
-func storeRecoverLayDown(base storeBaseBackupManifest, into string, uid int, autoConf string) error {
+func storeRecoverLayDown(base storeBaseBackupManifest, into string, uid int, autoConf, required string) error {
 	parent := filepath.Dir(into)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return err
@@ -909,6 +967,9 @@ func storeRecoverLayDown(base storeBaseBackupManifest, into string, uid int, aut
 			_ = os.RemoveAll(stage)
 		}
 	}()
+	if err := writeStorePrivateFile(filepath.Join(stage, "qm-required-wal"), []byte(required)); err != nil {
+		return err
+	}
 	if err := writeStorePrivateFile(filepath.Join(stage, "recovery.signal"), nil); err != nil {
 		return err
 	}

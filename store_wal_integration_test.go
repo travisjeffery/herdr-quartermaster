@@ -53,8 +53,13 @@ func writeStoreWALHelper(t *testing.T, root string) string {
 		t.Fatal(err)
 	}
 	helper := filepath.Join(root, "qm-wal-helper")
+	// Absolute: PostgreSQL runs archive_command from PGDATA.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	script := fmt.Sprintf("#!/bin/sh\nexec env QM_TEST_STORE_WAL_HELPER=1 TMPDIR=%s %s -test.run='^TestStoreWALHelperProcess$' -test.count=1 -- \"$@\"\n",
-		shellQuoteTest(helperTmp), shellQuoteTest(os.Args[0]))
+		shellQuoteTest(helperTmp), shellQuoteTest(self))
 	if err := os.WriteFile(helper, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +75,7 @@ func shellQuoteTest(s string) string { return "'" + strings.ReplaceAll(s, "'", `
 // media_loss_protected=false.
 func newWALFixture(t *testing.T, archiveTimeout time.Duration) *walFixture {
 	t.Helper()
+	requireWALIsolation(t)
 	fx := newEphemeralStoreFixture(t)
 	off := ""
 	if rootDev, err := storeDeviceID(fx.root); err == nil && os.Getenv("QM_TEST_WAL_SAME_DEVICE") != "1" {
@@ -132,6 +138,16 @@ func waitForStore(t *testing.T, what string, timeout time.Duration, cond func() 
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// pgLogTail is the end of the fixture's server log, for failure messages.
+func (wf *walFixture) pgLogTail() string {
+	raw, _ := os.ReadFile(wf.logFile)
+	lines := nonEmptyLines(string(raw))
+	if len(lines) > 25 {
+		lines = lines[len(lines)-25:]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func failedChecks(checks []storeCheckResult) []string {
@@ -238,7 +254,7 @@ func TestStoreWALIntegrationMediaLossRecoveryToLSN(t *testing.T) {
 
 	// Media loss: the PGDATA volume is gone; archive and backups survive.
 	wf.stopPG()
-	if err := os.RemoveAll(wf.paths.PGData); err != nil {
+	if err := os.Rename(wf.paths.PGData, filepath.Join(wf.root, "detached-original")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -262,10 +278,21 @@ func TestStoreWALIntegrationMediaLossRecoveryToLSN(t *testing.T) {
 	waitForStore(t, "recovery to promote", time.Minute, func() bool { return wf.value(t, "SELECT pg_is_in_recovery()") == "f" })
 	rto := time.Since(rtoStart)
 
-	got := wf.value(t, "SELECT count(*) || ' ' || sum(id) || ' ' || count(*) FILTER (WHERE phase = 'post') || ' ' || count(*) FILTER (WHERE phase = 'post-update') || ' ' || bool_or(id = 9999) || ' ' || bool_or(id = 7) FROM wal_fx")
-	// 1..120 minus the deleted 7: 119 rows, sum 7260-7; 70 post rows; pre row 8 updated.
-	if want := "119 7253 70 1 false false"; got != want {
-		t.Fatalf("recovered rows %q, want %q", got, want)
+	var want []string
+	for i := 1; i <= 120; i++ {
+		phase := "pre"
+		switch {
+		case i == 7:
+			continue
+		case i == 8:
+			phase = "post-update"
+		case i > 50:
+			phase = "post"
+		}
+		want = append(want, fmt.Sprintf("%d:%s", i, phase))
+	}
+	if got := wf.value(t, "SELECT id || ':' || phase FROM wal_fx ORDER BY id"); got != strings.Join(want, "\n") {
+		t.Fatalf("restored rows differ from independently expected target state: %q", got)
 	}
 	if tli := wf.value(t, "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)"); tli != "00000002" {
 		t.Fatalf("recovered timeline %s", tli)
@@ -295,6 +322,16 @@ func TestStoreWALIntegrationMediaLossRecoveryToLSN(t *testing.T) {
 	t.Logf("MEASURED base_backup_bytes=%d required_wal=%s..%s", baseBytes, rec.RequiredFrom, rec.RequiredThrough)
 	t.Logf("MEASURED rpo_window=%s (archive_timeout=1s, commit -> archived, healthy archiver) rto=%s (store recover -> promoted, base %s) drill_total=%.3fs drill_replay=%.3fs",
 		rpo.Round(time.Millisecond), rto.Round(time.Millisecond), base.ID, drill.Drill.TotalSeconds, drill.Drill.ReplaySeconds)
+}
+
+func requireWALIsolation(t *testing.T) {
+	t.Helper()
+	if os.Getenv("QM_TEST_WAL_ISOLATED") != "1" {
+		t.Skip("run bash tests/store-wal/run.sh for the isolated physical-recovery fixture")
+	}
+	if _, err := resolveStoreBinaries(context.Background(), defaultPlatform, ""); err != nil {
+		t.Fatal(err) // the qualification runner must not turn a missing server into a pass
+	}
 }
 
 func mustLSN(t *testing.T, s string) pgLSN {
@@ -380,9 +417,15 @@ func TestStoreWALIntegrationFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	wf.value(t, "SELECT pg_switch_wal()")
+	// Wait for PostgreSQL to record the success, not just for the file: the
+	// helper publishes the file before the archiver hears it succeeded.
 	waitForStore(t, "the archiver to archive the real segment", 90*time.Second, func() bool {
 		a, err := readStoreWALArchive(wf.paths.ArchiveDir)
-		return err == nil && a.has(next)
+		if err != nil || !a.has(next) {
+			return false
+		}
+		rep, _ := storeDoctorWith(wf.env, wf.flags, storeDoctorOptions{RequireWALArchive: true})
+		return rep.OK
 	})
 
 	// 4. A gap in the archive: the gate refuses, and so does a recovery to a
@@ -391,7 +434,7 @@ func TestStoreWALIntegrationFailClosed(t *testing.T) {
 	target := wf.value(t, "SELECT pg_current_wal_flush_lsn()") // mid-segment
 	st, err = storeWALStatus(wf.env, wf.flags, storeWALStatusOptions{AckLSN: target, Switch: true, Wait: 30 * time.Second})
 	if err != nil || !st.OK {
-		t.Fatalf("status before the gap: %v %v", err, failedChecks(st.Checks))
+		t.Fatalf("status before the gap: %v %v\nserver log:\n%s", err, failedChecks(st.Checks), wf.pgLogTail())
 	}
 	// The archived frontier itself (a segment boundary) is covered for
 	// --target-latest, but an LSN target there needs the next segment.
@@ -412,6 +455,24 @@ func TestStoreWALIntegrationFailClosed(t *testing.T) {
 	}
 	if _, err := os.Lstat(into); !os.IsNotExist(err) {
 		t.Fatal("recover touched --into before refusing")
+	}
+	if err := os.Rename(moved, hole); err != nil {
+		t.Fatal(err)
+	}
+	// A file name alone is not physical proof. Keep the correct archived
+	// copy aside and simulate an unreadable object at the same path.
+	if err := os.Rename(hole, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hole, []byte("incomplete archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corrupt, err := storeWALStatus(wf.env, wf.flags, storeWALStatusOptions{AckLSN: target})
+	if err != nil || corrupt.OK || !hasFailedCheck(corrupt.Checks, "wal_segment_integrity") {
+		t.Fatalf("corrupt WAL status: %v %v", err, failedChecks(corrupt.Checks))
+	}
+	if _, err := storeRecover(wf.env, wf.flags, storeRecoverOptions{TargetLSN: target, Into: into}); err == nil {
+		t.Fatal("recover accepted corrupt required WAL")
 	}
 	if err := os.Rename(moved, hole); err != nil {
 		t.Fatal(err)
@@ -471,6 +532,7 @@ func (wf *walFixture) cliFlags() []string {
 // TestStoreWALIntegrationLegacyAndUpgrade keeps the default store (no
 // --archive-dir) exactly as before, then turns archiving on for it.
 func TestStoreWALIntegrationLegacyAndUpgrade(t *testing.T) {
+	requireWALIsolation(t)
 	fx := newEphemeralStoreFixture(t)
 	helper := writeStoreWALHelper(t, fx.root)
 	env := storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, WALHelperBin: func() (string, error) { return helper, nil }}
