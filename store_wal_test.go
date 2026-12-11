@@ -187,16 +187,16 @@ func TestStoreWALArchiveContiguity(t *testing.T) {
 	if last, ok, _ := a2.archivedThrough(p2, 3, testSegSize); !ok || last != 5 {
 		t.Fatalf("with timeline 2's switch segment: last=%d ok=%v, want 5", last, ok)
 	}
-	if got := a2.latestTimeline(1); got != 2 {
-		t.Fatalf("latestTimeline(1) = %d, want 2", got)
+	if got, err := a2.latestTimeline(1); err != nil || got != 2 {
+		t.Fatalf("latestTimeline(1) = %d, %v; want 2", got, err)
 	}
-	// latest probes consecutively, like PostgreSQL: 4.history alone does not count.
+	// An alternative descendant makes 'latest' ambiguous.
 	if err := os.WriteFile(filepath.Join(dir2, "00000004.history"), []byte("1\t0/4000100\tx\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	a2, _ = readStoreWALArchive(dir2)
-	if got := a2.latestTimeline(1); got != 2 {
-		t.Fatalf("latestTimeline(1) with a gap = %d, want 2", got)
+	if got, err := a2.latestTimeline(1); err == nil {
+		t.Fatalf("latestTimeline(1) accepted competing branches as %d", got)
 	}
 	if _, err := a2.timelinePath(3); err == nil {
 		t.Fatal("timelinePath(3) without 00000003.history succeeded")

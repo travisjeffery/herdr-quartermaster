@@ -45,7 +45,9 @@ independent physical storage, and tmpfs does not survive a reboot.
 
 `store basebackup` uses an owner-only local replication connection, runs
 `pg_basebackup -Fp -X stream` and `pg_verifybackup`, waits for the backup's WAL
-range to reach the archive, then publishes `<backup-dir>/base/<id>/`. The
+range to reach the archive, and compares the required archive bytes through
+`stop_lsn` with the verified streamed WAL. Only after syncing those archive
+files and the directory does it publish `<backup-dir>/base/<id>/`. The
 `quartermaster-store-basebackup/v1` manifest (`manifest.json`) identifies the
 installation, PostgreSQL system identifier, timeline, WAL segment size, start
 and stop LSNs and failure domain. `stop_lsn` is the earliest consistent target.
@@ -66,8 +68,12 @@ In `quartermaster-store-wal-status/v1`, compare `installation_id`,
 Require `ok`, `media_loss_protected`, an empty `failure_domain_override`, and
 `ack.covered` for **that exact `ack.lsn`**. The command checks the physical
 backup, verifies the contiguous WAL files' lengths and cluster/position headers
-and reads compressed segments through their CRCs. `archived_lsn` is the end of
-the last contiguous segment; `flushed_lsn` is sampled on the primary.
+and reads compressed segments through their CRCs. It fsyncs the verified files
+and their directory, then checks the source for still-pending `.ready` markers
+for those files. It selects a base consistent at or before the ACK. The
+archived end is **exclusive**: exact coverage requires
+`base_backup.stop_lsn <= ack.lsn < archived_lsn` on the target history.
+`flushed_lsn` is sampled on the primary.
 `ack.uncovered` reports the missing interval. `--ack-current` samples the
 current flush LSN, not an independent acknowledgement. `--switch` asks PG to
 complete the current segment; it does not itself guarantee archival.
@@ -75,8 +81,12 @@ complete the current segment; it does not itself guarantee archival.
 ## Rehearse or restore
 
 Keep all application writers, remote clients and delivery processes fenced.
-First drill on a private socket, then prepare a recovery **only into an empty
-PGDATA**. Use the PG major version and trusted configuration of the source.
+First drill on a private socket, then prepare recovery into a **new PGDATA
+subdirectory below the replacement mount**. For example, mount the new volume at
+`/mnt/replacement` and pass `--pgdata /mnt/replacement/pgdata` before that child
+exists. Do not name the mount point itself. An existing directory, even if
+empty, is refused before copying: staging and atomic rename happen on the
+parent filesystem. Use the source PG major version and trusted configuration.
 
 ```sh
 quartermaster store recover --base ID --target-timeline N --target-lsn X/Y --drill
@@ -85,7 +95,9 @@ quartermaster store recover --base ID --target-timeline N --target-lsn X/Y
 
 Both commands verify the PostgreSQL base backup and required archive range
 before copying. `--drill` starts an isolated copy with archiving off, checks the
-promoted timeline's switch point and database identity, then stops it. The
+promoted timeline's switch point and database identity, then stops and waits for
+the foreground postmaster. An unconfirmed or abnormal shutdown fails the drill
+and leaves the private drill directory in place for inspection. The
 second command stages a fresh PGDATA with `recovery.signal` and configures
 `restore_command`, `recovery_target_lsn`, inclusive recovery, the verified
 numeric timeline and promotion. It **does not start the server**. If configuration
@@ -98,7 +110,10 @@ plain `<archive>/%f` to `%p`. It distinguishes an ordinary end of archive (exit
 1) from a missing required file or a copy/decompression failure (exit 127,
 fatal to recovery). It consults `qm-required-wal` in the prepared PGDATA.
 `--target-latest` means the end of available WAL on the chosen branch. A known
-gap is an error, but a missing **tail** cannot be inferred from a directory
+gap is an error. Latest-timeline selection refuses when surviving higher-timeline
+WAL cannot be linked by complete history files, or when histories fork; an
+explicit `--target-timeline N` can still select a known parent. A missing
+**tail** with no remaining evidence cannot be inferred from a directory
 listing. Latest is not a substitute for comparing against an independent end
 state. An exact LSN target on a segment boundary can require the next segment
 for PostgreSQL to reach the target; do not round the target down to make it pass.

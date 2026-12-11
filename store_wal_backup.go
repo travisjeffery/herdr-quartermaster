@@ -12,10 +12,10 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -252,7 +252,7 @@ func pgControlFacts(ctx context.Context, pgControlData, dataDir string) (string,
 
 // waitStoreWALArchived waits until the archive holds every segment from
 // fromSeg through toSeg along timeline tli's path.
-func waitStoreWALArchived(archiveDir string, tli uint32, fromSeg, toSeg uint64, segSize int64, wait time.Duration) (string, error) {
+func waitStoreWALArchived(ctx context.Context, archiveDir string, tli uint32, fromSeg, toSeg uint64, segSize int64, system string, proof walRangeCheck, wait time.Duration) (string, error) {
 	deadline := time.Now().Add(wait)
 	for {
 		archive, err := readStoreWALArchive(archiveDir)
@@ -265,12 +265,21 @@ func waitStoreWALArchived(archiveDir string, tli uint32, fromSeg, toSeg uint64, 
 		}
 		last, ok, missing := archive.archivedThrough(path, fromSeg, segSize)
 		if ok && last >= toSeg {
-			return walSegmentName(walTimelineForSegment(path, toSeg, segSize), toSeg, segSize), nil
-		}
-		if !time.Now().Before(deadline) {
+			err := archive.verifySegments(path, fromSeg, toSeg, segSize, system, proof)
+			if err == nil {
+				return walSegmentName(walTimelineForSegment(path, toSeg, segSize), toSeg, segSize), nil
+			}
+			if !errors.Is(err, errWALPending) || !time.Now().Before(deadline) {
+				return "", err
+			}
+		} else if !time.Now().Before(deadline) {
 			return "", fmt.Errorf("the archive still lacks %s after %s (is the archiver failing? see store doctor)", missing, wait)
 		}
-		time.Sleep(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
 }
 
@@ -466,7 +475,8 @@ func storeBaseBackup(e storeOpsEnv, pf storePathFlags, o storeBaseBackupOptions)
 	if walEnd > label.StartLSN {
 		stopSeg = walSegNo(walEnd-1, segSize)
 	}
-	through, err := waitStoreWALArchived(paths.ArchiveDir, label.Timeline, startSeg, stopSeg, segSize, o.Wait)
+	proof := walRangeCheck{sync: (*os.File).Sync, device: doc.WAL.FailureDomain.ArchiveDev, statusDir: filepath.Join(paths.PGData, "pg_wal", "archive_status"), streamedDir: filepath.Join(data, "pg_wal"), stop: walEnd}
+	through, err := waitStoreWALArchived(e.Ctx, paths.ArchiveDir, label.Timeline, startSeg, stopSeg, segSize, sysID, proof, o.Wait)
 	if err != nil {
 		return storeBaseBackupManifest{}, fmt.Errorf("store basebackup: %w", err)
 	}
@@ -489,7 +499,7 @@ func storeBaseBackup(e storeOpsEnv, pf storePathFlags, o storeBaseBackupOptions)
 		FailureDomainOverride: doc.WAL.FailureDomain.Override,
 		Cluster:               meta,
 		DataDir:               storeBaseBackupDataDir,
-		Verified:              []string{"pg_basebackup data checksums", "pg_verifybackup", "archive covers start..stop"},
+		Verified:              []string{"pg_basebackup data checksums", "pg_verifybackup", "archived WAL through stop matches streamed WAL; files and archive directory synced"},
 		StartedAt:             started,
 		CompletedAt:           e.Now().UTC(),
 		Path:                  filepath.Join(root, id),
@@ -601,7 +611,7 @@ func storeRecoverCmd(e storeOpsEnv, args []string) error {
 	fs.StringVar(&o.TargetLSN, "target-lsn", "", "recover through this LSN (recovery_target_lsn, inclusive)")
 	fs.BoolVar(&o.TargetLatest, "target-latest", false, "recover all WAL in the archive")
 	fs.StringVar(&o.TargetTimeline, "target-timeline", "latest", "timeline to follow: latest or a number")
-	fs.StringVar(&o.Into, "into", "", "empty directory to restore into (default: the configured PGDATA)")
+	fs.StringVar(&o.Into, "into", "", "absent PGDATA directory to create below the replacement mount")
 	fs.BoolVar(&o.Drill, "drill", false, "restore into a private temp dir, run recovery on a private socket, verify and discard")
 	fs.DurationVar(&o.Timeout, "timeout", storeRecoverDefaultTimeout, "drill: how long recovery may take")
 	asJSON := fs.Bool("json", false, "emit JSON output")
@@ -650,8 +660,8 @@ func storeRecoverCmd(e storeOpsEnv, args []string) error {
 // storeRecover restores a base backup and configures PostgreSQL to replay
 // archived WAL to the target. Before copying anything it checks that the
 // archive holds every segment from the base backup's start through the
-// target along the target timeline, and it only ever restores into an empty
-// directory. Without --drill it stops there: starting the server runs the
+// target along the target timeline, and it only ever creates a previously
+// absent destination. Without --drill it stops there: starting the server runs the
 // recovery. With --drill it runs the recovery itself on a private socket,
 // verifies the recovered LSN and identity, and discards the copy.
 func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (storeRecoverResult, error) {
@@ -764,9 +774,6 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 	}
 	baseStart, _ := parsePGLSN(base.StartLSN)
 	baseStop, _ := parsePGLSN(base.StopLSN)
-	if res.Target == "lsn" && target < baseStop {
-		return fail("base_backup", fmt.Errorf("target %s is before base backup %s is consistent (%s); pick an older base backup", target, base.ID, base.StopLSN))
-	}
 	segSize := base.WALSegmentSize
 	if err := verifyStorePhysicalBase(e, bins, base); err != nil {
 		return fail("base_backup", err)
@@ -778,13 +785,15 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 	if err != nil {
 		return fail("required_wal", err)
 	}
-	tli := archive.latestTimeline(base.Timeline)
+	var tli uint32
 	if o.TargetTimeline != "" && o.TargetTimeline != "latest" {
 		n, perr := strconv.ParseUint(o.TargetTimeline, 10, 32)
 		if perr != nil || n == 0 {
 			return fail("required_wal", fmt.Errorf("--target-timeline %q: want latest or a positive number", o.TargetTimeline))
 		}
 		tli = uint32(n)
+	} else if tli, err = archive.latestTimeline(base.Timeline); err != nil {
+		return fail("required_wal", err)
 	}
 	res.TargetTimeline = strconv.FormatUint(uint64(tli), 10) // pin the branch we checked
 	path, err := archive.timelinePath(tli)
@@ -805,7 +814,9 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 		needSeg = walSegNo(baseStop-1, segSize)
 	}
 	if res.Target == "lsn" {
-		needSeg = max(needSeg, walSegNo(target, segSize))
+		if needSeg, err = exactWALTargetSegment(baseStop, target, segSize); err != nil {
+			return fail("base_backup", err)
+		}
 	} else if ok {
 		if archive.hasLaterSegment(path, last, segSize) {
 			return fail("required_wal", fmt.Errorf("archive contains WAL after missing segment %s; refusing a partial latest restore", missing))
@@ -826,7 +837,7 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 		}
 		return fail("required_wal", fmt.Errorf("the archive holds %s from %s; recovery to the target needs %s through %s, and %s is missing: refusing to restore a point that is not covered%s", got, res.RequiredFrom, res.RequiredFrom, res.RequiredThrough, missing, hint))
 	}
-	if err := archive.verifySegments(path, startSeg, needSeg, segSize, base.SystemIdentifier); err != nil {
+	if err := archive.verifySegments(path, startSeg, needSeg, segSize, base.SystemIdentifier, walRangeCheck{}); err != nil {
 		return fail("required_wal", err)
 	}
 	add("required_wal", true, fmt.Sprintf("%s through %s verified along timeline %d (archived frontier %s)", res.RequiredFrom, res.RequiredThrough, tli, res.ArchivedLSN))
@@ -834,12 +845,17 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 	// Where to restore.
 	uid := e.Platform.getuid()
 	var tmpRoot string
+	keepDrill := false
 	into := o.Into
 	if o.Drill {
 		if tmpRoot, err = mkShortTempDir("qmd", storeDefaultPort); err != nil {
 			return fail("into", err)
 		}
-		defer func() { _ = os.RemoveAll(tmpRoot) }()
+		defer func() {
+			if !keepDrill {
+				_ = os.RemoveAll(tmpRoot)
+			}
+		}()
 		into = filepath.Join(tmpRoot, "d")
 	} else if into == "" {
 		into = paths.PGData
@@ -852,9 +868,7 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 		return fail("into", errors.New("restore destination must be outside the base backup and WAL archive"))
 	}
 	intoIsStore := evalSymlinksOrClean(into) == evalSymlinksOrClean(paths.PGData)
-	if entries, err := os.ReadDir(into); err == nil && len(entries) > 0 {
-		return fail("into", fmt.Errorf("%s is not empty: store recover never restores over existing data", into))
-	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := requireAbsentRestoreDest(into); err != nil {
 		return fail("into", err)
 	}
 	// A restore anywhere but the store's own PGDATA must not push a new
@@ -909,6 +923,7 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 
 	drill, err := storeRecoverRunDrill(e.Ctx, bins, paths, tmpRoot, into, base, res, segSize, o.Timeout)
 	if err != nil {
+		keepDrill = errors.Is(err, errDrillShutdownUncertain)
 		return fail("drill", err)
 	}
 	drill.TotalSeconds = time.Since(began).Seconds()
@@ -984,13 +999,8 @@ func storeRecoverLayDown(base storeBaseBackupManifest, into string, uid int, aut
 	if err := checkStorePrivateDir(stage, uid); err != nil {
 		return err
 	}
-	if fi, err := os.Lstat(into); err == nil {
-		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%s exists and is not an empty directory", into)
-		}
-		if err := os.Remove(into); err != nil {
-			return fmt.Errorf("remove empty %s: %w", into, err)
-		}
+	if err := requireAbsentRestoreDest(into); err != nil {
+		return err
 	}
 	if err := os.Rename(stage, into); err != nil {
 		return err
@@ -1086,8 +1096,9 @@ func storeRecoverNextSteps(res storeRecoverResult, intoIsStore bool) []string {
 // storeRecoverRunDrill starts the restored copy on a private socket, waits
 // for recovery to reach the target and promote, and checks the recovered
 // LSN (from the new timeline's history file) and the store identity.
-func storeRecoverRunDrill(ctx context.Context, bins storeBinaries, paths storePaths, tmpRoot, data string, base storeBaseBackupManifest, res storeRecoverResult, segSize int64, timeout time.Duration) (storeRecoverDrill, error) {
-	var d storeRecoverDrill
+func storeRecoverRunDrill(ctx context.Context, bins storeBinaries, paths storePaths, tmpRoot, data string, base storeBaseBackupManifest, res storeRecoverResult, segSize int64, timeout time.Duration) (d storeRecoverDrill, resultErr error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	sock := filepath.Join(tmpRoot, "s")
 	if err := os.MkdirAll(sock, 0o700); err != nil {
 		return d, err
@@ -1095,8 +1106,9 @@ func storeRecoverRunDrill(ctx context.Context, bins storeBinaries, paths storePa
 	logPath := filepath.Join(tmpRoot, "recover.log")
 	// hot_standby=off: no connections until recovery has promoted, and no
 	// hot-standby parameter floors (max_connections etc.) from the primary.
-	opts := fmt.Sprintf("-c listen_addresses='' -c unix_socket_directories=%s -c unix_socket_permissions=0700 -c port=%d -c shared_buffers=32MB -c hot_standby=off -c archive_mode=off",
-		pgConfQuote(sock), storeDefaultPort)
+	cmd := exec.Command(bins.Postgres, "-D", data, "-c", "listen_addresses=", "-c", "unix_socket_directories="+sock,
+		"-c", "unix_socket_permissions=0700", "-c", "port="+strconv.Itoa(storeDefaultPort), "-c", "shared_buffers=32MB", "-c", "hot_standby=off", "-c", "archive_mode=off")
+	cmd.Env = scrubPGEnv(os.Environ())
 	replayStart := time.Now()
 	logTail := func() string {
 		raw, _ := os.ReadFile(logPath)
@@ -1106,13 +1118,27 @@ func storeRecoverRunDrill(ctx context.Context, bins storeBinaries, paths storePa
 		}
 		return strings.Join(lines, "\n")
 	}
-	if out, err := runPGCmd(ctx, nil, bins.PGCtl, "-D", data, "-l", logPath, "-w", "-t", strconv.Itoa(int(timeout.Seconds())), "-o", opts, "start"); err != nil {
-		return d, fmt.Errorf("start recovery: %v: %s\n%s", err, strings.TrimSpace(string(out)), logTail())
+	// Run postgres in the foreground: pg_ctl -w may time out leaving an
+	// untracked postmaster still starting. From Start to Wait we own exactly
+	// one child. Never clean its directory on uncertain/abnormal shutdown.
+	logFile, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return d, err
 	}
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		return d, fmt.Errorf("start recovery: %w", err)
+	}
+	_ = logFile.Close()
+	exited := make(chan struct{})
+	var waitErr error
+	go func() { waitErr = cmd.Wait(); close(exited) }()
 	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_, _ = runPGCmd(stopCtx, nil, bins.PGCtl, "-D", data, "-m", "fast", "-w", "-t", "30", "stop")
+		stopErr := stopStoreDrill(exited, func() error { return cmd.Process.Signal(os.Interrupt) }, func() error { return waitErr }, 30*time.Second)
+		if stopErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("%w: keeping %s for inspection: %v", errDrillShutdownUncertain, tmpRoot, stopErr))
+		}
 	}()
 	psql := func(db, sql string) (string, error) {
 		out, stderr, err := runPGCmdSplit(ctx, nil, "", bins.PSQL, "-h", sock, "-p", strconv.Itoa(storeDefaultPort), "-d", db, "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", sql)
@@ -1121,19 +1147,18 @@ func storeRecoverRunDrill(ctx context.Context, bins storeBinaries, paths storePa
 		}
 		return strings.TrimSpace(out), nil
 	}
-	deadline := time.Now().Add(timeout)
 	for {
 		v, err := psql("postgres", "SELECT pg_is_in_recovery()")
 		if err == nil && v == "f" {
 			break
 		}
-		if err != nil && !storePostmasterAlive(data) {
-			return d, fmt.Errorf("recovery stopped the server: %v\n%s", err, logTail())
+		select {
+		case <-exited:
+			return d, fmt.Errorf("postmaster exited before recovery completed: %v\n%s", waitErr, logTail())
+		case <-ctx.Done():
+			return d, fmt.Errorf("recovery did not finish: %w\n%s", ctx.Err(), logTail())
+		case <-time.After(100 * time.Millisecond):
 		}
-		if time.Now().After(deadline) {
-			return d, fmt.Errorf("recovery did not finish within %s\n%s", timeout, logTail())
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 	d.ReplaySeconds = time.Since(replayStart).Seconds()
 	walFile, err := psql("postgres", "SELECT pg_walfile_name(pg_current_wal_lsn())")
@@ -1178,11 +1203,36 @@ func storeRecoverRunDrill(ctx context.Context, bins storeBinaries, paths storePa
 	return d, nil
 }
 
-func storePostmasterAlive(data string) bool {
-	raw, err := os.ReadFile(filepath.Join(data, "postmaster.pid"))
-	if err != nil {
-		return false
+var errDrillShutdownUncertain = errors.New("could not confirm clean drill shutdown")
+
+// An open exit channel means postgres has not yet been reaped. Wait even
+// if SIGINT reports that the process has already exited. An abnormal exit
+// is not evidence of a clean shutdown of postgres and its backends.
+func stopStoreDrill(exited <-chan struct{}, interrupt, waitResult func() error, timeout time.Duration) error {
+	select {
+	case <-exited:
+		return waitResult()
+	default:
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(strings.SplitN(string(raw), "\n", 2)[0]))
-	return err == nil && pid > 0 && syscall.Kill(pid, 0) == nil
+	signalErr := interrupt()
+	if errors.Is(signalErr, os.ErrProcessDone) {
+		signalErr = nil
+	}
+	select {
+	case <-exited:
+		return errors.Join(signalErr, waitResult())
+	case <-time.After(timeout):
+		return errors.Join(signalErr, errors.New("postmaster exit not confirmed before timeout"))
+	}
+}
+
+func requireAbsentRestoreDest(into string) error {
+	_, err := os.Lstat(into)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%s already exists: choose an absent PGDATA subdirectory below the replacement mount, not the mount point or an existing directory", into)
 }

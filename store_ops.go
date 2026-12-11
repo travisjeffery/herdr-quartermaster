@@ -143,8 +143,8 @@ Safety invariants:
   - With --archive-dir, doctor also fails closed unless WAL reaches the archive (archive_mode,
     archive_command, archiver not failing or stuck) and the archive and backup dirs are on a
     device other than PGDATA's; store wal status refuses while acknowledged WAL is unarchived.
-  - store recover only restores into an empty directory, after checking the archive holds
-    every WAL segment from the base backup through the target.
+  - store recover creates an absent PGDATA subdirectory below the replacement mount, after
+    checking every WAL segment from the base backup through the target.
 `
 
 type storeOpsEnv struct {

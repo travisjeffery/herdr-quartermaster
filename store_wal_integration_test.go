@@ -265,7 +265,7 @@ func TestStoreWALIntegrationMediaLossRecoveryToLSN(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wf.root, "busy", "PG_VERSION"), []byte("18\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := storeRecover(wf.env, wf.flags, storeRecoverOptions{TargetLSN: target, Into: filepath.Join(wf.root, "busy")}); err == nil || !strings.Contains(err.Error(), "not empty") {
+	if _, err := storeRecover(wf.env, wf.flags, storeRecoverOptions{TargetLSN: target, Into: filepath.Join(wf.root, "busy")}); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("recover into a non-empty dir: %v", err)
 	}
 
@@ -438,6 +438,10 @@ func TestStoreWALIntegrationFailClosed(t *testing.T) {
 	}
 	// The archived frontier itself (a segment boundary) is covered for
 	// --target-latest, but an LSN target there needs the next segment.
+	boundary, err := storeWALStatus(wf.env, wf.flags, storeWALStatusOptions{AckLSN: st.ArchivedLSN})
+	if err != nil || boundary.OK || boundary.Ack == nil || boundary.Ack.Covered || !strings.Contains(boundary.Ack.Uncovered, "boundary") {
+		t.Fatalf("status claimed exact recoverability at the exclusive archive end: %v %+v", err, boundary)
+	}
 	if _, err := storeRecover(wf.env, wf.flags, storeRecoverOptions{TargetLSN: st.ArchivedLSN, Into: filepath.Join(wf.root, "edge")}); err == nil || !strings.Contains(err.Error(), "--target-latest") {
 		t.Fatalf("recover to the archived frontier %s: %v", st.ArchivedLSN, err)
 	}
@@ -496,7 +500,7 @@ func TestStoreWALIntegrationFailClosed(t *testing.T) {
 	var out bytes.Buffer
 	cliEnv := wf.env
 	cliEnv.Stdout = &out
-	if err := storeCmd(cliEnv, append([]string{"wal", "status", "--ack-current", "--switch", "--wait", "30s", "--json"}, cli...)); err != nil {
+	if err := storeCmd(cliEnv, append([]string{"wal", "status", "--ack-lsn", target, "--json"}, cli...)); err != nil {
 		t.Fatalf("store wal status --json: %v\n%s", err, out.String())
 	}
 	var js storeWALStatusResult

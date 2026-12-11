@@ -13,7 +13,7 @@ bwrap --unshare-all --die-with-parent --new-session \
   --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
   --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf \
   --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
-  --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp --tmpfs /run \
+  --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp --tmpfs /run --tmpfs /replacement \
   --dir /home/fixture --ro-bind "$scratch/store.test" /store.test \
   --clearenv --setenv PATH /usr/bin --setenv HOME /home/fixture \
   --setenv USER "$(id -un)" --setenv TMPDIR /tmp --setenv TZ UTC \

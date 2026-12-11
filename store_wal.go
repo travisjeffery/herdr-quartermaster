@@ -181,6 +181,15 @@ func validWALSegmentSize(n int64) bool {
 
 func walSegNo(l pgLSN, segSize int64) uint64 { return uint64(l) / uint64(segSize) }
 
+// Both source evidence and restore planning use the same inclusive target:
+// PostgreSQL cannot stop before consistency, or at an exclusive archive end.
+func exactWALTargetSegment(baseStop, target pgLSN, segSize int64) (uint64, error) {
+	if target < baseStop {
+		return 0, fmt.Errorf("target %s precedes base consistency at %s", target, baseStop)
+	}
+	return walSegNo(target, segSize), nil
+}
+
 func walSegStart(segno uint64, segSize int64) pgLSN { return pgLSN(segno * uint64(segSize)) }
 
 func walSegmentName(tli uint32, segno uint64, segSize int64) string {
@@ -238,6 +247,9 @@ func parseWALHistory(tli uint32, raw string) ([]walTimeline, error) {
 		}
 		path = append(path, walTimeline{TLI: uint32(parent), Begin: begin, End: sw})
 		begin, prevTLI = sw, uint32(parent)
+	}
+	if tli > 1 && (len(path) == 0 || path[0].TLI != 1) {
+		return nil, fmt.Errorf("incomplete history for timeline %d", tli)
 	}
 	return append(path, walTimeline{TLI: tli, Begin: begin}), nil
 }
@@ -341,14 +353,35 @@ func (a storeWALArchive) timelinePath(tli uint32) ([]walTimeline, error) {
 	return parseWALHistory(tli, raw)
 }
 
-// latestTimeline mirrors recovery_target_timeline='latest': starting from
-// tli it probes tli+1, tli+2, ... and stops at the first history file the
-// archive lacks.
-func (a storeWALArchive) latestTimeline(tli uint32) uint32 {
-	for a.has(walHistoryFileName(tli + 1)) {
-		tli++
+// Accounting for history *and* WAL names prevents a lost history file
+// from turning surviving child WAL into an apparently complete parent.
+func (a storeWALArchive) latestTimeline(base uint32) (uint32, error) {
+	seen := map[uint32]bool{base: true}
+	latest := base
+	for name := range a.files { // already validated by readStoreWALArchive
+		id, err := strconv.ParseUint(name[:8], 16, 32)
+		if err != nil || id == 0 {
+			return 0, fmt.Errorf("invalid timeline in archived name %s", name)
+		}
+		if t := uint32(id); t >= base {
+			seen[t] = true
+			latest = max(latest, t)
+		}
 	}
-	return tli
+	path, err := a.timelinePath(latest)
+	if err != nil {
+		return 0, err
+	}
+	for _, t := range path {
+		if t.TLI != 1 && !a.has(walHistoryFileName(t.TLI)) {
+			return 0, fmt.Errorf("incomplete timeline chain: missing %s", walHistoryFileName(t.TLI))
+		}
+		delete(seen, t.TLI)
+	}
+	if len(seen) != 0 {
+		return 0, fmt.Errorf("archive contains competing branches; specify --target-timeline instead of latest")
+	}
+	return latest, nil
 }
 
 // archivedThrough walks the archive from startSeg along path and returns the
@@ -380,6 +413,10 @@ func readStoreWALContent(path string) ([]byte, error) {
 		defer gz.Close()
 		r = gz
 	}
+	return readWALHistoryText(r)
+}
+
+func readWALHistoryText(r io.Reader) ([]byte, error) {
 	const maxHistory = 4 << 20
 	raw, err := io.ReadAll(io.LimitReader(r, maxHistory+1))
 	if len(raw) > maxHistory {
@@ -1156,16 +1193,9 @@ func storeWALStatusOnce(e storeOpsEnv, pf storePathFlags, o storeWALStatusOption
 		add("cluster_meta", false, "missing or mismatched installation identity")
 		return res, nil
 	}
-	base, baseErr := selectStoreBaseBackupForStatus(paths, meta, snap, segSize)
-	if baseErr != nil {
-		add("wal_base_backup", false, baseErr.Error())
-		return res, nil
+	if ack == nil {
+		return res, errors.New("no acknowledged frontier selected")
 	}
-	res.BaseBackup = &storeBaseBackupRef{ID: base.ID, Path: base.Path, Timeline: base.Timeline, StartLSN: base.StartLSN, StopLSN: base.StopLSN}
-	add("wal_base_backup", true, fmt.Sprintf("%s (timeline %d, %s..%s)", base.ID, base.Timeline, base.StartLSN, base.StopLSN))
-	baseStart, _ := parsePGLSN(base.StartLSN)
-	baseStop, _ := parsePGLSN(base.StopLSN)
-
 	archive, err := readStoreWALArchive(paths.ArchiveDir)
 	if err != nil {
 		add("wal_archive_contiguous", false, err.Error())
@@ -1176,6 +1206,16 @@ func storeWALStatusOnce(e storeOpsEnv, pf storePathFlags, o storeWALStatusOption
 		add("wal_archive_contiguous", false, err.Error())
 		return res, nil
 	}
+	base, baseErr := selectStoreBaseBackupForStatus(paths, meta, snap, path, *ack)
+	if baseErr != nil {
+		add("wal_base_backup", false, baseErr.Error())
+		return res, nil
+	}
+	res.BaseBackup = &storeBaseBackupRef{ID: base.ID, Path: base.Path, Timeline: base.Timeline, StartLSN: base.StartLSN, StopLSN: base.StopLSN}
+	add("wal_base_backup", true, fmt.Sprintf("%s (timeline %d, %s..%s)", base.ID, base.Timeline, base.StartLSN, base.StopLSN))
+	baseStart, _ := parsePGLSN(base.StartLSN)
+	baseStop, _ := parsePGLSN(base.StopLSN)
+
 	var archived pgLSN
 	last, ok, missing := archive.archivedThrough(path, walSegNo(baseStart, segSize), segSize)
 	res.FirstMissing = missing
@@ -1199,37 +1239,44 @@ func storeWALStatusOnce(e storeOpsEnv, pf storePathFlags, o storeWALStatusOption
 		}
 	}
 	if ok {
-		if err := archive.verifySegments(path, walSegNo(baseStart, segSize), last, segSize, snap.SystemIdentifier); err != nil {
+		proof := walRangeCheck{sync: (*os.File).Sync, device: doc.WAL.FailureDomain.ArchiveDev, statusDir: filepath.Join(paths.PGData, "pg_wal", "archive_status")}
+		if err := archive.verifySegments(path, walSegNo(baseStart, segSize), last, segSize, snap.SystemIdentifier, proof); err != nil {
+			if errors.Is(err, errWALPending) {
+				res.Ack.Uncovered = err.Error() // eligible to retry under --wait
+			}
 			add("wal_segment_integrity", false, err.Error())
 			res.ArchivedLSN, res.ArchivedThrough = "", ""
 			return res, nil
 		}
 	}
-	if res.Ack == nil {
-		res.OK = storeChecksOK(res.Checks)
-		return res, nil
-	}
-	res.Ack.Covered = res.ArchivedLSN != "" && *ack <= archived
-	if res.Ack.Covered && (doc.WAL.ReadySegments != 0 || snap.LastArchivedTime == nil) {
-		// Publication precedes the helper's directory fsync and successful
-		// return to PostgreSQL. A listing alone is not an archival ACK.
-		res.Ack.Covered = false
-		add("wal_archive_pending", false, "waiting for PostgreSQL to confirm successful archiving with no pending .ready files")
+	need, targetErr := exactWALTargetSegment(baseStop, *ack, segSize)
+	if ok && targetErr == nil && last >= need && storeChecksOK(res.Checks) {
+		if err := storeBaseDevice(paths, base.dataPath()); err != nil {
+			add("wal_base_device", false, err.Error())
+			return res, nil
+		}
+		if err := verifyStorePhysicalBase(e, bins, base); err != nil {
+			add("wal_base_integrity", false, err.Error())
+			return res, nil
+		}
+		res.Ack.Covered = true
 	}
 	if res.Ack.Covered {
-		add("wal_ack", true, fmt.Sprintf("ack %s is at or below the archived frontier %s", res.Ack.LSN, res.ArchivedLSN))
+		add("wal_ack", true, fmt.Sprintf("base %s is consistent by %s and the durable archive covers the exact target segment", base.ID, res.Ack.LSN))
 	} else {
 		from := res.ArchivedLSN
 		if from == "" {
 			from = base.StartLSN
 		}
-		if archived >= *ack && res.ArchivedLSN != "" {
-			res.Ack.Uncovered = "archival confirmation pending"
+		if archived == *ack && res.ArchivedLSN != "" {
+			res.Ack.Uncovered = fmt.Sprintf("exact target at segment boundary needs %s", res.FirstMissing)
+		} else if archived > *ack && res.ArchivedLSN != "" {
+			res.Ack.Uncovered = "physical archive checks failed"
 		} else {
 			res.Ack.Uncovered = fmt.Sprintf("(%s, %s]", from, res.Ack.LSN)
 		}
 		add("wal_ack", false, fmt.Sprintf("acknowledged WAL %s is not archived; losing PGDATA now would lose it (archiver lagging or failing, or archive_timeout not yet elapsed)", res.Ack.Uncovered))
-		if o.Switch && !*switched && (res.ArchivedLSN == "" || *ack > archived) {
+		if o.Switch && !*switched && (!ok || last < need) {
 			// Complete the segment holding the ack so the archiver can take it.
 			if _, stderr, serr := runPGCmdSplit(e.Ctx, nil, "", bins.PSQL, "-h", paths.SocketDir, "-p", strconv.Itoa(paths.Port), "-d", paths.Database, "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", "SELECT pg_switch_wal();"); serr != nil {
 				add("wal_switch", false, fmt.Sprintf("pg_switch_wal: %v: %s", serr, strings.TrimSpace(stderr)))
@@ -1238,29 +1285,15 @@ func storeWALStatusOnce(e storeOpsEnv, pf storePathFlags, o storeWALStatusOption
 			}
 		}
 	}
-	if storeChecksOK(res.Checks) {
-		if err := storeBaseDevice(paths, base.dataPath()); err != nil {
-			add("wal_base_device", false, err.Error())
-		} else if err := verifyStorePhysicalBase(e, bins, base); err != nil {
-			add("wal_base_integrity", false, err.Error())
-		}
-	}
 	res.OK = storeChecksOK(res.Checks)
 	return res, nil
 }
 
 // selectStoreBaseBackupForStatus picks the newest base backup of this
 // cluster that recovery along the server's current timeline can start from.
-func selectStoreBaseBackupForStatus(paths storePaths, meta storeClusterMeta, snap storeWALSnapshot, segSize int64) (storeBaseBackupManifest, error) {
+func selectStoreBaseBackupForStatus(paths storePaths, meta storeClusterMeta, snap storeWALSnapshot, path []walTimeline, ack pgLSN) (storeBaseBackupManifest, error) {
 	bases, invalid := listStoreBaseBackups(paths.BackupDir)
-	archive, err := readStoreWALArchive(paths.ArchiveDir)
-	if err != nil {
-		return storeBaseBackupManifest{}, err
-	}
-	path, err := archive.timelinePath(snap.Timeline())
-	if err != nil {
-		return storeBaseBackupManifest{}, err
-	}
+	segSize := snap.WALSegmentSize
 	for i := len(bases) - 1; i >= 0; i-- {
 		b := bases[i]
 		if meta.InstallationID != "" && b.InstallationID != meta.InstallationID {
@@ -1277,9 +1310,12 @@ func selectStoreBaseBackupForStatus(paths storePaths, meta storeClusterMeta, sna
 		if err1 != nil || err2 != nil || !walTimelineHolds(path, b.Timeline, start, stop) {
 			continue
 		}
+		if _, err := exactWALTargetSegment(stop, ack, segSize); err != nil {
+			continue
+		}
 		return b, nil
 	}
-	msg := fmt.Sprintf("no base backup of this cluster in %s that recovery along timeline %d can start from; run `quartermaster store basebackup`", filepath.Join(paths.BackupDir, storeBaseBackupSubdir), snap.Timeline())
+	msg := fmt.Sprintf("no usable base backup for this cluster at target %s on timeline %d in %s", ack, snap.Timeline(), filepath.Join(paths.BackupDir, storeBaseBackupSubdir))
 	if len(invalid) > 0 {
 		msg += fmt.Sprintf(" (%d unusable: %v)", len(invalid), invalid[0])
 	}
