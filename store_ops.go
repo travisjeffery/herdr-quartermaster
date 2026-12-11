@@ -20,6 +20,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,7 +32,8 @@ import (
 // Dedicated PostgreSQL store operations (`quartermaster store ...`):
 // systemd --user units, launchd agents, 0700/0600 XDG layout, fail-closed
 // durability and ownership preflight, compressed pg_dump backups with
-// retention pruning, and throwaway restore verification.
+// retention pruning, and throwaway restore verification. Continuous WAL
+// archiving, base backups and point-in-time recovery are in store_wal*.go.
 
 //go:embed systemd/quartermaster-postgres.service systemd/quartermaster-pg-backup.service systemd/quartermaster-pg-backup.timer systemd/quartermaster-pg-restore-verify.service systemd/quartermaster-pg-restore-verify.timer
 var storeUnits embed.FS
@@ -86,7 +88,7 @@ var (
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "store",
-		Usage: "init|doctor|backup|restore-verify|import|export-legacy|install|uninstall|serve|tls ...   manage the dedicated PostgreSQL store (quartermaster store help)",
+		Usage: "init|doctor|backup|basebackup|recover|restore-verify|wal|import|export-legacy|install|uninstall|serve|tls ...   manage the dedicated PostgreSQL store (quartermaster store help)",
 		Run:   func(env commandEnv, args []string) error { return storeCmd(liveStoreOpsEnv(env), args) },
 	})
 }
@@ -97,9 +99,14 @@ func isStoreInvocation(args []string) bool {
 }
 
 const storeUsage = `usage:
-  quartermaster store init [options] [--force-config] [--json]
-  quartermaster store doctor [options] [--require-identity] [--json]
+  quartermaster store init [options] [--archive-timeout DUR] [--wal-helper PATH] [--force-config] [--json]
+  quartermaster store doctor [options] [--require-identity] [--require-wal-archive] [--allow-same-device] [--json]
   quartermaster store backup [options] [--tag NAME] [--user ROLE] [--no-health] [--json]
+  quartermaster store basebackup [options] [--allow-same-device] [--wait DUR] [--json]
+  quartermaster store recover [options] (--target-lsn LSN | --target-latest) [--base ID]
+                              [--target-timeline latest|N] [--into DIR | --drill] [--timeout DUR] [--json]
+  quartermaster store wal status [options] [--ack-lsn LSN | --ack-current] [--switch] [--wait DUR] [--json]
+  quartermaster store wal push --archive-dir DIR PATH NAME   (the managed archive_command)
   quartermaster store restore-verify [options] [--file PATH] [--offline] [--no-health] [--json]
   quartermaster store import [options] [--from-beads DIR] [--from-state DIR] [--from-snapshot] [--dry-run|--verify-only] [--json]
   quartermaster store export-legacy [options] --out DIR [--since RFC3339|--all] [--json]
@@ -117,7 +124,9 @@ Common options:
                       (Linux: ~/.local/share/quartermaster/pg; macOS: ~/Library/Application Support/quartermaster/pg)
   --pgdata DIR        versioned PostgreSQL data directory (default: <data-dir>/pg<major>)
   --config-dir DIR    managed PostgreSQL config directory (default: <config-dir>/pg)
-  --backup-dir DIR    compressed pg_dump archive directory (default: <data-dir>/backups)
+  --backup-dir DIR    pg_dump archive and base backup directory (default: <data-dir>/backups)
+  --archive-dir DIR   continuous WAL archive directory; store init records it in cluster.json
+                      and turns on archive_mode (put it and --backup-dir on another device)
   --socket-dir DIR    local Unix socket directory (Linux: $XDG_RUNTIME_DIR/qm-pg; macOS: /tmp/qm-pg-<uid>)
   --database NAME     target database name (default: quartermaster)
   --port N            local Unix socket port number (default: 5432)
@@ -131,6 +140,11 @@ Safety invariants:
     for qm_worker with a client certificate over TLS 1.3.
   - Enforces 0700 directories and 0600 config/backup files.
   - Uses SIGINT (PostgreSQL Fast Shutdown) rather than SIGTERM (Smart Shutdown).
+  - With --archive-dir, doctor also fails closed unless WAL reaches the archive (archive_mode,
+    archive_command, archiver not failing or stuck) and the archive and backup dirs are on a
+    device other than PGDATA's; store wal status refuses while acknowledged WAL is unarchived.
+  - store recover creates an absent PGDATA subdirectory below the replacement mount, after
+    checking every WAL segment from the base backup through the target.
 `
 
 type storeOpsEnv struct {
@@ -145,6 +159,9 @@ type storeOpsEnv struct {
 	RecordSourceOK    func(source string, okAt time.Time) error
 	RecordSourceError func(source string, err error, at time.Time, freezeBookmark bool) error
 	Ctx               context.Context
+	// WALHelperBin is the quartermaster binary the managed archive_command
+	// runs (default: the installed binary, else this executable).
+	WALHelperBin func() (string, error)
 }
 
 func liveStoreOpsEnv(env commandEnv) storeOpsEnv {
@@ -192,6 +209,10 @@ func (e storeOpsEnv) withDefaults() storeOpsEnv {
 	if e.Ctx == nil {
 		e.Ctx = context.Background()
 	}
+	if e.WALHelperBin == nil {
+		p := e.Platform
+		e.WALHelperBin = func() (string, error) { return defaultStoreWALHelper(p) }
+	}
 	return e
 }
 
@@ -216,6 +237,13 @@ type storePaths struct {
 	Database  string `json:"database"`
 	Port      int    `json:"port"`
 	PGMajor   int    `json:"pg_major,omitempty"`
+
+	// ArchiveDir enables continuous WAL archiving (empty: not configured).
+	// It comes from --archive-dir, else cluster.json's wal_archive, which
+	// also supplies WALHelper and ArchiveTimeoutSec.
+	ArchiveDir        string `json:"archive_dir,omitempty"`
+	WALHelper         string `json:"wal_helper,omitempty"`
+	ArchiveTimeoutSec int    `json:"archive_timeout_s,omitempty"`
 }
 
 func (p storePaths) PostgreSQLConf() string  { return filepath.Join(p.ConfigDir, "postgresql.conf") }
@@ -245,20 +273,22 @@ func (p storePaths) Validate() error {
 }
 
 type storePathFlags struct {
-	dataDir   string
-	pgData    string
-	configDir string
-	backupDir string
-	socketDir string
-	database  string
-	port      int
+	dataDir    string
+	pgData     string
+	configDir  string
+	backupDir  string
+	socketDir  string
+	database   string
+	port       int
+	archiveDir string
 }
 
 func bindStorePathFlags(fs *flag.FlagSet, f *storePathFlags) {
 	fs.StringVar(&f.dataDir, "data-dir", "", "root directory for versioned PGDATA and backups")
 	fs.StringVar(&f.pgData, "pgdata", "", "versioned PostgreSQL data directory")
 	fs.StringVar(&f.configDir, "config-dir", "", "managed PostgreSQL config directory")
-	fs.StringVar(&f.backupDir, "backup-dir", "", "compressed pg_dump archive directory")
+	fs.StringVar(&f.backupDir, "backup-dir", "", "pg_dump archive and base backup directory")
+	fs.StringVar(&f.archiveDir, "archive-dir", "", "continuous WAL archive directory (on another device)")
 	fs.StringVar(&f.socketDir, "socket-dir", "", "local Unix socket directory")
 	fs.StringVar(&f.database, "database", storeDefaultDatabase, "target database name")
 	fs.IntVar(&f.port, "port", storeDefaultPort, "local Unix socket port number")
@@ -371,7 +401,52 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 	if err := paths.Validate(); err != nil {
 		return storePaths{}, err
 	}
+	if err := resolveStoreWALPaths(&paths, f.archiveDir, f.backupDir); err != nil {
+		return storePaths{}, err
+	}
 	return paths, nil
+}
+
+// resolveStoreWALPaths fills the archiving fields from --archive-dir and the
+// wal_archive recorded in cluster.json. An unreadable cluster.json is left
+// to the callers that load it; values that could not be embedded safely in
+// archive_command are an error.
+func resolveStoreWALPaths(paths *storePaths, archiveFlag, backupFlag string) error {
+	var recorded *storeWALArchiveConfig
+	if meta, ok, err := loadStoreClusterMeta(paths.ClusterMetaPath()); err == nil && ok {
+		recorded = meta.WALArchive
+	}
+	archiveDir := strings.TrimSpace(archiveFlag)
+	if recorded != nil {
+		if archiveDir == "" {
+			archiveDir = recorded.ArchiveDir
+		}
+		if backupFlag == "" && recorded.BackupDir != "" {
+			if !filepath.IsAbs(recorded.BackupDir) {
+				return errors.New("recorded backup directory is not absolute")
+			}
+			paths.BackupDir = filepath.Clean(recorded.BackupDir)
+		}
+		paths.WALHelper = recorded.Helper
+		paths.ArchiveTimeoutSec = recorded.ArchiveTimeoutSec
+	}
+	if archiveDir == "" {
+		return nil
+	}
+	abs, err := absStorePath(archiveDir)
+	if err != nil {
+		return err
+	}
+	if err := validateStoreWALShellPath("archive dir", abs); err != nil {
+		return err
+	}
+	if paths.WALHelper != "" {
+		if err := validateStoreWALShellPath("WAL helper", paths.WALHelper); err != nil {
+			return err
+		}
+	}
+	paths.ArchiveDir = abs
+	return nil
 }
 
 // storeBinaries holds resolved paths for the required PostgreSQL binaries.
@@ -708,6 +783,14 @@ func renderPostgreSQLConf(paths storePaths, zstdSupported bool) string {
 	b.WriteString("wal_level = replica\n")
 	fmt.Fprintf(&b, "wal_compression = %s\n\n", walComp)
 
+	if cmd := storeWALArchiveCommand(paths); cmd != "" {
+		b.WriteString("# Continuous WAL archiving to another device for media-loss recovery\n")
+		b.WriteString("# (store doctor and store wal status fail closed unless WAL reaches it)\n")
+		b.WriteString("archive_mode = on\n")
+		fmt.Fprintf(&b, "archive_command = %s\n", pgConfQuote(cmd))
+		fmt.Fprintf(&b, "archive_timeout = %ds\n\n", int(storeWALArchiveTimeout(paths).Seconds()))
+	}
+
 	b.WriteString("# Checkpoints & WAL sizing (smooth desktop I/O)\n")
 	b.WriteString("checkpoint_timeout = 10min\n")
 	b.WriteString("checkpoint_completion_target = 0.9\n")
@@ -742,6 +825,8 @@ func renderPGHBAConf(database, osUser string) string {
 	b.WriteString("# Local Unix socket via kernel SO_PEERCRED mapped through pg_ident.conf.\n")
 	fmt.Fprintf(&b, "local   %-16s all               peer map=qm_local\n", pgAuthToken(database))
 	fmt.Fprintf(&b, "local   %-16s %-17s peer\n", "postgres", pgAuthToken(osUser))
+	b.WriteString("# Base backups (store basebackup): the owner's replication connection, local only.\n")
+	fmt.Fprintf(&b, "local   %-16s %-17s peer\n", "replication", pgAuthToken(osUser))
 	b.WriteString("# Explicitly reject all other local and TCP connections.\n")
 	b.WriteString("local   all              all               reject\n")
 	b.WriteString("host    all              all               0.0.0.0/0   reject\n")
@@ -790,6 +875,9 @@ type storeClusterMeta struct {
 	Database       string    `json:"database"`
 	OwnerUser      string    `json:"owner_user"`
 	CreatedAt      time.Time `json:"created_at"`
+	// WALArchive is the continuous archiving set up by store init
+	// --archive-dir; absent when archiving is not configured.
+	WALArchive *storeWALArchiveConfig `json:"wal_archive,omitempty"`
 }
 
 func newStoreInstallationID() (string, error) {
@@ -863,6 +951,12 @@ func storeCmd(e storeOpsEnv, args []string) error {
 		return storeDoctorCmd(e, rest)
 	case "backup":
 		return storeBackupCmd(e, rest)
+	case "basebackup":
+		return storeBaseBackupCmd(e, rest)
+	case "recover":
+		return storeRecoverCmd(e, rest)
+	case "wal":
+		return storeWALCmd(e, rest)
 	case "restore-verify":
 		return storeRestoreVerifyCmd(e, rest)
 	case "import":
@@ -878,7 +972,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "tls":
 		return storeTLSCmd(e, rest)
 	default:
-		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, restore-verify, import, export-legacy, install, uninstall, serve, tls, help)", sub)
+		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, wal, restore-verify, import, export-legacy, install, uninstall, serve, tls, help)", sub)
 	}
 }
 
@@ -900,6 +994,7 @@ type storeInitResult struct {
 	PGMajor        int        `json:"pg_major"`
 	Paths          storePaths `json:"paths"`
 	ConfigWritten  []string   `json:"config_written,omitempty"`
+	Warnings       []string   `json:"warnings,omitempty"`
 }
 
 func storeInitCmd(e storeOpsEnv, args []string) error {
@@ -907,7 +1002,10 @@ func storeInitCmd(e storeOpsEnv, args []string) error {
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
 	bindStorePathFlags(fs, &pf)
-	forceConfig := fs.Bool("force-config", false, "overwrite existing managed config files (never touches PGDATA)")
+	var opts storeInitOptions
+	fs.BoolVar(&opts.ForceConfig, "force-config", false, "overwrite existing managed config files (never touches PGDATA)")
+	fs.DurationVar(&opts.ArchiveTimeout, "archive-timeout", 0, "with --archive-dir: archive_timeout (default 60s, or the recorded value)")
+	fs.StringVar(&opts.WALHelper, "wal-helper", "", "with --archive-dir: quartermaster binary for archive_command (default: installed binary)")
 	asJSON := fs.Bool("json", false, "emit JSON output")
 
 	pos, err := interspersed(fs, args)
@@ -922,7 +1020,7 @@ func storeInitCmd(e storeOpsEnv, args []string) error {
 		return fmt.Errorf("store init takes no positional arguments, got %q", pos)
 	}
 
-	res, err := storeInit(e, pf, *forceConfig)
+	res, err := storeInitWith(e, pf, opts)
 	if err != nil {
 		if *asJSON {
 			_ = emitStoreJSON(e.Stdout, map[string]any{"ok": false, "error": err.Error()})
@@ -941,15 +1039,35 @@ func storeInitCmd(e storeOpsEnv, args []string) error {
 	fmt.Fprintf(e.Stdout, "  pgdata:     %s (0700)\n", res.Paths.PGData)
 	fmt.Fprintf(e.Stdout, "  config:     %s (0700 / 0600 files)\n", res.Paths.ConfigDir)
 	fmt.Fprintf(e.Stdout, "  backups:    %s (0700)\n", res.Paths.BackupDir)
+	if res.Paths.ArchiveDir != "" {
+		fmt.Fprintf(e.Stdout, "  wal:        %s (0700, archive_timeout=%s)\n", res.Paths.ArchiveDir, storeWALArchiveTimeout(res.Paths))
+	} else {
+		fmt.Fprintf(e.Stdout, "  wal:        not archived (no --archive-dir): not protected against losing the PGDATA volume\n")
+	}
 	fmt.Fprintf(e.Stdout, "  socket_dir: %s\n", res.Paths.SocketDir)
 	fmt.Fprintf(e.Stdout, "  database:   %s\n", res.Paths.Database)
 	for _, f := range res.ConfigWritten {
 		fmt.Fprintf(e.Stdout, "  wrote:      %s\n", f)
 	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(e.Stdout, "  WARNING:    %s\n", w)
+	}
 	return nil
 }
 
+// storeInitOptions are store init's flags beyond the shared path flags.
+type storeInitOptions struct {
+	ForceConfig    bool
+	ArchiveTimeout time.Duration
+	WALHelper      string
+}
+
 func storeInit(e storeOpsEnv, pf storePathFlags, forceConfig bool) (storeInitResult, error) {
+	return storeInitWith(e, pf, storeInitOptions{ForceConfig: forceConfig})
+}
+
+func storeInitWith(e storeOpsEnv, pf storePathFlags, opts storeInitOptions) (storeInitResult, error) {
+	forceConfig := opts.ForceConfig
 	e = e.withDefaults()
 	bins, err := resolveStoreBinaries(e.Ctx, e.Platform, "")
 	if err != nil {
@@ -977,6 +1095,20 @@ func storeInit(e storeOpsEnv, pf storePathFlags, forceConfig bool) (storeInitRes
 	}
 	installID := strings.TrimSpace(meta.InstallationID)
 
+	walCfg, err := prepareStoreInitWAL(e, &paths, opts)
+	if err != nil {
+		return storeInitResult{}, err
+	}
+	if _, statErr := os.Lstat(paths.PostgreSQLConf()); statErr == nil && !forceConfig && !walCfg.equal(meta.WALArchive) {
+		return storeInitResult{}, fmt.Errorf("%s was rendered with different WAL archiving (recorded %s, requested %s); rerun with --force-config, then restart PostgreSQL (archive_mode needs a restart)",
+			paths.PostgreSQLConf(), describeStoreWALConfig(meta.WALArchive), describeStoreWALConfig(walCfg))
+	}
+	if walCfg != nil {
+		if err := ensureStorePrivateDir(paths.ArchiveDir, uid); err != nil {
+			return storeInitResult{}, fmt.Errorf("prepare archive directory %s: %w", paths.ArchiveDir, err)
+		}
+	}
+
 	alreadyInit, installID, err := storeInitCluster(e.Ctx, bins, paths, uid, installID)
 	if err != nil {
 		return storeInitResult{}, err
@@ -999,7 +1131,7 @@ func storeInit(e storeOpsEnv, pf storePathFlags, forceConfig bool) (storeInitRes
 		return storeInitResult{}, err
 	}
 
-	if !hasMeta || forceConfig || meta.PGData != paths.PGData || meta.Database != paths.Database || meta.PGMajor != bins.Major {
+	if !hasMeta || forceConfig || meta.PGData != paths.PGData || meta.Database != paths.Database || meta.PGMajor != bins.Major || !walCfg.equal(meta.WALArchive) {
 		createdAt := meta.CreatedAt
 		if createdAt.IsZero() {
 			createdAt = e.Now().UTC()
@@ -1012,6 +1144,7 @@ func storeInit(e storeOpsEnv, pf storePathFlags, forceConfig bool) (storeInitRes
 			Database:       paths.Database,
 			OwnerUser:      osUser,
 			CreatedAt:      createdAt,
+			WALArchive:     walCfg,
 		}
 		raw, err := json.MarshalIndent(newMeta, "", "  ")
 		if err != nil {
@@ -1024,6 +1157,19 @@ func storeInit(e storeOpsEnv, pf storePathFlags, forceConfig bool) (storeInitRes
 		written = append(written, paths.ClusterMetaPath())
 	}
 
+	var warnings []string
+	if walCfg != nil {
+		if slices.Contains(written, paths.PostgreSQLConf()) && alreadyInit {
+			warnings = append(warnings, "restart PostgreSQL for archive_mode to take effect, then check `quartermaster store doctor`")
+		}
+		pgDev, perr := storeDeviceID(paths.PGData)
+		for _, d := range []struct{ what, dir string }{{"archive dir", paths.ArchiveDir}, {"backup dir", paths.BackupDir}} {
+			if dev, derr := storeDeviceID(d.dir); perr == nil && derr == nil && dev == pgDev {
+				warnings = append(warnings, fmt.Sprintf("%s %s is on PGDATA's device: store doctor will fail closed until it moves to another device", d.what, d.dir))
+			}
+		}
+	}
+
 	return storeInitResult{
 		OK:             true,
 		AlreadyInit:    alreadyInit,
@@ -1032,7 +1178,65 @@ func storeInit(e storeOpsEnv, pf storePathFlags, forceConfig bool) (storeInitRes
 		PGMajor:        bins.Major,
 		Paths:          paths,
 		ConfigWritten:  written,
+		Warnings:       warnings,
 	}, nil
+}
+
+// prepareStoreInitWAL settles the archiving setup store init renders and
+// records: nothing when no archive dir is configured, else the archive dir,
+// the helper binary and archive_timeout, taking flags over the values
+// recorded in cluster.json.
+func prepareStoreInitWAL(e storeOpsEnv, paths *storePaths, opts storeInitOptions) (*storeWALArchiveConfig, error) {
+	if paths.ArchiveDir == "" {
+		if opts.ArchiveTimeout != 0 || opts.WALHelper != "" {
+			return nil, errors.New("--archive-timeout and --wal-helper need --archive-dir")
+		}
+		return nil, nil
+	}
+	if storePathWithin(paths.ArchiveDir, paths.PGData) {
+		return nil, fmt.Errorf("archive dir %s must not be inside PGDATA %s", paths.ArchiveDir, paths.PGData)
+	}
+	if storePathWithin(paths.PGData, paths.ArchiveDir) {
+		return nil, fmt.Errorf("PGDATA %s must not be inside the archive dir %s", paths.PGData, paths.ArchiveDir)
+	}
+	switch {
+	case opts.ArchiveTimeout < 0, opts.ArchiveTimeout > storeWALMaxArchiveTimeout,
+		opts.ArchiveTimeout != 0 && (opts.ArchiveTimeout < time.Second || opts.ArchiveTimeout%time.Second != 0):
+		return nil, fmt.Errorf("--archive-timeout %s: want whole seconds from 1s to %s", opts.ArchiveTimeout, storeWALMaxArchiveTimeout)
+	case opts.ArchiveTimeout > 0:
+		paths.ArchiveTimeoutSec = int(opts.ArchiveTimeout / time.Second)
+	case paths.ArchiveTimeoutSec <= 0:
+		paths.ArchiveTimeoutSec = int(storeWALDefaultArchiveTimeout / time.Second)
+	}
+	helper := strings.TrimSpace(opts.WALHelper)
+	if helper == "" {
+		helper = paths.WALHelper
+	}
+	if helper == "" {
+		var err error
+		if helper, err = e.WALHelperBin(); err != nil {
+			return nil, err
+		}
+	}
+	helper, err := absStorePath(helper)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateStoreWALShellPath("WAL helper", helper); err != nil {
+		return nil, err
+	}
+	if fi, err := os.Stat(helper); err != nil || !fi.Mode().IsRegular() || fi.Mode()&0o111 == 0 {
+		return nil, fmt.Errorf("WAL helper %s is not an executable file (pass --wal-helper)", helper)
+	}
+	paths.WALHelper = helper
+	return &storeWALArchiveConfig{ArchiveDir: paths.ArchiveDir, BackupDir: paths.BackupDir, Helper: paths.WALHelper, ArchiveTimeoutSec: paths.ArchiveTimeoutSec}, nil
+}
+
+func describeStoreWALConfig(c *storeWALArchiveConfig) string {
+	if c == nil {
+		return "no archiving"
+	}
+	return fmt.Sprintf("archive to %s via %s every %ds", c.ArchiveDir, c.Helper, c.ArchiveTimeoutSec)
 }
 
 // writeStoreInitConfigs writes each managed config file that is missing (or
@@ -1320,7 +1524,21 @@ type storeDoctorReport struct {
 	OK         bool                     `json:"ok"`
 	Paths      storePaths               `json:"paths"`
 	Durability *storeDurabilitySnapshot `json:"durability,omitempty"`
+	WAL        *storeWALReport          `json:"wal,omitempty"`
 	Checks     []storeCheckResult       `json:"checks"`
+}
+
+// storeDoctorOptions selects doctor's policy.
+type storeDoctorOptions struct {
+	Role            string
+	RequireIdentity bool
+	// RequireWALArchive enforces the archiving checks even before an
+	// archive dir is configured. They are enforced anyway once one is, or
+	// when the resolved store backend is postgres.
+	RequireWALArchive bool
+	// AllowSameDevice lets the failure-domain checks pass with the archive
+	// or backup dir on PGDATA's device; media_loss_protected stays false.
+	AllowSameDevice bool
 }
 
 func storeDoctorCmd(e storeOpsEnv, args []string) error {
@@ -1330,6 +1548,8 @@ func storeDoctorCmd(e storeOpsEnv, args []string) error {
 	bindStorePathFlags(fs, &pf)
 	userFlag := fs.String("user", "", "PostgreSQL connection role")
 	requireIdentity := fs.Bool("require-identity", false, "require qm_core.store_identity table row")
+	requireWAL := fs.Bool("require-wal-archive", true, "require continuous WAL archiving (always enforced for store doctor)")
+	allowSameDevice := fs.Bool("allow-same-device", false, "pass the failure-domain checks with the archive or backup dir on PGDATA's device (still not media-loss protected)")
 	asJSON := fs.Bool("json", false, "emit JSON output")
 
 	pos, err := interspersed(fs, args)
@@ -1344,7 +1564,15 @@ func storeDoctorCmd(e storeOpsEnv, args []string) error {
 		return fmt.Errorf("store doctor takes no positional arguments, got %q", pos)
 	}
 
-	report, err := storeDoctor(e, pf, strings.TrimSpace(*userFlag), *requireIdentity)
+	if !*requireWAL {
+		return errors.New("store doctor requires WAL archiving; --allow-same-device only overrides the device check")
+	}
+	report, err := storeDoctorWith(e, pf, storeDoctorOptions{
+		Role:              strings.TrimSpace(*userFlag),
+		RequireIdentity:   *requireIdentity,
+		RequireWALArchive: *requireWAL,
+		AllowSameDevice:   *allowSameDevice,
+	})
 	if *asJSON {
 		_ = emitStoreJSON(e.Stdout, report)
 		if !report.OK || err != nil {
@@ -1366,6 +1594,11 @@ func storeDoctorCmd(e storeOpsEnv, args []string) error {
 }
 
 func storeDoctor(e storeOpsEnv, pf storePathFlags, role string, requireIdentity bool) (storeDoctorReport, error) {
+	return storeDoctorWith(e, pf, storeDoctorOptions{Role: role, RequireIdentity: requireIdentity})
+}
+
+func storeDoctorWith(e storeOpsEnv, pf storePathFlags, opts storeDoctorOptions) (storeDoctorReport, error) {
+	role, requireIdentity := opts.Role, opts.RequireIdentity
 	e = e.withDefaults()
 	var report storeDoctorReport
 	addCheck := func(name string, ok bool, detail string) {
@@ -1390,6 +1623,21 @@ func storeDoctor(e storeOpsEnv, pf storePathFlags, role string, requireIdentity 
 	uid := e.Platform.getuid()
 	checkLayoutPermissions(e.Ctx, &report, bins, paths, uid)
 	tlsState, tlsErr := checkStoreRemoteTLSFiles(&report, paths, uid, e.Now().UTC())
+
+	wal := &storeWALReport{
+		Required:   opts.RequireWALArchive || paths.ArchiveDir != "" || e.Cfg.isPostgresStore(e.Platform.getenv),
+		Configured: paths.ArchiveDir != "",
+		ArchiveDir: paths.ArchiveDir,
+	}
+	if wal.Configured {
+		wal.ArchiveTimeoutSec = int(storeWALArchiveTimeout(paths).Seconds())
+	}
+	report.WAL = wal
+	if wal.Required {
+		report.Checks = append(report.Checks, checkStoreWALLayout(wal, paths, uid, opts.AllowSameDevice, e.Now())...)
+	} else {
+		addCheck("wal_archive", true, "not configured: this store is not protected against losing the PGDATA volume (store init --archive-dir DIR --force-config enables it; store wal status refuses until then)")
+	}
 
 	meta, hasMeta, metaErr := loadStoreClusterMeta(paths.ClusterMetaPath())
 	expectedID := ""
@@ -1440,6 +1688,19 @@ func storeDoctor(e storeOpsEnv, pf storePathFlags, role string, requireIdentity 
 	}
 	if tlsErr == nil {
 		report.Checks = append(report.Checks, evaluateStoreRemoteListen(snap, tlsState, tailnetStorePolicy)...)
+	}
+	if wal.Required && wal.Configured {
+		if walSnap, werr := queryStoreWAL(e.Ctx, bins.PSQL, paths, role); werr != nil {
+			addCheck("wal_archive_query", false, werr.Error())
+		} else {
+			wal.Server = &walSnap
+			archive, aerr := readStoreWALArchive(paths.ArchiveDir)
+			walChecks := evaluateStoreWALServer(walSnap, paths, archive, aerr)
+			wal.serverOK = storeChecksOK(walChecks)
+			report.Checks = append(report.Checks, walChecks...)
+		}
+		wal.MediaLossProtected = wal.layoutOK && wal.serverOK && wal.FailureDomain.Override == "" &&
+			wal.FailureDomain.ArchiveSeparate && wal.FailureDomain.BackupSeparate
 	}
 
 	report.OK = true
@@ -1500,10 +1761,16 @@ func checkLayoutPermissions(ctx context.Context, report *storeDoctorReport, bins
 					if strings.HasPrefix(ent.Name(), ".") {
 						continue
 					}
-					if err := checkStorePrivateFile(filepath.Join(paths.BackupDir, ent.Name()), uid); err != nil {
+					check := checkStorePrivateFile
+					if ent.Name() == storeBaseBackupSubdir || filepath.Join(paths.BackupDir, ent.Name()) == paths.ArchiveDir {
+						check = checkStorePrivateDir
+					}
+					if err := check(filepath.Join(paths.BackupDir, ent.Name()), uid); err != nil {
 						bad = append(bad, err.Error())
 					}
 				}
+			} else {
+				bad = append(bad, rerr.Error())
 			}
 			if len(bad) > 0 {
 				add("backup_permissions", false, strings.Join(bad, "; "))

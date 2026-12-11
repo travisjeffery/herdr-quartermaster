@@ -129,6 +129,7 @@ func TestStoreTLSRenderManagedConfigs(t *testing.T) {
 	wantHBA := [][]string{
 		{"local", "quartermaster", "all", "peer", "map=qm_local"},
 		{"local", "postgres", "alice", "peer"},
+		{"local", "replication", "alice", "peer"},
 		{"hostssl", "quartermaster", "qm_worker", "100.64.0.0/10", "cert", "clientcert=verify-full", "map=qm_hosts"},
 		{"hostssl", "quartermaster", "qm_worker", "fd7a:115c:a1e0::/48", "cert", "clientcert=verify-full", "map=qm_hosts"},
 		{"local", "all", "all", "reject"},
