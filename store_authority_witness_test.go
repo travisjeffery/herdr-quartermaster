@@ -22,9 +22,12 @@ import (
 )
 
 // authorityWitnessTestEnv points the production runtime at an isolated
-// ephemeral store fixture and an isolated witness directory. Both sit in the
-// fixture's private temp root (same device), so the test-only same-device
-// override is enabled and the continuity report must show it.
+// ephemeral store fixture and an isolated witness directory. The witness
+// starts in the fixture's private temp root (same device as PGDATA), so the
+// test-only same-device override is enabled and the continuity report must
+// show it. useIndependentWitnessDir may move it to a private directory on
+// another device (/dev/shm or /var/tmp, removed on cleanup), because the
+// fixture root and TMPDIR always share PGDATA's device.
 type authorityWitnessTestEnv struct {
 	fx         *ephemeralPGFixture
 	cfg        Config
@@ -397,6 +400,52 @@ func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
 		t.Fatalf("%s proof on the retained original = %q, want commit 4 under fence 1", t3, got)
 	}
 
+	// Scenario A2: a cold PGDATA copy keeps the incarnation, so the restore
+	// barrier does not fence it; the authority startup gate replays the
+	// witnessed close it lost, holds STOPPED across restarts, and only an
+	// explicit release lets authority writes resume under a new fence term.
+	t6 := env.create(t, "close lost by a cold-copy restore and replayed")
+	t7 := env.create(t, "close attempted while stopped")
+	backupA2 := env.snapshotPGData(t, "pgdata-a2")
+	if err := env.close(t6); err != nil {
+		t.Fatalf("sealed close %s: %v", t6, err)
+	}
+	env.restorePGData(t, backupA2, "pgdata-before-a2")
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t6+"';"); got != "open" {
+		t.Fatalf("restored %s status = %q, want open (older PGDATA)", t6, got)
+	}
+	if err := env.close(t7); !errors.Is(err, errAuthorityStopped) {
+		t.Fatalf("close after cold-copy restore err = %v, want errAuthorityStopped", err)
+	}
+	if got := env.sql(t, "SELECT barrier_state || '/' || continuity_proved || '/' || commit_pos FROM qm_auth.installations;"); got != "stopped/true/5" {
+		t.Fatalf("installation after startup gate = %q, want stopped/true/5", got)
+	}
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t6+"';"); got != "closed" {
+		t.Fatalf("%s after witness replay = %q, want closed", t6, got)
+	}
+	for range 2 {
+		env.restart()
+		if err := env.close(t7); !errors.Is(err, errAuthorityStopped) {
+			t.Fatalf("close while STOPPED err = %v, want errAuthorityStopped", err)
+		}
+		rep := env.status(t)
+		if rep.Continuity.Status != waitauthority.ContinuityStopped || !rep.Continuity.StorageContinuityProved {
+			t.Fatalf("status while STOPPED = %+v", rep.Continuity)
+		}
+	}
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t7+"';"); got != "open" {
+		t.Fatalf("%s closed while STOPPED: %q", t7, got)
+	}
+	if err := env.release(t); err != nil {
+		t.Fatalf("explicit release: %v", err)
+	}
+	if err := env.close(t7); err != nil {
+		t.Fatalf("close after release: %v", err)
+	}
+	if got := env.sql(t, "SELECT commit_pos || '/' || fence_term FROM qm_auth.close_proofs WHERE task_id = '"+t7+"';"); got != "7/2" {
+		t.Fatalf("%s proof after release = %q, want commit 7 under fence 2", t7, got)
+	}
+
 	// Scenario B: the lost interval needs a task row the older PGDATA never
 	// had, so the redo cannot be replayed. The runtime stays STOPPED and
 	// refuses release.
@@ -413,12 +462,12 @@ func TestStoreAuthorityWitnessRestoreHoldsStoppedUntilRelease(t *testing.T) {
 	if err := env.close(t5); !errors.Is(err, errAuthorityStopped) {
 		t.Fatalf("close after unreplayable restore err = %v, want errAuthorityStopped", err)
 	}
-	if got := env.sql(t, "SELECT barrier_state || '/' || continuity_proved || '/' || commit_pos || '/' || uncertainty_reason FROM qm_auth.installations;"); got != "stopped/false/4/redo_replay_rejected_by_storage" {
+	if got := env.sql(t, "SELECT barrier_state || '/' || continuity_proved || '/' || commit_pos || '/' || uncertainty_reason FROM qm_auth.installations;"); got != "stopped/false/7/redo_replay_rejected_by_storage" {
 		t.Fatalf("installation after unreplayable restore = %q", got)
 	}
 	rep = env.status(t)
 	if rep.Continuity.Status != waitauthority.ContinuityStopped || rep.Continuity.StorageContinuityProved ||
-		rep.Continuity.StorageCommitPos != 4 || rep.Continuity.WitnessFrontierPos != 5 {
+		rep.Continuity.StorageCommitPos != 7 || rep.Continuity.WitnessFrontierPos != 8 {
 		t.Fatalf("status after unreplayable restore = %+v", rep.Continuity)
 	}
 	if err := env.release(t); err == nil {
