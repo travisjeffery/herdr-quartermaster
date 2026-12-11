@@ -949,6 +949,9 @@ func storeCmd(e storeOpsEnv, args []string) error {
 		return err
 	}
 	sub, rest := args[0], args[1:]
+	if run, ok := storeSubcommands[sub]; ok {
+		return run(e, rest)
+	}
 	switch sub {
 	case "init":
 		return storeInitCmd(e, rest)
@@ -977,9 +980,6 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "tls":
 		return storeTLSCmd(e, rest)
 	default:
-		if run, ok := storeSubcommands[sub]; ok {
-			return run(e, rest)
-		}
 		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, wal, restore-verify, import, export-legacy, install, uninstall, serve, tls, help)", sub)
 	}
 }
