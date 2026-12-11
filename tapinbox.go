@@ -675,6 +675,10 @@ func (s *tapServer) handleInboxPlan(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		s.confirmPlan(w, ref, ident)
 	case http.MethodPost:
+		// Same-origin before the form is read or the nonce spent.
+		if !s.requireSameOriginPost(w, r, "") {
+			return
+		}
 		s.approvePlanPost(w, r, ref, ident)
 	default:
 		s.refuse(w, http.StatusMethodNotAllowed, "", "plan approval is GET to review, POST to approve")
@@ -865,6 +869,10 @@ func (s *tapServer) handleInboxDistill(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		s.confirmDistill(w, id, action, ident)
 	case http.MethodPost:
+		// Same-origin before the form is read or the nonce spent.
+		if !s.requireSameOriginPost(w, r, "") {
+			return
+		}
 		s.executeDistillPost(w, r, id, action, ident)
 	default:
 		s.refuse(w, http.StatusMethodNotAllowed, "", "proposal review is GET to confirm, POST to apply")
