@@ -30,6 +30,14 @@ const (
 	OutboxDeltaNew     = "new"
 	OutboxDeltaChanged = "changed"
 	OutboxDeltaRepeat  = "repeat"
+	// OutboxDeltaHeld is an item whose earlier delivery is unconfirmed
+	// (outbox_intent.go): listed collapsed, never announced in full again
+	// until reconciled.
+	OutboxDeltaHeld = "held"
+	// OutboxDeltaWithheld is an item listed collapsed because the ledger
+	// could not be read: announcing it in full might repeat an earlier
+	// announcement.
+	OutboxDeltaWithheld = "withheld"
 )
 
 // OutboxEntry tracks what was last confirmed-reported for one item on one
@@ -70,9 +78,9 @@ type OutboxCandidate struct {
 // against a loaded OutboxLedger snapshot.
 type OutboxEvaluation struct {
 	ItemID       string
-	Delta        string // OutboxDeltaNew, OutboxDeltaChanged, or OutboxDeltaRepeat
+	Delta        string // OutboxDeltaNew, OutboxDeltaChanged, OutboxDeltaRepeat, or OutboxDeltaHeld
 	DayCount     int    // >= 1
-	StillWaiting string // "still waiting, day N" when Delta == OutboxDeltaRepeat
+	StillWaiting string // "still waiting, day N" for OutboxDeltaRepeat, "delivery unconfirmed ..." for OutboxDeltaHeld
 	NextEntry    OutboxEntry
 }
 
@@ -191,13 +199,16 @@ func saveOutboxLedgerLocked(l OutboxLedger) error {
 		}
 		return rt.ops.SaveOutboxLedger(context.Background(), sl)
 	}
+	path := outboxLedgerPath()
+	dir := filepath.Dir(path)
+	if len(l.Channels) == 0 {
+		return removeOutboxLedgerFile(path)
+	}
 	data, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	path := outboxLedgerPath()
-	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".outbox-ledger-*")
 	if err != nil {
 		return err
@@ -223,6 +234,24 @@ func saveOutboxLedgerLocked(l OutboxLedger) error {
 		return err
 	}
 	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// removeOutboxLedgerFile deletes an emptied ledger: an empty ledger is no
+// ledger, so a released delivery intent leaves no file behind when there was
+// none before it.
+func removeOutboxLedgerFile(path string) error {
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	d, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
@@ -265,11 +294,33 @@ func outboxContentHash(v any) string {
 // evaluateOutboxCandidate classifies cand against ledger for surface at now
 // without mutating ledger.
 func evaluateOutboxCandidate(ledger OutboxLedger, surface string, cand OutboxCandidate, now time.Time) OutboxEvaluation {
+	return evaluateOutboxCandidateIntents(ledger.Channels[surface], outboxIntentsFor(ledger, surface, cand.ItemID), cand, now)
+}
+
+// evaluateOutboxCandidateIntents is evaluateOutboxCandidate using pre-indexed
+// channel state and item intents, avoiding per-candidate intent channel scans.
+func evaluateOutboxCandidateIntents(ch OutboxSurfaceState, intents []OutboxIntent, cand OutboxCandidate, now time.Time) OutboxEvaluation {
 	if !now.IsZero() {
 		now = now.UTC()
 	}
-	ch := ledger.Channels[surface]
 	prev, ok := ch.Entries[cand.ItemID]
+	hasIntent := len(intents) > 0
+	if i := slices.IndexFunc(intents, func(in OutboxIntent) bool { return in.matches(cand) }); i >= 0 {
+		// An earlier pass recorded the intent to announce exactly this and
+		// never recorded a receipt: whether it arrived is unknown.
+		days := outboxDayCount(intents[i].RecordedAt, now, 1)
+		return OutboxEvaluation{
+			ItemID:       cand.ItemID,
+			Delta:        OutboxDeltaHeld,
+			DayCount:     days,
+			StillWaiting: outboxHeldWaiting(days),
+			NextEntry:    prev,
+		}
+	}
+	// Content back to what was last receipted, after an unconfirmed delivery
+	// of other content: the sink may hold that other content last, so this is
+	// a change to announce, not a reminder.
+	revertedPastHeld := hasIntent && ok && prev.LastReportedStatus == cand.Status && prev.ContentHash == cand.ContentHash
 	if !ok {
 		return OutboxEvaluation{
 			ItemID:   cand.ItemID,
@@ -285,7 +336,7 @@ func evaluateOutboxCandidate(ledger OutboxLedger, surface string, cand OutboxCan
 			},
 		}
 	}
-	if prev.LastReportedStatus != cand.Status || prev.ContentHash != cand.ContentHash {
+	if prev.LastReportedStatus != cand.Status || prev.ContentHash != cand.ContentHash || revertedPastHeld {
 		return OutboxEvaluation{
 			ItemID:   cand.ItemID,
 			Delta:    OutboxDeltaChanged,
@@ -325,12 +376,14 @@ func evaluateOutboxCandidate(ledger OutboxLedger, surface string, cand OutboxCan
 }
 
 // commitOutboxSurface atomically advances surface's entries and delivery cursor
-// under lock. When replaceActive is true (full surface render), entries not in
-// candidates are pruned; when false (partial paged delta), candidates merge
-// into existing entries and cursor advances monotonically.
+// under lock, for a render that made no external delivery (nothing for an
+// intent to protect). Every candidate not held by an unconfirmed delivery is
+// recorded as reported. When replaceActive is true (full surface render),
+// entries not in candidates are pruned; when false (partial paged delta),
+// candidates merge into existing entries and cursor advances monotonically.
 func commitOutboxSurface(surface string, candidates []OutboxCandidate, cursor string, replaceActive bool, now time.Time) (OutboxSurfaceState, error) {
 	if !now.IsZero() {
-		now = now.UTC()
+		now = outboxIntentTime(now)
 	}
 	var updated OutboxSurfaceState
 	err := withOutboxLedgerLock(func() error {
@@ -338,43 +391,23 @@ func commitOutboxSurface(surface string, candidates []OutboxCandidate, cursor st
 		if err != nil {
 			return err
 		}
-		l.normalize()
-		prev := l.Channels[surface]
-		nextEntries := map[string]OutboxEntry{}
-		if !replaceActive {
-			for k, v := range prev.Entries {
-				nextEntries[k] = v
-			}
-		}
-		for _, cand := range candidates {
-			if cand.ItemID == "" {
-				continue
-			}
-			eval := evaluateOutboxCandidate(l, surface, cand, now)
-			nextEntries[cand.ItemID] = eval.NextEntry
-		}
-		nextCursor := prev.Cursor
-		if cursor != "" && (nextCursor == "" || cursor > nextCursor) {
-			nextCursor = cursor
-		}
-		updated = OutboxSurfaceState{
-			Cursor:    nextCursor,
-			UpdatedAt: now,
-			Entries:   nextEntries,
-		}
-		l.Channels[surface] = updated
+		updated = applyOutboxCommit(&l, surface, candidates, func(string) bool { return true }, cursor, replaceActive, now)
 		return saveOutboxLedgerLocked(l)
 	})
 	return updated, err
 }
 
-// deliverAndCommitOutbox runs deliver and commits surface's outbox ledger
-// entries and delivery cursor ONLY after deliver returns nil.
+// deliverAndCommitOutbox delivers a payload that announces every candidate
+// not already reported, recording a delivery intent for each before deliver
+// runs and the ledger entries and delivery cursor (the receipt) only after
+// deliver returns nil. A crash in between leaves the items held rather than
+// announced twice; a candidate already held refuses with errOutboxHeld
+// before delivering. Callers that render against a ledger snapshot use
+// outboxPass with a Basis instead.
 func deliverAndCommitOutbox(surface string, candidates []OutboxCandidate, cursor string, replaceActive bool, now time.Time, deliver func() error) error {
-	if err := deliver(); err != nil {
-		return err
-	}
-	_, err := commitOutboxSurface(surface, candidates, cursor, replaceActive, now)
+	_, err := outboxPass{
+		Surface: surface, Candidates: candidates, Cursor: cursor, ReplaceActive: replaceActive, Now: now,
+	}.run(deliver)
 	return err
 }
 
@@ -458,24 +491,117 @@ func digestItemOutboxCandidate(it DigestItem) OutboxCandidate {
 // ledger for OutboxSurfaceDigest and returns the candidates to commit after
 // confirmed delivery.
 func applyDigestOutboxLedger(d *Digest, ledger OutboxLedger, now time.Time) []OutboxCandidate {
-	items := d.Sections[SecNeedsYou]
+	return applyDigestOutboxLedgerOn(d, ledger, OutboxSurfaceDigest, now)
+}
+
+// applyDigestOutboxLedgerOn is applyDigestOutboxLedger for one delivery
+// channel (the digest's render channel, or one destination's). It writes a
+// fresh copy of the needs-you section, so d may share sections with another
+// copy annotated for a different channel.
+func applyDigestOutboxLedgerOn(d *Digest, ledger OutboxLedger, channel string, now time.Time) []OutboxCandidate {
+	items := slices.Clone(d.Sections[SecNeedsYou])
 	if len(items) == 0 {
 		return nil
 	}
+	ch := ledger.Channels[channel]
+	intentIdx := outboxIntentIndex(ledger, channel)
 	var cands []OutboxCandidate
 	for i := range items {
 		if items[i].Parked {
 			continue
 		}
 		cand := digestItemOutboxCandidate(items[i])
-		eval := evaluateOutboxCandidate(ledger, OutboxSurfaceDigest, cand, now)
+		eval := evaluateOutboxCandidateIntents(ch, intentIdx[cand.ItemID], cand, now)
 		items[i].OutboxDelta = eval.Delta
 		items[i].DayCount = eval.DayCount
 		items[i].StillWaiting = eval.StillWaiting
 		cands = append(cands, cand)
 	}
-	d.Sections[SecNeedsYou] = items
+	sections := make(map[Section][]DigestItem, len(d.Sections))
+	for k, v := range d.Sections {
+		sections[k] = v
+	}
+	sections[SecNeedsYou] = items
+	d.Sections = sections
 	return cands
+}
+
+// digestChangeOutboxCandidate is the ledger identity of one digest change
+// line: an event keyed by the line's hash, with the line as its status so a
+// held line can be shown after the digest stops recomputing it.
+func digestChangeOutboxCandidate(line string) OutboxCandidate {
+	h := sha256Hex([]byte(line))
+	return OutboxCandidate{ItemID: outboxEventIDPrefix + h[:24], Status: line, ContentHash: h}
+}
+
+// applyDigestChangeOutbox classifies d's change lines against ledger and
+// returns a candidate per line, to commit after confirmed delivery. A line
+// already delivered (its pass recorded the ledger but not the digest state)
+// is dropped; one whose delivery is unconfirmed moves to d.HeldChanges, as
+// does every other held change line, so it stays visible until reconciled.
+func applyDigestChangeOutbox(d *Digest, ledger OutboxLedger, now time.Time) []OutboxCandidate {
+	return applyDigestChangeOutboxOn(d, ledger, OutboxSurfaceDigest, now)
+}
+
+// applyDigestChangeOutboxOn is applyDigestChangeOutbox for one delivery
+// channel.
+func applyDigestChangeOutboxOn(d *Digest, ledger OutboxLedger, channel string, now time.Time) []OutboxCandidate {
+	var cands []OutboxCandidate
+	kept := make([]string, 0, len(d.Changes))
+	seen := map[string]bool{}
+	ch := ledger.Channels[channel]
+	intentIdx := outboxIntentIndex(ledger, channel)
+	for _, line := range d.Changes {
+		cand := digestChangeOutboxCandidate(line)
+		if seen[cand.ItemID] {
+			continue
+		}
+		seen[cand.ItemID] = true
+		cands = append(cands, cand)
+		switch evaluateOutboxCandidateIntents(ch, intentIdx[cand.ItemID], cand, now).Delta {
+		case OutboxDeltaHeld:
+			d.HeldChanges = append(d.HeldChanges, line)
+		case OutboxDeltaRepeat:
+		default:
+			kept = append(kept, line)
+		}
+	}
+	for _, in := range outboxIntents(ledger, channel) {
+		if isOutboxEventID(in.ItemID) && !seen[in.ItemID] {
+			d.HeldChanges = append(d.HeldChanges, in.Status)
+		}
+	}
+	d.Changes = kept
+	return cands
+}
+
+// digestRenderView is l as digest.md is rendered from it: the digest's
+// render channel, with every digest destination's held deliveries showing
+// as held, so the local file lists what any destination is waiting on, and
+// so commitDigestRender never records a held item as reported.
+func digestRenderView(l OutboxLedger) OutboxLedger {
+	l.normalize()
+	view := OutboxLedger{Version: l.Version, Channels: make(map[string]OutboxSurfaceState, len(l.Channels)+1)}
+	for k, v := range l.Channels {
+		view.Channels[k] = v
+	}
+	union := OutboxSurfaceState{Entries: map[string]OutboxEntry{}}
+	for _, ch := range outboxDeliveryChannels {
+		if !outboxChannelMatches(ch, OutboxSurfaceDigest) {
+			continue
+		}
+		for _, in := range outboxIntents(l, ch) {
+			in.Surface = OutboxSurfaceDigest
+			in.storedKey = ""
+			union.Entries[in.key()] = in.entry()
+		}
+	}
+	key := outboxIntentChannel(OutboxSurfaceDigest)
+	delete(view.Channels, key)
+	if len(union.Entries) > 0 {
+		view.Channels[key] = union
+	}
+	return view
 }
 
 func deskDecisionOutboxBaseID(d deskDecisionView) string {
@@ -568,8 +694,10 @@ func applyDeskOutboxLedger(decisions []deskDecisionView, ledger OutboxLedger, no
 	}
 	cands := deskDecisionOutboxCandidates(decisions)
 	out := slices.Clone(decisions)
+	ch := ledger.Channels[OutboxSurfaceDesk]
+	intentIdx := outboxIntentIndex(ledger, OutboxSurfaceDesk)
 	for i, cand := range cands {
-		eval := evaluateOutboxCandidate(ledger, OutboxSurfaceDesk, cand, now)
+		eval := evaluateOutboxCandidateIntents(ch, intentIdx[cand.ItemID], cand, now)
 		out[i].OutboxDelta = eval.Delta
 		out[i].DayCount = eval.DayCount
 		out[i].StillWaiting = eval.StillWaiting
@@ -1366,4 +1494,54 @@ func applyDeskPreSurfaceRecheck(events []DeskEventItem, decisions []deskDecision
 		})
 	}
 	return kept, resolved
+}
+
+// digestRenderAnnounced is the candidates d (classified for digest.md)
+// shows in full: active needs-you items new or changed, and the change lines
+// it still lists as changes.
+func digestRenderAnnounced(d Digest) map[string]bool {
+	out := map[string]bool{}
+	for _, it := range d.Sections[SecNeedsYou] {
+		if !it.Parked && outboxAnnounces(it.OutboxDelta) {
+			out[digestItemOutboxCandidate(it).ItemID] = true
+		}
+	}
+	for _, line := range d.Changes {
+		out[digestChangeOutboxCandidate(line).ItemID] = true
+	}
+	return out
+}
+
+// commitDigestRender records what digest.md reported on the digest's render
+// channel, once every requested destination succeeded: repeats advance, and
+// an item or change line is recorded as reported only when digest.md showed
+// it in full (announced) and no digest destination holds an intent for that
+// same content. The render channel, which seeds a destination's channel the
+// first time it is used, so never lists an unconfirmed delivery as reported.
+func commitDigestRender(candidates []OutboxCandidate, announced map[string]bool, cursor string, now time.Time) error {
+	now = outboxIntentTime(now)
+	return withOutboxLedgerLock(func() error {
+		l, err := loadOutboxLedger()
+		if err != nil {
+			return err
+		}
+		heldByItem := map[string][]OutboxIntent{}
+		for _, ch := range outboxDeliveryChannels {
+			if !outboxChannelMatches(ch, OutboxSurfaceDigest) {
+				continue
+			}
+			for key, e := range l.Channels[outboxIntentChannel(ch)].Entries {
+				in := outboxIntentFromEntry(ch, key, e)
+				heldByItem[in.ItemID] = append(heldByItem[in.ItemID], in)
+			}
+		}
+		heldSomewhere := map[string]bool{}
+		for _, cand := range candidates {
+			if slices.ContainsFunc(heldByItem[cand.ItemID], func(in OutboxIntent) bool { return in.matches(cand) }) {
+				heldSomewhere[cand.ItemID] = true
+			}
+		}
+		applyOutboxCommit(&l, OutboxSurfaceDigest, candidates, func(id string) bool { return announced[id] && !heldSomewhere[id] }, cursor, true, now)
+		return saveOutboxLedgerLocked(l)
+	})
 }

@@ -211,6 +211,17 @@ func readDeskDelta(cfg Config, after int64, limit int) (deskReadDoc, error) {
 // readDeskDeltaWith is readDeskDelta with an optional read-only pre-surface
 // live re-checker and explicit clock. It never mutates the state directory.
 func readDeskDeltaWith(cfg Config, after int64, limit int, checker *PreSurfaceChecker, now time.Time) (deskReadDoc, error) {
+	return readDeskDeltaAgainst(cfg, after, limit, checker, now, func() (*OutboxLedger, error) {
+		l, err := loadOutboxLedger()
+		return &l, err
+	})
+}
+
+// readDeskDeltaAgainst is readDeskDeltaWith classified against the outbox
+// ledger snapshot ledger returns. It asks only when the page has a decision
+// to classify; when the ledger cannot be read, every decision is listed
+// withheld rather than announced as new.
+func readDeskDeltaAgainst(cfg Config, after int64, limit int, checker *PreSurfaceChecker, now time.Time, ledger func() (*OutboxLedger, error)) (deskReadDoc, error) {
 	items, pending, issued, err := pendingDeskEventsAfter(after)
 	if err != nil {
 		return deskReadDoc{}, err
@@ -230,7 +241,7 @@ func readDeskDeltaWith(cfg Config, after int64, limit int, checker *PreSurfaceCh
 			decisions = append(decisions, it)
 		}
 	}
-	views, resolvedNotes, resolvedIDs := buildDeskReadDecisions(cfg, decisions, checker, now)
+	views, resolvedNotes, resolvedIDs := buildDeskReadDecisions(cfg, decisions, checker, now, ledger)
 	doc.PreSurfaceResolved = resolvedNotes
 	for _, it := range items {
 		id := deskEventID(it.File)
@@ -252,15 +263,18 @@ func readDeskDeltaWith(cfg Config, after int64, limit int, checker *PreSurfaceCh
 	return doc, nil
 }
 
-func buildDeskReadDecisions(cfg Config, decisions []DeskEventItem, checker *PreSurfaceChecker, now time.Time) (map[string]deskDecisionView, []PreSurfaceNote, map[string]bool) {
+func buildDeskReadDecisions(cfg Config, decisions []DeskEventItem, checker *PreSurfaceChecker, now time.Time, ledgerFn func() (*OutboxLedger, error)) (map[string]deskDecisionView, []PreSurfaceNote, map[string]bool) {
 	views := map[string]deskDecisionView{}
 	resolvedIDs := map[string]bool{}
 	if len(decisions) == 0 {
 		return views, nil, resolvedIDs
 	}
+	ledger, ledgerErr := ledgerFn()
+	// Annotate only once the desk surface has a ledger: a fresh install reads
+	// every decision unannotated (in full), which is what new would show.
 	var ledgerPtr *OutboxLedger
-	if l, err := loadOutboxLedger(); err == nil && len(l.Channels[OutboxSurfaceDesk].Entries) > 0 {
-		ledgerPtr = &l
+	if ledger != nil && (len(ledger.Channels[OutboxSurfaceDesk].Entries) > 0 || len(ledger.Channels[outboxIntentChannel(OutboxSurfaceDesk)].Entries) > 0) {
+		ledgerPtr = ledger
 	}
 	ctxDoc := buildDeskContext(cfg, deskContextInput{
 		events:     decisions,
@@ -268,6 +282,9 @@ func buildDeskReadDecisions(cfg Config, decisions []DeskEventItem, checker *PreS
 		preSurface: checker,
 		now:        now,
 	})
+	if ledgerErr != nil {
+		withholdDeskAnnouncements(ctxDoc.NeedsYourDecision)
+	}
 	for _, v := range ctxDoc.NeedsYourDecision {
 		views[v.ID] = v
 	}
@@ -277,30 +294,44 @@ func buildDeskReadDecisions(cfg Config, decisions []DeskEventItem, checker *PreS
 	return views, ctxDoc.PreSurfaceResolved, resolvedIDs
 }
 
-// deliverDeskDelta reads the desk delta, invokes deliver, and advances the
-// desk surface's outbox ledger entries and delivery cursor only after deliver
-// succeeds.
+// deliverDeskDelta reads the desk delta and delivers it as a two-phase outbox
+// pass (outbox_intent.go): delivery intents for the decisions it announces
+// in full are recorded before deliver runs, and the desk surface's outbox
+// ledger entries and delivery cursor only after deliver succeeds. Decisions
+// whose earlier delivery is unconfirmed come back held, never in full. The
+// cursor moves on regardless: a decision released for redelivery behind it is
+// announced again by the full desk view, not by a later delta.
 func deliverDeskDelta(cfg Config, after int64, limit int, checker *PreSurfaceChecker, now time.Time, deliver func(deskReadDoc) error) (deskReadDoc, error) {
 	if now.IsZero() {
-		now = time.Now()
+		now = outboxWallNow()
 	}
-	doc, err := readDeskDeltaWith(cfg, after, limit, checker, now)
-	if err != nil {
-		return deskReadDoc{}, err
-	}
-	var decisions []deskDecisionView
-	for _, e := range doc.Events {
-		if e.Decision != nil {
-			decisions = append(decisions, *e.Decision)
+	for attempt := 1; ; attempt++ {
+		ledger, err := loadOutboxLedger()
+		if err != nil {
+			return deskReadDoc{}, fmt.Errorf("outbox ledger: %w", err)
 		}
+		doc, err := readDeskDeltaAgainst(cfg, after, limit, checker, now, func() (*OutboxLedger, error) { return &ledger, nil })
+		if err != nil {
+			return deskReadDoc{}, err
+		}
+		var decisions []deskDecisionView
+		for _, e := range doc.Events {
+			if e.Decision != nil {
+				decisions = append(decisions, *e.Decision)
+			}
+		}
+		_, err = outboxPass{
+			Surface: OutboxSurfaceDesk, Candidates: deskDecisionOutboxCandidates(decisions), Cursor: doc.NextSince,
+			Now: now, Basis: &ledger,
+		}.run(func() error { return deliver(doc) })
+		if errors.Is(err, errOutboxStale) && attempt < outboxRenderAttempts {
+			continue
+		}
+		if err != nil {
+			return deskReadDoc{}, err
+		}
+		return doc, nil
 	}
-	cands := deskDecisionOutboxCandidates(decisions)
-	if err := deliverAndCommitOutbox(OutboxSurfaceDesk, cands, doc.NextSince, false, now, func() error {
-		return deliver(doc)
-	}); err != nil {
-		return deskReadDoc{}, err
-	}
-	return doc, nil
 }
 
 // deskReadPageEnd is how many of items, oldest first, one page lists: at
