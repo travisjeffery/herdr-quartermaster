@@ -343,14 +343,8 @@ func hasPendingRun(notes string) bool {
 	if pendingCommand(notes) != "" {
 		return true
 	}
-	lines := noteLines(notes)
-	base := 0
-	for i, l := range lines {
-		if isAnswerBoundaryLine(l) {
-			base = i + 1
-		}
-	}
-	for _, l := range lines[base:] {
+	lines, _ := legacyRunWindow(notes)
+	for _, l := range lines {
 		if strings.HasPrefix(l, "RUN:") {
 			return true
 		}
@@ -424,6 +418,10 @@ func liveTapQuestion(t Thread) (NeedsMeQuestion, bool) {
 // view: the bead must still be needs_me and still end in the same question
 // a link was minted for (with or without OPTIONS; never RUN:).
 func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
+	return readBeadQuestion(env, id, nil)
+}
+
+func readBeadQuestion(env promptEnv, id string, project func(string) string) (Bead, NeedsMeQuestion, error) {
 	b, err := env.show(id)
 	if err != nil {
 		return Bead{}, NeedsMeQuestion{}, err
@@ -438,7 +436,11 @@ func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
 			"effect_admissions": 0,
 		}, "cannot confirm question on %s while a same-task RUN: obligation is pending; zero receipts committed", id)
 	}
-	q, ok := parseTappableNeedsMeQuestion(b.Notes)
+	notes := b.Notes
+	if project != nil {
+		notes = project(notes)
+	}
+	q, ok := parseTappableNeedsMeQuestion(notes)
 	if !ok {
 		return b, NeedsMeQuestion{}, fmt.Errorf("the question is gone: %s no longer has a live question", id)
 	}
@@ -481,6 +483,10 @@ func answerNeedsMeVia(env promptEnv, id, choice, expect, via string) (string, er
 // option with verbatim free text. Text is assumed already form-normalized and
 // is recorded verbatim without trimming or paraphrasing.
 func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (string, error) {
+	return answerNeedsMeText(env, id, choice, text, expect, via, nil)
+}
+
+func answerNeedsMeText(env promptEnv, id, choice, text, expect, via string, project func(string) string) (string, error) {
 	if env.cfg.isAuthoritativeV2() {
 		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
 	}
@@ -498,7 +504,7 @@ func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (
 	} else if strings.TrimSpace(text) == "" {
 		text = ""
 	}
-	b, q, err := beadQuestion(env, id)
+	b, q, err := readBeadQuestion(env, id, project)
 	if err != nil {
 		return "", err
 	}

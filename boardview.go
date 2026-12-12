@@ -89,6 +89,8 @@ func renderBoard(m *board, w, hgt int) string {
 	if r := m.sel(); r != nil && m.view == viewList {
 		if r.pending != nil {
 			preview = r.pending.bannerLine()
+		} else if r.run != "" {
+			preview = "RUN: " + r.run
 		} else if latest, _ := notesSplit(r.bead.Notes); latest != "" {
 			preview = latest
 		}
@@ -303,6 +305,9 @@ func (m *board) hintFor(w int) string {
 		}
 		return "j/k move  ↵ jump to bead  i ack inbox  r refresh  E/esc back  ? help"
 	case m.view == viewQueue:
+		if it := m.queueSel(); it != nil && it.kind == queueKindRun {
+			return "↵/A inspect RUN  p copy  / find  Q back"
+		}
 		if compact {
 			return "1-9 pick  f ★rec  ↵ full  t text  z snooze  / find  Q"
 		}
@@ -316,9 +321,9 @@ func (m *board) hintFor(w int) string {
 		}
 		if m.ans != nil && m.ans.kind == answerKindRun {
 			if compact {
-				return "c copy  d done  z snooze  ]/[ next  esc"
+				return "c copy  d report  r reload  z snooze  esc"
 			}
-			return "c copy cmd  d/↵ record RAN & resume  z snooze  ]/[ queue  esc back  ? help"
+			return "c copy cmd  d/↵ report outcome  r reload  z snooze  ]/[ queue  esc back  ? help"
 		}
 		if compact {
 			return "1-9 pick  f ★rec  t text  z snooze  ]/[  esc"

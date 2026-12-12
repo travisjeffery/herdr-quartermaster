@@ -102,6 +102,8 @@ type boardHits struct {
 	optionRows map[int]int
 	// optionBead is the bead whose options the preview pane drew.
 	optionBead  string
+	reportForm  *answerState
+	reportRow   int
 	confirmRow  int
 	confirmKeys map[string][2]int // key -> [startCol, endCol)
 }
@@ -114,6 +116,8 @@ func (h *boardHits) reset(w, hgt int) {
 	h.rowIDs = map[int]string{}
 	h.optionRows = map[int]int{}
 	h.optionBead = ""
+	h.reportForm = nil
+	h.reportRow = -1
 	h.confirmRow = -1
 	h.confirmKeys = map[string][2]int{}
 }
@@ -233,6 +237,9 @@ func (m *board) handleMouse(ev mouseEvent) []cmd {
 
 	switch m.view {
 	case viewAnswer:
+		if m.ans != nil && m.ans == m.hits.reportForm && ev.row == m.hits.reportRow {
+			return m.key("d")
+		}
 		if opt, ok := m.hits.optionRows[ev.row]; ok && opt >= 1 && opt <= 9 {
 			return m.key(strconv.Itoa(opt))
 		}
@@ -479,10 +486,10 @@ func compactRowBadge(r boardRow) string {
 		return " [PROMPT]"
 	}
 	if r.bead.Status == StatusNeedsMe {
-		if pendingCommand(r.bead.Notes) != "" {
+		if hasPendingRun(r.bead.Notes) {
 			return " [RUN]"
 		}
-		if q, ok := parseNeedsMeQuestion(r.bead.Notes); ok {
+		if q, ok := parseNeedsMeQuestion(boardQuestionNotes(r.bead.Notes)); ok {
 			var parts []string
 			if q.isCritical() {
 				parts = append(parts, "CRIT")
@@ -623,22 +630,26 @@ func (m *board) decisionPreviewLines(r boardRow, w int) []previewLine {
 		return nil
 	}
 	notes := r.bead.Notes
-	if d := m.details[r.bead.ID]; d != nil && d.full != nil {
-		notes = d.full.Notes
-	}
-	if cmd := pendingCommand(notes); cmd != "" {
+	if run := pendingBoardRun(notes); run.pending() {
+		if run.problem != "" {
+			para(ansiYellow, "", run.problem)
+			return out
+		}
 		if pa != nil {
 			para(ansiGreen+ansiBold, "", pa.bannerLine())
 		}
 		add(ansiCyan+ansiBold, "Waiting: RUN command (c/p copy · A record RAN · z snooze)")
-		para(ansiYellow+ansiBold, "  $ ", cmd)
-		if why := pendingCommandReason(notes); why != "" {
+		para(ansiYellow+ansiBold, "  $ ", run.command)
+		if q := run.question; q != nil {
+			para(ansiYellow, "  ", "Still pending: "+q.Summary())
+		}
+		if why := run.reason; why != "" {
 			addCapped(ansiDim, ansiDim, "  Why: ", "    ", why, 3)
 		}
 		add("", "")
 		return out
 	}
-	if q, ok := parseNeedsMeQuestion(notes); ok {
+	if q, ok := parseNeedsMeQuestion(boardQuestionNotes(notes)); ok {
 		hdr := "Open Question"
 		var meta []string
 		if q.ClassN >= 0 {

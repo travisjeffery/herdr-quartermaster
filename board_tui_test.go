@@ -128,7 +128,8 @@ func wireExtendedFakeEnv(f *fakeBoard, env boardEnv, snoozeState *SnoozeState) b
 		}
 		return "cleared snooze on " + id, nil
 	}
-	env.completeRun = func(id, command, result string) (string, error) {
+	env.completeRun = func(id string, run boardRunSelection, result string) (string, error) {
+		command := run.command
 		f.calls = append(f.calls, fmt.Sprintf("complete-run %s %q -> %q", id, command, result))
 		for i := range f.beads {
 			if f.beads[i].ID == id {
@@ -310,17 +311,17 @@ func TestBoardRunCardCopyAndComplete(t *testing.T) {
 			return rb, nil
 		},
 		agent:     func(host, name string) (*Agent, error) { return &Agent{Name: name, Status: "idle"}, nil },
-		note:      func(id, text string) error { notes = append(notes, text); return nil },
+		note:      func(id, text string) error { rb.Notes += "\n" + text; notes = append(notes, text); return nil },
 		setStatus: func(id, s string) error { rb.Status = s; return nil },
 		tell:      func(host string, a *Agent, text string) error { told = append(told, text); return nil },
 	}
-	if _, err := completeBoardRun(pEnv, rb.ID, "tofu apply", "   "); err == nil {
+	if _, err := completeBoardRun(pEnv, rb.ID, pendingBoardRun(rb.Notes).target(rb.ID), "   "); err == nil {
 		t.Fatalf("completeBoardRun unexpectedly accepted blank result")
 	}
 	if rb.Status != StatusNeedsMe || len(notes) != 0 || len(told) != 0 {
 		t.Fatalf("blank completeBoardRun mutated state: status=%s notes=%q told=%q", rb.Status, notes, told)
 	}
-	msg, err := completeBoardRun(pEnv, rb.ID, "tofu apply", "applied 3 updates")
+	msg, err := completeBoardRun(pEnv, rb.ID, pendingBoardRun(rb.Notes).target(rb.ID), "applied 3 updates")
 	if err != nil {
 		t.Fatalf("completeBoardRun: %v", err)
 	}

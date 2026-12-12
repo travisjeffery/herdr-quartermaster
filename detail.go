@@ -564,7 +564,18 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 			if r.pending != nil {
 				para(ansiGreen+ansiBold, "  ", r.pending.bannerLine())
 			}
-			if q, ok := parseNeedsMeQuestion(b.Notes); ok && r.run == "" {
+			if run := pendingBoardRun(r.bead.Notes); run.pending() && state.Waiting != WaitPrompt {
+				if run.problem != "" {
+					para(ansiYellow, "  ", run.problem)
+					return
+				}
+				para(ansiBold, "  ", "RUN: "+run.command+" (p copies · A reports outcome)")
+				if q := run.question; q != nil {
+					para(ansiYellow, "  ", "Still pending: "+q.Summary())
+				}
+				return
+			}
+			if q, ok := parseNeedsMeQuestion(boardQuestionNotes(r.bead.Notes)); ok && r.run == "" {
 				parts := splitQuestionParts(q)
 				if parts.critical != "" {
 					para(ansiRed+ansiBold, "  ", parts.critical)
