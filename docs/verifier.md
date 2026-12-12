@@ -23,7 +23,7 @@ non-`GET`/`HEAD` HTTP methods, and credential/secret reads.
 |---|---|---|---|
 | `claude` (default) | Local files, `git`, `gh`, `bd`, `kubectl get/describe`, `--permission-mode dontAsk`, `--strict-mcp-config` | Adds validated `--allowedTools`, `--disallowedTools` (writes, secrets, mutations), optional `--mcp-config` | Uses Claude Code tool allow/deny rules |
 | `agy` | Headless `agy --sandbox` with read-only OS namespace sandbox, `write_file(*)` / `mcp(*)` / `read_url(*)` / live CLIs denied | Same read-only OS sandbox plus word-by-word RE2 `command(regex:...)` rules, read-only `curl` GET/HEAD, explicit `read_url` domains, and explicit read-only `mcp(server/tool)` allowlist | Enforces `Deny > Ask > Allow` on top of Linux/macOS OS sandbox |
-| `pi` | Filesystem-only (`read`, `grep`, `find`, `ls`); no shell, network, or MCP | **Rejected** at config load time | See [docs/pi-verifier.md](pi-verifier.md) |
+| `pi` | Filesystem-only (`read`, `grep`, `find`, `ls`); no shell, network, or MCP; optional ordered `model_families` chain resolved per invocation, infrastructure failures only | **Rejected** at config load time | See [docs/pi-verifier.md](pi-verifier.md#model-families-model_families) |
 | Custom `command = [...]` | Runs arbitrary verifier command | **Rejected** when combined with `live-readonly` or policy fields | Use `backend = "claude"` or `backend = "agy"` so Quartermaster enforces the read-only boundary |
 
 ---
@@ -204,6 +204,42 @@ and verifier invocation time:
      `verifier_context` digest covering backend, mode, model, compiled policy,
      and prompt, so changing verifier policy or switching modes never reuses a
      pass from an older boundary.
+   - For `backend = "pi"` with `model_families`, the digest covers the
+     configured ordered families, so editing or reordering the chain never
+     reuses an older pass.
+
+---
+
+## Pi model families (`model_families`, `backend = "pi"` only)
+
+With `backend = "pi"`, `[verifier] model_families` names the whole ordered
+chain of model families for a run, such as
+`["neon", "astra", "fable", "muse-wonderful"]`. It cannot be combined with the
+pinned single `model`. Config load rejects unknown family names, duplicates,
+an empty chain, and use on any other backend; runtime availability never fails
+load. Each run lists pi's models once under the verifier's own
+`--no-extensions` flags and resolves each family deterministically —
+router-ordered provider preference first, then the latest listed version — to
+a concrete `provider/model` at `xhigh` effort (`provider/model:xhigh`) when
+the listing reports thinking support, and honestly as `effort=default`
+otherwise. Extension-registered providers are absent from that listing, so
+they never resolve.
+
+At most one attempt per family runs, each the same filesystem-only pi
+invocation with only `--model` changed. The chain advances only on a
+classified **infrastructure** failure: quota/rate-limit, provider
+unavailable, transport, timeout, or pi reporting the model as not found at
+startup. A `pass`, `fail`, or `policy_blocked` verdict **never** falls back,
+and neither do malformed output or authentication failures. A family missing
+from the listing is skipped and audited (`skipped_missing`), not an error,
+unless no family resolves at all. All attempts share the run's `minutes`
+budget (listing and backoff included) and together spend at most one
+`max_rounds` round; infrastructure exhaustion spends none and fails the close
+with the first infrastructure error. Each family's name, resolved model,
+effort, error class, and duration are recorded in the verdict, the journal,
+and the `VERIFY:` note. Full resolution rules and the per-family availability
+check under the exact verifier flags are in
+[docs/pi-verifier.md](pi-verifier.md#model-families-model_families).
 
 ---
 
