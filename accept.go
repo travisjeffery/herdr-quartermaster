@@ -61,13 +61,16 @@ type VerifierConfig struct {
 	// Model optionally selects a model for backend "pi" or "agy"; empty uses
 	// the backend's configured default.
 	Model string `toml:"model"`
-	// FallbackModels is an ordered pi-only chain tried after Model (or after
-	// pi's default when Model is empty) when an attempt fails on an
-	// infrastructure error only (quota/rate limit, provider unavailable,
-	// transport/timeout, or model-not-found at startup). A verdict — pass,
-	// fail, or policy-blocked — and malformed output never fall back. Every
-	// entry must be a physical provider/model[:thinking]; see accept_pi.go.
-	FallbackModels []string `toml:"fallback_models"`
+	// ModelFamilies is an ordered pi-only chain of model families (known
+	// names only; see accept_pi.go). Each family is resolved at invocation
+	// time to the latest version pi lists under the verifier's own flags, at
+	// xhigh effort where the model reports thinking support. Attempts advance
+	// only on infrastructure failures (quota/rate limit, provider
+	// unavailable, transport/timeout, model-not-found at startup); a verdict
+	// — pass, fail, or policy-blocked — and malformed output never fall
+	// back. It is the whole chain: it cannot be combined with Model. Unset
+	// keeps the single-model behavior above.
+	ModelFamilies []string `toml:"model_families"`
 	// Command runs a custom verifier executable: the prompt goes to its stdin,
 	// the verdict comes back on stdout. Unset uses the backend's built-in
 	// read-only invocation.
@@ -1245,11 +1248,11 @@ func (v VerifierConfig) validate() error {
 			return fmt.Errorf("[verifier] invalid model %q", v.Model)
 		}
 	}
-	if len(v.FallbackModels) > 0 {
+	if v.ModelFamilies != nil {
 		if v.Backend != "pi" {
-			return errors.New("[verifier] fallback_models requires backend pi")
+			return errors.New("[verifier] model_families requires backend pi")
 		}
-		if err := validatePiFallbackChain(v.Model, v.FallbackModels); err != nil {
+		if err := validatePiModelFamilies(v.Model, v.ModelFamilies); err != nil {
 			return err
 		}
 	}
@@ -2453,8 +2456,8 @@ func verifierEnv(env []string) []string {
 }
 
 func runVerifierContext(ctx context.Context, v VerifierConfig, dir, prompt string) (string, error) {
-	if v.Backend == "pi" && len(v.FallbackModels) > 0 {
-		return runPiVerifierWithFallback(ctx, v, dir, prompt)
+	if v.Backend == "pi" && len(v.ModelFamilies) > 0 {
+		return runPiVerifierWithFamilies(ctx, v, dir, prompt)
 	}
 	return runVerifierSingle(ctx, v, dir, prompt)
 }

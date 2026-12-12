@@ -401,7 +401,26 @@ func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
 	}
 }
 
-// --- pi verifier model fallback tests ---
+// --- pi verifier model family tests ---
+
+// piFamilyListing mirrors the shape of a live verifier-flag listing.
+const piFamilyListing = "provider model context max-out thinking images\n" +
+	"anthropic claude-fable-5 1M 128K yes yes\n" +
+	"anthropic claude-fable-5-1 1M 128K yes yes\n" +
+	"anthropic claude-fable-5-2 1M 128K yes yes\n" +
+	"google-ai-ultra gemini-4-neon 1.0M 65.5K yes yes\n" +
+	"meta muse-wonder-1.0 1.0M 131.1K yes yes\n" +
+	"meta muse-wonder-full-1.0 1M 131.1K yes yes\n" +
+	"openai gpt-6.3-astra 272K 128K yes yes\n" +
+	"openai-codex gpt-6.2-astra 872K 128K yes yes\n" +
+	"openai-codex gpt-6.3-astra 272K 128K yes yes\n"
+
+func writePiListing(t *testing.T, dir, listing string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "listing"), []byte(listing), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func piErrorTranscript(errMsg string) string {
 	msg := piEvent(map[string]any{"type": "message_end", "message": map[string]any{
@@ -418,12 +437,14 @@ func stubPiFallbackBackoff(t *testing.T) {
 	t.Cleanup(func() { piVerifierFallbackBackoff = prev })
 }
 
-// stubPiSequence installs a pi stub that records each invocation's --model
-// and answers from out_N / err_N / exit_N fixture files in attempt order.
+// stubPiSequence installs a pi stub that answers --list-models from the
+// listing fixture and records each verifier invocation's --model, answering
+// from out_N / err_N / exit_N fixture files in attempt order.
 func stubPiSequence(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	stub := "#!/bin/sh\n" +
+		"for a in \"$@\"; do if [ \"$a\" = '--list-models' ]; then printf '%s\\n' \"$@\" > \"$FIXTURE/listing_argv\"; cat \"$FIXTURE/listing\"; exit 0; fi; done\n" +
 		"n=0\n[ -f \"$FIXTURE/count\" ] && n=$(cat \"$FIXTURE/count\")\nn=$((n+1))\nprintf %s \"$n\" > \"$FIXTURE/count\"\n" +
 		"cat > \"$FIXTURE/prompt_$n\"\n" +
 		"model='(none)'\nprev=''\nfor a in \"$@\"; do if [ \"$prev\" = '--model' ]; then model=\"$a\"; fi; prev=\"$a\"; done\n" +
@@ -458,35 +479,84 @@ func writePiAttempt(t *testing.T, dir string, n int, out string) {
 	}
 }
 
-func TestPiVerifierFallbackConfigValidation(t *testing.T) {
+func TestPiVerifierFamiliesConfigValidation(t *testing.T) {
 	t.Parallel()
-	valid := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two", "other/three:high"}}
+	valid := VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "astra", "fable", "muse-wonderful"}}
 	if err := valid.validate(); err != nil {
-		t.Fatalf("valid chain rejected: %v", err)
+		t.Fatalf("valid family chain rejected: %v", err)
 	}
 	if _, err := valid.command(); err != nil {
-		t.Fatalf("valid chain command: %v", err)
-	}
-	if got := (VerifierConfig{Backend: "pi", FallbackModels: []string{"provider/two"}}).piModelChain(); !slices.Equal(got, []string{"", "provider/two"}) {
-		t.Fatalf("empty primary must keep pi default first: %v", got)
+		t.Fatalf("valid family chain command: %v", err)
 	}
 	invalid := map[string]VerifierConfig{
-		"fallback on default claude": {FallbackModels: []string{"provider/two"}},
-		"fallback on agy":            {Backend: "agy", FallbackModels: []string{"provider/two"}},
-		"fallback with command":      {Backend: "pi", Command: []string{"true"}, FallbackModels: []string{"provider/two"}},
-		"bad syntax":                 {Backend: "pi", FallbackModels: []string{"noslash"}},
-		"empty entry":                {Backend: "pi", FallbackModels: []string{""}},
-		"bad thinking":               {Backend: "pi", FallbackModels: []string{"provider/two:turbo"}},
-		"virtual model":              {Backend: "pi", FallbackModels: []string{"quartermaster/worker-auto"}},
-		"bad primary with chain":     {Backend: "pi", Model: "noslash", FallbackModels: []string{"provider/two"}},
-		"duplicate of primary":       {Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/one:low"}},
-		"duplicate in chain":         {Backend: "pi", FallbackModels: []string{"provider/two", "provider/two"}},
-		"too many":                   {Backend: "pi", FallbackModels: []string{"a/1", "a/2", "a/3", "a/4", "a/5"}},
+		"families on default claude": {ModelFamilies: []string{"neon"}},
+		"families on agy":            {Backend: "agy", ModelFamilies: []string{"neon"}},
+		"families with command":      {Backend: "pi", Command: []string{"true"}, ModelFamilies: []string{"neon"}},
+		"families with pinned model": {Backend: "pi", Model: "provider/one", ModelFamilies: []string{"neon"}},
+		"unknown family":             {Backend: "pi", ModelFamilies: []string{"sonnet"}},
+		"pinned id as family":        {Backend: "pi", ModelFamilies: []string{"provider/two"}},
+		"wrong case family":          {Backend: "pi", ModelFamilies: []string{"Neon"}},
+		"empty entry":                {Backend: "pi", ModelFamilies: []string{""}},
+		"explicit empty chain":       {Backend: "pi", ModelFamilies: []string{}},
+		"duplicate family":           {Backend: "pi", ModelFamilies: []string{"neon", "astra", "neon"}},
 	}
 	for name, cfg := range invalid {
 		if err := cfg.validate(); err == nil {
 			t.Errorf("%s: accepted invalid chain %+v", name, cfg)
 		}
+	}
+}
+
+func TestResolvePiFamily(t *testing.T) {
+	t.Parallel()
+	listing := parsePiVerifierListing(piFamilyListing)
+	want := map[string]piResolvedModel{
+		"neon":           {family: "neon", model: "google-ai-ultra/gemini-4-neon", effort: "xhigh", spec: "google-ai-ultra/gemini-4-neon:xhigh"},
+		"astra":          {family: "astra", model: "openai-codex/gpt-6.3-astra", effort: "xhigh", spec: "openai-codex/gpt-6.3-astra:xhigh"},
+		"fable":          {family: "fable", model: "anthropic/claude-fable-5-2", effort: "xhigh", spec: "anthropic/claude-fable-5-2:xhigh"},
+		"muse-wonderful": {family: "muse-wonderful", model: "meta/muse-wonder-full-1.0", effort: "xhigh", spec: "meta/muse-wonder-full-1.0:xhigh"},
+	}
+	for family, expected := range want {
+		got, ok := resolvePiFamily(family, listing)
+		if !ok || got != expected {
+			t.Errorf("%s: got %+v ok=%v, want %+v", family, got, ok, expected)
+		}
+	}
+	if _, ok := resolvePiFamily("sonnet", listing); ok {
+		t.Fatal("unknown family resolved")
+	}
+	// Provider preference beats another provider with the same model.
+	both := parsePiVerifierListing("provider model context max-out thinking images\n" +
+		"google-ai-ultra gemini-4-neon 1M 65K yes yes\nantigravity gemini-4-neon 1M 65K yes yes\n")
+	if got, ok := resolvePiFamily("neon", both); !ok || got.model != "antigravity/gemini-4-neon" {
+		t.Fatalf("provider preference: %+v ok=%v", got, ok)
+	}
+	// Same version: the plain model beats a variant; a newer variant still wins.
+	variants := parsePiVerifierListing("provider model context max-out thinking images\n" +
+		"openai-codex gpt-6.3-astra-healthcare 1M 128K yes yes\nopenai-codex gpt-6.3-astra 272K 128K yes yes\n")
+	if got, ok := resolvePiFamily("astra", variants); !ok || got.model != "openai-codex/gpt-6.3-astra" {
+		t.Fatalf("plain tie-break: %+v ok=%v", got, ok)
+	}
+	// No thinking control: bare spec, honestly audited as default effort.
+	noThinking := parsePiVerifierListing("provider model context max-out thinking images\n" +
+		"example test-neon-2 1M 65K no yes\n")
+	if got, ok := resolvePiFamily("neon", noThinking); !ok || got.spec != "example/test-neon-2" || got.effort != "default" {
+		t.Fatalf("no-thinking resolution: %+v ok=%v", got, ok)
+	}
+	// Bracketed and fused ids normalize to the plain model line.
+	fused := parsePiVerifierListing("provider model context max-out thinking images\n" +
+		"anthropic claude-fable-5-2[1m] 1M 128K yes yes\nexample gemini-4-neon-xhigh 1M 65K yes yes\n")
+	if got, ok := resolvePiFamily("fable", fused); !ok || got.spec != "anthropic/claude-fable-5-2:xhigh" {
+		t.Fatalf("bracketed resolution: %+v ok=%v", got, ok)
+	}
+	if got, ok := resolvePiFamily("neon", fused); !ok || got.spec != "example/gemini-4-neon:xhigh" {
+		t.Fatalf("fused resolution: %+v ok=%v", got, ok)
+	}
+	// Nested relay ids never resolve, so a relay-only family is missing.
+	relay := parsePiVerifierListing("provider model context max-out thinking images\n" +
+		"acp muse/muse-wonder-full-1.0 1M 16K no yes\n")
+	if _, ok := resolvePiFamily("muse-wonderful", relay); ok {
+		t.Fatal("nested relay id resolved")
 	}
 }
 
@@ -520,12 +590,13 @@ func TestClassifyPiInfraFailure(t *testing.T) {
 	}
 }
 
-func TestPiVerifierFallbackOnQuotaNextModel(t *testing.T) {
+func TestPiVerifierFallbackOnQuotaNextFamily(t *testing.T) {
 	stubPiFallbackBackoff(t)
 	dir := stubPiSequence(t)
+	writePiListing(t, dir, piFamilyListing)
 	writePiAttempt(t, dir, 1, piErrorTranscript("429 rate limit: quota exhausted, resets in 1h"))
 	writePiAttempt(t, dir, 2, piTranscript(passOut))
-	v := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+	v := VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "astra"}}
 	out, err := runVerifier(v, dir, "prompt")
 	if err != nil {
 		t.Fatalf("fallback run: %v", err)
@@ -537,11 +608,15 @@ func TestPiVerifierFallbackOnQuotaNextModel(t *testing.T) {
 	if err != nil || res.Verdict != "pass" {
 		t.Fatalf("prefixed verdict must still parse as pass: %+v %v", res, err)
 	}
-	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"provider/one", "provider/two"}) {
+	// Resolution happened from a listing taken under the verifier's flags.
+	if b, rerr := os.ReadFile(filepath.Join(dir, "listing_argv")); rerr != nil || !strings.Contains(string(b), "--no-extensions") || !strings.Contains(string(b), "--list-models") {
+		t.Fatalf("listing flags = %q, %v", b, rerr)
+	}
+	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"google-ai-ultra/gemini-4-neon:xhigh", "openai-codex/gpt-6.3-astra:xhigh"}) {
 		t.Fatalf("attempt order = %v", got)
 	}
 	suffix := piAttemptAuditSuffix(out)
-	for _, want := range []string{"model=provider/one", "class=quota", "result=infra_failure", "model=provider/two", "result=verdict", "duration="} {
+	for _, want := range []string{"family=neon model=google-ai-ultra/gemini-4-neon effort=xhigh class=quota", "result=infra_failure", "family=astra model=openai-codex/gpt-6.3-astra effort=xhigh", "result=verdict", "duration="} {
 		if !strings.Contains(suffix, want) {
 			t.Errorf("audit suffix %q missing %q", suffix, want)
 		}
@@ -551,9 +626,10 @@ func TestPiVerifierFallbackOnQuotaNextModel(t *testing.T) {
 func TestPiVerifierFallbackExhaustedSurfacesFirstError(t *testing.T) {
 	stubPiFallbackBackoff(t)
 	dir := stubPiSequence(t)
-	writePiAttempt(t, dir, 1, piErrorTranscript("quota exhausted for the first model"))
+	writePiListing(t, dir, piFamilyListing)
+	writePiAttempt(t, dir, 1, piErrorTranscript("quota exhausted for the first family"))
 	writePiAttempt(t, dir, 2, piErrorTranscript("503 service unavailable"))
-	v := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+	v := VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "fable"}}
 	out, err := runVerifier(v, dir, "prompt")
 	if err == nil || out != "" {
 		t.Fatalf("exhausted chain returned (%q, %v)", out, err)
@@ -561,12 +637,12 @@ func TestPiVerifierFallbackExhaustedSurfacesFirstError(t *testing.T) {
 	if errors.Is(err, errVerifierOutput) {
 		t.Fatalf("exhausted infra error must spend no round: %v", err)
 	}
-	for _, want := range []string{"quota exhausted for the first model", "fallback exhausted after 2 model attempts", "class=quota", "class=provider_unavailable"} {
+	for _, want := range []string{"quota exhausted for the first family", "family fallback exhausted", "family=neon", "class=quota", "family=fable", "class=provider_unavailable", "effort=xhigh"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("exhausted error %q missing %q", err, want)
 		}
 	}
-	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"provider/one", "provider/two"}) {
+	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"google-ai-ultra/gemini-4-neon:xhigh", "anthropic/claude-fable-5-2:xhigh"}) {
 		t.Fatalf("attempt order = %v", got)
 	}
 }
@@ -577,9 +653,10 @@ func TestPiVerifierNoFallbackOnVerdicts(t *testing.T) {
 	for name, verdict := range map[string]string{"fail": failOut, "policy-blocked": policyOut, "pass": passOut} {
 		t.Run(name, func(t *testing.T) {
 			dir := stubPiSequence(t)
+			writePiListing(t, dir, piFamilyListing)
 			writePiAttempt(t, dir, 1, piTranscript(verdict))
 			writePiAttempt(t, dir, 2, piTranscript(passOut))
-			v := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+			v := VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "astra"}}
 			out, err := runVerifier(v, dir, "prompt")
 			if err != nil {
 				t.Fatalf("verdict run: %v", err)
@@ -588,7 +665,7 @@ func TestPiVerifierNoFallbackOnVerdicts(t *testing.T) {
 			if err != nil || res.Verdict == "" {
 				t.Fatalf("unparsed verdict: %+v %v", res, err)
 			}
-			if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"provider/one"}) {
+			if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"google-ai-ultra/gemini-4-neon:xhigh"}) {
 				t.Fatalf("a %s verdict must never fall back, attempts = %v", name, got)
 			}
 		})
@@ -598,61 +675,98 @@ func TestPiVerifierNoFallbackOnVerdicts(t *testing.T) {
 func TestPiVerifierNoFallbackOnMalformedOutput(t *testing.T) {
 	stubPiFallbackBackoff(t)
 	dir := stubPiSequence(t)
+	writePiListing(t, dir, piFamilyListing)
 	writePiAttempt(t, dir, 1, "not JSON - quota quota quota")
 	writePiAttempt(t, dir, 2, piTranscript(passOut))
-	v := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+	v := VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "astra"}}
 	if _, err := runVerifier(v, dir, "prompt"); !errors.Is(err, errVerifierOutput) {
 		t.Fatalf("malformed output = %v, want errVerifierOutput", err)
 	}
-	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"provider/one"}) {
+	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"google-ai-ultra/gemini-4-neon:xhigh"}) {
 		t.Fatalf("malformed output must never fall back, attempts = %v", got)
+	}
+}
+
+func TestPiVerifierMissingFamilySkippedWithAudit(t *testing.T) {
+	stubPiFallbackBackoff(t)
+	// The listing has neon but no fable: fable is skipped, not an error.
+	noFable := "provider model context max-out thinking images\n" +
+		"google-ai-ultra gemini-4-neon 1.0M 65.5K yes yes\n"
+	dir := stubPiSequence(t)
+	writePiListing(t, dir, noFable)
+	writePiAttempt(t, dir, 1, piTranscript(passOut))
+	v := VerifierConfig{Backend: "pi", ModelFamilies: []string{"fable", "neon"}}
+	out, err := runVerifier(v, dir, "prompt")
+	if err != nil {
+		t.Fatalf("missing-family run: %v", err)
+	}
+	if suffix := piAttemptAuditSuffix(out); !strings.Contains(suffix, "family=fable result=skipped_missing") || !strings.Contains(suffix, "family=neon") {
+		t.Fatalf("audit suffix %q missing skipped family", suffix)
+	}
+	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"google-ai-ultra/gemini-4-neon:xhigh"}) {
+		t.Fatalf("skipped family must make no attempt, attempts = %v", got)
+	}
+	// Every family missing is an honest, round-free availability error.
+	dir = stubPiSequence(t)
+	writePiListing(t, dir, "provider model context max-out thinking images\n")
+	v = VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon"}}
+	out, err = runVerifier(v, dir, "prompt")
+	if err == nil || out != "" || errors.Is(err, errVerifierOutput) {
+		t.Fatalf("all-missing run returned (%q, %v)", out, err)
+	}
+	if !strings.Contains(err.Error(), "no configured model family is available") || !strings.Contains(err.Error(), "family=neon result=skipped_missing") {
+		t.Fatalf("all-missing error = %v", err)
+	}
+	if got := piSequenceModels(t, dir); len(got) != 0 {
+		t.Fatalf("all-missing run made attempts %v", got)
 	}
 }
 
 func TestPiVerifierFallbackOnModelNotFoundAtStartup(t *testing.T) {
 	stubPiFallbackBackoff(t)
 	dir := stubPiSequence(t)
-	if err := os.WriteFile(filepath.Join(dir, "err_1"), []byte("Error: model provider/one not found\n"), 0o644); err != nil {
+	writePiListing(t, dir, piFamilyListing)
+	if err := os.WriteFile(filepath.Join(dir, "err_1"), []byte("Error: Model \"google-ai-ultra/gemini-4-neon:xhigh\" not found. Use --list-models to see available models.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "exit_1"), []byte("1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	writePiAttempt(t, dir, 2, piTranscript(passOut))
-	v := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+	v := VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "muse-wonderful"}}
 	out, err := runVerifier(v, dir, "prompt")
 	if err != nil {
 		t.Fatalf("startup fallback run: %v", err)
 	}
-	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"provider/one", "provider/two"}) {
+	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"google-ai-ultra/gemini-4-neon:xhigh", "meta/muse-wonder-full-1.0:xhigh"}) {
 		t.Fatalf("attempt order = %v", got)
 	}
-	if suffix := piAttemptAuditSuffix(out); !strings.Contains(suffix, "class=model_not_found") {
+	if suffix := piAttemptAuditSuffix(out); !strings.Contains(suffix, "class=model_not_found") || !strings.Contains(suffix, "family=muse-wonderful") {
 		t.Fatalf("audit suffix %q missing model_not_found class", suffix)
 	}
 }
 
 func TestPiVerifierFallbackAuditInCloseNoteAndJournal(t *testing.T) {
 	cfg := defaultConfig()
-	cfg.Verifier = VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
-	audit := piAttemptAuditPrefix + "model=provider/one class=quota duration=1ms result=infra_failure\n" +
-		piAttemptAuditPrefix + "model=provider/two duration=2ms result=verdict\n"
+	cfg.Verifier = VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "astra"}}
+	audit := piAttemptAuditPrefix + "family=neon model=google-ai-ultra/gemini-4-neon effort=xhigh class=quota duration=1ms result=infra_failure\n" +
+		piAttemptAuditPrefix + "family=astra model=openai-codex/gpt-6.3-astra effort=xhigh duration=2ms result=verdict\n"
 	f := &fakeClose{bead: noPRBead(), outs: []string{audit + passOut}}
 	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if !hasNote(f.notes, "VERIFY: pass [verifier] ✓ run green — run 123 succeeded [pi attempts: model=provider/one class=quota") {
+	if !hasNote(f.notes, "VERIFY: pass [verifier] ✓ run green — run 123 succeeded [pi attempts: family=neon model=google-ai-ultra/gemini-4-neon effort=xhigh class=quota") {
 		t.Fatalf("VERIFY note lacks attempt audit: %v", f.notes)
 	}
 	if len(f.journal) != 1 || !strings.Contains(f.journal[0].Text, "[pi attempts:") || f.journal[0].VerifierContext == "" {
 		t.Fatalf("journal lacks attempt audit/context: %+v", f.journal)
 	}
-	// The cached-pass context binds the whole chain.
+	// The cached-pass context binds the configured families.
 	base := piVerifierContext(cfg.Verifier, "prompt")
 	changed := cfg.Verifier
-	changed.FallbackModels = []string{"provider/three"}
+	changed.ModelFamilies = []string{"astra", "neon"}
 	if piVerifierContext(changed, "prompt") == base {
-		t.Fatal("changing the fallback chain must change the verifier context")
+		t.Fatal("reordering the family chain must change the verifier context")
 	}
 	noChain := VerifierConfig{Backend: "pi", Model: "provider/one"}
 	if piVerifierContext(noChain, "prompt") == base {

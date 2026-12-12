@@ -104,21 +104,20 @@ mcp_config = "~/.config/quartermaster/verifier-mcp.json"
 		}
 	})
 
-	t.Run("pi fallback chain loads", func(t *testing.T) {
+	t.Run("pi model families chain loads", func(t *testing.T) {
 		writeCfg(t, `
 repo = "/tmp/repo"
 
 [verifier]
 backend = "pi"
-model = "provider/one"
-fallback_models = ["provider/two", "other/three:high"]
+model_families = ["neon", "astra", "fable", "muse-wonderful"]
 `)
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig failed: %v", err)
 		}
-		if !slices.Equal(cfg.Verifier.FallbackModels, []string{"provider/two", "other/three:high"}) {
-			t.Fatalf("unexpected fallback chain: %+v", cfg.Verifier)
+		if !slices.Equal(cfg.Verifier.ModelFamilies, []string{"neon", "astra", "fable", "muse-wonderful"}) {
+			t.Fatalf("unexpected family chain: %+v", cfg.Verifier)
 		}
 	})
 
@@ -126,13 +125,17 @@ fallback_models = ["provider/two", "other/three:high"]
 		toml string
 		want string
 	}{
-		"pi fallback bad model rejected at load": {
-			toml: "repo = \"/tmp/repo\"\n[verifier]\nbackend = \"pi\"\nfallback_models = [\"noslash\"]\n",
-			want: "fallback_models",
+		"pi unknown model family rejected at load": {
+			toml: "repo = \"/tmp/repo\"\n[verifier]\nbackend = \"pi\"\nmodel_families = [\"sonnet\"]\n",
+			want: "unknown family",
 		},
-		"fallback_models on agy rejected at load": {
-			toml: "repo = \"/tmp/repo\"\n[verifier]\nbackend = \"agy\"\nfallback_models = [\"provider/two\"]\n",
+		"model_families on agy rejected at load": {
+			toml: "repo = \"/tmp/repo\"\n[verifier]\nbackend = \"agy\"\nmodel_families = [\"neon\"]\n",
 			want: "requires backend pi",
+		},
+		"model_families with pinned model rejected at load": {
+			toml: "repo = \"/tmp/repo\"\n[verifier]\nbackend = \"pi\"\nmodel = \"provider/one\"\nmodel_families = [\"neon\"]\n",
+			want: "cannot be combined with model",
 		},
 		"allow_commands without live-readonly mode": {
 			toml: "repo = \"/tmp/repo\"\n[verifier]\nallow_commands = [\"dig\"]\n",

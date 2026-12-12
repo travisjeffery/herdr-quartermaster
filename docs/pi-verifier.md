@@ -12,8 +12,8 @@ After separately authorizing installation and verifier selection, configure:
 ```toml
 [verifier]
 backend = "pi"
-# model = "provider/model" # optional; otherwise pi's configured default
-# fallback_models = ["provider/backup", "other/model:high"] # optional, see below
+# model = "provider/model" # optional single model; otherwise pi's default
+# model_families = ["neon", "astra", "fable", "muse-wonderful"] # optional chain, see below (not with model)
 max_rounds = 2
 minutes = 15
 ```
@@ -23,40 +23,88 @@ are unavailable in this backend. Missing pi, missing credentials, unknown models
 or unsupported CLI flags fail closed; there is no Claude fallback. This adapter
 does not install pi, sign in, change a provider, or change agent settings.
 
-### Model fallback (`fallback_models`)
+### Model families (`model_families`)
 
-`fallback_models` is an optional ordered chain of pi models tried after `model`
-(or after pi's default when `model` is unset). Only `--model` changes between
-attempts: same backend, tools, flags, prompt and policy, model-to-model within
-pi only. Every entry must be a physical `provider/model` or
-`provider/model:thinking`; virtual router models (for example
-`quartermaster/worker-auto`) are rejected because this backend never loads the
-extension that registers them. Duplicates (including the primary model), bad
-syntax, use on any other backend, and more than four fallbacks fail config load,
-before any verifier runs.
+`model_families` is an optional ordered chain of model **families** — the whole
+chain for the run, so it cannot be combined with the pinned single `model`.
+Known family names are `neon`, `astra`, `fable`, and `muse-wonderful` (in that
+operator order in the example above; any order or subset is accepted). Unknown
+names, duplicates, an empty chain, combining it with `model`, and use on any
+other backend fail config load, before any verifier runs. Whether a family is
+available on a given machine is a runtime question and never fails load.
+Virtual router models (for example `quartermaster/worker-auto`) play no part
+here: this backend never loads the extension that registers them.
 
-An attempt advances to the next model **only** on an infrastructure failure:
-quota or rate-limit errors, the provider being unavailable, transport errors
+At the start of each run, the verifier lists models once with its own
+extension/discovery flags
+(`pi --offline --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --list-models`)
+and resolves each family from that listing. Listing under those flags matters:
+extension-registered providers are absent there, so they never resolve to an
+attempt the real invocation could not run. Resolution is deterministic:
+
+- A listed model belongs to a family when its normalized id (lowercased,
+  bracketed suffixes and a fused trailing thinking level stripped) contains
+  `neon`, `astra`, or `fable`, or `wonder-full` for Muse Wonderful (the
+  distinct `muse-wonder` models do not satisfy it). Nested relay ids (a `/`
+  inside the model id) never resolve.
+- When several providers offer a family, provider preference decides first,
+  following the router's existing preference (its default chains try the
+  Antigravity route, then Anthropic, then the OpenAI Codex route): `neon`
+  prefers `antigravity`, then `google-ai-ultra`; `astra` prefers
+  `openai-codex`, then `openai`; `fable` prefers `anthropic`;
+  `muse-wonderful` prefers `meta`. Any other listed provider ranks after
+  those, alphabetically.
+- Inside the winning provider, the **latest version** wins: the numeric
+  version tuple in the id compared element by element (so `…-5-2` beats
+  `…-5-1`, and `…-6.3-…` beats `…-6.2-…`). Ties prefer the plain model over a
+  same-version variant, then listing order. The resolved concrete
+  `provider/model` is recorded in the audit trail (below), so "latest" is
+  always attributable after the fact.
+- Effort is `xhigh` for every family, passed as pi's per-model suffix
+  (`--model provider/model:xhigh`) when the listing reports thinking support
+  for the resolved model. When it reports none, the model runs at the
+  provider's own setting — its documented maximum, since pi exposes no
+  thinking control for it — and the audit records `effort=default`, never
+  `xhigh`.
+
+Only `--model` changes between attempts: same backend, tools, flags, prompt
+and policy, within pi only, at most one attempt per family per run. An attempt
+advances to the next family **only** on an infrastructure failure: quota or
+rate-limit errors, the provider being unavailable, transport errors
 (connection or DNS failures), timeouts, and a model that pi reports as not
 found at startup. It **never** advances on a verdict: pass, fail, and
 `policy_blocked` outcomes are final for the run, and malformed or
 out-of-boundary output keeps its existing failed-round behavior. Authentication
-failures also do not fall back; fix the sign-in and retry the close. Attempts
-are bounded by the chain length, wait with exponential backoff (2s doubling,
-capped at 30s), and share the run's existing `minutes` budget, backoff
-included. Infrastructure attempts spend no `max_rounds` round: a run whose
-fallback model returns a fail verdict spends exactly one round, exactly like a
-single-model run, and a run where every model fails on infrastructure errors
+failures also do not fall back; fix the sign-in and retry the close. A family
+with no candidate in the verifier-flag listing is **skipped** (`skipped_missing`
+in the audit), not an error; if no family resolves, the run fails closed with
+an availability error and spends no round. Attempts wait with exponential
+backoff between infrastructure failures (2s doubling, capped at 30s) and share
+the run's existing `minutes` budget, listing and backoff included.
+Infrastructure attempts spend no `max_rounds` round: a run whose later family
+returns a fail verdict spends exactly one round, exactly like a single-model
+run, and a run where every attempted family fails on infrastructure errors
 spends none. That exhausted run fails the close with the first infrastructure
 error verbatim, so the original provider failure stays visible.
 
-Every attempt is audited with its model, error class and duration. The audit
-lines prefix the returned verdict, and `quartermaster close` carries them into
-the journal record and the `VERIFY:` note as
-`[pi attempts: model=… class=… duration=… result=…; …]`. The cached-pass
-context binds the whole ordered chain, so editing `fallback_models` never
-reuses a pass recorded for a different chain. With no `fallback_models`, the
-backend behaves exactly as the single-model adapter above.
+Every family is audited with its name, resolved provider/model, effort, error
+class and duration. The audit lines prefix the returned verdict, and
+`quartermaster close` carries them into the journal record and the `VERIFY:`
+note as `[pi attempts: family=… model=… effort=… class=… duration=… result=…; …]`
+(skips record `family=… result=skipped_missing`). The cached-pass context binds
+the configured ordered families, so editing or reordering `model_families`
+never reuses a pass recorded for a different chain. With no `model_families`,
+the backend behaves exactly as the single-model adapter above.
+
+Availability of each family was checked in this exact verifier shape (pi
+1.10.0, fixed flags above, `--tools read,grep,find,ls`): all four families
+resolve and accept the `:xhigh` spec; `astra` and `muse-wonderful` completed a
+live read check, while `neon` and `fable` reached their providers and were
+turned away on quota (an infrastructure advance, as designed). No family is
+impossible under these flags, but the `antigravity` **provider** is
+extension-registered and can never serve the verifier: it vanishes from the
+verifier-flag listing, so `neon` resolves there through its next preferred
+provider instead of wasting an attempt on a startup "not found".
 
 `command` is the legacy arbitrary-command override and cannot be combined with
 `backend = "pi"`. Arbitrary worker/coordinator CLI arguments are never inherited.
@@ -128,7 +176,7 @@ rounds are not reset by changing backends.
 ## Tests and isolated trial
 
 ```sh
-GOMAXPROCS=2 go test -p 2 -run 'Test(PiVerifier|ParsePi|ValidatePi|RunPiVerifier|VerifierOutput|ClassifyPi|LoadConfigVerifier)' .
+GOMAXPROCS=2 go test -p 2 -run 'Test(PiVerifier|ParsePi|ValidatePi|RunPiVerifier|VerifierOutput|ClassifyPi|ResolvePi|LoadConfigVerifier)' .
 python3 scripts/pi-verifier-trial.py --model PROVIDER/MODEL
 ```
 
