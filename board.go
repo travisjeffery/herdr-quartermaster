@@ -103,6 +103,11 @@ type boardEnv struct {
 	viewNative func(id, title string, links []string) error
 	// layer2 lists the questions Layer 2's own pi raised that still wait.
 	layer2 func() []layer2Decision
+	// health is the pinned strip's verdict (boardhealth.go), and the H
+	// key's restart and re-nudge actions on Layer 2.
+	health         func() boardHealth
+	restartLayer2  func() (string, error)
+	renudgeStalled func(ids []string) (string, error)
 
 	readPrompt    func(id string) (ApprovalPrompt, error)
 	answerPrompt  func(id, choice, expect string) (string, error)
@@ -325,6 +330,19 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			ds, _ := pendingLayer2Decisions()
 			return ds
 		},
+		health: func() boardHealth {
+			var byName map[string]Agent
+			if cfg.execBackend() != rpcBackend {
+				if agents, err := h.Agents(); err == nil {
+					byName = firstByName(agents)
+				}
+			}
+			return computeBoardHealth(cfg, time.Now(), byName)
+		},
+		restartLayer2: func() (string, error) { return restartLayer2(cfg) },
+		renudgeStalled: func(ids []string) (string, error) {
+			return renudgeDelegations(cfg, ids, time.Now())
+		},
 
 		readPrompt: func(id string) (ApprovalPrompt, error) {
 			p, _, _, err := workerPrompt(pEnv, id)
@@ -443,6 +461,7 @@ type (
 		inbox  []InboxItem
 		snooze SnoozeState
 		layer2 []layer2Decision
+		health boardHealth
 	}
 	gcMsg struct {
 		items []gcItem
@@ -916,7 +935,11 @@ func (m *board) tick() []cmd {
 			if m.env.layer2 != nil {
 				l2 = m.env.layer2()
 			}
-			return localMsg{st: st, inbox: inbox, snooze: sn, layer2: l2}
+			var health boardHealth
+			if m.env.health != nil {
+				health = m.env.health()
+			}
+			return localMsg{st: st, inbox: inbox, snooze: sn, layer2: l2, health: health}
 		})
 	}
 	if !m.beadsLoading && now.Sub(m.beadsTried) >= beadsEvery {
@@ -1081,6 +1104,7 @@ func (m *board) apply(x msg) []cmd {
 			m.data.Snooze = x.snooze
 		}
 		m.data.Layer2 = x.layer2
+		m.data.Health = x.health
 		m.rebuild()
 		m.rebuildEvents()
 	case eventsMsg:
@@ -1429,6 +1453,8 @@ func (m *board) listKey(k string) []cmd {
 		return m.loadDetailIfWide()
 	case "Q":
 		return m.openQueue()
+	case "H":
+		return m.healthAsk()
 	case "r":
 		m.status = "refreshing…"
 		m.agentsAt, m.localAt = time.Time{}, time.Time{}
@@ -2681,7 +2707,11 @@ func startBoard(cfg Config, env boardEnv, cache string, now func() time.Time) *b
 	if env.snoozes != nil {
 		sn = env.snoozes()
 	}
-	m := newBoard(cfg, env, boardData{Beads: beads, BeadsAt: at, State: st, Inbox: inbox, Snooze: sn}, now)
+	var health boardHealth
+	if env.health != nil {
+		health = env.health()
+	}
+	m := newBoard(cfg, env, boardData{Beads: beads, BeadsAt: at, State: st, Inbox: inbox, Snooze: sn, Health: health}, now)
 	m.localAt = now()
 	if agents, err := env.agents(); err == nil {
 		m.data.Agents = agents
