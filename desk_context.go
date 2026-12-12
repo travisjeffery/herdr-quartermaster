@@ -73,7 +73,7 @@ The operator opens you with `+"`quartermaster desk`"+` as the desk session in de
 
 ## Every turn
 
-1. Run `+"`quartermaster context`"+` (`+"`--view desk`"+`: Needs Your Decision, Delegations, Fleet Snapshot).
+1. Inspect current desk references; use `+"`quartermaster context --view desk`"+` for Needs Your Decision, Delegations, Fleet Snapshot. A handoff is not a request to repeat an ask, command or approval.
 2. Answer the operator.
 
 ## Rules

@@ -1,6 +1,6 @@
 # Native coordinator session rotation
 
-In delegated `pi-rpc` mode the supervisor can replace its Pi child without restarting the desk, ticker or workers. No model is asked to summarize, approve or initiate the transition.
+In delegated `pi-rpc` mode the supervisor can replace its Pi child without restarting the desk, ticker or workers. No model is asked to summarize, approve or initiate the transition. For the separate operator-facing Pi TUI, see [Desk continuity](desk-continuity.md).
 
 - `quartermaster coordinator restart` restarts Pi with the recorded session file. Both the session ID and file must match. There is no fresh or interactive fallback.
 - `quartermaster coordinator restart --fresh` starts a distinct persistent session under the same coordinator home and launch policy. Open deliveries are handed off by reference, with clipped goals, checkpoints and lookup instructions (at most 16 entries).

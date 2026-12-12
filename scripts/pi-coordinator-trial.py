@@ -20,6 +20,7 @@ import time
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--pi", default="pi")
+parser.add_argument("--desk-binary", type=Path, help="exercise the delegated desk with this built quartermaster instead")
 parser.add_argument("--extension", default="pi/quartermaster.ts")
 parser.add_argument("--tui-mode", choices=["regular", "fullscreen"], default="fullscreen")
 options = parser.parse_args()
@@ -34,7 +35,7 @@ hold.set()
 requests = []
 
 class Model(BaseHTTPRequestHandler):
-    def log_message(self, *_):
+    def log_message(self, format, *args):
         pass
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -61,7 +62,14 @@ threading.Thread(target=http.serve_forever, daemon=True).start()
 env = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "PI_", "QUARTERMASTER_", "BEADS_"))}
 env.update(PI_CODING_AGENT_DIR=str(root / "agent"), PI_CODING_AGENT_SESSION_DIR=str(root / "sessions"),
            QM_TRIAL_DIR=str(root), TERM="xterm-256color", QUARTERMASTER_PI_BASH_HOOKS="")
-sock = root / "state" / "pi" / "control" / "coordinator-inbox.sock"
+channel = "desk" if options.desk_binary else "coordinator"
+sock = root / "state" / "pi" / "control" / f"{channel}-inbox.sock"
+if options.desk_binary:
+    cfg = root / "config"
+    cfg.mkdir()
+    (cfg / "config.toml").write_text(f'repo = {json.dumps(str(root / "cwd"))}\n')
+    env.update(QUARTERMASTER_BIN=str(options.desk_binary.resolve()), QUARTERMASTER_CONFIG_DIR=str(cfg),
+               QUARTERMASTER_STATE_DIR=str(root / "state"))
 process = None
 master = None
 
@@ -87,14 +95,14 @@ def start(session=None):
     argv = [options.pi, "--offline", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-tools",
             "--no-context-files", "--no-prompt-templates", "--model", "fixture/fixture", "--thinking", "off",
             "--tui-mode", options.tui_mode, "-e", str(source / "testdata/pi-coordinator-observer.ts"),
-            "-e", str(Path(options.extension).resolve()), "--quartermaster-coordinator", str(sock)]
+            "-e", str(Path(options.extension).resolve()), f"--quartermaster-{channel}", str(sock)]
     if session:
         argv += ["--session", session]
     process = subprocess.Popen(argv, cwd=root / "cwd", env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     os.close(slave)
-    fd = master
+    fd, pid = master, process.pid
     def drain():
-        with (root / f"tui-{process.pid}.log").open("wb") as log:
+        with (root / f"tui-{pid}.log").open("wb") as log:
             try:
                 while data := os.read(fd, 65536):
                     log.write(data)
@@ -103,7 +111,7 @@ def start(session=None):
                 pass
     threading.Thread(target=drain, daemon=True).start()
     wait(lambda: sock.exists() and Path(str(sock) + ".token").exists())
-    wait(lambda: snapshot()["focus"] == "CustomEditor" and snapshot()["pid"] == process.pid)
+    wait(lambda: snapshot()["focus"] == "CustomEditor" and snapshot()["pid"] == pid)
     wait(lambda: call("inbox_status")["ok"])
 
 def stop(crash=False):
@@ -114,6 +122,7 @@ def stop(crash=False):
         os.close(master)
 
 def send(text):
+    assert master is not None
     os.write(master, text.encode())
 
 def call(op="inbox", through=None, session=None, token=None):
@@ -133,8 +142,61 @@ def delivered(n):
 def settled():
     return snapshot()["idle"] and call("inbox_status")["queued"] is False
 
+def desk_trial():
+    # A pending result and its journal survive replacement of the Pi model
+    # session. No test tool can ask, answer, execute, or access a live store.
+    stamp = 1700000000000000001
+    subject = "dlg-aaaaaaaaaaaaaaaa"
+    events = root / "state/desk/events"
+    events.mkdir(parents=True)
+    result = events / f"{stamp}-{subject}-delegation_done.json"
+    result.write_text(json.dumps({"kind": "delegation_done", "delegation_id": subject,
+                                  "summary": "result fixture", "at": "2023-11-14T22:13:20.000000001Z"}))
+    send("seed fixture\r")
+    wait(lambda: len(requests) == 1 and Path(snapshot()["session"]).exists() and snapshot()["idle"])
+    old = snapshot()["session"]
+    draft = "unsent 日本語"
+    send(draft + "\x1b[D")
+    before = wait(lambda: snapshot() if snapshot()["text"] == draft else None)
+    assert call(through=stamp)["ok"]
+    time.sleep(1.2)  # longer than the quiet window; a draft is not an input queue
+    after = snapshot()
+    assert (after["text"], after["cursor"]) == (draft, before["cursor"])
+    assert call("inbox_status")["wake_state"] == "draft"
+    send("\x05\x15")  # fixture operator clears the line; the extension never does
+    wait(lambda: call("inbox_status")["ack"] == str(stamp))
+    assert len(requests) == 1, "passive render spent a model turn"
+    send("/new\r")
+    wait(lambda: snapshot()["session"] != old and call("inbox_status")["ok"])
+    new = snapshot()["session"]
+    assert not call(through=stamp, session=old)["ok"]
+    assert call(through=stamp)["ok"]
+    send("first successor turn\r")
+    wait(lambda: len(requests) == 2 and Path(new).exists() and snapshot()["idle"])
+    messages = json.dumps(requests[-1]["messages"])
+    assert subject in messages and "seed fixture" not in messages, "fresh session lost result or copied old chat"
+    assert process is not None and snapshot()["pid"] == process.pid and result.exists()
+    subprocess.run([env["QUARTERMASTER_BIN"], "desk", "ack", subject], env=env, cwd=root / "cwd", check=True)
+    assert not result.exists() and (events / "done" / result.name).exists()
+    stop(crash=True)
+    start(new)
+    assert call(through=stamp)["ok"] and not call("inbox_status")["queued"]
+    send("reconnected turn\r")
+    wait(lambda: len(requests) == 3 and snapshot()["idle"])
+    assert subject not in json.dumps(requests[-1]["messages"]), "acknowledged result replayed on reconnect"
+    def receipts(session):
+        entries = [json.loads(line) for line in Path(session).read_text().splitlines()]
+        return [e["details"]["through"] for e in entries if e.get("type") == "custom_message" and e.get("customType") == "quartermaster.desk"]
+    assert receipts(old) == [str(stamp)] and receipts(new) == []
+    inputs = [json.loads(line)["text"] for line in (root / "inputs.jsonl").read_text().splitlines()]
+    assert inputs == ["seed fixture", "first successor turn", "reconnected turn"], inputs
+    print("PASS: passive render, same-pane /new, outstanding result handoff, stale identity, ack and crash/reconnect", flush=True)
+
 try:
     start()
+    if options.desk_binary:
+        desk_trial()
+        raise SystemExit(0)
     send("fixture seed\r")
     wait(lambda: requests and snapshot()["idle"] and Path(snapshot()["session"]).exists())
     draft = "half written\n日本語 👩🏽‍💻 e\u0301\nlast"
