@@ -495,7 +495,8 @@ type DelegatedConfig struct {
 	// ExecBackend runs the background coordinator: "pi-rpc", a headless pi
 	// child (the default when coordinator_agent is pi), or "herdr", a herdr
 	// pane (the default for every other agent kind).
-	ExecBackend string `toml:"exec_backend"`
+	ExecBackend     string `toml:"exec_backend"`
+	ContextHeadroom int    `toml:"context_headroom_tokens"` // 0: min(8192, 20% of the effective window)
 	// DeskDir is the desk session's working directory (default
 	// <state>/desk): an absolute path or one starting with ~/.
 	DeskDir string `toml:"desk_dir"`
@@ -602,6 +603,9 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 		}
 	}
 	d := c.DelegatedConfig
+	if d.ContextHeadroom < 0 || d.ContextHeadroom > 1<<24 {
+		return errors.New("[delegated] context_headroom_tokens must be between 0 and 16777216")
+	}
 	if d.DeskAgent != "" && (strings.TrimSpace(d.DeskAgent) != d.DeskAgent || strings.ContainsAny(d.DeskAgent, " \t\r\n/\\\x00")) {
 		return fmt.Errorf("[delegated] desk_agent %q must be an agent kind such as pi or claude", d.DeskAgent)
 	}

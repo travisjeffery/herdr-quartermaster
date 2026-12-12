@@ -159,6 +159,9 @@ func runFakeCoordinatorPi() int {
 		hold(msg)
 		first, _, _ := strings.Cut(msg, "\n")
 		emit(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "content": []map[string]string{{"type": "text", "text": "ack " + first}}}})
+		if strings.Contains(msg, "FIXTURE-OVERFLOW") {
+			emit(map[string]any{"type": "compaction_end", "reason": "overflow", "errorMessage": "compaction provider unavailable", "willRetry": false, "aborted": false})
+		}
 		emit(map[string]any{"type": "agent_end"})
 		mu.Lock()
 		if len(followUps) > 0 {
@@ -187,11 +190,33 @@ func runFakeCoordinatorPi() int {
 		msg, _ := req["message"].(string)
 		behavior, _ := req["streamingBehavior"].(string)
 		switch typ {
+		case "get_session_stats":
+			var usage map[string]any
+			if file := os.Getenv("QM_FAKE_PI_USAGE"); file != "" {
+				b, _ := os.ReadFile(file)
+				_ = json.Unmarshal(b, &usage)
+			}
+			sampleID := sessionID
+			if id, ok := usage["forSession"].(string); ok {
+				sampleID = id
+			}
+			respond(id, typ, map[string]any{"sessionId": sampleID, "sessionFile": session, "contextUsage": usage})
 		case "get_state":
+			if strings.HasPrefix(id, "exec-state-") {
+				if _, err := os.Stat(os.Getenv("QM_FAKE_PI_START_FAIL")); err == nil {
+					return 7
+				}
+			}
 			mu.Lock()
 			busy := streaming
 			mu.Unlock()
-			respond(id, typ, map[string]any{"sessionId": sessionID, "sessionFile": session, "isStreaming": busy, "isCompacting": false})
+			pending := 0
+			if path := os.Getenv("QM_FAKE_PI_PENDING"); path != "" {
+				if _, err := os.Stat(path); err == nil {
+					pending = 1
+				}
+			}
+			respond(id, typ, map[string]any{"sessionId": sessionID, "sessionFile": session, "isStreaming": busy, "isCompacting": false, "pendingMessageCount": pending})
 		case "prompt":
 			if strings.Contains(msg, "CRASH-BEFORE") && crashNow("before") {
 				return 3
@@ -243,6 +268,14 @@ func runFakeCoordinatorPi() int {
 				defer runs.Done()
 				turn(msg)
 			}()
+		}
+	}
+	// An isolated crash test can pause the old child after restart committed.
+	if path := os.Getenv("QM_FAKE_PI_EOF_GATE"); path != "" {
+		for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(path); err != nil {
+				break
+			}
 		}
 	}
 	// stdin EOF: like pi, finish the running turn before exiting.
@@ -891,12 +924,12 @@ func TestCoordinatorExecRecoveryNoticeNamesOnlyOpenDelegations(t *testing.T) {
 		}
 	}
 
-	// Due with something to say: it goes in flight.
+	// Due with something to say: build the notice before pressure preflight.
 	s := &coordinatorExec{recovery: recorded}
 	s.mu.Lock()
 	reqID, text, held := s.takeRecoveryLocked(time.Now())
 	s.mu.Unlock()
-	if reqID == "" || held || text != notice || s.inflight != reqID {
+	if reqID == "" || held || text != notice || s.inflight != "" {
 		t.Fatalf("take = %q %v, inflight %q", reqID, held, s.inflight)
 	}
 	// Due with nothing left open: dropped, not sent.
@@ -1052,10 +1085,12 @@ func TestCoordinatorExecRestartAfterPiCrash(t *testing.T) {
 		t.Fatal("serve survived pi crashing")
 	}
 	h.start()
-	execEventually(t, "the lost prompt is sent again", func() bool {
+	execEventually(t, "ambiguous delivery is referenced without replay", func() bool {
 		r, _ := loadCoordinatorExecReceipt(lost.ID)
-		return h.deliveries(lost.ID) == 2 && r.Requeued == 1 && r.State == execReceiptAccepted &&
-			delegationState(t, lost.ID) == DelegationRunning && !execStatus(t).Busy
+		return h.deliveries(lost.ID) == 1 && r.Requeued == 0 && r.State == execReceiptIntent &&
+			slices.ContainsFunc(h.prompts(), func(p string) bool {
+				return strings.HasPrefix(p, coordinatorExecRecoveryTag) && strings.Contains(p, lost.ID)
+			}) && !execStatus(t).Busy
 	})
 	if len(h.launches()) != 3 {
 		t.Fatalf("pi launched %d times, want 3", len(h.launches()))
@@ -1094,7 +1129,7 @@ func TestCoordinatorExecReconcilesLeftoverReceipts(t *testing.T) {
 	// Pending when the supervisor died.
 	pending := mustCreateDelegation(t, DelegationRequest{Goal: "pending in the old queue"})
 	writeExecReceipt(t, coordinatorExecReceipt{DelegationID: pending.ID, State: execReceiptPending})
-	// Finished: nothing to deliver, so its receipt goes.
+	// Finished: retain its receipt but omit it from handoff.
 	finished := mustCreateDelegation(t, DelegationRequest{Goal: "already done"})
 	writeExecReceipt(t, coordinatorExecReceipt{DelegationID: finished.ID, State: execReceiptAccepted, Applied: true})
 	if _, err := ReplyDelegation(finished.ID, DelegationReply{State: DelegationDone, Summary: "done"}, time.Time{}, nil); err != nil {
@@ -1103,22 +1138,22 @@ func TestCoordinatorExecReconcilesLeftoverReceipts(t *testing.T) {
 
 	h.start()
 	execEventually(t, "every leftover is delivered once", func() bool {
-		return h.deliveries(queued.ID) == 1 && h.deliveries(orphan.ID) == 1 && h.deliveries(pending.ID) == 1 && h.deliveries(started.ID) == 1 &&
+		return h.deliveries(queued.ID) == 0 && h.deliveries(orphan.ID) == 1 && h.deliveries(pending.ID) == 1 && h.deliveries(started.ID) == 0 &&
 			delegationState(t, started.ID) == DelegationRunning &&
 			delegationState(t, orphan.ID) == DelegationRunning && delegationState(t, pending.ID) == DelegationRunning && !execStatus(t).Busy
 	})
-	if r, _ := loadCoordinatorExecReceipt(queued.ID); r.Requeued != 1 || r.State != execReceiptAccepted || !r.Applied {
+	if r, _ := loadCoordinatorExecReceipt(queued.ID); r.Requeued != 0 || r.State != execReceiptAccepted || !r.Applied {
 		t.Fatalf("requeued receipt = %+v", r)
 	}
-	if _, err := loadCoordinatorExecReceipt(finished.ID); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("finished delegation's receipt = %v, want pruned", err)
+	if _, err := loadCoordinatorExecReceipt(finished.ID); err != nil {
+		t.Fatalf("finished delegation's receipt = %v, want retained", err)
 	}
 	if h.deliveries(finished.ID) != 0 {
 		t.Fatal("a finished delegation was delivered")
 	}
 	for _, p := range h.prompts() {
-		if strings.HasPrefix(p, coordinatorExecRecoveryTag) {
-			t.Fatalf("recovery notice %q for delegations that are being sent anyway", p)
+		if strings.HasPrefix(p, coordinatorExecRecoveryTag) && (strings.Contains(p, pending.ID) || strings.Contains(p, finished.ID)) {
+			t.Fatalf("unexpected pending or completed delegation in %q", p)
 		}
 	}
 }
@@ -1151,7 +1186,7 @@ func TestCoordinatorExecFreshSessionSettlesAgainstThePreviousOne(t *testing.T) {
 			notice = p
 		}
 	}
-	if !strings.Contains(notice, "    CRASH-AFTER saved in the old session\n    with a second line") {
+	if !strings.Contains(notice, "CRASH-AFTER saved in the old session with a second line") {
 		t.Fatalf("the fresh session's recovery notice lacks the whole goal: %q", notice)
 	}
 }
@@ -1478,8 +1513,8 @@ func TestCoordinatorExecPrompts(t *testing.T) {
 		}
 	}
 	r := coordinatorExecRecoveryPrompt([]Delegation{d, {ID: "dlg-ba9876543210", Goal: "second"}})
-	if !strings.Contains(r, `"delegation_ids":["dlg-0123456789ab","dlg-ba9876543210"]`) || !strings.Contains(r, "- dlg-0123456789ab (bead b-1), goal:\n    Land it\n    then report\n") ||
-		!strings.Contains(r, "- dlg-ba9876543210, goal:\n    second\n") || !strings.Contains(r, "approves nothing") {
+	if !strings.Contains(r, `"delegation_ids":["dlg-0123456789ab","dlg-ba9876543210"]`) || !strings.Contains(r, "- dlg-0123456789ab (bead b-1) [] goal: Land it then report;") ||
+		!strings.Contains(r, "- dlg-ba9876543210 [] goal: second;") || !strings.Contains(r, "approves nothing") {
 		t.Fatalf("recovery prompt = %q", r)
 	}
 	if delegationPromptID(p) != d.ID || delegationPromptID(r) != "" || delegationPromptID("Goal: "+p) != "" {

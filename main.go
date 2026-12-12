@@ -33,6 +33,7 @@ Usage:
   quartermaster coordinator --direct|--exec            delegated mode: open the coordinator in its home directly,
                                                        or focus a running Layer 2 (quartermaster-exec: status +
                                                        transcript tail) without starting it
+  quartermaster coordinator restart [--fresh]          restart a settled delegated pi-rpc session; --fresh hands off open work
   quartermaster coordinator status [--json]            both layers' liveness and directories, active delegations,
                                                        decisions waiting on the operator, the caller's layer
   quartermaster coordinator ask "<goal>" [--bead B]    delegated mode: hand Layer 2 a goal (starting it if down);

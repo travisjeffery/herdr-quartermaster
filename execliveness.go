@@ -55,6 +55,7 @@ const (
 	execCauseUnresponsive = "unresponsive" // its supervisor runs but does not answer
 	execCauseStarting     = "starting"
 	execCauseStopping     = "stopping"
+	execCauseRotationHeld = "rotation_held"
 	execCauseUnknown      = "unknown" // exec.json is unreadable
 )
 
@@ -398,6 +399,9 @@ func (t Ticker) reportCoordinatorExecOutage(o *ExecOutage, h execHealth, items [
 		o.InboxFile, o.InboxAt = inboxEventFileName(e), e.At
 	}
 	question := text + " Nothing works the inbox or the delegations until it runs again: start it with `quartermaster coordinator`."
+	if h.Cause == execCauseRotationHeld {
+		question = text + " Inspect coordinator status, the request size and the provider before choosing coordinator restart or restart --fresh."
+	}
 	if o.Restarts > 0 {
 		question += fmt.Sprintf(" quartermaster has restarted it %d time(s) this outage", o.Restarts)
 		if o.Restarts >= execRestartLimit {
@@ -466,6 +470,8 @@ func coordinatorExecDownPhrase(h execHealth) string {
 		detail = ": " + oneLine(h.Detail)
 	}
 	switch h.Cause {
+	case execCauseRotationHeld:
+		return "paused session recovery" + detail
 	case execCauseFailed:
 		return "failed" + detail
 	case execCauseCrashed:
@@ -521,6 +527,9 @@ func coordinatorExecOutageEvidence(o *ExecOutage, h execHealth) []string {
 func probeCoordinatorExec() execHealth {
 	if r, err := coordinatorExecCall(coordinatorExecRequest{Op: "status"}); err == nil && r.Status != nil {
 		st := r.Status
+		if st.RotationHold != "" {
+			return execHealth{Cause: execCauseRotationHeld, Detail: st.RotationHold, PID: st.PID, Active: st.ActiveDelegations}
+		}
 		if st.Alive {
 			return execHealth{Up: true, PID: st.PID, Active: st.ActiveDelegations}
 		}
@@ -543,6 +552,10 @@ func probeCoordinatorExec() execHealth {
 		return h
 	}
 	h.PID, h.Generation, h.Detail = m.PID, m.Generation, m.Error
+	if m.Rotation != nil && m.Rotation.Result == "failed" {
+		h.Cause = execCauseRotationHeld
+		return h
+	}
 	live := sameProcess(m.PID, m.PIDStart)
 	switch m.Phase {
 	case execPhaseFailed:

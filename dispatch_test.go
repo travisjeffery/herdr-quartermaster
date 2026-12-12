@@ -889,7 +889,7 @@ func TestDispatchAndCoordinatorActionableCLIErrors(t *testing.T) {
 	if _, err := dispatch(Config{}, Herdr{}, "b-1", DispatchOpts{Backend: "bogus"}); err == nil || !strings.Contains(err.Error(), "want herdr or pi-rpc") {
 		t.Errorf("unknown backend err = %v, want actionable hint", err)
 	}
-	if err := coordinatorSubCmd(Config{}, coordinatorCLIEnv{}, []string{"bogus"}, io.Discard); err == nil || !strings.Contains(err.Error(), "want status, ask or reply") {
+	if err := coordinatorSubCmd(Config{}, coordinatorCLIEnv{}, []string{"bogus"}, io.Discard); err == nil || !strings.Contains(err.Error(), "want status, ask, reply or restart") {
 		t.Errorf("unknown coordinator command err = %v, want actionable hint", err)
 	}
 }

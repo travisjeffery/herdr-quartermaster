@@ -604,9 +604,7 @@ func renudgeDelegations(cfg Config, ids []string, now time.Time) (string, error)
 	return text, nil
 }
 
-// restartLayer2 restarts quartermaster-exec: stop the live supervisor,
-// then start one. A supervisor that will not stop is left running rather
-// than doubled (startCoordinatorExec never starts a second anyway). A
+// restartLayer2 uses the same settled-session barrier as the CLI. A
 // herdr Layer 2 is an ordinary herdr agent with its own conversation, so
 // the board points at `quartermaster coordinator` instead of killing it.
 func restartLayer2(cfg Config) (string, error) {
@@ -616,14 +614,9 @@ func restartLayer2(cfg Config) (string, error) {
 	if cfg.execBackend() != rpcBackend {
 		return "", fmt.Errorf("Layer 2 runs as herdr agent %s; restart it with `quartermaster coordinator`", cfg.CoordinatorName)
 	}
-	if err := stopCoordinatorExec(coordinatorExecStartWait); err != nil {
-		return "", fmt.Errorf("stopping quartermaster-exec: %w", err)
-	}
-	st, err := ensureCoordinatorExec(cfg)
-	if err != nil {
-		return "", fmt.Errorf("starting quartermaster-exec: %w", err)
-	}
-	return fmt.Sprintf("Layer 2 restarted: %s, pid %d", st.Phase, st.PID), nil
+	var out strings.Builder
+	err := restartCoordinatorCmd(cfg, nil, &out)
+	return strings.TrimSpace(out.String()), err
 }
 
 // computeBoardHealth gathers health live. agents is read only for a

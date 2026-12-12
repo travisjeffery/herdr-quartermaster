@@ -56,12 +56,8 @@ import (
 // the delegation running. A refusal pauses that kind of prompt with
 // backoff and offers the delegation again, ending it blocked after five
 // refusals; a refused inbox notice waits out its own pause the same way.
-// A restart re-queues pending
-// receipts and settles the rest against the saved session: a delegation
-// whose prompt is in the session reached the model, one that isn't never did
-// and is sent again. The model is then told once, with their whole goals,
-// about delivered delegations still open when the notice goes out, since a
-// fresh pi does not resume an interrupted turn.
+// A restart delivers pending receipts, never replays an ambiguous intent,
+// and hands off open work by reference, not by copying the old session.
 //
 // Nobody is at pi to answer an extension dialog. The supervisor declines
 // each at once, never halting, so pi carries on and delegations keep
@@ -152,25 +148,29 @@ func coordinatorExecReceiptPath(id string) string {
 // coordinatorExecMeta is exec.json. Wave-agnostic: a Herdr-backed Layer 2
 // records itself here too, with backend "herdr".
 type coordinatorExecMeta struct {
-	Version           int       `json:"version"`
-	Backend           string    `json:"backend"`
-	PID               int       `json:"pid"`
-	PIDStart          string    `json:"pid_start,omitempty"`
-	ChildPID          int       `json:"child_pid,omitempty"`
-	ChildStart        string    `json:"child_start,omitempty"`
-	Socket            string    `json:"socket,omitempty"`
-	SessionID         string    `json:"session_id,omitempty"`
-	SessionFile       string    `json:"session_file,omitempty"`
-	TranscriptPath    string    `json:"transcript_path,omitempty"`
-	StartedAt         time.Time `json:"started_at"`
-	LastTurnAt        time.Time `json:"last_turn_at,omitzero"`
-	Phase             string    `json:"phase"`
-	Error             string    `json:"error,omitempty"`
-	Generation        string    `json:"generation,omitempty"`
-	Recovered         bool      `json:"recovered,omitempty"`
-	InboxThrough      string    `json:"inbox_through,omitempty"`
-	OperatorPrefsHash string    `json:"operator_prefs_hash,omitempty"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	Rotation          *execRotation `json:"rotation,omitempty"`
+	InboxPending      string        `json:"inbox_pending,omitempty"`
+	AutoSince         time.Time     `json:"auto_since,omitzero"`
+	RotationHold      string        `json:"rotation_hold,omitempty"`
+	Version           int           `json:"version"`
+	Backend           string        `json:"backend"`
+	PID               int           `json:"pid"`
+	PIDStart          string        `json:"pid_start,omitempty"`
+	ChildPID          int           `json:"child_pid,omitempty"`
+	ChildStart        string        `json:"child_start,omitempty"`
+	Socket            string        `json:"socket,omitempty"`
+	SessionID         string        `json:"session_id,omitempty"`
+	SessionFile       string        `json:"session_file,omitempty"`
+	TranscriptPath    string        `json:"transcript_path,omitempty"`
+	StartedAt         time.Time     `json:"started_at"`
+	LastTurnAt        time.Time     `json:"last_turn_at,omitzero"`
+	Phase             string        `json:"phase"`
+	Error             string        `json:"error,omitempty"`
+	Generation        string        `json:"generation,omitempty"`
+	Recovered         bool          `json:"recovered,omitempty"`
+	InboxThrough      string        `json:"inbox_through,omitempty"`
+	OperatorPrefsHash string        `json:"operator_prefs_hash,omitempty"`
+	UpdatedAt         time.Time     `json:"updated_at"`
 }
 
 func loadCoordinatorExecMeta() (coordinatorExecMeta, error) {
@@ -191,30 +191,34 @@ func saveCoordinatorExecMeta(m coordinatorExecMeta) error {
 // coordinatorExecStatus is what status reports, live from the supervisor or,
 // with Alive false, from exec.json.
 type coordinatorExecStatus struct {
-	Alive             bool      `json:"alive"`
-	Stale             bool      `json:"stale,omitempty"`
-	Backend           string    `json:"backend,omitempty"`
-	Phase             string    `json:"phase"`
-	Busy              bool      `json:"busy"`
-	PID               int       `json:"pid,omitempty"`
-	ChildPID          int       `json:"child_pid,omitempty"`
-	Socket            string    `json:"socket,omitempty"`
-	SessionID         string    `json:"session_id,omitempty"`
-	SessionFile       string    `json:"session_file,omitempty"`
-	TranscriptPath    string    `json:"transcript_path,omitempty"`
-	StartedAt         time.Time `json:"started_at,omitzero"`
-	LastTurnAt        time.Time `json:"last_turn_at,omitzero"`
-	Pending           int       `json:"pending"`
-	InFlight          string    `json:"in_flight,omitempty"`
-	ActiveDelegations int       `json:"active_delegations"`
-	InboxThrough      string    `json:"inbox_through,omitempty"`
-	OperatorPrefsHash string    `json:"operator_prefs_hash,omitempty"`
-	Recovered         bool      `json:"recovered,omitempty"`
-	Error             string    `json:"error,omitempty"`
+	Generation        string        `json:"generation,omitempty"`
+	Rotation          *execRotation `json:"rotation,omitempty"`
+	RotationHold      string        `json:"rotation_hold,omitempty"`
+	Alive             bool          `json:"alive"`
+	Stale             bool          `json:"stale,omitempty"`
+	Backend           string        `json:"backend,omitempty"`
+	Phase             string        `json:"phase"`
+	Busy              bool          `json:"busy"`
+	PID               int           `json:"pid,omitempty"`
+	ChildPID          int           `json:"child_pid,omitempty"`
+	Socket            string        `json:"socket,omitempty"`
+	SessionID         string        `json:"session_id,omitempty"`
+	SessionFile       string        `json:"session_file,omitempty"`
+	TranscriptPath    string        `json:"transcript_path,omitempty"`
+	StartedAt         time.Time     `json:"started_at,omitzero"`
+	LastTurnAt        time.Time     `json:"last_turn_at,omitzero"`
+	Pending           int           `json:"pending"`
+	InFlight          string        `json:"in_flight,omitempty"`
+	ActiveDelegations int           `json:"active_delegations"`
+	InboxThrough      string        `json:"inbox_through,omitempty"`
+	OperatorPrefsHash string        `json:"operator_prefs_hash,omitempty"`
+	Recovered         bool          `json:"recovered,omitempty"`
+	Error             string        `json:"error,omitempty"`
 }
 
 func (m coordinatorExecMeta) status() coordinatorExecStatus {
 	return coordinatorExecStatus{
+		Generation: m.Generation, Rotation: m.Rotation, RotationHold: m.RotationHold,
 		Backend:           m.Backend,
 		Phase:             m.Phase,
 		Busy:              m.Phase == execPhaseBusy,
@@ -237,6 +241,7 @@ func (m coordinatorExecMeta) status() coordinatorExecStatus {
 // delegation got toward pi. Applied records that the delegation store
 // reflects the answer.
 type coordinatorExecReceipt struct {
+	SessionFile  string    `json:"session_file,omitempty"` // delivery provenance, not the latest coordinator session
 	DelegationID string    `json:"delegation_id"`
 	State        string    `json:"state"`
 	Hash         string    `json:"hash,omitempty"`
@@ -271,6 +276,8 @@ func saveCoordinatorExecReceipt(r coordinatorExecReceipt) error {
 }
 
 type coordinatorExecRequest struct {
+	Generation   string `json:"generation,omitempty"`
+	Fresh        bool   `json:"fresh,omitempty"`
 	Token        string `json:"token"`
 	Op           string `json:"op"`
 	DelegationID string `json:"delegation_id,omitempty"`
@@ -293,6 +300,8 @@ type coordinatorExecReply struct {
 
 // coordinatorExecOptions is how the supervisor starts pi.
 type coordinatorExecOptions struct {
+	ExpectedGeneration string // explicit offline restart, checked under the lease
+	Headroom           int    // reserved tokens for prompt framing, tools and the next output
 	// Command is the argv prefix that runs pi; default {"pi"}.
 	Command []string
 	// Args are pi's arguments; --mode and the session flags are the
@@ -359,6 +368,7 @@ func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
 		return coordinatorExecOptions{}, err
 	}
 	return coordinatorExecOptions{
+		Headroom:             cfg.DelegatedConfig.ContextHeadroom,
 		Args:                 withoutPiArg(args, "--quartermaster-coordinator"),
 		Env:                  coordinatorExecEnv(cfg),
 		Dir:                  coordinatorHome(),
@@ -421,14 +431,25 @@ func coordinatorExecEnv(cfg Config) []string {
 
 // coordinatorExec is the running supervisor.
 type coordinatorExec struct {
-	opts       coordinatorExecOptions
-	token      string
-	transcript *os.File // guarded by mu
-	listener   net.Listener
-	wg         sync.WaitGroup
-	stop       chan struct{}
-	stopOnce   sync.Once
-	wake       chan struct{}
+	admission      sync.Mutex // serializes a delivery pass with restart preflight/commit
+	lastSample     int64
+	overflow       bool
+	activeTools    map[string]bool
+	compacting     bool
+	activity       uint64 // increments on Pi lifecycle changes during live preflight
+	deferredReason string
+	deferredUsage  execUsage
+	healthyTurn    bool
+	dialogs        int
+	restart        bool
+	opts           coordinatorExecOptions
+	token          string
+	transcript     *os.File // guarded by mu
+	listener       net.Listener
+	wg             sync.WaitGroup
+	stop           chan struct{}
+	stopOnce       sync.Once
+	wake           chan struct{}
 
 	mu            sync.Mutex
 	meta          coordinatorExecMeta
@@ -528,15 +549,17 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 	}
 	defer lease.Close()
 
-	initPrefs, err := reloadOperatorPrefsForRun(time.Now().UTC(), operatorPrefsLoadOpts{
-		RequireConfig:                   opts.RequireOperatorPrefs,
-		RequireConfigIfPreviouslyLoaded: true,
-		SyncCoordinatorDir:              true,
-		CoordinatorDir:                  opts.Dir,
-	})
-	if err != nil {
-		return fmt.Errorf("operator preferences reload failed (fail closed): %w", err)
+	for {
+		err := serveCoordinatorGeneration(ctx, opts)
+		if !errors.Is(err, errExecRestart) || ctx.Err() != nil {
+			return err
+		}
+		opts.ExpectedGeneration = ""
+		opts.FreshSession = false // the journal alone selects the successor
 	}
+}
+
+func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions) (result error) {
 
 	prev, err := loadCoordinatorExecMeta()
 	hadPrev := err == nil
@@ -546,6 +569,25 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 	if hadPrev && sameProcess(prev.ChildPID, prev.ChildStart) {
 		return fmt.Errorf("%w: the previous pi (pid %d) may still own the coordinator session", errCoordinatorExecRunning, prev.ChildPID)
 	}
+	if err := prepareExecGeneration(&prev, &opts); err != nil {
+		return err
+	}
+	if r := prev.Rotation; r != nil && r.Result == "starting" {
+		if err := saveCoordinatorExecMeta(prev); err != nil {
+			return err
+		}
+		defer func() {
+			if result != nil && !errors.Is(result, errExecRestart) {
+				recordExecStartFailure(r, result)
+			}
+		}()
+	}
+	initPrefs, err := reloadOperatorPrefsForRun(time.Now().UTC(), operatorPrefsLoadOpts{
+		RequireConfig: opts.RequireOperatorPrefs, RequireConfigIfPreviouslyLoaded: true, SyncCoordinatorDir: true, CoordinatorDir: opts.Dir,
+	})
+	if err != nil {
+		return fmt.Errorf("operator preferences reload failed (fail closed): %w", err)
+	}
 	// The lease proves whatever socket and token exist were left by a dead
 	// supervisor.
 	_ = os.Remove(coordinatorExecSocket())
@@ -553,6 +595,9 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 
 	args := append(slices.Clone(opts.Args), "--mode", "rpc")
 	resume := ""
+	if !opts.FreshSession && prev.SessionID != "" && prev.SessionFile == "" {
+		return errors.New("recorded coordinator session has no file; refusing implicit fresh start")
+	}
 	if hadPrev && prev.SessionFile != "" && !opts.FreshSession {
 		if _, err := os.Stat(prev.SessionFile); err != nil {
 			return fmt.Errorf("saved coordinator session %s is unavailable (%v); start a fresh session to begin a new conversation", prev.SessionFile, err)
@@ -574,9 +619,14 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 	}
 	defer stderr.Close()
 
-	s := &coordinatorExec{opts: opts, transcript: transcript, stop: make(chan struct{}), wake: make(chan struct{}, 1), sawConfig: initPrefs.HasConfig}
+	s := &coordinatorExec{
+		opts: opts, transcript: transcript, stop: make(chan struct{}), wake: make(chan struct{}, 1),
+		sawConfig: initPrefs.HasConfig, inboxPending: prev.InboxPending, lastSample: -1,
+	}
 	defer func() { _ = s.transcript.Close() }()
 	s.meta = coordinatorExecMeta{
+		Rotation: prev.Rotation, RotationHold: prev.RotationHold, AutoSince: prev.AutoSince, InboxPending: prev.InboxPending,
+		SessionID: prev.SessionID, SessionFile: prev.SessionFile,
 		Backend:           rpcBackend,
 		PID:               os.Getpid(),
 		PIDStart:          processStartTime(os.Getpid()),
@@ -589,9 +639,6 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 		InboxThrough:      prev.InboxThrough,
 		OperatorPrefsHash: initPrefs.Hash,
 		LastTurnAt:        prev.LastTurnAt,
-	}
-	if resume != "" {
-		s.meta.SessionID, s.meta.SessionFile = prev.SessionID, prev.SessionFile
 	}
 	s.mu.Lock()
 	err = s.saveLocked()
@@ -618,7 +665,7 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 	err = s.saveLocked()
 	s.mu.Unlock()
 	if err == nil {
-		err = s.identify(resume)
+		err = s.identify(resume, prev.SessionID, prev.SessionFile)
 	}
 	var recover []Delegation
 	if err == nil {
@@ -640,12 +687,16 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 	case <-s.stop:
 	case <-p.done:
 	}
-	return s.finish(ctx, nil)
+	err = s.finish(ctx, nil)
+	if err == nil && s.restart && ctx.Err() == nil {
+		return errExecRestart
+	}
+	return err
 }
 
 // identify asks pi which session it runs and, on a resume, that it is the
 // saved one: Layer 2 never silently forks its conversation.
-func (s *coordinatorExec) identify(resume string) error {
+func (s *coordinatorExec) identify(resume, previousID, previousFile string) error {
 	rec, err := s.proc.call("exec-state-"+rpcID(), "get_state", nil, s.opts.StartTimeout)
 	if err != nil {
 		return err
@@ -660,23 +711,25 @@ func (s *coordinatorExec) identify(resume string) error {
 	if st.SessionID == "" || st.SessionFile == "" {
 		return errors.New("pi did not identify its persistent session")
 	}
-	if resume != "" && st.SessionFile != resume {
+	if resume != "" && (st.SessionFile != resume || (previousID != "" && st.SessionID != previousID)) {
 		return fmt.Errorf("pi resumed %s, not the saved session %s", st.SessionFile, resume)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.opts.FreshSession && (st.SessionID == previousID || st.SessionFile == previousFile) {
+		return errors.New("pi did not start a distinct fresh session")
+	}
 	s.meta.SessionID, s.meta.SessionFile = st.SessionID, st.SessionFile
 	// Busy comes from agent_start and agent_settled, which arrive in stream
 	// order; get_state's isStreaming may already be stale when read here.
-	s.meta.Phase = execPhaseIdle
-	s.phaseLocked()
-	return s.saveLocked()
+	// Commit the successor identity only after reconciliation, before delivery.
+	return nil
 }
 
 // reconcile rebuilds the delivery queue from the receipts on disk, settling
 // what a previous supervisor left unfinished against the session it ran
-// (prevSession): a prompt that session holds reached the model, and one it
-// lacks never did, whatever pi answered, and is sent again. It adopts queued
+// (prevSession for a legacy receipt). A matching message proves delivery;
+// absence is not evidence that replaying the command would be safe. It adopts queued
 // delegations no client got to enqueue, and returns the delegations a
 // previous run delivered that are still open, for the recovery notice.
 func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegation, error) {
@@ -700,38 +753,38 @@ func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegat
 		}
 		r, err := loadCoordinatorExecReceipt(id)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("read receipt %s: %w", id, err)
+		}
+		if r.DelegationID != id {
+			return nil, fmt.Errorf("receipt identity mismatch for %s", id)
 		}
 		seen[id] = true
 		d, err := GetDelegation(id)
 		if errors.Is(err, errDelegationNotFound) || (err == nil && d.Terminal && (r.State != execReceiptRejected || r.Applied)) {
-			_ = os.Remove(coordinatorExecReceiptPath(id)) // nothing left to deliver or apply
 			continue
 		}
 		if err != nil {
-			continue
+			return nil, err
 		}
 		switch r.State {
 		case execReceiptPending:
 			queue = append(queue, queued{id, d.CreatedAt})
 		case execReceiptIntent, execReceiptAccepted:
-			if !sessionHasDelegation(prevSession, id) {
-				// It never reached the model: the prompt died with pi, or in
-				// its follow-up queue, before the session took it.
-				r = coordinatorExecReceipt{DelegationID: id, State: execReceiptPending, QueuedAt: r.QueuedAt, Requeued: r.Requeued + 1}
+			if r.SessionFile == "" {
+				r.SessionFile = prevSession
 				if err := saveCoordinatorExecReceipt(r); err != nil {
 					return nil, err
 				}
-				queue = append(queue, queued{id, d.CreatedAt})
-				continue
 			}
-			if r.State == execReceiptIntent {
+			// A missing message is not proof of non-execution: pi can buffer
+			// history. An ambiguous intent stays an intent, never a new prompt.
+			if r.State == execReceiptIntent && sessionHasDelegation(r.SessionFile, id) {
 				r.State, r.Disposition, r.AnsweredAt = execReceiptAccepted, "recovered", now
 				if err := saveCoordinatorExecReceipt(r); err != nil {
 					return nil, err
 				}
 			}
-			if !r.Applied {
+			if !r.Applied && r.State == execReceiptAccepted {
 				finalized = append(finalized, id)
 			}
 			if restart && d.State != DelegationParked {
@@ -741,6 +794,9 @@ func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegat
 			if !r.Applied {
 				finalized = append(finalized, id)
 			}
+		case execReceiptSkipped:
+		default:
+			return nil, fmt.Errorf("unknown receipt state for %s: %q", id, r.State)
 		}
 	}
 	active, err := ActiveDelegations()
@@ -898,6 +954,9 @@ func (s *coordinatorExec) listen() error {
 		return err
 	}
 	s.listener = l
+	if err := s.readyGeneration(); err != nil {
+		return err
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -952,6 +1011,16 @@ func (s *coordinatorExec) handle(req coordinatorExecRequest) coordinatorExecRepl
 	case "status":
 		st := s.status()
 		return coordinatorExecReply{OK: true, Status: &st}
+	case "restart":
+		if !s.admission.TryLock() {
+			return fail(errors.New("delivery or rotation preflight in progress"))
+		}
+		defer s.admission.Unlock()
+		if err := s.beginRotation(req.Generation, req.Fresh, "manual", execUsage{}, -1); err != nil {
+			return fail(err)
+		}
+		st := s.status()
+		return coordinatorExecReply{OK: true, Status: &st}
 	case "enqueue_delegation":
 		return s.enqueue(req)
 	case "inbox":
@@ -964,7 +1033,12 @@ func (s *coordinatorExec) handle(req coordinatorExecRequest) coordinatorExecRepl
 			return fail(errors.New("quartermaster-exec is stopping"))
 		}
 		if req.Through > s.meta.InboxThrough && req.Through > s.inboxPending {
-			s.inboxPending = req.Through
+			previous := s.inboxPending
+			s.inboxPending, s.meta.InboxPending = req.Through, req.Through
+			if err := s.saveLocked(); err != nil {
+				s.inboxPending, s.meta.InboxPending = previous, previous
+				return fail(err)
+			}
 			s.signal()
 		}
 		return coordinatorExecReply{OK: true, Ack: s.meta.InboxThrough, Queued: s.inboxPending > s.meta.InboxThrough}
@@ -996,7 +1070,7 @@ func (s *coordinatorExec) handle(req coordinatorExecRequest) coordinatorExecRepl
 		}
 		return coordinatorExecReply{OK: true}
 	}
-	return fail(fmt.Errorf("unknown operation %q (want status, enqueue_delegation, inbox, answers, tail or stop)", req.Op))
+	return fail(fmt.Errorf("unknown operation %q (want status, enqueue_delegation, inbox, answers, tail, restart or stop)", req.Op))
 }
 
 func (s *coordinatorExec) status() coordinatorExecStatus {
@@ -1060,7 +1134,7 @@ func (s *coordinatorExec) observe(raw []byte, rec rpcRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
-	if rec.Type != "message_update" && rec.Type != "tool_execution_update" {
+	if rec.Type != "message_update" && rec.Type != "tool_execution_update" && !(rec.Type == "response" && rec.Command == "get_session_stats") {
 		stamp, _ := json.Marshal(struct {
 			At time.Time `json:"at"`
 		}{now})
@@ -1072,6 +1146,7 @@ func (s *coordinatorExec) observe(raw []byte, rec rpcRecord) error {
 		}
 		s.rotateTranscriptLocked()
 	}
+	s.observeRotationLocked(raw, rec)
 	switch rec.Type {
 	case "agent_start":
 		s.busy = true
@@ -1093,10 +1168,12 @@ func (s *coordinatorExec) observe(raw []byte, rec rpcRecord) error {
 			// output drain, answer it the operator's way if they already
 			// have, else decline it, as a closed dialog would, and put it to
 			// them. Neither halts the supervisor.
+			s.dialogs++
 			p, dlg := s.proc, layer2DialogOf(raw)
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
+				defer func() { s.mu.Lock(); s.dialogs--; s.mu.Unlock(); s.signal() }()
 				resp := s.resolveDialog(rec.ID, dlg)
 				if p != nil {
 					_ = p.write(resp)
@@ -1334,10 +1411,12 @@ func (s *coordinatorExec) reloadOperatorPrefsLocked(now time.Time) (OperatorPref
 }
 
 func (s *coordinatorExec) pump() {
+	s.admission.Lock()
+	defer s.admission.Unlock()
 	for {
 		s.applyFinalized()
 		s.mu.Lock()
-		if s.stopping || s.busy || s.inflight != "" {
+		if !s.settledLocked() || s.meta.RotationHold != "" {
 			s.mu.Unlock()
 			return
 		}
@@ -1346,6 +1425,7 @@ func (s *coordinatorExec) pump() {
 		if !s.hasReadyWorkLocked(now, inbox) {
 			s.armHoldLocked(inbox)
 			s.mu.Unlock()
+			s.rotationBoundary("")
 			return
 		}
 		prefs, ok := s.reloadOperatorPrefsLocked(now)
@@ -1361,7 +1441,9 @@ func (s *coordinatorExec) pump() {
 		}
 		if reqID != "" {
 			s.mu.Unlock()
-			s.send(reqID, coordinatorExecWakeupPrompt(text, prefs, now))
+			if !s.sendNotice(reqID, coordinatorExecWakeupPrompt(text, prefs, now)) {
+				return
+			}
 			continue
 		}
 		if len(s.queue) > 0 && !now.Before(s.queueHold) {
@@ -1386,23 +1468,45 @@ func (s *coordinatorExec) pump() {
 		}
 		if reqID != "" {
 			s.mu.Unlock()
-			s.send(reqID, coordinatorExecWakeupPrompt(text, prefs, now))
+			if !s.sendNotice(reqID, coordinatorExecWakeupPrompt(text, prefs, now)) {
+				return
+			}
 			continue
 		}
 		inbox = s.inboxPending > s.meta.InboxThrough
 		if inbox && !now.Before(s.inboxHold) {
 			through := s.inboxPending
-			s.inboxPending = ""
 			reqID := "inbox-" + through
-			s.inflight, s.settledAtSend = reqID, s.settled
 			s.mu.Unlock()
-			s.send(reqID, coordinatorExecWakeupPrompt(coordinatorExecInboxPrompt(through), prefs, now))
+			if !s.sendNotice(reqID, coordinatorExecWakeupPrompt(coordinatorExecInboxPrompt(through), prefs, now)) {
+				return
+			}
 			continue
 		}
 		s.armHoldLocked(inbox)
 		s.mu.Unlock()
+		s.rotationBoundary("")
 		return
 	}
+}
+
+// sendNotice samples with the actual prospective prompt, before publishing an
+// intent or issuing RPC. All notices retain their durable backing until ack.
+func (s *coordinatorExec) sendNotice(id, text string) bool {
+	held := s.rotationBoundary(text)
+	s.mu.Lock()
+	if held || !s.settledLocked() {
+		if strings.HasPrefix(id, "answer-") {
+			s.answersPending = true
+			s.announcing = nil
+		}
+		s.mu.Unlock()
+		return false
+	}
+	s.inflight, s.settledAtSend = id, s.settled
+	s.mu.Unlock()
+	s.send(id, text)
+	return true
 }
 
 // coordinatorExecRecoveryNotice is the recovery notice as it stands now:
@@ -1423,6 +1527,9 @@ func coordinatorExecRecoveryNotice(recorded []Delegation) string {
 		case cur.Terminal || cur.State == DelegationParked:
 			continue
 		}
+		if r, e := loadCoordinatorExecReceipt(cur.ID); e == nil && r.State == execReceiptIntent {
+			cur.Summary = "Delivery uncertain. Verify durable effects; do not repeat the ask."
+		}
 		open = append(open, cur)
 	}
 	if len(open) == 0 {
@@ -1431,7 +1538,7 @@ func coordinatorExecRecoveryNotice(recorded []Delegation) string {
 	return coordinatorExecRecoveryPrompt(open)
 }
 
-// takeRecoveryLocked puts the recovery notice in flight when one is waiting
+// takeRecoveryLocked prepares the recovery notice when one is waiting
 // and not paused, returning its request id and its text, built from the
 // store as it is now (it lets go of the lock while it reads the store); ""
 // otherwise. A notice with nothing left to announce is dropped. held
@@ -1457,11 +1564,10 @@ func (s *coordinatorExec) takeRecoveryLocked(now time.Time) (reqID, text string,
 	}
 	s.recoverySends++
 	reqID = fmt.Sprintf("recovery-%s-%d", s.meta.Generation, s.recoverySends)
-	s.inflight, s.settledAtSend = reqID, s.settled
 	return reqID, text, false
 }
 
-// takeAnswersLocked puts the answers notice in flight when the operator has
+// takeAnswersLocked prepares the answers notice when the operator has
 // answered decisions pi was not told of and the notice is not paused,
 // returning its request id and text, built from the store (it lets go of
 // the lock while it reads the store); "" otherwise. held reports that pi got
@@ -1494,7 +1600,6 @@ func (s *coordinatorExec) takeAnswersLocked(now time.Time) (reqID, text string, 
 	}
 	s.answerSends++
 	reqID = fmt.Sprintf("answer-%s-%d", s.meta.Generation, s.answerSends)
-	s.inflight, s.settledAtSend = reqID, s.settled
 	return reqID, coordinatorExecAnswerPrompt(ds), false
 }
 
@@ -1570,11 +1675,15 @@ func (s *coordinatorExec) deliver(id string, prefs OperatorPrefs) bool {
 	}
 	text := coordinatorExecWakeupPrompt(coordinatorExecDelegationPrompt(d), prefs, time.Now())
 	reqID := "delegation-" + id
-	s.mu.Lock()
-	if s.stopping {
-		s.mu.Unlock()
-		return true // still pending on disk; the next start delivers it
+	if s.rotationBoundary(text) {
+		return false
 	}
+	s.mu.Lock()
+	if !s.settledLocked() {
+		s.mu.Unlock()
+		return false // still pending on disk; do not publish an intent
+	}
+	r.SessionFile = s.meta.SessionFile
 	r.State, r.Hash, r.SentAt, r.Generation = execReceiptIntent, sha256Hex([]byte(text)), time.Now().UTC(), s.meta.Generation
 	if err := saveCoordinatorExecReceipt(r); err != nil {
 		s.mu.Unlock()
@@ -1907,6 +2016,8 @@ func coordinatorExecDelegationPrompt(d Delegation) string {
 }
 
 func coordinatorExecRecoveryPrompt(ds []Delegation) string {
+	count := len(ds)
+	ds = ds[:min(count, 16)]
 	ids := make([]string, len(ds))
 	for i, d := range ds {
 		ids[i] = d.ID
@@ -1916,15 +2027,15 @@ func coordinatorExecRecoveryPrompt(ds []Delegation) string {
 	}{ids})
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s\n", coordinatorExecRecoveryTag, head)
-	b.WriteString("[quartermaster: automated, not the user, approves nothing] quartermaster-exec restarted, so a turn in flight was interrupted. These delegations reached you and are still open:\n")
+	b.WriteString("[quartermaster: automated, not the user, approves nothing] Session handoff: inspect these open deliveries (some may be ambiguous). This is not a new ask, command or approval. Do not replay them:\n")
 	for _, d := range ds {
 		bead := ""
 		if d.Bead != "" {
-			bead = " (bead " + d.Bead + ")"
+			bead = " (bead " + shortTitle(d.Bead, 80) + ")"
 		}
-		// The whole goal: a fresh session never saw the original prompt.
-		fmt.Fprintf(&b, "- %s%s, goal:\n%s\n", d.ID, bead, indentLines(d.Goal, "    "))
+		fmt.Fprintf(&b, "- %s%s [%s] goal: %s; checkpoint: %s\n", d.ID, bead, d.State, shortTitle(d.Goal, 180), shortTitle(d.Summary, 120))
 	}
+	fmt.Fprintf(&b, "Showing %d of %d; use `quartermaster coordinator status` for the full list and `quartermaster coordinator status <id>` for durable details.\n", len(ds), count)
 	b.WriteString("Re-check each one's real state (bd show, gh) before acting, then continue it or report it with `quartermaster coordinator reply <id> --status done|blocked|needs_tj --summary \"...\"`.\n")
 	return b.String()
 }
