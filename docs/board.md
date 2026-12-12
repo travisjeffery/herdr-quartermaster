@@ -137,7 +137,10 @@ tap server still refuses requests from this machine, including loopback.
   Inbox and signed question/approval links are not command-result forms.
 
   A standalone report records `RAN:`, returns the task to `in_progress`, and
-  prompts an idle worker. With a subsequent unanswered question, the legacy
+  prompts an idle worker. The status update requires a matching task revision
+  (`bd update --if-revision`). If the task changed or the backend cannot
+  enforce the guard, the report stays recorded; the Board neither prompts the
+  worker nor retries the status write. With a subsequent unanswered question, the legacy
   Board shows the command first and keeps the question visible but unselected.
   Reporting just that command leaves the task in `needs_me` without prompting
   the worker. Reopen the question separately. The form is tied to the notes

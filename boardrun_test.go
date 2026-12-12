@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -12,11 +14,41 @@ import (
 const exampleChoice = "QUESTION: Keep the sample?\nRecommendation: 2 — wait for inspection.\nOPTIONS:\n1. Keep\n2. Wait\nCLASS: 2 — sample only\nAUTO: handoff"
 const exampleRun = "RUN: sample-check\nwhy: inspect sample\n" + exampleChoice
 
+// fakeRunStatusBD implements just the two bd operations used by the Board's
+// guarded transition. beforeUpdate models a different writer winning after
+// show and before the storage transaction evaluates its guards.
+type fakeRunStatusBD struct {
+	task         *Bead
+	revision     int64
+	beforeUpdate func()
+}
+
+func (f *fakeRunStatusBD) run(args ...string) ([]byte, error) {
+	b := f.task
+	if slices.Equal(args, []string{"show", "--json", "--", b.ID}) {
+		return json.Marshal([]any{struct {
+			Bead
+			Revision string `json:"revision"`
+		}{*b, strconv.FormatInt(f.revision, 10)}})
+	}
+	if f.beforeUpdate != nil {
+		f.beforeUpdate()
+	}
+	if b.Status != StatusNeedsMe || !slices.Equal(args, []string{"update", "--if-status", StatusNeedsMe, "--if-revision", strconv.FormatInt(f.revision, 10), "--status", StatusInProgress, "--", b.ID}) {
+		return nil, errors.New("bd guarded update refused")
+	}
+	b.Status = StatusInProgress
+	f.revision++
+	return nil, nil
+}
+func (f *fakeRunStatusBD) resume(expected Bead) error { return resumeReportedBoardRun(f.run, expected) }
+
 // Exercise the real result handler with only in-memory task/worker operations.
 func sampleRunBoard(notes string) (*fakeBoard, *board, promptEnv) {
 	f := &fakeBoard{beads: []Bead{{ID: "sample", Status: StatusNeedsMe, Notes: notes}}}
 	env := f.env()
 	pe := promptEnv{show: env.show, note: env.note, setStatus: env.setStatus, agent: func(string, string) (*Agent, error) { return &Agent{Name: "sample", Status: "idle"}, nil }, tell: func(string, *Agent, string) error { f.calls = append(f.calls, "wake"); return nil }}
+	pe.resumeReportedRun = (&fakeRunStatusBD{task: &f.beads[0], revision: 9007199254740993}).resume
 	env.completeRun = func(id string, r boardRunSelection, result string) (string, error) {
 		return completeBoardRun(pe, id, r, result)
 	}
@@ -261,6 +293,90 @@ func TestBoardRunStandaloneInterleavedSibling(t *testing.T) {
 	}
 	if _, err := completeBoardRun(pe, b.ID, selected, "failed"); err == nil || len(f.calls) != 1 || b.Status != StatusNeedsMe {
 		t.Fatalf("retry duplicated report or resumed worker: %v %v", err, f.calls)
+	}
+}
+
+func TestBoardRunStandaloneSiblingAtTransition(t *testing.T) {
+	const notes = "RUN: sample-check"
+	f, _, pe := sampleRunBoard(notes)
+	db := fakeRunStatusBD{task: &f.beads[0], revision: 9007199254740993}
+	db.beforeUpdate = func() { db.task.Notes += "\nRUN: another"; db.revision++ }
+	pe.resumeReportedRun = db.resume
+	pe.setStatus = func(string, string) error { t.Fatal("unguarded status fallback"); return nil }
+	selected := pendingBoardRun(notes).target("sample")
+	_, err := completeBoardRun(pe, "sample", selected, "failed")
+	b := f.beads[0]
+	if err == nil || b.Status != StatusNeedsMe || !slices.Contains(extractPendingRunCommands(b.Notes), "another") || len(f.calls) != 1 || !strings.Contains(f.calls[0], "RAN: sample-check → failed") {
+		t.Fatalf("advanced over sibling: err=%v status=%s calls=%v", err, b.Status, f.calls)
+	}
+	if _, err := completeBoardRun(pe, "sample", selected, "failed"); err == nil || len(f.calls) != 1 {
+		t.Fatal("retried a saved report after a rejected transition")
+	}
+}
+
+func TestBoardRunResumeVersionMustNameTheValidatedSnapshot(t *testing.T) {
+	want := Bead{ID: "sample", Status: StatusNeedsMe, Notes: "RAN: sample-check → failed"}
+	for _, change := range []func(*Bead){
+		func(b *Bead) { b.ID = "other" }, func(b *Bead) { b.Status = StatusBlocked }, func(b *Bead) { b.Notes += "\nRUN: another" },
+	} {
+		current := want
+		change(&current)
+		db := fakeRunStatusBD{task: &current, revision: 2}
+		err := resumeReportedBoardRun(func(args ...string) ([]byte, error) {
+			if args[0] != "show" {
+				t.Fatal("attempted update with a revision from a different snapshot")
+			}
+			return db.run("show", "--json", "--", current.ID)
+		}, want)
+		if err == nil {
+			t.Fatal("mismatched snapshot accepted")
+		}
+	}
+}
+
+func TestBoardRunGuardUnavailable(t *testing.T) {
+	const notes = "RUN: sample-check"
+	for _, tc := range []struct {
+		name, revision string
+		wantUpdates    int
+	}{
+		{"missing", "", 0}, {"malformed", `,"revision":"invalid"`, 0}, {"unsupported", `,"revision":"0"`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _, pe := sampleRunBoard(notes)
+			updates := 0
+			pe.resumeReportedRun = func(expected Bead) error {
+				return resumeReportedBoardRun(func(args ...string) ([]byte, error) {
+					if args[0] == "show" {
+						return []byte(`[{"id":"sample","status":"needs_me","notes":` + strconv.Quote(expected.Notes) + tc.revision + `}]`), nil
+					}
+					updates++
+					return nil, errors.New("bd does not support conditional updates")
+				}, expected)
+			}
+			_, err := completeBoardRun(pe, "sample", pendingBoardRun(notes).target("sample"), "failed")
+			if err == nil || f.beads[0].Status != StatusNeedsMe || len(f.calls) != 1 || updates != tc.wantUpdates {
+				t.Fatalf("unguarded transition: %v %v updates=%d", err, f.calls, updates)
+			}
+		})
+	}
+}
+
+func TestBoardRunLaterWaitSuppressesWake(t *testing.T) {
+	const notes = "RUN: sample-check"
+	f, _, pe := sampleRunBoard(notes)
+	resume := pe.resumeReportedRun
+	pe.resumeReportedRun = func(b Bead) error {
+		if err := resume(b); err != nil {
+			return err
+		}
+		f.beads[0].Notes += "\nRUN: another"
+		f.beads[0].Status = StatusNeedsMe
+		return nil
+	}
+	msg, err := completeBoardRun(pe, "sample", pendingBoardRun(notes).target("sample"), "failed")
+	if err == nil || slices.Contains(f.calls, "wake") || !strings.Contains(err.Error(), "worker not prompted") {
+		t.Fatalf("obsolete wake: %q %v %v", msg, err, f.calls)
 	}
 }
 
