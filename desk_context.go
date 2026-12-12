@@ -584,6 +584,7 @@ func layer2LayerStatus(cfg Config, byName map[string]Agent, execStatus func() (c
 		x.Error = err.Error()
 		return x
 	}
+	x.Rotation, x.SessionID, x.RotationHold = st.Rotation, st.SessionID, st.RotationHold
 	x.Alive, x.Status, x.PID, x.Pending, x.Stale, x.Error = st.Alive, st.Phase, st.PID, st.Pending, st.Stale, st.Error
 	if x.Alive {
 		ok := true // the supervisor always starts pi in the coordinator home

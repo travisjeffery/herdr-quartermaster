@@ -866,10 +866,14 @@ var ensureCoordinatorExec = func(Config) (coordinatorExecStatus, error) {
 // quartermaster-exec supervisor in the foreground, until SIGTERM, SIGINT, a
 // stop request or pi's exit. Its terminal hook records the delegations it
 // finishes itself in the desk inbox, as `coordinator reply` does.
-func serveCoordinatorExecCmd(cfg Config) error {
+func serveCoordinatorExecCmd(cfg Config, restart []string) error {
 	opts, err := coordinatorExecServeOptions(cfg)
 	if err != nil {
 		return err
+	}
+	if len(restart) == 2 {
+		opts.ExpectedGeneration = restart[1]
+		opts.FreshSession = restart[0] == "fresh"
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -1198,7 +1202,7 @@ const (
 
 // coordinatorSubcommands are what `quartermaster coordinator <sub>` takes.
 // serve-exec is hidden: it is how startCoordinatorExec runs the supervisor.
-var coordinatorSubcommands = map[string]bool{"status": true, "ask": true, "reply": true, "serve-exec": true}
+var coordinatorSubcommands = map[string]bool{"status": true, "ask": true, "reply": true, "restart": true, "serve-exec": true}
 
 // deskSubcommands are what `quartermaster desk <sub>` takes: the desk
 // session's side of the delegated CLI, coordinator status and ask under the
@@ -1256,13 +1260,15 @@ func coordinatorSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.
 		return coordinatorAskCmd(cfg, env, coordinatorCLI, args[1:], out)
 	case "reply":
 		return coordinatorReplyCmd(cfg, env, args[1:], out)
+	case "restart":
+		return restartCoordinatorCmd(cfg, args[1:], out)
 	case "serve-exec":
-		if len(args) > 1 {
+		if len(args) != 1 && !(len(args) == 3 && (args[1] == "resume" || args[1] == "fresh") && args[2] != "") {
 			return errors.New("usage: quartermaster coordinator serve-exec")
 		}
-		return serveCoordinatorExecCmd(cfg)
+		return serveCoordinatorExecCmd(cfg, args[1:])
 	}
-	return fmt.Errorf("unknown coordinator command %q (want status, ask or reply)", args[0])
+	return fmt.Errorf("unknown coordinator command %q (want status, ask, reply or restart)", args[0])
 }
 
 // deskSubCmd runs `quartermaster desk status|ask|ack`: coordinator status
@@ -1378,18 +1384,21 @@ func errUnknownDeskCommand(sub string) error {
 
 // coordinatorLayerStatus is one layer in `coordinator status`.
 type coordinatorLayerStatus struct {
-	Layer   string `json:"layer"`
-	Name    string `json:"name"`
-	Kind    string `json:"kind,omitempty"`
-	Backend string `json:"backend"`
-	Alive   bool   `json:"alive"`
-	Status  string `json:"status,omitempty"`
-	Pane    string `json:"pane,omitempty"`
-	PID     int    `json:"pid,omitempty"`
-	Pending int    `json:"pending,omitempty"`
-	Stale   bool   `json:"stale,omitempty"`
-	Dir     string `json:"dir"`
-	Cwd     string `json:"cwd,omitempty"`
+	Rotation     *execRotation `json:"rotation,omitempty"`
+	SessionID    string        `json:"session_id,omitempty"`
+	RotationHold string        `json:"rotation_hold,omitempty"`
+	Layer        string        `json:"layer"`
+	Name         string        `json:"name"`
+	Kind         string        `json:"kind,omitempty"`
+	Backend      string        `json:"backend"`
+	Alive        bool          `json:"alive"`
+	Status       string        `json:"status,omitempty"`
+	Pane         string        `json:"pane,omitempty"`
+	PID          int           `json:"pid,omitempty"`
+	Pending      int           `json:"pending,omitempty"`
+	Stale        bool          `json:"stale,omitempty"`
+	Dir          string        `json:"dir"`
+	Cwd          string        `json:"cwd,omitempty"`
 	// CwdOK is whether the layer runs in its own directory; null when herdr
 	// doesn't report a directory or the layer isn't running.
 	CwdOK *bool  `json:"cwd_ok"`
@@ -1599,6 +1608,12 @@ func renderCoordinatorStatus(doc coordinatorStatusDoc, now time.Time) string {
 	}{{"coordinator", doc.Coordinator}, {"desk", doc.Desk}, {"Layer 2", doc.Exec}} {
 		if l.s != nil {
 			fmt.Fprintf(&b, "%s: %s\n", l.label, l.s.line())
+			if r := l.s.Rotation; r != nil {
+				fmt.Fprintf(&b, "  rotation: %s (%s) %s -> %s\n", r.Result, r.Reason, r.OldID, r.NewID)
+			}
+			if l.s.RotationHold != "" {
+				fmt.Fprintf(&b, "  delivery paused: %s\n", l.s.RotationHold)
+			}
 		}
 	}
 	if doc.Mode == coordinatorModeDelegated || len(doc.Delegations) > 0 || doc.DelegationResults > 0 {
