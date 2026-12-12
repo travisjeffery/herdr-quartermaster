@@ -46,10 +46,13 @@ type TickerState struct {
 	Verified          map[string]VerifyMark `json:"verified,omitempty"`     // legacy; persisted in verify-state.json
 	VerifyRepos       map[string]VerifyRepo `json:"verify_repos,omitempty"` // legacy; persisted in verify-state.json
 	LastOrphanFinish  time.Time             `json:"last_orphan_finish,omitempty"`
-	Orphans           map[string]OrphanMark `json:"orphans,omitempty"`
-	Blockers          BlockerState          `json:"blockers,omitempty"`
-	GHLeft            int                   `json:"gh_left"`    // GraphQL points left, as of GHLeftAt
-	GHLeftAt          time.Time             `json:"gh_left_at"` // when a verify pass last read GHLeft
+	// PaneReaps holds finished panes waiting out the reaper's grace
+	// period (panereap.go), by bead id.
+	PaneReaps map[string]paneReapMark `json:"pane_reaps,omitempty"`
+	Orphans   map[string]OrphanMark   `json:"orphans,omitempty"`
+	Blockers  BlockerState            `json:"blockers,omitempty"`
+	GHLeft    int                     `json:"gh_left"`    // GraphQL points left, as of GHLeftAt
+	GHLeftAt  time.Time               `json:"gh_left_at"` // when a verify pass last read GHLeft
 	// Intervals are the running ticker's, which a config edit since it
 	// started doesn't change: status measures lateness against these.
 	Intervals *Intervals `json:"intervals,omitempty"`
@@ -367,29 +370,31 @@ func (s *tickerStateStore) save(st TickerState) (wroteState bool, err error) {
 }
 
 type Ticker struct {
-	cfg            Config
-	herdr          Herdr
-	beads          Beads
-	gh             GH
-	log            *log.Logger
-	side           *sidebar
-	watchEnv       *WatchEnv
-	jobEnv         *JobEnv
-	scheduleEnv    *ScheduleEnv
-	scheduleGate   *scheduleTickerGate
-	orphanEnv      *orphanFinishEnv
-	blockerEnv     *blockerWakeEnv
-	ciRerunEnv     *ciRerunEnv
-	councilEnv     *councilEnv
-	inboxRunnerEnv *inboxRunnerEnv
-	inboxRunnerCtx context.Context
-	inboxRunnerWG  *sync.WaitGroup
-	notifyEnv      *notifyEnv
-	notifyCtx      context.Context
-	notifyWG       *sync.WaitGroup
-	execEnv        *coordinatorExecWatchEnv
-	linearPoll     func([]string) (map[string]linearIssue, error)
-	now            func() time.Time
+	cfg             Config
+	herdr           Herdr
+	beads           Beads
+	gh              GH
+	log             *log.Logger
+	side            *sidebar
+	watchEnv        *WatchEnv
+	jobEnv          *JobEnv
+	scheduleEnv     *ScheduleEnv
+	scheduleGate    *scheduleTickerGate
+	orphanEnv       *orphanFinishEnv
+	blockerEnv      *blockerWakeEnv
+	ciRerunEnv      *ciRerunEnv
+	councilEnv      *councilEnv
+	inboxRunnerEnv  *inboxRunnerEnv
+	inboxRunnerCtx  context.Context
+	inboxRunnerWG   *sync.WaitGroup
+	notifyEnv       *notifyEnv
+	notifyCtx       context.Context
+	notifyWG        *sync.WaitGroup
+	execEnv         *coordinatorExecWatchEnv
+	linearPoll      func([]string) (map[string]linearIssue, error)
+	paneReapClose   func(host, pane string) error
+	paneReapObserve func() ([]Agent, bool, error)
+	now             func() time.Time
 }
 
 func (t Ticker) clock() time.Time {
@@ -1245,7 +1250,7 @@ func (t Ticker) once(st *TickerState) error {
 			promptedThisTick[id] = true
 		}
 		if th.Agent != nil {
-			tokens := map[string]string{"sh_state": stateLine(th), "sh_rank": rank(classify(th), id)}
+			tokens := map[string]string{"sh_title": sidebarTitle(th), "sh_state": sidebarState(th), "sh_rank": rank(classify(th), id)}
 			rows = append(rows, sidebarRow{Name: id, Pane: th.Agent.PaneID, Tokens: tokens})
 		}
 		st.Threads[id] = snap
@@ -1268,7 +1273,7 @@ func (t Ticker) once(st *TickerState) error {
 	watchOutcomes := t.checkWatches(threads, agents, now)
 	if coord, ok := agents[t.cfg.CoordinatorName]; ok {
 		inbox, _ := readInbox()
-		tokens := map[string]string{"sh_rank": coordinatorRank, "sh_state": coordinatorLine(threads, len(inbox))}
+		tokens := map[string]string{"sh_rank": coordinatorRank, "sh_title": "Coordinator", "sh_state": coordinatorLine(threads, len(inbox))}
 		rows = append(rows, sidebarRow{Name: t.cfg.CoordinatorName, Pane: coord.PaneID, Tokens: tokens})
 	}
 	if row, ok := deskHealthRow(t.cfg, health, agents); ok {
@@ -1283,6 +1288,7 @@ func (t Ticker) once(st *TickerState) error {
 		}
 		t.leftActive(st, id, prev, agents, now)
 	}
+	t.reapPanes(st, threads, agents, agentsComplete, promptedThisTick, now)
 	if verifyDue(t.cfg, *st, now) {
 		t.verifyWithHealth(st, now)
 	}
@@ -1558,6 +1564,20 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 	if hasAgent {
 		t.herdr.ClearState(a.PaneID)
 	}
+	// Mark for reaping even when this pass did not list the agent: the
+	// planner keeps the mark through the grace window so a discovery
+	// gap on the departure pass cannot leak the finished pane.
+	reapPending := false
+	if mark, ok := closedReapMark(b, prev, now); ok {
+		if hasAgent && a.PaneID != "" {
+			mark = bindMark(mark, a)
+			reapPending = a.Backend != rpcBackend
+		}
+		if st.PaneReaps == nil {
+			st.PaneReaps = map[string]paneReapMark{}
+		}
+		st.PaneReaps[id] = mark
+	}
 	if b.Status == StatusClosed {
 		summary := fmt.Sprintf("%s closed", id)
 		if prev.PRState == "MERGED" {
@@ -1574,6 +1594,14 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 			wt, _, werr := linkedWorktree(t.cfg, t.herdr, b)
 			if lvl, _ := t.cfg.beadLevel(b, autonomyStopped()); werr == nil && wt == nil {
 				summary += "; its worktree is already removed"
+			} else if reapPending || (hasAgent && a.Focused) {
+				// The finished pane is still inside its reap grace (or
+				// the operator is looking at it): resolving now would
+				// remove the workspace and worktree out from under it,
+				// bypassing the grace and focus guards. The reaper
+				// closes only the pane and preserves the worktree, so
+				// leave removal to an explicit resolve.
+				summary += fmt.Sprintf("; its pane closes after the reap grace; run `quartermaster resolve %s` to remove its worktree", id)
 			} else if lvl >= classHousekeeping && prev.PRState == "MERGED" && (!hasAgent || agentReady(&a)) {
 				if res, err := resolve(t.cfg, t.herdr, id, false); err != nil {
 					summary += "; auto-resolve failed: " + err.Error()

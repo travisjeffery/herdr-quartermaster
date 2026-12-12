@@ -27,6 +27,9 @@ type Agent struct {
 	WorkspaceID string `json:"workspace_id"`
 	Cwd         string `json:"cwd"`
 	Seq         int64  `json:"state_change_seq"`
+	// Focused is herdr's view of the operator's current pane; the pane
+	// reaper never closes a focused pane.
+	Focused bool `json:"focused"`
 	// Session is the conversation running in the pane, when herdr knows it.
 	Session AgentSession `json:"agent_session"`
 	// Host is the quartermaster host whose herdr server listed the agent.
@@ -561,9 +564,9 @@ func (h Herdr) ClearState(pane string) {
 		params := map[string]any{
 			"pane_id": pane,
 			"source":  src,
-			"tokens":  map[string]any{"sh_state": nil, "sh_rank": nil},
+			"tokens":  map[string]any{"sh_state": nil, "sh_rank": nil, "sh_title": nil},
 		}
-		_, _ = h.callRPC(callTimeout, "pane.report_metadata", params, "pane", "report-metadata", pane, "--source", src, "--clear-token", "sh_state", "--clear-token", "sh_rank")
+		_, _ = h.callRPC(callTimeout, "pane.report_metadata", params, "pane", "report-metadata", pane, "--source", src, "--clear-token", "sh_state", "--clear-token", "sh_rank", "--clear-token", "sh_title")
 	}
 }
 

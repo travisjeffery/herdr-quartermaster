@@ -119,14 +119,17 @@ Starting, resuming, answering, creating and closing ask `y/n` first. Writes show
 
 ## Herdr keys and sidebar
 
-Add the sidebar row and keys to `~/.config/herdr/config.toml`:
+Add the two-row agent card and keys to `~/.config/herdr/config.toml`
+(quartermaster never edits that file itself; this snippet is yours to
+install):
 
 ```toml
 [ui.sidebar.agents]
-rows = [["state_icon", "machine", "workspace", "tab"], ["agent"],
+rows = [["state_icon", { token = "$sh_title" }],
         [{ token = "$sh_state", rules = [{ starts_with = "needs you", fg = "#f38ba8", bold = true },
                                           { starts_with = "checks failing", fg = "#f38ba8" },
-                                          { starts_with = "review", fg = "#f9e2af" },
+                                          { starts_with = "in review", fg = "#f9e2af" },
+                                          { starts_with = "ready to merge", fg = "#f9e2af" },
                                           { starts_with = "rolling out", fg = "#f9e2af" },
                                           { starts_with = "merged", fg = "#a6e3a1" }] }]]
 
@@ -140,6 +143,21 @@ key = "prefix+shift+j"
 type = "plugin_action"
 command = "quartermaster.coordinator"
 ```
+
+Row 1 (`$sh_title`) is a concise, human-readable title for the work plus
+its PR and repo when known, such as `Fix login redirect · web#128`.
+Row 2 (`$sh_state`) is the standing in plain words only — `needs you`,
+`working`, `in review · approved`, `checks failing`, `merged` — never
+raw policy reasons, merge-blocker lists or verifier output; the full
+detail stays on the board. Cards are sorted needs-you-first by the
+`sh_rank` token.
+
+Finished panes leave the sidebar on their own: once a bead closes, its
+PR merges, or a reviewer/verifier role completes, the ticker closes
+that worker's pane after a 10-minute grace period. The pane you are
+focused on, the coordinator and desk panes, and any agent still working
+are never closed, and closing a pane keeps its worktree, branch and
+session logs on disk.
 
 `quartermaster.focus-clipboard` (Claude), `quartermaster.focus-clipboard-codex`, `quartermaster.focus-clipboard-muse`, `quartermaster.focus-clipboard-pi` and `quartermaster.focus-clipboard-agy` focus or start the bead whose id is on the clipboard, if you want keys for those too.
 
