@@ -72,7 +72,10 @@ func (s *tapServer) handleTapLinks(w http.ResponseWriter, r *http.Request) {
 		journalBead = rawBead
 	}
 
-	if !s.cfg.Enabled {
+	// The current policy decides whether taps are off, not the startup
+	// snapshot, so disabling [tap] stops minting without a restart. A
+	// policy load error falls through to requireAuth, which refuses.
+	if tapCfg, err := s.currentTapConfig(); err == nil && !tapCfg.Enabled {
 		s.refuseJSON(w, http.StatusNotFound, journalBead, "approval taps are off")
 		return
 	}

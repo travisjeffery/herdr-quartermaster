@@ -616,7 +616,7 @@ func (s *tapServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAuth(w, r, "", true); !ok {
 		return
 	}
-	if !s.cfg.Enabled {
+	if tapCfg, err := s.currentTapConfig(); err != nil || !tapCfg.Enabled {
 		s.refuseJSON(w, http.StatusNotFound, "", "approval taps are off")
 		return
 	}
