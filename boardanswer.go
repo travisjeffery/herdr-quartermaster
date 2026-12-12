@@ -211,7 +211,9 @@ func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []c
 			m.view = viewAnswer
 			return m.refreshBoardWait()
 		}
-		if r.agent == nil || fromQueue {
+		// The ordinary idle-worker shortcut is a direct reply. A retained
+		// question must instead use the same hash-checked form as the queue.
+		if r.agent == nil || fromQueue || notes != r.bead.Notes {
 			if q, ok := parseFreeTextNeedsMeQuestion(notes); ok {
 				qCopy := q
 				m.ans = &answerState{

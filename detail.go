@@ -575,7 +575,8 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 				}
 				return
 			}
-			if q, ok := parseNeedsMeQuestion(boardQuestionNotes(r.bead.Notes)); ok && r.run == "" {
+			questionNotes := boardQuestionNotes(r.bead.Notes)
+			if q, ok := parseNeedsMeQuestion(questionNotes); ok && r.run == "" {
 				parts := splitQuestionParts(q)
 				if parts.critical != "" {
 					para(ansiRed+ansiBold, "  ", parts.critical)
@@ -610,6 +611,13 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 				}
 				para(ansiDim, "  ", fmt.Sprintf("1-%d pick · f ★rec · t text · A opens the structured question", len(q.Options)))
 				return
+			}
+			if questionNotes != r.bead.Notes && state.Waiting != WaitPrompt {
+				if q, ok := parseFreeTextNeedsMeQuestion(questionNotes); ok {
+					para(ansiBold, "  ", q.Summary())
+					para(ansiDim, "  ", "A opens the free-text question")
+					return
+				}
 			}
 			if len(notes) == 0 {
 				add(ansiDim, "  (no note says what for)")

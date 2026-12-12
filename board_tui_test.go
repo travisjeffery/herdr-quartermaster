@@ -321,11 +321,12 @@ func TestBoardRunCardCopyAndComplete(t *testing.T) {
 	if rb.Status != StatusNeedsMe || len(notes) != 0 || len(told) != 0 {
 		t.Fatalf("blank completeBoardRun mutated state: status=%s notes=%q told=%q", rb.Status, notes, told)
 	}
-	msg, err := completeBoardRun(pEnv, rb.ID, pendingBoardRun(rb.Notes).target(rb.ID), "applied 3 updates")
+	run := pendingBoardRun(rb.Notes)
+	msg, err := completeBoardRun(pEnv, rb.ID, run.target(rb.ID), "applied 3 updates")
 	if err != nil {
 		t.Fatalf("completeBoardRun: %v", err)
 	}
-	if rb.Status != StatusInProgress || len(notes) != 1 || notes[0] != "RAN: tofu apply → applied 3 updates" || len(told) != 1 || !strings.Contains(msg, "prompted worker") {
+	if rb.Status != StatusInProgress || len(notes) != 1 || notes[0] != "RAN: tofu apply → applied 3 updates"+run.reportSuffix() || len(told) != 1 || !strings.Contains(msg, "prompted worker") {
 		t.Fatalf("unexpected completeBoardRun result: msg=%q status=%s notes=%q told=%q", msg, rb.Status, notes, told)
 	}
 }

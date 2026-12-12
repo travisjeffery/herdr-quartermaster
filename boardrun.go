@@ -29,7 +29,14 @@ func (r boardRun) target(id string) boardRunSelection {
 
 func (r boardRun) pending() bool { return r.command != "" || r.problem != "" }
 
-const boardQuestionTag = " [pending question; notes "
+const (
+	boardQuestionTag = " [pending question; notes "
+	boardRunTag      = " [reported command; notes "
+)
+
+func hasBoardReportTag(s string) bool {
+	return strings.Contains(s, boardQuestionTag) || strings.Contains(s, boardRunTag)
+}
 
 const unclearRun = "RUN identity or sibling wait unclear; result reporting unavailable"
 
@@ -102,7 +109,10 @@ func parseBoardRun(notes string, lines []string) boardRun {
 		if i == run || isClassLine(l) || isNonAnswerHousekeepingNote(l) {
 			continue
 		}
-		if asks(l) || isExplicitQuestionDirective(l) {
+		// A labelled explanation may discuss options or questions without
+		// opening another wait. Only give the adjacent reason this exception.
+		labelledReason := i == run+1 && strings.HasPrefix(strings.ToLower(l), "why:")
+		if (!labelledReason && asks(l)) || isExplicitQuestionDirective(l) {
 			return unclear
 		}
 		if i == run+1 {
@@ -128,17 +138,21 @@ func parseBoardRun(notes string, lines []string) boardRun {
 	return r
 }
 
-// A paired RAN is still the ordinary command receipt. Its suffix identifies
-// the pre-report notes whose *existing* question it leaves pending. Never
-// append another QUESTION (which would re-ask it), reinterpret old unscoped
-// RAN lines, or skip any subsequent answer boundary.
-func (r boardRun) questionSuffix() string { return boardQuestionTag + r.snapshot + "]" }
+// Bind every Board receipt to the notes shown. A report that was standalone
+// at selection time must not clear a sibling appended before the receipt.
+func (r boardRun) reportSuffix() string {
+	tag := boardRunTag
+	if r.question != nil {
+		tag = boardQuestionTag
+	}
+	return tag + r.snapshot + "]"
+}
 
 // For obligations, a scoped RAN can only end the exact command window it
 // names. If another writer appended a sibling before the RAN, keep both
 // commands held. Ordinary legacy answer boundaries keep their old meaning.
 func legacyRunWindow(notes string) ([]string, bool) {
-	if !strings.Contains(notes, boardQuestionTag) {
+	if !hasBoardReportTag(notes) {
 		return linesAfterAnswer(noteLines(notes)), false
 	}
 	lines := strings.Split(notes, "\n")
@@ -148,27 +162,31 @@ func legacyRunWindow(notes string) ([]string, bool) {
 		if !isAnswerBoundaryLine(l) {
 			continue
 		}
-		scoped := strings.HasPrefix(l, "RAN:") && strings.Contains(l, boardQuestionTag)
-		if scoped && !matchesPairedReport(strings.Join(lines[:i], "\n"), l) {
-			uncertain = true
-			continue
+		if strings.HasPrefix(l, "RAN:") && hasBoardReportTag(l) {
+			run, ok := matchBoardReport(strings.Join(lines[:i], "\n"), l)
+			if !ok {
+				uncertain = true
+				continue
+			}
+			// A valid standalone report carries no hold into a later request.
+			return noteLines(strings.Join(lines[i+1:], "\n")), uncertain || run.question != nil
 		}
-		return noteLines(strings.Join(lines[i+1:], "\n")), scoped || uncertain
+		return noteLines(strings.Join(lines[i+1:], "\n")), uncertain
 	}
 	return noteLines(notes), uncertain
 }
 
-func matchesPairedReport(before, line string) bool {
+func matchBoardReport(before, line string) (boardRun, bool) {
 	r := parseBoardRun(before, linesAfterAnswer(noteLines(before)))
-	if r.question == nil {
-		return false
+	if r.command == "" {
+		return boardRun{}, false
 	}
 	result, ok := strings.CutPrefix(line, "RAN: "+r.command+" → ")
 	if !ok {
-		return false
+		return boardRun{}, false
 	}
-	result, ok = strings.CutSuffix(result, r.questionSuffix())
-	return ok && strings.TrimSpace(result) != ""
+	result, ok = strings.CutSuffix(result, r.reportSuffix())
+	return r, ok && strings.TrimSpace(result) != ""
 }
 
 func boardQuestionNotes(notes string) string {
@@ -185,7 +203,7 @@ func boardQuestionNotes(notes string) string {
 			break
 		}
 		before := strings.Join(lines[:i], "\n")
-		if !matchesPairedReport(before, l) {
+		if r, ok := matchBoardReport(before, l); !ok || r.question == nil {
 			break
 		}
 		// Only the question is projected. Never feed this view to the RUN guard.
@@ -204,7 +222,7 @@ func completeBoardRun(env promptEnv, id string, selected boardRunSelection, resu
 	if result == "" {
 		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": "result", "reason": "empty_ran_result"}, "RAN result is required (blank result does not default to ok)")
 	}
-	if strings.Contains(result, boardQuestionTag) {
+	if hasBoardReportTag(result) {
 		return "", fmt.Errorf("result contains a reserved Board receipt marker")
 	}
 	if strings.IndexFunc(result, unicode.IsControl) >= 0 {
@@ -241,10 +259,7 @@ func completeBoardRun(env promptEnv, id string, selected boardRunSelection, resu
 		if a != nil && !agentReady(a) {
 			return fmt.Errorf("worker is %s; reopen the row", a.Status)
 		}
-		note := "RAN: " + r.command + " → " + result
-		if r.question != nil {
-			note += r.questionSuffix()
-		}
+		note := "RAN: " + r.command + " → " + result + r.reportSuffix()
 		if err := env.note(id, note); err != nil {
 			return fmt.Errorf("noting RAN: %w", err)
 		}

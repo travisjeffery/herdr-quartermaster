@@ -246,6 +246,88 @@ func TestBoardRunPreservesExistingFreeTextView(t *testing.T) {
 	}
 }
 
+func TestBoardRunStandaloneInterleavedSibling(t *testing.T) {
+	const notes = "RUN: sample-check"
+	f, _, pe := sampleRunBoard(notes)
+	appendNote := pe.note
+	pe.note = func(id, text string) error { f.beads[0].Notes += "\nRUN: another"; return appendNote(id, text) }
+	selected := pendingBoardRun(notes).target("sample")
+	if _, err := completeBoardRun(pe, "sample", selected, "failed"); err == nil {
+		t.Fatal("resumed after an intervening append")
+	}
+	b := f.beads[0]
+	if !hasPendingRun(b.Notes) || !slices.Contains(extractPendingRunCommands(b.Notes), "another") {
+		t.Fatalf("intervening command disappeared: %q", b.Notes)
+	}
+	if _, err := completeBoardRun(pe, b.ID, selected, "failed"); err == nil || len(f.calls) != 1 || b.Status != StatusNeedsMe {
+		t.Fatalf("retry duplicated report or resumed worker: %v %v", err, f.calls)
+	}
+}
+
+func TestBoardRunStandaloneExplicitReason(t *testing.T) {
+	const reason = "Why: list the available options."
+	const notes = "RUN: sample-check\n" + reason
+	f, _, pe := sampleRunBoard(notes)
+	r := pendingBoardRun(notes)
+	if r.command != "sample-check" || r.question != nil || r.reason != reason {
+		t.Fatalf("wrong selection: %+v", r)
+	}
+	if _, err := completeBoardRun(pe, "sample", r.target("sample"), "listed"); err != nil {
+		t.Fatal(err)
+	}
+	b := f.beads[0]
+	if hasPendingRun(b.Notes) || b.Status != StatusInProgress || !slices.Contains(f.calls, "wake") {
+		t.Fatalf("standalone completion: %+v, %v", b, f.calls)
+	}
+	if next := pendingBoardRun(b.Notes + "\nRUN: another"); next.command != "another" {
+		t.Fatalf("next distinct wait incorrectly held: %+v", next)
+	}
+}
+
+func TestBoardRunRetainedFreeTextOnMainList(t *testing.T) {
+	notes := exampleRun + "\nAdditional detail to consider."
+	f, m, pe := sampleRunBoard(notes)
+	q, ok := parseFreeTextNeedsMeQuestion(notes)
+	if !ok {
+		t.Fatal("expected free-text fixture")
+	}
+	if _, err := completeBoardRun(pe, "sample", pendingBoardRun(notes).target("sample"), "failed"); err != nil {
+		t.Fatal(err)
+	}
+	f.agents = []Agent{{Name: "sample", Status: "idle", Kind: "pi"}}
+	m = newBoard(Config{}, m.env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents)}, func() time.Time { return t0 })
+	selectBead(t, m, "sample")
+	r := m.sel()
+	if r.agent == nil {
+		t.Fatal("missing idle worker")
+	}
+	if detail := strings.Join(texts(detailLines(*r, nil, 80)), "\n"); !strings.Contains(detail, "A opens the free-text question") {
+		t.Errorf("detail lost the retained action: %q", detail)
+	}
+	var preview strings.Builder
+	for _, l := range m.decisionPreviewLines(*r, 80) {
+		preview.WriteString(l.text)
+		preview.WriteByte('\n')
+	}
+	if !strings.Contains(preview.String(), q.Summary()) {
+		t.Errorf("wide preview lost the retained question: %q", preview.String())
+	}
+	press(t, m, "A", "r")
+	if m.ask != nil || m.ans == nil || m.ans.kind != answerKindNeedsMe || m.ans.question.Hash != q.Hash {
+		t.Fatalf("opened direct reply instead of retained question: %+v %+v", m.ans, m.ask)
+	}
+	m.env.answerNeedsMe = func(id, choice, text, expect string) (string, error) {
+		return answerNeedsMeText(pe, id, choice, text, expect, "board", boardQuestionNotes)
+	}
+	press(t, m, "t")
+	typeKeys(t, m, "inspect later\r")
+	f.beads[0].Notes += "\nQUESTION: Different choice?"
+	press(t, m, "y")
+	if len(f.calls) != 1 || !strings.Contains(m.status, "question changed") {
+		t.Fatalf("stale answer was not hash-checked: %q %v", m.status, f.calls)
+	}
+}
+
 func TestBoardScopedResultCannotClearSibling(t *testing.T) {
 	f, _, pe := sampleRunBoard(exampleRun)
 	r := pendingBoardRun(exampleRun)

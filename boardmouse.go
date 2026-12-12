@@ -649,7 +649,8 @@ func (m *board) decisionPreviewLines(r boardRow, w int) []previewLine {
 		add("", "")
 		return out
 	}
-	if q, ok := parseNeedsMeQuestion(boardQuestionNotes(notes)); ok {
+	notes = boardQuestionNotes(notes)
+	if q, ok := parseNeedsMeQuestion(notes); ok {
 		hdr := "Open Question"
 		var meta []string
 		if q.ClassN >= 0 {
@@ -723,9 +724,9 @@ func (m *board) decisionPreviewLines(r boardRow, w int) []previewLine {
 		return out
 	}
 	if q, ok := parseFreeTextNeedsMeQuestion(notes); ok {
-		hdr := "Open Question (free text · t answer · A full · z snooze)"
+		hdr := "Open Question (free text · A opens form · t in form · z snooze)"
 		if q.ClassN >= 0 {
-			hdr = fmt.Sprintf("Open Question (C%d · free text · t answer · A full)", q.ClassN)
+			hdr = fmt.Sprintf("Open Question (C%d · free text · A opens form · t in form)", q.ClassN)
 		}
 		add(ansiYellow+ansiBold, hdr)
 		if pa != nil {
