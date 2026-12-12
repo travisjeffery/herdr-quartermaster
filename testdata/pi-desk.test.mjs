@@ -20,11 +20,11 @@ async function until(fn, tries = 500) { for (let i = 0; i < tries; i++) { if (fn
 const fastOpts = { quietWindowMs: 60, pollMs: 15, preflightTimeoutMs: 1000, flightGraceMs: 120 };
 const cursor = (n) => String(1700000000000000000n + BigInt(n));
 
-function fixture({ channel = deskChannel, root = mkdtempSync(path.join(tmpdir(), "qm-desk-")), seed = [] } = {}) {
+function fixture({ channel = deskChannel, root = mkdtempSync(path.join(tmpdir(), "qm-desk-")), seed = [], refs = () => 'delegation_done "dlg-fixture"' } = {}) {
   const sock = path.join(root, "desk-inbox.sock"), session = path.join(root, "session");
-  writeFileSync(session, seed.map((e) => JSON.stringify(e) + "\n").join(""), { mode: 0o600 });
+  writeFileSync(session, seed.map((e) => `${JSON.stringify(e)}\n`).join(""), { mode: 0o600 });
   const entries = [...seed];
-  const handlers = new Map(), messages = [], statuses = new Map();
+  const handlers = new Map(), messages = [], statuses = new Map(), reads = [];
   let terminal;
   const model = { text: "", idle: true, pending: false, overlay: false, hold: false };
   const editor = { getText: () => model.text };
@@ -39,6 +39,7 @@ function fixture({ channel = deskChannel, root = mkdtempSync(path.join(tmpdir(),
       setStatus: (key, value) => { statuses.set(key, value); },
       setWidget: (_, factory) => factory?.({ getFocusedComponent: () => editor, hasOverlay: () => model.overlay }),
       onTerminalInput: (fn) => { terminal = fn; return () => { terminal = undefined; }; },
+      notify: () => {},
       setEditorText: () => assert.fail("editor write"),
       pasteToEditor: () => assert.fail("paste"),
     },
@@ -46,17 +47,22 @@ function fixture({ channel = deskChannel, root = mkdtempSync(path.join(tmpdir(),
   const pi = {
     on: (name, fn) => { const list = handlers.get(name) || []; list.push(fn); handlers.set(name, list); return () => list.splice(list.indexOf(fn), 1); },
     getCommands: () => [],
+    exec: async (_, args) => {
+      assert.deepEqual(args.slice(0, 2), ["desk", "handoff"], "only the read-only projection");
+      reads.push(args);
+      return { code: 0, stdout: await refs(args) };
+    },
     sendUserMessage: () => assert.fail("human message"),
     sendMessage: (m, opts) => {
       messages.push({ m, opts });
       if (!model.hold) persist(m);
     },
   };
-  function persist(m) { const entry = { type: "custom_message", ...m }; entries.push(entry); appendFileSync(session, JSON.stringify(entry) + "\n"); }
+  function persist(m) { const entry = { type: "custom_message", ...m }; entries.push(entry); appendFileSync(session, `${JSON.stringify(entry)}\n`); }
   const inbox = coordinatorInbox(pi, ctx, sock, (e) => e === editor, { ...fastOpts, channel });
   const emit = (event, payload = {}) => [...(handlers.get(event) || [])].map((h) => h(payload, ctx));
   return {
-    sock, session, entries, messages, model, statuses, emit,
+    sock, session, entries, messages, model, statuses, reads, emit,
     close: inbox.close,
     type: (text) => { terminal?.(text); model.text = text; },
     submit: (text) => { terminal?.(text); model.text = text; terminal?.("\r"); model.text = ""; },
@@ -64,28 +70,30 @@ function fixture({ channel = deskChannel, root = mkdtempSync(path.join(tmpdir(),
 }
 
 async function call(f, req) {
-  await until(() => existsSync(f.sock + ".token"));
-  const token = readFileSync(f.sock + ".token", "utf8");
+  const tokenFile = `${f.sock}.token`;
+  await until(() => existsSync(tokenFile));
+  const token = readFileSync(tokenFile, "utf8");
   return new Promise((resolve, reject) => {
     const conn = net.createConnection(f.sock); let data = "";
     conn.on("error", reject);
-    conn.on("connect", () => conn.write(JSON.stringify({ token, session: f.session, ...req }) + "\n"));
+    conn.on("connect", () => conn.write(`${JSON.stringify({ token, session: f.session, ...req })}\n`));
     conn.on("data", (chunk) => { data += chunk; });
     conn.on("end", () => resolve(JSON.parse(data)));
   });
 }
 
 describe("desk inbox channel", { concurrency: true }, () => {
-  test("wakes once under quartermaster.desk with the desk notice and a durable receipt", async () => {
+  test("renders a nonempty delta once with a durable receipt and no model turn", async () => {
     const f = fixture();
     try {
       assert.equal((await call(f, { op: "inbox", through: cursor(1) })).ok, true);
       await until(() => f.messages.length === 1);
       const { m, opts } = f.messages[0];
       assert.equal(m.customType, "quartermaster.desk");
-      assert.equal(m.content, deskChannel.notice);
+      assert.match(m.content, /approves nothing.*\n.*dlg-fixture/);
+      assert.deepEqual(f.reads, [["desk", "handoff", "--since", "0", "--through", cursor(1)]]);
       assert.deepEqual(m.details, { session: f.session, through: cursor(1) });
-      assert.equal(opts.triggerTurn, true);
+      assert.equal(opts.triggerTurn, false);
       assert.equal(opts.deliverAs, "followUp");
       const receipts = readFileSync(f.session, "utf8").split("\n").filter(Boolean).map(JSON.parse)
         .filter((e) => e.type === "custom_message" && e.customType === "quartermaster.desk");
@@ -144,6 +152,55 @@ describe("desk inbox channel", { concurrency: true }, () => {
       f.emit("agent_settled");
       await until(() => f.messages.length === 1);
       assert.equal(f.messages[0].m.customType, "quartermaster.desk");
+    } finally { f.close(); }
+  });
+
+  test("an archived delta behind a draft is silent; the next user turn reconciles from live state", async () => {
+    let live = 'delegation_done "dlg-fixture"';
+    const f = fixture({ refs: () => live });
+    try {
+      f.type("my draft");
+      await call(f, { op: "inbox", through: cursor(4) });
+      assert.deepEqual(f.emit("session_before_switch", { reason: "new" }), [{ cancel: true }]);
+      assert.equal(f.model.text, "my draft");
+      live = ""; // operator acked on another surface before the queued wake rendered
+      f.type("");
+      await until(() => f.reads.length > 0);
+      assert.equal((await call(f, { op: "inbox_status" })).queued, false);
+      assert.equal(f.messages.length, 0);
+      assert.equal((await call(f, { op: "inbox_status" })).ack, "");
+      live = 'decision_needed "new-instance"';
+      await Promise.all(f.emit("before_agent_start", { messageType: "user" }));
+      const operator = { role: "user", content: "What is waiting?" };
+      const receipt = { role: "custom", customType: "quartermaster.desk", content: "stale-instance" };
+      const [{ messages }] = f.emit("context", { messages: [receipt, operator] });
+      assert.deepEqual(messages.at(-1), operator);
+      assert.match(messages[0].content, /new-instance/);
+      assert.doesNotMatch(JSON.stringify(messages), /stale-instance/);
+    } finally { f.close(); }
+  });
+
+  test("fresh rotation refuses committed input, streaming and an open prompt, not a settled editor", async () => {
+    const f = fixture();
+    const rotate = () => f.emit("session_before_switch", { reason: "new" })[0];
+    try {
+      f.submit("in preflight");
+      await pause(0);
+      assert.deepEqual(rotate(), { cancel: true });
+      f.model.idle = false;
+      f.emit("agent_start");
+      assert.deepEqual(rotate(), { cancel: true });
+      assert.deepEqual(f.emit("agent_before_settle", { entries: [] }), [undefined]);
+      f.model.idle = true; f.emit("agent_settled");
+      f.model.pending = true;
+      assert.deepEqual(rotate(), { cancel: true });
+      f.model.pending = false;
+      f.emit("ui_prompt_start");
+      assert.deepEqual(rotate(), { cancel: true });
+      f.emit("ui_prompt_end");
+      assert.equal(rotate(), undefined);
+      assert.deepEqual(f.reads, []);
+      assert.deepEqual(f.messages, []);
     } finally { f.close(); }
   });
 
