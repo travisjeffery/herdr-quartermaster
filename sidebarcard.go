@@ -26,7 +26,11 @@ func sidebarTitle(t Thread) string {
 		title = t.Bead.ID
 	}
 	if suffix := prRepoSuffix(t); suffix != "" {
-		title += " · " + suffix
+		// Reserve the suffix's room before truncating the combined
+		// line, so a long repo name never pushes the PR number off
+		// the end of the card.
+		room := sidebarTitleMax + 24 - len([]rune(" · "+suffix)) - 1 // -1 for cardLine's ellipsis
+		title = cardLine(title, max(room, 8)) + " · " + suffix
 	}
 	return cardLine(title, sidebarTitleMax+24)
 }

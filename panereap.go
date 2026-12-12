@@ -25,10 +25,15 @@ const paneReapGrace = 10 * time.Minute
 
 // paneReapMark records when a bead's pane became reap-eligible and why.
 // Marks persist in the ticker state so the grace period survives a
-// ticker restart.
+// ticker restart. Pane and Host bind the grace to the pane that earned
+// it: a replacement pane appearing under the same agent name starts a
+// fresh grace instead of inheriting the old pane's eligibility. They
+// are empty until the planner first sees the pane.
 type paneReapMark struct {
 	Since  time.Time `json:"since"`
 	Reason string    `json:"reason"` // "closed", "merged" or "role done"
+	Pane   string    `json:"pane,omitempty"`
+	Host   string    `json:"host,omitempty"`
 }
 
 type paneReapAction struct {
@@ -40,12 +45,15 @@ type paneReapAction struct {
 
 // planPaneReaps decides which marked panes to close now. It returns the
 // close actions plus the marks to keep: a mark is kept while the grace
-// period runs, the pane is focused, or the agent is still finishing a
-// turn, and dropped when its agent has no closable pane. An agent
-// missing from one pass's listing keeps its mark through the grace
-// window, so a discovery gap on the departure pass cannot leak the
-// pane; only a pane still unseen after the grace counts as gone.
-func planPaneReaps(marks map[string]paneReapMark, agents map[string]Agent, protected map[string]bool, now time.Time, grace time.Duration) ([]paneReapAction, map[string]paneReapMark) {
+// period runs, the pane is focused, or the agent is not affirmatively
+// at rest, and dropped when its agent has no closable pane. Only an
+// idle or done agent is at rest: working, blocked, waiting, unknown and
+// empty statuses all keep the pane, because none of them prove the
+// work finished. An agent missing from the listing keeps its mark
+// unless the listing is complete and the grace has passed, so one
+// incomplete discovery cannot drop a mark for a pane that may still
+// exist; only a complete listing past the grace proves it gone.
+func planPaneReaps(marks map[string]paneReapMark, agents map[string]Agent, protected map[string]bool, complete bool, now time.Time, grace time.Duration) ([]paneReapAction, map[string]paneReapMark) {
 	keep := map[string]paneReapMark{}
 	var actions []paneReapAction
 	for id, mark := range marks {
@@ -55,7 +63,7 @@ func planPaneReaps(marks map[string]paneReapMark, agents map[string]Agent, prote
 		}
 		a, ok := agents[name]
 		if !ok {
-			if now.Sub(mark.Since) < grace {
+			if !complete || now.Sub(mark.Since) < grace {
 				keep[id] = mark
 			}
 			continue
@@ -64,18 +72,30 @@ func planPaneReaps(marks map[string]paneReapMark, agents map[string]Agent, prote
 			continue // no terminal pane to close
 		}
 		switch {
+		case mark.Pane != "" && (mark.Pane != a.PaneID || mark.Host != a.Host):
+			// A replacement pane under the same name has not earned
+			// the old pane's grace; start its own from now.
+			keep[id] = paneReapMark{Since: now, Reason: mark.Reason, Pane: a.PaneID, Host: a.Host}
 		case a.Focused:
-			keep[id] = mark // never close the pane the operator is looking at
-		case a.Status == "working" || a.Status == "blocked":
-			keep[id] = mark // still finishing; re-check next pass
+			keep[id] = bindMark(mark, a) // never close the pane the operator is looking at
+		case !agentReady(&a):
+			keep[id] = bindMark(mark, a) // not proven finished; re-check next pass
 		case now.Sub(mark.Since) < grace:
-			keep[id] = mark
+			keep[id] = bindMark(mark, a)
 		default:
 			actions = append(actions, paneReapAction{Bead: id, Pane: a.PaneID, Host: a.Host, Reason: mark.Reason})
 		}
 	}
 	sort.Slice(actions, func(i, j int) bool { return actions[i].Bead < actions[j].Bead })
 	return actions, keep
+}
+
+// bindMark records the pane identity a mark's grace belongs to, once
+// the planner has seen the pane.
+func bindMark(mark paneReapMark, a Agent) paneReapMark {
+	mark.Pane = a.PaneID
+	mark.Host = a.Host
+	return mark
 }
 
 // graceStart anchors the grace period at first observation: the later
@@ -114,52 +134,109 @@ func closedReapMark(b Bead, prev Snapshot, now time.Time) (paneReapMark, bool) {
 // survive idle gaps between turns. Rolling-out threads likewise keep
 // their pane until the bead closes.
 func mergedReapMark(t Thread, now time.Time) (paneReapMark, bool) {
+	// A thread waiting on a human is not finished, even with a merged
+	// PR: the answer may send the worker back to work in this pane.
+	if t.Bead.Status == StatusNeedsMe || t.derived().group() == GroupNeedsYou {
+		return paneReapMark{}, false
+	}
 	if t.derived().RollingOut || t.OpenChildren > 0 {
 		return paneReapMark{}, false
 	}
 	if t.PR != nil && t.PR.State == "OPEN" {
 		return paneReapMark{}, false
 	}
-	for _, pr := range t.Merged {
-		return paneReapMark{Since: graceStart(pr.MergedAt, now), Reason: "merged"}, true
+	var mark paneReapMark
+	switch {
+	case len(t.Merged) > 0:
+		mark = paneReapMark{Since: graceStart(t.Merged[0].MergedAt, now), Reason: "merged"}
+	case t.PR != nil && t.PR.State == "MERGED":
+		mark = paneReapMark{Since: graceStart(t.PR.MergedAt, now), Reason: "merged"}
+	default:
+		return paneReapMark{}, false
 	}
-	if t.PR != nil && t.PR.State == "MERGED" {
-		return paneReapMark{Since: graceStart(t.PR.MergedAt, now), Reason: "merged"}, true
+	if t.Agent != nil && t.Agent.PaneID != "" {
+		mark = bindMark(mark, *t.Agent)
 	}
-	return paneReapMark{}, false
+	return mark, true
 }
 
 // reapPanes refreshes reap marks from this pass's threads, then closes
 // every pane the planner releases. A live thread whose PR has not
 // merged clears its mark, so a bead that resumes work is never reaped
-// from stale eligibility.
-func (t Ticker) reapPanes(st *TickerState, threads []Thread, agents map[string]Agent, now time.Time) {
+// from stale eligibility; a thread this same pass just prompted clears
+// its mark too, because the prompt starts a new turn in its pane.
+//
+// The planner works from the pass's agent listing, which is taken
+// before prompts and other slow work, so it can be stale by close time:
+// the operator may have focused the pane, or the worker may have
+// started a turn. Herdr's pane close has no conditional form, so every
+// released pane is re-checked against a fresh listing immediately
+// before closing (reapGuard) and kept whenever the fresh state does
+// not prove the same pane, unfocused and at rest.
+func (t Ticker) reapPanes(st *TickerState, threads []Thread, agents map[string]Agent, complete bool, prompted map[string]bool, now time.Time) {
 	if st.PaneReaps == nil {
 		st.PaneReaps = map[string]paneReapMark{}
 	}
 	for _, th := range threads {
 		id := th.Bead.ID
 		mark, ok := mergedReapMark(th, now)
-		if !ok {
+		if !ok || prompted[id] {
 			delete(st.PaneReaps, id)
 			continue
 		}
-		if prev, seen := st.PaneReaps[id]; seen && prev.Since.Before(mark.Since) {
+		// Keep the earlier grace start only for the same pane: a mark
+		// bound to a different pane belongs to a pane that is gone,
+		// and its replacement earns a full grace of its own.
+		if prev, seen := st.PaneReaps[id]; seen && prev.Since.Before(mark.Since) &&
+			(prev.Pane == "" || mark.Pane == "" || (prev.Pane == mark.Pane && prev.Host == mark.Host)) {
 			mark.Since = prev.Since
+			if mark.Pane == "" {
+				mark.Pane, mark.Host = prev.Pane, prev.Host
+			}
 		}
 		st.PaneReaps[id] = mark
 	}
 	protected := map[string]bool{t.cfg.CoordinatorName: true, t.cfg.deskName(): true}
-	actions, keep := planPaneReaps(st.PaneReaps, agents, protected, now, paneReapGrace)
+	actions, keep := planPaneReaps(st.PaneReaps, agents, protected, complete, now, paneReapGrace)
+	marks := st.PaneReaps
 	st.PaneReaps = keep
 	for _, act := range actions {
+		if !t.reapGuard(act) {
+			// Fresh state does not prove this exact pane is still
+			// finished; keep the mark and let a later pass decide.
+			st.PaneReaps[act.Bead] = marks[act.Bead]
+			continue
+		}
 		if err := t.closeReapedPane(act); err != nil {
 			t.log.Printf("reap pane %s (%s): %v", act.Bead, act.Reason, err)
-			st.PaneReaps[act.Bead] = paneReapMark{Since: now.Add(-paneReapGrace), Reason: act.Reason}
+			st.PaneReaps[act.Bead] = marks[act.Bead]
 			continue
 		}
 		t.log.Printf("reaped finished pane for %s (%s); worktree and session logs kept", act.Bead, act.Reason)
 	}
+}
+
+// reapGuard re-reads the agent listing immediately before a close and
+// reports whether it still shows the action's exact pane, on the same
+// host, unfocused and affirmatively at rest. Any doubt — a listing
+// error, an incomplete listing, a missing or different pane, focus, or
+// a status short of idle/done — fails closed and the pane survives.
+func (t Ticker) reapGuard(act paneReapAction) bool {
+	observe := t.paneReapObserve
+	if observe == nil {
+		observe = t.herdr.observedAgents
+	}
+	fresh, complete, err := observe()
+	if err != nil || !complete {
+		return false
+	}
+	for _, a := range fresh {
+		if a.Name != agentName(act.Bead) || a.PaneID != act.Pane || a.Host != act.Host {
+			continue
+		}
+		return a.Backend != rpcBackend && !a.Focused && agentReady(&a)
+	}
+	return false
 }
 
 func (t Ticker) closeReapedPane(act paneReapAction) error {

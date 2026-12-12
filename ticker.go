@@ -277,30 +277,31 @@ func (s *tickerStateStore) save(st TickerState) (wroteState bool, err error) {
 }
 
 type Ticker struct {
-	cfg            Config
-	herdr          Herdr
-	beads          Beads
-	gh             GH
-	log            *log.Logger
-	side           *sidebar
-	watchEnv       *WatchEnv
-	jobEnv         *JobEnv
-	scheduleEnv    *ScheduleEnv
-	scheduleGate   *scheduleTickerGate
-	orphanEnv      *orphanFinishEnv
-	blockerEnv     *blockerWakeEnv
-	ciRerunEnv     *ciRerunEnv
-	councilEnv     *councilEnv
-	inboxRunnerEnv *inboxRunnerEnv
-	inboxRunnerCtx context.Context
-	inboxRunnerWG  *sync.WaitGroup
-	notifyEnv      *notifyEnv
-	notifyCtx      context.Context
-	notifyWG       *sync.WaitGroup
-	execEnv        *coordinatorExecWatchEnv
-	linearPoll     func([]string) (map[string]linearIssue, error)
-	paneReapClose  func(host, pane string) error
-	now            func() time.Time
+	cfg             Config
+	herdr           Herdr
+	beads           Beads
+	gh              GH
+	log             *log.Logger
+	side            *sidebar
+	watchEnv        *WatchEnv
+	jobEnv          *JobEnv
+	scheduleEnv     *ScheduleEnv
+	scheduleGate    *scheduleTickerGate
+	orphanEnv       *orphanFinishEnv
+	blockerEnv      *blockerWakeEnv
+	ciRerunEnv      *ciRerunEnv
+	councilEnv      *councilEnv
+	inboxRunnerEnv  *inboxRunnerEnv
+	inboxRunnerCtx  context.Context
+	inboxRunnerWG   *sync.WaitGroup
+	notifyEnv       *notifyEnv
+	notifyCtx       context.Context
+	notifyWG        *sync.WaitGroup
+	execEnv         *coordinatorExecWatchEnv
+	linearPoll      func([]string) (map[string]linearIssue, error)
+	paneReapClose   func(host, pane string) error
+	paneReapObserve func() ([]Agent, bool, error)
+	now             func() time.Time
 }
 
 func (t Ticker) clock() time.Time {
@@ -1159,7 +1160,7 @@ func (t Ticker) once(st *TickerState) error {
 		}
 		t.leftActive(st, id, prev, agents, now)
 	}
-	t.reapPanes(st, threads, agents, now)
+	t.reapPanes(st, threads, agents, agentsComplete, promptedThisTick, now)
 	if verifyDue(t.cfg, *st, now) {
 		t.verifyWithHealth(st, now)
 	}
@@ -1438,7 +1439,12 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 	// Mark for reaping even when this pass did not list the agent: the
 	// planner keeps the mark through the grace window so a discovery
 	// gap on the departure pass cannot leak the finished pane.
+	reapPending := false
 	if mark, ok := closedReapMark(b, prev, now); ok {
+		if hasAgent && a.PaneID != "" {
+			mark = bindMark(mark, a)
+			reapPending = a.Backend != rpcBackend
+		}
 		if st.PaneReaps == nil {
 			st.PaneReaps = map[string]paneReapMark{}
 		}
@@ -1460,6 +1466,14 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 			wt, _, werr := linkedWorktree(t.cfg, t.herdr, b)
 			if lvl, _ := t.cfg.beadLevel(b, autonomyStopped()); werr == nil && wt == nil {
 				summary += "; its worktree is already removed"
+			} else if reapPending || (hasAgent && a.Focused) {
+				// The finished pane is still inside its reap grace (or
+				// the operator is looking at it): resolving now would
+				// remove the workspace and worktree out from under it,
+				// bypassing the grace and focus guards. The reaper
+				// closes only the pane and preserves the worktree, so
+				// leave removal to an explicit resolve.
+				summary += fmt.Sprintf("; its pane closes after the reap grace; run `quartermaster resolve %s` to remove its worktree", id)
 			} else if lvl >= classHousekeeping && prev.PRState == "MERGED" && (!hasAgent || agentReady(&a)) {
 				if res, err := resolve(t.cfg, t.herdr, id, false); err != nil {
 					summary += "; auto-resolve failed: " + err.Error()

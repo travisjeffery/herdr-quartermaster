@@ -24,6 +24,21 @@ func TestSidebarTitleConciseWithPRAndRepo(t *testing.T) {
 	}
 }
 
+func TestSidebarTitleLongRepoKeepsPRNumber(t *testing.T) {
+	b := bead(StatusInProgress)
+	b.Title = "Fix the login redirect loop on expired sessions everywhere"
+	pr := openPR()
+	pr.URL = "https://github.com/example/a-very-long-repository-name/pull/128"
+	pr.Number = 128
+	got := sidebarTitle(thread(b, agent("working", 1), pr))
+	if !strings.HasSuffix(got, "· a-very-long-repository-name#128") {
+		t.Errorf("sidebarTitle = %q, want the PR suffix to survive truncation", got)
+	}
+	if len([]rune(got)) > sidebarTitleMax+24+1 { // +1 for the ellipsis rune
+		t.Errorf("sidebarTitle too long: %q", got)
+	}
+}
+
 func TestSidebarTitleRepoLabelAndBarePR(t *testing.T) {
 	b := bead(StatusInProgress)
 	b.Labels = []string{"repo:api"}
