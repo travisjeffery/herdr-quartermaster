@@ -754,8 +754,14 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 		s.refuse(w, http.StatusBadRequest, "", "could not read approval form: "+err.Error())
 		return
 	}
+	secret, serr := s.currentTapSecret()
+	if serr != nil {
+		s.logf("tap: secret check failed: %v", serr)
+		s.refuse(w, http.StatusForbidden, "", "tap secret is unavailable or revoked")
+		return
+	}
 	token := strings.TrimSpace(r.FormValue("token"))
-	claims, err := parsePlanTapToken(s.secret, token, now)
+	claims, err := parsePlanTapToken(secret, token, now)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errTapExpired) {
@@ -775,6 +781,11 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	}
 	if !strings.EqualFold(claims.Device, ident.Device) {
 		s.refuse(w, http.StatusForbidden, p.Bead, fmt.Sprintf("approval token was minted for device %s, not %s", claims.Device, ident.Device))
+		return
+	}
+	// Re-apply live revocation before spending the nonce (see answer).
+	if reason, ok := s.recheckLiveTapDevice(ident.Device); !ok {
+		s.refuse(w, http.StatusForbidden, p.Bead, reason)
 		return
 	}
 	s.mu.Lock()
@@ -961,8 +972,14 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 		s.refuse(w, http.StatusBadRequest, "", "could not read proposal form: "+err.Error())
 		return
 	}
+	secret, serr := s.currentTapSecret()
+	if serr != nil {
+		s.logf("tap: secret check failed: %v", serr)
+		s.refuse(w, http.StatusForbidden, "", "tap secret is unavailable or revoked")
+		return
+	}
 	token := strings.TrimSpace(r.PostFormValue("token"))
-	claims, err := parseDistillTapToken(s.secret, token, now)
+	claims, err := parseDistillTapToken(secret, token, now)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errTapExpired) {
@@ -982,6 +999,11 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 	reason := strings.TrimSpace(r.PostFormValue("reason"))
 	if action == "dismiss" && utf8.RuneCountInString(reason) > distillMaxReasonRunes {
 		s.refuse(w, http.StatusBadRequest, "", fmt.Sprintf("dismiss reason exceeds %d characters (token was not spent)", distillMaxReasonRunes))
+		return
+	}
+	// Re-apply live revocation before spending the nonce (see answer).
+	if why, ok := s.recheckLiveTapDevice(ident.Device); !ok {
+		s.refuse(w, http.StatusForbidden, "", why)
 		return
 	}
 

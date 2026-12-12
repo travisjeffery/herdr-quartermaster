@@ -804,13 +804,23 @@ func (s *tapServer) authenticatePeer(r *http.Request, devices []string, enforceS
 }
 
 // authenticate checks the fail-closed Tailnet identity boundary shared by
-// every tap and Web Inbox route: tailnet source IP, code-level FC-2 self-host
-// exclusion, successful `tailscale whois`, and explicit membership in [tap] devices.
+// every tap and Web Inbox route: tailnet source IP, the live [tap] policy and
+// signing secret (liveTapGate, shared with /v1 so device removal, a disabled
+// [tap] section or a rotated secret revokes legacy routes at once, not at
+// restart), code-level FC-2 self-host exclusion, successful `tailscale
+// whois`, and explicit membership in the live device list. It runs before
+// any handler inspects an opaque token or loads decision-specific data, so
+// an unauthenticated refusal discloses nothing about either.
 func (s *tapServer) authenticate(r *http.Request) (tapIdentity, string, bool) {
-	s.policyMu.RLock()
-	devices := append([]string(nil), s.cfg.Devices...)
-	s.policyMu.RUnlock()
-	return s.authenticatePeer(r, devices, true, false)
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || !isTailnetIP(net.ParseIP(host)) {
+		return tapIdentity{}, "the tap did not come over the tailnet", false
+	}
+	tapCfg, reason, ok := s.liveTapGate()
+	if !ok {
+		return tapIdentity{}, reason, false
+	}
+	return s.authenticatePeer(r, tapCfg.Devices, true, false)
 }
 
 func (s *tapServer) journalRefusal(bead, reason string) {
@@ -854,18 +864,28 @@ func (s *tapServer) requireAuth(w http.ResponseWriter, r *http.Request, bead str
 }
 
 func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
+	// Authenticate before inspecting the opaque token: an unauthorized,
+	// off-tailnet or self-host peer gets the same non-disclosing refusal
+	// whether the token is valid, forged or expired, and no bead from an
+	// unverified token reaches the response or the journal.
+	ident, ok := s.requireAuth(w, r, "", false)
+	if !ok {
+		return
+	}
+	secret, err := s.currentTapSecret()
+	if err != nil {
+		s.logf("tap: secret check failed: %v", err)
+		s.refuse(w, http.StatusForbidden, "", "tap secret is unavailable or revoked")
+		return
+	}
 	token := strings.TrimPrefix(r.URL.Path, "/tap/")
-	claims, err := parseTapToken(s.secret, token, s.now())
+	claims, err := parseTapToken(secret, token, s.now())
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errTapExpired) {
 			status = http.StatusGone
 		}
 		s.refuse(w, status, claims.Bead, err.Error())
-		return
-	}
-	ident, ok := s.requireAuth(w, r, claims.Bead, false)
-	if !ok {
 		return
 	}
 	switch r.Method {
@@ -1056,6 +1076,14 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 			return
 		}
 		s.refuse(w, http.StatusServiceUnavailable, c.Bead, "legacy HTML tap answers are disabled under authoritative_v2; use single-authority ApplyWait ingress")
+		return
+	}
+
+	// Re-apply live revocation at the side-effect boundary: a device,
+	// policy or secret revoked since this request authenticated (or since
+	// the confirm page was shown) spends nothing.
+	if reason, ok := s.recheckLiveTapDevice(ident.Device); !ok {
+		s.refuse(w, http.StatusForbidden, c.Bead, reason)
 		return
 	}
 

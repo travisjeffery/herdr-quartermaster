@@ -166,21 +166,74 @@ func (s *tapServer) currentTapConfig() (TapConfig, error) {
 	return cfg, nil
 }
 
+// currentTapSecret is the shared selector for the signing secret a request
+// may verify or mint with: the secret this server loaded, but only while the
+// on-disk <state>/tap/secret still exists and matches it. Deleting or
+// rotating that file therefore revokes every route immediately — the legacy
+// token handlers and /v1 alike — instead of at the next restart.
+// A missing, unreadable, too-short or mismatched secret fails closed. The
+// loaded bytes are returned; the disk copy is never handed out beyond the
+// equality check.
+func (s *tapServer) currentTapSecret() ([]byte, error) {
+	if s.secretPath == "" {
+		if len(s.secret) < 16 {
+			return nil, errors.New("tap secret is unavailable")
+		}
+		return s.secret, nil
+	}
+	disk, err := os.ReadFile(s.secretPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(disk) < 16 || len(disk) != len(s.secret) || subtle.ConstantTimeCompare(disk, s.secret) != 1 {
+		return nil, errors.New("tap secret changed")
+	}
+	return s.secret, nil
+}
+
 // checkTapSecret verifies read-only that <state>/tap/secret still exists and
 // matches the server's secret. Deleting or rotating tap/secret revokes active
 // device sessions immediately without writing any files.
 func (s *tapServer) checkTapSecret() error {
-	if len(s.secret) == 0 || s.secretPath == "" {
-		return nil
-	}
-	disk, err := os.ReadFile(s.secretPath)
+	_, err := s.currentTapSecret()
+	return err
+}
+
+// liveTapGate re-reads the current [tap] policy and verifies the current
+// signing secret, failing closed when the policy cannot be loaded, taps are
+// disabled or deviceless, or the secret is unavailable or revoked. Legacy
+// routes and /v1 share it so removing a device, disabling [tap] or rotating
+// the secret revokes both at once. The returned reason names no decision, so
+// it is safe to show (and journal) before any token is inspected.
+func (s *tapServer) liveTapGate() (TapConfig, string, bool) {
+	tapCfg, err := s.currentTapConfig()
 	if err != nil {
-		return err
+		s.logf("tap: load [tap] policy: %v", err)
+		return TapConfig{}, "approval taps policy unavailable", false
 	}
-	if len(disk) != len(s.secret) || subtle.ConstantTimeCompare(disk, s.secret) != 1 {
-		return errors.New("tap secret changed")
+	if !tapCfg.Enabled || len(tapCfg.Devices) == 0 {
+		return TapConfig{}, "approval taps are disabled", false
 	}
-	return nil
+	if err := s.checkTapSecret(); err != nil {
+		s.logf("tap: secret check failed: %v", err)
+		return TapConfig{}, "tap secret is unavailable or revoked", false
+	}
+	return tapCfg, "", true
+}
+
+// recheckLiveTapDevice re-applies liveTapGate and the device allowlist for an
+// already-identified device, without a second whois. State-changing legacy
+// POSTs run it immediately before spending a nonce so a revocation that lands
+// mid-request still fails closed with nothing spent.
+func (s *tapServer) recheckLiveTapDevice(device string) (string, bool) {
+	tapCfg, reason, ok := s.liveTapGate()
+	if !ok {
+		return reason, false
+	}
+	if !tapDeviceAllowed(tapCfg.Devices, device) {
+		return fmt.Sprintf("device %s is not allowed to tap", sanitizeDesktopLine(device, 64)), false
+	}
+	return "", true
 }
 
 func (s *tapServer) authenticateV1(r *http.Request) (tapIdentity, TapConfig, string, bool) {
@@ -188,17 +241,9 @@ func (s *tapServer) authenticateV1(r *http.Request) (tapIdentity, TapConfig, str
 	if err != nil || !isTailnetIP(net.ParseIP(host)) {
 		return tapIdentity{}, TapConfig{}, "the tap did not come over the tailnet", false
 	}
-	tapCfg, err := s.currentTapConfig()
-	if err != nil {
-		s.logf("tap: load [tap] policy: %v", err)
-		return tapIdentity{}, TapConfig{}, "approval taps policy unavailable", false
-	}
-	if !tapCfg.Enabled || len(tapCfg.Devices) == 0 {
-		return tapIdentity{}, TapConfig{}, "approval taps are disabled", false
-	}
-	if err := s.checkTapSecret(); err != nil {
-		s.logf("tap: secret check failed: %v", err)
-		return tapIdentity{}, TapConfig{}, "tap secret is unavailable or revoked", false
+	tapCfg, reason, ok := s.liveTapGate()
+	if !ok {
+		return tapIdentity{}, TapConfig{}, reason, false
 	}
 	ident, reason, ok := s.authenticatePeer(r, tapCfg.Devices, true, true)
 	if !ok {
