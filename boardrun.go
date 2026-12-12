@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode"
@@ -214,40 +213,41 @@ func boardQuestionNotes(notes string) string {
 	return notes
 }
 
-// Read the revision and wait state together from bd, then fence the update
-// inside bd's mutation transaction. Beads.Show can use an unversioned read
-// path; never synthesize a revision from its timestamp, notes, or a second
-// unchecked read. Old bd clients/stores must refuse, not fall back to SetStatus.
-func resumeReportedBoardRun(run func(...string) ([]byte, error), expected Bead) error {
-	if expected.ID == "" || expected.Status != StatusNeedsMe || hasPendingRun(expected.Notes) {
-		return fmt.Errorf("task is not a reported standalone wait")
+// Both mutations use the revision from the same read that validated their
+// preconditions. A Board-local lock cannot serialize other bd writers.
+type boardRunBD func(...string) ([]byte, error)
+type boardRunSnapshot struct {
+	Bead
+	Revision string `json:"revision"`
+}
+
+func (bd boardRunBD) snapshot(id string) (boardRunSnapshot, error) {
+	if bd == nil {
+		return boardRunSnapshot{}, fmt.Errorf("revision-guarded Board reporting unavailable")
 	}
-	raw, err := run("show", "--json", "--", expected.ID)
+	raw, err := bd("show", "--json", "--", id)
 	if err != nil {
-		return err
+		return boardRunSnapshot{}, err
 	}
-	var rows []struct {
-		ID       string `json:"id"`
-		Status   string `json:"status"`
-		Notes    string `json:"notes"`
-		Revision string `json:"revision"`
-	}
+	var rows []boardRunSnapshot
 	if err := json.Unmarshal(raw, &rows); err != nil {
-		return fmt.Errorf("read task revision: %w", err)
+		return boardRunSnapshot{}, fmt.Errorf("read task revision: %w", err)
 	}
-	if len(rows) != 1 || rows[0].ID != expected.ID || rows[0].Status != StatusNeedsMe || rows[0].Notes != expected.Notes {
-		return fmt.Errorf("task changed after reporting")
+	if len(rows) != 1 || rows[0].ID != id {
+		return boardRunSnapshot{}, fmt.Errorf("expected one matching task")
 	}
 	rev := rows[0].Revision
 	if n, err := strconv.ParseInt(rev, 10, 64); err != nil || strconv.FormatInt(n, 10) != rev {
-		return fmt.Errorf("no valid bd revision; guarded resume unavailable")
+		return boardRunSnapshot{}, fmt.Errorf("no valid bd revision; guarded write unavailable")
 	}
-	_, err = run("update", "--if-status", StatusNeedsMe, "--if-revision", rev, "--status", StatusInProgress, "--", expected.ID)
+	return rows[0], nil
+}
+
+func (bd boardRunBD) update(expected boardRunSnapshot, field, value string) error {
+	_, err := bd("update", "--if-status", StatusNeedsMe, "--if-revision", expected.Revision, field, value, "--", expected.ID)
 	return err
 }
 
-// Serialize independent Board submissions through the fresh read and append.
-// No idempotency store: the single RAN in the task history is the receipt.
 func completeBoardRun(env promptEnv, id string, selected boardRunSelection, result string) (string, error) {
 	if env.cfg.isAuthoritativeV2() {
 		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanCommandReport)
@@ -265,75 +265,67 @@ func completeBoardRun(env promptEnv, id string, selected boardRunSelection, resu
 	if id == "" || selected.id != id || selected.command == "" || selected.snapshot == "" {
 		return "", fmt.Errorf("missing selected RUN")
 	}
-	dir := filepath.Join(stateDir(), "board-run-locks")
-	var msg string
-	err := withFlock(dir, filepath.Join(dir, sha256Hex([]byte(id))+".lock"), func() error {
-		b, err := env.show(id)
-		if err != nil {
-			return err
+	backend, err := env.cfg.resolvedStoreBackend(os.Getenv)
+	if err != nil || backend != storeBackendLegacy {
+		return "", fmt.Errorf("Board RUN reporting requires legacy storage")
+	}
+	b, err := env.runBD.snapshot(id)
+	if err != nil {
+		return "", err
+	}
+	r := pendingBoardRun(b.Notes)
+	if b.ID != id || b.Status != StatusNeedsMe || selected != r.target(id) {
+		return "", fmt.Errorf("RUN changed or already reported; reopen the row")
+	}
+	host := beadHost(b.Bead)
+	if host == "" {
+		host = localHost
+	}
+	a, err := env.agent(host, agentName(id))
+	if err != nil {
+		return "", err
+	}
+	if a != nil && !agentReady(a) {
+		return "", fmt.Errorf("worker is %s; reopen the row", a.Status)
+	}
+	note := "RAN: " + r.command + " → " + result + r.reportSuffix()
+	if err := env.runBD.update(b, "--append-notes", note); err != nil {
+		return "", fmt.Errorf("RAN append not confirmed; worker not prompted: %w", err)
+	}
+	msg := "recorded RAN on " + id
+	// The legacy note and status operations are separate. Don't advance if an
+	// intervening change is visible, even though the report itself was saved.
+	live, err := env.runBD.snapshot(id)
+	if err != nil {
+		return msg, fmt.Errorf("RAN noted; rechecking task: %w", err)
+	}
+	prefix, ok := strings.CutSuffix(strings.TrimSpace(live.Notes), note)
+	if !ok || strings.TrimSpace(prefix) != strings.TrimSpace(b.Notes) || live.Status != StatusNeedsMe || hasPendingRun(live.Notes) {
+		return msg, fmt.Errorf("RAN noted; task changed, not resuming")
+	}
+	if r.question != nil {
+		msg += "; question still pending (worker not prompted)"
+		return msg, nil
+	}
+	if err := env.runBD.update(live, "--status", StatusInProgress); err != nil {
+		return msg, fmt.Errorf("RAN noted; guarded resume not confirmed, worker not prompted: %w", err)
+	}
+	msg += "; bead is in_progress"
+	host, a = questionWorker(env, live.Bead)
+	if a != nil && agentReady(a) && env.tell != nil {
+		// Status and worker delivery are separate systems. Do not deliver a
+		// now-obsolete nudge if a later wait became visible after the commit.
+		after, err := env.show(id)
+		if err != nil || after.ID != id || after.Status != StatusInProgress || after.Notes != live.Notes || beadHost(after) != beadHost(live.Bead) {
+			msg = "recorded RAN on " + id + "; guarded transition committed"
+			return msg, fmt.Errorf("task changed or unavailable after resume, worker not prompted")
 		}
-		r := pendingBoardRun(b.Notes)
-		if b.ID != id || b.Status != StatusNeedsMe || selected != r.target(id) {
-			return fmt.Errorf("RUN changed or already reported; reopen the row")
+		prompt := fmt.Sprintf("User ran the requested RUN command:\n%s\nResult: %s\nRecorded as `RAN:` on the bead and returned to in_progress. Check the current task and continue only if it still has no pending waits.", r.command, result)
+		if err := env.tell(host, a, prompt); err != nil {
+			msg += " (prompting worker failed: " + err.Error() + ")"
+		} else {
+			msg += "; prompted worker"
 		}
-		backend, err := env.cfg.resolvedStoreBackend(os.Getenv)
-		if err != nil || backend != storeBackendLegacy {
-			return fmt.Errorf("Board RUN reporting requires legacy storage")
-		}
-		host := beadHost(b)
-		if host == "" {
-			host = localHost
-		}
-		a, err := env.agent(host, agentName(id))
-		if err != nil {
-			return err
-		}
-		if a != nil && !agentReady(a) {
-			return fmt.Errorf("worker is %s; reopen the row", a.Status)
-		}
-		note := "RAN: " + r.command + " → " + result + r.reportSuffix()
-		if err := env.note(id, note); err != nil {
-			return fmt.Errorf("noting RAN: %w", err)
-		}
-		msg = "recorded RAN on " + id
-		// The legacy note and status operations are separate. Don't advance if an
-		// intervening change is visible, even though the report itself was saved.
-		live, err := env.show(id)
-		if err != nil {
-			return fmt.Errorf("RAN noted; rechecking task: %w", err)
-		}
-		prefix, ok := strings.CutSuffix(strings.TrimSpace(live.Notes), note)
-		if !ok || strings.TrimSpace(prefix) != strings.TrimSpace(b.Notes) || live.ID != id || live.Status != StatusNeedsMe {
-			return fmt.Errorf("RAN noted; task changed, not resuming")
-		}
-		if r.question != nil {
-			msg += "; question still pending (worker not prompted)"
-			return nil
-		}
-		if env.resumeReportedRun == nil {
-			return fmt.Errorf("RAN noted; guarded resume unavailable, worker not prompted")
-		}
-		if err := env.resumeReportedRun(live); err != nil {
-			return fmt.Errorf("RAN noted; guarded resume not confirmed, worker not prompted: %w", err)
-		}
-		msg += "; bead is in_progress"
-		host, a = questionWorker(env, live)
-		if a != nil && agentReady(a) && env.tell != nil {
-			// Status and worker delivery are separate systems. Do not deliver a
-			// now-obsolete nudge if a later wait became visible after the commit.
-			after, err := env.show(id)
-			if err != nil || after.ID != id || after.Status != StatusInProgress || after.Notes != live.Notes || beadHost(after) != beadHost(live) {
-				msg = "recorded RAN on " + id + "; guarded transition committed"
-				return fmt.Errorf("task changed or unavailable after resume, worker not prompted")
-			}
-			prompt := fmt.Sprintf("User ran the requested RUN command:\n%s\nResult: %s\nRecorded as `RAN:` on the bead and returned to in_progress. Check the current task and continue only if it still has no pending waits.", r.command, result)
-			if err := env.tell(host, a, prompt); err != nil {
-				msg += " (prompting worker failed: " + err.Error() + ")"
-			} else {
-				msg += "; prompted worker"
-			}
-		}
-		return nil
-	})
-	return msg, err
+	}
+	return msg, nil
 }

@@ -257,12 +257,12 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 	bd := Beads{}
 	cache := boardCachePath()
 	pEnv := livePromptEnv(cfg, h)
-	pEnv.resumeReportedRun = func(expected Bead) error {
-		if err := resumeReportedBoardRun(bd.run, expected); err != nil {
-			return err
+	pEnv.runBD = func(args ...string) ([]byte, error) {
+		out, err := bd.run(args...)
+		if err == nil && args[0] == "update" {
+			invalidateBeadsCache(bd.resolvedDir())
 		}
-		invalidateBeadsCache(bd.resolvedDir())
-		return nil
+		return out, err
 	}
 	return boardEnv{
 		beads: func() ([]Bead, error) {

@@ -390,8 +390,8 @@ type promptEnv struct {
 	note  func(id, text string) error
 	// setStatus returns an answered needs_me bead to in_progress (tapquestion.go).
 	setStatus func(id, status string) error
-	// resumeReportedRun conditionally resumes the exact reported task; Board only.
-	resumeReportedRun func(expected Bead) error
+	// runBD reads revision-bearing snapshots and performs guarded Board writes.
+	runBD boardRunBD
 	// tell delivers text to a worker at rest, over its control socket when
 	// it has one: how a tap answer reaches the worker it unblocks.
 	tell  func(host string, a *Agent, text string) error
