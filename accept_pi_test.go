@@ -400,3 +400,266 @@ func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
 		t.Fatalf("expected closed reason=%q, got %q", "done", fGood.closed)
 	}
 }
+
+// --- pi verifier model fallback tests ---
+
+func piErrorTranscript(errMsg string) string {
+	msg := piEvent(map[string]any{"type": "message_end", "message": map[string]any{
+		"role": "assistant", "stopReason": "error", "errorMessage": errMsg,
+		"content": []any{map[string]any{"type": "text", "text": ""}},
+	}})
+	return piRead + msg + piSettled
+}
+
+func stubPiFallbackBackoff(t *testing.T) {
+	t.Helper()
+	prev := piVerifierFallbackBackoff
+	piVerifierFallbackBackoff = func(int) time.Duration { return 0 }
+	t.Cleanup(func() { piVerifierFallbackBackoff = prev })
+}
+
+// stubPiSequence installs a pi stub that records each invocation's --model
+// and answers from out_N / err_N / exit_N fixture files in attempt order.
+func stubPiSequence(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	stub := "#!/bin/sh\n" +
+		"n=0\n[ -f \"$FIXTURE/count\" ] && n=$(cat \"$FIXTURE/count\")\nn=$((n+1))\nprintf %s \"$n\" > \"$FIXTURE/count\"\n" +
+		"cat > \"$FIXTURE/prompt_$n\"\n" +
+		"model='(none)'\nprev=''\nfor a in \"$@\"; do if [ \"$prev\" = '--model' ]; then model=\"$a\"; fi; prev=\"$a\"; done\n" +
+		"printf '%s\\n' \"$model\" >> \"$FIXTURE/models\"\n" +
+		"[ -f \"$FIXTURE/err_$n\" ] && cat \"$FIXTURE/err_$n\" >&2\n" +
+		"[ -f \"$FIXTURE/out_$n\" ] && cat \"$FIXTURE/out_$n\"\n" +
+		"code=0\n[ -f \"$FIXTURE/exit_$n\" ] && code=$(cat \"$FIXTURE/exit_$n\")\nexit \"$code\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "pi"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FIXTURE", dir)
+	return dir
+}
+
+func piSequenceModels(t *testing.T, dir string) []string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "models"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
+func writePiAttempt(t *testing.T, dir string, n int, out string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "out_"+strconv.Itoa(n)), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPiVerifierFallbackConfigValidation(t *testing.T) {
+	t.Parallel()
+	valid := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two", "other/three:high"}}
+	if err := valid.validate(); err != nil {
+		t.Fatalf("valid chain rejected: %v", err)
+	}
+	if _, err := valid.command(); err != nil {
+		t.Fatalf("valid chain command: %v", err)
+	}
+	if got := (VerifierConfig{Backend: "pi", FallbackModels: []string{"provider/two"}}).piModelChain(); !slices.Equal(got, []string{"", "provider/two"}) {
+		t.Fatalf("empty primary must keep pi default first: %v", got)
+	}
+	invalid := map[string]VerifierConfig{
+		"fallback on default claude": {FallbackModels: []string{"provider/two"}},
+		"fallback on agy":            {Backend: "agy", FallbackModels: []string{"provider/two"}},
+		"fallback with command":      {Backend: "pi", Command: []string{"true"}, FallbackModels: []string{"provider/two"}},
+		"bad syntax":                 {Backend: "pi", FallbackModels: []string{"noslash"}},
+		"empty entry":                {Backend: "pi", FallbackModels: []string{""}},
+		"bad thinking":               {Backend: "pi", FallbackModels: []string{"provider/two:turbo"}},
+		"virtual model":              {Backend: "pi", FallbackModels: []string{"quartermaster/worker-auto"}},
+		"bad primary with chain":     {Backend: "pi", Model: "noslash", FallbackModels: []string{"provider/two"}},
+		"duplicate of primary":       {Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/one:low"}},
+		"duplicate in chain":         {Backend: "pi", FallbackModels: []string{"provider/two", "provider/two"}},
+		"too many":                   {Backend: "pi", FallbackModels: []string{"a/1", "a/2", "a/3", "a/4", "a/5"}},
+	}
+	for name, cfg := range invalid {
+		if err := cfg.validate(); err == nil {
+			t.Errorf("%s: accepted invalid chain %+v", name, cfg)
+		}
+	}
+}
+
+func TestClassifyPiInfraFailure(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		err  error
+		ctx  error
+		want string
+	}{
+		"quota":                {err: errors.New("429 rate limit: quota exhausted"), want: piInfraQuota},
+		"provider down":        {err: errors.New("503 Service Unavailable"), want: piInfraProviderUnavailable},
+		"transport":            {err: errors.New("fetch failed: connection refused"), want: piInfraTransport},
+		"timeout text":         {err: errors.New("request timed out"), want: piInfraTimeout},
+		"timeout ctx":          {err: errors.New("signal: killed"), ctx: context.DeadlineExceeded, want: piInfraTimeout},
+		"model not found":      {err: errors.New("Error: model provider/one not found"), want: piInfraModelNotFound},
+		"malformed with quota": {err: errVerifierOutput, want: ""},
+		"verdict-ish failure":  {err: errors.New("criterion not met"), want: ""},
+		"auth is not infra":    {err: errors.New("401 unauthorized: invalid api key"), want: ""},
+		"length stop":          {err: errors.New(`pi verifier did not complete (stop reason "length")`), want: ""},
+		"caller canceled":      {err: errors.New("429 quota"), ctx: context.Canceled, want: ""},
+	}
+	for name, tc := range cases {
+		got, ok := classifyPiInfraFailure(tc.err, tc.ctx)
+		if tc.want == "" && ok {
+			t.Errorf("%s: classified %q, want no fallback", name, got)
+		}
+		if tc.want != "" && (!ok || got != tc.want) {
+			t.Errorf("%s: got (%q,%v), want %q", name, got, ok, tc.want)
+		}
+	}
+}
+
+func TestPiVerifierFallbackOnQuotaNextModel(t *testing.T) {
+	stubPiFallbackBackoff(t)
+	dir := stubPiSequence(t)
+	writePiAttempt(t, dir, 1, piErrorTranscript("429 rate limit: quota exhausted, resets in 1h"))
+	writePiAttempt(t, dir, 2, piTranscript(passOut))
+	v := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+	out, err := runVerifier(v, dir, "prompt")
+	if err != nil {
+		t.Fatalf("fallback run: %v", err)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(out), passOut) {
+		t.Fatalf("verdict not terminal: %q", out)
+	}
+	res, err := parseVerdict(out)
+	if err != nil || res.Verdict != "pass" {
+		t.Fatalf("prefixed verdict must still parse as pass: %+v %v", res, err)
+	}
+	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"provider/one", "provider/two"}) {
+		t.Fatalf("attempt order = %v", got)
+	}
+	suffix := piAttemptAuditSuffix(out)
+	for _, want := range []string{"model=provider/one", "class=quota", "result=infra_failure", "model=provider/two", "result=verdict", "duration="} {
+		if !strings.Contains(suffix, want) {
+			t.Errorf("audit suffix %q missing %q", suffix, want)
+		}
+	}
+}
+
+func TestPiVerifierFallbackExhaustedSurfacesFirstError(t *testing.T) {
+	stubPiFallbackBackoff(t)
+	dir := stubPiSequence(t)
+	writePiAttempt(t, dir, 1, piErrorTranscript("quota exhausted for the first model"))
+	writePiAttempt(t, dir, 2, piErrorTranscript("503 service unavailable"))
+	v := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+	out, err := runVerifier(v, dir, "prompt")
+	if err == nil || out != "" {
+		t.Fatalf("exhausted chain returned (%q, %v)", out, err)
+	}
+	if errors.Is(err, errVerifierOutput) {
+		t.Fatalf("exhausted infra error must spend no round: %v", err)
+	}
+	for _, want := range []string{"quota exhausted for the first model", "fallback exhausted after 2 model attempts", "class=quota", "class=provider_unavailable"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("exhausted error %q missing %q", err, want)
+		}
+	}
+	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"provider/one", "provider/two"}) {
+		t.Fatalf("attempt order = %v", got)
+	}
+}
+
+func TestPiVerifierNoFallbackOnVerdicts(t *testing.T) {
+	stubPiFallbackBackoff(t)
+	policyOut := `VERDICT {"verdict":"fail","criteria":[{"criterion":"run green","pass":false,"status":"policy_blocked","blocked_by":"command(curl)","evidence":"blocked by verifier policy"}]}`
+	for name, verdict := range map[string]string{"fail": failOut, "policy-blocked": policyOut, "pass": passOut} {
+		t.Run(name, func(t *testing.T) {
+			dir := stubPiSequence(t)
+			writePiAttempt(t, dir, 1, piTranscript(verdict))
+			writePiAttempt(t, dir, 2, piTranscript(passOut))
+			v := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+			out, err := runVerifier(v, dir, "prompt")
+			if err != nil {
+				t.Fatalf("verdict run: %v", err)
+			}
+			res, err := parseVerdict(out)
+			if err != nil || res.Verdict == "" {
+				t.Fatalf("unparsed verdict: %+v %v", res, err)
+			}
+			if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"provider/one"}) {
+				t.Fatalf("a %s verdict must never fall back, attempts = %v", name, got)
+			}
+		})
+	}
+}
+
+func TestPiVerifierNoFallbackOnMalformedOutput(t *testing.T) {
+	stubPiFallbackBackoff(t)
+	dir := stubPiSequence(t)
+	writePiAttempt(t, dir, 1, "not JSON - quota quota quota")
+	writePiAttempt(t, dir, 2, piTranscript(passOut))
+	v := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+	if _, err := runVerifier(v, dir, "prompt"); !errors.Is(err, errVerifierOutput) {
+		t.Fatalf("malformed output = %v, want errVerifierOutput", err)
+	}
+	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"provider/one"}) {
+		t.Fatalf("malformed output must never fall back, attempts = %v", got)
+	}
+}
+
+func TestPiVerifierFallbackOnModelNotFoundAtStartup(t *testing.T) {
+	stubPiFallbackBackoff(t)
+	dir := stubPiSequence(t)
+	if err := os.WriteFile(filepath.Join(dir, "err_1"), []byte("Error: model provider/one not found\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "exit_1"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writePiAttempt(t, dir, 2, piTranscript(passOut))
+	v := VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+	out, err := runVerifier(v, dir, "prompt")
+	if err != nil {
+		t.Fatalf("startup fallback run: %v", err)
+	}
+	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"provider/one", "provider/two"}) {
+		t.Fatalf("attempt order = %v", got)
+	}
+	if suffix := piAttemptAuditSuffix(out); !strings.Contains(suffix, "class=model_not_found") {
+		t.Fatalf("audit suffix %q missing model_not_found class", suffix)
+	}
+}
+
+func TestPiVerifierFallbackAuditInCloseNoteAndJournal(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Verifier = VerifierConfig{Backend: "pi", Model: "provider/one", FallbackModels: []string{"provider/two"}}
+	audit := piAttemptAuditPrefix + "model=provider/one class=quota duration=1ms result=infra_failure\n" +
+		piAttemptAuditPrefix + "model=provider/two duration=2ms result=verdict\n"
+	f := &fakeClose{bead: noPRBead(), outs: []string{audit + passOut}}
+	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if !hasNote(f.notes, "VERIFY: pass [verifier] ✓ run green — run 123 succeeded [pi attempts: model=provider/one class=quota") {
+		t.Fatalf("VERIFY note lacks attempt audit: %v", f.notes)
+	}
+	if len(f.journal) != 1 || !strings.Contains(f.journal[0].Text, "[pi attempts:") || f.journal[0].VerifierContext == "" {
+		t.Fatalf("journal lacks attempt audit/context: %+v", f.journal)
+	}
+	// The cached-pass context binds the whole chain.
+	base := piVerifierContext(cfg.Verifier, "prompt")
+	changed := cfg.Verifier
+	changed.FallbackModels = []string{"provider/three"}
+	if piVerifierContext(changed, "prompt") == base {
+		t.Fatal("changing the fallback chain must change the verifier context")
+	}
+	noChain := VerifierConfig{Backend: "pi", Model: "provider/one"}
+	if piVerifierContext(noChain, "prompt") == base {
+		t.Fatal("chain context must differ from the single-model context")
+	}
+	// A fresh pass for the same chain is reused without another run.
+	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); err != nil || len(f.prompts) != 1 {
+		t.Fatalf("fresh chain pass not reused: %v prompts=%d", err, len(f.prompts))
+	}
+}

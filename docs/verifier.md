@@ -23,7 +23,7 @@ non-`GET`/`HEAD` HTTP methods, and credential/secret reads.
 |---|---|---|---|
 | `claude` (default) | Local files, `git`, `gh`, `bd`, `kubectl get/describe`, `--permission-mode dontAsk`, `--strict-mcp-config` | Adds validated `--allowedTools`, `--disallowedTools` (writes, secrets, mutations), optional `--mcp-config` | Uses Claude Code tool allow/deny rules |
 | `agy` | Headless `agy --sandbox` with read-only OS namespace sandbox, `write_file(*)` / `mcp(*)` / `read_url(*)` / live CLIs denied | Same read-only OS sandbox plus word-by-word RE2 `command(regex:...)` rules, read-only `curl` GET/HEAD, explicit `read_url` domains, and explicit read-only `mcp(server/tool)` allowlist | Enforces `Deny > Ask > Allow` on top of Linux/macOS OS sandbox |
-| `pi` | Filesystem-only (`read`, `grep`, `find`, `ls`); no shell, network, or MCP | **Rejected** at config load time | See [docs/pi-verifier.md](pi-verifier.md) |
+| `pi` | Filesystem-only (`read`, `grep`, `find`, `ls`); no shell, network, or MCP; optional ordered `fallback_models` chain for infrastructure failures only | **Rejected** at config load time | See [docs/pi-verifier.md](pi-verifier.md#model-fallback-fallback_models) |
 | Custom `command = [...]` | Runs arbitrary verifier command | **Rejected** when combined with `live-readonly` or policy fields | Use `backend = "claude"` or `backend = "agy"` so Quartermaster enforces the read-only boundary |
 
 ---
@@ -204,6 +204,30 @@ and verifier invocation time:
      `verifier_context` digest covering backend, mode, model, compiled policy,
      and prompt, so changing verifier policy or switching modes never reuses a
      pass from an older boundary.
+   - For `backend = "pi"` with `fallback_models`, the digest covers the whole
+     ordered model chain, so editing the chain never reuses an older pass.
+
+---
+
+## Pi model fallback (`fallback_models`, `backend = "pi"` only)
+
+With `backend = "pi"`, `[verifier] fallback_models` names an ordered chain of
+physical `provider/model[:thinking]` models tried, in order, after the primary
+`model` (or pi's default). The chain is validated at config load: virtual
+router models, duplicates, bad syntax, more than four fallbacks, and use on any
+other backend fail the load. Every attempt runs the same filesystem-only pi
+invocation; only `--model` changes.
+
+An attempt advances to the next model only on a classified **infrastructure**
+failure: quota/rate-limit, provider unavailable, transport, timeout, or pi
+reporting the model as not found at startup. A `pass`, `fail`, or
+`policy_blocked` verdict **never** falls back, and neither do malformed output
+or authentication failures. All attempts share the run's `minutes` budget
+(backoff included) and together spend at most one `max_rounds` round —
+infrastructure exhaustion spends none and fails the close with the first
+infrastructure error. Each attempt's model, error class, and duration are
+recorded in the verdict, the journal, and the `VERIFY:` note. Full semantics
+are in [docs/pi-verifier.md](pi-verifier.md#model-fallback-fallback_models).
 
 ---
 

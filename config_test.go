@@ -104,10 +104,36 @@ mcp_config = "~/.config/quartermaster/verifier-mcp.json"
 		}
 	})
 
+	t.Run("pi fallback chain loads", func(t *testing.T) {
+		writeCfg(t, `
+repo = "/tmp/repo"
+
+[verifier]
+backend = "pi"
+model = "provider/one"
+fallback_models = ["provider/two", "other/three:high"]
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if !slices.Equal(cfg.Verifier.FallbackModels, []string{"provider/two", "other/three:high"}) {
+			t.Fatalf("unexpected fallback chain: %+v", cfg.Verifier)
+		}
+	})
+
 	invalid := map[string]struct {
 		toml string
 		want string
 	}{
+		"pi fallback bad model rejected at load": {
+			toml: "repo = \"/tmp/repo\"\n[verifier]\nbackend = \"pi\"\nfallback_models = [\"noslash\"]\n",
+			want: "fallback_models",
+		},
+		"fallback_models on agy rejected at load": {
+			toml: "repo = \"/tmp/repo\"\n[verifier]\nbackend = \"agy\"\nfallback_models = [\"provider/two\"]\n",
+			want: "requires backend pi",
+		},
 		"allow_commands without live-readonly mode": {
 			toml: "repo = \"/tmp/repo\"\n[verifier]\nallow_commands = [\"dig\"]\n",
 			want: `require mode = "live-readonly"`,

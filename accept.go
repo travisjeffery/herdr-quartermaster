@@ -61,6 +61,13 @@ type VerifierConfig struct {
 	// Model optionally selects a model for backend "pi" or "agy"; empty uses
 	// the backend's configured default.
 	Model string `toml:"model"`
+	// FallbackModels is an ordered pi-only chain tried after Model (or after
+	// pi's default when Model is empty) when an attempt fails on an
+	// infrastructure error only (quota/rate limit, provider unavailable,
+	// transport/timeout, or model-not-found at startup). A verdict — pass,
+	// fail, or policy-blocked — and malformed output never fall back. Every
+	// entry must be a physical provider/model[:thinking]; see accept_pi.go.
+	FallbackModels []string `toml:"fallback_models"`
 	// Command runs a custom verifier executable: the prompt goes to its stdin,
 	// the verdict comes back on stdout. Unset uses the backend's built-in
 	// read-only invocation.
@@ -1236,6 +1243,14 @@ func (v VerifierConfig) validate() error {
 		}
 		if strings.TrimSpace(v.Model) == "" || strings.ContainsAny(v.Model, "\r\n\x00") {
 			return fmt.Errorf("[verifier] invalid model %q", v.Model)
+		}
+	}
+	if len(v.FallbackModels) > 0 {
+		if v.Backend != "pi" {
+			return errors.New("[verifier] fallback_models requires backend pi")
+		}
+		if err := validatePiFallbackChain(v.Model, v.FallbackModels); err != nil {
+			return err
 		}
 	}
 	if v.Backend == "pi" {
@@ -2438,6 +2453,14 @@ func verifierEnv(env []string) []string {
 }
 
 func runVerifierContext(ctx context.Context, v VerifierConfig, dir, prompt string) (string, error) {
+	if v.Backend == "pi" && len(v.FallbackModels) > 0 {
+		return runPiVerifierWithFallback(ctx, v, dir, prompt)
+	}
+	return runVerifierSingle(ctx, v, dir, prompt)
+}
+
+// runVerifierSingle runs exactly one verifier attempt with v as configured.
+func runVerifierSingle(ctx context.Context, v VerifierConfig, dir, prompt string) (string, error) {
 	argv, err := v.command()
 	if err != nil {
 		return "", err
@@ -3340,12 +3363,18 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 		res = verifierResult{Verdict: "fail", Criteria: []criterionResult{crit}}
 	}
 	pass := res.passed()
-	if err := env.record(journalRecord{At: now, Kind: journalVerify, Bead: b.ID, Class: -1, Action: "close", Pass: pass, Text: res.summary(), VerifierContext: verifierContext}); err != nil {
+	// A pi run that fell back across models prefixes its verdict with one
+	// audit line per attempt; carry them into the journal and VERIFY note.
+	summary := res.summary()
+	if cfg.Verifier.Backend == "pi" {
+		summary += piAttemptAuditSuffix(out)
+	}
+	if err := env.record(journalRecord{At: now, Kind: journalVerify, Bead: b.ID, Class: -1, Action: "close", Pass: pass, Text: summary, VerifierContext: verifierContext}); err != nil {
 		return err
 	}
 	if pass {
-		note("VERIFY: pass [verifier] " + res.summary())
-		fmt.Fprintf(w, "%s: verifier passed: %s\n", b.ID, res.summary())
+		note("VERIFY: pass [verifier] " + summary)
+		fmt.Fprintf(w, "%s: verifier passed: %s\n", b.ID, summary)
 		return nil
 	}
 	fails++
@@ -3355,13 +3384,13 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 	if fails < limit {
 		switch kind {
 		case "policy":
-			note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (policy-blocked): %s", fails, limit, res.summary()))
+			note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (policy-blocked): %s", fails, limit, summary))
 			fmt.Fprintf(w, "%s: verifier blocked by policy (round %d of %d; no acceptance criteria failed on live evidence). Configure read-only live verification under [verifier] (mode = \"live-readonly\") or escalate for manual close:\n%s\n", b.ID, fails, limit, failing)
 		case "mixed":
-			note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (evidence+policy-blocked): %s", fails, limit, res.summary()))
+			note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (evidence+policy-blocked): %s", fails, limit, summary))
 			fmt.Fprintf(w, "%s: verifier failed (round %d of %d; includes both evidence failures and verifier policy blocks). Fix evidence failures and address policy gaps:\n%s\n", b.ID, fails, limit, failing)
 		default:
-			note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d: %s", fails, limit, res.summary()))
+			note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d: %s", fails, limit, summary))
 			fmt.Fprintf(w, "%s: verifier failed (round %d of %d). The bead stays open; fix these and run close again:\n%s\n", b.ID, fails, limit, failing)
 		}
 		return errVerifyFailed
@@ -3369,19 +3398,19 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 	op := cfg.operatorName()
 	switch kind {
 	case "policy":
-		note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (policy-blocked), escalated to %s. Verifier policy blocked live checks (not an evidence failure): %s\nWorker's close reason: %s\nRecommendation: Review whether to allowlist the blocked read-only command/tool under [verifier] (mode = \"live-readonly\") or close with `quartermaster close %s --by %s --reason \"...\"`.\nCLASS: 3 — close %s over the verifier's policy block", fails, limit, op, res.summary(), reason, b.ID, op, b.ID))
+		note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (policy-blocked), escalated to %s. Verifier policy blocked live checks (not an evidence failure): %s\nWorker's close reason: %s\nRecommendation: Review whether to allowlist the blocked read-only command/tool under [verifier] (mode = \"live-readonly\") or close with `quartermaster close %s --by %s --reason \"...\"`.\nCLASS: 3 — close %s over the verifier's policy block", fails, limit, op, summary, reason, b.ID, op, b.ID))
 		if err := env.setStatus(b.ID, StatusNeedsMe); err != nil {
 			return err
 		}
 		fmt.Fprintf(w, "%s: verifier blocked by policy %d rounds in a row; the bead is needs_me for %s:\n%s\n", b.ID, fails, op, failing)
 	case "mixed":
-		note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (evidence+policy-blocked), escalated to %s. Verifier: %s\nWorker's close reason: %s\nRecommendation: %s reads both (noting both live evidence failures and verifier policy blocks) and either closes with `quartermaster close %s --by %s --reason \"...\"` or sends the worker back with what is missing.\nCLASS: 3 — close %s over the verifier's fail", fails, limit, op, res.summary(), reason, op, b.ID, op, b.ID))
+		note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (evidence+policy-blocked), escalated to %s. Verifier: %s\nWorker's close reason: %s\nRecommendation: %s reads both (noting both live evidence failures and verifier policy blocks) and either closes with `quartermaster close %s --by %s --reason \"...\"` or sends the worker back with what is missing.\nCLASS: 3 — close %s over the verifier's fail", fails, limit, op, summary, reason, op, b.ID, op, b.ID))
 		if err := env.setStatus(b.ID, StatusNeedsMe); err != nil {
 			return err
 		}
 		fmt.Fprintf(w, "%s: verifier failed %d rounds in a row (evidence failures and policy blocks); the bead is needs_me for %s:\n%s\n", b.ID, fails, op, failing)
 	default:
-		note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d, escalated to %s. Verifier: %s\nWorker's close reason: %s\nRecommendation: %s reads both and either closes with `quartermaster close %s --by %s --reason \"...\"` or sends the worker back with what is missing.\nCLASS: 3 — close %s over the verifier's fail", fails, limit, op, res.summary(), reason, op, b.ID, op, b.ID))
+		note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d, escalated to %s. Verifier: %s\nWorker's close reason: %s\nRecommendation: %s reads both and either closes with `quartermaster close %s --by %s --reason \"...\"` or sends the worker back with what is missing.\nCLASS: 3 — close %s over the verifier's fail", fails, limit, op, summary, reason, op, b.ID, op, b.ID))
 		if err := env.setStatus(b.ID, StatusNeedsMe); err != nil {
 			return err
 		}

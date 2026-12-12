@@ -13,6 +13,7 @@ After separately authorizing installation and verifier selection, configure:
 [verifier]
 backend = "pi"
 # model = "provider/model" # optional; otherwise pi's configured default
+# fallback_models = ["provider/backup", "other/model:high"] # optional, see below
 max_rounds = 2
 minutes = 15
 ```
@@ -21,6 +22,41 @@ Use an already configured, authorized model. Providers implemented by extensions
 are unavailable in this backend. Missing pi, missing credentials, unknown models
 or unsupported CLI flags fail closed; there is no Claude fallback. This adapter
 does not install pi, sign in, change a provider, or change agent settings.
+
+### Model fallback (`fallback_models`)
+
+`fallback_models` is an optional ordered chain of pi models tried after `model`
+(or after pi's default when `model` is unset). Only `--model` changes between
+attempts: same backend, tools, flags, prompt and policy, model-to-model within
+pi only. Every entry must be a physical `provider/model` or
+`provider/model:thinking`; virtual router models (for example
+`quartermaster/worker-auto`) are rejected because this backend never loads the
+extension that registers them. Duplicates (including the primary model), bad
+syntax, use on any other backend, and more than four fallbacks fail config load,
+before any verifier runs.
+
+An attempt advances to the next model **only** on an infrastructure failure:
+quota or rate-limit errors, the provider being unavailable, transport errors
+(connection or DNS failures), timeouts, and a model that pi reports as not
+found at startup. It **never** advances on a verdict: pass, fail, and
+`policy_blocked` outcomes are final for the run, and malformed or
+out-of-boundary output keeps its existing failed-round behavior. Authentication
+failures also do not fall back; fix the sign-in and retry the close. Attempts
+are bounded by the chain length, wait with exponential backoff (2s doubling,
+capped at 30s), and share the run's existing `minutes` budget, backoff
+included. Infrastructure attempts spend no `max_rounds` round: a run whose
+fallback model returns a fail verdict spends exactly one round, exactly like a
+single-model run, and a run where every model fails on infrastructure errors
+spends none. That exhausted run fails the close with the first infrastructure
+error verbatim, so the original provider failure stays visible.
+
+Every attempt is audited with its model, error class and duration. The audit
+lines prefix the returned verdict, and `quartermaster close` carries them into
+the journal record and the `VERIFY:` note as
+`[pi attempts: model=… class=… duration=… result=…; …]`. The cached-pass
+context binds the whole ordered chain, so editing `fallback_models` never
+reuses a pass recorded for a different chain. With no `fallback_models`, the
+backend behaves exactly as the single-model adapter above.
 
 `command` is the legacy arbitrary-command override and cannot be combined with
 `backend = "pi"`. Arbitrary worker/coordinator CLI arguments are never inherited.
@@ -92,7 +128,7 @@ rounds are not reset by changing backends.
 ## Tests and isolated trial
 
 ```sh
-GOMAXPROCS=2 go test -p 2 -run 'Test(PiVerifier|ParsePi|ValidatePi|RunPiVerifier|VerifierOutput)' .
+GOMAXPROCS=2 go test -p 2 -run 'Test(PiVerifier|ParsePi|ValidatePi|RunPiVerifier|VerifierOutput|ClassifyPi|LoadConfigVerifier)' .
 python3 scripts/pi-verifier-trial.py --model PROVIDER/MODEL
 ```
 
