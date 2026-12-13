@@ -49,6 +49,14 @@ Each sealed commit runs in one PostgreSQL transaction as `qm_authority`:
    reply allows the store to replace the cursor with a synced **confirmed**
    cursor at the new frontier. Only then release the lock and acknowledge.
 
+**Lock order and deadline:** Every sealing transaction acquires the PostgreSQL
+installation advisory lock and row locks first, then takes the witness `flock`
+and holds it across `COMMIT` until the database reply is confirmed. Callers
+must never invert that order (never take the witness `flock` before locking the
+PostgreSQL installation). Witness lock acquisition respects an explicit
+deadline on the caller's context; only callers with no context deadline are
+bounded by the 10-second default lock timeout.
+
 A crash releases the lock, not the pending state. A fresh process that sees a
 pending cursor must enter STOPPED **even if both state roots match**. Only a
 verified, explicit higher-fence release can seal on that pending frontier.
@@ -193,30 +201,68 @@ without changing the authority or witness history:
 the enrolled one, and its location qualifies with no override. Restore and
 reopen gates must treat anything else as unproven.
 
-## Configuration and enrollment
+## Configuration, custody, and operator CLI
 
-- Directory: set `QUARTERMASTER_AUTHORITY_WITNESS_DIR` (or a legacy prefix from
-  `envNames`) to an absolute, owner-only directory on a different device from
-  PGDATA. If it is unset, Postgres closes are refused.
-- Enrollment: `pgRuntime.enrollAuthorityWitness(ctx, dir, actor)` is explicit
-  and one-shot. If no `qm_auth.installations` row exists, it seeds one using
-  the cluster installation id. It refuses a STOPPED installation and any
-  directory that already holds a log. It anchors the witness at the current
-  committed snapshot, then seals a `witness.enroll` audit entry that names the
-  witness id. An installation that already has an enrollment entry refuses any
-  further enrollment, so a lost witness cannot be quietly replaced. Before
-  enrollment, Postgres closes are refused.
+- **Directory precedence:**
+  1. `--witness-dir DIR` on `quartermaster store witness ...` (absolute path)
+  2. `QUARTERMASTER_AUTHORITY_WITNESS_DIR` (or a legacy prefix from `envNames`)
+  3. `[store] authority_witness_dir` in `config.toml` (absolute path or `~/...`)
+
+  If none is configured, Postgres closes and witness operations fail closed.
+  Invalid `[store] authority_witness_dir` values fail config loading and store
+  commands closed. `store reopen` resolves the same configured witness
+  directory when checking restore evidence.
+- **Operator-only lifecycle CLI (`quartermaster store witness`):**
+  - `quartermaster store witness init [--witness-dir DIR] --confirm-independent-volume --confirm-trusted-custody [--by OPERATOR] [--json]`
+    Performs explicit one-shot enrollment. It checks that writers are not
+    fenced by the restore barrier, reads `qm_core.store_identity`
+    (`installation_id` and `history_lineage`) so imported stores with a
+    custom/event-log lineage match `store reopen verify`, seeds
+    `qm_auth.installations` only when absent, anchors the witness at the
+    current committed snapshot, and seals a `witness.enroll` audit entry. It
+    requires explicit independent-volume and trusted-custody attestations,
+    reports local OS/device custody evidence (`effective_uid`, `witness_uid`,
+    mode, and device IDs), and refuses re-enrollment, a STOPPED installation,
+    an identity/lineage mismatch, or an existing witness log.
+  - `quartermaster store witness status [--witness-dir DIR] [--user ROLE] [--json]`
+    Strictly read-only over the maintenance connection (`REPEATABLE READ READ
+    ONLY`, never opening `qm_app`, `qm_worker`, or `qm_authority`). Works while
+    writers are fenced and reports the restore writer gate, enrollment state,
+    local custody and independence evidence, and continuity against the
+    enrolled witness.
+  - `quartermaster store witness verify [--witness-dir DIR] [--by OPERATOR] [--user ROLE] [--json]`
+    Operator-only. While writers are fenced by the restore/reopen barrier, runs
+    only the read-only maintenance `postgres.VerifyAuthorityFrontier` check
+    without opening any writer role or mutating storage. When unfenced and
+    STOPPED (or on a positive mismatch from a cold-copy restore), runs
+    read/repair-only `VerifyRestoreContinuity` through `qm_authority` and keeps
+    the installation STOPPED until explicit release.
+  - `quartermaster store witness release [--witness-dir DIR] --confirm-isolation --confirm-clock-config --confirm-indeterminate-owned [--fence-term N] [--by OPERATOR] [--user ROLE] [--json]`
+    Operator-only explicit separate release from an authority STOPPED barrier
+    once continuity is proved. Refuses while the restore/reopen writer fence is
+    active without opening any writer, never weakens role grants, and seals the
+    release under a strictly higher fence term.
+- **Operator-only enforcement:** `init`, `verify`, and `release` refuse calls
+  from delegated Layer 2 (`QUARTERMASTER_LAYER=exec`), worker or automation
+  environments (`QUARTERMASTER_BEAD`, `QUARTERMASTER_ROLE`,
+  `QUARTERMASTER_RPC`, `QUARTERMASTER_INBOX_RUNNER`, `QUARTERMASTER_VERIFIER`,
+  `BD_READONLY`), or non-operator `--by` actors before connecting to PostgreSQL.
+- **Pre-close read-only preflight:** Before `quartermaster close` records an
+  autonomy journal check, writes `VERIFY:` notes, runs the verifier, or clears
+  `rolling-out` / `autoresearch:running` labels on the Postgres backend,
+  `accept.go` runs a read-only authority and witness preflight (`CheckContinuity`
+  plus task and wait-authority governance checks). A refused close leaves zero
+  autonomy journal entries, stray notes, or label mutations on the open task;
+  the final close still runs the full continuity gate and sealed
+  `CommitDirectClose`.
 
 ## Limitations
 
-- **No CLI or config key yet.** Enrollment, status, explicit re-verification,
-  and release are Go entry points (`enrollAuthorityWitness`,
-  `authorityContinuityStatus`, `verifyAuthorityContinuity`,
-  `releaseAuthorityBarrier`). They still need a `quartermaster store witness
-  {init,status,verify,release}` command branch and a `[store]
-  authority_witness_dir` key, and those files belong to other work. Until both
-  exist, a live Postgres install cannot enroll from the CLI, so Postgres
-  closes are refused.
+- **Maintenance-path replay on a fenced logical restore is separate.** When a
+  logical dump restore changes the cluster incarnation behind the authority
+  witness, the restore barrier fences `qm_authority` and `store witness verify`
+  runs read-only without opening a writer, so it reports the store behind and
+  refuses release until maintenance-path replay is provided separately.
 - **One local witness.** There is no distributed quorum or cross-host fence.
   The filesystem must implement reliable local flock, fsync, and atomic rename. `QuorumVerified` means the log was
   read from fsync'd storage under the witness lock after full validation.
@@ -232,11 +278,6 @@ reopen gates must treat anything else as unproven.
   direct close (a JSON-filtered scan of `qm_auth.close_proofs`), and each
   witness record carries the full snapshot. Compaction bounds the log, but not
   the per-commit cost.
-- **Close side effects before sealing.** `closeBead` writes its verifier or
-  operator note and clears rollout and autoresearch labels before it calls the
-  sealed close. If the authority refuses the close, those notes and label
-  changes stay on a task that is still open. Fixing this needs a preflight in
-  `accept.go`, which belongs to other work.
 - **Failed enrollment needs manual cleanup.** If `RecordWitnessEnrollment`
   fails after `InitFileWitness` has written the genesis log, retrying
   enrollment in the same directory is refused (`ErrWitnessExists`). The

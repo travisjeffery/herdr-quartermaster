@@ -75,11 +75,13 @@ func checkTrustedAncestor(path string, fi fs.FileInfo) error {
 // lockFile takes an flock on the witness lock file (exclusive for writers,
 // shared for readers), polling so ctx cancellation is honored. The lock file
 // is separate from the log so compaction's rename never drops the lock.
+//
+// Lock order: callers sealing against PostgreSQL acquire the database
+// installation advisory lock and row locks first, then take this witness flock
+// and hold it across COMMIT. Never acquire the witness flock before taking the
+// PostgreSQL installation lock.
 func (w *FileWitness) lockFile(ctx context.Context, exclusive bool) (func(), error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := witnessLockContext(ctx)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return nil, err

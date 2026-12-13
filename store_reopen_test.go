@@ -377,3 +377,208 @@ func TestStoreReopenCLIRestoreEndToEnd(t *testing.T) {
 		t.Fatalf("a healthy restart must keep the epoch: %+v %v", b3, err)
 	}
 }
+
+// TestStoreReopenCustomLineageWitnessFromConfig verifies that enrolling a
+// witness via `store witness init` preserves a custom/event-log
+// qm_core.store_identity.history_lineage (such as one imported from a legacy
+// event log), that `store reopen` resolves [store] authority_witness_dir from
+// config.toml when QUARTERMASTER_AUTHORITY_WITNESS_DIR is unset, and that
+// fenced maintenance verification passes for an exact-frontier restore and
+// refuses when restored behind the witness.
+func TestStoreReopenCustomLineageWitnessFromConfig(t *testing.T) {
+	clearWitnessOperatorEnv(t)
+	closeRuntimeStores()
+	t.Cleanup(closeRuntimeStores)
+
+	const customLineage = "lin-39468d1bf8a65c50"
+	fx := newEphemeralStoreFixture(t)
+	opsEnv := storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	initRes, err := storeInit(opsEnv, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit: %v", err)
+	}
+	fx.startPG(t)
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliFlags := []string{
+		"--data-dir", fx.flags.dataDir, "--pgdata", fx.paths.PGData,
+		"--config-dir", fx.flags.configDir, "--backup-dir", fx.flags.backupDir,
+		"--socket-dir", fx.flags.socketDir, "--database", fx.flags.database, "--port", strconv.Itoa(fx.flags.port),
+	}
+	c := &reopenCLIFixture{fx: fx, installs: initRes.InstallationID, osUser: u.Username, flags: cliFlags}
+	ctx := context.Background()
+	admin := c.admin(t)
+	if _, err := admin.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if _, err := admin.EnsureIdentity(ctx, initRes.InstallationID, customLineage); err != nil {
+		t.Fatalf("EnsureIdentity: %v", err)
+	}
+	admin.Close()
+
+	// Pick an independent device for the witness when the host has one so we
+	// exercise the strict zero-override VerifyAuthorityFrontier path.
+	witnessEnv := &authorityWitnessTestEnv{fx: fx, witnessDir: filepath.Join(fx.root, "wit")}
+	independent := witnessEnv.useIndependentWitnessDir(t)
+	prevAllowSame := authorityWitnessAllowSameDevice
+	authorityWitnessAllowSameDevice = !independent
+	t.Cleanup(func() { authorityWitnessAllowSameDevice = prevAllowSame })
+
+	cfgDir := filepath.Join(fx.root, "qm-cfg")
+	repoDir := filepath.Join(fx.root, "repo")
+	for _, d := range []string{cfgDir, repoDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", fx.stateDir)
+	t.Setenv(storeBackendEnv, "")
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], "")
+	cfgBody := fmt.Sprintf(`repo = %q
+operator = "alice"
+
+[repos]
+app = %q
+
+[repo_prefixes]
+app = "rp"
+
+[store]
+backend = %q
+data_dir = %q
+pgdata = %q
+config_dir = %q
+backup_dir = %q
+socket_dir = %q
+database = %q
+port = %d
+authority_witness_dir = %q
+`, repoDir, repoDir, storeBackendPG, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir,
+		fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port, witnessEnv.witnessDir)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	witnessEnv.cfg = cfg
+
+	// Enroll witness through the operator CLI and verify custom lineage parity.
+	var wInit storeWitnessInitResult
+	if err := witnessEnv.runWitnessJSON(t, &wInit, "init", "--confirm-independent-volume", "--confirm-trusted-custody", "--by", "alice"); err != nil {
+		t.Fatalf("store witness init: %v", err)
+	}
+	if wInit.HistoryLineage != customLineage {
+		t.Fatalf("enrolled witness history_lineage = %q, want %q", wInit.HistoryLineage, customLineage)
+	}
+	// Seal two closes: backup1 captures after t1, backup2 captures at the frontier after t2.
+	t1 := witnessEnv.create(t, "closed before older dump")
+	t2 := witnessEnv.create(t, "closed at frontier")
+	if err := witnessEnv.close(t1); err != nil {
+		t.Fatalf("close %s: %v", t1, err)
+	}
+	olderDump, err := storeBackup(opsEnv, fx.flags, "before-t2", c.osUser, false)
+	if err != nil {
+		t.Fatalf("older backup: %v", err)
+	}
+	if err := witnessEnv.close(t2); err != nil {
+		t.Fatalf("close %s: %v", t2, err)
+	}
+
+	// Fence, record frontier, and take exact-frontier backup.
+	var barrier postgres.Barrier
+	if err := c.runJSON(t, &barrier, "fence", "--reason", "lineage parity restore drill"); err != nil {
+		t.Fatalf("fence: %v", err)
+	}
+	closeRuntimeStores()
+	var fr storeReopenFrontierResult
+	if err := c.runJSON(t, &fr, "record-frontier"); err != nil {
+		t.Fatalf("record-frontier: %v", err)
+	}
+	if fr.Frontier.HistoryLineage != customLineage {
+		t.Fatalf("recorded frontier history_lineage = %q, want %q", fr.Frontier.HistoryLineage, customLineage)
+	}
+	exactDump, err := storeBackup(opsEnv, fx.flags, "exact-frontier", c.osUser, false)
+	if err != nil {
+		t.Fatalf("exact backup: %v", err)
+	}
+
+	restoreIntoFreshCluster := func(archivePath string) *postgres.DB {
+		t.Helper()
+		fx.stopPG()
+		closeRuntimeStores()
+		if err := os.RemoveAll(fx.paths.PGData); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := storeInit(opsEnv, fx.flags, false); err != nil || res.InstallationID != initRes.InstallationID {
+			t.Fatalf("re-init: %+v %v", res, err)
+		}
+		fx.startPG(t)
+		adm := c.admin(t)
+		if err := adm.BootstrapRoles(ctx); err != nil {
+			t.Fatalf("bootstrap roles: %v", err)
+		}
+		if _, err := adm.Pool().Exec(ctx, `DROP SCHEMA IF EXISTS qm_views, qm_auth, qm_core CASCADE`); err != nil {
+			t.Fatal(err)
+		}
+		rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		if out, err := runPGCmd(rctx, nil, fx.bins.PGRestore, "-h", fx.paths.SocketDir, "-p", strconv.Itoa(fx.flags.port),
+			"-U", c.osUser, "-d", fx.paths.Database, "--exit-on-error", "--single-transaction", archivePath); err != nil {
+			t.Fatalf("pg_restore: %v\n%s", err, out)
+		}
+		var b postgres.Barrier
+		if err := c.runJSON(t, &b, "fence", "--reason", "fenced restore target"); err != nil {
+			t.Fatalf("fence restored target: %v", err)
+		}
+		return adm
+	}
+
+	// 1. Exact-frontier restore: verifyStoreReopenEvidence resolves [store]
+	// authority_witness_dir from config.toml and agrees on custom history_lineage.
+	admExact := restoreIntoFreshCluster(exactDump.Archive)
+	var vres storeWitnessVerifyResult
+	verr := witnessEnv.runWitnessJSON(t, &vres, "verify", "--by", "alice")
+	if independent {
+		if verr != nil || !vres.OK || vres.Mode != "fenced_maintenance_readonly" || vres.WritersAllowed || !vres.AuthorityVerified || vres.HistoryLineage != customLineage {
+			t.Fatalf("fenced witness verify on exact-frontier custom-lineage restore = (%+v, %v)", vres, verr)
+		}
+	}
+	var reopenRep postgres.VerifyReport
+	_ = c.runJSON(t, &reopenRep, "verify")
+	if independent {
+		joined := strings.Join(reopenRep.Failures, "; ")
+		if strings.Contains(joined, "authority witness") {
+			t.Fatalf("exact-frontier custom-lineage restore must pass authority witness check via [store] authority_witness_dir; failures=%q", joined)
+		}
+	}
+	admExact.Close()
+
+	// 2. Older dump behind the witness: both fenced witness verify and reopen
+	// verify must refuse and keep writers fenced without opening any writer.
+	admBehind := restoreIntoFreshCluster(olderDump.Archive)
+	if err := witnessEnv.runWitnessJSON(t, &vres, "verify", "--by", "alice"); err == nil || vres.OK {
+		t.Fatalf("fenced witness verify must refuse restore behind witness: %+v", vres)
+	}
+	if independent && (vres.Mode != "fenced_maintenance_readonly" || vres.WritersAllowed || string(vres.Continuity.Status) != "behind" || vres.Continuity.StorageCommitPos != 2 || vres.Continuity.WitnessFrontierPos != 3) {
+		t.Fatalf("fenced witness verify behind report = %+v, want fenced_maintenance_readonly/behind storage=2 witness=3", vres)
+	}
+	if err := c.runJSON(t, &reopenRep, "verify"); err == nil || reopenRep.OK {
+		t.Fatalf("reopen verify must refuse restore behind witness: %+v", reopenRep)
+	}
+	if !strings.Contains(strings.Join(reopenRep.Failures, "; "), "authority commit 2") {
+		t.Fatalf("expected authority commit mismatch on behind restore, got %v", reopenRep.Failures)
+	}
+	var writerSessions int
+	if err := admBehind.Pool().QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename IN ('qm_app', 'qm_worker', 'qm_authority')`).Scan(&writerSessions); err != nil {
+		t.Fatalf("query writer sessions: %v", err)
+	}
+	if writerSessions != 0 {
+		t.Fatalf("fenced maintenance verify opened %d writer sessions, want 0", writerSessions)
+	}
+	admBehind.Close()
+}

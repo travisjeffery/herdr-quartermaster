@@ -1585,6 +1585,7 @@ backup_dir = "~/qm-bak"
 socket_dir = "/tmp/qm-sock"
 database = "qm_custom"
 port = 55432
+authority_witness_dir = "~/qm-witness"
 `)
 		cfg, err := loadConfig()
 		if err != nil {
@@ -1608,9 +1609,58 @@ port = 55432
 		if cfg.Store.SocketDir != "/tmp/qm-sock" || cfg.Store.Database != "qm_custom" || cfg.Store.Port != 55432 {
 			t.Fatalf("unexpected store overrides: %+v", cfg.Store)
 		}
+		if cfg.Store.AuthorityWitnessDir != filepath.Join(home, "qm-witness") {
+			t.Fatalf("AuthorityWitnessDir = %q, want %q", cfg.Store.AuthorityWitnessDir, filepath.Join(home, "qm-witness"))
+		}
 		flags := cfg.Store.pathFlags()
 		if flags.database != "qm_custom" || flags.port != 55432 || flags.socketDir != "/tmp/qm-sock" {
 			t.Fatalf("pathFlags = %+v", flags)
+		}
+	})
+
+	t.Run("authority_witness_dir precedence and fail-closed validation", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv(envNames(authorityWitnessDirSuffix)[0], "")
+		writeCfg(t, "repo = \"/tmp/repo\"\n[store]\nbackend = \"postgres\"\nauthority_witness_dir = \"~/cfg-wit\"\n")
+		closeRuntimeStores()
+		t.Cleanup(closeRuntimeStores)
+
+		// Config fallback when flag and env are unset.
+		got, err := resolveAuthorityWitnessDir("", StoreConfig{}, os.Getenv)
+		if err != nil || got != filepath.Join(home, "cfg-wit") {
+			t.Fatalf("config fallback = (%q, %v), want %q", got, err, filepath.Join(home, "cfg-wit"))
+		}
+		// Env overrides config.
+		t.Setenv(envNames(authorityWitnessDirSuffix)[0], "/var/tmp/env-wit")
+		got, err = resolveAuthorityWitnessDir("", StoreConfig{AuthorityWitnessDir: filepath.Join(home, "cfg-wit")}, os.Getenv)
+		if err != nil || got != "/var/tmp/env-wit" {
+			t.Fatalf("env override = (%q, %v), want /var/tmp/env-wit", got, err)
+		}
+		// Explicit --witness-dir flag overrides env and config.
+		got, err = resolveAuthorityWitnessDir("/var/tmp/flag-wit", StoreConfig{AuthorityWitnessDir: filepath.Join(home, "cfg-wit")}, os.Getenv)
+		if err != nil || got != "/var/tmp/flag-wit" {
+			t.Fatalf("flag override = (%q, %v), want /var/tmp/flag-wit", got, err)
+		}
+		// Relative --witness-dir fails closed.
+		if _, err := resolveAuthorityWitnessDir("relative/wit", StoreConfig{}, os.Getenv); err == nil || !strings.Contains(err.Error(), "must be an absolute path") {
+			t.Fatalf("relative flag err = %v, want absolute path error", err)
+		}
+		// Invalid QUARTERMASTER_AUTHORITY_WITNESS_DIR fails closed up front.
+		t.Setenv(envNames(authorityWitnessDirSuffix)[0], "relative/env-wit")
+		if _, err := resolveAuthorityWitnessDir("", StoreConfig{}, os.Getenv); err == nil || !strings.Contains(err.Error(), "must be an absolute path") {
+			t.Fatalf("relative env err = %v, want absolute path error", err)
+		}
+		t.Setenv(envNames(authorityWitnessDirSuffix)[0], " /var/tmp/env-wit ")
+		if _, err := resolveAuthorityWitnessDir("", StoreConfig{}, os.Getenv); err == nil || !strings.Contains(err.Error(), "surrounding whitespace") {
+			t.Fatalf("whitespace env err = %v, want whitespace error", err)
+		}
+		// Invalid [store] authority_witness_dir on disk fails closed when env/flag unset.
+		t.Setenv(envNames(authorityWitnessDirSuffix)[0], "")
+		writeCfg(t, "repo = \"/tmp/repo\"\n[store]\nauthority_witness_dir = \"relative/cfg-wit\"\n")
+		closeRuntimeStores()
+		if _, err := resolveAuthorityWitnessDir("", StoreConfig{}, os.Getenv); err == nil || !strings.Contains(err.Error(), "must be an absolute path") {
+			t.Fatalf("invalid disk config err = %v, want absolute path error", err)
 		}
 	})
 
@@ -1686,6 +1736,14 @@ port = 55432
 		"socket_dir exceeds unix socket path limit": {
 			toml: "repo = \"/tmp/repo\"\n[store]\nsocket_dir = \"/" + strings.Repeat("a", maxSocketPath) + "\"\n",
 			want: "Unix socket path",
+		},
+		"relative authority_witness_dir": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nauthority_witness_dir = \"relative/witness\"\n",
+			want: "must be an absolute path",
+		},
+		"whitespace in authority_witness_dir": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nauthority_witness_dir = \" /tmp/witness \"\n",
+			want: "surrounding whitespace",
 		},
 	}
 	for name, tc := range invalid {

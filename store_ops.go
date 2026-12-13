@@ -88,7 +88,7 @@ var (
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "store",
-		Usage: "init|doctor|backup|basebackup|recover|restore-verify|wal|import|export-legacy|install|uninstall|serve|tls ...   manage the dedicated PostgreSQL store (quartermaster store help)",
+		Usage: "init|doctor|backup|basebackup|recover|restore-verify|wal|import|export-legacy|install|uninstall|serve|tls|reopen|witness ...   manage the dedicated PostgreSQL store (quartermaster store help)",
 		Run:   func(env commandEnv, args []string) error { return storeCmd(liveStoreOpsEnv(env), args) },
 	})
 }
@@ -115,6 +115,7 @@ const storeUsage = `usage:
   quartermaster store serve [options] [--postgres-bin PATH]
   quartermaster store tls enable|issue|revoke|refresh-crl|disable|status|check ...
   quartermaster store reopen status|fence|record-frontier|verify|release ...
+  quartermaster store witness init|status|verify|release ...
 
 Operate Quartermaster's dedicated fsync=on PostgreSQL store.
 store tls adds optional remote worker hosts over Tailnet TLS 1.3 with
@@ -980,7 +981,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "tls":
 		return storeTLSCmd(e, rest)
 	default:
-		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, wal, restore-verify, import, export-legacy, install, uninstall, serve, tls, help)", sub)
+		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, wal, restore-verify, import, export-legacy, install, uninstall, serve, tls, reopen, witness, help)", sub)
 	}
 }
 
