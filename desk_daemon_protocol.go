@@ -80,6 +80,7 @@ type DeskDaemonReply struct {
 // DeskDaemonStreamFrame is one NDJSON frame emitted for op="events" with follow=true.
 type DeskDaemonStreamFrame struct {
 	Type          string       `json:"type"` // ready, event, heartbeat, reset_required, closed, error
+	Code          string       `json:"code,omitempty"`
 	StreamID      string       `json:"stream_id,omitempty"`
 	BaseSeq       int64        `json:"base_seq,omitempty"`
 	LastSeq       int64        `json:"last_seq,omitempty"`
@@ -335,7 +336,12 @@ func (s *deskDaemon) serveEventsStream(c net.Conn, req DeskDaemonRequest) {
 
 	backlog, sub, streamID, baseSeq, lastSeq, resetReason, err := s.stream.Subscribe(req.StreamID, req.AfterSeq, deskDaemonMaxSubscribers)
 	if err != nil {
-		_ = writeDeskStreamFrame(c, DeskDaemonStreamFrame{Type: "error", Error: err.Error()})
+		code := DeskDaemonCodeUnavailable
+		var de *DeskDaemonError
+		if errors.As(err, &de) && de.Code != "" {
+			code = de.Code
+		}
+		_ = writeDeskStreamFrame(c, DeskDaemonStreamFrame{Type: "error", Code: code, Error: err.Error()})
 		return
 	}
 	if resetReason != "" {
@@ -360,7 +366,7 @@ func (s *deskDaemon) serveEventsStream(c net.Conn, req DeskDaemonRequest) {
 	}); err != nil {
 		return
 	}
-	var lastSent int64
+	lastSent := req.AfterSeq
 	for i := range backlog {
 		ev := backlog[i]
 		if err := writeDeskStreamFrame(c, DeskDaemonStreamFrame{Type: "event", Event: &ev}); err != nil {
@@ -789,11 +795,16 @@ func (c *DeskDaemonClient) StreamEvents(ctx context.Context, streamID string, af
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(deskDaemonWriteTimeout))
 	if _, err := conn.Write(append(b, '\n')); err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return &DeskDaemonError{Code: DeskDaemonCodeUnavailable, Message: "desk daemon closed event stream during handshake: " + err.Error()}
 	}
 	_ = conn.SetWriteDeadline(time.Time{})
 
 	br := bufio.NewReaderSize(conn, 64<<10)
+	sawReady := false
+	sawTerminal := false
 	for {
 		line, rerr := br.ReadBytes('\n')
 		if len(line) > 0 {
@@ -801,13 +812,32 @@ func (c *DeskDaemonClient) StreamEvents(ctx context.Context, streamID string, af
 			if uerr := json.Unmarshal(bytes.TrimSpace(line), &frame); uerr != nil {
 				return fmt.Errorf("bad desk daemon stream frame: %w", uerr)
 			}
-			if frame.Type == "error" {
-				return &DeskDaemonError{Code: DeskDaemonCodeUnavailable, Message: frame.Error}
+			// Handle both typed stream error frames and untyped DeskDaemonReply
+			// error responses (e.g., unauthorized or bad_request from serveConn).
+			if frame.Type == "error" || (frame.Type == "" && (frame.Error != "" || frame.Code != "")) {
+				code := frame.Code
+				if code == "" {
+					code = DeskDaemonCodeUnavailable
+				}
+				msg := frame.Error
+				if msg == "" {
+					msg = code
+				}
+				return &DeskDaemonError{Code: code, Message: msg}
+			}
+			if frame.Type == "" {
+				return &DeskDaemonError{Code: DeskDaemonCodeUnavailable, Message: "malformed desk daemon stream frame"}
+			}
+			if frame.Type == "ready" {
+				sawReady = true
+			}
+			if frame.Type == "reset_required" || frame.Type == "closed" {
+				sawTerminal = true
 			}
 			if err := onFrame(frame); err != nil {
 				return err
 			}
-			if frame.Type == "reset_required" || frame.Type == "closed" {
+			if sawTerminal {
 				return nil
 			}
 		}
@@ -815,7 +845,13 @@ func (c *DeskDaemonClient) StreamEvents(ctx context.Context, streamID string, af
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if !sawReady && !sawTerminal {
+				return &DeskDaemonError{Code: DeskDaemonCodeUnavailable, Message: "desk daemon closed event stream before ready"}
+			}
 			if errors.Is(rerr, io.EOF) {
+				if !sawTerminal {
+					return io.ErrUnexpectedEOF
+				}
 				return nil
 			}
 			return rerr
@@ -1267,15 +1303,21 @@ func parseDeskHTTPLimit(r *http.Request) (int, error) {
 	return n, nil
 }
 
-// ServeStatus handles GET status (live via daemon socket, or offline fallback).
+// ServeStatus handles GET status (live via daemon socket, or offline fallback
+// when the daemon is down).
 func (h *DeskDaemonHTTPProjection) ServeStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeDeskHTTPError(w, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "status requires GET"})
 		return
 	}
 	if c, ok := h.dial(); ok {
-		if st, err := c.Status(r.Context()); err == nil {
+		st, err := c.Status(r.Context())
+		if err == nil {
 			writeDeskHTTPJSON(w, http.StatusOK, DeskDaemonReply{OK: true, Status: &st})
+			return
+		}
+		if !errors.Is(err, errDeskDaemonDown) {
+			writeDeskHTTPError(w, err)
 			return
 		}
 	}
@@ -1287,7 +1329,8 @@ func (h *DeskDaemonHTTPProjection) ServeStatus(w http.ResponseWriter, r *http.Re
 	writeDeskHTTPJSON(w, http.StatusOK, DeskDaemonReply{OK: true, Status: &st})
 }
 
-// ServeSnapshot handles GET snapshot (live via daemon socket, or offline read-only).
+// ServeSnapshot handles GET snapshot (live via daemon socket, or offline
+// read-only fallback when the daemon is down).
 func (h *DeskDaemonHTTPProjection) ServeSnapshot(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeDeskHTTPError(w, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "snapshot requires GET"})
@@ -1299,8 +1342,13 @@ func (h *DeskDaemonHTTPProjection) ServeSnapshot(w http.ResponseWriter, r *http.
 		return
 	}
 	if c, ok := h.dial(); ok {
-		if snap, err := c.Snapshot(r.Context(), limit); err == nil {
+		snap, err := c.Snapshot(r.Context(), limit)
+		if err == nil {
 			writeDeskHTTPJSON(w, http.StatusOK, DeskDaemonReply{OK: true, Snapshot: &snap})
+			return
+		}
+		if !errors.Is(err, errDeskDaemonDown) {
+			writeDeskHTTPError(w, err)
 			return
 		}
 	}
@@ -1362,6 +1410,7 @@ func (h *DeskDaemonHTTPProjection) ServeEventsSSE(w http.ResponseWriter, r *http
 					ResetRequired: true,
 					ResetReason:   frame.ResetReason,
 				})
+				headersSent = true
 				return nil
 			}
 			if werr := WriteDeskSSEReset(w, frame.StreamID, frame.BaseSeq, frame.LastSeq, frame.ResetReason); werr != nil {
@@ -1408,8 +1457,12 @@ func (h *DeskDaemonHTTPProjection) ServeEventsSSE(w http.ResponseWriter, r *http
 		}
 		return nil
 	})
-	if err != nil && !headersSent && !errors.Is(err, context.Canceled) {
-		writeDeskHTTPError(w, err)
+	if !headersSent {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			writeDeskHTTPError(w, err)
+		} else if err == nil {
+			writeDeskHTTPError(w, &DeskDaemonError{Code: DeskDaemonCodeUnavailable, Message: "desk daemon closed event stream before ready"})
+		}
 	}
 }
 
@@ -1475,18 +1528,25 @@ func (h *DeskDaemonHTTPProjection) ServeInputs(w http.ResponseWriter, r *http.Re
 
 	var inputs []DeskInputRecord
 	var err error
+	usedLive := false
 	if c, ok := h.dial(); ok {
 		inputs, err = c.Inputs(r.Context(), inputID)
-	} else if inputID != "" {
-		var rec DeskInputRecord
-		rec, err = loadDeskInput(inputID)
-		if errors.Is(err, fs.ErrNotExist) {
-			err = &DeskDaemonError{Code: DeskDaemonCodeNotFound, Message: fmt.Sprintf("unknown input_id %q", inputID)}
-		} else if err == nil {
-			inputs = []DeskInputRecord{rec}
+		if err == nil || !errors.Is(err, errDeskDaemonDown) {
+			usedLive = true
 		}
-	} else {
-		inputs, err = listDeskInputs()
+	}
+	if !usedLive {
+		if inputID != "" {
+			var rec DeskInputRecord
+			rec, err = loadDeskInput(inputID)
+			if errors.Is(err, fs.ErrNotExist) {
+				err = &DeskDaemonError{Code: DeskDaemonCodeNotFound, Message: fmt.Sprintf("unknown input_id %q", inputID)}
+			} else if err == nil {
+				inputs = []DeskInputRecord{rec}
+			}
+		} else {
+			inputs, err = listDeskInputs()
+		}
 	}
 	if err != nil {
 		writeDeskHTTPError(w, err)

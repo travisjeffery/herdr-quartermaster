@@ -51,7 +51,23 @@ const (
 	deskDaemonStateTimout = 3 * time.Second
 )
 
-var deskDaemonTranscriptMax int64 = 64 << 20
+var (
+	deskDaemonTranscriptMax   int64 = 64 << 20
+	deskDaemonWakeBackoffBase       = time.Second
+)
+
+const deskDaemonWakeBackoffMax = time.Minute
+
+func deskDaemonWakeBackoff(refusals int) time.Duration {
+	d := deskDaemonWakeBackoffBase
+	for range max(refusals-1, 0) {
+		if d >= deskDaemonWakeBackoffMax {
+			break
+		}
+		d *= 2
+	}
+	return min(d, deskDaemonWakeBackoffMax)
+}
 
 // deskDaemonRotation is the write-ahead record for a settled between-turn
 // model-session rotation.
@@ -360,6 +376,11 @@ type deskDaemon struct {
 	activity        uint64
 	wakePending     string
 	wakeFlight      string
+	wakeHold        time.Time
+	wakeRefusals    int
+	wakeTimer       *time.Timer
+	textCarry       string
+	thinkingCarry   string
 }
 
 func (s *deskDaemon) saveLocked() error { return saveDeskDaemonMeta(s.meta) }
@@ -399,8 +420,17 @@ func (s *deskDaemon) settledForRotationLocked() bool {
 		s.meta.Phase == deskDaemonPhaseIdle
 }
 
+func (s *deskDaemon) armWakeHoldLocked(until time.Time) {
+	d := max(time.Until(until), 0)
+	if s.wakeTimer == nil {
+		s.wakeTimer = time.AfterFunc(d, s.signal)
+		return
+	}
+	s.wakeTimer.Reset(d)
+}
+
 func prepareDeskDaemonStart(m *deskDaemonMeta, opts *deskDaemonOptions) error {
-	if m.Phase == deskDaemonPhaseStarting && m.ChildPID == 0 && m.Generation != "" {
+	if (m.Phase == deskDaemonPhaseStarting || m.Phase == deskDaemonPhaseRotating) && m.ChildPID == 0 && m.Generation != "" {
 		return errors.New("previous desk daemon owner disappeared during child launch; cannot prove child ownership")
 	}
 	r := m.Rotation
@@ -423,8 +453,11 @@ func prepareDeskDaemonStart(m *deskDaemonMeta, opts *deskDaemonOptions) error {
 		}
 		m.Rotation = r
 	} else if r != nil && (r.Result == "failed" || r.Result == "starting") {
-		if opts.FreshSession {
-			// Explicit fresh start clears a failed/interrupted rotation record.
+		if r.Result == "starting" && m.ChildPID == 0 && m.Phase != deskDaemonPhaseFailed && m.Phase != deskDaemonPhaseStopped {
+			return errors.New("previous desk daemon owner disappeared during child rotation; cannot prove child ownership")
+		}
+		if opts.FreshSession && r.Result == "failed" {
+			// Explicit fresh start clears a failed rotation record after child exit was proven.
 			r = &deskDaemonRotation{
 				ID:             rpcID(),
 				FromGeneration: m.Generation,
@@ -905,16 +938,21 @@ func (s *deskDaemon) executeRotation(ctx context.Context, rot deskDaemonRotation
 	s.busy = false
 	s.activeTools = map[string]bool{}
 	s.compacting = false
+	s.textCarry, s.thinkingCarry = "", ""
 	s.meta.Generation = rpcID()
+	if s.stopping || ctx.Err() != nil {
+		s.rotating = false
+		_ = s.saveLocked()
+		s.mu.Unlock()
+		return nil
+	}
+	s.meta.Phase = deskDaemonPhaseStarting
 	if err := s.saveLocked(); err != nil {
 		s.mu.Unlock()
 		return err
 	}
 	s.mu.Unlock()
 
-	if ctx.Err() != nil {
-		return nil
-	}
 	if err := s.startChild(rot.Fresh, rot.OldSessionID, rot.OldSessionFile); err != nil {
 		s.recordRotationFailure(err)
 		return err
@@ -1046,6 +1084,16 @@ func (s *deskDaemon) admitInput(inputID, clientID, text string) (DeskInputRecord
 
 	if existing, err := loadDeskInput(inputID); err == nil {
 		if existing.PayloadSHA256 == hash {
+			if existing.State == DeskInputAdmitted {
+				// Self-heal if a prior admission persisted to disk before enqueue.
+				s.mu.Lock()
+				if !s.stopping && !slices.Contains(s.inputQueue, existing.InputID) &&
+					s.inflightInputID != existing.InputID && s.activeInputID != existing.InputID {
+					s.inputQueue = append(s.inputQueue, existing.InputID)
+					s.signal()
+				}
+				s.mu.Unlock()
+			}
 			return existing, true, nil
 		}
 		return DeskInputRecord{}, false, &DeskDaemonError{
@@ -1094,6 +1142,9 @@ func (s *deskDaemon) admitInput(inputID, clientID, text string) (DeskInputRecord
 		Text:        boundedText,
 		Truncated:   trunc,
 	}); err != nil {
+		// Roll back uncommitted admission file so retries don't observe a
+		// stranded admitted record.
+		_ = os.Remove(deskDaemonInputPath(rec.InputID))
 		return DeskInputRecord{}, false, err
 	}
 
@@ -1194,6 +1245,9 @@ func (s *deskDaemon) enqueueWake(through string) (ack string, queued bool, err e
 	if !execInboxCursorRE.MatchString(through) {
 		return "", false, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "wake requires a 19-digit through cursor"}
 	}
+	if _, perr := parseDeskStamp(through); perr != nil {
+		return "", false, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid wake cursor: " + perr.Error()}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping {
@@ -1223,50 +1277,72 @@ func (s *deskDaemon) deliverer() {
 }
 
 func (s *deskDaemon) pump() {
+	for s.pumpStep() {
+	}
+}
+
+// pumpStep performs at most one wake drain or input dispatch per admission lock
+// acquisition so rotation preflight is never starved or deadlocked behind wakes.
+func (s *deskDaemon) pumpStep() bool {
 	s.admission.Lock()
 	defer s.admission.Unlock()
 
-	for {
-		s.mu.Lock()
-		if s.stopping || s.rotating || s.busy || s.inflightInputID != "" || s.activeInputID != "" || s.meta.Phase != deskDaemonPhaseIdle {
-			s.mu.Unlock()
-			return
-		}
-		// Model-free wakeups drain first between turns without prompting Pi.
-		if s.wakePending != "" && s.wakePending > s.meta.WakeAck && s.wakeFlight == "" {
-			pending := s.wakePending
-			ackStr := s.meta.WakeAck
-			s.wakeFlight = pending
-			s.meta.WakeFlight = pending
-			gen, sid := s.meta.Generation, s.meta.SessionID
-			if err := s.saveLocked(); err != nil {
-				s.wakeFlight, s.meta.WakeFlight = "", ""
-				s.meta.Error = "desk wake save: " + err.Error()
-				s.mu.Unlock()
-				return
-			}
-			s.mu.Unlock()
-			s.drainWake(ackStr, pending, gen, sid)
-			continue
-		}
-		if len(s.inputQueue) == 0 {
-			s.mu.Unlock()
-			return
-		}
-		id := s.inputQueue[0]
-		s.inputQueue = s.inputQueue[1:]
+	now := time.Now()
+	s.mu.Lock()
+	if s.stopping || s.rotating || s.busy || s.inflightInputID != "" || s.activeInputID != "" || s.meta.Phase != deskDaemonPhaseIdle {
 		s.mu.Unlock()
-
-		if !s.dispatchInput(id) {
-			return
-		}
+		return false
 	}
+	// Model-free wakeups drain between turns without prompting Pi, respecting
+	// exponential backoff after transient errors so inputs are never starved.
+	if s.wakePending != "" && s.wakePending > s.meta.WakeAck && s.wakeFlight == "" && !now.Before(s.wakeHold) {
+		pending := s.wakePending
+		ackStr := s.meta.WakeAck
+		s.wakeFlight = pending
+		s.meta.WakeFlight = pending
+		gen, sid := s.meta.Generation, s.meta.SessionID
+		if err := s.saveLocked(); err != nil {
+			s.wakeFlight, s.meta.WakeFlight = "", ""
+			s.meta.Error = "desk wake save: " + err.Error()
+			s.wakeRefusals++
+			s.wakeHold = time.Now().Add(deskDaemonWakeBackoff(s.wakeRefusals))
+			s.armWakeHoldLocked(s.wakeHold)
+			s.mu.Unlock()
+			return false
+		}
+		s.mu.Unlock()
+		return s.drainWake(ackStr, pending, gen, sid)
+	}
+	if len(s.inputQueue) == 0 {
+		s.mu.Unlock()
+		return false
+	}
+	id := s.inputQueue[0]
+	s.inputQueue = s.inputQueue[1:]
+	s.mu.Unlock()
+
+	return s.dispatchInput(id)
 }
 
 // drainWake projects (ack, through] via pendingDeskWake + projectDeskHandoff.
 // Empty deltas emit zero UI events and do not advance WakeAck. Non-empty
 // deltas emit a strictly render-only handoff_refs UI card and never prompt Pi.
-func (s *deskDaemon) drainWake(ackStr, through, gen, sid string) {
+// Errors apply exponential backoff and return true if queued inputs may still
+// proceed without starving behind a failing wake.
+func (s *deskDaemon) drainWake(ackStr, through, gen, sid string) bool {
+	failWake := func(msg string) bool {
+		s.mu.Lock()
+		s.wakeFlight, s.meta.WakeFlight = "", ""
+		s.meta.Error = msg
+		s.wakeRefusals++
+		s.wakeHold = time.Now().Add(deskDaemonWakeBackoff(s.wakeRefusals))
+		s.armWakeHoldLocked(s.wakeHold)
+		hasInputs := len(s.inputQueue) > 0
+		_ = s.saveLocked()
+		s.mu.Unlock()
+		return hasInputs
+	}
+
 	var ackNS int64
 	if ackStr != "" {
 		ackNS, _ = parseDeskStamp(ackStr)
@@ -1278,18 +1354,15 @@ func (s *deskDaemon) drainWake(ackStr, through, gen, sid string) {
 		if s.wakePending == through {
 			s.wakePending, s.meta.WakePending = "", ""
 		}
+		s.wakeRefusals = 0
+		s.wakeHold = time.Time{}
 		_ = s.saveLocked()
 		s.mu.Unlock()
-		return
+		return true
 	}
 	events, err := pendingDeskWake(time.Unix(0, ackNS), time.Unix(0, throughNS))
 	if err != nil {
-		s.mu.Lock()
-		s.wakeFlight, s.meta.WakeFlight = "", ""
-		s.meta.Error = "desk wake read: " + err.Error()
-		_ = s.saveLocked()
-		s.mu.Unlock()
-		return
+		return failWake("desk wake read: " + err.Error())
 	}
 	refs, overflow := projectDeskHandoff(events, nil)
 	if len(refs) == 0 {
@@ -1299,9 +1372,11 @@ func (s *deskDaemon) drainWake(ackStr, through, gen, sid string) {
 		if s.wakePending == through {
 			s.wakePending, s.meta.WakePending = "", ""
 		}
+		s.wakeRefusals = 0
+		s.wakeHold = time.Time{}
 		_ = s.saveLocked()
 		s.mu.Unlock()
-		return
+		return true
 	}
 
 	// Render-only UI card durably fsynced BEFORE advancing WakeAck.
@@ -1314,14 +1389,14 @@ func (s *deskDaemon) drainWake(ackStr, through, gen, sid string) {
 		RefsOverflow: overflow,
 		Text:         formatDeskHandoffRefs(refs, overflow),
 	})
+	if err != nil {
+		return failWake("desk wake UI append: " + err.Error())
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.wakeFlight, s.meta.WakeFlight = "", ""
-	if err != nil {
-		s.meta.Error = "desk wake UI append: " + err.Error()
-		_ = s.saveLocked()
-		return
-	}
+	s.wakeRefusals = 0
+	s.wakeHold = time.Time{}
 	if through > s.meta.WakeAck {
 		s.meta.WakeAck = through
 	}
@@ -1329,6 +1404,7 @@ func (s *deskDaemon) drainWake(ackStr, through, gen, sid string) {
 		s.wakePending, s.meta.WakePending = "", ""
 	}
 	_ = s.saveLocked()
+	return true
 }
 
 // buildDeskPromptWithHandoff attaches current ack-filtered read-only desk
@@ -1473,6 +1549,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		s.activity++
 		s.busy = true
 		s.activeTurnID = "turn-" + rpcID()[:12]
+		s.textCarry, s.thinkingCarry = "", ""
 		s.phaseLocked()
 		if err := s.saveLocked(); err != nil {
 			return err
@@ -1495,7 +1572,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		if json.Unmarshal(raw, &u) == nil && u.Event.Delta != "" {
 			switch u.Event.Type {
 			case "text_delta":
-				delta, trunc := deskDaemonSafeDelta(u.Event.Delta)
+				delta, trunc := deskDaemonSafeDeltaWithCarry(&s.textCarry, u.Event.Delta)
 				if delta != "" {
 					_, _ = s.stream.Append(DeskUIEvent{
 						Kind:       DeskUIEventAssistantTextDelta,
@@ -1509,7 +1586,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 					})
 				}
 			case "thinking_delta":
-				delta, trunc := deskDaemonSafeDelta(u.Event.Delta)
+				delta, trunc := deskDaemonSafeDeltaWithCarry(&s.thinkingCarry, u.Event.Delta)
 				if delta != "" {
 					_, _ = s.stream.Append(DeskUIEvent{
 						Kind:       DeskUIEventAssistantThinkingDelta,
@@ -1526,6 +1603,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		}
 
 	case "message_end":
+		s.textCarry, s.thinkingCarry = "", ""
 		var m rpcViewMessage
 		if json.Unmarshal(rec.Message, &m) == nil && m.Role == "assistant" {
 			text := rpcViewContent(m.Content)
@@ -1666,6 +1744,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		s.activity++
 		s.busy = false
 		s.settled++
+		s.textCarry, s.thinkingCarry = "", ""
 		s.meta.LastTurnAt = now
 		turnID := s.activeTurnID
 		doneInputID := s.activeInputID
@@ -1881,6 +1960,9 @@ func (s *deskDaemon) finish(ctx context.Context, cause error) error {
 	s.meta.ChildPID, s.meta.ChildStart = 0, ""
 	s.busy = false
 	s.rotating = false
+	if s.wakeTimer != nil {
+		s.wakeTimer.Stop()
+	}
 	switch {
 	case cause != nil:
 		s.meta.Phase, s.meta.Error = deskDaemonPhaseFailed, cause.Error()

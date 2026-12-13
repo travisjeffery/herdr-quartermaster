@@ -667,10 +667,37 @@ func (u *deskUIStream) Close() error {
 	return nil
 }
 
+const deskDaemonDeltaCarryBytes = 128
+
 func deskDaemonSafeDelta(s string) (string, bool) {
 	s = rpcViewRedact(s)
 	if len(s) <= deskDaemonDeltaMaxBytes {
 		return s, false
 	}
 	return strings.ToValidUTF8(s[:deskDaemonDeltaMaxBytes], ""), true
+}
+
+// deskDaemonSafeDeltaWithCarry redacts s while also checking a small sliding
+// lookback window (*carry) so credentials split across consecutive streaming
+// deltas are redacted instead of leaking across chunk boundaries.
+func deskDaemonSafeDeltaWithCarry(carry *string, raw string) (string, bool) {
+	safe, trunc := deskDaemonSafeDelta(raw)
+	if carry == nil {
+		return safe, trunc
+	}
+	prev := *carry
+	combined := prev + raw
+	if len(combined) > deskDaemonDeltaCarryBytes {
+		*carry = strings.ToValidUTF8(combined[len(combined)-deskDaemonDeltaCarryBytes:], "")
+	} else {
+		*carry = combined
+	}
+	if prev == "" {
+		return safe, trunc
+	}
+	redactedCombined := rpcViewRedact(combined)
+	if redactedCombined != rpcViewRedact(prev)+rpcViewRedact(raw) && strings.Contains(redactedCombined, "[redacted]") {
+		return "[redacted]", trunc
+	}
+	return safe, trunc
 }

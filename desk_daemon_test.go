@@ -1054,3 +1054,187 @@ func TestDeskDaemonInboxSocketDoesNotClobberLiveTUI(t *testing.T) {
 		t.Fatalf("desk daemon clobbered live desk-inbox.sock token: %q (%v)", string(tok), err)
 	}
 }
+
+func TestDeskDaemonWakeErrorBackoffDoesNotStarveInputsOrDeadlockRotate(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	origBase := deskDaemonWakeBackoffBase
+	deskDaemonWakeBackoffBase = 50 * time.Millisecond
+	t.Cleanup(func() { deskDaemonWakeBackoffBase = origBase })
+
+	client, _ := startTestDeskDaemon(t, env.options())
+
+	// Force pendingDeskWake to fail by placing a regular file where deskEventsDir() expects a directory.
+	if err := os.WriteFile(deskEventsDir(), []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wakeStamp := deskStamp(time.Now().UTC().UnixNano())
+	if _, _, err := client.Wake(context.Background(), wakeStamp); err != nil {
+		t.Fatalf("enqueue wake: %v", err)
+	}
+	waitDeskCondition(t, "wake error recorded", func() bool {
+		st, err := client.Status(context.Background())
+		return err == nil && strings.Contains(st.Error, "desk wake read:")
+	})
+
+	// 1. Rotate must return promptly (not deadlock on s.admission) with 409 unsettled.
+	rotCtx, cancelRot := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelRot()
+	_, err := client.Rotate(rotCtx, "", true, "while-wake-failing")
+	var de *DeskDaemonError
+	if !errors.As(err, &de) || de.Code != DeskDaemonCodeUnsettled {
+		t.Fatalf("rotate during backed-off wake err = %v, want unsettled without deadlock", err)
+	}
+
+	// 2. Queued user inputs must NOT starve behind the failing wake.
+	if _, _, err := client.Submit(context.Background(), DeskSubmitInput{
+		InputID: "inp-during-wake-err",
+		Text:    "deliver despite wake error",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "input completed despite failing wake", func() bool {
+		ins, err := client.Inputs(context.Background(), "inp-during-wake-err")
+		return err == nil && len(ins) == 1 && ins[0].State == DeskInputCompleted
+	})
+
+	// 3. Clearing the filesystem fault allows backoff retry to drain the empty wake cleanly.
+	if err := os.Remove(deskEventsDir()); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "wake drained after fault cleared", func() bool {
+		st, err := client.Status(context.Background())
+		return err == nil && st.WakePending == "" && st.WakeFlight == ""
+	})
+}
+
+func TestDeskDaemonRotationCrashFencingRefusesFreshBypass(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+
+	// Simulate supervisor SIGKILL during rotation after ChildPID was cleared to 0
+	// and before the replacement child's PID was persisted.
+	if err := saveDeskDaemonMeta(deskDaemonMeta{
+		Backend:     rpcBackend,
+		PID:         999999,
+		ChildPID:    0,
+		Generation:  "gen-rot-crash",
+		SessionID:   "sess-old",
+		SessionFile: filepath.Join(env.stateDir, "old.jsonl"),
+		Phase:       deskDaemonPhaseRotating,
+		Rotation: &deskDaemonRotation{
+			ID:             "rot-1",
+			FromGeneration: "gen-rot-crash",
+			OldSessionID:   "sess-old",
+			OldSessionFile: filepath.Join(env.stateDir, "old.jsonl"),
+			Reason:         "manual",
+			Fresh:          true,
+			Result:         "starting",
+			At:             time.Now().UTC(),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both default start and --fresh MUST refuse when child ownership cannot be proven.
+	for _, fresh := range []bool{false, true} {
+		opts := env.options()
+		opts.FreshSession = fresh
+		err := serveDeskDaemon(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "cannot prove child ownership") {
+			t.Fatalf("fresh=%v err = %v, want child ownership fencing error", fresh, err)
+		}
+	}
+
+	// Once child exit was proven (Phase=failed, Rotation.Result=failed), --fresh IS allowed.
+	m := deskDaemonMeta{
+		Phase:      deskDaemonPhaseFailed,
+		ChildPID:   0,
+		Generation: "gen-failed",
+		Rotation:   &deskDaemonRotation{Result: "failed", Fresh: true},
+	}
+	opts := deskDaemonOptions{FreshSession: true}
+	if err := prepareDeskDaemonStart(&m, &opts); err != nil {
+		t.Fatalf("expected --fresh allowed after proven failed rotation, got: %v", err)
+	}
+}
+
+func TestDeskDaemonAdmitInputDoesNotStrandOnStreamAppendFailure(t *testing.T) {
+	_ = newFakeDeskDaemonEnv(t)
+	stream, err := openDeskUIStream(deskDaemonUIEventsPath(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &deskDaemon{
+		stream:      stream,
+		wake:        make(chan struct{}, 1),
+		stop:        make(chan struct{}),
+		activeTools: map[string]bool{},
+		meta:        deskDaemonMeta{Generation: "gen-1", SessionID: "sess-1", Phase: deskDaemonPhaseIdle},
+	}
+
+	// Close stream so Append fails during admission.
+	_ = stream.Close()
+	if _, _, err := d.admitInput("inp-append-fail", "web-1", "hello"); err == nil {
+		t.Fatal("expected admitInput error when UI stream Append fails")
+	}
+	// Rollback must have removed the uncommitted input file so retries do not strand.
+	if _, err := os.Stat(deskDaemonInputPath("inp-append-fail")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected rolled-back input file to be removed, stat err = %v", err)
+	}
+
+	// Reopen stream: equal retry now admits cleanly and enqueues into inputQueue.
+	stream2, err := openDeskUIStream(deskDaemonUIEventsPath(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream2.Close()
+	d.stream = stream2
+	rec, deduped, err := d.admitInput("inp-append-fail", "web-1", "hello")
+	if err != nil || deduped || rec.State != DeskInputAdmitted {
+		t.Fatalf("retry after stream recovery = (%+v, %v, %v)", rec, deduped, err)
+	}
+	if !slices.Contains(d.inputQueue, "inp-append-fail") {
+		t.Fatalf("expected inp-append-fail in inputQueue, got %v", d.inputQueue)
+	}
+
+	// Even if a pre-existing admitted file exists unqueued on disk, equal retry self-heals enqueue.
+	if err := saveDeskInput(DeskInputRecord{
+		InputID:       "inp-stranded",
+		Text:          "recover me",
+		PayloadSHA256: deskInputPayloadHash("recover me"),
+		State:         DeskInputAdmitted,
+		AdmittedAt:    time.Now().UTC(),
+		UpdatedAt:     time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec2, deduped2, err := d.admitInput("inp-stranded", "web-1", "recover me")
+	if err != nil || !deduped2 || rec2.State != DeskInputAdmitted {
+		t.Fatalf("self-heal retry = (%+v, %v, %v)", rec2, deduped2, err)
+	}
+	if !slices.Contains(d.inputQueue, "inp-stranded") {
+		t.Fatalf("expected inp-stranded self-healed into inputQueue, got %v", d.inputQueue)
+	}
+}
+
+func TestDeskDaemonSplitTokenDeltaRedaction(t *testing.T) {
+	var carry string
+	d1, _ := deskDaemonSafeDeltaWithCarry(&carry, "Authorization: Bearer ")
+	d2, _ := deskDaemonSafeDeltaWithCarry(&carry, "topsecretvalue123456")
+	if strings.Contains(d1+d2, "topsecretvalue123456") || !strings.Contains(d2, "[redacted]") {
+		t.Fatalf("split bearer token not redacted: d1=%q d2=%q", d1, d2)
+	}
+
+	carry = ""
+	s1, _ := deskDaemonSafeDeltaWithCarry(&carry, "key sk-")
+	s2, _ := deskDaemonSafeDeltaWithCarry(&carry, "abcdefghijklmnop")
+	if strings.Contains(s1+s2, "abcdefghijklmnop") || !strings.Contains(s2, "[redacted]") {
+		t.Fatalf("split api key not redacted: s1=%q s2=%q", s1, s2)
+	}
+
+	carry = ""
+	p1, _ := deskDaemonSafeDeltaWithCarry(&carry, "Hello ")
+	p2, _ := deskDaemonSafeDeltaWithCarry(&carry, "world!")
+	if p1 != "Hello " || p2 != "world!" {
+		t.Fatalf("normal prose altered: p1=%q p2=%q", p1, p2)
+	}
+}

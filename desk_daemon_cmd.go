@@ -75,6 +75,11 @@ func deskDaemonStartCmd(env commandEnv, args []string) error {
 	if err != nil || len(pos) > 0 {
 		return errors.New("usage: quartermaster desk daemon start [--fresh] [--wait 30s] [--json]")
 	}
+	if *fresh {
+		if _, alive, _ := liveDeskDaemon(); alive {
+			return errors.New("desk daemon is already running; use `quartermaster desk daemon rotate` to start a fresh model session")
+		}
+	}
 	if _, err := deskDaemonOptionsFor(env.Cfg); err != nil {
 		return err
 	}
@@ -194,9 +199,14 @@ func deskDaemonSnapshotCmd(env commandEnv, args []string) error {
 		return errors.New("usage: quartermaster desk daemon snapshot [--limit N] [--json]")
 	}
 	var snap DeskDaemonSnapshot
+	usedLive := false
 	if c, ok := DialDeskDaemon(); ok {
 		snap, err = c.Snapshot(context.Background(), *limit)
-	} else {
+		if err == nil || !errors.Is(err, errDeskDaemonDown) {
+			usedLive = true
+		}
+	}
+	if !usedLive {
 		snap, err = LoadDeskDaemonSnapshotOffline(*limit)
 	}
 	if err != nil {
@@ -363,16 +373,23 @@ func deskDaemonInputsCmd(env commandEnv, args []string) error {
 		return errors.New("usage: quartermaster desk daemon inputs [--id <input_id>] [--uncertain] [--json]")
 	}
 	var inputs []DeskInputRecord
+	usedLive := false
 	if c, ok := DialDeskDaemon(); ok {
 		inputs, err = c.Inputs(context.Background(), *inputID)
-	} else if *inputID != "" {
-		var rec DeskInputRecord
-		rec, err = loadDeskInput(*inputID)
-		if err == nil {
-			inputs = []DeskInputRecord{rec}
+		if err == nil || !errors.Is(err, errDeskDaemonDown) {
+			usedLive = true
 		}
-	} else {
-		inputs, err = listDeskInputs()
+	}
+	if !usedLive {
+		if *inputID != "" {
+			var rec DeskInputRecord
+			rec, err = loadDeskInput(*inputID)
+			if err == nil {
+				inputs = []DeskInputRecord{rec}
+			}
+		} else {
+			inputs, err = listDeskInputs()
+		}
 	}
 	if err != nil {
 		return err

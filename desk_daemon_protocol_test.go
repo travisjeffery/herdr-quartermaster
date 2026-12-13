@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -573,5 +574,243 @@ func TestDeskDaemonUnsettledRotationGuardsAndPartialLogRecovery(t *testing.T) {
 	evs, _, _, _, reason, err := stream.ReadAfter("dstream-part123456789012", 0, 10)
 	if err != nil || reason != "" || len(evs) != 2 || evs[1].Notice != "recovered" {
 		t.Fatalf("post-recovery read = (%+v, reason=%q, err=%v)", evs, reason, err)
+	}
+}
+
+func TestDeskDaemonStreamEventsErrorsPrematureEOFAndIdleClosedSeq(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, stop := startTestDeskDaemon(t, env.options())
+
+	// 1. Bad token on StreamEvents returns unauthorized (401), never nil.
+	badClient := NewDeskDaemonClient(deskDaemonSocket(), "wrong-token")
+	err := badClient.StreamEvents(context.Background(), "", 0, func(DeskDaemonStreamFrame) error { return nil })
+	var de *DeskDaemonError
+	if !errors.As(err, &de) || de.Code != DeskDaemonCodeUnauthorized || de.HTTPStatus() != 401 {
+		t.Fatalf("bad token StreamEvents err = %v, want unauthorized (401)", err)
+	}
+
+	// 2. Bad token via ServeEventsSSE returns HTTP 401 (never empty 200 OK).
+	badProj := &DeskDaemonHTTPProjection{
+		Dial: func() (*DeskDaemonClient, bool) { return badClient, true },
+	}
+	rec := httptest.NewRecorder()
+	badProj.ServeEventsSSE(rec, httptest.NewRequest(http.MethodGet, "/events", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad token ServeEventsSSE = %d body=%q, want 401", rec.Code, rec.Body.String())
+	}
+
+	// 3. Invalid after_seq=-1 preserves DeskDaemonCodeBadRequest (400).
+	err = client.StreamEvents(context.Background(), "", -1, func(DeskDaemonStreamFrame) error { return nil })
+	if !errors.As(err, &de) || de.Code != DeskDaemonCodeBadRequest || de.HTTPStatus() != 400 {
+		t.Fatalf("negative after_seq StreamEvents err = %v, want bad_request (400)", err)
+	}
+
+	// 4. Live bad token on ServeStatus/ServeSnapshot/ServeInputs propagates 401
+	// instead of silently masking it with offline fallback.
+	for _, tc := range []struct {
+		name string
+		fn   http.HandlerFunc
+		path string
+	}{
+		{"status", badProj.ServeStatus, "/status"},
+		{"snapshot", badProj.ServeSnapshot, "/snapshot"},
+		{"inputs", badProj.ServeInputs, "/inputs"},
+	} {
+		r := httptest.NewRecorder()
+		tc.fn(r, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if r.Code != http.StatusUnauthorized {
+			t.Fatalf("bad token %s = %d, want 401", tc.name, r.Code)
+		}
+	}
+
+	// 5. `desk daemon start --fresh` while daemon is running points caller to rotate.
+	cfg := defaultConfig()
+	cfg.CoordinatorMode = coordinatorModeDelegated
+	cfg.CoordinatorAgent = "pi"
+	var out bytes.Buffer
+	err = deskDaemonCmd(commandEnv{Cfg: cfg, Stdout: &out}, []string{"start", "--fresh"})
+	if err == nil || !strings.Contains(err.Error(), "rotate") {
+		t.Fatalf("start --fresh while running err = %v, want guidance to rotate", err)
+	}
+
+	// 6. Premature EOF (both immediate close simulating connection-cap drop AND
+	// close after reading request line) returns 503 Unavailable in StreamEvents
+	// and ServeEventsSSE, never empty 200 OK.
+	for _, readFirst := range []bool{false, true} {
+		dropDir, err := os.MkdirTemp("", "qdrop")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dropDir) })
+		dropSock := filepath.Join(dropDir, "drop.sock")
+		dropL, err := net.Listen("unix", dropSock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func(rf bool) {
+			for {
+				c, aerr := dropL.Accept()
+				if aerr != nil {
+					return
+				}
+				if rf {
+					_, _ = bufio.NewReader(c).ReadBytes('\n')
+				}
+				_ = c.Close()
+			}
+		}(readFirst)
+		t.Cleanup(func() { _ = dropL.Close() })
+		dropClient := NewDeskDaemonClient(dropSock, "tok")
+		err = dropClient.StreamEvents(context.Background(), "", 0, func(DeskDaemonStreamFrame) error { return nil })
+		if !errors.As(err, &de) || de.Code != DeskDaemonCodeUnavailable || de.HTTPStatus() != 503 {
+			t.Fatalf("premature EOF (readFirst=%v) StreamEvents err = %v, want unavailable (503)", readFirst, err)
+		}
+		dropProj := &DeskDaemonHTTPProjection{
+			Dial: func() (*DeskDaemonClient, bool) { return dropClient, true },
+		}
+		recDrop := httptest.NewRecorder()
+		dropProj.ServeEventsSSE(recDrop, httptest.NewRequest(http.MethodGet, "/events", nil))
+		if recDrop.Code != http.StatusServiceUnavailable {
+			t.Fatalf("premature EOF (readFirst=%v) ServeEventsSSE = %d, want 503", readFirst, recDrop.Code)
+		}
+	}
+
+	// 7. Idle stream tail from afterSeq=lastSeq receives closed frame with LastSeq==lastSeq (not 0).
+	st, err := client.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyCh := make(chan struct{})
+	closedCh := make(chan DeskDaemonStreamFrame, 1)
+	go func() {
+		_ = client.StreamEvents(context.Background(), st.StreamID, st.LastSeq, func(f DeskDaemonStreamFrame) error {
+			if f.Type == "ready" {
+				close(readyCh)
+			}
+			if f.Type == "closed" {
+				closedCh <- f
+			}
+			return nil
+		})
+	}()
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for idle stream ready")
+	}
+	stop()
+	select {
+	case cf := <-closedCh:
+		if cf.LastSeq != st.LastSeq {
+			t.Fatalf("idle closed LastSeq = %d, want %d", cf.LastSeq, st.LastSeq)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for closed frame")
+	}
+}
+
+func TestDeskDaemonStaleSocketFallsBackOffline(t *testing.T) {
+	_ = newFakeDeskDaemonEnv(t)
+
+	// Seed offline daemon metadata, UI event, and an uncertain input.
+	if err := saveDeskDaemonMeta(deskDaemonMeta{
+		Backend:    rpcBackend,
+		PID:        999999,
+		PIDStart:   "proc:1",
+		Phase:      deskDaemonPhaseIdle,
+		Generation: "gen-crashed",
+		StreamID:   "dstream-stale1234567890",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveDeskInput(DeskInputRecord{
+		InputID:       "stale-uncertain-1",
+		Text:          "inspect after sigkill",
+		PayloadSHA256: deskInputPayloadHash("inspect after sigkill"),
+		State:         DeskInputUncertain,
+		AdmittedAt:    time.Now().UTC(),
+		UncertainAt:   time.Now().UTC(),
+		UpdatedAt:     time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Leave behind a stale desk-daemon.sock + .token (simulating SIGKILL/OOM).
+	if err := rpcPrivateDir(piControlDir()); err != nil {
+		t.Fatal(err)
+	}
+	sock := deskDaemonSocket()
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close the underlying fd without unlinking the socket file so Dial returns ECONNREFUSED.
+	ul := l.(*net.UnixListener)
+	ul.SetUnlinkOnClose(false)
+	_ = ul.Close()
+	if err := writeAtomicMode(sock+".token", []byte("stale-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// HTTP projection handlers must fall back cleanly to offline disk state.
+	proj := &DeskDaemonHTTPProjection{}
+	for _, tc := range []struct {
+		name string
+		fn   http.HandlerFunc
+		path string
+	}{
+		{"status", proj.ServeStatus, "/status"},
+		{"snapshot", proj.ServeSnapshot, "/snapshot"},
+		{"inputs", proj.ServeInputs, "/inputs?uncertain=1"},
+		{"input_by_id", proj.ServeInputs, "/inputs?input_id=stale-uncertain-1"},
+	} {
+		rec := httptest.NewRecorder()
+		tc.fn(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("stale socket %s = %d body=%q, want 200 offline fallback", tc.name, rec.Code, rec.Body.String())
+		}
+		var rep DeskDaemonReply
+		if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil || !rep.OK {
+			t.Fatalf("stale socket %s bad body: %q (%v)", tc.name, rec.Body.String(), err)
+		}
+		switch tc.name {
+		case "status":
+			if rep.Status == nil || rep.Status.Alive || !rep.Status.Stale || rep.Status.UncertainInputs != 1 {
+				t.Fatalf("stale socket status = %+v", rep.Status)
+			}
+		case "snapshot":
+			if rep.Snapshot == nil || len(rep.Snapshot.UncertainInputs) != 1 {
+				t.Fatalf("stale socket snapshot = %+v", rep.Snapshot)
+			}
+		case "inputs":
+			if len(rep.Inputs) != 1 || rep.Inputs[0].InputID != "stale-uncertain-1" {
+				t.Fatalf("stale socket inputs = %+v", rep.Inputs)
+			}
+		case "input_by_id":
+			if rep.Input == nil || rep.Input.InputID != "stale-uncertain-1" {
+				t.Fatalf("stale socket input_by_id = %+v", rep.Input)
+			}
+		}
+	}
+
+	// CLI snapshot and inputs commands must also fall back cleanly on stale socket.
+	var snapBuf bytes.Buffer
+	if err := deskDaemonCmd(commandEnv{Cfg: defaultConfig(), Stdout: &snapBuf}, []string{"snapshot", "--json"}); err != nil {
+		t.Fatalf("CLI stale-socket snapshot err = %v", err)
+	}
+	var snap DeskDaemonSnapshot
+	if err := json.Unmarshal(snapBuf.Bytes(), &snap); err != nil || len(snap.UncertainInputs) != 1 {
+		t.Fatalf("CLI stale-socket snapshot = %q (%v)", snapBuf.String(), err)
+	}
+
+	var inBuf bytes.Buffer
+	if err := deskDaemonCmd(commandEnv{Cfg: defaultConfig(), Stdout: &inBuf}, []string{"inputs", "--uncertain", "--json"}); err != nil {
+		t.Fatalf("CLI stale-socket inputs err = %v", err)
+	}
+	var inDoc struct {
+		Inputs []DeskInputRecord `json:"inputs"`
+	}
+	if err := json.Unmarshal(inBuf.Bytes(), &inDoc); err != nil || len(inDoc.Inputs) != 1 || inDoc.Inputs[0].InputID != "stale-uncertain-1" {
+		t.Fatalf("CLI stale-socket inputs = %q (%v)", inBuf.String(), err)
 	}
 }
