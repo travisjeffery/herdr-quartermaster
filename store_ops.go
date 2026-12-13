@@ -88,7 +88,7 @@ var (
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "store",
-		Usage: "init|doctor|backup|basebackup|recover|restore-verify|wal|import|export-legacy|install|uninstall|serve|tls|reopen|witness ...   manage the dedicated PostgreSQL store (quartermaster store help)",
+		Usage: "init|doctor|backup|basebackup|recover|restore-verify|wal|import|export-legacy|rollback-check|install|uninstall|serve|tls|reopen|witness ...   manage the dedicated PostgreSQL store (quartermaster store help)",
 		Run:   func(env commandEnv, args []string) error { return storeCmd(liveStoreOpsEnv(env), args) },
 	})
 }
@@ -110,6 +110,9 @@ const storeUsage = `usage:
   quartermaster store restore-verify [options] [--file PATH] [--offline] [--no-health] [--json]
   quartermaster store import [options] [--from-beads DIR] [--from-state DIR] [--from-snapshot] [--dry-run|--verify-only] [--json]
   quartermaster store export-legacy [options] --out DIR [--since RFC3339|--all] [--json]
+  quartermaster store rollback-check [options] [--from-beads DIR] [--from-state DIR]
+                                     [--legacy-prefix PREFIX] [--event-consumer-reset NOTE]
+                                     [--user ROLE] [--json]
   quartermaster store install [options] [--no-start] [--json]
   quartermaster store uninstall [options] [--json]
   quartermaster store serve [options] [--postgres-bin PATH]
@@ -981,7 +984,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "tls":
 		return storeTLSCmd(e, rest)
 	default:
-		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, wal, restore-verify, import, export-legacy, install, uninstall, serve, tls, reopen, witness, help)", sub)
+		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, wal, restore-verify, import, export-legacy, rollback-check, install, uninstall, serve, tls, reopen, witness, help)", sub)
 	}
 }
 
