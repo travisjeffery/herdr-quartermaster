@@ -1,0 +1,19 @@
+{
+  "name": "Quartermaster Desk & Inbox",
+  "short_name": "Quartermaster",
+  "description": "Tailnet operator desk chat, decision cards, and fleet status",
+  "start_url": "/inbox",
+  "scope": "/inbox",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
+  "icons": [
+    {
+      "src": "/inbox/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -42,11 +42,12 @@ const (
 // tapInboxEnv supplies the read-only live sources rendered on /inbox and
 // /inbox.json. Tests replace it with deterministic fakes.
 type tapInboxEnv struct {
-	active     func() ([]Bead, error)
-	agents     func() ([]Agent, error)
-	loadState  func() TickerState
-	loadSnooze func() SnoozeState
-	distill    *distillEnv
+	active          func() ([]Bead, error)
+	agents          func() ([]Agent, error)
+	loadState       func() TickerState
+	loadSnooze      func() SnoozeState
+	listDelegations func() ([]Delegation, error)
+	distill         *distillEnv
 }
 
 func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
@@ -59,9 +60,10 @@ func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
 			agents, _, err := hh.observedAgents()
 			return agents, err
 		},
-		loadState:  loadState,
-		loadSnooze: loadSnoozeState,
-		distill:    &dEnv,
+		loadState:       loadState,
+		loadSnooze:      loadSnoozeState,
+		listDelegations: ListDelegations,
+		distill:         &dEnv,
 	}
 }
 
@@ -419,8 +421,17 @@ type inboxSnapshot struct {
 	Plans           []inboxPlan            `json:"plans"`
 	Proposals       []inboxDistillProposal `json:"proposals"`
 	ReadyToMerge    []inboxReadyPR         `json:"ready_to_merge"`
+	Delegations     []inboxDelegation      `json:"delegations,omitempty"`
+	Fleet           []inboxFleetThread     `json:"fleet,omitempty"`
+	FleetCounts     inboxFleetCounts       `json:"fleet_counts,omitempty"`
+	Desk            *inboxDeskSummary      `json:"desk,omitempty"`
 
-	ParkedSummary string `json:"-"`
+	ParkedSummary string       `json:"-"`
+	CSPNonce      string       `json:"-"`
+	MetaCSP       string       `json:"-"`
+	InlineCSS     template.CSS `json:"-"`
+	InlineJS      template.JS  `json:"-"`
+	DefaultTab    string       `json:"-"`
 }
 
 type inboxViewer struct {
@@ -622,11 +633,24 @@ func (s *tapServer) handleInbox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if host, isWorker := s.deskWorkerHost(ident); isWorker {
+		s.refuse(w, http.StatusForbidden, "", fmt.Sprintf("device %s is worker host %q's tailnet node and is not allowed", sanitizeDesktopLine(ident.Device, 64), host))
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		s.refuse(w, http.StatusMethodNotAllowed, "", "inbox is read-only (GET only)")
 		return
 	}
-	snap := s.buildInbox(ident, s.now())
+	snap := s.buildInbox(r.Context(), ident, s.now())
+	nonce := newTapCSPNonce()
+	snap.CSPNonce = nonce
+	snap.MetaCSP = tapInboxMetaCSP(nonce)
+	snap.InlineCSS = tapInboxInlineCSS()
+	snap.InlineJS = tapInboxInlineJS()
+	snap.DefaultTab = "inbox"
+	if snap.Counts.Total() == 0 && snap.Desk != nil && snap.Desk.Alive {
+		snap.DefaultTab = "desk"
+	}
 	var buf bytes.Buffer
 	if err := tapInboxTmpl.Execute(&buf, snap); err != nil {
 		s.logf("tap: render inbox: %v", err)
@@ -635,6 +659,8 @@ func (s *tapServer) handleInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 	_, _ = w.Write(buf.Bytes())
 }
 
@@ -643,11 +669,15 @@ func (s *tapServer) handleInboxJSON(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if host, isWorker := s.deskWorkerHost(ident); isWorker {
+		s.refuseJSON(w, http.StatusForbidden, "", fmt.Sprintf("device %s is worker host %q's tailnet node and is not allowed", sanitizeDesktopLine(ident.Device, 64), host))
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "inbox.json is read-only (GET only)")
 		return
 	}
-	snap := s.buildInbox(ident, s.now())
+	snap := s.buildInbox(r.Context(), ident, s.now())
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetIndent("", "  ")
@@ -658,6 +688,8 @@ func (s *tapServer) handleInboxJSON(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 	_, _ = w.Write(buf.Bytes())
 }
 
@@ -1091,7 +1123,7 @@ func (s *tapServer) collectPendingDistillProposals() ([]inboxDistillProposal, er
 }
 
 // buildInbox gathers all live queues without mutating any state.
-func (s *tapServer) buildInbox(ident tapIdentity, now time.Time) inboxSnapshot {
+func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.Time) inboxSnapshot {
 	snap := inboxSnapshot{
 		Version:      1,
 		GeneratedAt:  now,
@@ -1195,7 +1227,11 @@ func (s *tapServer) buildInbox(ident tapIdentity, now time.Time) inboxSnapshot {
 		if classify(th) == GroupReady && th.PR != nil {
 			snap.ReadyToMerge = append(snap.ReadyToMerge, s.buildReadyPRItem(th))
 		}
+		fleetItem, grp := buildInboxFleetThread(th, now)
+		snap.Fleet = append(snap.Fleet, fleetItem)
+		recordFleetCount(&snap.FleetCounts, grp)
 	}
+	sortInboxFleet(snap.Fleet)
 
 	sort.Slice(snap.Prompts, func(i, j int) bool {
 		return snap.Prompts[i].Bead < snap.Prompts[j].Bead
@@ -1230,6 +1266,18 @@ func (s *tapServer) buildInbox(ident tapIdentity, now time.Time) inboxSnapshot {
 	} else {
 		snap.Proposals = proposals
 	}
+
+	if dlgs, activeD, parkedD, recentD, derr := s.collectInboxDelegations(); derr != nil {
+		snap.Warnings = append(snap.Warnings, "delegations unavailable: "+derr.Error())
+	} else {
+		snap.Delegations = dlgs
+		snap.FleetCounts.ActiveDelegations = activeD
+		snap.FleetCounts.ParkedDelegations = parkedD
+		snap.FleetCounts.RecentDelegations = recentD
+	}
+
+	deskSummary := s.deskStatusNow(ctx)
+	snap.Desk = &deskSummary
 
 	snap.Counts = inboxCounts{
 		Prompts:         len(snap.Prompts),
@@ -2016,136 +2064,103 @@ var tapInboxFuncs = template.FuncMap{
 			return "info"
 		}
 	},
+	"delegationTone": delegationBadgeTone,
+	"fleetGroupTone": fleetGroupBadgeTone,
+	"shortID":        shortDisplayID,
+	"totalDelegations": func(c inboxFleetCounts) int {
+		return c.ActiveDelegations + c.ParkedDelegations + c.RecentDelegations
+	},
 }
 
 var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Parse(`<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Quartermaster">
+<meta name="theme-color" content="#f6f8fa" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="/inbox/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/inbox/icon.svg">
+<link rel="apple-touch-icon" href="/inbox/icon.svg">
 <title>Quartermaster Inbox{{if gt .Counts.Total 0}} ({{.Counts.Total}}){{end}}</title>
-<style>
-:root{
-  --bg:#f6f8fa;--surface:#ffffff;--surface-alt:#f0f3f6;--border:#d0d7de;
-  --text:#1f2328;--muted:#59636e;--accent:#0969da;--accent-bg:#ddf4ff;
-  --ok:#1a7f37;--ok-bg:#dafbe1;--warn:#9a6700;--warn-bg:#fff8c5;
-  --high:#bc4c00;--high-bg:#fff1e5;--crit:#cf222e;--crit-bg:#ffebe9;
-  --radius:12px;
-}
-@media (prefers-color-scheme:dark){
-  :root{
-    --bg:#0d1117;--surface:#161b22;--surface-alt:#1f2630;--border:#30363d;
-    --text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--accent-bg:#122d4a;
-    --ok:#3fb950;--ok-bg:#122f1e;--warn:#d29922;--warn-bg:#33260b;
-    --high:#f0883e;--high-bg:#3b200c;--crit:#f85149;--crit-bg:#3d1418;
-  }
-}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.45;-webkit-text-size-adjust:100%}
-a{color:var(--accent);text-decoration:none}
-a:hover{text-decoration:underline}
-.wrap{max-width:52rem;margin:0 auto;padding:12px 14px 36px}
-header{position:sticky;top:0;z-index:10;background:var(--bg);padding:10px 0 12px;border-bottom:1px solid var(--border);margin-bottom:16px}
-.top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-h1{font-size:1.25rem;margin:0;letter-spacing:-0.01em}
-.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:7px 13px;border-radius:9px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:.9rem;font-weight:600;cursor:pointer;text-decoration:none}
-.btn:hover{text-decoration:none;border-color:var(--accent)}
-.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
-.btn-primary:hover{opacity:.92}
-.toggle{display:inline-flex;align-items:center;gap:5px;font-size:.82rem;color:var(--muted);padding:4px 8px;border-radius:8px;border:1px solid var(--border);background:var(--surface);cursor:pointer;user-select:none}
-.badges{display:flex;gap:8px;margin-top:10px;overflow-x:auto;padding-bottom:2px}
-.pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:.82rem;font-weight:600;white-space:nowrap}
-.pill .n{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;border-radius:999px;background:var(--surface-alt);font-size:.76rem}
-.pill.has .n{background:var(--accent);color:#fff}
-.warn-banner{background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn);border-radius:var(--radius);padding:10px 12px;margin-bottom:14px;font-size:.88rem}
-.empty-all{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:24px 16px;text-align:center;color:var(--muted);margin:14px 0}
-section{margin:18px 0 24px}
-.sec-head{display:flex;align-items:baseline;justify-content:space-between;margin:0 0 10px}
-.sec-head h2{font-size:1rem;margin:0;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
-.sec-empty{color:var(--muted);font-size:.88rem;padding:10px 12px;background:var(--surface);border:1px dashed var(--border);border-radius:var(--radius)}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:14px;margin-bottom:12px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
-.card.crit{border-color:var(--crit);box-shadow:0 0 0 1px var(--crit)}
-.card.high{border-color:var(--high)}
-.card-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;font-size:.8rem;color:var(--muted)}
-.bead{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;color:var(--text);font-size:.85rem}
-.tag{display:inline-flex;align-items:center;padding:2px 7px;border-radius:6px;font-size:.75rem;font-weight:700;background:var(--surface-alt);color:var(--muted);border:1px solid var(--border)}
-.tag.low{background:var(--ok-bg);color:var(--ok);border-color:transparent}
-.tag.med{background:var(--accent-bg);color:var(--accent);border-color:transparent}
-.tag.high{background:var(--high-bg);color:var(--high);border-color:transparent}
-.tag.crit{background:var(--crit-bg);color:var(--crit);border-color:var(--crit)}
-.tag.warn{background:var(--warn-bg);color:var(--warn);border-color:transparent}
-.tag.ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}
-.card-title{font-size:1.02rem;font-weight:700;margin:2px 0 6px}
-.card-sub{font-size:.88rem;color:var(--muted);margin:0 0 8px}
-.details{font-size:.92rem;margin:6px 0 10px;white-space:pre-wrap}
-pre{margin:8px 0;padding:10px 12px;background:var(--surface-alt);border:1px solid var(--border);border-radius:9px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.84rem;white-space:pre-wrap;word-break:break-word;overflow-x:auto}
-.rec{margin:10px 0;padding:10px 12px;border-radius:9px;background:var(--accent-bg);border-left:4px solid var(--accent);font-size:.9rem}
-.rec strong{display:block;margin-bottom:2px}
-.ev-card{margin:10px 0;padding:10px 12px;border-radius:9px;background:var(--surface-alt);border:1px solid var(--border);font-size:.86rem}
-.ev-title{font-weight:700;margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.iac-counts{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
-.iac-pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.78rem;font-weight:700}
-.iac-c{background:var(--ok-bg);color:var(--ok)}
-.iac-u{background:var(--accent-bg);color:var(--accent)}
-.iac-r{background:var(--high-bg);color:var(--high)}
-.iac-d{background:var(--crit-bg);color:var(--crit)}
-.ev-links{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
-.ev-link{display:inline-flex;align-items:center;padding:4px 9px;border-radius:7px;border:1px solid var(--border);background:var(--surface);font-size:.82rem;font-weight:600}
-.opts{display:flex;flex-direction:column;gap:8px;margin-top:10px}
-.opt-btn{display:flex;flex-direction:column;align-items:flex-start;gap:3px;width:100%;min-height:46px;padding:10px 13px;border-radius:10px;border:1px solid var(--border);background:var(--surface-alt);color:var(--text);text-decoration:none}
-.opt-btn:hover{border-color:var(--accent);text-decoration:none}
-.opt-btn.rec-opt{border-color:var(--accent);background:var(--accent-bg)}
-.opt-btn.readonly{cursor:default}
-.opt-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;width:100%;font-weight:600;font-size:.94rem}
-.opt-desc{font-size:.82rem;color:var(--muted)}
-.run-box{position:relative}
-.copy-btn{min-height:34px;padding:4px 10px;font-size:.8rem}
-.steps{margin:8px 0;padding-left:0;list-style:none;display:flex;flex-direction:column;gap:6px}
-.step{padding:8px 10px;border-radius:8px;background:var(--surface-alt);border:1px solid var(--border);font-size:.86rem}
-.step-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600}
-.step-why{font-size:.82rem;color:var(--muted);margin-top:3px}
-.milestones{margin-top:10px;padding-top:8px;border-top:1px solid var(--border)}
-.ms-title{font-size:.78rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-bottom:6px}
-.ms-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:5px;font-size:.83rem}
-.ms-item{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap}
-.ms-dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--muted);display:inline-block}
-.ms-dot.ok{background:var(--ok)}
-.ms-dot.warn{background:var(--warn)}
-.ms-dot.crit{background:var(--crit)}
-.ms-dot.info{background:var(--accent)}
-.hint{font-size:.78rem;color:var(--muted);margin-top:8px}
-.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
-.parked-box{margin-top:14px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);padding:10px 12px}
-.parked-box summary{cursor:pointer;font-weight:700;font-size:.9rem;color:var(--muted);list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px}
-.parked-box summary::-webkit-details-marker{display:none}
-.parked-box summary::after{content:"Show";font-size:.78rem;font-weight:600;color:var(--accent)}
-.parked-box[open] summary::after{content:"Hide"}
-.parked-box[open] summary{margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--border)}
-.card.parked{opacity:.92;border-style:dashed}
-footer{margin-top:24px;padding-top:14px;border-top:1px solid var(--border);font-size:.82rem;color:var(--muted);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
-</style>
+<style nonce="{{.CSPNonce}}">{{.InlineCSS}}</style>
 </head>
 <body>
-<div class="wrap">
-<header>
-  <div class="top">
-    <h1>Quartermaster Inbox</h1>
-    <div class="controls">
-      <a class="btn" href="/inbox">Refresh</a>
-      <label class="toggle"><input type="checkbox" id="qm-autorefresh"> Auto (30s)</label>
+<header class="app-header">
+  <div class="header-inner">
+    <div class="top">
+      <div class="brand">
+        <span id="qm-desk-dot" class="brand-dot{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}} warn{{else if .Desk.Busy}} busy{{else}} live{{end}}{{end}}"></span>
+        <h1>Quartermaster Inbox</h1>
+      </div>
+      <div class="controls">
+        <div class="layout-seg" role="group" aria-label="Workspace layout">
+          <button type="button" class="layout-btn active" data-layout-mode="split" aria-pressed="true">Split</button>
+          <button type="button" class="layout-btn" data-layout-mode="chat" aria-pressed="false">Chat</button>
+          <button type="button" class="layout-btn" data-layout-mode="inbox" aria-pressed="false">Inbox</button>
+        </div>
+        <a class="btn" href="/inbox">Refresh</a>
+        <label class="toggle"><input type="checkbox" id="qm-autorefresh"> Auto (30s)</label>
+      </div>
     </div>
+    <nav class="badges" aria-label="Workspace summary">
+      <a id="qm-desk-pill" class="pill desk-pill{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}} warn{{else}} live{{end}}{{end}}" href="#desk">Desk <span id="qm-desk-pill-state" class="n">{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}}Uncertain{{else if .Desk.Busy}}Streaming{{else}}Live{{end}}{{else}}Offline{{end}}</span></a>
+      <a class="pill{{if gt .Counts.Prompts 0}} has{{end}}" href="#prompts">Prompts <span class="n">{{.Counts.Prompts}}</span></a>
+      <a class="pill{{if gt .Counts.Questions 0}} has{{end}}" href="#questions">Questions <span class="n">{{.Counts.Questions}}</span></a>
+      {{if gt .Counts.ParkedQuestions 0}}<a class="pill" href="#parked">Parked <span class="n">{{.Counts.ParkedQuestions}}</span></a>{{end}}
+      <a class="pill{{if gt .Counts.Plans 0}} has{{end}}" href="#plans">Plans <span class="n">{{.Counts.Plans}}</span></a>
+      <a class="pill{{if gt .Counts.Proposals 0}} has{{end}}" href="#proposals">Proposals <span class="n">{{.Counts.Proposals}}</span></a>
+      <a class="pill{{if gt .Counts.ReadyToMerge 0}} has{{end}}" href="#ready">Ready to Merge <span class="n">{{.Counts.ReadyToMerge}}</span></a>
+      <a class="pill{{if gt .FleetCounts.ActiveDelegations 0}} has{{end}}" href="#delegations">Delegations <span class="n">{{totalDelegations .FleetCounts}}</span></a>
+      <a class="pill{{if gt .FleetCounts.Working 0}} has{{end}}" href="#fleet">Fleet <span class="n">{{.FleetCounts.TotalThreads}}</span></a>
+    </nav>
   </div>
-  <nav class="badges" aria-label="Queue summary">
-    <a class="pill{{if gt .Counts.Prompts 0}} has{{end}}" href="#prompts">Prompts <span class="n">{{.Counts.Prompts}}</span></a>
-    <a class="pill{{if gt .Counts.Questions 0}} has{{end}}" href="#questions">Questions <span class="n">{{.Counts.Questions}}</span></a>
-    {{if gt .Counts.ParkedQuestions 0}}<a class="pill" href="#parked">Parked <span class="n">{{.Counts.ParkedQuestions}}</span></a>{{end}}
-    <a class="pill{{if gt .Counts.Plans 0}} has{{end}}" href="#plans">Plans <span class="n">{{.Counts.Plans}}</span></a>
-    <a class="pill{{if gt .Counts.Proposals 0}} has{{end}}" href="#proposals">Proposals <span class="n">{{.Counts.Proposals}}</span></a>
-    <a class="pill{{if gt .Counts.ReadyToMerge 0}} has{{end}}" href="#ready">Ready to Merge <span class="n">{{.Counts.ReadyToMerge}}</span></a>
-  </nav>
 </header>
 
+<main id="qm-shell" class="qm-shell" data-default-tab="{{.DefaultTab}}" data-active-tab="{{.DefaultTab}}" data-layout="split">
+  <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
+    <div id="desk-panel" class="desk-panel">
+      <div class="desk-head">
+        <div class="desk-head-left">
+          <h2>Desk Chat</h2>
+          <span id="desk-status-tag" class="tag{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}} warn{{else if .Desk.Busy}} med{{else}} ok{{end}}{{end}}">{{if and .Desk .Desk.Alive}}{{if .Desk.Busy}}Streaming{{else}}Live{{end}}{{else}}Offline (opt-in){{end}}</span>
+          <span id="desk-session-tag" class="tag mono{{if or (not .Desk) (eq .Desk.SessionID "")}} hidden{{end}}">{{if and .Desk .Desk.SessionID}}session {{shortID .Desk.SessionID}}{{end}}</span>
+        </div>
+        <div class="desk-head-actions">
+          <button type="button" id="desk-rotate-btn" class="btn btn-sm" title="Rotate model context between settled turns without clearing timeline" disabled>New context</button>
+          <button type="button" id="desk-reconnect-btn" class="btn btn-sm" title="Reload snapshot and reconnect event stream">Sync</button>
+        </div>
+      </div>
+      <div class="desk-wall-note">
+        <span>Render-only stream &amp; chat input · Decision cards require explicit card confirmation</span>
+      </div>
+      <div id="desk-banners" class="desk-banners">{{if or (not .Desk) (not .Desk.Alive)}}<div class="desk-banner offline"><div class="desk-banner-title"><span>Background desk daemon is offline (opt-in)</span></div><div class="desk-banner-body">Needs You decision cards and Delegations &amp; Fleet remain fully active. Start the opt-in daemon with <code>quartermaster desk daemon start</code> to enable live streaming chat. Any unsent draft stays saved locally in this browser.</div></div>{{end}}</div>
+      <div id="desk-handoff-strip" class="desk-handoff hidden"></div>
+      <div class="desk-timeline-wrap">
+        <div id="desk-timeline" class="desk-timeline" role="log" aria-live="polite" aria-relevant="additions text">
+          <div class="desk-empty">{{if and .Desk .Desk.Alive}}Connecting to desk stream…{{else}}No desk chat history yet.{{end}}</div>
+        </div>
+        <button type="button" id="desk-jump-latest" class="btn btn-sm btn-primary jump-latest hidden">Jump to latest</button>
+      </div>
+      <form id="desk-composer" class="desk-composer" autocomplete="off">
+        <div class="composer-row">
+          <textarea id="desk-input" class="composer-input" rows="2" placeholder="Message desk… (Cmd/Ctrl+Enter to send)" aria-label="Message desk"></textarea>
+          <button type="submit" id="desk-send-btn" class="btn btn-primary composer-send" disabled>Send</button>
+        </div>
+        <div class="composer-status">
+          <span id="desk-composer-status"></span>
+          <span id="desk-draft-meta"></span>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <div class="pane pane-inbox">
 {{range .Warnings}}
 <div class="warn-banner">{{.}}</div>
 {{end}}
@@ -2321,7 +2336,7 @@ footer{margin-top:24px;padding-top:14px;border-top:1px solid var(--border);font-
           <span class="ms-dot {{milestoneTone .Status}}"></span>
           {{if .Phase}}<strong>{{.Phase}}</strong>{{end}}
           <span>{{.Summary}}</span>
-          {{if .At}}<span class="card-sub" style="margin:0">{{.At}}</span>{{end}}
+          {{if .At}}<span class="card-sub ms-at">{{.At}}</span>{{end}}
         </li>
         {{end}}
       </ul>
@@ -2434,44 +2449,100 @@ footer{margin-top:24px;padding-top:14px;border-top:1px solid var(--border);font-
   </article>
   {{end}}
 </section>
+  </div>
 
-<footer>
+  <aside class="pane pane-fleet" aria-label="Delegations and fleet status">
+    <section id="delegations">
+      <div class="sec-head">
+        <h2>Delegations ({{totalDelegations .FleetCounts}})</h2>
+      </div>
+      {{if gt (totalDelegations .FleetCounts) 0}}
+      <div class="fleet-summary">
+        <span class="tag med">Active {{.FleetCounts.ActiveDelegations}}</span>
+        <span class="tag warn">Parked {{.FleetCounts.ParkedDelegations}}</span>
+        <span class="tag">Recent {{.FleetCounts.RecentDelegations}}</span>
+      </div>
+      {{end}}
+      {{if eq (len .Delegations) 0}}
+        <div class="sec-empty">No active, parked, or recent delegations.</div>
+      {{end}}
+      {{range .Delegations}}
+      <article class="fleet-row">
+        <div class="fleet-row-head">
+          <span class="bead">{{.ID}}</span>
+          <span class="tag {{delegationTone .State .Canceled}}">{{if .Canceled}}canceled{{else}}{{.State}}{{end}}</span>
+          {{if .Bead}}<span class="tag mono">{{.Bead}}</span>{{end}}
+          {{if .NeedsAck}}<span class="tag warn">unacked</span>{{end}}
+        </div>
+        <div class="dlg-goal">{{.Goal}}</div>
+        {{if .Summary}}<div class="dlg-summary">{{.Summary}}</div>{{end}}
+        {{if .Error}}<div class="dlg-summary">{{.Error}}</div>{{end}}
+        <div class="fleet-row-sub">
+          <span>Updated {{fmtTime .UpdatedAt}}</span>
+          {{if gt (len .Beads) 0}}<span>Beads: {{range $i, $bid := .Beads}}{{if $i}}, {{end}}{{$bid}}{{end}}</span>{{end}}
+        </div>
+        {{if .NeedsAck}}
+        <div class="actions">
+          <button type="button" class="btn btn-sm" data-desk-ack="{{.ID}}">Ack result</button>
+        </div>
+        {{end}}
+      </article>
+      {{end}}
+    </section>
+
+    <section id="fleet">
+      <div class="sec-head">
+        <h2>Fleet Threads ({{.FleetCounts.TotalThreads}})</h2>
+      </div>
+      {{if gt .FleetCounts.TotalThreads 0}}
+      <div class="fleet-summary">
+        {{if gt .FleetCounts.Waiting 0}}<span class="tag high">Waiting {{.FleetCounts.Waiting}}</span>{{end}}
+        {{if gt .FleetCounts.Working 0}}<span class="tag med">Working {{.FleetCounts.Working}}</span>{{end}}
+        {{if gt .FleetCounts.Ready 0}}<span class="tag ok">Ready {{.FleetCounts.Ready}}</span>{{end}}
+        {{if gt .FleetCounts.Failing 0}}<span class="tag crit">Failing {{.FleetCounts.Failing}}</span>{{end}}
+        {{if gt .FleetCounts.Review 0}}<span class="tag med">Review {{.FleetCounts.Review}}</span>{{end}}
+        {{if gt .FleetCounts.Blocked 0}}<span class="tag crit">Blocked {{.FleetCounts.Blocked}}</span>{{end}}
+        {{if gt .FleetCounts.Queued 0}}<span class="tag">Queued {{.FleetCounts.Queued}}</span>{{end}}
+      </div>
+      {{end}}
+      {{if eq (len .Fleet) 0}}
+        <div class="sec-empty">No active fleet threads.</div>
+      {{end}}
+      {{range .Fleet}}
+      <article class="fleet-row">
+        <div class="fleet-row-head">
+          <span class="bead">{{.Bead}}</span>
+          <span class="tag {{fleetGroupTone .Group}}">{{.Group}}</span>
+          {{if .AgentKind}}<span class="tag">{{.AgentKind}} {{.AgentStatus}}</span>{{end}}
+          {{if .Stale}}<span class="tag warn">stale</span>{{end}}
+        </div>
+        {{if .Title}}<div class="fleet-row-title">{{.Title}}</div>{{end}}
+        <div class="fleet-row-sub">
+          {{if .Level}}<span>{{.Level}}</span>{{end}}
+          {{if gt .PRNumber 0}}
+            {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">PR #{{.PRNumber}} ↗</a>{{else}}<span>PR #{{.PRNumber}}</span>{{end}}
+          {{end}}
+          {{if .Checks}}<span>{{.Checks}}</span>{{end}}
+          {{if .ReviewState}}<span>{{.ReviewState}}</span>{{end}}
+        </div>
+      </article>
+      {{end}}
+    </section>
+  </aside>
+</main>
+
+<footer class="app-footer">
   <span>Viewing as {{.Viewer.As}} from {{.Viewer.Device}}</span>
   <span>Updated {{fmtStamp .GeneratedAt}} · <a href="/inbox.json">JSON</a></span>
 </footer>
-</div>
-<script>
-(function(){
-  var cb = document.getElementById('qm-autorefresh');
-  if (cb) {
-    try {
-      cb.checked = sessionStorage.getItem('qm_inbox_autorefresh') === '1';
-      var timer = null;
-      function sync(){
-        if (timer) { clearInterval(timer); timer = null; }
-        if (cb.checked) { timer = setInterval(function(){ location.reload(); }, 30000); }
-      }
-      cb.addEventListener('change', function(){
-        try { sessionStorage.setItem('qm_inbox_autorefresh', cb.checked ? '1' : '0'); } catch(e) {}
-        sync();
-      });
-      sync();
-    } catch(e) {}
-  }
-  document.querySelectorAll('[data-copy]').forEach(function(btn){
-    btn.addEventListener('click', function(){
-      var text = btn.getAttribute('data-copy') || '';
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(function(){
-          var old = btn.textContent;
-          btn.textContent = 'Copied';
-          setTimeout(function(){ btn.textContent = old; }, 1500);
-        });
-      }
-    });
-  });
-})();
-</script>
+
+<nav class="mobile-tabs" role="tablist" aria-label="Primary views">
+  <button type="button" class="mobile-tab" role="tab" data-tab-target="desk" aria-selected="false">Desk</button>
+  <button type="button" class="mobile-tab active" role="tab" data-tab-target="inbox" aria-selected="true">Needs You <span class="tab-badge">{{.Counts.Total}}</span></button>
+  <button type="button" class="mobile-tab" role="tab" data-tab-target="fleet" aria-selected="false">Fleet <span class="tab-badge">{{.FleetCounts.TotalThreads}}</span></button>
+</nav>
+
+<script nonce="{{.CSPNonce}}">{{.InlineJS}}</script>
 </body>
 </html>`))
 

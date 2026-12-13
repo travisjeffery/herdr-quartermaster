@@ -63,29 +63,48 @@ the review, and its button is the answer.
 
 ## Tailnet Web Inbox (`/inbox`)
 
-The same Tailscale-bound tap server also hosts a persistent, mobile-first
-**Tailnet Web Inbox** with zero external assets (inline HTML/CSS only):
+The same Tailscale-bound tap server also hosts a persistent, responsive
+**Tailnet Web Inbox & Desk UI / PWA** with zero external dependencies (all
+HTML, CSS, JS, PWA manifest, and icon assets are embedded in the binary; see
+[docs/desk-web-ui.md](desk-web-ui.md)):
 
 - **`GET /`** redirects to `/inbox` after authentication.
-- **`GET /inbox`** renders a bookmarkable mobile/desktop queue page with a
-  manual Refresh button, an opt-in 30s auto-refresh toggle, summary counts,
-  and a `Viewing as TJ from <device>` identity footer.
-- **`GET /inbox.json`** returns the same live queues as JSON (keeping tool
-  prompt hashes separate from `needs_me` question hashes, and never exposing
-  `tap/secret`).
+- **`GET /inbox`** renders a responsive desktop, laptop, and mobile PWA
+  workspace uniting streaming desk chat (backed by the opt-in background desk
+  daemon, degrading cleanly when offline), Needs You decision cards, and
+  delegation/fleet visibility, with a manual Refresh button, an opt-in 30s
+  auto-refresh toggle, summary counts, and a `Viewing as <operator> from
+  <device>` identity footer.
+- **`GET /inbox.json`** returns the same live queues, delegations, fleet
+  threads, and desk daemon status summary as JSON (keeping tool prompt hashes
+  separate from `needs_me` question hashes, and never exposing `tap/secret` or
+  desk daemon socket tokens).
+- **`/inbox/desk/*`, `/inbox/manifest.webmanifest`, `/inbox/icon.svg`** serve
+  the streaming desk chat projection (`/inbox/desk/snapshot`, SSE
+  `/inbox/desk/events` with `Last-Event-ID` cursor resume, `POST
+  /inbox/desk/messages`, `POST /inbox/desk/rotate`, `POST /inbox/desk/ack`,
+  `POST /inbox/desk/reconcile`) and embedded PWA assets. Desk chat strictly
+  admits operator messages to the desk daemon and can never approve or answer
+  decision cards.
 - **`quartermaster tap url`** prints `http://<magicdns-name>:<port>/inbox`
   (for example `http://host.example-tailnet.ts.net:8642/inbox`), or
   `http://<tailscale-ip>:<port>/inbox` when MagicDNS is unavailable, when
   `[tap]` is enabled with a valid `devices` allowlist and Tailscale resolves;
   it fails closed otherwise.
 
-Every route (`/`, `/inbox`, `/inbox.json`, `/inbox/plan/<digest>`,
-`/tap-links/<bead>`, `/events`, and `/tap/<token>`) enforces the exact same fail-closed auth guard: tailnet source
-IP, `tailscale whois` lookup, and explicit membership in `[tap] devices`. Any
-non-tailnet source, failed `whois`, or disallowed device — including the host
-machine itself — receives `403` and is journalled as `TAP REFUSED: …` before
-any state is read or touched. `GET` requests never mutate state, spend nonces,
-answer prompts, or approve plans.
+Every route (`/`, `/inbox`, `/inbox.json`, `/inbox/desk/*`,
+`/inbox/manifest.webmanifest`, `/inbox/icon.svg`, `/inbox/plan/<digest>`,
+`/inbox/distill/<id>/<action>`, `/tap-links/<bead>`, `/events`, and
+`/tap/<token>`) enforces the exact same fail-closed auth guard: tailnet source
+IP, non-self-host exclusion, `tailscale whois` lookup, explicit membership in
+`[tap] devices`, and worker-host exclusion. Any non-tailnet source, failed
+`whois`, or disallowed device — including the host machine itself — receives
+`403` and is journalled as `TAP REFUSED: …` before any state is read or
+touched. Every state-changing browser `POST` (including `/inbox/desk/messages`,
+`/inbox/desk/rotate`, `/inbox/desk/ack`, and `/inbox/desk/reconcile`) enforces
+same-origin checks (`tapbrowserguard.go`) after authentication and before
+reading request bodies or mutating state. `GET` requests never mutate state,
+spend nonces, answer prompts, or approve plans.
 
 ### On-demand tap links (`GET /tap-links/<bead>`)
 

@@ -1,0 +1,1138 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func postDeskJSON(t *testing.T, s *tapServer, path string, payload any) (*httptest.ResponseRecorder, DeskDaemonReply) {
+	t.Helper()
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := tapGuardHeaders(
+		"Origin", tapGuardName,
+		"Content-Type", "application/json",
+		"Sec-Fetch-Site", "same-origin",
+		"Sec-Fetch-Dest", "empty",
+	)
+	rec := doDeskReq(s, http.MethodPost, tapGuardName+path, bytes.NewReader(b), h, tapPhoneAddr)
+	var reply DeskDaemonReply
+	_ = json.Unmarshal(rec.Body.Bytes(), &reply)
+	return rec, reply
+}
+
+func waitForDeskInputState(t *testing.T, client *DeskDaemonClient, inputID, wantState string) DeskInputRecord {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		inputs, err := client.Inputs(context.Background(), inputID)
+		if err == nil && len(inputs) == 1 && inputs[0].State == wantState {
+			return inputs[0]
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	inputs, err := client.Inputs(context.Background(), inputID)
+	t.Fatalf("timed out waiting for input %q state %q (last=%+v err=%v)", inputID, wantState, inputs, err)
+	return DeskInputRecord{}
+}
+
+func readSSEEventsUntil(t *testing.T, r io.Reader, stop func(ev DeskUIEvent) bool) []DeskUIEvent {
+	t.Helper()
+	br := bufio.NewReader(r)
+	var out []DeskUIEvent
+	var evType, evID string
+	var dataLines []string
+
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(line, "\r\n")
+			switch {
+			case trimmed == "":
+				if len(dataLines) > 0 {
+					payload := strings.Join(dataLines, "\n")
+					if evType != "reset_required" {
+						var ev DeskUIEvent
+						if uerr := json.Unmarshal([]byte(payload), &ev); uerr == nil && ev.Kind != "" {
+							if evID != "" && evID != FormatDeskUICursor(ev.StreamID, ev.Seq) {
+								t.Errorf("SSE id %q != expected cursor %q", evID, FormatDeskUICursor(ev.StreamID, ev.Seq))
+							}
+							out = append(out, ev)
+							if stop(ev) {
+								return out
+							}
+						}
+					}
+				}
+				evType, evID, dataLines = "", "", nil
+			case strings.HasPrefix(trimmed, ":"):
+			case strings.HasPrefix(trimmed, "event:"):
+				evType = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+			case strings.HasPrefix(trimmed, "id:"):
+				evID = strings.TrimSpace(strings.TrimPrefix(trimmed, "id:"))
+			case strings.HasPrefix(trimmed, "data:"):
+				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
+			}
+		}
+		if err != nil {
+			return out
+		}
+	}
+}
+
+func TestTapDeskEndToEndStreamingCursorReconnectAndReset(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, env.options())
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) {
+		return client, true
+	})
+
+	// 1. Initial GET /inbox/desk/snapshot returns live status and cursor.
+	snapRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/desk/snapshot?limit=100", nil, nil, tapPhoneAddr)
+	if snapRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox/desk/snapshot = %d %q", snapRec.Code, snapRec.Body.String())
+	}
+	var snapReply DeskDaemonReply
+	if err := json.Unmarshal(snapRec.Body.Bytes(), &snapReply); err != nil {
+		t.Fatal(err)
+	}
+	if !snapReply.OK || snapReply.Snapshot == nil || !snapReply.Snapshot.Status.Alive || snapReply.Snapshot.Cursor == "" {
+		t.Fatalf("unexpected snapshot reply: %+v", snapReply)
+	}
+	startCursor := snapReply.Snapshot.Cursor
+
+	// 2. Stale Last-Event-ID on GET /inbox/desk/events returns 410 Gone with reset_required.
+	staleRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/desk/events", nil, tapGuardHeaders("Last-Event-ID", "dstream-stale0000000000:1"), tapPhoneAddr)
+	if staleRec.Code != http.StatusGone {
+		t.Fatalf("stale Last-Event-ID = %d %q, want 410", staleRec.Code, staleRec.Body.String())
+	}
+	var staleReply DeskDaemonReply
+	if err := json.Unmarshal(staleRec.Body.Bytes(), &staleReply); err != nil {
+		t.Fatal(err)
+	}
+	if !staleReply.ResetRequired || staleReply.ResetReason != "stream_id_mismatch" {
+		t.Fatalf("stale reply = %+v, want reset_required stream_id_mismatch", staleReply)
+	}
+
+	// 3. Open live SSE stream via httptest.Server using Last-Event-ID.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r2 := r.Clone(r.Context())
+		r2.RemoteAddr = tapPhoneAddr
+		s.handler().ServeHTTP(w, r2)
+	}))
+	defer srv.Close()
+
+	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/inbox/desk/events", nil)
+	sseReq.Header.Set("Last-Event-ID", startCursor)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK || !strings.HasPrefix(sseResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("SSE open = %d ct=%q", sseResp.StatusCode, sseResp.Header.Get("Content-Type"))
+	}
+
+	// Submit a prompt over POST /inbox/desk/messages.
+	subRec, subReply := postDeskJSON(t, s, "/inbox/desk/messages", DeskSubmitInput{
+		InputID:  "web-stream-1",
+		ClientID: "web-client-a",
+		Text:     "hello streaming desk",
+	})
+	if subRec.Code != http.StatusAccepted || !subReply.OK || subReply.Input == nil || subReply.Input.InputID != "web-stream-1" {
+		t.Fatalf("POST /inbox/desk/messages = %d %+v", subRec.Code, subReply)
+	}
+
+	events := readSSEEventsUntil(t, sseResp.Body, func(ev DeskUIEvent) bool {
+		return ev.Kind == DeskUIEventTurnEnd
+	})
+	cancelSSE()
+
+	seen := map[string]bool{}
+	var prevSeq int64
+	for _, ev := range events {
+		if ev.Seq <= prevSeq {
+			t.Fatalf("non-monotonic SSE seq %d <= %d", ev.Seq, prevSeq)
+		}
+		prevSeq = ev.Seq
+		seen[ev.Kind] = true
+	}
+	for _, wantKind := range []string{
+		DeskUIEventInputAdmitted,
+		DeskUIEventInputState,
+		DeskUIEventTurnStart,
+		DeskUIEventAssistantThinkingDelta,
+		DeskUIEventToolStart,
+		DeskUIEventToolUpdate,
+		DeskUIEventToolEnd,
+		DeskUIEventAssistantTextDelta,
+		DeskUIEventAssistantMessage,
+		DeskUIEventTurnEnd,
+	} {
+		if !seen[wantKind] {
+			t.Errorf("SSE stream missing %q (seen=%v)", wantKind, seen)
+		}
+	}
+
+	// 4. Cursor reconnect from mid-stream replays only seq > midSeq and never re-prompts Pi.
+	promptsBefore := len(env.promptMessages(t))
+	midSeq := events[len(events)/2].Seq
+	midCursor := FormatDeskUICursor(snapReply.Snapshot.StreamID, midSeq)
+
+	recCtx, cancelRec := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelRec()
+	recReq, _ := http.NewRequestWithContext(recCtx, http.MethodGet, srv.URL+"/inbox/desk/events", nil)
+	recReq.Header.Set("Last-Event-ID", midCursor)
+	recResp, err := http.DefaultClient.Do(recReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recResp.Body.Close()
+
+	replayed := readSSEEventsUntil(t, recResp.Body, func(ev DeskUIEvent) bool {
+		return ev.Seq >= prevSeq
+	})
+	cancelRec()
+
+	if len(replayed) == 0 || replayed[0].Seq != midSeq+1 || replayed[len(replayed)-1].Seq != prevSeq {
+		t.Fatalf("unexpected replay slice from %d..%d: got %d events", midSeq, prevSeq, len(replayed))
+	}
+	if got := len(env.promptMessages(t)); got != promptsBefore {
+		t.Fatalf("SSE reconnect replayed prompt to Pi: %d != %d", got, promptsBefore)
+	}
+}
+
+func TestTapDeskIdempotentSubmitRetryAndConflict(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, env.options())
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) {
+		return client, true
+	})
+
+	// Empty message rejected with 400.
+	emptyRec, emptyReply := postDeskJSON(t, s, "/inbox/desk/messages", DeskSubmitInput{
+		InputID: "web-empty-1",
+		Text:    "   ",
+	})
+	if emptyRec.Code != http.StatusBadRequest || emptyReply.Code != DeskDaemonCodeBadRequest {
+		t.Fatalf("empty submit = %d %+v, want 400 bad_request", emptyRec.Code, emptyReply)
+	}
+
+	// First submission -> 202 Accepted.
+	rec1, reply1 := postDeskJSON(t, s, "/inbox/desk/messages", DeskSubmitInput{
+		InputID:  "web-idem-1",
+		ClientID: "web-client-1",
+		Text:     "check fleet health",
+	})
+	if rec1.Code != http.StatusAccepted || !reply1.OK || reply1.Deduped || reply1.Input == nil {
+		t.Fatalf("first submit = %d %+v, want 202 deduped=false", rec1.Code, reply1)
+	}
+
+	waitForDeskInputState(t, client, "web-idem-1", DeskInputCompleted)
+
+	// Identical retry -> 200 OK deduped=true, zero double-send to Pi.
+	rec2, reply2 := postDeskJSON(t, s, "/inbox/desk/messages", DeskSubmitInput{
+		InputID:  "web-idem-1",
+		ClientID: "web-client-1",
+		Text:     "check fleet health",
+	})
+	if rec2.Code != http.StatusOK || !reply2.OK || !reply2.Deduped {
+		t.Fatalf("retry submit = %d %+v, want 200 deduped=true", rec2.Code, reply2)
+	}
+	if got := len(env.promptMessages(t)); got != 1 {
+		t.Fatalf("retry double-sent prompt to Pi: got %d prompts, want 1", got)
+	}
+
+	// Conflicting payload with same input_id -> 409 Conflict.
+	rec3, reply3 := postDeskJSON(t, s, "/inbox/desk/messages", DeskSubmitInput{
+		InputID:  "web-idem-1",
+		ClientID: "web-client-1",
+		Text:     "different message",
+	})
+	if rec3.Code != http.StatusConflict || reply3.Code != DeskDaemonCodeConflict {
+		t.Fatalf("conflict submit = %d %+v, want 409 conflict", rec3.Code, reply3)
+	}
+}
+
+func TestTapDeskRotateContextPreservesTimelineAndRejectsUnsettled(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, env.options())
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) {
+		return client, true
+	})
+
+	// Complete first turn to seed the timeline.
+	rec, _ := postDeskJSON(t, s, "/inbox/desk/messages", DeskSubmitInput{
+		InputID: "web-before-rotate",
+		Text:    "before rotation message",
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("initial submit = %d %q", rec.Code, rec.Body.String())
+	}
+	waitForDeskInputState(t, client, "web-before-rotate", DeskInputCompleted)
+
+	beforeSnap, err := client.Snapshot(context.Background(), 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSessionID := beforeSnap.Status.SessionID
+	oldStreamID := beforeSnap.StreamID
+
+	// Start a held turn so the daemon is unsettled.
+	holdRec, _ := postDeskJSON(t, s, "/inbox/desk/messages", DeskSubmitInput{
+		InputID: "web-hold-1",
+		Text:    "HOLD while testing rotation refusal",
+	})
+	if holdRec.Code != http.StatusAccepted {
+		t.Fatalf("hold submit = %d %q", holdRec.Code, holdRec.Body.String())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(env.inTurnPath); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Rotate while unsettled -> 409 unsettled.
+	busyRotRec, busyRotReply := postDeskJSON(t, s, "/inbox/desk/rotate", map[string]any{
+		"fresh":  true,
+		"reason": "web_ui",
+	})
+	if busyRotRec.Code != http.StatusConflict || busyRotReply.Code != DeskDaemonCodeUnsettled {
+		t.Fatalf("rotate while busy = %d %+v, want 409 unsettled", busyRotRec.Code, busyRotReply)
+	}
+
+	// Release hold and wait for turn to settle.
+	if err := os.WriteFile(env.holdPath, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitForDeskInputState(t, client, "web-hold-1", DeskInputCompleted)
+
+	// Wait until daemon reports idle.
+	idleDeadline := time.Now().Add(5 * time.Second)
+	becameIdle := false
+	for time.Now().Before(idleDeadline) {
+		st, err := client.Status(context.Background())
+		if err == nil && st.Phase == deskDaemonPhaseIdle && !st.Busy {
+			becameIdle = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !becameIdle {
+		t.Fatal("timed out waiting for desk daemon to return idle before rotation")
+	}
+
+	// Rotate between settled turns -> 200 OK, new session, SAME stream_id, earlier timeline preserved.
+	rotRec, rotReply := postDeskJSON(t, s, "/inbox/desk/rotate", map[string]any{
+		"fresh":  true,
+		"reason": "web_ui",
+	})
+	if rotRec.Code != http.StatusOK || !rotReply.OK || rotReply.Status == nil {
+		t.Fatalf("settled rotate = %d %+v", rotRec.Code, rotReply)
+	}
+
+	// Wait for rotation to finish and session_rotated event to land.
+	var afterSnap DeskDaemonSnapshot
+	waitDeadline := time.Now().Add(10 * time.Second)
+	sawRotated := false
+	for time.Now().Before(waitDeadline) {
+		snap, err := client.Snapshot(context.Background(), 200)
+		if err == nil {
+			afterSnap = snap
+			for _, ev := range snap.Events {
+				if ev.Kind == DeskUIEventSessionRotated {
+					sawRotated = true
+					break
+				}
+			}
+			if sawRotated && snap.Status.SessionID != "" && snap.Status.SessionID != oldSessionID {
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !sawRotated {
+		t.Fatalf("missing session_rotated event after rotate; events=%+v", afterSnap.Events)
+	}
+	if afterSnap.StreamID != oldStreamID {
+		t.Fatalf("stream_id changed across rotation: %q != %q", afterSnap.StreamID, oldStreamID)
+	}
+	if afterSnap.Status.SessionID == oldSessionID {
+		t.Fatalf("session_id did not rotate: still %q", oldSessionID)
+	}
+	// Earlier user message MUST still be in the UI timeline.
+	foundOld := false
+	for _, ev := range afterSnap.Events {
+		if ev.Kind == DeskUIEventInputAdmitted && ev.InputID == "web-before-rotate" {
+			foundOld = true
+			break
+		}
+	}
+	if !foundOld {
+		t.Fatal("model-context rotation cleared earlier UI timeline messages")
+	}
+}
+
+func TestTapDeskUncertainStatusAndExplicitReconcile(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	opts := env.options()
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- serveDeskDaemon(ctx1, opts) }()
+
+	// Wait for first daemon socket.
+	var c1 *DeskDaemonClient
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
+		if c, ok := DialDeskDaemon(); ok {
+			if st, err := c.Status(context.Background()); err == nil && st.Alive {
+				c1 = c
+				break
+			}
+		}
+	}
+	if c1 == nil {
+		t.Fatal("first desk daemon failed to start")
+	}
+
+	// Submit a prompt that crashes fake Pi mid-turn.
+	if _, _, err := c1.Submit(context.Background(), DeskSubmitInput{
+		InputID: "web-crash-1",
+		Text:    "CRASH-MID-TURN please",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done1:
+	case <-time.After(10 * time.Second):
+		cancel1()
+		t.Fatal("first daemon did not exit after fake Pi crash")
+	}
+	cancel1()
+
+	// Start a new daemon supervisor; recovery marks web-crash-1 as uncertain without resending.
+	client2, _ := startTestDeskDaemon(t, opts)
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) {
+		return client2, true
+	})
+
+	// Verify /inbox/desk/snapshot and /inbox/desk/inputs?uncertain=1 surface the uncertain input.
+	snapRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/desk/snapshot", nil, nil, tapPhoneAddr)
+	if snapRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox/desk/snapshot = %d %q", snapRec.Code, snapRec.Body.String())
+	}
+	var snapReply DeskDaemonReply
+	if err := json.Unmarshal(snapRec.Body.Bytes(), &snapReply); err != nil {
+		t.Fatal(err)
+	}
+	if snapReply.Snapshot == nil || len(snapReply.Snapshot.UncertainInputs) != 1 || snapReply.Snapshot.UncertainInputs[0].InputID != "web-crash-1" {
+		t.Fatalf("uncertain_inputs = %+v, want [web-crash-1]", snapReply.Snapshot)
+	}
+	if !snapReply.Snapshot.UncertainInputs[0].SessionConfirmed {
+		t.Errorf("expected session_confirmed=true on mid-turn crash record: %+v", snapReply.Snapshot.UncertainInputs[0])
+	}
+
+	inputsRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/desk/inputs?uncertain=1", nil, nil, tapPhoneAddr)
+	if inputsRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox/desk/inputs?uncertain=1 = %d", inputsRec.Code)
+	}
+	var inputsReply DeskDaemonReply
+	if err := json.Unmarshal(inputsRec.Body.Bytes(), &inputsReply); err != nil {
+		t.Fatal(err)
+	}
+	if len(inputsReply.Inputs) != 1 || inputsReply.Inputs[0].InputID != "web-crash-1" || inputsReply.Inputs[0].State != DeskInputUncertain {
+		t.Fatalf("uncertain inputs reply = %+v", inputsReply)
+	}
+
+	// Reconcile explicitly via POST /inbox/desk/reconcile without auto-resending to Pi.
+	promptsBefore := len(env.promptMessages(t))
+	recResp, recReply := postDeskJSON(t, s, "/inbox/desk/reconcile", map[string]any{
+		"input_id": "web-crash-1",
+		"decision": "acknowledged",
+		"note":     "reviewed in web UI",
+	})
+	if recResp.Code != http.StatusOK || !recReply.OK || recReply.Input == nil || recReply.Input.State != DeskInputReconciled {
+		t.Fatalf("POST /inbox/desk/reconcile = %d %+v", recResp.Code, recReply)
+	}
+	if got := len(env.promptMessages(t)); got != promptsBefore {
+		t.Fatalf("reconcile resent prompt to Pi: %d != %d", got, promptsBefore)
+	}
+}
+
+func TestTapDeskAckDelegationResult(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, env.options())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	dlg, err := CreateDelegation(DelegationRequest{
+		Goal:      "Audit tailnet UI routes",
+		Bead:      "task-ack",
+		CreatedBy: "operator",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReplyDelegation(dlg.ID, DelegationReply{
+		State:   DelegationDone,
+		Summary: "All routes checked",
+		By:      "coordinator",
+	}, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeDeskEvent(DeskEvent{
+		Kind:         DeskDelegationDone,
+		DelegationID: dlg.ID,
+		Bead:         "task-ack",
+		Summary:      "All routes checked",
+		At:           now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) {
+		return client, true
+	})
+	s.inbox.listDelegations = ListDelegations
+
+	// Before ack: /inbox.json surfaces delegation with needs_ack=true.
+	beforeRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	if beforeRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox.json = %d", beforeRec.Code)
+	}
+	var beforeSnap inboxSnapshot
+	if err := json.Unmarshal(beforeRec.Body.Bytes(), &beforeSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(beforeSnap.Delegations) != 1 || beforeSnap.Delegations[0].ID != dlg.ID || !beforeSnap.Delegations[0].NeedsAck {
+		t.Fatalf("before delegations = %+v, want %s needs_ack=true", beforeSnap.Delegations, dlg.ID)
+	}
+
+	// Ack via POST /inbox/desk/ack.
+	ackRec, ackReply := postDeskJSON(t, s, "/inbox/desk/ack", map[string]any{
+		"ids": []string{dlg.ID},
+	})
+	if ackRec.Code != http.StatusOK || !ackReply.OK || len(ackReply.Acks) != 1 {
+		t.Fatalf("POST /inbox/desk/ack = %d %+v", ackRec.Code, ackReply)
+	}
+
+	// After ack: needs_ack clears and desk_ack event is recorded in snapshot.
+	afterRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	var afterSnap inboxSnapshot
+	if err := json.Unmarshal(afterRec.Body.Bytes(), &afterSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterSnap.Delegations) != 1 || afterSnap.Delegations[0].NeedsAck {
+		t.Fatalf("after delegations = %+v, want needs_ack=false", afterSnap.Delegations)
+	}
+
+	deskSnap, err := client.Snapshot(context.Background(), 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawAck := false
+	for _, ev := range deskSnap.Events {
+		if ev.Kind == DeskUIEventDeskAck && len(ev.AckIDs) == 1 && ev.AckIDs[0] == dlg.ID {
+			sawAck = true
+		}
+	}
+	if !sawAck {
+		t.Fatalf("snapshot missing desk_ack event for %s", dlg.ID)
+	}
+}
+
+func TestTapDeskGracefulOfflineDegradation(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	cfg := defaultConfig()
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	qBead := Bead{ID: "task-offline-q", Status: StatusNeedsMe, Title: "Approve staging toggle", Notes: questionNotes}
+	wBead := Bead{ID: "task-offline-w", Status: StatusInProgress, Title: "Build feature"}
+
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active: func() ([]Bead, error) { return []Bead{qBead, wBead}, nil },
+		agents: func() ([]Agent, error) {
+			return []Agent{{Name: "task-offline-w", Kind: "pi", Status: "working", PaneID: "w1:p1"}}, nil
+		},
+		loadState:       func() TickerState { return TickerState{} },
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+
+	// 1. GET /inbox renders offline chat notice cleanly while Needs You cards & Fleet continue working.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox while daemon offline = %d", htmlRec.Code)
+	}
+	html := htmlRec.Body.String()
+	for _, want := range []string{
+		"Background desk daemon is offline (opt-in)",
+		"task-offline-q",
+		"Approve staging toggle",
+		"task-offline-w",
+		"Build feature",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("offline /inbox HTML missing %q", want)
+		}
+	}
+
+	// 2. GET /inbox.json reports desk.alive=false with zero warnings and intact queues/fleet.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox.json = %d", jsonRec.Code)
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Warnings) != 0 {
+		t.Errorf("offline daemon produced unexpected warnings: %v", snap.Warnings)
+	}
+	if snap.Desk == nil || snap.Desk.Alive || snap.Desk.Phase != deskDaemonPhaseNone {
+		t.Fatalf("snap.Desk = %+v, want alive=false phase=none", snap.Desk)
+	}
+	if snap.Counts.Questions != 1 || len(snap.Fleet) != 2 {
+		t.Fatalf("queues/fleet degraded when daemon offline: counts=%+v fleet=%d", snap.Counts, len(snap.Fleet))
+	}
+
+	// 3. GET /inbox/desk/snapshot and /inbox/desk/status degrade cleanly to 200 read-only offline responses.
+	for _, path := range []string{"/inbox/desk/snapshot", "/inbox/desk/status"} {
+		rec := doDeskReq(s, http.MethodGet, tapGuardName+path, nil, nil, tapPhoneAddr)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s offline = %d %q, want 200", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. SSE stream and state-changing POSTs return 503 unavailable cleanly.
+	sseRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/desk/events", nil, nil, tapPhoneAddr)
+	if sseRec.Code != http.StatusServiceUnavailable {
+		t.Errorf("GET /inbox/desk/events offline = %d, want 503", sseRec.Code)
+	}
+	for path, payload := range map[string]any{
+		"/inbox/desk/messages":  DeskSubmitInput{InputID: "web-off-1", Text: "hello"},
+		"/inbox/desk/rotate":    map[string]any{"fresh": true},
+		"/inbox/desk/ack":       map[string]any{"ids": []string{"dlg-111111111111"}},
+		"/inbox/desk/reconcile": map[string]any{"input_id": "web-off-1", "decision": "acknowledged"},
+	} {
+		rec, reply := postDeskJSON(t, s, path, payload)
+		if rec.Code != http.StatusServiceUnavailable || reply.Code != DeskDaemonCodeUnavailable {
+			t.Errorf("POST %s offline = %d %+v, want 503 unavailable", path, rec.Code, reply)
+		}
+	}
+}
+
+func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Seed active, parked, and recent terminal delegations.
+	dActive, err := CreateDelegation(DelegationRequest{Goal: "Ship canary metrics", Bead: "task-work", CreatedBy: "operator"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TransitionDelegation(dActive.ID, DelegationRunning, "Started metrics rollout", "coordinator", now); err != nil {
+		t.Fatal(err)
+	}
+	dParked, err := CreateDelegation(DelegationRequest{Goal: "Wait on DNS cutover window", Bead: "task-park", CreatedBy: "operator"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TransitionDelegation(dParked.ID, DelegationParked, "Waiting for maintenance window", "coordinator", now); err != nil {
+		t.Fatal(err)
+	}
+	dDone, err := CreateDelegation(DelegationRequest{Goal: "Verify backups", Bead: "task-done", CreatedBy: "operator"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReplyDelegation(dDone.ID, DelegationReply{State: DelegationDone, Summary: "Backup check passed", By: "coordinator"}, now, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	beads := []Bead{
+		{ID: "task-work", Status: StatusInProgress, Title: "Working worker thread"},
+		{ID: "task-fail", Status: StatusInProgress, Title: "Failing checks PR"},
+		{ID: "task-blk", Status: StatusBlocked, Title: "Externally blocked task"},
+	}
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active: func() ([]Bead, error) { return beads, nil },
+		agents: func() ([]Agent, error) {
+			return []Agent{
+				{Name: "task-work", Kind: "pi", Status: "working", PaneID: "w1:p1"},
+				{Name: "task-fail", Kind: "pi", Status: "idle", PaneID: "w2:p1"},
+			}, nil
+		},
+		loadState: func() TickerState {
+			return TickerState{
+				PRs: map[string]PR{
+					"task-fail": {
+						Number: 77,
+						Title:  "Fix parser",
+						URL:    "https://github.com/example/repo/pull/77",
+						State:  "OPEN",
+						Checks: []Check{{Name: "unit", Status: "COMPLETED", Conclusion: "FAILURE"}},
+					},
+				},
+			}
+		},
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: ListDelegations,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+
+	// 1. PWA manifest and icon.
+	manRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/manifest.webmanifest", nil, nil, tapPhoneAddr)
+	if manRec.Code != http.StatusOK {
+		t.Fatalf("GET manifest = %d", manRec.Code)
+	}
+	var manifest struct {
+		Name     string `json:"name"`
+		StartURL string `json:"start_url"`
+		Display  string `json:"display"`
+		Icons    []struct {
+			Src string `json:"src"`
+		} `json:"icons"`
+	}
+	if err := json.Unmarshal(manRec.Body.Bytes(), &manifest); err != nil {
+		t.Fatalf("invalid manifest JSON: %v", err)
+	}
+	if manifest.StartURL != "/inbox" || manifest.Display != "standalone" || len(manifest.Icons) == 0 || manifest.Icons[0].Src != "/inbox/icon.svg" {
+		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+
+	iconRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/icon.svg", nil, nil, tapPhoneAddr)
+	if iconRec.Code != http.StatusOK || !strings.Contains(iconRec.Body.String(), "<svg") {
+		t.Fatalf("GET icon = %d %q", iconRec.Code, iconRec.Body.String())
+	}
+
+	// 2. Unified /inbox.json delegations & fleet visibility.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.FleetCounts.ActiveDelegations != 1 || snap.FleetCounts.ParkedDelegations != 1 || snap.FleetCounts.RecentDelegations != 1 {
+		t.Fatalf("delegation counts = %+v", snap.FleetCounts)
+	}
+	if snap.FleetCounts.TotalThreads != 3 || snap.FleetCounts.Working != 1 || snap.FleetCounts.Failing != 1 || snap.FleetCounts.Blocked != 1 {
+		t.Fatalf("fleet counts = %+v", snap.FleetCounts)
+	}
+
+	// 3. Unified /inbox HTML responsive layout, PWA tags, desk chat controls, delegations, and fleet.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox = %d", htmlRec.Code)
+	}
+	html := htmlRec.Body.String()
+	for _, want := range []string{
+		`viewport-fit=cover`,
+		`rel="manifest" href="/inbox/manifest.webmanifest"`,
+		`href="/inbox/icon.svg"`,
+		`apple-mobile-web-app-capable`,
+		`data-tab-target="desk"`,
+		`data-tab-target="inbox"`,
+		`data-tab-target="fleet"`,
+		`data-layout-mode="split"`,
+		`id="desk-panel"`,
+		`id="desk-rotate-btn"`,
+		`id="desk-composer"`,
+		`id="desk-input"`,
+		`id="desk-timeline"`,
+		"Ship canary metrics",
+		"Wait on DNS cutover window",
+		"Verify backups",
+		"Backup check passed",
+		"Working worker thread",
+		"Failing checks PR",
+		"PR #77",
+		"Externally blocked task",
+		"qm_desk_draft_v1",
+		"Last-Event-ID",
+		"reset_required",
+		"/inbox/desk/messages",
+		"/inbox/desk/rotate",
+		"/inbox/desk/ack",
+		"/inbox/desk/reconcile",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("GET /inbox HTML missing %q", want)
+		}
+	}
+}
+
+func TestTapDeskClientJSRuntimeFlows(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	scriptPath := filepath.Join(t.TempDir(), "desk_runtime_test.mjs")
+	harness := `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const deskJS = fs.readFileSync(process.argv[2], 'utf8');
+
+class MockClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...cs) { cs.forEach(c => this.set.add(c)); this.el._className = [...this.set].join(' '); }
+  remove(...cs) { cs.forEach(c => this.set.delete(c)); this.el._className = [...this.set].join(' '); }
+  toggle(c, force) {
+    if (force === undefined) { this.set.has(c) ? this.set.delete(c) : this.set.add(c); }
+    else if (force) this.set.add(c); else this.set.delete(c);
+    this.el._className = [...this.set].join(' ');
+  }
+  contains(c) { return this.set.has(c); }
+}
+
+class MockEl {
+  constructor(tag, id = '') {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.attrs = {};
+    this.children = [];
+    this.listeners = {};
+    this.style = {};
+    this._className = '';
+    this.classList = new MockClassList(this);
+    this.textContent = '';
+    this.value = '';
+    this.disabled = false;
+    this.checked = false;
+    this.open = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 1000;
+    this.clientHeight = 300;
+  }
+  set className(v) {
+    this._className = v;
+    this.classList.set = new Set(String(v).split(/\s+/).filter(Boolean));
+  }
+  get className() { return this._className; }
+  get firstChild() { return this.children[0] || null; }
+  get childNodes() { return this.children; }
+  appendChild(c) { this.children.push(c); return c; }
+  removeChild(c) {
+    const i = this.children.indexOf(c);
+    if (i >= 0) this.children.splice(i, 1);
+    // Simulate real browser behavior: emptying a scroll container collapses scrollHeight and resets scrollTop to 0.
+    if (this.children.length === 0) this.scrollTop = 0;
+    return c;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatch(ev, obj = {}) { (this.listeners[ev] || []).forEach(fn => fn({ preventDefault() {}, ...obj })); }
+  focus() {}
+}
+
+class MockStorage {
+  constructor() { this.map = new Map(); }
+  getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { this.map.set(k, String(v)); }
+  removeItem(k) { this.map.delete(k); }
+}
+
+function dumpText(node) {
+  return [node.textContent, ...node.children.map(dumpText)].filter(Boolean).join('\n');
+}
+
+function makePushStream() {
+  const queue = [];
+  let waiter = null;
+  let closed = false;
+  const enc = new TextEncoder();
+  return {
+    push(chunk) {
+      const bytes = enc.encode(chunk);
+      if (waiter) { const w = waiter; waiter = null; w({ done: false, value: bytes }); }
+      else queue.push(bytes);
+    },
+    close() {
+      closed = true;
+      if (waiter) { const w = waiter; waiter = null; w({ done: true, value: undefined }); }
+    },
+    body: {
+      getReader() {
+        return {
+          read() {
+            if (queue.length > 0) return Promise.resolve({ done: false, value: queue.shift() });
+            if (closed) return Promise.resolve({ done: true, value: undefined });
+            return new Promise((res) => { waiter = res; });
+          }
+        };
+      }
+    }
+  };
+}
+
+function sseFrame(ev) {
+  return 'id: ' + ev.stream_id + ':' + ev.seq + '\nevent: ' + ev.kind + '\ndata: ' + JSON.stringify(ev) + '\n\n';
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 20));
+
+const byId = new Map();
+const make = (tag, id) => { const e = new MockEl(tag, id); byId.set(id, e); return e; };
+
+const shell = make('main', 'qm-shell');
+shell.setAttribute('data-default-tab', 'inbox');
+make('span', 'qm-desk-dot');
+make('a', 'qm-desk-pill');
+make('span', 'qm-desk-pill-state');
+make('div', 'desk-panel');
+const statusTag = make('span', 'desk-status-tag');
+const sessionTag = make('span', 'desk-session-tag');
+const rotateBtn = make('button', 'desk-rotate-btn');
+make('button', 'desk-reconnect-btn');
+make('div', 'desk-banners');
+const handoffStrip = make('div', 'desk-handoff-strip');
+const timeline = make('div', 'desk-timeline');
+const jumpBtn = make('button', 'desk-jump-latest');
+const form = make('form', 'desk-composer');
+const input = make('textarea', 'desk-input');
+make('button', 'desk-send-btn');
+make('span', 'desk-composer-status');
+make('span', 'desk-draft-meta');
+make('input', 'qm-autorefresh');
+
+const sidebarAckBtn = new MockEl('button');
+sidebarAckBtn.setAttribute('data-desk-ack', 'dlg-sidebar-1');
+sidebarAckBtn.textContent = 'Ack result';
+
+const localStorage = new MockStorage();
+const sessionStorage = new MockStorage();
+localStorage.setItem('qm_desk_draft_v1', JSON.stringify({ text: 'keep my draft', pendingInputId: '', pendingText: '' }));
+
+const liveStream = makePushStream();
+let deferredSubmitResolve = null;
+let lastSubmittedBody = null;
+
+const mockFetch = async (url, opts = {}) => {
+  if (url.startsWith('/inbox/desk/snapshot')) {
+    // Snapshot with historical crashed turn (no turn_end), stale session_id, historical handoff_refs,
+    // and authoritative live idle status with fresh session_id and empty live handoff_refs.
+    return {
+      status: 200, ok: true,
+      async text() {
+        return JSON.stringify({
+          ok: true,
+          snapshot: {
+            stream_id: 'dstream-1',
+            base_seq: 1,
+            last_seq: 4,
+            cursor: 'dstream-1:4',
+            status: { alive: true, phase: 'idle', busy: false, session_id: 'ses-fresh-2' },
+            events: [
+              { seq: 1, stream_id: 'dstream-1', session_id: 'ses-stale-1', kind: 'input_admitted', input_id: 'constructor', text: 'crashed prompt', input_state: 'admitted' },
+              { seq: 2, stream_id: 'dstream-1', session_id: 'ses-stale-1', kind: 'turn_start', turn_id: 't-crash', input_id: 'constructor' },
+              { seq: 3, stream_id: 'dstream-1', session_id: 'ses-stale-1', kind: 'assistant_text_delta', turn_id: 't-crash', delta: 'partial before crash' },
+              { seq: 4, stream_id: 'dstream-1', session_id: 'ses-stale-1', kind: 'handoff_refs', refs: [{ kind: 'delegation_done', id: 'dlg-old-acked' }] }
+            ],
+            inputs: [
+              { input_id: 'constructor', text: 'crashed prompt', state: 'uncertain', session_confirmed: true, error: 'pi exited' }
+            ],
+            uncertain_inputs: [
+              { input_id: 'constructor', text: 'crashed prompt', state: 'uncertain', session_confirmed: true, error: 'pi exited' }
+            ],
+            handoff_refs: []
+          }
+        });
+      }
+    };
+  }
+  if (url.startsWith('/inbox/desk/events')) {
+    return { status: 200, ok: true, body: liveStream.body };
+  }
+  if (url === '/inbox/desk/messages') {
+    lastSubmittedBody = JSON.parse(opts.body);
+    return new Promise((resolve) => {
+      deferredSubmitResolve = resolve;
+    });
+  }
+  if (url === '/inbox/desk/rotate') {
+    return {
+      status: 200, ok: true,
+      async text() {
+        return JSON.stringify({ ok: true, status: { alive: true, phase: 'rotating', session_id: 'ses-fresh-2' } });
+      }
+    };
+  }
+  throw new Error('unexpected fetch: ' + url);
+};
+
+const document = {
+  visibilityState: 'visible',
+  activeElement: null,
+  body: new MockEl('body'),
+  getElementById: (id) => byId.get(id) || null,
+  querySelectorAll: (sel) => (sel === '[data-desk-ack]' ? [sidebarAckBtn] : []),
+  createElement: (tag) => new MockEl(tag),
+  addEventListener: () => {},
+};
+const windowObj = {
+  localStorage,
+  sessionStorage,
+  crypto: globalThis.crypto,
+  location: { hash: '', reload() {} },
+  addEventListener: () => {},
+};
+
+const ctx = vm.createContext({
+  window: windowObj,
+  document,
+  navigator: {},
+  fetch: mockFetch,
+  AbortController,
+  TextDecoder,
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  Date, Math, JSON, Number, String, Array, Object, Boolean, Uint8Array, RegExp, encodeURIComponent,
+});
+vm.runInContext(deskJS, ctx);
+await flush();
+
+// --- Assert Finding 2 (applySnapshot authority) + prototype-safe map keys ---
+assert.equal(input.value, 'keep my draft', 'draft must survive snapshot load');
+assert.equal(statusTag.textContent, 'Uncertain (1)', 'authoritative idle+uncertain status must not be clobbered by historical turn_start');
+assert.equal(sessionTag.textContent, 'session ses-fresh-2', 'authoritative session_id must not be clobbered by historical events');
+assert.equal(rotateBtn.disabled, false, 'New context must remain enabled when snap.status is idle');
+assert.equal(handoffStrip.classList.contains('hidden'), true, 'historical handoff_refs must not clobber empty live snap.handoff_refs');
+const snapText = dumpText(timeline);
+assert.ok(snapText.includes('partial before crash'), 'crashed turn partial text preserved');
+assert.ok(!snapText.includes('\nstreaming\n') && !snapText.endsWith('\nstreaming'), 'crashed turn must not stay stuck streaming after idle snapshot');
+
+// --- Assert Finding 1 (multi-message tool-calling turn sharing one turn_id) ---
+liveStream.push(': connected\n\n');
+liveStream.push(sseFrame({ seq: 5, stream_id: 'dstream-1', kind: 'turn_start', turn_id: 't-tool', input_id: 'inp-tool' }));
+liveStream.push(sseFrame({ seq: 6, stream_id: 'dstream-1', kind: 'assistant_text_delta', turn_id: 't-tool', delta: 'Checking logs...' }));
+liveStream.push(sseFrame({ seq: 7, stream_id: 'dstream-1', kind: 'assistant_message', turn_id: 't-tool', text: 'Checking logs...' }));
+await flush();
+assert.ok(dumpText(timeline).includes('streaming'), 'pre-tool assistant_message must NOT clear turn streaming indicator before turn_end');
+assert.equal(rotateBtn.disabled, true, 'rotate must stay disabled during tool turn');
+
+liveStream.push(sseFrame({ seq: 8, stream_id: 'dstream-1', kind: 'tool_start', turn_id: 't-tool', tool_call_id: 'call-1', tool_name: 'bash', tool_summary: 'ls' }));
+liveStream.push(sseFrame({ seq: 9, stream_id: 'dstream-1', kind: 'tool_end', turn_id: 't-tool', tool_call_id: 'call-1', tool_name: 'bash', tool_summary: 'ok' }));
+liveStream.push(sseFrame({ seq: 10, stream_id: 'dstream-1', kind: 'assistant_text_delta', turn_id: 't-tool', delta: 'Found ' }));
+await flush();
+const midToolText = dumpText(timeline);
+assert.ok(midToolText.includes('Checking logs...'), 'preamble text preserved after tool call');
+assert.ok(midToolText.includes('bash (done)'), 'tool chip rendered');
+assert.ok(midToolText.includes('Found '), 'post-tool assistant_text_delta MUST stream live instead of being dropped');
+assert.ok(midToolText.indexOf('Checking logs...') < midToolText.indexOf('bash (done)'), 'preamble before tool');
+assert.ok(midToolText.indexOf('bash (done)') < midToolText.indexOf('Found '), 'tool before post-tool answer');
+
+// --- Assert Finding 3 (scrollback preservation when scrolled up during streaming) ---
+timeline.scrollTop = 180;
+timeline.dispatch('scroll');
+liveStream.push(sseFrame({ seq: 11, stream_id: 'dstream-1', kind: 'assistant_text_delta', turn_id: 't-tool', delta: 'the fix.' }));
+await flush();
+assert.equal(timeline.scrollTop, 180, 'scrollTop must be preserved when scrolled up during streaming');
+assert.equal(jumpBtn.classList.contains('hidden'), false, 'jump-to-latest button must stay visible when scrolled up');
+
+liveStream.push(sseFrame({ seq: 12, stream_id: 'dstream-1', kind: 'assistant_message', turn_id: 't-tool', text: 'Found the fix.' }));
+liveStream.push(sseFrame({ seq: 13, stream_id: 'dstream-1', kind: 'turn_end', turn_id: 't-tool', input_id: 'inp-tool' }));
+await flush();
+const finalToolText = dumpText(timeline);
+assert.ok(finalToolText.includes('Checking logs...') && finalToolText.includes('Found the fix.'), 'both preamble and final answer preserved after turn_end');
+assert.equal(rotateBtn.disabled, false, 'rotate re-enables after turn_end');
+
+// --- Assert Finding 2b (live rejected/inline-completed input_state clears busy/phase) ---
+liveStream.push(sseFrame({ seq: 14, stream_id: 'dstream-1', kind: 'input_admitted', input_id: 'inp-rej', text: 'bad', input_state: 'admitted' }));
+liveStream.push(sseFrame({ seq: 15, stream_id: 'dstream-1', kind: 'input_state', input_id: 'inp-rej', input_state: 'inflight' }));
+await flush();
+assert.equal(rotateBtn.disabled, true, 'busy on inflight disables rotate');
+liveStream.push(sseFrame({ seq: 16, stream_id: 'dstream-1', kind: 'input_state', input_id: 'inp-rej', input_state: 'rejected', error: true, notice: 'provider rejected' }));
+await flush();
+assert.equal(rotateBtn.disabled, false, 'rejected input_state must clear busy and re-enable rotate');
+
+// --- Assert Finding 4 (SSE input_state ahead of HTTP POST 202 must never regress state) ---
+input.value = 'fast command';
+form.dispatch('submit');
+await flush();
+assert.ok(lastSubmittedBody && lastSubmittedBody.input_id, 'POST submit fired');
+const fastId = lastSubmittedBody.input_id;
+liveStream.push(sseFrame({ seq: 17, stream_id: 'dstream-1', kind: 'input_admitted', input_id: fastId, text: 'fast command', input_state: 'admitted' }));
+liveStream.push(sseFrame({ seq: 18, stream_id: 'dstream-1', kind: 'input_state', input_id: fastId, input_state: 'inflight' }));
+liveStream.push(sseFrame({ seq: 19, stream_id: 'dstream-1', kind: 'input_state', input_id: fastId, input_state: 'completed' }));
+await flush();
+// Now resolve HTTP 202 with stale admission state 'admitted'.
+deferredSubmitResolve({
+  status: 202, ok: true,
+  async text() {
+    return JSON.stringify({ ok: true, deduped: false, input: { input_id: fastId, text: 'fast command', state: 'admitted' } });
+  }
+});
+await flush();
+const fastBubbleText = dumpText(timeline.children[timeline.children.length - 1]);
+assert.ok(fastBubbleText.includes('done'), 'HTTP 202 admitted must not regress completed input bubble back to admitted: ' + fastBubbleText);
+assert.ok(!fastBubbleText.includes('admitted'), 'HTTP 202 regressed bubble to admitted: ' + fastBubbleText);
+assert.equal(rotateBtn.disabled, false, 'inline completed input must leave daemon idle');
+
+// --- Assert non-blocking rotate phase & cross-device sidebar ack ---
+rotateBtn.dispatch('click');
+await flush();
+assert.equal(rotateBtn.disabled, true, 'rotate button must stay disabled while status.phase === rotating');
+liveStream.push(sseFrame({ seq: 20, stream_id: 'dstream-1', kind: 'session_rotated', old_session_id: 'ses-fresh-2', new_session_id: 'ses-fresh-3', reason: 'web_ui' }));
+await flush();
+assert.equal(rotateBtn.disabled, false, 'rotate button re-enables after session_rotated');
+assert.equal(sessionTag.textContent, 'session ses-fresh-3');
+
+liveStream.push(sseFrame({ seq: 21, stream_id: 'dstream-1', kind: 'desk_ack', ack_ids: ['dlg-sidebar-1'] }));
+await flush();
+assert.equal(sidebarAckBtn.textContent, 'Acked', 'cross-device desk_ack updates sidebar Ack button');
+assert.equal(sidebarAckBtn.disabled, true);
+
+liveStream.close();
+process.exit(0);
+`
+	if err := os.WriteFile(scriptPath, []byte(harness), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(nodeBin, scriptPath, filepath.Join("web", "inbox", "desk.js"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("desk.js runtime harness failed: %v\n%s", err, string(out))
+	}
+}
