@@ -714,10 +714,18 @@ func ParseLocalRunID(raw string) (WorkRunRef, error) {
 
 // WorkInstallationLineage derives an opaque installation-local lineage token
 // for dir (or stateDir() when empty) without creating or modifying any file
-// and without exposing host paths.
+// and without exposing host paths. Under the Postgres backend for the active
+// state directory, the token is derived from the verified Postgres store
+// installation identity so it remains stable before and after stateDir is
+// materialized on disk.
 func WorkInstallationLineage(dir string) (string, error) {
 	if dir == "" {
 		dir = stateDir()
+	}
+	if rt, pg, err := openWorkRuntimePG(dir); err != nil {
+		return "", qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
+	} else if pg {
+		return pgWorkInstallationLineage(rt)
 	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -1217,10 +1225,41 @@ func validateStrictJSONObjectBytes(raw []byte, store, runID, nativeID, relFile s
 }
 
 func openWorkRuntimePG(stateRoot string) (*pgRuntime, bool, error) {
-	if filepath.Clean(stateRoot) != filepath.Clean(stateDir()) {
+	if !sameWorkStateDir(stateRoot, stateDir()) {
 		return nil, false, nil
 	}
 	return openRuntimePG(context.Background())
+}
+
+func sameWorkStateDir(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	absA, errA := filepath.Abs(ca)
+	absB, errB := filepath.Abs(cb)
+	return errA == nil && errB == nil && filepath.Clean(absA) == filepath.Clean(absB)
+}
+
+func pgWorkInstallationLineage(rt *pgRuntime) (string, error) {
+	if rt == nil {
+		return "", qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres installation identity unavailable")
+	}
+	installID := strings.TrimSpace(rt.meta.InstallationID)
+	if installID == "" && rt.appDB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		id, err := rt.appDB.Identity(ctx)
+		if err != nil {
+			return "", qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres installation identity unavailable")
+		}
+		installID = strings.TrimSpace(id.InstallationID)
+	}
+	if installID == "" {
+		return "", qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres installation identity unavailable")
+	}
+	sum := sha256Hex([]byte("qm-installation-lineage-v1\x00pg\x00" + installID))
+	return "inst-local-" + sum[:16], nil
 }
 
 func marshalJSONLines[T any](items []T) ([]byte, error) {
