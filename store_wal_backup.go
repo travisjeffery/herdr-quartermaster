@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -716,6 +717,13 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 			return fail("binaries", err)
 		}
 	}
+	var walDumpBin string
+	if res.Target == "lsn" {
+		walDumpBin, err = findPGBin(e.Platform, "pg_waldump", filepath.Dir(bins.Postgres))
+		if err != nil {
+			return fail("binaries", err)
+		}
+	}
 	paths, err := resolveStorePathsOn(e.Platform, pf, bins.Major)
 	if err != nil {
 		return fail("paths", err)
@@ -792,7 +800,7 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 			return fail("required_wal", fmt.Errorf("--target-timeline %q: want latest or a positive number", o.TargetTimeline))
 		}
 		tli = uint32(n)
-	} else if tli, err = archive.latestTimeline(base.Timeline); err != nil {
+	} else if tli, err = archive.latestTimeline(base.Timeline, baseStart, baseStop); err != nil {
 		return fail("required_wal", err)
 	}
 	res.TargetTimeline = strconv.FormatUint(uint64(tli), 10) // pin the branch we checked
@@ -813,9 +821,21 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 	if baseStop > baseStart {
 		needSeg = walSegNo(baseStop-1, segSize)
 	}
+	var straddled bool
+	verifyCache := newWALVerifyCache()
 	if res.Target == "lsn" {
 		if needSeg, err = exactWALTargetSegment(baseStop, target, segSize); err != nil {
 			return fail("base_backup", err)
+		}
+		if ok && last >= needSeg {
+			if err := archive.verifySegments(path, startSeg, needSeg, segSize, base.SystemIdentifier, walRangeCheck{cache: verifyCache}); err != nil {
+				return fail("required_wal", err)
+			}
+			resolvedNeed, isStraddled, rerr := archive.resolveExactWALTarget(e.Ctx, walDumpBin, path, target, last, segSize, verifyCache)
+			if rerr != nil {
+				return fail("required_wal", rerr)
+			}
+			needSeg, straddled = resolvedNeed, isStraddled
 		}
 	} else if ok {
 		if archive.hasLaterSegment(path, last, segSize) {
@@ -830,14 +850,18 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 			got = "up to " + res.ArchivedLSN
 		}
 		hint := ""
-		if res.Target == "lsn" && ok && target == walSegStart(last+1, segSize) {
-			// Recovery stops at an LSN only after reading the record that
-			// starts there, which is in the next, unarchived segment.
-			hint = "; the target is exactly the archived frontier and recovery to an LSN must read the record after it: use --target-latest to recover everything archived, or archive the next segment first"
+		if res.Target == "lsn" && ok {
+			if straddled {
+				hint = "; the record at the target straddles into the next, unarchived segment: use --target-latest to recover everything archived, or archive the next segment first"
+			} else if target == walSegStart(last+1, segSize) {
+				// Recovery stops at an LSN only after reading the record that
+				// starts there, which is in the next, unarchived segment.
+				hint = "; the target is exactly the archived frontier and recovery to an LSN must read the record after it: use --target-latest to recover everything archived, or archive the next segment first"
+			}
 		}
 		return fail("required_wal", fmt.Errorf("the archive holds %s from %s; recovery to the target needs %s through %s, and %s is missing: refusing to restore a point that is not covered%s", got, res.RequiredFrom, res.RequiredFrom, res.RequiredThrough, missing, hint))
 	}
-	if err := archive.verifySegments(path, startSeg, needSeg, segSize, base.SystemIdentifier, walRangeCheck{}); err != nil {
+	if err := archive.verifySegments(path, startSeg, needSeg, segSize, base.SystemIdentifier, walRangeCheck{cache: verifyCache}); err != nil {
 		return fail("required_wal", err)
 	}
 	add("required_wal", true, fmt.Sprintf("%s through %s verified along timeline %d (archived frontier %s)", res.RequiredFrom, res.RequiredThrough, tli, res.ArchivedLSN))
@@ -1135,7 +1159,7 @@ func storeRecoverRunDrill(ctx context.Context, bins storeBinaries, paths storePa
 	var waitErr error
 	go func() { waitErr = cmd.Wait(); close(exited) }()
 	defer func() {
-		stopErr := stopStoreDrill(exited, func() error { return cmd.Process.Signal(os.Interrupt) }, func() error { return waitErr }, 30*time.Second)
+		stopErr := stopStoreDrill(exited, cmd.Process.Signal, func() error { return waitErr }, storeDrillFastShutdownTimeout, storeDrillQuitShutdownTimeout)
 		if stopErr != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("%w: keeping %s for inspection: %v", errDrillShutdownUncertain, tmpRoot, stopErr))
 		}
@@ -1203,26 +1227,41 @@ func storeRecoverRunDrill(ctx context.Context, bins storeBinaries, paths storePa
 	return d, nil
 }
 
-var errDrillShutdownUncertain = errors.New("could not confirm clean drill shutdown")
+var (
+	errDrillShutdownUncertain     = errors.New("could not confirm clean drill shutdown")
+	storeDrillFastShutdownTimeout = 30 * time.Second
+	storeDrillQuitShutdownTimeout = 10 * time.Second
+)
 
 // An open exit channel means postgres has not yet been reaped. Wait even
-// if SIGINT reports that the process has already exited. An abnormal exit
-// is not evidence of a clean shutdown of postgres and its backends.
-func stopStoreDrill(exited <-chan struct{}, interrupt, waitResult func() error, timeout time.Duration) error {
+// if SIGINT reports that the process has already exited. If fast shutdown
+// (SIGINT) times out, escalate to immediate shutdown (SIGQUIT) so no live
+// postmaster is left behind, while still returning an error so the caller
+// preserves the drill directory for inspection.
+func stopStoreDrill(exited <-chan struct{}, signal func(os.Signal) error, waitResult func() error, fastTimeout, quitTimeout time.Duration) error {
 	select {
 	case <-exited:
 		return waitResult()
 	default:
 	}
-	signalErr := interrupt()
-	if errors.Is(signalErr, os.ErrProcessDone) {
-		signalErr = nil
+	intErr := signal(os.Interrupt)
+	if errors.Is(intErr, os.ErrProcessDone) {
+		intErr = nil
 	}
 	select {
 	case <-exited:
-		return errors.Join(signalErr, waitResult())
-	case <-time.After(timeout):
-		return errors.Join(signalErr, errors.New("postmaster exit not confirmed before timeout"))
+		return errors.Join(intErr, waitResult())
+	case <-time.After(fastTimeout):
+	}
+	quitErr := signal(syscall.SIGQUIT)
+	if errors.Is(quitErr, os.ErrProcessDone) {
+		quitErr = nil
+	}
+	select {
+	case <-exited:
+		return errors.Join(intErr, quitErr, waitResult(), errors.New("postmaster fast shutdown (SIGINT) timed out; escalated to SIGQUIT"))
+	case <-time.After(quitTimeout):
+		return errors.Join(intErr, quitErr, errors.New("postmaster exit not confirmed after SIGINT and SIGQUIT"))
 	}
 }
 

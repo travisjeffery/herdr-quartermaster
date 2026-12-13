@@ -187,7 +187,7 @@ func TestStoreWALArchiveContiguity(t *testing.T) {
 	if last, ok, _ := a2.archivedThrough(p2, 3, testSegSize); !ok || last != 5 {
 		t.Fatalf("with timeline 2's switch segment: last=%d ok=%v, want 5", last, ok)
 	}
-	if got, err := a2.latestTimeline(1); err != nil || got != 2 {
+	if got, err := a2.latestTimeline(1, mustLSN(t, "0/2000028"), mustLSN(t, "0/2000100")); err != nil || got != 2 {
 		t.Fatalf("latestTimeline(1) = %d, %v; want 2", got, err)
 	}
 	// An alternative descendant makes 'latest' ambiguous.
@@ -195,7 +195,7 @@ func TestStoreWALArchiveContiguity(t *testing.T) {
 		t.Fatal(err)
 	}
 	a2, _ = readStoreWALArchive(dir2)
-	if got, err := a2.latestTimeline(1); err == nil {
+	if got, err := a2.latestTimeline(1, mustLSN(t, "0/2000028"), mustLSN(t, "0/2000100")); err == nil {
 		t.Fatalf("latestTimeline(1) accepted competing branches as %d", got)
 	}
 	if _, err := a2.timelinePath(3); err == nil {
@@ -723,5 +723,102 @@ func TestStoreWALDefaultHelperRefusesTestBinary(t *testing.T) {
 	p := platformEnv{goos: "linux", homeDir: func() (string, error) { return t.TempDir(), nil }, getenv: fakeEnv(nil)}
 	if bin, err := defaultStoreWALHelper(p); err == nil {
 		t.Fatalf("defaultStoreWALHelper in a test binary = %q, want an error (it would run the test suite per segment)", bin)
+	}
+}
+
+func TestStoreWALLatestTimelineAbandonedBranches(t *testing.T) {
+	writeFile := func(dir, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Case 1: Base backup on timeline 2 (0/4000000..0/4000100). An abandoned
+	// prior PITR forked from timeline 1 into timeline 3 (unrelated lineage).
+	dir1 := t.TempDir()
+	writeFile(dir1, "00000002.history", "1\t0/3000000\tpromoted\n")
+	writeFile(dir1, "00000003.history", "1\t0/2500000\tabandoned pitr\n")
+	writeFile(dir1, "000000030000000000000002.gz", "seg")
+	a1, err := readStoreWALArchive(dir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a1.latestTimeline(2, mustLSN(t, "0/4000000"), mustLSN(t, "0/4000100")); err != nil || got != 2 {
+		t.Fatalf("abandoned sibling without successor: got %d, %v; want 2", got, err)
+	}
+	// Adding a linear successor timeline 4 on timeline 2's branch selects 4.
+	writeFile(dir1, "00000004.history", "1\t0/3000000\tpromoted\n2\t0/5000000\tsecond promotion\n")
+	a1, err = readStoreWALArchive(dir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a1.latestTimeline(2, mustLSN(t, "0/4000000"), mustLSN(t, "0/4000100")); err != nil || got != 4 {
+		t.Fatalf("abandoned sibling with linear successor: got %d, %v; want 4", got, err)
+	}
+	// If the abandoned branch loses its history file, fail closed: we can no
+	// longer prove where timeline 3 forked.
+	if err := os.Remove(filepath.Join(dir1, "00000003.history")); err != nil {
+		t.Fatal(err)
+	}
+	a1, err = readStoreWALArchive(dir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a1.latestTimeline(2, mustLSN(t, "0/4000000"), mustLSN(t, "0/4000100")); err == nil || !strings.Contains(err.Error(), "00000003.history") {
+		t.Fatalf("unlinked higher timeline accepted: got %d, %v", got, err)
+	}
+
+	// Case 2: Abandoned PITR forked from timeline 1 at 0/3000000 (timeline 2)
+	// before a newer timeline-1 base backup (0/5000000..0/5000100).
+	dir2 := t.TempDir()
+	writeFile(dir2, "00000002.history", "1\t0/3000000\tabandoned pitr\n")
+	a2, err := readStoreWALArchive(dir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a2.latestTimeline(1, mustLSN(t, "0/5000000"), mustLSN(t, "0/5000100")); err != nil || got != 1 {
+		t.Fatalf("pre-base abandoned fork: got %d, %v; want 1", got, err)
+	}
+	// A later promotion on timeline 1 after the base selects timeline 3, while
+	// an older base before both forks still sees competing branches (2 vs 3).
+	writeFile(dir2, "00000003.history", "1\t0/6000000\tactive promotion\n")
+	a2, err = readStoreWALArchive(dir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a2.latestTimeline(1, mustLSN(t, "0/5000000"), mustLSN(t, "0/5000100")); err != nil || got != 3 {
+		t.Fatalf("pre-base abandoned fork + post-base successor: got %d, %v; want 3", got, err)
+	}
+	if got, err := a2.latestTimeline(1, mustLSN(t, "0/2000000"), mustLSN(t, "0/2000100")); err == nil || !strings.Contains(err.Error(), "competing branches") {
+		t.Fatalf("older base before both forks should refuse competing branches: got %d, %v", got, err)
+	}
+}
+
+func TestStoreWALParsePGWALDumpStatsRange(t *testing.T) {
+	sample := "WAL statistics between 0/2000028 and 0/20000B0:\nType N (%)\nXLOG 1 (100.00)\n"
+	start, end, found, err := parsePGWALDumpStatsRange(sample)
+	if err != nil || !found || start != mustLSN(t, "0/2000028") || end != mustLSN(t, "0/20000B0") {
+		t.Fatalf("valid stats: %s..%s found=%v err=%v", start, end, found, err)
+	}
+	padded := "WAL statistics between 0/0300E060 and 0/0300E0A8:\n"
+	start, end, found, err = parsePGWALDumpStatsRange(padded)
+	if err != nil || !found || start != mustLSN(t, "0/300E060") || end != mustLSN(t, "0/300E0A8") {
+		t.Fatalf("padded stats: %s..%s found=%v err=%v", start, end, found, err)
+	}
+	if _, _, found, err := parsePGWALDumpStatsRange("  \n\t "); err != nil || found {
+		t.Fatalf("empty stdout: found=%v err=%v", found, err)
+	}
+	for _, bad := range []string{
+		"WAL statistics between 0/20000B0 and 0/2000028:\n",
+		"WAL statistics between 0/2000028 and 0/2000028:\n",
+		"WAL statistics between 0/0 and 0/10:\n",
+		"WAL statistics between 0/2000028:\n",
+		"WAL statistics between zz and 0/10:\n",
+		"unexpected line\n",
+	} {
+		if _, _, _, err := parsePGWALDumpStatsRange(bad); err == nil {
+			t.Errorf("parsePGWALDumpStatsRange(%q) succeeded, want error", bad)
+		}
 	}
 }
