@@ -177,6 +177,7 @@ func storeExportLegacyCmd(e storeOpsEnv, args []string) error {
 	outDir := fs.String("out", "", "output directory for JSONL deltas, replay.sh, and manifest.json")
 	sinceStr := fs.String("since", "", "export deltas at or after RFC3339 timestamp (default: latest verified import run)")
 	allFlag := fs.Bool("all", false, "export all tasks, notes, labels, dependencies, and memories")
+	fromBeads := fs.String("from-beads", "", "optional legacy .beads baseline directory for exact removals and memory tombstones")
 	userFlag := fs.String("user", "", "explicit PostgreSQL connection role")
 	asJSON := fs.Bool("json", false, "emit JSON output")
 
@@ -217,12 +218,30 @@ func storeExportLegacyCmd(e storeOpsEnv, args []string) error {
 	}
 	defer db.Close()
 
-	rep, err := importer.ExportLegacy(e.Ctx, db, importer.ExportOptions{
+	expOpts := importer.ExportOptions{
 		OutDir: strings.TrimSpace(*outDir),
 		Since:  since,
 		All:    *allFlag,
 		Now:    explicitNow,
-	})
+	}
+	if raw := strings.TrimSpace(*fromBeads); raw != "" {
+		beadsPath := filepath.Clean(raw)
+		if cfg, ok := resolveDoltServerConfig(beadsPath, false); ok {
+			probeCtx, cancel := context.WithTimeout(e.Ctx, 2*time.Second)
+			conn, derr := dialMySQL(probeCtx, cfg)
+			cancel()
+			if derr == nil {
+				_ = conn.Close()
+				expOpts.BeadsReader = &doltServerBeadsReader{beadsDir: beadsPath, cfg: cfg}
+			} else {
+				expOpts.FromBeads = beadsPath
+			}
+		} else {
+			expOpts.FromBeads = beadsPath
+		}
+	}
+
+	rep, err := importer.ExportLegacy(e.Ctx, db, expOpts)
 	if err != nil {
 		return emitStoreImportError(e.Stdout, *asJSON, err)
 	}
@@ -239,7 +258,11 @@ func storeExportLegacyCmd(e storeOpsEnv, args []string) error {
 	fmt.Fprintf(wOrStdout(e.Stdout), "  notes:    %d\n", rep.NoteCount)
 	fmt.Fprintf(wOrStdout(e.Stdout), "  labels:   %d\n", rep.LabelCount)
 	fmt.Fprintf(wOrStdout(e.Stdout), "  deps:     %d\n", rep.DepCount)
-	fmt.Fprintf(wOrStdout(e.Stdout), "  memories: %d\n", rep.MemoryCount)
+	if len(rep.MemoryTombstones) > 0 {
+		fmt.Fprintf(wOrStdout(e.Stdout), "  memories: %d (tombstones: %d)\n", rep.MemoryCount, len(rep.MemoryTombstones))
+	} else {
+		fmt.Fprintf(wOrStdout(e.Stdout), "  memories: %d\n", rep.MemoryCount)
+	}
 	fmt.Fprintf(wOrStdout(e.Stdout), "  files:    tasks.jsonl, notes.jsonl, memories.jsonl, replay.sh, manifest.json\n")
 	return nil
 }
