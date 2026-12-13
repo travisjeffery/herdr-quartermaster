@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -203,9 +205,7 @@ func piVerifierContext(v VerifierConfig, prompt string) string {
 	}
 	h := sha256.New()
 	_, _ = h.Write([]byte("pi-files-v3\x00"))
-	for _, f := range v.ModelFamilies {
-		_, _ = h.Write([]byte(f + "\x00"))
-	}
+	_, _ = h.Write([]byte(strings.Join(v.ModelFamilies, ",") + "\x00"))
 	_, _ = h.Write([]byte(prompt))
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -302,45 +302,53 @@ func validatePiModelFamilies(model string, families []string) error {
 	return nil
 }
 
-// piListedModel is one row of the verifier-flag pi model listing.
+// piListedModel is one chat model reported by `pi --mode rpc`
+// `get_available_models` under the verifier's own flags.
 type piListedModel struct {
-	provider string
-	id       string
-	thinking bool
+	provider         string
+	id               string
+	reasoning        bool
+	thinkingLevelMap map[string]*string
 }
 
 // piResolvedModel is a family resolved to one concrete pi model spec.
 type piResolvedModel struct {
 	family string
-	// model is the resolved provider/id without any thinking suffix, as
-	// recorded in the audit trail.
+	// model is the resolved literal provider/id without any thinking suffix,
+	// as recorded in the audit trail.
 	model string
-	// effort is the audited effort: "xhigh" when a thinking suffix is
-	// applied, "default" when the listing reports no thinking control (the
-	// provider's own setting is its maximum; never reported as xhigh).
+	// effort is the audited effort actually supported by pi for this model:
+	// "xhigh" when supported, the highest supported thinking level (for
+	// example "high") when xhigh is unavailable, or "default" when the model
+	// has no thinking level above off. Never claims xhigh unless pi supports it.
 	effort string
-	// spec is the --model value: provider/id or provider/id:xhigh.
+	// spec is the --model value: provider/id or provider/id:<effort>.
 	spec string
 }
 
 var (
 	piListingBracketRE = regexp.MustCompile(`\[[^\]]*\]`)
+	piDatedSuffixRE    = regexp.MustCompile(`-(\d{8}|\d{4}-\d{2}-\d{2})$`)
 	piVersionNumberRE  = regexp.MustCompile(`\d+`)
 )
 
-// normalizePiModelID lowercases an id and strips bracketed suffixes (such
-// as context markers) and a fused trailing thinking level ("-xhigh"), so
-// family matching and version comparison see the plain model line. It also
-// returns the plain id used to build the invocation spec.
-func normalizePiModelID(id string) (plain, norm string) {
-	plain = piListingBracketRE.ReplaceAllString(strings.TrimSpace(id), "")
-	for _, level := range piThinkingLevels {
-		if base, ok := strings.CutSuffix(plain, "-"+level); ok && base != "" {
-			plain = base
-			break
-		}
+// piNormalizeForRanking extracts comparison keys from a literal model id:
+// bracketed suffixes (such as "[1m]") are stripped so they do not pollute
+// version numbers, and trailing date stamps ("-YYYYMMDD" or "-YYYY-MM-DD")
+// are split out so un-dated aliases outrank dated snapshots of the same
+// version. The literal id itself is preserved for --model and auditing.
+func piNormalizeForRanking(id string) (norm string, version []int, dated bool, dateStamp string, segments int) {
+	stripped := piListingBracketRE.ReplaceAllString(strings.TrimSpace(id), "")
+	norm = strings.ToLower(stripped)
+	versionBase := norm
+	if idx := piDatedSuffixRE.FindStringSubmatchIndex(norm); idx != nil {
+		dated = true
+		dateStamp = strings.ReplaceAll(norm[idx[2]:idx[3]], "-", "")
+		versionBase = norm[:idx[0]]
 	}
-	return plain, strings.ToLower(plain)
+	version = piModelVersion(versionBase)
+	segments = strings.Count(versionBase, "-")
+	return norm, version, dated, dateStamp, segments
 }
 
 func piModelVersion(norm string) []int {
@@ -381,75 +389,147 @@ func piProviderRank(family, provider string) (int, string) {
 	return len(piFamilyProviderPreference[family]), provider
 }
 
-// resolvePiFamily picks the family's model from one verifier-flag listing,
-// deterministically: provider preference first (see
-// piFamilyProviderPreference), then the highest version, then the plainest
-// id (fewest hyphen segments, so a base model beats a variant of the same
-// version), then listing order. Nested relay ids (a "/" inside the model
-// id) never resolve: they name another provider's model through a relay,
-// not a physical provider/model the verifier can pin. No candidate means
-// the family is missing at runtime: the caller skips and audits it.
+// piSupportedThinkingLevels mirrors pi-ai's getSupportedThinkingLevels:
+// non-reasoning models only support "off"; reasoning models support
+// off/minimal/low/medium/high unless mapped to null in thinkingLevelMap,
+// and support xhigh/max only when explicitly mapped to a non-null value.
+func piSupportedThinkingLevels(m piListedModel) []string {
+	if !m.reasoning {
+		return []string{"off"}
+	}
+	supported := make([]string, 0, len(piThinkingLevels))
+	for _, level := range piThinkingLevels {
+		mapped, present := m.thinkingLevelMap[level]
+		if present && mapped == nil {
+			continue
+		}
+		if level == "xhigh" || level == "max" {
+			if !present || mapped == nil {
+				continue
+			}
+		}
+		supported = append(supported, level)
+	}
+	return supported
+}
+
+// piResolveEffort chooses the requested effort and --model suffix for a
+// resolved pi model. Every family targets xhigh when pi supports it; when a
+// model lacks xhigh, it selects the highest supported thinking level above
+// off and audits that level honestly, never claiming xhigh. When a model has
+// no thinking level above off, it omits the suffix and audits "default".
+func piResolveEffort(m piListedModel) (effort, suffix string) {
+	supported := piSupportedThinkingLevels(m)
+	if slices.Contains(supported, "xhigh") {
+		return "xhigh", ":xhigh"
+	}
+	for i := len(piThinkingLevels) - 1; i >= 0; i-- {
+		level := piThinkingLevels[i]
+		if level == "off" {
+			continue
+		}
+		if slices.Contains(supported, level) {
+			return level, ":" + level
+		}
+	}
+	return "default", ""
+}
+
+type piFamilyCandidate struct {
+	listed    piListedModel
+	version   []int
+	dated     bool
+	dateStamp string
+	segments  int
+	rank      int
+	rankName  string
+}
+
+func piCandidateBetter(cand, best piFamilyCandidate) bool {
+	if cand.rank != best.rank {
+		return cand.rank < best.rank
+	}
+	if cand.rankName != best.rankName {
+		return cand.rankName < best.rankName
+	}
+	if piVersionLess(best.version, cand.version) {
+		return true
+	}
+	if piVersionLess(cand.version, best.version) {
+		return false
+	}
+	if cand.dated != best.dated {
+		return !cand.dated
+	}
+	if cand.dated && cand.dateStamp != best.dateStamp {
+		return cand.dateStamp > best.dateStamp
+	}
+	if cand.segments != best.segments {
+		return cand.segments < best.segments
+	}
+	if len(cand.listed.id) != len(best.listed.id) {
+		return len(cand.listed.id) < len(best.listed.id)
+	}
+	return cand.listed.id < best.listed.id
+}
+
+// resolvePiFamily picks the family's model from one verifier-flag model
+// listing, deterministically: provider preference first (see
+// piFamilyProviderPreference), then highest version, then un-dated alias
+// over dated snapshot of the same version (or newer date when both are
+// dated), then plainest id (fewest hyphen segments, then shorter raw id),
+// then lexicographical id. Nested relay ids (a "/" inside the model id)
+// never resolve: they name another provider's model through a relay, not a
+// physical provider/model the verifier can pin. No candidate means the
+// family is missing at runtime: the caller skips and audits it.
 func resolvePiFamily(family string, listing []piListedModel) (piResolvedModel, bool) {
 	token, known := piFamilyToken(family)
 	if !known {
 		return piResolvedModel{}, false
 	}
-	type candidate struct {
-		listed   piListedModel
-		plain    string
-		version  []int
-		segments int
-		rank     int
-		rankName string
-	}
-	var best *candidate
+	var best *piFamilyCandidate
 	for _, listed := range listing {
 		if strings.Contains(listed.id, "/") {
 			continue
 		}
-		plain, norm := normalizePiModelID(listed.id)
-		if plain == "" || !strings.Contains(norm, token) {
+		norm, version, dated, dateStamp, segments := piNormalizeForRanking(listed.id)
+		if norm == "" || !strings.Contains(norm, token) {
 			continue
 		}
 		rank, rankName := piProviderRank(family, listed.provider)
-		cand := candidate{listed: listed, plain: plain, version: piModelVersion(norm), segments: strings.Count(norm, "-"), rank: rank, rankName: rankName}
-		if best == nil {
-			best = &cand
-			continue
+		cand := piFamilyCandidate{
+			listed:    listed,
+			version:   version,
+			dated:     dated,
+			dateStamp: dateStamp,
+			segments:  segments,
+			rank:      rank,
+			rankName:  rankName,
 		}
-		better := false
-		switch {
-		case cand.rank != best.rank:
-			better = cand.rank < best.rank
-		case cand.rankName != best.rankName:
-			better = cand.rankName < best.rankName
-		case piVersionLess(best.version, cand.version):
-			better = true
-		case !piVersionLess(cand.version, best.version) && cand.segments < best.segments:
-			better = true
-		}
-		if better {
-			best = &cand
+		if best == nil || piCandidateBetter(cand, *best) {
+			c := cand
+			best = &c
 		}
 	}
 	if best == nil {
 		return piResolvedModel{}, false
 	}
-	resolved := piResolvedModel{family: family, model: best.listed.provider + "/" + best.plain, effort: "default"}
-	resolved.spec = resolved.model
-	if best.listed.thinking {
-		resolved.effort = "xhigh"
-		resolved.spec = resolved.model + ":xhigh"
-	}
-	return resolved, true
+	effort, suffix := piResolveEffort(best.listed)
+	model := best.listed.provider + "/" + best.listed.id
+	return piResolvedModel{
+		family: family,
+		model:  model,
+		effort: effort,
+		spec:   model + suffix,
+	}, true
 }
 
 var (
 	piInfraModelNotFoundRE = regexp.MustCompile(`(?i)unknown model|no models? matching|model[^\n]{0,80}?(?:not found|not listed|does not exist)`)
 	piInfraQuotaRE         = regexp.MustCompile(`(?i)\b429\b|rate[ _-]?limit|resource[ _-]?exhausted|\bquota\b|usage[ _-]?limit|spend[ _-]?limit|too many requests`)
 	piInfraUnavailableRE   = regexp.MustCompile(`(?i)\b(?:502|503|504|529)\b|service unavailable|bad gateway|internal server error|overloaded|provider[^\n]{0,30}?unavailable`)
-	piInfraTransportRE     = regexp.MustCompile(`(?i)connection (?:refused|reset|aborted)|econn(?:refused|reset|aborted)|enotfound|getaddrinfo|\bdns\b|failed to fetch|fetch failed|network (?:error|unreachable)|socket hang up|broken pipe|tls handshake`)
-	piInfraTimeoutRE       = regexp.MustCompile(`(?i)timed out|timeout|deadline exceeded`)
+	piInfraTransportRE     = regexp.MustCompile(`(?i)connection (?:refused|reset|aborted)|econn(?:refused|reset|aborted)|\bepipe\b|enotfound|eai_again|e(?:host|net)unreach|getaddrinfo|\bdns\b|failed to fetch|fetch failed|network (?:error|unreachable)|socket hang up|broken pipe|tls handshake`)
+	piInfraTimeoutRE       = regexp.MustCompile(`(?i)timed out|timeout|\betimedout\b|deadline exceeded`)
 )
 
 // classifyPiInfraFailure reports the infrastructure class of a failed pi
@@ -532,38 +612,118 @@ func piAttemptAuditSuffix(out string) string {
 	return " [pi attempts: " + strings.Join(lines, "; ") + "]"
 }
 
-// parsePiVerifierListing parses `pi --list-models` output (provider, model,
-// context, max-out, thinking, images columns) in listing order.
-func parsePiVerifierListing(out string) []piListedModel {
-	var listing []piListedModel
-	sc := bufio.NewScanner(strings.NewReader(out))
-	sc.Buffer(nil, verifierOutputLimit)
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 2 || (fields[0] == "provider" && fields[1] == "model") {
+const piVerifierListModelsRequest = "{\"id\":\"models\",\"type\":\"get_available_models\"}\n"
+
+func piVerifierListModelsCommand() []string {
+	return []string{
+		"pi", "--mode", "rpc", "--no-session", "--offline",
+		"--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates",
+		"--no-themes", "--no-context-files", "--no-approve",
+		"--tools", piVerifierTools,
+	}
+}
+
+// parsePiVerifierModelsRPC parses a `pi --mode rpc` `get_available_models`
+// response, preserving each chat model's literal id, reasoning flag, and
+// thinkingLevelMap so effort resolution matches pi's real capability bounds.
+func parsePiVerifierModelsRPC(raw []byte) ([]piListedModel, error) {
+	var resp struct {
+		Type    string `json:"type"`
+		Command string `json:"command"`
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+		Data    *struct {
+			Models []struct {
+				Provider         string             `json:"provider"`
+				ID               string             `json:"id"`
+				Type             string             `json:"type"`
+				Reasoning        bool               `json:"reasoning"`
+				ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+			} `json:"models"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("pi verifier model listing: malformed RPC response: %w", err)
+	}
+	if resp.Type != "response" || resp.Command != "get_available_models" {
+		return nil, fmt.Errorf("pi verifier model listing: unexpected RPC response type=%q command=%q", resp.Type, resp.Command)
+	}
+	if !resp.Success {
+		if msg := verifierHeadExcerpt(resp.Error, verifierDiagnosticLimit); msg != "" {
+			return nil, fmt.Errorf("pi verifier model listing: get_available_models failed: %s", msg)
+		}
+		return nil, errors.New("pi verifier model listing: get_available_models failed")
+	}
+	if resp.Data == nil || resp.Data.Models == nil {
+		return nil, errors.New("pi verifier model listing: get_available_models response missing data.models")
+	}
+	listing := make([]piListedModel, 0, len(resp.Data.Models))
+	for _, m := range resp.Data.Models {
+		if m.Type != "" && m.Type != "chat" {
+			continue
+		}
+		provider := strings.TrimSpace(m.Provider)
+		id := strings.TrimSpace(m.ID)
+		if provider == "" || id == "" {
 			continue
 		}
 		listing = append(listing, piListedModel{
-			provider: fields[0],
-			id:       fields[1],
-			thinking: len(fields) >= 5 && fields[4] == "yes",
+			provider:         provider,
+			id:               id,
+			reasoning:        m.Reasoning,
+			thinkingLevelMap: m.ThinkingLevelMap,
 		})
 	}
-	return listing
+	return listing, nil
 }
 
-// listPiVerifierModels lists pi's models under the verifier's own
-// extension/discovery flags, so extension-registered providers that the
-// verifier invocation can never reach never resolve. It runs with the same
-// scrubbed environment, output bound, and process-group kill as a verifier
-// attempt.
-func listPiVerifierModels(ctx context.Context, dir string) ([]piListedModel, error) {
-	args := []string{
-		"pi", "--offline",
-		"--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates",
-		"--no-themes", "--no-context-files", "--no-approve",
-		"--list-models",
+func readPiRPCModelsResponse(r io.Reader, onResponse func()) (respLine []byte, excerpt string, overflow bool, scanErr error) {
+	lr := &io.LimitedReader{R: r, N: verifierOutputLimit + 1}
+	sc := bufio.NewScanner(lr)
+	sc.Buffer(nil, verifierOutputLimit)
+	var outBuf bytes.Buffer
+	responded := false
+	for sc.Scan() {
+		line := sc.Bytes()
+		if outBuf.Len() < verifierDiagnosticLimit*2 {
+			outBuf.Write(line)
+			outBuf.WriteByte('\n')
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var env struct {
+			Type    string `json:"type"`
+			Command string `json:"command"`
+		}
+		if json.Unmarshal(trimmed, &env) != nil || env.Type != "response" {
+			continue
+		}
+		if env.Command == "get_available_models" || respLine == nil {
+			respLine = append([]byte(nil), trimmed...)
+		}
+		if !responded {
+			responded = true
+			onResponse()
+		}
+		if env.Command == "get_available_models" {
+			break
+		}
 	}
+	_, _ = io.Copy(io.Discard, lr)
+	return respLine, outBuf.String(), lr.N == 0, sc.Err()
+}
+
+// listPiVerifierModels queries pi's available models and thinking capabilities
+// locally via `pi --mode rpc` `get_available_models` under the verifier's own
+// offline/isolation flags, so extension-registered providers that the verifier
+// invocation can never reach never resolve, and each model's true supported
+// thinking levels (reasoning + thinkingLevelMap) are known without guessing.
+// It runs with the same scrubbed environment, output bound, and process-group
+// kill as a verifier attempt.
+func listPiVerifierModels(ctx context.Context, dir string) ([]piListedModel, error) {
+	args := piVerifierListModelsCommand()
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Dir = dir
 	cmd.Env = verifierEnv(os.Environ())
@@ -575,23 +735,46 @@ func listPiVerifierModels(ctx context.Context, dir string) ([]piListedModel, err
 		}
 		return err
 	}
-	var out, errb verifierBuffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("pi verifier model listing: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("pi verifier model listing: %w", err)
+	}
+	var errb verifierBuffer
+	cmd.Stderr = &errb
 	cmd.WaitDelay = 5 * time.Second
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("pi verifier model listing: %w", err)
+	}
+	_, _ = io.WriteString(stdin, piVerifierListModelsRequest)
+
+	respLine, outText, outOverflow, scanErr := readPiRPCModelsResponse(stdout, func() {
+		_ = stdin.Close()
+	})
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
 		diag := verifierHeadExcerpt(errb.String(), verifierDiagnosticLimit)
 		if diag == "" {
-			diag = verifierTailExcerpt(out.String(), verifierDiagnosticLimit)
+			diag = verifierTailExcerpt(outText, verifierDiagnosticLimit)
 		}
 		if diag != "" {
 			return nil, fmt.Errorf("pi verifier model listing: %w: %s", err, diag)
 		}
 		return nil, fmt.Errorf("pi verifier model listing: %w", err)
 	}
-	if out.overflow || errb.overflow {
+	if outOverflow || errb.overflow {
 		return nil, errors.New("pi verifier model listing: output exceeded the size limit")
 	}
-	return parsePiVerifierListing(out.String()), nil
+	if scanErr != nil {
+		return nil, fmt.Errorf("pi verifier model listing: %w", scanErr)
+	}
+	if len(respLine) == 0 {
+		return nil, errors.New("pi verifier model listing: missing get_available_models RPC response")
+	}
+	return parsePiVerifierModelsRPC(respLine)
 }
 
 // runPiVerifierWithFamilies resolves each configured family once for this

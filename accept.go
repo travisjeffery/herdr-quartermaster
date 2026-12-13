@@ -63,13 +63,14 @@ type VerifierConfig struct {
 	Model string `toml:"model"`
 	// ModelFamilies is an ordered pi-only chain of model families (known
 	// names only; see accept_pi.go). Each family is resolved at invocation
-	// time to the latest version pi lists under the verifier's own flags, at
-	// xhigh effort where the model reports thinking support. Attempts advance
-	// only on infrastructure failures (quota/rate limit, provider
-	// unavailable, transport/timeout, model-not-found at startup); a verdict
-	// — pass, fail, or policy-blocked — and malformed output never fall
-	// back. It is the whole chain: it cannot be combined with Model. Unset
-	// keeps the single-model behavior above.
+	// time to the latest version pi exposes under the verifier's own flags,
+	// targeting xhigh effort (or the model's highest supported thinking level
+	// when it lacks xhigh, audited honestly). Attempts advance only on
+	// infrastructure failures (quota/rate limit, provider unavailable,
+	// transport/timeout, model-not-found at startup); a verdict — pass, fail,
+	// or policy-blocked — and malformed output never fall back. It is the
+	// whole chain: it cannot be combined with Model. Unset keeps the
+	// single-model behavior above.
 	ModelFamilies []string `toml:"model_families"`
 	// Command runs a custom verifier executable: the prompt goes to its stdin,
 	// the verdict comes back on stdout. Unset uses the backend's built-in
@@ -1699,6 +1700,16 @@ func liveVerifierContext(v VerifierConfig, prompt string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// authoritativeVerifierContextDigest returns the canonical sha256:... digest
+// binding an authoritative Path 2 verdict to the verifier backend, model or
+// ordered pi model_families chain, and acceptance prompt.
+func authoritativeVerifierContextDigest(backend string, v VerifierConfig, prompt string) string {
+	if backend == "pi" {
+		return "sha256:" + piVerifierContext(v, prompt)
+	}
+	return waitconsumer.ComputeFrozenArtifactDigest([]byte(backend + "\x00" + v.Model + "\x00" + prompt))
+}
+
 func (v VerifierConfig) maxRounds() int {
 	if v.MaxRounds > 0 {
 		return v.MaxRounds
@@ -2979,7 +2990,7 @@ func closeBeadAuthoritative(cfg Config, env closeEnv, b Bead, reason, by string,
 	}
 	vCtxDigest := opts.VerifierContextDigest
 	if vCtxDigest == "" {
-		vCtxDigest = waitconsumer.ComputeFrozenArtifactDigest([]byte(backend + "\x00" + cfg.Verifier.Model + "\x00" + prompt))
+		vCtxDigest = authoritativeVerifierContextDigest(backend, cfg.Verifier, prompt)
 	}
 	criteria := acceptanceCriteria(b.Description)
 

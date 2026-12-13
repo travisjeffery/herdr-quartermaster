@@ -204,9 +204,10 @@ and verifier invocation time:
      `verifier_context` digest covering backend, mode, model, compiled policy,
      and prompt, so changing verifier policy or switching modes never reuses a
      pass from an older boundary.
-   - For `backend = "pi"` with `model_families`, the digest covers the
-     configured ordered families, so editing or reordering the chain never
-     reuses an older pass.
+   - For `backend = "pi"` with `model_families`, both the local journal context
+     and the authoritative `VerifierContextDigest` cover the configured ordered
+     families, so editing or reordering the chain (or switching between
+     single-model pi and `model_families`) never reuses an older pass.
 
 ---
 
@@ -217,12 +218,16 @@ chain of model families for a run, such as
 `["neon", "astra", "fable", "muse-wonderful"]`. It cannot be combined with the
 pinned single `model`. Config load rejects unknown family names, duplicates,
 an empty chain, and use on any other backend; runtime availability never fails
-load. Each run lists pi's models once under the verifier's own
+load. Each run queries pi's available models and thinking capabilities once
+locally over RPC (`get_available_models`) under the verifier's own offline
 `--no-extensions` flags and resolves each family deterministically —
-router-ordered provider preference first, then the latest listed version — to
-a concrete `provider/model` at `xhigh` effort (`provider/model:xhigh`) when
-the listing reports thinking support, and honestly as `effort=default`
-otherwise. Extension-registered providers are absent from that listing, so
+router-ordered provider preference first, then the latest listed version
+(preferring un-dated aliases over dated snapshots of the same version) — to a
+concrete literal `provider/model` targeting `xhigh` (`provider/model:xhigh`)
+when pi reports `xhigh` support, falling back to the model's highest supported
+thinking level (for example `provider/model:high` audited as `effort=high`)
+when it lacks `xhigh`, or `effort=default` when no thinking level above `off`
+is supported. Extension-registered providers are absent from that listing, so
 they never resolve.
 
 At most one attempt per family runs, each the same filesystem-only pi

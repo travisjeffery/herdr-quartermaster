@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 func piEvent(v any) string {
@@ -403,17 +404,79 @@ func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
 
 // --- pi verifier model family tests ---
 
-// piFamilyListing mirrors the shape of a live verifier-flag listing.
-const piFamilyListing = "provider model context max-out thinking images\n" +
-	"anthropic claude-fable-5 1M 128K yes yes\n" +
-	"anthropic claude-fable-5-1 1M 128K yes yes\n" +
-	"anthropic claude-fable-5-2 1M 128K yes yes\n" +
-	"google-ai-ultra gemini-4-neon 1.0M 65.5K yes yes\n" +
-	"meta muse-wonder-1.0 1.0M 131.1K yes yes\n" +
-	"meta muse-wonder-full-1.0 1M 131.1K yes yes\n" +
-	"openai gpt-6.3-astra 272K 128K yes yes\n" +
-	"openai-codex gpt-6.2-astra 872K 128K yes yes\n" +
-	"openai-codex gpt-6.3-astra 272K 128K yes yes\n"
+type piRPCModelSpec struct {
+	Provider         string             `json:"provider"`
+	ID               string             `json:"id"`
+	Type             string             `json:"type,omitempty"`
+	Reasoning        bool               `json:"reasoning"`
+	ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+}
+
+func piStrPtr(s string) *string { return &s }
+
+func piRPCModelsJSON(models []piRPCModelSpec) string {
+	b, err := json.Marshal(map[string]any{
+		"id":      "models",
+		"type":    "response",
+		"command": "get_available_models",
+		"success": true,
+		"data":    map[string]any{"models": models},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(b) + "\n"
+}
+
+var (
+	piFableThinkingMap = map[string]*string{
+		"off":   nil,
+		"xhigh": piStrPtr("xhigh"),
+		"max":   piStrPtr("max"),
+	}
+	piNeonThinkingMap = map[string]*string{
+		"off":     nil,
+		"minimal": nil,
+		"low":     piStrPtr("low"),
+		"medium":  piStrPtr("medium"),
+		"high":    piStrPtr("high"),
+		"xhigh":   piStrPtr("xhigh"),
+		"max":     nil,
+	}
+	piAstraThinkingMap = map[string]*string{
+		"off":     nil,
+		"minimal": piStrPtr("low"),
+		"low":     piStrPtr("low"),
+		"medium":  piStrPtr("medium"),
+		"high":    piStrPtr("high"),
+		"xhigh":   piStrPtr("xhigh"),
+		"max":     piStrPtr("max"),
+	}
+	piWonderThinkingMap = map[string]*string{
+		"off":     nil,
+		"minimal": piStrPtr("minimal"),
+		"low":     piStrPtr("low"),
+		"medium":  piStrPtr("medium"),
+		"high":    piStrPtr("high"),
+		"xhigh":   piStrPtr("xhigh"),
+		"max":     piStrPtr("max"),
+	}
+)
+
+// piFamilyListing mirrors the exact shape of a live pi 1.10.0 verifier-flag
+// RPC `get_available_models` response, including muse-wonder-full-1.0 having
+// reasoning=true and thinkingLevelMap=null (so pi's max level is high).
+var piFamilyListing = piRPCModelsJSON([]piRPCModelSpec{
+	{Provider: "anthropic", ID: "claude-fable-5", Type: "chat", Reasoning: true, ThinkingLevelMap: piFableThinkingMap},
+	{Provider: "anthropic", ID: "claude-fable-5-1", Type: "chat", Reasoning: true, ThinkingLevelMap: piFableThinkingMap},
+	{Provider: "anthropic", ID: "claude-fable-5-2", Type: "chat", Reasoning: true, ThinkingLevelMap: piFableThinkingMap},
+	{Provider: "google-ai-ultra", ID: "gemini-4-neon", Type: "chat", Reasoning: true, ThinkingLevelMap: piNeonThinkingMap},
+	{Provider: "meta", ID: "muse-wonder-1.0", Type: "chat", Reasoning: true, ThinkingLevelMap: piWonderThinkingMap},
+	{Provider: "meta", ID: "muse-wonder-full-1.0", Type: "chat", Reasoning: true, ThinkingLevelMap: nil},
+	{Provider: "openai", ID: "gpt-6.3-astra", Type: "chat", Reasoning: true, ThinkingLevelMap: piAstraThinkingMap},
+	{Provider: "openai-codex", ID: "gpt-6.2-astra", Type: "chat", Reasoning: true, ThinkingLevelMap: piAstraThinkingMap},
+	{Provider: "openai-codex", ID: "gpt-6.3-astra", Type: "chat", Reasoning: true, ThinkingLevelMap: piAstraThinkingMap},
+})
 
 func writePiListing(t *testing.T, dir, listing string) {
 	t.Helper()
@@ -437,14 +500,25 @@ func stubPiFallbackBackoff(t *testing.T) {
 	t.Cleanup(func() { piVerifierFallbackBackoff = prev })
 }
 
-// stubPiSequence installs a pi stub that answers --list-models from the
-// listing fixture and records each verifier invocation's --model, answering
-// from out_N / err_N / exit_N fixture files in attempt order.
+// stubPiSequence installs a pi stub that answers `--mode rpc` model queries
+// from the listing fixture (matching real RPC mode's stdin-EOF lifecycle) and
+// records each verifier invocation's --model, answering from out_N / err_N /
+// exit_N fixture files in attempt order.
 func stubPiSequence(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	stub := "#!/bin/sh\n" +
-		"for a in \"$@\"; do if [ \"$a\" = '--list-models' ]; then printf '%s\\n' \"$@\" > \"$FIXTURE/listing_argv\"; cat \"$FIXTURE/listing\"; exit 0; fi; done\n" +
+		"mode=''\nprev=''\nfor a in \"$@\"; do if [ \"$prev\" = '--mode' ]; then mode=\"$a\"; fi; prev=\"$a\"; done\n" +
+		"if [ \"$mode\" = 'rpc' ]; then\n" +
+		"  printf '%s\\n' \"$@\" > \"$FIXTURE/listing_argv\"\n" +
+		"  IFS= read -r req || true\n" +
+		"  printf '%s\\n' \"$req\" > \"$FIXTURE/listing_stdin\"\n" +
+		"  [ -f \"$FIXTURE/listing_err\" ] && cat \"$FIXTURE/listing_err\" >&2\n" +
+		"  [ -f \"$FIXTURE/listing\" ] && cat \"$FIXTURE/listing\"\n" +
+		"  code=0\n  [ -f \"$FIXTURE/listing_exit\" ] && code=$(cat \"$FIXTURE/listing_exit\")\n" +
+		"  if [ \"$code\" = '0' ] && [ ! -f \"$FIXTURE/listing_no_wait\" ]; then cat >/dev/null; fi\n" +
+		"  exit \"$code\"\n" +
+		"fi\n" +
 		"n=0\n[ -f \"$FIXTURE/count\" ] && n=$(cat \"$FIXTURE/count\")\nn=$((n+1))\nprintf %s \"$n\" > \"$FIXTURE/count\"\n" +
 		"cat > \"$FIXTURE/prompt_$n\"\n" +
 		"model='(none)'\nprev=''\nfor a in \"$@\"; do if [ \"$prev\" = '--model' ]; then model=\"$a\"; fi; prev=\"$a\"; done\n" +
@@ -507,14 +581,87 @@ func TestPiVerifierFamiliesConfigValidation(t *testing.T) {
 	}
 }
 
+func TestParsePiVerifierModelsRPC(t *testing.T) {
+	t.Parallel()
+	models, err := parsePiVerifierModelsRPC([]byte(piRPCModelsJSON([]piRPCModelSpec{
+		{Provider: "meta", ID: "muse-wonder-full-1.0", Type: "chat", Reasoning: true, ThinkingLevelMap: nil},
+		{Provider: "openai", ID: "gpt-image-1", Type: "image", Reasoning: false},
+	})))
+	if err != nil {
+		t.Fatalf("valid RPC response: %v", err)
+	}
+	if len(models) != 1 || models[0].provider != "meta" || models[0].id != "muse-wonder-full-1.0" || !models[0].reasoning || models[0].thinkingLevelMap != nil {
+		t.Fatalf("unexpected parsed models: %+v", models)
+	}
+	empty, err := parsePiVerifierModelsRPC([]byte(piRPCModelsJSON([]piRPCModelSpec{})))
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty models array: %+v %v", empty, err)
+	}
+	for name, raw := range map[string]string{
+		"malformed json":     "{",
+		"wrong command":      `{"type":"response","command":"get_state","success":true,"data":{"models":[]}}`,
+		"rpc failure":        `{"type":"response","command":"get_available_models","success":false,"error":"registry unavailable"}`,
+		"missing data":       `{"type":"response","command":"get_available_models","success":true}`,
+		"null models field":  `{"type":"response","command":"get_available_models","success":true,"data":{}}`,
+		"non response event": `{"type":"agent_settled","aborted":false}`,
+	} {
+		if _, err := parsePiVerifierModelsRPC([]byte(raw)); err == nil {
+			t.Errorf("%s: accepted invalid RPC payload %s", name, raw)
+		}
+	}
+}
+
+func TestPiVerifierListModelsRPCErrors(t *testing.T) {
+	for name, setup := range map[string]struct {
+		listing string
+		errText string
+		exit    string
+		noWait  bool
+		want    string
+	}{
+		"nonzero exit":     {errText: "unknown flag --mode", exit: "2", want: "unknown flag --mode"},
+		"missing response": {listing: "{\"type\":\"session_start\"}\n", noWait: true, want: "missing get_available_models RPC response"},
+		"rpc error":        {listing: "{\"type\":\"response\",\"command\":\"get_available_models\",\"success\":false,\"error\":\"broken catalog\"}\n", want: "broken catalog"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := stubPiSequence(t)
+			writePiListing(t, dir, setup.listing)
+			if setup.errText != "" {
+				if err := os.WriteFile(filepath.Join(dir, "listing_err"), []byte(setup.errText), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if setup.exit != "" {
+				if err := os.WriteFile(filepath.Join(dir, "listing_exit"), []byte(setup.exit), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if setup.noWait {
+				if err := os.WriteFile(filepath.Join(dir, "listing_no_wait"), []byte("1"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := listPiVerifierModels(ctx, dir)
+			if err == nil || !strings.Contains(err.Error(), setup.want) {
+				t.Fatalf("got %v, want substring %q", err, setup.want)
+			}
+		})
+	}
+}
+
 func TestResolvePiFamily(t *testing.T) {
 	t.Parallel()
-	listing := parsePiVerifierListing(piFamilyListing)
+	listing, err := parsePiVerifierModelsRPC([]byte(piFamilyListing))
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
 	want := map[string]piResolvedModel{
 		"neon":           {family: "neon", model: "google-ai-ultra/gemini-4-neon", effort: "xhigh", spec: "google-ai-ultra/gemini-4-neon:xhigh"},
 		"astra":          {family: "astra", model: "openai-codex/gpt-6.3-astra", effort: "xhigh", spec: "openai-codex/gpt-6.3-astra:xhigh"},
 		"fable":          {family: "fable", model: "anthropic/claude-fable-5-2", effort: "xhigh", spec: "anthropic/claude-fable-5-2:xhigh"},
-		"muse-wonderful": {family: "muse-wonderful", model: "meta/muse-wonder-full-1.0", effort: "xhigh", spec: "meta/muse-wonder-full-1.0:xhigh"},
+		"muse-wonderful": {family: "muse-wonderful", model: "meta/muse-wonder-full-1.0", effort: "high", spec: "meta/muse-wonder-full-1.0:high"},
 	}
 	for family, expected := range want {
 		got, ok := resolvePiFamily(family, listing)
@@ -522,39 +669,125 @@ func TestResolvePiFamily(t *testing.T) {
 			t.Errorf("%s: got %+v ok=%v, want %+v", family, got, ok, expected)
 		}
 	}
+	// Resolution is independent of snapshot order.
+	reversed := slices.Clone(listing)
+	slices.Reverse(reversed)
+	for family, expected := range want {
+		got, ok := resolvePiFamily(family, reversed)
+		if !ok || got != expected {
+			t.Errorf("%s (reversed): got %+v ok=%v, want %+v", family, got, ok, expected)
+		}
+	}
 	if _, ok := resolvePiFamily("sonnet", listing); ok {
 		t.Fatal("unknown family resolved")
 	}
 	// Provider preference beats another provider with the same model.
-	both := parsePiVerifierListing("provider model context max-out thinking images\n" +
-		"google-ai-ultra gemini-4-neon 1M 65K yes yes\nantigravity gemini-4-neon 1M 65K yes yes\n")
+	both := []piListedModel{
+		{provider: "google-ai-ultra", id: "gemini-4-neon", reasoning: true, thinkingLevelMap: piNeonThinkingMap},
+		{provider: "antigravity", id: "gemini-4-neon", reasoning: true, thinkingLevelMap: piNeonThinkingMap},
+	}
 	if got, ok := resolvePiFamily("neon", both); !ok || got.model != "antigravity/gemini-4-neon" {
 		t.Fatalf("provider preference: %+v ok=%v", got, ok)
 	}
-	// Same version: the plain model beats a variant; a newer variant still wins.
-	variants := parsePiVerifierListing("provider model context max-out thinking images\n" +
-		"openai-codex gpt-6.3-astra-healthcare 1M 128K yes yes\nopenai-codex gpt-6.3-astra 272K 128K yes yes\n")
+	// Un-dated alias beats dated snapshot of the same version; newer version
+	// dated snapshot still wins; newer dated snapshot beats older dated snapshot.
+	datedAlias := []piListedModel{
+		{provider: "anthropic", id: "claude-fable-5-2-20261101", reasoning: true, thinkingLevelMap: piFableThinkingMap},
+		{provider: "anthropic", id: "claude-fable-5-2", reasoning: true, thinkingLevelMap: piFableThinkingMap},
+	}
+	if got, ok := resolvePiFamily("fable", datedAlias); !ok || got.model != "anthropic/claude-fable-5-2" {
+		t.Fatalf("alias over dated snapshot: %+v ok=%v", got, ok)
+	}
+	newerDated := []piListedModel{
+		{provider: "anthropic", id: "claude-fable-5-2-20261101", reasoning: true, thinkingLevelMap: piFableThinkingMap},
+		{provider: "anthropic", id: "claude-fable-5-2-20261201", reasoning: true, thinkingLevelMap: piFableThinkingMap},
+	}
+	if got, ok := resolvePiFamily("fable", newerDated); !ok || got.model != "anthropic/claude-fable-5-2-20261201" {
+		t.Fatalf("newer dated snapshot: %+v ok=%v", got, ok)
+	}
+	newerVersionDated := []piListedModel{
+		{provider: "anthropic", id: "claude-fable-5-2", reasoning: true, thinkingLevelMap: piFableThinkingMap},
+		{provider: "anthropic", id: "claude-fable-5-3-20261201", reasoning: true, thinkingLevelMap: piFableThinkingMap},
+	}
+	if got, ok := resolvePiFamily("fable", newerVersionDated); !ok || got.model != "anthropic/claude-fable-5-3-20261201" {
+		t.Fatalf("newer version dated snapshot: %+v ok=%v", got, ok)
+	}
+	// Same version: plain model beats a variant or bracketed suffix.
+	variants := []piListedModel{
+		{provider: "openai-codex", id: "gpt-6.3-astra-healthcare", reasoning: true, thinkingLevelMap: piAstraThinkingMap},
+		{provider: "openai-codex", id: "gpt-6.3-astra", reasoning: true, thinkingLevelMap: piAstraThinkingMap},
+	}
 	if got, ok := resolvePiFamily("astra", variants); !ok || got.model != "openai-codex/gpt-6.3-astra" {
 		t.Fatalf("plain tie-break: %+v ok=%v", got, ok)
 	}
-	// No thinking control: bare spec, honestly audited as default effort.
-	noThinking := parsePiVerifierListing("provider model context max-out thinking images\n" +
-		"example test-neon-2 1M 65K no yes\n")
-	if got, ok := resolvePiFamily("neon", noThinking); !ok || got.spec != "example/test-neon-2" || got.effort != "default" {
-		t.Fatalf("no-thinking resolution: %+v ok=%v", got, ok)
+	bracketVsPlain := []piListedModel{
+		{provider: "anthropic", id: "claude-fable-5-2[1m]", reasoning: true, thinkingLevelMap: piFableThinkingMap},
+		{provider: "anthropic", id: "claude-fable-5-2", reasoning: true, thinkingLevelMap: piFableThinkingMap},
 	}
-	// Bracketed and fused ids normalize to the plain model line.
-	fused := parsePiVerifierListing("provider model context max-out thinking images\n" +
-		"anthropic claude-fable-5-2[1m] 1M 128K yes yes\nexample gemini-4-neon-xhigh 1M 65K yes yes\n")
-	if got, ok := resolvePiFamily("fable", fused); !ok || got.spec != "anthropic/claude-fable-5-2:xhigh" {
-		t.Fatalf("bracketed resolution: %+v ok=%v", got, ok)
+	if got, ok := resolvePiFamily("fable", bracketVsPlain); !ok || got.model != "anthropic/claude-fable-5-2" {
+		t.Fatalf("plain beats bracketed: %+v ok=%v", got, ok)
 	}
-	if got, ok := resolvePiFamily("neon", fused); !ok || got.spec != "example/gemini-4-neon:xhigh" {
-		t.Fatalf("fused resolution: %+v ok=%v", got, ok)
+	// Literal listed ids (including [1m] or -max) are preserved verbatim in
+	// resolved.model and resolved.spec rather than stripped into non-exact ids.
+	literalIDs := []piListedModel{
+		{provider: "anthropic", id: "claude-fable-5-2[1m]", reasoning: true, thinkingLevelMap: piFableThinkingMap},
+		{provider: "example", id: "gemini-4-neon-max", reasoning: true, thinkingLevelMap: piNeonThinkingMap},
+	}
+	if got, ok := resolvePiFamily("fable", literalIDs); !ok || got.model != "anthropic/claude-fable-5-2[1m]" || got.spec != "anthropic/claude-fable-5-2[1m]:xhigh" {
+		t.Fatalf("literal bracketed id: %+v ok=%v", got, ok)
+	}
+	if got, ok := resolvePiFamily("neon", literalIDs); !ok || got.model != "example/gemini-4-neon-max" || got.spec != "example/gemini-4-neon-max:xhigh" {
+		t.Fatalf("literal -max id: %+v ok=%v", got, ok)
+	}
+	// Honest effort resolution across capability combinations.
+	effortCases := map[string]struct {
+		model      piListedModel
+		wantEffort string
+		wantSpec   string
+	}{
+		"non-reasoning": {
+			model:      piListedModel{provider: "example", id: "test-neon-2", reasoning: false},
+			wantEffort: "default",
+			wantSpec:   "example/test-neon-2",
+		},
+		"reasoning without thinkingLevelMap caps at high": {
+			model:      piListedModel{provider: "example", id: "test-neon-2", reasoning: true, thinkingLevelMap: nil},
+			wantEffort: "high",
+			wantSpec:   "example/test-neon-2:high",
+		},
+		"reasoning capped at medium": {
+			model: piListedModel{
+				provider: "example", id: "test-neon-2", reasoning: true,
+				thinkingLevelMap: map[string]*string{"high": nil, "xhigh": nil, "max": nil, "medium": piStrPtr("medium")},
+			},
+			wantEffort: "medium",
+			wantSpec:   "example/test-neon-2:medium",
+		},
+		"reasoning with max but not xhigh": {
+			model: piListedModel{
+				provider: "example", id: "test-neon-2", reasoning: true,
+				thinkingLevelMap: map[string]*string{"xhigh": nil, "max": piStrPtr("max")},
+			},
+			wantEffort: "max",
+			wantSpec:   "example/test-neon-2:max",
+		},
+		"reasoning with all non-off disabled": {
+			model: piListedModel{
+				provider: "example", id: "test-neon-2", reasoning: true,
+				thinkingLevelMap: map[string]*string{"off": piStrPtr("off"), "minimal": nil, "low": nil, "medium": nil, "high": nil, "xhigh": nil, "max": nil},
+			},
+			wantEffort: "default",
+			wantSpec:   "example/test-neon-2",
+		},
+	}
+	for name, tc := range effortCases {
+		got, ok := resolvePiFamily("neon", []piListedModel{tc.model})
+		if !ok || got.effort != tc.wantEffort || got.spec != tc.wantSpec {
+			t.Errorf("%s: got (%q, %q) ok=%v, want (%q, %q)", name, got.effort, got.spec, ok, tc.wantEffort, tc.wantSpec)
+		}
 	}
 	// Nested relay ids never resolve, so a relay-only family is missing.
-	relay := parsePiVerifierListing("provider model context max-out thinking images\n" +
-		"acp muse/muse-wonder-full-1.0 1M 16K no yes\n")
+	relay := []piListedModel{{provider: "acp", id: "muse/muse-wonder-full-1.0", reasoning: false}}
 	if _, ok := resolvePiFamily("muse-wonderful", relay); ok {
 		t.Fatal("nested relay id resolved")
 	}
@@ -570,7 +803,11 @@ func TestClassifyPiInfraFailure(t *testing.T) {
 		"quota":                {err: errors.New("429 rate limit: quota exhausted"), want: piInfraQuota},
 		"provider down":        {err: errors.New("503 Service Unavailable"), want: piInfraProviderUnavailable},
 		"transport":            {err: errors.New("fetch failed: connection refused"), want: piInfraTransport},
+		"transport epipe":      {err: errors.New("write EPIPE"), want: piInfraTransport},
+		"transport eai_again":  {err: errors.New("getaddrinfo EAI_AGAIN api.example.com"), want: piInfraTransport},
+		"transport netunreach": {err: errors.New("connect ENETUNREACH 203.0.113.1:443"), want: piInfraTransport},
 		"timeout text":         {err: errors.New("request timed out"), want: piInfraTimeout},
+		"timeout etimedout":    {err: errors.New("connect ETIMEDOUT 203.0.113.1:443"), want: piInfraTimeout},
 		"timeout ctx":          {err: errors.New("signal: killed"), ctx: context.DeadlineExceeded, want: piInfraTimeout},
 		"model not found":      {err: errors.New("Error: model provider/one not found"), want: piInfraModelNotFound},
 		"malformed with quota": {err: errVerifierOutput, want: ""},
@@ -608,9 +845,18 @@ func TestPiVerifierFallbackOnQuotaNextFamily(t *testing.T) {
 	if err != nil || res.Verdict != "pass" {
 		t.Fatalf("prefixed verdict must still parse as pass: %+v %v", res, err)
 	}
-	// Resolution happened from a listing taken under the verifier's flags.
-	if b, rerr := os.ReadFile(filepath.Join(dir, "listing_argv")); rerr != nil || !strings.Contains(string(b), "--no-extensions") || !strings.Contains(string(b), "--list-models") {
-		t.Fatalf("listing flags = %q, %v", b, rerr)
+	// Resolution happened via `pi --mode rpc` `get_available_models` under the verifier's exact flags.
+	listingArgv, rerr := os.ReadFile(filepath.Join(dir, "listing_argv"))
+	if rerr != nil {
+		t.Fatalf("listing_argv missing: %v", rerr)
+	}
+	for _, wantFlag := range []string{"--mode\nrpc\n", "--no-session\n", "--offline\n", "--no-extensions\n", "--no-mcp\n", "--no-approve\n", "--tools\nread,grep,find,ls\n"} {
+		if !strings.Contains(string(listingArgv), wantFlag) {
+			t.Fatalf("listing argv missing %q: %q", wantFlag, listingArgv)
+		}
+	}
+	if b, rerr := os.ReadFile(filepath.Join(dir, "listing_stdin")); rerr != nil || !strings.Contains(string(b), `"get_available_models"`) {
+		t.Fatalf("listing stdin = %q, %v", b, rerr)
 	}
 	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"google-ai-ultra/gemini-4-neon:xhigh", "openai-codex/gpt-6.3-astra:xhigh"}) {
 		t.Fatalf("attempt order = %v", got)
@@ -690,8 +936,9 @@ func TestPiVerifierNoFallbackOnMalformedOutput(t *testing.T) {
 func TestPiVerifierMissingFamilySkippedWithAudit(t *testing.T) {
 	stubPiFallbackBackoff(t)
 	// The listing has neon but no fable: fable is skipped, not an error.
-	noFable := "provider model context max-out thinking images\n" +
-		"google-ai-ultra gemini-4-neon 1.0M 65.5K yes yes\n"
+	noFable := piRPCModelsJSON([]piRPCModelSpec{
+		{Provider: "google-ai-ultra", ID: "gemini-4-neon", Type: "chat", Reasoning: true, ThinkingLevelMap: piNeonThinkingMap},
+	})
 	dir := stubPiSequence(t)
 	writePiListing(t, dir, noFable)
 	writePiAttempt(t, dir, 1, piTranscript(passOut))
@@ -708,7 +955,7 @@ func TestPiVerifierMissingFamilySkippedWithAudit(t *testing.T) {
 	}
 	// Every family missing is an honest, round-free availability error.
 	dir = stubPiSequence(t)
-	writePiListing(t, dir, "provider model context max-out thinking images\n")
+	writePiListing(t, dir, piRPCModelsJSON([]piRPCModelSpec{}))
 	v = VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon"}}
 	out, err = runVerifier(v, dir, "prompt")
 	if err == nil || out != "" || errors.Is(err, errVerifierOutput) {
@@ -738,11 +985,14 @@ func TestPiVerifierFallbackOnModelNotFoundAtStartup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startup fallback run: %v", err)
 	}
-	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"google-ai-ultra/gemini-4-neon:xhigh", "meta/muse-wonder-full-1.0:xhigh"}) {
+	if got := piSequenceModels(t, dir); !slices.Equal(got, []string{"google-ai-ultra/gemini-4-neon:xhigh", "meta/muse-wonder-full-1.0:high"}) {
 		t.Fatalf("attempt order = %v", got)
 	}
-	if suffix := piAttemptAuditSuffix(out); !strings.Contains(suffix, "class=model_not_found") || !strings.Contains(suffix, "family=muse-wonderful") {
-		t.Fatalf("audit suffix %q missing model_not_found class", suffix)
+	suffix := piAttemptAuditSuffix(out)
+	for _, want := range []string{"class=model_not_found", "family=muse-wonderful model=meta/muse-wonder-full-1.0 effort=high"} {
+		if !strings.Contains(suffix, want) {
+			t.Fatalf("audit suffix %q missing %q", suffix, want)
+		}
 	}
 }
 
@@ -776,4 +1026,178 @@ func TestPiVerifierFallbackAuditInCloseNoteAndJournal(t *testing.T) {
 	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); err != nil || len(f.prompts) != 1 {
 		t.Fatalf("fresh chain pass not reused: %v prompts=%d", err, len(f.prompts))
 	}
+}
+
+func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
+	stubPiFallbackBackoff(t)
+	dir := stubPiSequence(t)
+	writePiListing(t, dir, piFamilyListing)
+
+	cfg := defaultConfig()
+	cfg.Repo = dir
+	cfg.Verifier = VerifierConfig{
+		Backend:       "pi",
+		ModelFamilies: []string{"neon", "muse-wonderful"},
+		MaxRounds:     2,
+	}
+	f := &fakeClose{bead: noPRBead()}
+	env := f.env()
+	env.verify = func(repoDir, prompt string) (string, error) {
+		return runVerifier(cfg.Verifier, repoDir, prompt)
+	}
+
+	// 1. All-families infra exhaustion spends 0 rounds, writes no journal or VERIFY note.
+	writePiAttempt(t, dir, 1, piErrorTranscript("429 quota exhausted on neon"))
+	writePiAttempt(t, dir, 2, piErrorTranscript("503 service unavailable on muse"))
+	err := closeBead(cfg, env, f.bead.ID, "done", "worker", io.Discard)
+	if err == nil || errors.Is(err, errVerifyFailed) {
+		t.Fatalf("infra exhaustion should return infra error (not errVerifyFailed): %v", err)
+	}
+	if !strings.Contains(err.Error(), "429 quota exhausted on neon") {
+		t.Fatalf("exhaustion error lost first failure: %v", err)
+	}
+	if len(f.journal) != 0 || len(f.notes) != 0 || f.status != "" || f.closed != "" {
+		t.Fatalf("infra exhaustion spent round or mutated bead: journal=%d notes=%v status=%q closed=%q", len(f.journal), f.notes, f.status, f.closed)
+	}
+
+	// 2. Round 1: quota fallback to muse-wonderful (:high) followed by a fail verdict
+	// spends exactly 1 round and carries the audit into the VERIFY: fail note.
+	writePiAttempt(t, dir, 3, piErrorTranscript("429 rate limit on neon"))
+	writePiAttempt(t, dir, 4, piTranscript(failOut))
+	err = closeBead(cfg, env, f.bead.ID, "done", "worker", io.Discard)
+	if !errors.Is(err, errVerifyFailed) {
+		t.Fatalf("round 1 fail verdict = %v, want errVerifyFailed", err)
+	}
+	if len(f.journal) != 1 || f.journal[0].Pass || f.status != "" || f.closed != "" {
+		t.Fatalf("round 1 state unexpected: journal=%+v status=%q closed=%q", f.journal, f.status, f.closed)
+	}
+	if len(f.notes) != 1 ||
+		!strings.HasPrefix(f.notes[0], "VERIFY: fail [verifier] round 1/2:") ||
+		!strings.Contains(f.notes[0], "[pi attempts: family=neon model=google-ai-ultra/gemini-4-neon effort=xhigh class=quota") ||
+		!strings.Contains(f.notes[0], "family=muse-wonderful model=meta/muse-wonder-full-1.0 effort=high") {
+		t.Fatalf("round 1 VERIFY note missing expected attempt audit: %v", f.notes)
+	}
+
+	// 3. Round 2: another fail verdict hits max_rounds=2 and escalates to needs_me.
+	writePiAttempt(t, dir, 5, piTranscript(failOut))
+	err = closeBead(cfg, env, f.bead.ID, "done", "worker", io.Discard)
+	if !errors.Is(err, errVerifyFailed) {
+		t.Fatalf("round 2 fail verdict = %v, want errVerifyFailed", err)
+	}
+	if len(f.journal) != 2 || f.status != StatusNeedsMe || f.closed != "" {
+		t.Fatalf("round 2 did not escalate: journal=%d status=%q closed=%q", len(f.journal), f.status, f.closed)
+	}
+	if len(f.notes) != 2 || !strings.HasPrefix(f.notes[1], "VERIFY: fail [verifier] round 2/2, escalated to") ||
+		!strings.Contains(f.notes[1], "[pi attempts: family=neon model=google-ai-ultra/gemini-4-neon effort=xhigh") {
+		t.Fatalf("round 2 escalation note missing: %v", f.notes)
+	}
+}
+
+func TestPiVerifierAuthoritativeContextDigestBindsModelFamilies(t *testing.T) {
+	prompt := "acceptance prompt"
+	dDefault := authoritativeVerifierContextDigest("pi", VerifierConfig{Backend: "pi"}, prompt)
+	dPinned := authoritativeVerifierContextDigest("pi", VerifierConfig{Backend: "pi", Model: "google-ai-ultra/gemini-4-neon"}, prompt)
+	dChainAB := authoritativeVerifierContextDigest("pi", VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "astra"}}, prompt)
+	dChainBA := authoritativeVerifierContextDigest("pi", VerifierConfig{Backend: "pi", ModelFamilies: []string{"astra", "neon"}}, prompt)
+	dChainA := authoritativeVerifierContextDigest("pi", VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon"}}, prompt)
+
+	digests := map[string]string{
+		"default": dDefault,
+		"pinned":  dPinned,
+		"ab":      dChainAB,
+		"ba":      dChainBA,
+		"a":       dChainA,
+	}
+	seen := map[string]string{}
+	for name, dig := range digests {
+		if !waitauthority.ValidateSHA256Digest(dig) {
+			t.Fatalf("%s: invalid sha256 digest %q", name, dig)
+		}
+		if prev, dup := seen[dig]; dup {
+			t.Fatalf("%s and %s produced identical authoritative digest %q", prev, name, dig)
+		}
+		seen[dig] = name
+	}
+
+	// End-to-end authoritative Path 2 close: changing or removing model_families
+	// mismatches bead.VerifierContextHash and is rejected fail-closed; matching
+	// model_families succeeds and stores the chain-bound VerifierContextDigest.
+	base := time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)
+	bead := Bead{
+		ID:          "work-0142",
+		Title:       "Pi authoritative family context check",
+		Status:      StatusInProgress,
+		Description: "## Acceptance\n- tests pass\n- lint clean\n",
+	}
+	goodPass := `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test ok"},{"criterion":"lint clean","pass":true,"evidence":"go vet ok"}]}`
+	deliverableDigest := waitconsumer.ComputeFrozenArtifactDigest([]byte("deliverable-pi-families"))
+	bundleDigest := waitconsumer.ComputeFrozenArtifactDigest([]byte("bundle-pi-families"))
+
+	cfgExpected := defaultConfig()
+	cfgExpected.Verifier = VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "astra"}}
+	expectedCtx := authoritativeVerifierContextDigest("pi", cfgExpected.Verifier, verifierPrompt(cfgExpected, bead))
+
+	seed := func(s *waitauthority.StateSnapshot) {
+		b := s.Beads[bead.ID]
+		b.DeliverableDigest = deliverableDigest
+		b.EvidenceBundleDigest = bundleDigest
+		b.VerifierContextHash = expectedCtx
+	}
+
+	for name, verifierCfg := range map[string]VerifierConfig{
+		"reordered chain":   {Backend: "pi", ModelFamilies: []string{"astra", "neon"}},
+		"default single pi": {Backend: "pi"},
+	} {
+		t.Run("mismatch_"+name, func(t *testing.T) {
+			eng, store, clock, _, ingress := newV2AuthCTestEngine(t, base, seed)
+			cfg := defaultConfig()
+			cfg.Verifier = verifierCfg
+			f := &fakeClose{bead: bead, outs: []string{goodPass}}
+			env := f.env()
+			env.now = func() time.Time { now, _ := clock.Now(); return now }
+			env.authority = eng
+			env.authorityOpts = &closeAuthorityOpts{
+				FenceTerm:                     1,
+				Ingress:                       ingress,
+				AutonomyLevel:                 5,
+				VerdictID:                     "vrd-mismatch",
+				EvaluatedDeliverableDigest:    deliverableDigest,
+				EvaluatedEvidenceBundleDigest: bundleDigest,
+			}
+			err := closeBead(cfg, env, bead.ID, "done", "worker", io.Discard)
+			var perr *waitauthority.ProtocolError
+			if !errors.As(err, &perr) || perr.Code != waitauthority.CodeCloseUnproven || perr.HTTPStatus() != http.StatusConflict {
+				t.Fatalf("%s: expected 409 close_unproven on mismatched chain digest, got %v", name, err)
+			}
+			if !strings.Contains(perr.Message, "verifier context digest mismatch") {
+				t.Fatalf("%s: unexpected error message: %s", name, perr.Message)
+			}
+			if snap := store.Snapshot().Beads[bead.ID]; snap.Status == waitauthority.BeadStatusClosed || snap.LatestVerifierPass != nil {
+				t.Fatalf("%s: mismatched chain stored pass or closed bead: %+v", name, snap)
+			}
+		})
+	}
+
+	t.Run("matching_chain", func(t *testing.T) {
+		eng, store, clock, _, ingress := newV2AuthCTestEngine(t, base, seed)
+		f := &fakeClose{bead: bead, outs: []string{goodPass}}
+		env := f.env()
+		env.now = func() time.Time { now, _ := clock.Now(); return now }
+		env.authority = eng
+		env.authorityOpts = &closeAuthorityOpts{
+			FenceTerm:                     1,
+			Ingress:                       ingress,
+			AutonomyLevel:                 5,
+			VerdictID:                     "vrd-match",
+			EvaluatedDeliverableDigest:    deliverableDigest,
+			EvaluatedEvidenceBundleDigest: bundleDigest,
+		}
+		if err := closeBead(cfgExpected, env, bead.ID, "done", "worker", io.Discard); err != nil {
+			t.Fatalf("matching chain close failed: %v", err)
+		}
+		snap := store.Snapshot().Beads[bead.ID]
+		if snap.Status != waitauthority.BeadStatusClosed || snap.LatestVerifierPass == nil || snap.LatestVerifierPass.VerifierContextDigest != expectedCtx {
+			t.Fatalf("matching chain did not persist expected digest %q: %+v", expectedCtx, snap)
+		}
+	})
 }

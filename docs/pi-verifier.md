@@ -35,18 +35,23 @@ available on a given machine is a runtime question and never fails load.
 Virtual router models (for example `quartermaster/worker-auto`) play no part
 here: this backend never loads the extension that registers them.
 
-At the start of each run, the verifier lists models once with its own
-extension/discovery flags
-(`pi --offline --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --list-models`)
-and resolves each family from that listing. Listing under those flags matters:
-extension-registered providers are absent there, so they never resolve to an
-attempt the real invocation could not run. Resolution is deterministic:
+At the start of each run, the verifier queries pi's available models once
+locally over RPC (`get_available_models`) under its exact offline/isolation
+flags (`pi --mode rpc --no-session --offline --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --tools read,grep,find,ls`)
+and resolves each family from that response. Querying under those exact flags
+matters for two reasons: extension-registered providers are absent there (so
+they never resolve to an attempt the real invocation could not run), and the
+RPC response includes each model's `reasoning` flag and `thinkingLevelMap`
+(whereas `--list-models` prints only a coarse boolean `thinking` column).
+Resolution is deterministic:
 
-- A listed model belongs to a family when its normalized id (lowercased,
-  bracketed suffixes and a fused trailing thinking level stripped) contains
-  `neon`, `astra`, or `fable`, or `wonder-full` for Muse Wonderful (the
-  distinct `muse-wonder` models do not satisfy it). Nested relay ids (a `/`
-  inside the model id) never resolve.
+- A listed chat model belongs to a family when its normalized id (lowercased,
+  bracketed suffixes such as `[1m]` stripped for matching and version parsing)
+  contains `neon`, `astra`, or `fable`, or `wonder-full` for Muse Wonderful
+  (the distinct `muse-wonder` models do not satisfy it). Nested relay ids (a
+  `/` inside the model id) never resolve. The **literal listed model id** is
+  always preserved in `--model` and the audit trail, never rewritten into a
+  non-exact id.
 - When several providers offer a family, provider preference decides first,
   following the router's existing preference (its default chains try the
   Antigravity route, then Anthropic, then the OpenAI Codex route): `neon`
@@ -55,17 +60,24 @@ attempt the real invocation could not run. Resolution is deterministic:
   `muse-wonderful` prefers `meta`. Any other listed provider ranks after
   those, alphabetically.
 - Inside the winning provider, the **latest version** wins: the numeric
-  version tuple in the id compared element by element (so `…-5-2` beats
-  `…-5-1`, and `…-6.3-…` beats `…-6.2-…`). Ties prefer the plain model over a
-  same-version variant, then listing order. The resolved concrete
-  `provider/model` is recorded in the audit trail (below), so "latest" is
-  always attributable after the fact.
-- Effort is `xhigh` for every family, passed as pi's per-model suffix
-  (`--model provider/model:xhigh`) when the listing reports thinking support
-  for the resolved model. When it reports none, the model runs at the
-  provider's own setting — its documented maximum, since pi exposes no
-  thinking control for it — and the audit records `effort=default`, never
-  `xhigh`.
+  version tuple in the id (with any trailing `-YYYYMMDD` or `-YYYY-MM-DD` date
+  stamp split out first) is compared element by element (so `…-5-2` beats
+  `…-5-1`, `…-6.3-…` beats `…-6.2-…`, and a newer dated release such as
+  `…-5-3-20261201` beats `…-5-2`). For the same version, an un-dated alias
+  beats a dated snapshot (matching pi's alias preference), and a newer dated
+  snapshot beats an older one. Further ties prefer the plain model over a
+  same-version variant (fewest hyphen segments, then shorter raw id), then
+  lexicographical id order. The resolved concrete `provider/model` is recorded
+  in the audit trail (below), so "latest" is always attributable after the
+  fact.
+- Effort targets `xhigh` for every family, passed as pi's per-model suffix
+  (`--model provider/model:xhigh`) when pi's model metadata reports `xhigh`
+  support (`reasoning: true` with a non-null `thinkingLevelMap.xhigh`). When a
+  model lacks `xhigh`, the verifier selects the model's highest supported
+  thinking level above `off` (for example `high`, passed as
+  `--model provider/model:high`) and audits that exact level honestly
+  (`effort=high`), never claiming `xhigh`. When a model has no thinking level
+  above `off`, the suffix is omitted and the audit records `effort=default`.
 
 Only `--model` changes between attempts: same backend, tools, flags, prompt
 and policy, within pi only, at most one attempt per family per run. An attempt
@@ -92,19 +104,33 @@ class and duration. The audit lines prefix the returned verdict, and
 `quartermaster close` carries them into the journal record and the `VERIFY:`
 note as `[pi attempts: family=… model=… effort=… class=… duration=… result=…; …]`
 (skips record `family=… result=skipped_missing`). The cached-pass context binds
-the configured ordered families, so editing or reordering `model_families`
+the configured ordered families in both the local journal (`verify`) and
+authoritative close (`VerifierContextDigest`), so editing or reordering
+`model_families` or switching between single-model pi and `model_families`
 never reuses a pass recorded for a different chain. With no `model_families`,
 the backend behaves exactly as the single-model adapter above.
 
-Availability of each family was checked in this exact verifier shape (pi
-1.10.0, fixed flags above, `--tools read,grep,find,ls`): all four families
-resolve and accept the `:xhigh` spec; `astra` and `muse-wonderful` completed a
-live read check, while `neon` and `fable` reached their providers and were
-turned away on quota (an infrastructure advance, as designed). No family is
-impossible under these flags, but the `antigravity` **provider** is
-extension-registered and can never serve the verifier: it vanishes from the
-verifier-flag listing, so `neon` resolves there through its next preferred
-provider instead of wasting an attempt on a startup "not found".
+Availability and supported thinking levels of each family were checked in this
+exact verifier shape (pi 1.10.0, fixed flags above, `--tools read,grep,find,ls`,
+via `get_available_models` and `get_state`):
+
+- `neon` (`google-ai-ultra/gemini-4-neon`), `astra`
+  (`openai-codex/gpt-6.3-astra`), and `fable` (`anthropic/claude-fable-5-2`)
+  all declare `xhigh` in `thinkingLevelMap`, execute at `thinkingLevel=xhigh`,
+  and are invoked with `:xhigh` (`effort=xhigh`). In live trials `astra`
+  completed a read check while `neon` and `fable` reached their providers and
+  returned HTTP 429 quota errors (an infrastructure advance, as designed).
+- `muse-wonderful` (`meta/muse-wonder-full-1.0`) reports `reasoning: true`
+  with `thinkingLevelMap` unset, so pi's supported levels are
+  `off/minimal/low/medium/high` (passing `:xhigh` silently clamps to `high`).
+  The verifier therefore invokes it with `:high`, executes at
+  `thinkingLevel=high`, and audits `effort=high` honestly (never claiming
+  `xhigh`); in live trials it completed a read check cleanly.
+- No family is impossible under these flags, but the `antigravity` **provider**
+  is extension-registered and can never serve the verifier: it vanishes from
+  the verifier-flag RPC listing, so `neon` resolves there through its next
+  preferred provider (`google-ai-ultra`) instead of wasting an attempt on a
+  startup "not found".
 
 `command` is the legacy arbitrary-command override and cannot be combined with
 `backend = "pi"`. Arbitrary worker/coordinator CLI arguments are never inherited.
