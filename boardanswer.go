@@ -124,12 +124,12 @@ type answerState struct {
 	loadErr    string
 	prompt     *ApprovalPrompt
 	question   *NeedsMeQuestion
-	runCmd     string
-	runReason  string
+	run        boardRun
 	scroll     int
 }
 
 type answerLoadMsg struct {
+	form     *answerState // ignore late reloads for a closed/reopened form
 	id       string
 	kind     answerKind
 	prompt   *ApprovalPrompt
@@ -174,11 +174,14 @@ func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []c
 	}
 
 	notes := r.bead.Notes
-	if d := m.details[id]; d != nil && d.full != nil {
-		notes = d.full.Notes
-	}
 	if r.bead.Status == StatusNeedsMe && (r.agent == nil || r.agent.Status != "working") {
-		if runCmd := pendingCommand(notes); runCmd != "" {
+		if run := pendingBoardRun(notes); run.pending() {
+			if run.problem != "" {
+				m.ans = nil
+				m.view = backView
+				m.status = run.problem
+				return nil
+			}
 			m.ans = &answerState{
 				beadID:     id,
 				beadTitle:  r.bead.Title,
@@ -187,12 +190,12 @@ func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []c
 				fromQueue:  fromQueue,
 				queueIdx:   qIdx,
 				queueTotal: qTotal,
-				runCmd:     runCmd,
-				runReason:  pendingCommandReason(notes),
+				run:        run,
 			}
 			m.view = viewAnswer
-			return nil
+			return m.refreshBoardWait()
 		}
+		notes = boardQuestionNotes(notes)
 		if q, ok := parseNeedsMeQuestion(notes); ok {
 			qCopy := q
 			m.ans = &answerState{
@@ -206,9 +209,11 @@ func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []c
 				question:   &qCopy,
 			}
 			m.view = viewAnswer
-			return m.refreshNeedsMeQuestionCmd(id)
+			return m.refreshBoardWait()
 		}
-		if r.agent == nil || fromQueue {
+		// The ordinary idle-worker shortcut is a direct reply. A retained
+		// question must instead use the same hash-checked form as the queue.
+		if r.agent == nil || fromQueue || notes != r.bead.Notes {
 			if q, ok := parseFreeTextNeedsMeQuestion(notes); ok {
 				qCopy := q
 				m.ans = &answerState{
@@ -222,7 +227,7 @@ func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []c
 					question:   &qCopy,
 				}
 				m.view = viewAnswer
-				return m.refreshNeedsMeQuestionCmd(id)
+				return m.refreshBoardWait()
 			}
 		}
 	}
@@ -242,45 +247,52 @@ func (m *board) loadPromptCmd(id string) cmd {
 	}
 }
 
-func (m *board) refreshNeedsMeQuestionCmd(id string) []cmd {
+func (m *board) refreshBoardWait() []cmd {
+	a := m.ans
 	if m.env.show == nil {
 		return nil
 	}
+	a.loading = true
+	id, kind, selected := a.beadID, a.kind, a.run.boardRunSelection
 	return []cmd{func() msg {
+		x := answerLoadMsg{id: id, kind: kind, form: a}
 		b, err := m.env.show(id)
-		if err != nil {
-			return answerLoadMsg{id: id, kind: answerKindNeedsMe, err: err}
+		switch {
+		case err != nil:
+			x.err = err
+		case b.ID != id || b.Status != StatusNeedsMe:
+			x.err = fmt.Errorf("no longer waiting; reopen the row")
+		case kind == answerKindRun:
+			if current := pendingBoardRun(b.Notes); current.boardRunSelection != selected {
+				x.err = fmt.Errorf("RUN changed; reopen the row")
+			}
+		case hasPendingRun(b.Notes):
+			x.err = fmt.Errorf("question held by a RUN; reopen the row")
+		default:
+			q, ok := parseTappableNeedsMeQuestion(boardQuestionNotes(b.Notes))
+			if !ok {
+				x.err = fmt.Errorf("no longer has a live question; reopen the row")
+			} else {
+				x.question = &q
+			}
 		}
-		if b.Status != StatusNeedsMe {
-			return answerLoadMsg{id: id, kind: answerKindNeedsMe, err: fmt.Errorf("%s is %s, not needs_me", id, b.Status)}
-		}
-		q, ok := parseTappableNeedsMeQuestion(b.Notes)
-		if !ok || pendingCommand(b.Notes) != "" {
-			return answerLoadMsg{id: id, kind: answerKindNeedsMe, err: fmt.Errorf("%s no longer has a live question", id)}
-		}
-		qCopy := q
-		return answerLoadMsg{id: id, kind: answerKindNeedsMe, question: &qCopy}
+		return x
 	}}
 }
 
 func (m *board) applyAnswerLoad(x answerLoadMsg) {
-	if m.ans == nil || m.ans.beadID != x.id {
+	if m.ans == nil || m.ans.beadID != x.id || m.ans.kind != x.kind || (x.form != nil && m.ans != x.form) {
 		return
 	}
 	m.ans.loading = false
 	if x.err != nil {
+		m.view = m.ans.back
+		m.ans = nil
 		if x.kind == answerKindPrompt {
-			m.view = m.ans.back
-			m.ans = nil
 			m.status = fmt.Sprintf("%s: approval prompt not readable (%v); answer it in its pane (enter focuses)", x.id, x.err)
-			return
+		} else {
+			m.status = x.id + ": " + x.err.Error()
 		}
-		// Keep an already-rendered question visible unless reload failed on a fresh load.
-		if m.ans.question == nil {
-			m.view = m.ans.back
-			m.ans = nil
-		}
-		m.status = x.id + ": " + x.err.Error()
 		return
 	}
 	m.ans.loadErr = ""
@@ -319,15 +331,12 @@ func (m *board) answerKey(k string) []cmd {
 		a.scroll = max(0, a.scroll-5)
 		return nil
 	case "r":
-		if a.kind == answerKindRun {
-			return nil
-		}
 		a.loading = true
 		m.status = "reloading…"
 		if a.kind == answerKindPrompt {
 			return []cmd{m.loadPromptCmd(a.beadID)}
 		}
-		return m.refreshNeedsMeQuestionCmd(a.beadID)
+		return m.refreshBoardWait()
 	case "]":
 		if len(m.queue) > 0 {
 			next := (m.queueCur + 1) % len(m.queue)
@@ -354,24 +363,24 @@ func (m *board) answerKey(k string) []cmd {
 		return nil
 	}
 
-	// RUN: command view keys: c/p copy command; d/Enter record RAN: + resume worker.
+	// A result is not a question choice, even when the two share a row.
 	if a.kind == answerKindRun {
 		switch k {
 		case "c", "p":
-			m.status = m.copied(a.runCmd, "copied RUN command")
+			m.status = m.copied(a.run.command, "copied RUN command")
 			return nil
 		case "d", "\r":
 			if m.guardAnswerInFlight(a.beadID) {
 				return nil
 			}
-			id, runCmd, fromQueue := a.beadID, a.runCmd, a.fromQueue
+			id, run, fromQueue := a.beadID, a.run, a.fromQueue
 			m.ask = &ask{prompt: "RAN result for " + id + ": ", text: true, then: func(res string) []cmd {
 				res = strings.TrimSpace(res)
 				if res == "" {
 					m.status = "RAN result is required (blank does not default to ok)"
 					return nil
 				}
-				m.ask = confirm(fmt.Sprintf("record RAN on %s (%s) and resume worker?", id, shortTitle(res, 36)), func() []cmd {
+				m.ask = confirm(fmt.Sprintf("record outcome for %s (%s): %q?", id, shortTitle(run.command, 30), shortTitle(res, 36)), func() []cmd {
 					if m.guardAnswerInFlight(id) {
 						return nil
 					}
@@ -384,14 +393,14 @@ func (m *board) answerKey(k string) []cmd {
 						if m.env.completeRun == nil {
 							return doneMsg{err: fmt.Errorf("RUN completion is unavailable"), answeredID: id}
 						}
-						text, err := m.env.completeRun(id, runCmd, res)
+						text, err := m.env.completeRun(id, run.target(id), res)
 						return doneMsg{
 							text:         text,
 							err:          err,
 							reload:       true,
 							reloadAgents: true,
-							closeAnswer:  err == nil && !fromQueue,
-							advanceQueue: err == nil && fromQueue,
+							closeAnswer:  err == nil && (!fromQueue || run.question != nil),
+							advanceQueue: err == nil && fromQueue && run.question == nil,
 							answeredID:   id,
 						}
 					}}
@@ -460,13 +469,10 @@ func (m *board) activeStructuredQuestion(r boardRow) (NeedsMeQuestion, bool) {
 		return NeedsMeQuestion{}, false
 	}
 	notes := r.bead.Notes
-	if d := m.details[r.bead.ID]; d != nil && d.full != nil {
-		notes = d.full.Notes
-	}
-	if pendingCommand(notes) != "" {
+	if hasPendingRun(notes) {
 		return NeedsMeQuestion{}, false
 	}
-	return parseNeedsMeQuestion(notes)
+	return parseNeedsMeQuestion(boardQuestionNotes(notes))
 }
 
 func (m *board) pickNeedsMeOption(id string, q NeedsMeQuestion, n int, fromQueue bool) []cmd {
@@ -489,11 +495,8 @@ func (m *board) askFreeTextNeedsMe(r boardRow, fromQueue bool) {
 		return
 	}
 	notes := r.bead.Notes
-	if d := m.details[r.bead.ID]; d != nil && d.full != nil {
-		notes = d.full.Notes
-	}
-	q, ok := parseTappableNeedsMeQuestion(notes)
-	if !ok {
+	q, ok := parseTappableNeedsMeQuestion(boardQuestionNotes(notes))
+	if !ok || hasPendingRun(notes) {
 		m.status = r.bead.ID + ": no live needs_me question to answer"
 		return
 	}
@@ -670,6 +673,7 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 	}
 
 	type answerLine struct {
+		report bool
 		text   string
 		style  string
 		optNum int // 1-9 when tapping this line selects that option
@@ -701,17 +705,22 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 			para(ansiGreen+ansiBold, "  ", pa.bannerLine())
 		}
 		add("", "")
-		add(ansiBold, "Command to run (press c to copy via clipboard/OSC 52)")
-		para(ansiYellow+ansiBold, "  $ ", a.runCmd)
-		if a.runReason != "" {
+		add(ansiBold, "Requested command (press c to copy via clipboard/OSC 52)")
+		para(ansiYellow+ansiBold, "  $ ", a.run.command)
+		if a.run.reason != "" {
 			add("", "")
 			add(ansiBold, "Why")
-			para("", "  ", a.runReason)
+			para("", "  ", a.run.reason)
 		}
 		add("", "")
 		add(ansiGreen+ansiBold, "Actions")
 		para("", "  ", "c / p   copy command to clipboard (works over SSH via OSC 52)")
-		para("", "  ", "d / ↵   record RAN: <cmd> → <result>, set in_progress, and prompt worker")
+		action := len(raw)
+		para(ansiBold, "  ", "d / ↵   Report outcome (tap)")
+		raw[action].report = true
+		if q := a.run.question; q != nil {
+			para(ansiYellow, "  ", "Still pending: "+q.Summary()+" ["+q.Hash+"] — reporting does not answer this question or resume the worker.")
+		}
 		para("", "  ", "z       snooze this bead for later")
 
 	case answerKindPrompt:
@@ -879,6 +888,10 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 	}
 	out := make([]string, 0, min(len(visible), body))
 	for i := 0; i < len(visible) && i < body; i++ {
+		if visible[i].report && pa == nil {
+			m.hits.reportForm = a
+			m.hits.reportRow = rowOffset + i
+		}
 		if visible[i].optNum > 0 {
 			m.hits.recordOption(rowOffset+i, visible[i].optNum)
 		}

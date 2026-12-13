@@ -51,10 +51,7 @@ func locatableQuestion(r boardRow) (q NeedsMeQuestion, reason string, ok bool) {
 		return NeedsMeQuestion{}, "", false
 	}
 	notes := r.bead.Notes
-	q, ok = parseNeedsMeQuestion(notes)
-	if !ok {
-		q, ok = parseFreeTextNeedsMeQuestion(notes)
-	}
+	q, ok = parseTappableNeedsMeQuestion(boardQuestionNotes(notes))
 	if !ok {
 		return NeedsMeQuestion{}, "", false
 	}

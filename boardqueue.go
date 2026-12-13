@@ -55,7 +55,6 @@ type queueItem struct {
 	recLabel  string
 	classN    int
 	runCmd    string
-	runReason string
 	snoozed   bool
 	snoozeExp time.Time
 	summary   string
@@ -82,7 +81,7 @@ func buildQueueItems(rows []boardRow, snoozes SnoozeState, now time.Time, includ
 			continue
 		}
 		it := classifyQueueRow(r)
-		if it.kind != queueKindPrompt && it.kind != queueKindCritical {
+		if it.kind != queueKindPrompt && it.kind != queueKindCritical && !(it.question != nil && it.question.isCritical()) {
 			if e, ok := snoozes.activeFor(r.bead, now); ok {
 				it.snoozed = true
 				it.snoozeExp = e.Until
@@ -125,13 +124,20 @@ func classifyQueueRow(r boardRow) queueItem {
 		return it
 	}
 	notes := r.bead.Notes
-	if cmd := pendingCommand(notes); cmd != "" {
+	if run := pendingBoardRun(notes); run.pending() {
 		it.kind = queueKindRun
-		it.runCmd = cmd
-		it.runReason = pendingCommandReason(notes)
-		it.summary = "RUN: " + cmd
+		it.runCmd, it.question = run.command, run.question
+		it.summary = run.problem
+		if run.command != "" {
+			it.summary = "RUN: " + run.command
+		}
+		if run.question != nil {
+			it.classN = run.question.ClassN
+			it.summary += " · question pending"
+		}
 		return it
 	}
+	notes = boardQuestionNotes(notes)
 	if q, ok := parseNeedsMeQuestion(notes); ok {
 		qCopy := q
 		it.question = &qCopy
@@ -300,18 +306,15 @@ func (m *board) followRecommendation(r boardRow, fromQueue bool) []cmd {
 		return nil
 	}
 	notes := r.bead.Notes
-	if d := m.details[r.bead.ID]; d != nil && d.full != nil {
-		notes = d.full.Notes
-	}
 	if r.agent != nil && r.agent.Status == "blocked" {
 		m.status = r.bead.ID + ": approval prompt requires inspecting options (press A)"
 		return nil
 	}
-	if r.bead.Status != StatusNeedsMe || pendingCommand(notes) != "" {
+	if r.bead.Status != StatusNeedsMe || hasPendingRun(notes) {
 		m.status = r.bead.ID + ": no structured recommendation to follow"
 		return nil
 	}
-	q, ok := parseNeedsMeQuestion(notes)
+	q, ok := parseNeedsMeQuestion(boardQuestionNotes(notes))
 	if !ok {
 		m.status = r.bead.ID + ": no structured recommendation to follow"
 		return nil

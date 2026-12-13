@@ -128,12 +128,28 @@ tap server still refuses requests from this machine, including loopback.
 - **Auto-advance through the queue:** opening any item from the Decision Queue
   (`↵` / `A`) displays its queue position (`[1/N]`), lets you step with `]`/`[`,
   and automatically advances to the next waiting item after you answer, complete
-  a `RUN:`, or snooze.
+  a standalone `RUN:`, or snooze.
 - **Native `RUN:` cards (`A` or `↵` on a `RUN:` item):** displays the exact
-  command and reason; press `c` to copy to your clipboard (via OSC 52 over SSH
-  plus local Wayland clipboard when available), and `d` / `↵` once run to record
-  `RAN: <cmd> → <result>`, return the bead to `in_progress`, and prompt the idle
-  worker.
+  command and reason. In the terminal Board (including over SSH on a phone),
+  press `c` to copy, or, **after an actual attempt**, press `d` / `↵` or tap
+  **Report outcome**, enter the actual single-line result (failure is valid),
+  and confirm. This does not execute or withdraw a command. The legacy Web
+  Inbox and signed question/approval links are not command-result forms.
+
+  Recording `RAN:` requires the exact `needs_me` revision the Board checked.
+  If another writer reports the command first, or the backend cannot guard
+  the append, the Board writes nothing. A standalone report then returns the
+  task to `in_progress` with a second revision-guarded update and prompts an
+  idle worker. If that update loses a race, the saved report stays recorded;
+  the Board does not retry the write or prompt the worker.
+
+  With a subsequent unanswered question, the Board shows the command first
+  and keeps the question visible but unselected.
+  Reporting just that command leaves the task in `needs_me` without prompting
+  the worker. Reopen the question separately. The form is tied to the notes
+  shown; changed notes, multiple or repeated commands in the current wait,
+  and unclear sibling waits are not safe to report. No default result or
+  automatic retry is supplied.
 - **Snooze (`z`):** available from the main board, Decision Queue, and Answer
   view (`1 2h · 2 4h · 3 1d · 4 3d · 5 1w · 0 clear · t custom`).
 

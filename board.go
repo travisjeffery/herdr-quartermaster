@@ -112,7 +112,7 @@ type boardEnv struct {
 	readPrompt    func(id string) (ApprovalPrompt, error)
 	answerPrompt  func(id, choice, expect string) (string, error)
 	answerNeedsMe func(id, choice, text, expect string) (string, error)
-	completeRun   func(id, command, result string) (string, error)
+	completeRun   func(id string, run boardRunSelection, result string) (string, error)
 	snoozes       func() SnoozeState
 	snooze        func(id, dur string) (string, error)
 	clearSnooze   func(id string) (string, error)
@@ -165,53 +165,6 @@ func askBoardCoordinator(cfg Config, listAgents func() ([]Agent, error), send fu
 		return "", err
 	}
 	return "sent to coordinator (" + coord.Name + ")", nil
-}
-
-// completeBoardRun records a completed RUN: command as RAN: on the bead,
-// returns the bead to in_progress, and prompts an idle worker to continue.
-// Blank results are rejected (never defaulted to "ok"); in authoritative_v2
-// mode, raw local RAN: writes fail closed unless routed through ApplyWait with
-// storage-verified human_command_report provenance.
-func completeBoardRun(env promptEnv, id, command, result string) (string, error) {
-	if env.cfg.isAuthoritativeV2() {
-		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanCommandReport)
-	}
-	res := strings.TrimSpace(result)
-	if res == "" {
-		return "", qmpErr(qmpInvalidRequest, map[string]any{
-			"field":  "result",
-			"reason": "empty_ran_result",
-		}, "RAN result is required (blank result does not default to ok)")
-	}
-	b, err := env.show(id)
-	if err != nil {
-		return "", err
-	}
-	note := fmt.Sprintf("RAN: %s → %s", command, res)
-	if err := env.note(id, note); err != nil {
-		return "", fmt.Errorf("noting RAN on %s failed: %w", id, err)
-	}
-	if env.setStatus == nil {
-		return "", fmt.Errorf("RAN noted on %s but setting status is unavailable", id)
-	}
-	if err := env.setStatus(id, StatusInProgress); err != nil {
-		return "", fmt.Errorf("RAN noted on %s but returning to in_progress failed: %w", id, err)
-	}
-	msg := fmt.Sprintf("recorded RAN on %s; bead is in_progress", id)
-	host, a := questionWorker(env, b)
-	switch {
-	case a == nil:
-		return msg + " (no worker running)", nil
-	case !agentReady(a):
-		return msg + fmt.Sprintf(" (worker is %s)", a.Status), nil
-	case env.tell == nil:
-		return msg, nil
-	}
-	prompt := fmt.Sprintf("User ran the requested RUN command:\n%s\nResult: %s\nRecorded as `RAN:` on the bead and returned to in_progress. Carry on.", command, res)
-	if err := env.tell(host, a, prompt); err != nil {
-		return msg + " (prompting worker failed: " + err.Error() + ")", nil
-	}
-	return msg + "; prompted worker", nil
 }
 
 // boardAnswerNeedsMeAuthoritative wires TUI board needs_me choices (option,
@@ -304,6 +257,13 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 	bd := Beads{}
 	cache := boardCachePath()
 	pEnv := livePromptEnv(cfg, h)
+	pEnv.runBD = func(args ...string) ([]byte, error) {
+		out, err := bd.run(args...)
+		if err == nil && args[0] == "update" {
+			invalidateBeadsCache(bd.resolvedDir())
+		}
+		return out, err
+	}
 	return boardEnv{
 		beads: func() ([]Bead, error) {
 			beads, err := bd.list("--status", strings.Join(boardStatuses, ","))
@@ -358,10 +318,10 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			if cfg.isAuthoritativeV2() {
 				return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
 			}
-			return answerNeedsMeTextVia(pEnv, id, choice, text, expect, "board")
+			return answerNeedsMeText(pEnv, id, choice, text, expect, "board", boardQuestionNotes)
 		},
-		completeRun: func(id, command, result string) (string, error) {
-			return completeBoardRun(pEnv, id, command, result)
+		completeRun: func(id string, run boardRunSelection, result string) (string, error) {
+			return completeBoardRun(pEnv, id, run, result)
 		},
 		snoozes: loadSnoozeState,
 		snooze: func(id, dur string) (string, error) {
@@ -1657,6 +1617,10 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 		// the selected bead, digits 1-9 answer that question directly instead of
 		// changing its autonomy level (U and 0 still manage autonomy).
 		if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+			if r.bead.Status == StatusNeedsMe && hasPendingRun(r.bead.Notes) {
+				m.status = "RUN pending: press A to inspect"
+				return nil
+			}
 			if q, ok := m.activeStructuredQuestion(r); ok {
 				if m.guardAnswerInFlight(id) {
 					return nil

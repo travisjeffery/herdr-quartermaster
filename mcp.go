@@ -2223,20 +2223,14 @@ func (s *mcpServer) execObligationList(auditTool, rawBead string) (any, *mcpRPCE
 }
 
 func extractPendingRunCommands(notes string) []string {
-	lines := noteLines(notes)
-	base := 0
-	for i, l := range lines {
-		if isAnswerBoundaryLine(l) {
-			base = i + 1
-		}
-	}
+	lines, _ := legacyRunWindow(notes)
 	seen := map[string]bool{}
 	var out []string
 	if cmd := strings.TrimSpace(pendingCommand(notes)); cmd != "" {
 		seen[cmd] = true
 		out = append(out, cmd)
 	}
-	for _, l := range lines[base:] {
+	for _, l := range lines {
 		if cmd, ok := strings.CutPrefix(l, "RUN:"); ok {
 			cmd = strings.TrimSpace(cmd)
 			if cmd != "" && !seen[cmd] {

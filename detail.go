@@ -564,7 +564,19 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 			if r.pending != nil {
 				para(ansiGreen+ansiBold, "  ", r.pending.bannerLine())
 			}
-			if q, ok := parseNeedsMeQuestion(b.Notes); ok && r.run == "" {
+			if run := pendingBoardRun(r.bead.Notes); run.pending() && state.Waiting != WaitPrompt {
+				if run.problem != "" {
+					para(ansiYellow, "  ", run.problem)
+					return
+				}
+				para(ansiBold, "  ", "RUN: "+run.command+" (p copies · A reports outcome)")
+				if q := run.question; q != nil {
+					para(ansiYellow, "  ", "Still pending: "+q.Summary())
+				}
+				return
+			}
+			questionNotes := boardQuestionNotes(r.bead.Notes)
+			if q, ok := parseNeedsMeQuestion(questionNotes); ok && r.run == "" {
 				parts := splitQuestionParts(q)
 				if parts.critical != "" {
 					para(ansiRed+ansiBold, "  ", parts.critical)
@@ -599,6 +611,13 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 				}
 				para(ansiDim, "  ", fmt.Sprintf("1-%d pick · f ★rec · t text · A opens the structured question", len(q.Options)))
 				return
+			}
+			if questionNotes != r.bead.Notes && state.Waiting != WaitPrompt {
+				if q, ok := parseFreeTextNeedsMeQuestion(questionNotes); ok {
+					para(ansiBold, "  ", q.Summary())
+					para(ansiDim, "  ", "A opens the free-text question")
+					return
+				}
 			}
 			if len(notes) == 0 {
 				add(ansiDim, "  (no note says what for)")

@@ -161,7 +161,7 @@ func TestOptimisticAnswerFeedbackCustomPromptRunAndDirect(t *testing.T) {
 	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}})
 	var runErr error
 	origRun := env.completeRun
-	env.completeRun = func(id, command, result string) (string, error) {
+	env.completeRun = func(id string, command boardRunSelection, result string) (string, error) {
 		if runErr != nil {
 			return "", runErr
 		}

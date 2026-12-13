@@ -162,6 +162,15 @@ func threadRow(st TickerState, th Thread) boardRow {
 	}
 	r := boardRow{state: &state, bead: th.Bead, agent: th.Agent, group: g, line: line, color: groupColor(g), run: runCommand(th),
 		prs: linkedPRs(st, th.Bead), linear: th.Linear, moves: linearMoves([]Thread{th}), runs: th.Runs}
+	if th.Bead.Status == StatusNeedsMe && state.Kind == ThreadWaiting && state.Waiting != WaitPrompt {
+		run := pendingBoardRun(th.Bead.Notes)
+		r.run = run.command
+		if run.problem != "" {
+			r.line = run.problem
+		} else if run.question != nil {
+			r.line = "needs you · run command · question pending"
+		}
+	}
 	agent, pr := "", ""
 	if th.Agent != nil {
 		agent = th.Agent.Name + " " + th.Agent.Status

@@ -652,10 +652,10 @@ func TestV2AuthB_BoardCompleteRunNoBlankOkAndBulkGCPerBeadCapabilities(t *testin
 	cfg := Config{Operator: "human", Authority: WaitAuthorityConfig{Mode: WorkAuthorityV2}}
 
 	// 1. completeBoardRun rejects blank result and fails closed under authoritative_v2.
-	if _, err := completeBoardRun(promptEnv{cfg: Config{}}, "work-0142", "aws sso login", ""); err == nil {
+	if _, err := completeBoardRun(promptEnv{cfg: Config{}}, "work-0142", boardRunSelection{}, ""); err == nil {
 		t.Fatalf("completeBoardRun accepted blank result")
 	}
-	if _, err := completeBoardRun(promptEnv{cfg: cfg}, "work-0142", "aws sso login", "logged in"); err == nil {
+	if _, err := completeBoardRun(promptEnv{cfg: cfg}, "work-0142", boardRunSelection{}, "logged in"); err == nil {
 		t.Fatalf("completeBoardRun allowed raw write under authoritative_v2")
 	} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpUnsupportedAuthority {
 		t.Fatalf("completeBoardRun under authoritative_v2 err = %v, want 503 unsupported_authority", err)
