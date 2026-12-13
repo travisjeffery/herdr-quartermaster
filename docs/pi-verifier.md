@@ -12,7 +12,8 @@ After separately authorizing installation and verifier selection, configure:
 ```toml
 [verifier]
 backend = "pi"
-# model = "provider/model" # optional; otherwise pi's configured default
+# model = "provider/model" # optional single model; otherwise pi's default
+# model_families = ["neon", "astra", "fable", "muse-wonderful"] # optional chain, see below (not with model)
 max_rounds = 2
 minutes = 15
 ```
@@ -21,6 +22,115 @@ Use an already configured, authorized model. Providers implemented by extensions
 are unavailable in this backend. Missing pi, missing credentials, unknown models
 or unsupported CLI flags fail closed; there is no Claude fallback. This adapter
 does not install pi, sign in, change a provider, or change agent settings.
+
+### Model families (`model_families`)
+
+`model_families` is an optional ordered chain of model **families** — the whole
+chain for the run, so it cannot be combined with the pinned single `model`.
+Known family names are `neon`, `astra`, `fable`, and `muse-wonderful` (in that
+operator order in the example above; any order or subset is accepted). Unknown
+names, duplicates, an empty chain, combining it with `model`, and use on any
+other backend fail config load, before any verifier runs. Whether a family is
+available on a given machine is a runtime question and never fails load.
+Virtual router models (for example `quartermaster/worker-auto`) play no part
+here: this backend never loads the extension that registers them.
+
+At the start of each run, the verifier queries pi's available models once
+locally over RPC (`get_available_models`) under its exact offline/isolation
+flags (`pi --mode rpc --no-session --offline --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --tools read,grep,find,ls`)
+and resolves each family from that response. Querying under those exact flags
+matters for two reasons: extension-registered providers are absent there (so
+they never resolve to an attempt the real invocation could not run), and the
+RPC response includes each model's `reasoning` flag and `thinkingLevelMap`
+(whereas `--list-models` prints only a coarse boolean `thinking` column).
+Resolution is deterministic:
+
+- A listed chat model belongs to a family when its normalized id (lowercased,
+  bracketed suffixes such as `[1m]` stripped for matching and version parsing)
+  contains `neon`, `astra`, or `fable`, or `wonder-full` for Muse Wonderful
+  (the distinct `muse-wonder` models do not satisfy it). Nested relay ids (a
+  `/` inside the model id) never resolve. The **literal listed model id** is
+  always preserved in `--model` and the audit trail, never rewritten into a
+  non-exact id.
+- When several providers offer a family, provider preference decides first,
+  following the router's existing preference (its default chains try the
+  Antigravity route, then Anthropic, then the OpenAI Codex route): `neon`
+  prefers `antigravity`, then `google-ai-ultra`; `astra` prefers
+  `openai-codex`, then `openai`; `fable` prefers `anthropic`;
+  `muse-wonderful` prefers `meta`. Any other listed provider ranks after
+  those, alphabetically.
+- Inside the winning provider, the **latest version** wins: the numeric
+  version tuple in the id (with any trailing `-YYYYMMDD` or `-YYYY-MM-DD` date
+  stamp split out first) is compared element by element (so `…-5-2` beats
+  `…-5-1`, `…-6.3-…` beats `…-6.2-…`, and a newer dated release such as
+  `…-5-3-20261201` beats `…-5-2`). For the same version, an un-dated alias
+  beats a dated snapshot (matching pi's alias preference), and a newer dated
+  snapshot beats an older one. Further ties prefer the plain model over a
+  same-version variant (fewest hyphen segments, then shorter raw id), then
+  lexicographical id order. The resolved concrete `provider/model` is recorded
+  in the audit trail (below), so "latest" is always attributable after the
+  fact.
+- Effort targets `xhigh` for every family, passed as pi's per-model suffix
+  (`--model provider/model:xhigh`) when pi's model metadata reports `xhigh`
+  support (`reasoning: true` with a non-null `thinkingLevelMap.xhigh`). When a
+  model lacks `xhigh`, the verifier selects the model's highest supported
+  thinking level above `off` (for example `high`, passed as
+  `--model provider/model:high`) and audits that exact level honestly
+  (`effort=high`), never claiming `xhigh`. When a model has no thinking level
+  above `off`, the suffix is omitted and the audit records `effort=default`.
+
+Only `--model` changes between attempts: same backend, tools, flags, prompt
+and policy, within pi only, at most one attempt per family per run. An attempt
+advances to the next family **only** on an infrastructure failure: quota or
+rate-limit errors, the provider being unavailable, transport errors
+(connection or DNS failures), timeouts, and a model that pi reports as not
+found at startup. It **never** advances on a verdict: pass, fail, and
+`policy_blocked` outcomes are final for the run, and malformed or
+out-of-boundary output keeps its existing failed-round behavior. Authentication
+failures also do not fall back; fix the sign-in and retry the close. A family
+with no candidate in the verifier-flag listing is **skipped** (`skipped_missing`
+in the audit), not an error; if no family resolves, the run fails closed with
+an availability error and spends no round. Attempts wait with exponential
+backoff between infrastructure failures (2s doubling, capped at 30s) and share
+the run's existing `minutes` budget, listing and backoff included.
+Infrastructure attempts spend no `max_rounds` round: a run whose later family
+returns a fail verdict spends exactly one round, exactly like a single-model
+run, and a run where every attempted family fails on infrastructure errors
+spends none. That exhausted run fails the close with the first infrastructure
+error verbatim, so the original provider failure stays visible.
+
+Every family is audited with its name, resolved provider/model, effort, error
+class and duration. The audit lines prefix the returned verdict, and
+`quartermaster close` carries them into the journal record and the `VERIFY:`
+note as `[pi attempts: family=… model=… effort=… class=… duration=… result=…; …]`
+(skips record `family=… result=skipped_missing`). The cached-pass context binds
+the configured ordered families in both the local journal (`verify`) and
+authoritative close (`VerifierContextDigest`), so editing or reordering
+`model_families` or switching between single-model pi and `model_families`
+never reuses a pass recorded for a different chain. With no `model_families`,
+the backend behaves exactly as the single-model adapter above.
+
+Availability and supported thinking levels of each family were checked in this
+exact verifier shape (pi 1.10.0, fixed flags above, `--tools read,grep,find,ls`,
+via `get_available_models` and `get_state`):
+
+- `neon` (`google-ai-ultra/gemini-4-neon`), `astra`
+  (`openai-codex/gpt-6.3-astra`), and `fable` (`anthropic/claude-fable-5-2`)
+  all declare `xhigh` in `thinkingLevelMap`, execute at `thinkingLevel=xhigh`,
+  and are invoked with `:xhigh` (`effort=xhigh`). In live trials `astra`
+  completed a read check while `neon` and `fable` reached their providers and
+  returned HTTP 429 quota errors (an infrastructure advance, as designed).
+- `muse-wonderful` (`meta/muse-wonder-full-1.0`) reports `reasoning: true`
+  with `thinkingLevelMap` unset, so pi's supported levels are
+  `off/minimal/low/medium/high` (passing `:xhigh` silently clamps to `high`).
+  The verifier therefore invokes it with `:high`, executes at
+  `thinkingLevel=high`, and audits `effort=high` honestly (never claiming
+  `xhigh`); in live trials it completed a read check cleanly.
+- No family is impossible under these flags, but the `antigravity` **provider**
+  is extension-registered and can never serve the verifier: it vanishes from
+  the verifier-flag RPC listing, so `neon` resolves there through its next
+  preferred provider (`google-ai-ultra`) instead of wasting an attempt on a
+  startup "not found".
 
 `command` is the legacy arbitrary-command override and cannot be combined with
 `backend = "pi"`. Arbitrary worker/coordinator CLI arguments are never inherited.
@@ -92,7 +202,7 @@ rounds are not reset by changing backends.
 ## Tests and isolated trial
 
 ```sh
-GOMAXPROCS=2 go test -p 2 -run 'Test(PiVerifier|ParsePi|ValidatePi|RunPiVerifier|VerifierOutput)' .
+GOMAXPROCS=2 go test -p 2 -run 'Test(PiVerifier|ParsePi|ValidatePi|RunPiVerifier|VerifierOutput|ClassifyPi|ResolvePi|LoadConfigVerifier)' .
 python3 scripts/pi-verifier-trial.py --model PROVIDER/MODEL
 ```
 
