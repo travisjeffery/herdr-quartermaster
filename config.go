@@ -49,7 +49,10 @@ type Config struct {
 	CoordinatorMode string `toml:"coordinator_mode"`
 	// DelegatedConfig is [delegated]; Delegated() is the mode check.
 	DelegatedConfig DelegatedConfig `toml:"delegated"`
-	TickSeconds     int             `toml:"tick_seconds"`
+	// Desk is [desk]: opt-in settings for the supervised background desk
+	// daemon. Unset by default so the in-process Pi desk TUI stays unchanged.
+	Desk        DeskConfig `toml:"desk"`
+	TickSeconds int        `toml:"tick_seconds"`
 	// GHSeconds is how often the ticker polls GitHub PRs and Actions runs
 	// (default 60s; positive values clamp to >=30s; explicit 0 disables
 	// periodic gh polling).
@@ -513,6 +516,36 @@ type DelegatedConfig struct {
 	// CRITICAL:, above the dial, missing evidence) escalate at once; 0
 	// escalates every question at once. Default 900.
 	EscalateNeedsMeSeconds *int `toml:"escalate_needs_me_seconds"`
+}
+
+// DeskConfig is [desk] in config.toml: opt-in settings for the supervised
+// background desk daemon. Omitting [desk] keeps the default in-process Pi
+// desk TUI unchanged.
+type DeskConfig struct {
+	// Daemon opts into the supervised background desk daemon when explicitly
+	// started or attached (default false).
+	Daemon bool `toml:"daemon"`
+	// ContextHeadroom optionally reserves tokens for desk daemon context
+	// accounting (0 uses the default reserve).
+	ContextHeadroom int `toml:"context_headroom_tokens"`
+	// InboxSocket optionally lets the supervised desk daemon serve the
+	// desk-inbox.sock wakeup channel when no in-process Pi desk TUI owns it
+	// (default false).
+	InboxSocket bool `toml:"inbox_socket"`
+}
+
+func (c Config) validateDesk(md *toml.MetaData) error {
+	if md != nil {
+		for _, k := range md.Undecoded() {
+			if len(k) > 1 && k[0] == "desk" {
+				return fmt.Errorf("[desk] unknown setting %q", strings.Join(k[1:], "."))
+			}
+		}
+	}
+	if c.Desk.ContextHeadroom < 0 || c.Desk.ContextHeadroom > 1<<24 {
+		return errors.New("[desk] context_headroom_tokens must be between 0 and 16777216")
+	}
+	return nil
 }
 
 // coordinatorMode is the effective mode: direct unless delegated is set.
@@ -2622,6 +2655,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateCoordinatorMode(&md); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateDesk(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateTracker(); err != nil {

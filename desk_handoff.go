@@ -59,28 +59,38 @@ func deskHandoffCmd(env commandEnv, args []string) error {
 	return err
 }
 
-// Only reference pending decisions (with their original instance hash),
-// unacknowledged results, and nonterminal goals. No prompt bodies, answer
-// commands, tap links, conversation text, or cached authorization cross over.
-func renderDeskHandoff(events []DeskEventItem, delegations []Delegation) string {
+// DeskHandoffRef is one bounded, data-only reference projected from pending
+// desk state. No command bodies, options, tap links, choices, conversation
+// text, or cached approvals are ever included.
+type DeskHandoffRef struct {
+	Kind       string `json:"kind"`
+	ID         string `json:"id"`
+	Subject    string `json:"subject,omitempty"`
+	ExpectHash string `json:"expect_hash,omitempty"`
+}
+
+// projectDeskHandoff projects pending decisions (with their original instance
+// hash), unacknowledged results, and nonterminal goals into at most 16
+// data-only references plus an overflow count. Read-only.
+func projectDeskHandoff(events []DeskEventItem, delegations []Delegation) ([]DeskHandoffRef, int) {
 	const limit = 16
-	var b strings.Builder
+	var refs []DeskHandoffRef
 	n := 0
 	add := func(kind, id, subject, expect string) {
 		n++
 		if n > limit {
 			return
 		}
-		fmt.Fprintf(&b, "%s %q", kind, id)
+		ref := DeskHandoffRef{Kind: kind, ID: id}
 		if subject != "" && len(subject) <= 128 {
-			fmt.Fprintf(&b, " subject=%q", subject)
+			ref.Subject = subject
 		}
 		// Omit an oversized optional identifier rather than present a
 		// shortened value as the identity of a prompt or subject.
 		if expect != "" && len(expect) <= 128 {
-			fmt.Fprintf(&b, " expect=%q", expect)
+			ref.ExpectHash = expect
 		}
-		b.WriteByte('\n')
+		refs = append(refs, ref)
 	}
 	results := make(map[string]bool)
 	for _, e := range events {
@@ -107,8 +117,35 @@ func renderDeskHandoff(events []DeskEventItem, delegations []Delegation) string 
 			}
 		}
 	}
+	overflow := 0
 	if n > limit {
-		fmt.Fprintf(&b, "and %d more; inspect the current desk view\n", n-limit)
+		overflow = n - limit
+	}
+	return refs, overflow
+}
+
+// Only reference pending decisions (with their original instance hash),
+// unacknowledged results, and nonterminal goals. No prompt bodies, answer
+// commands, tap links, conversation text, or cached authorization cross over.
+func renderDeskHandoff(events []DeskEventItem, delegations []Delegation) string {
+	refs, overflow := projectDeskHandoff(events, delegations)
+	return formatDeskHandoffRefs(refs, overflow)
+}
+
+func formatDeskHandoffRefs(refs []DeskHandoffRef, overflow int) string {
+	var b strings.Builder
+	for _, r := range refs {
+		fmt.Fprintf(&b, "%s %q", r.Kind, r.ID)
+		if r.Subject != "" {
+			fmt.Fprintf(&b, " subject=%q", r.Subject)
+		}
+		if r.ExpectHash != "" {
+			fmt.Fprintf(&b, " expect=%q", r.ExpectHash)
+		}
+		b.WriteByte('\n')
+	}
+	if overflow > 0 {
+		fmt.Fprintf(&b, "and %d more; inspect the current desk view\n", overflow)
 	}
 	return b.String() // deliberately zero bytes on an empty delta
 }
