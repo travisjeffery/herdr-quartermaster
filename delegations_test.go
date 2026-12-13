@@ -1,14 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
 
 func delegationStateDir(t *testing.T) string {
@@ -719,5 +726,330 @@ func TestDelegationWaitExpiredSidecarIgnoredAndConcurrentCleanupsSafe(t *testing
 	stAfter, ok := readDelegationWait(plain.ID, now)
 	if !ok || !stAfter.Deadline.Equal(liveDeadline) {
 		t.Fatalf("concurrent churn dropped live waiter: got (%+v, %v), want %v", stAfter, ok, liveDeadline)
+	}
+}
+
+func TestDelegationWaitTTLSweepLegacy(t *testing.T) {
+	delegationStateDir(t)
+	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	ttl := 15 * time.Minute
+	cutoff := now.Add(-ttl)
+
+	// Input validation parity.
+	if _, err := sweepStaleDelegationWaits(now, -time.Second, 10); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("negative ttl = %v, want ErrInvalidInput", err)
+	}
+	if _, err := sweepStaleDelegationWaits(now, ttl, -1); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("negative limit = %v, want ErrInvalidInput", err)
+	}
+	if _, err := sweepStaleDelegationWaits(now, ttl, postgres.MaxDelegationWaitSweepLimit+1); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("oversized limit = %v, want ErrInvalidInput", err)
+	}
+
+	// Empty state dir succeeds without creating delegations/.
+	if n, err := sweepStaleDelegationWaits(now, ttl, 10); err != nil || n != 0 {
+		t.Fatalf("empty legacy sweep = (%d, %v), want (0, nil)", n, err)
+	}
+	if _, err := os.Stat(delegationsDir()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("empty legacy sweep created delegations dir: err=%v", err)
+	}
+
+	openDlg, err := CreateDelegation(DelegationRequest{Goal: "open legacy", Bead: "task-1"}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	termOld, err := CreateDelegation(DelegationRequest{Goal: "done long ago", Bead: "task-2"}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReplyDelegation(termOld.ID, DelegationReply{State: DelegationDone, Summary: "done"}, cutoff.Add(-time.Minute), nil); err != nil {
+		t.Fatal(err)
+	}
+	termNew, err := CreateDelegation(DelegationRequest{Goal: "done just now", Bead: "task-3"}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReplyDelegation(termNew.ID, DelegationReply{State: DelegationDone, Summary: "done"}, now.Add(-time.Minute), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	writeWait := func(id, name, body string, mtime time.Time) string {
+		t.Helper()
+		p := filepath.Join(delegationWaitsDir(id), name)
+		if err := writeAtomicPrivate(p, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		if !mtime.IsZero() {
+			if err := os.Chtimes(p, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
+	}
+	waitJSON := func(dl time.Time, nonce string) string {
+		return fmt.Sprintf(`{"deadline":%q,"nonce":%q}`+"\n", dl.UTC().Format(time.RFC3339Nano), nonce)
+	}
+
+	staleFiles := []string{
+		writeWait(openDlg.ID, "a001.json", waitJSON(cutoff.Add(-time.Minute), "a001"), now.Add(-2*time.Hour)),
+		writeWait(openDlg.ID, "a002.json", waitJSON(cutoff, "a002"), now.Add(-90*time.Minute)),
+		writeWait(openDlg.ID, "a003.json", "{corrupt", cutoff.Add(-time.Minute)),
+		writeWait(termOld.ID, "a004.json", waitJSON(now.Add(24*time.Hour), "a004"), now.Add(-2*time.Hour)),
+	}
+	keepFiles := []string{
+		writeWait(openDlg.ID, "k001.json", waitJSON(now.Add(10*time.Minute), "k001"), now.Add(-2*time.Hour)),
+		writeWait(openDlg.ID, "k002.json", waitJSON(cutoff.Add(time.Second), "k002"), now.Add(-time.Hour)),
+		writeWait(openDlg.ID, "k003.json", "{fresh-corrupt", now.Add(-time.Minute)),
+		writeWait(termNew.ID, "k004.json", waitJSON(now.Add(24*time.Hour), "k004"), now.Add(-time.Hour)),
+	}
+
+	// Bounded batch sweep (limit 2 -> 2, 2, then 0 idempotent).
+	if n, err := sweepStaleDelegationWaits(now, ttl, 2); err != nil || n != 2 {
+		t.Fatalf("legacy sweep pass 1 = (%d, %v), want (2, nil)", n, err)
+	}
+	if n, err := sweepStaleDelegationWaits(now, ttl, 2); err != nil || n != 2 {
+		t.Fatalf("legacy sweep pass 2 = (%d, %v), want (2, nil)", n, err)
+	}
+	if n, err := sweepStaleDelegationWaits(now, ttl, 2); err != nil || n != 0 {
+		t.Fatalf("legacy sweep rerun = (%d, %v), want (0, nil)", n, err)
+	}
+
+	for _, p := range staleFiles {
+		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("stale legacy wait file %s survived sweep: err=%v", p, err)
+		}
+	}
+	for _, p := range keepFiles {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("live/in-grace legacy wait file %s wrongly swept: %v", p, err)
+		}
+	}
+	// waits/ directories remain in place even when emptied.
+	if fi, err := os.Stat(delegationWaitsDir(termOld.ID)); err != nil || !fi.IsDir() {
+		t.Fatalf("waits dir removed by sweep: fi=%v err=%v", fi, err)
+	}
+
+	// Opportunistic sweep via loadDelegationWaits cleans a newly stale sidecar while preserving live waits.
+	oppTime := now.Add(5 * time.Minute)
+	oppStale := writeWait(openDlg.ID, "opp01.json", waitJSON(oppTime.Add(-delegationWaitSweepTTL-time.Minute), "opp01"), oppTime.Add(-time.Hour))
+	waits := loadDelegationWaits([]Delegation{openDlg}, oppTime)
+	if st, ok := waits[openDlg.ID]; !ok || !st.Deadline.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("loadDelegationWaits = %+v, want live wait %v", waits, now.Add(10*time.Minute))
+	}
+	if _, err := os.Stat(oppStale); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("opportunistic loadDelegationWaits did not sweep %s: err=%v", oppStale, err)
+	}
+
+	// Concurrent legacy sweep + registerDelegationWait churn under -race preserves live waits.
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := range 10 {
+				c := registerDelegationWait(openDlg.ID, now.Add(time.Duration(20+i+j)*time.Minute))
+				_, _ = sweepStaleDelegationWaits(now, ttl, 4)
+				c()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if st, ok := readDelegationWait(openDlg.ID, now); !ok || !st.Deadline.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("live wait lost during concurrent legacy sweep: got (%+v, %v)", st, ok)
+	}
+}
+
+func TestDelegationWaitTTLSweepPostgres(t *testing.T) {
+	closeRuntimeStores()
+	t.Cleanup(closeRuntimeStores)
+
+	fx := newEphemeralStoreFixture(t)
+	opsEnv := storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	initRes, err := storeInit(opsEnv, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit: %v", err)
+	}
+	fx.startPG(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	adminDB, err := postgres.Open(ctx, postgres.Config{
+		SocketDir:              fx.paths.SocketDir,
+		Port:                   fx.paths.Port,
+		Database:               fx.paths.Database,
+		ExpectedInstallationID: initRes.InstallationID,
+		ExpectedPGData:         fx.paths.PGData,
+	})
+	if err != nil {
+		t.Fatalf("open admin db: %v", err)
+	}
+	if _, err := adminDB.Migrate(ctx); err != nil {
+		adminDB.Close()
+		t.Fatalf("Migrate: %v", err)
+	}
+	if _, err := adminDB.EnsureIdentity(ctx, initRes.InstallationID, "lin-dlg-wait-ttl"); err != nil {
+		adminDB.Close()
+		t.Fatalf("EnsureIdentity: %v", err)
+	}
+	t.Cleanup(adminDB.Close)
+
+	cfgDir := filepath.Join(fx.root, "qm-cfg")
+	beadsDir := filepath.Join(fx.root, "legacy-beads")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(beadsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", fx.stateDir)
+	t.Setenv(storeBackendEnv, "")
+
+	cfgBody := fmt.Sprintf(`repo = %q
+beads_dir = %q
+operator = "alice"
+
+[store]
+backend = "postgres"
+data_dir = %q
+pgdata = %q
+config_dir = %q
+backup_dir = %q
+socket_dir = %q
+database = %q
+port = %d
+`, fx.root, beadsDir, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	ttl := postgres.DefaultDelegationWaitSweepTTL
+	cutoff := now.Add(-ttl)
+
+	openDlg, err := CreateDelegation(DelegationRequest{Goal: "postgres open wait", CreatedBy: "desk"}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatalf("CreateDelegation(open): %v", err)
+	}
+	termOld, err := CreateDelegation(DelegationRequest{Goal: "postgres finished old", CreatedBy: "desk"}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatalf("CreateDelegation(termOld): %v", err)
+	}
+	if _, err := ReplyDelegation(termOld.ID, DelegationReply{State: DelegationDone, Summary: "finished"}, cutoff.Add(-2*time.Minute), nil); err != nil {
+		t.Fatalf("ReplyDelegation(termOld): %v", err)
+	}
+
+	rt, ok, err := openRuntimePG(ctx)
+	if err != nil || !ok {
+		t.Fatalf("openRuntimePG = (%v, %v, %v)", rt, ok, err)
+	}
+
+	putRaw := func(family, key, objID, state string, payload []byte, createdAt time.Time) {
+		t.Helper()
+		if err := rt.runs.PutIdempotencyKey(ctx, store.IdempotencyKeyRecord{
+			V:             store.ProtocolVersion,
+			Family:        family,
+			Key:           key,
+			RequestDigest: sha256Hex(payload),
+			ID:            objID,
+			State:         state,
+			Result:        json.RawMessage(payload),
+			CreatedAt:     createdAt,
+		}); err != nil {
+			t.Fatalf("PutIdempotencyKey(%s/%s): %v", family, key, err)
+		}
+	}
+	waitBytes := func(dl time.Time, nonce string) []byte {
+		b, _ := json.Marshal(delegationWaitState{Deadline: dl.UTC(), Nonce: nonce})
+		return b
+	}
+
+	// Seed a stale crashed-waiter row BEFORE registerDelegationWait so we also
+	// prove registerDelegationWait triggers an opportunistic sweep on live deadlines.
+	putRaw(postgres.DelegationWaitIdempotencyFamily, openDlg.ID+":crash-reg", openDlg.ID, store.IdempotencyKeyPending, waitBytes(cutoff.Add(-10*time.Minute), "crash-reg"), now.Add(-2*time.Hour))
+
+	// Register a live waiter through registerDelegationWait; its opportunistic
+	// sweep clears crash-reg while preserving the newly registered live wait.
+	liveDeadline := now.Add(10 * time.Minute)
+	cleanupLive := registerDelegationWait(openDlg.ID, liveDeadline)
+	defer cleanupLive()
+	if rec, err := rt.runs.GetIdempotencyKey(ctx, postgres.DelegationWaitIdempotencyFamily, openDlg.ID+":crash-reg"); err != nil || rec != nil {
+		t.Fatalf("registerDelegationWait opportunistic sweep left stale row behind: rec=%+v err=%v", rec, err)
+	}
+
+	// Seed additional crashed-waiter stale pending rows + a non-wait lease row
+	// directly in qm_core.idempotency_keys to exercise bounded batch sweeps.
+	putRaw(postgres.DelegationWaitIdempotencyFamily, openDlg.ID+":crash1", openDlg.ID, store.IdempotencyKeyPending, waitBytes(cutoff.Add(-5*time.Minute), "crash1"), now.Add(-2*time.Hour))
+	putRaw(postgres.DelegationWaitIdempotencyFamily, openDlg.ID+":crash2", openDlg.ID, store.IdempotencyKeyPending, waitBytes(cutoff.Add(-time.Minute), "crash2"), now.Add(-90*time.Minute))
+	putRaw(postgres.DelegationWaitIdempotencyFamily, termOld.ID+":crash3", termOld.ID, store.IdempotencyKeyPending, waitBytes(now.Add(12*time.Hour), "crash3"), now.Add(-2*time.Hour))
+	putRaw("lease", "keep-lease-1", "ls-1", store.IdempotencyKeyPending, []byte(`{"ok":true}`), now.Add(-24*time.Hour))
+
+	// Zero legacy delegation files touched under Postgres.
+	if _, err := os.Stat(filepath.Join(fx.stateDir, "delegations")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Postgres wait registration touched local delegations dir: err=%v", err)
+	}
+
+	// Bounded sweep via delegations.go drains 3 stale rows in batches of 2 -> 2, 1, 0.
+	if n, err := sweepStaleDelegationWaits(now, ttl, 2); err != nil || n != 2 {
+		t.Fatalf("pg sweep pass 1 = (%d, %v), want (2, nil)", n, err)
+	}
+	if n, err := sweepStaleDelegationWaits(now, ttl, 2); err != nil || n != 1 {
+		t.Fatalf("pg sweep pass 2 = (%d, %v), want (1, nil)", n, err)
+	}
+	if n, err := sweepStaleDelegationWaits(now, ttl, 2); err != nil || n != 0 {
+		t.Fatalf("pg sweep rerun = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Live wait and non-wait lease row remain intact.
+	st, active := readDelegationWait(openDlg.ID, now)
+	if !active || !st.Deadline.Equal(liveDeadline) {
+		t.Fatalf("live wait after sweep = (%+v, %v), want %v", st, active, liveDeadline)
+	}
+	if rec, err := rt.runs.GetIdempotencyKey(ctx, "lease", "keep-lease-1"); err != nil || rec == nil {
+		t.Fatalf("lease idempotency key missing after sweep: rec=%+v err=%v", rec, err)
+	}
+
+	// Opportunistic sweep via readDelegationWait cleans a newly stale crashed waiter
+	// once the clock advances past the throttle interval while preserving live waits.
+	oppNow := now.Add(3 * time.Minute)
+	putRaw(postgres.DelegationWaitIdempotencyFamily, openDlg.ID+":crash-opp", openDlg.ID, store.IdempotencyKeyPending, waitBytes(oppNow.Add(-ttl-time.Minute), "crash-opp"), oppNow.Add(-time.Hour))
+	st, active = readDelegationWait(openDlg.ID, oppNow)
+	if !active || !st.Deadline.Equal(liveDeadline) {
+		t.Fatalf("readDelegationWait with opportunistic sweep = (%+v, %v), want %v", st, active, liveDeadline)
+	}
+	if rec, err := rt.runs.GetIdempotencyKey(ctx, postgres.DelegationWaitIdempotencyFamily, openDlg.ID+":crash-opp"); err != nil || rec != nil {
+		t.Fatalf("opportunistic sweep left stale row behind: rec=%+v err=%v", rec, err)
+	}
+
+	// Opportunistic sweep via loadDelegationWaits cleans a stale row on a terminal
+	// delegation even though ds only includes open delegations.
+	loadNow := oppNow.Add(3 * time.Minute)
+	putRaw(postgres.DelegationWaitIdempotencyFamily, termOld.ID+":crash-load", termOld.ID, store.IdempotencyKeyPending, waitBytes(loadNow.Add(12*time.Hour), "crash-load"), loadNow.Add(-time.Hour))
+	loaded := loadDelegationWaits([]Delegation{openDlg}, loadNow)
+	if st, ok := loaded[openDlg.ID]; !ok || !st.Deadline.Equal(liveDeadline) {
+		t.Fatalf("loadDelegationWaits = %+v, want live wait %v", loaded, liveDeadline)
+	}
+	if rec, err := rt.runs.GetIdempotencyKey(ctx, postgres.DelegationWaitIdempotencyFamily, termOld.ID+":crash-load"); err != nil || rec != nil {
+		t.Fatalf("loadDelegationWaits opportunistic sweep left terminal stale row: rec=%+v err=%v", rec, err)
+	}
+
+	// Clean up live waiter and verify zero pending delegation-wait rows remain.
+	cleanupLive()
+	var pendingCount int
+	if err := adminDB.Pool().QueryRow(ctx, `
+		SELECT count(*) FROM qm_core.idempotency_keys
+		WHERE family = $1 AND state = 'pending'
+	`, postgres.DelegationWaitIdempotencyFamily).Scan(&pendingCount); err != nil {
+		t.Fatalf("count pending delegation waits: %v", err)
+	}
+	if pendingCount != 0 {
+		t.Fatalf("pending delegation-wait rows remaining = %d, want 0", pendingCount)
+	}
+
+	// Fail closed when Postgres stops: never fall back to local files.
+	closeRuntimeStores()
+	fx.stopPG()
+	if _, err := sweepStaleDelegationWaits(now, ttl, 10); err == nil {
+		t.Fatalf("expected fail-closed error sweeping waits while Postgres is stopped")
 	}
 }

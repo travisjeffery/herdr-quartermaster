@@ -113,6 +113,10 @@ func TestOpsStore(t *testing.T) {
 		e.reset(t)
 		opxTestOperationalStoresLegacyParity(t, e)
 	})
+	t.Run("DelegationWaitTTLSweep", func(t *testing.T) {
+		e.reset(t)
+		opxTestOpsStoreSweepStaleDelegationWaits(t, e)
+	})
 }
 
 func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
@@ -1994,5 +1998,245 @@ func opxTestOperationalStoresLegacyParity(t *testing.T, e *opxEnv) {
 		lb, _ := json.MarshalIndent(gotLegacy, "", "  ")
 		pb, _ := json.MarshalIndent(gotPG, "", "  ")
 		t.Fatalf("legacy vs postgres parity mismatch:\nlegacy:\n%s\npostgres:\n%s", lb, pb)
+	}
+}
+
+func opxTestOpsStoreSweepStaleDelegationWaits(t *testing.T, e *opxEnv) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	ttl := 15 * time.Minute
+	cutoff := now.Add(-ttl)
+	o := NewOpsStore(e.app, OperationalOptions{Now: func() time.Time { return now }})
+
+	// Input validation, read-only refusal, and role boundary enforcement.
+	if _, err := o.SweepStaleDelegationWaits(ctx, now, -time.Second, 10); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("negative ttl err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := o.SweepStaleDelegationWaits(ctx, now, ttl, -1); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("negative limit err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := o.SweepStaleDelegationWaits(ctx, now, ttl, MaxDelegationWaitSweepLimit+1); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("oversized limit err = %v, want ErrInvalidInput", err)
+	}
+	ro := NewOpsStore(e.app, OperationalOptions{ReadOnly: true})
+	if _, err := ro.SweepStaleDelegationWaits(ctx, now, ttl, 10); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("ReadOnly SweepStaleDelegationWaits = %v, want ErrReadOnly", err)
+	}
+	workerOps := NewOpsStore(e.pg.openRole(t, RoleWorker), OperationalOptions{})
+	if _, err := workerOps.SweepStaleDelegationWaits(ctx, now, ttl, 10); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("qm_worker SweepStaleDelegationWaits = %v, want ErrUnauthorized", err)
+	}
+
+	// Empty sweep is idempotent and returns 0.
+	if n, err := o.SweepStaleDelegationWaits(ctx, now, 0, 0); err != nil || n != 0 {
+		t.Fatalf("empty sweep = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Seed an open delegation, an old terminal delegation, and a recently-terminal delegation.
+	openDlg, err := e.runs.CreateDelegation(ctx, store.DelegationRequest{Goal: "open wait target"}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatalf("CreateDelegation(open): %v", err)
+	}
+	oldTermDlg, err := e.runs.CreateDelegation(ctx, store.DelegationRequest{Goal: "finished long ago"}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatalf("CreateDelegation(oldTerm): %v", err)
+	}
+	if _, err := e.runs.ReplyDelegation(ctx, oldTermDlg.ID, store.DelegationReply{State: store.RunStateDone, Summary: "finished"}, cutoff.Add(-time.Minute)); err != nil {
+		t.Fatalf("ReplyDelegation(oldTerm): %v", err)
+	}
+	newTermDlg, err := e.runs.CreateDelegation(ctx, store.DelegationRequest{Goal: "finished just now"}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatalf("CreateDelegation(newTerm): %v", err)
+	}
+	if _, err := e.runs.ReplyDelegation(ctx, newTermDlg.ID, store.DelegationReply{State: store.RunStateDone, Summary: "just finished"}, now.Add(-time.Minute)); err != nil {
+		t.Fatalf("ReplyDelegation(newTerm): %v", err)
+	}
+
+	insertKey := func(family, key, objID, state string, result []byte, createdAt time.Time) {
+		t.Helper()
+		var doneAt *time.Time
+		if state == store.IdempotencyKeyDone {
+			tDone := createdAt.Add(time.Second)
+			doneAt = &tDone
+		}
+		if err := e.runs.PutIdempotencyKey(ctx, store.IdempotencyKeyRecord{
+			Family:        family,
+			Key:           key,
+			RequestDigest: strings.Repeat("d", 64),
+			ID:            objID,
+			State:         state,
+			Result:        result,
+			CreatedAt:     createdAt,
+			DoneAt:        doneAt,
+		}); err != nil {
+			t.Fatalf("PutIdempotencyKey(%s/%s): %v", family, key, err)
+		}
+	}
+	waitPayload := func(dl time.Time, nonce string) []byte {
+		return []byte(fmt.Sprintf(`{"deadline":%q,"nonce":%q}`, dl.Format(time.RFC3339Nano), nonce))
+	}
+
+	// Stale rows expected to be swept (10 rows total).
+	staleKeys := []string{
+		openDlg.ID + ":stale-past",
+		openDlg.ID + ":stale-exact",
+		openDlg.ID + ":stale-tzoffset",
+		openDlg.ID + ":malformed-null",
+		openDlg.ID + ":malformed-empty",
+		openDlg.ID + ":malformed-array",
+		openDlg.ID + ":malformed-badstr",
+		openDlg.ID + ":malformed-feb31",
+		openDlg.ID + ":malformed-infinity",
+		openDlg.ID + ":malformed-zero",
+		oldTermDlg.ID + ":terminal-old-long-dl",
+	}
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[0], openDlg.ID, store.IdempotencyKeyPending, waitPayload(cutoff.Add(-time.Minute), "s0"), now.Add(-2*time.Hour))
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[1], openDlg.ID, store.IdempotencyKeyPending, waitPayload(cutoff, "s1"), now.Add(-90*time.Minute))
+	est := time.FixedZone("EST", -5*3600)
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[2], openDlg.ID, store.IdempotencyKeyPending, waitPayload(cutoff.Add(-2*time.Minute).In(est), "s2"), now.Add(-80*time.Minute))
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[3], openDlg.ID, store.IdempotencyKeyPending, nil, cutoff.Add(-time.Minute))
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[4], openDlg.ID, store.IdempotencyKeyPending, []byte(`{}`), cutoff.Add(-time.Minute))
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[5], openDlg.ID, store.IdempotencyKeyPending, []byte(`[]`), cutoff.Add(-time.Minute))
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[6], openDlg.ID, store.IdempotencyKeyPending, []byte(`{"deadline":"not-a-timestamp"}`), cutoff.Add(-time.Minute))
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[7], openDlg.ID, store.IdempotencyKeyPending, []byte(`{"deadline":"2026-02-31T00:00:00Z"}`), cutoff.Add(-time.Minute))
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[8], openDlg.ID, store.IdempotencyKeyPending, []byte(`{"deadline":"infinity"}`), cutoff.Add(-time.Minute))
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[9], openDlg.ID, store.IdempotencyKeyPending, []byte(`{"deadline":"0001-01-01T00:00:00Z"}`), cutoff.Add(-time.Minute))
+	insertKey(DelegationWaitIdempotencyFamily, staleKeys[10], oldTermDlg.ID, store.IdempotencyKeyPending, waitPayload(now.Add(24*time.Hour), "s10"), now.Add(-2*time.Hour))
+
+	// Rows expected to be preserved.
+	keep := []struct {
+		family string
+		key    string
+	}{
+		{DelegationWaitIdempotencyFamily, openDlg.ID + ":live-short"},
+		{DelegationWaitIdempotencyFamily, openDlg.ID + ":live-long-old-created"},
+		{DelegationWaitIdempotencyFamily, openDlg.ID + ":expired-in-grace"},
+		{DelegationWaitIdempotencyFamily, openDlg.ID + ":malformed-fresh"},
+		{DelegationWaitIdempotencyFamily, newTermDlg.ID + ":terminal-in-grace"},
+		{DelegationWaitIdempotencyFamily, openDlg.ID + ":done-old"},
+		{"lease", "lease-pending-old"},
+		{"work", "work-pending-old"},
+		{"tap-t3", "t3-done-old"},
+	}
+	insertKey(keep[0].family, keep[0].key, openDlg.ID, store.IdempotencyKeyPending, waitPayload(now.Add(5*time.Minute), "k0"), now.Add(-2*time.Minute))
+	// Long-lived waiter whose created_at is older than cutoff must stay preserved while deadline > cutoff.
+	insertKey(keep[1].family, keep[1].key, openDlg.ID, store.IdempotencyKeyPending, waitPayload(now.Add(4*time.Hour), "k1"), now.Add(-3*time.Hour))
+	insertKey(keep[2].family, keep[2].key, openDlg.ID, store.IdempotencyKeyPending, waitPayload(cutoff.Add(time.Second), "k2"), now.Add(-time.Hour))
+	insertKey(keep[3].family, keep[3].key, openDlg.ID, store.IdempotencyKeyPending, []byte(`{"deadline":"bad"}`), now.Add(-time.Minute))
+	insertKey(keep[4].family, keep[4].key, newTermDlg.ID, store.IdempotencyKeyPending, waitPayload(now.Add(24*time.Hour), "k4"), now.Add(-time.Hour))
+	insertKey(keep[5].family, keep[5].key, openDlg.ID, store.IdempotencyKeyDone, waitPayload(cutoff.Add(-time.Hour), "k5"), now.Add(-2*time.Hour))
+	insertKey(keep[6].family, keep[6].key, "ls-1", store.IdempotencyKeyPending, []byte(`{"deadline":"2020-01-01T00:00:00Z"}`), now.Add(-48*time.Hour))
+	insertKey(keep[7].family, keep[7].key, "wk-1", store.IdempotencyKeyPending, []byte(`{}`), now.Add(-48*time.Hour))
+	insertKey(keep[8].family, keep[8].key, "t3-1", store.IdempotencyKeyDone, []byte(`{"ok":true}`), now.Add(-48*time.Hour))
+
+	// Hold a FOR UPDATE lock on the oldest stale row from a separate transaction
+	// to prove SKIP LOCKED skips it without blocking while still sweeping up to limit.
+	lockTx, err := e.app.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin lock tx: %v", err)
+	}
+	defer func() { _ = lockTx.Rollback(context.Background()) }()
+	var lockedKey string
+	if err := lockTx.QueryRow(ctx, `
+		SELECT client_key FROM qm_core.idempotency_keys
+		WHERE family = $1 AND client_key = $2
+		FOR UPDATE
+	`, DelegationWaitIdempotencyFamily, staleKeys[0]).Scan(&lockedKey); err != nil {
+		t.Fatalf("lock oldest stale row: %v", err)
+	}
+
+	// Bounded passes: limit=4 drains unlocked stale rows in batches without blocking.
+	n1, err := o.SweepStaleDelegationWaits(ctx, now, ttl, 4)
+	if err != nil || n1 != 4 {
+		t.Fatalf("sweep pass 1 = (%d, %v), want (4, nil)", n1, err)
+	}
+	n2, err := o.SweepStaleDelegationWaits(ctx, now, ttl, 4)
+	if err != nil || n2 != 4 {
+		t.Fatalf("sweep pass 2 = (%d, %v), want (4, nil)", n2, err)
+	}
+	n3, err := o.SweepStaleDelegationWaits(ctx, now, ttl, 4)
+	if err != nil || n3 != 2 {
+		t.Fatalf("sweep pass 3 (1 row still locked) = (%d, %v), want (2, nil)", n3, err)
+	}
+	// Locked row is still present while lockTx holds it.
+	if rec, err := e.runs.GetIdempotencyKey(ctx, DelegationWaitIdempotencyFamily, staleKeys[0]); err != nil || rec == nil {
+		t.Fatalf("locked stale row unexpectedly deleted: rec=%+v err=%v", rec, err)
+	}
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback lock tx: %v", err)
+	}
+
+	// Now the unlocked row sweeps cleanly, and an immediate rerun is idempotent (0).
+	n4, err := o.SweepStaleDelegationWaits(ctx, now, ttl, 4)
+	if err != nil || n4 != 1 {
+		t.Fatalf("sweep pass 4 after unlock = (%d, %v), want (1, nil)", n4, err)
+	}
+	n5, err := o.SweepStaleDelegationWaits(ctx, now, ttl, 4)
+	if err != nil || n5 != 0 {
+		t.Fatalf("idempotent rerun = (%d, %v), want (0, nil)", n5, err)
+	}
+
+	// Every stale key is gone; every kept key remains intact.
+	for _, k := range staleKeys {
+		if rec, err := e.runs.GetIdempotencyKey(ctx, DelegationWaitIdempotencyFamily, k); err != nil || rec != nil {
+			t.Fatalf("stale key %q survived sweep: rec=%+v err=%v", k, rec, err)
+		}
+	}
+	for _, k := range keep {
+		if rec, err := e.runs.GetIdempotencyKey(ctx, k.family, k.key); err != nil || rec == nil {
+			t.Fatalf("kept key %s/%s was wrongly swept: rec=%+v err=%v", k.family, k.key, rec, err)
+		}
+	}
+
+	// Concurrent multi-goroutine sweep over 20 stale rows under -race totals exactly 20.
+	const burst = 20
+	for i := range burst {
+		insertKey(DelegationWaitIdempotencyFamily, fmt.Sprintf("%s:burst-%02d", openDlg.ID, i),
+			openDlg.ID, store.IdempotencyKeyPending, waitPayload(cutoff.Add(-time.Duration(i+1)*time.Minute), fmt.Sprintf("b%02d", i)),
+			now.Add(-time.Hour-time.Duration(i)*time.Minute))
+	}
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		total    int
+		sweepErr error
+	)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				n, serr := o.SweepStaleDelegationWaits(ctx, now, ttl, 3)
+				if serr != nil {
+					mu.Lock()
+					if sweepErr == nil {
+						sweepErr = serr
+					}
+					mu.Unlock()
+					return
+				}
+				if n == 0 {
+					return
+				}
+				mu.Lock()
+				total += n
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if sweepErr != nil {
+		t.Fatalf("concurrent sweep error: %v", sweepErr)
+	}
+	if total != burst {
+		t.Fatalf("concurrent sweep deleted %d rows, want %d", total, burst)
+	}
+	if n, err := o.SweepStaleDelegationWaits(ctx, now, ttl, 10); err != nil || n != 0 {
+		t.Fatalf("post-concurrent idempotent sweep = (%d, %v), want (0, nil)", n, err)
+	}
+	for _, k := range keep {
+		if rec, err := e.runs.GetIdempotencyKey(ctx, k.family, k.key); err != nil || rec == nil {
+			t.Fatalf("kept key %s/%s missing after concurrent sweep: rec=%+v err=%v", k.family, k.key, rec, err)
+		}
 	}
 }

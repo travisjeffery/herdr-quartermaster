@@ -3437,3 +3437,106 @@ func (o *OpsStore) DeleteLayer2Decision(ctx context.Context, hash string) error 
 	_, err = q.Exec(ctx, `DELETE FROM qm_core.layer2_decisions WHERE hash = $1`, hash)
 	return opxMapErr(err)
 }
+
+// ---------------------------------------------------------------------------
+// Delegation-wait idempotency housekeeping (qm_core.idempotency_keys)
+
+const (
+	// DelegationWaitIdempotencyFamily is the qm_core.idempotency_keys family
+	// storing active delegation --wait deadline records.
+	DelegationWaitIdempotencyFamily = "delegation-wait"
+
+	// DefaultDelegationWaitSweepTTL is the default grace window after a wait
+	// deadline (or creation/completion time for malformed or terminal records)
+	// before a lingering pending delegation-wait row is swept.
+	DefaultDelegationWaitSweepTTL = 15 * time.Minute
+
+	// DefaultDelegationWaitSweepLimit bounds how many stale delegation-wait
+	// rows one sweep pass deletes.
+	DefaultDelegationWaitSweepLimit = 256
+
+	// MaxDelegationWaitSweepLimit caps the batch size accepted by
+	// SweepStaleDelegationWaits so a single sweep pass stays bounded.
+	MaxDelegationWaitSweepLimit = 4096
+)
+
+const sweepStaleDelegationWaitsSQL = `
+WITH candidates AS (
+	SELECT k.family, k.client_key
+	FROM qm_core.idempotency_keys k
+	WHERE k.family = 'delegation-wait'
+	  AND k.state = 'pending'
+	  AND (
+		CASE
+			WHEN jsonb_typeof(k.result_json) = 'object'
+			 AND jsonb_typeof(k.result_json->'deadline') = 'string'
+			 AND (k.result_json->>'deadline') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$'
+			 AND pg_input_is_valid(k.result_json->>'deadline', 'timestamptz')
+			THEN CASE
+				WHEN (k.result_json->>'deadline')::timestamptz = '0001-01-01T00:00:00Z'::timestamptz
+				THEN k.created_at <= $1
+				ELSE (k.result_json->>'deadline')::timestamptz <= $1
+			END
+			ELSE k.created_at <= $1
+		END
+		OR EXISTS (
+			SELECT 1
+			FROM qm_core.delegations d
+			WHERE d.id = k.object_id
+			  AND d.terminal = TRUE
+			  AND COALESCE(d.finished_at, d.updated_at) <= $1
+		)
+	  )
+	ORDER BY k.created_at ASC, k.client_key ASC
+	LIMIT $2
+	FOR UPDATE OF k SKIP LOCKED
+)
+DELETE FROM qm_core.idempotency_keys k
+USING candidates c
+WHERE k.family = c.family AND k.client_key = c.client_key`
+
+// SweepStaleDelegationWaits deletes up to limit stale pending delegation-wait
+// rows from qm_core.idempotency_keys and returns the count removed.
+//
+// A pending row in family 'delegation-wait' is eligible once cutoff = now - ttl
+// has passed for:
+//   - its RFC3339 deadline in result_json->>'deadline' (deadline <= cutoff),
+//   - its created_at timestamp when result_json lacks a valid non-zero RFC3339
+//     deadline (created_at <= cutoff), or
+//   - its delegation's terminal timestamp when the delegation is already
+//     terminal (COALESCE(finished_at, updated_at) <= cutoff).
+//
+// Active waits, done idempotency records, and rows belonging to other families
+// are never modified. Zero ttl or limit select DefaultDelegationWaitSweepTTL
+// and DefaultDelegationWaitSweepLimit; negative values or limits above
+// MaxDelegationWaitSweepLimit return store.ErrInvalidInput.
+func (o *OpsStore) SweepStaleDelegationWaits(ctx context.Context, now time.Time, ttl time.Duration, limit int) (int, error) {
+	if err := o.begin(ctx); err != nil {
+		return 0, err
+	}
+	if ttl < 0 {
+		return 0, fmt.Errorf("%w: delegation wait sweep ttl must be non-negative", store.ErrInvalidInput)
+	}
+	if ttl == 0 {
+		ttl = DefaultDelegationWaitSweepTTL
+	}
+	if limit < 0 || limit > MaxDelegationWaitSweepLimit {
+		return 0, fmt.Errorf("%w: delegation wait sweep limit %d out of range (0..%d)", store.ErrInvalidInput, limit, MaxDelegationWaitSweepLimit)
+	}
+	if limit == 0 {
+		limit = DefaultDelegationWaitSweepLimit
+	}
+	if now.IsZero() {
+		now = o.now()
+	}
+	cutoff := opxTime(now.Add(-ttl))
+	q, err := o.q()
+	if err != nil {
+		return 0, err
+	}
+	tag, err := q.Exec(ctx, sweepStaleDelegationWaitsSQL, cutoff, limit)
+	if err != nil {
+		return 0, opxMapErr(err)
+	}
+	return int(tag.RowsAffected()), nil
+}
