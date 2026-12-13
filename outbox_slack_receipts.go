@@ -212,7 +212,15 @@ func slackPostMessage(apiBaseURL, token, channel, msg string, effects []OutboxIn
 		return outboxDeliveryUnknown(err)
 	}
 	if !resp.OK {
-		return fmt.Errorf("chat.postMessage: %s", formatSlackAPIError(resp.Error, resp.Needed, resp.Provided))
+		errCode := strings.TrimSpace(resp.Error)
+		err := fmt.Errorf("chat.postMessage: %s", formatSlackAPIError(resp.Error, resp.Needed, resp.Provided))
+		// Slack documents fatal_error as an error that may occur after the
+		// message was already processed; an empty error code on ok:false is
+		// likewise ambiguous. Fail closed so held intents settle via receipts.
+		if errCode == "" || errCode == "fatal_error" {
+			return outboxDeliveryUnknown(err)
+		}
+		return err
 	}
 	return nil
 }
@@ -223,8 +231,12 @@ func slackPostMessage(apiBaseURL, token, channel, msg string, effects []OutboxIn
 //
 // Absent IDs are omitted rather than answered false because Slack
 // chat.postMessage does not deduplicate or fence late-arriving HTTP requests.
-// Any transport, auth, scope, channel, malformed-pagination, or history-scan
-// truncation error fails closed so held intents stay held.
+// If the scan reaches maxPages with valid cursors and has_more still true, it
+// returns the receipts found so far (omitting unfound IDs) so active channels
+// with >2,000 messages still settle confirmed page-1 receipts, keep unfound
+// dispatched intents held without wedging future digests, and allow never-
+// dispatched staged intents to fence and release. Any transport, auth, scope,
+// channel, or malformed-pagination error fails closed so held intents stay held.
 func (c *slackOutboxClient) OutboxReceipts(effectIDs []string) (map[string]bool, error) {
 	want := make(map[string]bool, len(effectIDs))
 	for _, id := range effectIDs {
@@ -277,7 +289,7 @@ func (c *slackOutboxClient) scanHistoryReceipts(channelID string, want map[strin
 		seenCursors[next] = true
 		cursor = next
 	}
-	return nil, fmt.Errorf("conversations.history: history scan truncated after %d page(s) with %d unresolved effect ID(s)", maxPages, len(want)-len(found))
+	return found, nil
 }
 
 type slackHistoryMessage struct {

@@ -146,8 +146,11 @@ is the operator's call, so Layer 2 (the exec coordinator) is refused
   is saved.
 - A Slack transport error after a connection was made (a timeout, a reset):
   Slack may already have posted it. An HTTP error status, a DNS failure, a
-  refused connection or `ok: false` means it was not posted.
-- A `2xx` from `chat.postMessage` whose body cannot be read.
+  refused connection or an explicit `ok: false` rejection (other than
+  `fatal_error` or an empty error code, which Slack notes may happen after
+  processing) means it was not posted.
+- A `2xx` from `chat.postMessage` whose body cannot be read, or `ok: false`
+  with `error: "fatal_error"` or an empty error code.
 A desktop notification error, a failed write to stdout and the Slack errors
 above that mean "not posted" are definite failures: that destination retries
 on its next pass.
@@ -199,11 +202,16 @@ unset) is qualified (`outbox_slack_receipts.go`):
   requested effect IDs present in matching `quartermaster_outbox_delivery`
   metadata for `digest/slack`. Because Slack `chat.postMessage` does not
   deduplicate or fence late-arriving HTTP requests on the server, absent IDs
-  are **omitted** rather than answered `false`. Any HTTP error, transport
-  failure, Slack `ok: false` error (such as `missing_scope` or
-  `channel_not_found`), malformed cursor, or truncated history scan fails
-  closed: Slack's held intents stay held without disrupting `digest.md`,
-  `stdout`, or `desktop`.
+  are **omitted** rather than answered `false`. When a channel has more than
+  2,000 messages and the bounded 10-page scan completes with valid cursors,
+  `OutboxReceipts` returns the confirmed `true` receipts found so far and
+  omits anything older or unseen—so page-1 confirmed receipts settle
+  immediately, unseen dispatched intents stay held without wedging future
+  Slack digests, and unseen never-dispatched staged intents can fence and
+  release. Any HTTP error, transport failure, Slack `ok: false` error (such
+  as `missing_scope` or `channel_not_found`), or malformed pagination
+  (`has_more` with an empty or repeated cursor) fails closed: Slack's held
+  intents stay held without disrupting `digest.md`, `stdout`, or `desktop`.
 - **Pre-send dispatch fence:** Bot-token Slack passes run with
   `PreSendFence: true`, committing intents in *staged* state (`day_count = 2`)
   and atomically flipping them to *dispatched* (`day_count = 1`) under the
@@ -240,8 +248,10 @@ decide and configure:
    - One conversation history scope matching the target (the bot must be a
      member of the channel):
      - `channels:history` for a public channel (`C...`),
-     - `groups:history` for a private channel (`G...`), or
-     - `im:history` for a direct message (`D...`, `U...`, or `W...`).
+     - `groups:history` for a private channel (`C...` for modern private
+       channels, or `G...` for legacy private channels),
+     - `mpim:history` for a multi-party direct message (`G...` or `C...`), or
+     - `im:history` for a 1:1 direct message (`D...`, `U...`, or `W...`).
    - `im:write` — required only when `QUARTERMASTER_DIGEST_SLACK_CHANNEL` is a
      user ID (`U...`/`W...`) so `conversations.open` can resolve the `D...` DM
      conversation ID (not needed when configuring the `D...` channel ID
@@ -408,11 +418,14 @@ cluster, it proves: SIGKILL after send and before receipt (`delivered` and
 `commit-before-save`) settles automatically from `conversations.history`
 metadata with no operator step and exactly one announcement; pre-send SIGKILL
 (`intent-committed`) fences and releases staged intents and sends once (while a
-paused sender resuming later is blocked by `errOutboxIntentFenced`); post-dispatch
-pre-send SIGKILL (`send-dispatched`) and pre-accept dropped connections stay
-held because Slack does not deduplicate late arrivals; accepted-then-dropped
-connections and garbled 2xx responses settle automatically on the next pass;
-unavailable receivers (HTTP 503, `missing_scope`, truncated history, bad
-cursors) fail closed and keep intents held without disrupting desktop delivery;
-DM user IDs (`U...`/`W...`) resolve via `conversations.open`; incoming webhooks
-remain unqualified; and metadata respects Slack's 4,000-byte budget.
+paused sender resuming later is blocked by `errOutboxIntentFenced`); post-dispatch pre-send SIGKILL (`send-dispatched`) and pre-accept dropped
+connections stay held because Slack does not deduplicate late arrivals;
+accepted-then-dropped connections, garbled 2xx responses, and `fatal_error`
+settle automatically on the next pass; deep-history channels exceeding
+`maxPages` still release pre-send crashes, preserve page-1 confirmed receipts
+in mixed batches, and keep unseen dispatched intents held without wedging
+subsequent Slack digests; unavailable receivers (HTTP 503, `missing_scope`,
+bad cursors) fail closed and keep intents held without disrupting desktop
+delivery; DM user IDs (`U...`/`W...`) resolve via `conversations.open`;
+incoming webhooks remain unqualified; and metadata respects Slack's
+4,000-byte budget.

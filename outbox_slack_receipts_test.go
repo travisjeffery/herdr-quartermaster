@@ -53,6 +53,7 @@ type fakeSlackServer struct {
 	postUnavailable     bool
 	postAPIError        string
 	postAcceptThenDrop  bool
+	postAcceptFatalErr  bool
 	postDropBeforeSend  bool
 	postGarbled2xx      bool
 	openUnavailable     bool
@@ -171,11 +172,16 @@ func (f *fakeSlackServer) handlePostMessage(w http.ResponseWriter, r *http.Reque
 		Metadata: storedMeta,
 	})
 	acceptDrop := f.postAcceptThenDrop
+	acceptFatal := f.postAcceptFatalErr
 	garbled := f.postGarbled2xx
 	f.mu.Unlock()
 
 	if acceptDrop {
 		hijackClose(w)
+		return
+	}
+	if acceptFatal {
+		writeJSON(w, map[string]any{"ok": false, "error": "fatal_error"})
 		return
 	}
 	if garbled {
@@ -928,6 +934,46 @@ func TestOutboxSlackUnknownTransportOutcomes(t *testing.T) {
 			t.Fatalf("held = %+v, want 2", held)
 		}
 	})
+
+	t.Run("fatal_error after Slack accepted is unknown and settles automatically on next pass", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		seedDigestBaseline(t)
+		fake := newFakeSlackServer(t)
+		fake.mu.Lock()
+		fake.postAcceptFatalErr = true
+		fake.mu.Unlock()
+
+		deliv := fake.digestDelivery(fakeSlackChannel, nil)
+		var buf bytes.Buffer
+		err := runDigestWith(Config{Repo: "/r"}, outboxDigestEnv(), deliv, "slack", false, false, t0, &buf)
+		if err == nil || !strings.Contains(err.Error(), "fatal_error") {
+			t.Fatalf("fatal_error err = %v, want fatal_error", err)
+		}
+		if held, _ := listOutboxHeld(outboxDigestChannel(OutboxDestSlack)); len(held) != 2 {
+			t.Fatalf("held after fatal_error = %+v, want 2", held)
+		}
+		if perr := fake.client(fakeSlackChannel).PostMessage("direct", nil); !errors.Is(perr, errOutboxDeliveryUnknown) {
+			t.Fatalf("direct fatal_error PostMessage err = %v, want errOutboxDeliveryUnknown", perr)
+		}
+		// Empty error code on ok:false is also treated as unknown outcome.
+		emptyErrPost := func(string, http.Header, []byte) ([]byte, error) { return []byte(`{"ok":false}`), nil }
+		if perr := slackPostMessage(slackAPIBaseURL, fakeSlackToken, fakeSlackChannel, "empty-err", nil, emptyErrPost); !errors.Is(perr, errOutboxDeliveryUnknown) {
+			t.Fatalf("empty ok:false error = %v, want errOutboxDeliveryUnknown", perr)
+		}
+
+		fake.mu.Lock()
+		fake.postAcceptFatalErr = false
+		fake.mu.Unlock()
+		if err := runDigestWith(Config{Repo: "/r"}, outboxDigestEnv(), deliv, "slack", false, false, t0.Add(time.Hour), &buf); err != nil {
+			t.Fatalf("next pass after fatal_error: %v", err)
+		}
+		if n := countDigestAnnouncements(fake.texts(fakeSlackChannel), "task-ask"); n != 1 {
+			t.Fatalf("announcements = %d, want 1", n)
+		}
+		if held, _ := listOutboxHeld(""); len(held) != 0 {
+			t.Fatalf("held = %+v, want none", held)
+		}
+	})
 }
 
 func TestOutboxSlackReceiptsContract(t *testing.T) {
@@ -1047,13 +1093,14 @@ func TestOutboxSlackReceiptsContract(t *testing.T) {
 		}
 	})
 
-	t.Run("pagination finds older messages, stops early when found, and fails closed on truncation or bad cursors", func(t *testing.T) {
+	t.Run("pagination finds older messages, stops early when found, omits unfound beyond maxPages, and fails closed on bad cursors", func(t *testing.T) {
 		fake := newFakeSlackServer(t)
 		fake.mu.Lock()
 		fake.historyPageOverride = 2
 		fake.mu.Unlock()
 
 		oldIntent := OutboxIntent{Surface: outboxDigestChannel(OutboxDestSlack), ItemID: "old", Status: "needs_you", ContentHash: "h-old", RecordedAt: t0}
+		recentIntent := OutboxIntent{Surface: outboxDigestChannel(OutboxDestSlack), ItemID: "recent", Status: "needs_you", ContentHash: "h-recent", RecordedAt: t0.Add(time.Minute)}
 		sc := fake.client(fakeSlackChannel)
 		sc.pageLimit = 2
 		sc.maxPages = 5
@@ -1063,7 +1110,10 @@ func TestOutboxSlackReceiptsContract(t *testing.T) {
 		for i := 0; i < 4; i++ {
 			fake.addRawMessage(fakeSlackChannel, fmt.Sprintf("noise-%d", i), nil)
 		}
-		// 5 messages total, page size 2 -> oldIntent is on page 3.
+		if err := sc.PostMessage("latest", []OutboxIntent{recentIntent}); err != nil {
+			t.Fatal(err)
+		}
+		// 6 messages total, page size 2 -> recentIntent on page 1, oldIntent on page 3.
 		got, err := sc.OutboxReceipts([]string{oldIntent.EffectID()})
 		if err != nil || !got[oldIntent.EffectID()] {
 			t.Fatalf("paginated OutboxReceipts = %v, %v", got, err)
@@ -1072,12 +1122,21 @@ func TestOutboxSlackReceiptsContract(t *testing.T) {
 			t.Fatalf("history pages fetched = %d, want 3", h)
 		}
 
-		// Truncated scan (maxPages=2 with 5 messages and unresolved ID) fails closed.
+		// Bounded scan (maxPages=2 with 6 messages) omits oldIntent (beyond page 2)
+		// without erroring, and preserves page-1 confirmed receipts in a mixed batch.
 		scShort := fake.client(fakeSlackChannel)
 		scShort.pageLimit = 2
 		scShort.maxPages = 2
-		if _, err := scShort.OutboxReceipts([]string{oldIntent.EffectID()}); err == nil || !strings.Contains(err.Error(), "truncated") {
-			t.Fatalf("truncated scan err = %v, want truncated error", err)
+		gotOld, err := scShort.OutboxReceipts([]string{oldIntent.EffectID()})
+		if err != nil || len(gotOld) != 0 {
+			t.Fatalf("bounded scan for unfound ID = %v, %v; want empty map and nil error", gotOld, err)
+		}
+		gotMixed, err := scShort.OutboxReceipts([]string{recentIntent.EffectID(), oldIntent.EffectID()})
+		if err != nil || len(gotMixed) != 1 || !gotMixed[recentIntent.EffectID()] {
+			t.Fatalf("bounded mixed batch = %v, %v; want only recentIntent=true", gotMixed, err)
+		}
+		if _, present := gotMixed[oldIntent.EffectID()]; present {
+			t.Fatalf("unfound ID beyond maxPages must be omitted, not false: %v", gotMixed)
 		}
 
 		// has_more with empty next_cursor fails closed.
@@ -1129,6 +1188,114 @@ func TestOutboxSlackReceiptsContract(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), fakeSlackToken) {
 			t.Fatalf("error leaked token: %v", err)
+		}
+	})
+}
+
+// A channel whose history exceeds maxPages*pageLimit (e.g. >2,000 messages in
+// production) must still recover pre-send crashes, keep unfound dispatched
+// intents held without wedging future Slack digests, and settle confirmed
+// page-1 receipts in mixed batches.
+func TestOutboxSlackDeepHistoryChannelNeverWedges(t *testing.T) {
+	newBoundedDelivery := func(fake *fakeSlackServer) (*slackOutboxClient, digestDelivery) {
+		fake.mu.Lock()
+		fake.historyPageOverride = 2
+		fake.mu.Unlock()
+		for i := 0; i < 6; i++ {
+			fake.addRawMessage(fakeSlackChannel, fmt.Sprintf("old-history-%d", i), nil)
+		}
+		sc := fake.client(fakeSlackChannel)
+		sc.pageLimit = 2
+		sc.maxPages = 2 // scans 4 of 6+ messages -> hits maxPages with has_more=true
+		return sc, digestDelivery{
+			slackEffects:      sc.PostMessage,
+			slackReceipts:     sc,
+			slackPreSendFence: true,
+		}
+	}
+
+	t.Run("pre-send SIGKILL releases and sends once on deep-history channel", func(t *testing.T) {
+		state := filepath.Join(t.TempDir(), "state")
+		t.Setenv("QUARTERMASTER_STATE_DIR", state)
+		seedDigestBaseline(t)
+		fake := newFakeSlackServer(t)
+		_, deliv := newBoundedDelivery(fake)
+
+		runOutboxSlackCrashHelper(t, state, "", "intent-committed", fake.apiBaseURL(), fakeSlackChannel)
+
+		var buf bytes.Buffer
+		if err := runDigestWith(Config{Repo: "/r"}, outboxDigestEnv(), deliv, "slack", false, false, t0.Add(time.Hour), &buf); err != nil {
+			t.Fatalf("digest after pre-send crash on deep-history channel: %v", err)
+		}
+		if n := countDigestAnnouncements(fake.texts(fakeSlackChannel), "task-ask"); n != 1 {
+			t.Fatalf("announcements = %d, want 1", n)
+		}
+		if held, err := listOutboxHeld(""); err != nil || len(held) != 0 {
+			t.Fatalf("held = %+v (err=%v), want none", held, err)
+		}
+		if got := loadDigestState(); !got.At.Equal(t0.Add(time.Hour)) {
+			t.Fatalf("digest state did not advance: %v", got.At)
+		}
+	})
+
+	t.Run("dispatched-but-unseen send stays held without wedging Slack digest", func(t *testing.T) {
+		state := filepath.Join(t.TempDir(), "state")
+		t.Setenv("QUARTERMASTER_STATE_DIR", state)
+		seedDigestBaseline(t)
+		fake := newFakeSlackServer(t)
+		_, deliv := newBoundedDelivery(fake)
+
+		runOutboxSlackCrashHelper(t, state, "", "send-dispatched", fake.apiBaseURL(), fakeSlackChannel)
+
+		var buf bytes.Buffer
+		if err := runDigestWith(Config{Repo: "/r"}, outboxDigestEnv(), deliv, "slack", false, false, t0.Add(time.Hour), &buf); err != nil {
+			t.Fatalf("digest wedged on dispatched-unseen intent in deep-history channel: %v", err)
+		}
+		if n := countDigestAnnouncements(fake.texts(fakeSlackChannel), "task-ask"); n != 0 {
+			t.Fatalf("dispatched-unseen intent must not resend: announcements=%d", n)
+		}
+		if held, err := listOutboxHeld(outboxDigestChannel(OutboxDestSlack)); err != nil || len(held) != 2 {
+			t.Fatalf("held = %+v (err=%v), want 2", held, err)
+		}
+		if got := loadDigestState(); !got.At.Equal(t0.Add(time.Hour)) {
+			t.Fatalf("digest state did not advance: %v", got.At)
+		}
+	})
+
+	t.Run("mixed batch settles page-1 confirmed receipt and keeps unfound dispatched intent held", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		fake := newFakeSlackServer(t)
+		sc, _ := newBoundedDelivery(fake)
+
+		ch := outboxDigestChannel(OutboxDestSlack)
+		confirmed := OutboxIntent{Surface: ch, ItemID: "item-confirmed", Status: "needs_you", ContentHash: "h1", RecordedAt: t0}
+		unseen := OutboxIntent{Surface: ch, ItemID: "item-unseen", Status: "needs_you", ContentHash: "h2", RecordedAt: t0}
+		if err := sc.PostMessage("delivered earlier", []OutboxIntent{confirmed}); err != nil {
+			t.Fatal(err)
+		}
+		if err := withOutboxLedgerLock(func() error {
+			l, err := loadOutboxLedger()
+			if err != nil {
+				return err
+			}
+			putOutboxIntent(&l, confirmed, t0)
+			putOutboxIntent(&l, unseen, t0)
+			return saveOutboxLedgerLocked(l)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		rec, rel, err := reconcileOutboxReceipts(ch, sc, t0.Add(time.Hour))
+		if err != nil || rec != 1 || rel != 0 {
+			t.Fatalf("reconcile mixed batch = rec=%d rel=%d err=%v, want 1, 0, nil", rec, rel, err)
+		}
+		held, err := listOutboxHeld(ch)
+		if err != nil || len(held) != 1 || held[0].ItemID != "item-unseen" {
+			t.Fatalf("held after mixed batch = %+v (err=%v), want only item-unseen", held, err)
+		}
+		l, _ := loadOutboxLedger()
+		if _, ok := l.Channels[ch].Entries["item-confirmed"]; !ok {
+			t.Fatalf("item-confirmed was not recorded delivered: %+v", l.Channels[ch])
 		}
 	})
 }
