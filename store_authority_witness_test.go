@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -585,5 +587,507 @@ func TestStoreAuthorityWitnessRefusesMissingCorruptOrUnconfiguredWitness(t *test
 	}
 	if got := env.sql(t, "SELECT barrier_state FROM qm_auth.installations;"); got != "active" {
 		t.Fatalf("open-path refusals must not latch a barrier: %q", got)
+	}
+}
+
+func clearWitnessOperatorEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"QUARTERMASTER_BEAD",
+		"QUARTERMASTER_ROLE",
+		"QUARTERMASTER_INBOX_RUNNER",
+		"QUARTERMASTER_VERIFIER",
+		layerEnv,
+		layerEnvLegacy,
+		"BEADS_ACTOR",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func (e *authorityWitnessTestEnv) storeFlags() []string {
+	return []string{
+		"--data-dir", e.fx.flags.dataDir,
+		"--pgdata", e.fx.paths.PGData,
+		"--config-dir", e.fx.flags.configDir,
+		"--backup-dir", e.fx.flags.backupDir,
+		"--socket-dir", e.fx.flags.socketDir,
+		"--database", e.fx.flags.database,
+		"--port", strconv.Itoa(e.fx.flags.port),
+	}
+}
+
+func (e *authorityWitnessTestEnv) writeConfigWithWitnessDir(t *testing.T, witnessDir string) {
+	t.Helper()
+	cfgDir := filepath.Join(e.fx.root, "qcfg")
+	repoDir := filepath.Join(e.fx.root, "repo")
+	body := fmt.Sprintf(`repo = %q
+operator = "alice"
+
+[repos]
+app = %q
+
+[repo_prefixes]
+app = "wt"
+
+[store]
+backend = "postgres"
+data_dir = %q
+pgdata = %q
+config_dir = %q
+backup_dir = %q
+socket_dir = %q
+database = %q
+port = %d
+`, repoDir, repoDir, e.fx.flags.dataDir, e.fx.paths.PGData, e.fx.flags.configDir, e.fx.flags.backupDir,
+		e.fx.flags.socketDir, e.fx.flags.database, e.fx.flags.port)
+	if witnessDir != "" {
+		body += fmt.Sprintf("authority_witness_dir = %q\n", witnessDir)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	closeRuntimeStores()
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	e.cfg = cfg
+}
+
+func (e *authorityWitnessTestEnv) runWitnessJSON(t *testing.T, dst any, args ...string) error {
+	t.Helper()
+	var out bytes.Buffer
+	full := append(append([]string{"witness"}, args...), e.storeFlags()...)
+	full = append(full, "--json")
+	err := storeCmd(storeOpsEnv{Cfg: e.cfg, Stdout: &out, Stderr: &bytes.Buffer{}}, full)
+	var env struct {
+		OK     bool            `json:"ok"`
+		Result json.RawMessage `json:"result"`
+		Error  string          `json:"error"`
+	}
+	if jerr := json.Unmarshal(out.Bytes(), &env); jerr != nil {
+		t.Fatalf("store witness %v --json: bad JSON %q (err=%v)", args, out.String(), err)
+	}
+	if dst != nil && len(env.Result) > 0 {
+		if jerr := json.Unmarshal(env.Result, dst); jerr != nil {
+			t.Fatalf("decode store witness %v result: %v (raw=%s)", args, jerr, string(env.Result))
+		}
+	}
+	if err != nil && env.Error != "" {
+		return fmt.Errorf("%w: %s", err, env.Error)
+	}
+	return err
+}
+
+// TestStoreWitnessCLILifecycleAndCustody exercises `quartermaster store witness
+// init|status|verify|release`, operator-only enforcement, [store]
+// authority_witness_dir config loading, custom history_lineage alignment,
+// same-device refusal, cold-copy verify+release, and fenced maintenance checks
+// that never open normal writers or reset enrollment.
+func TestStoreWitnessCLILifecycleAndCustody(t *testing.T) {
+	clearWitnessOperatorEnv(t)
+
+	// 1. CLI usage and flag validation.
+	t.Run("help and validation", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := storeCmd(storeOpsEnv{Stdout: &out, Stderr: &bytes.Buffer{}}, []string{"help"}); err != nil || !strings.Contains(out.String(), "store witness init|status|verify|release") {
+			t.Fatalf("store help lacks witness: err=%v\n%s", err, out.String())
+		}
+		out.Reset()
+		if err := storeCmd(storeOpsEnv{Stdout: &out, Stderr: &bytes.Buffer{}}, []string{"witness", "help"}); err != nil {
+			t.Fatalf("store witness help: %v", err)
+		}
+		for _, want := range []string{"--confirm-independent-volume", "--confirm-trusted-custody", "--confirm-isolation", "--confirm-clock-config", "--confirm-indeterminate-owned"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("store witness usage lacks %q:\n%s", want, out.String())
+			}
+		}
+		if err := storeCmd(storeOpsEnv{Stdout: &out}, []string{"witness", "bogus"}); err == nil || !strings.Contains(err.Error(), "unknown store witness subcommand") {
+			t.Fatalf("unknown witness subcommand err = %v", err)
+		}
+		if err := storeCmd(storeOpsEnv{Stdout: &out}, []string{"witness", "init"}); err == nil || !strings.Contains(err.Error(), "--confirm-independent-volume") {
+			t.Fatalf("init without confirmations err = %v", err)
+		}
+		if err := storeCmd(storeOpsEnv{Stdout: &out}, []string{"witness", "release"}); err == nil || !strings.Contains(err.Error(), "--confirm-isolation") {
+			t.Fatalf("release without confirmations err = %v", err)
+		}
+		if err := storeCmd(storeOpsEnv{Stdout: &out}, []string{"witness", "status", "--witness-dir", "relative/dir"}); err == nil || !strings.Contains(err.Error(), "must be an absolute path") {
+			t.Fatalf("relative --witness-dir err = %v", err)
+		}
+	})
+
+	// 2. Operator-only enforcement refuses Layer 2, worker/automation env, and
+	// non-operator --by before opening any database or witness directory.
+	t.Run("operator-only enforcement", func(t *testing.T) {
+		cfg := Config{Operator: "alice"}
+		for _, sub := range []string{"init", "verify", "release"} {
+			for _, tc := range []struct {
+				name    string
+				env     map[string]string
+				by      string
+				wantErr error
+			}{
+				{name: "layer2", env: map[string]string{layerEnv: layerExec}, wantErr: errLayer2Operator},
+				{name: "layer2_legacy", env: map[string]string{layerEnvLegacy: layerExec}, wantErr: errLayer2Operator},
+				{name: "worker_bead", env: map[string]string{"QUARTERMASTER_BEAD": "task-1"}, wantErr: errNotAutonomous},
+				{name: "worker_role", env: map[string]string{"QUARTERMASTER_ROLE": "implementer"}, wantErr: errNotAutonomous},
+				{name: "inbox_runner", env: map[string]string{"QUARTERMASTER_INBOX_RUNNER": "1"}, wantErr: errNotAutonomous},
+				{name: "verifier_env", env: map[string]string{"QUARTERMASTER_VERIFIER": "1"}, wantErr: errNotAutonomous},
+				{name: "beads_actor_worker", env: map[string]string{"BEADS_ACTOR": "worker"}, wantErr: errNotAutonomous},
+				{name: "by_worker", by: "worker", wantErr: errNotAutonomous},
+				{name: "by_coordinator", by: "coordinator", wantErr: errNotAutonomous},
+			} {
+				p := defaultPlatform
+				p.getenv = func(k string) string { return tc.env[k] }
+				args := []string{"witness", sub}
+				if tc.by != "" {
+					args = append(args, "--by", tc.by)
+				}
+				err := storeCmd(storeOpsEnv{Cfg: cfg, Platform: p, Stdout: io.Discard, Stderr: io.Discard}, args)
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("%s/%s: err = %v, want %v", sub, tc.name, err, tc.wantErr)
+				}
+			}
+		}
+	})
+
+	// 3. Full isolated Postgres lifecycle driven via [store] authority_witness_dir
+	// in config.toml (with QUARTERMASTER_AUTHORITY_WITNESS_DIR unset).
+	env := newAuthorityWitnessTestEnv(t)
+	independent := env.useIndependentWitnessDir(t)
+	// When a separate device exists, run with the production zero-override path.
+	if independent {
+		authorityWitnessAllowSameDevice = false
+	}
+	// Clear the env var and rely strictly on [store] authority_witness_dir.
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], "")
+	env.writeConfigWithWitnessDir(t, env.witnessDir)
+
+	// Production same-device refusal: a witness dir inside PGDATA's filesystem
+	// must fail closed when authorityWitnessAllowSameDevice is false.
+	if independent {
+		sameDevDir := filepath.Join(env.fx.root, "same-dev-wit")
+		if err := env.runWitnessJSON(t, nil, "init", "--witness-dir", sameDevDir, "--confirm-independent-volume", "--confirm-trusted-custody", "--by", "alice"); err == nil || !errors.Is(err, waitauthority.ErrWitnessNotIndependent) {
+			t.Fatalf("same-device witness init err = %v, want ErrWitnessNotIndependent", err)
+		}
+	}
+
+	// Status before enrollment is read-only and reports not enrolled.
+	var st storeWitnessStatusResult
+	if err := env.runWitnessJSON(t, &st, "status"); err != nil {
+		t.Fatalf("status before init: %v", err)
+	}
+	if !st.Configured || st.Enrolled || st.Verified || !st.WritersAllowed || st.HistoryLineage != "lin-witness-fixture" {
+		t.Fatalf("unexpected pre-enrollment status: %+v", st)
+	}
+
+	// Explicit one-shot enrollment via CLI reads store_identity.history_lineage.
+	var initRes storeWitnessInitResult
+	if err := env.runWitnessJSON(t, &initRes, "init", "--confirm-independent-volume", "--confirm-trusted-custody", "--by", "alice"); err != nil {
+		t.Fatalf("store witness init: %v", err)
+	}
+	if initRes.WitnessID == "" || initRes.HistoryLineage != "lin-witness-fixture" || initRes.CommitPos != 1 || initRes.FenceTerm != 1 || initRes.Operator != "alice" {
+		t.Fatalf("unexpected init result: %+v", initRes)
+	}
+	if !initRes.Custody.IndependentVolumeAttested || !initRes.Custody.TrustedCustodyAttested || initRes.Custody.WitnessMode != "0700" || initRes.Custody.WitnessUID == nil || *initRes.Custody.WitnessUID != os.Geteuid() {
+		t.Fatalf("unexpected custody evidence: %+v", initRes.Custody)
+	}
+	if got := env.sql(t, "SELECT history_lineage FROM qm_auth.installations;"); got != "lin-witness-fixture" {
+		t.Fatalf("qm_auth.installations.history_lineage = %q, want lin-witness-fixture", got)
+	}
+	if independent && (!initRes.Independence.Qualified() || initRes.Custody.WitnessDeviceID == initRes.Custody.PGDataDeviceID) {
+		t.Fatalf("independent witness init must qualify on distinct device: indep=%+v custody=%+v", initRes.Independence, initRes.Custody)
+	}
+
+	// Re-enrollment on the same dir or a fresh dir is refused (no reset).
+	if err := env.runWitnessJSON(t, nil, "init", "--confirm-independent-volume", "--confirm-trusted-custody", "--by", "alice"); err == nil || !strings.Contains(err.Error(), "re-enrollment is refused") {
+		t.Fatalf("second init on same dir err = %v", err)
+	}
+	freshDir := filepath.Join(filepath.Dir(env.witnessDir), "wit-reset-attempt")
+	if err := env.runWitnessJSON(t, nil, "init", "--witness-dir", freshDir, "--confirm-independent-volume", "--confirm-trusted-custody", "--by", "alice"); err == nil || !strings.Contains(err.Error(), "re-enrollment is refused") {
+		t.Fatalf("re-enrollment onto fresh dir err = %v", err)
+	}
+	if _, err := os.Stat(freshDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused re-enrollment must not create target directory %s: %v", freshDir, err)
+	}
+
+	// Status after enrollment reports verified (when on separate device) and
+	// sealed closes work purely from [store] authority_witness_dir.
+	if err := env.runWitnessJSON(t, &st, "status"); err != nil {
+		t.Fatalf("status after init: %v", err)
+	}
+	if !st.Enrolled || st.EnrolledWitnessID != initRes.WitnessID || st.WitnessID != initRes.WitnessID || !st.WritersAllowed {
+		t.Fatalf("status after init: %+v", st)
+	}
+	if independent && (!st.AuthorityVerified || !st.Verified) {
+		t.Fatalf("expected verified status on independent device: %+v", st)
+	}
+
+	t1 := env.create(t, "close via config authority_witness_dir")
+	t2 := env.create(t, "cold copy replay via CLI")
+	t3 := env.create(t, "close after CLI release")
+	if err := env.close(t1); err != nil {
+		t.Fatalf("close via [store] authority_witness_dir: %v", err)
+	}
+
+	// Cold PGDATA copy loses t2's sealed close -> CLI verify latches STOPPED and
+	// replays read/repair-only (staying STOPPED) -> CLI release reopens at fence 2.
+	snapDir := env.snapshotPGData(t, "pgdata-cli-verify")
+	if err := env.close(t2); err != nil {
+		t.Fatalf("close %s: %v", t2, err)
+	}
+	env.restorePGData(t, snapDir, "pgdata-before-cli-verify")
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t2+"';"); got != "open" {
+		t.Fatalf("%s status after cold copy = %q, want open", t2, got)
+	}
+
+	var vres storeWitnessVerifyResult
+	if err := env.runWitnessJSON(t, &vres, "verify", "--by", "alice"); err != nil {
+		t.Fatalf("store witness verify after cold copy: %v (%+v)", err, vres)
+	}
+	if !vres.OK || vres.Mode != "verify_restore" || !vres.ContinuityProved || vres.Barrier != waitauthority.BarrierStopped {
+		t.Fatalf("unexpected verify result: %+v", vres)
+	}
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+t2+"';"); got != "closed" {
+		t.Fatalf("%s after CLI verify replay = %q, want closed", t2, got)
+	}
+	// Release refuses when any confirmation flag is omitted.
+	if err := env.runWitnessJSON(t, nil, "release", "--confirm-isolation", "--confirm-clock-config", "--by", "alice"); err == nil {
+		t.Fatal("release without --confirm-indeterminate-owned must fail")
+	}
+	var relRes storeWitnessReleaseResult
+	if err := env.runWitnessJSON(t, &relRes, "release", "--confirm-isolation", "--confirm-clock-config", "--confirm-indeterminate-owned", "--by", "alice"); err != nil {
+		t.Fatalf("store witness release: %v", err)
+	}
+	if relRes.FenceTerm != 2 || relRes.Barrier != waitauthority.BarrierActive || relRes.WitnessID != initRes.WitnessID || relRes.Operator != "alice" {
+		t.Fatalf("unexpected release result: %+v", relRes)
+	}
+	if err := env.close(t3); err != nil {
+		t.Fatalf("close after CLI release: %v", err)
+	}
+	if got := env.sql(t, "SELECT fence_term FROM qm_auth.close_proofs WHERE task_id = '"+t3+"';"); got != "2" {
+		t.Fatalf("%s close proof fence_term = %q, want 2", t3, got)
+	}
+
+	// Fenced maintenance check: under `store reopen fence`, status and verify run
+	// read-only on the maintenance connection without opening any writer role,
+	// while init and release refuse fail-closed.
+	closeRuntimeStores()
+	cli := &reopenCLIFixture{fx: env.fx, flags: env.storeFlags()}
+	var barrier postgres.Barrier
+	if err := cli.runJSON(t, &barrier, "fence", "--reason", "fenced witness maintenance check"); err != nil {
+		t.Fatalf("store reopen fence: %v", err)
+	}
+	if err := env.runWitnessJSON(t, &st, "status"); err != nil {
+		t.Fatalf("fenced store witness status: %v", err)
+	}
+	if st.WritersAllowed || st.Verified {
+		t.Fatalf("fenced status must report writers_allowed=false and verified=false: %+v", st)
+	}
+	if independent && !st.AuthorityVerified {
+		t.Fatalf("fenced status on matching independent witness must report authority_verified=true: %+v", st)
+	}
+	verr := env.runWitnessJSON(t, &vres, "verify", "--by", "alice")
+	if independent {
+		if verr != nil || !vres.OK || vres.Mode != "fenced_maintenance_readonly" || vres.WritersAllowed || !vres.AuthorityVerified {
+			t.Fatalf("fenced verify on matching independent witness = (%+v, %v)", vres, verr)
+		}
+	} else if verr == nil {
+		t.Fatalf("fenced verify on same-device fixture must refuse: %+v", vres)
+	}
+	if err := env.runWitnessJSON(t, nil, "init", "--confirm-independent-volume", "--confirm-trusted-custody", "--by", "alice"); !errors.Is(err, postgres.ErrRestoreBarrier) {
+		t.Fatalf("fenced init err = %v, want ErrRestoreBarrier", err)
+	}
+	if err := env.runWitnessJSON(t, nil, "release", "--confirm-isolation", "--confirm-clock-config", "--confirm-indeterminate-owned", "--by", "alice"); !errors.Is(err, postgres.ErrRestoreBarrier) {
+		t.Fatalf("fenced release err = %v, want ErrRestoreBarrier", err)
+	}
+	if got := env.sql(t, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename IN ('qm_app', 'qm_worker', 'qm_authority');"); got != "0" {
+		t.Fatalf("fenced witness operations must open zero writer sessions, found %s", got)
+	}
+}
+
+// TestStoreAuthorityWitnessPreClosePreflightNoSideEffects proves that on the
+// real Postgres store, a refused close (unconfigured, unenrolled, corrupt,
+// missing, impostor, STOPPED, or wait-authority-governed) leaves zero stray
+// VERIFY notes, zero label removals, and zero verifier invocations on the open
+// task.
+func TestStoreAuthorityWitnessPreClosePreflightNoSideEffects(t *testing.T) {
+	env := newAuthorityWitnessTestEnv(t)
+	ctx := context.Background()
+
+	newLabeledTask := func(title string, withAutoresearch bool) string {
+		t.Helper()
+		id := env.create(t, title)
+		if err := (Beads{}).SetLabel(id, LabelRollingOut, true); err != nil {
+			t.Fatalf("add rolling-out: %v", err)
+		}
+		if withAutoresearch {
+			if err := (Beads{}).SetLabel(id, autoresearchRunningLabel, true); err != nil {
+				t.Fatalf("add autoresearch:running: %v", err)
+			}
+		}
+		return id
+	}
+	assertUntouched := func(id, label string, wantLabels ...string) {
+		t.Helper()
+		if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+id+"';"); got != "open" {
+			t.Fatalf("%s (%s): status = %q, want open", id, label, got)
+		}
+		if got := env.sql(t, "SELECT count(*) FROM qm_core.task_notes WHERE task_id = '"+id+"';"); got != "0" {
+			t.Fatalf("%s (%s): expected 0 notes after refused close, got %s", id, label, got)
+		}
+		for _, wantLbl := range wantLabels {
+			if got := env.sql(t, fmt.Sprintf("SELECT count(*) FROM qm_core.task_labels WHERE task_id = '%s' AND label = '%s';", id, wantLbl)); got != "1" {
+				t.Fatalf("%s (%s): label %q was mutated/removed on refused close (count=%s)", id, label, wantLbl, got)
+			}
+		}
+	}
+
+	taskID := newLabeledTask("preflight zero-mutation target", false)
+	arTaskID := newLabeledTask("preflight autoresearch target", true)
+	verifyCalls := 0
+	workerClose := func(id string, skipARCheck bool) error {
+		cenv := liveCloseEnv(env.cfg)
+		if skipARCheck {
+			cenv.checkAutoresearchClean = func(Bead) error { return nil }
+		}
+		cenv.enforce = func(Bead, string) (string, error) { return "AUTO: [worker L4 C3]", nil }
+		cenv.verify = func(string, string) (string, error) {
+			verifyCalls++
+			return passOut, nil
+		}
+		return closeBead(env.cfg, cenv, id, "worker close attempt", "worker", io.Discard)
+	}
+	opCloseSkipAR := func(id string) error {
+		cenv := liveCloseEnv(env.cfg)
+		cenv.checkAutoresearchClean = func(Bead) error { return nil }
+		return closeBead(env.cfg, cenv, id, "operator close attempt", "alice", io.Discard)
+	}
+
+	// 1. Unconfigured witness (env unset, config unset).
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], "")
+	env.restart()
+	if err := env.close(taskID); !errors.Is(err, errAuthorityWitnessNotConfigured) {
+		t.Fatalf("unconfigured operator close err = %v", err)
+	}
+	assertUntouched(taskID, "unconfigured/operator", LabelRollingOut)
+	if err := opCloseSkipAR(arTaskID); !errors.Is(err, errAuthorityWitnessNotConfigured) {
+		t.Fatalf("unconfigured autoresearch operator close err = %v", err)
+	}
+	assertUntouched(arTaskID, "unconfigured/autoresearch", LabelRollingOut, autoresearchRunningLabel)
+	if err := workerClose(taskID, false); !errors.Is(err, errAuthorityWitnessNotConfigured) {
+		t.Fatalf("unconfigured worker close err = %v", err)
+	}
+	assertUntouched(taskID, "unconfigured/worker", LabelRollingOut)
+
+	// 2. Configured but not enrolled.
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], env.witnessDir)
+	env.restart()
+	if err := env.close(taskID); !errors.Is(err, errAuthorityNotEnrolled) {
+		t.Fatalf("unenrolled operator close err = %v", err)
+	}
+	assertUntouched(taskID, "unenrolled/operator", LabelRollingOut)
+	if err := workerClose(arTaskID, true); !errors.Is(err, errAuthorityNotEnrolled) {
+		t.Fatalf("unenrolled worker close err = %v", err)
+	}
+	assertUntouched(arTaskID, "unenrolled/worker", LabelRollingOut, autoresearchRunningLabel)
+
+	// Seed a wait-authority-governed task in qm_auth before witness enrollment
+	// so state_root stays valid and preflight catches authority_governed_task.
+	govTask := newLabeledTask("wait-authority governed task", false)
+	rt := env.runtime(t)
+	authDB, err := rt.authorityDB(ctx)
+	if err != nil {
+		t.Fatalf("authorityDB: %v", err)
+	}
+	idRow, err := authDB.Identity(ctx)
+	if err != nil {
+		t.Fatalf("Identity: %v", err)
+	}
+	authStore, err := postgres.NewAuthorityStore(ctx, authDB, idRow.InstallationID)
+	if err != nil {
+		t.Fatalf("NewAuthorityStore: %v", err)
+	}
+	seed := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+		InstallationID:    idRow.InstallationID,
+		HistoryLineage:    idRow.HistoryLineage,
+		Epoch:             1,
+		Mode:              waitauthority.AuthorityGradeAuthoritativeV2,
+		MinVersion:        waitauthority.ProtocolVersion,
+		FenceTerm:         1,
+		Barrier:           waitauthority.BarrierActive,
+		LastTimeHighWater: time.Now().UTC().Truncate(time.Microsecond),
+	})
+	seed.Beads[govTask] = &waitauthority.BeadRecord{
+		BeadID:      govTask,
+		Kind:        waitauthority.BeadKindTask,
+		Incarnation: 1,
+		Status:      waitauthority.BeadStatusOpen,
+	}
+	if err := authStore.SeedSnapshot(ctx, seed); err != nil {
+		t.Fatalf("SeedSnapshot with governed task: %v", err)
+	}
+
+	// Enroll witness.
+	if _, err := rt.enrollAuthorityWitness(ctx, env.witnessDir, "alice"); err != nil {
+		t.Fatalf("enrollAuthorityWitness: %v", err)
+	}
+	logPath := filepath.Join(env.witnessDir, "authority-witness.log")
+	goodLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Torn/corrupt witness.
+	if err := os.WriteFile(logPath, goodLog[:len(goodLog)-4], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.restart()
+	if err := env.close(taskID); !errors.Is(err, errAuthorityStopped) {
+		t.Fatalf("corrupt witness close err = %v", err)
+	}
+	assertUntouched(taskID, "corrupt/operator", LabelRollingOut)
+
+	// 4. Missing witness.
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
+	env.restart()
+	if err := workerClose(taskID, false); !errors.Is(err, errAuthorityStopped) {
+		t.Fatalf("missing witness worker close err = %v", err)
+	}
+	assertUntouched(taskID, "missing/worker", LabelRollingOut)
+
+	// Restore intact log.
+	if err := os.WriteFile(logPath, goodLog, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.restart()
+
+	// 5. Authority-governed task (qm_auth.task_authority row) refuses in preflight.
+	if err := env.close(govTask); err == nil || !strings.Contains(err.Error(), "governed by the wait authority") {
+		t.Fatalf("governed task close err = %v", err)
+	}
+	assertUntouched(govTask, "governed/operator", LabelRollingOut)
+
+	// 6. STOPPED barrier after unreplayable cold restore leaves zero notes/labels.
+	backupDir := env.snapshotPGData(t, "pgdata-preflight-stopped")
+	lostTask := env.create(t, "created and closed after backup")
+	if err := env.close(lostTask); err != nil {
+		t.Fatalf("close %s: %v", lostTask, err)
+	}
+	env.restorePGData(t, backupDir, "pgdata-before-preflight-stopped")
+	if err := env.close(taskID); !errors.Is(err, errAuthorityStopped) {
+		t.Fatalf("stopped operator close err = %v", err)
+	}
+	assertUntouched(taskID, "stopped/operator", LabelRollingOut)
+	if err := workerClose(arTaskID, true); !errors.Is(err, errAuthorityStopped) {
+		t.Fatalf("stopped worker close err = %v", err)
+	}
+	assertUntouched(arTaskID, "stopped/worker", LabelRollingOut, autoresearchRunningLabel)
+
+	if verifyCalls != 0 {
+		t.Fatalf("preflight refusal must skip verifier execution, got %d calls", verifyCalls)
 	}
 }

@@ -237,14 +237,15 @@ type Config struct {
 // QUARTERMASTER_STORE in the environment overrides Backend for one invocation
 // (for example QUARTERMASTER_STORE=legacy during an emergency rollback).
 type StoreConfig struct {
-	Backend   string `toml:"backend"`
-	DataDir   string `toml:"data_dir"`
-	PGData    string `toml:"pgdata"`
-	ConfigDir string `toml:"config_dir"`
-	BackupDir string `toml:"backup_dir"`
-	SocketDir string `toml:"socket_dir"`
-	Database  string `toml:"database"`
-	Port      int    `toml:"port"`
+	Backend             string `toml:"backend"`
+	DataDir             string `toml:"data_dir"`
+	PGData              string `toml:"pgdata"`
+	ConfigDir           string `toml:"config_dir"`
+	BackupDir           string `toml:"backup_dir"`
+	SocketDir           string `toml:"socket_dir"`
+	Database            string `toml:"database"`
+	Port                int    `toml:"port"`
+	AuthorityWitnessDir string `toml:"authority_witness_dir"`
 }
 
 // effectiveBackend returns the configured store backend ("legacy" when unset).
@@ -352,6 +353,9 @@ func (c *Config) validateStore(md *toml.MetaData) error {
 		return err
 	}
 	if c.Store.SocketDir, err = validateStoreConfigPath("socket_dir", c.Store.SocketDir); err != nil {
+		return err
+	}
+	if c.Store.AuthorityWitnessDir, err = validateStoreConfigPath("authority_witness_dir", c.Store.AuthorityWitnessDir); err != nil {
 		return err
 	}
 	if c.Store.Database != "" {

@@ -2346,6 +2346,11 @@ type closeEnv struct {
 	// standalone_verifier_cli close proofs under qm_authority.
 	closeWithBy func(id, reason, by string) error
 
+	// preflightClose optionally runs a strictly read-only authority and witness
+	// readiness check before closeBead writes VERIFY notes, invokes the
+	// verifier, or removes rolling-out/autoresearch labels.
+	preflightClose func(b Bead, by string) error
+
 	// Authoritative V2-Auth storage-owner close wiring (optional; nil in legacy unit tests).
 	authority     waitauthority.ApplyWait
 	authorityOpts *closeAuthorityOpts
@@ -2390,6 +2395,16 @@ func liveCloseEnv(cfg Config) closeEnv {
 				return legacyClose(id, reason)
 			}
 			return rt.closeTaskAsAuthority(context.Background(), id, reason, by, cfg.isOperator(by))
+		},
+		preflightClose: func(b Bead, by string) error {
+			rt, pg, err := openRuntimePG(context.Background())
+			if err != nil {
+				return err
+			}
+			if !pg {
+				return nil
+			}
+			return rt.preflightCloseTaskAsAuthority(context.Background(), b.ID)
 		},
 		note:                   bd.Note,
 		setStatus:              bd.SetStatus,
@@ -2836,6 +2851,11 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 	if err != nil {
 		return err
 	}
+	if env.preflightClose != nil {
+		if err := env.preflightClose(b, by); err != nil {
+			return err
+		}
+	}
 	why := "universal independent verifier gate"
 	if b.HasLabel(LabelRollingOut) {
 		why = "labelled " + LabelRollingOut
@@ -2850,6 +2870,11 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 	} else {
 		if err := verify(cfg, env, b, reason, why, note, w); err != nil {
 			return err
+		}
+		if env.preflightClose != nil {
+			if err := env.preflightClose(b, by); err != nil {
+				return err
+			}
 		}
 	}
 	if b.HasLabel(LabelRollingOut) {

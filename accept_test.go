@@ -566,6 +566,59 @@ func TestCloseRefusals(t *testing.T) {
 	}
 }
 
+func TestClosePreflightRefusalLeavesZeroNotesAndLabels(t *testing.T) {
+	b := noPRBead()
+	b.Labels = []string{LabelRollingOut, autoresearchRunningLabel}
+	preflightErr := fmt.Errorf("%w: stopped", errAuthorityStopped)
+
+	t.Run("operator close leaves zero VERIFY notes or label removals", func(t *testing.T) {
+		f := &fakeClose{bead: b}
+		env := f.env()
+		env.preflightClose = func(Bead, string) error { return preflightErr }
+		err := closeBead(defaultConfig(), env, b.ID, "verified", "human", io.Discard)
+		if !errors.Is(err, errAuthorityStopped) {
+			t.Fatalf("err = %v, want errAuthorityStopped", err)
+		}
+		if len(f.notes) != 0 || len(f.labels) != 0 || f.closed != "" || len(f.prompts) != 0 {
+			t.Fatalf("refused operator close mutated task: notes=%q labels=%v closed=%q prompts=%d", f.notes, f.labels, f.closed, len(f.prompts))
+		}
+	})
+
+	t.Run("worker close leaves zero verifier calls notes or label removals", func(t *testing.T) {
+		f := &fakeClose{bead: b, outs: []string{passOut}}
+		env := f.env()
+		env.preflightClose = func(Bead, string) error { return preflightErr }
+		err := closeBead(defaultConfig(), env, b.ID, "verified", "worker", io.Discard)
+		if !errors.Is(err, errAuthorityStopped) {
+			t.Fatalf("err = %v, want errAuthorityStopped", err)
+		}
+		if len(f.prompts) != 0 || len(f.notes) != 0 || len(f.labels) != 0 || len(f.journal) != 0 || f.closed != "" {
+			t.Fatalf("refused worker close had side effects: prompts=%d notes=%q labels=%v journal=%d closed=%q",
+				len(f.prompts), f.notes, f.labels, len(f.journal), f.closed)
+		}
+	})
+
+	t.Run("post-verifier preflight failure prevents label removal before close", func(t *testing.T) {
+		f := &fakeClose{bead: b, outs: []string{passOut}}
+		env := f.env()
+		calls := 0
+		env.preflightClose = func(Bead, string) error {
+			calls++
+			if calls == 1 {
+				return nil
+			}
+			return preflightErr
+		}
+		err := closeBead(defaultConfig(), env, b.ID, "verified", "worker", io.Discard)
+		if !errors.Is(err, errAuthorityStopped) {
+			t.Fatalf("err = %v, want errAuthorityStopped", err)
+		}
+		if calls != 2 || len(f.labels) != 0 || f.closed != "" {
+			t.Fatalf("post-verifier preflight failure mutated labels or closed: calls=%d labels=%v closed=%q", calls, f.labels, f.closed)
+		}
+	})
+}
+
 func TestCloseReusesFreshPass(t *testing.T) {
 	f := &fakeClose{bead: noPRBead()}
 	now := f.env().now()

@@ -142,6 +142,20 @@ const (
 	defaultWitnessRetain       = 64
 )
 
+// defaultWitnessLockTimeout bounds flock/mutex acquisition when the caller did
+// not set a deadline on ctx; an explicit caller deadline is always honored.
+var defaultWitnessLockTimeout = 10 * time.Second
+
+func witnessLockContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultWitnessLockTimeout)
+}
+
 var fileWitnessCRC = crc32.MakeTable(crc32.Castagnoli)
 
 type fileWitnessFrame struct {
@@ -422,10 +436,7 @@ func (w *FileWitness) AppendCommit(ctx context.Context, rec WitnessCommitRecord)
 }
 
 func (w *FileWitness) acquire(ctx context.Context, exclusive bool) (func(), error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := witnessLockContext(ctx)
 	defer cancel()
 	select {
 	case w.mu <- struct{}{}:

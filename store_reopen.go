@@ -181,7 +181,11 @@ func openStoreReopener(e storeOpsEnv, pf storePathFlags, role string) (*postgres
 		return nil, nil, err
 	}
 	hooks := registeredStoreReopenHooks()
-	witnessDir := authorityWitnessDir(e.Platform.getenv)
+	witnessDir, err := resolveAuthorityWitnessDir("", e.Cfg.Store, e.Platform.getenv)
+	if err != nil {
+		db.Close()
+		return nil, nil, err
+	}
 	r, err := postgres.NewReopener(db, postgres.ReopenOptions{
 		Journal: journal,
 		Hooks:   hooks,
