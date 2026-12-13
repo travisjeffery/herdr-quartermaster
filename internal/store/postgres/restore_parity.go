@@ -40,36 +40,48 @@ var (
 // captured across all base tables in qm_core and qm_auth within one
 // REPEATABLE READ READ ONLY snapshot.
 type BackupParitySnapshot struct {
-	InstallationID string                 `json:"installation_id,omitempty"`
-	HistoryLineage string                 `json:"history_lineage,omitempty"`
-	SchemaHead     *int                   `json:"schema_head,omitempty"`
-	SchemaEpoch    *int64                 `json:"schema_epoch,omitempty"`
-	Schemas        []string               `json:"schemas"`
-	TableCount     int                    `json:"table_count"`
-	TotalRows      int64                  `json:"total_rows"`
-	TablesSHA256   string                 `json:"tables_sha256"`
-	Tables         map[string]TableDigest `json:"tables"`
+	InstallationID         string                 `json:"installation_id,omitempty"`
+	DatabaseInstallationID string                 `json:"database_installation_id,omitempty"`
+	HistoryLineage         string                 `json:"history_lineage,omitempty"`
+	SchemaHead             *int                   `json:"schema_head,omitempty"`
+	SchemaEpoch            *int64                 `json:"schema_epoch,omitempty"`
+	Schemas                []string               `json:"schemas"`
+	TableCount             int                    `json:"table_count"`
+	TotalRows              int64                  `json:"total_rows"`
+	TablesSHA256           string                 `json:"tables_sha256"`
+	Tables                 map[string]TableDigest `json:"tables"`
 }
 
 // BackupParityManifest binds a logical pg_dump archive to the exact row-parity
 // snapshot captured from the same MVCC transaction.
 type BackupParityManifest struct {
-	Format           string                 `json:"format"`
-	Version          int                    `json:"version"`
-	ArchiveName      string                 `json:"archive_name"`
-	ArchiveSHA256    string                 `json:"archive_sha256"`
-	ArchiveSizeBytes int64                  `json:"archive_size_bytes"`
-	Database         string                 `json:"database"`
-	InstallationID   string                 `json:"installation_id,omitempty"`
-	HistoryLineage   string                 `json:"history_lineage,omitempty"`
-	SchemaHead       *int                   `json:"schema_head,omitempty"`
-	SchemaEpoch      *int64                 `json:"schema_epoch,omitempty"`
-	Schemas          []string               `json:"schemas"`
-	TableCount       int                    `json:"table_count"`
-	TotalRows        int64                  `json:"total_rows"`
-	TablesSHA256     string                 `json:"tables_sha256"`
-	Tables           map[string]TableDigest `json:"tables"`
-	CapturedAt       time.Time              `json:"captured_at"`
+	Format                 string                 `json:"format"`
+	Version                int                    `json:"version"`
+	ArchiveName            string                 `json:"archive_name"`
+	ArchiveSHA256          string                 `json:"archive_sha256"`
+	ArchiveSizeBytes       int64                  `json:"archive_size_bytes"`
+	Database               string                 `json:"database"`
+	InstallationID         string                 `json:"installation_id,omitempty"`
+	DatabaseInstallationID string                 `json:"database_installation_id,omitempty"`
+	HistoryLineage         string                 `json:"history_lineage,omitempty"`
+	SchemaHead             *int                   `json:"schema_head,omitempty"`
+	SchemaEpoch            *int64                 `json:"schema_epoch,omitempty"`
+	Schemas                []string               `json:"schemas"`
+	TableCount             int                    `json:"table_count"`
+	TotalRows              int64                  `json:"total_rows"`
+	TablesSHA256           string                 `json:"tables_sha256"`
+	Tables                 map[string]TableDigest `json:"tables"`
+	CapturedAt             time.Time              `json:"captured_at"`
+}
+
+// EffectiveInstallationID returns the installation ID from qm_core.store_identity
+// when present, falling back to the database ownership comment marker captured
+// at backup time for pre-migration archives.
+func (m BackupParityManifest) EffectiveInstallationID() string {
+	if id := strings.TrimSpace(m.InstallationID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(m.DatabaseInstallationID)
 }
 
 // BackupParityTableMismatch describes a single table discrepancy between a
@@ -145,22 +157,23 @@ func NewBackupParityManifest(archiveName, archiveSHA256 string, archiveSizeBytes
 		epochCopy = &v
 	}
 	return BackupParityManifest{
-		Format:           BackupParityManifestFormat,
-		Version:          BackupParityManifestVersion,
-		ArchiveName:      archiveName,
-		ArchiveSHA256:    strings.ToLower(strings.TrimSpace(archiveSHA256)),
-		ArchiveSizeBytes: archiveSizeBytes,
-		Database:         database,
-		InstallationID:   snap.InstallationID,
-		HistoryLineage:   snap.HistoryLineage,
-		SchemaHead:       headCopy,
-		SchemaEpoch:      epochCopy,
-		Schemas:          slices.Clone(BackupParitySchemas),
-		TableCount:       len(tables),
-		TotalRows:        snap.TotalRows,
-		TablesSHA256:     ComputeBackupTablesSHA256(tables),
-		Tables:           tables,
-		CapturedAt:       capturedAt.UTC(),
+		Format:                 BackupParityManifestFormat,
+		Version:                BackupParityManifestVersion,
+		ArchiveName:            archiveName,
+		ArchiveSHA256:          strings.ToLower(strings.TrimSpace(archiveSHA256)),
+		ArchiveSizeBytes:       archiveSizeBytes,
+		Database:               database,
+		InstallationID:         snap.InstallationID,
+		DatabaseInstallationID: snap.DatabaseInstallationID,
+		HistoryLineage:         snap.HistoryLineage,
+		SchemaHead:             headCopy,
+		SchemaEpoch:            epochCopy,
+		Schemas:                slices.Clone(BackupParitySchemas),
+		TableCount:             len(tables),
+		TotalRows:              snap.TotalRows,
+		TablesSHA256:           ComputeBackupTablesSHA256(tables),
+		Tables:                 tables,
+		CapturedAt:             capturedAt.UTC(),
 	}
 }
 
@@ -426,6 +439,17 @@ func CollectBackupParitySnapshot(ctx context.Context, tx pgx.Tx) (BackupParitySn
 		Tables:       tables,
 	}
 
+	var dbComment string
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(shobj_description(d.oid, 'pg_database'), '')
+		FROM pg_database d
+		WHERE d.datname = current_database()`).Scan(&dbComment); err != nil {
+		return BackupParitySnapshot{}, fmt.Errorf("read database ownership marker: %w", err)
+	}
+	if commentID, ok := strings.CutPrefix(strings.TrimSpace(dbComment), IdentityCommentPrefix); ok {
+		snap.DatabaseInstallationID = strings.TrimSpace(commentID)
+	}
+
 	if hasStoreIdentity {
 		var instID, lineage string
 		var schemaEpoch int64
@@ -458,7 +482,7 @@ func CollectBackupParitySnapshot(ctx context.Context, tx pgx.Tx) (BackupParitySn
 // under COLLATE "C" with 8-byte big-endian length prefixes so the digest is
 // independent of physical heap order, OIDs, and collation.
 func digestFullTable(ctx context.Context, tx pgx.Tx, ident string) (TableDigest, error) {
-	rows, err := tx.Query(ctx, "SELECT t::text FROM "+ident+" t ORDER BY t::text COLLATE \"C\"")
+	rows, err := tx.Query(ctx, "SELECT _qm_row::text FROM "+ident+" AS _qm_row ORDER BY _qm_row::text COLLATE \"C\"")
 	if err != nil {
 		return TableDigest{}, err
 	}

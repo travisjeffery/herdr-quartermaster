@@ -639,3 +639,171 @@ func TestStoreRestoreHelp(t *testing.T) {
 		t.Fatalf("unexpected store restore help:\n%s", out.String())
 	}
 }
+
+func TestStoreRestoreSymlinkAncestorQuiescenceAndPreMigrationBinding(t *testing.T) {
+	fx := newEphemeralStoreFixture(t)
+	env := storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+
+	initRes, err := storeInit(env, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit: %v", err)
+	}
+	fx.startPG(t)
+
+	// Pre-migration cluster backup must still bind database_installation_id from
+	// shobj_description(oid, 'pg_database') and pass storeRestoreVerify.
+	bak, err := storeBackup(env, fx.flags, "pre-mig", "", false)
+	if err != nil {
+		t.Fatalf("pre-migration storeBackup: %v", err)
+	}
+	_, manifest, err := readAndVerifyBackupParityManifest(bak.Archive, bak.SHA256, fx.paths.Database)
+	if err != nil {
+		t.Fatalf("readAndVerifyBackupParityManifest: %v", err)
+	}
+	if manifest.InstallationID != "" || manifest.DatabaseInstallationID != initRes.InstallationID || manifest.EffectiveInstallationID() != initRes.InstallationID {
+		t.Fatalf("pre-migration manifest identity = (%q, %q), want db_id=%q",
+			manifest.InstallationID, manifest.DatabaseInstallationID, initRes.InstallationID)
+	}
+	if rv, verr := storeRestoreVerify(env, fx.flags, bak.Archive, false, false); verr != nil || !rv.OK {
+		t.Fatalf("pre-migration storeRestoreVerify failed: err=%v res=%+v", verr, rv)
+	}
+
+	// Symlinked --data-dir pointing to the real data dir paired with --into
+	// naming the resolved PGDATA path (absent leaf) while PG is STILL running
+	// MUST recognize intoIsStore=true and fail closed on the quiescence guard.
+	linkDataDir := filepath.Join(fx.root, "data-symlink")
+	if err := os.Symlink(fx.flags.dataDir, linkDataDir); err != nil {
+		t.Fatalf("create dataDir symlink: %v", err)
+	}
+	movedWhileRunning := fx.paths.PGData + ".moved-live-sym"
+	if err := os.Rename(fx.paths.PGData, movedWhileRunning); err != nil {
+		t.Fatalf("rename live PGDATA: %v", err)
+	}
+	symFlags := fx.flags
+	symFlags.dataDir = linkDataDir
+	if _, rerr := storeRestore(env, symFlags, storeRestoreOptions{
+		File: bak.Archive,
+		Into: fx.paths.PGData, // resolved real path while --data-dir is a symlink
+	}); rerr == nil || !strings.Contains(rerr.Error(), "still accepting connections") {
+		_ = os.Rename(movedWhileRunning, fx.paths.PGData)
+		t.Fatalf("symlinked ancestor --into must fail closed on live postmaster quiescence guard, got %v", rerr)
+	}
+	if err := os.Rename(movedWhileRunning, fx.paths.PGData); err != nil {
+		t.Fatalf("restore live PGDATA path: %v", err)
+	}
+
+	// Staging into a separate --into directory must not claim the target socket
+	// was checked in the quiescence check detail.
+	stagedInto := filepath.Join(fx.root, "staged-pre-mig-pgdata")
+	stageRes, serr := storeRestore(env, fx.flags, storeRestoreOptions{
+		File: bak.Archive,
+		Into: stagedInto,
+	})
+	if serr != nil || !stageRes.OK {
+		t.Fatalf("staging pre-migration restore into separate dir failed: err=%v res=%+v", serr, stageRes)
+	}
+	foundQuiescence := false
+	for _, c := range stageRes.Checks {
+		if c.Name == "quiescence" {
+			foundQuiescence = true
+			if !strings.Contains(c.Detail, "target socket not checked") {
+				t.Fatalf("separate-dir quiescence check should not claim target socket was checked: %q", c.Detail)
+			}
+		}
+	}
+	if !foundQuiescence {
+		t.Fatalf("missing quiescence check in restore result: %+v", stageRes.Checks)
+	}
+
+	// Pre-migration cross-installation mismatch must be refused via
+	// database_installation_id even without qm_core.store_identity.
+	origMeta, err := os.ReadFile(fx.paths.ClusterMetaPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStorePrivateFile(fx.paths.ClusterMetaPath(), []byte(`{"version":1,"installation_id":"qm-foreign-inst"}`+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, rerr := storeRestore(env, fx.flags, storeRestoreOptions{
+		File: bak.Archive,
+		Into: filepath.Join(fx.root, "refused-pre-mig"),
+	}); rerr == nil || !strings.Contains(rerr.Error(), "cross-installation") {
+		_ = writeStorePrivateFile(fx.paths.ClusterMetaPath(), origMeta)
+		t.Fatalf("expected pre-migration cross-installation refusal, got %v", rerr)
+	}
+	// Removing cluster.json still succeeds by using database_installation_id.
+	if err := os.Remove(fx.paths.ClusterMetaPath()); err != nil {
+		t.Fatal(err)
+	}
+	noMetaInto := filepath.Join(fx.root, "pre-mig-no-meta")
+	noMetaRes, nerr := storeRestore(env, fx.flags, storeRestoreOptions{
+		File: bak.Archive,
+		Into: noMetaInto,
+	})
+	if nerr != nil || !noMetaRes.OK || noMetaRes.InstallationID != initRes.InstallationID {
+		t.Fatalf("pre-migration restore without cluster.json failed: err=%v res=%+v", nerr, noMetaRes)
+	}
+	_ = writeStorePrivateFile(fx.paths.ClusterMetaPath(), origMeta)
+}
+
+func TestStoreRestoreNextStepsOrdering(t *testing.T) {
+	t.Parallel()
+	ver := 9
+	res := storeRestoreResult{
+		Into:                  "/var/lib/qm/pg18",
+		RestoredSchemaVersion: &ver,
+	}
+	steps := storeRestoreNextSteps(res, true, "/mnt/backup/qm/wal", "/mnt/backup/qm/backups", true)
+	indexOf := func(sub string) int {
+		for i, s := range steps {
+			if strings.Contains(s, sub) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	idxFence := indexOf("store reopen fence")
+	idxWitnessVerify := indexOf("store witness verify")
+	idxReopenRelease := indexOf("store reopen release")
+	idxMaintStop := indexOf("pg_ctl -m fast stop")
+	idxNewArchive := indexOf("store init --archive-dir <NEW_ARCHIVE_DIR>")
+	idxStartPG := indexOf("start `" + storePostgresService + "`")
+	idxWitnessRelease := indexOf("store witness release")
+	idxDoctor := indexOf("store doctor --require-identity")
+	idxTickerStart := indexOf("quartermaster ticker start")
+	idxBaseBackup := indexOf("quartermaster store basebackup")
+
+	for name, idx := range map[string]int{
+		"fence":           idxFence,
+		"witness_verify":  idxWitnessVerify,
+		"reopen_release":  idxReopenRelease,
+		"maint_stop":      idxMaintStop,
+		"new_archive":     idxNewArchive,
+		"start_pg":        idxStartPG,
+		"witness_release": idxWitnessRelease,
+		"doctor":          idxDoctor,
+		"ticker_start":    idxTickerStart,
+		"basebackup":      idxBaseBackup,
+	} {
+		if idx < 0 {
+			t.Fatalf("missing expected next step %s in:\n%s", name, strings.Join(steps, "\n"))
+		}
+	}
+
+	if !(idxFence < idxWitnessVerify && idxWitnessVerify < idxReopenRelease) {
+		t.Fatalf("store witness verify must run after fence and BEFORE reopen release: fence=%d verify=%d release=%d",
+			idxFence, idxWitnessVerify, idxReopenRelease)
+	}
+	if !(idxReopenRelease < idxMaintStop && idxMaintStop < idxNewArchive && idxNewArchive < idxStartPG) {
+		t.Fatalf("new WAL archive dir must be configured after stopping maintenance PG and BEFORE starting %s: release=%d stop=%d archive=%d start=%d",
+			storePostgresService, idxReopenRelease, idxMaintStop, idxNewArchive, idxStartPG)
+	}
+	if !(idxStartPG < idxWitnessRelease && idxWitnessRelease < idxTickerStart) {
+		t.Fatalf("store witness release must run AFTER starting %s (managed HBA/ident) and BEFORE starting services: start=%d witness_release=%d ticker=%d",
+			storePostgresService, idxStartPG, idxWitnessRelease, idxTickerStart)
+	}
+	if idxDoctor >= idxTickerStart {
+		t.Fatalf("store doctor should run before restarting services: doctor=%d ticker=%d", idxDoctor, idxTickerStart)
+	}
+}

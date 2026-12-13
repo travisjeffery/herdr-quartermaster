@@ -206,7 +206,16 @@ Because `store restore` initializes a fresh `PGDATA` (changing cluster
 promotes onto a new WAL timeline, Quartermaster's writer gate automatically
 refuses `qm_app`, `qm_worker`, and `qm_authority`.
 
-Complete the barrier and witness steps in order:
+**For Path B (physical PITR) only:** starting PostgreSQL above replays archived
+WAL and promotes onto a new timeline. Wait until `SELECT pg_is_in_recovery()`
+returns `false` and remove obsolete recovery settings with individual
+`ALTER SYSTEM RESET` statements for `restore_command` and each
+`recovery_target*` setting (see
+[docs/store-physical-recovery.md](store-physical-recovery.md)) **before**
+running `store reopen fence`, because `live_store_incarnation()` and
+`ALTER DATABASE` require a promoted primary.
+
+Complete the fenced maintenance barrier and witness checks in order:
 
 1. **Apply the server-side target fence** (sets `CONNECTION LIMIT 0` and drains
    non-superuser sessions):
@@ -228,7 +237,14 @@ Complete the barrier and witness steps in order:
    This runs inside the fenced maintenance transaction without opening any
    writer role and leaves `qm_auth.installations` in `STOPPED` with
    `continuity_proved = true`.
-4. **Verify and release the restore/reopen barrier** (see
+4. **Verify authority continuity while still fenced (when authority witness is configured):**
+   Run `store witness verify` **before** `store reopen release`, while writers
+   are still fenced, so it runs strictly read-only over the admin maintenance
+   connection without dialing `qm_authority`:
+   ```bash
+   quartermaster store witness verify --by <OPERATOR>
+   ```
+5. **Verify and release the restore/reopen barrier** (see
    [docs/store-restore-reopen.md](store-restore-reopen.md) and
    [docs/store-restore-floors.md](store-restore-floors.md)):
    ```bash
@@ -240,60 +256,79 @@ Complete the barrier and witness steps in order:
    idempotency keys, and outbox delivery floors). **If `verify` refuses, stay
    stopped and investigate** — never edit `reopen-journal.jsonl`, raise
    `CONNECTION LIMIT` manually, or forge a frontier.
-5. **Release the authority witness barrier (when configured and `STOPPED`):**
-   After `store reopen release` succeeds, authority writes stay refused until
-   the operator explicitly seals a strictly higher fence term:
-   ```bash
-   quartermaster store witness verify --by <OPERATOR>
-   quartermaster store witness release \
-     --confirm-isolation \
-     --confirm-clock-config \
-     --confirm-indeterminate-owned \
-     --by <OPERATOR>
-   ```
 
-### 5. Restart services and verify health
+### 5. Restart PostgreSQL, release authority witness, and restart services
 
 1. Stop the maintenance postmaster cleanly:
    ```bash
    pg_ctl -D ~/.local/share/quartermaster/pg/pg18 -m fast -w -t 30 stop
    ```
-2. If managed configuration files under `<config-dir>/pg/` were lost, regenerate
-   them with `quartermaster store init` (with the same layout/archive flags —
-   `store init` preserves the restored `PGDATA` and verifies `data_checksums`).
-3. Start PostgreSQL through its service manager:
+2. **Prepare managed configuration and WAL archive directory:**
+   - **Path A (logical `store restore`) with WAL archiving configured:**
+     Because `store restore` ran a fresh `initdb`, the restored cluster starts a
+     brand-new `system_identifier` at Timeline 1 (`000000010000000000000001`).
+     Quartermaster's non-clobbering archiver (`store wal push`) refuses to
+     overwrite an existing `000000010000000000000001.gz` from the prior cluster,
+     which would permanently wedge WAL archiving. **Preserve** the pre-restore
+     WAL archive directory intact, create a fresh dedicated archive directory on
+     a separate device from `PGDATA`, and update managed config + `cluster.json`
+     before starting PostgreSQL (`store init --force-config` preserves the
+     restored `PGDATA`):
+     ```bash
+     quartermaster store init \
+       --archive-dir /mnt/backup/qm/wal-restored-$(date -u +%Y%m%dT%H%M%SZ) \
+       --backup-dir <BACKUP_DIR> \
+       --force-config
+     ```
+   - **Path B (physical PITR) or lost managed config:** if managed config files
+     under `<config-dir>/pg/` were lost, regenerate them with
+     `quartermaster store init` using the same layout and archive flags
+     (`store init` preserves the restored `PGDATA` and verifies
+     `data_checksums`).
+3. Start PostgreSQL through its service manager (using the managed
+   `postgresql.conf`, `pg_hba.conf`, and `pg_ident.conf` with `map=qm_local`),
+   keeping all Quartermaster services stopped:
    ```bash
    # Linux (systemd --user):
    systemctl --user start quartermaster-postgres.service
    # macOS (launchd):
    # launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.travisjeffery.quartermaster.postgres.plist
    ```
-   (After physical PITR, wait until `SELECT pg_is_in_recovery()` is `false` and
-   clear obsolete recovery settings with individual `ALTER SYSTEM RESET`
-   statements per [docs/store-physical-recovery.md](store-physical-recovery.md).)
-4. Verify durability, ownership, and WAL posture:
+4. **Release the authority witness barrier (when configured and `STOPPED`):**
+   `store witness release` connects as `qm_authority` via the managed
+   `pg_hba.conf` / `pg_ident.conf` (`map=qm_local`), so run it here — after
+   `quartermaster-postgres.service` is serving with managed auth files and
+   **before** starting any Quartermaster writer services — to seal a strictly
+   higher fence term:
+   ```bash
+   quartermaster store witness release \
+     --confirm-isolation \
+     --confirm-clock-config \
+     --confirm-indeterminate-owned \
+     --by <OPERATOR>
+   ```
+5. Verify durability, ownership, and WAL archiving posture (`store doctor`
+   always enforces continuous WAL archiving):
    ```bash
    quartermaster store doctor --require-identity
-   # When WAL archiving is configured:
-   quartermaster store doctor --require-identity --require-wal-archive
    ```
-5. Review safety state before resuming automation:
+6. Review safety state before resuming automation:
    `store reopen release` intentionally leaves autonomy **stopped**, expires
    prior autonomy leases, rotates the event cursor epoch, advances lease
    fencing floors, and installs a tap-nonce exclusion window. Inspect
    `quartermaster autonomy level` and breakers, and only re-enable autonomy when
    you are ready.
-6. Restart Quartermaster services and smoke-check:
+7. Restart Quartermaster services and smoke-check:
    ```bash
    quartermaster ticker start
    systemctl --user start quartermaster-executor.service 2>/dev/null || true
    quartermaster task list
    quartermaster query "SELECT status, count(*) FROM qm_views.tasks_v GROUP BY status"
    ```
-7. Immediately capture a fresh post-restore recovery baseline:
+8. Immediately capture a fresh post-restore recovery baseline:
    ```bash
    quartermaster store backup --tag post-restore
    quartermaster store restore-verify
-   # When WAL archiving is configured, also take a fresh base backup on the new timeline:
+   # When WAL archiving is configured, also take a fresh base backup on the new archive/timeline:
    quartermaster store basebackup
    ```

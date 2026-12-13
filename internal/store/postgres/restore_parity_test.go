@@ -327,6 +327,9 @@ func TestBackupParityExportedSnapshotConcurrencyAndRestore(t *testing.T) {
 	if snap.InstallationID != src.installationID || snap.HistoryLineage != src.historyLineage {
 		t.Fatalf("snapshot identity = %s/%s, want %s/%s", snap.InstallationID, snap.HistoryLineage, src.installationID, src.historyLineage)
 	}
+	if snap.DatabaseInstallationID != src.installationID {
+		t.Fatalf("snapshot database_installation_id = %q, want %q", snap.DatabaseInstallationID, src.installationID)
+	}
 	if snap.SchemaHead == nil || *snap.SchemaHead <= 0 {
 		t.Fatalf("snapshot schema_head = %v, want > 0", snap.SchemaHead)
 	}
@@ -404,5 +407,33 @@ func TestBackupParityExportedSnapshotConcurrencyAndRestore(t *testing.T) {
 	}
 	if tamperedDiff.TableMismatches[0].ManifestRows != 2 || tamperedDiff.TableMismatches[0].RestoredRows != 2 {
 		t.Fatalf("expected equal row counts 2/2 with digest mismatch, got %+v", tamperedDiff.TableMismatches[0])
+	}
+
+	// Verify digestFullTable hashes the whole composite row even when a table
+	// has a column literally named "t" (using _qm_row alias avoids shadowing).
+	colTx, err := dstAdmin.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin column-name test tx: %v", err)
+	}
+	defer func() { _ = colTx.Rollback(context.Background()) }()
+	if _, err := colTx.Exec(ctx, `CREATE TEMP TABLE col_t_check (id INT NOT NULL, t TEXT NOT NULL) ON COMMIT DROP`); err != nil {
+		t.Fatalf("create temp table: %v", err)
+	}
+	if _, err := colTx.Exec(ctx, `INSERT INTO col_t_check (id, t) VALUES (1, 'same')`); err != nil {
+		t.Fatalf("insert row 1: %v", err)
+	}
+	d1, err := digestFullTable(ctx, colTx, "col_t_check")
+	if err != nil {
+		t.Fatalf("digestFullTable(1): %v", err)
+	}
+	if _, err := colTx.Exec(ctx, `UPDATE col_t_check SET id = 2 WHERE id = 1`); err != nil {
+		t.Fatalf("update non-t column: %v", err)
+	}
+	d2, err := digestFullTable(ctx, colTx, "col_t_check")
+	if err != nil {
+		t.Fatalf("digestFullTable(2): %v", err)
+	}
+	if d1.Rows != 1 || d2.Rows != 1 || d1.SHA256 == d2.SHA256 {
+		t.Fatalf("digestFullTable failed to hash non-t column when column 't' exists: d1=%+v d2=%+v", d1, d2)
 	}
 }

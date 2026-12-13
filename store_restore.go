@@ -212,19 +212,20 @@ func storeRestore(e storeOpsEnv, pf storePathFlags, o storeRestoreOptions) (stor
 	if merr != nil {
 		return fail("cluster_meta", fmt.Errorf("cluster metadata check failed: %w", merr))
 	}
+	manifestInstID := manifest.EffectiveInstallationID()
 	expectedID := ""
 	if hasMeta {
 		expectedID = strings.TrimSpace(meta.InstallationID)
 		if expectedID == "" {
 			return fail("cluster_meta", fmt.Errorf("cluster metadata %s has empty installation_id", paths.ClusterMetaPath()))
 		}
-		if manifest.InstallationID != "" && manifest.InstallationID != expectedID {
+		if manifestInstID != "" && manifestInstID != expectedID {
 			return fail("cluster_meta", fmt.Errorf("archive installation_id %q does not match cluster.json %q (refusing cross-installation restore)",
-				manifest.InstallationID, expectedID))
+				manifestInstID, expectedID))
 		}
 		add("cluster_meta", true, fmt.Sprintf("matches cluster.json installation_id=%s", expectedID))
-	} else if manifest.InstallationID != "" {
-		expectedID = manifest.InstallationID
+	} else if manifestInstID != "" {
+		expectedID = manifestInstID
 		add("cluster_meta", true, fmt.Sprintf("cluster.json absent; using manifest installation_id=%s", expectedID))
 	} else {
 		return fail("cluster_meta", errors.New("neither cluster.json nor parity manifest carries an installation_id (refusing unmarked restore)"))
@@ -239,7 +240,7 @@ func storeRestore(e storeOpsEnv, pf storePathFlags, o storeRestoreOptions) (stor
 		return fail("destination", err)
 	}
 	res.Into = into
-	intoIsStore := evalSymlinksOrClean(into) == evalSymlinksOrClean(paths.PGData)
+	intoIsStore := storeSameCanonicalPath(into, paths.PGData)
 
 	if err := requireAbsentRestoreDest(into); err != nil {
 		return fail("destination", err)
@@ -247,14 +248,18 @@ func storeRestore(e storeOpsEnv, pf storePathFlags, o storeRestoreOptions) (stor
 
 	// Refuse restoring into the configured PGDATA while a postmaster is still live on the store socket.
 	uid := e.Platform.getuid()
-	if intoIsStore && checkStorePrivateDir(paths.SocketDir, uid) == nil {
-		if _, readyErr := runPGCmd(e.Ctx, nil, bins.PGIsReady,
-			"-h", paths.SocketDir, "-p", strconv.Itoa(paths.Port), "-d", paths.Database); readyErr == nil {
-			return fail("quiescence", fmt.Errorf("PostgreSQL is still accepting connections on %s:%d; quiesce services and stop PostgreSQL before restoring into %s",
-				paths.SocketDir, paths.Port, into))
+	if intoIsStore {
+		if checkStorePrivateDir(paths.SocketDir, uid) == nil {
+			if _, readyErr := runPGCmd(e.Ctx, nil, bins.PGIsReady,
+				"-h", paths.SocketDir, "-p", strconv.Itoa(paths.Port), "-d", paths.Database); readyErr == nil {
+				return fail("quiescence", fmt.Errorf("PostgreSQL is still accepting connections on %s:%d; quiesce services and stop PostgreSQL before restoring into %s",
+					paths.SocketDir, paths.Port, into))
+			}
 		}
+		add("quiescence", true, "target PGDATA is absent and no live postmaster is active on the target socket")
+	} else {
+		add("quiescence", true, "destination directory is absent (staging outside configured PGDATA; target socket not checked)")
 	}
-	add("quiescence", true, "target PGDATA is absent and no live postmaster is active on the target socket")
 
 	// Refuse any destination overlapping outside-PGDATA custody directories.
 	stateRoot, serr := resolveStoreStateDirOn(e.Platform)
@@ -490,9 +495,16 @@ func storeRestore(e storeOpsEnv, pf storePathFlags, o storeRestoreOptions) (stor
 		"logical dump restore covers exact MVCC snapshot at %s (%d table(s), %d row(s)); writes committed after that snapshot are not in this dump (use physical WAL/PITR via 'store recover' to replay archived WAL)",
 		res.SnapshotCapturedAt.Format(time.RFC3339), res.ParityTablesChecked, res.ParityRowsChecked,
 	)
-	res.NextSteps = storeRestoreNextSteps(res, intoIsStore, witnessDir != "")
+	res.NextSteps = storeRestoreNextSteps(res, intoIsStore, paths.ArchiveDir, paths.BackupDir, witnessDir != "")
 	res.OK = true
 	return res, nil
+}
+
+// storeSameCanonicalPath reports whether a and b resolve to the same canonical
+// path even when their leaf components do not exist yet and an ancestor is a
+// symlink.
+func storeSameCanonicalPath(a, b string) bool {
+	return storePathWithin(a, b) && storePathWithin(b, a)
 }
 
 func collectPreservedOutsidePGDATA(paths storePaths, stateRoot, witnessDir string) []string {
@@ -515,13 +527,13 @@ func collectPreservedOutsidePGDATA(paths storePaths, stateRoot, witnessDir strin
 	return present
 }
 
-func storeRestoreNextSteps(res storeRestoreResult, intoIsStore, hasWitness bool) []string {
+func storeRestoreNextSteps(res storeRestoreResult, intoIsStore bool, archiveDir, backupDir string, hasWitness bool) []string {
 	var steps []string
 	if intoIsStore {
 		steps = append(steps,
 			"keep all Quartermaster writers, ticker, executor, desk daemon, and tap services stopped",
 			"confirm managed config in --config-dir (run `quartermaster store init` only if managed config files were lost; it preserves the restored PGDATA) and confirm keys outside PGDATA remain intact",
-			"start PostgreSQL on a private local maintenance-only socket (listen_addresses='', admin-only peer HBA, TLS disabled)",
+			"start PostgreSQL on a private local maintenance-only socket (listen_addresses='', archive_mode=off, admin-only peer HBA, TLS disabled)",
 		)
 	} else {
 		steps = append(steps,
@@ -536,21 +548,33 @@ func storeRestoreNextSteps(res storeRestoreResult, intoIsStore, hasWitness bool)
 		if hasWitness {
 			steps = append(steps,
 				"if the logical dump is behind the independent authority witness and only sealed authority commits are missing, run `quartermaster store reopen replay-witness`",
+				"verify authority continuity while still fenced (over the admin maintenance connection): `quartermaster store witness verify --by <operator>`",
 			)
 		}
 		steps = append(steps,
 			"verify and release the restore barrier: `quartermaster store reopen verify`, then `quartermaster store reopen release --barrier <id>`",
 		)
-		if hasWitness {
-			steps = append(steps,
-				"if authority remains STOPPED with continuity_proved=true, run `quartermaster store witness verify --by <operator>` and `quartermaster store witness release --confirm-isolation --confirm-clock-config --confirm-indeterminate-owned --by <operator>`",
-			)
-		}
 	}
 	if intoIsStore {
 		steps = append(steps,
-			"stop the maintenance postmaster cleanly (`pg_ctl -m fast stop`), start `"+storePostgresService+"`, and run `quartermaster store doctor --require-identity`",
-			"review autonomy stop flag, breakers, and expired leases, restart services (`quartermaster ticker start`), and take a fresh `quartermaster store backup --tag post-restore` + `store restore-verify`",
+			"stop the maintenance postmaster cleanly (`pg_ctl -m fast stop`)",
+		)
+		if archiveDir != "" {
+			steps = append(steps,
+				fmt.Sprintf("preserve the pre-restore WAL archive (%s) and point managed config at a fresh dedicated --archive-dir before starting PostgreSQL (logical restore created a new Timeline 1 cluster whose segment 000000010000000000000001 would conflict with the old archive): `quartermaster store init --archive-dir <NEW_ARCHIVE_DIR> --backup-dir %s --force-config`", archiveDir, backupDir),
+			)
+		}
+		steps = append(steps,
+			"start `"+storePostgresService+"` with managed hba_file/ident_file (keeping Quartermaster services stopped)",
+		)
+		if hasWitness && res.RestoredSchemaVersion != nil && *res.RestoredSchemaVersion > 0 {
+			steps = append(steps,
+				"if authority remains STOPPED with continuity_proved=true, run `quartermaster store witness release --confirm-isolation --confirm-clock-config --confirm-indeterminate-owned --by <operator>` before starting Quartermaster services",
+			)
+		}
+		steps = append(steps,
+			"run `quartermaster store doctor --require-identity` (enforces durability, identity, and WAL archiving)",
+			"review autonomy stop flag, breakers, and expired leases, restart services (`quartermaster ticker start`), and take a fresh `quartermaster store backup --tag post-restore` + `store restore-verify`"+condSuffix(archiveDir != "", " + `quartermaster store basebackup` on the new WAL archive"),
 		)
 	}
 	return steps
