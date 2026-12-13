@@ -359,7 +359,7 @@ func buildLegacyBeadsReader(ctx context.Context, beadsDir string, allowAmbientEn
 			return &doltServerBeadsReader{beadsDir: beadsDir, cfg: cfg}
 		}
 	}
-	return importer.NewBDBeadsReader(beadsDir)
+	return importer.NewLegacyBDBeadsReader(beadsDir, "", !allowAmbientEnv)
 }
 
 // doltServerBeadsReader reads tasks, ready_issues, memories (kv.memory.*),
