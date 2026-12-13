@@ -305,30 +305,72 @@ type ExportOptions struct {
 	// All exports every task, note, label, dependency, and memory regardless of
 	// store_import_runs.completed_at.
 	All bool
+	// FromBeads optionally points at the legacy .beads import baseline so
+	// ExportLegacy can diff baseline tasks and memories against PostgreSQL to
+	// emit exact removals (including closed-task label/dependency removals) and
+	// memory tombstones for keys absent in PostgreSQL.
+	FromBeads string
+	// BeadsReader optionally overrides the read-only legacy baseline reader used
+	// when diffing against the import baseline.
+	BeadsReader BeadsReader
+	// BDBin optionally overrides the legacy `bd` executable used to read
+	// FromBeads (defaults to "bd").
+	BDBin string
 	// Now overrides the clock for manifest timestamps (defaults to time.Now).
 	Now func() time.Time
 }
 
-// ExportedTask is one JSONL record written to tasks.jsonl by ExportLegacy.
+// ExportedTask is one full-state JSONL record written to tasks.jsonl by ExportLegacy.
+// Clearable fields are serialized unconditionally so empty strings, empty
+// slices, and cleared timestamps are preserved verbatim.
 type ExportedTask struct {
 	ID                 string             `json:"id"`
 	Title              string             `json:"title"`
-	Description        string             `json:"description,omitempty"`
-	Design             string             `json:"design,omitempty"`
-	AcceptanceCriteria string             `json:"acceptance_criteria,omitempty"`
+	Description        string             `json:"description"`
+	Design             string             `json:"design"`
+	AcceptanceCriteria string             `json:"acceptance_criteria"`
 	Status             string             `json:"status"`
 	Priority           int                `json:"priority"`
 	Type               string             `json:"issue_type"`
-	Assignee           string             `json:"assignee,omitempty"`
-	Parent             string             `json:"parent,omitempty"`
-	Labels             []string           `json:"labels,omitempty"`
-	Dependencies       []store.Dependency `json:"dependencies,omitempty"`
-	DeferUntil         *time.Time         `json:"defer_until,omitempty"`
-	Pinned             bool               `json:"pinned,omitempty"`
+	Assignee           string             `json:"assignee"`
+	Parent             string             `json:"parent"`
+	Labels             []string           `json:"labels"`
+	Dependencies       []store.Dependency `json:"dependencies"`
+	DeferUntil         *time.Time         `json:"defer_until"`
+	Pinned             bool               `json:"pinned"`
 	CloseReason        string             `json:"close_reason,omitempty"`
 	ClosedAt           *time.Time         `json:"closed_at,omitempty"`
+	Incarnation        int                `json:"incarnation,omitempty"`
+	CloseAdmissions    int                `json:"close_admissions,omitempty"`
+	LastCloseEvalState string             `json:"last_close_eval_state,omitempty"`
 	CreatedAt          time.Time          `json:"created_at"`
 	UpdatedAt          time.Time          `json:"updated_at"`
+}
+
+// ExportedMemory is one JSONL record written to memories.jsonl by ExportLegacy.
+// Active memories carry Deleted=false; keys present in the import baseline but
+// absent in PostgreSQL are emitted as tombstones with Deleted=true.
+type ExportedMemory struct {
+	Key       string    `json:"key"`
+	Value     string    `json:"value,omitempty"`
+	UpdatedBy string    `json:"updated_by,omitempty"`
+	CreatedAt time.Time `json:"created_at,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	Deleted   bool      `json:"deleted,omitempty"`
+}
+
+// ExportedClosedTask records one closed task's authority metadata in the
+// fail-closed manifest section of manifest.json.
+type ExportedClosedTask struct {
+	ID                      string     `json:"id"`
+	CloseReason             string     `json:"close_reason,omitempty"`
+	ClosedAt                *time.Time `json:"closed_at,omitempty"`
+	Incarnation             int        `json:"incarnation"`
+	CloseAdmissions         int        `json:"close_admissions"`
+	LastCloseEvalState      string     `json:"last_close_eval_state,omitempty"`
+	CloseMode               string     `json:"close_mode,omitempty"`
+	VerifierStatus          string     `json:"verifier_status,omitempty"`
+	AlreadyClosedInBaseline bool       `json:"already_closed_in_baseline,omitempty"`
 }
 
 // ExportFileDigest records one generated file inside an export-legacy bundle.
@@ -340,19 +382,21 @@ type ExportFileDigest struct {
 
 // ExportReport is the manifest and CLI output of ExportLegacy.
 type ExportReport struct {
-	OK             bool               `json:"ok"`
-	OutDir         string             `json:"out_dir"`
-	InstallationID string             `json:"installation_id,omitempty"`
-	HistoryLineage string             `json:"history_lineage,omitempty"`
-	SchemaEpoch    int64              `json:"schema_epoch,omitempty"`
-	Since          *time.Time         `json:"since,omitempty"`
-	SinceSource    string             `json:"since_source"` // "flag", "latest_import_run", "all"
-	ExportedAt     time.Time          `json:"exported_at"`
-	TaskCount      int                `json:"task_count"`
-	NoteCount      int                `json:"note_count"`
-	LabelCount     int                `json:"label_count"`
-	DepCount       int                `json:"dep_count"`
-	MemoryCount    int                `json:"memory_count"`
-	ClosedTasks    []string           `json:"closed_tasks,omitempty"`
-	Files          []ExportFileDigest `json:"files"`
+	OK                 bool                 `json:"ok"`
+	OutDir             string               `json:"out_dir"`
+	InstallationID     string               `json:"installation_id,omitempty"`
+	HistoryLineage     string               `json:"history_lineage,omitempty"`
+	SchemaEpoch        int64                `json:"schema_epoch,omitempty"`
+	Since              *time.Time           `json:"since,omitempty"`
+	SinceSource        string               `json:"since_source"` // "flag", "latest_import_run", "all"
+	ExportedAt         time.Time            `json:"exported_at"`
+	TaskCount          int                  `json:"task_count"`
+	NoteCount          int                  `json:"note_count"`
+	LabelCount         int                  `json:"label_count"`
+	DepCount           int                  `json:"dep_count"`
+	MemoryCount        int                  `json:"memory_count"`
+	MemoryTombstones   []string             `json:"memory_tombstones,omitempty"`
+	ClosedTasks        []string             `json:"closed_tasks,omitempty"`
+	ClosedTaskManifest []ExportedClosedTask `json:"closed_task_manifest,omitempty"`
+	Files              []ExportFileDigest   `json:"files"`
 }
