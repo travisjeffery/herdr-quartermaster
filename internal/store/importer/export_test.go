@@ -1348,3 +1348,318 @@ func TestExportLegacyRealBD_CustomStatusesAndReopen(t *testing.T) {
 		h.assertLegacyMatchesPG(ctx)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Regression 1: Blank-line task_notes rows (from SplitLegacyNotes on
+// multi-paragraph or leading-blank legacy notes) replay without aborting
+// `bd note` and remain bit-exact on both existing and fresh legacy targets.
+// ---------------------------------------------------------------------------
+
+func TestExportLegacyRealBD_BlankLineMultiParagraphNotes(t *testing.T) {
+	testCluster.reset(t)
+	ctx := context.Background()
+	h := newRealBDHarness(t, "leg", "needs_me,paused")
+
+	h.runBD("create", "--id", "leg-mp", "--title", "Multi-paragraph notes", "-p", "2", "-t", "task", "--status", "open")
+	h.runBD("update", "leg-mp", "--force", "--notes=para 1\n\npara 2")
+	h.runBD("create", "--id", "leg-lead", "--title", "Leading blank note", "-p", "2", "-t", "task", "--status", "open")
+	h.runBD("update", "leg-lead", "--force", "--notes=\nleading blank")
+	h.importBaseline(ctx)
+
+	// Confirm SplitLegacyNotes produced blank-line rows in qm_core.task_notes.
+	var blankCount int
+	if err := testCluster.adminDB.Pool().QueryRow(ctx, `SELECT COUNT(*) FROM qm_core.task_notes WHERE body = ''`).Scan(&blankCount); err != nil {
+		t.Fatalf("count blank notes: %v", err)
+	}
+	if blankCount < 2 {
+		t.Fatalf("expected >= 2 blank-line note rows from SplitLegacyNotes, got %d", blankCount)
+	}
+
+	ts := newAppTaskStore(t, "worker-blank")
+	if _, err := ts.AddNote(ctx, "leg-mp", "worker-blank", "after cutover"); err != nil {
+		t.Fatalf("AddNote post-cutover: %v", err)
+	}
+
+	outDir := filepath.Join(t.TempDir(), "blank-all-export")
+	rep, err := importer.ExportLegacy(ctx, testCluster.adminDB, importer.ExportOptions{
+		OutDir: outDir,
+		All:    true,
+	})
+	if err != nil || !rep.OK {
+		t.Fatalf("ExportLegacy --all: err=%v rep=%+v", err, rep)
+	}
+	script := filepath.Join(outDir, "replay.sh")
+
+	// (a) Replay twice against the existing legacy .beads (pre-existing notes).
+	for run := 1; run <= 2; run++ {
+		out, code := h.runReplay(script)
+		if code != 0 {
+			t.Fatalf("existing-target replay run %d exited %d:\n%s", run, code, out)
+		}
+		h.assertLegacyMatchesPG(ctx)
+	}
+
+	// (b) Replay twice against a brand-new empty legacy .beads (exercises
+	// blank-line and leading-blank note creation from scratch).
+	fresh := newRealBDHarness(t, "leg", "needs_me,paused")
+	for run := 1; run <= 2; run++ {
+		out, code := fresh.runReplay(script)
+		if code != 0 {
+			t.Fatalf("fresh-target replay run %d exited %d:\n%s", run, code, out)
+		}
+		fresh.assertLegacyMatchesPG(ctx)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Regression 2: A multiline note followed by a single-line note matching one
+// of its lines (e.g. "header\ndetail" then "header") is never dropped even
+// when there is no store_import_runs row or when the multiline note already
+// existed in legacy without replay metadata.
+// ---------------------------------------------------------------------------
+
+func TestExportLegacyRealBD_MultilineFollowedBySubLineNote(t *testing.T) {
+	testCluster.reset(t)
+	ctx := context.Background()
+	h := newRealBDHarness(t, "leg", "needs_me,paused")
+
+	// Pre-populate leg-pre in legacy with "header\ndetail" (no replay metadata).
+	h.runBD("create", "--id", "leg-pre", "--title", "Pre-existing multiline", "-p", "2", "-t", "task", "--status", "open")
+	h.runBD("note", "leg-pre", "--", "header\ndetail")
+
+	// Seed PG directly (NO store_import_runs row) with:
+	//  - app-new: brand-new task with "header\ndetail" then "header"
+	//  - leg-pre: existing task with "header\ndetail" then "header"
+	if _, err := testCluster.adminDB.Pool().Exec(ctx, `
+		DO $$
+		BEGIN
+			SET LOCAL ROLE qm_authority;
+			INSERT INTO qm_core.tasks (id, title, status, priority, issue_type, created_at, updated_at)
+			VALUES
+				('app-new', 'New multiline+subline', 'open', 2, 'task', now(), now()),
+				('leg-pre', 'Pre-existing multiline', 'open', 2, 'task', now(), now());
+			INSERT INTO qm_core.task_notes (task_id, seq, actor, body, created_at)
+			VALUES
+				('app-new', 1, 'worker', E'header\ndetail', now()),
+				('app-new', 2, 'worker', 'header', now()),
+				('leg-pre', 1, 'worker', E'header\ndetail', now()),
+				('leg-pre', 2, 'worker', 'header', now());
+		END
+		$$;`); err != nil {
+		t.Fatalf("seed multiline+subline fixture: %v", err)
+	}
+
+	outDir := filepath.Join(t.TempDir(), "subline-export")
+	rep, err := importer.ExportLegacy(ctx, testCluster.adminDB, importer.ExportOptions{
+		OutDir: outDir,
+		All:    true,
+	})
+	if err != nil || !rep.OK {
+		t.Fatalf("ExportLegacy: err=%v rep=%+v", err, rep)
+	}
+	script := filepath.Join(outDir, "replay.sh")
+
+	for run := 1; run <= 2; run++ {
+		out, code := h.runReplay(script)
+		if code != 0 {
+			t.Fatalf("multiline+subline replay run %d exited %d:\n%s", run, code, out)
+		}
+		h.assertLegacyMatchesPG(ctx)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Regression 3: A pre-cutover closed task reopened and re-closed in PG with a
+// new close_reason must fail closed by default, update close_reason cleanly
+// under QM_REPLAY_APPLY_CLOSES=1, and stay idempotent on rerun.
+// ---------------------------------------------------------------------------
+
+func TestExportLegacyRealBD_ReopenAndRecloseUpdatesCloseReason(t *testing.T) {
+	testCluster.reset(t)
+	ctx := context.Background()
+	h := newRealBDHarness(t, "leg", "needs_me,paused")
+
+	h.runBD("create", "--id", "leg-reclose", "--title", "Reopened and reclosed", "-p", "1", "-t", "task", "--status", "open")
+	h.runBD("close", "leg-reclose", "--reason", "old pre-cutover reason", "--force")
+	h.importBaseline(ctx)
+
+	authDB := testCluster.openRole(t, postgres.RoleAuthority)
+	authTS, err := postgres.NewTaskStore(authDB, postgres.TaskStoreOptions{Actor: "operator"})
+	if err != nil {
+		t.Fatalf("NewTaskStore authority: %v", err)
+	}
+	if err := authTS.Reopen(ctx, "leg-reclose", "operator", "reopened for rework"); err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	closeTaskWithProof(t, ctx, "leg-reclose", "direct_local_operator", "pass", "new post-cutover reason")
+
+	outDir := filepath.Join(t.TempDir(), "reclose-export")
+	rep, err := importer.ExportLegacy(ctx, testCluster.adminDB, importer.ExportOptions{
+		OutDir:    outDir,
+		FromBeads: h.beadsDir,
+		BDBin:     h.bdBin,
+	})
+	if err != nil || !rep.OK {
+		t.Fatalf("ExportLegacy: err=%v rep=%+v", err, rep)
+	}
+	if len(rep.ClosedTaskManifest) != 1 || rep.ClosedTaskManifest[0].AlreadyClosedInBaseline {
+		t.Fatalf("ClosedTaskManifest = %+v, want 1 entry with AlreadyClosedInBaseline=false", rep.ClosedTaskManifest)
+	}
+
+	script := filepath.Join(outDir, "replay.sh")
+	// 1. Default run must fail closed (exit 2) because legacy still has stale close_reason.
+	out1, code1 := h.runReplay(script)
+	if code1 != 2 || !strings.Contains(out1, "leg-reclose") || !strings.Contains(out1, "old pre-cutover reason") {
+		t.Fatalf("default reclose replay exited %d, want fail-closed exit 2 naming leg-reclose and stale reason:\n%s", code1, out1)
+	}
+
+	// 2. Guarded run reopens and re-closes so legacy adopts the new close_reason.
+	out2, code2 := h.runReplay(script, "QM_REPLAY_APPLY_CLOSES=1")
+	if code2 != 0 {
+		t.Fatalf("guarded reclose replay exited %d:\n%s", code2, out2)
+	}
+	h.assertLegacyMatchesPG(ctx)
+
+	// 3. Subsequent rerun without QM_REPLAY_APPLY_CLOSES=1 succeeds idempotently.
+	out3, code3 := h.runReplay(script)
+	if code3 != 0 {
+		t.Fatalf("idempotent reclose rerun exited %d:\n%s", code3, out3)
+	}
+	h.assertLegacyMatchesPG(ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Regression 4: Explicit --since without --from-beads still catches closed-task
+// label and dependency removals even when post-cutover additions occurred
+// before --since.
+// ---------------------------------------------------------------------------
+
+func TestExportLegacyRealBD_SinceFlagWithClosedTaskLabelAndDepRemoval(t *testing.T) {
+	testCluster.reset(t)
+	ctx := context.Background()
+	h := newRealBDHarness(t, "leg", "needs_me,paused")
+
+	h.runBD("create", "--id", "leg-open", "--title", "Open task", "-p", "2", "-t", "task", "--status", "open")
+	h.runBD("label", "add", "leg-open", "base-open")
+	h.runBD("create", "--id", "leg-closed-lbl", "--title", "Closed labeled", "-p", "2", "-t", "task", "--status", "open")
+	h.runBD("label", "add", "leg-closed-lbl", "keep-lbl,drop-lbl")
+	h.runBD("close", "leg-closed-lbl", "--reason", "done", "--force")
+	h.runBD("create", "--id", "leg-closed-dep", "--title", "Closed dep", "-p", "2", "-t", "task", "--status", "open")
+	h.runBD("dep", "add", "leg-closed-dep", "leg-open", "--type", "blocks")
+	h.runBD("close", "leg-closed-dep", "--reason", "done", "--force")
+	h.importBaseline(ctx)
+
+	// Post-cutover additions before --since inflate total label/dep counts above baseline.
+	ts := newAppTaskStore(t, "worker-since")
+	for _, lbl := range []string{"post-a", "post-b", "post-c"} {
+		if err := ts.SetLabel(ctx, "leg-open", lbl, true); err != nil {
+			t.Fatalf("SetLabel %s: %v", lbl, err)
+		}
+	}
+	tExtra, err := ts.Create(ctx, store.TaskCreateInput{
+		Title:     "Post-cutover task adding deps",
+		Priority:  2,
+		IDPrefix:  "app",
+		BlockedBy: []string{"leg-open", "leg-closed-lbl"},
+	})
+	if err != nil {
+		t.Fatalf("Create extra dep task: %v", err)
+	}
+	_ = tExtra
+
+	// Remove label and dep from pre-cutover closed tasks (tasks.updated_at unchanged).
+	if err := ts.SetLabel(ctx, "leg-closed-lbl", "drop-lbl", false); err != nil {
+		t.Fatalf("remove closed label: %v", err)
+	}
+	if err := ts.RemoveDep(ctx, "leg-closed-dep", "leg-open", store.DepBlocks); err != nil {
+		t.Fatalf("remove closed dep: %v", err)
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	sinceAfterAdds := time.Now().UTC()
+
+	outDir := filepath.Join(t.TempDir(), "since-export")
+	rep, err := importer.ExportLegacy(ctx, testCluster.adminDB, importer.ExportOptions{
+		OutDir: outDir,
+		Since:  sinceAfterAdds,
+	})
+	if err != nil || !rep.OK {
+		t.Fatalf("ExportLegacy --since: err=%v rep=%+v", err, rep)
+	}
+	if rep.TaskCount < 2 {
+		t.Fatalf("ExportLegacy --since TaskCount = %d, want >= 2 (closed tasks with pre-import removals must not be masked by post-import additions)", rep.TaskCount)
+	}
+
+	out, code := h.runReplay(filepath.Join(outDir, "replay.sh"))
+	if code != 0 {
+		t.Fatalf("since replay.sh exited %d:\n%s", code, out)
+	}
+	gotTasks, _ := h.loadComparableLegacyState(ctx)
+	if !slices.Equal(gotTasks["leg-closed-lbl"].Labels, []string{"keep-lbl"}) {
+		t.Fatalf("leg-closed-lbl labels = %v, want [keep-lbl]", gotTasks["leg-closed-lbl"].Labels)
+	}
+	if len(gotTasks["leg-closed-dep"].Deps) != 0 {
+		t.Fatalf("leg-closed-dep deps = %v, want empty", gotTasks["leg-closed-dep"].Deps)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Regression 5: Leading-dash labels (e.g. "-urgent", "--help") and leading-dash
+// task fields replay cleanly on both create and update paths.
+// ---------------------------------------------------------------------------
+
+func TestExportLegacyRealBD_LeadingDashLabelsAndFields(t *testing.T) {
+	testCluster.reset(t)
+	ctx := context.Background()
+	h := newRealBDHarness(t, "leg", "needs_me,paused")
+
+	h.runBD("create", "--id", "leg-existing", "--title", "Existing task", "-p", "2", "-t", "task", "--status", "open")
+	h.importBaseline(ctx)
+
+	ts := newAppTaskStore(t, "worker-dash")
+	if _, err := ts.Create(ctx, store.TaskCreateInput{
+		Title:              "--help",
+		Description:        "-d",
+		Design:             "--design",
+		AcceptanceCriteria: "-t",
+		Priority:           1,
+		IDPrefix:           "app",
+		Labels:             []string{"-urgent", "--help", "-p"},
+	}); err != nil {
+		t.Fatalf("create leading-dash task: %v", err)
+	}
+	dashTitle := "-p"
+	dashDesc := "--force"
+	dashAssignee := "-a"
+	if _, err := ts.Update(ctx, "leg-existing", store.TaskUpdateInput{
+		Title:       &dashTitle,
+		Description: &dashDesc,
+		Assignee:    &dashAssignee,
+	}); err != nil {
+		t.Fatalf("update existing with dash fields: %v", err)
+	}
+	for _, lbl := range []string{"-urgent", "--weird"} {
+		if err := ts.SetLabel(ctx, "leg-existing", lbl, true); err != nil {
+			t.Fatalf("SetLabel %s: %v", lbl, err)
+		}
+	}
+
+	outDir := filepath.Join(t.TempDir(), "dash-export")
+	rep, err := importer.ExportLegacy(ctx, testCluster.adminDB, importer.ExportOptions{
+		OutDir:    outDir,
+		FromBeads: h.beadsDir,
+		BDBin:     h.bdBin,
+	})
+	if err != nil || !rep.OK {
+		t.Fatalf("ExportLegacy dash: err=%v rep=%+v", err, rep)
+	}
+
+	script := filepath.Join(outDir, "replay.sh")
+	for run := 1; run <= 2; run++ {
+		out, code := h.runReplay(script)
+		if code != 0 {
+			t.Fatalf("dash replay.sh run %d exited %d:\n%s", run, code, out)
+		}
+		h.assertLegacyMatchesPG(ctx)
+	}
+}

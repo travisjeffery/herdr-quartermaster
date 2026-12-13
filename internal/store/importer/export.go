@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -222,7 +223,6 @@ type exportImportRunMeta struct {
 type exportNoteEntry struct {
 	Note           store.TaskNote
 	Digest         string
-	Occurrence     int
 	AllowTextMatch bool
 }
 
@@ -258,6 +258,20 @@ func readExportBaseline(ctx context.Context, opts ExportOptions) (*BeadsData, er
 	return &data, nil
 }
 
+func readFileHeader(path string, maxBytes int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, maxBytes)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
 func resolveLegacyBDBin(explicit string) string {
 	if explicit = strings.TrimSpace(explicit); explicit != "" {
 		return explicit
@@ -271,11 +285,7 @@ func resolveLegacyBDBin(explicit string) string {
 		if err != nil || fi.IsDir() || fi.Mode()&0o111 == 0 {
 			continue
 		}
-		if head, err := os.ReadFile(cand); err == nil {
-			sample := head
-			if len(sample) > 4096 {
-				sample = sample[:4096]
-			}
+		if sample, err := readFileHeader(cand, 4096); err == nil {
 			if bytes.Contains(sample, []byte("quartermaster shim")) {
 				continue
 			}
@@ -418,7 +428,7 @@ func loadExportSnapshotTx(
 	}
 
 	if len(snap.ClosedIDs) > 0 {
-		manifest, err := loadClosedTaskManifestTx(ctx, tx, snap.Tasks, snap.ClosedIDs, baseTasks, baseline != nil)
+		manifest, err := loadClosedTaskManifestTx(ctx, tx, snap.Tasks, snap.ClosedIDs, baseTasks, baseline != nil, importMeta)
 		if err != nil {
 			return exportSnapshot{}, err
 		}
@@ -437,12 +447,17 @@ func loadExportSnapshotTx(
 }
 
 func shouldIncludeClosedForRemovalTx(ctx context.Context, tx pgx.Tx, cutoff *time.Time, importMeta exportImportRunMeta) (bool, error) {
-	if cutoff == nil || !importMeta.HasRun {
+	if cutoff == nil || !importMeta.HasRun || importMeta.CompletedAt.IsZero() {
 		return false, nil
 	}
+	// Always compare surviving pre-import rows against the timestamp at which
+	// importMeta.TableCounts was captured (CompletedAt + 1µs), never against a
+	// later --since flag, so post-cutover additions before --since cannot mask
+	// deleted pre-import rows on closed tasks.
+	importCutoff := normTime(importMeta.CompletedAt).Add(time.Microsecond)
 	if baseLbls, ok := importMeta.TableCounts["task_labels"]; ok && baseLbls > 0 {
 		var surviving int
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM qm_core.task_labels WHERE created_at < $1`, *cutoff).Scan(&surviving); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM qm_core.task_labels WHERE created_at < $1`, importCutoff).Scan(&surviving); err != nil {
 			return false, fmt.Errorf("count pre-cutover task_labels: %w", err)
 		}
 		if surviving < baseLbls {
@@ -451,7 +466,7 @@ func shouldIncludeClosedForRemovalTx(ctx context.Context, tx pgx.Tx, cutoff *tim
 	}
 	if baseDeps, ok := importMeta.TableCounts["task_dependencies"]; ok && baseDeps > 0 {
 		var surviving int
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM qm_core.task_dependencies WHERE created_at < $1`, *cutoff).Scan(&surviving); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM qm_core.task_dependencies WHERE created_at < $1`, importCutoff).Scan(&surviving); err != nil {
 			return false, fmt.Errorf("count pre-cutover task_dependencies: %w", err)
 		}
 		if surviving < baseDeps {
@@ -674,7 +689,6 @@ func loadExportNotesTx(
 	defer nrows.Close()
 
 	var selectedNotes []store.TaskNote
-	noteTaskSet := map[string]bool{}
 	for nrows.Next() {
 		var n store.TaskNote
 		if err := nrows.Scan(&n.ID, &n.TaskID, &n.Seq, &n.Actor, &n.Body, &n.CreatedAt); err != nil {
@@ -682,53 +696,29 @@ func loadExportNotesTx(
 		}
 		n.CreatedAt = normTime(n.CreatedAt)
 		selectedNotes = append(selectedNotes, n)
-		noteTaskSet[n.TaskID] = true
 	}
 	if err := nrows.Err(); err != nil {
 		return fmt.Errorf("iterate export notes: %w", err)
 	}
 
-	noteOcc := map[string]map[int]int{}
-	if len(noteTaskSet) > 0 {
-		noteTaskIDs := slices.Sorted(maps.Keys(noteTaskSet))
-		arows, err := tx.Query(ctx, `
-			SELECT task_id, seq, body
-			FROM qm_core.task_notes
-			WHERE task_id = ANY($1)
-			ORDER BY task_id ASC, seq ASC`, noteTaskIDs)
-		if err != nil {
-			return fmt.Errorf("query note occurrence index: %w", err)
-		}
-		bodyCounts := map[string]map[string]int{}
-		for arows.Next() {
-			var tid, body string
-			var seq int
-			if err := arows.Scan(&tid, &seq, &body); err != nil {
-				arows.Close()
-				return fmt.Errorf("scan note occurrence: %w", err)
-			}
-			if bodyCounts[tid] == nil {
-				bodyCounts[tid] = map[string]int{}
-			}
-			bodyCounts[tid][body]++
-			if noteOcc[tid] == nil {
-				noteOcc[tid] = map[int]int{}
-			}
-			noteOcc[tid][seq] = bodyCounts[tid][body]
-		}
-		arows.Close()
-		if err := arows.Err(); err != nil {
-			return fmt.Errorf("iterate note occurrence index: %w", err)
-		}
-	}
-
+	// Track contiguous seq=1..K prefixes per task so pre-cutover prefix text
+	// matching only runs when exported notes start at the beginning of a task's
+	// legacy notes field.
+	nextExpectedSeq := map[string]int{}
 	for _, n := range selectedNotes {
-		occ := 1
-		if bySeq := noteOcc[n.TaskID]; bySeq != nil && bySeq[n.Seq] > 0 {
-			occ = bySeq[n.Seq]
+		exp := nextExpectedSeq[n.TaskID]
+		if exp == 0 {
+			exp = 1
 		}
+		contiguousFromStart := n.Seq == exp
+		if contiguousFromStart {
+			nextExpectedSeq[n.TaskID] = exp + 1
+		} else {
+			nextExpectedSeq[n.TaskID] = -1
+		}
+
 		allowTextMatch := false
-		if !newTaskIDs[n.TaskID] {
+		if contiguousFromStart && !newTaskIDs[n.TaskID] {
 			if allMode || cutoff == nil {
 				if !importMeta.HasRun || importMeta.CompletedAt.IsZero() || !n.CreatedAt.After(importMeta.CompletedAt) {
 					allowTextMatch = true
@@ -740,7 +730,6 @@ func loadExportNotesTx(
 		snap.Notes = append(snap.Notes, exportNoteEntry{
 			Note:           n,
 			Digest:         noteReplayDigest(n.TaskID, n.Seq, n.Body),
-			Occurrence:     occ,
 			AllowTextMatch: allowTextMatch,
 		})
 	}
@@ -817,6 +806,7 @@ func loadClosedTaskManifestTx(
 	closedIDs []string,
 	baseTasks map[string]store.Task,
 	hasBaseline bool,
+	importMeta exportImportRunMeta,
 ) ([]ExportedClosedTask, error) {
 	type proofMeta struct {
 		closeMode      string
@@ -862,7 +852,9 @@ func loadClosedTaskManifestTx(
 		pm := proofs[id+"#"+strconv.Itoa(t.Incarnation)]
 		alreadyClosed := false
 		if hasBaseline {
-			if bt, ok := baseTasks[id]; ok && bt.Status == store.StatusClosed {
+			if bt, ok := baseTasks[id]; ok && bt.Status == store.StatusClosed &&
+				bt.CloseReason == t.CloseReason &&
+				(!importMeta.HasRun || importMeta.CompletedAt.IsZero() || t.ClosedAt == nil || !t.ClosedAt.After(importMeta.CompletedAt)) {
 				alreadyClosed = true
 			}
 		}
@@ -923,10 +915,29 @@ func canonicalDepEdgesEqual(parentA string, depsA []store.Dependency, parentB st
 	return slices.Equal(desiredDepPairs(parentA, depsA), desiredDepPairs(parentB, depsB))
 }
 
-func desiredDepPairs(parent string, deps []store.Dependency) []string {
-	seen := make(map[string]struct{}, len(deps)+1)
+func depTypePriority(depType string) int {
+	switch depType {
+	case store.DepParentChild:
+		return 0
+	case store.DepBlocks, "":
+		return 1
+	case store.DepRelated:
+		return 2
+	case store.DepDiscoveredFrom:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// resolveLegacyReplayDeps selects at most one edge per DependsOn target for
+// legacy bd (which enforces unique (issue_id, depends_on_id)) in priority order
+// parent-child > blocks > related > discovered-from, returning any dropped
+// secondary edge types so replay.sh can record a visible warning comment.
+func resolveLegacyReplayDeps(parent string, deps []store.Dependency) (kept []store.Dependency, dropped []store.Dependency) {
+	byTarget := map[string]store.Dependency{}
 	if parent != "" {
-		seen[store.DepParentChild+":"+parent] = struct{}{}
+		byTarget[parent] = store.Dependency{DependsOn: parent, Type: store.DepParentChild}
 	}
 	for _, d := range deps {
 		if d.DependsOn == "" {
@@ -936,11 +947,36 @@ func desiredDepPairs(parent string, deps []store.Dependency) []string {
 		if dt == "" {
 			dt = store.DepBlocks
 		}
-		seen[dt+":"+d.DependsOn] = struct{}{}
+		cand := store.Dependency{DependsOn: d.DependsOn, Type: dt, IsExternal: d.IsExternal}
+		prev, exists := byTarget[cand.DependsOn]
+		if !exists {
+			byTarget[cand.DependsOn] = cand
+			continue
+		}
+		if prev.Type == cand.Type {
+			continue
+		}
+		if depTypePriority(cand.Type) < depTypePriority(prev.Type) {
+			dropped = append(dropped, prev)
+			byTarget[cand.DependsOn] = cand
+		} else {
+			dropped = append(dropped, cand)
+		}
 	}
-	pairs := make([]string, 0, len(seen))
-	for k := range seen {
-		pairs = append(pairs, k)
+	kept = make([]store.Dependency, 0, len(byTarget))
+	for _, d := range byTarget {
+		kept = append(kept, d)
+	}
+	sortDeps(kept)
+	sortDeps(dropped)
+	return kept, dropped
+}
+
+func desiredDepPairs(parent string, deps []store.Dependency) []string {
+	kept, _ := resolveLegacyReplayDeps(parent, deps)
+	pairs := make([]string, 0, len(kept))
+	for _, d := range kept {
+		pairs = append(pairs, d.Type+":"+d.DependsOn)
 	}
 	sort.Strings(pairs)
 	return pairs
@@ -1027,23 +1063,28 @@ func writeReplayTasksSection(b *strings.Builder, orderedTasks []ExportedTask) {
 			deferVal = t.DeferUntil.UTC().Format(time.RFC3339)
 		}
 
-		upd := []string{"bd", "update", t.ID, "--force", "--title", t.Title, "-p", strconv.Itoa(t.Priority), "-t", t.Type}
+		// Use --flag=value form for user-controlled strings so leading-dash
+		// values (e.g. "-urgent", "--help", "-d") are never parsed as flags.
+		upd := []string{
+			"bd", "update", t.ID, "--force",
+			"--title=" + t.Title, "-p", strconv.Itoa(t.Priority), "-t", t.Type,
+		}
 		if t.Status != store.StatusClosed {
 			upd = append(upd, "--status", t.Status)
 		}
 		upd = append(upd,
-			"--assignee", t.Assignee,
-			"-d", t.Description,
-			"--design", t.Design,
-			"--acceptance", t.AcceptanceCriteria,
-			"--parent", t.Parent,
-			"--defer", deferVal,
+			"--assignee="+t.Assignee,
+			"--description="+t.Description,
+			"--design="+t.Design,
+			"--acceptance="+t.AcceptanceCriteria,
+			"--parent="+t.Parent,
+			"--defer="+deferVal,
 		)
 		if len(t.Labels) == 0 {
-			upd = append(upd, "--set-labels", "")
+			upd = append(upd, "--set-labels=")
 		} else {
 			for _, lbl := range t.Labels {
-				upd = append(upd, "--set-labels", lbl)
+				upd = append(upd, "--set-labels="+lbl)
 			}
 		}
 
@@ -1053,18 +1094,18 @@ func writeReplayTasksSection(b *strings.Builder, orderedTasks []ExportedTask) {
 		}
 		crt := []string{
 			"bd", "create", "--id", t.ID, "--force", "--no-inherit-labels",
-			"--title", t.Title, "-p", strconv.Itoa(t.Priority), "-t", t.Type,
+			"--title=" + t.Title, "-p", strconv.Itoa(t.Priority), "-t", t.Type,
 			"--status", createStatus,
-			"--assignee", t.Assignee,
-			"-d", t.Description,
-			"--design", t.Design,
-			"--acceptance", t.AcceptanceCriteria,
+			"--assignee=" + t.Assignee,
+			"--description=" + t.Description,
+			"--design=" + t.Design,
+			"--acceptance=" + t.AcceptanceCriteria,
 		}
 		if deferVal != "" {
-			crt = append(crt, "--defer", deferVal)
+			crt = append(crt, "--defer="+deferVal)
 		}
 		if t.Parent != "" {
-			crt = append(crt, "--deps", store.DepParentChild+":"+t.Parent)
+			crt = append(crt, "--deps="+store.DepParentChild+":"+t.Parent)
 		}
 
 		depRemoveArgs := append([]string{"qm_reconcile_deps_remove", t.ID}, desiredDepPairs(t.Parent, t.Dependencies)...)
@@ -1075,7 +1116,7 @@ func writeReplayTasksSection(b *strings.Builder, orderedTasks []ExportedTask) {
 		b.WriteString("else\n")
 		b.WriteString("  " + joinShellCmd(crt) + "\n")
 		for _, lbl := range t.Labels {
-			b.WriteString("  " + joinShellCmd([]string{"bd", "label", "add", t.ID, lbl}) + "\n")
+			b.WriteString("  " + joinShellCmd([]string{"bd", "label", "add", "--", t.ID, lbl}) + "\n")
 		}
 		b.WriteString("fi\n")
 
@@ -1094,7 +1135,12 @@ func writeReplayTasksSection(b *strings.Builder, orderedTasks []ExportedTask) {
 	// in the export exists so forward references never fail under set -e.
 	var depLines []string
 	for _, t := range orderedTasks {
-		for _, dep := range t.Dependencies {
+		kept, dropped := resolveLegacyReplayDeps(t.Parent, t.Dependencies)
+		for _, d := range dropped {
+			depLines = append(depLines, fmt.Sprintf("# WARNING: legacy bd allows one edge per pair; dropped lower-priority dependency %s -> %s (%s) in replay.sh (preserved in tasks.jsonl).",
+				sanitizeCommentText(t.ID), sanitizeCommentText(d.DependsOn), sanitizeCommentText(d.Type)))
+		}
+		for _, dep := range kept {
 			if !dep.IsExternal && dep.Type == store.DepParentChild && dep.DependsOn == t.Parent && t.Parent != "" {
 				continue
 			}
@@ -1124,15 +1170,20 @@ func writeReplayNotesSection(b *strings.Builder, notes []exportNoteEntry) {
 		if ne.AllowTextMatch {
 			allowFlag = "1"
 		}
-		checkArgs := []string{"qm_has_note", ne.Note.TaskID, ne.Digest, allowFlag, strconv.Itoa(ne.Occurrence), ne.Note.Body}
-		noteArgs := []string{"bd", "note", ne.Note.TaskID, "--", ne.Note.Body}
+		checkArgs := []string{"qm_has_note", ne.Note.TaskID, ne.Digest, allowFlag, ne.Note.Body}
 		markArgs := []string{"qm_mark_note", ne.Note.TaskID, ne.Digest}
 		b.WriteString("if ! " + joinShellCmd(checkArgs) + "; then\n")
-		b.WriteString("  " + joinShellCmd(noteArgs) + "\n")
+		if strings.TrimSpace(ne.Note.Body) == "" {
+			b.WriteString("  " + joinShellCmd([]string{"qm_append_blank_note", ne.Note.TaskID, ne.Note.Body}) + "\n")
+		} else {
+			b.WriteString("  if ! " + joinShellCmd([]string{"qm_flush_leading_blanks_with_note", ne.Note.TaskID, ne.Note.Body}) + "; then\n")
+			b.WriteString("    " + joinShellCmd([]string{"bd", "note", ne.Note.TaskID, "--", ne.Note.Body}) + "\n")
+			b.WriteString("  fi\n")
+		}
 		b.WriteString("  " + joinShellCmd(markArgs) + "\n")
 		b.WriteString("fi\n")
 	}
-	b.WriteByte('\n')
+	b.WriteString("qm_flush_leading_blanks_tail\n\n")
 }
 
 func writeReplayMemoriesSection(b *strings.Builder, snap exportSnapshot) {
@@ -1173,7 +1224,7 @@ func writeReplayClosuresSection(b *strings.Builder, closedManifest []ExportedClo
 		}) + "\n")
 	}
 	b.WriteString(`if [[ "${#QM_UNREPLAYED_CLOSES[@]}" -gt 0 ]]; then
-  echo "FAIL-CLOSED: ${#QM_UNREPLAYED_CLOSES[@]} task(s) are closed in PostgreSQL but remain open in legacy Beads:" >&2
+  echo "FAIL-CLOSED: ${#QM_UNREPLAYED_CLOSES[@]} task(s) are closed in PostgreSQL but require guarded closure in legacy Beads:" >&2
   for item in "${QM_UNREPLAYED_CLOSES[@]}"; do
     echo "  - $item" >&2
   done
@@ -1293,12 +1344,13 @@ for d in deps:
 
 qm_reconcile_deps_remove() {
   local id="$1"; shift
-  local raw dep_cnt unres_cnt shown_cnt cur_type cur_target desired found
+  local raw dep_state dep_lines dep_cnt unres_cnt shown_cnt cur_type cur_target desired found
   if [[ "$QM_LAST_SHOW_HAS_JSON" -eq 0 ]]; then
     return 0
   fi
   qm_require_json_tool
-  IFS=$'\t' read -r dep_cnt unres_cnt shown_cnt < <(qm_json_task_dep_state "$QM_LAST_SHOW_JSON")
+  dep_state="$(qm_json_task_dep_state "$QM_LAST_SHOW_JSON")"
+  IFS=$'\t' read -r dep_cnt unres_cnt shown_cnt <<< "$dep_state"
   if [[ "$dep_cnt" -eq 0 && "$unres_cnt" -eq 0 && "$shown_cnt" -eq 0 ]]; then
     return 0
   fi
@@ -1307,6 +1359,7 @@ qm_reconcile_deps_remove() {
   else
     raw="$QM_LAST_SHOW_JSON"
   fi
+  dep_lines="$(qm_json_task_deps "$raw")"
   while IFS=$'\t' read -r cur_type cur_target; do
     [[ -z "$cur_target" ]] && continue
     found=0
@@ -1321,16 +1374,20 @@ qm_reconcile_deps_remove() {
     if [[ "$found" -eq 0 ]]; then
       bd dep remove "$id" "$cur_target"
     fi
-  done < <(qm_json_task_deps "$raw")
+  done <<< "$dep_lines"
 }
 
 `)
 	}
 	if needNotes {
 		b.WriteString(`QM_NOTE_CACHE_ID=""
-QM_NOTE_CACHE_JSON=""
-QM_NOTE_CACHE_META=""
 QM_NOTE_CACHE_HAS_JSON=0
+QM_NOTE_CACHE_META=""
+QM_NOTE_CACHE_INIT_NOTES=""
+QM_NOTE_PREFIX_POS=0
+QM_NOTE_PREFIX_ACTIVE=0
+QM_NOTE_LEADING_BLANKS_ID=""
+QM_NOTE_LEADING_BLANKS=0
 
 qm_json_task_replay_notes() {
   if command -v jq >/dev/null 2>&1; then
@@ -1343,65 +1400,141 @@ print(meta.get("qm_replay_notes") or "")'
   fi
 }
 
-qm_json_task_has_note_text() {
+qm_json_task_notes_sentinel() {
   if command -v jq >/dev/null 2>&1; then
-    printf '%s' "$1" | jq -e --argjson occ "$2" --arg body "$3" '
-      (if type == "array" and length > 0 then (.[0].notes // "") else "" end) as $n |
-      if ($n == "" or $body == "") then false
-      else
-        ($n | split("\n")) as $nl |
-        ($body | split("\n")) as $bl |
-        ($bl | length) as $blen |
-        ({i: 0, c: 0} | until(.i + $blen > ($nl | length);
-          if $nl[.i:.i+$blen] == $bl then .c += 1 | .i += $blen else .i += 1 end
-        ) | .c >= $occ)
-      end' >/dev/null
+    printf '%s' "$1" | jq -j 'if type == "array" and length > 0 then ((.[0].notes // "") + "X") else "X" end'
   else
     printf '%s' "$1" | python3 -c 'import json,sys
-occ = int(sys.argv[1])
-body = sys.argv[2]
 data = json.loads(sys.stdin.read() or "[]") or []
 notes = (data[0].get("notes") or "") if isinstance(data, list) and data else ""
-if not notes or not body:
+sys.stdout.write(notes + "X")'
+  fi
+}
+
+qm_json_note_prefix_match() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -rn --arg notes "$1" --argjson pos "$2" --arg body "$3" '
+      if $notes == "" then halt_error(1)
+      else
+        ($notes | split("\n")) as $nl |
+        (if $body == "" then [""] else ($body | split("\n")) end) as $bl |
+        ($bl | length) as $blen |
+        if ($pos + $blen <= ($nl | length)) and ($nl[$pos:$pos+$blen] == $bl) then
+          ($pos + $blen)
+        else
+          halt_error(1)
+        end
+      end'
+  else
+    python3 -c 'import sys
+notes = sys.argv[1]
+pos = int(sys.argv[2])
+body = sys.argv[3]
+if notes == "":
     sys.exit(1)
 nl = notes.split("\n")
 bl = body.split("\n")
 blen = len(bl)
-i = 0
-c = 0
-while i + blen <= len(nl):
-    if nl[i:i+blen] == bl:
-        c += 1
-        i += blen
-    else:
-        i += 1
-sys.exit(0 if c >= occ else 1)' "$2" "$3"
+if pos + blen <= len(nl) and nl[pos:pos+blen] == bl:
+    print(pos + blen)
+    sys.exit(0)
+sys.exit(1)' "$1" "$2" "$3"
   fi
 }
 
-qm_load_note_cache() {
-  local id="$1" need_json="${2:-0}" json
-  if [[ "$QM_NOTE_CACHE_ID" == "$id" ]]; then
-    if [[ "$need_json" == "0" || "$QM_NOTE_CACHE_HAS_JSON" -eq 0 || -n "$QM_NOTE_CACHE_JSON" ]]; then
-      return 0
-    fi
+qm_flush_leading_blanks_tail() {
+  local id="$QM_NOTE_LEADING_BLANKS_ID" n="$QM_NOTE_LEADING_BLANKS" pad="" i
+  if [[ "$n" -le 0 || -z "$id" ]]; then
+    QM_NOTE_LEADING_BLANKS_ID=""
+    QM_NOTE_LEADING_BLANKS=0
+    return 0
   fi
+  QM_NOTE_LEADING_BLANKS_ID=""
+  QM_NOTE_LEADING_BLANKS=0
+  if [[ "$n" -ge 2 ]]; then
+    for ((i = 1; i < n; i++)); do
+      pad+=$'\n'
+    done
+    bd update "$id" --force "--notes=${pad}" >/dev/null
+  fi
+}
+
+qm_flush_leading_blanks_with_note() {
+  local id="$1" body="$2" n="$QM_NOTE_LEADING_BLANKS" pad="" i
+  if [[ "$QM_NOTE_LEADING_BLANKS_ID" != "$id" || "$n" -le 0 ]]; then
+    return 1
+  fi
+  QM_NOTE_LEADING_BLANKS_ID=""
+  QM_NOTE_LEADING_BLANKS=0
+  for ((i = 0; i < n; i++)); do
+    pad+=$'\n'
+  done
+  bd update "$id" --force "--notes=${pad}${body}" >/dev/null
+  return 0
+}
+
+qm_append_blank_note() {
+  local id="$1" body="$2" json raw cur pad="" i
+  if [[ "$QM_NOTE_CACHE_HAS_JSON" -eq 0 ]]; then
+    return 0
+  fi
+  if ! json="$(qm_show_json "$id")"; then
+    return 0
+  fi
+  qm_require_json_tool
+  raw="$(qm_json_task_notes_sentinel "$json")"
+  cur="${raw%X}"
+  if [[ -n "$cur" ]]; then
+    bd update "$id" --force "--notes=${cur}"$'\n'"${body}" >/dev/null
+    return 0
+  fi
+  if [[ -n "$body" ]]; then
+    if [[ "$QM_NOTE_LEADING_BLANKS_ID" == "$id" && "$QM_NOTE_LEADING_BLANKS" -gt 0 ]]; then
+      for ((i = 0; i < QM_NOTE_LEADING_BLANKS; i++)); do
+        pad+=$'\n'
+      done
+      QM_NOTE_LEADING_BLANKS_ID=""
+      QM_NOTE_LEADING_BLANKS=0
+    fi
+    bd update "$id" --force "--notes=${pad}${body}" >/dev/null
+    return 0
+  fi
+  if [[ "$QM_NOTE_LEADING_BLANKS_ID" != "$id" ]]; then
+    qm_flush_leading_blanks_tail
+    QM_NOTE_LEADING_BLANKS_ID="$id"
+    QM_NOTE_LEADING_BLANKS=0
+  fi
+  QM_NOTE_LEADING_BLANKS=$((QM_NOTE_LEADING_BLANKS + 1))
+}
+
+qm_load_note_cache() {
+  local id="$1" json raw
+  if [[ "$QM_NOTE_CACHE_ID" == "$id" ]]; then
+    return 0
+  fi
+  qm_flush_leading_blanks_tail
   QM_NOTE_CACHE_ID="$id"
+  QM_NOTE_PREFIX_POS=0
+  QM_NOTE_PREFIX_ACTIVE=0
   if json="$(qm_show_json "$id")"; then
     qm_require_json_tool
     QM_NOTE_CACHE_HAS_JSON=1
-    QM_NOTE_CACHE_JSON="$json"
     QM_NOTE_CACHE_META="$(qm_json_task_replay_notes "$json")"
+    raw="$(qm_json_task_notes_sentinel "$json")"
+    QM_NOTE_CACHE_INIT_NOTES="${raw%X}"
+    if [[ -n "$QM_NOTE_CACHE_INIT_NOTES" ]]; then
+      QM_NOTE_PREFIX_ACTIVE=1
+    fi
   else
     QM_NOTE_CACHE_HAS_JSON=0
-    QM_NOTE_CACHE_JSON=""
     QM_NOTE_CACHE_META=""
+    QM_NOTE_CACHE_INIT_NOTES=""
   fi
 }
 
 qm_mark_note() {
   local id="$1" digest="$2" next
-  qm_load_note_cache "$id" 0
+  qm_load_note_cache "$id"
   if [[ "$QM_NOTE_CACHE_HAS_JSON" -eq 0 ]]; then
     return 0
   fi
@@ -1415,21 +1548,31 @@ qm_mark_note() {
   fi
   bd update "$id" --force --set-metadata "qm_replay_notes=${next}" >/dev/null
   QM_NOTE_CACHE_META="$next"
-  QM_NOTE_CACHE_JSON=""
 }
 
 qm_has_note() {
-  local id="$1" digest="$2" allow_text="$3" occ="$4" body="$5"
-  qm_load_note_cache "$id" "$allow_text"
+  local id="$1" digest="$2" allow_text="$3" body="$4" next_pos
+  qm_load_note_cache "$id"
   if [[ "$QM_NOTE_CACHE_HAS_JSON" -eq 0 ]]; then
     return 1
   fi
   if [[ ",${QM_NOTE_CACHE_META}," == *",${digest},"* ]]; then
+    if [[ "$QM_NOTE_PREFIX_ACTIVE" -eq 1 ]]; then
+      if next_pos="$(qm_json_note_prefix_match "$QM_NOTE_CACHE_INIT_NOTES" "$QM_NOTE_PREFIX_POS" "$body" 2>/dev/null)"; then
+        QM_NOTE_PREFIX_POS="$next_pos"
+      else
+        QM_NOTE_PREFIX_ACTIVE=0
+      fi
+    fi
     return 0
   fi
-  if [[ "$allow_text" == "1" ]] && qm_json_task_has_note_text "$QM_NOTE_CACHE_JSON" "$occ" "$body"; then
-    qm_mark_note "$id" "$digest"
-    return 0
+  if [[ "$allow_text" == "1" && "$QM_NOTE_PREFIX_ACTIVE" -eq 1 ]]; then
+    if next_pos="$(qm_json_note_prefix_match "$QM_NOTE_CACHE_INIT_NOTES" "$QM_NOTE_PREFIX_POS" "$body" 2>/dev/null)"; then
+      QM_NOTE_PREFIX_POS="$next_pos"
+      qm_mark_note "$id" "$digest"
+      return 0
+    fi
+    QM_NOTE_PREFIX_ACTIVE=0
   fi
   return 1
 }
@@ -1455,21 +1598,23 @@ elif isinstance(data, list):
 }
 
 qm_forget_memory() {
-  local target="$1" raw k
+  local target="$1" raw mem_keys k
   qm_require_json_tool
   raw="$(bd memories --json)"
+  mem_keys="$(qm_json_memory_keys "$raw")"
   while IFS= read -r k; do
     if [[ "$k" == "$target" ]]; then
       bd forget -- "$target"
       return 0
     fi
-  done < <(qm_json_memory_keys "$raw")
+  done <<< "$mem_keys"
 }
 
 qm_reconcile_memories() {
-  local raw k live found
+  local raw mem_keys k live found
   qm_require_json_tool
   raw="$(bd memories --json)"
+  mem_keys="$(qm_json_memory_keys "$raw")"
   while IFS= read -r k; do
     [[ -z "$k" ]] && continue
     found=0
@@ -1484,7 +1629,7 @@ qm_reconcile_memories() {
     if [[ "$found" -eq 0 ]]; then
       bd forget -- "$k"
     fi
-  done < <(qm_json_memory_keys "$raw")
+  done <<< "$mem_keys"
 }
 
 `)
@@ -1502,14 +1647,34 @@ print((data[0].get("status") or "") if isinstance(data, list) and data else "")'
   fi
 }
 
+qm_json_task_close_reason_sentinel() {
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$1" | jq -j 'if type == "array" and length > 0 then ((.[0].close_reason // "") + "X") else "X" end'
+  else
+    printf '%s' "$1" | python3 -c 'import json,sys
+data = json.loads(sys.stdin.read() or "[]") or []
+reason = (data[0].get("close_reason") or "") if isinstance(data, list) and data else ""
+sys.stdout.write(reason + "X")'
+  fi
+}
+
 qm_reconcile_close() {
   local id="$1" reason="$2" closed_at="$3" admissions="$4"
-  local json cur_status
+  local json cur_status raw_reason cur_reason reason_matches=0
+  cur_status=""
+  cur_reason=""
   if json="$(qm_show_json "$id")"; then
     qm_require_json_tool
     cur_status="$(qm_json_task_status "$json")"
+    raw_reason="$(qm_json_task_close_reason_sentinel "$json")"
+    cur_reason="${raw_reason%X}"
     if [[ "$cur_status" == "closed" ]]; then
-      return 0
+      if [[ "$cur_reason" == "$reason" ]] || [[ -z "$reason" && "$cur_reason" == "Closed" ]]; then
+        reason_matches=1
+      fi
+      if [[ "$reason_matches" -eq 1 ]]; then
+        return 0
+      fi
     fi
   fi
   if [[ "${QM_REPLAY_APPLY_CLOSES:-0}" == "1" ]]; then
@@ -1518,13 +1683,17 @@ qm_reconcile_close() {
       QM_UNREPLAYED_CLOSES+=("$id (missing close_admissions; closed_at=$closed_at)")
       return 0
     fi
+    if [[ "$cur_status" == "closed" ]]; then
+      # Reopen first so bd close updates close_reason instead of retaining the stale reason.
+      bd update "$id" --force --status open >/dev/null
+    fi
     if [[ -n "$reason" ]]; then
-      bd --quiet close "$id" --force --reason "$reason"
+      bd --quiet close "$id" --force "--reason=${reason}"
     else
       bd --quiet close "$id" --force
     fi
   else
-    QM_UNREPLAYED_CLOSES+=("$id (closed_at=$closed_at, close_admissions=$admissions, reason=$reason)")
+    QM_UNREPLAYED_CLOSES+=("$id (legacy_status=${cur_status:-unknown}, legacy_reason=${cur_reason}, closed_at=$closed_at, close_admissions=$admissions, reason=$reason)")
   fi
 }
 
