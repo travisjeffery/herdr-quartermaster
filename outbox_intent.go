@@ -12,9 +12,11 @@ import (
 	"time"
 )
 
-// Desk and digest deliveries reach sinks that offer no idempotency key and
+// Desk and most digest deliveries reach sinks that offer no idempotency key and
 // no receipt to read back: the coordinator's stdout, a desktop notification,
-// a Slack webhook or chat.postMessage. Delivering first and recording the
+// or a Slack incoming webhook. Slack bot-token chat.postMessage deliveries are
+// qualified via message metadata and conversations.history read-back
+// (outbox_slack_receipts.go). Delivering first and recording the
 // ledger after left a window: a process that died between the two delivered
 // the same item again on the next pass. Recording after cannot close that
 // window and recording before cannot tell a delivery that happened from one
@@ -64,6 +66,16 @@ const (
 
 	outboxEffectIDVersion = "outbox-effect/v1"
 
+	// outboxIntentDispatched is the default/legacy DayCount for an intent row:
+	// the delivery may already have been dispatched on the wire, so an absent
+	// receipt from a receiver that does not deduplicate late arrivals stays
+	// held.
+	outboxIntentDispatched = 1
+	// outboxIntentStaged marks an intent committed by a pass with PreSendFence
+	// enabled before it crosses the pre-send dispatch gate. Deleting a staged
+	// intent under the ledger lock fences any paused sender from sending.
+	outboxIntentStaged = 2
+
 	// journalOutbox records an operator reconciliation of a held delivery.
 	journalOutbox = "outbox"
 )
@@ -92,6 +104,9 @@ var (
 	// may or may not have the payload (a timeout after sending, a partial
 	// multi-target delivery). The pass's intents stay held.
 	errOutboxDeliveryUnknown = errors.New("outbox delivery outcome unknown")
+	// errOutboxIntentFenced means a staged intent was removed or changed before
+	// this pass crossed the pre-send dispatch gate, so nothing was sent.
+	errOutboxIntentFenced = errors.New("outbox delivery intent was fenced before send")
 
 	// outboxWallNow returns the current wall clock at classify and commit time.
 	// Tests may override it to simulate host clock steps without touching the
@@ -137,6 +152,9 @@ type OutboxIntent struct {
 	Status      string    `json:"status"`
 	ContentHash string    `json:"content_hash"`
 	RecordedAt  time.Time `json:"recorded_at"`
+	// Staged is true while the intent was committed by a pass with PreSendFence
+	// enabled and has not yet crossed the pre-send dispatch gate.
+	Staged bool `json:"-"`
 	// storedKey carries the exact map key an intent was loaded under (including
 	// any legacy bare item-ID key), so lookups and deletions always address the
 	// stored entry.
@@ -214,12 +232,16 @@ func outboxIntentTime(t time.Time) time.Time { return t.UTC().Truncate(time.Micr
 
 func (in OutboxIntent) entry() OutboxEntry {
 	at := outboxIntentTime(in.RecordedAt)
+	dc := outboxIntentDispatched
+	if in.Staged {
+		dc = outboxIntentStaged
+	}
 	return OutboxEntry{
 		ItemID:             in.ItemID,
 		LastReportedStatus: in.Status,
 		FirstReportedAt:    at,
 		LastReportedAt:     at,
-		DayCount:           1,
+		DayCount:           dc,
 		ContentHash:        in.ContentHash,
 	}
 }
@@ -231,6 +253,7 @@ func outboxIntentFromEntry(surface, key string, e OutboxEntry) OutboxIntent {
 		Status:      e.LastReportedStatus,
 		ContentHash: e.ContentHash,
 		RecordedAt:  outboxIntentTime(e.FirstReportedAt),
+		Staged:      e.DayCount == outboxIntentStaged,
 		storedKey:   key,
 	}
 }
@@ -422,8 +445,8 @@ func outboxHeldWaiting(days int) string {
 }
 
 // outboxDeliveryFaultHook, when set (tests only), runs at each stage of a
-// two-phase delivery: "intent-committed", "delivered", "commit-before-save"
-// and "commit-saved".
+// two-phase delivery: "intent-committed", "send-dispatched" (when PreSendFence
+// is set), "delivered", "commit-before-save" and "commit-saved".
 var outboxDeliveryFaultHook func(stage string)
 
 func outboxFault(stage string) {
@@ -447,6 +470,12 @@ type outboxPass struct {
 	// SeedFrom, when set, is the channel Surface starts from the first time
 	// it is used (seedOutboxChannel); the basis must be seeded the same way.
 	SeedFrom string
+	// PreSendFence commits announced intents in staged state (day_count=2) and
+	// requires an atomic staged->dispatched transition under the ledger lock
+	// immediately before deliver runs. A crash before that transition leaves a
+	// staged intent that receiver reconciliation can safely fence and release
+	// once the receiver confirms the effect is absent.
+	PreSendFence bool
 }
 
 // outboxPassResult is what a pass recorded.
@@ -483,6 +512,9 @@ func (p outboxPass) runEffects(deliver func([]OutboxIntent) error) (outboxPassRe
 		if err != nil {
 			return err
 		}
+		if p.PreSendFence {
+			markIntentsStaged(intents)
+		}
 		res.Intents = intents
 		if len(intents) == 0 && !seeded {
 			return nil
@@ -498,6 +530,9 @@ func (p outboxPass) runEffects(deliver func([]OutboxIntent) error) (outboxPassRe
 		return outboxPassResult{}, err
 	}
 	outboxFault("intent-committed")
+	if err := p.dispatchStagedIntents(res.Intents); err != nil {
+		return res, err
+	}
 	if derr := deliver(slices.Clone(res.Intents)); derr != nil {
 		if errors.Is(derr, errOutboxDeliveryUnknown) {
 			return res, derr
@@ -726,9 +761,12 @@ func seededOutboxView(l OutboxLedger, channel, from string, now time.Time) Outbo
 // reports, for each effect ID it can vouch for, true when it has received
 // that effect, and false only when it has not and would drop a late arrival
 // of the original send (it deduplicates by effect ID, or has fenced the ID).
-// An ID it cannot vouch for is omitted and stays held. A destination without
-// one (the desk view's reader, desktop notifications, Slack) is unqualified:
-// only the operator settles its held deliveries.
+// An ID it cannot vouch for is omitted and stays held (unless the intent is
+// still staged before the pre-send dispatch gate, which applyOutboxReceipts
+// atomically fences under the ledger lock). A destination without one (the
+// desk view's reader, desktop notifications, stdout, Slack incoming webhooks)
+// is unqualified: only the operator settles its held deliveries. Slack bot-
+// token chat.postMessage is qualified via slackOutboxClient.
 type outboxReceiptSource interface {
 	OutboxReceipts(effectIDs []string) (map[string]bool, error)
 }
@@ -787,26 +825,136 @@ func reconcileOutboxReceipts(surface string, src outboxReceiptSource, now time.T
 }
 
 // applyOutboxReceipts settles, in l, each held intent the destination vouched
-// for and that is still the same record.
+// for and that is still the same record. An omitted intent that is still staged
+// (never crossed the pre-send dispatch gate) is released under the ledger lock,
+// which atomically fences any paused original sender from crossing the gate.
 func applyOutboxReceipts(l *OutboxLedger, surface string, held []OutboxIntent, got map[string]bool, now time.Time) (received, released int) {
 	ordered := slices.Clone(held)
 	sortOutboxIntents(ordered)
 	for _, in := range ordered {
 		has, vouched := got[in.EffectID()]
-		if live, ok := outboxIntentRecord(*l, in); !vouched || !ok || !live.sameRecord(in) {
+		live, ok := outboxIntentRecord(*l, in)
+		if !ok || !live.sameRecord(in) {
 			continue
 		}
-		if !has {
-			releaseOutboxForRedelivery(l, in)
+		if !vouched {
+			if !live.Staged {
+				continue
+			}
+			releaseOutboxForRedelivery(l, live)
 			released++
 			continue
 		}
-		deleteOutboxIntent(l, in)
-		clearOlderOutboxIntents(l, surface, in.ItemID, in.RecordedAt, now)
+		if !has {
+			releaseOutboxForRedelivery(l, live)
+			released++
+			continue
+		}
+		deleteOutboxIntent(l, live)
+		clearOlderOutboxIntents(l, surface, live.ItemID, live.RecordedAt, now)
 		received++
-		recordOutboxIntentDelivered(l, in, now)
+		recordOutboxIntentDelivered(l, live, now)
 	}
 	return received, released
+}
+
+func markIntentsStaged(intents []OutboxIntent) {
+	for i := range intents {
+		intents[i].Staged = true
+	}
+}
+
+func (p outboxPass) dispatchStagedIntents(intents []OutboxIntent) error {
+	if !p.PreSendFence || len(intents) == 0 {
+		return nil
+	}
+	if err := markOutboxIntentsDispatched(p.Surface, intents); err != nil {
+		if errors.Is(err, errOutboxDeliveryUnknown) {
+			return err
+		}
+		if rerr := releaseOutboxStagedIntents(p.Surface, intents); rerr != nil {
+			return errors.Join(err, fmt.Errorf("release staged outbox intents (left held): %w", rerr))
+		}
+		return err
+	}
+	for i := range intents {
+		intents[i].Staged = false
+	}
+	outboxFault("send-dispatched")
+	return nil
+}
+
+// markOutboxIntentsDispatched atomically transitions owned staged intents on
+// surface from staged (day_count=2) to dispatched (day_count=1) under the
+// outbox ledger lock. If any intent was already fenced or removed by another
+// pass, it leaves the ledger untouched and returns errOutboxIntentFenced so
+// the caller never sends on the wire.
+func markOutboxIntentsDispatched(surface string, owned []OutboxIntent) error {
+	if len(owned) == 0 {
+		return nil
+	}
+	return withOutboxLedgerLock(func() error {
+		l, err := loadOutboxLedger()
+		if err != nil {
+			return fmt.Errorf("load outbox ledger before dispatch: %w", err)
+		}
+		l.normalize()
+		var fenced bool
+		live := make([]OutboxIntent, 0, len(owned))
+		for _, in := range owned {
+			in.Surface = surface
+			cur, ok := outboxIntentRecord(l, in)
+			if !ok || !cur.sameRecord(in) {
+				fenced = true
+				continue
+			}
+			if !cur.Staged {
+				return outboxDeliveryUnknown(fmt.Errorf("%w: intent already dispatched", errOutboxIntentFenced))
+			}
+			live = append(live, cur)
+		}
+		if fenced {
+			return errOutboxIntentFenced
+		}
+		now := outboxIntentTime(outboxWallNow())
+		for _, cur := range live {
+			cur.Staged = false
+			putOutboxIntent(&l, cur, now)
+		}
+		if err := saveOutboxLedgerLocked(l); err != nil {
+			return fmt.Errorf("save dispatched outbox intents: %w", err)
+		}
+		return nil
+	})
+}
+
+// releaseOutboxStagedIntents drops only intents in owned that are still staged
+// on surface. It never removes an intent that already crossed the dispatch gate.
+func releaseOutboxStagedIntents(surface string, owned []OutboxIntent) error {
+	if len(owned) == 0 {
+		return nil
+	}
+	return withOutboxLedgerLock(func() error {
+		l, err := loadOutboxLedger()
+		if err != nil {
+			return fmt.Errorf("load outbox ledger to release staged intents: %w", err)
+		}
+		l.normalize()
+		removed := 0
+		for _, in := range owned {
+			in.Surface = surface
+			if cur, ok := outboxIntentRecord(l, in); ok && cur.sameRecord(in) && cur.Staged && deleteOutboxIntent(&l, cur) {
+				removed++
+			}
+		}
+		if removed == 0 {
+			return nil
+		}
+		if err := saveOutboxLedgerLocked(l); err != nil {
+			return fmt.Errorf("save outbox ledger after releasing staged intents: %w", err)
+		}
+		return nil
+	})
 }
 
 // recordOutboxIntentDelivered records in's effect as reported on its channel,

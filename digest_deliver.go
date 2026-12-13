@@ -58,8 +58,11 @@ func defaultDeliver() string {
 }
 
 type digestDelivery struct {
-	desktop func(title, body string) error
-	slack   func(msg string) error
+	desktop           func(title, body string) error
+	slack             func(msg string) error
+	slackEffects      func(msg string, effects []OutboxIntent) error
+	slackReceipts     outboxReceiptSource
+	slackPreSendFence bool
 }
 
 // runDigest builds the digest, writes it to digest.md, remembers this run
@@ -68,10 +71,19 @@ type digestDelivery struct {
 // When asJSON is true, the digest sections are written as JSON to stdout
 // without changing digest.md or delivery behavior.
 func runDigest(cfg Config, deliver string, always, asJSON bool, stdout io.Writer) error {
-	return runDigestWith(cfg, liveDigestEnv(cfg), digestDelivery{
-		desktop: notifyDesktop,
-		slack:   func(msg string) error { return sendSlack(msg, os.Getenv, httpPost) },
-	}, deliver, always, asJSON, time.Now(), stdout)
+	return runDigestWith(cfg, liveDigestEnv(cfg), liveDigestDelivery(os.Getenv), deliver, always, asJSON, time.Now(), stdout)
+}
+
+func liveDigestDelivery(getenv func(string) string) digestDelivery {
+	d := digestDelivery{desktop: notifyDesktop}
+	if sc := newSlackOutboxClientFromEnv(getenv); sc != nil {
+		d.slackEffects = sc.PostMessage
+		d.slackReceipts = sc
+		d.slackPreSendFence = true
+		return d
+	}
+	d.slack = func(msg string) error { return sendSlack(msg, getenv, httpPost) }
+	return d
 }
 
 func runDigestWith(cfg Config, env digestEnv, delivery digestDelivery, deliver string, always, asJSON bool, now time.Time, stdout io.Writer) error {
@@ -130,18 +142,45 @@ type digestRun struct {
 
 func (r *digestRun) cursor() string { return r.now.UTC().Format(outboxCursorTimeFormat) }
 
+func (r *digestRun) abortUnreadableLedger(err error) error {
+	r.render = cloneDigest(r.built)
+	r.render.Warnings = append(r.render.Warnings, "outbox ledger: "+err.Error()+"; nothing was sent")
+	if werr := writeAtomic(digestPath(), []byte(renderDigest(r.render))); werr != nil {
+		return errors.Join(fmt.Errorf("%w: outbox ledger: %w", errDigestNotDelivered, err), werr)
+	}
+	return fmt.Errorf("%w: outbox ledger unreadable, so nothing was sent (see %s): %w", errDigestNotDelivered, digestPath(), err)
+}
+
+func (r *digestRun) reconcileSlackReceipts(ledger *OutboxLedger) (reconcileErr, reloadErr error) {
+	if !r.targets["slack"] || r.delivery.slackReceipts == nil {
+		return nil, nil
+	}
+	rec, rel, err := reconcileOutboxReceipts(outboxDigestChannel(OutboxDestSlack), r.delivery.slackReceipts, r.now)
+	if err != nil {
+		return err, nil
+	}
+	if rec+rel == 0 {
+		return nil, nil
+	}
+	reloaded, err := loadOutboxLedger()
+	if err != nil {
+		return nil, err
+	}
+	*ledger = reloaded
+	return nil, nil
+}
+
 // deliver writes digest.md and delivers to every requested destination. With
 // an unreadable outbox ledger it sends nothing: no intent could be recorded,
 // so a send might repeat an earlier one.
 func (r *digestRun) deliver() error {
 	ledger, err := loadOutboxLedger()
 	if err != nil {
-		r.render = cloneDigest(r.built)
-		r.render.Warnings = append(r.render.Warnings, "outbox ledger: "+err.Error()+"; nothing was sent")
-		if werr := writeAtomic(digestPath(), []byte(renderDigest(r.render))); werr != nil {
-			return errors.Join(fmt.Errorf("%w: outbox ledger: %w", errDigestNotDelivered, err), werr)
-		}
-		return fmt.Errorf("%w: outbox ledger unreadable, so nothing was sent (see %s): %w", errDigestNotDelivered, digestPath(), err)
+		return r.abortUnreadableLedger(err)
+	}
+	slackReconcileErr, reloadErr := r.reconcileSlackReceipts(&ledger)
+	if reloadErr != nil {
+		return r.abortUnreadableLedger(reloadErr)
 	}
 	r.render = cloneDigest(r.built)
 	view := digestRenderView(ledger)
@@ -157,7 +196,11 @@ func (r *digestRun) deliver() error {
 		r.deliverTo(OutboxDestDesktop)
 	}
 	if r.targets["slack"] {
-		r.deliverTo(OutboxDestSlack)
+		if slackReconcileErr != nil {
+			r.errs = append(r.errs, OutboxDestSlack+": reconcile receipts: "+slackReconcileErr.Error())
+		} else {
+			r.deliverTo(OutboxDestSlack)
+		}
 	}
 	if len(r.errs) > 0 {
 		return fmt.Errorf("delivery failed: %s", strings.Join(r.errs, "; "))
@@ -204,14 +247,15 @@ func (r *digestRun) deliverOnce(dest string) error {
 	_, err = outboxPass{
 		Surface: ch, Candidates: cands, Cursor: r.cursor(), ReplaceActive: true, Now: r.now,
 		Basis: &view, SeedFrom: OutboxSurfaceDigest,
-	}.run(func() error { return r.send(dest, d) })
+		PreSendFence: dest == OutboxDestSlack && r.delivery.slackPreSendFence,
+	}.runEffects(func(effects []OutboxIntent) error { return r.send(dest, d, effects) })
 	if err == nil {
 		r.sent = append(r.sent, dest)
 	}
 	return err
 }
 
-func (r *digestRun) send(dest string, d Digest) error {
+func (r *digestRun) send(dest string, d Digest, effects []OutboxIntent) error {
 	switch dest {
 	case OutboxDestStdout:
 		out := []byte(renderDigest(d))
@@ -229,7 +273,11 @@ func (r *digestRun) send(dest string, d Digest) error {
 		return r.delivery.desktop(title, body+"\n\nFull digest: "+digestPath())
 	case OutboxDestSlack:
 		title, body := d.summary(10)
-		return r.delivery.slack(title + "\n" + body + "\n\nFull digest: " + digestPath())
+		msg := title + "\n" + body + "\n\nFull digest: " + digestPath()
+		if r.delivery.slackEffects != nil {
+			return r.delivery.slackEffects(msg, effects)
+		}
+		return r.delivery.slack(msg)
 	}
 	return fmt.Errorf("unknown digest destination %q", dest)
 }
@@ -312,26 +360,7 @@ func sendSlack(msg string, getenv func(string) string, post func(url string, hea
 	if token == "" || channel == "" {
 		return fmt.Errorf("set %s, or %s and %s", envSlackWebhook, envSlackToken, envSlackChannel)
 	}
-	body, _ := json.Marshal(map[string]string{"channel": channel, "text": msg})
-	out, err := post("https://slack.com/api/chat.postMessage", http.Header{
-		"Content-Type":  {"application/json; charset=utf-8"},
-		"Authorization": {"Bearer " + token},
-	}, body)
-	if err != nil {
-		return slackPostOutcome(err)
-	}
-	var resp struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(out, &resp); err != nil {
-		// Slack answered 2xx with something unreadable: it may have posted.
-		return outboxDeliveryUnknown(err)
-	}
-	if !resp.OK {
-		return fmt.Errorf("chat.postMessage: %s", resp.Error)
-	}
-	return nil
+	return slackPostMessage(slackAPIBaseURL, token, channel, msg, nil, post)
 }
 
 // slackPostOutcome marks a Slack POST error whose outcome is unknown: a
