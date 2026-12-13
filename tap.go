@@ -651,6 +651,7 @@ type tapServer struct {
 	fullCfg           Config
 	env               promptEnv
 	inbox             *tapInboxEnv
+	deskDial          func() (*DeskDaemonClient, bool)
 	base              string // "http://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
 	boundIP           net.IP
 	secret            []byte
@@ -720,6 +721,17 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/tap-links/", tapDenyFraming(s.handleTapLinks))
 	mux.HandleFunc("/inbox", tapDenyFraming(s.handleInbox))
 	mux.HandleFunc("/inbox.json", tapDenyFraming(s.handleInboxJSON))
+	mux.HandleFunc("/inbox/manifest.webmanifest", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxManifest)))
+	mux.HandleFunc("/inbox/icon.svg", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxIcon)))
+	mux.HandleFunc("/inbox/desk/status", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskStatus)))
+	mux.HandleFunc("/inbox/desk/snapshot", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskSnapshot)))
+	mux.HandleFunc("/inbox/desk/events", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskEvents)))
+	mux.HandleFunc("/inbox/desk/inputs", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskInputs)))
+	mux.HandleFunc("/inbox/desk/messages", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskMessages)))
+	mux.HandleFunc("/inbox/desk/rotate", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskRotate)))
+	mux.HandleFunc("/inbox/desk/ack", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAck)))
+	mux.HandleFunc("/inbox/desk/reconcile", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskReconcile)))
+	mux.HandleFunc("/inbox/desk/", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskNotFound)))
 	mux.HandleFunc("/inbox/plan/", tapDenyFraming(s.handleInboxPlan))
 	mux.HandleFunc("/inbox/distill/", tapDenyFraming(s.handleInboxDistill))
 	mux.HandleFunc("/events", tapDenyFraming(s.handleEvents))
