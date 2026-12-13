@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func attachTypeKeys(m *deskAttachModel, s string) {
@@ -27,16 +28,36 @@ func attachTypeKeys(m *deskAttachModel, s string) {
 }
 
 func TestDeskAttachSplitKeysAndBracketedPaste(t *testing.T) {
-	// Split UTF-8 rune across reads + CSI sequence + Alt-Enter + lone Esc.
+	// Split UTF-8 rune across reads + CSI sequence + Alt-Enter + trailing lone ESC deferred in rest.
 	raw := []byte("a\xe2\x80") // incomplete '…' (E2 80 A6)
 	keys, rest := deskAttachSplitKeys(raw)
 	if !slices.Equal(keys, []string{"a"}) || string(rest) != "\xe2\x80" {
 		t.Fatalf("partial utf8: keys=%q rest=%x", keys, rest)
 	}
 	keys, rest = deskAttachSplitKeys(append(rest, 0xa6, 0x1b, '\r', 0x1b, '[', '5', '~', 0x1b))
-	want := []string{"…", "\x1b\r", "\x1b[5~", "\x1b"}
-	if !slices.Equal(keys, want) || len(rest) != 0 {
+	want := []string{"…", "\x1b\r", "\x1b[5~"}
+	if !slices.Equal(keys, want) || string(rest) != "\x1b" {
 		t.Fatalf("combined split: keys=%q want=%q rest=%q", keys, want, rest)
+	}
+
+	// Trailing lone ESC reassembles with continuation bytes across read boundaries:
+	// split bracketed-paste end (\x1b + [201~), split arrow (\x1b + [A), split Alt+Enter (\x1b + \r).
+	for _, tc := range []struct {
+		cont string
+		want string
+	}{
+		{"[201~", "\x1b[201~"},
+		{"[A", "\x1b[A"},
+		{"\r", "\x1b\r"},
+	} {
+		_, partial := deskAttachSplitKeys([]byte{0x1b})
+		if string(partial) != "\x1b" {
+			t.Fatalf("lone ESC not deferred: %q", partial)
+		}
+		got, rem := deskAttachSplitKeys(append(partial, []byte(tc.cont)...))
+		if !slices.Equal(got, []string{tc.want}) || len(rem) != 0 {
+			t.Fatalf("reassemble ESC+%q: got=%q rem=%q", tc.cont, got, rem)
+		}
 	}
 
 	// Incomplete CSI sequence held in rest until final byte arrives.
@@ -49,6 +70,24 @@ func TestDeskAttachSplitKeysAndBracketedPaste(t *testing.T) {
 		t.Fatalf("completed csi: keys=%q rest=%q", keys, rest)
 	}
 
+	// Unknown Alt+<key> chords stay whole and never detach an idle client or inject stray text.
+	keys, rest = deskAttachSplitKeys([]byte("\x1bb\x1bf\x1b\x7f"))
+	if !slices.Equal(keys, []string{"\x1bb", "\x1bf", "\x1b\x7f"}) || len(rest) != 0 {
+		t.Fatalf("alt chords: keys=%q rest=%q", keys, rest)
+	}
+	mAlt := newDeskAttachModel("tty-alt", false)
+	for _, k := range []string{"\x1bb", "\x1bf"} {
+		mAlt.HandleKey(k)
+		if mAlt.quit || mAlt.draft.Text != "" {
+			t.Fatalf("idle alt chord %q mutated state: quit=%v draft=%q", k, mAlt.quit, mAlt.draft.Text)
+		}
+	}
+	attachTypeKeys(mAlt, "hello world")
+	mAlt.HandleKey("\x1b\x7f")
+	if mAlt.draft.Text != "hello " {
+		t.Fatalf("Alt+Backspace draft = %q, want %q", mAlt.draft.Text, "hello ")
+	}
+
 	// Bracketed paste inserts newlines verbatim instead of submitting.
 	m := newDeskAttachModel("tty-paste", false)
 	for _, k := range []string{"\x1b[200~", "l", "1", "\r", "l", "2", "\x1b[201~"} {
@@ -56,8 +95,24 @@ func TestDeskAttachSplitKeysAndBracketedPaste(t *testing.T) {
 			t.Fatalf("paste key %q triggered action %+v", k, act)
 		}
 	}
-	if m.draft.Text != "l1\nl2" {
-		t.Fatalf("draft after paste = %q, want %q", m.draft.Text, "l1\nl2")
+	if m.draft.Text != "l1\nl2" || m.inPaste {
+		t.Fatalf("draft after paste = %q inPaste=%v", m.draft.Text, m.inPaste)
+	}
+
+	// Ctrl-C is NEVER swallowed by bracketed paste mode (prevents permanent lockout).
+	mLock := newDeskAttachModel("tty-paste-ctrlc", false)
+	mLock.HandleKey("\x1b[200~")
+	mLock.HandleKey("a")
+	if !mLock.inPaste {
+		t.Fatal("expected inPaste=true")
+	}
+	mLock.HandleKey("\x03") // exits paste mode and arms confirmDetach
+	if mLock.inPaste {
+		t.Fatal("Ctrl-C did not exit bracketed paste mode")
+	}
+	mLock.HandleKey("\x03") // second Ctrl-C detaches cleanly
+	if !mLock.quit {
+		t.Fatal("second Ctrl-C did not detach after exiting paste mode")
 	}
 }
 
@@ -1222,5 +1277,289 @@ func TestDeskAttachFDLoopRealDaemonAndCtrlCDetach(t *testing.T) {
 	}
 	if !after.Alive || after.PID != before.PID || after.ChildPID != before.ChildPID || after.SessionID != before.SessionID {
 		t.Fatalf("Ctrl-C detach affected daemon: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestDeskAttachFDLoopSplitPasteAndIdleEscDetach(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	daemonClient, _ := startTestDeskDaemon(t, env.options())
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = inR.Close()
+		_ = inW.Close()
+	}()
+
+	var out syncBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	loopErr := make(chan error, 1)
+	go func() {
+		loopErr <- runDeskAttachFDLoop(ctx, inR, &out, func() (int, int) { return 110, 32 }, deskAttachOpts{
+			ClientID: "tty-splitpaste",
+			Dial:     dialDeskAttachDefault,
+		})
+	}()
+
+	waitDeskCondition(t, "initial live frame rendered", func() bool {
+		return strings.Contains(out.String(), "DESK ATTACH · Live")
+	})
+
+	// Paste an exact 249-byte payload (\x1b[200~ (6) + 249 + \x1b (1) = 256 bytes,
+	// forcing the 256-byte read buffer to split right after the ESC of \x1b[201~).
+	payload249 := "P249-" + strings.Repeat("a", 240) + "-END"
+	if len(payload249) != 249 {
+		t.Fatalf("payload len = %d, want 249", len(payload249))
+	}
+	if _, err := inW.WriteString("\x1b[200~" + payload249 + "\x1b[201~\r"); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "249-byte split paste submitted and replied cleanly", func() bool {
+		msgs := env.promptMessages(t)
+		for _, msg := range msgs {
+			if strings.Contains(msg, payload249) {
+				return !strings.Contains(msg, "[201~")
+			}
+		}
+		return false
+	})
+	waitDeskCondition(t, "249-byte turn completed and idle", func() bool {
+		return strings.Contains(out.String(), "[done]") && strings.Contains(out.String(), "DESK ATTACH · Live")
+	})
+
+	// Also verify a standalone bare Esc (0x1b) disambiguates after deskAttachEscTimeout
+	// and detaches cleanly while leaving the background daemon untouched.
+	before, err := daemonClient.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inW.WriteString("\x1b"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-loopErr:
+		if err != nil {
+			t.Fatalf("runDeskAttachFDLoop returned error on bare Esc detach: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for bare Esc detach")
+	}
+
+	after, err := daemonClient.Status(context.Background())
+	if err != nil {
+		t.Fatalf("daemon unreachable after bare Esc detach: %v", err)
+	}
+	if !after.Alive || after.PID != before.PID || after.ChildPID != before.ChildPID {
+		t.Fatalf("bare Esc detach affected daemon: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestDeskAttachRotateReplyRaceAndStatusRecovery(t *testing.T) {
+	now := time.Now().UTC()
+	m := newDeskAttachModel("tty-rot-race", false)
+	m.ApplySnapshot(DeskDaemonSnapshot{
+		StreamID: "s1",
+		BaseSeq:  1,
+		LastSeq:  1,
+		Status: DeskDaemonStatus{
+			Alive:      true,
+			Phase:      deskDaemonPhaseIdle,
+			Generation: "gen-1",
+			SessionID:  "sess-1",
+			StreamID:   "s1",
+		},
+	})
+	m.ApplyConnState(deskAttachConnLive, "")
+
+	// Case 1: Live session_rotated event advances generation to gen-2 BEFORE
+	// the async c.Rotate reply carrying pre-rotation gen-1 lands.
+	attachTypeKeys(m, "/new fast-rotate")
+	act := m.HandleKey("\r")
+	if act.Kind != deskAttachActionRotate || act.Generation != "gen-1" {
+		t.Fatalf("/new act = %+v", act)
+	}
+	m.ApplyLiveEvent(DeskUIEvent{
+		Seq:          2,
+		StreamID:     "s1",
+		At:           now,
+		Kind:         DeskUIEventSessionRotated,
+		Generation:   "gen-2",
+		SessionID:    "sess-2",
+		OldSessionID: "sess-1",
+		NewSessionID: "sess-2",
+		Reason:       "fast-rotate",
+	})
+	// Late pre-rotation reply from c.Rotate arrives AFTER session_rotated!
+	m.ApplyRotateResult(act.Generation, DeskDaemonStatus{
+		Alive:      true,
+		Phase:      deskDaemonPhaseRotating,
+		Generation: "gen-1",
+		SessionID:  "sess-1",
+		Rotation:   &deskDaemonRotation{FromGeneration: "gen-1", OldSessionID: "sess-1", Result: "starting"},
+	}, nil)
+
+	if m.rotating || m.phase != deskDaemonPhaseIdle || m.generation != "gen-2" || m.sessionID != "sess-2" {
+		t.Fatalf("stale rotate reply wedged or reverted state: rotating=%v phase=%q gen=%q sess=%q",
+			m.rotating, m.phase, m.generation, m.sessionID)
+	}
+	if !m.isIdleForEsc() {
+		t.Fatal("bare Esc detach broken after raced rotate reply")
+	}
+
+	// Next /new must use gen-2 (not reverted gen-1).
+	attachTypeKeys(m, "/new second-rotate")
+	act2 := m.HandleKey("\r")
+	if act2.Kind != deskAttachActionRotate || act2.Generation != "gen-2" {
+		t.Fatalf("second /new used wrong generation: %+v", act2)
+	}
+
+	// Case 2: Resynced snapshot for gen-3 lands before stale c.Rotate reply for gen-2.
+	m.ApplySnapshot(DeskDaemonSnapshot{
+		StreamID: "s1",
+		BaseSeq:  1,
+		LastSeq:  5,
+		Status: DeskDaemonStatus{
+			Alive:      true,
+			Phase:      deskDaemonPhaseIdle,
+			Generation: "gen-3",
+			SessionID:  "sess-3",
+			StreamID:   "s1",
+		},
+	})
+	m.ApplyRotateResult(act2.Generation, DeskDaemonStatus{
+		Alive:      true,
+		Phase:      deskDaemonPhaseRotating,
+		Generation: "gen-2",
+		SessionID:  "sess-2",
+	}, nil)
+	if m.rotating || m.phase != deskDaemonPhaseIdle || m.generation != "gen-3" {
+		t.Fatalf("stale rotate reply after snapshot wedged state: rotating=%v phase=%q gen=%q", m.rotating, m.phase, m.generation)
+	}
+
+	// Case 3: ApplyStatusResult syncs m.rotating back to false when daemon is idle.
+	m.rotating = true
+	m.phase = deskDaemonPhaseRotating
+	m.ApplyStatusResult(DeskDaemonStatus{
+		Alive:      true,
+		Phase:      deskDaemonPhaseIdle,
+		Generation: "gen-3",
+		SessionID:  "sess-3",
+		StreamID:   "s1",
+	}, nil)
+	if m.rotating || m.phase != deskDaemonPhaseIdle {
+		t.Fatalf("ApplyStatusResult did not clear rotating: rotating=%v phase=%q", m.rotating, m.phase)
+	}
+}
+
+func TestDeskAttachUTF8TruncationReconcileNoteAndSendingWidth(t *testing.T) {
+	now := time.Now().UTC()
+	m := newDeskAttachModel("tty-utf8", false)
+	m.alive = true
+	m.conn = deskAttachConnLive
+
+	// Multi-byte UTF-8 thinking snippet (>64 bytes, 70 multi-byte runes) and uncertain preview (>80 bytes).
+	multiByte := strings.Repeat("語", 90)
+	m.ApplyLiveEvent(DeskUIEvent{Seq: 1, StreamID: "s1", At: now, Kind: DeskUIEventTurnStart, TurnID: "t1"})
+	m.ApplyLiveEvent(DeskUIEvent{Seq: 2, StreamID: "s1", At: now, Kind: DeskUIEventAssistantThinkingDelta, TurnID: "t1", Delta: multiByte})
+	m.ApplyInputsResult([]DeskInputRecord{{InputID: "u1", Text: multiByte, State: DeskInputUncertain}}, nil)
+
+	// Reconcile note renders cleanly in green/dim (✓), NOT red error (!).
+	m.ApplyReconcileResult(DeskInputRecord{
+		InputID:           "u1",
+		Text:              "prompt text",
+		State:             DeskInputReconciled,
+		ReconcileDecision: "acknowledged",
+		ReconcileNote:     "checked transcript",
+	}, nil)
+
+	frame := m.Render(110, 40, now)
+	if !utf8.ValidString(frame) {
+		t.Fatal("rendered frame contains invalid UTF-8 after truncation")
+	}
+	if strings.Contains(frame, "! checked transcript") {
+		t.Fatalf("reconcile note rendered as error (!):\n%s", frame)
+	}
+	if !strings.Contains(frame, "✓ acknowledged: checked transcript") {
+		t.Fatalf("reconcile note missing benign ✓ line:\n%s", frame)
+	}
+
+	// Composer width uses display cell width for "… " (2 cells, not 4 bytes).
+	m.draft.Text = strings.Repeat("x", 30)
+	m.draft.Cursor = 30
+	m.draft.Sending = true
+	rows := m.renderComposerRows(20, 4)
+	if len(rows) < 2 {
+		t.Fatalf("expected wrapped composer rows, got %d", len(rows))
+	}
+	// Strip ANSI escapes from first row and verify exact display width == 20.
+	plain := strings.NewReplacer(ansiBold, "", ansiReset, "", ansiDim, "").Replace(rows[0])
+	if got := deskAttachCellWidth(plain); got != 20 {
+		t.Fatalf("sending composer row cell width = %d, want 20 (%q)", got, plain)
+	}
+}
+
+func TestDeskAttachNonTTYStartDoesNotStartDaemon(t *testing.T) {
+	cfg := Config{CoordinatorMode: coordinatorModeDelegated, Desk: DeskConfig{Daemon: false}}
+	startCalled := false
+	err := runDeskAttach(cfg, deskAttachOpts{
+		Start:  true,
+		Stdin:  strings.NewReader(""),
+		Stdout: io.Discard,
+		Dial:   func() (deskAttachClient, bool) { return nil, false },
+		StartDaemon: func(time.Duration) (DeskDaemonStatus, error) {
+			startCalled = true
+			return DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle}, nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "requires an interactive terminal") {
+		t.Fatalf("non-TTY --start err = %v, want requires an interactive terminal", err)
+	}
+	if startCalled {
+		t.Fatal("StartDaemon was called even though stdin was not a TTY")
+	}
+}
+
+func TestDeskAttachConsecutivePreReadyResetBackoff(t *testing.T) {
+	var streamAttempts atomic.Int32
+	fc := &fakeDeskAttachClient{
+		snapshots: []DeskDaemonSnapshot{
+			{
+				StreamID: "s1",
+				BaseSeq:  1,
+				LastSeq:  1,
+				Status:   DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle, StreamID: "s1"},
+			},
+		},
+		streamFn: func(ctx context.Context, _ int, _ string, _ int64, onFrame func(DeskDaemonStreamFrame) error) error {
+			streamAttempts.Add(1)
+			// Immediately emit reset_required with NO intervening ready frame.
+			return onFrame(DeskDaemonStreamFrame{
+				Type:          "reset_required",
+				StreamID:      "s1",
+				ResetRequired: true,
+				ResetReason:   "cursor_expired",
+			})
+		},
+	}
+
+	sess := newDeskAttachSession(context.Background(), deskAttachOpts{
+		ClientID:    "tty-reset-backoff",
+		Dial:        func() (deskAttachClient, bool) { return fc, true },
+		BackoffBase: 40 * time.Millisecond,
+		BackoffMax:  160 * time.Millisecond,
+	}, nil)
+	sess.Start()
+	time.Sleep(150 * time.Millisecond)
+	sess.Close()
+
+	// Without backoff this would spin hundreds/thousands of times in 150ms.
+	// With 1 immediate retry + 40ms + 80ms backoff, attempts stay tightly bounded.
+	got := streamAttempts.Load()
+	if got < 2 || got > 6 {
+		t.Fatalf("consecutive pre-ready reset attempts in 150ms = %d, want bounded [2..6]", got)
 	}
 }

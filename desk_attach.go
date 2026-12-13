@@ -31,7 +31,18 @@ const (
 	deskAttachBackoffBase = 250 * time.Millisecond
 	deskAttachBackoffMax  = 3 * time.Second
 	deskAttachRPCTimeout  = 10 * time.Second
+	deskAttachEscTimeout  = 50 * time.Millisecond
 )
+
+const deskAttachRequiresTTYErr = "quartermaster desk attach requires an interactive terminal (for scripts, use `quartermaster desk daemon snapshot|events|submit|status`)"
+
+func deskAttachIsTerminal(r io.Reader) (*os.File, bool) {
+	f, ok := r.(*os.File)
+	if !ok || !term.IsTerminal(int(f.Fd())) {
+		return nil, false
+	}
+	return f, true
+}
 
 var (
 	errDeskAttachReset  = errors.New("desk attach stream reset required")
@@ -194,6 +205,13 @@ func runDeskAttach(cfg Config, opts deskAttachOpts) error {
 		if !opts.Start {
 			return deskAttachOfflineError(cfg)
 		}
+		// Never spawn a background daemon from a non-interactive invocation
+		// that will immediately fail the interactive terminal check.
+		if opts.RunTUI == nil {
+			if _, ok := deskAttachIsTerminal(opts.Stdin); !ok {
+				return errors.New(deskAttachRequiresTTYErr)
+			}
+		}
 		startFn := opts.StartDaemon
 		if startFn == nil {
 			if _, err := deskDaemonOptionsFor(cfg); err != nil {
@@ -233,6 +251,7 @@ type deskAttachMsg struct {
 	actionKind deskAttachActionKind
 	inputID    string
 	text       string
+	generation string
 	inputRec   DeskInputRecord
 	inputs     []DeskInputRecord
 	deduped    bool
@@ -351,11 +370,13 @@ func (s *deskAttachSession) runStreamLoop() {
 	var lastSeq int64
 	needSnapshot := true
 	backoff := s.backoffBase
+	consecutiveInitResets := 0
 
 	for s.ctx.Err() == nil {
 		c, ok := s.dial()
 		if !ok {
 			needSnapshot = true
+			consecutiveInitResets = 0
 			s.emit(deskAttachMsg{kind: deskAttachMsgConn, connState: deskAttachConnOffline})
 			if !s.waitRetry(backoff) {
 				return
@@ -423,6 +444,7 @@ func (s *deskAttachSession) runStreamLoop() {
 			}
 		}()
 
+		sawReady := false
 		sawReset := false
 		err := c.StreamEvents(streamCtx, streamID, lastSeq, func(frame DeskDaemonStreamFrame) error {
 			switch frame.Type {
@@ -434,6 +456,8 @@ func (s *deskAttachSession) runStreamLoop() {
 					s.emit(deskAttachMsg{kind: deskAttachMsgReset, resetReason: "stream_id_mismatch"})
 					return errDeskAttachReset
 				}
+				sawReady = true
+				consecutiveInitResets = 0
 				if frame.StreamID != "" {
 					streamID = frame.StreamID
 				}
@@ -488,14 +512,36 @@ func (s *deskAttachSession) runStreamLoop() {
 		wasManualResync := manualResync
 		resyncMu.Unlock()
 
-		if sawReset || errors.Is(err, errDeskAttachReset) || wasManualResync {
+		if wasManualResync {
 			needSnapshot = true
+			consecutiveInitResets = 0
 			backoff = s.backoffBase
+			continue
+		}
+
+		if sawReset || errors.Is(err, errDeskAttachReset) {
+			needSnapshot = true
+			if sawReady {
+				consecutiveInitResets = 0
+				backoff = s.backoffBase
+				continue
+			}
+			// Allow one immediate resync for a snapshot/subscribe rollover
+			// race; back off on consecutive pre-ready reset_required loops.
+			consecutiveInitResets++
+			if consecutiveInitResets == 1 {
+				continue
+			}
+			if !s.waitRetry(backoff) {
+				return
+			}
+			backoff = min(backoff*2, s.backoffMax)
 			continue
 		}
 
 		// Reconnect with automatic snapshot resync after stream closure or drop.
 		needSnapshot = true
+		consecutiveInitResets = 0
 		if !errors.Is(err, errDeskAttachClosed) {
 			state := deskAttachConnReconnecting
 			if errors.Is(err, errDeskDaemonDown) {
@@ -546,6 +592,7 @@ func (s *deskAttachSession) Dispatch(act deskAttachAction) {
 			actionKind: act.Kind,
 			inputID:    act.InputID,
 			text:       act.Text,
+			generation: act.Generation,
 		}
 		switch act.Kind {
 		case deskAttachActionSubmit:
@@ -593,7 +640,7 @@ func (s *deskAttachSession) ApplyMsg(msg deskAttachMsg) {
 		case deskAttachActionSubmit:
 			s.model.ApplySubmitResult(msg.inputID, msg.text, msg.inputRec, msg.deduped, msg.err)
 		case deskAttachActionRotate:
-			s.model.ApplyRotateResult(msg.status, msg.err)
+			s.model.ApplyRotateResult(msg.generation, msg.status, msg.err)
 		case deskAttachActionReconcile:
 			s.model.ApplyReconcileResult(msg.inputRec, msg.err)
 		case deskAttachActionListUncertain:
@@ -622,9 +669,9 @@ func (s *deskAttachSession) Drain() int {
 }
 
 func runDeskAttachTUI(ctx context.Context, opts deskAttachOpts) error {
-	inFile, ok := opts.Stdin.(*os.File)
-	if !ok || !term.IsTerminal(int(inFile.Fd())) {
-		return errors.New("quartermaster desk attach requires an interactive terminal (for scripts, use `quartermaster desk daemon snapshot|events|submit|status`)")
+	inFile, ok := deskAttachIsTerminal(opts.Stdin)
+	if !ok {
+		return errors.New(deskAttachRequiresTTYErr)
 	}
 	fd := int(inFile.Fd())
 	old, err := term.MakeRaw(fd)
@@ -690,6 +737,7 @@ func runDeskAttachFDLoop(ctx context.Context, inFile *os.File, out io.Writer, si
 
 	buf := make([]byte, 256)
 	var partial []byte
+	var escDeadline time.Time
 	for !sess.model.quit && ctx.Err() == nil {
 		sess.Drain()
 		w, h := sizeFn()
@@ -697,7 +745,22 @@ func runDeskAttachFDLoop(ctx context.Context, inFile *os.File, out io.Writer, si
 			return err
 		}
 
-		ready, woke, err := waitInputOrWake(fd, wakeFD, 1000)
+		pollMs := 1000
+		if len(partial) > 0 && partial[0] == 0x1b {
+			if escDeadline.IsZero() {
+				escDeadline = time.Now().Add(deskAttachEscTimeout)
+			}
+			rem := time.Until(escDeadline)
+			if rem <= 0 {
+				pollMs = 1
+			} else {
+				pollMs = max(1, min(pollMs, int(rem/time.Millisecond)))
+			}
+		} else {
+			escDeadline = time.Time{}
+		}
+
+		ready, woke, err := waitInputOrWake(fd, wakeFD, pollMs)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -708,8 +771,21 @@ func runDeskAttachFDLoop(ctx context.Context, inFile *os.File, out io.Writer, si
 			wp.drain()
 		}
 		sess.Drain()
-		if !ready || ctx.Err() != nil {
+		if !ready {
+			if len(partial) > 0 && partial[0] == 0x1b && !escDeadline.IsZero() && !time.Now().Before(escDeadline) {
+				// Disambiguate a standalone Esc keypress once no continuation
+				// bytes arrived within deskAttachEscTimeout.
+				if len(partial) == 1 {
+					act := sess.model.HandleKey("\x1b")
+					sess.Dispatch(act)
+				}
+				partial = nil
+				escDeadline = time.Time{}
+			}
 			continue
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		n, err := inFile.Read(buf)
 		if err != nil {
@@ -723,6 +799,11 @@ func runDeskAttachFDLoop(ctx context.Context, inFile *os.File, out io.Writer, si
 		}
 		var keys []string
 		keys, partial = deskAttachSplitKeys(append(partial, buf[:n]...))
+		if len(partial) > 0 && partial[0] == 0x1b {
+			escDeadline = time.Now().Add(deskAttachEscTimeout)
+		} else {
+			escDeadline = time.Time{}
+		}
 		for _, k := range keys {
 			act := sess.model.HandleKey(k)
 			sess.Dispatch(act)

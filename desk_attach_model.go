@@ -71,12 +71,13 @@ type deskAttachItem struct {
 	At   time.Time
 
 	// User input fields.
-	InputID    string
-	ClientID   string
-	Text       string
-	InputState string
-	ErrorMsg   string
-	Truncated  bool
+	InputID       string
+	ClientID      string
+	Text          string
+	InputState    string
+	ErrorMsg      string
+	ReconcileNote string
+	Truncated     bool
 
 	// Assistant turn fields.
 	TurnID    string
@@ -343,14 +344,15 @@ type deskAttachModel struct {
 	newID    func() string
 	now      func() time.Time
 
-	conn      deskAttachConnState
-	alive     bool
-	phase     string
-	busy      bool
-	rotating  bool
-	pid       int
-	childPID  int
-	daemonErr string
+	conn            deskAttachConnState
+	alive           bool
+	phase           string
+	busy            bool
+	rotating        bool
+	rotateRequested bool
+	pid             int
+	childPID        int
+	daemonErr       string
 
 	streamID      string
 	baseSeq       int64
@@ -465,6 +467,17 @@ func (m *deskAttachModel) appendItem(it *deskAttachItem) {
 		}
 		m.items = m.items[drop:]
 	}
+}
+
+func deskAttachTruncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
 }
 
 func (m *deskAttachModel) ensureUserItem(inputID, clientID, text string, at time.Time, stateStr, errMsg string, truncated, forceState bool) *deskAttachItem {
@@ -709,6 +722,9 @@ func (m *deskAttachModel) applyInputStateEvent(ev DeskUIEvent, fromSnapshot bool
 		errMsg = firstNonEmpty(ev.Notice, ev.Reason)
 	}
 	entry := m.ensureUserItem(ev.InputID, ev.ClientID, ev.Text, ev.At, ev.InputState, errMsg, ev.Truncated, false)
+	if ev.InputState == DeskInputReconciled {
+		entry.ReconcileNote = formatReconcileSummary(ev.Reason, ev.Notice)
+	}
 	if fromSnapshot {
 		return
 	}
@@ -878,8 +894,9 @@ func (m *deskAttachModel) applyEvent(ev DeskUIEvent, fromSnapshot bool) {
 
 	case DeskUIEventSessionRotated:
 		if !fromSnapshot {
-			wasRotating := m.rotating || m.phase == deskDaemonPhaseRotating
+			wasRotating := m.rotating || m.rotateRequested || m.phase == deskDaemonPhaseRotating
 			m.rotating = false
+			m.rotateRequested = false
 			if ev.NewSessionID != "" {
 				m.sessionID = ev.NewSessionID
 			}
@@ -900,8 +917,9 @@ func (m *deskAttachModel) applyEvent(ev DeskUIEvent, fromSnapshot bool) {
 		})
 
 	case DeskUIEventDaemonNotice:
-		if !fromSnapshot && ev.Error && (m.rotating || m.phase == deskDaemonPhaseRotating) {
+		if !fromSnapshot && ev.Error && (m.rotating || m.rotateRequested || m.phase == deskDaemonPhaseRotating) {
 			m.rotating = false
+			m.rotateRequested = false
 			if m.alive && m.phase == deskDaemonPhaseRotating {
 				m.phase = deskDaemonPhaseIdle
 			}
@@ -981,7 +999,10 @@ func (m *deskAttachModel) ApplySnapshot(snap DeskDaemonSnapshot) {
 		isActive := rec.State == DeskInputAdmitted || rec.State == DeskInputInFlight ||
 			rec.State == DeskInputAccepted || rec.State == DeskInputUncertain
 		if inTimeline || isActive {
-			m.ensureUserItem(rec.InputID, rec.ClientID, rec.Text, rec.AdmittedAt, rec.State, rec.Error, false, true)
+			it := m.ensureUserItem(rec.InputID, rec.ClientID, rec.Text, rec.AdmittedAt, rec.State, rec.Error, false, true)
+			if rec.State == DeskInputReconciled {
+				it.ReconcileNote = formatReconcileSummary(rec.ReconcileDecision, rec.ReconcileNote)
+			}
 		}
 	}
 
@@ -990,6 +1011,9 @@ func (m *deskAttachModel) ApplySnapshot(snap DeskDaemonSnapshot) {
 	m.phase = firstNonEmpty(st.Phase, deskDaemonPhaseNone)
 	m.busy = st.Busy
 	m.rotating = m.phase == deskDaemonPhaseRotating
+	if !m.rotating {
+		m.rotateRequested = false
+	}
 	m.pid = st.PID
 	m.childPID = st.ChildPID
 	m.daemonErr = st.Error
@@ -1038,6 +1062,7 @@ func (m *deskAttachModel) ApplyConnState(state deskAttachConnState, detail strin
 		m.alive = false
 		m.busy = false
 		m.rotating = false
+		m.rotateRequested = false
 		if detail != "" {
 			m.setStatus("Desk daemon offline ("+detail+") — draft preserved", "warn")
 		} else {
@@ -1104,15 +1129,51 @@ func (m *deskAttachModel) ApplySubmitResult(inputID, text string, rec DeskInputR
 	m.stickToBottom = true
 }
 
-func (m *deskAttachModel) ApplyRotateResult(st DeskDaemonStatus, err error) {
+func formatReconcileSummary(decision, note string) string {
+	decision = strings.TrimSpace(decision)
+	note = strings.TrimSpace(note)
+	switch {
+	case decision != "" && note != "":
+		return decision + ": " + note
+	case note != "":
+		return note
+	default:
+		return decision
+	}
+}
+
+func (m *deskAttachModel) ApplyRotateResult(reqGen string, st DeskDaemonStatus, err error) {
+	// Ignore stale replies belonging to an earlier generation once a newer
+	// generation has already been observed via stream or snapshot.
+	if reqGen != "" && m.generation != "" && reqGen != m.generation {
+		return
+	}
 	if err != nil {
 		m.rotating = false
+		m.rotateRequested = false
 		m.setStatus("Rotate refused: "+err.Error(), "err")
 		return
 	}
+	// Ignore stale pre-rotation replies from c.Rotate that land after a live
+	// session_rotated event, failure notice, or snapshot resync already settled
+	// the rotation or advanced to a newer generation/session.
+	if st.Phase != deskDaemonPhaseRotating {
+		m.rotating = false
+		m.rotateRequested = false
+		return
+	}
+	if !m.rotateRequested {
+		return
+	}
+	if m.generation != "" && st.Generation != "" && m.generation != st.Generation {
+		return
+	}
+	if st.Rotation != nil && st.Rotation.OldSessionID != "" && m.sessionID != "" && m.sessionID != st.Rotation.OldSessionID {
+		return
+	}
 	m.rotating = true
-	m.phase = firstNonEmpty(st.Phase, deskDaemonPhaseRotating)
-	if st.Generation != "" {
+	m.phase = deskDaemonPhaseRotating
+	if m.generation == "" && st.Generation != "" {
 		m.generation = st.Generation
 	}
 	m.setStatus("Rotating model context (timeline preserved)…", "warn")
@@ -1126,7 +1187,8 @@ func (m *deskAttachModel) ApplyReconcileResult(rec DeskInputRecord, err error) {
 	m.uncertain = slices.DeleteFunc(m.uncertain, func(r DeskInputRecord) bool {
 		return r.InputID == rec.InputID
 	})
-	m.ensureUserItem(rec.InputID, rec.ClientID, rec.Text, rec.AdmittedAt, rec.State, rec.ReconcileNote, false, true)
+	it := m.ensureUserItem(rec.InputID, rec.ClientID, rec.Text, rec.AdmittedAt, rec.State, rec.Error, false, true)
+	it.ReconcileNote = formatReconcileSummary(rec.ReconcileDecision, rec.ReconcileNote)
 	m.setStatus(fmt.Sprintf("Reconciled %s (%s)", shortDisplayID(rec.InputID), firstNonEmpty(rec.ReconcileDecision, "acknowledged")), "ok")
 }
 
@@ -1154,10 +1216,7 @@ func (m *deskAttachModel) ApplyInputsResult(inputs []DeskInputRecord, err error)
 		if r.SessionConfirmed {
 			seen = "seen in session log"
 		}
-		preview := strings.Join(strings.Fields(rpcViewRedact(r.Text)), " ")
-		if len(preview) > 80 {
-			preview = preview[:80] + "…"
-		}
+		preview := deskAttachTruncateRunes(strings.Join(strings.Fields(rpcViewRedact(r.Text)), " "), 80)
 		fmt.Fprintf(&b, "  • %s (%s): %s\n", r.InputID, seen, preview)
 	}
 	b.WriteString("Use `/reconcile <input_id> [decision] [note]` or `/reconcile copy <input_id>`.")
@@ -1198,6 +1257,10 @@ func (m *deskAttachModel) ApplyStatusResult(st DeskDaemonStatus, err error) {
 	m.alive = st.Alive
 	m.phase = firstNonEmpty(st.Phase, deskDaemonPhaseNone)
 	m.busy = st.Busy
+	m.rotating = m.phase == deskDaemonPhaseRotating
+	if !m.rotating {
+		m.rotateRequested = false
+	}
 	m.pid = st.PID
 	m.childPID = st.ChildPID
 	m.sessionID = firstNonEmpty(st.SessionID, m.sessionID)
@@ -1297,6 +1360,7 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 			reason = "manual"
 		}
 		m.draft.Clear()
+		m.rotateRequested = true
 		m.setStatus("Requesting settled context rotation…", "warn")
 		return deskAttachAction{
 			Kind:       deskAttachActionRotate,

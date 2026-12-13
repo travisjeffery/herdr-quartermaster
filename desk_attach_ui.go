@@ -16,16 +16,19 @@ import (
 // emit raw escape sequences or control characters into the operator terminal.
 
 // deskAttachSplitKeys splits raw terminal bytes into logical key tokens while
-// preserving partial UTF-8 runes and incomplete CSI/SS3 escape sequences across
-// read boundaries. Alt+Enter (\x1b\r / \x1b\n) stays whole so it inserts a
-// newline instead of triggering Esc + Enter.
+// preserving partial UTF-8 runes, trailing lone ESC bytes, and incomplete
+// CSI/SS3/Alt escape sequences across read boundaries. Callers must flush a
+// deferred trailing 0x1b as a bare Esc key only after a short escape-timeout
+// poll confirms no continuation bytes follow.
 func deskAttachSplitKeys(b []byte) (keys []string, rest []byte) {
 	for len(b) > 0 {
 		switch {
 		case b[0] == 0x1b:
 			if len(b) == 1 {
-				keys = append(keys, "\x1b")
-				return keys, nil
+				// Defer trailing lone ESC in rest so split sequences across
+				// read boundaries (such as \x1b + [201~ at a 256-byte chunk
+				// boundary, split arrows, or split Alt+Enter) reassemble whole.
+				return keys, append([]byte(nil), b...)
 			}
 			switch b[1] {
 			case '[':
@@ -37,8 +40,7 @@ func deskAttachSplitKeys(b []byte) (keys []string, rest []byte) {
 					if len(b) < 32 {
 						return keys, append([]byte(nil), b...)
 					}
-					// Oversized malformed CSI sequence: discard ESC and continue.
-					keys = append(keys, "\x1b")
+					// Oversized malformed CSI sequence: drop ESC and continue.
 					b = b[1:]
 					continue
 				}
@@ -54,9 +56,24 @@ func deskAttachSplitKeys(b []byte) (keys []string, rest []byte) {
 			case '\r', '\n':
 				keys = append(keys, "\x1b\r")
 				b = b[2:]
-			default:
+			case 0x1b:
 				keys = append(keys, "\x1b")
 				b = b[1:]
+			default:
+				// Treat ESC + char as a single Alt-chord token so unknown
+				// chords (e.g. Alt+b, Alt+f, Alt+Backspace) never emit a bare
+				// Esc that detaches an idle client.
+				if b[1] >= utf8.RuneSelf {
+					if !utf8.FullRune(b[1:]) {
+						return keys, append([]byte(nil), b...)
+					}
+					_, n := utf8.DecodeRune(b[1:])
+					keys = append(keys, string(b[:1+n]))
+					b = b[1+n:]
+				} else {
+					keys = append(keys, string(b[:2]))
+					b = b[2:]
+				}
 			}
 		case b[0] >= utf8.RuneSelf:
 			if !utf8.FullRune(b) {
@@ -103,6 +120,18 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 	if k == "" {
 		return deskAttachAction{}
 	}
+	if k == "\x03" { // Ctrl-C: never swallowed by bracketed paste mode
+		m.inPaste = false
+		if m.draft.Text == "" || m.confirmDetach {
+			m.quit = true
+			m.setStatus("Detaching (background desk daemon stays running).", "")
+			return deskAttachAction{}
+		}
+		m.confirmDetach = true
+		m.setStatus("Unsent draft in composer — press Ctrl-C again to detach (daemon stays running), or Ctrl-U to clear.", "warn")
+		return deskAttachAction{}
+	}
+
 	if k == "\x1b[200~" {
 		m.inPaste = true
 		m.confirmDetach = false
@@ -123,17 +152,6 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 				m.draft.Insert(k, m.newID)
 			}
 		}
-		return deskAttachAction{}
-	}
-
-	if k == "\x03" { // Ctrl-C
-		if m.draft.Text == "" || m.confirmDetach {
-			m.quit = true
-			m.setStatus("Detaching (background desk daemon stays running).", "")
-			return deskAttachAction{}
-		}
-		m.confirmDetach = true
-		m.setStatus("Unsent draft in composer — press Ctrl-C again to detach (daemon stays running), or Ctrl-U to clear.", "warn")
 		return deskAttachAction{}
 	}
 
@@ -235,7 +253,7 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 		m.draft.KillToEnd(m.newID)
 		return deskAttachAction{}
 
-	case "\x17": // Ctrl-W
+	case "\x17", "\x1b\x7f", "\x1b\b": // Ctrl-W / Alt-Backspace
 		m.draft.DeleteWordBackward(m.newID)
 		return deskAttachAction{}
 
@@ -329,9 +347,7 @@ func deskAttachThinkingSummary(seg deskAttachSegment) string {
 			break
 		}
 	}
-	if len(snippet) > 64 {
-		snippet = snippet[:64] + "…"
-	}
+	snippet = deskAttachTruncateRunes(snippet, 64)
 	summary := fmt.Sprintf("%s (%d lines, %d chars · Ctrl-T to expand)", prefix, max(1, lineCount), utf8.RuneCountInString(safe))
 	if snippet != "" {
 		summary += "  " + snippet
@@ -384,6 +400,9 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 			}
 			if it.ErrorMsg != "" {
 				addWrapped(ansiRed, "    ! ", it.ErrorMsg)
+			}
+			if it.ReconcileNote != "" {
+				addWrapped(ansiGreen+ansiDim, "    ✓ ", it.ReconcileNote)
 			}
 			rows = append(rows, deskAttachStyleLine("", "", w))
 
@@ -535,18 +554,19 @@ func (m *deskAttachModel) renderComposerRows(w, maxRows int) []string {
 		prefix = "… "
 	}
 
+	prefixWidth := deskAttachCellWidth(prefix)
 	if m.draft.Text == "" {
 		placeholder := "Type a message or /new /reconcile /ack /status /detach…"
 		if !m.alive {
 			placeholder = "Daemon offline — draft here is preserved until reconnect…"
 		}
-		return []string{ansiBold + prefix + ansiReset + ansiDim + rpcViewFit("▏"+placeholder, max(1, w-len(prefix))) + ansiReset}
+		return []string{ansiBold + prefix + ansiReset + ansiDim + rpcViewFit("▏"+placeholder, max(1, w-prefixWidth)) + ansiReset}
 	}
 
 	m.draft.clampCursor()
 	r := m.draft.runes()
 	withCursor := rpcViewSafe(string(r[:m.draft.Cursor])) + "▏" + rpcViewSafe(string(r[m.draft.Cursor:]))
-	avail := max(4, w-len(prefix))
+	avail := max(4, w-prefixWidth)
 	wrapped := rpcViewLines(withCursor, avail)
 	if len(wrapped) == 0 {
 		wrapped = []string{"▏"}
