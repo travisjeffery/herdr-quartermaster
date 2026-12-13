@@ -461,7 +461,8 @@ func run(args []string) error {
 	handoffFlag := fs.Bool("handoff", false, "coordinator: record a handoff for the next coordinator; never stops the running one")
 	handoffShowFlag := fs.Bool("handoff-show", false, "coordinator: print the latest coordinator handoff record")
 	notesFileFlag := fs.String("notes-file", "", "coordinator --handoff: the outgoing coordinator's notes (Part B), or - for stdin")
-	directFlag := fs.Bool("direct", false, "coordinator: open or focus the coordinator in its home, whatever coordinator_mode says")
+	directFlag := fs.Bool("direct", false, "coordinator: open or focus the coordinator in its home, whatever coordinator_mode says; desk ([desk] daemon = true): open the in-process desk session instead of attaching to the background daemon")
+	noStartFlag := fs.Bool("no-start", false, "desk ([desk] daemon = true): attach to the background desk daemon without starting it if stopped")
 	execFlag := fs.Bool("exec", false, "coordinator (delegated mode): focus a running Layer 2, or show quartermaster-exec's status and transcript tail, without starting it")
 	viewFlag := fs.String("view", contextViewAuto, "context: desk, exec or auto (desk in delegated mode from the desk session, else exec)")
 	by := fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class")
@@ -504,7 +505,7 @@ func run(args []string) error {
 		}
 		fmt.Println(msg)
 	case "desk":
-		return deskOpenCmd(cfg, h, *kind, pos, fs)
+		return deskOpenCmd(cfg, h, *kind, *directFlag, *noStartFlag, pos, fs)
 	case "dispatch":
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")

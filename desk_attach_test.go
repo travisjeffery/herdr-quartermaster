@@ -1,0 +1,1226 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func attachTypeKeys(m *deskAttachModel, s string) {
+	for _, r := range s {
+		_ = m.HandleKey(string(r))
+	}
+}
+
+func TestDeskAttachSplitKeysAndBracketedPaste(t *testing.T) {
+	// Split UTF-8 rune across reads + CSI sequence + Alt-Enter + lone Esc.
+	raw := []byte("a\xe2\x80") // incomplete '…' (E2 80 A6)
+	keys, rest := deskAttachSplitKeys(raw)
+	if !slices.Equal(keys, []string{"a"}) || string(rest) != "\xe2\x80" {
+		t.Fatalf("partial utf8: keys=%q rest=%x", keys, rest)
+	}
+	keys, rest = deskAttachSplitKeys(append(rest, 0xa6, 0x1b, '\r', 0x1b, '[', '5', '~', 0x1b))
+	want := []string{"…", "\x1b\r", "\x1b[5~", "\x1b"}
+	if !slices.Equal(keys, want) || len(rest) != 0 {
+		t.Fatalf("combined split: keys=%q want=%q rest=%q", keys, want, rest)
+	}
+
+	// Incomplete CSI sequence held in rest until final byte arrives.
+	keys, rest = deskAttachSplitKeys([]byte("\x1b[200"))
+	if len(keys) != 0 || string(rest) != "\x1b[200" {
+		t.Fatalf("partial csi: keys=%q rest=%q", keys, rest)
+	}
+	keys, rest = deskAttachSplitKeys(append(rest, '~'))
+	if !slices.Equal(keys, []string{"\x1b[200~"}) || len(rest) != 0 {
+		t.Fatalf("completed csi: keys=%q rest=%q", keys, rest)
+	}
+
+	// Bracketed paste inserts newlines verbatim instead of submitting.
+	m := newDeskAttachModel("tty-paste", false)
+	for _, k := range []string{"\x1b[200~", "l", "1", "\r", "l", "2", "\x1b[201~"} {
+		if act := m.HandleKey(k); act.Kind != deskAttachActionNone {
+			t.Fatalf("paste key %q triggered action %+v", k, act)
+		}
+	}
+	if m.draft.Text != "l1\nl2" {
+		t.Fatalf("draft after paste = %q, want %q", m.draft.Text, "l1\nl2")
+	}
+}
+
+func TestDeskAttachModelLiveTurnAndRendering(t *testing.T) {
+	m := newDeskAttachModel("tty-client-1", false)
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	m.ApplySnapshot(DeskDaemonSnapshot{
+		StreamID: "dstream-abc123",
+		BaseSeq:  1,
+		LastSeq:  1,
+		Cursor:   "dstream-abc123:1",
+		Status: DeskDaemonStatus{
+			Alive:     true,
+			Phase:     deskDaemonPhaseIdle,
+			SessionID: "sess-1",
+			StreamID:  "dstream-abc123",
+		},
+		Events: []DeskUIEvent{
+			{Seq: 1, StreamID: "dstream-abc123", At: now, Kind: DeskUIEventDaemonNotice, Reason: "started", Notice: "desk daemon ready"},
+		},
+	})
+	m.ApplyConnState(deskAttachConnLive, "")
+
+	// Stream a full turn with every event kind, including a credential-like
+	// tool summary and an ANSI escape attempt to verify sanitization/redaction.
+	seq := int64(2)
+	emit := func(ev DeskUIEvent) {
+		ev.Seq = seq
+		ev.StreamID = "dstream-abc123"
+		ev.At = now.Add(time.Duration(seq) * time.Second)
+		seq++
+		if reset := m.ApplyLiveEvent(ev); reset {
+			t.Fatalf("unexpected stream_id reset on seq %d", ev.Seq)
+		}
+	}
+
+	emit(DeskUIEvent{Kind: DeskUIEventInputAdmitted, InputID: "in-1", ClientID: "tty-client-1", InputState: DeskInputAdmitted, Text: "check status"})
+	if got := m.Render(110, 32, now); !strings.Contains(got, "[admitted]") {
+		t.Fatalf("missing [admitted] badge:\n%s", got)
+	}
+
+	emit(DeskUIEvent{Kind: DeskUIEventInputState, InputID: "in-1", InputState: DeskInputAccepted})
+	if got := m.Render(110, 32, now); !strings.Contains(got, "[running]") {
+		t.Fatalf("missing [running] badge:\n%s", got)
+	}
+
+	emit(DeskUIEvent{Kind: DeskUIEventTurnStart, TurnID: "turn-1", InputID: "in-1"})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantThinkingDelta, TurnID: "turn-1", Delta: "analyzing logs\nchecking tests"})
+	emit(DeskUIEvent{Kind: DeskUIEventToolStart, TurnID: "turn-1", ToolCallID: "tc-1", ToolName: "bash", ToolSummary: "echo ok"})
+	emit(DeskUIEvent{Kind: DeskUIEventToolUpdate, TurnID: "turn-1", ToolCallID: "tc-1", ToolName: "bash", ToolSummary: "running Bearer supersecrettoken123456"})
+	emit(DeskUIEvent{Kind: DeskUIEventToolEnd, TurnID: "turn-1", ToolCallID: "tc-1", ToolName: "bash", ToolSummary: "\x1b[31mfinished\x1b[0m Bearer supersecrettoken123456"})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantTextDelta, TurnID: "turn-1", Delta: "All checks "})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantTextDelta, TurnID: "turn-1", Delta: "are green."})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantMessage, TurnID: "turn-1", Text: "All checks are green.", Provider: "prov", Model: "mod-1"})
+	emit(DeskUIEvent{Kind: DeskUIEventTurnEnd, TurnID: "turn-1", InputID: "in-1"})
+	emit(DeskUIEvent{Kind: DeskUIEventInputState, InputID: "in-1", InputState: DeskInputCompleted})
+
+	// Additional durable state badges: rejected -> failed, uncertain -> uncertain, reconciled -> reconciled.
+	emit(DeskUIEvent{Kind: DeskUIEventInputAdmitted, InputID: "in-fail", Text: "bad prompt"})
+	emit(DeskUIEvent{Kind: DeskUIEventInputState, InputID: "in-fail", InputState: DeskInputRejected, Error: true, Notice: "provider rejected"})
+	emit(DeskUIEvent{Kind: DeskUIEventInputAdmitted, InputID: "in-unc", Text: "crashed prompt"})
+	emit(DeskUIEvent{Kind: DeskUIEventInputState, InputID: "in-unc", InputState: DeskInputUncertain, Error: true, Notice: "pi exited"})
+	if len(m.uncertain) != 1 || m.uncertain[0].InputID != "in-unc" {
+		t.Fatalf("uncertain list = %+v", m.uncertain)
+	}
+	uncView := m.Render(120, 48, now)
+	if !strings.Contains(uncView, "[uncertain]") || !strings.Contains(uncView, "awaiting /reconcile") {
+		t.Fatalf("missing uncertain badge/banner:\n%s", uncView)
+	}
+	emit(DeskUIEvent{Kind: DeskUIEventInputState, InputID: "in-unc", InputState: DeskInputReconciled, Reason: "acknowledged"})
+	if len(m.uncertain) != 0 {
+		t.Fatalf("uncertain list not cleared after reconciled: %+v", m.uncertain)
+	}
+
+	// Render-only handoff_refs, desk_ack, and session_rotated divider.
+	emit(DeskUIEvent{
+		Kind:         DeskUIEventHandoffRefs,
+		Refs:         []DeskHandoffRef{{Kind: "delegation_done", ID: "dlg-111122223333", Subject: "task-9"}},
+		RefsOverflow: 2,
+	})
+	handoffView := m.Render(120, 48, now)
+	if !strings.Contains(handoffView, "handoff (render-only") || !strings.Contains(handoffView, "dlg-111122223333") || !strings.Contains(handoffView, "+2 more") {
+		t.Fatalf("missing handoff card:\n%s", handoffView)
+	}
+	emit(DeskUIEvent{Kind: DeskUIEventDeskAck, AckIDs: []string{"dlg-111122223333"}, Notice: "acknowledged dlg-111122223333"})
+	emit(DeskUIEvent{Kind: DeskUIEventSessionRotated, OldSessionID: "sess-1", NewSessionID: "sess-2", Reason: "manual"})
+
+	// Collapsed thinking by default; full timeline visible across rotation.
+	frame := m.Render(120, 80, now)
+	for _, want := range []string{
+		"[done]",
+		"[failed]",
+		"[reconciled]",
+		"▸ thinking",
+		"✓ tool bash (done)",
+		"[redacted]",
+		"All checks are green.",
+		"prov/mod-1",
+		"ack acknowledged dlg-111122223333",
+		"context rotated: sess-1 → sess-2 (manual)",
+		"desk daemon ready",
+	} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("rendered frame missing %q:\n%s", want, frame)
+		}
+	}
+	if strings.Contains(frame, "supersecrettoken123456") {
+		t.Fatalf("secret leaked in rendered frame:\n%s", frame)
+	}
+	if strings.Contains(frame, "analyzing logs") {
+		t.Fatalf("collapsed thinking unexpectedly expanded full first line:\n%s", frame)
+	}
+
+	// Toggle thinking with Ctrl-T -> expanded muted thinking appears.
+	m.HandleKey("\x14")
+	expanded := m.Render(120, 80, now)
+	if !strings.Contains(expanded, "▾ thinking") || !strings.Contains(expanded, "analyzing logs") {
+		t.Fatalf("expanded thinking missing content:\n%s", expanded)
+	}
+
+	// Compact and tiny terminal dimensions never panic.
+	for _, dim := range [][2]int{{10, 4}, {20, 7}, {40, 8}, {80, 14}} {
+		out := m.Render(dim[0], dim[1], now)
+		if out == "" {
+			t.Fatalf("empty render for %dx%d", dim[0], dim[1])
+		}
+	}
+
+	// Scrolling up pauses follow; Ctrl-G resumes live tail.
+	m.Render(120, 14, now)
+	m.HandleKey("\x1b[5~") // PgUp
+	if m.stickToBottom {
+		t.Fatal("PgUp did not disengage stickToBottom")
+	}
+	m.HandleKey("\x07") // Ctrl-G
+	if !m.stickToBottom {
+		t.Fatal("Ctrl-G did not restore stickToBottom")
+	}
+}
+
+func TestDeskAttachDraftPreservationAndIdempotentRetry(t *testing.T) {
+	m := newDeskAttachModel("tty-draft", false)
+	nextID := 0
+	m.newID = func() string {
+		nextID++
+		return fmt.Sprintf("tty-draft-%d", nextID)
+	}
+
+	attachTypeKeys(m, "keep this unsent draft")
+	origID := m.draft.InputID
+	if origID == "" || validDeskInputID(origID) != nil {
+		t.Fatalf("invalid generated input_id: %q", origID)
+	}
+
+	// Incoming stream events, reconnects, snapshot resets, and context rotations
+	// must never alter or clear the unsent draft or its stable input_id.
+	m.ApplyLiveEvent(DeskUIEvent{Seq: 1, StreamID: "s1", Kind: DeskUIEventInputAdmitted, InputID: "other-1", Text: "from web"})
+	m.ApplyConnState(deskAttachConnReconnecting, "socket dropped")
+	m.ApplyResetRequired("slow_consumer")
+	m.ApplySnapshot(DeskDaemonSnapshot{
+		StreamID: "s2",
+		BaseSeq:  1,
+		LastSeq:  5,
+		Status:   DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle, SessionID: "sess-new"},
+	})
+	m.ApplyLiveEvent(DeskUIEvent{Seq: 6, StreamID: "s2", Kind: DeskUIEventSessionRotated, OldSessionID: "sess-old", NewSessionID: "sess-new", Reason: "manual"})
+
+	if m.draft.Text != "keep this unsent draft" || m.draft.InputID != origID {
+		t.Fatalf("draft mutated across stream/resync/rotate: text=%q id=%q (want id=%q)", m.draft.Text, m.draft.InputID, origID)
+	}
+
+	// First submit attempt fails with a transport timeout -> draft & input_id preserved.
+	act1 := m.HandleKey("\r")
+	if act1.Kind != deskAttachActionSubmit || act1.InputID != origID || act1.Text != "keep this unsent draft" {
+		t.Fatalf("first submit action = %+v, want input_id=%q", act1, origID)
+	}
+	m.ApplySubmitResult(act1.InputID, act1.Text, DeskInputRecord{}, false, context.DeadlineExceeded)
+	if m.draft.Text != "keep this unsent draft" || m.draft.InputID != origID || !m.draft.RetryReady() {
+		t.Fatalf("failed submit did not preserve retry state: %+v", m.draft)
+	}
+
+	// Retry sends the EXACT same input_id -> daemon deduplicates -> composer clears cleanly.
+	act2 := m.HandleKey("\r")
+	if act2.Kind != deskAttachActionSubmit || act2.InputID != origID || act2.Text != "keep this unsent draft" {
+		t.Fatalf("retry submit action = %+v, want identical input_id=%q", act2, origID)
+	}
+	m.ApplySubmitResult(act2.InputID, act2.Text, DeskInputRecord{
+		InputID: origID, Text: "keep this unsent draft", State: DeskInputAdmitted,
+	}, true, nil)
+	if m.draft.Text != "" || m.draft.InputID != "" || !strings.Contains(m.statusMsg, "deduped") {
+		t.Fatalf("deduped retry did not clear draft cleanly: draft=%+v status=%q", m.draft, m.statusMsg)
+	}
+
+	// Editing a failed draft rotates input_id so a modified payload cannot 409-collide.
+	attachTypeKeys(m, "draft v1")
+	idV1 := m.draft.InputID
+	act3 := m.HandleKey("\r")
+	m.ApplySubmitResult(act3.InputID, act3.Text, DeskInputRecord{}, false, errors.New("temporary error"))
+	attachTypeKeys(m, " edited")
+	if m.draft.InputID == idV1 || m.draft.InputID == "" {
+		t.Fatalf("editing after failed attempt kept old input_id %q", m.draft.InputID)
+	}
+	if m.draft.RetryReady() {
+		t.Fatal("edited draft should no longer be marked RetryReady for previous attempt")
+	}
+
+	// Literal slash escape ("//hello") submits "/hello" and clears composer on success.
+	m.draft.Clear()
+	attachTypeKeys(m, "//hello")
+	actSlash := m.HandleKey("\r")
+	if actSlash.Kind != deskAttachActionSubmit || actSlash.Text != "/hello" {
+		t.Fatalf("escaped slash action = %+v, want submit text=/hello", actSlash)
+	}
+	m.ApplySubmitResult(actSlash.InputID, actSlash.Text, DeskInputRecord{
+		InputID: actSlash.InputID, Text: "/hello", State: DeskInputAdmitted,
+	}, false, nil)
+	if m.draft.Text != "" {
+		t.Fatalf("escaped slash draft not cleared: %q", m.draft.Text)
+	}
+}
+
+func TestDeskAttachSlashCommandsAndAuthorityWall(t *testing.T) {
+	m := newDeskAttachModel("tty-cmd", false)
+	m.alive = true
+	m.phase = deskDaemonPhaseIdle
+	m.generation = "gen-42"
+	m.uncertain = []DeskInputRecord{{InputID: "in-unc-1", Text: "retry me carefully", State: DeskInputUncertain}}
+
+	// /new -> op:rotate (fresh=true by default)
+	attachTypeKeys(m, "/new clean topic")
+	act := m.HandleKey("\r")
+	if act.Kind != deskAttachActionRotate || !act.Fresh || act.Reason != "clean topic" || act.Generation != "gen-42" {
+		t.Fatalf("/new action = %+v", act)
+	}
+
+	// /new --resume
+	attachTypeKeys(m, "/new --resume after restart")
+	act = m.HandleKey("\r")
+	if act.Kind != deskAttachActionRotate || act.Fresh || act.Reason != "after restart" {
+		t.Fatalf("/new --resume action = %+v", act)
+	}
+
+	// /reconcile (list, reconcile with positional/flag args, and copy)
+	attachTypeKeys(m, "/reconcile")
+	if act := m.HandleKey("\r"); act.Kind != deskAttachActionListUncertain {
+		t.Fatalf("/reconcile action = %+v", act)
+	}
+	attachTypeKeys(m, "/reconcile in-unc-1 --note verified manually")
+	act = m.HandleKey("\r")
+	if act.Kind != deskAttachActionReconcile || act.InputID != "in-unc-1" || act.Decision != "acknowledged" || act.Note != "verified manually" {
+		t.Fatalf("/reconcile --note action = %+v", act)
+	}
+	attachTypeKeys(m, "/reconcile copy in-unc-1")
+	act = m.HandleKey("\r")
+	if act.Kind != deskAttachActionNone || m.draft.Text != "retry me carefully" || m.draft.InputID == "" || m.draft.InputID == "in-unc-1" {
+		t.Fatalf("/reconcile copy draft = %+v, act = %+v", m.draft, act)
+	}
+	m.draft.Clear()
+
+	// /ack and /status
+	attachTypeKeys(m, "/ack dlg-1 dlg-2")
+	act = m.HandleKey("\r")
+	if act.Kind != deskAttachActionAck || !slices.Equal(act.IDs, []string{"dlg-1", "dlg-2"}) {
+		t.Fatalf("/ack action = %+v", act)
+	}
+	attachTypeKeys(m, "/status")
+	if act := m.HandleKey("\r"); act.Kind != deskAttachActionStatus {
+		t.Fatalf("/status action = %+v", act)
+	}
+
+	// Hard authority wall: decision/approval commands and /stop are strictly refused.
+	for _, forbidden := range []string{
+		"/answer b-1 1",
+		"/approve plan-1",
+		"/grant b-1",
+		"/confirm yes",
+		"/deny b-1",
+		"/reject b-1",
+		"/stop",
+		"/unknowncmd foo",
+	} {
+		attachTypeKeys(m, forbidden)
+		if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone {
+			t.Fatalf("forbidden command %q emitted action %+v", forbidden, act)
+		}
+		if m.quit {
+			t.Fatalf("forbidden command %q caused quit", forbidden)
+		}
+	}
+
+	// Esc when busy refuses accidental exit; Esc when idle detaches cleanly.
+	m.busy = true
+	m.HandleKey("\x1b")
+	if m.quit {
+		t.Fatal("Esc detached while turn was busy")
+	}
+	m.busy = false
+	attachTypeKeys(m, "unsent")
+	m.HandleKey("\x1b")
+	if m.quit || m.draft.Text != "unsent" {
+		t.Fatalf("Esc disrupted unsent draft: quit=%v draft=%q", m.quit, m.draft.Text)
+	}
+	// First Ctrl-C with draft warns; second Ctrl-C detaches cleanly.
+	m.HandleKey("\x03")
+	if m.quit {
+		t.Fatal("first Ctrl-C with unsent draft detached immediately")
+	}
+	m.HandleKey("\x03")
+	if !m.quit {
+		t.Fatal("second Ctrl-C did not detach")
+	}
+
+	// Clean detach via Esc when idle, Ctrl-C when empty, and /detach.
+	for _, seq := range [][]string{{"\x1b"}, {"\x03"}, {"/", "d", "e", "t", "a", "c", "h", "\r"}} {
+		m2 := newDeskAttachModel("tty-detach", false)
+		for _, k := range seq {
+			if act := m2.HandleKey(k); act.Kind != deskAttachActionNone {
+				t.Fatalf("detach %q produced daemon action %+v", seq, act)
+			}
+		}
+		if !m2.quit {
+			t.Fatalf("detach %q did not set quit", seq)
+		}
+	}
+}
+
+type fakeStreamCall struct {
+	streamID string
+	afterSeq int64
+}
+
+type fakeDeskAttachClient struct {
+	mu          sync.Mutex
+	snapshots   []DeskDaemonSnapshot
+	snapCalls   int
+	streamCalls []fakeStreamCall
+	streamFn    func(ctx context.Context, callIdx int, streamID string, afterSeq int64, onFrame func(DeskDaemonStreamFrame) error) error
+}
+
+func (f *fakeDeskAttachClient) Status(context.Context) (DeskDaemonStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.snapshots) == 0 {
+		return DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle}, nil
+	}
+	idx := min(max(0, f.snapCalls-1), len(f.snapshots)-1)
+	return f.snapshots[idx].Status, nil
+}
+
+func (f *fakeDeskAttachClient) Snapshot(context.Context, int) (DeskDaemonSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idx := min(f.snapCalls, len(f.snapshots)-1)
+	f.snapCalls++
+	return f.snapshots[idx], nil
+}
+
+func (f *fakeDeskAttachClient) StreamEvents(ctx context.Context, streamID string, afterSeq int64, onFrame func(DeskDaemonStreamFrame) error) error {
+	f.mu.Lock()
+	callIdx := len(f.streamCalls)
+	f.streamCalls = append(f.streamCalls, fakeStreamCall{streamID: streamID, afterSeq: afterSeq})
+	fn := f.streamFn
+	f.mu.Unlock()
+	return fn(ctx, callIdx, streamID, afterSeq, onFrame)
+}
+
+func (f *fakeDeskAttachClient) Submit(context.Context, DeskSubmitInput) (DeskInputRecord, bool, error) {
+	return DeskInputRecord{}, false, errors.New("not implemented")
+}
+func (f *fakeDeskAttachClient) Inputs(context.Context, string) ([]DeskInputRecord, error) {
+	return nil, nil
+}
+func (f *fakeDeskAttachClient) Reconcile(context.Context, string, string, string) (DeskInputRecord, error) {
+	return DeskInputRecord{}, nil
+}
+func (f *fakeDeskAttachClient) Rotate(context.Context, string, bool, string) (DeskDaemonStatus, error) {
+	return DeskDaemonStatus{}, nil
+}
+func (f *fakeDeskAttachClient) Ack(context.Context, []string) ([]deskAck, error) {
+	return nil, nil
+}
+
+func TestDeskAttachCursorResumeResetRequiredAndReconnect(t *testing.T) {
+	now := time.Now().UTC()
+	var dialCount atomic.Int32
+	fc := &fakeDeskAttachClient{
+		snapshots: []DeskDaemonSnapshot{
+			{
+				StreamID: "s1",
+				BaseSeq:  1,
+				LastSeq:  2,
+				Cursor:   "s1:2",
+				Status:   DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle, StreamID: "s1", SessionID: "sess-1"},
+				Events: []DeskUIEvent{
+					{Seq: 1, StreamID: "s1", At: now, Kind: DeskUIEventDaemonNotice, Notice: "snap-1-a"},
+					{Seq: 2, StreamID: "s1", At: now, Kind: DeskUIEventDaemonNotice, Notice: "snap-1-b"},
+				},
+			},
+			{
+				StreamID: "s2",
+				BaseSeq:  10,
+				LastSeq:  11,
+				Cursor:   "s2:11",
+				Status:   DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle, StreamID: "s2", SessionID: "sess-2"},
+				Events: []DeskUIEvent{
+					{Seq: 10, StreamID: "s2", At: now, Kind: DeskUIEventDaemonNotice, Notice: "resynced-after-reset"},
+					{Seq: 11, StreamID: "s2", At: now, Kind: DeskUIEventDaemonNotice, Notice: "resynced-tail"},
+				},
+			},
+			{
+				StreamID: "s2",
+				BaseSeq:  10,
+				LastSeq:  13,
+				Cursor:   "s2:13",
+				Status:   DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle, StreamID: "s2", SessionID: "sess-3"},
+				Events: []DeskUIEvent{
+					{Seq: 10, StreamID: "s2", At: now, Kind: DeskUIEventDaemonNotice, Notice: "resynced-after-reset"},
+					{Seq: 13, StreamID: "s2", At: now, Kind: DeskUIEventDaemonNotice, Notice: "resynced-after-reconnect"},
+				},
+			},
+		},
+	}
+
+	fc.streamFn = func(ctx context.Context, callIdx int, streamID string, afterSeq int64, onFrame func(DeskDaemonStreamFrame) error) error {
+		switch callIdx {
+		case 0:
+			// First stream: ready -> duplicate seq ignored -> live seq 3 -> heartbeat -> reset_required.
+			if err := onFrame(DeskDaemonStreamFrame{Type: "ready", StreamID: "s1", BaseSeq: 1, LastSeq: 2}); err != nil {
+				return err
+			}
+			_ = onFrame(DeskDaemonStreamFrame{Type: "event", Event: &DeskUIEvent{Seq: 2, StreamID: "s1", At: now, Kind: DeskUIEventDaemonNotice, Notice: "dup-ignored"}})
+			if err := onFrame(DeskDaemonStreamFrame{Type: "event", Event: &DeskUIEvent{Seq: 3, StreamID: "s1", At: now, Kind: DeskUIEventDaemonNotice, Notice: "live-3"}}); err != nil {
+				return err
+			}
+			// Heartbeat ahead of lastSeq must never advance cursor.
+			if err := onFrame(DeskDaemonStreamFrame{Type: "heartbeat", StreamID: "s1", BaseSeq: 1, LastSeq: 99}); err != nil {
+				return err
+			}
+			return onFrame(DeskDaemonStreamFrame{Type: "reset_required", StreamID: "s2", BaseSeq: 10, LastSeq: 11, ResetRequired: true, ResetReason: "slow_consumer"})
+
+		case 1:
+			// Second stream (after reset_required resync): emit event 12 then drop unexpectedly.
+			if err := onFrame(DeskDaemonStreamFrame{Type: "ready", StreamID: "s2", BaseSeq: 10, LastSeq: 11}); err != nil {
+				return err
+			}
+			if err := onFrame(DeskDaemonStreamFrame{Type: "event", Event: &DeskUIEvent{Seq: 12, StreamID: "s2", At: now, Kind: DeskUIEventDaemonNotice, Notice: "live-12"}}); err != nil {
+				return err
+			}
+			return io.ErrUnexpectedEOF
+
+		default:
+			// Third stream (after reconnect resync): deliver live event 14 and stay open until Close().
+			if err := onFrame(DeskDaemonStreamFrame{Type: "ready", StreamID: "s2", BaseSeq: 10, LastSeq: 13}); err != nil {
+				return err
+			}
+			if err := onFrame(DeskDaemonStreamFrame{Type: "event", Event: &DeskUIEvent{Seq: 14, StreamID: "s2", At: now, Kind: DeskUIEventDaemonNotice, Notice: "live-14"}}); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+
+	sess := newDeskAttachSession(context.Background(), deskAttachOpts{
+		ClientID: "tty-resync",
+		Dial: func() (deskAttachClient, bool) {
+			dialCount.Add(1)
+			return fc, true
+		},
+		BackoffBase: 10 * time.Millisecond,
+		BackoffMax:  30 * time.Millisecond,
+	}, nil)
+
+	// Type an unsent draft BEFORE streaming starts; it must survive every resync/reconnect.
+	attachTypeKeys(sess.model, "unsent across resets")
+	origDraftID := sess.model.draft.InputID
+
+	sess.Start()
+	defer sess.Close()
+
+	waitDeskCondition(t, "stream resync and reconnect completion", func() bool {
+		sess.Drain()
+		return sess.model.resyncCount >= 3 && sess.model.lastSeq == 14 && sess.model.conn == deskAttachConnLive
+	})
+
+	fc.mu.Lock()
+	calls := slices.Clone(fc.streamCalls)
+	snapCalls := fc.snapCalls
+	fc.mu.Unlock()
+
+	if snapCalls < 3 {
+		t.Fatalf("snapshot calls = %d, want >= 3", snapCalls)
+	}
+	wantCalls := []fakeStreamCall{
+		{streamID: "s1", afterSeq: 2},
+		{streamID: "s2", afterSeq: 11},
+		{streamID: "s2", afterSeq: 13},
+	}
+	if len(calls) < 3 || !slices.Equal(calls[:3], wantCalls) {
+		t.Fatalf("stream cursor calls = %+v, want %+v", calls, wantCalls)
+	}
+	if dialCount.Load() < 3 {
+		t.Fatalf("dial count = %d, want >= 3 (re-dial on reconnect)", dialCount.Load())
+	}
+	if sess.model.draft.Text != "unsent across resets" || sess.model.draft.InputID != origDraftID {
+		t.Fatalf("draft lost/changed across reset+reconnect: text=%q id=%q want id=%q", sess.model.draft.Text, sess.model.draft.InputID, origDraftID)
+	}
+	rendered := sess.model.Render(110, 40, now)
+	if !strings.Contains(rendered, "resynced-after-reconnect") || !strings.Contains(rendered, "live-14") {
+		t.Fatalf("final rendered timeline missing resynced/live events:\n%s", rendered)
+	}
+}
+
+func TestDeskAttachEndToEndLiveDaemonRotateReconcileAckAndDetach(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	daemonClient, stopDaemon := startTestDeskDaemon(t, env.options())
+
+	sess := newDeskAttachSession(context.Background(), deskAttachOpts{
+		ClientID:    "tty-e2e",
+		Dial:        dialDeskAttachDefault,
+		BackoffBase: 20 * time.Millisecond,
+		BackoffMax:  100 * time.Millisecond,
+	}, nil)
+	sess.Start()
+
+	waitDeskCondition(t, "attach session live on real daemon", func() bool {
+		sess.Drain()
+		return sess.model.conn == deskAttachConnLive && sess.model.alive && sess.model.streamID != ""
+	})
+	origStreamID := sess.model.streamID
+	origSessionID := sess.model.sessionID
+
+	// 1. Submit a prompt through composer and observe full live streaming turn.
+	attachTypeKeys(sess.model, "hello from attach")
+	firstInputID := sess.model.draft.InputID
+	sess.Dispatch(sess.model.HandleKey("\r"))
+	waitDeskCondition(t, "first turn completed in attach model", func() bool {
+		sess.Drain()
+		it := sess.model.inputsByID[firstInputID]
+		return it != nil && it.InputState == DeskInputCompleted && !sess.model.busy
+	})
+	frame := sess.model.Render(120, 48, time.Now())
+	for _, want := range []string{
+		"hello from attach",
+		"[done]",
+		"▸ thinking",
+		"✓ tool bash (done)",
+		"reply: hello from attach",
+		"fake-provider/fake-model",
+	} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("live turn render missing %q:\n%s", want, frame)
+		}
+	}
+
+	// 2. Idempotent retry against the real daemon: simulate a client retrying
+	//    with the same input_id after an unconfirmed submit -> zero double-send!
+	promptsBefore := len(env.promptMessages(t))
+	sess.model.draft.Text = "hello from attach"
+	sess.model.draft.InputID = firstInputID
+	sess.model.draft.AttemptedRaw = "hello from attach"
+	sess.model.draft.AttemptedText = "hello from attach"
+	sess.Dispatch(sess.model.HandleKey("\r"))
+	waitDeskCondition(t, "idempotent retry deduped", func() bool {
+		sess.Drain()
+		return !sess.model.draft.Sending && sess.model.draft.Text == ""
+	})
+	if !strings.Contains(sess.model.statusMsg, "deduped") {
+		t.Fatalf("status after retry = %q, want deduped", sess.model.statusMsg)
+	}
+	if got := len(env.promptMessages(t)); got != promptsBefore {
+		t.Fatalf("idempotent retry double-sent to Pi: prompts=%d, want %d", got, promptsBefore)
+	}
+
+	// 3. /status against real daemon.
+	attachTypeKeys(sess.model, "/status")
+	sess.Dispatch(sess.model.HandleKey("\r"))
+	waitDeskCondition(t, "/status notice appended", func() bool {
+		sess.Drain()
+		for _, it := range sess.model.items {
+			if it.Kind == deskAttachItemNotice && it.Local && strings.Contains(it.Notice, "phase=idle") {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 4. Settled /new rotation keeps earlier timeline visible and stream_id continuous.
+	attachTypeKeys(sess.model, "/new fresh-context")
+	sess.Dispatch(sess.model.HandleKey("\r"))
+	waitDeskCondition(t, "session_rotated received", func() bool {
+		sess.Drain()
+		for _, it := range sess.model.items {
+			if it.Kind == deskAttachItemRotated && it.OldSessionID == origSessionID && it.NewSessionID != "" && it.NewSessionID != origSessionID {
+				return true
+			}
+		}
+		return false
+	})
+	if sess.model.streamID != origStreamID {
+		t.Fatalf("stream_id changed across /new rotation: %q -> %q", origStreamID, sess.model.streamID)
+	}
+	rotFrame := sess.model.Render(120, 60, time.Now())
+	if !strings.Contains(rotFrame, "reply: hello from attach") || !strings.Contains(rotFrame, "context rotated:") {
+		t.Fatalf("rotation did not preserve earlier timeline + divider:\n%s", rotFrame)
+	}
+
+	// 5. Handoff wake + /ack via attach client.
+	now := time.Now().UTC()
+	d, err := CreateDelegation(DelegationRequest{Goal: "ship attach", Bead: "b-attach-1"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err = ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, By: "coordinator", Summary: "all green"}, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evDone, _, err := emitDeskDelegationEvent(d, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := daemonClient.Wake(context.Background(), deskStamp(evDone.At.UnixNano())); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "handoff_refs received in attach model", func() bool {
+		sess.Drain()
+		for _, r := range sess.model.handoffRefs {
+			if r.ID == d.ID {
+				return true
+			}
+		}
+		return false
+	})
+	attachTypeKeys(sess.model, "/ack "+d.ID)
+	sess.Dispatch(sess.model.HandleKey("\r"))
+	waitDeskCondition(t, "desk_ack received and handoff cleared", func() bool {
+		sess.Drain()
+		return sess.model.ackedIDs[d.ID] && len(sess.model.handoffRefs) == 0
+	})
+
+	// 6. Mid-turn Pi crash -> daemon restarts -> attach reconnects/resyncs ->
+	//    /reconcile resolves the uncertain input without resending it.
+	attachTypeKeys(sess.model, "CRASH-MID-TURN do not resend")
+	crashID := sess.model.draft.InputID
+	sess.Dispatch(sess.model.HandleKey("\r"))
+	waitDeskCondition(t, "daemon crashes mid-turn and marks input uncertain", func() bool {
+		sess.Drain()
+		rec, err := loadDeskInput(crashID)
+		return err == nil && rec.State == DeskInputUncertain
+	})
+	stopDaemon()
+
+	// Preserve an unsent draft across daemon restart + reconnect!
+	attachTypeKeys(sess.model, "survives daemon restart")
+	restartDraftID := sess.model.draft.InputID
+
+	daemonClient2, _ := startTestDeskDaemon(t, env.options())
+	waitDeskCondition(t, "attach automatically reconnects and resyncs uncertain input", func() bool {
+		sess.Drain()
+		return sess.model.conn == deskAttachConnLive && len(sess.model.uncertain) == 1 && sess.model.uncertain[0].InputID == crashID
+	})
+	if sess.model.draft.Text != "survives daemon restart" || sess.model.draft.InputID != restartDraftID {
+		t.Fatalf("draft not preserved across daemon restart: %+v", sess.model.draft)
+	}
+	sess.model.draft.Clear()
+
+	attachTypeKeys(sess.model, "/reconcile "+crashID+" acknowledged inspected")
+	sess.Dispatch(sess.model.HandleKey("\r"))
+	waitDeskCondition(t, "uncertain input reconciled via /reconcile", func() bool {
+		sess.Drain()
+		return len(sess.model.uncertain) == 0 && sess.model.inputsByID[crashID] != nil && sess.model.inputsByID[crashID].InputState == DeskInputReconciled
+	})
+
+	// 7. Clean detach (/detach) leaves the background desk daemon running untouched.
+	beforeDetach, err := daemonClient2.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachTypeKeys(sess.model, "/detach")
+	if act := sess.model.HandleKey("\r"); act.Kind != deskAttachActionNone || !sess.model.quit {
+		t.Fatalf("/detach: act=%+v quit=%v", act, sess.model.quit)
+	}
+	sess.Close()
+
+	afterDetach, err := daemonClient2.Status(context.Background())
+	if err != nil {
+		t.Fatalf("daemon unreachable after attach detach: %v", err)
+	}
+	if !afterDetach.Alive || afterDetach.PID != beforeDetach.PID || afterDetach.ChildPID != beforeDetach.ChildPID || afterDetach.SessionID != beforeDetach.SessionID {
+		t.Fatalf("detach affected background daemon: before=%+v after=%+v", beforeDetach, afterDetach)
+	}
+}
+
+func TestDeskAttachConcurrentMultiClientAndWebUISSE(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	_, _ = startTestDeskDaemon(t, env.options())
+
+	// Start two terminal attach clients concurrently alongside an HTTP SSE
+	// projection client (matching the Tailnet /inbox Web UI stream path).
+	c1 := newDeskAttachSession(context.Background(), deskAttachOpts{ClientID: "tty-a", Dial: dialDeskAttachDefault}, nil)
+	c2 := newDeskAttachSession(context.Background(), deskAttachOpts{ClientID: "tty-b", Dial: dialDeskAttachDefault}, nil)
+	c1.Start()
+	defer c1.Close()
+	c2.Start()
+	defer c2.Close()
+
+	waitDeskCondition(t, "both terminal clients live", func() bool {
+		c1.Drain()
+		c2.Drain()
+		return c1.model.conn == deskAttachConnLive && c2.model.conn == deskAttachConnLive
+	})
+
+	// Hold an unsent draft in client 2 while client 1 and Web UI stream turns.
+	attachTypeKeys(c2.model, "client-2 private draft")
+	c2DraftID := c2.model.draft.InputID
+
+	proj := &DeskDaemonHTTPProjection{Dial: DialDeskDaemon}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/events", proj.ServeEventsSSE)
+	mux.HandleFunc("/submit", proj.ServeSubmit)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	sseCtx, cancelSSE := context.WithCancel(context.Background())
+	defer cancelSSE()
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/events?cursor="+c1.model.cursor, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseResp, err := srv.Client().Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+
+	var sseMu sync.Mutex
+	var sseBuf bytes.Buffer
+	sseDone := make(chan struct{})
+	go func() {
+		defer close(sseDone)
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := sseResp.Body.Read(buf)
+			if n > 0 {
+				sseMu.Lock()
+				_, _ = sseBuf.Write(buf[:n])
+				sseMu.Unlock()
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	// Client 1 submits -> Client 1, Client 2, AND Web UI SSE all receive the live turn.
+	attachTypeKeys(c1.model, "from terminal one")
+	id1 := c1.model.draft.InputID
+	c1.Dispatch(c1.model.HandleKey("\r"))
+	waitDeskCondition(t, "all three concurrent clients receive client 1 turn", func() bool {
+		c1.Drain()
+		c2.Drain()
+		sseMu.Lock()
+		sseText := sseBuf.String()
+		sseMu.Unlock()
+		return c1.model.inputsByID[id1] != nil && c1.model.inputsByID[id1].InputState == DeskInputCompleted &&
+			c2.model.inputsByID[id1] != nil && c2.model.inputsByID[id1].InputState == DeskInputCompleted &&
+			strings.Contains(sseText, "reply: from terminal one")
+	})
+
+	// Web UI submits via HTTP projection -> both terminal clients see it while
+	// Client 2 keeps its unsent draft untouched!
+	webResp, err := srv.Client().Post(srv.URL+"/submit", "application/json", strings.NewReader(`{"input_id":"web-multi-1","client_id":"web-ui","text":"from web inbox"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = webResp.Body.Close()
+	if webResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("web submit status = %d, want 202", webResp.StatusCode)
+	}
+	waitDeskCondition(t, "terminal clients receive web UI turn", func() bool {
+		c1.Drain()
+		c2.Drain()
+		return c1.model.inputsByID["web-multi-1"] != nil && c1.model.inputsByID["web-multi-1"].InputState == DeskInputCompleted &&
+			c2.model.inputsByID["web-multi-1"] != nil && c2.model.inputsByID["web-multi-1"].InputState == DeskInputCompleted
+	})
+	if c2.model.draft.Text != "client-2 private draft" || c2.model.draft.InputID != c2DraftID {
+		t.Fatalf("client 2 draft altered by concurrent turns: %+v", c2.model.draft)
+	}
+
+	// Client 1 detaches cleanly; Client 2 and Web UI remain live and functional.
+	c1.Close()
+	c2.Dispatch(c2.model.HandleKey("\r")) // submit client 2's preserved draft!
+	waitDeskCondition(t, "client 2 and SSE receive turn after client 1 detached", func() bool {
+		c2.Drain()
+		sseMu.Lock()
+		sseText := sseBuf.String()
+		sseMu.Unlock()
+		return c2.model.inputsByID[c2DraftID] != nil && c2.model.inputsByID[c2DraftID].InputState == DeskInputCompleted &&
+			strings.Contains(sseText, "reply: client-2 private draft")
+	})
+
+	cancelSSE()
+	_ = sseResp.Body.Close()
+	<-sseDone
+}
+
+func TestDeskAttachOperatorFenceOfflineGuidanceAndConfigWiring(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir, repo := filepath.Join(dir, "config"), filepath.Join(dir, "repo")
+	for _, d := range []string{cfgDir, repo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", filepath.Join(dir, "state"))
+	cfgDefaultTOML := "repo = " + jsonString(repo) + "\ncoordinator_mode = \"delegated\"\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgDefaultTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Mark ticker as already running in this temp state dir so openDeskSession
+	// never spawns a real background ticker subprocess during tests.
+	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for path, content := range map[string]string{
+		pidPath():    strconv.Itoa(os.Getpid()),
+		socketFile(): (Config{}).coordSocket(),
+		nameFile():   tickerName,
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Subcommand registered and visible in help.
+	if !slices.ContainsFunc(registeredCommands(), func(s string) bool {
+		return strings.HasPrefix(s, "quartermaster desk attach ")
+	}) {
+		t.Fatalf("desk attach missing from registeredCommands: %v", registeredCommands())
+	}
+
+	// 2. Operator fence refuses QUARTERMASTER_LAYER=exec and legacy env.
+	for _, envName := range []string{layerEnv, layerEnvLegacy} {
+		t.Run("fence_"+envName, func(t *testing.T) {
+			t.Setenv(envName, layerExec)
+			err := run([]string{"desk", "attach"})
+			if !errors.Is(err, errLayer2Operator) {
+				t.Fatalf("desk attach under %s=exec: err = %v, want errLayer2Operator", envName, err)
+			}
+			// Direct deskAttachCmd also enforces fence.
+			err = deskAttachCmd(commandEnv{
+				Cfg:    Config{},
+				Stdout: io.Discard,
+				Getenv: func(k string) string {
+					if k == envName {
+						return layerExec
+					}
+					return ""
+				},
+			}, nil)
+			if !errors.Is(err, errLayer2Operator) {
+				t.Fatalf("deskAttachCmd under %s=exec: err = %v, want errLayer2Operator", envName, err)
+			}
+		})
+	}
+
+	// 3. Explicit `quartermaster desk attach` with default [desk] daemon = false:
+	//    - offline gives clear actionable guidance
+	//    - --start starts daemon cleanly and attaches
+	//    - already-live daemon attaches explicitly even when daemon = false
+	defaultCfg := Config{CoordinatorMode: coordinatorModeDelegated, Desk: DeskConfig{Daemon: false}}
+	err := runDeskAttach(defaultCfg, deskAttachOpts{
+		Dial: func() (deskAttachClient, bool) { return nil, false },
+	})
+	if !errors.Is(err, errDeskDaemonDown) || !strings.Contains(err.Error(), "quartermaster desk daemon start") || !strings.Contains(err.Error(), "quartermaster desk attach --start") {
+		t.Fatalf("offline guidance err = %v", err)
+	}
+
+	started := false
+	attached := false
+	fc := &fakeDeskAttachClient{
+		snapshots: []DeskDaemonSnapshot{{Status: DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle}}},
+	}
+	err = runDeskAttach(defaultCfg, deskAttachOpts{
+		Start: true,
+		Dial: func() (deskAttachClient, bool) {
+			if !started {
+				return nil, false
+			}
+			return fc, true
+		},
+		StartDaemon: func(time.Duration) (DeskDaemonStatus, error) {
+			started = true
+			return DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle}, nil
+		},
+		RunTUI: func(context.Context, Config, deskAttachOpts) error {
+			attached = true
+			return nil
+		},
+	})
+	if err != nil || !started || !attached {
+		t.Fatalf("desk attach --start: err=%v started=%v attached=%v", err, started, attached)
+	}
+
+	attached = false
+	err = runDeskAttach(defaultCfg, deskAttachOpts{
+		Dial: func() (deskAttachClient, bool) { return fc, true },
+		RunTUI: func(context.Context, Config, deskAttachOpts) error {
+			attached = true
+			return nil
+		},
+	})
+	if err != nil || !attached {
+		t.Fatalf("explicit attach with daemon=false while live: err=%v attached=%v", err, attached)
+	}
+
+	// Non-TTY stdin returns a clear error instead of failing raw-mode ioctl.
+	err = runDeskAttach(defaultCfg, deskAttachOpts{
+		Dial:   func() (deskAttachClient, bool) { return fc, true },
+		Stdin:  strings.NewReader(""),
+		Stdout: io.Discard,
+	})
+	if err == nil || !strings.Contains(err.Error(), "requires an interactive terminal") {
+		t.Fatalf("non-TTY attach err = %v", err)
+	}
+
+	// Default [desk] daemon = false keeps bare `quartermaster desk` completely unchanged.
+	origAttach := deskOpenAttach
+	t.Cleanup(func() { deskOpenAttach = origAttach })
+
+	var gotAttachOpts []deskAttachOpts
+	deskOpenAttach = func(_ Config, opts deskAttachOpts) error {
+		gotAttachOpts = append(gotAttachOpts, opts)
+		return nil
+	}
+
+	bin, calls := fakeHerdrBin(t, dir, `[{"name":"quartermaster-desk","kind":"pi","status":"idle","pane_id":"p1","cwd":`+jsonString((Config{}).deskDir())+`},{"name":"quartermaster","kind":"pi","status":"idle","pane_id":"p2","cwd":`+jsonString(coordinatorHome())+`}]`, "quartermaster")
+	t.Setenv("HERDR_BIN_PATH", bin)
+	if err := run([]string{"desk"}); err != nil {
+		t.Fatalf("bare desk with default [desk] daemon=false: %v", err)
+	}
+	if len(gotAttachOpts) != 0 {
+		t.Fatalf("bare desk with daemon=false unexpectedly called daemon attach: %+v", gotAttachOpts)
+	}
+	if !strings.Contains(herdrCalls(t, calls), "agent focus quartermaster-desk") {
+		t.Fatalf("bare desk with daemon=false did not focus classic desk session: %s", herdrCalls(t, calls))
+	}
+
+	// 4. Bare `quartermaster desk` with opt-in [desk] daemon = true:
+	//    - attaches with Start=true by default
+	//    - attaches with Start=false when --no-start is set
+	//    - --direct opens classic in-process desk session (does not call attach)
+	//    - refused under QUARTERMASTER_LAYER=exec
+	//    - fails closed in direct coordinator_mode
+
+	cfgDaemonTOML := "repo = " + jsonString(repo) + "\ncoordinator_mode = \"delegated\"\n[desk]\ndaemon = true\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgDaemonTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"desk"}); err != nil {
+		t.Fatalf("desk with [desk] daemon=true: %v", err)
+	}
+	if err := run([]string{"desk", "--no-start"}); err != nil {
+		t.Fatalf("desk --no-start with [desk] daemon=true: %v", err)
+	}
+	if len(gotAttachOpts) != 2 || !gotAttachOpts[0].Start || gotAttachOpts[1].Start {
+		t.Fatalf("attach calls = %+v, want [Start:true, Start:false]", gotAttachOpts)
+	}
+
+	// Operator fence also refuses bare `quartermaster desk` attach under Layer 2.
+	t.Run("desk_daemon_layer2_fence", func(t *testing.T) {
+		t.Setenv(layerEnv, layerExec)
+		err := run([]string{"desk"})
+		if !errors.Is(err, errLayer2Operator) {
+			t.Fatalf("desk under exec layer err = %v, want errLayer2Operator", err)
+		}
+	})
+
+	// Flag validation for [desk] daemon = true.
+	parseFlags := func(args ...string) ([]string, *flag.FlagSet, bool, bool) {
+		fs := flag.NewFlagSet("desk", flag.ContinueOnError)
+		fs.String("agent", "", "")
+		d := fs.Bool("direct", false, "")
+		ns := fs.Bool("no-start", false, "")
+		fs.Bool("exec", false, "")
+		pos, err := interspersed(fs, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pos, fs, *d, *ns
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, ""},
+		{[]string{"--no-start"}, ""},
+		{[]string{"--direct"}, ""},
+		{[]string{"--direct", "--agent", "claude"}, ""},
+		{[]string{"--direct", "--no-start"}, "exclusive"},
+		{[]string{"--agent", "pi"}, "--agent requires --direct"},
+		{[]string{"--exec"}, "not --exec"},
+		{[]string{"--no-start", "attach"}, "put flags after the subcommand: quartermaster desk attach"},
+	} {
+		pos, fs, d, ns := parseFlags(tc.args...)
+		err := deskDaemonOpenArgsCheck(pos, fs, d, ns)
+		if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("deskDaemonOpenArgsCheck(%q) = %v, want %q", tc.args, err, tc.want)
+		}
+	}
+
+	// --direct bypasses background daemon attach and invokes classic openDeskSession.
+	beforeAttachCalls := len(gotAttachOpts)
+	if err := run([]string{"desk", "--direct"}); err != nil {
+		t.Fatalf("desk --direct with [desk] daemon=true: %v", err)
+	}
+	if len(gotAttachOpts) != beforeAttachCalls {
+		t.Fatal("desk --direct unexpectedly called daemon attach")
+	}
+	if strings.Count(herdrCalls(t, calls), "agent focus quartermaster-desk") < 2 {
+		t.Fatalf("desk --direct did not focus in-process desk via herdr: %s", herdrCalls(t, calls))
+	}
+
+	// Direct coordinator_mode fails closed even when [desk] daemon = true.
+	cfgDirectTOML := "repo = " + jsonString(repo) + "\n[desk]\ndaemon = true\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgDirectTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"desk"}); err == nil || !strings.Contains(err.Error(), `quartermaster desk needs coordinator_mode = "delegated"`) {
+		t.Fatalf("desk with daemon=true in direct mode err = %v", err)
+	}
+}
+
+func TestDeskAttachUnsettledRotateRefusedPreservesTimelineAndDraft(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	_, _ = startTestDeskDaemon(t, env.options())
+
+	sess := newDeskAttachSession(context.Background(), deskAttachOpts{
+		ClientID: "tty-unsettled",
+		Dial:     dialDeskAttachDefault,
+	}, nil)
+	sess.Start()
+	defer sess.Close()
+
+	waitDeskCondition(t, "attach live", func() bool {
+		sess.Drain()
+		return sess.model.conn == deskAttachConnLive
+	})
+
+	// Start a held turn so the daemon is actively busy (unsettled).
+	attachTypeKeys(sess.model, "HOLD mid-turn")
+	holdID := sess.model.draft.InputID
+	sess.Dispatch(sess.model.HandleKey("\r"))
+	waitDeskCondition(t, "held turn running", func() bool {
+		sess.Drain()
+		_, err := os.Stat(env.inTurnPath)
+		return err == nil && sess.model.busy
+	})
+
+	// Request /new while unsettled -> daemon rejects with 409 unsettled, keeping timeline intact.
+	attachTypeKeys(sess.model, "/new while busy")
+	sess.Dispatch(sess.model.HandleKey("\r"))
+	waitDeskCondition(t, "unsettled rotate refused", func() bool {
+		sess.Drain()
+		return strings.Contains(sess.model.statusMsg, "Rotate refused:") && !sess.model.rotating
+	})
+
+	// Type an unsent draft while the held turn completes -> preserved across turn completion!
+	attachTypeKeys(sess.model, "next prompt waiting")
+	nextDraftID := sess.model.draft.InputID
+	if err := os.WriteFile(env.holdPath, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "held turn settles", func() bool {
+		sess.Drain()
+		it := sess.model.inputsByID[holdID]
+		return it != nil && it.InputState == DeskInputCompleted && !sess.model.busy
+	})
+	if sess.model.draft.Text != "next prompt waiting" || sess.model.draft.InputID != nextDraftID {
+		t.Fatalf("unsent draft disturbed during turn completion: %+v", sess.model.draft)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestDeskAttachFDLoopRealDaemonAndCtrlCDetach(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	daemonClient, _ := startTestDeskDaemon(t, env.options())
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = inR.Close()
+		_ = inW.Close()
+	}()
+
+	var out syncBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	loopErr := make(chan error, 1)
+	go func() {
+		loopErr <- runDeskAttachFDLoop(ctx, inR, &out, func() (int, int) { return 110, 32 }, deskAttachOpts{
+			ClientID: "tty-fdloop",
+			Dial:     dialDeskAttachDefault,
+		})
+	}()
+
+	waitDeskCondition(t, "initial live frame rendered", func() bool {
+		return strings.Contains(out.String(), "DESK ATTACH · Live")
+	})
+
+	// Type a message + Enter into stdin pipe and wait for live streamed reply.
+	if _, err := inW.WriteString("hello over terminal loop\r"); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "streamed reply rendered on terminal output", func() bool {
+		s := out.String()
+		return strings.Contains(s, "reply: hello over terminal loop") && strings.Contains(s, "[done]")
+	})
+
+	// Detach cleanly with Ctrl-C when composer is idle; daemon must stay alive untouched.
+	before, err := daemonClient.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inW.WriteString("\x03"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-loopErr:
+		if err != nil {
+			t.Fatalf("runDeskAttachFDLoop returned error on Ctrl-C detach: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Ctrl-C detach")
+	}
+
+	after, err := daemonClient.Status(context.Background())
+	if err != nil {
+		t.Fatalf("daemon unreachable after Ctrl-C detach: %v", err)
+	}
+	if !after.Alive || after.PID != before.PID || after.ChildPID != before.ChildPID || after.SessionID != before.SessionID {
+		t.Fatalf("Ctrl-C detach affected daemon: before=%+v after=%+v", before, after)
+	}
+}

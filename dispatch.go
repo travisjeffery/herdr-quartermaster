@@ -1334,13 +1334,42 @@ func deskAckCmd(env coordinatorCLIEnv, args []string, out io.Writer) error {
 	return nil
 }
 
-// deskOpenCmd is bare `quartermaster desk [--agent K]`, its arguments as the
-// shared flag set parsed them: open or focus the desk session
-// (openDeskSession), notifying when that fails, since the herdr action
-// that runs it shows no output.
-func deskOpenCmd(cfg Config, h Herdr, kind string, pos []string, flags *flag.FlagSet) error {
-	if err := deskOpenArgsCheck(pos, flags); err != nil {
-		return err
+// deskOpenAttach runs the thin terminal client when bare `quartermaster desk`
+// attaches under `[desk] daemon = true`; tests may override it.
+var deskOpenAttach = runDeskAttach
+
+// deskOpenCmd is bare `quartermaster desk [--agent K] [--direct] [--no-start]`.
+// With default `[desk] daemon = false`, it opens or focuses the in-process desk
+// session (openDeskSession) unchanged. With opt-in `[desk] daemon = true` and
+// without `--direct`, it attaches to the supervised background desk daemon
+// (auto-starting it cleanly if stopped unless `--no-start`).
+func deskOpenCmd(cfg Config, h Herdr, kind string, direct, noStart bool, pos []string, flags *flag.FlagSet) error {
+	if cfg.Desk.Daemon {
+		if err := deskDaemonOpenArgsCheck(pos, flags, direct, noStart); err != nil {
+			return err
+		}
+		if !direct {
+			if layer2Caller(os.Getenv) {
+				op := cfg.operatorName()
+				return fmt.Errorf("%w: `quartermaster desk` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) so the bead's autonomy level decides, and leave a step above it on its bead as needs_me for %s",
+					errLayer2Operator, op, layerEnv, layerExec, op)
+			}
+			if !cfg.Delegated() {
+				return errDeskDirectMode(cfg)
+			}
+			return deskOpenAttach(cfg, deskAttachOpts{
+				Start:  !noStart,
+				Wait:   deskDaemonStartWait,
+				Limit:  deskDaemonEventDefaultLimit,
+				Stdin:  os.Stdin,
+				Stdout: os.Stdout,
+				Getenv: os.Getenv,
+			})
+		}
+	} else {
+		if err := deskOpenArgsCheck(pos, flags); err != nil {
+			return err
+		}
 	}
 	msg, err := openDeskSession(cfg, h, kind)
 	if err != nil {
@@ -1351,14 +1380,14 @@ func deskOpenCmd(cfg Config, h Herdr, kind string, pos []string, flags *flag.Fla
 	return nil
 }
 
-// deskOpenArgsCheck refuses what bare `quartermaster desk` doesn't take: a
-// subcommand after flags, any other positional argument, or any flag set on
-// the shared flag set but --agent, rather than ignore it.
+// deskOpenArgsCheck refuses what bare `quartermaster desk` (with default
+// `[desk] daemon = false`) doesn't take: a subcommand after flags, any other
+// positional argument, or any flag set on the shared flag set but --agent.
 func deskOpenArgsCheck(pos []string, flags *flag.FlagSet) error {
-	if len(pos) > 0 && deskSubcommands[pos[0]] {
-		return fmt.Errorf("put flags after the subcommand: quartermaster desk %s [flags]", pos[0])
-	}
 	if len(pos) > 0 {
+		if _, reg := lookupSubcommand(cmdParentDesk, pos); deskSubcommands[pos[0]] || reg {
+			return fmt.Errorf("put flags after the subcommand: quartermaster desk %s [flags]", pos[0])
+		}
 		return errUnknownDeskCommand(pos[0])
 	}
 	var set []string
@@ -1369,6 +1398,47 @@ func deskOpenArgsCheck(pos []string, flags *flag.FlagSet) error {
 	})
 	if len(set) > 0 {
 		return fmt.Errorf("desk takes only --agent, not %s (`quartermaster coordinator` takes --direct, --exec and --handoff; `desk status` and `desk ask` take their flags after the subcommand)", strings.Join(set, ", "))
+	}
+	return nil
+}
+
+// deskDaemonOpenArgsCheck validates flags for bare `quartermaster desk` when
+// opt-in `[desk] daemon = true` is enabled.
+func deskDaemonOpenArgsCheck(pos []string, flags *flag.FlagSet, direct, noStart bool) error {
+	if len(pos) > 0 {
+		if _, reg := lookupSubcommand(cmdParentDesk, pos); deskSubcommands[pos[0]] || reg {
+			return fmt.Errorf("put flags after the subcommand: quartermaster desk %s [flags]", pos[0])
+		}
+		return errUnknownDeskCommand(pos[0])
+	}
+	if direct && noStart {
+		return errors.New("desk: --direct and --no-start are exclusive")
+	}
+	var set []string
+	agentSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if direct {
+			if f.Name != "direct" && f.Name != "agent" {
+				set = append(set, "--"+f.Name)
+			}
+			return
+		}
+		if f.Name == "agent" {
+			agentSet = true
+			return
+		}
+		if f.Name != "no-start" {
+			set = append(set, "--"+f.Name)
+		}
+	})
+	if agentSet {
+		return errors.New("desk ([desk] daemon = true): --agent requires --direct (the supervised background desk daemon runs pi only)")
+	}
+	if len(set) > 0 {
+		if direct {
+			return fmt.Errorf("desk --direct takes only --agent, not %s", strings.Join(set, ", "))
+		}
+		return fmt.Errorf("desk ([desk] daemon = true) takes only --direct or --no-start, not %s", strings.Join(set, ", "))
 	}
 	return nil
 }
