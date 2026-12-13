@@ -36,9 +36,12 @@ import (
 //     flock files. Where the legacy lock is non-blocking the Postgres lock is a
 //     try-lock that fails with store.ErrBusy.
 //   - Task references: a column that is the only copy of a task reference must
-//     name an existing task (store.ErrTaskNotFound otherwise). A column that only
-//     indexes a reference whose lossless copy lives in a JSON payload is filled
-//     when the task exists and left NULL otherwise.
+//     name an existing task (store.ErrTaskNotFound otherwise), except the
+//     append-only audit journal (journal_entries.task_id), which preserves
+//     non-task subjects (such as "quartermaster-exec" or refused tap targets)
+//     verbatim. A column that only indexes a reference whose lossless copy
+//     lives in a JSON payload is filled when the task exists and left NULL
+//     otherwise.
 //   - Timestamps are truncated to microseconds (PostgreSQL precision) before
 //     they are written so a write's return value equals a later read.
 
@@ -1059,16 +1062,17 @@ func (o *OpsStore) QueueOutbox(ctx context.Context, msg store.OutboxMessage) err
 	if err != nil {
 		return err
 	}
-	q, err := o.q()
-	if err != nil {
+	return o.inTx(ctx, func(tx pgx.Tx) error {
+		if err := opxXactLock(ctx, tx, "outbox:"+host); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO qm_core.outbox_messages (host, agent_name, kind, body)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (host, agent_name, kind) WHERE delivered_at IS NULL
+			DO UPDATE SET body = EXCLUDED.body, created_at = now()`, host, msg.Agent, kind, msg.Body)
 		return err
-	}
-	_, err = q.Exec(ctx, `
-		INSERT INTO qm_core.outbox_messages (host, agent_name, kind, body)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (host, agent_name, kind) WHERE delivered_at IS NULL
-		DO UPDATE SET body = EXCLUDED.body, created_at = now()`, host, msg.Agent, kind, msg.Body)
-	return opxMapErr(err)
+	})
 }
 
 func (o *OpsStore) ListOutbox(ctx context.Context, host string) ([]store.OutboxMessage, error) {

@@ -385,20 +385,29 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 		t.Fatalf("SaveAutonomy level 12 = %v, want ErrInvalidInput", err)
 	}
 
-	// Journal.
+	// Journal: real task IDs, non-task subjects (Layer 2 and refused tap targets),
+	// and empty subjects all persist and round-trip verbatim.
 	if err := o.AppendJournal(ctx, store.JournalRecord{At: now.Add(-time.Hour), Kind: "check", Bead: "task-1", Class: 2, Text: "old"}); err != nil {
 		t.Fatalf("AppendJournal old: %v", err)
 	}
 	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "check", Bead: "task-1", Class: 2, Pass: true, Text: "ok", Action: "merge", Amount: "10"}); err != nil {
 		t.Fatalf("AppendJournal: %v", err)
 	}
+	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "prompt", Bead: "quartermaster-exec", Class: -1, Text: "layer2 answered"}); err != nil {
+		t.Fatalf("AppendJournal non-task subject: %v", err)
+	}
+	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "tap", Bead: "unknown-refused-target", Class: -1, Text: "TAP REFUSED: expired"}); err != nil {
+		t.Fatalf("AppendJournal refused tap target: %v", err)
+	}
 	if err := o.AppendJournal(ctx, store.JournalRecord{Kind: "fleet"}); err != nil {
 		t.Fatalf("AppendJournal no task: %v", err)
 	}
-	if jrecs, err := o.ReadJournal(ctx, now.Add(-time.Second)); err != nil || len(jrecs) != 2 || !jrecs[0].Pass || jrecs[0].Amount != "10" || jrecs[1].Bead != "" {
+	if jrecs, err := o.ReadJournal(ctx, now.Add(-time.Second)); err != nil || len(jrecs) != 4 ||
+		!jrecs[0].Pass || jrecs[0].Amount != "10" ||
+		jrecs[1].Bead != "quartermaster-exec" || jrecs[2].Bead != "unknown-refused-target" || jrecs[3].Bead != "" {
 		t.Fatalf("ReadJournal: %+v err=%v", jrecs, err)
 	}
-	if jrecs, err := o.ReadJournal(ctx, time.Time{}); err != nil || len(jrecs) != 3 || jrecs[0].Text != "old" {
+	if jrecs, err := o.ReadJournal(ctx, time.Time{}); err != nil || len(jrecs) != 5 || jrecs[0].Text != "old" {
 		t.Fatalf("ReadJournal all: %+v err=%v", jrecs, err)
 	}
 	if jrecs, err := o.ReadJournal(ctx, now.Add(500*time.Nanosecond)); err != nil || len(jrecs) != 0 {
@@ -769,9 +778,6 @@ func opxTestOpsStoreTaskReferencesAndValidation(t *testing.T, e *opxEnv) {
 	if _, err := o.WriteInboxEvent(ctx, store.InboxEvent{Bead: "no-such-task", Kind: "needs_you", At: now}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("WriteInboxEvent unknown task = %v, want ErrTaskNotFound", err)
 	}
-	if err := o.AppendJournal(ctx, store.JournalRecord{Kind: "check", Bead: "no-such-task"}); !errors.Is(err, store.ErrTaskNotFound) {
-		t.Fatalf("AppendJournal unknown task = %v, want ErrTaskNotFound", err)
-	}
 	if err := o.SaveTimer(ctx, store.Timer{ID: "tm-x", Bead: "no-such-task", DueAt: now}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("SaveTimer unknown task = %v, want ErrTaskNotFound", err)
 	}
@@ -780,6 +786,17 @@ func opxTestOpsStoreTaskReferencesAndValidation(t *testing.T, e *opxEnv) {
 	}
 	if err := o.SaveQuestionCard(ctx, store.QuestionCard{Bead: "no-such-task", Hash: "h", Question: "q"}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("SaveQuestionCard unknown task = %v, want ErrTaskNotFound", err)
+	}
+	// The append-only audit journal accepts and preserves non-task subjects
+	// (such as "quartermaster-exec" and refused tap targets) verbatim.
+	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "prompt", Bead: "quartermaster-exec", Class: -1, Text: "answered"}); err != nil {
+		t.Fatalf("AppendJournal quartermaster-exec: %v", err)
+	}
+	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "tap", Bead: "no-such-task", Class: -1, Text: "refused"}); err != nil {
+		t.Fatalf("AppendJournal unknown task refusal: %v", err)
+	}
+	if jrecs, err := o.ReadJournal(ctx, now); err != nil || len(jrecs) != 2 || jrecs[0].Bead != "quartermaster-exec" || jrecs[1].Bead != "no-such-task" {
+		t.Fatalf("ReadJournal non-task subjects: %+v err=%v", jrecs, err)
 	}
 	// Columns that only index a lossless JSON copy accept unknown tasks.
 	if _, _, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Bead: "no-such-task", At: now}); err != nil {
@@ -1313,6 +1330,139 @@ func opxTestOpsStoreConcurrencyInvariants(t *testing.T, e *opxEnv) {
 	if wins != 1 {
 		t.Fatalf("ConsumeOutbox concurrent winners = %d, want exactly 1", wins)
 	}
+
+	// QueueOutbox acquires the same per-host xact advisory lock as MoveOutbox:
+	// holding outbox:local blocks local QueueOutbox without blocking remote hosts.
+	lockTx, err := e.app.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin outbox lock tx: %v", err)
+	}
+	defer func() { _ = lockTx.Rollback(context.Background()) }()
+	if err := opxXactLock(ctx, lockTx, "outbox:"+store.OutboxHostLocal); err != nil {
+		t.Fatalf("opxXactLock outbox:local: %v", err)
+	}
+	queuedCh := make(chan error, 1)
+	go func() {
+		queuedCh <- o.QueueOutbox(ctx, store.OutboxMessage{
+			Host:  store.OutboxHostLocal,
+			Agent: "lock-target",
+			Kind:  store.OutboxKindBrief,
+			Body:  "after-lock",
+		})
+	}()
+	// Remote hosts lock under their own namespace and do not wait on outbox:local.
+	if err := o.QueueOutbox(ctx, store.OutboxMessage{
+		Host:  "box-other",
+		Agent: "lock-target",
+		Kind:  store.OutboxKindBrief,
+		Body:  "remote-body",
+	}); err != nil {
+		t.Fatalf("QueueOutbox remote while local locked: %v", err)
+	}
+	lockID := uint64(opxLockID("xact:outbox:" + store.OutboxHostLocal))
+	lockHi, lockLo := uint32(lockID>>32), uint32(lockID)
+	waitDeadline := time.Now().Add(3 * time.Second)
+	lockWaiting := false
+	for time.Now().Before(waitDeadline) {
+		var waiters int
+		if err := e.admin.Pool().QueryRow(ctx, `
+			SELECT count(*) FROM pg_locks
+			WHERE locktype = 'advisory' AND objsubid = 1 AND NOT granted
+			  AND classid = $1::oid AND objid = $2::oid`,
+			lockHi, lockLo).Scan(&waiters); err != nil {
+			t.Fatalf("query pg_locks advisory waiter: %v", err)
+		}
+		if waiters > 0 {
+			lockWaiting = true
+			break
+		}
+		select {
+		case err := <-queuedCh:
+			t.Fatalf("local QueueOutbox returned while outbox:local lock was held: err=%v", err)
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !lockWaiting {
+		t.Fatalf("local QueueOutbox did not wait on outbox:local advisory lock")
+	}
+	if err := lockTx.Commit(ctx); err != nil {
+		t.Fatalf("commit outbox lock tx: %v", err)
+	}
+	select {
+	case err := <-queuedCh:
+		if err != nil {
+			t.Fatalf("local QueueOutbox after lock release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("local QueueOutbox timed out after lock release")
+	}
+	if msg, ok, err := o.ConsumeOutbox(ctx, store.OutboxHostLocal, "lock-target", store.OutboxKindBrief); err != nil || !ok || msg.Body != "after-lock" {
+		t.Fatalf("ConsumeOutbox after lock release: %+v ok=%v err=%v", msg, ok, err)
+	}
+	if err := o.ClearOutbox(ctx, "lock-target"); err != nil {
+		t.Fatalf("ClearOutbox lock-target: %v", err)
+	}
+
+	// Concurrent MoveOutbox(from, to) + QueueOutbox(local, to, brief) never
+	// returns ErrConflict and leaves consistent pending messages under either
+	// serialization order.
+	for i := range 40 {
+		from := fmt.Sprintf("move-from-%d", i)
+		to := fmt.Sprintf("move-to-%d", i)
+		if err := o.QueueOutbox(ctx, store.OutboxMessage{
+			Host: store.OutboxHostLocal, Agent: from, Kind: store.OutboxKindBrief, Body: "from-brief",
+		}); err != nil {
+			t.Fatalf("iter %d seed from brief: %v", i, err)
+		}
+		if err := o.QueueOutbox(ctx, store.OutboxMessage{
+			Host: store.OutboxHostLocal, Agent: from, Kind: store.OutboxKindAutonomy, Body: "from-auto",
+		}); err != nil {
+			t.Fatalf("iter %d seed from autonomy: %v", i, err)
+		}
+		raceStart := make(chan struct{})
+		var moveErr, queueErr error
+		var rwg sync.WaitGroup
+		rwg.Add(2)
+		go func() {
+			defer rwg.Done()
+			<-raceStart
+			moveErr = o.MoveOutbox(ctx, from, to)
+		}()
+		go func() {
+			defer rwg.Done()
+			<-raceStart
+			queueErr = o.QueueOutbox(ctx, store.OutboxMessage{
+				Host: store.OutboxHostLocal, Agent: to, Kind: store.OutboxKindBrief, Body: "to-brief",
+			})
+		}()
+		close(raceStart)
+		rwg.Wait()
+		if moveErr != nil {
+			t.Fatalf("iter %d concurrent MoveOutbox failed: %v", i, moveErr)
+		}
+		if queueErr != nil {
+			t.Fatalf("iter %d concurrent QueueOutbox failed: %v", i, queueErr)
+		}
+		toBrief, ok, err := o.ConsumeOutbox(ctx, store.OutboxHostLocal, to, store.OutboxKindBrief)
+		if err != nil || !ok || toBrief.Body != "to-brief" {
+			t.Fatalf("iter %d to brief = (%+v, ok=%v, err=%v), want body %q", i, toBrief, ok, err, "to-brief")
+		}
+		toAuto, ok, err := o.ConsumeOutbox(ctx, store.OutboxHostLocal, to, store.OutboxKindAutonomy)
+		if err != nil || !ok || toAuto.Body != "from-auto" {
+			t.Fatalf("iter %d to autonomy = (%+v, ok=%v, err=%v), want body %q", i, toAuto, ok, err, "from-auto")
+		}
+		if fromAuto, ok, err := o.ConsumeOutbox(ctx, store.OutboxHostLocal, from, store.OutboxKindAutonomy); err != nil || ok {
+			t.Fatalf("iter %d from autonomy should have moved: (%+v, ok=%v, err=%v)", i, fromAuto, ok, err)
+		}
+		fromBrief, ok, err := o.ConsumeOutbox(ctx, store.OutboxHostLocal, from, store.OutboxKindBrief)
+		if err != nil {
+			t.Fatalf("iter %d consume from brief: %v", i, err)
+		}
+		if ok && fromBrief.Body != "from-brief" {
+			t.Fatalf("iter %d skipped from brief body = %q, want %q", i, fromBrief.Body, "from-brief")
+		}
+	}
 }
 
 func opxTestOperationalStoresRoleBoundaries(t *testing.T, e *opxEnv) {
@@ -1678,6 +1828,9 @@ func opxTestOperationalStoresLegacyParity(t *testing.T, e *opxEnv) {
 		}
 		if err := b.ops.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "check", Bead: "task-p1", Class: 2, Pass: true, Text: "ok"}); err != nil {
 			t.Fatalf("%s AppendJournal: %v", name, err)
+		}
+		if err := b.ops.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "prompt", Bead: "quartermaster-exec", Class: -1, Text: "layer2 answered"}); err != nil {
+			t.Fatalf("%s AppendJournal non-task: %v", name, err)
 		}
 		if s.journal, err = b.ops.ReadJournal(ctx, now); err != nil {
 			t.Fatalf("%s ReadJournal: %v", name, err)
