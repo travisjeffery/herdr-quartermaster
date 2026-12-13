@@ -1430,6 +1430,177 @@ func TestListenNotifyAndDedicatedDial(t *testing.T) {
 	}
 }
 
+func TestMigration0008JournalEntriesDropTaskFKAndReviewSchemaConstraints(t *testing.T) {
+	t.Parallel()
+	pg := startEphemeralPG(t, pgClusterOpts{})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, err := Open(ctx, pg.baseConfig(pg.osUser))
+	if err != nil {
+		t.Fatalf("open admin db: %v", err)
+	}
+	t.Cleanup(db.Close)
+
+	if err := db.BootstrapRoles(ctx); err != nil {
+		t.Fatalf("BootstrapRoles: %v", err)
+	}
+
+	migs, err := LoadMigrations()
+	if err != nil {
+		t.Fatalf("LoadMigrations: %v", err)
+	}
+	if len(migs) < 8 || migs[7].Name != "0008_journal_entries_drop_task_fk" {
+		t.Fatalf("expected migration 0008_journal_entries_drop_task_fk, got len=%d", len(migs))
+	}
+
+	// Apply migrations 0001..0007 first so we exercise upgrading an existing DB.
+	res7, err := db.migrateWith(ctx, migs[:7])
+	if err != nil {
+		t.Fatalf("migrate 0001..0007: %v", err)
+	}
+	if res7.CurrentVersion != 7 {
+		t.Fatalf("CurrentVersion after 0001..0007 = %d, want 7", res7.CurrentVersion)
+	}
+	if _, err := db.EnsureIdentity(ctx, pg.installationID, pg.historyLineage); err != nil {
+		t.Fatalf("EnsureIdentity: %v", err)
+	}
+	if _, err := db.Pool().Exec(ctx, `
+		INSERT INTO qm_core.tasks (id, title, status) VALUES ('qm-j-1', 'Existing task', 'open')
+	`); err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+	if _, err := db.Pool().Exec(ctx, `
+		INSERT INTO qm_core.journal_entries (kind, task_id, class, text) VALUES
+			('check', 'qm-j-1', 2, 'pre-upgrade task entry'),
+			('fleet', NULL, -1, 'pre-upgrade global entry')
+	`); err != nil {
+		t.Fatalf("seed pre-upgrade journal_entries: %v", err)
+	}
+
+	// Pre-0008 rejects non-task subjects with foreign_key_violation (23503).
+	if _, err := db.Pool().Exec(ctx, `
+		INSERT INTO qm_core.journal_entries (kind, task_id, class, text)
+		VALUES ('prompt', 'quartermaster-exec', -1, 'blocked before 0008')
+	`); !isPGCode(err, "23503") {
+		t.Fatalf("pre-0008 non-task journal_entries insert = %v, want PG 23503", err)
+	}
+
+	// Migration 0006 already allows empty pre-round-1 state ('') on review_loops
+	// while still rejecting invalid states and preserving active-cycle review_rounds
+	// uniqueness on (task_id, round) and (task_id, head_sha).
+	appDB := pg.openRole(t, RoleApp)
+	if _, err := appDB.Pool().Exec(ctx, `
+		INSERT INTO qm_core.review_loops (task_id, state, notified_head_sha)
+		VALUES ('qm-j-1', '', $1)
+	`, strings.Repeat("a", 40)); err != nil {
+		t.Fatalf("insert empty pre-round-1 review_loops state failed: %v", err)
+	}
+	if _, err := appDB.Pool().Exec(ctx, `
+		UPDATE qm_core.review_loops SET state = 'bogus' WHERE task_id = 'qm-j-1'
+	`); !isPGCode(err, "23514") {
+		t.Fatalf("bogus review_loops state = %v, want PG 23514", err)
+	}
+	shaA := strings.Repeat("a", 40)
+	shaB := strings.Repeat("b", 40)
+	if _, err := appDB.Pool().Exec(ctx, `
+		INSERT INTO qm_core.review_rounds (task_id, round, head_sha, requested_at)
+		VALUES ('qm-j-1', 1, $1, now())
+	`, shaA); err != nil {
+		t.Fatalf("insert review_rounds round 1: %v", err)
+	}
+	if _, err := appDB.Pool().Exec(ctx, `
+		INSERT INTO qm_core.review_rounds (task_id, round, head_sha, requested_at)
+		VALUES ('qm-j-1', 1, $1, now())
+	`, shaB); !isPGCode(err, "23505") {
+		t.Fatalf("duplicate (task_id, round) = %v, want PG 23505", err)
+	}
+	if _, err := appDB.Pool().Exec(ctx, `
+		INSERT INTO qm_core.review_rounds (task_id, round, head_sha, requested_at)
+		VALUES ('qm-j-1', 2, $1, now())
+	`, shaA); !isPGCode(err, "23505") {
+		t.Fatalf("duplicate (task_id, head_sha) = %v, want PG 23505", err)
+	}
+
+	// Apply remaining migrations (including 0008) and verify idempotency.
+	resAll, err := db.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("Migrate to latest: %v", err)
+	}
+	if !slices.Contains(resAll.Applied, 8) || resAll.CurrentVersion != len(migs) {
+		t.Fatalf("Migrate result = %+v, want Applied containing 8 and CurrentVersion %d", resAll, len(migs))
+	}
+	resIdem, err := db.Migrate(ctx)
+	if err != nil || len(resIdem.Applied) != 0 {
+		t.Fatalf("idempotent Migrate = (%+v, %v), want 0 newly applied", resIdem, err)
+	}
+
+	// Verify zero FK constraints remain on qm_core.journal_entries and index survives.
+	var fkCount int
+	if err := db.Pool().QueryRow(ctx, `
+		SELECT count(*)
+		FROM pg_constraint c
+		JOIN pg_class r ON r.oid = c.conrelid
+		JOIN pg_namespace n ON n.oid = r.relnamespace
+		WHERE n.nspname = 'qm_core' AND r.relname = 'journal_entries' AND c.contype = 'f'
+	`).Scan(&fkCount); err != nil {
+		t.Fatalf("query journal_entries FK constraints: %v", err)
+	}
+	if fkCount != 0 {
+		t.Fatalf("qm_core.journal_entries still has %d FK constraint(s), want 0", fkCount)
+	}
+	var taskIdx *string
+	if err := db.Pool().QueryRow(ctx, `SELECT to_regclass('qm_core.idx_journal_entries_task')::text`).Scan(&taskIdx); err != nil || taskIdx == nil {
+		t.Fatalf("idx_journal_entries_task missing after 0008 (err=%v)", err)
+	}
+
+	// Post-0008: qm_app and qm_authority can insert non-task subjects while qm_worker remains denied.
+	if _, err := appDB.Pool().Exec(ctx, `
+		INSERT INTO qm_core.journal_entries (kind, task_id, class, text) VALUES
+			('prompt', 'quartermaster-exec', -1, 'layer2 answer'),
+			('tap', 'unknown-refused-target', -1, 'TAP REFUSED: bad signature')
+	`); err != nil {
+		t.Fatalf("post-0008 qm_app non-task journal_entries insert: %v", err)
+	}
+	authDB := pg.openRole(t, RoleAuthority)
+	if _, err := authDB.Pool().Exec(ctx, `
+		INSERT INTO qm_core.journal_entries (kind, task_id, class, text)
+		VALUES ('tap', 'deleted-task-refusal', -1, 'TAP REFUSED: expired')
+	`); err != nil {
+		t.Fatalf("post-0008 qm_authority non-task journal_entries insert: %v", err)
+	}
+	workerDB := pg.openRole(t, RoleWorker)
+	if _, err := workerDB.Pool().Exec(ctx, `
+		INSERT INTO qm_core.journal_entries (kind, task_id, class, text)
+		VALUES ('prompt', 'quartermaster-exec', -1, 'must fail')
+	`); !isPGCode(err, "42501") {
+		t.Fatalf("post-0008 qm_worker journal_entries insert = %v, want PG 42501", err)
+	}
+
+	// Verify pre-upgrade and non-task rows are all visible through qm_views.journal_v.
+	roDB := pg.openRole(t, RoleReadOnly)
+	rows, err := roDB.Pool().Query(ctx, `SELECT COALESCE(task_id, ''), text_redacted FROM qm_views.journal_v ORDER BY id`)
+	if err != nil {
+		t.Fatalf("query qm_views.journal_v: %v", err)
+	}
+	defer rows.Close()
+	var gotTasks []string
+	for rows.Next() {
+		var taskID, text string
+		if err := rows.Scan(&taskID, &text); err != nil {
+			t.Fatalf("scan journal_v: %v", err)
+		}
+		gotTasks = append(gotTasks, taskID)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("journal_v rows err: %v", err)
+	}
+	wantTasks := []string{"qm-j-1", "", "quartermaster-exec", "unknown-refused-target", "deleted-task-refusal"}
+	if !slices.Equal(gotTasks, wantTasks) {
+		t.Fatalf("qm_views.journal_v task_ids = %v, want %v", gotTasks, wantTasks)
+	}
+}
+
 func ptrStr(s string) *string { return &s }
 
 func isPGCode(err error, want string) bool {
