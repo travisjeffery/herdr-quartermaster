@@ -25,6 +25,15 @@ var (
 	// ErrKeyHygiene indicates a signing or cursor encryption key violates D9
 	// isolation (e.g. located inside PGDATA).
 	ErrKeyHygiene = errors.New("secret key hygiene violation")
+	// ErrNoVerifiedImportBaseline indicates PostgreSQL has no verified
+	// qm_core.store_import_runs record to compare against.
+	ErrNoVerifiedImportBaseline = errors.New("no verified import baseline in qm_core.store_import_runs")
+	// ErrBaselineMismatch indicates the supplied legacy source or store identity
+	// does not match the verified import baseline in qm_core.store_import_runs.
+	ErrBaselineMismatch = errors.New("legacy source does not match verified import baseline")
+	// ErrPostCutoverDivergence indicates one or more non-allowlisted domains
+	// diverged in PostgreSQL relative to the verified import baseline.
+	ErrPostCutoverDivergence = errors.New("post-cutover divergence detected in PostgreSQL")
 )
 
 // Options configures one execution of Import (normal, --dry-run, or --verify-only).
@@ -399,4 +408,110 @@ type ExportReport struct {
 	ClosedTasks        []string             `json:"closed_tasks,omitempty"`
 	ClosedTaskManifest []ExportedClosedTask `json:"closed_task_manifest,omitempty"`
 	Files              []ExportFileDigest   `json:"files"`
+}
+
+// DivergenceOptions configures a strictly read-only post-cutover divergence
+// inspection comparing live PostgreSQL rows against the verified import baseline.
+type DivergenceOptions struct {
+	// FromBeads is the frozen legacy .beads directory path (optional when
+	// BeadsReader is supplied or the verified import contained no tasks/memories).
+	FromBeads string
+	// FromState is the frozen legacy Quartermaster state directory path.
+	FromState string
+	// FromSnapshot permits comparing against an offline copy of the frozen
+	// legacy snapshot whose file mtimes may differ from the original import
+	// fingerprints while still requiring exact table-count and canonical
+	// parity-hash equality against qm_core.store_import_runs.
+	FromSnapshot bool
+	// BeadsReader optionally overrides the default read-only legacy reader.
+	BeadsReader BeadsReader
+	// BDBin optionally overrides the legacy `bd` executable used for FromBeads.
+	BDBin string
+	// ScrubBeadsEnv strips ambient BEADS_* and BD_* environment variables when
+	// invoking legacy `bd --readonly` (used when --from-beads is explicit).
+	ScrubBeadsEnv bool
+	// AllowDomains lists additional divergence domain names to treat as
+	// allowlisted noise (reported separately from substantive divergence).
+	// Unknown domain names fail closed with store.ErrInvalidInput.
+	AllowDomains []string
+	// NoDefaultAllowlist disables the built-in health/heartbeat noise allowlist
+	// (source_health, ticker_heartbeat) so only AllowDomains are allowlisted.
+	NoDefaultAllowlist bool
+	// Now overrides the report evaluation clock (defaults to time.Now).
+	Now func() time.Time
+}
+
+// ImportBaselineInfo summarizes the verified qm_core.store_import_runs record
+// and the integrity checks proving the legacy source matches it.
+type ImportBaselineInfo struct {
+	ImportRunID            int64     `json:"import_run_id"`
+	InstallationID         string    `json:"installation_id"`
+	HistoryLineage         string    `json:"history_lineage"`
+	ImportSchemaEpoch      int64     `json:"import_schema_epoch"`
+	CurrentSchemaEpoch     int64     `json:"current_schema_epoch"`
+	StartedAt              time.Time `json:"started_at"`
+	CompletedAt            time.Time `json:"completed_at"`
+	ExpectedBeadsDigest    string    `json:"expected_beads_digest"`
+	ObservedBeadsDigest    string    `json:"observed_beads_digest"`
+	BeadsFingerprintMatch  bool      `json:"beads_fingerprint_match"`
+	ExpectedStateDigest    string    `json:"expected_state_digest"`
+	ObservedStateDigest    string    `json:"observed_state_digest"`
+	StateFingerprintMatch  bool      `json:"state_fingerprint_match"`
+	BaselineParityVerified bool      `json:"baseline_parity_verified"`
+}
+
+// DomainDivergence reports row-level creates, updates, and deletes in one
+// PostgreSQL domain relative to the verified import baseline.
+type DomainDivergence struct {
+	Domain       string   `json:"domain"`
+	Table        string   `json:"table"`
+	Allowlisted  bool     `json:"allowlisted,omitempty"`
+	NoiseDefault bool     `json:"noise_default,omitempty"`
+	Diverged     bool     `json:"diverged"`
+	BaselineRows int      `json:"baseline_rows"`
+	CurrentRows  int      `json:"current_rows"`
+	CreatedCount int      `json:"created_count"`
+	UpdatedCount int      `json:"updated_count"`
+	DeletedCount int      `json:"deleted_count"`
+	Created      []string `json:"created,omitempty"`
+	Updated      []string `json:"updated,omitempty"`
+	Deleted      []string `json:"deleted,omitempty"`
+}
+
+// DivergenceSummary rolls up domain and row change totals separately for
+// substantive operational domains and allowlisted health/heartbeat noise domains.
+type DivergenceSummary struct {
+	TotalDomains             int      `json:"total_domains"`
+	UnchangedDomains         int      `json:"unchanged_domains"`
+	SubstantiveDivergedCount int      `json:"substantive_diverged_count"`
+	AllowlistedDivergedCount int      `json:"allowlisted_diverged_count"`
+	SubstantiveDivergedNames []string `json:"substantive_diverged_names,omitempty"`
+	AllowlistedDivergedNames []string `json:"allowlisted_diverged_names,omitempty"`
+	SubstantiveRowsCreated   int      `json:"substantive_rows_created"`
+	SubstantiveRowsUpdated   int      `json:"substantive_rows_updated"`
+	SubstantiveRowsDeleted   int      `json:"substantive_rows_deleted"`
+	AllowlistedRowsCreated   int      `json:"allowlisted_rows_created"`
+	AllowlistedRowsUpdated   int      `json:"allowlisted_rows_updated"`
+	AllowlistedRowsDeleted   int      `json:"allowlisted_rows_deleted"`
+}
+
+// DivergenceReport is the machine-readable output of DetectDivergence.
+type DivergenceReport struct {
+	// OK is true when the verified import baseline matched and zero
+	// non-allowlisted (substantive) domains diverged in PostgreSQL.
+	OK                  bool               `json:"ok"`
+	HasSubstantiveDrift bool               `json:"has_substantive_drift"`
+	HasAllowlistedNoise bool               `json:"has_allowlisted_noise"`
+	CheckedAt           time.Time          `json:"checked_at"`
+	Role                string             `json:"role,omitempty"`
+	Baseline            ImportBaselineInfo `json:"baseline"`
+	Allowlist           []string           `json:"allowlist"`
+	Summary             DivergenceSummary  `json:"summary"`
+	// SubstantiveDomains contains every non-allowlisted domain with divergence.
+	SubstantiveDomains []DomainDivergence `json:"substantive_domains,omitempty"`
+	// AllowlistedDomains contains every allowlisted health/heartbeat noise domain
+	// with divergence, reported separately from SubstantiveDomains.
+	AllowlistedDomains []DomainDivergence `json:"allowlisted_domains,omitempty"`
+	// Domains lists every inspected domain in deterministic order.
+	Domains []DomainDivergence `json:"domains"`
 }
