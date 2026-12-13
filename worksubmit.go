@@ -1102,9 +1102,12 @@ func resolveWorkWriteStateDir(opts WorkWriteOptions) (string, error) {
 	return live, nil
 }
 
-func resolveWorkWriteLineage(stateRoot string, opts WorkWriteOptions) (string, error) {
+func resolveWorkWriteLineage(stateRoot string, opts WorkWriteOptions, rt *pgRuntime) (string, error) {
 	if opts.InstallationLineage != "" {
 		return opts.InstallationLineage, nil
+	}
+	if rt != nil {
+		return pgWorkInstallationLineage(rt)
 	}
 	return WorkInstallationLineage(stateRoot)
 }
@@ -1323,14 +1326,16 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	if _, pg, perr := openWorkRuntimePG(stateRoot); perr != nil {
+	rt, pg, perr := openWorkRuntimePG(stateRoot)
+	if perr != nil {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
-	} else if !pg {
+	}
+	if !pg {
 		if err := ensurePrivateDir(stateRoot); err != nil {
 			return WorkAdmissionEnvelope{}, err
 		}
 	}
-	lineage, err := resolveWorkWriteLineage(stateRoot, opts)
+	lineage, err := resolveWorkWriteLineage(stateRoot, opts, rt)
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
@@ -1501,14 +1506,16 @@ func submitWorkVerb(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	if _, pg, perr := openWorkRuntimePG(stateRoot); perr != nil {
+	rt, pg, perr := openWorkRuntimePG(stateRoot)
+	if perr != nil {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
-	} else if !pg {
+	}
+	if !pg {
 		if err := ensurePrivateDir(stateRoot); err != nil {
 			return WorkAdmissionEnvelope{}, err
 		}
 	}
-	lineage, err := resolveWorkWriteLineage(stateRoot, opts)
+	lineage, err := resolveWorkWriteLineage(stateRoot, opts, rt)
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
@@ -1745,9 +1752,11 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 	// cancel key can exist: return 404 not_found without creating any directory
 	// or lock file. Under Postgres, runs and keys live in the database even when
 	// stateRoot has never been materialized on disk.
-	if _, pg, perr := openWorkRuntimePG(stateRoot); perr != nil {
+	rt, pg, perr := openWorkRuntimePG(stateRoot)
+	if perr != nil {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpUnavailable, map[string]any{"reason": "store_unavailable"}, "postgres run store unavailable")
-	} else if !pg {
+	}
+	if !pg {
 		if _, serr := os.Stat(stateRoot); errors.Is(serr, fs.ErrNotExist) {
 			return WorkAdmissionEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
 		} else if serr != nil {
@@ -1755,7 +1764,7 @@ func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionE
 		}
 	}
 
-	lineage, err := resolveWorkWriteLineage(stateRoot, opts)
+	lineage, err := resolveWorkWriteLineage(stateRoot, opts, rt)
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
