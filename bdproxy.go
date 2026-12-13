@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // bd-proxy is the forced command behind a worker host's Beads key on the
@@ -22,9 +26,13 @@ import (
 // The host's bd shim sends its arguments, each single-quoted, as the SSH
 // command; sshd hands them over in SSH_ORIGINAL_COMMAND. bd-proxy splits them
 // without a shell, refuses anything but an allowlisted bd subcommand and the
-// flags that would point bd at another database, pins BEADS_DIR to the one
-// configured here and execs bd, so stdin, stdout and the exit code pass
-// straight through. The host name comes from the key line, never the request.
+// flags that would point bd at another database, and runs the request against
+// the configured store. Under the Postgres store backend it serves the request
+// through `quartermaster bd-compat` as qm_worker (ignoring --bd and never
+// setting BEADS_DIR or exec'ing legacy bd); under the legacy backend it pins
+// BEADS_DIR to the configured beads_dir and execs bd, so stdin, stdout and the
+// exit code pass straight through. The host name comes from the key line,
+// never the request.
 
 // bdProxyCommands are the bd subcommands a worker may run: reading and
 // updating issues, notes, labels, dependencies and memories. "close" is
@@ -234,33 +242,126 @@ func logBDProxy(host string, req bdRequest, verdict string) {
 	fmt.Fprintf(f, "%s host=%s actor=%q cmd=%q %s\n", time.Now().UTC().Format(time.RFC3339), host, req.Actor, req.Command, verdict)
 }
 
+// bdProxyPostgresGetenv wraps base so every BEADS_* variable is hidden except
+// BEADS_ACTOR, ensuring the Postgres compat path never observes BEADS_DIR or
+// competing legacy database overrides.
+func bdProxyPostgresGetenv(base func(string) string, actor string) func(string) string {
+	if base == nil {
+		base = os.Getenv
+	}
+	return func(key string) string {
+		if key == "BEADS_ACTOR" {
+			return actor
+		}
+		if strings.HasPrefix(key, "BEADS_") {
+			return ""
+		}
+		return base(key)
+	}
+}
+
+// bdProxyRuntime holds side-effecting hooks for bdProxy so unit tests can
+// verify backend routing without replacing the test process via syscall.Exec.
+type bdProxyRuntime struct {
+	getenv   func(string) string
+	stdout   io.Writer
+	stderr   io.Writer
+	execBD   func(host, bdPath, beadsDir string, req bdRequest) error
+	openTask func(ctx context.Context, cfg Config, getenv func(string) string, backend, actor string) (store.TaskStore, func(), error)
+}
+
 // bdProxy runs as the forced command: quartermaster bd-proxy --host <name>
-// [--bd <path>]. It returns only on refusal or failure; otherwise bd replaces it.
+// [--bd <path>]. Under the legacy backend it returns only on refusal or
+// failure; otherwise bd replaces it. Under the Postgres store backend it runs
+// the request through `quartermaster bd-compat` without exec'ing legacy bd.
 func bdProxy(cfg Config, args []string) error {
+	return bdProxyWith(cfg, args, bdProxyRuntime{})
+}
+
+func bdProxyWith(cfg Config, args []string, rt bdProxyRuntime) error {
+	if rt.getenv == nil {
+		rt.getenv = os.Getenv
+	}
+	if rt.stdout == nil {
+		rt.stdout = os.Stdout
+	}
+	if rt.stderr == nil {
+		rt.stderr = os.Stderr
+	}
+	if rt.execBD == nil {
+		rt.execBD = execBD
+	}
+
 	fs := flag.NewFlagSet("bd-proxy", flag.ContinueOnError)
 	host := fs.String("host", "", "the worker host this key belongs to (from authorized_keys)")
-	bdPath := fs.String("bd", "", "bd binary (default: bd on PATH)")
+	bdPath := fs.String("bd", "", "legacy bd binary (default: bd on PATH; ignored under the Postgres store)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if !hostNameRE.MatchString(*host) {
 		return fmt.Errorf("bd-proxy: --host %q is not a host name", *host)
 	}
-	if cfg.BeadsDir == "" {
+	backend, err := cfg.resolvedStoreBackend(rt.getenv)
+	if err != nil {
+		return fmt.Errorf("bd-proxy: %w", err)
+	}
+	if backend == storeBackendLegacy && cfg.BeadsDir == "" {
 		return errors.New("bd-proxy: no beads_dir configured")
 	}
-	words, err := splitCommand(os.Getenv("SSH_ORIGINAL_COMMAND"))
+	words, err := splitCommand(rt.getenv("SSH_ORIGINAL_COMMAND"))
 	if err == nil {
 		var req bdRequest
 		req, err = planBD(*host, words)
 		if err == nil {
-			return execBD(*host, *bdPath, cfg.BeadsDir, req)
+			switch backend {
+			case storeBackendPG:
+				return runBDProxyCompat(*host, cfg, rt, req)
+			case storeBackendLegacy:
+				return rt.execBD(*host, *bdPath, cfg.BeadsDir, req)
+			default:
+				return fmt.Errorf("bd-proxy: unsupported store backend %q", backend)
+			}
 		}
 		logBDProxy(*host, req, "denied: "+err.Error())
 	} else {
 		logBDProxy(*host, bdRequest{}, "denied: "+err.Error())
 	}
 	return fmt.Errorf("bd-proxy: %w", err)
+}
+
+func bdProxyCompatEnv(host string, cfg Config, rt bdProxyRuntime, actor string) bdCompatEnv {
+	pgCfg := cfg
+	pgCfg.BeadsDir = ""
+	getenv := bdProxyPostgresGetenv(rt.getenv, actor)
+	env := liveBDCompatEnv(commandEnv{
+		Cfg:    pgCfg,
+		Stdout: rt.stdout,
+		Stderr: rt.stderr,
+		Getenv: getenv,
+	})
+	env.Backend = func() (string, error) { return storeBackendPG, nil }
+	env.User = func() (string, error) { return host, nil }
+	env.RealBD = func() (string, error) {
+		return "", errors.New("legacy bd is disabled under the Postgres store")
+	}
+	env.Replace = func(string, []string) error {
+		return errors.New("legacy bd exec is disabled under the Postgres store")
+	}
+	if rt.openTask != nil {
+		env.Open = func(ctx context.Context, backend, openActor string) (store.TaskStore, func(), error) {
+			return rt.openTask(ctx, pgCfg, getenv, backend, openActor)
+		}
+	}
+	return env
+}
+
+func runBDProxyCompat(host string, cfg Config, rt bdProxyRuntime, req bdRequest) error {
+	logBDProxy(host, req, "allowed")
+	env := bdProxyCompatEnv(host, cfg, rt, req.Actor)
+	if err := bdCompatCmd(env, req.Argv); err != nil {
+		return fmt.Errorf("bd-proxy: %w", err)
+	}
+	return nil
 }
 
 func execBD(host, bdPath, beadsDir string, req bdRequest) error {
