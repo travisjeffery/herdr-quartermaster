@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // BDBeadsReader reads tasks, ready task IDs, and memories from a legacy .beads
@@ -506,7 +507,15 @@ func readJobsDir(stateDir string, dst *StateData) error {
 	return nil
 }
 
-// 4. Operational idempotency keys: keys/<family>/<sha256>.json (excluding keys/t3 which belongs to wait_authority)
+const (
+	t3KeyFamily       = "t3"
+	t3TargetKeyFamily = "t3-target"
+	t3OpRunSubmit     = "run.submit"
+)
+
+// 4. Operational idempotency keys: keys/<family>/<sha256>.json plus T3 HTTP
+// idempotency keys (keys/t3/<hash>.json -> family "t3") and frozen target
+// manifests (keys/t3/targets/<run_id>.json -> family "t3-target").
 func readIdempotencyKeysDir(stateDir string, dst *StateData) error {
 	dir := filepath.Join(stateDir, "keys")
 	families, err := os.ReadDir(dir)
@@ -516,31 +525,36 @@ func readIdempotencyKeysDir(stateDir string, dst *StateData) error {
 	if err != nil {
 		return fmt.Errorf("read %s: %w", dir, err)
 	}
+	seen := map[string]string{}
+	addRec := func(rec store.IdempotencyKeyRecord, srcPath string) error {
+		k := rec.Family + "\x00" + rec.Key
+		if prev, dup := seen[k]; dup {
+			return fmt.Errorf("%w: duplicate idempotency key %s/%s in %s and %s", store.ErrCorrupt, rec.Family, rec.Key, prev, srcPath)
+		}
+		seen[k] = srcPath
+		dst.IdempotencyKeys = append(dst.IdempotencyKeys, rec)
+		return nil
+	}
 	for _, fam := range families {
-		if !fam.IsDir() || fam.Name() == "t3" || strings.HasPrefix(fam.Name(), ".") {
+		name := fam.Name()
+		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		fDir := filepath.Join(dir, fam.Name())
-		entries, err := os.ReadDir(fDir)
-		if err != nil {
-			return fmt.Errorf("read %s: %w", fDir, err)
-		}
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
-				continue
+		fDir := filepath.Join(dir, name)
+		if name == t3KeyFamily {
+			if fam.Type()&fs.ModeSymlink != 0 || !fam.IsDir() {
+				return fmt.Errorf("%w: invalid keys/t3 entry %s", store.ErrCorrupt, fDir)
 			}
-			var rec store.IdempotencyKeyRecord
-			ok, err := readJSONFileIfExists(filepath.Join(fDir, ent.Name()), &rec)
-			if err != nil {
+			if err := readT3IdempotencyKeysDir(fDir, addRec); err != nil {
 				return err
 			}
-			if !ok {
-				continue
-			}
-			if rec.Family != fam.Name() || rec.Key == "" || (rec.State != store.IdempotencyKeyPending && rec.State != store.IdempotencyKeyDone) {
-				return fmt.Errorf("%w: invalid idempotency key record %s", store.ErrCorrupt, filepath.Join(fDir, ent.Name()))
-			}
-			dst.IdempotencyKeys = append(dst.IdempotencyKeys, rec)
+			continue
+		}
+		if !fam.IsDir() {
+			continue
+		}
+		if err := readOperationalIdemFamilyDir(fDir, name, addRec); err != nil {
+			return err
 		}
 	}
 	sort.Slice(dst.IdempotencyKeys, func(i, j int) bool {
@@ -550,6 +564,209 @@ func readIdempotencyKeysDir(stateDir string, dst *StateData) error {
 		return dst.IdempotencyKeys[i].Key < dst.IdempotencyKeys[j].Key
 	})
 	return nil
+}
+
+func readOperationalIdemFamilyDir(fDir, family string, addRec func(store.IdempotencyKeyRecord, string) error) error {
+	entries, err := os.ReadDir(fDir)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", fDir, err)
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || strings.HasPrefix(ent.Name(), ".") || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(fDir, ent.Name())
+		var rec store.IdempotencyKeyRecord
+		ok, err := readJSONFileIfExists(path, &rec)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if rec.Family != family || rec.Key == "" || (rec.State != store.IdempotencyKeyPending && rec.State != store.IdempotencyKeyDone) {
+			return fmt.Errorf("%w: invalid idempotency key record %s", store.ErrCorrupt, path)
+		}
+		if err := addRec(rec, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readT3IdempotencyKeysDir(t3Dir string, addRec func(store.IdempotencyKeyRecord, string) error) error {
+	entries, err := os.ReadDir(t3Dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read %s: %w", t3Dir, err)
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		path := filepath.Join(t3Dir, name)
+		if name == "targets" {
+			if ent.Type()&fs.ModeSymlink != 0 || !ent.IsDir() {
+				return fmt.Errorf("%w: invalid keys/t3/targets entry %s", store.ErrCorrupt, path)
+			}
+			if err := readT3TargetManifestsDir(path, addRec); err != nil {
+				return err
+			}
+			continue
+		}
+		if ent.IsDir() || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		if !ent.Type().IsRegular() {
+			return fmt.Errorf("%w: non-regular t3 idempotency key file %s", store.ErrCorrupt, path)
+		}
+		rec, err := readT3KeyRecordFile(path, strings.TrimSuffix(name, ".json"))
+		if err != nil {
+			return err
+		}
+		if err := addRec(rec, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readT3KeyRecordFile(path, keyHash string) (store.IdempotencyKeyRecord, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return store.IdempotencyKeyRecord{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	raw := bytes.TrimSpace(b)
+	if len(raw) == 0 {
+		return store.IdempotencyKeyRecord{}, fmt.Errorf("%w: empty t3 idempotency key record %s", store.ErrCorrupt, path)
+	}
+	var rec struct {
+		V             int                              `json:"v"`
+		Lineage       string                           `json:"lineage"`
+		PrincipalID   string                           `json:"principal_id"`
+		Family        string                           `json:"family"`
+		Key           string                           `json:"key"`
+		RequestDigest string                           `json:"request_digest"`
+		Envelope      *waitauthority.AdmissionEnvelope `json:"envelope,omitempty"`
+		RunID         string                           `json:"run_id,omitempty"`
+		TargetKind    string                           `json:"target_kind,omitempty"`
+		TargetID      string                           `json:"target_id,omitempty"`
+		SlotID        string                           `json:"slot_id,omitempty"`
+		CancelID      string                           `json:"cancel_id,omitempty"`
+		Disposition   string                           `json:"disposition,omitempty"`
+		AcceptedAt    time.Time                        `json:"accepted_at"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return store.IdempotencyKeyRecord{}, fmt.Errorf("%w: parse %s: %v", store.ErrCorrupt, path, err)
+	}
+	if keyHash == "" ||
+		rec.V != store.ProtocolVersion ||
+		rec.Lineage == "" ||
+		rec.PrincipalID == "" ||
+		rec.Family == "" ||
+		rec.Key == "" ||
+		rec.RequestDigest == "" {
+		return store.IdempotencyKeyRecord{}, fmt.Errorf("%w: invalid t3 idempotency key record %s", store.ErrCorrupt, path)
+	}
+	if rec.Family == t3OpRunSubmit && rec.Envelope == nil {
+		return store.IdempotencyKeyRecord{}, fmt.Errorf("%w: t3 idempotency key record %s missing admission envelope", store.ErrCorrupt, path)
+	}
+	expectedHash := waitauthority.HashIdempotencyKey(rec.Lineage, rec.PrincipalID, rec.Family, rec.Key)
+	if keyHash != expectedHash {
+		return store.IdempotencyKeyRecord{}, fmt.Errorf("%w: t3 idempotency key record %s hash mismatch", store.ErrCorrupt, path)
+	}
+	return store.IdempotencyKeyRecord{
+		V:             rec.V,
+		Family:        t3KeyFamily,
+		Key:           keyHash,
+		RequestDigest: rec.RequestDigest,
+		ID:            keyHash,
+		State:         store.IdempotencyKeyDone,
+		Result:        json.RawMessage(raw),
+		CreatedAt:     rec.AcceptedAt,
+	}, nil
+}
+
+func readT3TargetManifestsDir(targetsDir string, addRec func(store.IdempotencyKeyRecord, string) error) error {
+	entries, err := os.ReadDir(targetsDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read %s: %w", targetsDir, err)
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		path := filepath.Join(targetsDir, name)
+		if !ent.Type().IsRegular() {
+			return fmt.Errorf("%w: non-regular t3 target manifest file %s", store.ErrCorrupt, path)
+		}
+		rec, err := readT3TargetManifestFile(path, strings.TrimSuffix(name, ".json"))
+		if err != nil {
+			return err
+		}
+		if err := addRec(rec, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readT3TargetManifestFile(path, runID string) (store.IdempotencyKeyRecord, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return store.IdempotencyKeyRecord{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	raw := bytes.TrimSpace(b)
+	if len(raw) == 0 {
+		return store.IdempotencyKeyRecord{}, fmt.Errorf("%w: empty t3 target manifest %s", store.ErrCorrupt, path)
+	}
+	var rec struct {
+		V                 int    `json:"v"`
+		Lineage           string `json:"lineage"`
+		RunID             string `json:"run_id"`
+		Verb              string `json:"verb"`
+		EffectKind        string `json:"effect_kind"`
+		Bead              string `json:"bead"`
+		BeadIncarnation   int    `json:"bead_incarnation"`
+		SlotID            string `json:"slot_id,omitempty"`
+		Target            string `json:"target"`
+		Repo              string `json:"repo,omitempty"`
+		PRNumber          int    `json:"pr,omitempty"`
+		HeadSHA           string `json:"head_sha,omitempty"`
+		MergeMethod       string `json:"method,omitempty"`
+		BaseRef           string `json:"base_ref,omitempty"`
+		CheckedPlanDigest string `json:"checked_plan_digest,omitempty"`
+		Role              string `json:"role,omitempty"`
+		WorkspaceMode     string `json:"workspace_mode,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return store.IdempotencyKeyRecord{}, fmt.Errorf("%w: parse %s: %v", store.ErrCorrupt, path, err)
+	}
+	if !waitauthority.ValidateRunID(runID) ||
+		rec.V != store.ProtocolVersion ||
+		rec.Lineage == "" ||
+		rec.RunID != runID ||
+		rec.Verb == "" ||
+		rec.EffectKind == "" ||
+		rec.Target == "" {
+		return store.IdempotencyKeyRecord{}, fmt.Errorf("%w: invalid t3 target manifest %s", store.ErrCorrupt, path)
+	}
+	return store.IdempotencyKeyRecord{
+		V:             rec.V,
+		Family:        t3TargetKeyFamily,
+		Key:           rec.RunID,
+		RequestDigest: store.SHA256Hex(raw),
+		ID:            rec.RunID,
+		State:         store.IdempotencyKeyDone,
+		Result:        json.RawMessage(raw),
+	}, nil
 }
 
 // 5. Review loops: review-loops/<taskID>.json

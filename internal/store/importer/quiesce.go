@@ -261,7 +261,7 @@ var importedStateDirs = []string{
 
 // CaptureStateFingerprint hashes every importable legacy file under stateDir
 // matching ReadStateDir's scope (explicitly skipping secret key files tap/secret
-// and events/cursor.key, keys/t3, lock/tmp/log files, and all non-imported
+// and events/cursor.key, lock/tmp/log files, and all non-imported
 // local-disk runtime/workspace paths) so mid-import writes are detected
 // deterministically without false positives from unrelated local state.
 func CaptureStateFingerprint(stateDir string) (StateFingerprint, error) {
@@ -324,7 +324,7 @@ func CaptureStateFingerprint(stateDir string) (StateFingerprint, error) {
 			}
 			relSlash := filepath.ToSlash(rel)
 			if d.IsDir() {
-				if shouldSkipStateDir(relSlash, d.Name()) {
+				if shouldSkipStateDir(d.Name()) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -349,11 +349,8 @@ func CaptureStateFingerprint(stateDir string) (StateFingerprint, error) {
 	return fp, nil
 }
 
-func shouldSkipStateDir(relSlash, name string) bool {
-	if strings.HasPrefix(name, ".") {
-		return true
-	}
-	return relSlash == "keys/t3"
+func shouldSkipStateDir(name string) bool {
+	return strings.HasPrefix(name, ".")
 }
 
 func shouldSkipStateFile(relSlash, name string) bool {
