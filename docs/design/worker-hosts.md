@@ -352,13 +352,13 @@ host (RFC §2.4, decision D4), so each host picks how it reaches tasks:
 store_access = "tailnet-mtls"   # or "bd-proxy" (the default)
 ```
 
-**`bd-proxy` (default, fallback).** The forced-command proxy above,
-re-targeted at the Postgres store: point the key's forced command at the
-store's `bd` shim, so `bd` on the desktop runs `quartermaster bd-compat` as
-`qm_worker` instead of the frozen Dolt database:
+**`bd-proxy` (default, fallback).** The forced-command proxy above routes
+directly to `quartermaster bd-compat` as `qm_worker` whenever the active store
+backend is `postgres`, ignoring `--bd` and never exec'ing legacy `bd` or
+setting `BEADS_DIR`. An existing key line needs no changes at cutover:
 
 ```text
-command="quartermaster bd-proxy --host server --bd ~/.local/state/quartermaster/bd-shims/bd",restrict ssh-ed25519 AAAA… qm-beads@server
+command="quartermaster bd-proxy --host server",restrict ssh-ed25519 AAAA… qm-beads@server
 ```
 
 Use it for a host that cannot reach the desktop over the Tailnet.
