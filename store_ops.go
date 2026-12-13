@@ -1125,7 +1125,25 @@ func storeInitWith(e storeOpsEnv, pf storePathFlags, opts storeInitOptions) (sto
 
 	// Remote worker hosts (store tls) stay enabled across --force-config:
 	// the server files render from the recorded TLS state, and render exactly
-	// as before when remote hosts were never enabled.
+	// as before when remote hosts were never enabled. Hold certs/tls.lock
+	// across the state read and config write whenever --force-config is set
+	// (or certs/ already exists) so store init cannot race with store tls.
+	certsExist := false
+	if _, statErr := os.Lstat(paths.CertsDir()); statErr == nil {
+		certsExist = true
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return storeInitResult{}, fmt.Errorf("stat %s: %w", paths.CertsDir(), statErr)
+	}
+	if forceConfig || certsExist {
+		if err := ensureStorePrivateDir(paths.CertsDir(), uid); err != nil {
+			return storeInitResult{}, fmt.Errorf("prepare %s: %w", paths.CertsDir(), err)
+		}
+		unlockTLS, err := lockStoreTLS(paths)
+		if err != nil {
+			return storeInitResult{}, err
+		}
+		defer unlockTLS()
+	}
 	tlsState, _, err := loadStoreTLSState(paths)
 	if err != nil {
 		return storeInitResult{}, err
@@ -3358,6 +3376,7 @@ func storeInstallOn(e storeOpsEnv, pf storePathFlags, dir string, noStart bool) 
 			}
 			lines = append(lines, "systemctl --user "+strings.Join(a, " "))
 		}
+		lines = append(lines, storeInstallTailnetNote(paths, p.goos))
 		return lines, nil
 
 	case "darwin":
@@ -3417,11 +3436,28 @@ func storeInstallOn(e storeOpsEnv, pf storePathFlags, dir string, noStart bool) 
 				lines = append(lines, "launchctl bootstrap "+domain+" "+plistPath)
 			}
 		}
+		lines = append(lines, storeInstallTailnetNote(paths, p.goos))
 		return lines, nil
 
 	default:
 		return nil, fmt.Errorf("store install: unsupported OS %q (supported: linux, darwin)", p.goos)
 	}
+}
+
+// storeInstallTailnetNote reminds operators that when remote worker hosts are
+// enabled (store tls enable), PostgreSQL binds literal Tailnet addresses at
+// startup and exits if tailscaled is not up yet.
+func storeInstallTailnetNote(paths storePaths, goos string) string {
+	remedy := "start tailscaled before the user session"
+	if goos == "linux" {
+		remedy += " (or allow non-local binds with net.ipv4.ip_nonlocal_bind=1; net.ipv6.ip_nonlocal_bind=1 for IPv6)"
+	}
+	if st, _, err := loadStoreTLSState(paths); err == nil && st.Remote != nil {
+		return fmt.Sprintf("note: remote worker hosts are enabled (%s); PostgreSQL exits at startup if tailscaled is not up yet — %s, or run `quartermaster store tls disable` for local-only",
+			strings.Join(st.Remote.Listen, ", "), remedy)
+	}
+	return fmt.Sprintf("note: if remote worker hosts are enabled (`quartermaster store tls enable`), PostgreSQL binds Tailnet addresses at startup and exits if tailscaled is not up yet — %s, or run `quartermaster store tls disable` for local-only",
+		remedy)
 }
 
 func storeUninstallCmd(e storeOpsEnv, args []string) error {

@@ -12,9 +12,11 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -441,6 +443,18 @@ func TestStoreTLSHostProblems(t *testing.T) {
 	if got := storeTLSHostProblems(cfg, st, now); len(got) != 0 {
 		t.Errorf("healthy host: %q", got)
 	}
+	off := false
+	h.Enabled = &off
+	cfg.Hosts["server"] = h
+	if got := storeTLSHostProblems(cfg, st, now); len(got) != 1 || !strings.Contains(got[0], "hosts.server is disabled") || !strings.Contains(got[0], "store tls revoke --host server") {
+		t.Errorf("unrevoked certificate for a disabled host: %q", got)
+	}
+	revokedAt := now
+	revokedState := storeTLSState{Certs: []storeTLSIssued{{Host: "server", CN: "qm-host-server", Serial: "5", NotAfter: now.Add(365 * 24 * time.Hour), RevokedAt: &revokedAt}}}
+	if got := storeTLSHostProblems(cfg, revokedState, now); len(got) != 0 {
+		t.Errorf("revoked certificate for a disabled host: %q", got)
+	}
+	h.Enabled = nil
 	h.StoreAccess = storeAccessBDProxy
 	cfg.Hosts["server"] = h
 	if got := storeTLSHostProblems(cfg, st, now); len(got) != 1 || !strings.Contains(got[0], "store tls revoke --host server") {
@@ -450,6 +464,12 @@ func TestStoreTLSHostProblems(t *testing.T) {
 
 func TestStoreTLSIssueRefusesHostsWithoutTailnetAccess(t *testing.T) {
 	cfg := hostsConfig()
+	off := false
+	parked := serverHost()
+	parked.Machine, parked.SSH = "parked", "parked.local"
+	parked.StoreAccess = storeAccessTailnetMTLS
+	parked.Enabled = &off
+	cfg.Hosts["parked"] = parked
 	e := storeOpsEnv{Cfg: cfg, Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
 	for _, c := range []struct {
 		o    storeTLSIssueOptions
@@ -461,6 +481,7 @@ func TestStoreTLSIssueRefusesHostsWithoutTailnetAccess(t *testing.T) {
 		{storeTLSIssueOptions{Host: "server", Out: "/tmp/x", Days: 0}, "--days"},
 		{storeTLSIssueOptions{Host: "server", Out: "/tmp/x", Days: 9999}, "--days"},
 		{storeTLSIssueOptions{Host: "nope", Out: "/tmp/x", Days: 30}, "no [hosts.nope]"},
+		{storeTLSIssueOptions{Host: "parked", Out: "/tmp/x", Days: 30}, "hosts.parked is disabled"},
 		{storeTLSIssueOptions{Host: "server", Out: "/tmp/x", Days: 30}, `store_access = "bd-proxy"`},
 	} {
 		if _, err := storeTLSIssue(e, storePathFlags{}, c.o, tailnetStorePolicy); err == nil || !strings.Contains(err.Error(), c.want) {
@@ -1082,4 +1103,451 @@ func TestStoreTLSFileProblemsOnlyWhileEnabled(t *testing.T) {
 	if got := strings.Join(storeTLSFileProblems(paths, uid, enabled, now), "; "); !strings.Contains(got, "does not cover listen address 100.64.1.3") {
 		t.Errorf("server certificate not covering a listen address: %q", got)
 	}
+}
+
+// newFakeStoreTLSEnv sets up a lightweight initialized store layout backed by
+// stub PostgreSQL binaries so unit tests exercise store tls and store init
+// paths without launching a server.
+func newFakeStoreTLSEnv(t *testing.T, cfg Config) (storeOpsEnv, storePathFlags, storePaths) {
+	t.Helper()
+	root, err := mkShortTempDir("qmf", storeDefaultPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	binDir := filepath.Join(root, "pgbin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"postgres", "initdb", "pg_ctl", "pg_dump", "pg_restore", "psql", "pg_isready", "pg_config"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "pg_controldata"), []byte("#!/bin/sh\necho 'Data page checksum version:           1'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	flags := storePathFlags{
+		dataDir:   filepath.Join(root, "d"),
+		configDir: filepath.Join(root, "c"),
+		backupDir: filepath.Join(root, "b"),
+		socketDir: filepath.Join(root, "s"),
+		database:  storeDefaultDatabase,
+		port:      storeDefaultPort,
+	}
+	plat := platformEnv{
+		goos:    "linux",
+		homeDir: func() (string, error) { return root, nil },
+		getuid:  os.Getuid,
+		getenv:  fakeEnv(nil),
+		lookPath: func(name string) (string, error) {
+			cand := filepath.Join(binDir, name)
+			if _, err := os.Stat(cand); err == nil {
+				return cand, nil
+			}
+			return "", exec.ErrNotFound
+		},
+		runCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			switch filepath.Base(name) {
+			case "postgres":
+				return []byte("postgres (PostgreSQL) 18.7\n"), nil
+			case "pg_config":
+				return []byte("'--with-zstd'\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected cmd %s %v", name, args)
+		},
+	}
+	paths, err := resolveStorePathsOn(plat, flags, 18)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := os.Getuid()
+	for _, dir := range []string{paths.DataDir, paths.PGData, paths.BackupDir, paths.ConfigDir} {
+		if err := ensureStorePrivateDir(dir, uid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeStorePrivateFile(filepath.Join(paths.PGData, "PG_VERSION"), []byte("18\n")); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := json.MarshalIndent(storeClusterMeta{
+		Version:        storeClusterMetaVersion,
+		InstallationID: "qm-test",
+		PGMajor:        18,
+		PGData:         paths.PGData,
+		Database:       paths.Database,
+		OwnerUser:      "alice",
+		CreatedAt:      time.Now().UTC(),
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStorePrivateFile(paths.ClusterMetaPath(), append(meta, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	env := storeOpsEnv{
+		Cfg:         cfg,
+		Platform:    plat,
+		Stdout:      &bytes.Buffer{},
+		Stderr:      &bytes.Buffer{},
+		CurrentUser: func() (string, error) { return "alice", nil },
+	}
+	return env, flags, paths
+}
+
+func TestStoreTLSWriteCRLPersistsNumberBeforeApplyFailure(t *testing.T) {
+	cfg := hostsConfig()
+	alpha := serverHost()
+	alpha.Machine, alpha.SSH, alpha.StoreAccess = "alpha", "alpha.local", storeAccessTailnetMTLS
+	cfg.Hosts["alpha"] = alpha
+	env, flags, paths := newFakeStoreTLSEnv(t, cfg)
+
+	now := time.Now().UTC()
+	if err := ensureStorePrivateDir(paths.CertsDir(), os.Getuid()); err != nil {
+		t.Fatal(err)
+	}
+	_, caPEM, caKeyPEM, err := createStoreTLSCA("qm-test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStorePrivateFile(filepath.Join(paths.CertsDir(), storeTLSCACertName), caPEM); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStorePrivateFile(filepath.Join(paths.CertsDir(), storeTLSCAKeyName), caKeyPEM); err != nil {
+		t.Fatal(err)
+	}
+	initial := storeTLSState{
+		Remote:    &storeTLSRemote{Listen: []string{"127.0.0.1"}, EnabledAt: now},
+		CRLNumber: 1,
+		Certs: []storeTLSIssued{
+			{Host: "alpha", CN: "qm-host-alpha", Serial: "101", NotAfter: now.Add(365 * 24 * time.Hour), IssuedAt: now},
+		},
+	}
+	if err := saveStoreTLSState(paths, initial); err != nil {
+		t.Fatal(err)
+	}
+
+	// refresh-crl writes CRL 2, then apply fails in renderManagedStoreConfigs
+	// (before apply's own state save) because 127.0.0.1 is outside Tailnet.
+	if _, err := storeTLSRefreshCRL(env, flags, true, tailnetStorePolicy); err == nil || !strings.Contains(err.Error(), "outside Tailnet") {
+		t.Fatalf("refresh-crl with mismatched policy: got %v, want outside Tailnet error", err)
+	}
+	crl, err := readStoreTLSCRL(paths)
+	if err != nil {
+		t.Fatalf("read CRL after failed refresh-crl: %v", err)
+	}
+	if crl.Number.Int64() != 2 {
+		t.Fatalf("CRL number on disk = %d, want 2", crl.Number.Int64())
+	}
+	st, ok, err := loadStoreTLSState(paths)
+	if err != nil || !ok || st.CRLNumber != 2 {
+		t.Fatalf("tls.json CRLNumber after failed apply = %d (ok=%v, err=%v), want 2", st.CRLNumber, ok, err)
+	}
+	// The next refresh-crl must advance to 3 rather than reusing 2.
+	ref, err := storeTLSRefreshCRL(env, flags, true, loopbackStorePolicy)
+	if err != nil {
+		t.Fatalf("converging refresh-crl: %v", err)
+	}
+	if ref.CRLNumber != 3 {
+		t.Fatalf("converging refresh-crl CRLNumber = %d, want 3", ref.CRLNumber)
+	}
+	crl, err = readStoreTLSCRL(paths)
+	if err != nil || crl.Number.Int64() != 3 {
+		t.Fatalf("CRL on disk after converging refresh-crl = %v (err=%v), want 3", crl, err)
+	}
+
+	// revoke writes CRL 4 and persists both the revocation and CRLNumber 4
+	// before apply fails.
+	if _, err := storeTLSRevoke(env, flags, "alpha", "", true, tailnetStorePolicy); err == nil || !strings.Contains(err.Error(), "outside Tailnet") {
+		t.Fatalf("revoke with mismatched policy: got %v, want outside Tailnet error", err)
+	}
+	crl, err = readStoreTLSCRL(paths)
+	if err != nil || crl.Number.Int64() != 4 || len(crl.RevokedCertificateEntries) != 1 || crl.RevokedCertificateEntries[0].SerialNumber.String() != "101" {
+		t.Fatalf("CRL after failed revoke apply = %+v (err=%v), want number 4 with serial 101", crl, err)
+	}
+	st, _, err = loadStoreTLSState(paths)
+	if err != nil || st.CRLNumber != 4 || len(st.Certs) != 1 || st.Certs[0].RevokedAt == nil {
+		t.Fatalf("tls.json after failed revoke apply = %+v (err=%v), want CRLNumber 4 and alpha revoked", st, err)
+	}
+	// Converging revoke advances to CRL 5 and drops alpha from pg_ident.conf.
+	rev, err := storeTLSRevoke(env, flags, "alpha", "", true, loopbackStorePolicy)
+	if err != nil {
+		t.Fatalf("converging revoke: %v", err)
+	}
+	if rev.CRLNumber != 5 || rev.Mapped {
+		t.Fatalf("converging revoke = %+v, want CRLNumber 5 and unmapped", rev)
+	}
+	crl, err = readStoreTLSCRL(paths)
+	if err != nil || crl.Number.Int64() != 5 || len(crl.RevokedCertificateEntries) != 1 {
+		t.Fatalf("CRL after converging revoke = %+v (err=%v), want number 5 with serial 101", crl, err)
+	}
+	if ident, err := os.ReadFile(paths.PGIdentConf()); err != nil || strings.Contains(string(ident), "qm-host-alpha") {
+		t.Fatalf("pg_ident.conf after converging revoke (err=%v):\n%s", err, ident)
+	}
+}
+
+func TestStoreTLSStatusWarnsForDisabledHost(t *testing.T) {
+	cfg := hostsConfig()
+	off := false
+	parked := serverHost()
+	parked.Machine, parked.SSH = "parked", "parked.local"
+	parked.StoreAccess = storeAccessTailnetMTLS
+	parked.Enabled = &off
+	cfg.Hosts["parked"] = parked
+	env, flags, paths := newFakeStoreTLSEnv(t, cfg)
+
+	now := time.Now().UTC()
+	if err := ensureStorePrivateDir(paths.CertsDir(), os.Getuid()); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveStoreTLSState(paths, storeTLSState{
+		Certs: []storeTLSIssued{
+			{Host: "parked", CN: "qm-host-parked", Serial: "202", NotAfter: now.Add(365 * 24 * time.Hour), IssuedAt: now},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := storeTLSStatus(env, flags)
+	if err != nil || !st.OK {
+		t.Fatalf("storeTLSStatus: %+v %v", st, err)
+	}
+	joined := strings.Join(st.Warnings, "; ")
+	if !strings.Contains(joined, "hosts.parked is disabled") || !strings.Contains(joined, "store tls revoke --host parked") {
+		t.Fatalf("status warnings = %q, want disabled-host revocation warning", st.Warnings)
+	}
+
+	var out bytes.Buffer
+	cliEnv := env
+	cliEnv.Stdout = &out
+	if err := storeTLSCmd(cliEnv, []string{
+		"status",
+		"--data-dir", flags.dataDir,
+		"--config-dir", flags.configDir,
+		"--backup-dir", flags.backupDir,
+		"--socket-dir", flags.socketDir,
+	}); err != nil {
+		t.Fatalf("store tls status CLI: %v", err)
+	}
+	if !strings.Contains(out.String(), "hosts.parked is disabled") {
+		t.Fatalf("store tls status output lacks disabled-host warning:\n%s", out.String())
+	}
+}
+
+func TestStoreTLSApplyRestoresConfigsOnRejection(t *testing.T) {
+	fx := newTLSStoreFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	opsEnv := storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	if _, err := storeInit(opsEnv, fx.flags, false); err != nil {
+		t.Fatalf("storeInit: %v", err)
+	}
+	fx.startPG(t)
+
+	cfg := hostsConfig()
+	alpha := serverHost()
+	alpha.Machine, alpha.SSH, alpha.StoreAccess = "alpha", "alpha.local", storeAccessTailnetMTLS
+	cfg.Hosts["alpha"] = alpha
+	e := storeOpsEnv{Cfg: cfg, Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, Ctx: ctx}
+
+	readConfigs := func(t *testing.T) (string, string, string) {
+		t.Helper()
+		conf, err := os.ReadFile(fx.paths.PostgreSQLConf())
+		if err != nil {
+			t.Fatal(err)
+		}
+		hba, err := os.ReadFile(fx.paths.PGHBAConf())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ident, err := os.ReadFile(fx.paths.PGIdentConf())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(conf), string(hba), string(ident)
+	}
+
+	// 1. Force a pg_hba_file_rules error during store tls enable.
+	priorConf, priorHBA, priorIdent := readConfigs(t)
+	badHBAPolicy := storeTLSNetPolicy{
+		Name:     "loopback",
+		Prefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), {}},
+	}
+	_, err := storeTLSEnable(e, fx.flags, storeTLSEnableOptions{Listen: []string{"127.0.0.1"}}, badHBAPolicy)
+	if !errors.Is(err, errStoreConfigRejected) {
+		t.Fatalf("enable with bad pg_hba.conf: got %v, want errStoreConfigRejected", err)
+	}
+	for _, want := range []string{
+		"pg_hba.conf",
+		"restored the previous postgresql.conf, pg_hba.conf and pg_ident.conf",
+		"tls.json stays saved",
+		"rerun the command to converge",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("pg_hba rejection error %q missing %q", err.Error(), want)
+		}
+	}
+	gotConf, gotHBA, gotIdent := readConfigs(t)
+	if gotConf != priorConf || gotHBA != priorHBA || gotIdent != priorIdent {
+		t.Fatalf("configs were not restored after pg_hba_file_rules rejection")
+	}
+	st, ok, err := loadStoreTLSState(fx.paths)
+	if err != nil || !ok || st.Remote == nil || st.CRLNumber != 1 {
+		t.Fatalf("tls.json after pg_hba rejection = %+v (ok=%v, err=%v), want Remote saved and CRLNumber 1", st, ok, err)
+	}
+
+	// Rerunning with the valid policy converges and advances CRLNumber to 2.
+	en, err := storeTLSEnable(e, fx.flags, storeTLSEnableOptions{Listen: []string{"127.0.0.1"}}, loopbackStorePolicy)
+	if err != nil || !en.Reload.Reloaded {
+		t.Fatalf("converging enable: %+v %v", en, err)
+	}
+	st, _, err = loadStoreTLSState(fx.paths)
+	if err != nil || st.CRLNumber != 2 {
+		t.Fatalf("tls.json CRLNumber after converging enable = %d (err=%v), want 2", st.CRLNumber, err)
+	}
+	crl, err := readStoreTLSCRL(fx.paths)
+	if err != nil || crl.Number.Int64() != 2 {
+		t.Fatalf("CRL number after converging enable = %v (err=%v), want 2", crl, err)
+	}
+
+	// 2. Force a pg_file_settings error via postgresql.auto.conf during store tls issue.
+	priorConf, priorHBA, priorIdent = readConfigs(t)
+	autoConfPath := filepath.Join(fx.paths.PGData, "postgresql.auto.conf")
+	priorAutoConf, err := os.ReadFile(autoConfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStorePrivateFile(autoConfPath, append(slices.Clone(priorAutoConf), []byte("\nbogus_guc_name = 1\n")...)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = storeTLSIssue(e, fx.flags, storeTLSIssueOptions{Host: "alpha", Out: filepath.Join(fx.root, "bundle-alpha"), Days: 30}, loopbackStorePolicy)
+	if !errors.Is(err, errStoreConfigRejected) {
+		t.Fatalf("issue with bad pg_file_settings: got %v, want errStoreConfigRejected", err)
+	}
+	for _, want := range []string{
+		"postgresql.auto.conf",
+		"unrecognized configuration parameter",
+		"restored the previous postgresql.conf, pg_hba.conf and pg_ident.conf",
+		"tls.json stays saved",
+		"rerun the command to converge",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("pg_file_settings rejection error %q missing %q", err.Error(), want)
+		}
+	}
+	gotConf, gotHBA, gotIdent = readConfigs(t)
+	if gotConf != priorConf || gotHBA != priorHBA || gotIdent != priorIdent {
+		t.Fatalf("configs were not restored after pg_file_settings rejection")
+	}
+	if strings.Contains(gotIdent, "qm-host-alpha") {
+		t.Fatalf("restored pg_ident.conf unexpectedly contains qm-host-alpha:\n%s", gotIdent)
+	}
+	st, _, err = loadStoreTLSState(fx.paths)
+	if err != nil || len(st.Certs) != 1 || st.Certs[0].Host != "alpha" {
+		t.Fatalf("tls.json after pg_file_settings rejection = %+v (err=%v), want alpha recorded", st, err)
+	}
+
+	// Fixing the underlying error and rerunning converges pg_ident.conf from saved tls.json.
+	if err := writeStorePrivateFile(autoConfPath, priorAutoConf); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := storeTLSRefreshCRL(e, fx.flags, false, loopbackStorePolicy)
+	if err != nil || !ref.Reload.Reloaded {
+		t.Fatalf("converging refresh-crl after fixing postgresql.auto.conf: %+v %v", ref, err)
+	}
+	if _, _, gotIdent = readConfigs(t); !strings.Contains(gotIdent, "qm-host-alpha") {
+		t.Fatalf("pg_ident.conf did not converge to include qm-host-alpha:\n%s", gotIdent)
+	}
+}
+
+func TestStoreInitForceConfigHoldsTLSLock(t *testing.T) {
+	t.Run("waits for tls.lock before reading tls.json and rendering", func(t *testing.T) {
+		env, flags, paths := newFakeStoreTLSEnv(t, Config{})
+		uid := os.Getuid()
+		if err := ensureStorePrivateDir(paths.CertsDir(), uid); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		if err := saveStoreTLSState(paths, storeTLSState{
+			Remote: &storeTLSRemote{Listen: []string{"100.64.1.1"}, EnabledAt: now},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		unlock, err := lockStoreTLS(paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := storeInit(env, flags, true)
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			t.Fatalf("store init --force-config finished while tls.lock was held (err=%v)", err)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		// Update tls.json before releasing the lock; store init must render the
+		// post-lock state rather than a snapshot read before locking.
+		if err := saveStoreTLSState(paths, storeTLSState{
+			Remote: &storeTLSRemote{Listen: []string{"100.64.1.2"}, EnabledAt: now},
+			Certs:  []storeTLSIssued{{Host: "alpha", CN: "qm-host-alpha", Serial: "11", NotAfter: now.Add(24 * time.Hour)}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		unlock()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("storeInit --force-config: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("store init --force-config did not finish after tls.lock was released")
+		}
+
+		conf, err := os.ReadFile(paths.PostgreSQLConf())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(conf), "'100.64.1.2'") || strings.Contains(string(conf), "'100.64.1.1'") {
+			t.Fatalf("postgresql.conf did not render post-lock tls.json:\n%s", conf)
+		}
+		ident, err := os.ReadFile(paths.PGIdentConf())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(ident), "qm-host-alpha") {
+			t.Fatalf("pg_ident.conf missing post-lock host alpha:\n%s", ident)
+		}
+		if err := checkStorePrivateFile(filepath.Join(paths.CertsDir(), "tls.lock"), uid); err != nil {
+			t.Errorf("tls.lock permissions: %v", err)
+		}
+		reacquire, err := lockStoreTLS(paths)
+		if err != nil {
+			t.Fatalf("re-acquire tls.lock after storeInit: %v", err)
+		}
+		reacquire()
+	})
+
+	t.Run("creates certs dir and tls.lock when absent", func(t *testing.T) {
+		env, flags, paths := newFakeStoreTLSEnv(t, Config{})
+		uid := os.Getuid()
+		if _, err := storeInit(env, flags, true); err != nil {
+			t.Fatalf("storeInit --force-config: %v", err)
+		}
+		if err := checkStorePrivateDir(paths.CertsDir(), uid); err != nil {
+			t.Errorf("certs dir: %v", err)
+		}
+		if err := checkStorePrivateFile(filepath.Join(paths.CertsDir(), "tls.lock"), uid); err != nil {
+			t.Errorf("tls.lock: %v", err)
+		}
+		reacquire, err := lockStoreTLS(paths)
+		if err != nil {
+			t.Fatalf("re-acquire tls.lock: %v", err)
+		}
+		reacquire()
+	})
 }

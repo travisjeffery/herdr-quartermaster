@@ -693,6 +693,165 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 	})
 }
 
+func TestStoreInstallTailnetBootGuidance(t *testing.T) {
+	makeInstallEnv := func(t *testing.T, goos string) (storeOpsEnv, storePathFlags, storePaths, string) {
+		t.Helper()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		binDir := filepath.Join(tmp, "pgbin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"postgres", "initdb", "pg_ctl", "pg_dump", "pg_restore", "psql", "pg_isready", "pg_config"} {
+			if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		qmBin := filepath.Join(home, ".local", "bin", toolName)
+		if err := os.MkdirAll(filepath.Dir(qmBin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(qmBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		svcDir := filepath.Join(tmp, "services")
+		plat := platformEnv{
+			goos:    goos,
+			homeDir: func() (string, error) { return home, nil },
+			getuid:  os.Getuid,
+			getenv:  fakeEnv(map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000"}),
+			lookPath: func(name string) (string, error) {
+				cand := filepath.Join(binDir, name)
+				if _, err := os.Stat(cand); err == nil {
+					return cand, nil
+				}
+				return "", exec.ErrNotFound
+			},
+			runCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				switch filepath.Base(name) {
+				case "postgres":
+					return []byte("postgres (PostgreSQL) 18.7\n"), nil
+				case "pg_config":
+					return []byte("'--with-zstd'\n"), nil
+				}
+				return nil, fmt.Errorf("unexpected cmd %s %v", name, args)
+			},
+		}
+		flags := storePathFlags{
+			dataDir:   filepath.Join(tmp, "data"),
+			configDir: filepath.Join(tmp, "cfg"),
+			backupDir: filepath.Join(tmp, "bak"),
+			socketDir: "/tmp/qm-install-test",
+		}
+		paths, err := resolveStorePathsOn(plat, flags, 18)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := storeOpsEnv{
+			Platform:   plat,
+			Stdout:     &bytes.Buffer{},
+			Stderr:     &bytes.Buffer{},
+			ServiceCtl: func(...string) error { return nil },
+		}
+		return env, flags, paths, svcDir
+	}
+
+	t.Run("linux before and after remote TLS enabled", func(t *testing.T) {
+		env, flags, paths, svcDir := makeInstallEnv(t, "linux")
+		lines, err := storeInstallOn(env, flags, svcDir, true)
+		if err != nil {
+			t.Fatalf("storeInstallOn(linux): %v", err)
+		}
+		joined := strings.Join(lines, "\n")
+		for _, want := range []string{"tailscaled", "net.ipv4.ip_nonlocal_bind", "net.ipv6.ip_nonlocal_bind", "store tls disable"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("linux install output missing %q:\n%s", want, joined)
+			}
+		}
+
+		if err := ensureStorePrivateDir(paths.CertsDir(), os.Getuid()); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveStoreTLSState(paths, storeTLSState{
+			Remote: &storeTLSRemote{Listen: []string{"100.64.1.2", "fd7a:115c:a1e0::2"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lines, err = storeInstallOn(env, flags, svcDir, true)
+		if err != nil {
+			t.Fatalf("storeInstallOn(linux with remote TLS): %v", err)
+		}
+		joined = strings.Join(lines, "\n")
+		for _, want := range []string{"remote worker hosts are enabled (100.64.1.2, fd7a:115c:a1e0::2)", "tailscaled", "net.ipv4.ip_nonlocal_bind"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("linux enabled install output missing %q:\n%s", want, joined)
+			}
+		}
+
+		// Also verify storeInstallCmd text and --json carry the note.
+		var textOut bytes.Buffer
+		cmdEnv := env
+		cmdEnv.Stdout = &textOut
+		if err := storeInstallCmd(cmdEnv, []string{
+			"--no-start",
+			"--data-dir", flags.dataDir,
+			"--config-dir", flags.configDir,
+			"--backup-dir", flags.backupDir,
+			"--socket-dir", flags.socketDir,
+		}); err != nil {
+			t.Fatalf("storeInstallCmd text: %v", err)
+		}
+		if !strings.Contains(textOut.String(), "net.ipv4.ip_nonlocal_bind") || !strings.Contains(textOut.String(), "tailscaled") {
+			t.Errorf("storeInstallCmd text missing Tailnet-at-boot guidance:\n%s", textOut.String())
+		}
+
+		var jsonOut bytes.Buffer
+		cmdEnv.Stdout = &jsonOut
+		if err := storeInstallCmd(cmdEnv, []string{
+			"--no-start", "--json",
+			"--data-dir", flags.dataDir,
+			"--config-dir", flags.configDir,
+			"--backup-dir", flags.backupDir,
+			"--socket-dir", flags.socketDir,
+		}); err != nil {
+			t.Fatalf("storeInstallCmd json: %v", err)
+		}
+		var payload struct {
+			OK      bool     `json:"ok"`
+			Actions []string `json:"actions"`
+		}
+		if err := json.Unmarshal(jsonOut.Bytes(), &payload); err != nil {
+			t.Fatalf("unmarshal store install --json: %v\n%s", err, jsonOut.String())
+		}
+		if !payload.OK || !strings.Contains(strings.Join(payload.Actions, "\n"), "net.ipv4.ip_nonlocal_bind") {
+			t.Errorf("store install --json missing Tailnet-at-boot guidance: %+v", payload)
+		}
+	})
+
+	t.Run("darwin omits Linux sysctl", func(t *testing.T) {
+		env, flags, paths, svcDir := makeInstallEnv(t, "darwin")
+		if err := ensureStorePrivateDir(paths.CertsDir(), os.Getuid()); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveStoreTLSState(paths, storeTLSState{
+			Remote: &storeTLSRemote{Listen: []string{"100.64.1.2"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lines, err := storeInstallOn(env, flags, svcDir, true)
+		if err != nil {
+			t.Fatalf("storeInstallOn(darwin): %v", err)
+		}
+		joined := strings.Join(lines, "\n")
+		if !strings.Contains(joined, "tailscaled") || !strings.Contains(joined, "100.64.1.2") {
+			t.Errorf("darwin install output missing Tailnet guidance:\n%s", joined)
+		}
+		if strings.Contains(joined, "net.ipv4.ip_nonlocal_bind") {
+			t.Errorf("darwin install output should not mention Linux sysctl:\n%s", joined)
+		}
+	})
+}
+
 func TestStoreEvaluateDurability(t *testing.T) {
 	baseSnap := storeDurabilitySnapshot{
 		FSync:             "on",
