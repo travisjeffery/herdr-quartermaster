@@ -61,7 +61,7 @@ func (f Frontier) VerifyCoverage() error {
 	archived, aok := frontierLSN(a.Archived)
 	start, sok := frontierLSN(a.Base.Start)
 	stop, tok := frontierLSN(a.Base.Stop)
-	if !ok || !fok || !aok || !sok || !tok || start > stop || stop > ack || ack > flush || ack > archived {
+	if !ok || !fok || !aok || !sok || !tok || start > stop || stop > ack || ack > flush || ack >= archived {
 		return errors.New("WAL evidence has an invalid or uncovered LSN interval")
 	}
 	return nil

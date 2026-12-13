@@ -81,6 +81,102 @@ func TestStoreReopenCursorSelfCheck(t *testing.T) {
 	}
 }
 
+func TestStoreReopenArchiveWaitScaling(t *testing.T) {
+	cases := []struct {
+		name           string
+		archiveTimeout int
+		wantWait       time.Duration
+	}{
+		{name: "default when unset", archiveTimeout: 0, wantWait: storeWALDefaultArchiveTimeout + storeReopenArchiveWaitGrace},
+		{name: "default when negative", archiveTimeout: -5, wantWait: storeWALDefaultArchiveTimeout + storeReopenArchiveWaitGrace},
+		{name: "short 1s timeout", archiveTimeout: 1, wantWait: time.Second + storeReopenArchiveWaitGrace},
+		{name: "explicit 60s timeout", archiveTimeout: 60, wantWait: 60*time.Second + storeReopenArchiveWaitGrace},
+		{name: "above 60s timeout", archiveTimeout: 180, wantWait: 180*time.Second + storeReopenArchiveWaitGrace},
+		{name: "max 1h timeout", archiveTimeout: 3600, wantWait: storeWALMaxArchiveTimeout + storeReopenArchiveWaitGrace},
+		{name: "above max clamped to 1h", archiveTimeout: 7200, wantWait: storeWALMaxArchiveTimeout + storeReopenArchiveWaitGrace},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			paths := storePaths{
+				PGData:            "/var/lib/qm/pg18",
+				DataDir:           "/var/lib/qm",
+				ConfigDir:         "/etc/qm/pg",
+				BackupDir:         "/mnt/backup/qm",
+				SocketDir:         "/run/qm-pg",
+				Database:          storeDefaultDatabase,
+				Port:              storeDefaultPort,
+				ArchiveTimeoutSec: tc.archiveTimeout,
+			}
+			gotWait := storeReopenArchiveWait(paths)
+			if gotWait != tc.wantWait {
+				t.Fatalf("storeReopenArchiveWait(%ds) = %s, want %s", tc.archiveTimeout, gotWait, tc.wantWait)
+			}
+			if gotIdle := storeReopenTxIdleTimeout(paths); gotIdle <= gotWait {
+				t.Fatalf("storeReopenTxIdleTimeout(%ds) = %s, want > %s", tc.archiveTimeout, gotIdle, gotWait)
+			}
+
+			args := storeReopenCaptureArchiveArgs(paths, "0/3009370")
+			waitIdx := slices.Index(args, "--wait")
+			if waitIdx < 0 || waitIdx+1 >= len(args) {
+				t.Fatalf("capture archive args missing --wait: %v", args)
+			}
+			parsedWait, err := time.ParseDuration(args[waitIdx+1])
+			if err != nil {
+				t.Fatalf("parse --wait %q: %v", args[waitIdx+1], err)
+			}
+			if parsedWait != tc.wantWait {
+				t.Fatalf("--wait = %s (%q), want %s", parsedWait, args[waitIdx+1], tc.wantWait)
+			}
+			ackIdx := slices.Index(args, "--ack-lsn")
+			if ackIdx < 0 || ackIdx+1 >= len(args) || args[ackIdx+1] != "0/3009370" {
+				t.Fatalf("capture archive args missing pinned --ack-lsn: %v", args)
+			}
+			if slices.Contains(args, "--switch") || slices.Contains(args, "--allow-same-device") || slices.Contains(args, "--archive-dir") {
+				t.Fatalf("capture archive args must not force switch, override failure domain, or accept alternate archive dir: %v", args)
+			}
+			if !slices.Contains(args, "--json") {
+				t.Fatalf("capture archive args missing --json: %v", args)
+			}
+		})
+	}
+
+	// Verify cluster.json archive_timeout_s > 60s flows through path resolution
+	// into the scaled --wait argument.
+	root := t.TempDir()
+	cfgDir := filepath.Join(root, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta := storeClusterMeta{
+		Version:        1,
+		InstallationID: "qm-wait-test",
+		WALArchive: &storeWALArchiveConfig{
+			ArchiveDir:        filepath.Join(root, "wal"),
+			BackupDir:         filepath.Join(root, "bk"),
+			Helper:            "/opt/qm/quartermaster",
+			ArchiveTimeoutSec: 3600,
+		},
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(storePaths{ConfigDir: cfgDir}.ClusterMetaPath(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := resolveStorePathsOn(defaultPlatform, storePathFlags{
+		dataDir:   filepath.Join(root, "data"),
+		configDir: cfgDir,
+		socketDir: filepath.Join(root, "sock"),
+	}, storeMinPGMajor)
+	if err != nil {
+		t.Fatalf("resolveStorePathsOn: %v", err)
+	}
+	if got := storeReopenArchiveWait(resolved); got != storeWALMaxArchiveTimeout+storeReopenArchiveWaitGrace {
+		t.Fatalf("resolved archive wait = %s, want %s", got, storeWALMaxArchiveTimeout+storeReopenArchiveWaitGrace)
+	}
+}
+
 type reopenCLIFixture struct {
 	fx       *ephemeralPGFixture
 	installs string

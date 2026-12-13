@@ -62,7 +62,49 @@ Options are the store options of quartermaster store help, plus:
   The authoritative journal is fixed at <config-dir>/reopen-journal.jsonl.
 `
 
-const storeReopenJournalName = "reopen-journal.jsonl"
+const (
+	storeReopenJournalName = "reopen-journal.jsonl"
+	// storeReopenArchiveWaitGrace gives PostgreSQL's checkpointer wakeup,
+	// WAL archiver/fsync, and physical backup/segment verification headroom
+	// past one full archive_timeout interval.
+	storeReopenArchiveWaitGrace = 15 * time.Second
+	// storeReopenTxIdleMargin keeps the maintenance RecordFrontier session's
+	// idle_in_transaction_session_timeout above the scaled archive capture
+	// wait plus the final status poll and barrier update.
+	storeReopenTxIdleMargin = 2 * time.Minute
+)
+
+// storeReopenArchiveWait scales CaptureArchive's --wait window from the
+// store's configured archive_timeout so stores with --archive-timeout > 60s
+// (supported up to storeWALMaxArchiveTimeout) do not time out before the
+// first archive switch.
+func storeReopenArchiveWait(paths storePaths) time.Duration {
+	timeout := storeWALArchiveTimeout(paths)
+	if timeout > storeWALMaxArchiveTimeout {
+		timeout = storeWALMaxArchiveTimeout
+	}
+	return timeout + storeReopenArchiveWaitGrace
+}
+
+func storeReopenTxIdleTimeout(paths storePaths) time.Duration {
+	return storeReopenArchiveWait(paths) + storeReopenTxIdleMargin
+}
+
+func storeReopenCaptureArchiveArgs(paths storePaths, walLSN string) []string {
+	return []string{
+		"wal", "status",
+		"--pgdata", paths.PGData,
+		"--data-dir", paths.DataDir,
+		"--config-dir", paths.ConfigDir,
+		"--backup-dir", paths.BackupDir,
+		"--socket-dir", paths.SocketDir,
+		"--database", paths.Database,
+		"--port", strconv.Itoa(paths.Port),
+		"--ack-lsn", walLSN,
+		"--wait", storeReopenArchiveWait(paths).String(),
+		"--json",
+	}
+}
 
 var (
 	storeReopenHooksMu sync.Mutex
@@ -128,7 +170,7 @@ func storeReopenCmd(e storeOpsEnv, args []string) error {
 		return errors.New("store reopen release: --barrier ID is required (see `store reopen status`)")
 	}
 
-	r, witnessDir, closeDB, err := openStoreReopener(e, pf, strings.TrimSpace(*userFlag), *witnessDirFlag)
+	r, witnessDir, closeDB, err := openStoreReopener(e, pf, sub, strings.TrimSpace(*userFlag), *witnessDirFlag)
 	if err != nil {
 		return emitStoreReopenError(e.Stdout, *asJSON, err)
 	}
@@ -165,7 +207,7 @@ type storeReopenFrontierResult struct {
 	Frontier postgres.Frontier `json:"frontier"`
 }
 
-func openStoreReopener(e storeOpsEnv, pf storePathFlags, role, witnessDirFlag string) (*postgres.Reopener, string, func(), error) {
+func openStoreReopener(e storeOpsEnv, pf storePathFlags, sub, role, witnessDirFlag string) (*postgres.Reopener, string, func(), error) {
 	if postgres.IsReopenGatedRole(role) {
 		return nil, "", nil, fmt.Errorf("%w: store reopen refuses writer role %q", store.ErrInvalidInput, role)
 	}
@@ -183,7 +225,7 @@ func openStoreReopener(e storeOpsEnv, pf storePathFlags, role, witnessDirFlag st
 	}
 	openCtx, cancel := context.WithTimeout(e.Ctx, 15*time.Second)
 	defer cancel()
-	db, err := postgres.Open(openCtx, postgres.Config{
+	dbCfg := postgres.Config{
 		SocketDir:              paths.SocketDir,
 		Port:                   paths.Port,
 		Database:               paths.Database,
@@ -193,9 +235,33 @@ func openStoreReopener(e storeOpsEnv, pf storePathFlags, role, witnessDirFlag st
 		RequireIdentityTable:   true,
 		ApplicationName:        "quartermaster-store-reopen",
 		MaxConns:               4,
-	})
+	}
+	raiseTxIdle := sub == "record-frontier" && paths.ArchiveDir != ""
+	var txIdleTimeout time.Duration
+	if raiseTxIdle {
+		txIdleTimeout = storeReopenTxIdleTimeout(paths)
+		// Keep a single pooled session so the session-level
+		// idle_in_transaction_session_timeout adjustment applies to the
+		// RecordFrontier transaction that waits on CaptureArchive.
+		dbCfg.MaxConns = 1
+		dbCfg.MaxConnLifetime = max(30*time.Minute, txIdleTimeout+5*time.Minute)
+	}
+	db, err := postgres.Open(openCtx, dbCfg)
 	if err != nil {
 		return nil, "", nil, err
+	}
+	if raiseTxIdle {
+		if _, err := db.Pool().Exec(openCtx, `
+			SELECT set_config('idle_in_transaction_session_timeout', ($1::bigint)::text || 'ms', false)
+			FROM pg_settings
+			WHERE name = 'idle_in_transaction_session_timeout'
+			  AND setting::bigint > 0
+			  AND setting::bigint < $1`,
+			txIdleTimeout.Milliseconds(),
+		); err != nil {
+			db.Close()
+			return nil, "", nil, fmt.Errorf("configure reopen idle-in-transaction timeout: %w", err)
+		}
 	}
 	hooks := registeredStoreReopenHooks()
 	witnessDir, err := resolveAuthorityWitnessDir(witnessDirFlag, e.Cfg.Store, e.Platform.getenv)
@@ -213,7 +279,7 @@ func openStoreReopener(e storeOpsEnv, pf storePathFlags, role, witnessDirFlag st
 			var out bytes.Buffer
 			probe := e
 			probe.Ctx, probe.Stdout, probe.Stderr = ctx, &out, io.Discard
-			args := []string{"wal", "status", "--pgdata", paths.PGData, "--data-dir", paths.DataDir, "--config-dir", paths.ConfigDir, "--backup-dir", paths.BackupDir, "--socket-dir", paths.SocketDir, "--database", paths.Database, "--port", strconv.Itoa(paths.Port), "--ack-lsn", f.WALLSN, "--wait", "65s", "--json"}
+			args := storeReopenCaptureArchiveArgs(paths, f.WALLSN)
 			if err := storeCmd(probe, args); err != nil {
 				return nil
 			}
