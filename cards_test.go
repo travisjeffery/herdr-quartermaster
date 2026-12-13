@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -701,5 +702,70 @@ func TestV2AuthB_CardsConflictingPrefilledDigestAndReadInertness(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("read-only views created state files: %v", entries)
+	}
+}
+
+func TestCardRunURLNormalizationAndDedupe(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := defaultConfig()
+	store := newFakeCardStore(Bead{ID: "b-run", Status: StatusInProgress})
+
+	var out strings.Builder
+	err := cardCmd(cfg, store.env(), []string{
+		"ask", "b-run",
+		"--question", "Retry failed CI?",
+		"--option", "Retry",
+		"--option", "Hold",
+		"--class", "4",
+		"--run-url", "https://github.com/acme/app/actions/runs/901.",
+		"--run-url", "(https://github.com/acme/app/actions/runs/902),",
+		"--run-url", "https://github.com/acme/app/actions/runs/901/",
+		"--json",
+	}, nil, &out)
+	if err != nil {
+		t.Fatalf("card ask failed: %v", err)
+	}
+
+	var got QuestionCard
+	if err := json.Unmarshal([]byte(out.String()), &got); err != nil {
+		t.Fatalf("decode card JSON: %v", err)
+	}
+	wantRuns := []string{
+		"https://github.com/acme/app/actions/runs/901",
+		"https://github.com/acme/app/actions/runs/902",
+	}
+	if got.Evidence == nil || !slices.Equal(got.Evidence.RunURLs, wantRuns) {
+		t.Fatalf("card evidence.run_urls = %+v, want %v", got.Evidence, wantRuns)
+	}
+
+	b := store.beads["b-run"]
+	if strings.Contains(b.Notes, "runs/901.") || strings.Contains(b.Notes, "runs/902),") {
+		t.Errorf("mirrored notes kept trailing punctuation:\n%s", b.Notes)
+	}
+	if strings.Count(b.Notes, "https://github.com/acme/app/actions/runs/901") != 1 {
+		t.Errorf("mirrored notes duplicated run 901:\n%s", b.Notes)
+	}
+	parsed, ok := parseNeedsMeQuestion(b.Notes)
+	if !ok || parsed.Hash != got.Hash {
+		t.Fatalf("hash parity mismatch: parsed=%+v ok=%v card.Hash=%q", parsed, ok, got.Hash)
+	}
+
+	out.Reset()
+	err = cardCmd(cfg, store.env(), []string{
+		"milestone", "b-run",
+		"--phase", "ci_check",
+		"--status", "warn",
+		"--summary", "CI check failed",
+		"--run-url", "https://github.com/acme/app/actions/runs/901).",
+	}, nil, &out)
+	if err != nil {
+		t.Fatalf("card milestone failed: %v", err)
+	}
+	ms, err := readMilestones("b-run")
+	if err != nil || len(ms) != 1 || ms[0].Evidence == nil {
+		t.Fatalf("milestones = %+v err=%v", ms, err)
+	}
+	if ms[0].Evidence.RunURL != "https://github.com/acme/app/actions/runs/901" {
+		t.Errorf("milestone run_url = %q, want clean URL", ms[0].Evidence.RunURL)
 	}
 }

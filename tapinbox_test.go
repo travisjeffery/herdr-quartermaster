@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -631,13 +633,14 @@ CLASS: 8 — one prod delete`
 		"/inbox/plan/" + pendingDigest,
 		"PR #42: Add Tailnet Web Inbox",
 		"https://github.com/example/repo/pull/42",
+		"CI run 999 ↗",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("/inbox HTML missing %q", want)
 		}
 	}
-	// Zero external script/stylesheet dependencies and zero raw pointer formatting.
-	for _, forbidden := range []string{"<script src=", `<link rel="stylesheet"`, "javascript:alert", "0xc000"} {
+	// Zero external script/stylesheet dependencies, zero generic "Run ↗" pills, and zero raw pointer formatting.
+	for _, forbidden := range []string{"<script src=", `<link rel="stylesheet"`, "javascript:alert", "0xc000", ">Run ↗<"} {
 		if strings.Contains(html, forbidden) {
 			t.Errorf("/inbox HTML contains forbidden substring %q", forbidden)
 		}
@@ -1235,5 +1238,397 @@ func TestV2AuthB_TapInboxPlanAndDistillAuthoritativeV2Guards(t *testing.T) {
 	afterStore, _, err := loadDistillStore()
 	if err != nil || len(afterStore.Proposals) != 1 || afterStore.Proposals[0].Status != distillStatusPending {
 		t.Fatalf("distill proposal mutated by refused shared device: %+v (err=%v)", afterStore, err)
+	}
+}
+
+type parsedEvAnchor struct {
+	Class  string `xml:"class,attr"`
+	Href   string `xml:"href,attr"`
+	Target string `xml:"target,attr"`
+	Rel    string `xml:"rel,attr"`
+	Text   string `xml:",chardata"`
+}
+
+type parsedEvLinksDiv struct {
+	AriaLabel string           `xml:"aria-label,attr"`
+	Anchors   []parsedEvAnchor `xml:"a"`
+}
+
+func parseInboxEvidenceLinkBlocks(t *testing.T, html string) []parsedEvLinksDiv {
+	t.Helper()
+	const marker = `<div class="ev-links"`
+	var blocks []parsedEvLinksDiv
+	rest := html
+	for {
+		idx := strings.Index(rest, marker)
+		if idx < 0 {
+			break
+		}
+		rest = rest[idx:]
+		end := strings.Index(rest, "</div>")
+		if end < 0 {
+			t.Fatalf("unterminated ev-links block in HTML")
+		}
+		fragment := rest[:end+len("</div>")]
+		var parsed parsedEvLinksDiv
+		if err := xml.Unmarshal([]byte(fragment), &parsed); err != nil {
+			t.Fatalf("parse ev-links block XML: %v\nfragment:\n%s", err, fragment)
+		}
+		blocks = append(blocks, parsed)
+		rest = rest[end+len("</div>"):]
+	}
+	return blocks
+}
+
+func renderSingleQuestionInbox(t *testing.T, b Bead, card *tapQuestionCard) (inboxSnapshot, string) {
+	t.Helper()
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	if card != nil {
+		raw, err := json.Marshal(card)
+		if err != nil {
+			t.Fatalf("marshal card: %v", err)
+		}
+		writeCardFile(t, b.ID, "question.json", string(raw))
+	}
+	cfg := defaultConfig()
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	penv := promptEnv{
+		cfg:   cfg,
+		show:  func(string) (Bead, error) { return b, nil },
+		level: func(string) (int, string) { return 4, "" },
+	}
+	ienv := &tapInboxEnv{
+		active:    func() ([]Bead, error) { return []Bead{b}, nil },
+		agents:    func() ([]Agent, error) { return nil, nil },
+		loadState: func() TickerState { return TickerState{} },
+	}
+	s := newTestInboxServer(t, cfg, penv, ienv, "iphone181")
+	s.now = func() time.Time { return now }
+
+	jsonRec := inboxRequest(s, http.MethodGet, "/inbox.json", "", tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox.json = %d %q", jsonRec.Code, jsonRec.Body.String())
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode /inbox.json: %v", err)
+	}
+	htmlRec := inboxRequest(s, http.MethodGet, "/inbox", "", tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox = %d %q", htmlRec.Code, htmlRec.Body.String())
+	}
+	return snap, htmlRec.Body.String()
+}
+
+func TestTapInboxRunURLLabelsAndFallbacks(t *testing.T) {
+	notes := "QUESTION: Proceed with release?\nOPTIONS:\n1. Proceed\n2. Hold\nCLASS: 5 — dev deploy"
+	q, ok := parseNeedsMeQuestion(notes)
+	if !ok {
+		t.Fatal("question did not parse")
+	}
+	c5 := 5
+	makeCard := func(urls []string) *tapQuestionCard {
+		return &tapQuestionCard{
+			Version:  1,
+			Bead:     "task-runs",
+			Hash:     q.Hash,
+			Question: "Proceed with release?",
+			Class:    &c5,
+			Options: []tapCardOption{
+				{Number: 1, Label: "Proceed"},
+				{Number: 2, Label: "Hold"},
+			},
+			Evidence: &tapCardEvidence{RunURLs: urls},
+		}
+	}
+
+	cases := []struct {
+		name      string
+		urls      []string
+		wantLinks []tapCardLink
+	}{
+		{
+			name: "multiple GitHub Actions runs, job URLs, attempt URL, and enterprise host",
+			urls: []string{
+				"https://github.com/example/repo/actions/runs/10001",
+				"https://github.com/example/repo/actions/runs/10002",
+				"https://github.com/example/repo/actions/runs/10002/job/55551",
+				"https://github.com/example/repo/actions/runs/10002/job/55552",
+				"https://github.com/example/repo/actions/runs/10003/attempts/2",
+				"https://github.enterprise.example/org/service/actions/runs/20004",
+			},
+			wantLinks: []tapCardLink{
+				{Label: "CI run 10001 ↗", URL: "https://github.com/example/repo/actions/runs/10001"},
+				{Label: "CI run 10002 ↗", URL: "https://github.com/example/repo/actions/runs/10002"},
+				{Label: "CI run 10002 · job 55551 ↗", URL: "https://github.com/example/repo/actions/runs/10002/job/55551"},
+				{Label: "CI run 10002 · job 55552 ↗", URL: "https://github.com/example/repo/actions/runs/10002/job/55552"},
+				{Label: "CI run 10003 · attempt 2 ↗", URL: "https://github.com/example/repo/actions/runs/10003/attempts/2"},
+				{Label: "CI run 20004 ↗", URL: "https://github.enterprise.example/org/service/actions/runs/20004"},
+			},
+		},
+		{
+			name: "single non-GitHub CI fallback",
+			urls: []string{"https://ci.example.com/pipelines/release-42"},
+			wantLinks: []tapCardLink{
+				{Label: "CI run ↗", URL: "https://ci.example.com/pipelines/release-42"},
+			},
+		},
+		{
+			name: "mixed GitHub numeric run and single non-numeric fallback",
+			urls: []string{
+				"https://github.com/example/repo/actions/runs/30001",
+				"https://github.com/example/repo/actions/runs/latest",
+			},
+			wantLinks: []tapCardLink{
+				{Label: "CI run 30001 ↗", URL: "https://github.com/example/repo/actions/runs/30001"},
+				{Label: "CI run ↗", URL: "https://github.com/example/repo/actions/runs/latest"},
+			},
+		},
+		{
+			name: "multiple non-GitHub and non-numeric fallbacks numbered distinctly",
+			urls: []string{
+				"https://ci.example.com/builds/alpha",
+				"https://github.com/example/repo/actions/runs/latest",
+			},
+			wantLinks: []tapCardLink{
+				{Label: "CI run #1 ↗", URL: "https://ci.example.com/builds/alpha"},
+				{Label: "CI run #2 ↗", URL: "https://github.com/example/repo/actions/runs/latest"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := Bead{ID: "task-runs", Status: StatusNeedsMe, Title: "Release check", Notes: notes}
+			snap, html := renderSingleQuestionInbox(t, b, makeCard(tc.urls))
+			if len(snap.Questions) != 1 || snap.Questions[0].Evidence == nil {
+				t.Fatalf("missing question evidence: %+v", snap.Questions)
+			}
+			if strings.Contains(html, ">Run ↗<") {
+				t.Errorf("HTML still rendered generic Run ↗ pill")
+			}
+			blocks := parseInboxEvidenceLinkBlocks(t, html)
+			if len(blocks) != 1 {
+				t.Fatalf("got %d ev-links blocks, want 1", len(blocks))
+			}
+			if blocks[0].AriaLabel != "External evidence links" {
+				t.Errorf("aria-label = %q, want External evidence links", blocks[0].AriaLabel)
+			}
+			if len(blocks[0].Anchors) != len(tc.wantLinks) {
+				t.Fatalf("got %d anchors %+v, want %d", len(blocks[0].Anchors), blocks[0].Anchors, len(tc.wantLinks))
+			}
+			for i, want := range tc.wantLinks {
+				got := blocks[0].Anchors[i]
+				if got.Href != want.URL || got.Text != want.Label {
+					t.Errorf("anchor[%d] = (%q, %q), want (%q, %q)", i, got.Text, got.Href, want.Label, want.URL)
+				}
+				if got.Class != "ev-link ev-link-run" || got.Target != "_blank" || got.Rel != "noopener noreferrer" {
+					t.Errorf("anchor[%d] attrs = class:%q target:%q rel:%q", i, got.Class, got.Target, got.Rel)
+				}
+			}
+		})
+	}
+}
+
+func TestTapInboxRunURLTrailingPunctuationAndDedupe(t *testing.T) {
+	t.Run("normalizeRunURL strips prose punctuation and preserves balanced parens", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"https://github.com/example/repo/actions/runs/111.", "https://github.com/example/repo/actions/runs/111"},
+			{"https://github.com/example/repo/actions/runs/111,", "https://github.com/example/repo/actions/runs/111"},
+			{"https://github.com/example/repo/actions/runs/111;:", "https://github.com/example/repo/actions/runs/111"},
+			{"(https://github.com/example/repo/actions/runs/111).", "https://github.com/example/repo/actions/runs/111"},
+			{"<https://github.com/example/repo/actions/runs/111>,", "https://github.com/example/repo/actions/runs/111"},
+			{"[https://github.com/example/repo/actions/runs/111]!", "https://github.com/example/repo/actions/runs/111"},
+			{"`https://github.com/example/repo/actions/runs/111`?", "https://github.com/example/repo/actions/runs/111"},
+			{"https://github.com/example/repo/actions/runs/111/.", "https://github.com/example/repo/actions/runs/111"},
+			{"https://github.com/example/repo/actions/runs/111/job/222).", "https://github.com/example/repo/actions/runs/111/job/222"},
+			{"https://github.com/example/repo/actions/runs/111?pr=42.", "https://github.com/example/repo/actions/runs/111?pr=42"},
+			{"https://github.com/example/repo/actions/runs/111/job/222#step:4:1.", "https://github.com/example/repo/actions/runs/111/job/222#step:4:1"},
+			{"https://ci.example.com/builds/release_(v2)).", "https://ci.example.com/builds/release_(v2)"},
+			{"https://ci.example.com/builds/abc?.", "https://ci.example.com/builds/abc"},
+			{"https://ci.example.com/builds/abc#.", "https://ci.example.com/builds/abc"},
+		}
+		for _, tc := range cases {
+			if got := normalizeRunURL(tc.in); got != tc.want {
+				t.Errorf("normalizeRunURL(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("structured card merges and dedupes card plus note run URLs in stable order", func(t *testing.T) {
+		notes := strings.Join([]string{
+			"Earlier CI failed (https://github.com/example/repo/actions/runs/222).",
+			"Mirrored: run https://github.com/example/repo/actions/runs/222/job/999",
+			"Retry run: https://github.com/example/repo/actions/runs/333, also see https://github.com/example/repo/actions/runs/111!",
+			"QUESTION: Roll forward?",
+			"OPTIONS:",
+			"1. Yes",
+			"2. No",
+			"CLASS: 5 — deploy check",
+		}, "\n")
+		q, ok := parseNeedsMeQuestion(notes)
+		if !ok {
+			t.Fatal("question did not parse")
+		}
+		c5 := 5
+		card := &tapQuestionCard{
+			Version:  1,
+			Bead:     "task-dedupe",
+			Hash:     q.Hash,
+			Question: "Roll forward?",
+			Class:    &c5,
+			Options: []tapCardOption{
+				{Number: 1, Label: "Yes"},
+				{Number: 2, Label: "No"},
+			},
+			Evidence: &tapCardEvidence{
+				RunURLs: []string{
+					"https://github.com/example/repo/actions/runs/111.",
+					" https://github.com/example/repo/actions/runs/222), ",
+					"https://GitHub.com/example/repo/actions/runs/111/",
+					"https://github.com/example/repo/actions/runs/222/job/999;",
+				},
+			},
+		}
+		b := Bead{ID: "task-dedupe", Status: StatusNeedsMe, Title: "Dedupe test", Notes: notes}
+		snap, html := renderSingleQuestionInbox(t, b, card)
+		wantURLs := []string{
+			"https://github.com/example/repo/actions/runs/111",
+			"https://github.com/example/repo/actions/runs/222",
+			"https://github.com/example/repo/actions/runs/222/job/999",
+			"https://github.com/example/repo/actions/runs/333",
+		}
+		if len(snap.Questions) != 1 || snap.Questions[0].Evidence == nil {
+			t.Fatalf("missing evidence: %+v", snap.Questions)
+		}
+		if !slices.Equal(snap.Questions[0].Evidence.RunURLs, wantURLs) {
+			t.Fatalf("json run_urls = %v, want %v", snap.Questions[0].Evidence.RunURLs, wantURLs)
+		}
+		blocks := parseInboxEvidenceLinkBlocks(t, html)
+		if len(blocks) != 1 || len(blocks[0].Anchors) != len(wantURLs) {
+			t.Fatalf("rendered anchors = %+v, want %d links", blocks, len(wantURLs))
+		}
+		wantLabels := []string{
+			"CI run 111 ↗",
+			"CI run 222 ↗",
+			"CI run 222 · job 999 ↗",
+			"CI run 333 ↗",
+		}
+		for i := range wantURLs {
+			if got := blocks[0].Anchors[i]; got.Href != wantURLs[i] || got.Text != wantLabels[i] {
+				t.Errorf("anchor[%d] = (%q, %q), want (%q, %q)", i, got.Text, got.Href, wantLabels[i], wantURLs[i])
+			}
+		}
+	})
+
+	t.Run("plain note-only needs_me question extracts cleaned deduped run URLs", func(t *testing.T) {
+		notes := strings.Join([]string{
+			"Deploy failed: https://github.com/example/repo/actions/runs/444.",
+			"Check (https://github.com/example/repo/actions/runs/444), and [job](https://github.com/example/repo/actions/runs/555/job/777).",
+			"Should we retry the deploy?",
+		}, "\n")
+		b := Bead{ID: "task-note-runs", Status: StatusNeedsMe, Title: "Note runs", Notes: notes}
+		snap, html := renderSingleQuestionInbox(t, b, nil)
+		wantURLs := []string{
+			"https://github.com/example/repo/actions/runs/444",
+			"https://github.com/example/repo/actions/runs/555/job/777",
+		}
+		if len(snap.Questions) != 1 || snap.Questions[0].Evidence == nil {
+			t.Fatalf("expected note-extracted evidence, got %+v", snap.Questions)
+		}
+		if !slices.Equal(snap.Questions[0].Evidence.RunURLs, wantURLs) {
+			t.Fatalf("json run_urls = %v, want %v", snap.Questions[0].Evidence.RunURLs, wantURLs)
+		}
+		blocks := parseInboxEvidenceLinkBlocks(t, html)
+		if len(blocks) != 1 || len(blocks[0].Anchors) != 2 {
+			t.Fatalf("rendered anchors = %+v", blocks)
+		}
+		if blocks[0].Anchors[0].Text != "CI run 444 ↗" || blocks[0].Anchors[0].Href != wantURLs[0] {
+			t.Errorf("anchor[0] = %+v", blocks[0].Anchors[0])
+		}
+		if blocks[0].Anchors[1].Text != "CI run 555 · job 777 ↗" || blocks[0].Anchors[1].Href != wantURLs[1] {
+			t.Errorf("anchor[1] = %+v", blocks[0].Anchors[1])
+		}
+	})
+}
+
+func TestTapInboxRunURLXSSAndSafeURLPreservation(t *testing.T) {
+	notes := "QUESTION: Verify escaping?\nOPTIONS:\n1. OK\n2. Cancel\nCLASS: 4 — review"
+	q, ok := parseNeedsMeQuestion(notes)
+	if !ok {
+		t.Fatal("question did not parse")
+	}
+	c4 := 4
+	card := &tapQuestionCard{
+		Version:  1,
+		Bead:     "task-xss-runs",
+		Hash:     q.Hash,
+		Question: "Verify escaping?",
+		Class:    &c4,
+		Options: []tapCardOption{
+			{Number: 1, Label: "OK"},
+			{Number: 2, Label: "Cancel"},
+		},
+		Evidence: &tapCardEvidence{
+			RunURLs: []string{
+				"javascript:alert(1)",
+				"JAVASCRIPT:alert(2).",
+				"data:text/html,<script>alert(3)</script>",
+				"vbscript:msgbox(4)",
+				"//evil.example/actions/runs/555",
+				"https://user:pass@github.com/example/repo/actions/runs/666",
+				`https://github.com/example/repo/actions/runs/777" onclick="alert(7)`,
+				"https://github.com/example/repo/actions/runs/<script>alert(8)</script>",
+				"https://github.com/example/repo/actions/runs/888?tab=logs&step=2.",
+			},
+		},
+	}
+	b := Bead{ID: "task-xss-runs", Status: StatusNeedsMe, Title: "XSS run URLs", Notes: notes}
+	snap, html := renderSingleQuestionInbox(t, b, card)
+
+	wantURLs := []string{
+		"https://github.com/example/repo/actions/runs/<script>alert(8)</script>",
+		"https://github.com/example/repo/actions/runs/888?tab=logs&step=2",
+	}
+	if len(snap.Questions) != 1 || snap.Questions[0].Evidence == nil {
+		t.Fatalf("missing evidence: %+v", snap.Questions)
+	}
+	if !slices.Equal(snap.Questions[0].Evidence.RunURLs, wantURLs) {
+		t.Fatalf("json run_urls = %v, want %v", snap.Questions[0].Evidence.RunURLs, wantURLs)
+	}
+
+	// Preserve CSP and ensure no unescaped XSS payloads or unsafe URLs appear in HTML.
+	if !strings.Contains(html, `<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; script-src &#39;nonce-`) {
+		t.Errorf("HTML missing expected nonce CSP meta tag")
+	}
+	for _, forbidden := range []string{
+		"javascript:alert",
+		"data:text/html",
+		"vbscript:",
+		"user:pass@",
+		"onclick=",
+		"<script>alert(",
+		"//evil.example/",
+		"style=",
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Errorf("HTML contains forbidden substring %q", forbidden)
+		}
+	}
+
+	blocks := parseInboxEvidenceLinkBlocks(t, html)
+	if len(blocks) != 1 || len(blocks[0].Anchors) != 2 {
+		t.Fatalf("rendered anchors = %+v", blocks)
+	}
+	// Non-numeric script path must fall back to generic "CI run ↗" and be URL-escaped in href.
+	if got := blocks[0].Anchors[0]; got.Text != "CI run ↗" || strings.Contains(got.Href, "<script>") {
+		t.Errorf("script-path anchor = %+v", got)
+	}
+	if got := blocks[0].Anchors[1]; got.Text != "CI run 888 ↗" || got.Href != "https://github.com/example/repo/actions/runs/888?tab=logs&step=2" {
+		t.Errorf("query-param anchor = %+v", got)
 	}
 }

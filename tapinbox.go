@@ -250,8 +250,12 @@ func loadMilestones(id string, limit int) []tapMilestoneCard {
 }
 
 func isSafeHTTPURL(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
 		return false
 	}
 	return u.Scheme == "http" || u.Scheme == "https"
@@ -1794,6 +1798,7 @@ var (
 	noteGateEqRe     = regexp.MustCompile(`(?i)\b(create|update|replace|delete|destroy)\s*=\s*(\d+)\b`)
 	noteGateNumOpRe  = regexp.MustCompile(`(?i)\b(\d+)\s+(create|update|replace|delete|destroy)s?\b`)
 	noteGateOpNumRe  = regexp.MustCompile(`(?i)\b(create|update|replace|delete|destroy)\s+(\d+)\b`)
+	noteRunURLRe     = regexp.MustCompile(`https?://[A-Za-z0-9.-]+(?::\d+)?/[\w.-]+/[\w.-]+/actions/runs/\d+\b(?:/(?:job|jobs|attempts)/\d+\b)*(?:/(?:\?[^\s<>"'\x60,;#]*)?|\?[^\s<>"'\x60,;#]*)?(?:#[^\s<>"'\x60,;]*)?`)
 )
 
 func extractNoteClass(notes string) (string, int) {
@@ -1915,6 +1920,202 @@ func questionCardAnswered(notes, hash string) bool {
 	return false
 }
 
+var unbalancedCloseDelims = map[byte]byte{
+	')': '(',
+	']': '[',
+	'}': '{',
+	'>': '<',
+}
+
+func trimTrailingRunURLPunct(s string) (string, bool) {
+	if trimmed := strings.TrimSpace(s); trimmed != s {
+		return trimmed, true
+	}
+	last := s[len(s)-1]
+	if open, isClose := unbalancedCloseDelims[last]; isClose {
+		if strings.Count(s, string(last)) > strings.Count(s, string(open)) {
+			return s[:len(s)-1], true
+		}
+		return s, false
+	}
+	r, size := utf8.DecodeLastRuneInString(s)
+	if strings.ContainsRune(".,;:!?#\"'`…”’»·", r) {
+		return s[:len(s)-size], true
+	}
+	return s, false
+}
+
+// normalizeRunURL trims surrounding whitespace, wrapping delimiters, and
+// trailing prose punctuation from a CI run URL so links from notes or card
+// evidence do not break or duplicate on punctuation variants.
+func normalizeRunURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if stripped := strings.TrimLeft(s, "<([{\"'`"); stripped != s {
+		low := strings.ToLower(stripped)
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+			s = stripped
+		}
+	}
+	for len(s) > 0 {
+		next, changed := trimTrailingRunURLPunct(s)
+		if !changed {
+			break
+		}
+		s = next
+	}
+	if s == "" {
+		return ""
+	}
+	if u, err := url.Parse(s); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.RawQuery == "" && u.Fragment == "" && len(u.Path) > 1 {
+		s = strings.TrimRight(s, "/")
+	}
+	return s
+}
+
+func runURLDedupeKey(clean string) string {
+	u, err := url.Parse(clean)
+	if err != nil {
+		return clean
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	if u.Path == "" {
+		u.Path = "/"
+	} else if len(u.Path) > 1 {
+		u.Path = strings.TrimRight(u.Path, "/")
+	}
+	return u.String()
+}
+
+func cleanRunURLs(groups ...[]string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, group := range groups {
+		for _, raw := range group {
+			u := normalizeRunURL(raw)
+			if u == "" {
+				continue
+			}
+			key := runURLDedupeKey(u)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+func mergeSafeRunURLs(groups ...[]string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, group := range groups {
+		for _, raw := range group {
+			u := normalizeRunURL(raw)
+			if !isSafeHTTPURL(u) {
+				continue
+			}
+			key := runURLDedupeKey(u)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+func extractNoteRunURLs(notes string) []string {
+	return mergeSafeRunURLs(noteRunURLRe.FindAllString(notes, -1))
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func extractActionsRunParts(segs []string) (runID, jobID, attemptID string) {
+	for i := 0; i+2 < len(segs); i++ {
+		if segs[i] != "actions" || segs[i+1] != "runs" {
+			continue
+		}
+		if !isASCIIDigits(segs[i+2]) {
+			return "", "", ""
+		}
+		runID = segs[i+2]
+		for j := i + 3; j+1 < len(segs); j++ {
+			if (segs[j] == "job" || segs[j] == "jobs") && isASCIIDigits(segs[j+1]) {
+				jobID = segs[j+1]
+			} else if segs[j] == "attempts" && isASCIIDigits(segs[j+1]) {
+				attemptID = segs[j+1]
+			}
+		}
+		return runID, jobID, attemptID
+	}
+	return "", "", ""
+}
+
+// extractCIRunLabel returns a clear external-link label (without the trailing
+// arrow) for GitHub Actions /actions/runs/<id> (and optional /job/<id> or
+// /attempts/<n>) URLs, or "" when a generic fallback label ("CI run" /
+// "CI run #<n>") should be used.
+func extractCIRunLabel(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	runID, jobID, attemptID := extractActionsRunParts(strings.Split(strings.Trim(u.Path, "/"), "/"))
+	switch {
+	case runID == "":
+		return ""
+	case jobID != "":
+		return fmt.Sprintf("CI run %s · job %s", runID, jobID)
+	case attemptID != "":
+		return fmt.Sprintf("CI run %s · attempt %s", runID, attemptID)
+	default:
+		return "CI run " + runID
+	}
+}
+
+func inboxRunLinks(urls []string) []tapCardLink {
+	if len(urls) == 0 {
+		return nil
+	}
+	out := make([]tapCardLink, len(urls))
+	fallbackCount := 0
+	for i, u := range urls {
+		lbl := extractCIRunLabel(u)
+		if lbl == "" {
+			fallbackCount++
+		}
+		out[i] = tapCardLink{Label: lbl, URL: u}
+	}
+	fallbackNum := 0
+	for i := range out {
+		if out[i].Label == "" {
+			if fallbackCount > 1 {
+				fallbackNum++
+				out[i].Label = fmt.Sprintf("CI run #%d", fallbackNum)
+			} else {
+				out[i].Label = "CI run"
+			}
+		}
+	}
+	return out
+}
+
 func buildNoteEvidence(notes string, pendingPlans map[string]string) *inboxEvidence {
 	ev := &inboxEvidence{}
 	if prs := NotedPRs(notes); len(prs) > 0 {
@@ -1922,6 +2123,9 @@ func buildNoteEvidence(notes string, pendingPlans map[string]string) *inboxEvide
 		if isSafeHTTPURL(last) {
 			ev.PRURL = last
 		}
+	}
+	if runs := extractNoteRunURLs(notes); len(runs) > 0 {
+		ev.RunURLs = runs
 	}
 	if d := detectPlanDigest(notes); d != "" {
 		ev.PlanDigest = d
@@ -1944,7 +2148,7 @@ func mergeEvidence(cardEv *tapCardEvidence, notes string, pendingPlans map[strin
 		return ev
 	}
 	if isSafeHTTPURL(cardEv.PRURL) {
-		ev.PRURL = cardEv.PRURL
+		ev.PRURL = strings.TrimSpace(cardEv.PRURL)
 	}
 	if cardEv.PlanDigest != "" {
 		ev.PlanDigest = cardEv.PlanDigest
@@ -1953,14 +2157,11 @@ func mergeEvidence(cardEv *tapCardEvidence, notes string, pendingPlans map[strin
 	if cardEv.CostEstimate != "" {
 		ev.CostEstimate = cardEv.CostEstimate
 	}
-	for _, u := range cardEv.RunURLs {
-		if isSafeHTTPURL(u) {
-			ev.RunURLs = append(ev.RunURLs, u)
-		}
-	}
+	ev.RunURLs = mergeSafeRunURLs(cardEv.RunURLs, ev.RunURLs)
 	for _, l := range cardEv.Links {
 		if isSafeHTTPURL(l.URL) {
-			ev.Links = append(ev.Links, tapCardLink{Label: cmp.Or(strings.TrimSpace(l.Label), l.URL), URL: l.URL})
+			cleanLinkURL := strings.TrimSpace(l.URL)
+			ev.Links = append(ev.Links, tapCardLink{Label: cmp.Or(strings.TrimSpace(l.Label), cleanLinkURL), URL: cleanLinkURL})
 		}
 	}
 	if cardEv.IaC != nil {
@@ -2089,6 +2290,7 @@ var tapInboxFuncs = template.FuncMap{
 	"delegationTone": delegationBadgeTone,
 	"fleetGroupTone": fleetGroupBadgeTone,
 	"shortID":        shortDisplayID,
+	"runLinks":       inboxRunLinks,
 	"totalDelegations": func(c inboxFleetCounts) int {
 		return c.ActiveDelegations + c.ParkedDelegations + c.RecentDelegations
 	},
@@ -2294,11 +2496,13 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       </div>
       {{end}}
 
-      <div class="ev-links">
+      {{if or .Evidence.PRURL (gt (len .Evidence.RunURLs) 0) (gt (len .Evidence.Links) 0)}}
+      <div class="ev-links" aria-label="External evidence links">
         {{if .Evidence.PRURL}}<a class="ev-link" href="{{.Evidence.PRURL}}" target="_blank" rel="noopener noreferrer">Open PR ↗</a>{{end}}
-        {{range $idx, $u := .Evidence.RunURLs}}<a class="ev-link" href="{{$u}}" target="_blank" rel="noopener noreferrer">Run ↗</a>{{end}}
+        {{range runLinks .Evidence.RunURLs}}<a class="ev-link ev-link-run" href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Label}} ↗</a>{{end}}
         {{range .Evidence.Links}}<a class="ev-link" href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Label}} ↗</a>{{end}}
       </div>
+      {{end}}
     </div>
     {{end}}
 
