@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,17 +77,245 @@ func sharedQualTempDir(t *testing.T) string {
 	return qualTempRoot
 }
 
+func isWaitcutoverRepoRoot(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, rel := range []string{
+		"go.mod",
+		filepath.Join("testdata", "wait-transition", "manifest.json"),
+		filepath.Join("tests", "waitcutover", "rootbridge_test.go.src"),
+	} {
+		fi, err := os.Stat(filepath.Join(dir, rel))
+		if err != nil || fi.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+func walkUpToRepoRoot(start string) string {
+	if start == "" {
+		return ""
+	}
+	dir := filepath.Clean(start)
+	if !filepath.IsAbs(dir) {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return ""
+		}
+		dir = abs
+	}
+	for {
+		if isWaitcutoverRepoRoot(dir) {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func repoRootFromExecutable(exePath string) string {
+	if exePath == "" {
+		return ""
+	}
+	if root := walkUpToRepoRoot(filepath.Dir(exePath)); root != "" {
+		return root
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != exePath {
+		return walkUpToRepoRoot(filepath.Dir(resolved))
+	}
+	return ""
+}
+
+func resolveRepoRoot(envRoot, callerFile, wd, exePath string) (string, error) {
+	if strings.TrimSpace(envRoot) != "" {
+		cand := filepath.Clean(envRoot)
+		if abs, err := filepath.Abs(cand); err == nil {
+			cand = abs
+		}
+		if isWaitcutoverRepoRoot(cand) {
+			return cand, nil
+		}
+		return "", fmt.Errorf("WAITCUTOVER_REPO_ROOT=%q is not a valid repo root (missing go.mod or testdata/wait-transition/manifest.json)", envRoot)
+	}
+
+	var tried []string
+	// 1. Test source path recorded at compile time (hermetic even when a
+	//    compiled test binary is invoked outside the checkout, e.g. from /tmp).
+	if callerFile != "" && filepath.IsAbs(callerFile) {
+		callerDir := filepath.Dir(callerFile)
+		if root := walkUpToRepoRoot(callerDir); root != "" {
+			return root, nil
+		}
+		tried = append(tried, "source="+callerDir)
+	} else if callerFile != "" {
+		tried = append(tried, "source(non-abs)="+callerFile)
+	}
+
+	// 2. Working directory and ancestors (handles -trimpath runs from
+	//    tests/waitcutover, the repo root, or any nested directory).
+	if wd != "" {
+		if root := walkUpToRepoRoot(wd); root != "" {
+			return root, nil
+		}
+		tried = append(tried, "cwd="+wd)
+	}
+
+	// 3. Test executable path and ancestors (handles a -trimpath binary kept
+	//    inside the checkout and run from another working directory).
+	if exePath != "" {
+		if root := repoRootFromExecutable(exePath); root != "" {
+			return root, nil
+		}
+		tried = append(tried, "exe="+filepath.Dir(exePath))
+	}
+
+	return "", fmt.Errorf("could not locate repo root (go.mod + testdata/wait-transition/manifest.json) from %s; set WAITCUTOVER_REPO_ROOT", strings.Join(tried, ", "))
+}
+
 func repoRoot(t *testing.T) string {
 	t.Helper()
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd: %v", err)
+	callerFile := ""
+	if _, file, _, ok := runtime.Caller(0); ok {
+		callerFile = file
 	}
-	root := filepath.Clean(filepath.Join(wd, "..", ".."))
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		t.Fatalf("repo root %s missing go.mod: %v", root, err)
+	wd := ""
+	if dir, err := os.Getwd(); err == nil {
+		wd = dir
+	}
+	exePath := ""
+	if exe, err := os.Executable(); err == nil {
+		exePath = exe
+	}
+	root, err := resolveRepoRoot(os.Getenv("WAITCUTOVER_REPO_ROOT"), callerFile, wd, exePath)
+	if err != nil {
+		t.Fatalf("%v", err)
 	}
 	return root
+}
+
+func sortedEnvPairs(m map[string]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+m[k])
+	}
+	return out
+}
+
+func setEnvVar(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			if !replaced {
+				out = append(out, prefix+val)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !replaced {
+		out = append(out, prefix+val)
+	}
+	return out
+}
+
+// qualIsolatedEnv builds a hermetic subprocess environment for compiled
+// quartermaster CLI binaries and root-bridge test binaries so they never read
+// or depend on ambient host HOME, XDG config/state, Quartermaster config/state,
+// Beads, Herdr, or PG environment variables. It provisions a temporary
+// QUARTERMASTER_CONFIG_DIR containing a minimal synthetic config.toml pointing
+// repo at a test-owned scratch directory.
+func qualIsolatedEnv(t *testing.T, stateDir string, extra ...string) []string {
+	t.Helper()
+	scratch := t.TempDir()
+	homeDir := filepath.Join(scratch, "home")
+	cfgDir := filepath.Join(scratch, "config")
+	repoDir := filepath.Join(scratch, "repo")
+	xdgConfig := filepath.Join(scratch, "xdg-config")
+	xdgState := filepath.Join(scratch, "xdg-state")
+	xdgData := filepath.Join(scratch, "xdg-data")
+	xdgCache := filepath.Join(scratch, "xdg-cache")
+	for _, d := range []string{homeDir, cfgDir, repoDir, xdgConfig, xdgState, xdgData, xdgCache} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", d, err)
+		}
+	}
+	cfgTOML := fmt.Sprintf("repo = %q\n", repoDir)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgTOML), 0o600); err != nil {
+		t.Fatalf("write synthetic config.toml: %v", err)
+	}
+	if stateDir == "" {
+		stateDir = filepath.Join(scratch, "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", stateDir, err)
+		}
+	}
+
+	dropPrefixes := []string{
+		"QUARTERMASTER_",
+		"FLATCIRCLE_",
+		"KELPIE_",
+		"SHEPHERD_",
+		"BEADS_",
+		"HERDR_",
+		"PG",
+	}
+	dropKeys := map[string]bool{
+		"HOME":            true,
+		"XDG_CONFIG_HOME": true,
+		"XDG_STATE_HOME":  true,
+		"XDG_DATA_HOME":   true,
+		"XDG_CACHE_HOME":  true,
+	}
+
+	env := make([]string, 0, len(os.Environ())+len(extra)+8)
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || dropKeys[k] {
+			continue
+		}
+		drop := false
+		for _, p := range dropPrefixes {
+			if strings.HasPrefix(k, p) {
+				drop = true
+				break
+			}
+		}
+		if drop {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"HOME="+homeDir,
+		"XDG_CONFIG_HOME="+xdgConfig,
+		"XDG_STATE_HOME="+xdgState,
+		"XDG_DATA_HOME="+xdgData,
+		"XDG_CACHE_HOME="+xdgCache,
+		"QUARTERMASTER_CONFIG_DIR="+cfgDir,
+		"QUARTERMASTER_STATE_DIR="+stateDir,
+	)
+	for _, kv := range extra {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env = setEnvVar(env, k, v)
+		}
+	}
+	return env
 }
 
 func testdataRoot(t *testing.T) string {
@@ -424,12 +654,8 @@ func runRootBridge(t *testing.T, bridgeTestName string, extraEnv map[string]stri
 
 	cmd := exec.Command(rootBridgeBin, "-test.v", "-test.count=1", "-test.run", "^"+bridgeTestName+"$")
 	cmd.Dir = root
-	env := append([]string{}, os.Environ()...)
-	env = append(env, "WAITCUTOVER_REPO_ROOT="+root)
-	for k, v := range extraEnv {
-		env = append(env, k+"="+v)
-	}
-	cmd.Env = env
+	extra := append([]string{"WAITCUTOVER_REPO_ROOT=" + root}, sortedEnvPairs(extraEnv)...)
+	cmd.Env = qualIsolatedEnv(t, "", extra...)
 	out, err := cmd.CombinedOutput()
 	outStr := string(out)
 	if err != nil {

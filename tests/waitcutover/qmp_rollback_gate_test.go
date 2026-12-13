@@ -93,10 +93,7 @@ func TestV2AuthQual_QMP_Gates(t *testing.T) {
 	// 2. Real compiled CLI: work submit --verb ANSWER and --argv refused with exit 10,
 	//    empty stderr, and strict JSON error envelope code=="invalid_request".
 	qmBin := buildQuartermasterBinary(t)
-	cliEnv := append(os.Environ(),
-		"QUARTERMASTER_STATE_DIR="+t.TempDir(),
-		"QUARTERMASTER_LAYER=desk",
-	)
+	cliEnv := qualIsolatedEnv(t, t.TempDir(), "QUARTERMASTER_LAYER=desk")
 	for _, tc := range []struct {
 		name       string
 		wantReason string
@@ -153,8 +150,7 @@ func TestV2AuthQual_QMP_Gates(t *testing.T) {
 			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":{"protocolVersion":"2026-07-28"},"name":"close","arguments":{"bead":"work-0142"}}}`,
 		}, "\n") + "\n"
 		cmd := exec.Command(qmBin, "mcp", "serve", "--profile", "implementer")
-		cmd.Env = append(os.Environ(),
-			"QUARTERMASTER_STATE_DIR="+mcpState,
+		cmd.Env = qualIsolatedEnv(t, mcpState,
 			"QUARTERMASTER_BEAD="+qualBeadID,
 			"QUARTERMASTER_ROLE=implementer",
 		)

@@ -160,10 +160,7 @@ func TestV2AuthQual_D1_RefuseIngress(t *testing.T) {
 	//     on stdout with empty stderr under --json, and create 0 files under cliState/jobs.
 	qmBin := buildQuartermasterBinary(t)
 	cliState := t.TempDir()
-	cliEnv := append(os.Environ(),
-		"QUARTERMASTER_STATE_DIR="+cliState,
-		"QUARTERMASTER_LAYER=desk",
-	)
+	cliEnv := qualIsolatedEnv(t, cliState, "QUARTERMASTER_LAYER=desk")
 	assertDelegatedCloseCLIJSON := func(t *testing.T, label string, args ...string) {
 		t.Helper()
 		cmd := exec.Command(qmBin, args...)
