@@ -305,12 +305,41 @@ func digestTables(ctx context.Context, tx pgx.Tx) (map[string]TableDigest, error
 	return out, nil
 }
 
+// reopenDigestExcludedColumns lists non-semantic columns excluded when hashing
+// specific tables for frontier parity:
+//   - qm_core.autonomy_config: release unconditionally sets stopped/stopped_at.
+//   - qm_core.tasks: maintenance-path authority replay updates closed/authority
+//     columns with updated_at = now(); every semantic task column stays hashed.
+//   - qm_auth.installations: recovery-control columns (excluded from
+//     waitauthority.ComputeStateRoot) and updated_at change during maintenance
+//     replay; all committed columns and state_root stay hashed, and reopen
+//     evidence independently checks barrier_state and continuity_proved.
+//   - qm_auth.close_proofs, qm_auth.audit_log, qm_auth.task_authority,
+//     qm_auth.used_child_instances: wall-clock defaults and surrogate identity
+//     IDs are not carried in witness redo snapshots; every semantic column
+//     stays hashed and all authority rows are authenticated by state_root.
+var reopenDigestExcludedColumns = map[string][]string{
+	(pgx.Identifier{"qm_core", "autonomy_config"}).Sanitize():      {"stopped", "stopped_at"},
+	(pgx.Identifier{"qm_core", "tasks"}).Sanitize():                {"updated_at"},
+	(pgx.Identifier{"qm_auth", "installations"}).Sanitize():        {"barrier_state", "uncertainty_code", "uncertainty_reason", "continuity_proved", "witness_fence_term_floor", "witness_time_high_water_floor", "updated_at"},
+	(pgx.Identifier{"qm_auth", "close_proofs"}).Sanitize():         {"id", "created_at"},
+	(pgx.Identifier{"qm_auth", "audit_log"}).Sanitize():            {"id"},
+	(pgx.Identifier{"qm_auth", "task_authority"}).Sanitize():       {"updated_at"},
+	(pgx.Identifier{"qm_auth", "used_child_instances"}).Sanitize(): {"claimed_at"},
+}
+
 func digestOneTable(ctx context.Context, tx pgx.Tx, ident string) (TableDigest, error) {
 	rowExpr := "t::text"
-	if ident == (pgx.Identifier{"qm_core", "autonomy_config"}).Sanitize() {
-		// Release unconditionally sets the stop latch, never the previous
-		// level. Ignore only the two fields we replace unconditionally.
-		rowExpr = "(to_jsonb(t) - 'stopped' - 'stopped_at')::text"
+	if cols := reopenDigestExcludedColumns[ident]; len(cols) > 0 {
+		var b strings.Builder
+		b.WriteString("(to_jsonb(t)")
+		for _, col := range cols {
+			b.WriteString(" - '")
+			b.WriteString(col)
+			b.WriteByte('\'')
+		}
+		b.WriteString(")::text")
+		rowExpr = b.String()
 	}
 	rows, err := tx.Query(ctx, "SELECT "+rowExpr+" FROM "+ident+" t ORDER BY "+rowExpr+" COLLATE \"C\"")
 	if err != nil {

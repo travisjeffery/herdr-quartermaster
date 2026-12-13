@@ -172,16 +172,40 @@ higher fence term and seals the release against the witness. If continuity is
 unproven (for example, the lost interval needs a task row that the restored
 PGDATA never had), release is refused.
 
-## Read-only frontier contract for restore and reopen gates
+## Read-only frontier contract and fenced maintenance replay
 
 For offline restore verification, call `postgres.VerifyAuthorityFrontier(ctx, tx,
- witnessDir)` in the maintenance transaction while writers are fenced. It reads
-PGDATA from the connected server and checks the enrolled witness against the
-normalized authority rows and saved root. Require **both** a nil error and
-`result.Verified()`; a missing installation is not a verified empty frontier.
-This function cannot enroll, replay, release, or dial a writer. Recheck inside
-the release transaction. Deployment still needs independent custody, a durable
-mount, and proof that old writers have been fenced.
+witnessDir)` (for an ACTIVE installation) or
+`postgres.VerifyProvedAuthorityFrontier(ctx, tx, witnessDir)` /
+`postgres.VerifyAuthorityFrontierForReopen(ctx, tx, witnessDir, frontier)` (for
+reopen gates that also accept a maintenance-replayed `STOPPED` installation with
+`continuity_proved = true` and matching witness fence/clock floors) in the
+maintenance transaction while writers are fenced. Each check reads PGDATA from
+the connected server and validates the independent enrolled witness against the
+normalized authority rows and saved root with zero same-device override. None of
+these read-only checks can enroll, replay, release, or dial a writer. Recheck
+inside the release transaction. Deployment still needs independent custody, a
+durable mount, and proof that old writers have been fenced.
+
+When a logical dump restore changes the cluster incarnation behind the witness,
+every writer role (`qm_app`, `qm_worker`, `qm_authority`) is fenced by the
+restore barrier, so the normal startup gate cannot run. Use
+`quartermaster store reopen replay-witness` (`Reopener.ReplayAuthorityWitness`)
+after `store reopen fence`: it runs inside the reopen maintenance transaction
+(cluster admin on the local maintenance postmaster, TCP disabled, database
+connection limit `0`, zero writer sessions), validates the independent enrolled
+witness, and replays gap-free redo commits inside a savepoint under
+`SET LOCAL ROLE qm_authority` so `guard_task_lifecycle()`, deferred foreign
+keys, and exact round-trip verification run in full without opening a writer
+connection. It never mutates the witness and never synthesizes missing
+`qm_core.tasks` rows. On success it leaves `qm_auth.installations` in `STOPPED`
+with `continuity_proved = true` and recorded witness fence/clock floors, so
+`store reopen verify` and `store reopen release` can proceed only when the
+witness and recorded frontier agree, and authority writes still stay `STOPPED`
+until an explicit `quartermaster store witness release` advances the fence term.
+On an unreplayable interval (missing task row, broken redo chain, storage ahead,
+root mismatch), all partial replay writes roll back atomically and
+`qm_auth.installations` latches `STOPPED` with `continuity_proved = false`.
 
 `pgRuntime.authorityContinuityStatus(ctx)` returns `authorityContinuityReport`
 without changing the authority or witness history:
@@ -232,11 +256,14 @@ reopen gates must treat anything else as unproven.
     enrolled witness.
   - `quartermaster store witness verify [--witness-dir DIR] [--by OPERATOR] [--user ROLE] [--json]`
     Operator-only. While writers are fenced by the restore/reopen barrier, runs
-    only the read-only maintenance `postgres.VerifyAuthorityFrontier` check
-    without opening any writer role or mutating storage. When unfenced and
-    STOPPED (or on a positive mismatch from a cold-copy restore), runs
-    read/repair-only `VerifyRestoreContinuity` through `qm_authority` and keeps
-    the installation STOPPED until explicit release.
+    only the read-only maintenance `postgres.VerifyProvedAuthorityFrontier`
+    check without opening any writer role or mutating storage (accepting an
+    ACTIVE matching frontier or a `STOPPED` frontier already proved by
+    `quartermaster store reopen replay-witness`, while still keeping writers
+    fenced and authority stopped until release). When unfenced and STOPPED (or
+    on a positive mismatch from a cold-copy restore), runs read/repair-only
+    `VerifyRestoreContinuity` through `qm_authority` and keeps the installation
+    STOPPED until explicit release.
   - `quartermaster store witness release [--witness-dir DIR] --confirm-isolation --confirm-clock-config --confirm-indeterminate-owned [--fence-term N] [--by OPERATOR] [--user ROLE] [--json]`
     Operator-only explicit separate release from an authority STOPPED barrier
     once continuity is proved. Refuses while the restore/reopen writer fence is
@@ -258,11 +285,15 @@ reopen gates must treat anything else as unproven.
 
 ## Limitations
 
-- **Maintenance-path replay on a fenced logical restore is separate.** When a
-  logical dump restore changes the cluster incarnation behind the authority
-  witness, the restore barrier fences `qm_authority` and `store witness verify`
-  runs read-only without opening a writer, so it reports the store behind and
-  refuses release until maintenance-path replay is provided separately.
+- **Fenced replay still requires explicit reopen and witness release.**
+  `quartermaster store reopen replay-witness` recovers only sealed authority
+  commits into a fenced restored store (leaving the restore barrier fenced and
+  `qm_auth.installations` in `STOPPED` with `continuity_proved = true`). If the
+  logical dump also lost non-authority writes (`qm_core.task_notes`, events, or
+  task rows), `store reopen verify` or replay still refuses. After
+  `store reopen verify` and `store reopen release` pass on matching witness and
+  recorded frontiers, authority writes stay refused until the operator runs
+  `quartermaster store witness release` under a strictly higher fence term.
 - **One local witness.** There is no distributed quorum or cross-host fence.
   The filesystem must implement reliable local flock, fsync, and atomic rename. `QuorumVerified` means the log was
   read from fsync'd storage under the witness lock after full validation.

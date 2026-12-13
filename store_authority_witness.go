@@ -625,8 +625,10 @@ weaken authority grants, or open a normal writer (qm_app / qm_worker).
             writers are fenced): report restore gate, enrollment, witness
             independence, custody evidence, and continuity
   verify    while writers are fenced, run the read-only maintenance frontier
-            check without opening any writer; when unfenced and STOPPED, run
-            read/repair-only VerifyRestoreContinuity (stays STOPPED)
+            check without opening any writer (use store reopen replay-witness
+            to replay witnessed commits into a fenced logical restore); when
+            unfenced and STOPPED, run read/repair-only VerifyRestoreContinuity
+            (stays STOPPED)
   release   explicit separate release from an authority STOPPED barrier once
             continuity is proved and all three operator confirmations are given;
             refuses while the restore/reopen writer fence is active
@@ -1232,10 +1234,14 @@ func runStoreWitnessVerify(e storeOpsEnv, pf storePathFlags, witnessDirFlag, use
 	// Fenced maintenance path: NEVER open qm_app, qm_worker, or qm_authority.
 	if gateErr != nil {
 		baseRes.Mode = "fenced_maintenance_readonly"
-		cont, verr := postgres.VerifyAuthorityFrontier(e.Ctx, tx, witnessDir)
+		cont, verr := postgres.VerifyProvedAuthorityFrontier(e.Ctx, tx, witnessDir)
 		_ = tx.Rollback(context.Background())
 		baseRes.Continuity = cont
 		baseRes.WitnessID = cont.WitnessID
+		if cont.StorageBarrier != "" {
+			baseRes.Barrier = cont.StorageBarrier
+		}
+		baseRes.ContinuityProved = cont.StorageContinuityProved
 		strictOpts := witnessOptionsForPaths(paths.PGData, maintSnap.ServerPGData, witnessDir)
 		strictOpts.AllowSameDevice = false
 		if w, werr := waitauthority.OpenFileWitnessContext(e.Ctx, strictOpts); werr == nil {
@@ -1251,12 +1257,21 @@ func runStoreWitnessVerify(e storeOpsEnv, pf storePathFlags, witnessDirFlag, use
 			return baseRes, fmt.Errorf("%w: authority identity (%s / %s) disagrees with store_identity (%s / %s)",
 				errAuthorityStopped, cont.InstallationID, cont.HistoryLineage, maintSnap.StoreInstallationID, maintSnap.StoreHistoryLineage)
 		}
-		if !cont.Verified() || baseRes.Independence == nil || !baseRes.Independence.Qualified() {
+		if baseRes.Independence == nil || !baseRes.Independence.Qualified() {
+			return baseRes, fmt.Errorf("%w: authority witness independence not qualified", errAuthorityStopped)
+		}
+		switch {
+		case cont.Verified():
+			baseRes.OK = true
+			baseRes.AuthorityVerified = true
+			return baseRes, nil
+		case cont.Status == waitauthority.ContinuityStopped && cont.StorageBarrier == waitauthority.BarrierStopped && cont.StorageContinuityProved:
+			baseRes.OK = true
+			baseRes.AuthorityVerified = false
+			return baseRes, nil
+		default:
 			return baseRes, fmt.Errorf("%w: authority continuity not verified (%s)", errAuthorityStopped, cont.Reason)
 		}
-		baseRes.OK = true
-		baseRes.AuthorityVerified = true
-		return baseRes, nil
 	}
 
 	if !maintSnap.HasAuthInstall || maintSnap.EnrolledWitnessID == "" {
@@ -1547,7 +1562,11 @@ func writeStoreWitnessVerify(w io.Writer, r storeWitnessVerifyResult) {
 		r.Continuity.Status, r.Continuity.StorageCommitPos, r.Continuity.WitnessFrontierPos, r.ContinuityProved)
 	writeStoreWitnessCustodyLines(w, r.Independence, r.Custody)
 	if r.OK && r.Barrier == waitauthority.BarrierStopped && r.ContinuityProved {
-		fmt.Fprintln(w, "next: quartermaster store witness release --confirm-isolation --confirm-clock-config --confirm-indeterminate-owned")
+		if r.WritersAllowed {
+			fmt.Fprintln(w, "next: quartermaster store witness release --confirm-isolation --confirm-clock-config --confirm-indeterminate-owned")
+		} else {
+			fmt.Fprintln(w, "next: complete `quartermaster store reopen verify` and `release`, then run `quartermaster store witness release --confirm-isolation --confirm-clock-config --confirm-indeterminate-owned`")
+		}
 	}
 }
 

@@ -34,8 +34,9 @@ const storeReopenUsage = `usage:
   quartermaster store reopen status [options] [--json]
   quartermaster store reopen fence [options] [--reason TEXT] [--json]
   quartermaster store reopen record-frontier [options] [--json]
-  quartermaster store reopen verify [options] [--json]
-  quartermaster store reopen release [options] --barrier ID [--json]
+  quartermaster store reopen replay-witness [options] [--witness-dir DIR] [--json]
+  quartermaster store reopen verify [options] [--witness-dir DIR] [--json]
+  quartermaster store reopen release [options] --barrier ID [--witness-dir DIR] [--json]
 
 Hold writers behind a restore barrier and reopen them only after the store
 is proven to hold every acknowledged write.
@@ -45,6 +46,9 @@ is proven to hold every acknowledged write.
   fence             open a barrier and disconnect every writer session
   record-frontier   record the exact frontier of the fenced store in the
                     journal (only on the incarnation that took the writes)
+  replay-witness    replay witnessed authority commits into a fenced restored
+                    store on the maintenance path (writers stay fenced and
+                    authority stays STOPPED until explicit witness release)
   verify            compare the store with the latest fresh frontier; on a
                     mismatch report the uncovered interval and stay fenced
   release           re-verify, then in one transaction rotate the event
@@ -53,7 +57,8 @@ is proven to hold every acknowledged write.
                     uncovered window, rebind and reopen writers
 
 Options are the store options of quartermaster store help, plus:
-  --user ROLE      cluster admin role (default: the OS user)
+  --user ROLE          cluster admin role (default: the OS user)
+  --witness-dir DIR    absolute authority witness directory outside PGDATA
   The authoritative journal is fixed at <config-dir>/reopen-journal.jsonl.
 `
 
@@ -92,15 +97,16 @@ func storeReopenCmd(e storeOpsEnv, args []string) error {
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
-	case "status", "fence", "record-frontier", "verify", "release":
+	case "status", "fence", "record-frontier", "replay-witness", "verify", "release":
 	default:
-		return fmt.Errorf("unknown store reopen subcommand %q (status, fence, record-frontier, verify, release, help)", sub)
+		return fmt.Errorf("unknown store reopen subcommand %q (status, fence, record-frontier, replay-witness, verify, release, help)", sub)
 	}
 	fs := flag.NewFlagSet("store reopen "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
 	bindStorePathFlags(fs, &pf)
 	userFlag := fs.String("user", "", "cluster admin role")
+	witnessDirFlag := fs.String("witness-dir", "", "absolute authority witness directory outside PGDATA")
 	reason := fs.String("reason", "", "why writers are fenced (fence)")
 	barrier := fs.String("barrier", "", "barrier to release (release)")
 	asJSON := fs.Bool("json", false, "emit JSON output")
@@ -115,11 +121,14 @@ func storeReopenCmd(e storeOpsEnv, args []string) error {
 	if len(pos) > 0 {
 		return fmt.Errorf("store reopen %s takes no positional arguments, got %q", sub, pos)
 	}
+	if _, err := validateWitnessDirFlag(*witnessDirFlag); err != nil {
+		return emitStoreReopenError(e.Stdout, *asJSON, err)
+	}
 	if sub == "release" && strings.TrimSpace(*barrier) == "" {
 		return errors.New("store reopen release: --barrier ID is required (see `store reopen status`)")
 	}
 
-	r, closeDB, err := openStoreReopener(e, pf, strings.TrimSpace(*userFlag))
+	r, witnessDir, closeDB, err := openStoreReopener(e, pf, strings.TrimSpace(*userFlag), *witnessDirFlag)
 	if err != nil {
 		return emitStoreReopenError(e.Stdout, *asJSON, err)
 	}
@@ -138,6 +147,11 @@ func storeReopenCmd(e storeOpsEnv, args []string) error {
 	case "record-frontier":
 		f, sum, ferr := r.RecordFrontier(ctx)
 		out, runErr = storeReopenFrontierResult{SHA256: sum, Frontier: f}, ferr
+	case "replay-witness":
+		if witnessDir == "" {
+			return emitStoreReopenError(e.Stdout, *asJSON, fmt.Errorf("%w: set --witness-dir, [store] authority_witness_dir, or %s", errAuthorityWitnessNotConfigured, envNames(authorityWitnessDirSuffix)[0]))
+		}
+		out, runErr = r.ReplayAuthorityWitness(ctx, witnessDir)
 	case "verify":
 		out, runErr = r.Verify(ctx)
 	case "release":
@@ -151,18 +165,21 @@ type storeReopenFrontierResult struct {
 	Frontier postgres.Frontier `json:"frontier"`
 }
 
-func openStoreReopener(e storeOpsEnv, pf storePathFlags, role string) (*postgres.Reopener, func(), error) {
+func openStoreReopener(e storeOpsEnv, pf storePathFlags, role, witnessDirFlag string) (*postgres.Reopener, string, func(), error) {
+	if postgres.IsReopenGatedRole(role) {
+		return nil, "", nil, fmt.Errorf("%w: store reopen refuses writer role %q", store.ErrInvalidInput, role)
+	}
 	paths, expectedID, err := resolveImportStorePaths(e, pf)
 	if err != nil {
-		return nil, nil, err
+		return nil, "", nil, err
 	}
 	if expectedID == "" {
-		return nil, nil, fmt.Errorf("%w: no Postgres store at %s (run `quartermaster store init`)", store.ErrUnavailable, filepath.Dir(paths.ClusterMetaPath()))
+		return nil, "", nil, fmt.Errorf("%w: no Postgres store at %s (run `quartermaster store init`)", store.ErrUnavailable, filepath.Dir(paths.ClusterMetaPath()))
 	}
 	journalPath := filepath.Join(paths.ConfigDir, storeReopenJournalName)
 	journal, err := postgres.OpenReopenJournal(journalPath, paths.PGData)
 	if err != nil {
-		return nil, nil, err
+		return nil, "", nil, err
 	}
 	openCtx, cancel := context.WithTimeout(e.Ctx, 15*time.Second)
 	defer cancel()
@@ -178,13 +195,13 @@ func openStoreReopener(e storeOpsEnv, pf storePathFlags, role string) (*postgres
 		MaxConns:               4,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, "", nil, err
 	}
 	hooks := registeredStoreReopenHooks()
-	witnessDir, err := resolveAuthorityWitnessDir("", e.Cfg.Store, e.Platform.getenv)
+	witnessDir, err := resolveAuthorityWitnessDir(witnessDirFlag, e.Cfg.Store, e.Platform.getenv)
 	if err != nil {
 		db.Close()
-		return nil, nil, err
+		return nil, "", nil, err
 	}
 	r, err := postgres.NewReopener(db, postgres.ReopenOptions{
 		Journal: journal,
@@ -213,9 +230,9 @@ func openStoreReopener(e storeOpsEnv, pf storePathFlags, role string) (*postgres
 	})
 	if err != nil {
 		db.Close()
-		return nil, nil, err
+		return nil, "", nil, err
 	}
-	return r, db.Close, nil
+	return r, witnessDir, db.Close, nil
 }
 
 // verifyStoreReopenEvidence runs only on the maintenance transaction. A
@@ -232,11 +249,8 @@ func verifyStoreReopenEvidence(ctx context.Context, tx pgx.Tx, in postgres.Resto
 	if err := journal.CheckIndependent(pgdata); err != nil {
 		failures = append(failures, err)
 	}
-	continuity, err := postgres.VerifyAuthorityFrontier(ctx, tx, witnessDir)
-	if err != nil {
+	if _, err := postgres.VerifyAuthorityFrontierForReopen(ctx, tx, witnessDir, in.Frontier); err != nil {
 		failures = append(failures, fmt.Errorf("authority witness: %w", err))
-	} else if !continuity.Verified() || continuity.InstallationID != in.Frontier.InstallationID || continuity.HistoryLineage != in.Frontier.HistoryLineage || continuity.StorageCommitPos != uint64(in.Frontier.AuthorityCommitPos) || continuity.StorageStateRoot != in.Frontier.AuthorityStateRoot {
-		failures = append(failures, errors.New("authority witness disagrees with recorded frontier"))
 	}
 	if err := in.Frontier.VerifyCoverage(); err != nil {
 		failures = append(failures, err)
@@ -292,6 +306,8 @@ func emitStoreReopenResult(w io.Writer, sub string, out any, runErr error, asJSO
 			fmt.Fprintf(w, "recorded frontier %s under barrier %s at %s (events through seq %d, %d tables)\n",
 				v.SHA256, v.Frontier.BarrierID, v.Frontier.RecordedAt.Format(time.RFC3339), v.Frontier.EventsMaxSeq, len(v.Frontier.Tables))
 		}
+	case postgres.AuthorityReplayReport:
+		writeStoreReopenReplayWitness(w, v)
 	case postgres.VerifyReport:
 		writeStoreReopenVerify(w, v)
 	case postgres.ReleaseReport:
@@ -346,6 +362,32 @@ func writeStoreReopenStatus(w io.Writer, st postgres.ReopenStatus) {
 		}
 	} else {
 		fmt.Fprintf(w, "frontier:        (none recorded)\n")
+	}
+}
+
+func writeStoreReopenReplayWitness(w io.Writer, rep postgres.AuthorityReplayReport) {
+	state := "REPLAYED"
+	if !rep.OK {
+		state = "REFUSED"
+	} else if rep.ReplayedCommits == 0 {
+		state = "VERIFIED"
+	}
+	fmt.Fprintf(w, "store reopen replay-witness: %s (barrier %s)\n", state, rep.BarrierID)
+	if rep.InstallationID != "" {
+		fmt.Fprintf(w, "  installation:    %s (lineage %s)\n", rep.InstallationID, rep.HistoryLineage)
+	}
+	if rep.WitnessID != "" {
+		fmt.Fprintf(w, "  witness:         %s\n", rep.WitnessID)
+	}
+	fmt.Fprintf(w, "  commits:         %d -> %d (replayed %d, witness frontier %d)\n",
+		rep.FromCommitPos, rep.ToCommitPos, rep.ReplayedCommits, rep.WitnessFrontierPos)
+	fmt.Fprintf(w, "  authority:       barrier %s (continuity_proved=%v, fence_floor=%d)\n",
+		rep.Barrier, rep.ContinuityProved, rep.FenceTermFloor)
+	if rep.Reason != "" {
+		fmt.Fprintf(w, "  detail:          %s\n", rep.Reason)
+	}
+	if rep.OK {
+		fmt.Fprintln(w, "next: quartermaster store reopen verify")
 	}
 }
 
