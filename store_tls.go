@@ -765,7 +765,7 @@ superuser. Off until enable.
                (ca.crt, client.crt, client.key, store.json) to mount read-only
                on the host at ` + storeTLSDefaultBundleDir + `; --csr signs the host's own
                request instead, so its key never leaves the host. The host
-               must be [hosts.<name>] with store_access = "tailnet-mtls"
+               must be an enabled [hosts.<name>] with store_access = "tailnet-mtls"
   revoke       add the host's certificates (or one --serial) to the CRL, drop
                its pg_ident.conf mapping, reload, and end its live sessions
   refresh-crl  re-sign the CRL (it is valid for a year; doctor warns 30 days out)
@@ -963,21 +963,31 @@ func (c *storeTLSContext) apply(e storeOpsEnv, policy storeTLSNetPolicy, noReloa
 	res, err := reloadStore(e.Ctx, c.bins, c.paths)
 	if errors.Is(err, errStoreConfigRejected) {
 		// Put back the files the server is running on, so the next restart
-		// does not trip over ones it would refuse.
+		// does not trip over ones it would refuse. tls.json stays saved, so
+		// rerunning the command converges once the config error is fixed.
 		if _, rerr := writeManagedStoreConfigs(previous); rerr != nil {
-			return res, fmt.Errorf("%w; restoring the previous files also failed: %v", err, rerr)
+			return res, fmt.Errorf("%w; tls.json stays saved, and restoring the previous files also failed: %v (fix the cause and rerun the command to converge)", err, rerr)
 		}
-		return res, fmt.Errorf("%w; restored the previous postgresql.conf, pg_hba.conf and pg_ident.conf", err)
+		return res, fmt.Errorf("%w; restored the previous postgresql.conf, pg_hba.conf and pg_ident.conf (tls.json stays saved; fix the cause and rerun the command to converge)", err)
 	}
 	return res, err
 }
 
+// writeCRL signs a CRL with the next number, persists tls.json before writing
+// the CRL file (so neither recorded revocations nor the incremented CRL number
+// can be lost if writing the CRL or apply later fails), and writes worker-ca.crl.
 func (c *storeTLSContext) writeCRL(ca storeTLSCA, now time.Time) error {
-	c.state.CRLNumber++
-	crl, err := ca.signCRL(c.state.CRLNumber, c.state.revoked(), now)
+	next := c.state.CRLNumber + 1
+	crl, err := ca.signCRL(next, c.state.revoked(), now)
 	if err != nil {
 		return err
 	}
+	nextState := c.state
+	nextState.CRLNumber = next
+	if err := saveStoreTLSState(c.paths, nextState); err != nil {
+		return err
+	}
+	c.state.CRLNumber = next
 	return writeStorePrivateFile(filepath.Join(c.paths.CertsDir(), storeTLSCRLName), crl)
 }
 
@@ -1022,6 +1032,7 @@ func storeTLSEnableCmd(e storeOpsEnv, args []string) error {
 			fmt.Fprintf(w, "  created the worker CA in %s\n", res.CertsDir)
 		}
 		printStoreTLSReload(w, res.Reload)
+		fmt.Fprintln(w, "  boot: start tailscaled before the user session (or on Linux set net.ipv4.ip_nonlocal_bind=1; net.ipv6.ip_nonlocal_bind=1 for IPv6), or PostgreSQL exits if Tailnet is down at startup")
 		fmt.Fprintln(w, "  next: quartermaster store tls issue --host <name> --out <dir>")
 	})
 }
@@ -1209,8 +1220,12 @@ func storeTLSIssue(e storeOpsEnv, pf storePathFlags, o storeTLSIssueOptions, pol
 	case o.Days < 1 || o.Days > storeTLSHostMaxDays:
 		return storeTLSIssueResult{}, fmt.Errorf("--days %d must be between 1 and %d", o.Days, storeTLSHostMaxDays)
 	}
-	if _, ok := e.Cfg.Hosts[host]; !ok {
+	hc, ok := e.Cfg.Hosts[host]
+	if !ok {
 		return storeTLSIssueResult{}, fmt.Errorf("no [hosts.%s] in config.toml; add it with store_access = %q", host, storeAccessTailnetMTLS)
+	}
+	if !hc.enabled() {
+		return storeTLSIssueResult{}, fmt.Errorf("hosts.%s is disabled (enabled = false); enable it before issuing a store certificate", host)
 	}
 	if got := e.Cfg.storeAccess(host); got != storeAccessTailnetMTLS {
 		return storeTLSIssueResult{}, fmt.Errorf("hosts.%s: store_access = %q; set it to %q to give the host direct store access", host, got, storeAccessTailnetMTLS)
@@ -1393,12 +1408,8 @@ func storeTLSRevoke(e storeOpsEnv, pf storePathFlags, host, serial string, noRel
 	if res.Revoked, err = c.state.markRevoked(host, serial, now); err != nil {
 		return res, err
 	}
-	// Record the revocation before the CRL: every CRL is rebuilt from this
-	// state, so a CRL written first and a state save that failed would let
-	// the next refresh-crl quietly drop the revocation.
-	if err := saveStoreTLSState(c.paths, c.state); err != nil {
-		return res, err
-	}
+	// writeCRL persists both the recorded revocation and the incremented CRL
+	// number to tls.json before writing the CRL file.
 	if err := c.writeCRL(ca, now); err != nil {
 		return res, err
 	}
@@ -1757,7 +1768,13 @@ func storeTLSFileProblems(paths storePaths, uid int, st storeTLSState, now time.
 func storeTLSHostProblems(cfg Config, st storeTLSState, now time.Time) []string {
 	var out []string
 	for _, h := range st.mappedHosts() {
-		if _, ok := cfg.Hosts[h]; !ok || cfg.storeAccess(h) != storeAccessTailnetMTLS {
+		hc, ok := cfg.Hosts[h]
+		switch {
+		case !ok:
+			out = append(out, fmt.Sprintf("%s holds an unrevoked certificate but hosts.%s is not store_access = %q: `quartermaster store tls revoke --host %s`", storeHostCN(h), h, storeAccessTailnetMTLS, h))
+		case !hc.enabled():
+			out = append(out, fmt.Sprintf("%s holds an unrevoked certificate but hosts.%s is disabled: `quartermaster store tls revoke --host %s`", storeHostCN(h), h, h))
+		case cfg.storeAccess(h) != storeAccessTailnetMTLS:
 			out = append(out, fmt.Sprintf("%s holds an unrevoked certificate but hosts.%s is not store_access = %q: `quartermaster store tls revoke --host %s`", storeHostCN(h), h, storeAccessTailnetMTLS, h))
 		}
 	}

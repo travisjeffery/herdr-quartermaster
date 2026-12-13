@@ -401,9 +401,10 @@ quartermaster store tls disable                   # back to local-only (keeps th
 
 - The store listens only on Tailnet addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`; never a wildcard), with `ssl = on` and `ssl_min_protocol_version = 'TLSv1.3'`.
 - `pg_hba.conf` gains exactly `hostssl <db> qm_worker <tailnet-range> cert clientcert=verify-full map=qm_hosts` ahead of the existing reject rules; every other TCP connection (other roles, other sources, plaintext, passwords) is rejected.
-- Each host's certificate has CN `qm-host-<name>`, which `pg_ident.conf`'s `qm_hosts` map turns into `qm_worker`. `issue` requires `[hosts.<name>] store_access = "tailnet-mtls"`.
-- The CA, server certificate, CRL and `tls.json` (the record of every issued certificate) live in `<config_dir>/pg/certs/` (0700, files 0600). `store init --force-config` keeps the remote sections; `store doctor` checks the certificates, the CRL and that the live server listens only where `store tls` put it.
+- Each host's certificate has CN `qm-host-<name>`, which `pg_ident.conf`'s `qm_hosts` map turns into `qm_worker`. `issue` requires an enabled `[hosts.<name>]` with `store_access = "tailnet-mtls"`, and `status` warns if a disabled or non-`tailnet-mtls` host still holds an unrevoked certificate.
+- The CA, server certificate, CRL and `tls.json` (the record of every issued certificate) live in `<config_dir>/pg/certs/` (0700, files 0600). `store init --force-config` holds `certs/tls.lock` and keeps the remote sections; `store doctor` checks the certificates, the CRL and that the live server listens only where `store tls` put it.
 - `enable`, `issue`, `revoke`, `refresh-crl` and `disable` rewrite the managed `postgresql.conf`, `pg_hba.conf` and `pg_ident.conf` (as `store init --force-config` does) and reload the running store unless `--no-reload`.
+- **Tailnet at boot:** With remote hosts enabled, PostgreSQL binds the recorded Tailnet addresses directly and exits at startup if `tailscaled` is not up yet (systemd retries for about 15 s). Start `tailscaled` before the user session, or on Linux allow non-local binds with `net.ipv4.ip_nonlocal_bind=1` (and `net.ipv6.ip_nonlocal_bind=1` for IPv6 Tailnet addresses). `quartermaster store tls disable` returns the store to local-only.
 
 ## The autonomy dial
 
