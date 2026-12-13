@@ -18,15 +18,40 @@ import (
 
 func waitcutoverRepoRoot(t *testing.T) string {
 	t.Helper()
-	root := os.Getenv("WAITCUTOVER_REPO_ROOT")
-	if root == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			t.Fatalf("Getwd: %v", err)
+	isRoot := func(dir string) bool {
+		if dir == "" {
+			return false
 		}
-		root = wd
+		for _, rel := range []string{
+			"go.mod",
+			filepath.Join("testdata", "wait-transition", "manifest.json"),
+		} {
+			fi, err := os.Stat(filepath.Join(dir, rel))
+			if err != nil || fi.IsDir() {
+				return false
+			}
+		}
+		return true
 	}
-	return root
+	if root := strings.TrimSpace(os.Getenv("WAITCUTOVER_REPO_ROOT")); root != "" {
+		cand := filepath.Clean(root)
+		if isRoot(cand) {
+			return cand
+		}
+		t.Fatalf("WAITCUTOVER_REPO_ROOT=%q missing go.mod or testdata/wait-transition/manifest.json", root)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	for dir := filepath.Clean(wd); ; dir = filepath.Dir(dir) {
+		if isRoot(dir) {
+			return dir
+		}
+		if filepath.Dir(dir) == dir {
+			t.Fatalf("could not locate repo root from %s; set WAITCUTOVER_REPO_ROOT", wd)
+		}
+	}
 }
 
 func readWaitTransitionFile(t *testing.T, rel string) []byte {

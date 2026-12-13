@@ -436,7 +436,8 @@ func TestPostgresStoreQualificationSuite(t *testing.T) {
 	if _, _, err := qualPGFindBins(); err != nil {
 		t.Fatalf("postgres qualification requires PostgreSQL server binaries: %v", err)
 	}
-	m, err := LoadManifest(filepath.Join(testdataRoot(t), "manifest.json"))
+	root := repoRoot(t)
+	m, err := LoadManifest(filepath.Join(root, "testdata", "wait-transition", "manifest.json"))
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
@@ -445,10 +446,19 @@ func TestPostgresStoreQualificationSuite(t *testing.T) {
 		names = append(names, regexp.QuoteMeta(c.TestName))
 	}
 	sort.Strings(names)
-	cmd := exec.Command(os.Args[0], "-test.v", "-test.count=1", "-test.timeout=30m",
+	exe, err := os.Executable()
+	if err != nil {
+		exe, err = filepath.Abs(os.Args[0])
+		if err != nil {
+			t.Fatalf("resolve test binary path: %v", err)
+		}
+	}
+	cmd := exec.Command(exe, "-test.v", "-test.count=1", "-test.timeout=30m",
 		"-test.run", "^("+strings.Join(names, "|")+")$")
-	cmd.Dir, _ = os.Getwd()
-	cmd.Env = append(os.Environ(), qualStoreEnv+"=postgres")
+	cmd.Dir = filepath.Join(root, "tests", "waitcutover")
+	env := setEnvVar(os.Environ(), qualStoreEnv, "postgres")
+	env = setEnvVar(env, "WAITCUTOVER_REPO_ROOT", root)
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	text := string(out)
 	if err != nil {
