@@ -27,6 +27,8 @@ import (
 	"syscall"
 	"text/template"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
 
 // Dedicated PostgreSQL store operations (`quartermaster store ...`):
@@ -88,7 +90,7 @@ var (
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "store",
-		Usage: "init|doctor|backup|basebackup|recover|restore-verify|wal|import|export-legacy|rollback-check|install|uninstall|serve|tls|reopen|witness ...   manage the dedicated PostgreSQL store (quartermaster store help)",
+		Usage: "init|doctor|backup|basebackup|recover|restore|restore-verify|wal|import|export-legacy|rollback-check|install|uninstall|serve|tls|reopen|witness ...   manage the dedicated PostgreSQL store (quartermaster store help)",
 		Run:   func(env commandEnv, args []string) error { return storeCmd(liveStoreOpsEnv(env), args) },
 	})
 }
@@ -107,6 +109,7 @@ const storeUsage = `usage:
                               [--target-timeline latest|N] [--into DIR | --drill] [--timeout DUR] [--json]
   quartermaster store wal status [options] [--ack-lsn LSN | --ack-current] [--switch] [--wait DUR] [--json]
   quartermaster store wal push --archive-dir DIR PATH NAME   (the managed archive_command)
+  quartermaster store restore [options] --file PATH [--into DIR] [--json]
   quartermaster store restore-verify [options] [--file PATH] [--offline] [--no-health] [--json]
   quartermaster store import [options] [--from-beads DIR] [--from-state DIR] [--from-snapshot] [--dry-run|--verify-only] [--json]
   quartermaster store export-legacy [options] --out DIR [--since RFC3339|--all] [--json]
@@ -984,7 +987,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "tls":
 		return storeTLSCmd(e, rest)
 	default:
-		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, wal, restore-verify, import, export-legacy, rollback-check, install, uninstall, serve, tls, reopen, witness, help)", sub)
+		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, restore, wal, restore-verify, import, export-legacy, rollback-check, install, uninstall, serve, tls, reopen, witness, help)", sub)
 	}
 }
 
@@ -2111,17 +2114,21 @@ func evaluateStoreDurability(snap storeDurabilitySnapshot, policy storeDurabilit
 // ============================================================================
 
 type storeBackupResult struct {
-	OK          bool      `json:"ok"`
-	Archive     string    `json:"archive"`
-	SHA256File  string    `json:"sha256_file"`
-	SHA256      string    `json:"sha256"`
-	SizeBytes   int64     `json:"size_bytes"`
-	Database    string    `json:"database"`
-	User        string    `json:"user"`
-	Compression string    `json:"compression"`
-	Tag         string    `json:"tag,omitempty"`
-	Pruned      []string  `json:"pruned,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	OK                 bool      `json:"ok"`
+	Archive            string    `json:"archive"`
+	SHA256File         string    `json:"sha256_file"`
+	SHA256             string    `json:"sha256"`
+	ParityManifestFile string    `json:"parity_manifest_file"`
+	ParityTables       int       `json:"parity_tables"`
+	ParityRows         int64     `json:"parity_rows"`
+	ParityTablesSHA256 string    `json:"parity_tables_sha256"`
+	SizeBytes          int64     `json:"size_bytes"`
+	Database           string    `json:"database"`
+	User               string    `json:"user"`
+	Compression        string    `json:"compression"`
+	Tag                string    `json:"tag,omitempty"`
+	Pruned             []string  `json:"pruned,omitempty"`
+	CreatedAt          time.Time `json:"created_at"`
 }
 
 func storeBackupCmd(e storeOpsEnv, args []string) error {
@@ -2157,8 +2164,8 @@ func storeBackupCmd(e storeOpsEnv, args []string) error {
 	if *asJSON {
 		return emitStoreJSON(e.Stdout, res)
 	}
-	fmt.Fprintf(e.Stdout, "backup complete: %s (%d bytes, sha256=%s, role=%s, compress=%s)\n",
-		res.Archive, res.SizeBytes, res.SHA256, res.User, res.Compression)
+	fmt.Fprintf(e.Stdout, "backup complete: %s (%d bytes, sha256=%s, parity=%d tables/%d rows, role=%s, compress=%s)\n",
+		res.Archive, res.SizeBytes, res.SHA256, res.ParityTables, res.ParityRows, res.User, res.Compression)
 	if len(res.Pruned) > 0 {
 		fmt.Fprintf(e.Stdout, "pruned %d old backup archive(s)\n", len(res.Pruned))
 	}
@@ -2263,18 +2270,25 @@ func storeBackup(e storeOpsEnv, pf storePathFlags, tag, explicitUser string, rec
 		}
 	}()
 
-	dumpArgs := []string{
-		"-h", paths.SocketDir,
-		"-p", strconv.Itoa(paths.Port),
-		"-U", dumpUser,
-		"--format=custom",
-		"--compress=" + compression,
-		"--lock-wait-timeout=" + strconv.Itoa(storeBackupLockWaitMS),
-		"--file=" + tmpPath,
-		paths.Database,
-	}
-	if out, derr := runPGCmd(e.Ctx, nil, bins.PGDump, dumpArgs...); derr != nil {
-		return fail(fmt.Errorf("pg_dump failed: %v: %s", derr, strings.TrimSpace(string(out))))
+	paritySnap, err := postgres.WithExportedBackupSnapshot(e.Ctx, paths.SocketDir, paths.Port, paths.Database, dumpUser, func(snapshotID string) error {
+		dumpArgs := []string{
+			"-h", paths.SocketDir,
+			"-p", strconv.Itoa(paths.Port),
+			"-U", dumpUser,
+			"--format=custom",
+			"--compress=" + compression,
+			"--lock-wait-timeout=" + strconv.Itoa(storeBackupLockWaitMS),
+			"--snapshot=" + snapshotID,
+			"--file=" + tmpPath,
+			paths.Database,
+		}
+		if out, derr := runPGCmd(e.Ctx, nil, bins.PGDump, dumpArgs...); derr != nil {
+			return fmt.Errorf("pg_dump failed: %v: %s", derr, strings.TrimSpace(string(out)))
+		}
+		return nil
+	})
+	if err != nil {
+		return fail(err)
 	}
 
 	// fsync archive, enforce 0600, compute SHA-256, then atomically rename.
@@ -2301,9 +2315,21 @@ func storeBackup(e storeOpsEnv, pf storePathFlags, tag, explicitUser string, rec
 	}
 	digest := hex.EncodeToString(hasher.Sum(nil))
 
-	// Write and fsync the companion .sha256 manifest BEFORE atomically renaming
-	// the staged .dump into place so concurrent restore-verify never observes a
-	// published archive without its manifest.
+	// Write and fsync the companion .parity.json and .sha256 manifests BEFORE
+	// atomically renaming the staged .dump into place so concurrent
+	// restore-verify never observes a published archive without its manifests.
+	parityManifest := postgres.NewBackupParityManifest(filepath.Base(finalPath), digest, sizeBytes, paths.Database, paritySnap, now)
+	parityPath, err := writeBackupParityManifest(finalPath, parityManifest)
+	if err != nil {
+		return fail(err)
+	}
+	cleanupParity := true
+	defer func() {
+		if cleanupParity {
+			_ = os.Remove(parityPath)
+		}
+	}()
+
 	shaPath := finalPath + ".sha256"
 	shaLine := fmt.Sprintf("%s  %s\n", digest, filepath.Base(finalPath))
 	if err := writeStorePrivateFile(shaPath, []byte(shaLine)); err != nil {
@@ -2320,6 +2346,7 @@ func storeBackup(e storeOpsEnv, pf storePathFlags, tag, explicitUser string, rec
 		return fail(fmt.Errorf("publish backup archive: %w", err))
 	}
 	cleanupTmp = false
+	cleanupParity = false
 	cleanupSHA = false
 	if d, err := os.Open(paths.BackupDir); err == nil {
 		_ = d.Sync()
@@ -2337,17 +2364,21 @@ func storeBackup(e storeOpsEnv, pf storePathFlags, tag, explicitUser string, rec
 		}
 	}
 	return storeBackupResult{
-		OK:          true,
-		Archive:     finalPath,
-		SHA256File:  shaPath,
-		SHA256:      digest,
-		SizeBytes:   sizeBytes,
-		Database:    paths.Database,
-		User:        dumpUser,
-		Compression: compression,
-		Tag:         tag,
-		Pruned:      pruned,
-		CreatedAt:   now,
+		OK:                 true,
+		Archive:            finalPath,
+		SHA256File:         shaPath,
+		SHA256:             digest,
+		ParityManifestFile: parityPath,
+		ParityTables:       parityManifest.TableCount,
+		ParityRows:         parityManifest.TotalRows,
+		ParityTablesSHA256: parityManifest.TablesSHA256,
+		SizeBytes:          sizeBytes,
+		Database:           paths.Database,
+		User:               dumpUser,
+		Compression:        compression,
+		Tag:                tag,
+		Pruned:             pruned,
+		CreatedAt:          now,
 	}, nil
 }
 
@@ -2480,6 +2511,10 @@ func pruneStoreBackups(backupDir, keepName string) ([]string, error) {
 		if err := os.Remove(sha); err != nil && !os.IsNotExist(err) {
 			return pruned, err
 		}
+		parity := backupParityManifestPath(p)
+		if err := os.Remove(parity); err != nil && !os.IsNotExist(err) {
+			return pruned, err
+		}
 	}
 	return pruned, nil
 }
@@ -2489,16 +2524,21 @@ func pruneStoreBackups(backupDir, keepName string) ([]string, error) {
 // ============================================================================
 
 type storeRestoreVerifyResult struct {
-	OK                    bool               `json:"ok"`
-	Archive               string             `json:"archive"`
-	SHA256                string             `json:"sha256"`
-	LiveSchemaVersion     *int               `json:"live_schema_version,omitempty"`
-	RestoredSchemaVersion *int               `json:"restored_schema_version,omitempty"`
-	ValidatedConstraints  int                `json:"validated_constraints"`
-	AuthCommitsChecked    int                `json:"auth_commits_checked"`
-	ViewsChecked          int                `json:"views_checked"`
-	Checks                []storeCheckResult `json:"checks"`
-	VerifiedAt            time.Time          `json:"verified_at"`
+	OK                    bool                                 `json:"ok"`
+	Archive               string                               `json:"archive"`
+	SHA256                string                               `json:"sha256"`
+	ParityManifestFile    string                               `json:"parity_manifest_file,omitempty"`
+	ParityTablesChecked   int                                  `json:"parity_tables_checked"`
+	ParityRowsChecked     int64                                `json:"parity_rows_checked"`
+	ParityTablesSHA256    string                               `json:"parity_tables_sha256,omitempty"`
+	ParityMismatches      []postgres.BackupParityTableMismatch `json:"parity_mismatches,omitempty"`
+	LiveSchemaVersion     *int                                 `json:"live_schema_version,omitempty"`
+	RestoredSchemaVersion *int                                 `json:"restored_schema_version,omitempty"`
+	ValidatedConstraints  int                                  `json:"validated_constraints"`
+	AuthCommitsChecked    int                                  `json:"auth_commits_checked"`
+	ViewsChecked          int                                  `json:"views_checked"`
+	Checks                []storeCheckResult                   `json:"checks"`
+	VerifiedAt            time.Time                            `json:"verified_at"`
 }
 
 func storeRestoreVerifyCmd(e storeOpsEnv, args []string) error {
@@ -2545,8 +2585,8 @@ func storeRestoreVerifyCmd(e storeOpsEnv, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(e.Stdout, "restore-verify passed: %s (sha256=%s, constraints=%d, commits=%d, views=%d)\n",
-		res.Archive, res.SHA256, res.ValidatedConstraints, res.AuthCommitsChecked, res.ViewsChecked)
+	fmt.Fprintf(e.Stdout, "restore-verify passed: %s (sha256=%s, parity=%d tables/%d rows, constraints=%d, commits=%d, views=%d)\n",
+		res.Archive, res.SHA256, res.ParityTablesChecked, res.ParityRowsChecked, res.ValidatedConstraints, res.AuthCommitsChecked, res.ViewsChecked)
 	return nil
 }
 
@@ -2699,6 +2739,15 @@ func storeRestoreVerify(e storeOpsEnv, pf storePathFlags, archiveOverride string
 	res.SHA256 = digest
 	add("sha256", true, fmt.Sprintf("verified %s", digest))
 
+	parityPath, manifest, perr := readAndVerifyBackupParityManifest(archivePath, digest, paths.Database)
+	res.ParityManifestFile = parityPath
+	if perr != nil {
+		return fail("parity_manifest", perr)
+	}
+	res.ParityTablesSHA256 = manifest.TablesSHA256
+	add("parity_manifest", true, fmt.Sprintf("loaded %s (%d table(s), %d row(s), sha256=%s)",
+		filepath.Base(parityPath), manifest.TableCount, manifest.TotalRows, manifest.TablesSHA256))
+
 	// Check live schema_migrations head when online so version drift fails closed.
 	var liveChecked bool
 	var liveHasMigrations bool
@@ -2847,6 +2896,21 @@ func storeRestoreVerify(e storeOpsEnv, pf storePathFlags, archiveOverride string
 		add("qm_views_readonly", true, "no qm_views schema in archive (pre-migration cluster)")
 	}
 
+	// 5. Verify row-level parity of every qm_core and qm_auth table against the
+	// backup-time manifest captured from the exact pg_dump snapshot.
+	restoredParity, parityDiff, rperr := verifyRestoredRowParity(e.Ctx, tmpSock, storeDefaultPort, paths.Database, manifest)
+	if rperr != nil {
+		return fail("row_parity", rperr)
+	}
+	res.ParityTablesChecked = restoredParity.TableCount
+	res.ParityRowsChecked = restoredParity.TotalRows
+	if !parityDiff.OK {
+		res.ParityMismatches = parityDiff.TableMismatches
+		return fail("row_parity", fmt.Errorf("row-level parity mismatch against %s: %s", filepath.Base(parityPath), parityDiff.ErrorSummary()))
+	}
+	add("row_parity", true, fmt.Sprintf("%d table(s), %d row(s) matched backup-time manifest (sha256=%s)",
+		restoredParity.TableCount, restoredParity.TotalRows, restoredParity.TablesSHA256))
+
 	// Explicitly verify clean fast shutdown before deferred cleanup removes tmpDir.
 	if out, serr := runPGCmd(e.Ctx, nil, bins.PGCtl, "-D", tmpData, "-m", "fast", "-w", "-t", "30", "stop"); serr != nil {
 		return fail("throwaway_stop", fmt.Errorf("stop throwaway postgres: %v: %s", serr, strings.TrimSpace(string(out))))
@@ -2868,22 +2932,34 @@ func buildThrowawayBootstrapSQL(database string) string {
 	b.WriteString(`DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qm_owner') THEN
-        CREATE ROLE qm_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+        CREATE ROLE qm_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
+    ELSE
+        ALTER ROLE qm_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qm_authority') THEN
-        CREATE ROLE qm_authority LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+        CREATE ROLE qm_authority LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
+    ELSE
+        ALTER ROLE qm_authority LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qm_app') THEN
-        CREATE ROLE qm_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+        CREATE ROLE qm_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
+    ELSE
+        ALTER ROLE qm_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qm_worker') THEN
-        CREATE ROLE qm_worker LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+        CREATE ROLE qm_worker LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
+    ELSE
+        ALTER ROLE qm_worker LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qm_backup') THEN
-        CREATE ROLE qm_backup LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+        CREATE ROLE qm_backup LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT BYPASSRLS;
+    ELSE
+        ALTER ROLE qm_backup LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT BYPASSRLS;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qm_readonly') THEN
-        CREATE ROLE qm_readonly LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT;
+        CREATE ROLE qm_readonly LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
+    ELSE
+        ALTER ROLE qm_readonly LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
     END IF;
 END
 $$;
@@ -2894,8 +2970,13 @@ ALTER ROLE qm_readonly SET lock_timeout = '1s';
 ALTER ROLE qm_readonly SET work_mem = '8MB';
 ALTER ROLE qm_readonly SET temp_file_limit = '64MB';
 ALTER ROLE qm_readonly SET search_path = qm_views, pg_catalog;
+ALTER ROLE qm_backup SET default_transaction_read_only = on;
 `)
-	fmt.Fprintf(&b, "CREATE DATABASE %s ENCODING 'UTF8';\n", pgSQLIdent(database))
+	dbIdent := pgSQLIdent(database)
+	fmt.Fprintf(&b, "CREATE DATABASE %s ENCODING 'UTF8';\n", dbIdent)
+	fmt.Fprintf(&b, "REVOKE ALL ON DATABASE %s FROM PUBLIC;\n", dbIdent)
+	fmt.Fprintf(&b, "GRANT CONNECT, TEMP ON DATABASE %s TO qm_authority, qm_app, qm_worker;\n", dbIdent)
+	fmt.Fprintf(&b, "GRANT CONNECT ON DATABASE %s TO qm_backup, qm_readonly;\n", dbIdent)
 	return b.String()
 }
 
