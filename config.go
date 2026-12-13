@@ -2130,16 +2130,21 @@ var defaultBypassArgs = map[string][]string{
 // also set these in their own configs; Muse has nowhere to, and its hooks and
 // unsandboxed shell inherit the pane's environment.
 //
-// On a remote host BEADS_DIR stays out: bd there is a shim to the desktop's
-// bd-proxy, which pins the database itself.
+// On a remote host BEADS_DIR stays out: bd-proxy hosts reach the desktop
+// database through their SSH proxy, while tailnet-mtls hosts under the
+// Postgres store export QUARTERMASTER_STORE=postgres and
+// QUARTERMASTER_STORE_BUNDLE=/run/qm-secrets/pg for direct mTLS access.
 func (c Config) agentEnv(kind string) string { return c.agentEnvOn(localHost, kind) }
 
 func (c Config) agentEnvOn(host, kind string) string {
-	pg := host == localHost && c.isPostgresStore(os.Getenv)
+	pg := c.isPostgresStore(os.Getenv)
 	cmd := "export BEADS_ACTOR=" + shellQuote(kind)
-	if pg {
+	switch {
+	case host == localHost && pg:
 		cmd = "unset BEADS_DIR && " + cmd + bdShimEnvFor(true)
-	} else if c.BeadsDir != "" && host == localHost {
+	case host != localHost && pg && c.storeAccess(host) == storeAccessTailnetMTLS:
+		cmd = "unset BEADS_DIR && " + cmd + remoteStoreBundlePaneEnv()
+	case c.BeadsDir != "" && host == localHost:
 		cmd += " BEADS_DIR=" + shellQuote(c.BeadsDir)
 	}
 	for _, e := range c.Agents[kind].Env {
