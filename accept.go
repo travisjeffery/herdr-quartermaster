@@ -2847,14 +2847,14 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 		}
 	}
 
-	prefix, err := env.enforce(b, by)
-	if err != nil {
-		return err
-	}
 	if env.preflightClose != nil {
 		if err := env.preflightClose(b, by); err != nil {
 			return err
 		}
+	}
+	prefix, err := env.enforce(b, by)
+	if err != nil {
+		return err
 	}
 	why := "universal independent verifier gate"
 	if b.HasLabel(LabelRollingOut) {

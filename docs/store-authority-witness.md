@@ -245,15 +245,16 @@ reopen gates must treat anything else as unproven.
 - **Operator-only enforcement:** `init`, `verify`, and `release` refuse calls
   from delegated Layer 2 (`QUARTERMASTER_LAYER=exec`), worker or automation
   environments (`QUARTERMASTER_BEAD`, `QUARTERMASTER_ROLE`,
-  `QUARTERMASTER_INBOX_RUNNER`, `QUARTERMASTER_VERIFIER`), or non-operator
-  `--by` actors before connecting to PostgreSQL.
-- **Pre-close read-only preflight:** Before `quartermaster close` writes
-  `VERIFY:` notes, runs the verifier, or clears `rolling-out` /
-  `autoresearch:running` labels on the Postgres backend, `accept.go` runs a
-  read-only authority and witness preflight (`CheckContinuity` plus task and
-  wait-authority governance checks). A refused close leaves zero stray notes or
-  label mutations on the open task; the final close still runs the full
-  continuity gate and sealed `CommitDirectClose`.
+  `QUARTERMASTER_RPC`, `QUARTERMASTER_INBOX_RUNNER`, `QUARTERMASTER_VERIFIER`,
+  `BD_READONLY`), or non-operator `--by` actors before connecting to PostgreSQL.
+- **Pre-close read-only preflight:** Before `quartermaster close` records an
+  autonomy journal check, writes `VERIFY:` notes, runs the verifier, or clears
+  `rolling-out` / `autoresearch:running` labels on the Postgres backend,
+  `accept.go` runs a read-only authority and witness preflight (`CheckContinuity`
+  plus task and wait-authority governance checks). A refused close leaves zero
+  autonomy journal entries, stray notes, or label mutations on the open task;
+  the final close still runs the full continuity gate and sealed
+  `CommitDirectClose`.
 
 ## Limitations
 

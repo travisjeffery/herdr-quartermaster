@@ -86,20 +86,24 @@ func (r authorityContinuityReport) Verified() bool {
 		r.Independence != nil && r.Independence.Qualified()
 }
 
-func validateWitnessDirFlag(raw string) (string, error) {
+func validateWitnessDirValue(source, raw string) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
 	if strings.TrimSpace(raw) != raw {
-		return "", fmt.Errorf("--witness-dir %q must not have surrounding whitespace", raw)
+		return "", fmt.Errorf("%s %q must not have surrounding whitespace", source, raw)
 	}
 	if strings.ContainsRune(raw, 0) {
-		return "", errors.New("--witness-dir contains NUL byte")
+		return "", fmt.Errorf("%s contains NUL byte", source)
 	}
 	if !filepath.IsAbs(raw) {
-		return "", fmt.Errorf("--witness-dir %q must be an absolute path", raw)
+		return "", fmt.Errorf("%s %q must be an absolute path", source, raw)
 	}
 	return filepath.Clean(raw), nil
+}
+
+func validateWitnessDirFlag(raw string) (string, error) {
+	return validateWitnessDirValue("--witness-dir", raw)
 }
 
 // resolveAuthorityWitnessDir resolves the authority witness directory with
@@ -116,8 +120,8 @@ func resolveAuthorityWitnessDir(explicitFlag string, cfg StoreConfig, getenv fun
 		return validateWitnessDirFlag(explicitFlag)
 	}
 	for _, k := range envNames(authorityWitnessDirSuffix) {
-		if d := strings.TrimSpace(getenv(k)); d != "" {
-			return d, nil
+		if raw := getenv(k); raw != "" {
+			return validateWitnessDirValue(k, raw)
 		}
 	}
 	if cfg.AuthorityWitnessDir != "" {
@@ -378,8 +382,13 @@ func enrollAuthorityWitnessOnDB(ctx context.Context, authDB *postgres.DB, expect
 	if err != nil {
 		return storeWitnessEnrollInfo{}, err
 	}
+	var snap *waitauthority.StateSnapshot
 	if !ok {
-		seed := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
+		// Construct the initial seed snapshot in memory first and qualify/write
+		// the witness before committing qm_auth.installations, so a refused
+		// enrollment (same-device, inside PGDATA, bad perms, existing log)
+		// leaves qm_auth.installations completely untouched.
+		snap = waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
 			InstallationID:    instID,
 			HistoryLineage:    storeLineage,
 			Epoch:             1,
@@ -389,27 +398,30 @@ func enrollAuthorityWitnessOnDB(ctx context.Context, authDB *postgres.DB, expect
 			Barrier:           waitauthority.BarrierActive,
 			LastTimeHighWater: now,
 		})
-		if err := st.SeedSnapshot(ctx, seed); err != nil {
+	} else {
+		snap, err = st.LoadSnapshot(ctx)
+		if err != nil {
 			return storeWitnessEnrollInfo{}, err
 		}
-	}
-	snap, err := st.LoadSnapshot(ctx)
-	if err != nil {
-		return storeWitnessEnrollInfo{}, err
-	}
-	if snap.Meta.InstallationID != storeInstID || snap.Meta.HistoryLineage != storeLineage {
-		return storeWitnessEnrollInfo{}, fmt.Errorf("%w: qm_auth.installations (%s / %s) disagrees with qm_core.store_identity (%s / %s)",
-			store.ErrConflict, snap.Meta.InstallationID, snap.Meta.HistoryLineage, storeInstID, storeLineage)
-	}
-	if prior := waitauthority.EnrolledWitnessID(snap); prior != "" {
-		return storeWitnessEnrollInfo{}, fmt.Errorf("installation %s is already enrolled with witness %s; re-enrollment is refused", instID, prior)
-	}
-	if snap.Meta.Barrier != waitauthority.BarrierActive {
-		return storeWitnessEnrollInfo{}, fmt.Errorf("%w: installation %s is %s", errAuthorityStopped, instID, snap.Meta.Barrier)
+		if snap.Meta.InstallationID != storeInstID || snap.Meta.HistoryLineage != storeLineage {
+			return storeWitnessEnrollInfo{}, fmt.Errorf("%w: qm_auth.installations (%s / %s) disagrees with qm_core.store_identity (%s / %s)",
+				store.ErrConflict, snap.Meta.InstallationID, snap.Meta.HistoryLineage, storeInstID, storeLineage)
+		}
+		if prior := waitauthority.EnrolledWitnessID(snap); prior != "" {
+			return storeWitnessEnrollInfo{}, fmt.Errorf("installation %s is already enrolled with witness %s; re-enrollment is refused", instID, prior)
+		}
+		if snap.Meta.Barrier != waitauthority.BarrierActive {
+			return storeWitnessEnrollInfo{}, fmt.Errorf("%w: installation %s is %s", errAuthorityStopped, instID, snap.Meta.Barrier)
+		}
 	}
 	wit, err := waitauthority.InitFileWitness(witnessOptionsForPaths(pgData, serverPGData, dir), snap, now)
 	if err != nil {
 		return storeWitnessEnrollInfo{}, err
+	}
+	if !ok {
+		if err := st.SeedSnapshot(ctx, snap); err != nil {
+			return storeWitnessEnrollInfo{}, err
+		}
 	}
 	eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{}, st, wit, nil)
 	if err != nil {
@@ -817,7 +829,7 @@ func checkStoreWitnessOperator(e storeOpsEnv, sub, byFlag string) (string, error
 	if layer2Caller(getenv) {
 		return "", fmt.Errorf("%w: `quartermaster store witness %s` is operator-only", errLayer2Operator, sub)
 	}
-	for _, k := range []string{"QUARTERMASTER_BEAD", "QUARTERMASTER_ROLE", "QUARTERMASTER_INBOX_RUNNER", "QUARTERMASTER_VERIFIER"} {
+	for _, k := range []string{"QUARTERMASTER_BEAD", "QUARTERMASTER_ROLE", "QUARTERMASTER_RPC", "QUARTERMASTER_INBOX_RUNNER", "QUARTERMASTER_VERIFIER", "BD_READONLY"} {
 		if strings.TrimSpace(getenv(k)) != "" {
 			return "", fmt.Errorf("%w: `quartermaster store witness %s` is operator-only (refused while %s is set)", errNotAutonomous, sub, k)
 		}
@@ -1377,6 +1389,10 @@ func runStoreWitnessRelease(e storeOpsEnv, pf storePathFlags, witnessDirFlag, us
 	}
 	if !maintSnap.HasAuthInstall || maintSnap.EnrolledWitnessID == "" {
 		return nil, errAuthorityNotEnrolled
+	}
+	if maintSnap.AuthInstallationID != maintSnap.StoreInstallationID || maintSnap.AuthHistoryLineage != maintSnap.StoreHistoryLineage {
+		return nil, fmt.Errorf("%w: qm_auth.installations (%s / %s) disagrees with qm_core.store_identity (%s / %s)",
+			store.ErrConflict, maintSnap.AuthInstallationID, maintSnap.AuthHistoryLineage, maintSnap.StoreInstallationID, maintSnap.StoreHistoryLineage)
 	}
 	if maintSnap.AuthBarrier != string(waitauthority.BarrierStopped) {
 		return nil, fmt.Errorf("%w: authority barrier is %s, not stopped", errAuthorityStopped, maintSnap.AuthBarrier)

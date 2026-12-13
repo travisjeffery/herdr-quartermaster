@@ -1646,6 +1646,15 @@ authority_witness_dir = "~/qm-witness"
 		if _, err := resolveAuthorityWitnessDir("relative/wit", StoreConfig{}, os.Getenv); err == nil || !strings.Contains(err.Error(), "must be an absolute path") {
 			t.Fatalf("relative flag err = %v, want absolute path error", err)
 		}
+		// Invalid QUARTERMASTER_AUTHORITY_WITNESS_DIR fails closed up front.
+		t.Setenv(envNames(authorityWitnessDirSuffix)[0], "relative/env-wit")
+		if _, err := resolveAuthorityWitnessDir("", StoreConfig{}, os.Getenv); err == nil || !strings.Contains(err.Error(), "must be an absolute path") {
+			t.Fatalf("relative env err = %v, want absolute path error", err)
+		}
+		t.Setenv(envNames(authorityWitnessDirSuffix)[0], " /var/tmp/env-wit ")
+		if _, err := resolveAuthorityWitnessDir("", StoreConfig{}, os.Getenv); err == nil || !strings.Contains(err.Error(), "surrounding whitespace") {
+			t.Fatalf("whitespace env err = %v, want whitespace error", err)
+		}
 		// Invalid [store] authority_witness_dir on disk fails closed when env/flag unset.
 		t.Setenv(envNames(authorityWitnessDirSuffix)[0], "")
 		writeCfg(t, "repo = \"/tmp/repo\"\n[store]\nauthority_witness_dir = \"relative/cfg-wit\"\n")

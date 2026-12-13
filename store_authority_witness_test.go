@@ -595,8 +595,10 @@ func clearWitnessOperatorEnv(t *testing.T) {
 	for _, k := range []string{
 		"QUARTERMASTER_BEAD",
 		"QUARTERMASTER_ROLE",
+		"QUARTERMASTER_RPC",
 		"QUARTERMASTER_INBOX_RUNNER",
 		"QUARTERMASTER_VERIFIER",
+		"BD_READONLY",
 		layerEnv,
 		layerEnvLegacy,
 		"BEADS_ACTOR",
@@ -732,8 +734,10 @@ func TestStoreWitnessCLILifecycleAndCustody(t *testing.T) {
 				{name: "layer2_legacy", env: map[string]string{layerEnvLegacy: layerExec}, wantErr: errLayer2Operator},
 				{name: "worker_bead", env: map[string]string{"QUARTERMASTER_BEAD": "task-1"}, wantErr: errNotAutonomous},
 				{name: "worker_role", env: map[string]string{"QUARTERMASTER_ROLE": "implementer"}, wantErr: errNotAutonomous},
+				{name: "rpc_worker", env: map[string]string{"QUARTERMASTER_RPC": "1"}, wantErr: errNotAutonomous},
 				{name: "inbox_runner", env: map[string]string{"QUARTERMASTER_INBOX_RUNNER": "1"}, wantErr: errNotAutonomous},
 				{name: "verifier_env", env: map[string]string{"QUARTERMASTER_VERIFIER": "1"}, wantErr: errNotAutonomous},
+				{name: "bd_readonly", env: map[string]string{"BD_READONLY": "1"}, wantErr: errNotAutonomous},
 				{name: "beads_actor_worker", env: map[string]string{"BEADS_ACTOR": "worker"}, wantErr: errNotAutonomous},
 				{name: "by_worker", by: "worker", wantErr: errNotAutonomous},
 				{name: "by_coordinator", by: "coordinator", wantErr: errNotAutonomous},
@@ -765,11 +769,19 @@ func TestStoreWitnessCLILifecycleAndCustody(t *testing.T) {
 	env.writeConfigWithWitnessDir(t, env.witnessDir)
 
 	// Production same-device refusal: a witness dir inside PGDATA's filesystem
-	// must fail closed when authorityWitnessAllowSameDevice is false.
+	// must fail closed when authorityWitnessAllowSameDevice is false, leaving
+	// qm_auth.installations completely empty (never half-seeding the store).
 	if independent {
 		sameDevDir := filepath.Join(env.fx.root, "same-dev-wit")
 		if err := env.runWitnessJSON(t, nil, "init", "--witness-dir", sameDevDir, "--confirm-independent-volume", "--confirm-trusted-custody", "--by", "alice"); err == nil || !errors.Is(err, waitauthority.ErrWitnessNotIndependent) {
 			t.Fatalf("same-device witness init err = %v, want ErrWitnessNotIndependent", err)
+		}
+		if got := env.sql(t, "SELECT count(*) FROM qm_auth.installations;"); got != "0" {
+			t.Fatalf("refused same-device witness init populated qm_auth.installations (count=%s, want 0)", got)
+		}
+		preTask := env.create(t, "close check after refused same-device init")
+		if err := env.close(preTask); !errors.Is(err, errAuthorityNotEnrolled) {
+			t.Fatalf("close after refused init err = %v, want errAuthorityNotEnrolled", err)
 		}
 	}
 
@@ -937,6 +949,9 @@ func TestStoreAuthorityWitnessPreClosePreflightNoSideEffects(t *testing.T) {
 		if got := env.sql(t, "SELECT count(*) FROM qm_core.task_notes WHERE task_id = '"+id+"';"); got != "0" {
 			t.Fatalf("%s (%s): expected 0 notes after refused close, got %s", id, label, got)
 		}
+		if got := env.sql(t, "SELECT count(*) FROM qm_core.journal_entries;"); got != "0" {
+			t.Fatalf("%s (%s): expected 0 autonomy journal rows after refused close, got %s", id, label, got)
+		}
 		for _, wantLbl := range wantLabels {
 			if got := env.sql(t, fmt.Sprintf("SELECT count(*) FROM qm_core.task_labels WHERE task_id = '%s' AND label = '%s';", id, wantLbl)); got != "1" {
 				t.Fatalf("%s (%s): label %q was mutated/removed on refused close (count=%s)", id, label, wantLbl, got)
@@ -947,12 +962,14 @@ func TestStoreAuthorityWitnessPreClosePreflightNoSideEffects(t *testing.T) {
 	taskID := newLabeledTask("preflight zero-mutation target", false)
 	arTaskID := newLabeledTask("preflight autoresearch target", true)
 	verifyCalls := 0
+	// Use the REAL liveCloseEnv.enforce (no stubbing) with default autonomy
+	// level 4 (>= class 3) so any call to enforce before preflight would write
+	// to qm_core.journal_entries and trip the zero-journal assertion above.
 	workerClose := func(id string, skipARCheck bool) error {
 		cenv := liveCloseEnv(env.cfg)
 		if skipARCheck {
 			cenv.checkAutoresearchClean = func(Bead) error { return nil }
 		}
-		cenv.enforce = func(Bead, string) (string, error) { return "AUTO: [worker L4 C3]", nil }
 		cenv.verify = func(string, string) (string, error) {
 			verifyCalls++
 			return passOut, nil
