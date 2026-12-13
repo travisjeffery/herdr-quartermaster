@@ -10,14 +10,20 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/importer"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 func testFileSHA256(t *testing.T, path string) string {
@@ -933,4 +939,441 @@ port = %d
 			}
 		}
 	})
+}
+
+type staticImportBeadsReader struct {
+	beadsDir string
+	data     importer.BeadsData
+}
+
+func (r *staticImportBeadsReader) Read(context.Context) (importer.BeadsData, error) {
+	return r.data, nil
+}
+
+func (r *staticImportBeadsReader) Fingerprint(context.Context) (importer.BeadsFingerprint, error) {
+	return importer.CaptureBeadsDirFingerprint(r.beadsDir, "dolthead-t3-regression", "")
+}
+
+// TestStorePostgresImportedLegacyT3TargetManifestEnforced verifies that legacy
+// <state>/keys/t3 and <state>/keys/t3/targets records are imported into
+// qm_core.idempotency_keys (families "t3" and "t3-target") with parity
+// verification, that pre-cutover frozen target manifests and idempotency keys
+// are enforced by the T3 HTTP handler under the Postgres backend, and that the
+// frozen legacy state tree remains byte-identical throughout import and
+// post-cutover Postgres operations.
+func TestStorePostgresImportedLegacyT3TargetManifestEnforced(t *testing.T) {
+	closeRuntimeStores()
+	t.Cleanup(closeRuntimeStores)
+
+	fx := newEphemeralStoreFixture(t)
+	opsEnv := storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	initRes, err := storeInit(opsEnv, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit: %v", err)
+	}
+	fx.startPG(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	adminDB, err := postgres.Open(ctx, postgres.Config{
+		SocketDir:              fx.paths.SocketDir,
+		Port:                   fx.paths.Port,
+		Database:               fx.paths.Database,
+		ExpectedInstallationID: initRes.InstallationID,
+		ExpectedPGData:         fx.paths.PGData,
+	})
+	if err != nil {
+		t.Fatalf("open admin db: %v", err)
+	}
+	defer adminDB.Close()
+	if _, err := adminDB.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	cfgDir := filepath.Join(fx.root, "qm-cfg")
+	beadsDir := filepath.Join(fx.root, "legacy-beads")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(beadsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fx.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", fx.stateDir)
+	t.Setenv(storeBackendEnv, "")
+
+	writeBackend := func(backend string) {
+		t.Helper()
+		cfgBody := fmt.Sprintf(`repo = %q
+beads_dir = %q
+operator = "alice"
+
+[store]
+backend = %q
+data_dir = %q
+pgdata = %q
+config_dir = %q
+backup_dir = %q
+socket_dir = %q
+database = %q
+port = %d
+`, fx.root, beadsDir, backend, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		closeRuntimeStores()
+	}
+
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	lineage := testT3Lineage1
+	altPlanDigest := "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	tapCfg := TapConfig{
+		Enabled:                  true,
+		Devices:                  []string{testV1PeerDevice},
+		ExclusiveNonAgentDevices: []string{testV1PeerDevice},
+		V1RemoteRunsEnabled:      true,
+		V1RemoteRunAllowedVerbs:  []string{JobVerbMerge, JobVerbDispatch},
+		V1RemoteRunPolicies: []TapRemoteRunPolicy{{
+			Device:            testV1PeerDevice,
+			AllowGoal:         true,
+			AllowedVerbs:      []string{JobVerbMerge, JobVerbDispatch},
+			AllowCancel:       true,
+			CancelTargetKinds: []string{"run", "effect_slot", "pending_submission", "message_delivery"},
+		}},
+	}
+	custody := waitauthority.CustodyConfig{
+		RemoteDevices: map[string]waitauthority.RemoteDeviceConfig{
+			testV1PeerDevice: {
+				DeviceID:                  testV1PeerDevice,
+				OperatorName:              "operator",
+				TailnetWhoisMatched:       true,
+				FC2SelfHostExcluded:       true,
+				ExclusiveNonAgentEndpoint: true,
+				AllowedScopes:             []waitauthority.CapabilityScope{waitauthority.ScopeHumanChoice},
+			},
+		},
+	}
+
+	newT3Server := func(eng *waitauthority.Engine, clk *waitauthority.FixedClock) *tapServer {
+		t.Helper()
+		s := newTestV1Server(t, tapCfg.Devices, nil)
+		s.setTapConfig(tapCfg)
+		s.v1StateDir = fx.stateDir
+		s.now = func() time.Time { tm, _ := clk.Now(); return tm }
+		s.v1Authority = eng
+		s.v1FenceTerm = 1
+		return s
+	}
+
+	// Phase 1 (pre-cutover legacy mode): admit queued MERGE and DISPATCH targets
+	// and a receipt-backed DISPATCH execution so legacy keys/t3/targets/<run_id>.json
+	// and keys/t3/<keyHash>.json exist on disk before cutover.
+	writeBackend("legacy")
+
+	const authInstID = "inst-auth-1"
+	meta := waitauthority.InstallationMeta{
+		InstallationID:   authInstID,
+		HistoryLineage:   lineage,
+		Epoch:            1,
+		Mode:             waitauthority.AuthorityGrade(WorkAuthorityV2),
+		MinVersion:       1,
+		FenceTerm:        1,
+		CommitPos:        1,
+		Barrier:          waitauthority.BarrierActive,
+		ContinuityProved: true,
+	}
+	initSnap := waitauthority.NewStateSnapshot(meta)
+	initSnap.Beads["work-0142"] = &waitauthority.BeadRecord{
+		BeadID: "work-0142", Kind: waitauthority.BeadKindTask, Incarnation: 1, Status: waitauthority.BeadStatusOpen,
+	}
+	initSnap.Beads["work-9999"] = &waitauthority.BeadRecord{
+		BeadID: "work-9999", Kind: waitauthority.BeadKindTask, Incarnation: 1, Status: waitauthority.BeadStatusInProgress,
+	}
+	legStore := waitauthority.NewMemoryStore(initSnap)
+	legWit, err := waitauthority.NewInMemoryWitness(initSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := waitauthority.NewFixedClock(t0)
+	legEng, err := waitauthority.NewEngine(waitauthority.EngineConfig{Custody: custody}, legStore, legWit, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legSrv := newT3Server(legEng, clk)
+	legSrv.setV1T3Sink(JobVerbMerge, waitconsumer.NewInMemoryConditionalSink(1, testT3HeadSHA1, clk))
+	legSrv.setV1T3Sink(JobVerbDispatch, waitconsumer.NewInMemoryConditionalSink(1, "", clk))
+
+	// 1a. Pre-cutover queued MERGE target (persists keys/t3/targets/<mRunID>.json).
+	recMQ := v1JSONPost(legSrv, "/v1/runs", fmt.Sprintf(
+		`{"v":1,"idempotency_key":"pre-cut-mq","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`,
+		testT3HeadSHA1, testT3PlanDigest,
+	), testV1PeerAddr)
+	if recMQ.Code != http.StatusOK {
+		t.Fatalf("legacy queued MERGE = %d %s", recMQ.Code, recMQ.Body.String())
+	}
+	mAdm, err := DecodeWorkAdmissionEnvelopeJSON(recMQ.Body.Bytes())
+	if err != nil {
+		t.Fatalf("decode MERGE admission: %v", err)
+	}
+	head := testT3HeadSHA1
+	rcptM := issuePositiveReceiptForTarget(t, legEng, "work-0142", mAdm.Admission.RunID, "dec-1a2b3c4d5e6f", "slot-m", "merge", &head, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+
+	// 1b. Pre-cutover queued DISPATCH target (persists keys/t3/targets/<dRunID>.json).
+	recDQ := v1JSONPost(legSrv, "/v1/runs", `{"v":1,"idempotency_key":"pre-cut-dq","kind":"verb","verb":"DISPATCH","bead":"work-9999","bead_incarnation":1,"role":"worker","workspace_mode":"worktree","slot_id":"slot-d"}`, testV1PeerAddr)
+	if recDQ.Code != http.StatusOK {
+		t.Fatalf("legacy queued DISPATCH = %d %s", recDQ.Code, recDQ.Body.String())
+	}
+	dAdm, err := DecodeWorkAdmissionEnvelopeJSON(recDQ.Body.Bytes())
+	if err != nil {
+		t.Fatalf("decode DISPATCH admission: %v", err)
+	}
+	rcptD := issuePositiveReceiptForTarget(t, legEng, "work-9999", dAdm.Admission.RunID, "dec-2b3c4d5e6f7a", "slot-d", "dispatch", nil, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+
+	// 1c. Pre-cutover receipt-backed DISPATCH execution (persists keys/t3/<keyHash>.json).
+	recDQ2 := v1JSONPost(legSrv, "/v1/runs", `{"v":1,"idempotency_key":"pre-cut-dq2","kind":"verb","verb":"DISPATCH","bead":"work-9999","bead_incarnation":1,"role":"worker","workspace_mode":"worktree","slot_id":"slot-d2"}`, testV1PeerAddr)
+	if recDQ2.Code != http.StatusOK {
+		t.Fatalf("legacy queued DISPATCH #2 = %d %s", recDQ2.Code, recDQ2.Body.String())
+	}
+	d2Adm, err := DecodeWorkAdmissionEnvelopeJSON(recDQ2.Body.Bytes())
+	if err != nil {
+		t.Fatalf("decode DISPATCH #2 admission: %v", err)
+	}
+	rcptD2 := issuePositiveReceiptForTarget(t, legEng, "work-9999", d2Adm.Admission.RunID, "dec-3c4d5e6f7a8b", "slot-d2", "dispatch", nil, t0.Add(60*time.Minute), t0.Add(30*time.Minute))
+	preExecBody := fmt.Sprintf(
+		`{"v":1,"idempotency_key":"pre-cut-exec-d2","kind":"verb","verb":"DISPATCH","bead":"work-9999","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"role":"worker","workspace_mode":"worktree","slot_id":"slot-d2"}`,
+		d2Adm.Admission.RunID, rcptD2.ReceiptID,
+	)
+	recPreExec := v1JSONPost(legSrv, "/v1/runs", preExecBody, testV1PeerAddr)
+	if recPreExec.Code != http.StatusOK {
+		t.Fatalf("legacy receipt-backed DISPATCH #2 = %d %s", recPreExec.Code, recPreExec.Body.String())
+	}
+
+	preKeyHash := waitauthority.HashIdempotencyKey(lineage, v1T3PrincipalID(testV1PeerDevice), WorkOpRunSubmit, "pre-cut-exec-d2")
+	for _, wantFile := range []string{
+		tapV1T3TargetPath(fx.stateDir, mAdm.Admission.RunID),
+		tapV1T3TargetPath(fx.stateDir, dAdm.Admission.RunID),
+		tapV1T3TargetPath(fx.stateDir, d2Adm.Admission.RunID),
+		tapV1T3KeyPath(fx.stateDir, preKeyHash),
+	} {
+		if _, err := os.Stat(wantFile); err != nil {
+			t.Fatalf("expected seeded legacy T3 file %s: %v", wantFile, err)
+		}
+	}
+
+	beforeTree := testTreeSHA256(t, fx.stateDir)
+	beforeFP, err := importer.CaptureStateFingerprint(fx.stateDir)
+	if err != nil {
+		t.Fatalf("CaptureStateFingerprint before import: %v", err)
+	}
+
+	// Phase 2: One-shot verified import into PostgreSQL + read-only --verify-only.
+	legSnap := legStore.Snapshot()
+	bReader := &staticImportBeadsReader{
+		beadsDir: beadsDir,
+		data: importer.BeadsData{
+			BackendMode: "dolt-server",
+			Tasks: []store.Task{
+				{ID: "work-0142", Title: "Merge task", Status: store.StatusOpen, Type: "task", Priority: 2, CreatedAt: t0, UpdatedAt: t0},
+				{ID: "work-9999", Title: "Dispatch task", Status: store.StatusInProgress, Type: "task", Priority: 2, CreatedAt: t0, UpdatedAt: t0},
+			},
+			ReadyIDs:  []string{"work-0142"},
+			Authority: &importer.AuthorityData{Snapshot: legSnap},
+		},
+	}
+	impOpts := importer.Options{
+		FromBeads:      beadsDir,
+		FromState:      fx.stateDir,
+		FromSnapshot:   true,
+		InstallationID: initRes.InstallationID,
+		HistoryLineage: lineage,
+		ExpectedPGData: fx.paths.PGData,
+		BeadsReader:    bReader,
+		Now:            func() time.Time { return t0.Add(time.Minute) },
+	}
+	impRep, err := importer.Import(ctx, adminDB, impOpts)
+	if err != nil || !impRep.OK || !impRep.Verified || !impRep.Committed {
+		t.Fatalf("importer.Import failed: err=%v rep=%+v", err, impRep)
+	}
+	if impRep.TableCounts["idempotency_keys"] != 4 {
+		t.Fatalf("imported idempotency_keys = %d, want 4 (3 t3-target + 1 t3)", impRep.TableCounts["idempotency_keys"])
+	}
+	verOpts := impOpts
+	verOpts.VerifyOnly = true
+	verOpts.Now = nil
+	if verRep, err := importer.Import(ctx, adminDB, verOpts); err != nil || !verRep.OK || !verRep.Verified {
+		t.Fatalf("importer --verify-only failed: err=%v rep=%+v", err, verRep)
+	}
+	if afterImpTree := testTreeSHA256(t, fx.stateDir); !maps.Equal(beforeTree, afterImpTree) {
+		t.Fatalf("import mutated frozen legacy state tree: before=%v after=%v", beforeTree, afterImpTree)
+	}
+
+	// Phase 3 (post-cutover Postgres mode): switch config to postgres on the same
+	// state dir and prove pre-cutover frozen manifests and T3 idempotency keys are
+	// enforced strictly from PostgreSQL while legacy files remain byte-identical.
+	writeBackend("postgres")
+
+	authDB, err := postgres.Open(ctx, postgres.Config{
+		SocketDir:              fx.paths.SocketDir,
+		Port:                   fx.paths.Port,
+		Database:               fx.paths.Database,
+		Role:                   postgres.RoleAuthority,
+		ExpectedInstallationID: initRes.InstallationID,
+		ExpectedPGData:         fx.paths.PGData,
+	})
+	if err != nil {
+		t.Fatalf("open qm_authority db: %v", err)
+	}
+	defer authDB.Close()
+	pgAuthStore, err := postgres.NewAuthorityStore(ctx, authDB, authInstID)
+	if err != nil {
+		t.Fatalf("NewAuthorityStore: %v", err)
+	}
+	pgSnap, err := pgAuthStore.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
+	}
+	pgWit, err := waitauthority.NewInMemoryWitness(pgSnap)
+	if err != nil {
+		t.Fatalf("NewInMemoryWitness(pgSnap): %v", err)
+	}
+	pgEng, err := waitauthority.NewEngine(waitauthority.EngineConfig{Custody: custody}, pgAuthStore, pgWit, clk)
+	if err != nil {
+		t.Fatalf("NewEngine(postgres): %v", err)
+	}
+
+	pgSrv := newT3Server(pgEng, clk)
+	pgMergeSink := waitconsumer.NewInMemoryConditionalSink(1, testT3HeadSHA1, clk)
+	pgDispatchSink := waitconsumer.NewInMemoryConditionalSink(1, "", clk)
+	pgSrv.setV1T3Sink(JobVerbMerge, pgMergeSink)
+	pgSrv.setV1T3Sink(JobVerbDispatch, pgDispatchSink)
+
+	var (
+		obsMu    sync.Mutex
+		obsCalls int
+	)
+	pgSrv.setV1T3HeadObserver(func(ctx context.Context, bead, repo string, pr int, targetID string) (string, error) {
+		obsMu.Lock()
+		defer obsMu.Unlock()
+		obsCalls++
+		return testT3HeadSHA1, nil
+	})
+
+	// 3a. Tampered MERGE requests against the pre-cutover target MUST fail 409
+	// against the imported frozen manifest with 0 headObserver calls and 0 sink sends.
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantReason string
+	}{
+		{
+			name:       "substituted attacker repo/pr/target",
+			body:       fmt.Sprintf(`{"v":1,"idempotency_key":"pg-m-atk-1","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"attacker/other#99","repo":"attacker/other","pr":99,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`, mAdm.Admission.RunID, rcptM.ReceiptID, testT3HeadSHA1, testT3PlanDigest),
+			wantReason: "target_manifest_mismatch",
+		},
+		{
+			name:       "substituted merge method",
+			body:       fmt.Sprintf(`{"v":1,"idempotency_key":"pg-m-atk-2","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"rebase","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`, mAdm.Admission.RunID, rcptM.ReceiptID, testT3HeadSHA1, testT3PlanDigest),
+			wantReason: "target_manifest_mismatch",
+		},
+		{
+			name:       "substituted base_ref",
+			body:       fmt.Sprintf(`{"v":1,"idempotency_key":"pg-m-atk-3","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"release","checked_plan_digest":%q,"slot_id":"slot-m"}`, mAdm.Admission.RunID, rcptM.ReceiptID, testT3HeadSHA1, testT3PlanDigest),
+			wantReason: "target_manifest_mismatch",
+		},
+		{
+			name:       "substituted checked_plan_digest",
+			body:       fmt.Sprintf(`{"v":1,"idempotency_key":"pg-m-atk-4","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`, mAdm.Admission.RunID, rcptM.ReceiptID, testT3HeadSHA1, altPlanDigest),
+			wantReason: "checked_plan_digest_mismatch",
+		},
+	} {
+		rec := v1JSONPost(pgSrv, "/v1/runs", tc.body, testV1PeerAddr)
+		if rec.Code != http.StatusConflict || decodeV1Error(t, rec).Error.Details["reason"] != tc.wantReason {
+			t.Fatalf("MERGE %s = %d %s, want 409 %s", tc.name, rec.Code, rec.Body.String(), tc.wantReason)
+		}
+	}
+	if obsCalls != 0 || pgMergeSink.SendCount() != 0 {
+		t.Fatalf("tampered MERGE invoked observer/sink: obs=%d sends=%d", obsCalls, pgMergeSink.SendCount())
+	}
+	if curSnap, err := pgAuthStore.LoadSnapshot(ctx); err != nil || curSnap.Targets[mAdm.Admission.RunID].HeadDrifted {
+		t.Fatalf("tampered MERGE poisoned HeadDrifted: err=%v drifted=%v", err, curSnap != nil && curSnap.Targets[mAdm.Admission.RunID].HeadDrifted)
+	}
+
+	// Exact matching MERGE against the imported frozen manifest succeeds under Postgres.
+	recMOK := v1JSONPost(pgSrv, "/v1/runs", fmt.Sprintf(
+		`{"v":1,"idempotency_key":"pg-m-ok","kind":"verb","verb":"MERGE","bead":"work-0142","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"target":"example/repo#42","repo":"example/repo","pr":42,"head_sha":%q,"method":"squash","base_ref":"main","checked_plan_digest":%q,"slot_id":"slot-m"}`,
+		mAdm.Admission.RunID, rcptM.ReceiptID, testT3HeadSHA1, testT3PlanDigest,
+	), testV1PeerAddr)
+	if recMOK.Code != http.StatusOK || pgMergeSink.SendCount() != 1 || obsCalls != 1 {
+		t.Fatalf("valid post-cutover MERGE = %d %s (sends=%d obs=%d)", recMOK.Code, recMOK.Body.String(), pgMergeSink.SendCount(), obsCalls)
+	}
+
+	// 3b. Tampered DISPATCH requests against the pre-cutover target MUST fail 409
+	// target_manifest_mismatch (without the imported manifest, DISPATCH would have
+	// skipped frozen manifest validation completely).
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "substituted role",
+			body: fmt.Sprintf(`{"v":1,"idempotency_key":"pg-d-atk-1","kind":"verb","verb":"DISPATCH","bead":"work-9999","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"role":"reviewer","workspace_mode":"worktree","slot_id":"slot-d"}`, dAdm.Admission.RunID, rcptD.ReceiptID),
+		},
+		{
+			name: "substituted workspace_mode",
+			body: fmt.Sprintf(`{"v":1,"idempotency_key":"pg-d-atk-2","kind":"verb","verb":"DISPATCH","bead":"work-9999","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"role":"worker","workspace_mode":"shared","slot_id":"slot-d"}`, dAdm.Admission.RunID, rcptD.ReceiptID),
+		},
+	} {
+		rec := v1JSONPost(pgSrv, "/v1/runs", tc.body, testV1PeerAddr)
+		if rec.Code != http.StatusConflict || decodeV1Error(t, rec).Error.Details["reason"] != "target_manifest_mismatch" {
+			t.Fatalf("DISPATCH %s = %d %s, want 409 target_manifest_mismatch", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	if pgDispatchSink.SendCount() != 0 {
+		t.Fatalf("tampered DISPATCH sent to sink: %d", pgDispatchSink.SendCount())
+	}
+
+	// Exact matching DISPATCH succeeds under Postgres.
+	recDOK := v1JSONPost(pgSrv, "/v1/runs", fmt.Sprintf(
+		`{"v":1,"idempotency_key":"pg-d-ok","kind":"verb","verb":"DISPATCH","bead":"work-9999","bead_incarnation":1,"target_run_id":%q,"receipt_id":%q,"role":"worker","workspace_mode":"worktree","slot_id":"slot-d"}`,
+		dAdm.Admission.RunID, rcptD.ReceiptID,
+	), testV1PeerAddr)
+	if recDOK.Code != http.StatusOK || pgDispatchSink.SendCount() != 1 {
+		t.Fatalf("valid post-cutover DISPATCH = %d %s (sends=%d)", recDOK.Code, recDOK.Body.String(), pgDispatchSink.SendCount())
+	}
+
+	// 3c. Pre-cutover T3 idempotency key imported from keys/t3/<hash>.json replays
+	// identically (deduped=true, 0 extra sends) and rejects payload conflict (409).
+	recReplay := v1JSONPost(pgSrv, "/v1/runs", preExecBody, testV1PeerAddr)
+	if recReplay.Code != http.StatusOK {
+		t.Fatalf("replay of pre-cutover T3 key = %d %s", recReplay.Code, recReplay.Body.String())
+	}
+	replayAdm, err := DecodeWorkAdmissionEnvelopeJSON(recReplay.Body.Bytes())
+	if err != nil || !replayAdm.Admission.Deduped || replayAdm.Admission.RunID != d2Adm.Admission.RunID {
+		t.Fatalf("unexpected pre-cutover T3 replay envelope: %+v err=%v", replayAdm, err)
+	}
+	if pgDispatchSink.SendCount() != 1 {
+		t.Fatalf("replayed pre-cutover T3 key invoked sink: sends=%d", pgDispatchSink.SendCount())
+	}
+	conflictBody := strings.Replace(preExecBody, `"role":"worker"`, `"role":"reviewer"`, 1)
+	recConflict := v1JSONPost(pgSrv, "/v1/runs", conflictBody, testV1PeerAddr)
+	if recConflict.Code != http.StatusConflict || decodeV1Error(t, recConflict).Error.Code != qmpKeyConflict {
+		t.Fatalf("conflicting pre-cutover T3 key = %d %s, want 409 key_conflict", recConflict.Code, recConflict.Body.String())
+	}
+
+	// 3d. Frozen legacy state tree MUST remain byte-identical after import and all
+	// post-cutover Postgres-mode T3 operations.
+	afterPGTree := testTreeSHA256(t, fx.stateDir)
+	if !maps.Equal(beforeTree, afterPGTree) {
+		t.Fatalf("Postgres-mode T3 operations mutated frozen legacy tree:\nbefore=%v\nafter=%v", beforeTree, afterPGTree)
+	}
+	afterPGFP, err := importer.CaptureStateFingerprint(fx.stateDir)
+	if err != nil {
+		t.Fatalf("CaptureStateFingerprint after PG ops: %v", err)
+	}
+	if afterPGFP.Digest != beforeFP.Digest {
+		t.Fatalf("legacy state fingerprint changed after PG ops: %s != %s", afterPGFP.Digest, beforeFP.Digest)
+	}
 }

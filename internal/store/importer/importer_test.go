@@ -238,17 +238,23 @@ func (f *fixtureBeadsReader) Read(_ context.Context) (importer.BeadsData, error)
 // ---------------------------------------------------------------------------
 
 type fullFixture struct {
-	beadsDir       string
-	stateDir       string
-	reader         *fixtureBeadsReader
-	now            time.Time
-	preCutoverCur  string
-	legacyEventEp  string
-	maxEventSeq    int64
-	tapSecretBytes []byte
-	cursorKeyBytes []byte
-	installationID string
-	historyLineage string
+	beadsDir          string
+	stateDir          string
+	reader            *fixtureBeadsReader
+	now               time.Time
+	preCutoverCur     string
+	legacyEventEp     string
+	maxEventSeq       int64
+	tapSecretBytes    []byte
+	cursorKeyBytes    []byte
+	installationID    string
+	historyLineage    string
+	t3SubmitKeyHash   string
+	t3CancelKeyHash   string
+	t3TargetRunID     string
+	t3SubmitDigest    string
+	t3CancelDigest    string
+	t3TargetCheckPlan string
 }
 
 func buildFullLegacyFixture(t *testing.T) fullFixture {
@@ -758,7 +764,7 @@ func buildFullLegacyFixture(t *testing.T) fullFixture {
 		t.Fatalf("reply delegation: %v", err)
 	}
 
-	// Jobs, claims, holds, operational idempotency keys (plus keys/t3 file that must be ignored)
+	// Jobs, claims, holds, operational idempotency keys, and T3 keys/target manifests
 	jobSpec := store.JobSpec{
 		Version:   store.JobSchemaVersion,
 		Key:       "job-key-1",
@@ -781,11 +787,94 @@ func buildFullLegacyFixture(t *testing.T) fullFixture {
 	}); err != nil {
 		t.Fatalf("put idem key: %v", err)
 	}
-	// Write a keys/t3 record (WaitAuthority T3 format) to verify reader skips keys/t3 cleanly.
-	if err := os.MkdirAll(filepath.Join(stateDir, "keys", "t3"), 0o700); err != nil {
+	// Seed legacy T3 idempotency keys (run.submit + run.cancel) and a frozen target
+	// manifest under keys/t3/ plus transient lock files that must be ignored.
+	t3Dir := filepath.Join(stateDir, "keys", "t3")
+	t3TargetsDir := filepath.Join(t3Dir, "targets")
+	if err := os.MkdirAll(t3TargetsDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(stateDir, "keys", "t3", "abc123.json"), []byte(`{"v":1,"family":"t3","key":"k"}`), 0o600); err != nil {
+	t3TargetRunID := "run-a-00112233445566778899aabbccddeeff"
+	t3SubmitDigest := "sha256:" + strings.Repeat("1", 64)
+	t3CancelDigest := "sha256:" + strings.Repeat("2", 64)
+	t3TargetCheckPlan := "sha256:" + strings.Repeat("3", 64)
+	t3SubmitHash := waitauthority.HashIdempotencyKey(lineage, "t3:phone-1", "run.submit", "t3-sub-key-1")
+	t3CancelHash := waitauthority.HashIdempotencyKey(lineage, "t3:phone-1", "run.cancel", "t3-can-key-1")
+	t3SubmitJSON, err := json.MarshalIndent(map[string]any{
+		"v":              1,
+		"lineage":        lineage,
+		"principal_id":   "t3:phone-1",
+		"family":         "run.submit",
+		"key":            "t3-sub-key-1",
+		"request_digest": t3SubmitDigest,
+		"envelope": waitauthority.AdmissionEnvelope{
+			V:              1,
+			Kind:           "admission",
+			Op:             "run.submit",
+			AuthorityGrade: waitauthority.AuthorityGradeAuthoritativeV2,
+			Admission: waitauthority.AdmissionBody{
+				Status:         "accepted",
+				RunID:          t3TargetRunID,
+				RunKind:        "verb",
+				IdempotencyKey: "t3-sub-key-1",
+				AcceptedAt:     t1.Format(time.RFC3339),
+			},
+		},
+		"accepted_at": t1,
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(t3Dir, t3SubmitHash+".json"), append(t3SubmitJSON, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(t3Dir, t3SubmitHash+".lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t3CancelJSON, err := json.MarshalIndent(map[string]any{
+		"v":              1,
+		"lineage":        lineage,
+		"principal_id":   "t3:phone-1",
+		"family":         "run.cancel",
+		"key":            "t3-can-key-1",
+		"request_digest": t3CancelDigest,
+		"run_id":         t3TargetRunID,
+		"target_kind":    "run",
+		"target_id":      t3TargetRunID,
+		"cancel_id":      "can-1",
+		"disposition":    "canceled",
+		"accepted_at":    t1,
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(t3Dir, t3CancelHash+".json"), append(t3CancelJSON, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t3TargetJSON, err := json.MarshalIndent(map[string]any{
+		"v":                   1,
+		"lineage":             lineage,
+		"run_id":              t3TargetRunID,
+		"verb":                "MERGE",
+		"effect_kind":         "github.pr.merge",
+		"bead":                "task-auth-open",
+		"bead_incarnation":    1,
+		"slot_id":             "slot-m",
+		"target":              "example/repo#42",
+		"repo":                "example/repo",
+		"pr":                  42,
+		"head_sha":            strings.Repeat("a", 40),
+		"method":              "squash",
+		"base_ref":            "main",
+		"checked_plan_digest": t3TargetCheckPlan,
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(t3TargetsDir, t3TargetRunID+".json"), append(t3TargetJSON, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(t3TargetsDir, t3TargetRunID+".lock"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1147,17 +1236,23 @@ func buildFullLegacyFixture(t *testing.T) fullFixture {
 		},
 	}
 	return fullFixture{
-		beadsDir:       beadsDir,
-		stateDir:       stateDir,
-		reader:         reader,
-		now:            now,
-		preCutoverCur:  preCutoverCur,
-		legacyEventEp:  bounds.Epoch,
-		maxEventSeq:    ev3.Seq,
-		tapSecretBytes: tapSecretBytes,
-		cursorKeyBytes: cursorKeyBytes,
-		installationID: installID,
-		historyLineage: lineage,
+		beadsDir:          beadsDir,
+		stateDir:          stateDir,
+		reader:            reader,
+		now:               now,
+		preCutoverCur:     preCutoverCur,
+		legacyEventEp:     bounds.Epoch,
+		maxEventSeq:       ev3.Seq,
+		tapSecretBytes:    tapSecretBytes,
+		cursorKeyBytes:    cursorKeyBytes,
+		installationID:    installID,
+		historyLineage:    lineage,
+		t3SubmitKeyHash:   t3SubmitHash,
+		t3CancelKeyHash:   t3CancelHash,
+		t3TargetRunID:     t3TargetRunID,
+		t3SubmitDigest:    t3SubmitDigest,
+		t3CancelDigest:    t3CancelDigest,
+		t3TargetCheckPlan: t3TargetCheckPlan,
 	}
 }
 
@@ -1314,6 +1409,31 @@ func TestImportFullFixtureDryRunCommitAndVerifyOnly(t *testing.T) {
 	}
 	if gotRoot := waitauthority.ComputeStateRoot(loadedAuth); gotRoot != rep.StateRootSource {
 		t.Fatalf("AuthorityStore ComputeStateRoot = %s, want %s", gotRoot, rep.StateRootSource)
+	}
+
+	// Imported keys/t3 and keys/t3/targets round-trip via least-privilege RunStore.
+	if rep.TableCounts["idempotency_keys"] != 4 {
+		t.Fatalf("idempotency_keys count = %d, want 4 (messages + 2 t3 + 1 t3-target)", rep.TableCounts["idempotency_keys"])
+	}
+	runStore := postgres.NewRunStore(appDB, postgres.OperationalOptions{})
+	gotT3Sub, err := runStore.GetIdempotencyKey(ctx, "t3", fx.t3SubmitKeyHash)
+	if err != nil || gotT3Sub == nil || gotT3Sub.State != store.IdempotencyKeyDone || gotT3Sub.RequestDigest != fx.t3SubmitDigest {
+		t.Fatalf("GetIdempotencyKey(t3, submit) = (%+v, %v)", gotT3Sub, err)
+	}
+	gotT3Can, err := runStore.GetIdempotencyKey(ctx, "t3", fx.t3CancelKeyHash)
+	if err != nil || gotT3Can == nil || gotT3Can.State != store.IdempotencyKeyDone || gotT3Can.RequestDigest != fx.t3CancelDigest {
+		t.Fatalf("GetIdempotencyKey(t3, cancel) = (%+v, %v)", gotT3Can, err)
+	}
+	gotT3Target, err := runStore.GetIdempotencyKey(ctx, "t3-target", fx.t3TargetRunID)
+	if err != nil || gotT3Target == nil || gotT3Target.State != store.IdempotencyKeyDone || gotT3Target.ID != fx.t3TargetRunID {
+		t.Fatalf("GetIdempotencyKey(t3-target, %s) = (%+v, %v)", fx.t3TargetRunID, gotT3Target, err)
+	}
+	var decodedTarget map[string]any
+	if err := json.Unmarshal(gotT3Target.Result, &decodedTarget); err != nil {
+		t.Fatalf("unmarshal imported t3-target result: %v", err)
+	}
+	if decodedTarget["target"] != "example/repo#42" || decodedTarget["checked_plan_digest"] != fx.t3TargetCheckPlan {
+		t.Fatalf("imported t3-target payload mismatch: %+v", decodedTarget)
 	}
 
 	// D9 check: tap/secret bytes must not exist anywhere in qm_core.tap_used_nonces or qm_core.memories or qm_core.events.
@@ -2640,5 +2760,309 @@ func TestImportStateFingerprintIgnoresNonImportedLocalDiskPaths(t *testing.T) {
 	}
 	if fp3.Digest == fp2.Digest {
 		t.Fatalf("imported coordinator/exec/decisions mutation was not detected")
+	}
+}
+
+func TestImportT3KeysAndTargetManifestsValidationAndFingerprint(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	lineage := "lin-t3-validation"
+	runID := "run-a-11223344556677889900aabbccddeeff"
+	cancelHash := waitauthority.HashIdempotencyKey(lineage, "t3:phone-1", "run.cancel", "ck-1")
+
+	validCancelJSON := func() string {
+		b, err := json.MarshalIndent(map[string]any{
+			"v":              1,
+			"lineage":        lineage,
+			"principal_id":   "t3:phone-1",
+			"family":         "run.cancel",
+			"key":            "ck-1",
+			"request_digest": "sha256:" + strings.Repeat("4", 64),
+			"run_id":         runID,
+			"target_kind":    "run",
+			"target_id":      runID,
+			"cancel_id":      "can-1",
+			"disposition":    "canceled",
+			"accepted_at":    now,
+		}, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b) + "\n"
+	}
+	validTargetJSON := func(rid string) string {
+		b, err := json.MarshalIndent(map[string]any{
+			"v":                   1,
+			"lineage":             lineage,
+			"run_id":              rid,
+			"verb":                "MERGE",
+			"effect_kind":         "github.pr.merge",
+			"bead":                "task-1",
+			"bead_incarnation":    1,
+			"slot_id":             "slot-m",
+			"target":              "example/repo#77",
+			"repo":                "example/repo",
+			"pr":                  77,
+			"head_sha":            strings.Repeat("b", 40),
+			"method":              "squash",
+			"base_ref":            "main",
+			"checked_plan_digest": "sha256:" + strings.Repeat("5", 64),
+		}, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b) + "\n"
+	}
+
+	writeRel := func(stateDir, rel, content string) {
+		t.Helper()
+		p := filepath.Join(stateDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Fingerprint covers keys/t3 and keys/t3/targets JSON files, skips transient
+	// lock/tmp/dot files, keeps legacy files byte-identical across import and
+	// --verify-only, and aborts mid-import mutations with ErrSourceMutated.
+	t.Run("fingerprint_coverage_and_mid_import_abort", func(t *testing.T) {
+		testCluster.reset(t)
+		stateDir := t.TempDir()
+		keyRel := "keys/t3/" + cancelHash + ".json"
+		tgtRel := "keys/t3/targets/" + runID + ".json"
+		writeRel(stateDir, keyRel, validCancelJSON())
+		writeRel(stateDir, tgtRel, validTargetJSON(runID))
+		// Transient lock/tmp/dot files inside keys/t3 must be ignored by fingerprint and reader.
+		writeRel(stateDir, "keys/t3/"+cancelHash+".lock", "")
+		writeRel(stateDir, "keys/t3/targets/"+runID+".lock", "")
+		writeRel(stateDir, "keys/t3/targets/"+runID+".cancel.lock", "")
+		writeRel(stateDir, "keys/t3/targets/.tmp-partial.json", "{corrupt")
+
+		fpBefore, err := importer.CaptureStateFingerprint(stateDir)
+		if err != nil {
+			t.Fatalf("CaptureStateFingerprint before: %v", err)
+		}
+		gotPaths := make([]string, 0, len(fpBefore.Files))
+		for _, fd := range fpBefore.Files {
+			gotPaths = append(gotPaths, fd.RelPath)
+		}
+		wantPaths := []string{keyRel, tgtRel}
+		if !slices.Equal(gotPaths, wantPaths) {
+			t.Fatalf("fingerprinted t3 paths = %v, want %v", gotPaths, wantPaths)
+		}
+
+		// Mutating transient lock files inside keys/t3 must NOT alter the fingerprint.
+		writeRel(stateDir, "keys/t3/"+cancelHash+".lock", "lock-content")
+		writeRel(stateDir, "keys/t3/targets/"+runID+".lock", "lock-content")
+		fpAfterLock, err := importer.CaptureStateFingerprint(stateDir)
+		if err != nil {
+			t.Fatalf("CaptureStateFingerprint after lock write: %v", err)
+		}
+		if fpAfterLock.Digest != fpBefore.Digest {
+			t.Fatalf("transient keys/t3 lock writes changed fingerprint: %s != %s", fpAfterLock.Digest, fpBefore.Digest)
+		}
+
+		// Dry-run, real import, and --verify-only must succeed and keep the legacy
+		// keys/t3 tree byte-identical (content, size, and mtime fingerprint).
+		opts := importer.Options{
+			FromState:      stateDir,
+			FromSnapshot:   true,
+			InstallationID: testCluster.installationID,
+			HistoryLineage: lineage,
+			ExpectedPGData: testCluster.pgData,
+			Now:            func() time.Time { return now },
+		}
+		dryOpts := opts
+		dryOpts.DryRun = true
+		if rep, err := importer.Import(ctx, testCluster.adminDB, dryOpts); err != nil || !rep.OK || !rep.Verified {
+			t.Fatalf("dry-run t3 import failed: err=%v rep=%+v", err, rep)
+		}
+		if rep, err := importer.Import(ctx, testCluster.adminDB, opts); err != nil || !rep.OK || !rep.Verified || !rep.Committed {
+			t.Fatalf("real t3 import failed: err=%v rep=%+v", err, rep)
+		}
+		verOpts := opts
+		verOpts.VerifyOnly = true
+		verOpts.Now = nil
+		if rep, err := importer.Import(ctx, testCluster.adminDB, verOpts); err != nil || !rep.OK || !rep.Verified {
+			t.Fatalf("verify-only t3 import failed: err=%v rep=%+v", err, rep)
+		}
+
+		fpAfter, err := importer.CaptureStateFingerprint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fpAfter.Digest != fpBefore.Digest {
+			t.Fatalf("legacy keys/t3 state mutated during import/verify: %s != %s", fpAfter.Digest, fpBefore.Digest)
+		}
+
+		// Mid-import mutation of keys/t3/targets/<run_id>.json or keys/t3/<hash>.json
+		// MUST abort with ErrSourceMutated and zero partial rows.
+		for _, mut := range []struct {
+			name string
+			rel  string
+			body string
+		}{
+			{
+				name: "target_manifest",
+				rel:  tgtRel,
+				body: strings.Replace(validTargetJSON(runID), "example/repo#77", "attacker/repo#99", 1),
+			},
+			{
+				name: "key_record",
+				rel:  keyRel,
+				body: strings.Replace(validCancelJSON(), `"disposition": "canceled"`, `"disposition": "noop"`, 1),
+			},
+		} {
+			t.Run("mid_import_mutation_"+mut.name, func(t *testing.T) {
+				testCluster.reset(t)
+				mutDir := t.TempDir()
+				writeRel(mutDir, keyRel, validCancelJSON())
+				writeRel(mutDir, tgtRel, validTargetJSON(runID))
+
+				_, err := importer.Import(ctx, testCluster.adminDB, importer.Options{
+					FromState:      mutDir,
+					FromSnapshot:   true,
+					InstallationID: testCluster.installationID,
+					HistoryLineage: lineage,
+					ExpectedPGData: testCluster.pgData,
+					Now:            func() time.Time { return now },
+					BeforeCommitHook: func(context.Context) error {
+						return os.WriteFile(filepath.Join(mutDir, filepath.FromSlash(mut.rel)), []byte(mut.body), 0o600)
+					},
+				})
+				if !errors.Is(err, importer.ErrSourceMutated) {
+					t.Fatalf("mid-import %s mutation err = %v, want ErrSourceMutated", mut.rel, err)
+				}
+				var cnt int
+				if err := testCluster.adminDB.Pool().QueryRow(ctx, `SELECT count(*) FROM qm_core.idempotency_keys`).Scan(&cnt); err != nil {
+					t.Fatal(err)
+				}
+				if cnt != 0 {
+					t.Fatalf("aborted import leaked %d idempotency_keys rows", cnt)
+				}
+			})
+		}
+	})
+
+	// 2. Corrupt, mismatched, empty, symlinked, or duplicate T3 files fail closed with store.ErrCorrupt.
+	corruptCases := []struct {
+		name  string
+		setup func(stateDir string)
+	}{
+		{
+			name: "corrupt json in keys/t3",
+			setup: func(stateDir string) {
+				writeRel(stateDir, "keys/t3/"+cancelHash+".json", "{corrupt")
+			},
+		},
+		{
+			name: "empty file in keys/t3",
+			setup: func(stateDir string) {
+				writeRel(stateDir, "keys/t3/"+cancelHash+".json", "  \n")
+			},
+		},
+		{
+			name: "filename hash mismatch in keys/t3",
+			setup: func(stateDir string) {
+				writeRel(stateDir, "keys/t3/"+strings.Repeat("f", 64)+".json", validCancelJSON())
+			},
+		},
+		{
+			name: "run.submit missing envelope in keys/t3",
+			setup: func(stateDir string) {
+				subHash := waitauthority.HashIdempotencyKey(lineage, "t3:phone-1", "run.submit", "sk-1")
+				writeRel(stateDir, "keys/t3/"+subHash+".json", fmt.Sprintf(
+					`{"v":1,"lineage":%q,"principal_id":"t3:phone-1","family":"run.submit","key":"sk-1","request_digest":"sha256:%s","accepted_at":%q}`,
+					lineage, strings.Repeat("a", 64), now.Format(time.RFC3339),
+				))
+			},
+		},
+		{
+			name: "corrupt json in keys/t3/targets",
+			setup: func(stateDir string) {
+				writeRel(stateDir, "keys/t3/targets/"+runID+".json", "{corrupt")
+			},
+		},
+		{
+			name: "empty file in keys/t3/targets",
+			setup: func(stateDir string) {
+				writeRel(stateDir, "keys/t3/targets/"+runID+".json", "")
+			},
+		},
+		{
+			name: "invalid run_id filename in keys/t3/targets",
+			setup: func(stateDir string) {
+				writeRel(stateDir, "keys/t3/targets/not-a-run-id.json", validTargetJSON(runID))
+			},
+		},
+		{
+			name: "run_id payload mismatch in keys/t3/targets",
+			setup: func(stateDir string) {
+				otherID := "run-a-ffeeddccbbaa99887766554433221100"
+				writeRel(stateDir, "keys/t3/targets/"+runID+".json", validTargetJSON(otherID))
+			},
+		},
+		{
+			name: "missing required fields in keys/t3/targets",
+			setup: func(stateDir string) {
+				writeRel(stateDir, "keys/t3/targets/"+runID+".json", fmt.Sprintf(`{"v":1,"lineage":%q,"run_id":%q}`, lineage, runID))
+			},
+		},
+		{
+			name: "symlink target manifest in keys/t3/targets",
+			setup: func(stateDir string) {
+				outside := filepath.Join(t.TempDir(), "outside.json")
+				if err := os.WriteFile(outside, []byte(validTargetJSON(runID)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				tDir := filepath.Join(stateDir, "keys", "t3", "targets")
+				if err := os.MkdirAll(tDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, filepath.Join(tDir, runID+".json")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "symlink keys/t3 directory",
+			setup: func(stateDir string) {
+				outside := t.TempDir()
+				kDir := filepath.Join(stateDir, "keys")
+				if err := os.MkdirAll(kDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, filepath.Join(kDir, "t3")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "duplicate t3-target colliding across keys/t3-target and keys/t3/targets",
+			setup: func(stateDir string) {
+				writeRel(stateDir, "keys/t3/targets/"+runID+".json", validTargetJSON(runID))
+				dupRec, err := json.Marshal(store.IdempotencyKeyRecord{
+					V: 1, Family: "t3-target", Key: runID, RequestDigest: "sha256:dup", ID: runID,
+					State: store.IdempotencyKeyDone, Result: json.RawMessage(`{"v":1}`), CreatedAt: now,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeRel(stateDir, "keys/t3-target/"+store.SHA256Hex([]byte(runID))+".json", string(dupRec))
+			},
+		},
+	}
+
+	for _, tc := range corruptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			tc.setup(stateDir)
+			if _, err := importer.ReadStateDir(stateDir); !errors.Is(err, store.ErrCorrupt) {
+				t.Fatalf("%s: ReadStateDir err = %v, want store.ErrCorrupt", tc.name, err)
+			}
+		})
 	}
 }
