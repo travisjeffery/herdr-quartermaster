@@ -672,6 +672,10 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 			connectTimeout = defaultConnectTimeout
 		}
 		timeoutSec := max(int(connectTimeout.Seconds()), 1)
+		// pgx clears TLSConfig.Certificates and GetClientCertificate when
+		// sslcertmode=disable; require client-certificate presentation when
+		// the caller supplies client credentials in TLSConfig.
+		sslCertMode := sslCertModeForTLSConfig(cfg.TLSConfig)
 
 		// Override every libpq environment-derived setting so ambient PGHOST,
 		// PGPORT, PGDATABASE, PGUSER, PGPASSWORD, PGPASSFILE, PGSSL*, PGOPTIONS,
@@ -683,7 +687,7 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 			"user=" + quoteConnValue(role),
 			"password=" + quoteConnValue(cfg.Password),
 			"sslmode=disable",
-			"sslcertmode=disable",
+			"sslcertmode=" + sslCertMode,
 			"sslrootcert=''",
 			"sslcert=''",
 			"sslkey=''",
@@ -715,6 +719,7 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 		poolCfg.ConnConfig.User = role
 		poolCfg.ConnConfig.Password = cfg.Password
 		poolCfg.ConnConfig.Fallbacks = nil
+		poolCfg.ConnConfig.SSLCertMode = sslCertMode
 		if cfg.TLSConfig != nil {
 			poolCfg.ConnConfig.TLSConfig = cfg.TLSConfig.Clone()
 		} else {
@@ -728,6 +733,13 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 
 	applyPoolDefaults(poolCfg, cfg)
 	return poolCfg, nil
+}
+
+func sslCertModeForTLSConfig(tc *tls.Config) string {
+	if tc != nil && (len(tc.Certificates) > 0 || tc.GetClientCertificate != nil) {
+		return "require"
+	}
+	return "disable"
 }
 
 func resolveTargetHost(cfg Config) (string, error) {
