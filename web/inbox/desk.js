@@ -120,6 +120,25 @@
     return id.length > 14 ? id.slice(0, 14) : id;
   };
 
+  const inputStateRank = (raw) => {
+    switch (raw) {
+      case 'admitted':
+        return 1;
+      case 'inflight':
+        return 2;
+      case 'accepted':
+        return 3;
+      case 'uncertain':
+        return 4;
+      case 'completed':
+      case 'rejected':
+      case 'reconciled':
+        return 5;
+      default:
+        return 0;
+    }
+  };
+
   const mapInputState = (raw) => {
     switch (raw) {
       case 'admitted':
@@ -330,20 +349,23 @@
       cursor: '',
       sessionId: '',
       generation: '',
+      activeInputId: '',
       items: [],
-      inputsById: {},
-      turnsById: {},
+      inputsById: Object.create(null),
+      turnsById: Object.create(null),
       uncertain: [],
       handoffRefs: [],
       handoffOverflow: 0,
-      ackedIds: {},
-      openThinking: {},
+      ackedIds: Object.create(null),
+      liveAckedIds: Object.create(null),
+      openThinking: Object.create(null),
       sending: false,
       rotating: false,
       abortCtrl: null,
       reconnectTimer: null,
       backoffMs: 1500,
       stickToBottom: true,
+      suppressScrollSync: false,
     };
 
     if (dom.input && draft.text) {
@@ -407,7 +429,16 @@
         state.alive && !state.revoked && !state.busy && !state.rotating && state.phase !== 'rotating';
       if (dom.rotateBtn) {
         dom.rotateBtn.disabled = !canRotate;
-        dom.rotateBtn.textContent = state.rotating ? 'Rotating…' : 'New context';
+        dom.rotateBtn.textContent = state.rotating || state.phase === 'rotating' ? 'Rotating…' : 'New context';
+      }
+      for (const btn of document.querySelectorAll('[data-desk-ack]')) {
+        const id = btn.getAttribute('data-desk-ack');
+        if (id && (state.ackedIds[id] || state.liveAckedIds[id])) {
+          btn.textContent = 'Acked';
+          btn.disabled = true;
+        } else {
+          btn.disabled = !state.alive || state.revoked;
+        }
       }
       updateDraftMeta();
     };
@@ -518,7 +549,7 @@
       }
     };
 
-    const buildHandoffRow = (ref, allowAck) => {
+    const buildHandoffRow = (ref, allowAck, isAcked) => {
       const row = el('div', 'handoff-row');
       const meta = el('div', 'handoff-meta');
       meta.appendChild(el('span', 'tag med', ref.kind));
@@ -527,7 +558,7 @@
       if (ref.expect_hash) meta.appendChild(el('span', 'tag', `[${ref.expect_hash}]`));
       row.appendChild(meta);
 
-      if (allowAck && isResultRefKind(ref.kind) && !state.ackedIds[ref.id]) {
+      if (allowAck && isResultRefKind(ref.kind) && !isAcked) {
         const ackBtn = el('button', 'btn btn-sm', 'Ack');
         ackBtn.type = 'button';
         ackBtn.disabled = !state.alive || state.revoked;
@@ -540,7 +571,7 @@
     const renderHandoffStrip = () => {
       if (!dom.handoffWrap) return;
       clearChildren(dom.handoffWrap);
-      const visible = state.handoffRefs.filter((ref) => !state.ackedIds[ref.id]);
+      const visible = state.handoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
       if (visible.length === 0) {
         dom.handoffWrap.classList.add('hidden');
         return;
@@ -555,16 +586,18 @@
 
       const list = el('div', 'handoff-list');
       for (const ref of visible) {
-        list.appendChild(buildHandoffRow(ref, true));
+        list.appendChild(buildHandoffRow(ref, true, Boolean(state.liveAckedIds[ref.id])));
       }
       dom.handoffWrap.appendChild(list);
     };
 
-    const ensureInputEntry = (inputId, text, at, stateStr, errMsg) => {
+    const ensureInputEntry = (inputId, text, at, stateStr, errMsg, forceState) => {
       const existing = state.inputsById[inputId];
       if (existing) {
         if (text && !existing.text) existing.text = text;
-        if (stateStr) existing.state = stateStr;
+        if (stateStr && (forceState || inputStateRank(stateStr) >= inputStateRank(existing.state))) {
+          existing.state = stateStr;
+        }
         if (errMsg) existing.error = errMsg;
         if (at && !existing.at) existing.at = at;
         return existing;
@@ -597,12 +630,9 @@
         inputId: ev.input_id || '',
         provider: ev.provider || '',
         model: ev.model || '',
-        thinking: '',
-        text: '',
-        finalized: false,
         streaming: true,
-        tools: [],
-        toolsById: {},
+        segments: [],
+        toolsById: Object.create(null),
         at: ev.at || '',
       };
       state.turnsById[key] = entry;
@@ -610,18 +640,115 @@
       return entry;
     };
 
-    const applyInputStateEvent = (ev) => {
+    const closeTurnOpenSegments = (turn, markToolsStopped) => {
+      turn.streaming = false;
+      for (const seg of turn.segments) {
+        if (seg.kind === 'text' || seg.kind === 'thinking') {
+          seg.streaming = false;
+        } else if (markToolsStopped && seg.kind === 'tool' && !seg.tool.done) {
+          seg.tool.done = true;
+          seg.tool.error = true;
+        }
+      }
+    };
+
+    const appendThinkingDelta = (turn, delta) => {
+      if (!delta) return;
+      const last = turn.segments[turn.segments.length - 1];
+      if (last && last.kind === 'thinking' && last.streaming) {
+        last.text += delta;
+        return;
+      }
+      turn.segments.push({
+        kind: 'thinking',
+        id: `${turn.turnId}:seg-${turn.segments.length}`,
+        text: delta,
+        streaming: true,
+      });
+    };
+
+    const appendTextDelta = (turn, delta) => {
+      if (!delta) return;
+      const last = turn.segments[turn.segments.length - 1];
+      if (last && last.kind === 'text' && last.streaming) {
+        last.text += delta;
+        return;
+      }
+      turn.segments.push({
+        kind: 'text',
+        text: delta,
+        streaming: true,
+        error: false,
+      });
+    };
+
+    const finalizeAssistantMessage = (turn, ev) => {
+      let openText = null;
+      for (let i = turn.segments.length - 1; i >= 0; i -= 1) {
+        const seg = turn.segments[i];
+        if (seg.kind === 'thinking' && seg.streaming) {
+          seg.streaming = false;
+        } else if (seg.kind === 'text' && seg.streaming && !openText) {
+          openText = seg;
+        }
+      }
+      const msgText = ev.text || '';
+      if (openText) {
+        openText.text = msgText || openText.text;
+        openText.streaming = false;
+        openText.error = Boolean(ev.error);
+      } else if (msgText) {
+        turn.segments.push({
+          kind: 'text',
+          text: msgText,
+          streaming: false,
+          error: Boolean(ev.error),
+        });
+      }
+      if (ev.at) turn.at = ev.at;
+    };
+
+    const settleTurnsForInput = (inputId, settleAll) => {
+      for (const item of state.items) {
+        if (item.type !== 'assistant' || !item.streaming) continue;
+        if (settleAll || !inputId || item.inputId === inputId) {
+          closeTurnOpenSegments(item, settleAll);
+        }
+      }
+    };
+
+    const applyInputStateEvent = (ev, fromSnapshot) => {
       const entry = ensureInputEntry(
         ev.input_id,
         ev.text,
         ev.at,
         ev.input_state,
         ev.error ? ev.notice : '',
+        false,
       );
+      if (fromSnapshot) return;
+
       if (ev.input_state === 'inflight' || ev.input_state === 'accepted') {
+        state.activeInputId = ev.input_id || state.activeInputId;
         state.busy = true;
         state.phase = 'busy';
+      } else if (
+        ev.input_state === 'rejected' ||
+        ev.input_state === 'uncertain' ||
+        ev.input_state === 'completed'
+      ) {
+        if (!state.activeInputId || state.activeInputId === ev.input_id) {
+          state.activeInputId = '';
+          state.busy = false;
+          if (state.alive && state.phase === 'busy') state.phase = 'idle';
+        }
+        if (ev.input_state === 'uncertain') {
+          settleTurnsForInput(ev.input_id, true);
+        } else if (ev.input_state === 'rejected') {
+          settleTurnsForInput(ev.input_id, false);
+        }
       }
+
       if (ev.input_state === 'uncertain') {
         const exists = state.uncertain.some((u) => u.input_id === ev.input_id);
         if (!exists) {
@@ -639,7 +766,7 @@
 
     const applyToolEvent = (ev) => {
       const tTool = ensureTurnEntry(ev.turn_id, ev);
-      const callId = ev.tool_call_id || `tool-${ev.seq || tTool.tools.length}`;
+      const callId = ev.tool_call_id || `tool-${ev.seq || tTool.segments.length}`;
       let tool = tTool.toolsById[callId];
       if (!tool) {
         tool = {
@@ -650,7 +777,7 @@
           error: false,
         };
         tTool.toolsById[callId] = tool;
-        tTool.tools.push(tool);
+        tTool.segments.push({ kind: 'tool', tool });
       }
       if (ev.tool_name) tool.name = ev.tool_name;
       if (ev.tool_summary) tool.summary = ev.tool_summary;
@@ -665,45 +792,45 @@
       if (!fromSnapshot) {
         if (ev.stream_id && state.streamId && ev.stream_id !== state.streamId) return;
         if (typeof ev.seq === 'number' && ev.seq <= state.lastSeq) return;
+        if (ev.stream_id) state.streamId = ev.stream_id;
+        if (typeof ev.seq === 'number' && ev.seq > state.lastSeq) {
+          state.lastSeq = ev.seq;
+          if (state.streamId) state.cursor = `${state.streamId}:${state.lastSeq}`;
+        }
+        if (ev.session_id) state.sessionId = ev.session_id;
+        if (ev.generation) state.generation = ev.generation;
       }
-      if (ev.stream_id) state.streamId = ev.stream_id;
-      if (typeof ev.seq === 'number' && ev.seq > state.lastSeq) {
-        state.lastSeq = ev.seq;
-        if (state.streamId) state.cursor = `${state.streamId}:${state.lastSeq}`;
-      }
-      if (ev.session_id) state.sessionId = ev.session_id;
-      if (ev.generation) state.generation = ev.generation;
 
       switch (ev.kind) {
         case 'input_admitted':
-          ensureInputEntry(ev.input_id, ev.text, ev.at, ev.input_state || 'admitted', '');
+          ensureInputEntry(ev.input_id, ev.text, ev.at, ev.input_state || 'admitted', '', false);
           break;
         case 'input_state':
-          applyInputStateEvent(ev);
+          applyInputStateEvent(ev, fromSnapshot);
           break;
         case 'turn_start': {
-          state.busy = true;
-          state.phase = 'busy';
+          if (!fromSnapshot) {
+            state.busy = true;
+            state.phase = 'busy';
+            if (ev.input_id) state.activeInputId = ev.input_id;
+          }
           const turn = ensureTurnEntry(ev.turn_id, ev);
           turn.streaming = true;
           break;
         }
         case 'assistant_thinking_delta': {
           const turn = ensureTurnEntry(ev.turn_id, ev);
-          turn.thinking += ev.delta || '';
+          appendThinkingDelta(turn, ev.delta || '');
           break;
         }
         case 'assistant_text_delta': {
           const turn = ensureTurnEntry(ev.turn_id, ev);
-          if (!turn.finalized) turn.text += ev.delta || '';
+          appendTextDelta(turn, ev.delta || '');
           break;
         }
         case 'assistant_message': {
           const turn = ensureTurnEntry(ev.turn_id, ev);
-          turn.text = ev.text || turn.text;
-          turn.finalized = true;
-          turn.streaming = false;
-          if (ev.at) turn.at = ev.at;
+          finalizeAssistantMessage(turn, ev);
           break;
         }
         case 'tool_start':
@@ -712,13 +839,13 @@
           applyToolEvent(ev);
           break;
         case 'turn_end': {
-          state.busy = false;
-          if (state.alive && state.phase === 'busy') state.phase = 'idle';
-          const turn = state.turnsById[ev.turn_id];
-          if (turn) {
-            turn.streaming = false;
-            turn.finalized = true;
+          if (!fromSnapshot) {
+            state.busy = false;
+            if (state.alive && state.phase === 'busy') state.phase = 'idle';
+            if (ev.input_id && ev.input_id === state.activeInputId) state.activeInputId = '';
           }
+          const turn = state.turnsById[ev.turn_id];
+          if (turn) closeTurnOpenSegments(turn, false);
           break;
         }
         case 'handoff_refs':
@@ -728,14 +855,17 @@
             refs: Array.isArray(ev.refs) ? ev.refs : [],
             overflow: ev.refs_overflow || 0,
           });
-          if (Array.isArray(ev.refs)) {
+          if (!fromSnapshot && Array.isArray(ev.refs)) {
             state.handoffRefs = ev.refs;
             state.handoffOverflow = ev.refs_overflow || 0;
           }
           break;
         case 'desk_ack': {
           const ids = Array.isArray(ev.ack_ids) ? ev.ack_ids : [];
-          for (const id of ids) state.ackedIds[id] = true;
+          for (const id of ids) {
+            state.ackedIds[id] = true;
+            if (!fromSnapshot) state.liveAckedIds[id] = true;
+          }
           state.items.push({
             type: 'notice',
             at: ev.at || '',
@@ -745,9 +875,13 @@
           break;
         }
         case 'session_rotated':
-          state.rotating = false;
-          if (ev.new_session_id) state.sessionId = ev.new_session_id;
-          if (state.alive) state.phase = 'idle';
+          if (!fromSnapshot) {
+            const wasRotating = state.rotating || state.phase === 'rotating';
+            state.rotating = false;
+            if (ev.new_session_id) state.sessionId = ev.new_session_id;
+            if (state.alive && state.phase === 'rotating') state.phase = 'idle';
+            if (wasRotating) setComposerNotice('Model context rotated. Earlier timeline preserved.', '');
+          }
           state.items.push({
             type: 'rotated',
             at: ev.at || '',
@@ -757,6 +891,10 @@
           });
           break;
         case 'daemon_notice':
+          if (!fromSnapshot && ev.error && (state.rotating || state.phase === 'rotating')) {
+            state.rotating = false;
+            if (state.alive && state.phase === 'rotating') state.phase = 'idle';
+          }
           state.items.push({
             type: 'notice',
             at: ev.at || '',
@@ -769,19 +907,66 @@
       }
     };
 
+    const reconcileReplayedTurns = (st) => {
+      const activeTurnInput = st.active_input || st.in_flight_input || '';
+      let keepTurn = null;
+      if (st.alive && st.busy) {
+        for (let i = state.items.length - 1; i >= 0; i -= 1) {
+          const item = state.items[i];
+          if (item.type !== 'assistant' || !item.streaming) continue;
+          if (!activeTurnInput || item.inputId === activeTurnInput) {
+            keepTurn = item;
+            break;
+          }
+        }
+      }
+      for (const item of state.items) {
+        if (item.type === 'assistant' && item.streaming && item !== keepTurn) {
+          closeTurnOpenSegments(item, true);
+        }
+      }
+    };
+
     const applySnapshot = (snap) => {
       if (!snap || typeof snap !== 'object') return;
       state.items = [];
-      state.inputsById = {};
-      state.turnsById = {};
-      state.ackedIds = {};
+      state.inputsById = Object.create(null);
+      state.turnsById = Object.create(null);
+      state.ackedIds = Object.create(null);
+      state.liveAckedIds = Object.create(null);
 
+      // Replay historical timeline events first (timeline projection only).
+      if (Array.isArray(snap.events)) {
+        for (const ev of snap.events) applyEvent(ev, true);
+      }
+
+      // Overlay authoritative durable input records from snapshot.inputs.
+      if (Array.isArray(snap.inputs)) {
+        for (const rec of snap.inputs) {
+          if (!rec?.input_id) continue;
+          if (state.inputsById[rec.input_id]) {
+            ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error, true);
+          } else if (
+            rec.state === 'admitted' ||
+            rec.state === 'inflight' ||
+            rec.state === 'accepted' ||
+            rec.state === 'uncertain'
+          ) {
+            ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error, true);
+          }
+        }
+      }
+
+      // Apply authoritative live status, cursor, uncertain inputs, and handoff refs LAST
+      // so historical events never clobber current live state.
       const st = snap.status || {};
       state.alive = Boolean(st.alive);
       state.phase = st.phase || 'none';
       state.busy = Boolean(st.busy);
+      state.rotating = state.phase === 'rotating';
       state.sessionId = st.session_id || '';
       state.generation = st.generation || '';
+      state.activeInputId = st.active_input || st.in_flight_input || '';
       state.streamId = snap.stream_id || st.stream_id || '';
       state.lastSeq = typeof snap.last_seq === 'number' ? snap.last_seq : 0;
       state.cursor = snap.cursor || (state.streamId ? `${state.streamId}:${state.lastSeq}` : '');
@@ -789,26 +974,7 @@
       state.handoffRefs = Array.isArray(snap.handoff_refs) ? snap.handoff_refs.slice() : [];
       state.handoffOverflow = snap.handoff_overflow || 0;
 
-      if (Array.isArray(snap.events)) {
-        for (const ev of snap.events) applyEvent(ev, true);
-      }
-
-      if (Array.isArray(snap.inputs)) {
-        for (const rec of snap.inputs) {
-          if (!rec?.input_id) continue;
-          if (state.inputsById[rec.input_id]) {
-            state.inputsById[rec.input_id].state = rec.state;
-            if (rec.error) state.inputsById[rec.input_id].error = rec.error;
-          } else if (
-            rec.state === 'admitted' ||
-            rec.state === 'inflight' ||
-            rec.state === 'accepted' ||
-            rec.state === 'uncertain'
-          ) {
-            ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error);
-          }
-        }
-      }
+      reconcileReplayedTurns(st);
 
       // Never overwrite dom.input.value: unsent drafts remain strictly client-owned.
       state.connection = state.alive ? 'connecting' : 'offline';
@@ -843,19 +1009,21 @@
 
       if (item.type === 'assistant') {
         const wrap = el('div', 'msg msg-assistant');
-        if (item.thinking) {
-          const details = el('details', 'msg-thinking');
-          if (state.openThinking[item.turnId]) details.open = true;
-          details.addEventListener('toggle', () => {
-            state.openThinking[item.turnId] = details.open;
-          });
-          details.appendChild(el('summary', '', item.streaming ? 'Thinking…' : 'Thinking'));
-          details.appendChild(el('pre', '', item.thinking));
-          wrap.appendChild(details);
-        }
-        if (item.tools.length > 0) {
-          const toolsBox = el('div', 'msg-tools');
-          for (const tool of item.tools) {
+        let renderedContent = false;
+        for (const seg of item.segments) {
+          if (seg.kind === 'thinking') {
+            renderedContent = true;
+            const details = el('details', 'msg-thinking');
+            if (state.openThinking[seg.id]) details.open = true;
+            details.addEventListener('toggle', () => {
+              state.openThinking[seg.id] = details.open;
+            });
+            details.appendChild(el('summary', '', seg.streaming ? 'Thinking…' : 'Thinking'));
+            details.appendChild(el('pre', '', seg.text));
+            wrap.appendChild(details);
+          } else if (seg.kind === 'tool') {
+            renderedContent = true;
+            const tool = seg.tool;
             const chip = el('div', 'tool-chip');
             let dotCls = 'tool-dot';
             let suffix = ' (running…)';
@@ -868,12 +1036,16 @@
             body.appendChild(el('div', 'tool-name', `${tool.name}${suffix}`));
             if (tool.summary) body.appendChild(el('div', 'tool-summary', tool.summary));
             chip.appendChild(body);
+            const toolsBox = el('div', 'msg-tools');
             toolsBox.appendChild(chip);
+            wrap.appendChild(toolsBox);
+          } else if (seg.kind === 'text' && seg.text) {
+            renderedContent = true;
+            wrap.appendChild(el('div', seg.error ? 'msg-bubble err' : 'msg-bubble', seg.text));
           }
-          wrap.appendChild(toolsBox);
         }
-        if (item.text || item.streaming) {
-          wrap.appendChild(el('div', 'msg-bubble', item.text || '…'));
+        if (!renderedContent && item.streaming) {
+          wrap.appendChild(el('div', 'msg-bubble', '…'));
         }
         const meta = el('div', 'msg-meta');
         if (item.streaming) meta.appendChild(el('span', 'tag med', 'streaming'));
@@ -898,7 +1070,8 @@
         box.appendChild(el('div', 'desk-handoff-title', `Handoff update (${item.refs.length}${extra})`));
         const list = el('div', 'handoff-list');
         for (const ref of item.refs) {
-          list.appendChild(buildHandoffRow(ref, true));
+          const acked = Boolean(state.ackedIds[ref.id] || state.liveAckedIds[ref.id]);
+          list.appendChild(buildHandoffRow(ref, true, acked));
         }
         box.appendChild(list);
         return box;
@@ -910,6 +1083,8 @@
     const renderTimeline = () => {
       if (!dom.timeline) return;
       const shouldStick = state.stickToBottom || isNearBottom();
+      const prevScrollTop = dom.timeline.scrollTop;
+      state.suppressScrollSync = true;
       clearChildren(dom.timeline);
 
       if (state.items.length === 0) {
@@ -917,6 +1092,7 @@
           ? 'Connected to the supervised desk daemon. Send a message below to start a turn.'
           : 'No desk chat history yet.';
         dom.timeline.appendChild(el('div', 'desk-empty', emptyMsg));
+        state.suppressScrollSync = false;
         return;
       }
 
@@ -927,8 +1103,11 @@
       if (shouldStick) {
         scrollToBottom();
       } else {
+        const maxScroll = Math.max(0, dom.timeline.scrollHeight - dom.timeline.clientHeight);
+        dom.timeline.scrollTop = Math.min(prevScrollTop, maxScroll);
         dom.jumpBtn?.classList.remove('hidden');
       }
+      state.suppressScrollSync = false;
     };
 
     const renderAll = () => {
@@ -1228,7 +1407,7 @@
 
         if (res.body?.input) {
           const rec = res.body.input;
-          ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error);
+          ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error, false);
         }
         setComposerNotice(res.body?.deduped ? 'Already admitted (deduped).' : '', '');
         renderAll();
@@ -1250,14 +1429,15 @@
           fresh: true,
           reason: 'web_ui',
         });
-        state.rotating = false;
         if (res.status === 409) {
+          state.rotating = false;
           const msg = res.body?.error || 'Cannot rotate while a turn or input is active.';
           setComposerNotice(msg, 'warn');
           syncControls();
           return;
         }
         if (res.status === 503) {
+          state.rotating = false;
           state.alive = false;
           state.connection = 'offline';
           setComposerNotice('Desk daemon is offline.', 'warn');
@@ -1265,15 +1445,26 @@
           return;
         }
         if (!res.ok) {
+          state.rotating = false;
           const errMsg = res.body?.error || `Rotate failed (HTTP ${res.status}).`;
           setComposerNotice(errMsg, 'err');
           syncControls();
           return;
         }
-        if (res.body?.status?.session_id) {
-          state.sessionId = res.body.status.session_id;
+        const rotStatus = res.body?.status;
+        if (rotStatus?.session_id) {
+          state.sessionId = rotStatus.session_id;
         }
-        setComposerNotice('Model context rotated. Earlier timeline preserved.', '');
+        if (rotStatus?.phase) {
+          state.phase = rotStatus.phase;
+        }
+        state.rotating = rotStatus?.phase === 'rotating';
+        setComposerNotice(
+          state.rotating
+            ? 'Rotating model context (timeline preserved)…'
+            : 'Model context rotated. Earlier timeline preserved.',
+          '',
+        );
         syncControls();
       } catch {
         state.rotating = false;
@@ -1316,11 +1507,11 @@
           setComposerNotice(res.body?.error || `Ack failed (HTTP ${res.status}).`, 'err');
           return;
         }
-        for (const id of ids) state.ackedIds[id] = true;
-        if (btn) {
-          btn.textContent = 'Acked';
-          btn.disabled = true;
+        for (const id of ids) {
+          state.ackedIds[id] = true;
+          state.liveAckedIds[id] = true;
         }
+        syncControls();
         renderHandoffStrip();
         renderTimeline();
       } catch {
@@ -1364,6 +1555,7 @@
       connectFresh();
     });
     dom.timeline?.addEventListener('scroll', () => {
+      if (state.suppressScrollSync) return;
       state.stickToBottom = isNearBottom();
       if (state.stickToBottom) dom.jumpBtn?.classList.add('hidden');
     });

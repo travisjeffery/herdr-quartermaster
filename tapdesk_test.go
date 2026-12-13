@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -324,12 +326,18 @@ func TestTapDeskRotateContextPreservesTimelineAndRejectsUnsettled(t *testing.T) 
 	waitForDeskInputState(t, client, "web-hold-1", DeskInputCompleted)
 
 	// Wait until daemon reports idle.
-	for time.Now().Before(time.Now().Add(5 * time.Second)) {
+	idleDeadline := time.Now().Add(5 * time.Second)
+	becameIdle := false
+	for time.Now().Before(idleDeadline) {
 		st, err := client.Status(context.Background())
 		if err == nil && st.Phase == deskDaemonPhaseIdle && !st.Busy {
+			becameIdle = true
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+	if !becameIdle {
+		t.Fatal("timed out waiting for desk daemon to return idle before rotation")
 	}
 
 	// Rotate between settled turns -> 200 OK, new session, SAME stream_id, earlier timeline preserved.
@@ -787,5 +795,344 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Errorf("GET /inbox HTML missing %q", want)
 		}
+	}
+}
+
+func TestTapDeskClientJSRuntimeFlows(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	scriptPath := filepath.Join(t.TempDir(), "desk_runtime_test.mjs")
+	harness := `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const deskJS = fs.readFileSync(process.argv[2], 'utf8');
+
+class MockClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...cs) { cs.forEach(c => this.set.add(c)); this.el._className = [...this.set].join(' '); }
+  remove(...cs) { cs.forEach(c => this.set.delete(c)); this.el._className = [...this.set].join(' '); }
+  toggle(c, force) {
+    if (force === undefined) { this.set.has(c) ? this.set.delete(c) : this.set.add(c); }
+    else if (force) this.set.add(c); else this.set.delete(c);
+    this.el._className = [...this.set].join(' ');
+  }
+  contains(c) { return this.set.has(c); }
+}
+
+class MockEl {
+  constructor(tag, id = '') {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.attrs = {};
+    this.children = [];
+    this.listeners = {};
+    this.style = {};
+    this._className = '';
+    this.classList = new MockClassList(this);
+    this.textContent = '';
+    this.value = '';
+    this.disabled = false;
+    this.checked = false;
+    this.open = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 1000;
+    this.clientHeight = 300;
+  }
+  set className(v) {
+    this._className = v;
+    this.classList.set = new Set(String(v).split(/\s+/).filter(Boolean));
+  }
+  get className() { return this._className; }
+  get firstChild() { return this.children[0] || null; }
+  get childNodes() { return this.children; }
+  appendChild(c) { this.children.push(c); return c; }
+  removeChild(c) {
+    const i = this.children.indexOf(c);
+    if (i >= 0) this.children.splice(i, 1);
+    // Simulate real browser behavior: emptying a scroll container collapses scrollHeight and resets scrollTop to 0.
+    if (this.children.length === 0) this.scrollTop = 0;
+    return c;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatch(ev, obj = {}) { (this.listeners[ev] || []).forEach(fn => fn({ preventDefault() {}, ...obj })); }
+  focus() {}
+}
+
+class MockStorage {
+  constructor() { this.map = new Map(); }
+  getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { this.map.set(k, String(v)); }
+  removeItem(k) { this.map.delete(k); }
+}
+
+function dumpText(node) {
+  return [node.textContent, ...node.children.map(dumpText)].filter(Boolean).join('\n');
+}
+
+function makePushStream() {
+  const queue = [];
+  let waiter = null;
+  let closed = false;
+  const enc = new TextEncoder();
+  return {
+    push(chunk) {
+      const bytes = enc.encode(chunk);
+      if (waiter) { const w = waiter; waiter = null; w({ done: false, value: bytes }); }
+      else queue.push(bytes);
+    },
+    close() {
+      closed = true;
+      if (waiter) { const w = waiter; waiter = null; w({ done: true, value: undefined }); }
+    },
+    body: {
+      getReader() {
+        return {
+          read() {
+            if (queue.length > 0) return Promise.resolve({ done: false, value: queue.shift() });
+            if (closed) return Promise.resolve({ done: true, value: undefined });
+            return new Promise((res) => { waiter = res; });
+          }
+        };
+      }
+    }
+  };
+}
+
+function sseFrame(ev) {
+  return 'id: ' + ev.stream_id + ':' + ev.seq + '\nevent: ' + ev.kind + '\ndata: ' + JSON.stringify(ev) + '\n\n';
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 20));
+
+const byId = new Map();
+const make = (tag, id) => { const e = new MockEl(tag, id); byId.set(id, e); return e; };
+
+const shell = make('main', 'qm-shell');
+shell.setAttribute('data-default-tab', 'inbox');
+make('span', 'qm-desk-dot');
+make('a', 'qm-desk-pill');
+make('span', 'qm-desk-pill-state');
+make('div', 'desk-panel');
+const statusTag = make('span', 'desk-status-tag');
+const sessionTag = make('span', 'desk-session-tag');
+const rotateBtn = make('button', 'desk-rotate-btn');
+make('button', 'desk-reconnect-btn');
+make('div', 'desk-banners');
+const handoffStrip = make('div', 'desk-handoff-strip');
+const timeline = make('div', 'desk-timeline');
+const jumpBtn = make('button', 'desk-jump-latest');
+const form = make('form', 'desk-composer');
+const input = make('textarea', 'desk-input');
+make('button', 'desk-send-btn');
+make('span', 'desk-composer-status');
+make('span', 'desk-draft-meta');
+make('input', 'qm-autorefresh');
+
+const sidebarAckBtn = new MockEl('button');
+sidebarAckBtn.setAttribute('data-desk-ack', 'dlg-sidebar-1');
+sidebarAckBtn.textContent = 'Ack result';
+
+const localStorage = new MockStorage();
+const sessionStorage = new MockStorage();
+localStorage.setItem('qm_desk_draft_v1', JSON.stringify({ text: 'keep my draft', pendingInputId: '', pendingText: '' }));
+
+const liveStream = makePushStream();
+let deferredSubmitResolve = null;
+let lastSubmittedBody = null;
+
+const mockFetch = async (url, opts = {}) => {
+  if (url.startsWith('/inbox/desk/snapshot')) {
+    // Snapshot with historical crashed turn (no turn_end), stale session_id, historical handoff_refs,
+    // and authoritative live idle status with fresh session_id and empty live handoff_refs.
+    return {
+      status: 200, ok: true,
+      async text() {
+        return JSON.stringify({
+          ok: true,
+          snapshot: {
+            stream_id: 'dstream-1',
+            base_seq: 1,
+            last_seq: 4,
+            cursor: 'dstream-1:4',
+            status: { alive: true, phase: 'idle', busy: false, session_id: 'ses-fresh-2' },
+            events: [
+              { seq: 1, stream_id: 'dstream-1', session_id: 'ses-stale-1', kind: 'input_admitted', input_id: 'constructor', text: 'crashed prompt', input_state: 'admitted' },
+              { seq: 2, stream_id: 'dstream-1', session_id: 'ses-stale-1', kind: 'turn_start', turn_id: 't-crash', input_id: 'constructor' },
+              { seq: 3, stream_id: 'dstream-1', session_id: 'ses-stale-1', kind: 'assistant_text_delta', turn_id: 't-crash', delta: 'partial before crash' },
+              { seq: 4, stream_id: 'dstream-1', session_id: 'ses-stale-1', kind: 'handoff_refs', refs: [{ kind: 'delegation_done', id: 'dlg-old-acked' }] }
+            ],
+            inputs: [
+              { input_id: 'constructor', text: 'crashed prompt', state: 'uncertain', session_confirmed: true, error: 'pi exited' }
+            ],
+            uncertain_inputs: [
+              { input_id: 'constructor', text: 'crashed prompt', state: 'uncertain', session_confirmed: true, error: 'pi exited' }
+            ],
+            handoff_refs: []
+          }
+        });
+      }
+    };
+  }
+  if (url.startsWith('/inbox/desk/events')) {
+    return { status: 200, ok: true, body: liveStream.body };
+  }
+  if (url === '/inbox/desk/messages') {
+    lastSubmittedBody = JSON.parse(opts.body);
+    return new Promise((resolve) => {
+      deferredSubmitResolve = resolve;
+    });
+  }
+  if (url === '/inbox/desk/rotate') {
+    return {
+      status: 200, ok: true,
+      async text() {
+        return JSON.stringify({ ok: true, status: { alive: true, phase: 'rotating', session_id: 'ses-fresh-2' } });
+      }
+    };
+  }
+  throw new Error('unexpected fetch: ' + url);
+};
+
+const document = {
+  visibilityState: 'visible',
+  activeElement: null,
+  body: new MockEl('body'),
+  getElementById: (id) => byId.get(id) || null,
+  querySelectorAll: (sel) => (sel === '[data-desk-ack]' ? [sidebarAckBtn] : []),
+  createElement: (tag) => new MockEl(tag),
+  addEventListener: () => {},
+};
+const windowObj = {
+  localStorage,
+  sessionStorage,
+  crypto: globalThis.crypto,
+  location: { hash: '', reload() {} },
+  addEventListener: () => {},
+};
+
+const ctx = vm.createContext({
+  window: windowObj,
+  document,
+  navigator: {},
+  fetch: mockFetch,
+  AbortController,
+  TextDecoder,
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  Date, Math, JSON, Number, String, Array, Object, Boolean, Uint8Array, RegExp, encodeURIComponent,
+});
+vm.runInContext(deskJS, ctx);
+await flush();
+
+// --- Assert Finding 2 (applySnapshot authority) + prototype-safe map keys ---
+assert.equal(input.value, 'keep my draft', 'draft must survive snapshot load');
+assert.equal(statusTag.textContent, 'Uncertain (1)', 'authoritative idle+uncertain status must not be clobbered by historical turn_start');
+assert.equal(sessionTag.textContent, 'session ses-fresh-2', 'authoritative session_id must not be clobbered by historical events');
+assert.equal(rotateBtn.disabled, false, 'New context must remain enabled when snap.status is idle');
+assert.equal(handoffStrip.classList.contains('hidden'), true, 'historical handoff_refs must not clobber empty live snap.handoff_refs');
+const snapText = dumpText(timeline);
+assert.ok(snapText.includes('partial before crash'), 'crashed turn partial text preserved');
+assert.ok(!snapText.includes('\nstreaming\n') && !snapText.endsWith('\nstreaming'), 'crashed turn must not stay stuck streaming after idle snapshot');
+
+// --- Assert Finding 1 (multi-message tool-calling turn sharing one turn_id) ---
+liveStream.push(': connected\n\n');
+liveStream.push(sseFrame({ seq: 5, stream_id: 'dstream-1', kind: 'turn_start', turn_id: 't-tool', input_id: 'inp-tool' }));
+liveStream.push(sseFrame({ seq: 6, stream_id: 'dstream-1', kind: 'assistant_text_delta', turn_id: 't-tool', delta: 'Checking logs...' }));
+liveStream.push(sseFrame({ seq: 7, stream_id: 'dstream-1', kind: 'assistant_message', turn_id: 't-tool', text: 'Checking logs...' }));
+await flush();
+assert.ok(dumpText(timeline).includes('streaming'), 'pre-tool assistant_message must NOT clear turn streaming indicator before turn_end');
+assert.equal(rotateBtn.disabled, true, 'rotate must stay disabled during tool turn');
+
+liveStream.push(sseFrame({ seq: 8, stream_id: 'dstream-1', kind: 'tool_start', turn_id: 't-tool', tool_call_id: 'call-1', tool_name: 'bash', tool_summary: 'ls' }));
+liveStream.push(sseFrame({ seq: 9, stream_id: 'dstream-1', kind: 'tool_end', turn_id: 't-tool', tool_call_id: 'call-1', tool_name: 'bash', tool_summary: 'ok' }));
+liveStream.push(sseFrame({ seq: 10, stream_id: 'dstream-1', kind: 'assistant_text_delta', turn_id: 't-tool', delta: 'Found ' }));
+await flush();
+const midToolText = dumpText(timeline);
+assert.ok(midToolText.includes('Checking logs...'), 'preamble text preserved after tool call');
+assert.ok(midToolText.includes('bash (done)'), 'tool chip rendered');
+assert.ok(midToolText.includes('Found '), 'post-tool assistant_text_delta MUST stream live instead of being dropped');
+assert.ok(midToolText.indexOf('Checking logs...') < midToolText.indexOf('bash (done)'), 'preamble before tool');
+assert.ok(midToolText.indexOf('bash (done)') < midToolText.indexOf('Found '), 'tool before post-tool answer');
+
+// --- Assert Finding 3 (scrollback preservation when scrolled up during streaming) ---
+timeline.scrollTop = 180;
+timeline.dispatch('scroll');
+liveStream.push(sseFrame({ seq: 11, stream_id: 'dstream-1', kind: 'assistant_text_delta', turn_id: 't-tool', delta: 'the fix.' }));
+await flush();
+assert.equal(timeline.scrollTop, 180, 'scrollTop must be preserved when scrolled up during streaming');
+assert.equal(jumpBtn.classList.contains('hidden'), false, 'jump-to-latest button must stay visible when scrolled up');
+
+liveStream.push(sseFrame({ seq: 12, stream_id: 'dstream-1', kind: 'assistant_message', turn_id: 't-tool', text: 'Found the fix.' }));
+liveStream.push(sseFrame({ seq: 13, stream_id: 'dstream-1', kind: 'turn_end', turn_id: 't-tool', input_id: 'inp-tool' }));
+await flush();
+const finalToolText = dumpText(timeline);
+assert.ok(finalToolText.includes('Checking logs...') && finalToolText.includes('Found the fix.'), 'both preamble and final answer preserved after turn_end');
+assert.equal(rotateBtn.disabled, false, 'rotate re-enables after turn_end');
+
+// --- Assert Finding 2b (live rejected/inline-completed input_state clears busy/phase) ---
+liveStream.push(sseFrame({ seq: 14, stream_id: 'dstream-1', kind: 'input_admitted', input_id: 'inp-rej', text: 'bad', input_state: 'admitted' }));
+liveStream.push(sseFrame({ seq: 15, stream_id: 'dstream-1', kind: 'input_state', input_id: 'inp-rej', input_state: 'inflight' }));
+await flush();
+assert.equal(rotateBtn.disabled, true, 'busy on inflight disables rotate');
+liveStream.push(sseFrame({ seq: 16, stream_id: 'dstream-1', kind: 'input_state', input_id: 'inp-rej', input_state: 'rejected', error: true, notice: 'provider rejected' }));
+await flush();
+assert.equal(rotateBtn.disabled, false, 'rejected input_state must clear busy and re-enable rotate');
+
+// --- Assert Finding 4 (SSE input_state ahead of HTTP POST 202 must never regress state) ---
+input.value = 'fast command';
+form.dispatch('submit');
+await flush();
+assert.ok(lastSubmittedBody && lastSubmittedBody.input_id, 'POST submit fired');
+const fastId = lastSubmittedBody.input_id;
+liveStream.push(sseFrame({ seq: 17, stream_id: 'dstream-1', kind: 'input_admitted', input_id: fastId, text: 'fast command', input_state: 'admitted' }));
+liveStream.push(sseFrame({ seq: 18, stream_id: 'dstream-1', kind: 'input_state', input_id: fastId, input_state: 'inflight' }));
+liveStream.push(sseFrame({ seq: 19, stream_id: 'dstream-1', kind: 'input_state', input_id: fastId, input_state: 'completed' }));
+await flush();
+// Now resolve HTTP 202 with stale admission state 'admitted'.
+deferredSubmitResolve({
+  status: 202, ok: true,
+  async text() {
+    return JSON.stringify({ ok: true, deduped: false, input: { input_id: fastId, text: 'fast command', state: 'admitted' } });
+  }
+});
+await flush();
+const fastBubbleText = dumpText(timeline.children[timeline.children.length - 1]);
+assert.ok(fastBubbleText.includes('done'), 'HTTP 202 admitted must not regress completed input bubble back to admitted: ' + fastBubbleText);
+assert.ok(!fastBubbleText.includes('admitted'), 'HTTP 202 regressed bubble to admitted: ' + fastBubbleText);
+assert.equal(rotateBtn.disabled, false, 'inline completed input must leave daemon idle');
+
+// --- Assert non-blocking rotate phase & cross-device sidebar ack ---
+rotateBtn.dispatch('click');
+await flush();
+assert.equal(rotateBtn.disabled, true, 'rotate button must stay disabled while status.phase === rotating');
+liveStream.push(sseFrame({ seq: 20, stream_id: 'dstream-1', kind: 'session_rotated', old_session_id: 'ses-fresh-2', new_session_id: 'ses-fresh-3', reason: 'web_ui' }));
+await flush();
+assert.equal(rotateBtn.disabled, false, 'rotate button re-enables after session_rotated');
+assert.equal(sessionTag.textContent, 'session ses-fresh-3');
+
+liveStream.push(sseFrame({ seq: 21, stream_id: 'dstream-1', kind: 'desk_ack', ack_ids: ['dlg-sidebar-1'] }));
+await flush();
+assert.equal(sidebarAckBtn.textContent, 'Acked', 'cross-device desk_ack updates sidebar Ack button');
+assert.equal(sidebarAckBtn.disabled, true);
+
+liveStream.close();
+process.exit(0);
+`
+	if err := os.WriteFile(scriptPath, []byte(harness), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(nodeBin, scriptPath, filepath.Join("web", "inbox", "desk.js"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("desk.js runtime harness failed: %v\n%s", err, string(out))
 	}
 }

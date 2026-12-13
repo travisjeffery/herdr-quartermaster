@@ -522,6 +522,79 @@ func TestTapDeskSecuritySSERevocationCutsStream(t *testing.T) {
 	}
 }
 
+func TestTapDeskSecuritySSESecretRevocationAndWhoisThrottling(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	opts := env.options()
+	opts.HeartbeatPeriod = 50 * time.Millisecond
+	client, _ := startTestDeskDaemon(t, opts)
+
+	var whoisCalls atomic.Int32
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) {
+		return client, true
+	})
+	s.whois = func(string) (tapIdentity, error) {
+		whoisCalls.Add(1)
+		return tapIdentity{
+			Device:   "iphone181",
+			User:     "operator@example.com",
+			NodeID:   "n-phone-1",
+			NodeName: "iphone181.example-tailnet.ts.net",
+			NodeKey:  "nodekey:phone-1",
+		}, nil
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r2 := r.Clone(r.Context())
+		r2.RemoteAddr = tapPhoneAddr
+		s.handler().ServeHTTP(w, r2)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/inbox/desk/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	// Submit a turn producing ~10 rapid SSE events; whois should stay throttled (<= 2 calls).
+	if _, _, err := client.Submit(context.Background(), DeskSubmitInput{
+		InputID: "inp-burst-1",
+		Text:    "rapid delta check",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	events := readSSEEventsUntil(t, resp.Body, func(ev DeskUIEvent) bool {
+		return ev.Kind == DeskUIEventTurnEnd
+	})
+	if len(events) < 5 {
+		t.Fatalf("expected >=5 SSE events in turn, got %d", len(events))
+	}
+	if calls := whoisCalls.Load(); calls > 2 {
+		t.Errorf("whois called %d times across %d rapid SSE events; expected throttled <=2", calls, len(events))
+	}
+
+	// Deleting tap/secret revokes the active SSE stream immediately even within the whois throttle window.
+	if err := os.Remove(s.secretPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.Submit(context.Background(), DeskSubmitInput{
+		InputID: "inp-after-secret-delete",
+		Text:    "must not reach revoked client",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rest, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(rest), "must not reach revoked client") || strings.Contains(string(rest), "inp-after-secret-delete") {
+		t.Fatalf("SSE stream delivered event after tap/secret deletion: %q", string(rest))
+	}
+}
+
 func TestTapDeskSecurityHardAuthorityWall(t *testing.T) {
 	env := newFakeDeskDaemonEnv(t)
 	client, _ := startTestDeskDaemon(t, env.options())

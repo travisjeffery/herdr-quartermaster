@@ -59,6 +59,28 @@ func (s *tapServer) deskWorkerHost(ident tapIdentity) (string, bool) {
 	return "", false
 }
 
+func (s *tapServer) checkDeskPolicy(ident tapIdentity) (string, bool) {
+	tapCfg, err := s.currentTapConfig()
+	if err != nil {
+		s.logf("tap: load [tap] policy: %v", err)
+		return "approval taps policy unavailable", false
+	}
+	if !tapCfg.Enabled || len(tapCfg.Devices) == 0 {
+		return "approval taps are disabled", false
+	}
+	if !tapDeviceAllowed(tapCfg.Devices, ident.Device) {
+		return fmt.Sprintf("device %s is not allowed to tap", sanitizeDesktopLine(ident.Device, 64)), false
+	}
+	if err := s.checkTapSecret(); err != nil {
+		s.logf("tap: secret check failed: %v", err)
+		return "tap secret is unavailable or revoked", false
+	}
+	if host, isWorker := s.deskWorkerHost(ident); isWorker {
+		return fmt.Sprintf("device %s is worker host %q's tailnet node and is not allowed", sanitizeDesktopLine(ident.Device, 64), host), false
+	}
+	return "", true
+}
+
 // authenticateDesk layers live policy/secret revocation and defense-in-depth
 // runtime worker-host refusal directly on top of s.authenticate(r).
 func (s *tapServer) authenticateDesk(r *http.Request) (tapIdentity, string, bool) {
@@ -66,23 +88,8 @@ func (s *tapServer) authenticateDesk(r *http.Request) (tapIdentity, string, bool
 	if !ok {
 		return tapIdentity{}, reason, false
 	}
-	tapCfg, err := s.currentTapConfig()
-	if err != nil {
-		s.logf("tap: load [tap] policy: %v", err)
-		return tapIdentity{}, "approval taps policy unavailable", false
-	}
-	if !tapCfg.Enabled || len(tapCfg.Devices) == 0 {
-		return tapIdentity{}, "approval taps are disabled", false
-	}
-	if !tapDeviceAllowed(tapCfg.Devices, ident.Device) {
-		return tapIdentity{}, fmt.Sprintf("device %s is not allowed to tap", sanitizeDesktopLine(ident.Device, 64)), false
-	}
-	if err := s.checkTapSecret(); err != nil {
-		s.logf("tap: secret check failed: %v", err)
-		return tapIdentity{}, "tap secret is unavailable or revoked", false
-	}
-	if host, isWorker := s.deskWorkerHost(ident); isWorker {
-		return tapIdentity{}, fmt.Sprintf("device %s is worker host %q's tailnet node and is not allowed", sanitizeDesktopLine(ident.Device, 64), host), false
+	if reason, ok := s.checkDeskPolicy(ident); !ok {
+		return tapIdentity{}, reason, false
 	}
 	return ident, "", true
 }
@@ -107,19 +114,34 @@ func (s *tapServer) deskDialFn() func() (*DeskDaemonClient, bool) {
 	return DialDeskDaemon
 }
 
-func (s *tapServer) deskProjection(expectedDevice string) *DeskDaemonHTTPProjection {
+func (s *tapServer) deskProjection(expectedIdent tapIdentity) *DeskDaemonHTTPProjection {
+	interval := s.v1SSEInterval()
+	lastFullCheck := time.Now()
 	return &DeskDaemonHTTPProjection{
 		Dial: s.deskDialFn(),
 		AuthorizeTick: func(r *http.Request) bool {
+			// Always enforce live policy, secret, and worker-host checks on every
+			// SSE frame/heartbeat while throttling repeated tailscale whois/self
+			// probes during high-frequency token streaming.
+			if expectedIdent.Device != "" {
+				if reason, ok := s.checkDeskPolicy(expectedIdent); !ok {
+					s.journalRefusal("", reason)
+					return false
+				}
+				if time.Since(lastFullCheck) < interval {
+					return true
+				}
+			}
 			ident, reason, ok := s.authenticateDesk(r)
 			if !ok {
 				s.journalRefusal("", reason)
 				return false
 			}
-			if expectedDevice != "" && !strings.EqualFold(nodeShortName(ident.Device), nodeShortName(expectedDevice)) {
+			if expectedIdent.Device != "" && !strings.EqualFold(nodeShortName(ident.Device), nodeShortName(expectedIdent.Device)) {
 				s.journalRefusal("", "tapping device identity changed mid-stream")
 				return false
 			}
+			lastFullCheck = time.Now()
 			return true
 		},
 	}
@@ -179,7 +201,7 @@ func (s *tapServer) handleInboxDeskStatus(w http.ResponseWriter, r *http.Request
 		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "desk status is read-only (GET only)")
 		return
 	}
-	s.deskProjection(ident.Device).ServeStatus(w, r)
+	s.deskProjection(ident).ServeStatus(w, r)
 }
 
 func (s *tapServer) handleInboxDeskSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -192,7 +214,7 @@ func (s *tapServer) handleInboxDeskSnapshot(w http.ResponseWriter, r *http.Reque
 		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "desk snapshot is read-only (GET only)")
 		return
 	}
-	s.deskProjection(ident.Device).ServeSnapshot(w, r)
+	s.deskProjection(ident).ServeSnapshot(w, r)
 }
 
 func (s *tapServer) handleInboxDeskEvents(w http.ResponseWriter, r *http.Request) {
@@ -205,7 +227,7 @@ func (s *tapServer) handleInboxDeskEvents(w http.ResponseWriter, r *http.Request
 		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "desk events stream is read-only (GET only)")
 		return
 	}
-	s.deskProjection(ident.Device).ServeEventsSSE(w, r)
+	s.deskProjection(ident).ServeEventsSSE(w, r)
 }
 
 func (s *tapServer) handleInboxDeskInputs(w http.ResponseWriter, r *http.Request) {
@@ -218,7 +240,7 @@ func (s *tapServer) handleInboxDeskInputs(w http.ResponseWriter, r *http.Request
 		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "desk inputs inspection is read-only (GET only)")
 		return
 	}
-	s.deskProjection(ident.Device).ServeInputs(w, r)
+	s.deskProjection(ident).ServeInputs(w, r)
 }
 
 func (s *tapServer) handleInboxDeskMessages(w http.ResponseWriter, r *http.Request) {
@@ -235,7 +257,7 @@ func (s *tapServer) handleInboxDeskMessages(w http.ResponseWriter, r *http.Reque
 	if !s.requireSameOriginPost(w, r, "") {
 		return
 	}
-	s.deskProjection(ident.Device).ServeSubmit(w, r)
+	s.deskProjection(ident).ServeSubmit(w, r)
 }
 
 func (s *tapServer) handleInboxDeskRotate(w http.ResponseWriter, r *http.Request) {
@@ -252,7 +274,7 @@ func (s *tapServer) handleInboxDeskRotate(w http.ResponseWriter, r *http.Request
 	if !s.requireSameOriginPost(w, r, "") {
 		return
 	}
-	s.deskProjection(ident.Device).ServeRotate(w, r)
+	s.deskProjection(ident).ServeRotate(w, r)
 }
 
 func (s *tapServer) handleInboxDeskAck(w http.ResponseWriter, r *http.Request) {
@@ -269,7 +291,7 @@ func (s *tapServer) handleInboxDeskAck(w http.ResponseWriter, r *http.Request) {
 	if !s.requireSameOriginPost(w, r, "") {
 		return
 	}
-	s.deskProjection(ident.Device).ServeAck(w, r)
+	s.deskProjection(ident).ServeAck(w, r)
 }
 
 func (s *tapServer) handleInboxDeskReconcile(w http.ResponseWriter, r *http.Request) {
@@ -286,5 +308,5 @@ func (s *tapServer) handleInboxDeskReconcile(w http.ResponseWriter, r *http.Requ
 	if !s.requireSameOriginPost(w, r, "") {
 		return
 	}
-	s.deskProjection(ident.Device).ServeReconcile(w, r)
+	s.deskProjection(ident).ServeReconcile(w, r)
 }
