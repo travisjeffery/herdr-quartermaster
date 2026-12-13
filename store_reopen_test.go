@@ -27,7 +27,7 @@ func TestStoreReopenCLIUsageAndValidation(t *testing.T) {
 	if err := storeCmd(storeOpsEnv{Stdout: &out, Stderr: &bytes.Buffer{}}, []string{"reopen", "help"}); err != nil {
 		t.Fatalf("store reopen help: %v", err)
 	}
-	for _, want := range []string{"store reopen status", "record-frontier", "release [options] --barrier ID"} {
+	for _, want := range []string{"store reopen status", "record-frontier", "replay-witness", "release [options] --barrier ID", "--witness-dir DIR"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("usage lacks %q:\n%s", want, out.String())
 		}
@@ -38,6 +38,15 @@ func TestStoreReopenCLIUsageAndValidation(t *testing.T) {
 	}
 	if err := storeCmd(storeOpsEnv{Stdout: &out}, []string{"reopen", "bogus"}); err == nil || !strings.Contains(err.Error(), "unknown store reopen subcommand") {
 		t.Fatalf("unknown subcommand: %v", err)
+	}
+	if err := storeCmd(storeOpsEnv{Stdout: &out}, []string{"reopen", "replay-witness", "--witness-dir", "relative/dir"}); err == nil || !strings.Contains(err.Error(), "must be an absolute path") {
+		t.Fatalf("relative --witness-dir: %v", err)
+	}
+	for _, role := range []string{postgres.RoleApp, postgres.RoleWorker, postgres.RoleAuthority} {
+		err := storeCmd(storeOpsEnv{Stdout: &out}, []string{"reopen", "status", "--user", role})
+		if !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "refuses writer role") {
+			t.Fatalf("--user %s: err = %v, want store.ErrInvalidInput refusing writer role", role, err)
+		}
 	}
 	if err := storeCmd(storeOpsEnv{Stdout: &out}, []string{"reopen", "release"}); err == nil || !strings.Contains(err.Error(), "--barrier ID is required") {
 		t.Fatalf("release without --barrier: %v", err)
@@ -581,4 +590,323 @@ authority_witness_dir = %q
 		t.Fatalf("fenced maintenance verify opened %d writer sessions, want 0", writerSessions)
 	}
 	admBehind.Close()
+}
+
+// TestStoreReopenCLIReplayWitnessEndToEnd exercises `quartermaster store reopen
+// replay-witness` against a real logical dump restore into a fresh PostgreSQL
+// cluster (new system_identifier and anchor_oid) behind an independent witness:
+//   - Before replay: both `store witness verify` and `store reopen verify` refuse.
+//   - `store reopen replay-witness` replays the witnessed close inside the reopen
+//     maintenance transaction with 0 writer sessions, leaving the authority
+//     STOPPED with continuity_proved=true.
+//   - `store witness verify` (fenced read-only) recognizes proved continuity,
+//     `store reopen verify` passes both table parity and authority witness checks,
+//     and `release` reopens writers while keeping authority STOPPED until
+//     explicit `store witness release`.
+//   - An unreplayable logical restore (missing task row) refuses in
+//     `store reopen replay-witness` and keeps verify refused.
+func TestStoreReopenCLIReplayWitnessEndToEnd(t *testing.T) {
+	clearWitnessOperatorEnv(t)
+	closeRuntimeStores()
+	t.Cleanup(closeRuntimeStores)
+
+	const customLineage = "lin-reopen-replay-cli"
+	fx := newEphemeralStoreFixture(t)
+	opsEnv := storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	// Put the witness and store config dir (reopen-journal.jsonl) on an
+	// independent device from PGDATA so both witness and journal independence
+	// checks pass with zero overrides.
+	if err := os.MkdirAll(fx.paths.PGData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	witnessEnv := &authorityWitnessTestEnv{fx: fx, witnessDir: filepath.Join(fx.root, "wit")}
+	if !witnessEnv.useIndependentWitnessDir(t) {
+		t.Skip("second fixture filesystem unavailable for strict independent witness qualification")
+	}
+	if err := os.RemoveAll(fx.paths.PGData); err != nil {
+		t.Fatal(err)
+	}
+	prevAllowSame := authorityWitnessAllowSameDevice
+	authorityWitnessAllowSameDevice = false
+	t.Cleanup(func() { authorityWitnessAllowSameDevice = prevAllowSame })
+
+	indepConfigDir := filepath.Join(filepath.Dir(witnessEnv.witnessDir), "store-cfg")
+	fx.flags.configDir = indepConfigDir
+	fx.paths.ConfigDir = indepConfigDir
+
+	initRes, err := storeInit(opsEnv, fx.flags, false)
+	if err != nil {
+		t.Fatalf("storeInit: %v", err)
+	}
+	fx.startPG(t)
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cliFlags := []string{
+		"--data-dir", fx.flags.dataDir, "--pgdata", fx.paths.PGData,
+		"--config-dir", fx.flags.configDir, "--backup-dir", fx.flags.backupDir,
+		"--socket-dir", fx.flags.socketDir, "--database", fx.flags.database, "--port", strconv.Itoa(fx.flags.port),
+	}
+	c := &reopenCLIFixture{fx: fx, installs: initRes.InstallationID, osUser: u.Username, flags: cliFlags}
+	ctx := context.Background()
+	admin := c.admin(t)
+	if _, err := admin.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if _, err := admin.EnsureIdentity(ctx, initRes.InstallationID, customLineage); err != nil {
+		t.Fatalf("EnsureIdentity: %v", err)
+	}
+	admin.Close()
+
+	cfgDir := filepath.Join(fx.root, "qm-cfg")
+	repoDir := filepath.Join(fx.root, "repo")
+	for _, d := range []string{cfgDir, repoDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", fx.stateDir)
+	t.Setenv(storeBackendEnv, "")
+	t.Setenv(envNames(authorityWitnessDirSuffix)[0], "")
+	cfgBody := fmt.Sprintf(`repo = %q
+operator = "alice"
+
+[repos]
+app = %q
+
+[repo_prefixes]
+app = "rp"
+
+[store]
+backend = %q
+data_dir = %q
+pgdata = %q
+config_dir = %q
+backup_dir = %q
+socket_dir = %q
+database = %q
+port = %d
+authority_witness_dir = %q
+`, repoDir, repoDir, storeBackendPG, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir,
+		fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port, witnessEnv.witnessDir)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	witnessEnv.cfg = cfg
+
+	var wInit storeWitnessInitResult
+	if err := witnessEnv.runWitnessJSON(t, &wInit, "init", "--confirm-independent-volume", "--confirm-trusted-custody", "--by", "alice"); err != nil {
+		t.Fatalf("store witness init: %v", err)
+	}
+
+	t1 := witnessEnv.create(t, "closed before dump")
+	t2 := witnessEnv.create(t, "closed after dump via authority")
+	t3 := witnessEnv.create(t, "closed after witness release")
+	if err := witnessEnv.runtime(t).closeTaskAsAuthority(ctx, t1, "before dump", "alice", true); err != nil {
+		t.Fatalf("closeTaskAsAuthority %s: %v", t1, err)
+	}
+	dumpBehind, err := storeBackup(opsEnv, fx.flags, "behind-t2", c.osUser, false)
+	if err != nil {
+		t.Fatalf("backup behind t2: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if err := witnessEnv.runtime(t).closeTaskAsAuthority(ctx, t2, "after dump", "alice", true); err != nil {
+		t.Fatalf("closeTaskAsAuthority %s: %v", t2, err)
+	}
+
+	var srcBarrier postgres.Barrier
+	if err := c.runJSON(t, &srcBarrier, "fence", "--reason", "source frontier"); err != nil {
+		t.Fatalf("source fence: %v", err)
+	}
+	closeRuntimeStores()
+	var fr storeReopenFrontierResult
+	if err := c.runJSON(t, &fr, "record-frontier"); err != nil {
+		t.Fatalf("record-frontier: %v", err)
+	}
+	if fr.Frontier.AuthorityCommitPos != 3 {
+		t.Fatalf("recorded frontier authority_commit_pos = %d, want 3", fr.Frontier.AuthorityCommitPos)
+	}
+
+	restoreIntoFreshCluster := func(archivePath string) (*postgres.DB, postgres.Barrier) {
+		t.Helper()
+		fx.stopPG()
+		closeRuntimeStores()
+		if err := os.RemoveAll(fx.paths.PGData); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := storeInit(opsEnv, fx.flags, false); err != nil || res.InstallationID != initRes.InstallationID {
+			t.Fatalf("re-init: %+v %v", res, err)
+		}
+		fx.startPG(t)
+		adm := c.admin(t)
+		if err := adm.BootstrapRoles(ctx); err != nil {
+			t.Fatalf("bootstrap roles: %v", err)
+		}
+		if _, err := adm.Pool().Exec(ctx, `DROP SCHEMA IF EXISTS qm_views, qm_auth, qm_core CASCADE`); err != nil {
+			t.Fatal(err)
+		}
+		rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		if out, err := runPGCmd(rctx, nil, fx.bins.PGRestore, "-h", fx.paths.SocketDir, "-p", strconv.Itoa(fx.flags.port),
+			"-U", c.osUser, "-d", fx.paths.Database, "--exit-on-error", "--single-transaction", archivePath); err != nil {
+			t.Fatalf("pg_restore: %v\n%s", err, out)
+		}
+		var b postgres.Barrier
+		if err := c.runJSON(t, &b, "fence", "--reason", "fenced restore target"); err != nil {
+			t.Fatalf("fence restored target: %v", err)
+		}
+		return adm, b
+	}
+	assertNoWriters := func(adm *postgres.DB) {
+		t.Helper()
+		var n int
+		if err := adm.Pool().QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename IN ('qm_app', 'qm_worker', 'qm_authority')`).Scan(&n); err != nil {
+			t.Fatalf("query writer sessions: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("expected 0 writer sessions, found %d", n)
+		}
+	}
+
+	// Restore logical dump behind witness into a fresh cluster.
+	adm, dstBarrier := restoreIntoFreshCluster(dumpBehind.Archive)
+
+	// Before replay: reopen verify and fenced witness verify both refuse.
+	var reopenRep postgres.VerifyReport
+	if err := c.runJSON(t, &reopenRep, "verify"); err == nil || reopenRep.OK {
+		t.Fatalf("reopen verify before replay must refuse: %+v", reopenRep)
+	}
+	var wv storeWitnessVerifyResult
+	if err := witnessEnv.runWitnessJSON(t, &wv, "verify", "--by", "alice"); err == nil || wv.OK {
+		t.Fatalf("fenced witness verify before replay must refuse: %+v", wv)
+	}
+
+	// Replay witnessed authority commits via CLI on the maintenance path.
+	var replayRep postgres.AuthorityReplayReport
+	if err := c.runJSON(t, &replayRep, "replay-witness"); err != nil {
+		t.Fatalf("store reopen replay-witness: %v (%+v)", err, replayRep)
+	}
+	if !replayRep.OK || replayRep.FromCommitPos != 2 || replayRep.ToCommitPos != 3 || replayRep.ReplayedCommits != 1 ||
+		replayRep.Barrier != "stopped" || !replayRep.ContinuityProved || replayRep.FenceTermFloor != 1 {
+		t.Fatalf("unexpected CLI replay report: %+v", replayRep)
+	}
+	assertNoWriters(adm)
+
+	// Fenced witness status & verify now report proved continuity in STOPPED.
+	var wst storeWitnessStatusResult
+	if err := witnessEnv.runWitnessJSON(t, &wst, "status"); err != nil {
+		t.Fatalf("fenced witness status after replay: %v", err)
+	}
+	if wst.WritersAllowed || wst.Verified || !wst.Continuity.StorageContinuityProved || wst.Continuity.StorageCommitPos != 3 || wst.Continuity.WitnessFrontierPos != 3 {
+		t.Fatalf("unexpected fenced witness status after replay: %+v", wst)
+	}
+	if err := witnessEnv.runWitnessJSON(t, &wv, "verify", "--by", "alice"); err != nil {
+		t.Fatalf("fenced witness verify after replay: %v (%+v)", err, wv)
+	}
+	if !wv.OK || wv.Mode != "fenced_maintenance_readonly" || !wv.ContinuityProved || wv.AuthorityVerified || wv.WritersAllowed {
+		t.Fatalf("unexpected fenced witness verify after replay: %+v", wv)
+	}
+	// Early VerifyProvedAuthorityFrontier failure (missing witness dir) must
+	// still preserve the persisted STOPPED barrier in the error report.
+	var wvMissing storeWitnessVerifyResult
+	missingWitnessDir := filepath.Join(filepath.Dir(witnessEnv.witnessDir), "missing-witness-dir")
+	if err := witnessEnv.runWitnessJSON(t, &wvMissing, "verify", "--by", "alice", "--witness-dir", missingWitnessDir); err == nil {
+		t.Fatalf("fenced witness verify with missing dir unexpectedly succeeded: %+v", wvMissing)
+	}
+	if wvMissing.Mode != "fenced_maintenance_readonly" || wvMissing.Barrier != "stopped" {
+		t.Fatalf("missing-dir fenced witness verify must preserve STOPPED barrier: %+v", wvMissing)
+	}
+	assertNoWriters(adm)
+
+	// CLI reopen verify runs real verifyStoreReopenEvidence: authority witness
+	// and all table digests must now pass (only WAL archive coverage is absent
+	// because this fixture did not configure `store wal`).
+	var reopenRepAfter postgres.VerifyReport
+	_ = c.runJSON(t, &reopenRepAfter, "verify")
+	if len(reopenRepAfter.Tables) != 0 {
+		t.Fatalf("reopen verify after replay reported table mismatches: %+v (failures=%v)", reopenRepAfter.Tables, reopenRepAfter.Failures)
+	}
+	if strings.Contains(strings.Join(reopenRepAfter.Failures, "; "), "authority witness") {
+		t.Fatalf("reopen verify after replay still failed authority witness check: %v", reopenRepAfter.Failures)
+	}
+
+	// Complete verify + release through Reopener with real VerifyAuthorityFrontierForReopen
+	// and registered restore hooks (event_cursor_refusal + restore_floors).
+	journal, err := postgres.OpenReopenJournal(filepath.Join(fx.flags.configDir, storeReopenJournalName), fx.paths.PGData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := postgres.NewReopener(adm, postgres.ReopenOptions{
+		Journal:     journal,
+		Hooks:       registeredStoreReopenHooks(),
+		TapTokenTTL: tapTTL,
+		VerifyEvidence: func(ctx context.Context, tx pgx.Tx, in postgres.RestoreHookInput) error {
+			var pgdata string
+			if err := tx.QueryRow(ctx, `SELECT current_setting('data_directory')`).Scan(&pgdata); err != nil {
+				return err
+			}
+			if err := journal.CheckIndependent(pgdata); err != nil {
+				return err
+			}
+			_, err := postgres.VerifyAuthorityFrontierForReopen(ctx, tx, witnessEnv.witnessDir, in.Frontier)
+			return err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vrep, err := r.Verify(ctx); err != nil || !vrep.OK {
+		t.Fatalf("Reopener.Verify after CLI replay = (%+v, %v)", vrep, err)
+	}
+	if _, err := r.Release(ctx, dstBarrier.ID); err != nil {
+		t.Fatalf("Reopener.Release after CLI replay: %v", err)
+	}
+	adm.Close()
+
+	// Writers are back, but authority writes MUST stay STOPPED until explicit
+	// `store witness release`.
+	closeRuntimeStores()
+	if err := witnessEnv.close(t3); !errors.Is(err, errAuthorityStopped) {
+		t.Fatalf("close after reopen release before witness release err = %v, want errAuthorityStopped", err)
+	}
+	var wrel storeWitnessReleaseResult
+	if err := witnessEnv.runWitnessJSON(t, &wrel, "release", "--confirm-isolation", "--confirm-clock-config", "--confirm-indeterminate-owned", "--by", "alice"); err != nil {
+		t.Fatalf("store witness release: %v", err)
+	}
+	if wrel.FenceTerm != 2 || wrel.Barrier != "active" {
+		t.Fatalf("unexpected witness release result: %+v", wrel)
+	}
+	if err := witnessEnv.close(t3); err != nil {
+		t.Fatalf("close %s after witness release: %v", t3, err)
+	}
+
+	// Unreplayable logical restore via CLI: create and close a new task after
+	// taking a dump, restore the dump (missing the task row), and verify that
+	// `store reopen replay-witness` refuses cleanly and keeps verify refused.
+	dumpBeforeLost, err := storeBackup(opsEnv, fx.flags, "before-lost-task", c.osUser, false)
+	if err != nil {
+		t.Fatalf("backup before lost task: %v", err)
+	}
+	tLost := witnessEnv.create(t, "created and closed after dump")
+	if err := witnessEnv.runtime(t).closeTaskAsAuthority(ctx, tLost, "lost after dump", "alice", true); err != nil {
+		t.Fatalf("closeTaskAsAuthority %s: %v", tLost, err)
+	}
+	admLost, _ := restoreIntoFreshCluster(dumpBeforeLost.Archive)
+	var lostReplay postgres.AuthorityReplayReport
+	if err := c.runJSON(t, &lostReplay, "replay-witness"); err == nil || lostReplay.OK || lostReplay.Reason != "redo_replay_rejected_by_storage" {
+		t.Fatalf("unreplayable CLI replay-witness = (%+v, %v), want refused/redo_replay_rejected_by_storage", lostReplay, err)
+	}
+	assertNoWriters(admLost)
+	var reopenRepLost postgres.VerifyReport
+	if err := c.runJSON(t, &reopenRepLost, "verify"); err == nil || reopenRepLost.OK {
+		t.Fatalf("reopen verify after unreplayable replay must refuse: %+v", reopenRepLost)
+	}
+	admLost.Close()
 }
