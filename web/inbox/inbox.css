@@ -339,8 +339,10 @@ pre{margin:8px 0;padding:10px 12px;background:var(--surface-alt);border:1px soli
 .iac-u{background:var(--accent-bg);color:var(--accent)}
 .iac-r{background:var(--high-bg);color:var(--high)}
 .iac-d{background:var(--crit-bg);color:var(--crit)}
-.ev-links{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
-.ev-link{display:inline-flex;align-items:center;padding:4px 9px;border-radius:7px;border:1px solid var(--border);background:var(--surface);font-size:.81rem;font-weight:600}
+.ev-links{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px}
+.ev-link{display:inline-flex;align-items:center;padding:3px 9px;border-radius:7px;border:1px dashed var(--border);background:transparent;color:var(--accent);font-size:.8rem;font-weight:500}
+.ev-link:hover{border-style:solid;border-color:var(--accent);background:var(--surface);text-decoration:none}
+.ev-link-run{font-variant-numeric:tabular-nums}
 .opts{display:flex;flex-direction:column;gap:8px;margin-top:10px}
 .opt-btn{display:flex;flex-direction:column;align-items:flex-start;gap:3px;width:100%;min-height:46px;padding:10px 13px;border-radius:10px;border:1px solid var(--border);background:var(--surface-alt);color:var(--text);text-decoration:none}
 .opt-btn:hover{border-color:var(--accent);text-decoration:none}

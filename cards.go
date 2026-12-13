@@ -472,7 +472,7 @@ func formatCardEvidenceLine(ev *CardEvidence) string {
 	if ev.CostEstimate != "" {
 		parts = append(parts, "cost "+oneLine(ev.CostEstimate))
 	}
-	for _, u := range ev.RunURLs {
+	for _, u := range cleanRunURLs(ev.RunURLs) {
 		if u = oneLine(u); u != "" {
 			parts = append(parts, "run "+u)
 		}
@@ -579,6 +579,9 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 				return QuestionCard{}, "", errors.New("evidence.iac counts must not be negative")
 			}
 			cp.IAC = &iacCopy
+		}
+		if len(cp.RunURLs) > 0 {
+			cp.RunURLs = cleanRunURLs(cp.RunURLs)
 		}
 		for _, l := range cp.Links {
 			if strings.TrimSpace(l.Label) == "" || strings.TrimSpace(l.URL) == "" {
@@ -771,12 +774,18 @@ func appendMilestone(env cardEnv, bead string, in milestoneInput) (MilestoneReco
 	if !validMilestoneStatuses[status] {
 		return MilestoneRecord{}, fmt.Errorf("invalid milestone status %q (want info, ok, warn or blocked)", status)
 	}
+	var ev *MilestoneEvidence
 	if in.Evidence != nil {
-		for _, l := range in.Evidence.Links {
+		cp := *in.Evidence
+		if cp.RunURL != "" {
+			cp.RunURL = normalizeRunURL(cp.RunURL)
+		}
+		for _, l := range cp.Links {
 			if strings.TrimSpace(l.Label) == "" || strings.TrimSpace(l.URL) == "" {
 				return MilestoneRecord{}, errors.New("milestone evidence.links entries require label and url")
 			}
 		}
+		ev = &cp
 	}
 	now := env.clock().UTC()
 	rec := MilestoneRecord{
@@ -786,7 +795,7 @@ func appendMilestone(env cardEnv, bead string, in milestoneInput) (MilestoneReco
 		Phase:    phase,
 		Status:   status,
 		Summary:  summary,
-		Evidence: in.Evidence,
+		Evidence: ev,
 	}
 	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
 		return MilestoneRecord{}, rerr
