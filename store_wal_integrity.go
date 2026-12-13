@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -40,12 +41,109 @@ func storeBaseDevice(p storePaths, dir string) error {
 // point with pg_basebackup's independently verified streamed WAL, too.
 var errWALPending = errors.New("archiver has not confirmed this WAL file")
 
+type walFileIdentity struct {
+	dev     uint64
+	ino     uint64
+	size    int64
+	modTime int64
+	mode    os.FileMode
+}
+
+func walObjectIdentity(fi os.FileInfo) (walFileIdentity, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return walFileIdentity{}, false
+	}
+	return walFileIdentity{
+		dev:     uint64(st.Dev), //nolint:unconvert // Dev is int32 on darwin
+		ino:     uint64(st.Ino),
+		size:    fi.Size(),
+		modTime: fi.ModTime().UnixNano(),
+		mode:    fi.Mode(),
+	}, true
+}
+
+type walVerifiedObjectKey struct {
+	dirDev uint64
+	dirIno uint64
+	name   string
+	stored string
+	spec   string
+	synced bool
+}
+
+type walTargetCacheKey struct {
+	dirDev  uint64
+	dirIno  uint64
+	target  pgLSN
+	dumpTLI uint32
+	segSize int64
+}
+
+type walTargetSegRef struct {
+	segno  uint64
+	tli    uint32
+	stored string
+	id     walFileIdentity
+}
+
+type walTargetCacheEntry struct {
+	endSeg    uint64
+	last      uint64
+	straddled bool
+	segs      []walTargetSegRef
+}
+
+// walVerifyCache avoids re-reading, decompressing and fsyncing unchanged
+// archive objects across --wait polls. Entries are committed only after full
+// verification, file+directory fsync (when requested), and entry-identity
+// confirmation; every hit still re-stats the path and re-checks source .ready
+// markers fresh.
+type walVerifyCache struct {
+	objects    map[walVerifiedObjectKey]walFileIdentity
+	syncedDirs map[walFileIdentity]bool
+	targets    map[walTargetCacheKey]walTargetCacheEntry
+}
+
+func newWALVerifyCache() *walVerifyCache {
+	return &walVerifyCache{
+		objects:    make(map[walVerifiedObjectKey]walFileIdentity),
+		syncedDirs: make(map[walFileIdentity]bool),
+		targets:    make(map[walTargetCacheKey]walTargetCacheEntry),
+	}
+}
+
+func (c *walVerifyCache) lookupObject(key walVerifiedObjectKey) (walFileIdentity, bool) {
+	if id, ok := c.objects[key]; ok {
+		return id, true
+	}
+	if !key.synced {
+		key.synced = true
+		if id, ok := c.objects[key]; ok {
+			return id, true
+		}
+	}
+	return walFileIdentity{}, false
+}
+
+func walHistoryPathSpec(path []walTimeline) string {
+	var b strings.Builder
+	for i, t := range path {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d:%x:%x", t.TLI, uint64(t.Begin), uint64(t.End))
+	}
+	return b.String()
+}
+
 type walRangeCheck struct {
 	statusDir   string
 	sync        func(*os.File) error
 	device      uint64
 	streamedDir string
 	stop        pgLSN
+	cache       *walVerifyCache
 }
 
 func (a storeWALArchive) verifySegments(path []walTimeline, first, last uint64, size int64, system string, check walRangeCheck) error {
@@ -62,23 +160,56 @@ func (a storeWALArchive) verifySegments(path []walTimeline, first, last uint64, 
 	if err != nil {
 		return err
 	}
-	device := uint64(anchor.Sys().(*syscall.Stat_t).Dev)
+	dirID, haveDirID := walObjectIdentity(anchor)
+	device := uint64(anchor.Sys().(*syscall.Stat_t).Dev) //nolint:unconvert // Dev is int32 on darwin
 	if check.sync != nil && device != check.device {
 		return errors.New("WAL archive moved off the checked device")
 	}
+	useCache := check.cache != nil && check.streamedDir == "" && haveDirID
 	checked := make(map[string]os.FileInfo)
-	verify := func(name string, read func(io.Reader) error) error {
-		info, err := a.verifyObject(name, device, check.sync, read)
-		if err == nil {
-			checked[name] = info
+	fresh := make(map[walVerifiedObjectKey]walFileIdentity)
+	verify := func(name, spec string, read func(io.Reader) error) error {
+		stored := a.files[name]
+		if stored == "" {
+			return fmt.Errorf("missing archive file %s", name)
 		}
-		return err
+		var key walVerifiedObjectKey
+		if useCache {
+			key = walVerifiedObjectKey{
+				dirDev: dirID.dev,
+				dirIno: dirID.ino,
+				name:   name,
+				stored: stored,
+				spec:   spec,
+				synced: check.sync != nil,
+			}
+			if cachedID, ok := check.cache.lookupObject(key); ok {
+				if now, err := os.Lstat(filepath.Join(a.Dir, stored)); err == nil {
+					if nowID, ok := walObjectIdentity(now); ok && nowID == cachedID && now.Mode().IsRegular() && nowID.dev == device {
+						checked[name] = now
+						return nil
+					}
+				}
+			}
+		}
+		info, err := a.verifyObject(name, device, check.sync, read)
+		if err != nil {
+			return err
+		}
+		checked[name] = info
+		if useCache {
+			if fileID, ok := walObjectIdentity(info); ok {
+				fresh[key] = fileID
+			}
+		}
+		return nil
 	}
 	for i, t := range path {
 		if t.TLI == 1 {
 			continue
 		}
-		if err := verify(walHistoryFileName(t.TLI), func(r io.Reader) error {
+		spec := "hist:" + walHistoryPathSpec(path[:i+1])
+		if err := verify(walHistoryFileName(t.TLI), spec, func(r io.Reader) error {
 			raw, err := readWALHistoryText(r)
 			if err != nil {
 				return err
@@ -105,15 +236,18 @@ func (a storeWALArchive) verifySegments(path []walTimeline, first, last uint64, 
 				pageTLI = t.TLI
 			}
 		}
-		if err := verify(name, func(r io.Reader) error {
+		spec := fmt.Sprintf("seg:%d:%d:%x:%d", id, pageTLI, uint64(start), size)
+		if err := verify(name, spec, func(r io.Reader) error {
 			return verifyStoreWALSegment(r, name, id, pageTLI, start, size, check)
 		}); err != nil {
 			return err
 		}
 	}
 	if check.sync != nil {
-		if err := check.sync(dir); err != nil {
-			return fmt.Errorf("fsync verified archive directory: %w", err)
+		if len(fresh) > 0 || !useCache || !check.cache.syncedDirs[dirID] {
+			if err := check.sync(dir); err != nil {
+				return fmt.Errorf("fsync verified archive directory: %w", err)
+			}
 		}
 	}
 	if err := sameArchiveEntry(a.Dir, anchor); err != nil {
@@ -123,6 +257,14 @@ func (a storeWALArchive) verifySegments(path []walTimeline, first, last uint64, 
 	for name, info := range checked {
 		if err := sameArchiveEntry(filepath.Join(a.Dir, a.files[name]), info); err != nil {
 			return err
+		}
+	}
+	if useCache {
+		for k, v := range fresh {
+			check.cache.objects[k] = v
+		}
+		if check.sync != nil {
+			check.cache.syncedDirs[dirID] = true
 		}
 	}
 	if check.statusDir != "" {
@@ -253,4 +395,344 @@ func (a storeWALArchive) hasLaterSegment(path []walTimeline, last uint64, size i
 		}
 	}
 	return false
+}
+
+// resolveExactWALTarget checks via pg_waldump that a complete WAL record with
+// ReadRecPtr >= target ends within the contiguous archived segments through
+// last. PostgreSQL's inclusive recovery_target_lsn stops only after replaying
+// such a record; if it straddles past segment last into an unarchived segment
+// (or target sits past an XLOG_SWITCH), straddled is true and the returned
+// segment number is last+1. If the record straddles into an already-archived
+// continuation segment, the returned segment number advances to that segment so
+// recover verification and qm-required-wal include it too.
+func (a storeWALArchive) resolveExactWALTarget(ctx context.Context, walDumpBin string, path []walTimeline, target pgLSN, last uint64, segSize int64, cache *walVerifyCache) (uint64, bool, error) {
+	minSeg := walSegNo(target, segSize)
+	if last < minSeg {
+		return minSeg, false, nil
+	}
+	if walDumpBin == "" {
+		return 0, false, errors.New("pg_waldump is required to verify exact target WAL coverage")
+	}
+	dir, err := os.OpenFile(a.Dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return 0, false, err
+	}
+	anchor, err := dir.Stat()
+	_ = dir.Close()
+	if err != nil {
+		return 0, false, err
+	}
+	dirID, haveDirID := walObjectIdentity(anchor)
+	dumpTLI := walTimelineForSegment(path, minSeg, segSize)
+
+	var cacheKey walTargetCacheKey
+	if cache != nil && haveDirID {
+		cacheKey = walTargetCacheKey{
+			dirDev:  dirID.dev,
+			dirIno:  dirID.ino,
+			target:  target,
+			dumpTLI: dumpTLI,
+			segSize: segSize,
+		}
+		if entry, ok := cache.targets[cacheKey]; ok && a.targetCacheEntryValid(path, segSize, last, entry) {
+			return entry.endSeg, entry.straddled, nil
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "qm-waldump-*")
+	if err != nil {
+		return 0, false, fmt.Errorf("prepare WAL target inspection dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	var refs []walTargetSegRef
+	staged := make(map[uint64]string)
+	stage := func(n uint64) (bool, error) {
+		segTLI := walTimelineForSegment(path, n, segSize)
+		archName := walSegmentName(segTLI, n, segSize)
+		stored := a.files[archName]
+		if stored == "" {
+			return false, fmt.Errorf("missing archive file %s", archName)
+		}
+		dst := filepath.Join(tmpDir, walSegmentName(dumpTLI, n, segSize))
+		fileID, contFirst, err := stageWALSegmentForDump(filepath.Join(a.Dir, stored), dst, dirID.dev, segSize)
+		if err != nil {
+			return false, fmt.Errorf("%s: %w", archName, err)
+		}
+		refs = append(refs, walTargetSegRef{segno: n, tli: segTLI, stored: stored, id: fileID})
+		staged[n] = dst
+		return contFirst, nil
+	}
+
+	if _, err := stage(minSeg); err != nil {
+		return 0, false, err
+	}
+	stagedEnd := minSeg
+	lastContFirst := false
+	for {
+		endLSN := walSegStart(stagedEnd+1, segSize)
+		stdout, stderr, runErr := runPGCmdSplit(ctx, []string{"LC_ALL=C"}, "", walDumpBin,
+			"--path", tmpDir,
+			"--timeline", strconv.FormatUint(uint64(dumpTLI), 10),
+			"--start", target.String(),
+			"--end", endLSN.String(),
+			"--limit", "1",
+			"--stats",
+		)
+		if runErr == nil {
+			recStart, recEnd, found, perr := parsePGWALDumpStatsRange(stdout)
+			if perr != nil {
+				return 0, false, perr
+			}
+			if found {
+				if recStart < target || recEnd <= recStart || recEnd > endLSN {
+					return 0, false, fmt.Errorf("pg_waldump returned out-of-range record %s..%s for target %s (limit %s)", recStart, recEnd, target, endLSN)
+				}
+				endSeg := max(minSeg, walSegNo(recEnd-1, segSize))
+				if endSeg > stagedEnd {
+					return 0, false, fmt.Errorf("pg_waldump record end %s exceeds staged segment %d", recEnd, stagedEnd)
+				}
+				if cache != nil && haveDirID {
+					used := int(endSeg-minSeg) + 1
+					cache.targets[cacheKey] = walTargetCacheEntry{
+						endSeg:    endSeg,
+						last:      last,
+						straddled: false,
+						segs:      slices.Clone(refs[:used]),
+					}
+				}
+				return endSeg, false, nil
+			}
+		} else {
+			if strings.Contains(stderr, "error in WAL record") {
+				return 0, false, fmt.Errorf("WAL record verification at %s failed: %s", target, strings.TrimSpace(stderr))
+			}
+			if !strings.Contains(stderr, "could not find a valid record after") {
+				return 0, false, fmt.Errorf("pg_waldump at %s failed: %v: %s", target, runErr, strings.TrimSpace(stderr))
+			}
+		}
+
+		if stagedEnd < last {
+			contFirst, serr := stage(stagedEnd + 1)
+			if serr != nil {
+				return 0, false, serr
+			}
+			if stagedEnd > minSeg && !contFirst {
+				return 0, false, fmt.Errorf("no valid WAL record at or after %s within %s..%s: %s",
+					target,
+					walSegmentName(walTimelineForSegment(path, minSeg, segSize), minSeg, segSize),
+					walSegmentName(walTimelineForSegment(path, stagedEnd, segSize), stagedEnd, segSize),
+					strings.TrimSpace(stderr))
+			}
+			lastContFirst = contFirst
+			stagedEnd++
+			continue
+		}
+
+		if err := checkWALStraddlePlausible(staged[minSeg], staged[stagedEnd], target, minSeg, stagedEnd, lastContFirst, segSize); err != nil {
+			return 0, false, fmt.Errorf("WAL record verification at %s failed: %w", target, err)
+		}
+		if cache != nil && haveDirID {
+			cache.targets[cacheKey] = walTargetCacheEntry{
+				endSeg:    last + 1,
+				last:      last,
+				straddled: true,
+				segs:      slices.Clone(refs),
+			}
+		}
+		return last + 1, true, nil
+	}
+}
+
+func (a storeWALArchive) targetCacheEntryValid(path []walTimeline, segSize int64, last uint64, entry walTargetCacheEntry) bool {
+	if entry.straddled {
+		if entry.last != last {
+			return false
+		}
+	} else if entry.endSeg > last {
+		return false
+	}
+	for _, ref := range entry.segs {
+		if walTimelineForSegment(path, ref.segno, segSize) != ref.tli {
+			return false
+		}
+		name := walSegmentName(ref.tli, ref.segno, segSize)
+		if a.files[name] != ref.stored {
+			return false
+		}
+		fi, err := os.Lstat(filepath.Join(a.Dir, ref.stored))
+		if err != nil {
+			return false
+		}
+		id, ok := walObjectIdentity(fi)
+		if !ok || id != ref.id || !fi.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
+}
+
+func stageWALSegmentForDump(srcPath, dstPath string, device uint64, segSize int64) (walFileIdentity, bool, error) {
+	f, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return walFileIdentity{}, false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return walFileIdentity{}, false, err
+	}
+	fileID, ok := walObjectIdentity(fi)
+	if !ok || !fi.Mode().IsRegular() || fileID.dev != device {
+		return walFileIdentity{}, false, errors.New("archive entry is not a regular file on the archive device")
+	}
+	var r io.Reader = f
+	if strings.HasSuffix(srcPath, ".gz") {
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return walFileIdentity{}, false, err
+		}
+		defer gz.Close()
+		r = gz
+	}
+	var hdr [40]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return walFileIdentity{}, false, err
+	}
+	contFirst := binary.NativeEndian.Uint16(hdr[2:4])&1 != 0 // XLP_FIRST_IS_CONTRECORD
+	out, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return walFileIdentity{}, false, err
+	}
+	if _, err := out.Write(hdr[:]); err != nil {
+		_ = out.Close()
+		return walFileIdentity{}, false, err
+	}
+	n, err := io.Copy(out, io.LimitReader(r, segSize-int64(len(hdr))+1))
+	closeErr := out.Close()
+	if err != nil {
+		return walFileIdentity{}, false, err
+	}
+	if closeErr != nil {
+		return walFileIdentity{}, false, closeErr
+	}
+	if n+int64(len(hdr)) != segSize {
+		return walFileIdentity{}, false, fmt.Errorf("incorrect WAL length (expected %d bytes)", segSize)
+	}
+	if err := sameArchiveEntry(srcPath, fi); err != nil {
+		return walFileIdentity{}, false, err
+	}
+	return fileID, contFirst, nil
+}
+
+// checkWALStraddlePlausible distinguishes a genuine segment-end straddle or
+// post-XLOG_SWITCH tail from a corrupted WAL record or page header.
+func checkWALStraddlePlausible(minSegPath, lastSegPath string, target pgLSN, minSeg, lastSeg uint64, lastContFirst bool, segSize int64) error {
+	readPageHeader := func(segPath string, off uint64) (magic, info uint16, addr uint64, blckSz uint64, err error) {
+		f, err := os.Open(segPath)
+		if err != nil {
+			return 0, 0, 0, 0, err
+		}
+		defer f.Close()
+		var longHdr [40]byte
+		if _, err := io.ReadFull(f, longHdr[:]); err != nil {
+			return 0, 0, 0, 0, err
+		}
+		blckSz = uint64(binary.NativeEndian.Uint32(longHdr[36:40]))
+		if blckSz < 4096 || blckSz > 65536 || blckSz&(blckSz-1) != 0 || blckSz > uint64(segSize) {
+			return 0, 0, 0, 0, fmt.Errorf("invalid WAL block size %d in segment header", blckSz)
+		}
+		if _, err := f.Seek(int64(off), io.SeekStart); err != nil {
+			return 0, 0, 0, 0, err
+		}
+		var ph [24]byte
+		if _, err := io.ReadFull(f, ph[:]); err != nil {
+			return 0, 0, 0, 0, err
+		}
+		return binary.NativeEndian.Uint16(ph[0:2]),
+			binary.NativeEndian.Uint16(ph[2:4]),
+			binary.NativeEndian.Uint64(ph[8:16]),
+			blckSz, nil
+	}
+
+	_, _, _, blckSz, err := readPageHeader(minSegPath, 0)
+	if err != nil {
+		return err
+	}
+	pageOff := (uint64(target) % uint64(segSize)) &^ (blckSz - 1)
+	magic, _, pageAddr, _, err := readPageHeader(minSegPath, pageOff)
+	if err != nil {
+		return err
+	}
+	wantAddr := uint64(target) &^ (blckSz - 1)
+	if pageAddr != wantAddr && !(magic == 0 && pageAddr == 0) {
+		return fmt.Errorf("corrupt WAL page header at %s (pageaddr %s, want %s)", pgLSN(wantAddr), pgLSN(pageAddr), pgLSN(wantAddr))
+	}
+
+	lastPageOff := uint64(segSize) - blckSz
+	lastPageAddr := uint64(walSegStart(lastSeg+1, segSize)) - blckSz
+	_, tailInfo, tailAddr, _, err := readPageHeader(lastSegPath, lastPageOff)
+	if err != nil {
+		return err
+	}
+	// If we already staged continuation segment(s) past minSeg and still could
+	// not decode a record, a straddle past lastSeg is only possible when a
+	// multi-segment record fills lastSeg through its final continuation page.
+	if lastSeg > minSeg {
+		if tailAddr == lastPageAddr && tailInfo&1 != 0 && (lastContFirst || (magic == 0 && pageAddr == 0)) {
+			return nil
+		}
+		return fmt.Errorf("no valid WAL record at or after %s before end of archive", target)
+	}
+	// Single segment (lastSeg == minSeg): plausible when target sits in a
+	// zeroed post-XLOG_SWITCH tail, on the final page, when a multi-page record
+	// reaches the final page as a continuation, or when XLOG_SWITCH ended on
+	// target's page leaving the following page zeroed.
+	if (magic == 0 && pageAddr == 0) || pageOff == lastPageOff {
+		return nil
+	}
+	if tailAddr == lastPageAddr && tailInfo&1 != 0 {
+		return nil
+	}
+	nextMagic, _, nextAddr, _, err := readPageHeader(minSegPath, pageOff+blckSz)
+	if err != nil {
+		return err
+	}
+	if nextMagic == 0 && nextAddr == 0 {
+		return nil
+	}
+	return fmt.Errorf("no valid WAL record at or after %s in %s", target, filepath.Base(minSegPath))
+}
+
+// parsePGWALDumpStatsRange parses the summary line from `pg_waldump --stats`.
+// An empty stdout means pg_waldump reached --end before completing a record.
+func parsePGWALDumpStatsRange(stdout string) (start, end pgLSN, found bool, err error) {
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed == "" {
+		return 0, 0, false, nil
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "WAL statistics between ")
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSuffix(rest, ":")
+		left, right, ok := strings.Cut(rest, " and ")
+		if !ok {
+			return 0, 0, false, fmt.Errorf("malformed pg_waldump stats header %q", line)
+		}
+		start, err = parsePGLSN(left)
+		if err != nil {
+			return 0, 0, false, fmt.Errorf("parse pg_waldump start LSN: %w", err)
+		}
+		end, err = parsePGLSN(right)
+		if err != nil {
+			return 0, 0, false, fmt.Errorf("parse pg_waldump end LSN: %w", err)
+		}
+		if start == 0 || end <= start {
+			return 0, 0, false, fmt.Errorf("invalid pg_waldump record span %s..%s", start, end)
+		}
+		return start, end, true, nil
+	}
+	return 0, 0, false, fmt.Errorf("unexpected pg_waldump --stats output: %q", trimmed)
 }

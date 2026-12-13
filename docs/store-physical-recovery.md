@@ -67,16 +67,21 @@ In `quartermaster-store-wal-status/v1`, compare `installation_id`,
 `system_identifier`, `timeline` and `base_backup` with the intended source.
 Require `ok`, `media_loss_protected`, an empty `failure_domain_override`, and
 `ack.covered` for **that exact `ack.lsn`**. The command checks the physical
-backup, verifies the contiguous WAL files' lengths and cluster/position headers
-and reads compressed segments through their CRCs. It fsyncs the verified files
-and their directory, then checks the source for still-pending `.ready` markers
-for those files. It selects a base consistent at or before the ACK. The
-archived end is **exclusive**: exact coverage requires
-`base_backup.stop_lsn <= ack.lsn < archived_lsn` on the target history.
-`flushed_lsn` is sampled on the primary.
-`ack.uncovered` reports the missing interval. `--ack-current` samples the
-current flush LSN, not an independent acknowledgement. `--switch` asks PG to
-complete the current segment; it does not itself guarantee archival.
+backup, verifies the contiguous WAL files' lengths and cluster/position headers,
+reads compressed segments through their CRCs, and checks with `pg_waldump` that
+a complete WAL record at or after `ack.lsn` finishes inside the archived
+segments (a record straddling into an unarchived next segment is refused). It
+fsyncs the verified files and their directory, then checks the source for
+still-pending `.ready` markers for those files. Under `--wait`, already-verified
+and synced objects are reused across polls only while their directory and file
+identities (device, inode, size, mtime and mode) remain unchanged, and `.ready`
+markers are always re-checked fresh. It selects a base consistent at or before
+the ACK. The archived end is **exclusive**: exact coverage requires
+`base_backup.stop_lsn <= ack.lsn < archived_lsn` on the target history, plus any
+continuation segment spanned by the target record. `flushed_lsn` is sampled on
+the primary. `ack.uncovered` reports the missing interval. `--ack-current`
+samples the current flush LSN, not an independent acknowledgement. `--switch`
+asks PG to complete the current segment; it does not itself guarantee archival.
 
 ## Rehearse or restore
 
@@ -96,8 +101,10 @@ quartermaster store recover --base ID --target-timeline N --target-lsn X/Y
 Both commands verify the PostgreSQL base backup and required archive range
 before copying. `--drill` starts an isolated copy with archiving off, checks the
 promoted timeline's switch point and database identity, then stops and waits for
-the foreground postmaster. An unconfirmed or abnormal shutdown fails the drill
-and leaves the private drill directory in place for inspection. The
+the foreground postmaster with `SIGINT` (fast shutdown), escalating to `SIGQUIT`
+(immediate shutdown) if the fast-shutdown window expires. An escalated,
+unconfirmed or abnormal shutdown fails the drill and leaves the private drill
+directory in place for inspection. The
 second command stages a fresh PGDATA with `recovery.signal` and configures
 `restore_command`, `recovery_target_lsn`, inclusive recovery, the verified
 numeric timeline and promotion. It **does not start the server**. If configuration
@@ -111,12 +118,28 @@ plain `<archive>/%f` to `%p`. It distinguishes an ordinary end of archive (exit
 fatal to recovery). It consults `qm-required-wal` in the prepared PGDATA.
 `--target-latest` means the end of available WAL on the chosen branch. A known
 gap is an error. Latest-timeline selection refuses when surviving higher-timeline
-WAL cannot be linked by complete history files, or when histories fork; an
-explicit `--target-timeline N` can still select a known parent. A missing
+WAL cannot be linked by complete history files, or when competing branches both
+descend from the selected base backup. Abandoned branches from a prior PITR
+whose complete history files prove they forked before the selected base backup
+(or off a different lineage) do not block `latest`. When competing descendants
+exist from an older base backup, pass `--target-timeline N` explicitly to choose
+the intended branch:
+
+```sh
+quartermaster store recover --base ID --target-timeline N --target-latest
+```
+
+Taking a fresh `store basebackup` on the promoted timeline after recovery also
+avoids competing-branch ambiguity on later `--target-latest` runs. A missing
 **tail** with no remaining evidence cannot be inferred from a directory
 listing. Latest is not a substitute for comparing against an independent end
-state. An exact LSN target on a segment boundary can require the next segment
-for PostgreSQL to reach the target; do not round the target down to make it pass.
+state. An exact LSN target on a segment boundary, or whose target WAL record
+straddles into the next segment, requires that continuation segment for
+PostgreSQL to reach the inclusive target (both `store wal status` and
+`store recover --target-lsn` check this with `pg_waldump` and include any
+continuation segment in `qm-required-wal`); do not round the target down to make
+it pass—archive the next segment or use `--target-latest` to recover everything
+currently archived.
 
 After startup, verify recovery completed, the switch point reached the intended
 target, and the database matches the independent acknowledged state. Keep
