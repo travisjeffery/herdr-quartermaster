@@ -1020,6 +1020,9 @@ func TestStoreBackupRetentionPruning(t *testing.T) {
 			if err := os.WriteFile(p+".sha256", []byte("sha"), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.WriteFile(backupParityManifestPath(p), []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
@@ -1038,22 +1041,22 @@ func TestStoreBackupRetentionPruning(t *testing.T) {
 
 	// Newest 7 days must all be kept.
 	for i := 0; i < 7; i++ {
-		if !exists(regular[i]) || !exists(regular[i]+".sha256") {
-			t.Errorf("daily backup %d (%s) should be kept", i, regular[i])
+		if !exists(regular[i]) || !exists(regular[i]+".sha256") || !exists(backupParityManifestPath(regular[i])) {
+			t.Errorf("daily backup %d (%s) should be kept with .sha256 and .parity.json", i, regular[i])
 		}
 	}
-	// Earlier same-day duplicate on day 0 must be pruned along with its .sha256.
-	if exists(sameDayOlder) || exists(sameDayOlder+".sha256") {
+	// Earlier same-day duplicate on day 0 must be pruned along with its .sha256 and .parity.json.
+	if exists(sameDayOlder) || exists(sameDayOlder+".sha256") || exists(backupParityManifestPath(sameDayOlder)) {
 		t.Errorf("same-day older archive %s should have been pruned", sameDayOlder)
 	}
 	// Last 3 pre-* backups kept; 4th & 5th pruned.
 	for i := 0; i < 3; i++ {
-		if !exists(preMigs[i]) {
+		if !exists(preMigs[i]) || !exists(backupParityManifestPath(preMigs[i])) {
 			t.Errorf("pre-migration backup %s should be kept", preMigs[i])
 		}
 	}
 	for i := 3; i < len(preMigs); i++ {
-		if exists(preMigs[i]) || exists(preMigs[i]+".sha256") {
+		if exists(preMigs[i]) || exists(preMigs[i]+".sha256") || exists(backupParityManifestPath(preMigs[i])) {
 			t.Errorf("old pre-migration backup %s should be pruned", preMigs[i])
 		}
 	}
@@ -1738,6 +1741,12 @@ GRANT SELECT ON ALL SEQUENCES IN SCHEMA qm_core, qm_auth TO qm_backup;
 	if err := checkStorePrivateFile(bakRes.SHA256File, os.Getuid()); err != nil {
 		t.Errorf("backup sha256 permissions: %v", err)
 	}
+	if err := checkStorePrivateFile(bakRes.ParityManifestFile, os.Getuid()); err != nil {
+		t.Errorf("backup parity manifest permissions: %v", err)
+	}
+	if bakRes.ParityTables != 6 || bakRes.ParityRows != 8 || bakRes.ParityTablesSHA256 == "" {
+		t.Errorf("unexpected backup parity stats: tables=%d rows=%d sha256=%q", bakRes.ParityTables, bakRes.ParityRows, bakRes.ParityTablesSHA256)
+	}
 	if entries, err := os.ReadDir(fx.paths.BackupDir); err == nil {
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), ".") {
@@ -1767,6 +1776,9 @@ GRANT SELECT ON ALL SEQUENCES IN SCHEMA qm_core, qm_auth TO qm_backup;
 	}
 	if rvRes.ViewsChecked != 1 {
 		t.Errorf("views_checked = %d, want 1", rvRes.ViewsChecked)
+	}
+	if rvRes.ParityTablesChecked != 6 || rvRes.ParityRowsChecked != 8 {
+		t.Errorf("restore-verify parity stats = %d tables/%d rows, want 6/8", rvRes.ParityTablesChecked, rvRes.ParityRowsChecked)
 	}
 	sh, err = loadSourceHealth()
 	if err != nil || sh.Sources[SourcePGRestoreVerify].State != SourceStateHealthy {

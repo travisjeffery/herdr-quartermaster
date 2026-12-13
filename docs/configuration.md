@@ -316,7 +316,7 @@ Quartermaster supports two persistence backends controlled by `[store] backend` 
 - **`"legacy"` (default):** Uses `.beads/` (Dolt) plus state-dir JSON/JSONL files. When `[store]` is omitted or `backend = "legacy"`, Quartermaster opens zero PostgreSQL connections, creates zero Postgres files or directories, and writes zero Postgres state.
 - **`"postgres"` (opt-in):** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, autonomy dial/leases/breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, distillation, friction, tap replay nonces, and single-authority `ApplyWait` governance through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed rather than silently falling back to legacy files.
 
-Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`, `authority_witness_dir`) let non-default or test clusters live outside the standard XDG paths (`~/.local/share/quartermaster/pg` by default) and configure the rollback-independent authority witness directory (overridden by `QUARTERMASTER_AUTHORITY_WITNESS_DIR`, and on `store witness` by `--witness-dir`; see [docs/store-authority-witness.md](store-authority-witness.md)). Daemon, CLI, and `quartermaster query` commands inherit these `[store]` overrides from `config.toml`; lifecycle subcommands (`store init|doctor|backup|restore-verify|import|export-legacy|rollback-check|reopen|witness`) resolve cluster paths from the standard XDG paths unless passed explicit `--data-dir` / `--pgdata` / `--socket-dir` / `--database` / `--port` flags, while `store reopen` and `store witness` inherit `[store] authority_witness_dir` when no environment or flag override is set. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
+Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`, `authority_witness_dir`) let non-default or test clusters live outside the standard XDG paths (`~/.local/share/quartermaster/pg` by default) and configure the rollback-independent authority witness directory (overridden by `QUARTERMASTER_AUTHORITY_WITNESS_DIR`, and on `store witness` by `--witness-dir`; see [docs/store-authority-witness.md](store-authority-witness.md)). Daemon, CLI, and `quartermaster query` commands inherit these `[store]` overrides from `config.toml`; lifecycle subcommands (`store init|doctor|backup|restore|restore-verify|import|export-legacy|rollback-check|reopen|witness`) resolve cluster paths from the standard XDG paths unless passed explicit `--data-dir` / `--pgdata` / `--socket-dir` / `--database` / `--port` flags, while `store reopen` and `store witness` inherit `[store] authority_witness_dir` when no environment or flag override is set. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
 
 All safety and authority gates remain unchanged across backends: the 0–9 autonomy dial, `gate plan`, `answer --expect`, `CRITICAL:`/`RUN:`/`AUTO:` markers, `waitauthority` invariants, completion-time read-only verifier, autoresearch SHA-256 manifests, and database-enforced guarded closes (`quartermaster close` commits a `qm_auth.close_proofs` row as `qm_authority`, while `quartermaster task update --status closed` and `bd close` through `shims/bd` fail closed).
 
@@ -359,12 +359,19 @@ Cutover is strictly non-destructive: `.beads/` and legacy state-dir JSON/JSONL f
    quartermaster store import
    quartermaster store import --verify-only
    ```
-5. **Flip the backend** in `~/.config/quartermaster/config.toml`:
+5. **Take an on-demand quiesced pre-flip restore point and prove row-level parity (required before flipping):**
+   While writers are still stopped, capture a baseline logical backup and verify it end-to-end before flipping `backend`:
+   ```bash
+   quartermaster store backup --tag pre-cutover
+   quartermaster store restore-verify --file <archive-path-from-backup>
+   ```
+   Do **not** edit `config.toml` until both commands exit `0`. `store backup` writes `<archive>.dump`, `<archive>.dump.sha256`, and a backup-time row-parity manifest (`<archive>.dump.parity.json`) from the exact same `REPEATABLE READ READ ONLY` MVCC snapshot (`pg_export_snapshot()` + `pg_dump --snapshot=...`). `store restore-verify` restores that archive into an isolated throwaway cluster and proves SHA-256 integrity, schema head, FK/CHECK constraints, `qm_auth.commits` hash chain, `qm_views.*` read-only execution, and exact per-table row counts and canonical content digests across all `qm_core` and `qm_auth` tables. Confirm local signing and cursor keys (`<state>/tap/secret`, `<state>/events/cursor.key`) remain outside `PGDATA` (never included in the dump), and when WAL archiving is configured, also take a baseline `quartermaster store basebackup`. This pins an **RPO = 0** full-fidelity PostgreSQL restore point at the cutover boundary (see [docs/store-live-restore.md](store-live-restore.md)).
+6. **Flip the backend** in `~/.config/quartermaster/config.toml`:
    ```toml
    [store]
    backend = "postgres"
    ```
-6. **Restart services and smoke-check:**
+7. **Restart services and smoke-check:**
    ```bash
    quartermaster ticker start
    quartermaster store doctor
@@ -375,7 +382,7 @@ Cutover is strictly non-destructive: `.beads/` and legacy state-dir JSON/JSONL f
 
 ### Rollback runbook (`postgres` → `legacy`)
 
-Prefer fixing forward on PostgreSQL or restoring a PostgreSQL backup whenever the cluster is healthy. Rolling back to `legacy` after PostgreSQL-era writes is **lossy by design**: `store export-legacy` exports only task, note, label, dependency, and memory additions, while every operational and authority table written in PostgreSQL reverts to pre-cutover state.
+Prefer fixing forward on PostgreSQL or restoring a PostgreSQL backup (see [docs/store-live-restore.md](store-live-restore.md)) whenever the cluster is healthy. Rolling back to `legacy` after PostgreSQL-era writes is **lossy by design**: `store export-legacy` exports only task, note, label, dependency, and memory additions, while every operational and authority table written in PostgreSQL reverts to pre-cutover state.
 
 1. **Stop services** (`quartermaster ticker stop`, the approval tap server, and any headless services or active workers). Keep the tap server down for at least 15 minutes after the last PostgreSQL write so every spent tap nonce expires past its 15-minute TTL.
 2. **Run the fail-closed rollback preflight** (strictly read-only; reads PostgreSQL in a `REPEATABLE READ READ ONLY` transaction and compares against `.beads/` and the legacy state directory without mutating either side):
@@ -521,4 +528,5 @@ infra = ["aws"]
 - Declarative watches (`[watches]`): [docs/watches.md](watches.md)
 - Standing scheduled missions (`[schedules.<name>]`): [docs/schedules.md](schedules.md)
 - Closed-loop post-mortem distillation (`[distill]`): [docs/distill.md](distill.md)
+- PostgreSQL live restore & backup row-parity verification (`[store]`): [docs/store-live-restore.md](store-live-restore.md)
 - Agent backends: [docs/agents.md](agents.md), [docs/pi.md](pi.md), [docs/agy.md](agy.md)
