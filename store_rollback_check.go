@@ -456,7 +456,7 @@ func resolveLegacyBeadsPrefixForRollback(ctx context.Context, e storeOpsEnv, bea
 	}
 
 	// First try structured JSON via `bd --readonly info --json`.
-	infoOut, infoErr := runReadOnlyBDForRollback(ctx, bdBin, beadsDir, "info", "--json")
+	infoOut, infoErr := runReadOnlyBDForRollback(ctx, bdBin, beadsDir, allowAmbientEnv, "info", "--json")
 	if infoErr == nil {
 		var info struct {
 			Config map[string]string `json:"config"`
@@ -469,7 +469,7 @@ func resolveLegacyBeadsPrefixForRollback(ctx context.Context, e storeOpsEnv, bea
 	}
 
 	// Fallback to `bd --readonly config get issue_prefix`.
-	cfgOut, cfgErr := runReadOnlyBDForRollback(ctx, bdBin, beadsDir, "config", "get", "issue_prefix")
+	cfgOut, cfgErr := runReadOnlyBDForRollback(ctx, bdBin, beadsDir, allowAmbientEnv, "config", "get", "issue_prefix")
 	if cfgErr == nil {
 		raw := strings.TrimSpace(string(cfgOut))
 		if raw != "" && !strings.EqualFold(raw, "(not set)") && !strings.EqualFold(raw, "null") {
@@ -525,7 +525,7 @@ func realBDBinaryForRollback(e storeOpsEnv) (string, error) {
 	return "", fmt.Errorf("no real bd binary on PATH outside quartermaster shims")
 }
 
-func runReadOnlyBDForRollback(ctx context.Context, bdBin, beadsDir string, args ...string) ([]byte, error) {
+func runReadOnlyBDForRollback(ctx context.Context, bdBin, beadsDir string, allowAmbientEnv bool, args ...string) ([]byte, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	full := append([]string{"--readonly"}, args...)
@@ -534,6 +534,13 @@ func runReadOnlyBDForRollback(ctx context.Context, bdBin, beadsDir string, args 
 	filtered := make([]string, 0, len(env)+1)
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "BEADS_DIR=") {
+			continue
+		}
+		// When --from-beads was explicitly supplied, scrub all ambient BEADS_*
+		// and BD_* overrides (such as BEADS_DOLT_SERVER_MODE/HOST/PORT/DATABASE)
+		// so real bd inspects only the target beadsDir instead of an ambient
+		// Dolt server or alternate database.
+		if !allowAmbientEnv && (strings.HasPrefix(kv, "BEADS_") || strings.HasPrefix(kv, "BD_")) {
 			continue
 		}
 		filtered = append(filtered, kv)
@@ -633,6 +640,12 @@ func readLegacyEventLatestSeqForRollback(statePath string) (int64, bool, error) 
 			if jerr := json.Unmarshal(b, &m); jerr != nil {
 				return 0, false, fmt.Errorf("parse %s: %w", metaPath, jerr)
 			}
+			if m.V != eventLogVersion {
+				return 0, false, fmt.Errorf("%s: unsupported event log meta version %d", metaPath, m.V)
+			}
+			if m.LatestSeq < 0 {
+				return 0, false, fmt.Errorf("%s: invalid negative latest_seq %d", metaPath, m.LatestSeq)
+			}
 			hasMeta = true
 			latest = m.LatestSeq
 		}
@@ -652,9 +665,13 @@ func readLegacyEventLatestSeqForRollback(statePath string) (int64, bool, error) 
 		if m == nil {
 			continue
 		}
-		hi, perr := strconv.ParseInt(m[2], 10, 64)
-		if perr == nil && hi > latest {
-			latest = hi
+		first, err1 := strconv.ParseInt(m[1], 10, 64)
+		last, err2 := strconv.ParseInt(m[2], 10, 64)
+		if err1 != nil || err2 != nil || first <= 0 || last < first {
+			continue
+		}
+		if last > latest {
+			latest = last
 		}
 	}
 
@@ -710,6 +727,9 @@ func writeStoreRollbackCheckHuman(w io.Writer, rep storeRollbackCheckReport) {
 		fmt.Fprintf(w, "[%s] %s: %s\n", mark, c.Name, c.Detail)
 	}
 	writeRollbackAutonomySummary(w, "postgres autonomy", rep.Postgres.Autonomy)
+	if !rep.Postgres.CanReadAuth {
+		fmt.Fprintf(w, "note: role %q lacks USAGE on schema qm_auth; qm_auth.* write timestamps were not inspected (use the default cluster admin role or --user qm_backup for full qm_auth coverage)\n", rep.Postgres.Role)
+	}
 }
 
 func writeRollbackAutonomySummary(w io.Writer, label string, a postgres.RollbackAutonomySnapshot) {

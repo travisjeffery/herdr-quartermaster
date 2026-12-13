@@ -459,7 +459,7 @@ func InspectRollbackState(ctx context.Context, db *DB, opts RollbackInspectOptio
 		SELECT count(*), max(expires_at)
 		FROM qm_core.tap_used_nonces
 		WHERE ($1::timestamptz IS NULL OR consumed_at >= $1)
-		  AND expires_at > $2`,
+		  AND expires_at >= $2`,
 		cutoff, now,
 	).Scan(&activeNonces, &maxNonceExp); err != nil {
 		return RollbackSnapshot{}, fmt.Errorf("query qm_core.tap_used_nonces: %w", err)
@@ -478,7 +478,7 @@ func InspectRollbackState(ctx context.Context, db *DB, opts RollbackInspectOptio
 		if err := tx.QueryRow(ctx, `
 			SELECT count(*)
 			FROM qm_core.tap_nonce_windows
-			WHERE window_end IS NULL OR (window_end + token_ttl) > $1`,
+			WHERE window_end IS NULL OR (window_end + token_ttl) >= $1`,
 			now,
 		).Scan(&snap.ActiveTapWindowCount); err != nil {
 			return RollbackSnapshot{}, fmt.Errorf("query qm_core.tap_nonce_windows: %w", err)

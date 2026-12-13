@@ -436,7 +436,32 @@ func TestInspectRollbackStateIsolatedCluster(t *testing.T) {
 		}
 	}
 
-	// Verify active restore tap-nonce window is surfaced too.
+	// Verify exact boundary equality (>=) on tap_used_nonces.expires_at matches
+	// tap.go's now.After(exp) check: at now == expires_at the nonce is still active;
+	// 1µs later it is expired.
+	snapAtExp, err := InspectRollbackState(ctx, adminDB, RollbackInspectOptions{
+		Now:          func() time.Time { return nonceExpires },
+		LegacyPrefix: "my-proj",
+	})
+	if err != nil {
+		t.Fatalf("InspectRollbackState at exact nonce expiry: %v", err)
+	}
+	if snapAtExp.ActiveTapNonceCount != 1 {
+		t.Fatalf("ActiveTapNonceCount at exact expiry = %d, want 1", snapAtExp.ActiveTapNonceCount)
+	}
+	snapPastExp, err := InspectRollbackState(ctx, adminDB, RollbackInspectOptions{
+		Now:          func() time.Time { return nonceExpires.Add(time.Microsecond) },
+		LegacyPrefix: "my-proj",
+	})
+	if err != nil {
+		t.Fatalf("InspectRollbackState past nonce expiry: %v", err)
+	}
+	if snapPastExp.ActiveTapNonceCount != 0 {
+		t.Fatalf("ActiveTapNonceCount past expiry = %d, want 0", snapPastExp.ActiveTapNonceCount)
+	}
+
+	// Verify active restore tap-nonce window is surfaced too (open NULL window_end,
+	// plus closed window_end exact boundary window_end + token_ttl >= now).
 	if _, err := adminDB.Pool().Exec(ctx, `
 		INSERT INTO qm_core.restore_barriers (id, state, reason, observed_incarnation, original_conn_limit)
 		VALUES ('rb-0123456789abcdef', 'fenced', 'operator_fence', '{}'::jsonb, -1)`); err != nil {
@@ -456,5 +481,33 @@ func TestInspectRollbackStateIsolatedCluster(t *testing.T) {
 	}
 	if snapWithWindow.ActiveTapWindowCount != 1 {
 		t.Fatalf("ActiveTapWindowCount = %d, want 1", snapWithWindow.ActiveTapWindowCount)
+	}
+
+	windowEnd := t0.Add(-15 * time.Minute)
+	if _, err := adminDB.Pool().Exec(ctx, `
+		UPDATE qm_core.tap_nonce_windows
+		SET window_start = $1, window_end = $2
+		WHERE barrier_id = 'rb-0123456789abcdef'`, windowEnd.Add(-time.Minute), windowEnd); err != nil {
+		t.Fatalf("update tap_nonce_windows boundary: %v", err)
+	}
+	snapAtWinBoundary, err := InspectRollbackState(ctx, adminDB, RollbackInspectOptions{
+		Now:          func() time.Time { return t0 },
+		LegacyPrefix: "my-proj",
+	})
+	if err != nil {
+		t.Fatalf("InspectRollbackState at exact window boundary: %v", err)
+	}
+	if snapAtWinBoundary.ActiveTapWindowCount != 1 {
+		t.Fatalf("ActiveTapWindowCount at exact boundary = %d, want 1", snapAtWinBoundary.ActiveTapWindowCount)
+	}
+	snapPastWinBoundary, err := InspectRollbackState(ctx, adminDB, RollbackInspectOptions{
+		Now:          func() time.Time { return t0.Add(time.Microsecond) },
+		LegacyPrefix: "my-proj",
+	})
+	if err != nil {
+		t.Fatalf("InspectRollbackState past window boundary: %v", err)
+	}
+	if snapPastWinBoundary.ActiveTapWindowCount != 0 {
+		t.Fatalf("ActiveTapWindowCount past boundary = %d, want 0", snapPastWinBoundary.ActiveTapWindowCount)
 	}
 }

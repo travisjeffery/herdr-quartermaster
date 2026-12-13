@@ -93,6 +93,43 @@ func TestStoreRollbackCheckCLIUsageAndValidation(t *testing.T) {
 		if _, _, err := readLegacyEventLatestSeqForRollback(corruptState); err == nil {
 			t.Fatalf("expected corrupt events/meta.json to fail closed")
 		}
+
+		// Unsupported meta version and negative latest_seq fail closed.
+		if err := os.WriteFile(filepath.Join(corruptState, "events", "meta.json"), []byte(`{"v":99,"latest_seq":5}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := readLegacyEventLatestSeqForRollback(corruptState); err == nil || !strings.Contains(err.Error(), "unsupported event log meta version") {
+			t.Fatalf("unsupported meta version err = %v, want failure", err)
+		}
+		if err := os.WriteFile(filepath.Join(corruptState, "events", "meta.json"), []byte(`{"v":1,"latest_seq":-1}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := readLegacyEventLatestSeqForRollback(corruptState); err == nil || !strings.Contains(err.Error(), "negative latest_seq") {
+			t.Fatalf("negative latest_seq err = %v, want failure", err)
+		}
+
+		// Malformed segment bounds (first > last or first == 0) are ignored while valid segments count.
+		segState := t.TempDir()
+		evDir := filepath.Join(segState, "events")
+		if err := os.MkdirAll(evDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(evDir, "meta.json"), []byte(`{"v":1,"latest_seq":3}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{
+			"seg-00000000000000000050-00000000000000000010.jsonl", // inverted (first > last)
+			"seg-00000000000000000000-00000000000000000099.jsonl", // zero first seq
+			"seg-00000000000000000001-00000000000000000007.jsonl", // valid
+		} {
+			if err := os.WriteFile(filepath.Join(evDir, name), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		seq, hasMeta, err := readLegacyEventLatestSeqForRollback(segState)
+		if err != nil || !hasMeta || seq != 7 {
+			t.Fatalf("readLegacyEventLatestSeqForRollback(segments) = (%d, %v, %v), want (7, true, nil)", seq, hasMeta, err)
+		}
 	})
 }
 
@@ -139,8 +176,27 @@ func TestStoreRollbackCheckDoltServerAndShimBypassPrefixResolution(t *testing.T)
 		if err := os.WriteFile(filepath.Join(shimDirPath, "bd"), []byte(shimScript), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		// Second on PATH: real bd stub enforcing --readonly and returning structured info JSON.
-		realScript := "#!/usr/bin/env bash\nset -euo pipefail\nif [[ \"${1:-}\" != \"--readonly\" ]]; then echo 'expected --readonly' >&2; exit 2; fi\nshift\nif [[ \"${1:-}\" == \"info\" && \"${2:-}\" == \"--json\" ]]; then\n  printf '{\"config\":{\"issue_prefix\":\"my-proj\"}}\\n'\n  exit 0\nfi\nexit 2\n"
+		// Second on PATH: real bd stub enforcing --readonly, asserting ambient
+		// BEADS_DOLT_* / BD_* vars were scrubbed for explicit --from-beads, and
+		// returning structured info JSON.
+		t.Setenv("BEADS_DOLT_SERVER_MODE", "1")
+		t.Setenv("BEADS_DOLT_SERVER_HOST", "127.0.0.1")
+		t.Setenv("BEADS_DOLT_SERVER_PORT", "1")
+		t.Setenv("BEADS_DOLT_SERVER_DATABASE", "wrong_db")
+		t.Setenv("BD_DATABASE", "wrong_db")
+		realScript := "#!/usr/bin/env bash\nset -euo pipefail\n" +
+			"if [[ \"${1:-}\" != \"--readonly\" ]]; then echo 'expected --readonly' >&2; exit 2; fi\n" +
+			"if [[ -n \"${BEADS_DOLT_SERVER_MODE:-}${BEADS_DOLT_SERVER_HOST:-}${BEADS_DOLT_SERVER_PORT:-}${BEADS_DOLT_SERVER_DATABASE:-}${BD_DATABASE:-}\" ]]; then\n" +
+			"  echo 'ambient BEADS_DOLT_*/BD_* env leaked into explicit --from-beads bd call' >&2\n" +
+			"  exit 3\n" +
+			"fi\n" +
+			"if [[ \"${BEADS_DIR:-}\" != " + strconv.Quote(beadsDir) + " ]]; then echo \"unexpected BEADS_DIR=${BEADS_DIR:-}\" >&2; exit 4; fi\n" +
+			"shift\n" +
+			"if [[ \"${1:-}\" == \"info\" && \"${2:-}\" == \"--json\" ]]; then\n" +
+			"  printf '{\"config\":{\"issue_prefix\":\"my-proj\"}}\\n'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"exit 2\n"
 		if err := os.WriteFile(filepath.Join(realDirPath, "bd"), []byte(realScript), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -668,6 +724,19 @@ func TestStoreRollbackCheckPreconditionsEndToEnd(t *testing.T) {
 			}
 		}
 
+		// Human output with --user qm_app must note that qm_auth.* write timestamps were not inspected.
+		var appHumanOut bytes.Buffer
+		appHumanArgs := append([]string{
+			"rollback-check", "--from-beads", beadsDir, "--from-state", stateDir,
+			"--user", postgres.RoleApp, "--event-consumer-reset", "reset integer --since consumers",
+		}, commonArgs...)
+		if err := storeCmd(storeOpsEnv{Stdout: &appHumanOut, Stderr: &bytes.Buffer{}, Now: func() time.Time { return evalNow }}, appHumanArgs); err != nil {
+			t.Fatalf("human rollback-check as qm_app failed: %v\n%s", err, appHumanOut.String())
+		}
+		if !strings.Contains(appHumanOut.String(), "qm_auth.* write timestamps were not inspected") {
+			t.Fatalf("human output as qm_app missing qm_auth note:\n%s", appHumanOut.String())
+		}
+
 		// qm_readonly must fail closed (cannot read autonomy/jobs/tap_used_nonces).
 		var roOut bytes.Buffer
 		roArgs := append([]string{"rollback-check", "--from-beads", beadsDir, "--from-state", stateDir, "--user", postgres.RoleReadOnly}, commonArgs...)
@@ -732,6 +801,14 @@ func TestStoreRollbackCheckRealBDPrefixDiscovery(t *testing.T) {
 	if out, err := bdInit.CombinedOutput(); err != nil {
 		t.Skipf("real bd init unavailable in test environment: %v\n%s", err, string(out))
 	}
+
+	// Poison ambient BEADS_DOLT_* / BD_* env vars to verify explicit --from-beads
+	// (allowAmbientEnv=false) scrubs them before running real bd --readonly.
+	t.Setenv("BEADS_DOLT_SERVER_MODE", "1")
+	t.Setenv("BEADS_DOLT_SERVER_HOST", "127.0.0.1")
+	t.Setenv("BEADS_DOLT_SERVER_PORT", "1")
+	t.Setenv("BEADS_DOLT_SERVER_DATABASE", "wrong_db")
+	t.Setenv("BD_DATABASE", "wrong_db")
 
 	prefix, src, err := resolveLegacyBeadsPrefixForRollback(ctx, storeOpsEnv{}.withDefaults(), filepath.Join(ws, ".beads"), false, "")
 	if err != nil {
