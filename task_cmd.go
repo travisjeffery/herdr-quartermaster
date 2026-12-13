@@ -72,7 +72,7 @@ func liveTaskEnv(env commandEnv) taskEnv {
 		Getenv:  getenv,
 		Stdout:  env.Stdout,
 		Stderr:  env.Stderr,
-		Backend: func() (string, error) { return cfg.resolvedStoreBackend(getenv) },
+		Backend: func() (string, error) { return resolveTaskStoreBackend(cfg, getenv) },
 		Open: func(ctx context.Context, backend, actor string) (store.TaskStore, func(), error) {
 			return openTaskStore(ctx, cfg, getenv, backend, actor)
 		},
@@ -97,7 +97,7 @@ func (e taskEnv) withDefaults() taskEnv {
 		cfg, getenv := e.Cfg, e.Getenv
 		e.Backend = func() (string, error) {
 			if cfg.Store.Backend != "" {
-				return cfg.resolvedStoreBackend(getenv)
+				return resolveTaskStoreBackend(cfg, getenv)
 			}
 			return storeBackend(getenv)
 		}
@@ -128,9 +128,11 @@ func (e taskEnv) actor(explicit string) string {
 	return ""
 }
 
-// openTaskStore opens backend's TaskStore. The Postgres store is the local
-// dedicated cluster `quartermaster store init` made, reached over its Unix
-// socket as qm_worker with the cluster's installation marker enforced.
+// openTaskStore opens backend's TaskStore. Under postgres, when
+// QUARTERMASTER_STORE_BUNDLE is set, it connects over TLS 1.3 as qm_worker
+// using the host's mTLS bundle via remoteWorkerStoreConfig; otherwise it
+// connects to the local dedicated cluster `quartermaster store init` made over
+// its Unix socket as qm_worker with the cluster's installation marker enforced.
 func openTaskStore(ctx context.Context, cfg Config, getenv func(string) string, backend, actor string) (store.TaskStore, func(), error) {
 	switch backend {
 	case storeBackendLegacy:
@@ -140,20 +142,29 @@ func openTaskStore(ctx context.Context, cfg Config, getenv func(string) string, 
 		}
 		return s.Tasks(), func() { _ = s.Close() }, nil
 	case storeBackendPG:
-		paths, meta, err := resolveConfiguredStorePaths(cfg.Store, getenv)
+		bundleDir, err := remoteStoreBundleDir(getenv)
 		if err != nil {
 			return nil, nil, err
 		}
-		db, err := postgres.Open(ctx, postgres.Config{
-			SocketDir:              paths.SocketDir,
-			Port:                   paths.Port,
-			Database:               paths.Database,
-			Role:                   postgres.RoleWorker,
-			ExpectedInstallationID: meta.InstallationID,
-			ExpectedPGData:         meta.PGData,
-			ApplicationName:        "quartermaster-task",
-			MaxConns:               4,
-		})
+		var db *postgres.DB
+		if bundleDir != "" {
+			db, _, err = openRemoteWorkerBundleDB(ctx, bundleDir)
+		} else {
+			paths, meta, perr := resolveConfiguredStorePaths(cfg.Store, getenv)
+			if perr != nil {
+				return nil, nil, perr
+			}
+			db, err = postgres.Open(ctx, postgres.Config{
+				SocketDir:              paths.SocketDir,
+				Port:                   paths.Port,
+				Database:               paths.Database,
+				Role:                   postgres.RoleWorker,
+				ExpectedInstallationID: meta.InstallationID,
+				ExpectedPGData:         meta.PGData,
+				ApplicationName:        "quartermaster-task",
+				MaxConns:               4,
+			})
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -305,7 +316,7 @@ func isTaskStoreInvocation(cfg Config, args []string, getenv func(string) string
 	case "task", "bd-compat":
 		return true
 	case "memory":
-		backend, err := cfg.resolvedStoreBackend(getenv)
+		backend, err := resolveTaskStoreBackend(cfg, getenv)
 		return err != nil || backend == storeBackendPG
 	default:
 		return false
@@ -1065,7 +1076,8 @@ const taskUsage = `usage:
 
 The backend is [store] backend in config.toml or QUARTERMASTER_STORE (legacy,
 the default, or postgres); the Postgres store is the local cluster from
-` + "`quartermaster store init`" + `, reached as qm_worker. New Postgres task IDs are
+` + "`quartermaster store init`" + `, or a remote host's Tailnet mTLS bundle in
+QUARTERMASTER_STORE_BUNDLE, reached as qm_worker. New Postgres task IDs are
 <prefix>-<short-id>, the prefix taken from --prefix, [repo_prefixes], the
 --repo / repo:<key> label, the primary repo's [repos] key, or "t"; same-repo
 children are <parent>.<N>. Tasks never close here: use

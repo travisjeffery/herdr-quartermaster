@@ -67,10 +67,14 @@ type pgRuntimeKey struct {
 	installationID string
 	stateDir       string
 	defaultRepoKey string
+	bundleDir      string
+	bundleServer   string
+	bundleSerial   string
 }
 
 type pgRuntime struct {
 	key      pgRuntimeKey
+	remote   bool
 	paths    storePaths
 	meta     storeClusterMeta
 	repoCfg  atomic.Pointer[Config]
@@ -203,10 +207,26 @@ func readRuntimeConfigSlice(configPath string) (runtimeConfigSlice, bool, error)
 	return slice, true, err
 }
 
+func runtimePGConfigSlice(getenv func(string) string) (string, StoreConfig, Config, error) {
+	cfgDir := configDirWith(getenv)
+	if cfgDir != "" {
+		slice, ok, err := readRuntimeConfigSlice(filepath.Join(cfgDir, "config.toml"))
+		if err != nil {
+			return "", StoreConfig{}, Config{}, err
+		}
+		if ok {
+			repoCfg := Config{Repo: slice.Repo, Repos: slice.Repos, RepoPrefixes: slice.RepoPrefixes, Store: slice.Store}
+			return storeBackendPG, slice.Store, repoCfg, nil
+		}
+	}
+	return storeBackendPG, StoreConfig{Backend: storeBackendPG}, Config{}, nil
+}
+
 // runtimeStoreResolution returns the active backend ("legacy" or "postgres"),
 // [store] overrides, and lightweight repo/prefix metadata resolved from getenv
-// and config.toml. QUARTERMASTER_STORE overrides [store] backend; default is
-// "legacy".
+// and config.toml. QUARTERMASTER_STORE overrides [store] backend (and
+// QUARTERMASTER_STORE_BUNDLE); a non-empty QUARTERMASTER_STORE_BUNDLE selects
+// "postgres" when QUARTERMASTER_STORE is unset; default is "legacy".
 func runtimeStoreResolution(getenv func(string) string) (string, StoreConfig, Config, error) {
 	if getenv != nil {
 		if raw := strings.TrimSpace(getenv(storeBackendEnv)); raw != "" {
@@ -214,21 +234,20 @@ func runtimeStoreResolution(getenv func(string) string) (string, StoreConfig, Co
 			case storeBackendLegacy:
 				return storeBackendLegacy, StoreConfig{}, Config{}, nil
 			case storeBackendPG:
-				cfgDir := configDirWith(getenv)
-				if cfgDir != "" {
-					slice, ok, err := readRuntimeConfigSlice(filepath.Join(cfgDir, "config.toml"))
-					if err != nil {
-						return "", StoreConfig{}, Config{}, err
-					}
-					if ok {
-						repoCfg := Config{Repo: slice.Repo, Repos: slice.Repos, RepoPrefixes: slice.RepoPrefixes, Store: slice.Store}
-						return storeBackendPG, slice.Store, repoCfg, nil
-					}
+				if _, err := remoteStoreBundleDir(getenv); err != nil {
+					return "", StoreConfig{}, Config{}, err
 				}
-				return storeBackendPG, StoreConfig{Backend: storeBackendPG}, Config{}, nil
+				return runtimePGConfigSlice(getenv)
 			default:
 				return "", StoreConfig{}, Config{}, fmt.Errorf("%s=%q: want %q or %q", storeBackendEnv, raw, storeBackendLegacy, storeBackendPG)
 			}
+		}
+		bundleDir, err := remoteStoreBundleDir(getenv)
+		if err != nil {
+			return "", StoreConfig{}, Config{}, err
+		}
+		if bundleDir != "" {
+			return runtimePGConfigSlice(getenv)
 		}
 	}
 	cfgDir := configDirWith(getenv)
@@ -291,6 +310,13 @@ func openRuntimePG(ctx context.Context) (*pgRuntime, bool, error) {
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	bundleDir, err := remoteStoreBundleDir(os.Getenv)
+	if err != nil {
+		return nil, true, err
+	}
+	if bundleDir != "" {
+		return openRemoteRuntimePG(ctx, bundleDir, repoCfg)
 	}
 	paths, meta, err := resolveConfiguredStorePaths(storeCfg, os.Getenv)
 	if err != nil {
@@ -380,6 +406,101 @@ func openRuntimePG(ctx context.Context) (*pgRuntime, bool, error) {
 	return rt, true, nil
 }
 
+// openRemoteRuntimePG opens a pooled Postgres runtime handle from a remote
+// worker's Tailnet mTLS bundle (QUARTERMASTER_STORE_BUNDLE). It connects only
+// as qm_worker over TLS 1.3 and never opens qm_authority or local sockets.
+func openRemoteRuntimePG(ctx context.Context, bundleDir string, repoCfg Config) (*pgRuntime, bool, error) {
+	openCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	policy, resolve := currentRemoteStoreBundleNet()
+	pgCfg, bundle, err := remoteWorkerBundleConfig(openCtx, bundleDir, os.Getuid(), policy, resolve)
+	if err != nil {
+		return nil, true, err
+	}
+	stDir := filepath.Clean(stateDir())
+	if !filepath.IsAbs(stDir) {
+		if abs, aerr := filepath.Abs(stDir); aerr == nil {
+			stDir = abs
+		}
+	}
+	bundleSerial := bundle.Serial
+	if pgCfg.TLSConfig != nil && len(pgCfg.TLSConfig.Certificates) > 0 && pgCfg.TLSConfig.Certificates[0].Leaf != nil {
+		bundleSerial = pgCfg.TLSConfig.Certificates[0].Leaf.SerialNumber.String()
+	}
+	defRepo := defaultRepoKey(repoCfg)
+	key := pgRuntimeKey{
+		socketDir:      bundle.addr.String(),
+		port:           bundle.Port,
+		database:       bundle.Database,
+		installationID: bundle.InstallationID,
+		stateDir:       stDir,
+		defaultRepoKey: defRepo,
+		bundleDir:      bundleDir,
+		bundleServer:   bundle.Server,
+		bundleSerial:   bundleSerial,
+	}
+
+	pgRuntimeMu.Lock()
+	if cached, ok := pgRuntimeCache[key]; ok {
+		cached.setRepoCfg(repoCfg)
+		pgRuntimeMu.Unlock()
+		return cached, true, nil
+	}
+	pgRuntimeMu.Unlock()
+
+	workerDB, err := postgres.Open(openCtx, pgCfg)
+	if err != nil {
+		return nil, true, err
+	}
+	if got := workerDB.Durability().CurrentUser; got != "" && got != postgres.RoleWorker {
+		workerDB.Close()
+		return nil, true, fmt.Errorf("%w: remote store bundle connected as %q, want %s", store.ErrUnauthorized, got, postgres.RoleWorker)
+	}
+	tasks, err := postgres.NewTaskStore(workerDB, postgres.TaskStoreOptions{
+		DefaultRepoKey: defRepo,
+	})
+	if err != nil {
+		workerDB.Close()
+		return nil, true, err
+	}
+	cursorKeyPath := filepath.Join(stDir, "events", "cursor.key")
+	events, err := postgres.NewEventStore(workerDB, postgres.EventStoreConfig{
+		CursorKeyPath: cursorKeyPath,
+		ReadOnly:      true,
+	})
+	if err != nil {
+		workerDB.Close()
+		return nil, true, err
+	}
+	opOpts := postgres.OperationalOptions{}
+	rt := &pgRuntime{
+		key:      key,
+		remote:   true,
+		meta:     storeClusterMeta{InstallationID: bundle.InstallationID, Database: bundle.Database},
+		appDB:    workerDB,
+		tasks:    tasks,
+		events:   events,
+		runs:     postgres.NewRunStore(workerDB, opOpts),
+		reviews:  postgres.NewReviewStore(workerDB, opOpts),
+		verify:   postgres.NewVerifyStore(workerDB, opOpts),
+		distill:  postgres.NewDistillStore(workerDB, opOpts),
+		friction: postgres.NewFrictionStore(workerDB, opOpts),
+		ops:      postgres.NewOpsStore(workerDB, opOpts),
+	}
+	rt.setRepoCfg(repoCfg)
+
+	pgRuntimeMu.Lock()
+	if existing, ok := pgRuntimeCache[key]; ok {
+		existing.setRepoCfg(repoCfg)
+		pgRuntimeMu.Unlock()
+		rt.close()
+		return existing, true, nil
+	}
+	pgRuntimeCache[key] = rt
+	pgRuntimeMu.Unlock()
+	return rt, true, nil
+}
+
 func cloneRuntimeRepoCfg(c Config) *Config {
 	cp := c
 	if c.Repos != nil {
@@ -437,6 +558,9 @@ func (rt *pgRuntime) tickerListener() (*postgres.Listener, error) {
 	if rt == nil || rt.appDB == nil {
 		return nil, fmt.Errorf("%w: postgres runtime is nil", store.ErrUnavailable)
 	}
+	if rt.remote {
+		return nil, fmt.Errorf("%w: remote worker store bundle does not support ticker LISTEN", store.ErrUnauthorized)
+	}
 	rt.tickerListenMu.Lock()
 	defer rt.tickerListenMu.Unlock()
 	if rt.tickerLn != nil {
@@ -474,6 +598,9 @@ func closeRuntimeStores() {
 func (rt *pgRuntime) authorityDB(ctx context.Context) (*postgres.DB, error) {
 	if rt == nil {
 		return nil, fmt.Errorf("%w: postgres runtime is nil", store.ErrUnavailable)
+	}
+	if rt.remote {
+		return nil, fmt.Errorf("%w: remote worker store bundle connects only as %s, not %s", store.ErrUnauthorized, postgres.RoleWorker, postgres.RoleAuthority)
 	}
 	rt.authMu.Lock()
 	if rt.authDB != nil {

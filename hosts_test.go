@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -176,12 +177,133 @@ func TestRepoOn(t *testing.T) {
 }
 
 func TestAgentEnvOnRemoteLeavesBeadsDirToProxy(t *testing.T) {
+	t.Setenv(storeBackendEnv, "")
+	t.Setenv(storeBundleEnv, "")
 	cfg := Config{BeadsDir: "/home/u/.beads"}
 	if got := cfg.agentEnvOn("server", "claude"); got != "export BEADS_ACTOR='claude'" {
 		t.Errorf("remote: %q", got)
 	}
 	if got := cfg.agentEnv("claude"); !strings.Contains(got, "BEADS_DIR='/home/u/.beads'") {
 		t.Errorf("local: %q", got)
+	}
+}
+
+func TestAgentEnvOnTailnetMTLSAndBDProxy(t *testing.T) {
+	t.Setenv(storeBundleEnv, "")
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+
+	makeCfg := func(backend string) Config {
+		cfg := hostsConfig()
+		cfg.BeadsDir = "/home/u/.beads"
+		cfg.Store.Backend = backend
+		cfg.Hosts["edge"] = HostConfig{
+			Machine:     "edge",
+			SSH:         "edge.local",
+			StoreAccess: storeAccessTailnetMTLS,
+			Repos:       serverHost().Repos,
+		}
+		cfg.Hosts["proxy"] = HostConfig{
+			Machine:     "proxy",
+			SSH:         "proxy.local",
+			StoreAccess: storeAccessBDProxy,
+			Repos:       serverHost().Repos,
+		}
+		cfg.Agents = map[string]AgentConfig{
+			"claude": {Env: []string{"OTEL_LOGS_EXPORTER=otlp"}},
+		}
+		return cfg
+	}
+
+	// Legacy default: neither tailnet-mtls nor bd-proxy remote hosts get bundle env.
+	t.Setenv(storeBackendEnv, "")
+	legacyCfg := makeCfg("")
+	if got := legacyCfg.agentEnvOn("edge", "codex"); got != "export BEADS_ACTOR='codex'" {
+		t.Errorf("legacy tailnet-mtls host = %q, want unchanged remote env", got)
+	}
+	if got := legacyCfg.agentEnvOn("server", "codex"); got != "export BEADS_ACTOR='codex'" {
+		t.Errorf("legacy bd-proxy host = %q, want unchanged remote env", got)
+	}
+	if got := legacyCfg.agentEnv("codex"); !strings.Contains(got, "BEADS_DIR='/home/u/.beads'") || strings.Contains(got, storeBundleEnv) {
+		t.Errorf("legacy local = %q, want BEADS_DIR and no bundle env", got)
+	}
+
+	// Postgres via [store] backend = "postgres": tailnet-mtls hosts get bundle env; bd-proxy unchanged.
+	pgCfg := makeCfg(storeBackendPG)
+	wantEdge := "unset BEADS_DIR && export BEADS_ACTOR='codex' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg'"
+	if got := pgCfg.agentEnvOn("edge", "codex"); got != wantEdge {
+		t.Errorf("postgres tailnet-mtls host:\n got %s\nwant %s", got, wantEdge)
+	}
+	const wantEdgeWithAgentEnv = "unset BEADS_DIR && export BEADS_ACTOR='claude' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg' OTEL_LOGS_EXPORTER='otlp'"
+	gotEdgeWithAgentEnv := pgCfg.agentEnvOn("edge", "claude")
+	if gotEdgeWithAgentEnv != wantEdgeWithAgentEnv {
+		t.Errorf("postgres tailnet-mtls host with agent env:\n got %s\nwant %s", gotEdgeWithAgentEnv, wantEdgeWithAgentEnv)
+	}
+	shCmd := exec.Command("sh")
+	shCmd.Stdin = strings.NewReader(gotEdgeWithAgentEnv + " QUARTERMASTER_BEAD='t-1'\nprintf '%s|%s|%s|%s|%s|%s' \"${BEADS_DIR-unset}\" \"$BEADS_ACTOR\" \"$QUARTERMASTER_STORE\" \"$QUARTERMASTER_STORE_BUNDLE\" \"$OTEL_LOGS_EXPORTER\" \"$QUARTERMASTER_BEAD\"\n")
+	shCmd.Env = append(os.Environ(), "BEADS_DIR=/stale/.beads")
+	if out, err := shCmd.Output(); err != nil || string(out) != "unset|claude|postgres|/run/qm-secrets/pg|otlp|t-1" {
+		t.Errorf("shell eval of tailnet-mtls agentEnvOn = %q, err=%v", out, err)
+	}
+	for _, host := range []string{"server", "proxy"} {
+		if got := pgCfg.agentEnvOn(host, "codex"); got != "export BEADS_ACTOR='codex'" {
+			t.Errorf("postgres bd-proxy host %s = %q, want unchanged", host, got)
+		}
+	}
+	if got := pgCfg.agentEnv("codex"); !strings.HasPrefix(got, "unset BEADS_DIR && export BEADS_ACTOR='codex'") || strings.Contains(got, storeBundleEnv) {
+		t.Errorf("postgres local = %q, want local shim without remote bundle env", got)
+	}
+
+	// Postgres via QUARTERMASTER_STORE=postgres env override exports bundle env on tailnet-mtls hosts too.
+	t.Setenv(storeBackendEnv, storeBackendPG)
+	if got := legacyCfg.agentEnvOn("edge", "codex"); got != wantEdge {
+		t.Errorf("env postgres tailnet-mtls host:\n got %s\nwant %s", got, wantEdge)
+	}
+	if got := legacyCfg.agentEnvOn("server", "codex"); got != "export BEADS_ACTOR='codex'" {
+		t.Errorf("env postgres bd-proxy host = %q, want unchanged", got)
+	}
+
+	// Emergency rollback QUARTERMASTER_STORE=legacy suppresses bundle env on tailnet-mtls hosts.
+	t.Setenv(storeBackendEnv, storeBackendLegacy)
+	if got := pgCfg.agentEnvOn("edge", "codex"); got != "export BEADS_ACTOR='codex'" {
+		t.Errorf("rollback tailnet-mtls host = %q, want unchanged", got)
+	}
+}
+
+func TestDispatchToTailnetMTLSHostExportsBundleEnv(t *testing.T) {
+	dir := fakeTools(t)
+	t.Setenv(storeBackendEnv, "")
+	t.Setenv(storeBundleEnv, "")
+	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
+
+	cfg := hostsConfig()
+	cfg.BeadsDir = "/home/u/.beads"
+	cfg.Store.Backend = storeBackendPG
+	cfg.Hosts["edge"] = HostConfig{
+		Machine:     "edge",
+		SSH:         "edge.local",
+		StoreAccess: storeAccessTailnetMTLS,
+		Repos:       serverHost().Repos,
+	}
+
+	if _, err := dispatch(cfg, newHerdr(), "b-1", DispatchOpts{Host: "edge"}); err != nil {
+		t.Fatalf("dispatch to tailnet-mtls host: %v", err)
+	}
+	herdr := logLines(t, dir, "herdr")
+	wantPane := "--machine edge pane run w9:p1 unset BEADS_DIR && export BEADS_ACTOR='claude' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg' QUARTERMASTER_BEAD='b-1'"
+	if !slices.Contains(herdr, wantPane) {
+		t.Fatalf("missing expected pane env line %q in:\n%s", wantPane, strings.Join(herdr, "\n"))
+	}
+
+	// Dispatch to a bd-proxy host under Postgres leaves its pane env unchanged.
+	dir2 := fakeTools(t)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-2","title":"Proxy it","status":"open","labels":["next"]}]`)
+	if _, err := dispatch(cfg, newHerdr(), "b-2", DispatchOpts{Host: "server"}); err != nil {
+		t.Fatalf("dispatch to bd-proxy host: %v", err)
+	}
+	herdr2 := logLines(t, dir2, "herdr")
+	wantProxyPane := "--machine server pane run w9:p1 export BEADS_ACTOR='claude' QUARTERMASTER_BEAD='b-2'"
+	if !slices.Contains(herdr2, wantProxyPane) {
+		t.Fatalf("missing expected bd-proxy pane env line %q in:\n%s", wantProxyPane, strings.Join(herdr2, "\n"))
 	}
 }
 
