@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
 
 // Durable delegations: open-ended requests the Desk Session hands to the
@@ -1053,6 +1054,7 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 	})
 	if err == nil && canceledNow {
 		emitDelegationLifecycleEvent(qmpEventRunFinished, out, now.UTC(), by, reason)
+		maybeSweepStaleDelegationWaits(now)
 	}
 	return out, err
 }
@@ -1103,6 +1105,7 @@ func cancelDelegationIfQueued(id, reason, by string, now time.Time) (Delegation,
 	})
 	if err == nil && canceledNow {
 		emitDelegationLifecycleEvent(qmpEventRunFinished, out, now, by, reason)
+		maybeSweepStaleDelegationWaits(now)
 	}
 	return out, prevState, err
 }
@@ -1210,6 +1213,7 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 	})
 	if finishedNow {
 		emitDelegationLifecycleEvent(qmpEventRunFinished, out, now.UTC(), r.By, summary)
+		maybeSweepStaleDelegationWaits(now)
 	}
 	return out, err
 }
@@ -1356,11 +1360,211 @@ func newDelegationWaitNonce() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+const (
+	delegationWaitSweepTTL      = postgres.DefaultDelegationWaitSweepTTL
+	delegationWaitSweepLimit    = postgres.DefaultDelegationWaitSweepLimit
+	delegationWaitSweepInterval = time.Minute
+)
+
+var delegationWaitSweepGuard = struct {
+	mu       sync.Mutex
+	inFlight map[string]bool
+	lastAt   map[string]time.Time
+}{
+	inFlight: map[string]bool{},
+	lastAt:   map[string]time.Time{},
+}
+
+func delegationWaitSweepScope() string {
+	return stateDir() + "\x00" + configDir() + "\x00" + strings.TrimSpace(os.Getenv(storeBackendEnv))
+}
+
+// maybeSweepStaleDelegationWaits runs a best-effort, single-flight, throttled
+// bounded sweep of stale delegation-wait records for the active store scope.
+// When a pass fills the batch limit it leaves the throttle open so subsequent
+// calls can drain remaining stale rows without waiting a full interval.
+func maybeSweepStaleDelegationWaits(now time.Time) {
+	if now.IsZero() {
+		return
+	}
+	now = now.UTC()
+	scope := delegationWaitSweepScope()
+
+	delegationWaitSweepGuard.mu.Lock()
+	if delegationWaitSweepGuard.inFlight[scope] {
+		delegationWaitSweepGuard.mu.Unlock()
+		return
+	}
+	if last, ok := delegationWaitSweepGuard.lastAt[scope]; ok {
+		if delta := now.Sub(last); delta >= 0 && delta < delegationWaitSweepInterval {
+			delegationWaitSweepGuard.mu.Unlock()
+			return
+		}
+	}
+	if len(delegationWaitSweepGuard.lastAt) > 64 {
+		clear(delegationWaitSweepGuard.lastAt)
+	}
+	delegationWaitSweepGuard.inFlight[scope] = true
+	delegationWaitSweepGuard.mu.Unlock()
+
+	var (
+		swept int
+		err   error
+	)
+	defer func() {
+		delegationWaitSweepGuard.mu.Lock()
+		delete(delegationWaitSweepGuard.inFlight, scope)
+		if err == nil && swept < delegationWaitSweepLimit {
+			delegationWaitSweepGuard.lastAt[scope] = now
+		}
+		delegationWaitSweepGuard.mu.Unlock()
+	}()
+
+	swept, err = sweepStaleDelegationWaits(now, delegationWaitSweepTTL, delegationWaitSweepLimit)
+}
+
+// sweepStaleDelegationWaits removes up to limit stale pending delegation-wait
+// records older than ttl relative to now. Under Postgres it deletes from
+// qm_core.idempotency_keys via OpsStore.SweepStaleDelegationWaits without
+// touching local files; under legacy mode it removes stale sidecar files under
+// <state>/delegations/<id>/waits/*.json while leaving waits/ directories intact.
+func sweepStaleDelegationWaits(now time.Time, ttl time.Duration, limit int) (int, error) {
+	if ttl < 0 {
+		return 0, fmt.Errorf("%w: delegation wait sweep ttl must be non-negative", store.ErrInvalidInput)
+	}
+	if ttl == 0 {
+		ttl = delegationWaitSweepTTL
+	}
+	if limit < 0 || limit > postgres.MaxDelegationWaitSweepLimit {
+		return 0, fmt.Errorf("%w: delegation wait sweep limit %d out of range (0..%d)", store.ErrInvalidInput, limit, postgres.MaxDelegationWaitSweepLimit)
+	}
+	if limit == 0 {
+		limit = delegationWaitSweepLimit
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC()
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return 0, err
+	} else if ok {
+		return rt.ops.SweepStaleDelegationWaits(context.Background(), now, ttl, limit)
+	}
+	return sweepLegacyDelegationWaits(now, ttl, limit)
+}
+
+func readLegacyDelegationTerminalAt(id string) (time.Time, bool) {
+	spec, err := readDelegationSpec(id)
+	if err != nil {
+		return time.Time{}, false
+	}
+	events, err := readDelegationEvents(spec.ID)
+	if err != nil {
+		return time.Time{}, false
+	}
+	d := foldDelegation(spec, events)
+	if !d.Terminal {
+		return time.Time{}, false
+	}
+	if d.FinishedAt != nil && !d.FinishedAt.IsZero() {
+		return d.FinishedAt.UTC(), true
+	}
+	if !d.UpdatedAt.IsZero() {
+		return d.UpdatedAt.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func sweepLegacyDelegationWaits(now time.Time, ttl time.Duration, limit int) (int, error) {
+	cutoff := now.UTC().Add(-ttl)
+	dlgEntries, err := os.ReadDir(delegationsDir())
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	swept := 0
+	for _, de := range dlgEntries {
+		if swept >= limit {
+			break
+		}
+		if !de.IsDir() || !delegationIDRE.MatchString(de.Name()) {
+			continue
+		}
+		n, serr := sweepLegacyDelegationWaitsForID(de.Name(), cutoff, limit-swept)
+		swept += n
+		if serr != nil {
+			return swept, serr
+		}
+	}
+	return swept, nil
+}
+
+func sweepLegacyDelegationWaitsForID(id string, cutoff time.Time, limit int) (int, error) {
+	waitsDir := delegationWaitsDir(id)
+	waitEntries, err := os.ReadDir(waitsDir)
+	if err != nil {
+		return 0, nil
+	}
+	terminalLoaded := false
+	terminalStale := false
+	isTerminalStale := func() bool {
+		if !terminalLoaded {
+			terminalLoaded = true
+			if finishedAt, ok := readLegacyDelegationTerminalAt(id); ok && !finishedAt.After(cutoff) {
+				terminalStale = true
+			}
+		}
+		return terminalStale
+	}
+	swept := 0
+	for _, we := range waitEntries {
+		if swept >= limit {
+			break
+		}
+		if we.IsDir() || !we.Type().IsRegular() || !strings.HasSuffix(we.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(waitsDir, we.Name())
+		stale, serr := legacyWaitSidecarStale(path, cutoff, isTerminalStale)
+		if serr != nil {
+			return swept, serr
+		}
+		if !stale {
+			continue
+		}
+		if rerr := os.Remove(path); rerr != nil {
+			if errors.Is(rerr, fs.ErrNotExist) {
+				continue
+			}
+			return swept, rerr
+		}
+		swept++
+	}
+	return swept, nil
+}
+
+func legacyWaitSidecarStale(path string, cutoff time.Time, isTerminalStale func() bool) (bool, error) {
+	if st, ok := readDelegationWaitFile(path); ok {
+		return !st.Deadline.After(cutoff) || isTerminalStale(), nil
+	}
+	fi, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return !fi.ModTime().UTC().After(cutoff) || isTerminalStale(), nil
+}
+
 // registerDelegationWait publishes an active --wait caller's deadline in a
-// per-waiter sidecar file under delegations/<id>/waits/ and returns a cleanup
-// function that removes only that waiter's file (leaving waits/ in place so
-// concurrent waiters never race on directory removal). Writing the sidecar is
-// best-effort and never blocks or fails WaitDelegation.
+// per-waiter sidecar file under delegations/<id>/waits/ (or in
+// qm_core.idempotency_keys under Postgres) and returns a cleanup function that
+// removes only that waiter's record (leaving waits/ in place so concurrent
+// waiters never race on directory removal). Writing the record is best-effort
+// and never blocks or fails WaitDelegation.
 func registerDelegationWait(id string, deadline time.Time) func() {
 	if validDelegationID(id) != nil || deadline.IsZero() {
 		return func() {}
@@ -1376,30 +1580,37 @@ func registerDelegationWait(id string, deadline time.Time) func() {
 	if err != nil {
 		return func() {}
 	}
+	now := time.Now().UTC()
 	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
 		return func() {}
 	} else if ok {
 		key := id + ":" + nonce
 		if perr := rt.runs.PutIdempotencyKey(context.Background(), store.IdempotencyKeyRecord{
 			V:             store.ProtocolVersion,
-			Family:        "delegation-wait",
+			Family:        postgres.DelegationWaitIdempotencyFamily,
 			Key:           key,
 			RequestDigest: sha256Hex(b),
 			ID:            id,
 			State:         store.IdempotencyKeyPending,
 			Result:        json.RawMessage(b),
-			CreatedAt:     time.Now().UTC(),
+			CreatedAt:     now,
 		}); perr != nil {
 			return func() {}
 		}
+		if deadline.After(now) {
+			maybeSweepStaleDelegationWaits(now)
+		}
 		return func() {
-			_ = rt.runs.DeleteIdempotencyKey(context.Background(), "delegation-wait", key)
+			_ = rt.runs.DeleteIdempotencyKey(context.Background(), postgres.DelegationWaitIdempotencyFamily, key)
 		}
 	}
 	dir := delegationWaitsDir(id)
 	path := filepath.Join(dir, nonce+".json")
 	if err := writeAtomicPrivate(path, append(b, '\n')); err != nil {
 		return func() {}
+	}
+	if deadline.After(now) {
+		maybeSweepStaleDelegationWaits(now)
 	}
 	return func() {
 		_ = os.Remove(path)
@@ -1419,13 +1630,34 @@ func readDelegationWaitFile(path string) (delegationWaitState, bool) {
 	return st, true
 }
 
+func selectActiveDelegationWait(waits []delegationWaitState, now, cutoff time.Time) (best delegationWaitState, found, sawStale bool) {
+	for _, st := range waits {
+		if st.Deadline.IsZero() || !now.Before(st.Deadline) {
+			if !cutoff.IsZero() && (st.Deadline.IsZero() || !st.Deadline.After(cutoff)) {
+				sawStale = true
+			}
+			continue
+		}
+		if !found || st.Deadline.Before(best.Deadline) {
+			best = st
+			found = true
+		}
+	}
+	return best, found, sawStale
+}
+
 // readDelegationWait returns the earliest active (unexpired at now) wait
-// deadline recorded for delegation id under waits/*.json, if any. Expired or
-// orphaned sidecars from crashed waiters are ignored so they never shadow
-// live waiters or persisted deadlines.
+// deadline recorded for delegation id under waits/*.json (or Postgres
+// qm_core.idempotency_keys), if any. Expired or orphaned sidecars from crashed
+// waiters are ignored so they never shadow live waiters or persisted deadlines,
+// and expired records past the sweep TTL trigger a best-effort bounded sweep.
 func readDelegationWait(id string, now time.Time) (delegationWaitState, bool) {
 	if validDelegationID(id) != nil {
 		return delegationWaitState{}, false
+	}
+	var cutoff time.Time
+	if !now.IsZero() {
+		cutoff = now.UTC().Add(-delegationWaitSweepTTL)
 	}
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return delegationWaitState{}, false
@@ -1434,31 +1666,42 @@ func readDelegationWait(id string, now time.Time) (delegationWaitState, bool) {
 		if lerr != nil {
 			return delegationWaitState{}, false
 		}
-		var best delegationWaitState
-		found := false
-		for _, st := range waits {
-			if st.Deadline.IsZero() || !now.Before(st.Deadline) {
-				continue
-			}
-			if !found || st.Deadline.Before(best.Deadline) {
-				best = st
-				found = true
-			}
+		best, found, sawStale := selectActiveDelegationWait(waits, now, cutoff)
+		if sawStale {
+			maybeSweepStaleDelegationWaits(now)
 		}
 		return best, found
 	}
+	best, found, sawStale := readLegacyDelegationWait(id, now, cutoff)
+	if sawStale {
+		maybeSweepStaleDelegationWaits(now)
+	}
+	return best, found
+}
+
+func readLegacyDelegationWait(id string, now, cutoff time.Time) (best delegationWaitState, found, sawStale bool) {
 	entries, err := os.ReadDir(delegationWaitsDir(id))
 	if err != nil {
-		return delegationWaitState{}, false
+		return delegationWaitState{}, false, false
 	}
-	var best delegationWaitState
-	found := false
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		st, ok := readDelegationWaitFile(filepath.Join(delegationWaitsDir(id), e.Name()))
-		if !ok || !now.Before(st.Deadline) {
+		path := filepath.Join(delegationWaitsDir(id), e.Name())
+		st, ok := readDelegationWaitFile(path)
+		if !ok {
+			if !cutoff.IsZero() {
+				if fi, serr := os.Stat(path); serr == nil && !fi.ModTime().UTC().After(cutoff) {
+					sawStale = true
+				}
+			}
+			continue
+		}
+		if !now.Before(st.Deadline) {
+			if !cutoff.IsZero() && !st.Deadline.After(cutoff) {
+				sawStale = true
+			}
 			continue
 		}
 		if !found || st.Deadline.Before(best.Deadline) {
@@ -1466,12 +1709,14 @@ func readDelegationWait(id string, now time.Time) (delegationWaitState, bool) {
 			found = true
 		}
 	}
-	return best, found
+	return best, found, sawStale
 }
 
 // loadDelegationWaits reads active (unexpired at now) wait sidecars for every
-// open delegation in ds.
+// open delegation in ds, running a throttled bounded sweep of stale wait
+// records when now is set.
 func loadDelegationWaits(ds []Delegation, now time.Time) map[string]delegationWaitState {
+	maybeSweepStaleDelegationWaits(now)
 	var out map[string]delegationWaitState
 	for _, d := range ds {
 		if d.Terminal {

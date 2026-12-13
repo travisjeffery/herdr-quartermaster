@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1599,6 +1600,219 @@ func TestMigration0008JournalEntriesDropTaskFKAndReviewSchemaConstraints(t *test
 	if !slices.Equal(gotTasks, wantTasks) {
 		t.Fatalf("qm_views.journal_v task_ids = %v, want %v", gotTasks, wantTasks)
 	}
+}
+
+type pgExplainPlanNode struct {
+	NodeType  string              `json:"Node Type"`
+	IndexName string              `json:"Index Name"`
+	Plans     []pgExplainPlanNode `json:"Plans"`
+}
+
+func explainPlanUsesIndex(t *testing.T, rawJSON []byte, wantIndex string) bool {
+	t.Helper()
+	var top []struct {
+		Plan pgExplainPlanNode `json:"Plan"`
+	}
+	if err := json.Unmarshal(rawJSON, &top); err != nil {
+		t.Fatalf("unmarshal EXPLAIN JSON: %v\nraw=%s", err, string(rawJSON))
+	}
+	var walk func(n pgExplainPlanNode) bool
+	walk = func(n pgExplainPlanNode) bool {
+		if n.IndexName == wantIndex {
+			return true
+		}
+		for _, child := range n.Plans {
+			if walk(child) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, entry := range top {
+		if walk(entry.Plan) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyMigration0009IndexesAndPlans(t *testing.T, ctx context.Context, pg *ephemeralPG, adminDB *DB) {
+	t.Helper()
+	wantIndexes := []string{
+		"idx_idempotency_keys_family_object",
+		"idx_idempotency_keys_delegation_wait_pending_created",
+	}
+	for _, idxName := range wantIndexes {
+		var (
+			valid bool
+			ready bool
+			owner string
+			def   string
+		)
+		err := adminDB.Pool().QueryRow(ctx, `
+			SELECT i.indisvalid, i.indisready, pg_get_userbyid(c.relowner), pg_get_indexdef(c.oid)
+			FROM pg_index i
+			JOIN pg_class c ON c.oid = i.indexrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'qm_core' AND c.relname = $1
+		`, idxName).Scan(&valid, &ready, &owner, &def)
+		if err != nil {
+			t.Fatalf("inspect index qm_core.%s: %v", idxName, err)
+		}
+		if !valid || !ready {
+			t.Fatalf("index %s invalid/not ready: valid=%v ready=%v def=%s", idxName, valid, ready, def)
+		}
+		if owner != RoleOwner {
+			t.Fatalf("index %s owner = %q, want %q", idxName, owner, RoleOwner)
+		}
+	}
+
+	// Seed realistic multi-family rows so the planner chooses both indexes
+	// naturally after ANALYZE without forcing enable_seqscan=off.
+	appDB := pg.openRole(t, RoleApp)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	if _, err := appDB.Pool().Exec(ctx, `
+		INSERT INTO qm_core.idempotency_keys (family, client_key, request_digest, object_id, state, result_json, created_at)
+		SELECT
+			CASE WHEN g % 4 = 0 THEN 'delegation-wait'
+			     WHEN g % 4 = 1 THEN 'lease'
+			     WHEN g % 4 = 2 THEN 'work'
+			     ELSE 'tap-t3' END,
+			'plan-key-' || g,
+			repeat('a', 64),
+			'dlg-' || lpad(to_hex(g), 12, '0'),
+			CASE WHEN g % 4 = 0 AND g <= 40 THEN 'pending' ELSE 'done' END,
+			jsonb_build_object('deadline', to_char($1::timestamptz - make_interval(mins => g), 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), 'nonce', lpad(to_hex(g), 16, '0')),
+			$1::timestamptz - make_interval(mins => g)
+		FROM generate_series(1, 600) AS g
+		ON CONFLICT (family, client_key) DO NOTHING
+	`, now); err != nil {
+		t.Fatalf("seed idempotency_keys for plan check: %v", err)
+	}
+	if _, err := adminDB.Pool().Exec(ctx, `ANALYZE qm_core.idempotency_keys`); err != nil {
+		t.Fatalf("ANALYZE qm_core.idempotency_keys: %v", err)
+	}
+
+	// 1. listDelegationWaits query selects idx_idempotency_keys_family_object.
+	var listPlan []byte
+	if err := appDB.Pool().QueryRow(ctx, `
+		EXPLAIN (FORMAT JSON)
+		SELECT result_json FROM qm_core.idempotency_keys
+		WHERE family = 'delegation-wait' AND object_id = 'dlg-000000000004'
+	`).Scan(&listPlan); err != nil {
+		t.Fatalf("EXPLAIN listDelegationWaits: %v", err)
+	}
+	if !explainPlanUsesIndex(t, listPlan, "idx_idempotency_keys_family_object") {
+		t.Fatalf("listDelegationWaits plan did not use idx_idempotency_keys_family_object:\n%s", string(listPlan))
+	}
+
+	// 2. SweepStaleDelegationWaits query selects idx_idempotency_keys_delegation_wait_pending_created.
+	tx, err := appDB.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin EXPLAIN tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	var sweepPlan []byte
+	if err := tx.QueryRow(ctx, `EXPLAIN (FORMAT JSON) `+sweepStaleDelegationWaitsSQL, now.Add(-15*time.Minute), 25).Scan(&sweepPlan); err != nil {
+		t.Fatalf("EXPLAIN sweepStaleDelegationWaitsSQL: %v", err)
+	}
+	if !explainPlanUsesIndex(t, sweepPlan, "idx_idempotency_keys_delegation_wait_pending_created") {
+		t.Fatalf("sweepStaleDelegationWaitsSQL plan did not use idx_idempotency_keys_delegation_wait_pending_created:\n%s", string(sweepPlan))
+	}
+	_ = tx.Rollback(ctx)
+
+	// Role boundary check: qm_worker remains denied on qm_core.idempotency_keys.
+	workerDB := pg.openRole(t, RoleWorker)
+	if _, err := workerDB.Pool().Exec(ctx, `DELETE FROM qm_core.idempotency_keys WHERE family = 'delegation-wait'`); !isPGCode(err, "42501") {
+		t.Fatalf("qm_worker delete idempotency_keys = %v, want PG 42501", err)
+	}
+}
+
+func TestMigration0009IdempotencyKeysDelegationWaitIndexes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fresh", func(t *testing.T) {
+		t.Parallel()
+		pg := startEphemeralPG(t, pgClusterOpts{})
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		db := pg.migrateAndSeedIdentity(t)
+		resIdem, err := db.Migrate(ctx)
+		if err != nil || len(resIdem.Applied) != 0 {
+			t.Fatalf("idempotent Migrate on fresh DB = (%+v, %v), want 0 newly applied", resIdem, err)
+		}
+		verifyMigration0009IndexesAndPlans(t, ctx, pg, db)
+	})
+
+	t.Run("upgrade_0008_to_0009", func(t *testing.T) {
+		t.Parallel()
+		pg := startEphemeralPG(t, pgClusterOpts{})
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		db, err := Open(ctx, pg.baseConfig(pg.osUser))
+		if err != nil {
+			t.Fatalf("open admin db: %v", err)
+		}
+		t.Cleanup(db.Close)
+
+		if err := db.BootstrapRoles(ctx); err != nil {
+			t.Fatalf("BootstrapRoles: %v", err)
+		}
+		migs, err := LoadMigrations()
+		if err != nil {
+			t.Fatalf("LoadMigrations: %v", err)
+		}
+		if len(migs) < 9 || migs[8].Name != "0009_idempotency_keys_delegation_wait_indexes" {
+			t.Fatalf("expected migration 0009_idempotency_keys_delegation_wait_indexes, got len=%d", len(migs))
+		}
+
+		res8, err := db.migrateWith(ctx, migs[:8])
+		if err != nil {
+			t.Fatalf("migrate 0001..0008: %v", err)
+		}
+		if res8.CurrentVersion != 8 {
+			t.Fatalf("CurrentVersion after 0001..0008 = %d, want 8", res8.CurrentVersion)
+		}
+		if _, err := db.EnsureIdentity(ctx, pg.installationID, pg.historyLineage); err != nil {
+			t.Fatalf("EnsureIdentity: %v", err)
+		}
+
+		// Seed pre-upgrade rows before applying 0009.
+		if _, err := db.Pool().Exec(ctx, `
+			INSERT INTO qm_core.idempotency_keys (family, client_key, request_digest, object_id, state, result_json)
+			VALUES
+				('delegation-wait', 'dlg-000000000001:pre1', repeat('b', 64), 'dlg-000000000001', 'pending', '{"deadline":"2026-12-10T10:00:00Z","nonce":"pre1"}'::jsonb),
+				('lease', 'lease-pre1', repeat('c', 64), 'ls-1', 'done', '{"ok":true}'::jsonb)
+		`); err != nil {
+			t.Fatalf("seed pre-0009 idempotency_keys: %v", err)
+		}
+
+		for _, idxName := range []string{"idx_idempotency_keys_family_object", "idx_idempotency_keys_delegation_wait_pending_created"} {
+			var reg *string
+			if err := db.Pool().QueryRow(ctx, `SELECT to_regclass($1)::text`, "qm_core."+idxName).Scan(&reg); err != nil {
+				t.Fatalf("check pre-0009 index %s: %v", idxName, err)
+			}
+			if reg != nil {
+				t.Fatalf("expected %s absent before 0009, got %q", idxName, *reg)
+			}
+		}
+
+		resAll, err := db.Migrate(ctx)
+		if err != nil {
+			t.Fatalf("Migrate to latest: %v", err)
+		}
+		if !slices.Contains(resAll.Applied, 9) || resAll.CurrentVersion != len(migs) {
+			t.Fatalf("Migrate result = %+v, want Applied containing 9 and CurrentVersion %d", resAll, len(migs))
+		}
+		resIdem, err := db.Migrate(ctx)
+		if err != nil || len(resIdem.Applied) != 0 {
+			t.Fatalf("idempotent Migrate after upgrade = (%+v, %v), want 0 newly applied", resIdem, err)
+		}
+
+		verifyMigration0009IndexesAndPlans(t, ctx, pg, db)
+	})
 }
 
 func ptrStr(s string) *string { return &s }
