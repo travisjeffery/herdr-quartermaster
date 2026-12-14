@@ -185,9 +185,12 @@ func unattended(cfg Config, h Herdr, prs map[string]PR) ([]Resumable, []Bead, er
 	if err != nil {
 		return nil, nil, err
 	}
-	agents, err := h.Agents()
+	agents, complete, err := h.observedAgents()
 	if err != nil {
 		return nil, nil, err
+	}
+	if !complete {
+		return nil, nil, errors.New("herdr agent listing unavailable; refusing to assume legacy workers exited")
 	}
 	live := map[string]bool{}
 	for _, a := range agents {
@@ -196,19 +199,84 @@ func unattended(cfg Config, h Herdr, prs map[string]PR) ([]Resumable, []Bead, er
 	return orphans(cfg, active, live, prs, cachedWorktrees(h.Worktrees))
 }
 
+// resolveResumeTarget decides whether an unreserved legacy bead resumes on
+// pi-rpc or Herdr and resolves its effective agent kind. Explicit --backend
+// pi-rpc fails closed on non-pi agents, non-pi roles, or remote hosts; implicit
+// worker_backend = "pi-rpc" falls back to Herdr for those cases.
+func resolveResumeTarget(cfg Config, b Bead, role EffectiveRole, kindFlag, backendFlag string) (useRPC bool, resolvedKind string, err error) {
+	if backendFlag != "" && backendFlag != "herdr" && backendFlag != rpcBackend {
+		return false, "", fmt.Errorf("unknown backend %q (want herdr or pi-rpc)", backendFlag)
+	}
+	if kindFlag != "" && !validKinds[kindFlag] {
+		return false, "", fmt.Errorf("unknown agent kind %q (%s)", kindFlag, kindList())
+	}
+	explicitRPC := backendFlag == rpcBackend
+	wantRPC := explicitRPC || (backendFlag == "" && cfg.WorkerBackend == rpcBackend)
+	if !wantRPC {
+		return false, resumeKind(cfg, b, kindFlag), nil
+	}
+	host := beadHost(b)
+	isRemote := host != "" && host != localHost
+	roleNonPi := roleUsesNonPiAgent(role)
+
+	candidateKind := kindFlag
+	if candidateKind == "" {
+		switch {
+		case validKinds[b.Assignee]:
+			candidateKind = b.Assignee
+		case role.Agent != "" && role.Agent != "auto":
+			candidateKind = role.Agent
+		default:
+			candidateKind = "pi"
+		}
+	}
+	if explicitRPC {
+		if candidateKind != "pi" {
+			return false, "", fmt.Errorf("pi-rpc requires --agent pi (resolved agent %q)", candidateKind)
+		}
+		if roleNonPi {
+			return false, "", fmt.Errorf("role %q sets agent %q, but pi-rpc requires pi", role.Name, role.Agent)
+		}
+		if isRemote {
+			return false, "", errors.New("pi-rpc is local only")
+		}
+		return true, "pi", nil
+	}
+	if candidateKind == "pi" && !roleNonPi && !isRemote {
+		return true, "pi", nil
+	}
+	return false, resumeKind(cfg, b, kindFlag), nil
+}
+
 // resume restarts the picked beads' agents; by is who decided, as for
 // dispatch.
 func resume(cfg Config, h Herdr, ids []string, kind, by string) ([]string, error) {
+	return resumeWithBackend(cfg, h, ids, kind, "", by)
+}
+
+func resumeWithBackend(cfg Config, h Herdr, ids []string, kind, backend, by string) ([]string, error) {
+	if backend != "" && backend != "herdr" && backend != rpcBackend {
+		return nil, fmt.Errorf("unknown backend %q (want herdr or pi-rpc)", backend)
+	}
+	if kind != "" && !validKinds[kind] {
+		return nil, fmt.Errorf("unknown agent kind %q (%s)", kind, kindList())
+	}
 	// Explicit native resumes restore only the saved session, with no replay.
 	if len(ids) == 1 && rpcExists(ids[0]) {
+		if backend == "herdr" {
+			return nil, fmt.Errorf("%s belongs to pi-rpc; use rpc resume, not a TUI worker", ids[0])
+		}
 		if kind != "" && kind != "pi" {
+			if backend == rpcBackend {
+				return nil, errors.New("pi-rpc requires --agent pi")
+			}
 			return nil, errors.New("cannot change a native worker to a TUI agent implicitly")
 		}
 		msg, err := rpcResume(cfg, ids[0], by)
 		return []string{msg}, err
 	}
-	if kind != "" && !validKinds[kind] {
-		return nil, fmt.Errorf("unknown agent kind %q (%s)", kind, kindList())
+	if backend == rpcBackend && kind != "" && kind != "pi" {
+		return nil, errors.New("pi-rpc requires --agent pi")
 	}
 	res, _, err := unattended(cfg, h, loadState().PRs)
 	if err != nil {
@@ -221,12 +289,21 @@ func resume(cfg Config, h Herdr, ids []string, kind, by string) ([]string, error
 		errs = append(errs, fmt.Errorf("%s: nothing to resume (not active, already has an agent, or no worktree)", id))
 	}
 	for _, r := range picked {
+		role, err := cfg.resolveRoleForBead(r.Bead, "")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", r.Bead.ID, err))
+			continue
+		}
+		if _, _, err := resolveResumeTarget(cfg, r.Bead, role, kind, backend); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", r.Bead.ID, err))
+			continue
+		}
 		auto, err := cfg.enforce(r.Bead, "resume", by)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", r.Bead.ID, err))
 			continue
 		}
-		msg, err := resumeOne(cfg, h, r, resumeKind(cfg, r.Bead, kind))
+		msg, err := resumeOneWithBackend(cfg, h, r, kind, backend)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", r.Bead.ID, err))
 			continue
@@ -260,6 +337,10 @@ func resumePrompt(id string) string {
 }
 
 func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
+	return resumeOneWithBackend(cfg, h, r, kind, "")
+}
+
+func resumeOneWithBackend(cfg Config, h Herdr, r Resumable, kindFlag, backend string) (string, error) {
 	lease, err := rpcLease(r.Bead.ID)
 	if err != nil {
 		return "", err
@@ -271,6 +352,13 @@ func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 	role, err := cfg.resolveRoleForBead(r.Bead, "")
 	if err != nil {
 		return "", err
+	}
+	useRPC, kind, err := resolveResumeTarget(cfg, r.Bead, role, kindFlag, backend)
+	if err != nil {
+		return "", err
+	}
+	if useRPC {
+		return resumeOneRPCLocked(cfg, h, r, role, lease)
 	}
 	if !validKinds[kind] {
 		return "", fmt.Errorf("unknown agent kind %q (%s)", kind, kindList())

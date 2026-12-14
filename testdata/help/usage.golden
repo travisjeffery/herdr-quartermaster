@@ -97,7 +97,7 @@ Usage:
                                                        against its ## Acceptance criteria; the operator's close skips it
   quartermaster sweep [--yes]                          list finished linked worktrees; --yes removes the safe ones
   quartermaster resume [<bead>...] [--agent K]         restart exited agents in their worktrees, continuing
-                [--by WHO]                             their last conversation (all resumable if none given)
+                [--backend herdr|pi-rpc] [--by WHO]    their last conversation (all resumable if none given)
   quartermaster stale [--days N] [--release]           claims with no agent or worktree untouched N days
                 [--by WHO]                             (default 7); --release reopens them
   quartermaster verify [<bead>...] [--yes]             stale beads with evidence they are already done; --yes

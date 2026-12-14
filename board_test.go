@@ -1257,3 +1257,62 @@ func TestBoardVisibilityNativePiRPCRowsPreserveProgressAndStage(t *testing.T) {
 		t.Fatalf("expected parent progress to refresh immediately to 3/4 ███░░ after doneMsg reload:\n%s", updatedScreen)
 	}
 }
+
+func TestBoardResumeUnderPiRPCDefaultRefreshesNative(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.WorkerBackend = rpcBackend
+	f := testFleet()
+	nativeWorkers := map[string]rpcVisibility{}
+	nativeLoads := 0
+	env := f.env()
+	env.resume = func(id, kind string) (string, error) {
+		f.calls = append(f.calls, fmt.Sprintf("resume %s kind=%s", id, kind))
+		nativeWorkers[id] = rpcVisibility{State: "running", Connected: true, Observed: t0}
+		return fmt.Sprintf("resumed pi-rpc on %s (branch test/%s, worktree /tmp/%s, fresh session); request resume-1", id, id, id), nil
+	}
+	env.native = func() map[string]rpcVisibility {
+		nativeLoads++
+		out := make(map[string]rpcVisibility, len(nativeWorkers))
+		for k, v := range nativeWorkers {
+			out[k] = v
+		}
+		return out
+	}
+	env.isNative = func(id string) bool {
+		_, ok := nativeWorkers[id]
+		return ok
+	}
+	env.viewNative = func(id, title string, links []string) error {
+		f.calls = append(f.calls, "view-native "+id)
+		return nil
+	}
+	m := newBoard(cfg, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.nativeAt, m.beadsTried = t0, t0, t0, t0
+
+	selectBead(t, m, "bk-gone")
+	press(t, m, "R", "y")
+
+	if !slices.Equal(f.calls, []string{"resume bk-gone kind="}) {
+		t.Fatalf("calls = %v", f.calls)
+	}
+	if m.quit {
+		t.Fatal("board quit on pi-rpc resume")
+	}
+	if !strings.Contains(m.status, "resumed pi-rpc on bk-gone") {
+		t.Fatalf("status = %q", m.status)
+	}
+	if nativeLoads == 0 {
+		t.Fatal("expected native visibility refresh after pi-rpc resume")
+	}
+	selectBead(t, m, "bk-gone")
+	press(t, m, "V")
+	if m.handoff == nil {
+		t.Fatal("expected V on resumed native row to set handoff to native viewer")
+	}
+	if err := m.handoff(); err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	if !slices.Contains(f.calls, "view-native bk-gone") {
+		t.Fatalf("expected V to open native conversation view after pi-rpc resume: %v", f.calls)
+	}
+}

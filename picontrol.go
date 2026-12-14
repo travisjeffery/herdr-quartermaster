@@ -82,6 +82,9 @@ type piResponse struct {
 	Error       string `json:"error"`
 	Idle        bool   `json:"idle"`
 	Queued      bool   `json:"queued"`
+	PID         int    `json:"pid,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	SessionFile string `json:"session_file,omitempty"`
 	HandoffHash string `json:"handoff_hash,omitempty"`
 	Session     string `json:"session,omitempty"`
 	Ack         string `json:"ack,omitempty"`
@@ -125,32 +128,38 @@ type piAsk struct {
 }
 
 func (c piControl) call(req piRequest) (piResponse, error) {
+	res, _, _, _, err := c.callWithPeer(req)
+	return res, err
+}
+
+func (c piControl) callWithPeer(req piRequest) (piResponse, int, uint32, bool, error) {
 	req.Token = c.token
 	conn, err := net.DialTimeout("unix", c.sock, piControlTimeout)
 	if err != nil {
-		return piResponse{}, err
+		return piResponse{}, 0, 0, false, err
 	}
 	defer conn.Close()
+	peerPID, peerUID, peerOK := unixConnPeerCred(conn)
 	_ = conn.SetDeadline(time.Now().Add(piControlTimeout))
 	b, err := json.Marshal(req)
 	if err != nil {
-		return piResponse{}, err
+		return piResponse{}, peerPID, peerUID, peerOK, err
 	}
 	if _, err := conn.Write(append(b, '\n')); err != nil {
-		return piResponse{}, err
+		return piResponse{}, peerPID, peerUID, peerOK, err
 	}
 	line, err := bufio.NewReader(conn).ReadBytes('\n')
 	if err != nil && len(line) == 0 {
-		return piResponse{}, err
+		return piResponse{}, peerPID, peerUID, peerOK, err
 	}
 	var res piResponse
 	if err := json.Unmarshal(line, &res); err != nil {
-		return piResponse{}, fmt.Errorf("bad reply from %s: %w", filepath.Base(c.sock), err)
+		return piResponse{}, peerPID, peerUID, peerOK, fmt.Errorf("bad reply from %s: %w", filepath.Base(c.sock), err)
 	}
 	if !res.OK {
-		return res, fmt.Errorf("%s: %s", filepath.Base(c.sock), res.Error)
+		return res, peerPID, peerUID, peerOK, fmt.Errorf("%s: %s", filepath.Base(c.sock), res.Error)
 	}
-	return res, nil
+	return res, peerPID, peerUID, peerOK, nil
 }
 
 // Prompt delivers text as a user message: at once when the worker is idle,

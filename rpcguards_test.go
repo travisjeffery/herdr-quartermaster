@@ -89,6 +89,70 @@ func TestRPCEnvironmentAndArgs(t *testing.T) {
 	}
 }
 
+func TestRPCWorkerEnvStripsProtectedAgentEnvAndDeduplicates(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
+	t.Setenv("QUARTERMASTER_PI_BASH_HOOKS", "/ambient/old.sh")
+	t.Setenv("QUARTERMASTER_LAYER", "desk")
+	cfg := Config{
+		BeadsDir: "/fixture/beads",
+		Agents: map[string]AgentConfig{
+			"pi": {
+				Env: []string{
+					"CUSTOM=value",
+					"QUARTERMASTER_PI_BASH_HOOKS=/configured/new.sh",
+					"QUARTERMASTER_LAYER=exec",
+					"QUARTERMASTER_COORDINATOR_LAYER=exec",
+					"QUARTERMASTER_RPC_PARK_FILE=/evil/park",
+					"QUARTERMASTER_RPC_HANDOFF_FILE=/evil/handoff",
+					"QUARTERMASTER_RPC=0",
+					"QUARTERMASTER_BEAD=wrong",
+					"QUARTERMASTER_STATE_DIR=/evil/state",
+					"BEADS_ACTOR=claude",
+					"BEADS_DIR=/evil/beads",
+					"HERDR_ENV=1",
+					"PI_SESSION_ID=wrong",
+				},
+			},
+		},
+	}
+	got := rpcWorkerEnv(cfg, "b-1")
+	counts := map[string]int{}
+	vals := map[string]string{}
+	for _, kv := range got {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", kv)
+		}
+		counts[k]++
+		vals[k] = v
+	}
+	for _, stripped := range []string{
+		"QUARTERMASTER_LAYER",
+		"QUARTERMASTER_COORDINATOR_LAYER",
+		"QUARTERMASTER_RPC_PARK_FILE",
+		"QUARTERMASTER_RPC_HANDOFF_FILE",
+		"HERDR_ENV",
+		"PI_SESSION_ID",
+	} {
+		if counts[stripped] != 0 {
+			t.Errorf("protected key %s leaked into rpcWorkerEnv: %q", stripped, vals[stripped])
+		}
+	}
+	for k, want := range map[string]string{
+		"CUSTOM":                      "value",
+		"QUARTERMASTER_PI_BASH_HOOKS": "/configured/new.sh",
+		"BEADS_ACTOR":                 "pi",
+		"BEADS_DIR":                   "/fixture/beads",
+		"QUARTERMASTER_BEAD":          "b-1",
+		"QUARTERMASTER_RPC":           "1",
+		"QUARTERMASTER_STATE_DIR":     stateDir(),
+	} {
+		if counts[k] != 1 || vals[k] != want {
+			t.Errorf("%s: count=%d val=%q, want count=1 val=%q", k, counts[k], vals[k], want)
+		}
+	}
+}
+
 func TestRPCHandledAndLateResponse(t *testing.T) {
 	launch := fixtureSupervisor(t)
 	launch()

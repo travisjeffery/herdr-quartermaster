@@ -117,7 +117,7 @@ Usage:
                                                        against its ## Acceptance criteria; the operator's close skips it
   quartermaster sweep [--yes]                          list finished linked worktrees; --yes removes the safe ones
   quartermaster resume [<bead>...] [--agent K]         restart exited agents in their worktrees, continuing
-                [--by WHO]                             their last conversation (all resumable if none given)
+                [--backend herdr|pi-rpc] [--by WHO]    their last conversation (all resumable if none given)
   quartermaster stale [--days N] [--release]           claims with no agent or worktree untouched N days
                 [--by WHO]                             (default 7); --release reopens them
   quartermaster verify [<bead>...] [--yes]             stale beads with evidence they are already done; --yes
@@ -426,7 +426,7 @@ func run(args []string) error {
 	harnessDirFlag := fs.String("harness-dir", "", "dispatch (role:autoresearch): source directory containing pinned .auto/ harness files")
 	var freezeFlags stringListFlag
 	fs.Var(&freezeFlags, "freeze", "dispatch (role:autoresearch): repo-relative file, dir, or glob frozen from edits (repeatable)")
-	backend := fs.String("backend", "", "dispatch: herdr (default) or pi-rpc (local, headless)")
+	backend := fs.String("backend", "", "dispatch, resume: herdr (default) or pi-rpc (local, headless)")
 	focus := fs.Bool("focus", false, "focus the new workspace")
 	repoFlag := fs.String("repo", "", "configure: the repository quartermaster works in, written to config.toml if it has none")
 	forgeFlag := fs.String("forge", "", "configure: git forge mode (github, auto, or none); auto-detected when omitted")
@@ -709,7 +709,7 @@ func run(args []string) error {
 	case "sweep":
 		return sweep(cfg, liveSweepEnv(h), *yes, os.Stdout)
 	case "resume":
-		lines, err := resume(cfg, h, pos, *kind, *by)
+		lines, err := resumeWithBackend(cfg, h, pos, *kind, *backend, *by)
 		fmt.Print(strings.Join(append(lines, ""), "\n"))
 		return err
 	case "stale":

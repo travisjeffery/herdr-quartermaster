@@ -483,7 +483,7 @@ if [ "$1" = --machine ]; then remote=1; shift 2; fi
 case "$1 $2" in
 "agent list")
   if [ -n "$remote" ]; then echo "{\"result\":{\"agents\":${FAKE_REMOTE_AGENTS:-[]}}}"; else echo "{\"result\":{\"agents\":${FAKE_LOCAL_AGENTS:-[]}}}"; fi ;;
-"worktree create")
+"worktree create"|"worktree open")
   echo '{"result":{"workspace":{"workspace_id":"w9"},"worktree":{"path":"/home/u/worktrees/x"},"root_pane":{"pane_id":"w9:p1"}}}' ;;
 "worktree list")
   echo "{\"result\":{\"worktrees\":${FAKE_WORKTREES:-[]}}}" ;;
