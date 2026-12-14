@@ -7,18 +7,16 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-// bd-proxy is the forced command behind a worker host's Beads key on the
+// bd-proxy is the forced command behind a worker host's compat key on the
 // desktop (docs/design/worker-hosts.md §5):
 //
 //	command="quartermaster bd-proxy --host server",restrict ssh-ed25519 AAAA… qm-beads@server
@@ -26,13 +24,10 @@ import (
 // The host's bd shim sends its arguments, each single-quoted, as the SSH
 // command; sshd hands them over in SSH_ORIGINAL_COMMAND. bd-proxy splits them
 // without a shell, refuses anything but an allowlisted bd subcommand and the
-// flags that would point bd at another database, and runs the request against
-// the configured store. Under the Postgres store backend it serves the request
-// through `quartermaster bd-compat` as qm_worker (ignoring --bd and never
-// setting BEADS_DIR or exec'ing legacy bd); under the legacy backend it pins
-// BEADS_DIR to the configured beads_dir and execs bd, so stdin, stdout and the
-// exit code pass straight through. The host name comes from the key line,
-// never the request.
+// flags that would point at another database, and serves the request against
+// the PostgreSQL store through `quartermaster bd-compat` as qm_worker
+// (ignoring the deprecated --bd flag and never exposing BEADS_DIR). The host
+// name comes from the key line, never the request.
 
 // bdProxyCommands are the bd subcommands a worker may run: reading and
 // updating issues, notes, labels, dependencies and memories. "close" is
@@ -222,13 +217,6 @@ func splitCommand(s string) ([]string, error) {
 	return words, nil
 }
 
-// bdProxyEnv is environ with every BEADS_ variable replaced by the pinned
-// database and the request's actor.
-func bdProxyEnv(environ []string, beadsDir, actor string) []string {
-	env := slices.DeleteFunc(slices.Clone(environ), func(kv string) bool { return strings.HasPrefix(kv, "BEADS_") })
-	return append(env, "BEADS_DIR="+beadsDir, "BEADS_ACTOR="+actor)
-}
-
 func bdProxyLog() string { return filepath.Join(stateDir(), "bd-proxy.log") }
 
 // logBDProxy appends one line per request: when, which host, the actor, the
@@ -261,19 +249,17 @@ func bdProxyPostgresGetenv(base func(string) string, actor string) func(string) 
 }
 
 // bdProxyRuntime holds side-effecting hooks for bdProxy so unit tests can
-// verify backend routing without replacing the test process via syscall.Exec.
+// verify routing and store access cleanly.
 type bdProxyRuntime struct {
 	getenv   func(string) string
 	stdout   io.Writer
 	stderr   io.Writer
-	execBD   func(host, bdPath, beadsDir string, req bdRequest) error
 	openTask func(ctx context.Context, cfg Config, getenv func(string) string, backend, actor string) (store.TaskStore, func(), error)
 }
 
 // bdProxy runs as the forced command: quartermaster bd-proxy --host <name>
-// [--bd <path>]. Under the legacy backend it returns only on refusal or
-// failure; otherwise bd replaces it. Under the Postgres store backend it runs
-// the request through `quartermaster bd-compat` without exec'ing legacy bd.
+// [--bd <path>]. It serves every allowed request through `quartermaster
+// bd-compat` against the PostgreSQL store.
 func bdProxy(cfg Config, args []string) error {
 	return bdProxyWith(cfg, args, bdProxyRuntime{})
 }
@@ -288,39 +274,29 @@ func bdProxyWith(cfg Config, args []string, rt bdProxyRuntime) error {
 	if rt.stderr == nil {
 		rt.stderr = os.Stderr
 	}
-	if rt.execBD == nil {
-		rt.execBD = execBD
-	}
 
 	fs := flag.NewFlagSet("bd-proxy", flag.ContinueOnError)
 	host := fs.String("host", "", "the worker host this key belongs to (from authorized_keys)")
-	bdPath := fs.String("bd", "", "legacy bd binary (default: bd on PATH; ignored under the Postgres store)")
+	_ = fs.String("bd", "", "deprecated; ignored (bd-proxy serves the Postgres store)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if !hostNameRE.MatchString(*host) {
 		return fmt.Errorf("bd-proxy: --host %q is not a host name", *host)
 	}
-	backend, err := cfg.resolvedStoreBackend(rt.getenv)
+	backend, err := resolveTaskStoreBackend(cfg, rt.getenv)
 	if err != nil {
 		return fmt.Errorf("bd-proxy: %w", err)
 	}
-	if backend == storeBackendLegacy && cfg.BeadsDir == "" {
-		return errors.New("bd-proxy: no beads_dir configured")
+	if backend != storeBackendPG {
+		return fmt.Errorf("bd-proxy: unsupported store backend %q", backend)
 	}
 	words, err := splitCommand(rt.getenv("SSH_ORIGINAL_COMMAND"))
 	if err == nil {
 		var req bdRequest
 		req, err = planBD(*host, words)
 		if err == nil {
-			switch backend {
-			case storeBackendPG:
-				return runBDProxyCompat(*host, cfg, rt, req)
-			case storeBackendLegacy:
-				return rt.execBD(*host, *bdPath, cfg.BeadsDir, req)
-			default:
-				return fmt.Errorf("bd-proxy: unsupported store backend %q", backend)
-			}
+			return runBDProxyCompat(*host, cfg, rt, req)
 		}
 		logBDProxy(*host, req, "denied: "+err.Error())
 	} else {
@@ -341,12 +317,6 @@ func bdProxyCompatEnv(host string, cfg Config, rt bdProxyRuntime, actor string) 
 	})
 	env.Backend = func() (string, error) { return storeBackendPG, nil }
 	env.User = func() (string, error) { return host, nil }
-	env.RealBD = func() (string, error) {
-		return "", errors.New("legacy bd is disabled under the Postgres store")
-	}
-	env.Replace = func(string, []string) error {
-		return errors.New("legacy bd exec is disabled under the Postgres store")
-	}
 	if rt.openTask != nil {
 		env.Open = func(ctx context.Context, backend, openActor string) (store.TaskStore, func(), error) {
 			return rt.openTask(ctx, pgCfg, getenv, backend, openActor)
@@ -360,24 +330,6 @@ func runBDProxyCompat(host string, cfg Config, rt bdProxyRuntime, req bdRequest)
 	env := bdProxyCompatEnv(host, cfg, rt, req.Actor)
 	if err := bdCompatCmd(env, req.Argv); err != nil {
 		return fmt.Errorf("bd-proxy: %w", err)
-	}
-	return nil
-}
-
-func execBD(host, bdPath, beadsDir string, req bdRequest) error {
-	if bdPath == "" {
-		p, err := exec.LookPath("bd")
-		if err != nil {
-			logBDProxy(host, req, "failed: bd not on PATH")
-			return errors.New("bd-proxy: bd is not on PATH; pass --bd in the authorized_keys command")
-		}
-		bdPath = p
-	}
-	logBDProxy(host, req, "allowed")
-	env := bdProxyEnv(os.Environ(), beadsDir, req.Actor)
-	if err := syscall.Exec(bdPath, append([]string{"bd"}, req.Argv...), env); err != nil {
-		logBDProxy(host, req, "failed: "+err.Error())
-		return fmt.Errorf("bd-proxy: exec %s: %w", bdPath, err)
 	}
 	return nil
 }

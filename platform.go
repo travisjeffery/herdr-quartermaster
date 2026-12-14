@@ -390,10 +390,14 @@ func (p platformEnv) installLaunchAgent(tmplName, label string, cfg Config, dir 
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 		return nil, err
 	}
+	beadsDir := ""
+	if !cfg.isPostgresStore(p.getenv) {
+		beadsDir = cfg.BeadsDir
+	}
 	content, err := renderLaunchAgentPlist(tmplName, launchdPlistData{
 		Label:    label,
 		Binary:   bin,
-		BeadsDir: cfg.BeadsDir,
+		BeadsDir: beadsDir,
 		Path:     strings.Join(searchPath, ":"),
 		LogPath:  logPath,
 	})

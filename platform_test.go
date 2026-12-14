@@ -646,9 +646,9 @@ func TestLaunchdServiceInstallUninstall(t *testing.T) {
 		getuid:  func() int { return 501 },
 	}
 	lookPath := fakeLookPath(map[string]string{
-		"bd":        "/opt/homebrew/bin/bd",
-		"pulumi":    "/opt/homebrew/bin/pulumi",
-		"osascript": "/usr/bin/osascript",
+		"quartermaster": "/opt/homebrew/bin/quartermaster",
+		"pulumi":        "/opt/homebrew/bin/pulumi",
+		"osascript":     "/usr/bin/osascript",
 	})
 	cfg := Config{BeadsDir: filepath.Join(home, "repo <1>", ".beads")}
 
@@ -853,6 +853,23 @@ func TestLaunchdServiceInstallUninstall(t *testing.T) {
 		}
 		if _, ok := envVars["PATH"]; !ok {
 			t.Errorf("missing PATH in env: %v", envVars)
+		}
+	})
+
+	t.Run("darwin plist omits BEADS_DIR under postgres store even when BeadsDir is set", func(t *testing.T) {
+		pgCfg := cfg
+		pgCfg.Store.Backend = storeBackendPG
+		if _, err := digestInstallOn(darwin, pgCfg, dir, lookPath, func(...string) error { return nil }); err != nil {
+			t.Fatalf("digestInstallOn(postgres): %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, launchdDigestLabel+".plist"))
+		if err != nil {
+			t.Fatalf("read plist: %v", err)
+		}
+		dict := parsePlistDict(t, raw)
+		envVars, _ := dict["EnvironmentVariables"].(map[string]any)
+		if _, ok := envVars["BEADS_DIR"]; ok {
+			t.Errorf("postgres darwin plist must omit BEADS_DIR: %v", envVars)
 		}
 	})
 }

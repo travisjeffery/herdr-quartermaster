@@ -29,11 +29,12 @@ import (
 // pooled PostgreSQL connections when [store] backend = "postgres" (or
 // QUARTERMASTER_STORE=postgres) is active.
 //
-// Invariant: when the resolved backend is "legacy" (the default), nothing in
-// this file opens a Postgres connection, reads cluster.json, creates files, or
-// writes Postgres state. When the resolved backend is "postgres", callers fail
-// closed on durability, identity, or connectivity errors rather than silently
-// falling back to legacy Dolt or state-dir files.
+// Invariant: retired legacy Dolt/MySQL backend names ("legacy", "dolt",
+// "mysql", "beads") fail closed. When [store] is omitted in isolated test
+// configs, nothing in this file opens a Postgres connection, reads
+// cluster.json, creates files, or writes Postgres state. When Postgres is
+// active, callers fail closed on durability, identity, or connectivity errors
+// rather than silently falling back to legacy Dolt or state-dir files.
 
 type runtimeConfigSlice struct {
 	Repo         string            `toml:"repo"`
@@ -156,7 +157,7 @@ func readRuntimeConfigSlice(configPath string) (runtimeConfigSlice, bool, error)
 		// loadConfig() and operator_prefs reload. Low-level store lookups
 		// (such as recording SourceOperatorPrefs degradation in source-health)
 		// keep the last valid Postgres config if this process was already on
-		// Postgres, and otherwise fall back to legacy so source-health.json
+		// Postgres, and otherwise leave the store inactive so source-health.json
 		// can still record the failure.
 		if ok && cached.lastPG != nil {
 			lp := *cached.lastPG
@@ -222,24 +223,25 @@ func runtimePGConfigSlice(getenv func(string) string) (string, StoreConfig, Conf
 	return storeBackendPG, StoreConfig{Backend: storeBackendPG}, Config{}, nil
 }
 
-// runtimeStoreResolution returns the active backend ("legacy" or "postgres"),
-// [store] overrides, and lightweight repo/prefix metadata resolved from getenv
-// and config.toml. QUARTERMASTER_STORE overrides [store] backend (and
-// QUARTERMASTER_STORE_BUNDLE); a non-empty QUARTERMASTER_STORE_BUNDLE selects
-// "postgres" when QUARTERMASTER_STORE is unset; default is "legacy".
+// runtimeStoreResolution returns the active backend ("postgres" or "" when
+// [store] is omitted), [store] overrides, and lightweight repo/prefix metadata
+// resolved from getenv and config.toml. Retired legacy Dolt/MySQL backend
+// values fail closed; a non-empty QUARTERMASTER_STORE_BUNDLE selects
+// "postgres" when QUARTERMASTER_STORE is unset.
 func runtimeStoreResolution(getenv func(string) string) (string, StoreConfig, Config, error) {
 	if getenv != nil {
 		if raw := strings.TrimSpace(getenv(storeBackendEnv)); raw != "" {
 			switch strings.ToLower(raw) {
-			case storeBackendLegacy:
-				return storeBackendLegacy, StoreConfig{}, Config{}, nil
 			case storeBackendPG:
 				if _, err := remoteStoreBundleDir(getenv); err != nil {
 					return "", StoreConfig{}, Config{}, err
 				}
 				return runtimePGConfigSlice(getenv)
 			default:
-				return "", StoreConfig{}, Config{}, fmt.Errorf("%s=%q: want %q or %q", storeBackendEnv, raw, storeBackendLegacy, storeBackendPG)
+				if isRetiredStoreBackend(raw) {
+					return "", StoreConfig{}, Config{}, retiredStoreBackendErr(storeBackendEnv, raw)
+				}
+				return "", StoreConfig{}, Config{}, fmt.Errorf("%w: %s=%q: want %q", store.ErrInvalidInput, storeBackendEnv, raw, storeBackendPG)
 			}
 		}
 		bundleDir, err := remoteStoreBundleDir(getenv)
@@ -252,14 +254,14 @@ func runtimeStoreResolution(getenv func(string) string) (string, StoreConfig, Co
 	}
 	cfgDir := configDirWith(getenv)
 	if cfgDir == "" {
-		return storeBackendLegacy, StoreConfig{}, Config{}, nil
+		return "", StoreConfig{}, Config{}, nil
 	}
 	slice, ok, err := readRuntimeConfigSlice(filepath.Join(cfgDir, "config.toml"))
 	if err != nil {
 		return "", StoreConfig{}, Config{}, err
 	}
 	if !ok || slice.Store.effectiveBackend() != storeBackendPG {
-		return storeBackendLegacy, StoreConfig{}, Config{}, nil
+		return "", StoreConfig{}, Config{}, nil
 	}
 	repoCfg := Config{Repo: slice.Repo, Repos: slice.Repos, RepoPrefixes: slice.RepoPrefixes, Store: slice.Store}
 	return storeBackendPG, slice.Store, repoCfg, nil

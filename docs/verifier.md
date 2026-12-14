@@ -274,8 +274,10 @@ When running `backend = "agy"` in headless `--sandbox` mode (especially with
   auto-deny and terminates the verifier with empty stdout.
 - **Core read-only CLI coverage.** Core `agy` (and aligned `claude`) rules
   include `gh pr`/`run`/`issue`/`release`/`workflow` read-only subcommands,
-  read-only `git` subcommands (with optional `git --no-pager`), `bd` and
-  `bd --readonly` `show`/`list`/`search`, `quartermaster distill list`/`show`,
+  read-only `git` subcommands (with optional `git --no-pager`),
+  `quartermaster task show`/`list`/`search`, `quartermaster show`,
+  `quartermaster memory get`, `bd` and `bd --readonly` `show`/`list`/`search`,
+  `quartermaster distill list`/`show`,
   and `kubectl get`/`describe` with optional leading `--context`,
   `-n`/`--namespace`, or `-A`/`--all-namespaces` flags.
 

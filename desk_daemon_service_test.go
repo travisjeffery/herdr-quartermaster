@@ -140,7 +140,6 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 			getenv: fakeEnv(map[string]string{
 				"QUARTERMASTER_CONFIG_DIR": "/tmp/cfg 50%/dir",
 				"QUARTERMASTER_STATE_DIR":  "/tmp/state$1/dir",
-				storeBackendEnv:            storeBackendLegacy,
 			}),
 		}
 		qmBin := `/home/user 100%/$dir/.local/bin/quartermaster`
@@ -163,7 +162,6 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 			`"BEADS_DIR=/home/o'brien/100%% \"work\" \\.beads"`,
 			`"QUARTERMASTER_CONFIG_DIR=/tmp/cfg 50%%/dir"`,
 			`QUARTERMASTER_STATE_DIR=/tmp/state$1/dir`,
-			`QUARTERMASTER_STORE=legacy`,
 			`"PATH=/home/user 100%%/$dir/.local/bin:/opt/pi 2%%/bin:/usr/local/bin:/usr/bin:/bin"`,
 		}
 		if !slices.Equal(svc["Environment"], wantEnv) {

@@ -1175,7 +1175,11 @@ func executorInstallOn(p platformEnv, cfg Config, dir string, lookPath func(stri
 		}
 		lines = append(lines, "wrote "+filepath.Join(dir, executorService))
 		dropIn := filepath.Join(dir, executorService+".d", toolName+".conf")
-		if err := writeAtomic(dropIn, []byte(unitDropIn("executor install", cfg.BeadsDir, executorSearchPathOn(p, lookPath)))); err != nil {
+		beadsDir := ""
+		if !cfg.isPostgresStore(p.getenv) {
+			beadsDir = cfg.BeadsDir
+		}
+		if err := writeAtomic(dropIn, []byte(unitDropIn("executor install", beadsDir, executorSearchPathOn(p, lookPath)))); err != nil {
 			return lines, err
 		}
 		lines = append(lines, "wrote "+dropIn)

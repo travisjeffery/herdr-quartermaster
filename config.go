@@ -233,16 +233,15 @@ type Config struct {
 	// separate-custody operator provenance ([authority]). Disabled by default.
 	Authority WaitAuthorityConfig `toml:"authority"`
 
-	// Store selects the persistence backend ([store] backend = "legacy" | "postgres")
-	// and optional dedicated Postgres path/socket overrides. Defaults to "legacy".
+	// Store configures the dedicated PostgreSQL persistence backend
+	// ([store] backend = "postgres") and optional path/socket overrides.
 	Store StoreConfig `toml:"store"`
 }
 
-// StoreConfig is [store] in config.toml. Backend defaults to "legacy" when
-// unset; setting backend = "postgres" routes Quartermaster persistence through
-// the dedicated local PostgreSQL cluster created by `quartermaster store init`.
-// QUARTERMASTER_STORE in the environment overrides Backend for one invocation
-// (for example QUARTERMASTER_STORE=legacy during an emergency rollback).
+// StoreConfig is [store] in config.toml. Setting backend = "postgres" routes
+// Quartermaster persistence through the dedicated local PostgreSQL cluster
+// created by `quartermaster store init`. Legacy Dolt/MySQL Beads backends
+// ("legacy", "dolt", "mysql", "beads") are retired and rejected fail-closed.
 type StoreConfig struct {
 	Backend             string `toml:"backend"`
 	DataDir             string `toml:"data_dir"`
@@ -255,12 +254,27 @@ type StoreConfig struct {
 	AuthorityWitnessDir string `toml:"authority_witness_dir"`
 }
 
-// effectiveBackend returns the configured store backend ("legacy" when unset).
+// isRetiredStoreBackend reports whether v names a retired legacy Dolt/MySQL
+// Beads store backend.
+func isRetiredStoreBackend(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case storeBackendLegacy, "dolt", "mysql", "beads":
+		return true
+	default:
+		return false
+	}
+}
+
+func retiredStoreBackendErr(source, raw string) error {
+	return fmt.Errorf("%w: %s=%q has been retired (legacy Dolt/MySQL Beads backend removed); use %q", store.ErrInvalidInput, source, raw, storeBackendPG)
+}
+
+// effectiveBackend returns "postgres" when configured, or "" when unset.
 func (s StoreConfig) effectiveBackend() string {
 	if s.Backend == storeBackendPG {
 		return storeBackendPG
 	}
-	return storeBackendLegacy
+	return ""
 }
 
 // pathFlags converts optional [store] path/connection overrides into the
@@ -286,27 +300,32 @@ func (s StoreConfig) pathFlags() storePathFlags {
 }
 
 // resolvedStoreBackend resolves the active backend with QUARTERMASTER_STORE
-// taking precedence over [store] backend, defaulting to "legacy".
+// taking precedence over [store] backend. Retired legacy Dolt/MySQL backends
+// fail closed.
 func (c Config) resolvedStoreBackend(getenv func(string) string) (string, error) {
 	if getenv != nil {
 		if raw := strings.TrimSpace(getenv(storeBackendEnv)); raw != "" {
-			switch v := strings.ToLower(raw); v {
-			case storeBackendLegacy:
-				return storeBackendLegacy, nil
+			switch strings.ToLower(raw) {
 			case storeBackendPG:
 				return storeBackendPG, nil
 			default:
-				return "", fmt.Errorf("%s=%q: want %q or %q", storeBackendEnv, raw, storeBackendLegacy, storeBackendPG)
+				if isRetiredStoreBackend(raw) {
+					return "", retiredStoreBackendErr(storeBackendEnv, raw)
+				}
+				return "", fmt.Errorf("%w: %s=%q: want %q", store.ErrInvalidInput, storeBackendEnv, raw, storeBackendPG)
 			}
 		}
 	}
 	switch c.Store.Backend {
-	case "", storeBackendLegacy:
-		return storeBackendLegacy, nil
+	case "":
+		return "", nil
 	case storeBackendPG:
 		return storeBackendPG, nil
 	default:
-		return "", fmt.Errorf("[store] backend=%q: want %q or %q", c.Store.Backend, storeBackendLegacy, storeBackendPG)
+		if isRetiredStoreBackend(c.Store.Backend) {
+			return "", retiredStoreBackendErr("[store] backend", c.Store.Backend)
+		}
+		return "", fmt.Errorf("%w: [store] backend=%q: want %q", store.ErrInvalidInput, c.Store.Backend, storeBackendPG)
 	}
 }
 
@@ -342,9 +361,12 @@ func (c *Config) validateStore(md *toml.MetaData) error {
 		}
 	}
 	switch c.Store.Backend {
-	case "", storeBackendLegacy, storeBackendPG:
+	case "", storeBackendPG:
 	default:
-		return fmt.Errorf("[store] unknown backend %q (%q or %q)", c.Store.Backend, storeBackendLegacy, storeBackendPG)
+		if isRetiredStoreBackend(c.Store.Backend) {
+			return retiredStoreBackendErr("[store] backend", c.Store.Backend)
+		}
+		return fmt.Errorf("[store] unknown backend %q (only %q is supported)", c.Store.Backend, storeBackendPG)
 	}
 	var err error
 	if c.Store.DataDir, err = validateStoreConfigPath("data_dir", c.Store.DataDir); err != nil {

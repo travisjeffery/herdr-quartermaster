@@ -266,8 +266,8 @@ func completeBoardRun(env promptEnv, id string, selected boardRunSelection, resu
 		return "", fmt.Errorf("missing selected RUN")
 	}
 	backend, err := env.cfg.resolvedStoreBackend(os.Getenv)
-	if err != nil || backend != storeBackendLegacy {
-		return "", fmt.Errorf("Board RUN reporting requires legacy storage")
+	if err != nil || backend == storeBackendPG {
+		return "", fmt.Errorf("Board RUN reporting is not supported on the PostgreSQL store")
 	}
 	b, err := env.runBD.snapshot(id)
 	if err != nil {

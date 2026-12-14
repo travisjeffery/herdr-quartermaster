@@ -298,7 +298,7 @@ func TestRenderDigestAndSummary(t *testing.T) {
 		"## Changed since the last digest (0)\n\n_Nothing._",
 		"## Needs you (3)\n\n- **app-ask** P1 Pick a rollout order · @claude · STALE since 6h ago\n  - QUESTION:",
 		"## Backlog (9)",
-		"- _and 4 more; `bd list --status open` for all of them_",
+		"- _and 4 more; `quartermaster task list --status open` for all of them_",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("digest lacks %q:\n%s", want, out)
@@ -381,8 +381,8 @@ func TestDigestInstall(t *testing.T) {
 	var ran []string
 	systemctl := func(args ...string) error { ran = append(ran, strings.Join(args, " ")); return nil }
 	lookPath := func(tool string) (string, error) {
-		if tool == "bd" {
-			return "/opt/mise/bd/bd", nil
+		if tool == "quartermaster" {
+			return "/opt/mise/qm/quartermaster", nil
 		}
 		return "", errors.New("not found")
 	}
@@ -414,17 +414,27 @@ func TestDigestInstall(t *testing.T) {
 	}
 	drop, _ := os.ReadFile(filepath.Join(dir, digestService+".d", toolName+".conf"))
 	if !strings.Contains(string(drop), "Environment=BEADS_DIR=/home/me/src/app/.beads\n") ||
-		!strings.Contains(string(drop), "Environment=PATH=/opt/mise/bd:/usr/local/bin:/usr/bin:/bin\n") {
+		!strings.Contains(string(drop), "Environment=PATH=/opt/mise/qm:/usr/local/bin:/usr/bin:/bin\n") {
 		t.Errorf("drop-in:\n%s", drop)
+	}
+	// Postgres store omits BEADS_DIR from the drop-in even when cfg.BeadsDir is populated.
+	pgCfg := cfg
+	pgCfg.Store.Backend = storeBackendPG
+	if _, err := digestInstallOn(linux, pgCfg, dir, lookPath, systemctl); err != nil {
+		t.Fatal(err)
+	}
+	pgDrop, _ := os.ReadFile(filepath.Join(dir, digestService+".d", toolName+".conf"))
+	if strings.Contains(string(pgDrop), "BEADS_DIR=") {
+		t.Errorf("postgres digest drop-in must omit BEADS_DIR:\n%s", pgDrop)
 	}
 	shims := filepath.Join(home, "mise", "shims")
 	if err := os.MkdirAll(shims, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := digestSearchPathOn(linux, lookPath, shims); !slices.Equal(got, []string{"/opt/mise/bd", shims, "/usr/local/bin", "/usr/bin", "/bin"}) {
+	if got := digestSearchPathOn(linux, lookPath, shims); !slices.Equal(got, []string{"/opt/mise/qm", shims, "/usr/local/bin", "/usr/bin", "/bin"}) {
 		t.Errorf("search path with shims = %v", got)
 	}
-	if want := []string{"daemon-reload", "enable --now " + digestTimer}; !slices.Equal(ran, want) {
+	if want := []string{"daemon-reload", "enable --now " + digestTimer, "daemon-reload", "enable --now " + digestTimer}; !slices.Equal(ran, want) {
 		t.Errorf("systemctl %q, want %q", ran, want)
 	}
 

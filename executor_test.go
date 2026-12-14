@@ -574,6 +574,16 @@ func TestExecutorInstall(t *testing.T) {
 	if !slices.Equal(calls, []string{"daemon-reload", "enable --now " + executorService, "restart " + executorService}) {
 		t.Errorf("systemctl %q", calls)
 	}
+	// Postgres store omits BEADS_DIR from the executor drop-in.
+	pgCfg := cfg
+	pgCfg.Store.Backend = storeBackendPG
+	if _, err := executorInstallOn(linux, pgCfg, dir, lookPath, systemctl); err != nil {
+		t.Fatal(err)
+	}
+	pgDrop, _ := os.ReadFile(filepath.Join(dir, executorService+".d", toolName+".conf"))
+	if strings.Contains(string(pgDrop), "BEADS_DIR=") {
+		t.Errorf("postgres executor drop-in must omit BEADS_DIR:\n%s", pgDrop)
+	}
 	calls = nil
 	if _, err := executorUninstallOn(linux, dir, systemctl); err != nil {
 		t.Fatal(err)

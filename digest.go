@@ -852,7 +852,7 @@ func renderDigest(d Digest) string {
 			writeItem(it)
 		}
 		if len(shown) < len(items) {
-			fmt.Fprintf(&s, "- _and %d more; `bd list --status open` for all of them_\n", len(items)-len(shown))
+			fmt.Fprintf(&s, "- _and %d more; `quartermaster task list --status open` for all of them_\n", len(items)-len(shown))
 		}
 	}
 	return s.String()

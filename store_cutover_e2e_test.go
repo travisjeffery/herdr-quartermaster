@@ -31,8 +31,9 @@ import (
 //     event log + LISTEN qm_events + cur1.* + notify feed + D9 local keys,
 //     delegations/jobs/QMP keys, all operational stores, and `query`.
 //  4. Verify frozen legacy files remained byte-identical during Postgres runs.
-//  5. Run `store export-legacy`, test `QUARTERMASTER_STORE=legacy` override,
-//     flip config back to `"legacy"`, stop Postgres, and verify legacy resumes.
+//  5. Verify retired `store export-legacy`, `store rollback-check`, and legacy
+//     backend overrides (`QUARTERMASTER_STORE=legacy` / `[store] backend = "legacy"`)
+//     all fail closed rather than falling back to Dolt/MySQL or legacy files.
 func TestStoreCutoverParityAndRollbackE2E(t *testing.T) {
 	closeRuntimeStores()
 	t.Cleanup(closeRuntimeStores)
@@ -1230,62 +1231,38 @@ port = %d
 		}
 	}
 
-	// 5. Export post-cutover deltas via `store export-legacy` and verify rollback toggle.
-	t.Run("export_legacy_and_rollback", func(t *testing.T) {
-		exportDir := filepath.Join(fx.root, "export-legacy")
-		var expOut bytes.Buffer
-		if err := storeExportLegacyCmd(storeOpsEnv{Stdout: &expOut, Stderr: &bytes.Buffer{}}, []string{
-			"--out", exportDir,
-			"--data-dir", fx.flags.dataDir,
-			"--config-dir", fx.flags.configDir,
-			"--backup-dir", fx.flags.backupDir,
-			"--socket-dir", fx.flags.socketDir,
-			"--database", fx.flags.database,
-			"--port", strconv.Itoa(fx.flags.port),
-			"--json",
-		}); err != nil {
-			t.Fatalf("store export-legacy: %v", err)
-		}
-		if _, err := os.Stat(filepath.Join(exportDir, "tasks.jsonl")); err != nil {
-			t.Fatalf("expected exported tasks.jsonl: %v", err)
-		}
-		exportedTasks, err := os.ReadFile(filepath.Join(exportDir, "tasks.jsonl"))
-		if err != nil || !strings.Contains(string(exportedTasks), "Infra Postgres task") {
-			t.Fatalf("expected post-cutover task in export-legacy bundle, got %s", string(exportedTasks))
+	// 5. Verify retired legacy export/rollback subcommands and legacy backend toggles fail closed.
+	t.Run("retired_legacy_rollback_fails_closed", func(t *testing.T) {
+		for _, sub := range []string{"export-legacy", "rollback-check"} {
+			if err := storeCmd(storeOpsEnv{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}, []string{sub}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("store %s err = %v, want retired ErrInvalidInput", sub, err)
+			}
 		}
 
-		// Env override QUARTERMASTER_STORE=legacy immediately disables Postgres while config still says postgres.
-		t.Setenv(storeBackendEnv, storeBackendLegacy)
-		if pg, err := runtimeStoreIsPostgres(); err != nil || pg {
-			t.Fatalf("QUARTERMASTER_STORE=legacy override failed: pg=%v err=%v", pg, err)
-		}
-		if _, err := writeShims(filepath.Join(fx.root, "quartermaster")); err != nil {
-			t.Fatalf("writeShims on env rollback: %v", err)
-		}
-		if _, err := os.Stat(filepath.Join(fx.stateDir, "shims", "bd")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected shims/bd removed on rollback, stat err = %v", err)
-		}
-		if _, err := os.Stat(filepath.Join(fx.stateDir, "bd-shims", "bd")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected bd-shims/bd removed on rollback, stat err = %v", err)
+		// Retired env overrides fail closed immediately rather than disabling Postgres.
+		for _, retired := range []string{storeBackendLegacy, "dolt", "mysql", "beads"} {
+			t.Setenv(storeBackendEnv, retired)
+			if _, err := runtimeStoreIsPostgres(); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("QUARTERMASTER_STORE=%s runtimeStoreIsPostgres err = %v, want retired ErrInvalidInput", retired, err)
+			}
+			if _, _, err := openRuntimePG(ctx); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("QUARTERMASTER_STORE=%s openRuntimePG err = %v, want retired ErrInvalidInput", retired, err)
+			}
 		}
 
-		// Config rollback to backend = "legacy" + stopping Postgres resumes cleanly on frozen legacy files.
+		// Setting [store] backend = "legacy" in config.toml fails closed on loadConfig and openRuntimePG.
 		t.Setenv(storeBackendEnv, "")
-		writeBackendConfig(storeBackendLegacy)
+		retiredCfg := fmt.Sprintf("repo = %q\n\n[store]\nbackend = %q\n", fx.root, storeBackendLegacy)
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(retiredCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		closeRuntimeStores()
+		if _, err := loadConfig(); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("loadConfig with backend=legacy err = %v, want retired ErrInvalidInput", err)
+		}
+		if _, _, err := openRuntimePG(ctx); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("openRuntimePG with backend=legacy err = %v, want retired ErrInvalidInput", err)
+		}
 		fx.stopPG()
-
-		if rt, ok, err := openRuntimePG(ctx); err != nil || ok || rt != nil {
-			t.Fatalf("openRuntimePG after rollback = (%v, %v, %v), want (nil, false, nil)", rt, ok, err)
-		}
-		// Legacy state reads still see the intact pre-cutover state with Postgres stopped!
-		legAuto, err := loadAutonomy()
-		if err != nil || legAuto.Level == nil || *legAuto.Level != 5 || len(legAuto.Breakers) != 0 {
-			t.Fatalf("legacy loadAutonomy after rollback = (%+v, %v), want pre-cutover state", legAuto, err)
-		}
-		legFrs, err := readFrictionFromDir(fx.stateDir, time.Time{})
-		if err != nil || len(legFrs) != 1 || legFrs[0].Summary != "pre-cutover friction" {
-			t.Fatalf("legacy friction after rollback = (%+v, %v), want pre-cutover friction only", legFrs, err)
-		}
 	})
 }

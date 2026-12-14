@@ -234,8 +234,8 @@ enabled = true            # default true; false disables scan, digest surfacing,
 window_days = 7           # default lookback window in days when --since is omitted (1..365)
 min_occurrences = 2       # minimum repeated occurrences for pattern-grouped friction signals (>= 1)
 
-# [store]                 # persistence backend (docs/design/postgres-store-rfc.md)
-# backend = "legacy"      # "legacy" (default; zero Postgres connections/files) or "postgres" (opt-in managed PG)
+[store]                   # PostgreSQL persistence store (docs/design/postgres-store-rfc.md)
+backend = "postgres"      # PostgreSQL is the sole persistence backend (retired legacy/dolt/mysql/beads values fail closed)
 # data_dir = "~/.local/share/quartermaster/pg"  # optional PG data root override
 # pgdata = ""             # optional explicit PGDATA directory override
 # config_dir = ""         # optional managed postgresql.conf/pg_hba.conf directory override
@@ -262,78 +262,30 @@ cow = "auto"              # "auto" (default: use git-coworktree when on PATH, fa
 - **`[agents.<kind>] coordinator_args`:** Replace `args` when that kind runs the coordinator, and only then: to run the coordinator on a different model from the workers, say. Unset, the coordinator starts with `args` like a worker (pi without `args` or `coordinator_args` uses its default coordinator model); `coordinator_args = []` starts it with none. The kind's `env` still applies.
 - **Effort-first calibration (`effort`, `coordinator_effort`, `desk_effort`, `[roles.<name>]`):** Tune reasoning depth through effort presets rather than adding prose emphasis boosters to prompts (see [docs/roles.md](roles.md#effort-first-calibration)). `[agents.<kind>]` accepts optional `effort` (alias `thinking`) for workers and `coordinator_effort` (alias `coordinator_thinking`) for the coordinator; `[delegated]` accepts `desk_effort` (alias `desk_thinking`) for the desk session. Setting `"inherit"` on `[agents.<kind>] effort` is a no-op on base `args` (it does not strip an explicit flag placed in `args`), while `coordinator_effort = "inherit"` clears an inherited worker `effort` and `desk_effort = "inherit"` clears an inherited coordinator effort without changing other args. Each role in `[roles.<name>]` overrides the base agent effort with its calibrated default (`reviewer`/`autoresearch` = `high`, `investigator` = `medium`, `rollout` = `low`, `implementer` = agent default) or its configured `effort`/`thinking` (`"inherit"` keeps the base agent args). Setting both `effort` and `thinking` (or an invalid `pi` level) fails config loading closed.
 - **`[agents.<kind>] bypass_args`:** Follow `args` only when a worker starts on this machine under a 9 lease; the coordinator never gets them. They default to `--dangerously-skip-permissions` for Claude and `--dangerously-bypass-approvals-and-sandbox` for Codex; Muse, pi and agy have none (agy's own switch, `--dangerously-skip-permissions`, is there if you name it), and `bypass_args = []` keeps a kind off bypass. A launch mode is fixed when the agent starts, so when a worker's level crosses 9 (set, lowered, lease expired or autonomy turned off) the ticker waits for it to go idle, asks it to `/exit`, and resumes it with the right args, keeping the conversation. A worker due that relaunch gets no prompts, queued briefs or level notices first. A worker at `needs_me` is left until it is answered.
-- **Pane environment (`BEADS_ACTOR`, `BEADS_DIR`, and `env`):** Before starting any agent, quartermaster exports `BEADS_ACTOR` (the kind) and `BEADS_DIR` (`beads_dir`) in its pane, so `bd` finds the database from a worktree. Claude and Codex can set these in their own configs; Muse can't. Then it exports that kind's `[agents.<kind>] env`, each entry `NAME=value` with the value shell-quoted, on local and remote hosts alike: telemetry settings, say, that every worker of a kind should start with. `BEADS_ACTOR` and `BEADS_DIR` can't be set there.
+- **Pane environment (`BEADS_ACTOR` and `env`):** Before starting any agent, quartermaster exports `BEADS_ACTOR` (the kind) in its pane and prepends the `bd` compatibility shim (`shims/bd` or `bd-shims/bd`) on `PATH` while `[store] backend = "postgres"` is active (omitting `BEADS_DIR`) so any `bd` call routes through `quartermaster bd-compat`. Then it exports that kind's `[agents.<kind>] env`, each entry `NAME=value` with the value shell-quoted, on local and remote hosts alike: telemetry settings, say, that every worker of a kind should start with. `BEADS_ACTOR` and `BEADS_DIR` can't be set there.
 - **`coordinator_rules`:** Appended, one bullet each, to the Rules section of the guide the coordinator starts with: standing instructions of your own that the built-in rules don't cover.
 - **`herdr_socket` and ticker health:** The ticker always follows `herdr_socket` (herdr's default server unless set), not the server that happened to start it: every herdr server that loads the plugin runs its startup, and a ticker on a server without the coordinator sees no agents. If the coordinator runs in a named session, set it to that session's socket (`~/.config/herdr/sessions/<name>/herdr.sock`). Local Herdr read and sidebar/notification RPCs talk directly to the Unix socket over JSON-RPC with no subprocess spawn, automatically falling back to the `herdr` CLI for `--machine` remote hosts, custom `HERDR_BIN_PATH` overrides, absent sockets, or CLI-only subcommands. `quartermaster ticker status` prints the socket the ticker follows, `quartermaster context` warns when it isn't the coordinator's, and `quartermaster ticker start` moves a ticker that is on the wrong one. `quartermaster ticker status` also shows how long ago each pass last ran (`tick 4s ago · gh 41s ago · nudge 10m ago · verify 21m ago`) and warns when a pass is more than three intervals late, when gh is failing, or when verify is paused below `gh_min_remaining`. The log records only actions, so a quiet `ticker.log` doesn't mean a stopped ticker; check `ticker status`.
-- **Multiple repositories (`repo` and `repos`):** `repo` is the default repository. A bead whose work is in another one carries the label `repo:<name>` for a name in `repos` (`bd label add <bead> repo:infra`); its worktree, branch and PRs then live in that repository, and `quartermaster context` tags its thread `[infra]`. A `repo:` label naming no configured repository falls back to `repo` and shows as a warning in `quartermaster context`.
+- **Multiple repositories (`repo` and `repos`):** `repo` is the default repository. A bead whose work is in another one carries the label `repo:<name>` for a name in `repos` (`quartermaster task label add <bead> repo:infra`); its worktree, branch and PRs then live in that repository, and `quartermaster context` tags its thread `[infra]`. A `repo:` label naming no configured repository falls back to `repo` and shows as a warning in `quartermaster context`.
 - **Copy-on-write local worktrees (`[worktrees]`):** On the local host, `cow = "auto"` (the default) creates new worker worktrees with `git coworktree add` when `git-coworktree` is installed on `PATH`, then attaches Herdr to the exact checkout directory via `herdr worktree open --path`. If `git-coworktree` is missing or fails, `"auto"` logs a diagnostic warning and falls back cleanly to `herdr worktree create`; set `cow = "always"` to fail closed instead, or `cow = "off"` to skip `git-coworktree`. Target paths follow Herdr's `<worktree_root>/<repo_name>/<sanitized_branch>` layout using `[worktrees] directory`, then Herdr's `[worktrees] directory` (`$HERDR_CONFIG_PATH` or `~/.config/herdr/config.toml`), else `~/.herdr/worktrees`. Remote worker hosts always keep using `herdr worktree create` unchanged.
   - **Timeouts and failed adds:** `git coworktree add` gets 120 seconds. When they run out, Quartermaster sends `SIGTERM` to its whole process group (git, `git-coworktree` and their children), which lets `git-coworktree` remove the worktree it was building, then `SIGKILL` 10 seconds later. After any failed add, it removes the worktree that add registered at the target path, including one left locked as `initializing`, and deletes the branch the add created with `-b` while that branch still points at its start commit and nothing has it checked out. Only then does `"auto"` fall back. If a worktree for the branch is still registered, it fails instead, so `herdr worktree open` never attaches to a partial checkout. `"always"` cleans up the same way before failing. If the repository's worktrees can't be listed beforehand, `"auto"` falls back without running `git-coworktree`.
   - **Same-filesystem requirement:** Instant block-sharing CoW clones require the base repository and the worktree root directory to live on the **same** reflink-capable filesystem — **btrfs** or **XFS** (`reflink=1`) on Linux, or **APFS** on macOS. If the base repo and worktree root are on different filesystems or mounts (for example `/home` and `/data` on separate devices), `git-coworktree` and `cp` fall back safely to standard copies rather than sharing extents.
   - **`[worktrees.include]`:** Maps `"*"` or a repository directory basename (or `[repos]` key) to repository-relative gitignored paths or globs (e.g., `node_modules/`, `.venv/`, `packages/*/node_modules/`, `.env`). After creating a local worktree (via either `git-coworktree` or `herdr worktree create`), Quartermaster clones matching entries with OS-native reflinks (`cp --reflink=auto -a` on Linux, which falls back to a regular copy by itself; `cp -c -a` with `cp -a` fallback on macOS) without adding untracked `.worktreeinclude` files to the repository. Entries are cloned only if they exist in the base repo, are gitignored (`git check-ignore`), contain zero tracked files in either repo or worktree, stay strictly within repository/worktree boundaries (no `..`, `.git`, symlink escapes, or nested worktrees), and do not already exist in the new worktree.
 - **Global worker instructions:** `~/.config/quartermaster/instructions.md` is added to every worker's brief.
 
-## Beads reads: cache and Dolt server mode
+## Storage backend (`[store]`) and task ID prefixes (`[repo_prefixes]`)
 
-Quartermaster keeps **`bd` as the sole writer** for all mutations (`create`, `update`, `note`, `label`, `dep`, `close`) so Beads retains exclusive ownership of schema, locking, and hooks, while accelerating local read paths in two modes:
+Quartermaster persists all task, operational, and governance state in a local managed PostgreSQL cluster configured with `[store] backend = "postgres"` (the sole supported backend; `quartermaster configure` writes it by default):
 
-### Embedded Dolt (`.beads/last-touched` cache)
+- **`"postgres"`:** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, autonomy dial/leases/breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, distillation, friction, tap replay nonces, and single-authority `ApplyWait` governance through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed.
+- **Retired legacy Dolt/MySQL backends:** Setting `[store] backend` or `QUARTERMASTER_STORE` to `"legacy"`, `"dolt"`, `"mysql"`, or `"beads"` fails closed with an explicit retirement error. `quartermaster task`, `quartermaster memory`, `quartermaster bd-compat`, and `quartermaster bd-proxy` always operate against PostgreSQL.
 
-In default embedded Dolt mode, Quartermaster caches read-only `bd list` and `bd ready` JSON snapshots under `$QUARTERMASTER_STATE_DIR/beads-cache/` (permissions `0700`/`0600`). Each snapshot is keyed by the resolved `.beads` directory, `.beads/last-touched` (mtime, size, and content), `.beads/metadata.json` (mtime and size), and — when present — the embedded Dolt `noms/manifest` root hash.
+Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`, `authority_witness_dir`) let non-default or test clusters live outside the standard XDG paths (`~/.local/share/quartermaster/pg` by default) and configure the rollback-independent authority witness directory (overridden by `QUARTERMASTER_AUTHORITY_WITNESS_DIR`, and on `store witness` by `--witness-dir`; see [docs/store-authority-witness.md](store-authority-witness.md)). Daemon, CLI, and `quartermaster query` commands inherit these `[store]` overrides from `config.toml`; lifecycle subcommands (`store init|doctor|backup|restore|restore-verify|import|divergence|reopen|witness`) resolve cluster paths from the standard XDG paths unless passed explicit `--data-dir` / `--pgdata` / `--socket-dir` / `--database` / `--port` flags, while `store reopen` and `store witness` inherit `[store] authority_witness_dir` when no environment or flag override is set. Retired `store export-legacy` and `store rollback-check` subcommands fail closed. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
 
-- Unchanged reads (`NonClosed`, `Active`, `Next`, `Ready`, and board/ticker lists) serve directly from the disk snapshot in milliseconds with zero `bd` spawns.
-- Any database write invalidates the cache immediately (including label/dependency updates that change the Dolt manifest without rewriting `last-touched`), and absent `last-touched` bypasses the cache completely.
-- `Ready()` cache entries also expire after 60 seconds so `defer_until` timestamps become ready promptly.
-
-### Dolt server mode (`dolt_mode = "server"`)
-
-When your Beads database runs against a persistent `dolt sql-server` (`"dolt_mode": "server"` in `.beads/metadata.json`, a non-localhost `dolt_server_host`, or `BEADS_DOLT_SERVER_MODE=1`), Quartermaster detects server mode automatically and executes read-only SQL queries (`NonClosed`, `Active`, `Next`, `Ready`, `Show`, `Recall`) directly over a lightweight pure-Go MySQL protocol client — avoiding `bd` subprocess startup and embedded gate-lock contention altogether.
-
-```json
-{
-  "backend": "dolt",
-  "dolt_mode": "server",
-  "dolt_database": "myproject",
-  "dolt_server_host": "127.0.0.1",
-  "dolt_server_port": 3307,
-  "dolt_server_user": "root"
-}
-```
-
-Connection resolution matches `bd dolt --help`:
-
-| Setting | Resolution order (highest priority first) |
-|---|---|
-| Host | `BEADS_DOLT_SERVER_HOST` → `metadata.json` `dolt_server_host` → `.beads/config.yaml` `dolt.host` → `127.0.0.1` |
-| Port | `BEADS_DOLT_SERVER_PORT` / `BEADS_DOLT_PORT` → `.beads/dolt-server.port` → `metadata.json` `dolt_server_port` → `.beads/config.yaml` `dolt.port` → `3307` |
-| Unix socket | `BEADS_DOLT_SERVER_SOCKET` → `metadata.json` `dolt_server_socket` |
-| User | `BEADS_DOLT_SERVER_USER` → `metadata.json` `dolt_server_user` → `.beads/config.yaml` `dolt.user` → `root` |
-| Database | `BEADS_DOLT_SERVER_DATABASE` → `metadata.json` `dolt_database` → `.beads/config.yaml` `dolt.database` → `beads` |
-| TLS | `BEADS_DOLT_SERVER_TLS` (`1`/`true`) → `metadata.json` `dolt_server_tls` → `false` (fails closed if the server does not advertise TLS) |
-| Password | `BEADS_DOLT_PASSWORD` → INI credentials file (`BEADS_CREDENTIALS_FILE`, default `~/.config/beads/credentials`) → empty |
-
-Keep passwords out of `metadata.json`; use `BEADS_DOLT_PASSWORD` or the Beads INI credentials file (`~/.config/beads/credentials`, or `%APPDATA%\beads\credentials` on Windows):
-
-```ini
-[127.0.0.1:3307]
-password = your-password
-```
-
-If the Dolt SQL server is unreachable, authentication fails, a `show`/`recall` lookup misses (for example a wisp or partial ID), or a query uses an unsupported filter, Quartermaster falls back transparently to the `.beads/last-touched` cache and `bd` CLI. In embedded mode (`dolt_mode` unset or `"embedded"`), Dolt server discovery returns immediately with zero network or credentials overhead.
-
-## Storage backend (`[store]`), task ID prefixes (`[repo_prefixes]`), and Postgres cutover
-
-Quartermaster supports two persistence backends controlled by `[store] backend` in `config.toml` (and overridden by `QUARTERMASTER_STORE=legacy|postgres`):
-
-- **`"legacy"` (default):** Uses `.beads/` (Dolt) plus state-dir JSON/JSONL files. When `[store]` is omitted or `backend = "legacy"`, Quartermaster opens zero PostgreSQL connections, creates zero Postgres files or directories, and writes zero Postgres state.
-- **`"postgres"` (opt-in):** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, autonomy dial/leases/breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, distillation, friction, tap replay nonces, and single-authority `ApplyWait` governance through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed rather than silently falling back to legacy files.
-
-Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`, `authority_witness_dir`) let non-default or test clusters live outside the standard XDG paths (`~/.local/share/quartermaster/pg` by default) and configure the rollback-independent authority witness directory (overridden by `QUARTERMASTER_AUTHORITY_WITNESS_DIR`, and on `store witness` by `--witness-dir`; see [docs/store-authority-witness.md](store-authority-witness.md)). Daemon, CLI, and `quartermaster query` commands inherit these `[store]` overrides from `config.toml`; lifecycle subcommands (`store init|doctor|backup|restore|restore-verify|import|export-legacy|rollback-check|reopen|witness`) resolve cluster paths from the standard XDG paths unless passed explicit `--data-dir` / `--pgdata` / `--socket-dir` / `--database` / `--port` flags, while `store reopen` and `store witness` inherit `[store] authority_witness_dir` when no environment or flag override is set. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
-
-All safety and authority gates remain unchanged across backends: the 0–9 autonomy dial, `gate plan`, `answer --expect`, `CRITICAL:`/`RUN:`/`AUTO:` markers, `waitauthority` invariants, completion-time read-only verifier, autoresearch SHA-256 manifests, and database-enforced guarded closes (`quartermaster close` commits a `qm_auth.close_proofs` row as `qm_authority`, while `quartermaster task update --status closed` and `bd close` through `shims/bd` fail closed).
+All safety and authority gates are enforced on PostgreSQL: the 0–9 autonomy dial, `gate plan`, `answer --expect`, `CRITICAL:`/`RUN:`/`AUTO:` markers, `waitauthority` invariants, completion-time read-only verifier, autoresearch SHA-256 manifests, and database-enforced guarded closes (`quartermaster close` commits a `qm_auth.close_proofs` row as `qm_authority`, while `quartermaster task update --status closed` and `bd close` through `shims/bd` fail closed).
 
 ### Short task ID prefixes (`[repo_prefixes]`)
 
-When creating new tasks under `[store] backend = "postgres"`, Quartermaster assigns immutable short task IDs of the form `<prefix>-<short>` (for top-level and cross-repo child tasks) or `<parent>.<N>` (for same-repo child tasks):
+When creating new tasks, Quartermaster assigns immutable short task IDs of the form `<prefix>-<short>` (for top-level and cross-repo child tasks) or `<parent>.<N>` (for same-repo child tasks):
 
 ```toml
 [repos]
@@ -351,38 +303,26 @@ infra = "inf"
 - **Routing invariance:** Repository routing always uses the explicit `repo:<key>` label, never by parsing the task ID prefix back into a repo key.
 - **No aliases or renames:** Imported legacy task IDs remain verbatim and unchanged forever; there is no separate display key, alias table, or task ID rename operation.
 
-### Cutover runbook (`legacy` → `postgres`)
+### Initializing, importing, and recovering the PostgreSQL store
 
-Cutover is strictly non-destructive: `.beads/` and legacy state-dir JSON/JSONL files are left untouched during import and burn-in.
-
-1. **Initialize and verify the managed Postgres cluster** (while `[store] backend = "legacy"`):
+1. **Initialize and verify the managed Postgres cluster:**
    ```bash
    quartermaster store init
    quartermaster store doctor
    ```
-2. **Rehearse the import dry-run:**
+2. **Optional one-time import from an existing legacy `.beads/` workspace and state directory** (non-destructive; reads via the legacy `bd` CLI without modifying `.beads/`):
    ```bash
    quartermaster store import --dry-run
-   ```
-3. **Quiesce writers** before the final snapshot: stop `quartermaster ticker` and any headless executor/inbox services (`quartermaster ticker stop`).
-4. **Run the live import and parity verification:**
-   ```bash
    quartermaster store import
    quartermaster store import --verify-only
    ```
-5. **Take an on-demand quiesced pre-flip restore point and prove row-level parity (required before flipping):**
-   While writers are still stopped, capture a baseline logical backup and verify it end-to-end before flipping `backend`:
+3. **Take and verify a backup restore point:**
    ```bash
-   quartermaster store backup --tag pre-cutover
+   quartermaster store backup --tag baseline
    quartermaster store restore-verify --file <archive-path-from-backup>
    ```
-   Do **not** edit `config.toml` until both commands exit `0`. `store backup` writes `<archive>.dump`, `<archive>.dump.sha256`, and a backup-time row-parity manifest (`<archive>.dump.parity.json`) from the exact same `REPEATABLE READ READ ONLY` MVCC snapshot (`pg_export_snapshot()` + `pg_dump --snapshot=...`). `store restore-verify` restores that archive into an isolated throwaway cluster and proves SHA-256 integrity, schema head, FK/CHECK constraints, `qm_auth.commits` hash chain, `qm_views.*` read-only execution, and exact per-table row counts and canonical content digests across all `qm_core` and `qm_auth` tables. Confirm local signing and cursor keys (`<state>/tap/secret`, `<state>/events/cursor.key`) remain outside `PGDATA` (never included in the dump), and when WAL archiving is configured, also take a baseline `quartermaster store basebackup`. This pins an **RPO = 0** full-fidelity PostgreSQL restore point at the cutover boundary (see [docs/store-live-restore.md](store-live-restore.md)).
-6. **Flip the backend** in `~/.config/quartermaster/config.toml`:
-   ```toml
-   [store]
-   backend = "postgres"
-   ```
-7. **Restart services and smoke-check:**
+   `store backup` writes `<archive>.dump`, `<archive>.dump.sha256`, and a backup-time row-parity manifest (`<archive>.dump.parity.json`) from the exact same `REPEATABLE READ READ ONLY` MVCC snapshot (`pg_export_snapshot()` + `pg_dump --snapshot=...`). `store restore-verify` restores that archive into an isolated throwaway cluster and proves SHA-256 integrity, schema head, FK/CHECK constraints, `qm_auth.commits` hash chain, `qm_views.*` read-only execution, and exact per-table row counts and canonical content digests across all `qm_core` and `qm_auth` tables.
+4. **Ensure `[store] backend = "postgres"` is set in `~/.config/quartermaster/config.toml` and smoke-check:**
    ```bash
    quartermaster ticker start
    quartermaster store doctor
@@ -390,41 +330,7 @@ Cutover is strictly non-destructive: `.beads/` and legacy state-dir JSON/JSONL f
    quartermaster query "SELECT status, count(*) FROM qm_views.tasks_v GROUP BY status"
    ```
    Worker, coordinator, and desk environments automatically prepend the `bd` shim (`shims/bd` when the executor is running, or `bd-shims/bd` otherwise) on `PATH` and omit `BEADS_DIR` while `[store] backend = "postgres"` is active so `bd` always routes through `quartermaster bd-compat`.
-
-### Rollback runbook (`postgres` → `legacy`)
-
-Prefer fixing forward on PostgreSQL or restoring a PostgreSQL backup (see [docs/store-live-restore.md](store-live-restore.md)) whenever the cluster is healthy. Rolling back to `legacy` after PostgreSQL-era writes is **lossy by design**: `store export-legacy` exports only task, note, label, dependency, and memory additions, while every operational and authority table written in PostgreSQL reverts to pre-cutover state.
-
-1. **Stop services** (`quartermaster ticker stop`, the approval tap server, and any headless services or active workers). Keep the tap server down for at least 15 minutes after the last PostgreSQL write so every spent tap nonce expires past its 15-minute TTL.
-2. **Run the fail-closed rollback preflight** (strictly read-only; reads PostgreSQL in a `REPEATABLE READ READ ONLY` transaction and compares against `.beads/` and the legacy state directory without mutating either side):
-   ```bash
-   quartermaster store rollback-check
-   ```
-   Rollback is **NO-GO** unless `store rollback-check` exits 0. It fails closed when any of the following hold:
-   - PostgreSQL has non-terminal jobs or delegations (`queued`, `running`, or `parked`).
-   - The last PostgreSQL-era write was less than 15 minutes ago, any PostgreSQL-era tap nonce is still unexpired, or an active restore tap-nonce rejection window exists.
-   - PostgreSQL autonomy state (`autonomy_config` stop latch or level override, `autonomy_leases`, or `autonomy_breakers`) differs from legacy `<state>/autonomy.json` and `<state>/autonomy-off`. Use the read-only autonomy summary from `quartermaster store rollback-check [--json]` to reconcile legacy `<state>/autonomy.json` (level, leases, and breakers) and `<state>/autonomy-off` (create the marker if PostgreSQL has `stopped = true`, remove it if `stopped = false`) so legacy matches PostgreSQL exactly without mutating PostgreSQL (writing to PostgreSQL would reset the 15-minute `tap_ttl_window`), then re-run `store rollback-check`.
-   - PostgreSQL event log `max(seq)` exceeds legacy `events/meta.json` `latest_seq` without a documented consumer reset. Legacy resumes at its pre-cutover `latest_seq` and reissues sequence numbers (`cur1.*` cursors expire safely via the rotated epoch, but integer `--since` pollers skip events); reset all integer `--since` consumers and re-run with `--event-consumer-reset "<note>"`.
-   - Any PostgreSQL-era task ID root fails to match the legacy Beads database prefix (`^<prefix>-[0-9a-z]+(\.[0-9]+)*$`), including repo-key prefixes, fallback `t-*` IDs, hyphenated non-legacy prefixes, or explicit `--prefix` IDs, which would cause `bd create --id` in `replay.sh` to abort.
-3. **Preserve post-cutover task deltas (if live writes happened in PostgreSQL):**
-   ```bash
-   quartermaster store export-legacy --out /tmp/qm-export-legacy
-   ```
-   Inspect `replay.sh`, `tasks.jsonl`, `notes.jsonl`, and `memories.jsonl`, rehearse `replay.sh` against a copy of `.beads/` first, and manually reconcile non-exported task mutations (closures, field clears, label/dependency removals, and forgotten memories). (If rolling back immediately before live writes, RPO is zero — frozen `.beads/` and state-dir files are already identical to pre-cutover state.)
-4. **Switch back to legacy** by setting `backend = "legacy"` in `[store]` (or temporarily overriding with `QUARTERMASTER_STORE=legacy` for a single command) and verify legacy autonomy files match the reconciled posture. If you want an extra fail-closed stop before restarting legacy services, run `QUARTERMASTER_STORE=legacy quartermaster autonomy off` after `store rollback-check` has passed and re-arm levels by hand once legacy services are healthy.
-5. **Restart legacy services** (`dolt sql-server` if stopped, then `quartermaster ticker start`). Running shim refresh removes `shims/bd` cleanly so worker panes invoke the legacy `bd` binary directly. Leave `PGDATA` intact for inspection.
-
-#### Classes lost by design on post-write rollback to `legacy`
-
-- **Non-exported task mutations:** task closures and `qm_auth.close_proofs` (left as `# REVIEW BEFORE REPLAY` comments; tasks created and closed in PostgreSQL land open unless closed manually), field clears (unclaim, cleared description/design/acceptance/parent/defer), label removals, dependency removals and reparenting, forgotten memories (`bd forget`), and extended task metadata (`pinned`, `bead_kind`, `ephemeral`, `is_template`, `incarnation`, criteria/deliverable digests, original timestamps). Replayed notes are append-only and non-idempotent.
-- **Sequenced event log (`events`, `event_log_meta`):** PostgreSQL-era events are dropped and legacy reissues sequence numbers after its pre-cutover `latest_seq`.
-- **Jobs, delegations, answer claims, and task holds (`jobs`, `job_events`, `job_answer_claims`, `task_holds`, `delegations`, `delegation_events`).**
-- **Operational idempotency keys (`qm_core.idempotency_keys`):** retried PostgreSQL-era requests are not deduplicated in legacy.
-- **Inbox and desk state (`inbox_items`, `desk_events`, `desk_escalations`, `desk_cursors`):** legacy desk cursors rewind to their pre-cutover position.
-- **Outbox messages and delivery ledger (`outbox_messages`, `outbox_channel_cursors`, `outbox_ledger_entries`):** undelivered messages are dropped and deduplication entries revert, so re-derived notifications may re-send externally unless notifications are paused.
-- **Autonomy state (`autonomy_config`, `autonomy_leases`, `autonomy_breakers`):** reverts to legacy `autonomy.json` / `autonomy-off` unless manually reconciled beforehand (enforced by `store rollback-check`).
-- **Tap spent nonces and restore tap-nonce windows (`tap_used_nonces`, `tap_nonce_windows`):** replay protection depends on keeping the tap server down for the full 15-minute TTL after the last PostgreSQL write.
-- **Operational and authority history:** ticker metadata and snapshots (`ticker_meta`, `ticker_snapshots`), review loops and rounds (`review_loops`, `review_rounds`), staleness verify marks and repo heads (`verify_marks`, `verify_repos`), distillation queue and scan state (`distill_proposals`, `distill_scan_state`), friction reports (`friction_reports`), audit journal (`journal_entries`), question cards and task milestones (`question_cards`, `task_milestones`), worker messages (`worker_messages`, `worker_message_events`), signals (`signals`), resource leases and monotonic fence counters (`resource_leases`, `resource_lease_events`), watches and timers (`watches`, `timers`), schedule runs and task snoozes (`schedule_runs`, `task_snoozes`), source health (`source_health`), execution plans, workflows, and councils (`execution_plans`, `execution_plan_events`, `workflows`, `workflow_events`, `councils`, `council_members`), notification/desktop/inbox-runner/digest/layer-2 singletons (`notify_deliveries`, `desktop_notifications`, `inbox_runner_state`, `digest_state`, `layer2_decisions`), and `qm_auth.*` authority v2 tables. Local key files (`<state>/tap/secret` and `<state>/events/cursor.key`) remain outside `PGDATA` and are untouched.
+5. **Recovery:** Rollback to the retired Dolt/MySQL backend is no longer supported. Fix forward on PostgreSQL or restore from a verified PostgreSQL backup or WAL archive following [docs/store-live-restore.md](store-live-restore.md).
 
 ### Remote worker hosts over Tailnet TLS 1.3 (`store tls`)
 
@@ -524,7 +430,7 @@ infra = ["aws"]
 
 `quartermaster dispatch <bead> --host server` fetches the base branch in the host's clone (`ssh server.local podman exec -i qm-worker git -C ... fetch`), creates the worktree and starts the worker through `herdr --machine server`, and labels the bead `host:server`. Later dispatches and `focus` go to the host the label names; `--host` moves it. A host must be enabled, list the bead's repo (the default repo by its directory name) and carry every label the bead needs (`needs:<label>` labels and `repo_needs`); `--force` skips the label check. On a remote host the pane gets `BEADS_ACTOR` only: `bd` there is the shim to the desktop's database. Briefs for a remote agent that is not ready queue in `outbox/<host>/<agent>.md`. `quartermaster host list` prints the registry with each host's slots and how it reaches the store (`store=socket` on local, `store=bd-proxy` or `store=tailnet-mtls` on remote hosts).
 
-`store_access` says how a remote host's workers reach tasks once `[store] backend = "postgres"`: `"bd-proxy"` (the default and the fallback) keeps the forced-command SSH proxy, re-targeted at the store's `bd` shim (`--bd ~/.local/state/quartermaster/bd-shims/bd` in the key's forced command); `"tailnet-mtls"` lets `quartermaster store tls issue` give the host a client certificate for direct Tailnet TLS 1.3 access as `qm_worker` (see [Remote worker hosts over Tailnet TLS 1.3](#remote-worker-hosts-over-tailnet-tls-13-store-tls)). `local` takes no `store_access`; it always uses the Unix socket.
+`store_access` says how a remote host's workers reach tasks in the PostgreSQL store: `"bd-proxy"` (the default and the fallback) keeps the forced-command SSH proxy, which serves every allowed request directly through `quartermaster bd-compat` against PostgreSQL (the `--bd` flag is deprecated and ignored); `"tailnet-mtls"` lets `quartermaster store tls issue` give the host a client certificate for direct Tailnet TLS 1.3 access as `qm_worker` (see [Remote worker hosts over Tailnet TLS 1.3](#remote-worker-hosts-over-tailnet-tls-13-store-tls)). `local` takes no `store_access`; it always uses the Unix socket.
 
 ## Feature-specific configuration guides
 

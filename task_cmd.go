@@ -14,19 +14,17 @@ import (
 	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/store/legacy"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
 
-// `quartermaster task` and `quartermaster memory set|list|delete` read and
-// write tasks through store.TaskStore, so the same commands run against the
-// legacy bd/Dolt backend or the dedicated Postgres store (connecting as the
-// least-privilege qm_worker role). Neither surface can close a task: closing
-// stays on the guarded `quartermaster close` gate.
+// `quartermaster task` and `quartermaster memory` read and write tasks and
+// memories through store.TaskStore against the PostgreSQL store (connecting as
+// the least-privilege qm_worker role). Neither surface can close a task:
+// closing stays on the guarded `quartermaster close` gate.
 
 const (
 	storeBackendEnv    = "QUARTERMASTER_STORE"
-	storeBackendLegacy = "legacy"
+	storeBackendLegacy = "legacy" // retired backend name; rejected fail-closed
 	storeBackendPG     = "postgres"
 )
 
@@ -38,9 +36,10 @@ func init() {
 	})
 }
 
-// storeBackend is the task store backend resolved from QUARTERMASTER_STORE
-// (highest precedence) or [store] backend in config.toml: legacy (default) or
-// postgres.
+// storeBackend is the runtime store backend resolved from QUARTERMASTER_STORE
+// (highest precedence), QUARTERMASTER_STORE_BUNDLE, or [store] backend in
+// config.toml: "postgres" when configured, or "" when [store] is omitted.
+// Retired legacy Dolt/MySQL backend names fail closed.
 func storeBackend(getenv func(string) string) (string, error) {
 	backend, _, _, err := runtimeStoreResolution(getenv)
 	return backend, err
@@ -99,7 +98,10 @@ func (e taskEnv) withDefaults() taskEnv {
 			if cfg.Store.Backend != "" {
 				return resolveTaskStoreBackend(cfg, getenv)
 			}
-			return storeBackend(getenv)
+			if _, err := storeBackend(getenv); err != nil {
+				return "", err
+			}
+			return resolveTaskStoreBackend(cfg, getenv)
 		}
 	}
 	if e.Open == nil {
@@ -128,57 +130,54 @@ func (e taskEnv) actor(explicit string) string {
 	return ""
 }
 
-// openTaskStore opens backend's TaskStore. Under postgres, when
-// QUARTERMASTER_STORE_BUNDLE is set, it connects over TLS 1.3 as qm_worker
-// using the host's mTLS bundle via remoteWorkerStoreConfig; otherwise it
-// connects to the local dedicated cluster `quartermaster store init` made over
-// its Unix socket as qm_worker with the cluster's installation marker enforced.
+// openTaskStore opens the PostgreSQL TaskStore. When QUARTERMASTER_STORE_BUNDLE
+// is set, it connects over TLS 1.3 as qm_worker using the host's mTLS bundle
+// via remoteWorkerStoreConfig; otherwise it connects to the local dedicated
+// cluster `quartermaster store init` made over its Unix socket as qm_worker
+// with the cluster's installation marker enforced. Retired legacy backends fail
+// closed.
 func openTaskStore(ctx context.Context, cfg Config, getenv func(string) string, backend, actor string) (store.TaskStore, func(), error) {
-	switch backend {
-	case storeBackendLegacy:
-		s, err := legacy.Open(legacy.Config{StateDir: stateDir(), BeadsDir: cfg.beadsDir(), Actor: actor})
-		if err != nil {
-			return nil, nil, err
-		}
-		return s.Tasks(), func() { _ = s.Close() }, nil
-	case storeBackendPG:
-		bundleDir, err := remoteStoreBundleDir(getenv)
-		if err != nil {
-			return nil, nil, err
-		}
-		var db *postgres.DB
-		if bundleDir != "" {
-			db, _, err = openRemoteWorkerBundleDB(ctx, bundleDir)
-		} else {
-			paths, meta, perr := resolveConfiguredStorePaths(cfg.Store, getenv)
-			if perr != nil {
-				return nil, nil, perr
-			}
-			db, err = postgres.Open(ctx, postgres.Config{
-				SocketDir:              paths.SocketDir,
-				Port:                   paths.Port,
-				Database:               paths.Database,
-				Role:                   postgres.RoleWorker,
-				ExpectedInstallationID: meta.InstallationID,
-				ExpectedPGData:         meta.PGData,
-				ApplicationName:        "quartermaster-task",
-				MaxConns:               4,
-			})
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		ts, err := postgres.NewTaskStore(db, postgres.TaskStoreOptions{
-			Actor:          actor,
-			DefaultRepoKey: defaultRepoKey(cfg),
-		})
-		if err != nil {
-			db.Close()
-			return nil, nil, err
-		}
-		return ts, db.Close, nil
+	if isRetiredStoreBackend(backend) {
+		return nil, nil, retiredStoreBackendErr("store backend", backend)
 	}
-	return nil, nil, fmt.Errorf("unknown store backend %q", backend)
+	if backend != storeBackendPG {
+		return nil, nil, fmt.Errorf("%w: unknown store backend %q (want %q)", store.ErrInvalidInput, backend, storeBackendPG)
+	}
+	bundleDir, err := remoteStoreBundleDir(getenv)
+	if err != nil {
+		return nil, nil, err
+	}
+	var db *postgres.DB
+	if bundleDir != "" {
+		db, _, err = openRemoteWorkerBundleDB(ctx, bundleDir)
+	} else {
+		paths, meta, perr := resolveConfiguredStorePaths(cfg.Store, getenv)
+		if perr != nil {
+			return nil, nil, perr
+		}
+		db, err = postgres.Open(ctx, postgres.Config{
+			SocketDir:              paths.SocketDir,
+			Port:                   paths.Port,
+			Database:               paths.Database,
+			Role:                   postgres.RoleWorker,
+			ExpectedInstallationID: meta.InstallationID,
+			ExpectedPGData:         meta.PGData,
+			ApplicationName:        "quartermaster-task",
+			MaxConns:               4,
+		})
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	ts, err := postgres.NewTaskStore(db, postgres.TaskStoreOptions{
+		Actor:          actor,
+		DefaultRepoKey: defaultRepoKey(cfg),
+	})
+	if err != nil {
+		db.Close()
+		return nil, nil, err
+	}
+	return ts, db.Close, nil
 }
 
 // defaultRepoKey is the [repos] key naming the primary repo, "" when none
@@ -306,18 +305,15 @@ func parsePriority(raw string) (int, error) {
 }
 
 // isTaskStoreInvocation reports whether argv invokes `task`, `bd-compat`, or
-// `memory` on the Postgres store, all of which operate without a configured
-// primary repo.
+// `memory`, all of which operate against the Postgres store without a
+// configured primary repo.
 func isTaskStoreInvocation(cfg Config, args []string, getenv func(string) string) bool {
 	if len(args) == 0 {
 		return false
 	}
 	switch args[0] {
-	case "task", "bd-compat":
+	case "task", "bd-compat", "memory":
 		return true
-	case "memory":
-		backend, err := resolveTaskStoreBackend(cfg, getenv)
-		return err != nil || backend == storeBackendPG
 	default:
 		return false
 	}
@@ -1074,14 +1070,12 @@ const taskUsage = `usage:
   quartermaster task dep add|remove <id> <depends-on> [--type T]
   quartermaster task prime
 
-The backend is [store] backend in config.toml or QUARTERMASTER_STORE (legacy,
-the default, or postgres); the Postgres store is the local cluster from
-` + "`quartermaster store init`" + `, or a remote host's Tailnet mTLS bundle in
-QUARTERMASTER_STORE_BUNDLE, reached as qm_worker. New Postgres task IDs are
-<prefix>-<short-id>, the prefix taken from --prefix, [repo_prefixes], the
---repo / repo:<key> label, the primary repo's [repos] key, or "t"; same-repo
-children are <parent>.<N>. Tasks never close here: use
-` + "`quartermaster close <id> --by <you> --reason ...`" + `.
+The store is the local PostgreSQL cluster from ` + "`quartermaster store init`" + `,
+or a remote host's Tailnet mTLS bundle in QUARTERMASTER_STORE_BUNDLE, reached
+as qm_worker. New task IDs are <prefix>-<short-id>, the prefix taken from
+--prefix, [repo_prefixes], the --repo / repo:<key> label, the primary repo's
+[repos] key, or "t"; same-repo children are <parent>.<N>. Tasks never close
+here: use ` + "`quartermaster close <id> --by <you> --reason ...`" + `.
 `
 
 func taskSpecFor(verb string) *flagSpec {
@@ -1186,17 +1180,13 @@ func taskCmd(e taskEnv, args []string) error {
 
 const memoryUsage = "usage: quartermaster memory get <key> | set <key> <value> | list | delete <key> [--json]"
 
-// memoryCLI is `quartermaster memory`. Under the legacy backend it is the
-// read-only memoryCmd (writes stay in bd); under the Postgres store it reads
-// and writes qm_core.memories as qm_worker.
+// memoryCLI is `quartermaster memory`. It reads and writes qm_core.memories in
+// the PostgreSQL store as qm_worker.
 func memoryCLI(cfg Config, e taskEnv, pos []string, asJSON bool) error {
 	e = e.withDefaults()
 	backend, err := e.Backend()
 	if err != nil {
 		return err
-	}
-	if backend == storeBackendLegacy {
-		return memoryCmd(cfg.readBeads().Recall, pos, asJSON, e.Stdout)
 	}
 	if len(pos) == 0 {
 		return errors.New(memoryUsage)

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
 
@@ -768,21 +769,19 @@ port = %d
 			t.Fatalf("Postgres work operations mutated frozen legacy tree:\nbefore=%v\nafter=%v", beforeHashes, afterPGHashes)
 		}
 
-		// Flip back to legacy via QUARTERMASTER_STORE=legacy and confirm legacy filesystem lineage resumes cleanly.
+		// Retired QUARTERMASTER_STORE=legacy fails closed without touching frozenDir.
 		t.Setenv(storeBackendEnv, storeBackendLegacy)
-		linLegacy, err := WorkInstallationLineage(frozenDir)
-		if err != nil {
-			t.Fatalf("WorkInstallationLineage(frozenDir under legacy): %v", err)
+		if _, _, err := openRuntimePG(ctx); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("openRuntimePG(QUARTERMASTER_STORE=legacy) err = %v, want retired ErrInvalidInput", err)
 		}
-		if !strings.HasPrefix(linLegacy, "inst-local-") || len(linLegacy) != len("inst-local-")+16 {
-			t.Fatalf("unexpected legacy lineage format: %q", linLegacy)
-		}
-		if linLegacy == pgLineage {
-			t.Fatalf("expected legacy filesystem lineage to differ from Postgres lineage %q", pgLineage)
+		if _, err := WorkInstallationLineage(frozenDir); err == nil {
+			t.Fatalf("WorkInstallationLineage(frozenDir with QUARTERMASTER_STORE=legacy) succeeded, want error")
+		} else if qe, ok := asQMPError(err); !ok || qe.Code != qmpUnavailable {
+			t.Fatalf("WorkInstallationLineage(frozenDir with QUARTERMASTER_STORE=legacy) err = %v, want qmpUnavailable", err)
 		}
 		afterLegacyHashes := testTreeSHA256(t, frozenDir)
 		if !maps.Equal(beforeHashes, afterLegacyHashes) {
-			t.Fatalf("legacy WorkInstallationLineage mutated frozen tree:\nbefore=%v\nafter=%v", beforeHashes, afterLegacyHashes)
+			t.Fatalf("retired WorkInstallationLineage mutated frozen tree:\nbefore=%v\nafter=%v", beforeHashes, afterLegacyHashes)
 		}
 	})
 

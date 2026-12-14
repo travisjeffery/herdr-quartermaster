@@ -1580,18 +1580,18 @@ func TestStoreConfigValidationAndPrecedence(t *testing.T) {
 		}
 	}
 
-	t.Run("default backend is legacy when store omitted", func(t *testing.T) {
+	t.Run("omitted store stays inert until postgres is configured", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STORE", "")
 		writeCfg(t, "repo = \"/tmp/repo\"\n")
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig: %v", err)
 		}
-		if cfg.Store.effectiveBackend() != storeBackendLegacy {
-			t.Fatalf("effectiveBackend = %q, want legacy", cfg.Store.effectiveBackend())
+		if cfg.Store.effectiveBackend() != "" {
+			t.Fatalf("effectiveBackend = %q, want empty", cfg.Store.effectiveBackend())
 		}
-		if b, err := cfg.resolvedStoreBackend(os.Getenv); err != nil || b != storeBackendLegacy {
-			t.Fatalf("resolvedStoreBackend = (%q, %v), want (legacy, nil)", b, err)
+		if b, err := cfg.resolvedStoreBackend(os.Getenv); err != nil || b != "" {
+			t.Fatalf("resolvedStoreBackend = (%q, %v), want (\"\", nil)", b, err)
 		}
 		if cfg.isPostgresStore(os.Getenv) {
 			t.Fatalf("isPostgresStore = true, want false")
@@ -1693,32 +1693,31 @@ authority_witness_dir = "~/qm-witness"
 		}
 	})
 
-	t.Run("QUARTERMASTER_STORE overrides config backend in both directions", func(t *testing.T) {
+	t.Run("QUARTERMASTER_STORE selects postgres and fails closed on retired or invalid values", func(t *testing.T) {
 		writeCfg(t, "repo = \"/tmp/repo\"\n[store]\nbackend = \"postgres\"\n")
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig: %v", err)
 		}
-		t.Setenv("QUARTERMASTER_STORE", "legacy")
-		if b, err := cfg.resolvedStoreBackend(os.Getenv); err != nil || b != storeBackendLegacy {
-			t.Fatalf("env legacy override = (%q, %v), want (legacy, nil)", b, err)
-		}
-		if cfg.isPostgresStore(os.Getenv) {
-			t.Fatalf("expected isPostgresStore=false with QUARTERMASTER_STORE=legacy")
+		for _, retired := range []string{"legacy", "dolt", "mysql", "beads", "LEGACY"} {
+			t.Setenv("QUARTERMASTER_STORE", retired)
+			if _, err := cfg.resolvedStoreBackend(os.Getenv); err == nil || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("retired QUARTERMASTER_STORE=%q err = %v, want retired error", retired, err)
+			}
 		}
 
-		writeCfg(t, "repo = \"/tmp/repo\"\n[store]\nbackend = \"legacy\"\n")
-		cfgLegacy, err := loadConfig()
+		writeCfg(t, "repo = \"/tmp/repo\"\n")
+		cfgOmitted, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig: %v", err)
 		}
 		t.Setenv("QUARTERMASTER_STORE", "POSTGRES")
-		if b, err := cfgLegacy.resolvedStoreBackend(os.Getenv); err != nil || b != storeBackendPG {
+		if b, err := cfgOmitted.resolvedStoreBackend(os.Getenv); err != nil || b != storeBackendPG {
 			t.Fatalf("env postgres override = (%q, %v), want (postgres, nil)", b, err)
 		}
 
 		t.Setenv("QUARTERMASTER_STORE", "sqlite")
-		if _, err := cfgLegacy.resolvedStoreBackend(os.Getenv); err == nil || !strings.Contains(err.Error(), "QUARTERMASTER_STORE") {
+		if _, err := cfgOmitted.resolvedStoreBackend(os.Getenv); err == nil || !strings.Contains(err.Error(), "QUARTERMASTER_STORE") {
 			t.Fatalf("invalid env err = %v, want QUARTERMASTER_STORE error", err)
 		}
 
@@ -1734,12 +1733,28 @@ authority_witness_dir = "~/qm-witness"
 		toml string
 		want string
 	}{
+		"retired legacy backend": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"legacy\"\n",
+			want: "retired",
+		},
+		"retired dolt backend": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"dolt\"\n",
+			want: "retired",
+		},
+		"retired mysql backend": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"mysql\"\n",
+			want: "retired",
+		},
+		"retired beads backend": {
+			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"beads\"\n",
+			want: "retired",
+		},
 		"unknown backend": {
 			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"sqlite\"\n",
 			want: "unknown backend",
 		},
 		"unknown store key": {
-			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"legacy\"\nunknown_opt = true\n",
+			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"postgres\"\nunknown_opt = true\n",
 			want: "unknown setting",
 		},
 		"relative data_dir": {

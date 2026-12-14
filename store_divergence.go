@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -257,4 +258,13 @@ func writeDomainDivergenceLine(w io.Writer, d importer.DomainDivergence) {
 	if len(d.Deleted) > 0 {
 		fmt.Fprintf(w, "    deleted: %s\n", formatBoundedList(d.Deleted, 10))
 	}
+}
+
+func formatBoundedList(items []string, limit int) string {
+	sorted := slices.Clone(items)
+	sort.Strings(sorted)
+	if len(sorted) <= limit {
+		return strings.Join(sorted, ", ")
+	}
+	return fmt.Sprintf("%s (+%d more)", strings.Join(sorted[:limit], ", "), len(sorted)-limit)
 }

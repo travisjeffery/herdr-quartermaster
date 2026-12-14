@@ -365,12 +365,20 @@ func TestStoreBackendSelection(t *testing.T) {
 		val, want string
 		bad       bool
 	}{
-		{"", storeBackendLegacy, false},
-		{"legacy", storeBackendLegacy, false},
+		{"", "", false},
 		{" Postgres ", storeBackendPG, false},
+		{"legacy", "", true},
 		{"dolt", "", true},
+		{"mysql", "", true},
+		{"beads", "", true},
+		{"sqlite", "", true},
 	} {
-		got, err := storeBackend(func(string) string { return tc.val })
+		got, err := storeBackend(func(k string) string {
+			if k == storeBackendEnv {
+				return tc.val
+			}
+			return ""
+		})
 		if (err != nil) != tc.bad || got != tc.want {
 			t.Errorf("storeBackend(%q) = %q, %v", tc.val, got, err)
 		}
@@ -554,14 +562,24 @@ func TestMemoryCLIBackends(t *testing.T) {
 		t.Fatalf("memory bogus accepted")
 	}
 
-	// Under the legacy backend memory stays the read-only bd reader: writes are refused
-	// before any store opens.
-	lh := newTaskHarness(storeBackendLegacy)
-	if err := memoryCLI(Config{}, lh.env(Config{}, nil), []string{"set", "k", "v"}, false); err == nil || !strings.Contains(err.Error(), "writes stay in bd") {
-		t.Fatalf("legacy memory set error = %v", err)
-	}
-	if len(lh.opened) != 0 {
-		t.Fatalf("legacy memory opened a store: %v", lh.opened)
+	// Retired legacy/dolt/mysql backends fail closed before opening any store.
+	for _, retired := range []string{storeBackendLegacy, "dolt", "mysql", "beads"} {
+		rh := newTaskHarness(retired)
+		if err := memoryCLI(Config{}, taskEnv{
+			Getenv: func(k string) string {
+				if k == storeBackendEnv {
+					return retired
+				}
+				return ""
+			},
+			Stdout: rh.out,
+			Stderr: rh.out,
+		}, []string{"set", "k", "v"}, false); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("retired(%q) memory set error = %v, want retired ErrInvalidInput", retired, err)
+		}
+		if len(rh.opened) != 0 {
+			t.Fatalf("retired(%q) memory opened a store: %v", retired, rh.opened)
+		}
 	}
 }
 
@@ -762,15 +780,14 @@ func TestRunTaskStoreCommandsWithoutRepo(t *testing.T) {
 		t.Fatalf("run(bd-compat close) without repo under postgres = %v, want ErrCloseRequiresAuthority", err)
 	}
 
-	// Under legacy, bd-compat bypasses errNoRepo (reaches realBinary lookup, not errNoRepo),
-	// while legacy memory still requires a configured repo.
+	// Retired QUARTERMASTER_STORE values fail closed with ErrInvalidInput without returning errNoRepo.
 	t.Setenv(storeBackendEnv, storeBackendLegacy)
 	t.Setenv("PATH", t.TempDir())
-	if err := run([]string{"bd-compat", "list"}); err == nil || errors.Is(err, errNoRepo) {
-		t.Fatalf("run(bd-compat list) without repo under legacy = %v, want non-errNoRepo realBinary error", err)
+	if err := run([]string{"bd-compat", "list"}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("run(bd-compat list) with retired QUARTERMASTER_STORE=legacy = %v, want retired ErrInvalidInput", err)
 	}
-	if err := run([]string{"memory", "get", "k"}); !errors.Is(err, errNoRepo) {
-		t.Fatalf("run(memory get) without repo under legacy = %v, want errNoRepo", err)
+	if err := run([]string{"memory", "get", "k"}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("run(memory get) with retired QUARTERMASTER_STORE=legacy = %v, want retired ErrInvalidInput", err)
 	}
 }
 
@@ -883,15 +900,21 @@ backend = "postgres"
 		t.Fatalf("compatTask.ID = %q, want inf-*", compatTask.ID)
 	}
 
-	// QUARTERMASTER_STORE=legacy overrides [store] backend = "postgres" and removes stale shims/bd.
+	// Retired QUARTERMASTER_STORE=legacy fails closed rather than toggling back to legacy.
 	t.Setenv(storeBackendEnv, storeBackendLegacy)
-	if got, err := storeBackend(os.Getenv); err != nil || got != storeBackendLegacy {
-		t.Fatalf("storeBackend(env legacy) = (%q, %v), want (legacy, nil)", got, err)
+	if _, err := storeBackend(os.Getenv); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("storeBackend(env legacy) err = %v, want retired ErrInvalidInput", err)
 	}
+	// Removing [store] from config.toml clears stale shims/bd cleanly.
+	t.Setenv(storeBackendEnv, "")
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("repo = \"/tmp/my-app\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	closeRuntimeStores()
 	if _, err := writeShims(qmBin); err != nil {
-		t.Fatalf("writeShims(legacy rollback): %v", err)
+		t.Fatalf("writeShims(omitted store): %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, "shims", "bd")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected shims/bd removed on rollback to legacy, stat err = %v", err)
+		t.Fatalf("expected shims/bd removed when [store] omitted, stat err = %v", err)
 	}
 }

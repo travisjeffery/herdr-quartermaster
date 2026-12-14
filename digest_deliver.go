@@ -440,9 +440,9 @@ const (
 func userUnitDir() string { return defaultPlatform.userServiceDir() }
 
 // unitDropIn is a user unit's machine-specific part, written by `quartermaster
-// <by>`: where bd's database is and a PATH that finds bd, gh and notify-send,
+// <by>`: a PATH that finds quartermaster, gh, herdr, git and notify-send,
 // which a user service started before the desktop session imports its
-// environment would not have.
+// environment would not have (and BEADS_DIR only when non-empty).
 func unitDropIn(by, beadsDir string, path []string) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "# Written by `quartermaster %s`; run it again to refresh.\n[Service]\n", by)
@@ -469,10 +469,10 @@ func digestSearchPath(lookPath func(string) (string, error), shims string) []str
 
 func digestSearchPathOn(p platformEnv, lookPath func(string) (string, error), shims string) []string {
 	p = p.withDefaults()
-	tools := []string{"bd", "gh", "herdr", "notify-send", "git"}
+	tools := []string{"quartermaster", "gh", "herdr", "notify-send", "git"}
 	defaults := []string{"/usr/local/bin", "/usr/bin", "/bin"}
 	if p.goos == "darwin" {
-		tools = []string{"bd", "gh", "herdr", "osascript", "git"}
+		tools = []string{"quartermaster", "gh", "herdr", "osascript", "git"}
 		defaults = []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}
 	}
 	var dirs []string
@@ -525,7 +525,11 @@ func digestInstallOn(p platformEnv, cfg Config, dir string, lookPath func(string
 			lines = append(lines, "wrote "+filepath.Join(dir, name))
 		}
 		dropIn := filepath.Join(dir, digestService+".d", toolName+".conf")
-		if err := writeAtomic(dropIn, []byte(unitDropIn("digest install", cfg.BeadsDir, digestSearchPathOn(p, lookPath, miseShimsOn(p))))); err != nil {
+		beadsDir := ""
+		if !cfg.isPostgresStore(p.getenv) {
+			beadsDir = cfg.BeadsDir
+		}
+		if err := writeAtomic(dropIn, []byte(unitDropIn("digest install", beadsDir, digestSearchPathOn(p, lookPath, miseShimsOn(p))))); err != nil {
 			return lines, err
 		}
 		lines = append(lines, "wrote "+dropIn)

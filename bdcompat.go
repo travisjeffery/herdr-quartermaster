@@ -4,45 +4,35 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
-	"syscall"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-// `quartermaster bd-compat` is what the shims/bd wrapper runs (shim.go)
-// during the move to the Postgres store. Under the legacy backend it execs
-// the real bd unchanged, so rollback is one environment variable. Under the
-// Postgres store it serves the bd subcommands workers and hooks use
-// directly against qm_core as qm_worker, emitting bd's Bead wire JSON, and
-// refuses bd close (closing stays on `quartermaster close`) and bd's raw SQL,
-// Dolt, and admin commands fail-closed.
+// `quartermaster bd-compat` is what the shims/bd wrapper runs (shim.go). It
+// serves the bd subcommands workers and hooks use directly against PostgreSQL
+// qm_core as qm_worker, emitting bd's Bead wire JSON, and refuses bd close
+// (closing stays on `quartermaster close`) as well as raw SQL, Dolt, and bulk
+// admin commands fail-closed.
 
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "bd-compat",
-		Usage: "<bd args>   bd-compatible task commands on the configured store (what shims/bd runs)",
+		Usage: "<bd args>   bd-compatible task commands on the Postgres store (what shims/bd runs)",
 		Run: func(env commandEnv, args []string) error {
 			return bdCompatCmd(liveBDCompatEnv(env), args)
 		},
 	})
 }
 
-// bdCompatEnv is taskEnv plus how to hand off to the real bd.
+// bdCompatEnv is the execution environment for `quartermaster bd-compat`.
 type bdCompatEnv struct {
 	taskEnv
-	// RealBD finds the real bd outside the shim directory.
-	RealBD func() (string, error)
-	// Replace runs the real bd in place of this process; it returns only on error.
-	Replace func(path string, argv []string) error
 }
 
 func liveBDCompatEnv(env commandEnv) bdCompatEnv {
 	return bdCompatEnv{
 		taskEnv: liveTaskEnv(env),
-		RealBD:  func() (string, error) { return realBinary("bd") },
-		Replace: func(path string, argv []string) error { return syscall.Exec(path, argv, os.Environ()) },
 	}
 }
 
@@ -113,12 +103,11 @@ func bdCompatCmd(e bdCompatEnv, args []string) error {
 	if err != nil {
 		return err
 	}
-	if backend == storeBackendLegacy {
-		bin, err := e.RealBD()
-		if err != nil {
-			return err
-		}
-		return e.Replace(bin, append([]string{"bd"}, args...))
+	if isRetiredStoreBackend(backend) {
+		return retiredStoreBackendErr("store backend", backend)
+	}
+	if backend != storeBackendPG {
+		return fmt.Errorf("%w: unknown store backend %q (want %q)", store.ErrInvalidInput, backend, storeBackendPG)
 	}
 
 	verb, rest := bdVerb(args)

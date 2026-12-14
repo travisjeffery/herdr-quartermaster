@@ -35,7 +35,7 @@ import (
 // LLM calls, scrubs secrets
 // and tokens before persistence, deduplicates into an atomic proposal queue
 // (<state dir>/distill/proposals.json), and gates approvals by impact class:
-//   - memory (`bd remember`) and harness_bead (`bd create`): Class 3
+//   - memory (`quartermaster memory set`) and harness_bead (`quartermaster task create`): Class 3
 //   - verifier_allow (`[verifier] allow_commands`): STRICTLY Class 9 /
 //     operator-only (`--by <operator>`), never applied by a worker or
 //     coordinator.
@@ -2004,10 +2004,10 @@ func enforceDistillAutonomy(cfg Config, action string, class int, by string) (st
 func distillActionPreview(p DistillProposal) string {
 	switch p.Kind {
 	case distillKindMemory:
-		return fmt.Sprintf("bd remember --key %s %q", p.Action.MemoryKey, p.Action.MemoryValue)
+		return fmt.Sprintf("quartermaster memory set %s %q", p.Action.MemoryKey, p.Action.MemoryValue)
 	case distillKindHarnessBead:
 		var b strings.Builder
-		fmt.Fprintf(&b, "bd create %q -t %s -p %d", p.Action.BeadTitle, orDefault(p.Action.BeadType, "task"), p.Action.BeadPriority)
+		fmt.Fprintf(&b, "quartermaster task create %q -t %s -p %d", p.Action.BeadTitle, orDefault(p.Action.BeadType, "task"), p.Action.BeadPriority)
 		if len(p.Action.BeadLabels) > 0 {
 			fmt.Fprintf(&b, " -l %s", strings.Join(p.Action.BeadLabels, ","))
 		}
@@ -2316,7 +2316,7 @@ func distillApproveChecked(env distillEnv, ref, by, via string, applyConfig bool
 			return DistillApproveResult{}, fmt.Errorf("%w: remember handler unavailable", errDistill)
 		}
 		if err := env.remember(p.Action.MemoryKey, p.Action.MemoryValue); err != nil {
-			return DistillApproveResult{}, fmt.Errorf("%w: bd remember %q: %v", errDistill, p.Action.MemoryKey, err)
+			return DistillApproveResult{}, fmt.Errorf("%w: memory set %q: %v", errDistill, p.Action.MemoryKey, err)
 		}
 		p.Status = distillStatusApplied
 		p.ApprovedAt = now
@@ -2351,7 +2351,7 @@ func distillApproveChecked(env distillEnv, ref, by, via string, applyConfig bool
 			Description: p.Action.BeadDescription,
 		})
 		if err != nil {
-			return DistillApproveResult{}, fmt.Errorf("%w: bd create: %v", errDistill, err)
+			return DistillApproveResult{}, fmt.Errorf("%w: task create: %v", errDistill, err)
 		}
 		p.Status = distillStatusApplied
 		p.ApprovedAt = now
