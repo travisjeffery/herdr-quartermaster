@@ -155,6 +155,38 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
       composer navigation without editing conflicts.
   - **Standard (opt-in):** Native browser textarea editing; `Enter` inserts a
     newline and `Cmd/Ctrl+Enter` sends.
+- **Reusable section filter bars (`#in-progress`, `#fleet`, `#questions`, and
+  `#delegations`):** Each section renders a compact filter bar powered by the
+  zero-dependency embedded module `web/inbox/filters.js`:
+  - *Live search:* Filters cards and rows in real time by task/delegation ID,
+    title/goal, PR number (`#123` or `123`), repo/ID prefix, stage, and status
+    (multi-token `AND` matching; `Escape` clears a non-empty search box).
+  - *Quick filter chips:* Stage chips (**Working**, **Review**, **Blocked**,
+    **Needs You**, **Has PR**) combine with auto-derived repo/project chips
+    computed from each section's items (repo chips appear only when items span
+    multiple repos or a subset of items carry a repo, or when a persisted repo
+    chip is active).
+  - *Status & persistence:* When any filter is active, the bar displays
+    `Showing X of Y` alongside a **Clear** button. Filter state persists per
+    section in browser `localStorage` (`qm_desk_filter_v1_<section>`) with
+    graceful in-memory fallback when storage is unavailable, and live SSE /
+    `/desk.json` refreshes re-apply active filters without replacing or
+    clobbering an active search input's focus or cursor selection.
+- **Expandable `#in-progress` and `#fleet` rows:** Every row in In Progress and
+  Fleet Threads includes an accessible **Details ▾ / Hide ▴** toggle
+  (`aria-expanded`, `aria-controls`) that reveals inline, bounded,
+  secret-redacted details populated in both `/desk.json` and initial SSR HTML:
+  worker status/summary, PR check summary, recent milestones (up to 4), and
+  recent notes (up to 4). Expanded row state is tracked per section and
+  preserved across live `/desk.json` refreshes (`qm_desk_expanded_v1` in
+  `sessionStorage` with in-memory fallback).
+- **1-click `Ask` shortcut:** Every card/row in `#in-progress`, `#fleet`,
+  `#questions`, `#delegations` (when a task ID is present), and `#ready`
+  includes a compact **Ask** button. Clicking **Ask** reveals Desk Chat if
+  hidden (mobile tab or desktop `Inbox` layout), inserts `<id>: ` into the
+  composer without losing an existing user draft or duplicating an existing
+  `<id>: ` prefix, focuses the composer with the cursor at the end, scrolls it
+  into view, switches Vim mode to `INSERT` when active, and never auto-sends.
 - **Pending delegation results strip (`#desk-handoff-strip`):** Displays only
   actionable unacknowledged delegation results (`delegation_done` /
   `delegation_failed`) with human-readable titles/summaries, status and bead
