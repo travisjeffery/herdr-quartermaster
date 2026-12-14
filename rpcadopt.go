@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -115,14 +116,17 @@ func adoptionGit(cwd string, args ...string) ([]byte, error) {
 	return out, nil
 }
 
+const maxCheckoutDigestDepth = 16
+
 // Include both index and working changes (even when they cancel each other),
-// plus untracked bytes, names and modes. No checkout/reset/stash is performed.
+// plus untracked bytes, names, modes, and initialized submodules up to bounded
+// depth. No checkout/reset/stash is performed.
 func adoptionDigest(cwd string) (string, string, error) {
 	branch, err := adoptionGit(cwd, "symbolic-ref", "--short", "HEAD")
 	if err != nil {
 		return "", "", err
 	}
-	digest, err := checkoutDigest(cwd, 0)
+	digest, err := checkoutDigest(cwd, maxCheckoutDigestDepth)
 	return strings.TrimSpace(string(branch)), digest, err
 }
 
@@ -131,12 +135,12 @@ func handoffDigest(cwd string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	digest, err := checkoutDigest(cwd, 16)
+	digest, err := checkoutDigest(cwd, maxCheckoutDigestDepth)
 	return strings.TrimSpace(string(branch)), digest, err
 }
 
-// Zero depth preserves strict adoption's submodule refusal. Fresh handoffs
-// additionally fingerprint initialized submodules (including detached HEADs).
+// Fingerprints tracked/untracked checkout state and initialized submodules
+// (including detached HEADs) up to depth levels of nesting.
 func checkoutDigest(cwd string, depth int) (string, error) {
 	index, err := adoptionGit(cwd, "ls-files", "--stage", "-z")
 	if err != nil {
@@ -145,11 +149,11 @@ func checkoutDigest(cwd string, depth int) (string, error) {
 	submodules := map[string]bool{}
 	for _, entry := range strings.Split(string(index), "\x00") {
 		if strings.HasPrefix(entry, "160000 ") {
-			if depth == 0 {
-				return "", errors.New("submodule checkouts are unsupported for adoption or nesting limit exceeded; preserve worker")
+			if depth <= 0 {
+				return "", errors.New("submodule nesting limit exceeded; preserve worker")
 			}
 			_, name, ok := strings.Cut(entry, "\t")
-			if !ok {
+			if !ok || name == "" || filepath.IsAbs(name) || filepath.Clean(name) == "." || !inside(filepath.Join(cwd, name), cwd) {
 				return "", errors.New("invalid submodule index entry")
 			}
 			submodules[name] = true
@@ -227,10 +231,10 @@ func checkoutDigest(cwd string, depth int) (string, error) {
 	return fmt.Sprintf("%x", hash.Sum(nil)), nil
 }
 
-func adoptionSession(path, cwd string) (string, int64, string, error) {
+func readPiSessionHeader(path string) (id, cwd string, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", 0, "", err
+		return "", "", err
 	}
 	defer f.Close()
 	var header struct {
@@ -241,20 +245,33 @@ func adoptionSession(path, cwd string) (string, int64, string, error) {
 	}
 	line, err := bufio.NewReader(f).ReadBytes('\n')
 	if err != nil {
-		return "", 0, "", err
+		return "", "", err
 	}
 	if err = json.Unmarshal(line, &header); err != nil {
+		return "", "", err
+	}
+	if header.Type != "session" || header.Version != 3 || header.ID == "" || header.Cwd == "" {
+		return "", "", errors.New("requires a v3 pi session with the exact worktree cwd")
+	}
+	return header.ID, header.Cwd, nil
+}
+
+func adoptionSession(path, cwd string) (string, int64, string, error) {
+	sid, scwd, err := readPiSessionHeader(path)
+	if err != nil {
 		return "", 0, "", err
 	}
-	if header.Type != "session" || header.Version != 3 || header.ID == "" || header.Cwd != cwd {
+	if scwd != cwd {
 		return "", 0, "", errors.New("requires a v3 pi session with the exact worktree cwd")
 	}
-	if _, err = f.Seek(0, 0); err != nil {
+	f, err := os.Open(path)
+	if err != nil {
 		return "", 0, "", err
 	}
+	defer f.Close()
 	hash := sha256.New()
 	n, err := io.Copy(hash, f)
-	return header.ID, n, fmt.Sprintf("%x", hash.Sum(nil)), err
+	return sid, n, fmt.Sprintf("%x", hash.Sum(nil)), err
 }
 func adoptionPrefix(a *rpcAdoption) error {
 	f, err := os.Open(a.SessionFile)
@@ -286,6 +303,123 @@ func adoptionGuardEnv(env []string) string {
 		fmt.Fprintf(hash, "%s=%s\x00", k, values[k])
 	}
 	return fmt.Sprintf("%x", hash.Sum(nil))
+}
+
+func adoptionEnvValue(env []string, key string) string {
+	var val string
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && k == key {
+			val = v
+		}
+	}
+	return val
+}
+
+// adoptionSessionIDMatches accepts the bead's own session id or a valid
+// shift-handoff session id (<bead>-shift-<positive-int>).
+func adoptionSessionIDMatches(sid, beadID string) bool {
+	if beadID == "" || sid == "" {
+		return false
+	}
+	if sid == beadID {
+		return true
+	}
+	rest, ok := strings.CutPrefix(sid, beadID+"-shift-")
+	if !ok || len(rest) == 0 || rest[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(rest)
+	return err == nil && n > 0
+}
+
+// isNodeRewrittenPiArgv reports the bare Linux process title ["pi"] produced
+// when Node.js assigns process.title = "pi" and overwrites /proc/<pid>/cmdline.
+func isNodeRewrittenPiArgv(argv []string) bool {
+	return len(argv) == 1 && argv[0] == "pi"
+}
+
+// isPiRuntimeExe reports whether a /proc/<pid>/exe target is a plausible pi
+// runtime binary (node/nodejs/bun/deno/pi), rejecting shells and other tools.
+func isPiRuntimeExe(exe string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSuffix(exe, " (deleted)")))
+	switch base {
+	case "pi", "node", "nodejs", "bun", "deno":
+		return true
+	}
+	if rest, ok := strings.CutPrefix(base, "node"); ok && rest != "" {
+		rest = strings.TrimPrefix(rest, "-")
+		if rest == "" {
+			return false
+		}
+		for i := 0; i < len(rest); i++ {
+			c := rest[i]
+			if (c < '0' || c > '9') && c != '.' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func verifyAdoptionGuardProcess(source Agent, pid int, pids []int, sid string, rewrittenArgv bool) (piControl, error) {
+	if rewrittenArgv {
+		exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+		if err != nil || !isPiRuntimeExe(exe) {
+			return piControl{}, errors.New("source process executable is not a pi runtime; preserve worker")
+		}
+	}
+	c, ok := piControlFor(source.Name)
+	if !ok {
+		return piControl{}, errors.New("source guard socket unavailable")
+	}
+	ping, peerPID, peerUID, peerOK, err := c.callWithPeer(piRequest{Op: "ping"})
+	if err != nil || !ping.Idle {
+		return piControl{}, errors.New("source guard cannot confirm idle")
+	}
+	if rewrittenArgv {
+		if !peerOK || peerPID <= 0 || peerUID != uint32(os.Getuid()) || !slices.Contains(pids, peerPID) {
+			return piControl{}, errors.New("source guard socket does not belong to the foreground pi process; preserve worker")
+		}
+		if ping.PID != 0 && !slices.Contains(pids, ping.PID) {
+			return piControl{}, errors.New("source guard reported unexpected pid; preserve worker")
+		}
+	}
+	if ping.SessionID != "" && ping.SessionID != sid {
+		return piControl{}, errors.New("source guard session id differs from session file; preserve worker")
+	}
+	if ping.SessionFile != "" && ping.SessionFile != source.Session.Value {
+		return piControl{}, errors.New("source guard session file differs from Herdr session; preserve worker")
+	}
+	ask, err := c.Ask()
+	if err != nil || ask != nil {
+		return piControl{}, errors.New("source has an unresolved or unreadable approval")
+	}
+	return c, nil
+}
+
+func verifyAdoptionQuiescence(c piControl, pid int, pids []int, rewrittenArgv bool) error {
+	again, err := adoptionDescendants(pid)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(pids, again) {
+		return errors.New("source descendants changed during checkpoint; wait for quiescence")
+	}
+	ping, peerPID, peerUID, peerOK, err := c.callWithPeer(piRequest{Op: "ping"})
+	if err != nil || !ping.Idle {
+		return errors.New("source became busy during checkpoint")
+	}
+	if rewrittenArgv && (!peerOK || peerPID <= 0 || peerUID != uint32(os.Getuid()) || !slices.Contains(pids, peerPID)) {
+		return errors.New("source guard socket owner changed during checkpoint")
+	}
+	return nil
 }
 
 type adoptionOwner struct {
@@ -482,6 +616,18 @@ func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
 	if _, ok := cfg.repoName(b); !ok {
 		return errors.New("unknown repository label")
 	}
+	role, err := cfg.resolveRoleForBead(b, "")
+	if err != nil {
+		return err
+	}
+	if roleUsesNonPiAgent(role) {
+		return fmt.Errorf("role %q sets agent %q, but pi-rpc requires pi", role.Name, role.Agent)
+	}
+	for _, kv := range cfg.Agents["pi"].Env {
+		if k, _, ok := strings.Cut(kv, "="); !ok || !envNameRE.MatchString(k) {
+			return fmt.Errorf("invalid [agents.pi] env entry %q", kv)
+		}
+	}
 	if !filepath.IsAbs(stateDir()) || len(rpcSocket(b.ID)) > 100 {
 		return errors.New("requires a short absolute state directory")
 	}
@@ -535,11 +681,14 @@ func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
 	if !found {
 		return errors.New("source is not a linked worktree of the bead repository")
 	}
+	if rpcReservedPath(cwd) {
+		return errors.New("worktree already reserved")
+	}
 	branch, digest, err := adoptionDigest(cwd)
 	if err != nil {
 		return err
 	}
-	if !strings.HasPrefix(branch, cfg.BranchPrefix+b.ID+"-") {
+	if !onBeadBranch(cfg.BranchPrefix, branch, b) {
 		return errors.New("branch does not belong to the bead")
 	}
 	info, err := adoptionProcesses(h, pane)
@@ -549,64 +698,50 @@ func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
 	if len(info.Procs) != 1 || info.Procs[0].PID <= 0 || info.Procs[0].Cwd != cwd {
 		return errors.New("source foreground ownership is ambiguous")
 	}
-	if len(cfg.Agents["pi"].Env) != 0 {
-		return errors.New("adoption of custom agent environments needs explicit review")
-	}
 	sourceEnv, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", info.Procs[0].PID))
 	if err != nil {
 		return err
 	}
-	guardEnv := adoptionGuardEnv(strings.Split(string(sourceEnv), "\x00"))
-	if guardEnv != adoptionGuardEnv(os.Environ()) {
+	sourceEnvList := strings.Split(string(sourceEnv), "\x00")
+	targetEnvList := append(os.Environ(), cfg.Agents["pi"].Env...)
+	guardEnv := adoptionGuardEnv(sourceEnvList)
+	if guardEnv != adoptionGuardEnv(targetEnvList) || adoptionEnvValue(sourceEnvList, "QUARTERMASTER_BIN") != adoptionEnvValue(targetEnvList, "QUARTERMASTER_BIN") {
 		return errors.New("source guard environment differs; preserve worker")
-	}
-	args, err := rpcLaunchArgs(cfg, b.ID)
-	if err != nil {
-		return err
-	}
-	// Exact argv equality apart from transport/session prevents dropping tools,
-	// trust, or extension restrictions. Do not translate another harness's flags.
-	expected := append(append([]string{"pi"}, args[:len(args)-2]...), piSessionArgs(b.ID)...)
-	if !reflect.DeepEqual(info.Procs[0].Argv, expected) {
-		return errors.New("source pi argv differs from configured guarded launch; preserve this worker for explicit review")
-	}
-	c, ok := piControlFor(source.Name)
-	if !ok {
-		return errors.New("source guard socket unavailable")
-	}
-	ping, err := c.call(piRequest{Op: "ping"})
-	if err != nil || !ping.Idle {
-		return errors.New("source guard cannot confirm idle")
-	}
-	ask, err := c.Ask()
-	if err != nil || ask != nil {
-		return errors.New("source has an unresolved or unreadable approval")
-	}
-	pids, err := adoptionDescendants(info.Procs[0].PID)
-	if err != nil {
-		return err
 	}
 	sid, size, hash, err := adoptionSession(source.Session.Value, cwd)
 	if err != nil {
 		return err
 	}
-	if sid != b.ID {
+	if !adoptionSessionIDMatches(sid, b.ID) {
 		return errors.New("session id does not match bead")
+	}
+	args, err := rpcLaunchArgsForRole(cfg, b.ID, role)
+	if err != nil {
+		return err
+	}
+	// Exact argv equality apart from transport/session prevents dropping tools,
+	// trust, or extension restrictions. On Linux, Node.js rewrites /proc/pid/cmdline
+	// to ["pi"]; accept that only when corroborated by live kernel-bound guard
+	// socket ownership, pi runtime exe, guard env parity, and exact session match.
+	expected := append(append([]string{"pi"}, args[:len(args)-2]...), piSessionArgs(sid)...)
+	rewrittenArgv := isNodeRewrittenPiArgv(info.Procs[0].Argv)
+	if !reflect.DeepEqual(info.Procs[0].Argv, expected) && !rewrittenArgv {
+		return errors.New("source pi argv differs from configured guarded launch; preserve this worker for explicit review")
+	}
+	pids, err := adoptionDescendants(info.Procs[0].PID)
+	if err != nil {
+		return err
+	}
+	c, err := verifyAdoptionGuardProcess(*source, info.Procs[0].PID, pids, sid, rewrittenArgv)
+	if err != nil {
+		return err
 	}
 	gitStatus, err := adoptionGit(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all")
 	if err != nil {
 		return err
 	}
-	again, err := adoptionDescendants(info.Procs[0].PID)
-	if err != nil {
+	if err := verifyAdoptionQuiescence(c, info.Procs[0].PID, pids, rewrittenArgv); err != nil {
 		return err
-	}
-	if !reflect.DeepEqual(pids, again) {
-		return errors.New("source descendants changed during checkpoint; wait for quiescence")
-	}
-	ping, err = c.call(piRequest{Op: "ping"})
-	if err != nil || !ping.Idle {
-		return errors.New("source became busy during checkpoint")
 	}
 	owners := make([]adoptionOwner, 0, len(pids))
 	for _, pid := range pids {
@@ -682,6 +817,9 @@ func adoptionValidate(h Herdr, b Bead, w rpcWorker) error {
 	}
 	if err = adoptionPrefix(w.Adoption); err != nil {
 		return err
+	}
+	if !adoptionSessionIDMatches(w.Adoption.SessionID, b.ID) {
+		return errors.New("adopted session id does not match bead")
 	}
 	if !rpcParked(b.ID) {
 		return errors.New("adoption parking barrier missing")

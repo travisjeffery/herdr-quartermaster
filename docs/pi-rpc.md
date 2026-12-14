@@ -319,6 +319,25 @@ omitted):
   Herdr worker even when `worker_backend = "pi-rpc"`, dispatches a fresh
   implicit `pi-rpc` bead without pane focus, and focuses a fresh Herdr worker
   for non-`pi` `--agent` or roles.
+- `quartermaster resume [<bead>...] [--agent K] [--backend herdr|pi-rpc]`
+  resumes unreserved legacy tasks (with an existing verified linked worktree or
+  role directory and no `rpc/<bead>/worker.json`) onto native `pi-rpc` when
+  `worker_backend = "pi-rpc"` is the effective backend (or `--backend pi-rpc`
+  is passed explicitly) and the task is local and `pi`-eligible (`kind == "pi"`
+  and resolved role agent compatible with `pi`). Under `rpcLease`, it creates
+  the native `rpc/<bead>/worker.json` reservation in the verified existing
+  worktree or role directory without recreating or clobbering files or
+  branches, reuses an exact unambiguous saved v3 `pi` session for that bead and
+  directory if cleanly discoverable (honoring recorded `pi` shift-handoff
+  session IDs) or otherwise starts a fresh guarded `pi-rpc` session, and sends
+  the standard resume prompt. Explicit `--backend herdr` keeps legacy tasks on
+  Herdr; explicit `--backend pi-rpc` fails closed for non-`pi` agents/roles or
+  remote hosts; under implicit `worker_backend = "pi-rpc"`, explicit non-`pi`
+  `--agent` values (`claude`, `codex`, `muse`, `agy`), non-`pi` assignees/roles,
+  and remote hosts fall back to Herdr automatically. Already-reserved native
+  beads (`rpcExists`) keep their existing behavior: single-bead `resume <bead>`
+  calls `rpcResume` with no replay (and refuses `--backend herdr` or non-`pi`
+  `--agent`), never creating a duplicate Herdr pane.
 
 New isolated `pi-rpc` worktrees resolve the repository's actual default base
 branch rather than blindly branching from `base_branch`: they follow the repo's
@@ -401,12 +420,29 @@ For each eligible idle code-only pi worker, one at a time:
    tree, worktree/branch, dirty/untracked files and transcript pointer.
 2. `quartermaster rpc prepare <bead> <exact-pane>` atomically reserves it.
    This requires idle/done Herdr state plus an idle guard socket and no pending
-   ask, a linked bead-owned worktree, matching guarded launch argv and guard
-   environment, and a v3 session with the exact bead ID/cwd. Custom agent
-   environments are not supported. The checkpoint in `worker.json` includes
-   bead context, original descendants, git status/content digest and session
-   prefix hash. TUI dispatch/resume share the reservation lock; managed legacy
-   deliveries are held. Nothing is stopped.
+   ask, a linked bead-owned worktree whose branch matches the bead
+   (`onBeadBranch`, including dash-normalized dot task IDs such as
+   `tj/task-1-2-...` for `task-1.2`), matching guard environment parity against
+   `append(os.Environ(), cfg.Agents["pi"].Env...)` (allowing configured
+   non-guard `[agents.pi] env` entries while still failing closed on
+   guard-critical environment drift), and a v3 session for the exact worktree
+   cwd whose session ID matches either `<bead>` or a shift-handoff ID
+   `<bead>-shift-<N>` (preserved end-to-end through `rpc adopt`, `rpcServe`,
+   and `rpc status`). Full launch argv must match the configured guarded launch
+   when present; when Linux Node.js rewrites `/proc/<pid>/cmdline` to bare
+   `["pi"]`, `prepare` still requires all live guard and identity proofs (sole
+   foreground process in the exact linked worktree cwd, `/proc/<pid>/exe`
+   resolving to a `pi`/Node runtime, kernel `SO_PEERCRED` binding the
+   authenticated `pi` control socket listener to that foreground process tree,
+   idle ping with no pending ask, matching optional guard session metadata when
+   reported, guard environment parity, and exact v3 session file/cwd match),
+   while continuing to fail closed whenever full argv is present and differs.
+   The checkpoint in `worker.json` includes bead context, original descendants,
+   git status/content digest (including initialized git submodules up to
+   bounded depth 16, failing closed on invalid submodule entries, nesting limit
+   overflow, or submodule HEAD/dirty drift between `prepare` and `adopt`), and
+   session prefix hash. TUI dispatch/resume share the reservation lock; managed
+   legacy deliveries are held. Nothing is stopped.
 3. Reconfirm the original process is idle with no in-flight command, then
    gracefully stop **that exact process only**. Pi handles SIGTERM with an
    orderly session shutdown. Wait for it and its recorded descendants to exit;

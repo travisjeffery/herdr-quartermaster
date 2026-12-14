@@ -202,14 +202,19 @@ func TestFreshHandoffSubmoduleBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
-	if _, _, err := adoptionDigest(root); err == nil {
-		t.Fatal("strict adoption changed")
+	_, adoptBefore, err := adoptionDigest(root)
+	if err != nil {
+		t.Fatalf("adoptionDigest with submodule: %v", err)
 	}
 	_, before, err := handoffDigest(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(root, "nested", "tracked"), []byte("dirty submodule"), 0600)
+	_, adoptAfter, err := adoptionDigest(root)
+	if err != nil || adoptBefore == adoptAfter {
+		t.Fatalf("adoptionDigest lost submodule bytes: %v", err)
+	}
 	_, after, err := handoffDigest(root)
 	if err != nil || before == after {
 		t.Fatalf("lost submodule bytes: %v", err)

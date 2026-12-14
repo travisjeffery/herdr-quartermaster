@@ -197,3 +197,25 @@ worker_backend = "bogus"
 		t.Errorf("missing revert transition log: %q", logs.String())
 	}
 }
+
+func TestTickerLaunchMismatchSkipsNativeRPC(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.WorkerBackend = rpcBackend
+	cfg.Agents = map[string]AgentConfig{
+		"pi": {BypassArgs: []string{"--dangerously-bypass"}},
+	}
+	var logs bytes.Buffer
+	tk := Ticker{
+		cfg:   cfg,
+		herdr: Herdr{bin: "/must-not-be-called"},
+		log:   log.New(&logs, "", 0),
+	}
+	native := Agent{Name: "b-1", Kind: "pi", Backend: rpcBackend, Status: "idle", PaneID: "rpc:b-1"}
+	th := Thread{Bead: Bead{ID: "b-1", Status: StatusInProgress}, Agent: &native}
+	if got := tk.launchMismatch([]Thread{th}); len(got) != 0 {
+		t.Fatalf("launchMismatch touched native pi-rpc worker: %v", got)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("unexpected herdr call/log for native pi-rpc worker: %s", logs.String())
+	}
+}

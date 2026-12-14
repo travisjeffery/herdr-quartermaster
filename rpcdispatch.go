@@ -427,6 +427,304 @@ func rpcStart(id string) error {
 	}
 }
 
+func canonicalGitPath(dir string, args ...string) (string, error) {
+	out, err := adoptionGit(dir, args...)
+	if err != nil {
+		return "", err
+	}
+	p := strings.TrimSpace(string(out))
+	if p == "" {
+		return "", fmt.Errorf("empty git %v output", args)
+	}
+	return filepath.EvalSymlinks(p)
+}
+
+// verifyResumeRPCTarget verifies that an unreserved legacy task's existing
+// role directory or linked git worktree is intact and unreserved without
+// creating, checking out, or modifying any git state or files.
+func verifyResumeRPCTarget(cfg Config, b Bead, role EffectiveRole, r Resumable) (cwd, branch string, err error) {
+	if r.RoleDir != "" {
+		wantDir, err := roleDir(b.ID)
+		if err != nil {
+			return "", "", err
+		}
+		canonWant, err := filepath.EvalSymlinks(wantDir)
+		if err != nil {
+			return "", "", fmt.Errorf("role directory %s: %w", wantDir, err)
+		}
+		cwd, err = filepath.EvalSymlinks(r.RoleDir)
+		if err != nil {
+			return "", "", fmt.Errorf("role directory %s: %w", r.RoleDir, err)
+		}
+		if cwd != canonWant {
+			return "", "", errors.New("role directory does not match bead")
+		}
+		fi, err := os.Stat(cwd)
+		if err != nil || !fi.IsDir() {
+			return "", "", fmt.Errorf("role directory unavailable: %s", cwd)
+		}
+		if rpcReservedPath(cwd) {
+			return "", "", errors.New("role directory already reserved by another pi-rpc worker")
+		}
+		return cwd, "", nil
+	}
+	if !role.Worktree {
+		return "", "", errors.New("role directory missing for worktree=false bead")
+	}
+	if !r.Worktree.Linked || r.Worktree.Prunable || r.Worktree.Path == "" {
+		return "", "", errors.New("resume target is not an existing linked worktree")
+	}
+	if _, ok := cfg.repoName(b); !ok {
+		return "", "", errors.New("unknown repository label")
+	}
+	repo := cfg.repoFor(b)
+	canonRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		return "", "", fmt.Errorf("repository %s: %w", repo, err)
+	}
+	cwd, err = filepath.EvalSymlinks(r.Worktree.Path)
+	if err != nil {
+		return "", "", fmt.Errorf("worktree %s: %w", r.Worktree.Path, err)
+	}
+	if cwd == canonRepo {
+		return "", "", errors.New("refusing to resume in the main repository checkout")
+	}
+	fi, err := os.Stat(cwd)
+	if err != nil || !fi.IsDir() {
+		return "", "", fmt.Errorf("worktree unavailable: %s", cwd)
+	}
+	top, err := canonicalGitPath(cwd, "rev-parse", "--show-toplevel")
+	if err != nil || top != cwd {
+		return "", "", errors.New("worktree path is not a git worktree root")
+	}
+	gitDir, err := canonicalGitPath(cwd, "rev-parse", "--path-format=absolute", "--git-dir")
+	if err != nil {
+		return "", "", err
+	}
+	commonDir, err := canonicalGitPath(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", "", err
+	}
+	if gitDir == commonDir {
+		return "", "", errors.New("resume target is not a linked git worktree")
+	}
+	repoCommon, err := canonicalGitPath(canonRepo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", "", err
+	}
+	if commonDir != repoCommon {
+		return "", "", errors.New("worktree does not belong to the bead repository")
+	}
+	branchOut, err := adoptionGit(cwd, "symbolic-ref", "--short", "HEAD")
+	if err != nil {
+		return "", "", err
+	}
+	branch = strings.TrimSpace(string(branchOut))
+	if branch == "" {
+		return "", "", errors.New("worktree is not on a branch")
+	}
+	if r.Worktree.Branch != "" {
+		if branch != r.Worktree.Branch {
+			return "", "", fmt.Errorf("worktree branch %q does not match expected %q", branch, r.Worktree.Branch)
+		}
+	} else if !onBeadBranch(cfg.BranchPrefix, branch, b) {
+		return "", "", errors.New("worktree branch does not belong to bead")
+	}
+	if rpcReservedPath(cwd) {
+		return "", "", errors.New("worktree already reserved by another pi-rpc worker")
+	}
+	return cwd, branch, nil
+}
+
+func rpcSessionFileReserved(path string) bool {
+	realTarget, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		realTarget = filepath.Clean(path)
+	}
+	samePath := func(candidate string) bool {
+		if candidate == "" {
+			return false
+		}
+		if p, err := filepath.EvalSymlinks(candidate); err == nil && p == realTarget {
+			return true
+		}
+		return filepath.Clean(candidate) == realTarget
+	}
+	entries, _ := os.ReadDir(rpcRoot())
+	for _, e := range entries {
+		if !e.IsDir() || !rpcIDRE.MatchString(e.Name()) {
+			continue
+		}
+		dir := rpcDir(e.Name())
+		var st rpcStatus
+		if rpcLoad(filepath.Join(dir, "status.json"), &st) == nil && samePath(st.SessionFile) {
+			return true
+		}
+		var w rpcWorker
+		if rpcLoad(filepath.Join(dir, "worker.json"), &w) == nil && w.Adoption != nil && samePath(w.Adoption.SessionFile) {
+			return true
+		}
+	}
+	return false
+}
+
+// discoverResumePiSession finds an unambiguous v3 pi session file for bead id
+// in canonical directory cwd (honoring a recorded pi shift-handoff session id
+// when present). Ambiguous, non-regular, symlinked, or already-reserved files
+// return ok=false so resume falls back to a fresh guarded pi-rpc session.
+func discoverResumePiSession(id, cwd string) (sessionID, sessionFile string, ok bool) {
+	wantID := id
+	if h, hasShift, err := loadShiftHandoff(id); err == nil && hasShift {
+		if h.NextAgent != "" && h.NextAgent != "pi" {
+			return "", "", false
+		}
+		if h.NextSessionID != "" {
+			if !adoptionSessionIDMatches(h.NextSessionID, id) {
+				return "", "", false
+			}
+			wantID = h.NextSessionID
+		}
+	}
+	if wantID == "" || strings.ContainsAny(wantID, "/*?[") {
+		return "", "", false
+	}
+	sessRoot, err := filepath.EvalSymlinks(piSessionDir())
+	if err != nil {
+		return "", "", false
+	}
+	paths, err := filepath.Glob(filepath.Join(sessRoot, "*", "*_"+wantID+".jsonl"))
+	if err != nil || len(paths) == 0 {
+		return "", "", false
+	}
+	var matches []string
+	for _, p := range paths {
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		realP, err := filepath.EvalSymlinks(p)
+		if err != nil || realP != p || !inside(realP, sessRoot) {
+			continue
+		}
+		sid, scwd, err := readPiSessionHeader(p)
+		if err != nil || sid != wantID {
+			continue
+		}
+		if scwd != cwd {
+			canonSCwd, err := filepath.EvalSymlinks(scwd)
+			if err != nil || canonSCwd != cwd {
+				continue
+			}
+		}
+		matches = append(matches, p)
+	}
+	if len(matches) != 1 || rpcSessionFileReserved(matches[0]) {
+		return "", "", false
+	}
+	return wantID, matches[0], true
+}
+
+// resumeOneRPCLocked resumes an unreserved legacy pi-eligible task onto native
+// pi-rpc inside its verified existing worktree or role directory. Caller holds
+// lease and defers lease.Close().
+func resumeOneRPCLocked(cfg Config, h Herdr, r Resumable, role EffectiveRole, lease *os.File) (string, error) {
+	id := r.Bead.ID
+	if !rpcIDRE.MatchString(id) {
+		return "", errors.New("invalid bead id")
+	}
+	if !filepath.IsAbs(stateDir()) {
+		return "", errors.New("pi-rpc requires an absolute state directory")
+	}
+	if len(rpcSocket(id)) > 100 {
+		return "", errors.New("RPC socket path too long; use a shorter QUARTERMASTER_STATE_DIR")
+	}
+	if r.Bead.Status == StatusClosed {
+		return "", fmt.Errorf("%s is closed", id)
+	}
+	if roleUsesNonPiAgent(role) {
+		return "", fmt.Errorf("role %q sets agent %q, but pi-rpc requires pi", role.Name, role.Agent)
+	}
+	if err := rpcCleanupBarrier(id); err != nil {
+		return "", err
+	}
+	if _, err := rpcPreviousStatus(id); err != nil {
+		return "", err
+	}
+	cwd, branch, err := verifyResumeRPCTarget(cfg, r.Bead, role, r)
+	if err != nil {
+		return "", err
+	}
+	if role.Name == roleAutoresearch {
+		if !role.Worktree {
+			return "", fmt.Errorf("role %q requires worktree = true", role.Name)
+		}
+		if _, _, err := loadAutoresearchManifest(id); err != nil {
+			return "", fmt.Errorf("autoresearch manifest for %s: %w", id, err)
+		}
+	}
+	if h.bin != "" {
+		agents, complete, err := h.observedAgents()
+		if err != nil {
+			return "", err
+		}
+		if !complete {
+			return "", errors.New("herdr agent listing unavailable; refusing to assume legacy workers exited")
+		}
+		for _, a := range agents {
+			if a.Name == agentName(id) {
+				return "", fmt.Errorf("%s already has an agent", id)
+			}
+			if a.Cwd != "" {
+				if acwd, err := filepath.EvalSymlinks(a.Cwd); err == nil && acwd == cwd {
+					return "", fmt.Errorf("another live agent (%s) occupies %s", a.Name, cwd)
+				}
+			}
+		}
+	}
+	args, err := rpcLaunchArgsForRole(cfg, id, role)
+	if err != nil {
+		return "", err
+	}
+	sessionID, sessionFile, reusedSession := discoverResumePiSession(id, cwd)
+	statusPath := filepath.Join(rpcDir(id), "status.json")
+	if reusedSession {
+		seed := rpcStatus{
+			Bead:        id,
+			Phase:       "stopped",
+			SessionID:   sessionID,
+			SessionFile: sessionFile,
+			Updated:     time.Now(),
+		}
+		if err := rpcSave(statusPath, seed); err != nil {
+			return "", err
+		}
+	}
+	w := rpcWorker{Bead: id, Cwd: cwd, Branch: branch, Args: args}
+	if err := rpcSave(filepath.Join(rpcDir(id), "worker.json"), w); err != nil {
+		if reusedSession {
+			_ = os.Remove(statusPath)
+		}
+		return "", err
+	}
+	lease.Close()
+	if err := startRPCSupervisor(id); err != nil {
+		return "", err
+	}
+	text := resumePrompt(id) + "\nTransport: native pi RPC, no Herdr pane. Do not run herdr commands. Inspect with quartermaster rpc status/output/events; use quartermaster tell for follow-ups.\n"
+	reqID := "resume-" + rpcID()
+	if _, err := rpcClient(id, rpcRequest{Op: "prompt", ID: reqID, Text: text}); err != nil {
+		return "", fmt.Errorf("worker started; resume prompt request %s may have been delivered: %w", reqID, err)
+	}
+	sessionNote := "fresh session"
+	if reusedSession {
+		sessionNote = "saved session " + sessionID
+	}
+	if branch == "" {
+		return fmt.Sprintf("resumed pi-rpc on %s (role %s, dir %s, %s); request %s", id, role.Name, cwd, sessionNote, reqID), nil
+	}
+	return fmt.Sprintf("resumed pi-rpc on %s (branch %s, worktree %s, %s); request %s", id, branch, cwd, sessionNote, reqID), nil
+}
+
 func rpcResume(cfg Config, id, by string) (string, error) {
 	if !rpcExists(id) {
 		return "", errors.New("no native RPC worker reservation")

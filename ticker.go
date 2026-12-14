@@ -1441,8 +1441,9 @@ func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 	for _, th := range threads {
 		a := th.Agent
 		// A needs_me worker waits on the operator, and typing /exit into it would read as
-		// an answer; it relaunches once answered and idle again.
-		if a == nil || !agentReady(a) || th.Bead.Status == StatusNeedsMe {
+		// an answer; it relaunches once answered and idle again. Native pi-rpc workers
+		// have no Herdr pane or bypass args and are never relaunched through Herdr.
+		if a == nil || a.Backend == rpcBackend || !agentReady(a) || th.Bead.Status == StatusNeedsMe {
 			continue
 		}
 		args := t.cfg.bypassArgs(a.Kind)
@@ -1501,7 +1502,7 @@ func (t Ticker) relaunch(th Thread, snap *Snapshot, due bool, now time.Time) {
 		}
 		t.log.Printf("relaunched %s %s bypass args", id, mode)
 		_ = t.beads.Note(id, "quartermaster relaunched the worker "+mode+" its kind's bypass args, to match its autonomy level")
-	case due && deliverable(*snap, now, t.cfg.idle()):
+	case due && th.Agent != nil && th.Agent.Backend != rpcBackend && deliverable(*snap, now, t.cfg.idle()):
 		if err := t.herdr.Prompt(th.Agent.PaneID, "/exit"); err != nil {
 			t.log.Printf("relaunch %s: exit: %v", id, err)
 			return

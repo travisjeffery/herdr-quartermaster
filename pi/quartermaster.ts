@@ -817,6 +817,21 @@ export default function (pi) {
     return steer ? { ok: true, queued: false, steered: true } : { ok: true, queued: busy };
   }
 
+  function pingReply(): any {
+    const sessMgr = ctxNow?.sessionManager;
+    const sessionId = typeof sessMgr?.getSessionId === "function" ? String(sessMgr.getSessionId() || "") : "";
+    const sessionFile = typeof sessMgr?.getSessionFile === "function" ? String(sessMgr.getSessionFile() || "") : "";
+    return {
+      ok: true,
+      idle: ctxNow ? ctxNow.isIdle() : true,
+      pid: process.pid,
+      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(sessionFile ? { session_file: sessionFile } : {}),
+      handoff_hash: hasHandoff(ctxNow) ? createHash("sha256").update(handoffContext).digest("hex") : "",
+      capabilities: nativeRPC(ctxNow) ? [] : ["steer"],
+    };
+  }
+
   function handle(req: any): any {
     if (typeof req?.token !== "string" || req.token.length !== token.length ||
       !timingSafeEqual(Buffer.from(req.token), Buffer.from(token))) {
@@ -829,9 +844,7 @@ export default function (pi) {
         // lists it, since an older one would ignore the mode and queue a
         // follow-up. A native worker's prompts go through its supervisor,
         // so its socket offers none.
-        return { ok: true, idle: ctxNow ? ctxNow.isIdle() : true,
-          handoff_hash: hasHandoff(ctxNow) ? createHash("sha256").update(handoffContext).digest("hex") : "",
-          capabilities: nativeRPC(ctxNow) ? [] : ["steer"] };
+        return pingReply();
       case "prompt":
         return controlPrompt(req);
       case "ask":
