@@ -51,7 +51,7 @@ Layer 2 callers (`QUARTERMASTER_LAYER=exec`) are refused all `quartermaster desk
 All commands require operator authority (refused under `QUARTERMASTER_LAYER=exec`):
 
 ```text
-quartermaster desk attach [--start] [--wait 30s] [--limit N] [--client ID] [--show-thinking] [--responses-only] [--keybinds default|emacs|vim]
+quartermaster desk attach [--start] [--wait 30s] [--limit N] [--client ID] [--show-activity] [--show-thinking] [--responses-only] [--keybinds default|emacs|vim]
 quartermaster desk [--direct] [--no-start]    # when [desk] daemon = true
 quartermaster desk daemon start [--fresh] [--wait 30s] [--json]
 quartermaster desk daemon stop [--wait 30s]
@@ -75,8 +75,8 @@ Optional `[desk]` settings in `config.toml` (defaults shown):
 daemon = false
 context_headroom_tokens = 0
 inbox_socket = false
-keybinds = "emacs"      # "emacs" (default), "vim", or "default"
-responses_only = false  # true: start desk attach hiding thinking and tool activity
+keybinds = "emacs"     # "emacs" (default), "vim", or "default"
+responses_only = true  # true (default): hide thinking & tool activity on startup; false: opt in to full activity
 ```
 
 ### Opt-in `[desk] daemon = true` behavior
@@ -116,7 +116,7 @@ inbox_socket = true   # accept desk-inbox.sock wakeups when no in-process desk T
 `quartermaster desk attach` connects to `<state>/pi/control/desk-daemon.sock` (with its `0600` `.token`) via `DeskDaemonClient` so desktop terminal sessions and remote `/inbox` web clients share the exact same live background desk daemon session and streaming conversation simultaneously.
 
 - **Cursor resume and automatic resync:** Loads `snapshot` on connect, follows live `events` (`follow: true`) from `(stream_id, after_seq)`, and automatically resyncs from a fresh `snapshot` on `reset_required` (e.g. slow consumer or cursor mismatch) or reconnect after daemon restart.
-- **Full live turn rendering & responses-only mode:** Displays user inputs with durable state badges (`admitted`, `running`, `done`, `failed`, `uncertain`, `reconciled`), muted/collapsible assistant thinking deltas (toggle with `Ctrl-T` or `/thinking`), streaming assistant text deltas and finalized replies, redacted tool start/update/end summaries, render-only `handoff_refs` cards, `desk_ack` entries, `session_rotated` dividers, and daemon notices. Pass `--responses-only` (or set `[desk] responses_only = true`, or toggle live with `Ctrl-O` / `/responses`) to hide both thinking lines and tool-execution rows non-destructively while retaining all underlying segments in memory; active thinking/tool-only turns show a minimal `working…` indicator until response text arrives, settled thinking/tool-only turns omit empty assistant blocks, and toggling back off restores hidden segments immediately without reconnecting.
+- **Responses-only default & opt-in full activity rendering:** By default (`[desk] responses_only = true` when omitted), `quartermaster desk attach` starts in non-destructive **responses-only** mode, hiding both assistant thinking lines and tool-execution rows while retaining all underlying segments in memory; active thinking/tool-only turns show a minimal `working…` indicator until response text arrives, and settled thinking/tool-only turns omit empty assistant blocks. Opt in to full activity on startup with `--show-activity`, `--responses-only=false`, `[desk] responses_only = false`, or `--show-thinking` (which also reveals activity and expands thinking), or toggle live at any time with `Ctrl-O`, `/responses`, `/activity`, or `Ctrl-T` / `/thinking` without reconnecting. Full activity mode displays user inputs with durable state badges (`admitted`, `running`, `done`, `failed`, `uncertain`, `reconciled`), muted/collapsible assistant thinking deltas (`Ctrl-T` or `/thinking`), streaming assistant text deltas and finalized replies, redacted tool start/update/end summaries, render-only `handoff_refs` cards, `desk_ack` entries, `session_rotated` dividers, and daemon notices.
 - **Client-owned draft durability and idempotent retry:** Unsent composer drafts remain strictly client-side and survive incoming stream events, reconnects, snapshot resets, and context rotations. Each draft receives a stable `input_id` that is reused automatically on retry after a failed/unconfirmed submit so the daemon deduplicates (`deduped: true`) without double-sending to the model. Editing a draft after a failed attempt rotates to a fresh `input_id` to prevent payload conflicts.
 - **Hard authority wall:** Strictly a chat client. It enforces the operator fence (`QUARTERMASTER_LAYER=exec` refused), never answers operator approval prompts or decision cards (use `quartermaster board` or `quartermaster answer`), and never stops the background desk daemon.
 - **Client commands and shortcuts:**
@@ -124,8 +124,8 @@ inbox_socket = true   # accept desk-inbox.sock wakeups when no in-process desk T
   - `/reconcile [<input_id> [decision] [note]]` — list uncertain inputs, explicitly reconcile one without auto-resending, or `/reconcile copy <input_id>` to copy its text into the composer under a fresh `input_id` for review.
   - `/ack [<id>...]` — list pending handoff references or acknowledge relayed delegation results / manual desk notices.
   - `/status` — fetch and display live daemon status.
-  - `/responses [on|off|all]` (`Ctrl-O`) — toggle or set responses-only mode (hide thinking lines and tool-execution rows while retaining all segments in memory; works across `default`, `emacs`, and `vim` keybind modes).
-  - `/thinking` (`Ctrl-T`) — expand or collapse muted assistant thinking deltas when full activity is visible (while responses-only is active, reports a status hint without mutating hidden state).
+  - `/responses [on|off|all]` / `/activity [on|off]` (`Ctrl-O`) — toggle or set responses-only mode (default on; hides thinking lines and tool-execution rows while retaining all segments in memory; works across `default`, `emacs`, and `vim` keybind modes).
+  - `/thinking` (`Ctrl-T`) — expand or collapse muted assistant thinking deltas; when responses-only is active, turning thinking on also reveals full activity so thinking is immediately visible.
   - `/keybinds [default|emacs|vim]` — show or switch the composer keybind mode at runtime (`[DEFAULT]`, `[EMACS]`, or `[VIM INSERT]`/`[VIM NORMAL]` badge in the status line).
   - `/resync` (`Ctrl-R`) — reload snapshot and reconnect the live stream (preserving any unsent draft).
   - `/detach` (or `Ctrl-C`, plus `Esc` when idle outside `vim` mode) — detach cleanly while leaving the background desk daemon running untouched.

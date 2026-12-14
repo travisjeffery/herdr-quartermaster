@@ -202,7 +202,31 @@ func TestDeskAttachModelLiveTurnAndRendering(t *testing.T) {
 	emit(DeskUIEvent{Kind: DeskUIEventDeskAck, AckIDs: []string{"dlg-111122223333"}, Notice: "acknowledged dlg-111122223333"})
 	emit(DeskUIEvent{Kind: DeskUIEventSessionRotated, OldSessionID: "sess-1", NewSessionID: "sess-2", Reason: "manual"})
 
-	// Collapsed thinking by default; full timeline visible across rotation.
+	// Responses-only by default: thinking and tool rows are hidden while
+	// responses, user badges, handoffs, acks, rotations, and notices remain visible.
+	defaultFrame := m.Render(120, 80, now)
+	for _, want := range []string{
+		"[done]",
+		"[failed]",
+		"[reconciled]",
+		"All checks are green.",
+		"prov/mod-1",
+		"ack acknowledged dlg-111122223333",
+		"context rotated: sess-1 → sess-2 (manual)",
+		"desk daemon ready",
+	} {
+		if !strings.Contains(defaultFrame, want) {
+			t.Errorf("default responses-only frame missing %q:\n%s", want, defaultFrame)
+		}
+	}
+	for _, hidden := range []string{"▸ thinking", "▾ thinking", "✓ tool bash (done)", "supersecrettoken123456", "analyzing logs"} {
+		if strings.Contains(defaultFrame, hidden) {
+			t.Fatalf("default responses-only frame leaked %q:\n%s", hidden, defaultFrame)
+		}
+	}
+
+	// Reveal full activity with Ctrl-O -> collapsed thinking and redacted tool row appear.
+	m.HandleKey("\x0f")
 	frame := m.Render(120, 80, now)
 	for _, want := range []string{
 		"[done]",
@@ -218,7 +242,7 @@ func TestDeskAttachModelLiveTurnAndRendering(t *testing.T) {
 		"desk daemon ready",
 	} {
 		if !strings.Contains(frame, want) {
-			t.Errorf("rendered frame missing %q:\n%s", want, frame)
+			t.Errorf("full-activity frame missing %q:\n%s", want, frame)
 		}
 	}
 	if strings.Contains(frame, "supersecrettoken123456") {
@@ -656,6 +680,26 @@ func TestDeskAttachEndToEndLiveDaemonRotateReconcileAckAndDetach(t *testing.T) {
 		it := sess.model.inputsByID[firstInputID]
 		return it != nil && it.InputState == DeskInputCompleted && !sess.model.busy
 	})
+	// Default responses-only view shows response text while hiding thinking/tool rows.
+	defaultFrame := sess.model.Render(120, 48, time.Now())
+	for _, want := range []string{
+		"hello from attach",
+		"[done]",
+		"reply: hello from attach",
+		"fake-provider/fake-model",
+	} {
+		if !strings.Contains(defaultFrame, want) {
+			t.Errorf("default live turn render missing %q:\n%s", want, defaultFrame)
+		}
+	}
+	for _, hidden := range []string{"▸ thinking", "✓ tool bash (done)"} {
+		if strings.Contains(defaultFrame, hidden) {
+			t.Errorf("default responses-only render unexpectedly showed %q:\n%s", hidden, defaultFrame)
+		}
+	}
+
+	// Toggling full activity via Ctrl-O reveals retained thinking and tool rows immediately.
+	sess.model.HandleKey("\x0f")
 	frame := sess.model.Render(120, 48, time.Now())
 	for _, want := range []string{
 		"hello from attach",
@@ -666,7 +710,7 @@ func TestDeskAttachEndToEndLiveDaemonRotateReconcileAckAndDetach(t *testing.T) {
 		"fake-provider/fake-model",
 	} {
 		if !strings.Contains(frame, want) {
-			t.Errorf("live turn render missing %q:\n%s", want, frame)
+			t.Errorf("full-activity live turn render missing %q:\n%s", want, frame)
 		}
 	}
 
@@ -1479,6 +1523,12 @@ func TestDeskAttachUTF8TruncationReconcileNoteAndSendingWidth(t *testing.T) {
 	frame := m.Render(110, 40, now)
 	if !utf8.ValidString(frame) {
 		t.Fatal("rendered frame contains invalid UTF-8 after truncation")
+	}
+	// Also render with full activity visible to verify UTF-8 truncation in thinking summaries.
+	m.HandleKey("\x0f")
+	fullFrame := m.Render(110, 40, now)
+	if !utf8.ValidString(fullFrame) || !strings.Contains(fullFrame, "▸ thinking") {
+		t.Fatalf("full-activity rendered frame invalid UTF-8 or missing thinking summary:\n%s", fullFrame)
 	}
 	if strings.Contains(frame, "! checked transcript") {
 		t.Fatalf("reconcile note rendered as error (!):\n%s", frame)
@@ -2426,73 +2476,123 @@ func TestDeskAttachResponsesOnlyFlagConfigAndSlashCommand(t *testing.T) {
 		snapshots: []DeskDaemonSnapshot{{Status: DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle}}},
 	}
 
-	// 1. Resolution precedence: unset -> false, config [desk] responses_only -> config value,
-	//    CLI --responses-only=true/false overrides config.
+	// 1. Resolution precedence: unset defaults to true (responses-only), config [desk] responses_only
+	//    opts into full activity when false, CLI flags (--show-activity, --responses-only=false,
+	//    --responses-only, --show-thinking) override config, and contradictory flags fail fast.
 	for _, tc := range []struct {
 		name    string
-		cfgVal  bool
-		flagVal bool
-		flagSet bool
+		cfgVal  *bool
+		opts    deskAttachOpts
 		want    bool
+		wantErr string
 	}{
-		{name: "default_unset", cfgVal: false, flagVal: false, flagSet: false, want: false},
-		{name: "config_true", cfgVal: true, flagVal: false, flagSet: false, want: true},
-		{name: "flag_true_overrides_config_false", cfgVal: false, flagVal: true, flagSet: true, want: true},
-		{name: "flag_false_overrides_config_true", cfgVal: true, flagVal: false, flagSet: true, want: false},
-		{name: "direct_opts_true_without_flagset", cfgVal: false, flagVal: true, flagSet: false, want: true},
+		{name: "default_omitted_is_true", cfgVal: nil, want: true},
+		{name: "config_true", cfgVal: boolPtr(true), want: true},
+		{name: "config_false_opts_into_full_activity", cfgVal: boolPtr(false), want: false},
+		{name: "show_activity_overrides_default", cfgVal: nil, opts: deskAttachOpts{ShowActivity: true, ShowActivitySet: true}, want: false},
+		{name: "show_activity_overrides_config_true", cfgVal: boolPtr(true), opts: deskAttachOpts{ShowActivity: true, ShowActivitySet: true}, want: false},
+		{name: "show_activity_false_overrides_config_false", cfgVal: boolPtr(false), opts: deskAttachOpts{ShowActivity: false, ShowActivitySet: true}, want: true},
+		{name: "responses_only_false_overrides_default", cfgVal: nil, opts: deskAttachOpts{ResponsesOnly: false, ResponsesOnlySet: true}, want: false},
+		{name: "responses_only_true_overrides_config_false", cfgVal: boolPtr(false), opts: deskAttachOpts{ResponsesOnly: true, ResponsesOnlySet: true}, want: true},
+		{name: "show_thinking_reveals_activity_over_default", cfgVal: nil, opts: deskAttachOpts{ShowThinking: true}, want: false},
+		{name: "show_thinking_reveals_activity_over_config_true", cfgVal: boolPtr(true), opts: deskAttachOpts{ShowThinking: true}, want: false},
+		{name: "show_thinking_with_responses_only_false_ok", cfgVal: nil, opts: deskAttachOpts{ShowThinking: true, ResponsesOnly: false, ResponsesOnlySet: true}, want: false},
+		{name: "show_thinking_with_show_activity_ok", cfgVal: nil, opts: deskAttachOpts{ShowThinking: true, ShowActivity: true, ShowActivitySet: true}, want: false},
+		{name: "direct_opts_show_activity_without_flagset", cfgVal: nil, opts: deskAttachOpts{ShowActivity: true}, want: false},
+		{name: "conflict_responses_only_true_and_show_activity", cfgVal: nil, opts: deskAttachOpts{ResponsesOnly: true, ResponsesOnlySet: true, ShowActivity: true, ShowActivitySet: true}, wantErr: "cannot be combined"},
+		{name: "conflict_responses_only_true_and_show_thinking", cfgVal: nil, opts: deskAttachOpts{ResponsesOnly: true, ResponsesOnlySet: true, ShowThinking: true}, wantErr: "cannot be combined"},
+		{name: "conflict_responses_only_false_and_show_activity_false", cfgVal: nil, opts: deskAttachOpts{ResponsesOnly: false, ResponsesOnlySet: true, ShowActivity: false, ShowActivitySet: true}, wantErr: "cannot be combined"},
+		{name: "conflict_show_activity_false_and_show_thinking", cfgVal: nil, opts: deskAttachOpts{ShowActivity: false, ShowActivitySet: true, ShowThinking: true}, wantErr: "cannot be combined"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			dialed := false
 			var gotOpts deskAttachOpts
-			err := runDeskAttach(Config{Desk: DeskConfig{ResponsesOnly: tc.cfgVal}}, deskAttachOpts{
-				ResponsesOnly:    tc.flagVal,
-				ResponsesOnlySet: tc.flagSet,
-				Dial: func() (deskAttachClient, bool) {
-					return fc, true
-				},
-				RunTUI: func(_ context.Context, _ Config, opts deskAttachOpts) error {
-					gotOpts = opts
-					return nil
-				},
-			})
+			opts := tc.opts
+			opts.Dial = func() (deskAttachClient, bool) {
+				dialed = true
+				return fc, true
+			}
+			opts.RunTUI = func(_ context.Context, _ Config, resolved deskAttachOpts) error {
+				gotOpts = resolved
+				return nil
+			}
+			err := runDeskAttach(Config{Desk: DeskConfig{ResponsesOnly: tc.cfgVal}}, opts)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				if dialed {
+					t.Fatal("conflicting flags unexpectedly dialed daemon")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("unexpected err = %v", err)
 			}
 			if gotOpts.ResponsesOnly != tc.want {
 				t.Fatalf("resolved ResponsesOnly = %v, want %v", gotOpts.ResponsesOnly, tc.want)
 			}
+			if !gotOpts.ResponsesOnlySet {
+				t.Fatal("runDeskAttach should mark resolved ResponsesOnlySet=true")
+			}
 		})
 	}
 
-	// 2. Session propagates ResponsesOnly into its model.
-	sess := newDeskAttachSession(context.Background(), deskAttachOpts{
-		ClientID:      "tty-ro-sess",
-		ResponsesOnly: true,
-		Dial:          func() (deskAttachClient, bool) { return fc, true },
+	// 2. Session defaults to ResponsesOnly=true and honors opt-ins (--show-activity, --show-thinking, --responses-only=false).
+	sessDefault := newDeskAttachSession(context.Background(), deskAttachOpts{
+		ClientID: "tty-ro-default-sess",
+		Dial:     func() (deskAttachClient, bool) { return fc, true },
 	}, nil)
-	if !sess.model.ResponsesOnly() {
-		t.Fatal("newDeskAttachSession did not propagate ResponsesOnly=true to model")
+	if !sessDefault.model.ResponsesOnly() {
+		t.Fatal("newDeskAttachSession default should start in responses-only mode")
+	}
+	sessActivity := newDeskAttachSession(context.Background(), deskAttachOpts{
+		ClientID:     "tty-ro-activity-sess",
+		ShowActivity: true,
+		Dial:         func() (deskAttachClient, bool) { return fc, true },
+	}, nil)
+	if sessActivity.model.ResponsesOnly() {
+		t.Fatal("newDeskAttachSession with ShowActivity=true should disable responses-only")
+	}
+	sessThinking := newDeskAttachSession(context.Background(), deskAttachOpts{
+		ClientID:     "tty-ro-thinking-sess",
+		ShowThinking: true,
+		Dial:         func() (deskAttachClient, bool) { return fc, true },
+	}, nil)
+	if sessThinking.model.ResponsesOnly() || !sessThinking.model.showThinking {
+		t.Fatalf("newDeskAttachSession with ShowThinking=true: responsesOnly=%v showThinking=%v, want false/true", sessThinking.model.ResponsesOnly(), sessThinking.model.showThinking)
+	}
+	sessFlagFalse := newDeskAttachSession(context.Background(), deskAttachOpts{
+		ClientID:         "tty-ro-false-sess",
+		ResponsesOnly:    false,
+		ResponsesOnlySet: true,
+		Dial:             func() (deskAttachClient, bool) { return fc, true },
+	}, nil)
+	if sessFlagFalse.model.ResponsesOnly() {
+		t.Fatal("newDeskAttachSession with ResponsesOnlySet=true, ResponsesOnly=false should disable responses-only")
 	}
 
-	// 3. CLI flag parsing (--responses-only, --responses-only=false, --help, invalid bool).
+	// 3. CLI flag parsing (--show-activity, --responses-only=false, --show-thinking, --help, conflicts).
 	for _, tc := range []struct {
 		name    string
 		args    []string
-		cfgVal  bool
-		wantSet bool
+		cfgVal  *bool
 		want    bool
+		wantErr string
 	}{
-		{name: "flag_omitted_cfg_false", args: nil, cfgVal: false, wantSet: false, want: false},
-		{name: "flag_omitted_cfg_true", args: nil, cfgVal: true, wantSet: false, want: true},
-		{name: "flag_bare_overrides_cfg_false", args: []string{"--responses-only"}, cfgVal: false, wantSet: true, want: true},
-		{name: "flag_false_overrides_cfg_true", args: []string{"--responses-only=false"}, cfgVal: true, wantSet: true, want: false},
+		{name: "no_flags_default_true", args: nil, cfgVal: nil, want: true},
+		{name: "no_flags_cfg_false", args: nil, cfgVal: boolPtr(false), want: false},
+		{name: "show_activity_flag", args: []string{"--show-activity"}, cfgVal: nil, want: false},
+		{name: "responses_only_false_flag", args: []string{"--responses-only=false"}, cfgVal: boolPtr(true), want: false},
+		{name: "responses_only_bare_overrides_cfg_false", args: []string{"--responses-only"}, cfgVal: boolPtr(false), want: true},
+		{name: "show_thinking_flag_reveals_activity", args: []string{"--show-thinking"}, cfgVal: boolPtr(true), want: false},
+		{name: "conflict_responses_only_and_show_activity", args: []string{"--responses-only", "--show-activity"}, cfgVal: nil, wantErr: "cannot be combined"},
+		{name: "conflict_responses_only_and_show_thinking", args: []string{"--responses-only", "--show-thinking"}, cfgVal: nil, wantErr: "cannot be combined"},
 	} {
 		t.Run("cli/"+tc.name, func(t *testing.T) {
 			parsed, showHelp, err := parseDeskAttachFlags(tc.args)
 			if err != nil || showHelp {
 				t.Fatalf("parseDeskAttachFlags(%q) = (%+v, %v, %v)", tc.args, parsed, showHelp, err)
-			}
-			if parsed.ResponsesOnlySet != tc.wantSet {
-				t.Fatalf("ResponsesOnlySet = %v, want %v", parsed.ResponsesOnlySet, tc.wantSet)
 			}
 			var gotOpts deskAttachOpts
 			parsed.Dial = func() (deskAttachClient, bool) { return fc, true }
@@ -2500,7 +2600,14 @@ func TestDeskAttachResponsesOnlyFlagConfigAndSlashCommand(t *testing.T) {
 				gotOpts = opts
 				return nil
 			}
-			if err := runDeskAttach(Config{Desk: DeskConfig{ResponsesOnly: tc.cfgVal}}, parsed); err != nil {
+			err = runDeskAttach(Config{Desk: DeskConfig{ResponsesOnly: tc.cfgVal}}, parsed)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("runDeskAttach err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("runDeskAttach err = %v", err)
 			}
 			if gotOpts.ResponsesOnly != tc.want {
@@ -2512,62 +2619,59 @@ func TestDeskAttachResponsesOnlyFlagConfigAndSlashCommand(t *testing.T) {
 	if err := deskAttachCmd(commandEnv{Stdout: &helpOut, Getenv: func(string) string { return "" }}, []string{"--help"}); err != nil {
 		t.Fatalf("--help err = %v", err)
 	}
-	if !strings.Contains(helpOut.String(), "--responses-only") {
-		t.Fatalf("--help missing --responses-only usage: %q", helpOut.String())
+	for _, flagName := range []string{"--show-activity", "--show-thinking", "--responses-only"} {
+		if !strings.Contains(helpOut.String(), flagName) {
+			t.Fatalf("--help missing %s usage: %q", flagName, helpOut.String())
+		}
 	}
 	if err := deskAttachCmd(commandEnv{Stdout: io.Discard, Getenv: func(string) string { return "" }}, []string{"--responses-only=notabool"}); err == nil || !strings.Contains(err.Error(), "--responses-only") {
 		t.Fatalf("invalid --responses-only err = %v, want usage containing --responses-only", err)
 	}
 
-	// 4. Runtime /responses slash command: toggle, explicit on/off/all, invalid args, /help.
+	// 4. Runtime /responses and /activity slash commands: default ON, toggles, explicit args, invalid args, /help.
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
 	m := newDeskAttachModel("tty-ro-slash", false)
 	m.alive = true
 	m.conn = deskAttachConnLive
-	if m.ResponsesOnly() {
-		t.Fatal("default ResponsesOnly should be false")
+	if !m.ResponsesOnly() {
+		t.Fatal("default ResponsesOnly should be true")
 	}
-	if frame := m.Render(110, 24, now); !strings.Contains(frame, "thinking:muted") || strings.Contains(frame, "· responses-only") {
-		t.Fatalf("default header unexpected:\n%s", frame)
+	onFrame := m.Render(110, 24, now)
+	if !strings.Contains(onFrame, "· responses-only") || !strings.Contains(onFrame, "RESPONSES-ONLY: Ctrl-O /activity") {
+		t.Fatalf("default responses-only header/hint missing:\n%s", onFrame)
 	}
 
-	// Toggle ON with bare /responses.
+	// Toggle OFF (show full activity) with bare /responses.
 	attachTypeKeys(m, "/responses")
 	if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone {
 		t.Fatalf("/responses emitted daemon action %+v", act)
 	}
-	if !m.ResponsesOnly() || m.draft.Text != "" {
-		t.Fatalf("after /responses toggle on: responsesOnly=%v draft=%q", m.ResponsesOnly(), m.draft.Text)
+	if m.ResponsesOnly() || m.draft.Text != "" {
+		t.Fatalf("after /responses toggle off: responsesOnly=%v draft=%q", m.ResponsesOnly(), m.draft.Text)
 	}
-	onFrame := m.Render(110, 24, now)
-	if !strings.Contains(onFrame, "· responses-only") || !strings.Contains(onFrame, "RESPONSES-ONLY: Ctrl-O /responses all") {
-		t.Fatalf("responses-only header/hint missing:\n%s", onFrame)
+	if frame := m.Render(110, 24, now); !strings.Contains(frame, "thinking:muted") || strings.Contains(frame, "· responses-only") {
+		t.Fatalf("full-activity header unexpected:\n%s", frame)
 	}
 
-	// Toggle OFF with bare /responses.
+	// Toggle back ON with bare /responses.
 	attachTypeKeys(m, "/responses")
 	if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone {
-		t.Fatalf("/responses toggle off emitted daemon action %+v", act)
+		t.Fatalf("/responses toggle on emitted daemon action %+v", act)
 	}
-	if m.ResponsesOnly() {
-		t.Fatal("second /responses did not toggle off")
+	if !m.ResponsesOnly() {
+		t.Fatal("second /responses did not toggle back on")
 	}
 
-	// Explicit on / off / all (case-insensitive).
-	attachTypeKeys(m, "/responses ON")
-	m.HandleKey("\r")
-	if !m.ResponsesOnly() {
-		t.Fatal("/responses ON did not enable responses-only")
-	}
+	// Explicit /responses off / on / all (case-insensitive).
 	attachTypeKeys(m, "/responses OFF")
 	m.HandleKey("\r")
 	if m.ResponsesOnly() {
 		t.Fatal("/responses OFF did not disable responses-only")
 	}
-	attachTypeKeys(m, "/responses on")
+	attachTypeKeys(m, "/responses ON")
 	m.HandleKey("\r")
 	if !m.ResponsesOnly() {
-		t.Fatal("/responses on did not enable responses-only")
+		t.Fatal("/responses ON did not enable responses-only")
 	}
 	attachTypeKeys(m, "/responses all")
 	m.HandleKey("\r")
@@ -2575,38 +2679,73 @@ func TestDeskAttachResponsesOnlyFlagConfigAndSlashCommand(t *testing.T) {
 		t.Fatal("/responses all did not disable responses-only")
 	}
 
-	// Invalid / extra args keep current state intact.
-	attachTypeKeys(m, "/responses on")
-	m.HandleKey("\r")
-	attachTypeKeys(m, "/responses bogus")
-	m.HandleKey("\r")
-	if !m.ResponsesOnly() || m.statusTone != "err" {
-		t.Fatalf("invalid /responses mutated state: on=%v tone=%q status=%q", m.ResponsesOnly(), m.statusTone, m.statusMsg)
+	// /activity toggle and explicit on/off (case-insensitive).
+	attachTypeKeys(m, "/activity")
+	if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone {
+		t.Fatalf("/activity emitted daemon action %+v", act)
 	}
-	attachTypeKeys(m, "/responses off extra")
+	if !m.ResponsesOnly() {
+		t.Fatal("/activity toggle from full activity did not re-enable responses-only")
+	}
+	attachTypeKeys(m, "/activity ON")
 	m.HandleKey("\r")
-	if !m.ResponsesOnly() || m.statusTone != "warn" {
-		t.Fatalf("extra-arg /responses mutated state: on=%v tone=%q status=%q", m.ResponsesOnly(), m.statusTone, m.statusMsg)
+	if m.ResponsesOnly() {
+		t.Fatal("/activity ON did not show full activity")
+	}
+	attachTypeKeys(m, "/activity off")
+	m.HandleKey("\r")
+	if !m.ResponsesOnly() {
+		t.Fatal("/activity off did not enable responses-only")
+	}
+	attachTypeKeys(m, "/activity")
+	m.HandleKey("\r")
+	if m.ResponsesOnly() {
+		t.Fatal("/activity toggle from responses-only did not show full activity")
 	}
 
-	// /help documents /responses and Ctrl-O.
+	// Invalid / extra args keep current state intact for both /responses and /activity.
+	attachTypeKeys(m, "/responses on")
+	m.HandleKey("\r")
+	for _, tc := range []struct {
+		cmd  string
+		tone string
+	}{
+		{"/responses bogus", "err"},
+		{"/responses off extra", "warn"},
+		{"/activity bogus", "err"},
+		{"/activity on extra", "warn"},
+	} {
+		attachTypeKeys(m, tc.cmd)
+		m.HandleKey("\r")
+		if !m.ResponsesOnly() || m.statusTone != tc.tone {
+			t.Fatalf("%q mutated state: on=%v tone=%q want %q status=%q", tc.cmd, m.ResponsesOnly(), m.statusTone, tc.tone, m.statusMsg)
+		}
+	}
+
+	// /help documents /responses, /activity, /thinking, and Ctrl-O.
 	attachTypeKeys(m, "/help")
 	m.HandleKey("\r")
-	helpFrame := m.Render(120, 40, now)
-	if !strings.Contains(helpFrame, "/responses [on|off|all]") || !strings.Contains(helpFrame, "Ctrl-O") {
-		t.Fatalf("/help missing /responses or Ctrl-O:\n%s", helpFrame)
+	helpFrame := m.Render(120, 44, now)
+	for _, want := range []string{"/responses [on|off|all]", "/activity [on|off]", "Ctrl-O"} {
+		if !strings.Contains(helpFrame, want) {
+			t.Fatalf("/help missing %q:\n%s", want, helpFrame)
+		}
 	}
 }
 
 func TestDeskAttachResponsesOnlyKeybindAcrossModes(t *testing.T) {
 	now := time.Date(2026, 12, 14, 15, 5, 0, 0, time.UTC)
 
-	// Verify Ctrl-O (\x0f) toggles responses-only cleanly in default, emacs, and
-	// vim (INSERT and NORMAL) without mutating drafts or colliding with editor chords.
+	// Verify Ctrl-O (\x0f) toggles between default responses-only (true) and full
+	// activity (false) cleanly across default, emacs, and vim (INSERT and NORMAL)
+	// without mutating drafts or colliding with editor chords.
 	t.Run("default_mode", func(t *testing.T) {
 		m := newDeskAttachModelWithKeybinds("tty-ro-default", false, deskAttachKeybindDefault)
 		m.alive = true
 		m.conn = deskAttachConnLive
+		if !m.ResponsesOnly() {
+			t.Fatal("default mode should start in responses-only")
+		}
 		attachTypeKeys(m, "draft text")
 		origID := m.draft.InputID
 		origCursor := m.draft.Cursor
@@ -2614,18 +2753,18 @@ func TestDeskAttachResponsesOnlyKeybindAcrossModes(t *testing.T) {
 		if act := m.HandleKey("\x0f"); act.Kind != deskAttachActionNone {
 			t.Fatalf("Ctrl-O emitted action %+v", act)
 		}
-		if !m.ResponsesOnly() || m.draft.Text != "draft text" || m.draft.Cursor != origCursor || m.draft.InputID != origID {
+		if m.ResponsesOnly() || m.draft.Text != "draft text" || m.draft.Cursor != origCursor || m.draft.InputID != origID {
 			t.Fatalf("default Ctrl-O corrupted state: on=%v draft=%+v", m.ResponsesOnly(), m.draft)
 		}
-		// Standard editing continues working while responses-only is active.
+		// Standard editing continues working after toggling.
 		m.HandleKey("\x1b[H") // Home
 		m.HandleKey("\x1b[3~")
 		if m.draft.Text != "raft text" {
 			t.Fatalf("default editing broken after Ctrl-O: %q", m.draft.Text)
 		}
 		m.HandleKey("\x0f")
-		if m.ResponsesOnly() {
-			t.Fatal("second Ctrl-O in default mode did not toggle off")
+		if !m.ResponsesOnly() {
+			t.Fatal("second Ctrl-O in default mode did not toggle back to responses-only")
 		}
 	})
 
@@ -2633,6 +2772,9 @@ func TestDeskAttachResponsesOnlyKeybindAcrossModes(t *testing.T) {
 		m := newDeskAttachModelWithKeybinds("tty-ro-emacs", false, deskAttachKeybindEmacs)
 		m.alive = true
 		m.conn = deskAttachConnLive
+		if !m.ResponsesOnly() {
+			t.Fatal("emacs mode should start in responses-only")
+		}
 		attachTypeKeys(m, "hello world")
 		m.HandleKey("\x17") // Ctrl-W kills "world" -> kill-ring
 		if m.draft.Text != "hello " {
@@ -2643,7 +2785,7 @@ func TestDeskAttachResponsesOnlyKeybindAcrossModes(t *testing.T) {
 		if act := m.HandleKey("\x0f"); act.Kind != deskAttachActionNone {
 			t.Fatalf("Ctrl-O in emacs emitted action %+v", act)
 		}
-		if !m.ResponsesOnly() || m.draft.Text != "hello " || m.draft.InputID != origID {
+		if m.ResponsesOnly() || m.draft.Text != "hello " || m.draft.InputID != origID {
 			t.Fatalf("emacs Ctrl-O corrupted draft: on=%v draft=%+v", m.ResponsesOnly(), m.draft)
 		}
 		// Emacs kill-ring and navigation remain fully intact.
@@ -2654,8 +2796,8 @@ func TestDeskAttachResponsesOnlyKeybindAcrossModes(t *testing.T) {
 			t.Fatalf("emacs editing broken after Ctrl-O: text=%q cursor=%d", m.draft.Text, m.draft.Cursor)
 		}
 		m.HandleKey("\x0f")
-		if m.ResponsesOnly() {
-			t.Fatal("second Ctrl-O in emacs mode did not toggle off")
+		if !m.ResponsesOnly() {
+			t.Fatal("second Ctrl-O in emacs mode did not toggle back to responses-only")
 		}
 	})
 
@@ -2663,18 +2805,22 @@ func TestDeskAttachResponsesOnlyKeybindAcrossModes(t *testing.T) {
 		m := newDeskAttachModelWithKeybinds("tty-ro-vim", false, deskAttachKeybindVim)
 		m.alive = true
 		m.conn = deskAttachConnLive
+		if !m.ResponsesOnly() {
+			t.Fatal("vim mode should start in responses-only")
+		}
 		attachTypeKeys(m, "alpha beta")
 		origID := m.draft.InputID
 
-		// Ctrl-O in VIM INSERT toggles responses-only and stays in INSERT.
+		// Ctrl-O in VIM INSERT toggles responses-only off (full activity) and stays in INSERT.
 		if act := m.HandleKey("\x0f"); act.Kind != deskAttachActionNone {
 			t.Fatalf("Ctrl-O in vim INSERT emitted action %+v", act)
 		}
-		if !m.ResponsesOnly() || m.VimSubmode() != deskAttachVimInsert || m.draft.Text != "alpha beta" || m.draft.InputID != origID {
+		if m.ResponsesOnly() || m.VimSubmode() != deskAttachVimInsert || m.draft.Text != "alpha beta" || m.draft.InputID != origID {
 			t.Fatalf("vim INSERT Ctrl-O unexpected: on=%v sub=%q draft=%+v", m.ResponsesOnly(), m.VimSubmode(), m.draft)
 		}
 
-		// Esc enters NORMAL, start a pending operator ("2d"), then Ctrl-O clears pending and stays in NORMAL.
+		// Esc enters NORMAL, start a pending operator ("2d"), then Ctrl-O toggles back to responses-only,
+		// clears pending, and stays in NORMAL.
 		m.HandleKey("\x1b")
 		m.HandleKey("2")
 		m.HandleKey("d")
@@ -2682,7 +2828,7 @@ func TestDeskAttachResponsesOnlyKeybindAcrossModes(t *testing.T) {
 			t.Fatalf("pending = %q, want 2d", m.editor.vimPendingDisplay())
 		}
 		m.HandleKey("\x0f")
-		if m.ResponsesOnly() || m.VimSubmode() != deskAttachVimNormal || m.editor.vimPendingDisplay() != "" || m.draft.Text != "alpha beta" {
+		if !m.ResponsesOnly() || m.VimSubmode() != deskAttachVimNormal || m.editor.vimPendingDisplay() != "" || m.draft.Text != "alpha beta" {
 			t.Fatalf("vim NORMAL Ctrl-O unexpected: on=%v sub=%q pending=%q text=%q", m.ResponsesOnly(), m.VimSubmode(), m.editor.vimPendingDisplay(), m.draft.Text)
 		}
 
@@ -2704,24 +2850,26 @@ func TestDeskAttachResponsesOnlyKeybindAcrossModes(t *testing.T) {
 		for _, k := range []string{"\x1b[200~", "\x0f", "o", "k", "\x1b[201~"} {
 			m.HandleKey(k)
 		}
-		if m.ResponsesOnly() || m.draft.Text != "ok" {
+		if !m.ResponsesOnly() || m.draft.Text != "ok" {
 			t.Fatalf("bracketed paste Ctrl-O: on=%v draft=%q", m.ResponsesOnly(), m.draft.Text)
 		}
 	})
 
-	t.Run("exact_cell_widths_in_responses_only", func(t *testing.T) {
-		for _, mode := range []deskAttachKeybindMode{deskAttachKeybindDefault, deskAttachKeybindEmacs, deskAttachKeybindVim} {
-			m := newDeskAttachModelWithKeybinds("tty-ro-width", false, mode)
-			m.alive = true
-			m.conn = deskAttachConnLive
-			m.responsesOnly = true
-			for _, w := range []int{20, 40, 80, 110} {
-				frame := m.Render(w, 12, now)
-				rows := strings.Split(strings.TrimPrefix(frame, "\x1b[H"), "\x1b[K\r\n")
-				for i, row := range rows {
-					plain := stripDeskAttachANSI(strings.TrimSuffix(row, "\x1b[K"))
-					if got := deskAttachCellWidth(plain); got != w {
-						t.Fatalf("mode=%s w=%d row=%d cellWidth=%d want %d (%q)", mode, w, i, got, w, plain)
+	t.Run("exact_cell_widths_in_both_modes", func(t *testing.T) {
+		for _, ro := range []bool{true, false} {
+			for _, mode := range []deskAttachKeybindMode{deskAttachKeybindDefault, deskAttachKeybindEmacs, deskAttachKeybindVim} {
+				m := newDeskAttachModelWithKeybinds("tty-ro-width", false, mode)
+				m.alive = true
+				m.conn = deskAttachConnLive
+				m.responsesOnly = ro
+				for _, w := range []int{20, 40, 80, 110} {
+					frame := m.Render(w, 12, now)
+					rows := strings.Split(strings.TrimPrefix(frame, "\x1b[H"), "\x1b[K\r\n")
+					for i, row := range rows {
+						plain := stripDeskAttachANSI(strings.TrimSuffix(row, "\x1b[K"))
+						if got := deskAttachCellWidth(plain); got != w {
+							t.Fatalf("ro=%v mode=%s w=%d row=%d cellWidth=%d want %d (%q)", ro, mode, w, i, got, w, plain)
+						}
 					}
 				}
 			}
@@ -2731,7 +2879,9 @@ func TestDeskAttachResponsesOnlyKeybindAcrossModes(t *testing.T) {
 
 func TestDeskAttachResponsesOnlyNonDestructiveAndStreamingUX(t *testing.T) {
 	m := newDeskAttachModel("tty-ro-stream", false)
-	m.responsesOnly = true
+	if !m.ResponsesOnly() {
+		t.Fatal("model should default to responses-only on startup")
+	}
 	now := time.Date(2026, 12, 14, 15, 10, 0, 0, time.UTC)
 	m.now = func() time.Time { return now }
 
@@ -2915,78 +3065,96 @@ func TestDeskAttachResponsesOnlyNonDestructiveAndStreamingUX(t *testing.T) {
 
 func TestDeskAttachThinkingAndCtrlTWithResponsesOnly(t *testing.T) {
 	now := time.Date(2026, 12, 14, 15, 20, 0, 0, time.UTC)
-	m := newDeskAttachModel("tty-ro-thinking", false)
-	m.alive = true
-	m.conn = deskAttachConnLive
-	m.ApplySnapshot(DeskDaemonSnapshot{
+	snap := DeskDaemonSnapshot{
 		StreamID: "dstream-th",
 		BaseSeq:  1,
 		LastSeq:  4,
 		Status:   DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle, SessionID: "sess-th", StreamID: "dstream-th"},
 		Events: []DeskUIEvent{
 			{Seq: 1, StreamID: "dstream-th", At: now, Kind: DeskUIEventTurnStart, TurnID: "t1", Provider: "prov", Model: "m1"},
-			{Seq: 2, StreamID: "dstream-th", At: now, Kind: DeskUIEventAssistantThinkingDelta, TurnID: "t1", Delta: "deep reasoning line"},
+			{Seq: 2, StreamID: "dstream-th", At: now, Kind: DeskUIEventAssistantThinkingDelta, TurnID: "t1", Delta: "first reasoning line\nsecond reasoning line"},
 			{Seq: 3, StreamID: "dstream-th", At: now, Kind: DeskUIEventToolEnd, TurnID: "t1", ToolCallID: "tc1", ToolName: "bash", ToolSummary: "echo hi"},
 			{Seq: 4, StreamID: "dstream-th", At: now, Kind: DeskUIEventAssistantMessage, TurnID: "t1", Text: "Final answer.", Provider: "prov", Model: "m1"},
 		},
-	})
+	}
 
-	// When full activity is visible: Ctrl-T and /thinking work as before.
-	m.HandleKey("\x14")
-	if !m.showThinking {
-		t.Fatal("Ctrl-T did not expand thinking in full activity mode")
+	// 1. Starting with showThinking=true (--show-thinking) automatically reveals activity so thinking is visible.
+	mShow := newDeskAttachModel("tty-ro-showthinking", true)
+	mShow.alive = true
+	mShow.conn = deskAttachConnLive
+	mShow.ApplySnapshot(snap)
+	if mShow.ResponsesOnly() || !mShow.showThinking {
+		t.Fatalf("showThinking=true model: responsesOnly=%v showThinking=%v, want false/true", mShow.ResponsesOnly(), mShow.showThinking)
+	}
+	showFrame := stripDeskAttachANSI(mShow.Render(110, 32, now))
+	for _, want := range []string{"thinking:on", "▾ thinking", "first reasoning line", "✓ tool bash (done)", "Final answer."} {
+		if !strings.Contains(showFrame, want) {
+			t.Fatalf("--show-thinking frame missing %q:\n%s", want, showFrame)
+		}
+	}
+
+	// 2. Default startup starts in responses-only (thinking and tools hidden).
+	m := newDeskAttachModel("tty-ro-thinking", false)
+	m.alive = true
+	m.conn = deskAttachConnLive
+	m.ApplySnapshot(snap)
+	if !m.ResponsesOnly() || m.showThinking {
+		t.Fatalf("default model: responsesOnly=%v showThinking=%v, want true/false", m.ResponsesOnly(), m.showThinking)
+	}
+	initial := stripDeskAttachANSI(m.Render(110, 32, now))
+	if !strings.Contains(initial, "· responses-only") || strings.Contains(initial, "first reasoning line") || strings.Contains(initial, "second reasoning line") || strings.Contains(initial, "tool bash") {
+		t.Fatalf("default responses-only render unexpected:\n%s", initial)
+	}
+
+	// 3. Pressing Ctrl-T from responses-only turns off responses-only AND expands thinking so it is immediately visible.
+	if act := m.HandleKey("\x14"); act.Kind != deskAttachActionNone {
+		t.Fatalf("Ctrl-T emitted action %+v", act)
+	}
+	if m.ResponsesOnly() || !m.showThinking || m.statusTone != "ok" {
+		t.Fatalf("Ctrl-T from responses-only: on=%v showThinking=%v tone=%q msg=%q", m.ResponsesOnly(), m.showThinking, m.statusTone, m.statusMsg)
 	}
 	expanded := stripDeskAttachANSI(m.Render(110, 32, now))
-	if !strings.Contains(expanded, "thinking:on") || !strings.Contains(expanded, "▾ thinking") || !strings.Contains(expanded, "deep reasoning line") {
-		t.Fatalf("expanded thinking unexpected:\n%s", expanded)
-	}
-	attachTypeKeys(m, "/thinking")
-	m.HandleKey("\r")
-	if m.showThinking {
-		t.Fatal("/thinking did not collapse thinking in full activity mode")
-	}
-	// Expand again before enabling responses-only so we verify showThinking preference is preserved.
-	m.HandleKey("\x14")
-	if !m.showThinking {
-		t.Fatal("second Ctrl-T did not expand thinking")
+	for _, want := range []string{"thinking:on", "▾ thinking", "first reasoning line", "✓ tool bash (done)", "Final answer."} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("Ctrl-T from responses-only missing %q:\n%s", want, expanded)
+		}
 	}
 
-	// Enable responses-only -> thinking and tool hidden, showThinking preference preserved.
+	// 4. Pressing Ctrl-T again while full activity is visible collapses thinking to muted (keeping activity visible).
+	m.HandleKey("\x14")
+	if m.ResponsesOnly() || m.showThinking {
+		t.Fatalf("second Ctrl-T: on=%v showThinking=%v, want false/false", m.ResponsesOnly(), m.showThinking)
+	}
+	collapsed := stripDeskAttachANSI(m.Render(110, 32, now))
+	if !strings.Contains(collapsed, "thinking:muted") || !strings.Contains(collapsed, "▸ thinking") || !strings.Contains(collapsed, "✓ tool bash (done)") || strings.Contains(collapsed, "first reasoning line") {
+		t.Fatalf("collapsed full-activity render unexpected:\n%s", collapsed)
+	}
+
+	// 5. Return to responses-only via Ctrl-O, then run /thinking -> reveals activity AND expands thinking.
 	m.HandleKey("\x0f")
 	if !m.ResponsesOnly() {
-		t.Fatal("Ctrl-O did not enable responses-only")
+		t.Fatal("Ctrl-O did not re-enable responses-only")
 	}
-
-	// Pressing Ctrl-T while responses-only is active gives clear status feedback without flipping hidden state.
-	if act := m.HandleKey("\x14"); act.Kind != deskAttachActionNone {
-		t.Fatalf("Ctrl-T under responses-only emitted action %+v", act)
-	}
-	if !m.ResponsesOnly() || !m.showThinking || m.statusTone != "warn" || !strings.Contains(m.statusMsg, "responses-only") || !strings.Contains(m.statusMsg, "Ctrl-O") {
-		t.Fatalf("Ctrl-T under responses-only: on=%v showThinking=%v tone=%q msg=%q", m.ResponsesOnly(), m.showThinking, m.statusTone, m.statusMsg)
-	}
-	stillHidden := stripDeskAttachANSI(m.Render(110, 32, now))
-	if strings.Contains(stillHidden, "deep reasoning line") || strings.Contains(stillHidden, "tool bash") {
-		t.Fatalf("Ctrl-T under responses-only unexpectedly showed thinking/tool:\n%s", stillHidden)
-	}
-
-	// /thinking while responses-only is active behaves identically.
 	attachTypeKeys(m, "/thinking")
 	if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone {
-		t.Fatalf("/thinking under responses-only emitted action %+v", act)
+		t.Fatalf("/thinking emitted action %+v", act)
 	}
-	if !m.ResponsesOnly() || !m.showThinking || m.draft.Text != "" || m.statusTone != "warn" || !strings.Contains(m.statusMsg, "responses-only") {
-		t.Fatalf("/thinking under responses-only: on=%v showThinking=%v draft=%q tone=%q msg=%q", m.ResponsesOnly(), m.showThinking, m.draft.Text, m.statusTone, m.statusMsg)
+	if m.ResponsesOnly() || !m.showThinking || m.draft.Text != "" {
+		t.Fatalf("/thinking from responses-only: on=%v showThinking=%v draft=%q", m.ResponsesOnly(), m.showThinking, m.draft.Text)
+	}
+	expandedViaSlash := stripDeskAttachANSI(m.Render(110, 32, now))
+	if !strings.Contains(expandedViaSlash, "thinking:on") || !strings.Contains(expandedViaSlash, "▾ thinking") || !strings.Contains(expandedViaSlash, "first reasoning line") || !strings.Contains(expandedViaSlash, "✓ tool bash (done)") {
+		t.Fatalf("/thinking from responses-only did not reveal expanded thinking + tools:\n%s", expandedViaSlash)
 	}
 
-	// Disabling responses-only restores previously expanded thinking AND tool rows.
-	attachTypeKeys(m, "/responses off")
-	m.HandleKey("\r")
-	if m.ResponsesOnly() || !m.showThinking {
-		t.Fatalf("after /responses off: on=%v showThinking=%v", m.ResponsesOnly(), m.showThinking)
+	// 6. Even when showThinking was already true before entering responses-only, Ctrl-T still exits responses-only with thinking expanded (not collapsed).
+	m.HandleKey("\x0f")
+	if !m.ResponsesOnly() || !m.showThinking {
+		t.Fatalf("before Ctrl-T re-reveal: on=%v showThinking=%v", m.ResponsesOnly(), m.showThinking)
 	}
-	restored := stripDeskAttachANSI(m.Render(110, 32, now))
-	if !strings.Contains(restored, "thinking:on") || !strings.Contains(restored, "▾ thinking") || !strings.Contains(restored, "deep reasoning line") || !strings.Contains(restored, "✓ tool bash (done)") {
-		t.Fatalf("restored expanded thinking + tool rows missing:\n%s", restored)
+	m.HandleKey("\x14")
+	if m.ResponsesOnly() || !m.showThinking {
+		t.Fatalf("Ctrl-T re-reveal from responses-only: on=%v showThinking=%v, want false/true", m.ResponsesOnly(), m.showThinking)
 	}
 }
 
@@ -3009,34 +3177,43 @@ func TestDeskAttachFDLoopResponsesOnlyToggle(t *testing.T) {
 
 	loopErr := make(chan error, 1)
 	go func() {
+		// Default startup (no --responses-only flag needed): starts in responses-only mode.
 		loopErr <- runDeskAttachFDLoop(ctx, inR, &out, func() (int, int) { return 110, 32 }, deskAttachOpts{
-			ClientID:      "tty-ro-fdloop",
-			ResponsesOnly: true,
-			Dial:          dialDeskAttachDefault,
+			ClientID: "tty-ro-fdloop",
+			Dial:     dialDeskAttachDefault,
 		})
 	}()
 
-	waitDeskCondition(t, "attach starts in responses-only mode", func() bool {
+	waitDeskCondition(t, "attach defaults to responses-only mode on startup", func() bool {
 		s := out.String()
-		return strings.Contains(s, "DESK ATTACH · Live") && strings.Contains(s, "responses-only")
+		return strings.Contains(s, "DESK ATTACH · Live") && strings.Contains(s, "· responses-only")
 	})
 
-	// Ctrl-O toggles responses-only OFF live over the FD loop.
+	// Ctrl-O toggles full activity ON (responses-only OFF) live over the FD loop.
 	markOff := len(out.String())
 	if _, err := inW.WriteString("\x0f"); err != nil {
 		t.Fatal(err)
 	}
-	waitDeskCondition(t, "Ctrl-O toggled responses-only OFF", func() bool {
+	waitDeskCondition(t, "Ctrl-O toggled full activity ON", func() bool {
 		return strings.Contains(out.String()[markOff:], "thinking:muted")
 	})
 
-	// Ctrl-O toggles responses-only back ON.
+	// Ctrl-O toggles back to responses-only.
 	markOn := len(out.String())
 	if _, err := inW.WriteString("\x0f"); err != nil {
 		t.Fatal(err)
 	}
-	waitDeskCondition(t, "Ctrl-O toggled responses-only ON", func() bool {
+	waitDeskCondition(t, "Ctrl-O toggled responses-only back ON", func() bool {
 		return strings.Contains(out.String()[markOn:], "· responses-only")
+	})
+
+	// Ctrl-T from responses-only reveals full activity AND expands thinking.
+	markThink := len(out.String())
+	if _, err := inW.WriteString("\x14"); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "Ctrl-T from responses-only revealed activity and expanded thinking", func() bool {
+		return strings.Contains(out.String()[markThink:], "thinking:on")
 	})
 
 	// Clean detach via Ctrl-C leaves daemon untouched.

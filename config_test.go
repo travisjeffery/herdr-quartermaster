@@ -2118,14 +2118,14 @@ func TestConfigDeskResponsesOnly(t *testing.T) {
 		}
 	}
 
-	t.Run("default when omitted is false", func(t *testing.T) {
+	t.Run("default when omitted is true", func(t *testing.T) {
 		writeCfg(t, "repo = \"/tmp/repo\"\n")
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig() error = %v", err)
 		}
-		if cfg.Desk.ResponsesOnly {
-			t.Fatalf("Desk.ResponsesOnly = true, want false")
+		if cfg.Desk.ResponsesOnly != nil || !cfg.Desk.responsesOnly() {
+			t.Fatalf("Desk.ResponsesOnly=%v responsesOnly()=%v, want nil / true", cfg.Desk.ResponsesOnly, cfg.Desk.responsesOnly())
 		}
 	})
 
@@ -2143,8 +2143,8 @@ func TestConfigDeskResponsesOnly(t *testing.T) {
 			if err != nil {
 				t.Fatalf("loadConfig(%s) error = %v", tc.raw, err)
 			}
-			if cfg.Desk.ResponsesOnly != tc.want {
-				t.Fatalf("Desk.ResponsesOnly = %v, want %v", cfg.Desk.ResponsesOnly, tc.want)
+			if cfg.Desk.ResponsesOnly == nil || *cfg.Desk.ResponsesOnly != tc.want || cfg.Desk.responsesOnly() != tc.want {
+				t.Fatalf("Desk.ResponsesOnly=%v responsesOnly()=%v, want %v", cfg.Desk.ResponsesOnly, cfg.Desk.responsesOnly(), tc.want)
 			}
 		})
 	}

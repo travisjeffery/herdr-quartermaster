@@ -570,26 +570,26 @@ func (m *deskAttachModel) modeHintLine() string {
 	if m.responsesOnly {
 		switch m.KeybindMode() {
 		case deskAttachKeybindDefault:
-			return "RESPONSES-ONLY: Ctrl-O /responses all · Enter send · Alt+Enter newline · Arrows/Home/End edit · PgUp/PgDn scroll · /keybinds /detach"
+			return "RESPONSES-ONLY: Ctrl-O /activity show all · Ctrl-T thinking · Enter send · Alt+Enter newline · Arrows/Home/End edit · PgUp/PgDn scroll · /keybinds /detach"
 		case deskAttachKeybindVim:
 			if m.VimSubmode() == deskAttachVimNormal {
-				return "VIM NORMAL · RESPONSES-ONLY: Ctrl-O /responses all · h/j/k/l w/b/e 0/^/$ · i/a/o insert · Ctrl-U/D scroll · /keybinds /detach"
+				return "VIM NORMAL · RESPONSES-ONLY: Ctrl-O /activity · h/j/k/l w/b/e 0/^/$ · i/a/o insert · Ctrl-U/D scroll · /keybinds /detach"
 			}
-			return "VIM INSERT · RESPONSES-ONLY: Ctrl-O /responses all · Esc normal · Enter send · Alt+Enter newline · Ctrl-C /detach"
+			return "VIM INSERT · RESPONSES-ONLY: Ctrl-O /activity · Ctrl-T thinking · Esc normal · Enter send · Alt+Enter newline · Ctrl-C /detach"
 		default:
-			return "RESPONSES-ONLY: Ctrl-O /responses all · Enter send · Alt+Enter newline · Ctrl-A/E/B/F/K/U/W/Y/D · /keybinds /detach"
+			return "RESPONSES-ONLY: Ctrl-O /activity show all · Ctrl-T thinking · Enter send · Alt+Enter newline · Ctrl-A/E/B/F/K/U/W/Y/D · /keybinds /detach"
 		}
 	}
 	switch m.KeybindMode() {
 	case deskAttachKeybindDefault:
-		return "Enter send · Alt+Enter newline · Arrows/Home/End edit · Ctrl-O responses · Ctrl-T thinking · PgUp/PgDn scroll · /keybinds /detach"
+		return "Enter send · Alt+Enter newline · Arrows/Home/End edit · Ctrl-O responses-only · Ctrl-T thinking · PgUp/PgDn scroll · /keybinds /detach"
 	case deskAttachKeybindVim:
 		if m.VimSubmode() == deskAttachVimNormal {
-			return "VIM NORMAL: h/j/k/l w/b/e 0/^/$ · i/a/I/A/o/O insert · x/dd/dw/cc/yy/p/u · Ctrl-U/D scroll · Ctrl-O responses · /keybinds /detach"
+			return "VIM NORMAL: h/j/k/l w/b/e 0/^/$ · i/a/I/A/o/O insert · x/dd/dw/cc/yy/p/u · Ctrl-U/D scroll · Ctrl-O responses-only · /keybinds /detach"
 		}
-		return "VIM INSERT: Esc normal · Enter send · Alt+Enter newline · Ctrl-O responses · Ctrl-T thinking · Ctrl-C /detach"
+		return "VIM INSERT: Esc normal · Enter send · Alt+Enter newline · Ctrl-O responses-only · Ctrl-T thinking · Ctrl-C /detach"
 	default:
-		return "Enter send · Alt+Enter newline · Ctrl-A/E/B/F/K/U/W/Y/D Alt-B/F/D · Ctrl-O responses · Ctrl-T thinking · /keybinds /detach"
+		return "Enter send · Alt+Enter newline · Ctrl-A/E/B/F/K/U/W/Y/D Alt-B/F/D · Ctrl-O responses-only · Ctrl-T thinking · /keybinds /detach"
 	}
 }
 
@@ -676,7 +676,7 @@ func (m *deskAttachModel) renderComposerRows(w, maxRows int) []string {
 	avail := max(4, w-prefixWidth)
 
 	if m.draft.Text == "" {
-		placeholder := "Type a message or /new /responses /reconcile /ack /status /keybinds /detach…"
+		placeholder := "Type a message or /new /activity /responses /reconcile /ack /status /keybinds /detach…"
 		if !m.alive {
 			placeholder = "Daemon offline — draft here is preserved until reconnect…"
 		} else if isVimNormal {
@@ -758,7 +758,7 @@ func (m *deskAttachModel) renderStatusLine(w int) string {
 	text := strings.Join(parts, " · ")
 	if text == "" {
 		if m.responsesOnly {
-			text = "Responses-only active (Ctrl-O or /responses off for full activity) — decisions stay in quartermaster board / answer."
+			text = "Responses-only mode (Ctrl-O or /activity for thinking & tools) — decisions stay in quartermaster board / answer."
 		} else {
 			text = "Chat client only — decisions stay in quartermaster board / answer."
 		}
