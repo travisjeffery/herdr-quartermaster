@@ -147,6 +147,10 @@ func TestTapInboxFailClosedAuth(t *testing.T) {
 		isJSON bool
 	}{
 		{http.MethodGet, "/", false},
+		{http.MethodGet, "/desk", false},
+		{http.MethodGet, "/desk.json", true},
+		{http.MethodGet, "/desk/plan/" + digest, false},
+		{http.MethodPost, "/desk/plan/" + digest, false},
 		{http.MethodGet, "/inbox", false},
 		{http.MethodGet, "/inbox.json", true},
 		{http.MethodGet, "/inbox/plan/" + digest, false},
@@ -201,6 +205,9 @@ func TestTapInboxFailClosedAuth(t *testing.T) {
 		s.whois = func(string) (tapIdentity, error) { return tapIdentity{}, errors.New("tailscaled down") }
 		for _, rt := range routes {
 			path := rt.path
+			if strings.HasPrefix(path, "/desk/plan/") {
+				path = "/desk/plan/" + digest
+			}
 			if strings.HasPrefix(path, "/inbox/plan/") {
 				path = "/inbox/plan/" + digest
 			}
@@ -221,6 +228,9 @@ func TestTapInboxFailClosedAuth(t *testing.T) {
 		s := newTestInboxServer(t, cfg, promptEnv{}, &tapInboxEnv{}, "desktop")
 		for _, rt := range routes {
 			path := rt.path
+			if strings.HasPrefix(path, "/desk/plan/") {
+				path = "/desk/plan/" + digest
+			}
 			if strings.HasPrefix(path, "/inbox/plan/") {
 				path = "/inbox/plan/" + digest
 			}
@@ -235,20 +245,22 @@ func TestTapInboxFailClosedAuth(t *testing.T) {
 		}
 	})
 
-	t.Run("root redirects to /inbox only when authenticated and rejects POST", func(t *testing.T) {
+	t.Run("root and /inbox redirect to /desk only when authenticated and reject POST", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		s := newTestInboxServer(t, cfg, promptEnv{}, &tapInboxEnv{}, "iphone181")
-		rec := inboxRequest(s, http.MethodGet, "/", "", tapPhoneAddr)
-		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/inbox" {
-			t.Fatalf("GET / = %d Location=%q, want 302 /inbox", rec.Code, rec.Header().Get("Location"))
+		for _, p := range []string{"/", "/inbox", "/inbox/", "/desk/"} {
+			rec := inboxRequest(s, http.MethodGet, p, "", tapPhoneAddr)
+			if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/desk" {
+				t.Fatalf("GET %s = %d Location=%q, want 302 /desk", p, rec.Code, rec.Header().Get("Location"))
+			}
 		}
-		for _, p := range []string{"/", "/inbox", "/inbox.json"} {
+		for _, p := range []string{"/", "/desk", "/desk/", "/desk.json", "/inbox", "/inbox/", "/inbox.json"} {
 			rec := inboxRequest(s, http.MethodPost, p, "", tapPhoneAddr)
 			if rec.Code != http.StatusMethodNotAllowed {
 				t.Errorf("POST %s = %d, want 405", p, rec.Code)
 			}
 		}
-		rec = inboxRequest(s, http.MethodGet, "/not-a-route", "", tapPhoneAddr)
+		rec := inboxRequest(s, http.MethodGet, "/not-a-route", "", tapPhoneAddr)
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("GET /not-a-route = %d, want 404", rec.Code)
 		}
@@ -580,7 +592,7 @@ CLASS: 8 — one prod delete`
 		}
 	}
 	if q3 := qByBead["task-3"]; q3.Kind != "options" || !q3.Tappable || q3.FreeText == nil || q3.FreeText.MaxChars != tapMaxFreeTextRunes || q3.Class == nil || *q3.Class != 8 ||
-		q3.Evidence == nil || q3.Evidence.PlanDigest != pendingDigest || q3.Evidence.PlanApprovePath != "/inbox/plan/"+pendingDigest ||
+		q3.Evidence == nil || q3.Evidence.PlanDigest != pendingDigest || q3.Evidence.PlanApprovePath != "/desk/plan/"+pendingDigest ||
 		q3.Evidence.IaC == nil || q3.Evidence.IaC.Delete != 1 {
 		t.Fatalf("options question task-3 = %+v", q3)
 	}
@@ -608,14 +620,18 @@ CLASS: 8 — one prod delete`
 		t.Fatalf("ready_to_merge = %+v", snap.ReadyToMerge)
 	}
 
-	// 2. Test GET /inbox HTML rendering.
-	htmlRec := inboxRequest(s, http.MethodGet, "/inbox", "", tapPhoneAddr)
+	// 2. Test GET /desk HTML rendering (and GET /inbox redirect to /desk).
+	redirRec := inboxRequest(s, http.MethodGet, "/inbox", "", tapPhoneAddr)
+	if redirRec.Code != http.StatusFound || redirRec.Header().Get("Location") != "/desk" {
+		t.Fatalf("GET /inbox = %d Location=%q, want 302 /desk", redirRec.Code, redirRec.Header().Get("Location"))
+	}
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox = %d %q", htmlRec.Code, htmlRec.Body.String())
+		t.Fatalf("GET /desk = %d %q", htmlRec.Code, htmlRec.Body.String())
 	}
 	html := htmlRec.Body.String()
 	for _, want := range []string{
-		"Quartermaster Inbox",
+		"Quartermaster Desk",
 		"Viewing as human from iphone181",
 		"mkdir -p out2 &amp;&amp; touch out2/hello.txt",
 		"Roll out the production index now?",
@@ -630,13 +646,13 @@ CLASS: 8 — one prod delete`
 		"rename the CLI subcommand",
 		"Answer with free text →",
 		"Answer with free text…",
-		"/inbox/plan/" + pendingDigest,
+		"/desk/plan/" + pendingDigest,
 		"PR #42: Add Tailnet Web Inbox",
 		"https://github.com/example/repo/pull/42",
 		"CI run 999 ↗",
 	} {
 		if !strings.Contains(html, want) {
-			t.Errorf("/inbox HTML missing %q", want)
+			t.Errorf("/desk HTML missing %q", want)
 		}
 	}
 	// Zero external script/stylesheet dependencies, zero generic "Run ↗" pills, and zero raw pointer formatting.
@@ -1314,9 +1330,9 @@ func renderSingleQuestionInbox(t *testing.T, b Bead, card *tapQuestionCard) (inb
 	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("decode /inbox.json: %v", err)
 	}
-	htmlRec := inboxRequest(s, http.MethodGet, "/inbox", "", tapPhoneAddr)
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox = %d %q", htmlRec.Code, htmlRec.Body.String())
+		t.Fatalf("GET /desk = %d %q", htmlRec.Code, htmlRec.Body.String())
 	}
 	return snap, htmlRec.Body.String()
 }

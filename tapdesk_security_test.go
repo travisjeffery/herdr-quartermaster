@@ -102,6 +102,20 @@ func TestTapDeskSecurityAuthBoundaries(t *testing.T) {
 		path   string
 		isDesk bool
 	}{
+		{http.MethodGet, "/desk/status", true},
+		{http.MethodGet, "/desk/snapshot", true},
+		{http.MethodGet, "/desk/events", true},
+		{http.MethodGet, "/desk/inputs", true},
+		{http.MethodPost, "/desk/messages", true},
+		{http.MethodPost, "/desk/rotate", true},
+		{http.MethodPost, "/desk/ack", true},
+		{http.MethodPost, "/desk/reconcile", true},
+		{http.MethodGet, "/desk/unknown", true},
+		{http.MethodGet, "/desk/", true},
+		{http.MethodGet, "/desk/manifest.webmanifest", true},
+		{http.MethodGet, "/desk/icon.svg", true},
+		{http.MethodGet, "/desk", false},
+		{http.MethodGet, "/desk.json", false},
 		{http.MethodGet, "/inbox/desk/status", true},
 		{http.MethodGet, "/inbox/desk/snapshot", true},
 		{http.MethodGet, "/inbox/desk/events", true},
@@ -114,6 +128,7 @@ func TestTapDeskSecurityAuthBoundaries(t *testing.T) {
 		{http.MethodGet, "/inbox/manifest.webmanifest", true},
 		{http.MethodGet, "/inbox/icon.svg", true},
 		{http.MethodGet, "/inbox", false},
+		{http.MethodGet, "/inbox/", false},
 		{http.MethodGet, "/inbox.json", false},
 	}
 
@@ -289,6 +304,10 @@ func TestTapDeskSecurityAuthBoundaries(t *testing.T) {
 
 func TestTapDeskSecuritySameOriginPostGuards(t *testing.T) {
 	postRoutes := []string{
+		"/desk/messages",
+		"/desk/rotate",
+		"/desk/ack",
+		"/desk/reconcile",
 		"/inbox/desk/messages",
 		"/inbox/desk/rotate",
 		"/inbox/desk/ack",
@@ -378,22 +397,22 @@ func TestTapDeskSecurityHeadersMethodsAndNonceCSP(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) { return nil, false })
 
-	// GET /inbox keeps exact framing header for legacy guard parity AND emits a fresh per-request nonce meta CSP.
-	rec1 := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
-	rec2 := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	// GET /desk keeps exact framing header for legacy guard parity AND emits a fresh per-request nonce meta CSP.
+	rec1 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	rec2 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	if rec1.Code != http.StatusOK || rec2.Code != http.StatusOK {
-		t.Fatalf("GET /inbox = %d, %d", rec1.Code, rec2.Code)
+		t.Fatalf("GET /desk = %d, %d", rec1.Code, rec2.Code)
 	}
-	tapGuardDeniesFraming(t, "GET /inbox", rec1)
+	tapGuardDeniesFraming(t, "GET /desk", rec1)
 	if rec1.Header().Get("X-Content-Type-Options") != "nosniff" {
-		t.Errorf("GET /inbox missing nosniff header")
+		t.Errorf("GET /desk missing nosniff header")
 	}
 	extractMetaCSP := func(body string) map[string]string {
 		t.Helper()
 		metaRe := regexp.MustCompile(`<meta http-equiv="Content-Security-Policy" content="([^"]+)">`)
 		m := metaRe.FindStringSubmatch(body)
 		if m == nil {
-			t.Fatalf("/inbox HTML missing meta Content-Security-Policy")
+			t.Fatalf("/desk HTML missing meta Content-Security-Policy")
 		}
 		decoded := html.UnescapeString(m[1])
 		directives := map[string]string{}
@@ -418,7 +437,7 @@ func TestTapDeskSecurityHeadersMethodsAndNonceCSP(t *testing.T) {
 		{"form-action", "'self'"},
 	} {
 		if csp1[want[0]] != want[1] {
-			t.Errorf("/inbox meta CSP %s = %q, want %q", want[0], csp1[want[0]], want[1])
+			t.Errorf("/desk meta CSP %s = %q, want %q", want[0], csp1[want[0]], want[1])
 		}
 	}
 	nonce1, ok1 := strings.CutPrefix(csp1["script-src"], "'nonce-")
@@ -429,17 +448,35 @@ func TestTapDeskSecurityHeadersMethodsAndNonceCSP(t *testing.T) {
 		t.Fatalf("expected distinct per-request CSP nonces, got script-src=%q and %q", csp1["script-src"], csp2["script-src"])
 	}
 	if csp1["style-src"] != "'nonce-"+nonce1+"'" {
-		t.Errorf("/inbox meta CSP style-src = %q, want nonce %q", csp1["style-src"], nonce1)
+		t.Errorf("/desk meta CSP style-src = %q, want nonce %q", csp1["style-src"], nonce1)
 	}
 	if !strings.Contains(rec1.Body.String(), `<style nonce="`+nonce1+`">`) || !strings.Contains(rec1.Body.String(), `<script nonce="`+nonce1+`">`) {
-		t.Errorf("/inbox inline style/script missing matching nonce %q", nonce1)
+		t.Errorf("/desk inline style/script missing matching nonce %q", nonce1)
 	}
 
-	// Verify method enforcement and tight CSP + X-Frame-Options: DENY on every new route.
+	// Verify method enforcement and tight CSP + X-Frame-Options: DENY on every /desk/* and legacy /inbox/desk/* route.
 	for _, tc := range []struct {
 		method, path string
 		wantCode     int
 	}{
+		{http.MethodGet, "/desk/", http.StatusFound},
+		{http.MethodPost, "/desk/", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/manifest.webmanifest", http.StatusOK},
+		{http.MethodPost, "/desk/manifest.webmanifest", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/icon.svg", http.StatusOK},
+		{http.MethodPost, "/desk/icon.svg", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/status", http.StatusOK},
+		{http.MethodPost, "/desk/status", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/snapshot", http.StatusOK},
+		{http.MethodPost, "/desk/snapshot", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/desk/events", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/inputs", http.StatusOK},
+		{http.MethodPost, "/desk/inputs", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/messages", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/rotate", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/ack", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/reconcile", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/not-real", http.StatusNotFound},
 		{http.MethodGet, "/inbox/manifest.webmanifest", http.StatusOK},
 		{http.MethodPost, "/inbox/manifest.webmanifest", http.StatusMethodNotAllowed},
 		{http.MethodGet, "/inbox/icon.svg", http.StatusOK},
@@ -821,9 +858,9 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
 	}
 
-	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox = %d", htmlRec.Code)
+		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
 	html := htmlRec.Body.String()
 	for _, forbidden := range []string{
@@ -897,7 +934,12 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 		daemonTok,
 	}
 	for _, path := range []string{
-		"/inbox",
+		"/desk",
+		"/desk.json",
+		"/desk/manifest.webmanifest",
+		"/desk/status",
+		"/desk/snapshot",
+		"/desk/inputs",
 		"/inbox.json",
 		"/inbox/manifest.webmanifest",
 		"/inbox/desk/status",
@@ -917,8 +959,10 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 	}
 
 	// Ensure slices import is used via manifest validation.
-	if !slices.Contains([]string{"application/manifest+json; charset=utf-8"}, doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/manifest.webmanifest", nil, nil, tapPhoneAddr).Header().Get("Content-Type")) {
-		t.Error("unexpected manifest Content-Type")
+	for _, manPath := range []string{"/desk/manifest.webmanifest", "/inbox/manifest.webmanifest"} {
+		if !slices.Contains([]string{"application/manifest+json; charset=utf-8"}, doDeskReq(s, http.MethodGet, tapGuardName+manPath, nil, nil, tapPhoneAddr).Header().Get("Content-Type")) {
+			t.Errorf("unexpected manifest Content-Type on %s", manPath)
+		}
 	}
 }
 
@@ -976,11 +1020,11 @@ func TestTapDeskSecurityHandoffStripXSSAndNoInlineAttributes(t *testing.T) {
 	})
 	s.inbox.listDelegations = ListDelegations
 
-	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox = %d", rec.Code)
+		t.Fatalf("GET /desk = %d", rec.Code)
 	}
-	tapGuardDeniesFraming(t, "GET /inbox", rec)
+	tapGuardDeniesFraming(t, "GET /desk", rec)
 	body := rec.Body.String()
 	for _, forbidden := range []string{
 		"<script>alert(",
@@ -1140,12 +1184,12 @@ func TestTapDeskSecurityVisibilityXSSAndNonceCSP(t *testing.T) {
 		}
 	}
 
-	// 2. Verify /inbox SSR HTML enforces strict nonce CSP, escapes all XSS payloads, and has zero inline style/on* attrs.
-	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	// 2. Verify /desk SSR HTML enforces strict nonce CSP, escapes all XSS payloads, and has zero inline style/on* attrs.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox = %d", htmlRec.Code)
+		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
-	tapGuardDeniesFraming(t, "GET /inbox", htmlRec)
+	tapGuardDeniesFraming(t, "GET /desk", htmlRec)
 	body := htmlRec.Body.String()
 
 	metaRe := regexp.MustCompile(`<meta http-equiv="Content-Security-Policy" content="([^"]+)">`)
@@ -1200,4 +1244,251 @@ func TestTapDeskSecurityVisibilityXSSAndNonceCSP(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTapDeskSecurityInboxRedirectNoAuthBypassOrOpenRedirect(t *testing.T) {
+	t.Run("unauthenticated and revoked callers never receive redirects on any path", func(t *testing.T) {
+		browserPaths := []struct {
+			method string
+			target string
+		}{
+			{http.MethodGet, "/"},
+			{http.MethodGet, "/inbox"},
+			{http.MethodGet, "/inbox/"},
+			{http.MethodGet, "/desk"},
+			{http.MethodGet, "/desk/"},
+			{http.MethodGet, "/tap"},
+			{http.MethodConnect, "/tap"},
+			{http.MethodGet, "//evil.example"},
+			{http.MethodGet, "/inbox//evil.example"},
+			{http.MethodGet, "/inbox/../desk"},
+			{http.MethodGet, "/desk//evil.example"},
+			{http.MethodGet, "/desk/../inbox"},
+			{http.MethodGet, "/v1/../inbox"},
+			{http.MethodGet, "/v1/../desk"},
+			{http.MethodGet, "/v1/../inbox?next=https://evil.example"},
+			{http.MethodGet, "/v1/.."},
+			{http.MethodGet, "/inbox/plan"},
+			{http.MethodGet, "/desk/plan"},
+			{http.MethodGet, "/inbox/distill"},
+			{http.MethodGet, "/desk/distill"},
+			{http.MethodGet, "/inbox/desk"},
+			{http.MethodGet, "/inbox/unknown"},
+		}
+		v1DirtyPaths := []string{
+			"/v1//evil.example",
+			"/v1/./runs",
+			"/v1/runs/run-g-1234567890ab%2Fcancel",
+		}
+		cases := []struct {
+			name  string
+			addr  string
+			setup func(s *tapServer)
+		}{
+			{"off-tailnet ipv4", "192.168.1.50:49152", nil},
+			{"loopback", "127.0.0.1:49152", nil},
+			{"whois error", tapPhoneAddr, func(s *tapServer) {
+				s.whois = func(string) (tapIdentity, error) { return tapIdentity{}, errors.New("tailscaled down") }
+			}},
+			{"disallowed device", tapPhoneAddr, func(s *tapServer) {
+				s.whois = func(string) (tapIdentity, error) { return tapIdentity{Device: "stranger"}, nil }
+			}},
+			{"self host ip", tapTestIP + ":49152", nil},
+			{"worker host node", tapPhoneAddr, func(s *tapServer) {
+				s.fullCfg.Hosts = map[string]HostConfig{"w": {Machine: "w", TailnetNode: "worker.example.ts.net"}}
+				s.setTapConfig(TapConfig{Enabled: true, Devices: []string{"iphone181", "worker"}})
+				s.whois = func(string) (tapIdentity, error) {
+					return tapIdentity{Device: "worker", NodeName: "worker.example.ts.net"}, nil
+				}
+			}},
+			{"disabled tap policy", tapPhoneAddr, func(s *tapServer) {
+				s.setTapConfig(TapConfig{Enabled: false, Devices: []string{"iphone181"}})
+			}},
+			{"deleted tap secret", tapPhoneAddr, func(s *tapServer) {
+				_ = os.Remove(s.secretPath)
+			}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+				var dialed atomic.Bool
+				s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) {
+					dialed.Store(true)
+					return nil, false
+				})
+				if tc.setup != nil {
+					tc.setup(s)
+				}
+				expectedRefusals := 0
+				for _, rt := range browserPaths {
+					req := httptest.NewRequest(rt.method, "http://"+tapTestDNSName+":8642"+rt.target, nil)
+					req.RemoteAddr = tc.addr
+					rec := httptest.NewRecorder()
+					s.handler().ServeHTTP(rec, req)
+					expectedRefusals++
+					if rec.Code != http.StatusForbidden {
+						t.Errorf("%s %s = %d Location=%q, want 403", rt.method, rt.target, rec.Code, rec.Header().Get("Location"))
+					}
+					if loc := rec.Header().Get("Location"); loc != "" {
+						t.Errorf("%s %s leaked Location=%q on refused request", rt.method, rt.target, loc)
+					}
+					if rec.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+						t.Errorf("%s %s missing framing denial headers: csp=%q xfo=%q", rt.method, rt.target, rec.Header().Get("Content-Security-Policy"), rec.Header().Get("X-Frame-Options"))
+					}
+				}
+				for _, p := range v1DirtyPaths {
+					req := httptest.NewRequest(http.MethodGet, "http://"+tapTestDNSName+":8642"+p, nil)
+					req.RemoteAddr = tc.addr
+					rec := httptest.NewRecorder()
+					s.handler().ServeHTTP(rec, req)
+					// Note: worker-host node is refused on dirty /v1/* paths; non-dirty /v1/runs/%2F goes through handleV1.
+					if tc.name == "worker host node" && p == "/v1/runs/run-g-1234567890ab%2Fcancel" {
+						continue
+					}
+					expectedRefusals++
+					if rec.Code != http.StatusForbidden {
+						t.Errorf("GET %s = %d Location=%q, want 403", p, rec.Code, rec.Header().Get("Location"))
+					}
+					if loc := rec.Header().Get("Location"); loc != "" {
+						t.Errorf("GET %s leaked Location=%q on refused request", p, loc)
+					}
+					if !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+						t.Errorf("GET %s Content-Type = %q, want application/json", p, rec.Header().Get("Content-Type"))
+					}
+					if rec.Header().Get("Content-Security-Policy") != "" || rec.Header().Get("X-Frame-Options") != "" {
+						t.Errorf("GET %s unexpectedly set browser framing headers on /v1 route", p)
+					}
+				}
+				if refusals := tapGuardRefusals(t); len(refusals) != expectedRefusals {
+					t.Errorf("journaled TAP REFUSED count = %d, want %d", len(refusals), expectedRefusals)
+				}
+				if dialed.Load() {
+					t.Error("desk daemon dialed during unauthenticated redirect check")
+				}
+			})
+		}
+	})
+
+	t.Run("authenticated redirects always target exact /desk regardless of query or host headers", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) { return nil, false })
+
+		adversarialHeaders := tapGuardHeaders(
+			"X-Forwarded-Host", "evil.example",
+			"X-Forwarded-Prefix", "//evil.example",
+			"Forwarded", "host=evil.example;proto=https",
+		)
+		targets := []string{
+			"http://evil.example/inbox",
+			"http://evil.example/inbox?next=https://evil.example/pwn",
+			"http://evil.example/inbox?redirect=//evil.example",
+			"http://evil.example/inbox?url=javascript:alert(1)",
+			"http://evil.example/inbox/?to=https://evil.example",
+			"http://evil.example/desk/?next=//evil.example",
+			"http://evil.example/?next=https://evil.example",
+		}
+		for _, target := range targets {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				rec := doDeskReq(s, method, target, nil, adversarialHeaders, tapPhoneAddr)
+				if rec.Code != http.StatusFound {
+					t.Errorf("%s %s = %d, want 302", method, target, rec.Code)
+				}
+				if loc := rec.Header().Get("Location"); loc != "/desk" {
+					t.Errorf("%s %s Location = %q, want exact /desk", method, target, loc)
+				}
+				if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+					t.Errorf("%s %s Cache-Control = %q, want no-store", method, target, got)
+				}
+				if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+					t.Errorf("%s %s X-Content-Type-Options = %q, want nosniff", method, target, got)
+				}
+				if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+					t.Errorf("%s %s Referrer-Policy = %q, want same-origin", method, target, got)
+				}
+				if rec.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+					t.Errorf("%s %s missing framing denial headers", method, target)
+				}
+				if method == http.MethodHead && rec.Body.Len() != 0 {
+					t.Errorf("HEAD %s wrote non-empty body", target)
+				}
+			}
+		}
+	})
+
+	t.Run("unknown and dirty subpaths return 404 without redirecting", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) { return nil, false })
+
+		for _, p := range []string{
+			"//evil.example",
+			"/inbox//evil.example",
+			"/inbox/../desk",
+			"/inbox/evil",
+			"/inbox/foo/bar",
+			"/inbox/\\evil.example",
+			"/desk//evil.example",
+			"/desk/../inbox",
+			"/desk/evil",
+			"/v1/../inbox",
+			"/v1/../desk",
+			"/v1/..",
+			"/tap",
+		} {
+			req := httptest.NewRequest(http.MethodGet, tapGuardName, nil)
+			req.URL.Path = p
+			req.RemoteAddr = tapPhoneAddr
+			rec := httptest.NewRecorder()
+			s.handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("GET %q = %d Location=%q, want 404", p, rec.Code, rec.Header().Get("Location"))
+			}
+			if loc := rec.Header().Get("Location"); loc != "" {
+				t.Errorf("GET %q emitted unexpected Location=%q", p, loc)
+			}
+			if rec.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+				t.Errorf("GET %q missing framing denial headers", p)
+			}
+		}
+
+		// Dirty /v1/* paths whose cleaned path stays under /v1 (and encoded-slash /v1/runs/*) return 404 JSON without redirecting.
+		for _, rawTarget := range []string{
+			tapGuardName + "/v1//evil.example",
+			tapGuardName + "/v1/./runs",
+			tapGuardName + "/v1/runs/run-g-1234567890ab%2Fcancel",
+		} {
+			req := httptest.NewRequest(http.MethodGet, rawTarget, nil)
+			req.RemoteAddr = tapPhoneAddr
+			rec := httptest.NewRecorder()
+			s.handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("GET %q = %d Location=%q, want 404", rawTarget, rec.Code, rec.Header().Get("Location"))
+			}
+			if loc := rec.Header().Get("Location"); loc != "" {
+				t.Errorf("GET %q emitted unexpected Location=%q", rawTarget, loc)
+			}
+			if !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+				t.Errorf("GET %q Content-Type = %q, want application/json", rawTarget, rec.Header().Get("Content-Type"))
+			}
+		}
+	})
+
+	t.Run("non-GET/HEAD methods on redirect and page endpoints return 405 without redirecting", func(t *testing.T) {
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) { return nil, false })
+
+		for _, p := range []string{"/", "/inbox", "/inbox/", "/desk", "/desk/"} {
+			for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+				rec := doDeskReq(s, method, tapGuardName+p, nil, tapGuardHeaders("Origin", tapGuardName), tapPhoneAddr)
+				if rec.Code != http.StatusMethodNotAllowed {
+					t.Errorf("%s %s = %d Location=%q, want 405", method, p, rec.Code, rec.Header().Get("Location"))
+				}
+				if loc := rec.Header().Get("Location"); loc != "" {
+					t.Errorf("%s %s emitted unexpected Location=%q", method, p, loc)
+				}
+				if allow := rec.Header().Get("Allow"); allow != "GET, HEAD" {
+					t.Errorf("%s %s Allow = %q, want GET, HEAD", method, p, allow)
+				}
+			}
+		}
+	})
 }

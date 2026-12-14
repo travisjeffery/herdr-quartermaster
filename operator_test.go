@@ -580,9 +580,9 @@ func TestTapAndInboxUseConfiguredOperator(t *testing.T) {
 	if snap.Viewer.As != "alice" {
 		t.Errorf("Viewer.As = %q, want alice", snap.Viewer.As)
 	}
-	htmlRec := inboxRequest(s, http.MethodGet, "/inbox", "", tapPhoneAddr)
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
 	if !strings.Contains(htmlRec.Body.String(), "Viewing as alice from iphone181") {
-		t.Errorf("/inbox HTML missing configured operator alice")
+		t.Errorf("/desk HTML missing configured operator alice")
 	}
 
 	getPlan := inboxRequest(s, http.MethodGet, "/inbox/plan/"+digest, "", tapPhoneAddr)

@@ -1,9 +1,10 @@
-# Tailnet Desk Web UI & PWA (`/inbox`)
+# Tailnet Desk Web UI & PWA (`/desk`)
 
-The Tailnet Web Inbox (`/inbox`) is a responsive desktop, laptop, and mobile
+The Tailnet Desk Web UI (`/desk`) is a responsive desktop, laptop, and mobile
 Web UI / PWA embedded directly inside the `quartermaster` binary with zero
 external CDN, font, script, or stylesheet dependencies. It unifies three live
-operator surfaces behind Quartermaster's existing Tailscale-bound tap server:
+operator surfaces behind Quartermaster's existing Tailscale-bound tap server
+(`quartermaster tap url` prints `http://<magicdns-or-ip>:<port>/desk`):
 
 1. **Streaming Desk Chat** backed by the opt-in supervised background desk
    daemon (`docs/desk-daemon.md`),
@@ -24,26 +25,40 @@ operator surfaces behind Quartermaster's existing Tailscale-bound tap server:
 - **Phone / Mobile PWA (`< 960px`):** single-column touch-friendly layout with
   a sticky bottom tab bar (`Desk`, `Needs You`, `Fleet`), `viewport-fit=cover`
   safe-area padding (`env(safe-area-inset-*)`), light/dark `prefers-color-scheme`
-  support, and Add-to-Home-Screen PWA metadata (`/inbox/manifest.webmanifest`
-  and `/inbox/icon.svg`, both embedded in the binary and served behind the
+  support, and Add-to-Home-Screen PWA metadata (`/desk/manifest.webmanifest`
+  and `/desk/icon.svg`, both embedded in the binary and served behind the
   same Tailnet authentication).
 
-## Streaming desk chat routes
+## Desk Web UI, API, and backwards-compatible `/inbox` routes
 
-All new routes are mounted on the existing Tailscale-bound tap server:
+The primary Web UI, PWA assets, confirmation pages, and streaming desk chat
+endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 
 | Method & Path | Behavior |
 | --- | --- |
-| `GET /inbox/desk/status` | Live desk daemon status (or read-only offline status when the daemon is not running). |
-| `GET /inbox/desk/snapshot` | Point-in-time read-only projection (`stream_id`, `base_seq`, `last_seq`, `cursor`, `status`, recent `events`, `inputs`, `uncertain_inputs`, `handoff_refs`). Falls back read-only to disk when offline. |
-| `GET /inbox/desk/events` | Strictly render-only Server-Sent Events (`text/event-stream`) supporting `Last-Event-ID` / `?cursor=<stream_id>:<seq>` resume. Stale or mismatched cursors return HTTP `410 Gone` (`reset_required`) or mid-stream `event: reset_required`, prompting the UI to reload `/inbox/desk/snapshot` automatically. |
-| `GET /inbox/desk/inputs` | Read-only inspection of durable submitted inputs (optional `?input_id=` or `?uncertain=1`). |
-| `POST /inbox/desk/messages` | Idempotent prompt admission carrying client-generated `input_id`, `client_id`, and `text` (`202 Accepted` on first admission, `200 OK` with `deduped: true` on equal-payload retry, `409 Conflict` on mismatched payload). |
-| `POST /inbox/desk/rotate` | Settled between-turn model-session rotation (`{"fresh": true, "reason": "web_ui"}`). Replaces only the model session while preserving `stream_id`, monotonic `seq`, and the entire UI timeline; refuses with `409 Conflict` (`unsettled`) if a turn or input is active. |
-| `POST /inbox/desk/ack` | Acknowledges unacknowledged delegation results (`{"ids": ["dlg-..."]}`) and emits a `desk_ack` timeline event. |
-| `POST /inbox/desk/reconcile` | Explicitly reconciles an `uncertain` input (`{"input_id": "...", "decision": "acknowledged", "note": "..."}`) without ever auto-resending it to the model. |
-| `GET /inbox/manifest.webmanifest` | Embedded PWA web app manifest (`start_url: "/inbox"`, `display: "standalone"`). |
-| `GET /inbox/icon.svg` | Embedded vector app icon. |
+| `GET`/`HEAD /desk` | Responsive Desk Web UI & PWA HTML page with per-request nonce CSP. |
+| `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, distill proposals, ready PRs, delegations, fleet threads, and desk daemon summary. |
+| `GET`/`HEAD /`, `/inbox`, `/inbox/`, `/desk/` | Authenticated `302 Found` redirect to exact `/desk` (`Cache-Control: no-store`, framing denial, `nosniff`, `Referrer-Policy: same-origin`). Tailnet auth and worker-host checks run before any redirect; non-`GET`/`HEAD` methods return `405 Method Not Allowed`, and query/host headers are never reflected into `Location`. |
+| `GET /desk/status` | Live desk daemon status (or read-only offline status when the daemon is not running). |
+| `GET /desk/snapshot` | Point-in-time read-only projection (`stream_id`, `base_seq`, `last_seq`, `cursor`, `status`, recent `events`, `inputs`, `uncertain_inputs`, `handoff_refs`). Falls back read-only to disk when offline. |
+| `GET /desk/events` | Strictly render-only Server-Sent Events (`text/event-stream`) supporting `Last-Event-ID` / `?cursor=<stream_id>:<seq>` resume. Stale or mismatched cursors return HTTP `410 Gone` (`reset_required`) or mid-stream `event: reset_required`, prompting the UI to reload `/desk/snapshot` automatically. |
+| `GET /desk/inputs` | Read-only inspection of durable submitted inputs (optional `?input_id=` or `?uncertain=1`). |
+| `POST /desk/messages` | Idempotent prompt admission carrying client-generated `input_id`, `client_id`, and `text` (`202 Accepted` on first admission, `200 OK` with `deduped: true` on equal-payload retry, `409 Conflict` on mismatched payload). |
+| `POST /desk/rotate` | Settled between-turn model-session rotation (`{"fresh": true, "reason": "web_ui"}`). Replaces only the model session while preserving `stream_id`, monotonic `seq`, and the entire UI timeline; refuses with `409 Conflict` (`unsettled`) if a turn or input is active. |
+| `POST /desk/ack` | Acknowledges unacknowledged delegation results (`{"ids": ["dlg-..."]}`) and emits a `desk_ack` timeline event. |
+| `POST /desk/reconcile` | Explicitly reconciles an `uncertain` input (`{"input_id": "...", "decision": "acknowledged", "note": "..."}`) without ever auto-resending it to the model. |
+| `GET`/`POST /desk/plan/<digest>` | Read-only plan confirmation page and same-origin, nonce-protected approval POST. |
+| `GET`/`POST /desk/distill/<id>/<action>` | Read-only distill proposal review page and same-origin, nonce-protected approve/dismiss POST. |
+| `GET`/`HEAD /desk/manifest.webmanifest` | Embedded PWA web app manifest (`start_url: "/desk"`, `scope: "/desk"`, `display: "standalone"`, icon `/desk/icon.svg`). |
+| `GET`/`HEAD /desk/icon.svg` | Embedded vector app icon. |
+
+**Backwards-compatible `/inbox` aliases:** To avoid breaking existing scripts,
+notifications, installed PWAs, or API clients, `/inbox.json`,
+`/inbox/manifest.webmanifest`, `/inbox/icon.svg`, `/inbox/desk/*`,
+`/inbox/plan/<digest>`, and `/inbox/distill/<id>/<action>` remain mounted on
+the exact same authenticated handlers and security guards. Unknown subpaths
+under `/inbox/*` (or dirty paths with `//` or dot-segments) fail closed with
+Tailnet authentication first and return `404 Not Found` without redirecting.
 
 ## Client behavior & failure handling
 
@@ -81,7 +96,7 @@ All new routes are mounted on the existing Tailscale-bound tap server:
   hidden whenever zero actionable unacknowledged delegation results remain,
   including immediately after acknowledging the last one.
 - **Explicit context rotation:** Clicking **New context** calls
-  `POST /inbox/desk/rotate` between settled turns, appending a visual
+  `POST /desk/rotate` between settled turns, appending a visual
   `Model context rotated` divider while keeping all earlier chat messages
   visible in the timeline.
 - **Graceful opt-in degraded mode:** When the supervised background desk
@@ -92,7 +107,7 @@ All new routes are mounted on the existing Tailscale-bound tap server:
 
 ## Always-on desk daemon setup
 
-To keep `/inbox` desk chat available across crashes, logins, and reboots,
+To keep `/desk` desk chat available across crashes, logins, and reboots,
 install the background desk daemon user service (see
 [Supervised background desk daemon](desk-daemon.md#running-as-a-background-service)
 for full details):
@@ -103,9 +118,9 @@ quartermaster desk daemon install
 
 - **Optional `[desk]` config toggles:** In `config.toml`, set `[desk]`
   `daemon = true` so bare `quartermaster desk` attaches to the same daemon as
-  `/inbox`, and `inbox_socket = true` to let the daemon receive
+  `/desk`, and `inbox_socket = true` to let the daemon receive
   `desk-inbox.sock` wakeups when no in-process desk TUI owns that socket.
-  (`serve-desk` still serves `/inbox` and `quartermaster desk attach` even if
+  (`serve-desk` still serves `/desk` and `quartermaster desk attach` even if
   both flags remain `false`.)
 - **Stay online across logouts on Linux:** Run
   `loginctl enable-linger "$USER"` so `quartermaster-desk-daemon.service`
@@ -119,25 +134,32 @@ quartermaster desk daemon install
 Every route added for the Desk Web UI obeys the exact same fail-closed
 security model as existing tap routes — with zero weakening:
 
-1. **Tailnet peer identity & revocation:** Every `/inbox/desk/*` and PWA asset
-   route enforces `s.authenticate(r)` (Tailnet source IP, FC-2 self-host
-   exclusion, `tailscale whois`, `[tap] devices` allowlist), live `[tap]`
-   policy and `tap/secret` checks, and runtime refusal of configured worker
-   host tailnet nodes (`[hosts.<name>] tailnet_node`). Active SSE streams
+1. **Tailnet peer identity & revocation:** Every `/desk`, `/desk/*`,
+   `/inbox`, `/inbox/*`, and PWA asset route enforces `s.authenticate(r)`
+   (Tailnet source IP, FC-2 self-host exclusion, `tailscale whois`, `[tap]
+   devices` allowlist), live `[tap]` policy and `tap/secret` checks, and
+   runtime refusal of configured worker host tailnet nodes
+   (`[hosts.<name>] tailnet_node`) before redirecting or serving any data.
+   Dirty paths (`//`, dot-segments) fail closed ahead of mux canonicalization
+   so unauthenticated callers never receive redirects. Active SSE streams
    re-verify device authorization and device stability on every frame and
    heartbeat, cutting off immediately with zero further bytes upon revocation.
-2. **Framing denial & tight CSP:** Every `/inbox/desk/*` and PWA asset
-   response sets `Content-Security-Policy` with `frame-ancestors 'none'`,
-   `default-src 'none'`, `script-src 'none'`, and `connect-src 'self'`, along
-   with `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and
-   `Referrer-Policy: same-origin`. `/inbox` keeps `Content-Security-Policy:
-   frame-ancestors 'none'` and `X-Frame-Options: DENY` on the HTTP response
-   and embeds a per-request cryptographic nonce CSP (`script-src 'nonce-...'`,
-   `style-src 'nonce-...'`, `connect-src 'self'`, `default-src 'none'`) in
-   `<head>`.
+2. **Framing denial & tight CSP:** Every `/desk/*` API, `/inbox/desk/*`, and
+   PWA asset response sets `Content-Security-Policy` with `frame-ancestors
+   'none'`, `default-src 'none'`, `script-src 'none'`, and `connect-src
+   'self'`, along with `X-Frame-Options: DENY`, `X-Content-Type-Options:
+   nosniff`, and `Referrer-Policy: same-origin`. `/desk` keeps
+   `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options:
+   DENY` on the HTTP response and embeds a per-request cryptographic nonce CSP
+   (`script-src 'nonce-...'`, `style-src 'nonce-...'`, `connect-src 'self'`,
+   `default-src 'none'`) in `<head>`. Redirect responses (`/`, `/inbox`,
+   `/inbox/`, `/desk/`) always target the fixed relative path `/desk` with
+   `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `frame-ancestors
+   'none'`, eliminating open-redirect and framing vectors.
 3. **Same-origin POST protection:** Every state-changing POST
-   (`/inbox/desk/messages`, `/inbox/desk/rotate`, `/inbox/desk/ack`,
-   `/inbox/desk/reconcile`) calls `requireSameOriginPost` (Origin,
+   (`/desk/messages`, `/desk/rotate`, `/desk/ack`, `/desk/reconcile`, and
+   their `/inbox/desk/*` aliases, plus `/desk/plan/*`, `/desk/distill/*`,
+   `/inbox/plan/*`, `/inbox/distill/*`) calls `requireSameOriginPost` (Origin,
    `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Referer`) after authentication and
    before reading request bodies or contacting the desk daemon.
 4. **Hard authority wall:** Desk chat submission only admits chat input to

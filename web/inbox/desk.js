@@ -1156,7 +1156,7 @@
       if (reconcileOverflow) state.pendingOverflowReconcile = true;
       const reqSeq = ++state.inboxMetaSeq;
       try {
-        const resp = await fetch('/inbox.json', {
+        const resp = await fetch('/desk.json', {
           method: 'GET',
           credentials: 'same-origin',
           headers: { Accept: 'application/json' },
@@ -1841,7 +1841,7 @@
 
     const loadSnapshot = async () => {
       try {
-        const resp = await fetch('/inbox/desk/snapshot?limit=200', {
+        const resp = await fetch('/desk/snapshot?limit=200', {
           method: 'GET',
           credentials: 'same-origin',
           headers: { Accept: 'application/json' },
@@ -1955,7 +1955,7 @@
       state.abortCtrl = ctrl;
 
       const headers = { Accept: 'text/event-stream' };
-      let url = '/inbox/desk/events';
+      let url = '/desk/events';
       if (state.cursor) {
         headers['Last-Event-ID'] = state.cursor;
         url += `?cursor=${encodeURIComponent(state.cursor)}`;
@@ -2057,7 +2057,7 @@
       syncControls();
 
       try {
-        const res = await postJSON('/inbox/desk/messages', {
+        const res = await postJSON('/desk/messages', {
           input_id: inputId,
           client_id: clientId,
           text,
@@ -2123,7 +2123,7 @@
       syncControls();
 
       try {
-        const res = await postJSON('/inbox/desk/rotate', {
+        const res = await postJSON('/desk/rotate', {
           fresh: true,
           reason: 'web_ui',
         });
@@ -2175,7 +2175,7 @@
       if (!inputId || !state.alive || state.revoked) return;
       if (btn) btn.disabled = true;
       try {
-        const res = await postJSON('/inbox/desk/reconcile', {
+        const res = await postJSON('/desk/reconcile', {
           input_id: inputId,
           decision: 'acknowledged',
           note: 'acknowledged via web ui',
@@ -2199,7 +2199,7 @@
       if (!ids?.length) return;
       if (btn) btn.disabled = true;
       try {
-        const res = await postJSON('/inbox/desk/ack', { ids });
+        const res = await postJSON('/desk/ack', { ids });
         if (!res.ok) {
           if (btn) btn.disabled = !state.alive || state.revoked;
           setComposerNotice(res.body?.error || `Ack failed (HTTP ${res.status}).`, 'err');
