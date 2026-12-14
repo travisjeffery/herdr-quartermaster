@@ -184,28 +184,105 @@ func onHost(host string) string {
 	return " on " + host
 }
 
+func roleUsesNonPiAgent(role EffectiveRole) bool {
+	return role.Agent != "" && role.Agent != "pi" && role.Agent != "auto"
+}
+
+// implicitRPCBackend reports whether a dispatch with no explicit --backend
+// uses pi-rpc for the given explicit agent kind and resolved role.
+func (c Config) implicitRPCBackend(kind string, role EffectiveRole) bool {
+	if c.WorkerBackend != rpcBackend {
+		return false
+	}
+	if kind != "" && kind != "pi" {
+		return false
+	}
+	return !roleUsesNonPiAgent(role)
+}
+
+// inspectDispatchRPC resolves bead/role metadata for a candidate pi-rpc
+// dispatch so implicit worker_backend = "pi-rpc" can route non-pi roles to
+// herdr and pre-check resource locks before entering dispatchRPC.
+func inspectDispatchRPC(cfg Config, id string, o DispatchOpts, implicitBackend bool) (b Bead, haveBead bool, role EffectiveRole, haveRole bool) {
+	if !rpcIDRE.MatchString(id) {
+		return Bead{}, false, EffectiveRole{}, false
+	}
+	if !implicitBackend && (o.Focus || (o.Kind != "" && o.Kind != "pi")) {
+		return Bead{}, false, EffectiveRole{}, false
+	}
+	if shown, err := (Beads{actor: "pi"}).Show(id); err == nil {
+		b, haveBead = shown, true
+		if r, rerr := cfg.resolveRoleForBead(shown, o.Role); rerr == nil {
+			role, haveRole = r, true
+		}
+		return b, haveBead, role, haveRole
+	}
+	if implicitBackend && o.Role != "" {
+		if r, rerr := cfg.resolveRole(o.Role); rerr == nil {
+			role, haveRole = r, true
+		}
+	}
+	return b, haveBead, role, haveRole
+}
+
+// focusBead implements `quartermaster focus`: focus an existing worker pane or
+// dispatch a fresh worker. Existing pi-rpc reservations have no pane and fail
+// closed without creating a duplicate Herdr pane; an already-running Herdr
+// worker is focused even when worker_backend defaults to pi-rpc; a fresh
+// implicit pi-rpc dispatch starts without forcing pane focus.
+func focusBead(cfg Config, h Herdr, id, kind, role string) (string, error) {
+	if rpcExists(id) {
+		return "", fmt.Errorf("%s belongs to pi-rpc and has no pane; use quartermaster rpc view %s or quartermaster rpc status %s", id, id, id)
+	}
+	if cfg.WorkerBackend == rpcBackend {
+		name := agentName(id)
+		listed, _ := agentsOnHosts(cfg, h)
+		for _, host := range cfg.hostNames() {
+			for _, a := range listed[host] {
+				if a.Name == name {
+					return "focused the agent already on " + id + onHost(host), cfg.herdrOn(h, host).Focus(name)
+				}
+			}
+		}
+		useRPC := kind == "" || kind == "pi"
+		if useRPC {
+			if _, _, eff, haveRole := inspectDispatchRPC(cfg, id, DispatchOpts{Kind: kind, Role: role}, true); haveRole {
+				useRPC = cfg.implicitRPCBackend(kind, eff)
+			}
+		}
+		return dispatch(cfg, h, id, DispatchOpts{Kind: kind, Role: role, Focus: !useRPC, By: cfg.operatorName()})
+	}
+	return dispatch(cfg, h, id, DispatchOpts{Kind: kind, Role: role, Focus: true, By: cfg.operatorName()})
+}
+
 // dispatch starts a worker on a bead, or focuses the one already on it. The
 // worker runs on the host --host names, else the one the bead's host: label
 // records, else local; the bead is labelled with where it went.
 func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	backend := o.Backend
-	if backend == "" {
+	implicitBackend := backend == ""
+	if implicitBackend {
 		backend = cfg.WorkerBackend
 	}
+	if backend == rpcBackend && implicitBackend && o.Kind != "" && o.Kind != "pi" {
+		backend = "herdr"
+	}
 	if backend == rpcBackend {
-		if (o.Kind == "" || o.Kind == "pi") && !o.Focus && rpcIDRE.MatchString(id) {
-			bd := Beads{actor: "pi"}
-			if b, err := bd.Show(id); err == nil {
-				lockBead := b
-				if role, rerr := cfg.resolveRoleForBead(b, o.Role); rerr == nil {
-					lockBead = effectiveBeadForAutoresearchLocks(cfg, b, role)
+		showBead, haveBead, role, haveRole := inspectDispatchRPC(cfg, id, o, implicitBackend)
+		if implicitBackend && haveRole && roleUsesNonPiAgent(role) {
+			backend = "herdr"
+		} else {
+			if (o.Kind == "" || o.Kind == "pi") && !o.Focus && haveBead && (!haveRole || !roleUsesNonPiAgent(role)) {
+				lockBead := showBead
+				if haveRole {
+					lockBead = effectiveBeadForAutoresearchLocks(cfg, showBead, role)
 				}
-				if err := checkDispatchResourceLocks(bd, lockBead, o.Force); err != nil {
+				if err := checkDispatchResourceLocks(Beads{actor: "pi"}, lockBead, o.Force); err != nil {
 					return "", err
 				}
 			}
+			return dispatchRPC(cfg, h, id, o)
 		}
-		return dispatchRPC(cfg, h, id, o)
 	}
 	if backend != "" && backend != "herdr" {
 		return "", fmt.Errorf("unknown backend %q (want herdr or pi-rpc)", backend)

@@ -82,7 +82,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if role.Agent != "" && role.Agent != "pi" && role.Agent != "auto" {
+	if roleUsesNonPiAgent(role) {
 		return "", fmt.Errorf("role %q sets agent %q, but pi-rpc requires pi", role.Name, role.Agent)
 	}
 	if role.Thinking != "" && !isValidPiThinkingLevel(role.Thinking) {
@@ -163,9 +163,10 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 		return "", errors.New("RPC reservation already exists")
 	}
 	var (
-		branch  string
-		cwd     string
-		repoRef string
+		branch     string
+		cwd        string
+		repoRef    string
+		baseBranch = cfg.BaseBranch
 	)
 	if role.Worktree {
 		repo := cfg.repoFor(b)
@@ -175,7 +176,9 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 		if err != nil {
 			return "", err
 		}
-		out, err := exec.Command("git", "-C", repo, "worktree", "add", "-b", branch, cwd, cfg.BaseBranch).CombinedOutput()
+		var baseStartRef string
+		baseStartRef, baseBranch = resolveRPCBaseRef(repo, cfg.BaseBranch)
+		out, err := exec.Command("git", "-C", repo, "worktree", "add", "--no-track", "-b", branch, cwd, baseStartRef).CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("new isolated RPC worktree (existing branches are never adopted): %w: %s", err, out)
 		}
@@ -197,7 +200,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 			Bead:                id,
 			Workdir:             cwd,
 			HarnessDir:          o.HarnessDir,
-			BaseRef:             cfg.BaseBranch,
+			BaseRef:             baseBranch,
 			MaxIterations:       arMaxIter,
 			SpendUSD:            arSpendUSD,
 			ExtensionPath:       arExt.Path,
@@ -238,7 +241,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 		_ = bd.Note(id, auto+" dispatched pi-rpc in "+cwd+" — native local supervisor; no Herdr pane")
 	}
 	lease.Close()
-	if err = rpcStart(id); err != nil {
+	if err = startRPCSupervisor(id); err != nil {
 		return "", err
 	}
 	text := briefForRoleWithForge(b, role, branch, cwd, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
@@ -252,6 +255,133 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	}
 	return fmt.Sprintf("started pi-rpc on %s (branch %s, worktree %s); request %s", id, branch, cwd, reqID), nil
 }
+
+// gitOriginDefaultBranch returns the branch name that refs/remotes/origin/HEAD
+// points to (e.g. "main" or "master"), or "" when origin/HEAD is absent,
+// dangling, or does not point under refs/remotes/origin/.
+func gitOriginDefaultBranch(dir string) string {
+	out, err := exec.Command("git", "-C", dir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	sym := strings.TrimSpace(string(out))
+	branch, ok := strings.CutPrefix(sym, "refs/remotes/origin/")
+	if !ok || branch == "" || !gitRefExists(dir, "origin/"+branch) {
+		return ""
+	}
+	return branch
+}
+
+// resolveBranchBaseRef picks the freshest existing commit ref for a single
+// branch name: local branch when it exists and is at or ahead of origin/<branch>
+// (or when origin/<branch> is absent), otherwise origin/<branch>.
+func resolveBranchBaseRef(dir, branch string) string {
+	remoteRef := "origin/" + branch
+	hasRemote := gitRefExists(dir, remoteRef)
+	hasLocal := gitRefExists(dir, branch)
+	switch {
+	case hasRemote && hasLocal:
+		if exec.Command("git", "-C", dir, "merge-base", "--is-ancestor", remoteRef, branch).Run() == nil {
+			return branch
+		}
+		return remoteRef
+	case hasRemote:
+		return remoteRef
+	case hasLocal:
+		return branch
+	default:
+		return ""
+	}
+}
+
+func alternateDefaultBranch(branch string) string {
+	switch branch {
+	case "main":
+		return "master"
+	case "master":
+		return "main"
+	default:
+		return ""
+	}
+}
+
+func resolveExplicitRPCBaseRef(repo, base string) (string, string, bool) {
+	if !strings.HasPrefix(base, "origin/") && !strings.HasPrefix(base, "refs/") {
+		return "", "", false
+	}
+	if !gitRefExists(repo, base) {
+		return "", "", false
+	}
+	logical := strings.TrimPrefix(base, "origin/")
+	logical = strings.TrimPrefix(logical, "refs/remotes/origin/")
+	logical = strings.TrimPrefix(logical, "refs/heads/")
+	return base, logical, true
+}
+
+func resolveRemoteRPCBaseRef(repo, base string) (string, string, bool) {
+	if originDefault := gitOriginDefaultBranch(repo); originDefault != "" {
+		// Honor an explicit non-standard base_branch (not main/master) when
+		// origin carries it; otherwise follow the repo's origin/HEAD.
+		if originDefault != base && base != "main" && base != "master" && gitRefExists(repo, "origin/"+base) {
+			if ref := resolveBranchBaseRef(repo, base); ref != "" {
+				return ref, base, true
+			}
+		}
+		if ref := resolveBranchBaseRef(repo, originDefault); ref != "" {
+			return ref, originDefault, true
+		}
+	}
+	if gitRefExists(repo, "origin/"+base) {
+		if ref := resolveBranchBaseRef(repo, base); ref != "" {
+			return ref, base, true
+		}
+	}
+	if alt := alternateDefaultBranch(base); alt != "" && gitRefExists(repo, "origin/"+alt) {
+		if ref := resolveBranchBaseRef(repo, alt); ref != "" {
+			return ref, alt, true
+		}
+	}
+	return "", "", false
+}
+
+func resolveLocalRPCBaseRef(repo, base string) (string, string, bool) {
+	if gitRefExists(repo, base) {
+		return base, base, true
+	}
+	if alt := alternateDefaultBranch(base); alt != "" && gitRefExists(repo, alt) {
+		return alt, alt, true
+	}
+	if gitRefExists(repo, "origin/HEAD") {
+		return "origin/HEAD", "origin/HEAD", true
+	}
+	if out, err := exec.Command("git", "-C", repo, "symbolic-ref", "--quiet", "--short", "HEAD").Output(); err == nil {
+		if headBranch := strings.TrimSpace(string(out)); headBranch != "" && gitRefExists(repo, headBranch) {
+			return headBranch, headBranch, true
+		}
+	}
+	return "", "", false
+}
+
+// resolveRPCBaseRef resolves the start commit-ish and logical base branch name
+// for creating a new isolated pi-rpc worktree in repo.
+func resolveRPCBaseRef(repo, configuredBase string) (startRef, baseBranch string) {
+	base := strings.TrimSpace(configuredBase)
+	if base == "" {
+		base = "main"
+	}
+	if ref, logical, ok := resolveExplicitRPCBaseRef(repo, base); ok {
+		return ref, logical
+	}
+	if ref, logical, ok := resolveRemoteRPCBaseRef(repo, base); ok {
+		return ref, logical
+	}
+	if ref, logical, ok := resolveLocalRPCBaseRef(repo, base); ok {
+		return ref, logical
+	}
+	return base, base
+}
+
+var startRPCSupervisor = rpcStart
 
 func rpcStart(id string) error {
 	if err := rpcCleanupBarrier(id); err != nil {

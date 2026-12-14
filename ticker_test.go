@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -74,5 +79,121 @@ func TestTickerNudgeCoordinatorWakeupHeaderClocks(t *testing.T) {
 		if !strings.Contains(lines[1], want) {
 			t.Errorf("nudge clocks line missing %q: %q", want, lines[1])
 		}
+	}
+}
+
+func TestTickerHotReloadWorkerBackend(t *testing.T) {
+	cfgDir := t.TempDir()
+	state := t.TempDir()
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", state)
+
+	writeCfg := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeCfg(`repo = "/startup/repo"
+tick_seconds = 42
+coordinator_mode = "delegated"
+worker_backend = "herdr"
+
+[tap]
+enabled = true
+devices = ["phone"]
+`)
+	startupCfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("initial loadConfig: %v", err)
+	}
+	ticker := Ticker{cfg: startupCfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
+	routerCfg := startupCfg
+
+	var logs bytes.Buffer
+	logf := func(format string, args ...any) {
+		fmt.Fprintf(&logs, format+"\n", args...)
+	}
+	now := time.Date(2026, 12, 13, 20, 0, 0, 0, time.UTC)
+
+	// 1. Hot-reload worker_backend -> pi-rpc without mutating startup-bound fields.
+	writeCfg(`repo = "/other/repo"
+tick_seconds = 99
+coordinator_mode = "direct"
+worker_backend = "pi-rpc"
+
+[tap]
+enabled = false
+`)
+	refreshTickerConfig(&ticker, &routerCfg, loadConfig, now, logf)
+	if ticker.cfg.WorkerBackend != rpcBackend {
+		t.Fatalf("WorkerBackend = %q, want %q", ticker.cfg.WorkerBackend, rpcBackend)
+	}
+	if !strings.Contains(logs.String(), "ticker config reload: worker_backend herdr -> pi-rpc") {
+		t.Errorf("missing transition log: %q", logs.String())
+	}
+	if ticker.cfg.Repo != "/startup/repo" || ticker.cfg.TickSeconds != 42 || ticker.cfg.CoordinatorMode != coordinatorModeDelegated || !ticker.cfg.Tap.Enabled {
+		t.Fatalf("startup-bound fields mutated on hot reload: repo=%q tick=%d mode=%q tap=%v",
+			ticker.cfg.Repo, ticker.cfg.TickSeconds, ticker.cfg.CoordinatorMode, ticker.cfg.Tap.Enabled)
+	}
+
+	// 2. Unchanged reload does not spam transition logs.
+	logs.Reset()
+	refreshTickerConfig(&ticker, &routerCfg, loadConfig, now.Add(time.Minute), logf)
+	if strings.Contains(logs.String(), "worker_backend") {
+		t.Errorf("unexpected transition log on unchanged config: %q", logs.String())
+	}
+
+	// 3. Syntax error preserves last known-good WorkerBackend.
+	logs.Reset()
+	writeCfg(`repo = "/startup/repo"
+worker_backend = [unclosed
+`)
+	refreshTickerConfig(&ticker, &routerCfg, loadConfig, now.Add(2*time.Minute), logf)
+	if ticker.cfg.WorkerBackend != rpcBackend {
+		t.Fatalf("syntax error clobbered WorkerBackend: got %q, want %q", ticker.cfg.WorkerBackend, rpcBackend)
+	}
+	if !strings.Contains(logs.String(), "pi router config reload:") {
+		t.Errorf("expected reload error log, got: %q", logs.String())
+	}
+
+	// 4. Invalid worker_backend value preserves last known-good WorkerBackend.
+	logs.Reset()
+	writeCfg(`repo = "/startup/repo"
+worker_backend = "bogus"
+`)
+	refreshTickerConfig(&ticker, &routerCfg, loadConfig, now.Add(3*time.Minute), logf)
+	if ticker.cfg.WorkerBackend != rpcBackend {
+		t.Fatalf("validation error clobbered WorkerBackend: got %q, want %q", ticker.cfg.WorkerBackend, rpcBackend)
+	}
+	logs.Reset()
+	ticker.applyHotReload(Config{WorkerBackend: "bogus"}, logf)
+	if ticker.cfg.WorkerBackend != rpcBackend || !strings.Contains(logs.String(), "ignoring unknown worker_backend") {
+		t.Fatalf("direct applyHotReload(bogus): backend=%q logs=%q", ticker.cfg.WorkerBackend, logs.String())
+	}
+
+	// 5. Reverting worker_backend back to omitted/herdr reloads cleanly and
+	// concurrent value-receiver snapshots (mirroring background goroutines spawned
+	// inside t.once) are race-free.
+	logs.Reset()
+	writeCfg(`repo = "/startup/repo"
+`)
+	var wg sync.WaitGroup
+	for range 4 {
+		snap := ticker
+		wg.Add(1)
+		go func(tCopy Ticker) {
+			defer wg.Done()
+			_ = tCopy.cfg.WorkerBackend
+		}(snap)
+	}
+	refreshTickerConfig(&ticker, &routerCfg, loadConfig, now.Add(4*time.Minute), logf)
+	wg.Wait()
+	if ticker.cfg.WorkerBackend != "" {
+		t.Fatalf("reverted WorkerBackend = %q, want empty", ticker.cfg.WorkerBackend)
+	}
+	if !strings.Contains(logs.String(), "ticker config reload: worker_backend pi-rpc -> herdr") {
+		t.Errorf("missing revert transition log: %q", logs.String())
 	}
 }

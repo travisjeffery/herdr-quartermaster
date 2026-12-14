@@ -1051,3 +1051,182 @@ func TestCoordinatorAndDeskEffortLaunchWiring(t *testing.T) {
 		}
 	})
 }
+
+func TestDispatchImplicitPiRPCFallbackAndReservations(t *testing.T) {
+	dir := fakeRoleTools(t)
+	fakePiTool(t, dir, piAutoListing, 0)
+	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
+
+	cfg := hostsConfig()
+	cfg.WorkerBackend = rpcBackend
+	cfg.WorkerAgent = "claude" // default pi-rpc ignores worker_agent for plain pi/implementer dispatches
+	cfg.Roles = map[string]RoleConfig{
+		"browser": {Agent: "claude"},
+	}
+
+	t.Run("implicit worker_backend=pi-rpc routes explicit non-pi --agent to herdr", func(t *testing.T) {
+		for _, kind := range []string{"claude", "codex", "muse", "agy"} {
+			_ = os.Remove(filepath.Join(dir, "herdr.log"))
+			id := "fb-" + kind
+			t.Setenv("FAKE_BEAD", `[{"id":"`+id+`","title":"Non-pi agent","status":"open","labels":["next"]}]`)
+			msg, err := dispatch(cfg, newHerdr(), id, DispatchOpts{Kind: kind, By: cfg.operatorName()})
+			if err != nil {
+				t.Fatalf("dispatch(--agent %s): %v", kind, err)
+			}
+			if !strings.Contains(msg, "started "+kind+" on "+id) {
+				t.Errorf("msg = %q, want started %s on %s", msg, kind, id)
+			}
+			if rpcExists(id) {
+				t.Errorf("%s unexpectedly created pi-rpc reservation", id)
+			}
+			if !hasLine(logLines(t, dir, "herdr"), "agent start "+id+" --kind "+kind) {
+				t.Errorf("herdr.log missing agent start for %s:\n%s", kind, strings.Join(logLines(t, dir, "herdr"), "\n"))
+			}
+		}
+	})
+
+	t.Run("implicit worker_backend=pi-rpc routes explicit --role browser to herdr", func(t *testing.T) {
+		_ = os.Remove(filepath.Join(dir, "herdr.log"))
+		t.Setenv("FAKE_BEAD", `[{"id":"fb-role1","title":"Browser role","status":"open","labels":["next"]}]`)
+		msg, err := dispatch(cfg, newHerdr(), "fb-role1", DispatchOpts{Role: "browser", By: cfg.operatorName()})
+		if err != nil {
+			t.Fatalf("dispatch(--role browser): %v", err)
+		}
+		if !strings.Contains(msg, "started claude on fb-role1") {
+			t.Fatalf("msg = %q, want started claude on fb-role1", msg)
+		}
+		if rpcExists("fb-role1") {
+			t.Fatal("browser role unexpectedly created pi-rpc reservation")
+		}
+	})
+
+	t.Run("implicit worker_backend=pi-rpc routes bead role:browser label to herdr", func(t *testing.T) {
+		_ = os.Remove(filepath.Join(dir, "herdr.log"))
+		t.Setenv("FAKE_BEAD", `[{"id":"fb-role2","title":"Browser label","status":"open","labels":["next","role:browser"]}]`)
+		msg, err := dispatch(cfg, newHerdr(), "fb-role2", DispatchOpts{By: cfg.operatorName()})
+		if err != nil {
+			t.Fatalf("dispatch(role:browser): %v", err)
+		}
+		if !strings.Contains(msg, "started claude on fb-role2") {
+			t.Fatalf("msg = %q, want started claude on fb-role2", msg)
+		}
+		if rpcExists("fb-role2") {
+			t.Fatal("role:browser bead unexpectedly created pi-rpc reservation")
+		}
+	})
+
+	t.Run("implicit worker_backend=pi-rpc still protects existing pi-rpc reservation on fallback", func(t *testing.T) {
+		_ = os.Remove(filepath.Join(dir, "herdr.log"))
+		if err := writeTestJSON(filepath.Join(rpcDir("fb-res"), "worker.json"), rpcWorker{Bead: "fb-res", Cwd: t.TempDir()}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("FAKE_BEAD", `[{"id":"fb-res","title":"Reserved native","status":"in_progress","labels":["next","role:browser"]}]`)
+
+		for _, tc := range []struct {
+			name string
+			opts DispatchOpts
+		}{
+			{"explicit --agent claude", DispatchOpts{Kind: "claude", By: cfg.operatorName()}},
+			{"role:browser label", DispatchOpts{By: cfg.operatorName()}},
+			{"explicit --role browser", DispatchOpts{Role: "browser", By: cfg.operatorName()}},
+		} {
+			if _, err := dispatch(cfg, newHerdr(), "fb-res", tc.opts); err == nil || !strings.Contains(err.Error(), "belongs to pi-rpc") {
+				t.Errorf("%s: err = %v, want belongs to pi-rpc", tc.name, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dir, "herdr.log")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("herdr was called despite pi-rpc reservation:\n%s", strings.Join(logLines(t, dir, "herdr"), "\n"))
+		}
+	})
+
+	t.Run("implicit worker_backend=pi-rpc keeps default implementer on pi-rpc even when worker_agent=claude", func(t *testing.T) {
+		t.Setenv("FAKE_BEAD", `[{"id":"fb-impl","title":"Default implementer","status":"open","labels":["next"]}]`)
+		// Passing Focus: true proves the implicit implementer dispatch stayed on
+		// pi-rpc (which rejects Focus: true) rather than falling back to herdr.
+		if _, err := dispatch(cfg, newHerdr(), "fb-impl", DispatchOpts{Focus: true, By: cfg.operatorName()}); err == nil || !strings.Contains(err.Error(), "pi-rpc has no pane") {
+			t.Fatalf("err = %v, want pi-rpc has no pane", err)
+		}
+	})
+}
+
+func TestFocusBeadUnderPiRPCDefault(t *testing.T) {
+	dir := fakeRoleTools(t)
+	fakePiTool(t, dir, piAutoListing, 0)
+	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
+
+	repo, _ := initRPCTestGitRepo(t, "main")
+	cfg := hostsConfig()
+	cfg.Repo = repo
+	cfg.BaseBranch = "main"
+	cfg.WorkerBackend = rpcBackend
+	cfg.WorkerAgent = "pi"
+	cfg.Worktrees.Cow = worktreeCowOff
+	cfg.Roles = map[string]RoleConfig{
+		"browser": {Agent: "claude"},
+	}
+
+	t.Run("existing pi-rpc reservation fails closed without touching herdr", func(t *testing.T) {
+		_ = os.Remove(filepath.Join(dir, "herdr.log"))
+		if err := writeTestJSON(filepath.Join(rpcDir("foc-rpc"), "worker.json"), rpcWorker{Bead: "foc-rpc", Cwd: t.TempDir()}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := focusBead(cfg, newHerdr(), "foc-rpc", "", ""); err == nil || !strings.Contains(err.Error(), "belongs to pi-rpc and has no pane") {
+			t.Fatalf("focusBead(existing pi-rpc) err = %v, want belongs to pi-rpc and has no pane", err)
+		}
+		if _, err := focusBead(cfg, newHerdr(), "foc-rpc", "claude", ""); err == nil || !strings.Contains(err.Error(), "belongs to pi-rpc and has no pane") {
+			t.Fatalf("focusBead(existing pi-rpc, claude) err = %v, want belongs to pi-rpc and has no pane", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "herdr.log")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("herdr called for existing pi-rpc reservation:\n%s", strings.Join(logLines(t, dir, "herdr"), "\n"))
+		}
+	})
+
+	t.Run("existing herdr worker is focused even when worker_backend=pi-rpc", func(t *testing.T) {
+		_ = os.Remove(filepath.Join(dir, "herdr.log"))
+		t.Setenv("FAKE_LOCAL_AGENTS", `[{"name":"foc-herdr","kind":"claude","status":"idle","pane_id":"w2:p1"}]`)
+		msg, err := focusBead(cfg, newHerdr(), "foc-herdr", "", "")
+		if err != nil {
+			t.Fatalf("focusBead(existing herdr): %v", err)
+		}
+		if !strings.Contains(msg, "focused the agent already on foc-herdr") {
+			t.Fatalf("msg = %q, want focused the agent already on foc-herdr", msg)
+		}
+		if !hasLine(logLines(t, dir, "herdr"), "agent focus foc-herdr") {
+			t.Fatalf("herdr.log missing focus:\n%s", strings.Join(logLines(t, dir, "herdr"), "\n"))
+		}
+	})
+
+	t.Run("fresh non-pi role focuses new herdr pane", func(t *testing.T) {
+		_ = os.Remove(filepath.Join(dir, "herdr.log"))
+		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
+		t.Setenv("FAKE_BEAD", `[{"id":"foc-br","title":"Browser focus","status":"open","labels":["next","role:browser"]}]`)
+		msg, err := focusBead(cfg, newHerdr(), "foc-br", "", "")
+		if err != nil {
+			t.Fatalf("focusBead(browser): %v", err)
+		}
+		if !strings.Contains(msg, "started claude on foc-br") {
+			t.Fatalf("msg = %q, want started claude on foc-br", msg)
+		}
+		if !slices.ContainsFunc(logLines(t, dir, "herdr"), func(l string) bool { return strings.Contains(l, "--focus") }) {
+			t.Fatalf("expected --focus on herdr worktree/workspace create:\n%s", strings.Join(logLines(t, dir, "herdr"), "\n"))
+		}
+	})
+
+	t.Run("fresh implementer bead dispatches pi-rpc without failing on Focus: true", func(t *testing.T) {
+		_ = os.Remove(filepath.Join(dir, "herdr.log"))
+		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
+		t.Setenv("FAKE_BEAD", `[{"id":"foc-new","title":"Fresh native focus","status":"open","labels":["next"]}]`)
+		stopSentinel := errors.New("test-stop-before-supervisor")
+		prevStart := startRPCSupervisor
+		startRPCSupervisor = func(string) error { return stopSentinel }
+		t.Cleanup(func() { startRPCSupervisor = prevStart })
+
+		_, err := focusBead(cfg, newHerdr(), "foc-new", "", "")
+		if !errors.Is(err, stopSentinel) {
+			t.Fatalf("focusBead err = %v, want %v (must not fail on Focus: true)", err, stopSentinel)
+		}
+		if !rpcExists("foc-new") {
+			t.Fatalf("expected focusBead to create pi-rpc worker reservation for foc-new")
+		}
+	})
+}

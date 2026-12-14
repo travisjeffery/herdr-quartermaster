@@ -1155,6 +1155,7 @@ func (m *board) apply(x msg) []cmd {
 			cmds = append(cmds, m.tick()...)
 		} else if x.reloadAgents {
 			m.agentsAt = time.Time{}
+			m.nativeAt = time.Time{}
 			cmds = append(cmds, m.tick()...)
 		}
 		if x.gc {
@@ -1417,7 +1418,7 @@ func (m *board) listKey(k string) []cmd {
 		return m.healthAsk()
 	case "r":
 		m.status = "refreshing…"
-		m.agentsAt, m.localAt = time.Time{}, time.Time{}
+		m.agentsAt, m.localAt, m.nativeAt = time.Time{}, time.Time{}, time.Time{}
 		return append(m.tick(), m.loadBeads())
 	case "T":
 		m.view = viewGC
@@ -1948,10 +1949,11 @@ func (m *board) dispatchAsk(rows []boardRow, kind, role string, roleChosen bool)
 		}
 		if single {
 			id := rows[0].bead.ID
+			useRPC := m.cfg.implicitRPCBackend(kind, eff)
 			m.status = "starting " + id + "…"
 			return []cmd{func() msg {
-				text, err := m.env.dispatch(id, kind, dispatchRole, true)
-				return doneMsg{text: text, err: err, reload: true, quit: true}
+				text, err := m.env.dispatch(id, kind, dispatchRole, !useRPC)
+				return doneMsg{text: text, err: err, reload: true, reloadAgents: useRPC, quit: !useRPC}
 			}}
 		}
 		return m.bulkRun("started", rows, func(r boardRow) (string, error) {
@@ -2173,6 +2175,12 @@ func (m *board) confirmCreate(title, repo, role string) {
 			return nil
 		}
 		dispatchNow := k == "d"
+		useRPC := false
+		if dispatchNow {
+			if eff, err := m.cfg.resolveRole(role); err == nil {
+				useRPC = m.cfg.implicitRPCBackend("", eff)
+			}
+		}
 		m.status = "creating bead…"
 		return []cmd{func() msg {
 			id, err := m.env.create(title, repo, role)
@@ -2182,11 +2190,11 @@ func (m *board) confirmCreate(title, repo, role string) {
 			if !dispatchNow {
 				return doneMsg{text: "created " + id, reload: true}
 			}
-			text, derr := m.env.dispatch(id, "", role, true)
+			text, derr := m.env.dispatch(id, "", role, !useRPC)
 			if derr != nil {
 				return doneMsg{text: "created " + id, err: derr, reload: true}
 			}
-			return doneMsg{text: "created " + id + "; " + text, reload: true, quit: true}
+			return doneMsg{text: "created " + id + "; " + text, reload: true, reloadAgents: useRPC, quit: !useRPC}
 		}}
 	}}
 }
