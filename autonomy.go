@@ -39,6 +39,8 @@ const (
 	stopCap = 2
 	// leaseDefault is how long an 8 lasts without --for.
 	leaseDefault = 4 * time.Hour
+	// leaseDefaultL9 is the default time-boxed lease duration offered for level 9.
+	leaseDefaultL9 = 1 * time.Hour
 	// classHousekeeping is dispatch of an operator-selected bead (next or
 	// schedule:*), resume, close and resolve: the ticker auto-closes and
 	// auto-resolves a bead at this level or above.
@@ -47,6 +49,159 @@ const (
 	// (neither labelled next nor carrying a schedule:<name> label).
 	classUnselectedDispatch = 5
 )
+
+// AutonomyLevelSpec describes one level (0–9) of the autonomy impact ladder.
+// Worker briefs, CLI helpers, and the /desk Web UI all render from this single
+// authoritative source so level descriptions never drift.
+type AutonomyLevelSpec struct {
+	Level         int    `json:"level"`
+	ImpactClass   string `json:"impact_class"`
+	Title         string `json:"title"`
+	Summary       string `json:"summary"`
+	BriefText     string `json:"-"`
+	LeaseRequired bool   `json:"lease_required,omitempty"`
+	DefaultLease  string `json:"default_lease,omitempty"`
+}
+
+// autonomyWebLeaseOption pairs an operator-facing lease label with its bounded
+// duration for the /desk Web UI autonomy menu and POST /desk/autonomy.
+type autonomyWebLeaseOption struct {
+	Label    string
+	Duration time.Duration
+}
+
+var autonomyWebLeaseAllowlist = []autonomyWebLeaseOption{
+	{Label: "1h", Duration: 1 * time.Hour},
+	{Label: "4h", Duration: 4 * time.Hour},
+	{Label: "8h", Duration: 8 * time.Hour},
+}
+
+func autonomyWebLeaseLabels() []string {
+	out := make([]string, len(autonomyWebLeaseAllowlist))
+	for i, opt := range autonomyWebLeaseAllowlist {
+		out[i] = opt.Label
+	}
+	return out
+}
+
+func parseAutonomyWebLeaseDuration(raw string) (time.Duration, bool) {
+	clean := strings.TrimSpace(raw)
+	for _, opt := range autonomyWebLeaseAllowlist {
+		if opt.Label == clean {
+			return opt.Duration, true
+		}
+	}
+	return 0, false
+}
+
+func autonomyDefaultLeaseLabel(level int) string {
+	switch level {
+	case 8:
+		return "4h"
+	case 9:
+		return "1h"
+	default:
+		return ""
+	}
+}
+
+// autonomyLadder returns a fresh copy of the authoritative Levels 0–9 impact
+// ladder in ascending order.
+func autonomyLadder() []AutonomyLevelSpec {
+	return []AutonomyLevelSpec{
+		{
+			Level:       0,
+			ImpactClass: "C0",
+			Title:       "Read-only",
+			Summary:     "Inspect code, PRs, plans, and status without making edits.",
+			BriefText:   "read-only",
+		},
+		{
+			Level:       1,
+			ImpactClass: "C1",
+			Title:       "Worktree & scratch",
+			Summary:     "Edit files, build, test, and commit locally inside the task worktree.",
+			BriefText:   "your worktree and scratch",
+		},
+		{
+			Level:       2,
+			ImpactClass: "C2",
+			Title:       "Branch & PR",
+			Summary:     "Push branch, open or update own PR, reply on threads, and choose PR-scoped options.",
+			BriefText:   "your own branch and PR (pushing, PR updates, replies, a choice that only shapes your PR)",
+		},
+		{
+			Level:       3,
+			ImpactClass: "C3",
+			Title:       "Machine & task state",
+			Summary:     "Dispatch selected tasks, resume/close/resolve tasks, and install merged " + selfRepo + " PRs.",
+			BriefText:   "the user's machine and bead state (creating beads, closing, installing a merged " + selfRepo + " PR)",
+		},
+		{
+			Level:       4,
+			ImpactClass: "C4",
+			Title:       fmt.Sprintf("Main & spend <= $%d", spendLimit),
+			Summary:     fmt.Sprintf("Merge own approved green PRs (unless repo merge_class is higher) and spend up to %s.", spendLimitText),
+			BriefText:   "main: merging your own PR with the required review and checks green; spending up to " + spendLimitText,
+		},
+		{
+			Level:       5,
+			ImpactClass: "C5",
+			Title:       "Internal & dev targets",
+			Summary:     "Post internal team messages, dispatch unselected tasks, and apply to configured dev targets passing gate plan.",
+			BriefText:   "internal messages (team channels, others' PRs or issues), and configured dev targets (`[autonomy] dev`, when `prod` is set and does not match) that pass `gate plan`",
+		},
+		{
+			Level:       6,
+			ImpactClass: "C6",
+			Title:       "Non-prod infrastructure",
+			Summary:     "Apply or deploy to non-prod infrastructure (such as staging) that passes gate plan.",
+			BriefText:   "other non-prod infrastructure: an apply or deploy that passes `gate plan`",
+		},
+		{
+			Level:       7,
+			ImpactClass: "C7",
+			Title:       "Production (additive)",
+			Summary:     fmt.Sprintf("Additive/in-place prod applies passing gate plan with rollback, prod deploys, or spend over $%d / unestimated.", spendLimit),
+			BriefText:   "production, additive or in place: passes `gate plan`, change noted beforehand, rollback named; a prod deploy or the next rollout step once the last verified; spending more than " + spendLimitText + ", or an amount you can't estimate",
+		},
+		{
+			Level:         8,
+			ImpactClass:   "C8",
+			Title:         "Scoped delete & external",
+			Summary:       "Time-boxed lease: one prod delete/replace, stateful replace, secrets, external messages, or unreviewed merge.",
+			BriefText:     "one prod delete or replace, a stateful replace, force-pushing a shared branch, merging without the required review, reading or writing a secret, a message outside the team, approving a PR",
+			LeaseRequired: true,
+			DefaultLease:  autonomyDefaultLeaseLabel(8),
+		},
+		{
+			Level:         9,
+			ImpactClass:   "C9",
+			Title:         "Allow-all (time-boxed)",
+			Summary:       "Time-boxed lease: widespread/irreversible ops, classifier denials, settings changes, or unplaced impact.",
+			BriefText:     "widespread or irreversible, answering a classifier denial, loosening agent settings or hooks, raising your own level, anything whose impact you can't place",
+			LeaseRequired: true,
+			DefaultLease:  autonomyDefaultLeaseLabel(9),
+		},
+	}
+}
+
+func autonomyLevelSpec(level int) (AutonomyLevelSpec, bool) {
+	ladder := autonomyLadder()
+	if level < 0 || level >= len(ladder) {
+		return AutonomyLevelSpec{}, false
+	}
+	return ladder[level], true
+}
+
+func autonomyLadderBriefLine() string {
+	ladder := autonomyLadder()
+	parts := make([]string, len(ladder))
+	for i, spec := range ladder {
+		parts[i] = fmt.Sprintf("%d %s", spec.Level, spec.BriefText)
+	}
+	return "  " + strings.Join(parts, " · ") + "."
+}
 
 // AutonomyConfig is the [autonomy] table.
 type AutonomyConfig struct {
@@ -1025,7 +1180,7 @@ func dialBrief(id string) string {
 	}
 	return `
 Autonomy: this bead has a level from 0 to 9, and every step has an impact class by where its output lands. A step whose class is at most the level may go ahead without the user; anything above it stops for them. Classes:
-  0 read-only · 1 your worktree and scratch · 2 your own branch and PR (pushing, PR updates, replies, a choice that only shapes your PR) · 3 the user's machine and bead state (creating beads, closing, installing a merged ` + selfRepo + ` PR) · 4 main: merging your own PR with the required review and checks green; spending up to ` + spendLimitText + ` · 5 internal messages (team channels, others' PRs or issues), and configured dev targets (` + "`[autonomy] dev`" + `, when ` + "`prod`" + ` is set and does not match) that pass ` + "`gate plan`" + ` · 6 other non-prod infrastructure: an apply or deploy that passes ` + "`gate plan`" + ` · 7 production, additive or in place: passes ` + "`gate plan`" + `, change noted beforehand, rollback named; a prod deploy or the next rollout step once the last verified; spending more than ` + spendLimitText + `, or an amount you can't estimate · 8 one prod delete or replace, a stateful replace, force-pushing a shared branch, merging without the required review, reading or writing a secret, a message outside the team, approving a PR · 9 widespread or irreversible, answering a classifier denial, loosening agent settings or hooks, raising your own level, anything whose impact you can't place.
+` + autonomyLadderBriefLine() + `
 A step takes the highest class among its effects, including what it sets off (a trigger comment that runs an apply is the apply's class); a decision takes the class of what the chosen option does. Missing a precondition puts a step in the class given for that, or one class up.
 - Before your first push, run ` + check("--class 2") + `; if it fails, stop for the user before pushing.
 - Default to proceeding on your own recommendation whenever the dial allows it: before every step of class 3 or more, and every decision you would otherwise ask the user, run one check for the step's actual action/class: ` + check("--action A [--target T]") + ` (actions: merge, apply, deploy, rollout, install, close, post, spend, delete, secret, ...) or ` + check("--class N") + ` (add ` + "`--probe`" + ` when only inspecting your current level without counting toward the circuit breaker). If it passes, follow your recommendation automatically, record ` + "`quartermaster task note " + id + " \"AUTO: [worker L<level> C<class>] <what> — <evidence>\"`" + ` (naming the alternatives for a decision), and keep going instead of stopping at ` + "`needs_me`" + `. Calibration: read-only / ` + "`dry_run=true`" + ` checks that mutate no state are class 0–3 (or class 4 if runner spend is small), closing a 0-diff superseded PR and bead is class 3 (` + "`--action close`" + `), and targets matching ` + "`[autonomy] dev`" + ` (when ` + "`prod`" + ` is set and does not match) are class 5 — do not inflate them to class 6/7. For class 6 and up write that note before the step, with the change you expect, and a second one with the result. When the bead has an issue in Linear, comment there for a decision, an apply or a merge. If the check fails or the command is missing, stop for the user as the rules above say.
@@ -1046,6 +1201,7 @@ A step takes the highest class among its effects, including what it sets off (a 
 // grant: the notice only tells a running worker, which trusts it only as far
 // as `autonomy check` passes.
 const levelTag = "[quartermaster autonomy: level "
+const levelHoldSuffix = ", wait for answer]"
 
 // levelNotice tells bead id's worker its level is now n. It repeats the
 // brief's autonomy section, since a worker briefed before the dial lacks it.
@@ -1055,14 +1211,38 @@ func levelNotice(id string, n int, by string) string {
 		"If you are stopped at needs_me on a question not marked CRITICAL whose step's check now passes, set the bead back to in_progress, take your recommendation with an AUTO note, and carry on.\n"
 }
 
+// levelNoticeFor builds a mid-flight level-change notice. When holdNeedsMe is
+// true (used by human-gated /desk autonomy updates), the header carries an
+// explicit wait-for-answer marker honored by heldNotice across ticker outbox
+// passes and omits the needs_me self-resume sentence so an idle needs_me worker
+// is never woken directly until its wait is explicitly answered.
+func levelNoticeFor(id string, n int, by string, holdNeedsMe bool) string {
+	if !holdNeedsMe {
+		return levelNotice(id, n, by)
+	}
+	return fmt.Sprintf("%s%d, set by %s%s %s's autonomy level is %d now. Your `quartermaster autonomy check %s` calls use it from your next step, and a raise counts only as far as they pass.\n", levelTag, n, by, levelHoldSuffix, id, n, id) +
+		dialBrief(id)
+}
+
 // heldNotice says a queued notice must wait: one that lowers a worker whose
 // bead is at needs_me would read as the operator's answer and resume it, and its next
 // check fails anyway. One at the autonomous level goes through, so the worker
-// can take its recommendation.
+// can take its recommendation — unless the notice explicitly carries the
+// wait-for-answer marker (levelHoldSuffix), which always stays held while the
+// bead is at needs_me.
 func heldNotice(text string, needsMe bool) bool {
+	if !needsMe {
+		return false
+	}
+	firstLine, _, _ := strings.Cut(text, "\n")
+	if strings.HasPrefix(firstLine, levelTag) {
+		if header, _, ok := strings.Cut(firstLine, "]"); ok && strings.HasSuffix(header+"]", levelHoldSuffix) {
+			return true
+		}
+	}
 	var n int
 	_, err := fmt.Sscanf(strings.TrimPrefix(text, levelTag), "%d", &n)
-	return needsMe && (!strings.HasPrefix(text, levelTag) || err != nil || n < levelAutonomous)
+	return !strings.HasPrefix(text, levelTag) || err != nil || n < levelAutonomous
 }
 
 // leaseFor is how long level n lasts: 8 for --for or 4h, 9 only with --for;
@@ -1155,6 +1335,9 @@ type autonomyEnv struct {
 	// clock metadata lines on worker notices.
 	cfg *Config
 	now func() time.Time
+	// holdNeedsMeNotice, when true, always queues worker notices while a bead
+	// is at needs_me rather than directly prompting an idle waiting worker.
+	holdNeedsMeNotice bool
 }
 
 func liveAutonomyEnv(cfg Config, h Herdr) autonomyEnv {
@@ -1203,6 +1386,16 @@ func agentOn(cfg Config, h Herdr) func(host, name string) (*Agent, error) {
 // tells the worker now if it is idle, else queues the notice for the ticker
 // to deliver once it is. by is who set it.
 func setLevel(cfg Config, env autonomyEnv, id string, n int, d time.Duration, by string, now time.Time) (string, error) {
+	return setLevelVia(cfg, env, id, n, d, by, "", now)
+}
+
+// setLevelVia is setLevel with an optional identity/transport provenance suffix
+// (for example "tap (device iphone181)" or passkey evidence) recorded on both
+// the bead audit note and the autonomy journal entry.
+func setLevelVia(cfg Config, env autonomyEnv, id string, n int, d time.Duration, by, via string, now time.Time) (string, error) {
+	if strings.TrimSpace(id) == "" {
+		return "", errors.New("task ID is required")
+	}
 	b, err := env.show(id)
 	if err != nil {
 		return "", err
@@ -1250,6 +1443,9 @@ func setLevel(cfg Config, env autonomyEnv, id string, n int, d time.Duration, by
 	if d > 0 {
 		text += " until " + now.Add(d).UTC().Format(time.RFC3339)
 	}
+	if v := strings.TrimSpace(via); v != "" {
+		text += " via " + v
+	}
 	if err := env.note(id, text); err != nil {
 		return "", err
 	}
@@ -1261,7 +1457,7 @@ func setLevel(cfg Config, env autonomyEnv, id string, n int, d time.Duration, by
 	if why != "" {
 		out += " (capped by " + why + ")"
 	}
-	notice := attachWorkerClocksHeader(levelNotice(id, lvl, by), cfg, s, b, now)
+	notice := attachWorkerClocksHeader(levelNoticeFor(id, lvl, by, env.holdNeedsMeNotice), cfg, s, b, now)
 	told, err := tellWorker(env, b, notice)
 	return out + "; " + told, err
 }
@@ -1379,15 +1575,21 @@ func tellWorker(env autonomyEnv, b Bead, notice string) (string, error) {
 		return "no worker yet; its brief will carry it", nil
 	}
 	notice = enrichWorkerNotice(env, b, notice)
-	a, err := env.agent(host, name)
-	if err != nil {
-		return "", fmt.Errorf("find the worker%s: %w", onHost(host), err)
+	var (
+		a   *Agent
+		err error
+	)
+	if env.agent != nil {
+		a, err = env.agent(host, name)
+		if err != nil {
+			return "", fmt.Errorf("find the worker%s: %w", onHost(host), err)
+		}
 	}
-	held := heldNotice(notice, b.Status == StatusNeedsMe)
+	held := (b.Status == StatusNeedsMe && env.holdNeedsMeNotice) || heldNotice(notice, b.Status == StatusNeedsMe)
 	// A worker in bypass hears of a level change only after the ticker has
 	// relaunched it, if the change calls for that (D8).
 	bypass := a != nil && env.bypassed != nil && env.bypassed(host, *a)
-	if a != nil && agentReady(a) && !held && !bypass {
+	if a != nil && env.prompt != nil && agentReady(a) && !held && !bypass {
 		if err := env.prompt(host, *a, notice); err != nil {
 			return "", fmt.Errorf("tell %s: %w", name, err)
 		}

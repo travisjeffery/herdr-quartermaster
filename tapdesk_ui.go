@@ -31,6 +31,9 @@ var tapInboxEmbeddedKeybindsJS string
 //go:embed web/inbox/filters.js
 var tapInboxEmbeddedFiltersJS string
 
+//go:embed web/inbox/autonomy_menu.js
+var tapInboxEmbeddedAutonomyMenuJS string
+
 //go:embed web/inbox/desk.js
 var tapInboxEmbeddedJS string
 
@@ -62,7 +65,7 @@ func tapInboxInlineCSS() template.CSS {
 }
 
 func tapInboxInlineJS() template.JS {
-	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedKeybindsJS + "\n" + tapInboxEmbeddedFiltersJS + "\n" + tapInboxEmbeddedJS + "\n" + tapWebAuthnEmbeddedJS)
+	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedKeybindsJS + "\n" + tapInboxEmbeddedFiltersJS + "\n" + tapInboxEmbeddedAutonomyMenuJS + "\n" + tapInboxEmbeddedJS + "\n" + tapWebAuthnEmbeddedJS)
 }
 
 func (s *tapServer) handleInboxManifest(w http.ResponseWriter, r *http.Request) {
@@ -192,6 +195,7 @@ type inboxFleetThread struct {
 	OpenAge       string                `json:"open_age,omitempty"`
 	UpdatedAt     time.Time             `json:"updated_at,omitempty"`
 	Level         string                `json:"level,omitempty"`
+	Autonomy      *inboxTaskAutonomy    `json:"autonomy,omitempty"`
 	AgentKind     string                `json:"agent_kind,omitempty"`
 	AgentStatus   string                `json:"agent_status,omitempty"`
 	PRNumber      int                   `json:"pr_number,omitempty"`
@@ -221,6 +225,7 @@ type inboxInProgressItem struct {
 	OpenAge       string                `json:"open_age,omitempty"`
 	UpdatedAt     time.Time             `json:"updated_at,omitempty"`
 	Level         string                `json:"level,omitempty"`
+	Autonomy      *inboxTaskAutonomy    `json:"autonomy,omitempty"`
 	AgentKind     string                `json:"agent_kind,omitempty"`
 	AgentStatus   string                `json:"agent_status,omitempty"`
 	PRNumber      int                   `json:"pr_number,omitempty"`

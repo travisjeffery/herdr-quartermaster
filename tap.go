@@ -658,6 +658,7 @@ type tapServer struct {
 	fullCfg            Config
 	env                promptEnv
 	inbox              *tapInboxEnv
+	autonomy           *tapAutonomyEnv
 	deskDial           func() (*DeskDaemonClient, bool)
 	base               string // "http(s)://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
 	boundIP            net.IP
@@ -775,6 +776,8 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/desk/rotate", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskRotate)))
 	mux.HandleFunc("/desk/ack", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAck)))
 	mux.HandleFunc("/desk/reconcile", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskReconcile)))
+	mux.HandleFunc("/desk/autonomy", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAutonomy)))
+	mux.HandleFunc("/desk/autonomy/assertion/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAutonomyAssertionOptions)))
 	mux.HandleFunc("/desk/plan", tapDenyFraming(s.handleInboxPlan))
 	mux.HandleFunc("/desk/plan/", tapDenyFraming(s.handleInboxPlan))
 	mux.HandleFunc("/desk/distill", tapDenyFraming(s.handleInboxDistill))

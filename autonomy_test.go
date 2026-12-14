@@ -1572,3 +1572,137 @@ func TestTellWorkerAndSetLevelClocksHeader(t *testing.T) {
 		t.Fatalf("quiet bare tellWorker should remain untouched, got %q", quietDelivered)
 	}
 }
+
+func TestAutonomyLadderAndWebLeaseCatalog(t *testing.T) {
+	ladder := autonomyLadder()
+	if len(ladder) != 10 {
+		t.Fatalf("autonomyLadder len = %d, want 10", len(ladder))
+	}
+	briefText := dialBrief("task-1")
+	for i, spec := range ladder {
+		if spec.Level != i {
+			t.Errorf("ladder[%d].Level = %d", i, spec.Level)
+		}
+		if spec.ImpactClass != fmt.Sprintf("C%d", i) {
+			t.Errorf("ladder[%d].ImpactClass = %q, want C%d", i, spec.ImpactClass, i)
+		}
+		if strings.TrimSpace(spec.Title) == "" || strings.TrimSpace(spec.Summary) == "" || strings.TrimSpace(spec.BriefText) == "" {
+			t.Errorf("ladder[%d] has empty fields: %+v", i, spec)
+		}
+		wantClause := fmt.Sprintf("%d %s", i, spec.BriefText)
+		if !strings.Contains(briefText, wantClause) {
+			t.Errorf("dialBrief missing authoritative ladder clause %q", wantClause)
+		}
+		got, ok := autonomyLevelSpec(i)
+		if !ok || got != spec {
+			t.Errorf("autonomyLevelSpec(%d) = %+v, %v", i, got, ok)
+		}
+		wantLease := i >= 8
+		if spec.LeaseRequired != wantLease {
+			t.Errorf("ladder[%d].LeaseRequired = %v, want %v", i, spec.LeaseRequired, wantLease)
+		}
+	}
+	if _, ok := autonomyLevelSpec(-1); ok {
+		t.Error("autonomyLevelSpec(-1) unexpectedly succeeded")
+	}
+	if _, ok := autonomyLevelSpec(10); ok {
+		t.Error("autonomyLevelSpec(10) unexpectedly succeeded")
+	}
+	if ladder[8].DefaultLease != "4h" || ladder[9].DefaultLease != "1h" {
+		t.Errorf("default leases = L8:%q L9:%q, want 4h and 1h", ladder[8].DefaultLease, ladder[9].DefaultLease)
+	}
+	if got := autonomyWebLeaseLabels(); !slices.Equal(got, []string{"1h", "4h", "8h"}) {
+		t.Errorf("autonomyWebLeaseLabels = %v", got)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+		ok   bool
+	}{
+		{"1h", time.Hour, true},
+		{"4h", 4 * time.Hour, true},
+		{"8h", 8 * time.Hour, true},
+		{"", 0, false},
+		{"2h", 0, false},
+		{"24h", 0, false},
+		{"-1h", 0, false},
+		{"60m", 0, false},
+	} {
+		d, ok := parseAutonomyWebLeaseDuration(tc.raw)
+		if ok != tc.ok || d != tc.want {
+			t.Errorf("parseAutonomyWebLeaseDuration(%q) = %v, %v; want %v, %v", tc.raw, d, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestSetLevelViaAndHoldNeedsMeNotice(t *testing.T) {
+	dir := fakeTools(t)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// Persisted hold marker keeps L7/L8/L9 held across heldNotice / deliverOutbox
+	// while needs_me is true, and releases once needs_me clears.
+	for _, lvl := range []int{7, 8, 9} {
+		heldText := levelNoticeFor("task-nm", lvl, "human", true)
+		if !heldNotice(heldText, true) {
+			t.Errorf("levelNoticeFor(L%d, hold=true) must be held while needs_me=true", lvl)
+		}
+		if heldNotice(heldText, false) {
+			t.Errorf("levelNoticeFor(L%d, hold=true) must release once needs_me=false", lvl)
+		}
+		if strings.Contains(heldText, "If you are stopped at needs_me") {
+			t.Errorf("levelNoticeFor(L%d, hold=true) must omit needs_me self-resume prompt", lvl)
+		}
+		// Normal CLI notices keep legacy L7+ release behavior unchanged.
+		if heldNotice(levelNoticeFor("task-nm", lvl, "human", false), true) {
+			t.Errorf("levelNoticeFor(L%d, hold=false) should preserve legacy L7+ release", lvl)
+		}
+	}
+
+	f := &fakeAutonomy{
+		bead:  Bead{ID: "task-nm", Status: StatusNeedsMe, Labels: []string{"autonomy:4"}},
+		agent: &Agent{Name: "task-nm", PaneID: "w1:p1", Status: "idle"},
+	}
+	env := f.env()
+	env.holdNeedsMeNotice = true
+	msg, err := setLevelVia(defaultConfig(), env, "task-nm", 8, 4*time.Hour, "human", "tap (device iphone181)", now)
+	if err != nil {
+		t.Fatalf("setLevelVia: %v", err)
+	}
+	if !strings.Contains(msg, "queued until it is answered") {
+		t.Fatalf("expected held needs_me notice, got %q", msg)
+	}
+	if slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "prompt ") }) {
+		t.Fatalf("holdNeedsMeNotice should never directly prompt an idle needs_me worker: %q", f.calls)
+	}
+	queued := queuedNotice(t, localHost, "task-nm")
+	if !heldNotice(queued, true) {
+		t.Fatalf("queued L8 notice must remain held on ticker outbox pass while needs_me: %q", queued)
+	}
+
+	// Simulate ticker deliverOutbox while task-nm is STILL needs_me -> zero delivery, zero prompt!
+	agents := map[string]Agent{
+		"task-nm": {Name: "task-nm", PaneID: "w1:p1", Status: "idle"},
+	}
+	if sent := deliverOutbox(hostsConfig(), newHerdr(), agents, map[string]bool{"task-nm": true}, nil); len(sent) != 0 {
+		t.Fatalf("deliverOutbox woke idle needs_me worker on held L8 notice: sent=%v", sent)
+	}
+	if hasLine(logLines(t, dir, "herdr"), "agent prompt") {
+		t.Fatalf("herdr should not be called while needs_me notice is held: %q", logLines(t, dir, "herdr"))
+	}
+
+	// Once task-nm is answered (needs_me=false), deliverOutbox delivers cleanly.
+	if sent := deliverOutbox(hostsConfig(), newHerdr(), agents, map[string]bool{"task-nm": false}, nil); !slices.Equal(sent, []string{"task-nm"}) {
+		t.Fatalf("deliverOutbox after needs_me cleared = %v, want [task-nm]", sent)
+	}
+	if !hasLine(logLines(t, dir, "herdr"), "agent prompt w1:p1 "+levelTag+"8") {
+		t.Fatalf("expected held L8 notice delivery after needs_me cleared, got %q", logLines(t, dir, "herdr"))
+	}
+
+	wantNote := "note task-nm autonomy level 8 set by human until 2026-06-15T16:00:00Z via tap (device iphone181)"
+	if !slices.Contains(f.calls, wantNote) {
+		t.Fatalf("audit note mismatch; got %q, want %q", f.calls, wantNote)
+	}
+	if _, err := setLevelVia(defaultConfig(), env, "", 5, 0, "human", "tap", now); err == nil {
+		t.Fatal("expected empty task ID to fail closed")
+	}
+}
