@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const deskDaemonUsage = "start|stop|status|rotate|snapshot|events|submit|wake|ack|inputs|reconcile"
+const deskDaemonUsage = "start|stop|status|install|uninstall|rotate|snapshot|events|submit|wake|ack|inputs|reconcile"
 
 func init() {
 	registerSubcommand(cmdParentDesk, registeredCommand{
@@ -38,6 +38,10 @@ func deskDaemonCmd(env commandEnv, args []string) error {
 		return deskDaemonStopCmd(env, rest)
 	case "status":
 		return deskDaemonStatusCmd(env, rest)
+	case "install":
+		return deskDaemonInstallCmd(env, rest)
+	case "uninstall":
+		return deskDaemonUninstallCmd(env, rest)
 	case "rotate":
 		return deskDaemonRotateCmd(env, rest)
 	case "snapshot":
