@@ -320,10 +320,119 @@ func deskAttachThinkingSummary(seg deskAttachSegment) string {
 	return summary
 }
 
+func deskAttachIsToolCallLine(line string) bool {
+	trimmed := strings.TrimSpace(rpcViewRedact(line))
+	if !strings.HasPrefix(trimmed, "[tool call: ") || !strings.HasSuffix(trimmed, "]") {
+		return false
+	}
+	inner := trimmed[len("[tool call: ") : len(trimmed)-1]
+	return !strings.ContainsAny(inner, "[]")
+}
+
+func deskAttachTrimBlankLines(lines []string) []string {
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func deskAttachFenceMarker(line string) (ch byte, count int, rest string, ok bool) {
+	line = strings.TrimSuffix(line, "\r")
+	spaces := 0
+	for spaces < len(line) && line[spaces] == ' ' && spaces < 3 {
+		spaces++
+	}
+	s := line[spaces:]
+	if len(s) < 3 || (s[0] != '`' && s[0] != '~') {
+		return 0, 0, "", false
+	}
+	ch = s[0]
+	for count < len(s) && s[count] == ch {
+		count++
+	}
+	if count < 3 {
+		return 0, 0, "", false
+	}
+	return ch, count, s[count:], true
+}
+
+func deskAttachIsFenceOpen(line string) (ch byte, count int, ok bool) {
+	ch, count, rest, ok := deskAttachFenceMarker(line)
+	if !ok || (ch == '`' && strings.ContainsRune(rest, '`')) {
+		return 0, 0, false
+	}
+	return ch, count, true
+}
+
+func deskAttachIsFenceClose(line string, fenceChar byte, fenceLen int) bool {
+	ch, count, rest, ok := deskAttachFenceMarker(line)
+	return ok && ch == fenceChar && count >= fenceLen && strings.Trim(rest, " \t") == ""
+}
+
+// deskAttachStripToolCallLines removes standalone daemon-synthesized
+// `[tool call: <name>]` lines (outside fenced code blocks) for responses-only
+// rendering without mutating stored segment text.
+func deskAttachStripToolCallLines(text string) string {
+	if !strings.Contains(text, "[tool call: ") {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	kept := make([]string, 0, len(lines))
+	var fenceChar byte
+	fenceLen := 0
+	removedAny := false
+	prevRemoved := false
+	for _, line := range lines {
+		if fenceChar != 0 {
+			if deskAttachIsFenceClose(line, fenceChar, fenceLen) {
+				fenceChar = 0
+				fenceLen = 0
+			}
+			kept = append(kept, line)
+			prevRemoved = false
+			continue
+		}
+		if ch, count, ok := deskAttachIsFenceOpen(line); ok {
+			fenceChar = ch
+			fenceLen = count
+			kept = append(kept, line)
+			prevRemoved = false
+			continue
+		}
+		if deskAttachIsToolCallLine(line) {
+			removedAny = true
+			prevRemoved = true
+			continue
+		}
+		if prevRemoved && strings.TrimSpace(line) == "" && len(kept) > 0 && strings.TrimSpace(kept[len(kept)-1]) == "" {
+			continue
+		}
+		kept = append(kept, line)
+		prevRemoved = false
+	}
+	if !removedAny {
+		return text
+	}
+	return strings.Join(deskAttachTrimBlankLines(kept), "\n")
+}
+
+func deskAttachVisibleResponseText(raw string) (string, bool) {
+	filtered := deskAttachStripToolCallLines(raw)
+	if strings.TrimSpace(rpcViewRedact(filtered)) == "" {
+		return "", false
+	}
+	return filtered, true
+}
+
 func deskAttachTurnHasVisibleText(it *deskAttachItem) bool {
 	for _, seg := range it.Segments {
-		if seg.Kind == deskAttachSegText && strings.TrimSpace(seg.Text) != "" {
-			return true
+		if seg.Kind == deskAttachSegText {
+			if _, ok := deskAttachVisibleResponseText(seg.Text); ok {
+				return true
+			}
 		}
 	}
 	return false
@@ -374,10 +483,16 @@ func (m *deskAttachModel) renderAssistantSegment(seg deskAttachSegment, addRow f
 		return true
 
 	case deskAttachSegText:
-		if seg.Text == "" || (m.responsesOnly && strings.TrimSpace(seg.Text) == "") {
+		txt := seg.Text
+		if m.responsesOnly {
+			var ok bool
+			txt, ok = deskAttachVisibleResponseText(txt)
+			if !ok {
+				return false
+			}
+		} else if txt == "" {
 			return false
 		}
-		txt := seg.Text
 		if seg.Streaming {
 			txt += "▍"
 		}
@@ -506,11 +621,11 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 			if it.Overflow > 0 {
 				addRow(ansiDim, fmt.Sprintf("    … and %d more; inspect current desk view", it.Overflow))
 			}
-			rows = append(rows, deskAttachStyleLine("", "", w))
+			appendBlank()
 
 		case deskAttachItemAck:
 			addRow(ansiGreen+ansiDim, rpcViewOneLine(fmt.Sprintf("%s  ack  %s", ts, firstNonEmpty(it.Notice, "acknowledged"))))
-			rows = append(rows, deskAttachStyleLine("", "", w))
+			appendBlank()
 
 		case deskAttachItemRotated:
 			label := "context rotated"
@@ -521,7 +636,7 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 				label += " (" + it.Reason + ")"
 			}
 			addRow(ansiCyan+ansiBold, rpcViewOneLine("─── "+label+" ───"))
-			rows = append(rows, deskAttachStyleLine("", "", w))
+			appendBlank()
 
 		case deskAttachItemNotice:
 			prefix := "notice"
@@ -543,7 +658,7 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 				addRow(nStyle, rpcViewOneLine(head))
 				addWrapped(nStyle, "    ", it.Notice)
 			}
-			rows = append(rows, deskAttachStyleLine("", "", w))
+			appendBlank()
 		}
 	}
 	return rows

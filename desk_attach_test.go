@@ -3237,3 +3237,266 @@ func TestDeskAttachFDLoopResponsesOnlyToggle(t *testing.T) {
 		t.Fatalf("daemon affected by detach: before=%+v after=%+v err=%v", before, after, err)
 	}
 }
+
+func TestDeskAttachStripToolCallLines(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		in          string
+		wantText    string
+		wantVisible bool
+	}{
+		{
+			name:        "single_tool_call",
+			in:          "[tool call: codemode]",
+			wantText:    "",
+			wantVisible: false,
+		},
+		{
+			name:        "multiple_tool_calls",
+			in:          "[tool call: read]\n[tool call: bash]",
+			wantText:    "",
+			wantVisible: false,
+		},
+		{
+			name:        "empty_tool_name",
+			in:          "[tool call: ]",
+			wantText:    "",
+			wantVisible: false,
+		},
+		{
+			name:        "preamble_plus_tool_call",
+			in:          "Checking...\n[tool call: codemode]",
+			wantText:    "Checking...",
+			wantVisible: true,
+		},
+		{
+			name:        "preamble_blank_plus_multiple_tools",
+			in:          "Checking...\n\n[tool call: read]\n[tool call: bash]",
+			wantText:    "Checking...",
+			wantVisible: true,
+		},
+		{
+			name:        "leading_tool_call_plus_response",
+			in:          "[tool call: read]\n\nDone.",
+			wantText:    "Done.",
+			wantVisible: true,
+		},
+		{
+			name:        "surrounding_prose_collapses_extra_blank",
+			in:          "Step 1.\n\n[tool call: bash]\n\nStep 2.",
+			wantText:    "Step 1.\n\nStep 2.",
+			wantVisible: true,
+		},
+		{
+			name:        "fenced_backtick_preserved_outside_stripped",
+			in:          "Example:\n```text\n[tool call: codemode]\n```\n[tool call: bash]",
+			wantText:    "Example:\n```text\n[tool call: codemode]\n```",
+			wantVisible: true,
+		},
+		{
+			name:        "fenced_tilde_preserved",
+			in:          "~~~text\n[tool call: codemode]\n~~~",
+			wantText:    "~~~text\n[tool call: codemode]\n~~~",
+			wantVisible: true,
+		},
+		{
+			name:        "four_backtick_outer_fence_preserved",
+			in:          "````md\n```\n[tool call: codemode]\n```\n````\n[tool call: read]",
+			wantText:    "````md\n```\n[tool call: codemode]\n```\n````",
+			wantVisible: true,
+		},
+		{
+			name:        "inline_triple_backtick_does_not_open_fence",
+			in:          "```inline```\n[tool call: codemode]",
+			wantText:    "```inline```",
+			wantVisible: true,
+		},
+		{
+			name:        "inline_prose_not_stripped",
+			in:          "See [tool call: codemode] for details.\n[tool call: a] and [b]",
+			wantText:    "See [tool call: codemode] for details.\n[tool call: a] and [b]",
+			wantVisible: true,
+		},
+		{
+			name:        "control_and_zero_width_only_hidden",
+			in:          "\x00\x07\x1b\u200b",
+			wantText:    "",
+			wantVisible: false,
+		},
+		{
+			name:        "control_wrapped_tool_call_hidden",
+			in:          "\x07[tool call: codemode]\u200b",
+			wantText:    "",
+			wantVisible: false,
+		},
+		{
+			name:        "plain_response_unchanged",
+			in:          "Line 1\n\n\nLine 2",
+			wantText:    "Line 1\n\n\nLine 2",
+			wantVisible: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, visible := deskAttachVisibleResponseText(tc.in)
+			if visible != tc.wantVisible || got != tc.wantText {
+				t.Fatalf("deskAttachVisibleResponseText(%q) = (%q, %v), want (%q, %v)", tc.in, got, visible, tc.wantText, tc.wantVisible)
+			}
+		})
+	}
+}
+
+func TestDeskAttachResponsesOnlySynthesizedToolCallLines(t *testing.T) {
+	m := newDeskAttachModel("tty-ro-toolcall", false)
+	if !m.ResponsesOnly() {
+		t.Fatal("model should start in responses-only mode")
+	}
+	now := time.Date(2026, 12, 14, 15, 45, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	m.ApplySnapshot(DeskDaemonSnapshot{
+		StreamID: "dstream-tc",
+		BaseSeq:  1,
+		LastSeq:  1,
+		Status: DeskDaemonStatus{
+			Alive:     true,
+			Phase:     deskDaemonPhaseIdle,
+			SessionID: "sess-tc",
+			StreamID:  "dstream-tc",
+		},
+		Events: []DeskUIEvent{
+			{Seq: 1, StreamID: "dstream-tc", At: now, Kind: DeskUIEventDaemonNotice, Reason: "started", Notice: "daemon ready"},
+		},
+	})
+	m.ApplyConnState(deskAttachConnLive, "")
+
+	seq := int64(2)
+	emit := func(ev DeskUIEvent) {
+		ev.Seq = seq
+		ev.StreamID = "dstream-tc"
+		ev.At = now.Add(time.Duration(seq) * time.Second)
+		seq++
+		if m.ApplyLiveEvent(ev) {
+			t.Fatalf("unexpected stream reset on seq %d", ev.Seq)
+		}
+	}
+
+	// 1. Live streaming turn where daemon message_end emits `[tool call: codemode]`
+	//    before tool execution completes: must stay hidden and keep `working…` visible.
+	emit(DeskUIEvent{Kind: DeskUIEventInputAdmitted, InputID: "in-1", ClientID: "tty-ro-toolcall", InputState: DeskInputAdmitted, Text: "inspect cluster"})
+	emit(DeskUIEvent{Kind: DeskUIEventTurnStart, TurnID: "turn-live", InputID: "in-1", Provider: "prov", Model: "live-model"})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantThinkingDelta, TurnID: "turn-live", Delta: "planning codemode call"})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantMessage, TurnID: "turn-live", Text: "[tool call: codemode]", Provider: "prov", Model: "live-model"})
+	emit(DeskUIEvent{Kind: DeskUIEventToolStart, TurnID: "turn-live", ToolCallID: "tc-1", ToolName: "codemode", ToolSummary: "running script"})
+
+	streamingView := stripDeskAttachANSI(m.Render(110, 32, now))
+	if !strings.Contains(streamingView, "working…") {
+		t.Fatalf("daemon [tool call: codemode] prematurely dismissed working…:\n%s", streamingView)
+	}
+	for _, hidden := range []string{"[tool call: codemode]", "planning codemode call", "tool codemode"} {
+		if strings.Contains(streamingView, hidden) {
+			t.Fatalf("responses-only leaked %q during streaming tool turn:\n%s", hidden, streamingView)
+		}
+	}
+
+	// Tool completes and real assistant response arrives -> replaces `working…`.
+	emit(DeskUIEvent{Kind: DeskUIEventToolEnd, TurnID: "turn-live", ToolCallID: "tc-1", ToolName: "codemode", ToolSummary: "done"})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantTextDelta, TurnID: "turn-live", Delta: "Cluster is healthy."})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantMessage, TurnID: "turn-live", Text: "Cluster is healthy.", Provider: "prov", Model: "live-model"})
+	emit(DeskUIEvent{Kind: DeskUIEventTurnEnd, TurnID: "turn-live", InputID: "in-1"})
+	emit(DeskUIEvent{Kind: DeskUIEventInputState, InputID: "in-1", InputState: DeskInputCompleted})
+
+	// 2. Settled tool-only turn with multi-line synthesized `[tool call: ...]` message_end.
+	emit(DeskUIEvent{Kind: DeskUIEventTurnStart, TurnID: "turn-settled-tools", Provider: "prov", Model: "daemon-tool-only"})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantMessage, TurnID: "turn-settled-tools", Text: "[tool call: read]\n[tool call: bash]", Provider: "prov", Model: "daemon-tool-only"})
+	emit(DeskUIEvent{Kind: DeskUIEventToolEnd, TurnID: "turn-settled-tools", ToolCallID: "tc-2", ToolName: "read", ToolSummary: "a.go"})
+	emit(DeskUIEvent{Kind: DeskUIEventToolEnd, TurnID: "turn-settled-tools", ToolCallID: "tc-3", ToolName: "bash", ToolSummary: "go test"})
+	emit(DeskUIEvent{Kind: DeskUIEventTurnEnd, TurnID: "turn-settled-tools"})
+
+	// 3. Settled mixed turn: preamble prose + `[tool call: codemode]`.
+	emit(DeskUIEvent{Kind: DeskUIEventTurnStart, TurnID: "turn-mixed", Provider: "prov", Model: "mixed-model"})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantMessage, TurnID: "turn-mixed", Text: "Checking...\n[tool call: codemode]", Provider: "prov", Model: "mixed-model"})
+	emit(DeskUIEvent{Kind: DeskUIEventToolEnd, TurnID: "turn-mixed", ToolCallID: "tc-4", ToolName: "codemode", ToolSummary: "checked"})
+	emit(DeskUIEvent{Kind: DeskUIEventTurnEnd, TurnID: "turn-mixed"})
+
+	// 4. Settled turn with fenced code block containing `[tool call: example]` plus real outside `[tool call: real_tool]`.
+	emit(DeskUIEvent{Kind: DeskUIEventTurnStart, TurnID: "turn-fenced", Provider: "prov", Model: "fenced-model"})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantMessage, TurnID: "turn-fenced", Text: "Literal example:\n```text\n[tool call: example]\n```\n[tool call: real_tool]", Provider: "prov", Model: "fenced-model"})
+	emit(DeskUIEvent{Kind: DeskUIEventTurnEnd, TurnID: "turn-fenced"})
+
+	// 5. Streaming then settled control/zero-width-only text segment -> keeps working… while streaming, omitted once settled.
+	emit(DeskUIEvent{Kind: DeskUIEventTurnStart, TurnID: "turn-ctrl-only", Provider: "prov", Model: "ctrl-only-model"})
+	emit(DeskUIEvent{Kind: DeskUIEventAssistantMessage, TurnID: "turn-ctrl-only", Text: "\x00\x07\x1b\u200b", Provider: "prov", Model: "ctrl-only-model"})
+	ctrlStreamView := stripDeskAttachANSI(m.Render(120, 60, now))
+	if !strings.Contains(ctrlStreamView, "working…") {
+		t.Fatalf("control-only streaming turn dismissed working…:\n%s", ctrlStreamView)
+	}
+	emit(DeskUIEvent{Kind: DeskUIEventTurnEnd, TurnID: "turn-ctrl-only"})
+
+	settledView := stripDeskAttachANSI(m.Render(120, 60, now))
+	for _, want := range []string{
+		"Cluster is healthy.",
+		"prov/mixed-model",
+		"Checking...",
+		"Literal example:",
+		"[tool call: example]",
+	} {
+		if !strings.Contains(settledView, want) {
+			t.Fatalf("responses-only settled frame missing %q:\n%s", want, settledView)
+		}
+	}
+	for _, hidden := range []string{
+		"[tool call: codemode]",
+		"[tool call: read]",
+		"[tool call: bash]",
+		"[tool call: real_tool]",
+		"daemon-tool-only",
+		"ctrl-only-model",
+		"working…",
+		"tool codemode",
+		"tool read",
+		"tool bash",
+	} {
+		if strings.Contains(settledView, hidden) {
+			t.Fatalf("responses-only settled frame leaked %q:\n%s", hidden, settledView)
+		}
+	}
+
+	// Verify raw seg.Text values were NEVER mutated in memory.
+	if got := m.turnsByID["turn-settled-tools"].Segments[0].Text; got != "[tool call: read]\n[tool call: bash]" {
+		t.Fatalf("turn-settled-tools seg.Text mutated to %q", got)
+	}
+	if got := m.turnsByID["turn-mixed"].Segments[0].Text; got != "Checking...\n[tool call: codemode]" {
+		t.Fatalf("turn-mixed seg.Text mutated to %q", got)
+	}
+
+	// 6. Toggling back to full activity (Ctrl-O) restores all synthesized lines, tool-only turns, and tool rows immediately.
+	m.HandleKey("\x0f")
+	if m.ResponsesOnly() {
+		t.Fatal("Ctrl-O did not reveal full activity")
+	}
+	fullView := stripDeskAttachANSI(m.Render(120, 90, now))
+	for _, want := range []string{
+		"[tool call: codemode]",
+		"[tool call: read]",
+		"[tool call: bash]",
+		"[tool call: real_tool]",
+		"prov/daemon-tool-only",
+		"✓ tool codemode (done)",
+		"✓ tool read (done)",
+		"✓ tool bash (done)",
+		"▸ thinking",
+	} {
+		if !strings.Contains(fullView, want) {
+			t.Fatalf("full-activity restored frame missing %q:\n%s", want, fullView)
+		}
+	}
+
+	// Toggling back to responses-only hides them again cleanly.
+	m.HandleKey("\x0f")
+	reHidden := stripDeskAttachANSI(m.Render(120, 60, now))
+	for _, hidden := range []string{"[tool call: codemode]", "[tool call: read]", "[tool call: real_tool]", "daemon-tool-only"} {
+		if strings.Contains(reHidden, hidden) {
+			t.Fatalf("re-enabled responses-only leaked %q:\n%s", hidden, reHidden)
+		}
+	}
+}
