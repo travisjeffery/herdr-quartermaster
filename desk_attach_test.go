@@ -1563,3 +1563,860 @@ func TestDeskAttachConsecutivePreReadyResetBackoff(t *testing.T) {
 		t.Fatalf("consecutive pre-ready reset attempts in 150ms = %d, want bounded [2..6]", got)
 	}
 }
+
+func attachSeedScrollableTimeline(m *deskAttachModel, count int) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	for i := 1; i <= count; i++ {
+		m.ApplyLiveEvent(DeskUIEvent{
+			Seq:      int64(i),
+			StreamID: "s-scroll",
+			At:       now.Add(time.Duration(i) * time.Second),
+			Kind:     DeskUIEventDaemonNotice,
+			Notice:   fmt.Sprintf("timeline notice line %02d", i),
+		})
+	}
+	m.Render(100, 14, now)
+}
+
+func stripDeskAttachANSI(s string) string {
+	return ansiSeq.ReplaceAllString(s, "")
+}
+
+func TestDeskAttachKeybindsFlagConfigAndSlashCommand(t *testing.T) {
+	fc := &fakeDeskAttachClient{
+		snapshots: []DeskDaemonSnapshot{{Status: DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle}}},
+	}
+
+	// 1. Resolution precedence: unset -> emacs, config [desk] keybinds -> config value,
+	//    CLI --keybinds -> overrides config, invalid -> fails fast before dialing.
+	for _, tc := range []struct {
+		name     string
+		cfgMode  string
+		flagMode string
+		wantMode string
+		wantErr  string
+	}{
+		{name: "default_unset", wantMode: deskKeybindsEmacs},
+		{name: "config_vim", cfgMode: deskKeybindsVim, wantMode: deskKeybindsVim},
+		{name: "config_default", cfgMode: deskKeybindsDefault, wantMode: deskKeybindsDefault},
+		{name: "flag_overrides_config", cfgMode: deskKeybindsDefault, flagMode: "VIM", wantMode: deskKeybindsVim},
+		{name: "invalid_flag", cfgMode: deskKeybindsEmacs, flagMode: "vi", wantErr: "invalid --keybinds"},
+		{name: "invalid_config", cfgMode: "nano", wantErr: "invalid [desk] keybinds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dialed := false
+			var gotOpts deskAttachOpts
+			err := runDeskAttach(Config{Desk: DeskConfig{Keybinds: tc.cfgMode}}, deskAttachOpts{
+				Keybinds: tc.flagMode,
+				Dial: func() (deskAttachClient, bool) {
+					dialed = true
+					return fc, true
+				},
+				RunTUI: func(_ context.Context, _ Config, opts deskAttachOpts) error {
+					gotOpts = opts
+					return nil
+				},
+			})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				if dialed {
+					t.Fatal("invalid keybinds unexpectedly dialed daemon")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err = %v", err)
+			}
+			if gotOpts.Keybinds != tc.wantMode {
+				t.Fatalf("resolved Keybinds = %q, want %q", gotOpts.Keybinds, tc.wantMode)
+			}
+		})
+	}
+
+	// 2. CLI help mentions --keybinds and explicit empty --keybinds "" is rejected.
+	var helpOut bytes.Buffer
+	if err := deskAttachCmd(commandEnv{Stdout: &helpOut, Getenv: func(string) string { return "" }}, []string{"--help"}); err != nil {
+		t.Fatalf("--help err = %v", err)
+	}
+	if !strings.Contains(helpOut.String(), "--keybinds default|emacs|vim") {
+		t.Fatalf("--help missing --keybinds usage: %q", helpOut.String())
+	}
+	if err := deskAttachCmd(commandEnv{Stdout: io.Discard, Getenv: func(string) string { return "" }}, []string{"--keybinds", ""}); err == nil || !strings.Contains(err.Error(), "invalid --keybinds") {
+		t.Fatalf("empty --keybinds err = %v, want invalid --keybinds", err)
+	}
+	if err := deskAttachCmd(commandEnv{Stdout: io.Discard, Getenv: func(string) string { return "" }}, []string{"--keybinds", "bogus"}); err == nil || !strings.Contains(err.Error(), "invalid --keybinds") {
+		t.Fatalf("bogus --keybinds err = %v, want invalid --keybinds", err)
+	}
+
+	// 3. Runtime /keybinds slash command, status badges, and /help text.
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	m := newDeskAttachModel("tty-kb", false)
+	m.alive = true
+	m.conn = deskAttachConnLive
+	if m.KeybindMode() != deskAttachKeybindEmacs {
+		t.Fatalf("default mode = %q, want emacs", m.KeybindMode())
+	}
+	if frame := m.Render(100, 24, now); !strings.Contains(frame, "[EMACS]") {
+		t.Fatalf("missing [EMACS] badge:\n%s", frame)
+	}
+
+	// /keybinds with no args reports active mode without changing it.
+	attachTypeKeys(m, "/keybinds")
+	if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone {
+		t.Fatalf("/keybinds emitted daemon action %+v", act)
+	}
+	if m.KeybindMode() != deskAttachKeybindEmacs || !strings.Contains(m.statusMsg, "Keybinds: emacs") {
+		t.Fatalf("after /keybinds: mode=%q status=%q", m.KeybindMode(), m.statusMsg)
+	}
+
+	// Invalid /keybinds arg keeps current mode intact.
+	attachTypeKeys(m, "/keybinds vi")
+	m.HandleKey("\r")
+	if m.KeybindMode() != deskAttachKeybindEmacs || m.statusTone != "err" {
+		t.Fatalf("invalid /keybinds mutated state: mode=%q tone=%q status=%q", m.KeybindMode(), m.statusTone, m.statusMsg)
+	}
+	attachTypeKeys(m, "/keybinds vim extra")
+	m.HandleKey("\r")
+	if m.KeybindMode() != deskAttachKeybindEmacs || m.statusTone != "warn" {
+		t.Fatalf("extra args /keybinds mutated state: mode=%q tone=%q", m.KeybindMode(), m.statusTone)
+	}
+
+	// Switch to default -> [DEFAULT] badge.
+	attachTypeKeys(m, "/keybinds default")
+	m.HandleKey("\r")
+	if m.KeybindMode() != deskAttachKeybindDefault {
+		t.Fatalf("mode = %q, want default", m.KeybindMode())
+	}
+	if frame := m.Render(100, 24, now); !strings.Contains(frame, "[DEFAULT]") {
+		t.Fatalf("missing [DEFAULT] badge:\n%s", frame)
+	}
+
+	// Switch to vim -> starts in INSERT with [VIM INSERT] badge and I> prefix.
+	attachTypeKeys(m, "/keybinds vim")
+	m.HandleKey("\r")
+	if m.KeybindMode() != deskAttachKeybindVim || m.VimSubmode() != deskAttachVimInsert {
+		t.Fatalf("mode=%q submode=%q, want vim/INSERT", m.KeybindMode(), m.VimSubmode())
+	}
+	if frame := m.Render(100, 24, now); !strings.Contains(frame, "[VIM INSERT]") || !strings.Contains(frame, "I> ") {
+		t.Fatalf("missing [VIM INSERT] / I> badge:\n%s", frame)
+	}
+
+	// Esc enters NORMAL with [VIM NORMAL] badge, N> prefix, and pending operator/count display.
+	attachTypeKeys(m, "héllo 世界")
+	m.HandleKey("\x1b")
+	if m.VimSubmode() != deskAttachVimNormal {
+		t.Fatalf("submode = %q, want NORMAL", m.VimSubmode())
+	}
+	m.HandleKey("2")
+	m.HandleKey("d")
+	normalFrame := m.Render(100, 24, now)
+	if !strings.Contains(normalFrame, "[VIM NORMAL 2d]") || !strings.Contains(normalFrame, "N> ") {
+		t.Fatalf("missing [VIM NORMAL 2d] / N> badge:\n%s", normalFrame)
+	}
+	// Verify every composer row in Vim NORMAL (with multi-byte UTF-8 + block cursor) has exact cell width.
+	for _, width := range []int{16, 20, 40} {
+		rows := m.renderComposerRows(width, 4)
+		for idx, row := range rows {
+			plain := stripDeskAttachANSI(row)
+			if got := deskAttachCellWidth(plain); got != width {
+				t.Fatalf("vim normal composer row %d width=%d, want %d (%q)", idx, got, width, plain)
+			}
+		}
+		statusPlain := stripDeskAttachANSI(m.renderStatusLine(width))
+		if got := deskAttachCellWidth(statusPlain); got != width {
+			t.Fatalf("status line width=%d, want %d (%q)", got, width, statusPlain)
+		}
+	}
+	m.HandleKey("\x1b") // cancel pending 2d
+
+	// /help mentions /keybinds.
+	m.HandleKey("d")
+	m.HandleKey("d")
+	m.HandleKey("i")
+	attachTypeKeys(m, "/help")
+	m.HandleKey("\r")
+	helpFrame := m.Render(110, 40, now)
+	if !strings.Contains(helpFrame, "/keybinds [default|emacs|vim]") {
+		t.Fatalf("/help missing /keybinds documentation:\n%s", helpFrame)
+	}
+}
+
+func TestDeskAttachDefaultKeybindsMode(t *testing.T) {
+	m := newDeskAttachModelWithKeybinds("tty-default", false, deskAttachKeybindDefault)
+	attachSeedScrollableTimeline(m, 30)
+
+	// Standard typing, arrows, Home/End, Ctrl-Left/Right, Backspace, Delete, Tab, newline.
+	attachTypeKeys(m, "hello world")
+	m.HandleKey("\x1b[H") // Home
+	if m.draft.Cursor != 0 {
+		t.Fatalf("Home cursor = %d, want 0", m.draft.Cursor)
+	}
+	m.HandleKey("\x1b[1;5C") // Ctrl-Right
+	if m.draft.Cursor != 5 {
+		t.Fatalf("Ctrl-Right cursor = %d, want 5", m.draft.Cursor)
+	}
+	m.HandleKey("\x1b[1;5D") // Ctrl-Left
+	if m.draft.Cursor != 0 {
+		t.Fatalf("Ctrl-Left cursor = %d, want 0", m.draft.Cursor)
+	}
+	m.HandleKey("\x1b[3~") // Delete 'h'
+	if m.draft.Text != "ello world" {
+		t.Fatalf("Delete text = %q, want %q", m.draft.Text, "ello world")
+	}
+	m.HandleKey("\x1b[F") // End
+	m.HandleKey("\x7f")   // Backspace 'd'
+	if m.draft.Text != "ello worl" {
+		t.Fatalf("Backspace text = %q, want %q", m.draft.Text, "ello worl")
+	}
+
+	// Emacs chords must NOT mutate text or cursor in default mode.
+	beforeText, beforeCursor := m.draft.Text, m.draft.Cursor
+	for _, emacsKey := range []string{"\x01", "\x05", "\x02", "\x06", "\x0b", "\x15", "\x17", "\x19", "\x1bb", "\x1bf", "\x1bd", "\x10", "\x0e", "\x04"} {
+		m.HandleKey(emacsKey)
+		if m.draft.Text != beforeText || m.draft.Cursor != beforeCursor || m.quit {
+			t.Fatalf("default mode reacted to emacs key %q: text=%q cursor=%d quit=%v", emacsKey, m.draft.Text, m.draft.Cursor, m.quit)
+		}
+	}
+
+	// Multiline Up/Down navigates composer lines; single-line Up/Down scrolls timeline.
+	m.HandleKey("\x1b\r") // Alt+Enter newline
+	attachTypeKeys(m, "second")
+	m.HandleKey("\x1b[A") // Up -> line 0
+	if m.draft.Cursor > len([]rune("ello worl")) {
+		t.Fatalf("multiline Up cursor = %d, expected on first line", m.draft.Cursor)
+	}
+	m.HandleKey("\x1b[B") // Down -> line 1
+	if m.draft.Cursor <= len([]rune("ello worl")) {
+		t.Fatalf("multiline Down cursor = %d, expected on second line", m.draft.Cursor)
+	}
+
+	// Esc with draft preserves draft; empty Ctrl-D detaches; idle Esc detaches.
+	m.HandleKey("\x1b")
+	if m.quit || m.draft.Text == "" {
+		t.Fatalf("Esc with draft quit=%v text=%q", m.quit, m.draft.Text)
+	}
+	m.clearDraft()
+	m.HandleKey("\x1b[A") // single-line/empty Up scrolls timeline
+	if m.stickToBottom {
+		t.Fatal("Up on empty draft did not scroll timeline")
+	}
+	m.HandleKey("\x07") // Ctrl-G restores live tail
+	if !m.stickToBottom {
+		t.Fatal("Ctrl-G did not restore stickToBottom")
+	}
+	m.HandleKey("\x04") // Ctrl-D when empty detaches
+	if !m.quit {
+		t.Fatal("Ctrl-D on empty draft in default mode did not detach")
+	}
+
+	m2 := newDeskAttachModelWithKeybinds("tty-default-esc", false, deskAttachKeybindDefault)
+	m2.HandleKey("\x1b")
+	if !m2.quit {
+		t.Fatal("idle Esc in default mode did not detach")
+	}
+}
+
+func TestDeskAttachEmacsKeybindsAndKillRing(t *testing.T) {
+	m := newDeskAttachModelWithKeybinds("tty-emacs", false, deskAttachKeybindEmacs)
+	attachSeedScrollableTimeline(m, 30)
+
+	// Alt-B / Alt-F word navigation across ASCII, punctuation, and multi-byte UTF-8.
+	attachTypeKeys(m, "café-naïve world")
+	m.HandleKey("\x1bb") // before "world"
+	if m.draft.Cursor != 11 {
+		t.Fatalf("Alt-B #1 cursor = %d, want 11", m.draft.Cursor)
+	}
+	m.HandleKey("\x1bb") // before "naïve"
+	if m.draft.Cursor != 5 {
+		t.Fatalf("Alt-B #2 cursor = %d, want 5", m.draft.Cursor)
+	}
+	m.HandleKey("\x1bb") // before "café"
+	if m.draft.Cursor != 0 {
+		t.Fatalf("Alt-B #3 cursor = %d, want 0", m.draft.Cursor)
+	}
+	m.HandleKey("\x1bf") // after "café"
+	if m.draft.Cursor != 4 {
+		t.Fatalf("Alt-F #1 cursor = %d, want 4", m.draft.Cursor)
+	}
+	m.HandleKey("\x1bf") // after "naïve"
+	if m.draft.Cursor != 10 {
+		t.Fatalf("Alt-F #2 cursor = %d, want 10", m.draft.Cursor)
+	}
+
+	// Alt-D forward-kill word -> kill-ring -> Ctrl-Y yank.
+	m.HandleKey("\x01")  // Ctrl-A
+	m.HandleKey("\x1bd") // Alt-D kills "café"
+	if m.draft.Text != "-naïve world" || m.draft.Cursor != 0 {
+		t.Fatalf("after Alt-D #1: text=%q cursor=%d", m.draft.Text, m.draft.Cursor)
+	}
+	m.HandleKey("\x1bd") // consecutive Alt-D merges "-naïve" -> kill-ring top = "café-naïve"
+	if m.draft.Text != " world" || m.draft.Cursor != 0 {
+		t.Fatalf("after Alt-D #2: text=%q cursor=%d", m.draft.Text, m.draft.Cursor)
+	}
+	m.HandleKey("\x19") // Ctrl-Y restores "café-naïve"
+	if m.draft.Text != "café-naïve world" || m.draft.Cursor != 10 {
+		t.Fatalf("after Ctrl-Y: text=%q cursor=%d", m.draft.Text, m.draft.Cursor)
+	}
+
+	// Ctrl-D forward-delete when non-empty (and no-op at end of non-empty draft — never detaches).
+	m.HandleKey("\x04") // deletes ' ' at index 10
+	if m.draft.Text != "café-naïveworld" || m.quit {
+		t.Fatalf("Ctrl-D mid-draft: text=%q quit=%v", m.draft.Text, m.quit)
+	}
+	m.HandleKey("\x05") // Ctrl-E to end
+	m.HandleKey("\x04") // at end of non-empty draft: must NOT detach
+	if m.quit || m.draft.Text != "café-naïveworld" {
+		t.Fatalf("Ctrl-D at end of non-empty draft: text=%q quit=%v", m.draft.Text, m.quit)
+	}
+
+	// Ctrl-K, Ctrl-U, Ctrl-W kill-ring + Ctrl-Y + Alt-Y yank-pop.
+	m.clearDraft()
+	attachTypeKeys(m, "alpha beta gamma")
+	m.HandleKey("\x17") // Ctrl-W kills "gamma"
+	if m.draft.Text != "alpha beta " {
+		t.Fatalf("after Ctrl-W: %q", m.draft.Text)
+	}
+	m.HandleKey("\x01") // non-kill breaks consecutive merge
+	m.HandleKey("\x06") // Ctrl-F x5 -> before " beta "
+	m.HandleKey("\x06")
+	m.HandleKey("\x06")
+	m.HandleKey("\x06")
+	m.HandleKey("\x06")
+	m.HandleKey("\x0b") // Ctrl-K kills " beta "
+	if m.draft.Text != "alpha" {
+		t.Fatalf("after Ctrl-K: %q", m.draft.Text)
+	}
+	m.HandleKey("\x02") // Ctrl-B breaks consecutive merge
+	m.HandleKey("\x15") // Ctrl-U kills "alph"
+	if m.draft.Text != "a" || m.draft.Cursor != 0 {
+		t.Fatalf("after Ctrl-U: text=%q cursor=%d", m.draft.Text, m.draft.Cursor)
+	}
+	m.HandleKey("\x19") // Ctrl-Y yanks "alph"
+	if m.draft.Text != "alpha" {
+		t.Fatalf("after Ctrl-Y #1: %q", m.draft.Text)
+	}
+	m.HandleKey("\x1by") // Alt-Y cycles to " beta "
+	if m.draft.Text != " beta a" {
+		t.Fatalf("after Alt-Y #1: %q", m.draft.Text)
+	}
+	m.HandleKey("\x1by") // Alt-Y cycles to "gamma"
+	if m.draft.Text != "gammaa" {
+		t.Fatalf("after Alt-Y #2: %q", m.draft.Text)
+	}
+
+	// Consecutive backward kills (Ctrl-W + Ctrl-W) prepend in kill-ring.
+	m.clearDraft()
+	attachTypeKeys(m, "one two three")
+	m.HandleKey("\x17") // kills "three"
+	m.HandleKey("\x17") // merges "two " before "three" -> "two three"
+	if m.draft.Text != "one " {
+		t.Fatalf("after 2x Ctrl-W: %q", m.draft.Text)
+	}
+	m.HandleKey("\x19") // Ctrl-Y restores "two three"
+	if m.draft.Text != "one two three" {
+		t.Fatalf("after merged Ctrl-Y: %q", m.draft.Text)
+	}
+
+	// Ctrl-P / Ctrl-N: single-line scrolls timeline; multiline navigates composer lines first.
+	m.clearDraft()
+	attachTypeKeys(m, "single")
+	m.HandleKey("\x10") // Ctrl-P scrolls up
+	if m.stickToBottom {
+		t.Fatal("single-line Ctrl-P did not scroll timeline up")
+	}
+	m.HandleKey("\x07") // live tail
+	m.HandleKey("\n")
+	attachTypeKeys(m, "second")
+	m.HandleKey("\x10") // Ctrl-P moves to line 0 without scrolling timeline
+	if !m.stickToBottom || m.draft.Cursor != 6 {
+		t.Fatalf("multiline Ctrl-P: stick=%v cursor=%d, want true / 6", m.stickToBottom, m.draft.Cursor)
+	}
+	m.HandleKey("\x0e") // Ctrl-N moves back to line 1
+	if m.draft.Cursor != 13 {
+		t.Fatalf("multiline Ctrl-N cursor = %d, want 13", m.draft.Cursor)
+	}
+	m.HandleKey("\x10") // back to line 0
+	m.HandleKey("\x10") // already on line 0 -> scrolls timeline up
+	if m.stickToBottom {
+		t.Fatal("Ctrl-P at first line did not scroll timeline")
+	}
+
+	// Ctrl-D when empty detaches cleanly.
+	m.clearDraft()
+	m.HandleKey("\x04")
+	if !m.quit {
+		t.Fatal("Ctrl-D on empty draft in emacs mode did not detach")
+	}
+}
+
+func TestDeskAttachVimModalEditingFull(t *testing.T) {
+	m := newDeskAttachModelWithKeybinds("tty-vim", false, deskAttachKeybindVim)
+	attachSeedScrollableTimeline(m, 40)
+
+	// 1. Starts in INSERT; Esc enters NORMAL without detaching even when idle!
+	if m.VimSubmode() != deskAttachVimInsert {
+		t.Fatalf("initial vim submode = %q, want INSERT", m.VimSubmode())
+	}
+	m.HandleKey("\x1b")
+	if m.quit || m.VimSubmode() != deskAttachVimNormal {
+		t.Fatalf("idle Esc in vim: quit=%v submode=%q", m.quit, m.VimSubmode())
+	}
+	// Repeated Esc in NORMAL still never detaches.
+	m.HandleKey("\x1b")
+	if m.quit || m.VimSubmode() != deskAttachVimNormal {
+		t.Fatalf("repeated Esc in vim NORMAL: quit=%v submode=%q", m.quit, m.VimSubmode())
+	}
+
+	// 2. Timeline scrolling in NORMAL mode (empty composer):
+	//    k/j, Ctrl-U/Ctrl-D (never detaches!), Ctrl-B/Ctrl-F, Ctrl-Y/Ctrl-E, gg/G.
+	m.HandleKey("k")
+	if m.stickToBottom {
+		t.Fatal("k in NORMAL on empty composer did not scroll up")
+	}
+	offAfterK := m.scrollFromTop
+	m.HandleKey("j")
+	if !m.stickToBottom && m.scrollFromTop <= offAfterK {
+		t.Fatalf("j did not scroll down: before=%d after=%d", offAfterK, m.scrollFromTop)
+	}
+	m.HandleKey("\x15") // Ctrl-U half-page up
+	if m.stickToBottom || m.quit {
+		t.Fatalf("Ctrl-U in NORMAL: stick=%v quit=%v", m.stickToBottom, m.quit)
+	}
+	offAfterU := m.scrollFromTop
+	m.HandleKey("\x04") // Ctrl-D half-page down (MUST NOT detach even when empty!)
+	if m.quit {
+		t.Fatal("Ctrl-D in vim NORMAL detached on empty composer")
+	}
+	if !m.stickToBottom && m.scrollFromTop <= offAfterU {
+		t.Fatalf("Ctrl-D did not scroll down: before=%d after=%d", offAfterU, m.scrollFromTop)
+	}
+	m.HandleKey("g")
+	m.HandleKey("g") // gg -> top of timeline
+	if m.stickToBottom || m.scrollFromTop != 0 {
+		t.Fatalf("gg on empty composer: stick=%v off=%d", m.stickToBottom, m.scrollFromTop)
+	}
+	m.HandleKey("G") // G -> live bottom
+	if !m.stickToBottom {
+		t.Fatal("G on empty composer did not jump to bottom")
+	}
+	m.HandleKey("\x02") // Ctrl-B full-page up
+	if m.stickToBottom {
+		t.Fatal("Ctrl-B did not scroll up")
+	}
+	m.HandleKey("\x06") // Ctrl-F full-page down
+	if !m.stickToBottom {
+		t.Fatal("Ctrl-F did not scroll back to bottom")
+	}
+
+	// 3. Insert entry i/a/I/A/o/O + motions h/j/k/l, w/b/e, 0/^/$, gg/G + UTF-8.
+	m.HandleKey("i")
+	if m.VimSubmode() != deskAttachVimInsert {
+		t.Fatal("i did not enter INSERT")
+	}
+	attachTypeKeys(m, "  héllo 世界 foo")
+	m.HandleKey("\x1b") // NORMAL: cursor backs up onto 'o' (index 13)
+	if m.VimSubmode() != deskAttachVimNormal || m.draft.Cursor != 13 {
+		t.Fatalf("after Esc from insert: submode=%q cursor=%d, want NORMAL / 13", m.VimSubmode(), m.draft.Cursor)
+	}
+	m.HandleKey("0")
+	if m.draft.Cursor != 0 {
+		t.Fatalf("0 cursor = %d, want 0", m.draft.Cursor)
+	}
+	m.HandleKey("^")
+	if m.draft.Cursor != 2 { // 'h'
+		t.Fatalf("^ cursor = %d, want 2", m.draft.Cursor)
+	}
+	m.HandleKey("e")
+	if m.draft.Cursor != 6 { // 'o' in héllo
+		t.Fatalf("e cursor = %d, want 6", m.draft.Cursor)
+	}
+	m.HandleKey("w")
+	if m.draft.Cursor != 8 { // '世'
+		t.Fatalf("w cursor = %d, want 8", m.draft.Cursor)
+	}
+	m.HandleKey("w")
+	if m.draft.Cursor != 11 { // 'f'
+		t.Fatalf("w #2 cursor = %d, want 11", m.draft.Cursor)
+	}
+	m.HandleKey("2")
+	m.HandleKey("b") // 2b -> back to 'h' (index 2)
+	if m.draft.Cursor != 2 {
+		t.Fatalf("2b cursor = %d, want 2", m.draft.Cursor)
+	}
+	m.HandleKey("3")
+	m.HandleKey("l") // 3l -> index 5
+	if m.draft.Cursor != 5 {
+		t.Fatalf("3l cursor = %d, want 5", m.draft.Cursor)
+	}
+	m.HandleKey("2")
+	m.HandleKey("h") // 2h -> index 3
+	if m.draft.Cursor != 3 {
+		t.Fatalf("2h cursor = %d, want 3", m.draft.Cursor)
+	}
+	m.HandleKey("$")
+	if m.draft.Cursor != 13 {
+		t.Fatalf("$ cursor = %d, want 13", m.draft.Cursor)
+	}
+
+	// a, A, I, o, O insert entry + undo of o/O.
+	m.HandleKey("A")
+	attachTypeKeys(m, "!")
+	m.HandleKey("\x1b")
+	if m.draft.Text != "  héllo 世界 foo!" {
+		t.Fatalf("after A: %q", m.draft.Text)
+	}
+	m.HandleKey("I")
+	attachTypeKeys(m, ">")
+	m.HandleKey("\x1b")
+	if m.draft.Text != "  >héllo 世界 foo!" {
+		t.Fatalf("after I: %q", m.draft.Text)
+	}
+	m.HandleKey("a")
+	attachTypeKeys(m, " ")
+	m.HandleKey("\x1b")
+	if m.draft.Text != "  > héllo 世界 foo!" {
+		t.Fatalf("after a: %q", m.draft.Text)
+	}
+	m.HandleKey("o")
+	attachTypeKeys(m, "line2")
+	m.HandleKey("\x1b")
+	m.HandleKey("O")
+	attachTypeKeys(m, "line1.5")
+	m.HandleKey("\x1b")
+	if m.draft.Text != "  > héllo 世界 foo!\nline1.5\nline2" {
+		t.Fatalf("after o/O: %q", m.draft.Text)
+	}
+
+	// Multiline j/k/gg/G + numeric line jump 2G and 3gg.
+	m.HandleKey("g")
+	m.HandleKey("g") // line 0 first non-blank ('>')
+	if m.draft.Cursor != 2 {
+		t.Fatalf("multiline gg cursor = %d, want 2", m.draft.Cursor)
+	}
+	m.HandleKey("G") // last line ('l' of line2)
+	if want := len([]rune("  > héllo 世界 foo!\nline1.5\n")); m.draft.Cursor != want {
+		t.Fatalf("multiline G cursor = %d, want %d", m.draft.Cursor, want)
+	}
+	m.HandleKey("k") // up to line1.5
+	if want := len([]rune("  > héllo 世界 foo!\n")); m.draft.Cursor != want {
+		t.Fatalf("multiline k cursor = %d, want %d", m.draft.Cursor, want)
+	}
+	m.HandleKey("j") // down to line2
+	if want := len([]rune("  > héllo 世界 foo!\nline1.5\n")); m.draft.Cursor != want {
+		t.Fatalf("multiline j cursor = %d, want %d", m.draft.Cursor, want)
+	}
+	m.HandleKey("2")
+	m.HandleKey("G") // line 2 (1-indexed -> "line1.5")
+	if want := len([]rune("  > héllo 世界 foo!\n")); m.draft.Cursor != want {
+		t.Fatalf("2G cursor = %d, want %d", m.draft.Cursor, want)
+	}
+
+	// 4. Operators & edits: x, xp, dw vs cw, D, C, dd, cc, yy, p, P, counts, and u!
+	m.clearDraft()
+	attachTypeKeys(m, "one two three four")
+	m.HandleKey("\x1b")
+	m.HandleKey("0")
+	// dw consumes trailing space; cw preserves trailing space.
+	m.HandleKey("d")
+	m.HandleKey("w")
+	if m.draft.Text != "two three four" {
+		t.Fatalf("dw text = %q, want %q", m.draft.Text, "two three four")
+	}
+	m.HandleKey("u")
+	if m.draft.Text != "one two three four" || m.draft.Cursor != 0 {
+		t.Fatalf("u after dw: text=%q cursor=%d", m.draft.Text, m.draft.Cursor)
+	}
+	m.HandleKey("c")
+	m.HandleKey("w")
+	if m.VimSubmode() != deskAttachVimInsert || m.draft.Text != " two three four" {
+		t.Fatalf("cw state: submode=%q text=%q", m.VimSubmode(), m.draft.Text)
+	}
+	attachTypeKeys(m, "ONE")
+	m.HandleKey("\x1b")
+	if m.draft.Text != "ONE two three four" {
+		t.Fatalf("after cw+ONE: %q", m.draft.Text)
+	}
+	// Single u undoes the entire cw+insert session atomically!
+	m.HandleKey("u")
+	if m.draft.Text != "one two three four" {
+		t.Fatalf("u after cw+ONE: %q, want %q", m.draft.Text, "one two three four")
+	}
+
+	// d2w and 2dw and 2cw count prefixes.
+	m.HandleKey("0")
+	m.HandleKey("d")
+	m.HandleKey("2")
+	m.HandleKey("w")
+	if m.draft.Text != "three four" {
+		t.Fatalf("d2w text = %q, want %q", m.draft.Text, "three four")
+	}
+	m.HandleKey("u")
+	m.HandleKey("2")
+	m.HandleKey("c")
+	m.HandleKey("w")
+	attachTypeKeys(m, "pair")
+	m.HandleKey("\x1b")
+	if m.draft.Text != "pair three four" {
+		t.Fatalf("2cw text = %q, want %q", m.draft.Text, "pair three four")
+	}
+
+	// x, 3x, xp transpose, D, C.
+	m.clearDraft()
+	attachTypeKeys(m, "abcdef")
+	m.HandleKey("\x1b")
+	m.HandleKey("0")
+	m.HandleKey("x") // deletes 'a' -> "bcdef"
+	m.HandleKey("p") // pastes 'a' after 'b' -> "bacdef"
+	if m.draft.Text != "bacdef" || m.draft.Cursor != 1 {
+		t.Fatalf("xp transpose: text=%q cursor=%d", m.draft.Text, m.draft.Cursor)
+	}
+	m.HandleKey("3")
+	m.HandleKey("x") // deletes "acd" -> "bef"
+	if m.draft.Text != "bef" {
+		t.Fatalf("3x text = %q, want %q", m.draft.Text, "bef")
+	}
+	m.HandleKey("D") // deletes "ef" -> "b"
+	if m.draft.Text != "b" {
+		t.Fatalf("D text = %q, want %q", m.draft.Text, "b")
+	}
+	m.HandleKey("C") // deletes "b" + INSERT
+	attachTypeKeys(m, "replaced")
+	m.HandleKey("\x1b")
+	if m.draft.Text != "replaced" {
+		t.Fatalf("C text = %q, want %q", m.draft.Text, "replaced")
+	}
+	m.HandleKey("2")
+	m.HandleKey("u") // undoes C and D -> "bef"
+	if m.draft.Text != "bef" {
+		t.Fatalf("2u text = %q, want %q", m.draft.Text, "bef")
+	}
+
+	// dd, 2dd, cc, yy, 2yy, p, 2p, P (linewise).
+	m.clearDraft()
+	attachTypeKeys(m, "L1")
+	m.HandleKey("\n")
+	attachTypeKeys(m, "L2")
+	m.HandleKey("\n")
+	attachTypeKeys(m, "L3")
+	m.HandleKey("\x1b")
+	m.HandleKey("g")
+	m.HandleKey("g")
+	m.HandleKey("y")
+	m.HandleKey("y")
+	m.HandleKey("p")
+	if m.draft.Text != "L1\nL1\nL2\nL3" {
+		t.Fatalf("yy+p text = %q, want %q", m.draft.Text, "L1\nL1\nL2\nL3")
+	}
+	m.HandleKey("2")
+	m.HandleKey("d")
+	m.HandleKey("d") // deletes L1 + L2 (lines 1..2) -> "L1\nL3"
+	if m.draft.Text != "L1\nL3" {
+		t.Fatalf("2dd text = %q, want %q", m.draft.Text, "L1\nL3")
+	}
+	m.HandleKey("c")
+	m.HandleKey("c") // changes L3 -> "L1\n" in INSERT
+	attachTypeKeys(m, "L3-new")
+	m.HandleKey("\x1b")
+	if m.draft.Text != "L1\nL3-new" {
+		t.Fatalf("cc text = %q, want %q", m.draft.Text, "L1\nL3-new")
+	}
+	m.HandleKey("u") // undoes cc+insert; unnamed register still holds "L3" from cc
+	if m.draft.Text != "L1\nL3" {
+		t.Fatalf("u after cc text = %q, want %q", m.draft.Text, "L1\nL3")
+	}
+	m.HandleKey("2")
+	m.HandleKey("p") // pastes "L3" twice below L3
+	if m.draft.Text != "L1\nL3\nL3\nL3" {
+		t.Fatalf("2p after cc+u text = %q, want %q", m.draft.Text, "L1\nL3\nL3\nL3")
+	}
+	m.HandleKey("g")
+	m.HandleKey("g")
+	m.HandleKey("2")
+	m.HandleKey("y")
+	m.HandleKey("y") // yanks "L1\nL3"
+	m.HandleKey("P") // pastes "L1\nL3" above line 0
+	if m.draft.Text != "L1\nL3\nL1\nL3\nL3\nL3" {
+		t.Fatalf("2yy+P text = %q, want %q", m.draft.Text, "L1\nL3\nL1\nL3\nL3\nL3")
+	}
+
+	// Single-line dd + p restores without stray leading newline.
+	m.clearDraft()
+	attachTypeKeys(m, "solo")
+	m.HandleKey("\x1b")
+	m.HandleKey("d")
+	m.HandleKey("d")
+	if m.draft.Text != "" {
+		t.Fatalf("solo dd text = %q, want empty", m.draft.Text)
+	}
+	m.HandleKey("p")
+	if m.draft.Text != "solo" {
+		t.Fatalf("solo dd+p text = %q, want %q", m.draft.Text, "solo")
+	}
+
+	// Pending operator canceled cleanly by Esc; coalesced fast Esc+<key> executes in NORMAL.
+	m.HandleKey("2")
+	m.HandleKey("d")
+	m.HandleKey("\x1b") // cancel 2d
+	if m.draft.Text != "solo" || m.editor.vimPendingDisplay() != "" {
+		t.Fatalf("Esc cancel failed: text=%q pending=%q", m.draft.Text, m.editor.vimPendingDisplay())
+	}
+	m.HandleKey("A")
+	attachTypeKeys(m, " world")
+	// Coalesced Esc+b then d+w (as arrives over fast TTY/SSH reads).
+	m.HandleKey("\x1bb")
+	if m.VimSubmode() != deskAttachVimNormal || m.draft.Cursor != 5 {
+		t.Fatalf("fast Esc+b: submode=%q cursor=%d", m.VimSubmode(), m.draft.Cursor)
+	}
+	m.HandleKey("d")
+	m.HandleKey("w")
+	if m.draft.Text != "solo " {
+		t.Fatalf("after fast Esc+b dw: %q", m.draft.Text)
+	}
+
+	// 5. Bracketed paste in Vim NORMAL mode inserts verbatim (never executes Vim commands!)
+	//    and collapses CRLF, and single `u` undoes the entire paste.
+	m.clearDraft()
+	m.HandleKey("\x1b") // NORMAL on empty draft
+	for _, k := range []string{"\x1b[200~", "d", "d", "x", "世", "\r", "\n", "界", "\x1b[201~"} {
+		m.HandleKey(k)
+	}
+	if m.draft.Text != "ddx世\n界" || m.VimSubmode() != deskAttachVimNormal {
+		t.Fatalf("bracketed paste in NORMAL: text=%q submode=%q", m.draft.Text, m.VimSubmode())
+	}
+	m.HandleKey("u")
+	if m.draft.Text != "" {
+		t.Fatalf("u after bracketed paste in NORMAL: %q, want empty", m.draft.Text)
+	}
+
+	// 6. Stream events, snapshots, and rotations never disturb Vim mode/submode/draft/undo.
+	m.HandleKey("i")
+	attachTypeKeys(m, "keep vim draft")
+	m.HandleKey("\x1b")
+	origID := m.draft.InputID
+	m.ApplyLiveEvent(DeskUIEvent{Seq: 99, StreamID: "s-scroll", Kind: DeskUIEventDaemonNotice, Notice: "incoming"})
+	m.ApplySnapshot(DeskDaemonSnapshot{StreamID: "s-new", BaseSeq: 1, LastSeq: 1, Status: DeskDaemonStatus{Alive: true, Phase: deskDaemonPhaseIdle}})
+	if m.KeybindMode() != deskAttachKeybindVim || m.VimSubmode() != deskAttachVimNormal || m.draft.Text != "keep vim draft" || m.draft.InputID != origID {
+		t.Fatalf("stream/snapshot disturbed vim state: mode=%q sub=%q draft=%+v", m.KeybindMode(), m.VimSubmode(), m.draft)
+	}
+
+	// 7. Sending guard blocks Vim NORMAL mutations and insert entry while submit is in flight.
+	act := m.HandleKey("\r") // submit from NORMAL mode
+	if act.Kind != deskAttachActionSubmit || act.Text != "keep vim draft" || !m.draft.Sending {
+		t.Fatalf("submit from NORMAL: act=%+v sending=%v", act, m.draft.Sending)
+	}
+	m.HandleKey("x")
+	m.HandleKey("i")
+	if m.draft.Text != "keep vim draft" || m.VimSubmode() != deskAttachVimNormal {
+		t.Fatalf("Sending guard breached: text=%q submode=%q", m.draft.Text, m.VimSubmode())
+	}
+	m.ApplySubmitResult(act.InputID, act.Text, DeskInputRecord{InputID: act.InputID, Text: act.Text, State: DeskInputAdmitted}, false, nil)
+	if m.draft.Text != "" || m.VimSubmode() != deskAttachVimInsert {
+		t.Fatalf("after submit clear: text=%q submode=%q, want empty/INSERT", m.draft.Text, m.VimSubmode())
+	}
+
+	// 8. Clean detach in Vim mode via /detach and Ctrl-C when idle.
+	attachTypeKeys(m, "/detach")
+	m.HandleKey("\r")
+	if !m.quit {
+		t.Fatal("/detach in vim mode did not detach")
+	}
+	m2 := newDeskAttachModelWithKeybinds("tty-vim-ctrlc", false, deskAttachKeybindVim)
+	m2.HandleKey("\x1b") // NORMAL, idle
+	m2.HandleKey("\x03") // Ctrl-C when empty detaches cleanly
+	if !m2.quit {
+		t.Fatal("Ctrl-C in idle vim NORMAL did not detach")
+	}
+}
+
+func TestDeskAttachFDLoopVimEscDoesNotDetachAndCtrlCDetaches(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	daemonClient, _ := startTestDeskDaemon(t, env.options())
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = inR.Close()
+		_ = inW.Close()
+	}()
+
+	var out syncBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	loopErr := make(chan error, 1)
+	go func() {
+		loopErr <- runDeskAttachFDLoop(ctx, inR, &out, func() (int, int) { return 110, 32 }, deskAttachOpts{
+			ClientID: "tty-vim-fdloop",
+			Keybinds: deskKeybindsVim,
+			Dial:     dialDeskAttachDefault,
+		})
+	}()
+
+	waitDeskCondition(t, "vim attach starts in VIM INSERT", func() bool {
+		s := out.String()
+		return strings.Contains(s, "DESK ATTACH · Live") && strings.Contains(s, "[VIM INSERT]")
+	})
+
+	// Bare Esc disambiguates after deskAttachEscTimeout and enters VIM NORMAL without detaching!
+	if _, err := inW.WriteString("\x1b"); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "bare Esc enters VIM NORMAL without detaching", func() bool {
+		return strings.Contains(out.String(), "[VIM NORMAL]")
+	})
+	select {
+	case err := <-loopErr:
+		t.Fatalf("vim bare Esc unexpectedly exited FD loop: %v", err)
+	default:
+	}
+
+	// Edit with vim modal commands: i -> type -> Esc -> b -> cw -> replace -> Enter.
+	if _, err := inW.WriteString("ihello typo"); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "vim insert rendered draft", func() bool {
+		return strings.Contains(out.String(), "hello typo")
+	})
+	markBeforeEsc := len(out.String())
+	if _, err := inW.WriteString("\x1b"); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "second bare Esc returned to VIM NORMAL", func() bool {
+		return strings.Contains(out.String()[markBeforeEsc:], "[VIM NORMAL]")
+	})
+	if _, err := inW.WriteString("bcwvim\r"); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "vim-edited prompt submitted and replied", func() bool {
+		return strings.Contains(out.String(), "reply: hello vim") && strings.Contains(out.String(), "[done]")
+	})
+
+	// Detach cleanly via Ctrl-C while leaving background daemon untouched.
+	before, err := daemonClient.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inW.WriteString("\x03"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-loopErr:
+		if err != nil {
+			t.Fatalf("runDeskAttachFDLoop returned error on Ctrl-C: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Ctrl-C detach in vim mode")
+	}
+
+	after, err := daemonClient.Status(context.Background())
+	if err != nil {
+		t.Fatalf("daemon unreachable after vim Ctrl-C detach: %v", err)
+	}
+	if !after.Alive || after.PID != before.PID || after.ChildPID != before.ChildPID {
+		t.Fatalf("vim Ctrl-C detach affected daemon: before=%+v after=%+v", before, after)
+	}
+}

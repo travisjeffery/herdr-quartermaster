@@ -121,33 +121,63 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 		return deskAttachAction{}
 	}
 	if k == "\x03" { // Ctrl-C: never swallowed by bracketed paste mode
+		wasPaste := m.inPaste
 		m.inPaste = false
+		m.lastPasteCR = false
+		if wasPaste && m.KeybindMode() == deskAttachKeybindVim && m.VimSubmode() == deskAttachVimNormal {
+			m.vimFlushInsertUndoSnap()
+		}
+		m.editor.clearVimPending()
+		m.editor.resetEmacsTransient()
 		if m.draft.Text == "" || m.confirmDetach {
 			m.quit = true
 			m.setStatus("Detaching (background desk daemon stays running).", "")
 			return deskAttachAction{}
 		}
 		m.confirmDetach = true
-		m.setStatus("Unsent draft in composer — press Ctrl-C again to detach (daemon stays running), or Ctrl-U to clear.", "warn")
+		if m.KeybindMode() == deskAttachKeybindEmacs {
+			m.setStatus("Unsent draft in composer — press Ctrl-C again to detach (daemon stays running), or Ctrl-U to clear.", "warn")
+		} else {
+			m.setStatus("Unsent draft in composer — press Ctrl-C again to detach (daemon stays running).", "warn")
+		}
 		return deskAttachAction{}
 	}
 
 	if k == "\x1b[200~" {
 		m.inPaste = true
+		m.lastPasteCR = false
 		m.confirmDetach = false
+		m.editor.resetEmacsTransient()
+		if m.KeybindMode() == deskAttachKeybindVim && !m.draft.Sending {
+			m.editor.clearVimPending()
+			m.vimEnsureInsertUndoSnap()
+		}
 		return deskAttachAction{}
 	}
 	if k == "\x1b[201~" {
 		m.inPaste = false
+		m.lastPasteCR = false
+		if m.KeybindMode() == deskAttachKeybindVim && m.VimSubmode() == deskAttachVimNormal {
+			m.vimFlushInsertUndoSnap()
+			m.draft.Cursor = vimClampNormalPos(m.draft.runes(), m.draft.Cursor)
+		}
 		return deskAttachAction{}
 	}
 	if m.inPaste {
 		switch k {
-		case "\r", "\n":
+		case "\r":
+			m.lastPasteCR = true
 			m.draft.Insert("\n", m.newID)
+		case "\n":
+			if !m.lastPasteCR {
+				m.draft.Insert("\n", m.newID)
+			}
+			m.lastPasteCR = false
 		case "\t":
+			m.lastPasteCR = false
 			m.draft.Insert("    ", m.newID)
 		default:
+			m.lastPasteCR = false
 			if r, _ := utf8.DecodeRuneInString(k); unicode.IsPrint(r) && utf8.RuneCountInString(k) == 1 {
 				m.draft.Insert(k, m.newID)
 			}
@@ -157,37 +187,11 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 
 	m.confirmDetach = false
 
+	// Client-level shortcuts shared across all editor keybind modes.
 	switch k {
-	case "\x1b": // Esc
-		if m.isIdleForEsc() {
-			m.quit = true
-			m.setStatus("Detaching (background desk daemon stays running).", "")
-			return deskAttachAction{}
-		}
-		if m.draft.Text != "" {
-			m.setStatus("Unsent draft preserved — use /detach or Ctrl-C twice to detach, or Ctrl-U to clear.", "warn")
-		} else if m.busy || m.rotating {
-			m.setStatus("Turn active in background — use /detach or Ctrl-C to detach (daemon stays running).", "warn")
-		}
-		return deskAttachAction{}
-
-	case "\x04": // Ctrl-D
-		if m.draft.Text == "" && !m.draft.Sending {
-			m.quit = true
-			m.setStatus("Detaching (background desk daemon stays running).", "")
-			return deskAttachAction{}
-		}
-		m.draft.Delete(m.newID)
-		return deskAttachAction{}
-
-	case "\r":
-		return m.SubmitComposer()
-
-	case "\n", "\x1b\r", "\x1b[13;2u", "\x1b[27;2;13~":
-		m.draft.Insert("\n", m.newID)
-		return deskAttachAction{}
-
 	case "\x14": // Ctrl-T: toggle muted/collapsed thinking deltas
+		m.editor.resetEmacsTransient()
+		m.editor.clearVimPending()
 		m.showThinking = !m.showThinking
 		if m.showThinking {
 			m.setStatus("Thinking deltas expanded.", "")
@@ -197,91 +201,51 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 		return deskAttachAction{}
 
 	case "\x12": // Ctrl-R: manual snapshot resync (preserves draft)
+		m.editor.resetEmacsTransient()
+		m.editor.clearVimPending()
 		m.setStatus("Resyncing snapshot and live stream…", "warn")
 		return deskAttachAction{Kind: deskAttachActionResync}
 
 	case "\x07": // Ctrl-G: jump to bottom live follow
+		m.editor.resetEmacsTransient()
+		m.editor.clearVimPending()
 		m.stickToBottom = true
 		m.setStatus("Following live stream.", "")
 		return deskAttachAction{}
 
 	case "\x1b[5~": // PgUp
+		m.editor.resetEmacsTransient()
+		m.editor.clearVimPending()
 		m.scrollUp(max(3, m.lastViewRows/2))
 		return deskAttachAction{}
 
 	case "\x1b[6~": // PgDn
+		m.editor.resetEmacsTransient()
+		m.editor.clearVimPending()
 		m.scrollDown(max(3, m.lastViewRows/2))
 		return deskAttachAction{}
 
-	case "\x1b[1;3A", "\x10": // Alt-Up / Ctrl-P
+	case "\x1b[1;3A": // Alt-Up
+		m.editor.resetEmacsTransient()
+		m.editor.clearVimPending()
 		m.scrollUp(3)
 		return deskAttachAction{}
 
-	case "\x1b[1;3B", "\x0e": // Alt-Down / Ctrl-N
+	case "\x1b[1;3B": // Alt-Down
+		m.editor.resetEmacsTransient()
+		m.editor.clearVimPending()
 		m.scrollDown(3)
 		return deskAttachAction{}
-
-	case "\x1b[A": // Up arrow
-		if !strings.Contains(m.draft.Text, "\n") {
-			m.scrollUp(3)
-		} else {
-			m.draft.MoveHome()
-		}
-		return deskAttachAction{}
-
-	case "\x1b[B": // Down arrow
-		if !strings.Contains(m.draft.Text, "\n") {
-			m.scrollDown(3)
-		} else {
-			m.draft.MoveEnd()
-		}
-		return deskAttachAction{}
-
-	case "\x7f", "\b":
-		m.draft.Backspace(m.newID)
-		return deskAttachAction{}
-
-	case "\x1b[3~":
-		m.draft.Delete(m.newID)
-		return deskAttachAction{}
-
-	case "\x15": // Ctrl-U
-		m.draft.KillToStart(m.newID)
-		return deskAttachAction{}
-
-	case "\x0b": // Ctrl-K
-		m.draft.KillToEnd(m.newID)
-		return deskAttachAction{}
-
-	case "\x17", "\x1b\x7f", "\x1b\b": // Ctrl-W / Alt-Backspace
-		m.draft.DeleteWordBackward(m.newID)
-		return deskAttachAction{}
-
-	case "\x1b[D", "\x02": // Left / Ctrl-B
-		m.draft.MoveLeft()
-		return deskAttachAction{}
-
-	case "\x1b[C", "\x06": // Right / Ctrl-F
-		m.draft.MoveRight()
-		return deskAttachAction{}
-
-	case "\x1b[H", "\x1b[1~", "\x1bOH", "\x01": // Home / Ctrl-A
-		m.draft.MoveHome()
-		return deskAttachAction{}
-
-	case "\x1b[F", "\x1b[4~", "\x1bOF", "\x05": // End / Ctrl-E
-		m.draft.MoveEnd()
-		return deskAttachAction{}
-
-	case "\t":
-		m.draft.Insert("    ", m.newID)
-		return deskAttachAction{}
 	}
 
-	if r, _ := utf8.DecodeRuneInString(k); unicode.IsPrint(r) && utf8.RuneCountInString(k) == 1 {
-		m.draft.Insert(k, m.newID)
+	switch m.KeybindMode() {
+	case deskAttachKeybindDefault:
+		return m.handleKeyDefault(k)
+	case deskAttachKeybindVim:
+		return m.handleKeyVim(k)
+	default:
+		return m.handleKeyEmacs(k)
 	}
-	return deskAttachAction{}
 }
 
 func deskAttachFormatTime(at time.Time) string {
@@ -545,41 +509,159 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 	return rows
 }
 
+func (m *deskAttachModel) modeBadge() (label, style string) {
+	switch m.KeybindMode() {
+	case deskAttachKeybindDefault:
+		return "[DEFAULT]", ansiBold
+	case deskAttachKeybindVim:
+		if m.VimSubmode() == deskAttachVimNormal {
+			if pending := m.editor.vimPendingDisplay(); pending != "" {
+				return fmt.Sprintf("[VIM NORMAL %s]", pending), ansiCyan + ansiBold
+			}
+			return "[VIM NORMAL]", ansiCyan + ansiBold
+		}
+		return "[VIM INSERT]", ansiGreen + ansiBold
+	default:
+		return "[EMACS]", ansiBold
+	}
+}
+
+func (m *deskAttachModel) modeHintLine() string {
+	switch m.KeybindMode() {
+	case deskAttachKeybindDefault:
+		return "Enter send · Alt+Enter newline · Arrows/Home/End edit · Ctrl-T thinking · PgUp/PgDn scroll · /keybinds /detach"
+	case deskAttachKeybindVim:
+		if m.VimSubmode() == deskAttachVimNormal {
+			return "VIM NORMAL: h/j/k/l w/b/e 0/^/$ · i/a/I/A/o/O insert · x/dd/dw/cc/yy/p/u · Ctrl-U/D scroll · /keybinds /detach"
+		}
+		return "VIM INSERT: Esc normal · Enter send · Alt+Enter newline · Ctrl-T thinking · Ctrl-C /detach"
+	default:
+		return "Enter send · Alt+Enter newline · Ctrl-A/E/B/F/K/U/W/Y/D Alt-B/F/D · Ctrl-T thinking · /keybinds /detach"
+	}
+}
+
+// deskAttachRenderBlockCursorLines wraps composer text for Vim NORMAL mode,
+// rendering the rune at cursor with reverse-video while keeping every returned
+// line padded to exact display cell width avail.
+func deskAttachRenderBlockCursorLines(r []rune, cursor, avail int) (lines []string, cursorLine int) {
+	avail = max(1, avail)
+	cursor = vimClampNormalPos(r, cursor)
+	logical := vimLines(r)
+	cursorLine = 0
+
+	emitSegment := func(seg string, curBuf *strings.Builder, cells *int) {
+		safe := strings.ReplaceAll(rpcViewSafe(seg), "\t", "    ")
+		g := uniseg.NewGraphemes(safe)
+		for g.Next() {
+			gw := g.Width()
+			if *cells > 0 && *cells+gw > avail {
+				lines = append(lines, curBuf.String()+strings.Repeat(" ", max(0, avail-*cells)))
+				curBuf.Reset()
+				*cells = 0
+			}
+			curBuf.WriteString(g.Str())
+			*cells += gw
+		}
+	}
+
+	for _, sp := range logical {
+		var curBuf strings.Builder
+		cells := 0
+		if cursor >= sp.start && cursor <= sp.end {
+			if sp.start == sp.end {
+				cursorLine = len(lines)
+				curBuf.WriteString(ansiInvert + " " + ansiReset)
+				cells = 1
+			} else {
+				c := min(cursor, sp.end-1)
+				emitSegment(string(r[sp.start:c]), &curBuf, &cells)
+				at := strings.ReplaceAll(rpcViewSafe(string(r[c:c+1])), "\t", " ")
+				if at == "" {
+					at = " "
+				}
+				atW := deskAttachCellWidth(at)
+				if cells > 0 && cells+atW > avail {
+					lines = append(lines, curBuf.String()+strings.Repeat(" ", max(0, avail-cells)))
+					curBuf.Reset()
+					cells = 0
+				}
+				cursorLine = len(lines)
+				curBuf.WriteString(ansiInvert + at + ansiReset)
+				cells += atW
+				emitSegment(string(r[c+1:sp.end]), &curBuf, &cells)
+			}
+		} else {
+			emitSegment(string(r[sp.start:sp.end]), &curBuf, &cells)
+		}
+		lines = append(lines, curBuf.String()+strings.Repeat(" ", max(0, avail-cells)))
+	}
+	if len(lines) == 0 {
+		return []string{ansiInvert + " " + ansiReset + strings.Repeat(" ", max(0, avail-1))}, 0
+	}
+	return lines, cursorLine
+}
+
 func (m *deskAttachModel) renderComposerRows(w, maxRows int) []string {
 	w = max(12, w)
 	maxRows = max(1, maxRows)
+	isVim := m.KeybindMode() == deskAttachKeybindVim
+	isVimNormal := isVim && m.VimSubmode() == deskAttachVimNormal
+
 	prefix := "> "
-	contPrefix := "  "
 	if m.draft.Sending {
 		prefix = "… "
+	} else if isVim {
+		if isVimNormal {
+			prefix = "N> "
+		} else {
+			prefix = "I> "
+		}
 	}
 
 	prefixWidth := deskAttachCellWidth(prefix)
+	contPrefix := strings.Repeat(" ", prefixWidth)
+	avail := max(4, w-prefixWidth)
+
 	if m.draft.Text == "" {
-		placeholder := "Type a message or /new /reconcile /ack /status /detach…"
+		placeholder := "Type a message or /new /reconcile /ack /status /keybinds /detach…"
 		if !m.alive {
 			placeholder = "Daemon offline — draft here is preserved until reconnect…"
+		} else if isVimNormal {
+			placeholder = "NORMAL — i/a/o insert · h/j/k/l scroll · /keybinds /detach…"
+		} else if isVim {
+			placeholder = "Type a message (Esc for NORMAL) or /keybinds /detach…"
 		}
-		return []string{ansiBold + prefix + ansiReset + ansiDim + rpcViewFit("▏"+placeholder, max(1, w-prefixWidth)) + ansiReset}
+		cursorMark := "▏"
+		if isVimNormal {
+			cursorMark = "█"
+		}
+		return []string{ansiBold + prefix + ansiReset + ansiDim + rpcViewFit(cursorMark+placeholder, max(1, w-prefixWidth)) + ansiReset}
 	}
 
 	m.draft.clampCursor()
 	r := m.draft.runes()
-	withCursor := rpcViewSafe(string(r[:m.draft.Cursor])) + "▏" + rpcViewSafe(string(r[m.draft.Cursor:]))
-	avail := max(4, w-prefixWidth)
-	wrapped := rpcViewLines(withCursor, avail)
-	if len(wrapped) == 0 {
-		wrapped = []string{"▏"}
+	var wrapped []string
+	cursorLine := 0
+	preFitted := false
+	if isVimNormal {
+		wrapped, cursorLine = deskAttachRenderBlockCursorLines(r, m.draft.Cursor, avail)
+		preFitted = true
+	} else {
+		withCursor := rpcViewSafe(string(r[:m.draft.Cursor])) + "▏" + rpcViewSafe(string(r[m.draft.Cursor:]))
+		wrapped = rpcViewLines(withCursor, avail)
+		if len(wrapped) == 0 {
+			wrapped = []string{"▏"}
+		}
+		cursorLine = len(wrapped) - 1
+		for i, l := range wrapped {
+			if strings.ContainsRune(l, '▏') {
+				cursorLine = i
+				break
+			}
+		}
 	}
 
 	// Keep the line containing the cursor visible inside the bounded composer box.
-	cursorLine := len(wrapped) - 1
-	for i, l := range wrapped {
-		if strings.ContainsRune(l, '▏') {
-			cursorLine = i
-			break
-		}
-	}
 	start := 0
 	if len(wrapped) > maxRows {
 		start = max(0, cursorLine-maxRows+1)
@@ -595,12 +677,19 @@ func (m *deskAttachModel) renderComposerRows(w, maxRows int) []string {
 		if i == 0 && start == 0 {
 			p = prefix
 		}
-		out = append(out, ansiBold+p+ansiReset+rpcViewFit(l, avail))
+		body := l
+		if !preFitted {
+			body = rpcViewFit(l, avail)
+		}
+		out = append(out, ansiBold+p+ansiReset+body)
 	}
 	return out
 }
 
 func (m *deskAttachModel) renderStatusLine(w int) string {
+	badge, badgeStyle := m.modeBadge()
+	badgeW := deskAttachCellWidth(badge)
+
 	var parts []string
 	if m.statusMsg != "" {
 		parts = append(parts, m.statusMsg)
@@ -626,7 +715,14 @@ func (m *deskAttachModel) renderStatusLine(w int) string {
 	case "err":
 		style = ansiRed
 	}
-	return deskAttachStyleLine(style, rpcViewOneLine(text), w)
+	if badgeW >= w {
+		return deskAttachStyleLine(badgeStyle, badge, w)
+	}
+	rest := rpcViewFit(" "+rpcViewOneLine(text), w-badgeW)
+	if style == "" {
+		return badgeStyle + badge + ansiReset + rest
+	}
+	return badgeStyle + badge + ansiReset + style + rest + ansiReset
 }
 
 // Render renders the complete w×h terminal frame starting at cursor home with
@@ -730,7 +826,7 @@ func (m *deskAttachModel) Render(w, h int, _ time.Time) string {
 		visible = append(visible, strings.Repeat(" ", w))
 	}
 
-	hint := "Enter send · Alt+Enter newline · Ctrl-T thinking · PgUp/PgDn scroll · /new /reconcile /ack /status /detach"
+	hint := m.modeHintLine()
 	var screen []string
 	screen = append(screen, top...)
 	screen = append(screen, visible...)

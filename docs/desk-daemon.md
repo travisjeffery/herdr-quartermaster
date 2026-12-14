@@ -51,7 +51,7 @@ Layer 2 callers (`QUARTERMASTER_LAYER=exec`) are refused all `quartermaster desk
 All commands require operator authority (refused under `QUARTERMASTER_LAYER=exec`):
 
 ```text
-quartermaster desk attach [--start] [--wait 30s] [--limit N] [--client ID] [--show-thinking]
+quartermaster desk attach [--start] [--wait 30s] [--limit N] [--client ID] [--show-thinking] [--keybinds default|emacs|vim]
 quartermaster desk [--direct] [--no-start]    # when [desk] daemon = true
 quartermaster desk daemon start [--fresh] [--wait 30s] [--json]
 quartermaster desk daemon stop [--wait 30s]
@@ -68,13 +68,14 @@ quartermaster desk daemon inputs [--id <input_id>] [--uncertain] [--json]
 quartermaster desk daemon reconcile <input_id> [--decision D] [--note N] [--json]
 ```
 
-Optional `[desk]` settings in `config.toml` (all default off):
+Optional `[desk]` settings in `config.toml` (defaults shown):
 
 ```toml
 [desk]
 daemon = false
 context_headroom_tokens = 0
 inbox_socket = false
+keybinds = "emacs"    # "emacs" (default), "vim", or "default"
 ```
 
 ### Opt-in `[desk] daemon = true` behavior
@@ -123,9 +124,14 @@ inbox_socket = true   # accept desk-inbox.sock wakeups when no in-process desk T
   - `/ack [<id>...]` — list pending handoff references or acknowledge relayed delegation results / manual desk notices.
   - `/status` — fetch and display live daemon status.
   - `/thinking` (`Ctrl-T`) — expand or collapse muted assistant thinking deltas.
+  - `/keybinds [default|emacs|vim]` — show or switch the composer keybind mode at runtime (`[DEFAULT]`, `[EMACS]`, or `[VIM INSERT]`/`[VIM NORMAL]` badge in the status line).
   - `/resync` (`Ctrl-R`) — reload snapshot and reconnect the live stream (preserving any unsent draft).
-  - `/detach` (or `Ctrl-C` / `Esc` when idle) — detach cleanly while leaving the background desk daemon running untouched.
+  - `/detach` (or `Ctrl-C`, plus `Esc` when idle outside `vim` mode) — detach cleanly while leaving the background desk daemon running untouched.
   - `Enter` sends, `Alt+Enter` / `Ctrl-J` inserts a newline, `PgUp` / `PgDn` scrolls history, `Ctrl-G` returns to live follow, and `//<text>` sends literal text starting with `/`.
+- **Selectable composer keybind modes (`[desk] keybinds`, `--keybinds`, `/keybinds`):**
+  - `emacs` (default): readline-style editing (`Ctrl-A`/`E` line start/end, `Ctrl-B`/`F` char, `Alt-B`/`F` word, `Ctrl-P`/`N` multiline navigation or timeline scroll, `Ctrl-D` forward-delete when non-empty or detach when empty, `Ctrl-K`/`U`/`W`, `Alt-Backspace`, `Alt-D` kill to kill-ring, `Ctrl-Y` yank, `Alt-Y` yank-pop).
+  - `vim`: modal editing starting in `INSERT` with `[VIM INSERT]` / `[VIM NORMAL]` badges (`I>` / `N>` prompt and block cursor in `NORMAL`). `Esc` enters `NORMAL` instead of detaching (detach via `/detach` or `Ctrl-C` when idle). Supports motions (`h/j/k/l`, `w/b/e`, `0/^/$`, `gg/G`), insert entry (`i/a/I/A/o/O`), operators/edits (`x/X`, `dd/dw/D`, `cc/cw/C/S`, `yy/Y`, `p/P`, `u`, operator+motion combos), count prefixes (`3l`, `2dw`, `d2w`, `2dd`, `2yy`, `2p`, `2u`), timeline scrolling in `NORMAL` (`Ctrl-U`/`Ctrl-D`, `Ctrl-B`/`Ctrl-F`, `Ctrl-Y`/`Ctrl-E`, plus `k`/`j`/`gg`/`G` when the composer is single-line/empty), UTF-8 rune safety, and bracketed paste without executing Normal commands.
+  - `default`: clean standard line editing (arrows, `Home`/`End`, `Ctrl-Left`/`Ctrl-Right`, `Backspace`/`Delete`, `Tab`, `Alt+Enter` newline) without Emacs or Vim chord overrides.
 
 ## Local socket protocol and HTTP/SSE projection helpers
 

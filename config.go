@@ -545,6 +545,12 @@ type DelegatedConfig struct {
 	EscalateNeedsMeSeconds *int `toml:"escalate_needs_me_seconds"`
 }
 
+const (
+	deskKeybindsDefault = "default"
+	deskKeybindsEmacs   = "emacs"
+	deskKeybindsVim     = "vim"
+)
+
 // DeskConfig is [desk] in config.toml: opt-in settings for the supervised
 // background desk daemon. Omitting [desk] keeps the default in-process Pi
 // desk TUI unchanged.
@@ -559,6 +565,23 @@ type DeskConfig struct {
 	// desk-inbox.sock wakeup channel when no in-process Pi desk TUI owns it
 	// (default false).
 	InboxSocket bool `toml:"inbox_socket"`
+	// Keybinds selects the composer editor keybind mode for `quartermaster desk
+	// attach`: "emacs" (default, preserving readline-style shortcuts), "vim"
+	// (modal NORMAL/INSERT editing), or "default" (standard line editing).
+	Keybinds string `toml:"keybinds"`
+}
+
+func (d DeskConfig) keybindsMode() string {
+	switch d.Keybinds {
+	case "", deskKeybindsEmacs:
+		return deskKeybindsEmacs
+	case deskKeybindsDefault:
+		return deskKeybindsDefault
+	case deskKeybindsVim:
+		return deskKeybindsVim
+	default:
+		return deskKeybindsEmacs
+	}
 }
 
 func (c Config) validateDesk(md *toml.MetaData) error {
@@ -571,6 +594,11 @@ func (c Config) validateDesk(md *toml.MetaData) error {
 	}
 	if c.Desk.ContextHeadroom < 0 || c.Desk.ContextHeadroom > 1<<24 {
 		return errors.New("[desk] context_headroom_tokens must be between 0 and 16777216")
+	}
+	switch c.Desk.Keybinds {
+	case "", deskKeybindsDefault, deskKeybindsEmacs, deskKeybindsVim:
+	default:
+		return fmt.Errorf("[desk] unknown keybinds %q (default, emacs, or vim)", c.Desk.Keybinds)
 	}
 	return nil
 }

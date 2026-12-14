@@ -2052,3 +2052,58 @@ reap_on_close = true
 		})
 	}
 }
+
+func TestDeskKeybindsConfig(t *testing.T) {
+	writeCfg := func(t *testing.T, body string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("default when omitted is emacs", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\n")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig() error = %v", err)
+		}
+		if cfg.Desk.Keybinds != "" || cfg.Desk.keybindsMode() != deskKeybindsEmacs {
+			t.Fatalf("Desk.Keybinds=%q keybindsMode()=%q, want \"\" / %q", cfg.Desk.Keybinds, cfg.Desk.keybindsMode(), deskKeybindsEmacs)
+		}
+	})
+
+	for _, mode := range []string{deskKeybindsDefault, deskKeybindsEmacs, deskKeybindsVim} {
+		t.Run("accept/"+mode, func(t *testing.T) {
+			writeCfg(t, "repo = \"/tmp/repo\"\n[desk]\nkeybinds = \""+mode+"\"\n")
+			cfg, err := loadConfig()
+			if err != nil {
+				t.Fatalf("loadConfig(%q) error = %v", mode, err)
+			}
+			if cfg.Desk.Keybinds != mode || cfg.Desk.keybindsMode() != mode {
+				t.Fatalf("Desk.Keybinds=%q keybindsMode()=%q, want %q", cfg.Desk.Keybinds, cfg.Desk.keybindsMode(), mode)
+			}
+		})
+	}
+
+	invalid := map[string]struct {
+		toml string
+		want string
+	}{
+		"vi alias":       {"[desk]\nkeybinds = \"vi\"\n", "[desk] unknown keybinds"},
+		"standard alias": {"[desk]\nkeybinds = \"standard\"\n", "[desk] unknown keybinds"},
+		"uppercase":      {"[desk]\nkeybinds = \"Vim\"\n", "[desk] unknown keybinds"},
+		"whitespace":     {"[desk]\nkeybinds = \" emacs \"\n", "[desk] unknown keybinds"},
+		"unknown value":  {"[desk]\nkeybinds = \"nano\"\n", "[desk] unknown keybinds"},
+		"unknown key":    {"[desk]\nkeybind = \"vim\"\n", "[desk] unknown setting \"keybind\""},
+	}
+	for name, tc := range invalid {
+		t.Run("reject/"+name, func(t *testing.T) {
+			writeCfg(t, "repo = \"/tmp/repo\"\n"+tc.toml)
+			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("loadConfig() err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

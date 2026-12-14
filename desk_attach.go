@@ -22,7 +22,7 @@ import (
 // (refused under QUARTERMASTER_LAYER=exec), maintains a hard chat-only
 // authority wall, and detaches cleanly without disturbing the running daemon.
 
-const deskAttachUsage = "[--start] [--wait 30s] [--limit N] [--client ID] [--show-thinking]"
+const deskAttachUsage = "[--start] [--wait 30s] [--limit N] [--client ID] [--show-thinking] [--keybinds default|emacs|vim]"
 
 const (
 	deskAttachEnterScreen = "\x1b[?1049h\x1b[?25l\x1b[?2004h"
@@ -80,6 +80,7 @@ type deskAttachOpts struct {
 	Limit        int
 	ClientID     string
 	ShowThinking bool
+	Keybinds     string
 
 	Stdin       io.Reader
 	Stdout      io.Writer
@@ -109,6 +110,7 @@ func deskAttachCmd(env commandEnv, args []string) error {
 	limitFlag := fs.Int("limit", deskDaemonEventDefaultLimit, "initial snapshot UI event count")
 	clientFlag := fs.String("client", "", "optional client_id for submitted inputs")
 	showThinkingFlag := fs.Bool("show-thinking", false, "expand muted assistant thinking deltas on startup")
+	keybindsFlag := fs.String("keybinds", "", "composer editor keybind mode: default, emacs, or vim")
 	pos, err := interspersed(fs, args)
 	if errors.Is(err, flag.ErrHelp) {
 		_, err = fmt.Fprintln(env.Stdout, "usage: quartermaster desk attach", deskAttachUsage)
@@ -117,6 +119,15 @@ func deskAttachCmd(env commandEnv, args []string) error {
 	if err != nil || len(pos) > 0 {
 		return errors.New("usage: quartermaster desk attach " + deskAttachUsage)
 	}
+	keybindsSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "keybinds" {
+			keybindsSet = true
+		}
+	})
+	if keybindsSet && strings.TrimSpace(*keybindsFlag) == "" {
+		return fmt.Errorf("invalid --keybinds: unknown keybinds mode %q (want default, emacs, or vim)", *keybindsFlag)
+	}
 
 	return runDeskAttach(env.Cfg, deskAttachOpts{
 		Start:        *startFlag,
@@ -124,6 +135,7 @@ func deskAttachCmd(env commandEnv, args []string) error {
 		Limit:        *limitFlag,
 		ClientID:     *clientFlag,
 		ShowThinking: *showThinkingFlag,
+		Keybinds:     *keybindsFlag,
 		Stdin:        env.Stdin,
 		Stdout:       env.Stdout,
 		Getenv:       getenv,
@@ -160,6 +172,24 @@ func deskAttachProbeLive(dial func() (deskAttachClient, bool)) (DeskDaemonStatus
 	return st, st.Alive
 }
 
+func resolveDeskAttachKeybinds(cfgVal, flagVal string) (deskAttachKeybindMode, error) {
+	if flagVal != "" {
+		mode, err := parseDeskKeybindsMode(flagVal)
+		if err != nil {
+			return "", fmt.Errorf("invalid --keybinds: %w", err)
+		}
+		return mode, nil
+	}
+	if cfgVal != "" {
+		mode, err := parseDeskKeybindsMode(cfgVal)
+		if err != nil {
+			return "", fmt.Errorf("invalid [desk] keybinds: %w", err)
+		}
+		return mode, nil
+	}
+	return deskAttachKeybindEmacs, nil
+}
+
 func runDeskAttach(cfg Config, opts deskAttachOpts) error {
 	getenv := opts.Getenv
 	if getenv == nil {
@@ -170,6 +200,11 @@ func runDeskAttach(cfg Config, opts deskAttachOpts) error {
 		return fmt.Errorf("%w: `quartermaster desk attach` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) so the bead's autonomy level decides, and leave a step above it on its bead as needs_me for %s",
 			errLayer2Operator, op, layerEnv, layerExec, op)
 	}
+	resolvedKeybinds, err := resolveDeskAttachKeybinds(cfg.Desk.Keybinds, opts.Keybinds)
+	if err != nil {
+		return err
+	}
+	opts.Keybinds = string(resolvedKeybinds)
 	if opts.Limit <= 0 {
 		opts.Limit = deskDaemonEventDefaultLimit
 	}
@@ -305,9 +340,15 @@ func newDeskAttachSession(parent context.Context, opts deskAttachOpts, wake func
 	if wake == nil {
 		wake = func() {}
 	}
+	mode := deskAttachKeybindEmacs
+	if opts.Keybinds != "" {
+		if parsed, err := parseDeskKeybindsMode(opts.Keybinds); err == nil {
+			mode = parsed
+		}
+	}
 	ctx, cancel := context.WithCancel(parent)
 	return &deskAttachSession{
-		model:       newDeskAttachModel(opts.ClientID, opts.ShowThinking),
+		model:       newDeskAttachModelWithKeybinds(opts.ClientID, opts.ShowThinking, mode),
 		dial:        opts.Dial,
 		limit:       opts.Limit,
 		backoffBase: opts.BackoffBase,
