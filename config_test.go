@@ -2107,3 +2107,52 @@ func TestDeskKeybindsConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigDeskResponsesOnly(t *testing.T) {
+	writeCfg := func(t *testing.T, body string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("default when omitted is false", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\n")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig() error = %v", err)
+		}
+		if cfg.Desk.ResponsesOnly {
+			t.Fatalf("Desk.ResponsesOnly = true, want false")
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "true", raw: "true", want: true},
+		{name: "false", raw: "false", want: false},
+	} {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			writeCfg(t, "repo = \"/tmp/repo\"\n[desk]\nresponses_only = "+tc.raw+"\n")
+			cfg, err := loadConfig()
+			if err != nil {
+				t.Fatalf("loadConfig(%s) error = %v", tc.raw, err)
+			}
+			if cfg.Desk.ResponsesOnly != tc.want {
+				t.Fatalf("Desk.ResponsesOnly = %v, want %v", cfg.Desk.ResponsesOnly, tc.want)
+			}
+		})
+	}
+
+	t.Run("reject typo key", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\n[desk]\nresponse_only = true\n")
+		if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), `[desk] unknown setting "response_only"`) {
+			t.Fatalf("loadConfig() err = %v, want unknown setting", err)
+		}
+	})
+}

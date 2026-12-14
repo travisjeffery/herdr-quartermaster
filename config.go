@@ -569,6 +569,10 @@ type DeskConfig struct {
 	// attach`: "emacs" (default, preserving readline-style shortcuts), "vim"
 	// (modal NORMAL/INSERT editing), or "default" (standard line editing).
 	Keybinds string `toml:"keybinds"`
+	// ResponsesOnly starts `quartermaster desk attach` in responses-only mode,
+	// hiding thinking lines and tool-execution rows while retaining all
+	// underlying segments in memory (default false).
+	ResponsesOnly bool `toml:"responses_only"`
 }
 
 func (d DeskConfig) keybindsMode() string {
