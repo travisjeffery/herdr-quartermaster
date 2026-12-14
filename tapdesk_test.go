@@ -811,7 +811,9 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		"Externally blocked task",
 		"qm_desk_draft_v1",
 		"qm_desk_markdown_v1",
+		"qm_desk_keybind_mode_v1",
 		"qmDeskMarkdown",
+		"qmDeskKeybinds",
 		"Last-Event-ID",
 		"reset_required",
 		"/desk/messages",
@@ -1349,6 +1351,533 @@ func TestTapDeskMarkdownUnitSuite(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("web/inbox/markdown_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTapDeskKeybindsUnitSuite(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "keybinds_test.mjs"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web/inbox/keybinds_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTapDeskKeybindsRuntimeFlows(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	scriptPath := filepath.Join(t.TempDir(), "desk_keybinds_runtime_test.mjs")
+	harness := `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const markdownJS = fs.readFileSync(process.argv[2], 'utf8');
+const keybindsJS = fs.readFileSync(process.argv[3], 'utf8');
+const deskJS = fs.readFileSync(process.argv[4], 'utf8');
+
+class MockText {
+  constructor(text) {
+    this.nodeType = 3;
+    this.tagName = '#TEXT';
+    this.textContent = String(text);
+    this.children = [];
+    this.attrs = {};
+  }
+}
+
+class MockClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...cs) { cs.forEach(c => this.set.add(c)); this.el._className = [...this.set].join(' '); }
+  remove(...cs) { cs.forEach(c => this.set.delete(c)); this.el._className = [...this.set].join(' '); }
+  toggle(c, force) {
+    if (force === undefined) { this.set.has(c) ? this.set.delete(c) : this.set.add(c); }
+    else if (force) this.set.add(c); else this.set.delete(c);
+    this.el._className = [...this.set].join(' ');
+  }
+  contains(c) { return this.set.has(c); }
+}
+
+class MockEl {
+  constructor(tag, id = '', byId = null) {
+    this.tagName = tag.toUpperCase();
+    this._id = id;
+    this._byId = byId;
+    if (id && byId) byId.set(id, this);
+    this.parentNode = null;
+    this.attrs = {};
+    this.children = [];
+    this.listeners = {};
+    this.style = {};
+    this._className = '';
+    this.classList = new MockClassList(this);
+    this.textContent = '';
+    this.value = '';
+    this.placeholder = '';
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    this.disabled = false;
+    this.checked = false;
+    this.open = false;
+    this._scrollTop = 700;
+    this.smoothLag = false;
+    this.scrollToCalls = [];
+    this.scrollHeight = 1000;
+    this.clientHeight = 300;
+    this.blurred = false;
+  }
+  get scrollTop() { return this._scrollTop; }
+  set scrollTop(v) {
+    // When smoothLag is enabled, simulate CSS scroll-behavior: smooth leaving scrollTop lagging synchronously.
+    if (!this.smoothLag) this._scrollTop = v;
+  }
+  scrollTo(opts) {
+    this.scrollToCalls.push(opts);
+    if (opts && typeof opts.top === 'number') {
+      if (opts.behavior === 'instant' || !this.smoothLag) {
+        this._scrollTop = opts.top;
+      }
+    }
+  }
+  get id() { return this._id; }
+  set id(v) {
+    this._id = String(v || '');
+    if (this._id && this._byId) this._byId.set(this._id, this);
+  }
+  set className(v) {
+    this._className = v;
+    this.classList.set = new Set(String(v).split(/\s+/).filter(Boolean));
+  }
+  get className() { return this._className; }
+  get firstChild() { return this.children[0] || null; }
+  get childNodes() { return this.children; }
+  appendChild(c) {
+    c.parentNode = this;
+    this.children.push(c);
+    return c;
+  }
+  insertBefore(c, ref) {
+    c.parentNode = this;
+    const idx = this.children.indexOf(ref);
+    if (idx === -1) this.children.push(c);
+    else this.children.splice(idx, 0, c);
+    return c;
+  }
+  removeChild(c) {
+    const i = this.children.indexOf(c);
+    if (i >= 0) {
+      this.children.splice(i, 1);
+      c.parentNode = null;
+    }
+    return c;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  setSelectionRange(start, end) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
+  focus() { this.blurred = false; }
+  blur() { this.blurred = true; }
+  dispatch(ev, obj = {}) {
+    let prevented = false;
+    const event = {
+      preventDefault() { prevented = true; },
+      ...obj,
+    };
+    (this.listeners[ev] || []).forEach(fn => fn(event));
+    return { prevented };
+  }
+}
+
+class MockStorage {
+  constructor() { this.map = new Map(); }
+  getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { this.map.set(k, String(v)); }
+  removeItem(k) { this.map.delete(k); }
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 25));
+
+function bootEnv({ storage, initialDraft, failNextSubmit = false } = {}) {
+  const byId = new Map();
+  const mk = (tag, id = '', cls = '') => {
+    const e = new MockEl(tag, id, byId);
+    if (cls) e.className = cls;
+    return e;
+  };
+
+  const shell = mk('main', 'qm-shell');
+  shell.setAttribute('data-default-tab', 'desk');
+  mk('span', 'qm-desk-dot');
+  mk('a', 'qm-desk-pill');
+  mk('span', 'qm-desk-pill-state');
+
+  const panel = mk('div', 'desk-panel');
+  const head = mk('div', '', 'desk-head');
+  const headActions = mk('div', '', 'desk-head-actions');
+  const formatSeg = mk('div', '', 'desk-seg');
+  const formatMdBtn = mk('button', 'desk-format-md-btn', 'desk-seg-btn active');
+  const formatRawBtn = mk('button', 'desk-format-raw-btn', 'desk-seg-btn');
+  formatSeg.appendChild(formatMdBtn);
+  formatSeg.appendChild(formatRawBtn);
+  const rotateBtn = mk('button', 'desk-rotate-btn');
+  const reconnectBtn = mk('button', 'desk-reconnect-btn');
+  headActions.appendChild(formatSeg);
+  headActions.appendChild(rotateBtn);
+  headActions.appendChild(reconnectBtn);
+  head.appendChild(headActions);
+  panel.appendChild(head);
+
+  mk('span', 'desk-status-tag');
+  mk('span', 'desk-session-tag');
+  mk('div', 'desk-banners');
+  mk('div', 'desk-handoff-strip');
+  const timeline = mk('div', 'desk-timeline');
+  const jumpBtn = mk('button', 'desk-jump-latest', 'btn btn-sm btn-primary jump-latest hidden');
+  const form = mk('form', 'desk-composer', 'desk-composer');
+  const input = mk('textarea', 'desk-input', 'composer-input');
+  const sendBtn = mk('button', 'desk-send-btn');
+  const composerStatus = mk('div', '', 'composer-status');
+  const statusText = mk('span', 'desk-composer-status');
+  const draftMeta = mk('span', 'desk-draft-meta');
+  composerStatus.appendChild(statusText);
+  composerStatus.appendChild(draftMeta);
+  form.appendChild(input);
+  form.appendChild(composerStatus);
+  panel.appendChild(timeline);
+  panel.appendChild(form);
+
+  const localStorage = storage || new MockStorage();
+  const sessionStorage = new MockStorage();
+  if (initialDraft) {
+    localStorage.setItem('qm_desk_draft_v1', JSON.stringify(initialDraft));
+  }
+
+  const submitted = [];
+  let failSubmit = failNextSubmit;
+  const mockFetch = async (url, opts = {}) => {
+    if (url.startsWith('/desk/snapshot')) {
+      return {
+        status: 200,
+        ok: true,
+        async text() {
+          return JSON.stringify({
+            ok: true,
+            snapshot: {
+              stream_id: 'dstream-kb',
+              last_seq: 1,
+              cursor: 'dstream-kb:1',
+              status: { alive: true, phase: 'idle', busy: false, session_id: 'sess-kb-1' },
+              events: [{ seq: 1, stream_id: 'dstream-kb', kind: 'assistant_message', turn_id: 't-1', text: 'Ready **now**.' }],
+              inputs: [],
+              uncertain_inputs: [],
+              handoff_refs: [],
+            },
+          });
+        },
+      };
+    }
+    if (url.startsWith('/desk/events')) {
+      return {
+        status: 200,
+        ok: true,
+        body: { getReader() { return { read() { return new Promise(() => {}); } }; } },
+      };
+    }
+    if (url === '/desk/messages') {
+      const body = JSON.parse(opts.body);
+      submitted.push(body);
+      if (failSubmit) {
+        failSubmit = false;
+        throw new Error('transient network drop');
+      }
+      return {
+        status: 202,
+        ok: true,
+        async text() {
+          return JSON.stringify({
+            ok: true,
+            input: { input_id: body.input_id, text: body.text, state: 'admitted', admitted_at: '2026-12-14T20:00:00Z' },
+          });
+        },
+      };
+    }
+    if (url === '/desk/rotate') {
+      return {
+        status: 200,
+        ok: true,
+        async text() {
+          return JSON.stringify({ ok: true, status: { alive: true, phase: 'idle', session_id: 'sess-kb-2' } });
+        },
+      };
+    }
+    return { status: 200, ok: true, async text() { return '{}'; } };
+  };
+
+  const doc = {
+    visibilityState: 'visible',
+    activeElement: input,
+    body: mk('body'),
+    getElementById: (id) => byId.get(id) || null,
+    querySelectorAll: () => [],
+    createElement: (tag) => new MockEl(tag, '', byId),
+    createTextNode: (text) => new MockText(text),
+    addEventListener: () => {},
+  };
+  const win = {
+    localStorage,
+    sessionStorage,
+    crypto: globalThis.crypto,
+    location: { hash: '', reload() {} },
+    addEventListener: () => {},
+  };
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    navigator: {},
+    fetch: mockFetch,
+    AbortController,
+    TextDecoder,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Array,
+    Object,
+    Boolean,
+    Uint8Array,
+    RegExp,
+    Set,
+    URL,
+    parseInt,
+    encodeURIComponent,
+  });
+
+  vm.runInContext(markdownJS, ctx);
+  vm.runInContext(keybindsJS, ctx);
+  vm.runInContext(deskJS, ctx);
+
+  return {
+    byId,
+    panel,
+    headActions,
+    composerStatus,
+    formatMdBtn,
+    formatRawBtn,
+    rotateBtn,
+    timeline,
+    jumpBtn,
+    form,
+    input,
+    sendBtn,
+    localStorage,
+    submitted,
+    setFailSubmit(v) { failSubmit = v; },
+  };
+}
+
+// 1. Default Emacs mode mounts toolbar selector before rotateBtn (Emacs selected, Vim/Standard opt-in) and hides Vim badge.
+const env = bootEnv({
+  initialDraft: { text: 'alpha beta', pendingInputId: 'web-retry-1', pendingText: 'alpha beta' },
+});
+await flush();
+
+const emacsBtn = env.byId.get('desk-keybind-emacs-btn');
+const vimBtn = env.byId.get('desk-keybind-vim-btn');
+const stdBtn = env.byId.get('desk-keybind-standard-btn');
+const vimBadge = env.byId.get('desk-vim-badge');
+const kbSeg = env.byId.get('desk-keybind-seg');
+assert.ok(emacsBtn && vimBtn && stdBtn && vimBadge && kbSeg, 'keybind controls and Vim badge mounted');
+assert.equal(env.headActions.children.indexOf(kbSeg), env.headActions.children.indexOf(env.rotateBtn) - 1, 'keybind selector sits before rotate button');
+assert.equal(kbSeg.children[0], emacsBtn, 'Emacs is first/default button in toolbar selector');
+assert.equal(env.composerStatus.children[0], vimBadge, 'Vim badge sits at start of composer-status');
+assert.equal(emacsBtn.getAttribute('aria-pressed'), 'true', 'Emacs active by default');
+assert.equal(vimBtn.getAttribute('aria-pressed'), 'false', 'Vim opt-in by default');
+assert.equal(stdBtn.getAttribute('aria-pressed'), 'false', 'Standard opt-in by default');
+assert.equal(env.panel.getAttribute('data-keybind-mode'), 'emacs');
+assert.equal(vimBadge.classList.contains('hidden'), true);
+
+// 2. Default Emacs mode works immediately without clicking toggle: cursor-only motion preserves pendingInputId, edit invalidates pendingInputId.
+env.input.setSelectionRange(10, 10);
+const ctrlARes = env.input.dispatch('keydown', { key: 'a', ctrlKey: true });
+assert.equal(ctrlARes.prevented, true);
+assert.equal(env.input.selectionStart, 0);
+let savedDraft = JSON.parse(env.localStorage.getItem('qm_desk_draft_v1'));
+assert.equal(savedDraft.pendingInputId, 'web-retry-1', 'cursor-only motion preserves pendingInputId');
+
+// Alt-F + Ctrl-K performs partial edit, persists remaining draft, and clears stale pendingInputId.
+env.input.dispatch('keydown', { key: 'f', altKey: true });
+assert.equal(env.input.selectionStart, 5);
+env.input.dispatch('keydown', { key: 'k', ctrlKey: true });
+assert.equal(env.input.value, 'alpha');
+savedDraft = JSON.parse(env.localStorage.getItem('qm_desk_draft_v1'));
+assert.equal(savedDraft.text, 'alpha');
+assert.equal(savedDraft.pendingInputId, '', 'Emacs edit clears stale pendingInputId');
+// Ctrl-Y yanks killed text back cleanly.
+env.input.dispatch('keydown', { key: 'y', ctrlKey: true });
+assert.equal(env.input.value, 'alpha beta');
+// Full-line kill removes empty draft key cleanly; yank restores it.
+env.input.dispatch('keydown', { key: 'a', ctrlKey: true });
+env.input.dispatch('keydown', { key: 'k', ctrlKey: true });
+assert.equal(env.input.value, '');
+assert.equal(env.localStorage.getItem('qm_desk_draft_v1'), null);
+env.input.dispatch('keydown', { key: 'y', ctrlKey: true });
+assert.equal(env.input.value, 'alpha beta');
+
+// Opt-in Standard mode persists preference and stops intercepting Ctrl-A.
+stdBtn.dispatch('click');
+assert.equal(env.localStorage.getItem('qm_desk_keybind_mode_v1'), 'standard');
+assert.equal(stdBtn.getAttribute('aria-pressed'), 'true');
+assert.equal(emacsBtn.getAttribute('aria-pressed'), 'false');
+assert.equal(env.input.dispatch('keydown', { key: 'a', ctrlKey: true }).prevented, false);
+
+// 3. Opt-in Vim mode: INSERT -> NORMAL via Esc without blurring, pending badge, edits, undo, timeline scroll.
+vimBtn.dispatch('click');
+assert.equal(env.localStorage.getItem('qm_desk_keybind_mode_v1'), 'vim');
+assert.equal(vimBadge.classList.contains('hidden'), false);
+assert.equal(vimBadge.textContent, 'INSERT');
+assert.equal(env.input.classList.contains('vim-normal'), false);
+
+// Simulate transient failed submit to establish a retryable pendingInputId.
+env.setFailSubmit(true);
+env.input.dispatch('keydown', { key: 'Enter', ctrlKey: true });
+await flush();
+assert.equal(env.submitted.length, 1);
+const retryId = env.submitted[0].input_id;
+assert.ok(retryId, 'submit allocated input_id');
+
+// Esc enters NORMAL without blurring and preserves draft + pendingInputId.
+const escRes = env.input.dispatch('keydown', { key: 'Escape' });
+assert.equal(escRes.prevented, true);
+assert.equal(env.input.blurred, false);
+assert.equal(vimBadge.textContent, 'NORMAL');
+assert.equal(env.input.classList.contains('vim-normal'), true);
+
+// Timeline scroll in NORMAL mode (Ctrl-U and J/K) uses instant scrollTo even under CSS smooth-scroll lag,
+// updates scrollTop & jumpBtn, preserves pendingInputId, and stays unstuck when subsequent SSE updates render.
+env.timeline.scrollTop = 700;
+env.timeline.smoothLag = true;
+env.timeline.scrollToCalls = [];
+const scrollUp = env.input.dispatch('keydown', { key: 'u', ctrlKey: true });
+assert.equal(scrollUp.prevented, true);
+assert.equal(env.timeline.scrollTop, 550);
+assert.deepEqual({ ...env.timeline.scrollToCalls[0] }, { top: 550, behavior: 'instant' });
+assert.equal(env.jumpBtn.classList.contains('hidden'), false, 'jumpBtn visible immediately under smooth-scroll CSS');
+// Rapid repeated K accumulates from instant 550 -> 478 rather than stale 700.
+env.input.dispatch('keydown', { key: 'K', shiftKey: true });
+assert.equal(env.timeline.scrollTop, 478);
+assert.deepEqual({ ...env.timeline.scrollToCalls[1] }, { top: 478, behavior: 'instant' });
+env.input.dispatch('keydown', { key: 'J', shiftKey: true });
+assert.equal(env.timeline.scrollTop, 550);
+// Re-rendering via Markdown/Raw toggle while unstuck must NOT snap back to bottom.
+env.formatRawBtn.dispatch('click');
+assert.equal(env.timeline.scrollTop, 550, 'scroll position stays unstuck after timeline re-render');
+env.timeline.smoothLag = false;
+savedDraft = JSON.parse(env.localStorage.getItem('qm_desk_draft_v1'));
+assert.equal(savedDraft.pendingInputId, retryId, 'timeline scroll preserves pendingInputId');
+
+// Context rotation preserves Vim NORMAL state and draft.
+env.rotateBtn.dispatch('click');
+await flush();
+assert.equal(vimBadge.textContent, 'NORMAL', 'Vim NORMAL survives Markdown toggle and context rotation');
+assert.equal(env.input.value, 'alpha beta');
+
+// Pending count+operator appears in Vim badge ("NORMAL · 2d").
+env.input.dispatch('keydown', { key: '2' });
+env.input.dispatch('keydown', { key: 'd' });
+assert.equal(vimBadge.textContent, 'NORMAL · 2d');
+env.input.dispatch('keydown', { key: 'Escape' });
+assert.equal(vimBadge.textContent, 'NORMAL');
+
+// IME composition guard in Vim NORMAL/INSERT.
+env.input.dispatch('compositionstart');
+const imeRes = env.input.dispatch('keydown', { key: 'x' });
+assert.equal(imeRes.prevented, false);
+assert.equal(env.input.value, 'alpha beta');
+env.input.dispatch('compositionend');
+
+// Retry send from Vim NORMAL mode sends exact same input_id, clears draft, and returns to INSERT mode.
+env.input.dispatch('keydown', { key: 'Enter', metaKey: true });
+await flush();
+assert.equal(env.submitted.length, 2);
+assert.equal(env.submitted[1].input_id, retryId, 'retry from Vim NORMAL reused exact pendingInputId');
+assert.equal(env.input.value, '');
+assert.equal(vimBadge.textContent, 'INSERT', 'successful send resets Vim back to INSERT for next prompt');
+
+// Vim edits + cursor-move paste undo (no duplicate snapshot) + Ctrl-[ inside live composer persist draft accurately.
+env.input.value = 'one two\nthree';
+env.input.setSelectionRange(13, 13);
+env.input.dispatch('input');
+env.input.dispatch('keydown', { key: '[', ctrlKey: true });
+assert.equal(vimBadge.textContent, 'NORMAL');
+env.input.dispatch('keydown', { key: 'g' });
+env.input.dispatch('keydown', { key: 'g' });
+env.input.dispatch('keydown', { key: 'd' });
+env.input.dispatch('keydown', { key: 'w' });
+assert.equal(env.input.value, 'two\nthree');
+assert.equal(JSON.parse(env.localStorage.getItem('qm_desk_draft_v1')).text, 'two\nthree');
+// Move cursor (simulating mouse click / passthrough arrow) before pasting; single undo restores pre-paste, second restores pre-dw.
+env.input.setSelectionRange(9, 9);
+env.input.dispatch('mousedown');
+env.input.dispatch('paste');
+env.input.value = 'two\nthree!';
+env.input.setSelectionRange(10, 10);
+env.input.dispatch('input');
+env.input.dispatch('keydown', { key: 'u' });
+assert.equal(env.input.value, 'two\nthree', 'first undo reverts paste');
+env.input.dispatch('keydown', { key: 'u' });
+assert.equal(env.input.value, 'one two\nthree', 'second undo reaches prior dw without duplicate snapshot');
+
+// 4. Fresh boot restores persisted opt-in Vim and Standard modes; throwing localStorage falls back cleanly to Emacs.
+const persistedVimStorage = new MockStorage();
+persistedVimStorage.setItem('qm_desk_keybind_mode_v1', 'vim');
+const env2 = bootEnv({ storage: persistedVimStorage });
+await flush();
+assert.equal(env2.byId.get('desk-keybind-vim-btn').getAttribute('aria-pressed'), 'true');
+assert.equal(env2.byId.get('desk-keybind-emacs-btn').getAttribute('aria-pressed'), 'false');
+assert.equal(env2.byId.get('desk-vim-badge').textContent, 'INSERT');
+
+const persistedStdStorage = new MockStorage();
+persistedStdStorage.setItem('qm_desk_keybind_mode_v1', 'standard');
+const env2b = bootEnv({ storage: persistedStdStorage });
+await flush();
+assert.equal(env2b.byId.get('desk-keybind-standard-btn').getAttribute('aria-pressed'), 'true');
+assert.equal(env2b.byId.get('desk-keybind-emacs-btn').getAttribute('aria-pressed'), 'false');
+
+const throwingStorage = {
+  getItem() { throw new Error('storage blocked'); },
+  setItem() { throw new Error('storage blocked'); },
+  removeItem() { throw new Error('storage blocked'); },
+};
+const env3 = bootEnv({ storage: throwingStorage });
+await flush();
+assert.equal(env3.byId.get('desk-keybind-emacs-btn').getAttribute('aria-pressed'), 'true', 'throwing localStorage falls back to Emacs default');
+assert.equal(env3.byId.get('desk-keybind-vim-btn').getAttribute('aria-pressed'), 'false');
+env3.byId.get('desk-keybind-vim-btn').dispatch('click');
+assert.equal(env3.byId.get('desk-vim-badge').textContent, 'INSERT');
+
+process.exit(0);
+`
+	if err := os.WriteFile(scriptPath, []byte(harness), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(nodeBin, scriptPath, filepath.Join("web", "inbox", "markdown.js"), filepath.Join("web", "inbox", "keybinds.js"), filepath.Join("web", "inbox", "desk.js"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("desk.js keybinds runtime harness failed: %v\n%s", err, string(out))
 	}
 }
 

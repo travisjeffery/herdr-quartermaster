@@ -383,11 +383,19 @@ h1{font-size:1.15rem;margin:0;letter-spacing:-0.015em;white-space:nowrap}
   font-size:1rem;line-height:1.4;resize:vertical;
 }
 .composer-input:focus{outline:2px solid var(--accent);outline-offset:-1px}
+.composer-input.vim-normal{border-color:var(--warn)}
+.composer-input.vim-normal:focus{outline:2px solid var(--warn);outline-offset:-1px}
 .composer-send{min-height:44px;padding:0 16px;flex:none}
 .composer-status{
   display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
   font-size:.76rem;color:var(--muted);min-height:18px;
 }
+#desk-composer-status{margin-right:auto}
+.desk-vim-badge{
+  padding:1px 7px;font-size:.7rem;letter-spacing:.03em;text-transform:uppercase;
+}
+.desk-vim-badge.vim-insert{background:var(--ok-bg);color:var(--ok);border-color:transparent}
+.desk-vim-badge.vim-normal{background:var(--warn-bg);color:var(--warn);border-color:var(--warn)}
 .composer-status .err{color:var(--crit);font-weight:600}
 .composer-status .warn{color:var(--warn);font-weight:600}
 

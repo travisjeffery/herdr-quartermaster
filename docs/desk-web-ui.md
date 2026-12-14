@@ -90,6 +90,50 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   (`qm_desk_markdown_v1`) and switches all assistant text bubbles immediately
   without losing unsent drafts, thinking-disclosure open state, scroll
   position, or live streaming deltas.
+- **Editor keybind modes (`Emacs` default; `Vim` / `Standard` opt-in):** The
+  desk toolbar provides a compact mode selector (`Emacs`, `Vim`, `Standard`)
+  persisted in browser `localStorage` (`qm_desk_keybind_mode_v1`). **Emacs** is
+  enabled by default when no preference is saved (or when `localStorage` is
+  unavailable), while **Vim** and **Standard** are explicitly opt-in via the
+  toolbar selector. All keybind handling runs in a zero-dependency module
+  (`web/inbox/keybinds.js`) embedded inside the page's per-request nonce CSP
+  script bundle without inline handlers or external assets. Switching modes,
+  cursor-only navigation, and timeline scrolling preserve unsent drafts and
+  retryable `input_id`s; only actual text mutations update the saved draft and
+  allocate a fresh `input_id`. IME composition (`isComposing` /
+  `compositionstart`/`compositionend`) and native paste (`Cmd/Ctrl+V`) are
+  never hijacked.
+  - **Emacs (default):** Composer bindings for `Ctrl-A`/`Ctrl-E` (line
+    start/end), `Ctrl-B`/`Ctrl-F` (char left/right), `Ctrl-P`/`Ctrl-N`
+    (prev/next line with preferred column), `Alt-B`/`Alt-F` (word
+    back/forward), `Ctrl-D` (delete forward), `Ctrl-H` (backspace), `Ctrl-K`
+    (kill to end of line), `Ctrl-U` (kill to start of line), `Ctrl-W` /
+    `Alt-Backspace` (kill previous word), `Alt-D` (kill next word), `Ctrl-Y`
+    (yank kill buffer), and `Ctrl-T` (transpose characters). `Cmd/Ctrl+Enter`
+    sends and `Enter` inserts a newline.
+  - **Vim (opt-in):** Modal composer editing with a live `INSERT` / `NORMAL`
+    status badge (including pending counts/operators such as `NORMAL · 2d`)
+    beside the composer status line. Starts in `INSERT` mode (and returns to
+    `INSERT` after a message sends and clears the composer); `Esc` or `Ctrl-[`
+    switches `INSERT` → `NORMAL` (or cancels pending operators/counts in
+    `NORMAL`) without blurring the textarea.
+    - *Send & `Enter` behavior:* `Cmd/Ctrl+Enter` always sends in both
+      `INSERT` and `NORMAL` modes. Plain `Enter` inserts a newline in `INSERT`
+      mode, and in `NORMAL` mode moves to the first non-blank character of the
+      next line without inserting text or accidentally sending.
+    - *`NORMAL` motions & counts:* `h`/`j`/`k`/`l`, `w`/`b`/`e`, `0`/`^`/`$`,
+      `gg`/`G` across multiline drafts, with numeric count prefixes (for
+      example `3w`, `2dd`, `2G`, `d2w`).
+    - *Insert entry:* `i`, `a`, `I`, `A`, `o`, `O`.
+    - *Operators & edits:* `x`/`X`, `dd`/`dw`/`d$`/`D`, `cc`/`cw`/`c$`/`C`,
+      `yy`/`p`/`P` (linewise and characterwise register), `r<c>`, and `u`
+      undo (including atomic undo of insert sessions and pastes).
+    - *Timeline scrolling in `NORMAL` mode:* `Ctrl-U` / `Ctrl-D` scroll the
+      chat timeline up/down by half a page, and `K` / `J` scroll up/down by
+      line steps (all count-aware), keeping `j`/`k` strictly for multiline
+      composer navigation without editing conflicts.
+  - **Standard (opt-in):** Native browser textarea editing; `Enter` inserts a
+    newline and `Cmd/Ctrl+Enter` sends.
 - **Pending delegation results strip (`#desk-handoff-strip`):** Displays only
   actionable unacknowledged delegation results (`delegation_done` /
   `delegation_failed`) with human-readable titles/summaries, status and bead
