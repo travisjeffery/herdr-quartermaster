@@ -190,6 +190,10 @@ type Config struct {
 	// merged and completed rolling-out beads (orphanfinish.go).
 	OrphanFinish OrphanFinishConfig `toml:"orphan_finish"`
 
+	// Reaper configures automatic closing of finished and long-idle Herdr
+	// worker panes and cleanup of stale agy ACP sidecars (panereap.go).
+	Reaper ReaperConfig `toml:"reaper"`
+
 	// InboxRunner configures the opt-in headless inbox runner that drives
 	// autonomous coordinator turns for allowlisted inbox events while the
 	// interactive coordinator is idle or closed (inboxrunner.go, docs/inbox-runner.md).
@@ -1061,6 +1065,128 @@ func (c DesktopConfig) cooldown() time.Duration {
 func (c Config) validateDesktop() error {
 	if c.Desktop.CooldownSeconds != nil && *c.Desktop.CooldownSeconds < 0 {
 		return fmt.Errorf("[desktop] cooldown_seconds %d is negative; use 0 to disable cooldown", *c.Desktop.CooldownSeconds)
+	}
+	return nil
+}
+
+const (
+	defaultReaperFinishedGrace   = 10 * time.Minute
+	defaultReaperIdleTTL         = 30 * time.Minute
+	defaultReaperSidecarTTL      = 6 * time.Hour
+	defaultReaperSidecarInterval = 5 * time.Minute
+)
+
+// ReaperConfig is [reaper]: configures automatic closing of finished and
+// long-idle Herdr worker panes and cleanup of stale agy ACP sidecars.
+// Closing a pane ends only the terminal; worktrees, branches, task state, and
+// on-disk agent session transcripts remain intact for `quartermaster resume`.
+type ReaperConfig struct {
+	// Enabled turns automatic pane and sidecar reaping on or off (default true).
+	Enabled *bool `toml:"enabled"`
+	// FinishedGrace is how long a finished pane (closed bead, merged PR, or
+	// completed/superseded helper/review bead) stays open before the ticker
+	// closes it (default "10m"; "0s" closes on the next eligible sweep).
+	FinishedGrace string `toml:"finished_grace"`
+	// IdleTTL is how long an idle/done pane belonging to an open bead
+	// (needs_me, blocked, or idle/done in_progress/open) may sit at rest
+	// before the ticker closes it (default "30m"; "0s" disables idle-TTL
+	// reaping while keeping finished-pane reaping active).
+	IdleTTL string `toml:"idle_ttl"`
+	// ReapNeedsMe enables idle-TTL reaping of idle panes for needs_me beads
+	// (default true).
+	ReapNeedsMe *bool `toml:"reap_needs_me"`
+	// ReapBlocked enables idle-TTL reaping of idle panes for blocked beads
+	// (default true).
+	ReapBlocked *bool `toml:"reap_blocked"`
+	// ReapIdle enables idle-TTL reaping of idle/done panes for in_progress
+	// and open beads with no active delivery/prompt (default true).
+	ReapIdle *bool `toml:"reap_idle"`
+	// ReapOnClose closes eligible unfocused idle/done Herdr panes during
+	// `quartermaster close` and `quartermaster resolve` (default true).
+	ReapOnClose *bool `toml:"reap_on_close"`
+	// SidecarTTL is how long a stale idle/orphaned `agy acp --gemini-dir`
+	// sidecar process may sit before the reaper sends SIGTERM and clears a
+	// stale antigravity-keyring-unavailable sentinel (default "6h"; "0s"
+	// disables sidecar cleanup).
+	SidecarTTL string `toml:"sidecar_ttl"`
+	// SidecarInterval is how often the ticker sweeps for untracked closed
+	// panes and stale agy ACP sidecars (default "5m"; "0s" disables periodic
+	// sidecar sweeps).
+	SidecarInterval string `toml:"sidecar_interval"`
+}
+
+func (c ReaperConfig) enabled() bool     { return desktopBool(c.Enabled, true) }
+func (c ReaperConfig) reapNeedsMe() bool { return c.enabled() && desktopBool(c.ReapNeedsMe, true) }
+func (c ReaperConfig) reapBlocked() bool { return c.enabled() && desktopBool(c.ReapBlocked, true) }
+func (c ReaperConfig) reapIdle() bool    { return c.enabled() && desktopBool(c.ReapIdle, true) }
+func (c ReaperConfig) reapOnClose() bool { return c.enabled() && desktopBool(c.ReapOnClose, true) }
+
+func parseReaperDuration(raw string, def time.Duration) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("negative duration %q", raw)
+	}
+	return d, nil
+}
+
+func (c ReaperConfig) finishedGrace() time.Duration {
+	d, err := parseReaperDuration(c.FinishedGrace, defaultReaperFinishedGrace)
+	if err != nil {
+		return defaultReaperFinishedGrace
+	}
+	return d
+}
+
+func (c ReaperConfig) idleTTL() time.Duration {
+	d, err := parseReaperDuration(c.IdleTTL, defaultReaperIdleTTL)
+	if err != nil {
+		return defaultReaperIdleTTL
+	}
+	return d
+}
+
+func (c ReaperConfig) sidecarTTL() time.Duration {
+	d, err := parseReaperDuration(c.SidecarTTL, defaultReaperSidecarTTL)
+	if err != nil {
+		return defaultReaperSidecarTTL
+	}
+	return d
+}
+
+func (c ReaperConfig) sidecarInterval() time.Duration {
+	d, err := parseReaperDuration(c.SidecarInterval, defaultReaperSidecarInterval)
+	if err != nil {
+		return defaultReaperSidecarInterval
+	}
+	return d
+}
+
+func (c Config) validateReaper(md *toml.MetaData) error {
+	if md != nil {
+		for _, k := range md.Undecoded() {
+			if len(k) > 1 && k[0] == "reaper" {
+				return fmt.Errorf("[reaper] unknown setting %q", strings.Join(k[1:], "."))
+			}
+		}
+	}
+	if _, err := parseReaperDuration(c.Reaper.FinishedGrace, defaultReaperFinishedGrace); err != nil {
+		return fmt.Errorf("[reaper] finished_grace %q: want a non-negative duration such as 10m (0s for immediate)", c.Reaper.FinishedGrace)
+	}
+	if _, err := parseReaperDuration(c.Reaper.IdleTTL, defaultReaperIdleTTL); err != nil {
+		return fmt.Errorf("[reaper] idle_ttl %q: want a non-negative duration such as 30m (0s to disable)", c.Reaper.IdleTTL)
+	}
+	if _, err := parseReaperDuration(c.Reaper.SidecarTTL, defaultReaperSidecarTTL); err != nil {
+		return fmt.Errorf("[reaper] sidecar_ttl %q: want a non-negative duration such as 6h (0s to disable)", c.Reaper.SidecarTTL)
+	}
+	if _, err := parseReaperDuration(c.Reaper.SidecarInterval, defaultReaperSidecarInterval); err != nil {
+		return fmt.Errorf("[reaper] sidecar_interval %q: want a non-negative duration such as 5m (0s to disable)", c.Reaper.SidecarInterval)
 	}
 	return nil
 }
@@ -2757,6 +2883,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateOrphanFinish(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateReaper(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateInboxRunner(); err != nil {
