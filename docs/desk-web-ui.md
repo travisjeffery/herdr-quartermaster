@@ -62,6 +62,14 @@ All new routes are mounted on the existing Tailscale-bound tap server:
   mid-turn) appear in a dedicated recovery banner showing read-only
   `session_confirmed` evidence with explicit **Acknowledge & clear** and
   **Copy to draft** controls — never automatic resend.
+- **Markdown / Raw toggle:** Assistant text replies render as safe,
+  DOM-constructed Markdown by default (headings, emphasis, inline code, fenced
+  code blocks including unclosed streaming fences, nested lists, blockquotes,
+  horizontal rules, basic tables, and safe `http:`/`https:` links). The desk
+  toolbar's **Markdown / Raw** toggle persists in browser `localStorage`
+  (`qm_desk_markdown_v1`) and switches all assistant text bubbles immediately
+  without losing unsent drafts, thinking-disclosure open state, scroll
+  position, or live streaming deltas.
 - **Explicit context rotation:** Clicking **New context** calls
   `POST /inbox/desk/rotate` between settled turns, appending a visual
   `Model context rotated` divider while keeping all earlier chat messages
@@ -105,6 +113,8 @@ security model as existing tap routes — with zero weakening:
    to require explicit per-card confirmation over signed one-time links.
 5. **XSS-safe rendering:** Server-rendered templates rely on Go `html/template`
    contextual escaping and safe `http`/`https` URL validation. Client-side
-   rendering constructs DOM nodes strictly with `document.createElement` and
+   rendering (including assistant Markdown formatting) constructs DOM nodes
+   strictly with `document.createElement`, `document.createTextNode`, and
    `textContent` (never `innerHTML`, `outerHTML`, `insertAdjacentHTML`, or
-   dynamic script evaluation).
+   dynamic script evaluation), and validates rendered links strictly as
+   `http:`/`https:` with `target="_blank" rel="noopener noreferrer"`.

@@ -850,6 +850,14 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 	}
 
 	// Verify embedded JS contains zero dangerous HTML injection sinks or external CDN references.
+	jsAssets := []struct {
+		name string
+		src  string
+	}{
+		{"web/inbox/desk.js", tapInboxEmbeddedJS},
+		{"web/inbox/markdown.js", tapInboxEmbeddedMarkdownJS},
+		{"inline JS bundle", string(tapInboxInlineJS())},
+	}
 	for _, bannedJS := range []string{
 		"innerHTML",
 		"outerHTML",
@@ -857,12 +865,17 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 		"document.write",
 		"eval(",
 		"new Function",
+		"DOMParser",
+		"createContextualFragment",
+		"srcdoc",
 		"</script",
 		"http://",
 		"https://",
 	} {
-		if strings.Contains(tapInboxEmbeddedJS, bannedJS) {
-			t.Errorf("web/inbox/desk.js contains banned pattern %q", bannedJS)
+		for _, asset := range jsAssets {
+			if strings.Contains(asset.src, bannedJS) {
+				t.Errorf("%s contains banned pattern %q", asset.name, bannedJS)
+			}
 		}
 	}
 	for _, bannedCSS := range []string{"http://", "https://", "@import"} {

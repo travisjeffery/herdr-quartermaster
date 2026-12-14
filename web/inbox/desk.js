@@ -6,6 +6,7 @@
   const LAYOUT_KEY = 'qm_inbox_layout_v1';
   const TAB_KEY = 'qm_inbox_tab_v1';
   const AUTOREFRESH_KEY = 'qm_inbox_autorefresh';
+  const MARKDOWN_KEY = 'qm_desk_markdown_v1';
 
   const storageGet = (store, key) => {
     try {
@@ -61,6 +62,8 @@
     const ts = Date.now().toString(36);
     return `web-${ts}-${randomHex(6)}`;
   };
+
+  const loadMarkdownPreference = () => storageGet(window.localStorage, MARKDOWN_KEY) !== 'raw';
 
   const loadDraftState = () => {
     const raw = storageGet(window.localStorage, DRAFT_KEY);
@@ -325,6 +328,8 @@
       headerPillState: document.getElementById('qm-desk-pill-state'),
       statusTag: document.getElementById('desk-status-tag'),
       sessionTag: document.getElementById('desk-session-tag'),
+      formatMdBtn: document.getElementById('desk-format-md-btn'),
+      formatRawBtn: document.getElementById('desk-format-raw-btn'),
       rotateBtn: document.getElementById('desk-rotate-btn'),
       reconnectBtn: document.getElementById('desk-reconnect-btn'),
       banners: document.getElementById('desk-banners'),
@@ -359,6 +364,8 @@
       ackedIds: Object.create(null),
       liveAckedIds: Object.create(null),
       openThinking: Object.create(null),
+      renderMarkdown: loadMarkdownPreference(),
+      textBubbleRefs: [],
       sending: false,
       rotating: false,
       abortCtrl: null,
@@ -397,7 +404,23 @@
       dom.statusText.className = tone || '';
     };
 
+    const syncFormatControls = () => {
+      const mdOn = state.renderMarkdown;
+      if (dom.formatMdBtn) {
+        dom.formatMdBtn.classList.toggle('active', mdOn);
+        dom.formatMdBtn.setAttribute('aria-pressed', mdOn ? 'true' : 'false');
+      }
+      if (dom.formatRawBtn) {
+        dom.formatRawBtn.classList.toggle('active', !mdOn);
+        dom.formatRawBtn.setAttribute('aria-pressed', mdOn ? 'false' : 'true');
+      }
+      if (dom.timeline) {
+        dom.timeline.setAttribute('data-format-mode', mdOn ? 'markdown' : 'raw');
+      }
+    };
+
     const syncControls = () => {
+      syncFormatControls();
       const view = computeStatusView(state);
       if (dom.headerDot) dom.headerDot.className = view.dotClass;
       if (dom.headerPillState) dom.headerPillState.textContent = view.label;
@@ -993,6 +1016,46 @@
       dom.jumpBtn?.classList.add('hidden');
     };
 
+    const populateAssistantTextBubble = (bubble, seg) => {
+      clearChildren(bubble);
+      bubble.textContent = '';
+      const md = window.qmDeskMarkdown;
+      if (state.renderMarkdown && md && typeof md.renderMarkdown === 'function') {
+        bubble.className = seg.error ? 'msg-bubble err md-body' : 'msg-bubble md-body';
+        md.renderMarkdown(document, bubble, seg.text);
+      } else {
+        bubble.className = seg.error ? 'msg-bubble err msg-raw' : 'msg-bubble msg-raw';
+        bubble.textContent = seg.text;
+      }
+    };
+
+    const rerenderAssistantTextBubbles = () => {
+      if (!dom.timeline) return;
+      const shouldStick = state.stickToBottom || isNearBottom();
+      const prevScrollTop = dom.timeline.scrollTop;
+      state.suppressScrollSync = true;
+      for (const ref of state.textBubbleRefs) {
+        populateAssistantTextBubble(ref.node, ref.seg);
+      }
+      if (shouldStick) {
+        scrollToBottom();
+      } else {
+        const maxScroll = Math.max(0, dom.timeline.scrollHeight - dom.timeline.clientHeight);
+        dom.timeline.scrollTop = Math.min(prevScrollTop, maxScroll);
+        dom.jumpBtn?.classList.remove('hidden');
+      }
+      state.suppressScrollSync = false;
+    };
+
+    const setMarkdownMode = (enabled) => {
+      const next = Boolean(enabled);
+      if (state.renderMarkdown === next) return;
+      state.renderMarkdown = next;
+      storageSet(window.localStorage, MARKDOWN_KEY, next ? 'markdown' : 'raw');
+      syncFormatControls();
+      rerenderAssistantTextBubbles();
+    };
+
     const renderTimelineItem = (item) => {
       if (item.type === 'user') {
         const wrap = el('div', 'msg msg-user');
@@ -1041,7 +1104,10 @@
             wrap.appendChild(toolsBox);
           } else if (seg.kind === 'text' && seg.text) {
             renderedContent = true;
-            wrap.appendChild(el('div', seg.error ? 'msg-bubble err' : 'msg-bubble', seg.text));
+            const bubble = el('div', 'msg-bubble');
+            populateAssistantTextBubble(bubble, seg);
+            state.textBubbleRefs.push({ node: bubble, seg });
+            wrap.appendChild(bubble);
           }
         }
         if (!renderedContent && item.streaming) {
@@ -1085,6 +1151,7 @@
       const shouldStick = state.stickToBottom || isNearBottom();
       const prevScrollTop = dom.timeline.scrollTop;
       state.suppressScrollSync = true;
+      state.textBubbleRefs = [];
       clearChildren(dom.timeline);
 
       if (state.items.length === 0) {
@@ -1549,6 +1616,8 @@
       ev.preventDefault();
       submitMessage();
     });
+    dom.formatMdBtn?.addEventListener('click', () => setMarkdownMode(true));
+    dom.formatRawBtn?.addEventListener('click', () => setMarkdownMode(false));
     dom.rotateBtn?.addEventListener('click', rotateContext);
     dom.reconnectBtn?.addEventListener('click', () => {
       setComposerNotice('Refreshing desk snapshot…', '');

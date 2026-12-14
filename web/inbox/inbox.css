@@ -172,6 +172,17 @@ h1{font-size:1.15rem;margin:0;letter-spacing:-0.015em;white-space:nowrap}
 .desk-head-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .desk-head h2{font-size:.98rem;margin:0;letter-spacing:-0.01em}
 .desk-head-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.desk-seg{
+  display:inline-flex;align-items:center;
+  border:1px solid var(--border);border-radius:7px;
+  background:var(--surface);overflow:hidden;
+}
+.desk-seg-btn{
+  border:none;background:transparent;color:var(--muted);
+  min-height:28px;padding:3px 8px;font-size:.76rem;font-weight:600;cursor:pointer;
+}
+.desk-seg-btn:hover{color:var(--text)}
+.desk-seg-btn.active{background:var(--accent-bg);color:var(--accent)}
 .desk-wall-note{
   padding:6px 13px;font-size:.76rem;color:var(--muted);
   background:var(--surface-alt);border-bottom:1px solid var(--border);
@@ -242,6 +253,73 @@ h1{font-size:1.15rem;margin:0;letter-spacing:-0.015em;white-space:nowrap}
   background:var(--surface-alt);color:var(--text);
   border-bottom-left-radius:4px;
 }
+.msg-bubble.err{background:var(--crit-bg);border-color:var(--crit)}
+.msg-bubble.msg-raw{white-space:pre-wrap;word-break:break-word}
+.msg-bubble.md-body{
+  white-space:normal;word-break:break-word;overflow-wrap:anywhere;min-width:0;
+}
+.md-body > :first-child{margin-top:0}
+.md-body > :last-child{margin-bottom:0}
+.md-body p{margin:0 0 .55em}
+.md-body h1,.md-body h2,.md-body h3,.md-body h4,.md-body h5,.md-body h6{
+  margin:.75em 0 .35em;line-height:1.3;font-weight:700;letter-spacing:-0.01em;
+}
+.md-body h1{font-size:1.12rem;padding-bottom:.18em;border-bottom:1px solid var(--border)}
+.md-body h2{font-size:1.03rem}
+.md-body h3{font-size:.95rem}
+.md-body h4{font-size:.9rem}
+.md-body h5,.md-body h6{font-size:.85rem;color:var(--muted)}
+.md-body strong{font-weight:700}
+.md-body em{font-style:italic}
+.md-body del{text-decoration:line-through;color:var(--muted)}
+.md-body code{
+  padding:.12em .35em;border-radius:5px;
+  background:var(--surface-subtle);font-size:.84em;
+}
+.md-body pre code{padding:0;border-radius:0;background:transparent;font-size:inherit}
+.md-code-block{
+  margin:.55em 0;max-width:100%;
+  border:1px solid var(--border);border-radius:8px;
+  background:var(--surface);overflow:hidden;
+}
+.md-code-lang{
+  padding:3px 9px;font-size:.72rem;font-weight:600;color:var(--muted);
+  background:var(--surface-subtle);border-bottom:1px solid var(--border);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+.md-body .md-pre{
+  margin:0;padding:8px 10px;border:none;border-radius:0;background:transparent;
+  font-size:.8rem;line-height:1.42;white-space:pre;word-break:normal;
+  overflow-x:auto;-webkit-overflow-scrolling:touch;
+}
+.md-body ul,.md-body ol{margin:.4em 0 .55em;padding-left:1.35em}
+.md-body li{margin:.18em 0}
+.md-body li > ul,.md-body li > ol{margin:.18em 0}
+.md-body li > p{margin:0 0 .35em}
+.md-body li > p:last-child{margin-bottom:0}
+.md-body blockquote{
+  margin:.5em 0;padding:.2em 0 .2em 10px;
+  border-left:3px solid var(--accent);color:var(--muted);
+}
+.md-body blockquote > :first-child{margin-top:0}
+.md-body blockquote > :last-child{margin-bottom:0}
+.md-body hr{border:none;border-top:1px solid var(--border);margin:.65em 0}
+.md-body a{color:var(--accent);text-decoration:underline;text-underline-offset:2px;word-break:break-word}
+.md-table-wrap{
+  margin:.55em 0;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;
+  border:1px solid var(--border);border-radius:8px;background:var(--surface);
+}
+.md-table{width:100%;border-collapse:collapse;font-size:.82rem;line-height:1.35}
+.md-table th,.md-table td{
+  padding:5px 8px;border-bottom:1px solid var(--border);border-right:1px solid var(--border);
+  text-align:left;vertical-align:top;word-break:normal;
+}
+.md-table th:last-child,.md-table td:last-child{border-right:none}
+.md-table tbody tr:last-child td{border-bottom:none}
+.md-table th{background:var(--surface-subtle);font-weight:700;white-space:nowrap}
+.md-align-left{text-align:left}
+.md-align-center{text-align:center}
+.md-align-right{text-align:right}
 .msg-meta{
   display:flex;align-items:center;gap:6px;flex-wrap:wrap;
   font-size:.74rem;color:var(--muted);padding:0 2px;

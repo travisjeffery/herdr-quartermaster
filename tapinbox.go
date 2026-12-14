@@ -2356,6 +2356,10 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
           <span id="desk-session-tag" class="tag mono{{if or (not .Desk) (eq .Desk.SessionID "")}} hidden{{end}}">{{if and .Desk .Desk.SessionID}}session {{shortID .Desk.SessionID}}{{end}}</span>
         </div>
         <div class="desk-head-actions">
+          <div class="desk-seg" role="group" aria-label="Assistant message format">
+            <button type="button" id="desk-format-md-btn" class="desk-seg-btn active" data-desk-format="markdown" aria-pressed="true" title="Render assistant replies as Markdown">Markdown</button>
+            <button type="button" id="desk-format-raw-btn" class="desk-seg-btn" data-desk-format="raw" aria-pressed="false" title="Show raw plain-text assistant replies">Raw</button>
+          </div>
           <button type="button" id="desk-rotate-btn" class="btn btn-sm" title="Rotate model context between settled turns without clearing timeline" disabled>New context</button>
           <button type="button" id="desk-reconnect-btn" class="btn btn-sm" title="Reload snapshot and reconnect event stream">Sync</button>
         </div>
