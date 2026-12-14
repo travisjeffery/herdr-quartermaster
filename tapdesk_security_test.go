@@ -1301,11 +1301,11 @@ func TestTapDeskSecurityActivityToggleCSPAndNoInlineAttrs(t *testing.T) {
 	if len(btns) != 2 {
 		t.Fatalf("expected 2 toggle buttons in activity visibility group, got %d", len(btns))
 	}
-	if btns[0].Attrs["id"] != "desk-activity-all-btn" || btns[0].Attrs["aria-pressed"] != "true" || btns[0].Attrs["data-desk-activity"] != "all" {
-		t.Errorf("unexpected All button attrs: %+v", btns[0].Attrs)
+	if btns[0].Attrs["id"] != "desk-activity-responses-btn" || btns[0].Attrs["aria-pressed"] != "true" || btns[0].Attrs["data-desk-activity"] != "responses" || !btns[0].hasClass("active") {
+		t.Errorf("unexpected Responses button attrs: classes=%v attrs=%+v", btns[0].Classes, btns[0].Attrs)
 	}
-	if btns[1].Attrs["id"] != "desk-activity-responses-btn" || btns[1].Attrs["aria-pressed"] != "false" || btns[1].Attrs["data-desk-activity"] != "responses" {
-		t.Errorf("unexpected Responses button attrs: %+v", btns[1].Attrs)
+	if btns[1].Attrs["id"] != "desk-activity-all-btn" || btns[1].Attrs["aria-pressed"] != "false" || btns[1].Attrs["data-desk-activity"] != "all" || btns[1].hasClass("active") {
+		t.Errorf("unexpected All button attrs: classes=%v attrs=%+v", btns[1].Classes, btns[1].Attrs)
 	}
 }
 

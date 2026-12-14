@@ -74,7 +74,7 @@
   const loadMarkdownPreference = () => storageGet(window.localStorage, MARKDOWN_KEY) !== 'raw';
 
   const normalizeActivityMode = (raw) =>
-    typeof raw === 'string' && raw.trim().toLowerCase() === 'responses' ? 'responses' : 'all';
+    typeof raw === 'string' && raw.trim().toLowerCase() === 'all' ? 'all' : 'responses';
 
   const loadResponsesOnlyPreference = () =>
     normalizeActivityMode(storageGet(window.localStorage, ACTIVITY_MODE_KEY)) === 'responses';

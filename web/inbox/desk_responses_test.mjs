@@ -277,14 +277,14 @@ const bootDesk = async (opts = {}) => {
   const activitySeg = mk('div', '', 'desk-seg');
   activitySeg.setAttribute('role', 'group');
   activitySeg.setAttribute('aria-label', 'Assistant activity visibility');
-  const activityAllBtn = mk('button', 'desk-activity-all-btn', 'desk-seg-btn active');
-  activityAllBtn.setAttribute('data-desk-activity', 'all');
-  activityAllBtn.setAttribute('aria-pressed', 'true');
-  const activityResponsesBtn = mk('button', 'desk-activity-responses-btn', 'desk-seg-btn');
+  const activityResponsesBtn = mk('button', 'desk-activity-responses-btn', 'desk-seg-btn active');
   activityResponsesBtn.setAttribute('data-desk-activity', 'responses');
-  activityResponsesBtn.setAttribute('aria-pressed', 'false');
-  activitySeg.appendChild(activityAllBtn);
+  activityResponsesBtn.setAttribute('aria-pressed', 'true');
+  const activityAllBtn = mk('button', 'desk-activity-all-btn', 'desk-seg-btn');
+  activityAllBtn.setAttribute('data-desk-activity', 'all');
+  activityAllBtn.setAttribute('aria-pressed', 'false');
   activitySeg.appendChild(activityResponsesBtn);
+  activitySeg.appendChild(activityAllBtn);
 
   const rotateBtn = mk('button', 'desk-rotate-btn', 'btn btn-sm');
   const reconnectBtn = mk('button', 'desk-reconnect-btn', 'btn btn-sm');
@@ -462,60 +462,60 @@ const bootDesk = async (opts = {}) => {
   };
 };
 
-test('defaults to All activity mode and persists Responses-only toggle with safe storage fallback', async () => {
+test('defaults to Responses-only mode and persists opt-in All toggle with safe storage fallback', async () => {
   const env = await bootDesk();
   try {
+    assert.equal(env.activityResponsesBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(env.activityResponsesBtn.classList.contains('active'), true);
+    assert.equal(env.activityAllBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(env.activityAllBtn.classList.contains('active'), false);
+    assert.equal(env.timeline.getAttribute('data-activity-mode'), 'responses');
+
+    const fetchesBeforeToggle = env.fetchCalls.length;
+    env.activityAllBtn.dispatch('click');
+    assert.equal(env.localStorage.getItem('qm_desk_activity_mode_v1'), 'all');
     assert.equal(env.activityAllBtn.getAttribute('aria-pressed'), 'true');
     assert.equal(env.activityAllBtn.classList.contains('active'), true);
     assert.equal(env.activityResponsesBtn.getAttribute('aria-pressed'), 'false');
     assert.equal(env.activityResponsesBtn.classList.contains('active'), false);
     assert.equal(env.timeline.getAttribute('data-activity-mode'), 'all');
-
-    const fetchesBeforeToggle = env.fetchCalls.length;
-    env.activityResponsesBtn.dispatch('click');
-    assert.equal(env.localStorage.getItem('qm_desk_activity_mode_v1'), 'responses');
-    assert.equal(env.activityAllBtn.getAttribute('aria-pressed'), 'false');
-    assert.equal(env.activityAllBtn.classList.contains('active'), false);
-    assert.equal(env.activityResponsesBtn.getAttribute('aria-pressed'), 'true');
-    assert.equal(env.activityResponsesBtn.classList.contains('active'), true);
-    assert.equal(env.timeline.getAttribute('data-activity-mode'), 'responses');
     assert.equal(env.fetchCalls.length, fetchesBeforeToggle, 'toggling must not trigger reconnect or fetch');
 
-    env.activityAllBtn.dispatch('click');
-    assert.equal(env.localStorage.getItem('qm_desk_activity_mode_v1'), 'all');
-    assert.equal(env.activityAllBtn.getAttribute('aria-pressed'), 'true');
-    assert.equal(env.activityResponsesBtn.getAttribute('aria-pressed'), 'false');
-    assert.equal(env.timeline.getAttribute('data-activity-mode'), 'all');
+    env.activityResponsesBtn.dispatch('click');
+    assert.equal(env.localStorage.getItem('qm_desk_activity_mode_v1'), 'responses');
+    assert.equal(env.activityResponsesBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(env.activityAllBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(env.timeline.getAttribute('data-activity-mode'), 'responses');
     assert.equal(env.fetchCalls.length, fetchesBeforeToggle);
   } finally {
     env.close();
   }
 
-  // Persisted preference boots directly in Responses-only mode.
+  // Persisted All preference boots directly into full activity mode.
   const persisted = await bootDesk({
-    localStorage: new MockStorage({ qm_desk_activity_mode_v1: '  Responses ' }),
+    localStorage: new MockStorage({ qm_desk_activity_mode_v1: '  All ' }),
   });
   try {
-    assert.equal(persisted.timeline.getAttribute('data-activity-mode'), 'responses');
-    assert.equal(persisted.activityResponsesBtn.getAttribute('aria-pressed'), 'true');
-    assert.equal(persisted.activityAllBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(persisted.timeline.getAttribute('data-activity-mode'), 'all');
+    assert.equal(persisted.activityAllBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(persisted.activityResponsesBtn.getAttribute('aria-pressed'), 'false');
   } finally {
     persisted.close();
   }
 
-  // Corrupt localStorage value safely falls back to All.
+  // Corrupt localStorage value safely falls back to Responses-only default.
   const corrupt = await bootDesk({
     localStorage: new MockStorage({ qm_desk_activity_mode_v1: 'unexpected-value' }),
   });
   try {
-    assert.equal(corrupt.timeline.getAttribute('data-activity-mode'), 'all');
-    assert.equal(corrupt.activityAllBtn.getAttribute('aria-pressed'), 'true');
-    assert.equal(corrupt.activityResponsesBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(corrupt.timeline.getAttribute('data-activity-mode'), 'responses');
+    assert.equal(corrupt.activityResponsesBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(corrupt.activityAllBtn.getAttribute('aria-pressed'), 'false');
   } finally {
     corrupt.close();
   }
 
-  // Throwing localStorage falls back safely to All and still toggles in-memory.
+  // Throwing localStorage falls back safely to Responses-only default and still toggles in-memory.
   const throwingStorage = {
     getItem() {
       throw new Error('storage blocked');
@@ -529,18 +529,19 @@ test('defaults to All activity mode and persists Responses-only toggle with safe
   };
   const fallback = await bootDesk({ localStorage: throwingStorage });
   try {
-    assert.equal(fallback.timeline.getAttribute('data-activity-mode'), 'all');
-    fallback.activityResponsesBtn.dispatch('click');
     assert.equal(fallback.timeline.getAttribute('data-activity-mode'), 'responses');
     assert.equal(fallback.activityResponsesBtn.getAttribute('aria-pressed'), 'true');
     fallback.activityAllBtn.dispatch('click');
     assert.equal(fallback.timeline.getAttribute('data-activity-mode'), 'all');
+    assert.equal(fallback.activityAllBtn.getAttribute('aria-pressed'), 'true');
+    fallback.activityResponsesBtn.dispatch('click');
+    assert.equal(fallback.timeline.getAttribute('data-activity-mode'), 'responses');
   } finally {
     fallback.close();
   }
 });
 
-test('non-destructive in-memory retention restores thinking, tool rows, and disclosure state across toggles', async () => {
+test('non-destructive in-memory retention hides activity by default and restores thinking, tool rows, and disclosure state across toggles', async () => {
   const snapshot = {
     stream_id: 'dstream-resp-2',
     base_seq: 0,
@@ -571,30 +572,34 @@ test('non-destructive in-memory retention restores thinking, tool rows, and disc
 
   const env = await bootDesk({ snapshot });
   try {
-    // Initially in All mode: thinking disclosure, both tool chips, and Markdown response are shown.
+    // By default (Responses-only), thinking and tool chips are hidden while the Markdown response is visible.
+    const fetchesBefore = env.fetchCalls.length;
+    assert.equal(findByTag(env.timeline, 'details').length, 0, 'thinking must be hidden by default');
+    assert.equal(findByClass(env.timeline, 'tool-chip').length, 0, 'tools must be hidden by default');
+    assert.equal(findByClass(env.timeline, 'msg-tools').length, 0);
+    assert.equal(findByClass(env.timeline, 'md-body').length, 1, 'response bubble visible by default');
+    assert.equal(findByTag(env.timeline, 'strong')[0].textContent, 'green');
+    assert.equal(dumpText(env.timeline).includes('Inspecting git state'), false);
+    assert.equal(dumpText(env.timeline).includes('codemode'), false);
+
+    // Opt in to All: thinking disclosure and both tool chips immediately appear from memory without reconnect.
+    env.activityAllBtn.dispatch('click');
     const initialThinking = findByTag(env.timeline, 'details');
     assert.equal(initialThinking.length, 1);
     assert.equal(findByClass(env.timeline, 'tool-chip').length, 2);
     assert.ok(dumpText(env.timeline).includes('codemode'));
     assert.ok(dumpText(env.timeline).includes('read'));
     assert.equal(findByClass(env.timeline, 'md-body').length, 1);
+    assert.equal(env.fetchCalls.length, fetchesBefore, 'zero network reconnects on toggle to All');
 
     // Open the thinking disclosure so we verify open state survives hiding and restoring.
     initialThinking[0].open = true;
     initialThinking[0].dispatch('toggle');
 
-    // Toggle to Responses-only: thinking and tool chips disappear, response stays rendered as Markdown.
-    const fetchesBefore = env.fetchCalls.length;
+    // Toggle back to Responses-only and switch Markdown -> Raw.
     env.activityResponsesBtn.dispatch('click');
-    assert.equal(findByTag(env.timeline, 'details').length, 0, 'thinking must be hidden in Responses mode');
-    assert.equal(findByClass(env.timeline, 'tool-chip').length, 0, 'tools must be hidden in Responses mode');
-    assert.equal(findByClass(env.timeline, 'msg-tools').length, 0);
-    assert.equal(findByClass(env.timeline, 'md-body').length, 1, 'response bubble stays visible');
-    assert.equal(findByTag(env.timeline, 'strong')[0].textContent, 'green');
-    assert.equal(dumpText(env.timeline).includes('Inspecting git state'), false);
-    assert.equal(dumpText(env.timeline).includes('codemode'), false);
-
-    // Toggle Markdown -> Raw while in Responses-only mode.
+    assert.equal(findByTag(env.timeline, 'details').length, 0, 'thinking hidden again in Responses mode');
+    assert.equal(findByClass(env.timeline, 'tool-chip').length, 0, 'tools hidden again in Responses mode');
     env.formatRawBtn.dispatch('click');
     assert.equal(findByClass(env.timeline, 'md-body').length, 0);
     assert.equal(findByClass(env.timeline, 'msg-raw').length, 1);
@@ -611,16 +616,14 @@ test('non-destructive in-memory retention restores thinking, tool rows, and disc
     assert.ok(dumpText(env.timeline).includes('codemode (done)'));
     assert.ok(dumpText(env.timeline).includes('read (done)'));
     assert.equal(findByClass(env.timeline, 'msg-raw').length, 1, 'Raw format respected after restoring All');
-    assert.equal(env.fetchCalls.length, fetchesBefore, 'zero network reconnects on toggle');
+    assert.equal(env.fetchCalls.length, fetchesBefore, 'zero network reconnects across toggles');
   } finally {
     env.close();
   }
 });
 
-test('live streaming turn in Responses-only shows Working indicator until response text arrives and retains hidden deltas', async () => {
-  const env = await bootDesk({
-    localStorage: new MockStorage({ qm_desk_activity_mode_v1: 'responses' }),
-  });
+test('live streaming turn in default Responses-only shows Working indicator until response text arrives and retains hidden deltas', async () => {
+  const env = await bootDesk();
   try {
     assert.equal(env.timeline.getAttribute('data-activity-mode'), 'responses');
 
@@ -741,11 +744,9 @@ test('settled tool-only and thinking-only turns render no blank bubble in Respon
     handoff_refs: [],
   };
 
-  const env = await bootDesk({
-    snapshot,
-    localStorage: new MockStorage({ qm_desk_activity_mode_v1: 'responses' }),
-  });
+  const env = await bootDesk({ snapshot });
   try {
+    assert.equal(env.timeline.getAttribute('data-activity-mode'), 'responses');
     // Only the final turn with response text should render; zero blank cards for t-tool-only or t-think-only.
     const assistantTurns = findByClass(env.timeline, 'msg-assistant');
     assert.equal(assistantTurns.length, 1, 'settled activity-only turns must not render empty cards');
@@ -799,11 +800,9 @@ test('settled tool-only and thinking-only turns render no blank bubble in Respon
     uncertain_inputs: [],
     handoff_refs: [],
   };
-  const emptyResp = await bootDesk({
-    snapshot: onlyActivitySnap,
-    localStorage: new MockStorage({ qm_desk_activity_mode_v1: 'responses' }),
-  });
+  const emptyResp = await bootDesk({ snapshot: onlyActivitySnap });
   try {
+    assert.equal(emptyResp.timeline.getAttribute('data-activity-mode'), 'responses');
     assert.equal(findByClass(emptyResp.timeline, 'msg-assistant').length, 0);
     assert.equal(findByClass(emptyResp.timeline, 'msg-bubble').length, 0);
     assert.equal(findByClass(emptyResp.timeline, 'desk-empty').length, 1);
@@ -867,7 +866,8 @@ test('preserves draft, retryable input_id, keybind mode, scroll position, jump-t
     const vimBadge = env.doc.getElementById('desk-vim-badge');
     assert.equal(vimBadge.textContent, 'NORMAL');
 
-    // Scroll up with overflow -> jumpBtn visible.
+    // Scroll up with overflow -> jumpBtn visible (starting in All mode so switching to Responses tests shrink).
+    env.activityAllBtn.dispatch('click');
     env.timeline.scrollHeight = 1000;
     env.timeline.clientHeight = 300;
     env.timeline.scrollTop = 180;
@@ -945,12 +945,10 @@ test('handles mid-turn snapshot reload and interleaved text -> tool -> text stre
     handoff_refs: [],
   };
 
-  const env = await bootDesk({
-    snapshot: midTurnSnapshot,
-    localStorage: new MockStorage({ qm_desk_activity_mode_v1: 'responses' }),
-  });
+  const env = await bootDesk({ snapshot: midTurnSnapshot });
   try {
-    // Reloading mid-turn with only thinking/tool activity in Responses-only shows Working indicator.
+    assert.equal(env.timeline.getAttribute('data-activity-mode'), 'responses');
+    // Reloading mid-turn with only thinking/tool activity in default Responses-only shows Working indicator.
     assert.equal(findByAttr(env.timeline, 'data-desk-working', 'true').length, 1);
     assert.equal(findByTag(env.timeline, 'details').length, 0);
     assert.equal(findByClass(env.timeline, 'tool-chip').length, 0);
