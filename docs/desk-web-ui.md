@@ -38,7 +38,7 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | Method & Path | Behavior |
 | --- | --- |
 | `GET`/`HEAD /desk` | Responsive Desk Web UI & PWA HTML page with per-request nonce CSP. |
-| `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, distill proposals, ready PRs, delegations, fleet threads, and desk daemon summary. |
+| `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, distill proposals, ready PRs, delegations, fleet threads, desk daemon summary, and the authoritative Levels 0–9 autonomy catalog plus per-task autonomy context. |
 | `GET`/`HEAD /`, `/inbox`, `/inbox/`, `/desk/` | Authenticated `302 Found` redirect to exact `/desk` (`Cache-Control: no-store`, framing denial, `nosniff`, `Referrer-Policy: same-origin`). Tailnet auth and worker-host checks run before any redirect; non-`GET`/`HEAD` methods return `405 Method Not Allowed`, and query/host headers are never reflected into `Location`. |
 | `GET /desk/status` | Live desk daemon status (or read-only offline status when the daemon is not running). |
 | `GET /desk/snapshot` | Point-in-time read-only projection (`stream_id`, `base_seq`, `last_seq`, `cursor`, `status`, recent `events`, `inputs`, `uncertain_inputs`, `handoff_refs`). Falls back read-only to disk when offline. |
@@ -48,6 +48,8 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `POST /desk/rotate` | Settled between-turn model-session rotation (`{"fresh": true, "reason": "web_ui"}`). Replaces only the model session while preserving `stream_id`, monotonic `seq`, and the entire UI timeline; refuses with `409 Conflict` (`unsettled`) if a turn or input is active. |
 | `POST /desk/ack` | Acknowledges unacknowledged delegation results (`{"ids": ["dlg-..."]}`) and emits a `desk_ack` timeline event. |
 | `POST /desk/reconcile` | Explicitly reconciles an `uncertain` input (`{"input_id": "...", "decision": "acknowledged", "note": "..."}`) without ever auto-resending it to the model. |
+| `POST /desk/autonomy` | Human-gated, task-scoped autonomy mutation (`action: "set"` or `"reset"`, `level: 0–9`, required allowlisted `lease_duration` `"1h"`/`"4h"`/`"8h"` for L8–L9, optional server-verified `resume_coordinator`). Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion. Never mutates global autonomy level or max. |
+| `POST /desk/autonomy/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/autonomy` call (bound to exact `bead`, `action`, `level`, `lease_duration`, and `resume_coordinator`). |
 | `GET`/`POST /desk/plan/<digest>` | Read-only plan confirmation page and same-origin, nonce-protected approval POST. |
 | `GET`/`POST /desk/distill/<id>/<action>` | Read-only distill proposal review page and same-origin, nonce-protected approve/dismiss POST. |
 | `GET`/`HEAD /desk/manifest.webmanifest` | Embedded PWA web app manifest (`start_url: "/desk"`, `scope: "/desk"`, `display: "standalone"`, icon `/desk/icon.svg`). |
@@ -187,6 +189,37 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   composer without losing an existing user draft or duplicating an existing
   `<id>: ` prefix, focuses the composer with the cursor at the end, scrolls it
   into view, switches Vim mode to `INSERT` when active, and never auto-sends.
+- **Task-aware Autonomy Level Menu:** Every task card/row in `#questions`,
+  `#in-progress`, `#ready`, and `#fleet` renders its autonomy badge (`L4`,
+  `L8 · 3h left`, etc.) as an accessible clickable button powered by the
+  zero-dependency embedded module `web/inbox/autonomy_menu.js`. Clicking the
+  badge opens a persistent popover (or mobile bottom sheet on `< 960px`) built
+  from the single authoritative Levels 0–9 ladder in `autonomy.go`:
+  - *Task-aware context:* Displays current effective level, active lease
+    expiry/remaining time, inherited global level, and any active block or
+    elevated merge/rollout class (highlighting the minimum level that unblocks
+    a waiting `C7`/`C8` gate or repo `merge_class`, with per-task explanations
+    for each level).
+  - *Time-boxed L8/L9 leases:* Selecting **L8** or **L9** reveals an explicit
+    duration selector (`1h`, `4h`, `8h`; defaulting to `4h` for L8 and `1h`
+    for L9) with a clear notice that the elevation expires automatically back
+    to the prior level.
+  - *Reset to default:* Tasks with an explicit override or active task lease
+    offer **Reset to default** (`action: "reset"`), removing the task override
+    and lease so the task inherits the global level again without ever
+    touching global autonomy settings.
+  - *Safe opt-in coordinator resume:* An unchecked-by-default **Resume /
+    notify coordinator** checkbox appears **only** when the task is waiting on
+    an eligible structured, non-critical `above_level` gate and the chosen
+    level covers the blocked class. Both UI and server strictly refuse
+    coordinator resume for `RUN:` commands, `CRITICAL` cards, Layer 2 dialogs,
+    unstructured `needs_me` questions, waits exceeding standing max, or active
+    live approval prompts, and autonomy updates never directly prompt a
+    waiting `needs_me` worker.
+  - *Refresh survival:* Mounted once on `document.body`, the popover stays
+    open across SSE / `/desk.json` updates without losing the user's draft
+    selection, lease choice, resume toggle, or keyboard focus, and pauses the
+    optional 30s full-page reload while open.
 - **Pending delegation results strip (`#desk-handoff-strip`):** Displays only
   actionable unacknowledged delegation results (`delegation_done` /
   `delegation_failed`) with human-readable titles/summaries, status and bead
@@ -215,7 +248,8 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   the passkey is revoked, API calls return `401` (`auth_required: true`), live
   SSE streams terminate immediately, and the UI prompts to re-unlock without
   losing unsent drafts. Submitting any approval confirmation page (`/tap/*`,
-  `/desk/plan/*`, `/desk/distill/*`) from the host machine transparently
+  `/desk/plan/*`, `/desk/distill/*`) or task autonomy change
+  (`POST /desk/autonomy`) from the host machine transparently
   requests a fresh target-bound passkey assertion before posting. Remote
   allowlisted non-agent `[tap] devices` continue working over HTTPS without
   passkey prompts.
@@ -279,22 +313,28 @@ security model as existing tap routes — with zero weakening:
    target the fixed relative path `/desk` with `Cache-Control: no-store`,
    `X-Frame-Options: DENY`, and `frame-ancestors 'none'`, eliminating
    open-redirect and framing vectors.
-3. **Same-origin POST protection:** Every state-changing POST
+3. **Same-origin POST & CSRF protection:** Every state-changing POST
    (`/desk/messages`, `/desk/rotate`, `/desk/ack`, `/desk/reconcile`,
-   `/desk/auth/*`, and `/inbox/desk/*` aliases, plus `/tap/*`, `/desk/plan/*`,
-   `/desk/distill/*`, `/inbox/plan/*`, `/inbox/distill/*`) calls
-   `requireSameOriginPost` (Origin, `Sec-Fetch-Site`, `Sec-Fetch-Dest`,
-   `Referer`) after authentication and before reading request bodies or
-   mutating state.
+   `/desk/autonomy`, `/desk/autonomy/assertion/options`, `/desk/auth/*`, and
+   `/inbox/desk/*` aliases, plus `/tap/*`, `/desk/plan/*`, `/desk/distill/*`,
+   `/inbox/plan/*`, `/inbox/distill/*`) calls `requireSameOriginPost`
+   (Origin, `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Referer`) after
+   authentication and before reading request bodies or mutating state.
+   `POST /desk/autonomy` and `POST /desk/autonomy/assertion/options`
+   additionally enforce the custom header `X-Quartermaster-Desk: 1` and
+   `Content-Type: application/json` before reading the body, decode strictly
+   with unknown fields rejected, and record human operator + tap/passkey
+   provenance on the task audit note and autonomy journal.
 4. **Hard authority wall:** Desk chat submission only admits chat input to
    the desk daemon. It can never answer an approval prompt, answer a
    `needs_me` question, approve a checked execution plan, approve/dismiss a
    distill proposal, mint links, or spend tap nonces. Decision cards continue
    to require explicit per-card confirmation over signed one-time links — and
-   on self-host WebAuthn sessions, every approval POST additionally requires a
-   fresh, single-use, session-bound, target-bound WebAuthn passkey assertion
-   verified before any tap nonce is spent (a session cookie alone is always
-   refused with `403`).
+   on self-host WebAuthn sessions, every approval POST and every task autonomy
+   mutation (`POST /desk/autonomy`) additionally requires a fresh, single-use,
+   session-bound, target-bound WebAuthn passkey assertion verified before any
+   tap nonce is spent or task level is changed (a session cookie alone is
+   always refused with `403`).
 5. **XSS-safe rendering:** Server-rendered templates rely on Go `html/template`
    contextual escaping and safe `http`/`https` URL validation. Client-side
    rendering (including assistant Markdown formatting) constructs DOM nodes

@@ -111,6 +111,8 @@ func TestTapDeskSecurityAuthBoundaries(t *testing.T) {
 		{http.MethodPost, "/desk/rotate", true},
 		{http.MethodPost, "/desk/ack", true},
 		{http.MethodPost, "/desk/reconcile", true},
+		{http.MethodPost, "/desk/autonomy", true},
+		{http.MethodPost, "/desk/autonomy/assertion/options", true},
 		{http.MethodGet, "/desk/unknown", true},
 		{http.MethodGet, "/desk/", true},
 		{http.MethodGet, "/desk/manifest.webmanifest", true},
@@ -309,6 +311,8 @@ func TestTapDeskSecuritySameOriginPostGuards(t *testing.T) {
 		"/desk/rotate",
 		"/desk/ack",
 		"/desk/reconcile",
+		"/desk/autonomy",
+		"/desk/autonomy/assertion/options",
 		"/inbox/desk/messages",
 		"/inbox/desk/rotate",
 		"/inbox/desk/ack",
@@ -477,6 +481,8 @@ func TestTapDeskSecurityHeadersMethodsAndNonceCSP(t *testing.T) {
 		{http.MethodGet, "/desk/rotate", http.StatusMethodNotAllowed},
 		{http.MethodGet, "/desk/ack", http.StatusMethodNotAllowed},
 		{http.MethodGet, "/desk/reconcile", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/autonomy", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/desk/autonomy/assertion/options", http.StatusMethodNotAllowed},
 		{http.MethodGet, "/desk/not-real", http.StatusNotFound},
 		{http.MethodGet, "/inbox/manifest.webmanifest", http.StatusOK},
 		{http.MethodPost, "/inbox/manifest.webmanifest", http.StatusMethodNotAllowed},
@@ -1703,6 +1709,417 @@ func TestTapDeskSecurityFiltersExpandAskXSSAndRedaction(t *testing.T) {
 				}
 				if attr == "href" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "javascript:") {
 					t.Errorf("unsafe href %q inside #%s", val, secID)
+				}
+			}
+		})
+	}
+}
+
+func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	cfg := defaultConfig()
+	cfg.Operator = "human"
+	cfg.Autonomy.Level = 4
+	cfg.Autonomy.Max = 7
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+
+	globalLvl := 4
+	if err := saveAutonomy(autonomyState{
+		Level: &globalLvl,
+		Leases: map[string]autonomyLease{
+			"": {Level: 8, Until: now.Add(2 * time.Hour)},
+		},
+		Breakers: map[string]autonomyBreaker{
+			"b-xss": {Reason: "hit <script>alert(1)</script> ghp_FakeSecretToken1234567890"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a question.json card with critical: true on b-card-crit.
+	cardDir := filepath.Join(stateDir, "cards", "b-card-crit")
+	if err := os.MkdirAll(cardDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	critClass := 7
+	critCardJSON, _ := json.Marshal(tapQuestionCard{
+		Version:        1,
+		Bead:           "b-card-crit",
+		Question:       "Apply destructive migration?",
+		Critical:       true,
+		Class:          &critClass,
+		Recommendation: &tapCardRecommendation{Option: 1, Rationale: "verified"},
+		Options:        []tapCardOption{{Number: 1, Label: "Proceed"}, {Number: 2, Label: "Cancel"}},
+	})
+	if err := os.WriteFile(filepath.Join(cardDir, "question.json"), critCardJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a pending layer2_dialog desk event for b-l2.
+	if _, err := writeDeskEvent(DeskEvent{
+		Kind:     DeskDecisionNeeded,
+		At:       now.Add(-2 * time.Minute),
+		Bead:     "b-l2",
+		Reason:   deskReasonLayer2Dialog,
+		Question: "Confirm Layer 2 host action",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	xss := `<script>alert('auto')</script><img src=x onerror=alert(2)>`
+	secretGH := "ghp_" + "FakeSecretToken1234567890"
+	secretBearer := "Bearer " + "fake-autonomy-bearer-999"
+
+	beads := map[string]*Bead{
+		"b-ok": {
+			ID: "b-ok", Status: StatusInProgress, Priority: 1, Title: "Normal task",
+			Labels: []string{"autonomy:4"}, UpdatedAt: now,
+		},
+		"b-closed": {
+			ID: "b-closed", Status: StatusClosed, Priority: 2, Title: "Closed task",
+			UpdatedAt: now,
+		},
+		"b-run": {
+			ID: "b-run", Status: StatusNeedsMe, Priority: 1, Title: "Needs login",
+			Notes: "RUN: aws sso login\nCLASS: 7 — login", UpdatedAt: now,
+		},
+		"b-crit": {
+			ID: "b-crit", Status: StatusNeedsMe, Priority: 1, Title: "Critical op",
+			Notes:     "CRITICAL: Delete DB?\nRecommendation: 1 — verified\nOPTIONS:\n1. Delete\n2. Cancel\nCLASS: 7 — delete",
+			UpdatedAt: now,
+		},
+		"b-card-crit": {
+			ID: "b-card-crit", Status: StatusNeedsMe, Priority: 1, Title: "Card critical",
+			Notes:     "QUESTION: Proceed? Recommendation: 1 — ok\nOPTIONS:\n1. Proceed\n2. Cancel\nCLASS: 7 — risky",
+			UpdatedAt: now,
+		},
+		"b-l2": {
+			ID: "b-l2", Status: StatusNeedsMe, Priority: 1, Title: "L2 blocked",
+			Notes:     "QUESTION: Continue? Recommendation: 1 — ok\nOPTIONS:\n1. Go\n2. Stop\nCLASS: 6 — staging",
+			UpdatedAt: now,
+		},
+		"b-free": {
+			ID: "b-free", Status: StatusNeedsMe, Priority: 2, Title: "Free text question",
+			Notes: "Which API shape do you prefer?", UpdatedAt: now,
+		},
+		"b-norec": {
+			ID: "b-norec", Status: StatusNeedsMe, Priority: 2, Title: "No recommendation",
+			Notes: "QUESTION: Pick one?\nOPTIONS:\n1. A\n2. B\nCLASS: 6 — staging", UpdatedAt: now,
+		},
+		"b-noclass": {
+			ID: "b-noclass", Status: StatusNeedsMe, Priority: 2, Title: "No class",
+			Notes: "QUESTION: Pick one? Recommendation: 1 — A\nOPTIONS:\n1. A\n2. B", UpdatedAt: now,
+		},
+		"b-c8": {
+			ID: "b-c8", Status: StatusNeedsMe, Priority: 1, Title: "Above standing max",
+			Notes:     "QUESTION: Replace stateful DB? Recommendation: 1 — ok\nOPTIONS:\n1. Replace\n2. Cancel\nCLASS: 8 — stateful replace",
+			UpdatedAt: now,
+		},
+		"b-working": {
+			ID: "b-working", Status: StatusNeedsMe, Priority: 1, Title: "Already working",
+			Notes:     "QUESTION: Apply? Recommendation: 1 — ok\nOPTIONS:\n1. Apply\n2. Hold\nCLASS: 6 — staging",
+			UpdatedAt: now,
+		},
+		"b-prompt": {
+			ID: "b-prompt", Status: StatusNeedsMe, Priority: 1, Title: "Blocked at live prompt",
+			Notes:     "QUESTION: Apply? Recommendation: 1 — ok\nOPTIONS:\n1. Apply\n2. Hold\nCLASS: 6 — staging",
+			UpdatedAt: now,
+		},
+		"b-xss": {
+			ID: "b-xss", Status: StatusNeedsMe, Priority: 1, Title: "XSS " + xss,
+			Labels:    []string{"repo:svc-" + xss + "-" + secretGH},
+			Notes:     "QUESTION: Check " + secretBearer + " " + xss + "? Recommendation: 1 — ok\nOPTIONS:\n1. Yes\n2. No\nCLASS: 7 — prod",
+			UpdatedAt: now,
+		},
+	}
+
+	var mutations, coordNotifies, workerPrompts atomic.Int32
+	listBeads := func() ([]Bead, error) {
+		out := make([]Bead, 0, len(beads))
+		for _, b := range beads {
+			out = append(out, *b)
+		}
+		return out, nil
+	}
+
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:          listBeads,
+		nonClosed:       listBeads,
+		agents:          func() ([]Agent, error) { return nil, nil },
+		loadState:       func() TickerState { return TickerState{} },
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+	s.autonomy = &tapAutonomyEnv{
+		env: autonomyEnv{
+			cfg: &cfg,
+			show: func(id string) (Bead, error) {
+				b, ok := beads[id]
+				if !ok {
+					return Bead{}, errors.New("not found")
+				}
+				return *b, nil
+			},
+			setLabel: func(id, label string, add bool) error {
+				mutations.Add(1)
+				b := beads[id]
+				if add {
+					if !slices.Contains(b.Labels, label) {
+						b.Labels = append(b.Labels, label)
+					}
+				} else {
+					b.Labels = slices.DeleteFunc(b.Labels, func(l string) bool { return l == label })
+				}
+				return nil
+			},
+			note: func(id, text string) error {
+				mutations.Add(1)
+				return nil
+			},
+			agent: func(_, name string) (*Agent, error) {
+				switch name {
+				case "b-working":
+					return &Agent{Name: name, Status: "working", PaneID: "p-w"}, nil
+				case "b-prompt":
+					return &Agent{Name: name, Status: "blocked", PaneID: "p-b"}, nil
+				default:
+					return &Agent{Name: name, Status: "idle", PaneID: "p-i"}, nil
+				}
+			},
+			prompt: func(_ string, _ Agent, _ string) error {
+				workerPrompts.Add(1)
+				return nil
+			},
+			now: func() time.Time { return now },
+		},
+		notifyCoordinator: func(Config, Bead, int, int, int, string, time.Time) (bool, string, error) {
+			coordNotifies.Add(1)
+			return true, "notified", nil
+		},
+	}
+
+	validHeaders := func() http.Header {
+		return tapGuardHeaders(
+			"Origin", tapGuardName,
+			"Content-Type", "application/json",
+			tapDeskCSRFHeader, tapDeskCSRFValue,
+			"Sec-Fetch-Site", "same-origin",
+			"Sec-Fetch-Dest", "empty",
+		)
+	}
+
+	// 1. CSRF header & Content-Type enforced BEFORE reading request body.
+	for _, tc := range []struct {
+		name     string
+		h        http.Header
+		wantCode int
+	}{
+		{"missing CSRF", tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/json"), http.StatusForbidden},
+		{"wrong CSRF", tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/json", tapDeskCSRFHeader, "0"), http.StatusForbidden},
+		{"duplicate CSRF", tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/json", tapDeskCSRFHeader, "1", tapDeskCSRFHeader, "1"), http.StatusForbidden},
+		{"missing Content-Type", tapGuardHeaders("Origin", tapGuardName, tapDeskCSRFHeader, tapDeskCSRFValue), http.StatusUnsupportedMediaType},
+		{"text/plain Content-Type", tapGuardHeaders("Origin", tapGuardName, tapDeskCSRFHeader, tapDeskCSRFValue, "Content-Type", "text/plain"), http.StatusUnsupportedMediaType},
+		{"form Content-Type", tapGuardHeaders("Origin", tapGuardName, tapDeskCSRFHeader, tapDeskCSRFValue, "Content-Type", "application/x-www-form-urlencoded"), http.StatusUnsupportedMediaType},
+	} {
+		for _, ep := range []string{"/desk/autonomy", "/desk/autonomy/assertion/options"} {
+			body := &failOnReadBody{}
+			rec := doDeskReq(s, http.MethodPost, tapGuardName+ep, body, tc.h, tapPhoneAddr)
+			if rec.Code != tc.wantCode {
+				t.Errorf("POST %s (%s) = %d %q, want %d", ep, tc.name, rec.Code, rec.Body.String(), tc.wantCode)
+			}
+			assertDeskSecurityHeaders(t, "POST "+ep, rec.Header())
+			if body.readCalled.Load() {
+				t.Errorf("POST %s (%s) read body before header refusal", ep, tc.name)
+			}
+		}
+	}
+
+	// 2. Malformed / unknown-field / trailing / oversized JSON bodies -> 400, zero mutation.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"empty body", ""},
+		{"malformed JSON", "{not-json"},
+		{"unknown field", `{"bead":"b-ok","action":"set","level":5,"global":true}`},
+		{"trailing JSON", `{"bead":"b-ok","action":"set","level":5}{"extra":1}`},
+		{"oversized body", `{"bead":"` + strings.Repeat("a", autonomyPostMaxBytes+128) + `","action":"set","level":5}`},
+	} {
+		rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/autonomy", strings.NewReader(tc.raw), validHeaders(), tapPhoneAddr)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST /desk/autonomy (%s) = %d %q, want 400", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Invalid task IDs, actions, levels, and lease durations -> fail closed, zero mutation.
+	for _, tc := range []struct {
+		name     string
+		payload  map[string]any
+		wantCode int
+	}{
+		{"empty bead", map[string]any{"bead": "", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"path traversal bead", map[string]any{"bead": "../etc", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"global bead", map[string]any{"bead": "global", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"dash bead", map[string]any{"bead": "-", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"wildcard bead", map[string]any{"bead": "*", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"whitespace bead", map[string]any{"bead": " b-ok ", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"layer2Target bead", map[string]any{"bead": layer2Target, "action": "set", "level": 5}, http.StatusForbidden},
+		{"nonexistent bead", map[string]any{"bead": "does-not-exist", "action": "set", "level": 5}, http.StatusNotFound},
+		{"closed bead", map[string]any{"bead": "b-closed", "action": "set", "level": 5}, http.StatusConflict},
+		{"bad action", map[string]any{"bead": "b-ok", "action": "delete", "level": 5}, http.StatusBadRequest},
+		{"level -1", map[string]any{"bead": "b-ok", "action": "set", "level": -1}, http.StatusBadRequest},
+		{"level 10", map[string]any{"bead": "b-ok", "action": "set", "level": 10}, http.StatusBadRequest},
+		{"missing level on set", map[string]any{"bead": "b-ok", "action": "set"}, http.StatusBadRequest},
+		{"level on reset", map[string]any{"bead": "b-ok", "action": "reset", "level": 4}, http.StatusBadRequest},
+		{"lease on reset", map[string]any{"bead": "b-ok", "action": "reset", "lease_duration": "1h"}, http.StatusBadRequest},
+		{"resume on reset", map[string]any{"bead": "b-ok", "action": "reset", "resume_coordinator": true}, http.StatusConflict},
+		{"L8 missing lease", map[string]any{"bead": "b-ok", "action": "set", "level": 8}, http.StatusBadRequest},
+		{"L9 missing lease", map[string]any{"bead": "b-ok", "action": "set", "level": 9}, http.StatusBadRequest},
+		{"L8 non-allowlist 2h", map[string]any{"bead": "b-ok", "action": "set", "level": 8, "lease_duration": "2h"}, http.StatusBadRequest},
+		{"L8 non-allowlist 24h", map[string]any{"bead": "b-ok", "action": "set", "level": 8, "lease_duration": "24h"}, http.StatusBadRequest},
+		{"L8 negative lease", map[string]any{"bead": "b-ok", "action": "set", "level": 8, "lease_duration": "-1h"}, http.StatusBadRequest},
+		{"L5 with lease", map[string]any{"bead": "b-ok", "action": "set", "level": 5, "lease_duration": "1h"}, http.StatusBadRequest},
+	} {
+		raw, _ := json.Marshal(tc.payload)
+		rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/autonomy", bytes.NewReader(raw), validHeaders(), tapPhoneAddr)
+		if rec.Code != tc.wantCode {
+			t.Errorf("POST /desk/autonomy (%s) = %d %q, want %d", tc.name, rec.Code, rec.Body.String(), tc.wantCode)
+		}
+	}
+	if mutations.Load() != 0 || coordNotifies.Load() != 0 || workerPrompts.Load() != 0 {
+		t.Fatalf("invalid requests caused side effects: mut=%d coord=%d prompt=%d", mutations.Load(), coordNotifies.Load(), workerPrompts.Load())
+	}
+
+	// 4. Strict non-bypass: resume_coordinator=true MUST fail closed on RUN:, CRITICAL, question.json critical,
+	//    layer2_dialog, unstructured, no-rec, no-class, C8 above_max_class, working, and live-prompt blocked.
+	for _, tc := range []struct {
+		bead     string
+		level    int
+		lease    string
+		wantCode int
+	}{
+		{"b-run", 7, "", http.StatusConflict},
+		{"b-crit", 8, "4h", http.StatusConflict},
+		{"b-card-crit", 7, "", http.StatusConflict},
+		{"b-l2", 7, "", http.StatusConflict},
+		{layer2Target, 7, "", http.StatusForbidden},
+		{"b-free", 7, "", http.StatusConflict},
+		{"b-norec", 7, "", http.StatusConflict},
+		{"b-noclass", 7, "", http.StatusConflict},
+		{"b-c8", 8, "4h", http.StatusConflict},
+		{"b-working", 7, "", http.StatusConflict},
+		{"b-prompt", 7, "", http.StatusConflict},
+	} {
+		payload := map[string]any{
+			"bead":               tc.bead,
+			"action":             "set",
+			"level":              tc.level,
+			"resume_coordinator": true,
+		}
+		if tc.lease != "" {
+			payload["lease_duration"] = tc.lease
+		}
+		raw, _ := json.Marshal(payload)
+		rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/autonomy", bytes.NewReader(raw), validHeaders(), tapPhoneAddr)
+		if rec.Code != tc.wantCode {
+			t.Errorf("resume_coordinator=true on %s = %d %q, want %d", tc.bead, rec.Code, rec.Body.String(), tc.wantCode)
+		}
+	}
+	if mutations.Load() != 0 || coordNotifies.Load() != 0 || workerPrompts.Load() != 0 {
+		t.Fatalf("disallowed resume_coordinator requests caused side effects: mut=%d coord=%d prompt=%d", mutations.Load(), coordNotifies.Load(), workerPrompts.Load())
+	}
+
+	// 5. Setting level with resume_coordinator=false on RUN:, CRITICAL:, unstructured updates ONLY the task's level,
+	//    holds worker notice, never wakes coordinator, and leaves global level & lease completely untouched.
+	for _, id := range []string{"b-run", "b-crit", "b-free"} {
+		raw, _ := json.Marshal(map[string]any{"bead": id, "action": "set", "level": 6, "resume_coordinator": false})
+		rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/autonomy", bytes.NewReader(raw), validHeaders(), tapPhoneAddr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("resume_coordinator=false on %s = %d %q, want 200", id, rec.Code, rec.Body.String())
+		}
+	}
+	if coordNotifies.Load() != 0 || workerPrompts.Load() != 0 {
+		t.Fatalf("resume_coordinator=false must not notify coordinator (%d) or prompt worker (%d)", coordNotifies.Load(), workerPrompts.Load())
+	}
+	stGlobal, err := loadAutonomy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stGlobal.Level == nil || *stGlobal.Level != 4 || stGlobal.Leases[""].Level != 8 {
+		t.Fatalf("global autonomy state was mutated: %+v", stGlobal)
+	}
+
+	// 6. XSS escaping & secret redaction in /desk.json autonomy fields and /desk HTML attributes.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk.json = %d", jsonRec.Code)
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	var xssAuto *inboxTaskAutonomy
+	for _, q := range snap.Questions {
+		if q.Bead == "b-xss" {
+			xssAuto = q.Autonomy
+		}
+	}
+	if xssAuto == nil {
+		t.Fatal("b-xss autonomy missing from /desk.json")
+	}
+	autoPayloadBytes, err := json.Marshal(struct {
+		Catalog *inboxAutonomyCatalog `json:"catalog"`
+		Task    *inboxTaskAutonomy    `json:"task"`
+	}{Catalog: snap.Autonomy, Task: xssAuto})
+	if err != nil {
+		t.Fatal(err)
+	}
+	autoPayloadStr := string(autoPayloadBytes)
+	for _, secret := range []string{secretGH, "fake-autonomy-bearer-999"} {
+		if strings.Contains(autoPayloadStr, secret) {
+			t.Errorf("/desk.json autonomy payload leaked secret %q: %s", secret, autoPayloadStr)
+		}
+	}
+	if !strings.Contains(autoPayloadStr, "[REDACTED]") {
+		t.Errorf("expected [REDACTED] in autonomy payload: %s", autoPayloadStr)
+	}
+
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d", htmlRec.Code)
+	}
+	body := htmlRec.Body.String()
+	for _, forbidden := range []string{"<script>alert(", "<img src=x onerror=", " style="} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("GET /desk leaked forbidden substring %q", forbidden)
+		}
+	}
+	for _, secID := range []string{"questions", "in-progress", "fleet"} {
+		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
+		sec.walkAll(func(n *parsedHTMLNode) {
+			for attr, val := range n.Attrs {
+				if attr == "style" || strings.HasPrefix(attr, "on") {
+					t.Errorf("forbidden inline attribute %q on <%s> inside #%s", attr, n.Tag, secID)
+				}
+				if attr == "data-autonomy-ctx" {
+					for _, secret := range []string{secretGH, "fake-autonomy-bearer-999"} {
+						if strings.Contains(val, secret) {
+							t.Errorf("data-autonomy-ctx inside #%s leaked secret %q", secID, secret)
+						}
+					}
 				}
 			}
 		})

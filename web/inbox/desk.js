@@ -584,6 +584,8 @@
     };
 
     const filtersApi = window.qmDeskFilters;
+    const autonomyApi = window.qmDeskAutonomyMenu;
+    let autonomyMenu = null;
 
     const kbApi = window.qmDeskKeybinds;
     const initialKeybindMode =
@@ -1944,7 +1946,12 @@
         if (barEl) card.appendChild(barEl);
 
         const sub = el('div', 'fleet-row-sub');
-        if (firstText(item.level)) sub.appendChild(el('span', '', firstText(item.level)));
+        const ipAutoBtn = autonomyMenu?.buildBadgeButton('in-progress', bead, item.level, item.autonomy);
+        if (ipAutoBtn) {
+          sub.appendChild(ipAutoBtn);
+        } else if (firstText(item.level)) {
+          sub.appendChild(el('span', '', firstText(item.level)));
+        }
         appendPRLink(sub, item.pr_number, item.pr_url);
         if (firstText(item.checks)) sub.appendChild(el('span', '', firstText(item.checks)));
         if (firstText(item.review_state)) sub.appendChild(el('span', '', firstText(item.review_state)));
@@ -2081,7 +2088,12 @@
         if (barEl) card.appendChild(barEl);
 
         const sub = el('div', 'fleet-row-sub');
-        if (firstText(item.level)) sub.appendChild(el('span', '', firstText(item.level)));
+        const fleetAutoBtn = autonomyMenu?.buildBadgeButton('fleet', bead, item.level, item.autonomy);
+        if (fleetAutoBtn) {
+          sub.appendChild(fleetAutoBtn);
+        } else if (firstText(item.level)) {
+          sub.appendChild(el('span', '', firstText(item.level)));
+        }
         appendPRLink(sub, item.pr_number, item.pr_url);
         if (firstText(item.checks)) sub.appendChild(el('span', '', firstText(item.checks)));
         if (firstText(item.review_state)) sub.appendChild(el('span', '', firstText(item.review_state)));
@@ -2342,6 +2354,7 @@
           renderDelegationsSection(res.body.delegations, res.body.fleet_counts);
         }
         applySectionFilter('questions');
+        autonomyMenu?.updateFromSnapshot?.(res.body);
         if (shouldReconcile) {
           const merged = [];
           const seen = Object.create(null);
@@ -3444,8 +3457,28 @@
       }
     };
 
+    if (autonomyApi && typeof autonomyApi.createAutonomyMenuController === 'function') {
+      autonomyMenu = autonomyApi.createAutonomyMenuController({
+        document,
+        window,
+        onApplied: () => {
+          refreshDelegationMetadata(false);
+        },
+        onUnauthorized: () => {
+          state.revoked = true;
+          state.connection = 'revoked';
+          cancelStream();
+          renderAll();
+        },
+        onNotice: (msg, tone) => {
+          setComposerNotice(msg, tone);
+        },
+      });
+    }
+
     hydrateDelegationsFromDOM();
     hydrateSSRInteractiveRows();
+    autonomyMenu?.hydrateFromDOM?.();
     for (const sec of ['in-progress', 'fleet', 'questions', 'delegations']) {
       setupSectionFilterBar(sec);
     }
@@ -3625,7 +3658,8 @@
                   typeof activeEl.getAttribute === 'function' &&
                   activeEl.getAttribute('data-filter-search'),
               );
-            if (!state.busy && !state.sending && !typing) {
+            const autonomyOpen = Boolean(autonomyMenu?.isOpen?.());
+            if (!state.busy && !state.sending && !typing && !autonomyOpen) {
               window.location.reload();
             }
           }, 30000);

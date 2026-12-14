@@ -1456,6 +1456,18 @@ func TestTapDeskFiltersUnitSuite(t *testing.T) {
 	}
 }
 
+func TestTapDeskAutonomyMenuUnitSuite(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "autonomy_menu_test.mjs"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web/inbox/autonomy_menu_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
 func TestTapDeskKeybindsRuntimeFlows(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
@@ -3905,5 +3917,441 @@ func TestTapDeskFiltersExpandAndAskSSRAndJSON(t *testing.T) {
 	dlgSec := parseHTMLSectionByMarker(t, body, `<section id="delegations"`)
 	if got := dlgSec.findByClass("row-ask-btn"); len(got) != 1 || got[0].Attrs["data-ask-bead"] != "api-10" {
 		t.Errorf("#delegations ask buttons = %+v, want only api-10 (not bead-less delegation)", got)
+	}
+}
+
+func postDeskAutonomyJSON(t *testing.T, s *tapServer, path string, payload any) (*httptest.ResponseRecorder, deskAutonomyResponse) {
+	t.Helper()
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := tapGuardHeaders(
+		"Origin", tapGuardName,
+		"Content-Type", "application/json",
+		tapDeskCSRFHeader, tapDeskCSRFValue,
+		"Sec-Fetch-Site", "same-origin",
+		"Sec-Fetch-Dest", "empty",
+	)
+	rec := doDeskReq(s, http.MethodPost, tapGuardName+path, bytes.NewReader(b), h, tapPhoneAddr)
+	var resp deskAutonomyResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	return rec, resp
+}
+
+func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	cfg := defaultConfig()
+	cfg.Operator = "human"
+	cfg.Autonomy.Level = 4
+	cfg.Autonomy.Max = 7
+	cfg.Autonomy.MergeClass = map[string]int{"payments": 6}
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+
+	// Seed an active global level (4) and an active task lease on ip-leased (L8, 3h left).
+	globalLvl := 4
+	initAuto := autonomyState{
+		Level: &globalLvl,
+		Leases: map[string]autonomyLease{
+			"ip-leased": {Level: 8, Until: now.Add(3 * time.Hour)},
+		},
+	}
+	if err := saveAutonomy(initAuto); err != nil {
+		t.Fatal(err)
+	}
+
+	beads := map[string]*Bead{
+		"q-above": {
+			ID:       "q-above",
+			Status:   StatusNeedsMe,
+			Priority: 1,
+			Title:    "Deploy additive schema change",
+			Labels:   []string{"autonomy:5", "repo:platform"},
+			Notes: strings.Join([]string{
+				"QUESTION: Apply additive prod migration? Recommendation: 1 — preview shows create=2, update=0",
+				"OPTIONS:",
+				"1. Apply migration",
+				"2. Hold for manual review",
+				"CLASS: 7 — additive prod apply",
+			}, "\n"),
+			UpdatedAt: now.Add(-10 * time.Minute),
+		},
+		"q-run": {
+			ID:        "q-run",
+			Status:    StatusNeedsMe,
+			Priority:  1,
+			Title:     "Run operator login",
+			Notes:     "RUN: aws sso login --profile admin\nNeeds browser login",
+			UpdatedAt: now.Add(-9 * time.Minute),
+		},
+		"q-crit": {
+			ID:       "q-crit",
+			Status:   StatusNeedsMe,
+			Priority: 1,
+			Title:    "Delete legacy cluster",
+			Notes: strings.Join([]string{
+				"CRITICAL: Delete unused production cluster? Recommendation: 1 — confirmed empty",
+				"OPTIONS:",
+				"1. Delete cluster",
+				"2. Cancel",
+				"CLASS: 8 — production delete",
+			}, "\n"),
+			UpdatedAt: now.Add(-8 * time.Minute),
+		},
+		"q-free": {
+			ID:        "q-free",
+			Status:    StatusNeedsMe,
+			Priority:  2,
+			Title:     "Clarify naming convention",
+			Notes:     "Should we keep v1 or bump to v2 for the public webhook path?",
+			UpdatedAt: now.Add(-7 * time.Minute),
+		},
+		"ready-pay": {
+			ID:        "ready-pay",
+			Status:    StatusInProgress,
+			Priority:  1,
+			Title:     "Harden ledger retries",
+			Labels:    []string{"repo:payments", "autonomy:6"},
+			Notes:     "PR: https://github.com/example/payments/pull/88",
+			UpdatedAt: now.Add(-6 * time.Minute),
+		},
+		"ip-leased": {
+			ID:        "ip-leased",
+			Status:    StatusInProgress,
+			Priority:  2,
+			Title:     "Clean up old staging bucket",
+			Labels:    []string{"autonomy:8", "repo:platform"},
+			UpdatedAt: now.Add(-5 * time.Minute),
+		},
+	}
+
+	beadList := func() ([]Bead, error) {
+		out := make([]Bead, 0, len(beads))
+		for _, id := range []string{"q-above", "q-run", "q-crit", "q-free", "ready-pay", "ip-leased"} {
+			out = append(out, *beads[id])
+		}
+		return out, nil
+	}
+	var notesByBead = map[string][]string{}
+	var promptedWorkers []string
+	type coordWake struct {
+		bead     string
+		oldLvl   int
+		newLvl   int
+		reqClass int
+		via      string
+	}
+	var coordWakes []coordWake
+
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:    beadList,
+		nonClosed: beadList,
+		agents: func() ([]Agent, error) {
+			return []Agent{
+				{Name: "q-above", Kind: "pi", Status: "idle", PaneID: "p-q-above"},
+				{Name: "ready-pay", Kind: "pi", Status: "idle", PaneID: "p-ready"},
+				{Name: "ip-leased", Kind: "pi", Status: "working", PaneID: "p-ip"},
+			}, nil
+		},
+		loadState: func() TickerState {
+			return TickerState{
+				PRs: map[string]PR{
+					"ready-pay": {
+						Number:         88,
+						Title:          "Harden ledger retries",
+						State:          "OPEN",
+						URL:            "https://github.com/example/payments/pull/88",
+						Head:           "op/ready-pay",
+						HeadSHA:        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+						ReviewDecision: "APPROVED",
+						MergeState:     "CLEAN",
+						DetailsFresh:   true,
+						Checks:         []Check{{Name: "ci", Status: "COMPLETED", Conclusion: "SUCCESS"}},
+						Gate: &MergeGate{
+							Head:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+							Viewer: "author",
+							Author: "author",
+							At:     now,
+							Reviews: []Review{{
+								State:       "APPROVED",
+								SubmittedAt: now.Add(-1 * time.Hour),
+								CanPush:     true,
+								Author: struct {
+									Login string `json:"login"`
+								}{Login: "reviewer-1"},
+								Commit: struct {
+									OID string `json:"oid"`
+								}{OID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+							}},
+						},
+					},
+				},
+			}
+		},
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+	s.autonomy = &tapAutonomyEnv{
+		env: autonomyEnv{
+			cfg: &cfg,
+			show: func(id string) (Bead, error) {
+				b, ok := beads[id]
+				if !ok {
+					return Bead{}, errors.New("not found")
+				}
+				return *b, nil
+			},
+			setLabel: func(id, label string, add bool) error {
+				b := beads[id]
+				if add {
+					if !slices.Contains(b.Labels, label) {
+						b.Labels = append(b.Labels, label)
+					}
+				} else {
+					b.Labels = slices.DeleteFunc(b.Labels, func(l string) bool { return l == label })
+				}
+				return nil
+			},
+			note: func(id, text string) error {
+				notesByBead[id] = append(notesByBead[id], text)
+				return nil
+			},
+			agent: func(_, name string) (*Agent, error) {
+				if name == "q-above" {
+					return &Agent{Name: "q-above", Status: "idle", PaneID: "p-q-above"}, nil
+				}
+				if name == "ip-leased" {
+					return &Agent{Name: "ip-leased", Status: "working", PaneID: "p-ip"}, nil
+				}
+				return nil, nil
+			},
+			prompt: func(_ string, a Agent, _ string) error {
+				promptedWorkers = append(promptedWorkers, a.Name)
+				return nil
+			},
+			now: func() time.Time { return now },
+		},
+		notifyCoordinator: func(_ Config, b Bead, oldLevel, newLevel, reqClass int, via string, _ time.Time) (bool, string, error) {
+			coordWakes = append(coordWakes, coordWake{bead: b.ID, oldLvl: oldLevel, newLvl: newLevel, reqClass: reqClass, via: via})
+			return true, "notified coordinator", nil
+		},
+	}
+
+	// 1. Verify /desk.json authoritative catalog and per-task autonomy metadata across all 4 sections.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk.json = %d %s", jsonRec.Code, jsonRec.Body.String())
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Autonomy == nil {
+		t.Fatal("snap.Autonomy catalog missing")
+	}
+	if snap.Autonomy.GlobalLevel != 4 || snap.Autonomy.MaxStanding != 7 || len(snap.Autonomy.Levels) != 10 {
+		t.Fatalf("unexpected catalog: %+v", snap.Autonomy)
+	}
+	if !slices.Equal(snap.Autonomy.LeaseOptions, []string{"1h", "4h", "8h"}) ||
+		snap.Autonomy.DefaultLeases["8"] != "4h" || snap.Autonomy.DefaultLeases["9"] != "1h" {
+		t.Fatalf("unexpected catalog lease options/defaults: %+v", snap.Autonomy)
+	}
+	wantLadder := autonomyLadder()
+	for i := range wantLadder {
+		want := wantLadder[i]
+		want.BriefText = "" // intentionally json:"-"
+		if snap.Autonomy.Levels[i] != want {
+			t.Errorf("catalog level %d = %+v, want %+v", i, snap.Autonomy.Levels[i], want)
+		}
+	}
+
+	qByBead := map[string]inboxQuestion{}
+	for _, q := range snap.Questions {
+		qByBead[q.Bead] = q
+	}
+	if qa := qByBead["q-above"].Autonomy; qa == nil || qa.EffectiveLevel != 5 || !qa.CanResumeWait ||
+		qa.BlockedReason != needsMeGateAboveLevel || qa.BlockedClass == nil || *qa.BlockedClass != 7 ||
+		qa.UnblockLevel == nil || *qa.UnblockLevel != 7 {
+		t.Fatalf("q-above autonomy = %+v", qa)
+	}
+	for _, id := range []string{"q-run", "q-crit", "q-free"} {
+		if qa := qByBead[id].Autonomy; qa == nil || qa.CanResumeWait {
+			t.Fatalf("%s must have CanResumeWait=false, got %+v", id, qa)
+		}
+	}
+	if len(snap.ReadyToMerge) != 1 || snap.ReadyToMerge[0].Autonomy == nil ||
+		snap.ReadyToMerge[0].Autonomy.MergeClass != 6 ||
+		!snap.ReadyToMerge[0].Autonomy.ReadyToMerge {
+		t.Fatalf("ready-pay autonomy = %+v", snap.ReadyToMerge)
+	}
+	var ipLeased *inboxTaskAutonomy
+	for _, it := range snap.InProgress {
+		if it.Bead == "ip-leased" {
+			ipLeased = it.Autonomy
+		}
+	}
+	if ipLeased == nil || !ipLeased.LeaseActive || ipLeased.LeaseLevel != 8 || ipLeased.Mark != "L8 · 3h left" {
+		t.Fatalf("ip-leased autonomy = %+v", ipLeased)
+	}
+
+	// 2. Verify /desk SSR HTML embeds catalog + clickable autonomy badges across all 4 sections.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d", htmlRec.Code)
+	}
+	body := htmlRec.Body.String()
+	if !strings.Contains(body, `data-autonomy-catalog="`) {
+		t.Fatal("SSR HTML missing data-autonomy-catalog attribute on #qm-shell")
+	}
+	for _, secID := range []string{"questions", "ready", "in-progress", "fleet"} {
+		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
+		btns := sec.findByClass("autonomy-badge-btn")
+		if len(btns) == 0 {
+			t.Fatalf("#%s missing clickable .autonomy-badge-btn", secID)
+		}
+		for _, btn := range btns {
+			if btn.Tag != "button" || btn.Attrs["type"] != "button" ||
+				btn.Attrs["data-autonomy-section"] != secID ||
+				btn.Attrs["data-autonomy-bead"] == "" ||
+				btn.Attrs["aria-haspopup"] != "dialog" ||
+				btn.Attrs["aria-expanded"] != "false" {
+				t.Errorf("#%s malformed autonomy badge button: tag=%q attrs=%+v", secID, btn.Tag, btn.Attrs)
+			}
+		}
+	}
+
+	// 3. Standing level update on ip-leased (L8 lease -> standing L6): clears task lease, preserves global level.
+	rec, resp := postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
+		"bead":   "ip-leased",
+		"action": "set",
+		"level":  6,
+	})
+	if rec.Code != http.StatusOK || !resp.OK || resp.EffectiveLevel != 6 || resp.Level != "L6" || resp.Autonomy == nil || resp.Autonomy.LeaseActive {
+		t.Fatalf("set ip-leased to L6 = %d %+v (body=%s)", rec.Code, resp, rec.Body.String())
+	}
+	if !slices.Contains(beads["ip-leased"].Labels, "autonomy:6") {
+		t.Fatalf("ip-leased labels = %v, want autonomy:6", beads["ip-leased"].Labels)
+	}
+	if got := notesByBead["ip-leased"]; len(got) != 1 || !strings.Contains(got[0], "autonomy level 6 set by human via tap (device iphone181)") {
+		t.Fatalf("ip-leased audit note = %v", got)
+	}
+	stAfterStanding, err := loadAutonomy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfterStanding.Level == nil || *stAfterStanding.Level != 4 {
+		t.Fatalf("global level mutated: %+v", stAfterStanding.Level)
+	}
+	if _, stillLeased := stAfterStanding.Leases["ip-leased"]; stillLeased {
+		t.Fatalf("ip-leased lease should be cleared after setting standing L6")
+	}
+
+	// 4. Time-boxed L8 (4h) and L9 (1h) leases on ready-pay, then Reset to global default.
+	rec, resp = postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
+		"bead":           "ready-pay",
+		"action":         "set",
+		"level":          8,
+		"lease_duration": "4h",
+	})
+	if rec.Code != http.StatusOK || !resp.OK || resp.EffectiveLevel != 8 || resp.Level != "L8 · 4h left" || !resp.Autonomy.LeaseActive {
+		t.Fatalf("set ready-pay L8 4h = %d %+v (body=%s)", rec.Code, resp, rec.Body.String())
+	}
+	if got := notesByBead["ready-pay"]; len(got) != 1 || !strings.Contains(got[0], "until 2026-06-15T16:00:00Z via tap (device iphone181)") {
+		t.Fatalf("ready-pay L8 note = %v", got)
+	}
+
+	rec, resp = postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
+		"bead":           "ready-pay",
+		"action":         "set",
+		"level":          9,
+		"lease_duration": "1h",
+	})
+	if rec.Code != http.StatusOK || !resp.OK || resp.EffectiveLevel != 9 || resp.Level != "L9 · 1h left" {
+		t.Fatalf("set ready-pay L9 1h = %d %+v", rec.Code, resp)
+	}
+
+	rec, resp = postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
+		"bead":   "ready-pay",
+		"action": "reset",
+	})
+	if rec.Code != http.StatusOK || !resp.OK || resp.EffectiveLevel != 4 || resp.Level != "L4" ||
+		resp.Autonomy == nil || resp.Autonomy.HasOverride || resp.Autonomy.LeaseActive ||
+		resp.Autonomy.UnblockLevel == nil || *resp.Autonomy.UnblockLevel != 6 {
+		t.Fatalf("reset ready-pay = %d %+v", rec.Code, resp)
+	}
+	if _, ok := ownLevel(*beads["ready-pay"]); ok {
+		t.Fatalf("ready-pay should have no autonomy label after reset, got %v", beads["ready-pay"].Labels)
+	}
+
+	// 5. Updating q-above WITHOUT resume_coordinator updates level, holds worker notice, and does NOT wake coordinator.
+	rec, resp = postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
+		"bead":               "q-above",
+		"action":             "set",
+		"level":              7,
+		"resume_coordinator": false,
+	})
+	if rec.Code != http.StatusOK || !resp.OK || resp.CoordinatorNotified || len(coordWakes) != 0 || len(promptedWorkers) != 0 {
+		t.Fatalf("q-above without resume = %d %+v wakes=%+v prompted=%v", rec.Code, resp, coordWakes, promptedWorkers)
+	}
+
+	// Reset q-above back to L5 to test resume_coordinator=true gating.
+	beads["q-above"].Labels = withLevel(beads["q-above"].Labels, 5)
+	notesBefore := len(notesByBead["q-above"])
+
+	// 6. resume_coordinator=true with insufficient level (L6 < C7) FAILS CLOSED 409 with zero mutation.
+	rec, _ = postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
+		"bead":               "q-above",
+		"action":             "set",
+		"level":              6,
+		"resume_coordinator": true,
+	})
+	if rec.Code != http.StatusConflict || len(notesByBead["q-above"]) != notesBefore || len(coordWakes) != 0 {
+		t.Fatalf("insufficient resume level = %d body=%s notes=%d wakes=%d", rec.Code, rec.Body.String(), len(notesByBead["q-above"]), len(coordWakes))
+	}
+
+	// 7. resume_coordinator=true with L7 (covers C7) SUCCEEDS 200, wakes coordinator, still holds direct worker prompt.
+	rec, resp = postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
+		"bead":               "q-above",
+		"action":             "set",
+		"level":              7,
+		"resume_coordinator": true,
+	})
+	if rec.Code != http.StatusOK || !resp.OK || !resp.CoordinatorNotified || resp.CoordinatorNote != "notified coordinator" {
+		t.Fatalf("eligible resume L7 = %d %+v body=%s", rec.Code, resp, rec.Body.String())
+	}
+	if len(coordWakes) != 1 || coordWakes[0] != (coordWake{bead: "q-above", oldLvl: 5, newLvl: 7, reqClass: 7, via: "tap (device iphone181)"}) {
+		t.Fatalf("coordWakes = %+v", coordWakes)
+	}
+	if len(promptedWorkers) != 0 {
+		t.Fatalf("needs_me worker must never be directly prompted by POST /desk/autonomy; prompted=%v", promptedWorkers)
+	}
+
+	// 8. When global autonomy is stopped, resume_coordinator=true fails closed 409 (stop cap = L2 < C7) with zero mutation.
+	beads["q-above"].Labels = withLevel(beads["q-above"].Labels, 5)
+	if err := os.WriteFile(autonomyStopPath(), []byte("stop\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	notesBeforeStop := len(notesByBead["q-above"])
+	rec, _ = postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
+		"bead":               "q-above",
+		"action":             "set",
+		"level":              7,
+		"resume_coordinator": true,
+	})
+	if rec.Code != http.StatusConflict || len(notesByBead["q-above"]) != notesBeforeStop || len(coordWakes) != 1 {
+		t.Fatalf("stopped-autonomy resume = %d body=%s notes=%d wakes=%d", rec.Code, rec.Body.String(), len(notesByBead["q-above"]), len(coordWakes))
 	}
 }

@@ -1572,3 +1572,93 @@ func TestTellWorkerAndSetLevelClocksHeader(t *testing.T) {
 		t.Fatalf("quiet bare tellWorker should remain untouched, got %q", quietDelivered)
 	}
 }
+
+func TestAutonomyLadderAndWebLeaseCatalog(t *testing.T) {
+	ladder := autonomyLadder()
+	if len(ladder) != 10 {
+		t.Fatalf("autonomyLadder len = %d, want 10", len(ladder))
+	}
+	briefText := dialBrief("task-1")
+	for i, spec := range ladder {
+		if spec.Level != i {
+			t.Errorf("ladder[%d].Level = %d", i, spec.Level)
+		}
+		if spec.ImpactClass != fmt.Sprintf("C%d", i) {
+			t.Errorf("ladder[%d].ImpactClass = %q, want C%d", i, spec.ImpactClass, i)
+		}
+		if strings.TrimSpace(spec.Title) == "" || strings.TrimSpace(spec.Summary) == "" || strings.TrimSpace(spec.BriefText) == "" {
+			t.Errorf("ladder[%d] has empty fields: %+v", i, spec)
+		}
+		wantClause := fmt.Sprintf("%d %s", i, spec.BriefText)
+		if !strings.Contains(briefText, wantClause) {
+			t.Errorf("dialBrief missing authoritative ladder clause %q", wantClause)
+		}
+		got, ok := autonomyLevelSpec(i)
+		if !ok || got != spec {
+			t.Errorf("autonomyLevelSpec(%d) = %+v, %v", i, got, ok)
+		}
+		wantLease := i >= 8
+		if spec.LeaseRequired != wantLease {
+			t.Errorf("ladder[%d].LeaseRequired = %v, want %v", i, spec.LeaseRequired, wantLease)
+		}
+	}
+	if _, ok := autonomyLevelSpec(-1); ok {
+		t.Error("autonomyLevelSpec(-1) unexpectedly succeeded")
+	}
+	if _, ok := autonomyLevelSpec(10); ok {
+		t.Error("autonomyLevelSpec(10) unexpectedly succeeded")
+	}
+	if ladder[8].DefaultLease != "4h" || ladder[9].DefaultLease != "1h" {
+		t.Errorf("default leases = L8:%q L9:%q, want 4h and 1h", ladder[8].DefaultLease, ladder[9].DefaultLease)
+	}
+	if got := autonomyWebLeaseLabels(); !slices.Equal(got, []string{"1h", "4h", "8h"}) {
+		t.Errorf("autonomyWebLeaseLabels = %v", got)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+		ok   bool
+	}{
+		{"1h", time.Hour, true},
+		{"4h", 4 * time.Hour, true},
+		{"8h", 8 * time.Hour, true},
+		{"", 0, false},
+		{"2h", 0, false},
+		{"24h", 0, false},
+		{"-1h", 0, false},
+		{"60m", 0, false},
+	} {
+		d, ok := parseAutonomyWebLeaseDuration(tc.raw)
+		if ok != tc.ok || d != tc.want {
+			t.Errorf("parseAutonomyWebLeaseDuration(%q) = %v, %v; want %v, %v", tc.raw, d, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestSetLevelViaAndHoldNeedsMeNotice(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	f := &fakeAutonomy{
+		bead:  Bead{ID: "task-nm", Status: StatusNeedsMe, Labels: []string{"autonomy:4"}},
+		agent: &Agent{Name: "task-nm", PaneID: "w1:p1", Status: "idle"},
+	}
+	env := f.env()
+	env.holdNeedsMeNotice = true
+	msg, err := setLevelVia(defaultConfig(), env, "task-nm", 8, 4*time.Hour, "human", "tap (device iphone181)", now)
+	if err != nil {
+		t.Fatalf("setLevelVia: %v", err)
+	}
+	if !strings.Contains(msg, "queued until it is answered") {
+		t.Fatalf("expected held needs_me notice, got %q", msg)
+	}
+	if slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "prompt ") }) {
+		t.Fatalf("holdNeedsMeNotice should never directly prompt an idle needs_me worker: %q", f.calls)
+	}
+	wantNote := "note task-nm autonomy level 8 set by human until 2026-06-15T16:00:00Z via tap (device iphone181)"
+	if !slices.Contains(f.calls, wantNote) {
+		t.Fatalf("audit note mismatch; got %q, want %q", f.calls, wantNote)
+	}
+	if _, err := setLevelVia(defaultConfig(), env, "", 5, 0, "human", "tap", now); err == nil {
+		t.Fatal("expected empty task ID to fail closed")
+	}
+}

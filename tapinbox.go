@@ -447,6 +447,7 @@ type inboxSnapshot struct {
 	Fleet           []inboxFleetThread     `json:"fleet,omitempty"`
 	FleetCounts     inboxFleetCounts       `json:"fleet_counts,omitempty"`
 	Desk            *inboxDeskSummary      `json:"desk,omitempty"`
+	Autonomy        *inboxAutonomyCatalog  `json:"autonomy,omitempty"`
 
 	ParkedSummary string       `json:"-"`
 	CSPNonce      string       `json:"-"`
@@ -530,6 +531,7 @@ type inboxQuestion struct {
 	Age            string                 `json:"age,omitempty"`
 	OpenAge        string                 `json:"open_age,omitempty"`
 	Level          string                 `json:"level,omitempty"`
+	Autonomy       *inboxTaskAutonomy     `json:"autonomy,omitempty"`
 	Repo           string                 `json:"repo,omitempty"`
 	PRNumber       int                    `json:"pr_number,omitempty"`
 	PRURL          string                 `json:"pr_url,omitempty"`
@@ -625,22 +627,23 @@ type inboxPlanStepIaC struct {
 }
 
 type inboxReadyPR struct {
-	Bead           string   `json:"bead"`
-	Title          string   `json:"title"`
-	Level          string   `json:"level,omitempty"`
-	MergeClass     int      `json:"merge_class"`
-	PRNumber       int      `json:"pr_number"`
-	PRTitle        string   `json:"pr_title,omitempty"`
-	PRURL          string   `json:"pr_url"`
-	HeadSHA        string   `json:"head_sha"`
-	ShortSHA       string   `json:"short_sha"`
-	ChecksSummary  string   `json:"checks_summary,omitempty"`
-	ChecksPassing  int      `json:"checks_passing"`
-	ChecksPending  int      `json:"checks_pending"`
-	ChecksFailing  []string `json:"checks_failing,omitempty"`
-	ReviewState    string   `json:"review_state"`
-	ReviewDecision string   `json:"review_decision,omitempty"`
-	AutoMerge      bool     `json:"auto_merge,omitempty"`
+	Bead           string             `json:"bead"`
+	Title          string             `json:"title"`
+	Level          string             `json:"level,omitempty"`
+	Autonomy       *inboxTaskAutonomy `json:"autonomy,omitempty"`
+	MergeClass     int                `json:"merge_class"`
+	PRNumber       int                `json:"pr_number"`
+	PRTitle        string             `json:"pr_title,omitempty"`
+	PRURL          string             `json:"pr_url"`
+	HeadSHA        string             `json:"head_sha"`
+	ShortSHA       string             `json:"short_sha"`
+	ChecksSummary  string             `json:"checks_summary,omitempty"`
+	ChecksPassing  int                `json:"checks_passing"`
+	ChecksPending  int                `json:"checks_pending"`
+	ChecksFailing  []string           `json:"checks_failing,omitempty"`
+	ReviewState    string             `json:"review_state"`
+	ReviewDecision string             `json:"review_decision,omitempty"`
+	AutoMerge      bool               `json:"auto_merge,omitempty"`
 }
 
 func (s *tapServer) linkURL(path string) string {
@@ -1409,10 +1412,15 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	}
 	snap.Plans = plans
 
+	plansByBead := pendingPlansByBead(plans)
+	deskEvs, _ := readDeskEvents()
+	layer2Blocked := collectLayer2BlockedBeads(deskEvs)
+
 	staleSource := dedupeBeads(active, nonClosed)
 	children := openChildCounts(staleSource)
 	progress := computeChildProgress(active, nonClosed, closedBeads)
 	auto := loadAutonomySnapshot(now)
+	snap.Autonomy = buildInboxAutonomyCatalog(s.fullCfg, auto, ident.SelfHost)
 	repoByBead := make(map[string]string, len(active))
 	prByBead := make(map[string]PR, len(active))
 	parkedSnoozed, parkedDormant := 0, 0
@@ -1430,6 +1438,7 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 			cp := p
 			prog = &cp
 		}
+		taskAuto := buildInboxTaskAutonomy(s.fullCfg, th, auto, plansByBead[b.ID], layer2Blocked[b.ID], now)
 		if th.Agent != nil && th.Agent.Status == "blocked" {
 			if p := s.readLivePrompt(b, th.Agent); p != nil {
 				if item, ok := s.buildPromptItem(th, *p, now); ok {
@@ -1439,6 +1448,7 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		}
 		if b.Status == StatusNeedsMe && !answered(th) {
 			qItem := s.buildQuestionItem(th, pendingPlans, now)
+			qItem.Autonomy = taskAuto
 			if parked, kind, until := classifyNeedsYou(s.fullCfg, th, snoozes, now); parked {
 				qItem.Parked = true
 				qItem.parkedKind = kind
@@ -1458,7 +1468,9 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 			}
 		}
 		if classify(th) == GroupReady && th.PR != nil {
-			snap.ReadyToMerge = append(snap.ReadyToMerge, s.buildReadyPRItem(th))
+			readyItem := s.buildReadyPRItem(th)
+			readyItem.Autonomy = taskAuto
+			snap.ReadyToMerge = append(snap.ReadyToMerge, readyItem)
 		}
 		rowDetails := buildInboxRowDetails(th)
 		if rowDetails.Repo != "" {
@@ -1468,9 +1480,12 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 			prByBead[b.ID] = *th.PR
 		}
 		if b.Status == StatusInProgress {
-			snap.InProgress = append(snap.InProgress, buildInboxInProgressItemWithDetails(th, prog, rowDetails, now))
+			ipItem := buildInboxInProgressItemWithDetails(th, prog, rowDetails, now)
+			ipItem.Autonomy = taskAuto
+			snap.InProgress = append(snap.InProgress, ipItem)
 		}
 		fleetItem, grp := buildInboxFleetThreadWithDetails(th, prog, rowDetails, now)
+		fleetItem.Autonomy = taskAuto
 		snap.Fleet = append(snap.Fleet, fleetItem)
 		recordFleetCount(&snap.FleetCounts, grp)
 	}
@@ -1520,7 +1535,6 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		snap.Proposals = proposals
 	}
 
-	deskEvs, _ := readDeskEvents()
 	if dlgs, activeD, parkedD, recentD, derr := s.collectInboxDelegations(deskEvs); derr != nil {
 		snap.Warnings = append(snap.Warnings, "delegations unavailable: "+derr.Error())
 	} else {
@@ -2560,6 +2574,8 @@ var tapInboxFuncs = template.FuncMap{
 	"delegationAskBead": delegationAskBead,
 	"joinComma":         func(vals []string) string { return strings.Join(vals, ",") },
 	"rowDetailsFor":     rowDetailsFor,
+	"autonomyBadgeFor":  autonomyBadgeFor,
+	"autonomyJSON":      encodeAutonomyJSONAttr,
 	"totalDelegations": func(c inboxFleetCounts) int {
 		return c.ActiveDelegations + c.ParkedDelegations + c.RecentDelegations
 	},
@@ -2618,7 +2634,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   </div>
 </header>
 
-<main id="qm-shell" class="qm-shell" data-default-tab="{{.DefaultTab}}" data-active-tab="{{.DefaultTab}}" data-layout="split">
+<main id="qm-shell" class="qm-shell" data-default-tab="{{.DefaultTab}}" data-active-tab="{{.DefaultTab}}" data-layout="split"{{if .Autonomy}} data-autonomy-catalog="{{autonomyJSON .Autonomy}}"{{end}}>
   <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
     <div id="desk-panel" class="desk-panel">
       <div class="desk-head">
@@ -2726,7 +2742,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       <span class="bead">{{.Bead}}</span>
       <span class="tag prio-tag">P{{.Priority}}</span>
       {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
-      {{if .Level}}<span class="tag">{{.Level}}</span>{{end}}
+      {{template "autonomyBadge" (autonomyBadgeFor "questions" .Bead .Level .Autonomy)}}
       {{if .Parked}}<span class="tag">{{if .ParkedReason}}{{.ParkedReason}}{{else}}parked{{end}}</span>{{end}}
       {{if .Critical}}<span class="tag crit">CRITICAL</span>{{end}}
       {{if .Class}}<span class="tag {{$tone}}">{{classBadge .Class .ClassText}}</span>{{end}}
@@ -2950,7 +2966,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   <article class="card" data-ready-bead="{{.Bead}}">
     <div class="card-meta">
       <span class="bead">{{.Bead}}</span>
-      {{if .Level}}<span class="tag">{{.Level}}</span>{{end}}
+      {{template "autonomyBadge" (autonomyBadgeFor "ready" .Bead .Level .Autonomy)}}
       <span class="tag med">merge C{{.MergeClass}}</span>
       <span class="tag ok">{{.ReviewState}}</span>
       {{if .AutoMerge}}<span class="tag">auto-merge on</span>{{end}}
@@ -3051,7 +3067,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         </div>
         {{end}}
         <div class="fleet-row-sub">
-          {{if .Level}}<span>{{.Level}}</span>{{end}}
+          {{template "autonomyBadge" (autonomyBadgeFor "in-progress" .Bead .Level .Autonomy)}}
           {{if gt .PRNumber 0}}
             {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">PR #{{.PRNumber}} ↗</a>{{else}}<span>PR #{{.PRNumber}}</span>{{end}}
           {{end}}
@@ -3138,7 +3154,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         </div>
         {{end}}
         <div class="fleet-row-sub">
-          {{if .Level}}<span>{{.Level}}</span>{{end}}
+          {{template "autonomyBadge" (autonomyBadgeFor "fleet" .Bead .Level .Autonomy)}}
           {{if gt .PRNumber 0}}
             {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">PR #{{.PRNumber}} ↗</a>{{else}}<span>PR #{{.PRNumber}}</span>{{end}}
           {{end}}
@@ -3150,6 +3166,9 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       {{end}}
       </div>
     </section>
+{{define "autonomyBadge"}}
+{{- if .HasBadge}}<button type="button" class="{{.Class}}" data-autonomy-bead="{{.Bead}}" data-autonomy-section="{{.Section}}"{{if .CtxJSON}} data-autonomy-ctx="{{.CtxJSON}}"{{end}} aria-haspopup="dialog" aria-expanded="false" aria-label="Autonomy {{.Label}} for {{.Bead}} — click to adjust"><span class="autonomy-badge-text">{{.Label}}</span><span class="autonomy-caret" aria-hidden="true">▾</span></button>{{end -}}
+{{end}}
 {{define "rowDetails"}}
     <div id="{{.DomID}}" class="row-details hidden" data-row-details="1">
       {{if .WorkerSummary}}
