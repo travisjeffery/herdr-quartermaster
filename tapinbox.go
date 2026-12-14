@@ -42,12 +42,16 @@ const (
 // tapInboxEnv supplies the read-only live sources rendered on /inbox and
 // /inbox.json. Tests replace it with deterministic fakes.
 type tapInboxEnv struct {
-	active          func() ([]Bead, error)
-	agents          func() ([]Agent, error)
-	loadState       func() TickerState
-	loadSnooze      func() SnoozeState
-	listDelegations func() ([]Delegation, error)
-	distill         *distillEnv
+	active                    func() ([]Bead, error)
+	nonClosed                 func() ([]Bead, error)
+	deriveActiveFromNonClosed bool
+	closed                    func() ([]Bead, error)
+	inbox                     func() ([]InboxItem, error)
+	agents                    func() ([]Agent, error)
+	loadState                 func() TickerState
+	loadSnooze                func() SnoozeState
+	listDelegations           func() ([]Delegation, error)
+	distill                   *distillEnv
 }
 
 func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
@@ -55,12 +59,22 @@ func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
 	hh := h.on(cfg.coordSocket())
 	dEnv := liveDistillEnv(cfg)
 	return &tapInboxEnv{
-		active: bd.Active,
+		active:                    bd.Active,
+		nonClosed:                 bd.NonClosed,
+		deriveActiveFromNonClosed: true,
+		closed: func() ([]Bead, error) {
+			return bd.list("--status", StatusClosed, "--brief")
+		},
+		inbox: readInbox,
 		agents: func() ([]Agent, error) {
 			agents, _, err := hh.observedAgents()
 			return agents, err
 		},
-		loadState:       loadState,
+		loadState: func() TickerState {
+			st := loadState()
+			loadVerifyStateInto(&st)
+			return st
+		},
 		loadSnooze:      loadSnoozeState,
 		listDelegations: ListDelegations,
 		distill:         &dEnv,
@@ -427,6 +441,8 @@ type inboxSnapshot struct {
 	ReadyToMerge    []inboxReadyPR         `json:"ready_to_merge"`
 	Delegations     []inboxDelegation      `json:"delegations,omitempty"`
 	HandoffResults  []inboxHandoffResult   `json:"handoff_results,omitempty"`
+	InProgress      []inboxInProgressItem  `json:"in_progress,omitempty"`
+	StaleTriage     []inboxStaleTriageItem `json:"stale_triage,omitempty"`
 	Fleet           []inboxFleetThread     `json:"fleet,omitempty"`
 	FleetCounts     inboxFleetCounts       `json:"fleet_counts,omitempty"`
 	Desk            *inboxDeskSummary      `json:"desk,omitempty"`
@@ -478,6 +494,10 @@ type inboxDistillProposal struct {
 type inboxPrompt struct {
 	Bead        string              `json:"bead"`
 	Title       string              `json:"title"`
+	Priority    int                 `json:"priority"`
+	UpdatedAt   time.Time           `json:"updated_at,omitempty"`
+	Age         string              `json:"age,omitempty"`
+	OpenAge     string              `json:"open_age,omitempty"`
 	Level       string              `json:"level,omitempty"`
 	AgentKind   string              `json:"agent_kind,omitempty"`
 	AgentStatus string              `json:"agent_status,omitempty"`
@@ -487,6 +507,8 @@ type inboxPrompt struct {
 	Countdown   string              `json:"countdown,omitempty"`
 	Expires     time.Time           `json:"expires"`
 	Options     []inboxPromptOption `json:"options"`
+
+	effectiveAt time.Time `json:"-"`
 }
 
 type inboxPromptOption struct {
@@ -500,6 +522,10 @@ type inboxPromptOption struct {
 type inboxQuestion struct {
 	Bead           string                 `json:"bead"`
 	Title          string                 `json:"title"`
+	Priority       int                    `json:"priority"`
+	UpdatedAt      time.Time              `json:"updated_at,omitempty"`
+	Age            string                 `json:"age,omitempty"`
+	OpenAge        string                 `json:"open_age,omitempty"`
 	Level          string                 `json:"level,omitempty"`
 	Kind           string                 `json:"kind"` // "structured", "options", "run", "free_text"
 	Tappable       bool                   `json:"tappable"`
@@ -520,7 +546,8 @@ type inboxQuestion struct {
 	Evidence       *inboxEvidence         `json:"evidence,omitempty"`
 	Milestones     []tapMilestoneCard     `json:"milestones,omitempty"`
 
-	parkedKind string `json:"-"`
+	parkedKind  string    `json:"-"`
+	effectiveAt time.Time `json:"-"`
 }
 
 type inboxFreeTextLink struct {
@@ -1162,6 +1189,9 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		ReadyToMerge: []inboxReadyPR{},
 	}
 	var active []Bead
+	var nonClosed []Bead
+	var closedBeads []Bead
+	var inboxItems []InboxItem
 	byName := map[string]Agent{}
 	var st TickerState
 	var snoozes SnoozeState
@@ -1174,11 +1204,46 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		} else {
 			snoozes = loadSnoozeState()
 		}
-		if s.inbox.active != nil {
-			var err error
-			active, err = s.inbox.active()
-			if err != nil {
+		if s.inbox.deriveActiveFromNonClosed && s.inbox.nonClosed != nil {
+			nc, err := s.inbox.nonClosed()
+			if err == nil {
+				nonClosed = nc
+				for _, b := range nc {
+					if isActiveStatus(b.Status) {
+						active = append(active, b)
+					}
+				}
+			} else if s.inbox.active != nil {
+				var aerr error
+				active, aerr = s.inbox.active()
+				if aerr != nil {
+					snap.Warnings = append(snap.Warnings, "active beads unavailable: "+aerr.Error())
+				}
+			} else {
 				snap.Warnings = append(snap.Warnings, "active beads unavailable: "+err.Error())
+			}
+		} else {
+			if s.inbox.active != nil {
+				var err error
+				active, err = s.inbox.active()
+				if err != nil {
+					snap.Warnings = append(snap.Warnings, "active beads unavailable: "+err.Error())
+				}
+			}
+			if s.inbox.nonClosed != nil {
+				if nc, err := s.inbox.nonClosed(); err == nil {
+					nonClosed = nc
+				}
+			}
+		}
+		if s.inbox.closed != nil {
+			if cl, err := s.inbox.closed(); err == nil {
+				closedBeads = cl
+			}
+		}
+		if s.inbox.inbox != nil {
+			if items, err := s.inbox.inbox(); err == nil {
+				inboxItems = items
 			}
 		}
 		if s.inbox.agents != nil {
@@ -1196,6 +1261,9 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	}
 	activeByID := make(map[string]Bead, len(active))
 	for _, b := range active {
+		if b.Status == StatusClosed {
+			continue
+		}
 		activeByID[b.ID] = b
 		if _, ok := byName[agentName(b.ID)]; !ok && s.env.agent != nil {
 			if host := beadHost(b); host != "" && host != localHost {
@@ -1216,13 +1284,24 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	}
 	snap.Plans = plans
 
-	children := openChildCounts(active)
+	staleSource := dedupeBeads(active, nonClosed)
+	children := openChildCounts(staleSource)
+	progress := computeChildProgress(active, nonClosed, closedBeads)
+	auto := loadAutonomySnapshot(now)
 	parkedSnoozed, parkedDormant := 0, 0
 	for _, b := range active {
-		th := threadFor(s.fullCfg, st, b, byName)
+		if b.Status == StatusClosed {
+			continue
+		}
+		th := threadForAtRaw(s.fullCfg, st, b, byName, now, auto)
 		if n := children[b.ID]; n > 0 {
 			th.OpenChildren = n
 			th = th.derive()
+		}
+		var prog *ChildProgress
+		if p, ok := progress[b.ID]; ok && p.Total > 0 {
+			cp := p
+			prog = &cp
 		}
 		if th.Agent != nil && th.Agent.Status == "blocked" {
 			if p := s.readLivePrompt(b, th.Agent); p != nil {
@@ -1254,20 +1333,33 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		if classify(th) == GroupReady && th.PR != nil {
 			snap.ReadyToMerge = append(snap.ReadyToMerge, s.buildReadyPRItem(th))
 		}
-		fleetItem, grp := buildInboxFleetThread(th, now)
+		if b.Status == StatusInProgress {
+			snap.InProgress = append(snap.InProgress, buildInboxInProgressItem(th, prog, now))
+		}
+		fleetItem, grp := buildInboxFleetThreadWithProgress(th, prog, now)
 		snap.Fleet = append(snap.Fleet, fleetItem)
 		recordFleetCount(&snap.FleetCounts, grp)
 	}
+	sortInboxInProgress(snap.InProgress)
 	sortInboxFleet(snap.Fleet)
+	snap.StaleTriage = buildInboxStaleTriageItems(
+		collectStaleTriage(s.fullCfg, staleSource, byName, st, inboxItems, progress, now),
+	)
+	snap.FleetCounts.InProgress = len(snap.InProgress)
+	snap.FleetCounts.StaleTriage = len(snap.StaleTriage)
 
-	sort.Slice(snap.Prompts, func(i, j int) bool {
-		return snap.Prompts[i].Bead < snap.Prompts[j].Bead
+	sort.SliceStable(snap.Prompts, func(i, j int) bool {
+		a, b := snap.Prompts[i], snap.Prompts[j]
+		return compareNeedsYouKeys(
+			needsYouSortKey{Priority: a.Priority, At: a.effectiveAt, Class: -1, ID: a.Bead},
+			needsYouSortKey{Priority: b.Priority, At: b.effectiveAt, Class: -1, ID: b.Bead},
+		) < 0
 	})
-	sortQuestions := func(qs []inboxQuestion) {
-		sort.Slice(qs, func(i, j int) bool {
+	sortQuestions := func(qs []inboxQuestion, separateSnoozed bool) {
+		sort.SliceStable(qs, func(i, j int) bool {
 			qi, qj := qs[i], qs[j]
-			if qi.Critical != qj.Critical {
-				return qi.Critical
+			if separateSnoozed && (qi.parkedKind == parkedReasonSnoozed) != (qj.parkedKind == parkedReasonSnoozed) {
+				return qi.parkedKind != parkedReasonSnoozed
 			}
 			ci, cj := -1, -1
 			if qi.Class != nil {
@@ -1276,14 +1368,14 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 			if qj.Class != nil {
 				cj = *qj.Class
 			}
-			if ci != cj {
-				return ci > cj
-			}
-			return qi.Bead < qj.Bead
+			return compareNeedsYouKeys(
+				needsYouSortKey{Critical: qi.Critical, Priority: qi.Priority, At: qi.effectiveAt, Class: ci, ID: qi.Bead},
+				needsYouSortKey{Critical: qj.Critical, Priority: qj.Priority, At: qj.effectiveAt, Class: cj, ID: qj.Bead},
+			) < 0
 		})
 	}
-	sortQuestions(snap.Questions)
-	sortQuestions(snap.ParkedQuestions)
+	sortQuestions(snap.Questions, false)
+	sortQuestions(snap.ParkedQuestions, true)
 	sort.Slice(snap.ReadyToMerge, func(i, j int) bool {
 		return snap.ReadyToMerge[i].Bead < snap.ReadyToMerge[j].Bead
 	})
@@ -1352,16 +1444,22 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 			URL:      s.linkURL(l.URL),
 		})
 	}
+	ages := computeBeadAges(th.Bead, now)
 	item := inboxPrompt{
-		Bead:      th.Bead.ID,
-		Title:     th.Bead.Title,
-		Level:     th.Level,
-		Hash:      p.Hash,
-		Summary:   p.Summary(),
-		Lines:     slices.Clone(p.Lines),
-		Countdown: p.Countdown,
-		Expires:   links[0].Exp,
-		Options:   opts,
+		Bead:        th.Bead.ID,
+		Title:       th.Bead.Title,
+		Priority:    th.Bead.Priority,
+		UpdatedAt:   th.Bead.UpdatedAt,
+		Age:         ages.Waiting,
+		OpenAge:     ages.Open,
+		Level:       th.Level,
+		Hash:        p.Hash,
+		Summary:     p.Summary(),
+		Lines:       slices.Clone(p.Lines),
+		Countdown:   p.Countdown,
+		Expires:     links[0].Exp,
+		Options:     opts,
+		effectiveAt: effectiveBeadTime(th.Bead),
 	}
 	if th.Agent != nil {
 		item.AgentKind = th.Agent.Kind
@@ -1372,11 +1470,17 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 
 func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string, now time.Time) inboxQuestion {
 	b := th.Bead
+	ages := computeBeadAges(b, now)
 	item := inboxQuestion{
-		Bead:       b.ID,
-		Title:      b.Title,
-		Level:      th.Level,
-		Milestones: loadMilestones(b.ID, inboxMaxMilestones),
+		Bead:        b.ID,
+		Title:       b.Title,
+		Priority:    b.Priority,
+		UpdatedAt:   b.UpdatedAt,
+		Age:         ages.Waiting,
+		OpenAge:     ages.Open,
+		Level:       th.Level,
+		Milestones:  loadMilestones(b.ID, inboxMaxMilestones),
+		effectiveAt: effectiveBeadTime(b),
 	}
 
 	// 1. RUN: commands take precedence and stay strictly read-only.
@@ -2292,8 +2396,19 @@ var tapInboxFuncs = template.FuncMap{
 	},
 	"delegationTone": delegationBadgeTone,
 	"fleetGroupTone": fleetGroupBadgeTone,
-	"shortID":        shortDisplayID,
-	"runLinks":       inboxRunLinks,
+	"stageTone":      stageBadgeTone,
+	"triageTone":     triageSignalTone,
+	"ageTitle": func(waitAge, openAge string) string {
+		if waitAge != "" && openAge != "" && waitAge != openAge {
+			return "Waiting " + waitAge + " · open " + openAge
+		}
+		if waitAge != "" {
+			return "Age " + waitAge
+		}
+		return ""
+	},
+	"shortID":  shortDisplayID,
+	"runLinks": inboxRunLinks,
 	"totalDelegations": func(c inboxFleetCounts) int {
 		return c.ActiveDelegations + c.ParkedDelegations + c.RecentDelegations
 	},
@@ -2343,6 +2458,8 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       <a class="pill{{if gt .Counts.Plans 0}} has{{end}}" href="#plans">Plans <span class="n">{{.Counts.Plans}}</span></a>
       <a class="pill{{if gt .Counts.Proposals 0}} has{{end}}" href="#proposals">Proposals <span class="n">{{.Counts.Proposals}}</span></a>
       <a class="pill{{if gt .Counts.ReadyToMerge 0}} has{{end}}" href="#ready">Ready to Merge <span class="n">{{.Counts.ReadyToMerge}}</span></a>
+      <a id="qm-in-progress-pill" class="pill{{if gt .FleetCounts.InProgress 0}} has{{end}}" href="#in-progress">In Progress <span id="qm-in-progress-count" class="n">{{.FleetCounts.InProgress}}</span></a>
+      <a id="qm-stale-pill" class="pill{{if gt .FleetCounts.StaleTriage 0}} has-warn{{end}}" href="#stale-triage">Stale / Triage <span id="qm-stale-count" class="n">{{.FleetCounts.StaleTriage}}</span></a>
       <a class="pill{{if gt .FleetCounts.ActiveDelegations 0}} has{{end}}" href="#delegations">Delegations <span class="n">{{totalDelegations .FleetCounts}}</span></a>
       <a class="pill{{if gt .FleetCounts.Working 0}} has{{end}}" href="#fleet">Fleet <span class="n">{{.FleetCounts.TotalThreads}}</span></a>
     </nav>
@@ -2409,6 +2526,8 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   <article class="card{{if .Countdown}} crit{{end}}">
     <div class="card-meta">
       <span class="bead">{{.Bead}}</span>
+      <span class="tag prio-tag">P{{.Priority}}</span>
+      {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
       {{if .Level}}<span class="tag">{{.Level}}</span>{{end}}
       {{if .AgentKind}}<span class="tag">{{.AgentKind}} {{.AgentStatus}}</span>{{end}}
       <span class="tag">[{{.Hash}}]</span>
@@ -2443,9 +2562,11 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
 </section>
 {{define "questionCard"}}
   {{$tone := classTone .Class .Critical}}
-  <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}{{if .Parked}} parked{{end}}">
+  <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}{{if .Parked}} parked{{end}}" data-question-bead="{{.Bead}}">
     <div class="card-meta">
       <span class="bead">{{.Bead}}</span>
+      <span class="tag prio-tag">P{{.Priority}}</span>
+      {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
       {{if .Level}}<span class="tag">{{.Level}}</span>{{end}}
       {{if .Parked}}<span class="tag">{{if .ParkedReason}}{{.ParkedReason}}{{else}}parked{{end}}</span>{{end}}
       {{if .Critical}}<span class="tag crit">CRITICAL</span>{{end}}
@@ -2723,6 +2844,74 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       {{end}}
     </section>
 
+    <section id="in-progress">
+      <div class="sec-head">
+        <h2>In Progress (<span id="in-progress-head-count">{{.FleetCounts.InProgress}}</span>)</h2>
+      </div>
+      <div id="in-progress-list">
+      {{if eq (len .InProgress) 0}}
+        <div class="sec-empty">No beads currently in progress.</div>
+      {{end}}
+      {{range .InProgress}}
+      <article class="fleet-row vis-card" data-vis-bead="{{.Bead}}">
+        <div class="fleet-row-head">
+          <span class="bead">{{.Bead}}</span>
+          <span class="tag prio-tag">P{{.Priority}}</span>
+          {{if .ChildProgress}}<span class="tag med mono">{{.ChildProgress.Label}}</span>{{else if .Stage}}<span class="tag {{stageTone .Stage}}">{{.Stage}}</span>{{end}}
+          {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
+          {{if .AgentKind}}<span class="tag">{{.AgentKind}} {{.AgentStatus}}</span>{{end}}
+        </div>
+        {{if .Title}}<div class="fleet-row-title">{{.Title}}</div>{{end}}
+        {{if .ChildProgress}}
+        <div class="vis-prog">
+          <span class="vis-prog-label mono">{{.ChildProgress.Label}} done</span>
+          <span class="vis-bar" role="progressbar" aria-valuenow="{{.ChildProgress.Done}}" aria-valuemin="0" aria-valuemax="{{.ChildProgress.Total}}" aria-label="Child task progress {{.ChildProgress.Label}}">
+            <span class="vis-bar-fill w-{{.ChildProgress.WidthBucket}}"></span>
+          </span>
+        </div>
+        {{end}}
+        <div class="fleet-row-sub">
+          {{if .Level}}<span>{{.Level}}</span>{{end}}
+          {{if gt .PRNumber 0}}
+            {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">PR #{{.PRNumber}} ↗</a>{{else}}<span>PR #{{.PRNumber}}</span>{{end}}
+          {{end}}
+          {{if .Checks}}<span>{{.Checks}}</span>{{end}}
+          {{if .ReviewState}}<span>{{.ReviewState}}</span>{{end}}
+        </div>
+      </article>
+      {{end}}
+      </div>
+    </section>
+
+    <section id="stale-triage">
+      <div class="sec-head">
+        <h2>Stale / Triage (<span id="stale-triage-head-count">{{.FleetCounts.StaleTriage}}</span>)</h2>
+      </div>
+      <div id="stale-triage-list">
+      {{if eq (len .StaleTriage) 0}}
+        <div class="sec-empty">No items open or waiting longer than 7 days.</div>
+      {{end}}
+      {{range .StaleTriage}}
+      <article class="fleet-row vis-card triage-card" data-triage-bead="{{.Bead}}" data-triage-signal="{{.Signal}}">
+        <div class="fleet-row-head">
+          <span class="bead">{{.Bead}}</span>
+          <span class="tag prio-tag">P{{.Priority}}</span>
+          <span class="tag {{triageTone .Signal}}">{{.Signal}}</span>
+          {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
+          {{if .Group}}<span class="tag">{{.Group}}</span>{{end}}
+        </div>
+        {{if .Title}}<div class="fleet-row-title">{{.Title}}</div>{{end}}
+        <div class="fleet-row-sub">
+          {{if .Reason}}<span>{{.Reason}}</span>{{end}}
+          {{if gt .PRNumber 0}}
+            {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">PR #{{.PRNumber}} ↗</a>{{else}}<span>PR #{{.PRNumber}}</span>{{end}}
+          {{end}}
+        </div>
+      </article>
+      {{end}}
+      </div>
+    </section>
+
     <section id="fleet">
       <div class="sec-head">
         <h2>Fleet Threads ({{.FleetCounts.TotalThreads}})</h2>
@@ -2746,10 +2935,20 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         <div class="fleet-row-head">
           <span class="bead">{{.Bead}}</span>
           <span class="tag {{fleetGroupTone .Group}}">{{.Group}}</span>
+          {{if .ChildProgress}}<span class="tag med mono">{{.ChildProgress.Label}}</span>{{else if .Stage}}<span class="tag {{stageTone .Stage}}">{{.Stage}}</span>{{end}}
+          {{if .Age}}<span class="tag age-tag">{{.Age}}</span>{{end}}
           {{if .AgentKind}}<span class="tag">{{.AgentKind}} {{.AgentStatus}}</span>{{end}}
           {{if .Stale}}<span class="tag warn">stale</span>{{end}}
         </div>
         {{if .Title}}<div class="fleet-row-title">{{.Title}}</div>{{end}}
+        {{if .ChildProgress}}
+        <div class="vis-prog">
+          <span class="vis-prog-label mono">{{.ChildProgress.Label}} done</span>
+          <span class="vis-bar" role="progressbar" aria-valuenow="{{.ChildProgress.Done}}" aria-valuemin="0" aria-valuemax="{{.ChildProgress.Total}}" aria-label="Child task progress {{.ChildProgress.Label}}">
+            <span class="vis-bar-fill w-{{.ChildProgress.WidthBucket}}"></span>
+          </span>
+        </div>
+        {{end}}
         <div class="fleet-row-sub">
           {{if .Level}}<span>{{.Level}}</span>{{end}}
           {{if gt .PRNumber 0}}

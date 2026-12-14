@@ -45,6 +45,9 @@ type boardRow struct {
 	runs    []Run
 	native  *rpcVisibility
 	pending *pendingAnswer
+	// visPrefix carries the in-progress child progress or lifecycle stage prefix
+	// so native pi-rpc rows keep it ahead of their live activity brief.
+	visPrefix string
 }
 
 func searchText(parts ...string) string {
@@ -66,7 +69,7 @@ func groupColor(g Group) string {
 	switch g {
 	case GroupNeedsYou, GroupFailing:
 		return ansiRed
-	case GroupReview, GroupMerged, GroupRollingOut:
+	case GroupReview, GroupMerged, GroupRollingOut, sectionStaleTriage:
 		return ansiYellow
 	case GroupWorking, GroupReady:
 		return ansiGreen
@@ -90,6 +93,7 @@ const (
 // without bd, herdr, git or a terminal.
 type boardEnv struct {
 	beads  func() ([]Bead, error)
+	closed func() ([]Bead, error)
 	agents func() ([]Agent, error)
 	// local is the ticker's last state and the unhandled inbox, both files.
 	local  func() (TickerState, []InboxItem)
@@ -272,10 +276,15 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			}
 			return beads, err
 		},
+		closed: func() ([]Bead, error) {
+			return bd.list("--status", StatusClosed, "--brief")
+		},
 		agents: h.Agents,
 		local: func() (TickerState, []InboxItem) {
 			inbox, _ := readInbox()
-			return loadState(), inbox
+			st := loadState()
+			loadVerifyStateInto(&st)
+			return st, inbox
 		},
 		events: func() ([]NotifyFeedEvent, []journalRecord, error) {
 			return loadBoardEvents(time.Now())
@@ -412,6 +421,11 @@ type (
 		err   error
 		seq   int
 	}
+	closedBeadsMsg struct {
+		beads []Bead
+		at    time.Time
+		err   error
+	}
 	agentsMsg struct {
 		agents []Agent
 		err    error
@@ -478,10 +492,13 @@ type board struct {
 	now func() time.Time
 
 	data boardData
-	// all is every row; rows is what's shown and what selection indexes: all,
-	// narrowed by the '/' filter.
+	// all is every canonical row (one per bead, used by title counts and Q);
+	// staleRows is the optional Stale / Triage section appended for display;
+	// rows is what's shown and what selection indexes: viewRows narrowed by '/'.
 	all         []boardRow
+	staleRows   []boardRow
 	rows        []boardRow
+	closedBeads []Bead
 	cur         int
 	listScroll  int
 	listHeight  int
@@ -495,6 +512,8 @@ type board struct {
 	ask    *ask
 
 	beadsLoading, agentsLoading, localLoading bool
+	closedLoading                             bool
+	closedReloadAgain                         bool
 	nativeLoading                             bool
 	nativeAt                                  time.Time
 	// reloadAgain asks for another bead load once the running one returns,
@@ -504,6 +523,7 @@ type board struct {
 	beadsErr          string
 	agentsAt, localAt time.Time
 	beadsTried        time.Time
+	closedTried       time.Time
 
 	// details caches each bead's slow lookups until a bead reload; scroll is
 	// how far the pane is scrolled, starting over on each bead.
@@ -823,6 +843,16 @@ func clampIndexScroll(total, cur, scroll, fitCount int) int {
 	return max(0, min(scroll, maxScroll))
 }
 
+func (m *board) viewRows() []boardRow {
+	if len(m.staleRows) == 0 {
+		return m.all
+	}
+	out := make([]boardRow, 0, len(m.all)+len(m.staleRows))
+	out = append(out, m.all...)
+	out = append(out, m.staleRows...)
+	return out
+}
+
 // rebuild lays the rows out again from data, keeping the selection on the
 // same bead when it stays in its section, or at the user's place in that
 // section (or nearest row) if it moved sections or left the view.
@@ -843,6 +873,7 @@ func (m *board) rebuild() {
 			}
 		}
 	}
+	m.all, m.staleRows = applyBoardVisibility(m.cfg, m.data, m.closedBeads, m.all, m.sort, m.now())
 	present := make(map[string]bool, len(m.all))
 	for _, r := range m.all {
 		if r.header == "" {
@@ -854,7 +885,7 @@ func (m *board) rebuild() {
 			delete(m.marked, mid)
 		}
 	}
-	m.rows = filterRows(m.all, m.filter.query)
+	m.rows = filterRows(m.viewRows(), m.filter.query)
 	m.cur = restoreCursor(m.rows, anchor)
 	m.listScroll = restoreListScroll(m.rows, m.cur, sa, m.listHeight, m.listCompact)
 	m.rebuildQueue()
@@ -905,6 +936,9 @@ func (m *board) tick() []cmd {
 	if !m.beadsLoading && now.Sub(m.beadsTried) >= beadsEvery {
 		cmds = append(cmds, m.loadBeads())
 	}
+	if m.env.closed != nil && !m.closedLoading && now.Sub(m.closedTried) >= beadsEvery {
+		cmds = append(cmds, m.loadClosedBeads())
+	}
 	if m.view == viewDetail {
 		cmds = append(cmds, m.loadDetail()...)
 	} else if m.view == viewList || m.view == viewQueue {
@@ -934,6 +968,22 @@ func (m *board) loadBeads() cmd {
 	return func() msg {
 		b, err := m.env.beads()
 		return beadsMsg{beads: b, at: time.Now(), err: err, seq: seq}
+	}
+}
+
+func (m *board) loadClosedBeads() cmd {
+	if m.env.closed == nil {
+		return nil
+	}
+	if m.closedLoading {
+		m.closedReloadAgain = true
+		return nil
+	}
+	m.closedLoading = true
+	m.closedTried = m.now()
+	return func() msg {
+		b, err := m.env.closed()
+		return closedBeadsMsg{beads: b, at: time.Now(), err: err}
 	}
 }
 
@@ -1033,6 +1083,18 @@ func (m *board) apply(x msg) []cmd {
 		// Notes and status may have moved: look the details up again.
 		m.details = map[string]*beadDetail{}
 		m.rebuild()
+		return cmds
+	case closedBeadsMsg:
+		m.closedLoading = false
+		var cmds []cmd
+		if m.closedReloadAgain {
+			m.closedReloadAgain = false
+			cmds = append(cmds, m.loadClosedBeads())
+		}
+		if x.err == nil {
+			m.closedBeads = x.beads
+			m.rebuild()
+		}
 		return cmds
 	case agentsMsg:
 		m.agentsLoading = false
@@ -1148,6 +1210,12 @@ func (m *board) apply(x msg) []cmd {
 		}
 		if x.reload {
 			cmds = append(cmds, m.loadBeads())
+			if m.env.closed != nil {
+				m.closedTried = time.Time{}
+				if c := m.loadClosedBeads(); c != nil {
+					cmds = append(cmds, c)
+				}
+			}
 		}
 		if x.reloadLocal {
 			m.localAt = time.Time{}
@@ -1239,7 +1307,7 @@ func (m *board) key(k string) []cmd {
 	}
 	if m.filter.typing {
 		if m.filter.key(k) {
-			m.rows = filterRows(m.all, m.filter.query)
+			m.rows = filterRows(m.viewRows(), m.filter.query)
 			m.cur = nextSelectable(m.rows, 0, 1)
 			m.listScroll = 0
 		}
@@ -1418,7 +1486,7 @@ func (m *board) listKey(k string) []cmd {
 		return m.healthAsk()
 	case "r":
 		m.status = "refreshing…"
-		m.agentsAt, m.localAt, m.nativeAt = time.Time{}, time.Time{}, time.Time{}
+		m.agentsAt, m.localAt, m.nativeAt, m.closedTried = time.Time{}, time.Time{}, time.Time{}, time.Time{}
 		return append(m.tick(), m.loadBeads())
 	case "T":
 		m.view = viewGC
@@ -1484,9 +1552,10 @@ func (m *board) jump(id string) {
 		m.cur = i
 		return
 	}
-	if i := find(m.all); i >= 0 {
+	full := m.viewRows()
+	if i := find(full); i >= 0 {
 		m.filter.query = ""
-		m.rows = m.all
+		m.rows = full
 		m.cur = i
 		return
 	}
@@ -1787,8 +1856,10 @@ func (m *board) boardTargets() ([]boardRow, bool) {
 		return nil, false
 	}
 	var out []boardRow
+	seen := make(map[string]bool, len(m.marked))
 	for _, r := range m.rows {
-		if r.header == "" && m.marked[r.bead.ID] {
+		if r.header == "" && m.marked[r.bead.ID] && !seen[r.bead.ID] {
+			seen[r.bead.ID] = true
 			out = append(out, r)
 		}
 	}

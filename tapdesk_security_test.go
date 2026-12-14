@@ -1034,3 +1034,170 @@ func TestTapDeskSecurityHandoffStripXSSAndNoInlineAttributes(t *testing.T) {
 		t.Errorf("#desk-handoff-strip leaked decision_needed event: %q", stripText)
 	}
 }
+
+func TestTapDeskSecurityVisibilityXSSAndNonceCSP(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	xssTitle := `<script>alert('vis-title')</script><img src=x onerror=alert(1)>`
+	xssBlocker := `"><svg onload=alert('blocker')></svg>`
+	xssNotes := `QUESTION: Proceed with <iframe src="javascript:alert(2)"></iframe>?`
+
+	cfg := defaultConfig()
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	beads := []Bead{
+		{
+			ID:        "task-vis-q",
+			Status:    StatusNeedsMe,
+			Priority:  1,
+			Title:     xssTitle,
+			UpdatedAt: now.Add(-15 * time.Minute),
+			Notes:     xssNotes,
+		},
+		{
+			ID:        "task-vis-parent",
+			Status:    StatusInProgress,
+			Priority:  1,
+			Title:     xssTitle,
+			UpdatedAt: now.Add(-30 * time.Minute),
+		},
+		{
+			ID:        "task-vis-child-open",
+			Status:    StatusInProgress,
+			Priority:  1,
+			Parent:    "task-vis-parent",
+			Title:     "Child open",
+			UpdatedAt: now.Add(-10 * time.Minute),
+		},
+		{
+			ID:        "task-vis-stale",
+			Status:    StatusBlocked,
+			Priority:  1,
+			Title:     xssTitle,
+			UpdatedAt: now.Add(-10 * 24 * time.Hour),
+			Dependencies: []Dependency{
+				{DependsOn: xssBlocker, Type: "blocks"},
+			},
+		},
+		{
+			ID:        xssBlocker,
+			Status:    StatusOpen,
+			Priority:  2,
+			Title:     "Blocker",
+			UpdatedAt: now.Add(-2 * time.Hour),
+		},
+	}
+	closed := []Bead{
+		{ID: "task-vis-child-done", Status: StatusClosed, Parent: "task-vis-parent", ClosedAt: now.Add(-time.Hour)},
+	}
+
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:    func() ([]Bead, error) { return beads, nil },
+		nonClosed: func() ([]Bead, error) { return beads, nil },
+		closed:    func() ([]Bead, error) { return closed, nil },
+		agents: func() ([]Agent, error) {
+			return []Agent{{Name: "task-vis-parent", Kind: "pi", Status: "working", PaneID: "w1:p1"}}, nil
+		},
+		loadState: func() TickerState {
+			return TickerState{
+				PRs: map[string]PR{
+					"task-vis-parent": {Number: 88, Title: xssTitle, URL: "javascript:alert('pr-parent')", State: "OPEN"},
+					"task-vis-stale":  {Number: 89, Title: xssTitle, URL: "javascript:alert('pr-stale')", State: "OPEN"},
+				},
+			}
+		},
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+
+	// 1. Verify /inbox.json strips unsafe javascript: PR URLs from all new visibility arrays.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox.json = %d", jsonRec.Code)
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range snap.InProgress {
+		if it.PRURL != "" {
+			t.Errorf("in_progress leaked unsafe pr_url %q", it.PRURL)
+		}
+	}
+	for _, it := range snap.StaleTriage {
+		if it.PRURL != "" {
+			t.Errorf("stale_triage leaked unsafe pr_url %q", it.PRURL)
+		}
+	}
+
+	// 2. Verify /inbox SSR HTML enforces strict nonce CSP, escapes all XSS payloads, and has zero inline style/on* attrs.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox = %d", htmlRec.Code)
+	}
+	tapGuardDeniesFraming(t, "GET /inbox", htmlRec)
+	body := htmlRec.Body.String()
+
+	metaRe := regexp.MustCompile(`<meta http-equiv="Content-Security-Policy" content="([^"]+)">`)
+	metaMatch := metaRe.FindStringSubmatch(body)
+	if len(metaMatch) != 2 {
+		t.Fatalf("GET /inbox missing meta Content-Security-Policy")
+	}
+	decodedCSP := html.UnescapeString(metaMatch[1])
+	nonceRE := regexp.MustCompile(`style-src 'nonce-([A-Za-z0-9_-]+)'`)
+	m := nonceRE.FindStringSubmatch(decodedCSP)
+	if len(m) != 2 || m[1] == "" {
+		t.Fatalf("GET /inbox missing nonce style-src CSP directive in %q", decodedCSP)
+	}
+	nonce := m[1]
+	if !strings.Contains(decodedCSP, `script-src 'nonce-`+nonce+`'`) {
+		t.Errorf("CSP script-src nonce mismatch for %q in %q", nonce, decodedCSP)
+	}
+	if !strings.Contains(body, `<style nonce="`+nonce+`">`) || !strings.Contains(body, `<script nonce="`+nonce+`">`) {
+		t.Errorf("HTML missing matching nonce on <style> or <script>")
+	}
+
+	for _, forbidden := range []string{
+		"<script>alert(",
+		"<img src=x onerror=",
+		"<svg onload=",
+		"<iframe src=",
+		`href="javascript:`,
+		`src="javascript:`,
+		"javascript:alert('pr-",
+		" style=",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("GET /inbox HTML contains forbidden/unescaped substring %q", forbidden)
+		}
+	}
+
+	for _, marker := range []string{
+		`<section id="questions"`,
+		`<section id="in-progress"`,
+		`<section id="stale-triage"`,
+		`<section id="fleet"`,
+	} {
+		sec := parseHTMLSectionByMarker(t, body, marker)
+		sec.walkAll(func(n *parsedHTMLNode) {
+			for attr, val := range n.Attrs {
+				if attr == "style" || strings.HasPrefix(attr, "on") {
+					t.Errorf("forbidden inline attribute %q on <%s> inside %s", attr, n.Tag, marker)
+				}
+				if attr == "href" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "javascript:") {
+					t.Errorf("unsafe href %q inside %s", val, marker)
+				}
+			}
+		})
+	}
+}

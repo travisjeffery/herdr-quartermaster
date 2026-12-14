@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -2167,5 +2169,615 @@ process.exit(0);
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("desk.js handoff-strip runtime harness failed: %v\n%s", err, string(out))
+	}
+}
+
+func parseHTMLSectionByMarker(t *testing.T, htmlDoc, marker string) *parsedHTMLNode {
+	t.Helper()
+	idx := strings.Index(htmlDoc, marker)
+	if idx < 0 {
+		t.Fatalf("HTML missing %s", marker)
+	}
+	dec := xml.NewDecoder(strings.NewReader(htmlDoc[idx:]))
+	dec.Strict = false
+	var stack []*parsedHTMLNode
+	var root *parsedHTMLNode
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			t.Fatalf("parse %s HTML: %v", marker, err)
+		}
+		switch v := tok.(type) {
+		case xml.StartElement:
+			node := &parsedHTMLNode{
+				Tag:   strings.ToLower(v.Name.Local),
+				Attrs: make(map[string]string, len(v.Attr)),
+			}
+			for _, a := range v.Attr {
+				key := strings.ToLower(a.Name.Local)
+				node.Attrs[key] = a.Value
+				if key == "class" {
+					node.Classes = strings.Fields(a.Value)
+				}
+			}
+			if len(stack) > 0 {
+				parent := stack[len(stack)-1]
+				parent.Children = append(parent.Children, node)
+			} else {
+				root = node
+			}
+			stack = append(stack, node)
+		case xml.CharData:
+			if len(stack) > 0 {
+				stack[len(stack)-1].Text.Write(v)
+			}
+		case xml.EndElement:
+			if len(stack) == 0 {
+				t.Fatalf("unexpected closing tag </%s>", v.Name.Local)
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return root
+			}
+		}
+	}
+}
+
+func TestTapDeskVisibilitySSRAndJSON(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	cfg := defaultConfig()
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+
+	activeBeads := []Bead{
+		// Needs You beads at different priorities and freshness.
+		{ID: "task-q-p2", Status: StatusNeedsMe, Priority: 2, Title: "Lower priority fresh", UpdatedAt: now.Add(-5 * time.Minute), Notes: "QUESTION: Defer P2?\nOPTIONS:\n1. Yes\n2. No"},
+		{ID: "task-q-p1-old", Status: StatusNeedsMe, Priority: 1, Title: "Older P1 question", UpdatedAt: now.Add(-2 * time.Hour), Notes: "QUESTION: Old P1?\nOPTIONS:\n1. Yes\n2. No"},
+		{ID: "task-q-p1-new", Status: StatusNeedsMe, Priority: 1, Title: "Fresh P1 question", UpdatedAt: now.Add(-15 * time.Minute), Notes: "QUESTION: Fresh P1?\nOPTIONS:\n1. Yes\n2. No"},
+		// In Progress parent with open + closed children.
+		{ID: "task-parent", Status: StatusInProgress, Priority: 1, Title: "Multi-step rollout", UpdatedAt: now.Add(-30 * time.Minute)},
+		{ID: "task-child-active", Status: StatusInProgress, Priority: 1, Parent: "task-parent", Title: "Active subtask", UpdatedAt: now.Add(-10 * time.Minute)},
+		// In Progress items without children across lifecycle stages.
+		{ID: "task-stage-code", Status: StatusInProgress, Priority: 2, Title: "Implement parser", UpdatedAt: now.Add(-45 * time.Minute)},
+		{ID: "task-stage-ci", Status: StatusInProgress, Priority: 2, Title: "Wait for checks", UpdatedAt: now.Add(-20 * time.Minute)},
+		{ID: "task-stage-rev", Status: StatusInProgress, Priority: 2, Title: "Wait for review", UpdatedAt: now.Add(-3 * time.Hour)},
+		{ID: "task-stage-roll", Status: StatusInProgress, Priority: 2, Title: "Canary rollout", Labels: []string{LabelRollingOut}, UpdatedAt: now.Add(-1 * time.Hour)},
+		// Stale active items (>7d).
+		{ID: "task-stale-merged", Status: StatusInProgress, Priority: 2, Title: "Merged stale task", UpdatedAt: now.Add(-10 * 24 * time.Hour)},
+		{ID: "task-stale-needs", Status: StatusNeedsMe, Priority: 1, Title: "Stale waiting decision", UpdatedAt: now.Add(-9 * 24 * time.Hour), Notes: "QUESTION: Ship old change?\nOPTIONS:\n1. Yes\n2. No"},
+	}
+	nonClosedBeads := append(slices.Clone(activeBeads),
+		Bead{ID: "task-child-open", Status: StatusOpen, Priority: 1, Parent: "task-parent", Title: "Open subtask", UpdatedAt: now.Add(-20 * time.Minute)},
+		Bead{ID: "task-stale-open", Status: StatusOpen, Priority: 1, Title: "Stale open backlog", CreatedAt: now.Add(-12 * 24 * time.Hour), UpdatedAt: now.Add(-12 * 24 * time.Hour)},
+		Bead{ID: "task-stale-likely", Status: StatusOpen, Priority: 3, Title: "Likely stale open", CreatedAt: now.Add(-11 * 24 * time.Hour), UpdatedAt: now.Add(-11 * 24 * time.Hour)},
+	)
+	closedBeads := []Bead{
+		{ID: "task-child-done-1", Status: StatusClosed, Parent: "task-parent", ClosedAt: now.Add(-time.Hour)},
+		{ID: "task-child-done-2", Status: StatusClosed, Parent: "task-parent", ClosedAt: now.Add(-2 * time.Hour)},
+	}
+
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:    func() ([]Bead, error) { return activeBeads, nil },
+		nonClosed: func() ([]Bead, error) { return nonClosedBeads, nil },
+		closed:    func() ([]Bead, error) { return closedBeads, nil },
+		inbox: func() ([]InboxItem, error) {
+			return []InboxItem{{Event: Event{Bead: "task-stale-likely", Kind: EventLikelyStale, Summary: "likely stale"}}}, nil
+		},
+		agents: func() ([]Agent, error) {
+			return []Agent{
+				{Name: "task-parent", Kind: "pi", Status: "working", PaneID: "w:p1"},
+				{Name: "task-stage-code", Kind: "pi", Status: "working", PaneID: "w:p2"},
+				{Name: "task-stage-ci", Kind: "pi", Status: "idle", PaneID: "w:p3"},
+				{Name: "task-stage-rev", Kind: "pi", Status: "idle", PaneID: "w:p4"},
+			}, nil
+		},
+		loadState: func() TickerState {
+			return TickerState{
+				PRs: map[string]PR{
+					"task-stage-ci":     {Number: 51, State: "OPEN", URL: "https://github.com/example/repo/pull/51", Checks: []Check{{Name: "test", Status: "IN_PROGRESS"}}},
+					"task-stage-rev":    {Number: 52, State: "OPEN", URL: "https://github.com/example/repo/pull/52", ReviewDecision: "REVIEW_REQUIRED", Checks: []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}}},
+					"task-stage-roll":   {Number: 53, State: "MERGED", URL: "https://github.com/example/repo/pull/53"},
+					"task-stale-merged": {Number: 54, State: "MERGED", URL: "https://github.com/example/repo/pull/54"},
+				},
+			}
+		},
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+
+	// 1. Verify /inbox.json structured fields and ordering.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox.json = %d %q", jsonRec.Code, jsonRec.Body.String())
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	// Active Needs You sorted by priority + freshness (P1 15m before P1 2h before P2 5m).
+	gotQ := make([]string, len(snap.Questions))
+	for i, q := range snap.Questions {
+		gotQ[i] = q.Bead
+	}
+	wantQ := []string{"task-q-p1-new", "task-q-p1-old", "task-q-p2"}
+	if !slices.Equal(gotQ, wantQ) {
+		t.Fatalf("active questions order = %v, want %v", gotQ, wantQ)
+	}
+	if snap.Questions[0].Age != "15m" || snap.Questions[1].Age != "2h" || snap.Questions[2].Age != "5m" {
+		t.Fatalf("question ages = [%q %q %q], want [15m 2h 5m]", snap.Questions[0].Age, snap.Questions[1].Age, snap.Questions[2].Age)
+	}
+
+	// In Progress items: child progress (2/4 w-50) vs lifecycle stages.
+	ipByID := make(map[string]inboxInProgressItem, len(snap.InProgress))
+	for _, it := range snap.InProgress {
+		ipByID[it.Bead] = it
+	}
+	if parent := ipByID["task-parent"]; parent.ChildProgress == nil || parent.ChildProgress.Done != 2 || parent.ChildProgress.Total != 4 || parent.ChildProgress.WidthBucket != 50 || parent.Stage != "" || parent.Age != "30m" {
+		t.Fatalf("task-parent in_progress = %+v", parent)
+	}
+	for id, wantStage := range map[string]string{
+		"task-stage-code": StageCoding,
+		"task-stage-ci":   StageCI,
+		"task-stage-rev":  StageReview,
+		"task-stage-roll": StageRollout,
+	} {
+		it := ipByID[id]
+		if it.Stage != wantStage || it.ChildProgress != nil {
+			t.Errorf("%s: stage=%q child_progress=%+v, want stage=%q nil progress", id, it.Stage, it.ChildProgress, wantStage)
+		}
+	}
+
+	// Stale / Triage items (>7d only) with close? vs prioritize signals.
+	staleByID := make(map[string]inboxStaleTriageItem, len(snap.StaleTriage))
+	for _, it := range snap.StaleTriage {
+		staleByID[it.Bead] = it
+	}
+	if snap.FleetCounts.StaleTriage != 4 || len(snap.StaleTriage) != 4 {
+		t.Fatalf("stale_triage count = %d (fleet_counts=%d), items=%+v", len(snap.StaleTriage), snap.FleetCounts.StaleTriage, snap.StaleTriage)
+	}
+	if it := staleByID["task-stale-merged"]; it.Signal != TriageSignalClose || it.Age != "10d" || !strings.Contains(it.Reason, "PR #54 merged") {
+		t.Errorf("task-stale-merged = %+v", it)
+	}
+	if it := staleByID["task-stale-likely"]; it.Signal != TriageSignalClose || it.Age != "11d" {
+		t.Errorf("task-stale-likely = %+v", it)
+	}
+	if it := staleByID["task-stale-needs"]; it.Signal != TriageSignalPrioritize || it.Age != "9d" {
+		t.Errorf("task-stale-needs = %+v", it)
+	}
+	if it := staleByID["task-stale-open"]; it.Signal != TriageSignalPrioritize || it.Age != "12d" {
+		t.Errorf("task-stale-open = %+v", it)
+	}
+
+	// 2. Verify /inbox SSR HTML structurally with zero inline style/on* attributes.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox = %d", htmlRec.Code)
+	}
+	body := htmlRec.Body.String()
+
+	qSec := parseHTMLSectionByMarker(t, body, `<section id="questions"`)
+	var renderedQOrder []string
+	for _, card := range qSec.findByClass("card") {
+		if card.hasClass("parked") {
+			continue
+		}
+		if id := card.Attrs["data-question-bead"]; id != "" {
+			renderedQOrder = append(renderedQOrder, id)
+		}
+	}
+	if !slices.Equal(renderedQOrder, wantQ) {
+		t.Fatalf("SSR active question card order = %v, want %v", renderedQOrder, wantQ)
+	}
+	if qText := qSec.fullText(); !strings.Contains(qText, "15m") || !strings.Contains(qText, "2h") || !strings.Contains(qText, "5m") {
+		t.Errorf("SSR #questions missing age badges: %q", qText)
+	}
+
+	ipSec := parseHTMLSectionByMarker(t, body, `<section id="in-progress"`)
+	ipText := ipSec.fullText()
+	for _, want := range []string{"2/4 done", "coding", "CI", "review", "rollout", "30m"} {
+		if !strings.Contains(ipText, want) {
+			t.Errorf("SSR #in-progress missing %q in %q", want, ipText)
+		}
+	}
+	fills := ipSec.findByClass("vis-bar-fill")
+	if len(fills) != 1 || !fills[0].hasClass("w-50") {
+		t.Fatalf("SSR #in-progress progress bar fills = %+v, want 1 fill with w-50", fills)
+	}
+
+	staleSec := parseHTMLSectionByMarker(t, body, `<section id="stale-triage"`)
+	staleCards := staleSec.findByClass("triage-card")
+	if len(staleCards) != 4 {
+		t.Fatalf("SSR #stale-triage card count = %d, want 4", len(staleCards))
+	}
+	staleText := staleSec.fullText()
+	for _, want := range []string{"close?", "prioritize", "10d", "11d", "9d", "12d", "PR #54 merged"} {
+		if !strings.Contains(staleText, want) {
+			t.Errorf("SSR #stale-triage missing %q in %q", want, staleText)
+		}
+	}
+
+	for name, sec := range map[string]*parsedHTMLNode{
+		"questions":    qSec,
+		"in-progress":  ipSec,
+		"stale-triage": staleSec,
+	} {
+		sec.walkAll(func(n *parsedHTMLNode) {
+			for attr := range n.Attrs {
+				if attr == "style" || strings.HasPrefix(attr, "on") {
+					t.Errorf("forbidden inline attribute %q on <%s> inside #%s", attr, n.Tag, name)
+				}
+			}
+		})
+	}
+}
+
+func TestTapDeskClientJSRuntimeVisibilityFlows(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	scriptPath := filepath.Join(t.TempDir(), "desk_visibility_runtime_test.mjs")
+	harness := `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const markdownJS = fs.readFileSync(process.argv[2], 'utf8');
+const deskJS = fs.readFileSync(process.argv[3], 'utf8');
+
+class MockText {
+  constructor(text) { this.nodeType = 3; this.tagName = '#TEXT'; this.textContent = String(text); this.children = []; this.attrs = {}; }
+}
+class MockClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...cs) { cs.forEach(c => this.set.add(c)); this.el._className = [...this.set].join(' '); }
+  remove(...cs) { cs.forEach(c => this.set.delete(c)); this.el._className = [...this.set].join(' '); }
+  toggle(c, force) {
+    if (force === undefined) { this.set.has(c) ? this.set.delete(c) : this.set.add(c); }
+    else if (force) this.set.add(c); else this.set.delete(c);
+    this.el._className = [...this.set].join(' ');
+  }
+  contains(c) { return this.set.has(c); }
+}
+class MockEl {
+  constructor(tag, id = '') {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.attrs = {};
+    this.children = [];
+    this.listeners = {};
+    this.style = {};
+    this._className = '';
+    this.classList = new MockClassList(this);
+    this.textContent = '';
+    this.value = '';
+    this.disabled = false;
+    this.checked = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 1000;
+    this.clientHeight = 300;
+  }
+  set className(v) { this._className = v; this.classList.set = new Set(String(v).split(/\s+/).filter(Boolean)); }
+  get className() { return this._className; }
+  get firstChild() { return this.children[0] || null; }
+  get childNodes() { return this.children; }
+  appendChild(c) { this.children.push(c); return c; }
+  removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); return c; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatch(ev, obj = {}) { (this.listeners[ev] || []).forEach(fn => fn({ preventDefault() {}, ...obj })); }
+}
+class MockStorage {
+  constructor() { this.map = new Map(); }
+  getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { this.map.set(k, String(v)); }
+  removeItem(k) { this.map.delete(k); }
+}
+function dumpText(node) { return [node.textContent, ...node.children.map(dumpText)].filter(Boolean).join('\n'); }
+function findByClass(node, cls, out = []) {
+  if (node.classList?.contains(cls)) out.push(node);
+  for (const c of node.children || []) findByClass(c, cls, out);
+  return out;
+}
+function walkNodes(node, fn) {
+  fn(node);
+  for (const c of node.children || []) walkNodes(c, fn);
+}
+function makeStream() {
+  return { body: { getReader() { return { read() { return new Promise(() => {}); } }; } } };
+}
+const flush = async () => { for (let i = 0; i < 8; i += 1) await new Promise(r => setTimeout(r, 5)); };
+
+const byId = new Map();
+const mk = (tag, id, cls = '') => {
+  const e = new MockEl(tag, id);
+  if (cls) e.className = cls;
+  if (id) byId.set(id, e);
+  return e;
+};
+const shell = mk('main', 'qm-shell');
+shell.setAttribute('data-default-tab', 'inbox');
+shell.setAttribute('data-active-tab', 'inbox');
+mk('div', 'desk-panel');
+mk('span', 'qm-desk-dot');
+mk('a', 'qm-desk-pill');
+mk('span', 'qm-desk-pill-state');
+mk('span', 'desk-status-tag');
+mk('span', 'desk-session-tag');
+mk('div', 'desk-banners');
+mk('div', 'desk-handoff-strip');
+mk('div', 'desk-timeline');
+mk('button', 'desk-jump-latest');
+mk('form', 'desk-composer');
+mk('textarea', 'desk-input');
+mk('button', 'desk-send-btn');
+mk('button', 'desk-rotate-btn');
+mk('button', 'desk-reconnect-btn');
+mk('span', 'desk-composer-status');
+mk('span', 'desk-draft-meta');
+const ipPill = mk('a', 'qm-in-progress-pill', 'pill');
+const ipCount = mk('span', 'qm-in-progress-count', 'n');
+const ipHeadCount = mk('span', 'in-progress-head-count');
+const ipList = mk('div', 'in-progress-list');
+const stPill = mk('a', 'qm-stale-pill', 'pill');
+const stCount = mk('span', 'qm-stale-count', 'n');
+const stHeadCount = mk('span', 'stale-triage-head-count');
+const stList = mk('div', 'stale-triage-list');
+
+const xssTitle = '<script>alert("vis")</script><img src=x onerror=alert(1)>';
+const xssReason = '"><svg onload=alert(2)></svg>';
+const inboxPayload = {
+  version: 1,
+  fleet_counts: { in_progress: 2, stale_triage: 2 },
+  in_progress: [
+    {
+      bead: 'task-ip-1',
+      title: xssTitle,
+      priority: 1,
+      age: '30m',
+      pr_number: 77,
+      pr_url: 'javascript:alert(1)',
+      child_progress: { done: 3, total: 5, width_bucket: 60, label: '3/5' },
+    },
+    {
+      bead: 'task-ip-2',
+      title: 'Verify review stage',
+      priority: 2,
+      stage: 'review',
+      age: '2h',
+      pr_number: 78,
+      pr_url: 'https://github.com/example/repo/pull/78',
+    },
+  ],
+  stale_triage: [
+    {
+      bead: 'task-st-1',
+      title: 'Merged long ago',
+      priority: 2,
+      signal: 'close?',
+      age: '10d',
+      reason: xssReason,
+      pr_number: 79,
+      pr_url: 'javascript:alert(2)',
+    },
+    {
+      bead: 'task-st-2',
+      title: 'Old waiting task',
+      priority: 1,
+      signal: 'prioritize',
+      age: '9d',
+      reason: 'waiting on decision',
+    },
+  ],
+};
+
+const winListeners = {};
+const sandbox = {
+  console,
+  URL,
+  TextDecoder,
+  TextEncoder,
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  AbortController,
+  localStorage: new MockStorage(),
+  sessionStorage: new MockStorage(),
+  location: { hash: '#stale-triage', reload() {} },
+  navigator: {},
+  addEventListener(ev, fn) { (winListeners[ev] ||= []).push(fn); },
+  document: {
+    visibilityState: 'visible',
+    activeElement: null,
+    getElementById(id) { return byId.get(id) || null; },
+    querySelectorAll() { return []; },
+    createElement(tag) { return new MockEl(tag); },
+    createTextNode(t) { return new MockText(t); },
+    addEventListener() {},
+  },
+  fetch: async (url) => {
+    if (url.startsWith('/inbox/desk/snapshot')) {
+      return {
+        status: 200,
+        ok: true,
+        text: async () => JSON.stringify({
+          ok: true,
+          snapshot: {
+            stream_id: 's1', base_seq: 1, last_seq: 1, cursor: 's1:1',
+            status: { alive: true, phase: 'idle', busy: false, session_id: 'ses-1' },
+            events: [], inputs: [], uncertain_inputs: [],
+            handoff_refs: [{ kind: 'delegation_done', id: 'dlg-vis-1', subject: 'task-ip-1' }],
+            handoff_overflow: 0,
+          },
+        }),
+      };
+    }
+    if (url === '/inbox.json') {
+      return { status: 200, ok: true, text: async () => JSON.stringify(inboxPayload) };
+    }
+    if (url.startsWith('/inbox/desk/events')) {
+      return { status: 200, ok: true, ...makeStream() };
+    }
+    throw new Error('unexpected fetch: ' + url);
+  },
+};
+sandbox.window = sandbox;
+vm.runInNewContext(markdownJS + '\n' + deskJS, sandbox);
+await flush();
+
+// 1. #stale-triage hash switches mobile tab to fleet.
+assert.equal(shell.getAttribute('data-active-tab'), 'fleet');
+
+// 2. #in-progress updated via DOM with width-bucket class, stage badge, and safe URL filtering.
+assert.equal(ipCount.textContent, '2');
+assert.equal(ipHeadCount.textContent, '2');
+assert.equal(ipPill.classList.contains('has'), true);
+const fills = findByClass(ipList, 'vis-bar-fill');
+assert.equal(fills.length, 1);
+assert.equal(fills[0].classList.contains('w-60'), true);
+const ipText = dumpText(ipList);
+assert.ok(ipText.includes('3/5 done') && ipText.includes('review') && ipText.includes('30m') && ipText.includes(xssTitle));
+
+// 3. #stale-triage updated via DOM with close? vs prioritize signals and XSS escaped as text.
+assert.equal(stCount.textContent, '2');
+assert.equal(stHeadCount.textContent, '2');
+assert.equal(stPill.classList.contains('has-warn'), true);
+const stText = dumpText(stList);
+assert.ok(stText.includes('close?') && stText.includes('prioritize') && stText.includes('10d') && stText.includes(xssReason));
+
+// 4. Zero inline style/on* attributes and zero javascript: hrefs across both rendered containers.
+const allowedTags = new Set(['DIV', 'ARTICLE', 'SPAN', 'A', '#TEXT']);
+for (const root of [ipList, stList]) {
+  walkNodes(root, (node) => {
+    assert.ok(allowedTags.has(node.tagName), 'unexpected element tag: ' + node.tagName);
+    for (const [k, v] of Object.entries(node.attrs || {})) {
+      assert.ok(!k.toLowerCase().startsWith('on'), 'forbidden inline event attr: ' + k);
+      assert.notEqual(k.toLowerCase(), 'style', 'forbidden inline style attr');
+      if (k.toLowerCase() === 'href') {
+        assert.ok(!String(v).toLowerCase().startsWith('javascript:'), 'unsafe href leaked: ' + v);
+      }
+    }
+  });
+}
+
+process.exit(0);
+`
+	if err := os.WriteFile(scriptPath, []byte(harness), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(nodeBin, scriptPath, filepath.Join("web", "inbox", "markdown.js"), filepath.Join("web", "inbox", "desk.js"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("desk.js visibility runtime harness failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTapDeskVisibilityDerivedActiveSingleQueryAndHermeticReadyStage(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	// Synthetic historical clock (>6 months ago) verifies threadForAtRaw stays hermetic.
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	readySHA := "0123456789abcdef0123456789abcdef01234567"
+
+	var activeCalls, nonClosedCalls atomic.Int32
+	cfg := defaultConfig()
+	cfg.BranchPrefix = "tj/"
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	nonClosed := []Bead{
+		{ID: "task-ready", Status: StatusInProgress, Priority: 1, Title: "Ready PR task", UpdatedAt: now.Add(-15 * time.Minute)},
+		{ID: "task-old-open", Status: StatusOpen, Priority: 2, Title: "Stale backlog item", CreatedAt: now.Add(-9 * 24 * time.Hour), UpdatedAt: now.Add(-9 * 24 * time.Hour)},
+	}
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active: func() ([]Bead, error) {
+			activeCalls.Add(1)
+			return nil, errors.New("should not call active when nonClosed succeeds")
+		},
+		nonClosed: func() ([]Bead, error) {
+			nonClosedCalls.Add(1)
+			return nonClosed, nil
+		},
+		deriveActiveFromNonClosed: true,
+		agents: func() ([]Agent, error) {
+			return []Agent{{Name: "task-ready", Kind: "pi", Status: "idle", PaneID: "w:p1"}}, nil
+		},
+		loadState: func() TickerState {
+			return TickerState{
+				PRs: map[string]PR{
+					"task-ready": {
+						Number:         91,
+						Title:          "Ready change",
+						URL:            "https://github.com/example/repo/pull/91",
+						Head:           "tj/task-ready-change",
+						State:          "OPEN",
+						ReviewDecision: "APPROVED",
+						MergeState:     "CLEAN",
+						HeadSHA:        readySHA,
+						DetailsFresh:   true,
+						Checks:         []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}},
+						Gate: &MergeGate{
+							Head:   readySHA,
+							Viewer: "author",
+							Author: "author",
+							At:     now,
+							Reviews: []Review{{
+								State:       "APPROVED",
+								SubmittedAt: now.Add(-10 * time.Minute),
+								CanPush:     true,
+								Author: struct {
+									Login string `json:"login"`
+								}{Login: "reviewer"},
+								Commit: struct {
+									OID string `json:"oid"`
+								}{OID: readySHA},
+							}},
+						},
+					},
+				},
+			}
+		},
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+
+	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox.json = %d %q", rec.Code, rec.Body.String())
+	}
+	if nonClosedCalls.Load() != 1 || activeCalls.Load() != 0 {
+		t.Fatalf("query counts: nonClosed=%d active=%d, want 1 and 0", nonClosedCalls.Load(), activeCalls.Load())
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.InProgress) != 1 || snap.InProgress[0].Bead != "task-ready" || snap.InProgress[0].Stage != StageReady {
+		t.Fatalf("in_progress = %+v, want task-ready with stage %q", snap.InProgress, StageReady)
+	}
+	if len(snap.StaleTriage) != 1 || snap.StaleTriage[0].Bead != "task-old-open" || snap.StaleTriage[0].Signal != TriageSignalPrioritize {
+		t.Fatalf("stale_triage = %+v, want task-old-open prioritize", snap.StaleTriage)
 	}
 }

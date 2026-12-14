@@ -327,6 +327,8 @@
       '#proposals': 'inbox',
       '#ready': 'inbox',
       '#delegations': 'fleet',
+      '#in-progress': 'fleet',
+      '#stale-triage': 'fleet',
       '#fleet': 'fleet',
     };
 
@@ -433,6 +435,14 @@
       headerDot: document.getElementById('qm-desk-dot'),
       headerPill: document.getElementById('qm-desk-pill'),
       headerPillState: document.getElementById('qm-desk-pill-state'),
+      inProgressPill: document.getElementById('qm-in-progress-pill'),
+      inProgressCount: document.getElementById('qm-in-progress-count'),
+      inProgressHeadCount: document.getElementById('in-progress-head-count'),
+      inProgressList: document.getElementById('in-progress-list'),
+      stalePill: document.getElementById('qm-stale-pill'),
+      staleCount: document.getElementById('qm-stale-count'),
+      staleHeadCount: document.getElementById('stale-triage-head-count'),
+      staleList: document.getElementById('stale-triage-list'),
       statusTag: document.getElementById('desk-status-tag'),
       sessionTag: document.getElementById('desk-session-tag'),
       formatMdBtn: document.getElementById('desk-format-md-btn'),
@@ -899,6 +909,207 @@
       dom.handoffWrap.appendChild(list);
     };
 
+    const safeExternalURL = (raw) => {
+      if (typeof raw !== 'string') return '';
+      const trimmed = raw.trim();
+      if (!trimmed || typeof URL !== 'function') return '';
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        return parsed.href;
+      } catch {
+        return '';
+      }
+    };
+
+    const stageBadgeTone = (stage) => {
+      switch (firstText(stage).toLowerCase()) {
+        case 'coding':
+        case 'ci':
+          return 'med';
+        case 'review':
+          return 'warn';
+        case 'rollout':
+          return 'high';
+        case 'ready':
+        case 'merged':
+          return 'ok';
+        case 'failing':
+          return 'crit';
+        default:
+          return '';
+      }
+    };
+
+    const triageSignalTone = (signal) => {
+      const s = firstText(signal);
+      if (s === 'close?') return 'warn';
+      if (s === 'prioritize') return 'high';
+      return '';
+    };
+
+    const safeWidthBucket = (raw) => {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      if (n >= 100) return 100;
+      const b = Math.round(n / 10) * 10;
+      return Math.max(0, Math.min(100, b));
+    };
+
+    const buildProgressBarEl = (prog) => {
+      if (!prog || typeof prog !== 'object') return null;
+      const total = Number(prog.total);
+      const done = Number(prog.done);
+      if (!Number.isFinite(total) || total <= 0) return null;
+      const safeDone = Number.isFinite(done) ? Math.max(0, Math.min(total, done)) : 0;
+      const label = firstText(prog.label) || `${safeDone}/${total}`;
+      const bucket =
+        typeof prog.width_bucket === 'number'
+          ? safeWidthBucket(prog.width_bucket)
+          : safeWidthBucket(safeDone <= 0 ? 0 : safeDone >= total ? 100 : (safeDone * 100) / total);
+
+      const wrap = el('div', 'vis-prog');
+      wrap.appendChild(el('span', 'vis-prog-label mono', `${label} done`));
+      const bar = el('span', 'vis-bar');
+      bar.setAttribute('role', 'progressbar');
+      bar.setAttribute('aria-valuenow', String(safeDone));
+      bar.setAttribute('aria-valuemin', '0');
+      bar.setAttribute('aria-valuemax', String(total));
+      bar.setAttribute('aria-label', `Child task progress ${label}`);
+      bar.appendChild(el('span', `vis-bar-fill w-${bucket}`));
+      wrap.appendChild(bar);
+      return wrap;
+    };
+
+    const appendPRLink = (container, prNum, prURL) => {
+      const num = Number(prNum);
+      if (!Number.isFinite(num) || num <= 0) return;
+      const safe = safeExternalURL(prURL);
+      if (safe) {
+        const a = el('a', '', `PR #${num} ↗`);
+        a.setAttribute('href', safe);
+        a.setAttribute('target', '_blank');
+        a.setAttribute('rel', 'noopener noreferrer');
+        container.appendChild(a);
+      } else {
+        container.appendChild(el('span', '', `PR #${num}`));
+      }
+    };
+
+    const renderInProgressSection = (items) => {
+      if (!dom.inProgressList) return;
+      const list = Array.isArray(items) ? items : [];
+      if (dom.inProgressCount) dom.inProgressCount.textContent = String(list.length);
+      if (dom.inProgressHeadCount) dom.inProgressHeadCount.textContent = String(list.length);
+      if (dom.inProgressPill) dom.inProgressPill.classList.toggle('has', list.length > 0);
+      clearChildren(dom.inProgressList);
+      if (list.length === 0) {
+        dom.inProgressList.appendChild(el('div', 'sec-empty', 'No beads currently in progress.'));
+        return;
+      }
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const bead = firstText(item.bead);
+        const card = el('article', 'fleet-row vis-card');
+        if (bead) card.setAttribute('data-vis-bead', bead);
+
+        const head = el('div', 'fleet-row-head');
+        if (bead) head.appendChild(el('span', 'bead', bead));
+        const prio = typeof item.priority === 'number' && Number.isFinite(item.priority) ? item.priority : 0;
+        head.appendChild(el('span', 'tag prio-tag', `P${prio}`));
+        const prog = item.child_progress;
+        if (prog && Number(prog.total) > 0) {
+          const lbl = firstText(prog.label) || `${Number(prog.done) || 0}/${Number(prog.total)}`;
+          head.appendChild(el('span', 'tag med mono', lbl));
+        } else if (firstText(item.stage)) {
+          const stage = firstText(item.stage);
+          const tone = stageBadgeTone(stage);
+          head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', stage));
+        }
+        if (firstText(item.age)) {
+          const ageEl = el('span', 'tag age-tag', firstText(item.age));
+          const openAge = firstText(item.open_age);
+          if (openAge && openAge !== firstText(item.age)) {
+            ageEl.setAttribute('title', `Waiting ${firstText(item.age)} · open ${openAge}`);
+          }
+          head.appendChild(ageEl);
+        }
+        if (firstText(item.agent_kind)) {
+          head.appendChild(
+            el('span', 'tag', `${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim()),
+          );
+        }
+        card.appendChild(head);
+
+        if (firstText(item.title)) {
+          card.appendChild(el('div', 'fleet-row-title', firstText(item.title)));
+        }
+        const barEl = buildProgressBarEl(prog);
+        if (barEl) card.appendChild(barEl);
+
+        const sub = el('div', 'fleet-row-sub');
+        if (firstText(item.level)) sub.appendChild(el('span', '', firstText(item.level)));
+        appendPRLink(sub, item.pr_number, item.pr_url);
+        if (firstText(item.checks)) sub.appendChild(el('span', '', firstText(item.checks)));
+        if (firstText(item.review_state)) sub.appendChild(el('span', '', firstText(item.review_state)));
+        if (sub.childNodes.length > 0) card.appendChild(sub);
+
+        dom.inProgressList.appendChild(card);
+      }
+    };
+
+    const renderStaleTriageSection = (items) => {
+      if (!dom.staleList) return;
+      const list = Array.isArray(items) ? items : [];
+      if (dom.staleCount) dom.staleCount.textContent = String(list.length);
+      if (dom.staleHeadCount) dom.staleHeadCount.textContent = String(list.length);
+      if (dom.stalePill) dom.stalePill.classList.toggle('has-warn', list.length > 0);
+      clearChildren(dom.staleList);
+      if (list.length === 0) {
+        dom.staleList.appendChild(
+          el('div', 'sec-empty', 'No items open or waiting longer than 7 days.'),
+        );
+        return;
+      }
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const bead = firstText(item.bead);
+        const signal = firstText(item.signal) || 'prioritize';
+        const card = el('article', 'fleet-row vis-card triage-card');
+        if (bead) card.setAttribute('data-triage-bead', bead);
+        card.setAttribute('data-triage-signal', signal);
+
+        const head = el('div', 'fleet-row-head');
+        if (bead) head.appendChild(el('span', 'bead', bead));
+        const prio = typeof item.priority === 'number' && Number.isFinite(item.priority) ? item.priority : 0;
+        head.appendChild(el('span', 'tag prio-tag', `P${prio}`));
+        const tone = triageSignalTone(signal);
+        head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', signal));
+        if (firstText(item.age)) {
+          const ageEl = el('span', 'tag age-tag', firstText(item.age));
+          const openAge = firstText(item.open_age);
+          if (openAge && openAge !== firstText(item.age)) {
+            ageEl.setAttribute('title', `Waiting ${firstText(item.age)} · open ${openAge}`);
+          }
+          head.appendChild(ageEl);
+        }
+        if (firstText(item.group)) {
+          head.appendChild(el('span', 'tag', firstText(item.group)));
+        }
+        card.appendChild(head);
+
+        if (firstText(item.title)) {
+          card.appendChild(el('div', 'fleet-row-title', firstText(item.title)));
+        }
+        const sub = el('div', 'fleet-row-sub');
+        if (firstText(item.reason)) sub.appendChild(el('span', '', firstText(item.reason)));
+        appendPRLink(sub, item.pr_number, item.pr_url);
+        if (sub.childNodes.length > 0) card.appendChild(sub);
+
+        dom.staleList.appendChild(card);
+      }
+    };
+
     const collectInboxResultsFromPayload = (body) => {
       const liveResults = [];
       if (Array.isArray(body?.handoff_results)) {
@@ -965,6 +1176,18 @@
         const shouldReconcile = state.pendingOverflowReconcile;
         state.pendingOverflowReconcile = false;
         const liveResults = collectInboxResultsFromPayload(res.body);
+        if (
+          Object.prototype.hasOwnProperty.call(res.body, 'in_progress') ||
+          res.body.fleet_counts
+        ) {
+          renderInProgressSection(res.body.in_progress);
+        }
+        if (
+          Object.prototype.hasOwnProperty.call(res.body, 'stale_triage') ||
+          res.body.fleet_counts
+        ) {
+          renderStaleTriageSection(res.body.stale_triage);
+        }
         if (shouldReconcile) {
           const merged = [];
           const seen = Object.create(null);
