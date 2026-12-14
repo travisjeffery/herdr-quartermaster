@@ -1851,6 +1851,9 @@ func (s *deskDaemon) handlePromptResponseLocked(rec rpcRecord, now time.Time) er
 	_ = json.Unmarshal(rec.Data, &disp)
 
 	inputRec, lerr := loadDeskInput(id)
+	if lerr != nil && !errors.Is(lerr, fs.ErrNotExist) {
+		return fmt.Errorf("read desk input %s: %w", id, lerr)
+	}
 	if lerr == nil && inputRec.State == DeskInputInFlight {
 		if rec.Success {
 			inputRec.AcceptedAt = now
@@ -2034,7 +2037,7 @@ func openDeskDaemonTranscript() (*os.File, error) {
 	if fi, err := os.Stat(path); err == nil && fi.Size() > deskDaemonTranscriptMax {
 		_ = os.Rename(path, path+".1")
 	}
-	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	return openCleanAppendJSONL(path, 0o600)
 }
 
 func (s *deskDaemon) writeTranscriptLocked(raw []byte, now time.Time) error {

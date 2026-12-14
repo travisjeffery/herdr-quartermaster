@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "steps": [
+    {
+      "op": "rpc_init",
+      "key": "b-1"
+    },
+    {
+      "op": "rpc_start",
+      "key": "b-1"
+    },
+    {
+      "op": "rpc_stop",
+      "key": "b-1"
+    },
+    {
+      "op": "fault",
+      "kind": "failpoint",
+      "at": "plant_stale_rpc_socket"
+    },
+    {
+      "op": "rpc_plant_stale_socket",
+      "key": "b-1"
+    },
+    {
+      "op": "rpc_status",
+      "key": "b-1"
+    },
+    {
+      "op": "rpc_start",
+      "key": "b-1"
+    }
+  ],
+  "id": "rpc-stale-socket-recovery",
+  "fixture": "quartermaster-rpc",
+  "target": {
+    "path": "tools/deeprel-target"
+  },
+  "oracle": {
+    "invariant": "custom_assertions",
+    "require_fault_triggered": true,
+    "assertions": [
+      {
+        "name": "stale_socket_recovered",
+        "fact": "rpc_stale_socket_failed",
+        "op": "bool_eq"
+      }
+    ]
+  },
+  "shrink": {
+    "original_steps": 9,
+    "shrunk_steps": 7,
+    "evaluations": 33,
+    "reductions": 2,
+    "one_minimal": true
+  }
+}

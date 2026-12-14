@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "steps": [
+    {
+      "op": "desk_init"
+    },
+    {
+      "op": "desk_start"
+    },
+    {
+      "op": "desk_submit",
+      "key": "web-gap-1",
+      "value": "event before live log truncation"
+    },
+    {
+      "op": "fault",
+      "kind": "truncate",
+      "path": "qm-state/desk/daemon/ui-events.jsonl",
+      "bytes": 260
+    },
+    {
+      "op": "desk_sse_reconnect",
+      "args": {
+        "cursor_mode": "seq1",
+        "expect_input_id": "web-gap-1"
+      }
+    }
+  ],
+  "id": "desk-sse-cursor-live-gap",
+  "fixture": "quartermaster-desk",
+  "target": {
+    "path": "tools/deeprel-target"
+  },
+  "oracle": {
+    "invariant": "custom_assertions",
+    "require_fault_triggered": true,
+    "assertions": [
+      {
+        "name": "no_silent_sse_event_drop",
+        "fact": "desk_sse_silent_event_drop",
+        "op": "bool_eq"
+      }
+    ]
+  },
+  "shrink": {
+    "original_steps": 9,
+    "shrunk_steps": 5,
+    "evaluations": 30,
+    "reductions": 3,
+    "one_minimal": true
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "steps": [
+    {
+      "op": "desk_init"
+    },
+    {
+      "op": "desk_start"
+    },
+    {
+      "op": "desk_submit",
+      "key": "web-dup-1",
+      "value": "idempotent desk message"
+    },
+    {
+      "op": "desk_stop"
+    },
+    {
+      "op": "desk_start"
+    },
+    {
+      "op": "desk_submit",
+      "key": "web-dup-1",
+      "value": "idempotent desk message"
+    },
+    {
+      "op": "fault",
+      "kind": "duplicate",
+      "count": 1
+    }
+  ],
+  "id": "desk-duplicate-input-id",
+  "fixture": "quartermaster-desk",
+  "target": {
+    "path": "tools/deeprel-target"
+  },
+  "oracle": {
+    "invariant": "at_most_once_delivery",
+    "require_fault_triggered": true
+  },
+  "shrink": {
+    "original_steps": 10,
+    "shrunk_steps": 7,
+    "evaluations": 42,
+    "reductions": 3,
+    "one_minimal": true
+  }
+}

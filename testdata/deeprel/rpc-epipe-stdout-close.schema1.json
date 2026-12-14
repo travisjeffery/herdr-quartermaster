@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "steps": [
+    {
+      "op": "rpc_init",
+      "key": "b-1"
+    },
+    {
+      "op": "rpc_start",
+      "key": "b-1"
+    },
+    {
+      "op": "fault",
+      "kind": "closed_pipe",
+      "at": "rpc_epipe_pipe"
+    },
+    {
+      "op": "rpc_epipe",
+      "key": "req-epipe-1",
+      "value": "CLOSE_STDOUT_BEFORE_RESPONSE"
+    },
+    {
+      "op": "rpc_start",
+      "key": "b-1"
+    },
+    {
+      "op": "rpc_tell",
+      "key": "req-epipe-1",
+      "value": "CLOSE_STDOUT_BEFORE_RESPONSE"
+    }
+  ]
+}

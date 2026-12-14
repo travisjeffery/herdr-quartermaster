@@ -391,15 +391,30 @@ func openDeskUIStream(path, preferredStreamID string) (*deskUIStream, error) {
 	if err := rpcPrivateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
-	events, validEnd, err := scanDeskUIEventsFile(path)
+	events, validEnd, corruptCommitted, err := scanDeskUIEventsFileDetailed(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	// If a prior crash left a partial trailing non-newline record, truncate
-	// back to the last complete committed newline so new appends stay valid JSONL.
-	if fi, statErr := os.Stat(path); statErr == nil && validEnd < fi.Size() {
-		if truncErr := os.Truncate(path, validEnd); truncErr != nil {
-			return nil, truncErr
+	var origSize int64
+	if fi, statErr := os.Stat(path); statErr == nil {
+		origSize = fi.Size()
+		// If a prior crash left a partial trailing non-newline record or
+		// corrupt suffix, truncate back to the last valid newline and sync so
+		// new appends stay valid JSONL.
+		if validEnd < origSize {
+			if truncErr := os.Truncate(path, validEnd); truncErr != nil {
+				return nil, truncErr
+			}
+			if tf, oerr := os.OpenFile(path, os.O_RDWR, 0o600); oerr == nil {
+				syncErr := tf.Sync()
+				closeErr := tf.Close()
+				if syncErr != nil {
+					return nil, syncErr
+				}
+				if closeErr != nil {
+					return nil, closeErr
+				}
+			}
 		}
 	}
 	streamID := strings.TrimSpace(preferredStreamID)
@@ -408,9 +423,26 @@ func openDeskUIStream(path, preferredStreamID string) (*deskUIStream, error) {
 		streamID = events[0].StreamID
 		baseSeq = events[0].Seq
 		lastSeq = events[len(events)-1].Seq
+		if corruptCommitted {
+			// Committed history after validEnd was lost; mint a fresh stream_id
+			// and rewrite the surviving prefix so reconnecting SSE clients with
+			// prior cursors receive 410 Gone (stream_id_mismatch) instead of
+			// colliding with rolled-back sequence numbers.
+			streamID = newDistinctDeskStreamID(streamID)
+			if err := rewriteDeskUIEventsAtomic(path, streamID, events); err != nil {
+				return nil, err
+			}
+		}
 	} else {
 		baseSeq = 1
 		lastSeq = 0
+		if origSize > 0 {
+			// A non-empty ui-events.jsonl yielded zero valid records after
+			// truncation; never reuse preferredStreamID because prior SSE
+			// clients may hold higher cursors on that stream_id and silently
+			// miss newly assigned seq 1..N events.
+			streamID = newDistinctDeskStreamID(streamID)
+		}
 	}
 	if streamID == "" || !deskStreamIDRE.MatchString(streamID) {
 		streamID = newDeskStreamID()
@@ -433,13 +465,75 @@ func openDeskUIStream(path, preferredStreamID string) (*deskUIStream, error) {
 	}, nil
 }
 
+func newDistinctDeskStreamID(prev string) string {
+	for {
+		next := newDeskStreamID()
+		if next != prev {
+			return next
+		}
+	}
+}
+
+func rewriteDeskUIEventsAtomic(path, streamID string, events []DeskUIEvent) error {
+	var buf bytes.Buffer
+	for _, ev := range events {
+		ev.StreamID = streamID
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".ui-events-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
 // scanDeskUIEventsFile reads all complete, valid JSONL DeskUIEvent records
 // from path and reports the byte offset immediately after the last newline-
 // terminated valid line. Strictly read-only.
 func scanDeskUIEventsFile(path string) (events []DeskUIEvent, validBytes int64, err error) {
+	events, validBytes, _, err = scanDeskUIEventsFileDetailed(path)
+	return events, validBytes, err
+}
+
+func scanDeskUIEventsFileDetailed(path string) (events []DeskUIEvent, validBytes int64, corruptCommitted bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	defer f.Close()
 	br := bufio.NewReaderSize(f, 64<<10)
@@ -450,7 +544,7 @@ func scanDeskUIEventsFile(path string) (events []DeskUIEvent, validBytes int64, 
 			break
 		}
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return events, validBytes, rerr
+			return events, validBytes, corruptCommitted, rerr
 		}
 		if len(line) == 0 || line[len(line)-1] != '\n' {
 			// Unterminated partial record at EOF; do not certify it.
@@ -459,10 +553,12 @@ func scanDeskUIEventsFile(path string) (events []DeskUIEvent, validBytes int64, 
 		trimmed := bytes.TrimRight(line, "\r\n")
 		var ev DeskUIEvent
 		if json.Unmarshal(trimmed, &ev) != nil || ev.Seq <= 0 || ev.StreamID == "" || ev.Kind == "" {
-			// Stop before malformed record.
+			// Stop before malformed committed record.
+			corruptCommitted = true
 			break
 		}
-		if len(events) > 0 && ev.Seq <= events[len(events)-1].Seq {
+		if len(events) > 0 && (ev.StreamID != events[0].StreamID || ev.Seq != events[len(events)-1].Seq+1) {
+			corruptCommitted = true
 			break
 		}
 		events = append(events, ev)
@@ -472,7 +568,7 @@ func scanDeskUIEventsFile(path string) (events []DeskUIEvent, validBytes int64, 
 			break
 		}
 	}
-	return events, validBytes, nil
+	return events, validBytes, corruptCommitted, nil
 }
 
 // readDeskUIStreamOffline reads ui-events.jsonl read-only without creating any
@@ -585,6 +681,22 @@ func (u *deskUIStream) readAfterLocked(reqStreamID string, afterSeq int64, limit
 		out = append(out, ev)
 		if limit > 0 && len(out) >= limit {
 			break
+		}
+	}
+	if afterSeq < lastSeq {
+		expectedCount := lastSeq - afterSeq
+		if limit > 0 && int64(limit) < expectedCount {
+			expectedCount = int64(limit)
+		}
+		if int64(len(out)) < expectedCount {
+			return nil, streamID, baseSeq, lastSeq, "stream_gap", nil
+		}
+		wantSeq := afterSeq + 1
+		for _, ev := range out {
+			if ev.StreamID != streamID || ev.Seq != wantSeq {
+				return nil, streamID, baseSeq, lastSeq, "stream_gap", nil
+			}
+			wantSeq++
 		}
 	}
 	return out, streamID, baseSeq, lastSeq, "", nil

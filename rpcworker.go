@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -76,6 +78,62 @@ func rpcLoad(path string, v any) error {
 		return err
 	}
 	return json.Unmarshal(b, v)
+}
+
+// openCleanAppendJSONL opens a JSONL log for appending after trimming any
+// unterminated trailing partial record left by a mid-write crash so new appends
+// never fuse onto a torn fragment.
+func openCleanAppendJSONL(path string, perm os.FileMode) (*os.File, error) {
+	if err := trimUnterminatedJSONLTail(path); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, perm)
+}
+
+func trimUnterminatedJSONLTail(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := fi.Size()
+	if size == 0 {
+		return nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+
+	const chunkSize int64 = 64 << 10
+	buf := make([]byte, chunkSize)
+	cut := int64(0)
+	for pos := size; pos > 0; {
+		n := min(pos, chunkSize)
+		pos -= n
+		if _, err := f.ReadAt(buf[:n], pos); err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if idx := bytes.LastIndexByte(buf[:n], '\n'); idx >= 0 {
+			cut = pos + int64(idx) + 1
+			break
+		}
+	}
+	if err := f.Truncate(cut); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 func rpcID() string {
 	var b [16]byte
@@ -549,7 +607,7 @@ func rpcServe(cfg Config, id string) error {
 	if prev.ChildPID > 0 && processAlive(prev.ChildPID) {
 		return fmt.Errorf("previous pi PID %d may still own the session; refusing resume", prev.ChildPID)
 	}
-	log, err := os.OpenFile(filepath.Join(rpcDir(id), "events.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	log, err := openCleanAppendJSONL(filepath.Join(rpcDir(id), "events.jsonl"), 0600)
 	if err != nil {
 		return err
 	}
