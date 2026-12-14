@@ -2064,6 +2064,13 @@
         });
         state.sending = false;
 
+        if (res.status === 401) {
+          state.revoked = true;
+          state.connection = 'revoked';
+          setComposerNotice('Session locked (401) — reload to unlock with passkey. Draft preserved.', 'err');
+          renderAll();
+          return;
+        }
         if (res.status === 403) {
           setComposerNotice('Request refused (403 same-origin or device check). Draft preserved.', 'err');
           syncControls();

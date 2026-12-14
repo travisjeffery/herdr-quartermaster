@@ -37,7 +37,7 @@ const (
 	tapKindPlan        = "plan"
 	tapKindDistill     = "distill"
 	inboxMaxMilestones = 8
-	planPostMaxBytes   = 16 * 1024
+	planPostMaxBytes   = 32 * 1024
 )
 
 // tapInboxEnv supplies the read-only live sources rendered on /desk,
@@ -457,9 +457,11 @@ type inboxSnapshot struct {
 }
 
 type inboxViewer struct {
-	As     string `json:"as"`
-	Device string `json:"device"`
-	User   string `json:"user,omitempty"`
+	As           string `json:"as"`
+	Device       string `json:"device"`
+	User         string `json:"user,omitempty"`
+	SelfHost     bool   `json:"self_host,omitempty"`
+	PasskeyLabel string `json:"passkey_label,omitempty"`
 }
 
 type inboxCounts struct {
@@ -819,14 +821,26 @@ func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIden
 		s.refuse(w, http.StatusInternalServerError, p.Bead, "could not mint approval token: "+err.Error())
 		return
 	}
+	nonce := newTapCSPNonce()
+	var webAuthnJS template.JS
+	if ident.SelfHost {
+		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
+	}
 	var buf bytes.Buffer
 	data := struct {
-		Plan     inboxPlan
-		Token    string
-		Operator string
-		Device   string
-		Expires  time.Time
-	}{Plan: item, Token: tok, Operator: s.fullCfg.operatorName(), Device: ident.Device, Expires: claims.Exp}
+		Plan       inboxPlan
+		Token      string
+		Operator   string
+		Device     string
+		Expires    time.Time
+		SelfHost   bool
+		CSPNonce   string
+		MetaCSP    string
+		WebAuthnJS template.JS
+	}{
+		Plan: item, Token: tok, Operator: s.fullCfg.operatorName(), Device: ident.Device, Expires: claims.Exp,
+		SelfHost: ident.SelfHost, CSPNonce: nonce, MetaCSP: tapConfirmMetaCSP(nonce), WebAuthnJS: webAuthnJS,
+	}
 	if err := tapPlanConfirmTmpl.Execute(&buf, data); err != nil {
 		s.logf("tap: render plan confirm: %v", err)
 		tapPage(w, http.StatusInternalServerError, "Plan error", "Could not render plan confirmation page.")
@@ -834,6 +848,8 @@ func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIden
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 	_, _ = w.Write(buf.Bytes())
 }
 
@@ -890,9 +906,25 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 		return
 	}
 	// Re-apply live revocation before spending the nonce (see answer).
-	if reason, ok := s.recheckLiveTapDevice(ident.Device); !ok {
+	if reason, ok := s.recheckLiveTapIdentity(ident); !ok {
 		s.refuse(w, http.StatusForbidden, p.Bead, reason)
 		return
+	}
+	// Hard wall: every self-host plan approval POST requires a fresh
+	// target-bound WebAuthn assertion before spending any nonce.
+	var approvedBy *tapPasskey
+	if ident.SelfHost {
+		target := webAuthnApprovalTarget{
+			Kind:   tapKindPlan,
+			Task:   p.Bead,
+			Ref:    digest,
+			Action: "approve",
+		}
+		pk, ok := s.verifySelfHostApprovalAssertion(w, r, ident, p.Bead, target)
+		if !ok {
+			return
+		}
+		approvedBy = &pk
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -920,7 +952,7 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 		s.refuse(w, http.StatusConflict, p.Bead, fmt.Sprintf("plan %s is no longer awaiting approval (%s)", short(digest), reason))
 		return
 	}
-	via := "tap (device " + ident.Device + ")"
+	via := formatTapVia(ident, approvedBy)
 	show := s.env.show
 	if show == nil {
 		show = func(string) (Bead, error) { return Bead{ID: p.Bead}, nil }
@@ -1030,6 +1062,11 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 		s.refuse(w, http.StatusInternalServerError, "", "could not mint proposal token: "+err.Error())
 		return
 	}
+	nonce := newTapCSPNonce()
+	var webAuthnJS template.JS
+	if ident.SelfHost {
+		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
+	}
 	var buf bytes.Buffer
 	data := struct {
 		Proposal      inboxDistillProposal
@@ -1042,6 +1079,10 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 		CanApplyCfg   bool
 		ApplyNote     string
 		VerifierAllow bool
+		SelfHost      bool
+		CSPNonce      string
+		MetaCSP       string
+		WebAuthnJS    template.JS
 	}{
 		Proposal:      s.buildDistillInboxItem(p),
 		Action:        action,
@@ -1053,6 +1094,10 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 		CanApplyCfg:   canApplyCfg,
 		ApplyNote:     applyNote,
 		VerifierAllow: p.Kind == distillKindVerifierAllow,
+		SelfHost:      ident.SelfHost,
+		CSPNonce:      nonce,
+		MetaCSP:       tapConfirmMetaCSP(nonce),
+		WebAuthnJS:    webAuthnJS,
 	}
 	if err := tapDistillConfirmTmpl.Execute(&buf, data); err != nil {
 		s.logf("tap: render distill confirm: %v", err)
@@ -1061,6 +1106,8 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 	_, _ = w.Write(buf.Bytes())
 }
 
@@ -1114,9 +1161,30 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	// Re-apply live revocation before spending the nonce (see answer).
-	if why, ok := s.recheckLiveTapDevice(ident.Device); !ok {
+	if why, ok := s.recheckLiveTapIdentity(ident); !ok {
 		s.refuse(w, http.StatusForbidden, "", why)
 		return
+	}
+	// Hard wall: every self-host distill approve/dismiss POST requires a fresh
+	// target-bound WebAuthn assertion before spending any nonce.
+	var approvedBy *tapPasskey
+	if ident.SelfHost {
+		textHash := ""
+		if action == "dismiss" {
+			textHash = sha256HexIfNonEmpty(reason)
+		}
+		target := webAuthnApprovalTarget{
+			Kind:     tapKindDistill,
+			Task:     claims.ProposalID,
+			Ref:      claims.ActionHash,
+			Action:   action,
+			TextHash: textHash,
+		}
+		pk, ok := s.verifySelfHostApprovalAssertion(w, r, ident, "", target)
+		if !ok {
+			return
+		}
+		approvedBy = &pk
 	}
 
 	s.mu.Lock()
@@ -1133,7 +1201,7 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 
 	dEnv := s.distillEnvForTap()
 	op := s.fullCfg.operatorName()
-	via := "tap (device " + ident.Device + ")"
+	via := formatTapVia(ident, approvedBy)
 
 	var title, message string
 	if action == "approve" {
@@ -1227,9 +1295,15 @@ func (s *tapServer) collectPendingDistillProposals() ([]inboxDistillProposal, er
 // buildInbox gathers all live queues without mutating any state.
 func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.Time) inboxSnapshot {
 	snap := inboxSnapshot{
-		Version:      1,
-		GeneratedAt:  now,
-		Viewer:       inboxViewer{As: s.fullCfg.operatorName(), Device: ident.Device, User: ident.User},
+		Version:     1,
+		GeneratedAt: now,
+		Viewer: inboxViewer{
+			As:           s.fullCfg.operatorName(),
+			Device:       ident.Device,
+			User:         ident.User,
+			SelfHost:     ident.SelfHost,
+			PasskeyLabel: ident.PasskeyLabel,
+		},
 		Prompts:      []inboxPrompt{},
 		Questions:    []inboxQuestion{},
 		Plans:        []inboxPlan{},
@@ -2495,6 +2569,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
           <button type="button" class="layout-btn" data-layout-mode="inbox" aria-pressed="false">Inbox</button>
         </div>
         <a class="btn" href="/desk">Refresh</a>
+        {{if .Viewer.SelfHost}}<button type="button" id="qm-lock-btn" class="btn" title="Lock this passkey session immediately">Lock</button>{{end}}
         <label class="toggle"><input type="checkbox" id="qm-autorefresh"> Auto (30s)</label>
       </div>
     </div>
@@ -3012,7 +3087,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
 </main>
 
 <footer class="app-footer">
-  <span>Viewing as {{.Viewer.As}} from {{.Viewer.Device}}</span>
+  <span>Viewing as {{.Viewer.As}} from {{.Viewer.Device}}{{if .Viewer.SelfHost}} (passkey{{if .Viewer.PasskeyLabel}}: {{.Viewer.PasskeyLabel}}{{end}}){{end}}</span>
   <span>Updated {{fmtStamp .GeneratedAt}} · <a href="/desk.json">JSON</a></span>
 </footer>
 
@@ -3031,8 +3106,9 @@ var tapPlanConfirmTmpl = template.Must(template.New("plan-confirm").Funcs(tapInb
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
 <title>Approve plan {{.Plan.ShortDigest}}?</title>
-<style>
+<style nonce="{{.CSPNonce}}">
 body{font-family:system-ui,-apple-system,sans-serif;margin:1.2em auto;max-width:46rem;padding:0 12px;line-height:1.45}
 .meta{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 12px;font-size:.86rem}
 .tag{padding:2px 8px;border-radius:6px;background:#eef2f6;font-weight:700}
@@ -3042,7 +3118,9 @@ pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;b
 .step{border:1px solid #d0d7de;border-radius:8px;padding:10px;margin:8px 0}
 .iac{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;font-family:ui-monospace,monospace;font-size:.82rem;font-weight:700}
 button{font-size:1.1em;font-weight:700;padding:.8em 1.2em;width:100%;border-radius:10px;border:none;background:#0969da;color:#fff;cursor:pointer;margin-top:12px}
-@media (prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}.tag{background:#21262d;color:#e6edf3}.tag.crit{background:#3d1418;color:#f85149}.tag.high{background:#3b200c;color:#f0883e}pre{background:#161b22;color:#e6edf3}.step{border-color:#30363d}a{color:#58a6ff}}
+.wa-note,.wa-status{font-size:.9em;color:#59636e;margin:.55em 0}
+.wa-status.err{color:#cf222e}
+@media (prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}.tag{background:#21262d;color:#e6edf3}.tag.crit{background:#3d1418;color:#f85149}.tag.high{background:#3b200c;color:#f0883e}pre{background:#161b22;color:#e6edf3}.step{border-color:#30363d}a{color:#58a6ff}.wa-note,.wa-status{color:#8b949e}.wa-status.err{color:#f85149}}
 </style>
 </head>
 <body>
@@ -3071,12 +3149,15 @@ button{font-size:1.1em;font-weight:700;padding:.8em 1.2em;width:100%;border-radi
   {{end}}
 </div>
 {{end}}
-<form method="post" action="/desk/plan/{{.Plan.Digest}}">
+<form method="post" action="/desk/plan/{{.Plan.Digest}}"{{if .SelfHost}} data-webauthn-approval="plan" data-webauthn-digest="{{.Plan.Digest}}"{{end}}>
   <input type="hidden" name="token" value="{{.Token}}">
+  {{if .SelfHost}}<input type="hidden" name="webauthn_challenge_id"><input type="hidden" name="webauthn_assertion">{{end}}
   <button type="submit">Approve plan {{.Plan.ShortDigest}} as {{.Operator}} (1h)</button>
 </form>
+{{if .SelfHost}}<p class="wa-note">Self-host passkey gate: approving requires a fresh passkey verification bound to plan digest {{.Plan.ShortDigest}}.</p><div id="webauthn-status" class="wa-status" role="status" aria-live="polite"></div>{{end}}
 <p>You are approving as {{.Operator}} from {{.Device}} (confirmation token expires {{fmtTime .Expires}}). Anything else: close this page.</p>
 <p><a href="/desk">Back to Desk</a></p>
+{{if .SelfHost}}<script nonce="{{.CSPNonce}}">{{.WebAuthnJS}}</script>{{end}}
 </body>
 </html>`))
 
@@ -3105,8 +3186,9 @@ var tapDistillConfirmTmpl = template.Must(template.New("distill-confirm").Funcs(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
 <title>{{if eq .Action "approve"}}Approve{{else}}Dismiss{{end}} proposal {{.Proposal.ID}}?</title>
-<style>
+<style nonce="{{.CSPNonce}}">
 body{font-family:system-ui,-apple-system,sans-serif;margin:1.2em auto;max-width:46rem;padding:0 12px;line-height:1.45}
 .meta{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 12px;font-size:.86rem}
 .tag{padding:2px 8px;border-radius:6px;background:#eef2f6;font-weight:700}
@@ -3119,7 +3201,9 @@ input[type="text"]{width:100%;font-size:1rem;padding:.6em;border:1px solid #c9d1
 button{font-size:1.1em;font-weight:700;padding:.8em 1.2em;width:100%;border-radius:10px;border:none;background:#0969da;color:#fff;cursor:pointer;margin-top:12px}
 button.danger{background:#cf222e}
 button.secondary{background:#59636e}
-@media (prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}.tag{background:#21262d;color:#e6edf3}.tag.crit{background:#3d1418;color:#f85149}.tag.high{background:#3b200c;color:#f0883e}.warn{background:#3d1418;color:#f85149;border-color:#f85149}.note{background:#33260b;color:#d29922;border-color:#d29922}pre{background:#161b22;color:#e6edf3}input[type="text"]{background:#0d1117;color:#e6edf3;border-color:#30363d}a{color:#58a6ff}}
+.wa-note,.wa-status{font-size:.9em;color:#59636e;margin:.55em 0}
+.wa-status.err{color:#cf222e}
+@media (prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}.tag{background:#21262d;color:#e6edf3}.tag.crit{background:#3d1418;color:#f85149}.tag.high{background:#3b200c;color:#f0883e}.warn{background:#3d1418;color:#f85149;border-color:#f85149}.note{background:#33260b;color:#d29922;border-color:#d29922}pre{background:#161b22;color:#e6edf3}input[type="text"]{background:#0d1117;color:#e6edf3;border-color:#30363d}a{color:#58a6ff}.wa-note,.wa-status{color:#8b949e}.wa-status.err{color:#f85149}}
 </style>
 </head>
 <body>
@@ -3146,8 +3230,9 @@ button.secondary{background:#59636e}
 <p><strong>Evidence:</strong></p>
 <pre>{{joinLines .Proposal.Evidence}}</pre>
 {{end}}
-<form method="post" action="/desk/distill/{{.Proposal.ID}}/{{.Action}}">
+<form method="post" action="/desk/distill/{{.Proposal.ID}}/{{.Action}}"{{if .SelfHost}} data-webauthn-approval="distill" data-webauthn-proposal-id="{{.Proposal.ID}}" data-webauthn-action="{{.Action}}"{{end}}>
   <input type="hidden" name="token" value="{{.Token}}">
+  {{if .SelfHost}}<input type="hidden" name="webauthn_challenge_id"><input type="hidden" name="webauthn_assertion">{{end}}
   {{if eq .Action "dismiss"}}
   <p><label for="dismiss-reason"><strong>Optional reason</strong> (max {{.MaxReason}} chars):</label><br>
   <input id="dismiss-reason" type="text" name="reason" maxlength="{{.MaxReason}}" placeholder="Why dismiss this proposal?"></p>
@@ -3158,8 +3243,10 @@ button.secondary{background:#59636e}
   <button type="submit">Approve &amp; apply {{.Proposal.ID}} as {{.Operator}}</button>
   {{end}}
 </form>
+{{if .SelfHost}}<p class="wa-note">Self-host passkey gate: submitting requires a fresh passkey verification bound to proposal {{.Proposal.ID}} ({{.Action}}).</p><div id="webauthn-status" class="wa-status" role="status" aria-live="polite"></div>{{end}}
 <p>You are acting as {{.Operator}} from {{.Device}} (one-time confirmation token expires {{fmtTime .Expires}}). Anything else: close this page.</p>
 <p><a href="/desk">Back to Desk</a></p>
+{{if .SelfHost}}<script nonce="{{.CSPNonce}}">{{.WebAuthnJS}}</script>{{end}}
 </body>
 </html>`))
 

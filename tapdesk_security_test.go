@@ -893,6 +893,7 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 	}{
 		{"web/inbox/desk.js", tapInboxEmbeddedJS},
 		{"web/inbox/markdown.js", tapInboxEmbeddedMarkdownJS},
+		{"web/inbox/webauthn.js", tapWebAuthnEmbeddedJS},
 		{"inline JS bundle", string(tapInboxInlineJS())},
 	}
 	for _, bannedJS := range []string{

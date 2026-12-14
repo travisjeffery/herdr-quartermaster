@@ -130,6 +130,9 @@ func liveTapConfigLoader(path string) func() (TapConfig, error) {
 		if _, err := toml.DecodeFile(path, &raw); err != nil {
 			return TapConfig{}, err
 		}
+		if err := validateTapTLSAndWebAuthn(raw.Tap); err != nil {
+			return TapConfig{}, err
+		}
 		if err := validateTapRemoteRuns(raw.Tap); err != nil {
 			return TapConfig{}, err
 		}
@@ -211,7 +214,7 @@ func (s *tapServer) liveTapGate() (TapConfig, string, bool) {
 		s.logf("tap: load [tap] policy: %v", err)
 		return TapConfig{}, "approval taps policy unavailable", false
 	}
-	if !tapCfg.Enabled || len(tapCfg.Devices) == 0 {
+	if !tapCfg.Enabled || (len(tapCfg.Devices) == 0 && !tapCfg.SelfHostWebAuthn) {
 		return TapConfig{}, "approval taps are disabled", false
 	}
 	if err := s.checkTapSecret(); err != nil {
@@ -244,6 +247,9 @@ func (s *tapServer) authenticateV1(r *http.Request) (tapIdentity, TapConfig, str
 	tapCfg, reason, ok := s.liveTapGate()
 	if !ok {
 		return tapIdentity{}, TapConfig{}, reason, false
+	}
+	if len(tapCfg.Devices) == 0 {
+		return tapIdentity{}, TapConfig{}, "approval taps are disabled", false
 	}
 	ident, reason, ok := s.authenticatePeer(r, tapCfg.Devices, true, true)
 	if !ok {

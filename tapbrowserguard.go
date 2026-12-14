@@ -100,7 +100,13 @@ func (s *tapServer) tapBrowserOrigins() []string {
 			port = s.cfg.port()
 			s.policyMu.RUnlock()
 		}
-		add("http://" + net.JoinHostPort(s.boundIP.String(), strconv.Itoa(port)))
+		scheme := "http"
+		if s.tlsEnabled {
+			scheme = "https"
+		} else if o, ok := canonicalTapOrigin(s.base); ok && strings.HasPrefix(o, "https://") {
+			scheme = "https"
+		}
+		add(scheme + "://" + net.JoinHostPort(s.boundIP.String(), strconv.Itoa(port)))
 	}
 	return out
 }

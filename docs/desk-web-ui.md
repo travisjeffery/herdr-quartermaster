@@ -4,7 +4,8 @@ The Tailnet Desk Web UI (`/desk`) is a responsive desktop, laptop, and mobile
 Web UI / PWA embedded directly inside the `quartermaster` binary with zero
 external CDN, font, script, or stylesheet dependencies. It unifies three live
 operator surfaces behind Quartermaster's existing Tailscale-bound tap server
-(`quartermaster tap url` prints `http://<magicdns-or-ip>:<port>/desk`):
+(`quartermaster tap url` prints `http://<magicdns-or-ip>:<port>/desk`, or
+`https://<tls_domain>:<port>/desk` when `[tap] tls = true`):
 
 1. **Streaming Desk Chat** backed by the opt-in supervised background desk
    daemon (`docs/desk-daemon.md`),
@@ -51,6 +52,10 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `GET`/`POST /desk/distill/<id>/<action>` | Read-only distill proposal review page and same-origin, nonce-protected approve/dismiss POST. |
 | `GET`/`HEAD /desk/manifest.webmanifest` | Embedded PWA web app manifest (`start_url: "/desk"`, `scope: "/desk"`, `display: "standalone"`, icon `/desk/icon.svg`). |
 | `GET`/`HEAD /desk/icon.svg` | Embedded vector app icon. |
+| `POST /desk/auth/login/options`, `POST /desk/auth/login/verify` | Opt-in self-host HTTPS W3C WebAuthn unlock challenge and assertion verification; sets ephemeral in-memory `__Host-qm_desk_session` cookie. |
+| `POST /desk/auth/logout` | Immediately invalidates the current self-host WebAuthn session and clears `__Host-qm_desk_session` (**Lock** button in `/desk`). |
+| `POST /desk/auth/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host approval POST (`/tap/<token>`, `/desk/plan/<digest>`, `/desk/distill/<id>/<action>`). |
+| `GET /desk/auth/enroll`, `POST /desk/auth/enroll/options`, `POST /desk/auth/enroll/verify` | One-time self-host HTTPS passkey enrollment ceremony initiated by interactive `quartermaster tap passkey enroll`. |
 
 **Backwards-compatible `/inbox` aliases:** To avoid breaking existing scripts,
 notifications, installed PWAs, or API clients, `/inbox.json`,
@@ -104,6 +109,19 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   (`quartermaster desk daemon start`), preserves any local draft, and renders
   any historical timeline read-only while Needs You decision cards and
   Delegations & Fleet continue operating normally.
+- **Self-host passkey Unlock, Lock, and per-approval verification:** When
+  `[tap] tls = true` and `[tap] self_host_webauthn = true` with at least one
+  enrolled passkey (`quartermaster tap passkey enroll`), opening `/desk` from
+  the host machine shows a passkey Unlock screen (`401`) until verified. Once
+  unlocked, the header displays a **Lock** button (`#qm-lock-btn`) and the
+  footer shows the active passkey label. If the session expires, is locked, or
+  the passkey is revoked, API calls return `401` (`auth_required: true`), live
+  SSE streams terminate immediately, and the UI prompts to re-unlock without
+  losing unsent drafts. Submitting any approval confirmation page (`/tap/*`,
+  `/desk/plan/*`, `/desk/distill/*`) from the host machine transparently
+  requests a fresh target-bound passkey assertion before posting. Remote
+  allowlisted non-agent `[tap] devices` continue working over HTTPS without
+  passkey prompts.
 
 ## Always-on desk daemon setup
 
@@ -134,39 +152,52 @@ quartermaster desk daemon install
 Every route added for the Desk Web UI obeys the exact same fail-closed
 security model as existing tap routes — with zero weakening:
 
-1. **Tailnet peer identity & revocation:** Every `/desk`, `/desk/*`,
-   `/inbox`, `/inbox/*`, and PWA asset route enforces `s.authenticate(r)`
-   (Tailnet source IP, FC-2 self-host exclusion, `tailscale whois`, `[tap]
-   devices` allowlist), live `[tap]` policy and `tap/secret` checks, and
+1. **Tailnet peer identity, opt-in self-host WebAuthn, & live revocation:**
+   Every `/desk`, `/desk/*`, `/inbox`, `/inbox/*`, and PWA asset route enforces
+   Tailnet source IP checks, live `[tap]` policy and `tap/secret` checks, and
    runtime refusal of configured worker host tailnet nodes
    (`[hosts.<name>] tailnet_node`) before redirecting or serving any data.
-   Dirty paths (`//`, dot-segments) fail closed ahead of mux canonicalization
-   so unauthenticated callers never receive redirects. Active SSE streams
-   re-verify device authorization and device stability on every frame and
-   heartbeat, cutting off immediately with zero further bytes upon revocation.
-2. **Framing denial & tight CSP:** Every `/desk/*` API, `/inbox/desk/*`, and
-   PWA asset response sets `Content-Security-Policy` with `frame-ancestors
-   'none'`, `default-src 'none'`, `script-src 'none'`, and `connect-src
-   'self'`, along with `X-Frame-Options: DENY`, `X-Content-Type-Options:
-   nosniff`, and `Referrer-Policy: same-origin`. `/desk` keeps
-   `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options:
-   DENY` on the HTTP response and embeds a per-request cryptographic nonce CSP
-   (`script-src 'nonce-...'`, `style-src 'nonce-...'`, `connect-src 'self'`,
-   `default-src 'none'`) in `<head>`. Redirect responses (`/`, `/inbox`,
-   `/inbox/`, `/desk/`) always target the fixed relative path `/desk` with
-   `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `frame-ancestors
-   'none'`, eliminating open-redirect and framing vectors.
+   Remote peers authenticate via `tailscale whois` + `[tap] devices`. Self-host
+   requests fail closed (`403`) by default and are only admitted when `[tap]
+   tls = true`, `[tap] self_host_webauthn = true`, TLS is active, at least one
+   active passkey is enrolled, and the request carries a valid ephemeral
+   in-memory `__Host-qm_desk_session` cookie (`Secure; HttpOnly;
+   SameSite=Strict; Path=/`; never written to disk). Dirty paths (`//`,
+   dot-segments) fail closed ahead of mux canonicalization so unauthenticated
+   callers never receive redirects. Active SSE streams re-verify device
+   authorization, live passkey status, and session validity on every frame and
+   heartbeat, cutting off immediately with zero further bytes upon revocation
+   or Lock.
+2. **Framing denial & tight CSP:** Every `/desk/*` API, `/desk/auth/*` JSON,
+   `/inbox/desk/*`, and PWA asset response sets `Content-Security-Policy` with
+   `frame-ancestors 'none'`, `default-src 'none'`, `script-src 'none'`, and
+   `connect-src 'self'`, along with `X-Frame-Options: DENY`,
+   `X-Content-Type-Options: nosniff`, and `Referrer-Policy: same-origin`.
+   HTML pages (`/desk`, passkey Unlock and Enroll pages, and approval confirm
+   pages) keep `Content-Security-Policy: frame-ancestors 'none'` and
+   `X-Frame-Options: DENY` on the HTTP response and embed a per-request
+   cryptographic nonce CSP (`script-src 'nonce-...'`, `style-src 'nonce-...'`,
+   `connect-src 'self'`, `default-src 'none'`, zero `unsafe-inline`) in
+   `<head>`. Redirect responses (`/`, `/inbox`, `/inbox/`, `/desk/`) always
+   target the fixed relative path `/desk` with `Cache-Control: no-store`,
+   `X-Frame-Options: DENY`, and `frame-ancestors 'none'`, eliminating
+   open-redirect and framing vectors.
 3. **Same-origin POST protection:** Every state-changing POST
-   (`/desk/messages`, `/desk/rotate`, `/desk/ack`, `/desk/reconcile`, and
-   their `/inbox/desk/*` aliases, plus `/desk/plan/*`, `/desk/distill/*`,
-   `/inbox/plan/*`, `/inbox/distill/*`) calls `requireSameOriginPost` (Origin,
-   `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Referer`) after authentication and
-   before reading request bodies or contacting the desk daemon.
+   (`/desk/messages`, `/desk/rotate`, `/desk/ack`, `/desk/reconcile`,
+   `/desk/auth/*`, and `/inbox/desk/*` aliases, plus `/tap/*`, `/desk/plan/*`,
+   `/desk/distill/*`, `/inbox/plan/*`, `/inbox/distill/*`) calls
+   `requireSameOriginPost` (Origin, `Sec-Fetch-Site`, `Sec-Fetch-Dest`,
+   `Referer`) after authentication and before reading request bodies or
+   mutating state.
 4. **Hard authority wall:** Desk chat submission only admits chat input to
    the desk daemon. It can never answer an approval prompt, answer a
    `needs_me` question, approve a checked execution plan, approve/dismiss a
    distill proposal, mint links, or spend tap nonces. Decision cards continue
-   to require explicit per-card confirmation over signed one-time links.
+   to require explicit per-card confirmation over signed one-time links — and
+   on self-host WebAuthn sessions, every approval POST additionally requires a
+   fresh, single-use, session-bound, target-bound WebAuthn passkey assertion
+   verified before any tap nonce is spent (a session cookie alone is always
+   refused with `403`).
 5. **XSS-safe rendering:** Server-rendered templates rely on Go `html/template`
    contextual escaping and safe `http`/`https` URL validation. Client-side
    rendering (including assistant Markdown formatting) constructs DOM nodes

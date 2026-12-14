@@ -1739,6 +1739,27 @@ type TapConfig struct {
 	// devices with an explicit matching policy entry may invoke POST /v1/runs
 	// or POST /v1/runs/{id}/cancel.
 	V1RemoteRunPolicies []TapRemoteRunPolicy `toml:"v1_remote_run_policies"`
+
+	// TLS enables opt-in Tailscale HTTPS on the tap/desk listener (TLS >= 1.2).
+	// When false (default), the listener serves HTTP on the Tailscale IPv4
+	// address and all generated tap/desk URLs use http://. When true, the
+	// server serves https:// using this node's Tailscale MagicDNS certificate
+	// (via LocalAPI / tailscale cert, or explicit tls_cert_file + tls_key_file)
+	// and fails closed at startup if no valid certificate can be loaded.
+	TLS         bool   `toml:"tls"`
+	TLSDomain   string `toml:"tls_domain"`    // optional MagicDNS hostname override
+	TLSCertFile string `toml:"tls_cert_file"` // optional PEM certificate file (must pair with tls_key_file)
+	TLSKeyFile  string `toml:"tls_key_file"`  // optional PEM private key file (must pair with tls_cert_file)
+
+	// SelfHostWebAuthn enables the opt-in W3C WebAuthn (FIDO2 passkey) gate
+	// for self-host browser access to /desk and approvals. Off by default:
+	// checkSelfHostIP remains unconditionally fail-closed. Requires enabled =
+	// true, tls = true, and at least one enrolled operator passkey in
+	// <state>/tap/passkeys.json.
+	SelfHostWebAuthn           bool   `toml:"self_host_webauthn"`
+	SelfHostWebAuthnRPID       string `toml:"self_host_webauthn_rp_id"`       // optional RP ID override (defaults to TLS MagicDNS hostname)
+	SelfHostWebAuthnSessionTTL string `toml:"self_host_webauthn_session_ttl"` // optional Go duration (default "8h", min "1m", max "24h")
+	SelfHostWebAuthnRequireUV  bool   `toml:"self_host_webauthn_require_uv"`  // require User Verification (UV) in addition to User Presence (UP)
 }
 
 func (c TapConfig) port() int {
@@ -1746,6 +1767,103 @@ func (c TapConfig) port() int {
 		return defaultTapPort
 	}
 	return c.Port
+}
+
+const (
+	defaultSelfHostWebAuthnSessionTTL = 8 * time.Hour
+	minSelfHostWebAuthnSessionTTL     = 1 * time.Minute
+	maxSelfHostWebAuthnSessionTTL     = 24 * time.Hour
+)
+
+func (c TapConfig) selfHostSessionTTL() time.Duration {
+	raw := strings.TrimSpace(c.SelfHostWebAuthnSessionTTL)
+	if raw == "" {
+		return defaultSelfHostWebAuthnSessionTTL
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < minSelfHostWebAuthnSessionTTL || d > maxSelfHostWebAuthnSessionTTL {
+		return defaultSelfHostWebAuthnSessionTTL
+	}
+	return d
+}
+
+func normalizeTapHostname(raw string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+}
+
+func webAuthnRPIDMatchesHost(rpID, host string) bool {
+	rpID = normalizeTapHostname(rpID)
+	host = normalizeTapHostname(host)
+	if rpID == "" || host == "" {
+		return false
+	}
+	return host == rpID || strings.HasSuffix(host, "."+rpID)
+}
+
+func validateTapTLS(t TapConfig) error {
+	certFile := strings.TrimSpace(t.TLSCertFile)
+	keyFile := strings.TrimSpace(t.TLSKeyFile)
+	if (certFile == "") != (keyFile == "") {
+		return errors.New("[tap] tls_cert_file and tls_key_file must both be set together")
+	}
+	if certFile != "" && !t.TLS {
+		return errors.New("[tap] tls_cert_file and tls_key_file require [tap] tls = true")
+	}
+	if rawDomain := strings.TrimSpace(t.TLSDomain); rawDomain != "" {
+		if !t.TLS {
+			return errors.New("[tap] tls_domain requires [tap] tls = true")
+		}
+		if !isMagicDNSHostname(normalizeTapHostname(rawDomain)) {
+			return fmt.Errorf("[tap] tls_domain %q must be a valid fully qualified hostname", rawDomain)
+		}
+	}
+	return nil
+}
+
+func validateTapSelfHostWebAuthn(t TapConfig) error {
+	if t.SelfHostWebAuthn {
+		if !t.Enabled {
+			return errors.New("[tap] self_host_webauthn requires [tap] enabled = true")
+		}
+		if !t.TLS {
+			return errors.New("[tap] self_host_webauthn requires [tap] tls = true")
+		}
+	}
+	if rawRP := strings.TrimSpace(t.SelfHostWebAuthnRPID); rawRP != "" {
+		if !t.SelfHostWebAuthn {
+			return errors.New("[tap] self_host_webauthn_rp_id requires [tap] self_host_webauthn = true")
+		}
+		rp := normalizeTapHostname(rawRP)
+		if !isMagicDNSHostname(rp) {
+			return fmt.Errorf("[tap] self_host_webauthn_rp_id %q must be a valid domain name (not an IP address or URL)", rawRP)
+		}
+		if rawDomain := strings.TrimSpace(t.TLSDomain); rawDomain != "" && !webAuthnRPIDMatchesHost(rp, rawDomain) {
+			return fmt.Errorf("[tap] self_host_webauthn_rp_id %q is not a valid domain suffix for tls_domain %q", rawRP, rawDomain)
+		}
+	}
+	if rawTTL := strings.TrimSpace(t.SelfHostWebAuthnSessionTTL); rawTTL != "" {
+		if !t.SelfHostWebAuthn {
+			return errors.New("[tap] self_host_webauthn_session_ttl requires [tap] self_host_webauthn = true")
+		}
+		d, err := time.ParseDuration(rawTTL)
+		if err != nil {
+			return fmt.Errorf("[tap] self_host_webauthn_session_ttl %q is not a valid duration: %w", rawTTL, err)
+		}
+		if d < minSelfHostWebAuthnSessionTTL || d > maxSelfHostWebAuthnSessionTTL {
+			return fmt.Errorf("[tap] self_host_webauthn_session_ttl %s must be between %s and %s", d, minSelfHostWebAuthnSessionTTL, maxSelfHostWebAuthnSessionTTL)
+		}
+	}
+	if t.SelfHostWebAuthnRequireUV && !t.SelfHostWebAuthn {
+		return errors.New("[tap] self_host_webauthn_require_uv requires [tap] self_host_webauthn = true")
+	}
+	return nil
+}
+
+func validateTapTLSAndWebAuthn(t TapConfig) error {
+	if err := validateTapTLS(t); err != nil {
+		return err
+	}
+	return validateTapSelfHostWebAuthn(t)
 }
 
 func normalizeTapDeviceID(device string) string {
@@ -1961,7 +2079,10 @@ func (c Config) validateTap() error {
 	if t.Port < 0 || t.Port > 65535 {
 		return fmt.Errorf("[tap] port %d is out of range", t.Port)
 	}
-	if t.Enabled && len(t.Devices) == 0 {
+	if err := validateTapTLSAndWebAuthn(t); err != nil {
+		return err
+	}
+	if t.Enabled && len(t.Devices) == 0 && !t.SelfHostWebAuthn {
 		return errors.New("[tap] enabled needs devices: the Tailscale node names allowed to tap (see `tailscale status`)")
 	}
 	if t.V1DecisionAnswerEnabled && !t.Enabled {

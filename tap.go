@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -25,7 +26,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
@@ -226,6 +226,12 @@ type tapIdentity struct {
 	NodeID   string
 	NodeName string
 	NodeKey  string
+
+	// Populated only for self-host W3C WebAuthn passkey sessions.
+	SelfHost     bool
+	SessionID    string
+	PasskeyID    string
+	PasskeyLabel string
 }
 
 // tapSelfIdentity identifies this host on the tailnet so /v1/* routes can
@@ -648,37 +654,43 @@ func tapBaseFor(ip string, port int) string {
 }
 
 type tapServer struct {
-	cfg               TapConfig
-	fullCfg           Config
-	env               promptEnv
-	inbox             *tapInboxEnv
-	deskDial          func() (*DeskDaemonClient, bool)
-	base              string // "http://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
-	boundIP           net.IP
-	secret            []byte
-	secretPath        string
-	whois             func(ip string) (tapIdentity, error)
-	selfIdentity      func() (tapSelfIdentity, error)
-	tapPolicy         func() (TapConfig, error)
-	consume           func(nonce string, exp time.Time, now time.Time) (bool, error)
-	now               func() time.Time
-	logf              func(format string, args ...any)
-	v1CursorKey       []byte
-	v1StateDir        string // test-only override for run projector fixture dirs; production uses stateDir() everywhere
-	v1Lineage         string
-	v1Inbox           string
-	v1WaitPoll        time.Duration
-	v1SSETick         time.Duration
-	v1RevocationGen   func(device string) string
-	v1AfterEventsWait func() // test-only hook invoked right after waitEventLogScoped returns
-	v1Authority       *waitauthority.Engine
-	v1FenceTerm       uint64
-	v1T2bMu           sync.Mutex
-	v1AnswerCommitMu  sync.Mutex
-	v1Presentations   map[string]v1PresentationNonce
-	v1ChallengeMeta   map[string]v1ChallengePresentationBinding
-	v1AnswerIdem      map[string]v1T2bIdemRecord
-	policyMu          sync.RWMutex
+	cfg                TapConfig
+	fullCfg            Config
+	env                promptEnv
+	inbox              *tapInboxEnv
+	deskDial           func() (*DeskDaemonClient, bool)
+	base               string // "http(s)://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
+	boundIP            net.IP
+	tlsEnabled         bool
+	tlsDomain          string
+	certMgr            *tapCertManager
+	secret             []byte
+	secretPath         string
+	whois              func(ip string) (tapIdentity, error)
+	selfIdentity       func() (tapSelfIdentity, error)
+	tapPolicy          func() (TapConfig, error)
+	consume            func(nonce string, exp time.Time, now time.Time) (bool, error)
+	now                func() time.Time
+	logf               func(format string, args ...any)
+	v1CursorKey        []byte
+	v1StateDir         string // test-only override for run projector fixture dirs; production uses stateDir() everywhere
+	v1Lineage          string
+	v1Inbox            string
+	v1WaitPoll         time.Duration
+	v1SSETick          time.Duration
+	v1RevocationGen    func(device string) string
+	v1AfterEventsWait  func() // test-only hook invoked right after waitEventLogScoped returns
+	v1Authority        *waitauthority.Engine
+	v1FenceTerm        uint64
+	v1T2bMu            sync.Mutex
+	v1AnswerCommitMu   sync.Mutex
+	v1Presentations    map[string]v1PresentationNonce
+	v1ChallengeMeta    map[string]v1ChallengePresentationBinding
+	v1AnswerIdem       map[string]v1T2bIdemRecord
+	policyMu           sync.RWMutex
+	webAuthnMu         sync.Mutex
+	webAuthnSessions   map[string]*tapWebAuthnSession
+	webAuthnChallenges map[string]*tapWebAuthnChallenge
 	// mu serializes answers: two links for one prompt are both live until the
 	// prompt clears, and without it two near-simultaneous taps could both
 	// read the prompt before either answers it.
@@ -767,6 +779,13 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/desk/plan/", tapDenyFraming(s.handleInboxPlan))
 	mux.HandleFunc("/desk/distill", tapDenyFraming(s.handleInboxDistill))
 	mux.HandleFunc("/desk/distill/", tapDenyFraming(s.handleInboxDistill))
+	mux.HandleFunc("/desk/auth/login/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleWebAuthnLoginOptions)))
+	mux.HandleFunc("/desk/auth/login/verify", tapDenyFraming(tapDeskSecurityHeaders(s.handleWebAuthnLoginVerify)))
+	mux.HandleFunc("/desk/auth/logout", tapDenyFraming(tapDeskSecurityHeaders(s.handleWebAuthnLogout)))
+	mux.HandleFunc("/desk/auth/assertion/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleWebAuthnAssertionOptions)))
+	mux.HandleFunc("/desk/auth/enroll", tapDenyFraming(s.handleWebAuthnEnrollPage))
+	mux.HandleFunc("/desk/auth/enroll/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleWebAuthnEnrollOptions)))
+	mux.HandleFunc("/desk/auth/enroll/verify", tapDenyFraming(tapDeskSecurityHeaders(s.handleWebAuthnEnrollVerify)))
 	mux.HandleFunc("/desk/", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskSubpath)))
 
 	// Backwards-compatible /inbox redirects and legacy API/asset/confirm aliases.
@@ -991,9 +1010,9 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		if claims.Kind == tapKindQuestion {
-			s.confirmQuestion(w, claims, ident)
+			s.confirmQuestion(w, token, claims, ident)
 		} else {
-			s.confirm(w, claims, ident)
+			s.confirm(w, token, claims, ident)
 		}
 	case http.MethodPost:
 		// Same-origin before the form is read or the nonce spent.
@@ -1010,7 +1029,7 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 // button that answers it. A GET never spends the nonce or presses a key, so
 // a link unfurled or prefetched by a chat client answers nothing, and a
 // stale link is refused here before the operator can confirm it.
-func (s *tapServer) confirm(w http.ResponseWriter, c tapClaims, ident tapIdentity) {
+func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, ident tapIdentity) {
 	p, _, _, err := promptFor(s.env, c.Bead, c.Hash)
 	if err != nil {
 		s.refuse(w, http.StatusConflict, c.Bead, "the prompt is gone: "+err.Error())
@@ -1025,12 +1044,28 @@ func (s *tapServer) confirm(w http.ResponseWriter, c tapClaims, ident tapIdentit
 		s.refuse(w, http.StatusConflict, c.Bead, err.Error())
 		return
 	}
+	nonce := newTapCSPNonce()
+	var webAuthnJS template.JS
+	if ident.SelfHost {
+		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 	data := struct {
 		Bead, Summary, Text, Option, Operator, Device string
 		Number                                        int
-	}{c.Bead, p.Summary(), p.String(), o.Label, s.fullCfg.operatorName(), ident.Device, o.Number}
+		Token, Choice                                 string
+		SelfHost                                      bool
+		CSPNonce, MetaCSP                             string
+		WebAuthnJS                                    template.JS
+	}{
+		Bead: c.Bead, Summary: p.Summary(), Text: p.String(), Option: o.Label,
+		Operator: s.fullCfg.operatorName(), Device: ident.Device, Number: o.Number,
+		Token: token, Choice: c.Choice, SelfHost: ident.SelfHost,
+		CSPNonce: nonce, MetaCSP: tapConfirmMetaCSP(nonce), WebAuthnJS: webAuthnJS,
+	}
 	if err := tapConfirmTmpl.Execute(w, data); err != nil {
 		s.logf("tap: confirm page: %v", err)
 	}
@@ -1041,7 +1076,7 @@ func (s *tapServer) confirm(w http.ResponseWriter, c tapClaims, ident tapIdentit
 // options. Like a prompt's confirm page, a GET spends nothing, and a stale
 // link — the bead answered, the question changed, the worker working again —
 // is refused here first.
-func (s *tapServer) confirmQuestion(w http.ResponseWriter, c tapClaims, ident tapIdentity) {
+func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapClaims, ident tapIdentity) {
 	b, q, err := beadQuestion(s.env, c.Bead)
 	if err != nil {
 		s.refuse(w, http.StatusConflict, c.Bead, err.Error())
@@ -1056,26 +1091,43 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, c tapClaims, ident ta
 		return
 	}
 	type questionConfirmData struct {
-		Bead         string
-		Summary      string
-		Text         string
-		Operator     string
-		Device       string
-		MaxChars     int
-		FreeTextLink bool
-		Number       int
-		Option       string
-		Options      []PromptOption
+		Bead          string
+		Summary       string
+		Text          string
+		Operator      string
+		Device        string
+		MaxChars      int
+		FreeTextLink  bool
+		Number        int
+		Option        string
+		Options       []PromptOption
+		Token         string
+		DefaultChoice string
+		SelfHost      bool
+		CSPNonce      string
+		MetaCSP       string
+		WebAuthnJS    template.JS
+	}
+	nonce := newTapCSPNonce()
+	var webAuthnJS template.JS
+	if ident.SelfHost {
+		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
 	}
 	data := questionConfirmData{
-		Bead:         c.Bead,
-		Summary:      q.Summary(),
-		Text:         q.String(),
-		Operator:     s.fullCfg.operatorName(),
-		Device:       ident.Device,
-		MaxChars:     tapMaxFreeTextRunes,
-		FreeTextLink: c.Choice == tapChoiceFreeText,
-		Options:      q.Options,
+		Bead:          c.Bead,
+		Summary:       q.Summary(),
+		Text:          q.String(),
+		Operator:      s.fullCfg.operatorName(),
+		Device:        ident.Device,
+		MaxChars:      tapMaxFreeTextRunes,
+		FreeTextLink:  c.Choice == tapChoiceFreeText,
+		Options:       q.Options,
+		Token:         token,
+		DefaultChoice: c.Choice,
+		SelfHost:      ident.SelfHost,
+		CSPNonce:      nonce,
+		MetaCSP:       tapConfirmMetaCSP(nonce),
+		WebAuthnJS:    webAuthnJS,
 	}
 	if !data.FreeTextLink {
 		o, err := q.choose(c.Choice)
@@ -1088,6 +1140,8 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, c tapClaims, ident ta
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 	if err := tapQuestionConfirmTmpl.Execute(w, data); err != nil {
 		s.logf("tap: confirm page: %v", err)
 	}
@@ -1112,53 +1166,10 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 		s.refuse(w, http.StatusBadRequest, c.Bead, "could not read tap form: "+err.Error())
 		return
 	}
-	text := normalizeTapFreeText(r.PostFormValue("text"))
-	formChoice := strings.TrimSpace(r.PostFormValue("choice"))
-	choice := c.Choice
-
-	if c.Kind == tapKindPrompt {
-		if strings.TrimSpace(text) != "" {
-			s.refuse(w, http.StatusBadRequest, c.Bead, "approval prompts do not accept free text")
-			return
-		}
-		if formChoice != "" && formChoice != c.Choice {
-			s.refuse(w, http.StatusBadRequest, c.Bead, fmt.Sprintf("this tap link is for option %s, not %s", c.Choice, formChoice))
-			return
-		}
-	} else {
-		if n := utf8.RuneCountInString(text); n > tapMaxFreeTextRunes {
-			s.refuse(w, http.StatusBadRequest, c.Bead, fmt.Sprintf("free-text answer is %d characters, over the %d-character limit (this link was not spent — edit and submit again)", n, tapMaxFreeTextRunes))
-			return
-		}
-		if c.Choice == tapChoiceFreeText {
-			if formChoice == "" || formChoice == tapChoiceFreeText {
-				choice = tapChoiceFreeText
-			} else {
-				n, err := strconv.Atoi(formChoice)
-				if err != nil || n < 1 || n > maxQuestionOptions {
-					s.refuse(w, http.StatusBadRequest, c.Bead, fmt.Sprintf("invalid option %q (this link was not spent)", formChoice))
-					return
-				}
-				choice = formChoice
-			}
-		} else {
-			switch {
-			case formChoice == "" || formChoice == c.Choice:
-				choice = c.Choice
-			case formChoice == tapChoiceFreeText:
-				choice = tapChoiceFreeText
-			default:
-				s.refuse(w, http.StatusBadRequest, c.Bead, fmt.Sprintf("this tap link is for option %s, not %s (this link was not spent)", c.Choice, formChoice))
-				return
-			}
-		}
-		if choice == tapChoiceFreeText && strings.TrimSpace(text) == "" {
-			s.refuse(w, http.StatusBadRequest, c.Bead, "free-text answer cannot be empty (this link was not spent)")
-			return
-		}
-		if choice != tapChoiceFreeText && strings.TrimSpace(text) == "" {
-			text = ""
-		}
+	choice, text, errMsg := validateTapAnswerInput(c, r.PostFormValue("choice"), r.PostFormValue("text"))
+	if errMsg != "" {
+		s.refuse(w, http.StatusBadRequest, c.Bead, errMsg)
+		return
 	}
 
 	// Under authoritative_v2, legacy HTML POST /tap/<token> must fail closed
@@ -1180,11 +1191,23 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 	}
 
 	// Re-apply live revocation at the side-effect boundary: a device,
-	// policy or secret revoked since this request authenticated (or since
-	// the confirm page was shown) spends nothing.
-	if reason, ok := s.recheckLiveTapDevice(ident.Device); !ok {
+	// policy, secret, or passkey revoked since this request authenticated
+	// spends nothing.
+	if reason, ok := s.recheckLiveTapIdentity(ident); !ok {
 		s.refuse(w, http.StatusForbidden, c.Bead, reason)
 		return
+	}
+
+	// Hard wall: every self-host approval POST requires a fresh target-bound
+	// WebAuthn assertion before spending any nonce or writing any state.
+	var approvedBy *tapPasskey
+	if ident.SelfHost {
+		target := buildTapApprovalTarget(c, choice, text)
+		pk, ok := s.verifySelfHostApprovalAssertion(w, r, ident, c.Bead, target)
+		if !ok {
+			return
+		}
+		approvedBy = &pk
 	}
 
 	s.mu.Lock()
@@ -1198,7 +1221,7 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 		s.refuse(w, http.StatusConflict, c.Bead, "this tap link was already used")
 		return
 	}
-	via := "tap (device " + ident.Device + ")"
+	via := formatTapVia(ident, approvedBy)
 	var msg string
 	if c.Kind == tapKindQuestion {
 		msg, err = answerNeedsMeTextVia(s.env, c.Bead, choice, text, c.Hash, via)
@@ -1220,21 +1243,28 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 var tapConfirmTmpl = template.Must(template.New("confirm").Parse(`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
 <title>Answer {{.Bead}}?</title>
-<style>body{font-family:system-ui;margin:1.2em;max-width:44rem}pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;border-radius:.5em}button{font-size:1.15em;padding:.75em 1.2em;width:100%;cursor:pointer}.nav{margin-top:1em;font-size:.95em}@media (prefers-color-scheme:dark){body{background:#111418;color:#e6edf3}pre{background:#1b2129;color:#e6edf3}a{color:#79c0ff}}</style>
+<style nonce="{{.CSPNonce}}">body{font-family:system-ui;margin:1.2em;max-width:44rem}pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;border-radius:.5em}button{font-size:1.15em;padding:.75em 1.2em;width:100%;cursor:pointer}.nav{margin-top:1em;font-size:.95em}.wa-note{font-size:.9em;color:#59636e;margin:.6em 0}.wa-status{font-size:.9em;margin:.5em 0;color:#59636e}.wa-status.err{color:#cf222e}@media (prefers-color-scheme:dark){body{background:#111418;color:#e6edf3}pre{background:#1b2129;color:#e6edf3}a{color:#79c0ff}.wa-note,.wa-status{color:#8b949e}.wa-status.err{color:#f85149}}</style>
 </head><body>
 <h1>{{.Bead}}: {{.Summary}}</h1>
 <pre>{{.Text}}</pre>
-<form method="post"><button type="submit">Answer {{.Number}}. {{.Option}}</button></form>
+<form method="post"{{if .SelfHost}} data-webauthn-approval="tap" data-webauthn-token="{{.Token}}" data-webauthn-choice="{{.Choice}}"{{end}}>
+{{if .SelfHost}}<input type="hidden" name="webauthn_challenge_id"><input type="hidden" name="webauthn_assertion">{{end}}
+<button type="submit">Answer {{.Number}}. {{.Option}}</button>
+</form>
+{{if .SelfHost}}<p class="wa-note">Self-host passkey gate: clicking confirm requires a fresh passkey verification bound to this exact prompt and choice.</p><div id="webauthn-status" class="wa-status" role="status" aria-live="polite"></div>{{end}}
 <p>You are answering as {{.Operator}} from {{.Device}}. Anything else: close this page.</p>
 <p class="nav"><a href="/desk">Back to Desk</a></p>
+{{if .SelfHost}}<script nonce="{{.CSPNonce}}">{{.WebAuthnJS}}</script>{{end}}
 </body></html>`))
 
 var tapQuestionConfirmTmpl = template.Must(template.New("question-confirm").Parse(`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
 <title>Answer {{.Bead}}?</title>
-<style>
+<style nonce="{{.CSPNonce}}">
 *{box-sizing:border-box}
 body{font-family:system-ui,-apple-system,sans-serif;margin:1.2em auto;max-width:44rem;padding:0 12px;line-height:1.45}
 pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;border-radius:.5em}
@@ -1245,11 +1275,14 @@ textarea{width:100%;font-family:inherit;font-size:1rem;padding:.65em;border:1px 
 button{font-size:1.05em;font-weight:600;padding:.75em 1.1em;width:100%;min-height:46px;border-radius:.55em;border:1px solid #c9d1d9;background:#f4f4f4;color:inherit;cursor:pointer;text-align:center}
 button.primary{background:#0969da;border-color:#0969da;color:#fff}
 .nav{margin-top:1em;font-size:.95em}
+.wa-note,.wa-status{font-size:.9em;color:#59636e;margin:.55em 0}
+.wa-status.err{color:#cf222e}
 @media (prefers-color-scheme:dark){
   body{background:#111418;color:#e6edf3}
   pre{background:#1b2129;color:#e6edf3}
   textarea{background:#0d1117;color:#e6edf3;border-color:#30363d}
-  .hint{color:#8b949e}
+  .hint,.wa-note,.wa-status{color:#8b949e}
+  .wa-status.err{color:#f85149}
   button{background:#21262d;border-color:#30363d;color:#e6edf3}
   button.primary{background:#1f6feb;border-color:#1f6feb;color:#fff}
   a{color:#79c0ff}
@@ -1258,7 +1291,8 @@ button.primary{background:#0969da;border-color:#0969da;color:#fff}
 </head><body>
 <h1>{{.Bead}}: {{.Summary}}</h1>
 <pre>{{.Text}}</pre>
-<form method="post">
+<form method="post"{{if .SelfHost}} data-webauthn-approval="tap" data-webauthn-token="{{.Token}}" data-webauthn-choice="{{.DefaultChoice}}"{{end}}>
+  {{if .SelfHost}}<input type="hidden" name="webauthn_challenge_id"><input type="hidden" name="webauthn_assertion">{{end}}
   {{if .FreeTextLink}}
     {{if gt (len .Options) 0}}
     <label for="tap-text">Free-text answer or note (optional when picking an option)</label>
@@ -1288,9 +1322,11 @@ button.primary{background:#0969da;border-color:#0969da;color:#fff}
     </div>
   {{end}}
 </form>
+{{if .SelfHost}}<p class="wa-note">Self-host passkey gate: submitting requires a fresh passkey verification bound to this exact question, choice, and text.</p><div id="webauthn-status" class="wa-status" role="status" aria-live="polite"></div>{{end}}
 <p>You are answering as {{.Operator}} from {{.Device}}. Anything else: close this page.</p>
 <p class="nav"><a href="/desk">Back to Desk</a></p>
-<script>(function(){var ta=document.getElementById('tap-text'),c=document.getElementById('tap-count');if(ta&&c){var max={{.MaxChars}};function u(){var n=Array.from(ta.value.replace(/\r\n/g,'\n')).length;c.textContent=n+' / '+max;}ta.addEventListener('input',u);u();}})();</script>
+<script nonce="{{.CSPNonce}}">(function(){var ta=document.getElementById('tap-text'),c=document.getElementById('tap-count');if(ta&&c){var max={{.MaxChars}};function u(){var n=Array.from(ta.value.replace(/\r\n/g,'\n')).length;c.textContent=n+' / '+max;}ta.addEventListener('input',u);u();}})();</script>
+{{if .SelfHost}}<script nonce="{{.CSPNonce}}">{{.WebAuthnJS}}</script>{{end}}
 </body></html>`))
 
 var tapPageTmpl = template.Must(template.New("page").Parse(`<!DOCTYPE html>
@@ -1318,6 +1354,13 @@ func tapBaseURL(cfg TapConfig) (string, error) {
 	ip, err := tapOwnIP()
 	if err != nil {
 		return "", err
+	}
+	if cfg.TLS {
+		domain, err := tapResolveTLSDomain(cfg)
+		if err != nil {
+			return "", err
+		}
+		return tapHTTPSBaseFor(domain, cfg.port()), nil
 	}
 	return tapBaseFor(ip, cfg.port()), nil
 }
@@ -1543,17 +1586,59 @@ func startTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv, log
 	if err != nil {
 		return nil, err
 	}
-	// Links name the MagicDNS host when there is one; the listener below
-	// binds the tailnet address only, either way.
-	s.base = tapBaseFor(ip, cfg.Tap.port())
-	s.boundIP = net.ParseIP(ip)
-	s.initLiveTapPolicy()
 	if logf != nil {
 		s.logf = logf
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(ip, strconv.Itoa(cfg.Tap.port())))
+	var (
+		certMgr    *tapCertManager
+		cancelCert context.CancelFunc
+	)
+	if cfg.Tap.TLS {
+		certMgr, err = newTapCertManager(cfg.Tap, s.logf)
+		if err != nil {
+			return nil, fmt.Errorf("tap tls: %w", err)
+		}
+		if err := certMgr.loadInitial(context.Background()); err != nil {
+			return nil, fmt.Errorf("tap tls: load certificate for %s: %w", certMgr.domain, err)
+		}
+		if rp := normalizeTapHostname(cfg.Tap.SelfHostWebAuthnRPID); rp != "" && !webAuthnRPIDMatchesHost(rp, certMgr.domain) {
+			return nil, fmt.Errorf("tap webauthn: self_host_webauthn_rp_id %q is not a valid domain suffix for %q", rp, certMgr.domain)
+		}
+		s.tlsEnabled = true
+		s.tlsDomain = certMgr.domain
+		s.certMgr = certMgr
+		s.base = tapHTTPSBaseFor(certMgr.domain, cfg.Tap.port())
+	} else {
+		// Links name the MagicDNS host when there is one; the listener below
+		// binds the tailnet address only, either way.
+		s.base = tapBaseFor(ip, cfg.Tap.port())
+	}
+	s.boundIP = net.ParseIP(ip)
+	s.initLiveTapPolicy()
+	rawLn, err := net.Listen("tcp", net.JoinHostPort(ip, strconv.Itoa(cfg.Tap.port())))
 	if err != nil {
 		return nil, err
+	}
+	// If port 0 was requested (e.g. in tests), reflect the actual bound port
+	// in s.base so browser Origin and WebAuthn origin checks match the live port.
+	if cfg.Tap.Port == 0 {
+		if tcpAddr, ok := rawLn.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 && tcpAddr.Port != cfg.Tap.port() {
+			if s.tlsEnabled {
+				s.base = tapHTTPSBaseFor(s.tlsDomain, tcpAddr.Port)
+			} else {
+				s.base = tapBaseFor(ip, tcpAddr.Port)
+			}
+		}
+	}
+	ln := rawLn
+	if certMgr != nil {
+		certCtx, cancel := context.WithCancel(context.Background())
+		cancelCert = cancel
+		certMgr.startBackground(certCtx)
+		ln = &tapListener{
+			Listener: tls.NewListener(rawLn, certMgr.tlsConfig()),
+			onClose:  cancelCert,
+		}
 	}
 	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -1561,7 +1646,11 @@ func startTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv, log
 			s.logf("tap: serve: %v", err)
 		}
 	}()
-	s.logf("tap: listening on http://%s (devices %s)", ln.Addr(), strings.Join(cfg.Tap.Devices, ", "))
+	scheme := "http"
+	if s.tlsEnabled {
+		scheme = "https"
+	}
+	s.logf("tap: listening on %s://%s (base %s, devices %s)", scheme, ln.Addr(), s.base, strings.Join(cfg.Tap.Devices, ", "))
 	return ln, nil
 }
 
@@ -1593,10 +1682,10 @@ func tapInboxURL(cfg Config) (string, error) {
 	return strings.TrimSuffix(u, "/desk") + "/inbox", nil
 }
 
-// tapCmd is `quartermaster tap links|url|serve`.
+// tapCmd is `quartermaster tap links|url|serve|passkey`.
 func tapCmd(cfg Config, env promptEnv, pos []string) error {
 	if len(pos) == 0 {
-		return errors.New("usage: quartermaster tap links <bead> | quartermaster tap url | quartermaster tap serve")
+		return errors.New("usage: quartermaster tap links <bead> | quartermaster tap url | quartermaster tap serve | quartermaster tap passkey <enroll|list|revoke>")
 	}
 	switch pos[0] {
 	case "links":
@@ -1634,7 +1723,9 @@ func tapCmd(cfg Config, env promptEnv, pos []string) error {
 		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 		<-sig // the ticker runs this itself when [tap] is on; serve is for a staged run
 		return nil
+	case "passkey":
+		return tapPasskeyCmd(cfg, pos[1:], os.Stdin, os.Stdout, os.Stderr)
 	default:
-		return fmt.Errorf("unknown tap command %q (links, url or serve)", pos[0])
+		return fmt.Errorf("unknown tap command %q (links, url, serve, or passkey)", pos[0])
 	}
 }

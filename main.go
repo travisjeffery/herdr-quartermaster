@@ -174,6 +174,8 @@ Usage:
                                                        is enabled and Tailscale resolves (fails closed otherwise)
   quartermaster tap serve                              run the tap endpoint in the foreground (the ticker
                                                        runs it too when [tap] is on)
+  quartermaster tap passkey enroll|list|revoke         enroll (interactive TTY), list, or revoke W3C WebAuthn
+                                                       passkeys for opt-in Tailscale HTTPS self-host /desk access
   quartermaster gate plan <file|-> [--expect op=N,...] print a pulumi preview --json or tofu show -json
                 [--target T]                           plan's class on target T (5/6/7 by [autonomy] prod/dev, 8
                                                        delete/replace in prod or stateful, 9 widespread or
@@ -393,6 +395,8 @@ func run(args []string) error {
 		return scheduleCmd(cfg, liveScheduleEnv(cfg, h.on(cfg.coordSocket())), rest, os.Stdout)
 	case "distill":
 		return distillCmd(cfg, liveDistillEnv(cfg), rest, os.Stdout)
+	case "tap":
+		return tapCmd(cfg, livePromptEnv(cfg, h.on(cfg.coordSocket())), rest)
 	case "coordinator":
 		if c, ok := lookupSubcommand(cmd, rest); ok { // cmdregistry.go
 			return runRegisteredCommand(cfg, h, cmd+" "+rest[0], c, rest[1:])
@@ -783,8 +787,6 @@ func run(args []string) error {
 			fmt.Println(msg)
 		}
 		return err
-	case "tap":
-		return tapCmd(cfg, livePromptEnv(cfg, h.on(cfg.coordSocket())), pos)
 	case "board":
 		return runBoardWithOpts(cfg, boardRunOpts{Queue: *queueFlag, Decision: *decisionFlag})
 	case "action":
