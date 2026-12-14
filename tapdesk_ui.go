@@ -22,6 +22,9 @@ var tapInboxEmbeddedCSS string
 //go:embed web/inbox/markdown.js
 var tapInboxEmbeddedMarkdownJS string
 
+//go:embed web/inbox/keybinds.js
+var tapInboxEmbeddedKeybindsJS string
+
 //go:embed web/inbox/desk.js
 var tapInboxEmbeddedJS string
 
@@ -53,7 +56,7 @@ func tapInboxInlineCSS() template.CSS {
 }
 
 func tapInboxInlineJS() template.JS {
-	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedJS + "\n" + tapWebAuthnEmbeddedJS)
+	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedKeybindsJS + "\n" + tapInboxEmbeddedJS + "\n" + tapWebAuthnEmbeddedJS)
 }
 
 func (s *tapServer) handleInboxManifest(w http.ResponseWriter, r *http.Request) {

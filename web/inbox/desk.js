@@ -7,6 +7,13 @@
   const TAB_KEY = 'qm_inbox_tab_v1';
   const AUTOREFRESH_KEY = 'qm_inbox_autorefresh';
   const MARKDOWN_KEY = 'qm_desk_markdown_v1';
+  const KEYBIND_MODE_KEY = 'qm_desk_keybind_mode_v1';
+  const COMPOSER_PLACEHOLDERS = Object.freeze({
+    standard: 'Message desk… (Cmd/Ctrl+Enter to send)',
+    emacs: 'Message desk… (Emacs keys · Cmd/Ctrl+Enter to send)',
+    vimInsert: 'Message desk… (Vim INSERT · Esc NORMAL · Cmd/Ctrl+Enter send)',
+    vimNormal: 'Vim NORMAL · i/a edit · J/K or Ctrl-U/D scroll · Cmd/Ctrl+Enter send',
+  });
 
   const storageGet = (store, key) => {
     try {
@@ -460,6 +467,105 @@
       draftMeta: document.getElementById('desk-draft-meta'),
     };
 
+    const kbApi = window.qmDeskKeybinds;
+    const initialKeybindMode =
+      kbApi && typeof kbApi.loadKeybindMode === 'function'
+        ? kbApi.loadKeybindMode(window.localStorage)
+        : 'standard';
+    const keybindEngine =
+      kbApi && typeof kbApi.createKeybindEngine === 'function'
+        ? kbApi.createKeybindEngine({
+            mode: initialKeybindMode,
+            initialValue: draft.text || '',
+          })
+        : null;
+
+    const ensureKeybindControls = () => {
+      let stdBtn = document.getElementById('desk-keybind-standard-btn');
+      let emacsBtn = document.getElementById('desk-keybind-emacs-btn');
+      let vimBtn = document.getElementById('desk-keybind-vim-btn');
+      if (!stdBtn && !emacsBtn && !vimBtn) {
+        const headActions = findFirstDescendantByClass(panel, 'desk-head-actions');
+        if (headActions) {
+          const seg = el('div', 'desk-seg desk-keybind-seg');
+          seg.id = 'desk-keybind-seg';
+          seg.setAttribute('role', 'group');
+          seg.setAttribute('aria-label', 'Editor keybindings');
+
+          const mkModeBtn = (id, modeKey, label, title) => {
+            const btn = el('button', 'desk-seg-btn', label);
+            btn.type = 'button';
+            btn.id = id;
+            btn.setAttribute('data-desk-keybind', modeKey);
+            btn.setAttribute('aria-pressed', 'false');
+            btn.setAttribute('title', title);
+            return btn;
+          };
+
+          stdBtn = mkModeBtn(
+            'desk-keybind-standard-btn',
+            'standard',
+            'Standard',
+            'Standard browser text editing',
+          );
+          emacsBtn = mkModeBtn(
+            'desk-keybind-emacs-btn',
+            'emacs',
+            'Emacs',
+            'Emacs composer keybindings (Ctrl-A/E/B/F/P/N/K/U/W/Y/D/H/T, Alt-B/F/D)',
+          );
+          vimBtn = mkModeBtn(
+            'desk-keybind-vim-btn',
+            'vim',
+            'Vim',
+            'Vim modal composer editing (Esc/Ctrl-[ for NORMAL, Cmd/Ctrl+Enter to send)',
+          );
+          seg.appendChild(stdBtn);
+          seg.appendChild(emacsBtn);
+          seg.appendChild(vimBtn);
+
+          if (
+            dom.rotateBtn &&
+            typeof headActions.insertBefore === 'function' &&
+            dom.rotateBtn.parentNode === headActions
+          ) {
+            headActions.insertBefore(seg, dom.rotateBtn);
+          } else {
+            headActions.appendChild(seg);
+          }
+        }
+      }
+
+      let vimBadge = document.getElementById('desk-vim-badge');
+      if (!vimBadge && dom.form) {
+        const composerStatus = findFirstDescendantByClass(dom.form, 'composer-status');
+        if (composerStatus) {
+          vimBadge = el('span', 'tag mono desk-vim-badge hidden', 'INSERT');
+          vimBadge.id = 'desk-vim-badge';
+          vimBadge.setAttribute('role', 'status');
+          vimBadge.setAttribute('aria-live', 'polite');
+          vimBadge.setAttribute('data-vim-mode', '');
+          if (
+            dom.statusText &&
+            typeof composerStatus.insertBefore === 'function' &&
+            dom.statusText.parentNode === composerStatus
+          ) {
+            composerStatus.insertBefore(vimBadge, dom.statusText);
+          } else {
+            composerStatus.appendChild(vimBadge);
+          }
+        }
+      }
+
+      return { stdBtn, emacsBtn, vimBtn, vimBadge };
+    };
+
+    const kbControls = ensureKeybindControls();
+    dom.keybindStdBtn = kbControls.stdBtn;
+    dom.keybindEmacsBtn = kbControls.emacsBtn;
+    dom.keybindVimBtn = kbControls.vimBtn;
+    dom.vimBadge = kbControls.vimBadge;
+
     const state = {
       alive: false,
       phase: 'none',
@@ -486,6 +592,7 @@
       liveAckedIds: Object.create(null),
       openThinking: Object.create(null),
       renderMarkdown: loadMarkdownPreference(),
+      keybindMode: initialKeybindMode,
       textBubbleRefs: [],
       sending: false,
       rotating: false,
@@ -499,6 +606,98 @@
     if (dom.input && draft.text) {
       dom.input.value = draft.text;
     }
+
+    const readComposerBuffer = () => {
+      if (!dom.input) return { value: '', selectionStart: 0, selectionEnd: 0 };
+      const value = String(dom.input.value ?? '');
+      const start =
+        typeof dom.input.selectionStart === 'number' ? dom.input.selectionStart : value.length;
+      const end = typeof dom.input.selectionEnd === 'number' ? dom.input.selectionEnd : start;
+      return { value, selectionStart: start, selectionEnd: end };
+    };
+
+    let lastKnownInputBuf = readComposerBuffer();
+
+    const setInputPlaceholder = (text) => {
+      if (!dom.input) return;
+      dom.input.placeholder = text;
+      dom.input.setAttribute('placeholder', text);
+    };
+
+    const syncKeybindControls = () => {
+      const kbState = keybindEngine
+        ? keybindEngine.getState()
+        : { mode: state.keybindMode, vimMode: 'insert', pending: '' };
+      state.keybindMode = kbState.mode;
+      const buttons = [
+        [dom.keybindStdBtn, 'standard'],
+        [dom.keybindEmacsBtn, 'emacs'],
+        [dom.keybindVimBtn, 'vim'],
+      ];
+      for (const [btn, modeKey] of buttons) {
+        if (!btn) continue;
+        const active = kbState.mode === modeKey;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      panel.setAttribute('data-keybind-mode', kbState.mode);
+      if (dom.form) {
+        dom.form.setAttribute('data-keybind-mode', kbState.mode);
+        dom.form.setAttribute('data-vim-mode', kbState.mode === 'vim' ? kbState.vimMode : '');
+      }
+      if (dom.vimBadge) {
+        if (kbState.mode === 'vim') {
+          const isNormal = kbState.vimMode === 'normal';
+          dom.vimBadge.className = isNormal
+            ? 'tag mono desk-vim-badge vim-normal'
+            : 'tag mono desk-vim-badge vim-insert';
+          dom.vimBadge.textContent = isNormal
+            ? kbState.pending
+              ? `NORMAL · ${kbState.pending}`
+              : 'NORMAL'
+            : 'INSERT';
+          dom.vimBadge.setAttribute('data-vim-mode', kbState.vimMode);
+          dom.vimBadge.setAttribute('data-vim-pending', kbState.pending || '');
+        } else {
+          dom.vimBadge.className = 'tag mono desk-vim-badge hidden';
+          dom.vimBadge.textContent = '';
+          dom.vimBadge.setAttribute('data-vim-mode', '');
+          dom.vimBadge.setAttribute('data-vim-pending', '');
+        }
+      }
+      if (dom.input) {
+        const isVimNormal = kbState.mode === 'vim' && kbState.vimMode === 'normal';
+        dom.input.classList.toggle('vim-normal', isVimNormal);
+        dom.input.setAttribute('data-keybind-mode', kbState.mode);
+        dom.input.setAttribute('data-vim-mode', kbState.mode === 'vim' ? kbState.vimMode : '');
+        if (kbState.mode === 'vim') {
+          setInputPlaceholder(
+            isVimNormal ? COMPOSER_PLACEHOLDERS.vimNormal : COMPOSER_PLACEHOLDERS.vimInsert,
+          );
+        } else if (kbState.mode === 'emacs') {
+          setInputPlaceholder(COMPOSER_PLACEHOLDERS.emacs);
+        } else {
+          setInputPlaceholder(COMPOSER_PLACEHOLDERS.standard);
+        }
+      }
+    };
+
+    const setKeybindMode = (rawMode) => {
+      const normalized =
+        kbApi && typeof kbApi.saveKeybindMode === 'function'
+          ? kbApi.saveKeybindMode(window.localStorage, rawMode)
+          : (() => {
+              const v =
+                typeof rawMode === 'string' && (rawMode === 'emacs' || rawMode === 'vim')
+                  ? rawMode
+                  : 'standard';
+              storageSet(window.localStorage, KEYBIND_MODE_KEY, v);
+              return v;
+            })();
+      state.keybindMode = normalized;
+      keybindEngine?.setMode(normalized, readComposerBuffer());
+      syncKeybindControls();
+    };
 
     const updateDraftMeta = () => {
       if (!dom.draftMeta) return;
@@ -542,6 +741,7 @@
 
     const syncControls = () => {
       syncFormatControls();
+      syncKeybindControls();
       const view = computeStatusView(state);
       if (dom.headerDot) dom.headerDot.className = view.dotClass;
       if (dom.headerPillState) dom.headerPillState.textContent = view.label;
@@ -615,7 +815,11 @@
         copyDraftBtn.type = 'button';
         copyDraftBtn.addEventListener('click', () => {
           if (!dom.input) return;
+          const prevBuf = readComposerBuffer();
           dom.input.value = rec.text;
+          const nextBuf = readComposerBuffer();
+          keybindEngine?.onExternalInput(nextBuf, prevBuf);
+          lastKnownInputBuf = nextBuf;
           draft.text = rec.text;
           draft.pendingInputId = '';
           draft.pendingText = '';
@@ -2105,9 +2309,11 @@
         if (dom.input.value === text) {
           dom.input.value = '';
           draft.text = '';
+          keybindEngine?.resetAfterSend();
         } else {
           draft.text = dom.input.value;
         }
+        lastKnownInputBuf = readComposerBuffer();
         saveDraftState(draft);
 
         if (res.body?.input) {
@@ -2236,8 +2442,72 @@
       });
     }
 
+    const applyComposerBuffer = (nextValue, selStart, selEnd, changed) => {
+      if (!dom.input) return;
+      if (changed) {
+        dom.input.value = nextValue;
+      }
+      if (typeof dom.input.setSelectionRange === 'function') {
+        try {
+          dom.input.setSelectionRange(selStart, selEnd);
+        } catch {
+          // Ignore selection errors on detached or unsupported inputs.
+        }
+      } else {
+        dom.input.selectionStart = selStart;
+        dom.input.selectionEnd = selEnd;
+      }
+      if (changed) {
+        draft.text = dom.input.value;
+        if (draft.pendingInputId && dom.input.value !== draft.pendingText) {
+          draft.pendingInputId = '';
+          draft.pendingText = '';
+        }
+        saveDraftState(draft);
+        syncControls();
+      } else {
+        syncKeybindControls();
+      }
+    };
+
+    const scrollTimelineBy = (spec) => {
+      if (!dom.timeline || !spec) return;
+      const count = Math.max(1, Number(spec.count) || 1);
+      const step =
+        spec.amount === 'half-page'
+          ? Math.max(120, Math.floor((dom.timeline.clientHeight || 300) * 0.5))
+          : 72;
+      const delta = (spec.direction === 'up' ? -1 : 1) * step * count;
+      const maxScroll = Math.max(
+        0,
+        (dom.timeline.scrollHeight || 0) - (dom.timeline.clientHeight || 0),
+      );
+      const nextTop = Math.max(0, Math.min(maxScroll, (dom.timeline.scrollTop || 0) + delta));
+      state.suppressScrollSync = true;
+      dom.timeline.scrollTop = nextTop;
+      state.stickToBottom = isNearBottom();
+      if (state.stickToBottom) {
+        dom.jumpBtn?.classList.add('hidden');
+      } else if (maxScroll > 0) {
+        dom.jumpBtn?.classList.remove('hidden');
+      }
+      state.suppressScrollSync = false;
+    };
+
     if (dom.input) {
+      dom.input.addEventListener('compositionstart', () => {
+        keybindEngine?.setComposing(true);
+      });
+      dom.input.addEventListener('compositionend', () => {
+        keybindEngine?.setComposing(false);
+      });
+      dom.input.addEventListener('paste', () => {
+        keybindEngine?.onBeforePaste(readComposerBuffer());
+      });
       dom.input.addEventListener('input', () => {
+        const nextBuf = readComposerBuffer();
+        keybindEngine?.onExternalInput(nextBuf, lastKnownInputBuf);
+        lastKnownInputBuf = nextBuf;
         draft.text = dom.input.value;
         if (draft.pendingInputId && dom.input.value !== draft.pendingText) {
           draft.pendingInputId = '';
@@ -2247,10 +2517,41 @@
         syncControls();
       });
       dom.input.addEventListener('keydown', (ev) => {
-        if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
-          ev.preventDefault();
-          submitMessage();
+        if (!keybindEngine) {
+          if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key === 'Enter') {
+            ev.preventDefault();
+            submitMessage();
+          }
+          return;
         }
+        const curBuf = readComposerBuffer();
+        const res = keybindEngine.handleKeyDown(curBuf, ev);
+        if (res.preventDefault && typeof ev.preventDefault === 'function') {
+          ev.preventDefault();
+        }
+        if (!res.handled) {
+          syncKeybindControls();
+          return;
+        }
+        if (res.action === 'send') {
+          syncKeybindControls();
+          submitMessage();
+          return;
+        }
+        if (res.action === 'scroll') {
+          scrollTimelineBy(res.scroll);
+          syncKeybindControls();
+          return;
+        }
+        if (
+          (res.action === 'edit' || res.action === 'move' || res.action === 'mode') &&
+          typeof res.value === 'string'
+        ) {
+          applyComposerBuffer(res.value, res.selectionStart, res.selectionEnd, res.changed);
+          lastKnownInputBuf = readComposerBuffer();
+          return;
+        }
+        syncKeybindControls();
       });
     }
 
@@ -2260,6 +2561,9 @@
     });
     dom.formatMdBtn?.addEventListener('click', () => setMarkdownMode(true));
     dom.formatRawBtn?.addEventListener('click', () => setMarkdownMode(false));
+    dom.keybindStdBtn?.addEventListener('click', () => setKeybindMode('standard'));
+    dom.keybindEmacsBtn?.addEventListener('click', () => setKeybindMode('emacs'));
+    dom.keybindVimBtn?.addEventListener('click', () => setKeybindMode('vim'));
     dom.rotateBtn?.addEventListener('click', rotateContext);
     dom.reconnectBtn?.addEventListener('click', () => {
       setComposerNotice('Refreshing desk snapshot…', '');
