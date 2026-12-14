@@ -12,8 +12,9 @@ import (
 	"time"
 )
 
-// Embedded Web UI and PWA assets served on the Tailnet-authenticated /inbox
-// server with zero external CDN, font, script, or stylesheet dependencies.
+// Embedded Web UI and PWA assets served on the Tailnet-authenticated /desk
+// server (with backwards-compatible /inbox/* asset aliases) and zero external
+// CDN, font, script, or stylesheet dependencies.
 
 //go:embed web/inbox/inbox.css
 var tapInboxEmbeddedCSS string
@@ -39,7 +40,7 @@ func newTapCSPNonce() string {
 }
 
 // tapInboxMetaCSP builds the strict document Content-Security-Policy embedded
-// in /inbox HTML <head>. Framing denial (frame-ancestors 'none' and
+// in /desk HTML <head>. Framing denial (frame-ancestors 'none' and
 // X-Frame-Options: DENY) is enforced via the HTTP response headers from
 // tapDenyFraming.
 func tapInboxMetaCSP(nonce string) string {

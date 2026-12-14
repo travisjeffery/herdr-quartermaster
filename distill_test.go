@@ -1110,9 +1110,9 @@ func TestTapInboxDistillApproveDismissAndGuards(t *testing.T) {
 		t.Fatalf("inbox proposals = %d (count=%d), want 3", len(snap.Proposals), snap.Counts.Proposals)
 	}
 
-	htmlRec := inboxRequest(s, http.MethodGet, "/inbox", "", tapPhoneAddr)
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK || !strings.Contains(htmlRec.Body.String(), allowProp.ID) || !strings.Contains(htmlRec.Body.String(), "operator-only") {
-		t.Fatalf("GET /inbox missing proposal rendering (code=%d)", htmlRec.Code)
+		t.Fatalf("GET /desk missing proposal rendering (code=%d)", htmlRec.Code)
 	}
 
 	// 3. GET confirm page for verifier_allow NEVER mutates config.toml or proposal status.

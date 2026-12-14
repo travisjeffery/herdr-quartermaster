@@ -25,10 +25,11 @@ import (
 	"unicode/utf8"
 )
 
-// Tailnet Web Inbox: a bookmarkable, mobile-first web view (/inbox) and JSON
-// snapshot (/inbox.json) served on Quartermaster's existing Tailscale-bound
-// tap server (tap.go). Every route enforces the exact same fail-closed auth
-// guard (tailnet IP + `tailscale whois` + [tap] devices allowlist), GET never
+// Tailnet Desk Web UI: a bookmarkable, mobile-first web view (/desk, with
+// authenticated /inbox -> /desk redirects) and JSON snapshot (/desk.json and
+// legacy /inbox.json) served on Quartermaster's existing Tailscale-bound tap
+// server (tap.go). Every route enforces the exact same fail-closed auth guard
+// (tailnet IP + `tailscale whois` + [tap] devices allowlist), GET never
 // mutates state, and every actionable tap/approval routes through confirm+POST
 // with signed one-time nonces.
 
@@ -39,8 +40,8 @@ const (
 	planPostMaxBytes   = 16 * 1024
 )
 
-// tapInboxEnv supplies the read-only live sources rendered on /inbox and
-// /inbox.json. Tests replace it with deterministic fakes.
+// tapInboxEnv supplies the read-only live sources rendered on /desk,
+// /desk.json, and /inbox.json. Tests replace it with deterministic fakes.
 type tapInboxEnv struct {
 	active                    func() ([]Bead, error)
 	nonClosed                 func() ([]Bead, error)
@@ -425,7 +426,7 @@ func parseDistillTapToken(secret []byte, token string, now time.Time) (distillTa
 	return c, nil
 }
 
-// View/JSON models for GET /inbox and GET /inbox.json.
+// View/JSON models for GET /desk, GET /desk.json, and legacy GET /inbox.json.
 
 type inboxSnapshot struct {
 	Version         int                    `json:"version"`
@@ -644,8 +645,23 @@ func (s *tapServer) linkURL(path string) string {
 	return path
 }
 
+func (s *tapServer) redirectToDesk(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireDeskAuth(w, r, false); !ok {
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		s.refuse(w, http.StatusMethodNotAllowed, "", "only GET is allowed here")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+	http.Redirect(w, r, "/desk", http.StatusFound)
+}
+
 func (s *tapServer) handleRoot(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAuth(w, r, "", false); !ok {
+	if _, ok := s.requireDeskAuth(w, r, false); !ok {
 		return
 	}
 	if r.URL.Path != "/" {
@@ -653,24 +669,41 @@ func (s *tapServer) handleRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
 		s.refuse(w, http.StatusMethodNotAllowed, "", "only GET is allowed here")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, "/inbox", http.StatusFound)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+	http.Redirect(w, r, "/desk", http.StatusFound)
 }
 
-func (s *tapServer) handleInbox(w http.ResponseWriter, r *http.Request) {
-	ident, ok := s.requireAuth(w, r, "", false)
+func (s *tapServer) handleInboxRedirect(w http.ResponseWriter, r *http.Request) {
+	s.redirectToDesk(w, r)
+}
+
+func (s *tapServer) handleInboxSubpath(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/inbox/" {
+		s.redirectToDesk(w, r)
+		return
+	}
+	if _, ok := s.requireDeskAuth(w, r, false); !ok {
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+	tapPage(w, http.StatusNotFound, "Nothing here", "No page exists at this path.")
+}
+
+func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
+	ident, ok := s.requireDeskAuth(w, r, false)
 	if !ok {
 		return
 	}
-	if host, isWorker := s.deskWorkerHost(ident); isWorker {
-		s.refuse(w, http.StatusForbidden, "", fmt.Sprintf("device %s is worker host %q's tailnet node and is not allowed", sanitizeDesktopLine(ident.Device, 64), host))
-		return
-	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		s.refuse(w, http.StatusMethodNotAllowed, "", "inbox is read-only (GET only)")
+		w.Header().Set("Allow", "GET, HEAD")
+		s.refuse(w, http.StatusMethodNotAllowed, "", "desk is read-only (GET only)")
 		return
 	}
 	snap := s.buildInbox(r.Context(), ident, s.now())
@@ -685,28 +718,28 @@ func (s *tapServer) handleInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	var buf bytes.Buffer
 	if err := tapInboxTmpl.Execute(&buf, snap); err != nil {
-		s.logf("tap: render inbox: %v", err)
-		tapPage(w, http.StatusInternalServerError, "Inbox error", "Could not render the inbox page.")
+		s.logf("tap: render desk: %v", err)
+		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
-	_, _ = w.Write(buf.Bytes())
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(buf.Bytes())
+	}
 }
 
 func (s *tapServer) handleInboxJSON(w http.ResponseWriter, r *http.Request) {
-	ident, ok := s.requireAuth(w, r, "", true)
+	ident, ok := s.requireDeskAuth(w, r, true)
 	if !ok {
 		return
 	}
-	if host, isWorker := s.deskWorkerHost(ident); isWorker {
-		s.refuseJSON(w, http.StatusForbidden, "", fmt.Sprintf("device %s is worker host %q's tailnet node and is not allowed", sanitizeDesktopLine(ident.Device, 64), host))
-		return
-	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "inbox.json is read-only (GET only)")
+		w.Header().Set("Allow", "GET, HEAD")
+		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "snapshot JSON is read-only (GET only)")
 		return
 	}
 	snap := s.buildInbox(r.Context(), ident, s.now())
@@ -714,23 +747,32 @@ func (s *tapServer) handleInboxJSON(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(&buf)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(snap); err != nil {
-		s.logf("tap: encode inbox.json: %v", err)
-		s.refuseJSON(w, http.StatusInternalServerError, "", "could not encode inbox JSON")
+		s.logf("tap: encode desk.json: %v", err)
+		s.refuseJSON(w, http.StatusInternalServerError, "", "could not encode snapshot JSON")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
-	_, _ = w.Write(buf.Bytes())
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(buf.Bytes())
+	}
 }
 
 func (s *tapServer) handleInboxPlan(w http.ResponseWriter, r *http.Request) {
-	ident, ok := s.requireAuth(w, r, "", false)
+	ident, ok := s.requireDeskAuth(w, r, false)
 	if !ok {
 		return
 	}
-	ref := strings.TrimPrefix(r.URL.Path, "/inbox/plan/")
+	var ref string
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/desk/plan/"):
+		ref = strings.TrimPrefix(r.URL.Path, "/desk/plan/")
+	case strings.HasPrefix(r.URL.Path, "/inbox/plan/"):
+		ref = strings.TrimPrefix(r.URL.Path, "/inbox/plan/")
+	}
 	if ref == "" || strings.Contains(ref, "/") {
 		s.refuse(w, http.StatusNotFound, "", "plan digest is missing")
 		return
@@ -925,7 +967,7 @@ func (s *tapServer) distillEnvForTap() distillEnv {
 }
 
 func (s *tapServer) handleInboxDistill(w http.ResponseWriter, r *http.Request) {
-	ident, ok := s.requireAuth(w, r, "", false)
+	ident, ok := s.requireDeskAuth(w, r, false)
 	if !ok {
 		return
 	}
@@ -933,7 +975,13 @@ func (s *tapServer) handleInboxDistill(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, http.StatusForbidden, "", "distill is disabled in config.toml")
 		return
 	}
-	rest := strings.TrimPrefix(r.URL.Path, "/inbox/distill/")
+	var rest string
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/desk/distill/"):
+		rest = strings.TrimPrefix(r.URL.Path, "/desk/distill/")
+	case strings.HasPrefix(r.URL.Path, "/inbox/distill/"):
+		rest = strings.TrimPrefix(r.URL.Path, "/inbox/distill/")
+	}
 	parts := strings.Split(rest, "/")
 	if len(parts) != 2 || !distillIDRE.MatchString(parts[0]) || (parts[1] != "approve" && parts[1] != "dismiss") {
 		s.refuse(w, http.StatusNotFound, "", "invalid proposal action path")
@@ -1141,8 +1189,8 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 }
 
 func (s *tapServer) buildDistillInboxItem(p DistillProposal) inboxDistillProposal {
-	approvePath := "/inbox/distill/" + p.ID + "/approve"
-	dismissPath := "/inbox/distill/" + p.ID + "/dismiss"
+	approvePath := "/desk/distill/" + p.ID + "/approve"
+	dismissPath := "/desk/distill/" + p.ID + "/dismiss"
 	return inboxDistillProposal{
 		ID:            p.ID,
 		Kind:          p.Kind,
@@ -1812,7 +1860,7 @@ func (s *tapServer) describePlan(p Plan, digest string, events []planEvent, b Be
 	if b.Title != "" || b.Status != "" {
 		level = s.fullCfg.beadMark(b)
 	}
-	approvePath := "/inbox/plan/" + digest
+	approvePath := "/desk/plan/" + digest
 	return inboxPlan{
 		Bead:        p.Bead,
 		Title:       b.Title,
@@ -2426,10 +2474,10 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
 <meta name="apple-mobile-web-app-title" content="Quartermaster">
 <meta name="theme-color" content="#f6f8fa" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
-<link rel="manifest" href="/inbox/manifest.webmanifest">
-<link rel="icon" type="image/svg+xml" href="/inbox/icon.svg">
-<link rel="apple-touch-icon" href="/inbox/icon.svg">
-<title>Quartermaster Inbox{{if gt .Counts.Total 0}} ({{.Counts.Total}}){{end}}</title>
+<link rel="manifest" href="/desk/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/desk/icon.svg">
+<link rel="apple-touch-icon" href="/desk/icon.svg">
+<title>Quartermaster Desk{{if gt .Counts.Total 0}} ({{.Counts.Total}}){{end}}</title>
 <style nonce="{{.CSPNonce}}">{{.InlineCSS}}</style>
 </head>
 <body>
@@ -2438,7 +2486,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
     <div class="top">
       <div class="brand">
         <span id="qm-desk-dot" class="brand-dot{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}} warn{{else if .Desk.Busy}} busy{{else}} live{{end}}{{end}}"></span>
-        <h1>Quartermaster Inbox</h1>
+        <h1>Quartermaster Desk</h1>
       </div>
       <div class="controls">
         <div class="layout-seg" role="group" aria-label="Workspace layout">
@@ -2446,7 +2494,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
           <button type="button" class="layout-btn" data-layout-mode="chat" aria-pressed="false">Chat</button>
           <button type="button" class="layout-btn" data-layout-mode="inbox" aria-pressed="false">Inbox</button>
         </div>
-        <a class="btn" href="/inbox">Refresh</a>
+        <a class="btn" href="/desk">Refresh</a>
         <label class="toggle"><input type="checkbox" id="qm-autorefresh"> Auto (30s)</label>
       </div>
     </div>
@@ -2965,7 +3013,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
 
 <footer class="app-footer">
   <span>Viewing as {{.Viewer.As}} from {{.Viewer.Device}}</span>
-  <span>Updated {{fmtStamp .GeneratedAt}} · <a href="/inbox.json">JSON</a></span>
+  <span>Updated {{fmtStamp .GeneratedAt}} · <a href="/desk.json">JSON</a></span>
 </footer>
 
 <nav class="mobile-tabs" role="tablist" aria-label="Primary views">
@@ -3023,12 +3071,12 @@ button{font-size:1.1em;font-weight:700;padding:.8em 1.2em;width:100%;border-radi
   {{end}}
 </div>
 {{end}}
-<form method="post" action="/inbox/plan/{{.Plan.Digest}}">
+<form method="post" action="/desk/plan/{{.Plan.Digest}}">
   <input type="hidden" name="token" value="{{.Token}}">
   <button type="submit">Approve plan {{.Plan.ShortDigest}} as {{.Operator}} (1h)</button>
 </form>
 <p>You are approving as {{.Operator}} from {{.Device}} (confirmation token expires {{fmtTime .Expires}}). Anything else: close this page.</p>
-<p><a href="/inbox">Back to Inbox</a></p>
+<p><a href="/desk">Back to Desk</a></p>
 </body>
 </html>`))
 
@@ -3048,7 +3096,7 @@ pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;b
 <h1>Plan {{.Short}} approved</h1>
 <pre>{{.Message}}</pre>
 <p>Approved as {{.Operator}} from {{.Device}}.</p>
-<p><a href="/inbox">Back to Inbox</a></p>
+<p><a href="/desk">Back to Desk</a></p>
 </body>
 </html>`))
 
@@ -3098,7 +3146,7 @@ button.secondary{background:#59636e}
 <p><strong>Evidence:</strong></p>
 <pre>{{joinLines .Proposal.Evidence}}</pre>
 {{end}}
-<form method="post" action="/inbox/distill/{{.Proposal.ID}}/{{.Action}}">
+<form method="post" action="/desk/distill/{{.Proposal.ID}}/{{.Action}}">
   <input type="hidden" name="token" value="{{.Token}}">
   {{if eq .Action "dismiss"}}
   <p><label for="dismiss-reason"><strong>Optional reason</strong> (max {{.MaxReason}} chars):</label><br>
@@ -3111,7 +3159,7 @@ button.secondary{background:#59636e}
   {{end}}
 </form>
 <p>You are acting as {{.Operator}} from {{.Device}} (one-time confirmation token expires {{fmtTime .Expires}}). Anything else: close this page.</p>
-<p><a href="/inbox">Back to Inbox</a></p>
+<p><a href="/desk">Back to Desk</a></p>
 </body>
 </html>`))
 
@@ -3131,6 +3179,6 @@ pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;b
 <h1>{{.Title}}</h1>
 <pre>{{.Message}}</pre>
 <p>Recorded as {{.Operator}} from {{.Device}}.</p>
-<p><a href="/inbox">Back to Inbox</a></p>
+<p><a href="/desk">Back to Desk</a></p>
 </body>
 </html>`))

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -591,10 +592,10 @@ func TestTapDeskGracefulOfflineDegradation(t *testing.T) {
 		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
 	}
 
-	// 1. GET /inbox renders offline chat notice cleanly while Needs You cards & Fleet continue working.
-	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	// 1. GET /desk renders offline chat notice cleanly while Needs You cards & Fleet continue working.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox while daemon offline = %d", htmlRec.Code)
+		t.Fatalf("GET /desk while daemon offline = %d", htmlRec.Code)
 	}
 	html := htmlRec.Body.String()
 	for _, want := range []string{
@@ -605,14 +606,14 @@ func TestTapDeskGracefulOfflineDegradation(t *testing.T) {
 		"Build feature",
 	} {
 		if !strings.Contains(html, want) {
-			t.Errorf("offline /inbox HTML missing %q", want)
+			t.Errorf("offline /desk HTML missing %q", want)
 		}
 	}
 
-	// 2. GET /inbox.json reports desk.alive=false with zero warnings and intact queues/fleet.
-	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	// 2. GET /desk.json (and legacy /inbox.json) reports desk.alive=false with zero warnings and intact queues/fleet.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, tapPhoneAddr)
 	if jsonRec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox.json = %d", jsonRec.Code)
+		t.Fatalf("GET /desk.json = %d", jsonRec.Code)
 	}
 	var snap inboxSnapshot
 	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
@@ -628,20 +629,26 @@ func TestTapDeskGracefulOfflineDegradation(t *testing.T) {
 		t.Fatalf("queues/fleet degraded when daemon offline: counts=%+v fleet=%d", snap.Counts, len(snap.Fleet))
 	}
 
-	// 3. GET /inbox/desk/snapshot and /inbox/desk/status degrade cleanly to 200 read-only offline responses.
-	for _, path := range []string{"/inbox/desk/snapshot", "/inbox/desk/status"} {
+	// 3. GET /desk/snapshot, /desk/status (and legacy /inbox/desk/*) degrade cleanly to 200 read-only offline responses.
+	for _, path := range []string{"/desk/snapshot", "/desk/status", "/inbox/desk/snapshot", "/inbox/desk/status"} {
 		rec := doDeskReq(s, http.MethodGet, tapGuardName+path, nil, nil, tapPhoneAddr)
 		if rec.Code != http.StatusOK {
 			t.Errorf("GET %s offline = %d %q, want 200", path, rec.Code, rec.Body.String())
 		}
 	}
 
-	// 4. SSE stream and state-changing POSTs return 503 unavailable cleanly.
-	sseRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/desk/events", nil, nil, tapPhoneAddr)
-	if sseRec.Code != http.StatusServiceUnavailable {
-		t.Errorf("GET /inbox/desk/events offline = %d, want 503", sseRec.Code)
+	// 4. SSE stream and state-changing POSTs return 503 unavailable cleanly on both /desk/* and /inbox/desk/*.
+	for _, evPath := range []string{"/desk/events", "/inbox/desk/events"} {
+		sseRec := doDeskReq(s, http.MethodGet, tapGuardName+evPath, nil, nil, tapPhoneAddr)
+		if sseRec.Code != http.StatusServiceUnavailable {
+			t.Errorf("GET %s offline = %d, want 503", evPath, sseRec.Code)
+		}
 	}
 	for path, payload := range map[string]any{
+		"/desk/messages":        DeskSubmitInput{InputID: "web-off-1", Text: "hello"},
+		"/desk/rotate":          map[string]any{"fresh": true},
+		"/desk/ack":             map[string]any{"ids": []string{"dlg-111111111111"}},
+		"/desk/reconcile":       map[string]any{"input_id": "web-off-1", "decision": "acknowledged"},
 		"/inbox/desk/messages":  DeskSubmitInput{InputID: "web-off-1", Text: "hello"},
 		"/inbox/desk/rotate":    map[string]any{"fresh": true},
 		"/inbox/desk/ack":       map[string]any{"ids": []string{"dlg-111111111111"}},
@@ -723,33 +730,38 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
 	}
 
-	// 1. PWA manifest and icon.
-	manRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/manifest.webmanifest", nil, nil, tapPhoneAddr)
-	if manRec.Code != http.StatusOK {
-		t.Fatalf("GET manifest = %d", manRec.Code)
-	}
-	var manifest struct {
-		Name     string `json:"name"`
-		StartURL string `json:"start_url"`
-		Display  string `json:"display"`
-		Icons    []struct {
-			Src string `json:"src"`
-		} `json:"icons"`
-	}
-	if err := json.Unmarshal(manRec.Body.Bytes(), &manifest); err != nil {
-		t.Fatalf("invalid manifest JSON: %v", err)
-	}
-	if manifest.StartURL != "/inbox" || manifest.Display != "standalone" || len(manifest.Icons) == 0 || manifest.Icons[0].Src != "/inbox/icon.svg" {
-		t.Fatalf("unexpected manifest: %+v", manifest)
-	}
-
-	iconRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/icon.svg", nil, nil, tapPhoneAddr)
-	if iconRec.Code != http.StatusOK || !strings.Contains(iconRec.Body.String(), "<svg") {
-		t.Fatalf("GET icon = %d %q", iconRec.Code, iconRec.Body.String())
+	// 1. PWA manifest and icon (primary /desk/* and legacy /inbox/* aliases).
+	for _, manPath := range []string{"/desk/manifest.webmanifest", "/inbox/manifest.webmanifest"} {
+		manRec := doDeskReq(s, http.MethodGet, tapGuardName+manPath, nil, nil, tapPhoneAddr)
+		if manRec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", manPath, manRec.Code)
+		}
+		var manifest struct {
+			Name     string `json:"name"`
+			StartURL string `json:"start_url"`
+			Scope    string `json:"scope"`
+			Display  string `json:"display"`
+			Icons    []struct {
+				Src string `json:"src"`
+			} `json:"icons"`
+		}
+		if err := json.Unmarshal(manRec.Body.Bytes(), &manifest); err != nil {
+			t.Fatalf("invalid manifest JSON at %s: %v", manPath, err)
+		}
+		if manifest.StartURL != "/desk" || manifest.Scope != "/desk" || manifest.Display != "standalone" || len(manifest.Icons) == 0 || manifest.Icons[0].Src != "/desk/icon.svg" {
+			t.Fatalf("unexpected manifest at %s: %+v", manPath, manifest)
+		}
 	}
 
-	// 2. Unified /inbox.json delegations & fleet visibility.
-	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	for _, iconPath := range []string{"/desk/icon.svg", "/inbox/icon.svg"} {
+		iconRec := doDeskReq(s, http.MethodGet, tapGuardName+iconPath, nil, nil, tapPhoneAddr)
+		if iconRec.Code != http.StatusOK || !strings.Contains(iconRec.Body.String(), "<svg") {
+			t.Fatalf("GET %s = %d %q", iconPath, iconRec.Code, iconRec.Body.String())
+		}
+	}
+
+	// 2. Unified /desk.json delegations & fleet visibility.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, tapPhoneAddr)
 	var snap inboxSnapshot
 	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
@@ -761,16 +773,20 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		t.Fatalf("fleet counts = %+v", snap.FleetCounts)
 	}
 
-	// 3. Unified /inbox HTML responsive layout, PWA tags, desk chat controls, delegations, and fleet.
-	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	// 3. Unified /desk HTML responsive layout, PWA tags, desk chat controls, delegations, and fleet.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox = %d", htmlRec.Code)
+		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
 	html := htmlRec.Body.String()
 	for _, want := range []string{
 		`viewport-fit=cover`,
-		`rel="manifest" href="/inbox/manifest.webmanifest"`,
-		`href="/inbox/icon.svg"`,
+		`rel="manifest" href="/desk/manifest.webmanifest"`,
+		`href="/desk/icon.svg"`,
+		`<title>Quartermaster Desk</title>`,
+		`<h1>Quartermaster Desk</h1>`,
+		`href="/desk">Refresh</a>`,
+		`href="/desk.json">JSON</a>`,
 		`apple-mobile-web-app-capable`,
 		`data-tab-target="desk"`,
 		`data-tab-target="inbox"`,
@@ -798,13 +814,13 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		"qmDeskMarkdown",
 		"Last-Event-ID",
 		"reset_required",
-		"/inbox/desk/messages",
-		"/inbox/desk/rotate",
-		"/inbox/desk/ack",
-		"/inbox/desk/reconcile",
+		"/desk/messages",
+		"/desk/rotate",
+		"/desk/ack",
+		"/desk/reconcile",
 	} {
 		if !strings.Contains(html, want) {
-			t.Errorf("GET /inbox HTML missing %q", want)
+			t.Errorf("GET /desk HTML missing %q", want)
 		}
 	}
 }
@@ -984,7 +1000,7 @@ let deferredSubmitResolve = null;
 let lastSubmittedBody = null;
 
 const mockFetch = async (url, opts = {}) => {
-  if (url.startsWith('/inbox/desk/snapshot')) {
+  if (url.startsWith('/desk/snapshot')) {
     // Snapshot with historical crashed turn (no turn_end), stale session_id, historical handoff_refs,
     // and authoritative live idle status with fresh session_id and empty live handoff_refs.
     return {
@@ -1016,16 +1032,16 @@ const mockFetch = async (url, opts = {}) => {
       }
     };
   }
-  if (url.startsWith('/inbox/desk/events')) {
+  if (url.startsWith('/desk/events')) {
     return { status: 200, ok: true, body: liveStream.body };
   }
-  if (url === '/inbox/desk/messages') {
+  if (url === '/desk/messages') {
     lastSubmittedBody = JSON.parse(opts.body);
     return new Promise((resolve) => {
       deferredSubmitResolve = resolve;
     });
   }
-  if (url === '/inbox/desk/rotate') {
+  if (url === '/desk/rotate') {
     return {
       status: 200, ok: true,
       async text() {
@@ -1488,9 +1504,9 @@ func TestTapDeskHandoffStripSSRAndDaemonPromptIntact(t *testing.T) {
 		t.Fatalf("expected 0 HandoffResults with only decision_needed events, got %+v", onlyDecSnap.HandoffResults)
 	}
 
-	onlyDecHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	onlyDecHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	if onlyDecHTMLRec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox = %d", onlyDecHTMLRec.Code)
+		t.Fatalf("GET /desk = %d", onlyDecHTMLRec.Code)
 	}
 	onlyDecStrip := parseDeskHandoffStripNode(t, onlyDecHTMLRec.Body.String())
 	if !onlyDecStrip.hasClass("hidden") {
@@ -1590,7 +1606,7 @@ func TestTapDeskHandoffStripSSRAndDaemonPromptIntact(t *testing.T) {
 		t.Fatalf("unexpected second HandoffResult: %+v", mixedSnap.HandoffResults[1])
 	}
 
-	mixedHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	mixedHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	mixedStrip := parseDeskHandoffStripNode(t, mixedHTMLRec.Body.String())
 	if mixedStrip.hasClass("hidden") {
 		t.Fatalf("expected #desk-handoff-strip visible with 2 actionable delegation results")
@@ -1645,7 +1661,7 @@ func TestTapDeskHandoffStripSSRAndDaemonPromptIntact(t *testing.T) {
 	if rec, reply := postDeskJSON(t, s, "/inbox/desk/ack", map[string]any{"ids": []string{dDone.ID, dFail.ID}}); rec.Code != http.StatusOK || !reply.OK {
 		t.Fatalf("POST /inbox/desk/ack = %d %+v", rec.Code, reply)
 	}
-	afterAckHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	afterAckHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	afterAckStrip := parseDeskHandoffStripNode(t, afterAckHTMLRec.Body.String())
 	if !afterAckStrip.hasClass("hidden") || len(afterAckStrip.findByClass("handoff-row")) != 0 {
 		t.Fatalf("expected #desk-handoff-strip hidden with 0 rows after acking all results, classes=%v rows=%d",
@@ -1835,16 +1851,16 @@ function bootDeskEnv({ snapshot, inboxJSON, seedDOM }) {
   let inboxFetches = 0;
 
   const mockFetch = async (url, opts = {}) => {
-    if (url.startsWith('/inbox/desk/snapshot')) {
+    if (url.startsWith('/desk/snapshot')) {
       return {
         status: 200, ok: true,
         async text() { return JSON.stringify({ ok: true, snapshot }); }
       };
     }
-    if (url.startsWith('/inbox/desk/events')) {
+    if (url.startsWith('/desk/events')) {
       return { status: 200, ok: true, body: liveStream.body };
     }
-    if (url === '/inbox.json') {
+    if (url === '/desk.json') {
       inboxFetches += 1;
       const body = typeof inboxJSON === 'function' ? inboxJSON() : (inboxJSON || { version: 1, delegations: [], handoff_results: [] });
       return {
@@ -1852,7 +1868,7 @@ function bootDeskEnv({ snapshot, inboxJSON, seedDOM }) {
         async text() { return JSON.stringify(body); }
       };
     }
-    if (url === '/inbox/desk/ack') {
+    if (url === '/desk/ack') {
       const parsed = JSON.parse(opts.body);
       ackCalls.push(parsed.ids);
       return {
@@ -2360,10 +2376,10 @@ func TestTapDeskVisibilitySSRAndJSON(t *testing.T) {
 		t.Errorf("task-stale-open = %+v", it)
 	}
 
-	// 2. Verify /inbox SSR HTML structurally with zero inline style/on* attributes.
-	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	// 2. Verify /desk SSR HTML structurally with zero inline style/on* attributes.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox = %d", htmlRec.Code)
+		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
 	body := htmlRec.Body.String()
 
@@ -2611,7 +2627,7 @@ const sandbox = {
     addEventListener() {},
   },
   fetch: async (url) => {
-    if (url.startsWith('/inbox/desk/snapshot')) {
+    if (url.startsWith('/desk/snapshot')) {
       return {
         status: 200,
         ok: true,
@@ -2627,10 +2643,10 @@ const sandbox = {
         }),
       };
     }
-    if (url === '/inbox.json') {
+    if (url === '/desk.json') {
       return { status: 200, ok: true, text: async () => JSON.stringify(inboxPayload) };
     }
-    if (url.startsWith('/inbox/desk/events')) {
+    if (url.startsWith('/desk/events')) {
       return { status: 200, ok: true, ...makeStream() };
     }
     throw new Error('unexpected fetch: ' + url);
@@ -2779,5 +2795,224 @@ func TestTapDeskVisibilityDerivedActiveSingleQueryAndHermeticReadyStage(t *testi
 	}
 	if len(snap.StaleTriage) != 1 || snap.StaleTriage[0].Bead != "task-old-open" || snap.StaleTriage[0].Signal != TriageSignalPrioritize {
 		t.Fatalf("stale_triage = %+v, want task-old-open prioritize", snap.StaleTriage)
+	}
+}
+
+func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, env.options())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	cfg := defaultConfig()
+	cfg.Autonomy.Level = 4
+	cfg.Autonomy.Prod = []string{"*prod*"}
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+
+	planBead := Bead{ID: "task-desk-plan", Status: StatusNeedsMe, Title: "Apply desk plan"}
+	planDoc := Plan{
+		Bead:  planBead.ID,
+		Steps: []Step{{Op: opOpaque, Text: "echo desk-apply", Target: "prod:stack"}},
+	}
+	digest := writeCheckedPlanFixture(t, cfg, planBead, planDoc, []planEvent{
+		{At: now.Add(-time.Minute), Kind: planChecked, Class: 8, Level: 4, Pass: false, Why: "class 8"},
+		{At: now.Add(-30 * time.Second), Kind: planNeedsMe, Class: 8, Why: "waiting"},
+	}, now)
+
+	prop := DistillProposal{
+		ID:            distillProposalID(distillKindMemory, "lesson:desk-mount"),
+		Kind:          distillKindMemory,
+		Status:        distillStatusPending,
+		Class:         3,
+		Signal:        "lesson",
+		NormalizedKey: "lesson:desk-mount",
+		Summary:       "Remember desk mount route",
+		Occurrences:   1,
+		FirstSeen:     now,
+		LastSeen:      now,
+		Action:        DistillAction{MemoryKey: "lesson-desk-mount", MemoryValue: "use /desk"},
+	}
+	if err := saveDistillStore(DistillStore{Version: 1, Proposals: []DistillProposal{prop}}); err != nil {
+		t.Fatal(err)
+	}
+
+	dlg, err := CreateDelegation(DelegationRequest{Goal: "Ship /desk UI", Bead: "task-desk-1", CreatedBy: "operator"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReplyDelegation(dlg.ID, DelegationReply{State: DelegationDone, Summary: "Mounted cleanly", By: "coordinator"}, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeDeskEvent(DeskEvent{
+		Kind:         DeskDelegationDone,
+		DelegationID: dlg.ID,
+		Bead:         "task-desk-1",
+		Reason:       DelegationDone,
+		Summary:      "Mounted cleanly",
+		At:           now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var remembered []string
+	dEnv := distillEnv{
+		cfg: cfg,
+		now: func() time.Time { return now },
+		remember: func(k, v string) error {
+			remembered = append(remembered, k+"="+v)
+			return nil
+		},
+		journal: appendJournal,
+	}
+
+	s, err := newTapServerWithConfig(cfg, promptEnv{
+		cfg:  cfg,
+		show: func(string) (Bead, error) { return planBead, nil },
+	}, &tapInboxEnv{
+		active:          func() ([]Bead, error) { return []Bead{planBead}, nil },
+		agents:          func() ([]Agent, error) { return nil, nil },
+		loadState:       func() TickerState { return TickerState{} },
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: ListDelegations,
+		distill:         &dEnv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return client, true }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+
+	// 1. GET & HEAD /desk serve SSR HTML cleanly (HEAD omits body); GET & HEAD /inbox, /inbox/, /desk/, / redirect 302 -> /desk.
+	deskGet := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if deskGet.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d %q", deskGet.Code, deskGet.Body.String())
+	}
+	for _, want := range []string{
+		`<title>Quartermaster Desk (3)</title>`,
+		`<h1>Quartermaster Desk</h1>`,
+		`rel="manifest" href="/desk/manifest.webmanifest"`,
+		`href="/desk/icon.svg"`,
+		`href="/desk">Refresh</a>`,
+		`href="/desk.json">JSON</a>`,
+		`/desk/plan/` + digest,
+		`/desk/distill/` + prop.ID + `/approve`,
+		`/desk/distill/` + prop.ID + `/dismiss`,
+	} {
+		if !strings.Contains(deskGet.Body.String(), want) {
+			t.Errorf("GET /desk missing %q", want)
+		}
+	}
+	deskHead := doDeskReq(s, http.MethodHead, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if deskHead.Code != http.StatusOK || deskHead.Body.Len() != 0 {
+		t.Fatalf("HEAD /desk = %d body_len=%d, want 200 empty body", deskHead.Code, deskHead.Body.Len())
+	}
+
+	for _, p := range []string{"/", "/inbox", "/inbox/", "/desk/"} {
+		for _, m := range []string{http.MethodGet, http.MethodHead} {
+			rec := doDeskReq(s, m, tapGuardName+p, nil, nil, tapPhoneAddr)
+			if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/desk" {
+				t.Fatalf("%s %s = %d Location=%q, want 302 /desk", m, p, rec.Code, rec.Header().Get("Location"))
+			}
+			if rec.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("%s %s Cache-Control = %q, want no-store", m, p, rec.Header().Get("Cache-Control"))
+			}
+			if m == http.MethodHead && rec.Body.Len() != 0 {
+				t.Errorf("HEAD %s wrote non-empty body %q", p, rec.Body.String())
+			}
+		}
+	}
+
+	// 2. /desk.json and backwards-compatible /inbox.json return matching snapshots; HEAD returns empty body.
+	deskJSON := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, tapPhoneAddr)
+	inboxJSON := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	if deskJSON.Code != http.StatusOK || inboxJSON.Code != http.StatusOK {
+		t.Fatalf("GET /desk.json=%d /inbox.json=%d", deskJSON.Code, inboxJSON.Code)
+	}
+	if deskJSON.Body.String() != inboxJSON.Body.String() {
+		t.Errorf("/desk.json and /inbox.json diverged")
+	}
+	for _, p := range []string{"/desk.json", "/inbox.json"} {
+		hRec := doDeskReq(s, http.MethodHead, tapGuardName+p, nil, nil, tapPhoneAddr)
+		if hRec.Code != http.StatusOK || hRec.Body.Len() != 0 {
+			t.Errorf("HEAD %s = %d body_len=%d, want 200 empty body", p, hRec.Code, hRec.Body.Len())
+		}
+	}
+
+	// 3. Primary /desk/* API & SSE routes work end-to-end (status, snapshot, SSE events, messages, inputs, rotate, ack).
+	if rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/status", nil, nil, tapPhoneAddr); rec.Code != http.StatusOK {
+		t.Fatalf("GET /desk/status = %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/snapshot?limit=50", nil, nil, tapPhoneAddr); rec.Code != http.StatusOK {
+		t.Fatalf("GET /desk/snapshot = %d %q", rec.Code, rec.Body.String())
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r2 := r.Clone(r.Context())
+		r2.RemoteAddr = tapPhoneAddr
+		s.handler().ServeHTTP(w, r2)
+	}))
+	defer srv.Close()
+
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/desk/events", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK || !strings.HasPrefix(sseResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("GET /desk/events = %d ct=%q", sseResp.StatusCode, sseResp.Header.Get("Content-Type"))
+	}
+
+	subRec, subReply := postDeskJSON(t, s, "/desk/messages", DeskSubmitInput{
+		InputID:  "desk-mount-msg-1",
+		ClientID: "web-desk",
+		Text:     "hello on /desk",
+	})
+	if subRec.Code != http.StatusAccepted || !subReply.OK {
+		t.Fatalf("POST /desk/messages = %d %+v", subRec.Code, subReply)
+	}
+	evs := readSSEEventsUntil(t, sseResp.Body, func(ev DeskUIEvent) bool {
+		return ev.Kind == DeskUIEventTurnEnd
+	})
+	if len(evs) == 0 {
+		t.Fatal("expected SSE events from /desk/events")
+	}
+	sseCancel()
+
+	if rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/inputs?input_id=desk-mount-msg-1", nil, nil, tapPhoneAddr); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "desk-mount-msg-1") {
+		t.Fatalf("GET /desk/inputs = %d %q", rec.Code, rec.Body.String())
+	}
+	if rec, reply := postDeskJSON(t, s, "/desk/rotate", map[string]any{"fresh": true, "reason": "web_ui"}); rec.Code != http.StatusOK || !reply.OK {
+		t.Fatalf("POST /desk/rotate = %d %+v", rec.Code, reply)
+	}
+	if rec, reply := postDeskJSON(t, s, "/desk/ack", map[string]any{"ids": []string{dlg.ID}}); rec.Code != http.StatusOK || !reply.OK {
+		t.Fatalf("POST /desk/ack = %d %+v", rec.Code, reply)
+	}
+
+	// 4. Primary /desk/plan/<digest> and /desk/distill/<id>/<action> confirm + POST flows work with /desk links.
+	planGet := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/plan/"+digest, nil, nil, tapPhoneAddr)
+	if planGet.Code != http.StatusOK || !strings.Contains(planGet.Body.String(), `action="/desk/plan/`+digest+`"`) || !strings.Contains(planGet.Body.String(), `href="/desk">Back to Desk</a>`) {
+		t.Fatalf("GET /desk/plan/%s = %d %q", digest, planGet.Code, planGet.Body.String())
+	}
+	planTok := extractHiddenToken(t, planGet.Body.String())
+	formHeaders := tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/x-www-form-urlencoded")
+	planPost := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/plan/"+digest, strings.NewReader(url.Values{"token": {planTok}}.Encode()), formHeaders, tapPhoneAddr)
+	if planPost.Code != http.StatusOK || !strings.Contains(planPost.Body.String(), `href="/desk">Back to Desk</a>`) {
+		t.Fatalf("POST /desk/plan/%s = %d %q", digest, planPost.Code, planPost.Body.String())
+	}
+
+	distillGet := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/distill/"+prop.ID+"/approve", nil, nil, tapPhoneAddr)
+	if distillGet.Code != http.StatusOK || !strings.Contains(distillGet.Body.String(), `action="/desk/distill/`+prop.ID+`/approve"`) || !strings.Contains(distillGet.Body.String(), `href="/desk">Back to Desk</a>`) {
+		t.Fatalf("GET /desk/distill/%s/approve = %d %q", prop.ID, distillGet.Code, distillGet.Body.String())
+	}
+	distillTok := extractHiddenToken(t, distillGet.Body.String())
+	distillPost := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/distill/"+prop.ID+"/approve", strings.NewReader(url.Values{"token": {distillTok}}.Encode()), formHeaders, tapPhoneAddr)
+	if distillPost.Code != http.StatusOK || len(remembered) != 1 || !strings.Contains(distillPost.Body.String(), `href="/desk">Back to Desk</a>`) {
+		t.Fatalf("POST /desk/distill/%s/approve = %d remembered=%v body=%q", prop.ID, distillPost.Code, remembered, distillPost.Body.String())
 	}
 }

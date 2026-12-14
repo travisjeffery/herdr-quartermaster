@@ -748,10 +748,10 @@ func TestTapInboxAndCLIQuestionsSeparateActiveAndParked(t *testing.T) {
 		t.Errorf("snoozed parked question = %+v", snap.ParkedQuestions[1])
 	}
 
-	// 2. /inbox HTML renders active section first, collapsed <details id="parked"> with summary count, and no handoff noise.
-	htmlRec := inboxRequest(s, http.MethodGet, "/inbox", "", tapPhoneAddr)
+	// 2. /desk HTML renders active section first, collapsed <details id="parked"> with summary count, and no handoff noise.
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
-		t.Fatalf("GET /inbox = %d %q", htmlRec.Code, htmlRec.Body.String())
+		t.Fatalf("GET /desk = %d %q", htmlRec.Code, htmlRec.Body.String())
 	}
 	html := htmlRec.Body.String()
 	for _, want := range []string{

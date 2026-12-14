@@ -8,8 +8,9 @@ import (
 	"time"
 )
 
-// Tailnet-authenticated HTTP and SSE desk chat routes mounted under
-// /inbox/desk/* on Quartermaster's existing Tailscale-bound tapServer.
+// Tailnet-authenticated HTTP and SSE desk chat routes mounted under /desk/*
+// (with backwards-compatible /inbox/desk/* aliases) on Quartermaster's
+// existing Tailscale-bound tapServer.
 //
 // Security invariants:
 //   - Every route enforces the exact existing Tailnet peer identity boundary
@@ -19,13 +20,15 @@ import (
 //   - Every route runs under tapDenyFraming + tapDeskSecurityHeaders so every
 //     response (including errors and SSE streams) carries framing denial and
 //     tight script/connect CSP headers.
-//   - Every state-changing POST (/inbox/desk/messages, /inbox/desk/rotate,
-//     /inbox/desk/ack, /inbox/desk/reconcile) calls s.requireSameOriginPost
-//     after authentication and before reading request bodies or mutating state.
+//   - Every state-changing POST (/desk/messages, /desk/rotate, /desk/ack,
+//     /desk/reconcile, and their /inbox/desk/* aliases) calls
+//     s.requireSameOriginPost after authentication and before reading request
+//     bodies or mutating state.
 //   - Hard authority wall: desk chat routes ONLY project or submit to the
 //     supervised desk daemon (desk-daemon.sock). They never grant, answer,
 //     sign, mint, spend nonces for, or substitute for per-card human decision
-//     confirmations (/tap/<token>, /inbox/plan/<digest>, /inbox/distill/*).
+//     confirmations (/tap/<token>, /desk/plan/<digest>, /desk/distill/*, and
+//     legacy /inbox/plan/*, /inbox/distill/*).
 
 const (
 	tapDeskAPICSP     = "default-src 'none'; script-src 'none'; style-src 'none'; connect-src 'self'; img-src 'self' data:; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -33,7 +36,8 @@ const (
 )
 
 // tapDeskSecurityHeaders sets strict framing-denial, tight script/connect CSP,
-// nosniff, and referrer headers on every /inbox/desk/* and PWA asset response.
+// nosniff, and referrer headers on every /desk/* API, /inbox/desk/*, and PWA
+// asset response.
 func tapDeskSecurityHeaders(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", tapDeskAPICSP)
@@ -182,6 +186,17 @@ func (s *tapServer) deskStatusNow(ctx context.Context) inboxDeskSummary {
 		return inboxDeskSummary{Alive: false, Phase: deskDaemonPhaseNone}
 	}
 	return inboxDeskSummaryFromStatus(st)
+}
+
+func (s *tapServer) handleDeskSubpath(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/desk/" {
+		s.redirectToDesk(w, r)
+		return
+	}
+	if _, ok := s.requireDeskAuth(w, r, true); !ok {
+		return
+	}
+	s.refuseJSON(w, http.StatusNotFound, "", "unknown desk endpoint")
 }
 
 func (s *tapServer) handleInboxDeskNotFound(w http.ResponseWriter, r *http.Request) {

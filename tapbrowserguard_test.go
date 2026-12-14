@@ -469,7 +469,9 @@ func TestTapBrowserGuardDeniesFraming(t *testing.T) {
 	}{
 		{"prompt confirm page", http.MethodGet, "/tap/" + tok, tapPhoneAddr, s, http.StatusOK, "Answer 1. Yes"},
 		{"question confirm page", http.MethodGet, "/tap/" + qtok, tapPhoneAddr, sq, http.StatusOK, "<textarea"},
-		{"inbox", http.MethodGet, "/inbox", tapPhoneAddr, s, http.StatusOK, "<html"},
+		{"desk", http.MethodGet, "/desk", tapPhoneAddr, s, http.StatusOK, "<html"},
+		{"desk json", http.MethodGet, "/desk.json", tapPhoneAddr, s, http.StatusOK, "{"},
+		{"inbox redirect", http.MethodGet, "/inbox", tapPhoneAddr, s, http.StatusFound, ""},
 		{"inbox json", http.MethodGet, "/inbox.json", tapPhoneAddr, s, http.StatusOK, "{"},
 		{"root redirect", http.MethodGet, "/", tapPhoneAddr, s, http.StatusFound, ""},
 		{"unknown page", http.MethodGet, "/nowhere", tapPhoneAddr, s, http.StatusNotFound, "Nothing here"},

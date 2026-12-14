@@ -182,6 +182,9 @@ func TestTapURLsUseMagicDNSNameWithIPFallback(t *testing.T) {
 			if got := tapBaseFor(tapTestIP, 8642); got != tc.wantBase {
 				t.Errorf("tapBaseFor = %q, want %q", got, tc.wantBase)
 			}
+			if got, err := tapDeskURL(cfg); err != nil || got != tc.wantBase+"/desk" {
+				t.Errorf("tapDeskURL = %q, %v; want %q", got, err, tc.wantBase+"/desk")
+			}
 			if got, err := tapInboxURL(cfg); err != nil || got != tc.wantBase+"/inbox" {
 				t.Errorf("tapInboxURL = %q, %v; want %q", got, err, tc.wantBase+"/inbox")
 			}
@@ -204,6 +207,9 @@ func TestTapURLsUseMagicDNSNameWithIPFallback(t *testing.T) {
 	tapOwnIP = func() (string, error) { return "", errors.New("tailscale is down") }
 	if got, err := tapBaseURL(cfg.Tap); err == nil {
 		t.Errorf("tapBaseURL without a tailnet address = %q", got)
+	}
+	if got, err := tapDeskURL(cfg); err == nil {
+		t.Errorf("tapDeskURL without a tailnet address = %q", got)
 	}
 	if got, err := tapInboxURL(cfg); err == nil {
 		t.Errorf("tapInboxURL without a tailnet address = %q", got)
@@ -303,7 +309,7 @@ func TestTapAnswersPromptEndToEnd(t *testing.T) {
 	// and tool approval prompts never gain a free-text input.
 	code, body := tapRequest(s, http.MethodGet, tok, tapPhoneAddr)
 	// The command is the agent's screen text, so it arrives HTML-escaped.
-	if code != http.StatusOK || !strings.Contains(body, "mkdir -p out2 &amp;&amp; touch out2/hello.txt") || !strings.Contains(body, "Answer 1. Yes") {
+	if code != http.StatusOK || !strings.Contains(body, "mkdir -p out2 &amp;&amp; touch out2/hello.txt") || !strings.Contains(body, "Answer 1. Yes") || !strings.Contains(body, `href="/desk">Back to Desk</a>`) {
 		t.Fatalf("confirm page = %d %q", code, body)
 	}
 	if strings.Contains(body, "<textarea") {
@@ -314,7 +320,7 @@ func TestTapAnswersPromptEndToEnd(t *testing.T) {
 	}
 
 	code, body = tapRequest(s, http.MethodPost, tok, tapPhoneAddr)
-	if code != http.StatusOK || !strings.Contains(body, "Answered") {
+	if code != http.StatusOK || !strings.Contains(body, "Answered") || !strings.Contains(body, `href="/desk">Back to Desk</a>`) {
 		t.Fatalf("answer = %d %q", code, body)
 	}
 	if len(f.sent) != 1 || !slices.Equal(f.sent[0], []string{"1"}) {

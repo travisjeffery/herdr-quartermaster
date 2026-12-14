@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -712,6 +713,27 @@ func newTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv) (*tap
 	}, nil
 }
 
+func isTapV1Path(p string) bool {
+	return p == "/v1" || strings.HasPrefix(p, "/v1/")
+}
+
+// tapPathHasDirtySegments reports whether p would trigger net/http.ServeMux's
+// pre-handler 301 path-cleaning redirect (e.g. //evil.example, /inbox//x, or
+// /inbox/../desk), allowing s.handler() to fail closed after Tailnet auth.
+func tapPathHasDirtySegments(p string) bool {
+	if p == "" || p[0] != '/' {
+		return true
+	}
+	if strings.Contains(p, "//") {
+		return true
+	}
+	np := path.Clean(p)
+	if p[len(p)-1] == '/' && np != "/" {
+		np += "/"
+	}
+	return np != p
+}
+
 func (s *tapServer) handler() http.Handler {
 	mux := http.NewServeMux()
 	// Every legacy route a browser may display denies framing
@@ -719,10 +741,32 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/tap/", tapDenyFraming(s.handleTap))
 	mux.HandleFunc("/tap-links", tapDenyFraming(s.handleTapLinks))
 	mux.HandleFunc("/tap-links/", tapDenyFraming(s.handleTapLinks))
-	mux.HandleFunc("/inbox", tapDenyFraming(s.handleInbox))
+
+	// Primary Tailnet Web UI & PWA mount at /desk.
+	mux.HandleFunc("/desk", tapDenyFraming(s.handleDesk))
+	mux.HandleFunc("/desk.json", tapDenyFraming(s.handleInboxJSON))
+	mux.HandleFunc("/desk/manifest.webmanifest", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxManifest)))
+	mux.HandleFunc("/desk/icon.svg", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxIcon)))
+	mux.HandleFunc("/desk/status", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskStatus)))
+	mux.HandleFunc("/desk/snapshot", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskSnapshot)))
+	mux.HandleFunc("/desk/events", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskEvents)))
+	mux.HandleFunc("/desk/inputs", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskInputs)))
+	mux.HandleFunc("/desk/messages", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskMessages)))
+	mux.HandleFunc("/desk/rotate", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskRotate)))
+	mux.HandleFunc("/desk/ack", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAck)))
+	mux.HandleFunc("/desk/reconcile", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskReconcile)))
+	mux.HandleFunc("/desk/plan", tapDenyFraming(s.handleInboxPlan))
+	mux.HandleFunc("/desk/plan/", tapDenyFraming(s.handleInboxPlan))
+	mux.HandleFunc("/desk/distill", tapDenyFraming(s.handleInboxDistill))
+	mux.HandleFunc("/desk/distill/", tapDenyFraming(s.handleInboxDistill))
+	mux.HandleFunc("/desk/", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskSubpath)))
+
+	// Backwards-compatible /inbox redirects and legacy API/asset/confirm aliases.
+	mux.HandleFunc("/inbox", tapDenyFraming(s.handleInboxRedirect))
 	mux.HandleFunc("/inbox.json", tapDenyFraming(s.handleInboxJSON))
 	mux.HandleFunc("/inbox/manifest.webmanifest", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxManifest)))
 	mux.HandleFunc("/inbox/icon.svg", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxIcon)))
+	mux.HandleFunc("/inbox/desk", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskNotFound)))
 	mux.HandleFunc("/inbox/desk/status", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskStatus)))
 	mux.HandleFunc("/inbox/desk/snapshot", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskSnapshot)))
 	mux.HandleFunc("/inbox/desk/events", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskEvents)))
@@ -732,13 +776,30 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/inbox/desk/ack", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAck)))
 	mux.HandleFunc("/inbox/desk/reconcile", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskReconcile)))
 	mux.HandleFunc("/inbox/desk/", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskNotFound)))
+	mux.HandleFunc("/inbox/plan", tapDenyFraming(s.handleInboxPlan))
 	mux.HandleFunc("/inbox/plan/", tapDenyFraming(s.handleInboxPlan))
+	mux.HandleFunc("/inbox/distill", tapDenyFraming(s.handleInboxDistill))
 	mux.HandleFunc("/inbox/distill/", tapDenyFraming(s.handleInboxDistill))
+	mux.HandleFunc("/inbox/", tapDenyFraming(s.handleInboxSubpath))
+
 	mux.HandleFunc("/events", tapDenyFraming(s.handleEvents))
 	mux.HandleFunc("/v1", s.handleV1)
 	mux.HandleFunc("/v1/", s.handleV1)
 	mux.HandleFunc("/", tapDenyFraming(s.handleRoot))
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isTapV1Path(r.URL.Path) && tapPathHasDirtySegments(r.URL.Path) {
+			tapDenyFraming(func(w http.ResponseWriter, r *http.Request) {
+				if _, ok := s.requireDeskAuth(w, r, false); !ok {
+					return
+				}
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+				tapPage(w, http.StatusNotFound, "Nothing here", "No page exists at this path.")
+			})(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *tapServer) resolveSelfIdentity() (tapSelfIdentity, error) {
@@ -1139,7 +1200,7 @@ var tapConfirmTmpl = template.Must(template.New("confirm").Parse(`<!DOCTYPE html
 <pre>{{.Text}}</pre>
 <form method="post"><button type="submit">Answer {{.Number}}. {{.Option}}</button></form>
 <p>You are answering as {{.Operator}} from {{.Device}}. Anything else: close this page.</p>
-<p class="nav"><a href="/inbox">Back to Inbox</a></p>
+<p class="nav"><a href="/desk">Back to Desk</a></p>
 </body></html>`))
 
 var tapQuestionConfirmTmpl = template.Must(template.New("question-confirm").Parse(`<!DOCTYPE html>
@@ -1201,7 +1262,7 @@ button.primary{background:#0969da;border-color:#0969da;color:#fff}
   {{end}}
 </form>
 <p>You are answering as {{.Operator}} from {{.Device}}. Anything else: close this page.</p>
-<p class="nav"><a href="/inbox">Back to Inbox</a></p>
+<p class="nav"><a href="/desk">Back to Desk</a></p>
 <script>(function(){var ta=document.getElementById('tap-text'),c=document.getElementById('tap-count');if(ta&&c){var max={{.MaxChars}};function u(){var n=Array.from(ta.value.replace(/\r\n/g,'\n')).length;c.textContent=n+' / '+max;}ta.addEventListener('input',u);u();}})();</script>
 </body></html>`))
 
@@ -1210,7 +1271,7 @@ var tapPageTmpl = template.Must(template.New("page").Parse(`<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}}</title>
 <style>body{font-family:system-ui;margin:1.2em;max-width:44rem}@media (prefers-color-scheme:dark){body{background:#111418;color:#e6edf3}a{color:#79c0ff}}</style>
-</head><body><h1>{{.Title}}</h1><p>{{.Body}}</p>{{if .ShowInbox}}<p><a href="/inbox">Back to Inbox</a></p>{{end}}</body></html>`))
+</head><body><h1>{{.Title}}</h1><p>{{.Body}}</p>{{if .ShowInbox}}<p><a href="/desk">Back to Desk</a></p>{{end}}</body></html>`))
 
 func tapPage(w http.ResponseWriter, status int, title, body string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1477,10 +1538,10 @@ func startTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv, log
 	return ln, nil
 }
 
-// tapInboxURL returns the bookmarkable Tailnet Web Inbox URL when [tap] is
-// enabled, valid, and this machine's Tailscale IPv4 address resolves. Its
-// host is the MagicDNS name, or that address when MagicDNS is unavailable.
-func tapInboxURL(cfg Config) (string, error) {
+// tapDeskURL returns the bookmarkable Tailnet Desk Web UI URL (/desk) when
+// [tap] is enabled, valid, and this machine's Tailscale IPv4 address resolves.
+// Its host is the MagicDNS name, or that address when MagicDNS is unavailable.
+func tapDeskURL(cfg Config) (string, error) {
 	if !cfg.Tap.Enabled {
 		return "", errors.New("approval taps are off: set [tap] enabled with devices in config.toml (docs/approval-taps.md)")
 	}
@@ -1491,7 +1552,18 @@ func tapInboxURL(cfg Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return base + "/inbox", nil
+	return base + "/desk", nil
+}
+
+// tapInboxURL returns the legacy bookmarkable /inbox URL (which redirects to
+// /desk after Tailnet authentication) for existing notification and MCP
+// envelopes when [tap] is enabled, valid, and Tailscale resolves.
+func tapInboxURL(cfg Config) (string, error) {
+	u, err := tapDeskURL(cfg)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(u, "/desk") + "/inbox", nil
 }
 
 // tapCmd is `quartermaster tap links|url|serve`.
@@ -1514,7 +1586,7 @@ func tapCmd(cfg Config, env promptEnv, pos []string) error {
 		if len(pos) != 1 {
 			return errors.New("usage: quartermaster tap url")
 		}
-		u, err := tapInboxURL(cfg)
+		u, err := tapDeskURL(cfg)
 		if err != nil {
 			return err
 		}
