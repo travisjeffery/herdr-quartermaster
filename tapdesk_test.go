@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1328,5 +1331,841 @@ func TestTapDeskMarkdownUnitSuite(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("web/inbox/markdown_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
+type parsedHTMLNode struct {
+	Tag      string
+	Attrs    map[string]string
+	Classes  []string
+	Text     strings.Builder
+	Children []*parsedHTMLNode
+}
+
+func (n *parsedHTMLNode) hasClass(cls string) bool {
+	return slices.Contains(n.Classes, cls)
+}
+
+func (n *parsedHTMLNode) fullText() string {
+	var b strings.Builder
+	var walk func(*parsedHTMLNode)
+	walk = func(cur *parsedHTMLNode) {
+		if t := cur.Text.String(); t != "" {
+			b.WriteString(t)
+		}
+		for _, ch := range cur.Children {
+			walk(ch)
+		}
+	}
+	walk(n)
+	return b.String()
+}
+
+func (n *parsedHTMLNode) findByClass(cls string) []*parsedHTMLNode {
+	var out []*parsedHTMLNode
+	var walk func(*parsedHTMLNode)
+	walk = func(cur *parsedHTMLNode) {
+		if cur.hasClass(cls) {
+			out = append(out, cur)
+		}
+		for _, ch := range cur.Children {
+			walk(ch)
+		}
+	}
+	walk(n)
+	return out
+}
+
+func (n *parsedHTMLNode) walkAll(fn func(*parsedHTMLNode)) {
+	fn(n)
+	for _, ch := range n.Children {
+		ch.walkAll(fn)
+	}
+}
+
+func parseDeskHandoffStripNode(t *testing.T, htmlDoc string) *parsedHTMLNode {
+	t.Helper()
+	const marker = `<div id="desk-handoff-strip"`
+	idx := strings.Index(htmlDoc, marker)
+	if idx < 0 {
+		t.Fatalf("HTML missing %s", marker)
+	}
+	dec := xml.NewDecoder(strings.NewReader(htmlDoc[idx:]))
+	dec.Strict = false
+	var stack []*parsedHTMLNode
+	var root *parsedHTMLNode
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			t.Fatalf("parse #desk-handoff-strip HTML: %v", err)
+		}
+		switch v := tok.(type) {
+		case xml.StartElement:
+			node := &parsedHTMLNode{
+				Tag:   strings.ToLower(v.Name.Local),
+				Attrs: make(map[string]string, len(v.Attr)),
+			}
+			for _, a := range v.Attr {
+				key := strings.ToLower(a.Name.Local)
+				node.Attrs[key] = a.Value
+				if key == "class" {
+					node.Classes = strings.Fields(a.Value)
+				}
+			}
+			if len(stack) > 0 {
+				parent := stack[len(stack)-1]
+				parent.Children = append(parent.Children, node)
+			} else {
+				root = node
+			}
+			stack = append(stack, node)
+		case xml.CharData:
+			if len(stack) > 0 {
+				stack[len(stack)-1].Text.Write(v)
+			}
+		case xml.EndElement:
+			if len(stack) == 0 {
+				t.Fatalf("unexpected closing tag </%s>", v.Name.Local)
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return root
+			}
+		}
+	}
+}
+
+func TestTapDeskHandoffStripSSRAndDaemonPromptIntact(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, env.options())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Seed 18 pending decision_needed events (exceeding projectDeskHandoff's 16-ref cap).
+	for i := 1; i <= 18; i++ {
+		if _, err := writeDeskEvent(DeskEvent{
+			Kind:       DeskDecisionNeeded,
+			Bead:       fmt.Sprintf("task-dec-%02d", i),
+			ExpectHash: fmt.Sprintf("h%07d", i),
+			Question:   fmt.Sprintf("Approve rollout step %d?", i),
+			At:         now.Add(time.Duration(i) * time.Millisecond),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) {
+		return client, true
+	})
+	s.inbox.listDelegations = ListDelegations
+
+	// 1. Daemon snapshot & prompt-attachment STILL keep decision_needed refs + overflow intact.
+	deskSnapRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/desk/snapshot", nil, nil, tapPhoneAddr)
+	if deskSnapRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox/desk/snapshot = %d", deskSnapRec.Code)
+	}
+	var deskSnapReply DeskDaemonReply
+	if err := json.Unmarshal(deskSnapRec.Body.Bytes(), &deskSnapReply); err != nil {
+		t.Fatal(err)
+	}
+	if deskSnapReply.Snapshot == nil || len(deskSnapReply.Snapshot.HandoffRefs) != 16 || deskSnapReply.Snapshot.HandoffOverflow != 2 {
+		t.Fatalf("daemon snapshot handoff refs=%d overflow=%d, want 16 + overflow 2",
+			len(deskSnapReply.Snapshot.HandoffRefs), deskSnapReply.Snapshot.HandoffOverflow)
+	}
+	promptWithHandoff := buildDeskPromptWithHandoff("check status")
+	if !strings.Contains(promptWithHandoff, "decision_needed") || !strings.Contains(promptWithHandoff, "and 2 more") {
+		t.Fatalf("daemon prompt attachment lost decision_needed refs: %q", promptWithHandoff)
+	}
+
+	// 2. Snapshot with ONLY decision_needed events: /inbox SSR hides #desk-handoff-strip completely.
+	onlyDecJSONRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	var onlyDecSnap inboxSnapshot
+	if err := json.Unmarshal(onlyDecJSONRec.Body.Bytes(), &onlyDecSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(onlyDecSnap.HandoffResults) != 0 {
+		t.Fatalf("expected 0 HandoffResults with only decision_needed events, got %+v", onlyDecSnap.HandoffResults)
+	}
+
+	onlyDecHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	if onlyDecHTMLRec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox = %d", onlyDecHTMLRec.Code)
+	}
+	onlyDecStrip := parseDeskHandoffStripNode(t, onlyDecHTMLRec.Body.String())
+	if !onlyDecStrip.hasClass("hidden") {
+		t.Fatalf("expected #desk-handoff-strip to be hidden when only decision_needed exist, classes=%v", onlyDecStrip.Classes)
+	}
+	if rows := onlyDecStrip.findByClass("handoff-row"); len(rows) != 0 {
+		t.Fatalf("expected 0 handoff rows, got %d", len(rows))
+	}
+	if text := onlyDecStrip.fullText(); strings.Contains(text, "decision_needed") || strings.Contains(text, "task-dec-") {
+		t.Fatalf("#desk-handoff-strip leaked decision_needed content: %q", text)
+	}
+
+	// 3. Add a running delegation (must stay excluded) plus unacked delegation_done & delegation_failed results.
+	dRunning, err := CreateDelegation(DelegationRequest{
+		Goal:      "Background sync still running",
+		Bead:      "task-run",
+		CreatedBy: "operator",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TransitionDelegation(dRunning.ID, DelegationRunning, "working", "coordinator", now); err != nil {
+		t.Fatal(err)
+	}
+
+	dDone, err := CreateDelegation(DelegationRequest{
+		Goal:      "Verify ingress routing",
+		Bead:      "task-done",
+		CreatedBy: "operator",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReplyDelegation(dDone.ID, DelegationReply{
+		State:   DelegationDone,
+		Summary: "All 4 ingress checks passed",
+		By:      "coordinator",
+	}, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeDeskEvent(DeskEvent{
+		Kind:         DeskDelegationDone,
+		DelegationID: dDone.ID,
+		Bead:         "task-done",
+		Question:     "Verify ingress routing",
+		Reason:       DelegationDone,
+		Summary:      "All 4 ingress checks passed",
+		At:           now.Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	dFail, err := CreateDelegation(DelegationRequest{
+		Goal:      "Rotate staging certificate",
+		Bead:      "task-fail",
+		CreatedBy: "operator",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReplyDelegation(dFail.ID, DelegationReply{
+		State:   DelegationBlocked,
+		Summary: "DNS challenge did not propagate",
+		Error:   "TXT record lookup timed out",
+		By:      "coordinator",
+	}, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeDeskEvent(DeskEvent{
+		Kind:         DeskDelegationFailed,
+		DelegationID: dFail.ID,
+		Bead:         "task-fail",
+		Question:     "Rotate staging certificate",
+		Reason:       DelegationBlocked,
+		Summary:      "DNS challenge did not propagate",
+		Evidence:     []string{"TXT record lookup timed out"},
+		At:           now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mixedJSONRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	var mixedSnap inboxSnapshot
+	if err := json.Unmarshal(mixedJSONRec.Body.Bytes(), &mixedSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(mixedSnap.HandoffResults) != 2 {
+		t.Fatalf("expected 2 actionable HandoffResults, got %+v", mixedSnap.HandoffResults)
+	}
+	if mixedSnap.HandoffResults[0].ID != dDone.ID || mixedSnap.HandoffResults[0].Title != "Verify ingress routing" ||
+		mixedSnap.HandoffResults[0].Summary != "All 4 ingress checks passed" || mixedSnap.HandoffResults[0].State != DelegationDone {
+		t.Fatalf("unexpected first HandoffResult: %+v", mixedSnap.HandoffResults[0])
+	}
+	if mixedSnap.HandoffResults[1].ID != dFail.ID || mixedSnap.HandoffResults[1].Title != "Rotate staging certificate" ||
+		mixedSnap.HandoffResults[1].Summary != "DNS challenge did not propagate" || mixedSnap.HandoffResults[1].Error != "TXT record lookup timed out" ||
+		mixedSnap.HandoffResults[1].State != DelegationBlocked {
+		t.Fatalf("unexpected second HandoffResult: %+v", mixedSnap.HandoffResults[1])
+	}
+
+	mixedHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	mixedStrip := parseDeskHandoffStripNode(t, mixedHTMLRec.Body.String())
+	if mixedStrip.hasClass("hidden") {
+		t.Fatalf("expected #desk-handoff-strip visible with 2 actionable delegation results")
+	}
+	titleNodes := mixedStrip.findByClass("desk-handoff-title")
+	if len(titleNodes) != 1 || titleNodes[0].fullText() != "Pending delegation results (2)" {
+		t.Fatalf("unexpected strip title: %+v", titleNodes)
+	}
+	rows := mixedStrip.findByClass("handoff-row")
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 handoff rows, got %d", len(rows))
+	}
+	for i, want := range []struct {
+		id, kind, state, bead, title, summary, errText string
+	}{
+		{dDone.ID, string(DeskDelegationDone), DelegationDone, "task-done", "Verify ingress routing", "All 4 ingress checks passed", ""},
+		{dFail.ID, string(DeskDelegationFailed), DelegationBlocked, "task-fail", "Rotate staging certificate", "DNS challenge did not propagate", "TXT record lookup timed out"},
+	} {
+		row := rows[i]
+		if row.Attrs["data-handoff-id"] != want.id || row.Attrs["data-handoff-kind"] != want.kind ||
+			row.Attrs["data-handoff-state"] != want.state || row.Attrs["data-handoff-bead"] != want.bead {
+			t.Fatalf("row[%d] attrs = %v, want id=%s kind=%s state=%s bead=%s", i, row.Attrs, want.id, want.kind, want.state, want.bead)
+		}
+		if titles := row.findByClass("handoff-title"); len(titles) != 1 || titles[0].fullText() != want.title {
+			t.Fatalf("row[%d] title = %+v, want %q", i, titles, want.title)
+		}
+		var foundAck *parsedHTMLNode
+		row.walkAll(func(n *parsedHTMLNode) {
+			if n.Tag == "button" && n.Attrs["data-desk-ack"] == want.id {
+				foundAck = n
+			}
+		})
+		if foundAck == nil || foundAck.fullText() != "Ack" {
+			t.Fatalf("row[%d] missing working Ack button for %s", i, want.id)
+		}
+		if _, disabled := foundAck.Attrs["disabled"]; disabled {
+			t.Fatalf("row[%d] Ack button should be enabled while daemon is alive", i)
+		}
+		if want.errText != "" {
+			errs := row.findByClass("handoff-error")
+			if len(errs) != 1 || errs[0].fullText() != want.errText {
+				t.Fatalf("row[%d] error = %+v, want %q", i, errs, want.errText)
+			}
+		}
+	}
+	mixedText := mixedStrip.fullText()
+	if strings.Contains(mixedText, "decision_needed") || strings.Contains(mixedText, "task-dec-") || strings.Contains(mixedText, dRunning.ID) {
+		t.Fatalf("#desk-handoff-strip leaked excluded items: %q", mixedText)
+	}
+
+	// 4. Acknowledge both results -> strip immediately hides on SSR while decision_needed stays intact for daemon prompt.
+	if rec, reply := postDeskJSON(t, s, "/inbox/desk/ack", map[string]any{"ids": []string{dDone.ID, dFail.ID}}); rec.Code != http.StatusOK || !reply.OK {
+		t.Fatalf("POST /inbox/desk/ack = %d %+v", rec.Code, reply)
+	}
+	afterAckHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	afterAckStrip := parseDeskHandoffStripNode(t, afterAckHTMLRec.Body.String())
+	if !afterAckStrip.hasClass("hidden") || len(afterAckStrip.findByClass("handoff-row")) != 0 {
+		t.Fatalf("expected #desk-handoff-strip hidden with 0 rows after acking all results, classes=%v rows=%d",
+			afterAckStrip.Classes, len(afterAckStrip.findByClass("handoff-row")))
+	}
+	afterPrompt := buildDeskPromptWithHandoff("check status")
+	if !strings.Contains(afterPrompt, "decision_needed") || !strings.Contains(afterPrompt, "and 3 more") {
+		t.Fatalf("acknowledging delegation results altered daemon decision_needed prompt attachment: %q", afterPrompt)
+	}
+}
+
+func TestTapDeskClientJSRuntimeHandoffStripFlows(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	scriptPath := filepath.Join(t.TempDir(), "desk_handoff_strip_test.mjs")
+	harness := `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const markdownJS = fs.readFileSync(process.argv[2], 'utf8');
+const deskJS = fs.readFileSync(process.argv[3], 'utf8');
+
+class MockText {
+  constructor(text) {
+    this.nodeType = 3;
+    this.tagName = '#TEXT';
+    this.textContent = String(text);
+    this.children = [];
+    this.attrs = {};
+  }
+}
+
+class MockClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...cs) { cs.forEach(c => this.set.add(c)); this.el._className = [...this.set].join(' '); }
+  remove(...cs) { cs.forEach(c => this.set.delete(c)); this.el._className = [...this.set].join(' '); }
+  toggle(c, force) {
+    if (force === undefined) { this.set.has(c) ? this.set.delete(c) : this.set.add(c); }
+    else if (force) this.set.add(c); else this.set.delete(c);
+    this.el._className = [...this.set].join(' ');
+  }
+  contains(c) { return this.set.has(c); }
+}
+
+class MockEl {
+  constructor(tag, id = '') {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.attrs = {};
+    this.children = [];
+    this.listeners = {};
+    this.style = {};
+    this._className = '';
+    this.classList = new MockClassList(this);
+    this.textContent = '';
+    this.value = '';
+    this.disabled = false;
+    this.checked = false;
+    this.open = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 1000;
+    this.clientHeight = 300;
+  }
+  set className(v) {
+    this._className = v;
+    this.classList.set = new Set(String(v).split(/\s+/).filter(Boolean));
+  }
+  get className() { return this._className; }
+  get firstChild() { return this.children[0] || null; }
+  get childNodes() { return this.children; }
+  appendChild(c) { this.children.push(c); return c; }
+  removeChild(c) {
+    const i = this.children.indexOf(c);
+    if (i >= 0) this.children.splice(i, 1);
+    return c;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatch(ev, obj = {}) { (this.listeners[ev] || []).forEach(fn => fn({ preventDefault() {}, ...obj })); }
+  focus() {}
+}
+
+class MockStorage {
+  constructor() { this.map = new Map(); }
+  getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { this.map.set(k, String(v)); }
+  removeItem(k) { this.map.delete(k); }
+}
+
+function dumpText(node) {
+  return [node.textContent, ...node.children.map(dumpText)].filter(Boolean).join('\n');
+}
+
+function findByClass(node, cls, out = []) {
+  if (node.classList?.contains(cls)) out.push(node);
+  for (const c of node.children || []) findByClass(c, cls, out);
+  return out;
+}
+
+function findByAttr(node, attr, out = []) {
+  if (typeof node.getAttribute === 'function' && node.getAttribute(attr) !== null) out.push(node);
+  for (const c of node.children || []) findByAttr(c, attr, out);
+  return out;
+}
+
+function walkNodes(node, fn) {
+  fn(node);
+  for (const c of node.children || []) walkNodes(c, fn);
+}
+
+function makePushStream() {
+  const queue = [];
+  let waiter = null;
+  let closed = false;
+  const enc = new TextEncoder();
+  return {
+    push(chunk) {
+      const bytes = enc.encode(chunk);
+      if (waiter) { const w = waiter; waiter = null; w({ done: false, value: bytes }); }
+      else queue.push(bytes);
+    },
+    close() {
+      closed = true;
+      if (waiter) { const w = waiter; waiter = null; w({ done: true, value: undefined }); }
+    },
+    body: {
+      getReader() {
+        return {
+          read() {
+            if (queue.length > 0) return Promise.resolve({ done: false, value: queue.shift() });
+            if (closed) return Promise.resolve({ done: true, value: undefined });
+            return new Promise((res) => { waiter = res; });
+          }
+        };
+      }
+    }
+  };
+}
+
+function sseFrame(ev) {
+  return 'id: ' + ev.stream_id + ':' + ev.seq + '\nevent: ' + ev.kind + '\ndata: ' + JSON.stringify(ev) + '\n\n';
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 25));
+
+function bootDeskEnv({ snapshot, inboxJSON, seedDOM }) {
+  const byId = new Map();
+  const make = (tag, id) => { const e = new MockEl(tag, id); byId.set(id, e); return e; };
+  const root = new MockEl('body');
+  const shell = make('main', 'qm-shell');
+  root.appendChild(shell);
+  make('span', 'qm-desk-dot');
+  make('a', 'qm-desk-pill');
+  make('span', 'qm-desk-pill-state');
+  const panel = make('div', 'desk-panel');
+  shell.appendChild(panel);
+  make('span', 'desk-status-tag');
+  make('span', 'desk-session-tag');
+  make('button', 'desk-format-md-btn');
+  make('button', 'desk-format-raw-btn');
+  make('button', 'desk-rotate-btn');
+  make('button', 'desk-reconnect-btn');
+  make('div', 'desk-banners');
+  const handoffStrip = make('div', 'desk-handoff-strip');
+  handoffStrip.className = 'desk-handoff hidden';
+  panel.appendChild(handoffStrip);
+  const timeline = make('div', 'desk-timeline');
+  panel.appendChild(timeline);
+  make('button', 'desk-jump-latest');
+  make('form', 'desk-composer');
+  make('textarea', 'desk-input');
+  make('button', 'desk-send-btn');
+  make('span', 'desk-composer-status');
+  make('span', 'desk-draft-meta');
+  const delegationsSec = make('section', 'delegations');
+  shell.appendChild(delegationsSec);
+
+  if (seedDOM) seedDOM({ handoffStrip, delegationsSec, MockEl });
+
+  const liveStream = makePushStream();
+  const ackCalls = [];
+  let inboxFetches = 0;
+
+  const mockFetch = async (url, opts = {}) => {
+    if (url.startsWith('/inbox/desk/snapshot')) {
+      return {
+        status: 200, ok: true,
+        async text() { return JSON.stringify({ ok: true, snapshot }); }
+      };
+    }
+    if (url.startsWith('/inbox/desk/events')) {
+      return { status: 200, ok: true, body: liveStream.body };
+    }
+    if (url === '/inbox.json') {
+      inboxFetches += 1;
+      const body = typeof inboxJSON === 'function' ? inboxJSON() : (inboxJSON || { version: 1, delegations: [], handoff_results: [] });
+      return {
+        status: 200, ok: true,
+        async text() { return JSON.stringify(body); }
+      };
+    }
+    if (url === '/inbox/desk/ack') {
+      const parsed = JSON.parse(opts.body);
+      ackCalls.push(parsed.ids);
+      return {
+        status: 200, ok: true,
+        async text() { return JSON.stringify({ ok: true, acks: parsed.ids.map(id => ({ id })) }); }
+      };
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+
+  const document = {
+    visibilityState: 'visible',
+    activeElement: null,
+    body: root,
+    getElementById: (id) => byId.get(id) || null,
+    querySelectorAll: (sel) => (sel === '[data-desk-ack]' ? findByAttr(root, 'data-desk-ack') : []),
+    createElement: (tag) => new MockEl(tag),
+    createTextNode: (text) => new MockText(text),
+    addEventListener: () => {},
+  };
+  const windowObj = {
+    localStorage: new MockStorage(),
+    sessionStorage: new MockStorage(),
+    crypto: globalThis.crypto,
+    location: { hash: '', reload() {} },
+    addEventListener: () => {},
+  };
+  const ctx = vm.createContext({
+    window: windowObj,
+    document,
+    navigator: {},
+    fetch: mockFetch,
+    AbortController,
+    TextDecoder,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    Date, Math, JSON, Number, String, Array, Object, Boolean, Uint8Array, RegExp, URL, parseInt, encodeURIComponent,
+  });
+  vm.runInContext(markdownJS, ctx);
+  vm.runInContext(deskJS, ctx);
+  return { handoffStrip, delegationsSec, timeline, liveStream, ackCalls, getInboxFetches: () => inboxFetches };
+}
+
+// --- Flow 1: Snapshot with ONLY decision_needed (+ non-terminal + overflow) stays completely hidden ---
+{
+  const decRefs = [];
+  for (let i = 1; i <= 14; i += 1) {
+    decRefs.push({
+      kind: 'decision_needed',
+      id: '179634861558586756' + i + '-task-' + i + '-decision_needed',
+      subject: 'task-' + i,
+      expect_hash: '3fd6e24' + i,
+    });
+  }
+  decRefs.push({ kind: 'running', id: 'dlg-running-0001', subject: 'task-run' });
+  decRefs.push({ kind: 'result_awaiting_notification', id: 'dlg-await-0002', subject: 'task-wait' });
+
+  const env = bootDeskEnv({
+    snapshot: {
+      stream_id: 'dstream-only-dec',
+      base_seq: 1,
+      last_seq: 1,
+      cursor: 'dstream-only-dec:1',
+      status: { alive: true, phase: 'idle', busy: false, session_id: 'ses-1' },
+      events: [],
+      inputs: [],
+      uncertain_inputs: [],
+      handoff_refs: decRefs,
+      handoff_overflow: 4,
+    },
+    inboxJSON: { version: 1, delegations: [], handoff_results: [] },
+  });
+  await flush();
+  assert.equal(env.handoffStrip.classList.contains('hidden'), true, 'strip must stay hidden when only decision_needed/non-terminal refs exist');
+  assert.equal(env.handoffStrip.children.length, 0, 'strip must render 0 child nodes');
+  assert.equal(dumpText(env.handoffStrip), '', 'strip must leak zero raw decision_needed IDs');
+
+  // Live SSE decision_needed wake must keep strip hidden.
+  env.liveStream.push(': connected\n\n');
+  env.liveStream.push(sseFrame({
+    seq: 2, stream_id: 'dstream-only-dec', kind: 'handoff_refs',
+    refs: [{ kind: 'decision_needed', id: '1799-task-live-decision_needed', subject: 'task-live', expect_hash: 'abcdef12' }],
+    refs_overflow: 1,
+  }));
+  await flush();
+  assert.equal(env.handoffStrip.classList.contains('hidden'), true, 'live SSE decision_needed must keep strip hidden');
+  assert.equal(env.handoffStrip.children.length, 0);
+  env.liveStream.close();
+}
+
+// --- Flow 2: Mixed decision_needed + actionable delegation results + SSE enrichment + Ack to hide ---
+{
+  let sidebarDoneBtn = null;
+  let inboxPayload = {
+    version: 1,
+    handoff_results: [
+      { id: 'dlg-live-3', kind: 'delegation_done', state: 'done', bead: 'task-live-3', title: 'Warm build cache', summary: 'Cache hit ratio up to 96%' },
+    ],
+    delegations: [
+      { id: 'dlg-live-3', state: 'done', bead: 'task-live-3', goal: 'Warm build cache', summary: 'Cache hit ratio up to 96%', needs_ack: true },
+    ],
+  };
+
+  const env = bootDeskEnv({
+    seedDOM: ({ delegationsSec, MockEl }) => {
+      const addCard = (id, state, bead, goal, summary, errText) => {
+        const art = new MockEl('article');
+        art.className = 'fleet-row';
+        art.setAttribute('data-delegation-id', id);
+        art.setAttribute('data-delegation-state', state);
+        art.setAttribute('data-delegation-bead', bead);
+        art.setAttribute('data-delegation-needs-ack', '1');
+        const g = new MockEl('div'); g.className = 'dlg-goal'; g.textContent = goal; art.appendChild(g);
+        if (summary) { const s = new MockEl('div'); s.className = 'dlg-summary'; s.textContent = summary; art.appendChild(s); }
+        if (errText) { const e = new MockEl('div'); e.className = 'dlg-summary dlg-error'; e.textContent = errText; art.appendChild(e); }
+        const btn = new MockEl('button'); btn.setAttribute('data-desk-ack', id); btn.textContent = 'Ack result';
+        art.appendChild(btn);
+        delegationsSec.appendChild(art);
+        return btn;
+      };
+      sidebarDoneBtn = addCard('dlg-done-1', 'done', 'task-done', 'Audit ingress policy', 'All 4 checks green', '');
+      addCard('dlg-fail-2', 'blocked', 'task-fail', 'Rotate staging cert', 'DNS propagation stalled', 'TXT record timed out');
+    },
+    snapshot: {
+      stream_id: 'dstream-mixed',
+      base_seq: 1,
+      last_seq: 1,
+      cursor: 'dstream-mixed:1',
+      status: { alive: true, phase: 'idle', busy: false, session_id: 'ses-2' },
+      events: [],
+      inputs: [],
+      uncertain_inputs: [],
+      handoff_refs: [
+        { kind: 'decision_needed', id: '1796-task-dec-decision_needed', subject: 'task-dec', expect_hash: 'aa11bb22' },
+        { kind: 'delegation_done', id: 'dlg-done-1', subject: 'task-done' },
+        { kind: 'running', id: 'dlg-run-0', subject: 'task-run' },
+        { kind: 'delegation_failed', id: 'dlg-fail-2', subject: 'task-fail' },
+      ],
+      handoff_overflow: 0,
+    },
+    inboxJSON: () => inboxPayload,
+  });
+  await flush();
+
+  assert.equal(env.handoffStrip.classList.contains('hidden'), false, 'strip must be visible for actionable delegation results');
+  let rows = findByClass(env.handoffStrip, 'handoff-row');
+  assert.equal(rows.length, 2, 'only actionable delegation results should render');
+  const stripText = dumpText(env.handoffStrip);
+  assert.ok(stripText.includes('Pending delegation results (2)'), 'header shows exact actionable count: ' + stripText);
+  assert.ok(stripText.includes('Audit ingress policy') && stripText.includes('All 4 checks green'), 'done delegation title+summary shown');
+  assert.ok(stripText.includes('Rotate staging cert') && stripText.includes('DNS propagation stalled') && stripText.includes('TXT record timed out'), 'failed delegation title+summary+error shown');
+  assert.ok(!stripText.includes('decision_needed') && !stripText.includes('1796-task-dec') && !stripText.includes('dlg-run-0'), 'excluded refs must never appear in strip');
+
+  // Decision-only SSE wake must preserve existing actionable rows.
+  env.liveStream.push(': connected\n\n');
+  env.liveStream.push(sseFrame({
+    seq: 2, stream_id: 'dstream-mixed', kind: 'handoff_refs',
+    refs: [{ kind: 'decision_needed', id: '1800-task-new-decision_needed', subject: 'task-new', expect_hash: 'cc33dd44' }],
+  }));
+  await flush();
+  assert.equal(findByClass(env.handoffStrip, 'handoff-row').length, 2, 'decision_needed SSE wake must not clobber existing actionable rows');
+
+  // New live delegation_done SSE event triggers /inbox.json enrichment and renders title+summary.
+  env.liveStream.push(sseFrame({
+    seq: 3, stream_id: 'dstream-mixed', kind: 'handoff_refs',
+    refs: [{ kind: 'delegation_done', id: 'dlg-live-3', subject: 'task-live-3' }],
+  }));
+  await flush();
+  rows = findByClass(env.handoffStrip, 'handoff-row');
+  assert.equal(rows.length, 3, 'live delegation_done merges into strip');
+  const enrichedText = dumpText(env.handoffStrip);
+  assert.ok(enrichedText.includes('Warm build cache') && enrichedText.includes('Cache hit ratio up to 96%'), 'live delegation enriched via /inbox.json: ' + enrichedText);
+
+  // Ack first result via its Ack button.
+  const doneAckBtn = findByAttr(rows[0], 'data-desk-ack')[0];
+  assert.ok(doneAckBtn && doneAckBtn.textContent === 'Ack' && doneAckBtn.disabled === false);
+  doneAckBtn.dispatch('click');
+  await flush();
+  assert.deepEqual(env.ackCalls, [['dlg-done-1']], 'Ack button posts delegation ID to /inbox/desk/ack');
+  assert.equal(sidebarDoneBtn.textContent, 'Acked', 'matching sidebar Ack button updates');
+  assert.equal(sidebarDoneBtn.disabled, true);
+  assert.equal(findByClass(env.handoffStrip, 'handoff-row').length, 2);
+
+  // Cross-device SSE desk_ack removes second result.
+  env.liveStream.push(sseFrame({ seq: 4, stream_id: 'dstream-mixed', kind: 'desk_ack', ack_ids: ['dlg-fail-2'] }));
+  await flush();
+  rows = findByClass(env.handoffStrip, 'handoff-row');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].getAttribute('data-handoff-id'), 'dlg-live-3');
+
+  // Ack the last remaining result -> strip hides immediately!
+  const lastAckBtn = findByAttr(rows[0], 'data-desk-ack')[0];
+  lastAckBtn.dispatch('click');
+  await flush();
+  assert.deepEqual(env.ackCalls, [['dlg-done-1'], ['dlg-live-3']]);
+  assert.equal(env.handoffStrip.classList.contains('hidden'), true, 'acking last delegation result must immediately hide #desk-handoff-strip');
+  assert.equal(env.handoffStrip.children.length, 0);
+  env.liveStream.close();
+}
+
+// --- Flow 3: Overflow recovery surfaces unacked delegation hidden past 16 decision_needed refs ---
+{
+  const sixteenDecs = [];
+  for (let i = 1; i <= 16; i += 1) {
+    sixteenDecs.push({ kind: 'decision_needed', id: '1900-task-' + i + '-decision_needed', subject: 'task-' + i, expect_hash: 'dead' + i });
+  }
+  let overflowInboxPayload = {
+    version: 1,
+    handoff_results: [
+      { id: 'dlg-overflow-1', kind: 'delegation_done', state: 'done', bead: 'task-ovf', title: 'Complete overflow recovery', summary: 'Visible despite 16 decision_needed refs' },
+    ],
+    delegations: [],
+  };
+  const env = bootDeskEnv({
+    snapshot: {
+      stream_id: 'dstream-overflow',
+      base_seq: 1,
+      last_seq: 1,
+      cursor: 'dstream-overflow:1',
+      status: { alive: true, phase: 'idle', busy: false, session_id: 'ses-3' },
+      events: [],
+      inputs: [],
+      uncertain_inputs: [],
+      handoff_refs: sixteenDecs,
+      handoff_overflow: 2,
+    },
+    inboxJSON: () => overflowInboxPayload,
+  });
+  await flush();
+  assert.equal(env.handoffStrip.classList.contains('hidden'), false, 'overflowed unacked delegation result recovered via /inbox.json');
+  let rows = findByClass(env.handoffStrip, 'handoff-row');
+  assert.equal(rows.length, 1);
+  const txt = dumpText(env.handoffStrip);
+  assert.ok(txt.includes('Complete overflow recovery') && txt.includes('Visible despite 16 decision_needed refs'));
+  assert.ok(!txt.includes('1900-task-'), 'decision_needed refs excluded even during overflow recovery');
+  findByAttr(rows[0], 'data-desk-ack')[0].dispatch('click');
+  await flush();
+  assert.equal(env.handoffStrip.classList.contains('hidden'), true, 'strip hides after acking overflow-recovered result');
+
+  // Live SSE handoff_refs wake with refs_overflow > 0 also recovers overflowed delegation results via /inbox.json.
+  overflowInboxPayload = {
+    version: 1,
+    handoff_results: [
+      { id: 'dlg-overflow-live-2', kind: 'delegation_failed', state: 'blocked', bead: 'task-ovf-2', title: 'Live overflowed failure', summary: 'Recovered from SSE refs_overflow' },
+    ],
+    delegations: [],
+  };
+  env.liveStream.push(': connected\n\n');
+  env.liveStream.push(sseFrame({
+    seq: 2, stream_id: 'dstream-overflow', kind: 'handoff_refs',
+    refs: sixteenDecs,
+    refs_overflow: 1,
+  }));
+  await flush();
+  assert.equal(env.handoffStrip.classList.contains('hidden'), false, 'SSE refs_overflow recovers hidden delegation result');
+  rows = findByClass(env.handoffStrip, 'handoff-row');
+  assert.equal(rows.length, 1);
+  assert.ok(dumpText(env.handoffStrip).includes('Live overflowed failure'));
+  findByAttr(rows[0], 'data-desk-ack')[0].dispatch('click');
+  await flush();
+  assert.equal(env.handoffStrip.classList.contains('hidden'), true);
+  env.liveStream.close();
+}
+
+// --- Flow 4: XSS payloads in delegation title/summary/error/bead render strictly as text nodes ---
+{
+  const xssTitle = '<script>alert("t")</script><img src=x onerror=alert(1)>';
+  const xssSummary = '"><svg onload=alert("s")></svg>';
+  const xssError = '<iframe src="javascript:alert(2)"></iframe>';
+  const xssBead = 'task-<b>xss</b>';
+
+  const env = bootDeskEnv({
+    snapshot: {
+      stream_id: 'dstream-xss',
+      base_seq: 1,
+      last_seq: 1,
+      cursor: 'dstream-xss:1',
+      status: { alive: true, phase: 'idle', busy: false, session_id: 'ses-4' },
+      events: [],
+      inputs: [],
+      uncertain_inputs: [],
+      handoff_refs: [
+        { kind: 'delegation_failed', id: 'dlg-xss-1', subject: xssBead, title: xssTitle, summary: xssSummary, error: xssError },
+      ],
+      handoff_overflow: 0,
+    },
+  });
+  await flush();
+  assert.equal(env.handoffStrip.classList.contains('hidden'), false);
+  const allowedTags = new Set(['DIV', 'SPAN', 'BUTTON', '#TEXT']);
+  walkNodes(env.handoffStrip, (node) => {
+    assert.ok(allowedTags.has(node.tagName), 'unexpected injected element tag: ' + node.tagName);
+    for (const attr of Object.keys(node.attrs || {})) {
+      assert.ok(!attr.toLowerCase().startsWith('on'), 'forbidden inline event handler attribute: ' + attr);
+      assert.notEqual(attr.toLowerCase(), 'style', 'forbidden inline style attribute');
+    }
+  });
+  const text = dumpText(env.handoffStrip);
+  assert.ok(text.includes(xssTitle), 'XSS title preserved as plain text node');
+  assert.ok(text.includes(xssSummary), 'XSS summary preserved as plain text node');
+  assert.ok(text.includes(xssError), 'XSS error preserved as plain text node');
+  assert.ok(text.includes(xssBead), 'XSS bead preserved as plain text node');
+  env.liveStream.close();
+}
+
+process.exit(0);
+`
+	if err := os.WriteFile(scriptPath, []byte(harness), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(nodeBin, scriptPath, filepath.Join("web", "inbox", "markdown.js"), filepath.Join("web", "inbox", "desk.js"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("desk.js handoff-strip runtime harness failed: %v\n%s", err, string(out))
 	}
 }
