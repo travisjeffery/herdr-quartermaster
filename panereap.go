@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -48,6 +49,10 @@ const (
 	paneReapClassIdle     = "idle"
 
 	antigravityKeyringSentinelName = "antigravity-keyring-unavailable"
+	// minKeyringSentinelStaleAge floors non-forced sentinel cleanup so
+	// finished_grace="0s" cannot delete a brand-new sentinel during a live
+	// keyring outage.
+	minKeyringSentinelStaleAge = defaultReaperSidecarInterval
 )
 
 // paneReapMark records when a bead's pane became reap-eligible and why.
@@ -144,14 +149,16 @@ func (g *paneReapGate) recordSidecarSweep(now time.Time) {
 
 // paneReapEnv injects external dependencies for pane and sidecar reaping tests.
 type paneReapEnv struct {
-	observe        func() ([]Agent, bool, error)
-	closePane      func(host, pane string) error
-	hasLiveAsk     func(a *Agent) bool
-	listClosed     func() ([]Bead, error)
-	loadReviewLoop func(id string) (ReviewLoopState, bool, error)
-	loadCouncil    func(id string) (CouncilState, bool, error)
-	selfPaneID     func() string
-	sidecar        *sidecarReapEnv
+	observe         func() ([]Agent, bool, error)
+	closePane       func(host, pane string) error
+	hasLiveAsk      func(a *Agent) bool
+	listClosed      func() ([]Bead, error)
+	listReviewLoops func() ([]ReviewLoopState, error)
+	listCouncils    func() ([]CouncilState, error)
+	loadReviewLoop  func(id string) (ReviewLoopState, bool, error)
+	loadCouncil     func(id string) (CouncilState, bool, error)
+	selfPaneID      func() string
+	sidecar         *sidecarReapEnv
 }
 
 // reaperProtectedAgents returns the normalized agent names that the reaper
@@ -407,10 +414,26 @@ func hasActiveWorkflowRun(runs []Run) bool {
 	return false
 }
 
+// reviewLoopKeepsActiveReviewer reports whether rl's current ReviewerBead is
+// still needed for an active or reusable review round (pending review, or
+// changes_requested below the round cap where round N+1 reuses ReviewerBead
+// via tell). Unknown states fail closed and keep the reviewer.
+func reviewLoopKeepsActiveReviewer(rl ReviewLoopState) bool {
+	switch rl.State {
+	case reviewStateApproved, reviewStateEscalated:
+		return false
+	case reviewStateChanges:
+		return !reviewRoundCapReached(rl.CurrentRound, rl.MaxRounds)
+	default:
+		return true
+	}
+}
+
 // supersededReviewBeads returns reviewer helper bead IDs from a review loop
-// that are no longer the active pending reviewer (prior rounds, completed
-// reviews, or pending-resolve helpers).
+// that are no longer the active or reusable reviewer (prior rounds, completed
+// or capped reviews, or pending-resolve helpers).
 func supersededReviewBeads(rl ReviewLoopState) []string {
+	keepActive := reviewLoopKeepsActiveReviewer(rl)
 	seen := map[string]bool{}
 	var out []string
 	add := func(id string) {
@@ -418,7 +441,7 @@ func supersededReviewBeads(rl ReviewLoopState) []string {
 		if id == "" || id == rl.Bead || seen[id] {
 			return
 		}
-		if rl.State == reviewStatePending && id == rl.ReviewerBead {
+		if keepActive && id == rl.ReviewerBead {
 			return
 		}
 		seen[id] = true
@@ -430,7 +453,7 @@ func supersededReviewBeads(rl ReviewLoopState) []string {
 	for _, rb := range rl.PendingResolveBeads {
 		add(rb)
 	}
-	if rl.State != reviewStatePending && rl.ReviewerSpawned && rl.ReviewerBead != "" {
+	if !keepActive && rl.ReviewerSpawned && rl.ReviewerBead != "" {
 		add(rl.ReviewerBead)
 	}
 	sort.Strings(out)
@@ -464,34 +487,56 @@ func allReviewHelperBeads(rl ReviewLoopState) []string {
 	return out
 }
 
+func councilRunTerminal(status string) bool {
+	return status == councilRunSubmitted || status == councilRunFailed || status == councilRunTimedOut || status == councilRunCanceled
+}
+
 // supersededCouncilBeads returns council member/chair helper bead IDs whose
-// work is terminal or whose council is no longer active.
+// work is terminal, pending deferred resolve, or whose council is no longer
+// active.
 func supersededCouncilBeads(cs CouncilState) []string {
+	active := cs.isActive()
+	activeHelpers := map[string]bool{}
+	if active {
+		for _, m := range cs.Members {
+			if !councilRunTerminal(m.Status) {
+				if id := strings.TrimSpace(m.HelperBead); id != "" {
+					activeHelpers[id] = true
+				}
+			}
+		}
+		if id := strings.TrimSpace(cs.Chair.HelperBead); id != "" {
+			activeHelpers[id] = true
+		}
+	}
 	seen := map[string]bool{}
 	var out []string
 	add := func(id string) {
 		id = strings.TrimSpace(id)
-		if id == "" || id == cs.Bead || seen[id] {
+		if id == "" || id == cs.Bead || seen[id] || activeHelpers[id] {
 			return
 		}
 		seen[id] = true
 		out = append(out, id)
 	}
-	active := cs.isActive()
 	for _, m := range cs.Members {
-		if !active || m.Status == councilRunSubmitted || m.Status == councilRunFailed || m.Status == councilRunTimedOut || m.Status == councilRunCanceled {
+		if !active || councilRunTerminal(m.Status) {
 			add(m.HelperBead)
 		}
 	}
 	if !active {
 		add(cs.Chair.HelperBead)
 	}
+	for _, rb := range cs.PendingResolveBeads {
+		add(rb)
+	}
 	sort.Strings(out)
 	return out
 }
 
-// allCouncilHelperBeads returns every member and chair helper bead ID created
-// for a council (used when the target bead itself is closed/resolved).
+// allCouncilHelperBeads returns every member, chair, and pending-resolve helper
+// bead ID created for a council (used when the target bead itself is
+// closed/resolved).
 func allCouncilHelperBeads(cs CouncilState) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -507,6 +552,9 @@ func allCouncilHelperBeads(cs CouncilState) []string {
 		add(m.HelperBead)
 	}
 	add(cs.Chair.HelperBead)
+	for _, rb := range cs.PendingResolveBeads {
+		add(rb)
+	}
 	sort.Strings(out)
 	return out
 }
@@ -671,16 +719,21 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 	marks := st.PaneReaps
 	st.PaneReaps = keep
 	justReaped := map[string]bool{}
+	refused := map[string]bool{}
 	for _, act := range actions {
 		if !t.reapGuardWithProtected(act, protected) {
 			// Fresh state does not prove this exact pane is still eligible;
-			// keep the mark and let a later pass decide.
+			// keep the mark and refuse sidecar reaping for this bead too.
 			st.PaneReaps[act.Bead] = marks[act.Bead]
+			refused[act.Bead] = true
+			delete(closedBeads, act.Bead)
 			continue
 		}
 		if err := t.closeReapedPane(act); err != nil {
 			t.logf("reap pane %s (%s): %v", act.Bead, act.Reason, err)
 			st.PaneReaps[act.Bead] = marks[act.Bead]
+			refused[act.Bead] = true
+			delete(closedBeads, act.Bead)
 			continue
 		}
 		justReaped[act.Bead] = true
@@ -690,9 +743,17 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 		}
 		t.logf("reaped %s pane for %s (%s); worktree and session logs kept", kind, act.Bead, act.Reason)
 	}
+	// Any finished mark still retained in st.PaneReaps (grace not elapsed,
+	// focused, working, replacement pane, incomplete listing, or refused)
+	// stays alive on this tick and must not lose its sidecar via closedBeads.
+	for id, m := range st.PaneReaps {
+		if !m.isIdle() {
+			delete(closedBeads, id)
+		}
+	}
 
 	// 6. Sweep stale/orphaned agy ACP sidecars and stale keyring sentinels.
-	t.sweepAgySidecars(st, threads, agents, complete, protected, prompted, closedBeads, justReaped, now)
+	t.sweepAgySidecars(st, threads, protected, prompted, closedBeads, justReaped, refused, now)
 }
 
 func (t Ticker) logf(format string, args ...any) {
@@ -740,10 +801,89 @@ func (t Ticker) listClosedForReap() ([]Bead, error) {
 	return t.beads.list("--status", StatusClosed, "--brief")
 }
 
+func (t Ticker) listReviewLoopsForReap(threads []Thread) []ReviewLoopState {
+	if t.paneReapEnv != nil && t.paneReapEnv.listReviewLoops != nil {
+		list, err := t.paneReapEnv.listReviewLoops()
+		if err != nil {
+			t.logf("reap list review loops: %v", err)
+			return nil
+		}
+		return list
+	}
+	if t.paneReapEnv != nil && t.paneReapEnv.loadReviewLoop != nil {
+		var list []ReviewLoopState
+		for _, th := range threads {
+			if rl, ok, err := t.paneReapEnv.loadReviewLoop(th.Bead.ID); err == nil && ok {
+				list = append(list, rl)
+			}
+		}
+		return list
+	}
+	list, err := listReviewLoops()
+	if err != nil {
+		t.logf("reap list review loops: %v", err)
+		return nil
+	}
+	return list
+}
+
+func (t Ticker) listCouncilsForReap(threads []Thread) []CouncilState {
+	if t.paneReapEnv != nil && t.paneReapEnv.listCouncils != nil {
+		list, err := t.paneReapEnv.listCouncils()
+		if err != nil {
+			t.logf("reap list councils: %v", err)
+			return nil
+		}
+		return list
+	}
+	if t.paneReapEnv != nil && t.paneReapEnv.loadCouncil != nil {
+		var list []CouncilState
+		for _, th := range threads {
+			if cs, ok, err := t.paneReapEnv.loadCouncil(th.Bead.ID); err == nil && ok {
+				list = append(list, cs)
+			}
+		}
+		return list
+	}
+	list, err := listCouncils()
+	if err != nil {
+		t.logf("reap list councils: %v", err)
+		return nil
+	}
+	return list
+}
+
 func (t Ticker) collectSupersededHelpers(threads []Thread, agents map[string]Agent, protected, prompted map[string]bool) map[string]string {
+	loops := t.listReviewLoopsForReap(threads)
+	councils := t.listCouncilsForReap(threads)
+
+	activeHelpers := map[string]bool{}
+	for _, rl := range loops {
+		if reviewLoopKeepsActiveReviewer(rl) {
+			if id := strings.TrimSpace(rl.ReviewerBead); id != "" {
+				activeHelpers[id] = true
+			}
+		}
+	}
+	for _, cs := range councils {
+		if !cs.isActive() {
+			continue
+		}
+		for _, m := range cs.Members {
+			if !councilRunTerminal(m.Status) {
+				if id := strings.TrimSpace(m.HelperBead); id != "" {
+					activeHelpers[id] = true
+				}
+			}
+		}
+		if id := strings.TrimSpace(cs.Chair.HelperBead); id != "" {
+			activeHelpers[id] = true
+		}
+	}
+
 	out := map[string]string{}
 	record := func(hid, reason string) {
-		if prompted[hid] {
+		if prompted[hid] || activeHelpers[hid] {
 			return
 		}
 		name := agentName(hid)
@@ -758,16 +898,14 @@ func (t Ticker) collectSupersededHelpers(threads []Thread, agents map[string]Age
 			out[hid] = reason
 		}
 	}
-	for _, th := range threads {
-		if rl, ok, err := t.loadReviewLoopForReap(th.Bead.ID); err == nil && ok {
-			for _, hid := range supersededReviewBeads(rl) {
-				record(hid, "superseded review")
-			}
+	for _, rl := range loops {
+		for _, hid := range supersededReviewBeads(rl) {
+			record(hid, "superseded review")
 		}
-		if cs, ok, err := t.loadCouncilForReap(th.Bead.ID); err == nil && ok {
-			for _, hid := range supersededCouncilBeads(cs) {
-				record(hid, "superseded helper")
-			}
+	}
+	for _, cs := range councils {
+		for _, hid := range supersededCouncilBeads(cs) {
+			record(hid, "superseded helper")
 		}
 	}
 	return out
@@ -835,6 +973,31 @@ func (t Ticker) reapGuard(act paneReapAction) bool {
 	return t.reapGuardWithProtected(act, reaperProtectedAgents(t.cfg))
 }
 
+func (t Ticker) observeForReap() ([]Agent, bool, error) {
+	observe := t.paneReapObserve
+	if observe == nil && t.paneReapEnv != nil && t.paneReapEnv.observe != nil {
+		observe = t.paneReapEnv.observe
+	}
+	if observe == nil {
+		observe = t.herdr.observedAgents
+	}
+	return observe()
+}
+
+func localAgentsByName(list []Agent) map[string]Agent {
+	byName := make(map[string]Agent, len(list))
+	for _, a := range list {
+		if a.Name == "" {
+			continue
+		}
+		if a.Host != "" && a.Host != localHost {
+			continue
+		}
+		byName[a.Name] = a
+	}
+	return byName
+}
+
 func (t Ticker) reapGuardWithProtected(act paneReapAction, protected map[string]bool) bool {
 	targetName := agentName(act.Bead)
 	if protected[targetName] {
@@ -843,14 +1006,7 @@ func (t Ticker) reapGuardWithProtected(act paneReapAction, protected map[string]
 	if selfPane := t.selfPaneID(); selfPane != "" && act.Pane == selfPane {
 		return false
 	}
-	observe := t.paneReapObserve
-	if observe == nil && t.paneReapEnv != nil && t.paneReapEnv.observe != nil {
-		observe = t.paneReapEnv.observe
-	}
-	if observe == nil {
-		observe = t.herdr.observedAgents
-	}
-	fresh, complete, err := observe()
+	fresh, complete, err := t.observeForReap()
 	if err != nil || !complete {
 		return false
 	}
@@ -929,92 +1085,105 @@ func reapClosedBeadPanesWithEnv(cfg Config, h Herdr, env *paneReapEnv, beadID st
 		}
 	}
 
-	observe := h.observedAgents
-	if env != nil && env.observe != nil {
-		observe = env.observe
-	}
-	fresh, complete, err := observe()
+	fresh, complete, err := tk.observeForReap()
 	if err != nil || !complete {
 		return 0
 	}
-	byName := map[string]Agent{}
-	for _, a := range fresh {
-		if a.Name != "" {
-			byName[a.Name] = a
-		}
-	}
+	byName := localAgentsByName(fresh)
 
 	reapedCount := 0
 	closedSet := map[string]bool{}
 	justReaped := map[string]bool{}
+	refused := map[string]bool{}
+	selfPane := tk.selfPaneID()
 	for _, c := range cands {
-		closedSet[c.bead] = true
 		a, ok := byName[agentName(c.bead)]
-		if !ok || a.PaneID == "" || a.Backend == rpcBackend || a.Focused || !agentReady(&a) {
-			continue
+		if ok {
+			if a.Backend == rpcBackend || a.Focused || !agentReady(&a) || (selfPane != "" && a.PaneID == selfPane) || tk.paneHasLiveAsk(&a) {
+				refused[c.bead] = true
+				continue
+			}
+			if a.PaneID != "" {
+				act := paneReapAction{
+					Bead:   c.bead,
+					Pane:   a.PaneID,
+					Host:   a.Host,
+					Reason: c.reason,
+					Class:  paneReapClassFinished,
+				}
+				if !tk.reapGuardWithProtected(act, protected) {
+					refused[c.bead] = true
+					continue
+				}
+				if err := tk.closeReapedPane(act); err != nil {
+					refused[c.bead] = true
+					continue
+				}
+				reapedCount++
+				justReaped[c.bead] = true
+				closedSet[c.bead] = true
+				if w != nil {
+					fmt.Fprintf(w, "reaped pane %s for %s (%s); worktree and session logs kept\n", act.Pane, act.Bead, act.Reason)
+				}
+				continue
+			}
 		}
-		act := paneReapAction{
-			Bead:   c.bead,
-			Pane:   a.PaneID,
-			Host:   a.Host,
-			Reason: c.reason,
-			Class:  paneReapClassFinished,
-		}
-		if !tk.reapGuardWithProtected(act, protected) {
-			continue
-		}
-		if err := tk.closeReapedPane(act); err != nil {
-			continue
-		}
-		reapedCount++
-		justReaped[c.bead] = true
-		if w != nil {
-			fmt.Fprintf(w, "reaped pane %s for %s (%s); worktree and session logs kept\n", act.Pane, act.Bead, act.Reason)
-		}
+		closedSet[c.bead] = true
 	}
 
 	// Targeted sidecar cleanup strictly scoped to this bead and its helpers.
 	if senv, ok := tk.effectiveSidecarEnv(); ok && cfg.Reaper.sidecarTTL() > 0 {
-		procs, perr := senv.listSidecars(now)
-		if perr == nil {
-			var scoped []agySidecarProc
-			for _, p := range procs {
-				if closedSet[p.Bead] {
-					scoped = append(scoped, p)
+		reapedSidecars := 0
+		if senv.listSidecars != nil && senv.verifySidecar != nil && senv.terminate != nil {
+			if procs, perr := senv.listSidecars(now); perr == nil {
+				var scoped []agySidecarProc
+				for _, p := range procs {
+					if closedSet[p.Bead] || justReaped[p.Bead] {
+						scoped = append(scoped, p)
+					}
+				}
+				if len(scoped) > 0 {
+					freshAgents := map[string]Agent{}
+					freshComplete := false
+					if freshList, okComplete, oerr := tk.observeForReap(); oerr == nil {
+						freshAgents = localAgentsByName(freshList)
+						freshComplete = okComplete
+					}
+					acts := planSidecarReaps(sidecarPlanInput{
+						Procs:          scoped,
+						Agents:         freshAgents,
+						AgentsComplete: freshComplete,
+						Protected:      protected,
+						ClosedBeads:    closedSet,
+						JustReaped:     justReaped,
+						Refused:        refused,
+						HasLiveAsk:     tk.paneHasLiveAsk,
+						IsRPCBead:      senv.isRPCBead,
+						PIDAlive:       senv.pidAlive,
+						SelfPID:        senv.selfPID,
+						SelfPaneID:     senv.selfPaneID,
+						ProtectedDirs:  senv.protectedDirs,
+						FinishedGrace:  cfg.Reaper.finishedGrace(),
+						SidecarTTL:     cfg.Reaper.sidecarTTL(),
+						Now:            now,
+					})
+					for _, act := range acts {
+						if senv.verifySidecar == nil || !senv.verifySidecar(act) {
+							continue
+						}
+						if err := senv.terminate(act.PID); err != nil {
+							continue
+						}
+						reapedSidecars++
+						if w != nil {
+							fmt.Fprintf(w, "reaped stale agy sidecar pid %d for %s (%s)\n", act.PID, act.Bead, act.Reason)
+						}
+					}
 				}
 			}
-			acts := planSidecarReaps(sidecarPlanInput{
-				Procs:          scoped,
-				Agents:         byName,
-				AgentsComplete: complete,
-				Protected:      protected,
-				ClosedBeads:    closedSet,
-				JustReaped:     justReaped,
-				HasLiveAsk:     tk.paneHasLiveAsk,
-				PIDAlive:       senv.pidAlive,
-				SelfPID:        senv.selfPID,
-				SelfPaneID:     senv.selfPaneID,
-				ProtectedDirs:  senv.protectedDirs,
-				FinishedGrace:  cfg.Reaper.finishedGrace(),
-				SidecarTTL:     cfg.Reaper.sidecarTTL(),
-				Now:            now,
-			})
-			reapedSidecars := 0
-			for _, act := range acts {
-				if !senv.verifySidecar(act) {
-					continue
-				}
-				if err := senv.terminate(act.PID); err != nil {
-					continue
-				}
-				reapedSidecars++
-				if w != nil {
-					fmt.Fprintf(w, "reaped stale agy sidecar pid %d for %s (%s)\n", act.PID, act.Bead, act.Reason)
-				}
-			}
-			if reapedCount > 0 || reapedSidecars > 0 {
-				_, _ = cleanStaleKeyringSentinel(senv.sentinelPath, true, cfg.Reaper.finishedGrace(), now)
-			}
+		}
+		if reapedCount > 0 || reapedSidecars > 0 {
+			_, _ = cleanStaleKeyringSentinel(senv.sentinelPath, true, cfg.Reaper.finishedGrace(), now)
 		}
 	}
 
@@ -1035,7 +1204,10 @@ type agySidecarProc struct {
 	GeminiDir        string
 	Bead             string // QUARTERMASTER_BEAD from process environ
 	Role             string // QUARTERMASTER_ROLE from process environ
-	CoordinatorLayer string // QUARTERMASTER_COORDINATOR_LAYER from process environ
+	CoordinatorLayer string // QUARTERMASTER_LAYER or legacy QUARTERMASTER_COORDINATOR_LAYER
+	RPCWorker        bool   // QUARTERMASTER_RPC / QUARTERMASTER_RPC_PARK_FILE / QUARTERMASTER_RPC_HANDOFF_FILE
+	InboxRunner      bool   // QUARTERMASTER_INBOX_RUNNER
+	Verifier         bool   // QUARTERMASTER_VERIFIER
 	PaneID           string // HERDR_PANE_ID from process environ
 	Cwd              string
 }
@@ -1053,6 +1225,7 @@ type sidecarReapEnv struct {
 	verifySidecar func(act sidecarReapAction) bool
 	terminate     func(pid int) error
 	pidAlive      func(pid int) bool
+	isRPCBead     func(id string) bool
 	sentinelPath  string
 	selfPID       int
 	selfPaneID    string
@@ -1065,6 +1238,87 @@ func defaultAntigravityKeyringSentinelPath() string {
 		return ""
 	}
 	return filepath.Join(home, ".gemini", "antigravity-cli", "cache", antigravityKeyringSentinelName)
+}
+
+func sidecarTempDirs() []string {
+	var dirs []string
+	add := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		dirs = append(dirs, clean)
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+			rClean := filepath.Clean(resolved)
+			if rClean != clean {
+				dirs = append(dirs, rClean)
+			}
+		}
+	}
+	add(os.TempDir())
+	add("/tmp")
+	return dirs
+}
+
+func evalOrCleanPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(p)
+}
+
+func pathWithinTempDirs(p string, tempDirs []string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	return pathWithinAnyDir(p, tempDirs) || pathWithinAnyDir(evalOrCleanPath(p), tempDirs)
+}
+
+func liveSidecarAllowed(h Herdr, statePath, beadsDir string, tempDirs []string) bool {
+	return liveSidecarAllowedWith(h, statePath, beadsDir, tempDirs, exec.LookPath)
+}
+
+// liveSidecarAllowedWith permits live host /proc sidecar scanning and keyring
+// sentinel cleanup for real local Herdr sessions (including real installed
+// HERDR_BIN_PATH such as /usr/bin/herdr) while rejecting remote hosts,
+// zero-value Herdr clients, and synthetic/temp-dir test stubs.
+func liveSidecarAllowedWith(h Herdr, statePath, beadsDir string, tempDirs []string, lookPath func(string) (string, error)) bool {
+	if h.machine != "" || h.hostName() != localHost {
+		return false
+	}
+	bin := strings.TrimSpace(h.bin)
+	if bin == "" {
+		return false
+	}
+	binPath := bin
+	if !filepath.IsAbs(binPath) {
+		if lookPath == nil {
+			return false
+		}
+		resolved, err := lookPath(binPath)
+		if err != nil || strings.TrimSpace(resolved) == "" {
+			return false
+		}
+		binPath = resolved
+	}
+	if pathWithinTempDirs(binPath, tempDirs) {
+		return false
+	}
+	if sock := strings.TrimSpace(h.socket); sock != "" && pathWithinTempDirs(sock, tempDirs) {
+		return false
+	}
+	if strings.TrimSpace(statePath) == "" || pathWithinTempDirs(statePath, tempDirs) {
+		return false
+	}
+	if strings.TrimSpace(beadsDir) != "" && pathWithinTempDirs(beadsDir, tempDirs) {
+		return false
+	}
+	return true
 }
 
 func (t Ticker) effectiveSidecarEnv() (sidecarReapEnv, bool) {
@@ -1083,13 +1337,7 @@ func (t Ticker) effectiveSidecarEnv() (sidecarReapEnv, bool) {
 	if t.paneReapObserve != nil || t.paneReapClose != nil || t.paneReapEnv != nil {
 		return sidecarReapEnv{}, false
 	}
-	if t.herdr.machine != "" || t.herdr.hostName() != localHost {
-		return sidecarReapEnv{}, false
-	}
-	if t.herdr.bin != "herdr" || os.Getenv("HERDR_BIN_PATH") != "" {
-		return sidecarReapEnv{}, false
-	}
-	if t.beads.dir != "" {
+	if !liveSidecarAllowed(t.herdr, stateDir(), t.beads.dir, sidecarTempDirs()) {
 		return sidecarReapEnv{}, false
 	}
 	ownUID := os.Getuid()
@@ -1112,6 +1360,7 @@ func (t Ticker) effectiveSidecarEnv() (sidecarReapEnv, bool) {
 			return err
 		},
 		pidAlive:      sidecarPIDAlive,
+		isRPCBead:     rpcExists,
 		sentinelPath:  defaultAntigravityKeyringSentinelPath(),
 		selfPID:       os.Getpid(),
 		selfPaneID:    t.selfPaneID(),
@@ -1127,12 +1376,15 @@ func sidecarPIDAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-func (t Ticker) sweepAgySidecars(st *TickerState, threads []Thread, agents map[string]Agent, complete bool, protected, prompted, closedBeads, justReaped map[string]bool, now time.Time) {
+func (t Ticker) sweepAgySidecars(st *TickerState, threads []Thread, protected, prompted, closedBeads, justReaped, refused map[string]bool, now time.Time) {
 	if t.cfg.Reaper.sidecarTTL() <= 0 {
 		return
 	}
 	senv, ok := t.effectiveSidecarEnv()
 	if !ok {
+		return
+	}
+	if senv.listSidecars == nil || senv.verifySidecar == nil || senv.terminate == nil {
 		return
 	}
 	due := len(justReaped) > 0 || t.reapGate.sidecarSweepDue(now, t.cfg.Reaper.sidecarInterval())
@@ -1146,29 +1398,40 @@ func (t Ticker) sweepAgySidecars(st *TickerState, threads []Thread, agents map[s
 		t.logf("reap agy sidecars: %v", err)
 		return
 	}
-	actions := planSidecarReaps(sidecarPlanInput{
-		Procs:          procs,
-		Threads:        threads,
-		Snapshots:      st.Threads,
-		Marks:          st.PaneReaps,
-		Agents:         agents,
-		AgentsComplete: complete,
-		Protected:      protected,
-		Prompted:       prompted,
-		ClosedBeads:    closedBeads,
-		JustReaped:     justReaped,
-		HasLiveAsk:     t.paneHasLiveAsk,
-		PIDAlive:       senv.pidAlive,
-		SelfPID:        senv.selfPID,
-		SelfPaneID:     senv.selfPaneID,
-		ProtectedDirs:  senv.protectedDirs,
-		FinishedGrace:  t.cfg.Reaper.finishedGrace(),
-		SidecarTTL:     t.cfg.Reaper.sidecarTTL(),
-		Now:            now,
-	})
+	var actions []sidecarReapAction
+	if len(procs) > 0 {
+		freshAgents := map[string]Agent{}
+		freshComplete := false
+		if freshList, okComplete, oerr := t.observeForReap(); oerr == nil {
+			freshAgents = localAgentsByName(freshList)
+			freshComplete = okComplete
+		}
+		actions = planSidecarReaps(sidecarPlanInput{
+			Procs:          procs,
+			Threads:        threads,
+			Snapshots:      st.Threads,
+			Marks:          st.PaneReaps,
+			Agents:         freshAgents,
+			AgentsComplete: freshComplete,
+			Protected:      protected,
+			Prompted:       prompted,
+			ClosedBeads:    closedBeads,
+			JustReaped:     justReaped,
+			Refused:        refused,
+			HasLiveAsk:     t.paneHasLiveAsk,
+			IsRPCBead:      senv.isRPCBead,
+			PIDAlive:       senv.pidAlive,
+			SelfPID:        senv.selfPID,
+			SelfPaneID:     senv.selfPaneID,
+			ProtectedDirs:  senv.protectedDirs,
+			FinishedGrace:  t.cfg.Reaper.finishedGrace(),
+			SidecarTTL:     t.cfg.Reaper.sidecarTTL(),
+			Now:            now,
+		})
+	}
 	reaped := 0
 	for _, act := range actions {
-		if senv.verifySidecar != nil && !senv.verifySidecar(act) {
+		if senv.verifySidecar == nil || !senv.verifySidecar(act) {
 			continue
 		}
 		if err := senv.terminate(act.PID); err != nil {
@@ -1197,7 +1460,9 @@ type sidecarPlanInput struct {
 	Prompted       map[string]bool
 	ClosedBeads    map[string]bool
 	JustReaped     map[string]bool
+	Refused        map[string]bool
 	HasLiveAsk     func(*Agent) bool
+	IsRPCBead      func(string) bool
 	PIDAlive       func(int) bool
 	SelfPID        int
 	SelfPaneID     string
@@ -1210,9 +1475,10 @@ type sidecarPlanInput struct {
 // planSidecarReaps selects stale or orphaned `agy acp --gemini-dir` worker
 // sidecar PIDs to terminate with SIGTERM. It strictly preserves coordinator,
 // desk, quartermaster-exec, interactive agy/pi sessions (no QUARTERMASTER_BEAD),
-// the caller's own process/pane, native pi-rpc workers, focused panes, and any
-// active working, blocked-at-prompt, in-review, ready-to-merge, checks-failing,
-// or rolling-out worker.
+// the caller's own process/pane, native pi-rpc workers, headless inbox runners,
+// read-only verifiers, focused panes, refused panes, and any active working,
+// blocked-at-prompt, in-review, ready-to-merge, checks-failing, or rolling-out
+// worker.
 func planSidecarReaps(in sidecarPlanInput) []sidecarReapAction {
 	if in.SidecarTTL <= 0 || len(in.Procs) == 0 {
 		return nil
@@ -1246,7 +1512,7 @@ func planSidecarReaps(in sidecarPlanInput) []sidecarReapAction {
 		if in.SelfPID > 0 && (p.PID == in.SelfPID || p.PPID == in.SelfPID) {
 			continue
 		}
-		if p.CoordinatorLayer != "" {
+		if p.CoordinatorLayer != "" || p.RPCWorker || p.InboxRunner || p.Verifier {
 			continue
 		}
 		// Never touch interactive agy or non-Quartermaster pi sessions.
@@ -1279,17 +1545,22 @@ func planSidecarReaps(in sidecarPlanInput) []sidecarReapAction {
 			continue
 		}
 
+		if in.Refused[p.Bead] {
+			continue
+		}
+		if in.IsRPCBead != nil && in.IsRPCBead(p.Bead) {
+			continue
+		}
+
 		a, hasAgent := in.Agents[name]
 
 		// 2. Just-reaped pane or confirmed closed bead.
 		if in.JustReaped[p.Bead] || in.ClosedBeads[p.Bead] {
-			if !in.JustReaped[p.Bead] {
-				if !in.AgentsComplete {
-					continue
-				}
-				if hasAgent && (a.Focused || !agentReady(&a) || hasAsk(&a) || a.Backend == rpcBackend) {
-					continue
-				}
+			if hasAgent && (a.Focused || !agentReady(&a) || hasAsk(&a) || a.Backend == rpcBackend) {
+				continue
+			}
+			if !in.JustReaped[p.Bead] && (!in.AgentsComplete || (hasAgent && p.Age < in.FinishedGrace)) {
+				continue
 			}
 			reason := "closed bead agy sidecar"
 			if in.JustReaped[p.Bead] {
@@ -1401,8 +1672,13 @@ func cleanStaleKeyringSentinel(path string, force bool, staleAfter time.Duration
 	if !fi.Mode().IsRegular() {
 		return false, fmt.Errorf("refusing to remove non-regular sentinel %s (%s)", path, fi.Mode())
 	}
-	if !force && now.Sub(fi.ModTime()) < staleAfter {
-		return false, nil
+	if !force {
+		if staleAfter < minKeyringSentinelStaleAge {
+			staleAfter = minKeyringSentinelStaleAge
+		}
+		if now.Sub(fi.ModTime()) < staleAfter {
+			return false, nil
+		}
 	}
 	if err := os.Remove(path); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -1468,22 +1744,23 @@ func parseProcCmdline(raw []byte) []string {
 	return out
 }
 
-func parseProcStat(raw []byte) (ppid int, startTicks uint64, ok bool) {
+func parseProcStat(raw []byte) (state string, ppid int, startTicks uint64, ok bool) {
 	s := strings.TrimSpace(string(raw))
 	idx := strings.LastIndexByte(s, ')')
 	if idx < 0 || idx+1 >= len(s) {
-		return 0, 0, false
+		return "", 0, 0, false
 	}
 	fields := strings.Fields(s[idx+1:])
 	if len(fields) < 20 {
-		return 0, 0, false
+		return "", 0, 0, false
 	}
+	state = fields[0]
 	p, err1 := strconv.Atoi(fields[1])
 	st, err2 := strconv.ParseUint(fields[19], 10, 64)
 	if err1 != nil || err2 != nil {
-		return 0, 0, false
+		return "", 0, 0, false
 	}
-	return p, st, true
+	return state, p, st, true
 }
 
 func parseProcEnviron(raw []byte) map[string]string {
@@ -1541,8 +1818,8 @@ func readProcOneAgySidecar(procRoot string, pid int, ownUID int, uptimeSec float
 	if err != nil {
 		return agySidecarProc{}, false
 	}
-	ppid, startTicks, ok := parseProcStat(statRaw)
-	if !ok {
+	state, ppid, startTicks, ok := parseProcStat(statRaw)
+	if !ok || state == "Z" || state == "X" || state == "x" {
 		return agySidecarProc{}, false
 	}
 	var envMap map[string]string
@@ -1556,6 +1833,13 @@ func readProcOneAgySidecar(procRoot string, pid int, ownUID int, uptimeSec float
 			age = time.Duration(elapsed * float64(time.Second))
 		}
 	}
+	coordLayer := strings.TrimSpace(envMap[layerEnv])
+	if coordLayer == "" {
+		coordLayer = strings.TrimSpace(envMap[layerEnvLegacy])
+	}
+	rpcWorker := strings.TrimSpace(envMap["QUARTERMASTER_RPC"]) != "" ||
+		strings.TrimSpace(envMap["QUARTERMASTER_RPC_PARK_FILE"]) != "" ||
+		strings.TrimSpace(envMap["QUARTERMASTER_RPC_HANDOFF_FILE"]) != ""
 	return agySidecarProc{
 		PID:              pid,
 		PPID:             ppid,
@@ -1565,7 +1849,10 @@ func readProcOneAgySidecar(procRoot string, pid int, ownUID int, uptimeSec float
 		GeminiDir:        geminiDir,
 		Bead:             strings.TrimSpace(envMap["QUARTERMASTER_BEAD"]),
 		Role:             strings.TrimSpace(envMap["QUARTERMASTER_ROLE"]),
-		CoordinatorLayer: strings.TrimSpace(envMap["QUARTERMASTER_COORDINATOR_LAYER"]),
+		CoordinatorLayer: coordLayer,
+		RPCWorker:        rpcWorker,
+		InboxRunner:      strings.TrimSpace(envMap[mcpEnvInboxRunner]) != "",
+		Verifier:         strings.TrimSpace(envMap[mcpEnvVerifier]) != "",
 		PaneID:           strings.TrimSpace(envMap["HERDR_PANE_ID"]),
 		Cwd:              cwd,
 	}, true
@@ -1612,6 +1899,9 @@ func verifyProcAgySidecar(procRoot string, ownUID int, act sidecarReapAction) bo
 		return false
 	}
 	if p.GeminiDir != act.GeminiDir || p.Bead != act.Bead {
+		return false
+	}
+	if p.CoordinatorLayer != "" || p.RPCWorker || p.InboxRunner || p.Verifier {
 		return false
 	}
 	if act.StartTicks != 0 && p.StartTicks != act.StartTicks {

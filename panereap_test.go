@@ -1296,3 +1296,614 @@ func TestSweepAgySidecarsIntegrationAndTOCTOU(t *testing.T) {
 		t.Fatalf("pass 3 listCalls = %d, want 2 (after 5m sidecar_interval)", listCalls)
 	}
 }
+
+func TestEffectiveSidecarEnvAcceptsRealHerdrBinPath(t *testing.T) {
+	tmp := t.TempDir()
+	tempDirs := sidecarTempDirs()
+	liveState := "/nonexistent-live-home/.local/state/quartermaster"
+	lookSystem := func(name string) (string, error) {
+		if name == "herdr" {
+			return "/usr/bin/herdr", nil
+		}
+		return "", fmt.Errorf("not found: %s", name)
+	}
+	lookTemp := func(name string) (string, error) {
+		return filepath.Join(tmp, name), nil
+	}
+
+	cases := []struct {
+		name      string
+		h         Herdr
+		statePath string
+		beadsDir  string
+		look      func(string) (string, error)
+		want      bool
+	}{
+		{"real HERDR_BIN_PATH /usr/bin/herdr", Herdr{bin: "/usr/bin/herdr"}, liveState, "", lookSystem, true},
+		{"bare herdr on system PATH", Herdr{bin: "herdr"}, liveState, "", lookSystem, true},
+		{"bare herdr resolving into temp dir", Herdr{bin: "herdr"}, liveState, "", lookTemp, false},
+		{"temp HERDR_BIN_PATH stub", Herdr{bin: filepath.Join(tmp, "herdr")}, liveState, "", lookSystem, false},
+		{"temp state dir rejects live bin", Herdr{bin: "/usr/bin/herdr"}, tmp, "", lookSystem, false},
+		{"temp beads dir rejects live bin", Herdr{bin: "/usr/bin/herdr"}, liveState, tmp, lookSystem, false},
+		{"temp socket rejects live bin", Herdr{bin: "/usr/bin/herdr", socket: filepath.Join(tmp, "herdr.sock")}, liveState, "", lookSystem, false},
+		{"remote machine rejected", Herdr{bin: "/usr/bin/herdr", machine: "remote-box"}, liveState, "", lookSystem, false},
+		{"remote host rejected", Herdr{bin: "/usr/bin/herdr", host: "remote-box"}, liveState, "", lookSystem, false},
+		{"zero-value Herdr rejected", Herdr{}, liveState, "", lookSystem, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := liveSidecarAllowedWith(tc.h, tc.statePath, tc.beadsDir, tempDirs, tc.look); got != tc.want {
+				t.Fatalf("liveSidecarAllowedWith(%+v, %q, %q) = %v, want %v", tc.h, tc.statePath, tc.beadsDir, got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end effectiveSidecarEnv with live HERDR_BIN_PATH=/usr/bin/herdr.
+	t.Setenv("HERDR_BIN_PATH", "/usr/bin/herdr")
+	t.Setenv("QUARTERMASTER_STATE_DIR", liveState)
+	tk := Ticker{cfg: defaultConfig(), herdr: newHerdr()}
+	senv, ok := tk.effectiveSidecarEnv()
+	if !ok {
+		t.Fatal("effectiveSidecarEnv must allow real HERDR_BIN_PATH=/usr/bin/herdr with non-temp stateDir")
+	}
+	if senv.listSidecars == nil || senv.verifySidecar == nil || senv.terminate == nil || senv.isRPCBead == nil {
+		t.Fatalf("effectiveSidecarEnv returned incomplete callbacks: %+v", senv)
+	}
+
+	// Temp-dir HERDR_BIN_PATH stub must disable live /proc scanning.
+	t.Setenv("HERDR_BIN_PATH", filepath.Join(tmp, "herdr"))
+	tkStub := Ticker{cfg: defaultConfig(), herdr: newHerdr()}
+	if _, ok := tkStub.effectiveSidecarEnv(); ok {
+		t.Fatal("effectiveSidecarEnv must reject temp-dir HERDR_BIN_PATH stub")
+	}
+
+	// Temp-dir QUARTERMASTER_STATE_DIR must disable live /proc scanning even with /usr/bin/herdr.
+	t.Setenv("HERDR_BIN_PATH", "/usr/bin/herdr")
+	t.Setenv("QUARTERMASTER_STATE_DIR", tmp)
+	tkTempState := Ticker{cfg: defaultConfig(), herdr: newHerdr()}
+	if _, ok := tkTempState.effectiveSidecarEnv(); ok {
+		t.Fatal("effectiveSidecarEnv must reject temp-dir QUARTERMASTER_STATE_DIR")
+	}
+}
+
+func TestSidecarReapRefusesAfterGuardRefusalAndReobservesFreshHerdr(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	t.Run("reapPanesWithAll skips sidecar kill after reapGuard refusal or close error", func(t *testing.T) {
+		staleAgents := map[string]Agent{
+			"task-wake":      reapAgent("task-wake", "done", false),
+			"task-focus":     reapAgent("task-focus", "done", false),
+			"task-ask":       reapAgent("task-ask", "done", false),
+			"task-failclose": reapAgent("task-failclose", "done", false),
+		}
+		freshAgents := map[string]Agent{
+			"task-wake":      reapAgent("task-wake", "working", false),
+			"task-focus":     reapAgent("task-focus", "done", true),
+			"task-ask":       reapAgent("task-ask", "done", false),
+			"task-failclose": reapAgent("task-failclose", "done", false),
+		}
+		sentinel := filepath.Join(t.TempDir(), antigravityKeyringSentinelName)
+		if err := os.WriteFile(sentinel, []byte("timeout"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(sentinel, now.Add(-time.Minute), now.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+
+		var closedPanes []string
+		var terminated []int
+		cfg := defaultConfig()
+		cfg.Reaper.FinishedGrace = "10m"
+		cfg.Reaper.SidecarTTL = "6h"
+
+		tk := Ticker{
+			log:      log.New(io.Discard, "", 0),
+			cfg:      cfg,
+			reapGate: &paneReapGate{},
+			paneReapEnv: &paneReapEnv{
+				observe: observeAgents(freshAgents),
+				closePane: func(host, pane string) error {
+					if pane == "w1:p-task-failclose" {
+						return fmt.Errorf("herdr close failed")
+					}
+					closedPanes = append(closedPanes, pane)
+					return nil
+				},
+				hasLiveAsk: func(a *Agent) bool { return a != nil && a.Name == "task-ask" },
+				selfPaneID: func() string { return "" },
+				sidecar: &sidecarReapEnv{
+					listSidecars: func(time.Time) ([]agySidecarProc, error) {
+						return []agySidecarProc{
+							{PID: 8101, PPID: 7101, OwnerPID: 7101, GeminiDir: "/h/acp-home-7101-a", Bead: "task-wake", PaneID: "w1:p-task-wake", Age: 20 * time.Minute},
+							{PID: 8102, PPID: 7102, OwnerPID: 7102, GeminiDir: "/h/acp-home-7102-b", Bead: "task-focus", PaneID: "w1:p-task-focus", Age: 20 * time.Minute},
+							{PID: 8103, PPID: 7103, OwnerPID: 7103, GeminiDir: "/h/acp-home-7103-c", Bead: "task-ask", PaneID: "w1:p-task-ask", Age: 20 * time.Minute},
+							{PID: 8104, PPID: 7104, OwnerPID: 7104, GeminiDir: "/h/acp-home-7104-d", Bead: "task-failclose", PaneID: "w1:p-task-failclose", Age: 20 * time.Minute},
+						}, nil
+					},
+					verifySidecar: func(sidecarReapAction) bool { return true },
+					terminate:     func(pid int) error { terminated = append(terminated, pid); return nil },
+					pidAlive:      func(int) bool { return true },
+					sentinelPath:  sentinel,
+					selfPID:       9999,
+				},
+			},
+		}
+
+		old := now.Add(-15 * time.Minute)
+		st := &TickerState{
+			PaneReaps: map[string]paneReapMark{
+				"task-wake":      {Since: old, Reason: "closed", Class: paneReapClassFinished, Pane: "w1:p-task-wake"},
+				"task-focus":     {Since: old, Reason: "closed", Class: paneReapClassFinished, Pane: "w1:p-task-focus"},
+				"task-ask":       {Since: old, Reason: "closed", Class: paneReapClassFinished, Pane: "w1:p-task-ask"},
+				"task-failclose": {Since: old, Reason: "closed", Class: paneReapClassFinished, Pane: "w1:p-task-failclose"},
+			},
+		}
+
+		tk.reapPanes(st, nil, staleAgents, true, nil, now)
+		if len(closedPanes) != 0 {
+			t.Fatalf("closedPanes = %v, want none", closedPanes)
+		}
+		if len(terminated) != 0 {
+			t.Fatalf("terminated = %v, want none when panes were refused or failed close", terminated)
+		}
+		for _, id := range []string{"task-wake", "task-focus", "task-ask", "task-failclose"} {
+			if _, kept := st.PaneReaps[id]; !kept {
+				t.Fatalf("mark for %s should remain after refusal/error", id)
+			}
+		}
+		if _, err := os.Stat(sentinel); err != nil {
+			t.Fatalf("fresh sentinel should survive when nothing was reaped: %v", err)
+		}
+	})
+
+	t.Run("sweepAgySidecars re-observes fresh Herdr for idle sidecars that woke mid-tick", func(t *testing.T) {
+		staleAgents := map[string]Agent{
+			"task-midtick-wake":  {Name: "task-midtick-wake", Status: "done", PaneID: "w1:p-wake", Seq: 5},
+			"task-midtick-focus": {Name: "task-midtick-focus", Status: "done", PaneID: "w1:p-focus", Seq: 5},
+			"task-midtick-seq":   {Name: "task-midtick-seq", Status: "done", PaneID: "w1:p-seq", Seq: 5},
+		}
+		freshAgents := map[string]Agent{
+			"task-midtick-wake":  {Name: "task-midtick-wake", Status: "working", PaneID: "w1:p-wake", Seq: 6},
+			"task-midtick-focus": {Name: "task-midtick-focus", Status: "done", PaneID: "w1:p-focus", Focused: true, Seq: 5},
+			"task-midtick-seq":   {Name: "task-midtick-seq", Status: "done", PaneID: "w1:p-seq", Seq: 6},
+		}
+		var terminated []int
+		cfg := defaultConfig()
+		cfg.Reaper.IdleTTL = "24h"
+		cfg.Reaper.SidecarTTL = "6h"
+
+		tk := Ticker{
+			log:      log.New(io.Discard, "", 0),
+			cfg:      cfg,
+			reapGate: &paneReapGate{},
+			paneReapEnv: &paneReapEnv{
+				observe:    observeAgents(freshAgents),
+				closePane:  func(string, string) error { return nil },
+				selfPaneID: func() string { return "" },
+				sidecar: &sidecarReapEnv{
+					listSidecars: func(time.Time) ([]agySidecarProc, error) {
+						return []agySidecarProc{
+							{PID: 8201, PPID: 7201, OwnerPID: 7201, GeminiDir: "/h/acp-home-7201-a", Bead: "task-midtick-wake", PaneID: "w1:p-wake", Age: 8 * time.Hour},
+							{PID: 8202, PPID: 7202, OwnerPID: 7202, GeminiDir: "/h/acp-home-7202-b", Bead: "task-midtick-focus", PaneID: "w1:p-focus", Age: 8 * time.Hour},
+							{PID: 8203, PPID: 7203, OwnerPID: 7203, GeminiDir: "/h/acp-home-7203-c", Bead: "task-midtick-seq", PaneID: "w1:p-seq", Age: 8 * time.Hour},
+						}, nil
+					},
+					verifySidecar: func(sidecarReapAction) bool { return true },
+					terminate:     func(pid int) error { terminated = append(terminated, pid); return nil },
+					pidAlive:      func(int) bool { return true },
+					selfPID:       9999,
+				},
+			},
+		}
+		idleOld := now.Add(-7 * time.Hour)
+		st := &TickerState{
+			PaneReaps: map[string]paneReapMark{
+				"task-midtick-wake":  {Since: idleOld, Reason: "idle needs_me", Class: paneReapClassIdle, Pane: "w1:p-wake", Seq: 5},
+				"task-midtick-focus": {Since: idleOld, Reason: "idle needs_me", Class: paneReapClassIdle, Pane: "w1:p-focus", Seq: 5},
+				"task-midtick-seq":   {Since: idleOld, Reason: "idle needs_me", Class: paneReapClassIdle, Pane: "w1:p-seq", Seq: 5},
+			},
+		}
+		tk.reapPanes(st, nil, staleAgents, true, nil, now)
+		if len(terminated) != 0 {
+			t.Fatalf("terminated = %v, want none after fresh Herdr observation showed wakeup/focus/seq change", terminated)
+		}
+	})
+
+	t.Run("reapClosedBeadPanesWithEnv skips sidecar kill after guard refusal or mid-run pane start", func(t *testing.T) {
+		// Case 1: initial observe sees done unfocused pane, guard observe sees working -> neither pane nor sidecar reaped.
+		obsCall := 0
+		var terminated []int
+		env := &paneReapEnv{
+			observe: func() ([]Agent, bool, error) {
+				obsCall++
+				if obsCall == 1 {
+					return []Agent{reapAgent("task-close", "done", false)}, true, nil
+				}
+				return []Agent{reapAgent("task-close", "working", false)}, true, nil
+			},
+			closePane:  func(string, string) error { t.Fatal("closePane must not run after guard refusal"); return nil },
+			selfPaneID: func() string { return "" },
+			sidecar: &sidecarReapEnv{
+				listSidecars: func(time.Time) ([]agySidecarProc, error) {
+					return []agySidecarProc{
+						{PID: 8301, PPID: 7301, OwnerPID: 7301, GeminiDir: "/h/acp-home-7301-a", Bead: "task-close", PaneID: "w1:p-task-close", Age: 20 * time.Minute},
+					}, nil
+				},
+				verifySidecar: func(sidecarReapAction) bool { return true },
+				terminate:     func(pid int) error { terminated = append(terminated, pid); return nil },
+				pidAlive:      func(int) bool { return true },
+				selfPID:       9999,
+			},
+		}
+		if n := reapClosedBeadPanesWithEnv(defaultConfig(), Herdr{}, env, "task-close", now, nil); n != 0 || len(terminated) != 0 {
+			t.Fatalf("guard refusal: reaped=%d terminated=%v, want 0/none", n, terminated)
+		}
+
+		// Case 2: initial observe has no pane for task-close, fresh observe before sidecar kill sees live working pane.
+		obsCall2 := 0
+		var terminated2 []int
+		env2 := &paneReapEnv{
+			observe: func() ([]Agent, bool, error) {
+				obsCall2++
+				if obsCall2 == 1 {
+					return nil, true, nil
+				}
+				return []Agent{reapAgent("task-close", "working", false)}, true, nil
+			},
+			closePane:  func(string, string) error { return nil },
+			selfPaneID: func() string { return "" },
+			sidecar: &sidecarReapEnv{
+				listSidecars: func(time.Time) ([]agySidecarProc, error) {
+					return []agySidecarProc{
+						{PID: 8302, PPID: 7302, OwnerPID: 7302, GeminiDir: "/h/acp-home-7302-b", Bead: "task-close", PaneID: "w1:p-task-close", Age: 20 * time.Minute},
+					}, nil
+				},
+				verifySidecar: func(sidecarReapAction) bool { return true },
+				terminate:     func(pid int) error { terminated2 = append(terminated2, pid); return nil },
+				pidAlive:      func(int) bool { return true },
+				selfPID:       9999,
+			},
+		}
+		if n := reapClosedBeadPanesWithEnv(defaultConfig(), Herdr{}, env2, "task-close", now, nil); n != 0 || len(terminated2) != 0 {
+			t.Fatalf("mid-run wakeup: reaped=%d terminated=%v, want 0/none", n, terminated2)
+		}
+	})
+}
+
+func TestSidecarProtectsPrimaryLayerRPCRunnerVerifierAndZombies(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	procRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(procRoot, "uptime"), []byte("40000.00 80000.00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeProc := func(pid int, state string, ppid int, startTicks uint64, env []string) {
+		t.Helper()
+		pdir := filepath.Join(procRoot, fmt.Sprintf("%d", pid))
+		if err := os.MkdirAll(pdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cmdline := []string{"/usr/bin/agy", "acp", "--gemini-dir", fmt.Sprintf("/h/acp-home-%d-x", ppid)}
+		if err := os.WriteFile(filepath.Join(pdir, "cmdline"), []byte(strings.Join(cmdline, "\x00")+"\x00"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fields := make([]string, 20)
+		for i := range fields {
+			fields[i] = "0"
+		}
+		fields[0] = state
+		fields[1] = fmt.Sprintf("%d", ppid)
+		fields[19] = fmt.Sprintf("%d", startTicks)
+		if err := os.WriteFile(filepath.Join(pdir, "stat"), []byte(fmt.Sprintf("%d (agy) %s\n", pid, strings.Join(fields, " "))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "environ"), []byte(strings.Join(env, "\x00")+"\x00"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Protected primary QUARTERMASTER_LAYER, pi-rpc, inbox-runner, verifier, and zombie processes.
+	writeProc(3001, "S", 2901, 1000000, []string{"QUARTERMASTER_BEAD=task-layer-desk", layerEnv + "=" + layerDesk})
+	writeProc(3002, "S", 2902, 1000000, []string{"QUARTERMASTER_BEAD=task-layer-exec", layerEnv + "=" + layerExec})
+	writeProc(3003, "S", 2903, 1000000, []string{"QUARTERMASTER_BEAD=task-rpc-env", "QUARTERMASTER_RPC=1"})
+	writeProc(3004, "S", 2904, 1000000, []string{"QUARTERMASTER_BEAD=task-rpc-park", "QUARTERMASTER_RPC_PARK_FILE=/tmp/park"})
+	writeProc(3005, "S", 2905, 1000000, []string{"QUARTERMASTER_BEAD=task-inbox", mcpEnvInboxRunner + "=1"})
+	writeProc(3006, "S", 2906, 1000000, []string{"QUARTERMASTER_BEAD=task-verifier", mcpEnvVerifier + "=1"})
+	writeProc(3007, "Z", 2907, 1000000, []string{"QUARTERMASTER_BEAD=task-zombie"})
+	writeProc(3008, "S", 2908, 1000000, []string{"QUARTERMASTER_BEAD=task-rpc-disk"})
+	writeProc(3009, "S", 2909, 1000000, []string{"QUARTERMASTER_BEAD=task-detached-ok"})
+
+	procs, err := readProcAgySidecars(procRoot, os.Getuid())
+	if err != nil {
+		t.Fatalf("readProcAgySidecars: %v", err)
+	}
+	byPID := map[int]agySidecarProc{}
+	for _, p := range procs {
+		byPID[p.PID] = p
+	}
+	if _, hasZombie := byPID[3007]; hasZombie {
+		t.Fatal("zombie (state Z) process must be ignored by readProcAgySidecars")
+	}
+	if byPID[3001].CoordinatorLayer != layerDesk || byPID[3002].CoordinatorLayer != layerExec {
+		t.Fatalf("primary QUARTERMASTER_LAYER not parsed: 3001=%+v 3002=%+v", byPID[3001], byPID[3002])
+	}
+	if !byPID[3003].RPCWorker || !byPID[3004].RPCWorker || !byPID[3005].InboxRunner || !byPID[3006].Verifier {
+		t.Fatalf("protected worker flags not parsed: 3003=%+v 3004=%+v 3005=%+v 3006=%+v", byPID[3003], byPID[3004], byPID[3005], byPID[3006])
+	}
+	// verifyProcAgySidecar also rejects protected env and zombie processes fail-closed.
+	for _, pid := range []int{3001, 3002, 3003, 3004, 3005, 3006, 3007} {
+		p := byPID[pid]
+		act := sidecarReapAction{PID: pid, Bead: p.Bead, GeminiDir: p.GeminiDir, StartTicks: 1000000}
+		if pid == 3007 {
+			act = sidecarReapAction{PID: 3007, Bead: "task-zombie", GeminiDir: "/h/acp-home-2907-x", StartTicks: 1000000}
+		}
+		if verifyProcAgySidecar(procRoot, os.Getuid(), act) {
+			t.Fatalf("verifyProcAgySidecar must reject protected/zombie pid %d", pid)
+		}
+	}
+
+	// Simulate transient rpcClient(status) timeout: AgentsComplete=true with empty Agents map,
+	// Age >> finishedGrace (10m). Only genuinely detached non-RPC worker 3009 may be planned.
+	acts := planSidecarReaps(sidecarPlanInput{
+		Procs:          procs,
+		Agents:         map[string]Agent{},
+		AgentsComplete: true,
+		Protected:      reaperProtectedAgents(defaultConfig()),
+		ClosedBeads:    map[string]bool{"task-rpc-env": true, "task-rpc-disk": true, "task-layer-exec": true},
+		IsRPCBead:      func(id string) bool { return id == "task-rpc-disk" },
+		PIDAlive:       func(int) bool { return true },
+		FinishedGrace:  10 * time.Minute,
+		SidecarTTL:     6 * time.Hour,
+		Now:            now,
+	})
+	var gotPIDs []int
+	for _, a := range acts {
+		gotPIDs = append(gotPIDs, a.PID)
+	}
+	if !slices.Equal(gotPIDs, []int{3009}) {
+		t.Fatalf("planned sidecar PIDs = %v, want only [3009] (all layer/rpc/inbox/verifier/isRPCBead protected)", gotPIDs)
+	}
+
+	// Fail-closed when verifySidecar == nil in both sweepAgySidecars and reapClosedBeadPanesWithEnv.
+	sentinel := filepath.Join(t.TempDir(), antigravityKeyringSentinelName)
+	if err := os.WriteFile(sentinel, []byte("timeout"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(sentinel, now.Add(-time.Minute), now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var killed []int
+	nilVerifySidecar := &sidecarReapEnv{
+		listSidecars: func(time.Time) ([]agySidecarProc, error) {
+			return []agySidecarProc{{PID: 3009, PPID: 1, OwnerPID: 2909, GeminiDir: "/h/acp-home-2909-x", Bead: "task-close", Age: time.Hour}}, nil
+		},
+		verifySidecar: nil,
+		terminate:     func(pid int) error { killed = append(killed, pid); return nil },
+		pidAlive:      func(int) bool { return false },
+		sentinelPath:  sentinel,
+		selfPID:       9999,
+	}
+	tk := Ticker{
+		log:      log.New(io.Discard, "", 0),
+		cfg:      defaultConfig(),
+		reapGate: &paneReapGate{},
+		paneReapEnv: &paneReapEnv{
+			observe:    observeAgents(nil),
+			closePane:  func(string, string) error { return nil },
+			selfPaneID: func() string { return "" },
+			sidecar:    nilVerifySidecar,
+		},
+	}
+	tk.reapPanes(&TickerState{}, nil, nil, true, nil, now)
+	if len(killed) != 0 {
+		t.Fatalf("sweepAgySidecars with verifySidecar==nil killed %v, want none", killed)
+	}
+	reapClosedBeadPanesWithEnv(defaultConfig(), Herdr{}, &paneReapEnv{
+		observe:    observeAgents(nil),
+		closePane:  func(string, string) error { return nil },
+		selfPaneID: func() string { return "" },
+		sidecar:    nilVerifySidecar,
+	}, "task-close", now, nil)
+	if len(killed) != 0 {
+		t.Fatalf("reapClosedBeadPanesWithEnv with verifySidecar==nil killed %v, want none", killed)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("fresh sentinel should survive when verifySidecar==nil failed closed: %v", err)
+	}
+}
+
+func TestSupersededReviewKeepsActiveReviewerDuringChangesRequested(t *testing.T) {
+	// Uncapped changes_requested (MaxRounds=0): active round-1/2 ReviewerBead stays alive for next round; prior rev-1 is superseded.
+	rlUncapped := ReviewLoopState{
+		Bead:             "impl-1",
+		State:            reviewStateChanges,
+		CurrentRound:     1,
+		MaxRounds:        0,
+		ReviewerBead:     "rev-2",
+		ReviewerSpawned:  true,
+		SpawnedReviewers: []string{"rev-1", "rev-2"},
+	}
+	if got := supersededReviewBeads(rlUncapped); !slices.Equal(got, []string{"rev-1"}) {
+		t.Fatalf("uncapped changes_requested superseded = %v, want [rev-1] (rev-2 must stay alive)", got)
+	}
+
+	// Below explicit round cap (round 1 of 3): active ReviewerBead stays alive.
+	rlBelowCap := rlUncapped
+	rlBelowCap.MaxRounds = 3
+	if got := supersededReviewBeads(rlBelowCap); !slices.Equal(got, []string{"rev-1"}) {
+		t.Fatalf("below-cap changes_requested superseded = %v, want [rev-1]", got)
+	}
+
+	// At explicit round cap (round 2 of 2): active ReviewerBead becomes superseded.
+	rlAtCap := rlUncapped
+	rlAtCap.CurrentRound = 2
+	rlAtCap.MaxRounds = 2
+	if got := supersededReviewBeads(rlAtCap); !slices.Equal(got, []string{"rev-1", "rev-2"}) {
+		t.Fatalf("at-cap changes_requested superseded = %v, want [rev-1 rev-2]", got)
+	}
+
+	// Approved and escalated mark spawned ReviewerBead superseded, but never an externally attached reviewer.
+	rlApproved := rlUncapped
+	rlApproved.State = reviewStateApproved
+	if got := supersededReviewBeads(rlApproved); !slices.Equal(got, []string{"rev-1", "rev-2"}) {
+		t.Fatalf("approved superseded = %v, want [rev-1 rev-2]", got)
+	}
+	rlExternal := ReviewLoopState{
+		Bead:            "impl-1",
+		State:           reviewStateApproved,
+		ReviewerBead:    "rev-ext",
+		ReviewerSpawned: false,
+	}
+	if got := supersededReviewBeads(rlExternal); len(got) != 0 {
+		t.Fatalf("externally attached reviewer should not be superseded: %v", got)
+	}
+
+	// End-to-end reapPanes over >finished_grace during changes_requested keeps active rev-2 pane & sidecar alive.
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	agents := map[string]Agent{
+		"impl-1": reapAgent("impl-1", "working", false),
+		"rev-1":  reapAgent("rev-1", "done", false),
+		"rev-2":  reapAgent("rev-2", "done", false),
+	}
+	var closedPanes []string
+	var killedSidecars []int
+	cfg := defaultConfig()
+	cfg.Reaper.FinishedGrace = "10m"
+	cfg.Reaper.IdleTTL = "2h"
+	tk := Ticker{
+		log:      log.New(io.Discard, "", 0),
+		cfg:      cfg,
+		reapGate: &paneReapGate{},
+		paneReapEnv: &paneReapEnv{
+			observe:   observeAgents(agents),
+			closePane: func(host, pane string) error { closedPanes = append(closedPanes, pane); return nil },
+			listReviewLoops: func() ([]ReviewLoopState, error) {
+				return []ReviewLoopState{rlUncapped}, nil
+			},
+			listCouncils: func() ([]CouncilState, error) { return nil, nil },
+			selfPaneID:   func() string { return "" },
+			sidecar: &sidecarReapEnv{
+				listSidecars: func(time.Time) ([]agySidecarProc, error) {
+					return []agySidecarProc{
+						{PID: 8401, PPID: 7401, OwnerPID: 7401, GeminiDir: "/h/acp-home-7401-a", Bead: "rev-1", PaneID: "w1:p-rev-1", Age: 20 * time.Minute},
+						{PID: 8402, PPID: 7402, OwnerPID: 7402, GeminiDir: "/h/acp-home-7402-b", Bead: "rev-2", PaneID: "w1:p-rev-2", Age: 20 * time.Minute},
+					}, nil
+				},
+				verifySidecar: func(sidecarReapAction) bool { return true },
+				terminate:     func(pid int) error { killedSidecars = append(killedSidecars, pid); return nil },
+				pidAlive:      func(int) bool { return true },
+				selfPID:       9999,
+			},
+		},
+	}
+	st := &TickerState{}
+	tk.reapPanes(st, nil, agents, true, nil, now)
+	tk.reapPanes(st, nil, agents, true, nil, now.Add(15*time.Minute))
+	if !slices.Equal(closedPanes, []string{"w1:p-rev-1"}) {
+		t.Fatalf("closedPanes = %v, want only [w1:p-rev-1] (active rev-2 must survive changes_requested)", closedPanes)
+	}
+	if !slices.Equal(killedSidecars, []int{8401}) {
+		t.Fatalf("killedSidecars = %v, want only [8401] (rev-2 sidecar 8402 must survive)", killedSidecars)
+	}
+
+	// CouncilState.PendingResolveBeads are included in both supersededCouncilBeads and allCouncilHelperBeads,
+	// while still protecting active members/chair and target bead.
+	cs := CouncilState{
+		Bead:  "impl-1",
+		Phase: councilPhaseFanout,
+		Members: []CouncilMemberRun{
+			{Role: "a", HelperBead: "mem-active", Status: councilRunRunning},
+			{Role: "b", HelperBead: "mem-done", Status: councilRunSubmitted},
+		},
+		Chair:               CouncilChairRun{Role: "chair", HelperBead: "chair-active", Status: councilRunPending},
+		PendingResolveBeads: []string{"old-helper", "mem-active", "impl-1"},
+	}
+	if got := supersededCouncilBeads(cs); !slices.Equal(got, []string{"mem-done", "old-helper"}) {
+		t.Fatalf("supersededCouncilBeads = %v, want [mem-done old-helper]", got)
+	}
+	if got := allCouncilHelperBeads(cs); !slices.Equal(got, []string{"chair-active", "mem-active", "mem-done", "old-helper"}) {
+		t.Fatalf("allCouncilHelperBeads = %v, want [chair-active mem-active mem-done old-helper]", got)
+	}
+}
+
+func TestCollectSupersededHelpersUsesBatchListers(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	agents := map[string]Agent{
+		"t1":    reapAgent("t1", "working", false),
+		"t2":    reapAgent("t2", "working", false),
+		"t3":    reapAgent("t3", "working", false),
+		"t4":    reapAgent("t4", "working", false),
+		"t5":    reapAgent("t5", "working", false),
+		"rev-o": reapAgent("rev-o", "done", false),
+		"mem-o": reapAgent("mem-o", "done", false),
+	}
+	var threads []Thread
+	for _, id := range []string{"t1", "t2", "t3", "t4", "t5"} {
+		a := agents[id]
+		threads = append(threads, Thread{Bead: Bead{ID: id, Status: StatusInProgress}, Agent: &a}.derive())
+	}
+	reviewCalls := 0
+	councilCalls := 0
+	tk := Ticker{
+		log: log.New(io.Discard, "", 0),
+		cfg: defaultConfig(),
+		paneReapEnv: &paneReapEnv{
+			observe:   observeAgents(agents),
+			closePane: func(string, string) error { return nil },
+			listReviewLoops: func() ([]ReviewLoopState, error) {
+				reviewCalls++
+				return []ReviewLoopState{{
+					Bead:             "t1",
+					State:            reviewStateApproved,
+					ReviewerBead:     "rev-o",
+					ReviewerSpawned:  true,
+					SpawnedReviewers: []string{"rev-o"},
+				}}, nil
+			},
+			listCouncils: func() ([]CouncilState, error) {
+				councilCalls++
+				return []CouncilState{{
+					Bead:                "t2",
+					Phase:               councilPhaseDone,
+					PendingResolveBeads: []string{"mem-o"},
+				}}, nil
+			},
+			selfPaneID: func() string { return "" },
+		},
+	}
+	st := &TickerState{}
+	tk.reapPanes(st, threads, agents, true, nil, now)
+	if reviewCalls != 1 || councilCalls != 1 {
+		t.Fatalf("batch lister calls = (reviews:%d, councils:%d), want (1, 1) across 5 threads", reviewCalls, councilCalls)
+	}
+	if st.PaneReaps["rev-o"].Reason != "superseded review" || st.PaneReaps["mem-o"].Reason != "superseded helper" {
+		t.Fatalf("unexpected marks: rev-o=%+v mem-o=%+v", st.PaneReaps["rev-o"], st.PaneReaps["mem-o"])
+	}
+}
+
+func TestCleanStaleKeyringSentinelFloorsZeroFinishedGrace(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	sentinel := filepath.Join(t.TempDir(), antigravityKeyringSentinelName)
+	if err := os.WriteFile(sentinel, []byte("keyring timeout"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 1m-old sentinel must NOT be deleted when force=false and finished_grace=0s (floored at 5m).
+	if err := os.Chtimes(sentinel, now.Add(-time.Minute), now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if cleared, err := cleanStaleKeyringSentinel(sentinel, false, 0, now); err != nil || cleared {
+		t.Fatalf("1m-old sentinel must survive with staleAfter=0 (floored): cleared=%v err=%v", cleared, err)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("1m-old sentinel disappeared: %v", err)
+	}
+	// 6m-old sentinel (> 5m floor) is removed when force=false and staleAfter=0.
+	if err := os.Chtimes(sentinel, now.Add(-6*time.Minute), now.Add(-6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if cleared, err := cleanStaleKeyringSentinel(sentinel, false, 0, now); err != nil || !cleared {
+		t.Fatalf("6m-old sentinel should be cleared past floor: cleared=%v err=%v", cleared, err)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("6m-old sentinel still exists: %v", err)
+	}
+}
