@@ -108,6 +108,34 @@ func openChildCounts(beads []Bead) map[string]int {
 	return counts
 }
 
+// ChildCounts holds a parent bead's direct open (non-closed) and closed child
+// counts.
+type ChildCounts struct {
+	Open   int
+	Closed int
+}
+
+// Total returns the total number of direct children counted.
+func (c ChildCounts) Total() int { return c.Open + c.Closed }
+
+// childCounts counts direct open (non-closed) and closed child beads per
+// parent bead ID.
+func childCounts(beads []Bead) map[string]ChildCounts {
+	counts := map[string]ChildCounts{}
+	for _, b := range beads {
+		for _, p := range b.parentIDs() {
+			c := counts[p]
+			if b.Status == StatusClosed {
+				c.Closed++
+			} else {
+				c.Open++
+			}
+			counts[p] = c
+		}
+	}
+	return counts
+}
+
 func isActiveStatus(status string) bool {
 	return status == StatusInProgress || status == StatusNeedsMe || status == StatusBlocked
 }

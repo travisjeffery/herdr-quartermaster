@@ -44,11 +44,16 @@ func (g Group) String() string { return groupNames[g] }
 // Thread is one bead with whatever is working on it and delivering it.
 type Thread struct {
 	// state is derived once after gathering, then shared by all view adapters.
-	state        *ThreadState
-	Blockers     []string
-	OpenChildren int
-	Bead         Bead
-	Agent        *Agent
+	state          *ThreadState
+	Blockers       []string
+	OpenChildren   int
+	ClosedChildren int
+	TotalChildren  int
+	// LikelyStale marks a thread with an active stale-triage signal (for example
+	// from verify); card builders render only a coarse hint, never raw details.
+	LikelyStale bool
+	Bead        Bead
+	Agent       *Agent
 	// AgentUnknown means a partial discovery could not observe this worker.
 	AgentUnknown bool
 	PR           *PR
