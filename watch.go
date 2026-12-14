@@ -1694,7 +1694,7 @@ func tryWakeWatchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[
 	if env.Tell == nil {
 		return false, "worker tell unavailable"
 	}
-	msg := fmt.Sprintf("%s Watch [%s] (%s) triggered: %s. Inspect the bead (`bd show %s`) and continue your work.",
+	msg := fmt.Sprintf("%s Watch [%s] (%s) triggered: %s. Inspect the bead (`quartermaster task show %s`) and continue your work.",
 		watchWakeHeaderPrefix, w.ID, w.Label, w.Evidence, w.Bead)
 	if err := env.Tell(b, *a, msg); err != nil {
 		return false, "tell failed: " + err.Error()

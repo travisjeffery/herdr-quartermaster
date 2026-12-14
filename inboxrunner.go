@@ -1524,7 +1524,7 @@ func buildInboxRunnerPrompt(items []InboxItem, needsMe map[string]eligibleNeedsM
 	b.WriteString("1. Follow `AGENTS.md` in this coordinator directory.\n")
 	b.WriteString("2. Run `quartermaster context` first to inspect live state before acting.\n")
 	b.WriteString("3. Obey the autonomy dial: before any step of class 3+ or any decision, run `quartermaster autonomy check <bead> --action <action> [--target <target>]` or `--class <N>`. If the check fails, do not take the step — leave it for the user.\n")
-	b.WriteString("4. Record every autonomous action taken on a bead with `bd note <bead> \"AUTO: [inbox-runner L<n> C<c>] <what> — <evidence>\"` (skip duplicate note when `quartermaster answer --question` already records `AUTO:`).\n")
+	b.WriteString("4. Record every autonomous action taken on a bead with `quartermaster task note <bead> \"AUTO: [inbox-runner L<n> C<c>] <what> — <evidence>\"` (skip duplicate note when `quartermaster answer --question` already records `AUTO:`).\n")
 	b.WriteString("5. Acknowledge ONLY the eligible files you actually handled using exact filenames: `quartermaster inbox done <file>...` (never run bare `quartermaster inbox done` with no arguments).\n")
 	if len(eligibleNM) > 0 {
 		b.WriteString("6. NEVER touch, answer, resolve, or acknowledge `prompt`, `breaker_tripped`, `lease_expired`, `unsafe_auto_merge`, `RUN:`, `CRITICAL:`, or any unlisted `needs_you` inbox item.\n")

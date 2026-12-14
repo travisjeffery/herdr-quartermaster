@@ -3,13 +3,13 @@
 Run many coding agents in parallel from one conversation.
 
 You talk to one coordinator in [Herdr](https://herdr.dev). It turns what you
-want into [Beads](https://github.com/steveyegge/beads), starts a worker for
+want into tasks in Quartermaster's task store (`quartermaster task`), starts a worker for
 each task in its own git worktree (or worktree-free role directory), and keeps
 watching them for you — so you only step in when a real decision is needed.
 Workers are ordinary Claude Code, Codex, pi, Muse Code, or Antigravity (`agy`)
 sessions, and their live state shows in Herdr's sidebar.
 
-**Required:** `git`, Herdr 0.9.1+, `bd`, and one agent CLI. **Optional:**
+**Required:** `git`, Herdr 0.9.1+, PostgreSQL (for `quartermaster store init`), and one agent CLI. **Optional:**
 GitHub (`gh`), Linear, and Tailscale (`[tap]` mobile approvals). Runs on
 **macOS** and **Linux** (amd64/arm64).
 
@@ -43,8 +43,10 @@ with `scripts/demo/record.sh`; see [the board](docs/board.md) for the TUI.</sub>
   leases. Routine steps proceed with `AUTO:` audit trails; anything above the
   dial pauses cleanly at `needs_me` and can be answered in the coordinator, the
   board's Decision Queue (`Q`), or from your phone over Tailscale.
-- **Beads is the only state; external tools stay optional.** Statuses, notes,
-  questions, and memories live in `bd`, so any session — including the
+- **The task store is the only state; external tools stay optional.** Statuses, notes,
+  questions, and memories live in Quartermaster's PostgreSQL task store
+  (`quartermaster task` and `quartermaster memory`, with `quartermaster bd-compat`
+  as a transition shim for legacy `bd` callers), so any session — including the
   coordinator after a restart — picks up where things left off. Works cleanly
   with or without GitHub (`forge = "none" | "auto" | "github"`), Linear
   (`tracker = "none"` default), or Tailscale (`[tap]` off by default).
@@ -56,7 +58,7 @@ for a full working-day walkthrough.
 
 | Piece | What it is | What it owns |
 |---|---|---|
-| **Beads** (`bd`) | Issue tracker in your repo | All task state: status, notes, questions, memories. The only record. |
+| **Task store** (`quartermaster task`, `quartermaster memory`) | Dedicated PostgreSQL store (`quartermaster store init`) | All task state: status, notes, questions, memories. The only record. |
 | **Herdr** | Terminal multiplexer for agents | Panes, agent names and states, worktrees, sidebar, notifications. |
 | **Coordinator** | One agent named `quartermaster` | Talking to you, planning, creating beads, dispatching. Never does the work. |
 | **Workers** | One agent per bead (in its worktree or role dir) | Doing the work, updating the bead, opening PRs, running rollouts. |
@@ -72,18 +74,18 @@ via `quartermaster context`.
    │                    │     └── quartermaster context◀┐        │  │ prompts, once idle
    │ notifications      │ nudge                         │ inbox  │  │ (checks, reviews, merge, runs)
    │ + sidebar          │                               │        ▼  │
-   └──────────────────── ticker ────────────────────────┴──── reads bd & herdr (15s),
+   └──────────────────── ticker ────────────────────────┴──── reads tasks & herdr (15s),
                                                               GitHub PRs & runs (60s, optional)
 ```
 
 1. **Plan with the coordinator.** Ask for a change; it runs
-   `quartermaster context`, creates beads (`bd create`) with `## Acceptance`
+   `quartermaster context`, creates beads (`quartermaster task create`) with `## Acceptance`
    criteria and dependencies, and waits for your go-ahead.
 2. **Dispatch.** `quartermaster dispatch <bead>` claims the bead, creates
    `<branch_prefix><bead>-<slug>` (or a private `<state>/roles/<bead>` dir for
    `worktree = false` roles), starts the worker, and sends its brief (queuing
    in `outbox/` if the agent opens on a trust prompt).
-3. **Workers execute in Beads.** Workers log progress with `bd note`, link
+3. **Workers execute against the task store.** Workers log progress with `quartermaster task note`, link
    `PR: <url>` and Actions runs, set `needs_me` (with
    `QUESTION:`/`OPTIONS:`/`CLASS:` or `RUN: <cmd>`) when blocked on you, and
    label post-merge work `rolling-out`.
@@ -115,8 +117,8 @@ configs, and macOS/Linux details): **[docs/quickstart.md](docs/quickstart.md)**.
 # 1. Install the Herdr plugin (prebuilt release binary)
 herdr plugin install travisjeffery/herdr-quartermaster --ref v0.8.0
 
-# 2. Initialize Beads in your repo with the needs_me status
-cd /path/to/your/repo && bd init && bd config set status.custom needs_me
+# 2. Initialize the dedicated PostgreSQL task store
+quartermaster store init
 
 # 3. Auto-detect config (repo, branch_prefix, agent CLI, forge, tracker = "none")
 quartermaster configure

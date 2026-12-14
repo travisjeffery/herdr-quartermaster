@@ -317,7 +317,7 @@ func buildChainedRolloutDescription(impl Bead, target string, extraAcceptance []
 	fmt.Fprintf(&s, "Post-merge rollout and live verification for upstream implementer bead `%s` (%s) targeting `%s`.\n\n", impl.ID, impl.Title, target)
 	s.WriteString("## Steps\n\n")
 	fmt.Fprintf(&s, "1. Confirm `%s` merged and inspect its merged PR / commit SHA from bead notes.\n", impl.ID)
-	s.WriteString("2. Add the `rolling-out` label and record all post-merge build/deploy workflow run URLs in `bd note`.\n")
+	s.WriteString("2. Add the `rolling-out` label and record all post-merge build/deploy workflow run URLs in `quartermaster task note`.\n")
 	fmt.Fprintf(&s, "3. Run `quartermaster autonomy check <this-bead> --action rollout --target %s` (and `quartermaster gate plan --target %s` for any IaC preview) before applying or deploying.\n", target, target)
 	fmt.Fprintf(&s, "4. Verify live health and behavior on `%s` against the acceptance criteria below, then close via `quartermaster close`.\n\n", target)
 	s.WriteString("## Acceptance\n\n")

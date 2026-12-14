@@ -192,4 +192,4 @@ Stopping the ticker also cancels any in-flight ticker-launched headless runner
 and cleans up its process group. Existing inbox files remain safely in
 `<state>/inbox/` for the interactive coordinator, and
 `<state>/inbox-runner.json` can be inspected or removed without affecting
-Beads or active workers.
+the task store or active workers.

@@ -70,9 +70,9 @@ atomic rename and file/directory fsync. The journal is independent of
 journal fails closed with an error in the ticker log rather than silently
 starting over. Missing worker status does not reset a previously observed
 worker blocker; confirmed state changes end the episode. If all agent discovery
-fails but the Beads read succeeds, bead-level blockers and safe retries still
+fails but the task-store read succeeds, bead-level blockers and safe retries still
 reconcile; ordinary transitions are skipped and the discovery error remains
-visible. If Beads itself is unreadable, reconciliation waits rather than
+visible. If the task store itself is unreadable, reconciliation waits rather than
 inventing task state.
 
 Each current episode or milestone gets at most three **safe** attempts:
@@ -93,7 +93,7 @@ First startup may summarize existing current blockers **once**, not one alert
 per old inbox event. Historical inbox files are never scanned for desktop
 replay. Successful or ambiguous submissions are never retried just because a
 question remains unanswered. No desktop notification acknowledges an inbox item
-or changes Beads status. There is no implicit human-readback receipt; actual
+or changes task status. There is no implicit human-readback receipt; actual
 visibility/readback must be confirmed separately by the operator.
 
 ## Delivery, sanitization, and failure recovery

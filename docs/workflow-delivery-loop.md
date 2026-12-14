@@ -42,7 +42,7 @@ to fan out independent read-only planning roles and synthesize a fact-checked
 canonical plan + file-disjoint bead DAG; see [docs/council.md](council.md).
 
 ```sh
-bd create "Add token-bucket rate limiter" -t task -p 2 -d "$(cat <<'EOF'
+quartermaster task create "Add token-bucket rate limiter" -t task -p 2 -d "$(cat <<'EOF'
 Design: enforce per-tenant token bucket in the API gateway middleware.
 
 ## Acceptance
@@ -60,7 +60,7 @@ implementer ↔ reviewer ping-pong (with automatic `[review] security_paths`
 escalation), label the bead:
 
 ```sh
-bd label add task-10 review:required
+quartermaster task label add task-10 review:required
 ```
 
 ## Stage 2: Targeted implementer ↔ reviewer ping-pong (`quartermaster review`)

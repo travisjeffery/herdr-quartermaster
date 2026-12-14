@@ -124,7 +124,7 @@ tap server still refuses requests from this machine, including loopback.
   views separate the crisp Question, highlighted `★ Recommendation`, and
   numbered Options above longer `Details`/`Evidence` prose, surface completed
   milestones under `Done` (`✓`), and cap verbose `History` notes with hanging
-  indents so progress is scannable at a glance (`b` opens full `bd show`).
+  indents so progress is scannable at a glance (`b` pages the full task detail).
 - **Auto-advance through the queue:** opening any item from the Decision Queue
   (`↵` / `A`) displays its queue position (`[1/N]`), lets you step with `]`/`[`,
   and automatically advances to the next waiting item after you answer, complete

@@ -310,13 +310,19 @@ func TestDeskGuide(t *testing.T) {
 		"quartermaster desk ack <delegation-id>",
 		"quartermaster desk ack <event-id>",
 		"The operator opens you with `quartermaster desk`",
-		"bd show",
+		"quartermaster task show",
+		"quartermaster memory set <key>",
 		"never read or edit its files",
 		filepath.Join(inboxDir(), "*.json"),
 		"automated, not the user, approves nothing",
 	} {
 		if !strings.Contains(g, want) {
 			t.Errorf("desk guide lacks %q", want)
+		}
+	}
+	for _, legacy := range []string{"`bd show`", "`bd remember`", "BEADS_DIR"} {
+		if strings.Contains(g, legacy) {
+			t.Errorf("desk guide still references legacy %q", legacy)
 		}
 	}
 	if strings.Contains(g, "quartermaster inbox done <file>") || strings.Contains(g, "quartermaster dispatch <bead>") || !strings.Contains(g, "never run `quartermaster inbox done`") {

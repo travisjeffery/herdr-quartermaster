@@ -295,7 +295,7 @@ quartermaster tell <bead> 'Read the bead and continue from the saved work.'
 rollout / autoresearch spend), while `resume`, `cancel` and `stop` use the
 existing class-3 autonomy check. `--by <operator>` is only for a decision
 **actually made by the operator**, not a way for an agent to override the dial.
-The worker receives the normal brief, Beads identity, guard extension,
+The worker receives the normal brief, task actor identity, guard extension,
 configured environment, and executor socket/shims when the executor is running.
 No shell/PTY or pane is created.
 
@@ -593,7 +593,7 @@ guarded preservation-only work; it refuses those legacy owners untouched.
 ## Approvals and guards
 
 The same `pi/quartermaster.ts` extension runs the same bash hooks, denies broad
-subagents, records prompt origins and refreshes `bd prime` after compaction.
+subagents, records prompt origins and refreshes `quartermaster task prime` after compaction.
 Configured ask-gates retain their existing authenticated control socket and
 `quartermaster prompt` / `quartermaster answer --expect` autonomy/audit path.
 Native ask status comes over a structured `setStatus` event. A hook denial is

@@ -1,6 +1,6 @@
 # Closed-loop post-mortem distillation
 
-Closed-loop distillation (`quartermaster distill` + `[distill]` config + digest and Tailnet Web Inbox `/inbox` integration) turns recurring operational friction into approved, evidence-backed improvements — `bd remember` memories, follow-up harness beads with `## Acceptance` criteria, and operator-approved `[verifier] allow_commands` additions — without requiring an LLM call.
+Closed-loop distillation (`quartermaster distill` + `[distill]` config + digest and Tailnet Web Inbox `/inbox` integration) turns recurring operational friction into approved, evidence-backed improvements — `quartermaster memory` entries, follow-up harness beads with `## Acceptance` criteria, and operator-approved `[verifier] allow_commands` additions — without requiring an LLM call.
 
 ## Quick start
 
@@ -35,15 +35,15 @@ quartermaster friction list --since 7d
 
 | Source artifact | What is extracted | Proposal kind | Threshold |
 |---|---|---|---|
-| `<state dir>/review-loops/*.json` | `cannot_merge` rounds with recorded findings that later resolved (`can_merge` or closed bead); suggested keys use a single `review-<file>-...` prefix | `memory` (`bd remember`) | `1` bead (deduplicated across loops) |
+| `<state dir>/review-loops/*.json` | `cannot_merge` rounds with recorded findings that later resolved (`can_merge` or closed bead); suggested keys use a single `review-<file>-...` prefix | `memory` (`quartermaster memory`) | `1` bead (deduplicated across loops) |
 | Bead `VERIFY: fail` / `policy-blocked` notes (and fallback `journal.jsonl` `verify` failures) | Repeated blocked read-only `command(...)` entries validated through Quartermaster's read-only allowlist parser | `verifier_allow` (`[verifier] allow_commands`) | `max(2, min_occurrences)` distinct beads (default `2`) |
-| Bead `VERIFY: fail` notes | Repeated non-command policy barriers (e.g. `sandbox network`) or recurring evidence failure criteria | `harness_bead` (`bd create` with `## Acceptance`) | `max(2, min_occurrences)` distinct beads (default `2`) |
+| Bead `VERIFY: fail` notes | Repeated non-command policy barriers (e.g. `sandbox network`) or recurring evidence failure criteria | `harness_bead` (`quartermaster task create` with `## Acceptance`) | `max(2, min_occurrences)` distinct beads (default `2`) |
 | `<state dir>/journal.jsonl` | Circuit-breaker trips (`breaker`) | `harness_bead` | `1` bead (already represents 3+ looped failures) |
 | `<state dir>/journal.jsonl` | Repeated `checks_failing` / `ci_rerun` failure retries (excluding routine housekeeping notes like `Acknowledged checks_failing inbox item...`) | `harness_bead` | `max(2, min_occurrences)` distinct beads (default `2`) |
 | `<state dir>/journal.jsonl` | Same-bead autonomy check refusal retry loops for the same `action+class` (normal cross-bead above-level dial refusals are ignored) | `harness_bead` | `max(3, min_occurrences)` refusals on the same bead |
 | `<state dir>/journal.jsonl` | Repeated stall-retry, review-loop, or schedule escalations | `harness_bead` | `min_occurrences` (default `2`) |
-| `<state dir>/friction.jsonl` | Non-blocking harness/environment friction reports (`quartermaster friction` CLI and `qm_report_friction` MCP tool), grouped deterministically by `category` + normalized summary | `harness_bead` (`bd create` with `## Acceptance`) | `min_occurrences` (default `2`) |
-| Recently closed bead notes | Explicit `Remember:` / `LESSON:` notes (supports optional `[explicit-key]` prefix) | `memory` (`bd remember`) | `1` bead (deduplicated across beads) |
+| `<state dir>/friction.jsonl` | Non-blocking harness/environment friction reports (`quartermaster friction` CLI and `qm_report_friction` MCP tool), grouped deterministically by `category` + normalized summary | `harness_bead` (`quartermaster task create` with `## Acceptance`) | `min_occurrences` (default `2`) |
+| Recently closed bead notes | Explicit `Remember:` / `LESSON:` notes (supports optional `[explicit-key]` prefix) | `memory` (`quartermaster memory`) | `1` bead (deduplicated across beads) |
 
 ### Signal-to-noise filters
 
@@ -65,8 +65,8 @@ quartermaster friction list --since 7d
 
 | Proposal kind | Impact class | Who may approve | What approval does |
 |---|---|---|---|
-| `memory` | **Class 3** | Operator (`--by <operator>`), or automated actor at standing global level `L3+` | Runs `bd remember --key <key> -- <value>` and marks `applied`. |
-| `harness_bead` | **Class 3** | Operator (`--by <operator>`), or automated actor at standing global level `L3+` | Runs `bd create` with source beads, sanitized evidence, and `## Acceptance` criteria, then marks `applied`. |
+| `memory` | **Class 3** | Operator (`--by <operator>`), or automated actor at standing global level `L3+` | Stores the memory in the task store (`quartermaster memory set <key> <value>`) and marks `applied`. |
+| `harness_bead` | **Class 3** | Operator (`--by <operator>`), or automated actor at standing global level `L3+` | Creates a follow-up bead in the task store with source beads, sanitized evidence, and `## Acceptance` criteria, then marks `applied`. |
 | `verifier_allow` | **Class 9 (operator-only)** | **Operator only (`--by <operator>`)** — workers, coordinators, and leases are always refused | Re-validates the command through Quartermaster's read-only parser. Without `--apply-config`, prints the `[verifier]` TOML snippet and marks `approved`. With `--apply-config`, verifies `[verifier] mode = "live-readonly"` (compatible backend), surgically updates `allow_commands` preserving comments and file permissions, round-trip parses and validates TOML before atomic rename, and marks `applied`. |
 
 Additional `verifier_allow` safeguards:
