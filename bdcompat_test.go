@@ -15,12 +15,10 @@ import (
 
 type bdHarness struct {
 	*taskHarness
-	replaced []string
-	realBD   string
 }
 
 func newBDHarness(backend string) *bdHarness {
-	return &bdHarness{taskHarness: newTaskHarness(backend), realBD: "/usr/bin/bd"}
+	return &bdHarness{taskHarness: newTaskHarness(backend)}
 }
 
 func (h *bdHarness) run(t *testing.T, env map[string]string, args ...string) (string, error) {
@@ -28,30 +26,42 @@ func (h *bdHarness) run(t *testing.T, env map[string]string, args ...string) (st
 	h.out.Reset()
 	e := bdCompatEnv{
 		taskEnv: h.env(Config{}, env),
-		RealBD:  func() (string, error) { return h.realBD, nil },
-		Replace: func(path string, argv []string) error {
-			h.replaced = append([]string{path}, argv...)
-			return nil
-		},
 	}
 	err := bdCompatCmd(e, args)
 	return h.out.String(), err
 }
 
-// Under the legacy backend bd-compat hands the exact argv to the real bd and
-// never opens a store, so rollback is transparent.
-func TestBDCompatLegacyPassthrough(t *testing.T) {
-	h := newBDHarness(storeBackendLegacy)
-	args := []string{"close", "x-1", "--reason", "done", "--json"}
-	if _, err := h.run(t, nil, args...); err != nil {
-		t.Fatalf("legacy passthrough: %v", err)
-	}
-	want := append([]string{"/usr/bin/bd", "bd"}, args...)
-	if !slices.Equal(h.replaced, want) {
-		t.Fatalf("replaced = %q, want %q", h.replaced, want)
-	}
-	if len(h.opened) != 0 {
-		t.Fatalf("legacy passthrough opened a store: %v", h.opened)
+// Retired legacy/Dolt/MySQL backend names fail closed in bd-compat and never
+// open a store or exec legacy bd.
+func TestBDCompatRefusesRetiredLegacyBackends(t *testing.T) {
+	for _, backend := range []string{"legacy", "dolt", "mysql", "beads"} {
+		t.Run("configured_"+backend, func(t *testing.T) {
+			h := newBDHarness(backend)
+			if _, err := h.run(t, nil, "show", "t-1"); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("bdCompatCmd(%q) err = %v, want retired ErrInvalidInput", backend, err)
+			}
+			if len(h.opened) != 0 {
+				t.Fatalf("retired backend %q opened a store: %v", backend, h.opened)
+			}
+		})
+		t.Run("env_"+backend, func(t *testing.T) {
+			h := newBDHarness("")
+			e := bdCompatEnv{
+				taskEnv: taskEnv{
+					Getenv: func(k string) string {
+						if k == storeBackendEnv {
+							return backend
+						}
+						return ""
+					},
+					Stdout: h.out,
+					Stderr: h.out,
+				},
+			}
+			if err := bdCompatCmd(e, []string{"show", "t-1"}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("bdCompatCmd(env=%q) err = %v, want retired ErrInvalidInput", backend, err)
+			}
+		})
 	}
 }
 
@@ -87,8 +97,8 @@ func TestBDCompatRefusesCloseSQLAndAdmin(t *testing.T) {
 	if _, err := h.run(t, nil); err == nil {
 		t.Fatalf("empty bd-compat accepted")
 	}
-	if h.fs.tasks["t-1"].Status != store.StatusOpen || h.fs.tasks["t-1"].Assignee != "" || len(h.replaced) != 0 {
-		t.Fatalf("refusals changed state: %+v replaced %v", h.fs.tasks["t-1"], h.replaced)
+	if h.fs.tasks["t-1"].Status != store.StatusOpen || h.fs.tasks["t-1"].Assignee != "" {
+		t.Fatalf("refusals changed state: %+v", h.fs.tasks["t-1"])
 	}
 	// update --claim --status closed / invalid flags are refused before reaching the store.
 	if slices.ContainsFunc(h.fs.calls, func(c string) bool { return strings.HasPrefix(c, "update") || strings.HasPrefix(c, "claim") }) {

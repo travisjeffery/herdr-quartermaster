@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 func TestBeadsEnvPinsDirAndStripsEnvelope(t *testing.T) {
@@ -459,16 +461,12 @@ esac
 		t.Errorf("run(show --json) = %+v", runShow)
 	}
 
-	memRunOut := captureStdout(t, func() {
-		if err := run([]string{"memory", "get", "deploy-note"}); err != nil {
-			t.Errorf("run(memory get deploy-note): %v", err)
-		}
-	})
-	if memRunOut != "Always verify health before switchover.\n" {
-		t.Errorf("run(memory get) stdout = %q", memRunOut)
+	// quartermaster memory always targets Postgres (never falls back to legacy bd recall).
+	if err := run([]string{"memory", "get", "deploy-note"}); !errors.Is(err, store.ErrUnavailable) {
+		t.Errorf("run(memory get deploy-note) = %v, want store.ErrUnavailable without Postgres cluster", err)
 	}
-	if err := run([]string{"memory", "set", "k", "v"}); err == nil {
-		t.Error("run(memory set) succeeded, want error")
+	if err := run([]string{"memory", "set", "k", "v"}); !errors.Is(err, store.ErrUnavailable) {
+		t.Errorf("run(memory set) = %v, want store.ErrUnavailable without Postgres cluster", err)
 	}
 
 	// 5. Inspect every bd invocation: pinned BEADS_DIR, scrubbed overrides, --readonly, read-only verbs only.
@@ -477,8 +475,8 @@ esac
 		t.Fatalf("read bd log: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
-	if len(lines) != 8 {
-		t.Fatalf("expected 8 bd calls, got %d:\n%s", len(lines), string(rawLog))
+	if len(lines) != 7 {
+		t.Fatalf("expected 7 bd calls, got %d:\n%s", len(lines), string(rawLog))
 	}
 	for i, line := range lines {
 		parts := strings.Split(line, "\t")

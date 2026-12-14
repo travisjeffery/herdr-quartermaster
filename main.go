@@ -90,10 +90,10 @@ Usage:
   quartermaster context [--compact] [--section S,...] [--json]  the coordinator's per-turn digest
                 [--view desk|exec|auto]                (S: summary,autonomy,inbox,threads,linear,next,ready);
                                                        --view desk is the delegated desk session's three sections
-  quartermaster show <bead> [--json]                   show one bead from the configured Beads workspace (read-only)
-  quartermaster memory get <key> [--json]              read one stored bd remember memory by key (read-only)
+  quartermaster show <bead> [--json]                   show one task from the store (read-only)
+  quartermaster memory get <key> [--json]              read one stored memory by key (read-only)
   quartermaster memory set <key> <value>|list|delete <key> [--json]
-                                                       write memories (QUARTERMASTER_STORE=postgres; legacy writes stay in bd)
+                                                       write, list, or delete memories in the Postgres store
   quartermaster report [--since 24h|7d|YYYY-MM-DD]     Markdown of what shipped, merged, is in flight, needs you
   quartermaster digest [--deliver T,...] [--always] [--json]    every open bead by state, what changed since the last run;
                                                        writes digest.md, notifies when something changed or needs you
@@ -215,8 +215,8 @@ Usage:
                                                        PUT .../pulls/N/merge, pulumi up and tofu apply go to the
                                                        executor as a plan (applies from a clean checkout of the
                                                        worktree's commit); other subcommands run the real tool
-  quartermaster bd-proxy --host NAME [--bd PATH]       authorized_keys forced command: run a worker host's
-                                                       bd request (SSH_ORIGINAL_COMMAND) on this machine's beads
+  quartermaster bd-proxy --host NAME [--bd PATH]       authorized_keys forced command: serve a worker host's
+                                                       compat bd request (SSH_ORIGINAL_COMMAND) against the Postgres store
   quartermaster version
 
 K is the agent kind: claude, codex, muse, pi or agy; dispatch and focus also take auto.

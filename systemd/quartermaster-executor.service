@@ -1,5 +1,5 @@
 # Installed by `quartermaster executor install`, which also writes a drop-in
-# (quartermaster-executor.service.d/quartermaster.conf) with BEADS_DIR and PATH.
+# (quartermaster-executor.service.d/quartermaster.conf) with PATH.
 [Unit]
 Description=quartermaster: executor for checked execution plans
 Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/design/execution-plan.md

@@ -435,7 +435,7 @@ devices = ["myphone"]
 
 	cfg := loadGeneratedConfig(t, cfgPath)
 	env := testConfigureEnv(t, cfgPath)
-	env.lookPath = configureLookPath("git", "claude") // bd and herdr missing on PATH
+	env.lookPath = configureLookPath("git", "claude") // herdr missing on PATH
 	env.setView = func() error { return errors.New("connection refused") }
 
 	lines, err := configureWithEnv(cfg, configureOpts{}, env)
@@ -453,12 +453,16 @@ devices = ["myphone"]
 		"GitHub (forge): on (github; periodic gh polling disabled (gh_seconds = 0))",
 		"Linear (tracker): on (linear, prefixes=OPS, workspace=myteam)",
 		"Tailscale ([tap]): on (devices: myphone)",
-		"required CLI(s) not found on PATH: bd, herdr",
+		"required CLI(s) not found on PATH: herdr",
 		"Next steps:",
+		"quartermaster store init && quartermaster store doctor",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("summary missing %q:\n%s", want, joined)
 		}
+	}
+	if !strings.Contains(configTemplate("/ws/app"), "[store]\nbackend = \"postgres\"\n") {
+		t.Errorf("configTemplate missing [store] backend = postgres:\n%s", configTemplate("/ws/app"))
 	}
 	after, _ := os.ReadFile(cfgPath)
 	if string(after) != existing {

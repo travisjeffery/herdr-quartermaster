@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -604,6 +605,26 @@ func TestDetectDivergenceMidReadMutationAndLegacyReaderScrub(t *testing.T) {
 		}
 		if data.BackendMode != "bd-cli" || len(data.Tasks) != 0 || len(data.Memories) != 0 {
 			t.Fatalf("unexpected read result: %+v", data)
+		}
+	})
+
+	t.Run("LegacyBDBeadsReader fails closed when only shim is on PATH", func(t *testing.T) {
+		root := t.TempDir()
+		shimDir := filepath.Join(root, "shim-bin")
+		beadsDir := filepath.Join(root, "beads")
+		for _, d := range []string{shimDir, beadsDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		shimScript := "#!/usr/bin/env bash\n# quartermaster shim\necho 'shim must not run' >&2\nexit 99\n"
+		if err := os.WriteFile(filepath.Join(shimDir, "bd"), []byte(shimScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimDir)
+		r := importer.NewLegacyBDBeadsReader(beadsDir, "", true)
+		if _, err := r.Read(ctx); err == nil || !strings.Contains(err.Error(), "only quartermaster bd shim present") {
+			t.Fatalf("LegacyBDBeadsReader with shim-only PATH err = %v, want missing legacy bd error", err)
 		}
 	})
 }

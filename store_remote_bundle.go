@@ -51,38 +51,18 @@ func remoteStoreBundleDir(getenv func(string) string) (string, error) {
 	return filepath.Clean(dir), nil
 }
 
-// resolveTaskStoreBackend resolves the active backend for task, memory, and
-// bd-compat invocations:
-//  1. Explicit QUARTERMASTER_STORE always wins (so QUARTERMASTER_STORE=legacy
-//     remains an immediate rollback even when QUARTERMASTER_STORE_BUNDLE is set).
-//  2. Otherwise, cfg.Store.Backend is validated so invalid config fails closed,
-//     and a non-empty QUARTERMASTER_STORE_BUNDLE selects postgres.
-//  3. Otherwise, cfg.Store.Backend applies (default legacy).
+// resolveTaskStoreBackend validates QUARTERMASTER_STORE, [store] backend, and
+// QUARTERMASTER_STORE_BUNDLE for task, memory, bd-compat, and bd-proxy
+// invocations. Retired legacy Dolt/MySQL backends and invalid values fail
+// closed; otherwise the PostgreSQL backend is selected.
 func resolveTaskStoreBackend(cfg Config, getenv func(string) string) (string, error) {
-	if getenv != nil && strings.TrimSpace(getenv(storeBackendEnv)) != "" {
-		backend, err := cfg.resolvedStoreBackend(getenv)
-		if err != nil {
-			return "", err
-		}
-		if backend == storeBackendPG {
-			if _, err := remoteStoreBundleDir(getenv); err != nil {
-				return "", err
-			}
-		}
-		return backend, nil
-	}
-	backend, err := cfg.resolvedStoreBackend(getenv)
-	if err != nil {
+	if _, err := cfg.resolvedStoreBackend(getenv); err != nil {
 		return "", err
 	}
-	bundleDir, err := remoteStoreBundleDir(getenv)
-	if err != nil {
+	if _, err := remoteStoreBundleDir(getenv); err != nil {
 		return "", err
 	}
-	if bundleDir != "" {
-		return storeBackendPG, nil
-	}
-	return backend, nil
+	return storeBackendPG, nil
 }
 
 // remoteStoreBundlePaneEnv returns the shell export fragments that route a

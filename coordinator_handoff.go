@@ -212,9 +212,6 @@ func (b Beads) setTitleAndDescription(id, title, description string) error {
 		return terr
 	}
 	_, err := b.run("update", id, "--title", title, "--description="+description)
-	if err == nil {
-		invalidateBeadsCache(b.resolvedDir())
-	}
 	return err
 }
 

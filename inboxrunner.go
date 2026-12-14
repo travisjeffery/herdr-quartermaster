@@ -1402,8 +1402,10 @@ func inboxRunnerProcessEnv(cfg Config, kind string, base []string) []string {
 		"CLAUDECODE":                          true,
 		"BEADS_ACTOR":                         true,
 	}
-	pg := cfg.isPostgresStore(os.Getenv)
-	if pg || cfg.BeadsDir != "" {
+	backend, backendErr := cfg.resolvedStoreBackend(os.Getenv)
+	pg := backendErr == nil && backend == storeBackendPG
+	omitBeadsDir := pg || backendErr != nil
+	if omitBeadsDir || cfg.BeadsDir != "" {
 		stripKeys["BEADS_DIR"] = true
 	}
 	extra := map[string]string{}
@@ -1429,7 +1431,7 @@ func inboxRunnerProcessEnv(cfg Config, kind string, base []string) []string {
 		actor = "inbox-runner"
 	}
 	out = append(out, "BEADS_ACTOR="+actor, "QUARTERMASTER_INBOX_RUNNER=1")
-	if !pg && cfg.BeadsDir != "" {
+	if !omitBeadsDir && cfg.BeadsDir != "" {
 		out = append(out, "BEADS_DIR="+cfg.BeadsDir)
 	}
 	if pg {

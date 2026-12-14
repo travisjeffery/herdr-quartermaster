@@ -203,8 +203,8 @@ type StoreTx interface {
 }
 
 // StorageBackend is the single-authority transactional persistence interface
-// implemented by both MemoryStore (unit/golden/race tests) and DoltAuthorityStore
-// (server-mode Beads MySQL/Dolt SQL integration).
+// implemented by both MemoryStore (unit/golden/race tests) and
+// PostgresAuthorityStore (dedicated PostgreSQL store integration).
 type StorageBackend interface {
 	RunTx(ctx context.Context, fn func(tx StoreTx) error) error
 	Snapshot() *StateSnapshot

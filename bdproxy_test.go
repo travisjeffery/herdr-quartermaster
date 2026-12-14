@@ -106,11 +106,26 @@ func TestPlanBDRefuses(t *testing.T) {
 	}
 }
 
-func TestBDProxyEnvPinsBeads(t *testing.T) {
-	env := bdProxyEnv([]string{"PATH=/bin", "BEADS_DIR=/elsewhere", "BEADS_DB=/x.db", "HOME=/h"}, "/repo/.beads", "claude")
-	want := []string{"PATH=/bin", "HOME=/h", "BEADS_DIR=/repo/.beads", "BEADS_ACTOR=claude"}
-	if !slices.Equal(env, want) {
-		t.Errorf("bdProxyEnv = %q, want %q", env, want)
+func TestBDProxyPostgresGetenvStripsBeadsVars(t *testing.T) {
+	base := map[string]string{
+		"PATH":        "/bin",
+		"BEADS_DIR":   "/elsewhere",
+		"BEADS_DB":    "/x.db",
+		"BEADS_ACTOR": "ambient",
+		"HOME":        "/h",
+	}
+	getenv := bdProxyPostgresGetenv(func(k string) string { return base[k] }, "claude")
+	if got := getenv("BEADS_ACTOR"); got != "claude" {
+		t.Errorf("BEADS_ACTOR = %q, want claude", got)
+	}
+	if got := getenv("BEADS_DIR"); got != "" {
+		t.Errorf("BEADS_DIR = %q, want empty", got)
+	}
+	if got := getenv("BEADS_DB"); got != "" {
+		t.Errorf("BEADS_DB = %q, want empty", got)
+	}
+	if got := getenv("HOME"); got != "/h" {
+		t.Errorf("HOME = %q, want /h", got)
 	}
 }
 
@@ -135,104 +150,6 @@ func TestBDProxyHelper(t *testing.T) {
 	}
 	os.Stderr.WriteString("proxy: " + err.Error() + "\n")
 	os.Exit(3)
-}
-
-// TestBDShimThroughProxy runs scripts/bd-shim with a fake ssh that hands the
-// joined command to bd-proxy as sshd would, and a fake bd that prints what it
-// got: arguments, environment and stdin survive the trip unchanged.
-func TestBDShimThroughProxy(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("no bash")
-	}
-	shim, err := filepath.Abs("scripts/bd-shim")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	cfgDir := filepath.Join(dir, "config")
-	stateDir := filepath.Join(dir, "state")
-	for _, d := range []string{cfgDir, stateDir, filepath.Join(dir, "bin")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeFile(t, filepath.Join(cfgDir, "config.toml"), "repo = \"/repo\"\nbeads_dir = \"/repo/.beads\"\n", 0o644)
-	key := filepath.Join(dir, "beads-key")
-	writeFile(t, key, "not a key\n", 0o600)
-	fakeBD := filepath.Join(dir, "fake-bd")
-	writeFile(t, fakeBD, `#!/bin/sh
-for a in "$@"; do printf '[%s]' "$a"; done
-printf '\nBEADS_DIR=%s BEADS_ACTOR=%s\n' "$BEADS_DIR" "$BEADS_ACTOR"
-cat
-exit 7
-`, 0o755)
-	// The fake ssh skips its options up to "--", checks the destination, and
-	// joins the rest with spaces into SSH_ORIGINAL_COMMAND, as ssh and sshd do.
-	writeFile(t, filepath.Join(dir, "bin", "ssh"), `#!/bin/sh
-while [ "$1" != "--" ]; do shift; done
-shift
-[ "$1" = "desktop.example" ] || { echo "ssh: wrong target $1" >&2; exit 255; }
-shift
-SSH_ORIGINAL_COMMAND="$*" exec "$QM_TEST_BIN" -test.run='^TestBDProxyHelper$'
-`, 0o755)
-
-	shimRun := func(actor string, stdin string, args ...string) (string, string, int) {
-		cmd := exec.Command("bash", append([]string{shim}, args...)...)
-		cmd.Env = append(os.Environ(),
-			"PATH="+filepath.Join(dir, "bin")+":"+os.Getenv("PATH"),
-			"QM_TEST_BIN="+os.Args[0],
-			"QM_BDPROXY_HELPER=1",
-			"QM_BDPROXY_ARGS=bd-proxy --host server --bd "+fakeBD,
-			"QM_TEST_CONFIG_DIR="+cfgDir,
-			"QM_TEST_STATE_DIR="+stateDir,
-			"QM_BEADS_TARGET=desktop.example",
-			"QM_BEADS_KEY="+key,
-			"BEADS_ACTOR="+actor,
-			"BEADS_DIR=/wrong",
-		)
-		cmd.Stdin = strings.NewReader(stdin)
-		var out, errb strings.Builder
-		cmd.Stdout, cmd.Stderr = &out, &errb
-		err := cmd.Run()
-		code := 0
-		if ee, ok := err.(*exec.ExitError); ok {
-			code = ee.ExitCode()
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		return out.String(), errb.String(), code
-	}
-
-	note := "it's done:\n$(rm -rf ~); `id` | tee > x & \"quoted\" \\ *"
-	out, errOut, code := shimRun("claude", "body from stdin\n", "note", "b-1", note, "")
-	want := "[--actor][claude][note][b-1][" + note + "][]\nBEADS_DIR=/repo/.beads BEADS_ACTOR=claude\nbody from stdin\n"
-	if out != want || code != 7 {
-		t.Errorf("shim note = %q (exit %d, stderr %q)\nwant %q (exit 7)", out, code, errOut, want)
-	}
-
-	// Without BEADS_ACTOR the host name is the actor.
-	out, _, _ = shimRun("", "", "show", "b-1")
-	if !strings.HasPrefix(out, "[--actor][server][show][b-1]\n") || !strings.Contains(out, "BEADS_ACTOR=server") {
-		t.Errorf("shim without actor = %q, want the host as actor", out)
-	}
-
-	out, errOut, code = shimRun("claude", "", "dolt", "push")
-	if out != "" || code != 3 || !strings.Contains(errOut, "bd dolt is not allowed") {
-		t.Errorf("shim dolt push = %q (exit %d, stderr %q), want a refusal", out, code, errOut)
-	}
-
-	log, err := os.ReadFile(filepath.Join(stateDir, "bd-proxy.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range []string{`host=server actor="claude" cmd="note" allowed`, `host=server actor="server" cmd="show" allowed`, `host=server actor="claude" cmd="dolt" denied: bd dolt is not allowed`} {
-		if !strings.Contains(string(log), line) {
-			t.Errorf("bd-proxy.log lacks %q:\n%s", line, log)
-		}
-	}
-	if strings.Contains(string(log), "rm -rf") {
-		t.Errorf("bd-proxy.log records arguments:\n%s", log)
-	}
 }
 
 func TestBDProxyRejectsBadHost(t *testing.T) {
@@ -305,10 +222,6 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 			getenv: func(k string) string { return envMap[k] },
 			stdout: &out,
 			stderr: &errBuf,
-			execBD: func(host, bdPath, beadsDir string, req bdRequest) error {
-				t.Fatalf("legacy execBD called under postgres: host=%q bdPath=%q beadsDir=%q argv=%q", host, bdPath, beadsDir, req.Argv)
-				return nil
-			},
 			openTask: func(_ context.Context, openCfg Config, getenv func(string) string, backend, actor string) (store.TaskStore, func(), error) {
 				if backend != storeBackendPG {
 					t.Errorf("openTask backend = %q, want %q", backend, storeBackendPG)
@@ -375,12 +288,12 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 		t.Fatalf("note missing from task: %+v", shown[0])
 	}
 
-	// QUARTERMASTER_STORE=postgres overrides [store] backend = "legacy".
-	legacyCfg := Config{BeadsDir: "/frozen/legacy/.beads", Store: StoreConfig{Backend: storeBackendLegacy}}
-	if _, err := runProxy(t, legacyCfg, map[string]string{storeBackendEnv: storeBackendPG},
+	// Omitting [store] still routes directly to Postgres compat without touching BeadsDir.
+	omittedCfg := Config{BeadsDir: "/frozen/legacy/.beads"}
+	if _, err := runProxy(t, omittedCfg, nil,
 		[]string{"--host", "server", "--bd", "/trap/legacy/bd"},
 		fmt.Sprintf(`'show' '%s'`, created.ID)); err != nil {
-		t.Fatalf("bd-proxy with QUARTERMASTER_STORE=postgres: %v", err)
+		t.Fatalf("bd-proxy with omitted [store]: %v", err)
 	}
 
 	// Verify actors recorded across openTask calls.
@@ -389,7 +302,7 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 		t.Fatalf("openTask calls = %q, want %q", openCalls, wantOpens)
 	}
 
-	// Refusals: close and denied commands never open the store or exec legacy bd.
+	// Refusals: close and denied commands never open the store.
 	opensBefore := len(openCalls)
 	for _, cmd := range []string{
 		fmt.Sprintf(`'close' '%s' '--reason' 'done'`, created.ID),
@@ -413,12 +326,12 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 		t.Fatalf("task status changed to %q after refused close", fs.tasks[created.ID].Status)
 	}
 
-	// Subcommands allowed in legacy bd-proxy but unsupported in bd-compat fail cleanly without legacy exec.
+	// Subcommands unsupported in bd-compat fail cleanly.
 	if _, err := runProxy(t, cfg, nil, []string{"--host", "server"}, `'ping'`); err == nil || !strings.Contains(err.Error(), "not supported") {
 		t.Fatalf("bd-proxy ping under postgres = %v, want unsupported error", err)
 	}
 
-	// Invalid QUARTERMASTER_STORE fails closed before opening store or exec'ing legacy bd.
+	// Invalid QUARTERMASTER_STORE fails closed before opening store.
 	opensBefore = len(openCalls)
 	if _, err := runProxy(t, cfg, map[string]string{storeBackendEnv: "bogus"},
 		[]string{"--host", "server"}, fmt.Sprintf(`'show' '%s'`, created.ID)); err == nil || !strings.Contains(err.Error(), storeBackendEnv) {
@@ -426,15 +339,6 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 	}
 	if len(openCalls) != opensBefore {
 		t.Fatalf("invalid backend opened store: %q", openCalls[opensBefore:])
-	}
-
-	// Defense-in-depth: bdProxyCompatEnv's RealBD and Replace always fail closed.
-	compatEnv := bdProxyCompatEnv("server", cfg, bdProxyRuntime{}, "worker-a")
-	if _, err := compatEnv.RealBD(); err == nil {
-		t.Fatalf("bdProxyCompatEnv.RealBD succeeded, want error")
-	}
-	if err := compatEnv.Replace("/bin/true", []string{"bd"}); err == nil {
-		t.Fatalf("bdProxyCompatEnv.Replace succeeded, want error")
 	}
 
 	// bd-proxy.log records allowed and denied entries without logging note arguments.
@@ -457,32 +361,22 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 	}
 }
 
-func TestBDProxyLegacyUnchanged(t *testing.T) {
+func TestBDProxyRefusesRetiredLegacyBackends(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 
-	// Missing beads_dir is still refused under legacy.
-	if err := bdProxyWith(Config{}, []string{"--host", "server"}, bdProxyRuntime{
-		getenv: func(k string) string { return "" },
-		execBD: func(string, string, string, bdRequest) error {
-			t.Fatal("execBD must not run without beads_dir")
-			return nil
-		},
-	}); err == nil || !strings.Contains(err.Error(), "no beads_dir configured") {
-		t.Fatalf("legacy without beads_dir = %v, want no beads_dir configured", err)
-	}
-
-	// Default, explicit legacy, and QUARTERMASTER_STORE=legacy rollback all invoke execBD.
 	for _, tc := range []struct {
 		name  string
 		cfg   Config
 		store string
 	}{
-		{"default", Config{BeadsDir: "/repo/.beads"}, ""},
-		{"explicit_legacy", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendLegacy}}, ""},
-		{"env_rollback", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendPG}}, storeBackendLegacy},
+		{"config_legacy", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendLegacy}}, ""},
+		{"config_dolt", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: "dolt"}}, ""},
+		{"config_mysql", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: "mysql"}}, ""},
+		{"config_beads", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: "beads"}}, ""},
+		{"env_legacy", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendPG}}, storeBackendLegacy},
+		{"env_dolt", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendPG}}, "dolt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var called bool
 			err := bdProxyWith(tc.cfg, []string{"--host", "server", "--bd", "/custom/bd"}, bdProxyRuntime{
 				getenv: func(k string) string {
 					switch k {
@@ -494,27 +388,13 @@ func TestBDProxyLegacyUnchanged(t *testing.T) {
 						return ""
 					}
 				},
-				execBD: func(host, bdPath, beadsDir string, req bdRequest) error {
-					called = true
-					if host != "server" || bdPath != "/custom/bd" || beadsDir != "/repo/.beads" {
-						t.Errorf("execBD(%q, %q, %q)", host, bdPath, beadsDir)
-					}
-					wantArgv := []string{"--actor", "worker-a", "show", "t-1"}
-					if !slices.Equal(req.Argv, wantArgv) {
-						t.Errorf("req.Argv = %q, want %q", req.Argv, wantArgv)
-					}
-					return nil
-				},
 				openTask: func(context.Context, Config, func(string) string, string, string) (store.TaskStore, func(), error) {
-					t.Fatal("openTask must not be called under legacy")
+					t.Fatal("openTask must not be called for retired backend")
 					return nil, nil, nil
 				},
 			})
-			if err != nil {
-				t.Fatalf("bdProxyWith(%s): %v", tc.name, err)
-			}
-			if !called {
-				t.Fatalf("bdProxyWith(%s) did not call execBD", tc.name)
+			if !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("bdProxyWith(%s) = %v, want retired ErrInvalidInput", tc.name, err)
 			}
 		})
 	}
@@ -714,8 +594,10 @@ port = %d
 		t.Fatalf("create --json = %q, err=%v", out, err)
 	}
 
-	// With explicit legacy --bd: still routes to Postgres bd-compat, never execs trapBD.
-	out, errOut, code = shimRun("bd-proxy --host server --bd "+trapBD, "worker-a", "note", created.ID, "remote note body")
+	// With explicit legacy --bd: still routes to Postgres bd-compat, never execs trapBD,
+	// and preserves shell metacharacters across scripts/bd-shim -> ssh -> splitCommand.
+	specialNote := "remote note body: it's done $(echo nope) `id` | tee > x & \"quoted\" \\ *"
+	out, errOut, code = shimRun("bd-proxy --host server --bd "+trapBD, "worker-a", "note", created.ID, specialNote)
 	if code != 0 {
 		t.Fatalf("note failed (exit %d): stdout=%q stderr=%q", code, out, errOut)
 	}
@@ -729,8 +611,14 @@ port = %d
 	if err := json.Unmarshal([]byte(out), &shown); err != nil || len(shown) != 1 || shown[0].ID != created.ID {
 		t.Fatalf("show --json = %q, err=%v", out, err)
 	}
-	if !strings.Contains(shown[0].Notes, "remote note body") {
+	if !strings.Contains(shown[0].Notes, specialNote) {
 		t.Fatalf("persisted note missing from show: %+v", shown[0])
+	}
+
+	// Refused dolt subcommand fails closed without touching trapBD.
+	_, errOut, code = shimRun("bd-proxy --host server", "worker-a", "dolt", "push")
+	if code == 0 || !strings.Contains(errOut, "bd dolt is not allowed") {
+		t.Fatalf("dolt push = exit %d stderr=%q, want refusal", code, errOut)
 	}
 
 	// Close attempts are refused via both bd close and bd update --status closed.

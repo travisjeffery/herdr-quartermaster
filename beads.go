@@ -256,6 +256,11 @@ func taskFilterFromBDListArgs(args []string) (store.TaskFilter, error) {
 	return filterFrom(a)
 }
 
+// resolvedDir and invalidateBeadsCache are retired no-op compatibility shims
+// retained until untouched board.go removes its cache invalidation call.
+func (b Beads) resolvedDir() string { return "" }
+func invalidateBeadsCache(string)   {}
+
 func (b Beads) list(args ...string) ([]Bead, error) {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
@@ -271,28 +276,6 @@ func (b Beads) list(args ...string) ([]Bead, error) {
 		}
 		return tasksToBeads(tasks), nil
 	}
-	beadsDir := b.resolvedDir()
-	allowAmbientEnv := b.dir == ""
-	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
-		if beads, err := doltQueryList(cfg, args); err == nil {
-			return beads, nil
-		}
-	}
-	return b.listCachedOrCLI(beadsDir, args...)
-}
-
-func (b Beads) listCachedOrCLI(beadsDir string, args ...string) ([]Bead, error) {
-	key, cacheable := listCacheKey(args)
-	var stampBefore beadsCacheStamp
-	var hasStamp bool
-	if cacheable {
-		if stampBefore, hasStamp = readBeadsCacheStamp(beadsDir); hasStamp {
-			if cached, ok := loadBeadsCache(beadsDir, key, stampBefore, 0); ok {
-				return cached, nil
-			}
-		}
-	}
-
 	out, err := b.run(append([]string{"list", "--json", "--limit", "0"}, args...)...)
 	if err != nil {
 		return nil, err
@@ -301,11 +284,6 @@ func (b Beads) listCachedOrCLI(beadsDir string, args ...string) ([]Bead, error) 
 	if len(bytes.TrimSpace(out)) > 0 {
 		if err := json.Unmarshal(out, &beads); err != nil {
 			return nil, err
-		}
-	}
-	if cacheable && hasStamp {
-		if stampAfter, ok := readBeadsCacheStamp(beadsDir); ok && stampAfter == stampBefore {
-			saveBeadsCache(beadsDir, key, stampAfter, beads)
 		}
 	}
 	return beads, nil
@@ -323,26 +301,7 @@ func (b Beads) Active() ([]Bead, error) {
 		}
 		return tasksToBeads(tasks), nil
 	}
-	args := []string{"--status", strings.Join([]string{StatusInProgress, StatusNeedsMe, StatusBlocked}, ",")}
-	beadsDir := b.resolvedDir()
-	allowAmbientEnv := b.dir == ""
-	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
-		if beads, err := doltQueryList(cfg, args); err == nil {
-			return beads, nil
-		}
-	}
-	if stamp, ok := readBeadsCacheStamp(beadsDir); ok {
-		key, _ := listCacheKey(args)
-		if cached, hit := loadBeadsCache(beadsDir, key, stamp, 0); hit {
-			return cached, nil
-		}
-		if derived, hit := deriveFromNonClosedCache(beadsDir, stamp, func(item Bead) bool {
-			return isActiveStatus(item.Status)
-		}); hit {
-			return derived, nil
-		}
-	}
-	return b.listCachedOrCLI(beadsDir, args...)
+	return b.list("--status", strings.Join([]string{StatusInProgress, StatusNeedsMe, StatusBlocked}, ","))
 }
 
 // NonClosed is every open, in_progress, needs_me, or blocked bead.
@@ -371,26 +330,7 @@ func (b Beads) Next() ([]Bead, error) {
 		}
 		return tasksToBeads(tasks), nil
 	}
-	args := []string{"--status", StatusOpen, "--label", LabelNext}
-	beadsDir := b.resolvedDir()
-	allowAmbientEnv := b.dir == ""
-	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
-		if beads, err := doltQueryList(cfg, args); err == nil {
-			return beads, nil
-		}
-	}
-	if stamp, ok := readBeadsCacheStamp(beadsDir); ok {
-		key, _ := listCacheKey(args)
-		if cached, hit := loadBeadsCache(beadsDir, key, stamp, 0); hit {
-			return cached, nil
-		}
-		if derived, hit := deriveFromNonClosedCache(beadsDir, stamp, func(item Bead) bool {
-			return item.Status == StatusOpen && item.HasLabel(LabelNext)
-		}); hit {
-			return derived, nil
-		}
-	}
-	return b.listCachedOrCLI(beadsDir, args...)
+	return b.list("--status", StatusOpen, "--label", LabelNext)
 }
 
 func (b Beads) Ready() ([]Bead, error) {
@@ -404,22 +344,6 @@ func (b Beads) Ready() ([]Bead, error) {
 		}
 		return tasksToBeads(tasks), nil
 	}
-	beadsDir := b.resolvedDir()
-	allowAmbientEnv := b.dir == ""
-	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
-		if beads, err := doltQueryReady(cfg, 30); err == nil {
-			return beads, nil
-		}
-	}
-
-	const key = "ready:30"
-	stampBefore, hasStamp := readBeadsCacheStamp(beadsDir)
-	if hasStamp {
-		if cached, ok := loadBeadsCache(beadsDir, key, stampBefore, readyCacheMaxAge); ok {
-			return cached, nil
-		}
-	}
-
 	out, err := b.run("ready", "--json", "--limit", "30")
 	if err != nil {
 		return nil, err
@@ -428,11 +352,6 @@ func (b Beads) Ready() ([]Bead, error) {
 	if len(bytes.TrimSpace(out)) > 0 {
 		if err := json.Unmarshal(out, &beads); err != nil {
 			return nil, err
-		}
-	}
-	if hasStamp {
-		if stampAfter, ok := readBeadsCacheStamp(beadsDir); ok && stampAfter == stampBefore {
-			saveBeadsCache(beadsDir, key, stampAfter, beads)
 		}
 	}
 	return beads, nil
@@ -454,13 +373,6 @@ func (b Beads) Show(id string) (Bead, error) {
 			return Bead{}, terr
 		}
 		return taskToBead(t), nil
-	}
-	beadsDir := b.resolvedDir()
-	allowAmbientEnv := b.dir == ""
-	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
-		if bead, found, err := doltQueryShow(cfg, id); err == nil && found {
-			return bead, nil
-		}
 	}
 	args := []string{"show", id, "--json"}
 	if b.readonly {
@@ -498,8 +410,7 @@ func isBeadNotFound(stdout, stderr []byte) bool {
 	return strings.Contains(low, "no issues found") || (strings.Contains(low, "issue ") && strings.Contains(low, " not found"))
 }
 
-// Recall retrieves a stored bd remember memory by exact key without writing
-// any state.
+// Recall retrieves a stored memory by exact key without writing any state.
 func (b Beads) Recall(key string) (string, error) {
 	if strings.TrimSpace(key) == "" {
 		return "", errors.New("memory key is required")
@@ -516,13 +427,6 @@ func (b Beads) Recall(key string) (string, error) {
 			return "", terr
 		}
 		return v, nil
-	}
-	beadsDir := b.resolvedDir()
-	allowAmbientEnv := b.dir == ""
-	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
-		if val, found, err := doltQueryRecall(cfg, key); err == nil && found {
-			return val, nil
-		}
 	}
 	args := []string{"recall", "--json"}
 	if b.readonly {
@@ -554,7 +458,7 @@ func (b Beads) Recall(key string) (string, error) {
 	return resp.Value, nil
 }
 
-// Remember stores a durable memory via `bd remember --key <key> -- <value>`.
+// Remember stores a durable memory in the configured store.
 func (b Beads) Remember(key, value string) error {
 	key = strings.TrimSpace(key)
 	value = strings.TrimSpace(value)
@@ -571,9 +475,6 @@ func (b Beads) Remember(key, value string) error {
 		return rt.tasks.RememberMemory(context.Background(), key, value, b.effectiveActor())
 	}
 	_, err := b.run("remember", "--key", key, "--", value)
-	if err == nil {
-		invalidateBeadsCache(b.resolvedDir())
-	}
 	return err
 }
 
@@ -585,9 +486,6 @@ func (b Beads) Claim(id string) error {
 		return rt.tasks.Claim(context.Background(), id, b.effectiveActor())
 	}
 	_, err := b.run("update", id, "--claim")
-	if err == nil {
-		invalidateBeadsCache(b.resolvedDir())
-	}
 	return err
 }
 
@@ -599,9 +497,6 @@ func (b Beads) SetStatus(id, status string) error {
 		return rt.tasks.SetStatus(context.Background(), id, status)
 	}
 	_, err := b.run("update", id, "--status", status)
-	if err == nil {
-		invalidateBeadsCache(b.resolvedDir())
-	}
 	return err
 }
 
@@ -614,9 +509,6 @@ func (b Beads) SetPriority(id string, priority int) error {
 		return terr
 	}
 	_, err := b.run("update", id, "--priority", strconv.Itoa(priority))
-	if err == nil {
-		invalidateBeadsCache(b.resolvedDir())
-	}
 	return err
 }
 
@@ -629,9 +521,6 @@ func (b Beads) Note(id, text string) error {
 		return terr
 	}
 	_, err := b.run("note", id, text)
-	if err == nil {
-		invalidateBeadsCache(b.resolvedDir())
-	}
 	return err
 }
 
@@ -647,9 +536,6 @@ func (b Beads) SetLabel(id, label string, on bool) error {
 		op = "remove"
 	}
 	_, err := b.run("label", op, id, label)
-	if err == nil {
-		invalidateBeadsCache(b.resolvedDir())
-	}
 	return err
 }
 
@@ -719,7 +605,6 @@ func (b Beads) Create(opts BeadCreateOpts) (Bead, error) {
 	if err != nil {
 		return Bead{}, err
 	}
-	invalidateBeadsCache(b.resolvedDir())
 	trimmed := bytes.TrimSpace(out)
 	var single Bead
 	if err := json.Unmarshal(trimmed, &single); err == nil && single.ID != "" {
@@ -740,9 +625,6 @@ func (b Beads) AddDep(id, dependsOn string) error {
 		return rt.tasks.AddDep(context.Background(), id, dependsOn, store.DepBlocks)
 	}
 	_, err := b.run("dep", "add", id, dependsOn)
-	if err == nil {
-		invalidateBeadsCache(b.resolvedDir())
-	}
 	return err
 }
 

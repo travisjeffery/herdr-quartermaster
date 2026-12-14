@@ -68,7 +68,7 @@ func memoryCmd(recall func(string) (string, error), pos []string, asJSON bool, o
 		return errors.New("usage: quartermaster memory get <key> [--json]")
 	}
 	if pos[0] != "get" {
-		return fmt.Errorf("unknown memory command %q (writes stay in bd; usage: quartermaster memory get <key> [--json])", pos[0])
+		return fmt.Errorf("unknown memory command %q (usage: quartermaster memory get <key> [--json])", pos[0])
 	}
 	if len(pos) != 2 || strings.TrimSpace(pos[1]) == "" {
 		return errors.New("usage: quartermaster memory get <key> [--json]")

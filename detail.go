@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,7 +15,7 @@ import (
 // beadDetail is what the board's detail pane shows beyond its row: the
 // slower lookups, loaded once the pane opens on a bead.
 type beadDetail struct {
-	// full is the bead from bd show, which alone carries the description and
+	// full is the task from Beads.Show, which alone carries the description and
 	// parent; nil until it loads.
 	full    *Bead
 	fullErr string
@@ -139,7 +141,7 @@ func checkSummary(c Checks) string {
 	return "checks " + strings.Join(s, ", ")
 }
 
-// noteLines is a bead's notes, oldest first: bd keeps one note per line.
+// noteLines is a bead's notes, oldest first (one note per line).
 func noteLines(notes string) []string {
 	var lines []string
 	for _, l := range strings.Split(notes, "\n") {
@@ -826,10 +828,30 @@ func openURL(u string) string {
 	return "opened " + u
 }
 
-// pageBead shows bd show for id in $PAGER (less by default). The caller has
-// left raw mode and the alternate screen.
+// pageBead shows `quartermaster show` for id in $PAGER (less by default). The
+// caller has left raw mode and the alternate screen.
 func pageBead(id string) error {
-	cmd := exec.Command("sh", "-c", `bd show "$1" | ${PAGER:-less -R}`, "sh", id)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cfg, err := loadConfig()
+	if err != nil && !errors.Is(err, errNoRepo) {
+		return err
+	}
+	var buf bytes.Buffer
+	if err := showCmd(cfg.readBeads().Show, []string{id}, false, &buf); err != nil {
+		return err
+	}
+	var pager []string
+	if raw := strings.TrimSpace(os.Getenv("PAGER")); raw != "" {
+		if words, serr := splitCommand(raw); serr == nil && len(words) > 0 {
+			pager = words
+		} else {
+			pager = strings.Fields(raw)
+		}
+	}
+	if len(pager) == 0 {
+		pager = []string{"less", "-R"}
+	}
+	cmd := exec.Command(pager[0], pager[1:]...)
+	cmd.Stdin = &buf
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
 }

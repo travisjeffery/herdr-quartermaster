@@ -2100,3 +2100,56 @@ func parseINIFile(s string) map[string]map[string]string {
 	}
 	return out
 }
+
+func TestStoreDoctorFailsClosedOnRetiredBackend(t *testing.T) {
+	requireLocalPostgres(t)
+	root, err := mkShortTempDir("qmdoc", storeDefaultPort)
+	if err != nil {
+		t.Fatalf("mkShortTempDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+
+	flags := storePathFlags{
+		dataDir:   filepath.Join(root, "d"),
+		configDir: filepath.Join(root, "c"),
+		backupDir: filepath.Join(root, "b"),
+		socketDir: filepath.Join(root, "s"),
+		database:  storeDefaultDatabase,
+		port:      storeDefaultPort,
+	}
+	cfg := Config{Store: StoreConfig{Backend: storeBackendPG}}
+	for _, retired := range []string{storeBackendLegacy, "dolt", "mysql", "beads"} {
+		t.Run(retired, func(t *testing.T) {
+			env := storeOpsEnv{
+				Cfg:    cfg,
+				Stdout: &bytes.Buffer{},
+				Stderr: &bytes.Buffer{},
+				Platform: platformEnv{
+					goos: "linux",
+					getenv: fakeEnv(map[string]string{
+						storeBackendEnv: retired,
+					}),
+				},
+			}
+			rep, err := storeDoctorWith(env, flags, storeDoctorOptions{})
+			if err != nil {
+				t.Fatalf("storeDoctorWith: %v", err)
+			}
+			if rep.OK {
+				t.Fatalf("storeDoctorWith(%q) reported OK=true, want fail-closed false", retired)
+			}
+			if rep.WAL == nil || !rep.WAL.Required {
+				t.Fatalf("storeDoctorWith(%q) WAL.Required = false, want fail-closed true: %+v", retired, rep.WAL)
+			}
+			foundBackendFail := false
+			for _, c := range rep.Checks {
+				if c.Name == "store_backend" && !c.OK && strings.Contains(c.Detail, "retired") {
+					foundBackendFail = true
+				}
+			}
+			if !foundBackendFail {
+				t.Fatalf("storeDoctorWith(%q) missing failing store_backend check: %+v", retired, rep.Checks)
+			}
+		})
+	}
+}

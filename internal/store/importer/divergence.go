@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -213,8 +215,53 @@ func NewLegacyBDBeadsReader(beadsDir, bdBin string, scrubAmbientEnv bool) *Legac
 	}
 }
 
+func readFileHeader(path string, maxBytes int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, maxBytes)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+func resolveLegacyBDBin(explicit string) (string, error) {
+	if explicit = strings.TrimSpace(explicit); explicit != "" {
+		return explicit, nil
+	}
+	sawShim := false
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, "bd")
+		fi, err := os.Stat(cand)
+		if err != nil || fi.IsDir() || fi.Mode()&0o111 == 0 {
+			continue
+		}
+		if sample, err := readFileHeader(cand, 4096); err == nil {
+			if bytes.Contains(sample, []byte("quartermaster shim")) {
+				sawShim = true
+				continue
+			}
+		}
+		return cand, nil
+	}
+	if sawShim {
+		return "", fmt.Errorf("legacy bd binary not found on PATH (only quartermaster bd shim present)")
+	}
+	return "", fmt.Errorf("legacy bd binary not found on PATH: %w", exec.ErrNotFound)
+}
+
 func (r *LegacyBDBeadsReader) runBD(ctx context.Context, args ...string) ([]byte, error) {
-	bin := resolveLegacyBDBin(r.BDBin)
+	bin, err := resolveLegacyBDBin(r.BDBin)
+	if err != nil {
+		return nil, err
+	}
 	full := append([]string{"--readonly"}, args...)
 	cmd := exec.CommandContext(ctx, bin, full...)
 	env := os.Environ()

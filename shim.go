@@ -43,9 +43,8 @@ func shimScript(qm, tool string) string {
 	return "#!/bin/sh\n# " + shimMarker + " (docs/design/execution-plan.md): " + tool + "'s argv goes to the executor.\nexec " + shellQuote(qm) + " run -- " + tool + " \"$@\"\n"
 }
 
-// bdShimScript is shims/bd: it runs `quartermaster bd-compat`, which execs
-// the real bd under the legacy store and serves bd's task commands from the
-// Postgres store otherwise (bdcompat.go).
+// bdShimScript is shims/bd: it runs `quartermaster bd-compat`, serving bd's
+// task commands directly from the Postgres store (bdcompat.go).
 func bdShimScript(qm string) string {
 	return "#!/bin/sh\n# " + shimMarker + " (docs/design/postgres-store-rfc.md): bd runs through bd-compat.\nexec " + shellQuote(qm) + " bd-compat \"$@\"\n"
 }
@@ -79,7 +78,7 @@ func writeBDShimFor(qm string, postgresActive bool) (string, error) {
 }
 
 // bdShimEnvFor returns a PATH export prepending the bd-only shim directory
-// when postgresActive is true, or "" under legacy.
+// when postgresActive is true, or "" when no store backend is configured.
 func bdShimEnvFor(postgresActive bool) string {
 	if !postgresActive {
 		return ""
@@ -118,9 +117,9 @@ func prependPathEnv(env []string, dir string) []string {
 }
 
 // writeShims writes the shims into shimDir, running the quartermaster binary
-// at qm, and returns the directory. shims/bd (and bd-shims/bd) are written only
-// while the Postgres store is selected; under the legacy store stale bd shims
-// are removed, so workers run the real bd directly.
+// at qm, and returns the directory. shims/bd (and bd-shims/bd) are written
+// whenever the Postgres store is active; when [store] is omitted in test
+// environments, stale bd shims are removed.
 func writeShims(qm string) (string, error) {
 	dir := shimDir()
 	scripts := make(map[string]string, len(shimTools)+1)
@@ -129,9 +128,12 @@ func writeShims(qm string) (string, error) {
 		scripts[tool] = shimScript(qm, tool)
 	}
 	bdPath := filepath.Join(dir, "bd")
-	pg := false
-	if backend, err := storeBackend(os.Getenv); err == nil && backend == storeBackendPG {
-		pg = true
+	backend, err := storeBackend(os.Getenv)
+	if err != nil {
+		return "", err
+	}
+	pg := backend == storeBackendPG
+	if pg {
 		scripts["bd"] = bdShimScript(qm)
 		tools = append(tools, "bd")
 	} else if isShim(bdPath) {
@@ -172,9 +174,9 @@ func shimBinary() (string, error) {
 
 // execEnv is what a local worker's pane exports beyond agentEnv to route
 // through the executor: its bead's socket, and the shims first on PATH. With
-// no executor running under legacy it is empty (S1: routing is advisory); under
-// Postgres it still prepends the bd-only shim directory so bd routes through
-// quartermaster bd-compat instead of frozen .beads/.
+// no executor running and no configured Postgres store it is empty (S1: routing
+// is advisory); under Postgres it still prepends the bd-only shim directory so
+// bd routes through quartermaster bd-compat.
 func execEnv(id string) string {
 	if !execOpen(id) {
 		pg := false

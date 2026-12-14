@@ -574,6 +574,34 @@ func TestExecutorInstall(t *testing.T) {
 	if !slices.Equal(calls, []string{"daemon-reload", "enable --now " + executorService, "restart " + executorService}) {
 		t.Errorf("systemctl %q", calls)
 	}
+	// Postgres store omits BEADS_DIR from the executor drop-in.
+	pgCfg := cfg
+	pgCfg.Store.Backend = storeBackendPG
+	if _, err := executorInstallOn(linux, pgCfg, dir, lookPath, systemctl); err != nil {
+		t.Fatal(err)
+	}
+	pgDrop, _ := os.ReadFile(filepath.Join(dir, executorService+".d", toolName+".conf"))
+	if strings.Contains(string(pgDrop), "BEADS_DIR=") {
+		t.Errorf("postgres executor drop-in must omit BEADS_DIR:\n%s", pgDrop)
+	}
+	// Retired QUARTERMASTER_STORE fails closed before writing files or calling systemctl.
+	for _, retired := range []string{storeBackendLegacy, "dolt", "mysql", "beads"} {
+		retiredDir := filepath.Join(home, "retired-exec-"+retired)
+		retiredPlatform := platformEnv{
+			goos:    "linux",
+			homeDir: func() (string, error) { return home, nil },
+			getenv:  fakeEnv(map[string]string{storeBackendEnv: retired}),
+		}
+		if _, err := executorInstallOn(retiredPlatform, pgCfg, retiredDir, lookPath, func(...string) error {
+			t.Fatalf("systemctl must not run for retired backend %q", retired)
+			return nil
+		}); err == nil || !strings.Contains(err.Error(), "retired") {
+			t.Errorf("executorInstallOn(%q) err = %v, want retired error", retired, err)
+		}
+		if _, err := os.Stat(retiredDir); !os.IsNotExist(err) {
+			t.Errorf("executorInstallOn(%q) created files under %s", retired, retiredDir)
+		}
+	}
 	calls = nil
 	if _, err := executorUninstallOn(linux, dir, systemctl); err != nil {
 		t.Fatal(err)

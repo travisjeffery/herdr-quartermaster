@@ -657,3 +657,25 @@ func TestQueryCmdLivePostgres(t *testing.T) {
 		t.Fatalf("storeRestoreVerify missing passing 14-view qm_views_readonly check: %+v", rvRes.Checks)
 	}
 }
+
+func TestQueryCmdFailsClosedOnRetiredStoreBackend(t *testing.T) {
+	cfgDir := t.TempDir()
+	for _, retired := range []string{storeBackendLegacy, "dolt", "mysql", "beads"} {
+		t.Run(retired, func(t *testing.T) {
+			envMap := map[string]string{
+				"QUARTERMASTER_CONFIG_DIR": cfgDir,
+				storeBackendEnv:            retired,
+			}
+			var out, errBuf bytes.Buffer
+			err := queryCmd(queryEnv{
+				Ctx:    context.Background(),
+				Getenv: func(k string) string { return envMap[k] },
+				Stdout: &out,
+				Stderr: &errBuf,
+			}, []string{"SELECT 1"})
+			if !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("queryCmd(%q) err = %v, want retired ErrInvalidInput", retired, err)
+			}
+		})
+	}
+}

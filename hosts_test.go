@@ -262,10 +262,10 @@ func TestAgentEnvOnTailnetMTLSAndBDProxy(t *testing.T) {
 		t.Errorf("env postgres bd-proxy host = %q, want unchanged", got)
 	}
 
-	// Emergency rollback QUARTERMASTER_STORE=legacy suppresses bundle env on tailnet-mtls hosts.
+	// Retired QUARTERMASTER_STORE=legacy does not emit remote bundle env.
 	t.Setenv(storeBackendEnv, storeBackendLegacy)
 	if got := pgCfg.agentEnvOn("edge", "codex"); got != "export BEADS_ACTOR='codex'" {
-		t.Errorf("rollback tailnet-mtls host = %q, want unchanged", got)
+		t.Errorf("retired store env tailnet-mtls host = %q, want unchanged", got)
 	}
 }
 

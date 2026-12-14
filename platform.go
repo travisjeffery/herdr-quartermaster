@@ -378,6 +378,10 @@ func installedBinaryOn(p platformEnv) (string, error) {
 
 func (p platformEnv) installLaunchAgent(tmplName, label string, cfg Config, dir string, searchPath []string, logName string, serviceCtl func(args ...string) error) ([]string, error) {
 	p = p.withDefaults()
+	backend, err := cfg.resolvedStoreBackend(p.getenv)
+	if err != nil {
+		return nil, err
+	}
 	bin, err := installedBinaryOn(p)
 	if err != nil {
 		return nil, err
@@ -390,10 +394,14 @@ func (p platformEnv) installLaunchAgent(tmplName, label string, cfg Config, dir 
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 		return nil, err
 	}
+	beadsDir := ""
+	if backend != storeBackendPG {
+		beadsDir = cfg.BeadsDir
+	}
 	content, err := renderLaunchAgentPlist(tmplName, launchdPlistData{
 		Label:    label,
 		Binary:   bin,
-		BeadsDir: cfg.BeadsDir,
+		BeadsDir: beadsDir,
 		Path:     strings.Join(searchPath, ":"),
 		LogPath:  logPath,
 	})

@@ -28,6 +28,7 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
 
@@ -90,7 +91,7 @@ var (
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "store",
-		Usage: "init|doctor|backup|basebackup|recover|restore|restore-verify|wal|import|export-legacy|divergence|rollback-check|install|uninstall|serve|tls|reopen|witness ...   manage the dedicated PostgreSQL store (quartermaster store help)",
+		Usage: "init|doctor|backup|basebackup|recover|restore|restore-verify|wal|import|divergence|install|uninstall|serve|tls|reopen|witness ...   manage the dedicated PostgreSQL store (quartermaster store help)",
 		Run:   func(env commandEnv, args []string) error { return storeCmd(liveStoreOpsEnv(env), args) },
 	})
 }
@@ -112,13 +113,9 @@ const storeUsage = `usage:
   quartermaster store restore [options] --file PATH [--into DIR] [--json]
   quartermaster store restore-verify [options] [--file PATH] [--offline] [--no-health] [--json]
   quartermaster store import [options] [--from-beads DIR] [--from-state DIR] [--from-snapshot] [--dry-run|--verify-only] [--json]
-  quartermaster store export-legacy [options] --out DIR [--since RFC3339|--all] [--json]
   quartermaster store divergence [options] [--from-beads DIR] [--from-state DIR]
                                  [--from-snapshot] [--allow-domain DOMAIN,...]
                                  [--no-default-allowlist] [--user ROLE] [--json]
-  quartermaster store rollback-check [options] [--from-beads DIR] [--from-state DIR]
-                                     [--legacy-prefix PREFIX] [--event-consumer-reset NOTE]
-                                     [--user ROLE] [--json]
   quartermaster store install [options] [--no-start] [--json]
   quartermaster store uninstall [options] [--json]
   quartermaster store serve [options] [--postgres-bin PATH]
@@ -980,7 +977,9 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "import":
 		return storeImportCmd(e, rest)
 	case "export-legacy":
-		return storeExportLegacyCmd(e, rest)
+		return fmt.Errorf("%w: store export-legacy has been retired along with the legacy Dolt/MySQL Beads backend; use PostgreSQL backups (`quartermaster store backup` / `quartermaster store restore`)", store.ErrInvalidInput)
+	case "rollback-check":
+		return fmt.Errorf("%w: store rollback-check has been retired along with the legacy Dolt/MySQL Beads backend; use PostgreSQL backups and recovery (`quartermaster store backup` / `quartermaster store restore` / `quartermaster store recover`)", store.ErrInvalidInput)
 	case "install":
 		return storeInstallCmd(e, rest)
 	case "uninstall":
@@ -990,7 +989,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "tls":
 		return storeTLSCmd(e, rest)
 	default:
-		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, restore, wal, restore-verify, import, export-legacy, divergence, rollback-check, install, uninstall, serve, tls, reopen, witness, help)", sub)
+		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, restore, wal, restore-verify, import, divergence, install, uninstall, serve, tls, reopen, witness, help)", sub)
 	}
 }
 
@@ -1660,8 +1659,12 @@ func storeDoctorWith(e storeOpsEnv, pf storePathFlags, opts storeDoctorOptions) 
 	checkLayoutPermissions(e.Ctx, &report, bins, paths, uid)
 	tlsState, tlsErr := checkStoreRemoteTLSFiles(&report, paths, uid, e.Now().UTC())
 
+	backend, backendErr := e.Cfg.resolvedStoreBackend(e.Platform.getenv)
+	if backendErr != nil {
+		addCheck("store_backend", false, backendErr.Error())
+	}
 	wal := &storeWALReport{
-		Required:   opts.RequireWALArchive || paths.ArchiveDir != "" || e.Cfg.isPostgresStore(e.Platform.getenv),
+		Required:   opts.RequireWALArchive || paths.ArchiveDir != "" || backendErr != nil || backend == storeBackendPG,
 		Configured: paths.ArchiveDir != "",
 		ArchiveDir: paths.ArchiveDir,
 	}

@@ -61,18 +61,19 @@ func TestRemoteStoreBundleEnvAndBackendResolution(t *testing.T) {
 		return envMap(m)
 	}
 
-	// Default with no config and no env remains legacy.
-	if b, err := resolveTaskStoreBackend(Config{}, baseEnv(nil)); err != nil || b != storeBackendLegacy {
-		t.Fatalf("default resolveTaskStoreBackend = (%q, %v), want legacy", b, err)
+	// With no config and no env, task/memory/bd-compat always resolve to postgres,
+	// while runtimeStoreResolution stays inert ("") so isolated unit tests never touch PG.
+	if b, err := resolveTaskStoreBackend(Config{}, baseEnv(nil)); err != nil || b != storeBackendPG {
+		t.Fatalf("default resolveTaskStoreBackend = (%q, %v), want postgres", b, err)
 	}
-	if b, _, _, err := runtimeStoreResolution(baseEnv(nil)); err != nil || b != storeBackendLegacy {
-		t.Fatalf("default runtimeStoreResolution = (%q, %v), want legacy", b, err)
+	if b, _, _, err := runtimeStoreResolution(baseEnv(nil)); err != nil || b != "" {
+		t.Fatalf("default runtimeStoreResolution = (%q, %v), want empty", b, err)
 	}
-	if isTaskStoreInvocation(Config{}, []string{"memory", "get", "k"}, baseEnv(nil)) {
-		t.Fatalf("legacy memory without bundle should not bypass errNoRepo")
+	if !isTaskStoreInvocation(Config{}, []string{"memory", "get", "k"}, baseEnv(nil)) {
+		t.Fatalf("memory invocation should bypass errNoRepo under Postgres-only store")
 	}
 
-	// Bundle alone selects postgres (and lets memory bypass errNoRepo on a remote host).
+	// Bundle alone selects postgres for both task commands and runtime resolution.
 	bundleEnv := baseEnv(map[string]string{storeBundleEnv: "/run/qm-secrets/pg"})
 	if b, err := resolveTaskStoreBackend(Config{}, bundleEnv); err != nil || b != storeBackendPG {
 		t.Fatalf("bundle resolveTaskStoreBackend = (%q, %v), want postgres", b, err)
@@ -84,19 +85,18 @@ func TestRemoteStoreBundleEnvAndBackendResolution(t *testing.T) {
 		t.Fatalf("memory with bundle should bypass errNoRepo")
 	}
 
-	// Explicit QUARTERMASTER_STORE=legacy overrides QUARTERMASTER_STORE_BUNDLE for rollback.
-	rollbackEnv := baseEnv(map[string]string{
-		storeBackendEnv: storeBackendLegacy,
-		storeBundleEnv:  "/run/qm-secrets/pg",
-	})
-	if b, err := resolveTaskStoreBackend(Config{Store: StoreConfig{Backend: storeBackendPG}}, rollbackEnv); err != nil || b != storeBackendLegacy {
-		t.Fatalf("rollback resolveTaskStoreBackend = (%q, %v), want legacy", b, err)
-	}
-	if b, _, _, err := runtimeStoreResolution(rollbackEnv); err != nil || b != storeBackendLegacy {
-		t.Fatalf("rollback runtimeStoreResolution = (%q, %v), want legacy", b, err)
-	}
-	if isTaskStoreInvocation(Config{Store: StoreConfig{Backend: storeBackendPG}}, []string{"memory", "get", "k"}, rollbackEnv) {
-		t.Fatalf("rollback memory should stay legacy")
+	// Retired QUARTERMASTER_STORE values fail closed even when QUARTERMASTER_STORE_BUNDLE is set.
+	for _, retired := range []string{storeBackendLegacy, "dolt", "mysql", "beads"} {
+		retiredEnv := baseEnv(map[string]string{
+			storeBackendEnv: retired,
+			storeBundleEnv:  "/run/qm-secrets/pg",
+		})
+		if _, err := resolveTaskStoreBackend(Config{Store: StoreConfig{Backend: storeBackendPG}}, retiredEnv); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("retired(%q) resolveTaskStoreBackend = %v, want retired ErrInvalidInput", retired, err)
+		}
+		if _, _, _, err := runtimeStoreResolution(retiredEnv); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("retired(%q) runtimeStoreResolution = %v, want retired ErrInvalidInput", retired, err)
+		}
 	}
 
 	// Invalid QUARTERMASTER_STORE fails closed even when bundle is set.
@@ -403,14 +403,6 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		env := bdCompatEnv{
 			taskEnv: liveTaskEnv(commandEnv{Cfg: Config{}, Stdout: &out, Stderr: &errBuf, Getenv: os.Getenv}),
-			RealBD: func() (string, error) {
-				t.Fatalf("bd-compat invoked RealBD under remote mTLS bundle for args %v", args)
-				return "", errors.New("unexpected RealBD")
-			},
-			Replace: func(path string, argv []string) error {
-				t.Fatalf("bd-compat invoked Replace(%s, %v) under remote mTLS bundle", path, argv)
-				return errors.New("unexpected Replace")
-			},
 		}
 		env.Ctx = ctx
 		err := bdCompatCmd(env, args)
@@ -578,25 +570,16 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 		t.Fatalf("rt.tickerListener on remote bundle = %v, want ErrUnauthorized", err)
 	}
 
-	// 5. QUARTERMASTER_STORE=legacy overrides QUARTERMASTER_STORE_BUNDLE immediately.
+	// 5. Retired QUARTERMASTER_STORE=legacy fails closed immediately even with QUARTERMASTER_STORE_BUNDLE set.
 	t.Setenv(storeBackendEnv, storeBackendLegacy)
-	if rtLegacy, ok, err := openRuntimePG(ctx); err != nil || ok || rtLegacy != nil {
-		t.Fatalf("openRuntimePG(legacy rollback) = (%v, %v, %v), want (nil, false, nil)", rtLegacy, ok, err)
+	if _, _, err := openRuntimePG(ctx); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("openRuntimePG(legacy) err = %v, want retired ErrInvalidInput", err)
 	}
-	var replaced []string
-	rollbackBD := bdCompatEnv{
+	retiredBD := bdCompatEnv{
 		taskEnv: liveTaskEnv(commandEnv{Cfg: Config{}, Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, Getenv: os.Getenv}),
-		RealBD:  func() (string, error) { return "/usr/bin/bd", nil },
-		Replace: func(path string, argv []string) error {
-			replaced = append([]string{path}, argv...)
-			return nil
-		},
 	}
-	if err := bdCompatCmd(rollbackBD, []string{"list", "--json"}); err != nil {
-		t.Fatalf("bd-compat legacy rollback: %v", err)
-	}
-	if len(replaced) != 4 || replaced[0] != "/usr/bin/bd" || replaced[2] != "list" {
-		t.Fatalf("legacy rollback Replace = %v", replaced)
+	if err := bdCompatCmd(retiredBD, []string{"list", "--json"}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("bd-compat(legacy) err = %v, want retired ErrInvalidInput", err)
 	}
 
 	// 6. Revoking the host's certificate breaks task, bd-compat, memory, and runtime immediately,

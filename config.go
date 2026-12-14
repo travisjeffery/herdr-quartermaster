@@ -233,16 +233,15 @@ type Config struct {
 	// separate-custody operator provenance ([authority]). Disabled by default.
 	Authority WaitAuthorityConfig `toml:"authority"`
 
-	// Store selects the persistence backend ([store] backend = "legacy" | "postgres")
-	// and optional dedicated Postgres path/socket overrides. Defaults to "legacy".
+	// Store configures the dedicated PostgreSQL persistence backend
+	// ([store] backend = "postgres") and optional path/socket overrides.
 	Store StoreConfig `toml:"store"`
 }
 
-// StoreConfig is [store] in config.toml. Backend defaults to "legacy" when
-// unset; setting backend = "postgres" routes Quartermaster persistence through
-// the dedicated local PostgreSQL cluster created by `quartermaster store init`.
-// QUARTERMASTER_STORE in the environment overrides Backend for one invocation
-// (for example QUARTERMASTER_STORE=legacy during an emergency rollback).
+// StoreConfig is [store] in config.toml. Setting backend = "postgres" routes
+// Quartermaster persistence through the dedicated local PostgreSQL cluster
+// created by `quartermaster store init`. Legacy Dolt/MySQL Beads backends
+// ("legacy", "dolt", "mysql", "beads") are retired and rejected fail-closed.
 type StoreConfig struct {
 	Backend             string `toml:"backend"`
 	DataDir             string `toml:"data_dir"`
@@ -255,12 +254,27 @@ type StoreConfig struct {
 	AuthorityWitnessDir string `toml:"authority_witness_dir"`
 }
 
-// effectiveBackend returns the configured store backend ("legacy" when unset).
+// isRetiredStoreBackend reports whether v names a retired legacy Dolt/MySQL
+// Beads store backend.
+func isRetiredStoreBackend(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case storeBackendLegacy, "dolt", "mysql", "beads":
+		return true
+	default:
+		return false
+	}
+}
+
+func retiredStoreBackendErr(source, raw string) error {
+	return fmt.Errorf("%w: %s=%q has been retired (legacy Dolt/MySQL Beads backend removed); use %q", store.ErrInvalidInput, source, raw, storeBackendPG)
+}
+
+// effectiveBackend returns "postgres" when configured, or "" when unset.
 func (s StoreConfig) effectiveBackend() string {
 	if s.Backend == storeBackendPG {
 		return storeBackendPG
 	}
-	return storeBackendLegacy
+	return ""
 }
 
 // pathFlags converts optional [store] path/connection overrides into the
@@ -286,28 +300,30 @@ func (s StoreConfig) pathFlags() storePathFlags {
 }
 
 // resolvedStoreBackend resolves the active backend with QUARTERMASTER_STORE
-// taking precedence over [store] backend, defaulting to "legacy".
+// taking precedence over [store] backend. Both [store] backend and
+// QUARTERMASTER_STORE are validated so retired legacy Dolt/MySQL backends
+// always fail closed.
 func (c Config) resolvedStoreBackend(getenv func(string) string) (string, error) {
+	if c.Store.Backend != "" && c.Store.Backend != storeBackendPG {
+		if isRetiredStoreBackend(c.Store.Backend) {
+			return "", retiredStoreBackendErr("[store] backend", c.Store.Backend)
+		}
+		return "", fmt.Errorf("%w: [store] backend=%q: want %q", store.ErrInvalidInput, c.Store.Backend, storeBackendPG)
+	}
 	if getenv != nil {
 		if raw := strings.TrimSpace(getenv(storeBackendEnv)); raw != "" {
-			switch v := strings.ToLower(raw); v {
-			case storeBackendLegacy:
-				return storeBackendLegacy, nil
+			switch strings.ToLower(raw) {
 			case storeBackendPG:
 				return storeBackendPG, nil
 			default:
-				return "", fmt.Errorf("%s=%q: want %q or %q", storeBackendEnv, raw, storeBackendLegacy, storeBackendPG)
+				if isRetiredStoreBackend(raw) {
+					return "", retiredStoreBackendErr(storeBackendEnv, raw)
+				}
+				return "", fmt.Errorf("%w: %s=%q: want %q", store.ErrInvalidInput, storeBackendEnv, raw, storeBackendPG)
 			}
 		}
 	}
-	switch c.Store.Backend {
-	case "", storeBackendLegacy:
-		return storeBackendLegacy, nil
-	case storeBackendPG:
-		return storeBackendPG, nil
-	default:
-		return "", fmt.Errorf("[store] backend=%q: want %q or %q", c.Store.Backend, storeBackendLegacy, storeBackendPG)
-	}
+	return c.Store.Backend, nil
 }
 
 // isPostgresStore reports whether the resolved backend for c is "postgres".
@@ -342,9 +358,12 @@ func (c *Config) validateStore(md *toml.MetaData) error {
 		}
 	}
 	switch c.Store.Backend {
-	case "", storeBackendLegacy, storeBackendPG:
+	case "", storeBackendPG:
 	default:
-		return fmt.Errorf("[store] unknown backend %q (%q or %q)", c.Store.Backend, storeBackendLegacy, storeBackendPG)
+		if isRetiredStoreBackend(c.Store.Backend) {
+			return retiredStoreBackendErr("[store] backend", c.Store.Backend)
+		}
+		return fmt.Errorf("[store] unknown backend %q (only %q is supported)", c.Store.Backend, storeBackendPG)
 	}
 	var err error
 	if c.Store.DataDir, err = validateStoreConfigPath("data_dir", c.Store.DataDir); err != nil {
@@ -2263,14 +2282,15 @@ var defaultBypassArgs = map[string][]string{
 func (c Config) agentEnv(kind string) string { return c.agentEnvOn(localHost, kind) }
 
 func (c Config) agentEnvOn(host, kind string) string {
-	pg := c.isPostgresStore(os.Getenv)
+	backend, err := c.resolvedStoreBackend(os.Getenv)
+	pg := err == nil && backend == storeBackendPG
 	cmd := "export BEADS_ACTOR=" + shellQuote(kind)
 	switch {
 	case host == localHost && pg:
 		cmd = "unset BEADS_DIR && " + cmd + bdShimEnvFor(true)
 	case host != localHost && pg && c.storeAccess(host) == storeAccessTailnetMTLS:
 		cmd = "unset BEADS_DIR && " + cmd + remoteStoreBundlePaneEnv()
-	case c.BeadsDir != "" && host == localHost:
+	case c.BeadsDir != "" && host == localHost && err == nil:
 		cmd += " BEADS_DIR=" + shellQuote(c.BeadsDir)
 	}
 	for _, e := range c.Agents[kind].Env {
@@ -2855,6 +2875,10 @@ func loadConfig() (Config, error) {
 	if err := cfg.validateStore(&md); err != nil {
 		return cfg, err
 	}
+	storeBackend, err := cfg.resolvedStoreBackend(os.Getenv)
+	if err != nil {
+		return cfg, err
+	}
 	if err := cfg.validateRepoPrefixes(); err != nil {
 		return cfg, err
 	}
@@ -2916,10 +2940,10 @@ func loadConfig() (Config, error) {
 		cfg.BeadsDir = filepath.Join(cfg.Repo, ".beads")
 	}
 	// Keybindings and plugin actions run in the herdr server's environment,
-	// which has no BEADS_DIR; without this bd silently opens another database
-	// under legacy mode. Under Postgres, leave BEADS_DIR unset so nothing points
-	// at frozen legacy .beads/ state.
-	if !cfg.isPostgresStore(os.Getenv) && os.Getenv("BEADS_DIR") == "" {
+	// which has no BEADS_DIR; without this isolated non-Postgres test setups
+	// would look in the wrong workspace. Under Postgres (or any retired/invalid
+	// backend rejected above), leave BEADS_DIR unset.
+	if storeBackend != storeBackendPG && os.Getenv("BEADS_DIR") == "" {
 		os.Setenv("BEADS_DIR", cfg.BeadsDir)
 	}
 	setActiveOperator(cfg.Operator)

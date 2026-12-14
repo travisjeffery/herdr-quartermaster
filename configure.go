@@ -469,6 +469,9 @@ func renderConfigTemplate(p configurePlan) string {
 	fmt.Fprintf(&b, "forge = %q\n", p.Forge)
 	fmt.Fprintf(&b, "tracker = %q\n", p.Tracker)
 
+	b.WriteString("\n[store]\n")
+	b.WriteString("backend = \"postgres\"\n")
+
 	if p.Operator == "" {
 		b.WriteString("\n# Optional: human operator identity for audit notes and --by checks (defaults to \"human\").\n")
 		b.WriteString("# operator = \"human\"\n")
@@ -597,7 +600,7 @@ func configureSummary(path string, cfg Config, outcome configureOutcome, env con
 	}
 
 	var missingReq []string
-	for _, req := range []string{"git", "bd", "herdr"} {
+	for _, req := range []string{"git", "herdr"} {
 		if !hasCLI(env.lookPath, req) {
 			missingReq = append(missingReq, req)
 		}
@@ -611,9 +614,9 @@ func configureSummary(path string, cfg Config, outcome configureOutcome, env con
 
 	lines = append(lines, "Next steps:")
 	if repoForNext != "" {
-		lines = append(lines, fmt.Sprintf("  1. Initialize beads in %s if needed: bd init && bd config set status.custom needs_me", repoForNext))
+		lines = append(lines, "  1. Initialize the local PostgreSQL store if needed: quartermaster store init && quartermaster store doctor")
 	} else {
-		lines = append(lines, "  1. Set repo in "+path+" and initialize beads: bd init && bd config set status.custom needs_me")
+		lines = append(lines, "  1. Set repo in "+path+" and initialize the local PostgreSQL store: quartermaster store init && quartermaster store doctor")
 	}
 	lines = append(lines, "  2. Open the coordinator: quartermaster coordinator (or prefix+shift+j in Herdr)")
 	lines = append(lines, "  3. Dispatch or inspect work: quartermaster dispatch <bead> / quartermaster board")

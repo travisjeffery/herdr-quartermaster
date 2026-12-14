@@ -72,105 +72,129 @@ func (r e2eFakeOpRunner) probe(context.Context, Step, string) (bool, bool, strin
 	return false, true, "", nil
 }
 
-// TestStoreLegacyDefaultZeroPostgresTouch proves that with [store] omitted or
-// set to backend = "legacy", Quartermaster opens zero PostgreSQL connections,
-// creates zero Postgres files or directories, and writes zero Postgres state.
+// TestStoreLegacyDefaultZeroPostgresTouch proves that with [store] omitted
+// (isolated test configs), Quartermaster opens zero PostgreSQL connections,
+// creates zero Postgres files or directories, and writes zero Postgres state,
+// while explicit retired backend names ("legacy", "dolt", "mysql", "beads")
+// fail closed without touching PostgreSQL.
 func TestStoreLegacyDefaultZeroPostgresTouch(t *testing.T) {
 	closeRuntimeStores()
 	t.Cleanup(closeRuntimeStores)
 
-	for _, mode := range []string{"omitted", "explicit_legacy"} {
-		t.Run(mode, func(t *testing.T) {
+	t.Run("omitted_store_inert", func(t *testing.T) {
+		closeRuntimeStores()
+		root, err := os.MkdirTemp("/tmp", "qm-leg-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(root) })
+		cfgDir := filepath.Join(root, "cfg")
+		stDir := filepath.Join(root, "state")
+		pgDataDir := filepath.Join(root, "no-pg")
+		pgSockDir := filepath.Join(root, "no-sock")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+		t.Setenv("QUARTERMASTER_STATE_DIR", stDir)
+		t.Setenv(storeBackendEnv, "")
+
+		cfgText := "repo = \"/tmp/app\"\n"
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgText), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if cfg.isPostgresStore(os.Getenv) {
+			t.Fatalf("omitted [store] unexpectedly enabled postgres")
+		}
+		if rt, ok, err := openRuntimePG(context.Background()); err != nil || ok || rt != nil {
+			t.Fatalf("openRuntimePG with omitted [store] = (%v, %v, %v), want (nil, false, nil)", rt, ok, err)
+		}
+
+		// Exercise state/autonomy/events/journal/inbox/friction/shims without [store].
+		now := time.Now().UTC().Truncate(time.Second)
+		if err := saveCoreState(TickerState{LastTick: now, Threads: map[string]Snapshot{}, PRs: map[string]PR{}}); err != nil {
+			t.Fatalf("saveCoreState: %v", err)
+		}
+		if st := loadState(); !st.LastTick.Equal(now) {
+			t.Fatalf("loadState LastTick = %v, want %v", st.LastTick, now)
+		}
+		lvl := 5
+		if err := saveAutonomy(autonomyState{Level: &lvl}); err != nil {
+			t.Fatalf("saveAutonomy: %v", err)
+		}
+		if a, err := loadAutonomy(); err != nil || a.Level == nil || *a.Level != 5 {
+			t.Fatalf("loadAutonomy = (%+v, %v)", a, err)
+		}
+		if autonomyStopped() {
+			t.Fatalf("autonomyStopped unexpectedly true")
+		}
+		if _, err := eventLogAppend(qmpEvent{Kind: qmpEventRunCreated, Audience: []string{"desk"}, Text: "local event"}); err != nil {
+			t.Fatalf("eventLogAppend: %v", err)
+		}
+		if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: "t-1", Class: 2, Pass: true, Text: "local check"}); err != nil {
+			t.Fatalf("appendJournal: %v", err)
+		}
+		if err := writeEvent(Event{Bead: "t-1", Kind: EventReady, Summary: "local inbox", At: now}); err != nil {
+			t.Fatalf("writeEvent: %v", err)
+		}
+		if _, _, err := recordFrictionInDir(stDir, FrictionInput{Category: "tooling", Summary: "local friction", Source: "cli", At: now}); err != nil {
+			t.Fatalf("recordFrictionInDir: %v", err)
+		}
+		if _, err := writeShims(filepath.Join(root, "quartermaster")); err != nil {
+			t.Fatalf("writeShims: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(stDir, "shims", "bd")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("shims/bd must not exist when [store] omitted: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(stDir, "bd-shims", "bd")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("bd-shims/bd must not exist when [store] omitted: %v", err)
+		}
+
+		// Zero Postgres pools cached and zero Postgres directories/files created.
+		pgRuntimeMu.Lock()
+		cachedPools := len(pgRuntimeCache)
+		pgRuntimeMu.Unlock()
+		if cachedPools != 0 {
+			t.Fatalf("pgRuntimeCache has %d entries when [store] omitted, want 0", cachedPools)
+		}
+		for _, p := range []string{pgDataDir, pgSockDir} {
+			if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Postgres path %s must not be created: %v", p, err)
+			}
+		}
+	})
+
+	for _, retired := range []string{"legacy", "dolt", "mysql", "beads"} {
+		t.Run("retired_"+retired+"_fails_closed", func(t *testing.T) {
 			closeRuntimeStores()
-			root, err := os.MkdirTemp("/tmp", "qm-leg-*")
+			root, err := os.MkdirTemp("/tmp", "qm-ret-*")
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = os.RemoveAll(root) })
 			cfgDir := filepath.Join(root, "cfg")
-			stDir := filepath.Join(root, "state")
-			pgDataDir := filepath.Join(root, "no-pg")
-			pgSockDir := filepath.Join(root, "no-sock")
 			if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.MkdirAll(stDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
 			t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
-			t.Setenv("QUARTERMASTER_STATE_DIR", stDir)
 			t.Setenv(storeBackendEnv, "")
-
-			cfgText := "repo = \"/tmp/app\"\n"
-			if mode == "explicit_legacy" {
-				cfgText += fmt.Sprintf("\n[store]\nbackend = \"legacy\"\ndata_dir = %q\nsocket_dir = %q\n", pgDataDir, pgSockDir)
-			}
+			cfgText := fmt.Sprintf("repo = \"/tmp/app\"\n\n[store]\nbackend = %q\n", retired)
 			if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgText), 0o600); err != nil {
 				t.Fatal(err)
 			}
-
-			cfg, err := loadConfig()
-			if err != nil {
-				t.Fatalf("loadConfig: %v", err)
+			if _, err := loadConfig(); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("loadConfig(%s) err = %v, want retired ErrInvalidInput", retired, err)
 			}
-			if cfg.isPostgresStore(os.Getenv) {
-				t.Fatalf("legacy config unexpectedly enabled postgres")
-			}
-			if rt, ok, err := openRuntimePG(context.Background()); err != nil || ok || rt != nil {
-				t.Fatalf("openRuntimePG under legacy = (%v, %v, %v), want (nil, false, nil)", rt, ok, err)
-			}
-
-			// Exercise state/autonomy/events/journal/inbox/friction/shims under legacy.
-			now := time.Now().UTC().Truncate(time.Second)
-			if err := saveCoreState(TickerState{LastTick: now, Threads: map[string]Snapshot{}, PRs: map[string]PR{}}); err != nil {
-				t.Fatalf("saveCoreState: %v", err)
-			}
-			if st := loadState(); !st.LastTick.Equal(now) {
-				t.Fatalf("loadState LastTick = %v, want %v", st.LastTick, now)
-			}
-			lvl := 5
-			if err := saveAutonomy(autonomyState{Level: &lvl}); err != nil {
-				t.Fatalf("saveAutonomy: %v", err)
-			}
-			if a, err := loadAutonomy(); err != nil || a.Level == nil || *a.Level != 5 {
-				t.Fatalf("loadAutonomy = (%+v, %v)", a, err)
-			}
-			if autonomyStopped() {
-				t.Fatalf("autonomyStopped unexpectedly true")
-			}
-			if _, err := eventLogAppend(qmpEvent{Kind: qmpEventRunCreated, Audience: []string{"desk"}, Text: "legacy event"}); err != nil {
-				t.Fatalf("eventLogAppend: %v", err)
-			}
-			if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: "t-1", Class: 2, Pass: true, Text: "legacy check"}); err != nil {
-				t.Fatalf("appendJournal: %v", err)
-			}
-			if err := writeEvent(Event{Bead: "t-1", Kind: EventReady, Summary: "legacy inbox", At: now}); err != nil {
-				t.Fatalf("writeEvent: %v", err)
-			}
-			if _, _, err := recordFrictionInDir(stDir, FrictionInput{Category: "tooling", Summary: "legacy friction", Source: "cli", At: now}); err != nil {
-				t.Fatalf("recordFrictionInDir: %v", err)
-			}
-			if _, err := writeShims(filepath.Join(root, "quartermaster")); err != nil {
-				t.Fatalf("writeShims: %v", err)
-			}
-			if _, err := os.Stat(filepath.Join(stDir, "shims", "bd")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("shims/bd must not exist in legacy mode: %v", err)
-			}
-			if _, err := os.Stat(filepath.Join(stDir, "bd-shims", "bd")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("bd-shims/bd must not exist in legacy mode: %v", err)
-			}
-
-			// Zero Postgres pools cached and zero Postgres directories/files created.
-			pgRuntimeMu.Lock()
-			cachedPools := len(pgRuntimeCache)
-			pgRuntimeMu.Unlock()
-			if cachedPools != 0 {
-				t.Fatalf("pgRuntimeCache has %d entries under legacy, want 0", cachedPools)
-			}
-			for _, p := range []string{pgDataDir, pgSockDir} {
-				if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("Postgres path %s must not be created under legacy: %v", p, err)
-				}
+			if _, _, err := openRuntimePG(context.Background()); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("openRuntimePG(%s) err = %v, want retired ErrInvalidInput", retired, err)
 			}
 		})
 	}
@@ -629,7 +653,11 @@ func TestStorePostgresRound2RegressionSuite(t *testing.T) {
 
 	writeBackend := func(backend string) Config {
 		t.Helper()
-		cfgBody := fmt.Sprintf(`repo = %q
+		var cfgBody string
+		if backend == "" {
+			cfgBody = fmt.Sprintf("repo = %q\nbeads_dir = %q\noperator = \"alice\"\n", fx.root, beadsDir)
+		} else {
+			cfgBody = fmt.Sprintf(`repo = %q
 beads_dir = %q
 operator = "alice"
 
@@ -643,9 +671,11 @@ socket_dir = %q
 database = %q
 port = %d
 `, fx.root, beadsDir, backend, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
+		}
 		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		closeRuntimeStores()
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig(%s): %v", backend, err)
@@ -861,15 +891,15 @@ port = %d
 			t.Fatalf("expected no active waits after cleanup, got %+v", st)
 		}
 
-		// Flip temporarily to legacy and prove ListRuns sees zero missing_spec corrupt records.
-		writeBackend("legacy")
+		// With [store] omitted, prove filesystem ListRuns sees zero missing_spec corrupt records.
+		writeBackend("")
 		t.Cleanup(func() { writeBackend("postgres") })
 		listEnv, err := ListRuns(WorkRunListFilter{}, WorkRunOptions{StateDir: fx.stateDir, Now: now})
 		if err != nil {
-			t.Fatalf("legacy ListRuns after Postgres waits: %v", err)
+			t.Fatalf("filesystem ListRuns after Postgres waits: %v", err)
 		}
 		if listEnv.AsOf.Uncertainty != nil {
-			t.Fatalf("legacy ListRuns reported corrupt diagnostics after Postgres waits: quality=%q uncertainty=%+v", listEnv.AsOf.Quality, listEnv.AsOf.Uncertainty)
+			t.Fatalf("filesystem ListRuns reported corrupt diagnostics after Postgres waits: quality=%q uncertainty=%+v", listEnv.AsOf.Quality, listEnv.AsOf.Uncertainty)
 		}
 		writeBackend("postgres")
 	})
@@ -1007,7 +1037,11 @@ func TestStorePostgresImportedLegacyT3TargetManifestEnforced(t *testing.T) {
 
 	writeBackend := func(backend string) {
 		t.Helper()
-		cfgBody := fmt.Sprintf(`repo = %q
+		var cfgBody string
+		if backend == "" {
+			cfgBody = fmt.Sprintf("repo = %q\nbeads_dir = %q\noperator = \"alice\"\n", fx.root, beadsDir)
+		} else {
+			cfgBody = fmt.Sprintf(`repo = %q
 beads_dir = %q
 operator = "alice"
 
@@ -1021,6 +1055,7 @@ socket_dir = %q
 database = %q
 port = %d
 `, fx.root, beadsDir, backend, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
+		}
 		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1068,10 +1103,10 @@ port = %d
 		return s
 	}
 
-	// Phase 1 (pre-cutover legacy mode): admit queued MERGE and DISPATCH targets
+	// Phase 1 (pre-cutover filesystem state): admit queued MERGE and DISPATCH targets
 	// and a receipt-backed DISPATCH execution so legacy keys/t3/targets/<run_id>.json
 	// and keys/t3/<keyHash>.json exist on disk before cutover.
-	writeBackend("legacy")
+	writeBackend("")
 
 	const authInstID = "inst-auth-1"
 	meta := waitauthority.InstallationMeta{

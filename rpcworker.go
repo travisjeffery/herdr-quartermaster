@@ -864,11 +864,13 @@ func processAlive(pid int) bool {
 // this worker to the coordinator's terminal or session, and the coordinator
 // layer a delegated Layer 2 dispatching it runs under: a worker is no layer.
 func rpcWorkerEnv(cfg Config, id string) []string {
-	pg := cfg.isPostgresStore(os.Getenv)
+	backend, backendErr := cfg.resolvedStoreBackend(os.Getenv)
+	pg := backendErr == nil && backend == storeBackendPG
+	omitBeadsDir := pg || backendErr != nil
 	env := []string{}
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "HERDR_") || strings.HasPrefix(k, "PI_SESSION_") || k == "PI_MODEL" || k == "PI_PROVIDER" || k == "PI_REASONING_LEVEL" || k == "QUARTERMASTER_BEAD" || k == "QUARTERMASTER_ROLE" || k == "QUARTERMASTER_AUTORESEARCH_MANIFEST" || k == "QUARTERMASTER_EXEC_SOCKET" || k == "QUARTERMASTER_RPC_PARK_FILE" || k == "QUARTERMASTER_RPC_HANDOFF_FILE" || k == layerEnv || k == layerEnvLegacy || (pg && k == "BEADS_DIR") {
+		if strings.HasPrefix(k, "HERDR_") || strings.HasPrefix(k, "PI_SESSION_") || k == "PI_MODEL" || k == "PI_PROVIDER" || k == "PI_REASONING_LEVEL" || k == "QUARTERMASTER_BEAD" || k == "QUARTERMASTER_ROLE" || k == "QUARTERMASTER_AUTORESEARCH_MANIFEST" || k == "QUARTERMASTER_EXEC_SOCKET" || k == "QUARTERMASTER_RPC_PARK_FILE" || k == "QUARTERMASTER_RPC_HANDOFF_FILE" || k == layerEnv || k == layerEnvLegacy || (omitBeadsDir && k == "BEADS_DIR") {
 			continue
 		}
 		env = append(env, kv)
@@ -878,7 +880,7 @@ func rpcWorkerEnv(cfg Config, id string) []string {
 	if manifestPath, ok := hasAutoresearchManifest(id); ok {
 		env = append(env, "QUARTERMASTER_ROLE="+roleAutoresearch, "QUARTERMASTER_AUTORESEARCH_MANIFEST="+manifestPath)
 	}
-	if !pg && cfg.BeadsDir != "" {
+	if !omitBeadsDir && cfg.BeadsDir != "" {
 		env = append(env, "BEADS_DIR="+cfg.BeadsDir)
 	}
 	if execOpen(id) {
