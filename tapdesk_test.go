@@ -1674,29 +1674,28 @@ function bootEnv({ storage, initialDraft, failNextSubmit = false } = {}) {
   };
 }
 
-// 1. Default Standard mode mounts toolbar selector before rotateBtn and hides Vim badge.
+// 1. Default Emacs mode mounts toolbar selector before rotateBtn (Emacs selected, Vim/Standard opt-in) and hides Vim badge.
 const env = bootEnv({
   initialDraft: { text: 'alpha beta', pendingInputId: 'web-retry-1', pendingText: 'alpha beta' },
 });
 await flush();
 
-const stdBtn = env.byId.get('desk-keybind-standard-btn');
 const emacsBtn = env.byId.get('desk-keybind-emacs-btn');
 const vimBtn = env.byId.get('desk-keybind-vim-btn');
+const stdBtn = env.byId.get('desk-keybind-standard-btn');
 const vimBadge = env.byId.get('desk-vim-badge');
 const kbSeg = env.byId.get('desk-keybind-seg');
-assert.ok(stdBtn && emacsBtn && vimBtn && vimBadge && kbSeg, 'keybind controls and Vim badge mounted');
+assert.ok(emacsBtn && vimBtn && stdBtn && vimBadge && kbSeg, 'keybind controls and Vim badge mounted');
 assert.equal(env.headActions.children.indexOf(kbSeg), env.headActions.children.indexOf(env.rotateBtn) - 1, 'keybind selector sits before rotate button');
+assert.equal(kbSeg.children[0], emacsBtn, 'Emacs is first/default button in toolbar selector');
 assert.equal(env.composerStatus.children[0], vimBadge, 'Vim badge sits at start of composer-status');
-assert.equal(stdBtn.getAttribute('aria-pressed'), 'true');
+assert.equal(emacsBtn.getAttribute('aria-pressed'), 'true', 'Emacs active by default');
+assert.equal(vimBtn.getAttribute('aria-pressed'), 'false', 'Vim opt-in by default');
+assert.equal(stdBtn.getAttribute('aria-pressed'), 'false', 'Standard opt-in by default');
+assert.equal(env.panel.getAttribute('data-keybind-mode'), 'emacs');
 assert.equal(vimBadge.classList.contains('hidden'), true);
 
-// 2. Emacs mode: persistence, navigation preserves pendingInputId, edit invalidates pendingInputId.
-emacsBtn.dispatch('click');
-assert.equal(env.localStorage.getItem('qm_desk_keybind_mode_v1'), 'emacs');
-assert.equal(emacsBtn.getAttribute('aria-pressed'), 'true');
-assert.equal(vimBadge.classList.contains('hidden'), true);
-
+// 2. Default Emacs mode works immediately without clicking toggle: cursor-only motion preserves pendingInputId, edit invalidates pendingInputId.
 env.input.setSelectionRange(10, 10);
 const ctrlARes = env.input.dispatch('keydown', { key: 'a', ctrlKey: true });
 assert.equal(ctrlARes.prevented, true);
@@ -1723,7 +1722,14 @@ assert.equal(env.localStorage.getItem('qm_desk_draft_v1'), null);
 env.input.dispatch('keydown', { key: 'y', ctrlKey: true });
 assert.equal(env.input.value, 'alpha beta');
 
-// 3. Vim mode: INSERT -> NORMAL via Esc without blurring, pending badge, edits, undo, timeline scroll.
+// Opt-in Standard mode persists preference and stops intercepting Ctrl-A.
+stdBtn.dispatch('click');
+assert.equal(env.localStorage.getItem('qm_desk_keybind_mode_v1'), 'standard');
+assert.equal(stdBtn.getAttribute('aria-pressed'), 'true');
+assert.equal(emacsBtn.getAttribute('aria-pressed'), 'false');
+assert.equal(env.input.dispatch('keydown', { key: 'a', ctrlKey: true }).prevented, false);
+
+// 3. Opt-in Vim mode: INSERT -> NORMAL via Esc without blurring, pending badge, edits, undo, timeline scroll.
 vimBtn.dispatch('click');
 assert.equal(env.localStorage.getItem('qm_desk_keybind_mode_v1'), 'vim');
 assert.equal(vimBadge.classList.contains('hidden'), false);
@@ -1808,13 +1814,21 @@ env.input.dispatch('input');
 env.input.dispatch('keydown', { key: 'u' });
 assert.equal(env.input.value, 'one two\nthree');
 
-// 4. Fresh boot restores persisted Vim mode; throwing localStorage falls back cleanly to Standard.
-const persistedStorage = new MockStorage();
-persistedStorage.setItem('qm_desk_keybind_mode_v1', 'vim');
-const env2 = bootEnv({ storage: persistedStorage });
+// 4. Fresh boot restores persisted opt-in Vim and Standard modes; throwing localStorage falls back cleanly to Emacs.
+const persistedVimStorage = new MockStorage();
+persistedVimStorage.setItem('qm_desk_keybind_mode_v1', 'vim');
+const env2 = bootEnv({ storage: persistedVimStorage });
 await flush();
 assert.equal(env2.byId.get('desk-keybind-vim-btn').getAttribute('aria-pressed'), 'true');
+assert.equal(env2.byId.get('desk-keybind-emacs-btn').getAttribute('aria-pressed'), 'false');
 assert.equal(env2.byId.get('desk-vim-badge').textContent, 'INSERT');
+
+const persistedStdStorage = new MockStorage();
+persistedStdStorage.setItem('qm_desk_keybind_mode_v1', 'standard');
+const env2b = bootEnv({ storage: persistedStdStorage });
+await flush();
+assert.equal(env2b.byId.get('desk-keybind-standard-btn').getAttribute('aria-pressed'), 'true');
+assert.equal(env2b.byId.get('desk-keybind-emacs-btn').getAttribute('aria-pressed'), 'false');
 
 const throwingStorage = {
   getItem() { throw new Error('storage blocked'); },
@@ -1823,7 +1837,8 @@ const throwingStorage = {
 };
 const env3 = bootEnv({ storage: throwingStorage });
 await flush();
-assert.equal(env3.byId.get('desk-keybind-standard-btn').getAttribute('aria-pressed'), 'true');
+assert.equal(env3.byId.get('desk-keybind-emacs-btn').getAttribute('aria-pressed'), 'true', 'throwing localStorage falls back to Emacs default');
+assert.equal(env3.byId.get('desk-keybind-vim-btn').getAttribute('aria-pressed'), 'false');
 env3.byId.get('desk-keybind-vim-btn').dispatch('click');
 assert.equal(env3.byId.get('desk-vim-badge').textContent, 'INSERT');
 

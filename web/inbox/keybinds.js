@@ -2,7 +2,8 @@
   'use strict';
 
   const KEYBIND_MODE_KEY = 'qm_desk_keybind_mode_v1';
-  const MODES = Object.freeze(['standard', 'emacs', 'vim']);
+  const DEFAULT_MODE = 'emacs';
+  const MODES = Object.freeze(['emacs', 'vim', 'standard']);
   const MAX_COUNT = 10000;
   const MAX_UNDO = 200;
   const EMACS_WORD_RE = /[\p{L}\p{N}]/u;
@@ -33,16 +34,16 @@
   ]);
 
   const normalizeMode = (raw) => {
-    if (typeof raw !== 'string') return 'standard';
+    if (typeof raw !== 'string') return DEFAULT_MODE;
     const v = raw.trim().toLowerCase();
-    return v === 'emacs' || v === 'vim' ? v : 'standard';
+    return v === 'standard' || v === 'vim' || v === 'emacs' ? v : DEFAULT_MODE;
   };
 
   const loadKeybindMode = (storage) => {
     try {
       return normalizeMode(storage?.getItem?.(KEYBIND_MODE_KEY));
     } catch {
-      return 'standard';
+      return DEFAULT_MODE;
     }
   };
 
@@ -317,7 +318,7 @@
   };
 
   const createKeybindEngine = (options = {}) => {
-    let mode = normalizeMode(options.mode || 'standard');
+    let mode = normalizeMode(options.mode ?? DEFAULT_MODE);
     let vimMode = options.vimMode === 'normal' ? 'normal' : 'insert';
     let composing = false;
     let preferredCol = null;
@@ -1095,6 +1096,7 @@
   const target = typeof window === 'undefined' ? root : window;
   target.qmDeskKeybinds = Object.freeze({
     KEYBIND_MODE_KEY,
+    DEFAULT_MODE,
     MODES,
     normalizeMode,
     loadKeybindMode,

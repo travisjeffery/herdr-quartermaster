@@ -36,7 +36,7 @@ const makeHarness = (opts = {}) => {
     selectionEnd: opts.end ?? opts.pos ?? (opts.value ?? '').length,
   };
   const engine = kb.createKeybindEngine({
-    mode: opts.mode ?? 'standard',
+    mode: opts.mode,
     vimMode: opts.vimMode ?? 'insert',
     initialValue: buf.value,
   });
@@ -84,26 +84,40 @@ const makeHarness = (opts = {}) => {
   };
 };
 
-test('mode normalization and localStorage persistence with safe fallback', () => {
+test('mode normalization and localStorage persistence default to emacs with opt-in vim/standard', () => {
   assert.equal(kb.KEYBIND_MODE_KEY, 'qm_desk_keybind_mode_v1');
-  assert.deepEqual([...kb.MODES], ['standard', 'emacs', 'vim']);
-  assert.equal(kb.normalizeMode(undefined), 'standard');
-  assert.equal(kb.normalizeMode(null), 'standard');
-  assert.equal(kb.normalizeMode(''), 'standard');
-  assert.equal(kb.normalizeMode('unknown'), 'standard');
+  assert.equal(kb.DEFAULT_MODE, 'emacs');
+  assert.deepEqual([...kb.MODES], ['emacs', 'vim', 'standard']);
+  assert.equal(kb.normalizeMode(undefined), 'emacs');
+  assert.equal(kb.normalizeMode(null), 'emacs');
+  assert.equal(kb.normalizeMode(''), 'emacs');
+  assert.equal(kb.normalizeMode('unknown'), 'emacs');
   assert.equal(kb.normalizeMode('  EMACS '), 'emacs');
   assert.equal(kb.normalizeMode('Vim'), 'vim');
+  assert.equal(kb.normalizeMode('Standard'), 'standard');
+
+  // Engine defaults to Emacs when no mode option is specified.
+  const defaultEngine = kb.createKeybindEngine({ initialValue: 'hello world' });
+  assert.equal(defaultEngine.getState().mode, 'emacs');
+  const defaultCtrlA = defaultEngine.handleKeyDown(
+    { value: 'hello world', selectionStart: 11, selectionEnd: 11 },
+    { key: 'a', ctrlKey: true },
+  );
+  assert.equal(defaultCtrlA.handled, true);
+  assert.equal(defaultCtrlA.selectionStart, 0);
 
   const map = new Map();
   const storage = {
     getItem: (k) => (map.has(k) ? map.get(k) : null),
     setItem: (k, v) => map.set(k, String(v)),
   };
-  assert.equal(kb.loadKeybindMode(storage), 'standard');
+  assert.equal(kb.loadKeybindMode(storage), 'emacs');
   assert.equal(kb.saveKeybindMode(storage, 'vim'), 'vim');
   assert.equal(kb.loadKeybindMode(storage), 'vim');
-  assert.equal(kb.saveKeybindMode(storage, 'bogus'), 'standard');
+  assert.equal(kb.saveKeybindMode(storage, 'standard'), 'standard');
   assert.equal(kb.loadKeybindMode(storage), 'standard');
+  assert.equal(kb.saveKeybindMode(storage, 'bogus'), 'emacs');
+  assert.equal(kb.loadKeybindMode(storage), 'emacs');
 
   const brokenStorage = {
     getItem() {
@@ -113,8 +127,8 @@ test('mode normalization and localStorage persistence with safe fallback', () =>
       throw new Error('quota');
     },
   };
-  assert.equal(kb.loadKeybindMode(brokenStorage), 'standard');
-  assert.equal(kb.saveKeybindMode(brokenStorage, 'emacs'), 'emacs');
+  assert.equal(kb.loadKeybindMode(brokenStorage), 'emacs');
+  assert.equal(kb.saveKeybindMode(brokenStorage, 'vim'), 'vim');
 });
 
 test('standard mode handles Cmd/Ctrl+Enter send and leaves editing native', () => {

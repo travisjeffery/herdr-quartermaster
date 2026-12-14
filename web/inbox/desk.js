@@ -471,7 +471,7 @@
     const initialKeybindMode =
       kbApi && typeof kbApi.loadKeybindMode === 'function'
         ? kbApi.loadKeybindMode(window.localStorage)
-        : 'standard';
+        : 'emacs';
     const keybindEngine =
       kbApi && typeof kbApi.createKeybindEngine === 'function'
         ? kbApi.createKeybindEngine({
@@ -481,10 +481,10 @@
         : null;
 
     const ensureKeybindControls = () => {
-      let stdBtn = document.getElementById('desk-keybind-standard-btn');
       let emacsBtn = document.getElementById('desk-keybind-emacs-btn');
       let vimBtn = document.getElementById('desk-keybind-vim-btn');
-      if (!stdBtn && !emacsBtn && !vimBtn) {
+      let stdBtn = document.getElementById('desk-keybind-standard-btn');
+      if (!emacsBtn && !vimBtn && !stdBtn) {
         const headActions = findFirstDescendantByClass(panel, 'desk-head-actions');
         if (headActions) {
           const seg = el('div', 'desk-seg desk-keybind-seg');
@@ -492,37 +492,40 @@
           seg.setAttribute('role', 'group');
           seg.setAttribute('aria-label', 'Editor keybindings');
 
-          const mkModeBtn = (id, modeKey, label, title) => {
-            const btn = el('button', 'desk-seg-btn', label);
+          const mkModeBtn = (id, modeKey, label, title, isDefault) => {
+            const btn = el('button', isDefault ? 'desk-seg-btn active' : 'desk-seg-btn', label);
             btn.type = 'button';
             btn.id = id;
             btn.setAttribute('data-desk-keybind', modeKey);
-            btn.setAttribute('aria-pressed', 'false');
+            btn.setAttribute('aria-pressed', isDefault ? 'true' : 'false');
             btn.setAttribute('title', title);
             return btn;
           };
 
-          stdBtn = mkModeBtn(
-            'desk-keybind-standard-btn',
-            'standard',
-            'Standard',
-            'Standard browser text editing',
-          );
           emacsBtn = mkModeBtn(
             'desk-keybind-emacs-btn',
             'emacs',
             'Emacs',
-            'Emacs composer keybindings (Ctrl-A/E/B/F/P/N/K/U/W/Y/D/H/T, Alt-B/F/D)',
+            'Emacs composer keybindings (default: Ctrl-A/E/B/F/P/N/K/U/W/Y/D/H/T, Alt-B/F/D)',
+            true,
           );
           vimBtn = mkModeBtn(
             'desk-keybind-vim-btn',
             'vim',
             'Vim',
-            'Vim modal composer editing (Esc/Ctrl-[ for NORMAL, Cmd/Ctrl+Enter to send)',
+            'Vim modal composer editing (opt-in: Esc/Ctrl-[ for NORMAL, Cmd/Ctrl+Enter to send)',
+            false,
           );
-          seg.appendChild(stdBtn);
+          stdBtn = mkModeBtn(
+            'desk-keybind-standard-btn',
+            'standard',
+            'Standard',
+            'Standard browser text editing (opt-in)',
+            false,
+          );
           seg.appendChild(emacsBtn);
           seg.appendChild(vimBtn);
+          seg.appendChild(stdBtn);
 
           if (
             dom.rotateBtn &&
@@ -630,9 +633,9 @@
         : { mode: state.keybindMode, vimMode: 'insert', pending: '' };
       state.keybindMode = kbState.mode;
       const buttons = [
-        [dom.keybindStdBtn, 'standard'],
         [dom.keybindEmacsBtn, 'emacs'],
         [dom.keybindVimBtn, 'vim'],
+        [dom.keybindStdBtn, 'standard'],
       ];
       for (const [btn, modeKey] of buttons) {
         if (!btn) continue;
@@ -688,9 +691,9 @@
           ? kbApi.saveKeybindMode(window.localStorage, rawMode)
           : (() => {
               const v =
-                typeof rawMode === 'string' && (rawMode === 'emacs' || rawMode === 'vim')
+                typeof rawMode === 'string' && (rawMode === 'standard' || rawMode === 'vim')
                   ? rawMode
-                  : 'standard';
+                  : 'emacs';
               storageSet(window.localStorage, KEYBIND_MODE_KEY, v);
               return v;
             })();
