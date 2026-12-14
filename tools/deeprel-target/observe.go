@@ -56,9 +56,9 @@ func readStubPromptLog(path string) ([]stubPromptRecord, error) {
 
 func canonicalEffectKey(rec stubPromptRecord) string {
 	id := strings.TrimPrefix(rec.ID, "desk-input-")
-	// Normalize negative-control duplicate suffix (`<id>-dup-<ns>`) back to the
-	// logical effect key so duplicate delivery counts reflect logical side effects.
-	if base, _, ok := strings.Cut(id, "-dup-"); ok && base != "" {
+	// Normalize negative-control duplicate suffix (`<id>-deeprel-dup-<ns>`) back
+	// to the logical effect key without colliding with ordinary IDs containing "-dup-".
+	if base, _, ok := strings.Cut(id, "-deeprel-dup-"); ok && base != "" {
 		return base
 	}
 	if id != "" {

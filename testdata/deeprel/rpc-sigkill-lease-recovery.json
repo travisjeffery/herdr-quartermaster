@@ -7,7 +7,10 @@
     },
     {
       "op": "rpc_start",
-      "key": "b-1"
+      "key": "b-1",
+      "args": {
+        "hold_eof_ms": "3000"
+      }
     },
     {
       "op": "fault",
@@ -52,7 +55,7 @@
     "original_steps": 8,
     "shrunk_steps": 5,
     "evaluations": 32,
-    "reductions": 4,
+    "reductions": 3,
     "one_minimal": true
   }
 }

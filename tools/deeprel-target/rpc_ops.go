@@ -52,6 +52,53 @@ func runQMCommand(env *sandboxEnv, timeout time.Duration, args ...string) ([]byt
 	return cmd.CombinedOutput()
 }
 
+// runQMCommandProbe executes a foreground quartermaster command expected to
+// fail fast with a non-zero exit code (such as lease contention or torn-store
+// refusal). A timeout means the process actually started and stayed running,
+// so timedOut is true and refused is false, and the process group is reaped.
+func runQMCommandProbe(env *sandboxEnv, timeout time.Duration, args ...string) (out []byte, refused bool, timedOut bool, err error) {
+	bin, err := env.resolveQuartermasterBin()
+	if err != nil {
+		return nil, false, false, err
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = env.stateDir
+	cmd.Env = env.scrubbedQuartermasterEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Start(); err != nil {
+		return nil, false, false, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case waitErr := <-done:
+		if waitErr == nil {
+			return buf.Bytes(), false, false, nil
+		}
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() > 0 {
+			return buf.Bytes(), true, false, waitErr
+		}
+		return buf.Bytes(), false, false, waitErr
+	case <-timer.C:
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+		return buf.Bytes(), false, true, context.DeadlineExceeded
+	}
+}
+
+func isLeaseRefusalOutput(out []byte) bool {
+	s := strings.ToLower(string(out))
+	return strings.Contains(s, "lease") || strings.Contains(s, "may still own")
+}
+
 func opRPCInit(env *sandboxEnv, in stepInput) error {
 	if err := env.ensureLayout(); err != nil {
 		return err
@@ -162,9 +209,9 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 	}
 
 	if in.args["expect_fail"] == "1" {
-		_, runErr := runQMCommand(env, 4*time.Second, "rpc", "serve", bead)
+		out, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "rpc", "serve", bead)
 		st.Exercised = true
-		if runErr != nil {
+		if refused && !timedOut && isLeaseRefusalOutput(out) {
 			st.RPCLeaseBlockedCount++
 		} else {
 			st.RPCLeaseBreachCount++
@@ -231,6 +278,7 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 	st.RPCSupervisorPID = liveReply.Status.PID
 	st.RPCSupervisorStart = procStartTime(liveReply.Status.PID)
 	st.RPCChildPID = liveReply.Status.ChildPID
+	st.RPCChildStart = procStartTime(liveReply.Status.ChildPID)
 	st.RPCStartCount++
 	st.trackProc("rpc-pi-"+bead, liveReply.Status.ChildPID)
 	if st.RPCInitialSessionID == "" {
@@ -281,7 +329,7 @@ func opRPCTell(env *sandboxEnv, in stepInput) error {
 	// --mode buggy, resend with a fresh request ID on the duplicated retry (or
 	// post-EPIPE retry) instead of reconciling the durable receipt.
 	if in.mode == "buggy" && existedBefore == nil && ((st.RPCStartCount >= 2 && st.RPCReceiptReconciled) || (st.RPCEPIPEHandled && st.RPCEPIPEFaultArmed)) && in.args["dup_buggy"] != "0" {
-		actualReqID = fmt.Sprintf("%s-dup-%d", reqID, time.Now().UnixNano()%100000)
+		actualReqID = fmt.Sprintf("%s-deeprel-dup-%d", reqID, time.Now().UnixNano()%100000)
 	}
 
 	out, runErr := runQMCommand(env, 6*time.Second, "rpc", "tell", bead, actualReqID, text)
@@ -450,13 +498,23 @@ func opRPCKill(env *sandboxEnv, in stepInput) error {
 	st.RPCKilledOnce = true
 
 	// If requested, prove that while orphaned pi still holds the inherited lease,
-	// a concurrent `quartermaster rpc serve` is refused (lease handoff fencing).
+	// a concurrent `quartermaster rpc serve` is genuinely refused fast (never
+	// misclassifying a context timeout as a refusal).
 	if in.args["probe_lease"] == "1" {
-		_, runErr := runQMCommand(env, 2*time.Second, "rpc", "serve", bead)
-		if runErr != nil {
-			st.RPCLeaseBlockedCount++
+		// Allow an unheld child (without hold_eof_ms) to finish exiting so we
+		// only assert contention when the orphaned pi genuinely holds the lease.
+		time.Sleep(100 * time.Millisecond)
+		if st.RPCChildPID <= 0 || !sameProcAlive(st.RPCChildPID, st.RPCChildStart) {
+			if in.mode != "buggy" {
+				return fmt.Errorf("probe_lease requires orphaned pi (pid %d) to still hold the inherited lease; set hold_eof_ms on rpc_start", st.RPCChildPID)
+			}
 		} else {
-			st.RPCLeaseBreachCount++
+			out, refused, timedOut, _ := runQMCommandProbe(env, 2*time.Second, "rpc", "serve", bead)
+			if refused && !timedOut && isLeaseRefusalOutput(out) {
+				st.RPCLeaseBlockedCount++
+			} else {
+				st.RPCLeaseBreachCount++
+			}
 		}
 	}
 
@@ -642,8 +700,8 @@ func opRPCCheckTornMetadata(env *sandboxEnv, in stepInput) error {
 	st.Exercised = true
 	switch target {
 	case "status":
-		_, runErr := runQMCommand(env, 4*time.Second, "rpc", "serve", bead)
-		st.RPCTornStatusRefused = runErr != nil
+		_, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "rpc", "serve", bead)
+		st.RPCTornStatusRefused = refused && !timedOut
 		if in.mode == "buggy" {
 			st.RPCTornStatusRefused = false
 		}
@@ -652,8 +710,8 @@ func opRPCCheckTornMetadata(env *sandboxEnv, in stepInput) error {
 		if reqID == "" {
 			reqID = "req-1"
 		}
-		_, runErr := runQMCommand(env, 4*time.Second, "rpc", "tell", bead, reqID, "hello")
-		st.RPCTornReceiptRefused = runErr != nil
+		_, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "rpc", "tell", bead, reqID, "hello")
+		st.RPCTornReceiptRefused = refused && !timedOut
 		if in.mode == "buggy" {
 			st.RPCTornReceiptRefused = false
 		}

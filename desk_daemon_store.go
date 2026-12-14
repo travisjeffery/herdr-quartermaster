@@ -387,7 +387,11 @@ func newDeskStreamID() string {
 
 // openDeskUIStream opens (or initializes) ui-events.jsonl with mode 0600,
 // recovering stream_id, base_seq, and last_seq from existing complete lines.
-func openDeskUIStream(path, preferredStreamID string) (*deskUIStream, error) {
+// When no valid events remain on disk (including a 0-byte truncated or unlinked
+// ui-events.jsonl), it always mints a fresh stream_id distinct from
+// priorStreamID so reconnecting SSE clients never collide with reset sequence
+// numbers.
+func openDeskUIStream(path, priorStreamID string) (*deskUIStream, error) {
 	if err := rpcPrivateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
@@ -395,29 +399,28 @@ func openDeskUIStream(path, preferredStreamID string) (*deskUIStream, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	var origSize int64
-	if fi, statErr := os.Stat(path); statErr == nil {
-		origSize = fi.Size()
+	if fi, statErr := os.Stat(path); statErr == nil && validEnd < fi.Size() {
 		// If a prior crash left a partial trailing non-newline record or
 		// corrupt suffix, truncate back to the last valid newline and sync so
 		// new appends stay valid JSONL.
-		if validEnd < origSize {
-			if truncErr := os.Truncate(path, validEnd); truncErr != nil {
-				return nil, truncErr
-			}
-			if tf, oerr := os.OpenFile(path, os.O_RDWR, 0o600); oerr == nil {
-				syncErr := tf.Sync()
-				closeErr := tf.Close()
-				if syncErr != nil {
-					return nil, syncErr
-				}
-				if closeErr != nil {
-					return nil, closeErr
-				}
-			}
+		if truncErr := os.Truncate(path, validEnd); truncErr != nil {
+			return nil, truncErr
+		}
+		tf, oerr := os.OpenFile(path, os.O_RDWR, 0o600)
+		if oerr != nil {
+			return nil, oerr
+		}
+		syncErr := tf.Sync()
+		closeErr := tf.Close()
+		if syncErr != nil {
+			return nil, syncErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
 		}
 	}
-	streamID := strings.TrimSpace(preferredStreamID)
+	priorStreamID = strings.TrimSpace(priorStreamID)
+	var streamID string
 	var baseSeq, lastSeq int64
 	if len(events) > 0 {
 		streamID = events[0].StreamID
@@ -428,7 +431,7 @@ func openDeskUIStream(path, preferredStreamID string) (*deskUIStream, error) {
 			// and rewrite the surviving prefix so reconnecting SSE clients with
 			// prior cursors receive 410 Gone (stream_id_mismatch) instead of
 			// colliding with rolled-back sequence numbers.
-			streamID = newDistinctDeskStreamID(streamID)
+			streamID = newDistinctDeskStreamID(streamID, priorStreamID)
 			if err := rewriteDeskUIEventsAtomic(path, streamID, events); err != nil {
 				return nil, err
 			}
@@ -436,16 +439,15 @@ func openDeskUIStream(path, preferredStreamID string) (*deskUIStream, error) {
 	} else {
 		baseSeq = 1
 		lastSeq = 0
-		if origSize > 0 {
-			// A non-empty ui-events.jsonl yielded zero valid records after
-			// truncation; never reuse preferredStreamID because prior SSE
-			// clients may hold higher cursors on that stream_id and silently
-			// miss newly assigned seq 1..N events.
-			streamID = newDistinctDeskStreamID(streamID)
-		}
+		// No surviving events on disk (fresh start, torn log, 0-byte truncation,
+		// or unlinked ui-events.jsonl): always mint a fresh stream_id distinct
+		// from priorStreamID so SSE clients holding cursors on the previous
+		// stream receive 410 Gone (stream_id_mismatch) instead of silently
+		// dropping seq 1..N events after restart.
+		streamID = newDistinctDeskStreamID(priorStreamID)
 	}
 	if streamID == "" || !deskStreamIDRE.MatchString(streamID) {
-		streamID = newDeskStreamID()
+		streamID = newDistinctDeskStreamID(priorStreamID)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
@@ -465,10 +467,17 @@ func openDeskUIStream(path, preferredStreamID string) (*deskUIStream, error) {
 	}, nil
 }
 
-func newDistinctDeskStreamID(prev string) string {
+func newDistinctDeskStreamID(avoid ...string) string {
 	for {
 		next := newDeskStreamID()
-		if next != prev {
+		conflict := false
+		for _, prev := range avoid {
+			if prev != "" && next == prev {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
 			return next
 		}
 	}

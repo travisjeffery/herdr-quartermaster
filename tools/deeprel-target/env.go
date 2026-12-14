@@ -38,6 +38,7 @@ type harnessState struct {
 	RPCSupervisorPID          int    `json:"rpc_supervisor_pid,omitempty"`
 	RPCSupervisorStart        string `json:"rpc_supervisor_start,omitempty"`
 	RPCChildPID               int    `json:"rpc_child_pid,omitempty"`
+	RPCChildStart             string `json:"rpc_child_start,omitempty"`
 	RPCInitialSessionID       string `json:"rpc_initial_session_id,omitempty"`
 	RPCInitialSessionFile     string `json:"rpc_initial_session_file,omitempty"`
 	RPCLatestSessionID        string `json:"rpc_latest_session_id,omitempty"`

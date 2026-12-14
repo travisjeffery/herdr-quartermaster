@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -149,13 +150,13 @@ func TestDeeprelRegressionDeskUIEventsPartialWriteRotatesStreamID(t *testing.T) 
 	t.Run("torn_line_1_rotates_stream_id", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "ui-events.jsonl")
-		oldStream := "dstream-1111222233334444"
 
 		// Write a valid event, then simulate a 24-byte partial write destroying line 1.
-		u1, err := openDeskUIStream(path, oldStream)
+		u1, err := openDeskUIStream(path, "")
 		if err != nil {
 			t.Fatal(err)
 		}
+		oldStream, _, _ := u1.Info()
 		if _, err := u1.Append(DeskUIEvent{Kind: DeskUIEventDaemonNotice, Notice: "first"}); err != nil {
 			t.Fatal(err)
 		}
@@ -169,7 +170,7 @@ func TestDeeprelRegressionDeskUIEventsPartialWriteRotatesStreamID(t *testing.T) 
 			t.Fatal(err)
 		}
 
-		// Reopen with oldStream as preferredStreamID (as daemon.json would supply).
+		// Reopen with oldStream as priorStreamID (as daemon.json supplies on restart).
 		u2, err := openDeskUIStream(path, oldStream)
 		if err != nil {
 			t.Fatalf("openDeskUIStream: %v", err)
@@ -192,6 +193,86 @@ func TestDeeprelRegressionDeskUIEventsPartialWriteRotatesStreamID(t *testing.T) 
 		}
 		if reason != "stream_id_mismatch" {
 			t.Fatalf("ReadAfter(oldStream, 1) resetReason = %q, want stream_id_mismatch", reason)
+		}
+	})
+
+	t.Run("zero_byte_truncated_log_rotates_stream_id", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "ui-events.jsonl")
+
+		u1, err := openDeskUIStream(path, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldStream, _, _ := u1.Info()
+		if _, err := u1.Append(DeskUIEvent{Kind: DeskUIEventDaemonNotice, Notice: "first"}); err != nil {
+			t.Fatal(err)
+		}
+		_ = u1.Close()
+
+		if err := os.Truncate(path, 0); err != nil {
+			t.Fatal(err)
+		}
+
+		u2, err := openDeskUIStream(path, oldStream)
+		if err != nil {
+			t.Fatalf("openDeskUIStream after 0-byte truncate: %v", err)
+		}
+		defer u2.Close()
+
+		newStream, baseSeq, lastSeq := u2.Info()
+		if newStream == oldStream {
+			t.Fatalf("stream_id reused %q after 0-byte truncation of ui-events.jsonl", newStream)
+		}
+		if baseSeq != 1 || lastSeq != 0 {
+			t.Fatalf("baseSeq=%d lastSeq=%d, want 1, 0", baseSeq, lastSeq)
+		}
+		if _, err := u2.Append(DeskUIEvent{Kind: DeskUIEventDaemonNotice, Notice: "post-truncate"}); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, reason, err := u2.ReadAfter(oldStream, 1, 50)
+		if err != nil || reason != "stream_id_mismatch" {
+			t.Fatalf("ReadAfter(oldStream, 1) reason=%q err=%v, want stream_id_mismatch", reason, err)
+		}
+	})
+
+	t.Run("unlinked_log_rotates_stream_id", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "ui-events.jsonl")
+
+		u1, err := openDeskUIStream(path, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldStream, _, _ := u1.Info()
+		if _, err := u1.Append(DeskUIEvent{Kind: DeskUIEventDaemonNotice, Notice: "first"}); err != nil {
+			t.Fatal(err)
+		}
+		_ = u1.Close()
+
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+
+		u2, err := openDeskUIStream(path, oldStream)
+		if err != nil {
+			t.Fatalf("openDeskUIStream after unlink: %v", err)
+		}
+		defer u2.Close()
+
+		newStream, baseSeq, lastSeq := u2.Info()
+		if newStream == oldStream {
+			t.Fatalf("stream_id reused %q after unlinking ui-events.jsonl", newStream)
+		}
+		if baseSeq != 1 || lastSeq != 0 {
+			t.Fatalf("baseSeq=%d lastSeq=%d, want 1, 0", baseSeq, lastSeq)
+		}
+		if _, err := u2.Append(DeskUIEvent{Kind: DeskUIEventDaemonNotice, Notice: "post-unlink"}); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, reason, err := u2.ReadAfter(oldStream, 1, 50)
+		if err != nil || reason != "stream_id_mismatch" {
+			t.Fatalf("ReadAfter(oldStream, 1) reason=%q err=%v, want stream_id_mismatch", reason, err)
 		}
 	})
 
@@ -260,7 +341,7 @@ func TestDeeprelRegressionDeskUIEventsPartialWriteRotatesStreamID(t *testing.T) 
 func TestDeeprelRegressionDeskSSELiveLogTruncationTriggersStreamGap(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ui-events.jsonl")
-	u, err := openDeskUIStream(path, "dstream-5555666677778888")
+	u, err := openDeskUIStream(path, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,6 +541,18 @@ func TestDeeprelStage2Cassettes(t *testing.T) {
 			if c.Shrink == nil || !c.Shrink.OneMinimal || c.Shrink.ShrunkSteps >= c.Shrink.OriginalSteps {
 				t.Fatalf("cassette %s missing valid shrink proof: %+v", name, c.Shrink)
 			}
+			if name == "rpc-sigkill-lease-recovery" {
+				foundHold := false
+				for _, st := range c.Steps {
+					if st.Op == "rpc_start" && st.Args["hold_eof_ms"] != "" {
+						foundHold = true
+						break
+					}
+				}
+				if !foundHold {
+					t.Fatalf("cassette %s must keep hold_eof_ms on rpc_start so probe_lease exercises real inherited lease contention", name)
+				}
+			}
 
 			// Verify matching strict Schema 1 export exists and matches steps identically.
 			s1Path := strings.TrimSuffix(cPath, ".json") + ".schema1.json"
@@ -544,6 +637,9 @@ func assertScenarioPositiveFacts(t *testing.T, name string, obs *testDeeprelObse
 	case "rpc-duplicate-request-id":
 		checkBool("rpc_receipt_reconciled", true)
 		checkMetricGTE("unique_effects", 1)
+		if dbe, ok := obs.Facts["deliveries_by_effect"].(map[string]any); !ok || dbe["req-dup-1"] != float64(1) {
+			t.Errorf("%s: deliveries_by_effect = %v, want req-dup-1=1 (untruncated key)", name, obs.Facts["deliveries_by_effect"])
+		}
 	case "rpc-stale-socket-recovery":
 		checkBool("rpc_stale_status_degraded", true)
 		checkBool("rpc_stale_socket_recovered", true)
@@ -556,6 +652,9 @@ func assertScenarioPositiveFacts(t *testing.T, name string, obs *testDeeprelObse
 	case "desk-duplicate-input-id":
 		checkMetricGTE("desk_dedup_count", 2)
 		checkMetricGTE("unique_effects", 1)
+		if dbe, ok := obs.Facts["deliveries_by_effect"].(map[string]any); !ok || dbe["web-dup-1"] != float64(1) {
+			t.Errorf("%s: deliveries_by_effect = %v, want web-dup-1=1 (untruncated key)", name, obs.Facts["deliveries_by_effect"])
+		}
 	case "desk-partial-write-ui-events":
 		checkBool("desk_sse_reset_observed", true)
 		checkBool("desk_sse_silent_event_drop", false)
@@ -686,6 +785,11 @@ func runStage2CassetteInTest(t *testing.T, targetBin, binDir string, c *testDeep
 		}
 
 		if err := cmd.Start(); err != nil {
+			for _, f := range []*os.File{hitR, hitW, ackR, ackW, bpW} {
+				if f != nil {
+					_ = f.Close()
+				}
+			}
 			return false, err
 		}
 		if hitW != nil {
@@ -939,5 +1043,102 @@ func TestDeeprelRegressionConflictAndTornStoreGuards(t *testing.T) {
 	})
 	if recConflict.Code != http.StatusConflict || repConflict.OK || repConflict.Code != DeskDaemonCodeConflict {
 		t.Fatalf("conflict POST = %d %+v, want 409 conflict", recConflict.Code, repConflict)
+	}
+}
+
+func TestDeeprelRegressionDeskZeroByteAndUnlinkedUIEventsSSEReset(t *testing.T) {
+	cases := []struct {
+		name  string
+		fault func(t *testing.T, path string)
+	}{
+		{
+			name: "zero_byte_truncate",
+			fault: func(t *testing.T, path string) {
+				t.Helper()
+				if err := os.Truncate(path, 0); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "unlink_ui_events",
+			fault: func(t *testing.T, path string) {
+				t.Helper()
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+			env := newFakeDeskDaemonEnv(t)
+			client1, stop1 := startTestDeskDaemon(t, env.options())
+			s := newTestDeskTapServer(t, defaultConfig(), "iphone181", DialDeskDaemon)
+
+			// Submit a turn and capture the pre-fault SSE cursor.
+			rec1, _ := postDeskJSON(t, s, "/inbox/desk/messages", map[string]any{
+				"input_id":  "web-pre-reset",
+				"client_id": "deeprel-web",
+				"text":      "before log loss",
+			})
+			if rec1.Code != http.StatusAccepted {
+				t.Fatalf("initial POST = %d, want 202", rec1.Code)
+			}
+			waitForDeskInputState(t, client1, "web-pre-reset", DeskInputCompleted)
+
+			snapRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/desk/snapshot?limit=50", nil, tapGuardHeaders(), tapPhoneAddr)
+			if snapRec.Code != http.StatusOK {
+				t.Fatalf("snapshot = %d %s", snapRec.Code, snapRec.Body.String())
+			}
+			var snapReply DeskDaemonReply
+			if err := json.Unmarshal(snapRec.Body.Bytes(), &snapReply); err != nil || snapReply.Snapshot == nil || snapReply.Snapshot.Cursor == "" {
+				t.Fatalf("invalid pre-fault snapshot: %s (err=%v)", snapRec.Body.String(), err)
+			}
+			oldCursor := snapReply.Snapshot.Cursor
+			oldStreamID := snapReply.Snapshot.StreamID
+
+			// Stop daemon cleanly, apply 0-byte truncation or unlink on ui-events.jsonl
+			// while daemon.json retains prev.StreamID, then restart.
+			stop1()
+			tc.fault(t, deskDaemonUIEventsPath())
+
+			client2, stop2 := startTestDeskDaemon(t, env.options())
+			defer stop2()
+
+			st2, err := client2.Status(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st2.StreamID == oldStreamID {
+				t.Fatalf("restarted daemon reused stream_id %q after %s", st2.StreamID, tc.name)
+			}
+
+			// Submit a post-restart message so new seq 1..N overlap old cursor range.
+			rec2, _ := postDeskJSON(t, s, "/inbox/desk/messages", map[string]any{
+				"input_id":  "web-post-reset",
+				"client_id": "deeprel-web",
+				"text":      "after log loss",
+			})
+			if rec2.Code != http.StatusAccepted {
+				t.Fatalf("post-restart POST = %d, want 202", rec2.Code)
+			}
+			waitForDeskInputState(t, client2, "web-post-reset", DeskInputCompleted)
+
+			// Reconnecting SSE with oldCursor MUST return 410 Gone (stream_id_mismatch),
+			// never 200 OK silently dropping web-post-reset.
+			evHeaders := tapGuardHeaders("Last-Event-ID", oldCursor, "Accept", "text/event-stream")
+			evRec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox/desk/events?cursor="+url.QueryEscape(oldCursor), nil, evHeaders, tapPhoneAddr)
+			if evRec.Code != http.StatusGone {
+				t.Fatalf("GET /inbox/desk/events with stale cursor after %s = %d (body=%s), want 410 Gone", tc.name, evRec.Code, evRec.Body.String())
+			}
+			var evReply DeskDaemonReply
+			if err := json.Unmarshal(evRec.Body.Bytes(), &evReply); err != nil || !evReply.ResetRequired || evReply.ResetReason != "stream_id_mismatch" {
+				t.Fatalf("410 reply = %+v (err=%v), want reset_required=true stream_id_mismatch", evReply, err)
+			}
+		})
 	}
 }

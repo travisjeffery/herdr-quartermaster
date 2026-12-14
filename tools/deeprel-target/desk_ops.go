@@ -366,7 +366,7 @@ func opDeskSubmit(env *sandboxEnv, in stepInput) error {
 	actualID := inputID
 	// Negative control: in --mode buggy, drop input_id deduplication on duplicated retry after restart.
 	if in.mode == "buggy" && existedBefore == nil && st.DeskStartCount >= 2 && st.DeskDedupCount >= 1 && in.args["dup_buggy"] != "0" {
-		actualID = fmt.Sprintf("%s-dup-%d", inputID, time.Now().UnixNano()%100000)
+		actualID = fmt.Sprintf("%s-deeprel-dup-%d", inputID, time.Now().UnixNano()%100000)
 	}
 
 	code, body, _, herr := deskHTTPDo(st, http.MethodPost, "/inbox/desk/messages", map[string]any{
@@ -611,37 +611,49 @@ func opDeskSSEReconnect(env *sandboxEnv, in stepInput) error {
 	st.Exercised = true
 
 	if resp.StatusCode == http.StatusGone {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if rerr != nil {
+			return fmt.Errorf("read 410 Gone body from /inbox/desk/events: %w", rerr)
+		}
 		var rep deskHTTPReply
-		if json.Unmarshal(body, &rep) == nil && rep.ResetRequired {
-			if in.mode == "buggy" {
-				// Negative control: reproduce pre-fix silent drop when a reset should have fired.
-				st.DeskSSEResetObserved = false
-				st.DeskSSEResetReason = ""
-				st.DeskSSESilentEventDrop = true
-				return env.saveState(st)
+		if err := json.Unmarshal(body, &rep); err != nil {
+			return fmt.Errorf("decode 410 Gone body from /inbox/desk/events: %w (body=%q)", err, strings.TrimSpace(string(body)))
+		}
+		if !rep.ResetRequired {
+			return fmt.Errorf("GET /inbox/desk/events 410 Gone missing reset_required=true (body=%q)", strings.TrimSpace(string(body)))
+		}
+		if in.mode == "buggy" {
+			// Negative control: reproduce pre-fix silent drop when a reset should have fired.
+			st.DeskSSEResetObserved = false
+			st.DeskSSEResetReason = ""
+			st.DeskSSESilentEventDrop = true
+			return env.saveState(st)
+		}
+		st.DeskSSEResetObserved = true
+		st.DeskSSEResetReason = rep.ResetReason
+		st.DeskSSESilentEventDrop = false
+		// Reload snapshot after 410 Gone reset and verify authoritative state.
+		if expectInputID != "" {
+			cSnap, bSnap, _, eSnap := deskHTTPDo(st, http.MethodGet, "/inbox/desk/snapshot?limit=200", nil, nil, 3*time.Second)
+			if eSnap != nil {
+				return fmt.Errorf("post-410 GET /inbox/desk/snapshot failed: %w", eSnap)
 			}
-			st.DeskSSEResetObserved = true
-			st.DeskSSEResetReason = rep.ResetReason
-			st.DeskSSESilentEventDrop = false
-			// Reload snapshot after 410 Gone reset and verify authoritative state.
-			if expectInputID != "" {
-				cSnap, bSnap, _, eSnap := deskHTTPDo(st, http.MethodGet, "/inbox/desk/snapshot?limit=200", nil, nil, 3*time.Second)
-				if eSnap == nil && cSnap == http.StatusOK {
-					var snapRep deskHTTPReply
-					if json.Unmarshal(bSnap, &snapRep) == nil && snapRep.Snapshot != nil {
-						found := false
-						for _, inp := range snapRep.Snapshot.Inputs {
-							if inp.InputID == expectInputID {
-								found = true
-								break
-							}
-						}
-						if !found {
-							st.DeskSSESilentEventDrop = true
-						}
-					}
+			if cSnap != http.StatusOK {
+				return fmt.Errorf("post-410 GET /inbox/desk/snapshot status=%d body=%q", cSnap, strings.TrimSpace(string(bSnap)))
+			}
+			var snapRep deskHTTPReply
+			if err := json.Unmarshal(bSnap, &snapRep); err != nil || !snapRep.OK || snapRep.Snapshot == nil {
+				return fmt.Errorf("post-410 GET /inbox/desk/snapshot invalid body=%q (err=%v)", strings.TrimSpace(string(bSnap)), err)
+			}
+			found := false
+			for _, inp := range snapRep.Snapshot.Inputs {
+				if inp.InputID == expectInputID {
+					found = true
+					break
 				}
+			}
+			if !found {
+				st.DeskSSESilentEventDrop = true
 			}
 		}
 		return env.saveState(st)
@@ -989,14 +1001,14 @@ func opDeskCheckTornStore(env *sandboxEnv, in stepInput) error {
 	st.Exercised = true
 	switch target {
 	case "daemon_meta":
-		_, runErr := runQMCommand(env, 4*time.Second, "desk", "daemon", "serve-desk")
-		st.DeskTornMetaRefused = runErr != nil
+		_, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "desk", "daemon", "serve-desk")
+		st.DeskTornMetaRefused = refused && !timedOut
 		if in.mode == "buggy" {
 			st.DeskTornMetaRefused = false
 		}
 	case "input":
-		_, runErr := runQMCommand(env, 4*time.Second, "desk", "daemon", "serve-desk")
-		st.DeskTornInputRefused = runErr != nil
+		_, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "desk", "daemon", "serve-desk")
+		st.DeskTornInputRefused = refused && !timedOut
 		if in.mode == "buggy" {
 			st.DeskTornInputRefused = false
 		}
