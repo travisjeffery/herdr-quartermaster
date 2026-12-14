@@ -317,9 +317,9 @@ h1{font-size:1.15rem;margin:0;letter-spacing:-0.015em;white-space:nowrap}
 .md-table th:last-child,.md-table td:last-child{border-right:none}
 .md-table tbody tr:last-child td{border-bottom:none}
 .md-table th{background:var(--surface-subtle);font-weight:700;white-space:nowrap}
-.md-align-left{text-align:left}
-.md-align-center{text-align:center}
-.md-align-right{text-align:right}
+.md-table .md-align-left{text-align:left}
+.md-table .md-align-center{text-align:center}
+.md-table .md-align-right{text-align:right}
 .msg-meta{
   display:flex;align-items:center;gap:6px;flex-wrap:wrap;
   font-size:.74rem;color:var(--muted);padding:0 2px;

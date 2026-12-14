@@ -1042,7 +1042,12 @@
       } else {
         const maxScroll = Math.max(0, dom.timeline.scrollHeight - dom.timeline.clientHeight);
         dom.timeline.scrollTop = Math.min(prevScrollTop, maxScroll);
-        dom.jumpBtn?.classList.remove('hidden');
+        if (isNearBottom()) {
+          state.stickToBottom = true;
+          dom.jumpBtn?.classList.add('hidden');
+        } else {
+          dom.jumpBtn?.classList.remove('hidden');
+        }
       }
       state.suppressScrollSync = false;
     };

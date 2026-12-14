@@ -76,7 +76,7 @@
     let url = raw;
     while (url.length > 0) {
       const last = url[url.length - 1];
-      if ('.,;:!?\'"'.includes(last)) {
+      if ('.,;:!?\'"*_~'.includes(last)) {
         url = url.slice(0, -1);
         continue;
       }
@@ -251,11 +251,15 @@
   };
 
   const isBareUrlBoundary = (src, start) => {
-    if (start === 0) return true;
-    const prevCh = src[start - 1];
+    let pos = start;
+    while (pos > 0 && '*_~'.includes(src[pos - 1])) {
+      pos -= 1;
+    }
+    if (pos === 0) return true;
+    const prevCh = src[pos - 1];
     if (BARE_URL_BOUNDARY_RE.test(prevCh)) return true;
     if (prevCh === '"' || prevCh === "'") {
-      return start === 1 || /\s/.test(src[start - 2]);
+      return pos === 1 || /\s/.test(src[pos - 2]);
     }
     return false;
   };
@@ -465,7 +469,17 @@
       replacement.push({ type: 'elem', tag, children: inner });
       if (closer.len > 0) replacement.push(closer);
 
-      nodes.splice(openerIdx, closerIdx - openerIdx + 1, ...replacement);
+      const removeCount = closerIdx - openerIdx + 1;
+      const delta = removeCount - replacement.length;
+      nodes.splice(openerIdx, removeCount, ...replacement);
+      for (const k of Object.keys(openersBottom)) {
+        const b = openersBottom[k];
+        if (b >= closerIdx) {
+          openersBottom[k] = b - delta;
+        } else if (b >= openerIdx) {
+          openersBottom[k] = openerIdx - 1;
+        }
+      }
       closerIdx = closer.len > 0 ? openerIdx + replacement.length - 1 : openerIdx + replacement.length;
     }
 
@@ -592,11 +606,12 @@
     m = OL_ITEM_RE.exec(line);
     if (m) {
       const indent = countIndent(m[1]);
+      const parsedStart = parseInt(m[2], 10);
       return {
         type: 'ol',
         indent,
         contentIndent: indent + m[2].length + m[3].length + 1,
-        start: parseInt(m[2], 10) || 1,
+        start: Number.isNaN(parsedStart) ? 1 : parsedStart,
         text: m[4],
       };
     }
@@ -613,10 +628,17 @@
     let i = 0;
     while (i < s.length) {
       const ch = s[i];
-      if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
-        cur += '|';
-        i += 2;
-        continue;
+      if (ch === '\\' && i + 1 < s.length) {
+        if (s[i + 1] === '\\') {
+          cur += '\\\\';
+          i += 2;
+          continue;
+        }
+        if (s[i + 1] === '|') {
+          cur += '|';
+          i += 2;
+          continue;
+        }
       }
       if (ch === '`') {
         let endRun = i;

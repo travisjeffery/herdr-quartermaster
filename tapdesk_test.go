@@ -1232,6 +1232,21 @@ assert.equal(findByTag(finalMdBubble, 'ul').length, 1, 'streamed list rendered a
 assert.equal(findByClass(finalMdBubble, 'md-code-streaming').length, 0, 'closed fence clears streaming class');
 assert.equal(findByTag(finalMdBubble, 'script').length, 0, 'still zero script elements after toggle');
 
+// If toggling format shrinks the timeline during bubble re-render so no overflow remains, jumpBtn must hide.
+timeline.scrollTop = 180;
+timeline.dispatch('scroll');
+assert.equal(jumpBtn.classList.contains('hidden'), false, 'jumpBtn visible while scrolled up with overflow');
+const origRemove = finalMdBubble.removeChild.bind(finalMdBubble);
+finalMdBubble.removeChild = (child) => {
+  timeline.scrollHeight = 250;
+  return origRemove(child);
+};
+formatRawBtn.dispatch('click');
+assert.equal(timeline.scrollTop, 0, 'scrollTop clamps to 0 when timeline fits without overflow');
+assert.equal(jumpBtn.classList.contains('hidden'), true, 'jumpBtn must hide when toggled timeline fits without overflow');
+timeline.scrollHeight = 1000;
+formatMdBtn.dispatch('click');
+
 liveStream.close();
 
 // --- Assert persisted Raw preference & storage-failure safety on fresh boot ---

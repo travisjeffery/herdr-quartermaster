@@ -402,6 +402,102 @@ test('strict XSS and unsafe URL scheme rejection renders strictly as plain text'
   assert.ok(root.textContent.includes('javascript:https://example.com'));
 });
 
+test('bare URLs wrapped in emphasis and strikethrough preserve formatting and clean hrefs', () => {
+  const root = render([
+    '**Deploy URL: https://example.com/app**',
+    '**(https://example.com/docs)**',
+    '**See https://example.com**',
+    '*see https://example.com/docs*',
+    '**https://example.com/app**',
+    '_see https://example.com/foo_bar_baz_',
+    '~~https://example.com/old~~',
+    '**See https://example.com/docs.**',
+    'Rejected: foo_https://example.com javascript:https://example.com javascript:**https://example.com**',
+  ].join('\n\n'));
+
+  assertZeroUnsafeDom(root);
+  const ps = findAll(root, 'p');
+  assert.equal(ps.length, 9);
+
+  const checkSingleLink = (p, wrapTag, wantHref, wantText) => {
+    const wrapped = findAll(p, wrapTag);
+    assert.equal(wrapped.length, 1, `expected <${wrapTag}> in ${p.textContent}`);
+    const links = findAll(wrapped[0], 'a');
+    assert.equal(links.length, 1, `expected single <a> inside <${wrapTag}>`);
+    assert.equal(links[0].getAttribute('href'), wantHref);
+    assert.equal(links[0].textContent, wantText);
+    assert.equal(links[0].getAttribute('target'), '_blank');
+    assert.equal(links[0].getAttribute('rel'), 'noopener noreferrer');
+  };
+
+  checkSingleLink(ps[0], 'strong', 'https://example.com/app', 'https://example.com/app');
+  checkSingleLink(ps[1], 'strong', 'https://example.com/docs', 'https://example.com/docs');
+  assert.equal(ps[1].textContent, '(https://example.com/docs)');
+  checkSingleLink(ps[2], 'strong', 'https://example.com/', 'https://example.com');
+  checkSingleLink(ps[3], 'em', 'https://example.com/docs', 'https://example.com/docs');
+  checkSingleLink(ps[4], 'strong', 'https://example.com/app', 'https://example.com/app');
+  checkSingleLink(ps[5], 'em', 'https://example.com/foo_bar_baz', 'https://example.com/foo_bar_baz');
+  checkSingleLink(ps[6], 'del', 'https://example.com/old', 'https://example.com/old');
+  checkSingleLink(ps[7], 'strong', 'https://example.com/docs', 'https://example.com/docs');
+  assert.equal(ps[7].textContent, 'See https://example.com/docs.');
+
+  assert.equal(findAll(ps[8], 'a').length, 0, 'non-boundary and javascript: prefixes must not linkify');
+});
+
+test('delimiter resolution keeps working after earlier spans with unmatched delimiters shrink token list', () => {
+  const root = render([
+    '**Check `a` `b` foo_** _note_',
+    '_a `x` `y` b* c_ *hello*',
+    '**a `x` `y` b~~ c** ~~strike~~',
+    'foo_ **a `x` `y` b** _after_',
+  ].join('\n\n'));
+
+  assertZeroUnsafeDom(root);
+  const ps = findAll(root, 'p');
+
+  assert.equal(findAll(ps[0], 'strong').length, 1);
+  assert.deepEqual(findAll(ps[0], 'em').map((n) => n.textContent), ['note']);
+
+  assert.deepEqual(findAll(ps[1], 'em').map((n) => n.textContent), ['a x y b* c', 'hello']);
+
+  assert.equal(findAll(ps[2], 'strong').length, 1);
+  assert.deepEqual(findAll(ps[2], 'del').map((n) => n.textContent), ['strike']);
+
+  assert.equal(findAll(ps[3], 'strong').length, 1);
+  assert.deepEqual(findAll(ps[3], 'em').map((n) => n.textContent), ['after']);
+});
+
+test('table escaped backslash before pipe and ordered list start 0 are handled accurately', () => {
+  const root = render([
+    '| Col A | Col B |',
+    '| --- | --- |',
+    '| a \\\\| b |',
+    '| a \\| b | c |',
+    '| a \\\\\\| b | d |',
+    '',
+    '0. Zero item',
+    '1. One item',
+  ].join('\n'));
+
+  assertZeroUnsafeDom(root);
+  const rows = findAll(root, 'tbody')[0].children;
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows[0].children.map((td) => td.textContent), ['a \\', 'b']);
+  assert.deepEqual(rows[1].children.map((td) => td.textContent), ['a | b', 'c']);
+  assert.deepEqual(rows[2].children.map((td) => td.textContent), ['a \\| b', 'd']);
+
+  const ol = findAll(root, 'ol')[0];
+  assert.equal(ol.getAttribute('start'), '0', 'ordered list starting at 0 must preserve start="0"');
+  assert.deepEqual(findAll(ol, 'li').map((li) => li.textContent), ['Zero item', 'One item']);
+});
+
+test('GFM table alignment CSS selectors outrank default .md-table cell text-align', () => {
+  const css = fs.readFileSync(path.join(__dirname, 'inbox.css'), 'utf8');
+  assert.ok(css.includes('.md-table .md-align-left{text-align:left}'));
+  assert.ok(css.includes('.md-table .md-align-center{text-align:center}'));
+  assert.ok(css.includes('.md-table .md-align-right{text-align:right}'));
+});
+
 test('deep nesting and pathological delimiter inputs remain bounded and fast', () => {
   const start = Date.now();
   const deepQuote = render(`${'> '.repeat(40)}deep text`);
