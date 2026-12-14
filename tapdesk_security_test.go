@@ -1229,6 +1229,7 @@ func TestTapDeskSecurityVisibilityXSSAndNonceCSP(t *testing.T) {
 	}
 
 	for _, marker := range []string{
+		`<section id="desk"`,
 		`<section id="questions"`,
 		`<section id="in-progress"`,
 		`<section id="stale-triage"`,
@@ -1245,6 +1246,66 @@ func TestTapDeskSecurityVisibilityXSSAndNonceCSP(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTapDeskSecurityActivityToggleCSPAndNoInlineAttrs(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) { return nil, false })
+
+	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d", rec.Code)
+	}
+	tapGuardDeniesFraming(t, "GET /desk", rec)
+	body := rec.Body.String()
+
+	metaRe := regexp.MustCompile(`<meta http-equiv="Content-Security-Policy" content="([^"]+)">`)
+	metaMatch := metaRe.FindStringSubmatch(body)
+	if len(metaMatch) != 2 {
+		t.Fatalf("GET /desk missing meta Content-Security-Policy")
+	}
+	decodedCSP := html.UnescapeString(metaMatch[1])
+	if strings.Contains(decodedCSP, "unsafe-inline") || !strings.Contains(decodedCSP, "default-src 'none'") {
+		t.Fatalf("weakened CSP on /desk: %q", decodedCSP)
+	}
+	nonceRE := regexp.MustCompile(`script-src 'nonce-([A-Za-z0-9_-]+)'`)
+	m := nonceRE.FindStringSubmatch(decodedCSP)
+	if len(m) != 2 || m[1] == "" {
+		t.Fatalf("GET /desk missing script-src nonce in %q", decodedCSP)
+	}
+	nonce := m[1]
+	if !strings.Contains(decodedCSP, `style-src 'nonce-`+nonce+`'`) {
+		t.Errorf("CSP style-src nonce mismatch in %q", decodedCSP)
+	}
+	if !strings.Contains(body, `<style nonce="`+nonce+`">`) || !strings.Contains(body, `<script nonce="`+nonce+`">`) {
+		t.Errorf("GET /desk missing matching nonce on <style> or <script>")
+	}
+
+	deskSec := parseHTMLSectionByMarker(t, body, `<section id="desk"`)
+	var foundGroup *parsedHTMLNode
+	deskSec.walkAll(func(n *parsedHTMLNode) {
+		for attr := range n.Attrs {
+			if attr == "style" || strings.HasPrefix(attr, "on") {
+				t.Errorf("forbidden inline attribute %q on <%s> inside #desk", attr, n.Tag)
+			}
+		}
+		if n.Attrs["role"] == "group" && n.Attrs["aria-label"] == "Assistant activity visibility" {
+			foundGroup = n
+		}
+	})
+	if foundGroup == nil {
+		t.Fatal("missing Assistant activity visibility role=group toggle in #desk")
+	}
+	btns := foundGroup.findByClass("desk-seg-btn")
+	if len(btns) != 2 {
+		t.Fatalf("expected 2 toggle buttons in activity visibility group, got %d", len(btns))
+	}
+	if btns[0].Attrs["id"] != "desk-activity-responses-btn" || btns[0].Attrs["aria-pressed"] != "true" || btns[0].Attrs["data-desk-activity"] != "responses" || !btns[0].hasClass("active") {
+		t.Errorf("unexpected Responses button attrs: classes=%v attrs=%+v", btns[0].Classes, btns[0].Attrs)
+	}
+	if btns[1].Attrs["id"] != "desk-activity-all-btn" || btns[1].Attrs["aria-pressed"] != "false" || btns[1].Attrs["data-desk-activity"] != "all" || btns[1].hasClass("active") {
+		t.Errorf("unexpected All button attrs: classes=%v attrs=%+v", btns[1].Classes, btns[1].Attrs)
 	}
 }
 

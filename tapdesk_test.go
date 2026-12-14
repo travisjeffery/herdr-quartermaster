@@ -797,6 +797,11 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		`id="desk-format-raw-btn"`,
 		`data-desk-format="markdown"`,
 		`data-desk-format="raw"`,
+		`id="desk-activity-all-btn"`,
+		`id="desk-activity-responses-btn"`,
+		`data-desk-activity="all"`,
+		`data-desk-activity="responses"`,
+		`aria-label="Assistant activity visibility"`,
 		`id="desk-rotate-btn"`,
 		`id="desk-composer"`,
 		`id="desk-input"`,
@@ -811,6 +816,7 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		"Externally blocked task",
 		"qm_desk_draft_v1",
 		"qm_desk_markdown_v1",
+		"qm_desk_activity_mode_v1",
 		"qm_desk_keybind_mode_v1",
 		"qmDeskMarkdown",
 		"qmDeskKeybinds",
@@ -824,6 +830,40 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Errorf("GET /desk HTML missing %q", want)
 		}
+	}
+
+	// Structurally verify the Desk Chat header actions include both segmented controls
+	// (Markdown/Raw and All/Responses) with accessible group & aria-pressed attributes.
+	deskSec := parseHTMLSectionByMarker(t, html, `<section id="desk"`)
+	headActions := deskSec.findByClass("desk-head-actions")
+	if len(headActions) != 1 {
+		t.Fatalf("expected 1 .desk-head-actions inside #desk, got %d", len(headActions))
+	}
+	segs := headActions[0].findByClass("desk-seg")
+	if len(segs) != 2 {
+		t.Fatalf("expected 2 .desk-seg groups in .desk-head-actions, got %d", len(segs))
+	}
+	if segs[0].Attrs["role"] != "group" || segs[0].Attrs["aria-label"] != "Assistant message format" {
+		t.Errorf("first .desk-seg attrs = %+v", segs[0].Attrs)
+	}
+	actSeg := segs[1]
+	if actSeg.Attrs["role"] != "group" || actSeg.Attrs["aria-label"] != "Assistant activity visibility" {
+		t.Errorf("activity .desk-seg attrs = %+v", actSeg.Attrs)
+	}
+	actBtns := actSeg.findByClass("desk-seg-btn")
+	if len(actBtns) != 2 {
+		t.Fatalf("expected 2 buttons in activity toggle group, got %d", len(actBtns))
+	}
+	respBtn, allBtn := actBtns[0], actBtns[1]
+	if respBtn.Tag != "button" || respBtn.Attrs["type"] != "button" || respBtn.Attrs["id"] != "desk-activity-responses-btn" ||
+		respBtn.Attrs["data-desk-activity"] != "responses" || respBtn.Attrs["aria-pressed"] != "true" || !respBtn.hasClass("active") ||
+		strings.TrimSpace(respBtn.fullText()) != "Responses" {
+		t.Errorf("unexpected Responses toggle button: tag=%q classes=%v attrs=%+v text=%q", respBtn.Tag, respBtn.Classes, respBtn.Attrs, respBtn.fullText())
+	}
+	if allBtn.Tag != "button" || allBtn.Attrs["type"] != "button" || allBtn.Attrs["id"] != "desk-activity-all-btn" ||
+		allBtn.Attrs["data-desk-activity"] != "all" || allBtn.Attrs["aria-pressed"] != "false" || allBtn.hasClass("active") ||
+		strings.TrimSpace(allBtn.fullText()) != "All" {
+		t.Errorf("unexpected All toggle button: tag=%q classes=%v attrs=%+v text=%q", allBtn.Tag, allBtn.Classes, allBtn.Attrs, allBtn.fullText())
 	}
 }
 
@@ -976,6 +1016,8 @@ const statusTag = make('span', 'desk-status-tag');
 const sessionTag = make('span', 'desk-session-tag');
 const formatMdBtn = make('button', 'desk-format-md-btn');
 const formatRawBtn = make('button', 'desk-format-raw-btn');
+const activityResponsesBtn = make('button', 'desk-activity-responses-btn');
+const activityAllBtn = make('button', 'desk-activity-all-btn');
 const rotateBtn = make('button', 'desk-rotate-btn');
 make('button', 'desk-reconnect-btn');
 make('div', 'desk-banners');
@@ -1089,10 +1131,13 @@ vm.runInContext(markdownJS, ctx);
 vm.runInContext(deskJS, ctx);
 await flush();
 
-// --- Assert Markdown toggle defaults ON ---
+// --- Assert Markdown toggle defaults ON & Responses-only activity mode defaults ON ---
 assert.equal(formatMdBtn.getAttribute('aria-pressed'), 'true', 'Markdown toggle must default ON');
 assert.equal(formatRawBtn.getAttribute('aria-pressed'), 'false', 'Raw button must default off');
 assert.equal(timeline.getAttribute('data-format-mode'), 'markdown', 'timeline format mode must default to markdown');
+assert.equal(activityResponsesBtn.getAttribute('aria-pressed'), 'true', 'Responses-only toggle must default ON');
+assert.equal(activityAllBtn.getAttribute('aria-pressed'), 'false', 'All activity button must default off');
+assert.equal(timeline.getAttribute('data-activity-mode'), 'responses', 'timeline activity mode must default to responses');
 
 // --- Assert Finding 2 (applySnapshot authority) + prototype-safe map keys ---
 assert.equal(input.value, 'keep my draft', 'draft must survive snapshot load');
@@ -1117,9 +1162,18 @@ liveStream.push(sseFrame({ seq: 8, stream_id: 'dstream-1', kind: 'tool_start', t
 liveStream.push(sseFrame({ seq: 9, stream_id: 'dstream-1', kind: 'tool_end', turn_id: 't-tool', tool_call_id: 'call-1', tool_name: 'bash', tool_summary: 'ok' }));
 liveStream.push(sseFrame({ seq: 10, stream_id: 'dstream-1', kind: 'assistant_text_delta', turn_id: 't-tool', delta: 'Found ' }));
 await flush();
+const midToolResponsesText = dumpText(timeline);
+assert.ok(midToolResponsesText.includes('Checking logs...'), 'preamble text preserved in Responses-only default');
+assert.ok(!midToolResponsesText.includes('bash (done)'), 'tool chip hidden by default in Responses-only mode');
+assert.ok(midToolResponsesText.includes('Found '), 'post-tool assistant_text_delta streams live in Responses-only mode');
+
+// Opt in to All activity mode: retained tool chip renders immediately in chronological order without reconnecting.
+activityAllBtn.dispatch('click');
+assert.equal(localStorage.getItem('qm_desk_activity_mode_v1'), 'all', 'All preference persisted');
+assert.equal(timeline.getAttribute('data-activity-mode'), 'all');
 const midToolText = dumpText(timeline);
 assert.ok(midToolText.includes('Checking logs...'), 'preamble text preserved after tool call');
-assert.ok(midToolText.includes('bash (done)'), 'tool chip rendered');
+assert.ok(midToolText.includes('bash (done)'), 'tool chip restored when opting into All mode');
 assert.ok(midToolText.includes('Found '), 'post-tool assistant_text_delta MUST stream live instead of being dropped');
 assert.ok(midToolText.indexOf('Checking logs...') < midToolText.indexOf('bash (done)'), 'preamble before tool');
 assert.ok(midToolText.indexOf('bash (done)') < midToolText.indexOf('Found '), 'tool before post-tool answer');
@@ -1272,14 +1326,16 @@ formatMdBtn.dispatch('click');
 
 liveStream.close();
 
-// --- Assert persisted Raw preference & storage-failure safety on fresh boot ---
-const runBootCheck = async (storageImpl, wantMode) => {
+// --- Assert persisted Raw / All preferences & storage-failure safety on fresh boot ---
+const runBootCheck = async (storageImpl, wantMode, wantActivity) => {
   const bootIds = new Map();
   const bMake = (tag, id) => { const e = new MockEl(tag, id); bootIds.set(id, e); return e; };
   bMake('main', 'qm-shell');
   bMake('div', 'desk-panel');
   const bMdBtn = bMake('button', 'desk-format-md-btn');
   const bRawBtn = bMake('button', 'desk-format-raw-btn');
+  const bRespBtn = bMake('button', 'desk-activity-responses-btn');
+  const bAllBtn = bMake('button', 'desk-activity-all-btn');
   const bTimeline = bMake('div', 'desk-timeline');
   const bDoc = {
     visibilityState: 'visible',
@@ -1313,22 +1369,30 @@ const runBootCheck = async (storageImpl, wantMode) => {
   assert.equal(bTimeline.getAttribute('data-format-mode'), wantMode);
   assert.equal(bMdBtn.getAttribute('aria-pressed'), wantMode === 'markdown' ? 'true' : 'false');
   assert.equal(bRawBtn.getAttribute('aria-pressed'), wantMode === 'raw' ? 'true' : 'false');
+  assert.equal(bTimeline.getAttribute('data-activity-mode'), wantActivity);
+  assert.equal(bRespBtn.getAttribute('aria-pressed'), wantActivity === 'responses' ? 'true' : 'false');
+  assert.equal(bAllBtn.getAttribute('aria-pressed'), wantActivity === 'all' ? 'true' : 'false');
   bRawBtn.dispatch('click');
   assert.equal(bTimeline.getAttribute('data-format-mode'), 'raw');
   bMdBtn.dispatch('click');
   assert.equal(bTimeline.getAttribute('data-format-mode'), 'markdown');
+  bAllBtn.dispatch('click');
+  assert.equal(bTimeline.getAttribute('data-activity-mode'), 'all');
+  bRespBtn.dispatch('click');
+  assert.equal(bTimeline.getAttribute('data-activity-mode'), 'responses');
 };
 
 const rawSavedStorage = new MockStorage();
 rawSavedStorage.setItem('qm_desk_markdown_v1', 'raw');
-await runBootCheck(rawSavedStorage, 'raw');
+rawSavedStorage.setItem('qm_desk_activity_mode_v1', 'all');
+await runBootCheck(rawSavedStorage, 'raw', 'all');
 
 const throwingStorage = {
   getItem() { throw new Error('storage disabled'); },
   setItem() { throw new Error('storage disabled'); },
   removeItem() { throw new Error('storage disabled'); },
 };
-await runBootCheck(throwingStorage, 'markdown');
+await runBootCheck(throwingStorage, 'markdown', 'responses');
 
 process.exit(0);
 `
@@ -1363,6 +1427,18 @@ func TestTapDeskKeybindsUnitSuite(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("web/inbox/keybinds_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTapDeskResponsesOnlyUnitSuite(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "desk_responses_test.mjs"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web/inbox/desk_responses_test.mjs failed: %v\n%s", err, string(out))
 	}
 }
 

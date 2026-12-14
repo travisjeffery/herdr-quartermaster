@@ -7,6 +7,7 @@
   const TAB_KEY = 'qm_inbox_tab_v1';
   const AUTOREFRESH_KEY = 'qm_inbox_autorefresh';
   const MARKDOWN_KEY = 'qm_desk_markdown_v1';
+  const ACTIVITY_MODE_KEY = 'qm_desk_activity_mode_v1';
   const KEYBIND_MODE_KEY = 'qm_desk_keybind_mode_v1';
   const COMPOSER_PLACEHOLDERS = Object.freeze({
     standard: 'Message desk… (Cmd/Ctrl+Enter to send)',
@@ -72,6 +73,12 @@
 
   const loadMarkdownPreference = () => storageGet(window.localStorage, MARKDOWN_KEY) !== 'raw';
 
+  const normalizeActivityMode = (raw) =>
+    typeof raw === 'string' && raw.trim().toLowerCase() === 'all' ? 'all' : 'responses';
+
+  const loadResponsesOnlyPreference = () =>
+    normalizeActivityMode(storageGet(window.localStorage, ACTIVITY_MODE_KEY)) === 'responses';
+
   const loadDraftState = () => {
     const raw = storageGet(window.localStorage, DRAFT_KEY);
     if (!raw) {
@@ -110,6 +117,93 @@
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
+  };
+
+  const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/;
+  const TOOL_CALL_LINE_RE = /^\[tool call: [^\r\n]*\]$/;
+
+  const matchFenceLine = (line) => {
+    const m = FENCE_OPEN_RE.exec(line);
+    if (!m) return null;
+    const fence = m[1];
+    if (fence[0] === '`' && m[2].includes('`')) return null;
+    return { ch: fence[0], len: fence.length };
+  };
+
+  const isClosingFenceLine = (line, ch, minLen) => {
+    const trimmed = line.replace(/^[ ]{0,3}/, '').replace(/[ \t]*$/, '');
+    if (trimmed.length < minLen) return false;
+    for (let i = 0; i < trimmed.length; i += 1) {
+      if (trimmed[i] !== ch) return false;
+    }
+    return true;
+  };
+
+  const stripDaemonToolCallLines = (raw) => {
+    if (typeof raw !== 'string' || !raw.includes('[tool call: ')) return raw || '';
+    const lines = raw.split('\n');
+    const kept = [];
+    let fence = null;
+    let strippedAny = false;
+    for (const rawLine of lines) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (fence) {
+        kept.push(rawLine);
+        if (isClosingFenceLine(line, fence.ch, fence.len)) {
+          fence = null;
+        }
+        continue;
+      }
+      const opened = matchFenceLine(line);
+      if (opened) {
+        fence = opened;
+        kept.push(rawLine);
+        continue;
+      }
+      if (TOOL_CALL_LINE_RE.test(line)) {
+        strippedAny = true;
+        continue;
+      }
+      kept.push(rawLine);
+    }
+    if (!strippedAny) return raw;
+    let start = 0;
+    let end = kept.length;
+    while (start < end && kept[start].replace(/\r$/, '') === '') start += 1;
+    while (end > start && kept[end - 1].replace(/\r$/, '') === '') end -= 1;
+    return kept.slice(start, end).join('\n');
+  };
+
+  const visibleAssistantText = (seg, responsesOnly) => {
+    const raw = typeof seg?.text === 'string' ? seg.text : '';
+    return responsesOnly ? stripDaemonToolCallLines(raw) : raw;
+  };
+
+  const hasVisibleTextSegment = (seg, responsesOnly) => {
+    if (!seg || seg.kind !== 'text' || typeof seg.text !== 'string') return false;
+    if (!responsesOnly) return Boolean(seg.text);
+    return visibleAssistantText(seg, true).trim().length > 0;
+  };
+
+  const isHiddenActivityEvent = (ev) =>
+    Boolean(
+      ev &&
+        (ev.kind === 'assistant_thinking_delta' ||
+          ev.kind === 'tool_start' ||
+          ev.kind === 'tool_update' ||
+          ev.kind === 'tool_end'),
+    );
+
+  const buildWorkingIndicatorBubble = () => {
+    const working = el('div', 'msg-bubble msg-working');
+    working.setAttribute('data-desk-working', 'true');
+    working.setAttribute('role', 'status');
+    working.setAttribute('aria-live', 'polite');
+    const dot = el('span', 'working-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    working.appendChild(dot);
+    working.appendChild(el('span', 'working-label', 'Working…'));
+    return working;
   };
 
   const clearChildren = (node) => {
@@ -454,6 +548,8 @@
       sessionTag: document.getElementById('desk-session-tag'),
       formatMdBtn: document.getElementById('desk-format-md-btn'),
       formatRawBtn: document.getElementById('desk-format-raw-btn'),
+      activityAllBtn: document.getElementById('desk-activity-all-btn'),
+      activityResponsesBtn: document.getElementById('desk-activity-responses-btn'),
       rotateBtn: document.getElementById('desk-rotate-btn'),
       reconnectBtn: document.getElementById('desk-reconnect-btn'),
       banners: document.getElementById('desk-banners'),
@@ -595,8 +691,10 @@
       liveAckedIds: Object.create(null),
       openThinking: Object.create(null),
       renderMarkdown: loadMarkdownPreference(),
+      responsesOnly: loadResponsesOnlyPreference(),
       keybindMode: initialKeybindMode,
       textBubbleRefs: [],
+      renderedTurnIds: Object.create(null),
       sending: false,
       rotating: false,
       abortCtrl: null,
@@ -742,8 +840,24 @@
       }
     };
 
+    const syncActivityControls = () => {
+      const responsesOnly = state.responsesOnly;
+      if (dom.activityAllBtn) {
+        dom.activityAllBtn.classList.toggle('active', !responsesOnly);
+        dom.activityAllBtn.setAttribute('aria-pressed', responsesOnly ? 'false' : 'true');
+      }
+      if (dom.activityResponsesBtn) {
+        dom.activityResponsesBtn.classList.toggle('active', responsesOnly);
+        dom.activityResponsesBtn.setAttribute('aria-pressed', responsesOnly ? 'true' : 'false');
+      }
+      if (dom.timeline) {
+        dom.timeline.setAttribute('data-activity-mode', responsesOnly ? 'responses' : 'all');
+      }
+    };
+
     const syncControls = () => {
       syncFormatControls();
+      syncActivityControls();
       syncKeybindControls();
       const view = computeStatusView(state);
       if (dom.headerDot) dom.headerDot.className = view.dotClass;
@@ -1852,13 +1966,14 @@
     const populateAssistantTextBubble = (bubble, seg) => {
       clearChildren(bubble);
       bubble.textContent = '';
+      const text = visibleAssistantText(seg, state.responsesOnly);
       const md = window.qmDeskMarkdown;
       if (state.renderMarkdown && md && typeof md.renderMarkdown === 'function') {
         bubble.className = seg.error ? 'msg-bubble err md-body' : 'msg-bubble md-body';
-        md.renderMarkdown(document, bubble, seg.text);
+        md.renderMarkdown(document, bubble, text);
       } else {
         bubble.className = seg.error ? 'msg-bubble err msg-raw' : 'msg-bubble msg-raw';
-        bubble.textContent = seg.text;
+        bubble.textContent = text;
       }
     };
 
@@ -1894,6 +2009,76 @@
       rerenderAssistantTextBubbles();
     };
 
+    const setResponsesOnlyMode = (enabled) => {
+      const next = Boolean(enabled);
+      if (state.responsesOnly === next) return;
+      state.responsesOnly = next;
+      storageSet(window.localStorage, ACTIVITY_MODE_KEY, next ? 'responses' : 'all');
+      syncActivityControls();
+      renderTimeline();
+    };
+
+    const renderAssistantTurn = (item) => {
+      const responsesOnly = state.responsesOnly;
+      const wrap = el('div', 'msg msg-assistant');
+      if (item.turnId) wrap.setAttribute('data-turn-id', item.turnId);
+      let renderedContent = false;
+      for (const seg of item.segments) {
+        if (seg.kind === 'thinking') {
+          if (responsesOnly) continue;
+          renderedContent = true;
+          const details = el('details', 'msg-thinking');
+          if (state.openThinking[seg.id]) details.open = true;
+          details.addEventListener('toggle', () => {
+            state.openThinking[seg.id] = details.open;
+          });
+          details.appendChild(el('summary', '', seg.streaming ? 'Thinking…' : 'Thinking'));
+          details.appendChild(el('pre', '', seg.text));
+          wrap.appendChild(details);
+        } else if (seg.kind === 'tool') {
+          if (responsesOnly) continue;
+          renderedContent = true;
+          const tool = seg.tool;
+          const chip = el('div', 'tool-chip');
+          let dotCls = 'tool-dot';
+          let suffix = ' (running…)';
+          if (tool.done) {
+            dotCls = tool.error ? 'tool-dot err' : 'tool-dot ok';
+            suffix = tool.error ? ' (error)' : ' (done)';
+          }
+          chip.appendChild(el('span', dotCls));
+          const body = el('div', 'tool-body');
+          body.appendChild(el('div', 'tool-name', `${tool.name}${suffix}`));
+          if (tool.summary) body.appendChild(el('div', 'tool-summary', tool.summary));
+          chip.appendChild(body);
+          const toolsBox = el('div', 'msg-tools');
+          toolsBox.appendChild(chip);
+          wrap.appendChild(toolsBox);
+        } else if (hasVisibleTextSegment(seg, responsesOnly)) {
+          renderedContent = true;
+          const bubble = el('div', 'msg-bubble');
+          populateAssistantTextBubble(bubble, seg);
+          state.textBubbleRefs.push({ node: bubble, seg });
+          wrap.appendChild(bubble);
+        }
+      }
+      if (!renderedContent) {
+        if (item.streaming) {
+          wrap.appendChild(
+            responsesOnly ? buildWorkingIndicatorBubble() : el('div', 'msg-bubble', '…'),
+          );
+        } else if (responsesOnly) {
+          return null;
+        }
+      }
+      const meta = el('div', 'msg-meta');
+      if (item.streaming) meta.appendChild(el('span', 'tag med', 'streaming'));
+      if (item.model) meta.appendChild(el('span', '', item.model));
+      if (item.at) meta.appendChild(el('span', '', formatShortTime(item.at)));
+      if (meta.childNodes.length > 0) wrap.appendChild(meta);
+      return wrap;
+    };
+
     const renderTimelineItem = (item) => {
       if (item.type === 'user') {
         const wrap = el('div', 'msg msg-user');
@@ -1909,54 +2094,7 @@
       }
 
       if (item.type === 'assistant') {
-        const wrap = el('div', 'msg msg-assistant');
-        let renderedContent = false;
-        for (const seg of item.segments) {
-          if (seg.kind === 'thinking') {
-            renderedContent = true;
-            const details = el('details', 'msg-thinking');
-            if (state.openThinking[seg.id]) details.open = true;
-            details.addEventListener('toggle', () => {
-              state.openThinking[seg.id] = details.open;
-            });
-            details.appendChild(el('summary', '', seg.streaming ? 'Thinking…' : 'Thinking'));
-            details.appendChild(el('pre', '', seg.text));
-            wrap.appendChild(details);
-          } else if (seg.kind === 'tool') {
-            renderedContent = true;
-            const tool = seg.tool;
-            const chip = el('div', 'tool-chip');
-            let dotCls = 'tool-dot';
-            let suffix = ' (running…)';
-            if (tool.done) {
-              dotCls = tool.error ? 'tool-dot err' : 'tool-dot ok';
-              suffix = tool.error ? ' (error)' : ' (done)';
-            }
-            chip.appendChild(el('span', dotCls));
-            const body = el('div', 'tool-body');
-            body.appendChild(el('div', 'tool-name', `${tool.name}${suffix}`));
-            if (tool.summary) body.appendChild(el('div', 'tool-summary', tool.summary));
-            chip.appendChild(body);
-            const toolsBox = el('div', 'msg-tools');
-            toolsBox.appendChild(chip);
-            wrap.appendChild(toolsBox);
-          } else if (seg.kind === 'text' && seg.text) {
-            renderedContent = true;
-            const bubble = el('div', 'msg-bubble');
-            populateAssistantTextBubble(bubble, seg);
-            state.textBubbleRefs.push({ node: bubble, seg });
-            wrap.appendChild(bubble);
-          }
-        }
-        if (!renderedContent && item.streaming) {
-          wrap.appendChild(el('div', 'msg-bubble', '…'));
-        }
-        const meta = el('div', 'msg-meta');
-        if (item.streaming) meta.appendChild(el('span', 'tag med', 'streaming'));
-        if (item.model) meta.appendChild(el('span', '', item.model));
-        if (item.at) meta.appendChild(el('span', '', formatShortTime(item.at)));
-        if (meta.childNodes.length > 0) wrap.appendChild(meta);
-        return wrap;
+        return renderAssistantTurn(item);
       }
 
       if (item.type === 'rotated') {
@@ -1990,6 +2128,7 @@
       const prevScrollTop = dom.timeline.scrollTop;
       state.suppressScrollSync = true;
       state.textBubbleRefs = [];
+      state.renderedTurnIds = Object.create(null);
       clearChildren(dom.timeline);
 
       if (state.items.length === 0) {
@@ -2001,16 +2140,39 @@
         return;
       }
 
+      let renderedCount = 0;
       for (const item of state.items) {
-        dom.timeline.appendChild(renderTimelineItem(item));
+        const node = renderTimelineItem(item);
+        if (node) {
+          dom.timeline.appendChild(node);
+          renderedCount += 1;
+          if (item.type === 'assistant' && item.turnId) {
+            state.renderedTurnIds[item.turnId] = true;
+          }
+        }
+      }
+
+      if (renderedCount === 0) {
+        const hiddenMsg = state.responsesOnly
+          ? 'No assistant responses yet — thinking and tool activity hidden. Switch to All to view.'
+          : state.alive
+            ? 'Connected to the supervised desk daemon. Send a message below to start a turn.'
+            : 'No desk chat history yet.';
+        dom.timeline.appendChild(el('div', 'desk-empty', hiddenMsg));
       }
 
       if (shouldStick) {
         scrollToBottom();
       } else {
         const maxScroll = Math.max(0, dom.timeline.scrollHeight - dom.timeline.clientHeight);
-        dom.timeline.scrollTop = Math.min(prevScrollTop, maxScroll);
-        dom.jumpBtn?.classList.remove('hidden');
+        const clamped = Math.min(prevScrollTop, maxScroll);
+        dom.timeline.scrollTop = clamped;
+        if (dom.timeline.scrollHeight - clamped - dom.timeline.clientHeight < 60) {
+          state.stickToBottom = true;
+          dom.jumpBtn?.classList.add('hidden');
+        } else {
+          dom.jumpBtn?.classList.remove('hidden');
+        }
       }
       state.suppressScrollSync = false;
     };
@@ -2109,8 +2271,21 @@
           if (frameId && parsed && !parsed.stream_id && frameId.includes(':')) {
             state.cursor = frameId;
           }
+          const prevSessionId = state.sessionId;
+          const turnKey = typeof parsed?.turn_id === 'string' ? parsed.turn_id : '';
+          const existingTurn = turnKey ? state.turnsById[turnKey] : null;
+          const skipTimelineRebuild =
+            state.responsesOnly &&
+            isHiddenActivityEvent(parsed) &&
+            Boolean(existingTurn) &&
+            Boolean(state.renderedTurnIds[turnKey]) &&
+            (!parsed.model || parsed.model === existingTurn.model);
           applyEvent(parsed, false);
-          renderAll();
+          if (skipTimelineRebuild) {
+            if (state.sessionId !== prevSessionId) syncControls();
+          } else {
+            renderAll();
+          }
         } catch {
           // Ignore malformed event payloads.
         }
@@ -2577,6 +2752,8 @@
     });
     dom.formatMdBtn?.addEventListener('click', () => setMarkdownMode(true));
     dom.formatRawBtn?.addEventListener('click', () => setMarkdownMode(false));
+    dom.activityAllBtn?.addEventListener('click', () => setResponsesOnlyMode(false));
+    dom.activityResponsesBtn?.addEventListener('click', () => setResponsesOnlyMode(true));
     dom.keybindStdBtn?.addEventListener('click', () => setKeybindMode('standard'));
     dom.keybindEmacsBtn?.addEventListener('click', () => setKeybindMode('emacs'));
     dom.keybindVimBtn?.addEventListener('click', () => setKeybindMode('vim'));
