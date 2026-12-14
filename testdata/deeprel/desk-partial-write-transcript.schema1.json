@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "steps": [
+    {
+      "op": "desk_init"
+    },
+    {
+      "op": "desk_start"
+    },
+    {
+      "op": "desk_stop"
+    },
+    {
+      "op": "fault",
+      "kind": "partial_write",
+      "path": "qm-state/desk/daemon/events.jsonl",
+      "bytes": 48
+    },
+    {
+      "op": "desk_start"
+    },
+    {
+      "op": "desk_check_transcript"
+    }
+  ]
+}

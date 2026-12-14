@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "steps": [
+    {
+      "op": "desk_init"
+    },
+    {
+      "op": "desk_start"
+    },
+    {
+      "op": "desk_submit",
+      "key": "web-kill-1",
+      "value": "HOLD_TURN mid-flight task"
+    },
+    {
+      "op": "fault",
+      "kind": "sigkill",
+      "at": "kill_desk_daemon"
+    },
+    {
+      "op": "desk_kill",
+      "args": {
+        "verify_offline": "1"
+      }
+    },
+    {
+      "op": "desk_start"
+    },
+    {
+      "op": "desk_reconcile",
+      "key": "web-kill-1",
+      "value": "verified_handled"
+    }
+  ]
+}
