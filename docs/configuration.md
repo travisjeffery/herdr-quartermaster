@@ -72,6 +72,12 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # [delegated]             # optional delegated-mode overrides (coordinator_mode = "delegated")
 # desk_effort = "medium"  # optional desk-session effort override (alias: desk_thinking; "inherit" clears coordinator effort)
 
+# [desk]                  # optional supervised background desk daemon & attach client settings (docs/desk-daemon.md)
+# daemon = false          # true: bare `quartermaster desk` attaches to the background desk daemon
+# context_headroom_tokens = 0
+# inbox_socket = false    # true: serve desk-inbox.sock when no in-process desk TUI owns it
+# keybinds = "emacs"      # desk attach composer keybind mode: "emacs" (default), "vim", or "default"
+
 # [roles.reviewer]        # configurable worker roles (docs/roles.md); built-in presets: implementer, reviewer, investigator, rollout, autoresearch
 # worktree = false        # default true for implementer/autoresearch/custom, false for built-in reviewer/investigator/rollout
 # agent = "pi"            # optional agent kind override (claude|codex|muse|pi|agy|auto)

@@ -374,7 +374,8 @@ type deskAttachModel struct {
 	handoffRefs     []DeskHandoffRef
 	handoffOverflow int
 
-	draft deskAttachDraft
+	draft  deskAttachDraft
+	editor deskAttachEditorState
 
 	showThinking  bool
 	stickToBottom bool
@@ -382,6 +383,7 @@ type deskAttachModel struct {
 	lastTotalRows int
 	lastViewRows  int
 	inPaste       bool
+	lastPasteCR   bool
 	confirmDetach bool
 	quit          bool
 
@@ -392,6 +394,10 @@ type deskAttachModel struct {
 }
 
 func newDeskAttachModel(clientID string, showThinking bool) *deskAttachModel {
+	return newDeskAttachModelWithKeybinds(clientID, showThinking, deskAttachKeybindEmacs)
+}
+
+func newDeskAttachModelWithKeybinds(clientID string, showThinking bool, mode deskAttachKeybindMode) *deskAttachModel {
 	if strings.TrimSpace(clientID) == "" {
 		clientID = newDeskAttachID("tty")
 	}
@@ -404,6 +410,7 @@ func newDeskAttachModel(clientID string, showThinking bool) *deskAttachModel {
 		inputsByID:    map[string]*deskAttachItem{},
 		turnsByID:     map[string]*deskAttachItem{},
 		ackedIDs:      map[string]bool{},
+		editor:        newDeskAttachEditorState(mode),
 		showThinking:  showThinking,
 		stickToBottom: true,
 	}
@@ -1119,7 +1126,7 @@ func (m *deskAttachModel) ApplySubmitResult(inputID, text string, rec DeskInputR
 
 	m.ensureUserItem(rec.InputID, rec.ClientID, rec.Text, rec.AdmittedAt, rec.State, rec.Error, false, false)
 	if m.draft.InputID == inputID && m.draft.Text == m.draft.AttemptedRaw && m.draft.AttemptedText == text {
-		m.draft.Clear()
+		m.clearDraft()
 	}
 	if deduped {
 		m.setStatus("Already admitted (idempotent retry deduped: "+shortDisplayID(rec.InputID)+")", "ok")
@@ -1336,7 +1343,7 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 
 	switch cmd {
 	case "/detach", "/quit", "/exit":
-		m.draft.Clear()
+		m.clearDraft()
 		m.quit = true
 		m.setStatus("Detaching (background desk daemon stays running).", "")
 		return deskAttachAction{}
@@ -1359,7 +1366,7 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		if reason == "" {
 			reason = "manual"
 		}
-		m.draft.Clear()
+		m.clearDraft()
 		m.rotateRequested = true
 		m.setStatus("Requesting settled context rotation…", "warn")
 		return deskAttachAction{
@@ -1370,7 +1377,7 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		}
 
 	case "/reconcile":
-		m.draft.Clear()
+		m.clearDraft()
 		if len(args) == 0 {
 			m.setStatus("Checking uncertain inputs…", "")
 			return deskAttachAction{Kind: deskAttachActionListUncertain}
@@ -1383,6 +1390,7 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 			for _, rec := range m.uncertain {
 				if rec.InputID == args[1] {
 					m.draft.SetFresh(rec.Text, m.newID)
+					m.editor.resetAfterDraftClear()
 					m.setStatus("Copied uncertain prompt into draft with a new input_id (review before sending).", "ok")
 					return deskAttachAction{}
 				}
@@ -1404,7 +1412,7 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		}
 
 	case "/ack":
-		m.draft.Clear()
+		m.clearDraft()
 		if len(args) == 0 {
 			if len(m.handoffRefs) == 0 {
 				m.appendLocalNotice("No pending handoff references to acknowledge. Usage: /ack <id>...", false)
@@ -1423,12 +1431,12 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		return deskAttachAction{Kind: deskAttachActionAck, IDs: args}
 
 	case "/status":
-		m.draft.Clear()
+		m.clearDraft()
 		m.setStatus("Checking desk daemon status…", "")
 		return deskAttachAction{Kind: deskAttachActionStatus}
 
 	case "/thinking":
-		m.draft.Clear()
+		m.clearDraft()
 		m.showThinking = !m.showThinking
 		if m.showThinking {
 			m.setStatus("Thinking deltas expanded.", "")
@@ -1437,19 +1445,23 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		}
 		return deskAttachAction{}
 
+	case "/keybinds":
+		m.clearDraft()
+		return m.execKeybindsSlash(args)
+
 	case "/resync", "/reconnect":
-		m.draft.Clear()
+		m.clearDraft()
 		m.setStatus("Resyncing snapshot and live stream…", "warn")
 		return deskAttachAction{Kind: deskAttachActionResync}
 
 	case "/latest", "/bottom":
-		m.draft.Clear()
+		m.clearDraft()
 		m.stickToBottom = true
 		m.setStatus("Following live stream.", "")
 		return deskAttachAction{}
 
 	case "/help", "/?":
-		m.draft.Clear()
+		m.clearDraft()
 		m.appendLocalNotice(deskAttachHelpText, false)
 		m.stickToBottom = true
 		m.setStatus("Showing client commands.", "")
@@ -1459,24 +1471,53 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 	// It never answers operator prompts/approvals, bypasses decision cards, or
 	// stops the background desk daemon.
 	case "/answer", "/approve", "/grant", "/confirm", "/deny", "/reject":
-		m.draft.Clear()
+		m.clearDraft()
 		msg := "Chat client only: decisions and approvals cannot be answered here; use `quartermaster board` or `quartermaster answer`."
 		m.appendLocalNotice(msg, true)
 		m.setStatus(msg, "err")
 		return deskAttachAction{}
 
 	case "/stop":
-		m.draft.Clear()
+		m.clearDraft()
 		msg := "Attach never stops the daemon. Use `/detach` to leave it running, or `quartermaster desk daemon stop` outside attach."
 		m.appendLocalNotice(msg, true)
 		m.setStatus(msg, "err")
 		return deskAttachAction{}
 
 	default:
-		m.draft.Clear()
+		m.clearDraft()
 		m.setStatus(fmt.Sprintf("Unknown command %q. Type /help for commands (prefix with '//' to send literal '/').", cmd), "warn")
 		return deskAttachAction{}
 	}
+}
+
+func (m *deskAttachModel) execKeybindsSlash(args []string) deskAttachAction {
+	if len(args) == 0 {
+		cur := string(m.KeybindMode())
+		detail := fmt.Sprintf("Active keybinds: %s (available: default, emacs, vim). Use `/keybinds <default|emacs|vim>` to switch.", cur)
+		m.appendLocalNotice(detail, false)
+		m.setStatus(fmt.Sprintf("Keybinds: %s (usage: /keybinds default|emacs|vim)", cur), "")
+		return deskAttachAction{}
+	}
+	if len(args) != 1 {
+		m.setStatus("Usage: /keybinds [default|emacs|vim]", "warn")
+		return deskAttachAction{}
+	}
+	mode, err := parseDeskKeybindsMode(args[0])
+	if err != nil {
+		m.setStatus(err.Error(), "err")
+		return deskAttachAction{}
+	}
+	m.SetKeybindMode(mode)
+	switch mode {
+	case deskAttachKeybindVim:
+		m.setStatus("Keybinds set to vim (INSERT — Esc for NORMAL; /detach or Ctrl-C when idle to detach).", "ok")
+	case deskAttachKeybindDefault:
+		m.setStatus("Keybinds set to default (standard line editing).", "ok")
+	default:
+		m.setStatus("Keybinds set to emacs.", "ok")
+	}
+	return deskAttachAction{}
 }
 
 const deskAttachHelpText = `Client commands (chat client only — decisions stay in quartermaster board / answer):
@@ -1485,10 +1526,11 @@ const deskAttachHelpText = `Client commands (chat client only — decisions stay
   /ack [<id>...]                    acknowledge relayed delegation results or manual desk notices
   /status                           fetch live daemon status
   /thinking                         toggle expanded vs collapsed muted thinking deltas (Ctrl-T)
+  /keybinds [default|emacs|vim]     show or switch composer keybind mode (default, emacs, vim)
   /resync                           reload snapshot and reconnect live stream (Ctrl-R)
   /detach                           detach cleanly while leaving the background desk daemon running
   //<text>                          send literal text starting with '/'
-Shortcuts: Enter send · Alt+Enter/Ctrl-J newline · PgUp/PgDn scroll · Ctrl-G live tail · Ctrl-C/Esc detach when idle`
+Shortcuts: Enter send · Alt+Enter/Ctrl-J newline · PgUp/PgDn scroll · Ctrl-G live tail · Ctrl-C detach (Esc also detaches when idle outside vim)`
 
 func parseReconcileSlashArgs(args []string) (inputID, decision, note string, err error) {
 	if len(args) == 0 {
