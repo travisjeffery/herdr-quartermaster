@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -50,6 +51,10 @@ func TestMain(m *testing.M) {
 	// by default MagicDNS is unavailable, so links fall back to the faked
 	// tailnet address. Tests of the name set their own.
 	tapOwnDNSName = func() (string, error) { return "", errors.New("MagicDNS is not faked in this test") }
+	tapOwnCertDomains = func() ([]string, error) { return nil, errors.New("Tailscale CertDomains not faked in this test") }
+	tapFetchTailscaleCert = func(context.Context, string) ([]byte, []byte, error) {
+		return nil, nil, errors.New("Tailscale cert fetch not faked in this test")
+	}
 	if u := os.Getenv("QM_TEST_USERNAME"); u != "" {
 		currentUsername = func() (string, error) { return u, nil }
 	}

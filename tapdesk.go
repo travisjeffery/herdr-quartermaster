@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -69,15 +71,27 @@ func (s *tapServer) checkDeskPolicy(ident tapIdentity) (string, bool) {
 		s.logf("tap: load [tap] policy: %v", err)
 		return "approval taps policy unavailable", false
 	}
-	if !tapCfg.Enabled || len(tapCfg.Devices) == 0 {
+	if !tapCfg.Enabled {
 		return "approval taps are disabled", false
-	}
-	if !tapDeviceAllowed(tapCfg.Devices, ident.Device) {
-		return fmt.Sprintf("device %s is not allowed to tap", sanitizeDesktopLine(ident.Device, 64)), false
 	}
 	if err := s.checkTapSecret(); err != nil {
 		s.logf("tap: secret check failed: %v", err)
 		return "tap secret is unavailable or revoked", false
+	}
+	if ident.SelfHost {
+		if !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled {
+			return "self-host WebAuthn passkey mode is disabled", false
+		}
+		if !s.isSelfHostSessionActive(ident.SessionID, ident.PasskeyID, s.now()) {
+			return "passkey session has expired, been locked, or been revoked", false
+		}
+		return "", true
+	}
+	if len(tapCfg.Devices) == 0 {
+		return "approval taps are disabled", false
+	}
+	if !tapDeviceAllowed(tapCfg.Devices, ident.Device) {
+		return fmt.Sprintf("device %s is not allowed to tap", sanitizeDesktopLine(ident.Device, 64)), false
 	}
 	if host, isWorker := s.deskWorkerHost(ident); isWorker {
 		return fmt.Sprintf("device %s is worker host %q's tailnet node and is not allowed", sanitizeDesktopLine(ident.Device, 64), host), false
@@ -85,22 +99,110 @@ func (s *tapServer) checkDeskPolicy(ident tapIdentity) (string, bool) {
 	return "", true
 }
 
-// authenticateDesk layers live policy/secret revocation and defense-in-depth
-// runtime worker-host refusal directly on top of s.authenticate(r).
+func (s *tapServer) recheckLiveTapIdentity(ident tapIdentity) (string, bool) {
+	if ident.SelfHost {
+		return s.checkDeskPolicy(ident)
+	}
+	return s.recheckLiveTapDevice(ident.Device)
+}
+
+func (s *tapServer) authenticateDeskSelfHost(r *http.Request, peerIP net.IP, tapCfg TapConfig) (ident tapIdentity, reason string, authRequired bool, selfDevice string, handled bool) {
+	if !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
+		return tapIdentity{}, "", false, "", false
+	}
+	self, isSelf, selfReason, err := s.isPeerSelfHost(peerIP)
+	if err != nil {
+		return tapIdentity{}, selfReason, false, "", true
+	}
+	if !isSelf {
+		return tapIdentity{}, "", false, "", false
+	}
+	activePasskeys, _, perr := loadActiveTapPasskeys()
+	if perr != nil {
+		s.logf("tap: load passkeys failed: %v", perr)
+		return tapIdentity{}, "requests from the host machine itself are not allowed", false, "", true
+	}
+	if len(activePasskeys) == 0 {
+		return tapIdentity{}, "requests from the host machine itself are not allowed", false, "", true
+	}
+	sess, pk, valid := s.validateSelfHostSession(r, activePasskeys, s.now())
+	if !valid {
+		return tapIdentity{}, errSelfHostWebAuthnRequired.Error(), true, self.Device, true
+	}
+	return tapIdentity{
+		Device:       self.Device,
+		NodeID:       self.NodeID,
+		NodeName:     self.NodeName,
+		NodeKey:      self.NodeKey,
+		SelfHost:     true,
+		SessionID:    sess.ID,
+		PasskeyID:    pk.ID,
+		PasskeyLabel: pk.Label,
+	}, "", false, self.Device, true
+}
+
+func (s *tapServer) authenticateDeskWithStatus(r *http.Request) (ident tapIdentity, reason string, authRequired bool, selfDevice string, ok bool) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	peerIP := net.ParseIP(host)
+	if err != nil || !isTailnetIP(peerIP) {
+		return tapIdentity{}, "the tap did not come over the tailnet", false, "", false
+	}
+	tapCfg, gateReason, gateOK := s.liveTapGate()
+	if !gateOK {
+		return tapIdentity{}, gateReason, false, "", false
+	}
+	if selfIdent, selfReason, needAuth, selfDev, handled := s.authenticateDeskSelfHost(r, peerIP, tapCfg); handled {
+		if selfReason != "" {
+			return tapIdentity{}, selfReason, needAuth, selfDev, false
+		}
+		return selfIdent, "", false, selfDev, true
+	}
+	if len(tapCfg.Devices) == 0 {
+		// Fail closed with exact self-host error when peer is self-host.
+		if _, selfReason, okSelf := s.checkSelfHostIP(peerIP); !okSelf {
+			return tapIdentity{}, selfReason, false, "", false
+		}
+		return tapIdentity{}, "approval taps are disabled", false, "", false
+	}
+	ident, peerReason, peerOK := s.authenticatePeer(r, tapCfg.Devices, true, false)
+	if !peerOK {
+		return tapIdentity{}, peerReason, false, "", false
+	}
+	if policyReason, policyOK := s.checkDeskPolicy(ident); !policyOK {
+		return tapIdentity{}, policyReason, false, "", false
+	}
+	return ident, "", false, "", true
+}
+
+// authenticateDesk layers live policy/secret revocation, defense-in-depth
+// runtime worker-host refusal, and opt-in self-host WebAuthn passkey session
+// verification on top of the Tailnet identity boundary.
 func (s *tapServer) authenticateDesk(r *http.Request) (tapIdentity, string, bool) {
-	ident, reason, ok := s.authenticate(r)
-	if !ok {
-		return tapIdentity{}, reason, false
-	}
-	if reason, ok := s.checkDeskPolicy(ident); !ok {
-		return tapIdentity{}, reason, false
-	}
-	return ident, "", true
+	ident, reason, _, _, ok := s.authenticateDeskWithStatus(r)
+	return ident, reason, ok
 }
 
 func (s *tapServer) requireDeskAuth(w http.ResponseWriter, r *http.Request, jsonResp bool) (tapIdentity, bool) {
-	ident, reason, ok := s.authenticateDesk(r)
+	ident, reason, authRequired, selfDevice, ok := s.authenticateDeskWithStatus(r)
 	if !ok {
+		if authRequired {
+			if jsonResp {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(struct {
+					Error        string `json:"error"`
+					AuthRequired bool   `json:"auth_required"`
+				}{Error: reason, AuthRequired: true})
+				return tapIdentity{}, false
+			}
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				s.renderWebAuthnUnlockPage(w, r, selfDevice)
+				return tapIdentity{}, false
+			}
+			s.refuse(w, http.StatusUnauthorized, "", reason+" (nothing was spent)")
+			return tapIdentity{}, false
+		}
 		if jsonResp {
 			s.refuseJSON(w, http.StatusForbidden, "", reason)
 		} else {

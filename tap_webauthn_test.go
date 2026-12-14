@@ -1,0 +1,1387 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"html"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const (
+	testWebAuthnSelfIP   = "100.78.70.17"
+	testWebAuthnSelfAddr = testWebAuthnSelfIP + ":54321"
+	testWebAuthnOrigin   = "https://" + tapTestDNSName + ":8642"
+)
+
+// virtualAuthenticator simulates a W3C WebAuthn authenticator (Bitwarden
+// passkey, YubiKey, or platform authenticator) for ES256, EdDSA, and RS256.
+type virtualAuthenticator struct {
+	alg       int64
+	credID    []byte
+	ecPriv    *ecdsa.PrivateKey
+	edPriv    ed25519.PrivateKey
+	edPub     ed25519.PublicKey
+	rsaPriv   *rsa.PrivateKey
+	cosePub   []byte
+	signCount uint32
+}
+
+func newVirtualAuthenticator(t *testing.T, alg int64) *virtualAuthenticator {
+	t.Helper()
+	credID := make([]byte, 24)
+	if _, err := rand.Read(credID); err != nil {
+		t.Fatal(err)
+	}
+	va := &virtualAuthenticator{alg: alg, credID: credID}
+	switch alg {
+	case coseAlgES256:
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		va.ecPriv = priv
+		va.cosePub = testCOSEKeyES256(t, &priv.PublicKey)
+	case coseAlgEdDSA:
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		va.edPub = pub
+		va.edPriv = priv
+		va.cosePub = testCOSEKeyEd25519(t, pub)
+	case coseAlgRS256:
+		priv, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		va.rsaPriv = priv
+		va.cosePub = testCOSEKeyRS256(t, &priv.PublicKey)
+	default:
+		t.Fatalf("unsupported test alg %d", alg)
+	}
+	return va
+}
+
+func (va *virtualAuthenticator) credIDB64() string {
+	return base64.RawURLEncoding.EncodeToString(va.credID)
+}
+
+func (va *virtualAuthenticator) makeAttestation(t *testing.T, challengeB64, rpID, origin string, flags byte, signCount uint32) webAuthnAttestationPayload {
+	t.Helper()
+	cdBytes, err := json.Marshal(map[string]any{
+		"type":        "webauthn.create",
+		"challenge":   challengeB64,
+		"origin":      origin,
+		"crossOrigin": false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpHash := sha256.Sum256([]byte(rpID))
+	var ad bytes.Buffer
+	ad.Write(rpHash[:])
+	ad.WriteByte(flags | webAuthnFlagAT)
+	_ = binary.Write(&ad, binary.BigEndian, signCount)
+	ad.Write(make([]byte, 16))
+	_ = binary.Write(&ad, binary.BigEndian, uint16(len(va.credID)))
+	ad.Write(va.credID)
+	ad.Write(va.cosePub)
+
+	attObj := testCBOREncode(t, cborMap{
+		{Key: "fmt", Value: "none"},
+		{Key: "authData", Value: ad.Bytes()},
+		{Key: "attStmt", Value: cborMap{}},
+	})
+	id := va.credIDB64()
+	var p webAuthnAttestationPayload
+	p.ID = id
+	p.RawID = id
+	p.Type = "public-key"
+	p.Response.AttestationObject = base64.RawURLEncoding.EncodeToString(attObj)
+	p.Response.ClientDataJSON = base64.RawURLEncoding.EncodeToString(cdBytes)
+	return p
+}
+
+type testAssertOpts struct {
+	typeStr     string
+	rpID        string
+	origin      string
+	flags       byte
+	signCount   uint32
+	crossOrigin bool
+	corruptSig  bool
+}
+
+func (va *virtualAuthenticator) makeAssertion(t *testing.T, challengeB64 string, opts testAssertOpts) webAuthnAssertionPayload {
+	t.Helper()
+	if opts.typeStr == "" {
+		opts.typeStr = "webauthn.get"
+	}
+	if opts.rpID == "" {
+		opts.rpID = tapTestDNSName
+	}
+	if opts.origin == "" {
+		opts.origin = testWebAuthnOrigin
+	}
+	cdBytes, err := json.Marshal(map[string]any{
+		"type":        opts.typeStr,
+		"challenge":   challengeB64,
+		"origin":      opts.origin,
+		"crossOrigin": opts.crossOrigin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpHash := sha256.Sum256([]byte(opts.rpID))
+	var ad bytes.Buffer
+	ad.Write(rpHash[:])
+	ad.WriteByte(opts.flags)
+	_ = binary.Write(&ad, binary.BigEndian, opts.signCount)
+	adBytes := ad.Bytes()
+
+	clientHash := sha256.Sum256(cdBytes)
+	signed := append(append([]byte{}, adBytes...), clientHash[:]...)
+
+	var sig []byte
+	switch va.alg {
+	case coseAlgES256:
+		d := sha256.Sum256(signed)
+		sig, err = ecdsa.SignASN1(rand.Reader, va.ecPriv, d[:])
+	case coseAlgEdDSA:
+		sig = ed25519.Sign(va.edPriv, signed)
+	case coseAlgRS256:
+		d := sha256.Sum256(signed)
+		sig, err = rsa.SignPKCS1v15(rand.Reader, va.rsaPriv, crypto.SHA256, d[:])
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.corruptSig {
+		sig[len(sig)-1] ^= 0x55
+	}
+	id := va.credIDB64()
+	var p webAuthnAssertionPayload
+	p.ID = id
+	p.RawID = id
+	p.Type = "public-key"
+	p.Response.AuthenticatorData = base64.RawURLEncoding.EncodeToString(adBytes)
+	p.Response.ClientDataJSON = base64.RawURLEncoding.EncodeToString(cdBytes)
+	p.Response.Signature = base64.RawURLEncoding.EncodeToString(sig)
+	return p
+}
+
+func newTestWebAuthnServer(t *testing.T, tapCfg TapConfig, env promptEnv, inbox *tapInboxEnv) (*tapServer, *atomic.Int64) {
+	t.Helper()
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", t.TempDir())
+	cfg := defaultConfig()
+	cfg.Tap = tapCfg
+	if env.cfg.Operator == "" {
+		env.cfg = cfg
+	}
+	if inbox == nil {
+		inbox = &tapInboxEnv{
+			active:          func() ([]Bead, error) { return nil, nil },
+			agents:          func() ([]Agent, error) { return nil, nil },
+			loadState:       func() TickerState { return TickerState{} },
+			loadSnooze:      func() SnoozeState { return SnoozeState{} },
+			listDelegations: func() ([]Delegation, error) { return nil, nil },
+		}
+	}
+	s, err := newTapServerWithConfig(cfg, env, inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curNow atomic.Int64
+	curNow.Store(time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC).Unix())
+	s.now = func() time.Time { return time.Unix(curNow.Load(), 0).UTC() }
+	s.boundIP = net.ParseIP(testWebAuthnSelfIP)
+	s.tlsEnabled = tapCfg.TLS
+	s.tlsDomain = tapTestDNSName
+	if tapCfg.TLS {
+		s.base = testWebAuthnOrigin
+	} else {
+		s.base = tapGuardName
+	}
+	s.selfIdentity = func() (tapSelfIdentity, error) {
+		return tapSelfIdentity{
+			IPs:      []net.IP{net.ParseIP(testWebAuthnSelfIP)},
+			Device:   "workstation",
+			HostName: "workstation",
+			NodeName: tapTestDNSName,
+			NodeID:   "n-self-1",
+			NodeKey:  "nodekey:self-1",
+		}, nil
+	}
+	s.whois = func(ip string) (tapIdentity, error) {
+		if ip == testWebAuthnSelfIP {
+			return tapIdentity{Device: "workstation", NodeName: tapTestDNSName, NodeID: "n-self-1", NodeKey: "nodekey:self-1"}, nil
+		}
+		if ip == "100.64.0.2" {
+			return tapIdentity{Device: "iphone181", User: "op@example.com", NodeID: "n-phone-1", NodeName: "iphone181.example-tailnet.ts.net", NodeKey: "nodekey:phone-1"}, nil
+		}
+		return tapIdentity{Device: "stranger", NodeID: "n-other", NodeName: "stranger.example-tailnet.ts.net"}, nil
+	}
+	return s, &curNow
+}
+
+func doWebAuthnReq(s *tapServer, method, rawURL string, body io.Reader, h http.Header, remoteAddr string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, rawURL, body)
+	if strings.HasPrefix(rawURL, "https://") {
+		req.TLS = &tls.ConnectionState{Version: tls.VersionTLS13}
+	}
+	for k, vs := range h {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	for _, c := range cookies {
+		if c != nil {
+			req.AddCookie(c)
+		}
+	}
+	req.RemoteAddr = remoteAddr
+	rec := httptest.NewRecorder()
+	s.handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func selfHostSameOriginHeaders() http.Header {
+	return http.Header{
+		"Origin":         {testWebAuthnOrigin},
+		"Sec-Fetch-Site": {"same-origin"},
+		"Sec-Fetch-Dest": {"empty"},
+	}
+}
+
+func enrollPasskeyViaHTTP(t *testing.T, s *tapServer, va *virtualAuthenticator, label string) string {
+	t.Helper()
+	_, rawCode, err := startTapEnrollCeremony(label, "TJ", 5*time.Minute, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	optBody, _ := json.Marshal(map[string]string{"code": rawCode})
+	optRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/enroll/options", bytes.NewReader(optBody), selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+	if optRec.Code != http.StatusOK {
+		t.Fatalf("POST /desk/auth/enroll/options = %d %s", optRec.Code, optRec.Body.String())
+	}
+	var optResp struct {
+		ChallengeID string `json:"challenge_id"`
+		PublicKey   struct {
+			Challenge string `json:"challenge"`
+			RP        struct {
+				ID string `json:"id"`
+			} `json:"rp"`
+		} `json:"publicKey"`
+	}
+	if err := json.Unmarshal(optRec.Body.Bytes(), &optResp); err != nil {
+		t.Fatal(err)
+	}
+	att := va.makeAttestation(t, optResp.PublicKey.Challenge, optResp.PublicKey.RP.ID, testWebAuthnOrigin, webAuthnFlagUP|webAuthnFlagUV, va.signCount)
+	verBody, _ := json.Marshal(map[string]any{
+		"code":         rawCode,
+		"challenge_id": optResp.ChallengeID,
+		"attestation":  att,
+	})
+	verRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/enroll/verify", bytes.NewReader(verBody), selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+	if verRec.Code != http.StatusOK {
+		t.Fatalf("POST /desk/auth/enroll/verify = %d %s", verRec.Code, verRec.Body.String())
+	}
+	return va.credIDB64()
+}
+
+func loginPasskeyViaHTTP(t *testing.T, s *tapServer, va *virtualAuthenticator, signCount uint32) *http.Cookie {
+	t.Helper()
+	optRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/login/options", strings.NewReader("{}"), selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+	if optRec.Code != http.StatusOK {
+		t.Fatalf("POST /desk/auth/login/options = %d %s", optRec.Code, optRec.Body.String())
+	}
+	var optResp struct {
+		ChallengeID string `json:"challenge_id"`
+		PublicKey   struct {
+			Challenge string `json:"challenge"`
+			RPID      string `json:"rpId"`
+		} `json:"publicKey"`
+	}
+	if err := json.Unmarshal(optRec.Body.Bytes(), &optResp); err != nil {
+		t.Fatal(err)
+	}
+	assertion := va.makeAssertion(t, optResp.PublicKey.Challenge, testAssertOpts{
+		rpID:      optResp.PublicKey.RPID,
+		origin:    testWebAuthnOrigin,
+		flags:     webAuthnFlagUP | webAuthnFlagUV,
+		signCount: signCount,
+	})
+	verBody, _ := json.Marshal(map[string]any{
+		"challenge_id": optResp.ChallengeID,
+		"assertion":    assertion,
+	})
+	verRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/login/verify", bytes.NewReader(verBody), selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+	if verRec.Code != http.StatusOK {
+		t.Fatalf("POST /desk/auth/login/verify = %d %s", verRec.Code, verRec.Body.String())
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range verRec.Result().Cookies() {
+		if c.Name == tapWebAuthnSessionCookie {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatal("login/verify did not set __Host-qm_desk_session cookie")
+	}
+	return sessionCookie
+}
+
+func requestApprovalChallenge(t *testing.T, s *tapServer, cookie *http.Cookie, payload map[string]any) (challengeID, challengeB64, rpID string) {
+	t.Helper()
+	raw, _ := json.Marshal(payload)
+	rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/assertion/options", bytes.NewReader(raw), selfHostSameOriginHeaders(), testWebAuthnSelfAddr, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /desk/auth/assertion/options = %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		ChallengeID string `json:"challenge_id"`
+		PublicKey   struct {
+			Challenge string `json:"challenge"`
+			RPID      string `json:"rpId"`
+		} `json:"publicKey"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	return resp.ChallengeID, resp.PublicKey.Challenge, resp.PublicKey.RPID
+}
+
+func assertStrictHTMLNonceCSP(t *testing.T, what string, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	tapGuardDeniesFraming(t, what, rec)
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("%s: X-Content-Type-Options = %q, want nosniff", what, got)
+	}
+	body := rec.Body.String()
+	metaRe := regexp.MustCompile(`<meta http-equiv="Content-Security-Policy" content="([^"]+)">`)
+	m := metaRe.FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("%s: missing meta Content-Security-Policy", what)
+	}
+	csp := html.UnescapeString(m[1])
+	if strings.Contains(csp, "unsafe-inline") {
+		t.Errorf("%s: CSP must not allow unsafe-inline: %q", what, csp)
+	}
+	nonceRe := regexp.MustCompile(`script-src 'nonce-([^']+)'`)
+	nm := nonceRe.FindStringSubmatch(csp)
+	if nm == nil || nm[1] == "" {
+		t.Fatalf("%s: CSP missing script-src nonce: %q", what, csp)
+	}
+	nonce := nm[1]
+	if strings.Contains(body, "<script>") || strings.Contains(body, "<style>") {
+		t.Errorf("%s: found un-nonced <script> or <style> tag", what)
+	}
+	if !strings.Contains(body, `nonce="`+nonce+`"`) {
+		t.Errorf("%s: page does not use CSP nonce %q", what, nonce)
+	}
+}
+
+func TestWebAuthnFailClosedDefaultsAndNonBrowserBoundary(t *testing.T) {
+	// 1. self_host_webauthn = false (even with TLS enabled) -> self-host 403 fail-closed.
+	sOff, _ := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, Devices: []string{"iphone181"}}, promptEnv{}, nil)
+	for _, path := range []string{"/desk", "/desk.json", "/desk/status", "/desk/auth/login/options"} {
+		method := http.MethodGet
+		if strings.Contains(path, "login") {
+			method = http.MethodPost
+		}
+		rec := doWebAuthnReq(sOff, method, testWebAuthnOrigin+path, nil, selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("self_host_webauthn=false %s %s = %d, want 403", method, path, rec.Code)
+		}
+	}
+
+	// 2. self_host_webauthn = true over TLS with ZERO enrolled passkeys -> self-host 403 fail-closed.
+	sZero, _ := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, SelfHostWebAuthn: true, Devices: []string{"iphone181"}}, promptEnv{}, nil)
+	for _, path := range []string{"/desk", "/desk.json", "/desk/status", "/desk/auth/login/options"} {
+		method := http.MethodGet
+		if strings.Contains(path, "login") {
+			method = http.MethodPost
+		}
+		rec := doWebAuthnReq(sZero, method, testWebAuthnOrigin+path, nil, selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("0 passkeys %s %s = %d, want 403", method, path, rec.Code)
+		}
+	}
+
+	// 3. Even WITH an enrolled passkey, plaintext HTTP (r.TLS == nil) fails closed 403!
+	va := newVirtualAuthenticator(t, coseAlgES256)
+	enrollPasskeyViaHTTP(t, sZero, va, "Bitwarden")
+	cookie := loginPasskeyViaHTTP(t, sZero, va, 0)
+	plainRec := doWebAuthnReq(sZero, http.MethodGet, "http://"+tapTestDNSName+":8642/desk", nil, nil, testWebAuthnSelfAddr, cookie)
+	if plainRec.Code != http.StatusForbidden {
+		t.Fatalf("plain HTTP self-host GET /desk = %d, want 403", plainRec.Code)
+	}
+
+	// 4. Non-browser APIs (/v1/*, /tap-links/*, /events) remain strictly non-self-host 403 even with valid self-host cookie.
+	for _, path := range []string{"/v1/runs", "/tap-links/task-1", "/events"} {
+		rec := doWebAuthnReq(sZero, http.MethodGet, testWebAuthnOrigin+path, nil, nil, testWebAuthnSelfAddr, cookie)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("self-host %s with session cookie = %d, want 403", path, rec.Code)
+		}
+	}
+}
+
+func TestWebAuthnEnrollmentCeremonyTTYLayer2AndConcurrency(t *testing.T) {
+	s, _ := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, SelfHostWebAuthn: true}, promptEnv{}, nil)
+
+	// No active ceremony -> GET /desk/auth/enroll and POST /enroll/options fail closed 403.
+	if rec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/auth/enroll", nil, nil, testWebAuthnSelfAddr); rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /desk/auth/enroll without ceremony = %d, want 403", rec.Code)
+	}
+	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/enroll/options", strings.NewReader(`{"code":"abc"}`), selfHostSameOriginHeaders(), testWebAuthnSelfAddr); rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /desk/auth/enroll/options without ceremony = %d, want 403", rec.Code)
+	}
+
+	// Non-TTY stdin refused by enroll & revoke CLI commands.
+	oldTTY := tapPasskeyIsTTY
+	t.Cleanup(func() { tapPasskeyIsTTY = oldTTY })
+	tapPasskeyIsTTY = func(io.Reader) bool { return false }
+	cfg := Config{Tap: TapConfig{Enabled: true, TLS: true, TLSDomain: tapTestDNSName, SelfHostWebAuthn: true}}
+	if err := tapPasskeyEnrollCmd(cfg, []string{"--label", "bot"}, strings.NewReader("yes\n"), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "TTY") {
+		t.Fatalf("non-TTY enroll = %v, want TTY refusal", err)
+	}
+	if err := tapPasskeyRevokeCmd(cfg, []string{"cred-1"}, strings.NewReader("yes\n"), io.Discard); err == nil || !strings.Contains(err.Error(), "TTY") {
+		t.Fatalf("non-TTY revoke = %v, want TTY refusal", err)
+	}
+
+	// Layer 2 fence refuses enroll & revoke.
+	l2Env := func(k string) string {
+		if k == layerEnv {
+			return layerExec
+		}
+		return ""
+	}
+	for _, sub := range []string{"enroll", "revoke"} {
+		if err := layer2OperatorFence(cfg, l2Env, []string{"tap", "passkey", sub}); err == nil {
+			t.Errorf("layer2OperatorFence allowed tap passkey %s", sub)
+		}
+	}
+
+	// Start ceremony: disk file must NEVER contain raw code.
+	ceremony, rawCode, err := startTapEnrollCeremony("Workstation Bitwarden", "TJ", 5*time.Minute, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ceremonyRaw, err := os.ReadFile(tapEnrollCeremonyPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(ceremonyRaw), rawCode) {
+		t.Fatal("enroll_ceremony.json leaked raw one-time enrollment code")
+	}
+
+	// GET /desk/auth/enroll renders strict nonce-CSP HTML on self-host, 403 for remote device.
+	enrPage := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/auth/enroll", nil, nil, testWebAuthnSelfAddr)
+	if enrPage.Code != http.StatusOK {
+		t.Fatalf("GET /desk/auth/enroll = %d", enrPage.Code)
+	}
+	assertStrictHTMLNonceCSP(t, "GET /desk/auth/enroll", enrPage)
+	if remoteEnr := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/auth/enroll", nil, nil, "100.64.0.2:50000"); remoteEnr.Code != http.StatusForbidden {
+		t.Fatalf("remote GET /desk/auth/enroll = %d, want 403", remoteEnr.Code)
+	}
+
+	// Wrong enrollment code rejected and aborts ceremony after max attempts.
+	for i := 0; i < tapEnrollMaxFailedAttempts; i++ {
+		bad := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/enroll/options", strings.NewReader(`{"code":"wrong-code"}`), selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+		if bad.Code != http.StatusForbidden {
+			t.Fatalf("wrong code attempt %d = %d, want 403", i+1, bad.Code)
+		}
+	}
+	if _, err := os.Stat(tapEnrollCeremonyPath()); !os.IsNotExist(err) {
+		t.Fatalf("ceremony file should be deleted after %d failed attempts", tapEnrollMaxFailedAttempts)
+	}
+
+	// Concurrent race on a single ceremony: 8 goroutines with valid challenges -> AT MOST ONE succeeds!
+	ceremony, rawCode, err = startTapEnrollCeremony("RaceKey", "TJ", 5*time.Minute, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	type enrollAttempt struct {
+		body []byte
+	}
+	attempts := make([]enrollAttempt, 8)
+	for i := range attempts {
+		va := newVirtualAuthenticator(t, coseAlgEdDSA)
+		ob, _ := json.Marshal(map[string]string{"code": rawCode})
+		orec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/enroll/options", bytes.NewReader(ob), selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+		if orec.Code != http.StatusOK {
+			t.Fatalf("options %d = %d", i, orec.Code)
+		}
+		var or struct {
+			ChallengeID string `json:"challenge_id"`
+			PublicKey   struct {
+				Challenge string `json:"challenge"`
+				RP        struct {
+					ID string `json:"id"`
+				} `json:"rp"`
+			} `json:"publicKey"`
+		}
+		_ = json.Unmarshal(orec.Body.Bytes(), &or)
+		att := va.makeAttestation(t, or.PublicKey.Challenge, or.PublicKey.RP.ID, testWebAuthnOrigin, webAuthnFlagUP, 0)
+		vb, _ := json.Marshal(map[string]any{"code": rawCode, "challenge_id": or.ChallengeID, "attestation": att})
+		attempts[i] = enrollAttempt{body: vb}
+	}
+
+	var okCount atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, a := range attempts {
+		wg.Add(1)
+		go func(payload []byte) {
+			defer wg.Done()
+			<-start
+			rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/enroll/verify", bytes.NewReader(payload), selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+			if rec.Code == http.StatusOK {
+				okCount.Add(1)
+			}
+		}(a.body)
+	}
+	close(start)
+	wg.Wait()
+	if okCount.Load() != 1 {
+		t.Fatalf("concurrent single-ceremony enrollments succeeded = %d, want exactly 1", okCount.Load())
+	}
+	clearTapEnrollCeremony(ceremony.ID)
+
+	// Verify passkeys.json stores ONLY public key metadata (0600) and CLI list/revoke work.
+	fi, err := os.Stat(tapPasskeysPath())
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("passkeys.json stat = %v mode=%v, want 0600", err, fi)
+	}
+	// Enroll ES256 and RS256 too so list covers all three algorithms.
+	esVA := newVirtualAuthenticator(t, coseAlgES256)
+	rsVA := newVirtualAuthenticator(t, coseAlgRS256)
+	esID := enrollPasskeyViaHTTP(t, s, esVA, "Bitwarden-ES256")
+	enrollPasskeyViaHTTP(t, s, rsVA, "Key-RS256")
+
+	var listOut bytes.Buffer
+	if err := tapPasskeyListCmd([]string{"--json"}, &listOut); err != nil {
+		t.Fatalf("tapPasskeyListCmd --json: %v", err)
+	}
+	var listed []tapPasskey
+	if err := json.Unmarshal(listOut.Bytes(), &listed); err != nil || len(listed) != 3 {
+		t.Fatalf("listed passkeys = %d, err=%v", len(listed), err)
+	}
+
+	// Revoke ES256 by unique prefix via interactive TTY mock.
+	tapPasskeyIsTTY = func(io.Reader) bool { return true }
+	var revOut bytes.Buffer
+	if err := tapPasskeyRevokeCmd(cfg, []string{esID[:8]}, strings.NewReader("yes\n"), &revOut); err != nil {
+		t.Fatalf("tapPasskeyRevokeCmd: %v", err)
+	}
+	active, _, err := loadActiveTapPasskeys()
+	if err != nil || len(active) != 2 {
+		t.Fatalf("active passkeys after revoke = %d, err=%v", len(active), err)
+	}
+}
+
+func TestWebAuthnSessionLifecycleLockExpiryRevocationAndSSE(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, env.options())
+
+	s, curNow := newTestWebAuthnServer(t, TapConfig{
+		Enabled:                    true,
+		TLS:                        true,
+		SelfHostWebAuthn:           true,
+		SelfHostWebAuthnSessionTTL: "1h",
+		Devices:                    []string{"iphone181"},
+	}, promptEnv{}, nil)
+	s.deskDial = func() (*DeskDaemonClient, bool) { return client, true }
+	s.v1SSETick = 25 * time.Millisecond
+
+	va1 := newVirtualAuthenticator(t, coseAlgES256)
+	va2 := newVirtualAuthenticator(t, coseAlgEdDSA)
+	id1 := enrollPasskeyViaHTTP(t, s, va1, "Bitwarden")
+	id2 := enrollPasskeyViaHTTP(t, s, va2, "BackupKey")
+
+	// Unauthenticated self-host GET /desk returns 401 Passkey Unlock screen with nonce CSP & zero desk data.
+	unauthDesk := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk", nil, nil, testWebAuthnSelfAddr)
+	if unauthDesk.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /desk = %d, want 401", unauthDesk.Code)
+	}
+	assertStrictHTMLNonceCSP(t, "401 Unlock /desk", unauthDesk)
+	if !strings.Contains(unauthDesk.Body.String(), "Unlock with Passkey") || strings.Contains(unauthDesk.Body.String(), "desk-timeline") {
+		t.Fatalf("unlock screen unexpected content")
+	}
+	// Unauthenticated JSON endpoints return 401 with auth_required=true.
+	unauthJSON := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk.json", nil, nil, testWebAuthnSelfAddr)
+	if unauthJSON.Code != http.StatusUnauthorized || !strings.Contains(unauthJSON.Body.String(), `"auth_required":true`) {
+		t.Fatalf("unauthenticated GET /desk.json = %d %s", unauthJSON.Code, unauthJSON.Body.String())
+	}
+
+	// Cross-origin POST to /desk/auth/login/options refused 403.
+	xorig := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/login/options", strings.NewReader("{}"), http.Header{"Origin": {"https://evil.example"}}, testWebAuthnSelfAddr)
+	if xorig.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin login/options = %d, want 403", xorig.Code)
+	}
+
+	// Login with passkey 1 -> verify Secure; HttpOnly; SameSite=Strict cookie & never written to disk!
+	cookie := loginPasskeyViaHTTP(t, s, va1, 0)
+	if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" || cookie.MaxAge <= 0 {
+		t.Fatalf("session cookie attributes insecure: %+v", cookie)
+	}
+	entries, _ := os.ReadDir(tapDir())
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		raw, _ := os.ReadFile(filepath.Join(tapDir(), ent.Name()))
+		if strings.Contains(string(raw), cookie.Value) {
+			t.Fatalf("session cookie token leaked into disk file %s", ent.Name())
+		}
+	}
+
+	// Authenticated GET /desk succeeds, shows Lock button + passkey label, preserves strict nonce CSP.
+	deskRec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk", nil, nil, testWebAuthnSelfAddr, cookie)
+	if deskRec.Code != http.StatusOK {
+		t.Fatalf("authenticated GET /desk = %d", deskRec.Code)
+	}
+	assertStrictHTMLNonceCSP(t, "authenticated GET /desk", deskRec)
+	if !strings.Contains(deskRec.Body.String(), `id="qm-lock-btn"`) || !strings.Contains(deskRec.Body.String(), "Bitwarden") {
+		t.Errorf("authenticated /desk missing Lock button or passkey label")
+	}
+	// Authenticated Desk chat status + snapshot work cleanly.
+	if rec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/status", nil, nil, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusOK {
+		t.Fatalf("authenticated GET /desk/status = %d", rec.Code)
+	}
+
+	// Lock/logout immediately invalidates session cookie & clears cookie.
+	logoutRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/logout", strings.NewReader("{}"), selfHostSameOriginHeaders(), testWebAuthnSelfAddr, cookie)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("POST /desk/auth/logout = %d %s", logoutRec.Code, logoutRec.Body.String())
+	}
+	if rec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk.json", nil, nil, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /desk.json after logout = %d, want 401", rec.Code)
+	}
+
+	// Login again, verify bounded TTL expiry invalidates session.
+	cookie2 := loginPasskeyViaHTTP(t, s, va1, 0)
+	curNow.Store(s.now().Add(2 * time.Hour).Unix())
+	if rec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk.json", nil, nil, testWebAuthnSelfAddr, cookie2); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /desk.json after TTL expiry = %d, want 401", rec.Code)
+	}
+
+	// Login with passkey 1, then revoke passkey 1 -> immediately invalidates session (401 since passkey 2 still active).
+	cookie3 := loginPasskeyViaHTTP(t, s, va1, 0)
+	if _, err := revokeTapPasskey(id1, s.now()); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk.json", nil, nil, testWebAuthnSelfAddr, cookie3); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /desk.json after passkey 1 revoked = %d, want 401", rec.Code)
+	}
+
+	// Login with passkey 2, verify live SSE stream cuts off immediately when passkey 2 (last passkey) is revoked!
+	cookie4 := loginPasskeyViaHTTP(t, s, va2, 0)
+	if !s.isSelfHostSessionActive(func() string {
+		s.webAuthnMu.Lock()
+		defer s.webAuthnMu.Unlock()
+		return s.webAuthnSessions[sha256HexString(cookie4.Value)].ID
+	}(), id2, s.now()) {
+		t.Fatal("expected passkey 2 session active")
+	}
+	if _, err := revokeTapPasskey(id2, s.now()); err != nil {
+		t.Fatal(err)
+	}
+	// With zero active passkeys remaining, self-host fails closed 403!
+	if rec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk.json", nil, nil, testWebAuthnSelfAddr, cookie4); rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /desk.json with 0 active passkeys = %d, want 403 fail-closed", rec.Code)
+	}
+}
+
+type webAuthnTapFixture struct {
+	mu      sync.Mutex
+	screens []string
+	prompt  ApprovalPrompt
+	bead    Bead
+	sent    [][]string
+	notes   []string
+	updated []string
+}
+
+func newWebAuthnTapFixture(t *testing.T) *webAuthnTapFixture {
+	t.Helper()
+	bash := screen(t, "claude-bash-4.txt")
+	p, ok := parsePrompt(bash)
+	if !ok {
+		t.Fatal("failed to parse claude-bash-4.txt fixture")
+	}
+	return &webAuthnTapFixture{
+		screens: []string{bash, screen(t, "claude-idle.txt")},
+		prompt:  p,
+		bead:    Bead{ID: "task-1", Status: StatusInProgress},
+	}
+}
+
+func (f *webAuthnTapFixture) answered() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.sent) > 0
+}
+
+func (f *webAuthnTapFixture) lastNote() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.notes) == 0 {
+		return ""
+	}
+	return f.notes[len(f.notes)-1]
+}
+
+func (f *webAuthnTapFixture) env() promptEnv {
+	return promptEnv{
+		show: func(id string) (Bead, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			b := f.bead
+			if b.ID == "" {
+				b.ID = id
+			}
+			return b, nil
+		},
+		agent: func(host, name string) (*Agent, error) {
+			return &Agent{Name: name, Status: "blocked", PaneID: "w1:p1"}, nil
+		},
+		read: func(host, pane string) (string, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.screens[0], nil
+		},
+		keys: func(host, pane string, keys ...string) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.sent = append(f.sent, keys)
+			if len(f.screens) > 1 {
+				f.screens = f.screens[1:]
+			}
+			return nil
+		},
+		note: func(id, text string) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.notes = append(f.notes, text)
+			f.bead.Notes = strings.TrimSpace(f.bead.Notes + "\n" + text)
+			return nil
+		},
+		setStatus: func(id, status string) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.bead.Status = status
+			f.updated = append(f.updated, status)
+			return nil
+		},
+		sleep: func(time.Duration) {},
+		level: func(string) (int, string) { return 5, "" },
+	}
+}
+
+func TestWebAuthnFreshPerApprovalHardWallAllAlgorithmsAndTargets(t *testing.T) {
+	// Test ALL three algorithms (ES256, Ed25519, RS256) across prompts,
+	// questions (with free text), plans, distill proposals, and negative attacks!
+	for _, tc := range []struct {
+		name         string
+		alg          int64
+		initialCount uint32
+		stepCount    bool
+	}{
+		{"ES256-synced", coseAlgES256, 0, false},
+		{"EdDSA-hardware-counter", coseAlgEdDSA, 10, true},
+		{"RS256-hardware-counter", coseAlgRS256, 5, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWebAuthnTapFixture(t)
+			s, curNow := newTestWebAuthnServer(t, TapConfig{
+				Enabled:          true,
+				TLS:              true,
+				SelfHostWebAuthn: true,
+				Devices:          []string{"iphone181"},
+			}, f.env(), nil)
+
+			va := newVirtualAuthenticator(t, tc.alg)
+			va.signCount = tc.initialCount
+			nextCount := func() uint32 {
+				if tc.stepCount {
+					va.signCount++
+				}
+				return va.signCount
+			}
+			enrollPasskeyViaHTTP(t, s, va, "Key-"+tc.name)
+			cookie := loginPasskeyViaHTTP(t, s, va, nextCount())
+
+			p := f.prompt
+			tok1, _, err := mintTapToken(s.secret, "task-1", p.Hash, "1", s.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tok2, _, err := mintTapToken(s.secret, "task-1", p.Hash, "2", s.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// GET confirm page on self-host has nonce CSP and data-webauthn-approval.
+			confRec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/tap/"+tok1, nil, nil, testWebAuthnSelfAddr, cookie)
+			if confRec.Code != http.StatusOK {
+				t.Fatalf("GET /tap confirm = %d %s", confRec.Code, confRec.Body.String())
+			}
+			assertStrictHTMLNonceCSP(t, "self-host GET /tap confirm", confRec)
+			if !strings.Contains(confRec.Body.String(), `data-webauthn-approval="tap"`) {
+				t.Fatalf("self-host confirm page missing data-webauthn-approval")
+			}
+
+			postHeaders := http.Header{
+				"Content-Type":   {"application/x-www-form-urlencoded"},
+				"Origin":         {testWebAuthnOrigin},
+				"Sec-Fetch-Site": {"same-origin"},
+				"Sec-Fetch-Dest": {"document"},
+			}
+
+			// 1. Bare session-cookie POST (no assertion) -> 403, nothing answered, nonce NOT spent!
+			noAssertRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+tok1, strings.NewReader(""), postHeaders, testWebAuthnSelfAddr, cookie)
+			if noAssertRec.Code != http.StatusForbidden || f.answered() {
+				t.Fatalf("bare session POST = %d answered=%v, want 403 and unanswered", noAssertRec.Code, f.answered())
+			}
+
+			// 2. Wrong target (assertion minted for option 2 submitted to option 1) -> 403, nothing spent!
+			chID2, chB64_2, rpID := requestApprovalChallenge(t, s, cookie, map[string]any{"kind": "tap", "token": tok2})
+			wrongTargetCount := va.signCount
+			if tc.stepCount {
+				wrongTargetCount++
+			}
+			as2, _ := json.Marshal(va.makeAssertion(t, chB64_2, testAssertOpts{rpID: rpID, origin: testWebAuthnOrigin, flags: webAuthnFlagUP, signCount: wrongTargetCount}))
+			formWrongChoice := url.Values{"webauthn_challenge_id": {chID2}, "webauthn_assertion": {string(as2)}}
+			rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+tok1, strings.NewReader(formWrongChoice.Encode()), postHeaders, testWebAuthnSelfAddr, cookie)
+			if rec.Code != http.StatusForbidden || f.answered() {
+				t.Fatalf("wrong-target POST = %d answered=%v, want 403", rec.Code, f.answered())
+			}
+
+			// 3. Cryptographic rejections: wrong origin, wrong RP, wrong type, missing UP, corrupted sig, expired challenge, crossOrigin=true.
+			badCases := []struct {
+				name   string
+				opts   testAssertOpts
+				expire bool
+			}{
+				{"wrong-origin-http", testAssertOpts{origin: "http://" + tapTestDNSName + ":8642", flags: webAuthnFlagUP}, false},
+				{"wrong-origin-host", testAssertOpts{origin: "https://evil.example.ts.net:8642", flags: webAuthnFlagUP}, false},
+				{"wrong-rpid", testAssertOpts{rpID: "evil.example.ts.net", flags: webAuthnFlagUP}, false},
+				{"wrong-type", testAssertOpts{typeStr: "webauthn.create", flags: webAuthnFlagUP}, false},
+				{"cross-origin", testAssertOpts{crossOrigin: true, flags: webAuthnFlagUP}, false},
+				{"missing-UP", testAssertOpts{flags: 0}, false},
+				{"corrupted-sig", testAssertOpts{flags: webAuthnFlagUP, corruptSig: true}, false},
+				{"expired-challenge", testAssertOpts{flags: webAuthnFlagUP}, true},
+			}
+			for _, bc := range badCases {
+				cid, cb64, rp := requestApprovalChallenge(t, s, cookie, map[string]any{"kind": "tap", "token": tok1})
+				if bc.opts.rpID == "" {
+					bc.opts.rpID = rp
+				}
+				if bc.opts.origin == "" {
+					bc.opts.origin = testWebAuthnOrigin
+				}
+				bc.opts.signCount = va.signCount
+				if tc.stepCount {
+					bc.opts.signCount = va.signCount + 1
+				}
+				if bc.expire {
+					curNow.Store(s.now().Add(tapWebAuthnChallengeTTL + time.Minute).Unix())
+				}
+				asJSON, _ := json.Marshal(va.makeAssertion(t, cb64, bc.opts))
+				form := url.Values{"webauthn_challenge_id": {cid}, "webauthn_assertion": {string(asJSON)}}
+				r := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+tok1, strings.NewReader(form.Encode()), postHeaders, testWebAuthnSelfAddr, cookie)
+				if r.Code != http.StatusForbidden || f.answered() {
+					t.Fatalf("%s: status=%d answered=%v, want 403 unanswered (body=%s)", bc.name, r.Code, f.answered(), r.Body.String())
+				}
+				if bc.expire {
+					// Keep clock moving forward; re-login if needed (session TTL is 8h so still valid).
+				}
+			}
+
+			// 4. Hardware signCount regression rejected when counter > 0 (equal, lower, or downgrade to 0)!
+			if tc.stepCount {
+				for _, badCount := range []uint32{va.signCount, va.signCount - 1, 0} {
+					cid, cb64, rp := requestApprovalChallenge(t, s, cookie, map[string]any{"kind": "tap", "token": tok1})
+					asJSON, _ := json.Marshal(va.makeAssertion(t, cb64, testAssertOpts{
+						rpID:      rp,
+						origin:    testWebAuthnOrigin,
+						flags:     webAuthnFlagUP,
+						signCount: badCount,
+					}))
+					form := url.Values{"webauthn_challenge_id": {cid}, "webauthn_assertion": {string(asJSON)}}
+					r := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+tok1, strings.NewReader(form.Encode()), postHeaders, testWebAuthnSelfAddr, cookie)
+					if r.Code != http.StatusForbidden || f.answered() {
+						t.Fatalf("signCount regression (%d <= %d) status=%d answered=%v, want 403", badCount, va.signCount, r.Code, f.answered())
+					}
+				}
+			}
+
+			// 5. Concurrent replay of the SAME valid approval assertion: AT MOST ONE succeeds!
+			cidOK, cb64OK, rpOK := requestApprovalChallenge(t, s, cookie, map[string]any{"kind": "tap", "token": tok1})
+			asOK, _ := json.Marshal(va.makeAssertion(t, cb64OK, testAssertOpts{
+				rpID:      rpOK,
+				origin:    testWebAuthnOrigin,
+				flags:     webAuthnFlagUP | webAuthnFlagUV,
+				signCount: nextCount(),
+			}))
+			formOK := url.Values{"webauthn_challenge_id": {cidOK}, "webauthn_assertion": {string(asOK)}}.Encode()
+
+			var okRuns atomic.Int32
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for i := 0; i < 8; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					r := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+tok1, strings.NewReader(formOK), postHeaders, testWebAuthnSelfAddr, cookie)
+					if r.Code == http.StatusOK {
+						okRuns.Add(1)
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+			if okRuns.Load() != 1 {
+				t.Fatalf("concurrent approval replay succeeded %d times, want 1", okRuns.Load())
+			}
+			if !f.answered() {
+				t.Fatal("expected prompt to be answered after valid WebAuthn assertion")
+			}
+			if !strings.Contains(f.lastNote(), "passkey Key-"+tc.name) {
+				t.Errorf("audit note missing passkey identity: %q", f.lastNote())
+			}
+		})
+	}
+}
+
+func TestWebAuthnUVRequirementAndQuestionPlanDistillAndRemoteCompat(t *testing.T) {
+	// Test UV flag enforcement, question free-text binding, plan approval,
+	// distill approval/dismissal, AND remote non-agent iPhone compatibility!
+	f := newWebAuthnTapFixture(t)
+	s, _ := newTestWebAuthnServer(t, TapConfig{
+		Enabled:                   true,
+		TLS:                       true,
+		SelfHostWebAuthn:          true,
+		SelfHostWebAuthnRequireUV: true,
+		Devices:                   []string{"iphone181"},
+	}, f.env(), nil)
+	distillOn := true
+	s.fullCfg.Distill.Enabled = &distillOn
+
+	va := newVirtualAuthenticator(t, coseAlgES256)
+	enrollPasskeyViaHTTP(t, s, va, "YubiKey-UV")
+
+	// Login without UV flag fails when self_host_webauthn_require_uv = true.
+	optRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/login/options", strings.NewReader("{}"), selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+	var optResp struct {
+		ChallengeID string `json:"challenge_id"`
+		PublicKey   struct {
+			Challenge string `json:"challenge"`
+			RPID      string `json:"rpId"`
+		} `json:"publicKey"`
+	}
+	_ = json.Unmarshal(optRec.Body.Bytes(), &optResp)
+	noUVAs := va.makeAssertion(t, optResp.PublicKey.Challenge, testAssertOpts{rpID: optResp.PublicKey.RPID, origin: testWebAuthnOrigin, flags: webAuthnFlagUP, signCount: 0})
+	noUVBody, _ := json.Marshal(map[string]any{"challenge_id": optResp.ChallengeID, "assertion": noUVAs})
+	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/login/verify", bytes.NewReader(noUVBody), selfHostSameOriginHeaders(), testWebAuthnSelfAddr); rec.Code != http.StatusForbidden {
+		t.Fatalf("login without UV = %d, want 403", rec.Code)
+	}
+
+	// Login WITH UV succeeds.
+	cookie := loginPasskeyViaHTTP(t, s, va, 0)
+
+	postHeaders := http.Header{
+		"Content-Type":   {"application/x-www-form-urlencoded"},
+		"Origin":         {testWebAuthnOrigin},
+		"Sec-Fetch-Site": {"same-origin"},
+		"Sec-Fetch-Dest": {"document"},
+	}
+
+	// A. Question free-text binding: tampering text after signing is refused!
+	qNote := "QUESTION: Ship now?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 7 — prod"
+	f.mu.Lock()
+	f.bead = Bead{ID: "task-q", Status: StatusNeedsMe, Notes: qNote}
+	f.mu.Unlock()
+	q, ok := parseNeedsMeQuestion(qNote)
+	if !ok {
+		t.Fatal("failed to parse test question")
+	}
+	qTok, _, err := mintTapTokenKind(s.secret, tapKindQuestion, "task-q", q.Hash, tapChoiceFreeText, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cidQ, cb64Q, rpQ := requestApprovalChallenge(t, s, cookie, map[string]any{
+		"kind":   "tap",
+		"token":  qTok,
+		"choice": tapChoiceFreeText,
+		"text":   "Approve canary only",
+	})
+	asQ, _ := json.Marshal(va.makeAssertion(t, cb64Q, testAssertOpts{rpID: rpQ, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV}))
+	// Submit tampered text with the assertion signed for "Approve canary only":
+	tamperedForm := url.Values{
+		"choice":                {tapChoiceFreeText},
+		"text":                  {"Approve ALL regions immediately"},
+		"webauthn_challenge_id": {cidQ},
+		"webauthn_assertion":    {string(asQ)},
+	}
+	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+qTok, strings.NewReader(tamperedForm.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusForbidden {
+		t.Fatalf("tampered free-text POST = %d, want 403", rec.Code)
+	}
+	// Now sign & submit exact text -> succeeds!
+	cidQ2, cb64Q2, rpQ2 := requestApprovalChallenge(t, s, cookie, map[string]any{
+		"kind":   "tap",
+		"token":  qTok,
+		"choice": tapChoiceFreeText,
+		"text":   "Approve canary only",
+	})
+	asQ2, _ := json.Marshal(va.makeAssertion(t, cb64Q2, testAssertOpts{rpID: rpQ2, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV}))
+	goodForm := url.Values{
+		"choice":                {tapChoiceFreeText},
+		"text":                  {"Approve canary only"},
+		"webauthn_challenge_id": {cidQ2},
+		"webauthn_assertion":    {string(asQ2)},
+	}
+	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+qTok, strings.NewReader(goodForm.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusOK {
+		t.Fatalf("valid free-text question POST = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// B. Checked execution plan (/desk/plan/<digest>): requires fresh WebAuthn assertion!
+	plan := Plan{
+		Bead:  "task-p",
+		Steps: []Step{{Op: "gh.merge", Target: "repo#1", Text: "merge"}},
+	}
+	f.mu.Lock()
+	f.bead = Bead{ID: "task-p", Status: StatusNeedsMe}
+	f.mu.Unlock()
+	digest, err := plan.digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storePlan(plan, digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendPlanEvent(digest, planEvent{Kind: planChecked, At: s.now(), Class: 7, Pass: false, Why: "exceeds level"}); err != nil {
+		t.Fatal(err)
+	}
+	planGet := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/plan/"+digest, nil, nil, testWebAuthnSelfAddr, cookie)
+	if planGet.Code != http.StatusOK {
+		t.Fatalf("GET /desk/plan/%s = %d %s", digest, planGet.Code, planGet.Body.String())
+	}
+	assertStrictHTMLNonceCSP(t, "GET /desk/plan confirm", planGet)
+	tokRe := regexp.MustCompile(`name="token" value="([^"]+)"`)
+	tm := tokRe.FindStringSubmatch(planGet.Body.String())
+	if tm == nil {
+		t.Fatal("plan confirm page missing hidden token")
+	}
+	planTok := tm[1]
+	// Bare POST without assertion -> 403, not approved!
+	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/plan/"+digest, strings.NewReader(url.Values{"token": {planTok}}.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusForbidden {
+		t.Fatalf("bare plan POST = %d, want 403", rec.Code)
+	}
+	// With valid target-bound assertion -> 200 approved!
+	cidP, cb64P, rpP := requestApprovalChallenge(t, s, cookie, map[string]any{"kind": "plan", "digest": digest, "token": planTok})
+	asP, _ := json.Marshal(va.makeAssertion(t, cb64P, testAssertOpts{rpID: rpP, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV}))
+	planForm := url.Values{"token": {planTok}, "webauthn_challenge_id": {cidP}, "webauthn_assertion": {string(asP)}}
+	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/plan/"+digest, strings.NewReader(planForm.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusOK {
+		t.Fatalf("signed plan POST = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// C. Distill proposal (/desk/distill/<id>/dismiss): requires fresh WebAuthn assertion bound to reason!
+	const propID = "dp-a1b2c3d4e5f6"
+	dStore := DistillStore{
+		Version: distillSchemaVersion,
+		Proposals: []DistillProposal{{
+			ID:      propID,
+			Kind:    distillKindMemory,
+			Status:  distillStatusPending,
+			Class:   3,
+			Summary: "Test memory proposal",
+			Action:  DistillAction{MemoryKey: "k1", MemoryValue: "v1"},
+		}},
+	}
+	if err := saveDistillStore(dStore); err != nil {
+		t.Fatal(err)
+	}
+	dGet := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/distill/"+propID+"/dismiss", nil, nil, testWebAuthnSelfAddr, cookie)
+	if dGet.Code != http.StatusOK {
+		t.Fatalf("GET /desk/distill confirm = %d %s", dGet.Code, dGet.Body.String())
+	}
+	assertStrictHTMLNonceCSP(t, "GET /desk/distill confirm", dGet)
+	dm := tokRe.FindStringSubmatch(dGet.Body.String())
+	if dm == nil {
+		t.Fatal("distill confirm page missing hidden token")
+	}
+	dTok := dm[1]
+	// Bare POST without assertion -> 403!
+	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/distill/"+propID+"/dismiss", strings.NewReader(url.Values{"token": {dTok}, "reason": {"not needed"}}.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusForbidden {
+		t.Fatalf("bare distill POST = %d, want 403", rec.Code)
+	}
+	// Tampered dismiss reason -> 403!
+	cidD, cb64D, rpD := requestApprovalChallenge(t, s, cookie, map[string]any{"kind": "distill", "id": propID, "action": "dismiss", "token": dTok, "reason": "duplicate"})
+	asD, _ := json.Marshal(va.makeAssertion(t, cb64D, testAssertOpts{rpID: rpD, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV}))
+	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/distill/"+propID+"/dismiss", strings.NewReader(url.Values{"token": {dTok}, "reason": {"different"}, "webauthn_challenge_id": {cidD}, "webauthn_assertion": {string(asD)}}.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusForbidden {
+		t.Fatalf("tampered distill reason POST = %d, want 403", rec.Code)
+	}
+	// Valid target-bound assertion -> 200 dismissed!
+	cidD2, cb64D2, rpD2 := requestApprovalChallenge(t, s, cookie, map[string]any{"kind": "distill", "id": propID, "action": "dismiss", "token": dTok, "reason": "duplicate"})
+	asD2, _ := json.Marshal(va.makeAssertion(t, cb64D2, testAssertOpts{rpID: rpD2, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV}))
+	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/distill/"+propID+"/dismiss", strings.NewReader(url.Values{"token": {dTok}, "reason": {"duplicate"}, "webauthn_challenge_id": {cidD2}, "webauthn_assertion": {string(asD2)}}.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusOK {
+		t.Fatalf("signed distill dismiss POST = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// D. Remote non-agent device (iphone181) over HTTPS keeps working cleanly WITHOUT WebAuthn!
+	remoteDesk := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk", nil, nil, "100.64.0.2:55555")
+	if remoteDesk.Code != http.StatusOK {
+		t.Fatalf("remote iphone181 GET /desk = %d", remoteDesk.Code)
+	}
+	if strings.Contains(remoteDesk.Body.String(), `id="qm-lock-btn"`) {
+		t.Errorf("remote device /desk should not show self-host Lock button")
+	}
+	f2 := newWebAuthnTapFixture(t)
+	s.env = f2.env()
+	s.env.cfg = s.fullCfg
+	rTok, _, err := mintTapToken(s.secret, "task-1", f2.prompt.Hash, "1", s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteConfirm := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/tap/"+rTok, nil, nil, "100.64.0.2:55555")
+	if remoteConfirm.Code != http.StatusOK || strings.Contains(remoteConfirm.Body.String(), "data-webauthn-approval") {
+		t.Fatalf("remote confirm page unexpected: status=%d", remoteConfirm.Code)
+	}
+	remotePost := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+rTok, strings.NewReader(""), postHeaders, "100.64.0.2:55555")
+	if remotePost.Code != http.StatusOK || !f2.answered() {
+		t.Fatalf("remote plain POST /tap = %d answered=%v, want 200 answered", remotePost.Code, f2.answered())
+	}
+
+	// Unlisted remote device is still 403 on both /desk and /desk/auth/*.
+	if rec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk", nil, nil, "100.64.0.99:55555"); rec.Code != http.StatusForbidden {
+		t.Fatalf("unlisted remote GET /desk = %d, want 403", rec.Code)
+	}
+	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/login/options", strings.NewReader("{}"), selfHostSameOriginHeaders(), "100.64.0.99:55555"); rec.Code != http.StatusForbidden {
+		t.Fatalf("unlisted remote POST /desk/auth/login/options = %d, want 403", rec.Code)
+	}
+}
+
+func TestWebAuthnLiveSSERevocationAndCrossSessionPurposeWall(t *testing.T) {
+	// 1. Live /desk/events SSE stream terminates immediately with zero post-revocation
+	//    bytes upon passkey revocation AND upon explicit Lock/logout.
+	for _, revokeMode := range []string{"passkey-revoke", "session-logout"} {
+		t.Run(revokeMode, func(t *testing.T) {
+			dEnv := newFakeDeskDaemonEnv(t)
+			opts := dEnv.options()
+			opts.HeartbeatPeriod = 50 * time.Millisecond
+			client, _ := startTestDeskDaemon(t, opts)
+
+			cfg := defaultConfig()
+			cfg.Tap = TapConfig{
+				Enabled:          true,
+				TLS:              true,
+				SelfHostWebAuthn: true,
+			}
+			f := newWebAuthnTapFixture(t)
+			env := f.env()
+			env.cfg = cfg
+			s, err := newTapServerWithConfig(cfg, env, &tapInboxEnv{
+				active:          func() ([]Bead, error) { return nil, nil },
+				agents:          func() ([]Agent, error) { return nil, nil },
+				loadState:       func() TickerState { return TickerState{} },
+				loadSnooze:      func() SnoozeState { return SnoozeState{} },
+				listDelegations: func() ([]Delegation, error) { return nil, nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+			s.now = func() time.Time { return now }
+			s.boundIP = net.ParseIP(testWebAuthnSelfIP)
+			s.tlsEnabled = true
+			s.tlsDomain = tapTestDNSName
+			s.base = testWebAuthnOrigin
+			s.deskDial = func() (*DeskDaemonClient, bool) { return client, true }
+			s.selfIdentity = func() (tapSelfIdentity, error) {
+				return tapSelfIdentity{
+					IPs:      []net.IP{net.ParseIP(testWebAuthnSelfIP)},
+					Device:   "workstation",
+					HostName: "workstation",
+					NodeName: tapTestDNSName,
+					NodeID:   "n-self-1",
+					NodeKey:  "nodekey:self-1",
+				}, nil
+			}
+			s.whois = func(string) (tapIdentity, error) {
+				return tapIdentity{Device: "workstation", NodeName: tapTestDNSName, NodeID: "n-self-1", NodeKey: "nodekey:self-1"}, nil
+			}
+
+			va := newVirtualAuthenticator(t, coseAlgES256)
+			credID := enrollPasskeyViaHTTP(t, s, va, "SSEKey")
+			cookie := loginPasskeyViaHTTP(t, s, va, 0)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r2 := r.Clone(r.Context())
+				r2.RemoteAddr = testWebAuthnSelfAddr
+				r2.TLS = &tls.ConnectionState{Version: tls.VersionTLS13}
+				s.handler().ServeHTTP(w, r2)
+			}))
+			defer srv.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/desk/events", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.AddCookie(cookie)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+				t.Fatalf("SSE open = %d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+			}
+
+			reader := bufio.NewReader(resp.Body)
+			firstLine, err := reader.ReadString('\n')
+			if err != nil || !strings.Contains(firstLine, ": connected") {
+				t.Fatalf("expected initial SSE connected line, got %q err=%v", firstLine, err)
+			}
+
+			if revokeMode == "passkey-revoke" {
+				if _, err := revokeTapPasskey(credID, now); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				out := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/logout", strings.NewReader("{}"), selfHostSameOriginHeaders(), testWebAuthnSelfAddr, cookie)
+				if out.Code != http.StatusOK {
+					t.Fatalf("logout = %d %s", out.Code, out.Body.String())
+				}
+			}
+
+			// Emit a new daemon event; the cut SSE stream MUST close without delivering it.
+			if _, _, err := client.Submit(context.Background(), DeskSubmitInput{
+				InputID: "inp-post-webauthn-revoke",
+				Text:    "sensitive post-revocation desk text",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			rest, _ := io.ReadAll(reader)
+			if strings.Contains(string(rest), "sensitive post-revocation desk text") || strings.Contains(string(rest), "inp-post-webauthn-revoke") {
+				t.Fatalf("%s: revoked SSE stream delivered post-revocation event: %q", revokeMode, string(rest))
+			}
+		})
+	}
+
+	// 2. Cross-purpose (login challenge submitted to approval POST) and cross-session
+	//    (session A's approval challenge submitted from session B) are strictly rejected.
+	t.Run("cross-purpose-and-cross-session", func(t *testing.T) {
+		f := newWebAuthnTapFixture(t)
+		s, _ := newTestWebAuthnServer(t, TapConfig{
+			Enabled:          true,
+			TLS:              true,
+			SelfHostWebAuthn: true,
+		}, f.env(), nil)
+
+		va := newVirtualAuthenticator(t, coseAlgES256)
+		enrollPasskeyViaHTTP(t, s, va, "WallKey")
+		cookieA := loginPasskeyViaHTTP(t, s, va, 0)
+		cookieB := loginPasskeyViaHTTP(t, s, va, 0)
+
+		tok, _, err := mintTapToken(s.secret, "task-1", f.prompt.Hash, "1", s.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		postHeaders := http.Header{
+			"Content-Type":   {"application/x-www-form-urlencoded"},
+			"Origin":         {testWebAuthnOrigin},
+			"Sec-Fetch-Site": {"same-origin"},
+			"Sec-Fetch-Dest": {"document"},
+		}
+
+		// A. Mint a login challenge, sign it validly, and try to submit it as an approval assertion -> 403!
+		loginOpt := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/login/options", strings.NewReader("{}"), selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+		if loginOpt.Code != http.StatusOK {
+			t.Fatalf("login/options = %d", loginOpt.Code)
+		}
+		var optResp struct {
+			ChallengeID string `json:"challenge_id"`
+			PublicKey   struct {
+				Challenge string `json:"challenge"`
+				RPID      string `json:"rpId"`
+			} `json:"publicKey"`
+		}
+		if err := json.Unmarshal(loginOpt.Body.Bytes(), &optResp); err != nil {
+			t.Fatal(err)
+		}
+		loginAs, _ := json.Marshal(va.makeAssertion(t, optResp.PublicKey.Challenge, testAssertOpts{
+			rpID:   optResp.PublicKey.RPID,
+			origin: testWebAuthnOrigin,
+			flags:  webAuthnFlagUP | webAuthnFlagUV,
+		}))
+		recPurpose := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+tok, strings.NewReader(url.Values{
+			"webauthn_challenge_id": {optResp.ChallengeID},
+			"webauthn_assertion":    {string(loginAs)},
+		}.Encode()), postHeaders, testWebAuthnSelfAddr, cookieA)
+		if recPurpose.Code != http.StatusForbidden || f.answered() {
+			t.Fatalf("login challenge submitted to approval POST = %d answered=%v, want 403 unanswered", recPurpose.Code, f.answered())
+		}
+
+		// B. Mint an approval challenge under session A, sign it validly, and submit it under session B -> 403!
+		cidA, cb64A, rpA := requestApprovalChallenge(t, s, cookieA, map[string]any{"kind": "tap", "token": tok})
+		asA, _ := json.Marshal(va.makeAssertion(t, cb64A, testAssertOpts{
+			rpID:   rpA,
+			origin: testWebAuthnOrigin,
+			flags:  webAuthnFlagUP | webAuthnFlagUV,
+		}))
+		recCross := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+tok, strings.NewReader(url.Values{
+			"webauthn_challenge_id": {cidA},
+			"webauthn_assertion":    {string(asA)},
+		}.Encode()), postHeaders, testWebAuthnSelfAddr, cookieB)
+		if recCross.Code != http.StatusForbidden || f.answered() {
+			t.Fatalf("session A challenge submitted under session B = %d answered=%v, want 403 unanswered", recCross.Code, f.answered())
+		}
+
+		// C. The token was never spent by either rejected attempt; a legitimate fresh assertion under session B succeeds!
+		cidB, cb64B, rpB := requestApprovalChallenge(t, s, cookieB, map[string]any{"kind": "tap", "token": tok})
+		asB, _ := json.Marshal(va.makeAssertion(t, cb64B, testAssertOpts{
+			rpID:   rpB,
+			origin: testWebAuthnOrigin,
+			flags:  webAuthnFlagUP | webAuthnFlagUV,
+		}))
+		recOK := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/tap/"+tok, strings.NewReader(url.Values{
+			"webauthn_challenge_id": {cidB},
+			"webauthn_assertion":    {string(asB)},
+		}.Encode()), postHeaders, testWebAuthnSelfAddr, cookieB)
+		if recOK.Code != http.StatusOK || !f.answered() {
+			t.Fatalf("legitimate approval after rejections = %d answered=%v, want 200 answered (body=%s)", recOK.Code, f.answered(), recOK.Body.String())
+		}
+	})
+}

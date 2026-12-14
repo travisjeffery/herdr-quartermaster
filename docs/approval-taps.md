@@ -14,6 +14,8 @@ enumerated options (see "needs_me questions" below).
 enabled = true
 devices = ["iphone181"]   # Tailscale node names allowed to tap (`tailscale status`); human-only devices
 # port = 8642             # on this machine's Tailscale address only
+# tls = true              # opt-in Tailscale HTTPS cert loading & background renewal
+# self_host_webauthn = true  # opt-in W3C WebAuthn passkey gate for local /desk access (requires tls = true)
 ```
 
 Every device listed must be one a human operates and that runs no agents;
@@ -513,12 +515,139 @@ authorizes in view. That includes `CRITICAL:` questions: they are reserved
 for TJ, and a tap *is* TJ. The coordinator's own rules for answering
 `needs_me` questions are unchanged.
 
+## Opt-in Tailscale HTTPS (`tls = true`)
+
+By default, `[tap]` serves plain HTTP on this machine's Tailscale IPv4 address
+(unchanged). Setting `tls = true` under `[tap]` enables opt-in HTTPS on the
+same Tailscale-bound listener (never `0.0.0.0`, minimum TLS 1.2):
+
+```toml
+[tap]
+enabled = true
+devices = ["iphone181"]
+tls = true
+# tls_domain = "host.example-tailnet.ts.net"  # optional; defaults to Tailscale CertDomains[0]
+# tls_cert_file = "/path/to/fullchain.pem"    # optional explicit PEM pair (skips Tailscale cert fetch)
+# tls_key_file = "/path/to/privkey.pem"
+```
+
+- **Automatic Tailscale cert loading & renewal:** When `tls_cert_file` and
+  `tls_key_file` are unset, Quartermaster discovers the host's Tailscale
+  certificate domain from `CertDomains` in Tailscale LocalAPI
+  (`/localapi/v0/status?peers=false`, falling back to `tailscale status --json`),
+  fetches the certificate and private key via LocalAPI
+  (`/localapi/v0/cert/<domain>?type=pair`, falling back to `tailscale cert`),
+  caches them atomically with mode `0600` under `<state>/tap/tls/`, validates
+  the keypair, hostname, and expiry, and renews/hot-swaps the certificate in
+  memory automatically before expiration (within 14 days of expiry) without
+  restarting the listener.
+- **Linux non-root `tailscaled` permission:** On Linux, `tailscaled` only
+  serves `/localapi/v0/cert/...` to non-root callers when `TS_PERMIT_CERT_UID`
+  is set in `/etc/default/tailscaled` (for example `TS_PERMIT_CERT_UID=<user>`,
+  followed by restarting `tailscaled`). Alternatively, provision files with
+  `sudo tailscale cert` and point `tls_cert_file` and `tls_key_file` at them;
+  Quartermaster hot-reloads those files periodically when updated on disk.
+- **Fail-closed startup:** When `tls = true` and a valid certificate cannot be
+  fetched, loaded, or matched to `tls_domain`, the tap server refuses to start
+  and never falls back to plaintext HTTP.
+- **Consistent `https://` URLs:** With `tls = true`, `quartermaster tap url`,
+  `quartermaster tap links`, `/tap-links/<bead>`, `/desk`, and `/events`
+  (`inbox_url`) all emit `https://<tls_domain>:<port>/...`.
+
+## Opt-in self-host W3C WebAuthn passkey gate (`self_host_webauthn = true`)
+
+By default, requests originating from the host machine itself are strictly
+refused on every route because local agents share the host's tailnet IP.
+Opt-in W3C WebAuthn passkey mode allows the operator to open `/desk` from a
+browser or desktop web app on the same host by proving human presence with an
+enrolled passkey (such as a Bitwarden passkey, YubiKey, or platform
+authenticator):
+
+```toml
+[tap]
+enabled = true
+devices = ["iphone181"]            # optional when self_host_webauthn = true; remote devices keep working over HTTPS
+tls = true
+self_host_webauthn = true
+# self_host_webauthn_rp_id = ""    # optional; defaults to the TLS hostname
+# self_host_webauthn_session_ttl = "8h"   # bounded between 5m and 24h
+# self_host_webauthn_require_uv = false   # set true to require PIN/biometric User Verification (UV)
+```
+
+### Fail-closed boundaries
+
+- **HTTPS required:** `self_host_webauthn = true` requires `enabled = true` and
+  `tls = true`. Self-host requests fail closed (`403`) whenever
+  `self_host_webauthn` is false, `tls` is off, the request did not arrive over
+  TLS, or zero active passkeys are enrolled.
+- **Remote devices unchanged:** Listed remote human-only `[tap] devices`
+  continue authenticating over HTTPS via `tailscale whois` without needing a
+  passkey. When `self_host_webauthn = true`, `devices` may also be left empty
+  if only local passkey access is desired.
+- **Headless routes stay non-self-host:** `/v1/*`, `/tap-links/*`, and
+  `/events` never accept self-host requests, even when `self_host_webauthn` is
+  enabled.
+
+### Enrolling, listing, and revoking passkeys
+
+Passkey enrollment and revocation require an interactive operator terminal
+(TTY) and are refused under `QUARTERMASTER_LAYER=exec` (Layer 2):
+
+```sh
+quartermaster tap passkey enroll --label "Bitwarden" [--ttl 5m]
+quartermaster tap passkey list [--all] [--json]
+quartermaster tap passkey revoke <credential-id-or-prefix>
+```
+
+1. `quartermaster tap passkey enroll` asks for interactive confirmation, writes
+   an enrollment ceremony record to `<state>/tap/enroll_ceremony.json` (mode
+   `0600`) containing only `SHA-256(code)` (never the raw one-time code, capped
+   at 5 failed attempts), and prints a short-lived HTTPS URL
+   (`https://<tls_domain>:<port>/desk/auth/enroll#code=...`) for the browser
+   (the page scrubs `#code=` from browser history immediately).
+2. Completing the browser passkey prompt verifies the W3C WebAuthn attestation
+   object (`ES256`/P-256, `EdDSA`/Ed25519, or `RS256` >= 2048-bit) and stores
+   only the **public key and metadata** in `<state>/tap/passkeys.json` (mode
+   `0600`). Private keys never leave the authenticator.
+3. `quartermaster tap passkey revoke <id-or-prefix>` marks the credential
+   revoked in `passkeys.json` and immediately invalidates any active in-memory
+   sessions and live `/desk/events` SSE streams bound to that passkey.
+
+### Ephemeral session vs. fresh per-approval hard wall
+
+- **Unlock session (read + Desk Chat only):** Unlocking `/desk` with a passkey
+  sets an ephemeral, in-memory-only cookie `__Host-qm_desk_session`
+  (`Secure; HttpOnly; SameSite=Strict; Path=/`). Session tokens are never
+  written to disk and vanish on server restart, clicking **Lock** (`POST
+  /desk/auth/logout`), TTL expiry, or passkey revocation.
+- **Fresh per-approval hard wall:** A session cookie **never** authorizes an
+  approval on its own. Every self-host approval POST (`/tap/<token>`,
+  `/desk/plan/<digest>`, `/desk/distill/<id>/<action>`, and `/inbox/*`
+  aliases) requires a fresh, single-use, session-bound, target-bound WebAuthn
+  assertion minted via `POST /desk/auth/assertion/options`. The signed
+  challenge binds the exact target (bead, prompt/question hash, selected option,
+  normalized free-text SHA-256, plan digest, or distill proposal ID/action/reason
+  hash), and the server verifies RP ID, exact `https://` origin,
+  `clientDataJSON.type == "webauthn.get"`, `crossOrigin == false`, `UP` (and
+  `UV` when `self_host_webauthn_require_uv = true`), cryptographic signature,
+  and monotonic `signCount` for hardware/counter authenticators before spending
+  any tap nonce.
+- **Audit notes:** Self-host approvals include both device and passkey identity
+  in bead notes and `journal.jsonl`, for example:
+  `PROMPT ANSWERED: 1 Yes ... by TJ via tap (device workstation, passkey Bitwarden [a1b2c3d4e5])`.
+
 ## Rollback and failure modes
 
 - **Off switch:** set `[tap] enabled = false` (or delete the section) and
-  restart the ticker. No listener, no `/inbox`, no links minted, and
+  restart the ticker. No listener, no `/inbox` or `/desk`, no links minted, and
   `quartermaster tap links` / `quartermaster tap url` refuse. Outstanding
   links die with the listener.
+- **Disable self-host WebAuthn or TLS independently:** set
+  `self_host_webauthn = false` to restore strict self-host refusal immediately
+  (checked live on every request), or revoke individual credentials with
+  `quartermaster tap passkey revoke <id>`. Set `tls = false` and restart the
+  ticker to return to plaintext tailnet HTTP (if `self_host_webauthn` is also
+  disabled).
 - **Revoke everything now:** delete `~/.local/state/quartermaster/tap/secret`;
   every outstanding link's signature stops verifying. A new key is made on
   next use.
@@ -545,9 +674,16 @@ matters, since workers can read the inbox. A worker on a remote worker host
 is refused only while its node stays out of `[tap] devices`, which is why
 the list must stay human-only (validation refuses a host's configured
 `tailnet_node`). What this does not defend against is the standing
-advisory limit: an agent running as TJ on this machine can
-read `tap/secret`, mint its own links, or simply run `quartermaster answer
---by TJ` — taps neither widen nor narrow that, and `--by TJ` remains a label
-until the executor owns credentials. The prompt text a tap page renders is
-screen text the agent controls; it is HTML-escaped, and the page takes no
-action without a press.
+advisory limit: an agent running as the same OS user on this machine can
+read `tap/secret`, modify local files such as `config.toml` or
+`<state>/tap/passkeys.json`, or invoke local CLI commands outside Layer 2 —
+until Quartermaster runs under a separate OS privilege boundary. With
+`self_host_webauthn = true`, no session tokens, raw enrollment codes, or
+private passkey material are ever written to disk (sessions live strictly in
+process memory, `enroll_ceremony.json` stores only a SHA-256 hash, and
+`passkeys.json` stores only public keys), so a read-only local process cannot
+unlock `/desk` or forge a per-approval assertion; removing the same-OS-user
+write surface remains a separate OS-isolation boundary. The prompt text a tap
+page renders is screen text the agent controls; it is HTML-escaped, and the
+page takes no action without a press (and, on self-host, a fresh WebAuthn
+passkey assertion).

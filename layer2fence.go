@@ -73,6 +73,9 @@ func layer2OperatorFence(cfg Config, getenv func(string) string, args []string) 
 	if args[0] == "autonomy" && layer2AutonomyChange(args[1:]) {
 		return fmt.Errorf("%w: `quartermaster autonomy %s` changes the dial as %s (%s=%s); only %s changes a level, from the desk session; run each step as yourself (--by coordinator, the default) within the level it has", errLayer2Operator, args[1], op, layerEnv, layerExec, op)
 	}
+	if len(args) >= 3 && args[0] == "tap" && args[1] == "passkey" && (args[2] == "enroll" || args[2] == "revoke") {
+		return fmt.Errorf("%w: `quartermaster tap passkey %s` is operator-only (%s=%s)", errLayer2Operator, args[2], layerEnv, layerExec)
+	}
 	by, given := byFlagValue(args[1:])
 	if !given && len(args) > 1 && args[0] == "job" && args[1] == "cancel" {
 		// job cancel defaults to the operator.

@@ -154,6 +154,8 @@ Usage:
                                                        is enabled and Tailscale resolves (fails closed otherwise)
   quartermaster tap serve                              run the tap endpoint in the foreground (the ticker
                                                        runs it too when [tap] is on)
+  quartermaster tap passkey enroll|list|revoke         enroll (interactive TTY), list, or revoke W3C WebAuthn
+                                                       passkeys for opt-in Tailscale HTTPS self-host /desk access
   quartermaster gate plan <file|-> [--expect op=N,...] print a pulumi preview --json or tofu show -json
                 [--target T]                           plan's class on target T (5/6/7 by [autonomy] prod/dev, 8
                                                        delete/replace in prod or stateful, 9 widespread or
