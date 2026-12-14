@@ -314,7 +314,7 @@ func computeChildProgress(sets ...[]Bead) map[string]ChildProgress {
 	return out
 }
 
-func hasActiveWorkflowRun(runs []Run) bool {
+func visibilityHasActiveRun(runs []Run) bool {
 	for _, r := range runs {
 		if r.Status != "" && r.Status != "completed" {
 			return true
@@ -337,7 +337,7 @@ func lifecycleStage(th Thread) string {
 		return StageFailing
 	case ds.Gate == GateReady:
 		return StageReady
-	case ds.RollingOut || hasActiveWorkflowRun(th.Runs):
+	case ds.RollingOut || visibilityHasActiveRun(th.Runs):
 		return StageRollout
 	case th.PR != nil && th.PR.State == "OPEN" && th.Checks.Pending > 0:
 		return StageCI
