@@ -686,6 +686,9 @@ func run(args []string) error {
 			return err
 		}
 		fmt.Println(msg)
+		if cfg.Reaper.reapOnClose() {
+			reapClosedBeadPanes(cfg, h.on(cfg.coordSocket()), pos[0], os.Stderr)
+		}
 	case "close":
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|%s]", cfg.operatorName())
@@ -696,7 +699,13 @@ func run(args []string) error {
 		if cfg.isAuthoritativeV2() && (strings.TrimSpace(*by) == "" || cfg.isOperator(*by)) {
 			return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanEval), *jsonFlag, os.Stdout)
 		}
-		return closeBead(cfg, liveCloseEnv(cfg), pos[0], *reasonFlag, *by, os.Stdout)
+		if err := closeBead(cfg, liveCloseEnv(cfg), pos[0], *reasonFlag, *by, os.Stdout); err != nil {
+			return err
+		}
+		if cfg.Reaper.reapOnClose() {
+			reapClosedBeadPanes(cfg, h.on(cfg.coordSocket()), pos[0], os.Stderr)
+		}
+		return nil
 	case "sweep":
 		return sweep(cfg, liveSweepEnv(h), *yes, os.Stdout)
 	case "resume":

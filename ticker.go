@@ -394,6 +394,8 @@ type Ticker struct {
 	linearPoll      func([]string) (map[string]linearIssue, error)
 	paneReapClose   func(host, pane string) error
 	paneReapObserve func() ([]Agent, bool, error)
+	paneReapEnv     *paneReapEnv
+	reapGate        *paneReapGate
 	now             func() time.Time
 }
 
@@ -406,7 +408,7 @@ func (t Ticker) clock() time.Time {
 
 func newTicker(cfg Config, logger *log.Logger) Ticker {
 	h := newHerdr().on(cfg.coordSocket())
-	return Ticker{cfg: cfg, herdr: h, beads: Beads{}, gh: GH{repo: cfg.Repo}, log: logger, side: newSidebar(h, cfg.tick(), logger), scheduleGate: &scheduleTickerGate{}}
+	return Ticker{cfg: cfg, herdr: h, beads: Beads{}, gh: GH{repo: cfg.Repo}, log: logger, side: newSidebar(h, cfg.tick(), logger), scheduleGate: &scheduleTickerGate{}, reapGate: &paneReapGate{}}
 }
 
 // gather joins beads, agents and PRs into threads. Only beads a worker could
@@ -1288,7 +1290,7 @@ func (t Ticker) once(st *TickerState) error {
 		}
 		t.leftActive(st, id, prev, agents, now)
 	}
-	t.reapPanes(st, threads, agents, agentsComplete, promptedThisTick, now)
+	t.reapPanesWithAll(st, threads, allBeads, true, agents, agentsComplete, promptedThisTick, now)
 	if verifyDue(t.cfg, *st, now) {
 		t.verifyWithHealth(st, now)
 	}
@@ -1568,15 +1570,17 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 	// planner keeps the mark through the grace window so a discovery
 	// gap on the departure pass cannot leak the finished pane.
 	reapPending := false
-	if mark, ok := closedReapMark(b, prev, now); ok {
-		if hasAgent && a.PaneID != "" {
-			mark = bindMark(mark, a)
-			reapPending = a.Backend != rpcBackend
+	if t.cfg.Reaper.enabled() {
+		if mark, ok := closedReapMark(b, prev, now); ok {
+			if hasAgent && a.PaneID != "" {
+				mark = bindMark(mark, a)
+				reapPending = a.Backend != rpcBackend
+			}
+			if st.PaneReaps == nil {
+				st.PaneReaps = map[string]paneReapMark{}
+			}
+			st.PaneReaps[id] = mark
 		}
-		if st.PaneReaps == nil {
-			st.PaneReaps = map[string]paneReapMark{}
-		}
-		st.PaneReaps[id] = mark
 	}
 	if b.Status == StatusClosed {
 		summary := fmt.Sprintf("%s closed", id)

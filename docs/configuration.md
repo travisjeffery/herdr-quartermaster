@@ -183,6 +183,17 @@ interval_seconds = 300    # how often the sweep runs; 0 disables
 grace_seconds = 600       # untouched grace window after bead update / merge / run start
 max_per_pass = 5          # max orphan beads acted on per sweep pass; 0 disables
 
+[reaper]                  # automatic reaping of finished/idle Herdr worker panes and stale agy ACP sidecars
+enabled = true            # set false to disable all automatic pane and sidecar reaping
+finished_grace = "10m"    # grace before closing panes for closed/merged beads or completed/superseded helpers ("0s" = immediate)
+idle_ttl = "30m"          # idle time at rest before closing open needs_me/blocked/done panes ("0s" disables idle-TTL reaping)
+reap_needs_me = true      # allow idle-TTL reaping of idle panes waiting at needs_me (transcripts/worktrees stay intact for resume)
+reap_blocked = true       # allow idle-TTL reaping of idle panes on blocked beads
+reap_idle = true          # allow idle-TTL reaping of idle/done panes on open/in_progress beads with no active delivery/prompt
+reap_on_close = true      # immediately reap eligible unfocused idle/done panes on `quartermaster close` and `quartermaster resolve`
+sidecar_ttl = "6h"        # idle age before SIGTERMing stale worker `agy acp --gemini-dir` sidecars and clearing stale keyring sentinels ("0s" disables)
+sidecar_interval = "5m"   # periodic sweep interval for untracked closed panes and stale agy ACP sidecars ("0s" disables periodic sweeps)
+
 [inbox_runner]            # opt-in headless coordinator turns for allowlisted inbox events (docs/inbox-runner.md)
 enabled = false           # opt-in; set false and restart ticker to roll back
 idle_seconds = 120        # min eligible item age and interactive coordinator idle window

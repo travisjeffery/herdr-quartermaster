@@ -1884,3 +1884,135 @@ service-api = "Api_Svc"
 		})
 	}
 }
+
+func TestReaperConfigValidationAndDefaults(t *testing.T) {
+	writeCfg := func(t *testing.T, body string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("defaults when [reaper] omitted", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\n")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if !cfg.Reaper.enabled() || !cfg.Reaper.reapNeedsMe() || !cfg.Reaper.reapBlocked() || !cfg.Reaper.reapIdle() || !cfg.Reaper.reapOnClose() {
+			t.Fatalf("reaper defaults should all be enabled: %+v", cfg.Reaper)
+		}
+		if cfg.Reaper.finishedGrace() != 10*time.Minute {
+			t.Errorf("finishedGrace = %v, want 10m", cfg.Reaper.finishedGrace())
+		}
+		if cfg.Reaper.idleTTL() != 30*time.Minute {
+			t.Errorf("idleTTL = %v, want 30m", cfg.Reaper.idleTTL())
+		}
+		if cfg.Reaper.sidecarTTL() != 6*time.Hour {
+			t.Errorf("sidecarTTL = %v, want 6h", cfg.Reaper.sidecarTTL())
+		}
+		if cfg.Reaper.sidecarInterval() != 5*time.Minute {
+			t.Errorf("sidecarInterval = %v, want 5m", cfg.Reaper.sidecarInterval())
+		}
+	})
+
+	t.Run("explicit valid settings and zero durations", func(t *testing.T) {
+		writeCfg(t, `
+repo = "/tmp/repo"
+
+[reaper]
+enabled = true
+finished_grace = "2m"
+idle_ttl = "45m"
+reap_needs_me = false
+reap_blocked = true
+reap_idle = false
+reap_on_close = false
+sidecar_ttl = "0s"
+sidecar_interval = "0s"
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if !cfg.Reaper.enabled() || cfg.Reaper.reapNeedsMe() || !cfg.Reaper.reapBlocked() || cfg.Reaper.reapIdle() || cfg.Reaper.reapOnClose() {
+			t.Fatalf("unexpected reaper toggles: %+v", cfg.Reaper)
+		}
+		if cfg.Reaper.finishedGrace() != 2*time.Minute || cfg.Reaper.idleTTL() != 45*time.Minute || cfg.Reaper.sidecarTTL() != 0 || cfg.Reaper.sidecarInterval() != 0 {
+			t.Fatalf("unexpected reaper durations: grace=%v idle=%v sidecar=%v interval=%v",
+				cfg.Reaper.finishedGrace(), cfg.Reaper.idleTTL(), cfg.Reaper.sidecarTTL(), cfg.Reaper.sidecarInterval())
+		}
+	})
+
+	t.Run("enabled=false overrides all sub-toggles", func(t *testing.T) {
+		writeCfg(t, `
+repo = "/tmp/repo"
+
+[reaper]
+enabled = false
+reap_needs_me = true
+reap_blocked = true
+reap_idle = true
+reap_on_close = true
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if cfg.Reaper.enabled() || cfg.Reaper.reapNeedsMe() || cfg.Reaper.reapBlocked() || cfg.Reaper.reapIdle() || cfg.Reaper.reapOnClose() {
+			t.Fatalf("enabled=false must disable all reaper toggles: %+v", cfg.Reaper)
+		}
+	})
+
+	invalid := map[string]struct {
+		toml string
+		want string
+	}{
+		"unknown key": {
+			toml: "repo = \"/tmp/repo\"\n[reaper]\nidle_tl = \"30m\"\n",
+			want: "[reaper] unknown setting",
+		},
+		"malformed finished_grace": {
+			toml: "repo = \"/tmp/repo\"\n[reaper]\nfinished_grace = \"soon\"\n",
+			want: "[reaper] finished_grace",
+		},
+		"negative finished_grace": {
+			toml: "repo = \"/tmp/repo\"\n[reaper]\nfinished_grace = \"-1m\"\n",
+			want: "[reaper] finished_grace",
+		},
+		"malformed idle_ttl": {
+			toml: "repo = \"/tmp/repo\"\n[reaper]\nidle_ttl = \"never\"\n",
+			want: "[reaper] idle_ttl",
+		},
+		"negative idle_ttl": {
+			toml: "repo = \"/tmp/repo\"\n[reaper]\nidle_ttl = \"-5m\"\n",
+			want: "[reaper] idle_ttl",
+		},
+		"malformed sidecar_ttl": {
+			toml: "repo = \"/tmp/repo\"\n[reaper]\nsidecar_ttl = \"bad\"\n",
+			want: "[reaper] sidecar_ttl",
+		},
+		"negative sidecar_ttl": {
+			toml: "repo = \"/tmp/repo\"\n[reaper]\nsidecar_ttl = \"-1h\"\n",
+			want: "[reaper] sidecar_ttl",
+		},
+		"malformed sidecar_interval": {
+			toml: "repo = \"/tmp/repo\"\n[reaper]\nsidecar_interval = \"bad\"\n",
+			want: "[reaper] sidecar_interval",
+		},
+		"negative sidecar_interval": {
+			toml: "repo = \"/tmp/repo\"\n[reaper]\nsidecar_interval = \"-10s\"\n",
+			want: "[reaper] sidecar_interval",
+		},
+	}
+	for name, tc := range invalid {
+		t.Run("reject/"+name, func(t *testing.T) {
+			writeCfg(t, tc.toml)
+			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("loadConfig() err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
