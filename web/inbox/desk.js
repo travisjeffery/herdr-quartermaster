@@ -7,6 +7,7 @@
   const TAB_KEY = 'qm_inbox_tab_v1';
   const AUTOREFRESH_KEY = 'qm_inbox_autorefresh';
   const MARKDOWN_KEY = 'qm_desk_markdown_v1';
+  const ACTIVITY_MODE_KEY = 'qm_desk_activity_mode_v1';
   const KEYBIND_MODE_KEY = 'qm_desk_keybind_mode_v1';
   const COMPOSER_PLACEHOLDERS = Object.freeze({
     standard: 'Message desk… (Cmd/Ctrl+Enter to send)',
@@ -72,6 +73,12 @@
 
   const loadMarkdownPreference = () => storageGet(window.localStorage, MARKDOWN_KEY) !== 'raw';
 
+  const normalizeActivityMode = (raw) =>
+    typeof raw === 'string' && raw.trim().toLowerCase() === 'responses' ? 'responses' : 'all';
+
+  const loadResponsesOnlyPreference = () =>
+    normalizeActivityMode(storageGet(window.localStorage, ACTIVITY_MODE_KEY)) === 'responses';
+
   const loadDraftState = () => {
     const raw = storageGet(window.localStorage, DRAFT_KEY);
     if (!raw) {
@@ -110,6 +117,21 @@
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
+  };
+
+  const hasVisibleTextSegment = (seg) =>
+    Boolean(seg && seg.kind === 'text' && typeof seg.text === 'string' && seg.text.trim().length > 0);
+
+  const buildWorkingIndicatorBubble = () => {
+    const working = el('div', 'msg-bubble msg-working');
+    working.setAttribute('data-desk-working', 'true');
+    working.setAttribute('role', 'status');
+    working.setAttribute('aria-live', 'polite');
+    const dot = el('span', 'working-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    working.appendChild(dot);
+    working.appendChild(el('span', 'working-label', 'Working…'));
+    return working;
   };
 
   const clearChildren = (node) => {
@@ -454,6 +476,8 @@
       sessionTag: document.getElementById('desk-session-tag'),
       formatMdBtn: document.getElementById('desk-format-md-btn'),
       formatRawBtn: document.getElementById('desk-format-raw-btn'),
+      activityAllBtn: document.getElementById('desk-activity-all-btn'),
+      activityResponsesBtn: document.getElementById('desk-activity-responses-btn'),
       rotateBtn: document.getElementById('desk-rotate-btn'),
       reconnectBtn: document.getElementById('desk-reconnect-btn'),
       banners: document.getElementById('desk-banners'),
@@ -595,6 +619,7 @@
       liveAckedIds: Object.create(null),
       openThinking: Object.create(null),
       renderMarkdown: loadMarkdownPreference(),
+      responsesOnly: loadResponsesOnlyPreference(),
       keybindMode: initialKeybindMode,
       textBubbleRefs: [],
       sending: false,
@@ -742,8 +767,24 @@
       }
     };
 
+    const syncActivityControls = () => {
+      const responsesOnly = state.responsesOnly;
+      if (dom.activityAllBtn) {
+        dom.activityAllBtn.classList.toggle('active', !responsesOnly);
+        dom.activityAllBtn.setAttribute('aria-pressed', responsesOnly ? 'false' : 'true');
+      }
+      if (dom.activityResponsesBtn) {
+        dom.activityResponsesBtn.classList.toggle('active', responsesOnly);
+        dom.activityResponsesBtn.setAttribute('aria-pressed', responsesOnly ? 'true' : 'false');
+      }
+      if (dom.timeline) {
+        dom.timeline.setAttribute('data-activity-mode', responsesOnly ? 'responses' : 'all');
+      }
+    };
+
     const syncControls = () => {
       syncFormatControls();
+      syncActivityControls();
       syncKeybindControls();
       const view = computeStatusView(state);
       if (dom.headerDot) dom.headerDot.className = view.dotClass;
@@ -1894,6 +1935,79 @@
       rerenderAssistantTextBubbles();
     };
 
+    const setResponsesOnlyMode = (enabled) => {
+      const next = Boolean(enabled);
+      if (state.responsesOnly === next) return;
+      state.responsesOnly = next;
+      storageSet(window.localStorage, ACTIVITY_MODE_KEY, next ? 'responses' : 'all');
+      syncActivityControls();
+      renderTimeline();
+    };
+
+    const renderAssistantTurn = (item) => {
+      const responsesOnly = state.responsesOnly;
+      const wrap = el('div', 'msg msg-assistant');
+      if (item.turnId) wrap.setAttribute('data-turn-id', item.turnId);
+      let renderedContent = false;
+      for (const seg of item.segments) {
+        if (seg.kind === 'thinking') {
+          if (responsesOnly) continue;
+          renderedContent = true;
+          const details = el('details', 'msg-thinking');
+          if (state.openThinking[seg.id]) details.open = true;
+          details.addEventListener('toggle', () => {
+            state.openThinking[seg.id] = details.open;
+          });
+          details.appendChild(el('summary', '', seg.streaming ? 'Thinking…' : 'Thinking'));
+          details.appendChild(el('pre', '', seg.text));
+          wrap.appendChild(details);
+        } else if (seg.kind === 'tool') {
+          if (responsesOnly) continue;
+          renderedContent = true;
+          const tool = seg.tool;
+          const chip = el('div', 'tool-chip');
+          let dotCls = 'tool-dot';
+          let suffix = ' (running…)';
+          if (tool.done) {
+            dotCls = tool.error ? 'tool-dot err' : 'tool-dot ok';
+            suffix = tool.error ? ' (error)' : ' (done)';
+          }
+          chip.appendChild(el('span', dotCls));
+          const body = el('div', 'tool-body');
+          body.appendChild(el('div', 'tool-name', `${tool.name}${suffix}`));
+          if (tool.summary) body.appendChild(el('div', 'tool-summary', tool.summary));
+          chip.appendChild(body);
+          const toolsBox = el('div', 'msg-tools');
+          toolsBox.appendChild(chip);
+          wrap.appendChild(toolsBox);
+        } else if (
+          seg.kind === 'text' &&
+          (responsesOnly ? hasVisibleTextSegment(seg) : Boolean(seg.text))
+        ) {
+          renderedContent = true;
+          const bubble = el('div', 'msg-bubble');
+          populateAssistantTextBubble(bubble, seg);
+          state.textBubbleRefs.push({ node: bubble, seg });
+          wrap.appendChild(bubble);
+        }
+      }
+      if (!renderedContent) {
+        if (item.streaming) {
+          wrap.appendChild(
+            responsesOnly ? buildWorkingIndicatorBubble() : el('div', 'msg-bubble', '…'),
+          );
+        } else if (responsesOnly) {
+          return null;
+        }
+      }
+      const meta = el('div', 'msg-meta');
+      if (item.streaming) meta.appendChild(el('span', 'tag med', 'streaming'));
+      if (item.model) meta.appendChild(el('span', '', item.model));
+      if (item.at) meta.appendChild(el('span', '', formatShortTime(item.at)));
+      if (meta.childNodes.length > 0) wrap.appendChild(meta);
+      return wrap;
+    };
+
     const renderTimelineItem = (item) => {
       if (item.type === 'user') {
         const wrap = el('div', 'msg msg-user');
@@ -1909,54 +2023,7 @@
       }
 
       if (item.type === 'assistant') {
-        const wrap = el('div', 'msg msg-assistant');
-        let renderedContent = false;
-        for (const seg of item.segments) {
-          if (seg.kind === 'thinking') {
-            renderedContent = true;
-            const details = el('details', 'msg-thinking');
-            if (state.openThinking[seg.id]) details.open = true;
-            details.addEventListener('toggle', () => {
-              state.openThinking[seg.id] = details.open;
-            });
-            details.appendChild(el('summary', '', seg.streaming ? 'Thinking…' : 'Thinking'));
-            details.appendChild(el('pre', '', seg.text));
-            wrap.appendChild(details);
-          } else if (seg.kind === 'tool') {
-            renderedContent = true;
-            const tool = seg.tool;
-            const chip = el('div', 'tool-chip');
-            let dotCls = 'tool-dot';
-            let suffix = ' (running…)';
-            if (tool.done) {
-              dotCls = tool.error ? 'tool-dot err' : 'tool-dot ok';
-              suffix = tool.error ? ' (error)' : ' (done)';
-            }
-            chip.appendChild(el('span', dotCls));
-            const body = el('div', 'tool-body');
-            body.appendChild(el('div', 'tool-name', `${tool.name}${suffix}`));
-            if (tool.summary) body.appendChild(el('div', 'tool-summary', tool.summary));
-            chip.appendChild(body);
-            const toolsBox = el('div', 'msg-tools');
-            toolsBox.appendChild(chip);
-            wrap.appendChild(toolsBox);
-          } else if (seg.kind === 'text' && seg.text) {
-            renderedContent = true;
-            const bubble = el('div', 'msg-bubble');
-            populateAssistantTextBubble(bubble, seg);
-            state.textBubbleRefs.push({ node: bubble, seg });
-            wrap.appendChild(bubble);
-          }
-        }
-        if (!renderedContent && item.streaming) {
-          wrap.appendChild(el('div', 'msg-bubble', '…'));
-        }
-        const meta = el('div', 'msg-meta');
-        if (item.streaming) meta.appendChild(el('span', 'tag med', 'streaming'));
-        if (item.model) meta.appendChild(el('span', '', item.model));
-        if (item.at) meta.appendChild(el('span', '', formatShortTime(item.at)));
-        if (meta.childNodes.length > 0) wrap.appendChild(meta);
-        return wrap;
+        return renderAssistantTurn(item);
       }
 
       if (item.type === 'rotated') {
@@ -2001,16 +2068,36 @@
         return;
       }
 
+      let renderedCount = 0;
       for (const item of state.items) {
-        dom.timeline.appendChild(renderTimelineItem(item));
+        const node = renderTimelineItem(item);
+        if (node) {
+          dom.timeline.appendChild(node);
+          renderedCount += 1;
+        }
+      }
+
+      if (renderedCount === 0) {
+        const hiddenMsg = state.responsesOnly
+          ? 'No assistant responses yet — thinking and tool activity hidden. Switch to All to view.'
+          : state.alive
+            ? 'Connected to the supervised desk daemon. Send a message below to start a turn.'
+            : 'No desk chat history yet.';
+        dom.timeline.appendChild(el('div', 'desk-empty', hiddenMsg));
       }
 
       if (shouldStick) {
         scrollToBottom();
       } else {
         const maxScroll = Math.max(0, dom.timeline.scrollHeight - dom.timeline.clientHeight);
-        dom.timeline.scrollTop = Math.min(prevScrollTop, maxScroll);
-        dom.jumpBtn?.classList.remove('hidden');
+        const clamped = Math.min(prevScrollTop, maxScroll);
+        dom.timeline.scrollTop = clamped;
+        if (dom.timeline.scrollHeight - clamped - dom.timeline.clientHeight < 60) {
+          state.stickToBottom = true;
+          dom.jumpBtn?.classList.add('hidden');
+        } else {
+          dom.jumpBtn?.classList.remove('hidden');
+        }
       }
       state.suppressScrollSync = false;
     };
@@ -2577,6 +2664,8 @@
     });
     dom.formatMdBtn?.addEventListener('click', () => setMarkdownMode(true));
     dom.formatRawBtn?.addEventListener('click', () => setMarkdownMode(false));
+    dom.activityAllBtn?.addEventListener('click', () => setResponsesOnlyMode(false));
+    dom.activityResponsesBtn?.addEventListener('click', () => setResponsesOnlyMode(true));
     dom.keybindStdBtn?.addEventListener('click', () => setKeybindMode('standard'));
     dom.keybindEmacsBtn?.addEventListener('click', () => setKeybindMode('emacs'));
     dom.keybindVimBtn?.addEventListener('click', () => setKeybindMode('vim'));

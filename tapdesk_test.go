@@ -797,6 +797,11 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		`id="desk-format-raw-btn"`,
 		`data-desk-format="markdown"`,
 		`data-desk-format="raw"`,
+		`id="desk-activity-all-btn"`,
+		`id="desk-activity-responses-btn"`,
+		`data-desk-activity="all"`,
+		`data-desk-activity="responses"`,
+		`aria-label="Assistant activity visibility"`,
 		`id="desk-rotate-btn"`,
 		`id="desk-composer"`,
 		`id="desk-input"`,
@@ -811,6 +816,7 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		"Externally blocked task",
 		"qm_desk_draft_v1",
 		"qm_desk_markdown_v1",
+		"qm_desk_activity_mode_v1",
 		"qm_desk_keybind_mode_v1",
 		"qmDeskMarkdown",
 		"qmDeskKeybinds",
@@ -824,6 +830,40 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Errorf("GET /desk HTML missing %q", want)
 		}
+	}
+
+	// Structurally verify the Desk Chat header actions include both segmented controls
+	// (Markdown/Raw and All/Responses) with accessible group & aria-pressed attributes.
+	deskSec := parseHTMLSectionByMarker(t, html, `<section id="desk"`)
+	headActions := deskSec.findByClass("desk-head-actions")
+	if len(headActions) != 1 {
+		t.Fatalf("expected 1 .desk-head-actions inside #desk, got %d", len(headActions))
+	}
+	segs := headActions[0].findByClass("desk-seg")
+	if len(segs) != 2 {
+		t.Fatalf("expected 2 .desk-seg groups in .desk-head-actions, got %d", len(segs))
+	}
+	if segs[0].Attrs["role"] != "group" || segs[0].Attrs["aria-label"] != "Assistant message format" {
+		t.Errorf("first .desk-seg attrs = %+v", segs[0].Attrs)
+	}
+	actSeg := segs[1]
+	if actSeg.Attrs["role"] != "group" || actSeg.Attrs["aria-label"] != "Assistant activity visibility" {
+		t.Errorf("activity .desk-seg attrs = %+v", actSeg.Attrs)
+	}
+	actBtns := actSeg.findByClass("desk-seg-btn")
+	if len(actBtns) != 2 {
+		t.Fatalf("expected 2 buttons in activity toggle group, got %d", len(actBtns))
+	}
+	allBtn, respBtn := actBtns[0], actBtns[1]
+	if allBtn.Tag != "button" || allBtn.Attrs["type"] != "button" || allBtn.Attrs["id"] != "desk-activity-all-btn" ||
+		allBtn.Attrs["data-desk-activity"] != "all" || allBtn.Attrs["aria-pressed"] != "true" || !allBtn.hasClass("active") ||
+		strings.TrimSpace(allBtn.fullText()) != "All" {
+		t.Errorf("unexpected All toggle button: tag=%q classes=%v attrs=%+v text=%q", allBtn.Tag, allBtn.Classes, allBtn.Attrs, allBtn.fullText())
+	}
+	if respBtn.Tag != "button" || respBtn.Attrs["type"] != "button" || respBtn.Attrs["id"] != "desk-activity-responses-btn" ||
+		respBtn.Attrs["data-desk-activity"] != "responses" || respBtn.Attrs["aria-pressed"] != "false" || respBtn.hasClass("active") ||
+		strings.TrimSpace(respBtn.fullText()) != "Responses" {
+		t.Errorf("unexpected Responses toggle button: tag=%q classes=%v attrs=%+v text=%q", respBtn.Tag, respBtn.Classes, respBtn.Attrs, respBtn.fullText())
 	}
 }
 
@@ -1363,6 +1403,18 @@ func TestTapDeskKeybindsUnitSuite(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("web/inbox/keybinds_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTapDeskResponsesOnlyUnitSuite(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "desk_responses_test.mjs"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web/inbox/desk_responses_test.mjs failed: %v\n%s", err, string(out))
 	}
 }
 

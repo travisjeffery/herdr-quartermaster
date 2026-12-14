@@ -90,6 +90,25 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   (`qm_desk_markdown_v1`) and switches all assistant text bubbles immediately
   without losing unsent drafts, thinking-disclosure open state, scroll
   position, or live streaming deltas.
+- **All / Responses activity toggle:** Right alongside **Markdown / Raw** in
+  the Desk Chat header, the **All / Responses** segmented toggle persists in
+  browser `localStorage` (`qm_desk_activity_mode_v1`, safely falling back to
+  **All** when unset, unrecognized, or when `localStorage` is unavailable).
+  - **All (default):** Renders thinking disclosures, tool-call activity chips
+    (`codemode`, `bash`, `read`, and other tools), and assistant responses.
+  - **Responses:** Hides thinking blocks and tool-call rows at render time while
+    keeping every segment in memory (`turn.segments` is never dropped), so
+    switching back to **All** immediately restores all thinking blocks,
+    disclosure open states, and tool rows without reconnecting. While an active
+    assistant turn is streaming only thinking/tool activity before response text
+    arrives, the bubble shows a subtle pulsing **Working…** status indicator
+    that is replaced cleanly once assistant text streams in (respecting the
+    active **Markdown / Raw** mode). Settled assistant turns containing only
+    thinking/tool activity and zero response text are omitted instead of
+    rendering blank bubbles, while remaining retained in memory for **All**.
+    Toggling preserves unsent drafts, retryable `input_id`s, active keybind
+    modes, scroll-follow / jump-to-latest behavior, and per-request nonce CSP /
+    XSS-safe DOM rendering.
 - **Editor keybind modes (`Emacs` default; `Vim` / `Standard` opt-in):** The
   desk toolbar provides a compact mode selector (`Emacs`, `Vim`, `Standard`)
   persisted in browser `localStorage` (`qm_desk_keybind_mode_v1`). **Emacs** is

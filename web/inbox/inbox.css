@@ -261,6 +261,23 @@ h1{font-size:1.15rem;margin:0;letter-spacing:-0.015em;white-space:nowrap}
   border-bottom-left-radius:4px;
 }
 .msg-bubble.err{background:var(--crit-bg);border-color:var(--crit)}
+.msg-assistant .msg-bubble.msg-working,.msg-bubble.msg-working{
+  display:inline-flex;align-items:center;gap:8px;
+  color:var(--muted);font-size:.84rem;font-weight:500;
+  white-space:nowrap;
+}
+.working-dot{
+  width:8px;height:8px;border-radius:50%;flex:none;
+  background:var(--accent);
+  animation:qm-working-pulse 1.4s ease-in-out infinite;
+}
+@keyframes qm-working-pulse{
+  0%,100%{opacity:.32;transform:scale(.82)}
+  50%{opacity:1;transform:scale(1)}
+}
+@media (prefers-reduced-motion:reduce){
+  .working-dot{animation:none;opacity:.85}
+}
 .msg-bubble.msg-raw{white-space:pre-wrap;word-break:break-word}
 .msg-bubble.md-body{
   white-space:normal;word-break:break-word;overflow-wrap:anywhere;min-width:0;
