@@ -1201,6 +1201,7 @@ A step takes the highest class among its effects, including what it sets off (a 
 // grant: the notice only tells a running worker, which trusts it only as far
 // as `autonomy check` passes.
 const levelTag = "[quartermaster autonomy: level "
+const levelHoldSuffix = ", wait for answer]"
 
 // levelNotice tells bead id's worker its level is now n. It repeats the
 // brief's autonomy section, since a worker briefed before the dial lacks it.
@@ -1210,14 +1211,38 @@ func levelNotice(id string, n int, by string) string {
 		"If you are stopped at needs_me on a question not marked CRITICAL whose step's check now passes, set the bead back to in_progress, take your recommendation with an AUTO note, and carry on.\n"
 }
 
+// levelNoticeFor builds a mid-flight level-change notice. When holdNeedsMe is
+// true (used by human-gated /desk autonomy updates), the header carries an
+// explicit wait-for-answer marker honored by heldNotice across ticker outbox
+// passes and omits the needs_me self-resume sentence so an idle needs_me worker
+// is never woken directly until its wait is explicitly answered.
+func levelNoticeFor(id string, n int, by string, holdNeedsMe bool) string {
+	if !holdNeedsMe {
+		return levelNotice(id, n, by)
+	}
+	return fmt.Sprintf("%s%d, set by %s%s %s's autonomy level is %d now. Your `quartermaster autonomy check %s` calls use it from your next step, and a raise counts only as far as they pass.\n", levelTag, n, by, levelHoldSuffix, id, n, id) +
+		dialBrief(id)
+}
+
 // heldNotice says a queued notice must wait: one that lowers a worker whose
 // bead is at needs_me would read as the operator's answer and resume it, and its next
 // check fails anyway. One at the autonomous level goes through, so the worker
-// can take its recommendation.
+// can take its recommendation — unless the notice explicitly carries the
+// wait-for-answer marker (levelHoldSuffix), which always stays held while the
+// bead is at needs_me.
 func heldNotice(text string, needsMe bool) bool {
+	if !needsMe {
+		return false
+	}
+	firstLine, _, _ := strings.Cut(text, "\n")
+	if strings.HasPrefix(firstLine, levelTag) {
+		if header, _, ok := strings.Cut(firstLine, "]"); ok && strings.HasSuffix(header+"]", levelHoldSuffix) {
+			return true
+		}
+	}
 	var n int
 	_, err := fmt.Sscanf(strings.TrimPrefix(text, levelTag), "%d", &n)
-	return needsMe && (!strings.HasPrefix(text, levelTag) || err != nil || n < levelAutonomous)
+	return !strings.HasPrefix(text, levelTag) || err != nil || n < levelAutonomous
 }
 
 // leaseFor is how long level n lasts: 8 for --for or 4h, 9 only with --for;
@@ -1432,7 +1457,7 @@ func setLevelVia(cfg Config, env autonomyEnv, id string, n int, d time.Duration,
 	if why != "" {
 		out += " (capped by " + why + ")"
 	}
-	notice := attachWorkerClocksHeader(levelNotice(id, lvl, by), cfg, s, b, now)
+	notice := attachWorkerClocksHeader(levelNoticeFor(id, lvl, by, env.holdNeedsMeNotice), cfg, s, b, now)
 	told, err := tellWorker(env, b, notice)
 	return out + "; " + told, err
 }

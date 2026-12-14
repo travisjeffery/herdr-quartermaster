@@ -2125,3 +2125,156 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 		})
 	}
 }
+
+func TestTapDeskSecurityAutonomyLayer2ReadErrorFailsClosed(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// Corrupt deskEventsDir() by placing a regular file where the directory belongs so
+	// readDeskEvents() returns ENOTDIR (non-nil error).
+	evDir := deskEventsDir()
+	if err := os.MkdirAll(filepath.Dir(evDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(evDir, []byte("not-a-directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readDeskEvents(); err == nil {
+		t.Fatal("expected readDeskEvents() to fail when deskEventsDir is a regular file")
+	}
+
+	cfg := defaultConfig()
+	cfg.Operator = "human"
+	cfg.Autonomy.Level = 4
+	cfg.Autonomy.Max = 7
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+
+	b := Bead{
+		ID:       "b-eligible",
+		Status:   StatusNeedsMe,
+		Priority: 1,
+		Title:    "Eligible above_level wait",
+		Labels:   []string{"autonomy:5"},
+		Notes: strings.Join([]string{
+			"QUESTION: Apply prod additive change? Recommendation: 1 — clean",
+			"OPTIONS:",
+			"1. Apply",
+			"2. Hold",
+			"CLASS: 7 — prod additive",
+		}, "\n"),
+		UpdatedAt: now,
+	}
+	var mutations, coordNotifies, workerPrompts atomic.Int32
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:          func() ([]Bead, error) { return []Bead{b}, nil },
+		nonClosed:       func() ([]Bead, error) { return []Bead{b}, nil },
+		agents:          func() ([]Agent, error) { return nil, nil },
+		loadState:       func() TickerState { return TickerState{} },
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+	s.autonomy = &tapAutonomyEnv{
+		env: autonomyEnv{
+			cfg: &cfg,
+			show: func(id string) (Bead, error) {
+				if id != b.ID {
+					return Bead{}, errors.New("not found")
+				}
+				return b, nil
+			},
+			setLabel: func(_, label string, add bool) error {
+				mutations.Add(1)
+				if add {
+					if !slices.Contains(b.Labels, label) {
+						b.Labels = append(b.Labels, label)
+					}
+				} else {
+					b.Labels = slices.DeleteFunc(b.Labels, func(l string) bool { return l == label })
+				}
+				return nil
+			},
+			note: func(_, _ string) error {
+				mutations.Add(1)
+				return nil
+			},
+			agent: func(_, _ string) (*Agent, error) {
+				return &Agent{Name: b.ID, Status: "idle", PaneID: "p-1"}, nil
+			},
+			prompt: func(_ string, _ Agent, _ string) error {
+				workerPrompts.Add(1)
+				return nil
+			},
+			now: func() time.Time { return now },
+		},
+		notifyCoordinator: func(Config, Bead, int, int, int, string, time.Time) (bool, string, error) {
+			coordNotifies.Add(1)
+			return true, "notified", nil
+		},
+	}
+
+	// 1. /desk.json must fail closed by omitting CanResumeWait when desk events cannot be read.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk.json = %d %s", jsonRec.Code, jsonRec.Body.String())
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Questions) != 1 || snap.Questions[0].Autonomy == nil || snap.Questions[0].Autonomy.CanResumeWait {
+		t.Fatalf("expected CanResumeWait=false when desk events unreadable, got %+v", snap.Questions)
+	}
+
+	// 2. POST /desk/autonomy with resume_coordinator=true MUST fail closed (503) with ZERO side effects.
+	h := tapGuardHeaders(
+		"Origin", tapGuardName,
+		"Content-Type", "application/json",
+		tapDeskCSRFHeader, tapDeskCSRFValue,
+		"Sec-Fetch-Site", "same-origin",
+		"Sec-Fetch-Dest", "empty",
+	)
+	resumeRaw, _ := json.Marshal(map[string]any{
+		"bead":               b.ID,
+		"action":             "set",
+		"level":              7,
+		"resume_coordinator": true,
+	})
+	rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/autonomy", bytes.NewReader(resumeRaw), h, tapPhoneAddr)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("resume_coordinator=true with unreadable desk events = %d %s, want 503", rec.Code, rec.Body.String())
+	}
+	if mutations.Load() != 0 || coordNotifies.Load() != 0 || workerPrompts.Load() != 0 {
+		t.Fatalf("fail-closed 503 caused side effects: mut=%d coord=%d prompt=%d", mutations.Load(), coordNotifies.Load(), workerPrompts.Load())
+	}
+
+	// 3. POST /desk/autonomy with resume_coordinator=false still updates the task level safely,
+	//    holding the worker notice and returning CanResumeWait=false.
+	noResumeRaw, _ := json.Marshal(map[string]any{
+		"bead":               b.ID,
+		"action":             "set",
+		"level":              7,
+		"resume_coordinator": false,
+	})
+	rec2 := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/autonomy", bytes.NewReader(noResumeRaw), h, tapPhoneAddr)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("resume_coordinator=false with unreadable desk events = %d %s, want 200", rec2.Code, rec2.Body.String())
+	}
+	var resp2 deskAutonomyResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if !resp2.OK || resp2.EffectiveLevel != 7 || resp2.Autonomy == nil || resp2.Autonomy.CanResumeWait || coordNotifies.Load() != 0 || workerPrompts.Load() != 0 {
+		t.Fatalf("unexpected resume_coordinator=false response: %+v coord=%d prompt=%d", resp2, coordNotifies.Load(), workerPrompts.Load())
+	}
+}

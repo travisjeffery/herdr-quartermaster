@@ -4355,3 +4355,258 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 		t.Fatalf("stopped-autonomy resume = %d body=%s notes=%d wakes=%d", rec.Code, rec.Body.String(), len(notesByBead["q-above"]), len(coordWakes))
 	}
 }
+
+func TestTapDeskAutonomyStaleCardMaxCapAndOutboxHold(t *testing.T) {
+	dir := fakeTools(t)
+	stateDir := os.Getenv("QUARTERMASTER_STATE_DIR")
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// Write stale previously-answered CRITICAL/C8 question.json files for two beads.
+	c8 := 8
+	for id, oldHash := range map[string]string{
+		"stale-above": "oldcrit111111",
+		"stale-free":  "oldcrit222222",
+	} {
+		cardDir := filepath.Join(stateDir, "cards", id)
+		if err := os.MkdirAll(cardDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(tapQuestionCard{
+			Version:  1,
+			Bead:     id,
+			Hash:     oldHash,
+			Question: "Stale critical deletion question?",
+			Critical: true,
+			Class:    &c8,
+			Options:  []tapCardOption{{Number: 1, Label: "Delete"}, {Number: 2, Label: "Cancel"}},
+		})
+		if err := os.WriteFile(filepath.Join(cardDir, "question.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := defaultConfig()
+	cfg.Operator = "human"
+	cfg.Autonomy.Level = 4
+	cfg.Autonomy.Max = 5 // lower than maxStanding (7) to exercise minUnblockLevel
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+
+	beads := map[string]*Bead{
+		"stale-above": {
+			ID:       "stale-above",
+			Status:   StatusNeedsMe,
+			Priority: 1,
+			Title:    "Follow-up non-critical prod deploy",
+			Labels:   []string{"autonomy:4"},
+			Notes: strings.Join([]string{
+				"CRITICAL: Stale critical deletion question?",
+				"OPTIONS:",
+				"1. Delete",
+				"2. Cancel",
+				"CLASS: 8 — old delete",
+				"NEEDS_ME ANSWERED: 2 [oldcrit111111]",
+				"QUESTION: Apply additive staging deploy? Recommendation: 1 — preview clean",
+				"OPTIONS:",
+				"1. Apply",
+				"2. Hold",
+				"CLASS: 5 — dev/staging deploy",
+			}, "\n"),
+			UpdatedAt: now.Add(-5 * time.Minute),
+		},
+		"stale-free": {
+			ID:       "stale-free",
+			Status:   StatusNeedsMe,
+			Priority: 2,
+			Title:    "Unstructured follow-up",
+			Labels:   []string{"autonomy:4"},
+			Notes: strings.Join([]string{
+				"NEEDS_ME ANSWERED: 2 [oldcrit222222]",
+				"Which endpoint name do you prefer?",
+			}, "\n"),
+			UpdatedAt: now.Add(-4 * time.Minute),
+		},
+		"capped-c6": {
+			ID:       "capped-c6",
+			Status:   StatusNeedsMe,
+			Priority: 1,
+			Title:    "Staging apply above config max=5",
+			Labels:   []string{"autonomy:4"},
+			Notes: strings.Join([]string{
+				"QUESTION: Apply staging stack? Recommendation: 1 — clean",
+				"OPTIONS:",
+				"1. Apply",
+				"2. Hold",
+				"CLASS: 6 — staging infra",
+			}, "\n"),
+			UpdatedAt: now.Add(-3 * time.Minute),
+		},
+		"live-prompt": {
+			ID:       "live-prompt",
+			Status:   StatusNeedsMe,
+			Priority: 1,
+			Title:    "Live prompt blocked worker",
+			Labels:   []string{"autonomy:4"},
+			Notes: strings.Join([]string{
+				"QUESTION: Apply dev stack? Recommendation: 1 — clean",
+				"OPTIONS:",
+				"1. Apply",
+				"2. Hold",
+				"CLASS: 5 — dev infra",
+			}, "\n"),
+			UpdatedAt: now.Add(-2 * time.Minute),
+		},
+		"run-hold": {
+			ID:        "run-hold",
+			Status:    StatusNeedsMe,
+			Priority:  1,
+			Title:     "Human login required",
+			Labels:    []string{"autonomy:4"},
+			Notes:     "RUN: aws sso login --profile admin",
+			UpdatedAt: now.Add(-1 * time.Minute),
+		},
+	}
+
+	beadList := func() ([]Bead, error) {
+		var out []Bead
+		for _, id := range []string{"stale-above", "stale-free", "capped-c6", "live-prompt", "run-hold"} {
+			out = append(out, *beads[id])
+		}
+		return out, nil
+	}
+	var coordWakes atomic.Int32
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:    beadList,
+		nonClosed: beadList,
+		agents: func() ([]Agent, error) {
+			return []Agent{
+				{Name: "stale-above", Kind: "pi", Status: "idle", PaneID: "w1:p1"},
+				{Name: "live-prompt", Kind: "pi", Status: "blocked", PaneID: "w1:p2"},
+				{Name: "run-hold", Kind: "pi", Status: "idle", PaneID: "w1:p3"},
+			}, nil
+		},
+		loadState:       func() TickerState { return TickerState{} },
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+	s.autonomy = &tapAutonomyEnv{
+		env: autonomyEnv{
+			cfg: &cfg,
+			show: func(id string) (Bead, error) {
+				b, ok := beads[id]
+				if !ok {
+					return Bead{}, errors.New("not found")
+				}
+				return *b, nil
+			},
+			setLabel: func(id, label string, add bool) error {
+				b := beads[id]
+				if add {
+					if !slices.Contains(b.Labels, label) {
+						b.Labels = append(b.Labels, label)
+					}
+				} else {
+					b.Labels = slices.DeleteFunc(b.Labels, func(l string) bool { return l == label })
+				}
+				return nil
+			},
+			note: func(_, _ string) error { return nil },
+			agent: func(_, name string) (*Agent, error) {
+				switch name {
+				case "live-prompt":
+					return &Agent{Name: name, Status: "blocked", PaneID: "w1:p2"}, nil
+				default:
+					return &Agent{Name: name, Status: "idle", PaneID: "w1:p1"}, nil
+				}
+			},
+			now: func() time.Time { return now },
+		},
+		notifyCoordinator: func(Config, Bead, int, int, int, string, time.Time) (bool, string, error) {
+			coordWakes.Add(1)
+			return true, "notified coordinator", nil
+		},
+	}
+
+	// 1. Inspect /desk.json across all four edge cases.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk.json = %d %s", jsonRec.Code, jsonRec.Body.String())
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	qByBead := map[string]inboxQuestion{}
+	for _, q := range snap.Questions {
+		qByBead[q.Bead] = q
+	}
+
+	// Stale answered CRITICAL/C8 card must NOT misclassify a newer non-critical C5 above_level wait.
+	if sa := qByBead["stale-above"].Autonomy; sa == nil || sa.BlockedReason != needsMeGateAboveLevel ||
+		sa.BlockedClass == nil || *sa.BlockedClass != 5 || !sa.CanResumeWait ||
+		sa.UnblockLevel == nil || *sa.UnblockLevel != 5 {
+		t.Fatalf("stale-above autonomy = %+v, want above_level C5 CanResumeWait=true UnblockLevel=5", sa)
+	}
+
+	// Stale answered card must NOT leak class, critical, or question into a later unstructured wait.
+	if sf := qByBead["stale-free"].Autonomy; sf == nil || sf.BlockedReason != needsMeGateNotStructured ||
+		sf.BlockedClass != nil || sf.BlockedSummary != "" || sf.CanResumeWait {
+		t.Fatalf("stale-free autonomy = %+v, want not_structured with nil BlockedClass and empty BlockedSummary", sf)
+	}
+
+	// With config max=5, C6 wait requires an L8 lease to lift above max=5, so UnblockLevel=8 (not 6).
+	if cc := qByBead["capped-c6"].Autonomy; cc == nil || cc.BlockedReason != needsMeGateAboveLevel ||
+		cc.UnblockLevel == nil || *cc.UnblockLevel != 8 {
+		t.Fatalf("capped-c6 autonomy = %+v, want UnblockLevel=8 under max=5", cc)
+	}
+
+	// Worker blocked at a live approval prompt must omit CanResumeWait in UI to match server-side 409.
+	if lp := qByBead["live-prompt"].Autonomy; lp == nil || lp.CanResumeWait {
+		t.Fatalf("live-prompt autonomy = %+v, want CanResumeWait=false while worker is blocked", lp)
+	}
+
+	// 2. Stale answered CRITICAL/C8 card must NOT block POST /desk/autonomy resume_coordinator=true on newer C5 wait.
+	rec, resp := postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
+		"bead":               "stale-above",
+		"action":             "set",
+		"level":              5,
+		"resume_coordinator": true,
+	})
+	if rec.Code != http.StatusOK || !resp.OK || !resp.CoordinatorNotified || coordWakes.Load() != 1 {
+		t.Fatalf("stale-above resume = %d %+v wakes=%d body=%s", rec.Code, resp, coordWakes.Load(), rec.Body.String())
+	}
+
+	// 3. Setting L8 (4h) via POST /desk/autonomy on RUN: card queues a persistently held notice
+	//    that deliverOutbox NEVER delivers to an idle needs_me worker on the next ticker pass.
+	rec, resp = postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
+		"bead":           "run-hold",
+		"action":         "set",
+		"level":          8,
+		"lease_duration": "4h",
+	})
+	if rec.Code != http.StatusOK || !resp.OK || resp.EffectiveLevel != 8 {
+		t.Fatalf("run-hold set L8 = %d %+v body=%s", rec.Code, resp, rec.Body.String())
+	}
+	queued := queuedNotice(t, localHost, "run-hold")
+	if !heldNotice(queued, true) {
+		t.Fatalf("run-hold L8 outbox notice must stay held while needs_me: %q", queued)
+	}
+	agents := map[string]Agent{
+		"run-hold": {Name: "run-hold", PaneID: "w1:p3", Status: "idle"},
+	}
+	if sent := deliverOutbox(hostsConfig(), newHerdr(), agents, map[string]bool{"run-hold": true}, nil); len(sent) != 0 {
+		t.Fatalf("deliverOutbox woke idle needs_me RUN: worker on L8 notice: sent=%v", sent)
+	}
+	if hasLine(logLines(t, dir, "herdr"), "agent prompt") {
+		t.Fatalf("herdr prompted idle needs_me RUN: worker: %q", logLines(t, dir, "herdr"))
+	}
+}

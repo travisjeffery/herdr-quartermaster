@@ -1636,8 +1636,28 @@ func TestAutonomyLadderAndWebLeaseCatalog(t *testing.T) {
 }
 
 func TestSetLevelViaAndHoldNeedsMeNotice(t *testing.T) {
-	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	dir := fakeTools(t)
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// Persisted hold marker keeps L7/L8/L9 held across heldNotice / deliverOutbox
+	// while needs_me is true, and releases once needs_me clears.
+	for _, lvl := range []int{7, 8, 9} {
+		heldText := levelNoticeFor("task-nm", lvl, "human", true)
+		if !heldNotice(heldText, true) {
+			t.Errorf("levelNoticeFor(L%d, hold=true) must be held while needs_me=true", lvl)
+		}
+		if heldNotice(heldText, false) {
+			t.Errorf("levelNoticeFor(L%d, hold=true) must release once needs_me=false", lvl)
+		}
+		if strings.Contains(heldText, "If you are stopped at needs_me") {
+			t.Errorf("levelNoticeFor(L%d, hold=true) must omit needs_me self-resume prompt", lvl)
+		}
+		// Normal CLI notices keep legacy L7+ release behavior unchanged.
+		if heldNotice(levelNoticeFor("task-nm", lvl, "human", false), true) {
+			t.Errorf("levelNoticeFor(L%d, hold=false) should preserve legacy L7+ release", lvl)
+		}
+	}
+
 	f := &fakeAutonomy{
 		bead:  Bead{ID: "task-nm", Status: StatusNeedsMe, Labels: []string{"autonomy:4"}},
 		agent: &Agent{Name: "task-nm", PaneID: "w1:p1", Status: "idle"},
@@ -1654,6 +1674,30 @@ func TestSetLevelViaAndHoldNeedsMeNotice(t *testing.T) {
 	if slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "prompt ") }) {
 		t.Fatalf("holdNeedsMeNotice should never directly prompt an idle needs_me worker: %q", f.calls)
 	}
+	queued := queuedNotice(t, localHost, "task-nm")
+	if !heldNotice(queued, true) {
+		t.Fatalf("queued L8 notice must remain held on ticker outbox pass while needs_me: %q", queued)
+	}
+
+	// Simulate ticker deliverOutbox while task-nm is STILL needs_me -> zero delivery, zero prompt!
+	agents := map[string]Agent{
+		"task-nm": {Name: "task-nm", PaneID: "w1:p1", Status: "idle"},
+	}
+	if sent := deliverOutbox(hostsConfig(), newHerdr(), agents, map[string]bool{"task-nm": true}, nil); len(sent) != 0 {
+		t.Fatalf("deliverOutbox woke idle needs_me worker on held L8 notice: sent=%v", sent)
+	}
+	if hasLine(logLines(t, dir, "herdr"), "agent prompt") {
+		t.Fatalf("herdr should not be called while needs_me notice is held: %q", logLines(t, dir, "herdr"))
+	}
+
+	// Once task-nm is answered (needs_me=false), deliverOutbox delivers cleanly.
+	if sent := deliverOutbox(hostsConfig(), newHerdr(), agents, map[string]bool{"task-nm": false}, nil); !slices.Equal(sent, []string{"task-nm"}) {
+		t.Fatalf("deliverOutbox after needs_me cleared = %v, want [task-nm]", sent)
+	}
+	if !hasLine(logLines(t, dir, "herdr"), "agent prompt w1:p1 "+levelTag+"8") {
+		t.Fatalf("expected held L8 notice delivery after needs_me cleared, got %q", logLines(t, dir, "herdr"))
+	}
+
 	wantNote := "note task-nm autonomy level 8 set by human until 2026-06-15T16:00:00Z via tap (device iphone181)"
 	if !slices.Contains(f.calls, wantNote) {
 		t.Fatalf("audit note mismatch; got %q, want %q", f.calls, wantNote)

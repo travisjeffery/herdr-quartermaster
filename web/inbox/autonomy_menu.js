@@ -733,7 +733,9 @@
         btn.addEventListener('click', () => {
           if (!openState || openState.submitting) return;
           openState.selectedLease = dur;
-          openState.leaseEditedForLevel = openState.selectedLevel;
+          if (openState.selectedLevel >= 8) {
+            openState.leaseByLevel[openState.selectedLevel] = dur;
+          }
           syncPopoverState();
         });
         leaseButtonsByLabel.set(dur, btn);
@@ -743,14 +745,10 @@
 
     const selectLevel = (lvl) => {
       if (!openState) return;
-      const prevLevel = openState.selectedLevel;
       openState.selectedLevel = lvl;
       if (lvl >= 8) {
-        if (prevLevel !== lvl && openState.leaseEditedForLevel !== lvl) {
-          openState.selectedLease = defaultLeaseForLevel(lvl, catalog);
-        } else if (!openState.selectedLease) {
-          openState.selectedLease = defaultLeaseForLevel(lvl, catalog);
-        }
+        openState.selectedLease =
+          openState.leaseByLevel[lvl] || defaultLeaseForLevel(lvl, catalog);
       }
       openState.statusMsg = '';
       openState.statusTone = '';
@@ -886,6 +884,7 @@
       resetBtn.classList.toggle('hidden', !taskCtx.has_override);
       resetBtn.disabled = openState.submitting;
       resetBtn.textContent = `Reset to default (L${globalLvl})`;
+      closeBtn.disabled = openState.submitting;
       cancelBtn.disabled = openState.submitting;
 
       const sameEffectiveNoLease =
@@ -922,6 +921,7 @@
     const openPopoverFor = (bead, section, anchorBtn) => {
       const id = firstText(bead);
       if (!id) return;
+      if (openState && openState.submitting) return;
       if (openState && openState.bead === id && openState.section === firstText(section)) {
         closePopover(false);
         return;
@@ -934,12 +934,16 @@
         Number.isInteger(taskCtx.unblock_level) && taskCtx.unblock_level > taskCtx.effective_level
           ? taskCtx.unblock_level
           : taskCtx.effective_level;
+      const leaseByLevel = {
+        8: defaultLeaseForLevel(8, catalog),
+        9: defaultLeaseForLevel(9, catalog),
+      };
       openState = {
         bead: id,
         section: firstText(section),
         selectedLevel: initialLevel,
-        selectedLease: defaultLeaseForLevel(initialLevel, catalog),
-        leaseEditedForLevel: null,
+        selectedLease: leaseByLevel[initialLevel] || defaultLeaseForLevel(initialLevel, catalog),
+        leaseByLevel,
         resumeChecked: false,
         submitting: false,
         statusMsg: '',
@@ -1057,19 +1061,23 @@
         });
         const res = await postJSON('/desk/autonomy', fullPayload);
         if (res.status === 401) {
-          openState.submitting = false;
-          openState.statusMsg = 'Session locked (401) — reload to unlock with passkey.';
-          openState.statusTone = 'err';
-          syncPopoverState();
+          if (openState) {
+            openState.submitting = false;
+            openState.statusMsg = 'Session locked (401) — reload to unlock with passkey.';
+            openState.statusTone = 'err';
+            syncPopoverState();
+          }
           onUnauthorized();
           return;
         }
         if (!res.ok || !res.body?.ok) {
-          openState.submitting = false;
-          openState.statusMsg =
-            res.body?.error || `Autonomy update failed (HTTP ${res.status}).`;
-          openState.statusTone = 'err';
-          syncPopoverState();
+          if (openState) {
+            openState.submitting = false;
+            openState.statusMsg =
+              res.body?.error || `Autonomy update failed (HTTP ${res.status}).`;
+            openState.statusTone = 'err';
+            syncPopoverState();
+          }
           return;
         }
         const updated = parseTaskAutonomy(res.body.autonomy);
@@ -1200,8 +1208,12 @@
       if (!openState) return;
       openState.resumeChecked = Boolean(resumeCheckbox.checked);
     });
-    closeBtn.addEventListener('click', () => closePopover(true));
-    cancelBtn.addEventListener('click', () => closePopover(true));
+    closeBtn.addEventListener('click', () => {
+      if (openState && !openState.submitting) closePopover(true);
+    });
+    cancelBtn.addEventListener('click', () => {
+      if (openState && !openState.submitting) closePopover(true);
+    });
     applyBtn.addEventListener('click', () => submitAutonomyChange('set'));
     resetBtn.addEventListener('click', () => submitAutonomyChange('reset'));
 

@@ -1413,7 +1413,7 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	snap.Plans = plans
 
 	plansByBead := pendingPlansByBead(plans)
-	deskEvs, _ := readDeskEvents()
+	deskEvs, deskEvsErr := readDeskEvents()
 	layer2Blocked := collectLayer2BlockedBeads(deskEvs)
 
 	staleSource := dedupeBeads(active, nonClosed)
@@ -1438,7 +1438,7 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 			cp := p
 			prog = &cp
 		}
-		taskAuto := buildInboxTaskAutonomy(s.fullCfg, th, auto, plansByBead[b.ID], layer2Blocked[b.ID], now)
+		taskAuto := buildInboxTaskAutonomy(s.fullCfg, th, auto, plansByBead[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now)
 		if th.Agent != nil && th.Agent.Status == "blocked" {
 			if p := s.readLivePrompt(b, th.Agent); p != nil {
 				if item, ok := s.buildPromptItem(th, *p, now); ok {

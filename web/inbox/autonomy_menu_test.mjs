@@ -599,6 +599,11 @@ test('autonomy popover renders authoritative 0-9 ladder, task-aware context, lea
   const lease8hBtn = findAll(ctrl.popover, (n) => n.getAttribute && n.getAttribute('data-autonomy-lease') === '8h')[0];
   lease8hBtn.dispatch('click');
   assert.equal(ctrl.getOpenState().selectedLease, '8h');
+  // Switching L8 (8h) -> L9 (1h) -> L8 preserves L8's edited 8h (never stuck on 1h).
+  levelBtns[9].dispatch('click');
+  assert.equal(ctrl.getOpenState().selectedLease, '1h');
+  levelBtns[8].dispatch('click');
+  assert.equal(ctrl.getOpenState().selectedLease, '8h');
   lease8hBtn.focus();
   assert.equal(doc.activeElement, lease8hBtn);
 
@@ -929,4 +934,63 @@ test('desk.js wires autonomy_menu.js into live /desk.json refreshes for #in-prog
   assert.ok(pop && !pop.classList.contains('hidden'), 'clicking live-rendered #in-progress badge opens popover');
   assert.ok(pop.textContent.includes('PR #101'));
   assert.ok(pop.textContent.includes('Unblocks C6'));
+});
+
+test('autonomy popover locks close controls while submitting and still triggers onUnauthorized on 401', async () => {
+  const api = loadAutonomyModule();
+  const cat = sampleCatalog();
+  const { doc, makeSSRBadge } = createMockDOM(cat);
+  const badge1 = makeSSRBadge('in-progress', 'task-1', { effective_level: 4, global_level: 4, mark: 'L4' });
+  const badge2 = makeSSRBadge('in-progress', 'task-2', { effective_level: 4, global_level: 4, mark: 'L4' });
+  doc.getElementById('in-progress-list').appendChild(badge1);
+  doc.getElementById('in-progress-list').appendChild(badge2);
+
+  let resolveFetch = null;
+  let unauthorizedCount = 0;
+  const ctrl = api.createAutonomyMenuController({
+    document: doc,
+    window: { innerWidth: 1400, innerHeight: 900 },
+    fetch: () =>
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      }),
+    onUnauthorized: () => {
+      unauthorizedCount += 1;
+    },
+  });
+  ctrl.hydrateFromDOM();
+
+  badge1.dispatch('click');
+  const levelBtns = findAll(ctrl.popover, (n) => n.getAttribute?.('data-autonomy-level') !== null);
+  levelBtns[6].dispatch('click');
+  const applyBtn = findAll(ctrl.popover, (n) => n.classList?.contains('autonomy-apply-btn'))[0];
+  const closeBtn = findAll(ctrl.popover, (n) => n.classList?.contains('autonomy-pop-close'))[0];
+  const cancelBtn = findAll(ctrl.popover, (n) => n.classList?.contains('autonomy-cancel-btn'))[0];
+
+  applyBtn.dispatch('click');
+  assert.equal(ctrl.getOpenState().submitting, true);
+  assert.equal(closeBtn.disabled, true, 'closeBtn must be disabled while submitting');
+  assert.equal(cancelBtn.disabled, true, 'cancelBtn must be disabled while submitting');
+
+  // Mid-flight closeBtn, cancelBtn, Escape, and clicking another badge must NOT close/null openState.
+  closeBtn.dispatch('click');
+  cancelBtn.dispatch('click');
+  doc.dispatch('keydown', { key: 'Escape' });
+  badge2.dispatch('click');
+  assert.equal(ctrl.isOpen(), true);
+  assert.equal(ctrl.getOpenState().bead, 'task-1');
+
+  // Resolve in-flight POST with 401 -> onUnauthorized fires and submitting clears cleanly.
+  resolveFetch({
+    ok: false,
+    status: 401,
+    async text() {
+      return JSON.stringify({ error: 'locked', auth_required: true });
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(unauthorizedCount, 1, 'onUnauthorized must fire on 401');
+  assert.equal(ctrl.getOpenState().submitting, false);
+  assert.equal(closeBtn.disabled, false);
 });

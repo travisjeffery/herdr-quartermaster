@@ -212,6 +212,26 @@ func evaluateNeedsMeGateWithSnap(cfg Config, b Bead, maxClass int, auto autonomy
 	return &needsMeGate{Question: q, Rec: *rec, Level: lvl, MaxClass: maxClass}, "", q.ClassN
 }
 
+// matchingQuestionCardForBead loads the bead's structured question.json card
+// only when it matches the live needs_me wait: a hashed card that has already
+// been answered in notes, or whose hash does not match the live OPTIONS: block,
+// is treated as stale and ignored (mirroring tapinbox.go and snooze.go).
+func matchingQuestionCardForBead(b Bead, q NeedsMeQuestion, hasLiveOpts bool) (*tapQuestionCard, bool) {
+	card, ok := loadQuestionCard(b.ID)
+	if !ok {
+		return nil, false
+	}
+	if card.Hash != "" {
+		if questionCardAnswered(b.Notes, card.Hash) {
+			return nil, false
+		}
+		if hasLiveOpts && card.Hash != q.Hash {
+			return nil, false
+		}
+	}
+	return card, true
+}
+
 func evaluateTaskAutonomyWait(cfg Config, b Bead, auto autonomySnapshot, layer2Blocked bool) taskAutonomyWait {
 	out := taskAutonomyWait{Class: -1, ResumeClass: -1}
 	if b.ID == layer2Target || layer2Blocked {
@@ -228,7 +248,8 @@ func evaluateTaskAutonomyWait(cfg Config, b Bead, auto autonomySnapshot, layer2B
 		}
 		return out
 	}
-	card, hasCard := loadQuestionCard(b.ID)
+	q, hasLiveOpts := parseNeedsMeQuestion(b.Notes)
+	card, hasCard := matchingQuestionCardForBead(b, q, hasLiveOpts)
 	if (hasCard && card.Critical) || extractNoteCritical(b.Notes) {
 		out.Reason = needsMeGateCritical
 		if hasCard && card.Class != nil {
@@ -247,7 +268,7 @@ func evaluateTaskAutonomyWait(cfg Config, b Bead, auto autonomySnapshot, layer2B
 	if out.Class < 0 && hasCard && card.Class != nil {
 		out.Class = *card.Class
 	}
-	if q, ok := parseNeedsMeQuestion(b.Notes); ok {
+	if hasLiveOpts {
 		out.Summary = sanitizeDeskSnippet(q.Summary(), 120)
 	} else if hasCard {
 		out.Summary = sanitizeDeskSnippet(card.Question, 120)
@@ -267,6 +288,27 @@ func evaluateTaskAutonomyWait(cfg Config, b Bead, auto autonomySnapshot, layer2B
 		out.ResumeClass = effectiveClass
 	}
 	return out
+}
+
+// minUnblockLevel returns the lowest selectable task level (0–9) whose
+// resulting effective level reaches >= targetClass under cfg.Autonomy.Max and
+// global stop state, or nil if no task-level change can unblock targetClass.
+func minUnblockLevel(cfg Config, auto autonomySnapshot, targetClass int) *int {
+	if targetClass < 0 || targetClass > 9 {
+		return nil
+	}
+	if auto.stopped && targetClass > stopCap {
+		return nil
+	}
+	if targetClass <= cfg.Autonomy.Max {
+		return inboxIntPtr(targetClass)
+	}
+	// Standing levels <= 7 are capped by cfg.Autonomy.Max; only a leased L8/L9
+	// lifts the effective level above cfg.Autonomy.Max.
+	if targetClass <= 8 {
+		return inboxIntPtr(8)
+	}
+	return inboxIntPtr(9)
 }
 
 func resolvedMergeClassForThread(cfg Config, th Thread) int {
@@ -305,7 +347,7 @@ func populateTaskLeaseInfo(info *inboxTaskAutonomy, cfg Config, auto autonomySna
 	}
 }
 
-func populateTaskBlockAndUnblock(info *inboxTaskAutonomy, cfg Config, th Thread, auto autonomySnapshot, pendingPlan *inboxPlan, layer2Blocked bool) {
+func populateTaskBlockAndUnblock(info *inboxTaskAutonomy, cfg Config, th Thread, auto autonomySnapshot, pendingPlan *inboxPlan, layer2Blocked, deskEventsErr bool) {
 	if th.Bead.Status == StatusNeedsMe && !answered(th) {
 		wait := evaluateTaskAutonomyWait(cfg, th.Bead, auto, layer2Blocked)
 		info.BlockedReason = wait.Reason
@@ -313,12 +355,15 @@ func populateTaskBlockAndUnblock(info *inboxTaskAutonomy, cfg Config, th Thread,
 		if wait.Class >= 0 {
 			info.BlockedClass = inboxIntPtr(wait.Class)
 		}
+		livePromptBlocked := th.Agent != nil && th.Agent.Status == "blocked"
 		if wait.CanResume && wait.ResumeClass >= 0 {
-			info.CanResumeWait = true
-			info.ResumeClass = inboxIntPtr(wait.ResumeClass)
-			info.UnblockLevel = inboxIntPtr(wait.ResumeClass)
+			info.UnblockLevel = minUnblockLevel(cfg, auto, wait.ResumeClass)
+			if !deskEventsErr && !livePromptBlocked && !(auto.stopped && wait.ResumeClass > stopCap) {
+				info.CanResumeWait = true
+				info.ResumeClass = inboxIntPtr(wait.ResumeClass)
+			}
 		} else if wait.Reason == needsMeGateAboveMaxClass && wait.Class >= 0 && wait.Class > info.EffectiveLevel {
-			info.UnblockLevel = inboxIntPtr(wait.Class)
+			info.UnblockLevel = minUnblockLevel(cfg, auto, wait.Class)
 		}
 		return
 	}
@@ -330,19 +375,19 @@ func populateTaskBlockAndUnblock(info *inboxTaskAutonomy, cfg Config, th Thread,
 		info.BlockedClass = inboxIntPtr(pendingPlan.Class)
 		info.BlockedReason = "plan_above_level"
 		info.BlockedSummary = sanitizeDeskSnippet("Pending plan "+pendingPlan.ShortDigest, 120)
-		info.UnblockLevel = inboxIntPtr(pendingPlan.Class)
+		info.UnblockLevel = minUnblockLevel(cfg, auto, pendingPlan.Class)
 		return
 	}
 	if info.RolloutClass > 0 && info.RolloutClass > info.EffectiveLevel {
-		info.UnblockLevel = inboxIntPtr(info.RolloutClass)
+		info.UnblockLevel = minUnblockLevel(cfg, auto, info.RolloutClass)
 		return
 	}
 	if info.MergeClass > 0 && info.MergeClass > info.EffectiveLevel {
-		info.UnblockLevel = inboxIntPtr(info.MergeClass)
+		info.UnblockLevel = minUnblockLevel(cfg, auto, info.MergeClass)
 	}
 }
 
-func buildInboxTaskAutonomy(cfg Config, th Thread, auto autonomySnapshot, pendingPlan *inboxPlan, layer2Blocked bool, now time.Time) *inboxTaskAutonomy {
+func buildInboxTaskAutonomy(cfg Config, th Thread, auto autonomySnapshot, pendingPlan *inboxPlan, layer2Blocked, deskEventsErr bool, now time.Time) *inboxTaskAutonomy {
 	effLvl, cappedBy := auto.beadLevel(cfg, th.Bead)
 	globalEff, _ := cfg.Autonomy.capped(auto.state, "", cfg.Autonomy.global(auto.state), auto.stopped, now)
 	if auto.err != nil {
@@ -378,7 +423,7 @@ func buildInboxTaskAutonomy(cfg Config, th Thread, auto autonomySnapshot, pendin
 		info.RolloutTarget = sanitizeDeskSnippet(target, 80)
 		info.RolloutClass = max(dispatchClass(th.Bead), cfg.Autonomy.targetClass(target))
 	}
-	populateTaskBlockAndUnblock(info, cfg, th, auto, pendingPlan, layer2Blocked)
+	populateTaskBlockAndUnblock(info, cfg, th, auto, pendingPlan, layer2Blocked, deskEventsErr)
 	return info
 }
 
@@ -417,15 +462,15 @@ func collectLayer2BlockedBeads(deskEvs []DeskEventItem) map[string]bool {
 	return out
 }
 
-func hasPendingLayer2DialogForBead(bead string) bool {
+func hasPendingLayer2DialogForBead(bead string) (bool, error) {
 	if bead == layer2Target {
-		return true
+		return true, nil
 	}
 	evs, err := readDeskEvents()
 	if err != nil {
-		return false
+		return false, err
 	}
-	return collectLayer2BlockedBeads(evs)[bead]
+	return collectLayer2BlockedBeads(evs)[bead], nil
 }
 
 func isValidDeskAutonomyBeadID(raw string) bool {
@@ -742,7 +787,10 @@ func (s *tapServer) handleInboxDeskAutonomyAssertionOptions(w http.ResponseWrite
 }
 
 func (s *tapServer) verifyResumeEligibilityLocked(aEnv autonomyEnv, b Bead, beforeSnap autonomySnapshot, parsed validatedDeskAutonomy, now time.Time) (int, string, int) {
-	layer2Blocked := hasPendingLayer2DialogForBead(b.ID)
+	layer2Blocked, l2Err := hasPendingLayer2DialogForBead(b.ID)
+	if l2Err != nil {
+		return -1, "cannot verify Layer 2 dialog state — refusing coordinator resume", http.StatusServiceUnavailable
+	}
 	if aEnv.agent != nil {
 		host := beadHost(b)
 		if host == "" {
@@ -866,6 +914,15 @@ func (s *tapServer) handleInboxDeskAutonomy(w http.ResponseWriter, r *http.Reque
 	}
 	afterSnap := loadAutonomySnapshot(now)
 	th := Thread{Bead: updatedBead, Level: afterSnap.beadMark(s.fullCfg, updatedBead)}
+	if aEnv.agent != nil {
+		host := beadHost(updatedBead)
+		if host == "" {
+			host = localHost
+		}
+		if a, aerr := aEnv.agent(host, agentName(updatedBead.ID)); aerr == nil && a != nil {
+			th.Agent = a
+		}
+	}
 	if s.inbox != nil && s.inbox.loadState != nil {
 		st := s.inbox.loadState()
 		if pr, ok := st.PRs[updatedBead.ID]; ok {
@@ -873,7 +930,8 @@ func (s *tapServer) handleInboxDeskAutonomy(w http.ResponseWriter, r *http.Reque
 			th.PR = &prCopy
 		}
 	}
-	afterAutonomy := buildInboxTaskAutonomy(s.fullCfg, th, afterSnap, nil, hasPendingLayer2DialogForBead(updatedBead.ID), now)
+	afterL2Blocked, afterL2Err := hasPendingLayer2DialogForBead(updatedBead.ID)
+	afterAutonomy := buildInboxTaskAutonomy(s.fullCfg, th, afterSnap, nil, afterL2Blocked, afterL2Err != nil, now)
 
 	resp := deskAutonomyResponse{
 		OK:             true,
