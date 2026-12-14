@@ -2487,8 +2487,16 @@
       );
       const nextTop = Math.max(0, Math.min(maxScroll, (dom.timeline.scrollTop || 0) + delta));
       state.suppressScrollSync = true;
-      dom.timeline.scrollTop = nextTop;
-      state.stickToBottom = isNearBottom();
+      if (typeof dom.timeline.scrollTo === 'function') {
+        try {
+          dom.timeline.scrollTo({ top: nextTop, behavior: 'instant' });
+        } catch {
+          dom.timeline.scrollTop = nextTop;
+        }
+      } else {
+        dom.timeline.scrollTop = nextTop;
+      }
+      state.stickToBottom = maxScroll - nextTop < 60;
       if (state.stickToBottom) {
         dom.jumpBtn?.classList.add('hidden');
       } else if (maxScroll > 0) {
@@ -2498,6 +2506,9 @@
     };
 
     if (dom.input) {
+      dom.input.addEventListener('mousedown', () => {
+        keybindEngine?.onPointerInteraction?.();
+      });
       dom.input.addEventListener('compositionstart', () => {
         keybindEngine?.setComposing(true);
       });
@@ -2505,7 +2516,9 @@
         keybindEngine?.setComposing(false);
       });
       dom.input.addEventListener('paste', () => {
-        keybindEngine?.onBeforePaste(readComposerBuffer());
+        const curBuf = readComposerBuffer();
+        lastKnownInputBuf = curBuf;
+        keybindEngine?.onBeforePaste(curBuf);
       });
       dom.input.addEventListener('input', () => {
         const nextBuf = readComposerBuffer();

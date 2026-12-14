@@ -89,18 +89,76 @@
     return idx === -1 ? text.length : idx;
   };
 
+  const isHighSurrogate = (code) => code >= 0xd800 && code <= 0xdbff;
+  const isLowSurrogate = (code) => code >= 0xdc00 && code <= 0xdfff;
+
+  const alignCodePoint = (text, pos) => {
+    const p = clampInt(pos, 0, text.length);
+    if (
+      p > 0 &&
+      p < text.length &&
+      isLowSurrogate(text.charCodeAt(p)) &&
+      isHighSurrogate(text.charCodeAt(p - 1))
+    ) {
+      return p - 1;
+    }
+    return p;
+  };
+
+  const prevCharPos = (text, pos, minPos = 0) => {
+    const p = clampInt(pos, minPos, text.length);
+    if (p <= minPos) return minPos;
+    if (
+      p - 2 >= minPos &&
+      isLowSurrogate(text.charCodeAt(p - 1)) &&
+      isHighSurrogate(text.charCodeAt(p - 2))
+    ) {
+      return p - 2;
+    }
+    return p - 1;
+  };
+
+  const nextCharPos = (text, pos, maxPos = text.length) => {
+    const p = clampInt(pos, 0, maxPos);
+    if (p >= maxPos) return maxPos;
+    if (
+      p + 1 < maxPos &&
+      isHighSurrogate(text.charCodeAt(p)) &&
+      isLowSurrogate(text.charCodeAt(p + 1))
+    ) {
+      return p + 2;
+    }
+    return p + 1;
+  };
+
+  const stepBackwardChars = (text, pos, count, minPos = 0) => {
+    let p = alignCodePoint(text, pos);
+    for (let i = 0; i < count && p > minPos; i += 1) {
+      p = prevCharPos(text, p, minPos);
+    }
+    return p;
+  };
+
+  const stepForwardChars = (text, pos, count, maxPos = text.length) => {
+    let p = alignCodePoint(text, pos);
+    for (let i = 0; i < count && p < maxPos; i += 1) {
+      p = nextCharPos(text, p, maxPos);
+    }
+    return p;
+  };
+
   const firstNonBlank = (text, ls, le) => {
     let i = ls;
     while (i < le && (text[i] === ' ' || text[i] === '\t')) i += 1;
-    if (i >= le) return le > ls ? le - 1 : ls;
+    if (i >= le) return le > ls ? prevCharPos(text, le, ls) : ls;
     return i;
   };
 
   const clampNormalPos = (text, pos) => {
-    const p = clampInt(pos, 0, text.length);
+    const p = alignCodePoint(text, pos);
     const ls = lineStart(text, p);
     const le = lineEnd(text, p);
-    if (le > ls && p >= le) return le - 1;
+    if (le > ls && p >= le) return prevCharPos(text, le, ls);
     return p;
   };
 
@@ -190,13 +248,24 @@
 
   const vimWordEndOnce = (text, pos) => {
     if (!text.length) return 0;
-    let i = clampInt(pos, 0, text.length - 1);
-    if (i >= text.length - 1) return clampNormalPos(text, text.length - 1);
-    i += 1;
-    while (i < text.length && vimCharClass(text[i]) === 0) i += 1;
-    if (i >= text.length) return clampNormalPos(text, text.length - 1);
+    const p = alignCodePoint(text, pos);
+    if (p >= text.length) return text.length;
+    let i = nextCharPos(text, p, text.length);
+    while (i < text.length && vimCharClass(text[i]) === 0) {
+      i = nextCharPos(text, i, text.length);
+    }
+    if (i >= text.length) {
+      const ls = lineStart(text, p);
+      const le = lineEnd(text, p);
+      if (ls === le) return p;
+      return clampNormalPos(text, Math.max(p, prevCharPos(text, text.length, p)));
+    }
     const cls = vimCharClass(text[i]);
-    while (i + 1 < text.length && vimCharClass(text[i + 1]) === cls) i += 1;
+    while (true) {
+      const next = nextCharPos(text, i, text.length);
+      if (next >= text.length || vimCharClass(text[next]) !== cls) break;
+      i = next;
+    }
     return i;
   };
 
@@ -277,27 +346,44 @@
     return { nextValue, nextPos, deletedText };
   };
 
-  const transposeAt = (value, pos) => {
+  const transposeAt = (value, rawPos) => {
+    const pos = alignCodePoint(value, rawPos);
     if (value.length < 2 || pos === 0) return null;
     const atEol = pos === value.length || value[pos] === '\n';
     if (atEol) {
-      if (pos >= 2 && value[pos - 1] !== '\n' && value[pos - 2] !== '\n') {
+      const secondStart = prevCharPos(value, pos, 0);
+      const firstStart = prevCharPos(value, secondStart, 0);
+      if (
+        firstStart < secondStart &&
+        value[secondStart] !== '\n' &&
+        value[firstStart] !== '\n'
+      ) {
+        const first = value.slice(firstStart, secondStart);
+        const second = value.slice(secondStart, pos);
         return {
-          nextValue: value.slice(0, pos - 2) + value[pos - 1] + value[pos - 2] + value.slice(pos),
+          nextValue: value.slice(0, firstStart) + second + first + value.slice(pos),
           nextPos: pos,
         };
       }
       if (pos < value.length) {
+        const prevStart = prevCharPos(value, pos, 0);
+        const nextEnd = nextCharPos(value, pos, value.length);
+        const prevCh = value.slice(prevStart, pos);
+        const nextCh = value.slice(pos, nextEnd);
         return {
-          nextValue: value.slice(0, pos - 1) + value[pos] + value[pos - 1] + value.slice(pos + 1),
-          nextPos: pos + 1,
+          nextValue: value.slice(0, prevStart) + nextCh + prevCh + value.slice(nextEnd),
+          nextPos: nextEnd,
         };
       }
       return null;
     }
+    const prevStart = prevCharPos(value, pos, 0);
+    const nextEnd = nextCharPos(value, pos, value.length);
+    const prevCh = value.slice(prevStart, pos);
+    const nextCh = value.slice(pos, nextEnd);
     return {
-      nextValue: value.slice(0, pos - 1) + value[pos] + value[pos - 1] + value.slice(pos + 1),
-      nextPos: pos + 1,
+      nextValue: value.slice(0, prevStart) + nextCh + prevCh + value.slice(nextEnd),
+      nextPos: nextEnd,
     };
   };
 
@@ -310,11 +396,17 @@
     return Boolean(ev.ctrlKey && !ev.shiftKey && (ev.key === '[' || ev.code === 'BracketLeft'));
   };
 
+  const isAsciiPrintable = (key) =>
+    typeof key === 'string' && key.length === 1 && key.charCodeAt(0) >= 0x20 && key.charCodeAt(0) <= 0x7e;
+
   const matchAltLetter = (ev, letter) => {
     if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return false;
     const low = letter.toLowerCase();
-    const code = `Key${letter.toUpperCase()}`;
-    return (typeof ev.key === 'string' && ev.key.toLowerCase() === low) || ev.code === code;
+    if (typeof ev.key === 'string' && ev.key.toLowerCase() === low) return true;
+    if (!isAsciiPrintable(ev.key)) {
+      return ev.code === `Key${letter.toUpperCase()}`;
+    }
+    return false;
   };
 
   const createKeybindEngine = (options = {}) => {
@@ -350,12 +442,7 @@
     const pushUndo = (snap) => {
       const normalized = normalizeBuffer(snap);
       const top = undoStack[undoStack.length - 1];
-      if (
-        top &&
-        top.value === normalized.value &&
-        top.selectionStart === normalized.selectionStart &&
-        top.selectionEnd === normalized.selectionEnd
-      ) {
+      if (top && top.value === normalized.value) {
         return;
       }
       undoStack.push(normalized);
@@ -444,7 +531,8 @@
       const target = ranges[nextIdx];
       const lineLen = target.end - target.start;
       const maxCol = isVimNormal ? Math.max(0, lineLen - 1) : lineLen;
-      return target.start + Math.min(preferredCol, maxCol);
+      const candidate = target.start + Math.min(preferredCol, maxCol);
+      return isVimNormal ? clampNormalPos(text, candidate) : alignCodePoint(text, candidate);
     };
 
     const enterInsertMode = (buf, nextPos) => {
@@ -508,13 +596,15 @@
         lastCommandWasKill = false;
         if (hasSelection) return emitEdit(value, value.slice(0, selectionStart) + value.slice(selectionEnd), selectionStart);
         if (pos >= value.length) return emitNoop();
-        return emitEdit(value, value.slice(0, pos) + value.slice(pos + 1), pos);
+        const delEnd = nextCharPos(value, pos, value.length);
+        return emitEdit(value, value.slice(0, pos) + value.slice(delEnd), pos);
       }
       if (k === 'h') {
         lastCommandWasKill = false;
         if (hasSelection) return emitEdit(value, value.slice(0, selectionStart) + value.slice(selectionEnd), selectionStart);
         if (pos <= 0) return emitNoop();
-        return emitEdit(value, value.slice(0, pos - 1) + value.slice(pos), pos - 1);
+        const delStart = prevCharPos(value, pos, 0);
+        return emitEdit(value, value.slice(0, delStart) + value.slice(pos), delStart);
       }
       if (k === 'k') {
         const eol = lineEnd(value, pos);
@@ -561,8 +651,8 @@
         lastCommandWasKill = false;
         if (k === 'a') return emitMove(value, lineStart(value, pos));
         if (k === 'e') return emitMove(value, lineEnd(value, hasSelection ? selectionEnd : pos));
-        if (k === 'b') return emitMove(value, hasSelection ? selectionStart : Math.max(0, pos - 1));
-        return emitMove(value, hasSelection ? selectionEnd : Math.min(value.length, pos + 1));
+        if (k === 'b') return emitMove(value, hasSelection ? selectionStart : prevCharPos(value, pos, 0));
+        return emitMove(value, hasSelection ? selectionEnd : nextCharPos(value, pos, value.length));
       }
       if (k === 'p') {
         lastCommandWasKill = false;
@@ -640,19 +730,28 @@
         clearPending();
         return emitNoop();
       }
-      const repChar = ev.key === 'Enter' ? '\n' : ev.key.length === 1 ? ev.key : '';
+      const keyStr = typeof ev.key === 'string' ? ev.key : '';
+      const repChar = keyStr === 'Enter' ? '\n' : [...keyStr].length === 1 ? keyStr : '';
       const { count } = effectiveCount();
       clearPending();
       preferredCol = null;
       if (!repChar) return emitNoop();
       const le = lineEnd(buf.value, pos);
-      if (pos >= le || pos + count > le) return emitNoop();
+      if (pos >= le) return emitNoop();
+      let repEnd = pos;
+      let taken = 0;
+      while (taken < count && repEnd < le) {
+        repEnd = nextCharPos(buf.value, repEnd, le);
+        taken += 1;
+      }
+      if (taken < count) return emitNoop();
       pushUndo(buf);
-      const nextValue = buf.value.slice(0, pos) + repChar.repeat(count) + buf.value.slice(pos + count);
+      const inserted = repChar.repeat(count);
+      const nextValue = buf.value.slice(0, pos) + inserted + buf.value.slice(repEnd);
       const nextPos =
         repChar === '\n'
-          ? firstNonBlank(nextValue, pos + count, lineEnd(nextValue, pos + count))
-          : pos + count - 1;
+          ? firstNonBlank(nextValue, pos + inserted.length, lineEnd(nextValue, pos + inserted.length))
+          : prevCharPos(nextValue, pos + inserted.length, pos);
       return emitEdit(buf.value, nextValue, clampNormalPos(nextValue, nextPos));
     };
 
@@ -707,9 +806,11 @@
         return applyOperatorRange(buf, op, p, pos, false, null);
       }
       if (ev.key === 'e') {
+        if (pos >= value.length) return emitNoop();
         let p = pos;
         for (let i = 0; i < count; i += 1) p = vimWordEndOnce(value, p);
-        const endPos = value.length > 0 ? Math.min(value.length, p + 1) : 0;
+        if (p < pos || (p === pos && value[pos] === '\n')) return emitNoop();
+        const endPos = nextCharPos(value, p, value.length);
         return applyOperatorRange(buf, op, pos, endPos, false, null);
       }
       if (ev.key === '$') {
@@ -718,8 +819,8 @@
       }
       if (ev.key === '0') return applyOperatorRange(buf, op, ls, pos, false, null);
       if (ev.key === '^') return applyOperatorRange(buf, op, firstNonBlank(value, ls, le), pos, false, null);
-      if (ev.key === 'h') return applyOperatorRange(buf, op, Math.max(ls, pos - count), pos, false, null);
-      if (ev.key === 'l') return applyOperatorRange(buf, op, pos, Math.min(le, pos + count), false, null);
+      if (ev.key === 'h') return applyOperatorRange(buf, op, stepBackwardChars(value, pos, count, ls), pos, false, null);
+      if (ev.key === 'l') return applyOperatorRange(buf, op, pos, stepForwardChars(value, pos, count, le), false, null);
       if (ev.key === 'j') {
         return applyOperatorRange(buf, op, 0, 0, true, [
           curIdx,
@@ -762,9 +863,10 @@
       const inserted = vimRegister.text.repeat(count);
       if (!inserted.length) return emitNoop();
       pushUndo(buf);
-      const insAt = before ? pos : pos < le ? pos + 1 : pos;
+      const insAt = before ? pos : pos < le ? nextCharPos(value, pos, le) : pos;
       const nextValue = value.slice(0, insAt) + inserted + value.slice(insAt);
-      return emitEdit(value, nextValue, clampNormalPos(nextValue, insAt + inserted.length - 1));
+      const nextPos = prevCharPos(nextValue, insAt + inserted.length, insAt);
+      return emitEdit(value, nextValue, clampNormalPos(nextValue, nextPos));
     };
 
     const handleVimMotion = (value, key, pos, ranges, curIdx, count, explicit) => {
@@ -773,13 +875,20 @@
         const target = ranges[clampInt(curIdx + count, 0, ranges.length - 1)];
         return emitMove(value, firstNonBlank(value, target.start, target.end));
       }
-      if (key === 'h' || key === 'Backspace') return emitMove(value, Math.max(ls, pos - count));
-      if (key === 'l') return emitMove(value, le > ls ? Math.min(le - 1, pos + count) : ls);
+      if (key === 'h' || key === 'Backspace') return emitMove(value, stepBackwardChars(value, pos, count, ls));
+      if (key === 'l') {
+        if (le <= ls) return emitMove(value, ls);
+        const lastChar = prevCharPos(value, le, ls);
+        return emitMove(value, Math.min(lastChar, stepForwardChars(value, pos, count, le)));
+      }
       if (key === '0') return emitMove(value, ls);
       if (key === '^') return emitMove(value, firstNonBlank(value, ls, le));
       if (key === '$') {
         const target = ranges[clampInt(curIdx + count - 1, curIdx, ranges.length - 1)];
-        return emitMove(value, target.end > target.start ? target.end - 1 : target.start);
+        return emitMove(
+          value,
+          target.end > target.start ? prevCharPos(value, target.end, target.start) : target.start,
+        );
       }
       if (key === 'w') {
         let p = pos;
@@ -808,7 +917,7 @@
       const { start: ls, end: le } = ranges[curIdx];
 
       if (key === 'i') return enterInsertMode(buf, pos);
-      if (key === 'a') return enterInsertMode(buf, pos < le ? pos + 1 : pos);
+      if (key === 'a') return enterInsertMode(buf, pos < le ? nextCharPos(value, pos, le) : pos);
       if (key === 'I') return enterInsertMode(buf, le > ls ? firstNonBlank(value, ls, le) : ls);
       if (key === 'A') return enterInsertMode(buf, le);
       if (key === 'o') return enterInsertWithEdit(buf, `${value.slice(0, le)}\n${value.slice(le)}`, le + 1);
@@ -816,7 +925,7 @@
 
       if (key === 'x' || key === 'Delete') {
         if (pos >= le) return emitNoop();
-        const delEnd = Math.min(le, pos + count);
+        const delEnd = stepForwardChars(value, pos, count, le);
         pushUndo(buf);
         vimRegister = { text: value.slice(pos, delEnd), linewise: false };
         const nextValue = value.slice(0, pos) + value.slice(delEnd);
@@ -824,7 +933,7 @@
       }
       if (key === 'X') {
         if (pos <= ls) return emitNoop();
-        const delStart = Math.max(ls, pos - count);
+        const delStart = stepBackwardChars(value, pos, count, ls);
         pushUndo(buf);
         vimRegister = { text: value.slice(delStart, pos), linewise: false };
         const nextValue = value.slice(0, delStart) + value.slice(pos);
@@ -894,7 +1003,7 @@
       if (isEscOrCtrlBracket(ev)) {
         const { value, selectionStart } = buf;
         const ls = lineStart(value, selectionStart);
-        const nextPos = selectionStart > ls ? selectionStart - 1 : selectionStart;
+        const nextPos = selectionStart > ls ? prevCharPos(value, selectionStart, ls) : selectionStart;
         vimMode = 'normal';
         clearPending();
         preferredCol = null;
@@ -957,7 +1066,7 @@
       const edited = handleVimNormalEditOrInsert(buf, ev.key, pos, ranges, curIdx, count);
       if (edited) return edited;
 
-      if (typeof ev.key === 'string' && ev.key.length === 1) return emitNoop();
+      if (typeof ev.key === 'string' && [...ev.key].length === 1) return emitNoop();
       return makeResult();
     };
 
@@ -988,6 +1097,9 @@
       clearPending();
       preferredCol = null;
       lastCommandWasKill = false;
+      if (changed) {
+        undoStack = [];
+      }
       if (mode === 'vim') {
         if (changed) {
           vimMode = 'insert';
@@ -1071,6 +1183,11 @@
       return getState();
     };
 
+    const onPointerInteraction = () => {
+      preferredCol = null;
+      lastCommandWasKill = false;
+    };
+
     const getState = () => ({
       mode,
       vimMode,
@@ -1088,6 +1205,7 @@
       setComposing,
       onBeforePaste,
       onExternalInput,
+      onPointerInteraction,
       resetAfterSend,
       getState,
     };

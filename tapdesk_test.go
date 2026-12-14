@@ -1425,10 +1425,25 @@ class MockEl {
     this.disabled = false;
     this.checked = false;
     this.open = false;
-    this.scrollTop = 700;
+    this._scrollTop = 700;
+    this.smoothLag = false;
+    this.scrollToCalls = [];
     this.scrollHeight = 1000;
     this.clientHeight = 300;
     this.blurred = false;
+  }
+  get scrollTop() { return this._scrollTop; }
+  set scrollTop(v) {
+    // When smoothLag is enabled, simulate CSS scroll-behavior: smooth leaving scrollTop lagging synchronously.
+    if (!this.smoothLag) this._scrollTop = v;
+  }
+  scrollTo(opts) {
+    this.scrollToCalls.push(opts);
+    if (opts && typeof opts.top === 'number') {
+      if (opts.behavior === 'instant' || !this.smoothLag) {
+        this._scrollTop = opts.top;
+      }
+    }
   }
   get id() { return this._id; }
   set id(v) {
@@ -1751,21 +1766,30 @@ assert.equal(env.input.blurred, false);
 assert.equal(vimBadge.textContent, 'NORMAL');
 assert.equal(env.input.classList.contains('vim-normal'), true);
 
-// Timeline scroll in NORMAL mode (Ctrl-U and J/K) updates scrollTop & jumpBtn without mutating draft or pendingInputId.
+// Timeline scroll in NORMAL mode (Ctrl-U and J/K) uses instant scrollTo even under CSS smooth-scroll lag,
+// updates scrollTop & jumpBtn, preserves pendingInputId, and stays unstuck when subsequent SSE updates render.
 env.timeline.scrollTop = 700;
+env.timeline.smoothLag = true;
+env.timeline.scrollToCalls = [];
 const scrollUp = env.input.dispatch('keydown', { key: 'u', ctrlKey: true });
 assert.equal(scrollUp.prevented, true);
 assert.equal(env.timeline.scrollTop, 550);
-assert.equal(env.jumpBtn.classList.contains('hidden'), false);
-env.input.dispatch('keydown', { key: 'J', shiftKey: true });
-assert.equal(env.timeline.scrollTop, 622);
+assert.deepEqual({ ...env.timeline.scrollToCalls[0] }, { top: 550, behavior: 'instant' });
+assert.equal(env.jumpBtn.classList.contains('hidden'), false, 'jumpBtn visible immediately under smooth-scroll CSS');
+// Rapid repeated K accumulates from instant 550 -> 478 rather than stale 700.
 env.input.dispatch('keydown', { key: 'K', shiftKey: true });
+assert.equal(env.timeline.scrollTop, 478);
+assert.deepEqual({ ...env.timeline.scrollToCalls[1] }, { top: 478, behavior: 'instant' });
+env.input.dispatch('keydown', { key: 'J', shiftKey: true });
 assert.equal(env.timeline.scrollTop, 550);
+// Re-rendering via Markdown/Raw toggle while unstuck must NOT snap back to bottom.
+env.formatRawBtn.dispatch('click');
+assert.equal(env.timeline.scrollTop, 550, 'scroll position stays unstuck after timeline re-render');
+env.timeline.smoothLag = false;
 savedDraft = JSON.parse(env.localStorage.getItem('qm_desk_draft_v1'));
 assert.equal(savedDraft.pendingInputId, retryId, 'timeline scroll preserves pendingInputId');
 
-// Markdown/Raw toggle and context rotation preserve Vim NORMAL state and draft.
-env.formatRawBtn.dispatch('click');
+// Context rotation preserves Vim NORMAL state and draft.
 env.rotateBtn.dispatch('click');
 await flush();
 assert.equal(vimBadge.textContent, 'NORMAL', 'Vim NORMAL survives Markdown toggle and context rotation');
@@ -1793,7 +1817,7 @@ assert.equal(env.submitted[1].input_id, retryId, 'retry from Vim NORMAL reused e
 assert.equal(env.input.value, '');
 assert.equal(vimBadge.textContent, 'INSERT', 'successful send resets Vim back to INSERT for next prompt');
 
-// Vim edits + paste undo + Ctrl-[ inside live composer persist draft accurately.
+// Vim edits + cursor-move paste undo (no duplicate snapshot) + Ctrl-[ inside live composer persist draft accurately.
 env.input.value = 'one two\nthree';
 env.input.setSelectionRange(13, 13);
 env.input.dispatch('input');
@@ -1805,14 +1829,17 @@ env.input.dispatch('keydown', { key: 'd' });
 env.input.dispatch('keydown', { key: 'w' });
 assert.equal(env.input.value, 'two\nthree');
 assert.equal(JSON.parse(env.localStorage.getItem('qm_desk_draft_v1')).text, 'two\nthree');
-env.input.dispatch('keydown', { key: 'u' });
-assert.equal(env.input.value, 'one two\nthree');
+// Move cursor (simulating mouse click / passthrough arrow) before pasting; single undo restores pre-paste, second restores pre-dw.
+env.input.setSelectionRange(9, 9);
+env.input.dispatch('mousedown');
 env.input.dispatch('paste');
-env.input.value = 'one two\nthree!';
-env.input.setSelectionRange(14, 14);
+env.input.value = 'two\nthree!';
+env.input.setSelectionRange(10, 10);
 env.input.dispatch('input');
 env.input.dispatch('keydown', { key: 'u' });
-assert.equal(env.input.value, 'one two\nthree');
+assert.equal(env.input.value, 'two\nthree', 'first undo reverts paste');
+env.input.dispatch('keydown', { key: 'u' });
+assert.equal(env.input.value, 'one two\nthree', 'second undo reaches prior dw without duplicate snapshot');
 
 // 4. Fresh boot restores persisted opt-in Vim and Standard modes; throwing localStorage falls back cleanly to Emacs.
 const persistedVimStorage = new MockStorage();

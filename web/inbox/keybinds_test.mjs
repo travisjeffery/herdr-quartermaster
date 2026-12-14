@@ -695,6 +695,150 @@ test('vim operator-motion combinations, multi-undo, empty lines, and huge count 
   assert.equal(big.buf.selectionStart, 9);
 });
 
+test('vim e/de/ce on trailing empty lines never jump or delete backwards', () => {
+  // Simulate `o` + `Esc` leaving cursor on trailing empty line (pos === value.length).
+  const h = makeHarness({ mode: 'vim', vimMode: 'normal', value: 'hello', pos: 4 });
+  h.press('o');
+  h.press('Escape');
+  assert.equal(h.buf.value, 'hello\n');
+  assert.equal(h.buf.selectionStart, 6);
+
+  // `e` on trailing empty line stays at pos 6 rather than jumping back to line 0.
+  let res = h.press('e');
+  assert.equal(res.changed, false);
+  assert.equal(h.buf.selectionStart, 6);
+
+  // `de` on trailing empty line is a no-op and does not delete the preceding newline.
+  h.press('d');
+  res = h.press('e');
+  assert.equal(res.changed, false);
+  assert.equal(h.buf.value, 'hello\n');
+  assert.equal(h.buf.selectionStart, 6);
+
+  // `ce` on trailing empty line is a no-op and remains in NORMAL mode.
+  h.press('c');
+  res = h.press('e');
+  assert.equal(res.changed, false);
+  assert.equal(h.engine.getState().vimMode, 'normal');
+  assert.equal(h.buf.value, 'hello\n');
+  assert.equal(h.buf.selectionStart, 6);
+
+  // Empty middle line followed only by empty trailing line also stays safe.
+  const m = makeHarness({ mode: 'vim', vimMode: 'normal', value: 'hello\n\n', pos: 6 });
+  m.press('e');
+  assert.equal(m.buf.selectionStart, 6);
+  m.press('d');
+  m.press('e');
+  assert.equal(m.buf.value, 'hello\n\n');
+
+  // `de` on the last char before trailing newline still deletes that char cleanly.
+  const lastChar = makeHarness({ mode: 'vim', vimMode: 'normal', value: 'hello\n', pos: 4 });
+  lastChar.press('d');
+  lastChar.press('e');
+  assert.equal(lastChar.buf.value, 'hell\n');
+});
+
+test('non-QWERTY Alt bindings, mode-switch undo reset, pointer reset, and paste undo deduplication', () => {
+  // Colemak/Dvorak Alt+T on physical KeyF must NOT misfire Alt-F; Alt+F on physical KeyE MUST match.
+  const alt = makeHarness({ mode: 'emacs', value: 'alpha beta', pos: 0 });
+  assert.equal(alt.press({ key: 't', code: 'KeyF', altKey: true }).handled, false);
+  assert.equal(alt.buf.selectionStart, 0);
+  assert.equal(alt.press({ key: 'f', code: 'KeyE', altKey: true }).handled, true);
+  assert.equal(alt.buf.selectionStart, 5);
+  // macOS Option+B producing non-ASCII '∫' still falls back to KeyB.
+  assert.equal(alt.press({ key: '∫', code: 'KeyB', altKey: true }).handled, true);
+  assert.equal(alt.buf.selectionStart, 0);
+
+  // Pointer interaction resets Emacs kill accumulation and preferredCol.
+  const ptr = makeHarness({ mode: 'emacs', value: 'one two\nthree', pos: 4 });
+  ptr.press({ key: 'k', ctrlKey: true });
+  assert.equal(ptr.engine.getState().killBuffer, 'two');
+  ptr.engine.onPointerInteraction();
+  ptr.setPos(0);
+  ptr.press({ key: 'k', ctrlKey: true });
+  assert.equal(ptr.engine.getState().killBuffer, 'one ');
+
+  // Leaving Vim, editing in Emacs, and returning to Vim clears stale Vim undo history.
+  const sw = makeHarness({ mode: 'vim', vimMode: 'normal', value: 'hello', pos: 0 });
+  sw.press('x');
+  assert.equal(sw.buf.value, 'ello');
+  assert.equal(sw.engine.getState().undoDepth, 1);
+  sw.engine.setMode('emacs', sw.buf);
+  sw.press({ key: 'k', ctrlKey: true });
+  assert.equal(sw.buf.value, '');
+  sw.engine.setMode('vim', sw.buf);
+  assert.equal(sw.engine.getState().undoDepth, 0);
+  sw.press('Escape');
+  sw.press('u');
+  assert.equal(sw.buf.value, '');
+
+  // Pasting in Vim NORMAL after cursor movement does not push duplicate identical-text undo snapshots.
+  const dup = makeHarness({ mode: 'vim', vimMode: 'normal', value: 'hello', pos: 4 });
+  dup.press('x');
+  assert.equal(dup.buf.value, 'hell');
+  // Simulate cursor moving to 0 before paste while stale prevBuf still had pos 3.
+  const prePaste = { value: 'hell', selectionStart: 0, selectionEnd: 0 };
+  const stalePrev = { value: 'hell', selectionStart: 3, selectionEnd: 3 };
+  dup.engine.onBeforePaste(prePaste);
+  dup.engine.onExternalInput({ value: '!hell', selectionStart: 1, selectionEnd: 1 }, stalePrev);
+  dup.setPos(0);
+  // Simulate buffer updated to '!hell' and press `u` twice: first restores 'hell', second restores 'hello'.
+  let res = dup.engine.handleKeyDown({ value: '!hell', selectionStart: 1, selectionEnd: 1 }, { key: 'u' });
+  assert.equal(res.value, 'hell');
+  res = dup.engine.handleKeyDown({ value: 'hell', selectionStart: 0, selectionEnd: 0 }, { key: 'u' });
+  assert.equal(res.value, 'hello');
+});
+
+test('surrogate-pair emoji safety in Emacs and Vim single-char motions and edits', () => {
+  // Emacs: Ctrl-F/B/D/H/T never split '🚀' (UTF-16 length 2).
+  const e = makeHarness({ mode: 'emacs', value: 'a🚀b', pos: 0 });
+  e.press({ key: 'f', ctrlKey: true });
+  assert.equal(e.buf.selectionStart, 1);
+  e.press({ key: 'f', ctrlKey: true });
+  assert.equal(e.buf.selectionStart, 3);
+  e.press({ key: 'b', ctrlKey: true });
+  assert.equal(e.buf.selectionStart, 1);
+  // Transpose '🚀' and 'b' at pos 3.
+  e.setPos(3);
+  e.press({ key: 't', ctrlKey: true });
+  assert.equal(e.buf.value, 'ab🚀');
+  assert.equal(e.buf.selectionStart, 4);
+  // Ctrl-H deletes entire '🚀'.
+  e.press({ key: 'h', ctrlKey: true });
+  assert.equal(e.buf.value, 'ab');
+
+  // Ctrl-D deletes entire '🚀'.
+  const ed = makeHarness({ mode: 'emacs', value: 'a🚀b', pos: 1 });
+  ed.press({ key: 'd', ctrlKey: true });
+  assert.equal(ed.buf.value, 'ab');
+
+  // Vim: l/h/$/a/Esc/x/p/r<c>/X preserve surrogate pairs cleanly.
+  const v = makeHarness({ mode: 'vim', vimMode: 'normal', value: 'a🚀b', pos: 0 });
+  v.press('l');
+  assert.equal(v.buf.selectionStart, 1);
+  v.press('l');
+  assert.equal(v.buf.selectionStart, 3);
+  v.press('h');
+  assert.equal(v.buf.selectionStart, 1);
+  v.press('a');
+  assert.equal(v.buf.selectionStart, 3); // after '🚀', not splitting it
+  v.press('Escape');
+  assert.equal(v.buf.selectionStart, 1); // back on '🚀'
+  v.press('x');
+  assert.equal(v.buf.value, 'ab');
+  v.press('p');
+  assert.equal(v.buf.value, 'ab🚀');
+  assert.equal(v.buf.selectionStart, 2); // on '🚀'
+  v.press('r');
+  v.press('Z');
+  assert.equal(v.buf.value, 'abZ');
+  v.press('r');
+  v.press('🔥');
+  assert.equal(v.buf.value, 'ab🔥');
+  v.press('$');
+  assert.equal(v.buf.selectionStart, 2);
+});
+
 test('keybinds.js contains zero unsafe DOM sinks or external URL references', () => {
   for (const banned of [
     'innerHTML',
