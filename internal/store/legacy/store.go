@@ -40,7 +40,7 @@ type Config struct {
 	BDBinary string
 	// BDRunner overrides subprocess execution for tests or embedded adapters.
 	BDRunner BDRunner
-	// Authority supplies the waitauthority.StorageBackend (e.g. DoltAuthorityStore or MemoryStore).
+	// Authority supplies the waitauthority.StorageBackend (e.g. MemoryStore).
 	Authority waitauthority.StorageBackend
 	// EventMaxFileBytes sets the active event log rotation threshold (defaults to 4 MiB).
 	EventMaxFileBytes int64

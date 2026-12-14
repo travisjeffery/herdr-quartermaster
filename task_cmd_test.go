@@ -900,10 +900,22 @@ backend = "postgres"
 		t.Fatalf("compatTask.ID = %q, want inf-*", compatTask.ID)
 	}
 
-	// Retired QUARTERMASTER_STORE=legacy fails closed rather than toggling back to legacy.
-	t.Setenv(storeBackendEnv, storeBackendLegacy)
-	if _, err := storeBackend(os.Getenv); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
-		t.Fatalf("storeBackend(env legacy) err = %v, want retired ErrInvalidInput", err)
+	// Retired/invalid QUARTERMASTER_STORE fails closed in both storeBackend and writeShims
+	// without deleting active shims/bd or bd-shims/bd.
+	for _, bad := range []string{storeBackendLegacy, "dolt", "mysql", "beads", "sqlite"} {
+		t.Setenv(storeBackendEnv, bad)
+		if _, err := storeBackend(os.Getenv); !errors.Is(err, store.ErrInvalidInput) {
+			t.Fatalf("storeBackend(env %q) err = %v, want ErrInvalidInput", bad, err)
+		}
+		if _, err := writeShims(qmBin); !errors.Is(err, store.ErrInvalidInput) {
+			t.Fatalf("writeShims(env %q) err = %v, want ErrInvalidInput", bad, err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "shims", "bd")); err != nil {
+			t.Fatalf("writeShims(env %q) deleted active shims/bd: %v", bad, err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "bd-shims", "bd")); err != nil {
+			t.Fatalf("writeShims(env %q) deleted active bd-shims/bd: %v", bad, err)
+		}
 	}
 	// Removing [store] from config.toml clears stale shims/bd cleanly.
 	t.Setenv(storeBackendEnv, "")

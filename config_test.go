@@ -1695,17 +1695,38 @@ authority_witness_dir = "~/qm-witness"
 
 	t.Run("QUARTERMASTER_STORE selects postgres and fails closed on retired or invalid values", func(t *testing.T) {
 		writeCfg(t, "repo = \"/tmp/repo\"\n[store]\nbackend = \"postgres\"\n")
+		t.Setenv("QUARTERMASTER_STORE", "")
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig: %v", err)
 		}
 		for _, retired := range []string{"legacy", "dolt", "mysql", "beads", "LEGACY"} {
 			t.Setenv("QUARTERMASTER_STORE", retired)
+			t.Setenv("BEADS_DIR", "")
 			if _, err := cfg.resolvedStoreBackend(os.Getenv); err == nil || !strings.Contains(err.Error(), "retired") {
 				t.Fatalf("retired QUARTERMASTER_STORE=%q err = %v, want retired error", retired, err)
 			}
+			// loadConfig must fail closed on retired QUARTERMASTER_STORE without setting BEADS_DIR.
+			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "retired") {
+				t.Fatalf("loadConfig with retired QUARTERMASTER_STORE=%q err = %v, want retired error", retired, err)
+			}
+			if got := os.Getenv("BEADS_DIR"); got != "" {
+				t.Fatalf("loadConfig with retired QUARTERMASTER_STORE=%q leaked BEADS_DIR=%q", retired, got)
+			}
+			// agentEnvOn must not fall back to exporting BEADS_DIR when store backend is retired.
+			if env := cfg.agentEnv("pi"); strings.Contains(env, "BEADS_DIR=") {
+				t.Fatalf("agentEnv with retired QUARTERMASTER_STORE=%q exported BEADS_DIR: %q", retired, env)
+			}
 		}
 
+		// [store] backend validation still runs even when QUARTERMASTER_STORE=postgres is set.
+		badCfg := Config{Store: StoreConfig{Backend: storeBackendLegacy}}
+		t.Setenv("QUARTERMASTER_STORE", "postgres")
+		if _, err := badCfg.resolvedStoreBackend(os.Getenv); err == nil || !strings.Contains(err.Error(), "retired") {
+			t.Fatalf("resolvedStoreBackend(legacy config + postgres env) err = %v, want retired error", err)
+		}
+
+		t.Setenv("QUARTERMASTER_STORE", "")
 		writeCfg(t, "repo = \"/tmp/repo\"\n")
 		cfgOmitted, err := loadConfig()
 		if err != nil {

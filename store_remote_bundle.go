@@ -59,12 +59,6 @@ func resolveTaskStoreBackend(cfg Config, getenv func(string) string) (string, er
 	if _, err := cfg.resolvedStoreBackend(getenv); err != nil {
 		return "", err
 	}
-	if cfg.Store.Backend != "" && cfg.Store.Backend != storeBackendPG {
-		if isRetiredStoreBackend(cfg.Store.Backend) {
-			return "", retiredStoreBackendErr("[store] backend", cfg.Store.Backend)
-		}
-		return "", fmt.Errorf("%w: [store] backend=%q: want %q", store.ErrInvalidInput, cfg.Store.Backend, storeBackendPG)
-	}
 	if _, err := remoteStoreBundleDir(getenv); err != nil {
 		return "", err
 	}

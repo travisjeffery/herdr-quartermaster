@@ -222,11 +222,15 @@ func deskDaemonHasPi(lookPath func(string) (string, error), shims string) bool {
 
 func deskDaemonDropIn(p platformEnv, cfg Config, qmBin string, searchPath []string) (string, error) {
 	p = p.withDefaults()
+	backend, err := cfg.resolvedStoreBackend(p.getenv)
+	if err != nil {
+		return "", err
+	}
 	var s strings.Builder
 	s.WriteString("# Written by `quartermaster desk daemon install`; run it again to refresh.\n")
 	s.WriteString("[Service]\n")
 
-	if !cfg.isPostgresStore(p.getenv) {
+	if backend != storeBackendPG {
 		if beadsDir := strings.TrimSpace(cfg.BeadsDir); beadsDir != "" {
 			v, err := systemdEscapeEnvLiteral("BEADS_DIR", "BEADS_DIR="+beadsDir)
 			if err != nil {
@@ -273,8 +277,12 @@ func deskDaemonDropIn(p platformEnv, cfg Config, qmBin string, searchPath []stri
 
 func renderDeskDaemonLaunchAgentPlist(p platformEnv, cfg Config, qmBin string, searchPath []string, logPath string) ([]byte, error) {
 	p = p.withDefaults()
+	backend, err := cfg.resolvedStoreBackend(p.getenv)
+	if err != nil {
+		return nil, err
+	}
 	beadsDir := ""
-	if !cfg.isPostgresStore(p.getenv) {
+	if backend != storeBackendPG {
 		beadsDir = strings.TrimSpace(cfg.BeadsDir)
 	}
 	data := deskDaemonLaunchdPlistData{

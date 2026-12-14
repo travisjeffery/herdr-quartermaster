@@ -128,9 +128,12 @@ func writeShims(qm string) (string, error) {
 		scripts[tool] = shimScript(qm, tool)
 	}
 	bdPath := filepath.Join(dir, "bd")
-	pg := false
-	if backend, err := storeBackend(os.Getenv); err == nil && backend == storeBackendPG {
-		pg = true
+	backend, err := storeBackend(os.Getenv)
+	if err != nil {
+		return "", err
+	}
+	pg := backend == storeBackendPG
+	if pg {
 		scripts["bd"] = bdShimScript(qm)
 		tools = append(tools, "bd")
 	} else if isShim(bdPath) {

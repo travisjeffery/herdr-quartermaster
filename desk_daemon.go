@@ -266,14 +266,16 @@ func deskDaemonOptionsFor(cfg Config) (deskDaemonOptions, error) {
 // operator-facing desk layer (QUARTERMASTER_LAYER=desk), never Layer 2 exec,
 // and stripped of inherited worker/pane/session variables.
 func deskDaemonEnv(cfg Config) []string {
-	pg := cfg.isPostgresStore(os.Getenv)
+	backend, backendErr := cfg.resolvedStoreBackend(os.Getenv)
+	pg := backendErr == nil && backend == storeBackendPG
+	omitBeadsDir := pg || backendErr != nil
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(k, "HERDR_") || strings.HasPrefix(k, "PI_SESSION_") {
 			continue
 		}
-		if pg && k == "BEADS_DIR" {
+		if omitBeadsDir && k == "BEADS_DIR" {
 			continue
 		}
 		switch k {
@@ -293,7 +295,7 @@ func deskDaemonEnv(cfg Config) []string {
 		"QUARTERMASTER_CONFIG_DIR="+configDir(),
 		layerEnv+"="+layerDesk,
 	)
-	if !pg && cfg.BeadsDir != "" {
+	if !omitBeadsDir && cfg.BeadsDir != "" {
 		env = append(env, "BEADS_DIR="+cfg.BeadsDir)
 	}
 	if pg {

@@ -1659,8 +1659,12 @@ func storeDoctorWith(e storeOpsEnv, pf storePathFlags, opts storeDoctorOptions) 
 	checkLayoutPermissions(e.Ctx, &report, bins, paths, uid)
 	tlsState, tlsErr := checkStoreRemoteTLSFiles(&report, paths, uid, e.Now().UTC())
 
+	backend, backendErr := e.Cfg.resolvedStoreBackend(e.Platform.getenv)
+	if backendErr != nil {
+		addCheck("store_backend", false, backendErr.Error())
+	}
 	wal := &storeWALReport{
-		Required:   opts.RequireWALArchive || paths.ArchiveDir != "" || e.Cfg.isPostgresStore(e.Platform.getenv),
+		Required:   opts.RequireWALArchive || paths.ArchiveDir != "" || backendErr != nil || backend == storeBackendPG,
 		Configured: paths.ArchiveDir != "",
 		ArchiveDir: paths.ArchiveDir,
 	}

@@ -872,6 +872,29 @@ func TestLaunchdServiceInstallUninstall(t *testing.T) {
 			t.Errorf("postgres darwin plist must omit BEADS_DIR: %v", envVars)
 		}
 	})
+
+	t.Run("darwin launchd install fails closed on retired QUARTERMASTER_STORE without writing plist", func(t *testing.T) {
+		pgCfg := cfg
+		pgCfg.Store.Backend = storeBackendPG
+		for _, retired := range []string{storeBackendLegacy, "dolt", "mysql", "beads"} {
+			retiredDir := filepath.Join(home, "retired-launchd-"+retired)
+			retiredDarwin := darwin
+			retiredDarwin.getenv = fakeEnv(map[string]string{
+				"MISE_DATA_DIR": filepath.Join(home, "no-mise"),
+				storeBackendEnv: retired,
+			})
+			ctl := func(...string) error { t.Fatalf("launchctl must not run for retired backend %q", retired); return nil }
+			if _, err := digestInstallOn(retiredDarwin, pgCfg, retiredDir, lookPath, ctl); err == nil || !strings.Contains(err.Error(), "retired") {
+				t.Errorf("digestInstallOn(darwin, %q) err = %v, want retired error", retired, err)
+			}
+			if _, err := executorInstallOn(retiredDarwin, pgCfg, retiredDir, lookPath, ctl); err == nil || !strings.Contains(err.Error(), "retired") {
+				t.Errorf("executorInstallOn(darwin, %q) err = %v, want retired error", retired, err)
+			}
+			if _, err := os.Stat(retiredDir); !os.IsNotExist(err) {
+				t.Errorf("darwin install(%q) created files under %s", retired, retiredDir)
+			}
+		}
+	})
 }
 
 func TestPlatformRealExecClipboardStdinAndOpenURL(t *testing.T) {

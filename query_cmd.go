@@ -115,7 +115,10 @@ func (e queryEnv) withDefaults() queryEnv {
 	if e.Open == nil {
 		getenv := e.Getenv
 		e.Open = func(ctx context.Context) (queryExecutor, func(), error) {
-			_, storeCfg, _, _ := runtimeStoreResolution(getenv)
+			_, storeCfg, _, err := runtimeStoreResolution(getenv)
+			if err != nil {
+				return nil, nil, err
+			}
 			return openReadOnlyQueryRunner(ctx, storeCfg, getenv)
 		}
 	}

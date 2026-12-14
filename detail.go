@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -830,12 +831,22 @@ func openURL(u string) string {
 // pageBead shows `quartermaster show` for id in $PAGER (less by default). The
 // caller has left raw mode and the alternate screen.
 func pageBead(id string) error {
-	cfg, _ := loadConfig()
+	cfg, err := loadConfig()
+	if err != nil && !errors.Is(err, errNoRepo) {
+		return err
+	}
 	var buf bytes.Buffer
 	if err := showCmd(cfg.readBeads().Show, []string{id}, false, &buf); err != nil {
 		return err
 	}
-	pager := strings.Fields(os.Getenv("PAGER"))
+	var pager []string
+	if raw := strings.TrimSpace(os.Getenv("PAGER")); raw != "" {
+		if words, serr := splitCommand(raw); serr == nil && len(words) > 0 {
+			pager = words
+		} else {
+			pager = strings.Fields(raw)
+		}
+	}
 	if len(pager) == 0 {
 		pager = []string{"less", "-R"}
 	}

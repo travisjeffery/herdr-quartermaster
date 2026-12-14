@@ -508,6 +508,10 @@ func digestInstall(cfg Config, dir string, lookPath func(string) (string, error)
 
 func digestInstallOn(p platformEnv, cfg Config, dir string, lookPath func(string) (string, error), serviceCtl func(args ...string) error) ([]string, error) {
 	p = p.withDefaults()
+	backend, err := cfg.resolvedStoreBackend(p.getenv)
+	if err != nil {
+		return nil, err
+	}
 	switch p.goos {
 	case "linux":
 		if _, err := installedBinaryOn(p); err != nil {
@@ -526,7 +530,7 @@ func digestInstallOn(p platformEnv, cfg Config, dir string, lookPath func(string
 		}
 		dropIn := filepath.Join(dir, digestService+".d", toolName+".conf")
 		beadsDir := ""
-		if !cfg.isPostgresStore(p.getenv) {
+		if backend != storeBackendPG {
 			beadsDir = cfg.BeadsDir
 		}
 		if err := writeAtomic(dropIn, []byte(unitDropIn("digest install", beadsDir, digestSearchPathOn(p, lookPath, miseShimsOn(p))))); err != nil {

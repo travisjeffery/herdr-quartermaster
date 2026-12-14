@@ -1160,6 +1160,10 @@ func executorInstall(cfg Config, dir string, lookPath func(string) (string, erro
 
 func executorInstallOn(p platformEnv, cfg Config, dir string, lookPath func(string) (string, error), serviceCtl func(args ...string) error) ([]string, error) {
 	p = p.withDefaults()
+	backend, err := cfg.resolvedStoreBackend(p.getenv)
+	if err != nil {
+		return nil, err
+	}
 	switch p.goos {
 	case "linux":
 		if _, err := installedBinaryOn(p); err != nil {
@@ -1176,7 +1180,7 @@ func executorInstallOn(p platformEnv, cfg Config, dir string, lookPath func(stri
 		lines = append(lines, "wrote "+filepath.Join(dir, executorService))
 		dropIn := filepath.Join(dir, executorService+".d", toolName+".conf")
 		beadsDir := ""
-		if !cfg.isPostgresStore(p.getenv) {
+		if backend != storeBackendPG {
 			beadsDir = cfg.BeadsDir
 		}
 		if err := writeAtomic(dropIn, []byte(unitDropIn("executor install", beadsDir, executorSearchPathOn(p, lookPath)))); err != nil {
