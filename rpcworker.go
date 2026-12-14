@@ -530,6 +530,9 @@ func rpcServe(cfg Config, id string) error {
 	if err = rpcLoad(filepath.Join(rpcDir(id), "worker.json"), &w); err != nil {
 		return err
 	}
+	if err := validateRPCAgentEnv(cfg.Agents["pi"].Env); err != nil {
+		return err
+	}
 	if w.Adoption != nil {
 		if w.Adoption.GuardEnv != "" && w.Adoption.GuardEnv != adoptionGuardEnv(append(os.Environ(), cfg.Agents["pi"].Env...)) {
 			return errors.New("adoption guard environment changed; refusing launch")
@@ -859,6 +862,44 @@ func processAlive(pid int) bool {
 	return true
 }
 
+// rpcProtectedEnvKey identifies Quartermaster-managed runtime, layer, and
+// harness identity variables that must never be inherited from a parent
+// coordinator/pane or overridden via [agents.pi] env.
+func rpcProtectedEnvKey(k string) bool {
+	return strings.HasPrefix(k, "HERDR_") ||
+		strings.HasPrefix(k, "PI_SESSION_") ||
+		k == "PI_MODEL" ||
+		k == "PI_PROVIDER" ||
+		k == "PI_REASONING_LEVEL" ||
+		k == "BEADS_ACTOR" ||
+		k == "BEADS_DIR" ||
+		k == "QUARTERMASTER_BEAD" ||
+		k == "QUARTERMASTER_ROLE" ||
+		k == "QUARTERMASTER_AUTORESEARCH_MANIFEST" ||
+		k == "QUARTERMASTER_EXEC_SOCKET" ||
+		k == "QUARTERMASTER_RPC" ||
+		k == "QUARTERMASTER_RPC_PARK_FILE" ||
+		k == "QUARTERMASTER_RPC_HANDOFF_FILE" ||
+		k == "QUARTERMASTER_STATE_DIR" ||
+		k == layerEnv ||
+		k == layerEnvLegacy
+}
+
+// validateRPCAgentEnv rejects malformed or protected [agents.pi] env overrides
+// before adoption, handoff, dispatch, resume, or supervisor launch.
+func validateRPCAgentEnv(env []string) error {
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || !envNameRE.MatchString(k) {
+			return fmt.Errorf("invalid [agents.pi] env entry %q", kv)
+		}
+		if rpcProtectedEnvKey(k) {
+			return fmt.Errorf("[agents.pi] env cannot override protected variable %s", k)
+		}
+	}
+	return nil
+}
+
 // Preserve the same Beads attribution and executor shims as TUI workers.
 // Clear inherited pane/session identity, so neither pi nor tools attribute
 // this worker to the coordinator's terminal or session, and the coordinator
@@ -868,14 +909,39 @@ func rpcWorkerEnv(cfg Config, id string) []string {
 	pg := backendErr == nil && backend == storeBackendPG
 	omitBeadsDir := pg || backendErr != nil
 	env := []string{}
-	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "HERDR_") || strings.HasPrefix(k, "PI_SESSION_") || k == "PI_MODEL" || k == "PI_PROVIDER" || k == "PI_REASONING_LEVEL" || k == "QUARTERMASTER_BEAD" || k == "QUARTERMASTER_ROLE" || k == "QUARTERMASTER_AUTORESEARCH_MANIFEST" || k == "QUARTERMASTER_EXEC_SOCKET" || k == "QUARTERMASTER_RPC_PARK_FILE" || k == "QUARTERMASTER_RPC_HANDOFF_FILE" || k == layerEnv || k == layerEnvLegacy || (omitBeadsDir && k == "BEADS_DIR") {
-			continue
+	indexByKey := map[string]int{}
+	setEnv := func(k, kv string) {
+		if idx, exists := indexByKey[k]; exists {
+			env[idx] = kv
+			return
 		}
+		indexByKey[k] = len(env)
 		env = append(env, kv)
 	}
-	env = append(env, cfg.Agents["pi"].Env...)
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if k == "BEADS_DIR" {
+			if omitBeadsDir || cfg.BeadsDir != "" {
+				continue
+			}
+			setEnv(k, kv)
+			continue
+		}
+		if rpcProtectedEnvKey(k) {
+			continue
+		}
+		setEnv(k, kv)
+	}
+	for _, kv := range cfg.Agents["pi"].Env {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || rpcProtectedEnvKey(k) {
+			continue
+		}
+		setEnv(k, kv)
+	}
 	env = append(env, "BEADS_ACTOR=pi", "QUARTERMASTER_BEAD="+id, "QUARTERMASTER_RPC=1", "QUARTERMASTER_STATE_DIR="+stateDir())
 	if manifestPath, ok := hasAutoresearchManifest(id); ok {
 		env = append(env, "QUARTERMASTER_ROLE="+roleAutoresearch, "QUARTERMASTER_AUTORESEARCH_MANIFEST="+manifestPath)

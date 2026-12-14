@@ -219,3 +219,64 @@ func TestTickerLaunchMismatchSkipsNativeRPC(t *testing.T) {
 		t.Fatalf("unexpected herdr call/log for native pi-rpc worker: %s", logs.String())
 	}
 }
+
+func TestTickerRelaunchStaysOnHerdrUnderPiRPCDefault(t *testing.T) {
+	dir := fakeRoleTools(t)
+	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
+	repo, _ := initRPCTestGitRepo(t, "main")
+
+	cfg := hostsConfig()
+	cfg.Repo = repo
+	cfg.Repos = nil
+	cfg.WorkerBackend = rpcBackend
+	cfg.WorkerAgent = "pi"
+	cfg.Agents = map[string]AgentConfig{
+		"pi":     {Args: []string{}, BypassArgs: []string{"--dangerously-bypass"}},
+		"claude": {Args: []string{}, BypassArgs: []string{"--dangerously-skip-permissions"}},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		id       string
+		assignee string
+	}{
+		{"legacy pi worker with bypass args", "rel-pi", "pi"},
+		{"human-assigned legacy worker", "rel-hum", "tj"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(filepath.Join(dir, "herdr.log"))
+			b := Bead{ID: tc.id, Title: "Relaunch " + tc.id, Status: StatusInProgress, Assignee: tc.assignee}
+			br := branchFor(cfg.BranchPrefix, b)
+			wt := filepath.Join(t.TempDir(), "wt-"+tc.id)
+			runRPCGit(t, repo, "worktree", "add", "-b", br, wt, "main")
+			cwd, err := filepath.EvalSymlinks(wt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
+			t.Setenv("FAKE_BEADS_LIST", `[{"id":"`+tc.id+`","title":"Relaunch `+tc.id+`","status":"in_progress","assignee":"`+tc.assignee+`"}]`)
+			t.Setenv("FAKE_WORKTREES", `[{"branch":"`+br+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
+
+			var logs bytes.Buffer
+			tk := Ticker{
+				cfg:   cfg,
+				herdr: newHerdr(),
+				beads: Beads{},
+				log:   log.New(&logs, "", 0),
+			}
+			snap := Snapshot{Relaunch: true}
+			tk.relaunch(Thread{Bead: b, Agent: nil}, &snap, false, time.Now())
+
+			if snap.Relaunch {
+				t.Fatalf("snap.Relaunch not cleared; logs=%s", logs.String())
+			}
+			if rpcExists(tc.id) {
+				t.Fatalf("Ticker.relaunch migrated %s onto pi-rpc instead of staying on Herdr", tc.id)
+			}
+			herdrLog := logLines(t, dir, "herdr")
+			if !hasLine(herdrLog, "agent start "+tc.id) {
+				t.Fatalf("Ticker.relaunch did not restart %s on Herdr:\n%s\nlogs=%s", tc.id, strings.Join(herdrLog, "\n"), logs.String())
+			}
+		})
+	}
+}

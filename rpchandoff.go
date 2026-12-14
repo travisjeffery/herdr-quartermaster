@@ -76,6 +76,9 @@ func handoffPrepare(cfg Config, h Herdr, b Bead, pane, input string) error {
 	if !filepath.IsAbs(stateDir()) || len(rpcSocket(b.ID)) > 100 {
 		return errors.New("requires a short absolute state directory")
 	}
+	if err := validateRPCAgentEnv(cfg.Agents["pi"].Env); err != nil {
+		return err
+	}
 	var in handoffInput
 	if err := rpcLoad(input, &in); err != nil {
 		return err
@@ -374,6 +377,12 @@ func handoffStart(cfg Config, h Herdr, b Bead) error {
 	}
 	if w.Handoff == nil || w.Handoff.Checkpoint.Ready {
 		return errors.New("requires prepared fresh handoff; use rpc resume after launch")
+	}
+	if err := validateRPCAgentEnv(cfg.Agents["pi"].Env); err != nil {
+		return err
+	}
+	if w.Handoff.Checkpoint.GuardEnv != adoptionGuardEnv(append(os.Environ(), cfg.Agents["pi"].Env...)) {
+		return errors.New("handoff guard environment changed")
 	}
 	if err := handoffValidate(h, b, w); err != nil {
 		return err

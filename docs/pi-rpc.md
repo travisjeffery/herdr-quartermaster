@@ -422,10 +422,12 @@ For each eligible idle code-only pi worker, one at a time:
    This requires idle/done Herdr state plus an idle guard socket and no pending
    ask, a linked bead-owned worktree whose branch matches the bead
    (`onBeadBranch`, including dash-normalized dot task IDs such as
-   `tj/task-1-2-...` for `task-1.2`), matching guard environment parity against
-   `append(os.Environ(), cfg.Agents["pi"].Env...)` (allowing configured
-   non-guard `[agents.pi] env` entries while still failing closed on
-   guard-critical environment drift), and a v3 session for the exact worktree
+   `tj/task-1-2-...` for `task-1.2`), matching presence-and-value guard
+   environment parity against `append(os.Environ(), cfg.Agents["pi"].Env...)`
+   across `prepare`, `adopt`, and `rpcServe` (including `QUARTERMASTER_BIN` and
+   unset-vs-empty `QUARTERMASTER_PI_BASH_HOOKS`, while allowing configured
+   non-guard `[agents.pi] env` entries and rejecting protected layer/runtime
+   overrides such as `QUARTERMASTER_LAYER`), and a v3 session for the exact worktree
    cwd whose session ID matches either `<bead>` or a shift-handoff ID
    `<bead>-shift-<N>` (preserved end-to-end through `rpc adopt`, `rpcServe`,
    and `rpc status`). Full launch argv must match the configured guarded launch

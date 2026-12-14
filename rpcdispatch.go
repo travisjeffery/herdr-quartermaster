@@ -24,6 +24,9 @@ func rpcLaunchArgs(cfg Config, id string) ([]string, error) {
 }
 
 func rpcLaunchArgsForRole(cfg Config, id string, role EffectiveRole) ([]string, error) {
+	if err := validateRPCAgentEnv(cfg.Agents["pi"].Env); err != nil {
+		return nil, err
+	}
 	if err := cfg.validateAgentThinking("pi"); err != nil {
 		return nil, err
 	}
@@ -574,7 +577,13 @@ func rpcSessionFileReserved(path string) bool {
 // return ok=false so resume falls back to a fresh guarded pi-rpc session.
 func discoverResumePiSession(id, cwd string) (sessionID, sessionFile string, ok bool) {
 	wantID := id
-	if h, hasShift, err := loadShiftHandoff(id); err == nil && hasShift {
+	h, hasShift, err := loadShiftHandoff(id)
+	if err != nil {
+		// Fail closed to a fresh session rather than resurrecting a pre-shift
+		// session when a shift handoff record exists on disk but cannot be read.
+		return "", "", false
+	}
+	if hasShift {
 		if h.NextAgent != "" && h.NextAgent != "pi" {
 			return "", "", false
 		}
@@ -647,8 +656,12 @@ func resumeOneRPCLocked(cfg Config, h Herdr, r Resumable, role EffectiveRole, le
 	if err := rpcCleanupBarrier(id); err != nil {
 		return "", err
 	}
-	if _, err := rpcPreviousStatus(id); err != nil {
+	prev, err := rpcPreviousStatus(id)
+	if err != nil {
 		return "", err
+	}
+	if prev.SessionFile != "" || prev.SessionID != "" {
+		return "", errors.New("orphaned saved status exists without worker.json; inspect before resuming")
 	}
 	cwd, branch, err := verifyResumeRPCTarget(cfg, r.Bead, role, r)
 	if err != nil {

@@ -970,3 +970,270 @@ func TestRPCAdoptionShiftSessionEndToEndPreservesSessionID(t *testing.T) {
 		}
 	}
 }
+
+func TestRPCAdoptionGuardEnvUnsetEmptyLayerAndBinParity(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("no node")
+	}
+	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
+	t.Setenv("HERDR_PANE_ID", "coordinator:p1")
+
+	// 1. adoptionGuardEnv must distinguish unset vs empty string and include QUARTERMASTER_BIN.
+	base := []string{"HOME=/home/test", "XDG_CONFIG_HOME=/home/test/.config"}
+	unsetHooks := adoptionGuardEnv(base)
+	emptyHooks := adoptionGuardEnv(append(append([]string(nil), base...), "QUARTERMASTER_PI_BASH_HOOKS="))
+	if unsetHooks == emptyHooks {
+		t.Fatal("adoptionGuardEnv hashed unset QUARTERMASTER_PI_BASH_HOOKS identically to empty string")
+	}
+	if emptyHooks != adoptionGuardEnv(append(append([]string(nil), base...), "QUARTERMASTER_PI_BASH_HOOKS=")) {
+		t.Fatal("adoptionGuardEnv not deterministic for explicit empty QUARTERMASTER_PI_BASH_HOOKS=")
+	}
+	unsetBin := adoptionGuardEnv(base)
+	emptyBin := adoptionGuardEnv(append(append([]string(nil), base...), "QUARTERMASTER_BIN="))
+	customBin := adoptionGuardEnv(append(append([]string(nil), base...), "QUARTERMASTER_BIN=/opt/qm1"))
+	otherBin := adoptionGuardEnv(append(append([]string(nil), base...), "QUARTERMASTER_BIN=/opt/qm2"))
+	if unsetBin == emptyBin || unsetBin == customBin || customBin == otherBin {
+		t.Fatal("adoptionGuardEnv failed to distinguish QUARTERMASTER_BIN presence or value")
+	}
+
+	// 2. validateRPCAgentEnv rejects protected runtime/layer keys and malformed entries.
+	for _, bad := range []string{
+		"NOEQUALS",
+		"QUARTERMASTER_LAYER=exec",
+		"QUARTERMASTER_COORDINATOR_LAYER=exec",
+		"QUARTERMASTER_RPC_PARK_FILE=/tmp/park",
+		"QUARTERMASTER_RPC_HANDOFF_FILE=/tmp/handoff",
+		"QUARTERMASTER_RPC=0",
+		"QUARTERMASTER_BEAD=other",
+		"QUARTERMASTER_STATE_DIR=/tmp/state",
+		"BEADS_ACTOR=claude",
+		"BEADS_DIR=/tmp/beads",
+		"HERDR_ENV=1",
+		"PI_SESSION_ID=x",
+	} {
+		if err := validateRPCAgentEnv([]string{bad}); err == nil {
+			t.Errorf("validateRPCAgentEnv accepted protected/malformed entry %q", bad)
+		}
+	}
+	if err := validateRPCAgentEnv([]string{"CUSTOM=value", "QUARTERMASTER_BIN=/opt/qm", "QUARTERMASTER_PI_BASH_HOOKS=/h.sh"}); err != nil {
+		t.Fatalf("validateRPCAgentEnv rejected safe entries: %v", err)
+	}
+
+	// 3. Prepare-time rejections: empty QUARTERMASTER_PI_BASH_HOOKS=, protected layer
+	// overrides in [agents.pi] env, and source process running under QUARTERMASTER_LAYER.
+	repo, _ := initRPCTestGitRepo(t, "main")
+	wt := filepath.Join(t.TempDir(), "wt-guard")
+	runRPCGit(t, repo, "worktree", "add", "-b", "tj/grd-1-check", wt, "main")
+	cwd, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Bead{ID: "grd-1", Title: "Check", Status: StatusInProgress, Assignee: "pi"}
+	sessionFile := filepath.Join(t.TempDir(), "20261214_grd-1.jsonl")
+	header, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": "grd-1", "cwd": cwd})
+	if err := os.WriteFile(sessionFile, append(header, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure QUARTERMASTER_PI_BASH_HOOKS and QUARTERMASTER_BIN are unset in both test & source.
+	oldHooks, hadHooks := os.LookupEnv("QUARTERMASTER_PI_BASH_HOOKS")
+	_ = os.Unsetenv("QUARTERMASTER_PI_BASH_HOOKS")
+	t.Cleanup(func() {
+		if hadHooks {
+			_ = os.Setenv("QUARTERMASTER_PI_BASH_HOOKS", oldHooks)
+		}
+	})
+	oldBin, hadBin := os.LookupEnv("QUARTERMASTER_BIN")
+	_ = os.Unsetenv("QUARTERMASTER_BIN")
+	t.Cleanup(func() {
+		if hadBin {
+			_ = os.Setenv("QUARTERMASTER_BIN", oldBin)
+		}
+	})
+
+	nodeProc := startNodeGuardSocket(t, agentName(b.ID), cwd, nil, map[string]any{
+		"session_id":   "grd-1",
+		"session_file": sessionFile,
+	})
+	source := Agent{
+		Name:    agentName(b.ID),
+		Kind:    "pi",
+		Status:  "idle",
+		Cwd:     cwd,
+		PaneID:  "w2:p1",
+		Session: AgentSession{Agent: "pi", Kind: "path", Value: sessionFile},
+	}
+	wts := []Worktree{{Linked: true, Path: cwd, Branch: "tj/grd-1-check"}}
+	h := adoptionHerdr(t, []Agent{source}, adoptionProcessInfo{
+		ShellPID: os.Getpid(),
+		Procs:    []adoptionProcess{{PID: nodeProc.Process.Pid, Argv: []string{"pi"}, Cwd: cwd}},
+	}, wts)
+
+	cfgEmptyHooks := Config{Repo: repo, BranchPrefix: "tj/", Agents: map[string]AgentConfig{"pi": {Args: []string{}, Env: []string{"QUARTERMASTER_PI_BASH_HOOKS="}}}}
+	if err := rpcPrepare(cfgEmptyHooks, h, b, source.PaneID); err == nil || !strings.Contains(err.Error(), "guard environment differs") {
+		t.Fatalf("QUARTERMASTER_PI_BASH_HOOKS= against unset source accepted at prepare: %v", err)
+	}
+
+	for _, layerOverride := range []string{"QUARTERMASTER_LAYER=exec", "QUARTERMASTER_COORDINATOR_LAYER=exec"} {
+		cfgLayer := Config{Repo: repo, BranchPrefix: "tj/", Agents: map[string]AgentConfig{"pi": {Args: []string{}, Env: []string{layerOverride}}}}
+		if err := rpcPrepare(cfgLayer, h, b, source.PaneID); err == nil || !strings.Contains(err.Error(), "protected variable") {
+			t.Fatalf("%s accepted at prepare: %v", layerOverride, err)
+		}
+	}
+
+	// Prepare cleanly with matching unset env, then verify rpcAdopt and rpcServe reject:
+	// (a) QUARTERMASTER_PI_BASH_HOOKS= added to [agents.pi] env,
+	// (b) QUARTERMASTER_BIN drift between prepare and adopt/serve,
+	// (c) QUARTERMASTER_LAYER=exec added to [agents.pi] env.
+	goodCfg := Config{Repo: repo, BranchPrefix: "tj/", Agents: map[string]AgentConfig{"pi": {Args: []string{}}}}
+	if err := retryTransientProcENOENT(func() error { return rpcPrepare(goodCfg, h, b, source.PaneID) }); err != nil {
+		t.Fatalf("rpcPrepare baseline: %v", err)
+	}
+	cfgBinDrift := Config{Repo: repo, BranchPrefix: "tj/", Agents: map[string]AgentConfig{"pi": {Args: []string{}, Env: []string{"QUARTERMASTER_BIN=/opt/drifted-qm"}}}}
+	cfgLayerDrift := Config{Repo: repo, BranchPrefix: "tj/", Agents: map[string]AgentConfig{"pi": {Args: []string{}, Env: []string{"QUARTERMASTER_LAYER=exec"}}}}
+	if err := rpcAdopt(cfgEmptyHooks, h, b); err == nil || !strings.Contains(err.Error(), "guard environment changed") {
+		t.Fatalf("rpcAdopt accepted QUARTERMASTER_PI_BASH_HOOKS= after unset prepare: %v", err)
+	}
+	if err := rpcAdopt(cfgBinDrift, h, b); err == nil || !strings.Contains(err.Error(), "guard environment changed") {
+		t.Fatalf("rpcAdopt accepted QUARTERMASTER_BIN drift: %v", err)
+	}
+	if err := rpcAdopt(cfgLayerDrift, h, b); err == nil || !strings.Contains(err.Error(), "protected variable") {
+		t.Fatalf("rpcAdopt accepted QUARTERMASTER_LAYER=exec: %v", err)
+	}
+	var w rpcWorker
+	if err := rpcLoad(filepath.Join(rpcDir(b.ID), "worker.json"), &w); err != nil {
+		t.Fatal(err)
+	}
+	if w.Adoption.Ready {
+		t.Fatal("failed rpcAdopt unexpectedly flipped Ready=true")
+	}
+	w.Adoption.Ready = true
+	w.Adoption.Completed = true
+	if err := writeTestJSON(filepath.Join(rpcDir(b.ID), "worker.json"), w); err != nil {
+		t.Fatal(err)
+	}
+	if err := rpcServe(cfgEmptyHooks, b.ID); err == nil || !strings.Contains(err.Error(), "guard environment changed") {
+		t.Fatalf("rpcServe accepted QUARTERMASTER_PI_BASH_HOOKS= after unset prepare: %v", err)
+	}
+	if err := rpcServe(cfgBinDrift, b.ID); err == nil || !strings.Contains(err.Error(), "guard environment changed") {
+		t.Fatalf("rpcServe accepted QUARTERMASTER_BIN drift: %v", err)
+	}
+	if err := rpcServe(cfgLayerDrift, b.ID); err == nil || !strings.Contains(err.Error(), "protected variable") {
+		t.Fatalf("rpcServe accepted QUARTERMASTER_LAYER=exec: %v", err)
+	}
+
+	// Source running under QUARTERMASTER_LAYER=exec must also be refused at prepare.
+	_ = nodeProc.Process.Kill()
+	_ = nodeProc.Wait()
+	nodeProc.Process = nil
+	b2 := Bead{ID: "grd-2", Title: "Check layer", Status: StatusInProgress, Assignee: "pi"}
+	wt2 := filepath.Join(t.TempDir(), "wt-guard2")
+	runRPCGit(t, repo, "worktree", "add", "-b", "tj/grd-2-check-layer", wt2, "main")
+	cwd2, _ := filepath.EvalSymlinks(wt2)
+	sess2 := filepath.Join(t.TempDir(), "20261214_grd-2.jsonl")
+	hdr2, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": "grd-2", "cwd": cwd2})
+	if err := os.WriteFile(sess2, append(hdr2, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	layerProc := startNodeGuardSocket(t, agentName(b2.ID), cwd2, []string{"QUARTERMASTER_LAYER=exec"}, map[string]any{
+		"session_id":   "grd-2",
+		"session_file": sess2,
+	})
+	src2 := Agent{Name: agentName(b2.ID), Kind: "pi", Status: "idle", Cwd: cwd2, PaneID: "w2:p2", Session: AgentSession{Agent: "pi", Kind: "path", Value: sess2}}
+	h2 := adoptionHerdr(t, []Agent{src2}, adoptionProcessInfo{
+		ShellPID: os.Getpid(),
+		Procs:    []adoptionProcess{{PID: layerProc.Process.Pid, Argv: []string{"pi"}, Cwd: cwd2}},
+	}, []Worktree{{Linked: true, Path: cwd2, Branch: "tj/grd-2-check-layer"}})
+	if err := rpcPrepare(goodCfg, h2, b2, src2.PaneID); err == nil || !strings.Contains(err.Error(), "quartermaster layer") {
+		t.Fatalf("source with QUARTERMASTER_LAYER=exec accepted at prepare: %v", err)
+	}
+}
+
+func TestRPCAdoptionSymlinkedGuardSessionPath(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("no node")
+	}
+	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
+	t.Setenv("HERDR_PANE_ID", "coordinator:p1")
+
+	repo, _ := initRPCTestGitRepo(t, "main")
+	wt := filepath.Join(t.TempDir(), "wt-sym")
+	runRPCGit(t, repo, "worktree", "add", "-b", "tj/sym-1-check", wt, "main")
+	cwd, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDir := filepath.Join(t.TempDir(), "real")
+	if err := os.MkdirAll(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	b := Bead{ID: "sym-1", Title: "Check", Status: StatusInProgress, Assignee: "pi"}
+	realSess := filepath.Join(realDir, "20261214_sym-1.jsonl")
+	linkSess := filepath.Join(linkDir, "20261214_sym-1.jsonl")
+	otherSess := filepath.Join(realDir, "20261214_other.jsonl")
+	header, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": "sym-1", "cwd": cwd})
+	if err := os.WriteFile(realSess, append(header, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherSess, append(header, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !sameCanonicalPath(realSess, linkSess) {
+		t.Fatal("sameCanonicalPath returned false for symlink alias")
+	}
+	if sameCanonicalPath(realSess, otherSess) {
+		t.Fatal("sameCanonicalPath returned true for distinct files")
+	}
+
+	cfg := Config{Repo: repo, BranchPrefix: "tj/", Agents: map[string]AgentConfig{"pi": {Args: []string{}}}}
+	// 1. Symlinked ping.SessionFile resolving to the same file passes prepare.
+	nodeMatch := startNodeGuardSocket(t, agentName(b.ID), cwd, nil, map[string]any{
+		"session_id":   "sym-1",
+		"session_file": linkSess,
+	})
+	source := Agent{
+		Name:    agentName(b.ID),
+		Kind:    "pi",
+		Status:  "idle",
+		Cwd:     cwd,
+		PaneID:  "w2:p1",
+		Session: AgentSession{Agent: "pi", Kind: "path", Value: realSess},
+	}
+	h := adoptionHerdr(t, []Agent{source}, adoptionProcessInfo{
+		ShellPID: os.Getpid(),
+		Procs:    []adoptionProcess{{PID: nodeMatch.Process.Pid, Argv: []string{"pi"}, Cwd: cwd}},
+	}, []Worktree{{Linked: true, Path: cwd, Branch: "tj/sym-1-check"}})
+	if err := retryTransientProcENOENT(func() error { return rpcPrepare(cfg, h, b, source.PaneID) }); err != nil {
+		t.Fatalf("symlinked matching guard session_file refused: %v", err)
+	}
+	_ = nodeMatch.Process.Kill()
+	_ = nodeMatch.Wait()
+	nodeMatch.Process = nil
+
+	// 2. Different file fails closed.
+	b2 := Bead{ID: "sym-2", Title: "Check mismatch", Status: StatusInProgress, Assignee: "pi"}
+	wt2 := filepath.Join(t.TempDir(), "wt-sym2")
+	runRPCGit(t, repo, "worktree", "add", "-b", "tj/sym-2-check-mismatch", wt2, "main")
+	cwd2, _ := filepath.EvalSymlinks(wt2)
+	realSess2 := filepath.Join(realDir, "20261214_sym-2.jsonl")
+	hdr2, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": "sym-2", "cwd": cwd2})
+	if err := os.WriteFile(realSess2, append(hdr2, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	nodeMismatch := startNodeGuardSocket(t, agentName(b2.ID), cwd2, nil, map[string]any{
+		"session_id":   "sym-2",
+		"session_file": otherSess,
+	})
+	src2 := Agent{Name: agentName(b2.ID), Kind: "pi", Status: "idle", Cwd: cwd2, PaneID: "w2:p2", Session: AgentSession{Agent: "pi", Kind: "path", Value: realSess2}}
+	h2 := adoptionHerdr(t, []Agent{src2}, adoptionProcessInfo{
+		ShellPID: os.Getpid(),
+		Procs:    []adoptionProcess{{PID: nodeMismatch.Process.Pid, Argv: []string{"pi"}, Cwd: cwd2}},
+	}, []Worktree{{Linked: true, Path: cwd2, Branch: "tj/sym-2-check-mismatch"}})
+	if err := rpcPrepare(cfg, h2, b2, src2.PaneID); err == nil || !strings.Contains(err.Error(), "guard session file differs") {
+		t.Fatalf("mismatched guard session_file accepted: %v", err)
+	}
+}

@@ -1494,8 +1494,10 @@ func (t Ticker) relaunch(th Thread, snap *Snapshot, due bool, now time.Time) {
 			mode = "with"
 		}
 		// The relaunch carries out a level change already made, so a lowered
-		// level must not block it.
-		if _, err := resume(t.cfg, t.herdr, []string{id}, "", t.cfg.operatorName()); err != nil {
+		// level must not block it. Pin to Herdr: relaunch only exits Herdr
+		// workers to toggle bypass_args, which pi-rpc never applies and must
+		// not implicitly migrate from a legacy pane.
+		if _, err := resumeWithBackend(t.cfg, t.herdr, []string{id}, "", "herdr", t.cfg.operatorName()); err != nil {
 			t.log.Printf("relaunch %s: %v", id, err)
 			_ = t.beads.Note(id, "quartermaster could not relaunch the worker "+mode+" bypass args after it exited: "+err.Error()+"; `quartermaster resume "+id+"`")
 			return

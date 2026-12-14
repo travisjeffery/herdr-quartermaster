@@ -289,18 +289,38 @@ func adoptionPrefix(a *rpcAdoption) error {
 
 // Linux /proc is required for this first bounded adoption path. Capture all
 // descendants, including in-flight shell/tool processes, before stopping.
-// Do not silently drop an environment-selected agent directory or hook set.
-// Hash only configuration selectors, never persist environment credentials.
+// Do not silently drop an environment-selected agent directory, hook set, or
+// quartermaster binary path. Hash only configuration selectors, never persist
+// environment credentials. Track presence separately from empty values so an
+// unset variable (such as QUARTERMASTER_PI_BASH_HOOKS, which enables the
+// default bash safety hooks) never hashes equal to an explicit empty override
+// (QUARTERMASTER_PI_BASH_HOOKS=, which disables all bash hooks).
 func adoptionGuardEnv(env []string) string {
-	keys := []string{"HOME", "XDG_CONFIG_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "QUARTERMASTER_PI_BASH_HOOKS"}
+	keys := []string{
+		"HOME",
+		"XDG_CONFIG_HOME",
+		"PI_CODING_AGENT_DIR",
+		"PI_CODING_AGENT_SESSION_DIR",
+		"QUARTERMASTER_PI_BASH_HOOKS",
+		"QUARTERMASTER_BIN",
+	}
+	present := map[string]bool{}
 	values := map[string]string{}
 	for _, kv := range env {
-		k, v, _ := strings.Cut(kv, "=")
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		present[k] = true
 		values[k] = v
 	}
 	hash := sha256.New()
 	for _, k := range keys {
-		fmt.Fprintf(hash, "%s=%s\x00", k, values[k])
+		if present[k] {
+			fmt.Fprintf(hash, "%s=1:%s\x00", k, values[k])
+		} else {
+			fmt.Fprintf(hash, "%s=0:\x00", k)
+		}
 	}
 	return fmt.Sprintf("%x", hash.Sum(nil))
 }
@@ -368,6 +388,17 @@ func isPiRuntimeExe(exe string) bool {
 	return false
 }
 
+// sameCanonicalPath compares two paths, resolving symlinks on both sides when
+// possible and falling back to raw string equality otherwise.
+func sameCanonicalPath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ca, errA := filepath.EvalSymlinks(a)
+	cb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ca == cb
+}
+
 func verifyAdoptionGuardProcess(source Agent, pid int, pids []int, sid string, rewrittenArgv bool) (piControl, error) {
 	if rewrittenArgv {
 		exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
@@ -394,7 +425,7 @@ func verifyAdoptionGuardProcess(source Agent, pid int, pids []int, sid string, r
 	if ping.SessionID != "" && ping.SessionID != sid {
 		return piControl{}, errors.New("source guard session id differs from session file; preserve worker")
 	}
-	if ping.SessionFile != "" && ping.SessionFile != source.Session.Value {
+	if ping.SessionFile != "" && !sameCanonicalPath(ping.SessionFile, source.Session.Value) {
 		return piControl{}, errors.New("source guard session file differs from Herdr session; preserve worker")
 	}
 	ask, err := c.Ask()
@@ -623,10 +654,8 @@ func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
 	if roleUsesNonPiAgent(role) {
 		return fmt.Errorf("role %q sets agent %q, but pi-rpc requires pi", role.Name, role.Agent)
 	}
-	for _, kv := range cfg.Agents["pi"].Env {
-		if k, _, ok := strings.Cut(kv, "="); !ok || !envNameRE.MatchString(k) {
-			return fmt.Errorf("invalid [agents.pi] env entry %q", kv)
-		}
+	if err := validateRPCAgentEnv(cfg.Agents["pi"].Env); err != nil {
+		return err
 	}
 	if !filepath.IsAbs(stateDir()) || len(rpcSocket(b.ID)) > 100 {
 		return errors.New("requires a short absolute state directory")
@@ -703,9 +732,12 @@ func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
 		return err
 	}
 	sourceEnvList := strings.Split(string(sourceEnv), "\x00")
+	if strings.TrimSpace(adoptionEnvValue(sourceEnvList, layerEnv)) != "" || strings.TrimSpace(adoptionEnvValue(sourceEnvList, layerEnvLegacy)) != "" {
+		return errors.New("source runs under a quartermaster layer; preserve worker")
+	}
 	targetEnvList := append(os.Environ(), cfg.Agents["pi"].Env...)
 	guardEnv := adoptionGuardEnv(sourceEnvList)
-	if guardEnv != adoptionGuardEnv(targetEnvList) || adoptionEnvValue(sourceEnvList, "QUARTERMASTER_BIN") != adoptionEnvValue(targetEnvList, "QUARTERMASTER_BIN") {
+	if guardEnv != adoptionGuardEnv(targetEnvList) {
 		return errors.New("source guard environment differs; preserve worker")
 	}
 	sid, size, hash, err := adoptionSession(source.Session.Value, cwd)
@@ -789,6 +821,12 @@ func rpcAdopt(cfg Config, h Herdr, b Bead) error {
 	}
 	if w.Adoption == nil || w.Adoption.Ready {
 		return errors.New("requires a prepared adoption; use rpc resume after adoption")
+	}
+	if err := validateRPCAgentEnv(cfg.Agents["pi"].Env); err != nil {
+		return err
+	}
+	if w.Adoption.GuardEnv != "" && w.Adoption.GuardEnv != adoptionGuardEnv(append(os.Environ(), cfg.Agents["pi"].Env...)) {
+		return errors.New("adoption guard environment changed; refusing launch")
 	}
 	if err = adoptionValidate(h, b, w); err != nil {
 		return err

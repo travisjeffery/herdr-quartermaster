@@ -924,3 +924,100 @@ func TestResumeUnattendedFailsClosedWhenHerdrIncomplete(t *testing.T) {
 		t.Fatalf("unattended succeeded despite incomplete Herdr listing: %v", err)
 	}
 }
+
+func TestDiscoverResumePiSessionCorruptShiftHandoffFailsClosed(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
+	sessRoot := filepath.Join(t.TempDir(), "sessions")
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", sessRoot)
+	cwd := t.TempDir()
+	canonCwd, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessDir := filepath.Join(sessRoot, "proj")
+	if err := os.MkdirAll(sessDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	preShift := filepath.Join(sessDir, "20261214_shf-1.jsonl")
+	header, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": "shf-1", "cwd": canonCwd})
+	if err := os.WriteFile(preShift, append(header, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt shift handoff on disk must fail closed to ok=false (fresh session)
+	// rather than resurrecting the stale pre-shift session.
+	hp, err := handoffPath("shf-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(hp), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hp, []byte("{corrupt shift handoff"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if sid, sf, ok := discoverResumePiSession("shf-1", canonCwd); ok || sid != "" || sf != "" {
+		t.Fatalf("corrupt shift handoff resurrected pre-shift session: sid=%q sf=%q ok=%v", sid, sf, ok)
+	}
+
+	// Removing the corrupt handoff restores normal pre-shift discovery.
+	if err := os.Remove(hp); err != nil {
+		t.Fatal(err)
+	}
+	if sid, sf, ok := discoverResumePiSession("shf-1", canonCwd); !ok || sid != "shf-1" || sf != preShift {
+		t.Fatalf("expected normal discovery without handoff: sid=%q sf=%q ok=%v", sid, sf, ok)
+	}
+}
+
+func TestResumeOneRPCFailsClosedOnOrphanedStatus(t *testing.T) {
+	dir := fakeRoleTools(t)
+	installFakePiRPCBinary(t, dir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
+	repo, _ := initRPCTestGitRepo(t, "main")
+
+	cfg := hostsConfig()
+	cfg.Repo = repo
+	cfg.Repos = nil
+	cfg.WorkerBackend = rpcBackend
+	cfg.WorkerAgent = "pi"
+	cfg.Agents = map[string]AgentConfig{"pi": {Args: []string{}}}
+
+	b := Bead{ID: "orph-1", Title: "Orphaned status", Status: StatusInProgress, Assignee: "pi"}
+	br := branchFor(cfg.BranchPrefix, b)
+	wt := filepath.Join(t.TempDir(), "wt-orph")
+	runRPCGit(t, repo, "worktree", "add", "-b", br, wt, "main")
+	cwd, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
+	t.Setenv("FAKE_BEADS_LIST", `[{"id":"orph-1","title":"Orphaned status","status":"in_progress","assignee":"pi"}]`)
+	t.Setenv("FAKE_WORKTREES", `[{"branch":"`+br+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
+
+	// Plant an orphaned status.json with non-empty session identity while worker.json is absent.
+	orphaned := rpcStatus{
+		Bead:        "orph-1",
+		Phase:       "stopped",
+		SessionID:   "orph-1",
+		SessionFile: filepath.Join(t.TempDir(), "orph-1.jsonl"),
+	}
+	statusPath := filepath.Join(rpcDir("orph-1"), "status.json")
+	if err := writeTestJSON(statusPath, orphaned); err != nil {
+		t.Fatal(err)
+	}
+	origBytes, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := resumeWithBackend(cfg, newHerdr(), []string{"orph-1"}, "", rpcBackend, cfg.operatorName()); err == nil || !strings.Contains(err.Error(), "orphaned saved status exists without worker.json") {
+		t.Fatalf("orphaned status.json accepted: %v", err)
+	}
+	if rpcExists("orph-1") {
+		t.Fatal("failed resume created worker.json despite orphaned status.json")
+	}
+	afterBytes, err := os.ReadFile(statusPath)
+	if err != nil || string(afterBytes) != string(origBytes) {
+		t.Fatalf("orphaned status.json modified on failed resume: err=%v", err)
+	}
+}
