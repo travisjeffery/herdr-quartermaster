@@ -873,3 +873,157 @@ func TestV2AuthB_BoardCompleteRunNoBlankOkAndBulkGCPerBeadCapabilities(t *testin
 		t.Fatalf("RUN: obligation not resolved after valid human_command_report")
 	}
 }
+
+func TestBoardDispatchUnderPiRPCDefault(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.WorkerBackend = rpcBackend
+	cfg.Roles = map[string]RoleConfig{
+		"browser": {Agent: "claude"},
+	}
+
+	makeBoard := func(f *fakeBoard, nativeWorkers map[string]rpcVisibility, nativeLoads *int) *board {
+		env := f.env()
+		env.dispatch = func(id, kind, role string, focus bool) (string, error) {
+			f.calls = append(f.calls, fmt.Sprintf("dispatch %s kind=%s role=%s focus=%t", id, kind, role, focus))
+			if !focus {
+				nativeWorkers[id] = rpcVisibility{
+					State:     "running",
+					Connected: true,
+					Observed:  t0,
+				}
+				return fmt.Sprintf("started pi-rpc on %s (branch test/%s, worktree /tmp/%s); request brief-1", id, id, id), nil
+			}
+			return "started herdr on " + id, nil
+		}
+		env.native = func() map[string]rpcVisibility {
+			*nativeLoads++
+			out := make(map[string]rpcVisibility, len(nativeWorkers))
+			for k, v := range nativeWorkers {
+				out[k] = v
+			}
+			return out
+		}
+		env.isNative = func(id string) bool {
+			_, ok := nativeWorkers[id]
+			return ok
+		}
+		env.viewNative = func(id, title string, links []string) error {
+			f.calls = append(f.calls, "view-native "+id)
+			return nil
+		}
+		m := newBoard(cfg, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
+		m.agentsAt, m.localAt, m.nativeAt, m.beadsTried = t0, t0, t0, t0
+		return m
+	}
+
+	t.Run("Enter single-bead dispatch uses focus=false, stays in board, refreshes native view, and Enter opens viewer", func(t *testing.T) {
+		f := testFleet()
+		nativeWorkers := map[string]rpcVisibility{}
+		nativeLoads := 0
+		m := makeBoard(f, nativeWorkers, &nativeLoads)
+
+		selectBead(t, m, "bk-nx1")
+		press(t, m, "\r", "y")
+
+		if !slices.Equal(f.calls, []string{"dispatch bk-nx1 kind= role= focus=false"}) {
+			t.Fatalf("calls = %v", f.calls)
+		}
+		if m.quit {
+			t.Fatal("board quit on single-bead pi-rpc dispatch; want board to stay open")
+		}
+		if !strings.Contains(m.status, "started pi-rpc on bk-nx1") {
+			t.Fatalf("status = %q, want started pi-rpc on bk-nx1", m.status)
+		}
+		if nativeLoads == 0 {
+			t.Fatal("expected native visibility refresh after pi-rpc dispatch")
+		}
+
+		// Pressing Enter on the now-native row opens the read-only conversation viewer.
+		selectBead(t, m, "bk-nx1")
+		press(t, m, "\r")
+		if m.handoff == nil {
+			t.Fatal("expected Enter on native row to set handoff to native viewer")
+		}
+		if err := m.handoff(); err != nil {
+			t.Fatalf("handoff: %v", err)
+		}
+		if f.calls[len(f.calls)-1] != "view-native bk-nx1" {
+			t.Fatalf("calls = %v, want trailing view-native bk-nx1", f.calls)
+		}
+	})
+
+	t.Run("explicit pi key stays on pi-rpc while claude key and browser role focus herdr and quit", func(t *testing.T) {
+		f := testFleet()
+		f.beads = append(f.beads, boardBead("bk-br", StatusOpen, 1, "next", "role:browser"))
+		nativeWorkers := map[string]rpcVisibility{}
+		nativeLoads := 0
+
+		// Pressing 'i' (pi) dispatches pi-rpc without focus and keeps board open.
+		m := makeBoard(f, nativeWorkers, &nativeLoads)
+		selectBead(t, m, "bk-nx1")
+		press(t, m, "i", "y")
+		if !slices.Equal(f.calls, []string{"dispatch bk-nx1 kind=pi role= focus=false"}) || m.quit {
+			t.Fatalf("pi key: calls=%v quit=%v", f.calls, m.quit)
+		}
+
+		// Pressing 'c' (claude) routes to herdr with focus=true and quits board.
+		f.calls = nil
+		m = makeBoard(f, nativeWorkers, &nativeLoads)
+		selectBead(t, m, "bk-nx2")
+		press(t, m, "c", "y")
+		if !slices.Equal(f.calls, []string{"dispatch bk-nx2 kind=claude role= focus=true"}) || !m.quit {
+			t.Fatalf("claude key: calls=%v quit=%v", f.calls, m.quit)
+		}
+
+		// Bead labelled role:browser (agent = claude) dispatches via herdr with focus=true and quits.
+		f.calls = nil
+		m = makeBoard(f, nativeWorkers, &nativeLoads)
+		selectBead(t, m, "bk-br")
+		press(t, m, "\r", "y")
+		if !slices.Equal(f.calls, []string{"dispatch bk-br kind= role=browser focus=true"}) || !m.quit {
+			t.Fatalf("browser role: calls=%v quit=%v", f.calls, m.quit)
+		}
+	})
+
+	t.Run("create+dispatch (N -> d) uses focus=false for implementer and focus=true for non-pi role", func(t *testing.T) {
+		f := testFleet()
+		nativeWorkers := map[string]rpcVisibility{}
+		nativeLoads := 0
+		m := makeBoard(f, nativeWorkers, &nativeLoads)
+
+		// Default implementer role -> pi-rpc (focus=false, quit=false).
+		press(t, m, "N")
+		typeText(t, m, "New native task\r")
+		press(t, m, "\r") // default role (implementer)
+		press(t, m, "d")  // create+dispatch
+		want := []string{
+			`create "New native task" repo= role=`,
+			"dispatch bk-new1 kind= role= focus=false",
+		}
+		if !slices.Equal(f.calls, want) || m.quit {
+			t.Fatalf("create+dispatch implementer: calls=%v quit=%v", f.calls, m.quit)
+		}
+		if !strings.Contains(m.status, "created bk-new1; started pi-rpc on bk-new1") {
+			t.Fatalf("status = %q", m.status)
+		}
+		if nativeLoads == 0 {
+			t.Fatal("expected native visibility refresh after create+dispatch")
+		}
+
+		// Non-pi role (browser) -> herdr (focus=true, quit=true).
+		f.calls = nil
+		m = makeBoard(f, nativeWorkers, &nativeLoads)
+		press(t, m, "N")
+		typeText(t, m, "New browser task\r")
+		// Built-in order is 1..5 (implementer, reviewer, investigator, rollout, autoresearch); 6 is browser.
+		press(t, m, "6")
+		press(t, m, "d")
+		wantBrowser := []string{
+			`create "New browser task" repo= role=browser`,
+			"dispatch bk-new1 kind= role=browser focus=true",
+		}
+		if !slices.Equal(f.calls, wantBrowser) || !m.quit {
+			t.Fatalf("create+dispatch browser: calls=%v quit=%v", f.calls, m.quit)
+		}
+	})
+}

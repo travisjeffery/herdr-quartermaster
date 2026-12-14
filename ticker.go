@@ -1914,11 +1914,12 @@ func tickerRun(cfg Config) error {
 		}
 		// Keep the pi quota router's extensions, config and snapshot fresh for
 		// sessions already running and new launches; a launch writes them too.
-		// Reload config.toml on each refresh so router edits apply live without
-		// restarting the ticker, keeping the last known-good config on parse error.
+		// Reload config.toml on each refresh so router edits and worker_backend
+		// changes apply live without restarting the ticker, keeping the last
+		// known-good config on parse/validation error.
 		if now := time.Now(); now.Sub(lastQuota) >= time.Minute {
 			lastQuota = now
-			refreshPiRouter(&routerCfg, loadConfig, now, logger.Printf)
+			refreshTickerConfig(&t, &routerCfg, loadConfig, now, logger.Printf)
 		}
 		if tickErr == nil {
 			if _, err := store.save(st); err != nil {
@@ -1983,6 +1984,49 @@ func refreshPiRouter(lastGood *Config, load func() (Config, error), now time.Tim
 	}
 	if err := writeQuotaSnapshotChecked(now); err != nil {
 		logf("quota snapshot: %v", err)
+	}
+}
+
+func normalizeWorkerBackend(v string) string {
+	if v == "" {
+		return "herdr"
+	}
+	return v
+}
+
+// applyHotReload updates only hot-reloadable fields on t.cfg from a freshly
+// loaded Config, leaving startup-bound fields (store, tap, delegated mode,
+// intervals, repo bindings) untouched.
+func (t *Ticker) applyHotReload(fresh Config, logf func(string, ...any)) {
+	if fresh.WorkerBackend != "" && fresh.WorkerBackend != "herdr" && fresh.WorkerBackend != rpcBackend {
+		if logf != nil {
+			logf("ticker config reload: ignoring unknown worker_backend %q (keeping %s)", fresh.WorkerBackend, normalizeWorkerBackend(t.cfg.WorkerBackend))
+		}
+		return
+	}
+	prev := normalizeWorkerBackend(t.cfg.WorkerBackend)
+	next := normalizeWorkerBackend(fresh.WorkerBackend)
+	t.cfg.WorkerBackend = fresh.WorkerBackend
+	if prev != next && logf != nil {
+		logf("ticker config reload: worker_backend %s -> %s", prev, next)
+	}
+}
+
+// refreshTickerConfig runs the periodic pi-router refresh and hot-reloads
+// worker_backend on t.cfg when load succeeds. On parse/validation error it
+// leaves t.cfg and *routerCfg at their last known-good values.
+func refreshTickerConfig(t *Ticker, routerCfg *Config, load func() (Config, error), now time.Time, logf func(string, ...any)) {
+	reloaded := false
+	trackedLoad := func() (Config, error) {
+		fresh, err := load()
+		if err == nil {
+			reloaded = true
+		}
+		return fresh, err
+	}
+	refreshPiRouter(routerCfg, trackedLoad, now, logf)
+	if reloaded && t != nil {
+		t.applyHotReload(*routerCfg, logf)
 	}
 }
 

@@ -293,13 +293,40 @@ quartermaster tell <bead> 'Read the bead and continue from the saved work.'
 `dispatch` uses the standard dispatch autonomy check (class 3 for `next` or
 `schedule:*` beads, class 5 for unselected beads, or higher for targeted
 rollout / autoresearch spend), while `resume`, `cancel` and `stop` use the
-existing class-3 autonomy check. `--by TJ` is only for a decision **actually
-made by TJ**, not a way for
-an agent to override the dial. The worker receives the normal brief, Beads
-identity, guard extension, configured environment, and executor socket/shims
-when the executor is running. No shell/PTY or pane is created. A native worker
-is pi regardless of `worker_agent`; an explicitly different `--agent` is an
-error. Remote `--host` and `--focus` are refused.
+existing class-3 autonomy check. `--by <operator>` is only for a decision
+**actually made by the operator**, not a way for an agent to override the dial.
+The worker receives the normal brief, Beads identity, guard extension,
+configured environment, and executor socket/shims when the executor is running.
+No shell/PTY or pane is created.
+
+When `--backend pi-rpc` is passed explicitly, a non-`pi` `--agent`, a role
+setting a non-`pi` `agent`, remote `--host`, and `--focus` all fail closed.
+When `worker_backend = "pi-rpc"` is only the implicit default (`--backend`
+omitted):
+
+- An explicit non-`pi` `--agent` (`claude`, `codex`, `muse`, `agy`, `auto`) or
+  a role configured with a non-`pi` `agent` routes to `herdr` instead of
+  failing, while still refusing to create a duplicate Herdr worker if the bead
+  already has a `pi-rpc` reservation.
+- Plain default dispatches ignore `worker_agent` and run `pi` under `pi-rpc`.
+- Single-bead board dispatch (`Enter`, `i`, `D`, and `N` create+dispatch)
+  dispatches implicit `pi-rpc` beads without pane focus, stays in the board to
+  show the started status, and refreshes native visibility so `Enter` or `V`
+  can open the read-only conversation view; non-`pi` agent keys and non-`pi`
+  roles continue to dispatch on Herdr with pane focus.
+- `quartermaster focus <bead>` refuses an existing `pi-rpc` reservation without
+  touching Herdr (never creating a duplicate pane), focuses an already-running
+  Herdr worker even when `worker_backend = "pi-rpc"`, dispatches a fresh
+  implicit `pi-rpc` bead without pane focus, and focuses a fresh Herdr worker
+  for non-`pi` `--agent` or roles.
+
+New isolated `pi-rpc` worktrees resolve the repository's actual default base
+branch rather than blindly branching from `base_branch`: they follow the repo's
+valid `origin/HEAD` default branch (and prefer the fresher of local vs
+`origin/<default>`), handle `master`-default repos even when a stale local
+`main` branch exists, fall back cleanly on offline repos without `origin`, create
+the new branch with `--no-track`, and record the resolved base branch in
+autoresearch manifests.
 
 For future dispatches only, optionally set:
 
@@ -309,6 +336,13 @@ worker_backend = "pi-rpc" # omitted or "herdr" keeps the existing default
 [agents.pi]
 args = ["--model", "openai-codex/gpt-6-astra"]
 ```
+
+The running ticker hot-reloads `worker_backend` on its periodic (one-minute)
+config refresh alongside the pi router config, so scheduled dispatches and
+chained rollout wakeups pick up `worker_backend` changes without a ticker
+restart. Parse or validation errors keep the last known-good value, and
+startup-bound settings (store, tap server, intervals, delegated mode) remain
+unchanged until restart.
 
 Use the model and project-trust arguments appropriate to your existing pi
 setup. This example deliberately does not grant project trust. The native

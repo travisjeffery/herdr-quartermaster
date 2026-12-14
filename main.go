@@ -553,7 +553,7 @@ func run(args []string) error {
 			h.Notify("quartermaster: no bead", err.Error())
 			return err
 		}
-		msg, err := dispatch(cfg, h, id, DispatchOpts{Kind: *kind, Role: *roleFlag, Focus: true, By: cfg.operatorName()}) // focus is the operator's key, never the coordinator's
+		msg, err := focusBead(cfg, h, id, *kind, *roleFlag) // focus is the operator's key, never the coordinator's
 		if err != nil {
 			h.Notify("quartermaster: "+id, err.Error())
 			return err
