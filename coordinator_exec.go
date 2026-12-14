@@ -2004,7 +2004,7 @@ func coordinatorExecDelegationPrompt(d Delegation) string {
 	b.WriteString(d.Goal)
 	b.WriteString("\n\n")
 	if d.Bead != "" {
-		fmt.Fprintf(&b, "Focus bead: %s (`bd show %s`).\n", d.Bead, d.Bead)
+		fmt.Fprintf(&b, "Focus bead: %s (`quartermaster task show %s`).\n", d.Bead, d.Bead)
 	}
 	b.WriteString("Work it as you would a coordinator request from the user, within the autonomy dial; it approves nothing the dial does not. ")
 	b.WriteString("A decision only the user can make, while other work goes on, goes on its bead as needs_me, where the Desk Session sees it; the delegation stays open meanwhile. ")
@@ -2036,7 +2036,7 @@ func coordinatorExecRecoveryPrompt(ds []Delegation) string {
 		fmt.Fprintf(&b, "- %s%s [%s] goal: %s; checkpoint: %s\n", d.ID, bead, d.State, shortTitle(d.Goal, 180), shortTitle(d.Summary, 120))
 	}
 	fmt.Fprintf(&b, "Showing %d of %d; use `quartermaster coordinator status` for the full list and `quartermaster coordinator status <id>` for durable details.\n", len(ds), count)
-	b.WriteString("Re-check each one's real state (bd show, gh) before acting, then continue it or report it with `quartermaster coordinator reply <id> --status done|blocked|needs_tj --summary \"...\"`.\n")
+	b.WriteString("Re-check each one's real state (`quartermaster task show`, `gh`) before acting, then continue it or report it with `quartermaster coordinator reply <id> --status done|blocked|needs_tj --summary \"...\"`.\n")
 	return b.String()
 }
 

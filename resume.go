@@ -255,6 +255,10 @@ func findRoleWorkspace(h Herdr, name string) (string, bool) {
 	return "", false
 }
 
+func resumePrompt(id string) string {
+	return fmt.Sprintf("[quartermaster] You were resumed after your agent exited. Run `quartermaster task show %s` and continue.", id)
+}
+
 func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 	lease, err := rpcLease(r.Bead.ID)
 	if err != nil {
@@ -327,7 +331,7 @@ func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 			return "", fmt.Errorf("workspace %s has no pane without an agent", r.Worktree.WorkspaceID)
 		}
 	}
-	text := fmt.Sprintf("[quartermaster] You were resumed after your agent exited. Run `bd show %s` and continue.", id)
+	text := resumePrompt(id)
 	env := cfg.agentEnv(kind) + " QUARTERMASTER_BEAD=" + shellQuote(id)
 	if role.Name != roleImplementer {
 		env += " QUARTERMASTER_ROLE=" + shellQuote(role.Name)

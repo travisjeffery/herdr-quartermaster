@@ -1248,23 +1248,34 @@ func TestBriefsAndGuidesUseQuartermasterTaskAndMemory(t *testing.T) {
 		return EffectiveRole{Name: name, Worktree: wt, Brief: name}
 	}
 	h := ShiftHandoff{ShiftNumber: 2, Workdir: "/w/t-1234", Branch: "alice/t-1234", Worktree: true, Role: roleImplementer}
+	dlg := Delegation{
+		ID:        "dlg-0123456789ab",
+		Bead:      b.ID,
+		Goal:      "Check rollout status",
+		State:     DelegationRunning,
+		CreatedAt: time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
+	}
 
 	samples := map[string]string{
-		"implementer-github":     brief(b, "alice/t-1234", "/w/t-1234", "", ""),
-		"implementer-no-github":  briefWithForge(b, "alice/t-1234", "/w/t-1234", "", "", false),
-		"reviewer":               briefForRoleWithForge(b, roleFor(roleReviewer, false), "", "/roles/t-1234", "/r", "", "", "", true),
-		"investigator":           briefForRoleWithForge(b, roleFor(roleInvestigator, false), "", "/roles/t-1234", "/r", "", "", "", true),
-		"rollout-github":         briefForRoleWithForge(b, roleFor(roleRollout, false), "", "/roles/t-1234", "/r", "", "", "", true),
-		"rollout-no-github":      briefForRoleWithForge(b, roleFor(roleRollout, false), "", "/roles/t-1234", "/r", "", "", "", false),
-		"autoresearch-github":    briefForRoleWithForge(b, roleFor(roleAutoresearch, true), "alice/t-1234", "/w/t-1234", "", "", "", "", true),
-		"autoresearch-no-github": briefForRoleWithForge(b, roleFor(roleAutoresearch, true), "alice/t-1234", "/w/t-1234", "", "", "", "", false),
-		"coordinator-direct":     coordinatorGuide(directCfg),
-		"coordinator-delegated":  coordinatorGuide(delegatedCfg),
-		"desk-guide":             deskGuide(delegatedCfg),
-		"shift-brief":            buildShiftBrief(b, roleFor(roleImplementer, true), h, "/state/handoffs/t-1234.json", "", "", ""),
-		"inbox-runner-prompt":    buildInboxRunnerPrompt(nil, nil, nil, nil, time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)),
-		"blocker-wake-open":      blockerWakePrompt(b, []clearedBlocker{{Kind: clearedBlockerDep, BeadID: "t-0001"}}, nil),
-		"blocker-wake-blocked":   blockerWakePrompt(Bead{ID: "t-1234", Status: StatusBlocked}, []clearedBlocker{{Kind: clearedBlockerDep, BeadID: "t-0001"}}, nil),
+		"implementer-github":          brief(b, "alice/t-1234", "/w/t-1234", "", ""),
+		"implementer-no-github":       briefWithForge(b, "alice/t-1234", "/w/t-1234", "", "", false),
+		"reviewer":                    briefForRoleWithForge(b, roleFor(roleReviewer, false), "", "/roles/t-1234", "/r", "", "", "", true),
+		"investigator":                briefForRoleWithForge(b, roleFor(roleInvestigator, false), "", "/roles/t-1234", "/r", "", "", "", true),
+		"rollout-github":              briefForRoleWithForge(b, roleFor(roleRollout, false), "", "/roles/t-1234", "/r", "", "", "", true),
+		"rollout-no-github":           briefForRoleWithForge(b, roleFor(roleRollout, false), "", "/roles/t-1234", "/r", "", "", "", false),
+		"autoresearch-github":         briefForRoleWithForge(b, roleFor(roleAutoresearch, true), "alice/t-1234", "/w/t-1234", "", "", "", "", true),
+		"autoresearch-no-github":      briefForRoleWithForge(b, roleFor(roleAutoresearch, true), "alice/t-1234", "/w/t-1234", "", "", "", "", false),
+		"coordinator-direct":          coordinatorGuide(directCfg),
+		"coordinator-delegated":       coordinatorGuide(delegatedCfg),
+		"coordinator-exec-delegation": coordinatorExecDelegationPrompt(dlg),
+		"coordinator-exec-recovery":   coordinatorExecRecoveryPrompt([]Delegation{dlg}),
+		"desk-guide":                  deskGuide(delegatedCfg),
+		"worker-resume":               resumePrompt(b.ID),
+		"chained-rollout-description": buildChainedRolloutDescription(b, "dev", nil),
+		"shift-brief":                 buildShiftBrief(b, roleFor(roleImplementer, true), h, "/state/handoffs/t-1234.json", "", "", ""),
+		"inbox-runner-prompt":         buildInboxRunnerPrompt(nil, nil, nil, nil, time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)),
+		"blocker-wake-open":           blockerWakePrompt(b, []clearedBlocker{{Kind: clearedBlockerDep, BeadID: "t-0001"}}, nil),
+		"blocker-wake-blocked":        blockerWakePrompt(Bead{ID: "t-1234", Status: StatusBlocked}, []clearedBlocker{{Kind: clearedBlockerDep, BeadID: "t-0001"}}, nil),
 	}
 
 	forbidden := []string{
