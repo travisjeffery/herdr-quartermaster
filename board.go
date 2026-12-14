@@ -45,6 +45,9 @@ type boardRow struct {
 	runs    []Run
 	native  *rpcVisibility
 	pending *pendingAnswer
+	// visPrefix carries the in-progress child progress or lifecycle stage prefix
+	// so native pi-rpc rows keep it ahead of their live activity brief.
+	visPrefix string
 }
 
 func searchText(parts ...string) string {
@@ -510,6 +513,7 @@ type board struct {
 
 	beadsLoading, agentsLoading, localLoading bool
 	closedLoading                             bool
+	closedReloadAgain                         bool
 	nativeLoading                             bool
 	nativeAt                                  time.Time
 	// reloadAgain asks for another bead load once the running one returns,
@@ -968,7 +972,11 @@ func (m *board) loadBeads() cmd {
 }
 
 func (m *board) loadClosedBeads() cmd {
-	if m.env.closed == nil || m.closedLoading {
+	if m.env.closed == nil {
+		return nil
+	}
+	if m.closedLoading {
+		m.closedReloadAgain = true
 		return nil
 	}
 	m.closedLoading = true
@@ -1078,10 +1086,16 @@ func (m *board) apply(x msg) []cmd {
 		return cmds
 	case closedBeadsMsg:
 		m.closedLoading = false
+		var cmds []cmd
+		if m.closedReloadAgain {
+			m.closedReloadAgain = false
+			cmds = append(cmds, m.loadClosedBeads())
+		}
 		if x.err == nil {
 			m.closedBeads = x.beads
 			m.rebuild()
 		}
+		return cmds
 	case agentsMsg:
 		m.agentsLoading = false
 		m.agentsAt = m.now()
@@ -1196,6 +1210,12 @@ func (m *board) apply(x msg) []cmd {
 		}
 		if x.reload {
 			cmds = append(cmds, m.loadBeads())
+			if m.env.closed != nil {
+				m.closedTried = time.Time{}
+				if c := m.loadClosedBeads(); c != nil {
+					cmds = append(cmds, c)
+				}
+			}
 		}
 		if x.reloadLocal {
 			m.localAt = time.Time{}

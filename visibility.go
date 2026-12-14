@@ -492,18 +492,43 @@ func formatBoardInProgressLine(baseLine string, prog *ChildProgress, stage strin
 	return badge + " " + base
 }
 
+func verifyLineIsStaleVerdict(beadID, raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if rest, ok := strings.CutPrefix(s, "- "); ok {
+		s = strings.TrimSpace(rest)
+		if beadID != "" {
+			if afterID, ok := strings.CutPrefix(s, beadID); ok && len(afterID) > 0 && afterID[0] == ' ' {
+				s = strings.TrimSpace(afterID)
+			}
+		}
+	}
+	low := strings.ToLower(s)
+	return strings.HasPrefix(low, "close:") || strings.HasPrefix(low, "flag:")
+}
+
 func hasLikelyStaleEvidence(b Bead, st TickerState, inbox []InboxItem) bool {
 	if b.HasLabel(LabelStaleRejected) {
 		return false
 	}
-	for _, it := range inbox {
-		if it.Bead == b.ID && it.Kind == EventLikelyStale {
+	rejCount := rejections(b)
+	mark, hasMark := st.Verified[b.ID]
+	if hasMark {
+		// A newer rejection note since the last verify pass suppresses the prior verdict.
+		if rejCount > mark.RejectedN {
+			return false
+		}
+		if verifyLineIsStaleVerdict(b.ID, mark.Acted) || verifyLineIsStaleVerdict(b.ID, mark.Line) {
 			return true
 		}
+	} else if rejCount > 0 {
+		// Rejection note present with no subsequent verify pass recording unrejected evidence.
+		return false
 	}
-	if mark, ok := st.Verified[b.ID]; ok && len(mark.Rejected) == 0 {
-		line := strings.ToLower(strings.TrimSpace(mark.Line))
-		if mark.Acted != "" || strings.HasPrefix(line, "close") || strings.HasPrefix(line, "flag") {
+	for _, it := range inbox {
+		if it.Bead == b.ID && it.Kind == EventLikelyStale {
 			return true
 		}
 	}
@@ -625,7 +650,9 @@ func classifyStaleTriageItem(th Thread, st TickerState, inbox []InboxItem, prog 
 	case hasLikelyStaleEvidence(b, st, inbox):
 		signal = TriageSignalClose
 		reason = "flagged likely stale"
-	case prog != nil && prog.Total > 0 && prog.Done == prog.Total:
+	case prog != nil && prog.Total > 0 && prog.Done == prog.Total &&
+		!hasOpenPR && (th.Agent == nil || th.Agent.Status != "working") &&
+		b.Status != StatusNeedsMe && grp != GroupNeedsYou:
 		signal = TriageSignalClose
 		reason = fmt.Sprintf("all %d/%d children done", prog.Done, prog.Total)
 	case th.Agent == nil && !hasOpenPR && th.PR != nil && th.PR.State == "CLOSED":
@@ -851,11 +878,13 @@ func applyBoardVisibility(
 			}
 			r.line = formatBoardInProgressLine(r.line, prog, stage)
 			if prog != nil {
+				r.visPrefix = prog.Label + " " + prog.Bar
 				r.search += " " + searchText(prog.Label, "progress")
 			} else if stage != "" {
+				r.visPrefix = "[" + stage + "]"
 				r.search += " " + searchText(stage)
 			}
-			if r.bead.UpdatedAt.IsZero() && !r.bead.CreatedAt.IsZero() {
+			if r.group != GroupNeedsYou && r.bead.UpdatedAt.IsZero() && !r.bead.CreatedAt.IsZero() {
 				if openAge := formatVisibilityAge(r.bead.CreatedAt, now); openAge != "" {
 					r.line += " · " + openAge
 				}
@@ -898,6 +927,7 @@ func applyBoardVisibility(
 		sr.group = sectionStaleTriage
 		sr.native = nil
 		sr.pending = nil
+		sr.visPrefix = ""
 		sr.line = line
 		sr.color = color
 		sr.search = searchText("stale / triage", "stale", "triage", it.Signal, it.Age, it.Reason, base.search)

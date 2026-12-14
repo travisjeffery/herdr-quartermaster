@@ -297,13 +297,30 @@ func TestVisibilityStaleTriageClassification(t *testing.T) {
 		{ID: "t-merged", Status: StatusInProgress, Priority: 2, UpdatedAt: d10},
 		// Flagged likely_stale via inbox -> close?.
 		{ID: "t-likely", Status: StatusOpen, Priority: 3, UpdatedAt: d12},
-		// Verified likely_stale via VerifyMark -> close?.
-		{ID: "t-verify", Status: StatusOpen, Priority: 2, UpdatedAt: d8},
+		// Verified likely_stale via VerifyMark real verify.go line format (Acted empty, e.g. dry-run) -> close?.
+		{ID: "t-verify", Title: "Duplicate cleanup", Status: StatusOpen, Priority: 2, UpdatedAt: d8},
+		// Verified likely_stale with real close line format and Acted empty -> close?.
+		{ID: "t-verify-close", Title: "Already landed", Status: StatusOpen, Priority: 2, UpdatedAt: d9(now)},
+		// VerifyMark with action "none" must NOT emit close?.
+		{ID: "t-verify-none", Title: "Checked no evidence", Status: StatusOpen, Priority: 2, UpdatedAt: d8},
+		// Prior rejection in VerifyMark (RejectedN=1) with newer unrejected evidence in Line -> close?.
+		{ID: "t-verify-re-evid", Title: "New evidence after reject", Status: StatusOpen, Priority: 2, UpdatedAt: d10, Notes: "likely_stale rejected: first check was wrong"},
+		// Newer rejection note added after VerifyMark (rejections > RejectedN) suppresses close? -> prioritize.
+		{ID: "t-verify-new-rej", Title: "Rejected after pass", Status: StatusOpen, Priority: 2, UpdatedAt: d10, Notes: "likely_stale rejected: still needed"},
 		// No agent + finished note signal -> close?.
 		{ID: "t-done-note", Status: StatusInProgress, Priority: 2, UpdatedAt: d10, Notes: "Superseded by newer PR"},
-		// All children closed -> close?.
+		// All children closed, no open PR/working agent/needs_me -> close?.
 		{ID: "t-all-done", Status: StatusInProgress, Priority: 2, UpdatedAt: d9(now)},
 		{ID: "t-all-done.1", Status: StatusClosed, Parent: "t-all-done", ClosedAt: d8},
+		// All children closed BUT parent still has open PR awaiting review -> prioritize.
+		{ID: "t-all-done-pr", Status: StatusInProgress, Priority: 2, UpdatedAt: d9(now)},
+		{ID: "t-all-done-pr.1", Status: StatusClosed, Parent: "t-all-done-pr", ClosedAt: d8},
+		// All children closed BUT parent still has a working agent -> prioritize.
+		{ID: "t-all-done-work", Status: StatusInProgress, Priority: 2, UpdatedAt: d9(now)},
+		{ID: "t-all-done-work.1", Status: StatusClosed, Parent: "t-all-done-work", ClosedAt: d8},
+		// All children closed BUT parent is still needs_me (no merge signal) -> prioritize.
+		{ID: "t-all-done-needs", Status: StatusNeedsMe, Priority: 1, UpdatedAt: d9(now), Notes: "QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No"},
+		{ID: "t-all-done-needs.1", Status: StatusClosed, Parent: "t-all-done-needs", ClosedAt: d8},
 		// stale-rejected label forces prioritize even with VerifyMark.
 		{ID: "t-rejected", Status: StatusOpen, Priority: 2, Labels: []string{LabelStaleRejected}, UpdatedAt: d12},
 		// needs_me waiting >7d without merge -> prioritize.
@@ -318,21 +335,59 @@ func TestVisibilityStaleTriageClassification(t *testing.T) {
 		{ID: "t-keep-note", Status: StatusInProgress, Priority: 2, UpdatedAt: d10, Notes: "Already merged part 1; remaining work keep open"},
 	}
 
+	verifyFlagLine := (verdict{
+		Bead:     Bead{ID: "t-verify", Title: "Duplicate cleanup"},
+		Action:   "flag",
+		Evidence: []evidence{{Class: evDuplicate, Detail: "duplicate of closed task"}},
+	}).line()
+	verifyCloseLine := (verdict{
+		Bead:     Bead{ID: "t-verify-close", Title: "Already landed"},
+		Action:   "close",
+		Evidence: []evidence{{Class: evPR, Strong: true, Detail: "PR #99 merged"}},
+	}).line()
+	verifyNoneLine := (verdict{
+		Bead:   Bead{ID: "t-verify-none", Title: "Checked no evidence"},
+		Action: "none",
+	}).line()
+	verifyReEvidLine := (verdict{
+		Bead:     Bead{ID: "t-verify-re-evid", Title: "New evidence after reject"},
+		Action:   "flag",
+		Evidence: []evidence{{Class: evPR, Detail: "new merged PR #105"}},
+	}).line()
+	verifyNewRejLine := (verdict{
+		Bead:     Bead{ID: "t-verify-new-rej", Title: "Rejected after pass"},
+		Action:   "flag",
+		Evidence: []evidence{{Class: evDuplicate, Detail: "duplicate"}},
+	}).line()
+	verifyRejectedLabelLine := (verdict{
+		Bead:     Bead{ID: "t-rejected", Title: "Kept open"},
+		Action:   "close",
+		Evidence: []evidence{{Class: evPR, Strong: true, Detail: "merged"}},
+	}).line()
+
 	st := TickerState{
 		PRs: map[string]PR{
-			"t-merged": {Number: 42, State: "MERGED"},
-			"t-review": {Number: 43, State: "OPEN", ReviewDecision: "REVIEW_REQUIRED"},
+			"t-merged":      {Number: 42, State: "MERGED"},
+			"t-review":      {Number: 43, State: "OPEN", ReviewDecision: "REVIEW_REQUIRED"},
+			"t-all-done-pr": {Number: 44, State: "OPEN", ReviewDecision: "REVIEW_REQUIRED"},
 		},
 		Verified: map[string]VerifyMark{
-			"t-verify":   {Line: "flag: duplicate"},
-			"t-rejected": {Line: "close: merged"},
+			"t-verify":         {Line: verifyFlagLine},
+			"t-verify-close":   {Line: verifyCloseLine},
+			"t-verify-none":    {Line: verifyNoneLine},
+			"t-verify-re-evid": {Line: verifyReEvidLine, Rejected: []string{"linear: old"}, RejectedN: 1},
+			"t-verify-new-rej": {Line: verifyNewRejLine, Acted: verifyNewRejLine, RejectedN: 0},
+			"t-rejected":       {Line: verifyRejectedLabelLine, Acted: verifyRejectedLabelLine},
 		},
 	}
 	inbox := []InboxItem{
 		{Event: Event{Bead: "t-likely", Kind: EventLikelyStale, Summary: "likely stale"}},
+		{Event: Event{Bead: "t-verify-new-rej", Kind: EventLikelyStale, Summary: "older flag before rejection"}},
 	}
 	agents := map[string]Agent{
-		"t-review": {Name: "t-review", Status: "idle"},
+		"t-review":        {Name: "t-review", Status: "idle"},
+		"t-all-done-pr":   {Name: "t-all-done-pr", Status: "idle"},
+		"t-all-done-work": {Name: "t-all-done-work", Status: "working"},
 	}
 	progress := computeChildProgress(beads)
 
@@ -342,7 +397,7 @@ func TestVisibilityStaleTriageClassification(t *testing.T) {
 		byID[it.Bead.ID] = it
 	}
 
-	for _, excluded := range []string{"t-exact7", "t-fresh", "t-closed", "t-all-done.1"} {
+	for _, excluded := range []string{"t-exact7", "t-fresh", "t-closed", "t-all-done.1", "t-all-done-pr.1", "t-all-done-work.1", "t-all-done-needs.1"} {
 		if _, ok := byID[excluded]; ok {
 			t.Errorf("unexpected stale item %s: %+v", excluded, byID[excluded])
 		}
@@ -353,17 +408,24 @@ func TestVisibilityStaleTriageClassification(t *testing.T) {
 		reason string
 		age    string
 	}{
-		"t-merged":    {TriageSignalClose, "PR #42 merged", "10d"},
-		"t-likely":    {TriageSignalClose, "flagged likely stale", "12d"},
-		"t-verify":    {TriageSignalClose, "flagged likely stale", "8d"},
-		"t-done-note": {TriageSignalClose, "superseded, no agent", "10d"},
-		"t-all-done":  {TriageSignalClose, "all 1/1 children done", "9d"},
-		"t-rejected":  {TriageSignalPrioritize, "kept open (stale-rejected)", "12d"},
-		"t-needs":     {TriageSignalPrioritize, "waiting on decision", "10d"},
-		"t-review":    {TriageSignalPrioritize, "PR awaiting review", "8d"},
-		"t-blocked":   {TriageSignalPrioritize, "blocked", "12d"},
-		"t-old-open":  {TriageSignalPrioritize, "high priority open", "10d"},
-		"t-keep-note": {TriageSignalPrioritize, "no agent", "10d"},
+		"t-merged":         {TriageSignalClose, "PR #42 merged", "10d"},
+		"t-likely":         {TriageSignalClose, "flagged likely stale", "12d"},
+		"t-verify":         {TriageSignalClose, "flagged likely stale", "8d"},
+		"t-verify-close":   {TriageSignalClose, "flagged likely stale", "9d"},
+		"t-verify-none":    {TriageSignalPrioritize, "open backlog", "8d"},
+		"t-verify-re-evid": {TriageSignalClose, "flagged likely stale", "10d"},
+		"t-verify-new-rej": {TriageSignalPrioritize, "open backlog", "10d"},
+		"t-done-note":      {TriageSignalClose, "superseded, no agent", "10d"},
+		"t-all-done":       {TriageSignalClose, "all 1/1 children done", "9d"},
+		"t-all-done-pr":    {TriageSignalPrioritize, "PR awaiting review", "9d"},
+		"t-all-done-work":  {TriageSignalPrioritize, "stalled in progress", "9d"},
+		"t-all-done-needs": {TriageSignalPrioritize, "waiting on decision", "9d"},
+		"t-rejected":       {TriageSignalPrioritize, "kept open (stale-rejected)", "12d"},
+		"t-needs":          {TriageSignalPrioritize, "waiting on decision", "10d"},
+		"t-review":         {TriageSignalPrioritize, "PR awaiting review", "8d"},
+		"t-blocked":        {TriageSignalPrioritize, "blocked", "12d"},
+		"t-old-open":       {TriageSignalPrioritize, "high priority open", "10d"},
+		"t-keep-note":      {TriageSignalPrioritize, "no agent", "10d"},
 	}
 	for id, want := range wantSignals {
 		got, ok := byID[id]
@@ -409,3 +471,30 @@ func TestVisibilityStaleTriageClassification(t *testing.T) {
 }
 
 func d9(now time.Time) time.Time { return now.Add(-9 * 24 * time.Hour) }
+
+func TestVisibilityBlockedInProgressZeroUpdatedAtDoesNotDuplicateOpenAge(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	b := Bead{
+		ID:        "t-prompt-zero",
+		Title:     "Prompted worker",
+		Status:    StatusInProgress,
+		Priority:  1,
+		CreatedAt: now.Add(-3 * time.Hour),
+	}
+	data := boardData{
+		Beads:  []Bead{b},
+		Agents: []Agent{{Name: b.ID, Kind: "pi", Status: "blocked", PaneID: "w:p1"}},
+	}
+	base := buildRows(defaultConfig(), data, sortPriority)
+	enriched, _ := applyBoardVisibility(defaultConfig(), data, nil, base, sortPriority, now)
+	for _, r := range enriched {
+		if r.header == "" && r.bead.ID == b.ID {
+			if n := strings.Count(r.line, "3h"); n != 1 {
+				t.Fatalf("line = %q, want 3h exactly once, got %d", r.line, n)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing row for %s", b.ID)
+}

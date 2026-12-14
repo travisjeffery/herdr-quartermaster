@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -2682,5 +2684,100 @@ process.exit(0);
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("desk.js visibility runtime harness failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTapDeskVisibilityDerivedActiveSingleQueryAndHermeticReadyStage(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	// Synthetic historical clock (>6 months ago) verifies threadForAtRaw stays hermetic.
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	readySHA := "0123456789abcdef0123456789abcdef01234567"
+
+	var activeCalls, nonClosedCalls atomic.Int32
+	cfg := defaultConfig()
+	cfg.BranchPrefix = "tj/"
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	nonClosed := []Bead{
+		{ID: "task-ready", Status: StatusInProgress, Priority: 1, Title: "Ready PR task", UpdatedAt: now.Add(-15 * time.Minute)},
+		{ID: "task-old-open", Status: StatusOpen, Priority: 2, Title: "Stale backlog item", CreatedAt: now.Add(-9 * 24 * time.Hour), UpdatedAt: now.Add(-9 * 24 * time.Hour)},
+	}
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active: func() ([]Bead, error) {
+			activeCalls.Add(1)
+			return nil, errors.New("should not call active when nonClosed succeeds")
+		},
+		nonClosed: func() ([]Bead, error) {
+			nonClosedCalls.Add(1)
+			return nonClosed, nil
+		},
+		deriveActiveFromNonClosed: true,
+		agents: func() ([]Agent, error) {
+			return []Agent{{Name: "task-ready", Kind: "pi", Status: "idle", PaneID: "w:p1"}}, nil
+		},
+		loadState: func() TickerState {
+			return TickerState{
+				PRs: map[string]PR{
+					"task-ready": {
+						Number:         91,
+						Title:          "Ready change",
+						URL:            "https://github.com/example/repo/pull/91",
+						Head:           "tj/task-ready-change",
+						State:          "OPEN",
+						ReviewDecision: "APPROVED",
+						MergeState:     "CLEAN",
+						HeadSHA:        readySHA,
+						DetailsFresh:   true,
+						Checks:         []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}},
+						Gate: &MergeGate{
+							Head:   readySHA,
+							Viewer: "author",
+							Author: "author",
+							At:     now,
+							Reviews: []Review{{
+								State:       "APPROVED",
+								SubmittedAt: now.Add(-10 * time.Minute),
+								CanPush:     true,
+								Author: struct {
+									Login string `json:"login"`
+								}{Login: "reviewer"},
+								Commit: struct {
+									OID string `json:"oid"`
+								}{OID: readySHA},
+							}},
+						},
+					},
+				},
+			}
+		},
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+
+	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox.json", nil, nil, tapPhoneAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox.json = %d %q", rec.Code, rec.Body.String())
+	}
+	if nonClosedCalls.Load() != 1 || activeCalls.Load() != 0 {
+		t.Fatalf("query counts: nonClosed=%d active=%d, want 1 and 0", nonClosedCalls.Load(), activeCalls.Load())
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.InProgress) != 1 || snap.InProgress[0].Bead != "task-ready" || snap.InProgress[0].Stage != StageReady {
+		t.Fatalf("in_progress = %+v, want task-ready with stage %q", snap.InProgress, StageReady)
+	}
+	if len(snap.StaleTriage) != 1 || snap.StaleTriage[0].Bead != "task-old-open" || snap.StaleTriage[0].Signal != TriageSignalPrioritize {
+		t.Fatalf("stale_triage = %+v, want task-old-open prioritize", snap.StaleTriage)
 	}
 }

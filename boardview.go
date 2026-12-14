@@ -421,7 +421,15 @@ func listLinesAt(rows []boardRow, cur, start int, marked map[string]bool, detail
 		glyph, gColor := agentGlyph(r.agent)
 		if r.native != nil {
 			if r.pending == nil {
-				r.line = rpcViewOneLine(rpcBoardBrief(*r.native, now))
+				brief := rpcViewOneLine(rpcBoardBrief(*r.native, now))
+				switch {
+				case r.visPrefix != "" && brief != "":
+					r.line = r.visPrefix + " · " + brief
+				case r.visPrefix != "":
+					r.line = r.visPrefix
+				default:
+					r.line = brief
+				}
 			}
 			r.bead.Title = rpcViewOneLine(r.bead.Title)
 			if r.linear != "" && !strings.Contains(r.bead.Title, r.linear) {

@@ -1188,3 +1188,72 @@ func TestBoardVisibilityStaleTriageSectionAndTidyIntact(t *testing.T) {
 		t.Fatalf("view after Esc from tidy = %v, want viewList", m.view)
 	}
 }
+
+func TestBoardVisibilityNativePiRPCRowsPreserveProgressAndStage(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := t0
+	f := &fakeBoard{
+		beads: []Bead{
+			{ID: "bk-parent", Title: "Native parent feature", Status: StatusInProgress, Priority: 1, UpdatedAt: now.Add(-20 * time.Minute)},
+			{ID: "bk-c1", Title: "Open child 1", Status: StatusOpen, Priority: 1, Parent: "bk-parent", UpdatedAt: now.Add(-15 * time.Minute)},
+			{ID: "bk-c2", Title: "Active child 2", Status: StatusInProgress, Priority: 1, Parent: "bk-parent", UpdatedAt: now.Add(-10 * time.Minute)},
+			{ID: "bk-code", Title: "Native coding worker", Status: StatusInProgress, Priority: 2, UpdatedAt: now.Add(-35 * time.Minute)},
+			{ID: "bk-ci", Title: "Native CI worker", Status: StatusInProgress, Priority: 2, UpdatedAt: now.Add(-25 * time.Minute)},
+		},
+		agents: []Agent{
+			{Name: "bk-parent", Kind: "pi", Status: "working", PaneID: "w:p1"},
+			{Name: "bk-code", Kind: "pi", Status: "working", PaneID: "w:p2"},
+			{Name: "bk-ci", Kind: "pi", Status: "idle", PaneID: "w:p3"},
+		},
+	}
+	closedList := []Bead{
+		{ID: "bk-c3", Title: "Done child 3", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now.Add(-time.Hour)},
+		{ID: "bk-c4", Title: "Done child 4", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now.Add(-2 * time.Hour)},
+	}
+	env := f.env()
+	env.closed = func() ([]Bead, error) { return slices.Clone(closedList), nil }
+	st := TickerState{
+		PRs: map[string]PR{
+			"bk-ci": {Number: 88, State: "OPEN", Checks: []Check{{Name: "test", Status: "IN_PROGRESS"}}},
+		},
+	}
+	native := map[string]rpcVisibility{
+		"bk-parent": {State: "running", Activity: "running tests", Observed: now, Connected: true},
+		"bk-code":   {State: "running", Activity: "editing parser.go", Observed: now, Connected: true},
+		"bk-ci":     {State: "idle", Activity: "waiting on checks", Observed: now, Connected: true},
+	}
+	m := newBoard(Config{}, env, boardData{
+		Beads:   slices.Clone(f.beads),
+		Agents:  slices.Clone(f.agents),
+		State:   st,
+		Native:  native,
+		BeadsAt: now,
+	}, func() time.Time { return now })
+	m.agentsAt, m.localAt, m.beadsTried, m.nativeAt = now, now, now, now
+	drive(t, m, m.tick())
+
+	for _, layout := range []struct {
+		name string
+		w, h int
+	}{
+		{"standard", 120, 24},
+		{"wide-split", 150, 30},
+	} {
+		screen := strings.Join(screenLines(renderBoard(m, layout.w, layout.h)), "\n")
+		for _, want := range []string{"2/4 ██░░░", "[coding]", "[CI]"} {
+			if !strings.Contains(screen, want) {
+				t.Errorf("%s layout lost visibility prefix %q on native pi-rpc row:\n%s", layout.name, want, screen)
+			}
+		}
+	}
+
+	// Closing a child (doneMsg{reload: true}) immediately reloads closedBeads without waiting 30s.
+	f.beads = slices.DeleteFunc(f.beads, func(b Bead) bool { return b.ID == "bk-c1" })
+	closedList = append(closedList, Bead{ID: "bk-c1", Title: "Open child 1", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now})
+	drive(t, m, m.apply(doneMsg{text: "closed bk-c1", reload: true}))
+
+	updatedScreen := strings.Join(screenLines(renderBoard(m, 120, 24)), "\n")
+	if !strings.Contains(updatedScreen, "3/4 ███░░") {
+		t.Fatalf("expected parent progress to refresh immediately to 3/4 ███░░ after doneMsg reload:\n%s", updatedScreen)
+	}
+}

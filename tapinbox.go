@@ -42,15 +42,16 @@ const (
 // tapInboxEnv supplies the read-only live sources rendered on /inbox and
 // /inbox.json. Tests replace it with deterministic fakes.
 type tapInboxEnv struct {
-	active          func() ([]Bead, error)
-	nonClosed       func() ([]Bead, error)
-	closed          func() ([]Bead, error)
-	inbox           func() ([]InboxItem, error)
-	agents          func() ([]Agent, error)
-	loadState       func() TickerState
-	loadSnooze      func() SnoozeState
-	listDelegations func() ([]Delegation, error)
-	distill         *distillEnv
+	active                    func() ([]Bead, error)
+	nonClosed                 func() ([]Bead, error)
+	deriveActiveFromNonClosed bool
+	closed                    func() ([]Bead, error)
+	inbox                     func() ([]InboxItem, error)
+	agents                    func() ([]Agent, error)
+	loadState                 func() TickerState
+	loadSnooze                func() SnoozeState
+	listDelegations           func() ([]Delegation, error)
+	distill                   *distillEnv
 }
 
 func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
@@ -58,8 +59,9 @@ func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
 	hh := h.on(cfg.coordSocket())
 	dEnv := liveDistillEnv(cfg)
 	return &tapInboxEnv{
-		active:    bd.Active,
-		nonClosed: bd.NonClosed,
+		active:                    bd.Active,
+		nonClosed:                 bd.NonClosed,
+		deriveActiveFromNonClosed: true,
 		closed: func() ([]Bead, error) {
 			return bd.list("--status", StatusClosed, "--brief")
 		},
@@ -1202,16 +1204,36 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		} else {
 			snoozes = loadSnoozeState()
 		}
-		if s.inbox.active != nil {
-			var err error
-			active, err = s.inbox.active()
-			if err != nil {
+		if s.inbox.deriveActiveFromNonClosed && s.inbox.nonClosed != nil {
+			nc, err := s.inbox.nonClosed()
+			if err == nil {
+				nonClosed = nc
+				for _, b := range nc {
+					if isActiveStatus(b.Status) {
+						active = append(active, b)
+					}
+				}
+			} else if s.inbox.active != nil {
+				var aerr error
+				active, aerr = s.inbox.active()
+				if aerr != nil {
+					snap.Warnings = append(snap.Warnings, "active beads unavailable: "+aerr.Error())
+				}
+			} else {
 				snap.Warnings = append(snap.Warnings, "active beads unavailable: "+err.Error())
 			}
-		}
-		if s.inbox.nonClosed != nil {
-			if nc, err := s.inbox.nonClosed(); err == nil {
-				nonClosed = nc
+		} else {
+			if s.inbox.active != nil {
+				var err error
+				active, err = s.inbox.active()
+				if err != nil {
+					snap.Warnings = append(snap.Warnings, "active beads unavailable: "+err.Error())
+				}
+			}
+			if s.inbox.nonClosed != nil {
+				if nc, err := s.inbox.nonClosed(); err == nil {
+					nonClosed = nc
+				}
 			}
 		}
 		if s.inbox.closed != nil {
@@ -1265,12 +1287,13 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	staleSource := dedupeBeads(active, nonClosed)
 	children := openChildCounts(staleSource)
 	progress := computeChildProgress(active, nonClosed, closedBeads)
+	auto := loadAutonomySnapshot(now)
 	parkedSnoozed, parkedDormant := 0, 0
 	for _, b := range active {
 		if b.Status == StatusClosed {
 			continue
 		}
-		th := threadFor(s.fullCfg, st, b, byName)
+		th := threadForAtRaw(s.fullCfg, st, b, byName, now, auto)
 		if n := children[b.ID]; n > 0 {
 			th.OpenChildren = n
 			th = th.derive()
