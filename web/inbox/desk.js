@@ -119,8 +119,80 @@
     return node;
   };
 
-  const hasVisibleTextSegment = (seg) =>
-    Boolean(seg && seg.kind === 'text' && typeof seg.text === 'string' && seg.text.trim().length > 0);
+  const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/;
+  const TOOL_CALL_LINE_RE = /^\[tool call: [^\r\n]*\]$/;
+
+  const matchFenceLine = (line) => {
+    const m = FENCE_OPEN_RE.exec(line);
+    if (!m) return null;
+    const fence = m[1];
+    if (fence[0] === '`' && m[2].includes('`')) return null;
+    return { ch: fence[0], len: fence.length };
+  };
+
+  const isClosingFenceLine = (line, ch, minLen) => {
+    const trimmed = line.replace(/^[ ]{0,3}/, '').replace(/[ \t]*$/, '');
+    if (trimmed.length < minLen) return false;
+    for (let i = 0; i < trimmed.length; i += 1) {
+      if (trimmed[i] !== ch) return false;
+    }
+    return true;
+  };
+
+  const stripDaemonToolCallLines = (raw) => {
+    if (typeof raw !== 'string' || !raw.includes('[tool call: ')) return raw || '';
+    const lines = raw.split('\n');
+    const kept = [];
+    let fence = null;
+    let strippedAny = false;
+    for (const rawLine of lines) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (fence) {
+        kept.push(rawLine);
+        if (isClosingFenceLine(line, fence.ch, fence.len)) {
+          fence = null;
+        }
+        continue;
+      }
+      const opened = matchFenceLine(line);
+      if (opened) {
+        fence = opened;
+        kept.push(rawLine);
+        continue;
+      }
+      if (TOOL_CALL_LINE_RE.test(line)) {
+        strippedAny = true;
+        continue;
+      }
+      kept.push(rawLine);
+    }
+    if (!strippedAny) return raw;
+    let start = 0;
+    let end = kept.length;
+    while (start < end && kept[start].replace(/\r$/, '') === '') start += 1;
+    while (end > start && kept[end - 1].replace(/\r$/, '') === '') end -= 1;
+    return kept.slice(start, end).join('\n');
+  };
+
+  const visibleAssistantText = (seg, responsesOnly) => {
+    const raw = typeof seg?.text === 'string' ? seg.text : '';
+    return responsesOnly ? stripDaemonToolCallLines(raw) : raw;
+  };
+
+  const hasVisibleTextSegment = (seg, responsesOnly) => {
+    if (!seg || seg.kind !== 'text' || typeof seg.text !== 'string') return false;
+    if (!responsesOnly) return Boolean(seg.text);
+    return visibleAssistantText(seg, true).trim().length > 0;
+  };
+
+  const isHiddenActivityEvent = (ev) =>
+    Boolean(
+      ev &&
+        (ev.kind === 'assistant_thinking_delta' ||
+          ev.kind === 'tool_start' ||
+          ev.kind === 'tool_update' ||
+          ev.kind === 'tool_end'),
+    );
 
   const buildWorkingIndicatorBubble = () => {
     const working = el('div', 'msg-bubble msg-working');
@@ -622,6 +694,7 @@
       responsesOnly: loadResponsesOnlyPreference(),
       keybindMode: initialKeybindMode,
       textBubbleRefs: [],
+      renderedTurnIds: Object.create(null),
       sending: false,
       rotating: false,
       abortCtrl: null,
@@ -1893,13 +1966,14 @@
     const populateAssistantTextBubble = (bubble, seg) => {
       clearChildren(bubble);
       bubble.textContent = '';
+      const text = visibleAssistantText(seg, state.responsesOnly);
       const md = window.qmDeskMarkdown;
       if (state.renderMarkdown && md && typeof md.renderMarkdown === 'function') {
         bubble.className = seg.error ? 'msg-bubble err md-body' : 'msg-bubble md-body';
-        md.renderMarkdown(document, bubble, seg.text);
+        md.renderMarkdown(document, bubble, text);
       } else {
         bubble.className = seg.error ? 'msg-bubble err msg-raw' : 'msg-bubble msg-raw';
-        bubble.textContent = seg.text;
+        bubble.textContent = text;
       }
     };
 
@@ -1980,10 +2054,7 @@
           const toolsBox = el('div', 'msg-tools');
           toolsBox.appendChild(chip);
           wrap.appendChild(toolsBox);
-        } else if (
-          seg.kind === 'text' &&
-          (responsesOnly ? hasVisibleTextSegment(seg) : Boolean(seg.text))
-        ) {
+        } else if (hasVisibleTextSegment(seg, responsesOnly)) {
           renderedContent = true;
           const bubble = el('div', 'msg-bubble');
           populateAssistantTextBubble(bubble, seg);
@@ -2057,6 +2128,7 @@
       const prevScrollTop = dom.timeline.scrollTop;
       state.suppressScrollSync = true;
       state.textBubbleRefs = [];
+      state.renderedTurnIds = Object.create(null);
       clearChildren(dom.timeline);
 
       if (state.items.length === 0) {
@@ -2074,6 +2146,9 @@
         if (node) {
           dom.timeline.appendChild(node);
           renderedCount += 1;
+          if (item.type === 'assistant' && item.turnId) {
+            state.renderedTurnIds[item.turnId] = true;
+          }
         }
       }
 
@@ -2196,8 +2271,21 @@
           if (frameId && parsed && !parsed.stream_id && frameId.includes(':')) {
             state.cursor = frameId;
           }
+          const prevSessionId = state.sessionId;
+          const turnKey = typeof parsed?.turn_id === 'string' ? parsed.turn_id : '';
+          const existingTurn = turnKey ? state.turnsById[turnKey] : null;
+          const skipTimelineRebuild =
+            state.responsesOnly &&
+            isHiddenActivityEvent(parsed) &&
+            Boolean(existingTurn) &&
+            Boolean(state.renderedTurnIds[turnKey]) &&
+            (!parsed.model || parsed.model === existingTurn.model);
           applyEvent(parsed, false);
-          renderAll();
+          if (skipTimelineRebuild) {
+            if (state.sessionId !== prevSessionId) syncControls();
+          } else {
+            renderAll();
+          }
         } catch {
           // Ignore malformed event payloads.
         }

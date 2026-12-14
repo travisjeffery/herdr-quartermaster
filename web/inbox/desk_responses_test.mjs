@@ -545,8 +545,8 @@ test('non-destructive in-memory retention hides activity by default and restores
   const snapshot = {
     stream_id: 'dstream-resp-2',
     base_seq: 0,
-    last_seq: 8,
-    cursor: 'dstream-resp-2:8',
+    last_seq: 9,
+    cursor: 'dstream-resp-2:9',
     status: {
       alive: true,
       phase: 'idle',
@@ -639,6 +639,7 @@ test('live streaming turn in default Responses-only shows Working indicator unti
     // Even right after turn_start, Responses-only shows subtle Working indicator.
     let working = findByAttr(env.timeline, 'data-desk-working', 'true');
     assert.equal(working.length, 1, 'working indicator shown immediately on streaming turn');
+    const initialWorkingNode = working[0];
     assert.equal(working[0].getAttribute('role'), 'status');
     assert.equal(working[0].getAttribute('aria-live'), 'polite');
     assert.equal(findByClass(working[0], 'working-dot').length, 1);
@@ -657,6 +658,14 @@ test('live streaming turn in default Responses-only shows Working indicator unti
     );
     env.liveStream.push(
       sseFrame({ seq: 6, stream_id: 'dstream-resp-1', kind: 'tool_end', turn_id: 't-live', tool_call_id: 'call-bash', tool_name: 'bash', tool_summary: 'passed' }),
+    );
+    await flush();
+    const workingAfterHiddenDeltas = findByAttr(env.timeline, 'data-desk-working', 'true');
+    assert.equal(workingAfterHiddenDeltas.length, 1);
+    assert.equal(
+      workingAfterHiddenDeltas[0],
+      initialWorkingNode,
+      'hidden thinking/tool deltas must not recreate the live Working indicator node',
     );
     // Whitespace-only text delta must NOT render a blank bubble or hide Working indicator.
     env.liveStream.push(
@@ -1000,6 +1009,136 @@ test('handles mid-turn snapshot reload and interleaved text -> tool -> text stre
     assert.equal(segmentClasses[3], 'msg-tools');
     assert.equal(segmentClasses[4], 'msg-bubble md-body');
     assert.equal(findByClass(env.timeline, 'tool-chip').length, 2);
+  } finally {
+    env.close();
+  }
+});
+
+test('filters daemon-synthesized [tool call: ...] assistant_message lines in Responses-only while preserving memory and fenced code', async () => {
+  const snapshot = {
+    stream_id: 'dstream-resp-7',
+    base_seq: 0,
+    last_seq: 11,
+    cursor: 'dstream-resp-7:11',
+    status: {
+      alive: true,
+      phase: 'idle',
+      busy: false,
+      stream_id: 'dstream-resp-7',
+      session_id: 'ses-resp-7',
+    },
+    events: [
+      { seq: 1, stream_id: 'dstream-resp-7', kind: 'input_admitted', input_id: 'inp-1', text: 'Inspect files' },
+      // Settled tool-only turn whose assistant_message carries daemon-synthesized [tool call: ...] lines.
+      { seq: 2, stream_id: 'dstream-resp-7', kind: 'turn_start', turn_id: 't-settled-tc', input_id: 'inp-1' },
+      { seq: 3, stream_id: 'dstream-resp-7', kind: 'assistant_thinking_delta', turn_id: 't-settled-tc', delta: 'Listing directory' },
+      { seq: 4, stream_id: 'dstream-resp-7', kind: 'assistant_message', turn_id: 't-settled-tc', text: '[tool call: read]\n[tool call: bash]' },
+      { seq: 5, stream_id: 'dstream-resp-7', kind: 'tool_start', turn_id: 't-settled-tc', tool_call_id: 'tc-r', tool_name: 'read', tool_summary: 'a.go' },
+      { seq: 6, stream_id: 'dstream-resp-7', kind: 'tool_end', turn_id: 't-settled-tc', tool_call_id: 'tc-r', tool_name: 'read', tool_summary: 'ok' },
+      { seq: 7, stream_id: 'dstream-resp-7', kind: 'turn_end', turn_id: 't-settled-tc', input_id: 'inp-1' },
+      // Settled mixed preamble + [tool call: ...] turn.
+      { seq: 8, stream_id: 'dstream-resp-7', kind: 'turn_start', turn_id: 't-mixed-tc', input_id: 'inp-1' },
+      { seq: 9, stream_id: 'dstream-resp-7', kind: 'assistant_message', turn_id: 't-mixed-tc', text: 'Checking **logs**...\n\n[tool call: codemode]\n[tool call: bash]' },
+      { seq: 10, stream_id: 'dstream-resp-7', kind: 'turn_end', turn_id: 't-mixed-tc', input_id: 'inp-1' },
+      // Turn documenting [tool call: ...] inside fenced code blocks and inline prose (must NOT be stripped).
+      {
+        seq: 11,
+        stream_id: 'dstream-resp-7',
+        kind: 'assistant_message',
+        turn_id: 't-fenced',
+        text: 'Marker format uses `[tool call: codemode]` inline.\n\n```text\n[tool call: codemode]\n```\n\n~~~txt\n[tool call: bash]\n~~~',
+      },
+    ],
+    inputs: [],
+    uncertain_inputs: [],
+    handoff_refs: [],
+  };
+
+  const env = await bootDesk({ snapshot });
+  try {
+    // 1. Settled tool-only turn with [tool call: ...] text is omitted cleanly in default Responses-only mode.
+    const assistantTurns = findByClass(env.timeline, 'msg-assistant');
+    assert.equal(assistantTurns.length, 2, 'settled [tool call: ...]-only turn must be omitted');
+    assert.equal(assistantTurns[0].getAttribute('data-turn-id'), 't-mixed-tc');
+    assert.equal(assistantTurns[1].getAttribute('data-turn-id'), 't-fenced');
+
+    // 2. Mixed preamble + [tool call: ...] strips tool-call markers in both Markdown and Raw modes.
+    const mixedBubbleMd = findByClass(assistantTurns[0], 'md-body')[0];
+    assert.ok(mixedBubbleMd);
+    assert.equal(mixedBubbleMd.textContent, 'Checking logs...');
+    assert.equal(findByTag(mixedBubbleMd, 'strong')[0].textContent, 'logs');
+    assert.equal(mixedBubbleMd.textContent.includes('[tool call:'), false, 'mixed Markdown bubble must not leak [tool call: ...]');
+
+    // 3. Fenced code blocks and inline prose keep literal [tool call: ...] markers intact.
+    const fencedBubbleMd = findByClass(assistantTurns[1], 'md-body')[0];
+    assert.ok(fencedBubbleMd);
+    assert.ok(fencedBubbleMd.textContent.includes('Marker format uses [tool call: codemode] inline.'));
+    const preBlocks = findByTag(fencedBubbleMd, 'pre');
+    assert.equal(preBlocks.length, 2, 'both fenced code blocks rendered');
+    assert.ok(preBlocks[0].textContent.includes('[tool call: codemode]'));
+    assert.ok(preBlocks[1].textContent.includes('[tool call: bash]'));
+
+    // Toggle Markdown -> Raw while in Responses-only: mixed bubble still strips [tool call: ...], fenced keeps literal text.
+    env.formatRawBtn.dispatch('click');
+    const mixedRaw = findByClass(findByClass(env.timeline, 'msg-assistant')[0], 'msg-raw')[0];
+    assert.equal(mixedRaw.textContent, 'Checking **logs**...');
+    assert.equal(mixedRaw.textContent.includes('[tool call:'), false, 'mixed Raw bubble must not leak [tool call: ...]');
+    const fencedRaw = findByClass(findByClass(env.timeline, 'msg-assistant')[1], 'msg-raw')[0];
+    assert.ok(fencedRaw.textContent.includes('```text\n[tool call: codemode]\n```'));
+    env.formatMdBtn.dispatch('click');
+
+    // 4. Streaming real-daemon sequence: turn_start -> thinking -> assistant_message('[tool call: codemode]') -> tool_start/end -> text.
+    env.liveStream.push(
+      sseFrame({ seq: 12, stream_id: 'dstream-resp-7', kind: 'turn_start', turn_id: 't-stream-tc', input_id: 'inp-2' }),
+    );
+    env.liveStream.push(
+      sseFrame({ seq: 13, stream_id: 'dstream-resp-7', kind: 'assistant_thinking_delta', turn_id: 't-stream-tc', delta: 'Running codemode' }),
+    );
+    env.liveStream.push(
+      sseFrame({ seq: 14, stream_id: 'dstream-resp-7', kind: 'assistant_message', turn_id: 't-stream-tc', text: '[tool call: codemode]' }),
+    );
+    env.liveStream.push(
+      sseFrame({ seq: 15, stream_id: 'dstream-resp-7', kind: 'tool_start', turn_id: 't-stream-tc', tool_call_id: 'tc-cm', tool_name: 'codemode', tool_summary: 'query' }),
+    );
+    env.liveStream.push(
+      sseFrame({ seq: 16, stream_id: 'dstream-resp-7', kind: 'tool_end', turn_id: 't-stream-tc', tool_call_id: 'tc-cm', tool_name: 'codemode', tool_summary: 'done' }),
+    );
+    await flush();
+
+    // Working... MUST stay shown and [tool call: codemode] must NOT render as a response bubble!
+    const working = findByAttr(env.timeline, 'data-desk-working', 'true');
+    assert.equal(working.length, 1, 'Working indicator must stay active after [tool call: ...] assistant_message');
+    const liveTurnNode = findByAttr(env.timeline, 'data-turn-id', 't-stream-tc')[0];
+    assert.equal(dumpText(liveTurnNode).includes('[tool call:'), false, 'streaming turn must not leak [tool call: ...]');
+
+    // Real assistant response text arrives -> Working... is replaced cleanly.
+    env.liveStream.push(
+      sseFrame({ seq: 17, stream_id: 'dstream-resp-7', kind: 'assistant_text_delta', turn_id: 't-stream-tc', delta: 'All checks passed.' }),
+    );
+    env.liveStream.push(
+      sseFrame({ seq: 18, stream_id: 'dstream-resp-7', kind: 'assistant_message', turn_id: 't-stream-tc', text: 'All checks passed.' }),
+    );
+    env.liveStream.push(
+      sseFrame({ seq: 19, stream_id: 'dstream-resp-7', kind: 'turn_end', turn_id: 't-stream-tc', input_id: 'inp-2' }),
+    );
+    await flush();
+    assert.equal(findByAttr(env.timeline, 'data-desk-working', 'true').length, 0);
+    const settledLiveTurn = findByAttr(env.timeline, 'data-turn-id', 't-stream-tc')[0];
+    assert.ok(dumpText(settledLiveTurn).includes('All checks passed.'));
+    assert.equal(dumpText(settledLiveTurn).includes('[tool call:'), false);
+
+    // 5. Switching to All restores full unmutated seg.text (including [tool call: ...]) and all settled turns!
+    env.activityAllBtn.dispatch('click');
+    assert.equal(findByClass(env.timeline, 'msg-assistant').length, 4, 'all 4 turns restored in All mode');
+    const restoredSettled = findByAttr(env.timeline, 'data-turn-id', 't-settled-tc')[0];
+    assert.ok(dumpText(restoredSettled).includes('[tool call: read]'));
+    assert.ok(dumpText(restoredSettled).includes('[tool call: bash]'));
+    const restoredMixed = findByAttr(env.timeline, 'data-turn-id', 't-mixed-tc')[0];
+    assert.ok(dumpText(restoredMixed).includes('[tool call: codemode]'));
+    const restoredStream = findByAttr(env.timeline, 'data-turn-id', 't-stream-tc')[0];
+    assert.ok(dumpText(restoredStream).includes('[tool call: codemode]'));
+    assert.ok(dumpText(restoredStream).includes('codemode (done)'));
+    assertZeroUnsafeDom(env.timeline);
   } finally {
     env.close();
   }
