@@ -1027,3 +1027,164 @@ func TestBoardDispatchUnderPiRPCDefault(t *testing.T) {
 		}
 	})
 }
+
+func TestBoardVisibilityNeedsYouSortAndAge(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := t0
+	f := &fakeBoard{
+		beads: []Bead{
+			{ID: "bk-p2", Title: "Lower priority fresh", Status: StatusNeedsMe, Priority: 2, UpdatedAt: now.Add(-5 * time.Minute), Notes: "QUESTION: Defer?\nOPTIONS:\n1. Yes\n2. No"},
+			{ID: "bk-p1-old", Title: "P1 older", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-2 * time.Hour), Notes: "QUESTION: Old P1?\nOPTIONS:\n1. Yes\n2. No"},
+			{ID: "bk-p1-new", Title: "P1 fresher", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-15 * time.Minute), Notes: "QUESTION: Fresh P1?\nOPTIONS:\n1. Yes\n2. No"},
+			{ID: "bk-crit", Title: "Critical safety choice", Status: StatusNeedsMe, Priority: 3, UpdatedAt: now.Add(-3 * time.Hour), Notes: "CRITICAL: confirm delete\nQUESTION: Delete?\nOPTIONS:\n1. Yes\n2. No"},
+		},
+	}
+	m := testModel(t, f)
+	var order []string
+	for _, r := range m.all {
+		if r.header == "" && r.group == GroupNeedsYou {
+			order = append(order, r.bead.ID)
+		}
+	}
+	wantOrder := []string{"bk-crit", "bk-p1-new", "bk-p1-old", "bk-p2"}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("needs you order = %v, want %v", order, wantOrder)
+	}
+
+	screen := strings.Join(screenLines(renderBoard(m, 110, 20)), "\n")
+	for _, want := range []string{"15m", "2h", "3h", "5m", "bk-crit", "bk-p1-new"} {
+		if !strings.Contains(screen, want) {
+			t.Errorf("board screen missing %q:\n%s", want, screen)
+		}
+	}
+}
+
+func TestBoardVisibilityInProgressChildProgressAndStages(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := t0
+	f := &fakeBoard{
+		beads: []Bead{
+			{ID: "bk-parent", Title: "Parent feature", Status: StatusInProgress, Priority: 1, UpdatedAt: now.Add(-30 * time.Minute)},
+			{ID: "bk-c1", Title: "Open child 1", Status: StatusOpen, Priority: 1, Parent: "bk-parent", UpdatedAt: now.Add(-20 * time.Minute)},
+			{ID: "bk-c2", Title: "Active child 2", Status: StatusInProgress, Priority: 1, Parent: "bk-parent", UpdatedAt: now.Add(-10 * time.Minute)},
+			{ID: "bk-code", Title: "Pure coding", Status: StatusInProgress, Priority: 2, UpdatedAt: now.Add(-45 * time.Minute)},
+			{ID: "bk-ci", Title: "Checks running", Status: StatusInProgress, Priority: 2, UpdatedAt: now.Add(-20 * time.Minute)},
+			{ID: "bk-rev", Title: "Awaiting review", Status: StatusInProgress, Priority: 2, UpdatedAt: now.Add(-2 * time.Hour)},
+			{ID: "bk-roll", Title: "Rolling out", Status: StatusInProgress, Priority: 2, Labels: []string{LabelRollingOut}, UpdatedAt: now.Add(-1 * time.Hour)},
+		},
+		agents: []Agent{
+			{Name: "bk-parent", Kind: "pi", Status: "working", PaneID: "w:p1"},
+			{Name: "bk-code", Kind: "pi", Status: "working", PaneID: "w:p2"},
+			{Name: "bk-ci", Kind: "pi", Status: "idle", PaneID: "w:p3"},
+			{Name: "bk-rev", Kind: "pi", Status: "idle", PaneID: "w:p4"},
+		},
+	}
+	env := f.env()
+	env.closed = func() ([]Bead, error) {
+		return []Bead{
+			{ID: "bk-c3", Title: "Done child 3", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now.Add(-time.Hour)},
+			{ID: "bk-c4", Title: "Done child 4", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now.Add(-2 * time.Hour)},
+		}, nil
+	}
+	st := TickerState{
+		PRs: map[string]PR{
+			"bk-ci":   {Number: 11, State: "OPEN", Checks: []Check{{Name: "test", Status: "IN_PROGRESS"}}},
+			"bk-rev":  {Number: 12, State: "OPEN", ReviewDecision: "REVIEW_REQUIRED", Checks: []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}}},
+			"bk-roll": {Number: 13, State: "MERGED"},
+		},
+	}
+	m := newBoard(Config{}, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), State: st, BeadsAt: now}, func() time.Time { return now })
+	m.agentsAt, m.localAt, m.beadsTried = now, now, now
+	// Trigger async closed-bead fetch via tick.
+	drive(t, m, m.tick())
+
+	screen := strings.Join(screenLines(renderBoard(m, 120, 26)), "\n")
+	for _, want := range []string{
+		"2/4 ██░░░",
+		"[coding]",
+		"[CI]",
+		"[review]",
+		"[rollout]",
+		"30m",
+		"45m",
+	} {
+		if !strings.Contains(screen, want) {
+			t.Errorf("board screen missing %q:\n%s", want, screen)
+		}
+	}
+}
+
+func TestBoardVisibilityStaleTriageSectionAndTidyIntact(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := t0
+	f := &fakeBoard{
+		beads: []Bead{
+			{ID: "bk-fresh", Title: "Active fresh task", Status: StatusInProgress, Priority: 2, UpdatedAt: now.Add(-20 * time.Minute)},
+			{ID: "bk-merged", Title: "Old merged work", Status: StatusInProgress, Priority: 2, UpdatedAt: now.Add(-10 * 24 * time.Hour)},
+			{ID: "bk-needs-old", Title: "Waiting decision", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-9 * 24 * time.Hour), Notes: "QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No"},
+			{ID: "bk-open-old", Title: "Stale backlog item", Status: StatusOpen, Priority: 1, CreatedAt: now.Add(-11 * 24 * time.Hour), UpdatedAt: now.Add(-11 * 24 * time.Hour)},
+		},
+		agents: []Agent{
+			{Name: "bk-fresh", Kind: "pi", Status: "working", PaneID: "w:p1"},
+		},
+		gc: []gcItem{{
+			bead:     Bead{ID: "bk-merged", Title: "Old merged work", Status: StatusInProgress},
+			kinds:    []string{"likely stale"},
+			evidence: []string{"PR #42 merged"},
+			canClose: true,
+		}},
+	}
+	st := TickerState{
+		PRs: map[string]PR{
+			"bk-merged": {Number: 42, State: "MERGED"},
+		},
+	}
+	m := newBoard(Config{}, f.env(), boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), State: st, BeadsAt: now}, func() time.Time { return now })
+	m.agentsAt, m.localAt, m.beadsTried = now, now, now
+
+	// Title counts reflect canonical open beads (4 open, 1 need you) without double-counting stale rows.
+	if title := m.titleLine(); !strings.Contains(title, "4 open") || !strings.Contains(title, "1 need you") {
+		t.Fatalf("titleLine = %q, want 4 open and 1 need you", title)
+	}
+
+	screen := strings.Join(screenLines(renderBoard(m, 120, 26)), "\n")
+	for _, want := range []string{
+		"stale / triage (3)",
+		"close? · 10d · PR #42 merged",
+		"prioritize · 9d · waiting on decision",
+		"prioritize · 11d · high priority open",
+	} {
+		if !strings.Contains(screen, want) {
+			t.Errorf("board screen missing %q:\n%s", want, screen)
+		}
+	}
+
+	// Filtering by triage signal works cleanly.
+	press(t, m, "/")
+	typeText(t, m, "close?\r")
+	if got := sections(m.rows); !slices.Equal(got, []string{"stale / triage bk-merged"}) {
+		t.Fatalf("filtered stale close? rows = %v", got)
+	}
+	press(t, m, "\x1b")
+
+	// Bulk mark deduplicates a bead appearing in both primary and stale / triage sections.
+	m.marked["bk-merged"] = true
+	targets, ok := m.boardTargets()
+	if !ok || len(targets) != 1 || targets[0].bead.ID != "bk-merged" {
+		t.Fatalf("boardTargets = %+v (ok=%v), want 1 deduplicated target", targets, ok)
+	}
+
+	// Existing T tidy view and Esc back stay completely intact.
+	press(t, m, "T")
+	if m.view != viewGC {
+		t.Fatalf("view after T = %v, want viewGC", m.view)
+	}
+	gcScreen := strings.Join(screenLines(renderBoard(m, 100, 20)), "\n")
+	if !strings.Contains(gcScreen, "quartermaster tidy") || !strings.Contains(gcScreen, "bk-merged") {
+		t.Fatalf("tidy screen = %s", gcScreen)
+	}
+	press(t, m, "\x1b")
+	if m.view != viewList {
+		t.Fatalf("view after Esc from tidy = %v, want viewList", m.view)
+	}
+}

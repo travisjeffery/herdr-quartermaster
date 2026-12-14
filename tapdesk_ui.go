@@ -131,30 +131,77 @@ type inboxHandoffResult struct {
 }
 
 type inboxFleetThread struct {
-	Bead        string `json:"bead"`
-	Title       string `json:"title"`
-	Status      string `json:"status"`
-	Group       string `json:"group"`
-	StateKind   string `json:"state_kind"`
-	Waiting     string `json:"waiting,omitempty"`
-	Gate        string `json:"gate,omitempty"`
-	Level       string `json:"level,omitempty"`
-	AgentKind   string `json:"agent_kind,omitempty"`
-	AgentStatus string `json:"agent_status,omitempty"`
-	PRNumber    int    `json:"pr_number,omitempty"`
-	PRURL       string `json:"pr_url,omitempty"`
-	Checks      string `json:"checks,omitempty"`
-	ReviewState string `json:"review_state,omitempty"`
-	RollingOut  bool   `json:"rolling_out,omitempty"`
-	Stale       bool   `json:"stale,omitempty"`
+	Bead          string         `json:"bead"`
+	Title         string         `json:"title"`
+	Priority      int            `json:"priority"`
+	Status        string         `json:"status"`
+	Group         string         `json:"group"`
+	StateKind     string         `json:"state_kind"`
+	Waiting       string         `json:"waiting,omitempty"`
+	Gate          string         `json:"gate,omitempty"`
+	Stage         string         `json:"stage,omitempty"`
+	Age           string         `json:"age,omitempty"`
+	OpenAge       string         `json:"open_age,omitempty"`
+	UpdatedAt     time.Time      `json:"updated_at,omitempty"`
+	Level         string         `json:"level,omitempty"`
+	AgentKind     string         `json:"agent_kind,omitempty"`
+	AgentStatus   string         `json:"agent_status,omitempty"`
+	PRNumber      int            `json:"pr_number,omitempty"`
+	PRURL         string         `json:"pr_url,omitempty"`
+	Checks        string         `json:"checks,omitempty"`
+	ReviewState   string         `json:"review_state,omitempty"`
+	RollingOut    bool           `json:"rolling_out,omitempty"`
+	Stale         bool           `json:"stale,omitempty"`
+	ChildProgress *ChildProgress `json:"child_progress,omitempty"`
 
 	groupRank int `json:"-"`
+}
+
+type inboxInProgressItem struct {
+	Bead          string         `json:"bead"`
+	Title         string         `json:"title"`
+	Priority      int            `json:"priority"`
+	Status        string         `json:"status"`
+	Group         string         `json:"group"`
+	Stage         string         `json:"stage,omitempty"`
+	Age           string         `json:"age,omitempty"`
+	OpenAge       string         `json:"open_age,omitempty"`
+	UpdatedAt     time.Time      `json:"updated_at,omitempty"`
+	Level         string         `json:"level,omitempty"`
+	AgentKind     string         `json:"agent_kind,omitempty"`
+	AgentStatus   string         `json:"agent_status,omitempty"`
+	PRNumber      int            `json:"pr_number,omitempty"`
+	PRURL         string         `json:"pr_url,omitempty"`
+	Checks        string         `json:"checks,omitempty"`
+	ReviewState   string         `json:"review_state,omitempty"`
+	ChildProgress *ChildProgress `json:"child_progress,omitempty"`
+
+	effectiveAt time.Time `json:"-"`
+}
+
+type inboxStaleTriageItem struct {
+	Bead      string    `json:"bead"`
+	Title     string    `json:"title"`
+	Priority  int       `json:"priority"`
+	Status    string    `json:"status"`
+	Group     string    `json:"group,omitempty"`
+	Signal    string    `json:"signal"`
+	Reason    string    `json:"reason"`
+	Age       string    `json:"age"`
+	OpenAge   string    `json:"open_age,omitempty"`
+	AgeDays   int       `json:"age_days"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	CreatedAt time.Time `json:"created_at,omitempty"`
+	PRNumber  int       `json:"pr_number,omitempty"`
+	PRURL     string    `json:"pr_url,omitempty"`
 }
 
 type inboxFleetCounts struct {
 	ActiveDelegations int `json:"active_delegations,omitempty"`
 	ParkedDelegations int `json:"parked_delegations,omitempty"`
 	RecentDelegations int `json:"recent_delegations,omitempty"`
+	InProgress        int `json:"in_progress,omitempty"`
+	StaleTriage       int `json:"stale_triage,omitempty"`
 	Working           int `json:"working,omitempty"`
 	Waiting           int `json:"waiting,omitempty"`
 	Ready             int `json:"ready,omitempty"`
@@ -386,20 +433,39 @@ func fleetGroupRank(g Group) int {
 }
 
 func buildInboxFleetThread(th Thread, now time.Time) (inboxFleetThread, Group) {
+	return buildInboxFleetThreadWithProgress(th, nil, now)
+}
+
+func buildInboxFleetThreadWithProgress(th Thread, prog *ChildProgress, now time.Time) (inboxFleetThread, Group) {
 	ds := th.derived()
 	grp := ds.group()
+	ages := computeBeadAges(th.Bead, now)
+	stage := ""
+	var childProg *ChildProgress
+	if prog != nil && prog.Total > 0 {
+		cp := *prog
+		childProg = &cp
+	} else if th.Bead.Status == StatusInProgress {
+		stage = lifecycleStage(th)
+	}
 	item := inboxFleetThread{
-		Bead:       th.Bead.ID,
-		Title:      th.Bead.Title,
-		Status:     th.Bead.Status,
-		Group:      sectionName(grp),
-		StateKind:  string(ds.Kind),
-		Waiting:    string(ds.Waiting),
-		Gate:       string(ds.Gate),
-		Level:      th.Level,
-		RollingOut: ds.RollingOut,
-		Stale:      ds.stale(now),
-		groupRank:  fleetGroupRank(grp),
+		Bead:          th.Bead.ID,
+		Title:         th.Bead.Title,
+		Priority:      th.Bead.Priority,
+		Status:        th.Bead.Status,
+		Group:         sectionName(grp),
+		StateKind:     string(ds.Kind),
+		Waiting:       string(ds.Waiting),
+		Gate:          string(ds.Gate),
+		Stage:         stage,
+		Age:           ages.Waiting,
+		OpenAge:       ages.Open,
+		UpdatedAt:     th.Bead.UpdatedAt,
+		Level:         th.Level,
+		RollingOut:    ds.RollingOut,
+		Stale:         ds.stale(now),
+		ChildProgress: childProg,
+		groupRank:     fleetGroupRank(grp),
 	}
 	if th.Agent != nil {
 		item.AgentKind = th.Agent.Kind
@@ -414,6 +480,102 @@ func buildInboxFleetThread(th Thread, now time.Time) (inboxFleetThread, Group) {
 		item.ReviewState = approval(th.PR)
 	}
 	return item, grp
+}
+
+func buildInboxInProgressItem(th Thread, prog *ChildProgress, now time.Time) inboxInProgressItem {
+	ds := th.derived()
+	grp := ds.group()
+	ages := computeBeadAges(th.Bead, now)
+	stage := ""
+	var childProg *ChildProgress
+	if prog != nil && prog.Total > 0 {
+		cp := *prog
+		childProg = &cp
+	} else {
+		stage = lifecycleStage(th)
+	}
+	item := inboxInProgressItem{
+		Bead:          th.Bead.ID,
+		Title:         th.Bead.Title,
+		Priority:      th.Bead.Priority,
+		Status:        th.Bead.Status,
+		Group:         sectionName(grp),
+		Stage:         stage,
+		Age:           ages.Waiting,
+		OpenAge:       ages.Open,
+		UpdatedAt:     th.Bead.UpdatedAt,
+		Level:         th.Level,
+		ChildProgress: childProg,
+		effectiveAt:   effectiveBeadTime(th.Bead),
+	}
+	if th.Agent != nil {
+		item.AgentKind = th.Agent.Kind
+		item.AgentStatus = th.Agent.Status
+	}
+	if th.PR != nil {
+		item.PRNumber = th.PR.Number
+		if isSafeHTTPURL(th.PR.URL) {
+			item.PRURL = th.PR.URL
+		}
+		item.Checks = checkSummary(th.Checks)
+		item.ReviewState = approval(th.PR)
+	}
+	return item
+}
+
+func sortInboxInProgress(items []inboxInProgressItem) {
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if pa, pb := normalizePriority(a.Priority), normalizePriority(b.Priority); pa != pb {
+			return pa < pb
+		}
+		if !a.effectiveAt.Equal(b.effectiveAt) {
+			if a.effectiveAt.IsZero() {
+				return false
+			}
+			if b.effectiveAt.IsZero() {
+				return true
+			}
+			return a.effectiveAt.After(b.effectiveAt)
+		}
+		return a.Bead < b.Bead
+	})
+}
+
+func buildInboxStaleTriageItems(items []StaleTriageItem) []inboxStaleTriageItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]inboxStaleTriageItem, 0, len(items))
+	for _, it := range items {
+		row := inboxStaleTriageItem{
+			Bead:      it.Bead.ID,
+			Title:     it.Bead.Title,
+			Priority:  it.Bead.Priority,
+			Status:    it.Bead.Status,
+			Group:     sectionName(it.Group),
+			Signal:    it.Signal,
+			Reason:    it.Reason,
+			Age:       it.Age,
+			OpenAge:   it.OpenAge,
+			AgeDays:   it.AgeDays,
+			UpdatedAt: it.UpdatedAt,
+			CreatedAt: it.CreatedAt,
+		}
+		if it.Thread.PR != nil {
+			row.PRNumber = it.Thread.PR.Number
+			if isSafeHTTPURL(it.Thread.PR.URL) {
+				row.PRURL = it.Thread.PR.URL
+			}
+		} else if len(it.Thread.Merged) > 0 {
+			row.PRNumber = it.Thread.Merged[0].Number
+			if isSafeHTTPURL(it.Thread.Merged[0].URL) {
+				row.PRURL = it.Thread.Merged[0].URL
+			}
+		}
+		out = append(out, row)
+	}
+	return out
 }
 
 func recordFleetCount(counts *inboxFleetCounts, grp Group) {
