@@ -717,27 +717,35 @@ func isTapV1Path(p string) bool {
 	return p == "/v1" || strings.HasPrefix(p, "/v1/")
 }
 
-// tapPathHasDirtySegments reports whether p would trigger net/http.ServeMux's
-// pre-handler 301 path-cleaning redirect (e.g. //evil.example, /inbox//x, or
-// /inbox/../desk), allowing s.handler() to fail closed after Tailnet auth.
-func tapPathHasDirtySegments(p string) bool {
+// tapCleanPath mirrors net/http.cleanPath for non-empty slash-rooted paths so
+// s.handler() can classify and intercept dirty paths before ServeMux emits an
+// unauthenticated 307 canonicalization redirect.
+func tapCleanPath(p string) string {
 	if p == "" || p[0] != '/' {
-		return true
-	}
-	if strings.Contains(p, "//") {
-		return true
+		return ""
 	}
 	np := path.Clean(p)
 	if p[len(p)-1] == '/' && np != "/" {
 		np += "/"
 	}
-	return np != p
+	return np
+}
+
+// tapPathHasDirtySegments reports whether escaped path p would trigger
+// net/http.ServeMux's pre-handler 307 path-cleaning redirect (e.g.
+// //evil.example, /inbox//x, /v1/../inbox, /v1/../desk, or /v1//evil.example).
+func tapPathHasDirtySegments(p string) bool {
+	if p == "" || p[0] != '/' || strings.Contains(p, "//") {
+		return true
+	}
+	return tapCleanPath(p) != p
 }
 
 func (s *tapServer) handler() http.Handler {
 	mux := http.NewServeMux()
 	// Every legacy route a browser may display denies framing
 	// (tapbrowserguard.go); /v1/* is the non-browser qmp/1 protocol.
+	mux.HandleFunc("/tap", tapDenyFraming(s.handleTap))
 	mux.HandleFunc("/tap/", tapDenyFraming(s.handleTap))
 	mux.HandleFunc("/tap-links", tapDenyFraming(s.handleTapLinks))
 	mux.HandleFunc("/tap-links/", tapDenyFraming(s.handleTapLinks))
@@ -787,7 +795,22 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/v1/", s.handleV1)
 	mux.HandleFunc("/", tapDenyFraming(s.handleRoot))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isTapV1Path(r.URL.Path) && tapPathHasDirtySegments(r.URL.Path) {
+		escaped := r.URL.EscapedPath()
+		if tapPathHasDirtySegments(escaped) {
+			if isTapV1Path(tapCleanPath(escaped)) {
+				ident, _, ok := s.requireV1Auth(w, r)
+				if !ok {
+					return
+				}
+				if host, isWorker := s.deskWorkerHost(ident); isWorker {
+					reason := fmt.Sprintf("device %s is worker host %q's tailnet node and is not allowed", sanitizeDesktopLine(ident.Device, 64), host)
+					s.journalRefusal("", reason)
+					writeTapV1QMPError(w, qmpErr(qmpNotAuthorized, nil, "%s", reason))
+					return
+				}
+				writeTapV1QMPError(w, qmpErr(qmpNotFound, nil, "endpoint not found"))
+				return
+			}
 			tapDenyFraming(func(w http.ResponseWriter, r *http.Request) {
 				if _, ok := s.requireDeskAuth(w, r, false); !ok {
 					return
@@ -941,8 +964,12 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 	// off-tailnet or self-host peer gets the same non-disclosing refusal
 	// whether the token is valid, forged or expired, and no bead from an
 	// unverified token reaches the response or the journal.
-	ident, ok := s.requireAuth(w, r, "", false)
+	ident, ok := s.requireDeskAuth(w, r, false)
 	if !ok {
+		return
+	}
+	if !strings.HasPrefix(r.URL.Path, "/tap/") {
+		s.refuse(w, http.StatusNotFound, "", "tap token is missing")
 		return
 	}
 	secret, err := s.currentTapSecret()

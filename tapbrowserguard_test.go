@@ -260,20 +260,22 @@ func TestTapBrowserGuardPlanApproval(t *testing.T) {
 		_, ok := liveApproval(events, now)
 		return ok
 	}
-	for name, h := range map[string]http.Header{
-		"cross-site": tapGuardHeaders("Origin", "http://other.example"),
-		"no origin":  tapGuardHeaders(),
-		"framed":     tapGuardHeaders("Origin", own, "Sec-Fetch-Dest", "iframe"),
-	} {
-		rec := tapGuardDo(s, http.MethodPost, own+"/inbox/plan/"+digest, form, h, tapPhoneAddr)
-		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "nothing was spent") {
-			t.Fatalf("%s POST = %d %q", name, rec.Code, rec.Body.String())
-		}
-		if approved() || *spent != 0 {
-			t.Fatalf("%s POST approved=%v spent=%d", name, approved(), *spent)
+	for _, prefix := range []string{"/desk", "/inbox"} {
+		for name, h := range map[string]http.Header{
+			"cross-site": tapGuardHeaders("Origin", "http://other.example"),
+			"no origin":  tapGuardHeaders(),
+			"framed":     tapGuardHeaders("Origin", own, "Sec-Fetch-Dest", "iframe"),
+		} {
+			rec := tapGuardDo(s, http.MethodPost, own+prefix+"/plan/"+digest, form, h, tapPhoneAddr)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "nothing was spent") {
+				t.Fatalf("%s POST %s/plan = %d %q", name, prefix, rec.Code, rec.Body.String())
+			}
+			if approved() || *spent != 0 {
+				t.Fatalf("%s POST %s/plan approved=%v spent=%d", name, prefix, approved(), *spent)
+			}
 		}
 	}
-	rec := tapGuardDo(s, http.MethodPost, own+"/inbox/plan/"+digest, form, tapGuardHeaders("Origin", own), tapPhoneAddr)
+	rec := tapGuardDo(s, http.MethodPost, own+"/desk/plan/"+digest, form, tapGuardHeaders("Origin", own), tapPhoneAddr)
 	if rec.Code != http.StatusOK || !approved() || *spent != 1 {
 		t.Fatalf("same-origin POST = %d %q, approved=%v spent=%d", rec.Code, rec.Body.String(), approved(), *spent)
 	}
@@ -333,24 +335,27 @@ func TestTapBrowserGuardProposalReview(t *testing.T) {
 		store, _, err := loadDistillStore()
 		return err == nil && len(store.Proposals) == 1 && store.Proposals[0].Status == distillStatusPending
 	}
-	for _, tc := range []struct {
-		name, want string
-		h          http.Header
-	}{
-		{"cross-site", "Sec-Fetch-Site is not same-origin", tapGuardHeaders("Origin", own, "Sec-Fetch-Site", "cross-site")},
-		{"foreign origin", "Origin is not this tap endpoint", tapGuardHeaders("Origin", "http://other.example")},
-		{"no origin", "no Origin header", tapGuardHeaders()},
-		{"framed", "framed request", tapGuardHeaders("Origin", own, "Sec-Fetch-Dest", "iframe")},
-	} {
-		rec := tapGuardDo(s, http.MethodPost, path, form, tc.h, tapPhoneAddr)
-		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), tc.want) {
-			t.Fatalf("%s POST = %d %q", tc.name, rec.Code, rec.Body.String())
-		}
-		if !pending() || len(remembered) != 0 || *spent != 0 {
-			t.Fatalf("%s POST acted: pending=%v remembered=%q spent=%d", tc.name, pending(), remembered, *spent)
+	for _, prefix := range []string{"/desk", "/inbox"} {
+		target := own + prefix + "/distill/" + prop.ID + "/approve"
+		for _, tc := range []struct {
+			name, want string
+			h          http.Header
+		}{
+			{"cross-site", "Sec-Fetch-Site is not same-origin", tapGuardHeaders("Origin", own, "Sec-Fetch-Site", "cross-site")},
+			{"foreign origin", "Origin is not this tap endpoint", tapGuardHeaders("Origin", "http://other.example")},
+			{"no origin", "no Origin header", tapGuardHeaders()},
+			{"framed", "framed request", tapGuardHeaders("Origin", own, "Sec-Fetch-Dest", "iframe")},
+		} {
+			rec := tapGuardDo(s, http.MethodPost, target, form, tc.h, tapPhoneAddr)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), tc.want) {
+				t.Fatalf("%s POST %s = %d %q", tc.name, target, rec.Code, rec.Body.String())
+			}
+			if !pending() || len(remembered) != 0 || *spent != 0 {
+				t.Fatalf("%s POST %s acted: pending=%v remembered=%q spent=%d", tc.name, target, pending(), remembered, *spent)
+			}
 		}
 	}
-	rec := tapGuardDo(s, http.MethodPost, path, form, tapGuardHeaders("Origin", own, "Sec-Fetch-Site", "same-origin"), tapPhoneAddr)
+	rec := tapGuardDo(s, http.MethodPost, own+"/desk/distill/"+prop.ID+"/approve", form, tapGuardHeaders("Origin", own, "Sec-Fetch-Site", "same-origin"), tapPhoneAddr)
 	if rec.Code != http.StatusOK || pending() || !slices.Equal(remembered, []string{"lesson-example"}) || *spent != 1 {
 		t.Fatalf("same-origin POST = %d %q, pending=%v remembered=%q spent=%d", rec.Code, rec.Body.String(), pending(), remembered, *spent)
 	}
