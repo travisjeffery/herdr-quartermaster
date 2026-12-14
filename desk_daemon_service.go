@@ -89,15 +89,20 @@ func systemdEscapeEnvLiteral(field, s string) (string, error) {
 	return systemdQuoteStrict(strings.ReplaceAll(s, "%", "%%")), nil
 }
 
-// systemdEscapeExecArg escapes a single ExecStart= argument for systemd so
-// specifiers (%), environment variables ($), and whitespace/quotes are literal.
-func systemdEscapeExecArg(field, s string) (string, error) {
-	if err := validateServiceLiteral(field, s); err != nil {
+// systemdEscapeExecPath escapes the executable path of an ExecStart= line for
+// systemd. systemd expands specifiers (%) on the executable path but does NOT
+// perform environment-variable substitution or $$ unescaping on command->path;
+// when the path contains '$', prefixing ':' disables env-var substitution on
+// the command line so argv[0] stays literal too.
+func systemdEscapeExecPath(field, s string) (string, error) {
+	escaped, err := systemdEscapeEnvLiteral(field, s)
+	if err != nil {
 		return "", err
 	}
-	escaped := strings.ReplaceAll(s, "%", "%%")
-	escaped = strings.ReplaceAll(escaped, "$", "$$")
-	return systemdQuoteStrict(escaped), nil
+	if strings.ContainsRune(s, '$') {
+		return ":" + escaped, nil
+	}
+	return escaped, nil
 }
 
 // validateDeskDaemonInstallConfig checks the exact config preconditions that
@@ -133,12 +138,18 @@ func deskDaemonExcludedShimDirs(p platformEnv) []string {
 			}
 		}
 	}
-	if stateEnv := strings.TrimSpace(p.getenv("QUARTERMASTER_STATE_DIR")); stateEnv != "" {
-		add(stateEnv)
+	var stateBase string
+	for _, k := range envNames("STATE_DIR") {
+		if v := strings.TrimSpace(p.getenv(k)); v != "" {
+			stateBase = v
+			break
+		}
+	}
+	if stateBase != "" {
+		add(stateBase)
 	} else if home, err := p.homeDir(); err == nil && home != "" {
 		add(filepath.Join(home, ".local", "state", toolName))
 	}
-	add(stateDir())
 	return dedupe(dirs)
 }
 
@@ -251,7 +262,7 @@ func deskDaemonDropIn(p platformEnv, cfg Config, qmBin string, searchPath []stri
 	}
 	fmt.Fprintf(&s, "Environment=%s\n", pathVal)
 
-	execBin, err := systemdEscapeExecArg("quartermaster binary", qmBin)
+	execBin, err := systemdEscapeExecPath("quartermaster binary", qmBin)
 	if err != nil {
 		return "", err
 	}
@@ -407,6 +418,9 @@ func deskDaemonInstallOn(p platformEnv, cfg Config, dir string, lookPath func(st
 		reloaded := false
 		for _, a := range ctlArgs {
 			if err := serviceCtl(a...); err != nil {
+				if len(a) > 0 && a[0] == "enable" && !unitBackup.existed {
+					_ = serviceCtl("disable", deskDaemonService)
+				}
 				rollbackFiles()
 				if reloaded {
 					_ = serviceCtl("daemon-reload")

@@ -172,7 +172,7 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 
 		wantExec := []string{
 			"",
-			`"/home/user 100%%/$$dir/.local/bin/quartermaster" desk daemon serve-desk`,
+			`:"/home/user 100%%/$dir/.local/bin/quartermaster" desk daemon serve-desk`,
 		}
 		if !slices.Equal(svc["ExecStart"], wantExec) {
 			t.Errorf("ExecStart =\n  %q\nwant:\n  %q", svc["ExecStart"], wantExec)
@@ -197,6 +197,9 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 		}
 		if !slices.Equal(parsed["Service"]["Environment"], []string{"PATH=/home/me/.local/bin:/usr/bin"}) {
 			t.Errorf("Environment = %q", parsed["Service"]["Environment"])
+		}
+		if !slices.Equal(parsed["Service"]["ExecStart"], []string{"", "/home/me/.local/bin/quartermaster desk daemon serve-desk"}) {
+			t.Errorf("ExecStart = %q", parsed["Service"]["ExecStart"])
 		}
 	})
 
@@ -277,6 +280,16 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// Inject a separate process-level QUARTERMASTER_STATE_DIR whose shims dir
+		// holds a non-shim tool binary; deskDaemonSearchPathOn must resolve state
+		// strictly from platformEnv p and remain hermetic.
+		otherState := filepath.Join(tmp, "other-proc-state")
+		otherBinDir := filepath.Join(otherState, "shims")
+		if err := os.MkdirAll(otherBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("QUARTERMASTER_STATE_DIR", otherState)
+
 		p := platformEnv{
 			goos:    "linux",
 			homeDir: func() (string, error) { return tmp, nil },
@@ -284,7 +297,7 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 		}
 		lookPath := fakeLookPath(map[string]string{
 			"pi":    "/opt/pi/bin/pi",
-			"node":  "/opt/node/bin/node",
+			"node":  filepath.Join(otherBinDir, "node"),
 			"bd":    filepath.Join(qmBDShims, "bd"),
 			"gh":    fakeGHShim,
 			"herdr": filepath.Join(qmShims, "herdr"),
@@ -295,7 +308,7 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 			filepath.Join(tmp, ".local", "bin"),
 			miseDir,
 			"/opt/pi/bin",
-			"/opt/node/bin",
+			otherBinDir,
 			"/usr/local/bin",
 			"/usr/bin",
 			"/bin",
@@ -604,7 +617,8 @@ func TestDeskDaemonInstallUninstallLinux(t *testing.T) {
 			t.Errorf("fresh install rollback left files after daemon-reload error: %v (%v)", entries, err)
 		}
 
-		// Fail on enable --now: files removed AND best-effort daemon-reload cleanup runs.
+		// Fail on enable --now: disables any newly created enablement symlink,
+		// removes newly written files, and runs best-effort daemon-reload cleanup.
 		calls = nil
 		_, err = deskDaemonInstallOn(p, deskDaemonTestConfig(), unitDir, lookPath, func(args ...string) error {
 			calls = append(calls, slices.Clone(args))
@@ -619,6 +633,7 @@ func TestDeskDaemonInstallUninstallLinux(t *testing.T) {
 		wantCalls := [][]string{
 			{"daemon-reload"},
 			{"enable", "--now", deskDaemonService},
+			{"disable", deskDaemonService},
 			{"daemon-reload"},
 		}
 		if !slices.EqualFunc(calls, wantCalls, slices.Equal) {
@@ -645,7 +660,9 @@ func TestDeskDaemonInstallUninstallLinux(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		var calls [][]string
 		_, err := deskDaemonInstallOn(p, deskDaemonTestConfig(), unitDir, lookPath, func(args ...string) error {
+			calls = append(calls, slices.Clone(args))
 			if len(args) > 0 && args[0] == "enable" {
 				return errors.New("enable failed on refresh")
 			}
@@ -653,6 +670,15 @@ func TestDeskDaemonInstallUninstallLinux(t *testing.T) {
 		}, false)
 		if err == nil || !strings.Contains(err.Error(), "enable failed on refresh") {
 			t.Fatalf("expected refresh error, got %v", err)
+		}
+		// Refresh rollback must NOT disable the pre-existing unit.
+		wantCalls := [][]string{
+			{"daemon-reload"},
+			{"enable", "--now", deskDaemonService},
+			{"daemon-reload"},
+		}
+		if !slices.EqualFunc(calls, wantCalls, slices.Equal) {
+			t.Errorf("refresh rollback calls = %v, want %v", calls, wantCalls)
 		}
 		gotUnit, err := os.ReadFile(unitPath)
 		if err != nil || !bytes.Equal(gotUnit, priorUnit) {
