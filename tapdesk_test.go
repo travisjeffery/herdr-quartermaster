@@ -772,6 +772,10 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		`data-tab-target="fleet"`,
 		`data-layout-mode="split"`,
 		`id="desk-panel"`,
+		`id="desk-format-md-btn"`,
+		`id="desk-format-raw-btn"`,
+		`data-desk-format="markdown"`,
+		`data-desk-format="raw"`,
 		`id="desk-rotate-btn"`,
 		`id="desk-composer"`,
 		`id="desk-input"`,
@@ -785,6 +789,8 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		"PR #77",
 		"Externally blocked task",
 		"qm_desk_draft_v1",
+		"qm_desk_markdown_v1",
+		"qmDeskMarkdown",
 		"Last-Event-ID",
 		"reset_required",
 		"/inbox/desk/messages",
@@ -810,7 +816,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const deskJS = fs.readFileSync(process.argv[2], 'utf8');
+const markdownJS = fs.readFileSync(process.argv[2], 'utf8');
+const deskJS = fs.readFileSync(process.argv[3], 'utf8');
+
+class MockText {
+  constructor(text) {
+    this.nodeType = 3;
+    this.tagName = '#TEXT';
+    this.textContent = String(text);
+    this.children = [];
+    this.attrs = {};
+  }
+}
 
 class MockClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
@@ -876,6 +893,18 @@ function dumpText(node) {
   return [node.textContent, ...node.children.map(dumpText)].filter(Boolean).join('\n');
 }
 
+function findByTag(node, tag, out = []) {
+  if (node.tagName === tag.toUpperCase()) out.push(node);
+  for (const c of node.children || []) findByTag(c, tag, out);
+  return out;
+}
+
+function findByClass(node, cls, out = []) {
+  if (node.classList?.contains(cls)) out.push(node);
+  for (const c of node.children || []) findByClass(c, cls, out);
+  return out;
+}
+
 function makePushStream() {
   const queue = [];
   let waiter = null;
@@ -922,6 +951,8 @@ make('span', 'qm-desk-pill-state');
 make('div', 'desk-panel');
 const statusTag = make('span', 'desk-status-tag');
 const sessionTag = make('span', 'desk-session-tag');
+const formatMdBtn = make('button', 'desk-format-md-btn');
+const formatRawBtn = make('button', 'desk-format-raw-btn');
 const rotateBtn = make('button', 'desk-rotate-btn');
 make('button', 'desk-reconnect-btn');
 make('div', 'desk-banners');
@@ -1007,6 +1038,7 @@ const document = {
   getElementById: (id) => byId.get(id) || null,
   querySelectorAll: (sel) => (sel === '[data-desk-ack]' ? [sidebarAckBtn] : []),
   createElement: (tag) => new MockEl(tag),
+  createTextNode: (text) => new MockText(text),
   addEventListener: () => {},
 };
 const windowObj = {
@@ -1028,10 +1060,16 @@ const ctx = vm.createContext({
   clearTimeout,
   setInterval: () => 1,
   clearInterval: () => {},
-  Date, Math, JSON, Number, String, Array, Object, Boolean, Uint8Array, RegExp, encodeURIComponent,
+  Date, Math, JSON, Number, String, Array, Object, Boolean, Uint8Array, RegExp, URL, parseInt, encodeURIComponent,
 });
+vm.runInContext(markdownJS, ctx);
 vm.runInContext(deskJS, ctx);
 await flush();
+
+// --- Assert Markdown toggle defaults ON ---
+assert.equal(formatMdBtn.getAttribute('aria-pressed'), 'true', 'Markdown toggle must default ON');
+assert.equal(formatRawBtn.getAttribute('aria-pressed'), 'false', 'Raw button must default off');
+assert.equal(timeline.getAttribute('data-format-mode'), 'markdown', 'timeline format mode must default to markdown');
 
 // --- Assert Finding 2 (applySnapshot authority) + prototype-safe map keys ---
 assert.equal(input.value, 'keep my draft', 'draft must survive snapshot load');
@@ -1124,15 +1162,171 @@ await flush();
 assert.equal(sidebarAckBtn.textContent, 'Acked', 'cross-device desk_ack updates sidebar Ack button');
 assert.equal(sidebarAckBtn.disabled, true);
 
+// --- Assert Markdown rendering, XSS rejection, and Raw toggle state preservation ---
+input.value = 'unsent draft stays intact';
+input.dispatch('input');
+const mdTurnStart = '## Report\n\nCheck **bold**, \x60inline_code\x60, foo_bar_baz, [Docs](https://example.com/docs), [Bad](javascript:alert(1)), <script>alert(1)</script>\n\n\x60\x60\x60go\nfmt.Println("hi")';
+liveStream.push(sseFrame({ seq: 22, stream_id: 'dstream-1', kind: 'turn_start', turn_id: 't-md', input_id: 'inp-md' }));
+liveStream.push(sseFrame({ seq: 23, stream_id: 'dstream-1', kind: 'assistant_thinking_delta', turn_id: 't-md', delta: 'inspecting markdown toggle' }));
+liveStream.push(sseFrame({ seq: 24, stream_id: 'dstream-1', kind: 'assistant_text_delta', turn_id: 't-md', delta: mdTurnStart }));
+await flush();
+
+const thinkingNodes = findByTag(timeline, 'details');
+assert.equal(thinkingNodes.length, 1, 'thinking disclosure rendered');
+thinkingNodes[0].open = true;
+thinkingNodes[0].dispatch('toggle');
+
+timeline.scrollTop = 180;
+timeline.dispatch('scroll');
+
+const mdBubblesBefore = findByClass(timeline, 'md-body');
+const mdBubble = mdBubblesBefore[mdBubblesBefore.length - 1];
+assert.ok(mdBubble, 'assistant text rendered with md-body in Markdown mode');
+assert.equal(findByTag(mdBubble, 'h2').length, 1, 'heading rendered');
+assert.equal(findByTag(mdBubble, 'strong').length, 1, 'bold rendered');
+assert.equal(findByTag(mdBubble, 'em').length, 0, 'foo_bar_baz must not trigger italics');
+assert.equal(findByTag(mdBubble, 'pre').length, 1, 'streaming unclosed code fence rendered safely');
+assert.equal(findByTag(mdBubble, 'script').length, 0, 'raw <script> must never become a script element');
+const mdLinks = findByTag(mdBubble, 'a');
+assert.equal(mdLinks.length, 1, 'only safe http/https link rendered');
+assert.equal(mdLinks[0].getAttribute('href'), 'https://example.com/docs');
+assert.equal(mdLinks[0].getAttribute('target'), '_blank');
+assert.equal(mdLinks[0].getAttribute('rel'), 'noopener noreferrer');
+assert.ok(dumpText(mdBubble).includes('<script>alert(1)</script>'), 'XSS tag preserved as escaped text');
+assert.ok(dumpText(mdBubble).includes('[Bad](javascript:alert(1))'), 'rejected link rendered as plain text');
+
+// Toggle to Raw: immediate re-render preserving draft, thinking open state, and scrollTop.
+formatRawBtn.dispatch('click');
+assert.equal(localStorage.getItem('qm_desk_markdown_v1'), 'raw', 'Raw preference persisted');
+assert.equal(formatMdBtn.getAttribute('aria-pressed'), 'false');
+assert.equal(formatRawBtn.getAttribute('aria-pressed'), 'true');
+assert.equal(timeline.getAttribute('data-format-mode'), 'raw');
+assert.equal(input.value, 'unsent draft stays intact', 'draft preserved across Markdown->Raw toggle');
+assert.equal(findByTag(timeline, 'details')[0].open, true, 'thinking <details> open state preserved across toggle');
+assert.equal(timeline.scrollTop, 180, 'scrollTop preserved across toggle');
+assert.equal(findByClass(timeline, 'md-body').length, 0, 'no md-body bubbles remain in Raw mode');
+const rawBubbles = findByClass(timeline, 'msg-raw');
+const activeRawBubble = rawBubbles[rawBubbles.length - 1];
+assert.ok(activeRawBubble.textContent.includes('## Report') && activeRawBubble.textContent.includes('**bold**'), 'Raw mode shows unformatted markdown text');
+assert.equal(activeRawBubble.children.length, 0, 'Raw mode renders strictly plain text');
+
+// New streaming delta while in Raw mode respects Raw mode and keeps thinking open.
+liveStream.push(sseFrame({ seq: 25, stream_id: 'dstream-1', kind: 'assistant_text_delta', turn_id: 't-md', delta: '\n\x60\x60\x60\n\n- done' }));
+await flush();
+assert.equal(findByClass(timeline, 'md-body').length, 0, 'streaming delta in Raw mode must stay Raw');
+assert.equal(findByTag(timeline, 'details')[0].open, true, 'thinking <details> open state survives streaming delta');
+assert.ok(dumpText(timeline).includes('- done'), 'new streaming delta rendered in Raw mode');
+
+// Toggle back to Markdown: immediate re-render of closed fence + list preserving state.
+formatMdBtn.dispatch('click');
+assert.equal(localStorage.getItem('qm_desk_markdown_v1'), 'markdown', 'Markdown preference persisted');
+assert.equal(formatMdBtn.getAttribute('aria-pressed'), 'true');
+assert.equal(formatRawBtn.getAttribute('aria-pressed'), 'false');
+assert.equal(timeline.getAttribute('data-format-mode'), 'markdown');
+assert.equal(input.value, 'unsent draft stays intact', 'draft preserved across Raw->Markdown toggle');
+assert.equal(findByTag(timeline, 'details')[0].open, true, 'thinking <details> open state preserved across Raw->Markdown toggle');
+assert.equal(timeline.scrollTop, 180, 'scrollTop preserved across Raw->Markdown toggle');
+const mdBubblesAfter = findByClass(timeline, 'md-body');
+const finalMdBubble = mdBubblesAfter[mdBubblesAfter.length - 1];
+assert.equal(findByTag(finalMdBubble, 'ul').length, 1, 'streamed list rendered after switching back to Markdown');
+assert.equal(findByClass(finalMdBubble, 'md-code-streaming').length, 0, 'closed fence clears streaming class');
+assert.equal(findByTag(finalMdBubble, 'script').length, 0, 'still zero script elements after toggle');
+
+// If toggling format shrinks the timeline during bubble re-render so no overflow remains, jumpBtn must hide.
+timeline.scrollTop = 180;
+timeline.dispatch('scroll');
+assert.equal(jumpBtn.classList.contains('hidden'), false, 'jumpBtn visible while scrolled up with overflow');
+const origRemove = finalMdBubble.removeChild.bind(finalMdBubble);
+finalMdBubble.removeChild = (child) => {
+  timeline.scrollHeight = 250;
+  return origRemove(child);
+};
+formatRawBtn.dispatch('click');
+assert.equal(timeline.scrollTop, 0, 'scrollTop clamps to 0 when timeline fits without overflow');
+assert.equal(jumpBtn.classList.contains('hidden'), true, 'jumpBtn must hide when toggled timeline fits without overflow');
+timeline.scrollHeight = 1000;
+formatMdBtn.dispatch('click');
+
 liveStream.close();
+
+// --- Assert persisted Raw preference & storage-failure safety on fresh boot ---
+const runBootCheck = async (storageImpl, wantMode) => {
+  const bootIds = new Map();
+  const bMake = (tag, id) => { const e = new MockEl(tag, id); bootIds.set(id, e); return e; };
+  bMake('main', 'qm-shell');
+  bMake('div', 'desk-panel');
+  const bMdBtn = bMake('button', 'desk-format-md-btn');
+  const bRawBtn = bMake('button', 'desk-format-raw-btn');
+  const bTimeline = bMake('div', 'desk-timeline');
+  const bDoc = {
+    visibilityState: 'visible',
+    activeElement: null,
+    body: new MockEl('body'),
+    getElementById: (id) => bootIds.get(id) || null,
+    querySelectorAll: () => [],
+    createElement: (tag) => new MockEl(tag),
+    createTextNode: (text) => new MockText(text),
+    addEventListener: () => {},
+  };
+  const bWin = {
+    localStorage: storageImpl,
+    sessionStorage: storageImpl,
+    crypto: globalThis.crypto,
+    location: { hash: '', reload() {} },
+    addEventListener: () => {},
+  };
+  const bCtx = vm.createContext({
+    window: bWin,
+    document: bDoc,
+    navigator: {},
+    fetch: async () => ({ status: 200, ok: true, async text() { return JSON.stringify({ ok: true, snapshot: { status: { alive: false, phase: 'none' }, events: [{ seq: 1, kind: 'assistant_message', turn_id: 't-1', text: '**hello**' }] } }); } }),
+    AbortController, TextDecoder,
+    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    Date, Math, JSON, Number, String, Array, Object, Boolean, Uint8Array, RegExp, URL, parseInt, encodeURIComponent,
+  });
+  vm.runInContext(markdownJS, bCtx);
+  vm.runInContext(deskJS, bCtx);
+  await flush();
+  assert.equal(bTimeline.getAttribute('data-format-mode'), wantMode);
+  assert.equal(bMdBtn.getAttribute('aria-pressed'), wantMode === 'markdown' ? 'true' : 'false');
+  assert.equal(bRawBtn.getAttribute('aria-pressed'), wantMode === 'raw' ? 'true' : 'false');
+  bRawBtn.dispatch('click');
+  assert.equal(bTimeline.getAttribute('data-format-mode'), 'raw');
+  bMdBtn.dispatch('click');
+  assert.equal(bTimeline.getAttribute('data-format-mode'), 'markdown');
+};
+
+const rawSavedStorage = new MockStorage();
+rawSavedStorage.setItem('qm_desk_markdown_v1', 'raw');
+await runBootCheck(rawSavedStorage, 'raw');
+
+const throwingStorage = {
+  getItem() { throw new Error('storage disabled'); },
+  setItem() { throw new Error('storage disabled'); },
+  removeItem() { throw new Error('storage disabled'); },
+};
+await runBootCheck(throwingStorage, 'markdown');
+
 process.exit(0);
 `
 	if err := os.WriteFile(scriptPath, []byte(harness), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(nodeBin, scriptPath, filepath.Join("web", "inbox", "desk.js"))
+	cmd := exec.Command(nodeBin, scriptPath, filepath.Join("web", "inbox", "markdown.js"), filepath.Join("web", "inbox", "desk.js"))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("desk.js runtime harness failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTapDeskMarkdownUnitSuite(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "markdown_test.mjs"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web/inbox/markdown_test.mjs failed: %v\n%s", err, string(out))
 	}
 }

@@ -18,6 +18,9 @@ import (
 //go:embed web/inbox/inbox.css
 var tapInboxEmbeddedCSS string
 
+//go:embed web/inbox/markdown.js
+var tapInboxEmbeddedMarkdownJS string
+
 //go:embed web/inbox/desk.js
 var tapInboxEmbeddedJS string
 
@@ -49,7 +52,7 @@ func tapInboxInlineCSS() template.CSS {
 }
 
 func tapInboxInlineJS() template.JS {
-	return template.JS(tapInboxEmbeddedJS)
+	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedJS)
 }
 
 func (s *tapServer) handleInboxManifest(w http.ResponseWriter, r *http.Request) {
