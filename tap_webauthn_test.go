@@ -625,14 +625,21 @@ func TestWebAuthnSessionLifecycleLockExpiryRevocationAndSSE(t *testing.T) {
 	id1 := enrollPasskeyViaHTTP(t, s, va1, "Bitwarden")
 	id2 := enrollPasskeyViaHTTP(t, s, va2, "BackupKey")
 
-	// Unauthenticated self-host GET /desk returns 401 Passkey Unlock screen with nonce CSP & zero desk data.
-	unauthDesk := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk", nil, nil, testWebAuthnSelfAddr)
-	if unauthDesk.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated GET /desk = %d, want 401", unauthDesk.Code)
-	}
-	assertStrictHTMLNonceCSP(t, "401 Unlock /desk", unauthDesk)
-	if !strings.Contains(unauthDesk.Body.String(), "Unlock with Passkey") || strings.Contains(unauthDesk.Body.String(), "desk-timeline") {
-		t.Fatalf("unlock screen unexpected content")
+	// Unauthenticated self-host GET on every HTML entry route (/desk, /desk/, /, /inbox, /inbox/)
+	// returns 401 Passkey Unlock screen with HTTP Content-Security-Policy: frame-ancestors 'none'
+	// (never script-src/style-src 'none' from tapDeskSecurityHeaders) + strict nonce meta CSP.
+	for _, p := range []string{"/desk", "/desk/", "/", "/inbox", "/inbox/"} {
+		unauthDesk := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+p, nil, nil, testWebAuthnSelfAddr)
+		if unauthDesk.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated GET %s = %d, want 401", p, unauthDesk.Code)
+		}
+		assertStrictHTMLNonceCSP(t, "401 Unlock "+p, unauthDesk)
+		if strings.Contains(unauthDesk.Header().Get("Content-Security-Policy"), "script-src 'none'") {
+			t.Fatalf("GET %s unlock page inherited blocking script-src 'none' HTTP CSP: %q", p, unauthDesk.Header().Get("Content-Security-Policy"))
+		}
+		if !strings.Contains(unauthDesk.Body.String(), "Unlock with Passkey") || strings.Contains(unauthDesk.Body.String(), "desk-timeline") {
+			t.Fatalf("GET %s unlock screen unexpected content", p)
+		}
 	}
 	// Unauthenticated JSON endpoints return 401 with auth_required=true.
 	unauthJSON := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk.json", nil, nil, testWebAuthnSelfAddr)
@@ -1384,4 +1391,154 @@ func TestWebAuthnLiveSSERevocationAndCrossSessionPurposeWall(t *testing.T) {
 			t.Fatalf("legitimate approval after rejections = %d answered=%v, want 200 answered (body=%s)", recOK.Code, f.answered(), recOK.Body.String())
 		}
 	})
+}
+
+func TestTapPasskeyCLIDispatchThroughMainRun(t *testing.T) {
+	// Exercise the real top-level main.go run() entrypoint to verify case "tap"
+	// dispatches before main.go's global FlagSet so --label, --ttl, --all, --json,
+	// and leading-hyphen base64url passkey IDs all work cleanly.
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "config")
+	stateDir := filepath.Join(dir, "state")
+	repoDir := filepath.Join(dir, "repo")
+	for _, d := range []string{cfgDir, stateDir, repoDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg := func(extraTap string) {
+		t.Helper()
+		content := "repo = " + jsonString(repoDir) + "\n\n[tap]\nenabled = true\ntls = true\nself_host_webauthn = true\n" + extraTap
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg("")
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	t.Setenv(layerEnv, "")
+	t.Setenv(layerEnvLegacy, "")
+
+	origTTY := tapPasskeyIsTTY
+	origDomains := tapOwnCertDomains
+	origIP := tapOwnIP
+	t.Cleanup(func() {
+		tapPasskeyIsTTY = origTTY
+		tapOwnCertDomains = origDomains
+		tapOwnIP = origIP
+	})
+	tapOwnIP = func() (string, error) { return testWebAuthnSelfIP, nil }
+	tapOwnCertDomains = func() ([]string, error) { return []string{tapTestDNSName}, nil }
+
+	// Seed two active passkeys, one with a leading '-' base64url credential ID, plus one revoked.
+	va1 := newVirtualAuthenticator(t, coseAlgES256)
+	va2 := newVirtualAuthenticator(t, coseAlgEdDSA)
+	now := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+	hyphenID := base64.RawURLEncoding.EncodeToString([]byte{0xf8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb})
+	if !strings.HasPrefix(hyphenID, "-") {
+		t.Fatalf("expected leading '-' in test credential ID, got %q", hyphenID)
+	}
+	otherID := base64.RawURLEncoding.EncodeToString([]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc})
+	for _, pk := range []tapPasskey{
+		{ID: hyphenID, Label: "LeadingDashKey", Algorithm: "ES256", COSEAlg: coseAlgES256, COSEPublicKey: base64.RawURLEncoding.EncodeToString(va1.cosePub), CreatedAt: now},
+		{ID: otherID, Label: "NormalKey", Algorithm: "EdDSA", COSEAlg: coseAlgEdDSA, COSEPublicKey: base64.RawURLEncoding.EncodeToString(va2.cosePub), CreatedAt: now},
+	} {
+		if err := addTapPasskey(pk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := revokeTapPasskey(otherID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. `quartermaster tap passkey list --all --json` emits valid JSON with both active and revoked keys.
+	out := captureStdout(t, func() {
+		if err := run([]string{"tap", "passkey", "list", "--all", "--json"}); err != nil {
+			t.Fatalf("run(tap passkey list --all --json): %v", err)
+		}
+	})
+	var listed []tapPasskey
+	if err := json.Unmarshal([]byte(out), &listed); err != nil {
+		t.Fatalf("list --all --json did not emit valid JSON: %v\nraw=%q", err, out)
+	}
+	if len(listed) != 2 {
+		t.Fatalf("list --all --json returned %d keys, want 2", len(listed))
+	}
+
+	// 2. `quartermaster tap passkey enroll --label Bitwarden --ttl 5m` reaches enroll handler
+	//    without main.go rejecting --label/--ttl, and validates TTY + auto-resolved RP ID.
+	tapPasskeyIsTTY = func(io.Reader) bool { return false }
+	err := run([]string{"tap", "passkey", "enroll", "--label", "Bitwarden", "--ttl", "5m"})
+	if err == nil || !strings.Contains(err.Error(), "interactive operator terminal") {
+		t.Fatalf("enroll non-TTY via run() = %v, want interactive TTY error (not flag error)", err)
+	}
+
+	// Auto-resolved tls_domain with mismatched self_host_webauthn_rp_id fails BEFORE opening a ceremony.
+	writeCfg("self_host_webauthn_rp_id = \"unrelated.example.net\"\n")
+	tapPasskeyIsTTY = func(io.Reader) bool { return true }
+	err = run([]string{"tap", "passkey", "enroll", "--label", "Bitwarden", "--ttl", "5m"})
+	if err == nil || !strings.Contains(err.Error(), "not a valid domain suffix") {
+		t.Fatalf("enroll mismatched RP ID via run() = %v, want domain suffix error", err)
+	}
+	if _, statErr := os.Stat(tapEnrollCeremonyPath()); !os.IsNotExist(statErr) {
+		t.Fatalf("enroll with invalid RP ID should not create ceremony file, statErr=%v", statErr)
+	}
+	writeCfg("")
+
+	// 3. Layer-2 fence still blocks enroll and revoke through run().
+	t.Setenv(layerEnv, layerExec)
+	if err := run([]string{"tap", "passkey", "enroll", "--label", "Agent"}); err == nil || !strings.Contains(err.Error(), "operator") {
+		t.Fatalf("Layer-2 enroll = %v, want operator fence error", err)
+	}
+	if err := run([]string{"tap", "passkey", "revoke", hyphenID}); err == nil || !strings.Contains(err.Error(), "operator") {
+		t.Fatalf("Layer-2 revoke = %v, want operator fence error", err)
+	}
+	t.Setenv(layerEnv, "")
+
+	// 4. `quartermaster tap passkey revoke -hyphenCredID_...` succeeds cleanly through run()
+	//    even though the base64url credential ID begins with '-'.
+	withStdin := func(input string, fn func()) {
+		t.Helper()
+		r, w, perr := os.Pipe()
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		_, _ = io.WriteString(w, input)
+		_ = w.Close()
+		orig := os.Stdin
+		os.Stdin = r
+		defer func() {
+			os.Stdin = orig
+			_ = r.Close()
+		}()
+		fn()
+	}
+	tapPasskeyIsTTY = func(io.Reader) bool { return true }
+	revOut := captureStdout(t, func() {
+		withStdin("yes\n", func() {
+			if err := run([]string{"tap", "passkey", "revoke", hyphenID[:10]}); err != nil {
+				t.Fatalf("run(tap passkey revoke %s): %v", hyphenID[:10], err)
+			}
+		})
+	})
+	if !strings.Contains(revOut, "Revoked passkey") {
+		t.Fatalf("revoke stdout = %q, want confirmation", revOut)
+	}
+	active, _, err := loadActiveTapPasskeys()
+	if err != nil || len(active) != 0 {
+		t.Fatalf("active passkeys after CLI revoke = %d, err=%v", len(active), err)
+	}
+
+	// Also verify `--` separator form works cleanly via run() and tapPasskeyRevokeCmd.
+	secondDashID := base64.RawURLEncoding.EncodeToString([]byte{0xf9, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05})
+	if !strings.HasPrefix(secondDashID, "-") {
+		t.Fatalf("expected leading '-' in second test credential ID, got %q", secondDashID)
+	}
+	if err := addTapPasskey(tapPasskey{ID: secondDashID, Label: "Dash2", Algorithm: "ES256", COSEAlg: coseAlgES256, COSEPublicKey: base64.RawURLEncoding.EncodeToString(va1.cosePub), CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	var dashOut bytes.Buffer
+	if err := tapPasskeyRevokeCmd(defaultConfig(), []string{"--", secondDashID[:10]}, strings.NewReader("yes\n"), &dashOut); err != nil {
+		t.Fatalf("revoke with -- separator: %v", err)
+	}
 }

@@ -395,6 +395,8 @@ func run(args []string) error {
 		return scheduleCmd(cfg, liveScheduleEnv(cfg, h.on(cfg.coordSocket())), rest, os.Stdout)
 	case "distill":
 		return distillCmd(cfg, liveDistillEnv(cfg), rest, os.Stdout)
+	case "tap":
+		return tapCmd(cfg, livePromptEnv(cfg, h.on(cfg.coordSocket())), rest)
 	case "coordinator":
 		if c, ok := lookupSubcommand(cmd, rest); ok { // cmdregistry.go
 			return runRegisteredCommand(cfg, h, cmd+" "+rest[0], c, rest[1:])
@@ -785,8 +787,6 @@ func run(args []string) error {
 			fmt.Println(msg)
 		}
 		return err
-	case "tap":
-		return tapCmd(cfg, livePromptEnv(cfg, h.on(cfg.coordSocket())), pos)
 	case "board":
 		return runBoardWithOpts(cfg, boardRunOpts{Queue: *queueFlag, Decision: *decisionFlag})
 	case "action":

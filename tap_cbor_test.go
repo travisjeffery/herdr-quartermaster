@@ -297,15 +297,94 @@ func TestCOSEPublicKeysAndSignatureVerification(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		withPriv := testCBOREncode(t, cborMap{
-			{Key: 1, Value: int(coseKtyOKP)},
-			{Key: 3, Value: int(coseAlgEdDSA)},
-			{Key: -1, Value: int(coseCrvEd25519)},
-			{Key: -2, Value: []byte(pub)},
-			{Key: -4, Value: make([]byte, 32)},
-		})
-		if _, _, err := parseCOSEPublicKey(withPriv); err == nil || !strings.Contains(err.Error(), "private parameter") {
-			t.Fatalf("expected private parameter refusal, got %v", err)
+		ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ecX := make([]byte, 32)
+		ecY := make([]byte, 32)
+		ecPriv.X.FillBytes(ecX)
+		ecPriv.Y.FillBytes(ecY)
+
+		rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rsaE := big.NewInt(int64(rsaPriv.PublicKey.E)).Bytes()
+
+		cases := []struct {
+			name string
+			m    cborMap
+		}{
+			{
+				name: "OKP-d(-4)",
+				m: cborMap{
+					{Key: 1, Value: int(coseKtyOKP)},
+					{Key: 3, Value: int(coseAlgEdDSA)},
+					{Key: -1, Value: int(coseCrvEd25519)},
+					{Key: -2, Value: []byte(pub)},
+					{Key: -4, Value: make([]byte, 32)},
+				},
+			},
+			{
+				name: "OKP-disallowed(-3)",
+				m: cborMap{
+					{Key: 1, Value: int(coseKtyOKP)},
+					{Key: 3, Value: int(coseAlgEdDSA)},
+					{Key: -1, Value: int(coseCrvEd25519)},
+					{Key: -2, Value: []byte(pub)},
+					{Key: -3, Value: make([]byte, 32)},
+				},
+			},
+			{
+				name: "EC2-d(-4)",
+				m: cborMap{
+					{Key: 1, Value: int(coseKtyEC2)},
+					{Key: 3, Value: int(coseAlgES256)},
+					{Key: -1, Value: int(coseCrvP256)},
+					{Key: -2, Value: ecX},
+					{Key: -3, Value: ecY},
+					{Key: -4, Value: make([]byte, 32)},
+				},
+			},
+			{
+				name: "RSA-private-exponent-d(-3)",
+				m: cborMap{
+					{Key: 1, Value: int(coseKtyRSA)},
+					{Key: 3, Value: int(coseAlgRS256)},
+					{Key: -1, Value: rsaPriv.PublicKey.N.Bytes()},
+					{Key: -2, Value: rsaE},
+					{Key: -3, Value: rsaPriv.D.Bytes()},
+				},
+			},
+			{
+				name: "RSA-CRT-prime-p(-4)",
+				m: cborMap{
+					{Key: 1, Value: int(coseKtyRSA)},
+					{Key: 3, Value: int(coseAlgRS256)},
+					{Key: -1, Value: rsaPriv.PublicKey.N.Bytes()},
+					{Key: -2, Value: rsaE},
+					{Key: -4, Value: rsaPriv.Primes[0].Bytes()},
+				},
+			},
+			{
+				name: "RSA-multiprime-r_i(-10)",
+				m: cborMap{
+					{Key: 1, Value: int(coseKtyRSA)},
+					{Key: 3, Value: int(coseAlgRS256)},
+					{Key: -1, Value: rsaPriv.PublicKey.N.Bytes()},
+					{Key: -2, Value: rsaE},
+					{Key: -10, Value: []byte{1, 2, 3}},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := testCBOREncode(t, tc.m)
+				if _, _, err := parseCOSEPublicKey(raw); err == nil || !strings.Contains(err.Error(), "private or disallowed parameter") {
+					t.Fatalf("%s: expected private/disallowed parameter refusal, got %v", tc.name, err)
+				}
+			})
 		}
 	})
 }

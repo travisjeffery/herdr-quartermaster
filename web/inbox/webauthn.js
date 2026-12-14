@@ -342,6 +342,9 @@
               form.appendChild(choiceInput);
             }
             choiceInput.value = submitter.value;
+          } else {
+            const staleChoice = form.querySelector('input[type="hidden"][name="choice"]');
+            if (staleChoice) staleChoice.remove();
           }
 
           setStatus(statusEl, 'Submitting passkey-signed approval…', false);

@@ -359,13 +359,28 @@ func coseAlgName(alg int64) string {
 	}
 }
 
-func coseRejectPrivateParams(m cborMap) error {
-	// Refuse COSE private-key labels (-4 = d, -5..-9 = RSA CRT primes/exponents)
-	// so private key material is never accepted or persisted.
-	for _, label := range []int64{-4, -5, -6, -7, -8, -9} {
-		if _, found := m.getInt(label); found {
-			return fmt.Errorf("cose: refusing key containing private parameter %d", label)
+func coseRejectPrivateParams(m cborMap, kty int64) error {
+	// Refuse any COSE private-key or unrecognized negative key-type parameter
+	// so private key material is never accepted or persisted in RawCBOR:
+	//   - EC2 (kty=2): public params -1 (crv), -2 (x), -3 (y) only (-4 d etc. refused).
+	//   - OKP (kty=1): public params -1 (crv), -2 (x) only (-3, -4 d etc. refused).
+	//   - RSA (kty=3): public params -1 (n), -2 (e) only (RFC 8230 -3 d and -4..-12 CRT refused).
+	for _, e := range m {
+		label, ok := cborAsInt64(e.Key)
+		if !ok || label >= 0 {
+			continue
 		}
+		switch kty {
+		case coseKtyEC2:
+			if label == -1 || label == -2 || label == -3 {
+				continue
+			}
+		case coseKtyOKP, coseKtyRSA:
+			if label == -1 || label == -2 {
+				continue
+			}
+		}
+		return fmt.Errorf("cose: refusing key containing private or disallowed parameter %d", label)
 	}
 	return nil
 }
@@ -445,15 +460,15 @@ func parseCOSEPublicKey(raw []byte) (parsedCOSEKey, int, error) {
 	if !ok {
 		return parsedCOSEKey{}, 0, errors.New("cose: public key must be a CBOR map")
 	}
-	if err := coseRejectPrivateParams(m); err != nil {
-		return parsedCOSEKey{}, 0, err
-	}
 	ktyVal, okKty := m.getInt(1)
 	kty, okKtyInt := cborAsInt64(ktyVal)
 	algVal, okAlg := m.getInt(3)
 	alg, okAlgInt := cborAsInt64(algVal)
 	if !okKty || !okKtyInt || !okAlg || !okAlgInt {
 		return parsedCOSEKey{}, 0, errors.New("cose: key missing kty (1) or alg (3)")
+	}
+	if err := coseRejectPrivateParams(m, kty); err != nil {
+		return parsedCOSEKey{}, 0, err
 	}
 	var pub crypto.PublicKey
 	switch alg {

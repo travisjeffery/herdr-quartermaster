@@ -1601,6 +1601,8 @@ func (s *tapServer) handleWebAuthnEnrollPage(w http.ResponseWriter, r *http.Requ
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", tapFrameAncestorsCSP)
+	w.Header().Set("X-Frame-Options", tapXFrameOptions)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 	w.WriteHeader(http.StatusOK)
@@ -1785,6 +1787,8 @@ func (s *tapServer) renderWebAuthnUnlockPage(w http.ResponseWriter, r *http.Requ
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", tapFrameAncestorsCSP)
+	w.Header().Set("X-Frame-Options", tapXFrameOptions)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 	w.WriteHeader(http.StatusUnauthorized)
@@ -1900,6 +1904,9 @@ func tapPasskeyEnrollCmd(cfg Config, args []string, stdin io.Reader, stdout, std
 	}
 	rpID := domain
 	if rawRP := normalizeTapHostname(cfg.Tap.SelfHostWebAuthnRPID); rawRP != "" {
+		if !webAuthnRPIDMatchesHost(rawRP, domain) {
+			return fmt.Errorf("tap webauthn: self_host_webauthn_rp_id %q is not a valid domain suffix for %q", rawRP, domain)
+		}
 		rpID = rawRP
 	}
 	effTTL := *ttl
@@ -1979,6 +1986,9 @@ func tapPasskeyEnrollCmd(cfg Config, args []string, stdin io.Reader, stdout, std
 func tapPasskeyRevokeCmd(cfg Config, args []string, stdin io.Reader, stdout io.Writer) error {
 	if layer2Caller(os.Getenv) {
 		return fmt.Errorf("%w: `quartermaster tap passkey revoke` is operator-only", errLayer2Operator)
+	}
+	if len(args) == 2 && args[0] == "--" {
+		args = args[1:]
 	}
 	if len(args) != 1 {
 		return errors.New("usage: quartermaster tap passkey revoke <id-or-prefix>")

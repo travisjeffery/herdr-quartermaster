@@ -570,7 +570,7 @@ devices = ["iphone181"]            # optional when self_host_webauthn = true; re
 tls = true
 self_host_webauthn = true
 # self_host_webauthn_rp_id = ""    # optional; defaults to the TLS hostname
-# self_host_webauthn_session_ttl = "8h"   # bounded between 5m and 24h
+# self_host_webauthn_session_ttl = "8h"   # bounded between 1m and 24h
 # self_host_webauthn_require_uv = false   # set true to require PIN/biometric User Verification (UV)
 ```
 

@@ -63,12 +63,12 @@ func tailscaleLocalAPIGetTimeout(ctx context.Context, path string, timeout time.
 		return nil, 0, false, nil
 	}
 	dialer := &net.Dialer{Timeout: 3 * time.Second}
-	var dialFailed bool
+	var dialFailed atomic.Bool
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			conn, err := dialer.DialContext(ctx, "unix", sock)
 			if err != nil {
-				dialFailed = true
+				dialFailed.Store(true)
 			}
 			return conn, err
 		},
@@ -81,7 +81,7 @@ func tailscaleLocalAPIGetTimeout(ctx context.Context, path string, timeout time.
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		if dialFailed {
+		if dialFailed.Load() {
 			return nil, 0, false, nil
 		}
 		return nil, 0, true, err
