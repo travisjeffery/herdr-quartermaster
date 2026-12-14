@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -323,46 +323,58 @@ test("bash guard blocks manifest tampering and blocks gh pr create / git push un
   }
 });
 
-test("session_compact skips bd prime for QUARTERMASTER_ROLE=autoresearch and preserves it for other roles", async () => {
+test("session_compact skips task prime for QUARTERMASTER_ROLE=autoresearch and uses quartermaster task prime for other roles", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "qm-ar-compact-"));
   const binDir = path.join(root, "bin");
   mkdirSync(binDir, { recursive: true });
+  const qmLog = path.join(root, "qm.log");
+  const qmPath = path.join(binDir, "quartermaster");
+  writeFileSync(qmPath, `#!/bin/sh\necho "$*" >> "${qmLog}"\necho "FAKE_TASK_PRIME_OUTPUT"\n`);
+  chmodSync(qmPath, 0o755);
   const bdLog = path.join(root, "bd.log");
   const bdPath = path.join(binDir, "bd");
-  writeFileSync(bdPath, `#!/bin/sh\necho "$*" >> "${bdLog}"\necho "FAKE_BD_PRIME_OUTPUT"\n`);
+  writeFileSync(bdPath, `#!/bin/sh\necho "$*" >> "${bdLog}"\necho "UNEXPECTED_BD_PRIME_OUTPUT"\nexit 1\n`);
   chmodSync(bdPath, 0o755);
 
   try {
     const { handlers, messages } = await loadQuartermasterExtension();
     const origPath = process.env.PATH || "";
 
-    // role:autoresearch skips bd prime completely.
+    // role:autoresearch skips task prime completely.
     await withEnv(
       {
         PATH: `${binDir}:${origPath}`,
+        QUARTERMASTER_BIN: "",
+        QUARTERMASTER_BEAD: "t-1",
         BEADS_ACTOR: "pi",
         QUARTERMASTER_ROLE: "autoresearch",
       },
       async () => {
         for (const h of handlers.session_compact || []) await h({}, { cwd: root });
-        assert.equal(messages.length, 0, "autoresearch must skip bd prime compaction injection");
+        assert.equal(messages.length, 0, "autoresearch must skip task prime compaction injection");
       },
     );
 
-    // Non-autoresearch role still injects bd prime.
+    // Non-autoresearch role injects quartermaster task prime even without BEADS_ACTOR.
     await withEnv(
       {
         PATH: `${binDir}:${origPath}`,
-        BEADS_ACTOR: "pi",
+        QUARTERMASTER_BIN: "",
+        QUARTERMASTER_BEAD: "t-1",
+        BEADS_ACTOR: "",
         QUARTERMASTER_ROLE: "implementer",
       },
       async () => {
         for (const h of handlers.session_compact || []) await h({}, { cwd: root });
-        assert.equal(messages.length, 1, "implementer must keep bd prime compaction injection");
-        assert.equal(messages[0].customType, "quartermaster.bd-prime");
-        assert.match(messages[0].content, /FAKE_BD_PRIME_OUTPUT/);
+        assert.equal(messages.length, 1, "implementer must keep task prime compaction injection");
+        assert.equal(messages[0].customType, "quartermaster.task-prime");
+        assert.match(messages[0].content, /FAKE_TASK_PRIME_OUTPUT/);
       },
     );
+
+    // Legacy bd must never be invoked by session_compact.
+    assert.equal(existsSync(bdLog), false, "session_compact must not invoke legacy bd");
+    assert.equal(readFileSync(qmLog, "utf8").trim(), "task prime");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

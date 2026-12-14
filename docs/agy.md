@@ -13,10 +13,10 @@ you ask for it. It is the way to run a worker on Google's Gemini models
 | Start | `herdr agent start --kind agy`; herdr detects agy itself, tracks its conversation id (`herdr:antigravity_cli`), and reports working, idle, done and blocked. |
 | Models | agy's own default, unless `[agents.agy] args` passes `--model <name>` (below). `agy models` lists the names your sign-in can run. |
 | Mode | Workers and the coordinator start with `--mode auto` unless `[agents.agy] args` says otherwise (below). |
-| Brief | Typed in with `herdr agent prompt`, as for Claude. A brand-new worktree opens on agy's folder-trust prompt (`↑/↓ Navigate · enter Confirm`); quartermaster queues the brief in the outbox and delivers it once trust is confirmed. agy has no SessionStart hook that loads `bd prime`; the brief already says to run it first. |
+| Brief | Typed in with `herdr agent prompt`, as for Claude. A brand-new worktree opens on agy's folder-trust prompt (`↑/↓ Navigate · enter Confirm`); quartermaster queues the brief in the outbox and delivers it once trust is confirmed. agy has no SessionStart hook that loads `quartermaster task prime`; the brief already says to run it first. |
 | Resume | `quartermaster resume` restarts agy with `--continue` in the bead's worktree: its most recent conversation there (same conversation id), as with Claude. A bead agy claimed resumes as agy. |
 | Board | `t` starts agy (the board's `a`, `g` and `y` were already taken). The detail pane and Herdr's sidebar show the kind as agy. |
-| Env | `BEADS_ACTOR=agy` and `BEADS_DIR` are exported in the pane before agy starts, as for every kind, so `bd` works from the worktree and claims are recorded as agy. |
+| Env | Worker actor identity (`BEADS_ACTOR=agy`) and store settings are exported in the pane before agy starts, as for every kind, so `quartermaster task` works from the worktree and claims are recorded as agy. |
 | Close verifier | Unchanged: `claude -p` (or `[verifier]`), whatever the worker's kind. |
 
 ## Interactive sessions only: the stdin caveat
@@ -35,8 +35,8 @@ the pane, only when the worker is at rest, as for Claude, Codex and Muse.
 
 Antigravity keeps its own auth, session and folder-trust state (on Linux
 under `~/.gemini/antigravity-cli`); quartermaster never reads or writes it,
-and exports nothing into agy's environment but the usual `BEADS_*` and what
-`[agents.agy] env` names. Sign in once, yourself, before dispatching:
+and exports nothing into agy's environment beyond the standard task-store/actor
+variables and what `[agents.agy] env` names. Sign in once, yourself, before dispatching:
 
 ```sh
 agy            # pick Google OAuth (or a Google Cloud project) and finish in the browser
@@ -94,8 +94,8 @@ would leave agy's terminal sandbox — the same shape as Muse's
 `:auto-review` default, so an unattended worker isn't left waiting on a
 prompt nobody is watching for routine work. quartermaster pins it because a
 mode saved in agy's `/config` (say `plan`) would otherwise apply to workers
-too. Commands that access paths outside the worktree (including `BEADS_DIR`
-in another directory) may fail once inside agy's sandbox and then succeed
+too. Commands that access paths outside the worktree (including the task store
+socket or state directory) may fail once inside agy's sandbox and then succeed
 when agy retries outside it under Auto mode's review judge.
 
 agy has no default bypass args, like Muse and pi: a worker under a 9 lease

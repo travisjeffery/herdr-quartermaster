@@ -8,7 +8,7 @@ For quick setup, see [docs/quickstart.md](quickstart.md). For full `[agents.<kin
 
 See [docs/quickstart.md](quickstart.md) for the full 1-page setup guide.
 
-- **Required:** `git`, [Herdr](https://herdr.dev) 0.9.1+, [`bd`](https://github.com/steveyegge/beads) with a custom `needs_me` status (`bd config set status.custom needs_me`), and at least one of Claude Code (`claude`), Codex (`codex`), pi (`pi`), Muse Code (`muse`), or the Antigravity CLI (`agy`).
+- **Required:** `git`, [Herdr](https://herdr.dev) 0.9.1+, PostgreSQL (for `quartermaster store init`), and at least one of Claude Code (`claude`), Codex (`codex`), pi (`pi`), Muse Code (`muse`), or the Antigravity CLI (`agy`).
 - **Optional:** `gh` logged in (for GitHub PR/CI tracking when `forge = "github"` or `"auto"`; omit or set `forge = "none"` for GitLab, Bitbucket, Gerrit, or local-only repos), Linear (`tracker = "linear"`, off by default), and Tailscale (only needed when `[tap]` remote/mobile approvals are enabled).
 - **Platforms:** Linux (Wayland/X11, `systemd --user`) and macOS (`open`, `pbcopy`, `osascript`, `launchd`), on amd64 or arm64. Go is only needed to build from source.
 
@@ -31,8 +31,8 @@ Herdr tracks Claude Code (`--kind claude`) and Codex (`--kind codex`) natively w
 
 Herdr 0.9.1 starts and tracks Muse itself (`--kind muse`), and Muse reports its own working, idle and blocked states to Herdr, so nothing extra is installed for it. Two things differ from Claude and Codex:
 
-- **Its sandbox hides what a worker needs.** Muse's default shell sandbox runs commands without your environment, so `bd` can't see `BEADS_DIR`, and `gh` comes back unauthenticated, so a sandboxed Muse worker can't keep its bead current or open a PR. quartermaster therefore starts Muse with `--disable-sandbox` and the `:auto-review` permission profile unless `[agents.muse] args` says otherwise, and exports `BEADS_DIR` in its pane (see [docs/configuration.md](configuration.md)).
-- **It reads `AGENTS.md`, not `CLAUDE.md` or Claude's hooks.** It falls back to `CLAUDE.md` only when a project has no `AGENTS.md`, and it has hooks of its own, so a `bd prime` SessionStart hook set up for Claude Code doesn't run in it. The brief tells every worker to run `bd prime` first unless a session hook already loaded it, then names the bead and how to report; put anything else a worker must know in `AGENTS.md`. The coordinator's folder gets both files.
+- **Its sandbox hides what a worker needs.** Muse's default shell sandbox runs commands without your environment or host sockets, so `quartermaster task` can't reach the task store and `gh` comes back unauthenticated, so a sandboxed Muse worker can't keep its bead current or open a PR. quartermaster therefore starts Muse with `--disable-sandbox` and the `:auto-review` permission profile unless `[agents.muse] args` says otherwise (see [docs/configuration.md](configuration.md)).
+- **It reads `AGENTS.md`, not `CLAUDE.md` or Claude's hooks.** It falls back to `CLAUDE.md` only when a project has no `AGENTS.md`, and it has hooks of its own, so a `quartermaster task prime` SessionStart hook set up for Claude Code doesn't run in it. The brief tells every worker to run `quartermaster task prime` first unless a session hook already loaded it, then names the bead and how to report; put anything else a worker must know in `AGENTS.md`. The coordinator's folder gets both files.
 
 ## pi workers and coordinator (`pi` and `pi-rpc`)
 

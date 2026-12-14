@@ -5,7 +5,8 @@ beads that have post-merge rollout steps (`rolling-out` or Actions runs noted)
 or no authored PR.
 
 By default, the verifier runs in **strict** mode (`mode = "strict"`): it checks
-local repository files, `git`, `gh`, `bd` (`BD_READONLY=1`), and `kubectl
+local repository files, `git`, `gh`, read-only `bd` (`BD_READONLY=1`, routed
+through `quartermaster bd-compat` under the PostgreSQL store), and `kubectl
 get`/`describe`, while blocking cloud CLIs, HTTP requests, and MCP tools. That
 default never weakens automatically.
 

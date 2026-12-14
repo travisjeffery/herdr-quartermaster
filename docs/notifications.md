@@ -252,5 +252,5 @@ quartermaster ticker stop && quartermaster ticker start
 
 Stopping the ticker cancels any in-flight webhook requests and terminates any
 in-flight command sink process groups. `<state>/notify/status.json` can be
-inspected or deleted at any time without affecting Beads, workers, or desktop
+inspected or deleted at any time without affecting the task store, workers, or desktop
 notifications.

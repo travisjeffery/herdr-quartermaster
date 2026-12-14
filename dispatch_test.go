@@ -1230,3 +1230,70 @@ func TestFocusBeadUnderPiRPCDefault(t *testing.T) {
 		}
 	})
 }
+
+func TestBriefsAndGuidesUseQuartermasterTaskAndMemory(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	b := Bead{ID: "t-1234", Title: "Migrate task guidance", Status: StatusInProgress, Labels: []string{"rollout-target:dev"}}
+	directCfg := Config{
+		Repo:            "/r",
+		Repos:           map[string]string{"infra": "/infra"},
+		BranchPrefix:    "alice/",
+		Operator:        "alice",
+		CoordinatorName: "quartermaster",
+	}
+	delegatedCfg := directCfg
+	delegatedCfg.CoordinatorMode = coordinatorModeDelegated
+
+	roleFor := func(name string, wt bool) EffectiveRole {
+		return EffectiveRole{Name: name, Worktree: wt, Brief: name}
+	}
+	h := ShiftHandoff{ShiftNumber: 2, Workdir: "/w/t-1234", Branch: "alice/t-1234", Worktree: true, Role: roleImplementer}
+
+	samples := map[string]string{
+		"implementer-github":     brief(b, "alice/t-1234", "/w/t-1234", "", ""),
+		"implementer-no-github":  briefWithForge(b, "alice/t-1234", "/w/t-1234", "", "", false),
+		"reviewer":               briefForRoleWithForge(b, roleFor(roleReviewer, false), "", "/roles/t-1234", "/r", "", "", "", true),
+		"investigator":           briefForRoleWithForge(b, roleFor(roleInvestigator, false), "", "/roles/t-1234", "/r", "", "", "", true),
+		"rollout-github":         briefForRoleWithForge(b, roleFor(roleRollout, false), "", "/roles/t-1234", "/r", "", "", "", true),
+		"rollout-no-github":      briefForRoleWithForge(b, roleFor(roleRollout, false), "", "/roles/t-1234", "/r", "", "", "", false),
+		"autoresearch-github":    briefForRoleWithForge(b, roleFor(roleAutoresearch, true), "alice/t-1234", "/w/t-1234", "", "", "", "", true),
+		"autoresearch-no-github": briefForRoleWithForge(b, roleFor(roleAutoresearch, true), "alice/t-1234", "/w/t-1234", "", "", "", "", false),
+		"coordinator-direct":     coordinatorGuide(directCfg),
+		"coordinator-delegated":  coordinatorGuide(delegatedCfg),
+		"desk-guide":             deskGuide(delegatedCfg),
+		"shift-brief":            buildShiftBrief(b, roleFor(roleImplementer, true), h, "/state/handoffs/t-1234.json", "", "", ""),
+		"inbox-runner-prompt":    buildInboxRunnerPrompt(nil, nil, nil, nil, time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)),
+		"blocker-wake-open":      blockerWakePrompt(b, []clearedBlocker{{Kind: clearedBlockerDep, BeadID: "t-0001"}}, nil),
+		"blocker-wake-blocked":   blockerWakePrompt(Bead{ID: "t-1234", Status: StatusBlocked}, []clearedBlocker{{Kind: clearedBlockerDep, BeadID: "t-0001"}}, nil),
+	}
+
+	forbidden := []string{
+		"bd prime",
+		"bd show",
+		"bd note",
+		"bd update",
+		"bd create",
+		"bd dep",
+		"bd label",
+		"bd remember",
+		"bd close",
+		"`bd`",
+		"Beads (bd)",
+		"BEADS_DIR",
+	}
+	for name, text := range samples {
+		if !strings.Contains(text, "quartermaster task ") {
+			t.Errorf("%s does not reference quartermaster task:\n%s", name, text)
+		}
+		for _, bad := range forbidden {
+			if strings.Contains(text, bad) {
+				t.Errorf("%s still contains legacy %q:\n%s", name, bad, text)
+			}
+		}
+	}
+	for _, name := range []string{"implementer-github", "reviewer", "investigator", "rollout-github", "autoresearch-github", "coordinator-direct", "coordinator-delegated", "desk-guide"} {
+		if !strings.Contains(samples[name], "quartermaster memory set ") {
+			t.Errorf("%s lacks quartermaster memory set guidance", name)
+		}
+	}
+}

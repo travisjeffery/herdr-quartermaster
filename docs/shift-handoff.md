@@ -89,8 +89,8 @@ ordinary `blocks` edges are brittle because the beads may not have a fixed
 order. Label both beads with the same `lock:<name>` mutex instead:
 
 ```sh
-bd label add task-10 lock:staging-cluster
-bd label add task-11 lock:staging-cluster
+quartermaster task label add task-10 lock:staging-cluster
+quartermaster task label add task-11 lock:staging-cluster
 ```
 
 A bead may carry more than one `lock:<name>` label (for example both

@@ -9,7 +9,7 @@ without GitHub, Linear, or Tailscale.
 |---|---|---|---|
 | **Required** | `git` | Worktrees, branches, and merge checks | Works with any Git host or local-only repos |
 | **Required** | [Herdr](https://herdr.dev) 0.9.1+ | Terminal workspaces, agent panes, sidebar | Runs on macOS and Linux (amd64/arm64) |
-| **Required** | [Beads (`bd`)](https://github.com/steveyegge/beads) | Shared task state in your repository | Run `bd init` + add `needs_me` custom status |
+| **Required** | PostgreSQL (`initdb`, `pg_ctl`, `postgres`) | Dedicated Quartermaster task & state store | Run `quartermaster store init` + set `[store] backend = "postgres"` |
 | **Required** | One agent CLI | Runs coordinator and worker sessions | Any of `claude`, `codex`, `pi`, `muse`, or `agy` |
 | **Optional** | GitHub CLI (`gh`) | PR/CI status, review feedback, merge prompts | `forge = "github"` \| `"auto"` \| `"none"` (`gh_seconds = 0` disables polling) |
 | **Optional** | Linear (`linear`) | Issue key tagging and status reminders | `tracker = "none"` (default) \| `"linear"` (strictly opt-in) |
@@ -28,7 +28,7 @@ Quartermaster uses native OS helpers on both platforms (no Linux-only tools requ
 | Desktop alerts | `osascript` | `notify-send` |
 | `digest install` / `executor install` | `launchd` (`~/Library/LaunchAgents`) | `systemd --user` (`~/.config/systemd/user`) |
 
-## 3. Install & Initialize Beads
+## 3. Install & Initialize the Task Store
 
 Install the Herdr plugin (prebuilt release binary) or build from source:
 
@@ -43,12 +43,12 @@ go build -o bin/quartermaster .
 herdr plugin link "$PWD"
 ```
 
-Initialize Beads in your target repository and register the `needs_me` status:
+Initialize Quartermaster's dedicated PostgreSQL task store (`quartermaster task`
+and `quartermaster memory`; `quartermaster bd-compat` remains available as a
+transition shim for legacy `bd` callers):
 
 ```sh
-cd /path/to/your/repo
-bd init
-bd config set status.custom needs_me
+quartermaster store init
 ```
 
 ## 4. Run Guided Configure
@@ -108,7 +108,7 @@ Key optional settings to know:
 Open the coordinator (`quartermaster coordinator`, or `prefix+shift+j` in Herdr) and ask it to plan a task — or create and dispatch a bead directly:
 
 ```sh
-bd create "Add --json output to status command" -t task -p 2
+quartermaster task create "Add --json output to status command" -t task -p 2
 quartermaster dispatch <bead-id>
 quartermaster board        # interactive board (or prefix+j in Herdr)
 ```

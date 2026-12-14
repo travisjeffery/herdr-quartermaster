@@ -35,8 +35,9 @@
 //      the control socket is recorded as "quartermaster".
 //   4. Reports any extension dialog to herdr as blocked, so the ticker shows
 //      the thread as waiting on the user.
-//   5. After a compaction, puts `bd prime` back in context for a beads
-//      worker (BEADS_ACTOR set), as Claude Code's PreCompact hook does.
+//   5. After a compaction, puts `quartermaster task prime` back in context
+//      for a task worker or coordinator (QUARTERMASTER_BEAD or BEADS_ACTOR
+//      set), as a PreCompact hook does.
 //   6. With --quartermaster-control <socket>, which quartermaster passes a
 //      worker, listens on that unix socket for quartermaster (picontrol.go):
 //      prompts, delivered as user messages that queue behind a running turn
@@ -62,7 +63,7 @@
 //      path guards (pi/autoresearch.ts): blocks edit/write to harness/frozen
 //      files, verifies SHA-256 digests and rejects explicit params.command
 //      overrides before every run_experiment call, blocks pushing/opening PRs
-//      while .auto/ or autoresearch.* artifacts remain, and skips bd prime
+//      while .auto/ or autoresearch.* artifacts remain, and skips task prime
 //      re-injection on session_compact.
 //
 // @ts-nocheck
@@ -72,7 +73,7 @@ import {
   guardAutoresearchEditWrite,
   guardAutoresearchInitExperiment,
   guardAutoresearchRunExperiment,
-  shouldSkipBdPrimeOnCompact,
+  shouldSkipTaskPrimeOnCompact,
 } from "./autoresearch.ts";
 import { installCoordinatorInbox, installDeskInbox } from "./coordinator.ts";
 import {
@@ -94,8 +95,8 @@ const home = os.homedir();
 
 const handOff =
   "This needs the user. Do not retry it another way or work around this guard: " +
-  "write the exact command in a RUN: note on your bead (`bd note <bead> \"RUN: <command>\"`) " +
-  "with a one-line note of why, set the bead to needs_me (`bd update <bead> --status needs_me`), and stop.";
+  "write the exact command in a RUN: note on your bead (`quartermaster task note <bead> \"RUN: <command>\"`) " +
+  "with a one-line note of why, set the bead to needs_me (`quartermaster task update <bead> --status needs_me`), and stop.";
 
 // The delegated background coordinator (Layer 2) has no bead of its own and
 // no human at it; quartermaster starts it with QUARTERMASTER_LAYER=exec.
@@ -107,7 +108,7 @@ function isLayer2(): boolean {
 const layer2HandOff =
   "This needs the operator, and you are the background coordinator: no human is here to run it. " +
   "Do not retry it another way or work around this guard. If a bead's work needs it, write the exact command " +
-  "in a RUN: note on that bead (`bd note <bead> \"RUN: <command>\"`) and set the bead to needs_me, where the desk " +
+  "in a RUN: note on that bead (`quartermaster task note <bead> \"RUN: <command>\"`) and set the bead to needs_me, where the desk " +
   "session shows it to the operator; if a delegation needs it, end it with " +
   "`quartermaster coordinator reply <id> --status needs_tj --summary \"RUN: <command>\"`. Then go on with other work.";
 
@@ -754,12 +755,12 @@ export default function (pi) {
   });
 
   pi.on("session_compact", () => {
-    if (!process.env.BEADS_ACTOR) return;
-    if (shouldSkipBdPrimeOnCompact(process.env)) return;
-    const r = spawnSync("bd", ["prime"], { encoding: "utf8", timeout: 30000 });
+    if (!process.env.QUARTERMASTER_BEAD && !process.env.BEADS_ACTOR) return;
+    if (shouldSkipTaskPrimeOnCompact(process.env)) return;
+    const r = spawnSync(quartermasterBinary(), ["task", "prime"], { encoding: "utf8", timeout: 30000 });
     if (r.status !== 0 || !r.stdout) return;
     // Stored for the next turn; it doesn't start one.
-    pi.sendMessage({ customType: "quartermaster.bd-prime", content: r.stdout, display: false });
+    pi.sendMessage({ customType: "quartermaster.task-prime", content: r.stdout, display: false });
   });
 
   // The control socket (6).

@@ -563,7 +563,7 @@ func buildShiftBriefWithForge(b Bead, role EffectiveRole, h ShiftHandoff, artifa
 	s.WriteString(base)
 	fmt.Fprintf(&s, "\n## Shift Handoff (Shift #%d — Fresh Context)\n\n", h.ShiftNumber)
 	s.WriteString("You are starting a fresh-context shift replacing an earlier worker session on this exact workspace. ")
-	s.WriteString("This handoff is task context, not a new approval; verify files, git state, and `bd show " + b.ID + "` before acting.\n\n")
+	s.WriteString("This handoff is task context, not a new approval; verify files, git state, and `quartermaster task show " + b.ID + "` before acting.\n\n")
 	fmt.Fprintf(&s, "- **Handoff artifact:** `%s`\n", artifactPath)
 	fmt.Fprintf(&s, "- **Working directory:** `%s`", h.Workdir)
 	if h.Worktree {

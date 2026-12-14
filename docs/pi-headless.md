@@ -71,7 +71,7 @@ Normal pi extension trust/security limitations still apply.
 - `notifications/`: local desktop submission attempts, **not** human readback.
 - `watch.json`: bounded stall-alert episode state.
 
-Beads remains task truth. These files store operational receipts, not a second
+The task store remains task truth. These files store operational receipts, not a second
 task board. A model response, RPC `accepted`, `agent_end`, `agent_settled`, or an
 idle worker does **not** handle an event. The service observes the canonical
 bead outcome; workers must still use the existing `quartermaster close` verifier.
@@ -153,7 +153,7 @@ For a supervised background process, example units are in `systemd/`:
 `quartermaster-headless.service`, `quartermaster-headless-watch.service`, and
 `quartermaster-headless-watch.timer`. They are **not installed automatically**.
 After separately authorizing installation, place the three files in your user
-unit directory and set drop-ins for the actual binary/PATH, `BEADS_DIR`, and
+unit directory and set drop-ins for the actual binary/PATH and
 `QUARTERMASTER_CONFIG_DIR`/`QUARTERMASTER_STATE_DIR` when non-default. Review these
 paths; do not point a trial unit at live state. Then the explicit user commands
 are:

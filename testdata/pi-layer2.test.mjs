@@ -101,6 +101,8 @@ test("Layer 2 blocks what it may not ask about with its own hand-off, never a be
     const r = await l2.run(cmd, opts);
     assert.equal(r.block, true, cmd);
     assert.match(r.reason, /you are the background coordinator/, cmd);
+    assert.match(r.reason, /quartermaster task note/, cmd);
+    assert.doesNotMatch(r.reason, /\bbd note\b/, cmd);
     assert.match(r.reason, /--status needs_tj/, cmd);
     assert.doesNotMatch(r.reason, /RUN: note on your bead/, cmd);
   }
@@ -128,5 +130,8 @@ test("a worker is unchanged: no dialog, the bead hand-off", async () => {
   const r = await w.run("kubectl delete ns scratch");
   assert.equal(r.block, true);
   assert.match(r.reason, /RUN: note on your bead/);
+  assert.match(r.reason, /quartermaster task note/);
+  assert.match(r.reason, /quartermaster task update/);
+  assert.doesNotMatch(r.reason, /\bbd (note|update)\b/);
   assert.equal(w.selects.length, 0);
 });

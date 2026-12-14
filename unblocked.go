@@ -369,9 +369,9 @@ func blockerWakePrompt(b Bead, cleared []clearedBlocker, remainingDeps []string)
 		msg += fmt.Sprintf(" Remaining blocking dependencies: %s.", strings.Join(remainingDeps, ", "))
 	}
 	if b.Status == StatusBlocked {
-		msg += fmt.Sprintf(" Inspect the bead (`bd show %s`), update its status if ready, and continue your work.", b.ID)
+		msg += fmt.Sprintf(" Inspect the bead (`quartermaster task show %s`), update its status if ready, and continue your work.", b.ID)
 	} else {
-		msg += fmt.Sprintf(" Inspect the bead (`bd show %s`) and continue your work.", b.ID)
+		msg += fmt.Sprintf(" Inspect the bead (`quartermaster task show %s`) and continue your work.", b.ID)
 	}
 	return msg
 }

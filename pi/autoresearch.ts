@@ -10,7 +10,7 @@
 //     spawn/pi.exec bash-hook bypass).
 //   - Bounding total logged iterations across segments (closing segment-reset
 //     bypasses via re-running init_experiment).
-//   - Skipping bd prime re-injection on session_compact for role:autoresearch.
+//   - Skipping task prime re-injection on session_compact for role:autoresearch.
 //   - Blocking gh pr create / git push while .auto/ or autoresearch.* artifacts
 //     remain in the branch diff or HEAD tree.
 //
@@ -68,9 +68,11 @@ export function isAutoresearchActive(env: Record<string, string | undefined> = p
   return manifest !== "" || role === "autoresearch";
 }
 
-export function shouldSkipBdPrimeOnCompact(env: Record<string, string | undefined> = process.env): boolean {
+export function shouldSkipTaskPrimeOnCompact(env: Record<string, string | undefined> = process.env): boolean {
   return (env.QUARTERMASTER_ROLE || "").trim() === "autoresearch";
 }
+
+export const shouldSkipBdPrimeOnCompact = shouldSkipTaskPrimeOnCompact;
 
 function toPosixRel(p: string): string {
   let s = p.replace(/\\/g, "/");
