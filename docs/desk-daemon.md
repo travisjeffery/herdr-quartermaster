@@ -56,6 +56,8 @@ quartermaster desk [--direct] [--no-start]    # when [desk] daemon = true
 quartermaster desk daemon start [--fresh] [--wait 30s] [--json]
 quartermaster desk daemon stop [--wait 30s]
 quartermaster desk daemon status [--json]
+quartermaster desk daemon install [--no-start] [--json]
+quartermaster desk daemon uninstall [--json]
 quartermaster desk daemon rotate [--resume] [--reason R] [--wait 30s] [--json]
 quartermaster desk daemon snapshot [--limit N] [--json]
 quartermaster desk daemon events [--stream-id ID] [--after-seq N] [--limit N] [--follow] [--json]
@@ -79,6 +81,33 @@ inbox_socket = false
 
 - When `[desk] daemon = false` (the default), bare `quartermaster desk` opens or focuses the existing in-process desk session unchanged. You can still attach explicitly at any time with `quartermaster desk attach` (which connects if the daemon is running, starts it first if `--start` is passed, or prints offline guidance if stopped).
 - When `[desk] daemon = true`, bare `quartermaster desk` attaches to the supervised background desk daemon, starting it cleanly if stopped unless `--no-start` is passed. Pass `quartermaster desk --direct [--agent K]` to bypass the background daemon and open the in-process desk session instead.
+
+## Running as a background service
+
+To keep `quartermaster desk daemon serve-desk` online across crashes, logins, and reboots, install the managed user service (requires `coordinator_mode = "delegated"`, `pi` as the desk agent, and `~/.local/bin/quartermaster` from `quartermaster configure`):
+
+```sh
+# If you previously started a detached daemon manually, stop it first so the
+# service manager can acquire the exclusive lease cleanly:
+quartermaster desk daemon stop
+
+# Install, reload, enable, and start the user service:
+quartermaster desk daemon install
+```
+
+Optional `[desk]` toggles in `config.toml` (`serve-desk` still runs cleanly for `quartermaster desk attach` and `/inbox` even if both stay `false`):
+
+```toml
+[desk]
+daemon = true         # bare `quartermaster desk` attaches to the daemon
+inbox_socket = true   # accept desk-inbox.sock wakeups when no in-process desk TUI owns it
+```
+
+- **Linux (`systemd --user`):** Writes `~/.config/systemd/user/quartermaster-desk-daemon.service` and `quartermaster-desk-daemon.service.d/quartermaster.conf` (resolved `quartermaster` binary path, `PATH` including `pi` and mise shims, `BEADS_DIR` when not using the PostgreSQL store, plus `QUARTERMASTER_CONFIG_DIR`/`QUARTERMASTER_STATE_DIR`/`QUARTERMASTER_STORE` when set), then runs `systemctl --user daemon-reload` and `systemctl --user enable --now quartermaster-desk-daemon.service` (pass `--no-start` to stage the unit without enabling or starting it).
+  - **Ordering and restart safety:** Orders `After=quartermaster-postgres.service` without `Requires=` so non-PostgreSQL setups start cleanly, enables under `WantedBy=default.target`, uses `Restart=on-failure` (`RestartSec=3s`, `StartLimitBurst=5` per `300s`) so crashes and unexpected Pi exits restart automatically while an explicit `quartermaster desk daemon stop` exits `0` without causing a restart loop, and sets `KillMode=mixed` with `TimeoutStopSec=45s` so `SIGTERM` reaches only the supervisor to close Pi's stdin cleanly via EOF and settle `daemon.json` and the flock lease.
+  - **Stay online across logouts and reboots:** Enable systemd user lingering once with `loginctl enable-linger "$USER"`. Inspect service state and logs with `systemctl --user status quartermaster-desk-daemon.service` and `journalctl --user -u quartermaster-desk-daemon.service -f`.
+- **macOS (`launchd`):** Writes `~/Library/LaunchAgents/com.travisjeffery.quartermaster.desk-daemon.plist` (`KeepAlive.SuccessfulExit = false`, `ThrottleInterval = 3`, `ExitTimeOut = 45`, logs under `~/Library/Logs/quartermaster-desk-daemon.log`) and loads it with `launchctl bootstrap`.
+- **Rollback / uninstall:** Run `quartermaster desk daemon uninstall` (idempotent). On Linux it disables and stops `quartermaster-desk-daemon.service`, removes the unit and managed drop-in, and runs `systemctl --user daemon-reload`; on macOS it runs `launchctl bootout` and removes the plist. Uninstalling never deletes `<state>/desk/daemon/` history or sessions, and setting `[desk] daemon = false` returns bare `quartermaster desk` to the in-process desk TUI.
 
 ## Thin terminal client (`quartermaster desk attach`)
 

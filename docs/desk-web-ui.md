@@ -80,6 +80,30 @@ All new routes are mounted on the existing Tailscale-bound tap server:
   any historical timeline read-only while Needs You decision cards and
   Delegations & Fleet continue operating normally.
 
+## Always-on desk daemon setup
+
+To keep `/inbox` desk chat available across crashes, logins, and reboots,
+install the background desk daemon user service (see
+[Supervised background desk daemon](desk-daemon.md#running-as-a-background-service)
+for full details):
+
+```sh
+quartermaster desk daemon install
+```
+
+- **Optional `[desk]` config toggles:** In `config.toml`, set `[desk]`
+  `daemon = true` so bare `quartermaster desk` attaches to the same daemon as
+  `/inbox`, and `inbox_socket = true` to let the daemon receive
+  `desk-inbox.sock` wakeups when no in-process desk TUI owns that socket.
+  (`serve-desk` still serves `/inbox` and `quartermaster desk attach` even if
+  both flags remain `false`.)
+- **Stay online across logouts on Linux:** Run
+  `loginctl enable-linger "$USER"` so `quartermaster-desk-daemon.service`
+  starts at boot and stays up when no interactive session is logged in.
+- **Rollback / uninstall:** Run `quartermaster desk daemon uninstall` to stop,
+  disable, and remove the managed user service cleanly (without deleting
+  `<state>/desk/daemon/` chat history).
+
 ## Security boundary
 
 Every route added for the Desk Web UI obeys the exact same fail-closed
