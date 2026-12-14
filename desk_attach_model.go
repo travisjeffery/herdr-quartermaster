@@ -378,6 +378,7 @@ type deskAttachModel struct {
 	editor deskAttachEditorState
 
 	showThinking  bool
+	responsesOnly bool
 	stickToBottom bool
 	scrollFromTop int // line offset when !stickToBottom
 	lastTotalRows int
@@ -412,6 +413,7 @@ func newDeskAttachModelWithKeybinds(clientID string, showThinking bool, mode des
 		ackedIDs:      map[string]bool{},
 		editor:        newDeskAttachEditorState(mode),
 		showThinking:  showThinking,
+		responsesOnly: !showThinking,
 		stickToBottom: true,
 	}
 }
@@ -452,6 +454,34 @@ func deskAttachInputBadge(raw string) (label, style string) {
 			return "pending", ansiDim
 		}
 		return raw, ansiDim
+	}
+}
+
+func (m *deskAttachModel) ResponsesOnly() bool {
+	return m.responsesOnly
+}
+
+func (m *deskAttachModel) setResponsesOnly(on bool) {
+	m.responsesOnly = on
+	if on {
+		m.setStatus("Responses-only mode ON (thinking and tool activity hidden; Ctrl-O or /activity to show all).", "ok")
+	} else {
+		m.setStatus("Full activity shown (thinking and tools visible; Ctrl-O or /responses on to hide).", "ok")
+	}
+}
+
+func (m *deskAttachModel) toggleThinking() {
+	if m.responsesOnly {
+		m.responsesOnly = false
+		m.showThinking = true
+		m.setStatus("Thinking deltas expanded (full activity shown; Ctrl-O or /responses on to hide).", "ok")
+		return
+	}
+	m.showThinking = !m.showThinking
+	if m.showThinking {
+		m.setStatus("Thinking deltas expanded.", "")
+	} else {
+		m.setStatus("Thinking deltas collapsed (muted).", "")
 	}
 }
 
@@ -1435,14 +1465,17 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		m.setStatus("Checking desk daemon status…", "")
 		return deskAttachAction{Kind: deskAttachActionStatus}
 
+	case "/responses":
+		m.clearDraft()
+		return m.execResponsesSlash(args)
+
+	case "/activity":
+		m.clearDraft()
+		return m.execActivitySlash(args)
+
 	case "/thinking":
 		m.clearDraft()
-		m.showThinking = !m.showThinking
-		if m.showThinking {
-			m.setStatus("Thinking deltas expanded.", "")
-		} else {
-			m.setStatus("Thinking deltas collapsed (muted).", "")
-		}
+		m.toggleThinking()
 		return deskAttachAction{}
 
 	case "/keybinds":
@@ -1491,6 +1524,46 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 	}
 }
 
+func (m *deskAttachModel) execResponsesSlash(args []string) deskAttachAction {
+	if len(args) == 0 {
+		m.setResponsesOnly(!m.responsesOnly)
+		return deskAttachAction{}
+	}
+	if len(args) != 1 {
+		m.setStatus("Usage: /responses [on|off|all]", "warn")
+		return deskAttachAction{}
+	}
+	switch strings.ToLower(args[0]) {
+	case "on":
+		m.setResponsesOnly(true)
+	case "off", "all":
+		m.setResponsesOnly(false)
+	default:
+		m.setStatus(fmt.Sprintf("Unknown /responses option %q (usage: /responses [on|off|all]).", args[0]), "err")
+	}
+	return deskAttachAction{}
+}
+
+func (m *deskAttachModel) execActivitySlash(args []string) deskAttachAction {
+	if len(args) == 0 {
+		m.setResponsesOnly(!m.responsesOnly)
+		return deskAttachAction{}
+	}
+	if len(args) != 1 {
+		m.setStatus("Usage: /activity [on|off]", "warn")
+		return deskAttachAction{}
+	}
+	switch strings.ToLower(args[0]) {
+	case "on", "all":
+		m.setResponsesOnly(false)
+	case "off":
+		m.setResponsesOnly(true)
+	default:
+		m.setStatus(fmt.Sprintf("Unknown /activity option %q (usage: /activity [on|off]).", args[0]), "err")
+	}
+	return deskAttachAction{}
+}
+
 func (m *deskAttachModel) execKeybindsSlash(args []string) deskAttachAction {
 	if len(args) == 0 {
 		cur := string(m.KeybindMode())
@@ -1525,12 +1598,14 @@ const deskAttachHelpText = `Client commands (chat client only — decisions stay
   /reconcile [<id> [decision] [n]]  list or reconcile uncertain inputs (or: /reconcile copy <id>)
   /ack [<id>...]                    acknowledge relayed delegation results or manual desk notices
   /status                           fetch live daemon status
-  /thinking                         toggle expanded vs collapsed muted thinking deltas (Ctrl-T)
+  /responses [on|off|all]           toggle or set responses-only mode (default on; hides thinking & tools, Ctrl-O)
+  /activity [on|off]                toggle or set full thinking & tool activity visibility (Ctrl-O)
+  /thinking                         expand thinking deltas (reveals activity if hidden) or collapse to muted (Ctrl-T)
   /keybinds [default|emacs|vim]     show or switch composer keybind mode (default, emacs, vim)
   /resync                           reload snapshot and reconnect live stream (Ctrl-R)
   /detach                           detach cleanly while leaving the background desk daemon running
   //<text>                          send literal text starting with '/'
-Shortcuts: Enter send · Alt+Enter/Ctrl-J newline · PgUp/PgDn scroll · Ctrl-G live tail · Ctrl-C detach (Esc also detaches when idle outside vim)`
+Shortcuts: Enter send · Alt+Enter/Ctrl-J newline · PgUp/PgDn scroll · Ctrl-G live tail · Ctrl-O responses/activity · Ctrl-T thinking · Ctrl-C detach (Esc also detaches when idle outside vim)`
 
 func parseReconcileSlashArgs(args []string) (inputID, decision, note string, err error) {
 	if len(args) == 0 {

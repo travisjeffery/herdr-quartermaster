@@ -189,15 +189,16 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 
 	// Client-level shortcuts shared across all editor keybind modes.
 	switch k {
+	case "\x0f": // Ctrl-O: toggle responses-only mode (hide thinking & tools)
+		m.editor.resetEmacsTransient()
+		m.editor.clearVimPending()
+		m.setResponsesOnly(!m.responsesOnly)
+		return deskAttachAction{}
+
 	case "\x14": // Ctrl-T: toggle muted/collapsed thinking deltas
 		m.editor.resetEmacsTransient()
 		m.editor.clearVimPending()
-		m.showThinking = !m.showThinking
-		if m.showThinking {
-			m.setStatus("Thinking deltas expanded.", "")
-		} else {
-			m.setStatus("Thinking deltas collapsed (muted).", "")
-		}
+		m.toggleThinking()
 		return deskAttachAction{}
 
 	case "\x12": // Ctrl-R: manual snapshot resync (preserves draft)
@@ -319,6 +320,226 @@ func deskAttachThinkingSummary(seg deskAttachSegment) string {
 	return summary
 }
 
+func deskAttachIsToolCallLine(line string) bool {
+	trimmed := strings.TrimSpace(rpcViewRedact(line))
+	if !strings.HasPrefix(trimmed, "[tool call: ") || !strings.HasSuffix(trimmed, "]") {
+		return false
+	}
+	inner := trimmed[len("[tool call: ") : len(trimmed)-1]
+	return !strings.ContainsAny(inner, "[]")
+}
+
+func deskAttachTrimBlankLines(lines []string) []string {
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func deskAttachFenceMarker(line string) (ch byte, count int, rest string, ok bool) {
+	line = strings.TrimSuffix(line, "\r")
+	spaces := 0
+	for spaces < len(line) && line[spaces] == ' ' && spaces < 3 {
+		spaces++
+	}
+	s := line[spaces:]
+	if len(s) < 3 || (s[0] != '`' && s[0] != '~') {
+		return 0, 0, "", false
+	}
+	ch = s[0]
+	for count < len(s) && s[count] == ch {
+		count++
+	}
+	if count < 3 {
+		return 0, 0, "", false
+	}
+	return ch, count, s[count:], true
+}
+
+func deskAttachIsFenceOpen(line string) (ch byte, count int, ok bool) {
+	ch, count, rest, ok := deskAttachFenceMarker(line)
+	if !ok || (ch == '`' && strings.ContainsRune(rest, '`')) {
+		return 0, 0, false
+	}
+	return ch, count, true
+}
+
+func deskAttachIsFenceClose(line string, fenceChar byte, fenceLen int) bool {
+	ch, count, rest, ok := deskAttachFenceMarker(line)
+	return ok && ch == fenceChar && count >= fenceLen && strings.Trim(rest, " \t") == ""
+}
+
+// deskAttachStripToolCallLines removes standalone daemon-synthesized
+// `[tool call: <name>]` lines (outside fenced code blocks) for responses-only
+// rendering without mutating stored segment text.
+func deskAttachStripToolCallLines(text string) string {
+	if !strings.Contains(text, "[tool call: ") {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	kept := make([]string, 0, len(lines))
+	var fenceChar byte
+	fenceLen := 0
+	removedAny := false
+	prevRemoved := false
+	for _, line := range lines {
+		if fenceChar != 0 {
+			if deskAttachIsFenceClose(line, fenceChar, fenceLen) {
+				fenceChar = 0
+				fenceLen = 0
+			}
+			kept = append(kept, line)
+			prevRemoved = false
+			continue
+		}
+		if ch, count, ok := deskAttachIsFenceOpen(line); ok {
+			fenceChar = ch
+			fenceLen = count
+			kept = append(kept, line)
+			prevRemoved = false
+			continue
+		}
+		if deskAttachIsToolCallLine(line) {
+			removedAny = true
+			prevRemoved = true
+			continue
+		}
+		if prevRemoved && strings.TrimSpace(line) == "" && len(kept) > 0 && strings.TrimSpace(kept[len(kept)-1]) == "" {
+			continue
+		}
+		kept = append(kept, line)
+		prevRemoved = false
+	}
+	if !removedAny {
+		return text
+	}
+	return strings.Join(deskAttachTrimBlankLines(kept), "\n")
+}
+
+func deskAttachVisibleResponseText(raw string) (string, bool) {
+	filtered := deskAttachStripToolCallLines(raw)
+	if strings.TrimSpace(rpcViewRedact(filtered)) == "" {
+		return "", false
+	}
+	return filtered, true
+}
+
+func deskAttachTurnHasVisibleText(it *deskAttachItem) bool {
+	for _, seg := range it.Segments {
+		if seg.Kind == deskAttachSegText {
+			if _, ok := deskAttachVisibleResponseText(seg.Text); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func deskAttachFormatToolRow(t *deskAttachTool) (style, line string) {
+	icon, stateStr, tStyle := "●", "running…", ansiYellow
+	if t.Done {
+		if t.Error {
+			icon, stateStr, tStyle = "✗", "error", ansiRed
+		} else {
+			icon, stateStr, tStyle = "✓", "done", ansiGreen
+		}
+	}
+	line = fmt.Sprintf("%s tool %s (%s)", icon, firstNonEmpty(t.Name, "tool"), stateStr)
+	if t.Summary != "" {
+		line += "  " + rpcViewOneLine(t.Summary)
+	}
+	return tStyle, "  " + rpcViewOneLine(line)
+}
+
+func (m *deskAttachModel) renderAssistantSegment(seg deskAttachSegment, addRow func(style, text string), addWrapped func(style, indent, text string)) bool {
+	switch seg.Kind {
+	case deskAttachSegThinking:
+		if m.responsesOnly {
+			return false
+		}
+		if m.showThinking {
+			label := "  ▾ thinking"
+			if seg.Streaming {
+				label = "  ▾ thinking…"
+			}
+			addRow(ansiDim, label)
+			addWrapped(ansiDim, "    ", seg.Text)
+		} else {
+			addRow(ansiDim, "  "+rpcViewOneLine(deskAttachThinkingSummary(seg)))
+		}
+		return true
+
+	case deskAttachSegTool:
+		if m.responsesOnly {
+			return false
+		}
+		if seg.Tool != nil {
+			tStyle, line := deskAttachFormatToolRow(seg.Tool)
+			addRow(tStyle, line)
+		}
+		return true
+
+	case deskAttachSegText:
+		txt := seg.Text
+		if m.responsesOnly {
+			var ok bool
+			txt, ok = deskAttachVisibleResponseText(txt)
+			if !ok {
+				return false
+			}
+		} else if txt == "" {
+			return false
+		}
+		if seg.Streaming {
+			txt += "▍"
+		}
+		tStyle := ""
+		if seg.Error {
+			tStyle = ansiRed
+		}
+		addWrapped(tStyle, "    ", txt)
+		return true
+	}
+	return false
+}
+
+func (m *deskAttachModel) renderAssistantTurnRows(it *deskAttachItem, ts string, addRow func(style, text string), addWrapped func(style, indent, text string), appendBlank func()) {
+	if m.responsesOnly && !it.Streaming && !deskAttachTurnHasVisibleText(it) {
+		return
+	}
+	head := ts + "  desk"
+	model := strings.Trim(it.Provider+"/"+it.Model, "/")
+	if model != "" {
+		head += "  " + model
+	}
+	if it.Streaming {
+		head += "  [streaming]"
+	}
+	headStyle := ansiCyan + ansiBold
+	if it.Streaming {
+		headStyle = ansiYellow + ansiBold
+	}
+	addRow(headStyle, rpcViewOneLine(head))
+
+	renderedAny := false
+	for _, seg := range it.Segments {
+		if m.renderAssistantSegment(seg, addRow, addWrapped) {
+			renderedAny = true
+		}
+	}
+	if !renderedAny && it.Streaming {
+		if m.responsesOnly {
+			addRow(ansiDim, "    working…")
+		} else {
+			addRow(ansiDim, "    …")
+		}
+	}
+	appendBlank()
+}
+
 func (m *deskAttachModel) renderTimelineRows(w int) []string {
 	w = max(12, w)
 	var rows []string
@@ -331,6 +552,9 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 		for _, line := range rpcViewLines(safe, avail) {
 			addRow(style, indent+line)
 		}
+	}
+	appendBlank := func() {
+		rows = append(rows, deskAttachStyleLine("", "", w))
 	}
 
 	if m.hasMoreBefore {
@@ -368,79 +592,10 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 			if it.ReconcileNote != "" {
 				addWrapped(ansiGreen+ansiDim, "    ✓ ", it.ReconcileNote)
 			}
-			rows = append(rows, deskAttachStyleLine("", "", w))
+			appendBlank()
 
 		case deskAttachItemAssistant:
-			head := ts + "  desk"
-			model := strings.Trim(it.Provider+"/"+it.Model, "/")
-			if model != "" {
-				head += "  " + model
-			}
-			if it.Streaming {
-				head += "  [streaming]"
-			}
-			headStyle := ansiCyan + ansiBold
-			if it.Streaming {
-				headStyle = ansiYellow + ansiBold
-			}
-			addRow(headStyle, rpcViewOneLine(head))
-
-			renderedAny := false
-			for _, seg := range it.Segments {
-				switch seg.Kind {
-				case deskAttachSegThinking:
-					renderedAny = true
-					if m.showThinking {
-						label := "  ▾ thinking"
-						if seg.Streaming {
-							label = "  ▾ thinking…"
-						}
-						addRow(ansiDim, label)
-						addWrapped(ansiDim, "    ", seg.Text)
-					} else {
-						addRow(ansiDim, "  "+rpcViewOneLine(deskAttachThinkingSummary(seg)))
-					}
-
-				case deskAttachSegTool:
-					renderedAny = true
-					if seg.Tool == nil {
-						continue
-					}
-					t := seg.Tool
-					icon, stateStr, tStyle := "●", "running…", ansiYellow
-					if t.Done {
-						if t.Error {
-							icon, stateStr, tStyle = "✗", "error", ansiRed
-						} else {
-							icon, stateStr, tStyle = "✓", "done", ansiGreen
-						}
-					}
-					line := fmt.Sprintf("%s tool %s (%s)", icon, firstNonEmpty(t.Name, "tool"), stateStr)
-					if t.Summary != "" {
-						line += "  " + rpcViewOneLine(t.Summary)
-					}
-					addRow(tStyle, "  "+rpcViewOneLine(line))
-
-				case deskAttachSegText:
-					if seg.Text == "" {
-						continue
-					}
-					renderedAny = true
-					txt := seg.Text
-					if seg.Streaming {
-						txt += "▍"
-					}
-					tStyle := ""
-					if seg.Error {
-						tStyle = ansiRed
-					}
-					addWrapped(tStyle, "    ", txt)
-				}
-			}
-			if !renderedAny && it.Streaming {
-				addRow(ansiDim, "    …")
-			}
-			rows = append(rows, deskAttachStyleLine("", "", w))
+			m.renderAssistantTurnRows(it, ts, addRow, addWrapped, appendBlank)
 
 		case deskAttachItemHandoff:
 			extra := ""
@@ -466,11 +621,11 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 			if it.Overflow > 0 {
 				addRow(ansiDim, fmt.Sprintf("    … and %d more; inspect current desk view", it.Overflow))
 			}
-			rows = append(rows, deskAttachStyleLine("", "", w))
+			appendBlank()
 
 		case deskAttachItemAck:
 			addRow(ansiGreen+ansiDim, rpcViewOneLine(fmt.Sprintf("%s  ack  %s", ts, firstNonEmpty(it.Notice, "acknowledged"))))
-			rows = append(rows, deskAttachStyleLine("", "", w))
+			appendBlank()
 
 		case deskAttachItemRotated:
 			label := "context rotated"
@@ -481,7 +636,7 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 				label += " (" + it.Reason + ")"
 			}
 			addRow(ansiCyan+ansiBold, rpcViewOneLine("─── "+label+" ───"))
-			rows = append(rows, deskAttachStyleLine("", "", w))
+			appendBlank()
 
 		case deskAttachItemNotice:
 			prefix := "notice"
@@ -503,7 +658,7 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 				addRow(nStyle, rpcViewOneLine(head))
 				addWrapped(nStyle, "    ", it.Notice)
 			}
-			rows = append(rows, deskAttachStyleLine("", "", w))
+			appendBlank()
 		}
 	}
 	return rows
@@ -527,16 +682,29 @@ func (m *deskAttachModel) modeBadge() (label, style string) {
 }
 
 func (m *deskAttachModel) modeHintLine() string {
+	if m.responsesOnly {
+		switch m.KeybindMode() {
+		case deskAttachKeybindDefault:
+			return "RESPONSES-ONLY: Ctrl-O /activity show all · Ctrl-T thinking · Enter send · Alt+Enter newline · Arrows/Home/End edit · PgUp/PgDn scroll · /keybinds /detach"
+		case deskAttachKeybindVim:
+			if m.VimSubmode() == deskAttachVimNormal {
+				return "VIM NORMAL · RESPONSES-ONLY: Ctrl-O /activity · h/j/k/l w/b/e 0/^/$ · i/a/o insert · Ctrl-U/D scroll · /keybinds /detach"
+			}
+			return "VIM INSERT · RESPONSES-ONLY: Ctrl-O /activity · Ctrl-T thinking · Esc normal · Enter send · Alt+Enter newline · Ctrl-C /detach"
+		default:
+			return "RESPONSES-ONLY: Ctrl-O /activity show all · Ctrl-T thinking · Enter send · Alt+Enter newline · Ctrl-A/E/B/F/K/U/W/Y/D · /keybinds /detach"
+		}
+	}
 	switch m.KeybindMode() {
 	case deskAttachKeybindDefault:
-		return "Enter send · Alt+Enter newline · Arrows/Home/End edit · Ctrl-T thinking · PgUp/PgDn scroll · /keybinds /detach"
+		return "Enter send · Alt+Enter newline · Arrows/Home/End edit · Ctrl-O responses-only · Ctrl-T thinking · PgUp/PgDn scroll · /keybinds /detach"
 	case deskAttachKeybindVim:
 		if m.VimSubmode() == deskAttachVimNormal {
-			return "VIM NORMAL: h/j/k/l w/b/e 0/^/$ · i/a/I/A/o/O insert · x/dd/dw/cc/yy/p/u · Ctrl-U/D scroll · /keybinds /detach"
+			return "VIM NORMAL: h/j/k/l w/b/e 0/^/$ · i/a/I/A/o/O insert · x/dd/dw/cc/yy/p/u · Ctrl-U/D scroll · Ctrl-O responses-only · /keybinds /detach"
 		}
-		return "VIM INSERT: Esc normal · Enter send · Alt+Enter newline · Ctrl-T thinking · Ctrl-C /detach"
+		return "VIM INSERT: Esc normal · Enter send · Alt+Enter newline · Ctrl-O responses-only · Ctrl-T thinking · Ctrl-C /detach"
 	default:
-		return "Enter send · Alt+Enter newline · Ctrl-A/E/B/F/K/U/W/Y/D Alt-B/F/D · Ctrl-T thinking · /keybinds /detach"
+		return "Enter send · Alt+Enter newline · Ctrl-A/E/B/F/K/U/W/Y/D Alt-B/F/D · Ctrl-O responses-only · Ctrl-T thinking · /keybinds /detach"
 	}
 }
 
@@ -623,7 +791,7 @@ func (m *deskAttachModel) renderComposerRows(w, maxRows int) []string {
 	avail := max(4, w-prefixWidth)
 
 	if m.draft.Text == "" {
-		placeholder := "Type a message or /new /reconcile /ack /status /keybinds /detach…"
+		placeholder := "Type a message or /new /activity /responses /reconcile /ack /status /keybinds /detach…"
 		if !m.alive {
 			placeholder = "Daemon offline — draft here is preserved until reconnect…"
 		} else if isVimNormal {
@@ -704,7 +872,11 @@ func (m *deskAttachModel) renderStatusLine(w int) string {
 	}
 	text := strings.Join(parts, " · ")
 	if text == "" {
-		text = "Chat client only — decisions stay in quartermaster board / answer."
+		if m.responsesOnly {
+			text = "Responses-only mode (Ctrl-O or /activity for thinking & tools) — decisions stay in quartermaster board / answer."
+		} else {
+			text = "Chat client only — decisions stay in quartermaster board / answer."
+		}
 	}
 	style := ansiDim
 	switch m.statusTone {
@@ -723,6 +895,16 @@ func (m *deskAttachModel) renderStatusLine(w int) string {
 		return badgeStyle + badge + ansiReset + rest
 	}
 	return badgeStyle + badge + ansiReset + style + rest + ansiReset
+}
+
+func (m *deskAttachModel) headerActivityLabel() string {
+	if m.responsesOnly {
+		return "responses-only"
+	}
+	if m.showThinking {
+		return "thinking:on"
+	}
+	return "thinking:muted"
 }
 
 // Render renders the complete w×h terminal frame starting at cursor home with
@@ -747,11 +929,7 @@ func (m *deskAttachModel) Render(w, h int, _ time.Time) string {
 	if m.streamID != "" {
 		header += fmt.Sprintf(" · stream %s #%d", shortDisplayID(m.streamID), m.lastSeq)
 	}
-	if m.showThinking {
-		header += " · thinking:on"
-	} else {
-		header += " · thinking:muted"
-	}
+	header += " · " + m.headerActivityLabel()
 	top = append(top, deskAttachStyleLine(stateStyle, rpcViewOneLine(header), w))
 
 	if len(m.uncertain) > 0 {

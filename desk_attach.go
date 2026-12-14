@@ -22,7 +22,7 @@ import (
 // (refused under QUARTERMASTER_LAYER=exec), maintains a hard chat-only
 // authority wall, and detaches cleanly without disturbing the running daemon.
 
-const deskAttachUsage = "[--start] [--wait 30s] [--limit N] [--client ID] [--show-thinking] [--keybinds default|emacs|vim]"
+const deskAttachUsage = "[--start] [--wait 30s] [--limit N] [--client ID] [--show-activity] [--show-thinking] [--responses-only] [--keybinds default|emacs|vim]"
 
 const (
 	deskAttachEnterScreen = "\x1b[?1049h\x1b[?25l\x1b[?2004h"
@@ -75,12 +75,16 @@ type deskAttachClient interface {
 var _ deskAttachClient = (*DeskDaemonClient)(nil)
 
 type deskAttachOpts struct {
-	Start        bool
-	Wait         time.Duration
-	Limit        int
-	ClientID     string
-	ShowThinking bool
-	Keybinds     string
+	Start            bool
+	Wait             time.Duration
+	Limit            int
+	ClientID         string
+	ShowThinking     bool
+	ShowActivity     bool
+	ShowActivitySet  bool
+	ResponsesOnly    bool
+	ResponsesOnlySet bool
+	Keybinds         string
 
 	Stdin       io.Reader
 	Stdout      io.Writer
@@ -90,6 +94,54 @@ type deskAttachOpts struct {
 	RunTUI      func(ctx context.Context, cfg Config, opts deskAttachOpts) error
 	BackoffBase time.Duration
 	BackoffMax  time.Duration
+}
+
+func parseDeskAttachFlags(args []string) (deskAttachOpts, bool, error) {
+	fs := flag.NewFlagSet("desk attach", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	startFlag := fs.Bool("start", false, "start the supervised background desk daemon if stopped before attaching")
+	waitFlag := fs.Duration("wait", deskDaemonStartWait, "how long to wait for daemon readiness when --start is set")
+	limitFlag := fs.Int("limit", deskDaemonEventDefaultLimit, "initial snapshot UI event count")
+	clientFlag := fs.String("client", "", "optional client_id for submitted inputs")
+	showThinkingFlag := fs.Bool("show-thinking", false, "expand muted assistant thinking deltas on startup (implies full activity)")
+	showActivityFlag := fs.Bool("show-activity", false, "show full thinking and tool activity on startup (opt out of responses-only default)")
+	responsesOnlyFlag := fs.Bool("responses-only", true, "hide thinking lines and tool-execution rows on startup (default true; pass --responses-only=false or --show-activity for full activity)")
+	keybindsFlag := fs.String("keybinds", "", "composer editor keybind mode: default, emacs, or vim")
+	pos, err := interspersed(fs, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return deskAttachOpts{}, true, nil
+	}
+	if err != nil || len(pos) > 0 {
+		return deskAttachOpts{}, false, errors.New("usage: quartermaster desk attach " + deskAttachUsage)
+	}
+	keybindsSet := false
+	showActivitySet := false
+	responsesOnlySet := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "keybinds":
+			keybindsSet = true
+		case "show-activity":
+			showActivitySet = true
+		case "responses-only":
+			responsesOnlySet = true
+		}
+	})
+	if keybindsSet && strings.TrimSpace(*keybindsFlag) == "" {
+		return deskAttachOpts{}, false, fmt.Errorf("invalid --keybinds: unknown keybinds mode %q (want default, emacs, or vim)", *keybindsFlag)
+	}
+	return deskAttachOpts{
+		Start:            *startFlag,
+		Wait:             *waitFlag,
+		Limit:            *limitFlag,
+		ClientID:         *clientFlag,
+		ShowThinking:     *showThinkingFlag,
+		ShowActivity:     *showActivityFlag,
+		ShowActivitySet:  showActivitySet,
+		ResponsesOnly:    *responsesOnlyFlag,
+		ResponsesOnlySet: responsesOnlySet,
+		Keybinds:         *keybindsFlag,
+	}, false, nil
 }
 
 func deskAttachCmd(env commandEnv, args []string) error {
@@ -103,43 +155,18 @@ func deskAttachCmd(env commandEnv, args []string) error {
 			errLayer2Operator, op, layerEnv, layerExec, op)
 	}
 
-	fs := flag.NewFlagSet("desk attach", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	startFlag := fs.Bool("start", false, "start the supervised background desk daemon if stopped before attaching")
-	waitFlag := fs.Duration("wait", deskDaemonStartWait, "how long to wait for daemon readiness when --start is set")
-	limitFlag := fs.Int("limit", deskDaemonEventDefaultLimit, "initial snapshot UI event count")
-	clientFlag := fs.String("client", "", "optional client_id for submitted inputs")
-	showThinkingFlag := fs.Bool("show-thinking", false, "expand muted assistant thinking deltas on startup")
-	keybindsFlag := fs.String("keybinds", "", "composer editor keybind mode: default, emacs, or vim")
-	pos, err := interspersed(fs, args)
-	if errors.Is(err, flag.ErrHelp) {
+	opts, showHelp, err := parseDeskAttachFlags(args)
+	if showHelp {
 		_, err = fmt.Fprintln(env.Stdout, "usage: quartermaster desk attach", deskAttachUsage)
 		return err
 	}
-	if err != nil || len(pos) > 0 {
-		return errors.New("usage: quartermaster desk attach " + deskAttachUsage)
+	if err != nil {
+		return err
 	}
-	keybindsSet := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "keybinds" {
-			keybindsSet = true
-		}
-	})
-	if keybindsSet && strings.TrimSpace(*keybindsFlag) == "" {
-		return fmt.Errorf("invalid --keybinds: unknown keybinds mode %q (want default, emacs, or vim)", *keybindsFlag)
-	}
-
-	return runDeskAttach(env.Cfg, deskAttachOpts{
-		Start:        *startFlag,
-		Wait:         *waitFlag,
-		Limit:        *limitFlag,
-		ClientID:     *clientFlag,
-		ShowThinking: *showThinkingFlag,
-		Keybinds:     *keybindsFlag,
-		Stdin:        env.Stdin,
-		Stdout:       env.Stdout,
-		Getenv:       getenv,
-	})
+	opts.Stdin = env.Stdin
+	opts.Stdout = env.Stdout
+	opts.Getenv = getenv
+	return runDeskAttach(env.Cfg, opts)
 }
 
 func dialDeskAttachDefault() (deskAttachClient, bool) {
@@ -190,6 +217,34 @@ func resolveDeskAttachKeybinds(cfgVal, flagVal string) (deskAttachKeybindMode, e
 	return deskAttachKeybindEmacs, nil
 }
 
+func resolveDeskAttachResponsesOnly(cfgVal bool, opts deskAttachOpts) (bool, error) {
+	if opts.ResponsesOnlySet {
+		if opts.ResponsesOnly {
+			if opts.ShowActivity {
+				return false, errors.New("desk attach: --responses-only=true and --show-activity cannot be combined")
+			}
+			if opts.ShowThinking {
+				return false, errors.New("desk attach: --responses-only=true and --show-thinking cannot be combined")
+			}
+			return true, nil
+		}
+		if opts.ShowActivitySet && !opts.ShowActivity {
+			return false, errors.New("desk attach: --responses-only=false and --show-activity=false cannot be combined")
+		}
+		return false, nil
+	}
+	if opts.ShowActivitySet {
+		if !opts.ShowActivity && opts.ShowThinking {
+			return false, errors.New("desk attach: --show-activity=false and --show-thinking cannot be combined")
+		}
+		return !opts.ShowActivity, nil
+	}
+	if opts.ShowActivity || opts.ShowThinking {
+		return false, nil
+	}
+	return cfgVal, nil
+}
+
 func runDeskAttach(cfg Config, opts deskAttachOpts) error {
 	getenv := opts.Getenv
 	if getenv == nil {
@@ -205,6 +260,12 @@ func runDeskAttach(cfg Config, opts deskAttachOpts) error {
 		return err
 	}
 	opts.Keybinds = string(resolvedKeybinds)
+	resolvedResponsesOnly, err := resolveDeskAttachResponsesOnly(cfg.Desk.responsesOnly(), opts)
+	if err != nil {
+		return err
+	}
+	opts.ResponsesOnly = resolvedResponsesOnly
+	opts.ResponsesOnlySet = true
 	if opts.Limit <= 0 {
 		opts.Limit = deskDaemonEventDefaultLimit
 	}
@@ -346,9 +407,19 @@ func newDeskAttachSession(parent context.Context, opts deskAttachOpts, wake func
 			mode = parsed
 		}
 	}
+	responsesOnly := true
+	if opts.ResponsesOnlySet {
+		responsesOnly = opts.ResponsesOnly
+	} else if opts.ShowActivitySet {
+		responsesOnly = !opts.ShowActivity
+	} else if opts.ShowActivity || opts.ShowThinking {
+		responsesOnly = false
+	}
 	ctx, cancel := context.WithCancel(parent)
+	model := newDeskAttachModelWithKeybinds(opts.ClientID, opts.ShowThinking, mode)
+	model.responsesOnly = responsesOnly
 	return &deskAttachSession{
-		model:       newDeskAttachModelWithKeybinds(opts.ClientID, opts.ShowThinking, mode),
+		model:       model,
 		dial:        opts.Dial,
 		limit:       opts.Limit,
 		backoffBase: opts.BackoffBase,
