@@ -921,3 +921,116 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 		t.Error("unexpected manifest Content-Type")
 	}
 }
+
+func TestTapDeskSecurityHandoffStripXSSAndNoInlineAttributes(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, env.options())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	xssGoal := `"><svg onload=alert('handoff-goal')></script><script>alert(9)</script>`
+	xssSummary := `<img src=x onerror=alert('handoff-summary')>`
+	xssError := `<iframe src="javascript:alert('handoff-err')"></iframe>`
+
+	// Seed a decision_needed event that must be excluded from #desk-handoff-strip,
+	// plus an unacknowledged delegation_failed event carrying XSS payloads.
+	if _, err := writeDeskEvent(DeskEvent{
+		Kind:       DeskDecisionNeeded,
+		Bead:       "task-dec-xss",
+		ExpectHash: "deadbeef",
+		Question:   `<script>alert('dec')</script>`,
+		At:         now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dlg, err := CreateDelegation(DelegationRequest{
+		Goal:      xssGoal,
+		Bead:      "task-xss-strip",
+		CreatedBy: "operator",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReplyDelegation(dlg.ID, DelegationReply{
+		State:   DelegationBlocked,
+		Summary: xssSummary,
+		Error:   xssError,
+		By:      "coordinator",
+	}, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeDeskEvent(DeskEvent{
+		Kind:         DeskDelegationFailed,
+		DelegationID: dlg.ID,
+		Bead:         "task-xss-strip",
+		Question:     xssGoal,
+		Reason:       DelegationBlocked,
+		Summary:      xssSummary,
+		Evidence:     []string{xssError},
+		At:           now.Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) {
+		return client, true
+	})
+	s.inbox.listDelegations = ListDelegations
+
+	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/inbox", nil, nil, tapPhoneAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /inbox = %d", rec.Code)
+	}
+	tapGuardDeniesFraming(t, "GET /inbox", rec)
+	body := rec.Body.String()
+	for _, forbidden := range []string{
+		"<script>alert(",
+		"<img src=x onerror=",
+		"<svg onload=",
+		"<iframe src=",
+		`href="javascript:`,
+		`src="javascript:`,
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("GET /inbox leaked unescaped payload %q", forbidden)
+		}
+	}
+	for _, wantEscaped := range []string{
+		"&lt;svg onload=alert(&#39;handoff-goal&#39;)&gt;",
+		"&lt;img src=x onerror=alert(&#39;handoff-summary&#39;)&gt;",
+		"&lt;iframe src=&#34;javascript:alert(&#39;handoff-err&#39;)&#34;&gt;&lt;/iframe&gt;",
+	} {
+		if !strings.Contains(body, wantEscaped) {
+			t.Errorf("GET /inbox missing escaped handoff content %q", wantEscaped)
+		}
+	}
+
+	strip := parseDeskHandoffStripNode(t, body)
+	if strip.hasClass("hidden") {
+		t.Fatal("expected #desk-handoff-strip visible for unacked delegation_failed result")
+	}
+	rows := strip.findByClass("handoff-row")
+	if len(rows) != 1 || rows[0].Attrs["data-handoff-id"] != dlg.ID {
+		t.Fatalf("expected exactly 1 row for %s, got %d", dlg.ID, len(rows))
+	}
+	strip.walkAll(func(n *parsedHTMLNode) {
+		switch n.Tag {
+		case "div", "span", "button":
+		default:
+			t.Errorf("unexpected HTML element <%s> inside #desk-handoff-strip", n.Tag)
+		}
+		for attr := range n.Attrs {
+			if strings.HasPrefix(attr, "on") || attr == "style" {
+				t.Errorf("forbidden inline attribute %q on <%s> inside #desk-handoff-strip", attr, n.Tag)
+			}
+		}
+	})
+	stripText := strip.fullText()
+	for _, wantText := range []string{xssGoal, xssSummary, xssError} {
+		if !strings.Contains(stripText, wantText) {
+			t.Errorf("#desk-handoff-strip missing safely decoded text %q", wantText)
+		}
+	}
+	if strings.Contains(stripText, "decision_needed") || strings.Contains(stripText, "task-dec-xss") {
+		t.Errorf("#desk-handoff-strip leaked decision_needed event: %q", stripText)
+	}
+}

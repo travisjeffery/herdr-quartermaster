@@ -215,10 +215,16 @@ h1{font-size:1.15rem;margin:0;letter-spacing:-0.015em;white-space:nowrap}
 .desk-handoff-title{font-weight:700;margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:6px}
 .handoff-list{display:flex;flex-direction:column;gap:5px}
 .handoff-row{
-  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
-  padding:5px 8px;border-radius:7px;background:var(--surface);border:1px solid var(--border);
+  display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  padding:7px 9px;border-radius:8px;background:var(--surface);border:1px solid var(--border);
 }
+.handoff-body{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1 1 200px}
 .handoff-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.handoff-id{font-size:.74rem;color:var(--muted)}
+.handoff-title{font-size:.84rem;font-weight:600;color:var(--text);word-break:break-word}
+.handoff-summary{font-size:.79rem;color:var(--muted);white-space:pre-wrap;word-break:break-word}
+.handoff-summary.err{color:var(--crit)}
+.handoff-row .btn{flex:none;align-self:center}
 
 .desk-timeline-wrap{position:relative;flex:1;min-height:220px;display:flex;flex-direction:column;overflow:hidden}
 .desk-timeline{

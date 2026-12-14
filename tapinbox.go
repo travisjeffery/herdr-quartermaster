@@ -426,6 +426,7 @@ type inboxSnapshot struct {
 	Proposals       []inboxDistillProposal `json:"proposals"`
 	ReadyToMerge    []inboxReadyPR         `json:"ready_to_merge"`
 	Delegations     []inboxDelegation      `json:"delegations,omitempty"`
+	HandoffResults  []inboxHandoffResult   `json:"handoff_results,omitempty"`
 	Fleet           []inboxFleetThread     `json:"fleet,omitempty"`
 	FleetCounts     inboxFleetCounts       `json:"fleet_counts,omitempty"`
 	Desk            *inboxDeskSummary      `json:"desk,omitempty"`
@@ -1293,7 +1294,8 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		snap.Proposals = proposals
 	}
 
-	if dlgs, activeD, parkedD, recentD, derr := s.collectInboxDelegations(); derr != nil {
+	deskEvs, _ := readDeskEvents()
+	if dlgs, activeD, parkedD, recentD, derr := s.collectInboxDelegations(deskEvs); derr != nil {
 		snap.Warnings = append(snap.Warnings, "delegations unavailable: "+derr.Error())
 	} else {
 		snap.Delegations = dlgs
@@ -1301,6 +1303,7 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		snap.FleetCounts.ParkedDelegations = parkedD
 		snap.FleetCounts.RecentDelegations = recentD
 	}
+	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)
 
 	deskSummary := s.deskStatusNow(ctx)
 	snap.Desk = &deskSummary
@@ -2368,7 +2371,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         <span>Render-only stream &amp; chat input · Decision cards require explicit card confirmation</span>
       </div>
       <div id="desk-banners" class="desk-banners">{{if or (not .Desk) (not .Desk.Alive)}}<div class="desk-banner offline"><div class="desk-banner-title"><span>Background desk daemon is offline (opt-in)</span></div><div class="desk-banner-body">Needs You decision cards and Delegations &amp; Fleet remain fully active. Start the opt-in daemon with <code>quartermaster desk daemon start</code> to enable live streaming chat. Any unsent draft stays saved locally in this browser.</div></div>{{end}}</div>
-      <div id="desk-handoff-strip" class="desk-handoff hidden"></div>
+      <div id="desk-handoff-strip" class="desk-handoff{{if eq (len .HandoffResults) 0}} hidden{{end}}">{{if gt (len .HandoffResults) 0}}<div class="desk-handoff-title"><span>Pending delegation results ({{len .HandoffResults}})</span></div><div class="handoff-list">{{range .HandoffResults}}<div class="handoff-row" data-handoff-id="{{.ID}}" data-handoff-kind="{{.Kind}}" data-handoff-state="{{.State}}"{{if .Bead}} data-handoff-bead="{{.Bead}}"{{end}}><div class="handoff-body"><div class="handoff-meta"><span class="tag{{if .Tone}} {{.Tone}}{{end}}">{{.State}}</span>{{if .Bead}}<span class="tag mono">{{.Bead}}</span>{{end}}<span class="handoff-id mono">{{.ID}}</span></div>{{if .Title}}<div class="handoff-title">{{.Title}}</div>{{end}}{{if .Summary}}<div class="handoff-summary">{{.Summary}}</div>{{end}}{{if .Error}}<div class="handoff-summary handoff-error err">{{.Error}}</div>{{end}}</div><button type="button" class="btn btn-sm" data-desk-ack="{{.ID}}"{{if or (not $.Desk) (not $.Desk.Alive)}} disabled{{end}}>Ack</button></div>{{end}}</div>{{end}}</div>
       <div class="desk-timeline-wrap">
         <div id="desk-timeline" class="desk-timeline" role="log" aria-live="polite" aria-relevant="additions text">
           <div class="desk-empty">{{if and .Desk .Desk.Alive}}Connecting to desk stream…{{else}}No desk chat history yet.{{end}}</div>
@@ -2697,7 +2700,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         <div class="sec-empty">No active, parked, or recent delegations.</div>
       {{end}}
       {{range .Delegations}}
-      <article class="fleet-row">
+      <article class="fleet-row" data-delegation-id="{{.ID}}" data-delegation-state="{{if .Canceled}}canceled{{else}}{{.State}}{{end}}"{{if .Bead}} data-delegation-bead="{{.Bead}}"{{end}}{{if .NeedsAck}} data-delegation-needs-ack="1"{{end}}>
         <div class="fleet-row-head">
           <span class="bead">{{.ID}}</span>
           <span class="tag {{delegationTone .State .Canceled}}">{{if .Canceled}}canceled{{else}}{{.State}}{{end}}</span>
@@ -2706,7 +2709,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         </div>
         <div class="dlg-goal">{{.Goal}}</div>
         {{if .Summary}}<div class="dlg-summary">{{.Summary}}</div>{{end}}
-        {{if .Error}}<div class="dlg-summary">{{.Error}}</div>{{end}}
+        {{if .Error}}<div class="dlg-summary dlg-error">{{.Error}}</div>{{end}}
         <div class="fleet-row-sub">
           <span>Updated {{fmtTime .UpdatedAt}}</span>
           {{if gt (len .Beads) 0}}<span>Beads: {{range $i, $bid := .Beads}}{{if $i}}, {{end}}{{$bid}}{{end}}</span>{{end}}

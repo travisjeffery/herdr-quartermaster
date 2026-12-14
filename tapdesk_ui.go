@@ -119,6 +119,17 @@ type inboxDelegation struct {
 	NeedsAck   bool       `json:"needs_ack,omitempty"`
 }
 
+type inboxHandoffResult struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	State   string `json:"state"`
+	Tone    string `json:"tone,omitempty"`
+	Bead    string `json:"bead,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Summary string `json:"summary,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
 type inboxFleetThread struct {
 	Bead        string `json:"bead"`
 	Title       string `json:"title"`
@@ -154,7 +165,7 @@ type inboxFleetCounts struct {
 	TotalThreads      int `json:"total_threads,omitempty"`
 }
 
-func (s *tapServer) collectInboxDelegations() ([]inboxDelegation, int, int, int, error) {
+func (s *tapServer) collectInboxDelegations(deskEvs []DeskEventItem) ([]inboxDelegation, int, int, int, error) {
 	listFn := ListDelegations
 	if s.inbox != nil && s.inbox.listDelegations != nil {
 		listFn = s.inbox.listDelegations
@@ -168,11 +179,9 @@ func (s *tapServer) collectInboxDelegations() ([]inboxDelegation, int, int, int,
 	}
 
 	unackedResults := map[string]bool{}
-	if deskEvs, derr := readDeskEvents(); derr == nil {
-		for _, e := range deskEvs {
-			if deskDelegationResult(e.Kind) && e.DelegationID != "" {
-				unackedResults[e.DelegationID] = true
-			}
+	for _, e := range deskEvs {
+		if deskDelegationResult(e.Kind) && e.DelegationID != "" {
+			unackedResults[e.DelegationID] = true
 		}
 	}
 
@@ -212,6 +221,139 @@ func (s *tapServer) collectInboxDelegations() ([]inboxDelegation, int, int, int,
 	out = append(out, parked...)
 	out = append(out, recent...)
 	return out, len(active), len(parked), len(recent), nil
+}
+
+func delegationResultDisplay(kind DeskEventKind, d *inboxDelegation, reason string) (state, tone string) {
+	if d != nil {
+		if d.Canceled {
+			return "canceled", delegationBadgeTone(d.State, true)
+		}
+		if st := strings.TrimSpace(d.State); st != "" && delegationTerminal(st) {
+			if t := delegationBadgeTone(st, false); t != "" {
+				return st, t
+			}
+			return st, "med"
+		}
+	}
+	if r := strings.TrimSpace(reason); r != "" {
+		if strings.EqualFold(r, "canceled") {
+			return "canceled", delegationBadgeTone("", true)
+		}
+		if t := delegationBadgeTone(r, false); t != "" {
+			return r, t
+		}
+		if kind == DeskDelegationDone {
+			return r, "ok"
+		}
+		return r, "crit"
+	}
+	if kind == DeskDelegationDone {
+		return DelegationDone, "ok"
+	}
+	return "failed", "crit"
+}
+
+func delegationResultFallbackTitle(kind DeskEventKind, state string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case DelegationDone:
+		return "Delegation completed"
+	case DelegationBlocked:
+		return "Delegation blocked"
+	case DelegationNeedsTJ:
+		return "Delegation needs decision"
+	case "canceled":
+		return "Delegation canceled"
+	}
+	if kind == DeskDelegationDone {
+		return "Delegation completed"
+	}
+	return "Delegation failed"
+}
+
+func firstTrimmedText(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func buildInboxHandoffResult(e DeskEventItem, d *inboxDelegation) inboxHandoffResult {
+	state, tone := delegationResultDisplay(e.Kind, d, e.Reason)
+	var dBead, dGoal, dSummary, dErr string
+	if d != nil {
+		dBead, dGoal, dSummary, dErr = d.Bead, d.Goal, d.Summary, d.Error
+	}
+	bead := firstTrimmedText(e.Bead, dBead)
+	title := firstTrimmedText(dGoal, e.Question)
+	summary := firstTrimmedText(dSummary, e.Summary)
+	errText := firstTrimmedText(append([]string{dErr}, e.Evidence...)...)
+
+	if errText == summary {
+		errText = ""
+	}
+	if title == "" {
+		switch {
+		case summary != "":
+			title, summary = summary, ""
+		case errText != "":
+			title, errText = errText, ""
+		default:
+			title = delegationResultFallbackTitle(e.Kind, state)
+		}
+	}
+	if summary == title {
+		summary = ""
+	}
+	if errText == title || errText == summary {
+		errText = ""
+	}
+	return inboxHandoffResult{
+		ID:      strings.TrimSpace(e.DelegationID),
+		Kind:    string(e.Kind),
+		State:   state,
+		Tone:    tone,
+		Bead:    bead,
+		Title:   title,
+		Summary: summary,
+		Error:   errText,
+	}
+}
+
+// collectInboxHandoffResults projects ONLY actionable unacknowledged
+// delegation results (delegation_done / delegation_failed) for the /inbox
+// handoff strip, excluding raw decision_needed events that already appear in
+// Needs You cards.
+func collectInboxHandoffResults(deskEvs []DeskEventItem, dlgs []inboxDelegation) []inboxHandoffResult {
+	if len(deskEvs) == 0 {
+		return nil
+	}
+	byID := make(map[string]inboxDelegation, len(dlgs))
+	for _, d := range dlgs {
+		if d.ID != "" {
+			byID[d.ID] = d
+		}
+	}
+	seen := make(map[string]bool)
+	var out []inboxHandoffResult
+	for _, e := range deskEvs {
+		if !deskDelegationResult(e.Kind) {
+			continue
+		}
+		id := strings.TrimSpace(e.DelegationID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+
+		var d *inboxDelegation
+		if found, ok := byID[id]; ok {
+			d = &found
+		}
+		out = append(out, buildInboxHandoffResult(e, d))
+	}
+	return out
 }
 
 func fleetGroupRank(g Group) int {

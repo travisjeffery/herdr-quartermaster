@@ -162,11 +162,118 @@
     }
   };
 
+  const firstText = (...vals) => {
+    for (const v of vals) {
+      if (typeof v === 'string') {
+        const trimmed = v.trim();
+        if (trimmed) return trimmed;
+      }
+    }
+    return '';
+  };
+
   const isResultRefKind = (kind) =>
     kind === 'delegation_done' ||
     kind === 'delegation_failed' ||
     kind === 'delegation_blocked' ||
     kind === 'delegation_needs_tj';
+
+  const isActionableHandoffRef = (ref) =>
+    Boolean(ref && typeof ref === 'object' && firstText(ref.id) && isResultRefKind(ref.kind));
+
+  const TERMINAL_DELEGATION_BADGES = Object.assign(Object.create(null), {
+    done: { label: 'done', tone: 'ok' },
+    blocked: { label: 'blocked', tone: 'crit' },
+    needs_tj: { label: 'needs_tj', tone: 'high' },
+    canceled: { label: 'canceled', tone: 'crit' },
+    failed: { label: 'failed', tone: 'crit' },
+  });
+
+  const KIND_DELEGATION_BADGES = Object.assign(Object.create(null), {
+    delegation_done: { label: 'done', tone: 'ok' },
+    delegation_blocked: { label: 'blocked', tone: 'crit' },
+    delegation_needs_tj: { label: 'needs_tj', tone: 'high' },
+    delegation_failed: { label: 'failed', tone: 'crit' },
+  });
+
+  const DELEGATION_FALLBACK_TITLES = Object.assign(Object.create(null), {
+    done: 'Delegation completed',
+    blocked: 'Delegation blocked',
+    needs_tj: 'Delegation needs decision',
+    canceled: 'Delegation canceled',
+    failed: 'Delegation failed',
+  });
+
+  const isTerminalDelegationState = (raw) =>
+    Boolean(TERMINAL_DELEGATION_BADGES[firstText(raw).toLowerCase()]);
+
+  const mapDelegationResultBadge = (kind, rawState) =>
+    TERMINAL_DELEGATION_BADGES[firstText(rawState).toLowerCase()] ||
+    KIND_DELEGATION_BADGES[kind] || { label: kind || 'result', tone: 'med' };
+
+  const fallbackDelegationResultTitle = (kind, label) =>
+    DELEGATION_FALLBACK_TITLES[label] ||
+    (kind === 'delegation_done' ? 'Delegation completed' : 'Delegation failed');
+
+  const resolveDelegationDisplay = (ref, meta) => {
+    const id = firstText(ref?.id);
+    const refState = isTerminalDelegationState(ref?.state) ? ref.state : '';
+    const metaState = isTerminalDelegationState(meta?.state) ? meta.state : '';
+    const badge = mapDelegationResultBadge(ref?.kind, firstText(refState, metaState));
+    const bead = firstText(ref?.bead, ref?.subject, meta?.bead);
+    let title = firstText(ref?.title, ref?.goal, meta?.title);
+    let summary = firstText(ref?.summary, meta?.summary);
+    let errText = firstText(ref?.error, meta?.error);
+    const hasCopy = Boolean(title || summary || errText);
+
+    if (errText === summary) errText = '';
+    if (!title) {
+      if (summary) {
+        title = summary;
+        summary = '';
+      } else if (errText) {
+        title = errText;
+        errText = '';
+      } else {
+        title = fallbackDelegationResultTitle(ref?.kind, badge.label);
+      }
+    }
+    if (summary === title) summary = '';
+    if (errText === title || errText === summary) errText = '';
+
+    const staleState = Boolean(meta?.state) && !isTerminalDelegationState(meta.state);
+    return {
+      id,
+      kind: ref?.kind || '',
+      badge,
+      bead,
+      title,
+      summary,
+      error: errText,
+      needsMetaRefresh: (Boolean(id) && !hasCopy) || staleState,
+    };
+  };
+
+  const findFirstDescendantByClass = (root, cls) => {
+    if (!root?.childNodes) return null;
+    for (const child of root.childNodes) {
+      if (child?.classList?.contains?.(cls)) return child;
+      const nested = findFirstDescendantByClass(child, cls);
+      if (nested) return nested;
+    }
+    return null;
+  };
+
+  const findDescendantsByAttr = (root, attr, out = []) => {
+    if (!root?.childNodes) return out;
+    for (const child of root.childNodes) {
+      if (typeof child?.getAttribute === 'function' && child.getAttribute(attr)) {
+        out.push(child);
+      }
+      findDescendantsByAttr(child, attr, out);
+    }
+    return out;
+  };
 
   const fallbackCopy = (text, onDone) => {
     try {
@@ -361,6 +468,10 @@
       uncertain: [],
       handoffRefs: [],
       handoffOverflow: 0,
+      ssrHandoffRefs: [],
+      delegationsById: Object.create(null),
+      inboxMetaSeq: 0,
+      pendingOverflowReconcile: false,
       ackedIds: Object.create(null),
       liveAckedIds: Object.create(null),
       openThinking: Object.create(null),
@@ -572,7 +683,190 @@
       }
     };
 
+    const upsertDelegationMeta = (entry) => {
+      const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
+      if (!id) return;
+      const prev = state.delegationsById[id] || {};
+      state.delegationsById[id] = {
+        id,
+        kind: (entry.kind || prev.kind || '').trim(),
+        state: (entry.state || prev.state || '').trim(),
+        bead: (entry.bead || entry.subject || prev.bead || '').trim(),
+        title: (entry.title || entry.goal || prev.title || '').trim(),
+        summary: (entry.summary || prev.summary || '').trim(),
+        error: (entry.error || prev.error || '').trim(),
+        needsAck: entry.needsAck !== undefined ? Boolean(entry.needsAck) : Boolean(prev.needsAck),
+      };
+    };
+
+    const hydrateDelegationsFromDOM = () => {
+      for (const row of findDescendantsByAttr(dom.handoffWrap, 'data-handoff-id')) {
+        const id = (row.getAttribute('data-handoff-id') || '').trim();
+        const kind = (row.getAttribute('data-handoff-kind') || '').trim();
+        if (!id || !isResultRefKind(kind)) continue;
+        const bead = (row.getAttribute('data-handoff-bead') || '').trim();
+        const st = (row.getAttribute('data-handoff-state') || '').trim();
+        const titleNode = findFirstDescendantByClass(row, 'handoff-title');
+        const errNode = findFirstDescendantByClass(row, 'handoff-error');
+        const summaryNode = findFirstDescendantByClass(row, 'handoff-summary');
+        const title = (titleNode?.textContent || '').trim();
+        const summary =
+          summaryNode && summaryNode !== errNode ? (summaryNode.textContent || '').trim() : '';
+        const errText = (errNode?.textContent || '').trim();
+        upsertDelegationMeta({
+          id,
+          kind,
+          state: st,
+          bead,
+          title,
+          summary,
+          error: errText,
+          needsAck: true,
+        });
+        state.ssrHandoffRefs.push({
+          kind,
+          id,
+          subject: bead,
+          state: st,
+          title,
+          summary,
+          error: errText,
+        });
+      }
+
+      const dlgSection = document.getElementById('delegations');
+      for (const card of findDescendantsByAttr(dlgSection, 'data-delegation-id')) {
+        const id = (card.getAttribute('data-delegation-id') || '').trim();
+        if (!id) continue;
+        const st = (card.getAttribute('data-delegation-state') || '').trim();
+        const bead = (card.getAttribute('data-delegation-bead') || '').trim();
+        const needsAck = card.getAttribute('data-delegation-needs-ack') === '1';
+        const titleNode = findFirstDescendantByClass(card, 'dlg-goal');
+        const errNode = findFirstDescendantByClass(card, 'dlg-error');
+        const summaryNode = findFirstDescendantByClass(card, 'dlg-summary');
+        const title = (titleNode?.textContent || '').trim();
+        const summary =
+          summaryNode && summaryNode !== errNode ? (summaryNode.textContent || '').trim() : '';
+        const errText = (errNode?.textContent || '').trim();
+        upsertDelegationMeta({
+          id,
+          state: st,
+          bead,
+          title,
+          summary,
+          error: errText,
+          needsAck,
+        });
+      }
+    };
+
+    const normalizeActionableRef = (ref) => {
+      if (!isActionableHandoffRef(ref)) return null;
+      const normalized = {
+        kind: ref.kind,
+        id: ref.id.trim(),
+        subject: typeof ref.subject === 'string' ? ref.subject.trim() : '',
+        bead: typeof ref.bead === 'string' ? ref.bead.trim() : '',
+        state: typeof ref.state === 'string' ? ref.state.trim() : '',
+        title: typeof ref.title === 'string' ? ref.title.trim() : '',
+        goal: typeof ref.goal === 'string' ? ref.goal.trim() : '',
+        summary: typeof ref.summary === 'string' ? ref.summary.trim() : '',
+        error: typeof ref.error === 'string' ? ref.error.trim() : '',
+        fromSSR: Boolean(ref.fromSSR),
+      };
+      if (
+        normalized.title ||
+        normalized.goal ||
+        normalized.summary ||
+        normalized.error ||
+        normalized.state
+      ) {
+        upsertDelegationMeta(normalized);
+      }
+      return normalized;
+    };
+
+    const mergeActionableHandoffRefs = (incoming) => {
+      if (!Array.isArray(incoming) || incoming.length === 0) return false;
+      let changed = false;
+      const indexById = Object.create(null);
+      for (let i = 0; i < state.handoffRefs.length; i += 1) {
+        indexById[state.handoffRefs[i].id] = i;
+      }
+      for (const raw of incoming) {
+        const ref = normalizeActionableRef(raw);
+        if (!ref || state.liveAckedIds[ref.id]) continue;
+        const existingIdx = indexById[ref.id];
+        if (existingIdx !== undefined) {
+          const prev = state.handoffRefs[existingIdx];
+          state.handoffRefs[existingIdx] = {
+            ...prev,
+            kind: ref.kind || prev.kind,
+            subject: ref.subject || prev.subject,
+            bead: ref.bead || prev.bead,
+            state: ref.state || prev.state,
+            title: ref.title || prev.title,
+            goal: ref.goal || prev.goal,
+            summary: ref.summary || prev.summary,
+            error: ref.error || prev.error,
+            fromSSR: prev.fromSSR && ref.fromSSR,
+          };
+          changed = true;
+        } else {
+          indexById[ref.id] = state.handoffRefs.length;
+          state.handoffRefs.push(ref);
+          changed = true;
+        }
+      }
+      return changed;
+    };
+
+    const resolveDelegationResult = (ref) => {
+      const id = firstText(ref?.id);
+      return resolveDelegationDisplay(ref, (id && state.delegationsById[id]) || null);
+    };
+
+    const buildHandoffResultRow = (ref, allowAck, isAcked) => {
+      const info = resolveDelegationResult(ref);
+      const row = el('div', 'handoff-row');
+      if (info.id) row.setAttribute('data-handoff-id', info.id);
+      if (info.kind) row.setAttribute('data-handoff-kind', info.kind);
+      if (info.badge.label) row.setAttribute('data-handoff-state', info.badge.label);
+      if (info.bead) row.setAttribute('data-handoff-bead', info.bead);
+
+      const body = el('div', 'handoff-body');
+      const meta = el('div', 'handoff-meta');
+      meta.appendChild(
+        el('span', info.badge.tone ? `tag ${info.badge.tone}` : 'tag', info.badge.label),
+      );
+      if (info.bead) meta.appendChild(el('span', 'tag mono', info.bead));
+      if (info.id) meta.appendChild(el('span', 'handoff-id mono', info.id));
+      body.appendChild(meta);
+
+      if (info.title) body.appendChild(el('div', 'handoff-title', info.title));
+      if (info.summary) body.appendChild(el('div', 'handoff-summary', info.summary));
+      if (info.error) body.appendChild(el('div', 'handoff-summary handoff-error err', info.error));
+      row.appendChild(body);
+
+      if (allowAck && info.id) {
+        if (isAcked) {
+          row.appendChild(el('span', 'tag', 'Acked'));
+        } else {
+          const ackBtn = el('button', 'btn btn-sm', 'Ack');
+          ackBtn.type = 'button';
+          ackBtn.setAttribute('data-desk-ack', info.id);
+          ackBtn.disabled = !state.alive || state.revoked;
+          ackBtn.addEventListener('click', () => ackResultIds([info.id], ackBtn));
+          row.appendChild(ackBtn);
+        }
+      }
+      return row;
+    };
+
     const buildHandoffRow = (ref, allowAck, isAcked) => {
+      if (isActionableHandoffRef(ref)) {
+        return buildHandoffResultRow(ref, allowAck, isAcked);
+      }
       const row = el('div', 'handoff-row');
       const meta = el('div', 'handoff-meta');
       meta.appendChild(el('span', 'tag med', ref.kind));
@@ -580,38 +874,118 @@
       if (ref.subject) meta.appendChild(el('span', 'card-sub ms-at', ref.subject));
       if (ref.expect_hash) meta.appendChild(el('span', 'tag', `[${ref.expect_hash}]`));
       row.appendChild(meta);
-
-      if (allowAck && isResultRefKind(ref.kind) && !isAcked) {
-        const ackBtn = el('button', 'btn btn-sm', 'Ack');
-        ackBtn.type = 'button';
-        ackBtn.disabled = !state.alive || state.revoked;
-        ackBtn.addEventListener('click', () => ackResultIds([ref.id], ackBtn));
-        row.appendChild(ackBtn);
-      }
       return row;
     };
 
     const renderHandoffStrip = () => {
       if (!dom.handoffWrap) return;
       clearChildren(dom.handoffWrap);
-      const visible = state.handoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
+      const visible = state.handoffRefs.filter(
+        (ref) => isActionableHandoffRef(ref) && !state.liveAckedIds[ref.id],
+      );
       if (visible.length === 0) {
         dom.handoffWrap.classList.add('hidden');
         return;
       }
       dom.handoffWrap.classList.remove('hidden');
-      const overflowSuffix = state.handoffOverflow > 0 ? ` +${state.handoffOverflow} more` : '';
       const title = el('div', 'desk-handoff-title');
-      title.appendChild(
-        el('span', '', `Pending handoff references (${visible.length}${overflowSuffix})`),
-      );
+      title.appendChild(el('span', '', `Pending delegation results (${visible.length})`));
       dom.handoffWrap.appendChild(title);
 
       const list = el('div', 'handoff-list');
       for (const ref of visible) {
-        list.appendChild(buildHandoffRow(ref, true, Boolean(state.liveAckedIds[ref.id])));
+        list.appendChild(buildHandoffResultRow(ref, true, false));
       }
       dom.handoffWrap.appendChild(list);
+    };
+
+    const collectInboxResultsFromPayload = (body) => {
+      const liveResults = [];
+      if (Array.isArray(body?.handoff_results)) {
+        for (const hr of body.handoff_results) {
+          if (!hr?.id) continue;
+          const kind = hr.kind || (hr.state === 'done' ? 'delegation_done' : 'delegation_failed');
+          const rec = {
+            kind,
+            id: hr.id,
+            subject: hr.bead || '',
+            state: hr.state || '',
+            title: hr.title || '',
+            summary: hr.summary || '',
+            error: hr.error || '',
+            needsAck: true,
+          };
+          upsertDelegationMeta(rec);
+          liveResults.push(rec);
+        }
+      }
+      if (Array.isArray(body?.delegations)) {
+        for (const d of body.delegations) {
+          if (!d?.id) continue;
+          const st = d.canceled ? 'canceled' : d.state || '';
+          const rec = {
+            kind: st === 'done' ? 'delegation_done' : 'delegation_failed',
+            id: d.id,
+            subject: d.bead || '',
+            state: st,
+            title: d.goal || '',
+            summary: d.summary || '',
+            error: d.error || '',
+            needsAck: Boolean(d.needs_ack),
+          };
+          upsertDelegationMeta(rec);
+          if (d.needs_ack) liveResults.push(rec);
+        }
+      }
+      return liveResults;
+    };
+
+    const refreshDelegationMetadata = async (reconcileOverflow) => {
+      if (state.revoked) return;
+      if (reconcileOverflow) state.pendingOverflowReconcile = true;
+      const reqSeq = ++state.inboxMetaSeq;
+      try {
+        const resp = await fetch('/inbox.json', {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+        });
+        const res = await parseJSONResponse(resp);
+        if (res.status === 403 || res.status === 401) {
+          state.revoked = true;
+          state.connection = 'revoked';
+          cancelStream();
+          renderAll();
+          return;
+        }
+        if (state.revoked || reqSeq !== state.inboxMetaSeq || !res.ok || !res.body) {
+          return;
+        }
+        const shouldReconcile = state.pendingOverflowReconcile;
+        state.pendingOverflowReconcile = false;
+        const liveResults = collectInboxResultsFromPayload(res.body);
+        if (shouldReconcile) {
+          const merged = [];
+          const seen = Object.create(null);
+          for (const raw of liveResults) {
+            const norm = normalizeActionableRef(raw);
+            if (!norm || state.liveAckedIds[norm.id] || seen[norm.id]) continue;
+            seen[norm.id] = true;
+            merged.push(norm);
+          }
+          for (const ref of state.handoffRefs) {
+            if (!ref || ref.fromSSR || state.liveAckedIds[ref.id] || seen[ref.id]) continue;
+            seen[ref.id] = true;
+            merged.push(ref);
+          }
+          state.handoffRefs = merged;
+          state.ssrHandoffRefs = merged.map((ref) => ({ ...ref, fromSSR: true }));
+        }
+        renderHandoffStrip();
+      } catch {
+        // Best-effort metadata enrichment; fallback labels remain visible.
+      }
     };
 
     const ensureInputEntry = (inputId, text, at, stateStr, errMsg, forceState) => {
@@ -879,8 +1253,18 @@
             overflow: ev.refs_overflow || 0,
           });
           if (!fromSnapshot && Array.isArray(ev.refs)) {
-            state.handoffRefs = ev.refs;
-            state.handoffOverflow = ev.refs_overflow || 0;
+            const hasOverflow = (ev.refs_overflow || 0) > 0;
+            const mergedAny = mergeActionableHandoffRefs(ev.refs);
+            if (hasOverflow) {
+              refreshDelegationMetadata(true);
+            } else if (mergedAny) {
+              const needsMeta = state.handoffRefs.some(
+                (ref) => !state.liveAckedIds[ref.id] && resolveDelegationResult(ref).needsMetaRefresh,
+              );
+              if (needsMeta) {
+                refreshDelegationMetadata(false);
+              }
+            }
           }
           break;
         case 'desk_ack': {
@@ -888,6 +1272,10 @@
           for (const id of ids) {
             state.ackedIds[id] = true;
             if (!fromSnapshot) state.liveAckedIds[id] = true;
+          }
+          if (!fromSnapshot && ids.length > 0) {
+            state.handoffRefs = state.handoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
+            state.ssrHandoffRefs = state.ssrHandoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
           }
           state.items.push({
             type: 'notice',
@@ -994,14 +1382,29 @@
       state.lastSeq = typeof snap.last_seq === 'number' ? snap.last_seq : 0;
       state.cursor = snap.cursor || (state.streamId ? `${state.streamId}:${state.lastSeq}` : '');
       state.uncertain = Array.isArray(snap.uncertain_inputs) ? snap.uncertain_inputs.slice() : [];
-      state.handoffRefs = Array.isArray(snap.handoff_refs) ? snap.handoff_refs.slice() : [];
+      state.inboxMetaSeq += 1;
+      state.pendingOverflowReconcile = false;
       state.handoffOverflow = snap.handoff_overflow || 0;
+      state.handoffRefs = [];
+      if (Array.isArray(snap.handoff_refs)) {
+        mergeActionableHandoffRefs(snap.handoff_refs);
+      }
+      if (state.handoffOverflow > 0 && state.ssrHandoffRefs.length > 0) {
+        mergeActionableHandoffRefs(state.ssrHandoffRefs.map((ref) => ({ ...ref, fromSSR: true })));
+      }
 
       reconcileReplayedTurns(st);
 
       // Never overwrite dom.input.value: unsent drafts remain strictly client-owned.
       state.connection = state.alive ? 'connecting' : 'offline';
       renderAll();
+
+      const needsMeta = state.handoffRefs.some(
+        (ref) => !state.liveAckedIds[ref.id] && resolveDelegationResult(ref).needsMetaRefresh,
+      );
+      if (state.handoffOverflow > 0 || needsMeta) {
+        refreshDelegationMetadata(state.handoffOverflow > 0);
+      }
     };
 
     const isNearBottom = () => {
@@ -1575,7 +1978,7 @@
       try {
         const res = await postJSON('/inbox/desk/ack', { ids });
         if (!res.ok) {
-          if (btn) btn.disabled = false;
+          if (btn) btn.disabled = !state.alive || state.revoked;
           setComposerNotice(res.body?.error || `Ack failed (HTTP ${res.status}).`, 'err');
           return;
         }
@@ -1583,14 +1986,18 @@
           state.ackedIds[id] = true;
           state.liveAckedIds[id] = true;
         }
+        state.handoffRefs = state.handoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
+        state.ssrHandoffRefs = state.ssrHandoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
         syncControls();
         renderHandoffStrip();
         renderTimeline();
       } catch {
-        if (btn) btn.disabled = false;
+        if (btn) btn.disabled = !state.alive || state.revoked;
         setComposerNotice('Network error acknowledging result.', 'err');
       }
     };
+
+    hydrateDelegationsFromDOM();
 
     for (const btn of document.querySelectorAll('[data-desk-ack]')) {
       btn.addEventListener('click', () => {

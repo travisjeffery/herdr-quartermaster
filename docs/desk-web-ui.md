@@ -70,6 +70,16 @@ All new routes are mounted on the existing Tailscale-bound tap server:
   (`qm_desk_markdown_v1`) and switches all assistant text bubbles immediately
   without losing unsent drafts, thinking-disclosure open state, scroll
   position, or live streaming deltas.
+- **Pending delegation results strip (`#desk-handoff-strip`):** Displays only
+  actionable unacknowledged delegation results (`delegation_done` /
+  `delegation_failed`) with human-readable titles/summaries, status and bead
+  badges, and working **Ack** buttons (both on initial server render and across
+  live snapshot/SSE updates). Raw `decision_needed` handoff references are
+  excluded from the strip because Needs You decision cards already present them
+  with full questions, recommendations, and signed one-time tap links; daemon
+  prompt attachment on `desk-daemon.sock` remains unchanged. The strip stays
+  hidden whenever zero actionable unacknowledged delegation results remain,
+  including immediately after acknowledging the last one.
 - **Explicit context rotation:** Clicking **New context** calls
   `POST /inbox/desk/rotate` between settled turns, appending a visual
   `Model context rotated` divider while keeping all earlier chat messages
