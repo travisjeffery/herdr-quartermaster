@@ -415,7 +415,7 @@
 
   const setupResponsiveShell = () => {
     const shell = document.getElementById('qm-shell');
-    if (!shell) return;
+    if (!shell) return { ensureDeskVisible() {} };
 
     const mobileTabs = document.querySelectorAll('[data-tab-target]');
     const layoutBtns = document.querySelectorAll('[data-layout-mode]');
@@ -478,6 +478,15 @@
       const mapped = hashToTab[window.location.hash];
       if (mapped) setTab(mapped);
     });
+
+    const ensureDeskVisible = () => {
+      setTab('desk');
+      if (shell.getAttribute('data-layout') === 'inbox') {
+        setLayout('split');
+      }
+    };
+
+    return { ensureDeskVisible };
   };
 
   const parseJSONResponse = async (resp) => {
@@ -525,7 +534,7 @@
     return { dotClass: 'brand-dot live', label: 'Live', tone: 'tag ok' };
   };
 
-  const initDeskChat = () => {
+  const initDeskChat = (shellControls) => {
     const panel = document.getElementById('desk-panel');
     if (!panel) return;
 
@@ -544,6 +553,17 @@
       staleCount: document.getElementById('qm-stale-count'),
       staleHeadCount: document.getElementById('stale-triage-head-count'),
       staleList: document.getElementById('stale-triage-list'),
+      delegationsPill: document.getElementById('qm-delegations-pill'),
+      delegationsCount: document.getElementById('qm-delegations-count'),
+      delegationsHeadCount: document.getElementById('delegations-head-count'),
+      delegationsSummary: document.getElementById('delegations-summary'),
+      delegationsList: document.getElementById('delegations-list'),
+      fleetPill: document.getElementById('qm-fleet-pill'),
+      fleetCount: document.getElementById('qm-fleet-count'),
+      fleetHeadCount: document.getElementById('fleet-head-count'),
+      fleetSummary: document.getElementById('fleet-summary'),
+      fleetList: document.getElementById('fleet-list'),
+      mobileFleetBadge: document.getElementById('qm-mobile-fleet-badge'),
       statusTag: document.getElementById('desk-status-tag'),
       sessionTag: document.getElementById('desk-session-tag'),
       formatMdBtn: document.getElementById('desk-format-md-btn'),
@@ -562,6 +582,8 @@
       statusText: document.getElementById('desk-composer-status'),
       draftMeta: document.getElementById('desk-draft-meta'),
     };
+
+    const filtersApi = window.qmDeskFilters;
 
     const kbApi = window.qmDeskKeybinds;
     const initialKeybindMode =
@@ -690,6 +712,11 @@
       ackedIds: Object.create(null),
       liveAckedIds: Object.create(null),
       openThinking: Object.create(null),
+      expandedRows:
+        filtersApi && typeof filtersApi.loadExpandedRows === 'function'
+          ? filtersApi.loadExpandedRows(window.sessionStorage)
+          : new Set(),
+      filterControllers: Object.create(null),
       renderMarkdown: loadMarkdownPreference(),
       responsesOnly: loadResponsesOnlyPreference(),
       keybindMode: initialKeybindMode,
@@ -1317,6 +1344,514 @@
       }
     };
 
+    const milestoneTone = (status) => {
+      switch (firstText(status).toLowerCase()) {
+        case 'ok':
+          return 'ok';
+        case 'warn':
+          return 'warn';
+        case 'blocked':
+          return 'crit';
+        default:
+          return 'info';
+      }
+    };
+
+    const fleetGroupBadgeTone = (group) => {
+      switch (firstText(group).toLowerCase()) {
+        case 'needs you':
+        case 'needs_you':
+          return 'high';
+        case 'failing':
+        case 'checks failing':
+        case 'blocked':
+          return 'crit';
+        case 'ready':
+        case 'ready to merge':
+        case 'merged':
+          return 'ok';
+        case 'working':
+        case 'rolling out':
+        case 'review':
+          return 'med';
+        default:
+          return '';
+      }
+    };
+
+    const delegationStateTone = (rawState, canceled) => {
+      if (canceled) return 'crit';
+      switch (firstText(rawState).toLowerCase()) {
+        case 'running':
+          return 'med';
+        case 'parked':
+          return 'warn';
+        case 'done':
+          return 'ok';
+        case 'needs_tj':
+          return 'high';
+        case 'blocked':
+          return 'crit';
+        default:
+          return '';
+      }
+    };
+
+    const expandKeyFor = (section, bead) => {
+      if (filtersApi && typeof filtersApi.makeExpandKey === 'function') {
+        return filtersApi.makeExpandKey(section, bead);
+      }
+      const s = firstText(section);
+      const b = firstText(bead);
+      return s && b ? `${s}:${b}` : '';
+    };
+
+    const persistExpandedRows = () => {
+      if (filtersApi && typeof filtersApi.saveExpandedRows === 'function') {
+        filtersApi.saveExpandedRows(window.sessionStorage, state.expandedRows);
+      }
+    };
+
+    const setRowExpandedVisual = (card, btn, details, expanded) => {
+      card?.classList?.toggle('expanded', expanded);
+      if (btn) {
+        btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        btn.textContent = expanded ? 'Hide ▴' : 'Details ▾';
+      }
+      if (details) {
+        details.classList.toggle('hidden', !expanded);
+      }
+    };
+
+    const bindRowExpandToggle = (card, btn, details, section, bead) => {
+      if (!btn || !details) return;
+      const key = expandKeyFor(section, bead);
+      const isOpen = Boolean(key && state.expandedRows.has(key));
+      setRowExpandedVisual(card, btn, details, isOpen);
+      if (btn.getAttribute('data-expand-bound') === '1') return;
+      btn.setAttribute('data-expand-bound', '1');
+      btn.addEventListener('click', () => {
+        if (!key) return;
+        const next = !state.expandedRows.has(key);
+        if (next) state.expandedRows.add(key);
+        else state.expandedRows.delete(key);
+        persistExpandedRows();
+        setRowExpandedVisual(card, btn, details, next);
+      });
+    };
+
+    const composeAskText = (currentText, taskId) => {
+      if (filtersApi && typeof filtersApi.composeAskDraft === 'function') {
+        return filtersApi.composeAskDraft(currentText, taskId);
+      }
+      const existing = typeof currentText === 'string' ? currentText : '';
+      const id = firstText(taskId);
+      if (!id) return { value: existing, cursor: existing.length, changed: false };
+      const prefix = `${id}: `;
+      if (!existing.trim()) {
+        return { value: prefix, cursor: prefix.length, changed: existing !== prefix };
+      }
+      const trimmedLead = existing.replace(/^[ \t]+/, '');
+      if (trimmedLead.startsWith(prefix)) {
+        return { value: existing, cursor: existing.length, changed: false };
+      }
+      if (trimmedLead === `${id}:`) {
+        const next = `${existing} `;
+        return { value: next, cursor: next.length, changed: true };
+      }
+      if (trimmedLead.startsWith(`${id}:`)) {
+        return { value: existing, cursor: existing.length, changed: false };
+      }
+      const next = `${prefix}${trimmedLead}`;
+      return { value: next, cursor: next.length, changed: true };
+    };
+
+    const handleAskBead = (rawBead) => {
+      const bead = firstText(rawBead);
+      if (!bead || !dom.input) return;
+      shellControls?.ensureDeskVisible?.();
+      const prevBuf = readComposerBuffer();
+      const res = composeAskText(prevBuf.value, bead);
+      if (res.changed) {
+        dom.input.value = res.value;
+        draft.text = res.value;
+        if (draft.pendingInputId && res.value !== draft.pendingText) {
+          draft.pendingInputId = '';
+          draft.pendingText = '';
+        }
+        saveDraftState(draft);
+      }
+      if (typeof dom.input.focus === 'function') {
+        dom.input.focus();
+      }
+      if (typeof dom.input.setSelectionRange === 'function') {
+        try {
+          dom.input.setSelectionRange(res.cursor, res.cursor);
+        } catch {
+          // Ignore selection errors on detached inputs.
+        }
+      } else {
+        dom.input.selectionStart = res.cursor;
+        dom.input.selectionEnd = res.cursor;
+      }
+      if (typeof dom.input.scrollIntoView === 'function') {
+        try {
+          dom.input.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } catch {
+          dom.input.scrollIntoView();
+        }
+      }
+      const nextBuf = {
+        value: String(dom.input.value ?? ''),
+        selectionStart: res.cursor,
+        selectionEnd: res.cursor,
+      };
+      if (res.changed) {
+        keybindEngine?.onExternalInput(nextBuf, prevBuf);
+      }
+      if (keybindEngine && keybindEngine.getState?.().mode === 'vim') {
+        keybindEngine.setVimMode('insert', nextBuf);
+      }
+      lastKnownInputBuf = nextBuf;
+      syncControls();
+      setComposerNotice(`Ready to ask about ${bead} — review and send when ready.`, '');
+    };
+
+    const bindAskButton = (btn) => {
+      if (!btn || btn.getAttribute('data-ask-bound') === '1') return;
+      btn.setAttribute('data-ask-bound', '1');
+      btn.addEventListener('click', () => {
+        const bead = firstText(btn.getAttribute('data-ask-bead'));
+        if (bead) handleAskBead(bead);
+      });
+    };
+
+    const buildAskButton = (bead) => {
+      const btn = el('button', 'btn btn-xs row-ask-btn', 'Ask');
+      btn.type = 'button';
+      btn.setAttribute('data-ask-bead', bead);
+      btn.setAttribute('aria-label', `Ask desk about ${bead}`);
+      bindAskButton(btn);
+      return btn;
+    };
+
+    const applyFilterAttrs = (card, attrs) => {
+      card.setAttribute('data-filter-item', '1');
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== undefined && v !== null && v !== '') {
+          card.setAttribute(`data-filter-${k}`, String(v));
+        }
+      }
+    };
+
+    const buildRowDetailsEl = (domId, item) => {
+      const details = el('div', 'row-details hidden');
+      details.id = domId;
+      details.setAttribute('data-row-details', '1');
+      let hasAny = false;
+
+      const workerSummary =
+        firstText(item.worker_summary) ||
+        firstText(`${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim());
+      if (workerSummary) {
+        hasAny = true;
+        const blk = el('div', 'row-detail-block');
+        blk.appendChild(el('div', 'row-detail-label', 'Worker'));
+        blk.appendChild(el('div', 'row-detail-text', workerSummary));
+        details.appendChild(blk);
+      }
+
+      const prChecks = item.pr_checks && typeof item.pr_checks === 'object' ? item.pr_checks : null;
+      const prNum = Number(item.pr_number);
+      const checksText = firstText(prChecks?.summary, item.checks);
+      if (prChecks || checksText || (Number.isFinite(prNum) && prNum > 0)) {
+        hasAny = true;
+        const blk = el('div', 'row-detail-block');
+        blk.appendChild(el('div', 'row-detail-label', 'PR & Checks'));
+        const prRow = el('div', 'row-detail-pr');
+        appendPRLink(prRow, item.pr_number, item.pr_url);
+        if (prChecks) {
+          if (firstText(prChecks.state)) prRow.appendChild(el('span', 'tag', firstText(prChecks.state)));
+          if (prChecks.draft) prRow.appendChild(el('span', 'tag', 'draft'));
+          if (firstText(prChecks.review_state)) {
+            prRow.appendChild(el('span', 'tag', firstText(prChecks.review_state)));
+          }
+          if (prChecks.auto_merge) prRow.appendChild(el('span', 'tag', 'auto-merge'));
+        }
+        if (checksText) prRow.appendChild(el('span', 'row-detail-text', checksText));
+        blk.appendChild(prRow);
+        details.appendChild(blk);
+      }
+
+      if (Array.isArray(item.milestones) && item.milestones.length > 0) {
+        const ul = el('ul', 'row-detail-list');
+        for (const ms of item.milestones) {
+          if (!ms || typeof ms !== 'object') continue;
+          const summary = firstText(ms.summary);
+          const phase = firstText(ms.phase);
+          if (!summary && !phase) continue;
+          const li = el('li', 'ms-item');
+          li.appendChild(el('span', `ms-dot ${milestoneTone(ms.status)}`));
+          if (phase) li.appendChild(el('strong', '', phase));
+          if (summary) li.appendChild(el('span', '', summary));
+          if (firstText(ms.at)) li.appendChild(el('span', 'card-sub ms-at', firstText(ms.at)));
+          ul.appendChild(li);
+        }
+        if (ul.childNodes.length > 0) {
+          hasAny = true;
+          const blk = el('div', 'row-detail-block');
+          blk.appendChild(el('div', 'row-detail-label', 'Recent Milestones'));
+          blk.appendChild(ul);
+          details.appendChild(blk);
+        }
+      }
+
+      if (Array.isArray(item.recent_notes) && item.recent_notes.length > 0) {
+        const ul = el('ul', 'row-detail-list row-notes-list');
+        for (const note of item.recent_notes) {
+          const text = firstText(note);
+          if (!text) continue;
+          ul.appendChild(el('li', 'row-note-item', text));
+        }
+        if (ul.childNodes.length > 0) {
+          hasAny = true;
+          const blk = el('div', 'row-detail-block');
+          blk.appendChild(el('div', 'row-detail-label', 'Recent Notes'));
+          blk.appendChild(ul);
+          details.appendChild(blk);
+        }
+      }
+
+      if (!hasAny) {
+        details.appendChild(
+          el(
+            'div',
+            'row-detail-empty',
+            'No recent milestones, notes, worker status, or PR checks recorded.',
+          ),
+        );
+      }
+      return details;
+    };
+
+    const SECTION_LABELS = Object.assign(Object.create(null), {
+      'in-progress': 'In Progress',
+      fleet: 'Fleet Threads',
+      questions: 'Questions',
+      delegations: 'Delegations',
+    });
+
+    const applySectionFilter = (section) => {
+      const ctrl = state.filterControllers[section];
+      if (ctrl) ctrl.apply();
+    };
+
+    const setupSectionFilterBar = (section) => {
+      if (!filtersApi) return null;
+      const sectionEl = document.getElementById(section);
+      const hostEl = document.getElementById(`${section}-filter`);
+      if (!sectionEl || !hostEl) return null;
+
+      let filterState = filtersApi.loadSectionFilter(window.localStorage, section);
+      const label = SECTION_LABELS[section] || section;
+
+      clearChildren(hostEl);
+      const bar = el('div', 'sec-filter');
+      bar.setAttribute('data-filter-bar', section);
+
+      const topRow = el('div', 'sec-filter-row');
+      const searchInput = el('input', 'filter-search-input');
+      searchInput.type = 'search';
+      searchInput.setAttribute('data-filter-search', section);
+      searchInput.setAttribute('aria-label', `Filter ${label}`);
+      searchInput.setAttribute('placeholder', 'Filter ID, title, #PR, repo, stage, status…');
+      searchInput.setAttribute('autocomplete', 'off');
+      searchInput.setAttribute('spellcheck', 'false');
+      searchInput.value = filterState.query;
+      topRow.appendChild(searchInput);
+
+      const meta = el('div', 'sec-filter-meta hidden');
+      meta.setAttribute('data-filter-meta', section);
+      const countEl = el('span', 'filter-count');
+      countEl.setAttribute('data-filter-count', section);
+      countEl.setAttribute('role', 'status');
+      countEl.setAttribute('aria-live', 'polite');
+      const clearBtn = el('button', 'btn btn-xs filter-clear-btn', 'Clear');
+      clearBtn.type = 'button';
+      clearBtn.setAttribute('data-filter-clear', section);
+      meta.appendChild(countEl);
+      meta.appendChild(clearBtn);
+      topRow.appendChild(meta);
+      bar.appendChild(topRow);
+
+      const chipsRow = el('div', 'sec-filter-chips');
+      chipsRow.setAttribute('role', 'group');
+      chipsRow.setAttribute('aria-label', `Filter ${label} by stage or repo`);
+
+      const stageButtons = new Map();
+      for (const chip of filtersApi.STAGE_CHIPS) {
+        const btn = el('button', 'filter-chip', chip.label);
+        btn.type = 'button';
+        btn.setAttribute('data-filter-stage-chip', chip.id);
+        btn.setAttribute('aria-pressed', 'false');
+        btn.addEventListener('click', () => {
+          filterState = filtersApi.toggleStageChip(filterState, chip.id);
+          filtersApi.saveSectionFilter(window.localStorage, section, filterState);
+          apply();
+        });
+        stageButtons.set(chip.id, btn);
+        chipsRow.appendChild(btn);
+      }
+
+      const repoWrap = el('span', 'filter-repo-chips hidden');
+      repoWrap.setAttribute('data-filter-repos', section);
+      chipsRow.appendChild(repoWrap);
+      bar.appendChild(chipsRow);
+
+      const emptyNotice = el('div', 'sec-empty filter-no-match hidden');
+      emptyNotice.setAttribute('data-filter-empty', section);
+      bar.appendChild(emptyNotice);
+
+      hostEl.appendChild(bar);
+
+      let lastRepoSig = '';
+
+      const syncStageButtons = () => {
+        for (const [chipId, btn] of stageButtons.entries()) {
+          const pressed = filterState.stages.includes(chipId);
+          btn.classList.toggle('active', pressed);
+          btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+        }
+      };
+
+      const syncRepoButtons = (items) => {
+        const chips = filtersApi.deriveRepoChips(items, section, filterState.repos);
+        const sig = chips
+          .map((c) => `${c.id}|${c.label}|${filterState.repos.includes(c.id) ? 1 : 0}`)
+          .join('\n');
+        if (sig === lastRepoSig) return;
+        lastRepoSig = sig;
+        clearChildren(repoWrap);
+        if (chips.length === 0) {
+          repoWrap.classList.add('hidden');
+          return;
+        }
+        repoWrap.classList.remove('hidden');
+        for (const chip of chips) {
+          const pressed = filterState.repos.includes(chip.id);
+          const btn = el('button', pressed ? 'filter-chip filter-chip-repo active' : 'filter-chip filter-chip-repo', chip.label);
+          btn.type = 'button';
+          btn.setAttribute('data-filter-repo-chip', chip.id);
+          btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+          btn.addEventListener('click', () => {
+            filterState = filtersApi.toggleRepoChip(filterState, chip.id);
+            filtersApi.saveSectionFilter(window.localStorage, section, filterState);
+            apply();
+          });
+          repoWrap.appendChild(btn);
+        }
+      };
+
+      const apply = () => {
+        const cards = findDescendantsByAttr(sectionEl, 'data-filter-item');
+        const items = cards.map((card) => filtersApi.readFilterItemFromElement(card, section));
+        const active = filtersApi.hasActiveFilter(filterState);
+
+        syncStageButtons();
+        syncRepoButtons(items);
+
+        let shown = 0;
+        for (let i = 0; i < cards.length; i += 1) {
+          const match = !active || filtersApi.matchesFilter(items[i], filterState, section);
+          cards[i].classList.toggle('hidden', !match);
+          if (match) shown += 1;
+        }
+
+        if (section === 'questions') {
+          const parkedEl = document.getElementById('parked');
+          if (parkedEl) {
+            const parkedCards = findDescendantsByAttr(parkedEl, 'data-filter-item');
+            const parkedVisible = parkedCards.some((c) => !c.classList.contains('hidden'));
+            parkedEl.classList.toggle('hidden', active && !parkedVisible);
+          }
+        }
+
+        const total = cards.length;
+        bar.classList.toggle('hidden', total === 0 && !active);
+        meta.classList.toggle('hidden', !active);
+        countEl.textContent = active ? `Showing ${shown} of ${total}` : '';
+        const noMatch = active && total > 0 && shown === 0;
+        emptyNotice.classList.toggle('hidden', !noMatch);
+        emptyNotice.textContent = noMatch ? `No matching items (0 of ${total}).` : '';
+      };
+
+      searchInput.addEventListener('input', () => {
+        filterState = filtersApi.normalizeFilterState({
+          query: searchInput.value,
+          stages: filterState.stages,
+          repos: filterState.repos,
+        });
+        filtersApi.saveSectionFilter(window.localStorage, section, filterState);
+        apply();
+      });
+
+      searchInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && searchInput.value) {
+          if (typeof ev.preventDefault === 'function') ev.preventDefault();
+          searchInput.value = '';
+          filterState = filtersApi.normalizeFilterState({
+            query: '',
+            stages: filterState.stages,
+            repos: filterState.repos,
+          });
+          filtersApi.saveSectionFilter(window.localStorage, section, filterState);
+          apply();
+        }
+      });
+
+      clearBtn.addEventListener('click', () => {
+        filterState = filtersApi.emptyFilterState();
+        searchInput.value = '';
+        filtersApi.saveSectionFilter(window.localStorage, section, filterState);
+        apply();
+        if (typeof searchInput.focus === 'function') searchInput.focus();
+      });
+
+      const controller = { apply, searchInput, bar, getState: () => filterState };
+      state.filterControllers[section] = controller;
+      apply();
+      return controller;
+    };
+
+    const hydrateSSRInteractiveRows = () => {
+      for (const secId of ['questions', 'ready', 'delegations', 'in-progress', 'fleet']) {
+        const secEl = document.getElementById(secId);
+        if (!secEl) continue;
+        for (const btn of findDescendantsByAttr(secEl, 'data-ask-bead')) {
+          bindAskButton(btn);
+        }
+      }
+      for (const btn of document.querySelectorAll('[data-ask-bead]')) {
+        bindAskButton(btn);
+      }
+
+      for (const [secName, listEl] of [
+        ['in-progress', dom.inProgressList],
+        ['fleet', dom.fleetList],
+      ]) {
+        if (!listEl) continue;
+        for (const card of findDescendantsByAttr(listEl, 'data-expand-bead')) {
+          if (card.tagName !== 'ARTICLE') continue;
+          const bead = firstText(card.getAttribute('data-expand-bead'));
+          const btn = findFirstDescendantByClass(card, 'row-expand-btn');
+          const details = findFirstDescendantByClass(card, 'row-details');
+          if (bead && btn && details) {
+            bindRowExpandToggle(card, btn, details, secName, bead);
+          }
+        }
+      }
+    };
+
     const renderInProgressSection = (items) => {
       if (!dom.inProgressList) return;
       const list = Array.isArray(items) ? items : [];
@@ -1326,13 +1861,38 @@
       clearChildren(dom.inProgressList);
       if (list.length === 0) {
         dom.inProgressList.appendChild(el('div', 'sec-empty', 'No beads currently in progress.'));
+        applySectionFilter('in-progress');
         return;
       }
+      let idx = 0;
       for (const item of list) {
         if (!item || typeof item !== 'object') continue;
         const bead = firstText(item.bead);
         const card = el('article', 'fleet-row vis-card');
-        if (bead) card.setAttribute('data-vis-bead', bead);
+        if (bead) {
+          card.setAttribute('data-vis-bead', bead);
+          card.setAttribute('data-expand-section', 'in-progress');
+          card.setAttribute('data-expand-bead', bead);
+        }
+        applyFilterAttrs(card, {
+          id: bead,
+          bead,
+          title: firstText(item.title),
+          repo: firstText(item.repo),
+          stage: firstText(item.stage),
+          status: firstText(item.status) || 'in_progress',
+          group: firstText(item.group),
+          'agent-kind': firstText(item.agent_kind),
+          'agent-status': firstText(item.agent_status),
+          'pr-number': Number(item.pr_number) > 0 ? Number(item.pr_number) : '',
+          'pr-url': safeExternalURL(item.pr_url),
+          checks: firstText(item.checks),
+          'review-state': firstText(item.review_state),
+          level: firstText(item.level),
+        });
+
+        const domId = `row-details-in-progress-${idx}`;
+        idx += 1;
 
         const head = el('div', 'fleet-row-head');
         if (bead) head.appendChild(el('span', 'bead', bead));
@@ -1360,6 +1920,21 @@
             el('span', 'tag', `${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim()),
           );
         }
+
+        let expandBtn = null;
+        if (bead) {
+          const rowActions = el('span', 'row-head-actions');
+          rowActions.appendChild(buildAskButton(bead));
+          expandBtn = el('button', 'btn btn-xs row-expand-btn', 'Details ▾');
+          expandBtn.type = 'button';
+          expandBtn.setAttribute('data-expand-section', 'in-progress');
+          expandBtn.setAttribute('data-expand-bead', bead);
+          expandBtn.setAttribute('aria-expanded', 'false');
+          expandBtn.setAttribute('aria-controls', domId);
+          expandBtn.setAttribute('aria-label', `Toggle details for ${bead}`);
+          rowActions.appendChild(expandBtn);
+          head.appendChild(rowActions);
+        }
         card.appendChild(head);
 
         if (firstText(item.title)) {
@@ -1375,8 +1950,253 @@
         if (firstText(item.review_state)) sub.appendChild(el('span', '', firstText(item.review_state)));
         if (sub.childNodes.length > 0) card.appendChild(sub);
 
+        const details = buildRowDetailsEl(domId, item);
+        card.appendChild(details);
+        if (bead && expandBtn) {
+          bindRowExpandToggle(card, expandBtn, details, 'in-progress', bead);
+        }
+
         dom.inProgressList.appendChild(card);
       }
+      applySectionFilter('in-progress');
+    };
+
+    const renderFleetSection = (items, counts) => {
+      if (!dom.fleetList) return;
+      const list = Array.isArray(items) ? items : [];
+      const total = typeof counts?.total_threads === 'number' ? counts.total_threads : list.length;
+      if (dom.fleetCount) dom.fleetCount.textContent = String(total);
+      if (dom.fleetHeadCount) dom.fleetHeadCount.textContent = String(total);
+      if (dom.mobileFleetBadge) dom.mobileFleetBadge.textContent = String(total);
+      if (dom.fleetPill) dom.fleetPill.classList.toggle('has', Boolean(counts?.working > 0));
+
+      if (dom.fleetSummary) {
+        clearChildren(dom.fleetSummary);
+        const badges = [
+          ['waiting', 'Waiting', 'high'],
+          ['working', 'Working', 'med'],
+          ['ready', 'Ready', 'ok'],
+          ['failing', 'Failing', 'crit'],
+          ['review', 'Review', 'med'],
+          ['blocked', 'Blocked', 'crit'],
+          ['queued', 'Queued', ''],
+        ];
+        let anyBadge = false;
+        if (counts && total > 0) {
+          for (const [field, lbl, tone] of badges) {
+            const n = Number(counts[field]);
+            if (Number.isFinite(n) && n > 0) {
+              anyBadge = true;
+              dom.fleetSummary.appendChild(el('span', tone ? `tag ${tone}` : 'tag', `${lbl} ${n}`));
+            }
+          }
+        }
+        dom.fleetSummary.classList.toggle('hidden', !anyBadge);
+      }
+
+      clearChildren(dom.fleetList);
+      if (list.length === 0) {
+        dom.fleetList.appendChild(el('div', 'sec-empty', 'No active fleet threads.'));
+        applySectionFilter('fleet');
+        return;
+      }
+
+      let idx = 0;
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const bead = firstText(item.bead);
+        const card = el('article', 'fleet-row');
+        if (bead) {
+          card.setAttribute('data-fleet-bead', bead);
+          card.setAttribute('data-expand-section', 'fleet');
+          card.setAttribute('data-expand-bead', bead);
+        }
+        applyFilterAttrs(card, {
+          id: bead,
+          bead,
+          title: firstText(item.title),
+          repo: firstText(item.repo),
+          stage: firstText(item.stage),
+          status: firstText(item.status),
+          group: firstText(item.group),
+          'state-kind': firstText(item.state_kind),
+          waiting: firstText(item.waiting),
+          gate: firstText(item.gate),
+          'agent-kind': firstText(item.agent_kind),
+          'agent-status': firstText(item.agent_status),
+          'pr-number': Number(item.pr_number) > 0 ? Number(item.pr_number) : '',
+          'pr-url': safeExternalURL(item.pr_url),
+          checks: firstText(item.checks),
+          'review-state': firstText(item.review_state),
+          level: firstText(item.level),
+        });
+
+        const domId = `row-details-fleet-${idx}`;
+        idx += 1;
+
+        const head = el('div', 'fleet-row-head');
+        if (bead) head.appendChild(el('span', 'bead', bead));
+        const grp = firstText(item.group);
+        if (grp) {
+          const gTone = fleetGroupBadgeTone(grp);
+          head.appendChild(el('span', gTone ? `tag ${gTone}` : 'tag', grp));
+        }
+        const prog = item.child_progress;
+        if (prog && Number(prog.total) > 0) {
+          const lbl = firstText(prog.label) || `${Number(prog.done) || 0}/${Number(prog.total)}`;
+          head.appendChild(el('span', 'tag med mono', lbl));
+        } else if (firstText(item.stage)) {
+          const stage = firstText(item.stage);
+          const sTone = stageBadgeTone(stage);
+          head.appendChild(el('span', sTone ? `tag ${sTone}` : 'tag', stage));
+        }
+        if (firstText(item.age)) head.appendChild(el('span', 'tag age-tag', firstText(item.age)));
+        if (firstText(item.agent_kind)) {
+          head.appendChild(
+            el('span', 'tag', `${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim()),
+          );
+        }
+        if (item.stale) head.appendChild(el('span', 'tag warn', 'stale'));
+
+        let expandBtn = null;
+        if (bead) {
+          const rowActions = el('span', 'row-head-actions');
+          rowActions.appendChild(buildAskButton(bead));
+          expandBtn = el('button', 'btn btn-xs row-expand-btn', 'Details ▾');
+          expandBtn.type = 'button';
+          expandBtn.setAttribute('data-expand-section', 'fleet');
+          expandBtn.setAttribute('data-expand-bead', bead);
+          expandBtn.setAttribute('aria-expanded', 'false');
+          expandBtn.setAttribute('aria-controls', domId);
+          expandBtn.setAttribute('aria-label', `Toggle details for ${bead}`);
+          rowActions.appendChild(expandBtn);
+          head.appendChild(rowActions);
+        }
+        card.appendChild(head);
+
+        if (firstText(item.title)) {
+          card.appendChild(el('div', 'fleet-row-title', firstText(item.title)));
+        }
+        const barEl = buildProgressBarEl(prog);
+        if (barEl) card.appendChild(barEl);
+
+        const sub = el('div', 'fleet-row-sub');
+        if (firstText(item.level)) sub.appendChild(el('span', '', firstText(item.level)));
+        appendPRLink(sub, item.pr_number, item.pr_url);
+        if (firstText(item.checks)) sub.appendChild(el('span', '', firstText(item.checks)));
+        if (firstText(item.review_state)) sub.appendChild(el('span', '', firstText(item.review_state)));
+        if (sub.childNodes.length > 0) card.appendChild(sub);
+
+        const details = buildRowDetailsEl(domId, item);
+        card.appendChild(details);
+        if (bead && expandBtn) {
+          bindRowExpandToggle(card, expandBtn, details, 'fleet', bead);
+        }
+
+        dom.fleetList.appendChild(card);
+      }
+      applySectionFilter('fleet');
+    };
+
+    const renderDelegationsSection = (items, counts) => {
+      if (!dom.delegationsList) return;
+      const list = Array.isArray(items) ? items : [];
+      const activeD = Number(counts?.active_delegations) || 0;
+      const parkedD = Number(counts?.parked_delegations) || 0;
+      const recentD = Number(counts?.recent_delegations) || 0;
+      const total = activeD + parkedD + recentD || list.length;
+      if (dom.delegationsCount) dom.delegationsCount.textContent = String(total);
+      if (dom.delegationsHeadCount) dom.delegationsHeadCount.textContent = String(total);
+      if (dom.delegationsPill) dom.delegationsPill.classList.toggle('has', activeD > 0);
+
+      if (dom.delegationsSummary) {
+        clearChildren(dom.delegationsSummary);
+        if (total > 0) {
+          dom.delegationsSummary.appendChild(el('span', 'tag med', `Active ${activeD}`));
+          dom.delegationsSummary.appendChild(el('span', 'tag warn', `Parked ${parkedD}`));
+          dom.delegationsSummary.appendChild(el('span', 'tag', `Recent ${recentD}`));
+          dom.delegationsSummary.classList.remove('hidden');
+        } else {
+          dom.delegationsSummary.classList.add('hidden');
+        }
+      }
+
+      clearChildren(dom.delegationsList);
+      if (list.length === 0) {
+        dom.delegationsList.appendChild(
+          el('div', 'sec-empty', 'No active, parked, or recent delegations.'),
+        );
+        applySectionFilter('delegations');
+        return;
+      }
+
+      for (const d of list) {
+        if (!d || typeof d !== 'object') continue;
+        const id = firstText(d.id);
+        const bead = firstText(d.bead);
+        const beads = Array.isArray(d.beads) ? d.beads.map((b) => firstText(b)).filter(Boolean) : [];
+        const askBead = bead || beads[0] || '';
+        const st = d.canceled ? 'canceled' : firstText(d.state);
+        const needsAck = Boolean(d.needs_ack) && !state.ackedIds[id] && !state.liveAckedIds[id];
+
+        const card = el('article', 'fleet-row');
+        if (id) card.setAttribute('data-delegation-id', id);
+        if (st) card.setAttribute('data-delegation-state', st);
+        if (bead) card.setAttribute('data-delegation-bead', bead);
+        if (needsAck) card.setAttribute('data-delegation-needs-ack', '1');
+        applyFilterAttrs(card, {
+          id,
+          bead,
+          beads: beads.join(','),
+          title: firstText(d.goal),
+          subtitle: firstText(d.summary, d.error),
+          repo: firstText(d.repo),
+          'pr-number': Number(d.pr_number) > 0 ? Number(d.pr_number) : '',
+          'pr-url': safeExternalURL(d.pr_url),
+          status: st,
+          'needs-ack': needsAck ? '1' : '',
+          canceled: d.canceled ? '1' : '',
+        });
+
+        const head = el('div', 'fleet-row-head');
+        if (id) head.appendChild(el('span', 'bead', id));
+        if (st) {
+          const tone = delegationStateTone(d.state, d.canceled);
+          head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', st));
+        }
+        if (bead) head.appendChild(el('span', 'tag mono', bead));
+        if (needsAck) head.appendChild(el('span', 'tag warn', 'unacked'));
+        if (askBead) {
+          const rowActions = el('span', 'row-head-actions');
+          rowActions.appendChild(buildAskButton(askBead));
+          head.appendChild(rowActions);
+        }
+        card.appendChild(head);
+
+        if (firstText(d.goal)) card.appendChild(el('div', 'dlg-goal', firstText(d.goal)));
+        if (firstText(d.summary)) card.appendChild(el('div', 'dlg-summary', firstText(d.summary)));
+        if (firstText(d.error)) card.appendChild(el('div', 'dlg-summary dlg-error', firstText(d.error)));
+
+        const sub = el('div', 'fleet-row-sub');
+        const updated = formatShortTime(d.updated_at);
+        if (updated) sub.appendChild(el('span', '', `Updated ${updated}`));
+        if (beads.length > 0) sub.appendChild(el('span', '', `Beads: ${beads.join(', ')}`));
+        if (sub.childNodes.length > 0) card.appendChild(sub);
+
+        if (needsAck && id) {
+          const actions = el('div', 'actions');
+          const ackBtn = el('button', 'btn btn-sm', 'Ack result');
+          ackBtn.type = 'button';
+          ackBtn.setAttribute('data-desk-ack', id);
+          ackBtn.disabled = !state.alive || state.revoked;
+          ackBtn.addEventListener('click', () => ackResultIds([id], ackBtn));
+          actions.appendChild(ackBtn);
+          card.appendChild(actions);
+        }
+
+        dom.delegationsList.appendChild(card);
+      }
+      applySectionFilter('delegations');
     };
 
     const renderStaleTriageSection = (items) => {
@@ -1509,6 +2329,19 @@
         ) {
           renderStaleTriageSection(res.body.stale_triage);
         }
+        if (
+          dom.fleetList &&
+          (Object.prototype.hasOwnProperty.call(res.body, 'fleet') || res.body.fleet_counts)
+        ) {
+          renderFleetSection(res.body.fleet, res.body.fleet_counts);
+        }
+        if (
+          dom.delegationsList &&
+          (Object.prototype.hasOwnProperty.call(res.body, 'delegations') || res.body.fleet_counts)
+        ) {
+          renderDelegationsSection(res.body.delegations, res.body.fleet_counts);
+        }
+        applySectionFilter('questions');
         if (shouldReconcile) {
           const merged = [];
           const seen = Object.create(null);
@@ -2612,6 +3445,10 @@
     };
 
     hydrateDelegationsFromDOM();
+    hydrateSSRInteractiveRows();
+    for (const sec of ['in-progress', 'fleet', 'questions', 'delegations']) {
+      setupSectionFilterBar(sec);
+    }
 
     for (const btn of document.querySelectorAll('[data-desk-ack]')) {
       btn.addEventListener('click', () => {
@@ -2780,8 +3617,14 @@
         }
         if (cb.checked) {
           refreshTimer = setInterval(() => {
+            const activeEl = document.activeElement;
             const typing =
-              dom.input && document.activeElement === dom.input && dom.input.value.length > 0;
+              (dom.input && activeEl === dom.input && dom.input.value.length > 0) ||
+              Boolean(
+                activeEl &&
+                  typeof activeEl.getAttribute === 'function' &&
+                  activeEl.getAttribute('data-filter-search'),
+              );
             if (!state.busy && !state.sending && !typing) {
               window.location.reload();
             }
@@ -2808,6 +3651,6 @@
   };
 
   setupCopyButtons();
-  setupResponsiveShell();
-  initDeskChat();
+  const shellControls = setupResponsiveShell();
+  initDeskChat(shellControls);
 })();

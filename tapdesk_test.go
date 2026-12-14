@@ -818,8 +818,10 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		"qm_desk_markdown_v1",
 		"qm_desk_activity_mode_v1",
 		"qm_desk_keybind_mode_v1",
+		"qm_desk_filter_v1_",
 		"qmDeskMarkdown",
 		"qmDeskKeybinds",
+		"qmDeskFilters",
 		"Last-Event-ID",
 		"reset_required",
 		"/desk/messages",
@@ -1439,6 +1441,18 @@ func TestTapDeskResponsesOnlyUnitSuite(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("web/inbox/desk_responses_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTapDeskFiltersUnitSuite(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "filters_test.mjs"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web/inbox/filters_test.mjs failed: %v\n%s", err, string(out))
 	}
 }
 
@@ -3282,7 +3296,7 @@ const stText = dumpText(stList);
 assert.ok(stText.includes('close?') && stText.includes('prioritize') && stText.includes('10d') && stText.includes(xssReason));
 
 // 4. Zero inline style/on* attributes and zero javascript: hrefs across both rendered containers.
-const allowedTags = new Set(['DIV', 'ARTICLE', 'SPAN', 'A', '#TEXT']);
+const allowedTags = new Set(['DIV', 'ARTICLE', 'SPAN', 'A', 'BUTTON', 'UL', 'LI', 'STRONG', '#TEXT']);
 for (const root of [ipList, stList]) {
   walkNodes(root, (node) => {
     assert.ok(allowedTags.has(node.tagName), 'unexpected element tag: ' + node.tagName);
@@ -3619,5 +3633,277 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 	distillPost := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/distill/"+prop.ID+"/approve", strings.NewReader(url.Values{"token": {distillTok}}.Encode()), formHeaders, tapPhoneAddr)
 	if distillPost.Code != http.StatusOK || len(remembered) != 1 || !strings.Contains(distillPost.Body.String(), `href="/desk">Back to Desk</a>`) {
 		t.Fatalf("POST /desk/distill/%s/approve = %d remembered=%v body=%q", prop.ID, distillPost.Code, remembered, distillPost.Body.String())
+	}
+}
+
+func TestTapDeskFiltersExpandAndAskSSRAndJSON(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// Seed 6 milestones on api-10 to verify bounded projection (last 4 only) and evidence stripping.
+	msDir := filepath.Join(stateDir, "cards", "api-10")
+	if err := os.MkdirAll(msDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	syntheticTok := "ghp_" + "1234567890abcdef123456"
+	var msBuf strings.Builder
+	for i := 1; i <= 6; i++ {
+		line, _ := json.Marshal(tapMilestoneCard{
+			Version:  1,
+			At:       fmt.Sprintf("11:0%d", i),
+			Bead:     "api-10",
+			Phase:    fmt.Sprintf("step-%d", i),
+			Status:   "ok",
+			Summary:  fmt.Sprintf("Completed milestone %d", i),
+			Evidence: map[string]any{"raw_secret": syntheticTok},
+		})
+		msBuf.Write(line)
+		msBuf.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(msDir, "milestones.jsonl"), []byte(msBuf.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dlgWithBead, err := CreateDelegation(DelegationRequest{
+		Goal:      "Ship cache rollout",
+		Bead:      "api-10",
+		CreatedBy: "operator",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlgNoBead, err := CreateDelegation(DelegationRequest{
+		Goal:      "General backlog review",
+		CreatedBy: "operator",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	notesSixLines := strings.Join([]string{
+		"Note 1 older",
+		"Note 2 older",
+		"Note 3 kept",
+		"Note 4 kept",
+		"Note 5 kept",
+		"Note 6 latest " + strings.Repeat("x", 240),
+	}, "\n")
+
+	cfg := defaultConfig()
+	cfg.BranchPrefix = "op/"
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	activeBeads := []Bead{
+		{
+			ID:        "api-10",
+			Status:    StatusInProgress,
+			Priority:  1,
+			Title:     "Cache implementation",
+			Labels:    []string{"repo:gateway"},
+			Notes:     notesSixLines,
+			UpdatedAt: now.Add(-15 * time.Minute),
+		},
+		{
+			ID:        "web-20",
+			Status:    StatusNeedsMe,
+			Priority:  1,
+			Title:     "Approve nav tweaks",
+			Labels:    []string{"repo:frontend"},
+			Notes:     "QUESTION: Ship nav update?\nOPTIONS:\n1. Yes\n2. No\nPR: https://github.com/example/frontend/pull/205",
+			UpdatedAt: now.Add(-10 * time.Minute),
+		},
+		{
+			ID:        "ops-30",
+			Status:    StatusInProgress,
+			Priority:  2,
+			Title:     "Merge ready PR",
+			Labels:    []string{"repo:infra"},
+			UpdatedAt: now.Add(-5 * time.Minute),
+		},
+	}
+
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:    func() ([]Bead, error) { return activeBeads, nil },
+		nonClosed: func() ([]Bead, error) { return activeBeads, nil },
+		agents: func() ([]Agent, error) {
+			return []Agent{
+				{Name: "api-10", Kind: "pi", Status: "working", Backend: "rpc", PaneID: "w:p1"},
+				{Name: "ops-30", Kind: "pi", Status: "idle", PaneID: "w:p2"},
+			}, nil
+		},
+		loadState: func() TickerState {
+			return TickerState{
+				PRs: map[string]PR{
+					"api-10": {
+						Number:         101,
+						State:          "OPEN",
+						URL:            "https://github.com/example/gateway/pull/101",
+						ReviewDecision: "REVIEW_REQUIRED",
+						Checks: []Check{
+							{Name: "unit", Status: "COMPLETED", Conclusion: "SUCCESS"},
+							{Name: "lint", Status: "IN_PROGRESS"},
+						},
+					},
+					"ops-30": {
+						Number:         303,
+						Title:          "Ready infra PR",
+						State:          "OPEN",
+						URL:            "https://github.com/example/infra/pull/303",
+						Head:           "op/ops-30-ready",
+						HeadSHA:        "0123456789abcdef0123456789abcdef01234567",
+						ReviewDecision: "APPROVED",
+						MergeState:     "CLEAN",
+						DetailsFresh:   true,
+						Checks:         []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}},
+						Gate: &MergeGate{
+							Head:   "0123456789abcdef0123456789abcdef01234567",
+							Viewer: "author",
+							Author: "author",
+							At:     now,
+							Reviews: []Review{{
+								State:       "APPROVED",
+								SubmittedAt: now.Add(-10 * time.Minute),
+								CanPush:     true,
+								Author: struct {
+									Login string `json:"login"`
+								}{Login: "reviewer"},
+								Commit: struct {
+									OID string `json:"oid"`
+								}{OID: "0123456789abcdef0123456789abcdef01234567"},
+							}},
+						},
+					},
+				},
+			}
+		},
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: ListDelegations,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+
+	// 1. Verify /desk.json enriched snapshot fields are populated and bounded.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk.json = %d %q", jsonRec.Code, jsonRec.Body.String())
+	}
+	if strings.Contains(jsonRec.Body.String(), syntheticTok) {
+		t.Fatal("milestone evidence secret leaked into /desk.json")
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	var apiIP inboxInProgressItem
+	for _, it := range snap.InProgress {
+		if it.Bead == "api-10" {
+			apiIP = it
+		}
+	}
+	if apiIP.Repo != "gateway" {
+		t.Errorf("api-10 in_progress repo = %q, want gateway", apiIP.Repo)
+	}
+	if !strings.Contains(apiIP.WorkerSummary, "pi working (rpc)") {
+		t.Errorf("api-10 worker_summary = %q, want pi working (rpc)", apiIP.WorkerSummary)
+	}
+	if len(apiIP.Milestones) != inboxRowMaxMilestones || apiIP.Milestones[0].Phase != "step-3" || apiIP.Milestones[3].Phase != "step-6" {
+		t.Errorf("api-10 milestones = %+v, want last 4 (step-3..step-6)", apiIP.Milestones)
+	}
+	if len(apiIP.RecentNotes) != inboxRowMaxNotes || apiIP.RecentNotes[0] != "Note 3 kept" {
+		t.Errorf("api-10 recent_notes = %+v, want last 4 starting at Note 3 kept", apiIP.RecentNotes)
+	}
+	if len([]rune(apiIP.RecentNotes[3])) > inboxRowNoteMaxRunes+1 {
+		t.Errorf("api-10 latest note not bounded: len=%d", len([]rune(apiIP.RecentNotes[3])))
+	}
+	if apiIP.PRChecks == nil || apiIP.PRChecks.State != "open" || apiIP.PRChecks.Passing != 1 || apiIP.PRChecks.Pending != 1 || !strings.Contains(apiIP.PRChecks.Summary, "1 running") {
+		t.Errorf("api-10 pr_checks = %+v", apiIP.PRChecks)
+	}
+
+	var apiFleet inboxFleetThread
+	for _, it := range snap.Fleet {
+		if it.Bead == "api-10" {
+			apiFleet = it
+		}
+	}
+	if apiFleet.Repo != "gateway" || len(apiFleet.Milestones) != inboxRowMaxMilestones || len(apiFleet.RecentNotes) != inboxRowMaxNotes || apiFleet.PRChecks == nil {
+		t.Errorf("api-10 fleet enrichment incomplete: %+v", apiFleet)
+	}
+
+	if len(snap.Questions) != 1 || snap.Questions[0].Repo != "frontend" || snap.Questions[0].PRNumber != 205 {
+		t.Errorf("questions enrichment = %+v", snap.Questions)
+	}
+
+	dlgByID := map[string]inboxDelegation{}
+	for _, d := range snap.Delegations {
+		dlgByID[d.ID] = d
+	}
+	if dlgByID[dlgWithBead.ID].Repo != "gateway" || dlgByID[dlgWithBead.ID].PRNumber != 101 {
+		t.Errorf("delegation with bead context = %+v", dlgByID[dlgWithBead.ID])
+	}
+	if dlgByID[dlgNoBead.ID].Repo != "" || dlgByID[dlgNoBead.ID].PRNumber != 0 {
+		t.Errorf("delegation without bead context = %+v", dlgByID[dlgNoBead.ID])
+	}
+
+	// 2. Verify /desk SSR HTML renders filter hosts, expandable rows, and Ask buttons structurally.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d", htmlRec.Code)
+	}
+	body := htmlRec.Body.String()
+
+	for _, secID := range []string{"in-progress", "fleet", "questions", "delegations"} {
+		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
+		hosts := sec.findByClass("sec-filter-host")
+		if len(hosts) != 1 || hosts[0].Attrs["data-filter-section"] != secID {
+			t.Errorf("#%s missing .sec-filter-host: %+v", secID, hosts)
+		}
+	}
+
+	// Expandable rows in #in-progress and #fleet have accessible aria-expanded="false" toggle + hidden .row-details.
+	for _, secID := range []string{"in-progress", "fleet"} {
+		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
+		btns := sec.findByClass("row-expand-btn")
+		details := sec.findByClass("row-details")
+		if len(btns) == 0 || len(btns) != len(details) {
+			t.Fatalf("#%s expand buttons=%d details=%d", secID, len(btns), len(details))
+		}
+		for i, btn := range btns {
+			if btn.Attrs["aria-expanded"] != "false" || btn.Attrs["aria-controls"] != details[i].Attrs["id"] {
+				t.Errorf("#%s expand btn %d attrs = %+v, detail id=%q", secID, i, btn.Attrs, details[i].Attrs["id"])
+			}
+			if !details[i].hasClass("hidden") {
+				t.Errorf("#%s row details %d should start hidden", secID, i)
+			}
+		}
+		if txt := sec.fullText(); !strings.Contains(txt, "pi working (rpc)") || !strings.Contains(txt, "Completed milestone 6") || !strings.Contains(txt, "Note 3 kept") {
+			t.Errorf("#%s SSR details missing enriched content: %q", secID, txt)
+		}
+		askBtns := sec.findByClass("row-ask-btn")
+		if len(askBtns) != len(btns) {
+			t.Errorf("#%s ask buttons=%d want %d", secID, len(askBtns), len(btns))
+		}
+	}
+
+	// Ask buttons exist on #questions, #ready, and ONLY on delegations with a task/bead ID.
+	qSec := parseHTMLSectionByMarker(t, body, `<section id="questions"`)
+	if got := qSec.findByClass("row-ask-btn"); len(got) != 1 || got[0].Attrs["data-ask-bead"] != "web-20" {
+		t.Errorf("#questions ask buttons = %+v", got)
+	}
+	readySec := parseHTMLSectionByMarker(t, body, `<section id="ready"`)
+	if got := readySec.findByClass("row-ask-btn"); len(got) != 1 || got[0].Attrs["data-ask-bead"] != "ops-30" {
+		t.Errorf("#ready ask buttons = %+v", got)
+	}
+	dlgSec := parseHTMLSectionByMarker(t, body, `<section id="delegations"`)
+	if got := dlgSec.findByClass("row-ask-btn"); len(got) != 1 || got[0].Attrs["data-ask-bead"] != "api-10" {
+		t.Errorf("#delegations ask buttons = %+v, want only api-10 (not bead-less delegation)", got)
 	}
 }

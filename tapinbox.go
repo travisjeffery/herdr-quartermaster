@@ -530,6 +530,9 @@ type inboxQuestion struct {
 	Age            string                 `json:"age,omitempty"`
 	OpenAge        string                 `json:"open_age,omitempty"`
 	Level          string                 `json:"level,omitempty"`
+	Repo           string                 `json:"repo,omitempty"`
+	PRNumber       int                    `json:"pr_number,omitempty"`
+	PRURL          string                 `json:"pr_url,omitempty"`
 	Kind           string                 `json:"kind"` // "structured", "options", "run", "free_text"
 	Tappable       bool                   `json:"tappable"`
 	Critical       bool                   `json:"critical,omitempty"`
@@ -1410,6 +1413,8 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	children := openChildCounts(staleSource)
 	progress := computeChildProgress(active, nonClosed, closedBeads)
 	auto := loadAutonomySnapshot(now)
+	repoByBead := make(map[string]string, len(active))
+	prByBead := make(map[string]PR, len(active))
 	parkedSnoozed, parkedDormant := 0, 0
 	for _, b := range active {
 		if b.Status == StatusClosed {
@@ -1455,10 +1460,17 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		if classify(th) == GroupReady && th.PR != nil {
 			snap.ReadyToMerge = append(snap.ReadyToMerge, s.buildReadyPRItem(th))
 		}
-		if b.Status == StatusInProgress {
-			snap.InProgress = append(snap.InProgress, buildInboxInProgressItem(th, prog, now))
+		rowDetails := buildInboxRowDetails(th)
+		if rowDetails.Repo != "" {
+			repoByBead[b.ID] = rowDetails.Repo
 		}
-		fleetItem, grp := buildInboxFleetThreadWithProgress(th, prog, now)
+		if th.PR != nil {
+			prByBead[b.ID] = *th.PR
+		}
+		if b.Status == StatusInProgress {
+			snap.InProgress = append(snap.InProgress, buildInboxInProgressItemWithDetails(th, prog, rowDetails, now))
+		}
+		fleetItem, grp := buildInboxFleetThreadWithDetails(th, prog, rowDetails, now)
 		snap.Fleet = append(snap.Fleet, fleetItem)
 		recordFleetCount(&snap.FleetCounts, grp)
 	}
@@ -1512,6 +1524,7 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	if dlgs, activeD, parkedD, recentD, derr := s.collectInboxDelegations(deskEvs); derr != nil {
 		snap.Warnings = append(snap.Warnings, "delegations unavailable: "+derr.Error())
 	} else {
+		enrichDelegationContext(dlgs, repoByBead, prByBead)
 		snap.Delegations = dlgs
 		snap.FleetCounts.ActiveDelegations = activeD
 		snap.FleetCounts.ParkedDelegations = parkedD
@@ -1590,10 +1603,10 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 	return item, true
 }
 
-func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string, now time.Time) inboxQuestion {
+func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string, now time.Time) (item inboxQuestion) {
 	b := th.Bead
 	ages := computeBeadAges(b, now)
-	item := inboxQuestion{
+	item = inboxQuestion{
 		Bead:        b.ID,
 		Title:       b.Title,
 		Priority:    b.Priority,
@@ -1604,6 +1617,19 @@ func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string,
 		Milestones:  loadMilestones(b.ID, inboxMaxMilestones),
 		effectiveAt: effectiveBeadTime(b),
 	}
+	defer func() {
+		item.Repo = questionRepoName(th, item.Evidence)
+		if item.Evidence != nil && isSafeHTTPURL(item.Evidence.PRURL) {
+			item.PRURL = item.Evidence.PRURL
+			item.PRNumber = extractPRNumberFromURL(item.Evidence.PRURL)
+		}
+		if item.PRURL == "" && th.PR != nil && isSafeHTTPURL(th.PR.URL) {
+			item.PRURL = th.PR.URL
+		}
+		if item.PRNumber == 0 && th.PR != nil && th.PR.Number > 0 {
+			item.PRNumber = th.PR.Number
+		}
+	}()
 
 	// 1. RUN: commands take precedence and stay strictly read-only.
 	if cmd := pendingCommand(b.Notes); cmd != "" {
@@ -2529,8 +2555,11 @@ var tapInboxFuncs = template.FuncMap{
 		}
 		return ""
 	},
-	"shortID":  shortDisplayID,
-	"runLinks": inboxRunLinks,
+	"shortID":           shortDisplayID,
+	"runLinks":          inboxRunLinks,
+	"delegationAskBead": delegationAskBead,
+	"joinComma":         func(vals []string) string { return strings.Join(vals, ",") },
+	"rowDetailsFor":     rowDetailsFor,
 	"totalDelegations": func(c inboxFleetCounts) int {
 		return c.ActiveDelegations + c.ParkedDelegations + c.RecentDelegations
 	},
@@ -2583,8 +2612,8 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       <a class="pill{{if gt .Counts.ReadyToMerge 0}} has{{end}}" href="#ready">Ready to Merge <span class="n">{{.Counts.ReadyToMerge}}</span></a>
       <a id="qm-in-progress-pill" class="pill{{if gt .FleetCounts.InProgress 0}} has{{end}}" href="#in-progress">In Progress <span id="qm-in-progress-count" class="n">{{.FleetCounts.InProgress}}</span></a>
       <a id="qm-stale-pill" class="pill{{if gt .FleetCounts.StaleTriage 0}} has-warn{{end}}" href="#stale-triage">Stale / Triage <span id="qm-stale-count" class="n">{{.FleetCounts.StaleTriage}}</span></a>
-      <a class="pill{{if gt .FleetCounts.ActiveDelegations 0}} has{{end}}" href="#delegations">Delegations <span class="n">{{totalDelegations .FleetCounts}}</span></a>
-      <a class="pill{{if gt .FleetCounts.Working 0}} has{{end}}" href="#fleet">Fleet <span class="n">{{.FleetCounts.TotalThreads}}</span></a>
+      <a id="qm-delegations-pill" class="pill{{if gt .FleetCounts.ActiveDelegations 0}} has{{end}}" href="#delegations">Delegations <span id="qm-delegations-count" class="n">{{totalDelegations .FleetCounts}}</span></a>
+      <a id="qm-fleet-pill" class="pill{{if gt .FleetCounts.Working 0}} has{{end}}" href="#fleet">Fleet <span id="qm-fleet-count" class="n">{{.FleetCounts.TotalThreads}}</span></a>
     </nav>
   </div>
 </header>
@@ -2676,10 +2705,13 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
 
 <section id="questions">
   <div class="sec-head"><h2>Needs-Me Questions &amp; Cards{{if gt .Counts.ParkedQuestions 0}} — Active{{end}} ({{.Counts.Questions}})</h2></div>
+  <div id="questions-filter" class="sec-filter-host" data-filter-section="questions"></div>
+  <div id="questions-list">
   {{if eq (len .Questions) 0}}
     <div class="sec-empty">No active beads waiting on a human decision or command.</div>
   {{end}}
   {{range .Questions}}{{template "questionCard" .}}{{end}}
+  </div>
   {{if gt .Counts.ParkedQuestions 0}}
   <details id="parked" class="parked-box">
     <summary>Parked / Dormant ({{.ParkedSummary}})</summary>
@@ -2689,7 +2721,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
 </section>
 {{define "questionCard"}}
   {{$tone := classTone .Class .Critical}}
-  <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}{{if .Parked}} parked{{end}}" data-question-bead="{{.Bead}}">
+  <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}{{if .Parked}} parked{{end}}" data-question-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}" data-filter-subtitle="{{.Question}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}} data-filter-status="needs_me" data-filter-group="needs you"{{if .Kind}} data-filter-kind="{{.Kind}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .Parked}} data-filter-parked="1"{{end}}>
     <div class="card-meta">
       <span class="bead">{{.Bead}}</span>
       <span class="tag prio-tag">P{{.Priority}}</span>
@@ -2703,6 +2735,9 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       {{else if eq .Kind "options"}}<span class="tag med">options</span>
       {{else if .Tappable}}<span class="tag med">free text</span>
       {{else}}<span class="tag">read-only</span>{{end}}
+      <span class="row-head-actions">
+        <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{.Bead}}" aria-label="Ask desk about {{.Bead}}">Ask</button>
+      </span>
     </div>
     {{if .Title}}<div class="card-title">{{.Title}}</div>{{end}}
     <div class="details">{{.Question}}</div>
@@ -2912,13 +2947,16 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
     <div class="sec-empty">No PRs currently in ready-to-merge state.</div>
   {{end}}
   {{range .ReadyToMerge}}
-  <article class="card">
+  <article class="card" data-ready-bead="{{.Bead}}">
     <div class="card-meta">
       <span class="bead">{{.Bead}}</span>
       {{if .Level}}<span class="tag">{{.Level}}</span>{{end}}
       <span class="tag med">merge C{{.MergeClass}}</span>
       <span class="tag ok">{{.ReviewState}}</span>
       {{if .AutoMerge}}<span class="tag">auto-merge on</span>{{end}}
+      <span class="row-head-actions">
+        <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{.Bead}}" aria-label="Ask desk about {{.Bead}}">Ask</button>
+      </span>
     </div>
     <div class="card-title">PR #{{.PRNumber}}{{if .PRTitle}}: {{.PRTitle}}{{else if .Title}}: {{.Title}}{{end}}</div>
     <div class="card-sub">
@@ -2935,25 +2973,33 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   <aside class="pane pane-fleet" aria-label="Delegations and fleet status">
     <section id="delegations">
       <div class="sec-head">
-        <h2>Delegations ({{totalDelegations .FleetCounts}})</h2>
+        <h2>Delegations (<span id="delegations-head-count">{{totalDelegations .FleetCounts}}</span>)</h2>
       </div>
-      {{if gt (totalDelegations .FleetCounts) 0}}
-      <div class="fleet-summary">
+      <div id="delegations-summary" class="fleet-summary{{if eq (totalDelegations .FleetCounts) 0}} hidden{{end}}">
+        {{if gt (totalDelegations .FleetCounts) 0}}
         <span class="tag med">Active {{.FleetCounts.ActiveDelegations}}</span>
         <span class="tag warn">Parked {{.FleetCounts.ParkedDelegations}}</span>
         <span class="tag">Recent {{.FleetCounts.RecentDelegations}}</span>
+        {{end}}
       </div>
-      {{end}}
+      <div id="delegations-filter" class="sec-filter-host" data-filter-section="delegations"></div>
+      <div id="delegations-list">
       {{if eq (len .Delegations) 0}}
         <div class="sec-empty">No active, parked, or recent delegations.</div>
       {{end}}
       {{range .Delegations}}
-      <article class="fleet-row" data-delegation-id="{{.ID}}" data-delegation-state="{{if .Canceled}}canceled{{else}}{{.State}}{{end}}"{{if .Bead}} data-delegation-bead="{{.Bead}}"{{end}}{{if .NeedsAck}} data-delegation-needs-ack="1"{{end}}>
+      {{$askBead := delegationAskBead .}}
+      <article class="fleet-row" data-delegation-id="{{.ID}}" data-delegation-state="{{if .Canceled}}canceled{{else}}{{.State}}{{end}}"{{if .Bead}} data-delegation-bead="{{.Bead}}"{{end}}{{if .NeedsAck}} data-delegation-needs-ack="1"{{end}} data-filter-item="1" data-filter-id="{{.ID}}"{{if .Bead}} data-filter-bead="{{.Bead}}"{{end}}{{if gt (len .Beads) 0}} data-filter-beads="{{joinComma .Beads}}"{{end}} data-filter-title="{{.Goal}}"{{if .Summary}} data-filter-subtitle="{{.Summary}}"{{else if .Error}} data-filter-subtitle="{{.Error}}"{{end}}{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}} data-filter-status="{{if .Canceled}}canceled{{else}}{{.State}}{{end}}"{{if .NeedsAck}} data-filter-needs-ack="1"{{end}}{{if .Canceled}} data-filter-canceled="1"{{end}}>
         <div class="fleet-row-head">
           <span class="bead">{{.ID}}</span>
           <span class="tag {{delegationTone .State .Canceled}}">{{if .Canceled}}canceled{{else}}{{.State}}{{end}}</span>
           {{if .Bead}}<span class="tag mono">{{.Bead}}</span>{{end}}
           {{if .NeedsAck}}<span class="tag warn">unacked</span>{{end}}
+          {{if $askBead}}
+          <span class="row-head-actions">
+            <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{$askBead}}" aria-label="Ask desk about {{$askBead}}">Ask</button>
+          </span>
+          {{end}}
         </div>
         <div class="dlg-goal">{{.Goal}}</div>
         {{if .Summary}}<div class="dlg-summary">{{.Summary}}</div>{{end}}
@@ -2969,24 +3015,31 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         {{end}}
       </article>
       {{end}}
+      </div>
     </section>
 
     <section id="in-progress">
       <div class="sec-head">
         <h2>In Progress (<span id="in-progress-head-count">{{.FleetCounts.InProgress}}</span>)</h2>
       </div>
+      <div id="in-progress-filter" class="sec-filter-host" data-filter-section="in-progress"></div>
       <div id="in-progress-list">
       {{if eq (len .InProgress) 0}}
         <div class="sec-empty">No beads currently in progress.</div>
       {{end}}
-      {{range .InProgress}}
-      <article class="fleet-row vis-card" data-vis-bead="{{.Bead}}">
+      {{range $i, $it := .InProgress}}
+      {{$det := rowDetailsFor "in-progress" $i .}}
+      <article class="fleet-row vis-card" data-vis-bead="{{.Bead}}" data-expand-section="in-progress" data-expand-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if .Stage}} data-filter-stage="{{.Stage}}"{{end}} data-filter-status="{{.Status}}"{{if .Group}} data-filter-group="{{.Group}}"{{end}}{{if .AgentKind}} data-filter-agent-kind="{{.AgentKind}}"{{end}}{{if .AgentStatus}} data-filter-agent-status="{{.AgentStatus}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if .Checks}} data-filter-checks="{{.Checks}}"{{end}}{{if .ReviewState}} data-filter-review-state="{{.ReviewState}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}>
         <div class="fleet-row-head">
           <span class="bead">{{.Bead}}</span>
           <span class="tag prio-tag">P{{.Priority}}</span>
           {{if .ChildProgress}}<span class="tag med mono">{{.ChildProgress.Label}}</span>{{else if .Stage}}<span class="tag {{stageTone .Stage}}">{{.Stage}}</span>{{end}}
           {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
           {{if .AgentKind}}<span class="tag">{{.AgentKind}} {{.AgentStatus}}</span>{{end}}
+          <span class="row-head-actions">
+            <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{.Bead}}" aria-label="Ask desk about {{.Bead}}">Ask</button>
+            <button type="button" class="btn btn-xs row-expand-btn" data-expand-section="in-progress" data-expand-bead="{{.Bead}}" aria-expanded="false" aria-controls="{{$det.DomID}}" aria-label="Toggle details for {{.Bead}}">Details ▾</button>
+          </span>
         </div>
         {{if .Title}}<div class="fleet-row-title">{{.Title}}</div>{{end}}
         {{if .ChildProgress}}
@@ -3005,6 +3058,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
           {{if .Checks}}<span>{{.Checks}}</span>{{end}}
           {{if .ReviewState}}<span>{{.ReviewState}}</span>{{end}}
         </div>
+        {{template "rowDetails" $det}}
       </article>
       {{end}}
       </div>
@@ -3041,10 +3095,10 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
 
     <section id="fleet">
       <div class="sec-head">
-        <h2>Fleet Threads ({{.FleetCounts.TotalThreads}})</h2>
+        <h2>Fleet Threads (<span id="fleet-head-count">{{.FleetCounts.TotalThreads}}</span>)</h2>
       </div>
-      {{if gt .FleetCounts.TotalThreads 0}}
-      <div class="fleet-summary">
+      <div id="fleet-summary" class="fleet-summary{{if eq .FleetCounts.TotalThreads 0}} hidden{{end}}">
+        {{if gt .FleetCounts.TotalThreads 0}}
         {{if gt .FleetCounts.Waiting 0}}<span class="tag high">Waiting {{.FleetCounts.Waiting}}</span>{{end}}
         {{if gt .FleetCounts.Working 0}}<span class="tag med">Working {{.FleetCounts.Working}}</span>{{end}}
         {{if gt .FleetCounts.Ready 0}}<span class="tag ok">Ready {{.FleetCounts.Ready}}</span>{{end}}
@@ -3052,13 +3106,16 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         {{if gt .FleetCounts.Review 0}}<span class="tag med">Review {{.FleetCounts.Review}}</span>{{end}}
         {{if gt .FleetCounts.Blocked 0}}<span class="tag crit">Blocked {{.FleetCounts.Blocked}}</span>{{end}}
         {{if gt .FleetCounts.Queued 0}}<span class="tag">Queued {{.FleetCounts.Queued}}</span>{{end}}
+        {{end}}
       </div>
-      {{end}}
+      <div id="fleet-filter" class="sec-filter-host" data-filter-section="fleet"></div>
+      <div id="fleet-list">
       {{if eq (len .Fleet) 0}}
         <div class="sec-empty">No active fleet threads.</div>
       {{end}}
-      {{range .Fleet}}
-      <article class="fleet-row">
+      {{range $i, $it := .Fleet}}
+      {{$det := rowDetailsFor "fleet" $i .}}
+      <article class="fleet-row" data-fleet-bead="{{.Bead}}" data-expand-section="fleet" data-expand-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if .Stage}} data-filter-stage="{{.Stage}}"{{end}} data-filter-status="{{.Status}}"{{if .Group}} data-filter-group="{{.Group}}"{{end}}{{if .StateKind}} data-filter-state-kind="{{.StateKind}}"{{end}}{{if .Waiting}} data-filter-waiting="{{.Waiting}}"{{end}}{{if .Gate}} data-filter-gate="{{.Gate}}"{{end}}{{if .AgentKind}} data-filter-agent-kind="{{.AgentKind}}"{{end}}{{if .AgentStatus}} data-filter-agent-status="{{.AgentStatus}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if .Checks}} data-filter-checks="{{.Checks}}"{{end}}{{if .ReviewState}} data-filter-review-state="{{.ReviewState}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}>
         <div class="fleet-row-head">
           <span class="bead">{{.Bead}}</span>
           <span class="tag {{fleetGroupTone .Group}}">{{.Group}}</span>
@@ -3066,6 +3123,10 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
           {{if .Age}}<span class="tag age-tag">{{.Age}}</span>{{end}}
           {{if .AgentKind}}<span class="tag">{{.AgentKind}} {{.AgentStatus}}</span>{{end}}
           {{if .Stale}}<span class="tag warn">stale</span>{{end}}
+          <span class="row-head-actions">
+            <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{.Bead}}" aria-label="Ask desk about {{.Bead}}">Ask</button>
+            <button type="button" class="btn btn-xs row-expand-btn" data-expand-section="fleet" data-expand-bead="{{.Bead}}" aria-expanded="false" aria-controls="{{$det.DomID}}" aria-label="Toggle details for {{.Bead}}">Details ▾</button>
+          </span>
         </div>
         {{if .Title}}<div class="fleet-row-title">{{.Title}}</div>{{end}}
         {{if .ChildProgress}}
@@ -3084,9 +3145,68 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
           {{if .Checks}}<span>{{.Checks}}</span>{{end}}
           {{if .ReviewState}}<span>{{.ReviewState}}</span>{{end}}
         </div>
+        {{template "rowDetails" $det}}
       </article>
       {{end}}
+      </div>
     </section>
+{{define "rowDetails"}}
+    <div id="{{.DomID}}" class="row-details hidden" data-row-details="1">
+      {{if .WorkerSummary}}
+      <div class="row-detail-block">
+        <div class="row-detail-label">Worker</div>
+        <div class="row-detail-text">{{.WorkerSummary}}</div>
+      </div>
+      {{end}}
+      {{if or .PRChecks .Checks (gt .PRNumber 0)}}
+      <div class="row-detail-block">
+        <div class="row-detail-label">PR &amp; Checks</div>
+        <div class="row-detail-pr">
+          {{if gt .PRNumber 0}}
+            {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">PR #{{.PRNumber}} ↗</a>{{else}}<span>PR #{{.PRNumber}}</span>{{end}}
+          {{end}}
+          {{if .PRChecks}}
+            {{if .PRChecks.State}}<span class="tag">{{.PRChecks.State}}</span>{{end}}
+            {{if .PRChecks.Draft}}<span class="tag">draft</span>{{end}}
+            {{if .PRChecks.ReviewState}}<span class="tag">{{.PRChecks.ReviewState}}</span>{{end}}
+            {{if .PRChecks.AutoMerge}}<span class="tag">auto-merge</span>{{end}}
+            {{if .PRChecks.Summary}}<span class="row-detail-text">{{.PRChecks.Summary}}</span>{{end}}
+          {{else if .Checks}}
+            <span class="row-detail-text">{{.Checks}}</span>
+          {{end}}
+        </div>
+      </div>
+      {{end}}
+      {{if gt (len .Milestones) 0}}
+      <div class="row-detail-block">
+        <div class="row-detail-label">Recent Milestones</div>
+        <ul class="row-detail-list">
+          {{range .Milestones}}
+          <li class="ms-item">
+            <span class="ms-dot {{milestoneTone .Status}}"></span>
+            {{if .Phase}}<strong>{{.Phase}}</strong>{{end}}
+            <span>{{.Summary}}</span>
+            {{if .At}}<span class="card-sub ms-at">{{.At}}</span>{{end}}
+          </li>
+          {{end}}
+        </ul>
+      </div>
+      {{end}}
+      {{if gt (len .RecentNotes) 0}}
+      <div class="row-detail-block">
+        <div class="row-detail-label">Recent Notes</div>
+        <ul class="row-detail-list row-notes-list">
+          {{range .RecentNotes}}
+          <li class="row-note-item">{{.}}</li>
+          {{end}}
+        </ul>
+      </div>
+      {{end}}
+      {{if not .HasDetails}}
+      <div class="row-detail-empty">No recent milestones, notes, worker status, or PR checks recorded.</div>
+      {{end}}
+    </div>
+{{end}}
   </aside>
 </main>
 
@@ -3098,7 +3218,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
 <nav class="mobile-tabs" role="tablist" aria-label="Primary views">
   <button type="button" class="mobile-tab" role="tab" data-tab-target="desk" aria-selected="false">Desk</button>
   <button type="button" class="mobile-tab active" role="tab" data-tab-target="inbox" aria-selected="true">Needs You <span class="tab-badge">{{.Counts.Total}}</span></button>
-  <button type="button" class="mobile-tab" role="tab" data-tab-target="fleet" aria-selected="false">Fleet <span class="tab-badge">{{.FleetCounts.TotalThreads}}</span></button>
+  <button type="button" class="mobile-tab" role="tab" data-tab-target="fleet" aria-selected="false">Fleet <span id="qm-mobile-fleet-badge" class="tab-badge">{{.FleetCounts.TotalThreads}}</span></button>
 </nav>
 
 <script nonce="{{.CSPNonce}}">{{.InlineJS}}</script>

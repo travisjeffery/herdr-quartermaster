@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -894,6 +895,7 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 		{"web/inbox/desk.js", tapInboxEmbeddedJS},
 		{"web/inbox/markdown.js", tapInboxEmbeddedMarkdownJS},
 		{"web/inbox/keybinds.js", tapInboxEmbeddedKeybindsJS},
+		{"web/inbox/filters.js", tapInboxEmbeddedFiltersJS},
 		{"web/inbox/webauthn.js", tapWebAuthnEmbeddedJS},
 		{"inline JS bundle", string(tapInboxInlineJS())},
 	}
@@ -1554,4 +1556,155 @@ func TestTapDeskSecurityInboxRedirectNoAuthBypassOrOpenRedirect(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestTapDeskSecurityFiltersExpandAskXSSAndRedaction(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	xss := `<script>alert('filt')</script><img src=x onerror=alert(1)>`
+	secretGH := "ghp_" + "FakeTokenValue1234567890"
+	secretBearer := "Bearer " + "fake-bearer-token-value"
+	secretTap := "/tap/" + "abcdef0123456789.fedcba9876543210"
+	secretKV := "api_key=" + "fake-key-value-999"
+
+	msDir := filepath.Join(stateDir, "cards", "sec-1")
+	if err := os.MkdirAll(msDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	msLine, _ := json.Marshal(tapMilestoneCard{
+		Version:  1,
+		At:       "12:00",
+		Bead:     "sec-1",
+		Phase:    "verify " + xss,
+		Status:   "warn",
+		Summary:  "Check failed with " + secretBearer + " and " + xss,
+		Evidence: map[string]any{"secret": secretGH},
+	})
+	if err := os.WriteFile(filepath.Join(msDir, "milestones.jsonl"), append(msLine, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	beads := []Bead{
+		{
+			ID:        "sec-1",
+			Status:    StatusInProgress,
+			Priority:  1,
+			Title:     "Task " + xss,
+			Labels:    []string{"repo:app-" + xss},
+			Notes:     "Debug note " + secretGH + " " + secretTap + " " + secretKV + " " + xss,
+			UpdatedAt: now.Add(-5 * time.Minute),
+		},
+	}
+
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:    func() ([]Bead, error) { return beads, nil },
+		nonClosed: func() ([]Bead, error) { return beads, nil },
+		agents: func() ([]Agent, error) {
+			return []Agent{{Name: "sec-1", Kind: "pi", Status: "working", PaneID: "w:p1"}}, nil
+		},
+		loadState: func() TickerState {
+			return TickerState{
+				PRs: map[string]PR{
+					"sec-1": {
+						Number: 44,
+						State:  "OPEN",
+						URL:    "javascript:alert('bad-pr')",
+						Checks: []Check{{Name: "lint " + secretGH + " " + xss, Status: "COMPLETED", Conclusion: "FAILURE"}},
+					},
+				},
+			}
+		},
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+
+	// 1. /desk.json must redact all secret patterns from enriched fields and strip unsafe PR URLs.
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk.json = %d", jsonRec.Code)
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.InProgress) != 1 || len(snap.Fleet) != 1 {
+		t.Fatalf("expected 1 in_progress and 1 fleet item, got %d/%d", len(snap.InProgress), len(snap.Fleet))
+	}
+	enrichedJSON, err := json.Marshal(struct {
+		Notes      []string              `json:"notes"`
+		Milestones []inboxRowMilestone   `json:"milestones"`
+		Worker     string                `json:"worker"`
+		PRChecks   *inboxPRChecksSummary `json:"pr_checks"`
+		PRURL      string                `json:"pr_url"`
+	}{
+		Notes:      snap.InProgress[0].RecentNotes,
+		Milestones: snap.InProgress[0].Milestones,
+		Worker:     snap.InProgress[0].WorkerSummary,
+		PRChecks:   snap.InProgress[0].PRChecks,
+		PRURL:      snap.InProgress[0].PRURL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrichedStr := string(enrichedJSON)
+	for _, secret := range []string{secretGH, "fake-bearer-token-value", "abcdef0123456789.fedcba9876543210", "fake-key-value-999"} {
+		if strings.Contains(enrichedStr, secret) {
+			t.Errorf("enriched /desk.json leaked secret %q in %s", secret, enrichedStr)
+		}
+	}
+	if !strings.Contains(enrichedStr, "[REDACTED]") {
+		t.Errorf("expected [REDACTED] markers in enriched payload: %s", enrichedStr)
+	}
+	if snap.InProgress[0].PRURL != "" || snap.Fleet[0].PRURL != "" {
+		t.Errorf("unsafe javascript: PRURL leaked into snapshot")
+	}
+
+	// 2. /desk HTML must keep strict nonce CSP, zero unescaped XSS, zero inline style/on*, zero secrets in enriched blocks.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d", htmlRec.Code)
+	}
+	tapGuardDeniesFraming(t, "GET /desk", htmlRec)
+	body := htmlRec.Body.String()
+	for _, forbidden := range []string{
+		"<script>alert(",
+		"<img src=x onerror=",
+		"javascript:alert(",
+		" style=",
+		secretGH,
+		"fake-bearer-token-value",
+		"abcdef0123456789.fedcba9876543210",
+		"fake-key-value-999",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("GET /desk leaked forbidden substring %q", forbidden)
+		}
+	}
+	for _, secID := range []string{"questions", "ready", "delegations", "in-progress", "fleet"} {
+		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
+		sec.walkAll(func(n *parsedHTMLNode) {
+			for attr, val := range n.Attrs {
+				if attr == "style" || strings.HasPrefix(attr, "on") {
+					t.Errorf("forbidden inline attribute %q on <%s> inside #%s", attr, n.Tag, secID)
+				}
+				if attr == "href" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "javascript:") {
+					t.Errorf("unsafe href %q inside #%s", val, secID)
+				}
+			}
+		})
+	}
 }
