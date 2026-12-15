@@ -8,6 +8,7 @@
   const AUTOREFRESH_KEY = 'qm_inbox_autorefresh';
   const MARKDOWN_KEY = 'qm_desk_markdown_v1';
   const ACTIVITY_MODE_KEY = 'qm_desk_activity_mode_v1';
+  const FOLLOW_SCROLL_KEY = 'qm_desk_follow_scroll_v1';
   const KEYBIND_MODE_KEY = 'qm_desk_keybind_mode_v1';
   const COMPOSER_PLACEHOLDERS = Object.freeze({
     standard: 'Message desk… (Cmd/Ctrl+Enter to send)',
@@ -78,6 +79,897 @@
 
   const loadResponsesOnlyPreference = () =>
     normalizeActivityMode(storageGet(window.localStorage, ACTIVITY_MODE_KEY)) === 'responses';
+
+  const normalizeFollowScroll = (raw) => {
+    if (typeof raw !== 'string') return true;
+    const norm = raw.trim().toLowerCase();
+    if (norm === 'off' || norm === 'false' || norm === '0') return false;
+    return true;
+  };
+
+  const loadFollowScrollPreference = (store = window.localStorage, key = FOLLOW_SCROLL_KEY) =>
+    normalizeFollowScroll(storageGet(store, key));
+
+  const resolveGlobalWin = (explicitWin) => {
+    if (explicitWin !== undefined) return explicitWin;
+    return typeof window !== 'undefined' ? window : null;
+  };
+
+  const resolveBoundFn = (explicitFn, winObj, propName, fallbackFn) => {
+    if (explicitFn !== undefined) return explicitFn;
+    if (winObj && typeof winObj[propName] === 'function') {
+      return winObj[propName].bind(winObj);
+    }
+    return typeof fallbackFn === 'function' ? fallbackFn : null;
+  };
+
+  const resolveConstructor = (explicitCtor, winObj, propName, fallbackCtor) => {
+    if (explicitCtor !== undefined) return explicitCtor;
+    if (winObj && typeof winObj[propName] === 'function') return winObj[propName];
+    return typeof fallbackCtor === 'function' ? fallbackCtor : null;
+  };
+
+  const formatFollowTitle = (mode) => {
+    if (mode === 'following') return 'Auto-follow latest messages is on (click to disable)';
+    if (mode === 'paused') {
+      return 'Auto-follow paused while scrolled up (click to jump to latest and resume)';
+    }
+    return 'Auto-follow latest messages is off (click to enable and jump to latest)';
+  };
+
+  const createScrollFollowController = (opts = {}) => {
+    const timeline = opts.timeline || null;
+    const jumpBtn = opts.jumpBtn || null;
+    const followBtn = opts.followBtn || null;
+    const win = resolveGlobalWin(opts.window);
+    const storage = opts.storage !== undefined ? opts.storage : win?.localStorage;
+    const storageKey = opts.storageKey || FOLLOW_SCROLL_KEY;
+    const nearBottomPx = Math.max(12, Number(opts.nearBottomPx) || 60);
+    const subpixelEpsilon = Math.max(0.5, Number(opts.subpixelEpsilon) || 2);
+    const userIntentWindowMs = Math.max(50, Number(opts.userIntentWindowMs) || 350);
+    const programmaticWindowMs = Math.max(20, Number(opts.programmaticWindowMs) || 150);
+    const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+    const requestRaf = resolveBoundFn(
+      opts.requestAnimationFrame,
+      win,
+      'requestAnimationFrame',
+      typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null,
+    );
+    const cancelRaf = resolveBoundFn(
+      opts.cancelAnimationFrame,
+      win,
+      'cancelAnimationFrame',
+      typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : null,
+    );
+    const scheduleTimer = resolveBoundFn(
+      opts.setTimeout,
+      null,
+      '',
+      typeof setTimeout === 'function' ? setTimeout : null,
+    );
+    const clearTimer = resolveBoundFn(
+      opts.clearTimeout,
+      null,
+      '',
+      typeof clearTimeout === 'function' ? clearTimeout : null,
+    );
+    const onStateChange = typeof opts.onStateChange === 'function' ? opts.onStateChange : null;
+
+    const readScrollHeight = (elNode) => Math.max(0, Number(elNode?.scrollHeight) || 0);
+    const readClientHeight = (elNode) => Math.max(0, Number(elNode?.clientHeight) || 0);
+    const readScrollTop = (elNode) => Math.max(0, Number(elNode?.scrollTop) || 0);
+    const readMaxScroll = (elNode) => Math.max(0, readScrollHeight(elNode) - readClientHeight(elNode));
+    const isLayoutCollapsed = (elNode) =>
+      !elNode || (readClientHeight(elNode) === 0 && readScrollHeight(elNode) === 0);
+    const nearBottomThreshold = (maxScroll) =>
+      maxScroll > 0 ? Math.min(nearBottomPx, Math.max(12, Math.floor(maxScroll * 0.5))) : nearBottomPx;
+    const distanceFromBottom = (elNode, scrollTopOverride) => {
+      if (!elNode) return 0;
+      const maxScroll = readMaxScroll(elNode);
+      const top =
+        scrollTopOverride !== undefined
+          ? Math.max(0, Number(scrollTopOverride) || 0)
+          : readScrollTop(elNode);
+      return Math.max(0, maxScroll - top);
+    };
+    const isNearBottom = (scrollTopOverride) => {
+      if (!timeline || isLayoutCollapsed(timeline)) return true;
+      const maxScroll = readMaxScroll(timeline);
+      return distanceFromBottom(timeline, scrollTopOverride) < nearBottomThreshold(maxScroll);
+    };
+
+    const applyInstantScrollTop = (targetTop) => {
+      if (!timeline) return 0;
+      const clamped = Math.max(0, Number(targetTop) || 0);
+      if (typeof timeline.scrollTo === 'function') {
+        try {
+          timeline.scrollTo({ top: clamped, behavior: 'instant' });
+        } catch {
+          timeline.scrollTop = clamped;
+        }
+      } else {
+        timeline.scrollTop = clamped;
+      }
+      return readScrollTop(timeline);
+    };
+
+    const scrollElementToBottom = () => {
+      if (!timeline) return { targetTop: 0, postScrollTop: 0, maxScroll: 0 };
+      const maxScroll = readMaxScroll(timeline);
+      let postScrollTop = applyInstantScrollTop(maxScroll);
+      // Real browsers under fractional DPI scaling can round scrollHeight/clientHeight
+      // slightly short of the true bottom; bump only when near maxScroll (not when lagged).
+      const distAfter = distanceFromBottom(timeline, postScrollTop);
+      if (
+        maxScroll > 0 &&
+        distAfter > 0.5 &&
+        distAfter <= 4 &&
+        typeof timeline.scrollTo === 'function'
+      ) {
+        postScrollTop = applyInstantScrollTop(readScrollHeight(timeline));
+      }
+      return { targetTop: maxScroll, postScrollTop, maxScroll };
+    };
+
+    let followEnabled = loadFollowScrollPreference(storage, storageKey);
+    let pinned = followEnabled;
+    let programmaticDepth = 0;
+    let programmaticSeq = 0;
+    let pendingProgrammatic = null;
+    let pendingRafId = null;
+    let pendingRaf2Id = null;
+    let pendingSettleTimer = null;
+    let lastObservedScrollTop = readScrollTop(timeline);
+    let lastObservedMaxScroll = readMaxScroll(timeline);
+    let lastUserIntent = null;
+    let touchStartY = null;
+    let resizeObserver = null;
+    let destroyed = false;
+
+    const getMode = () => {
+      if (!followEnabled) return 'off';
+      return pinned ? 'following' : 'paused';
+    };
+    const shouldAutoFollow = () => followEnabled && pinned;
+
+    const hasActiveUpIntent = () => {
+      if (!lastUserIntent) return false;
+      return now() - lastUserIntent.at <= userIntentWindowMs && lastUserIntent.direction === 'up';
+    };
+
+    const cancelPendingTimers = () => {
+      if (pendingRafId !== null && typeof cancelRaf === 'function') {
+        cancelRaf(pendingRafId);
+      }
+      pendingRafId = null;
+      if (pendingRaf2Id !== null && typeof cancelRaf === 'function') {
+        cancelRaf(pendingRaf2Id);
+      }
+      pendingRaf2Id = null;
+      if (pendingSettleTimer !== null && typeof clearTimer === 'function') {
+        clearTimer(pendingSettleTimer);
+      }
+      pendingSettleTimer = null;
+    };
+
+    const cancelPendingProgrammatic = () => {
+      cancelPendingTimers();
+      pendingProgrammatic = null;
+    };
+
+    const syncJumpButton = (scrollTopOverride) => {
+      if (!jumpBtn) return;
+      if (!timeline || isLayoutCollapsed(timeline)) {
+        jumpBtn.classList?.add?.('hidden');
+        return;
+      }
+      const maxScroll = readMaxScroll(timeline);
+      if (maxScroll <= 0 || (followEnabled && pinned)) {
+        jumpBtn.classList?.add?.('hidden');
+        return;
+      }
+      if (isNearBottom(scrollTopOverride)) {
+        jumpBtn.classList?.add?.('hidden');
+      } else {
+        jumpBtn.classList?.remove?.('hidden');
+      }
+    };
+
+    const syncFollowControls = () => {
+      const mode = getMode();
+      if (followBtn) {
+        followBtn.classList?.toggle?.('active', mode === 'following');
+        followBtn.classList?.toggle?.('paused', mode === 'paused');
+        followBtn.setAttribute?.('aria-pressed', followEnabled ? 'true' : 'false');
+        followBtn.setAttribute?.('data-desk-follow', followEnabled ? 'on' : 'off');
+        followBtn.setAttribute?.('data-desk-follow-state', mode);
+        followBtn.setAttribute?.('title', formatFollowTitle(mode));
+      }
+      if (timeline) {
+        timeline.setAttribute?.('data-follow-scroll', followEnabled ? 'on' : 'off');
+        timeline.setAttribute?.('data-follow-state', mode);
+      }
+      if (onStateChange) {
+        onStateChange({ followEnabled, pinned, mode });
+      }
+    };
+
+    const scheduleSettle = (seq, onFirstRaf) => {
+      if (typeof requestRaf === 'function') {
+        pendingRafId = requestRaf(() => {
+          pendingRafId = null;
+          if (destroyed || !pendingProgrammatic || pendingProgrammatic.seq !== seq) return;
+          if (typeof onFirstRaf === 'function') onFirstRaf();
+          if (destroyed || !pendingProgrammatic || pendingProgrammatic.seq !== seq) return;
+          pendingRaf2Id = requestRaf(() => {
+            pendingRaf2Id = null;
+            if (pendingProgrammatic && pendingProgrammatic.seq === seq) {
+              pendingProgrammatic = null;
+            }
+          });
+        });
+      }
+      if (typeof scheduleTimer === 'function') {
+        pendingSettleTimer = scheduleTimer(() => {
+          pendingSettleTimer = null;
+          if (pendingProgrammatic && pendingProgrammatic.seq === seq) {
+            pendingProgrammatic = null;
+          }
+        }, programmaticWindowMs);
+      }
+    };
+
+    const pinToBottom = () => {
+      if (destroyed || !timeline) return;
+      cancelPendingTimers();
+      if (isLayoutCollapsed(timeline)) {
+        syncJumpButton();
+        syncFollowControls();
+        return;
+      }
+      let metrics;
+      programmaticDepth += 1;
+      try {
+        metrics = scrollElementToBottom();
+      } finally {
+        programmaticDepth = Math.max(0, programmaticDepth - 1);
+      }
+      const seq = ++programmaticSeq;
+      lastObservedScrollTop = metrics.postScrollTop;
+      lastObservedMaxScroll = metrics.maxScroll;
+      pendingProgrammatic = {
+        seq,
+        kind: 'pin',
+        targetTop: metrics.targetTop,
+        postScrollTop: metrics.postScrollTop,
+        maxScroll: metrics.maxScroll,
+        expiresAt: now() + programmaticWindowMs,
+      };
+      syncJumpButton(metrics.targetTop);
+      syncFollowControls();
+
+      scheduleSettle(seq, () => {
+        if (!followEnabled || !pinned || isLayoutCollapsed(timeline) || hasActiveUpIntent()) return;
+        const curMax = readMaxScroll(timeline);
+        const curDist = distanceFromBottom(timeline);
+        if (curDist > subpixelEpsilon || curMax !== metrics.maxScroll) {
+          let nextMetrics;
+          programmaticDepth += 1;
+          try {
+            nextMetrics = scrollElementToBottom();
+          } finally {
+            programmaticDepth = Math.max(0, programmaticDepth - 1);
+          }
+          lastObservedScrollTop = nextMetrics.postScrollTop;
+          lastObservedMaxScroll = nextMetrics.maxScroll;
+          pendingProgrammatic = {
+            seq,
+            kind: 'pin',
+            targetTop: nextMetrics.targetTop,
+            postScrollTop: nextMetrics.postScrollTop,
+            maxScroll: nextMetrics.maxScroll,
+            expiresAt: now() + programmaticWindowMs,
+          };
+          syncJumpButton(nextMetrics.targetTop);
+        }
+      });
+    };
+
+    const restoreScrollTop = (targetTop) => {
+      if (destroyed || !timeline) return;
+      cancelPendingTimers();
+      const maxScroll = readMaxScroll(timeline);
+      const clamped = Math.max(0, Math.min(maxScroll, Number(targetTop) || 0));
+      let postTop;
+      programmaticDepth += 1;
+      try {
+        postTop = applyInstantScrollTop(clamped);
+      } finally {
+        programmaticDepth = Math.max(0, programmaticDepth - 1);
+      }
+      const seq = ++programmaticSeq;
+      lastObservedScrollTop = postTop;
+      lastObservedMaxScroll = maxScroll;
+      pendingProgrammatic = {
+        seq,
+        kind: 'restore',
+        targetTop: clamped,
+        postScrollTop: postTop,
+        maxScroll,
+        expiresAt: now() + programmaticWindowMs,
+      };
+      syncJumpButton(clamped);
+      syncFollowControls();
+      scheduleSettle(seq, null);
+    };
+
+    const jumpToLatest = () => {
+      if (destroyed || !timeline) return;
+      lastUserIntent = null;
+      if (followEnabled) {
+        pinned = true;
+        pinToBottom();
+        return;
+      }
+      // Follow OFF: jump once on demand without re-enabling Follow or live pinning.
+      cancelPendingTimers();
+      if (isLayoutCollapsed(timeline)) {
+        syncJumpButton();
+        syncFollowControls();
+        return;
+      }
+      let metrics;
+      programmaticDepth += 1;
+      try {
+        metrics = scrollElementToBottom();
+      } finally {
+        programmaticDepth = Math.max(0, programmaticDepth - 1);
+      }
+      const seq = ++programmaticSeq;
+      lastObservedScrollTop = metrics.postScrollTop;
+      lastObservedMaxScroll = metrics.maxScroll;
+      pendingProgrammatic = {
+        seq,
+        kind: 'jump',
+        targetTop: metrics.targetTop,
+        postScrollTop: metrics.postScrollTop,
+        maxScroll: metrics.maxScroll,
+        expiresAt: now() + programmaticWindowMs,
+      };
+      syncJumpButton(metrics.targetTop);
+      syncFollowControls();
+
+      scheduleSettle(seq, () => {
+        if (followEnabled || isLayoutCollapsed(timeline) || hasActiveUpIntent()) return;
+        // Settle only if browser lagged applying this single jump; never chase new growth when Follow is OFF.
+        if (readScrollTop(timeline) < metrics.targetTop - subpixelEpsilon) {
+          let postTop;
+          programmaticDepth += 1;
+          try {
+            postTop = applyInstantScrollTop(metrics.targetTop);
+          } finally {
+            programmaticDepth = Math.max(0, programmaticDepth - 1);
+          }
+          lastObservedScrollTop = postTop;
+          lastObservedMaxScroll = readMaxScroll(timeline);
+          syncJumpButton(postTop);
+        }
+      });
+    };
+
+    const setFollowEnabled = (enabled) => {
+      if (destroyed) return;
+      const next = Boolean(enabled);
+      followEnabled = next;
+      storageSet(storage, storageKey, next ? 'on' : 'off');
+      lastUserIntent = null;
+      if (next) {
+        pinned = true;
+        pinToBottom();
+      } else {
+        pinned = false;
+        cancelPendingProgrammatic();
+        syncJumpButton();
+        syncFollowControls();
+      }
+    };
+
+    const resumePinning = () => {
+      if (destroyed || !followEnabled) return;
+      lastUserIntent = null;
+      pinned = true;
+      pinToBottom();
+    };
+
+    const toggleFollow = () => {
+      if (destroyed) return;
+      if (!followEnabled) {
+        setFollowEnabled(true);
+        return;
+      }
+      if (!pinned) {
+        resumePinning();
+        return;
+      }
+      setFollowEnabled(false);
+    };
+
+    const onMessageSent = () => {
+      if (destroyed || !followEnabled) return;
+      resumePinning();
+    };
+
+    const observeTargets = () => {
+      if (!resizeObserver || !timeline || destroyed) return;
+      try {
+        resizeObserver.disconnect();
+        resizeObserver.observe(timeline);
+        const kids = timeline.children;
+        if (kids && kids.length > 0) {
+          for (let i = 0; i < kids.length; i += 1) {
+            if (kids[i]?.nodeType === 1) resizeObserver.observe(kids[i]);
+          }
+        }
+      } catch {
+        // Ignore detached or mock DOM ResizeObserver failures.
+      }
+    };
+
+    const handleContainerOrContentResize = () => {
+      if (destroyed || !timeline || isLayoutCollapsed(timeline)) return;
+      const curMax = readMaxScroll(timeline);
+      if (followEnabled && pinned) {
+        if (hasActiveUpIntent()) return;
+        if (distanceFromBottom(timeline) > subpixelEpsilon || curMax !== lastObservedMaxScroll) {
+          pinToBottom();
+        }
+        return;
+      }
+      lastObservedMaxScroll = curMax;
+      lastObservedScrollTop = readScrollTop(timeline);
+      if (followEnabled && !pinned && !hasActiveUpIntent() && curMax <= 0) {
+        pinned = true;
+      }
+      syncJumpButton();
+      syncFollowControls();
+    };
+
+    const onLayoutChange = () => {
+      if (destroyed || !timeline) return;
+      handleContainerOrContentResize();
+      if (followEnabled && pinned && typeof requestRaf === 'function') {
+        requestRaf(() => {
+          if (!destroyed && followEnabled && pinned) {
+            handleContainerOrContentResize();
+          }
+        });
+      }
+    };
+
+    const updateTimelineDom = (mutateFn) => {
+      if (!timeline) {
+        if (typeof mutateFn === 'function') mutateFn();
+        return;
+      }
+      const shouldPin = shouldAutoFollow();
+      const prevScrollTop = readScrollTop(timeline);
+      const prevMaxScroll = lastObservedMaxScroll;
+      let res;
+      programmaticDepth += 1;
+      try {
+        res = typeof mutateFn === 'function' ? mutateFn() : null;
+      } finally {
+        programmaticDepth = Math.max(0, programmaticDepth - 1);
+      }
+
+      observeTargets();
+
+      if (res && res.empty) {
+        const curMax = readMaxScroll(timeline);
+        if (curMax === 0) {
+          programmaticDepth += 1;
+          try {
+            applyInstantScrollTop(0);
+          } finally {
+            programmaticDepth = Math.max(0, programmaticDepth - 1);
+          }
+        }
+        lastObservedScrollTop = readScrollTop(timeline);
+        lastObservedMaxScroll = curMax;
+        syncJumpButton();
+        syncFollowControls();
+        return;
+      }
+
+      if (shouldPin) {
+        pinToBottom();
+        return;
+      }
+
+      const maxScroll = readMaxScroll(timeline);
+      const clamped = Math.min(prevScrollTop, maxScroll);
+      restoreScrollTop(clamped);
+      const contentShrank = maxScroll < prevMaxScroll - subpixelEpsilon;
+      if (
+        followEnabled &&
+        !hasActiveUpIntent() &&
+        (maxScroll <= 0 || (contentShrank && isNearBottom(clamped)))
+      ) {
+        pinned = true;
+        syncJumpButton(clamped);
+        syncFollowControls();
+      }
+    };
+
+    const scrollBy = (delta) => {
+      if (destroyed || !timeline) return;
+      const numericDelta = Number(delta) || 0;
+      const maxScroll = readMaxScroll(timeline);
+      const nextTop = Math.max(0, Math.min(maxScroll, readScrollTop(timeline) + numericDelta));
+      cancelPendingTimers();
+      let postTop;
+      programmaticDepth += 1;
+      try {
+        postTop = applyInstantScrollTop(nextTop);
+      } finally {
+        programmaticDepth = Math.max(0, programmaticDepth - 1);
+      }
+      const seq = ++programmaticSeq;
+      lastObservedScrollTop = postTop;
+      lastObservedMaxScroll = maxScroll;
+      let scrollDir = 'unknown';
+      if (numericDelta < 0) scrollDir = 'up';
+      else if (numericDelta > 0) scrollDir = 'down';
+      lastUserIntent = {
+        kind: 'key',
+        direction: scrollDir,
+        at: now(),
+      };
+      pendingProgrammatic = {
+        seq,
+        kind: 'restore',
+        targetTop: nextTop,
+        postScrollTop: postTop,
+        maxScroll,
+        expiresAt: now() + programmaticWindowMs,
+      };
+      if (followEnabled) {
+        const near = isNearBottom(nextTop);
+        if (numericDelta < 0 && !near) {
+          pinned = false;
+        } else if (near && (numericDelta > 0 || maxScroll <= 0)) {
+          pinned = true;
+        } else if (!near) {
+          pinned = false;
+        }
+      } else {
+        pinned = false;
+      }
+      syncJumpButton(nextTop);
+      syncFollowControls();
+      scheduleSettle(seq, null);
+    };
+
+    const handleScroll = () => {
+      if (destroyed || !timeline) return;
+      if (programmaticDepth > 0) return;
+      if (isLayoutCollapsed(timeline)) return;
+
+      const curTop = readScrollTop(timeline);
+      const curMax = readMaxScroll(timeline);
+      const curDist = Math.max(0, curMax - curTop);
+      const ts = now();
+
+      if (pendingProgrammatic && ts > pendingProgrammatic.expiresAt) {
+        pendingProgrammatic = null;
+      }
+
+      const activeUserIntent =
+        lastUserIntent && ts - lastUserIntent.at <= userIntentWindowMs ? lastUserIntent : null;
+      const userIntendsUp = Boolean(activeUserIntent && activeUserIntent.direction === 'up');
+
+      if (!followEnabled) {
+        if (
+          pendingProgrammatic &&
+          Math.abs(curTop - pendingProgrammatic.targetTop) <= subpixelEpsilon
+        ) {
+          pendingProgrammatic = null;
+        }
+        lastObservedScrollTop = curTop;
+        lastObservedMaxScroll = curMax;
+        syncJumpButton(curTop);
+        return;
+      }
+
+      if (!pinned) {
+        if (
+          pendingProgrammatic &&
+          pendingProgrammatic.kind === 'restore' &&
+          Math.abs(curTop - pendingProgrammatic.targetTop) <= subpixelEpsilon
+        ) {
+          lastObservedScrollTop = curTop;
+          lastObservedMaxScroll = curMax;
+          syncJumpButton(curTop);
+          return;
+        }
+        const movedUp = curTop < lastObservedScrollTop - subpixelEpsilon;
+        const movedDown = curTop > lastObservedScrollTop + subpixelEpsilon;
+        lastObservedScrollTop = curTop;
+        lastObservedMaxScroll = curMax;
+        if (curMax <= 0) {
+          pinned = true;
+          cancelPendingProgrammatic();
+          syncJumpButton(curTop);
+          syncFollowControls();
+          return;
+        }
+        if (
+          isNearBottom(curTop) &&
+          (movedDown || (!movedUp && !userIntendsUp && (curDist <= subpixelEpsilon || !activeUserIntent)))
+        ) {
+          pinned = true;
+          lastUserIntent = null;
+          cancelPendingProgrammatic();
+          syncJumpButton(curTop);
+          syncFollowControls();
+          return;
+        }
+        syncJumpButton(curTop);
+        return;
+      }
+
+      const threshold = nearBottomThreshold(curMax);
+      if (curDist < threshold) {
+        if (
+          pendingProgrammatic &&
+          pendingProgrammatic.kind === 'pin' &&
+          Math.abs(curTop - pendingProgrammatic.targetTop) <= subpixelEpsilon
+        ) {
+          pendingProgrammatic = null;
+        }
+        lastObservedScrollTop = curTop;
+        lastObservedMaxScroll = curMax;
+        syncJumpButton(curTop);
+        return;
+      }
+
+      const movedUpFromObserved = curTop < lastObservedScrollTop - subpixelEpsilon;
+      const maxScrollGrew = curMax > lastObservedMaxScroll + subpixelEpsilon;
+      const isDomGrowth = !userIntendsUp && !movedUpFromObserved && maxScrollGrew;
+
+      const isProgrammaticPinSettle = Boolean(
+        pendingProgrammatic &&
+          pendingProgrammatic.kind === 'pin' &&
+          !userIntendsUp &&
+          !movedUpFromObserved &&
+          (Math.abs(curTop - pendingProgrammatic.targetTop) <= subpixelEpsilon ||
+            Math.abs(curTop - pendingProgrammatic.postScrollTop) <= subpixelEpsilon ||
+            (pendingProgrammatic.postScrollTop < pendingProgrammatic.targetTop - subpixelEpsilon &&
+              curTop >= pendingProgrammatic.postScrollTop - subpixelEpsilon &&
+              curTop <= pendingProgrammatic.targetTop + subpixelEpsilon)),
+      );
+
+      if (isDomGrowth || isProgrammaticPinSettle) {
+        pinToBottom();
+        return;
+      }
+
+      pinned = false;
+      cancelPendingProgrammatic();
+      lastObservedScrollTop = curTop;
+      lastObservedMaxScroll = curMax;
+      syncJumpButton(curTop);
+      syncFollowControls();
+    };
+
+    const onWheel = (ev) => {
+      if (destroyed || !timeline || !ev) return;
+      const dy = Number(ev.deltaY) || 0;
+      const dx = Number(ev.deltaX) || 0;
+      if (dy === 0 || Math.abs(dy) < Math.abs(dx)) return;
+      const curMax = readMaxScroll(timeline);
+      if (dy < 0) {
+        lastUserIntent = { kind: 'wheel', direction: 'up', at: now() };
+        if (followEnabled && pinned && curMax > 0) {
+          pinned = false;
+          cancelPendingProgrammatic();
+          syncJumpButton();
+          syncFollowControls();
+        }
+      } else {
+        lastUserIntent = { kind: 'wheel', direction: 'down', at: now() };
+        if (followEnabled && !pinned && isNearBottom()) {
+          pinned = true;
+          cancelPendingProgrammatic();
+          syncJumpButton();
+          syncFollowControls();
+        }
+      }
+    };
+
+    const onTouchStart = (ev) => {
+      if (destroyed || !timeline) return;
+      const y = ev?.touches?.[0]?.clientY;
+      touchStartY = typeof y === 'number' ? y : null;
+      lastUserIntent = { kind: 'touch', direction: 'unknown', at: now() };
+    };
+
+    const onTouchMove = (ev) => {
+      if (destroyed || !timeline) return;
+      const y = ev?.touches?.[0]?.clientY;
+      if (typeof y === 'number' && touchStartY !== null) {
+        const dy = y - touchStartY;
+        if (dy > 4) {
+          touchStartY = y;
+          lastUserIntent = { kind: 'touch', direction: 'up', at: now() };
+          if (followEnabled && pinned && readMaxScroll(timeline) > 0) {
+            pinned = false;
+            cancelPendingProgrammatic();
+            syncJumpButton();
+            syncFollowControls();
+          }
+        } else if (dy < -4) {
+          touchStartY = y;
+          lastUserIntent = { kind: 'touch', direction: 'down', at: now() };
+          if (followEnabled && !pinned && isNearBottom()) {
+            pinned = true;
+            cancelPendingProgrammatic();
+            syncJumpButton();
+            syncFollowControls();
+          }
+        }
+      } else {
+        lastUserIntent = { kind: 'touch', direction: 'unknown', at: now() };
+      }
+    };
+
+    const onTouchEnd = () => {
+      touchStartY = null;
+    };
+
+    const onPointerDown = () => {
+      if (destroyed || !timeline) return;
+      lastUserIntent = { kind: 'pointer', direction: 'unknown', at: now() };
+    };
+
+    const onTimelineKeyDown = (ev) => {
+      if (destroyed || !timeline || !ev) return;
+      const key = ev.key;
+      const curMax = readMaxScroll(timeline);
+      if (key === 'PageUp' || key === 'ArrowUp' || key === 'Home' || (key === ' ' && ev.shiftKey)) {
+        lastUserIntent = { kind: 'key', direction: 'up', at: now() };
+        if (followEnabled && pinned && curMax > 0) {
+          pinned = false;
+          cancelPendingProgrammatic();
+          syncJumpButton();
+          syncFollowControls();
+        }
+      } else if (
+        key === 'PageDown' ||
+        key === 'ArrowDown' ||
+        key === 'End' ||
+        (key === ' ' && !ev.shiftKey)
+      ) {
+        lastUserIntent = { kind: 'key', direction: 'down', at: now() };
+        if (followEnabled && !pinned && isNearBottom()) {
+          pinned = true;
+          cancelPendingProgrammatic();
+          syncJumpButton();
+          syncFollowControls();
+        }
+      }
+    };
+
+    const onWindowResize = () => {
+      handleContainerOrContentResize();
+    };
+
+    if (timeline && typeof timeline.addEventListener === 'function') {
+      timeline.addEventListener('scroll', handleScroll, { passive: true });
+      timeline.addEventListener('wheel', onWheel, { passive: true });
+      timeline.addEventListener('touchstart', onTouchStart, { passive: true });
+      timeline.addEventListener('touchmove', onTouchMove, { passive: true });
+      timeline.addEventListener('touchend', onTouchEnd, { passive: true });
+      timeline.addEventListener('pointerdown', onPointerDown, { passive: true });
+      timeline.addEventListener('mousedown', onPointerDown, { passive: true });
+      timeline.addEventListener('keydown', onTimelineKeyDown);
+    }
+    if (jumpBtn && typeof jumpBtn.addEventListener === 'function') {
+      jumpBtn.addEventListener('click', jumpToLatest);
+    }
+    if (followBtn && typeof followBtn.addEventListener === 'function') {
+      followBtn.addEventListener('click', toggleFollow);
+    }
+    if (win && typeof win.addEventListener === 'function') {
+      win.addEventListener('resize', onWindowResize, { passive: true });
+    }
+
+    const ResizeObs = resolveConstructor(
+      opts.ResizeObserver,
+      win,
+      'ResizeObserver',
+      typeof ResizeObserver === 'function' ? ResizeObserver : null,
+    );
+    if (typeof ResizeObs === 'function' && timeline) {
+      try {
+        resizeObserver = new ResizeObs(() => {
+          handleContainerOrContentResize();
+        });
+        observeTargets();
+      } catch {
+        resizeObserver = null;
+      }
+    }
+
+    syncFollowControls();
+    syncJumpButton();
+
+    const destroy = () => {
+      if (destroyed) return;
+      destroyed = true;
+      cancelPendingProgrammatic();
+      if (resizeObserver) {
+        try {
+          resizeObserver.disconnect();
+        } catch {
+          // Ignore ResizeObserver cleanup errors.
+        }
+        resizeObserver = null;
+      }
+      if (timeline && typeof timeline.removeEventListener === 'function') {
+        timeline.removeEventListener('scroll', handleScroll);
+        timeline.removeEventListener('wheel', onWheel);
+        timeline.removeEventListener('touchstart', onTouchStart);
+        timeline.removeEventListener('touchmove', onTouchMove);
+        timeline.removeEventListener('touchend', onTouchEnd);
+        timeline.removeEventListener('pointerdown', onPointerDown);
+        timeline.removeEventListener('mousedown', onPointerDown);
+        timeline.removeEventListener('keydown', onTimelineKeyDown);
+      }
+      if (jumpBtn && typeof jumpBtn.removeEventListener === 'function') {
+        jumpBtn.removeEventListener('click', jumpToLatest);
+      }
+      if (followBtn && typeof followBtn.removeEventListener === 'function') {
+        followBtn.removeEventListener('click', toggleFollow);
+      }
+      if (win && typeof win.removeEventListener === 'function') {
+        win.removeEventListener('resize', onWindowResize);
+      }
+    };
+
+    return {
+      getState: () => ({ followEnabled, pinned, mode: getMode() }),
+      isFollowEnabled: () => followEnabled,
+      isPinned: () => pinned,
+      shouldAutoFollow,
+      isNearBottom,
+      setFollowEnabled,
+      toggleFollow,
+      resumePinning,
+      jumpToLatest,
+      pinToBottom,
+      restoreScrollTop,
+      updateTimelineDom,
+      scrollBy,
+      onMessageSent,
+      onContentResize: handleContainerOrContentResize,
+      onLayoutChange,
+      syncUI: () => {
+        syncFollowControls();
+        syncJumpButton();
+      },
+      destroy,
+    };
+  };
+
+  if (typeof window !== 'undefined') {
+    window.qmDeskScrollFollow = Object.freeze({
+      FOLLOW_SCROLL_KEY,
+      normalizeFollowScroll,
+      loadFollowScrollPreference,
+      createScrollFollowController,
+    });
+  }
 
   const loadDraftState = () => {
     const raw = storageGet(window.localStorage, DRAFT_KEY);
@@ -415,10 +1307,20 @@
 
   const setupResponsiveShell = () => {
     const shell = document.getElementById('qm-shell');
-    if (!shell) return { ensureDeskVisible() {} };
+    if (!shell) return { ensureDeskVisible() {}, onDeskVisible() {} };
 
     const mobileTabs = document.querySelectorAll('[data-tab-target]');
     const layoutBtns = document.querySelectorAll('[data-layout-mode]');
+    const deskVisibleListeners = [];
+    const notifyDeskVisible = () => {
+      for (const fn of deskVisibleListeners) {
+        try {
+          fn();
+        } catch {
+          // Ignore layout listener failures.
+        }
+      }
+    };
     const hashToTab = {
       '#desk': 'desk',
       '#prompts': 'inbox',
@@ -442,6 +1344,7 @@
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-selected', active ? 'true' : 'false');
       }
+      if (tab === 'desk') notifyDeskVisible();
     };
 
     const setLayout = (rawMode) => {
@@ -453,6 +1356,7 @@
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
       }
+      if (mode !== 'inbox') notifyDeskVisible();
     };
 
     for (const btn of mobileTabs) {
@@ -486,7 +1390,12 @@
       }
     };
 
-    return { ensureDeskVisible };
+    return {
+      ensureDeskVisible,
+      onDeskVisible(fn) {
+        if (typeof fn === 'function') deskVisibleListeners.push(fn);
+      },
+    };
   };
 
   const parseJSONResponse = async (resp) => {
@@ -570,6 +1479,7 @@
       formatRawBtn: document.getElementById('desk-format-raw-btn'),
       activityAllBtn: document.getElementById('desk-activity-all-btn'),
       activityResponsesBtn: document.getElementById('desk-activity-responses-btn'),
+      followBtn: document.getElementById('desk-follow-btn'),
       rotateBtn: document.getElementById('desk-rotate-btn'),
       reconnectBtn: document.getElementById('desk-reconnect-btn'),
       banners: document.getElementById('desk-banners'),
@@ -731,9 +1641,16 @@
       abortCtrl: null,
       reconnectTimer: null,
       backoffMs: 1500,
-      stickToBottom: true,
-      suppressScrollSync: false,
     };
+
+    const scrollFollow = createScrollFollowController({
+      timeline: dom.timeline,
+      jumpBtn: dom.jumpBtn,
+      followBtn: dom.followBtn,
+      storage: window.localStorage,
+      storageKey: FOLLOW_SCROLL_KEY,
+    });
+    shellControls?.onDeskVisible?.(() => scrollFollow.onLayoutChange());
 
     if (dom.input && draft.text) {
       dom.input.value = draft.text;
@@ -889,6 +1806,7 @@
     const syncControls = () => {
       syncFormatControls();
       syncActivityControls();
+      scrollFollow.syncUI();
       syncKeybindControls();
       const view = computeStatusView(state);
       if (dom.headerDot) dom.headerDot.className = view.dotClass;
@@ -2594,6 +3512,7 @@
           state.ssrHandoffRefs = merged.map((ref) => ({ ...ref, fromSSR: true }));
         }
         renderHandoffStrip();
+        scrollFollow.onLayoutChange();
       } catch {
         // Best-effort metadata enrichment; fallback labels remain visible.
       }
@@ -3018,18 +3937,6 @@
       }
     };
 
-    const isNearBottom = () => {
-      if (!dom.timeline) return true;
-      return dom.timeline.scrollHeight - dom.timeline.scrollTop - dom.timeline.clientHeight < 60;
-    };
-
-    const scrollToBottom = () => {
-      if (!dom.timeline) return;
-      dom.timeline.scrollTop = dom.timeline.scrollHeight;
-      state.stickToBottom = true;
-      dom.jumpBtn?.classList.add('hidden');
-    };
-
     const populateAssistantTextBubble = (bubble, seg) => {
       clearChildren(bubble);
       bubble.textContent = '';
@@ -3046,25 +3953,11 @@
 
     const rerenderAssistantTextBubbles = () => {
       if (!dom.timeline) return;
-      const shouldStick = state.stickToBottom || isNearBottom();
-      const prevScrollTop = dom.timeline.scrollTop;
-      state.suppressScrollSync = true;
-      for (const ref of state.textBubbleRefs) {
-        populateAssistantTextBubble(ref.node, ref.seg);
-      }
-      if (shouldStick) {
-        scrollToBottom();
-      } else {
-        const maxScroll = Math.max(0, dom.timeline.scrollHeight - dom.timeline.clientHeight);
-        dom.timeline.scrollTop = Math.min(prevScrollTop, maxScroll);
-        if (isNearBottom()) {
-          state.stickToBottom = true;
-          dom.jumpBtn?.classList.add('hidden');
-        } else {
-          dom.jumpBtn?.classList.remove('hidden');
+      scrollFollow.updateTimelineDom(() => {
+        for (const ref of state.textBubbleRefs) {
+          populateAssistantTextBubble(ref.node, ref.seg);
         }
-      }
-      state.suppressScrollSync = false;
+      });
     };
 
     const setMarkdownMode = (enabled) => {
@@ -3098,6 +3991,7 @@
           if (state.openThinking[seg.id]) details.open = true;
           details.addEventListener('toggle', () => {
             state.openThinking[seg.id] = details.open;
+            scrollFollow.onContentResize();
           });
           details.appendChild(el('summary', '', seg.streaming ? 'Thinking…' : 'Thinking'));
           details.appendChild(el('pre', '', seg.text));
@@ -3191,57 +4085,42 @@
 
     const renderTimeline = () => {
       if (!dom.timeline) return;
-      const shouldStick = state.stickToBottom || isNearBottom();
-      const prevScrollTop = dom.timeline.scrollTop;
-      state.suppressScrollSync = true;
-      state.textBubbleRefs = [];
-      state.renderedTurnIds = Object.create(null);
-      clearChildren(dom.timeline);
+      scrollFollow.updateTimelineDom(() => {
+        state.textBubbleRefs = [];
+        state.renderedTurnIds = Object.create(null);
+        clearChildren(dom.timeline);
 
-      if (state.items.length === 0) {
-        const emptyMsg = state.alive
-          ? 'Connected to the supervised desk daemon. Send a message below to start a turn.'
-          : 'No desk chat history yet.';
-        dom.timeline.appendChild(el('div', 'desk-empty', emptyMsg));
-        state.suppressScrollSync = false;
-        return;
-      }
-
-      let renderedCount = 0;
-      for (const item of state.items) {
-        const node = renderTimelineItem(item);
-        if (node) {
-          dom.timeline.appendChild(node);
-          renderedCount += 1;
-          if (item.type === 'assistant' && item.turnId) {
-            state.renderedTurnIds[item.turnId] = true;
-          }
-        }
-      }
-
-      if (renderedCount === 0) {
-        const hiddenMsg = state.responsesOnly
-          ? 'No assistant responses yet — thinking and tool activity hidden. Switch to All to view.'
-          : state.alive
+        if (state.items.length === 0) {
+          const emptyMsg = state.alive
             ? 'Connected to the supervised desk daemon. Send a message below to start a turn.'
             : 'No desk chat history yet.';
-        dom.timeline.appendChild(el('div', 'desk-empty', hiddenMsg));
-      }
-
-      if (shouldStick) {
-        scrollToBottom();
-      } else {
-        const maxScroll = Math.max(0, dom.timeline.scrollHeight - dom.timeline.clientHeight);
-        const clamped = Math.min(prevScrollTop, maxScroll);
-        dom.timeline.scrollTop = clamped;
-        if (dom.timeline.scrollHeight - clamped - dom.timeline.clientHeight < 60) {
-          state.stickToBottom = true;
-          dom.jumpBtn?.classList.add('hidden');
-        } else {
-          dom.jumpBtn?.classList.remove('hidden');
+          dom.timeline.appendChild(el('div', 'desk-empty', emptyMsg));
+          return { empty: true };
         }
-      }
-      state.suppressScrollSync = false;
+
+        let renderedCount = 0;
+        for (const item of state.items) {
+          const node = renderTimelineItem(item);
+          if (node) {
+            dom.timeline.appendChild(node);
+            renderedCount += 1;
+            if (item.type === 'assistant' && item.turnId) {
+              state.renderedTurnIds[item.turnId] = true;
+            }
+          }
+        }
+
+        if (renderedCount === 0) {
+          const hiddenMsg = state.responsesOnly
+            ? 'No assistant responses yet — thinking and tool activity hidden. Switch to All to view.'
+            : state.alive
+              ? 'Connected to the supervised desk daemon. Send a message below to start a turn.'
+              : 'No desk chat history yet.';
+          dom.timeline.appendChild(el('div', 'desk-empty', hiddenMsg));
+          return { empty: true };
+        }
+        return { empty: false };
+      });
     };
 
     const renderAll = () => {
@@ -3501,7 +4380,7 @@
       }
 
       state.sending = true;
-      state.stickToBottom = true;
+      scrollFollow.onMessageSent();
       setComposerNotice(`Submitting ${shortId(inputId)}…`, '');
       syncControls();
 
@@ -3771,28 +4650,7 @@
           ? Math.max(120, Math.floor((dom.timeline.clientHeight || 300) * 0.5))
           : 72;
       const delta = (spec.direction === 'up' ? -1 : 1) * step * count;
-      const maxScroll = Math.max(
-        0,
-        (dom.timeline.scrollHeight || 0) - (dom.timeline.clientHeight || 0),
-      );
-      const nextTop = Math.max(0, Math.min(maxScroll, (dom.timeline.scrollTop || 0) + delta));
-      state.suppressScrollSync = true;
-      if (typeof dom.timeline.scrollTo === 'function') {
-        try {
-          dom.timeline.scrollTo({ top: nextTop, behavior: 'instant' });
-        } catch {
-          dom.timeline.scrollTop = nextTop;
-        }
-      } else {
-        dom.timeline.scrollTop = nextTop;
-      }
-      state.stickToBottom = maxScroll - nextTop < 60;
-      if (state.stickToBottom) {
-        dom.jumpBtn?.classList.add('hidden');
-      } else if (maxScroll > 0) {
-        dom.jumpBtn?.classList.remove('hidden');
-      }
-      state.suppressScrollSync = false;
+      scrollFollow.scrollBy(delta);
     };
 
     if (dom.input) {
@@ -3877,12 +4735,6 @@
       setComposerNotice('Refreshing desk snapshot…', '');
       connectFresh();
     });
-    dom.timeline?.addEventListener('scroll', () => {
-      if (state.suppressScrollSync) return;
-      state.stickToBottom = isNearBottom();
-      if (state.stickToBottom) dom.jumpBtn?.classList.add('hidden');
-    });
-    dom.jumpBtn?.addEventListener('click', scrollToBottom);
 
     const cb = document.getElementById('qm-autorefresh');
     if (cb) {
@@ -3925,7 +4777,10 @@
       }
     });
 
-    window.addEventListener('beforeunload', cancelStream);
+    window.addEventListener('beforeunload', () => {
+      cancelStream();
+      scrollFollow.destroy();
+    });
 
     syncControls();
     connectFresh();

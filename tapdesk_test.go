@@ -803,6 +803,9 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		`data-desk-activity="all"`,
 		`data-desk-activity="responses"`,
 		`aria-label="Assistant activity visibility"`,
+		`id="desk-follow-btn"`,
+		`data-desk-follow="on"`,
+		`data-desk-follow-state="following"`,
 		`id="desk-rotate-btn"`,
 		`id="desk-composer"`,
 		`id="desk-input"`,
@@ -818,9 +821,11 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		"qm_desk_draft_v1",
 		"qm_desk_markdown_v1",
 		"qm_desk_activity_mode_v1",
+		"qm_desk_follow_scroll_v1",
 		"qm_desk_keybind_mode_v1",
 		"qm_desk_filter_v1_",
 		"qmDeskMarkdown",
+		"qmDeskScrollFollow",
 		"qmDeskKeybinds",
 		"qmDeskFilters",
 		"Last-Event-ID",
@@ -867,6 +872,17 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		allBtn.Attrs["data-desk-activity"] != "all" || allBtn.Attrs["aria-pressed"] != "false" || allBtn.hasClass("active") ||
 		strings.TrimSpace(allBtn.fullText()) != "All" {
 		t.Errorf("unexpected All toggle button: tag=%q classes=%v attrs=%+v text=%q", allBtn.Tag, allBtn.Classes, allBtn.Attrs, allBtn.fullText())
+	}
+	followBtns := headActions[0].findByClass("desk-toggle-btn")
+	if len(followBtns) != 1 {
+		t.Fatalf("expected 1 .desk-toggle-btn (Follow toggle) in .desk-head-actions, got %d", len(followBtns))
+	}
+	followBtn := followBtns[0]
+	if followBtn.Tag != "button" || followBtn.Attrs["type"] != "button" || followBtn.Attrs["id"] != "desk-follow-btn" ||
+		followBtn.Attrs["data-desk-follow"] != "on" || followBtn.Attrs["data-desk-follow-state"] != "following" ||
+		followBtn.Attrs["aria-pressed"] != "true" || !followBtn.hasClass("active") ||
+		strings.TrimSpace(followBtn.fullText()) != "Follow" {
+		t.Errorf("unexpected Follow toggle button: tag=%q classes=%v attrs=%+v text=%q", followBtn.Tag, followBtn.Classes, followBtn.Attrs, followBtn.fullText())
 	}
 }
 
@@ -1442,6 +1458,18 @@ func TestTapDeskResponsesOnlyUnitSuite(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("web/inbox/desk_responses_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTapDeskFollowScrollUnitSuite(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "desk_follow_test.mjs"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web/inbox/desk_follow_test.mjs failed: %v\n%s", err, string(out))
 	}
 }
 
