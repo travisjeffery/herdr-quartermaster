@@ -155,6 +155,15 @@
     return out;
   };
 
+  const isDescendant = (node, container) => {
+    let cur = node;
+    while (cur) {
+      if (cur === container) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  };
+
   const findDirectInlinePanel = (card) => {
     if (!card || !card.childNodes) return null;
     for (const child of card.childNodes) {
@@ -320,12 +329,47 @@
       setTriggerExpanded(card, section, bead, false);
     };
 
+    const syncEntry = (entry) => {
+      if (entry && typeof entry.syncPanel === 'function') {
+        entry.syncPanel();
+      }
+    };
+
+    const finishSubmitFailure = (entry, message, { unauthorized = false } = {}) => {
+      entry.submitting = false;
+      entry.statusMsg = message;
+      entry.statusTone = 'err';
+      const liveCard = findCardFor(entry.section, entry.bead);
+      if (liveCard) {
+        if (entry.card === liveCard && typeof entry.syncPanel === 'function') {
+          entry.syncPanel();
+        } else {
+          mountInlinePanel(liveCard, entry, false);
+        }
+      } else {
+        entry.open = false;
+        entry.card = null;
+        entry.syncPanel = null;
+        closeDrafts.delete(draftKey(entry.section, entry.bead));
+        onNotice(message, 'err');
+      }
+      if (unauthorized) {
+        onUnauthorized();
+      }
+    };
+
     const cancelInlineClose = (section, bead, restoreFocus) => {
       const key = draftKey(section, bead);
       const entry = closeDrafts.get(key);
       if (entry?.submitting) return;
+      const prevCard = entry?.card || null;
+      if (entry) {
+        entry.open = false;
+        entry.card = null;
+        entry.syncPanel = null;
+      }
       closeDrafts.delete(key);
-      const card = findCardFor(section, bead);
+      const card = findCardFor(section, bead) || prevCard;
       if (card) {
         removePanelFromCard(card, section, bead);
         if (restoreFocus) {
@@ -335,19 +379,20 @@
       }
     };
 
-    const requestSelfHostCloseAssertion = async (bead, reason, entry, syncPanel) => {
+    const requestSelfHostCloseAssertion = async (bead, reason, entry) => {
       const nav = win?.navigator || globalThis.navigator;
       if (!win?.PublicKeyCredential || !nav?.credentials) {
         throw new Error('WebAuthn passkeys are not available in this browser context (requires HTTPS).');
       }
       entry.statusMsg = 'Requesting passkey challenge for close…';
       entry.statusTone = '';
-      syncPanel();
+      syncEntry(entry);
 
       const optRes = await postJSON('/desk/close/assertion/options', { bead, reason });
       if (optRes.status === 401) {
-        onUnauthorized();
-        throw new Error('Passkey session locked (401) — reload to unlock.');
+        const err = new Error('Passkey session locked (401) — reload to unlock.');
+        err.unauthorized = true;
+        throw err;
       }
       if (!optRes.ok || !optRes.body?.publicKey || !optRes.body?.challenge_id) {
         throw new Error(optRes.body?.error || `Could not start passkey verification (HTTP ${optRes.status}).`);
@@ -355,7 +400,7 @@
 
       entry.statusMsg = 'Verify with your passkey to authorize closing this task…';
       entry.statusTone = '';
-      syncPanel();
+      syncEntry(entry);
 
       const cred = await nav.credentials.get({
         publicKey: prepareRequestOptions(optRes.body.publicKey),
@@ -449,26 +494,29 @@
           : 'inline-close-status';
       };
 
+      entry.card = card;
+      entry.syncPanel = syncPanel;
+
       const submitClose = async () => {
         if (entry.submitting) return;
         const check = normalizeCloseReason(entry.reason);
         if (!check.ok) {
           entry.statusMsg = check.error;
           entry.statusTone = 'err';
-          syncPanel();
+          syncEntry(entry);
           input.focus?.();
           return;
         }
         entry.submitting = true;
         entry.statusMsg = `Closing ${entry.bead}…`;
         entry.statusTone = '';
-        syncPanel();
+        syncEntry(entry);
 
         try {
           let challengeId = '';
           let assertion = null;
           if (selfHost) {
-            const auth = await requestSelfHostCloseAssertion(entry.bead, check.reason, entry, syncPanel);
+            const auth = await requestSelfHostCloseAssertion(entry.bead, check.reason, entry);
             challengeId = auth.challengeId;
             assertion = auth.assertion;
           }
@@ -480,26 +528,32 @@
           });
           const res = await postJSON('/desk/close', payload);
           if (res.status === 401) {
-            entry.submitting = false;
-            entry.statusMsg = 'Session locked (401) — reload to unlock with passkey.';
-            entry.statusTone = 'err';
-            syncPanel();
-            onUnauthorized();
+            finishSubmitFailure(
+              entry,
+              'Session locked (401) — reload to unlock with passkey.',
+              { unauthorized: true },
+            );
             return;
           }
           if (!res.ok || !res.body?.ok) {
-            entry.submitting = false;
-            entry.statusMsg = res.body?.error || `Could not close task (HTTP ${res.status}).`;
-            entry.statusTone = 'err';
-            syncPanel();
+            finishSubmitFailure(
+              entry,
+              res.body?.error || `Could not close task (HTTP ${res.status}).`,
+            );
             return;
           }
 
           // Clear drafts for this bead across all sections once closed.
           for (const [k, d] of Array.from(closeDrafts.entries())) {
-            if (d.bead === entry.bead) closeDrafts.delete(k);
+            if (d.bead === entry.bead) {
+              const liveCard = findCardFor(d.section, d.bead) || d.card;
+              if (liveCard) removePanelFromCard(liveCard, d.section, d.bead);
+              d.open = false;
+              d.card = null;
+              d.syncPanel = null;
+              closeDrafts.delete(k);
+            }
           }
-          removePanelFromCard(card, entry.section, entry.bead);
           const archivedSuffix =
             Number(res.body.archived_inbox) > 0
               ? ` (archived ${res.body.archived_inbox} inbox item${res.body.archived_inbox === 1 ? '' : 's'})`
@@ -510,10 +564,11 @@
           );
           onClosed(res.body);
         } catch (err) {
-          entry.submitting = false;
-          entry.statusMsg = (err && err.message) || 'Network error closing task.';
-          entry.statusTone = 'err';
-          syncPanel();
+          finishSubmitFailure(
+            entry,
+            (err && err.message) || 'Network error closing task.',
+            { unauthorized: Boolean(err?.unauthorized) },
+          );
         }
       };
 
@@ -610,10 +665,12 @@
         statusMsg: '',
         statusTone: '',
         submitting: false,
-        hadFocus: true,
+        hadFocus: false,
         focusTarget: 'input',
         selStart: 0,
         selEnd: prefill.length,
+        card: null,
+        syncPanel: null,
       };
       closeDrafts.set(key, entry);
       mountInlinePanel(card, entry, true);
@@ -621,22 +678,18 @@
 
     const captureActiveFocus = (container) => {
       if (!doc || !container) return;
+      for (const entry of closeDrafts.values()) {
+        if (!entry.card || isDescendant(entry.card, container)) {
+          entry.hadFocus = false;
+        }
+      }
       const active = doc.activeElement;
       if (!active || typeof active.getAttribute !== 'function') return;
       const isInput = active.getAttribute('data-close-reason-input') === '1';
       const isConfirm = cleanText(active.getAttribute('data-close-confirm')) !== '';
       const isCancel = cleanText(active.getAttribute('data-close-cancel')) !== '';
       if (!isInput && !isConfirm && !isCancel) return;
-      let cur = active;
-      let inside = false;
-      while (cur) {
-        if (cur === container) {
-          inside = true;
-          break;
-        }
-        cur = cur.parentNode;
-      }
-      if (!inside) return;
+      if (!isDescendant(active, container)) return;
       const sec = cleanText(active.getAttribute('data-close-section'));
       const id = cleanText(
         active.getAttribute('data-close-bead') ||
@@ -665,7 +718,10 @@
         if (entry.section !== sec || !entry.open) continue;
         const card = findCardFor(sec, entry.bead, container);
         if (!card) {
+          entry.card = null;
+          entry.syncPanel = null;
           if (!entry.submitting) {
+            entry.open = false;
             closeDrafts.delete(key);
           }
           continue;
@@ -821,7 +877,21 @@
       hasOpenClose,
       getOpenDraft: (section, bead) => {
         const e = closeDrafts.get(draftKey(section, bead));
-        return e ? { ...e } : null;
+        if (!e) return null;
+        return {
+          section: e.section,
+          bead: e.bead,
+          open: e.open,
+          reason: e.reason,
+          signal: e.signal,
+          statusMsg: e.statusMsg,
+          statusTone: e.statusTone,
+          submitting: e.submitting,
+          hadFocus: e.hadFocus,
+          focusTarget: e.focusTarget,
+          selStart: e.selStart,
+          selEnd: e.selEnd,
+        };
       },
       isSelfHost: () => selfHost,
     };

@@ -215,15 +215,18 @@ class MockDoc {
 
 const matchesSimpleSelector = (el, sel) => {
   if (!el || el.nodeType !== 1) return false;
+  if (sel.includes('a[href="#questions"]')) {
+    return el.tagName === 'A' && el.getAttribute('href') === '#questions';
+  }
+  if (sel.includes('a[href="#parked"]')) {
+    return el.tagName === 'A' && el.getAttribute('href') === '#parked';
+  }
   if (sel.startsWith('[') && sel.endsWith(']')) {
     const attr = sel.slice(1, -1);
     return el.getAttribute(attr) !== null;
   }
   if (sel.startsWith('.')) {
     return el.classList.contains(sel.slice(1));
-  }
-  if (sel.includes('a[href="#questions"]')) {
-    return el.tagName === 'A' && el.getAttribute('href') === '#questions';
   }
   return false;
 };
@@ -1019,4 +1022,626 @@ test('inline Close survives live /desk.json refresh via reconnect without losing
   assert.equal(doc.activeElement, reasonInputAfter);
   assert.equal(reasonInputAfter.selectionStart, 7);
   assert.equal(reasonInputAfter.selectionEnd, 18);
+});
+
+test('in-flight inline Close unfreezes live panel across /desk.json refresh on error, passkey cancel, and missing-card 401', async () => {
+  // 1. Server error after live /desk.json refresh replaces card while POST /desk/close is in flight.
+  const doc = new MockDoc();
+  const shell = doc.createElement('main');
+  shell.id = 'qm-shell';
+  shell.setAttribute('data-default-tab', 'inbox');
+  shell.setAttribute('data-active-tab', 'inbox');
+  shell.setAttribute('data-layout', 'split');
+  doc.body.appendChild(shell);
+
+  const panel = doc.createElement('div');
+  panel.id = 'desk-panel';
+  const reconnectBtn = doc.createElement('button');
+  reconnectBtn.id = 'desk-reconnect-btn';
+  panel.appendChild(reconnectBtn);
+  const timeline = doc.createElement('div');
+  timeline.id = 'desk-timeline';
+  panel.appendChild(timeline);
+  const form = doc.createElement('form');
+  form.id = 'desk-composer';
+  const input = doc.createElement('textarea');
+  input.id = 'desk-input';
+  form.appendChild(input);
+  panel.appendChild(form);
+  shell.appendChild(panel);
+
+  const staleSec = doc.createElement('section');
+  staleSec.id = 'stale-triage';
+  const staleList = doc.createElement('div');
+  staleList.id = 'stale-triage-list';
+  staleSec.appendChild(staleList);
+  shell.appendChild(staleSec);
+
+  let deskJsonFetches = 0;
+  let resolveClosePost = null;
+  const localStorage = makeStorage();
+  const sessionStorage = makeStorage();
+  const win = {
+    document: doc,
+    localStorage,
+    sessionStorage,
+    location: { hash: '', reload: () => {} },
+    addEventListener: () => {},
+    fetch: async (url, init = {}) => {
+      if (init.method === 'POST' && url === '/desk/close') {
+        return await new Promise((resolve) => {
+          resolveClosePost = resolve;
+        });
+      }
+      if (String(url).startsWith('/desk/snapshot')) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({
+              snapshot: {
+                stream_id: 's-if',
+                last_seq: deskJsonFetches + 1,
+                cursor: `s-if:${deskJsonFetches + 1}`,
+                status: { alive: false, phase: 'none' },
+                events: [],
+                inputs: [],
+                uncertain_inputs: [],
+                handoff_refs: [{ id: 'dlg-if', kind: 'delegation_done', subject: 'stale-if-1' }],
+                handoff_overflow: 1,
+              },
+            }),
+        };
+      }
+      if (url === '/desk.json') {
+        deskJsonFetches += 1;
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({
+              viewer: { as: 'human', device: 'phone', self_host: false },
+              stale_triage: [
+                {
+                  bead: 'stale-if-1',
+                  title: `In-flight refresh #${deskJsonFetches}`,
+                  priority: 2,
+                  status: 'open',
+                  signal: 'close?',
+                  reason: 'Already resolved',
+                  age: '9d',
+                },
+              ],
+              fleet_counts: { stale_triage: 1 },
+            }),
+        };
+      }
+      if (String(url).startsWith('/desk/events')) {
+        return { status: 503, ok: false, text: async () => '' };
+      }
+      return { status: 404, ok: false, text: async () => '{}' };
+    },
+  };
+
+  const sandbox = {
+    window: win,
+    document: doc,
+    localStorage,
+    sessionStorage,
+    fetch: win.fetch,
+    URL,
+    console,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    AbortController,
+    TextDecoder,
+    Uint8Array,
+    crypto: { randomUUID: () => 'uuid-test-if' },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  win.window = win;
+  win.URL = URL;
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(markdownSource, ctx, { filename: 'markdown.js' });
+  vm.runInContext(keybindsSource, ctx, { filename: 'keybinds.js' });
+  vm.runInContext(filtersSource, ctx, { filename: 'filters.js' });
+  vm.runInContext(autonomyMenuSource, ctx, { filename: 'autonomy_menu.js' });
+  vm.runInContext(triageActionsSource, ctx, { filename: 'triage_actions.js' });
+  vm.runInContext(deskSource, ctx, { filename: 'desk.js' });
+
+  await flushMicrotasks(12);
+  assert.equal(deskJsonFetches, 1);
+
+  const openBtn = findAll(staleList, (n) => n.getAttribute('data-close-bead') === 'stale-if-1')[0];
+  openBtn.click();
+  const origPanel = findAll(staleList, (n) => n.getAttribute('data-inline-close-panel') === '1')[0];
+  const origConfirm = findAll(origPanel, (n) => n.getAttribute('data-close-confirm') === 'stale-if-1')[0];
+  origConfirm.click();
+  await flushMicrotasks(4);
+  assert.equal(typeof resolveClosePost, 'function', 'POST /desk/close should be in flight');
+  assert.equal(origConfirm.disabled, true);
+  assert.equal(origConfirm.textContent, 'Closing…');
+
+  // Trigger a live /desk.json refresh while POST /desk/close is still in flight.
+  reconnectBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(deskJsonFetches, 2);
+
+  const livePanel = findAll(staleList, (n) => n.getAttribute('data-inline-close-panel') === '1')[0];
+  assert.ok(livePanel && livePanel !== origPanel, 'refresh must mount a new panel on the refreshed card');
+  const liveInput = findAll(livePanel, (n) => n.getAttribute('data-close-reason-input') === '1')[0];
+  const liveConfirm = findAll(livePanel, (n) => n.getAttribute('data-close-confirm') === 'stale-if-1')[0];
+  const liveCancel = findAll(livePanel, (n) => n.getAttribute('data-close-cancel') === 'stale-if-1')[0];
+  const liveStatus = findAll(livePanel, (n) => n.classList.contains('inline-close-status'))[0];
+  assert.equal(liveConfirm.disabled, true);
+  assert.equal(liveConfirm.textContent, 'Closing…');
+
+  // Now fail the in-flight POST /desk/close and verify the NEW live panel unfreezes and shows the error.
+  resolveClosePost({
+    status: 500,
+    ok: false,
+    text: async () => JSON.stringify({ error: 'backend unavailable' }),
+  });
+  await flushMicrotasks(12);
+
+  assert.equal(liveInput.disabled, false);
+  assert.equal(liveConfirm.disabled, false);
+  assert.equal(liveConfirm.textContent, 'Confirm Close');
+  assert.equal(liveCancel.disabled, false);
+  assert.equal(liveStatus.textContent, 'backend unavailable');
+  assert.equal(liveStatus.classList.contains('err'), true);
+  assert.equal(liveInput.value, 'Stale triage: Already resolved');
+
+  // 2. Self-host passkey cancellation after card replacement + 401 after card removal.
+  const api = loadTriageModule();
+  const doc2 = new MockDoc();
+  const shell2 = doc2.createElement('main');
+  shell2.id = 'qm-shell';
+  shell2.setAttribute('data-self-host', '1');
+  doc2.body.appendChild(shell2);
+  const sSec2 = doc2.createElement('section');
+  sSec2.id = 'stale-triage';
+  const sList2 = doc2.createElement('div');
+  sList2.id = 'stale-triage-list';
+  sSec2.appendChild(sList2);
+  doc2.body.appendChild(sSec2);
+
+  const makeCard = (bead) => {
+    const card = doc2.createElement('article');
+    card.setAttribute('data-triage-bead', bead);
+    const btn = doc2.createElement('button');
+    btn.setAttribute('data-close-bead', bead);
+    btn.setAttribute('data-close-section', 'stale-triage');
+    btn.setAttribute('data-close-signal', 'close?');
+    btn.setAttribute('data-close-reason', 'Merged');
+    card.appendChild(btn);
+    return { card, btn };
+  };
+  const initial = makeCard('wa-refresh-1');
+  sList2.appendChild(initial.card);
+
+  let resolveCred = null;
+  let resolveOptions = null;
+  let unauthorizedCount = 0;
+  const notices2 = [];
+  const fetchCalls2 = [];
+  const ctrl2 = api.createTriageActionsController({
+    document: doc2,
+    window: {
+      PublicKeyCredential: function PublicKeyCredential() {},
+      navigator: {
+        credentials: {
+          get: async () =>
+            await new Promise((resolve) => {
+              resolveCred = resolve;
+            }),
+        },
+      },
+    },
+    fetch: async (url) => {
+      fetchCalls2.push(url);
+      if (resolveOptions) {
+        const fn = resolveOptions;
+        resolveOptions = null;
+        return await fn();
+      }
+      return {
+        status: 200,
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            challenge_id: 'ch-rf-1',
+            publicKey: { challenge: 'AQIDBA', rpId: 'desk.example.ts.net' },
+          }),
+      };
+    },
+    onUnauthorized: () => {
+      unauthorizedCount += 1;
+    },
+    onNotice: (m, t) => notices2.push({ m, t }),
+  });
+  ctrl2.hydrateFromDOM();
+
+  // Start passkey close, replace card mid-assertion, then cancel passkey.
+  initial.btn.click();
+  findAll(initial.card, (n) => n.getAttribute('data-close-confirm') === 'wa-refresh-1')[0].click();
+  await flushMicrotasks(8);
+  assert.equal(typeof resolveCred, 'function');
+
+  sList2.removeChild(initial.card);
+  const replaced = makeCard('wa-refresh-1');
+  sList2.appendChild(replaced.card);
+  ctrl2.reconcileSection('stale-triage', sList2);
+
+  resolveCred(null);
+  await flushMicrotasks(8);
+  const repConfirm = findAll(replaced.card, (n) => n.getAttribute('data-close-confirm') === 'wa-refresh-1')[0];
+  const repStatus = findAll(replaced.card, (n) => n.classList.contains('inline-close-status'))[0];
+  assert.equal(repConfirm.disabled, false);
+  assert.equal(repConfirm.textContent, 'Confirm Close');
+  assert.match(repStatus.textContent, /Passkey verification cancelled/);
+  assert.deepEqual(fetchCalls2, ['/desk/close/assertion/options']);
+
+  // Now submit again, remove the card from DOM while options request is in flight, and fail with 401.
+  let finish401 = null;
+  resolveOptions = () =>
+    new Promise((resolve) => {
+      finish401 = resolve;
+    });
+  repConfirm.click();
+  await flushMicrotasks(4);
+  sList2.removeChild(replaced.card);
+  ctrl2.reconcileSection('stale-triage', sList2);
+  assert.equal(ctrl2.hasOpenClose(), true, 'in-flight close tracked until request settles');
+
+  finish401({ status: 401, ok: false, text: async () => JSON.stringify({ error: 'locked' }) });
+  await flushMicrotasks(8);
+  assert.equal(ctrl2.hasOpenClose(), false, 'failed unmounted draft must be cleared so refresh is not paused forever');
+  assert.equal(unauthorizedCount, 1);
+  assert.equal(notices2.length, 1);
+  assert.equal(notices2[0].t, 'err');
+  assert.match(notices2[0].m, /401/);
+});
+
+test('opening inline Close then moving focus to Desk Chat does not steal focus back on /desk.json refresh', async () => {
+  const doc = new MockDoc();
+  const shell = doc.createElement('main');
+  shell.id = 'qm-shell';
+  shell.setAttribute('data-default-tab', 'inbox');
+  shell.setAttribute('data-active-tab', 'inbox');
+  shell.setAttribute('data-layout', 'split');
+  doc.body.appendChild(shell);
+
+  const panel = doc.createElement('div');
+  panel.id = 'desk-panel';
+  const reconnectBtn = doc.createElement('button');
+  reconnectBtn.id = 'desk-reconnect-btn';
+  panel.appendChild(reconnectBtn);
+  const timeline = doc.createElement('div');
+  timeline.id = 'desk-timeline';
+  panel.appendChild(timeline);
+  const form = doc.createElement('form');
+  form.id = 'desk-composer';
+  const input = doc.createElement('textarea');
+  input.id = 'desk-input';
+  form.appendChild(input);
+  panel.appendChild(form);
+  shell.appendChild(panel);
+
+  const staleSec = doc.createElement('section');
+  staleSec.id = 'stale-triage';
+  const staleList = doc.createElement('div');
+  staleList.id = 'stale-triage-list';
+  staleSec.appendChild(staleList);
+  shell.appendChild(staleSec);
+
+  let deskJsonFetches = 0;
+  const localStorage = makeStorage();
+  const sessionStorage = makeStorage();
+  const win = {
+    document: doc,
+    localStorage,
+    sessionStorage,
+    location: { hash: '', reload: () => {} },
+    addEventListener: () => {},
+    fetch: async (url) => {
+      if (String(url).startsWith('/desk/snapshot')) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({
+              snapshot: {
+                stream_id: 's-foc',
+                last_seq: deskJsonFetches + 1,
+                cursor: `s-foc:${deskJsonFetches + 1}`,
+                status: { alive: false, phase: 'none' },
+                events: [],
+                inputs: [],
+                uncertain_inputs: [],
+                handoff_refs: [{ id: 'dlg-foc', kind: 'delegation_done', subject: 'stale-focus-1' }],
+                handoff_overflow: 1,
+              },
+            }),
+        };
+      }
+      if (url === '/desk.json') {
+        deskJsonFetches += 1;
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({
+              viewer: { as: 'human', device: 'phone', self_host: false },
+              stale_triage: [
+                {
+                  bead: 'stale-focus-1',
+                  title: `Focus check #${deskJsonFetches}`,
+                  priority: 2,
+                  status: 'open',
+                  signal: 'close?',
+                  reason: 'Already merged',
+                  age: '9d',
+                },
+              ],
+              fleet_counts: { stale_triage: 1 },
+            }),
+        };
+      }
+      if (String(url).startsWith('/desk/events')) {
+        return { status: 503, ok: false, text: async () => '' };
+      }
+      return { status: 404, ok: false, text: async () => '{}' };
+    },
+  };
+
+  const sandbox = {
+    window: win,
+    document: doc,
+    localStorage,
+    sessionStorage,
+    fetch: win.fetch,
+    URL,
+    console,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    AbortController,
+    TextDecoder,
+    Uint8Array,
+    crypto: { randomUUID: () => 'uuid-test-foc' },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  win.window = win;
+  win.URL = URL;
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(markdownSource, ctx, { filename: 'markdown.js' });
+  vm.runInContext(keybindsSource, ctx, { filename: 'keybinds.js' });
+  vm.runInContext(filtersSource, ctx, { filename: 'filters.js' });
+  vm.runInContext(autonomyMenuSource, ctx, { filename: 'autonomy_menu.js' });
+  vm.runInContext(triageActionsSource, ctx, { filename: 'triage_actions.js' });
+  vm.runInContext(deskSource, ctx, { filename: 'desk.js' });
+
+  await flushMicrotasks(12);
+  assert.equal(deskJsonFetches, 1);
+
+  // Open inline Close (which initially focuses the close reason input).
+  const openBtn = findAll(staleList, (n) => n.getAttribute('data-close-bead') === 'stale-focus-1')[0];
+  openBtn.click();
+  const closeInputBefore = findAll(staleList, (n) => n.getAttribute('data-close-reason-input') === '1')[0];
+  assert.equal(doc.activeElement, closeInputBefore);
+
+  // Move focus to Desk Chat composer, then trigger a live /desk.json refresh.
+  input.focus();
+  assert.equal(doc.activeElement, input);
+  reconnectBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(deskJsonFetches, 2);
+
+  // Panel remains mounted on refreshed card, AND focus stays on Desk Chat composer.
+  const closeInputAfter = findAll(staleList, (n) => n.getAttribute('data-close-reason-input') === '1')[0];
+  assert.ok(closeInputAfter);
+  assert.equal(closeInputAfter.value, 'Stale triage: Already merged');
+  assert.equal(doc.activeElement, input, 'refresh must not steal focus back from Desk Chat');
+});
+
+test('closing parked question cards updates #parked summary, header pill, and active questions heading', async () => {
+  const doc = new MockDoc();
+  const badges = doc.createElement('div');
+  badges.className = 'badges';
+  const qPill = doc.createElement('a');
+  qPill.className = 'pill has';
+  qPill.setAttribute('href', '#questions');
+  const qPillN = doc.createElement('span');
+  qPillN.className = 'n';
+  qPillN.textContent = '1';
+  qPill.appendChild(qPillN);
+  const pPill = doc.createElement('a');
+  pPill.className = 'pill';
+  pPill.setAttribute('href', '#parked');
+  const pPillN = doc.createElement('span');
+  pPillN.className = 'n';
+  pPillN.textContent = '2';
+  pPill.appendChild(pPillN);
+  badges.appendChild(qPill);
+  badges.appendChild(pPill);
+  doc.body.appendChild(badges);
+
+  const shell = doc.createElement('main');
+  shell.id = 'qm-shell';
+  shell.setAttribute('data-default-tab', 'inbox');
+  shell.setAttribute('data-active-tab', 'inbox');
+  shell.setAttribute('data-layout', 'split');
+  doc.body.appendChild(shell);
+
+  const panel = doc.createElement('div');
+  panel.id = 'desk-panel';
+  const timeline = doc.createElement('div');
+  timeline.id = 'desk-timeline';
+  panel.appendChild(timeline);
+  const form = doc.createElement('form');
+  form.id = 'desk-composer';
+  const input = doc.createElement('textarea');
+  input.id = 'desk-input';
+  form.appendChild(input);
+  panel.appendChild(form);
+  shell.appendChild(panel);
+
+  const qSec = doc.createElement('section');
+  qSec.id = 'questions';
+  const secHead = doc.createElement('div');
+  secHead.className = 'sec-head';
+  const heading = doc.createElement('h2');
+  heading.textContent = 'Needs-Me Questions & Cards — Active (1)';
+  secHead.appendChild(heading);
+  qSec.appendChild(secHead);
+
+  const qList = doc.createElement('div');
+  qList.id = 'questions-list';
+  const activeCard = doc.createElement('article');
+  activeCard.setAttribute('data-question-bead', 'q-act-1');
+  qList.appendChild(activeCard);
+  qSec.appendChild(qList);
+
+  const parkedBox = doc.createElement('details');
+  parkedBox.id = 'parked';
+  const summary = doc.createElement('summary');
+  summary.textContent = 'Parked / Dormant (2: 1 snoozed, 1 dormant)';
+  parkedBox.appendChild(summary);
+
+  const addParkedCard = (bead, tagText) => {
+    const card = doc.createElement('article');
+    card.className = 'card parked';
+    card.setAttribute('data-question-bead', bead);
+    const meta = doc.createElement('div');
+    meta.className = 'card-meta';
+    const tag = doc.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = tagText;
+    meta.appendChild(tag);
+    const closeBtn = doc.createElement('button');
+    closeBtn.setAttribute('data-close-bead', bead);
+    closeBtn.setAttribute('data-close-section', 'questions');
+    meta.appendChild(closeBtn);
+    card.appendChild(meta);
+    parkedBox.appendChild(card);
+    return { card, closeBtn };
+  };
+  const p1 = addParkedCard('q-park-1', 'snoozed until 2026-06-16 10:00');
+  const p2 = addParkedCard('q-park-2', 'dormant 5d, no agent');
+  qSec.appendChild(parkedBox);
+  shell.appendChild(qSec);
+
+  const localStorage = makeStorage();
+  const sessionStorage = makeStorage();
+  const win = {
+    document: doc,
+    localStorage,
+    sessionStorage,
+    location: { hash: '', reload: () => {} },
+    addEventListener: () => {},
+    fetch: async (url, init = {}) => {
+      if (init.method === 'POST' && url === '/desk/close') {
+        const body = JSON.parse(init.body);
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({ ok: true, bead: body.bead, status: 'closed', reason: body.reason }),
+        };
+      }
+      if (String(url).startsWith('/desk/snapshot')) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({
+              snapshot: {
+                stream_id: 's-park',
+                last_seq: 1,
+                cursor: 's-park:1',
+                status: { alive: false, phase: 'none' },
+                events: [],
+                inputs: [],
+                uncertain_inputs: [],
+                handoff_refs: [],
+              },
+            }),
+        };
+      }
+      if (url === '/desk.json') {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ viewer: { as: 'human', device: 'phone', self_host: false } }),
+        };
+      }
+      return { status: 503, ok: false, text: async () => '' };
+    },
+  };
+
+  const sandbox = {
+    window: win,
+    document: doc,
+    localStorage,
+    sessionStorage,
+    fetch: win.fetch,
+    URL,
+    console,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    AbortController,
+    TextDecoder,
+    Uint8Array,
+    crypto: { randomUUID: () => 'uuid-test-park' },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  win.window = win;
+  win.URL = URL;
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(markdownSource, ctx, { filename: 'markdown.js' });
+  vm.runInContext(keybindsSource, ctx, { filename: 'keybinds.js' });
+  vm.runInContext(filtersSource, ctx, { filename: 'filters.js' });
+  vm.runInContext(autonomyMenuSource, ctx, { filename: 'autonomy_menu.js' });
+  vm.runInContext(triageActionsSource, ctx, { filename: 'triage_actions.js' });
+  vm.runInContext(deskSource, ctx, { filename: 'desk.js' });
+
+  await flushMicrotasks(8);
+
+  // Close first parked card (snoozed).
+  p1.closeBtn.click();
+  const p1Input = findAll(p1.card, (n) => n.getAttribute('data-close-reason-input') === '1')[0];
+  p1Input.value = 'Superseded';
+  p1Input.dispatch('input', {});
+  findAll(p1.card, (n) => n.getAttribute('data-close-confirm') === 'q-park-1')[0].click();
+  await flushMicrotasks(12);
+
+  assert.equal(pPillN.textContent, '1');
+  assert.equal(pPill.classList.contains('hidden'), false);
+  assert.equal(summary.textContent, 'Parked / Dormant (1: 1 dormant)');
+  assert.equal(heading.textContent, 'Needs-Me Questions & Cards — Active (1)');
+
+  // Close second parked card (dormant).
+  p2.closeBtn.click();
+  const p2Input = findAll(p2.card, (n) => n.getAttribute('data-close-reason-input') === '1')[0];
+  p2Input.value = 'Done elsewhere';
+  p2Input.dispatch('input', {});
+  findAll(p2.card, (n) => n.getAttribute('data-close-confirm') === 'q-park-2')[0].click();
+  await flushMicrotasks(12);
+
+  assert.equal(pPillN.textContent, '0');
+  assert.equal(pPill.classList.contains('hidden'), true);
+  assert.equal(parkedBox.classList.contains('hidden'), true);
+  assert.equal(heading.textContent, 'Needs-Me Questions & Cards (1)');
 });

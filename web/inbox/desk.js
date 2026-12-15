@@ -2405,21 +2405,78 @@
             );
           }
           const parkedEl = document.getElementById('parked');
-          const parkedLeft = parkedEl ? findDescendantsByAttr(parkedEl, 'data-question-bead').length : 0;
-          if (parkedEl && parkedLeft === 0) {
-            parkedEl.classList.add('hidden');
+          const parkedCards = parkedEl ? findDescendantsByAttr(parkedEl, 'data-question-bead') : [];
+          const parkedLeft = parkedCards.length;
+          if (parkedEl) {
+            if (parkedLeft === 0) {
+              parkedEl.classList.add('hidden');
+            } else {
+              let summaryEl = null;
+              for (const child of parkedEl.childNodes || []) {
+                if (child && child.nodeType === 1 && child.tagName === 'SUMMARY') {
+                  summaryEl = child;
+                  break;
+                }
+              }
+              if (summaryEl) {
+                let snoozed = 0;
+                let dormant = 0;
+                for (const card of parkedCards) {
+                  const meta = findFirstDescendantByClass(card, 'card-meta');
+                  let kind = '';
+                  for (const node of meta?.childNodes || []) {
+                    if (node && node.nodeType === 1 && node.classList?.contains?.('tag')) {
+                      const txt = firstText(node.textContent).toLowerCase();
+                      if (txt.startsWith('snoozed')) {
+                        kind = 'snoozed';
+                        break;
+                      }
+                      if (txt.startsWith('dormant')) {
+                        kind = 'dormant';
+                        break;
+                      }
+                    }
+                  }
+                  if (kind === 'snoozed') snoozed += 1;
+                  else if (kind === 'dormant') dormant += 1;
+                }
+                const parts = [];
+                if (snoozed > 0) parts.push(`${snoozed} snoozed`);
+                if (dormant > 0) parts.push(`${dormant} dormant`);
+                const breakdown =
+                  snoozed + dormant === parkedLeft && parts.length > 0
+                    ? `${parkedLeft}: ${parts.join(', ')}`
+                    : String(parkedLeft);
+                summaryEl.textContent = `Parked / Dormant (${breakdown})`;
+              }
+            }
           }
           const secHead = findFirstDescendantByClass(questionsSec, 'sec-head');
-          if (secHead && secHead.firstChild) {
-            secHead.firstChild.textContent =
-              parkedLeft > 0
-                ? `Needs-Me Questions & Cards — Active (${activeLeft})`
-                : `Needs-Me Questions & Cards (${activeLeft})`;
+          if (secHead) {
+            let heading = null;
+            for (const child of secHead.childNodes || []) {
+              if (child && child.nodeType === 1 && child.tagName === 'H2') {
+                heading = child;
+                break;
+              }
+            }
+            const target = heading || secHead.firstChild;
+            if (target) {
+              target.textContent =
+                parkedLeft > 0
+                  ? `Needs-Me Questions & Cards — Active (${activeLeft})`
+                  : `Needs-Me Questions & Cards (${activeLeft})`;
+            }
           }
           for (const link of document.querySelectorAll('.badges a[href="#questions"]')) {
             link.classList.toggle('has', activeLeft > 0);
             const cnt = findFirstDescendantByClass(link, 'n');
             if (cnt) cnt.textContent = String(activeLeft);
+          }
+          for (const link of document.querySelectorAll('.badges a[href="#parked"]')) {
+            link.classList.toggle('hidden', parkedLeft === 0);
+            const cnt = findFirstDescendantByClass(link, 'n');
+            if (cnt) cnt.textContent = String(parkedLeft);
           }
           applySectionFilter('questions');
         }

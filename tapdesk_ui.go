@@ -906,15 +906,28 @@ type piRouterCooldownMeta struct {
 }
 
 type piSessionRuntimeMeta struct {
-	asstProvider    string
-	asstModel       string
-	mcProvider      string
-	mcModel         string
-	routerProvider  string
-	routerModel     string
-	routerWhy       string
-	routerCooldowns map[string]piRouterCooldownMeta
-	lastTurn        *PiTurn
+	lastPhysProvider string
+	lastPhysModel    string
+	lastVirtProvider string
+	lastVirtModel    string
+	routerWhy        string
+	routerCooldowns  map[string]piRouterCooldownMeta
+	lastTurn         *PiTurn
+}
+
+func (m *piSessionRuntimeMeta) recordModel(provider, model string) {
+	p := strings.TrimSpace(provider)
+	mod := strings.TrimSpace(model)
+	if p == "" && mod == "" {
+		return
+	}
+	if isVirtualModelProvider(p) {
+		m.lastVirtProvider = p
+		m.lastVirtModel = mod
+		return
+	}
+	m.lastPhysProvider = p
+	m.lastPhysModel = mod
 }
 
 func readFileTailReader(rawPath string, maxBytes int64) (*os.File, io.Reader, error) {
@@ -977,18 +990,12 @@ func applyPiSessionMetaLine(meta *piSessionRuntimeMeta, line []byte) {
 	}
 	switch e.Type {
 	case "model_change":
-		if e.Provider != "" || e.ModelID != "" {
-			meta.mcProvider = strings.TrimSpace(e.Provider)
-			meta.mcModel = strings.TrimSpace(e.ModelID)
-		}
+		meta.recordModel(e.Provider, e.ModelID)
 	case "message":
 		if e.Message.Role != "assistant" {
 			return
 		}
-		if e.Message.Model != "" || e.Message.Provider != "" {
-			meta.asstProvider = strings.TrimSpace(e.Message.Provider)
-			meta.asstModel = strings.TrimSpace(e.Message.Model)
-		}
+		meta.recordModel(e.Message.Provider, e.Message.Model)
 		switch e.Message.StopReason {
 		case "stop", "length", "error", "aborted":
 			meta.lastTurn = &PiTurn{
@@ -998,12 +1005,23 @@ func applyPiSessionMetaLine(meta *piSessionRuntimeMeta, line []byte) {
 				Error:      e.Message.ErrorMessage,
 			}
 		}
+		switch e.Message.StopReason {
+		case "stop", "toolUse", "length":
+			// A newer healthy assistant response clears any stale all-providers-cooled-down
+			// state and removes this provider's stale cooldown entry.
+			meta.routerWhy = ""
+			if len(meta.routerCooldowns) > 0 {
+				if p := strings.ToLower(strings.TrimSpace(e.Message.Provider)); p != "" {
+					delete(meta.routerCooldowns, p)
+				}
+			}
+		}
 	case "custom":
 		if e.CustomType != "pi.virtual-model-state" {
 			return
 		}
 		if rp, rm := splitModelRef(e.Data.State.Model); rp != "" || rm != "" {
-			meta.routerProvider, meta.routerModel = rp, rm
+			meta.recordModel(rp, rm)
 		}
 		meta.routerWhy = strings.TrimSpace(e.Data.State.Why)
 		if len(e.Data.State.Cooldowns) == 0 {
@@ -1105,12 +1123,11 @@ func readRPCLatestAutoRetry(rpcID string) rpcAutoRetryMeta {
 	return meta
 }
 
-func pickWorkerModel(asstP, asstM, routerP, routerM, rpcP, rpcM, mcP, mcM string) (string, string) {
+func pickWorkerModel(sessPhysP, sessPhysM, rpcP, rpcM, sessVirtP, sessVirtM string) (string, string) {
 	candidates := [][2]string{
-		{asstP, asstM},
-		{routerP, routerM},
+		{sessPhysP, sessPhysM},
 		{rpcP, rpcM},
-		{mcP, mcM},
+		{sessVirtP, sessVirtM},
 	}
 	for _, c := range candidates {
 		if (c[0] != "" || c[1] != "") && !isVirtualModelProvider(c[0]) {
@@ -1192,28 +1209,14 @@ func buildRouterCooldownQuotaWait(meta piSessionRuntimeMeta, activeProvider stri
 	if len(meta.routerCooldowns) == 0 {
 		return nil
 	}
-	ap := strings.ToLower(strings.TrimSpace(activeProvider))
-	if cd, ok := meta.routerCooldowns[ap]; ok && cd.Kind == "quota" && cd.Until.After(now) {
-		u := cd.Until.UTC()
-		lbl := "quota cooldown"
-		if rem := formatCountdownDuration(u.Sub(now)); rem != "" {
-			lbl += " · " + rem
-		}
-		return &inboxWorkerQuotaWait{
-			Kind:   "cooldown",
-			Label:  lbl,
-			Reason: ap + " provider in quota cooldown",
-			Until:  &u,
-		}
-	}
-	if strings.Contains(strings.ToLower(meta.routerWhy), "all-cooled") {
+	if strings.Contains(strings.ToLower(meta.routerWhy), "all-providers-cooled-down") {
 		var earliest time.Time
 		var earliestProv string
 		for prov, cd := range meta.routerCooldowns {
 			if cd.Kind != "quota" || !cd.Until.After(now) {
 				continue
 			}
-			if earliest.IsZero() || cd.Until.Before(earliest) {
+			if earliest.IsZero() || cd.Until.Before(earliest) || (cd.Until.Equal(earliest) && prov < earliestProv) {
 				earliest = cd.Until
 				earliestProv = prov
 			}
@@ -1230,6 +1233,20 @@ func buildRouterCooldownQuotaWait(meta piSessionRuntimeMeta, activeProvider stri
 				Reason: "all routed providers in quota cooldown (earliest: " + earliestProv + ")",
 				Until:  &u,
 			}
+		}
+	}
+	ap := strings.ToLower(strings.TrimSpace(activeProvider))
+	if cd, ok := meta.routerCooldowns[ap]; ok && cd.Kind == "quota" && cd.Until.After(now) {
+		u := cd.Until.UTC()
+		lbl := "quota cooldown"
+		if rem := formatCountdownDuration(u.Sub(now)); rem != "" {
+			lbl += " · " + rem
+		}
+		return &inboxWorkerQuotaWait{
+			Kind:   "cooldown",
+			Label:  lbl,
+			Reason: ap + " provider in quota cooldown",
+			Until:  &u,
 		}
 	}
 	return nil
@@ -1289,15 +1306,20 @@ func inspectWorkerRuntime(th Thread, snap Snapshot, now time.Time) inboxWorkerRu
 	}
 
 	var sessMeta piSessionRuntimeMeta
-	if p := piSessionFile(th.Agent); p != "" {
-		sessMeta = readPiSessionRuntimeMeta(p)
+	sessPath := piSessionFile(th.Agent)
+	if sessPath == "" && hasRPC {
+		if sf := strings.TrimSpace(rpcSt.SessionFile); filepath.IsAbs(sf) {
+			sessPath = sf
+		}
+	}
+	if sessPath != "" {
+		sessMeta = readPiSessionRuntimeMeta(sessPath)
 	}
 
 	provider, model := pickWorkerModel(
-		sessMeta.asstProvider, sessMeta.asstModel,
-		sessMeta.routerProvider, sessMeta.routerModel,
+		sessMeta.lastPhysProvider, sessMeta.lastPhysModel,
 		strings.TrimSpace(rpcSt.Provider), strings.TrimSpace(rpcSt.Model),
-		sessMeta.mcProvider, sessMeta.mcModel,
+		sessMeta.lastVirtProvider, sessMeta.lastVirtModel,
 	)
 
 	var qw *inboxWorkerQuotaWait
