@@ -3072,6 +3072,11 @@ var tapInboxHeaderTmpl = template.Must(template.New("inbox-header").Funcs(tapInb
   <div class="header-inner">
     <div class="top">
       <div class="brand">
+        <button type="button" id="qm-sidebar-toggle" class="btn btn-sm sidebar-toggle" aria-expanded="false" aria-controls="qm-sidebar" aria-label="Toggle workspace sections sidebar" title="Toggle sections sidebar ([)">
+          <span class="sidebar-toggle-icon" aria-hidden="true">☰</span>
+          <span class="sidebar-toggle-label">Sections</span>
+          <span id="qm-sidebar-toggle-badge" class="sidebar-toggle-badge{{if eq .Counts.Total 0}} hidden{{end}}" data-needs-you-count="{{.Counts.Total}}" aria-label="{{.Counts.Total}} {{if eq .Counts.Total 1}}item{{else}}items{{end}} needing attention">{{.Counts.Total}}</span>
+        </button>
         <span id="qm-desk-dot" class="brand-dot{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}} warn{{else if .Desk.Busy}} busy{{else}} live{{end}}{{end}}"></span>
         <h1>Quartermaster Desk</h1>
       </div>
@@ -3086,21 +3091,38 @@ var tapInboxHeaderTmpl = template.Must(template.New("inbox-header").Funcs(tapInb
         <label class="toggle"><input type="checkbox" id="qm-autorefresh"> Auto (30s)</label>
       </div>
     </div>
-    <nav class="badges" aria-label="Workspace summary">
-      <a id="qm-desk-pill" class="pill desk-pill{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}} warn{{else}} live{{end}}{{end}}" href="#desk">Desk <span id="qm-desk-pill-state" class="n">{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}}Uncertain{{else if .Desk.Busy}}Streaming{{else}}Live{{end}}{{else}}Offline{{end}}</span></a>
-      <a class="pill{{if gt .Counts.Prompts 0}} has{{end}}" href="#prompts">Prompts <span class="n">{{.Counts.Prompts}}</span></a>
-      <a class="pill{{if gt .Counts.Questions 0}} has{{end}}" href="#questions">Questions <span class="n">{{.Counts.Questions}}</span></a>
-      {{if gt .Counts.ParkedQuestions 0}}<a class="pill" href="#parked">Parked <span class="n">{{.Counts.ParkedQuestions}}</span></a>{{end}}
-      <a class="pill{{if gt .Counts.Plans 0}} has{{end}}" href="#plans">Plans <span class="n">{{.Counts.Plans}}</span></a>
-      <a class="pill{{if gt .Counts.Proposals 0}} has{{end}}" href="#proposals">Proposals <span class="n">{{.Counts.Proposals}}</span></a>
-      <a class="pill{{if gt .Counts.ReadyToMerge 0}} has{{end}}" href="#ready">Ready to Merge <span class="n">{{.Counts.ReadyToMerge}}</span></a>
-      <a id="qm-in-progress-pill" class="pill{{if gt .FleetCounts.InProgress 0}} has{{end}}" href="#in-progress">In Progress <span id="qm-in-progress-count" class="n">{{.FleetCounts.InProgress}}</span></a>
-      <a id="qm-stale-pill" class="pill{{if gt .FleetCounts.StaleTriage 0}} has-warn{{end}}" href="#stale-triage">Stale / Triage <span id="qm-stale-count" class="n">{{.FleetCounts.StaleTriage}}</span></a>
-      <a id="qm-delegations-pill" class="pill{{if gt .FleetCounts.ActiveDelegations 0}} has{{end}}" href="#delegations">Delegations <span id="qm-delegations-count" class="n">{{totalDelegations .FleetCounts}}</span></a>
-      <a id="qm-fleet-pill" class="pill{{if gt .FleetCounts.Working 0}} has{{end}}" href="#fleet">Fleet <span id="qm-fleet-count" class="n">{{.FleetCounts.TotalThreads}}</span></a>
-    </nav>
   </div>
 </header>`))
+
+var tapInboxSidebarTmpl = template.Must(template.New("inbox-sidebar").Funcs(tapInboxFuncs).Parse(`<div id="qm-sidebar-backdrop" class="qm-sidebar-backdrop" aria-hidden="true" hidden></div>
+<aside id="qm-sidebar" class="qm-sidebar" aria-label="Workspace navigation">
+  <div class="qm-sidebar-head">
+    <span class="qm-sidebar-title">Sections</span>
+    <button type="button" id="qm-sidebar-close" class="btn btn-xs qm-sidebar-close" aria-label="Close workspace sections sidebar" title="Close sidebar (Esc)">✕</button>
+  </div>
+  <nav id="qm-sidebar-nav" class="qm-sidebar-nav" aria-label="Workspace sections">
+    <div class="qm-sidebar-group">
+      <div class="qm-sidebar-group-label">Desk</div>
+      <a id="qm-desk-pill" class="pill desk-pill qm-nav-item{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}} warn{{else}} live{{end}}{{end}}" href="#desk" data-nav-section="desk"><span class="qm-nav-label">Desk</span><span id="qm-desk-pill-state" class="n">{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}}Uncertain{{else if .Desk.Busy}}Streaming{{else}}Live{{end}}{{else}}Offline{{end}}</span></a>
+    </div>
+    <div class="qm-sidebar-group">
+      <div class="qm-sidebar-group-label">Needs You</div>
+      <a id="qm-prompts-pill" class="pill qm-nav-item{{if gt .Counts.Prompts 0}} has{{end}}" href="#prompts" data-nav-section="prompts"><span class="qm-nav-label">Prompts</span><span id="qm-prompts-count" class="n">{{.Counts.Prompts}}</span></a>
+      <a id="qm-questions-pill" class="pill qm-nav-item{{if gt .Counts.Questions 0}} has{{end}}" href="#questions" data-nav-section="questions"><span class="qm-nav-label">Questions</span><span id="qm-questions-count" class="n">{{.Counts.Questions}}</span></a>
+      <a id="qm-parked-pill" class="pill qm-nav-item{{if eq .Counts.ParkedQuestions 0}} hidden{{end}}" href="#parked" data-nav-section="parked"><span class="qm-nav-label">Parked</span><span id="qm-parked-count" class="n">{{.Counts.ParkedQuestions}}</span></a>
+      <a id="qm-plans-pill" class="pill qm-nav-item{{if gt .Counts.Plans 0}} has{{end}}" href="#plans" data-nav-section="plans"><span class="qm-nav-label">Plans</span><span id="qm-plans-count" class="n">{{.Counts.Plans}}</span></a>
+      <a id="qm-proposals-pill" class="pill qm-nav-item{{if gt .Counts.Proposals 0}} has{{end}}" href="#proposals" data-nav-section="proposals"><span class="qm-nav-label">Proposals</span><span id="qm-proposals-count" class="n">{{.Counts.Proposals}}</span></a>
+      <a id="qm-ready-pill" class="pill qm-nav-item{{if gt .Counts.ReadyToMerge 0}} has{{end}}" href="#ready" data-nav-section="ready"><span class="qm-nav-label">Ready to Merge</span><span id="qm-ready-count" class="n">{{.Counts.ReadyToMerge}}</span></a>
+    </div>
+    <div class="qm-sidebar-group">
+      <div class="qm-sidebar-group-label">Fleet &amp; Work</div>
+      <a id="qm-in-progress-pill" class="pill qm-nav-item{{if gt .FleetCounts.InProgress 0}} has{{end}}" href="#in-progress" data-nav-section="in-progress"><span class="qm-nav-label">In Progress</span><span id="qm-in-progress-count" class="n">{{.FleetCounts.InProgress}}</span></a>
+      <a id="qm-stale-pill" class="pill qm-nav-item{{if gt .FleetCounts.StaleTriage 0}} has-warn{{end}}" href="#stale-triage" data-nav-section="stale-triage"><span class="qm-nav-label">Stale / Triage</span><span id="qm-stale-count" class="n">{{.FleetCounts.StaleTriage}}</span></a>
+      <a id="qm-delegations-pill" class="pill qm-nav-item{{if gt .FleetCounts.ActiveDelegations 0}} has{{end}}" href="#delegations" data-nav-section="delegations"><span class="qm-nav-label">Delegations</span><span id="qm-delegations-count" class="n">{{totalDelegations .FleetCounts}}</span></a>
+      <a id="qm-fleet-pill" class="pill qm-nav-item{{if gt .FleetCounts.Working 0}} has{{end}}" href="#fleet" data-nav-section="fleet"><span class="qm-nav-label">Fleet</span><span id="qm-fleet-count" class="n">{{.FleetCounts.TotalThreads}}</span></a>
+    </div>
+  </nav>
+</aside>`))
 
 var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFuncs).Parse(`{{template "body_top" .}}{{template "body_questions" .}}{{template "body_mid" .}}{{template "body_delegations" .}}{{template "body_in_progress" .}}{{template "body_stale_triage" .}}{{template "body_fleet" .}}{{define "body_top"}}  <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
     <div id="desk-panel" class="desk-panel">

@@ -1307,13 +1307,23 @@
 
   const setupResponsiveShell = () => {
     const shell = document.getElementById('qm-shell');
-    if (!shell) return { ensureDeskVisible() {}, onDeskVisible() {} };
+    if (!shell) return { ensureDeskVisible() {}, onDeskVisible() {}, onLayoutChange() {}, sidebar: null };
 
     const mobileTabs = document.querySelectorAll('[data-tab-target]');
     const layoutBtns = document.querySelectorAll('[data-layout-mode]');
     const deskVisibleListeners = [];
+    const layoutChangeListeners = [];
     const notifyDeskVisible = () => {
       for (const fn of deskVisibleListeners) {
+        try {
+          fn();
+        } catch {
+          // Ignore layout listener failures.
+        }
+      }
+    };
+    const notifyLayoutChange = () => {
+      for (const fn of layoutChangeListeners) {
         try {
           fn();
         } catch {
@@ -1347,6 +1357,8 @@
       if (tab === 'desk') notifyDeskVisible();
     };
 
+    const getLayout = () => shell.getAttribute('data-layout') || 'split';
+
     const setLayout = (rawMode) => {
       const mode = rawMode === 'split' || rawMode === 'chat' || rawMode === 'inbox' ? rawMode : 'split';
       shell.setAttribute('data-layout', mode);
@@ -1357,6 +1369,7 @@
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
       }
       if (mode !== 'inbox') notifyDeskVisible();
+      notifyLayoutChange();
     };
 
     for (const btn of mobileTabs) {
@@ -1365,12 +1378,6 @@
     for (const btn of layoutBtns) {
       btn.addEventListener('click', () => setLayout(btn.getAttribute('data-layout-mode')));
     }
-    for (const link of document.querySelectorAll('.badges a[href^="#"]')) {
-      link.addEventListener('click', () => {
-        const href = link.getAttribute('href');
-        if (href && hashToTab[href]) setTab(hashToTab[href]);
-      });
-    }
 
     setLayout(storageGet(window.localStorage, LAYOUT_KEY) || 'split');
     const initialHashTab = hashToTab[window.location.hash];
@@ -1378,10 +1385,32 @@
     const defaultTab = shell.getAttribute('data-default-tab') || 'inbox';
     setTab(initialHashTab || savedTab || defaultTab);
 
-    window.addEventListener('hashchange', () => {
-      const mapped = hashToTab[window.location.hash];
-      if (mapped) setTab(mapped);
-    });
+    const sidebarApi = window.qmDeskSidebar;
+    const sidebar =
+      sidebarApi && typeof sidebarApi.createSidebarController === 'function'
+        ? sidebarApi.createSidebarController({
+            window,
+            document,
+            storage: window.localStorage,
+            setTab,
+            setLayout,
+            getLayout,
+            onLayoutChange: notifyLayoutChange,
+          })
+        : null;
+
+    if (!sidebar) {
+      for (const link of document.querySelectorAll('.qm-sidebar-nav a[href^="#"], .badges a[href^="#"]')) {
+        link.addEventListener('click', () => {
+          const href = link.getAttribute('href');
+          if (href && hashToTab[href]) setTab(hashToTab[href]);
+        });
+      }
+      window.addEventListener('hashchange', () => {
+        const mapped = hashToTab[window.location.hash];
+        if (mapped) setTab(mapped);
+      });
+    }
 
     const ensureDeskVisible = () => {
       setTab('desk');
@@ -1395,6 +1424,10 @@
       onDeskVisible(fn) {
         if (typeof fn === 'function') deskVisibleListeners.push(fn);
       },
+      onLayoutChange(fn) {
+        if (typeof fn === 'function') layoutChangeListeners.push(fn);
+      },
+      sidebar,
     };
   };
 
@@ -1660,6 +1693,7 @@
       storageKey: FOLLOW_SCROLL_KEY,
     });
     shellControls?.onDeskVisible?.(() => scrollFollow.onLayoutChange());
+    shellControls?.onLayoutChange?.(() => scrollFollow.onLayoutChange());
 
     if (dom.input && draft.text) {
       dom.input.value = draft.text;
@@ -1821,11 +1855,12 @@
       if (dom.headerDot) dom.headerDot.className = view.dotClass;
       if (dom.headerPillState) dom.headerPillState.textContent = view.label;
       if (dom.headerPill) {
-        let pillState = '';
-        if (state.alive) {
-          pillState = state.uncertain.length > 0 ? ' warn' : ' live';
-        }
-        dom.headerPill.className = `pill desk-pill${pillState}`;
+        const isLive = Boolean(state.alive && state.uncertain.length === 0);
+        const isWarn = Boolean(state.alive && state.uncertain.length > 0);
+        dom.headerPill.classList.add('pill');
+        dom.headerPill.classList.add('desk-pill');
+        dom.headerPill.classList.toggle('live', isLive);
+        dom.headerPill.classList.toggle('warn', isWarn);
       }
       if (dom.statusTag) {
         dom.statusTag.textContent = view.label;
@@ -4014,16 +4049,21 @@
                   : `Needs-Me Questions & Cards (${activeLeft})`;
             }
           }
-          for (const link of document.querySelectorAll('.badges a[href="#questions"]')) {
+          for (const link of document.querySelectorAll(
+            '.qm-sidebar-nav a[href="#questions"], .badges a[href="#questions"]',
+          )) {
             link.classList.toggle('has', activeLeft > 0);
             const cnt = findFirstDescendantByClass(link, 'n');
             if (cnt) cnt.textContent = String(activeLeft);
           }
-          for (const link of document.querySelectorAll('.badges a[href="#parked"]')) {
+          for (const link of document.querySelectorAll(
+            '.qm-sidebar-nav a[href="#parked"], .badges a[href="#parked"]',
+          )) {
             link.classList.toggle('hidden', parkedLeft === 0);
             const cnt = findFirstDescendantByClass(link, 'n');
             if (cnt) cnt.textContent = String(parkedLeft);
           }
+          shellControls?.sidebar?.syncNeedsYouBadge?.();
           applySectionFilter('questions');
         }
       }
@@ -4180,6 +4220,7 @@
           autonomyMenu?.updateFromSnapshot?.(body);
           triageActions?.updateFromSnapshot?.(body);
           taskLinkResolver?.seedFromSnapshot?.(body);
+          shellControls?.sidebar?.updateFromSnapshot?.(body);
           if (shouldReconcile) {
             applyOverflowReconcile(liveResults);
           }
@@ -5547,7 +5588,12 @@
               );
             const autonomyOpen = Boolean(autonomyMenu?.isOpen?.());
             const closeOpen = Boolean(triageActions?.hasOpenClose?.());
-            if (!state.busy && !state.sending && !typing && !autonomyOpen && !closeOpen) {
+            const sidebarOverlayOpen = Boolean(
+              shellControls?.sidebar &&
+                !shellControls.sidebar.isDocked?.() &&
+                shellControls.sidebar.isOpen?.(),
+            );
+            if (!state.busy && !state.sending && !typing && !autonomyOpen && !closeOpen && !sidebarOverlayOpen) {
               window.location.reload();
             }
           }, 30000);
@@ -5569,6 +5615,7 @@
     window.addEventListener('beforeunload', () => {
       cancelStream();
       taskLinkResolver?.destroy?.();
+      shellControls?.sidebar?.destroy?.();
       scrollFollow.destroy();
     });
 
