@@ -41,7 +41,154 @@ import (
 const (
 	tapInboxCacheTTL         = 3 * time.Second
 	tapInboxMaxCachedViewers = 16
+	tapStatFileCacheMax      = 512
 )
+
+type statFileCacheEntry[T any] struct {
+	modNano int64
+	size    int64
+	val     T
+}
+
+// statFileCache caches parsed file contents keyed by (cleanPath, mtimeNano, size)
+// with a strict upper bound on resident entries.
+type statFileCache[T any] struct {
+	mu      sync.RWMutex
+	maxSize int
+	entries map[string]statFileCacheEntry[T]
+}
+
+func newStatFileCache[T any](maxSize int) *statFileCache[T] {
+	return &statFileCache[T]{
+		maxSize: maxSize,
+		entries: make(map[string]statFileCacheEntry[T], 64),
+	}
+}
+
+func (c *statFileCache[T]) getOrLoad(rawPath string, load func(cleanPath string, size int64) (T, bool)) (T, bool) {
+	var zero T
+	cleanPath := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleanPath == "" || !filepath.IsAbs(cleanPath) {
+		return zero, false
+	}
+	fi, err := os.Stat(cleanPath)
+	if err != nil || !fi.Mode().IsRegular() {
+		c.mu.RLock()
+		_, existed := c.entries[cleanPath]
+		c.mu.RUnlock()
+		if existed {
+			c.mu.Lock()
+			delete(c.entries, cleanPath)
+			c.mu.Unlock()
+		}
+		return zero, false
+	}
+	modNano := fi.ModTime().UnixNano()
+	size := fi.Size()
+
+	c.mu.RLock()
+	if ent, ok := c.entries[cleanPath]; ok && ent.modNano == modNano && ent.size == size {
+		c.mu.RUnlock()
+		return ent.val, true
+	}
+	c.mu.RUnlock()
+
+	val, ok := load(cleanPath, size)
+	if !ok {
+		return zero, false
+	}
+	c.mu.Lock()
+	if len(c.entries) >= c.maxSize {
+		c.entries = make(map[string]statFileCacheEntry[T], 64)
+	}
+	c.entries[cleanPath] = statFileCacheEntry[T]{
+		modNano: modNano,
+		size:    size,
+		val:     val,
+	}
+	c.mu.Unlock()
+	return val, true
+}
+
+var (
+	piSessionMetaCache    = newStatFileCache[piSessionRuntimeMeta](tapStatFileCacheMax)
+	rpcAutoRetryCache     = newStatFileCache[rpcAutoRetryMeta](tapStatFileCacheMax)
+	rpcStatusFileCache    = newStatFileCache[rpcStatus](tapStatFileCacheMax)
+	questionCardFileCache = newStatFileCache[*tapQuestionCard](tapStatFileCacheMax)
+	milestonesFileCache   = newStatFileCache[[]tapMilestoneCard](tapStatFileCacheMax)
+)
+
+// inboxCardReader resolves the PG runtime and local cards directory once per
+// buildInboxBase pass so active-bead loops do not re-read config.toml or stat
+// nonexistent cards/<id> directories hundreds of times.
+type inboxCardReader struct {
+	pgRT      *pgRuntime
+	pgEnabled bool
+	pgErr     error
+	cardsRoot string
+	cardDirs  map[string]bool
+}
+
+func newInboxCardReader(ctx context.Context) *inboxCardReader {
+	rt, ok, err := openRuntimePG(ctx)
+	r := &inboxCardReader{
+		pgRT:      rt,
+		pgEnabled: ok,
+		pgErr:     err,
+	}
+	if !ok && err == nil {
+		root := tapCardsDir()
+		r.cardsRoot = root
+		if entries, derr := os.ReadDir(root); derr == nil && len(entries) > 0 {
+			dirs := make(map[string]bool, len(entries))
+			for _, e := range entries {
+				if e.IsDir() {
+					dirs[e.Name()] = true
+				}
+			}
+			r.cardDirs = dirs
+		}
+	}
+	return r
+}
+
+func (r *inboxCardReader) loadQuestionCard(id string) (*tapQuestionCard, bool) {
+	if r == nil {
+		return loadQuestionCard(id)
+	}
+	if !beadName.MatchString(id) {
+		return nil, false
+	}
+	if r.pgErr != nil {
+		return nil, false
+	}
+	if r.pgEnabled {
+		return loadQuestionCardFromPG(r.pgRT, id)
+	}
+	if !r.cardDirs[id] {
+		return nil, false
+	}
+	return loadQuestionCardFromFile(filepath.Join(r.cardsRoot, id, "question.json"), id)
+}
+
+func (r *inboxCardReader) loadMilestones(id string, limit int) []tapMilestoneCard {
+	if r == nil {
+		return loadMilestones(id, limit)
+	}
+	if !beadName.MatchString(id) {
+		return nil
+	}
+	if r.pgErr != nil {
+		return nil
+	}
+	if r.pgEnabled {
+		return loadMilestonesFromPG(r.pgRT, id, limit)
+	}
+	if !r.cardDirs[id] {
+		return nil
+	}
+	return loadMilestonesFromFile(filepath.Join(r.cardsRoot, id, "milestones.jsonl"), id, limit)
+}
 
 type fileStatStamp struct {
 	exists  bool

@@ -101,6 +101,12 @@ func openChildCounts(beads []Bead) map[string]int {
 		if b.Status == StatusClosed {
 			continue
 		}
+		if len(b.Dependencies) == 0 {
+			if b.Parent != "" {
+				counts[b.Parent]++
+			}
+			continue
+		}
 		for _, p := range b.parentIDs() {
 			counts[p]++
 		}

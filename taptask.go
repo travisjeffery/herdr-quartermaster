@@ -343,17 +343,28 @@ func buildInboxTaskLinkIndex(nonClosed, closed []Bead, dlgs []inboxDelegation) *
 		}
 	}
 	if len(closed) > 0 {
-		orderedClosed := slices.Clone(closed)
-		sort.SliceStable(orderedClosed, func(i, j int) bool {
-			ti := effectiveBeadTime(orderedClosed[i])
-			tj := effectiveBeadTime(orderedClosed[j])
-			if !ti.Equal(tj) {
-				return ti.After(tj)
+		if len(ids) >= inboxTaskIndexMaxIDs {
+			for _, b := range closed {
+				if len(seenPrefixes) >= inboxTaskIndexMaxPrefixes {
+					break
+				}
+				if isValidDeskTaskID(b.ID) {
+					recordPrefix(b.ID)
+				}
 			}
-			return orderedClosed[i].ID < orderedClosed[j].ID
-		})
-		for _, b := range orderedClosed {
-			addID(b.ID)
+		} else {
+			orderedClosed := slices.Clone(closed)
+			sort.SliceStable(orderedClosed, func(i, j int) bool {
+				ti := effectiveBeadTime(orderedClosed[i])
+				tj := effectiveBeadTime(orderedClosed[j])
+				if !ti.Equal(tj) {
+					return ti.After(tj)
+				}
+				return orderedClosed[i].ID < orderedClosed[j].ID
+			})
+			for _, b := range orderedClosed {
+				addID(b.ID)
+			}
 		}
 	}
 
