@@ -1509,6 +1509,18 @@ func TestTapDeskTriageActionsUnitSuite(t *testing.T) {
 	}
 }
 
+func TestTapDeskSidebarUnitSuite(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "sidebar_test.mjs"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web/inbox/sidebar_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
 func TestTapDeskKeybindsRuntimeFlows(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
@@ -5188,5 +5200,164 @@ func TestTapDeskTaskLinksBootstrapAndDynamicPrefixes(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /desk missing %q", want)
 		}
+	}
+}
+
+func TestTapDeskCollapsibleSidebarSSR(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	dActive, err := CreateDelegation(DelegationRequest{Goal: "Ship sidebar nav", Bead: "task-ip", CreatedBy: "operator"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TransitionDelegation(dActive.ID, DelegationRunning, "Working", "coordinator", now); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	beads := []Bead{
+		{ID: "task-q-act", Status: StatusNeedsMe, Title: "Active decision", Priority: 1, UpdatedAt: now, Notes: "QUESTION: Proceed?\nOPTIONS:\n1. Yes\n2. No"},
+		{ID: "task-q-park", Status: StatusNeedsMe, Title: "Snoozed decision", Priority: 2, UpdatedAt: now, Notes: "QUESTION: Later?\nOPTIONS:\n1. Yes"},
+		{ID: "task-ip", Status: StatusInProgress, Title: "In-progress work", Priority: 2, UpdatedAt: now},
+		{ID: "task-stale", Status: StatusOpen, Title: "Old open item", Priority: 3, UpdatedAt: now.Add(-10 * 24 * time.Hour), CreatedAt: now.Add(-10 * 24 * time.Hour)},
+	}
+
+	makeServer := func(snooze SnoozeState) *tapServer {
+		t.Helper()
+		s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+			active: func() ([]Bead, error) { return beads, nil },
+			agents: func() ([]Agent, error) {
+				return []Agent{{Name: "task-ip", Kind: "pi", Status: "working", PaneID: "w1:p1"}}, nil
+			},
+			loadState:       func() TickerState { return TickerState{} },
+			loadSnooze:      func() SnoozeState { return snooze },
+			listDelegations: ListDelegations,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.base = tapGuardName
+		s.boundIP = net.ParseIP(tapTestIP)
+		s.now = func() time.Time { return now }
+		s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+		s.whois = func(string) (tapIdentity, error) {
+			return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+		}
+		return s
+	}
+
+	// Case 1: With 1 active question and 1 parked (snoozed) question.
+	sParked := makeServer(SnoozeState{
+		Beads: map[string]SnoozeEntry{
+			"task-q-park": {Until: now.Add(2 * time.Hour)},
+		},
+	})
+	rec := doDeskReq(sParked, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d", rec.Code)
+	}
+	html := rec.Body.String()
+
+	hdrStart := strings.Index(html, `<header class="app-header">`)
+	hdrEnd := strings.Index(html, `</header>`)
+	if hdrStart < 0 || hdrEnd < hdrStart {
+		t.Fatalf("GET /desk missing <header class=\"app-header\">")
+	}
+	headerHTML := html[hdrStart:hdrEnd]
+	for _, forbidden := range []string{`<nav class="badges"`, `class="badges"`, `id="qm-desk-pill"`, `id="qm-in-progress-pill"`, `href="#questions"`} {
+		if strings.Contains(headerHTML, forbidden) {
+			t.Errorf("header still contains removed pill row fragment %q", forbidden)
+		}
+	}
+	for _, wantHdr := range []string{
+		`id="qm-sidebar-toggle"`,
+		`aria-expanded="false"`,
+		`aria-controls="qm-sidebar"`,
+		`id="qm-sidebar-toggle-badge"`,
+		`data-needs-you-count="1"`,
+	} {
+		if !strings.Contains(headerHTML, wantHdr) {
+			t.Errorf("header missing %q", wantHdr)
+		}
+	}
+
+	wsStart := strings.Index(html, `<div id="qm-workspace" class="qm-workspace">`)
+	shellStart := strings.Index(html, `<main id="qm-shell"`)
+	if wsStart < 0 || shellStart < wsStart {
+		t.Fatalf("GET /desk missing workspace/sidebar wrapper before <main id=\"qm-shell\">")
+	}
+	sidebarHTML := html[wsStart:shellStart]
+	for _, wantSide := range []string{
+		`id="qm-sidebar-backdrop"`,
+		`<aside id="qm-sidebar" class="qm-sidebar" aria-label="Workspace navigation">`,
+		`id="qm-sidebar-close"`,
+		`<nav id="qm-sidebar-nav" class="qm-sidebar-nav" aria-label="Workspace sections">`,
+		`id="qm-desk-pill"`,
+		`id="qm-desk-pill-state"`,
+		`href="#desk"`,
+		`id="qm-prompts-pill"`,
+		`id="qm-prompts-count"`,
+		`href="#prompts"`,
+		`id="qm-questions-pill"`,
+		`id="qm-questions-count"`,
+		`href="#questions"`,
+		`id="qm-parked-pill" class="pill qm-nav-item" href="#parked"`,
+		`id="qm-parked-count" class="n">1</span>`,
+		`id="qm-plans-pill"`,
+		`id="qm-plans-count"`,
+		`href="#plans"`,
+		`id="qm-proposals-pill"`,
+		`id="qm-proposals-count"`,
+		`href="#proposals"`,
+		`id="qm-ready-pill"`,
+		`id="qm-ready-count"`,
+		`href="#ready"`,
+		`id="qm-in-progress-pill"`,
+		`id="qm-in-progress-count" class="n">1</span>`,
+		`href="#in-progress"`,
+		`id="qm-stale-pill"`,
+		`id="qm-stale-count" class="n">1</span>`,
+		`href="#stale-triage"`,
+		`id="qm-delegations-pill"`,
+		`id="qm-delegations-count" class="n">1</span>`,
+		`href="#delegations"`,
+		`id="qm-fleet-pill"`,
+		`id="qm-fleet-count"`,
+		`href="#fleet"`,
+	} {
+		if !strings.Contains(sidebarHTML, wantSide) {
+			t.Errorf("sidebar HTML missing %q", wantSide)
+		}
+	}
+
+	// Verify embedded JS & reclaimed header CSS are present in the page.
+	for _, wantAsset := range []string{
+		`qmDeskSidebar`,
+		`--header-h:56px`,
+		`--sidebar-w:212px`,
+		`top:calc(var(--header-h) + 12px)`,
+	} {
+		if !strings.Contains(html, wantAsset) {
+			t.Errorf("GET /desk missing embedded sidebar asset fragment %q", wantAsset)
+		}
+	}
+	if strings.Contains(html, `.badges{`) {
+		t.Errorf("GET /desk still embeds legacy .badges header CSS")
+	}
+
+	// Case 2: With 0 parked questions, #qm-parked-pill stays in DOM with .hidden class and toggle badge reflects 2 active questions.
+	sNoParked := makeServer(SnoozeState{})
+	rec2 := doDeskReq(sNoParked, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /desk (no parked) = %d", rec2.Code)
+	}
+	html2 := rec2.Body.String()
+	if !strings.Contains(html2, `id="qm-parked-pill" class="pill qm-nav-item hidden" href="#parked"`) {
+		t.Errorf("expected #qm-parked-pill to be hidden when parked count is 0")
+	}
+	if !strings.Contains(html2, `data-needs-you-count="2"`) {
+		t.Errorf("expected toggle badge count 2 when both questions are active")
 	}
 }

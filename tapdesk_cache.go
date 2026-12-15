@@ -733,6 +733,10 @@ func (e *cachedInboxBase) getOrBuildHTMLHeader(selfHost bool) ([]byte, error) {
 	if err := tapInboxHeaderTmpl.Execute(&buf, hdrSnap); err != nil {
 		return nil, err
 	}
+	buf.WriteString("\n\n<div id=\"qm-workspace\" class=\"qm-workspace\">\n")
+	if err := tapInboxSidebarTmpl.Execute(&buf, hdrSnap); err != nil {
+		return nil, err
+	}
 	buf.WriteString("\n\n<main id=\"qm-shell\" class=\"qm-shell\" data-default-tab=\"")
 	buf.WriteString(html.EscapeString(hdrSnap.DefaultTab))
 	buf.WriteString("\" data-active-tab=\"")
@@ -879,7 +883,9 @@ func buildDeskHeadPrefix(base *cachedInboxBase, nonce, metaCSP string) []byte {
 func buildDeskFooterAndScriptOpen(base *cachedInboxBase, ident tapIdentity, nonce string) []byte {
 	var buf bytes.Buffer
 	buf.Grow(800)
-	buf.WriteString(`<footer class="app-footer">
+	buf.WriteString(`</div>
+
+<footer class="app-footer">
   <span>Viewing as `)
 	buf.WriteString(html.EscapeString(base.snap.Viewer.As))
 	buf.WriteString(` from `)

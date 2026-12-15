@@ -756,7 +756,8 @@ func TestTapInboxAndCLIQuestionsSeparateActiveAndParked(t *testing.T) {
 	html := htmlRec.Body.String()
 	for _, want := range []string{
 		"Needs-Me Questions &amp; Cards — Active (2)",
-		`href="#parked">Parked <span class="n">2</span>`,
+		`id="qm-parked-pill" class="pill qm-nav-item" href="#parked"`,
+		`<span id="qm-parked-count" class="n">2</span>`,
 		`<details id="parked" class="parked-box">`,
 		"Parked / Dormant (2: 1 snoozed, 1 dormant)",
 		"Ship canary now?",

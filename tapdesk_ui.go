@@ -50,6 +50,9 @@ var tapInboxEmbeddedAutonomyMenuJS string
 //go:embed web/inbox/triage_actions.js
 var tapInboxEmbeddedTriageActionsJS string
 
+//go:embed web/inbox/sidebar.js
+var tapInboxEmbeddedSidebarJS string
+
 //go:embed web/inbox/desk.js
 var tapInboxEmbeddedJS string
 
@@ -91,6 +94,7 @@ func init() {
 			tapInboxEmbeddedFiltersJS + "\n" +
 			tapInboxEmbeddedAutonomyMenuJS + "\n" +
 			tapInboxEmbeddedTriageActionsJS + "\n" +
+			tapInboxEmbeddedSidebarJS + "\n" +
 			tapInboxEmbeddedJS + "\n" +
 			tapWebAuthnEmbeddedJS,
 	)

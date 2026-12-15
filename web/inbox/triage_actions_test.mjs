@@ -1452,27 +1452,32 @@ test('opening inline Close then moving focus to Desk Chat does not steal focus b
   assert.equal(doc.activeElement, input, 'refresh must not steal focus back from Desk Chat');
 });
 
-test('closing parked question cards updates #parked summary, header pill, and active questions heading', async () => {
+test('closing parked question cards updates #parked summary, sidebar pill, and active questions heading', async () => {
   const doc = new MockDoc();
-  const badges = doc.createElement('div');
-  badges.className = 'badges';
+  const sidebarNav = doc.createElement('nav');
+  sidebarNav.id = 'qm-sidebar-nav';
+  sidebarNav.className = 'qm-sidebar-nav';
   const qPill = doc.createElement('a');
-  qPill.className = 'pill has';
+  qPill.id = 'qm-questions-pill';
+  qPill.className = 'pill qm-nav-item has';
   qPill.setAttribute('href', '#questions');
   const qPillN = doc.createElement('span');
+  qPillN.id = 'qm-questions-count';
   qPillN.className = 'n';
   qPillN.textContent = '1';
   qPill.appendChild(qPillN);
   const pPill = doc.createElement('a');
-  pPill.className = 'pill';
+  pPill.id = 'qm-parked-pill';
+  pPill.className = 'pill qm-nav-item';
   pPill.setAttribute('href', '#parked');
   const pPillN = doc.createElement('span');
+  pPillN.id = 'qm-parked-count';
   pPillN.className = 'n';
   pPillN.textContent = '2';
   pPill.appendChild(pPillN);
-  badges.appendChild(qPill);
-  badges.appendChild(pPill);
-  doc.body.appendChild(badges);
+  sidebarNav.appendChild(qPill);
+  sidebarNav.appendChild(pPill);
+  doc.body.appendChild(sidebarNav);
 
   const shell = doc.createElement('main');
   shell.id = 'qm-shell';

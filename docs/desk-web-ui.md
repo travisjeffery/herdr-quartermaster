@@ -19,16 +19,39 @@ operator surfaces behind Quartermaster's existing Tailscale-bound tap server
 
 - **Wide desktop (`>= 1360px`):** three-column split workspace showing
   Streaming Desk Chat on the left, Needs You decision cards in the center, and
-  the Delegations & Fleet sidebar on the right, with a header layout switcher
-  (`Split`, `Chat`, `Inbox`).
+  the Delegations & Fleet column on the right, paired with a collapsible docked
+  left navigation sidebar (`#qm-sidebar`, `212px` wide, sticky below the
+  single-row header) and the header layout switcher (`Split`, `Chat`, `Inbox`).
+  The docked sidebar state persists in browser `localStorage`
+  (`qm_desk_sidebar_v1`, expanding by default and falling back safely when
+  storage is unavailable).
 - **Laptop (`960px`–`1359px`):** two-column split workspace with a sticky
-  Desk Chat pane alongside Needs You and Delegations & Fleet.
+  Desk Chat pane alongside Needs You and Delegations & Fleet. The left
+  navigation sidebar starts collapsed by default and opens as a slide-over
+  overlay drawer with backdrop so the two-column layout is never squeezed
+  horizontally.
 - **Phone / Mobile PWA (`< 960px`):** single-column touch-friendly layout with
-  a sticky bottom tab bar (`Desk`, `Needs You`, `Fleet`), `viewport-fit=cover`
-  safe-area padding (`env(safe-area-inset-*)`), light/dark `prefers-color-scheme`
-  support, and Add-to-Home-Screen PWA metadata (`/desk/manifest.webmanifest`
-  and `/desk/icon.svg`, both embedded in the binary and served behind the
-  same Tailnet authentication).
+  a sticky bottom tab bar (`Desk`, `Needs You`, `Fleet`), slide-over section
+  navigation drawer from the top-left **Sections** toggle button,
+  `viewport-fit=cover` safe-area padding (`env(safe-area-inset-*)`), light/dark
+  `prefers-color-scheme` support, and Add-to-Home-Screen PWA metadata
+  (`/desk/manifest.webmanifest` and `/desk/icon.svg`, both embedded in the
+  binary and served behind the same Tailnet authentication).
+- **Collapsible section navigation sidebar (`web/inbox/sidebar.js`):** All 11
+  workspace sections (**Desk**, **Prompts**, **Questions**, **Parked**,
+  **Plans**, **Proposals**, **Ready to Merge**, **In Progress**,
+  **Stale / Triage**, **Delegations**, and **Fleet**) live in a vertical
+  `<nav>` landmark inside `#qm-sidebar` with live-updated count badges and
+  status tones, freeing the header's second row of vertical space. The top-left
+  **Sections** toggle button (`#qm-sidebar-toggle`, `aria-expanded`,
+  `aria-controls`) displays a compact live Needs-You count badge while
+  collapsed, and pressing `[` (outside editable inputs and modals, with zero
+  collision with `web/inbox/keybinds.js`) toggles the sidebar. Clicking any
+  section link smoothly jumps to that anchor, opens `#parked` details when
+  targeted, automatically switches the active mobile tab or desktop layout mode
+  if the target pane is currently hidden, and closes the overlay drawer on
+  `< 1360px` (which also closes on `Escape`, close button, or backdrop click
+  with keyboard focus management).
 
 ## Desk Web UI, API, and backwards-compatible `/inbox` routes
 
