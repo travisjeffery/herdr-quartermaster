@@ -153,6 +153,7 @@ type deskAttachDraft struct {
 	AttemptedText          string // exact submitted payload of an in-flight or failed submit attempt
 	AttemptedAttachmentSig string // exact attachment signature of an in-flight or failed submit attempt
 	Sending                bool
+	pendingImageReads      int // requested by the UI, not yet applied to this draft
 }
 
 func newDeskAttachID(prefix string) string {
@@ -178,7 +179,7 @@ func (d *deskAttachDraft) clampCursor() {
 }
 
 func (d *deskAttachDraft) HasContent() bool {
-	return d.Text != "" || len(d.Attachments) > 0
+	return d.Text != "" || len(d.Attachments) > 0 || d.pendingImageReads > 0
 }
 
 func (d *deskAttachDraft) AttachmentSignature() string {
@@ -222,7 +223,7 @@ func (d *deskAttachDraft) syncIDAfterEdit(newID func() string) {
 // RetryReady reports whether the current composer text and attachments match a
 // prior failed/unconfirmed submit attempt and will reuse the same input_id.
 func (d *deskAttachDraft) RetryReady() bool {
-	return d.InputID != "" &&
+	return d.pendingImageReads == 0 && d.InputID != "" &&
 		(d.AttemptedRaw != "" || d.AttemptedAttachmentSig != "") &&
 		d.Text == d.AttemptedRaw &&
 		d.AttachmentSignature() == d.AttemptedAttachmentSig
@@ -1263,7 +1264,32 @@ func (m *deskAttachModel) ApplySubmitResultWithRefs(inputID, text string, stored
 	m.stickToBottom = true
 }
 
+// Register the read on the UI thread before returning the asynchronous action.
+// Enter cannot send or replace this draft until every result has been applied.
+func (m *deskAttachModel) beginImageRead(act deskAttachAction) deskAttachAction {
+	if m.draft.Sending {
+		m.setStatus("Submission already in flight…", "warn")
+		return deskAttachAction{}
+	}
+	if m.draft.pendingImageReads >= deskAttachmentMaxPerMessage {
+		m.setStatus("Wait for the pending image reads to finish.", "warn")
+		return deskAttachAction{}
+	}
+	if act.Kind == deskAttachActionPasteImage {
+		if len(m.draft.Attachments) >= deskAttachmentMaxPerMessage {
+			m.setStatus(fmt.Sprintf("Maximum %d images per message.", deskAttachmentMaxPerMessage), "warn")
+			return deskAttachAction{}
+		}
+		m.setStatus("Reading image from clipboard…", "")
+	} else {
+		m.setStatus("Loading image attachment…", "")
+	}
+	m.draft.pendingImageReads++
+	return act
+}
+
 func (m *deskAttachModel) ApplyStagedAttachments(atts []deskStagedAttachment, fallbackText string, explicit bool, err error) {
+	m.draft.pendingImageReads--
 	if err != nil {
 		m.setStatus("Image attach failed: "+err.Error(), "err")
 		return
@@ -1274,6 +1300,7 @@ func (m *deskAttachModel) ApplyStagedAttachments(atts []deskStagedAttachment, fa
 				m.vimEnsureInsertUndoSnap()
 			}
 			m.draft.Insert(fallbackText, m.newID)
+			m.setStatus("Inserted pasted path as text.", "")
 			if m.KeybindMode() == deskAttachKeybindVim && m.VimSubmode() == deskAttachVimNormal {
 				m.vimFlushInsertUndoSnap()
 				m.draft.Cursor = vimClampNormalPos(m.draft.runes(), m.draft.Cursor)
@@ -1476,6 +1503,10 @@ func (m *deskAttachModel) ApplyStatusResult(st DeskDaemonStatus, err error) {
 func (m *deskAttachModel) SubmitComposer() deskAttachAction {
 	if m.draft.Sending {
 		m.setStatus("Submission already in flight…", "warn")
+		return deskAttachAction{}
+	}
+	if m.draft.pendingImageReads > 0 {
+		m.setStatus("Image read in progress — press Enter again when it finishes.", "warn")
 		return deskAttachAction{}
 	}
 	m.confirmDetach = false
@@ -1796,12 +1827,7 @@ func (m *deskAttachModel) execAttachSlash(rawArgs string) deskAttachAction {
 	fields := strings.Fields(rawArgs)
 	switch strings.ToLower(fields[0]) {
 	case "paste":
-		if len(m.draft.Attachments) >= deskAttachmentMaxPerMessage {
-			m.setStatus(fmt.Sprintf("Maximum %d images per message.", deskAttachmentMaxPerMessage), "warn")
-			return deskAttachAction{}
-		}
-		m.setStatus("Reading image from clipboard…", "")
-		return deskAttachAction{Kind: deskAttachActionPasteImage}
+		return m.beginImageRead(deskAttachAction{Kind: deskAttachActionPasteImage})
 	case "clear":
 		n := m.draft.ClearAttachments(m.newID)
 		if n == 0 {
@@ -1818,12 +1844,11 @@ func (m *deskAttachModel) execAttachSlash(rawArgs string) deskAttachAction {
 		m.setStatus("Usage: /attach <path> | /attach paste | /attach rm <N> | /attach clear", "warn")
 		return deskAttachAction{}
 	}
-	m.setStatus("Loading image attachment…", "")
-	return deskAttachAction{
+	return m.beginImageRead(deskAttachAction{
 		Kind:     deskAttachActionAttachPaths,
 		Paths:    tokens,
 		Explicit: true,
-	}
+	})
 }
 
 func (m *deskAttachModel) execUnattachSlash(args []string) deskAttachAction {

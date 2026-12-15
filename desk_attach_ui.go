@@ -169,11 +169,11 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 				m.vimFlushInsertUndoSnap()
 				m.draft.Cursor = vimClampNormalPos(m.draft.runes(), m.draft.Cursor)
 			}
-			return deskAttachAction{
+			return m.beginImageRead(deskAttachAction{
 				Kind:         deskAttachActionAttachPaths,
 				Paths:        paths,
 				FallbackText: pasted,
-			}
+			})
 		}
 		if pasted != "" {
 			m.draft.Insert(pasted, m.newID)
@@ -213,16 +213,7 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 	case "\x16", "\x1bv", "\x1bV", "\x1b[118;3u", "\x1b[118;5u": // Ctrl-V / Alt-V: paste image from clipboard
 		m.editor.resetEmacsTransient()
 		m.editor.clearVimPending()
-		if m.draft.Sending {
-			m.setStatus("Submission already in flight…", "warn")
-			return deskAttachAction{}
-		}
-		if len(m.draft.Attachments) >= deskAttachmentMaxPerMessage {
-			m.setStatus(fmt.Sprintf("Maximum %d images per message.", deskAttachmentMaxPerMessage), "warn")
-			return deskAttachAction{}
-		}
-		m.setStatus("Reading image from clipboard…", "")
-		return deskAttachAction{Kind: deskAttachActionPasteImage}
+		return m.beginImageRead(deskAttachAction{Kind: deskAttachActionPasteImage})
 
 	case "\x18": // Ctrl-X: remove last pending image attachment
 		m.editor.resetEmacsTransient()
@@ -921,7 +912,9 @@ func (m *deskAttachModel) renderStatusLine(w int) string {
 	if m.statusMsg != "" {
 		parts = append(parts, m.statusMsg)
 	}
-	if m.draft.RetryReady() {
+	if n := m.draft.pendingImageReads; n > 0 {
+		parts = append(parts, fmt.Sprintf("image reads pending: %d", n))
+	} else if m.draft.RetryReady() {
 		parts = append(parts, fmt.Sprintf("retry ready (%s)", shortDisplayID(m.draft.InputID)))
 	} else if m.draft.HasContent() && m.draft.InputID != "" {
 		parts = append(parts, fmt.Sprintf("draft (%s)", shortDisplayID(m.draft.InputID)))

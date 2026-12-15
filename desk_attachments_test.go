@@ -494,6 +494,93 @@ func TestDeskDaemonAttachmentRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDeskTranscriptOmitsSmallImage(t *testing.T) {
+	data := base64.StdEncoding.EncodeToString(makeTestPNG(t, 1, 1))
+	raw := []byte(`{"type":"message_end","seq":9007199254740993,"message":{"role":"user","content":[{"type":"text","text":"caption"},{"type":"image","mimeType":"image/png","data":"` + data + `"}]}}`)
+	if len(data) > 256 || len(raw) >= 4096 {
+		t.Fatal("fixture no longer covers a small image in a short record")
+	}
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	s := &deskDaemon{transcript: f}
+	if err := s.writeTranscriptLocked(raw, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	line, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(line, []byte(data)) {
+		t.Fatal("events.jsonl retained the small PNG payload")
+	}
+	var event struct {
+		Seq     int64
+		Message struct {
+			Content []struct{ Text, Type, Data, MIMEType string }
+		}
+	}
+	if err := json.Unmarshal(line, &event); err != nil {
+		t.Fatal(err)
+	}
+	blocks := event.Message.Content
+	if event.Seq != 9007199254740993 || len(blocks) != 2 || blocks[0].Text != "caption" || blocks[1].Type != "image" || blocks[1].MIMEType != "image/png" || !strings.Contains(blocks[1].Data, "omitted") {
+		t.Fatal("expected the transcript to preserve metadata and caption, replacing only image data")
+	}
+}
+
+func TestAttachSubmitWaitsForImageReads(t *testing.T) {
+	data := makeTestPNG(t, 1, 1)
+	clip, releaseClip := context.WithCancel(t.Context())
+	path, releasePath := context.WithCancel(t.Context())
+	sess := newDeskAttachSession(t.Context(), deskAttachOpts{
+		ReadClipboardImage: func(ctx context.Context) (deskStagedAttachment, error) {
+			<-clip.Done()
+			ref, err := ValidateDeskAttachment(data, "clip.png")
+			return deskStagedAttachment{Data: data, Ref: ref}, err
+		},
+		LoadLocalImage: func(name string) (deskStagedAttachment, error) {
+			<-path.Done()
+			ref, err := ValidateDeskAttachment(data, name)
+			return deskStagedAttachment{Data: data, Ref: ref}, err
+		},
+	}, nil)
+	defer sess.Close()
+	defer releaseClip()
+	defer releasePath()
+	m := sess.model
+	attachTypeKeys(m, "caption")
+	sess.Dispatch(m.HandleKey("\x16"))
+	assertBlocked := func() {
+		t.Helper()
+		if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone || m.draft.Sending || m.draft.Text != "caption" {
+			t.Fatalf("Enter while staging: action=%q sending=%v text=%q", act.Kind, m.draft.Sending, m.draft.Text)
+		}
+	}
+	assertBlocked()
+	pastePath := func() deskAttachAction {
+		m.HandleKey("\x1b[200~")
+		attachTypeKeys(m, "/tmp/shot.png")
+		return m.HandleKey("\x1b[201~")
+	}
+	sess.Dispatch(pastePath())
+	releaseClip()
+	waitDeskCondition(t, "clipboard read applied", func() bool { return sess.Drain() > 0 })
+	assertBlocked() // the path read is still outstanding
+	releasePath()
+	waitDeskCondition(t, "path read applied", func() bool { return sess.Drain() > 0 })
+	act := m.HandleKey("\r")
+	if act.Kind != deskAttachActionSubmit || act.Text != "caption" || len(act.Attachments) != 2 || act.Attachments[0].Ref.Name != "clip.png" || act.Attachments[1].Ref.Name != "shot.png" {
+		t.Fatalf("expected explicit Enter to submit the caption and both images: %v, %q, %d images", act.Kind, act.Text, len(act.Attachments))
+	}
+	if act := pastePath(); act.Kind != deskAttachActionNone {
+		t.Fatalf("path paste started during send: %q", act.Kind)
+	}
+}
+
 func TestAttachImagePasteAndChips(t *testing.T) {
 	pngBytes := makeTestPNG(t, 24, 16)
 	jpgBytes := makeTestJPEG(t, 12, 12)

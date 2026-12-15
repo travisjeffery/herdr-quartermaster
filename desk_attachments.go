@@ -768,23 +768,27 @@ func loadDeskAttachmentsForRPC(refs []DeskAttachmentRef) ([]deskRPCImageContent,
 	return out, nil
 }
 
-// scrubRPCTranscriptImages strips large inline base64 image payloads from raw
+// scrubRPCTranscriptImages strips inline image payloads of any size from raw
 // pi-rpc stdout records before persisting them to the daemon's events.jsonl
 // audit log so image blobs are not duplicated in JSONL transcripts.
 func scrubRPCTranscriptImages(raw []byte) []byte {
-	if len(raw) < 4096 || !bytes.Contains(raw, []byte(`"image"`)) {
+	// Pi normally emits literal type strings. An escaped type value must
+	// still pass through the JSON decoder before deciding to keep the record.
+	if !bytes.Contains(raw, []byte(`"image"`)) && !bytes.Contains(raw, []byte(`\u`)) {
 		return raw
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return raw
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // keep other audit fields exact when rewriting the record
+	if err := dec.Decode(&obj); err != nil {
+		return []byte(`{"type":"transcript_error","error":"invalid RPC record"}`)
 	}
 	if !scrubImageDataInValue(obj) {
 		return raw
 	}
 	b, err := json.Marshal(obj)
 	if err != nil {
-		return raw
+		return []byte(`{"type":"transcript_error","error":"could not redact RPC record"}`)
 	}
 	return b
 }
@@ -794,7 +798,7 @@ func scrubImageDataInValue(v any) bool {
 	switch x := v.(type) {
 	case map[string]any:
 		if t, ok := x["type"].(string); ok && t == "image" {
-			if data, ok := x["data"].(string); ok && len(data) > 256 {
+			if data, ok := x["data"].(string); ok {
 				x["data"] = fmt.Sprintf("[omitted %d bytes base64 image data]", len(data))
 				changed = true
 			}
