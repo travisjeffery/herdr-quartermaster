@@ -236,9 +236,7 @@ type cachedInboxBase struct {
 	wireMu        sync.Mutex
 	jsonByViewer  map[deskViewerCacheKey]*cachedJSONWire
 	htmlHeaderRaw [2][]byte
-	htmlHeaderGz  [2][]byte
 	htmlBodyRaw   []byte
-	htmlBodyGz    []byte
 }
 
 type inboxInflight struct {
@@ -263,9 +261,7 @@ type tapInboxCache struct {
 var (
 	tapStaticAssetsOnce sync.Once
 	tapInboxCSSRaw      []byte
-	tapInboxCSSGzip     []byte
 	tapInboxJSTailRaw   []byte
-	tapInboxJSTailGzip  []byte
 
 	tapGzipFastPool = sync.Pool{
 		New: func() any {
@@ -278,34 +274,98 @@ var (
 func ensureTapStaticAssets() {
 	tapStaticAssetsOnce.Do(func() {
 		tapInboxCSSRaw = []byte(tapInboxInlineCSS())
-		tapInboxCSSGzip = gzipBytesLevel(tapInboxCSSRaw, gzip.BestCompression)
 		tail := string(tapInboxInlineJS()) + "</script>\n</body>\n</html>"
 		tapInboxJSTailRaw = []byte(tail)
-		tapInboxJSTailGzip = gzipBytesLevel(tapInboxJSTailRaw, gzip.BestCompression)
 	})
 }
 
-func gzipBytesLevel(plain []byte, level int) []byte {
-	var buf bytes.Buffer
-	gw, err := gzip.NewWriterLevel(&buf, level)
-	if err != nil {
-		gw = gzip.NewWriter(&buf)
-	}
-	_, _ = gw.Write(plain)
-	_ = gw.Close()
-	return buf.Bytes()
+type byteCountWriter int
+
+func (w *byteCountWriter) Write(p []byte) (int, error) {
+	*w += byteCountWriter(len(p))
+	return len(p), nil
 }
 
-func gzipBytesFast(plain []byte) []byte {
+// writeGzipPartsFast compresses all parts into a single RFC 1952 gzip member
+// written to dst using a pooled BestSpeed gzip.Writer. On error or panic the
+// writer is discarded instead of returned to the pool.
+func writeGzipPartsFast(dst io.Writer, parts ...[]byte) error {
+	gw, ok := tapGzipFastPool.Get().(*gzip.Writer)
+	if !ok || gw == nil {
+		var err error
+		gw, err = gzip.NewWriterLevel(dst, gzip.BestSpeed)
+		if err != nil {
+			return err
+		}
+	} else {
+		gw.Reset(dst)
+	}
+	reusable := false
+	defer func() {
+		if reusable {
+			gw.Reset(io.Discard)
+			tapGzipFastPool.Put(gw)
+		}
+	}()
+	for _, p := range parts {
+		if len(p) == 0 {
+			continue
+		}
+		if _, err := gw.Write(p); err != nil {
+			return fmt.Errorf("gzip write: %w", err)
+		}
+	}
+	if err := gw.Close(); err != nil {
+		return fmt.Errorf("gzip close: %w", err)
+	}
+	reusable = true
+	return nil
+}
+
+// prepareDeskHTMLResponse encodes the 6 HTML parts for GET/HEAD /desk,
+// compressing all parts into a single RFC 1952 gzip member when wantGzip is
+// true (or measuring the exact gzipped length without buffering on HEAD).
+func prepareDeskHTMLResponse(method string, wantGzip bool, rawParts [6][]byte) (gzBody []byte, totalLen int, err error) {
+	if !wantGzip {
+		for _, p := range rawParts {
+			totalLen += len(p)
+		}
+		return nil, totalLen, nil
+	}
+	if method == http.MethodHead {
+		totalLen, err = gzipPartsLenFast(rawParts[:]...)
+		return nil, totalLen, err
+	}
+	gzBody, err = gzipPartsFast(rawParts[:]...)
+	return gzBody, len(gzBody), err
+}
+
+// gzipPartsFast compresses all parts into a single RFC 1952 gzip member.
+func gzipPartsFast(parts ...[]byte) ([]byte, error) {
+	totalPlain := 0
+	for _, p := range parts {
+		totalPlain += len(p)
+	}
 	var buf bytes.Buffer
-	buf.Grow(len(plain)/4 + 64)
-	gw := tapGzipFastPool.Get().(*gzip.Writer)
-	gw.Reset(&buf)
-	_, _ = gw.Write(plain)
-	_ = gw.Close()
-	gw.Reset(io.Discard)
-	tapGzipFastPool.Put(gw)
-	return buf.Bytes()
+	buf.Grow(totalPlain/4 + 64)
+	if err := writeGzipPartsFast(&buf, parts...); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// gzipPartsLenFast returns the exact compressed byte length of a single RFC
+// 1952 gzip member covering all parts without allocating an output buffer.
+func gzipPartsLenFast(parts ...[]byte) (int, error) {
+	var n byteCountWriter
+	if err := writeGzipPartsFast(&n, parts...); err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
+func gzipBytesFast(plain []byte) ([]byte, error) {
+	return gzipPartsFast(plain)
 }
 
 // acceptsGzip reports whether the request's Accept-Encoding header allows gzip
@@ -551,6 +611,21 @@ func viewerCacheKey(ident tapIdentity) deskViewerCacheKey {
 	}
 }
 
+func (e *cachedInboxBase) ensureJSONWireGzip(wire *cachedJSONWire) ([]byte, error) {
+	gz, err := gzipBytesFast(wire.raw)
+	if err != nil {
+		return nil, err
+	}
+	e.wireMu.Lock()
+	if wire.gz == nil {
+		wire.gz = gz
+	} else {
+		gz = wire.gz
+	}
+	e.wireMu.Unlock()
+	return gz, nil
+}
+
 func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wantGzip bool) (etag string, payload []byte, err error) {
 	key := viewerCacheKey(ident)
 
@@ -567,18 +642,13 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 			e.wireMu.Unlock()
 			return etag, payload, nil
 		}
-		raw := wire.raw
 		etag = wire.gzETag
 		e.wireMu.Unlock()
 
-		gz := gzipBytesFast(raw)
-		e.wireMu.Lock()
-		if wire.gz == nil {
-			wire.gz = gz
-		} else {
-			gz = wire.gz
+		gz, err := e.ensureJSONWireGzip(wire)
+		if err != nil {
+			return "", nil, err
 		}
-		e.wireMu.Unlock()
 		return etag, gz, nil
 	}
 	e.wireMu.Unlock()
@@ -586,7 +656,7 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 	snap := s.applyInboxViewer(e, ident)
 	raw, err := json.Marshal(snap)
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("marshal desk snapshot: %w", err)
 	}
 	sum := sha256.Sum256(raw)
 	baseTag := hex.EncodeToString(sum[:16]) + "-" + strconv.FormatUint(e.gen, 16)
@@ -595,7 +665,10 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 
 	var gz []byte
 	if wantGzip {
-		gz = gzipBytesFast(raw)
+		gz, err = gzipBytesFast(raw)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 
 	e.wireMu.Lock()
@@ -610,7 +683,10 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 		}
 		e.wireMu.Unlock()
 		if wantGzip && payload == nil {
-			payload = gzipBytesFast(existing.raw)
+			payload, err = e.ensureJSONWireGzip(existing)
+			if err != nil {
+				return "", nil, err
+			}
 		}
 		return etag, payload, nil
 	}
@@ -631,65 +707,52 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 	return rawETag, raw, nil
 }
 
-func (e *cachedInboxBase) getOrBuildHTMLHeader(selfHost bool, wantGzip bool) ([]byte, error) {
+func (e *cachedInboxBase) getOrBuildHTMLHeader(selfHost bool) ([]byte, error) {
 	idx := 0
 	if selfHost {
 		idx = 1
 	}
 	e.wireMu.Lock()
-	if !wantGzip && e.htmlHeaderRaw[idx] != nil {
+	if e.htmlHeaderRaw[idx] != nil {
 		out := e.htmlHeaderRaw[idx]
 		e.wireMu.Unlock()
 		return out, nil
 	}
-	if wantGzip && e.htmlHeaderGz[idx] != nil {
-		out := e.htmlHeaderGz[idx]
-		e.wireMu.Unlock()
-		return out, nil
-	}
-	raw := e.htmlHeaderRaw[idx]
 	e.wireMu.Unlock()
 
-	if raw == nil {
-		hdrSnap := e.snap
-		hdrSnap.Viewer.SelfHost = selfHost
-		if selfHost {
-			hdrSnap.Autonomy = e.autonomySelf
-		} else {
-			hdrSnap.Autonomy = e.autonomyRemote
-		}
-		var buf bytes.Buffer
-		buf.Grow(4096)
-		buf.WriteString("</style>\n</head>\n<body>\n")
-		if err := tapInboxHeaderTmpl.Execute(&buf, hdrSnap); err != nil {
-			return nil, err
-		}
-		buf.WriteString("\n\n<main id=\"qm-shell\" class=\"qm-shell\" data-default-tab=\"")
-		buf.WriteString(html.EscapeString(hdrSnap.DefaultTab))
-		buf.WriteString("\" data-active-tab=\"")
-		buf.WriteString(html.EscapeString(hdrSnap.DefaultTab))
-		buf.WriteString("\" data-layout=\"split\"")
-		if selfHost {
-			buf.WriteString(" data-self-host=\"1\"")
-		}
-		if hdrSnap.Autonomy != nil {
-			buf.WriteString(" data-autonomy-catalog=\"")
-			buf.WriteString(html.EscapeString(encodeAutonomyJSONAttr(hdrSnap.Autonomy)))
-			buf.WriteByte('"')
-		}
-		if hdrSnap.TaskIndex != nil {
-			buf.WriteString(" data-task-index=\"")
-			buf.WriteString(html.EscapeString(encodeAutonomyJSONAttr(hdrSnap.TaskIndex)))
-			buf.WriteByte('"')
-		}
-		buf.WriteString(">\n")
-		raw = buf.Bytes()
+	hdrSnap := e.snap
+	hdrSnap.Viewer.SelfHost = selfHost
+	if selfHost {
+		hdrSnap.Autonomy = e.autonomySelf
+	} else {
+		hdrSnap.Autonomy = e.autonomyRemote
 	}
-
-	var gz []byte
-	if wantGzip {
-		gz = gzipBytesFast(raw)
+	var buf bytes.Buffer
+	buf.Grow(4096)
+	buf.WriteString("</style>\n</head>\n<body>\n")
+	if err := tapInboxHeaderTmpl.Execute(&buf, hdrSnap); err != nil {
+		return nil, err
 	}
+	buf.WriteString("\n\n<main id=\"qm-shell\" class=\"qm-shell\" data-default-tab=\"")
+	buf.WriteString(html.EscapeString(hdrSnap.DefaultTab))
+	buf.WriteString("\" data-active-tab=\"")
+	buf.WriteString(html.EscapeString(hdrSnap.DefaultTab))
+	buf.WriteString("\" data-layout=\"split\"")
+	if selfHost {
+		buf.WriteString(" data-self-host=\"1\"")
+	}
+	if hdrSnap.Autonomy != nil {
+		buf.WriteString(" data-autonomy-catalog=\"")
+		buf.WriteString(html.EscapeString(encodeAutonomyJSONAttr(hdrSnap.Autonomy)))
+		buf.WriteByte('"')
+	}
+	if hdrSnap.TaskIndex != nil {
+		buf.WriteString(" data-task-index=\"")
+		buf.WriteString(html.EscapeString(encodeAutonomyJSONAttr(hdrSnap.TaskIndex)))
+		buf.WriteByte('"')
+	}
+	buf.WriteString(">\n")
+	raw := buf.Bytes()
 
 	e.wireMu.Lock()
 	if e.htmlHeaderRaw[idx] == nil {
@@ -697,18 +760,8 @@ func (e *cachedInboxBase) getOrBuildHTMLHeader(selfHost bool, wantGzip bool) ([]
 	} else {
 		raw = e.htmlHeaderRaw[idx]
 	}
-	if wantGzip {
-		if e.htmlHeaderGz[idx] == nil {
-			e.htmlHeaderGz[idx] = gz
-		} else {
-			gz = e.htmlHeaderGz[idx]
-		}
-	}
 	e.wireMu.Unlock()
 
-	if wantGzip {
-		return gz, nil
-	}
 	return raw, nil
 }
 
@@ -722,76 +775,50 @@ var tapInboxBodySections = [7]string{
 	"body_fleet",
 }
 
-func (e *cachedInboxBase) getOrBuildHTMLBody(wantGzip bool) ([]byte, error) {
+func (e *cachedInboxBase) getOrBuildHTMLBody() ([]byte, error) {
 	e.wireMu.Lock()
-	if !wantGzip && e.htmlBodyRaw != nil {
+	if e.htmlBodyRaw != nil {
 		out := e.htmlBodyRaw
 		e.wireMu.Unlock()
 		return out, nil
 	}
-	if wantGzip && e.htmlBodyGz != nil {
-		out := e.htmlBodyGz
-		e.wireMu.Unlock()
-		return out, nil
-	}
-	raw := e.htmlBodyRaw
 	e.wireMu.Unlock()
 
-	var gz []byte
-	if raw == nil {
-		var (
-			rawParts [len(tapInboxBodySections)][]byte
-			gzParts  [len(tapInboxBodySections)][]byte
-			errs     [len(tapInboxBodySections)]error
-			wg       sync.WaitGroup
-		)
-		renderSection := func(idx int) {
-			var buf bytes.Buffer
-			buf.Grow(16 * 1024)
-			if err := tapInboxBodyTmpl.ExecuteTemplate(&buf, tapInboxBodySections[idx], e.snap); err != nil {
-				errs[idx] = err
-				return
-			}
-			b := buf.Bytes()
-			rawParts[idx] = b
-			if wantGzip && len(b) > 0 {
-				gzParts[idx] = gzipBytesFast(b)
-			}
+	var (
+		rawParts [len(tapInboxBodySections)][]byte
+		errs     [len(tapInboxBodySections)]error
+		wg       sync.WaitGroup
+	)
+	renderSection := func(idx int) {
+		var buf bytes.Buffer
+		buf.Grow(16 * 1024)
+		if err := tapInboxBodyTmpl.ExecuteTemplate(&buf, tapInboxBodySections[idx], e.snap); err != nil {
+			errs[idx] = err
+			return
 		}
-		for i := 1; i < len(tapInboxBodySections); i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				renderSection(idx)
-			}(i)
+		rawParts[idx] = buf.Bytes()
+	}
+	for i := 1; i < len(tapInboxBodySections); i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			renderSection(idx)
+		}(i)
+	}
+	renderSection(0)
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
 		}
-		renderSection(0)
-		wg.Wait()
-		for _, err := range errs {
-			if err != nil {
-				return nil, err
-			}
-		}
-		totalRaw := 0
-		for _, p := range rawParts {
-			totalRaw += len(p)
-		}
-		raw = make([]byte, 0, totalRaw)
-		for _, p := range rawParts {
-			raw = append(raw, p...)
-		}
-		if wantGzip {
-			totalGz := 0
-			for _, p := range gzParts {
-				totalGz += len(p)
-			}
-			gz = make([]byte, 0, totalGz)
-			for _, p := range gzParts {
-				gz = append(gz, p...)
-			}
-		}
-	} else if wantGzip {
-		gz = gzipBytesFast(raw)
+	}
+	totalRaw := 0
+	for _, p := range rawParts {
+		totalRaw += len(p)
+	}
+	raw := make([]byte, 0, totalRaw)
+	for _, p := range rawParts {
+		raw = append(raw, p...)
 	}
 
 	e.wireMu.Lock()
@@ -800,32 +827,18 @@ func (e *cachedInboxBase) getOrBuildHTMLBody(wantGzip bool) ([]byte, error) {
 	} else {
 		raw = e.htmlBodyRaw
 	}
-	if wantGzip {
-		if e.htmlBodyGz == nil {
-			e.htmlBodyGz = gz
-		} else {
-			gz = e.htmlBodyGz
-		}
-	}
 	e.wireMu.Unlock()
 
-	if wantGzip {
-		return gz, nil
-	}
 	return raw, nil
 }
 
-func (e *cachedInboxBase) getCachedHTMLParts(selfHost, wantGzip bool) (hdr, body []byte, ok bool) {
+func (e *cachedInboxBase) getCachedHTMLParts(selfHost bool) (hdr, body []byte, ok bool) {
 	idx := 0
 	if selfHost {
 		idx = 1
 	}
 	e.wireMu.Lock()
-	if wantGzip {
-		hdr, body = e.htmlHeaderGz[idx], e.htmlBodyGz
-	} else {
-		hdr, body = e.htmlHeaderRaw[idx], e.htmlBodyRaw
-	}
+	hdr, body = e.htmlHeaderRaw[idx], e.htmlBodyRaw
 	e.wireMu.Unlock()
 	return hdr, body, hdr != nil && body != nil
 }
