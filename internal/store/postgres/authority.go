@@ -76,6 +76,10 @@ func WithFaultInjectionAdmin(pool *pgxpool.Pool) AuthorityOption {
 	return func(s *AuthorityStore) { s.faultAdmin = pool }
 }
 
+func authorityInstallationLockKey(installationID string) string {
+	return "quartermaster:wait_authority:" + installationID
+}
+
 // NewAuthorityStore binds an AuthorityStore to installationID on db, which must
 // be connected as qm_authority.
 func NewAuthorityStore(ctx context.Context, db *DB, installationID string, opts ...AuthorityOption) (*AuthorityStore, error) {
@@ -96,7 +100,7 @@ func NewAuthorityStore(ctx context.Context, db *DB, installationID string, opts 
 		db:             db,
 		pool:           db.Pool(),
 		installationID: installationID,
-		lockKey:        "quartermaster:wait_authority:" + installationID,
+		lockKey:        authorityInstallationLockKey(installationID),
 	}
 	for _, opt := range opts {
 		opt(s)
