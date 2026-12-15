@@ -500,7 +500,8 @@ func validateWebP(data []byte) (int, int, error) {
 	}
 	off := 12
 	width, height := 0, 0
-	foundImageChunk := false
+	hasVP8X := false
+	hasBitstream := false
 	for off < len(data) {
 		if len(data)-off < 8 {
 			return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "truncated WebP chunk header"}
@@ -524,44 +525,54 @@ func validateWebP(data []byte) (int, int, error) {
 			}
 			off++
 		}
-		if !foundImageChunk {
-			switch fourCC {
-			case "VP8 ":
-				if len(payload) < 10 {
-					return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "truncated WebP VP8 header"}
-				}
-				// Keyframe bit (bit 0 of frame tag) must be 0, followed by 0x9d 0x01 0x2a sync code.
-				if payload[0]&0x01 != 0 || payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a {
-					return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid WebP VP8 bitstream signature"}
-				}
+		switch fourCC {
+		case "VP8 ":
+			if len(payload) < 10 {
+				return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "truncated WebP VP8 header"}
+			}
+			// Keyframe bit (bit 0 of frame tag) must be 0, followed by 0x9d 0x01 0x2a sync code.
+			if payload[0]&0x01 != 0 || payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a {
+				return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid WebP VP8 bitstream signature"}
+			}
+			if !hasVP8X && !hasBitstream {
 				width = int(binary.LittleEndian.Uint16(payload[6:8]) & 0x3fff)
 				height = int(binary.LittleEndian.Uint16(payload[8:10]) & 0x3fff)
-				foundImageChunk = true
-			case "VP8L":
-				if len(payload) < 5 || payload[0] != 0x2f {
-					return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid WebP VP8L bitstream signature"}
-				}
+			}
+			hasBitstream = true
+		case "VP8L":
+			if len(payload) < 5 || payload[0] != 0x2f {
+				return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid WebP VP8L bitstream signature"}
+			}
+			if !hasVP8X && !hasBitstream {
 				bits := binary.LittleEndian.Uint32(payload[1:5])
 				width = int(bits&0x3fff) + 1
 				height = int((bits>>14)&0x3fff) + 1
-				foundImageChunk = true
-			case "VP8X":
-				if len(payload) < 10 {
-					return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "truncated WebP VP8X header"}
-				}
-				// Reserved bits in VP8X flags byte must be 0.
-				if payload[0]&0xc1 != 0 || payload[1] != 0 || payload[2] != 0 || payload[3] != 0 {
-					return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid WebP VP8X flags"}
-				}
-				wMinus1 := int(payload[4]) | int(payload[5])<<8 | int(payload[6])<<16
-				hMinus1 := int(payload[7]) | int(payload[8])<<8 | int(payload[9])<<16
-				width = wMinus1 + 1
-				height = hMinus1 + 1
-				foundImageChunk = true
 			}
+			hasBitstream = true
+		case "VP8X":
+			if hasVP8X || hasBitstream {
+				return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "unexpected WebP VP8X chunk"}
+			}
+			if len(payload) < 10 {
+				return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "truncated WebP VP8X header"}
+			}
+			// Reserved bits in VP8X flags byte must be 0.
+			if payload[0]&0xc1 != 0 || payload[1] != 0 || payload[2] != 0 || payload[3] != 0 {
+				return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid WebP VP8X flags"}
+			}
+			wMinus1 := int(payload[4]) | int(payload[5])<<8 | int(payload[6])<<16
+			hMinus1 := int(payload[7]) | int(payload[8])<<8 | int(payload[9])<<16
+			width = wMinus1 + 1
+			height = hMinus1 + 1
+			hasVP8X = true
+		case "ANMF":
+			if !hasVP8X || len(payload) < 16 {
+				return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid WebP ANMF frame chunk"}
+			}
+			hasBitstream = true
 		}
 	}
-	if !foundImageChunk {
+	if !hasBitstream {
 		return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "WebP container missing image chunk"}
 	}
 	if err := checkDeskImageDimensions(width, height); err != nil {

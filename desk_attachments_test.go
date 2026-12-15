@@ -93,8 +93,38 @@ func makeTestWebPVP8(w, h int) []byte {
 	return buf.Bytes()
 }
 
-// makeTestWebPVP8X builds a valid RIFF/WEBP VP8X extended header.
+// makeTestWebPVP8X builds a valid RIFF/WEBP VP8X extended header followed by a VP8L bitstream chunk.
 func makeTestWebPVP8X(w, h int) []byte {
+	vp8x := make([]byte, 10)
+	wM1 := w - 1
+	hM1 := h - 1
+	vp8x[4] = byte(wM1)
+	vp8x[5] = byte(wM1 >> 8)
+	vp8x[6] = byte(wM1 >> 16)
+	vp8x[7] = byte(hM1)
+	vp8x[8] = byte(hM1 >> 8)
+	vp8x[9] = byte(hM1 >> 16)
+
+	bits := uint32((min(w, 16384)-1)&0x3fff) | (uint32((min(h, 16384)-1)&0x3fff) << 14)
+	vp8l := make([]byte, 6)
+	vp8l[0] = 0x2f
+	binary.LittleEndian.PutUint32(vp8l[1:5], bits)
+
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(4+8+len(vp8x)+8+len(vp8l)))
+	buf.WriteString("WEBP")
+	buf.WriteString("VP8X")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(vp8x)))
+	buf.Write(vp8x)
+	buf.WriteString("VP8L")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(vp8l)))
+	buf.Write(vp8l)
+	return buf.Bytes()
+}
+
+// makeTestBareWebPVP8X builds an incomplete RIFF/WEBP container with only a VP8X header and no bitstream chunk.
+func makeTestBareWebPVP8X(w, h int) []byte {
 	payload := make([]byte, 10)
 	wM1 := w - 1
 	hM1 := h - 1
@@ -178,6 +208,7 @@ func TestDeskAttachmentValidation(t *testing.T) {
 		{"webp-trailing-polyglot", append(append([]byte(nil), webpL...), []byte(`<script>alert(1)</script>`)...), DeskDaemonCodeBadRequest},
 		{"png-corrupt-crc", corruptPNG, DeskDaemonCodeBadRequest},
 		{"webp-bomb-dims", makeTestWebPVP8X(deskAttachmentMaxDim+10, 100), DeskDaemonCodeBadRequest},
+		{"webp-vp8x-without-bitstream", makeTestBareWebPVP8X(64, 48), DeskDaemonCodeBadRequest},
 		{"oversized-5mib-plus-1", oversized, DeskDaemonCodePayloadTooLarge},
 	} {
 		t.Run("reject_"+tc.name, func(t *testing.T) {

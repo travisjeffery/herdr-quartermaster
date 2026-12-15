@@ -635,3 +635,389 @@ test('desk.js end-to-end integration: image-only send, retry dedupe, and SSE/sna
   assert.equal(sentLinks[0].getAttribute('target'), '_blank');
   assert.equal(sentLinks[0].getAttribute('rel'), 'noopener noreferrer');
 });
+
+test('in-flight upload locks chip remove/add/paste/drop, snapshots batch without skipping, and clearSubmitted clears only submitted batch', async () => {
+  const api = loadAttachmentsModule();
+  const doc = new MockDocument();
+  const formEl = doc.register(new MockEl('form', 'desk-composer', 'desk-composer'));
+  const previewEl = doc.register(new MockEl('div', 'desk-attachments-preview', 'composer-attachments hidden'));
+  const attachBtnEl = doc.register(new MockEl('button', 'desk-attach-btn'));
+  const fileInputEl = doc.register(new MockEl('input', 'desk-attach-input'));
+  const textInputEl = doc.register(new MockEl('textarea', 'desk-input'));
+  const mockURL = makeMockURL();
+  const notices = [];
+  const deferred = [];
+  const uploadedNames = [];
+
+  const ctrl = api.createAttachmentsController({
+    document: doc,
+    URL: mockURL,
+    FormData: MockFormData,
+    previewEl,
+    formEl,
+    fileInputEl,
+    attachBtnEl,
+    textInputEl,
+    fetch: (_url, init) => {
+      const fname = init.body?.entries?.[0]?.filename || 'img.png';
+      uploadedNames.push(fname);
+      return new Promise((resolve) => {
+        deferred.push({ resolve, fname });
+      });
+    },
+    onNotice: (msg, tone) => notices.push({ msg, tone }),
+  });
+
+  ctrl.addFiles([
+    makeMockFile('first.png', 'image/png', 1000),
+    makeMockFile('second.png', 'image/png', 2000),
+  ]);
+  assert.equal(ctrl.count(), 2);
+  const [firstItem, secondItem] = ctrl.getPending();
+
+  // Start uploadPending() and pause on first image upload.
+  const uploadPromise = ctrl.uploadPending();
+  await flushMicrotasks(2);
+  assert.equal(deferred.length, 1);
+  assert.equal(ctrl.isLocked(), true);
+  assert.equal(attachBtnEl.disabled, true);
+  assert.equal(fileInputEl.disabled, true);
+
+  // Every rendered chip remove button MUST be disabled while uploading.
+  const removeBtns = findAll(previewEl, (n) => n.tagName === 'BUTTON' && n.getAttribute('data-remove-attachment'));
+  assert.equal(removeBtns.length, 2);
+  assert.equal(removeBtns[0].disabled, true);
+  assert.equal(removeBtns[1].disabled, true);
+
+  // Attempting to remove chip #1, addFiles, paste, or drop while uploading must be refused without mutating pending.
+  removeBtns[0].click();
+  assert.equal(ctrl.remove(firstItem.localId), false);
+  assert.deepEqual(ctrl.addFiles([makeMockFile('third.png', 'image/png', 1500)]), { added: 0, rejected: [] });
+  let pastePrevented = false;
+  textInputEl.dispatchEvent({
+    type: 'paste',
+    preventDefault: () => {
+      pastePrevented = true;
+    },
+    clipboardData: {
+      items: [{ kind: 'file', getAsFile: () => makeMockFile('pasted3.png', 'image/png', 1200) }],
+      getData: () => '',
+    },
+  });
+  assert.equal(pastePrevented, true);
+  let dropPrevented = false;
+  formEl.dispatchEvent({
+    type: 'drop',
+    preventDefault: () => {
+      dropPrevented = true;
+    },
+    dataTransfer: {
+      files: [makeMockFile('dropped3.png', 'image/png', 1200)],
+    },
+  });
+  assert.equal(dropPrevented, true);
+  assert.equal(ctrl.count(), 2, 'pending batch must remain unchanged while upload is in flight');
+  assert.ok(notices.some((n) => n.tone === 'warn' && n.msg.includes('Wait for the current send')));
+
+  // Re-entrant uploadPending while already uploading is rejected.
+  const reentrant = await ctrl.uploadPending();
+  assert.equal(reentrant.ok, false);
+
+  // Complete first upload, verify second upload proceeds (never skipped!), then complete second upload.
+  deferred[0].resolve({
+    ok: true,
+    status: 201,
+    text: async () =>
+      JSON.stringify({
+        ok: true,
+        attachment: { id: 'att_11111111111111111111111111111111', mime_type: 'image/png', bytes: 1000, name: 'first.png' },
+      }),
+  });
+  await flushMicrotasks(2);
+  assert.equal(deferred.length, 2);
+  deferred[1].resolve({
+    ok: true,
+    status: 201,
+    text: async () =>
+      JSON.stringify({
+        ok: true,
+        attachment: { id: 'att_22222222222222222222222222222222', mime_type: 'image/png', bytes: 2000, name: 'second.png' },
+      }),
+  });
+
+  const upRes = await uploadPromise;
+  assert.equal(upRes.ok, true);
+  assert.deepEqual(uploadedNames, ['first.png', 'second.png']);
+  assert.deepEqual(upRes.ids, [
+    'att_11111111111111111111111111111111',
+    'att_22222222222222222222222222222222',
+  ]);
+  assert.deepEqual(upRes.localIds, [firstItem.localId, secondItem.localId]);
+  assert.equal(ctrl.isLocked(), false);
+  assert.equal(removeBtns[0].disabled, false);
+  assert.equal(removeBtns[1].disabled, false);
+
+  // clearSubmitted removes only the named localIds and revokes only their object URLs.
+  const dropped = ctrl.clearSubmitted([firstItem.localId]);
+  assert.equal(dropped, 1);
+  assert.equal(ctrl.count(), 1);
+  assert.equal(ctrl.getPending()[0].localId, secondItem.localId);
+  assert.equal(mockURL.live.size, 1);
+  assert.equal(mockURL.revoked.length, 1);
+});
+
+test('desk.js reload after failed text+image send does not enter false Retry ready or reuse attachment input_id, while text-only retry persists', async () => {
+  const storageMap = new Map();
+  const sharedLocalStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  };
+
+  const bootDeskInstance = async ({ failMessage = false, pauseMessage = false } = {}) => {
+    const doc = new MockDocument();
+    const panel = doc.register(new MockEl('div', 'desk-panel'));
+    const timeline = doc.register(new MockEl('div', 'desk-timeline'));
+    const form = doc.register(new MockEl('form', 'desk-composer', 'desk-composer'));
+    const preview = doc.register(new MockEl('div', 'desk-attachments-preview', 'composer-attachments hidden'));
+    const attachInput = doc.register(new MockEl('input', 'desk-attach-input'));
+    const attachBtn = doc.register(new MockEl('button', 'desk-attach-btn'));
+    const input = doc.register(new MockEl('textarea', 'desk-input'));
+    const sendBtn = doc.register(new MockEl('button', 'desk-send-btn'));
+    const statusText = doc.register(new MockEl('span', 'desk-composer-status'));
+    const draftMeta = doc.register(new MockEl('span', 'desk-draft-meta'));
+    const statusTag = doc.register(new MockEl('span', 'desk-status-tag'));
+    doc.register(new MockEl('div', 'desk-banners'));
+    doc.register(new MockEl('button', 'desk-jump-latest'));
+    panel.appendChild(timeline);
+    panel.appendChild(form);
+    form.appendChild(preview);
+    form.appendChild(attachInput);
+    form.appendChild(attachBtn);
+    form.appendChild(input);
+    form.appendChild(sendBtn);
+    form.appendChild(statusText);
+    form.appendChild(draftMeta);
+    const mockURL = makeMockURL();
+
+    const messageCalls = [];
+    let pendingMsgResolve = null;
+    const uploadedAtt = {
+      id: 'att_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      mime_type: 'image/png',
+      bytes: 1024,
+      width: 32,
+      height: 32,
+      name: 'bug.png',
+    };
+
+    const mockFetch = async (url, init = {}) => {
+      if (String(url).startsWith('/desk/snapshot')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          text: async () =>
+            JSON.stringify({
+              ok: true,
+              snapshot: {
+                v: 1,
+                stream_id: 'dstream-reload',
+                base_seq: 1,
+                last_seq: 0,
+                cursor: 'dstream-reload:0',
+                status: { alive: true, phase: 'idle', busy: false, session_id: 'sess-reload' },
+                events: [],
+                inputs: [],
+              },
+            }),
+        };
+      }
+      if (String(url).startsWith('/desk/events')) {
+        return {
+          ok: true,
+          status: 200,
+          body: { getReader: () => ({ read: () => new Promise(() => {}) }) },
+        };
+      }
+      if (url === '/desk/attachments' && init.method === 'POST') {
+        return {
+          ok: true,
+          status: 201,
+          text: async () => JSON.stringify({ ok: true, attachment: uploadedAtt }),
+        };
+      }
+      if (url === '/desk/messages' && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        messageCalls.push(body);
+        if (pauseMessage) {
+          return new Promise((resolve) => {
+            pendingMsgResolve = () =>
+              resolve({
+                ok: true,
+                status: 202,
+                text: async () =>
+                  JSON.stringify({
+                    ok: true,
+                    input: { input_id: body.input_id, text: body.text, attachments: body.attachment_ids ? [uploadedAtt] : [], state: 'admitted' },
+                  }),
+              });
+          });
+        }
+        if (failMessage) {
+          return {
+            ok: false,
+            status: 503,
+            text: async () => JSON.stringify({ ok: false, error: 'offline' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 202,
+          text: async () =>
+            JSON.stringify({
+              ok: true,
+              input: {
+                input_id: body.input_id,
+                text: body.text,
+                attachments: body.attachment_ids ? [uploadedAtt] : [],
+                state: 'admitted',
+              },
+            }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    };
+
+    const sandbox = {
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      AbortController,
+      TextDecoder,
+      FormData: MockFormData,
+      URL: mockURL,
+      fetch: mockFetch,
+      document: doc,
+      localStorage: sharedLocalStorage,
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      navigator: {},
+      location: { search: '', pathname: '/desk', hash: '' },
+      history: { replaceState() {} },
+      addEventListener() {},
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+
+    vm.runInNewContext(markdownSource, sandbox, { filename: 'markdown.js' });
+    vm.runInNewContext(attachmentsSource, sandbox, { filename: 'desk_attachments.js' });
+    vm.runInNewContext(deskSource, sandbox, { filename: 'desk.js' });
+    await flushMicrotasks();
+
+    return {
+      form,
+      preview,
+      attachBtn,
+      input,
+      sendBtn,
+      statusText,
+      draftMeta,
+      statusTag,
+      messageCalls,
+      resolvePausedMsg: () => pendingMsgResolve?.(),
+    };
+  };
+
+  // 1. Failed text+image send persists pendingSig (with attachment signature) in localStorage.
+  const first = await bootDeskInstance({ failMessage: true });
+  first.input.value = 'check this screenshot';
+  first.input.dispatchEvent({ type: 'input' });
+  first.input.dispatchEvent({
+    type: 'paste',
+    preventDefault() {},
+    clipboardData: {
+      items: [{ kind: 'file', getAsFile: () => makeMockFile('bug.png', 'image/png', 1024) }],
+      getData: () => '',
+    },
+  });
+  first.form.dispatchEvent({ type: 'submit', preventDefault() {} });
+  await flushMicrotasks();
+
+  assert.equal(first.messageCalls.length, 1);
+  const failedAttInputId = first.messageCalls[0].input_id;
+  assert.deepEqual(first.messageCalls[0].attachment_ids, ['att_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']);
+  const savedAfterFail = JSON.parse(sharedLocalStorage.getItem('qm_desk_draft_v1'));
+  assert.equal(savedAfterFail.pendingInputId, failedAttInputId);
+  assert.ok(savedAfterFail.pendingSig.includes('\u0000'), 'pendingSig must persist attachment signature in localStorage');
+
+  // 2. Reloading /desk loses in-memory images; UI must NOT enter Retry ready or reuse failedAttInputId!
+  const reloaded = await bootDeskInstance({ failMessage: false });
+  assert.equal(reloaded.input.value, 'check this screenshot');
+  assert.equal(reloaded.draftMeta.textContent, 'Draft saved locally');
+  assert.equal(reloaded.sendBtn.textContent, 'Send');
+
+  // Sending restored text-only draft allocates a brand-new input_id (no 409 conflict / no silent attachment drop under old ID).
+  reloaded.form.dispatchEvent({ type: 'submit', preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(reloaded.messageCalls.length, 1);
+  assert.notEqual(reloaded.messageCalls[0].input_id, failedAttInputId);
+  assert.equal(reloaded.messageCalls[0].attachment_ids, undefined);
+
+  // 3. Reloading after a failed TEXT-ONLY send STILL restores Retry ready & reuses input_id, and editing clears pendingSig.
+  const textFail = await bootDeskInstance({ failMessage: true });
+  textFail.input.value = 'plain text prompt';
+  textFail.input.dispatchEvent({ type: 'input' });
+  textFail.form.dispatchEvent({ type: 'submit', preventDefault() {} });
+  await flushMicrotasks();
+  const failedTextId = textFail.messageCalls[0].input_id;
+
+  const textReloaded = await bootDeskInstance({ failMessage: false });
+  assert.ok(textReloaded.draftMeta.textContent.startsWith('Retry ready'));
+  assert.equal(textReloaded.sendBtn.textContent, 'Retry send');
+
+  // Editing the text clears pendingInputId, pendingText, AND pendingSig in localStorage.
+  textReloaded.input.value = 'plain text prompt edited';
+  textReloaded.input.dispatchEvent({ type: 'input' });
+  const savedAfterEdit = JSON.parse(sharedLocalStorage.getItem('qm_desk_draft_v1'));
+  assert.equal(savedAfterEdit.pendingInputId, '');
+  assert.equal(savedAfterEdit.pendingText, '');
+  assert.equal(savedAfterEdit.pendingSig, '');
+  assert.equal(textReloaded.sendBtn.textContent, 'Send');
+
+  // 4. While /desk/messages POST is in flight, chip remove buttons stay disabled & paste is refused until response settles.
+  const inflight = await bootDeskInstance({ pauseMessage: true });
+  inflight.input.value = '';
+  inflight.input.dispatchEvent({ type: 'input' });
+  inflight.input.dispatchEvent({
+    type: 'paste',
+    preventDefault() {},
+    clipboardData: {
+      items: [{ kind: 'file', getAsFile: () => makeMockFile('bug.png', 'image/png', 1024) }],
+      getData: () => '',
+    },
+  });
+  inflight.form.dispatchEvent({ type: 'submit', preventDefault() {} });
+  await flushMicrotasks();
+
+  const inflightRemoveBtns = findAll(inflight.preview, (n) => n.tagName === 'BUTTON' && n.getAttribute('data-remove-attachment'));
+  assert.equal(inflightRemoveBtns.length, 1);
+  assert.equal(inflightRemoveBtns[0].disabled, true);
+  assert.equal(inflight.attachBtn.disabled, true);
+  inflight.input.dispatchEvent({
+    type: 'paste',
+    preventDefault() {},
+    clipboardData: {
+      items: [{ kind: 'file', getAsFile: () => makeMockFile('extra.png', 'image/png', 512) }],
+      getData: () => '',
+    },
+  });
+  assert.equal(findAll(inflight.preview, (n) => n.tagName === 'BUTTON' && n.getAttribute('data-remove-attachment')).length, 1);
+
+  inflight.resolvePausedMsg();
+  await flushMicrotasks();
+  assert.equal(inflight.preview.classList.contains('hidden'), true);
+  assert.equal(inflight.attachBtn.disabled, false);
+});

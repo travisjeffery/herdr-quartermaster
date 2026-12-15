@@ -974,7 +974,7 @@
   const loadDraftState = () => {
     const raw = storageGet(window.localStorage, DRAFT_KEY);
     if (!raw) {
-      return { text: '', pendingInputId: '', pendingText: '' };
+      return { text: '', pendingInputId: '', pendingText: '', pendingSig: '' };
     }
     try {
       const parsed = JSON.parse(raw);
@@ -982,9 +982,10 @@
         text: typeof parsed.text === 'string' ? parsed.text : '',
         pendingInputId: typeof parsed.pendingInputId === 'string' ? parsed.pendingInputId : '',
         pendingText: typeof parsed.pendingText === 'string' ? parsed.pendingText : '',
+        pendingSig: typeof parsed.pendingSig === 'string' ? parsed.pendingSig : '',
       };
     } catch {
-      return { text: '', pendingInputId: '', pendingText: '' };
+      return { text: '', pendingInputId: '', pendingText: '', pendingSig: '' };
     }
   };
 
@@ -1000,6 +1001,7 @@
         text: draft.text || '',
         pendingInputId: draft.pendingInputId || '',
         pendingText: draft.pendingText || '',
+        pendingSig: draft.pendingSig || '',
       }),
     );
   };
@@ -1810,12 +1812,20 @@
       return attSig ? `${text}\u0000${attSig}` : text;
     };
 
+    const storedPendingSignature = () => draft.pendingSig || draft.pendingText || '';
+
+    const clearPendingDraft = () => {
+      draft.pendingInputId = '';
+      draft.pendingText = '';
+      draft.pendingSig = '';
+    };
+
     const updateDraftMeta = () => {
       if (!dom.draftMeta) return;
       const curText = dom.input ? dom.input.value : '';
       const attCount = attachmentsCtrl?.count?.() || 0;
       const curSig = currentDraftSignature(curText);
-      const pendingSig = draft.pendingSig || draft.pendingText || '';
+      const pendingSig = storedPendingSignature();
       const retryReady = Boolean(draft.pendingInputId && pendingSig && curSig === pendingSig);
       if (retryReady) {
         dom.draftMeta.textContent = `Retry ready (${shortId(draft.pendingInputId)})`;
@@ -1907,7 +1917,7 @@
         !state.sending &&
         (Boolean(dom.input?.value.trim()) || hasPendingAtt);
       if (dom.sendBtn) dom.sendBtn.disabled = !canSend;
-      attachmentsCtrl?.setEnabled?.(state.alive && !state.revoked && !state.sending);
+      attachmentsCtrl?.setEnabled?.(!state.revoked && !state.sending);
 
       const canRotate =
         state.alive && !state.revoked && !state.busy && !state.rotating && state.phase !== 'rotating';
@@ -1970,8 +1980,7 @@
           keybindEngine?.onExternalInput(nextBuf, prevBuf);
           lastKnownInputBuf = nextBuf;
           draft.text = rec.text;
-          draft.pendingInputId = '';
-          draft.pendingText = '';
+          clearPendingDraft();
           saveDraftState(draft);
           syncControls();
           dom.input.focus();
@@ -2815,9 +2824,8 @@
       if (res.changed) {
         dom.input.value = res.value;
         draft.text = res.value;
-        if (draft.pendingInputId && res.value !== draft.pendingText) {
-          draft.pendingInputId = '';
-          draft.pendingText = '';
+        if (draft.pendingInputId && currentDraftSignature(res.value) !== storedPendingSignature()) {
+          clearPendingDraft();
         }
         saveDraftState(draft);
       }
@@ -5526,7 +5534,7 @@
       }
 
       const curSig = currentDraftSignature(text);
-      const prevSig = draft.pendingSig || draft.pendingText || '';
+      const prevSig = storedPendingSignature();
       let inputId;
       if (draft.pendingInputId && prevSig === curSig) {
         inputId = draft.pendingInputId;
@@ -5548,6 +5556,7 @@
       syncControls();
 
       let attachmentIds = [];
+      let submittedLocalIds = [];
       if (hasAttachments && attachmentsCtrl) {
         const up = await attachmentsCtrl.uploadPending();
         if (!up.ok) {
@@ -5561,6 +5570,7 @@
           return;
         }
         attachmentIds = up.ids;
+        submittedLocalIds = Array.isArray(up.localIds) ? up.localIds : [];
         draft.pendingSig = currentDraftSignature(text);
         saveDraftState(draft);
       }
@@ -5597,9 +5607,7 @@
           return;
         }
         if (res.status === 409) {
-          draft.pendingInputId = '';
-          draft.pendingText = '';
-          draft.pendingSig = '';
+          clearPendingDraft();
           saveDraftState(draft);
           const conflictMsg =
             res.body?.error || 'Input ID conflict — click Send again to submit with a new ID.';
@@ -5614,10 +5622,10 @@
           return;
         }
 
-        draft.pendingInputId = '';
-        draft.pendingText = '';
-        draft.pendingSig = '';
-        attachmentsCtrl?.clear?.();
+        clearPendingDraft();
+        if (submittedLocalIds.length > 0) {
+          attachmentsCtrl?.clearSubmitted?.(submittedLocalIds);
+        }
         if (dom.input.value === text) {
           dom.input.value = '';
           draft.text = '';
@@ -5883,11 +5891,9 @@
         fetch: (...args) => fetch(...args),
         onChange: () => {
           const curSig = currentDraftSignature(dom.input ? dom.input.value : '');
-          const prevSig = draft.pendingSig || draft.pendingText || '';
+          const prevSig = storedPendingSignature();
           if (draft.pendingInputId && curSig !== prevSig) {
-            draft.pendingInputId = '';
-            draft.pendingText = '';
-            draft.pendingSig = '';
+            clearPendingDraft();
             saveDraftState(draft);
           }
           syncControls();
@@ -6004,10 +6010,8 @@
       }
       if (changed) {
         draft.text = dom.input.value;
-        if (draft.pendingInputId && currentDraftSignature(dom.input.value) !== (draft.pendingSig || draft.pendingText)) {
-          draft.pendingInputId = '';
-          draft.pendingText = '';
-          draft.pendingSig = '';
+        if (draft.pendingInputId && currentDraftSignature(dom.input.value) !== storedPendingSignature()) {
+          clearPendingDraft();
         }
         saveDraftState(draft);
         syncControls();
@@ -6047,9 +6051,8 @@
         keybindEngine?.onExternalInput(nextBuf, lastKnownInputBuf);
         lastKnownInputBuf = nextBuf;
         draft.text = dom.input.value;
-        if (draft.pendingInputId && dom.input.value !== draft.pendingText) {
-          draft.pendingInputId = '';
-          draft.pendingText = '';
+        if (draft.pendingInputId && currentDraftSignature(dom.input.value) !== storedPendingSignature()) {
+          clearPendingDraft();
         }
         saveDraftState(draft);
         syncControls();

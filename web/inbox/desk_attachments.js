@@ -293,9 +293,14 @@
     const onUnauthorized = typeof opts.onUnauthorized === 'function' ? opts.onUnauthorized : () => {};
 
     let pending = [];
+    let removeButtons = [];
     let localSeq = 0;
+    const instanceToken = Math.random().toString(36).slice(2, 10) || 'att';
     let dragDepth = 0;
     let enabled = true;
+    let uploading = false;
+
+    const isLocked = () => !enabled || uploading;
 
     const revokeItemUrl = (item) => {
       if (item && item.objectUrl && urlApi && typeof urlApi.revokeObjectURL === 'function') {
@@ -309,9 +314,10 @@
     };
 
     const syncButtonState = () => {
+      const locked = isLocked();
       const full = pending.length >= MAX_IMAGES_PER_MESSAGE;
       if (attachBtnEl) {
-        attachBtnEl.disabled = !enabled || full;
+        attachBtnEl.disabled = locked || full;
         attachBtnEl.setAttribute(
           'aria-label',
           pending.length > 0
@@ -320,13 +326,21 @@
         );
       }
       if (fileInputEl) {
-        fileInputEl.disabled = !enabled || full;
+        fileInputEl.disabled = locked || full;
+      }
+      for (const btn of removeButtons) {
+        btn.disabled = locked;
+      }
+      if (locked) {
+        dragDepth = 0;
+        formEl?.classList?.remove('drag-over');
       }
     };
 
     const renderPreviewStrip = () => {
       if (!previewEl || !doc) return;
       clearNodeChildren(previewEl);
+      removeButtons = [];
       if (pending.length === 0) {
         previewEl.classList?.add('hidden');
         syncButtonState();
@@ -334,6 +348,7 @@
       }
       previewEl.classList?.remove('hidden');
 
+      const locked = isLocked();
       for (const item of pending) {
         const chip = makeEl(doc, 'div', 'composer-attach-chip');
         chip.setAttribute('data-local-attachment', item.localId);
@@ -352,12 +367,14 @@
 
         const removeBtn = makeEl(doc, 'button', 'composer-attach-remove', '×');
         removeBtn.type = 'button';
+        removeBtn.disabled = locked;
         removeBtn.setAttribute('data-remove-attachment', item.localId);
         removeBtn.setAttribute('aria-label', `Remove ${item.name}`);
         removeBtn.setAttribute('title', `Remove ${item.name}`);
         removeBtn.addEventListener('click', () => {
           remove(item.localId);
         });
+        removeButtons.push(removeBtn);
         chip.appendChild(removeBtn);
 
         previewEl.appendChild(chip);
@@ -366,6 +383,7 @@
     };
 
     const addFiles = (fileList) => {
+      if (isLocked()) return { added: 0, rejected: [] };
       const files = [];
       if (fileList && typeof fileList.length === 'number') {
         for (let i = 0; i < fileList.length; i += 1) {
@@ -397,7 +415,7 @@
         }
         localSeq += 1;
         pending.push({
-          localId: `local-att-${localSeq}`,
+          localId: `local-att-${instanceToken}-${localSeq}`,
           file,
           name: check.name,
           mimeType: check.mimeType,
@@ -419,6 +437,7 @@
     };
 
     const remove = (localId) => {
+      if (isLocked()) return false;
       const idx = pending.findIndex((item) => item.localId === localId);
       if (idx === -1) return false;
       const [removed] = pending.splice(idx, 1);
@@ -426,6 +445,26 @@
       renderPreviewStrip();
       onChange();
       return true;
+    };
+
+    const clearSubmitted = (localIds) => {
+      if (!Array.isArray(localIds) || localIds.length === 0 || pending.length === 0) return 0;
+      const drop = new Set(localIds);
+      const next = [];
+      let removedCount = 0;
+      for (const item of pending) {
+        if (drop.has(item.localId)) {
+          revokeItemUrl(item);
+          removedCount += 1;
+        } else {
+          next.push(item);
+        }
+      }
+      if (removedCount === 0) return 0;
+      pending = next;
+      renderPreviewStrip();
+      onChange();
+      return removedCount;
     };
 
     const clear = () => {
@@ -439,6 +478,7 @@
     const destroy = () => {
       for (const item of pending) revokeItemUrl(item);
       pending = [];
+      removeButtons = [];
       dragDepth = 0;
       formEl?.classList?.remove('drag-over');
     };
@@ -454,91 +494,103 @@
         .join('|');
 
     const uploadPending = async () => {
-      if (pending.length === 0) return { ok: true, ids: [], refs: [] };
+      if (uploading) {
+        return { ok: false, status: 0, error: 'Image upload already in progress.' };
+      }
+      if (pending.length === 0) return { ok: true, ids: [], refs: [], localIds: [] };
       if (!fetchFn) {
         return { ok: false, status: 0, error: 'Upload transport unavailable.' };
       }
 
+      const batch = pending.slice();
+      const localIds = batch.map((item) => item.localId);
       const refs = [];
       const ids = [];
 
-      for (const item of pending) {
-        if (item.uploadedRef && isSafeAttachmentId(item.uploadedRef.id)) {
-          refs.push(item.uploadedRef);
-          ids.push(item.uploadedRef.id);
-          continue;
-        }
-        let body;
-        const headers = { Accept: 'application/json' };
-        if (FormDataCtor) {
-          const fd = new FormDataCtor();
-          fd.append('file', item.file, item.name);
-          body = fd;
-        } else {
-          body = item.file;
-          headers['Content-Type'] = item.mimeType || 'application/octet-stream';
-          headers['X-Attachment-Name'] = item.name;
+      uploading = true;
+      syncButtonState();
+      try {
+        for (const item of batch) {
+          if (item.uploadedRef && isSafeAttachmentId(item.uploadedRef.id)) {
+            refs.push(item.uploadedRef);
+            ids.push(item.uploadedRef.id);
+            continue;
+          }
+          let body;
+          const headers = { Accept: 'application/json' };
+          if (FormDataCtor) {
+            const fd = new FormDataCtor();
+            fd.append('file', item.file, item.name);
+            body = fd;
+          } else {
+            body = item.file;
+            headers['Content-Type'] = item.mimeType || 'application/octet-stream';
+            headers['X-Attachment-Name'] = item.name;
+          }
+
+          let resp;
+          try {
+            resp = await fetchFn('/desk/attachments', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers,
+              body,
+            });
+          } catch {
+            return {
+              ok: false,
+              status: 0,
+              error: 'Network error uploading image — draft & attachments preserved for retry.',
+            };
+          }
+
+          let parsed = null;
+          try {
+            const txt = await resp.text();
+            parsed = txt ? JSON.parse(txt) : null;
+          } catch {
+            parsed = null;
+          }
+
+          if (resp.status === 401) {
+            onUnauthorized();
+            return {
+              ok: false,
+              status: 401,
+              error: 'Session locked (401) — reload to unlock with passkey. Draft preserved.',
+            };
+          }
+          if (resp.status === 403) {
+            return {
+              ok: false,
+              status: 403,
+              error: 'Image upload refused (403 same-origin or device check). Draft preserved.',
+            };
+          }
+          if (resp.status === 413) {
+            return {
+              ok: false,
+              status: 413,
+              error: parsed?.error || `${item.name} exceeds 5 MiB upload limit.`,
+            };
+          }
+          if (!resp.ok || !parsed?.attachment || !isSafeAttachmentId(parsed.attachment.id)) {
+            return {
+              ok: false,
+              status: resp.status,
+              error: parsed?.error || `Image upload failed (HTTP ${resp.status}).`,
+            };
+          }
+          item.uploadedRef = parsed.attachment;
+          refs.push(parsed.attachment);
+          ids.push(parsed.attachment.id);
         }
 
-        let resp;
-        try {
-          resp = await fetchFn('/desk/attachments', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers,
-            body,
-          });
-        } catch {
-          return {
-            ok: false,
-            status: 0,
-            error: 'Network error uploading image — draft & attachments preserved for retry.',
-          };
-        }
-
-        let parsed = null;
-        try {
-          const txt = await resp.text();
-          parsed = txt ? JSON.parse(txt) : null;
-        } catch {
-          parsed = null;
-        }
-
-        if (resp.status === 401) {
-          onUnauthorized();
-          return {
-            ok: false,
-            status: 401,
-            error: 'Session locked (401) — reload to unlock with passkey. Draft preserved.',
-          };
-        }
-        if (resp.status === 403) {
-          return {
-            ok: false,
-            status: 403,
-            error: 'Image upload refused (403 same-origin or device check). Draft preserved.',
-          };
-        }
-        if (resp.status === 413) {
-          return {
-            ok: false,
-            status: 413,
-            error: parsed?.error || `${item.name} exceeds 5 MiB upload limit.`,
-          };
-        }
-        if (!resp.ok || !parsed?.attachment || !isSafeAttachmentId(parsed.attachment.id)) {
-          return {
-            ok: false,
-            status: resp.status,
-            error: parsed?.error || `Image upload failed (HTTP ${resp.status}).`,
-          };
-        }
-        item.uploadedRef = parsed.attachment;
-        refs.push(parsed.attachment);
-        ids.push(parsed.attachment.id);
+        return { ok: true, ids, refs, localIds };
+      } finally {
+        uploading = false;
+        syncButtonState();
       }
-
-      return { ok: true, ids, refs };
     };
 
     const handlePasteEvent = (ev) => {
@@ -557,6 +609,10 @@
       if (!plainText.trim() && typeof ev.preventDefault === 'function') {
         ev.preventDefault();
       }
+      if (isLocked()) {
+        onNotice('Wait for the current send to finish before modifying attachments.', 'warn');
+        return true;
+      }
       addFiles(files);
       return true;
     };
@@ -564,6 +620,11 @@
     const handleDragEnter = (ev) => {
       if (!dataTransferHasFiles(ev?.dataTransfer)) return;
       ev.preventDefault?.();
+      if (isLocked()) {
+        dragDepth = 0;
+        formEl?.classList?.remove('drag-over');
+        return;
+      }
       dragDepth += 1;
       formEl?.classList?.add('drag-over');
     };
@@ -571,6 +632,17 @@
     const handleDragOver = (ev) => {
       if (!dataTransferHasFiles(ev?.dataTransfer)) return;
       ev.preventDefault?.();
+      if (isLocked()) {
+        if (ev.dataTransfer) {
+          try {
+            ev.dataTransfer.dropEffect = 'none';
+          } catch {
+            // Ignore readonly dropEffect on synthetic events.
+          }
+        }
+        formEl?.classList?.remove('drag-over');
+        return;
+      }
       if (ev.dataTransfer) {
         try {
           ev.dataTransfer.dropEffect = 'copy';
@@ -600,19 +672,23 @@
       const files = extractFilesFromDataTransfer(ev.dataTransfer);
       if (files.length === 0) return false;
       ev.preventDefault?.();
+      if (isLocked()) {
+        onNotice('Wait for the current send to finish before modifying attachments.', 'warn');
+        return false;
+      }
       addFiles(files);
       return true;
     };
 
     if (attachBtnEl && fileInputEl) {
       attachBtnEl.addEventListener('click', () => {
-        if (!enabled || pending.length >= MAX_IMAGES_PER_MESSAGE) return;
+        if (isLocked() || pending.length >= MAX_IMAGES_PER_MESSAGE) return;
         fileInputEl.click?.();
       });
     }
     if (fileInputEl) {
       fileInputEl.addEventListener('change', () => {
-        if (fileInputEl.files && fileInputEl.files.length > 0) {
+        if (!isLocked() && fileInputEl.files && fileInputEl.files.length > 0) {
           addFiles(fileInputEl.files);
         }
         try {
@@ -638,8 +714,10 @@
       addFiles,
       remove,
       clear,
+      clearSubmitted,
       destroy,
       setEnabled,
+      isLocked,
       hasPending: () => pending.length > 0,
       count: () => pending.length,
       getPending: () =>
