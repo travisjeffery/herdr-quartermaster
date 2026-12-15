@@ -1229,10 +1229,23 @@ func mapsKeys[M ~map[string]V, V any](m M) func(func(string) bool) {
 	}
 }
 
+var legacyAutoresearchArtifactSegments = map[string]bool{
+	"autoresearch.jsonl":       true,
+	"autoresearch.md":          true,
+	"autoresearch.sh":          true,
+	"autoresearch.checks.sh":   true,
+	"autoresearch.ideas.md":    true,
+	"autoresearch.config.json": true,
+	"autoresearch.prompt.md":   true,
+	"autoresearch.log":         true,
+	"autoresearch.lock":        true,
+	"autoresearch.hooks":       true,
+}
+
 // isAutoresearchArtifactPath reports whether rel refers to any .auto/ session
-// file or legacy flat autoresearch.* session artifact.
+// file or legacy flat pi-autoresearch campaign artifact.
 func isAutoresearchArtifactPath(rel string) bool {
-	s := filepath.ToSlash(strings.TrimSpace(rel))
+	s := strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(rel)), "\\", "/")
 	for strings.HasPrefix(s, "./") {
 		s = strings.TrimPrefix(s, "./")
 	}
@@ -1241,10 +1254,10 @@ func isAutoresearchArtifactPath(rel string) bool {
 		return false
 	}
 	for _, seg := range strings.Split(s, "/") {
-		if seg == "" {
+		if seg == "" || seg == "." {
 			continue
 		}
-		if seg == ".auto" || strings.HasPrefix(seg, "autoresearch.") {
+		if seg == ".auto" || legacyAutoresearchArtifactSegments[seg] {
 			return true
 		}
 	}
@@ -1278,7 +1291,35 @@ func checkAutoresearchCleanDir(dir, baseBranch string) ([]string, error) {
 	return checkAutoresearchCleanRef(dir, baseBranch, "HEAD", true)
 }
 
+func gitNullPathList(dir string, args ...string) ([]string, bool) {
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+	if err != nil {
+		return nil, false
+	}
+	return parseGitNullPaths(out), true
+}
+
+func gitTrackedPathSet(dir, ref string) map[string]bool {
+	paths, ok := gitNullPathList(dir, "ls-tree", "-r", "--full-tree", "--name-only", "-z", ref)
+	if !ok {
+		return nil
+	}
+	set := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		set[p] = true
+	}
+	return set
+}
+
 func checkAutoresearchCleanRef(dir, baseBranch, headRef string, includeStaged bool) ([]string, error) {
+	return checkAutoresearchCleanRefWithBase(dir, baseBranch, headRef, includeStaged, true)
+}
+
+func checkAutoresearchCleanTree(dir, headRef string) ([]string, error) {
+	return checkAutoresearchCleanRefWithBase(dir, "", headRef, false, false)
+}
+
+func checkAutoresearchCleanRefWithBase(dir, baseBranch, headRef string, includeStaged, useBaseRef bool) ([]string, error) {
 	dir = strings.TrimSpace(expandHome(dir))
 	if dir == "" {
 		return nil, fmt.Errorf("%w: empty git directory for clean-diff check", errAutoresearch)
@@ -1289,20 +1330,28 @@ func checkAutoresearchCleanRef(dir, baseBranch, headRef string, includeStaged bo
 	var all []string
 	checkedAny := false
 
-	if baseRef := resolveGitBaseRef(dir, baseBranch); baseRef != "" {
-		if out, err := exec.Command("git", "-C", dir, "diff", "--no-renames", "--name-only", "-z", baseRef+"..."+headRef).Output(); err == nil {
-			checkedAny = true
-			all = append(all, parseGitNullPaths(out)...)
+	var baseTracked map[string]bool
+	if useBaseRef {
+		if baseRef := resolveGitBaseRef(dir, baseBranch); baseRef != "" {
+			if paths, ok := gitNullPathList(dir, "diff", "--no-renames", "--name-only", "-z", baseRef+"..."+headRef); ok {
+				checkedAny = true
+				all = append(all, paths...)
+				baseTracked = gitTrackedPathSet(dir, baseRef)
+			}
 		}
 	}
-	if out, err := exec.Command("git", "-C", dir, "ls-tree", "-r", "--name-only", "-z", headRef).Output(); err == nil {
+	if paths, ok := gitNullPathList(dir, "ls-tree", "-r", "--full-tree", "--name-only", "-z", headRef); ok {
 		checkedAny = true
-		all = append(all, parseGitNullPaths(out)...)
+		for _, p := range paths {
+			if !baseTracked[p] {
+				all = append(all, p)
+			}
+		}
 	}
 	if includeStaged {
-		if out, err := exec.Command("git", "-C", dir, "diff", "--cached", "--no-renames", "--name-only", "-z").Output(); err == nil {
+		if paths, ok := gitNullPathList(dir, "diff", "--cached", "--no-renames", "--name-only", "-z"); ok {
 			checkedAny = true
-			all = append(all, parseGitNullPaths(out)...)
+			all = append(all, paths...)
 		}
 	}
 	if !checkedAny {
@@ -1364,9 +1413,9 @@ func checkBeadAutoresearchClean(cfg Config, b Bead) error {
 		}
 	}
 	// If the worktree/branch was already merged and deleted, check the repo's
-	// base branch HEAD so an accidental merge of .auto/ still fails closed.
+	// base branch HEAD directly so an accidental merge of .auto/ still fails closed.
 	if gitRefExists(repo, "HEAD") {
-		_, cerr := checkAutoresearchCleanRef(repo, baseBranch, "HEAD", false)
+		_, cerr := checkAutoresearchCleanTree(repo, "HEAD")
 		return cerr
 	}
 	return fmt.Errorf("%w: cannot verify clean finalized diff for %s in %s", errAutoresearch, b.ID, repo)

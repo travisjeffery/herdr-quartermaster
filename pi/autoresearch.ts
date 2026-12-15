@@ -287,12 +287,25 @@ function isImmutableHarnessRel(relPath: string): boolean {
   return immutableHarnessPrefixes.some((prefix) => rel.startsWith(prefix));
 }
 
+const legacyAutoresearchArtifactSegments = new Set([
+  "autoresearch.jsonl",
+  "autoresearch.md",
+  "autoresearch.sh",
+  "autoresearch.checks.sh",
+  "autoresearch.ideas.md",
+  "autoresearch.config.json",
+  "autoresearch.prompt.md",
+  "autoresearch.log",
+  "autoresearch.lock",
+  "autoresearch.hooks",
+]);
+
 export function isAutoresearchArtifactPath(relPath: string): boolean {
-  const rel = toPosixRel(relPath).replace(/^\/+/, "");
+  const rel = toPosixRel(relPath.trim()).replace(/^\/+/, "");
   if (!rel) return false;
-  const segs = rel.split("/").filter((s) => s !== "");
+  const segs = rel.split("/").filter((s) => s !== "" && s !== ".");
   for (const seg of segs) {
-    if (seg === ".auto" || seg.startsWith("autoresearch.")) {
+    if (seg === ".auto" || legacyAutoresearchArtifactSegments.has(seg)) {
       return true;
     }
   }
@@ -783,7 +796,11 @@ const prCreateOrPushRE =
   /(?:^|[;&|(\s])(?:gh(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+pr(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+create|git(?:\s+(?:--no-pager|(?:-[Cc]|--git-dir|--work-tree)(?:=|\s+)[^\s]+))*\s+push)(?:\s|$)/;
 
 function gitNullPaths(cwd: string, args: string[]): { ok: boolean; paths: string[] } {
-  const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 10000 });
+  const r = spawnSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    timeout: 10000,
+    maxBuffer: 64 * 1024 * 1024,
+  });
   if (r.error || r.status !== 0) return { ok: false, paths: [] };
   const raw = r.stdout || "";
   const paths = raw
@@ -793,15 +810,29 @@ function gitNullPaths(cwd: string, args: string[]): { ok: boolean; paths: string
   return { ok: true, paths };
 }
 
+function gitRefExists(cwd: string, ref: string): boolean {
+  const r = spawnSync("git", ["-C", cwd, "rev-parse", "--verify", "--quiet", ref + "^{commit}"], {
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  return !r.error && r.status === 0;
+}
+
 function resolveBaseRef(cwd: string, baseBranch?: string): string {
   const base = (baseBranch || "main").trim() || "main";
-  for (const ref of [base, "origin/" + base, "origin/HEAD"]) {
-    const r = spawnSync("git", ["-C", cwd, "rev-parse", "--verify", "--quiet", ref + "^{commit}"], {
+  const remoteRef = "origin/" + base;
+  const hasRemote = gitRefExists(cwd, remoteRef);
+  const hasLocal = gitRefExists(cwd, base);
+  if (hasRemote && hasLocal) {
+    const r = spawnSync("git", ["-C", cwd, "merge-base", "--is-ancestor", remoteRef, base], {
       encoding: "utf8",
       timeout: 5000,
     });
-    if (!r.error && r.status === 0) return ref;
+    return !r.error && r.status === 0 ? base : remoteRef;
   }
+  if (hasRemote) return remoteRef;
+  if (hasLocal) return base;
+  if (gitRefExists(cwd, "origin/HEAD")) return "origin/HEAD";
   return "";
 }
 
@@ -809,6 +840,7 @@ export function findAutoresearchGitArtifacts(cwd: string, baseBranch?: string): 
   const found = new Set<string>();
   const baseRef = resolveBaseRef(cwd, baseBranch);
   let checkedAny = false;
+  let baseTracked: Set<string> | undefined;
   if (baseRef) {
     const diff = gitNullPaths(cwd, ["diff", "--no-renames", "--name-only", "-z", baseRef + "...HEAD"]);
     if (diff.ok) {
@@ -816,12 +848,17 @@ export function findAutoresearchGitArtifacts(cwd: string, baseBranch?: string): 
       for (const p of diff.paths) {
         if (isAutoresearchArtifactPath(p)) found.add(p);
       }
+      const baseTree = gitNullPaths(cwd, ["ls-tree", "-r", "--full-tree", "--name-only", "-z", baseRef]);
+      if (baseTree.ok) {
+        baseTracked = new Set(baseTree.paths);
+      }
     }
   }
-  const tree = gitNullPaths(cwd, ["ls-tree", "-r", "--name-only", "-z", "HEAD"]);
+  const tree = gitNullPaths(cwd, ["ls-tree", "-r", "--full-tree", "--name-only", "-z", "HEAD"]);
   if (tree.ok) {
     checkedAny = true;
     for (const p of tree.paths) {
+      if (baseTracked?.has(p)) continue;
       if (isAutoresearchArtifactPath(p)) found.add(p);
     }
   }

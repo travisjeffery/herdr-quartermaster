@@ -455,3 +455,190 @@ test("multi-file extension guard blocks sibling edits and fails closed on siblin
     fx.cleanup();
   }
 });
+
+test("isAutoresearchArtifactPath allows repo source files while blocking .auto and legacy campaign artifacts", async () => {
+  const { isAutoresearchArtifactPath } = await import(path.join(repoRoot, "pi", "autoresearch.ts"));
+
+  const allowed = [
+    "",
+    "   ",
+    ".",
+    "./",
+    "/",
+    "autoresearch.go",
+    "autoresearch_test.go",
+    "pi/autoresearch.ts",
+    "pi/autoresearch-after.sh",
+    "testdata/pi-autoresearch.test.mjs",
+    "src/autoresearch.go",
+    "autoresearch.ts",
+    "autoresearch.js",
+    "autoresearch.py",
+    "autoresearch.rs",
+    "autoresearch.test.ts",
+    "docs/autoresearch-guide.md",
+    "not-autoresearch.md",
+  ];
+  for (const p of allowed) {
+    assert.equal(isAutoresearchArtifactPath(p), false, `expected ${JSON.stringify(p)} to be allowed`);
+  }
+
+  const blocked = [
+    ".auto",
+    ".auto/log.jsonl",
+    ".auto/measure.sh",
+    "./.auto/config.json",
+    "/.auto/checks.sh",
+    "/./.auto/ideas.md",
+    "sub/.auto/config.json",
+    ".\\.auto\\measure.sh",
+    "autoresearch.jsonl",
+    "sub/autoresearch.jsonl",
+    "autoresearch.md",
+    "docs/autoresearch.md",
+    "autoresearch.sh",
+    "sub/autoresearch.sh",
+    "autoresearch.checks.sh",
+    "autoresearch.ideas.md",
+    "autoresearch.config.json",
+    "autoresearch.prompt.md",
+    "autoresearch.log",
+    "autoresearch.lock",
+    "autoresearch.hooks",
+    "autoresearch.hooks/after.sh",
+    "sub/autoresearch.hooks/before.sh",
+  ];
+  for (const p of blocked) {
+    assert.equal(isAutoresearchArtifactPath(p), true, `expected ${JSON.stringify(p)} to be flagged as an artifact`);
+  }
+});
+
+test("findAutoresearchGitArtifacts and guardAutoresearchBash allow repo source files and untouched baseRef files while blocking real artifacts", async () => {
+  const { findAutoresearchGitArtifacts, guardAutoresearchBash } = await import(
+    path.join(repoRoot, "pi", "autoresearch.ts")
+  );
+  const fx = makeFixture();
+  try {
+    const git = (cwd, ...args) => {
+      const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+      assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+    };
+    const writeFile = (cwd, rel, body) => {
+      const full = path.join(cwd, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, body);
+    };
+
+    // Remove .auto from fixture workdir before initializing git so main stays clean.
+    rmSync(path.join(fx.workdir, ".auto"), { recursive: true, force: true });
+    git(fx.workdir, "init", "-b", "main");
+    git(fx.workdir, "config", "user.email", "test@example.com");
+    git(fx.workdir, "config", "user.name", "Test");
+
+    writeFile(fx.workdir, "autoresearch.go", "package main\n");
+    writeFile(fx.workdir, "autoresearch_test.go", "package main\n");
+    writeFile(fx.workdir, "pi/autoresearch.ts", "export const ok = true;\n");
+    writeFile(fx.workdir, "docs/autoresearch.md", "# pre-existing tracked docs\n");
+    git(fx.workdir, "add", ".");
+    git(fx.workdir, "commit", "-m", "initial");
+
+    git(fx.workdir, "checkout", "-b", "feature/clean");
+    writeFile(fx.workdir, "autoresearch.go", "package main\n// updated\n");
+    writeFile(fx.workdir, "pi/autoresearch.ts", "export const ok = 2;\n");
+    git(fx.workdir, "add", "autoresearch.go", "pi/autoresearch.ts");
+    git(fx.workdir, "commit", "-m", "update source files");
+
+    const env = {
+      QUARTERMASTER_ROLE: "autoresearch",
+      QUARTERMASTER_AUTORESEARCH_MANIFEST: fx.manifestPath,
+    };
+
+    // Pre-existing + modified repo source files and untouched baseRef tracked files pass.
+    assert.deepEqual(findAutoresearchGitArtifacts(fx.workdir, "main"), { artifacts: [] });
+    assert.equal(guardAutoresearchBash("gh pr create --title ok --body clean", fx.workdir, env), undefined);
+    assert.equal(guardAutoresearchBash("git push -u origin feature/clean", fx.workdir, env), undefined);
+
+    // Modifying a pre-existing tracked artifact in index or commit fails closed.
+    writeFile(fx.workdir, "docs/autoresearch.md", "# modified\n");
+    git(fx.workdir, "add", "docs/autoresearch.md");
+    assert.deepEqual(findAutoresearchGitArtifacts(fx.workdir, "main"), { artifacts: ["docs/autoresearch.md"] });
+    const stagedPreexistingBlock = guardAutoresearchBash("git push -u origin feature/clean", fx.workdir, env);
+    assert.equal(stagedPreexistingBlock?.block, true);
+    assert.match(stagedPreexistingBlock.reason, /docs\/autoresearch\.md/);
+
+    git(fx.workdir, "commit", "-m", "modify pre-existing artifact");
+    assert.deepEqual(findAutoresearchGitArtifacts(fx.workdir, "main"), { artifacts: ["docs/autoresearch.md"] });
+    const committedPreexistingBlock = guardAutoresearchBash("gh pr create --title test", fx.workdir, env);
+    assert.equal(committedPreexistingBlock?.block, true);
+    assert.match(committedPreexistingBlock.reason, /docs\/autoresearch\.md/);
+
+    // Reset back to clean branch state, then verify every campaign artifact fails closed staged and committed.
+    git(fx.workdir, "reset", "--hard", "HEAD~1");
+    const campaignArtifacts = [
+      ".auto/log.jsonl",
+      ".auto/measure.sh",
+      "sub/.auto/config.json",
+      "autoresearch.jsonl",
+      "autoresearch.md",
+      "autoresearch.sh",
+      "autoresearch.checks.sh",
+      "autoresearch.ideas.md",
+      "autoresearch.config.json",
+      "autoresearch.prompt.md",
+      "autoresearch.log",
+      "autoresearch.lock",
+      "autoresearch.hooks/after.sh",
+    ];
+    for (const rel of campaignArtifacts) {
+      writeFile(fx.workdir, rel, "artifact\n");
+      git(fx.workdir, "add", rel);
+      const stagedRes = findAutoresearchGitArtifacts(fx.workdir, "main");
+      assert.ok(stagedRes.artifacts.includes(rel), `staged ${rel} must be detected: ${JSON.stringify(stagedRes)}`);
+      const stagedBlock = guardAutoresearchBash("git push origin feature/clean", fx.workdir, env);
+      assert.equal(stagedBlock?.block, true, `guardAutoresearchBash must block staged ${rel}`);
+
+      git(fx.workdir, "commit", "-m", `add ${rel}`);
+      const commitRes = findAutoresearchGitArtifacts(fx.workdir, "main");
+      assert.ok(commitRes.artifacts.includes(rel), `committed ${rel} must be detected: ${JSON.stringify(commitRes)}`);
+      const commitBlock = guardAutoresearchBash("gh pr create --title test", fx.workdir, env);
+      assert.equal(commitBlock?.block, true, `guardAutoresearchBash must block committed ${rel}`);
+
+      git(fx.workdir, "reset", "--hard", "HEAD~1");
+      rmSync(path.join(fx.workdir, rel.split("/")[0]), { recursive: true, force: true });
+      // Restore repo files if top-level dir was shared; none of the campaign top-level dirs collide with pi/ or docs/.
+    }
+
+    // Unresolved baseRef (single-commit repo on non-main branch): source files pass, artifacts fail closed.
+    const soloDir = path.join(fx.root, "solo");
+    mkdirSync(soloDir, { recursive: true });
+    git(soloDir, "init", "-b", "solo");
+    git(soloDir, "config", "user.email", "test@example.com");
+    git(soloDir, "config", "user.name", "Test");
+    writeFile(soloDir, "autoresearch.go", "package main\n");
+    writeFile(soloDir, "pi/autoresearch.ts", "export const ok = true;\n");
+    git(soloDir, "add", ".");
+    git(soloDir, "commit", "-m", "source only");
+    assert.deepEqual(findAutoresearchGitArtifacts(soloDir, "main"), { artifacts: [] });
+
+    writeFile(soloDir, "autoresearch.md", "# artifact\n");
+    git(soloDir, "add", "autoresearch.md");
+    git(soloDir, "commit", "-m", "add artifact");
+    assert.deepEqual(findAutoresearchGitArtifacts(soloDir, "main"), { artifacts: ["autoresearch.md"] });
+
+    // Orphan branch with unrelated history must fail closed instead of subtracting main's tree.
+    git(fx.workdir, "checkout", "--orphan", "orphan-branch");
+    git(fx.workdir, "rm", "-rf", ".");
+    writeFile(fx.workdir, "docs/autoresearch.md", "# orphan artifact\n");
+    git(fx.workdir, "add", ".");
+    git(fx.workdir, "commit", "-m", "orphan");
+    assert.deepEqual(findAutoresearchGitArtifacts(fx.workdir, "main"), { artifacts: ["docs/autoresearch.md"] });
+
+    // Non-git directory fails closed with error.
+    const nonGitDir = path.join(fx.root, "not-a-repo");
+    mkdirSync(nonGitDir, { recursive: true });
+    const nonGitRes = findAutoresearchGitArtifacts(nonGitDir, "main");
+    assert.ok(nonGitRes.error, "non-git directory must return an error");
+  } finally {
+    fx.cleanup();
+  }
+});
