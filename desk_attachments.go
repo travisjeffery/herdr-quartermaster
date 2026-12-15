@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -340,8 +341,10 @@ func validatePNG(data []byte) (int, int, error) {
 	return cfg.Width, cfg.Height, nil
 }
 
-// validateJPEG checks JPEG header decoding, marker framing up to SOS, EOI
-// termination (rejecting trailing polyglot data), and dimension bounds.
+// Bound concurrent full JPEG decodes as well as individual image dimensions.
+// Progressive images can use substantially more scratch space than the file.
+var deskJPEGDecodeMu sync.Mutex
+
 func validateJPEG(data []byte) (int, int, error) {
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
@@ -350,52 +353,68 @@ func validateJPEG(data []byte) (int, int, error) {
 	if err := checkDeskImageDimensions(cfg.Width, cfg.Height); err != nil {
 		return 0, 0, err
 	}
-	// Walk JPEG marker segments from SOI (offset 2) until SOS (0xDA).
-	off := 2
-	sawSOS := false
-	for off < len(data) {
-		if data[off] != 0xff {
-			return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "malformed JPEG marker stream"}
-		}
-		for off < len(data) && data[off] == 0xff {
-			off++
-		}
-		if off >= len(data) {
-			return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "truncated JPEG marker"}
-		}
-		marker := data[off]
-		off++
-		if marker == 0xd9 { // EOI before SOS
-			return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "incomplete JPEG image"}
-		}
-		if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) {
-			continue
-		}
-		if len(data)-off < 2 {
-			return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "truncated JPEG segment"}
-		}
-		segLen := int(binary.BigEndian.Uint16(data[off : off+2]))
-		if segLen < 2 || off+segLen > len(data) {
-			return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid JPEG segment length"}
-		}
-		off += segLen
-		if marker == 0xda { // Start of Scan
-			sawSOS = true
-			break
-		}
+	if !deskJPEGEndsCleanly(data) {
+		return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid JPEG frame boundary"}
 	}
-	if !sawSOS {
-		return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "JPEG missing scan data"}
-	}
-	// Trim optional trailing NUL/0xFF padding and verify EOI (0xFF 0xD9) at end.
-	end := len(data)
-	for end > off && (data[end-1] == 0x00 || data[end-1] == 0xff) {
-		end--
-	}
-	if end < off+2 || data[end-2] != 0xff || data[end-1] != 0xd9 {
-		return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "JPEG missing valid EOI trailer"}
+	deskJPEGDecodeMu.Lock()
+	defer deskJPEGDecodeMu.Unlock()
+	if _, err := jpeg.Decode(bytes.NewReader(data)); err != nil {
+		return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid JPEG scan data"}
 	}
 	return cfg.Width, cfg.Height, nil
+}
+
+// image/jpeg validates the scans but does not report the logical end offset
+// (and its buffered reader can read ahead). Walk segment lengths outside
+// scans and marker escapes inside them to require one image ending at EOF.
+func deskJPEGEndsCleanly(data []byte) bool {
+	if !bytes.HasPrefix(data, []byte{0xff, 0xd8}) {
+		return false
+	}
+	data = data[2:]
+	inScan, sawScan := false, false
+	for len(data) > 0 {
+		if inScan {
+			i := bytes.IndexByte(data, 0xff)
+			if i < 0 {
+				return false
+			}
+			data = data[i:]
+		}
+		if data[0] != 0xff {
+			return false
+		}
+		for len(data) > 0 && data[0] == 0xff { // marker prefix and optional fill
+			data = data[1:]
+		}
+		if len(data) == 0 {
+			return false
+		}
+		marker := data[0]
+		data = data[1:]
+		switch {
+		case marker == 0xd9: // end of image
+			return sawScan && len(data) == 0
+		case marker == 0x00 || (marker >= 0xd0 && marker <= 0xd7): // stuffed byte or restart
+			if !inScan {
+				return false
+			}
+			continue
+		case marker == 0xd8 || marker == 0x01: // unexpected standalone marker
+			return false
+		}
+		if len(data) < 2 {
+			return false
+		}
+		n := int(binary.BigEndian.Uint16(data)) // includes the two length bytes
+		if n < 2 || n > len(data) {
+			return false
+		}
+		data = data[n:]
+		inScan = marker == 0xda // Start of Scan; progressive images have several
+		sawScan = sawScan || inScan
+	}
+	return false
 }
 
 // validateGIF validates GIF dimensions, full frame structure via gif.Decode
@@ -560,16 +579,16 @@ func validateWebP(data []byte) (int, int, error) {
 			if payload[0]&0xc1 != 0 || payload[1] != 0 || payload[2] != 0 || payload[3] != 0 {
 				return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid WebP VP8X flags"}
 			}
+			if payload[0]&0x02 != 0 { // VP8X animation feature flag
+				return 0, 0, deskAnimatedWebPError()
+			}
 			wMinus1 := int(payload[4]) | int(payload[5])<<8 | int(payload[6])<<16
 			hMinus1 := int(payload[7]) | int(payload[8])<<8 | int(payload[9])<<16
 			width = wMinus1 + 1
 			height = hMinus1 + 1
 			hasVP8X = true
-		case "ANMF":
-			if !hasVP8X || len(payload) < 16 {
-				return 0, 0, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid WebP ANMF frame chunk"}
-			}
-			hasBitstream = true
+		case "ANIM", "ANMF":
+			return 0, 0, deskAnimatedWebPError()
 		}
 	}
 	if !hasBitstream {
@@ -579,6 +598,12 @@ func validateWebP(data []byte) (int, int, error) {
 		return 0, 0, err
 	}
 	return width, height, nil
+}
+
+// The supported codecs do not include a WebP animation decoder. An outer
+// frame header is not a validated image, so decline animation altogether.
+func deskAnimatedWebPError() error {
+	return &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "animated WebP is not supported; use a still image"}
 }
 
 // StoreDeskAttachment validates image bytes and persists them atomically into

@@ -73,7 +73,7 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `GET /desk/events` | Strictly render-only Server-Sent Events (`text/event-stream`) supporting `Last-Event-ID` / `?cursor=<stream_id>:<seq>` resume. Stale or mismatched cursors return HTTP `410 Gone` (`reset_required`) or mid-stream `event: reset_required`, prompting the UI to reload `/desk/snapshot` automatically. |
 | `GET /desk/inputs` | Read-only inspection of durable submitted inputs (optional `?input_id=` or `?uncertain=1`). |
 | `POST /desk/messages` | Idempotent prompt admission carrying client-generated `input_id`, `client_id`, optional `text`, and optional `attachment_ids` (up to 4 validated uploaded image IDs; image-only prompts with empty `text` are allowed; `202 Accepted` on first admission, `200 OK` with `deduped: true` on equal-payload retry, `409 Conflict` on mismatched payload). |
-| `POST /desk/attachments` | Authenticated same-origin image upload (`multipart/form-data` field `file` or raw image bytes with optional `X-Attachment-Name`). Bounded to 5 MiB per image, magic-byte and structurally validated strictly to `image/png`, `image/jpeg`, `image/webp`, and `image/gif` (rejecting SVG, HTML, JS, polyglots, corrupt files, and dimension bombs), persisted under `<state>/desk/daemon/attachments/` (`0700`/`0600`), and returns `201 Created` with opaque metadata (`id`, `mime_type`, `bytes`, `width`, `height`, `sha256`, `name`). |
+| `POST /desk/attachments` | Authenticated same-origin image upload (`multipart/form-data` field `file` or raw image bytes with optional `X-Attachment-Name`). Bounded to 5 MiB per image, magic-byte and structurally validated strictly to `image/png`, `image/jpeg`, `image/webp` (still images only), and `image/gif` (rejecting SVG, HTML, JS, polyglots, corrupt files, and dimension bombs), persisted under `<state>/desk/daemon/attachments/` (`0700`/`0600`), and returns `201 Created` with opaque metadata (`id`, `mime_type`, `bytes`, `width`, `height`, `sha256`, `name`). |
 | `GET`/`HEAD /desk/attachments/<id>` | Authenticated read-only image serving for opaque IDs (`^[a-zA-Z0-9_-]{16,64}$`) with strict headers (`Content-Type` from validated metadata, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`, `Content-Disposition: inline`, framing denial, and strict CSP). Works offline after daemon stop for historical timeline replay. |
 | `POST /desk/rotate` | Settled between-turn model-session rotation (`{"fresh": true, "reason": "web_ui"}`). Replaces only the model session while preserving `stream_id`, monotonic `seq`, and the entire UI timeline; refuses with `409 Conflict` (`unsettled`) if a turn or input is active. |
 | `POST /desk/ack` | Acknowledges unacknowledged delegation results (`{"ids": ["dlg-..."]}`) and emits a `desk_ack` timeline event. |
@@ -105,7 +105,7 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   browser `localStorage` (`qm_desk_draft_v1`) across reloads, disconnects,
   snapshot resets, and model-context rotations. SSE replay never overwrites
   or clears the composer. Operators can attach up to 4 images (`PNG`, `JPEG`,
-  `WebP`, `GIF`; up to 5 MiB each) by pasting screenshots directly into the
+  still WebP, `GIF`; up to 5 MiB each) by pasting screenshots directly into the
   composer (`Cmd/Ctrl+V`), dragging and dropping onto `#desk-composer`, or
   clicking the attach button / file picker (including mobile camera/photo
   picker). Pending images render as removable thumbnail preview chips (backed
