@@ -1628,7 +1628,9 @@
       deskJSONETag: '',
       lastDeskJSONRaw: '',
       lastLiveResults: null,
+      inflightMetaPromise: null,
       sectionStore: Object.create(null),
+      sectionLimits: Object.create(null),
       pendingOverflowReconcile: false,
       ackedIds: Object.create(null),
       liveAckedIds: Object.create(null),
@@ -2561,6 +2563,118 @@
 
     const LIST_WINDOW_STEP = 40;
 
+    const parseNonNegInt = (val) => {
+      if (val === undefined || val === null) return null;
+      const text = String(val).trim();
+      if (!/^\d+$/.test(text)) return null;
+      const num = Number(text);
+      return Number.isSafeInteger(num) && num >= 0 ? num : null;
+    };
+
+    const WINDOWED_SECTIONS = Object.assign(Object.create(null), {
+      'in-progress': {
+        list: () => dom.inProgressList,
+        itemAttr: 'data-vis-bead',
+        headCount: () => dom.inProgressHeadCount,
+        count: () => dom.inProgressCount,
+      },
+      fleet: {
+        list: () => dom.fleetList,
+        itemAttr: 'data-fleet-bead',
+        headCount: () => dom.fleetHeadCount,
+        count: () => dom.fleetCount,
+      },
+      delegations: {
+        list: () => dom.delegationsList,
+        itemAttr: 'data-delegation-id',
+        headCount: () => dom.delegationsHeadCount,
+        count: () => dom.delegationsCount,
+      },
+      'stale-triage': {
+        list: () => dom.staleList,
+        itemAttr: 'data-triage-bead',
+        headCount: () => dom.staleHeadCount,
+        count: () => dom.staleCount,
+      },
+    });
+
+    const getSectionAfterRender = (section) => {
+      if (section === 'stale-triage') {
+        return () => {
+          triageActions?.reconcileSection?.('stale-triage', dom.staleList);
+        };
+      }
+      return null;
+    };
+
+    const getSSRWindowMoreEl = (rootEl, section) => {
+      if (!rootEl) return null;
+      for (const node of findDescendantsByAttr(rootEl, 'data-window-more')) {
+        const sec = firstText(node.getAttribute('data-window-more'));
+        if (!section || sec === section) return node;
+      }
+      return null;
+    };
+
+    const getSSRSectionTotal = (section) => {
+      const cfg = WINDOWED_SECTIONS[section];
+      if (!cfg) return null;
+      const listEl = cfg.list();
+      if (listEl) {
+        const direct = parseNonNegInt(listEl.getAttribute('data-total-count'));
+        if (direct !== null) return direct;
+        const moreEl = getSSRWindowMoreEl(listEl, section);
+        if (moreEl) {
+          const fromMore =
+            parseNonNegInt(moreEl.getAttribute('data-window-total')) ??
+            parseNonNegInt(moreEl.getAttribute('data-total-count'));
+          if (fromMore !== null) return fromMore;
+        }
+      }
+      const headEl = cfg.headCount();
+      if (headEl) {
+        const fromHead = parseNonNegInt(headEl.textContent);
+        if (fromHead !== null) return fromHead;
+      }
+      const countEl = cfg.count();
+      if (countEl) {
+        const fromCount = parseNonNegInt(countEl.textContent);
+        if (fromCount !== null) return fromCount;
+      }
+      return null;
+    };
+
+    const isSSRSectionTruncated = (section) => {
+      if (state.sectionStore[section]) return false;
+      const cfg = WINDOWED_SECTIONS[section];
+      if (!cfg) return false;
+      const listEl = cfg.list();
+      if (!listEl) return false;
+      if (
+        findDescendantsByAttr(listEl, 'data-window-expand').length > 0 ||
+        findDescendantsByAttr(listEl, 'data-window-more').length > 0
+      ) {
+        return true;
+      }
+      const total = getSSRSectionTotal(section);
+      if (total !== null && total > 0) {
+        const rendered = findDescendantsByAttr(listEl, cfg.itemAttr).length;
+        if (total > rendered) return true;
+      }
+      return false;
+    };
+
+    const hasAnyTruncatedSSRSection = () => {
+      for (const sec of Object.keys(WINDOWED_SECTIONS)) {
+        if (isSSRSectionTruncated(sec)) return true;
+      }
+      for (const btn of document.querySelectorAll('[data-window-expand]')) {
+        const sec = firstText(btn.getAttribute('data-window-expand'));
+        if (sec && !state.sectionStore[sec]) return true;
+      }
+      return false;
+    };
+
     const makeFragment = () =>
       typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
 
@@ -2592,6 +2706,7 @@
       const btn = el('button', 'btn btn-sm list-window-btn', `Show more (${remaining} remaining)`);
       btn.type = 'button';
       btn.setAttribute('data-window-expand', section);
+      btn.setAttribute('data-window-expand-bound', '1');
       btn.addEventListener('click', () => {
         if (typeof onExpand === 'function') onExpand();
       });
@@ -2603,6 +2718,7 @@
       if (!store || !store.listEl) return;
       const prev = typeof store.renderedCount === 'number' ? store.renderedCount : 0;
       store.limit += LIST_WINDOW_STEP;
+      state.sectionLimits[section] = store.limit;
       const total = store.items.length;
       const next = Math.min(total, store.limit);
       const last = store.listEl.lastChild;
@@ -3024,6 +3140,9 @@
 
         const cards = findDescendantsByAttr(sectionEl, 'data-filter-item');
         const items = cards.map((card) => filtersApi.readFilterItemFromElement(card, section));
+        const ssrTruncated = isSSRSectionTruncated(section);
+        const ssrTotal = getSSRSectionTotal(section);
+        const moreEl = getSSRWindowMoreEl(sectionEl, section);
 
         syncStageButtons();
         syncRepoButtons(items, false);
@@ -3039,6 +3158,10 @@
           if (match) shown += 1;
         }
 
+        if (moreEl) {
+          moreEl.classList.toggle('hidden', active);
+        }
+
         if (section === 'questions') {
           const parkedEl = document.getElementById('parked');
           if (parkedEl) {
@@ -3048,13 +3171,17 @@
           }
         }
 
-        const total = cards.length;
+        const total = ssrTotal !== null && ssrTotal > cards.length ? ssrTotal : cards.length;
         bar.classList.toggle('hidden', total === 0 && !active);
         meta.classList.toggle('hidden', !active);
         countEl.textContent = active ? `Showing ${shown} of ${total}` : '';
         const noMatch = active && total > 0 && shown === 0;
         emptyNotice.classList.toggle('hidden', !noMatch);
         emptyNotice.textContent = noMatch ? `No matching items (0 of ${total}).` : '';
+
+        if (active && ssrTruncated) {
+          ensureSectionStoreHydrated(section);
+        }
       };
 
       searchInput.addEventListener('input', () => {
@@ -3095,6 +3222,60 @@
       return controller;
     };
 
+    const bindSSRWindowExpandButton = (btn) => {
+      if (!btn || btn.getAttribute('data-window-expand-bound') === '1') return;
+      btn.setAttribute('data-window-expand-bound', '1');
+      btn.addEventListener('click', () => {
+        const section = firstText(btn.getAttribute('data-window-expand'));
+        if (!section) return;
+        const existingStore = state.sectionStore[section];
+        if (existingStore) {
+          appendNextWindow(section, existingStore, getSectionAfterRender(section));
+          return;
+        }
+        if (btn.disabled) return;
+        const cfg = WINDOWED_SECTIONS[section];
+        const listEl = cfg?.list?.();
+        const moreEl = listEl ? getSSRWindowMoreEl(listEl, section) : null;
+        const shownAttr = parseNonNegInt(moreEl?.getAttribute?.('data-window-shown'));
+        const renderedCards = listEl && cfg ? findDescendantsByAttr(listEl, cfg.itemAttr).length : 0;
+        const currentShown = Math.max(shownAttr ?? 0, renderedCards, LIST_WINDOW_STEP);
+        const prevLimit = state.sectionLimits[section];
+        const desired = Math.max(currentShown, prevLimit || LIST_WINDOW_STEP) + LIST_WINDOW_STEP;
+        state.sectionLimits[section] = desired;
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Loading…';
+
+        ensureSectionStoreHydrated(section)
+          .then((ok) => {
+            const store = state.sectionStore[section];
+            if (!ok || !store) {
+              if (prevLimit === undefined) delete state.sectionLimits[section];
+              else state.sectionLimits[section] = prevLimit;
+              btn.disabled = false;
+              btn.textContent = origText;
+              return;
+            }
+            if (store.limit < desired) {
+              store.limit = desired;
+              state.sectionLimits[section] = desired;
+              if (state.filterControllers[section]) {
+                applySectionFilter(section, { forceRender: true });
+              } else {
+                renderSectionStoreFallback(section, getSectionAfterRender(section));
+              }
+            }
+          })
+          .catch(() => {
+            if (prevLimit === undefined) delete state.sectionLimits[section];
+            else state.sectionLimits[section] = prevLimit;
+            btn.disabled = false;
+            btn.textContent = origText;
+          });
+      });
+    };
+
     const hydrateSSRInteractiveRows = () => {
       for (const secId of ['questions', 'ready', 'delegations', 'in-progress', 'fleet']) {
         const secEl = document.getElementById(secId);
@@ -3105,6 +3286,9 @@
       }
       for (const btn of document.querySelectorAll('[data-ask-bead]')) {
         bindAskButton(btn);
+      }
+      for (const btn of document.querySelectorAll('[data-window-expand]')) {
+        bindSSRWindowExpandButton(btn);
       }
       if (taskLinksApi && typeof taskLinksApi.bindTaskLinkStopPropagation === 'function') {
         for (const link of document.querySelectorAll('[data-task-link]')) {
@@ -3239,16 +3423,18 @@
       if (dom.inProgressHeadCount) dom.inProgressHeadCount.textContent = String(list.length);
       if (dom.inProgressPill) dom.inProgressPill.classList.toggle('has', list.length > 0);
       const valid = list.filter((item) => item && typeof item === 'object');
+      dom.inProgressList.setAttribute('data-total-count', String(valid.length));
       const normItems = filtersApi
         ? valid.map((item) => filtersApi.normalizeFilterItem(item, 'in-progress'))
         : [];
       const prev = state.sectionStore['in-progress'];
+      const limit = prev ? prev.limit : state.sectionLimits['in-progress'] || LIST_WINDOW_STEP;
       state.sectionStore['in-progress'] = {
         listEl: dom.inProgressList,
         items: valid,
         normItems,
         emptyText: 'No beads currently in progress.',
-        limit: prev ? prev.limit : LIST_WINDOW_STEP,
+        limit,
         filterLimit: prev ? prev.filterLimit : LIST_WINDOW_STEP,
         renderedCount: 0,
         buildCard: buildInProgressCard,
@@ -3399,16 +3585,18 @@
       }
 
       const valid = list.filter((item) => item && typeof item === 'object');
+      dom.fleetList.setAttribute('data-total-count', String(valid.length));
       const normItems = filtersApi
         ? valid.map((item) => filtersApi.normalizeFilterItem(item, 'fleet'))
         : [];
       const prev = state.sectionStore.fleet;
+      const limit = prev ? prev.limit : state.sectionLimits.fleet || LIST_WINDOW_STEP;
       state.sectionStore.fleet = {
         listEl: dom.fleetList,
         items: valid,
         normItems,
         emptyText: 'No active fleet threads.',
-        limit: prev ? prev.limit : LIST_WINDOW_STEP,
+        limit,
         filterLimit: prev ? prev.filterLimit : LIST_WINDOW_STEP,
         renderedCount: 0,
         buildCard: buildFleetCard,
@@ -3519,6 +3707,7 @@
       }
 
       const valid = list.filter((d) => d && typeof d === 'object');
+      dom.delegationsList.setAttribute('data-total-count', String(valid.length));
       const normItems = filtersApi
         ? valid.map((d) => {
             const id = firstText(d.id);
@@ -3534,12 +3723,13 @@
           })
         : [];
       const prev = state.sectionStore.delegations;
+      const limit = prev ? prev.limit : state.sectionLimits.delegations || LIST_WINDOW_STEP;
       state.sectionStore.delegations = {
         listEl: dom.delegationsList,
         items: valid,
         normItems,
         emptyText: 'No active, parked, or recent delegations.',
-        limit: prev ? prev.limit : LIST_WINDOW_STEP,
+        limit,
         filterLimit: prev ? prev.filterLimit : LIST_WINDOW_STEP,
         renderedCount: 0,
         buildCard: buildDelegationCard,
@@ -3610,8 +3800,9 @@
       if (dom.staleHeadCount) dom.staleHeadCount.textContent = String(list.length);
       if (dom.stalePill) dom.stalePill.classList.toggle('has-warn', list.length > 0);
       const valid = list.filter((item) => item && typeof item === 'object');
+      dom.staleList.setAttribute('data-total-count', String(valid.length));
       const prev = state.sectionStore['stale-triage'];
-      let limit = prev ? prev.limit : LIST_WINDOW_STEP;
+      let limit = prev ? prev.limit : state.sectionLimits['stale-triage'] || LIST_WINDOW_STEP;
       if (triageActions?.hasOpenClose?.() && valid.length > limit) {
         for (let i = limit; i < valid.length; i += 1) {
           const b = firstText(valid[i]?.bead);
@@ -3646,6 +3837,7 @@
         const staleStore = state.sectionStore['stale-triage'];
         let removedStale = false;
         let remainingStale = 0;
+        let renderedRemaining = 0;
         if (staleStore && Array.isArray(staleStore.items)) {
           const beforeLen = staleStore.items.length;
           staleStore.items = staleStore.items.filter((item) => firstText(item?.bead) !== bead);
@@ -3661,17 +3853,28 @@
             }
           }
         } else {
+          const ssrTotal = getSSRSectionTotal('stale-triage');
           const staleCards = findDescendantsByAttr(dom.staleList, 'data-triage-bead');
+          let removedCount = 0;
           for (const card of staleCards) {
             if (firstText(card.getAttribute('data-triage-bead')) === bead) {
               card.parentNode?.removeChild?.(card);
-              removedStale = true;
+              removedCount += 1;
             } else {
-              remainingStale += 1;
+              renderedRemaining += 1;
+            }
+          }
+          if (removedCount > 0) {
+            removedStale = true;
+            if (ssrTotal !== null && ssrTotal > staleCards.length) {
+              remainingStale = Math.max(renderedRemaining, ssrTotal - removedCount);
+            } else {
+              remainingStale = renderedRemaining;
             }
           }
         }
         if (removedStale) {
+          dom.staleList.setAttribute('data-total-count', String(remainingStale));
           if (dom.staleCount) dom.staleCount.textContent = String(remainingStale);
           if (dom.staleHeadCount) dom.staleHeadCount.textContent = String(remainingStale);
           if (dom.stalePill) dom.stalePill.classList.toggle('has-warn', remainingStale > 0);
@@ -3702,6 +3905,28 @@
                   }),
                 ),
               );
+            }
+          } else {
+            const moreEl = getSSRWindowMoreEl(dom.staleList, 'stale-triage');
+            if (moreEl) {
+              if (renderedRemaining < remainingStale) {
+                const remHidden = remainingStale - renderedRemaining;
+                moreEl.setAttribute('data-window-shown', String(renderedRemaining));
+                moreEl.setAttribute('data-window-total', String(remainingStale));
+                const statusEl = findFirstDescendantByClass(moreEl, 'list-window-status');
+                if (statusEl) {
+                  statusEl.textContent = `Showing ${renderedRemaining} of ${remainingStale}`;
+                }
+                const expandBtn = findDescendantsByAttr(moreEl, 'data-window-expand')[0];
+                if (expandBtn && !expandBtn.disabled) {
+                  expandBtn.textContent = `Show more (${remHidden} remaining)`;
+                }
+              } else {
+                moreEl.parentNode?.removeChild?.(moreEl);
+              }
+            }
+            if (renderedRemaining === 0 && remainingStale > 0) {
+              ensureSectionStoreHydrated('stale-triage');
             }
           }
         }
@@ -3863,104 +4088,135 @@
       state.ssrHandoffRefs = merged.map((ref) => ({ ...ref, fromSSR: true }));
     };
 
-    const refreshDelegationMetadata = async (reconcileOverflow) => {
-      if (state.revoked) return;
+    const refreshDelegationMetadata = (reconcileOverflow) => {
+      if (state.revoked) return Promise.resolve(false);
       if (reconcileOverflow) state.pendingOverflowReconcile = true;
       const reqSeq = ++state.inboxMetaSeq;
-      try {
-        const headers = { Accept: 'application/json' };
-        if (state.deskJSONETag && Array.isArray(state.lastLiveResults)) {
-          headers['If-None-Match'] = state.deskJSONETag;
-        }
-        const resp = await fetch('/desk.json', {
-          method: 'GET',
-          credentials: 'same-origin',
-          headers,
-          cache: 'no-store',
-        });
-        if (resp.status === 403 || resp.status === 401) {
-          state.revoked = true;
-          state.connection = 'revoked';
-          cancelStream();
-          renderAll();
-          return;
-        }
-        const respETag =
-          typeof resp.headers?.get === 'function'
-            ? firstText(resp.headers.get('etag') || resp.headers.get('ETag'))
-            : '';
-        if (resp.status === 304) {
-          if (state.revoked || reqSeq !== state.inboxMetaSeq) return;
-          if (respETag) state.deskJSONETag = respETag;
-          if (state.pendingOverflowReconcile && Array.isArray(state.lastLiveResults)) {
-            state.pendingOverflowReconcile = false;
-            applyOverflowReconcile(state.lastLiveResults);
-            renderHandoffStrip();
-          }
-          return;
-        }
-        const raw = await resp.text();
-        if (state.revoked || reqSeq !== state.inboxMetaSeq || !resp.ok) {
-          return;
-        }
-        const shouldReconcile = state.pendingOverflowReconcile;
-        if (raw && raw === state.lastDeskJSONRaw && Array.isArray(state.lastLiveResults)) {
-          if (respETag) state.deskJSONETag = respETag;
-          if (shouldReconcile) {
-            state.pendingOverflowReconcile = false;
-            applyOverflowReconcile(state.lastLiveResults);
-            renderHandoffStrip();
-          }
-          return;
-        }
-        let body = null;
+      let promise;
+      promise = (async () => {
         try {
-          body = JSON.parse(raw);
+          const headers = { Accept: 'application/json' };
+          if (state.deskJSONETag && Array.isArray(state.lastLiveResults)) {
+            headers['If-None-Match'] = state.deskJSONETag;
+          }
+          const resp = await fetch('/desk.json', {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers,
+            cache: 'no-store',
+          });
+          if (resp.status === 403 || resp.status === 401) {
+            state.revoked = true;
+            state.connection = 'revoked';
+            cancelStream();
+            renderAll();
+            return false;
+          }
+          const respETag =
+            typeof resp.headers?.get === 'function'
+              ? firstText(resp.headers.get('etag') || resp.headers.get('ETag'))
+              : '';
+          if (resp.status === 304) {
+            if (state.revoked || reqSeq !== state.inboxMetaSeq) return false;
+            if (respETag) state.deskJSONETag = respETag;
+            if (state.pendingOverflowReconcile && Array.isArray(state.lastLiveResults)) {
+              state.pendingOverflowReconcile = false;
+              applyOverflowReconcile(state.lastLiveResults);
+              renderHandoffStrip();
+            }
+            return true;
+          }
+          const raw = await resp.text();
+          if (state.revoked || reqSeq !== state.inboxMetaSeq || !resp.ok) {
+            return false;
+          }
+          const shouldReconcile = state.pendingOverflowReconcile;
+          if (raw && raw === state.lastDeskJSONRaw && Array.isArray(state.lastLiveResults)) {
+            if (respETag) state.deskJSONETag = respETag;
+            if (shouldReconcile) {
+              state.pendingOverflowReconcile = false;
+              applyOverflowReconcile(state.lastLiveResults);
+              renderHandoffStrip();
+            }
+            return true;
+          }
+          let body = null;
+          try {
+            body = JSON.parse(raw);
+          } catch {
+            return false;
+          }
+          if (!body) return false;
+          state.lastDeskJSONRaw = raw;
+          if (respETag) state.deskJSONETag = respETag;
+          state.pendingOverflowReconcile = false;
+          const liveResults = collectInboxResultsFromPayload(body);
+          state.lastLiveResults = liveResults;
+          if (
+            Object.prototype.hasOwnProperty.call(body, 'in_progress') ||
+            body.fleet_counts
+          ) {
+            renderInProgressSection(body.in_progress);
+          }
+          if (
+            Object.prototype.hasOwnProperty.call(body, 'stale_triage') ||
+            body.fleet_counts
+          ) {
+            renderStaleTriageSection(body.stale_triage);
+          }
+          if (
+            dom.fleetList &&
+            (Object.prototype.hasOwnProperty.call(body, 'fleet') || body.fleet_counts)
+          ) {
+            renderFleetSection(body.fleet, body.fleet_counts);
+          }
+          if (
+            dom.delegationsList &&
+            (Object.prototype.hasOwnProperty.call(body, 'delegations') || body.fleet_counts)
+          ) {
+            renderDelegationsSection(body.delegations, body.fleet_counts);
+          }
+          applySectionFilter('questions');
+          autonomyMenu?.updateFromSnapshot?.(body);
+          triageActions?.updateFromSnapshot?.(body);
+          taskLinkResolver?.seedFromSnapshot?.(body);
+          if (shouldReconcile) {
+            applyOverflowReconcile(liveResults);
+          }
+          renderHandoffStrip();
+          scrollFollow.onLayoutChange();
+          return true;
         } catch {
-          return;
+          // Best-effort metadata enrichment; fallback labels remain visible.
+          return false;
+        } finally {
+          if (state.inflightMetaPromise === promise) {
+            state.inflightMetaPromise = null;
+          }
         }
-        if (!body) return;
-        state.lastDeskJSONRaw = raw;
-        if (respETag) state.deskJSONETag = respETag;
-        state.pendingOverflowReconcile = false;
-        const liveResults = collectInboxResultsFromPayload(body);
-        state.lastLiveResults = liveResults;
-        if (
-          Object.prototype.hasOwnProperty.call(body, 'in_progress') ||
-          body.fleet_counts
-        ) {
-          renderInProgressSection(body.in_progress);
+      })();
+      state.inflightMetaPromise = promise;
+      return promise;
+    };
+
+    const ensureSectionStoreHydrated = async (section) => {
+      if (state.revoked) return false;
+      if (section && state.sectionStore[section]) return true;
+      if (!section && !hasAnyTruncatedSSRSection()) return true;
+      if (state.inflightMetaPromise) {
+        while (state.inflightMetaPromise) {
+          await state.inflightMetaPromise;
+          if (section ? state.sectionStore[section] : !hasAnyTruncatedSSRSection()) {
+            return true;
+          }
         }
-        if (
-          Object.prototype.hasOwnProperty.call(body, 'stale_triage') ||
-          body.fleet_counts
-        ) {
-          renderStaleTriageSection(body.stale_triage);
-        }
-        if (
-          dom.fleetList &&
-          (Object.prototype.hasOwnProperty.call(body, 'fleet') || body.fleet_counts)
-        ) {
-          renderFleetSection(body.fleet, body.fleet_counts);
-        }
-        if (
-          dom.delegationsList &&
-          (Object.prototype.hasOwnProperty.call(body, 'delegations') || body.fleet_counts)
-        ) {
-          renderDelegationsSection(body.delegations, body.fleet_counts);
-        }
-        applySectionFilter('questions');
-        autonomyMenu?.updateFromSnapshot?.(body);
-        triageActions?.updateFromSnapshot?.(body);
-        taskLinkResolver?.seedFromSnapshot?.(body);
-        if (shouldReconcile) {
-          applyOverflowReconcile(liveResults);
-        }
-        renderHandoffStrip();
-        scrollFollow.onLayoutChange();
-      } catch {
-        // Best-effort metadata enrichment; fallback labels remain visible.
       }
+      if (state.revoked) return false;
+      await refreshDelegationMetadata(false);
+      while (state.inflightMetaPromise) {
+        await state.inflightMetaPromise;
+      }
+      return section ? Boolean(state.sectionStore[section]) : !hasAnyTruncatedSSRSection();
     };
 
     const ensureInputEntry = (inputId, text, at, stateStr, errMsg, forceState) => {
@@ -4379,6 +4635,8 @@
       );
       if (state.handoffOverflow > 0 || needsMeta) {
         refreshDelegationMetadata(state.handoffOverflow > 0);
+      } else if (hasAnyTruncatedSSRSection()) {
+        ensureSectionStoreHydrated();
       }
     };
 
@@ -4807,6 +5065,9 @@
     const connectFresh = async () => {
       cancelStream();
       const ok = await loadSnapshot();
+      if (!ok && !state.revoked && hasAnyTruncatedSSRSection()) {
+        ensureSectionStoreHydrated();
+      }
       if (ok && state.alive && !state.revoked) {
         openSSEStream();
       } else if (!state.revoked) {

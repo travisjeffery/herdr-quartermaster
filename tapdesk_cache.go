@@ -7,11 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +42,7 @@ import (
 
 const (
 	tapInboxCacheTTL         = 3 * time.Second
+	tapInboxBuildTimeout     = 15 * time.Second
 	tapInboxMaxCachedViewers = 16
 	tapStatFileCacheMax      = 512
 )
@@ -122,11 +125,13 @@ var (
 // buildInboxBase pass so active-bead loops do not re-read config.toml or stat
 // nonexistent cards/<id> directories hundreds of times.
 type inboxCardReader struct {
-	pgRT      *pgRuntime
-	pgEnabled bool
-	pgErr     error
-	cardsRoot string
-	cardDirs  map[string]bool
+	pgRT         *pgRuntime
+	pgEnabled    bool
+	pgErr        error
+	cardsRoot    string
+	cardDirs     map[string]bool
+	questionFn   func(id string) (*tapQuestionCard, bool)
+	milestonesFn func(id string, limit int) []tapMilestoneCard
 }
 
 func newInboxCardReader(ctx context.Context) *inboxCardReader {
@@ -159,6 +164,9 @@ func (r *inboxCardReader) loadQuestionCard(id string) (*tapQuestionCard, bool) {
 	if !beadName.MatchString(id) {
 		return nil, false
 	}
+	if r.questionFn != nil {
+		return r.questionFn(id)
+	}
 	if r.pgErr != nil {
 		return nil, false
 	}
@@ -177,6 +185,9 @@ func (r *inboxCardReader) loadMilestones(id string, limit int) []tapMilestoneCar
 	}
 	if !beadName.MatchString(id) {
 		return nil
+	}
+	if r.milestonesFn != nil {
+		return r.milestonesFn(id, limit)
 	}
 	if r.pgErr != nil {
 		return nil
@@ -207,9 +218,10 @@ type deskViewerCacheKey struct {
 }
 
 type cachedJSONWire struct {
-	etag string
-	raw  []byte
-	gz   []byte
+	rawETag string
+	gzETag  string
+	raw     []byte
+	gz      []byte
 }
 
 type cachedInboxBase struct {
@@ -230,18 +242,22 @@ type cachedInboxBase struct {
 }
 
 type inboxInflight struct {
-	done  chan struct{}
-	gen   uint64
-	entry *cachedInboxBase
+	done     chan struct{}
+	gen      uint64
+	entry    *cachedInboxBase
+	err      error
+	panicked bool
+	panicVal any
 }
 
 type tapInboxCache struct {
-	mu          sync.Mutex
-	gen         uint64
-	entry       *cachedInboxBase
-	inflight    *inboxInflight
-	cachedRoot  string
-	cachedPaths [8]string
+	mu           sync.Mutex
+	gen          uint64
+	entry        *cachedInboxBase
+	inflight     *inboxInflight
+	buildTimeout time.Duration
+	cachedRoot   string
+	cachedPaths  [8]string
 }
 
 var (
@@ -411,7 +427,54 @@ func (s *tapServer) invalidateInboxCache() {
 	s.inboxCache.mu.Unlock()
 }
 
-func (s *tapServer) getOrBuildInboxBase(ctx context.Context, now time.Time) *cachedInboxBase {
+func (s *tapServer) startInboxBaseBuild(call *inboxInflight, ctx context.Context, timeout time.Duration, now time.Time, gen uint64, root string, stamp deskLocalStateStamp) {
+	// Decouple the shared singleflight build from the leader's HTTP request
+	// cancellation so a disconnecting leader cannot degrade or poison the cache
+	// for coalesced waiters, while bounding build execution independently.
+	buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	go func() {
+		defer cancel()
+		var (
+			entry    *cachedInboxBase
+			buildErr error
+			panicked bool
+			panicVal any
+		)
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = true
+				panicVal = r
+				buildErr = fmt.Errorf("build inbox snapshot panicked: %v", r)
+				s.logf("tap: build inbox snapshot panic: %v\n%s", r, debug.Stack())
+			}
+			if buildErr == nil && buildCtx.Err() != nil {
+				buildErr = buildCtx.Err()
+			}
+			s.inboxCache.mu.Lock()
+			call.entry = entry
+			call.err = buildErr
+			call.panicked = panicked
+			call.panicVal = panicVal
+			if !panicked && buildErr == nil && entry != nil && s.inboxCache.gen == gen {
+				s.inboxCache.entry = entry
+			}
+			if s.inboxCache.inflight == call {
+				s.inboxCache.inflight = nil
+			}
+			close(call.done)
+			s.inboxCache.mu.Unlock()
+		}()
+		entry = s.buildInboxBase(buildCtx, now, gen, root, stamp)
+	}()
+}
+
+func (s *tapServer) getOrBuildInboxBase(ctx context.Context, now time.Time) (*cachedInboxBase, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	root, stamp := s.inboxCache.localStateStamp()
 
 	for {
@@ -420,15 +483,26 @@ func (s *tapServer) getOrBuildInboxBase(ctx context.Context, now time.Time) *cac
 		if s.inboxCache.entry.validFor(gen, now, root, stamp) {
 			entry := s.inboxCache.entry
 			s.inboxCache.mu.Unlock()
-			return entry
+			return entry, nil
 		}
 		if call := s.inboxCache.inflight; call != nil && call.gen == gen {
 			s.inboxCache.mu.Unlock()
-			<-call.done
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if call.err != nil {
+				return nil, call.err
+			}
 			if call.entry.validFor(gen, now, root, stamp) {
-				return call.entry
+				return call.entry, nil
 			}
 			continue
+		}
+		timeout := s.inboxCache.buildTimeout
+		if timeout <= 0 {
+			timeout = tapInboxBuildTimeout
 		}
 		call := &inboxInflight{
 			done: make(chan struct{}),
@@ -437,19 +511,17 @@ func (s *tapServer) getOrBuildInboxBase(ctx context.Context, now time.Time) *cac
 		s.inboxCache.inflight = call
 		s.inboxCache.mu.Unlock()
 
-		entry := s.buildInboxBase(ctx, now, gen, root, stamp)
+		s.startInboxBaseBuild(call, ctx, timeout, now, gen, root, stamp)
 
-		s.inboxCache.mu.Lock()
-		call.entry = entry
-		if s.inboxCache.gen == gen {
-			s.inboxCache.entry = entry
+		select {
+		case <-call.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		if s.inboxCache.inflight == call {
-			s.inboxCache.inflight = nil
+		if call.err != nil {
+			return nil, call.err
 		}
-		close(call.done)
-		s.inboxCache.mu.Unlock()
-		return entry
+		return call.entry, nil
 	}
 }
 
@@ -486,17 +558,17 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 	wire := e.jsonByViewer[key]
 	if wire != nil {
 		if !wantGzip {
-			etag, payload = wire.etag, wire.raw
+			etag, payload = wire.rawETag, wire.raw
 			e.wireMu.Unlock()
 			return etag, payload, nil
 		}
 		if wire.gz != nil {
-			etag, payload = wire.etag, wire.gz
+			etag, payload = wire.gzETag, wire.gz
 			e.wireMu.Unlock()
 			return etag, payload, nil
 		}
 		raw := wire.raw
-		etag = wire.etag
+		etag = wire.gzETag
 		e.wireMu.Unlock()
 
 		gz := gzipBytesFast(raw)
@@ -517,7 +589,9 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 		return "", nil, err
 	}
 	sum := sha256.Sum256(raw)
-	etag = `"` + hex.EncodeToString(sum[:16]) + "-" + strconv.FormatUint(e.gen, 16) + `"`
+	baseTag := hex.EncodeToString(sum[:16]) + "-" + strconv.FormatUint(e.gen, 16)
+	rawETag := `"` + baseTag + `"`
+	gzETag := `"` + baseTag + `-gzip"`
 
 	var gz []byte
 	if wantGzip {
@@ -530,9 +604,9 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 			existing.gz = gz
 		}
 		if wantGzip {
-			etag, payload = existing.etag, existing.gz
+			etag, payload = existing.gzETag, existing.gz
 		} else {
-			etag, payload = existing.etag, existing.raw
+			etag, payload = existing.rawETag, existing.raw
 		}
 		e.wireMu.Unlock()
 		if wantGzip && payload == nil {
@@ -544,16 +618,17 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 		e.jsonByViewer = make(map[deskViewerCacheKey]*cachedJSONWire, 4)
 	}
 	e.jsonByViewer[key] = &cachedJSONWire{
-		etag: etag,
-		raw:  raw,
-		gz:   gz,
+		rawETag: rawETag,
+		gzETag:  gzETag,
+		raw:     raw,
+		gz:      gz,
 	}
 	e.wireMu.Unlock()
 
 	if wantGzip {
-		return etag, gz, nil
+		return gzETag, gz, nil
 	}
-	return etag, raw, nil
+	return rawETag, raw, nil
 }
 
 func (e *cachedInboxBase) getOrBuildHTMLHeader(selfHost bool, wantGzip bool) ([]byte, error) {

@@ -60,6 +60,7 @@ type tapInboxEnv struct {
 	showTask                  func(ctx context.Context, id string) (tapTaskRecord, error)
 	resolveTasks              func(ctx context.Context, ids []string) (map[string]deskResolvedTask, error)
 	addTaskNote               func(ctx context.Context, id, actor, body string) error
+	cardReader                func(ctx context.Context) *inboxCardReader
 }
 
 func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
@@ -201,18 +202,68 @@ func loadQuestionCardFromPG(rt *pgRuntime, id string) (*tapQuestionCard, bool) {
 	return normalizeTapQuestionCard(id, card)
 }
 
+func cloneTapCardRecommendation(rec *tapCardRecommendation) *tapCardRecommendation {
+	if rec == nil {
+		return nil
+	}
+	cp := *rec
+	return &cp
+}
+
+func cloneTapQuestionCard(card *tapQuestionCard) *tapQuestionCard {
+	if card == nil {
+		return nil
+	}
+	cp := *card
+	if card.Class != nil {
+		v := *card.Class
+		cp.Class = &v
+	}
+	cp.Recommendation = cloneTapCardRecommendation(card.Recommendation)
+	if len(card.Options) > 0 {
+		cp.Options = make([]tapCardOption, len(card.Options))
+		for i, opt := range card.Options {
+			cpOpt := opt
+			if opt.Class != nil {
+				v := *opt.Class
+				cpOpt.Class = &v
+			}
+			cp.Options[i] = cpOpt
+		}
+	}
+	if card.Evidence != nil {
+		ev := *card.Evidence
+		if len(card.Evidence.RunURLs) > 0 {
+			ev.RunURLs = slices.Clone(card.Evidence.RunURLs)
+		}
+		if len(card.Evidence.Links) > 0 {
+			ev.Links = slices.Clone(card.Evidence.Links)
+		}
+		if card.Evidence.IaC != nil {
+			iac := *card.Evidence.IaC
+			ev.IaC = &iac
+		}
+		cp.Evidence = &ev
+	}
+	return &cp
+}
+
 func loadQuestionCardFromFile(path, id string) (*tapQuestionCard, bool) {
-	return questionCardFileCache.getOrLoad(path, func(cleanPath string, _ int64) (*tapQuestionCard, bool) {
+	card, ok := questionCardFileCache.getOrLoad(path, func(cleanPath string, _ int64) (*tapQuestionCard, bool) {
 		b, err := os.ReadFile(cleanPath)
 		if err != nil {
 			return nil, false
 		}
-		var card tapQuestionCard
-		if err := json.Unmarshal(b, &card); err != nil {
+		var parsed tapQuestionCard
+		if err := json.Unmarshal(b, &parsed); err != nil {
 			return nil, false
 		}
-		return normalizeTapQuestionCard(id, card)
+		return normalizeTapQuestionCard(id, parsed)
 	})
+	if !ok || card == nil {
+		return nil, false
+	}
+	return cloneTapQuestionCard(card), true
 }
 
 func loadQuestionCard(id string) (*tapQuestionCard, bool) {
@@ -758,7 +809,23 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ensureTapStaticAssets()
-	base := s.getOrBuildInboxBase(r.Context(), s.now())
+	base, err := s.getOrBuildInboxBase(r.Context(), s.now())
+	if err != nil {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+		if errors.Is(err, context.DeadlineExceeded) {
+			tapPage(w, http.StatusGatewayTimeout, "Desk timeout", "Timed out building the desk view.")
+			return
+		}
+		if errors.Is(err, context.Canceled) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		s.logf("tap: build desk snapshot: %v", err)
+		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
+		return
+	}
 	wantGzip := acceptsGzip(r)
 
 	hdrBytes, bodyBytes, hit := base.getCachedHTMLParts(ident.SelfHost, wantGzip)
@@ -846,7 +913,22 @@ func (s *tapServer) handleInboxJSON(w http.ResponseWriter, r *http.Request) {
 		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "snapshot JSON is read-only (GET only)")
 		return
 	}
-	base := s.getOrBuildInboxBase(r.Context(), s.now())
+	base, err := s.getOrBuildInboxBase(r.Context(), s.now())
+	if err != nil {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+		if errors.Is(err, context.DeadlineExceeded) {
+			s.refuseJSON(w, http.StatusGatewayTimeout, "", "timed out building snapshot JSON")
+			return
+		}
+		if errors.Is(err, context.Canceled) {
+			s.refuseJSON(w, http.StatusServiceUnavailable, "", "request canceled")
+			return
+		}
+		s.logf("tap: build desk.json snapshot: %v", err)
+		s.refuseJSON(w, http.StatusInternalServerError, "", "could not build snapshot JSON")
+		return
+	}
 	wantGzip := acceptsGzip(r)
 	etag, payload, err := base.getOrBuildJSONWire(s, ident, wantGzip)
 	if err != nil {
@@ -1407,7 +1489,25 @@ func (s *tapServer) collectPendingDistillProposals() ([]inboxDistillProposal, er
 
 // buildInbox gathers all live queues without mutating any state.
 func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.Time) inboxSnapshot {
-	base := s.getOrBuildInboxBase(ctx, now)
+	base, err := s.getOrBuildInboxBase(ctx, now)
+	if err != nil || base == nil {
+		return inboxSnapshot{
+			Version:     1,
+			GeneratedAt: now,
+			Viewer: inboxViewer{
+				As:           s.fullCfg.operatorName(),
+				Device:       ident.Device,
+				User:         ident.User,
+				SelfHost:     ident.SelfHost,
+				PasskeyLabel: ident.PasskeyLabel,
+			},
+			Prompts:      []inboxPrompt{},
+			Questions:    []inboxQuestion{},
+			Plans:        []inboxPlan{},
+			Proposals:    []inboxDistillProposal{},
+			ReadyToMerge: []inboxReadyPR{},
+		}
+	}
 	return s.applyInboxViewer(base, ident)
 }
 
@@ -1450,11 +1550,26 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		cardReader    *inboxCardReader
 	)
 
-	var fetchWG sync.WaitGroup
+	var (
+		fetchWG       sync.WaitGroup
+		fetchPanicMu  sync.Mutex
+		fetchPanicVal any
+		fetchPanicked bool
+	)
 	runFetch := func(fn func()) {
 		fetchWG.Add(1)
 		go func() {
 			defer fetchWG.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					fetchPanicMu.Lock()
+					if !fetchPanicked {
+						fetchPanicked = true
+						fetchPanicVal = r
+					}
+					fetchPanicMu.Unlock()
+				}
+			}()
 			fn()
 		}()
 	}
@@ -1540,9 +1655,21 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	})
 	runFetch(func() { deskSummary = s.deskStatusNow(ctx) })
 	runFetch(func() { planDigests, planDigestErr = listPlanDigests() })
-	runFetch(func() { cardReader = newInboxCardReader(ctx) })
+	runFetch(func() {
+		if s.inbox != nil && s.inbox.cardReader != nil {
+			cardReader = s.inbox.cardReader(ctx)
+		} else {
+			cardReader = newInboxCardReader(ctx)
+		}
+	})
 
 	fetchWG.Wait()
+	if fetchPanicked {
+		panic(fetchPanicVal)
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
 
 	if activeWarn != "" {
 		snap.Warnings = append(snap.Warnings, activeWarn)
@@ -2024,7 +2151,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 				item.Class = inboxIntPtr(q.ClassN)
 				item.ClassText = q.Class
 			}
-			item.Recommendation = card.Recommendation
+			item.Recommendation = cloneTapCardRecommendation(card.Recommendation)
 			if item.Recommendation == nil {
 				item.Recommendation = extractNoteRecommendation(q.Lines)
 			}
@@ -2112,7 +2239,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 			item.Class = inboxIntPtr(cn)
 			item.ClassText = text
 		}
-		item.Recommendation = card.Recommendation
+		item.Recommendation = cloneTapCardRecommendation(card.Recommendation)
 		for _, co := range card.Options {
 			opt := inboxQuestionOption{
 				Number:      co.Number,
@@ -3341,7 +3468,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
         {{end}}
       </div>
       <div id="delegations-filter" class="sec-filter-host" data-filter-section="delegations"></div>
-      <div id="delegations-list">
+      <div id="delegations-list" data-total-count="{{len .Delegations}}">
       {{if eq (len .Delegations) 0}}
         <div class="sec-empty">No active, parked, or recent delegations.</div>
       {{end}}
@@ -3387,7 +3514,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
         <h2>In Progress (<span id="in-progress-head-count">{{.FleetCounts.InProgress}}</span>)</h2>
       </div>
       <div id="in-progress-filter" class="sec-filter-host" data-filter-section="in-progress"></div>
-      <div id="in-progress-list">
+      <div id="in-progress-list" data-total-count="{{len .InProgress}}">
       {{if eq (len .InProgress) 0}}
         <div class="sec-empty">No beads currently in progress.</div>
       {{end}}
@@ -3441,7 +3568,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       <div class="sec-head">
         <h2>Stale / Triage (<span id="stale-triage-head-count">{{.FleetCounts.StaleTriage}}</span>)</h2>
       </div>
-      <div id="stale-triage-list">
+      <div id="stale-triage-list" data-total-count="{{len .StaleTriage}}">
       {{if eq (len .StaleTriage) 0}}
         <div class="sec-empty">No items open or waiting longer than 7 days.</div>
       {{end}}
@@ -3493,7 +3620,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
         {{end}}
       </div>
       <div id="fleet-filter" class="sec-filter-host" data-filter-section="fleet"></div>
-      <div id="fleet-list">
+      <div id="fleet-list" data-total-count="{{len .Fleet}}">
       {{if eq (len .Fleet) 0}}
         <div class="sec-empty">No active fleet threads.</div>
       {{end}}

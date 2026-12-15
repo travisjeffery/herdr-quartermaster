@@ -307,15 +307,16 @@ func computeChildProgress(sets ...[]Bead) map[string]ChildProgress {
 
 // computeChildProgressForParents counts closed and total direct children per
 // parent bead across one or more bead slices without copying full Bead structs.
-// When wantParents is non-nil, parents outside wantParents are skipped.
+// When wantParents is non-nil, parents outside wantParents are skipped while
+// preserving exact mergeBeadSets semantics when cross-slice metadata diverges.
 func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead) map[string]ChildProgress {
 	type childInfo struct {
-		closed       bool
-		recency      time.Time
-		parent       string
-		extraParents []string
+		closed     bool
+		recency    time.Time
+		parent     string
+		hasDeps    bool
+		depParents []string
 	}
-	var seen map[string]childInfo
 	hasWantedParent := func(b *Bead) bool {
 		if wantParents == nil {
 			if b.Parent != "" && b.Parent != b.ID {
@@ -338,39 +339,59 @@ func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead)
 		}
 		return false
 	}
-	extractExtra := func(b *Bead) []string {
+	extractDepParents := func(b *Bead) []string {
 		if len(b.Dependencies) == 0 {
 			return nil
 		}
-		var extras []string
+		var deps []string
 		for _, d := range b.Dependencies {
-			if d.Type == "parent-child" && d.DependsOn != "" && d.DependsOn != b.ID && d.DependsOn != b.Parent {
-				if !slices.Contains(extras, d.DependsOn) {
-					extras = append(extras, d.DependsOn)
+			if d.Type == "parent-child" && d.DependsOn != "" && d.DependsOn != b.ID {
+				if !slices.Contains(deps, d.DependsOn) {
+					deps = append(deps, d.DependsOn)
 				}
 			}
 		}
-		return extras
+		return deps
 	}
+
+	// Pass 1: identify every bead ID that references a wanted parent in ANY
+	// slice so earlier slices lacking that parent are never dropped before
+	// merging across slices (exact mergeBeadSets equivalence).
+	var candidates map[string]struct{}
 	for _, list := range sets {
 		for i := range list {
 			b := &list[i]
-			if b.ID == "" {
+			if b.ID == "" || !hasWantedParent(b) {
 				continue
 			}
-			prev, exists := seen[b.ID]
-			if !exists && !hasWantedParent(b) {
-				continue
+			if candidates == nil {
+				candidates = make(map[string]struct{}, 64)
 			}
-			if seen == nil {
-				seen = make(map[string]childInfo, 128)
+			candidates[b.ID] = struct{}{}
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	// Pass 2: merge all occurrences of candidate IDs across all slices using
+	// the exact same recency, status, Parent, and Dependencies rules as
+	// mergeBeadEntry.
+	seen := make(map[string]childInfo, len(candidates))
+	for _, list := range sets {
+		for i := range list {
+			b := &list[i]
+			if _, ok := candidates[b.ID]; !ok {
+				continue
 			}
 			cur := childInfo{
-				closed:       b.Status == StatusClosed,
-				recency:      beadRecency(*b),
-				parent:       b.Parent,
-				extraParents: extractExtra(b),
+				closed:     b.Status == StatusClosed,
+				recency:    beadRecency(*b),
+				parent:     b.Parent,
+				hasDeps:    len(b.Dependencies) > 0,
+				depParents: extractDepParents(b),
 			}
+			prev, exists := seen[b.ID]
 			if !exists {
 				seen[b.ID] = cur
 				continue
@@ -382,14 +403,12 @@ func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead)
 			if pick.parent == "" && other.parent != "" {
 				pick.parent = other.parent
 			}
-			if len(pick.extraParents) == 0 && len(other.extraParents) > 0 {
-				pick.extraParents = other.extraParents
+			if !pick.hasDeps && other.hasDeps {
+				pick.hasDeps = true
+				pick.depParents = other.depParents
 			}
 			seen[b.ID] = pick
 		}
-	}
-	if len(seen) == 0 {
-		return nil
 	}
 	type tally struct {
 		done  int
@@ -418,7 +437,7 @@ func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead)
 	}
 	for id, info := range seen {
 		addTally(info.parent, id, info.closed)
-		for _, ep := range info.extraParents {
+		for _, ep := range info.depParents {
 			if ep != info.parent {
 				addTally(ep, id, info.closed)
 			}

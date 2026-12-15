@@ -267,15 +267,25 @@ func redactInboxQuestion(q *inboxQuestion) {
 	q.Question = redactDeskFullText(q.Question)
 	q.Details = redactDeskFullText(q.Details)
 	q.RunCommand = redactDeskFullText(q.RunCommand)
-	for i := range q.Lines {
-		q.Lines[i] = redactDeskFullText(q.Lines[i])
+	if len(q.Lines) > 0 {
+		lines := slices.Clone(q.Lines)
+		for i := range lines {
+			lines[i] = redactDeskFullText(lines[i])
+		}
+		q.Lines = lines
 	}
 	if q.Recommendation != nil {
-		q.Recommendation.Rationale = redactDeskFullText(q.Recommendation.Rationale)
+		rec := *q.Recommendation
+		rec.Rationale = redactDeskFullText(rec.Rationale)
+		q.Recommendation = &rec
 	}
-	for i := range q.Options {
-		q.Options[i].Label = redactDeskFullText(q.Options[i].Label)
-		q.Options[i].Description = redactDeskFullText(q.Options[i].Description)
+	if len(q.Options) > 0 {
+		opts := slices.Clone(q.Options)
+		for i := range opts {
+			opts[i].Label = redactDeskFullText(opts[i].Label)
+			opts[i].Description = redactDeskFullText(opts[i].Description)
+		}
+		q.Options = opts
 	}
 }
 

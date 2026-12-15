@@ -287,7 +287,7 @@ const findByAttr = (root, attr, expected) => {
   return out;
 };
 
-const createWindowedDeskEnv = (fetchHandler) => {
+const createWindowedDeskEnv = (fetchHandler, beforeBoot = null) => {
   const doc = new MockDocument();
   const mk = (tag, id = '', cls = '') => {
     const n = doc.createElement(tag);
@@ -383,6 +383,10 @@ const createWindowedDeskEnv = (fetchHandler) => {
     console,
   };
   win.window = win;
+
+  if (typeof beforeBoot === 'function') {
+    beforeBoot({ doc, shell, header, mk });
+  }
 
   const ctx = vm.createContext(win);
   vm.runInContext(markdownSource, ctx, { filename: 'markdown.js' });
@@ -808,4 +812,446 @@ test('windowed stale-triage refresh preserves open inline Close popover, reason 
   assert.strictEqual(env.doc.activeElement, reasonAfter, 'inline Close input must keep focus');
   assert.equal(reasonAfter.selectionStart, 5);
   assert.equal(reasonAfter.selectionEnd, 12);
+});
+
+const seedSSRInProgressWindow = ({ doc, mk }, renderedItems, totalCount) => {
+  const list = doc.getElementById('in-progress-list');
+  list.setAttribute('data-total-count', String(totalCount));
+  doc.getElementById('in-progress-head-count').textContent = String(totalCount);
+  doc.getElementById('qm-in-progress-count').textContent = String(totalCount);
+  for (const item of renderedItems) {
+    const card = mk('article', '', 'fleet-row vis-card');
+    card.setAttribute('data-vis-bead', item.bead);
+    card.setAttribute('data-expand-section', 'in-progress');
+    card.setAttribute('data-expand-bead', item.bead);
+    card.setAttribute('data-filter-item', '1');
+    card.setAttribute('data-filter-id', item.bead);
+    card.setAttribute('data-filter-bead', item.bead);
+    card.setAttribute('data-filter-title', item.title);
+    if (item.repo) card.setAttribute('data-filter-repo', item.repo);
+    if (item.stage) card.setAttribute('data-filter-stage', item.stage);
+    card.setAttribute('data-filter-status', item.status || 'in_progress');
+    if (item.agent_kind) card.setAttribute('data-filter-agent-kind', item.agent_kind);
+    if (item.agent_status) card.setAttribute('data-filter-agent-status', item.agent_status);
+    card.appendChild(mk('div', '', 'fleet-row-title'));
+    card.lastChild.textContent = item.title;
+    list.appendChild(card);
+  }
+  const rem = totalCount - renderedItems.length;
+  if (rem > 0) {
+    const more = mk('div', '', 'list-window-more');
+    more.setAttribute('data-window-more', 'in-progress');
+    more.setAttribute('data-window-shown', String(renderedItems.length));
+    more.setAttribute('data-window-total', String(totalCount));
+    const status = mk('span', '', 'list-window-status');
+    status.textContent = `Showing ${renderedItems.length} of ${totalCount}`;
+    const btn = mk('button', '', 'btn btn-sm list-window-btn');
+    btn.setAttribute('data-window-expand', 'in-progress');
+    btn.textContent = `Show more (${rem} remaining)`;
+    more.appendChild(status);
+    more.appendChild(btn);
+    list.appendChild(more);
+  }
+};
+
+const seedSSRStaleWindow = ({ doc, mk }, renderedItems, totalCount) => {
+  const list = doc.getElementById('stale-triage-list');
+  list.setAttribute('data-total-count', String(totalCount));
+  doc.getElementById('stale-triage-head-count').textContent = String(totalCount);
+  doc.getElementById('qm-stale-count').textContent = String(totalCount);
+  for (const item of renderedItems) {
+    const card = mk('article', '', 'fleet-row vis-card triage-card');
+    card.setAttribute('data-triage-bead', item.bead);
+    card.setAttribute('data-triage-signal', item.signal || 'prioritize');
+    if (item.reason) card.setAttribute('data-triage-reason', item.reason);
+    const head = mk('div', '', 'fleet-row-head');
+    const actions = mk('span', '', 'row-head-actions');
+    const closeBtn = mk('button', '', 'btn btn-xs row-close-btn');
+    closeBtn.setAttribute('data-close-bead', item.bead);
+    closeBtn.setAttribute('data-close-section', 'stale-triage');
+    closeBtn.setAttribute('data-close-signal', item.signal || 'prioritize');
+    if (item.reason) closeBtn.setAttribute('data-close-reason', item.reason);
+    closeBtn.setAttribute('aria-expanded', 'false');
+    closeBtn.textContent = 'Close';
+    actions.appendChild(closeBtn);
+    head.appendChild(actions);
+    card.appendChild(head);
+    const title = mk('div', '', 'fleet-row-title');
+    title.textContent = item.title;
+    card.appendChild(title);
+    list.appendChild(card);
+  }
+  const rem = totalCount - renderedItems.length;
+  if (rem > 0) {
+    const more = mk('div', '', 'list-window-more');
+    more.setAttribute('data-window-more', 'stale-triage');
+    more.setAttribute('data-window-shown', String(renderedItems.length));
+    more.setAttribute('data-window-total', String(totalCount));
+    const status = mk('span', '', 'list-window-status');
+    status.textContent = `Showing ${renderedItems.length} of ${totalCount}`;
+    const btn = mk('button', '', 'btn btn-sm list-window-btn');
+    btn.setAttribute('data-window-expand', 'stale-triage');
+    btn.textContent = `Show more (${rem} remaining)`;
+    more.appendChild(status);
+    more.appendChild(btn);
+    list.appendChild(more);
+  }
+};
+
+test('normal handoff_overflow=0 SSR load binds SSR Show more and expands beyond 40 (including when daemon is offline)', async () => {
+  const ipItems = makeInProgressList(95);
+  const staleItems = makeStaleList(95);
+  const payload = JSON.stringify({
+    version: 1,
+    viewer: { as: 'operator', device: 'phone', self_host: false },
+    in_progress: ipItems,
+    stale_triage: staleItems,
+    fleet: [],
+    delegations: [],
+    handoff_results: [],
+    fleet_counts: { in_progress: 95, stale_triage: 95, total_threads: 0 },
+  });
+
+  // Case A: desk daemon offline (503) + SSR Show more clicked BEFORE /desk.json resolves.
+  let releaseDeskJSON;
+  const deskJSONGate = new Promise((resolve) => {
+    releaseDeskJSON = resolve;
+  });
+  let deskJSONCalls = 0;
+
+  const offlineEnv = createWindowedDeskEnv(
+    async (url) => {
+      const u = String(url);
+      if (u.startsWith('/desk/snapshot')) {
+        return {
+          status: 503,
+          ok: false,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify({ error: 'desk daemon offline' }),
+        };
+      }
+      if (u === '/desk.json') {
+        deskJSONCalls += 1;
+        await deskJSONGate;
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json', etag: '"ssr-offline-v1"' }),
+          text: async () => payload,
+        };
+      }
+      return { status: 404, ok: false, headers: new Headers(), text: async () => '{}' };
+    },
+    (domCtx) => {
+      seedSSRInProgressWindow(domCtx, ipItems.slice(0, 40), ipItems.length);
+      seedSSRStaleWindow(domCtx, staleItems.slice(0, 40), staleItems.length);
+    },
+  );
+
+  const ipListOffline = offlineEnv.doc.getElementById('in-progress-list');
+  const ssrExpandBtn = findByAttr(ipListOffline, 'data-window-expand', 'in-progress')[0];
+  assert.ok(ssrExpandBtn, 'expected SSR Show more button');
+  assert.equal(findByAttr(ipListOffline, 'data-vis-bead').length, 40);
+
+  // Click the original SSR button before /desk.json has resolved.
+  ssrExpandBtn.click();
+  assert.equal(ssrExpandBtn.disabled, true);
+
+  releaseDeskJSON();
+  await offlineEnv.drain();
+
+  assert.equal(deskJSONCalls, 1, 'concurrent hydration and SSR Show more should share one /desk.json request');
+  assert.equal(findByAttr(ipListOffline, 'data-vis-bead').length, 80);
+
+  const nextExpandBtn = findByAttr(ipListOffline, 'data-window-expand', 'in-progress')[0];
+  assert.ok(nextExpandBtn, 'expected Show more button for remaining 15 items');
+  nextExpandBtn.click();
+  assert.equal(findByAttr(ipListOffline, 'data-vis-bead').length, 95);
+  assert.equal(findByAttr(ipListOffline, 'data-window-expand', 'in-progress').length, 0);
+
+  // Case B: normal live SSR boot with handoff_overflow: 0.
+  const liveEnv = createWindowedDeskEnv(
+    async (url) => {
+      const u = String(url);
+      if (u.startsWith('/desk/snapshot')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () =>
+            JSON.stringify({
+              snapshot: {
+                stream_id: 's1',
+                last_seq: 1,
+                cursor: 's1:1',
+                status: { alive: false, phase: 'none' },
+                events: [],
+                inputs: [],
+                uncertain_inputs: [],
+                handoff_refs: [],
+                handoff_overflow: 0,
+              },
+            }),
+        };
+      }
+      if (u === '/desk.json') {
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json', etag: '"ssr-live-v1"' }),
+          text: async () => payload,
+        };
+      }
+      return { status: 404, ok: false, headers: new Headers(), text: async () => '{}' };
+    },
+    (domCtx) => {
+      seedSSRInProgressWindow(domCtx, ipItems.slice(0, 40), ipItems.length);
+      seedSSRStaleWindow(domCtx, staleItems.slice(0, 40), staleItems.length);
+    },
+  );
+
+  await liveEnv.drain();
+  const ipListLive = liveEnv.doc.getElementById('in-progress-list');
+  const staleListLive = liveEnv.doc.getElementById('stale-triage-list');
+  assert.equal(findByAttr(ipListLive, 'data-vis-bead').length, 40);
+  findByAttr(ipListLive, 'data-window-expand', 'in-progress')[0].click();
+  assert.equal(findByAttr(ipListLive, 'data-vis-bead').length, 80);
+  findByAttr(staleListLive, 'data-window-expand', 'stale-triage')[0].click();
+  assert.equal(findByAttr(staleListLive, 'data-triage-bead').length, 80);
+});
+
+test('normal handoff_overflow=0 SSR load searches and filters deep items (>= 40) with exact totals and accurate .list-window-more', async () => {
+  const ipItems = makeInProgressList(95);
+  // Make item 92 (index 91, >= 40) use a unique repo only present beyond the initial 40 SSR slice.
+  ipItems[91].repo = 'deep-ops';
+  ipItems[91].title = 'Deep backlog rollout target';
+  ipItems[91].stage = 'review';
+  const payload = JSON.stringify({
+    version: 1,
+    viewer: { as: 'operator', device: 'phone', self_host: false },
+    in_progress: ipItems,
+    stale_triage: [],
+    fleet: [],
+    delegations: [],
+    handoff_results: [],
+    fleet_counts: { in_progress: 95, stale_triage: 0, total_threads: 0 },
+  });
+
+  let releaseDeskJSON;
+  const deskJSONGate = new Promise((resolve) => {
+    releaseDeskJSON = resolve;
+  });
+
+  const env = createWindowedDeskEnv(
+    async (url) => {
+      const u = String(url);
+      if (u.startsWith('/desk/snapshot')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () =>
+            JSON.stringify({
+              snapshot: {
+                stream_id: 's1',
+                last_seq: 1,
+                cursor: 's1:1',
+                status: { alive: false, phase: 'none' },
+                events: [],
+                inputs: [],
+                uncertain_inputs: [],
+                handoff_refs: [],
+                handoff_overflow: 0,
+              },
+            }),
+        };
+      }
+      if (u === '/desk.json') {
+        await deskJSONGate;
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json', etag: '"deep-v1"' }),
+          text: async () => payload,
+        };
+      }
+      return { status: 404, ok: false, headers: new Headers(), text: async () => '{}' };
+    },
+    (domCtx) => {
+      seedSSRInProgressWindow(domCtx, ipItems.slice(0, 40), ipItems.length);
+    },
+  );
+
+  const ipSec = env.doc.getElementById('in-progress');
+  const ipList = env.doc.getElementById('in-progress-list');
+  const searchInput = findByAttr(ipSec, 'data-filter-search', 'in-progress')[0];
+  const filterCount = findByAttr(ipSec, 'data-filter-count', 'in-progress')[0];
+  assert.ok(searchInput && filterCount);
+
+  // Search for an item at index >= 40 BEFORE /desk.json resolves:
+  // must use the true full total (95, never 40) and hide the SSR .list-window-more footer.
+  searchInput.value = 'work-0092';
+  searchInput.dispatch('input');
+  assert.equal(filterCount.textContent, 'Showing 0 of 95');
+  const ssrMoreDuringFilter = findByAttr(ipList, 'data-window-more', 'in-progress')[0];
+  assert.ok(ssrMoreDuringFilter && ssrMoreDuringFilter.classList.contains('hidden'));
+
+  // Once /desk.json resolves, the full backing list hydrates and displays work-0092 with exact count.
+  releaseDeskJSON();
+  await env.drain();
+  const deepMatches = findByAttr(ipList, 'data-vis-bead', 'work-0092');
+  assert.equal(deepMatches.length, 1);
+  assert.equal(filterCount.textContent, 'Showing 1 of 95');
+  assert.equal(findByAttr(ipList, 'data-window-more', 'in-progress').length, 0);
+
+  // Clear filter -> restores 40-card window with accurate footer.
+  const clearBtn = findByAttr(ipSec, 'data-filter-clear', 'in-progress')[0];
+  clearBtn.click();
+  await env.drain();
+  assert.equal(findByAttr(ipList, 'data-vis-bead').length, 40);
+  const restoredMore = findByAttr(ipList, 'data-window-more', 'in-progress')[0];
+  assert.ok(restoredMore && !restoredMore.classList.contains('hidden'));
+  assert.equal(restoredMore.getAttribute('data-window-total'), '95');
+
+  // Repo chip derived from index >= 40 ('deep-ops') is present and filters accurately.
+  const deepRepoChip = findByAttr(ipSec, 'data-filter-repo-chip', 'deep-ops')[0];
+  assert.ok(deepRepoChip, 'repo chip from deep item (>= 40) must appear after hydration');
+  deepRepoChip.click();
+  assert.equal(findByAttr(ipList, 'data-vis-bead', 'work-0092').length, 1);
+  assert.equal(filterCount.textContent, 'Showing 1 of 95');
+  assert.equal(findByAttr(ipList, 'data-window-more', 'in-progress').length, 0);
+
+  // Broad stage chip matching > 40 items updates .list-window-more to match filtered total, not 95.
+  clearBtn.click();
+  const workingChip = findByAttr(ipSec, 'data-filter-stage-chip', 'working')[0];
+  assert.ok(workingChip);
+  workingChip.click();
+  assert.equal(filterCount.textContent, 'Showing 95 of 95');
+  const filteredMore = findByAttr(ipList, 'data-window-more', 'in-progress')[0];
+  assert.ok(filteredMore);
+  assert.equal(filteredMore.getAttribute('data-window-shown'), '40');
+  assert.equal(filteredMore.getAttribute('data-window-total'), '95');
+});
+
+test('closing an SSR stale card before sectionStore loads decrements the true total count instead of rendered slice length', async () => {
+  const totalInitial = 681;
+  let staleItems = makeStaleList(totalInitial);
+  let releaseDeskJSON;
+  const deskJSONGate = new Promise((resolve) => {
+    releaseDeskJSON = resolve;
+  });
+  const closedBeads = [];
+
+  const env = createWindowedDeskEnv(
+    async (url, init = {}) => {
+      const u = String(url);
+      if (u.startsWith('/desk/snapshot')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () =>
+            JSON.stringify({
+              snapshot: {
+                stream_id: 's1',
+                last_seq: 1,
+                cursor: 's1:1',
+                status: { alive: false, phase: 'none' },
+                events: [],
+                inputs: [],
+                uncertain_inputs: [],
+                handoff_refs: [],
+                handoff_overflow: 0,
+              },
+            }),
+        };
+      }
+      if (u === '/desk/close') {
+        const req = JSON.parse(init?.body || '{}');
+        closedBeads.push(req.bead);
+        staleItems = staleItems.filter((it) => it.bead !== req.bead);
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () =>
+            JSON.stringify({ ok: true, bead: req.bead, status: 'closed', message: `Closed ${req.bead}` }),
+        };
+      }
+      if (u === '/desk.json') {
+        await deskJSONGate;
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json', etag: `"stale-${staleItems.length}"` }),
+          text: async () =>
+            JSON.stringify({
+              version: 1,
+              viewer: { as: 'operator', device: 'phone', self_host: false },
+              in_progress: [],
+              stale_triage: staleItems,
+              fleet: [],
+              delegations: [],
+              handoff_results: [],
+              fleet_counts: { stale_triage: staleItems.length },
+            }),
+        };
+      }
+      return { status: 404, ok: false, headers: new Headers(), text: async () => '{}' };
+    },
+    (domCtx) => {
+      seedSSRStaleWindow(domCtx, staleItems.slice(0, 40), totalInitial);
+    },
+  );
+
+  const staleList = env.doc.getElementById('stale-triage-list');
+  assert.equal(env.doc.getElementById('stale-triage-head-count').textContent, '681');
+  assert.equal(env.doc.getElementById('qm-stale-count').textContent, '681');
+  assert.equal(findByAttr(staleList, 'data-triage-bead').length, 40);
+
+  // Close stale-0001 while /desk.json is STILL gated (sectionStore not yet hydrated).
+  const closeOne = async (beadId) => {
+    const closeBtn = findByAttr(staleList, 'data-close-bead', beadId)[0];
+    assert.ok(closeBtn, `missing close button for ${beadId}`);
+    closeBtn.click();
+    const reasonInput = findByAttr(staleList, 'data-close-reason-input', '1')[0];
+    assert.ok(reasonInput);
+    reasonInput.value = 'Superseded';
+    reasonInput.dispatch('input');
+    const confirmBtn = findByAttr(staleList, 'data-close-confirm', beadId)[0];
+    assert.ok(confirmBtn);
+    confirmBtn.click();
+    await env.drain();
+  };
+
+  await closeOne('stale-0001');
+  assert.deepEqual(closedBeads, ['stale-0001']);
+  assert.equal(findByAttr(staleList, 'data-triage-bead').length, 39);
+  assert.equal(env.doc.getElementById('stale-triage-head-count').textContent, '680');
+  assert.equal(env.doc.getElementById('qm-stale-count').textContent, '680');
+  assert.equal(staleList.getAttribute('data-total-count'), '680');
+  const moreAfter1 = findByAttr(staleList, 'data-window-more', 'stale-triage')[0];
+  assert.ok(moreAfter1);
+  assert.equal(moreAfter1.getAttribute('data-window-shown'), '39');
+  assert.equal(moreAfter1.getAttribute('data-window-total'), '680');
+  assert.ok(moreAfter1.textContent.includes('Showing 39 of 680'));
+  assert.ok(moreAfter1.textContent.includes('Show more (641 remaining)'));
+
+  // Closing a second SSR card before sectionStore loads decrements 680 -> 679 (never 38).
+  await closeOne('stale-0002');
+  assert.equal(findByAttr(staleList, 'data-triage-bead').length, 38);
+  assert.equal(env.doc.getElementById('stale-triage-head-count').textContent, '679');
+  assert.equal(env.doc.getElementById('qm-stale-count').textContent, '679');
+  const moreAfter2 = findByAttr(staleList, 'data-window-more', 'stale-triage')[0];
+  assert.equal(moreAfter2.getAttribute('data-window-shown'), '38');
+  assert.equal(moreAfter2.getAttribute('data-window-total'), '679');
+
+  // Releasing /desk.json hydrates sectionStore cleanly with 679 items and working Show more.
+  releaseDeskJSON();
+  await env.drain();
+  assert.equal(env.doc.getElementById('stale-triage-head-count').textContent, '679');
+  assert.equal(env.doc.getElementById('qm-stale-count').textContent, '679');
+  assert.equal(findByAttr(staleList, 'data-triage-bead').length, 40);
+  findByAttr(staleList, 'data-window-expand', 'stale-triage')[0].click();
+  assert.equal(findByAttr(staleList, 'data-triage-bead').length, 80);
 });

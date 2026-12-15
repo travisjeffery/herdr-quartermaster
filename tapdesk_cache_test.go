@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -156,7 +158,10 @@ func TestTapDeskCacheViewerIsolationAndFreshNonces(t *testing.T) {
 
 	// Also verify self-host overlay isolates Viewer.SelfHost, PasskeyLabel, and Autonomy.SelfHost
 	// without rebuilding the cached base snapshot.
-	base := s.getOrBuildInboxBase(context.Background(), now)
+	base, err := s.getOrBuildInboxBase(context.Background(), now)
+	if err != nil {
+		t.Fatalf("getOrBuildInboxBase: %v", err)
+	}
 	selfSnap := s.applyInboxViewer(base, tapIdentity{
 		Device:       "workstation",
 		User:         "owner@example.test",
@@ -305,8 +310,9 @@ func TestTapDeskCacheAuthBeforeCacheAnd304(t *testing.T) {
 		}
 	}
 
-	// Weak ETag match (RFC 9110) also yields 304 for authorized viewer.
+	// Weak ETag match (RFC 9110) on the matching representation also yields 304 for authorized viewer.
 	recWeak304 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders(
+		"Accept-Encoding", "gzip",
 		"If-None-Match", "W/"+etag,
 	), "100.64.2.10:50001")
 	if recWeak304.Code != http.StatusNotModified {
@@ -1023,4 +1029,542 @@ func TestRedactSourceSecretsPreFilterEquivalence(t *testing.T) {
 	if strings.Contains(tapGot, "abcdefghij1234") || !strings.Contains(tapGot, "/tap/[REDACTED]") {
 		t.Fatalf("redactDeskFullText leaked tap path: %q", tapGot)
 	}
+}
+
+func TestTapDeskETagEncodingQualification(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	inbox := &tapInboxEnv{
+		deriveActiveFromNonClosed: true,
+		nonClosed: func() ([]Bead, error) {
+			return []Bead{{ID: "work-601", Title: "ETag encoding check", Status: StatusInProgress, UpdatedAt: now}}, nil
+		},
+		closed:    func() ([]Bead, error) { return nil, nil },
+		agents:    func() ([]Agent, error) { return nil, nil },
+		loadState: func() TickerState { return TickerState{} },
+	}
+	whois := func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "phone", User: "operator@example.test"}, nil
+	}
+	s, _ := newDeskCacheTestServer(t, []string{"phone"}, inbox, whois)
+
+	recGz := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.8.10:50001")
+	if recGz.Code != http.StatusOK || recGz.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("gzip /desk.json = %d ce=%q", recGz.Code, recGz.Header().Get("Content-Encoding"))
+	}
+	etagGz := recGz.Header().Get("ETag")
+	if !strings.HasSuffix(etagGz, `-gzip"`) {
+		t.Fatalf("gzip ETag = %q, want -gzip suffix", etagGz)
+	}
+
+	recRaw := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders("Accept-Encoding", "gzip;q=0"), "100.64.8.10:50001")
+	if recRaw.Code != http.StatusOK || recRaw.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("identity /desk.json = %d ce=%q", recRaw.Code, recRaw.Header().Get("Content-Encoding"))
+	}
+	etagRaw := recRaw.Header().Get("ETag")
+	if etagRaw == "" || etagRaw == etagGz || strings.HasSuffix(etagRaw, `-gzip"`) {
+		t.Fatalf("identity ETag = %q must differ from gzip ETag = %q", etagRaw, etagGz)
+	}
+
+	// Cross-encoding If-None-Match MUST NOT return 304 (RFC 9110 §8.8.3.3).
+	recRawWithGzETag := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders(
+		"Accept-Encoding", "gzip;q=0",
+		"If-None-Match", etagGz,
+	), "100.64.8.10:50001")
+	if recRawWithGzETag.Code != http.StatusOK || recRawWithGzETag.Header().Get("ETag") != etagRaw {
+		t.Fatalf("identity req with gzip ETag = %d etag=%q, want 200 etag=%q", recRawWithGzETag.Code, recRawWithGzETag.Header().Get("ETag"), etagRaw)
+	}
+
+	recGzWithRawETag := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders(
+		"Accept-Encoding", "gzip",
+		"If-None-Match", etagRaw,
+	), "100.64.8.10:50001")
+	if recGzWithRawETag.Code != http.StatusOK || recGzWithRawETag.Header().Get("ETag") != etagGz {
+		t.Fatalf("gzip req with identity ETag = %d etag=%q, want 200 etag=%q", recGzWithRawETag.Code, recGzWithRawETag.Header().Get("ETag"), etagGz)
+	}
+
+	// Same-encoding If-None-Match returns 304 for both identity and gzip.
+	recRaw304 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders(
+		"Accept-Encoding", "gzip;q=0",
+		"If-None-Match", etagRaw,
+	), "100.64.8.10:50001")
+	if recRaw304.Code != http.StatusNotModified || recRaw304.Header().Get("ETag") != etagRaw {
+		t.Fatalf("identity req with identity ETag = %d etag=%q, want 304", recRaw304.Code, recRaw304.Header().Get("ETag"))
+	}
+
+	recGz304 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders(
+		"Accept-Encoding", "gzip",
+		"If-None-Match", etagGz,
+	), "100.64.8.10:50001")
+	if recGz304.Code != http.StatusNotModified || recGz304.Header().Get("ETag") != etagGz {
+		t.Fatalf("gzip req with gzip ETag = %d etag=%q, want 304", recGz304.Code, recGz304.Header().Get("ETag"))
+	}
+}
+
+func TestTapDeskQuestionCardCacheNoRaceOrMutation(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	const beadID = "work-701"
+	const rawRationale = "Proceed using token ghp_1234567890abcdef and Authorization: Bearer supersecret999"
+	const rawOptDesc = "Uses client_secret=optionsecret123 during verification"
+
+	bead := Bead{
+		ID:        beadID,
+		Title:     "Approve release step",
+		Status:    StatusNeedsMe,
+		Priority:  1,
+		Notes:     "QUESTION: Proceed with rollout?\nOPTIONS:\n1. Proceed\n2. Hold\nCLASS: 5 — rollout",
+		CreatedAt: now.Add(-2 * time.Hour),
+		UpdatedAt: now.Add(-10 * time.Minute),
+	}
+
+	inbox := &tapInboxEnv{
+		deriveActiveFromNonClosed: true,
+		nonClosed:                 func() ([]Bead, error) { return []Bead{bead}, nil },
+		closed:                    func() ([]Bead, error) { return nil, nil },
+		agents:                    func() ([]Agent, error) { return nil, nil },
+		loadState:                 func() TickerState { return TickerState{} },
+	}
+	whois := func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "phone", User: "operator@example.test"}, nil
+	}
+	s, _ := newDeskCacheTestServer(t, []string{"phone"}, inbox, whois)
+	s.deskTasks = &tapTaskEnv{
+		show: func(_ context.Context, id string) (tapTaskRecord, error) {
+			if id != beadID {
+				return tapTaskRecord{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+			}
+			return tapTaskRecord{Bead: bead}, nil
+		},
+		listAll: func(_ context.Context) ([]Bead, error) { return []Bead{bead}, nil },
+	}
+
+	// Seed a file-backed question.json with secret-like text in Recommendation and Options.
+	cardDir := tapBeadCardDir(beadID)
+	if err := os.MkdirAll(cardDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cardPath := filepath.Join(cardDir, "question.json")
+	cls5 := 5
+	cardJSON, err := json.Marshal(tapQuestionCard{
+		Version:  1,
+		Bead:     beadID,
+		Question: "Proceed with release?",
+		Class:    &cls5,
+		Recommendation: &tapCardRecommendation{
+			Option:    1,
+			Rationale: rawRationale,
+		},
+		Options: []tapCardOption{
+			{Number: 1, Label: "Proceed", Description: rawOptDesc, Class: &cls5},
+			{Number: 2, Label: "Hold"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cardPath, cardJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-warm questionCardFileCache before hammering concurrently.
+	initialCard, ok := loadQuestionCardFromFile(cardPath, beadID)
+	if !ok || initialCard == nil || initialCard.Recommendation == nil || initialCard.Recommendation.Rationale != rawRationale {
+		t.Fatalf("initial cached card unexpected: %+v", initialCard)
+	}
+
+	// Hammer GET /desk, GET /desk.json, GET /desk/tasks/<id>, and GET /desk/tasks/<id>.json
+	// concurrently while invalidating the inbox cache so buildQuestionItemWithCards and
+	// redactInboxQuestion execute concurrently against the same file-backed card.
+	const workers = 18
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*8)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for iter := 0; iter < 6; iter++ {
+				switch (idx + iter) % 4 {
+				case 0:
+					s.invalidateInboxCache()
+					rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.9.10:50001")
+					if rec.Code != http.StatusOK {
+						errCh <- fmt.Errorf("GET /desk = %d", rec.Code)
+						return
+					}
+				case 1:
+					rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.9.10:50002")
+					if rec.Code != http.StatusOK {
+						errCh <- fmt.Errorf("GET /desk.json = %d", rec.Code)
+						return
+					}
+				case 2:
+					rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/tasks/"+beadID, nil, nil, "100.64.9.10:50003")
+					if rec.Code != http.StatusOK {
+						errCh <- fmt.Errorf("GET /desk/tasks/%s = %d", beadID, rec.Code)
+						return
+					}
+					body := rec.Body.String()
+					if strings.Contains(body, "ghp_1234567890abcdef") || strings.Contains(body, "supersecret999") || strings.Contains(body, "optionsecret123") {
+						errCh <- fmt.Errorf("GET /desk/tasks/%s leaked unredacted secret", beadID)
+						return
+					}
+				case 3:
+					rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/tasks/"+beadID+".json", nil, nil, "100.64.9.10:50004")
+					if rec.Code != http.StatusOK {
+						errCh <- fmt.Errorf("GET /desk/tasks/%s.json = %d", beadID, rec.Code)
+						return
+					}
+					body := rec.Body.String()
+					if strings.Contains(body, "ghp_1234567890abcdef") || strings.Contains(body, "supersecret999") || strings.Contains(body, "optionsecret123") {
+						errCh <- fmt.Errorf("GET /desk/tasks/%s.json leaked unredacted secret", beadID)
+						return
+					}
+					if !strings.Contains(body, "[REDACTED]") {
+						errCh <- fmt.Errorf("GET /desk/tasks/%s.json missing [REDACTED] marker", beadID)
+						return
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for cerr := range errCh {
+		t.Error(cerr)
+	}
+
+	// Verify the cached questionCardFileCache entry was NEVER mutated in place.
+	afterCard, ok := loadQuestionCardFromFile(cardPath, beadID)
+	if !ok || afterCard == nil || afterCard.Recommendation == nil {
+		t.Fatalf("cached card missing after concurrent reads: %+v", afterCard)
+	}
+	if afterCard.Recommendation.Rationale != rawRationale {
+		t.Fatalf("cached card Recommendation.Rationale mutated in place: got %q, want %q", afterCard.Recommendation.Rationale, rawRationale)
+	}
+	if len(afterCard.Options) == 0 || afterCard.Options[0].Description != rawOptDesc {
+		t.Fatalf("cached card Options[0].Description mutated in place: got %+v", afterCard.Options)
+	}
+}
+
+func doDeskReqWithCtx(ctx context.Context, s *tapServer, method, target string, hdrs http.Header, remoteAddr string) *httptest.ResponseRecorder {
+	req := httptest.NewRequestWithContext(ctx, method, target, nil)
+	req.RemoteAddr = remoteAddr
+	for k, vals := range hdrs {
+		for _, v := range vals {
+			req.Header.Add(k, v)
+		}
+	}
+	rec := httptest.NewRecorder()
+	s.handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestTapDeskSingleflightLeaderCancelDoesNotPoisonCache(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	const beadID = "work-801"
+
+	// Real Unix socket listener standing in for the live desk daemon status RPC,
+	// blocking until the test releases the gate AFTER Client A cancels r.Context().
+	sockDir, err := os.MkdirTemp("", "qm-desk-sf-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "d.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	deskEntered := make(chan struct{}, 4)
+	cardsEntered := make(chan struct{}, 4)
+	nonClosedEntered := make(chan struct{}, 4)
+	releaseGate := make(chan struct{})
+	var deskSrvWG sync.WaitGroup
+	deskSrvWG.Add(1)
+	go func() {
+		defer deskSrvWG.Done()
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_, _ = bufio.NewReader(c).ReadBytes('\n')
+				select {
+				case deskEntered <- struct{}{}:
+				default:
+				}
+				<-releaseGate
+				reply := DeskDaemonReply{
+					OK: true,
+					Status: &DeskDaemonStatus{
+						Alive:     true,
+						Phase:     "ready",
+						SessionID: "sess-live-801",
+					},
+				}
+				b, _ := json.Marshal(reply)
+				_, _ = c.Write(append(b, '\n'))
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		deskSrvWG.Wait()
+	})
+
+	var nonClosedCalls atomic.Int64
+	var cardsSawCanceled atomic.Bool
+	bead := Bead{
+		ID:        beadID,
+		Title:     "Verify canary rollout",
+		Status:    StatusNeedsMe,
+		Priority:  1,
+		Notes:     "QUESTION: Deploy canary?\nOPTIONS:\n1. Yes\n2. Hold\nCLASS: 5 — rollout",
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now.Add(-5 * time.Minute),
+	}
+	inbox := &tapInboxEnv{
+		deriveActiveFromNonClosed: true,
+		nonClosed: func() ([]Bead, error) {
+			if nonClosedCalls.Add(1) == 1 {
+				nonClosedEntered <- struct{}{}
+				<-releaseGate
+			}
+			return []Bead{bead}, nil
+		},
+		closed:    func() ([]Bead, error) { return nil, nil },
+		agents:    func() ([]Agent, error) { return nil, nil },
+		loadState: func() TickerState { return TickerState{} },
+		cardReader: func(ctx context.Context) *inboxCardReader {
+			cardsEntered <- struct{}{}
+			<-releaseGate
+			if ctx.Err() != nil {
+				cardsSawCanceled.Store(true)
+				return &inboxCardReader{pgEnabled: true, pgErr: ctx.Err()}
+			}
+			return &inboxCardReader{
+				pgEnabled: true,
+				questionFn: func(id string) (*tapQuestionCard, bool) {
+					if id != beadID {
+						return nil, false
+					}
+					return &tapQuestionCard{
+						Version:  1,
+						Bead:     beadID,
+						Question: "Deploy canary?",
+						Options:  []tapCardOption{{Number: 1, Label: "Yes"}, {Number: 2, Label: "Hold"}},
+					}, true
+				},
+				milestonesFn: func(id string, limit int) []tapMilestoneCard {
+					if id != beadID {
+						return nil
+					}
+					return []tapMilestoneCard{{
+						Version: 1,
+						At:      now.Add(-2 * time.Minute).Format(time.RFC3339),
+						Bead:    beadID,
+						Phase:   "verify",
+						Status:  "ok",
+						Summary: "Canary checks passed",
+					}}
+				},
+			}
+		},
+	}
+	whois := func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "phone", User: "operator@example.test"}, nil
+	}
+	s, _ := newDeskCacheTestServer(t, []string{"phone"}, inbox, whois)
+	s.deskDial = func() (*DeskDaemonClient, bool) {
+		return NewDeskDaemonClient(sockPath, "test-token"), true
+	}
+
+	// Client A triggers the cold build with a cancellable request context.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	clientADone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		clientADone <- doDeskReqWithCtx(ctxA, s, http.MethodGet, tapGuardName+"/desk.json", tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.10.10:50001")
+	}()
+
+	// Wait until the shared build is actively running across nonClosed, deskStatusNow, and cardReader.
+	for _, ch := range []chan struct{}{nonClosedEntered, deskEntered, cardsEntered} {
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for cold build fetches to start")
+		}
+	}
+
+	// Client B arrives mid-build and coalesces onto the same singleflight call.
+	clientBDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		clientBDone <- doDeskReqWithCtx(context.Background(), s, http.MethodGet, tapGuardName+"/desk.json", tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.10.10:50002")
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Cancel Client A's request context mid-cold-build; Client A must unblock promptly.
+	cancelA()
+	select {
+	case recA := <-clientADone:
+		if recA.Code == http.StatusOK {
+			t.Fatalf("canceled leader Client A unexpectedly got 200 OK")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled leader Client A did not unblock promptly")
+	}
+
+	// Release the build gate so the decoupled shared build completes cleanly.
+	close(releaseGate)
+
+	var recB *httptest.ResponseRecorder
+	select {
+	case recB = <-clientBDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("coalesced Client B did not complete")
+	}
+	if cardsSawCanceled.Load() {
+		t.Fatal("shared build context was canceled when leader Client A disconnected")
+	}
+
+	assertIntactSnapshot := func(label string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d %s, want 200", label, rec.Code, rec.Body.String())
+		}
+		var snap inboxSnapshot
+		if err := json.Unmarshal(gunzipBody(t, rec.Body.Bytes()), &snap); err != nil {
+			t.Fatalf("%s unmarshal: %v", label, err)
+		}
+		if !snap.Desk.Alive || snap.Desk.Phase != "ready" || snap.Desk.SessionID != "sess-live-801" {
+			t.Fatalf("%s degraded desk status = %+v, want alive ready sess-live-801", label, snap.Desk)
+		}
+		if len(snap.Questions) != 1 || snap.Questions[0].Kind != "structured" || snap.Questions[0].Question != "Deploy canary?" {
+			t.Fatalf("%s missing structured PG question card: %+v", label, snap.Questions)
+		}
+		if len(snap.Questions[0].Milestones) != 1 || snap.Questions[0].Milestones[0].Summary != "Canary checks passed" {
+			t.Fatalf("%s missing PG milestones: %+v", label, snap.Questions[0].Milestones)
+		}
+	}
+
+	assertIntactSnapshot("coalesced Client B", recB)
+
+	// Subsequent Client C hits the warm 3s cache and sees the same complete non-degraded snapshot.
+	recC := doDeskReqWithCtx(context.Background(), s, http.MethodGet, tapGuardName+"/desk.json", tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.10.10:50003")
+	assertIntactSnapshot("subsequent Client C", recC)
+	if got := nonClosedCalls.Load(); got != 1 {
+		t.Fatalf("nonClosed called %d times, want 1 (shared cache populated by decoupled build)", got)
+	}
+}
+
+func TestTapDeskSingleflightPanicAndTimeoutRecovery(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("panic unblocks waiters and allows subsequent builds", func(t *testing.T) {
+		var calls atomic.Int64
+		entered := make(chan struct{}, 1)
+		releasePanic := make(chan struct{})
+		inbox := &tapInboxEnv{
+			deriveActiveFromNonClosed: true,
+			nonClosed: func() ([]Bead, error) {
+				if calls.Add(1) == 1 {
+					entered <- struct{}{}
+					<-releasePanic
+					panic("injected build failure")
+				}
+				return []Bead{{ID: "work-901", Title: "Recovered build", Status: StatusInProgress, UpdatedAt: now}}, nil
+			},
+			closed:    func() ([]Bead, error) { return nil, nil },
+			agents:    func() ([]Agent, error) { return nil, nil },
+			loadState: func() TickerState { return TickerState{} },
+		}
+		whois := func(string) (tapIdentity, error) {
+			return tapIdentity{Device: "phone", User: "operator@example.test"}, nil
+		}
+		s, _ := newDeskCacheTestServer(t, []string{"phone"}, inbox, whois)
+
+		resA := make(chan int, 1)
+		resB := make(chan int, 1)
+		go func() {
+			rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.11.10:50001")
+			resA <- rec.Code
+		}()
+		<-entered
+		go func() {
+			rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.11.10:50002")
+			resB <- rec.Code
+		}()
+		time.Sleep(25 * time.Millisecond)
+		close(releasePanic)
+
+		for label, ch := range map[string]chan int{"leader A": resA, "waiter B": resB} {
+			select {
+			case code := <-ch:
+				if code != http.StatusInternalServerError {
+					t.Fatalf("%s got status %d, want 500 on recovered build panic", label, code)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("%s deadlocked after build panic", label)
+			}
+		}
+
+		// Subsequent request must run cleanly without deadlock or stale inflight state.
+		recC := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.11.10:50003")
+		if recC.Code != http.StatusOK {
+			t.Fatalf("post-panic request = %d %s, want 200", recC.Code, recC.Body.String())
+		}
+		var snap inboxSnapshot
+		if err := json.Unmarshal(gunzipBody(t, recC.Body.Bytes()), &snap); err != nil {
+			t.Fatalf("unmarshal post-panic snapshot: %v", err)
+		}
+		if len(snap.InProgress) != 1 || snap.InProgress[0].Bead != "work-901" {
+			t.Fatalf("post-panic snapshot = %+v, want work-901", snap.InProgress)
+		}
+	})
+
+	t.Run("build timeout is never cached", func(t *testing.T) {
+		var calls atomic.Int64
+		inbox := &tapInboxEnv{
+			deriveActiveFromNonClosed: true,
+			nonClosed: func() ([]Bead, error) {
+				if calls.Add(1) == 1 {
+					time.Sleep(90 * time.Millisecond)
+				}
+				return []Bead{{ID: "work-902", Title: "Fresh after timeout", Status: StatusInProgress, UpdatedAt: now}}, nil
+			},
+			closed:    func() ([]Bead, error) { return nil, nil },
+			agents:    func() ([]Agent, error) { return nil, nil },
+			loadState: func() TickerState { return TickerState{} },
+		}
+		whois := func(string) (tapIdentity, error) {
+			return tapIdentity{Device: "phone", User: "operator@example.test"}, nil
+		}
+		s, _ := newDeskCacheTestServer(t, []string{"phone"}, inbox, whois)
+		s.inboxCache.buildTimeout = 35 * time.Millisecond
+
+		rec1 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.11.20:50001")
+		if rec1.Code != http.StatusGatewayTimeout {
+			t.Fatalf("timed-out build status = %d, want 504", rec1.Code)
+		}
+
+		// Increase budget and verify the timed-out build was NOT cached.
+		s.inboxCache.mu.Lock()
+		s.inboxCache.buildTimeout = 5 * time.Second
+		cachedEntry := s.inboxCache.entry
+		s.inboxCache.mu.Unlock()
+		if cachedEntry != nil {
+			t.Fatal("timed-out build must not be stored in cache")
+		}
+
+		rec2 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.11.20:50002")
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("post-timeout request = %d %s, want 200", rec2.Code, rec2.Body.String())
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("nonClosed calls = %d, want 2", calls.Load())
+		}
+	})
 }
