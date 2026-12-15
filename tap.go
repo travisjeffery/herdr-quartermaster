@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -820,6 +819,9 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/v1/", s.handleV1)
 	mux.HandleFunc("/", tapDenyFraming(s.handleRoot))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.tlsEnabled && r.TLS != nil {
+			w.Header().Set("Strict-Transport-Security", tapHSTSHeaderValue)
+		}
 		escaped := r.URL.EscapedPath()
 		if tapPathHasDirtySegments(escaped) {
 			if isTapV1Path(tapCleanPath(escaped)) {
@@ -1641,10 +1643,7 @@ func startTapServerWithConfig(cfg Config, env promptEnv, inbox *tapInboxEnv, log
 		certCtx, cancel := context.WithCancel(context.Background())
 		cancelCert = cancel
 		certMgr.startBackground(certCtx)
-		ln = &tapListener{
-			Listener: tls.NewListener(rawLn, certMgr.tlsConfig()),
-			onClose:  cancelCert,
-		}
+		ln = s.wrapTLSRedirectListener(rawLn, certMgr, cancelCert)
 	}
 	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {

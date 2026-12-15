@@ -553,6 +553,36 @@ tls = true
 - **Consistent `https://` URLs:** With `tls = true`, `quartermaster tap url`,
   `quartermaster tap links`, `/tap-links/<bead>`, `/desk`, and `/events`
   (`inbox_url`) all emit `https://<tls_domain>:<port>/...`.
+- **Same-port HTTP-to-HTTPS redirect:** When `tls = true`, the listener peeks
+  the first byte of each accepted TCP connection off the accept loop with
+  bounded concurrency and short deadlines so slow or stalled clients cannot
+  block `Accept()` or leak goroutines. TLS ClientHello connections (`0x16`)
+  proceed unchanged into the TLS `http.Server` (`TLS >= 1.2`). Plaintext HTTP
+  traffic on the same port is handled by a dedicated minimal redirect server
+  (`Connection: close`, keep-alives disabled, never entering the main HTTPS
+  mux):
+  - Enforces the exact live Tailnet peer allowlist (`[tap] devices`,
+    worker-host exclusion, `tap/secret` check) and self-host WebAuthn passkey
+    gate (`self_host_webauthn = true` with at least one active enrolled
+    passkey) **before** any redirect; unauthorized, non-tailnet, revoked, or
+    ineligible self-host peers receive `403 Forbidden` with no `Location`
+    header.
+  - Redirects only browser `GET` and `HEAD` requests using `307 Temporary
+    Redirect` (non-permanent, so toggling `tls = false` later does not poison
+    browsers with permanent redirects) to the server's own canonical
+    `https://<tls_domain>:<port>` base, ignoring `Host`, `X-Forwarded-*`, and
+    `Forwarded` headers and rejecting protocol-relative (`//`), backslash
+    (`/\`), dirty-segment, and control-character paths with `400 Bad Request`
+    and no `Location` header.
+  - Refuses non-`GET`/`HEAD` methods (`POST`, `PUT`, `PATCH`, `DELETE`, etc.)
+    and `/v1/*` API paths with `426 Upgrade Required` and no `Location` header,
+    without reading request bodies, reading or setting cookies, or dialing the
+    desk daemon.
+- **HSTS on HTTPS responses:** While `tls = true`, HTTPS responses include
+  `Strict-Transport-Security: max-age=31536000` (without `includeSubDomains` or
+  `preload`) so browsers automatically upgrade subsequent `http://` visits on
+  the same host and port. Plaintext HTTP responses and `tls = false` never emit
+  HSTS.
 
 ## Opt-in self-host W3C WebAuthn passkey gate (`self_host_webauthn = true`)
 
@@ -647,7 +677,10 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   (checked live on every request), or revoke individual credentials with
   `quartermaster tap passkey revoke <id>`. Set `tls = false` and restart the
   ticker to return to plaintext tailnet HTTP (if `self_host_webauthn` is also
-  disabled).
+  disabled); same-port HTTP redirects use temporary `307` status codes, though
+  browsers that previously visited over HTTPS may remember the host's HSTS
+  policy (`max-age=31536000`, host-only without `includeSubDomains`/`preload`)
+  until cleared.
 - **Revoke everything now:** delete `~/.local/state/quartermaster/tap/secret`;
   every outstanding link's signature stops verifying. A new key is made on
   next use.
