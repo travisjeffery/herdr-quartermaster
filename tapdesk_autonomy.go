@@ -217,7 +217,11 @@ func evaluateNeedsMeGateWithSnap(cfg Config, b Bead, maxClass int, auto autonomy
 // been answered in notes, or whose hash does not match the live OPTIONS: block,
 // is treated as stale and ignored (mirroring tapinbox.go and snooze.go).
 func matchingQuestionCardForBead(b Bead, q NeedsMeQuestion, hasLiveOpts bool) (*tapQuestionCard, bool) {
-	card, ok := loadQuestionCard(b.ID)
+	return matchingQuestionCardForBeadWithCards(b, q, hasLiveOpts, nil)
+}
+
+func matchingQuestionCardForBeadWithCards(b Bead, q NeedsMeQuestion, hasLiveOpts bool, cards *inboxCardReader) (*tapQuestionCard, bool) {
+	card, ok := cards.loadQuestionCard(b.ID)
 	if !ok {
 		return nil, false
 	}
@@ -233,6 +237,10 @@ func matchingQuestionCardForBead(b Bead, q NeedsMeQuestion, hasLiveOpts bool) (*
 }
 
 func evaluateTaskAutonomyWait(cfg Config, b Bead, auto autonomySnapshot, layer2Blocked bool) taskAutonomyWait {
+	return evaluateTaskAutonomyWaitWithCards(cfg, b, auto, layer2Blocked, nil)
+}
+
+func evaluateTaskAutonomyWaitWithCards(cfg Config, b Bead, auto autonomySnapshot, layer2Blocked bool, cards *inboxCardReader) taskAutonomyWait {
 	out := taskAutonomyWait{Class: -1, ResumeClass: -1}
 	if b.ID == layer2Target || layer2Blocked {
 		out.Reason = deskReasonLayer2Dialog
@@ -249,7 +257,7 @@ func evaluateTaskAutonomyWait(cfg Config, b Bead, auto autonomySnapshot, layer2B
 		return out
 	}
 	q, hasLiveOpts := parseNeedsMeQuestion(b.Notes)
-	card, hasCard := matchingQuestionCardForBead(b, q, hasLiveOpts)
+	card, hasCard := matchingQuestionCardForBeadWithCards(b, q, hasLiveOpts, cards)
 	if (hasCard && card.Critical) || extractNoteCritical(b.Notes) {
 		out.Reason = needsMeGateCritical
 		if hasCard && card.Class != nil {
@@ -347,9 +355,9 @@ func populateTaskLeaseInfo(info *inboxTaskAutonomy, cfg Config, auto autonomySna
 	}
 }
 
-func populateTaskBlockAndUnblock(info *inboxTaskAutonomy, cfg Config, th Thread, auto autonomySnapshot, pendingPlan *inboxPlan, layer2Blocked, deskEventsErr bool) {
+func populateTaskBlockAndUnblock(info *inboxTaskAutonomy, cfg Config, th Thread, auto autonomySnapshot, pendingPlan *inboxPlan, layer2Blocked, deskEventsErr bool, cards *inboxCardReader) {
 	if th.Bead.Status == StatusNeedsMe && !answered(th) {
-		wait := evaluateTaskAutonomyWait(cfg, th.Bead, auto, layer2Blocked)
+		wait := evaluateTaskAutonomyWaitWithCards(cfg, th.Bead, auto, layer2Blocked, cards)
 		info.BlockedReason = wait.Reason
 		info.BlockedSummary = wait.Summary
 		if wait.Class >= 0 {
@@ -388,6 +396,10 @@ func populateTaskBlockAndUnblock(info *inboxTaskAutonomy, cfg Config, th Thread,
 }
 
 func buildInboxTaskAutonomy(cfg Config, th Thread, auto autonomySnapshot, pendingPlan *inboxPlan, layer2Blocked, deskEventsErr bool, now time.Time) *inboxTaskAutonomy {
+	return buildInboxTaskAutonomyWithCards(cfg, th, auto, pendingPlan, layer2Blocked, deskEventsErr, now, nil)
+}
+
+func buildInboxTaskAutonomyWithCards(cfg Config, th Thread, auto autonomySnapshot, pendingPlan *inboxPlan, layer2Blocked, deskEventsErr bool, now time.Time, cards *inboxCardReader) *inboxTaskAutonomy {
 	effLvl, cappedBy := auto.beadLevel(cfg, th.Bead)
 	globalEff, _ := cfg.Autonomy.capped(auto.state, "", cfg.Autonomy.global(auto.state), auto.stopped, now)
 	if auto.err != nil {
@@ -423,7 +435,7 @@ func buildInboxTaskAutonomy(cfg Config, th Thread, auto autonomySnapshot, pendin
 		info.RolloutTarget = sanitizeDeskSnippet(target, 80)
 		info.RolloutClass = max(dispatchClass(th.Bead), cfg.Autonomy.targetClass(target))
 	}
-	populateTaskBlockAndUnblock(info, cfg, th, auto, pendingPlan, layer2Blocked, deskEventsErr)
+	populateTaskBlockAndUnblock(info, cfg, th, auto, pendingPlan, layer2Blocked, deskEventsErr, cards)
 	return info
 }
 
@@ -951,6 +963,7 @@ func (s *tapServer) handleInboxDeskAutonomy(w http.ResponseWriter, r *http.Reque
 			resp.CoordinatorNote = note
 		}
 	}
+	s.invalidateInboxCache()
 	s.logf("tap: %s", resp.Message)
 	writeWebAuthnJSON(w, http.StatusOK, resp)
 }

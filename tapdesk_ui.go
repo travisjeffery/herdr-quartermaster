@@ -76,16 +76,44 @@ func tapInboxMetaCSP(nonce string) string {
 		"'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; font-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
 }
 
+var (
+	tapInboxInlineCSSOnce    template.CSS
+	tapInboxInlineJSOnce     template.JS
+	tapTaskDetailInlineJSVal template.JS
+)
+
+func init() {
+	tapInboxInlineCSSOnce = template.CSS(tapInboxEmbeddedCSS)
+	tapInboxInlineJSOnce = template.JS(
+		tapInboxEmbeddedMarkdownJS + "\n" +
+			tapInboxEmbeddedTaskLinksJS + "\n" +
+			tapInboxEmbeddedKeybindsJS + "\n" +
+			tapInboxEmbeddedFiltersJS + "\n" +
+			tapInboxEmbeddedAutonomyMenuJS + "\n" +
+			tapInboxEmbeddedTriageActionsJS + "\n" +
+			tapInboxEmbeddedJS + "\n" +
+			tapWebAuthnEmbeddedJS,
+	)
+	tapTaskDetailInlineJSVal = template.JS(
+		tapInboxEmbeddedMarkdownJS + "\n" +
+			tapInboxEmbeddedTaskLinksJS + "\n" +
+			tapInboxEmbeddedAutonomyMenuJS + "\n" +
+			tapInboxEmbeddedTriageActionsJS + "\n" +
+			tapInboxEmbeddedTaskDetailJS + "\n" +
+			tapWebAuthnEmbeddedJS,
+	)
+}
+
 func tapInboxInlineCSS() template.CSS {
-	return template.CSS(tapInboxEmbeddedCSS)
+	return tapInboxInlineCSSOnce
 }
 
 func tapInboxInlineJS() template.JS {
-	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedTaskLinksJS + "\n" + tapInboxEmbeddedKeybindsJS + "\n" + tapInboxEmbeddedFiltersJS + "\n" + tapInboxEmbeddedAutonomyMenuJS + "\n" + tapInboxEmbeddedTriageActionsJS + "\n" + tapInboxEmbeddedJS + "\n" + tapWebAuthnEmbeddedJS)
+	return tapInboxInlineJSOnce
 }
 
 func tapTaskDetailInlineJS() template.JS {
-	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedTaskLinksJS + "\n" + tapInboxEmbeddedAutonomyMenuJS + "\n" + tapInboxEmbeddedTriageActionsJS + "\n" + tapInboxEmbeddedTaskDetailJS + "\n" + tapWebAuthnEmbeddedJS)
+	return tapTaskDetailInlineJSVal
 }
 
 func (s *tapServer) handleInboxManifest(w http.ResponseWriter, r *http.Request) {
@@ -335,8 +363,13 @@ func (s *tapServer) collectInboxDelegations(deskEvs []DeskEventItem) ([]inboxDel
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
+	dlgs, activeD, parkedD, recentD := projectInboxDelegations(all, deskEvs)
+	return dlgs, activeD, parkedD, recentD, nil
+}
+
+func projectInboxDelegations(all []Delegation, deskEvs []DeskEventItem) ([]inboxDelegation, int, int, int) {
 	if len(all) == 0 {
-		return nil, 0, 0, 0, nil
+		return nil, 0, 0, 0
 	}
 
 	unackedResults := map[string]bool{}
@@ -381,7 +414,7 @@ func (s *tapServer) collectInboxDelegations(deskEvs []DeskEventItem) ([]inboxDel
 	out = append(out, active...)
 	out = append(out, parked...)
 	out = append(out, recent...)
-	return out, len(active), len(parked), len(recent), nil
+	return out, len(active), len(parked), len(recent)
 }
 
 func delegationResultDisplay(kind DeskEventKind, d *inboxDelegation, reason string) (state, tone string) {
@@ -570,7 +603,9 @@ func sanitizeDeskSnippet(raw string, maxRunes int) string {
 		return ""
 	}
 	s := redactSourceSecrets(raw)
-	s = reTapPathSecret.ReplaceAllString(s, "/tap/[REDACTED]")
+	if strings.Contains(s, "/tap/") {
+		s = reTapPathSecret.ReplaceAllString(s, "/tap/[REDACTED]")
+	}
 	return truncateDeskRunes(s, maxRunes)
 }
 
@@ -697,9 +732,15 @@ func buildRecentNoteSnippets(notes string, limit int) []string {
 }
 
 func buildRowMilestones(beadID string, limit int) []inboxRowMilestone {
-	raw := loadMilestones(beadID, limit)
+	return buildRowMilestonesFromRaw(loadMilestones(beadID, limit), limit)
+}
+
+func buildRowMilestonesFromRaw(raw []tapMilestoneCard, limit int) []inboxRowMilestone {
 	if len(raw) == 0 {
 		return nil
+	}
+	if limit > 0 && len(raw) > limit {
+		raw = raw[len(raw)-limit:]
 	}
 	out := make([]inboxRowMilestone, 0, len(raw))
 	for _, m := range raw {
@@ -1052,23 +1093,26 @@ func applyPiSessionMetaLine(meta *piSessionRuntimeMeta, line []byte) {
 }
 
 func readPiSessionRuntimeMeta(path string) piSessionRuntimeMeta {
-	var meta piSessionRuntimeMeta
 	if strings.TrimSpace(path) == "" {
-		return meta
+		return piSessionRuntimeMeta{}
 	}
-	f, r, err := readFileTailReader(path, inboxWorkerSessionTailBytes)
-	if err != nil {
-		return meta
-	}
-	defer f.Close()
-	br := bufio.NewReader(r)
-	for {
-		line, rerr := br.ReadBytes('\n')
-		applyPiSessionMetaLine(&meta, line)
-		if rerr != nil {
-			break
+	meta, _ := piSessionMetaCache.getOrLoad(path, func(cleanPath string, _ int64) (piSessionRuntimeMeta, bool) {
+		var out piSessionRuntimeMeta
+		f, r, err := readFileTailReader(cleanPath, inboxWorkerSessionTailBytes)
+		if err != nil {
+			return out, false
 		}
-	}
+		defer f.Close()
+		br := bufio.NewReader(r)
+		for {
+			line, rerr := br.ReadBytes('\n')
+			applyPiSessionMetaLine(&out, line)
+			if rerr != nil {
+				break
+			}
+		}
+		return out, true
+	})
 	return meta
 }
 
@@ -1083,53 +1127,57 @@ type rpcAutoRetryMeta struct {
 }
 
 func readRPCLatestAutoRetry(rpcID string) rpcAutoRetryMeta {
-	var meta rpcAutoRetryMeta
 	if !rpcIDRE.MatchString(rpcID) {
-		return meta
+		return rpcAutoRetryMeta{}
 	}
-	f, r, err := readFileTailReader(filepath.Join(rpcDir(rpcID), "events.jsonl"), inboxWorkerRPCEventsTailBytes)
-	if err != nil {
-		return meta
-	}
-	defer f.Close()
-	br := bufio.NewReader(r)
-	for {
-		line, rerr := br.ReadBytes('\n')
-		if len(line) > 0 &&
-			(bytes.Contains(line, []byte(`"auto_retry_start"`)) ||
-				bytes.Contains(line, []byte(`"auto_retry_end"`)) ||
-				bytes.Contains(line, []byte(`"agent_settled"`))) {
-			var e struct {
-				Type         string `json:"type"`
-				Attempt      int    `json:"attempt"`
-				MaxAttempts  int    `json:"maxAttempts"`
-				DelayMs      int64  `json:"delayMs"`
-				ErrorMessage string `json:"errorMessage"`
-				QM           struct {
-					At time.Time `json:"at"`
-				} `json:"_quartermaster"`
-			}
-			if json.Unmarshal(line, &e) == nil {
-				switch e.Type {
-				case "auto_retry_start":
-					meta = rpcAutoRetryMeta{
-						Active:      true,
-						Ended:       false,
-						Attempt:     e.Attempt,
-						MaxAttempts: e.MaxAttempts,
-						DelayMs:     e.DelayMs,
-						ErrorMsg:    strings.TrimSpace(e.ErrorMessage),
-						At:          e.QM.At,
+	eventsPath := filepath.Join(rpcDir(rpcID), "events.jsonl")
+	meta, _ := rpcAutoRetryCache.getOrLoad(eventsPath, func(cleanPath string, _ int64) (rpcAutoRetryMeta, bool) {
+		var out rpcAutoRetryMeta
+		f, r, err := readFileTailReader(cleanPath, inboxWorkerRPCEventsTailBytes)
+		if err != nil {
+			return out, false
+		}
+		defer f.Close()
+		br := bufio.NewReader(r)
+		for {
+			line, rerr := br.ReadBytes('\n')
+			if len(line) > 0 &&
+				(bytes.Contains(line, []byte(`"auto_retry_start"`)) ||
+					bytes.Contains(line, []byte(`"auto_retry_end"`)) ||
+					bytes.Contains(line, []byte(`"agent_settled"`))) {
+				var e struct {
+					Type         string `json:"type"`
+					Attempt      int    `json:"attempt"`
+					MaxAttempts  int    `json:"maxAttempts"`
+					DelayMs      int64  `json:"delayMs"`
+					ErrorMessage string `json:"errorMessage"`
+					QM           struct {
+						At time.Time `json:"at"`
+					} `json:"_quartermaster"`
+				}
+				if json.Unmarshal(line, &e) == nil {
+					switch e.Type {
+					case "auto_retry_start":
+						out = rpcAutoRetryMeta{
+							Active:      true,
+							Ended:       false,
+							Attempt:     e.Attempt,
+							MaxAttempts: e.MaxAttempts,
+							DelayMs:     e.DelayMs,
+							ErrorMsg:    strings.TrimSpace(e.ErrorMessage),
+							At:          e.QM.At,
+						}
+					case "auto_retry_end", "agent_settled":
+						out = rpcAutoRetryMeta{Ended: true}
 					}
-				case "auto_retry_end", "agent_settled":
-					meta = rpcAutoRetryMeta{Ended: true}
 				}
 			}
+			if rerr != nil {
+				break
+			}
 		}
-		if rerr != nil {
-			break
-		}
-	}
+		return out, true
+	})
 	return meta
 }
 
@@ -1310,7 +1358,15 @@ func inspectWorkerRuntime(th Thread, snap Snapshot, now time.Time) inboxWorkerRu
 	}
 	hasRPC := false
 	if rpcID != "" {
-		if rpcLoad(filepath.Join(rpcDir(rpcID), "status.json"), &rpcSt) == nil {
+		statusPath := filepath.Join(rpcDir(rpcID), "status.json")
+		if loaded, ok := rpcStatusFileCache.getOrLoad(statusPath, func(cleanPath string, _ int64) (rpcStatus, bool) {
+			var st rpcStatus
+			if rpcLoad(cleanPath, &st) != nil {
+				return st, false
+			}
+			return st, true
+		}); ok {
+			rpcSt = loaded
 			hasRPC = true
 		}
 	}
@@ -1371,6 +1427,10 @@ func buildInboxRowDetails(th Thread) inboxRowDetails {
 }
 
 func buildInboxRowDetailsWithRuntime(th Thread, rawRT inboxWorkerRuntime) inboxRowDetails {
+	return buildInboxRowDetailsWithRuntimeAndMilestones(th, rawRT, loadMilestones(th.Bead.ID, inboxRowMaxMilestones))
+}
+
+func buildInboxRowDetailsWithRuntimeAndMilestones(th Thread, rawRT inboxWorkerRuntime, rawMilestones []tapMilestoneCard) inboxRowDetails {
 	rt := sanitizeWorkerRuntime(rawRT)
 	return inboxRowDetails{
 		Repo:           threadRepoName(th),
@@ -1379,7 +1439,7 @@ func buildInboxRowDetailsWithRuntime(th Thread, rawRT inboxWorkerRuntime) inboxR
 		WorkerModel:    rt.Model,
 		QuotaWait:      rt.QuotaWait,
 		RecentNotes:    buildRecentNoteSnippets(th.Bead.Notes, inboxRowMaxNotes),
-		Milestones:     buildRowMilestones(th.Bead.ID, inboxRowMaxMilestones),
+		Milestones:     buildRowMilestonesFromRaw(rawMilestones, inboxRowMaxMilestones),
 		PRChecks:       buildPRChecksSummary(th),
 	}
 }

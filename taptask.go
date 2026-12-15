@@ -253,7 +253,10 @@ func redactDeskFullText(raw string) string {
 		return ""
 	}
 	s := redactSourceSecrets(raw)
-	return reTapPathSecret.ReplaceAllString(s, "/tap/[REDACTED]")
+	if strings.Contains(s, "/tap/") {
+		return reTapPathSecret.ReplaceAllString(s, "/tap/[REDACTED]")
+	}
+	return s
 }
 
 func redactInboxQuestion(q *inboxQuestion) {
@@ -264,15 +267,25 @@ func redactInboxQuestion(q *inboxQuestion) {
 	q.Question = redactDeskFullText(q.Question)
 	q.Details = redactDeskFullText(q.Details)
 	q.RunCommand = redactDeskFullText(q.RunCommand)
-	for i := range q.Lines {
-		q.Lines[i] = redactDeskFullText(q.Lines[i])
+	if len(q.Lines) > 0 {
+		lines := slices.Clone(q.Lines)
+		for i := range lines {
+			lines[i] = redactDeskFullText(lines[i])
+		}
+		q.Lines = lines
 	}
 	if q.Recommendation != nil {
-		q.Recommendation.Rationale = redactDeskFullText(q.Recommendation.Rationale)
+		rec := *q.Recommendation
+		rec.Rationale = redactDeskFullText(rec.Rationale)
+		q.Recommendation = &rec
 	}
-	for i := range q.Options {
-		q.Options[i].Label = redactDeskFullText(q.Options[i].Label)
-		q.Options[i].Description = redactDeskFullText(q.Options[i].Description)
+	if len(q.Options) > 0 {
+		opts := slices.Clone(q.Options)
+		for i := range opts {
+			opts[i].Label = redactDeskFullText(opts[i].Label)
+			opts[i].Description = redactDeskFullText(opts[i].Description)
+		}
+		q.Options = opts
 	}
 }
 
@@ -343,17 +356,28 @@ func buildInboxTaskLinkIndex(nonClosed, closed []Bead, dlgs []inboxDelegation) *
 		}
 	}
 	if len(closed) > 0 {
-		orderedClosed := slices.Clone(closed)
-		sort.SliceStable(orderedClosed, func(i, j int) bool {
-			ti := effectiveBeadTime(orderedClosed[i])
-			tj := effectiveBeadTime(orderedClosed[j])
-			if !ti.Equal(tj) {
-				return ti.After(tj)
+		if len(ids) >= inboxTaskIndexMaxIDs {
+			for _, b := range closed {
+				if len(seenPrefixes) >= inboxTaskIndexMaxPrefixes {
+					break
+				}
+				if isValidDeskTaskID(b.ID) {
+					recordPrefix(b.ID)
+				}
 			}
-			return orderedClosed[i].ID < orderedClosed[j].ID
-		})
-		for _, b := range orderedClosed {
-			addID(b.ID)
+		} else {
+			orderedClosed := slices.Clone(closed)
+			sort.SliceStable(orderedClosed, func(i, j int) bool {
+				ti := effectiveBeadTime(orderedClosed[i])
+				tj := effectiveBeadTime(orderedClosed[j])
+				if !ti.Equal(tj) {
+					return ti.After(tj)
+				}
+				return orderedClosed[i].ID < orderedClosed[j].ID
+			})
+			for _, b := range orderedClosed {
+				addID(b.ID)
+			}
 		}
 	}
 
@@ -1606,6 +1630,7 @@ func (s *tapServer) handleDeskTaskNote(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 
+	s.invalidateInboxCache()
 	msg := fmt.Sprintf("Added note to %s as %s via %s.", rawID, operator, via)
 	s.logf("tap: %s", msg)
 	writeWebAuthnJSON(w, http.StatusOK, deskTaskNoteResponse{

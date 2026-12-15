@@ -1300,6 +1300,7 @@ func (s *tapServer) handleWebAuthnLoginVerify(w http.ResponseWriter, r *http.Req
 		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
 	})
+	s.invalidateInboxCache()
 	s.journalWebAuthnEvent("webauthn_unlock", fmt.Sprintf("TAP UNLOCKED: self-host %s via passkey %s [%s]", self.Device, pk.Label, pk.shortID()))
 	writeWebAuthnJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
@@ -1334,6 +1335,7 @@ func (s *tapServer) handleWebAuthnLogout(w http.ResponseWriter, r *http.Request)
 		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
 	})
+	s.invalidateInboxCache()
 	writeWebAuthnJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1752,6 +1754,7 @@ func (s *tapServer) handleWebAuthnEnrollVerify(w http.ResponseWriter, r *http.Re
 		s.refuseJSON(w, status, "", err.Error())
 		return
 	}
+	s.invalidateInboxCache()
 	s.journalWebAuthnEvent("webauthn_enroll", fmt.Sprintf("TAP PASSKEY ENROLLED: %s [%s] (%s) on %s", pk.Label, pk.shortID(), pk.Algorithm, self.Device))
 	writeWebAuthnJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,

@@ -449,6 +449,45 @@ var (
 	reCLISecretFlag  = regexp.MustCompile(`(?i)(--(?:token|api-key|password|secret|auth-token)(?:\s+|=))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n]+)`)
 )
 
+// containsASCIIFold reports whether s contains lowerNeedle (which must be
+// lowercase ASCII) using ASCII case-insensitive matching, with zero allocations.
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	c0 := lowerNeedle[0]
+	c0Upper := c0
+	if c0 >= 'a' && c0 <= 'z' {
+		c0Upper = c0 - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		b := s[i]
+		if b != c0 && b != c0Upper {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			sj := s[i+j]
+			if sj >= 'A' && sj <= 'Z' {
+				sj += 'a' - 'A'
+			}
+			if sj != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 // redactSourceSecrets scrubs bearer tokens, API keys, URL credentials, JWTs,
 // private keys, cookies, and secret key-value pairs while keeping the rest of
 // the error text readable.
@@ -456,16 +495,59 @@ func redactSourceSecrets(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	s := rePEMBlock.ReplaceAllString(raw, "[REDACTED]")
-	s = reAuthHeader.ReplaceAllString(s, "${1}[REDACTED]")
-	s = reCookieHeader.ReplaceAllString(s, "${1}[REDACTED]")
-	s = reBearerToken.ReplaceAllString(s, "${1}[REDACTED]")
-	s = reURLUserInfo.ReplaceAllString(s, "${1}[REDACTED]@")
-	s = reURLSecretQuery.ReplaceAllString(s, "${1}[REDACTED]")
-	s = reKnownTokens.ReplaceAllString(s, "[REDACTED]")
-	s = reJWTToken.ReplaceAllString(s, "[REDACTED]")
-	s = reKVSecret.ReplaceAllString(s, "${1}[REDACTED]")
-	s = reCLISecretFlag.ReplaceAllString(s, "${1}[REDACTED]")
+	var hasColon, hasEq, hasAt, hasDash, hasUnderscore, hasDot, hasQueryOrAmp, hasSpace bool
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case ':':
+			hasColon = true
+		case '=':
+			hasEq = true
+		case '@':
+			hasAt = true
+		case '-':
+			hasDash = true
+		case '_':
+			hasUnderscore = true
+		case '.':
+			hasDot = true
+		case '?', '&':
+			hasQueryOrAmp = true
+		case ' ', '\t', '\n', '\r', '\f', '\v':
+			hasSpace = true
+		}
+	}
+
+	s := raw
+	if hasDash && strings.Contains(s, "-----BEGIN ") {
+		s = rePEMBlock.ReplaceAllString(s, "[REDACTED]")
+	}
+	if (hasColon || hasEq) && containsASCIIFold(s, "authorization") {
+		s = reAuthHeader.ReplaceAllString(s, "${1}[REDACTED]")
+	}
+	if hasColon && containsASCIIFold(s, "cookie") {
+		s = reCookieHeader.ReplaceAllString(s, "${1}[REDACTED]")
+	}
+	if hasSpace && containsASCIIFold(s, "bearer") {
+		s = reBearerToken.ReplaceAllString(s, "${1}[REDACTED]")
+	}
+	if hasAt && hasColon && strings.Contains(s, "://") {
+		s = reURLUserInfo.ReplaceAllString(s, "${1}[REDACTED]@")
+	}
+	if hasEq && hasQueryOrAmp {
+		s = reURLSecretQuery.ReplaceAllString(s, "${1}[REDACTED]")
+	}
+	if len(s) >= 8 && (hasUnderscore || (hasDash && (strings.Contains(s, "sk-") || strings.Contains(s, "xox"))) || strings.Contains(s, "AKIA") || strings.Contains(s, "ASIA")) {
+		s = reKnownTokens.ReplaceAllString(s, "[REDACTED]")
+	}
+	if hasDot && strings.Contains(s, "eyJ") {
+		s = reJWTToken.ReplaceAllString(s, "[REDACTED]")
+	}
+	if (hasColon || hasEq) && (containsASCIIFold(s, "key") || containsASCIIFold(s, "token") || containsASCIIFold(s, "pass") || containsASCIIFold(s, "secret")) {
+		s = reKVSecret.ReplaceAllString(s, "${1}[REDACTED]")
+	}
+	if hasDash && strings.Contains(s, "--") {
+		s = reCLISecretFlag.ReplaceAllString(s, "${1}[REDACTED]")
+	}
 	return s
 }
 

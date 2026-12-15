@@ -3,9 +3,12 @@ package main
 import (
 	"cmp"
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -87,13 +90,13 @@ func formatVisibilityAge(t, now time.Time) string {
 	}
 	switch {
 	case d < time.Minute:
-		return fmt.Sprintf("%ds", int(d/time.Second))
+		return strconv.Itoa(int(d/time.Second)) + "s"
 	case d < time.Hour:
-		return fmt.Sprintf("%dm", int(d/time.Minute))
+		return strconv.Itoa(int(d/time.Minute)) + "m"
 	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh", int(d/time.Hour))
+		return strconv.Itoa(int(d/time.Hour)) + "h"
 	default:
-		return fmt.Sprintf("%dd", int(d/(24*time.Hour)))
+		return strconv.Itoa(int(d/(24*time.Hour))) + "d"
 	}
 }
 
@@ -141,6 +144,15 @@ func staleTriageThreshold(override time.Duration) time.Duration {
 	return staleAge
 }
 
+var defaultProgressBars5 = [6]string{
+	"░░░░░",
+	"█░░░░",
+	"██░░░",
+	"███░░",
+	"████░",
+	"█████",
+}
+
 // formatProgressBar renders a compact Unicode bar (width cells) for terminal display.
 // Returns "" when total <= 0. Non-zero partial progress always shows at least
 // one filled cell and incomplete progress never renders as 100% full.
@@ -168,6 +180,9 @@ func formatProgressBar(done, total, width int) string {
 		if filled >= width {
 			filled = width - 1
 		}
+	}
+	if width == 5 && filled >= 0 && filled <= 5 {
+		return defaultProgressBars5[filled]
 	}
 	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
 }
@@ -216,6 +231,29 @@ func mergeBeadSets(sets ...[]Bead) map[string]Bead {
 // deterministic first-seen ID order so overlapping active/nonClosed inputs
 // never double-count open children or stale candidates.
 func dedupeBeads(sets ...[]Bead) []Bead {
+	if len(sets) == 1 {
+		list := sets[0]
+		if len(list) == 0 {
+			return nil
+		}
+		seen := make(map[string]struct{}, len(list))
+		clean := true
+		for i := range list {
+			id := list[i].ID
+			if id == "" {
+				clean = false
+				break
+			}
+			if _, dup := seen[id]; dup {
+				clean = false
+				break
+			}
+			seen[id] = struct{}{}
+		}
+		if clean {
+			return list
+		}
+	}
 	merged := mergeBeadSets(sets...)
 	if len(merged) == 0 {
 		return nil
@@ -264,31 +302,144 @@ func beadRecency(b Bead) time.Time {
 // computeChildProgress counts closed and total direct children per parent bead
 // across one or more bead slices (deduplicated by child bead ID).
 func computeChildProgress(sets ...[]Bead) map[string]ChildProgress {
-	unique := mergeBeadSets(sets...)
-	if len(unique) == 0 {
+	return computeChildProgressForParents(nil, sets...)
+}
+
+// computeChildProgressForParents counts closed and total direct children per
+// parent bead across one or more bead slices without copying full Bead structs.
+// When wantParents is non-nil, parents outside wantParents are skipped while
+// preserving exact mergeBeadSets semantics when cross-slice metadata diverges.
+func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead) map[string]ChildProgress {
+	type childInfo struct {
+		closed     bool
+		recency    time.Time
+		parent     string
+		hasDeps    bool
+		depParents []string
+	}
+	hasWantedParent := func(b *Bead) bool {
+		if wantParents == nil {
+			if b.Parent != "" && b.Parent != b.ID {
+				return true
+			}
+			for _, d := range b.Dependencies {
+				if d.Type == "parent-child" && d.DependsOn != "" && d.DependsOn != b.ID {
+					return true
+				}
+			}
+			return false
+		}
+		if b.Parent != "" && b.Parent != b.ID && wantParents[b.Parent] {
+			return true
+		}
+		for _, d := range b.Dependencies {
+			if d.Type == "parent-child" && d.DependsOn != "" && d.DependsOn != b.ID && wantParents[d.DependsOn] {
+				return true
+			}
+		}
+		return false
+	}
+	extractDepParents := func(b *Bead) []string {
+		if len(b.Dependencies) == 0 {
+			return nil
+		}
+		var deps []string
+		for _, d := range b.Dependencies {
+			if d.Type == "parent-child" && d.DependsOn != "" && d.DependsOn != b.ID {
+				if !slices.Contains(deps, d.DependsOn) {
+					deps = append(deps, d.DependsOn)
+				}
+			}
+		}
+		return deps
+	}
+
+	// Pass 1: identify every bead ID that references a wanted parent in ANY
+	// slice so earlier slices lacking that parent are never dropped before
+	// merging across slices (exact mergeBeadSets equivalence).
+	var candidates map[string]struct{}
+	for _, list := range sets {
+		for i := range list {
+			b := &list[i]
+			if b.ID == "" || !hasWantedParent(b) {
+				continue
+			}
+			if candidates == nil {
+				candidates = make(map[string]struct{}, 64)
+			}
+			candidates[b.ID] = struct{}{}
+		}
+	}
+	if len(candidates) == 0 {
 		return nil
+	}
+
+	// Pass 2: merge all occurrences of candidate IDs across all slices using
+	// the exact same recency, status, Parent, and Dependencies rules as
+	// mergeBeadEntry.
+	seen := make(map[string]childInfo, len(candidates))
+	for _, list := range sets {
+		for i := range list {
+			b := &list[i]
+			if _, ok := candidates[b.ID]; !ok {
+				continue
+			}
+			cur := childInfo{
+				closed:     b.Status == StatusClosed,
+				recency:    beadRecency(*b),
+				parent:     b.Parent,
+				hasDeps:    len(b.Dependencies) > 0,
+				depParents: extractDepParents(b),
+			}
+			prev, exists := seen[b.ID]
+			if !exists {
+				seen[b.ID] = cur
+				continue
+			}
+			pick, other := prev, cur
+			if cur.recency.After(prev.recency) || (cur.recency.Equal(prev.recency) && cur.closed && !prev.closed) {
+				pick, other = cur, prev
+			}
+			if pick.parent == "" && other.parent != "" {
+				pick.parent = other.parent
+			}
+			if !pick.hasDeps && other.hasDeps {
+				pick.hasDeps = true
+				pick.depParents = other.depParents
+			}
+			seen[b.ID] = pick
+		}
 	}
 	type tally struct {
 		done  int
 		open  int
 		total int
 	}
-	tallies := make(map[string]*tally)
-	for _, b := range unique {
-		for _, p := range b.parentIDs() {
-			if p == "" || p == b.ID {
-				continue
-			}
-			t := tallies[p]
-			if t == nil {
-				t = &tally{}
-				tallies[p] = t
-			}
-			t.total++
-			if b.Status == StatusClosed {
-				t.done++
-			} else {
-				t.open++
+	tallies := make(map[string]*tally, 64)
+	addTally := func(parentID, childID string, closed bool) {
+		if parentID == "" || parentID == childID {
+			return
+		}
+		if wantParents != nil && !wantParents[parentID] {
+			return
+		}
+		t := tallies[parentID]
+		if t == nil {
+			t = &tally{}
+			tallies[parentID] = t
+		}
+		t.total++
+		if closed {
+			t.done++
+		} else {
+			t.open++
+		}
+	}
+	for id, info := range seen {
+		addTally(info.parent, id, info.closed)
+		for _, ep := range info.depParents {
+			if ep != info.parent {
+				addTally(ep, id, info.closed)
 			}
 		}
 	}
@@ -307,7 +458,7 @@ func computeChildProgress(sets ...[]Bead) map[string]ChildProgress {
 			Open:        t.open,
 			Percent:     pct,
 			WidthBucket: progressWidthBucket(t.done, t.total),
-			Label:       fmt.Sprintf("%d/%d", t.done, t.total),
+			Label:       strconv.Itoa(t.done) + "/" + strconv.Itoa(t.total),
 			Bar:         formatProgressBar(t.done, t.total, defaultProgressBarWidth),
 		}
 	}
@@ -510,6 +661,10 @@ func verifyLineIsStaleVerdict(beadID, raw string) bool {
 }
 
 func hasLikelyStaleEvidence(b Bead, st TickerState, inbox []InboxItem) bool {
+	return hasLikelyStaleEvidenceSet(b, st, inbox, nil)
+}
+
+func hasLikelyStaleEvidenceSet(b Bead, st TickerState, inbox []InboxItem, likelyStaleSet map[string]bool) bool {
 	if b.HasLabel(LabelStaleRejected) {
 		return false
 	}
@@ -526,6 +681,9 @@ func hasLikelyStaleEvidence(b Bead, st TickerState, inbox []InboxItem) bool {
 	} else if rejCount > 0 {
 		// Rejection note present with no subsequent verify pass recording unrejected evidence.
 		return false
+	}
+	if likelyStaleSet != nil {
+		return likelyStaleSet[b.ID]
 	}
 	for _, it := range inbox {
 		if it.Bead == b.ID && it.Kind == EventLikelyStale {
@@ -588,10 +746,28 @@ func hasFinishedNoteEvidence(notes string) (string, bool) {
 	return "", false
 }
 
+func beadStaleDuration(b Bead, now time.Time) (staleDur time.Duration, displayTS time.Time) {
+	waitTS := effectiveBeadTime(b)
+	staleDur = nonNegDuration(waitTS, now)
+	displayTS = waitTS
+	if b.Status == StatusOpen {
+		openDur := nonNegDuration(b.CreatedAt, now)
+		if openDur > staleDur {
+			staleDur = openDur
+			displayTS = b.CreatedAt
+		}
+	}
+	return staleDur, displayTS
+}
+
 // classifyStaleTriageItem evaluates whether a single non-closed thread is open
 // or waiting longer than threshold, emitting either "close?" or "prioritize"
 // with a concise evidence-backed reason.
 func classifyStaleTriageItem(th Thread, st TickerState, inbox []InboxItem, prog *ChildProgress, now time.Time, threshold time.Duration) (StaleTriageItem, bool) {
+	return classifyStaleTriageItemFast(th, st, inbox, nil, prog, now, threshold)
+}
+
+func classifyStaleTriageItemFast(th Thread, st TickerState, inbox []InboxItem, likelyStaleSet map[string]bool, prog *ChildProgress, now time.Time, threshold time.Duration) (StaleTriageItem, bool) {
 	b := th.Bead
 	if b.ID == "" || b.ID == layer2Target || b.Status == StatusClosed {
 		return StaleTriageItem{}, false
@@ -600,18 +776,7 @@ func classifyStaleTriageItem(th Thread, st TickerState, inbox []InboxItem, prog 
 		threshold = staleAge
 	}
 
-	waitTS := effectiveBeadTime(b)
-	waitDur := nonNegDuration(waitTS, now)
-	staleDur := waitDur
-	displayTS := waitTS
-
-	if b.Status == StatusOpen {
-		openDur := nonNegDuration(b.CreatedAt, now)
-		if openDur > staleDur {
-			staleDur = openDur
-			displayTS = b.CreatedAt
-		}
-	}
+	staleDur, displayTS := beadStaleDuration(b, now)
 	if staleDur <= threshold {
 		return StaleTriageItem{}, false
 	}
@@ -647,7 +812,7 @@ func classifyStaleTriageItem(th Thread, st TickerState, inbox []InboxItem, prog 
 		} else {
 			reason = "PR merged"
 		}
-	case hasLikelyStaleEvidence(b, st, inbox):
+	case hasLikelyStaleEvidenceSet(b, st, inbox, likelyStaleSet):
 		signal = TriageSignalClose
 		reason = "flagged likely stale"
 	case prog != nil && prog.Total > 0 && prog.Done == prog.Total &&
@@ -773,11 +938,89 @@ func collectStaleTriageWithThreshold(
 		}
 	}
 	openChildren := openChildCounts(deduped)
-	threshold = staleTriageThreshold(threshold)
 	auto := loadAutonomySnapshot(now)
+	return collectStaleTriagePrepared(cfg, deduped, live, openChildren, auto, byName, st, inbox, progress, now, threshold)
+}
+
+func collectStaleTriagePrepared(
+	cfg Config,
+	deduped []Bead,
+	live map[string]bool,
+	openChildren map[string]int,
+	auto autonomySnapshot,
+	byName map[string]Agent,
+	st TickerState,
+	inbox []InboxItem,
+	progress map[string]ChildProgress,
+	now time.Time,
+	threshold time.Duration,
+) []StaleTriageItem {
+	threshold = staleTriageThreshold(threshold)
+	likelyStaleSet := make(map[string]bool, len(inbox))
+	for _, it := range inbox {
+		if it.Kind == EventLikelyStale && it.Bead != "" {
+			likelyStaleSet[it.Bead] = true
+		}
+	}
+	if len(deduped) >= 64 {
+		workers := min(4, runtime.GOMAXPROCS(0))
+		if workers < 2 {
+			workers = 2
+		}
+		var (
+			mu  sync.Mutex
+			out []StaleTriageItem
+			wg  sync.WaitGroup
+		)
+		chunk := (len(deduped) + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			lo := w * chunk
+			if lo >= len(deduped) {
+				break
+			}
+			hi := min(len(deduped), lo+chunk)
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				var local []StaleTriageItem
+				for i := start; i < end; i++ {
+					b := deduped[i]
+					if b.ID == "" || b.ID == layer2Target || b.Status == StatusClosed {
+						continue
+					}
+					if staleDur, _ := beadStaleDuration(b, now); staleDur <= threshold {
+						continue
+					}
+					th := threadForAtRaw(cfg, st, b, byName, now, auto)
+					th.Blockers = waitsOn(b, live)
+					th.OpenChildren = openChildren[b.ID]
+					th = th.derive()
+					var prog *ChildProgress
+					if p, ok := progress[b.ID]; ok {
+						cp := p
+						prog = &cp
+					}
+					if item, ok := classifyStaleTriageItemFast(th, st, inbox, likelyStaleSet, prog, now, threshold); ok {
+						local = append(local, item)
+					}
+				}
+				if len(local) > 0 {
+					mu.Lock()
+					out = append(out, local...)
+					mu.Unlock()
+				}
+			}(lo, hi)
+		}
+		wg.Wait()
+		sortStaleTriageItems(out)
+		return out
+	}
 	var out []StaleTriageItem
 	for _, b := range deduped {
-		if b.ID == "" || b.Status == StatusClosed {
+		if b.ID == "" || b.ID == layer2Target || b.Status == StatusClosed {
+			continue
+		}
+		if staleDur, _ := beadStaleDuration(b, now); staleDur <= threshold {
 			continue
 		}
 		th := threadForAtRaw(cfg, st, b, byName, now, auto)
@@ -789,7 +1032,7 @@ func collectStaleTriageWithThreshold(
 			cp := p
 			prog = &cp
 		}
-		if item, ok := classifyStaleTriageItem(th, st, inbox, prog, now, threshold); ok {
+		if item, ok := classifyStaleTriageItemFast(th, st, inbox, likelyStaleSet, prog, now, threshold); ok {
 			out = append(out, item)
 		}
 	}

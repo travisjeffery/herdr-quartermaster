@@ -17,10 +17,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -34,10 +36,11 @@ import (
 // with signed one-time nonces.
 
 const (
-	tapKindPlan        = "plan"
-	tapKindDistill     = "distill"
-	inboxMaxMilestones = 8
-	planPostMaxBytes   = 32 * 1024
+	tapKindPlan           = "plan"
+	tapKindDistill        = "distill"
+	inboxMaxMilestones    = 8
+	inboxSSRInitialWindow = 40
+	planPostMaxBytes      = 32 * 1024
 )
 
 // tapInboxEnv supplies the read-only live sources rendered on /desk,
@@ -57,6 +60,7 @@ type tapInboxEnv struct {
 	showTask                  func(ctx context.Context, id string) (tapTaskRecord, error)
 	resolveTasks              func(ctx context.Context, ids []string) (map[string]deskResolvedTask, error)
 	addTaskNote               func(ctx context.Context, id, actor, body string) error
+	cardReader                func(ctx context.Context) *inboxCardReader
 }
 
 func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
@@ -186,6 +190,82 @@ func normalizeTapQuestionCard(id string, card tapQuestionCard) (*tapQuestionCard
 	return &card, true
 }
 
+func loadQuestionCardFromPG(rt *pgRuntime, id string) (*tapQuestionCard, bool) {
+	sc, found, gerr := rt.ops.GetQuestionCard(context.Background(), id)
+	if gerr != nil || !found {
+		return nil, false
+	}
+	card, cerr := storeConvert[tapQuestionCard](sc)
+	if cerr != nil {
+		return nil, false
+	}
+	return normalizeTapQuestionCard(id, card)
+}
+
+func cloneTapCardRecommendation(rec *tapCardRecommendation) *tapCardRecommendation {
+	if rec == nil {
+		return nil
+	}
+	cp := *rec
+	return &cp
+}
+
+func cloneTapQuestionCard(card *tapQuestionCard) *tapQuestionCard {
+	if card == nil {
+		return nil
+	}
+	cp := *card
+	if card.Class != nil {
+		v := *card.Class
+		cp.Class = &v
+	}
+	cp.Recommendation = cloneTapCardRecommendation(card.Recommendation)
+	if len(card.Options) > 0 {
+		cp.Options = make([]tapCardOption, len(card.Options))
+		for i, opt := range card.Options {
+			cpOpt := opt
+			if opt.Class != nil {
+				v := *opt.Class
+				cpOpt.Class = &v
+			}
+			cp.Options[i] = cpOpt
+		}
+	}
+	if card.Evidence != nil {
+		ev := *card.Evidence
+		if len(card.Evidence.RunURLs) > 0 {
+			ev.RunURLs = slices.Clone(card.Evidence.RunURLs)
+		}
+		if len(card.Evidence.Links) > 0 {
+			ev.Links = slices.Clone(card.Evidence.Links)
+		}
+		if card.Evidence.IaC != nil {
+			iac := *card.Evidence.IaC
+			ev.IaC = &iac
+		}
+		cp.Evidence = &ev
+	}
+	return &cp
+}
+
+func loadQuestionCardFromFile(path, id string) (*tapQuestionCard, bool) {
+	card, ok := questionCardFileCache.getOrLoad(path, func(cleanPath string, _ int64) (*tapQuestionCard, bool) {
+		b, err := os.ReadFile(cleanPath)
+		if err != nil {
+			return nil, false
+		}
+		var parsed tapQuestionCard
+		if err := json.Unmarshal(b, &parsed); err != nil {
+			return nil, false
+		}
+		return normalizeTapQuestionCard(id, parsed)
+	})
+	if !ok || card == nil {
+		return nil, false
+	}
+	return cloneTapQuestionCard(card), true
+}
+
 func loadQuestionCard(id string) (*tapQuestionCard, bool) {
 	if !beadName.MatchString(id) {
 		return nil, false
@@ -193,72 +273,20 @@ func loadQuestionCard(id string) (*tapQuestionCard, bool) {
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return nil, false
 	} else if ok {
-		sc, found, gerr := rt.ops.GetQuestionCard(context.Background(), id)
-		if gerr != nil || !found {
-			return nil, false
-		}
-		card, cerr := storeConvert[tapQuestionCard](sc)
-		if cerr != nil {
-			return nil, false
-		}
-		return normalizeTapQuestionCard(id, card)
+		return loadQuestionCardFromPG(rt, id)
 	}
-	b, err := os.ReadFile(filepath.Join(tapBeadCardDir(id), "question.json"))
-	if err != nil {
-		return nil, false
-	}
-	var card tapQuestionCard
-	if err := json.Unmarshal(b, &card); err != nil {
-		return nil, false
-	}
-	return normalizeTapQuestionCard(id, card)
+	return loadQuestionCardFromFile(filepath.Join(tapBeadCardDir(id), "question.json"), id)
 }
 
-func loadMilestones(id string, limit int) []tapMilestoneCard {
-	if !beadName.MatchString(id) {
-		return nil
-	}
-	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
-		return nil
-	} else if ok {
-		list, lerr := rt.ops.ListMilestones(context.Background(), id)
-		if lerr != nil || len(list) == 0 {
-			return nil
-		}
-		var out []tapMilestoneCard
-		for _, sm := range list {
-			m, cerr := storeConvert[tapMilestoneCard](sm)
-			if cerr != nil {
-				continue
-			}
-			if m.Version != 0 && m.Version != 1 {
-				continue
-			}
-			if m.Bead != "" && m.Bead != id {
-				continue
-			}
-			if strings.TrimSpace(m.Summary) == "" && strings.TrimSpace(m.Phase) == "" {
-				continue
-			}
-			out = append(out, m)
-		}
-		if limit > 0 && len(out) > limit {
-			out = out[len(out)-limit:]
-		}
-		return out
-	}
-	b, err := os.ReadFile(filepath.Join(tapBeadCardDir(id), "milestones.jsonl"))
-	if err != nil {
+func loadMilestonesFromPG(rt *pgRuntime, id string, limit int) []tapMilestoneCard {
+	list, lerr := rt.ops.ListMilestones(context.Background(), id)
+	if lerr != nil || len(list) == 0 {
 		return nil
 	}
 	var out []tapMilestoneCard
-	for _, line := range bytes.Split(b, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		var m tapMilestoneCard
-		if err := json.Unmarshal(line, &m); err != nil {
+	for _, sm := range list {
+		m, cerr := storeConvert[tapMilestoneCard](sm)
+		if cerr != nil {
 			continue
 		}
 		if m.Version != 0 && m.Version != 1 {
@@ -276,6 +304,57 @@ func loadMilestones(id string, limit int) []tapMilestoneCard {
 		out = out[len(out)-limit:]
 	}
 	return out
+}
+
+func loadMilestonesFromFile(path, id string, limit int) []tapMilestoneCard {
+	all, ok := milestonesFileCache.getOrLoad(path, func(cleanPath string, _ int64) ([]tapMilestoneCard, bool) {
+		b, err := os.ReadFile(cleanPath)
+		if err != nil {
+			return nil, false
+		}
+		var out []tapMilestoneCard
+		for _, line := range bytes.Split(b, []byte("\n")) {
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				continue
+			}
+			var m tapMilestoneCard
+			if err := json.Unmarshal(line, &m); err != nil {
+				continue
+			}
+			if m.Version != 0 && m.Version != 1 {
+				continue
+			}
+			if m.Bead != "" && m.Bead != id {
+				continue
+			}
+			if strings.TrimSpace(m.Summary) == "" && strings.TrimSpace(m.Phase) == "" {
+				continue
+			}
+			out = append(out, m)
+		}
+		return out, true
+	})
+	if !ok || len(all) == 0 {
+		return nil
+	}
+	if limit > 0 && len(all) > limit {
+		start := len(all) - limit
+		return all[start:len(all):len(all)]
+	}
+	return all[:len(all):len(all)]
+}
+
+func loadMilestones(id string, limit int) []tapMilestoneCard {
+	if !beadName.MatchString(id) {
+		return nil
+	}
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return nil
+	} else if ok {
+		return loadMilestonesFromPG(rt, id, limit)
+	}
+	return loadMilestonesFromFile(filepath.Join(tapBeadCardDir(id), "milestones.jsonl"), id, limit)
 }
 
 func isSafeHTTPURL(raw string) bool {
@@ -729,29 +808,98 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, http.StatusMethodNotAllowed, "", "desk is read-only (GET only)")
 		return
 	}
-	snap := s.buildInbox(r.Context(), ident, s.now())
-	nonce := newTapCSPNonce()
-	snap.CSPNonce = nonce
-	snap.MetaCSP = tapInboxMetaCSP(nonce)
-	snap.InlineCSS = tapInboxInlineCSS()
-	snap.InlineJS = tapInboxInlineJS()
-	snap.DefaultTab = "inbox"
-	if snap.Counts.Total() == 0 && snap.Desk != nil && snap.Desk.Alive {
-		snap.DefaultTab = "desk"
-	}
-	var buf bytes.Buffer
-	if err := tapInboxTmpl.Execute(&buf, snap); err != nil {
-		s.logf("tap: render desk: %v", err)
+	ensureTapStaticAssets()
+	base, err := s.getOrBuildInboxBase(r.Context(), s.now())
+	if err != nil {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+		if errors.Is(err, context.DeadlineExceeded) {
+			tapPage(w, http.StatusGatewayTimeout, "Desk timeout", "Timed out building the desk view.")
+			return
+		}
+		if errors.Is(err, context.Canceled) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		s.logf("tap: build desk snapshot: %v", err)
 		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
 		return
 	}
+	wantGzip := acceptsGzip(r)
+
+	hdrBytes, bodyBytes, hit := base.getCachedHTMLParts(ident.SelfHost, wantGzip)
+	if !hit {
+		var (
+			hdrErr error
+			err    error
+			hdrWG  sync.WaitGroup
+		)
+		hdrWG.Add(1)
+		go func() {
+			defer hdrWG.Done()
+			hdrBytes, hdrErr = base.getOrBuildHTMLHeader(ident.SelfHost, wantGzip)
+		}()
+		bodyBytes, err = base.getOrBuildHTMLBody(wantGzip)
+		hdrWG.Wait()
+		if hdrErr != nil {
+			s.logf("tap: render desk header: %v", hdrErr)
+			tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
+			return
+		}
+		if err != nil {
+			s.logf("tap: render desk body: %v", err)
+			tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
+			return
+		}
+	}
+
+	nonce := newTapCSPNonce()
+	metaCSP := tapInboxMetaCSP(nonce)
+	headPrefix := buildDeskHeadPrefix(base, nonce, metaCSP)
+	footerAndScript := buildDeskFooterAndScriptOpen(base, ident, nonce)
+
+	var parts [6][]byte
+	if wantGzip {
+		parts = [6][]byte{
+			gzipBytesFast(headPrefix),
+			tapInboxCSSGzip,
+			hdrBytes,
+			bodyBytes,
+			gzipBytesFast(footerAndScript),
+			tapInboxJSTailGzip,
+		}
+	} else {
+		parts = [6][]byte{
+			headPrefix,
+			tapInboxCSSRaw,
+			hdrBytes,
+			bodyBytes,
+			footerAndScript,
+			tapInboxJSTailRaw,
+		}
+	}
+	totalLen := 0
+	for _, p := range parts {
+		totalLen += len(p)
+	}
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+	w.Header().Set("Vary", "Accept-Encoding")
+	if wantGzip {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(totalLen))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		_, _ = w.Write(buf.Bytes())
+		for _, p := range parts {
+			if len(p) > 0 {
+				_, _ = w.Write(p)
+			}
+		}
 	}
 }
 
@@ -765,22 +913,46 @@ func (s *tapServer) handleInboxJSON(w http.ResponseWriter, r *http.Request) {
 		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "snapshot JSON is read-only (GET only)")
 		return
 	}
-	snap := s.buildInbox(r.Context(), ident, s.now())
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(snap); err != nil {
+	base, err := s.getOrBuildInboxBase(r.Context(), s.now())
+	if err != nil {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+		if errors.Is(err, context.DeadlineExceeded) {
+			s.refuseJSON(w, http.StatusGatewayTimeout, "", "timed out building snapshot JSON")
+			return
+		}
+		if errors.Is(err, context.Canceled) {
+			s.refuseJSON(w, http.StatusServiceUnavailable, "", "request canceled")
+			return
+		}
+		s.logf("tap: build desk.json snapshot: %v", err)
+		s.refuseJSON(w, http.StatusInternalServerError, "", "could not build snapshot JSON")
+		return
+	}
+	wantGzip := acceptsGzip(r)
+	etag, payload, err := base.getOrBuildJSONWire(s, ident, wantGzip)
+	if err != nil {
 		s.logf("tap: encode desk.json: %v", err)
 		s.refuseJSON(w, http.StatusInternalServerError, "", "could not encode snapshot JSON")
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+	w.Header().Set("Vary", "Accept-Encoding")
+	w.Header().Set("ETag", etag)
+	if etagMatchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if wantGzip {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		_, _ = w.Write(buf.Bytes())
+		_, _ = w.Write(payload)
 	}
 }
 
@@ -984,6 +1156,7 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 		s.refuse(w, http.StatusInternalServerError, p.Bead, "plan approval failed: "+err.Error())
 		return
 	}
+	s.invalidateInboxCache()
 	s.logf("tap: %s", strings.TrimSpace(msg))
 	var buf bytes.Buffer
 	data := struct {
@@ -1259,6 +1432,7 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 			message += " (" + dismissed.DismissReason + ")"
 		}
 	}
+	s.invalidateInboxCache()
 	s.logf("tap: %s", message)
 	var buf bytes.Buffer
 	data := struct {
@@ -1315,15 +1489,34 @@ func (s *tapServer) collectPendingDistillProposals() ([]inboxDistillProposal, er
 
 // buildInbox gathers all live queues without mutating any state.
 func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.Time) inboxSnapshot {
+	base, err := s.getOrBuildInboxBase(ctx, now)
+	if err != nil || base == nil {
+		return inboxSnapshot{
+			Version:     1,
+			GeneratedAt: now,
+			Viewer: inboxViewer{
+				As:           s.fullCfg.operatorName(),
+				Device:       ident.Device,
+				User:         ident.User,
+				SelfHost:     ident.SelfHost,
+				PasskeyLabel: ident.PasskeyLabel,
+			},
+			Prompts:      []inboxPrompt{},
+			Questions:    []inboxQuestion{},
+			Plans:        []inboxPlan{},
+			Proposals:    []inboxDistillProposal{},
+			ReadyToMerge: []inboxReadyPR{},
+		}
+	}
+	return s.applyInboxViewer(base, ident)
+}
+
+func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint64, stateRoot string, stateStamp deskLocalStateStamp) *cachedInboxBase {
 	snap := inboxSnapshot{
 		Version:     1,
 		GeneratedAt: now,
 		Viewer: inboxViewer{
-			As:           s.fullCfg.operatorName(),
-			Device:       ident.Device,
-			User:         ident.User,
-			SelfHost:     ident.SelfHost,
-			PasskeyLabel: ident.PasskeyLabel,
+			As: s.fullCfg.operatorName(),
 		},
 		Prompts:      []inboxPrompt{},
 		Questions:    []inboxQuestion{},
@@ -1331,77 +1524,167 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		Proposals:    []inboxDistillProposal{},
 		ReadyToMerge: []inboxReadyPR{},
 	}
-	var active []Bead
-	var nonClosed []Bead
-	var closedBeads []Bead
-	var inboxItems []InboxItem
-	byName := map[string]Agent{}
-	var st TickerState
-	var snoozes SnoozeState
+
+	// Fetch independent data sources concurrently to minimize cold-build latency.
+	var (
+		active        []Bead
+		nonClosed     []Bead
+		derivedActive bool
+		activeWarn    string
+		closedBeads   []Bead
+		inboxItems    []InboxItem
+		agentsList    []Agent
+		agentsErr     error
+		st            TickerState
+		snoozes       SnoozeState
+		deskEvs       []DeskEventItem
+		deskEvsErr    error
+		auto          autonomySnapshot
+		proposals     []inboxDistillProposal
+		proposalsErr  error
+		rawDlgs       []Delegation
+		rawDlgsErr    error
+		deskSummary   inboxDeskSummary
+		planDigests   []string
+		planDigestErr error
+		cardReader    *inboxCardReader
+	)
+
+	var (
+		fetchWG       sync.WaitGroup
+		fetchPanicMu  sync.Mutex
+		fetchPanicVal any
+		fetchPanicked bool
+	)
+	runFetch := func(fn func()) {
+		fetchWG.Add(1)
+		go func() {
+			defer fetchWG.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					fetchPanicMu.Lock()
+					if !fetchPanicked {
+						fetchPanicked = true
+						fetchPanicVal = r
+					}
+					fetchPanicMu.Unlock()
+				}
+			}()
+			fn()
+		}()
+	}
+
 	if s.inbox != nil {
 		if s.inbox.loadState != nil {
-			st = s.inbox.loadState()
+			runFetch(func() { st = s.inbox.loadState() })
 		}
 		if s.inbox.loadSnooze != nil {
-			snoozes = s.inbox.loadSnooze()
+			runFetch(func() { snoozes = s.inbox.loadSnooze() })
 		} else {
-			snoozes = loadSnoozeState()
+			runFetch(func() { snoozes = loadSnoozeState() })
 		}
 		if s.inbox.deriveActiveFromNonClosed && s.inbox.nonClosed != nil {
-			nc, err := s.inbox.nonClosed()
-			if err == nil {
-				nonClosed = nc
-				for _, b := range nc {
-					if isActiveStatus(b.Status) {
-						active = append(active, b)
+			runFetch(func() {
+				nc, err := s.inbox.nonClosed()
+				if err == nil {
+					nonClosed = nc
+					derivedActive = true
+					for _, b := range nc {
+						if isActiveStatus(b.Status) {
+							active = append(active, b)
+						}
 					}
+				} else if s.inbox.active != nil {
+					var aerr error
+					active, aerr = s.inbox.active()
+					if aerr != nil {
+						activeWarn = "active beads unavailable: " + aerr.Error()
+					}
+				} else {
+					activeWarn = "active beads unavailable: " + err.Error()
 				}
-			} else if s.inbox.active != nil {
-				var aerr error
-				active, aerr = s.inbox.active()
-				if aerr != nil {
-					snap.Warnings = append(snap.Warnings, "active beads unavailable: "+aerr.Error())
-				}
-			} else {
-				snap.Warnings = append(snap.Warnings, "active beads unavailable: "+err.Error())
-			}
+			})
 		} else {
 			if s.inbox.active != nil {
-				var err error
-				active, err = s.inbox.active()
-				if err != nil {
-					snap.Warnings = append(snap.Warnings, "active beads unavailable: "+err.Error())
-				}
+				runFetch(func() {
+					var err error
+					active, err = s.inbox.active()
+					if err != nil {
+						activeWarn = "active beads unavailable: " + err.Error()
+					}
+				})
 			}
 			if s.inbox.nonClosed != nil {
-				if nc, err := s.inbox.nonClosed(); err == nil {
-					nonClosed = nc
-				}
+				runFetch(func() {
+					if nc, err := s.inbox.nonClosed(); err == nil {
+						nonClosed = nc
+					}
+				})
 			}
 		}
 		if s.inbox.closed != nil {
-			if cl, err := s.inbox.closed(); err == nil {
-				closedBeads = cl
-			}
+			runFetch(func() {
+				if cl, err := s.inbox.closed(); err == nil {
+					closedBeads = cl
+				}
+			})
 		}
 		if s.inbox.inbox != nil {
-			if items, err := s.inbox.inbox(); err == nil {
-				inboxItems = items
-			}
+			runFetch(func() {
+				if items, err := s.inbox.inbox(); err == nil {
+					inboxItems = items
+				}
+			})
 		}
 		if s.inbox.agents != nil {
-			agents, err := s.inbox.agents()
-			if err != nil {
-				snap.Warnings = append(snap.Warnings, "agent list unavailable: "+err.Error())
-			} else {
-				for _, a := range agents {
-					if a.Name != "" {
-						byName[a.Name] = a
-					}
-				}
+			runFetch(func() {
+				agentsList, agentsErr = s.inbox.agents()
+			})
+		}
+	}
+
+	runFetch(func() { deskEvs, deskEvsErr = readDeskEvents() })
+	runFetch(func() { auto = loadAutonomySnapshot(now) })
+	runFetch(func() { proposals, proposalsErr = s.collectPendingDistillProposals() })
+	runFetch(func() {
+		listFn := ListDelegations
+		if s.inbox != nil && s.inbox.listDelegations != nil {
+			listFn = s.inbox.listDelegations
+		}
+		rawDlgs, rawDlgsErr = listFn()
+	})
+	runFetch(func() { deskSummary = s.deskStatusNow(ctx) })
+	runFetch(func() { planDigests, planDigestErr = listPlanDigests() })
+	runFetch(func() {
+		if s.inbox != nil && s.inbox.cardReader != nil {
+			cardReader = s.inbox.cardReader(ctx)
+		} else {
+			cardReader = newInboxCardReader(ctx)
+		}
+	})
+
+	fetchWG.Wait()
+	if fetchPanicked {
+		panic(fetchPanicVal)
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	if activeWarn != "" {
+		snap.Warnings = append(snap.Warnings, activeWarn)
+	}
+	byName := make(map[string]Agent, len(agentsList))
+	if agentsErr != nil {
+		snap.Warnings = append(snap.Warnings, "agent list unavailable: "+agentsErr.Error())
+	} else {
+		for _, a := range agentsList {
+			if a.Name != "" {
+				byName[a.Name] = a
 			}
 		}
 	}
+
 	activeByID := make(map[string]Bead, len(active))
 	for _, b := range active {
 		if b.Status == StatusClosed {
@@ -1419,8 +1702,8 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 
 	// Collect pending checked plans first so question cards referencing a
 	// pending plan digest can link straight to its confirm page.
-	plans := s.collectPendingPlans(activeByID, now)
-	pendingPlans := make(map[string]string, len(plans))
+	plans := s.collectPendingPlansFromDigests(planDigests, planDigestErr, activeByID, now)
+	pendingPlans := make(map[string]string, len(plans)*2)
 	for _, pl := range plans {
 		pendingPlans[pl.Digest] = pl.ApprovePath
 		pendingPlans[pl.ShortDigest] = pl.ApprovePath
@@ -1428,21 +1711,71 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	snap.Plans = plans
 
 	plansByBead := pendingPlansByBead(plans)
-	deskEvs, deskEvsErr := readDeskEvents()
 	layer2Blocked := collectLayer2BlockedBeads(deskEvs)
 
-	staleSource := dedupeBeads(active, nonClosed)
-	children := openChildCounts(staleSource)
-	progress := computeChildProgress(active, nonClosed, closedBeads)
-	auto := loadAutonomySnapshot(now)
-	snap.Autonomy = buildInboxAutonomyCatalog(s.fullCfg, auto, ident.SelfHost)
-	repoByBead := make(map[string]string, len(active))
-	prByBead := make(map[string]PR, len(active))
-	parkedSnoozed, parkedDormant := 0, 0
-	for _, b := range active {
-		if b.Status == StatusClosed {
-			continue
+	var staleSource []Bead
+	if derivedActive {
+		staleSource = dedupeBeads(nonClosed)
+	} else {
+		staleSource = dedupeBeads(active, nonClosed)
+	}
+	live := make(map[string]bool, len(staleSource))
+	for i := range staleSource {
+		if staleSource[i].Status != StatusClosed && staleSource[i].ID != "" {
+			live[staleSource[i].ID] = true
 		}
+	}
+	children := openChildCounts(staleSource)
+	progress := computeChildProgressForParents(live, staleSource, closedBeads)
+	autonomyRemote := buildInboxAutonomyCatalog(s.fullCfg, auto, false)
+	autonomySelf := buildInboxAutonomyCatalog(s.fullCfg, auto, true)
+	snap.Autonomy = autonomyRemote
+
+	runtimeFn := inspectWorkerRuntime
+	if s.inbox != nil && s.inbox.workerRuntime != nil {
+		runtimeFn = s.inbox.workerRuntime
+	}
+
+	type activeRowResult struct {
+		ok         bool
+		beadID     string
+		repo       string
+		pr         *PR
+		hasPrompt  bool
+		prompt     inboxPrompt
+		hasQ       bool
+		parkedQ    bool
+		parkedKind string
+		question   inboxQuestion
+		hasReady   bool
+		ready      inboxReadyPR
+		hasIP      bool
+		ip         inboxInProgressItem
+		fleet      inboxFleetThread
+		grp        Group
+	}
+
+	results := make([]activeRowResult, len(active))
+	var staleItems []inboxStaleTriageItem
+
+	var workWG sync.WaitGroup
+	workWG.Add(1)
+	go func() {
+		defer workWG.Done()
+		staleItems = buildInboxStaleTriageItems(
+			collectStaleTriagePrepared(s.fullCfg, staleSource, live, children, auto, byName, st, inboxItems, progress, now, staleAge),
+		)
+	}()
+
+	processActiveIdx := func(i int) {
+		b := active[i]
+		if b.Status == StatusClosed {
+			return
+		}
+		var res activeRowResult
+		res.ok = true
+		res.beadID = b.ID
+
 		th := threadForAtRaw(s.fullCfg, st, b, byName, now, auto)
 		if n := children[b.ID]; n > 0 {
 			th.OpenChildren = n
@@ -1453,16 +1786,25 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 			cp := p
 			prog = &cp
 		}
-		taskAuto := buildInboxTaskAutonomy(s.fullCfg, th, auto, plansByBead[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now)
+		taskAuto := buildInboxTaskAutonomyWithCards(s.fullCfg, th, auto, plansByBead[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now, cardReader)
 		if th.Agent != nil && th.Agent.Status == "blocked" {
 			if p := s.readLivePrompt(b, th.Agent); p != nil {
 				if item, ok := s.buildPromptItem(th, *p, now); ok {
-					snap.Prompts = append(snap.Prompts, item)
+					res.hasPrompt = true
+					res.prompt = item
 				}
 			}
 		}
-		if b.Status == StatusNeedsMe && !answered(th) {
-			qItem := s.buildQuestionItem(th, pendingPlans, now)
+
+		needQuestion := b.Status == StatusNeedsMe && !answered(th)
+		msLimit := inboxRowMaxMilestones
+		if needQuestion && inboxMaxMilestones > msLimit {
+			msLimit = inboxMaxMilestones
+		}
+		rawMilestones := cardReader.loadMilestones(b.ID, msLimit)
+
+		if needQuestion {
+			qItem := s.buildQuestionItemWithCards(th, pendingPlans, now, cardReader, rawMilestones)
 			qItem.Autonomy = taskAuto
 			if parked, kind, until := classifyNeedsYou(s.fullCfg, th, snoozes, now); parked {
 				qItem.Parked = true
@@ -1472,47 +1814,106 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 					u := until
 					qItem.SnoozedUntil = &u
 				}
-				if kind == parkedReasonSnoozed {
-					parkedSnoozed++
-				} else {
-					parkedDormant++
-				}
-				snap.ParkedQuestions = append(snap.ParkedQuestions, qItem)
-			} else {
-				snap.Questions = append(snap.Questions, qItem)
+				res.parkedQ = true
+				res.parkedKind = kind
 			}
+			res.hasQ = true
+			res.question = qItem
 		}
 		if classify(th) == GroupReady && th.PR != nil {
 			readyItem := s.buildReadyPRItem(th)
 			readyItem.Autonomy = taskAuto
-			snap.ReadyToMerge = append(snap.ReadyToMerge, readyItem)
+			res.hasReady = true
+			res.ready = readyItem
 		}
-		runtimeFn := inspectWorkerRuntime
-		if s.inbox != nil && s.inbox.workerRuntime != nil {
-			runtimeFn = s.inbox.workerRuntime
-		}
-		rowDetails := buildInboxRowDetailsWithRuntime(th, runtimeFn(th, st.Threads[b.ID], now))
-		if rowDetails.Repo != "" {
-			repoByBead[b.ID] = rowDetails.Repo
-		}
+		rowDetails := buildInboxRowDetailsWithRuntimeAndMilestones(th, runtimeFn(th, st.Threads[b.ID], now), rawMilestones)
+		res.repo = rowDetails.Repo
 		if th.PR != nil {
-			prByBead[b.ID] = *th.PR
+			prCopy := *th.PR
+			res.pr = &prCopy
 		}
 		if b.Status == StatusInProgress {
 			ipItem := buildInboxInProgressItemWithDetails(th, prog, rowDetails, now)
 			ipItem.Autonomy = taskAuto
-			snap.InProgress = append(snap.InProgress, ipItem)
+			res.hasIP = true
+			res.ip = ipItem
 		}
 		fleetItem, grp := buildInboxFleetThreadWithDetails(th, prog, rowDetails, now)
 		fleetItem.Autonomy = taskAuto
-		snap.Fleet = append(snap.Fleet, fleetItem)
-		recordFleetCount(&snap.FleetCounts, grp)
+		res.fleet = fleetItem
+		res.grp = grp
+		results[i] = res
+	}
+
+	if len(active) >= 8 {
+		workers := min(8, runtime.GOMAXPROCS(0))
+		if workers < 2 {
+			workers = 2
+		}
+		chunk := (len(active) + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			lo := w * chunk
+			if lo >= len(active) {
+				break
+			}
+			hi := min(len(active), lo+chunk)
+			workWG.Add(1)
+			go func(start, end int) {
+				defer workWG.Done()
+				for idx := start; idx < end; idx++ {
+					processActiveIdx(idx)
+				}
+			}(lo, hi)
+		}
+	} else {
+		for i := range active {
+			processActiveIdx(i)
+		}
+	}
+	workWG.Wait()
+
+	repoByBead := make(map[string]string, len(active))
+	prByBead := make(map[string]PR, len(active))
+	snap.Fleet = make([]inboxFleetThread, 0, len(active))
+	parkedSnoozed, parkedDormant := 0, 0
+	for i := range results {
+		r := &results[i]
+		if !r.ok {
+			continue
+		}
+		if r.hasPrompt {
+			snap.Prompts = append(snap.Prompts, r.prompt)
+		}
+		if r.hasQ {
+			if r.parkedQ {
+				if r.parkedKind == parkedReasonSnoozed {
+					parkedSnoozed++
+				} else {
+					parkedDormant++
+				}
+				snap.ParkedQuestions = append(snap.ParkedQuestions, r.question)
+			} else {
+				snap.Questions = append(snap.Questions, r.question)
+			}
+		}
+		if r.hasReady {
+			snap.ReadyToMerge = append(snap.ReadyToMerge, r.ready)
+		}
+		if r.repo != "" {
+			repoByBead[r.beadID] = r.repo
+		}
+		if r.pr != nil {
+			prByBead[r.beadID] = *r.pr
+		}
+		if r.hasIP {
+			snap.InProgress = append(snap.InProgress, r.ip)
+		}
+		snap.Fleet = append(snap.Fleet, r.fleet)
+		recordFleetCount(&snap.FleetCounts, r.grp)
 	}
 	sortInboxInProgress(snap.InProgress)
 	sortInboxFleet(snap.Fleet)
-	snap.StaleTriage = buildInboxStaleTriageItems(
-		collectStaleTriage(s.fullCfg, staleSource, byName, st, inboxItems, progress, now),
-	)
+	snap.StaleTriage = staleItems
 	snap.FleetCounts.InProgress = len(snap.InProgress)
 	snap.FleetCounts.StaleTriage = len(snap.StaleTriage)
 
@@ -1548,15 +1949,16 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		return snap.ReadyToMerge[i].Bead < snap.ReadyToMerge[j].Bead
 	})
 
-	if proposals, perr := s.collectPendingDistillProposals(); perr != nil {
-		snap.Warnings = append(snap.Warnings, "distill proposals unavailable: "+perr.Error())
+	if proposalsErr != nil {
+		snap.Warnings = append(snap.Warnings, "distill proposals unavailable: "+proposalsErr.Error())
 	} else {
 		snap.Proposals = proposals
 	}
 
-	if dlgs, activeD, parkedD, recentD, derr := s.collectInboxDelegations(deskEvs); derr != nil {
-		snap.Warnings = append(snap.Warnings, "delegations unavailable: "+derr.Error())
+	if rawDlgsErr != nil {
+		snap.Warnings = append(snap.Warnings, "delegations unavailable: "+rawDlgsErr.Error())
 	} else {
+		dlgs, activeD, parkedD, recentD := projectInboxDelegations(rawDlgs, deskEvs)
 		enrichDelegationContext(dlgs, repoByBead, prByBead)
 		snap.Delegations = dlgs
 		snap.FleetCounts.ActiveDelegations = activeD
@@ -1566,7 +1968,6 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)
 	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
 
-	deskSummary := s.deskStatusNow(ctx)
 	snap.Desk = &deskSummary
 
 	snap.Counts = inboxCounts{
@@ -1580,7 +1981,19 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	if len(snap.ParkedQuestions) > 0 {
 		snap.ParkedSummary = formatParkedBreakdown(parkedSnoozed, parkedDormant)
 	}
-	return snap
+	snap.DefaultTab = "inbox"
+	if snap.Counts.Total() == 0 && snap.Desk != nil && snap.Desk.Alive {
+		snap.DefaultTab = "desk"
+	}
+	return &cachedInboxBase{
+		gen:            gen,
+		builtAt:        now,
+		stateRoot:      stateRoot,
+		stateStamp:     stateStamp,
+		snap:           snap,
+		autonomyRemote: autonomyRemote,
+		autonomySelf:   autonomySelf,
+	}
 }
 
 func (s *tapServer) readLivePrompt(b Bead, a *Agent) *ApprovalPrompt {
@@ -1638,6 +2051,10 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 }
 
 func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string, now time.Time) (item inboxQuestion) {
+	return s.buildQuestionItemWithCards(th, pendingPlans, now, nil, loadMilestones(th.Bead.ID, inboxMaxMilestones))
+}
+
+func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[string]string, now time.Time, cards *inboxCardReader, milestones []tapMilestoneCard) (item inboxQuestion) {
 	b := th.Bead
 	ages := computeBeadAges(b, now)
 	item = inboxQuestion{
@@ -1648,7 +2065,7 @@ func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string,
 		Age:         ages.Waiting,
 		OpenAge:     ages.Open,
 		Level:       th.Level,
-		Milestones:  loadMilestones(b.ID, inboxMaxMilestones),
+		Milestones:  milestones,
 		effectiveAt: effectiveBeadTime(b),
 	}
 	defer func() {
@@ -1697,7 +2114,7 @@ func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string,
 
 	// 2. Check for a live QUESTION:/OPTIONS: block in bd notes.
 	q, hasLiveOpts := parseNeedsMeQuestion(b.Notes)
-	card, hasCard := loadQuestionCard(b.ID)
+	card, hasCard := cards.loadQuestionCard(b.ID)
 
 	if hasLiveOpts {
 		// Structured card applies when it matches the live question hash (or
@@ -1734,7 +2151,7 @@ func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string,
 				item.Class = inboxIntPtr(q.ClassN)
 				item.ClassText = q.Class
 			}
-			item.Recommendation = card.Recommendation
+			item.Recommendation = cloneTapCardRecommendation(card.Recommendation)
 			if item.Recommendation == nil {
 				item.Recommendation = extractNoteRecommendation(q.Lines)
 			}
@@ -1822,7 +2239,7 @@ func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string,
 			item.Class = inboxIntPtr(cn)
 			item.ClassText = text
 		}
-		item.Recommendation = card.Recommendation
+		item.Recommendation = cloneTapCardRecommendation(card.Recommendation)
 		for _, co := range card.Options {
 			opt := inboxQuestionOption{
 				Number:      co.Number,
@@ -1911,8 +2328,15 @@ func (s *tapServer) buildReadyPRItem(th Thread) inboxReadyPR {
 
 func (s *tapServer) collectPendingPlans(activeByID map[string]Bead, now time.Time) []inboxPlan {
 	digests, err := listPlanDigests()
+	return s.collectPendingPlansFromDigests(digests, err, activeByID, now)
+}
+
+func (s *tapServer) collectPendingPlansFromDigests(digests []string, err error, activeByID map[string]Bead, now time.Time) []inboxPlan {
 	if err != nil {
 		s.logf("tap: list plans: %v", err)
+		return []inboxPlan{}
+	}
+	if len(digests) == 0 {
 		return []inboxPlan{}
 	}
 	out := []inboxPlan{}
@@ -2605,28 +3029,45 @@ var tapInboxFuncs = template.FuncMap{
 	"totalDelegations": func(c inboxFleetCounts) int {
 		return c.ActiveDelegations + c.ParkedDelegations + c.RecentDelegations
 	},
+	"ssrDelegations": func(list []inboxDelegation) []inboxDelegation {
+		if len(list) > inboxSSRInitialWindow {
+			return list[:inboxSSRInitialWindow]
+		}
+		return list
+	},
+	"ssrInProgress": func(list []inboxInProgressItem) []inboxInProgressItem {
+		if len(list) > inboxSSRInitialWindow {
+			return list[:inboxSSRInitialWindow]
+		}
+		return list
+	},
+	"ssrStaleTriage": func(list []inboxStaleTriageItem) []inboxStaleTriageItem {
+		if len(list) > inboxSSRInitialWindow {
+			return list[:inboxSSRInitialWindow]
+		}
+		return list
+	},
+	"ssrFleet": func(list []inboxFleetThread) []inboxFleetThread {
+		if len(list) > inboxSSRInitialWindow {
+			return list[:inboxSSRInitialWindow]
+		}
+		return list
+	},
+	"ssrShown": func(n int) int {
+		if n > inboxSSRInitialWindow {
+			return inboxSSRInitialWindow
+		}
+		return n
+	},
+	"ssrRemaining": func(n int) int {
+		if n > inboxSSRInitialWindow {
+			return n - inboxSSRInitialWindow
+		}
+		return 0
+	},
 }
 
-var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Parse(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Quartermaster">
-<meta name="theme-color" content="#f6f8fa" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
-<link rel="manifest" href="/desk/manifest.webmanifest">
-<link rel="icon" type="image/svg+xml" href="/desk/icon.svg">
-<link rel="apple-touch-icon" href="/desk/icon.svg">
-<title>Quartermaster Desk{{if gt .Counts.Total 0}} ({{.Counts.Total}}){{end}}</title>
-<style nonce="{{.CSPNonce}}">{{.InlineCSS}}</style>
-</head>
-<body>
-<header class="app-header">
+var tapInboxHeaderTmpl = template.Must(template.New("inbox-header").Funcs(tapInboxFuncs).Parse(`<header class="app-header">
   <div class="header-inner">
     <div class="top">
       <div class="brand">
@@ -2658,10 +3099,9 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       <a id="qm-fleet-pill" class="pill{{if gt .FleetCounts.Working 0}} has{{end}}" href="#fleet">Fleet <span id="qm-fleet-count" class="n">{{.FleetCounts.TotalThreads}}</span></a>
     </nav>
   </div>
-</header>
+</header>`))
 
-<main id="qm-shell" class="qm-shell" data-default-tab="{{.DefaultTab}}" data-active-tab="{{.DefaultTab}}" data-layout="split"{{if .Viewer.SelfHost}} data-self-host="1"{{end}}{{if .Autonomy}} data-autonomy-catalog="{{autonomyJSON .Autonomy}}"{{end}}{{if .TaskIndex}} data-task-index="{{autonomyJSON .TaskIndex}}"{{end}}>
-  <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
+var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFuncs).Parse(`{{template "body_top" .}}{{template "body_questions" .}}{{template "body_mid" .}}{{template "body_delegations" .}}{{template "body_in_progress" .}}{{template "body_stale_triage" .}}{{template "body_fleet" .}}{{define "body_top"}}  <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
     <div id="desk-panel" class="desk-panel">
       <div class="desk-head">
         <div class="desk-head-left">
@@ -2745,7 +3185,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   </article>
   {{end}}
 </section>
-
+{{end}}{{define "body_questions"}}
 <section id="questions">
   <div class="sec-head"><h2>Needs-Me Questions &amp; Cards{{if gt .Counts.ParkedQuestions 0}} — Active{{end}} ({{.Counts.Questions}})</h2></div>
   <div id="questions-filter" class="sec-filter-host" data-filter-section="questions"></div>
@@ -2762,7 +3202,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   </details>
   {{end}}
 </section>
-{{define "questionCard"}}
+{{end}}{{define "questionCard"}}
   {{$tone := classTone .Class .Critical}}
   <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}{{if .Parked}} parked{{end}}" data-question-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}" data-filter-subtitle="{{.Question}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}} data-filter-status="needs_me" data-filter-group="needs you"{{if .Kind}} data-filter-kind="{{.Kind}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .Parked}} data-filter-parked="1"{{end}}>
     <div class="card-meta">
@@ -2903,7 +3343,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
     </div>
     {{end}}
   </article>
-{{end}}
+{{end}}{{define "body_mid"}}
 
 <section id="plans">
   <div class="sec-head"><h2>Pending Checked Plans ({{.Counts.Plans}})</h2></div>
@@ -3016,7 +3456,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   </div>
 
   <aside class="pane pane-fleet" aria-label="Delegations and fleet status">
-    <section id="delegations">
+{{end}}{{define "body_delegations"}}    <section id="delegations">
       <div class="sec-head">
         <h2>Delegations (<span id="delegations-head-count">{{totalDelegations .FleetCounts}}</span>)</h2>
       </div>
@@ -3028,11 +3468,11 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         {{end}}
       </div>
       <div id="delegations-filter" class="sec-filter-host" data-filter-section="delegations"></div>
-      <div id="delegations-list">
+      <div id="delegations-list" data-total-count="{{len .Delegations}}">
       {{if eq (len .Delegations) 0}}
         <div class="sec-empty">No active, parked, or recent delegations.</div>
       {{end}}
-      {{range .Delegations}}
+      {{range ssrDelegations .Delegations}}
       {{$askBead := delegationAskBead .}}
       <article class="fleet-row" data-delegation-id="{{.ID}}" data-delegation-state="{{if .Canceled}}canceled{{else}}{{.State}}{{end}}"{{if .Bead}} data-delegation-bead="{{.Bead}}"{{end}}{{if .NeedsAck}} data-delegation-needs-ack="1"{{end}} data-filter-item="1" data-filter-id="{{.ID}}"{{if .Bead}} data-filter-bead="{{.Bead}}"{{end}}{{if gt (len .Beads) 0}} data-filter-beads="{{joinComma .Beads}}"{{end}} data-filter-title="{{.Goal}}"{{if .Summary}} data-filter-subtitle="{{.Summary}}"{{else if .Error}} data-filter-subtitle="{{.Error}}"{{end}}{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}} data-filter-status="{{if .Canceled}}canceled{{else}}{{.State}}{{end}}"{{if .NeedsAck}} data-filter-needs-ack="1"{{end}}{{if .Canceled}} data-filter-canceled="1"{{end}}>
         <div class="fleet-row-head">
@@ -3060,19 +3500,25 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         {{end}}
       </article>
       {{end}}
+      {{$remDlg := ssrRemaining (len .Delegations)}}{{if gt $remDlg 0}}
+      <div class="list-window-more" data-window-more="delegations" data-window-shown="{{ssrShown (len .Delegations)}}" data-window-total="{{len .Delegations}}">
+        <span class="list-window-status">Showing {{ssrShown (len .Delegations)}} of {{len .Delegations}}</span>
+        <button type="button" class="btn btn-sm list-window-btn" data-window-expand="delegations">Show more ({{$remDlg}} remaining)</button>
+      </div>
+      {{end}}
       </div>
     </section>
-
+{{end}}{{define "body_in_progress"}}
     <section id="in-progress">
       <div class="sec-head">
         <h2>In Progress (<span id="in-progress-head-count">{{.FleetCounts.InProgress}}</span>)</h2>
       </div>
       <div id="in-progress-filter" class="sec-filter-host" data-filter-section="in-progress"></div>
-      <div id="in-progress-list">
+      <div id="in-progress-list" data-total-count="{{len .InProgress}}">
       {{if eq (len .InProgress) 0}}
         <div class="sec-empty">No beads currently in progress.</div>
       {{end}}
-      {{range $i, $it := .InProgress}}
+      {{range $i, $it := ssrInProgress .InProgress}}
       {{$det := rowDetailsFor "in-progress" $i .}}
       <article class="fleet-row vis-card" data-vis-bead="{{.Bead}}" data-expand-section="in-progress" data-expand-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if .Stage}} data-filter-stage="{{.Stage}}"{{end}} data-filter-status="{{.Status}}"{{if .Group}} data-filter-group="{{.Group}}"{{end}}{{if .AgentKind}} data-filter-agent-kind="{{.AgentKind}}"{{end}}{{if .AgentStatus}} data-filter-agent-status="{{.AgentStatus}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if .Checks}} data-filter-checks="{{.Checks}}"{{end}}{{if .ReviewState}} data-filter-review-state="{{.ReviewState}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}>
         <div class="fleet-row-head">
@@ -3109,18 +3555,24 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         {{template "rowDetails" $det}}
       </article>
       {{end}}
+      {{$remIP := ssrRemaining (len .InProgress)}}{{if gt $remIP 0}}
+      <div class="list-window-more" data-window-more="in-progress" data-window-shown="{{ssrShown (len .InProgress)}}" data-window-total="{{len .InProgress}}">
+        <span class="list-window-status">Showing {{ssrShown (len .InProgress)}} of {{len .InProgress}}</span>
+        <button type="button" class="btn btn-sm list-window-btn" data-window-expand="in-progress">Show more ({{$remIP}} remaining)</button>
+      </div>
+      {{end}}
       </div>
     </section>
-
+{{end}}{{define "body_stale_triage"}}
     <section id="stale-triage">
       <div class="sec-head">
         <h2>Stale / Triage (<span id="stale-triage-head-count">{{.FleetCounts.StaleTriage}}</span>)</h2>
       </div>
-      <div id="stale-triage-list">
+      <div id="stale-triage-list" data-total-count="{{len .StaleTriage}}">
       {{if eq (len .StaleTriage) 0}}
         <div class="sec-empty">No items open or waiting longer than 7 days.</div>
       {{end}}
-      {{range .StaleTriage}}
+      {{range ssrStaleTriage .StaleTriage}}
       <article class="fleet-row vis-card triage-card" data-triage-bead="{{.Bead}}" data-triage-signal="{{.Signal}}"{{if .Reason}} data-triage-reason="{{.Reason}}"{{end}}>
         <div class="fleet-row-head">
           {{template "taskBadgeLink" .Bead}}
@@ -3143,9 +3595,15 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         </div>
       </article>
       {{end}}
+      {{$remStale := ssrRemaining (len .StaleTriage)}}{{if gt $remStale 0}}
+      <div class="list-window-more" data-window-more="stale-triage" data-window-shown="{{ssrShown (len .StaleTriage)}}" data-window-total="{{len .StaleTriage}}">
+        <span class="list-window-status">Showing {{ssrShown (len .StaleTriage)}} of {{len .StaleTriage}}</span>
+        <button type="button" class="btn btn-sm list-window-btn" data-window-expand="stale-triage">Show more ({{$remStale}} remaining)</button>
+      </div>
+      {{end}}
       </div>
     </section>
-
+{{end}}{{define "body_fleet"}}
     <section id="fleet">
       <div class="sec-head">
         <h2>Fleet Threads (<span id="fleet-head-count">{{.FleetCounts.TotalThreads}}</span>)</h2>
@@ -3162,11 +3620,11 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         {{end}}
       </div>
       <div id="fleet-filter" class="sec-filter-host" data-filter-section="fleet"></div>
-      <div id="fleet-list">
+      <div id="fleet-list" data-total-count="{{len .Fleet}}">
       {{if eq (len .Fleet) 0}}
         <div class="sec-empty">No active fleet threads.</div>
       {{end}}
-      {{range $i, $it := .Fleet}}
+      {{range $i, $it := ssrFleet .Fleet}}
       {{$det := rowDetailsFor "fleet" $i .}}
       <article class="fleet-row" data-fleet-bead="{{.Bead}}" data-expand-section="fleet" data-expand-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if .Stage}} data-filter-stage="{{.Stage}}"{{end}} data-filter-status="{{.Status}}"{{if .Group}} data-filter-group="{{.Group}}"{{end}}{{if .StateKind}} data-filter-state-kind="{{.StateKind}}"{{end}}{{if .Waiting}} data-filter-waiting="{{.Waiting}}"{{end}}{{if .Gate}} data-filter-gate="{{.Gate}}"{{end}}{{if .AgentKind}} data-filter-agent-kind="{{.AgentKind}}"{{end}}{{if .AgentStatus}} data-filter-agent-status="{{.AgentStatus}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if .Checks}} data-filter-checks="{{.Checks}}"{{end}}{{if .ReviewState}} data-filter-review-state="{{.ReviewState}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}>
         <div class="fleet-row-head">
@@ -3204,9 +3662,18 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         {{template "rowDetails" $det}}
       </article>
       {{end}}
+      {{$remFleet := ssrRemaining (len .Fleet)}}{{if gt $remFleet 0}}
+      <div class="list-window-more" data-window-more="fleet" data-window-shown="{{ssrShown (len .Fleet)}}" data-window-total="{{len .Fleet}}">
+        <span class="list-window-status">Showing {{ssrShown (len .Fleet)}} of {{len .Fleet}}</span>
+        <button type="button" class="btn btn-sm list-window-btn" data-window-expand="fleet">Show more ({{$remFleet}} remaining)</button>
+      </div>
+      {{end}}
       </div>
     </section>
-{{define "taskBadgeLink"}}
+  </aside>
+</main>
+
+{{end}}{{define "taskBadgeLink"}}
 {{- if taskPath .}}<a class="bead task-id-link" href="{{taskPath .}}" data-task-link="{{.}}" title="Open task {{.}}">{{.}}</a>{{else}}<span class="bead">{{.}}</span>{{end -}}
 {{end}}
 {{define "autonomyBadge"}}
@@ -3275,24 +3742,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       <div class="row-detail-empty">No recent milestones, notes, worker status, or PR checks recorded.</div>
       {{end}}
     </div>
-{{end}}
-  </aside>
-</main>
-
-<footer class="app-footer">
-  <span>Viewing as {{.Viewer.As}} from {{.Viewer.Device}}{{if .Viewer.SelfHost}} (passkey{{if .Viewer.PasskeyLabel}}: {{.Viewer.PasskeyLabel}}{{end}}){{end}}</span>
-  <span>Updated {{fmtStamp .GeneratedAt}} · <a href="/desk.json">JSON</a></span>
-</footer>
-
-<nav class="mobile-tabs" role="tablist" aria-label="Primary views">
-  <button type="button" class="mobile-tab" role="tab" data-tab-target="desk" aria-selected="false">Desk</button>
-  <button type="button" class="mobile-tab active" role="tab" data-tab-target="inbox" aria-selected="true">Needs You <span class="tab-badge">{{.Counts.Total}}</span></button>
-  <button type="button" class="mobile-tab" role="tab" data-tab-target="fleet" aria-selected="false">Fleet <span id="qm-mobile-fleet-badge" class="tab-badge">{{.FleetCounts.TotalThreads}}</span></button>
-</nav>
-
-<script nonce="{{.CSPNonce}}">{{.InlineJS}}</script>
-</body>
-</html>`))
+{{end}}`))
 
 var tapPlanConfirmTmpl = template.Must(template.New("plan-confirm").Funcs(tapInboxFuncs).Parse(`<!DOCTYPE html>
 <html lang="en">

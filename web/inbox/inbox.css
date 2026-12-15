@@ -516,8 +516,15 @@ pre{margin:8px 0;padding:10px 12px;background:var(--surface-alt);border:1px soli
 .fleet-row{
   background:var(--surface);border:1px solid var(--border);border-radius:10px;
   padding:9px 11px;margin-bottom:8px;font-size:.84rem;
+  content-visibility:auto;contain-intrinsic-size:auto 96px;
 }
-.fleet-row.expanded{border-color:var(--accent)}
+.fleet-row.expanded{border-color:var(--accent);content-visibility:visible}
+.list-window-more{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding:8px 10px;margin-top:4px;border:1px dashed var(--border);border-radius:10px;
+  background:var(--surface-alt);font-size:.8rem;color:var(--muted);
+}
+.list-window-status{font-weight:600}
 .fleet-row-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px}
 .row-head-actions{margin-left:auto;display:inline-flex;align-items:center;gap:5px;flex:none}
 .row-ask-btn{color:var(--accent)}

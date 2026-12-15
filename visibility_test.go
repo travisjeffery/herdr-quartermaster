@@ -498,3 +498,93 @@ func TestVisibilityBlockedInProgressZeroUpdatedAtDoesNotDuplicateOpenAge(t *test
 	}
 	t.Fatalf("missing row for %s", b.ID)
 }
+
+func TestComputeChildProgressForParentsPreservesMergeBeadSetsSemantics(t *testing.T) {
+	t1 := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+
+	// Slice 1 contains newer versions whose parent metadata is missing,
+	// reparented to an unwanted parent, or has non-parent dependencies.
+	slice1 := []Bead{
+		// Newer open record missing Parent; older closed record in slice2 has Parent=epic-a.
+		// mergeBeadSets keeps StatusInProgress (open) and inherits Parent=epic-a.
+		{ID: "child-a", Status: StatusInProgress, UpdatedAt: t2},
+		// Newer record reparented to epic-other; older record in slice2 had Parent=epic-a.
+		// mergeBeadSets keeps Parent=epic-other, so epic-a must NOT count child-b.
+		{ID: "child-b", Status: StatusClosed, Parent: "epic-other", UpdatedAt: t2},
+		// Newer record has a non-parent dep (len(Dependencies)>0); older record has parent-child dep on epic-a.
+		// mergeBeadSets keeps pick.Dependencies (blocks), so epic-a must NOT count child-c.
+		{
+			ID:           "child-c",
+			Status:       StatusClosed,
+			Parent:       "epic-other",
+			UpdatedAt:    t2,
+			Dependencies: []Dependency{{Type: "blocks", DependsOn: "other-item"}},
+		},
+		// Newer record has Parent=epic-other and empty Dependencies; older record has Parent=epic-a AND
+		// parent-child dep on epic-a. mergeBeadSets inherits Dependencies, so epic-a DOES count child-d as open.
+		{ID: "child-d", Status: StatusOpen, Parent: "epic-other", UpdatedAt: t2},
+		// Normal closed child of epic-a for baseline count.
+		{ID: "child-e", Status: StatusClosed, Parent: "epic-a", UpdatedAt: t2},
+	}
+	slice2 := []Bead{
+		{ID: "child-a", Status: StatusClosed, Parent: "epic-a", UpdatedAt: t1},
+		{ID: "child-b", Status: StatusOpen, Parent: "epic-a", UpdatedAt: t1},
+		{
+			ID:           "child-c",
+			Status:       StatusOpen,
+			Parent:       "epic-other",
+			UpdatedAt:    t1,
+			Dependencies: []Dependency{{Type: "parent-child", DependsOn: "epic-a"}},
+		},
+		{
+			ID:           "child-d",
+			Status:       StatusClosed,
+			Parent:       "epic-a",
+			UpdatedAt:    t1,
+			Dependencies: []Dependency{{Type: "parent-child", DependsOn: "epic-a"}},
+		},
+	}
+
+	wantParents := map[string]bool{"epic-a": true}
+	got := computeChildProgressForParents(wantParents, slice1, slice2)
+
+	// Reference calculation directly from mergeBeadSets.
+	merged := mergeBeadSets(slice1, slice2)
+	var refDone, refTotal int
+	for _, b := range merged {
+		counted := false
+		if b.Parent == "epic-a" && b.Parent != b.ID {
+			counted = true
+		}
+		if !counted {
+			for _, d := range b.Dependencies {
+				if d.Type == "parent-child" && d.DependsOn == "epic-a" && d.DependsOn != b.ID {
+					counted = true
+					break
+				}
+			}
+		}
+		if counted {
+			refTotal++
+			if b.Status == StatusClosed {
+				refDone++
+			}
+		}
+	}
+
+	// Expected for epic-a: child-a (open), child-d (open), child-e (closed) => 1/3.
+	if refDone != 1 || refTotal != 3 {
+		t.Fatalf("reference mergeBeadSets got %d/%d, want 1/3", refDone, refTotal)
+	}
+	p, ok := got["epic-a"]
+	if !ok {
+		t.Fatalf("missing epic-a in computeChildProgressForParents result: %+v", got)
+	}
+	if p.Done != refDone || p.Total != refTotal || p.Open != refTotal-refDone {
+		t.Fatalf("computeChildProgressForParents(epic-a) = %+v, want done=%d open=%d total=%d", p, refDone, refTotal-refDone, refTotal)
+	}
+	if _, leaked := got["epic-other"]; leaked {
+		t.Fatalf("unexpected unwanted parent epic-other in result: %+v", got)
+	}
+}
