@@ -874,10 +874,11 @@ func (m *deskAttachModel) applyInputStateEvent(ev DeskUIEvent, fromSnapshot bool
 		}
 		if !found {
 			m.uncertain = append(m.uncertain, DeskInputRecord{
-				InputID: ev.InputID,
-				Text:    entry.Text,
-				State:   DeskInputUncertain,
-				Error:   ev.Notice,
+				InputID:     ev.InputID,
+				Text:        entry.Text,
+				Attachments: slices.Clone(entry.Attachments),
+				State:       DeskInputUncertain,
+				Error:       ev.Notice,
 			})
 		}
 	} else if ev.InputState == DeskInputReconciled && ev.InputID != "" {
@@ -1441,7 +1442,7 @@ func (m *deskAttachModel) ApplyInputsResult(inputs []DeskInputRecord, err error)
 		preview := deskAttachTruncateRunes(strings.Join(strings.Fields(rpcViewRedact(r.Text)), " "), 80)
 		fmt.Fprintf(&b, "  • %s (%s): %s\n", r.InputID, seen, preview)
 	}
-	b.WriteString("Use `/reconcile <input_id> [decision] [note]` or `/reconcile copy <input_id>`.")
+	b.WriteString("Use `/reconcile <input_id> [decision] [note]` or `/reconcile copy-text <input_id>` (text only; reattach images separately).")
 	m.appendLocalNotice(b.String(), false)
 	m.setStatus(fmt.Sprintf("%d uncertain input(s) awaiting /reconcile", len(unc)), "warn")
 }
@@ -1567,6 +1568,13 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 	}
 	cmd := strings.ToLower(fields[0])
 	args := fields[1:]
+	if cmd == "/reconcile" && len(args) > 0 && (args[0] == "copy" || args[0] == "copy-text") {
+		return m.copyUncertainText(args)
+	}
+	// Consume the command, not the draft's images. Only explicit removal,
+	// successful submission, or detaching should discard them.
+	m.draft.ClearTextOnly(m.newID)
+	m.editor.resetAfterDraftClear()
 
 	switch cmd {
 	case "/detach", "/quit", "/exit":
@@ -1593,7 +1601,6 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		if reason == "" {
 			reason = "manual"
 		}
-		m.clearDraft()
 		m.rotateRequested = true
 		m.setStatus("Requesting settled context rotation…", "warn")
 		return deskAttachAction{
@@ -1604,26 +1611,9 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		}
 
 	case "/reconcile":
-		m.clearDraft()
 		if len(args) == 0 {
 			m.setStatus("Checking uncertain inputs…", "")
 			return deskAttachAction{Kind: deskAttachActionListUncertain}
-		}
-		if args[0] == "copy" {
-			if len(args) != 2 {
-				m.setStatus("Usage: /reconcile copy <input_id>", "warn")
-				return deskAttachAction{}
-			}
-			for _, rec := range m.uncertain {
-				if rec.InputID == args[1] {
-					m.draft.SetFresh(rec.Text, m.newID)
-					m.editor.resetAfterDraftClear()
-					m.setStatus("Copied uncertain prompt into draft with a new input_id (review before sending).", "ok")
-					return deskAttachAction{}
-				}
-			}
-			m.setStatus(fmt.Sprintf("Unknown uncertain input_id %q (run /reconcile to list).", args[1]), "err")
-			return deskAttachAction{}
 		}
 		inputID, decision, note, err := parseReconcileSlashArgs(args)
 		if err != nil {
@@ -1639,7 +1629,6 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		}
 
 	case "/ack":
-		m.clearDraft()
 		if len(args) == 0 {
 			if len(m.handoffRefs) == 0 {
 				m.appendLocalNotice("No pending handoff references to acknowledge. Usage: /ack <id>...", false)
@@ -1658,58 +1647,38 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		return deskAttachAction{Kind: deskAttachActionAck, IDs: args}
 
 	case "/attach":
-		m.draft.ClearTextOnly(m.newID)
-		m.editor.resetAfterDraftClear()
 		return m.execAttachSlash(strings.TrimSpace(strings.TrimPrefix(line, fields[0])))
 
 	case "/unattach":
-		m.draft.ClearTextOnly(m.newID)
-		m.editor.resetAfterDraftClear()
 		return m.execUnattachSlash(args)
 
 	case "/status":
-		m.draft.ClearTextOnly(m.newID)
-		m.editor.resetAfterDraftClear()
 		m.setStatus("Checking desk daemon status…", "")
 		return deskAttachAction{Kind: deskAttachActionStatus}
 
 	case "/responses":
-		m.draft.ClearTextOnly(m.newID)
-		m.editor.resetAfterDraftClear()
 		return m.execResponsesSlash(args)
 
 	case "/activity":
-		m.draft.ClearTextOnly(m.newID)
-		m.editor.resetAfterDraftClear()
 		return m.execActivitySlash(args)
 
 	case "/thinking":
-		m.draft.ClearTextOnly(m.newID)
-		m.editor.resetAfterDraftClear()
 		m.toggleThinking()
 		return deskAttachAction{}
 
 	case "/keybinds":
-		m.draft.ClearTextOnly(m.newID)
-		m.editor.resetAfterDraftClear()
 		return m.execKeybindsSlash(args)
 
 	case "/resync", "/reconnect":
-		m.draft.ClearTextOnly(m.newID)
-		m.editor.resetAfterDraftClear()
 		m.setStatus("Resyncing snapshot and live stream…", "warn")
 		return deskAttachAction{Kind: deskAttachActionResync}
 
 	case "/latest", "/bottom":
-		m.draft.ClearTextOnly(m.newID)
-		m.editor.resetAfterDraftClear()
 		m.stickToBottom = true
 		m.setStatus("Following live stream.", "")
 		return deskAttachAction{}
 
 	case "/help", "/?":
-		m.draft.ClearTextOnly(m.newID)
-		m.editor.resetAfterDraftClear()
 		m.appendLocalNotice(deskAttachHelpText, false)
 		m.stickToBottom = true
 		m.setStatus("Showing client commands.", "")
@@ -1719,24 +1688,51 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 	// It never answers operator prompts/approvals, bypasses decision cards, or
 	// stops the background desk daemon.
 	case "/answer", "/approve", "/grant", "/confirm", "/deny", "/reject":
-		m.clearDraft()
 		msg := "Chat client only: decisions and approvals cannot be answered here; use `quartermaster board` or `quartermaster answer`."
 		m.appendLocalNotice(msg, true)
 		m.setStatus(msg, "err")
 		return deskAttachAction{}
 
 	case "/stop":
-		m.clearDraft()
 		msg := "Attach never stops the daemon. Use `/detach` to leave it running, or `quartermaster desk daemon stop` outside attach."
 		m.appendLocalNotice(msg, true)
 		m.setStatus(msg, "err")
 		return deskAttachAction{}
 
 	default:
-		m.clearDraft()
 		m.setStatus(fmt.Sprintf("Unknown command %q. Type /help for commands (prefix with '//' to send literal '/').", cmd), "warn")
 		return deskAttachAction{}
 	}
+}
+
+func (m *deskAttachModel) copyUncertainText(args []string) deskAttachAction {
+	if len(args) != 2 {
+		m.setStatus("Usage: /reconcile copy-text <input_id>", "warn")
+		return deskAttachAction{}
+	}
+	if len(m.draft.Attachments) != 0 {
+		m.setStatus("Remove the staged images before copying text to this draft.", "warn")
+		return deskAttachAction{}
+	}
+	for _, rec := range m.uncertain {
+		if rec.InputID != args[1] {
+			continue
+		}
+		if rec.Text == "" {
+			m.setStatus("This input has no text to copy. Reattach its images to compose a new message.", "warn")
+			return deskAttachAction{}
+		}
+		if args[0] == "copy" && len(rec.Attachments) > 0 {
+			m.setStatus("This input includes images. Use /reconcile copy-text <input_id> for the caption only.", "warn")
+			return deskAttachAction{}
+		}
+		m.draft.SetFresh(rec.Text, m.newID)
+		m.editor.resetAfterDraftClear()
+		m.setStatus("Copied text only; reattach any original images before sending.", "ok")
+		return deskAttachAction{}
+	}
+	m.setStatus(fmt.Sprintf("Unknown uncertain input_id %q (run /reconcile to list).", args[1]), "err")
+	return deskAttachAction{}
 }
 
 func (m *deskAttachModel) execResponsesSlash(args []string) deskAttachAction {
@@ -1879,7 +1875,7 @@ func (m *deskAttachModel) execUnattachSlash(args []string) deskAttachAction {
 
 const deskAttachHelpText = `Client commands (chat client only — decisions stay in quartermaster board / answer):
   /new [--resume] [reason]          rotate settled model context (keeps timeline visible)
-  /reconcile [<id> [decision] [n]]  list or reconcile uncertain inputs (or: /reconcile copy <id>)
+  /reconcile [<id> [decision] [n]]  list or reconcile uncertain inputs (or: /reconcile copy-text <id> for text only)
   /ack [<id>...]                    acknowledge relayed delegation results or manual desk notices
   /attach [<path>|paste|rm N|clear] attach local/clipboard image or manage pending images (max 4, 5 MiB)
   /unattach [N|all]                 remove last, Nth, or all pending image attachments (Ctrl-X)

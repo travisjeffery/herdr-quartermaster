@@ -1214,14 +1214,9 @@ func readClipboardImageUnix(ctx context.Context, env deskClipboardEnv) (deskStag
 
 	if hasWayland {
 		if att, used, err := tryWayland(); used {
-			if err == nil || !hasX11 {
-				return att, err
-			}
-			// Wayland clipboard had no image; fall through to X11 only if X11 has one.
-			if xatt, xused, xerr := tryXclip(); xused && xerr == nil {
-				return xatt, nil
-			}
-			return deskStagedAttachment{}, err
+			// XWayland may expose a different selection. Once wl-paste is
+			// used, even an empty, unreadable or invalid selection is final.
+			return att, err
 		}
 	}
 	if hasX11 {
