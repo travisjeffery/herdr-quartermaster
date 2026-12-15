@@ -6,6 +6,12 @@ The result separates the authority position and root **read from PostgreSQL** fr
 
 Native registrations and structurally identical rows carried across an import look alike to this reader. It does not certify an import, establish a relationship from creation terms, validate deadlines or prove what was attempted. A report would additionally need trusted origin and command bytes, independently witnessed history covering **every** presentation-changing write, a current task revision and operator authorization. Notes alone provide none of those proofs.
 
+## Comparing across a storage boundary
+
+For fenced maintenance on the database host, `CaptureCommandWaitBoundary` samples the occurrence and calls `VerifyAuthorityFrontier` in the **same read-only repeatable-read transaction**, holding the installation's authority lock. It checks the normalized state against the confirmed enrolled file witness and requires the selected fence term to agree. This uses the maintenance connection's existing ability to read the server data directory and the storage owner's trusted witness location. Do not supply a Board-selected path or grant a worker maintenance access. The installation lock serializes cooperating authority commits, not independent core writers.
+
+The returned in-process sample is not an authorization token. Its `RecheckPresentation` compares a fresh verified read of the *same* selection and source. A missing witness or database behind the independent frontier is unavailable; a different occurrence, authority position or card fingerprint is stale. Even if both observations match, the result is **`ErrUnwitnessedWaitPresentation`**, never permission to report: no verified history currently covers a card-only edit followed by its inverse. The check does not repair a restore, authenticate an import or certify the storage owner's physical custody.
+
 **Availability and rollback:** there is no operator opt-in, flag, command or Board integration. No schema, grant, data or configuration changes; reverting the source change needs no migration. The reader never issues a challenge, records a result, answers a choice or sends a worker message.
 
-**Test:** `go test -count=1 ./internal/store/postgres -run '^TestObserveCommandWait$'` uses the package's disposable local PostgreSQL cluster (server binaries required). It is not a check against an installed store.
+**Test:** `go test -count=1 ./internal/store/postgres -run '^TestObserveCommandWait$'` uses the package's disposable local PostgreSQL cluster (server binaries required). `TestCommandWaitBoundary` additionally uses an enrolled file witness on a separate test filesystem to distinguish a stale card, a same-value revert and an authority rollback. These are not checks against an installed store.
