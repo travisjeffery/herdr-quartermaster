@@ -1970,10 +1970,18 @@
       actions.appendChild(ackBtn);
 
       if (rec.text) {
-        const copyDraftBtn = el('button', 'btn btn-sm', 'Copy to draft');
+        const copyDraftBtn = el('button', 'btn btn-sm', 'Copy text to draft');
         copyDraftBtn.type = 'button';
         copyDraftBtn.addEventListener('click', () => {
-          if (!dom.input) return;
+          if (!dom.input || state.revoked) return;
+          if (state.sending) {
+            setComposerNotice('Wait for the current send to finish before copying text.', 'warn');
+            return;
+          }
+          if (attachmentsCtrl?.hasPending()) {
+            setComposerNotice('Send or remove the staged images before copying text to this draft.', 'warn');
+            return;
+          }
           const prevBuf = readComposerBuffer();
           dom.input.value = rec.text;
           const nextBuf = readComposerBuffer();
@@ -1984,7 +1992,7 @@
           saveDraftState(draft);
           syncControls();
           dom.input.focus();
-          setComposerNotice('Copied to draft with a new input ID (review before sending).', '');
+          setComposerNotice('Text copied. Reattach any original images before sending.', '');
         });
         actions.appendChild(copyDraftBtn);
       }

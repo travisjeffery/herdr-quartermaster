@@ -515,6 +515,7 @@ test('desk.js end-to-end integration: image-only send, retry dedupe, and SSE/sna
                 },
               ],
               inputs: [],
+              uncertain_inputs: [{ input_id: 'uncertain-1', text: 'original caption', attachments: [snapshotAtt] }],
             },
           }),
       };
@@ -554,7 +555,7 @@ test('desk.js end-to-end integration: image-only send, retry dedupe, and SSE/sna
             input: {
               input_id: body.input_id,
               text: body.text,
-              attachments: [uploadedAtt],
+              attachments: body.attachment_ids ? [uploadedAtt] : [],
               state: 'admitted',
               admitted_at: '2026-12-15T16:01:00Z',
             },
@@ -619,12 +620,22 @@ test('desk.js end-to-end integration: image-only send, retry dedupe, and SSE/sna
   assert.deepEqual(messageCalls[0].attachment_ids, [uploadedAtt.id]);
   assert.equal(mockURL.live.size, 1, 'object URL preserved while retry pending');
 
+  // Recovery of image A must not replace this draft's text or retry ID while B is staged.
+  const copyButton = () => findAll(doc.getElementById('desk-banners'),
+    (n) => n.tagName === 'BUTTON' && /^Copy .*draft$/.test(n.textContent))[0];
+  copyButton().click();
+  assert.equal(input.value, '');
+  assert.match(statusText.textContent, /remove.*staged images/i);
+  assert.equal(sendBtn.textContent, 'Retry send');
+  assert.equal(mockURL.live.size, 1);
+
   // 4. Retry submit does NOT re-upload the image and reuses the EXACT same input_id!
   form.dispatchEvent({ type: 'submit', preventDefault() {} });
   await flushMicrotasks();
   assert.equal(uploadCalls.length, 1, 'retry must reuse cached uploaded attachment id');
   assert.equal(messageCalls.length, 2);
   assert.equal(messageCalls[1].input_id, messageCalls[0].input_id);
+  assert.equal(messageCalls[1].text, '');
   assert.deepEqual(messageCalls[1].attachment_ids, [uploadedAtt.id]);
   assert.equal(mockURL.live.size, 0, 'object URL revoked cleanly after send');
   assert.equal(sendBtn.disabled, true);
@@ -634,6 +645,20 @@ test('desk.js end-to-end integration: image-only send, retry dedupe, and SSE/sna
   assert.equal(sentLinks.length, 1);
   assert.equal(sentLinks[0].getAttribute('target'), '_blank');
   assert.equal(sentLinks[0].getAttribute('rel'), 'noopener noreferrer');
+
+  // Once B is gone, only the clearly labeled text is copied; nothing is auto-sent.
+  assert.equal(copyButton().textContent, 'Copy text to draft');
+  copyButton().click();
+  assert.equal(input.value, 'original caption');
+  assert.match(statusText.textContent, /reattach/i);
+  assert.equal(messageCalls.length, 2);
+  form.dispatchEvent({ type: 'submit', preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(messageCalls.length, 3);
+  assert.equal(messageCalls[2].text, 'original caption');
+  assert.equal(messageCalls[2].attachment_ids, undefined);
+  assert.notEqual(messageCalls[2].input_id, 'uncertain-1');
+  assert.notEqual(messageCalls[2].input_id, messageCalls[1].input_id);
 });
 
 test('in-flight upload locks chip remove/add/paste/drop, snapshots batch without skipping, and clearSubmitted clears only submitted batch', async () => {

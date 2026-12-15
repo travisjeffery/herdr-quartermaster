@@ -124,7 +124,9 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   `reconciled`). Any `uncertain` inputs (for example after an unexpected crash
   mid-turn) appear in a dedicated recovery banner showing read-only
   `session_confirmed` evidence with explicit **Acknowledge & clear** and
-  **Copy to draft** controls — never automatic resend.
+  **Copy text to draft** controls — never automatic resend. Copying text leaves
+  drafts with staged images untouched: send or remove those images first.
+  Original images are not copied; reattach them if needed before sending.
 - **Markdown / Raw toggle:** Assistant text replies render as safe,
   DOM-constructed Markdown by default (headings, emphasis, inline code, fenced
   code blocks including unclosed streaming fences, nested lists, blockquotes,

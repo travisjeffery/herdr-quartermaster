@@ -760,6 +760,26 @@ func TestAttachImagePasteAndChips(t *testing.T) {
 		if !ok || len(paths) != 3 || paths[0] != "/tmp/my shot.png" || paths[1] != "/tmp/a b.webp" || paths[2] != "/tmp/c d.jpg" {
 			t.Fatalf("parseDeskPastedImagePaths = %q ok=%v", paths, ok)
 		}
+		// Both filenames exist: the URI selects the one with a literal "%20".
+		dir := t.TempDir()
+		selected := filepath.Join(dir, "a%20b.png")
+		if err := os.WriteFile(selected, pngBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "a b.png"), makeTestPNG(t, 1, 1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		uri := "file://" + filepath.Join(dir, "a%2520b.png")
+		paths, ok = parseDeskPastedImagePaths(uri)
+		if !ok || len(paths) != 1 || paths[0] != selected {
+			t.Fatalf("pasted %q selected %q, want %q", uri, paths, selected)
+		}
+		for _, input := range []string{paths[0], uri} {
+			att, err := loadDeskLocalImageFile(input)
+			if err != nil || !bytes.Equal(att.Data, pngBytes) {
+				t.Fatalf("did not stage selected image for %q: %v", input, err)
+			}
+		}
 		// Ordinary prose mentioning an image filename is NOT intercepted.
 		if _, ok := parseDeskPastedImagePaths("please check shot.png in the logs"); ok {
 			t.Fatal("prose should not match pasted image paths")

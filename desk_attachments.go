@@ -975,11 +975,8 @@ func normalizeDeskLocalImagePath(tok, home string) (string, bool) {
 		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
 			return "", false
 		}
-		unesc, err := url.PathUnescape(u.Path)
-		if err != nil || unesc == "" {
-			return "", false
-		}
-		p = unesc
+		// url.Parse already decoded Path. A remaining "%20" is part of the filename.
+		p = u.Path
 	} else {
 		switch {
 		case strings.HasPrefix(tok, "/"), strings.HasPrefix(tok, "./"), strings.HasPrefix(tok, "../"):
