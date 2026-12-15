@@ -2974,7 +2974,7 @@ var tapInboxHeaderTmpl = template.Must(template.New("inbox-header").Funcs(tapInb
   </div>
 </header>`))
 
-var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFuncs).Parse(`  <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
+var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFuncs).Parse(`{{template "body_top" .}}{{template "body_questions" .}}{{template "body_mid" .}}{{template "body_delegations" .}}{{template "body_in_progress" .}}{{template "body_stale_triage" .}}{{template "body_fleet" .}}{{define "body_top"}}  <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
     <div id="desk-panel" class="desk-panel">
       <div class="desk-head">
         <div class="desk-head-left">
@@ -3058,7 +3058,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
   </article>
   {{end}}
 </section>
-
+{{end}}{{define "body_questions"}}
 <section id="questions">
   <div class="sec-head"><h2>Needs-Me Questions &amp; Cards{{if gt .Counts.ParkedQuestions 0}} — Active{{end}} ({{.Counts.Questions}})</h2></div>
   <div id="questions-filter" class="sec-filter-host" data-filter-section="questions"></div>
@@ -3075,7 +3075,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
   </details>
   {{end}}
 </section>
-{{define "questionCard"}}
+{{end}}{{define "questionCard"}}
   {{$tone := classTone .Class .Critical}}
   <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}{{if .Parked}} parked{{end}}" data-question-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}" data-filter-subtitle="{{.Question}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}} data-filter-status="needs_me" data-filter-group="needs you"{{if .Kind}} data-filter-kind="{{.Kind}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .Parked}} data-filter-parked="1"{{end}}>
     <div class="card-meta">
@@ -3216,7 +3216,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
     </div>
     {{end}}
   </article>
-{{end}}
+{{end}}{{define "body_mid"}}
 
 <section id="plans">
   <div class="sec-head"><h2>Pending Checked Plans ({{.Counts.Plans}})</h2></div>
@@ -3329,7 +3329,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
   </div>
 
   <aside class="pane pane-fleet" aria-label="Delegations and fleet status">
-    <section id="delegations">
+{{end}}{{define "body_delegations"}}    <section id="delegations">
       <div class="sec-head">
         <h2>Delegations (<span id="delegations-head-count">{{totalDelegations .FleetCounts}}</span>)</h2>
       </div>
@@ -3381,7 +3381,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{end}}
       </div>
     </section>
-
+{{end}}{{define "body_in_progress"}}
     <section id="in-progress">
       <div class="sec-head">
         <h2>In Progress (<span id="in-progress-head-count">{{.FleetCounts.InProgress}}</span>)</h2>
@@ -3436,7 +3436,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{end}}
       </div>
     </section>
-
+{{end}}{{define "body_stale_triage"}}
     <section id="stale-triage">
       <div class="sec-head">
         <h2>Stale / Triage (<span id="stale-triage-head-count">{{.FleetCounts.StaleTriage}}</span>)</h2>
@@ -3476,7 +3476,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{end}}
       </div>
     </section>
-
+{{end}}{{define "body_fleet"}}
     <section id="fleet">
       <div class="sec-head">
         <h2>Fleet Threads (<span id="fleet-head-count">{{.FleetCounts.TotalThreads}}</span>)</h2>
@@ -3543,7 +3543,10 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{end}}
       </div>
     </section>
-{{define "taskBadgeLink"}}
+  </aside>
+</main>
+
+{{end}}{{define "taskBadgeLink"}}
 {{- if taskPath .}}<a class="bead task-id-link" href="{{taskPath .}}" data-task-link="{{.}}" title="Open task {{.}}">{{.}}</a>{{else}}<span class="bead">{{.}}</span>{{end -}}
 {{end}}
 {{define "autonomyBadge"}}
@@ -3612,8 +3615,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       <div class="row-detail-empty">No recent milestones, notes, worker status, or PR checks recorded.</div>
       {{end}}
     </div>
-{{end}}
-  </aside>`))
+{{end}}`))
 
 var tapPlanConfirmTmpl = template.Must(template.New("plan-confirm").Funcs(tapInboxFuncs).Parse(`<!DOCTYPE html>
 <html lang="en">

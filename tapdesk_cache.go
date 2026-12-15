@@ -637,6 +637,16 @@ func (e *cachedInboxBase) getOrBuildHTMLHeader(selfHost bool, wantGzip bool) ([]
 	return raw, nil
 }
 
+var tapInboxBodySections = [7]string{
+	"body_top",
+	"body_questions",
+	"body_mid",
+	"body_delegations",
+	"body_in_progress",
+	"body_stale_triage",
+	"body_fleet",
+}
+
 func (e *cachedInboxBase) getOrBuildHTMLBody(wantGzip bool) ([]byte, error) {
 	e.wireMu.Lock()
 	if !wantGzip && e.htmlBodyRaw != nil {
@@ -652,18 +662,60 @@ func (e *cachedInboxBase) getOrBuildHTMLBody(wantGzip bool) ([]byte, error) {
 	raw := e.htmlBodyRaw
 	e.wireMu.Unlock()
 
-	if raw == nil {
-		var buf bytes.Buffer
-		buf.Grow(64 * 1024)
-		if err := tapInboxBodyTmpl.Execute(&buf, e.snap); err != nil {
-			return nil, err
-		}
-		buf.WriteString("\n</main>\n\n")
-		raw = buf.Bytes()
-	}
-
 	var gz []byte
-	if wantGzip {
+	if raw == nil {
+		var (
+			rawParts [len(tapInboxBodySections)][]byte
+			gzParts  [len(tapInboxBodySections)][]byte
+			errs     [len(tapInboxBodySections)]error
+			wg       sync.WaitGroup
+		)
+		renderSection := func(idx int) {
+			var buf bytes.Buffer
+			buf.Grow(16 * 1024)
+			if err := tapInboxBodyTmpl.ExecuteTemplate(&buf, tapInboxBodySections[idx], e.snap); err != nil {
+				errs[idx] = err
+				return
+			}
+			b := buf.Bytes()
+			rawParts[idx] = b
+			if wantGzip && len(b) > 0 {
+				gzParts[idx] = gzipBytesFast(b)
+			}
+		}
+		for i := 1; i < len(tapInboxBodySections); i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				renderSection(idx)
+			}(i)
+		}
+		renderSection(0)
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
+		totalRaw := 0
+		for _, p := range rawParts {
+			totalRaw += len(p)
+		}
+		raw = make([]byte, 0, totalRaw)
+		for _, p := range rawParts {
+			raw = append(raw, p...)
+		}
+		if wantGzip {
+			totalGz := 0
+			for _, p := range gzParts {
+				totalGz += len(p)
+			}
+			gz = make([]byte, 0, totalGz)
+			for _, p := range gzParts {
+				gz = append(gz, p...)
+			}
+		}
+	} else if wantGzip {
 		gz = gzipBytesFast(raw)
 	}
 
