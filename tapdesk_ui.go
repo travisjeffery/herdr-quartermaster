@@ -76,16 +76,44 @@ func tapInboxMetaCSP(nonce string) string {
 		"'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; font-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
 }
 
+var (
+	tapInboxInlineCSSOnce    template.CSS
+	tapInboxInlineJSOnce     template.JS
+	tapTaskDetailInlineJSVal template.JS
+)
+
+func init() {
+	tapInboxInlineCSSOnce = template.CSS(tapInboxEmbeddedCSS)
+	tapInboxInlineJSOnce = template.JS(
+		tapInboxEmbeddedMarkdownJS + "\n" +
+			tapInboxEmbeddedTaskLinksJS + "\n" +
+			tapInboxEmbeddedKeybindsJS + "\n" +
+			tapInboxEmbeddedFiltersJS + "\n" +
+			tapInboxEmbeddedAutonomyMenuJS + "\n" +
+			tapInboxEmbeddedTriageActionsJS + "\n" +
+			tapInboxEmbeddedJS + "\n" +
+			tapWebAuthnEmbeddedJS,
+	)
+	tapTaskDetailInlineJSVal = template.JS(
+		tapInboxEmbeddedMarkdownJS + "\n" +
+			tapInboxEmbeddedTaskLinksJS + "\n" +
+			tapInboxEmbeddedAutonomyMenuJS + "\n" +
+			tapInboxEmbeddedTriageActionsJS + "\n" +
+			tapInboxEmbeddedTaskDetailJS + "\n" +
+			tapWebAuthnEmbeddedJS,
+	)
+}
+
 func tapInboxInlineCSS() template.CSS {
-	return template.CSS(tapInboxEmbeddedCSS)
+	return tapInboxInlineCSSOnce
 }
 
 func tapInboxInlineJS() template.JS {
-	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedTaskLinksJS + "\n" + tapInboxEmbeddedKeybindsJS + "\n" + tapInboxEmbeddedFiltersJS + "\n" + tapInboxEmbeddedAutonomyMenuJS + "\n" + tapInboxEmbeddedTriageActionsJS + "\n" + tapInboxEmbeddedJS + "\n" + tapWebAuthnEmbeddedJS)
+	return tapInboxInlineJSOnce
 }
 
 func tapTaskDetailInlineJS() template.JS {
-	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedTaskLinksJS + "\n" + tapInboxEmbeddedAutonomyMenuJS + "\n" + tapInboxEmbeddedTriageActionsJS + "\n" + tapInboxEmbeddedTaskDetailJS + "\n" + tapWebAuthnEmbeddedJS)
+	return tapTaskDetailInlineJSVal
 }
 
 func (s *tapServer) handleInboxManifest(w http.ResponseWriter, r *http.Request) {

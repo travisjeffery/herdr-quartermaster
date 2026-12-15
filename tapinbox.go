@@ -729,29 +729,69 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, http.StatusMethodNotAllowed, "", "desk is read-only (GET only)")
 		return
 	}
-	snap := s.buildInbox(r.Context(), ident, s.now())
-	nonce := newTapCSPNonce()
-	snap.CSPNonce = nonce
-	snap.MetaCSP = tapInboxMetaCSP(nonce)
-	snap.InlineCSS = tapInboxInlineCSS()
-	snap.InlineJS = tapInboxInlineJS()
-	snap.DefaultTab = "inbox"
-	if snap.Counts.Total() == 0 && snap.Desk != nil && snap.Desk.Alive {
-		snap.DefaultTab = "desk"
-	}
-	var buf bytes.Buffer
-	if err := tapInboxTmpl.Execute(&buf, snap); err != nil {
-		s.logf("tap: render desk: %v", err)
+	ensureTapStaticAssets()
+	base := s.getOrBuildInboxBase(r.Context(), s.now())
+	wantGzip := acceptsGzip(r)
+
+	hdrBytes, err := base.getOrBuildHTMLHeader(ident.SelfHost, wantGzip)
+	if err != nil {
+		s.logf("tap: render desk header: %v", err)
 		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
 		return
 	}
+	bodyBytes, err := base.getOrBuildHTMLBody(wantGzip)
+	if err != nil {
+		s.logf("tap: render desk body: %v", err)
+		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
+		return
+	}
+
+	nonce := newTapCSPNonce()
+	metaCSP := tapInboxMetaCSP(nonce)
+	headPrefix := buildDeskHeadPrefix(base, nonce, metaCSP)
+	footerAndScript := buildDeskFooterAndScriptOpen(base, ident, nonce)
+
+	var parts [6][]byte
+	if wantGzip {
+		parts = [6][]byte{
+			gzipBytesFast(headPrefix),
+			tapInboxCSSGzip,
+			hdrBytes,
+			bodyBytes,
+			gzipBytesFast(footerAndScript),
+			tapInboxJSTailGzip,
+		}
+	} else {
+		parts = [6][]byte{
+			headPrefix,
+			tapInboxCSSRaw,
+			hdrBytes,
+			bodyBytes,
+			footerAndScript,
+			tapInboxJSTailRaw,
+		}
+	}
+	totalLen := 0
+	for _, p := range parts {
+		totalLen += len(p)
+	}
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+	w.Header().Set("Vary", "Accept-Encoding")
+	if wantGzip {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(totalLen))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		_, _ = w.Write(buf.Bytes())
+		for _, p := range parts {
+			if len(p) > 0 {
+				_, _ = w.Write(p)
+			}
+		}
 	}
 }
 
@@ -765,22 +805,31 @@ func (s *tapServer) handleInboxJSON(w http.ResponseWriter, r *http.Request) {
 		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "snapshot JSON is read-only (GET only)")
 		return
 	}
-	snap := s.buildInbox(r.Context(), ident, s.now())
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(snap); err != nil {
+	base := s.getOrBuildInboxBase(r.Context(), s.now())
+	wantGzip := acceptsGzip(r)
+	etag, payload, err := base.getOrBuildJSONWire(s, ident, wantGzip)
+	if err != nil {
 		s.logf("tap: encode desk.json: %v", err)
 		s.refuseJSON(w, http.StatusInternalServerError, "", "could not encode snapshot JSON")
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+	w.Header().Set("Vary", "Accept-Encoding")
+	w.Header().Set("ETag", etag)
+	if etagMatchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if wantGzip {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		_, _ = w.Write(buf.Bytes())
+		_, _ = w.Write(payload)
 	}
 }
 
@@ -1584,6 +1633,10 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	}
 	if len(snap.ParkedQuestions) > 0 {
 		snap.ParkedSummary = formatParkedBreakdown(parkedSnoozed, parkedDormant)
+	}
+	snap.DefaultTab = "inbox"
+	if snap.Counts.Total() == 0 && snap.Desk != nil && snap.Desk.Alive {
+		snap.DefaultTab = "desk"
 	}
 	return &cachedInboxBase{
 		gen:            gen,
@@ -2620,26 +2673,7 @@ var tapInboxFuncs = template.FuncMap{
 	},
 }
 
-var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Parse(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Quartermaster">
-<meta name="theme-color" content="#f6f8fa" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
-<link rel="manifest" href="/desk/manifest.webmanifest">
-<link rel="icon" type="image/svg+xml" href="/desk/icon.svg">
-<link rel="apple-touch-icon" href="/desk/icon.svg">
-<title>Quartermaster Desk{{if gt .Counts.Total 0}} ({{.Counts.Total}}){{end}}</title>
-<style nonce="{{.CSPNonce}}">{{.InlineCSS}}</style>
-</head>
-<body>
-<header class="app-header">
+var tapInboxHeaderTmpl = template.Must(template.New("inbox-header").Funcs(tapInboxFuncs).Parse(`<header class="app-header">
   <div class="header-inner">
     <div class="top">
       <div class="brand">
@@ -2671,10 +2705,9 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       <a id="qm-fleet-pill" class="pill{{if gt .FleetCounts.Working 0}} has{{end}}" href="#fleet">Fleet <span id="qm-fleet-count" class="n">{{.FleetCounts.TotalThreads}}</span></a>
     </nav>
   </div>
-</header>
+</header>`))
 
-<main id="qm-shell" class="qm-shell" data-default-tab="{{.DefaultTab}}" data-active-tab="{{.DefaultTab}}" data-layout="split"{{if .Viewer.SelfHost}} data-self-host="1"{{end}}{{if .Autonomy}} data-autonomy-catalog="{{autonomyJSON .Autonomy}}"{{end}}{{if .TaskIndex}} data-task-index="{{autonomyJSON .TaskIndex}}"{{end}}>
-  <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
+var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFuncs).Parse(`  <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
     <div id="desk-panel" class="desk-panel">
       <div class="desk-head">
         <div class="desk-head-left">
@@ -3289,23 +3322,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       {{end}}
     </div>
 {{end}}
-  </aside>
-</main>
-
-<footer class="app-footer">
-  <span>Viewing as {{.Viewer.As}} from {{.Viewer.Device}}{{if .Viewer.SelfHost}} (passkey{{if .Viewer.PasskeyLabel}}: {{.Viewer.PasskeyLabel}}{{end}}){{end}}</span>
-  <span>Updated {{fmtStamp .GeneratedAt}} · <a href="/desk.json">JSON</a></span>
-</footer>
-
-<nav class="mobile-tabs" role="tablist" aria-label="Primary views">
-  <button type="button" class="mobile-tab" role="tab" data-tab-target="desk" aria-selected="false">Desk</button>
-  <button type="button" class="mobile-tab active" role="tab" data-tab-target="inbox" aria-selected="true">Needs You <span class="tab-badge">{{.Counts.Total}}</span></button>
-  <button type="button" class="mobile-tab" role="tab" data-tab-target="fleet" aria-selected="false">Fleet <span id="qm-mobile-fleet-badge" class="tab-badge">{{.FleetCounts.TotalThreads}}</span></button>
-</nav>
-
-<script nonce="{{.CSPNonce}}">{{.InlineJS}}</script>
-</body>
-</html>`))
+  </aside>`))
 
 var tapPlanConfirmTmpl = template.Must(template.New("plan-confirm").Funcs(tapInboxFuncs).Parse(`<!DOCTYPE html>
 <html lang="en">

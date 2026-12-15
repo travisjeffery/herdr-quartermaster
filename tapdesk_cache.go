@@ -1,22 +1,36 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"html"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
-// In-process viewer-agnostic snapshot cache for /desk and /desk.json.
+// In-process viewer-agnostic snapshot cache, per-viewer wire cache, gzip
+// compression, and ETag/304 support for /desk and /desk.json.
 //
 // Security invariants:
 //   - Only viewer-agnostic snapshot data is cached; per-viewer fields
 //     (Viewer.Device, Viewer.User, Viewer.SelfHost, Viewer.PasskeyLabel,
 //     Autonomy.SelfHost) are overlaid per request and CSP nonces are always
 //     generated fresh per HTML response.
-//   - requireDeskAuth always executes before any cache lookup.
+//   - requireDeskAuth always executes before any cache lookup, ETag check, or
+//     response compression.
+//   - Per-viewer JSON wire entries and ETags vary by full viewer identity
+//     (Device, User, SelfHost, PasskeyLabel) and snapshot generation so no
+//     viewer ever receives another viewer's payload or 304 Not Modified.
 //   - Every mutating endpoint on tapServer calls s.invalidateInboxCache()
 //     synchronously before returning so the next read reflects the mutation
 //     immediately.
@@ -25,7 +39,8 @@ import (
 //     state paths change on disk.
 
 const (
-	tapInboxCacheTTL = 3 * time.Second
+	tapInboxCacheTTL         = 3 * time.Second
+	tapInboxMaxCachedViewers = 16
 )
 
 type fileStatStamp struct {
@@ -37,6 +52,19 @@ type fileStatStamp struct {
 
 type deskLocalStateStamp [8]fileStatStamp
 
+type deskViewerCacheKey struct {
+	device       string
+	user         string
+	selfHost     bool
+	passkeyLabel string
+}
+
+type cachedJSONWire struct {
+	etag string
+	raw  []byte
+	gz   []byte
+}
+
 type cachedInboxBase struct {
 	gen            uint64
 	builtAt        time.Time
@@ -45,6 +73,13 @@ type cachedInboxBase struct {
 	snap           inboxSnapshot
 	autonomyRemote *inboxAutonomyCatalog
 	autonomySelf   *inboxAutonomyCatalog
+
+	wireMu        sync.Mutex
+	jsonByViewer  map[deskViewerCacheKey]*cachedJSONWire
+	htmlHeaderRaw [2][]byte
+	htmlHeaderGz  [2][]byte
+	htmlBodyRaw   []byte
+	htmlBodyGz    []byte
 }
 
 type inboxInflight struct {
@@ -60,6 +95,117 @@ type tapInboxCache struct {
 	inflight    *inboxInflight
 	cachedRoot  string
 	cachedPaths [8]string
+}
+
+var (
+	tapStaticAssetsOnce sync.Once
+	tapInboxCSSRaw      []byte
+	tapInboxCSSGzip     []byte
+	tapInboxJSTailRaw   []byte
+	tapInboxJSTailGzip  []byte
+
+	tapGzipFastPool = sync.Pool{
+		New: func() any {
+			w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			return w
+		},
+	}
+)
+
+func ensureTapStaticAssets() {
+	tapStaticAssetsOnce.Do(func() {
+		tapInboxCSSRaw = []byte(tapInboxInlineCSS())
+		tapInboxCSSGzip = gzipBytesLevel(tapInboxCSSRaw, gzip.BestCompression)
+		tail := string(tapInboxInlineJS()) + "</script>\n</body>\n</html>"
+		tapInboxJSTailRaw = []byte(tail)
+		tapInboxJSTailGzip = gzipBytesLevel(tapInboxJSTailRaw, gzip.BestCompression)
+	})
+}
+
+func gzipBytesLevel(plain []byte, level int) []byte {
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, level)
+	if err != nil {
+		gw = gzip.NewWriter(&buf)
+	}
+	_, _ = gw.Write(plain)
+	_ = gw.Close()
+	return buf.Bytes()
+}
+
+func gzipBytesFast(plain []byte) []byte {
+	var buf bytes.Buffer
+	buf.Grow(len(plain)/4 + 64)
+	gw := tapGzipFastPool.Get().(*gzip.Writer)
+	gw.Reset(&buf)
+	_, _ = gw.Write(plain)
+	_ = gw.Close()
+	gw.Reset(io.Discard)
+	tapGzipFastPool.Put(gw)
+	return buf.Bytes()
+}
+
+// acceptsGzip reports whether the request's Accept-Encoding header allows gzip
+// (honoring explicit q=0 rejections).
+func acceptsGzip(r *http.Request) bool {
+	hdr := r.Header.Get("Accept-Encoding")
+	if hdr == "" {
+		return false
+	}
+	for _, part := range strings.Split(hdr, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		coding, params, hasParams := strings.Cut(part, ";")
+		coding = strings.TrimSpace(coding)
+		if !strings.EqualFold(coding, "gzip") {
+			continue
+		}
+		if !hasParams {
+			return true
+		}
+		allowed := true
+		for _, param := range strings.Split(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+				if err == nil && q <= 0 {
+					allowed = false
+				}
+			}
+		}
+		if allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// etagMatchesIfNoneMatch implements RFC 9110 weak ETag comparison for GET/HEAD
+// If-None-Match headers.
+func etagMatchesIfNoneMatch(headerVal, etag string) bool {
+	if headerVal == "" || etag == "" {
+		return false
+	}
+	norm := func(s string) string {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "W/") || strings.HasPrefix(s, "w/") {
+			s = strings.TrimSpace(s[2:])
+		}
+		return s
+	}
+	target := norm(etag)
+	for _, cand := range strings.Split(headerVal, ",") {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			continue
+		}
+		if cand == "*" || norm(cand) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func statStamp(path string) fileStatStamp {
@@ -109,8 +255,8 @@ func (e *cachedInboxBase) validFor(gen uint64, now time.Time, root string, stamp
 	return age >= 0 && age < tapInboxCacheTTL
 }
 
-// invalidateInboxCache synchronously drops cached /desk snapshot state so the
-// very next read rebuilds fresh data.
+// invalidateInboxCache synchronously drops cached /desk snapshot state and
+// associated wire/HTML caches so the very next read rebuilds fresh data.
 func (s *tapServer) invalidateInboxCache() {
 	s.inboxCache.mu.Lock()
 	s.inboxCache.gen++
@@ -175,6 +321,297 @@ func (s *tapServer) applyInboxViewer(base *cachedInboxBase, ident tapIdentity) i
 		snap.Autonomy = base.autonomyRemote
 	}
 	return snap
+}
+
+func viewerCacheKey(ident tapIdentity) deskViewerCacheKey {
+	return deskViewerCacheKey{
+		device:       ident.Device,
+		user:         ident.User,
+		selfHost:     ident.SelfHost,
+		passkeyLabel: ident.PasskeyLabel,
+	}
+}
+
+func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wantGzip bool) (etag string, payload []byte, err error) {
+	key := viewerCacheKey(ident)
+
+	e.wireMu.Lock()
+	wire := e.jsonByViewer[key]
+	if wire != nil {
+		if !wantGzip {
+			etag, payload = wire.etag, wire.raw
+			e.wireMu.Unlock()
+			return etag, payload, nil
+		}
+		if wire.gz != nil {
+			etag, payload = wire.etag, wire.gz
+			e.wireMu.Unlock()
+			return etag, payload, nil
+		}
+		raw := wire.raw
+		etag = wire.etag
+		e.wireMu.Unlock()
+
+		gz := gzipBytesFast(raw)
+		e.wireMu.Lock()
+		if wire.gz == nil {
+			wire.gz = gz
+		} else {
+			gz = wire.gz
+		}
+		e.wireMu.Unlock()
+		return etag, gz, nil
+	}
+	e.wireMu.Unlock()
+
+	snap := s.applyInboxViewer(e, ident)
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return "", nil, err
+	}
+	sum := sha256.Sum256(raw)
+	etag = `"` + hex.EncodeToString(sum[:16]) + "-" + strconv.FormatUint(e.gen, 16) + `"`
+
+	var gz []byte
+	if wantGzip {
+		gz = gzipBytesFast(raw)
+	}
+
+	e.wireMu.Lock()
+	if existing := e.jsonByViewer[key]; existing != nil {
+		if wantGzip && existing.gz == nil && gz != nil {
+			existing.gz = gz
+		}
+		if wantGzip {
+			etag, payload = existing.etag, existing.gz
+		} else {
+			etag, payload = existing.etag, existing.raw
+		}
+		e.wireMu.Unlock()
+		if wantGzip && payload == nil {
+			payload = gzipBytesFast(existing.raw)
+		}
+		return etag, payload, nil
+	}
+	if e.jsonByViewer == nil || len(e.jsonByViewer) >= tapInboxMaxCachedViewers {
+		e.jsonByViewer = make(map[deskViewerCacheKey]*cachedJSONWire, 4)
+	}
+	e.jsonByViewer[key] = &cachedJSONWire{
+		etag: etag,
+		raw:  raw,
+		gz:   gz,
+	}
+	e.wireMu.Unlock()
+
+	if wantGzip {
+		return etag, gz, nil
+	}
+	return etag, raw, nil
+}
+
+func (e *cachedInboxBase) getOrBuildHTMLHeader(selfHost bool, wantGzip bool) ([]byte, error) {
+	idx := 0
+	if selfHost {
+		idx = 1
+	}
+	e.wireMu.Lock()
+	if !wantGzip && e.htmlHeaderRaw[idx] != nil {
+		out := e.htmlHeaderRaw[idx]
+		e.wireMu.Unlock()
+		return out, nil
+	}
+	if wantGzip && e.htmlHeaderGz[idx] != nil {
+		out := e.htmlHeaderGz[idx]
+		e.wireMu.Unlock()
+		return out, nil
+	}
+	raw := e.htmlHeaderRaw[idx]
+	e.wireMu.Unlock()
+
+	if raw == nil {
+		hdrSnap := e.snap
+		hdrSnap.Viewer.SelfHost = selfHost
+		if selfHost {
+			hdrSnap.Autonomy = e.autonomySelf
+		} else {
+			hdrSnap.Autonomy = e.autonomyRemote
+		}
+		var buf bytes.Buffer
+		buf.Grow(4096)
+		buf.WriteString("</style>\n</head>\n<body>\n")
+		if err := tapInboxHeaderTmpl.Execute(&buf, hdrSnap); err != nil {
+			return nil, err
+		}
+		buf.WriteString("\n\n<main id=\"qm-shell\" class=\"qm-shell\" data-default-tab=\"")
+		buf.WriteString(html.EscapeString(hdrSnap.DefaultTab))
+		buf.WriteString("\" data-active-tab=\"")
+		buf.WriteString(html.EscapeString(hdrSnap.DefaultTab))
+		buf.WriteString("\" data-layout=\"split\"")
+		if selfHost {
+			buf.WriteString(" data-self-host=\"1\"")
+		}
+		if hdrSnap.Autonomy != nil {
+			buf.WriteString(" data-autonomy-catalog=\"")
+			buf.WriteString(html.EscapeString(encodeAutonomyJSONAttr(hdrSnap.Autonomy)))
+			buf.WriteByte('"')
+		}
+		if hdrSnap.TaskIndex != nil {
+			buf.WriteString(" data-task-index=\"")
+			buf.WriteString(html.EscapeString(encodeAutonomyJSONAttr(hdrSnap.TaskIndex)))
+			buf.WriteByte('"')
+		}
+		buf.WriteString(">\n")
+		raw = buf.Bytes()
+	}
+
+	var gz []byte
+	if wantGzip {
+		gz = gzipBytesFast(raw)
+	}
+
+	e.wireMu.Lock()
+	if e.htmlHeaderRaw[idx] == nil {
+		e.htmlHeaderRaw[idx] = raw
+	} else {
+		raw = e.htmlHeaderRaw[idx]
+	}
+	if wantGzip {
+		if e.htmlHeaderGz[idx] == nil {
+			e.htmlHeaderGz[idx] = gz
+		} else {
+			gz = e.htmlHeaderGz[idx]
+		}
+	}
+	e.wireMu.Unlock()
+
+	if wantGzip {
+		return gz, nil
+	}
+	return raw, nil
+}
+
+func (e *cachedInboxBase) getOrBuildHTMLBody(wantGzip bool) ([]byte, error) {
+	e.wireMu.Lock()
+	if !wantGzip && e.htmlBodyRaw != nil {
+		out := e.htmlBodyRaw
+		e.wireMu.Unlock()
+		return out, nil
+	}
+	if wantGzip && e.htmlBodyGz != nil {
+		out := e.htmlBodyGz
+		e.wireMu.Unlock()
+		return out, nil
+	}
+	raw := e.htmlBodyRaw
+	e.wireMu.Unlock()
+
+	if raw == nil {
+		var buf bytes.Buffer
+		buf.Grow(64 * 1024)
+		if err := tapInboxBodyTmpl.Execute(&buf, e.snap); err != nil {
+			return nil, err
+		}
+		buf.WriteString("\n</main>\n\n")
+		raw = buf.Bytes()
+	}
+
+	var gz []byte
+	if wantGzip {
+		gz = gzipBytesFast(raw)
+	}
+
+	e.wireMu.Lock()
+	if e.htmlBodyRaw == nil {
+		e.htmlBodyRaw = raw
+	} else {
+		raw = e.htmlBodyRaw
+	}
+	if wantGzip {
+		if e.htmlBodyGz == nil {
+			e.htmlBodyGz = gz
+		} else {
+			gz = e.htmlBodyGz
+		}
+	}
+	e.wireMu.Unlock()
+
+	if wantGzip {
+		return gz, nil
+	}
+	return raw, nil
+}
+
+func buildDeskHeadPrefix(base *cachedInboxBase, nonce, metaCSP string) []byte {
+	var buf bytes.Buffer
+	buf.Grow(800)
+	buf.WriteString(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="`)
+	buf.WriteString(html.EscapeString(metaCSP))
+	buf.WriteString(`">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Quartermaster">
+<meta name="theme-color" content="#f6f8fa" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="/desk/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/desk/icon.svg">
+<link rel="apple-touch-icon" href="/desk/icon.svg">
+<title>Quartermaster Desk`)
+	if total := base.snap.Counts.Total(); total > 0 {
+		buf.WriteString(" (")
+		buf.WriteString(strconv.Itoa(total))
+		buf.WriteByte(')')
+	}
+	buf.WriteString(`</title>
+<style nonce="`)
+	buf.WriteString(nonce)
+	buf.WriteString(`">`)
+	return buf.Bytes()
+}
+
+func buildDeskFooterAndScriptOpen(base *cachedInboxBase, ident tapIdentity, nonce string) []byte {
+	var buf bytes.Buffer
+	buf.Grow(800)
+	buf.WriteString(`<footer class="app-footer">
+  <span>Viewing as `)
+	buf.WriteString(html.EscapeString(base.snap.Viewer.As))
+	buf.WriteString(` from `)
+	buf.WriteString(html.EscapeString(ident.Device))
+	if ident.SelfHost {
+		buf.WriteString(` (passkey`)
+		if ident.PasskeyLabel != "" {
+			buf.WriteString(`: `)
+			buf.WriteString(html.EscapeString(ident.PasskeyLabel))
+		}
+		buf.WriteByte(')')
+	}
+	buf.WriteString(`</span>
+  <span>Updated `)
+	if !base.snap.GeneratedAt.IsZero() {
+		buf.WriteString(html.EscapeString(base.snap.GeneratedAt.Local().Format("2006-01-02 15:04:05 MST")))
+	}
+	buf.WriteString(` · <a href="/desk.json">JSON</a></span>
+</footer>
+
+<nav class="mobile-tabs" role="tablist" aria-label="Primary views">
+  <button type="button" class="mobile-tab" role="tab" data-tab-target="desk" aria-selected="false">Desk</button>
+  <button type="button" class="mobile-tab active" role="tab" data-tab-target="inbox" aria-selected="true">Needs You <span class="tab-badge">`)
+	buf.WriteString(strconv.Itoa(base.snap.Counts.Total()))
+	buf.WriteString(`</span></button>
+  <button type="button" class="mobile-tab" role="tab" data-tab-target="fleet" aria-selected="false">Fleet <span id="qm-mobile-fleet-badge" class="tab-badge">`)
+	buf.WriteString(strconv.Itoa(base.snap.FleetCounts.TotalThreads))
+	buf.WriteString(`</span></button>
+</nav>
+
+<script nonce="`)
+	buf.WriteString(nonce)
+	buf.WriteString(`">`)
+	return buf.Bytes()
 }
 
 // invalidatingResponseWriter wraps an http.ResponseWriter so cache
