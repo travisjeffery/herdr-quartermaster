@@ -38,7 +38,12 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | Method & Path | Behavior |
 | --- | --- |
 | `GET`/`HEAD /desk` | Responsive Desk Web UI & PWA HTML page with per-request nonce CSP. |
-| `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, distill proposals, ready PRs, delegations, fleet threads, desk daemon summary, and the authoritative Levels 0–9 autonomy catalog plus per-task autonomy context. |
+| `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, distill proposals, ready PRs, delegations, fleet threads, desk daemon summary, bounded `task_index` (`known_ids` and active prefixes for live task-ID linkification), and the authoritative Levels 0–9 autonomy catalog plus per-task autonomy context. |
+| `GET`/`HEAD /desk/tasks/<id>` | Full task detail and management HTML page (`quartermaster show` parity) with per-request nonce CSP, secret-redacted Markdown/Raw rendering, clickable dependency/parent/child links, live worker/PR/delegation/decision-card state, Autonomy Level Menu, inline Close, **Ask Desk** / **Nudge** composer deep links, and human-gated **Add Note**. Returns a clean nonce-CSP `404 Not Found` for unknown or invalid IDs (after authentication). |
+| `GET`/`HEAD /desk/tasks/<id>.json` | Live secret-redacted JSON projection of the task detail page (`task`, `relations`, `worker`, `prs`, `delegations`, `plans`, `prompt`, `question`, `milestones`, `notes`, `autonomy`, `autonomy_catalog`, `task_index`). |
+| `POST /desk/tasks/resolve` | Bounded live-store batch task-ID existence check (`{"ids": [...]}`; up to 64 canonical IDs per request) returning only existing tasks (`id`, `title`, `status`, `path`) so `/desk` chat and task pages link real historical or closed tasks without false positives. Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, and `Content-Type: application/json`. |
+| `POST /desk/tasks/<id>/note` | Human-gated operator note addition (`{"text": "..."}`; up to 2000 characters, collapsed to single-line `NOTE [<operator>] via <via>: <text>` audit provenance). Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion. |
+| `POST /desk/tasks/<id>/note/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/tasks/<id>/note` call (cryptographically bound to exact task `id` and normalized note text SHA-256). |
 | `GET`/`HEAD /`, `/inbox`, `/inbox/`, `/desk/` | Authenticated `302 Found` redirect to exact `/desk` (`Cache-Control: no-store`, framing denial, `nosniff`, `Referrer-Policy: same-origin`). Tailnet auth and worker-host checks run before any redirect; non-`GET`/`HEAD` methods return `405 Method Not Allowed`, and query/host headers are never reflected into `Location`. |
 | `GET /desk/status` | Live desk daemon status (or read-only offline status when the daemon is not running). |
 | `GET /desk/snapshot` | Point-in-time read-only projection (`stream_id`, `base_seq`, `last_seq`, `cursor`, `status`, recent `events`, `inputs`, `uncertain_inputs`, `handoff_refs`). Falls back read-only to disk when offline. |
@@ -305,6 +310,47 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   (`quartermaster desk daemon start`), preserves any local draft, and renders
   any historical timeline read-only while Needs You decision cards and
   Delegations & Fleet continue operating normally.
+- **Task detail & management pages (`/desk/tasks/<id>`):** Powered by the
+  zero-dependency embedded module `web/inbox/task_detail.js`, every task in the
+  live store (including active, waiting, blocked, and historical closed tasks)
+  has a dedicated mobile- and desktop-friendly page with full `quartermaster
+  show` parity:
+  - *Complete live context:* Header with copyable task ID, status, priority,
+    type, labels, assignee, repo, timestamps, close reason, clickable
+    parent/child (with `ChildProgress`) and dependency (`blocked_by`, `blocks`,
+    `related`) links, live worker/model/provider/quota-wait runtime status,
+    linked PRs (safe `http`/`https` links, short SHA, CI checks, review state,
+    auto-merge), delegations, pending checked plans, live approval prompts,
+    active `Needs You` decision card (with `RUN:` copy, recommendation,
+    options, free-text link, and evidence), full secret-redacted Markdown
+    description/design/acceptance criteria (sharing the `qm_desk_markdown_v1`
+    **Markdown / Raw** preference with `/desk`), milestones, and full
+    chronological notes.
+  - *Direct management actions:* Reuses the exact **Autonomy Level Menu**
+    (`POST /desk/autonomy`) and **Inline Close** (`POST /desk/close`) flows,
+    provides **Ask Desk about `<id>`** (`/desk?ask=<id>`) and **Nudge / Resume**
+    (`/desk?ask=<id>&action=nudge` when a worker is attached) composer deep
+    links, and includes a human-gated **Add Note** form
+    (`POST /desk/tasks/<id>/note`).
+- **Safe, live-store-backed task-ID linkification (`web/inbox/task_links.js`):**
+  Every task ID rendered across dashboard sections (`#prompts`, `#questions`,
+  `#plans`, `#proposals`, `#ready`, `#delegations`, `#in-progress`,
+  `#stale-triage`, and `#fleet`) and mentioned in Desk Chat messages (user
+  bubbles, assistant Markdown inline text and inline code, and assistant Raw
+  mode) or task detail descriptions/notes links cleanly to `/desk/tasks/<id>`:
+  - *Zero false positives:* Only IDs confirmed against the live store — seeded
+    from `/desk.json` `task_index` and resolved on demand in debounced, bounded
+    (`<= 64`) `POST /desk/tasks/resolve` batches with negative caching — become
+    links. Lookalikes (`t-shirt`, `us-east-2`, `pi-rpc`, `dry-run`, `utf-8`,
+    UUIDs, dates), fenced code blocks, existing Markdown links, URLs, emails,
+    hostnames/paths, CLI flags, and HTML attributes are never linkified.
+  - *Clean navigation & composer deep links:* Clicking a task-ID link inside an
+    expandable dashboard row stops event propagation so row expand/collapse
+    controls never swallow navigation. Navigating to `/desk?ask=<id>` (or
+    `/desk?ask=<id>&action=nudge`) validates `<id>` strictly as a canonical
+    task ID, pre-fills the composer safely without ever auto-sending or
+    reflecting untrusted URL text, and strips `ask`/`action` from the URL via
+    `history.replaceState`.
 - **Self-host passkey Unlock, Lock, and per-approval verification:** When
   `[tap] tls = true` and `[tap] self_host_webauthn = true` with at least one
   enrolled passkey (`quartermaster tap passkey enroll`), opening `/desk` from
@@ -315,10 +361,11 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   SSE streams terminate immediately, and the UI prompts to re-unlock without
   losing unsent drafts. Submitting any approval confirmation page (`/tap/*`,
   `/desk/plan/*`, `/desk/distill/*`), task autonomy change
-  (`POST /desk/autonomy`), or inline task close (`POST /desk/close`) from the
-  host machine transparently requests a fresh target-bound passkey assertion
-  before posting. Remote allowlisted non-agent `[tap] devices` continue working
-  over HTTPS without passkey prompts.
+  (`POST /desk/autonomy`), inline task close (`POST /desk/close`), or task note
+  (`POST /desk/tasks/<id>/note`) from the host machine transparently requests a
+  fresh target-bound passkey assertion before posting. Remote allowlisted
+  non-agent `[tap] devices` continue working over HTTPS without passkey
+  prompts.
 
 ## Always-on desk daemon setup
 
@@ -365,48 +412,58 @@ security model as existing tap routes — with zero weakening:
    authorization, live passkey status, and session validity on every frame and
    heartbeat, cutting off immediately with zero further bytes upon revocation
    or Lock.
-2. **Framing denial & tight CSP:** Every `/desk/*` API, `/desk/auth/*` JSON,
-   `/inbox/desk/*`, and PWA asset response sets `Content-Security-Policy` with
-   `frame-ancestors 'none'`, `default-src 'none'`, `script-src 'none'`, and
-   `connect-src 'self'`, along with `X-Frame-Options: DENY`,
-   `X-Content-Type-Options: nosniff`, and `Referrer-Policy: same-origin`.
-   HTML pages (`/desk`, passkey Unlock and Enroll pages, and approval confirm
-   pages) keep `Content-Security-Policy: frame-ancestors 'none'` and
-   `X-Frame-Options: DENY` on the HTTP response and embed a per-request
-   cryptographic nonce CSP (`script-src 'nonce-...'`, `style-src 'nonce-...'`,
-   `connect-src 'self'`, `default-src 'none'`, zero `unsafe-inline`) in
-   `<head>`. Redirect responses (`/`, `/inbox`, `/inbox/`, `/desk/`) always
-   target the fixed relative path `/desk` with `Cache-Control: no-store`,
-   `X-Frame-Options: DENY`, and `frame-ancestors 'none'`, eliminating
-   open-redirect and framing vectors.
+2. **Framing denial & tight CSP:** Every `/desk/*` API (including
+   `/desk/tasks/<id>.json`, `POST /desk/tasks/resolve`, and
+   `POST /desk/tasks/<id>/note*`), `/desk/auth/*` JSON, `/inbox/desk/*`, and
+   PWA asset response sets `Content-Security-Policy` with `frame-ancestors
+   'none'`, `default-src 'none'`, `script-src 'none'`, and `connect-src 'self'`,
+   along with `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and
+   `Referrer-Policy: same-origin`. HTML pages (`/desk`, `/desk/tasks/<id>`,
+   passkey Unlock and Enroll pages, and approval confirm pages) keep
+   `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`
+   on the HTTP response and embed a per-request cryptographic nonce CSP
+   (`script-src 'nonce-...'`, `style-src 'nonce-...'`, `connect-src 'self'`,
+   `default-src 'none'`, zero `unsafe-inline`) in `<head>`. `/desk/tasks/*`
+   authenticates before validating IDs so unknown or malformed IDs never expose
+   an unauthenticated redirect or existence oracle. Redirect responses (`/`,
+   `/inbox`, `/inbox/`, `/desk/`) always target the fixed relative path `/desk`
+   with `Cache-Control: no-store`, `X-Frame-Options: DENY`, and
+   `frame-ancestors 'none'`, eliminating open-redirect and framing vectors.
 3. **Same-origin POST & CSRF protection:** Every state-changing POST
    (`/desk/messages`, `/desk/rotate`, `/desk/ack`, `/desk/reconcile`,
    `/desk/autonomy`, `/desk/autonomy/assertion/options`, `/desk/close`,
-   `/desk/close/assertion/options`, `/desk/auth/*`, and
-   `/inbox/desk/*` aliases, plus `/tap/*`, `/desk/plan/*`, `/desk/distill/*`,
-   `/inbox/plan/*`, `/inbox/distill/*`) calls `requireSameOriginPost`
-   (Origin, `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Referer`) after
-   authentication and before reading request bodies or mutating state.
-   `POST /desk/autonomy`, `POST /desk/autonomy/assertion/options`,
-   `POST /desk/close`, and `POST /desk/close/assertion/options`
-   additionally enforce the custom header `X-Quartermaster-Desk: 1` and
-   `Content-Type: application/json` before reading the body, decode strictly
-   with unknown fields rejected, and record human operator + tap/passkey
-   provenance on the task audit note.
+   `/desk/close/assertion/options`, `/desk/tasks/resolve`,
+   `/desk/tasks/<id>/note`, `/desk/tasks/<id>/note/assertion/options`,
+   `/desk/auth/*`, and `/inbox/desk/*` aliases, plus `/tap/*`, `/desk/plan/*`,
+   `/desk/distill/*`, `/inbox/plan/*`, `/inbox/distill/*`) calls
+   `requireSameOriginPost` (Origin, `Sec-Fetch-Site`, `Sec-Fetch-Dest`,
+   `Referer`) after authentication and before reading request bodies or mutating
+   state. `POST /desk/autonomy`, `POST /desk/autonomy/assertion/options`,
+   `POST /desk/close`, `POST /desk/close/assertion/options`,
+   `POST /desk/tasks/resolve`, `POST /desk/tasks/<id>/note`, and
+   `POST /desk/tasks/<id>/note/assertion/options` additionally enforce the
+   custom header `X-Quartermaster-Desk: 1` and `Content-Type: application/json`
+   before reading the body, decode strictly with unknown fields rejected, and
+   mutating endpoints record human operator + tap/passkey provenance on the
+   task audit note.
 4. **Hard authority wall:** Desk chat submission only admits chat input to
    the desk daemon. It can never answer an approval prompt, answer a
    `needs_me` question, approve a checked execution plan, approve/dismiss a
    distill proposal, mint links, or spend tap nonces. Decision cards continue
    to require explicit per-card confirmation over signed one-time links — and
    on self-host WebAuthn sessions, every approval POST, task autonomy mutation
-   (`POST /desk/autonomy`), and inline task close (`POST /desk/close`)
-   additionally requires a fresh, single-use, session-bound, target-bound
-   WebAuthn passkey assertion verified before any tap nonce is spent or task
-   state is mutated (a session cookie alone is always refused with `403`).
-5. **XSS-safe rendering:** Server-rendered templates rely on Go `html/template`
-   contextual escaping and safe `http`/`https` URL validation. Client-side
-   rendering (including assistant Markdown formatting) constructs DOM nodes
-   strictly with `document.createElement`, `document.createTextNode`, and
-   `textContent` (never `innerHTML`, `outerHTML`, `insertAdjacentHTML`, or
-   dynamic script evaluation), and validates rendered links strictly as
-   `http:`/`https:` with `target="_blank" rel="noopener noreferrer"`.
+   (`POST /desk/autonomy`), inline task close (`POST /desk/close`), and
+   operator task note (`POST /desk/tasks/<id>/note`) additionally requires a
+   fresh, single-use, session-bound, target-bound WebAuthn passkey assertion
+   verified before any tap nonce is spent or task state is mutated (a session
+   cookie alone is always refused with `403`).
+5. **XSS-safe rendering & secret redaction:** Server-rendered templates rely on
+   Go `html/template` contextual escaping, safe `http`/`https` URL validation,
+   and secret redaction across task detail fields, notes, and active decision
+   cards. Client-side rendering (including assistant Markdown formatting, task
+   detail bodies/notes, and task-ID linkification) constructs DOM nodes strictly
+   with `document.createElement`, `document.createTextNode`, and `textContent`
+   (never `innerHTML`, `outerHTML`, `insertAdjacentHTML`, or dynamic script
+   evaluation), validates external links strictly as `http:`/`https:` with
+   `target="_blank" rel="noopener noreferrer"`, and constrains internal task
+   links strictly to canonical `/desk/tasks/<id>` paths.

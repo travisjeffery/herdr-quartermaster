@@ -660,6 +660,7 @@ type tapServer struct {
 	inbox              *tapInboxEnv
 	autonomy           *tapAutonomyEnv
 	deskClose          *tapCloseEnv
+	deskTasks          *tapTaskEnv
 	deskDial           func() (*DeskDaemonClient, bool)
 	base               string // "http(s)://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
 	boundIP            net.IP
@@ -781,6 +782,9 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/desk/autonomy/assertion/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAutonomyAssertionOptions)))
 	mux.HandleFunc("/desk/close", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskClose)))
 	mux.HandleFunc("/desk/close/assertion/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskCloseAssertionOptions)))
+	mux.HandleFunc("/desk/tasks", tapDenyFraming(s.handleDeskTasks))
+	mux.HandleFunc("/desk/tasks/resolve", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskTasksResolve)))
+	mux.HandleFunc("/desk/tasks/", tapDenyFraming(s.handleDeskTasks))
 	mux.HandleFunc("/desk/plan", tapDenyFraming(s.handleInboxPlan))
 	mux.HandleFunc("/desk/plan/", tapDenyFraming(s.handleInboxPlan))
 	mux.HandleFunc("/desk/distill", tapDenyFraming(s.handleInboxDistill))

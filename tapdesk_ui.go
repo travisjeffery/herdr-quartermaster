@@ -32,6 +32,12 @@ var tapInboxEmbeddedCSS string
 //go:embed web/inbox/markdown.js
 var tapInboxEmbeddedMarkdownJS string
 
+//go:embed web/inbox/task_links.js
+var tapInboxEmbeddedTaskLinksJS string
+
+//go:embed web/inbox/task_detail.js
+var tapInboxEmbeddedTaskDetailJS string
+
 //go:embed web/inbox/keybinds.js
 var tapInboxEmbeddedKeybindsJS string
 
@@ -75,7 +81,11 @@ func tapInboxInlineCSS() template.CSS {
 }
 
 func tapInboxInlineJS() template.JS {
-	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedKeybindsJS + "\n" + tapInboxEmbeddedFiltersJS + "\n" + tapInboxEmbeddedAutonomyMenuJS + "\n" + tapInboxEmbeddedTriageActionsJS + "\n" + tapInboxEmbeddedJS + "\n" + tapWebAuthnEmbeddedJS)
+	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedTaskLinksJS + "\n" + tapInboxEmbeddedKeybindsJS + "\n" + tapInboxEmbeddedFiltersJS + "\n" + tapInboxEmbeddedAutonomyMenuJS + "\n" + tapInboxEmbeddedTriageActionsJS + "\n" + tapInboxEmbeddedJS + "\n" + tapWebAuthnEmbeddedJS)
+}
+
+func tapTaskDetailInlineJS() template.JS {
+	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedTaskLinksJS + "\n" + tapInboxEmbeddedAutonomyMenuJS + "\n" + tapInboxEmbeddedTriageActionsJS + "\n" + tapInboxEmbeddedTaskDetailJS + "\n" + tapWebAuthnEmbeddedJS)
 }
 
 func (s *tapServer) handleInboxManifest(w http.ResponseWriter, r *http.Request) {
