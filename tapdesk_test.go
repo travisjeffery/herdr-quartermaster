@@ -5167,3 +5167,26 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 		t.Fatalf("POST /desk/close missing = %d %s, want 404", missRec.Code, missRec.Body.String())
 	}
 }
+
+func TestTapDeskTaskLinksBootstrapAndDynamicPrefixes(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	s, _, _ := newTestDeskTasksServer(t, nil, &tapInboxEnv{
+		deriveActiveFromNonClosed: true,
+		nonClosed: func() ([]Bead, error) {
+			return []Bead{
+				{ID: "t-vwxyz", Title: "All-letter ID", Status: StatusInProgress, Priority: 1, UpdatedAt: now},
+				{ID: "demo-k9m2.1", Title: "Dotted child ID", Status: StatusOpen, Priority: 2, UpdatedAt: now},
+			}, nil
+		},
+	})
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d", htmlRec.Code)
+	}
+	body := htmlRec.Body.String()
+	for _, want := range []string{`qmDeskTaskLinks`, `data-task-index="`, `href="/desk/tasks/t-vwxyz"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /desk missing %q", want)
+		}
+	}
+}

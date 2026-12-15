@@ -2576,3 +2576,211 @@ func TestTapDeskSecurityCloseFailClosedAndXSSRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestTapDeskSecurityTaskDetailResolveAndNoteBoundaries(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	t.Setenv("QUARTERMASTER_STORE", "")
+	t.Setenv("QUARTERMASTER_PG_URL", "")
+	t.Setenv("QUARTERMASTER_STORE_PG_URL", "")
+
+	xss := `<script>alert('task-xss')</script><img src=x onerror=alert(1)>`
+	secretBearer := "Bearer sk_live_task_detail_secret_9876543210"
+	secretTap := "/tap/abcdef123456.fedcba654321"
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	cfg := Config{
+		Operator: "operator",
+		Tap:      TapConfig{Enabled: true, Devices: []string{"phone"}},
+		Hosts: map[string]HostConfig{
+			"worker-box": {TailnetNode: "worker-box"},
+		},
+	}
+
+	taskRec := tapTaskRecord{
+		Bead: Bead{
+			ID:          "task-sec1",
+			Title:       "Sec task " + xss,
+			Status:      StatusNeedsMe,
+			Priority:    1,
+			Assignee:    "user-" + xss,
+			Labels:      []string{"label-" + xss},
+			CreatedAt:   now.Add(-2 * time.Hour),
+			UpdatedAt:   now.Add(-10 * time.Minute),
+			Description: "Body with " + xss + " and " + secretBearer + " and " + secretTap,
+			CloseReason: "Closed " + xss + " " + secretBearer,
+			Notes:       "Note " + xss + " " + secretBearer,
+		},
+		Design:             "Design " + xss + " " + secretTap,
+		AcceptanceCriteria: "Criteria " + xss + " " + secretBearer,
+	}
+
+	var showCalls atomic.Int32
+	var noteCalls atomic.Int32
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		loadState: func() TickerState {
+			return TickerState{
+				PRs: map[string]PR{
+					"task-sec1": {
+						Number: 9,
+						Title:  "Evil PR " + xss,
+						URL:    "javascript:alert('pr-xss')",
+						State:  "OPEN",
+					},
+				},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("newTapServerWithConfig: %v", err)
+	}
+	s.base = tapGuardName
+	s.selfIdentity = func() (tapSelfIdentity, error) {
+		return tapSelfIdentity{IPs: []net.IP{net.ParseIP("100.64.0.1")}, Device: "workstation"}, nil
+	}
+	s.whois = func(ip string) (tapIdentity, error) {
+		switch ip {
+		case "100.98.26.119":
+			return tapIdentity{Device: "phone", User: "operator@example.test"}, nil
+		case "100.64.0.20":
+			return tapIdentity{Device: "stranger", User: "other@example.test"}, nil
+		case "100.64.0.30":
+			return tapIdentity{Device: "worker-box", NodeName: "worker-box.ts.net", User: "operator@example.test"}, nil
+		default:
+			return tapIdentity{}, errors.New("unknown peer")
+		}
+	}
+	s.tapPolicy = func() (TapConfig, error) { return cfg.Tap, nil }
+	s.now = func() time.Time { return now }
+	s.deskTasks = &tapTaskEnv{
+		show: func(_ context.Context, id string) (tapTaskRecord, error) {
+			showCalls.Add(1)
+			if id == "task-sec1" {
+				return taskRec, nil
+			}
+			return tapTaskRecord{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+		},
+		listAll: func(_ context.Context) ([]Bead, error) {
+			return []Bead{taskRec.Bead}, nil
+		},
+		addNote: func(_ context.Context, id, actor, body string) error {
+			noteCalls.Add(1)
+			return nil
+		},
+	}
+
+	// 1. Unauthenticated / non-tailnet / disallowed / worker-host / self-host requests fail closed BEFORE touching store (zero existence oracle).
+	routes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/desk/tasks", ""},
+		{http.MethodGet, "/desk/tasks/", ""},
+		{http.MethodGet, "/desk/tasks/task-sec1", ""},
+		{http.MethodGet, "/desk/tasks/task-missing", ""},
+		{http.MethodGet, "/desk/tasks/task-sec1.json", ""},
+		{http.MethodGet, "/desk/tasks/task-missing.json", ""},
+		{http.MethodPost, "/desk/tasks/resolve", `{"ids":["task-sec1"]}`},
+		{http.MethodPost, "/desk/tasks/task-sec1/note", `{"text":"hi"}`},
+		{http.MethodPost, "/desk/tasks/task-sec1/note/assertion/options", `{"text":"hi"}`},
+	}
+	for _, peer := range []string{"192.168.1.5:1234", "100.64.0.1:1234", "100.64.0.20:1234", "100.64.0.30:1234"} {
+		for _, rt := range routes {
+			var rdr io.Reader
+			var hdr http.Header
+			if rt.body != "" {
+				rdr = strings.NewReader(rt.body)
+				hdr = deskMutationHeaders()
+			}
+			rec := doDeskReq(s, rt.method, tapGuardName+rt.path, rdr, hdr, peer)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("peer %s %s %s = %d, want 403", peer, rt.method, rt.path, rec.Code)
+			}
+			if strings.HasSuffix(rt.path, ".json") || strings.Contains(rt.path, "/resolve") || strings.Contains(rt.path, "/note") {
+				assertDeskSecurityHeaders(t, peer+" "+rt.path, rec.Header())
+			} else {
+				tapGuardDeniesFraming(t, peer+" "+rt.path, rec)
+			}
+		}
+	}
+	if showCalls.Load() != 0 || noteCalls.Load() != 0 {
+		t.Fatalf("unauthorized requests hit task store: show=%d note=%d", showCalls.Load(), noteCalls.Load())
+	}
+
+	// 2. Live tap secret revocation cuts off all /desk/tasks/* endpoints immediately.
+	if err := os.Remove(s.secretPath); err != nil {
+		t.Fatalf("remove tap secret: %v", err)
+	}
+	for _, rt := range routes {
+		var rdr io.Reader
+		var hdr http.Header
+		if rt.body != "" {
+			rdr = strings.NewReader(rt.body)
+			hdr = deskMutationHeaders()
+		}
+		rec := doDeskReq(s, rt.method, tapGuardName+rt.path, rdr, hdr, tapPhoneAddr)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("revoked secret %s %s = %d, want 403", rt.method, rt.path, rec.Code)
+		}
+	}
+	if err := os.WriteFile(s.secretPath, s.secret, 0o600); err != nil {
+		t.Fatalf("restore tap secret: %v", err)
+	}
+
+	// 3. XSS escaping, malicious javascript: PR URL rejection, secret redaction, and zero inline style/on* attributes.
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/tasks/task-sec1", nil, nil, tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk/tasks/task-sec1 = %d %s", htmlRec.Code, htmlRec.Body.String())
+	}
+	assertStrictHTMLNonceCSP(t, "GET /desk/tasks/task-sec1", htmlRec)
+	body := htmlRec.Body.String()
+	for _, forbidden := range []string{
+		xss,
+		`<script>alert('task-xss')</script>`,
+		`javascript:alert('pr-xss')`,
+		secretBearer,
+		secretTap,
+		`style="`,
+		`onclick="`,
+		`onerror="`,
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("GET /desk/tasks/task-sec1 HTML leaked forbidden %q", forbidden)
+		}
+	}
+
+	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/tasks/task-sec1.json", nil, nil, tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk/tasks/task-sec1.json = %d", jsonRec.Code)
+	}
+	assertDeskSecurityHeaders(t, "GET /desk/tasks/task-sec1.json", jsonRec.Header())
+	jBody := jsonRec.Body.String()
+	for _, forbidden := range []string{secretBearer, secretTap, `javascript:alert('pr-xss')`} {
+		if strings.Contains(jBody, forbidden) {
+			t.Errorf("GET /desk/tasks/task-sec1.json leaked forbidden %q", forbidden)
+		}
+	}
+
+	// 4. Self-host WebAuthn without session cookie returns 401 unlock HTML for page and 401 JSON for JSON/resolve.
+	waSrv, _ := newTestWebAuthnServer(t, TapConfig{
+		Enabled:          true,
+		TLS:              true,
+		SelfHostWebAuthn: true,
+		Devices:          []string{"phone"},
+	}, promptEnv{cfg: cfg}, &tapInboxEnv{})
+	va := newVirtualAuthenticator(t, coseAlgES256)
+	_ = enrollPasskeyViaHTTP(t, waSrv, va, "Lock-Check")
+
+	page401 := doWebAuthnReq(waSrv, http.MethodGet, testWebAuthnOrigin+"/desk/tasks/task-sec1", nil, nil, testWebAuthnSelfAddr)
+	if page401.Code != http.StatusUnauthorized || !strings.Contains(page401.Body.String(), `id="qm-unlock-btn"`) {
+		t.Fatalf("self-host locked GET /desk/tasks/task-sec1 = %d, want 401 unlock page", page401.Code)
+	}
+	json401 := doWebAuthnReq(waSrv, http.MethodGet, testWebAuthnOrigin+"/desk/tasks/task-sec1.json", nil, nil, testWebAuthnSelfAddr)
+	if json401.Code != http.StatusUnauthorized || !strings.Contains(json401.Body.String(), `"auth_required":true`) {
+		t.Fatalf("self-host locked GET /desk/tasks/task-sec1.json = %d %s", json401.Code, json401.Body.String())
+	}
+	res401 := doWebAuthnReq(waSrv, http.MethodPost, testWebAuthnOrigin+"/desk/tasks/resolve", strings.NewReader(`{"ids":["task-sec1"]}`), deskMutationHeaders(), testWebAuthnSelfAddr)
+	if res401.Code != http.StatusUnauthorized || !strings.Contains(res401.Body.String(), `"auth_required":true`) {
+		t.Fatalf("self-host locked POST /desk/tasks/resolve = %d %s", res401.Code, res401.Body.String())
+	}
+}

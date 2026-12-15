@@ -54,6 +54,9 @@ type tapInboxEnv struct {
 	listDelegations           func() ([]Delegation, error)
 	workerRuntime             func(th Thread, snap Snapshot, now time.Time) inboxWorkerRuntime
 	distill                   *distillEnv
+	showTask                  func(ctx context.Context, id string) (tapTaskRecord, error)
+	resolveTasks              func(ctx context.Context, ids []string) (map[string]deskResolvedTask, error)
+	addTaskNote               func(ctx context.Context, id, actor, body string) error
 }
 
 func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
@@ -81,6 +84,15 @@ func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
 		listDelegations: ListDelegations,
 		workerRuntime:   inspectWorkerRuntime,
 		distill:         &dEnv,
+		showTask: func(ctx context.Context, id string) (tapTaskRecord, error) {
+			return liveShowTaskRecord(ctx, cfg, id)
+		},
+		resolveTasks: func(ctx context.Context, ids []string) (map[string]deskResolvedTask, error) {
+			return liveResolveTasks(ctx, cfg, ids)
+		},
+		addTaskNote: func(ctx context.Context, id, actor, body string) error {
+			return liveAddTaskNote(ctx, cfg, id, actor, body)
+		},
 	}
 }
 
@@ -450,6 +462,7 @@ type inboxSnapshot struct {
 	FleetCounts     inboxFleetCounts       `json:"fleet_counts,omitempty"`
 	Desk            *inboxDeskSummary      `json:"desk,omitempty"`
 	Autonomy        *inboxAutonomyCatalog  `json:"autonomy,omitempty"`
+	TaskIndex       *inboxTaskLinkIndex    `json:"task_index,omitempty"`
 
 	ParkedSummary string       `json:"-"`
 	CSPNonce      string       `json:"-"`
@@ -1551,6 +1564,7 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 		snap.FleetCounts.RecentDelegations = recentD
 	}
 	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)
+	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
 
 	deskSummary := s.deskStatusNow(ctx)
 	snap.Desk = &deskSummary
@@ -2587,6 +2601,7 @@ var tapInboxFuncs = template.FuncMap{
 	"canCloseBead": func(id string) bool {
 		return id != "" && id != layer2Target && isValidDeskAutonomyBeadID(id)
 	},
+	"taskPath": deskTaskPath,
 	"totalDelegations": func(c inboxFleetCounts) int {
 		return c.ActiveDelegations + c.ParkedDelegations + c.RecentDelegations
 	},
@@ -2645,7 +2660,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   </div>
 </header>
 
-<main id="qm-shell" class="qm-shell" data-default-tab="{{.DefaultTab}}" data-active-tab="{{.DefaultTab}}" data-layout="split"{{if .Viewer.SelfHost}} data-self-host="1"{{end}}{{if .Autonomy}} data-autonomy-catalog="{{autonomyJSON .Autonomy}}"{{end}}>
+<main id="qm-shell" class="qm-shell" data-default-tab="{{.DefaultTab}}" data-active-tab="{{.DefaultTab}}" data-layout="split"{{if .Viewer.SelfHost}} data-self-host="1"{{end}}{{if .Autonomy}} data-autonomy-catalog="{{autonomyJSON .Autonomy}}"{{end}}{{if .TaskIndex}} data-task-index="{{autonomyJSON .TaskIndex}}"{{end}}>
   <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
     <div id="desk-panel" class="desk-panel">
       <div class="desk-head">
@@ -2709,7 +2724,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   {{range .Prompts}}
   <article class="card{{if .Countdown}} crit{{end}}">
     <div class="card-meta">
-      <span class="bead">{{.Bead}}</span>
+      {{template "taskBadgeLink" .Bead}}
       <span class="tag prio-tag">P{{.Priority}}</span>
       {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
       {{if .Level}}<span class="tag">{{.Level}}</span>{{end}}
@@ -2751,7 +2766,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   {{$tone := classTone .Class .Critical}}
   <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}{{if .Parked}} parked{{end}}" data-question-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}" data-filter-subtitle="{{.Question}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}} data-filter-status="needs_me" data-filter-group="needs you"{{if .Kind}} data-filter-kind="{{.Kind}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .Parked}} data-filter-parked="1"{{end}}>
     <div class="card-meta">
-      <span class="bead">{{.Bead}}</span>
+      {{template "taskBadgeLink" .Bead}}
       <span class="tag prio-tag">P{{.Priority}}</span>
       {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
       {{template "autonomyBadge" (autonomyBadgeFor "questions" .Bead .Level .Autonomy)}}
@@ -2899,7 +2914,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   {{$tone := planClassTone .Class}}
   <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}">
     <div class="card-meta">
-      <span class="bead">{{.Bead}}</span>
+      {{template "taskBadgeLink" .Bead}}
       {{if .Level}}<span class="tag">{{.Level}}</span>{{end}}
       <span class="tag {{$tone}}">C{{.Class}}</span>
       <span class="tag warn">{{.Status}}</span>
@@ -2953,7 +2968,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
     </div>
     <div class="card-title">{{.Summary}}</div>
     {{if gt (len .SourceBeads) 0}}
-    <div class="card-sub">Sources: {{range $i, $b := .SourceBeads}}{{if $i}}, {{end}}<code>{{$b}}</code>{{end}}</div>
+    <div class="card-sub">Sources: {{range $i, $b := .SourceBeads}}{{if $i}}, {{end}}{{if taskPath $b}}<a class="task-id-link task-id-code-link" href="{{taskPath $b}}" data-task-link="{{$b}}"><code>{{$b}}</code></a>{{else}}<code>{{$b}}</code>{{end}}{{end}}</div>
     {{end}}
     <pre>{{.ActionPreview}}</pre>
     {{if gt (len .Evidence) 0}}
@@ -2978,7 +2993,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   {{range .ReadyToMerge}}
   <article class="card" data-ready-bead="{{.Bead}}">
     <div class="card-meta">
-      <span class="bead">{{.Bead}}</span>
+      {{template "taskBadgeLink" .Bead}}
       {{template "autonomyBadge" (autonomyBadgeFor "ready" .Bead .Level .Autonomy)}}
       <span class="tag med">merge C{{.MergeClass}}</span>
       <span class="tag ok">{{.ReviewState}}</span>
@@ -3023,7 +3038,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         <div class="fleet-row-head">
           <span class="bead">{{.ID}}</span>
           <span class="tag {{delegationTone .State .Canceled}}">{{if .Canceled}}canceled{{else}}{{.State}}{{end}}</span>
-          {{if .Bead}}<span class="tag mono">{{.Bead}}</span>{{end}}
+          {{if .Bead}}{{if taskPath .Bead}}<a class="tag mono task-id-link" href="{{taskPath .Bead}}" data-task-link="{{.Bead}}">{{.Bead}}</a>{{else}}<span class="tag mono">{{.Bead}}</span>{{end}}{{end}}
           {{if .NeedsAck}}<span class="tag warn">unacked</span>{{end}}
           {{if $askBead}}
           <span class="row-head-actions">
@@ -3036,7 +3051,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         {{if .Error}}<div class="dlg-summary dlg-error">{{.Error}}</div>{{end}}
         <div class="fleet-row-sub">
           <span>Updated {{fmtTime .UpdatedAt}}</span>
-          {{if gt (len .Beads) 0}}<span>Beads: {{range $i, $bid := .Beads}}{{if $i}}, {{end}}{{$bid}}{{end}}</span>{{end}}
+          {{if gt (len .Beads) 0}}<span>Beads: {{range $i, $bid := .Beads}}{{if $i}}, {{end}}{{if taskPath $bid}}<a class="task-id-link mono" href="{{taskPath $bid}}" data-task-link="{{$bid}}">{{$bid}}</a>{{else}}{{$bid}}{{end}}{{end}}</span>{{end}}
         </div>
         {{if .NeedsAck}}
         <div class="actions">
@@ -3061,7 +3076,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       {{$det := rowDetailsFor "in-progress" $i .}}
       <article class="fleet-row vis-card" data-vis-bead="{{.Bead}}" data-expand-section="in-progress" data-expand-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if .Stage}} data-filter-stage="{{.Stage}}"{{end}} data-filter-status="{{.Status}}"{{if .Group}} data-filter-group="{{.Group}}"{{end}}{{if .AgentKind}} data-filter-agent-kind="{{.AgentKind}}"{{end}}{{if .AgentStatus}} data-filter-agent-status="{{.AgentStatus}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if .Checks}} data-filter-checks="{{.Checks}}"{{end}}{{if .ReviewState}} data-filter-review-state="{{.ReviewState}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}>
         <div class="fleet-row-head">
-          <span class="bead">{{.Bead}}</span>
+          {{template "taskBadgeLink" .Bead}}
           <span class="tag prio-tag">P{{.Priority}}</span>
           {{if .ChildProgress}}<span class="tag med mono">{{.ChildProgress.Label}}</span>{{else if .Stage}}<span class="tag {{stageTone .Stage}}">{{.Stage}}</span>{{end}}
           {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
@@ -3108,7 +3123,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       {{range .StaleTriage}}
       <article class="fleet-row vis-card triage-card" data-triage-bead="{{.Bead}}" data-triage-signal="{{.Signal}}"{{if .Reason}} data-triage-reason="{{.Reason}}"{{end}}>
         <div class="fleet-row-head">
-          <span class="bead">{{.Bead}}</span>
+          {{template "taskBadgeLink" .Bead}}
           <span class="tag prio-tag">P{{.Priority}}</span>
           <span class="tag {{triageTone .Signal}}">{{.Signal}}</span>
           {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
@@ -3155,7 +3170,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       {{$det := rowDetailsFor "fleet" $i .}}
       <article class="fleet-row" data-fleet-bead="{{.Bead}}" data-expand-section="fleet" data-expand-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if .Stage}} data-filter-stage="{{.Stage}}"{{end}} data-filter-status="{{.Status}}"{{if .Group}} data-filter-group="{{.Group}}"{{end}}{{if .StateKind}} data-filter-state-kind="{{.StateKind}}"{{end}}{{if .Waiting}} data-filter-waiting="{{.Waiting}}"{{end}}{{if .Gate}} data-filter-gate="{{.Gate}}"{{end}}{{if .AgentKind}} data-filter-agent-kind="{{.AgentKind}}"{{end}}{{if .AgentStatus}} data-filter-agent-status="{{.AgentStatus}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if .Checks}} data-filter-checks="{{.Checks}}"{{end}}{{if .ReviewState}} data-filter-review-state="{{.ReviewState}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}>
         <div class="fleet-row-head">
-          <span class="bead">{{.Bead}}</span>
+          {{template "taskBadgeLink" .Bead}}
           <span class="tag {{fleetGroupTone .Group}}">{{.Group}}</span>
           {{if .ChildProgress}}<span class="tag med mono">{{.ChildProgress.Label}}</span>{{else if .Stage}}<span class="tag {{stageTone .Stage}}">{{.Stage}}</span>{{end}}
           {{if .Age}}<span class="tag age-tag">{{.Age}}</span>{{end}}
@@ -3191,6 +3206,9 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       {{end}}
       </div>
     </section>
+{{define "taskBadgeLink"}}
+{{- if taskPath .}}<a class="bead task-id-link" href="{{taskPath .}}" data-task-link="{{.}}" title="Open task {{.}}">{{.}}</a>{{else}}<span class="bead">{{.}}</span>{{end -}}
+{{end}}
 {{define "autonomyBadge"}}
 {{- if .HasBadge}}<button type="button" class="{{.Class}}" data-autonomy-bead="{{.Bead}}" data-autonomy-section="{{.Section}}"{{if .CtxJSON}} data-autonomy-ctx="{{.CtxJSON}}"{{end}} aria-haspopup="dialog" aria-expanded="false" aria-label="Autonomy {{.Label}} for {{.Bead}} — click to adjust"><span class="autonomy-badge-text">{{.Label}}</span><span class="autonomy-caret" aria-hidden="true">▾</span></button>{{end -}}
 {{end}}

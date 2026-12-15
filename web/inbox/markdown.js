@@ -486,16 +486,26 @@
     return nodes;
   };
 
-  const renderInlineTokens = (doc, parent, tokens, depth) => {
+  const renderInlineTokens = (doc, parent, tokens, depth, inLink = false, opts = null) => {
+    const taskTextFn = !inLink && opts && typeof opts.renderTaskText === 'function' ? opts.renderTaskText : null;
+    const taskCodeFn = !inLink && opts && typeof opts.renderTaskCode === 'function' ? opts.renderTaskCode : null;
     for (const tok of tokens) {
       if (tok.type === 'text') {
-        appendText(doc, parent, tok.value);
+        if (taskTextFn) {
+          taskTextFn(doc, parent, tok.value);
+        } else {
+          appendText(doc, parent, tok.value);
+        }
       } else if (tok.type === 'delim') {
         appendText(doc, parent, tok.ch.repeat(tok.len));
       } else if (tok.type === 'br') {
         parent.appendChild(doc.createElement('br'));
       } else if (tok.type === 'code') {
-        parent.appendChild(makeEl(doc, 'code', '', tok.value));
+        if (taskCodeFn) {
+          taskCodeFn(doc, parent, tok.value);
+        } else {
+          parent.appendChild(makeEl(doc, 'code', '', tok.value));
+        }
       } else if (tok.type === 'autolink') {
         const a = doc.createElement('a');
         a.setAttribute('href', tok.href);
@@ -509,24 +519,24 @@
         a.setAttribute('target', '_blank');
         a.setAttribute('rel', 'noopener noreferrer');
         if (tok.title) a.setAttribute('title', tok.title);
-        renderInline(doc, a, tok.label, true, depth + 1);
+        renderInline(doc, a, tok.label, true, depth + 1, opts);
         parent.appendChild(a);
       } else if (tok.type === 'elem') {
         const node = doc.createElement(tok.tag);
-        renderInlineTokens(doc, node, tok.children, depth + 1);
+        renderInlineTokens(doc, node, tok.children, depth + 1, inLink, opts);
         parent.appendChild(node);
       }
     }
   };
 
-  const renderInline = (doc, parent, text, inLink = false, depth = 0) => {
+  const renderInline = (doc, parent, text, inLink = false, depth = 0, opts = null) => {
     if (!text) return;
     if (depth >= MAX_INLINE_DEPTH) {
       appendText(doc, parent, text);
       return;
     }
     const tokens = resolveDelimiters(tokenizeInline(text, inLink));
-    renderInlineTokens(doc, parent, tokens, depth);
+    renderInlineTokens(doc, parent, tokens, depth, inLink, opts);
   };
 
   const countIndent = (line) => {
@@ -731,7 +741,7 @@
     return i;
   };
 
-  const renderTableBlock = (doc, parent, lines, startIdx, tableSpec) => {
+  const renderTableBlock = (doc, parent, lines, startIdx, tableSpec, opts) => {
     let i = startIdx + 2;
     const bodyRows = [];
     while (i < lines.length) {
@@ -757,7 +767,7 @@
     for (let c = 0; c < tableSpec.headers.length; c += 1) {
       const alignCls = tableSpec.aligns[c] ? `md-align-${tableSpec.aligns[c]}` : '';
       const th = makeEl(doc, 'th', alignCls);
-      renderInline(doc, th, tableSpec.headers[c], false, 0);
+      renderInline(doc, th, tableSpec.headers[c], false, 0, opts);
       headRow.appendChild(th);
     }
     thead.appendChild(headRow);
@@ -770,7 +780,7 @@
         for (let c = 0; c < tableSpec.headers.length; c += 1) {
           const alignCls = tableSpec.aligns[c] ? `md-align-${tableSpec.aligns[c]}` : '';
           const td = makeEl(doc, 'td', alignCls);
-          renderInline(doc, td, cells[c] || '', false, 0);
+          renderInline(doc, td, cells[c] || '', false, 0, opts);
           tr.appendChild(td);
         }
         tbody.appendChild(tr);
@@ -798,7 +808,7 @@
       return startsNewBlock(itemLines, idx);
     });
 
-  const renderListBlock = (doc, parent, lines, startIdx, listFirst, depth) => {
+  const renderListBlock = (doc, parent, lines, startIdx, listFirst, depth, opts) => {
     const listType = listFirst.type;
     const baseIndent = listFirst.indent;
     const listEl = makeEl(doc, listType, listType === 'ol' ? 'md-ol' : 'md-ul');
@@ -877,9 +887,9 @@
         item.lines.pop();
       }
       if (itemLinesHaveSubBlocks(item.lines)) {
-        renderBlocks(doc, li, item.lines, depth + 1);
+        renderBlocks(doc, li, item.lines, depth + 1, opts);
       } else {
-        renderInline(doc, li, item.lines.join('\n'), false, 0);
+        renderInline(doc, li, item.lines.join('\n'), false, 0, opts);
       }
       listEl.appendChild(li);
     }
@@ -888,12 +898,12 @@
     return i;
   };
 
-  const renderBlocks = (doc, parent, lines, depth) => {
+  const renderBlocks = (doc, parent, lines, depth, opts) => {
     if (depth >= MAX_BLOCK_DEPTH) {
       const joined = lines.join('\n').trim();
       if (joined) {
         const p = makeEl(doc, 'p', 'md-p');
-        renderInline(doc, p, joined, false, 0);
+        renderInline(doc, p, joined, false, 0, opts);
         parent.appendChild(p);
       }
       return;
@@ -916,7 +926,7 @@
       const heading = matchHeading(line);
       if (heading) {
         const h = makeEl(doc, `h${heading.level}`, `md-h md-h${heading.level}`);
-        renderInline(doc, h, heading.text, false, 0);
+        renderInline(doc, h, heading.text, false, 0, opts);
         parent.appendChild(h);
         i += 1;
         continue;
@@ -937,20 +947,20 @@
           i += 1;
         }
         const bq = makeEl(doc, 'blockquote', 'md-quote');
-        renderBlocks(doc, bq, quoteLines, depth + 1);
+        renderBlocks(doc, bq, quoteLines, depth + 1, opts);
         parent.appendChild(bq);
         continue;
       }
 
       const tableSpec = parseTableStart(lines, i);
       if (tableSpec) {
-        i = renderTableBlock(doc, parent, lines, i, tableSpec);
+        i = renderTableBlock(doc, parent, lines, i, tableSpec, opts);
         continue;
       }
 
       const listFirst = matchListMarker(line);
       if (listFirst) {
-        i = renderListBlock(doc, parent, lines, i, listFirst, depth);
+        i = renderListBlock(doc, parent, lines, i, listFirst, depth, opts);
         continue;
       }
 
@@ -966,17 +976,17 @@
           .map((ln, idx) => (idx < paraLines.length - 1 ? ln.replace(/[ \t]+$/, '') : ln))
           .join('\n');
         const p = makeEl(doc, 'p', 'md-p');
-        renderInline(doc, p, joined, false, 0);
+        renderInline(doc, p, joined, false, 0, opts);
         parent.appendChild(p);
       }
     }
   };
 
-  const renderMarkdown = (doc, container, text) => {
+  const renderMarkdown = (doc, container, text, opts = null) => {
     if (!doc || !container) return container;
     const normalized = String(text ?? '').replace(/\r\n?/g, '\n');
     if (!normalized) return container;
-    renderBlocks(doc, container, normalized.split('\n'), 0);
+    renderBlocks(doc, container, normalized.split('\n'), 0, opts);
     return container;
   };
 

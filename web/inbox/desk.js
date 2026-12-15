@@ -1496,8 +1496,11 @@
     const filtersApi = window.qmDeskFilters;
     const autonomyApi = window.qmDeskAutonomyMenu;
     const triageApi = window.qmDeskTriageActions;
+    const taskLinksApi = window.qmDeskTaskLinks;
     let autonomyMenu = null;
     let triageActions = null;
+    let taskLinkResolver = null;
+    const userBubbleText = new WeakMap();
 
     const kbApi = window.qmDeskKeybinds;
     const initialKeybindMode =
@@ -2488,6 +2491,31 @@
       }
     };
 
+    const buildTaskBadgeNode = (bead, className) => {
+      if (taskLinksApi && typeof taskLinksApi.createTaskLinkElement === 'function') {
+        const link = taskLinksApi.createTaskLinkElement(document, bead, {
+          className,
+          meta: taskLinkResolver?.getMeta?.(bead) || null,
+        });
+        if (link) return link;
+      }
+      return el('span', className, bead);
+    };
+
+    const populateUserTextBubble = (bubble, text) => {
+      clearChildren(bubble);
+      bubble.textContent = '';
+      const val = String(text ?? '');
+      userBubbleText.set(bubble, val);
+      if (taskLinkResolver && typeof taskLinkResolver.renderLinkedText === 'function') {
+        taskLinkResolver.renderLinkedText(document, bubble, val, {
+          useTextContentWhenPlain: true,
+        });
+      } else {
+        bubble.textContent = val;
+      }
+    };
+
     const bindAskButton = (btn) => {
       if (!btn || btn.getAttribute('data-ask-bound') === '1') return;
       btn.setAttribute('data-ask-bound', '1');
@@ -2822,6 +2850,11 @@
       for (const btn of document.querySelectorAll('[data-ask-bead]')) {
         bindAskButton(btn);
       }
+      if (taskLinksApi && typeof taskLinksApi.bindTaskLinkStopPropagation === 'function') {
+        for (const link of document.querySelectorAll('[data-task-link]')) {
+          taskLinksApi.bindTaskLinkStopPropagation(link);
+        }
+      }
 
       for (const [secName, listEl] of [
         ['in-progress', dom.inProgressList],
@@ -2883,7 +2916,7 @@
         idx += 1;
 
         const head = el('div', 'fleet-row-head');
-        if (bead) head.appendChild(el('span', 'bead', bead));
+        if (bead) head.appendChild(buildTaskBadgeNode(bead, 'bead'));
         const prio = typeof item.priority === 'number' && Number.isFinite(item.priority) ? item.priority : 0;
         head.appendChild(el('span', 'tag prio-tag', `P${prio}`));
         const prog = item.child_progress;
@@ -3033,7 +3066,7 @@
         idx += 1;
 
         const head = el('div', 'fleet-row-head');
-        if (bead) head.appendChild(el('span', 'bead', bead));
+        if (bead) head.appendChild(buildTaskBadgeNode(bead, 'bead'));
         const grp = firstText(item.group);
         if (grp) {
           const gTone = fleetGroupBadgeTone(grp);
@@ -3172,7 +3205,7 @@
           const tone = delegationStateTone(d.state, d.canceled);
           head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', st));
         }
-        if (bead) head.appendChild(el('span', 'tag mono', bead));
+        if (bead) head.appendChild(buildTaskBadgeNode(bead, 'tag mono'));
         if (needsAck) head.appendChild(el('span', 'tag warn', 'unacked'));
         if (askBead) {
           const rowActions = el('span', 'row-head-actions');
@@ -3188,7 +3221,15 @@
         const sub = el('div', 'fleet-row-sub');
         const updated = formatShortTime(d.updated_at);
         if (updated) sub.appendChild(el('span', '', `Updated ${updated}`));
-        if (beads.length > 0) sub.appendChild(el('span', '', `Beads: ${beads.join(', ')}`));
+        if (beads.length > 0) {
+          const beadsSpan = el('span', '', '');
+          beadsSpan.appendChild(document.createTextNode('Beads: '));
+          for (let bi = 0; bi < beads.length; bi += 1) {
+            if (bi > 0) beadsSpan.appendChild(document.createTextNode(', '));
+            beadsSpan.appendChild(buildTaskBadgeNode(beads[bi], 'mono'));
+          }
+          sub.appendChild(beadsSpan);
+        }
         if (sub.childNodes.length > 0) card.appendChild(sub);
 
         if (needsAck && id) {
@@ -3233,7 +3274,7 @@
         if (reason) card.setAttribute('data-triage-reason', reason);
 
         const head = el('div', 'fleet-row-head');
-        if (bead) head.appendChild(el('span', 'bead', bead));
+        if (bead) head.appendChild(buildTaskBadgeNode(bead, 'bead'));
         const prio = typeof item.priority === 'number' && Number.isFinite(item.priority) ? item.priority : 0;
         head.appendChild(el('span', 'tag prio-tag', `P${prio}`));
         const tone = triageSignalTone(signal);
@@ -3494,6 +3535,7 @@
         applySectionFilter('questions');
         autonomyMenu?.updateFromSnapshot?.(res.body);
         triageActions?.updateFromSnapshot?.(res.body);
+        taskLinkResolver?.seedFromSnapshot?.(res.body);
         if (shouldReconcile) {
           const merged = [];
           const seen = Object.create(null);
@@ -3944,10 +3986,16 @@
       const md = window.qmDeskMarkdown;
       if (state.renderMarkdown && md && typeof md.renderMarkdown === 'function') {
         bubble.className = seg.error ? 'msg-bubble err md-body' : 'msg-bubble md-body';
-        md.renderMarkdown(document, bubble, text);
+        md.renderMarkdown(document, bubble, text, taskLinkResolver?.markdownOptions?.());
       } else {
         bubble.className = seg.error ? 'msg-bubble err msg-raw' : 'msg-bubble msg-raw';
-        bubble.textContent = text;
+        if (taskLinkResolver && typeof taskLinkResolver.renderLinkedText === 'function') {
+          taskLinkResolver.renderLinkedText(document, bubble, text, {
+            useTextContentWhenPlain: true,
+          });
+        } else {
+          bubble.textContent = text;
+        }
       }
     };
 
@@ -4043,7 +4091,10 @@
     const renderTimelineItem = (item) => {
       if (item.type === 'user') {
         const wrap = el('div', 'msg msg-user');
-        wrap.appendChild(el('div', 'msg-bubble', item.text));
+        const userBubble = el('div', 'msg-bubble');
+        userBubble.setAttribute('data-user-msg-bubble', '1');
+        populateUserTextBubble(userBubble, item.text);
+        wrap.appendChild(userBubble);
         const meta = el('div', 'msg-meta');
         const badge = mapInputState(item.state);
         meta.appendChild(el('span', badge.tone ? `tag ${badge.tone}` : 'tag', badge.label));
@@ -4599,10 +4650,82 @@
       });
     }
 
+    const rerenderTaskLinkedBubbles = () => {
+      const mutate = () => {
+        for (const ref of state.textBubbleRefs) {
+          populateAssistantTextBubble(ref.node, ref.seg);
+        }
+        if (dom.timeline) {
+          for (const node of findDescendantsByAttr(dom.timeline, 'data-user-msg-bubble')) {
+            const text = userBubbleText.get(node);
+            if (typeof text === 'string') {
+              populateUserTextBubble(node, text);
+            }
+          }
+        }
+      };
+      if (typeof scrollFollow?.updateTimelineDom === 'function') {
+        scrollFollow.updateTimelineDom(mutate);
+      } else {
+        mutate();
+      }
+    };
+
+    if (taskLinksApi && typeof taskLinksApi.createTaskLinkResolver === 'function') {
+      taskLinkResolver = taskLinksApi.createTaskLinkResolver({
+        fetch: (...args) => fetch(...args),
+        onResolved: () => {
+          rerenderTaskLinkedBubbles();
+        },
+        onUnauthorized: () => {
+          state.revoked = true;
+          state.connection = 'revoked';
+          cancelStream();
+          renderAll();
+        },
+      });
+      taskLinkResolver.seedFromDOM(document);
+    }
+
+    const applyInitialAskQueryParam = () => {
+      if (!taskLinksApi || typeof taskLinksApi.extractAskQueryParams !== 'function') return;
+      const loc = window.location;
+      if (!loc || typeof loc.search !== 'string' || !loc.search) return;
+      const { askId, action } = taskLinksApi.extractAskQueryParams(loc.search);
+      if (!askId) return;
+      if (action === 'nudge' && triageApi && typeof triageApi.composeNudgeDraft === 'function') {
+        let quotaWaitLabel = '';
+        for (const btn of document.querySelectorAll('[data-nudge-bead]')) {
+          if (firstText(btn.getAttribute('data-nudge-bead')) === askId) {
+            quotaWaitLabel = firstText(btn.getAttribute('data-nudge-wait'));
+            if (quotaWaitLabel) break;
+          }
+        }
+        applyComposerShortcut(
+          (currentText) => triageApi.composeNudgeDraft(currentText, askId, { quotaWaitLabel }),
+          `Drafted nudge for ${askId} — review and send when ready.`,
+        );
+      } else {
+        handleAskBead(askId);
+      }
+      if (
+        typeof taskLinksApi.stripAskQueryParams === 'function' &&
+        window.history &&
+        typeof window.history.replaceState === 'function'
+      ) {
+        try {
+          window.history.replaceState(null, '', taskLinksApi.stripAskQueryParams(loc));
+        } catch {
+          // Ignore restricted history state updates.
+        }
+      }
+    };
+
     hydrateDelegationsFromDOM();
     hydrateSSRInteractiveRows();
     autonomyMenu?.hydrateFromDOM?.();
     triageActions?.hydrateFromDOM?.();
+    applyInitialAskQueryParam();
     for (const sec of ['in-progress', 'fleet', 'questions', 'delegations']) {
       setupSectionFilterBar(sec);
     }
@@ -4779,6 +4902,7 @@
 
     window.addEventListener('beforeunload', () => {
       cancelStream();
+      taskLinkResolver?.destroy?.();
       scrollFollow.destroy();
     });
 
