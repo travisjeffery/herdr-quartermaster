@@ -2663,6 +2663,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
             <button type="button" id="desk-activity-responses-btn" class="desk-seg-btn active" data-desk-activity="responses" aria-pressed="true" title="Show only assistant responses (default; hide thinking and tool activity)">Responses</button>
             <button type="button" id="desk-activity-all-btn" class="desk-seg-btn" data-desk-activity="all" aria-pressed="false" title="Show thinking, tool activity, and assistant responses">All</button>
           </div>
+          <button type="button" id="desk-follow-btn" class="desk-toggle-btn active" data-desk-follow="on" data-desk-follow-state="following" aria-pressed="true" title="Auto-follow latest messages is on (click to disable)">Follow</button>
           <button type="button" id="desk-rotate-btn" class="btn btn-sm" title="Rotate model context between settled turns without clearing timeline" disabled>New context</button>
           <button type="button" id="desk-reconnect-btn" class="btn btn-sm" title="Reload snapshot and reconnect event stream">Sync</button>
         </div>

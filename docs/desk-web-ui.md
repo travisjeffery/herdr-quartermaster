@@ -115,6 +115,30 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   - Switching modes preserves unsent drafts, retryable `input_id`s, active
     keybind modes, scroll-follow / jump-to-latest behavior, and per-request
     nonce CSP / XSS-safe DOM rendering.
+- **Default auto-follow scroll & `Follow` toggle (`ON` default):** Alongside
+  **Markdown / Raw** and **Responses / All** in the Desk Chat header, an
+  accessible **Follow** toggle button (`#desk-follow-btn`) controls automatic
+  bottom-pinning and persists in browser `localStorage`
+  (`qm_desk_follow_scroll_v1`, defaulting to **ON** when unset, unrecognized,
+  or when `localStorage` is unavailable).
+  - **Follow ON (default):** Automatically keeps the most recent message in
+    view on initial load, snapshot hydration/sync, streaming deltas, new
+    messages, **Markdown / Raw** and **Responses / All** toggles, viewport or
+    content resizes (via `ResizeObserver`, layout/tab switches, and thinking
+    disclosure toggles), and message sends. Programmatic scroll updates and
+    asynchronous DOM growth (`scrollHeight` expansion / subpixel rounding) do
+    not falsely unstick bottom-pinning. If you intentionally scroll up away
+    from the bottom (mouse wheel, touch swipe, scrollbar drag, timeline scroll
+    keys, or Vim `NORMAL` `Ctrl-U`/`K`), live-pinning pauses cleanly (without
+    changing the saved **Follow** preference) and shows **Jump to latest**
+    until you scroll back to the bottom, click **Jump to latest**, click
+    **Follow**, or send a new message.
+  - **Follow OFF (disabled):** Never auto-scrolls the timeline on incoming
+    deltas, new messages, snapshot refreshes, format/activity toggles, sends,
+    or resizes — even when already at or near the bottom. Clicking **Jump to
+    latest** jumps once on demand without re-enabling **Follow**. Toggling
+    **Follow** back ON immediately scrolls to the latest message and resumes
+    live following.
 - **Editor keybind modes (`Emacs` default; `Vim` / `Standard` opt-in):** The
   desk toolbar provides a compact mode selector (`Emacs`, `Vim`, `Standard`)
   persisted in browser `localStorage` (`qm_desk_keybind_mode_v1`). **Emacs** is

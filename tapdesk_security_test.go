@@ -1318,6 +1318,64 @@ func TestTapDeskSecurityActivityToggleCSPAndNoInlineAttrs(t *testing.T) {
 	}
 }
 
+func TestTapDeskSecurityFollowToggleCSPAndNoInlineAttrs(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) { return nil, false })
+
+	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d", rec.Code)
+	}
+	tapGuardDeniesFraming(t, "GET /desk", rec)
+	body := rec.Body.String()
+
+	metaRe := regexp.MustCompile(`<meta http-equiv="Content-Security-Policy" content="([^"]+)">`)
+	metaMatch := metaRe.FindStringSubmatch(body)
+	if len(metaMatch) != 2 {
+		t.Fatalf("GET /desk missing meta Content-Security-Policy")
+	}
+	decodedCSP := html.UnescapeString(metaMatch[1])
+	if strings.Contains(decodedCSP, "unsafe-inline") || !strings.Contains(decodedCSP, "default-src 'none'") {
+		t.Fatalf("weakened CSP on /desk: %q", decodedCSP)
+	}
+	nonceRE := regexp.MustCompile(`script-src 'nonce-([A-Za-z0-9_-]+)'`)
+	m := nonceRE.FindStringSubmatch(decodedCSP)
+	if len(m) != 2 || m[1] == "" {
+		t.Fatalf("GET /desk missing script-src nonce in %q", decodedCSP)
+	}
+	nonce := m[1]
+	if !strings.Contains(decodedCSP, `style-src 'nonce-`+nonce+`'`) {
+		t.Errorf("CSP style-src nonce mismatch in %q", decodedCSP)
+	}
+	if !strings.Contains(body, `<style nonce="`+nonce+`">`) || !strings.Contains(body, `<script nonce="`+nonce+`">`) {
+		t.Errorf("GET /desk missing matching nonce on <style> or <script>")
+	}
+
+	deskSec := parseHTMLSectionByMarker(t, body, `<section id="desk"`)
+	var followBtn *parsedHTMLNode
+	deskSec.walkAll(func(n *parsedHTMLNode) {
+		for attr := range n.Attrs {
+			if attr == "style" || strings.HasPrefix(attr, "on") {
+				t.Errorf("forbidden inline attribute %q on <%s> inside #desk", attr, n.Tag)
+			}
+		}
+		if n.Attrs["id"] == "desk-follow-btn" {
+			followBtn = n
+		}
+	})
+	if followBtn == nil {
+		t.Fatal("missing #desk-follow-btn toggle in #desk")
+	}
+	if followBtn.Tag != "button" || followBtn.Attrs["type"] != "button" ||
+		followBtn.Attrs["aria-pressed"] != "true" ||
+		followBtn.Attrs["data-desk-follow"] != "on" ||
+		followBtn.Attrs["data-desk-follow-state"] != "following" ||
+		!followBtn.hasClass("desk-toggle-btn") || !followBtn.hasClass("active") ||
+		strings.TrimSpace(followBtn.fullText()) != "Follow" {
+		t.Errorf("unexpected Follow toggle button: tag=%q classes=%v attrs=%+v text=%q", followBtn.Tag, followBtn.Classes, followBtn.Attrs, followBtn.fullText())
+	}
+}
+
 func TestTapDeskSecurityInboxRedirectNoAuthBypassOrOpenRedirect(t *testing.T) {
 	t.Run("unauthenticated and revoked callers never receive redirects on any path", func(t *testing.T) {
 		browserPaths := []struct {
