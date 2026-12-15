@@ -1499,6 +1499,7 @@
       delegationsCount: document.getElementById('qm-delegations-count'),
       delegationsHeadCount: document.getElementById('delegations-head-count'),
       delegationsSummary: document.getElementById('delegations-summary'),
+      delegationsPending: document.getElementById('delegations-pending'),
       delegationsList: document.getElementById('delegations-list'),
       fleetPill: document.getElementById('qm-fleet-pill'),
       fleetCount: document.getElementById('qm-fleet-count'),
@@ -1516,7 +1517,6 @@
       rotateBtn: document.getElementById('desk-rotate-btn'),
       reconnectBtn: document.getElementById('desk-reconnect-btn'),
       banners: document.getElementById('desk-banners'),
-      handoffWrap: document.getElementById('desk-handoff-strip'),
       timeline: document.getElementById('desk-timeline'),
       jumpBtn: document.getElementById('desk-jump-latest'),
       form: document.getElementById('desk-composer'),
@@ -1534,6 +1534,7 @@
     let triageActions = null;
     let taskLinkResolver = null;
     const userBubbleText = new WeakMap();
+    const ackBtnOrigLabel = new WeakMap();
 
     const kbApi = window.qmDeskKeybinds;
     const initialKeybindMode =
@@ -1657,6 +1658,7 @@
       handoffOverflow: 0,
       ssrHandoffRefs: [],
       delegationsById: Object.create(null),
+      activeDelegationsCount: 0,
       inboxMetaSeq: 0,
       deskJSONETag: '',
       lastDeskJSONRaw: '',
@@ -1667,6 +1669,13 @@
       pendingOverflowReconcile: false,
       ackedIds: Object.create(null),
       liveAckedIds: Object.create(null),
+      optimisticAckedIds: Object.create(null),
+      expandedHandoffs: Object.create(null),
+      renderedPendingSig: null,
+      pendingAckError: '',
+      pendingAckErrorSeq: 0,
+      ackEventSeq: 0,
+      pendingListScrollTop: 0,
       openThinking: Object.create(null),
       expandedRows:
         filtersApi && typeof filtersApi.loadExpandedRows === 'function'
@@ -1887,13 +1896,22 @@
       }
       for (const btn of document.querySelectorAll('[data-desk-ack]')) {
         const id = btn.getAttribute('data-desk-ack');
-        if (id && (state.ackedIds[id] || state.liveAckedIds[id])) {
+        if (!ackBtnOrigLabel.has(btn) && btn.textContent && btn.textContent !== 'Acked') {
+          ackBtnOrigLabel.set(btn, btn.textContent);
+        }
+        if (
+          id &&
+          (state.ackedIds[id] || state.liveAckedIds[id] || state.optimisticAckedIds[id])
+        ) {
           btn.textContent = 'Acked';
           btn.disabled = true;
         } else {
+          const orig = ackBtnOrigLabel.get(btn);
+          if (orig && btn.textContent === 'Acked') btn.textContent = orig;
           btn.disabled = !state.alive || state.revoked;
         }
       }
+      syncPendingButtonStates(getVisiblePendingRefs().length);
       updateDraftMeta();
     };
 
@@ -2024,7 +2042,11 @@
     };
 
     const hydrateDelegationsFromDOM = () => {
-      for (const row of findDescendantsByAttr(dom.handoffWrap, 'data-handoff-id')) {
+      if (dom.delegationsSummary) {
+        const activeAttr = parseNonNegInt(dom.delegationsSummary.getAttribute('data-active-count'));
+        if (activeAttr !== null) state.activeDelegationsCount = activeAttr;
+      }
+      for (const row of findDescendantsByAttr(dom.delegationsPending, 'data-handoff-id')) {
         const id = (row.getAttribute('data-handoff-id') || '').trim();
         const kind = (row.getAttribute('data-handoff-kind') || '').trim();
         if (!id || !isResultRefKind(kind)) continue;
@@ -2055,7 +2077,11 @@
           title,
           summary,
           error: errText,
+          fromSSR: true,
         });
+      }
+      if (state.ssrHandoffRefs.length > 0 && state.handoffRefs.length === 0) {
+        mergeActionableHandoffRefs(state.ssrHandoffRefs);
       }
 
       const dlgSection = document.getElementById('delegations');
@@ -2150,9 +2176,74 @@
       return resolveDelegationDisplay(ref, (id && state.delegationsById[id]) || null);
     };
 
-    const buildHandoffResultRow = (ref, allowAck, isAcked) => {
+    const getVisiblePendingRefs = () =>
+      state.handoffRefs.filter(
+        (ref) =>
+          isActionableHandoffRef(ref) &&
+          !state.liveAckedIds[ref.id] &&
+          !state.optimisticAckedIds[ref.id],
+      );
+
+    const syncDelegationsPillHighlight = (visibleCount) => {
+      if (!dom.delegationsPill) return;
+      const pendingCount =
+        typeof visibleCount === 'number' ? visibleCount : getVisiblePendingRefs().length;
+      dom.delegationsPill.classList.toggle(
+        'has',
+        state.activeDelegationsCount > 0 || pendingCount > 0,
+      );
+    };
+
+    const setHandoffRowExpanded = (row, id, expanded) => {
+      if (!row || !id) return;
+      if (expanded) {
+        state.expandedHandoffs[id] = true;
+      } else {
+        delete state.expandedHandoffs[id];
+      }
+      row.classList.toggle('expanded', expanded);
+      const toggleBtn = findFirstDescendantByClass(row, 'handoff-expand-btn');
+      if (toggleBtn) {
+        toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        toggleBtn.textContent = expanded ? 'Show less' : 'Show more';
+        toggleBtn.setAttribute(
+          'aria-label',
+          expanded ? `Collapse summary for ${id}` : `Expand summary for ${id}`,
+        );
+      }
+    };
+
+    const bindHandoffRowExpand = (row, id) => {
+      if (!row || !id) return;
+      const toggleBtn = findFirstDescendantByClass(row, 'handoff-expand-btn');
+      if (toggleBtn && toggleBtn.getAttribute('data-handoff-expand-bound') !== '1') {
+        toggleBtn.setAttribute('data-handoff-expand-bound', '1');
+        toggleBtn.addEventListener('click', (ev) => {
+          if (typeof ev?.stopPropagation === 'function') ev.stopPropagation();
+          setHandoffRowExpanded(row, id, !row.classList.contains('expanded'));
+        });
+      }
+      const summaryBody = findFirstDescendantByClass(row, 'handoff-summary-body');
+      if (summaryBody && summaryBody.getAttribute('data-handoff-summary-bound') !== '1') {
+        summaryBody.setAttribute('data-handoff-summary-bound', '1');
+        summaryBody.addEventListener('click', (ev) => {
+          const target = ev?.target;
+          if (target && (target.tagName === 'A' || target.tagName === 'BUTTON')) return;
+          const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+          if (sel && String(sel.toString?.() || '').length > 0) return;
+          setHandoffRowExpanded(row, id, !row.classList.contains('expanded'));
+        });
+      }
+    };
+
+    const buildHandoffResultRow = (ref, allowAck, isAcked, opts) => {
       const info = resolveDelegationResult(ref);
-      const row = el('div', 'handoff-row');
+      const collapsible = Boolean(opts?.collapsible);
+      const idPrefix = firstText(opts?.idPrefix) || 'handoff';
+      const rowIdx = typeof opts?.index === 'number' ? opts.index : 0;
+      const isExpanded = collapsible && Boolean(info.id && state.expandedHandoffs[info.id]);
+
+      const row = el('div', isExpanded ? 'handoff-row expanded' : 'handoff-row');
       if (info.id) row.setAttribute('data-handoff-id', info.id);
       if (info.kind) row.setAttribute('data-handoff-kind', info.kind);
       if (info.badge.label) row.setAttribute('data-handoff-state', info.badge.label);
@@ -2163,33 +2254,77 @@
       meta.appendChild(
         el('span', info.badge.tone ? `tag ${info.badge.tone}` : 'tag', info.badge.label),
       );
-      if (info.bead) meta.appendChild(el('span', 'tag mono', info.bead));
+      if (info.bead) meta.appendChild(buildTaskBadgeNode(info.bead, 'tag mono'));
       if (info.id) meta.appendChild(el('span', 'handoff-id mono', info.id));
       body.appendChild(meta);
 
       if (info.title) body.appendChild(el('div', 'handoff-title', info.title));
-      if (info.summary) body.appendChild(el('div', 'handoff-summary', info.summary));
-      if (info.error) body.appendChild(el('div', 'handoff-summary handoff-error err', info.error));
+      if (info.summary || info.error) {
+        if (collapsible) {
+          const summaryDomId = `${idPrefix}-summary-${rowIdx}`;
+          const wrap = el('div', 'handoff-summary-wrap');
+          const summaryBody = el('div', 'handoff-summary-body');
+          summaryBody.id = summaryDomId;
+          if (info.summary) {
+            summaryBody.appendChild(
+              el('div', 'handoff-summary handoff-summary-clamped', info.summary),
+            );
+          }
+          if (info.error) {
+            summaryBody.appendChild(
+              el('div', 'handoff-summary handoff-error err handoff-summary-clamped', info.error),
+            );
+          }
+          wrap.appendChild(summaryBody);
+
+          const expandBtn = el(
+            'button',
+            'handoff-expand-btn',
+            isExpanded ? 'Show less' : 'Show more',
+          );
+          expandBtn.type = 'button';
+          expandBtn.setAttribute('data-handoff-expand', info.id || String(rowIdx));
+          expandBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+          expandBtn.setAttribute('aria-controls', summaryDomId);
+          expandBtn.setAttribute(
+            'aria-label',
+            isExpanded
+              ? `Collapse summary for ${info.id || 'delegation result'}`
+              : `Expand summary for ${info.id || 'delegation result'}`,
+          );
+          wrap.appendChild(expandBtn);
+          body.appendChild(wrap);
+        } else {
+          if (info.summary) body.appendChild(el('div', 'handoff-summary', info.summary));
+          if (info.error) {
+            body.appendChild(el('div', 'handoff-summary handoff-error err', info.error));
+          }
+        }
+      }
       row.appendChild(body);
 
       if (allowAck && info.id) {
         if (isAcked) {
           row.appendChild(el('span', 'tag', 'Acked'));
         } else {
-          const ackBtn = el('button', 'btn btn-sm', 'Ack');
+          const ackBtn = el('button', 'btn btn-sm handoff-ack-btn', 'Ack');
           ackBtn.type = 'button';
           ackBtn.setAttribute('data-desk-ack', info.id);
+          ackBtn.setAttribute('aria-label', `Acknowledge ${info.id}`);
           ackBtn.disabled = !state.alive || state.revoked;
           ackBtn.addEventListener('click', () => ackResultIds([info.id], ackBtn));
           row.appendChild(ackBtn);
         }
+      }
+      if (collapsible && info.id && (info.summary || info.error)) {
+        bindHandoffRowExpand(row, info.id);
       }
       return row;
     };
 
     const buildHandoffRow = (ref, allowAck, isAcked) => {
       if (isActionableHandoffRef(ref)) {
-        return buildHandoffResultRow(ref, allowAck, isAcked);
+        return buildHandoffResultRow(ref, allowAck, isAcked, { collapsible: false });
       }
       const row = el('div', 'handoff-row');
       const meta = el('div', 'handoff-meta');
@@ -2201,26 +2336,232 @@
       return row;
     };
 
-    const renderHandoffStrip = () => {
-      if (!dom.handoffWrap) return;
-      clearChildren(dom.handoffWrap);
-      const visible = state.handoffRefs.filter(
-        (ref) => isActionableHandoffRef(ref) && !state.liveAckedIds[ref.id],
-      );
-      if (visible.length === 0) {
-        dom.handoffWrap.classList.add('hidden');
+    const syncPendingButtonStates = (pendingVisibleCount) => {
+      const count =
+        typeof pendingVisibleCount === 'number'
+          ? pendingVisibleCount
+          : getVisiblePendingRefs().length;
+      const seenAckAll = new Set();
+      for (const btn of document.querySelectorAll('[data-desk-ack-all]')) {
+        seenAckAll.add(btn);
+        btn.disabled = !state.alive || state.revoked || count === 0;
+      }
+      if (dom.delegationsPending) {
+        for (const btn of findDescendantsByAttr(dom.delegationsPending, 'data-desk-ack-all')) {
+          if (seenAckAll.has(btn)) continue;
+          btn.disabled = !state.alive || state.revoked || count === 0;
+        }
+        for (const btn of findDescendantsByAttr(dom.delegationsPending, 'data-desk-ack')) {
+          const id = btn.getAttribute('data-desk-ack');
+          if (
+            id &&
+            (state.ackedIds[id] || state.liveAckedIds[id] || state.optimisticAckedIds[id])
+          ) {
+            btn.disabled = true;
+          } else {
+            btn.disabled = !state.alive || state.revoked;
+          }
+        }
+      }
+    };
+
+    const syncPendingErrorBanner = () => {
+      if (!dom.delegationsPending) return;
+      let banner = findFirstDescendantByClass(dom.delegationsPending, 'delegations-pending-status');
+      const msg = firstText(state.pendingAckError);
+      if (!msg) {
+        if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
         return;
       }
-      dom.handoffWrap.classList.remove('hidden');
-      const title = el('div', 'desk-handoff-title');
-      title.appendChild(el('span', '', `Pending delegation results (${visible.length})`));
-      dom.handoffWrap.appendChild(title);
-
-      const list = el('div', 'handoff-list');
-      for (const ref of visible) {
-        list.appendChild(buildHandoffResultRow(ref, true, false));
+      if (!banner) {
+        banner = el('div', 'delegations-pending-status err', msg);
+        banner.setAttribute('role', 'alert');
+        const list = findFirstDescendantByClass(dom.delegationsPending, 'delegations-pending-list');
+        if (
+          list &&
+          list.parentNode === dom.delegationsPending &&
+          typeof dom.delegationsPending.insertBefore === 'function'
+        ) {
+          dom.delegationsPending.insertBefore(banner, list);
+        } else {
+          dom.delegationsPending.appendChild(banner);
+        }
+      } else {
+        banner.textContent = msg;
       }
-      dom.handoffWrap.appendChild(list);
+    };
+
+    const computePendingSignature = (resolvedList) => {
+      if (!resolvedList || resolvedList.length === 0) return '';
+      const parts = [];
+      for (let i = 0; i < resolvedList.length; i += 1) {
+        const info = resolvedList[i];
+        const meta = info.bead ? taskLinkResolver?.getMeta?.(info.bead) || null : null;
+        const hasTaskLink = Boolean(
+          info.bead && taskLinksApi && typeof taskLinksApi.createTaskLinkElement === 'function',
+        );
+        parts.push(
+          JSON.stringify([
+            info.id,
+            info.kind,
+            info.badge.label,
+            info.badge.tone,
+            info.bead,
+            hasTaskLink ? 1 : 0,
+            meta?.title || '',
+            meta?.status || '',
+            info.title,
+            info.summary,
+            info.error,
+          ]),
+        );
+      }
+      return parts.join('\n');
+    };
+
+    const markDelegationListCardsAcked = (ids) => {
+      if (!ids || ids.length === 0) return;
+      const idSet = new Set(ids);
+      const syncCardNode = (card) => {
+        if (!card || typeof card.getAttribute !== 'function') return;
+        const cid = firstText(card.getAttribute('data-delegation-id'));
+        if (!cid || !idSet.has(cid)) return;
+        if (typeof card.removeAttribute === 'function') {
+          card.removeAttribute('data-delegation-needs-ack');
+          card.removeAttribute('data-filter-needs-ack');
+        }
+        const unackedTag = findFirstDescendantByClass(card, 'dlg-unacked-tag');
+        if (unackedTag && unackedTag.parentNode) {
+          unackedTag.parentNode.removeChild(unackedTag);
+        }
+      };
+      if (dom.delegationsList) {
+        for (const card of findDescendantsByAttr(dom.delegationsList, 'data-delegation-id')) {
+          syncCardNode(card);
+        }
+      }
+      const store = state.sectionStore.delegations;
+      if (store) {
+        if (Array.isArray(store.items)) {
+          for (const item of store.items) {
+            if (item && idSet.has(firstText(item.id))) item.needs_ack = false;
+          }
+        }
+        if (Array.isArray(store.normItems)) {
+          for (const norm of store.normItems) {
+            if (norm && idSet.has(firstText(norm.id))) norm.needsAck = false;
+          }
+        }
+        if (store.cardCache) {
+          for (const k of Object.keys(store.cardCache)) {
+            syncCardNode(store.cardCache[k]);
+          }
+        }
+      }
+    };
+
+    const renderPendingDelegations = () => {
+      const visible = getVisiblePendingRefs();
+      syncDelegationsPillHighlight(visible.length);
+      if (!dom.delegationsPending) return;
+
+      const existingList = findFirstDescendantByClass(
+        dom.delegationsPending,
+        'delegations-pending-list',
+      );
+      if (
+        existingList &&
+        typeof existingList.scrollTop === 'number' &&
+        Number.isFinite(existingList.scrollTop)
+      ) {
+        state.pendingListScrollTop = existingList.scrollTop;
+      }
+
+      if (visible.length === 0) {
+        state.pendingAckError = '';
+        if (Object.keys(state.optimisticAckedIds).length === 0) {
+          state.pendingListScrollTop = 0;
+        }
+        if (
+          state.renderedPendingSig === '' &&
+          dom.delegationsPending.classList.contains('hidden') &&
+          dom.delegationsPending.childNodes.length === 0
+        ) {
+          return;
+        }
+        clearChildren(dom.delegationsPending);
+        dom.delegationsPending.classList.add('hidden');
+        state.renderedPendingSig = '';
+        return;
+      }
+
+      const resolved = [];
+      for (let i = 0; i < visible.length; i += 1) {
+        resolved.push(resolveDelegationResult(visible[i]));
+      }
+      const nextSig = computePendingSignature(resolved);
+      if (
+        state.renderedPendingSig === nextSig &&
+        !dom.delegationsPending.classList.contains('hidden') &&
+        existingList
+      ) {
+        syncPendingButtonStates(visible.length);
+        syncPendingErrorBanner();
+        return;
+      }
+
+      const prevScrollTop = state.pendingListScrollTop || 0;
+
+      clearChildren(dom.delegationsPending);
+      dom.delegationsPending.classList.remove('hidden');
+
+      const head = el('div', 'delegations-pending-head');
+      const title = el('div', 'delegations-pending-title');
+      title.appendChild(el('span', '', 'Pending delegation results'));
+      const badge = el('span', 'tag warn delegations-pending-badge', String(visible.length));
+      badge.id = 'delegations-pending-count';
+      badge.setAttribute('data-pending-count', String(visible.length));
+      title.appendChild(badge);
+      head.appendChild(title);
+
+      const ackAllBtn = el('button', 'btn btn-xs delegations-ack-all-btn', 'Ack all');
+      ackAllBtn.type = 'button';
+      ackAllBtn.setAttribute('data-desk-ack-all', '1');
+      ackAllBtn.setAttribute('data-desk-ack-all-bound', '1');
+      ackAllBtn.setAttribute(
+        'aria-label',
+        `Acknowledge all ${visible.length} pending delegation results`,
+      );
+      ackAllBtn.disabled = !state.alive || state.revoked;
+      ackAllBtn.addEventListener('click', () => {
+        const ids = getVisiblePendingRefs().map((ref) => ref.id);
+        if (ids.length > 0) ackResultIds(ids, ackAllBtn);
+      });
+      head.appendChild(ackAllBtn);
+      dom.delegationsPending.appendChild(head);
+
+      const errMsg = firstText(state.pendingAckError);
+      if (errMsg) {
+        const errBanner = el('div', 'delegations-pending-status err', errMsg);
+        errBanner.setAttribute('role', 'alert');
+        dom.delegationsPending.appendChild(errBanner);
+      }
+
+      const list = el('div', 'handoff-list delegations-pending-list');
+      for (let i = 0; i < visible.length; i += 1) {
+        list.appendChild(
+          buildHandoffResultRow(visible[i], true, false, {
+            collapsible: true,
+            idPrefix: 'delegations-pending',
+            index: i,
+          }),
+        );
+      }
+      dom.delegationsPending.appendChild(list);
+      if (prevScrollTop > 0) {
+        list.scrollTop = prevScrollTop;
+      }
+      state.renderedPendingSig = nextSig;
     };
 
     const safeExternalURL = (raw) => {
@@ -3331,6 +3672,13 @@
         }
       }
 
+      if (dom.delegationsPending) {
+        for (const row of findDescendantsByAttr(dom.delegationsPending, 'data-handoff-id')) {
+          const id = firstText(row.getAttribute('data-handoff-id'));
+          if (id) bindHandoffRowExpand(row, id);
+        }
+      }
+
       for (const [secName, listEl] of [
         ['in-progress', dom.inProgressList],
         ['fleet', dom.fleetList],
@@ -3679,7 +4027,7 @@
         head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', st));
       }
       if (bead) head.appendChild(buildTaskBadgeNode(bead, 'tag mono'));
-      if (needsAck) head.appendChild(el('span', 'tag warn', 'unacked'));
+      if (needsAck) head.appendChild(el('span', 'tag warn dlg-unacked-tag', 'unacked'));
       if (askBead) {
         const rowActions = el('span', 'row-head-actions');
         rowActions.appendChild(buildAskButton(askBead));
@@ -3725,11 +4073,13 @@
       const parkedD = Number(counts?.parked_delegations) || 0;
       const recentD = Number(counts?.recent_delegations) || 0;
       const total = activeD + parkedD + recentD || list.length;
+      state.activeDelegationsCount = activeD;
       if (dom.delegationsCount) dom.delegationsCount.textContent = String(total);
       if (dom.delegationsHeadCount) dom.delegationsHeadCount.textContent = String(total);
-      if (dom.delegationsPill) dom.delegationsPill.classList.toggle('has', activeD > 0);
+      syncDelegationsPillHighlight();
 
       if (dom.delegationsSummary) {
+        dom.delegationsSummary.setAttribute('data-active-count', String(activeD));
         clearChildren(dom.delegationsSummary);
         if (total > 0) {
           dom.delegationsSummary.appendChild(el('span', 'tag med', `Active ${activeD}`));
@@ -4162,7 +4512,7 @@
             if (state.pendingOverflowReconcile && Array.isArray(state.lastLiveResults)) {
               state.pendingOverflowReconcile = false;
               applyOverflowReconcile(state.lastLiveResults);
-              renderHandoffStrip();
+              renderPendingDelegations();
             }
             return true;
           }
@@ -4176,7 +4526,7 @@
             if (shouldReconcile) {
               state.pendingOverflowReconcile = false;
               applyOverflowReconcile(state.lastLiveResults);
-              renderHandoffStrip();
+              renderPendingDelegations();
             }
             return true;
           }
@@ -4224,7 +4574,7 @@
           if (shouldReconcile) {
             applyOverflowReconcile(liveResults);
           }
-          renderHandoffStrip();
+          renderPendingDelegations();
           scrollFollow.onLayoutChange();
           return true;
         } catch {
@@ -4543,11 +4893,17 @@
           const ids = Array.isArray(ev.ack_ids) ? ev.ack_ids : [];
           for (const id of ids) {
             state.ackedIds[id] = true;
-            if (!fromSnapshot) state.liveAckedIds[id] = true;
+            if (!fromSnapshot) {
+              state.liveAckedIds[id] = true;
+              delete state.optimisticAckedIds[id];
+              delete state.expandedHandoffs[id];
+            }
           }
           if (!fromSnapshot && ids.length > 0) {
             state.handoffRefs = state.handoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
             state.ssrHandoffRefs = state.ssrHandoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
+            markDelegationListCardsAcked(ids);
+            clearDeskJSONCache();
           }
           state.items.push({
             type: 'notice',
@@ -4879,7 +5235,7 @@
     const renderAll = () => {
       syncControls();
       renderBanners();
-      renderHandoffStrip();
+      renderPendingDelegations();
       renderTimeline();
     };
 
@@ -5289,28 +5645,81 @@
     };
 
     const ackResultIds = async (ids, btn) => {
-      if (!ids?.length) return;
+      const targetIds = [];
+      const seen = Object.create(null);
+      for (const raw of ids || []) {
+        const id = firstText(raw);
+        if (!id || seen[id] || state.optimisticAckedIds[id] || state.liveAckedIds[id]) continue;
+        seen[id] = true;
+        targetIds.push(id);
+      }
+      if (targetIds.length === 0) return;
+
+      // Optimistically hide acked pending results immediately; roll back on error.
+      const reqStartSeq = ++state.ackEventSeq;
+      state.pendingAckError = '';
+      for (const id of targetIds) {
+        state.optimisticAckedIds[id] = true;
+      }
       if (btn) btn.disabled = true;
+      syncControls();
+      renderPendingDelegations();
+
       try {
-        const res = await postJSON('/desk/ack', { ids });
-        if (!res.ok) {
-          if (btn) btn.disabled = !state.alive || state.revoked;
-          setComposerNotice(res.body?.error || `Ack failed (HTTP ${res.status}).`, 'err');
+        const res = await postJSON('/desk/ack', { ids: targetIds });
+        if (res.status === 401) {
+          for (const id of targetIds) {
+            delete state.optimisticAckedIds[id];
+          }
+          state.revoked = true;
+          state.connection = 'revoked';
+          cancelStream();
+          const errMsg =
+            res.body?.error || 'Session locked (401) — reload to unlock with passkey.';
+          state.pendingAckError = errMsg;
+          state.pendingAckErrorSeq = ++state.ackEventSeq;
+          setComposerNotice(errMsg, 'err');
+          renderAll();
           return;
         }
-        for (const id of ids) {
+        if (!res.ok) {
+          for (const id of targetIds) {
+            delete state.optimisticAckedIds[id];
+          }
+          const errMsg = res.body?.error || `Ack failed (HTTP ${res.status}).`;
+          state.pendingAckError = errMsg;
+          state.pendingAckErrorSeq = ++state.ackEventSeq;
+          syncControls();
+          renderPendingDelegations();
+          setComposerNotice(errMsg, 'err');
+          return;
+        }
+        if (state.pendingAckErrorSeq < reqStartSeq) {
+          state.pendingAckError = '';
+        }
+        for (const id of targetIds) {
+          delete state.optimisticAckedIds[id];
+          delete state.expandedHandoffs[id];
           state.ackedIds[id] = true;
           state.liveAckedIds[id] = true;
         }
         clearDeskJSONCache();
         state.handoffRefs = state.handoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
         state.ssrHandoffRefs = state.ssrHandoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
+        markDelegationListCardsAcked(targetIds);
         syncControls();
-        renderHandoffStrip();
+        renderPendingDelegations();
         renderTimeline();
       } catch {
-        if (btn) btn.disabled = !state.alive || state.revoked;
-        setComposerNotice('Network error acknowledging result.', 'err');
+        for (const id of targetIds) {
+          delete state.optimisticAckedIds[id];
+        }
+        const errMsg = 'Network error acknowledging result.';
+        state.pendingAckError = errMsg;
+        state.pendingAckErrorSeq = ++state.ackEventSeq;
+        syncControls();
+        renderPendingDelegations();
+        setComposerNotice(errMsg, 'err');
       }
     };
 
@@ -5442,6 +5851,22 @@
         const id = btn.getAttribute('data-desk-ack');
         if (id) ackResultIds([id], btn);
       });
+    }
+    const bindAckAllBtn = (btn) => {
+      if (!btn || btn.getAttribute('data-desk-ack-all-bound') === '1') return;
+      btn.setAttribute('data-desk-ack-all-bound', '1');
+      btn.addEventListener('click', () => {
+        const ids = getVisiblePendingRefs().map((ref) => ref.id);
+        if (ids.length > 0) ackResultIds(ids, btn);
+      });
+    };
+    for (const btn of document.querySelectorAll('[data-desk-ack-all]')) {
+      bindAckAllBtn(btn);
+    }
+    if (dom.delegationsPending) {
+      for (const btn of findDescendantsByAttr(dom.delegationsPending, 'data-desk-ack-all')) {
+        bindAckAllBtn(btn);
+      }
     }
 
     const applyComposerBuffer = (nextValue, selStart, selEnd, changed) => {

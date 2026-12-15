@@ -3118,7 +3118,7 @@ var tapInboxSidebarTmpl = template.Must(template.New("inbox-sidebar").Funcs(tapI
       <div class="qm-sidebar-group-label">Fleet &amp; Work</div>
       <a id="qm-in-progress-pill" class="pill qm-nav-item{{if gt .FleetCounts.InProgress 0}} has{{end}}" href="#in-progress" data-nav-section="in-progress"><span class="qm-nav-label">In Progress</span><span id="qm-in-progress-count" class="n">{{.FleetCounts.InProgress}}</span></a>
       <a id="qm-stale-pill" class="pill qm-nav-item{{if gt .FleetCounts.StaleTriage 0}} has-warn{{end}}" href="#stale-triage" data-nav-section="stale-triage"><span class="qm-nav-label">Stale / Triage</span><span id="qm-stale-count" class="n">{{.FleetCounts.StaleTriage}}</span></a>
-      <a id="qm-delegations-pill" class="pill qm-nav-item{{if gt .FleetCounts.ActiveDelegations 0}} has{{end}}" href="#delegations" data-nav-section="delegations"><span class="qm-nav-label">Delegations</span><span id="qm-delegations-count" class="n">{{totalDelegations .FleetCounts}}</span></a>
+      <a id="qm-delegations-pill" class="pill qm-nav-item{{if or (gt .FleetCounts.ActiveDelegations 0) (gt (len .HandoffResults) 0)}} has{{end}}" href="#delegations" data-nav-section="delegations"><span class="qm-nav-label">Delegations</span><span id="qm-delegations-count" class="n">{{totalDelegations .FleetCounts}}</span></a>
       <a id="qm-fleet-pill" class="pill qm-nav-item{{if gt .FleetCounts.Working 0}} has{{end}}" href="#fleet" data-nav-section="fleet"><span class="qm-nav-label">Fleet</span><span id="qm-fleet-count" class="n">{{.FleetCounts.TotalThreads}}</span></a>
     </div>
   </nav>
@@ -3150,7 +3150,6 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
         <span>Render-only stream &amp; chat input · Decision cards require explicit card confirmation</span>
       </div>
       <div id="desk-banners" class="desk-banners">{{if or (not .Desk) (not .Desk.Alive)}}<div class="desk-banner offline"><div class="desk-banner-title"><span>Background desk daemon is offline (opt-in)</span></div><div class="desk-banner-body">Needs You decision cards and Delegations &amp; Fleet remain fully active. Start the opt-in daemon with <code>quartermaster desk daemon start</code> to enable live streaming chat. Any unsent draft stays saved locally in this browser.</div></div>{{end}}</div>
-      <div id="desk-handoff-strip" class="desk-handoff{{if eq (len .HandoffResults) 0}} hidden{{end}}">{{if gt (len .HandoffResults) 0}}<div class="desk-handoff-title"><span>Pending delegation results ({{len .HandoffResults}})</span></div><div class="handoff-list">{{range .HandoffResults}}<div class="handoff-row" data-handoff-id="{{.ID}}" data-handoff-kind="{{.Kind}}" data-handoff-state="{{.State}}"{{if .Bead}} data-handoff-bead="{{.Bead}}"{{end}}><div class="handoff-body"><div class="handoff-meta"><span class="tag{{if .Tone}} {{.Tone}}{{end}}">{{.State}}</span>{{if .Bead}}<span class="tag mono">{{.Bead}}</span>{{end}}<span class="handoff-id mono">{{.ID}}</span></div>{{if .Title}}<div class="handoff-title">{{.Title}}</div>{{end}}{{if .Summary}}<div class="handoff-summary">{{.Summary}}</div>{{end}}{{if .Error}}<div class="handoff-summary handoff-error err">{{.Error}}</div>{{end}}</div><button type="button" class="btn btn-sm" data-desk-ack="{{.ID}}"{{if or (not $.Desk) (not $.Desk.Alive)}} disabled{{end}}>Ack</button></div>{{end}}</div>{{end}}</div>
       <div class="desk-timeline-wrap">
         <div id="desk-timeline" class="desk-timeline" role="log" aria-live="polite" aria-relevant="additions text">
           <div class="desk-empty">{{if and .Desk .Desk.Alive}}Connecting to desk stream…{{else}}No desk chat history yet.{{end}}</div>
@@ -3483,13 +3482,14 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       <div class="sec-head">
         <h2>Delegations (<span id="delegations-head-count">{{totalDelegations .FleetCounts}}</span>)</h2>
       </div>
-      <div id="delegations-summary" class="fleet-summary{{if eq (totalDelegations .FleetCounts) 0}} hidden{{end}}">
+      <div id="delegations-summary" class="fleet-summary{{if eq (totalDelegations .FleetCounts) 0}} hidden{{end}}" data-active-count="{{.FleetCounts.ActiveDelegations}}">
         {{if gt (totalDelegations .FleetCounts) 0}}
         <span class="tag med">Active {{.FleetCounts.ActiveDelegations}}</span>
         <span class="tag warn">Parked {{.FleetCounts.ParkedDelegations}}</span>
         <span class="tag">Recent {{.FleetCounts.RecentDelegations}}</span>
         {{end}}
       </div>
+      <div id="delegations-pending" class="delegations-pending{{if eq (len .HandoffResults) 0}} hidden{{end}}" role="region" aria-label="Pending delegation results">{{if gt (len .HandoffResults) 0}}<div class="delegations-pending-head"><div class="delegations-pending-title"><span>Pending delegation results</span><span id="delegations-pending-count" class="tag warn delegations-pending-badge" data-pending-count="{{len .HandoffResults}}">{{len .HandoffResults}}</span></div><button type="button" class="btn btn-xs delegations-ack-all-btn" data-desk-ack-all="1" aria-label="Acknowledge all {{len .HandoffResults}} pending delegation results"{{if or (not $.Desk) (not $.Desk.Alive)}} disabled{{end}}>Ack all</button></div><div class="handoff-list delegations-pending-list">{{range $i, $r := .HandoffResults}}<div class="handoff-row" data-handoff-id="{{$r.ID}}" data-handoff-kind="{{$r.Kind}}" data-handoff-state="{{$r.State}}"{{if $r.Bead}} data-handoff-bead="{{$r.Bead}}"{{end}}><div class="handoff-body"><div class="handoff-meta"><span class="tag{{if $r.Tone}} {{$r.Tone}}{{end}}">{{$r.State}}</span>{{if $r.Bead}}{{if taskPath $r.Bead}}<a class="tag mono task-id-link" href="{{taskPath $r.Bead}}" data-task-link="{{$r.Bead}}">{{$r.Bead}}</a>{{else}}<span class="tag mono">{{$r.Bead}}</span>{{end}}{{end}}<span class="handoff-id mono">{{$r.ID}}</span></div>{{if $r.Title}}<div class="handoff-title">{{$r.Title}}</div>{{end}}{{if or $r.Summary $r.Error}}<div class="handoff-summary-wrap"><div id="delegations-pending-summary-{{$i}}" class="handoff-summary-body">{{if $r.Summary}}<div class="handoff-summary handoff-summary-clamped">{{$r.Summary}}</div>{{end}}{{if $r.Error}}<div class="handoff-summary handoff-error err handoff-summary-clamped">{{$r.Error}}</div>{{end}}</div><button type="button" class="handoff-expand-btn" data-handoff-expand="{{$r.ID}}" aria-expanded="false" aria-controls="delegations-pending-summary-{{$i}}" aria-label="Expand summary for {{$r.ID}}">Show more</button></div>{{end}}</div><button type="button" class="btn btn-sm handoff-ack-btn" data-desk-ack="{{$r.ID}}" aria-label="Acknowledge {{$r.ID}}"{{if or (not $.Desk) (not $.Desk.Alive)}} disabled{{end}}>Ack</button></div>{{end}}</div>{{end}}</div>
       <div id="delegations-filter" class="sec-filter-host" data-filter-section="delegations"></div>
       <div id="delegations-list" data-total-count="{{len .Delegations}}">
       {{if eq (len .Delegations) 0}}
@@ -3502,7 +3502,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
           <span class="bead">{{.ID}}</span>
           <span class="tag {{delegationTone .State .Canceled}}">{{if .Canceled}}canceled{{else}}{{.State}}{{end}}</span>
           {{if .Bead}}{{if taskPath .Bead}}<a class="tag mono task-id-link" href="{{taskPath .Bead}}" data-task-link="{{.Bead}}">{{.Bead}}</a>{{else}}<span class="tag mono">{{.Bead}}</span>{{end}}{{end}}
-          {{if .NeedsAck}}<span class="tag warn">unacked</span>{{end}}
+          {{if .NeedsAck}}<span class="tag warn dlg-unacked-tag">unacked</span>{{end}}
           {{if $askBead}}
           <span class="row-head-actions">
             <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{$askBead}}" aria-label="Ask desk about {{$askBead}}">Ask</button>

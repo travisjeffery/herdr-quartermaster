@@ -608,7 +608,6 @@ const bootFullDesk = async (opts = {}) => {
   panel.appendChild(mk('span', 'desk-status-tag'));
   panel.appendChild(mk('span', 'desk-session-tag'));
   panel.appendChild(mk('div', 'desk-banners'));
-  panel.appendChild(mk('div', 'desk-handoff-strip'));
   panel.appendChild(mk('div', 'desk-timeline', 'desk-timeline'));
   panel.appendChild(mk('button', 'desk-jump-latest', 'btn btn-sm hidden'));
   const form = mk('form', 'desk-composer', 'desk-composer');
@@ -701,6 +700,7 @@ const bootFullDesk = async (opts = {}) => {
   // #delegations section
   const dlgSec = mk('section', 'delegations');
   const dlgSummary = mk('div', 'delegations-summary', 'fleet-summary');
+  const dlgPending = mk('div', 'delegations-pending', 'delegations-pending hidden');
   const dlgFilter = mk('div', 'delegations-filter', 'sec-filter-host');
   dlgFilter.setAttribute('data-filter-section', 'delegations');
   const dlgList = mk('div', 'delegations-list');
@@ -726,6 +726,7 @@ const bootFullDesk = async (opts = {}) => {
   addDlgRow({ id: 'dlg-a1', state: 'running', bead: 'api-10', repo: 'api', goal: 'Ship API cache' });
   addDlgRow({ id: 'dlg-a2', state: 'blocked', bead: '', repo: '', goal: 'General triage without bead' });
   dlgSec.appendChild(dlgSummary);
+  dlgSec.appendChild(dlgPending);
   dlgSec.appendChild(dlgFilter);
   dlgSec.appendChild(dlgList);
   shell.appendChild(dlgSec);

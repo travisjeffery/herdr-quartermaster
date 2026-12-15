@@ -423,7 +423,6 @@ const bootDesk = async (opts = {}) => {
   mk('span', 'desk-status-tag');
   mk('span', 'desk-session-tag');
   const banners = mk('div', 'desk-banners');
-  const handoffWrap = mk('div', 'desk-handoff-strip');
   const timeline = mk('div', 'desk-timeline', 'desk-timeline');
   if (typeof opts.initialScrollHeight === 'number') timeline.scrollHeight = opts.initialScrollHeight;
   if (typeof opts.initialClientHeight === 'number') timeline.clientHeight = opts.initialClientHeight;
@@ -440,7 +439,6 @@ const bootDesk = async (opts = {}) => {
   form.appendChild(sendBtn);
   form.appendChild(composerStatus);
   panel.appendChild(banners);
-  panel.appendChild(handoffWrap);
   panel.appendChild(timeline);
   panel.appendChild(jumpBtn);
   panel.appendChild(form);

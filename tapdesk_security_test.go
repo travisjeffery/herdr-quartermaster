@@ -986,7 +986,7 @@ func TestTapDeskSecurityHandoffStripXSSAndNoInlineAttributes(t *testing.T) {
 	xssSummary := `<img src=x onerror=alert('handoff-summary')>`
 	xssError := `<iframe src="javascript:alert('handoff-err')"></iframe>`
 
-	// Seed a decision_needed event that must be excluded from #desk-handoff-strip,
+	// Seed a decision_needed event that must be excluded from #delegations-pending,
 	// plus an unacknowledged delegation_failed event carrying XSS payloads.
 	if _, err := writeDeskEvent(DeskEvent{
 		Kind:       DeskDecisionNeeded,
@@ -1059,34 +1059,38 @@ func TestTapDeskSecurityHandoffStripXSSAndNoInlineAttributes(t *testing.T) {
 		}
 	}
 
-	strip := parseDeskHandoffStripNode(t, body)
-	if strip.hasClass("hidden") {
-		t.Fatal("expected #desk-handoff-strip visible for unacked delegation_failed result")
+	pending := parseDelegationsPendingNode(t, body)
+	if pending.hasClass("hidden") {
+		t.Fatal("expected #delegations-pending visible for unacked delegation_failed result")
 	}
-	rows := strip.findByClass("handoff-row")
+	rows := pending.findByClass("handoff-row")
 	if len(rows) != 1 || rows[0].Attrs["data-handoff-id"] != dlg.ID {
 		t.Fatalf("expected exactly 1 row for %s, got %d", dlg.ID, len(rows))
 	}
-	strip.walkAll(func(n *parsedHTMLNode) {
+	pending.walkAll(func(n *parsedHTMLNode) {
 		switch n.Tag {
 		case "div", "span", "button":
+		case "a":
+			if !strings.HasPrefix(n.Attrs["href"], "/desk/tasks/") {
+				t.Errorf("unexpected link href %q inside #delegations-pending", n.Attrs["href"])
+			}
 		default:
-			t.Errorf("unexpected HTML element <%s> inside #desk-handoff-strip", n.Tag)
+			t.Errorf("unexpected HTML element <%s> inside #delegations-pending", n.Tag)
 		}
 		for attr := range n.Attrs {
 			if strings.HasPrefix(attr, "on") || attr == "style" {
-				t.Errorf("forbidden inline attribute %q on <%s> inside #desk-handoff-strip", attr, n.Tag)
+				t.Errorf("forbidden inline attribute %q on <%s> inside #delegations-pending", attr, n.Tag)
 			}
 		}
 	})
-	stripText := strip.fullText()
+	pendingText := pending.fullText()
 	for _, wantText := range []string{xssGoal, xssSummary, xssError} {
-		if !strings.Contains(stripText, wantText) {
-			t.Errorf("#desk-handoff-strip missing safely decoded text %q", wantText)
+		if !strings.Contains(pendingText, wantText) {
+			t.Errorf("#delegations-pending missing safely decoded text %q", wantText)
 		}
 	}
-	if strings.Contains(stripText, "decision_needed") || strings.Contains(stripText, "task-dec-xss") {
-		t.Errorf("#desk-handoff-strip leaked decision_needed event: %q", stripText)
+	if strings.Contains(pendingText, "decision_needed") || strings.Contains(pendingText, "task-dec-xss") {
+		t.Errorf("#delegations-pending leaked decision_needed event: %q", pendingText)
 	}
 }
 

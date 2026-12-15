@@ -520,9 +520,9 @@ func buildInboxHandoffResult(e DeskEventItem, d *inboxDelegation) inboxHandoffRe
 }
 
 // collectInboxHandoffResults projects ONLY actionable unacknowledged
-// delegation results (delegation_done / delegation_failed) for the /inbox
-// handoff strip, excluding raw decision_needed events that already appear in
-// Needs You cards.
+// delegation results (delegation_done / delegation_failed) for the /desk
+// #delegations pending results block, excluding raw decision_needed events
+// that already appear in Needs You cards.
 func collectInboxHandoffResults(deskEvs []DeskEventItem, dlgs []inboxDelegation) []inboxHandoffResult {
 	if len(deskEvs) == 0 {
 		return nil

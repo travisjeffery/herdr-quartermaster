@@ -298,7 +298,6 @@ const bootDesk = async (opts = {}) => {
   const statusTag = mk('span', 'desk-status-tag');
   const sessionTag = mk('span', 'desk-session-tag');
   const banners = mk('div', 'desk-banners');
-  const handoffWrap = mk('div', 'desk-handoff-strip');
   const timeline = mk('div', 'desk-timeline', 'desk-timeline');
   const jumpBtn = mk('button', 'desk-jump-latest', 'btn btn-sm btn-primary jump-latest hidden');
   const form = mk('form', 'desk-composer', 'desk-composer');
@@ -313,7 +312,6 @@ const bootDesk = async (opts = {}) => {
   form.appendChild(sendBtn);
   form.appendChild(composerStatus);
   panel.appendChild(banners);
-  panel.appendChild(handoffWrap);
   panel.appendChild(timeline);
   panel.appendChild(jumpBtn);
   panel.appendChild(form);
