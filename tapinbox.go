@@ -3502,7 +3502,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
           <span class="bead">{{.ID}}</span>
           <span class="tag {{delegationTone .State .Canceled}}">{{if .Canceled}}canceled{{else}}{{.State}}{{end}}</span>
           {{if .Bead}}{{if taskPath .Bead}}<a class="tag mono task-id-link" href="{{taskPath .Bead}}" data-task-link="{{.Bead}}">{{.Bead}}</a>{{else}}<span class="tag mono">{{.Bead}}</span>{{end}}{{end}}
-          {{if .NeedsAck}}<span class="tag warn">unacked</span>{{end}}
+          {{if .NeedsAck}}<span class="tag warn dlg-unacked-tag">unacked</span>{{end}}
           {{if $askBead}}
           <span class="row-head-actions">
             <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{$askBead}}" aria-label="Ask desk about {{$askBead}}">Ask</button>

@@ -135,7 +135,8 @@ class MockEl {
     delete this.attrs[k];
   }
   addEventListener(ev, fn) {
-    (this.listeners[ev] ||= []).push(fn);
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
   }
   dispatch(ev, obj = {}) {
     const event = {
@@ -647,6 +648,10 @@ test('optimistic hide on per-result Ack and Ack all hides immediately and rolls 
   assert.equal(sidebarBtn2.textContent, 'Acked', 'succeeded ack keeps sidebar button Acked');
   assert.equal(sidebarBtn2.disabled, true);
   assert.ok(env.statusText.textContent.includes('temporary daemon write failure'));
+  const inlineErr = findByClass(env.dlgPending, 'delegations-pending-status');
+  assert.equal(inlineErr.length, 1, 'inline ack error notice rendered inside #delegations-pending');
+  assert.equal(inlineErr[0].getAttribute('role'), 'alert');
+  assert.ok(inlineErr[0].textContent.includes('temporary daemon write failure'));
   env.close();
 });
 
@@ -918,5 +923,210 @@ test('#delegations-pending integrates cleanly with #delegations search/filter ba
   assert.equal(findByAttr(env.dlgList, 'data-delegation-id').length, 40);
   findByAttr(env.dlgList, 'data-window-expand', 'delegations')[0].dispatch('click');
   assert.equal(findByAttr(env.dlgList, 'data-delegation-id').length, 55);
+  env.close();
+});
+
+test('live SSE chat streaming does not tear down #delegations-pending, preserves scrollTop across chat tokens and lower-item acks, and syncs #delegations-list unacked state', async () => {
+  const pendingRefs = [];
+  const listDelegations = [];
+  for (let i = 1; i <= 8; i += 1) {
+    const id = `dlg-scroll-${i}`;
+    pendingRefs.push({
+      kind: 'delegation_done',
+      id,
+      subject: `work-${i}`,
+      title: `Delegation result ${i}`,
+      summary: `Detailed result summary line for item ${i}\nExtra detail line`,
+    });
+    listDelegations.push({
+      id,
+      state: 'done',
+      bead: `work-${i}`,
+      goal: `Delegation result ${i}`,
+      summary: `Detailed result summary line for item ${i}`,
+      needs_ack: true,
+      updated_at: '2026-12-15T10:00:00Z',
+    });
+  }
+
+  let resolveLowerAck;
+  let failNextAck = false;
+  const env = bootEnv({
+    snapshot: {
+      stream_id: 'dstream-stream-scroll',
+      base_seq: 1,
+      last_seq: 1,
+      cursor: 'dstream-stream-scroll:1',
+      status: { alive: true, phase: 'idle', busy: false, session_id: 'ses-scroll' },
+      events: [],
+      inputs: [],
+      uncertain_inputs: [],
+      handoff_refs: pendingRefs,
+      handoff_overflow: 0,
+    },
+    inboxJSON: {
+      version: 1,
+      fleet_counts: { active_delegations: 0, parked_delegations: 0, recent_delegations: 8 },
+      delegations: listDelegations,
+      handoff_results: pendingRefs.map((r) => ({
+        id: r.id,
+        kind: r.kind,
+        state: 'done',
+        bead: r.subject,
+        title: r.title,
+        summary: r.summary,
+      })),
+    },
+    seedDOM: ({ dlgList, MockEl }) => {
+      for (const d of listDelegations) {
+        const card = new MockEl('article', '', 'fleet-row');
+        card.setAttribute('data-delegation-id', d.id);
+        card.setAttribute('data-delegation-state', 'done');
+        card.setAttribute('data-delegation-bead', d.bead);
+        card.setAttribute('data-delegation-needs-ack', '1');
+        card.setAttribute('data-filter-item', '1');
+        card.setAttribute('data-filter-id', d.id);
+        card.setAttribute('data-filter-title', d.goal);
+        card.setAttribute('data-filter-status', 'done');
+        card.setAttribute('data-filter-needs-ack', '1');
+        const head = new MockEl('div', '', 'fleet-row-head');
+        const tag = new MockEl('span', '', 'tag warn dlg-unacked-tag');
+        tag.textContent = 'unacked';
+        head.appendChild(tag);
+        card.appendChild(head);
+        const btn = new MockEl('button', '', 'btn btn-sm');
+        btn.setAttribute('data-desk-ack', d.id);
+        btn.textContent = 'Ack result';
+        card.appendChild(btn);
+        dlgList.appendChild(card);
+      }
+    },
+    ackHandler: (parsed) => {
+      if (failNextAck) {
+        failNextAck = false;
+        return Promise.resolve({
+          status: 500,
+          ok: false,
+          async text() {
+            return JSON.stringify({ error: 'transient ack error' });
+          },
+        });
+      }
+      if (parsed.ids.length === 1 && parsed.ids[0] === 'dlg-scroll-6') {
+        return new Promise((res) => {
+          resolveLowerAck = res;
+        });
+      }
+      return Promise.resolve({
+        status: 200,
+        ok: true,
+        async text() {
+          return JSON.stringify({ ok: true, acks: parsed.ids.map((id) => ({ id })) });
+        },
+      });
+    },
+  });
+
+  await flush();
+
+  const initialList = findByClass(env.dlgPending, 'delegations-pending-list')[0];
+  assert.ok(initialList, 'pending list rendered');
+  const initialRows = findByClass(env.dlgPending, 'handoff-row');
+  assert.equal(initialRows.length, 8);
+  const row6Before = initialRows[5];
+  const ack6BtnBefore = findByAttr(row6Before, 'data-desk-ack', 'dlg-scroll-6')[0];
+  const expand5BtnBefore = findByAttr(initialRows[4], 'data-handoff-expand', 'dlg-scroll-5')[0];
+
+  // Simulate user scrolling down to lower items and expanding item #5.
+  initialList.scrollTop = 240;
+  expand5BtnBefore.dispatch('click');
+  assert.equal(initialRows[4].classList.contains('expanded'), true);
+
+  // Stream a multi-token Desk Chat reply over SSE (turn_start -> deltas -> assistant_message -> turn_end).
+  env.liveStream.push(': connected\n\n');
+  env.liveStream.push(
+    sseFrame({
+      seq: 2,
+      stream_id: 'dstream-stream-scroll',
+      kind: 'turn_start',
+      turn_id: 'turn-1',
+      input_id: 'inp-1',
+    }),
+  );
+  for (let tok = 0; tok < 6; tok += 1) {
+    env.liveStream.push(
+      sseFrame({
+        seq: 3 + tok,
+        stream_id: 'dstream-stream-scroll',
+        kind: 'assistant_text_delta',
+        turn_id: 'turn-1',
+        delta: `token-${tok} `,
+      }),
+    );
+  }
+  env.liveStream.push(
+    sseFrame({
+      seq: 9,
+      stream_id: 'dstream-stream-scroll',
+      kind: 'assistant_message',
+      turn_id: 'turn-1',
+      text: 'token-0 token-1 token-2 token-3 token-4 token-5 ',
+    }),
+  );
+  env.liveStream.push(
+    sseFrame({
+      seq: 10,
+      stream_id: 'dstream-stream-scroll',
+      kind: 'turn_end',
+      turn_id: 'turn-1',
+      input_id: 'inp-1',
+    }),
+  );
+  await flush();
+
+  // Exact DOM node identity and scrollTop MUST be preserved across every streaming chat frame!
+  const listAfterStream = findByClass(env.dlgPending, 'delegations-pending-list')[0];
+  assert.equal(listAfterStream, initialList, 'streaming chat tokens must not tear down .delegations-pending-list');
+  assert.equal(listAfterStream.scrollTop, 240, 'streaming chat tokens must not reset .delegations-pending-list.scrollTop');
+  assert.equal(findByClass(env.dlgPending, 'handoff-row')[5], row6Before, 'row node identity preserved across chat streaming');
+  assert.equal(findByAttr(row6Before, 'data-desk-ack', 'dlg-scroll-6')[0], ack6BtnBefore, 'Ack button node identity preserved across chat streaming');
+  assert.equal(findByClass(env.dlgPending, 'handoff-row')[4].classList.contains('expanded'), true, 'expanded row preserved across chat streaming');
+
+  // Acking lower item #6 preserves scrollTop on optimistic hide AND avoids redundant teardown on server confirmation.
+  ack6BtnBefore.dispatch('click');
+  const listAfterOptimistic = findByClass(env.dlgPending, 'delegations-pending-list')[0];
+  assert.equal(findByClass(env.dlgPending, 'handoff-row').length, 7);
+  assert.equal(listAfterOptimistic.scrollTop, 240, 'acking lower item must preserve scrollTop');
+
+  resolveLowerAck({
+    status: 200,
+    ok: true,
+    async text() {
+      return JSON.stringify({ ok: true, acks: [{ id: 'dlg-scroll-6' }] });
+    },
+  });
+  await flush();
+
+  const listAfterConfirm = findByClass(env.dlgPending, 'delegations-pending-list')[0];
+  assert.equal(listAfterConfirm, listAfterOptimistic, 'confirming optimistic ack skips redundant DOM teardown');
+  assert.equal(listAfterConfirm.scrollTop, 240, 'scrollTop preserved after ack confirmation');
+
+  // Matching #delegations-list card immediately clears unacked tag & data-filter-needs-ack without waiting for /desk.json.
+  const card6 = findByAttr(env.dlgList, 'data-delegation-id', 'dlg-scroll-6')[0];
+  assert.equal(card6.getAttribute('data-delegation-needs-ack'), null, 'card data-delegation-needs-ack cleared');
+  assert.equal(card6.getAttribute('data-filter-needs-ack'), null, 'card data-filter-needs-ack cleared');
+  assert.equal(findByClass(card6, 'dlg-unacked-tag').length, 0, 'card unacked tag removed');
+
+  // Failed Ack all rolls back AND preserves scrollTop + shows inline error banner inside #delegations-pending.
+  failNextAck = true;
+  findByAttr(env.dlgPending, 'data-desk-ack-all')[0].dispatch('click');
+  assert.equal(env.dlgPending.classList.contains('hidden'), true, 'Ack all optimistically hides block');
+  await flush();
+  assert.equal(env.dlgPending.classList.contains('hidden'), false, 'failed Ack all restores block');
+  const listAfterRollback = findByClass(env.dlgPending, 'delegations-pending-list')[0];
+  assert.equal(listAfterRollback.scrollTop, 240, 'failed Ack all rollback preserves scrollTop');
+  const errBanner = findByClass(env.dlgPending, 'delegations-pending-status');
+  assert.equal(errBanner.length, 1);
+  assert.ok(errBanner[0].textContent.includes('transient ack error'));
   env.close();
 });

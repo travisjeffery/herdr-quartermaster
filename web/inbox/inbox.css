@@ -380,6 +380,13 @@ section[id],details[id]{scroll-margin-top:calc(var(--header-h) + 14px)}
 }
 .delegations-pending-badge{font-variant-numeric:tabular-nums}
 .delegations-ack-all-btn{flex:none}
+.delegations-pending-status{
+  font-size:.76rem;color:var(--muted);padding:5px 8px;border-radius:7px;
+  border:1px solid var(--border);background:var(--surface);
+}
+.delegations-pending-status.err{
+  background:var(--crit-bg);border-color:var(--crit);color:var(--crit);font-weight:600;
+}
 .delegations-pending-list{
   max-height:min(360px,42vh);
   overflow-y:auto;

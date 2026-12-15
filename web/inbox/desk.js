@@ -1671,6 +1671,11 @@
       liveAckedIds: Object.create(null),
       optimisticAckedIds: Object.create(null),
       expandedHandoffs: Object.create(null),
+      renderedPendingSig: null,
+      pendingAckError: '',
+      pendingAckErrorSeq: 0,
+      ackEventSeq: 0,
+      pendingListScrollTop: 0,
       openThinking: Object.create(null),
       expandedRows:
         filtersApi && typeof filtersApi.loadExpandedRows === 'function'
@@ -1906,18 +1911,7 @@
           btn.disabled = !state.alive || state.revoked;
         }
       }
-      const pendingVisibleCount = getVisiblePendingRefs().length;
-      const seenAckAll = new Set();
-      for (const btn of document.querySelectorAll('[data-desk-ack-all]')) {
-        seenAckAll.add(btn);
-        btn.disabled = !state.alive || state.revoked || pendingVisibleCount === 0;
-      }
-      if (dom.delegationsPending) {
-        for (const btn of findDescendantsByAttr(dom.delegationsPending, 'data-desk-ack-all')) {
-          if (seenAckAll.has(btn)) continue;
-          btn.disabled = !state.alive || state.revoked || pendingVisibleCount === 0;
-        }
-      }
+      syncPendingButtonStates(getVisiblePendingRefs().length);
       updateDraftMeta();
     };
 
@@ -2342,15 +2336,183 @@
       return row;
     };
 
+    const syncPendingButtonStates = (pendingVisibleCount) => {
+      const count =
+        typeof pendingVisibleCount === 'number'
+          ? pendingVisibleCount
+          : getVisiblePendingRefs().length;
+      const seenAckAll = new Set();
+      for (const btn of document.querySelectorAll('[data-desk-ack-all]')) {
+        seenAckAll.add(btn);
+        btn.disabled = !state.alive || state.revoked || count === 0;
+      }
+      if (dom.delegationsPending) {
+        for (const btn of findDescendantsByAttr(dom.delegationsPending, 'data-desk-ack-all')) {
+          if (seenAckAll.has(btn)) continue;
+          btn.disabled = !state.alive || state.revoked || count === 0;
+        }
+        for (const btn of findDescendantsByAttr(dom.delegationsPending, 'data-desk-ack')) {
+          const id = btn.getAttribute('data-desk-ack');
+          if (
+            id &&
+            (state.ackedIds[id] || state.liveAckedIds[id] || state.optimisticAckedIds[id])
+          ) {
+            btn.disabled = true;
+          } else {
+            btn.disabled = !state.alive || state.revoked;
+          }
+        }
+      }
+    };
+
+    const syncPendingErrorBanner = () => {
+      if (!dom.delegationsPending) return;
+      let banner = findFirstDescendantByClass(dom.delegationsPending, 'delegations-pending-status');
+      const msg = firstText(state.pendingAckError);
+      if (!msg) {
+        if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
+        return;
+      }
+      if (!banner) {
+        banner = el('div', 'delegations-pending-status err', msg);
+        banner.setAttribute('role', 'alert');
+        const list = findFirstDescendantByClass(dom.delegationsPending, 'delegations-pending-list');
+        if (
+          list &&
+          list.parentNode === dom.delegationsPending &&
+          typeof dom.delegationsPending.insertBefore === 'function'
+        ) {
+          dom.delegationsPending.insertBefore(banner, list);
+        } else {
+          dom.delegationsPending.appendChild(banner);
+        }
+      } else {
+        banner.textContent = msg;
+      }
+    };
+
+    const computePendingSignature = (resolvedList) => {
+      if (!resolvedList || resolvedList.length === 0) return '';
+      const parts = [];
+      for (let i = 0; i < resolvedList.length; i += 1) {
+        const info = resolvedList[i];
+        const meta = info.bead ? taskLinkResolver?.getMeta?.(info.bead) || null : null;
+        const hasTaskLink = Boolean(
+          info.bead && taskLinksApi && typeof taskLinksApi.createTaskLinkElement === 'function',
+        );
+        parts.push(
+          JSON.stringify([
+            info.id,
+            info.kind,
+            info.badge.label,
+            info.badge.tone,
+            info.bead,
+            hasTaskLink ? 1 : 0,
+            meta?.title || '',
+            meta?.status || '',
+            info.title,
+            info.summary,
+            info.error,
+          ]),
+        );
+      }
+      return parts.join('\n');
+    };
+
+    const markDelegationListCardsAcked = (ids) => {
+      if (!ids || ids.length === 0) return;
+      const idSet = new Set(ids);
+      const syncCardNode = (card) => {
+        if (!card || typeof card.getAttribute !== 'function') return;
+        const cid = firstText(card.getAttribute('data-delegation-id'));
+        if (!cid || !idSet.has(cid)) return;
+        if (typeof card.removeAttribute === 'function') {
+          card.removeAttribute('data-delegation-needs-ack');
+          card.removeAttribute('data-filter-needs-ack');
+        }
+        const unackedTag = findFirstDescendantByClass(card, 'dlg-unacked-tag');
+        if (unackedTag && unackedTag.parentNode) {
+          unackedTag.parentNode.removeChild(unackedTag);
+        }
+      };
+      if (dom.delegationsList) {
+        for (const card of findDescendantsByAttr(dom.delegationsList, 'data-delegation-id')) {
+          syncCardNode(card);
+        }
+      }
+      const store = state.sectionStore.delegations;
+      if (store) {
+        if (Array.isArray(store.items)) {
+          for (const item of store.items) {
+            if (item && idSet.has(firstText(item.id))) item.needs_ack = false;
+          }
+        }
+        if (Array.isArray(store.normItems)) {
+          for (const norm of store.normItems) {
+            if (norm && idSet.has(firstText(norm.id))) norm.needsAck = false;
+          }
+        }
+        if (store.cardCache) {
+          for (const k of Object.keys(store.cardCache)) {
+            syncCardNode(store.cardCache[k]);
+          }
+        }
+      }
+    };
+
     const renderPendingDelegations = () => {
       const visible = getVisiblePendingRefs();
       syncDelegationsPillHighlight(visible.length);
       if (!dom.delegationsPending) return;
-      clearChildren(dom.delegationsPending);
+
+      const existingList = findFirstDescendantByClass(
+        dom.delegationsPending,
+        'delegations-pending-list',
+      );
+      if (
+        existingList &&
+        typeof existingList.scrollTop === 'number' &&
+        Number.isFinite(existingList.scrollTop)
+      ) {
+        state.pendingListScrollTop = existingList.scrollTop;
+      }
+
       if (visible.length === 0) {
+        state.pendingAckError = '';
+        if (Object.keys(state.optimisticAckedIds).length === 0) {
+          state.pendingListScrollTop = 0;
+        }
+        if (
+          state.renderedPendingSig === '' &&
+          dom.delegationsPending.classList.contains('hidden') &&
+          dom.delegationsPending.childNodes.length === 0
+        ) {
+          return;
+        }
+        clearChildren(dom.delegationsPending);
         dom.delegationsPending.classList.add('hidden');
+        state.renderedPendingSig = '';
         return;
       }
+
+      const resolved = [];
+      for (let i = 0; i < visible.length; i += 1) {
+        resolved.push(resolveDelegationResult(visible[i]));
+      }
+      const nextSig = computePendingSignature(resolved);
+      if (
+        state.renderedPendingSig === nextSig &&
+        !dom.delegationsPending.classList.contains('hidden') &&
+        existingList
+      ) {
+        syncPendingButtonStates(visible.length);
+        syncPendingErrorBanner();
+        return;
+      }
+
+      const prevScrollTop = state.pendingListScrollTop || 0;
+
+      clearChildren(dom.delegationsPending);
       dom.delegationsPending.classList.remove('hidden');
 
       const head = el('div', 'delegations-pending-head');
@@ -2378,6 +2540,13 @@
       head.appendChild(ackAllBtn);
       dom.delegationsPending.appendChild(head);
 
+      const errMsg = firstText(state.pendingAckError);
+      if (errMsg) {
+        const errBanner = el('div', 'delegations-pending-status err', errMsg);
+        errBanner.setAttribute('role', 'alert');
+        dom.delegationsPending.appendChild(errBanner);
+      }
+
       const list = el('div', 'handoff-list delegations-pending-list');
       for (let i = 0; i < visible.length; i += 1) {
         list.appendChild(
@@ -2389,6 +2558,10 @@
         );
       }
       dom.delegationsPending.appendChild(list);
+      if (prevScrollTop > 0) {
+        list.scrollTop = prevScrollTop;
+      }
+      state.renderedPendingSig = nextSig;
     };
 
     const safeExternalURL = (raw) => {
@@ -3854,7 +4027,7 @@
         head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', st));
       }
       if (bead) head.appendChild(buildTaskBadgeNode(bead, 'tag mono'));
-      if (needsAck) head.appendChild(el('span', 'tag warn', 'unacked'));
+      if (needsAck) head.appendChild(el('span', 'tag warn dlg-unacked-tag', 'unacked'));
       if (askBead) {
         const rowActions = el('span', 'row-head-actions');
         rowActions.appendChild(buildAskButton(askBead));
@@ -4729,6 +4902,7 @@
           if (!fromSnapshot && ids.length > 0) {
             state.handoffRefs = state.handoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
             state.ssrHandoffRefs = state.ssrHandoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
+            markDelegationListCardsAcked(ids);
             clearDeskJSONCache();
           }
           state.items.push({
@@ -5482,6 +5656,8 @@
       if (targetIds.length === 0) return;
 
       // Optimistically hide acked pending results immediately; roll back on error.
+      const reqStartSeq = ++state.ackEventSeq;
+      state.pendingAckError = '';
       for (const id of targetIds) {
         state.optimisticAckedIds[id] = true;
       }
@@ -5498,10 +5674,11 @@
           state.revoked = true;
           state.connection = 'revoked';
           cancelStream();
-          setComposerNotice(
-            res.body?.error || 'Session locked (401) — reload to unlock with passkey.',
-            'err',
-          );
+          const errMsg =
+            res.body?.error || 'Session locked (401) — reload to unlock with passkey.';
+          state.pendingAckError = errMsg;
+          state.pendingAckErrorSeq = ++state.ackEventSeq;
+          setComposerNotice(errMsg, 'err');
           renderAll();
           return;
         }
@@ -5509,10 +5686,16 @@
           for (const id of targetIds) {
             delete state.optimisticAckedIds[id];
           }
+          const errMsg = res.body?.error || `Ack failed (HTTP ${res.status}).`;
+          state.pendingAckError = errMsg;
+          state.pendingAckErrorSeq = ++state.ackEventSeq;
           syncControls();
           renderPendingDelegations();
-          setComposerNotice(res.body?.error || `Ack failed (HTTP ${res.status}).`, 'err');
+          setComposerNotice(errMsg, 'err');
           return;
+        }
+        if (state.pendingAckErrorSeq < reqStartSeq) {
+          state.pendingAckError = '';
         }
         for (const id of targetIds) {
           delete state.optimisticAckedIds[id];
@@ -5523,6 +5706,7 @@
         clearDeskJSONCache();
         state.handoffRefs = state.handoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
         state.ssrHandoffRefs = state.ssrHandoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
+        markDelegationListCardsAcked(targetIds);
         syncControls();
         renderPendingDelegations();
         renderTimeline();
@@ -5530,9 +5714,12 @@
         for (const id of targetIds) {
           delete state.optimisticAckedIds[id];
         }
+        const errMsg = 'Network error acknowledging result.';
+        state.pendingAckError = errMsg;
+        state.pendingAckErrorSeq = ++state.ackEventSeq;
         syncControls();
         renderPendingDelegations();
-        setComposerNotice('Network error acknowledging result.', 'err');
+        setComposerNotice(errMsg, 'err');
       }
     };
 
