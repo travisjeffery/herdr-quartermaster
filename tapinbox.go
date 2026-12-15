@@ -761,17 +761,30 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 	base := s.getOrBuildInboxBase(r.Context(), s.now())
 	wantGzip := acceptsGzip(r)
 
-	hdrBytes, err := base.getOrBuildHTMLHeader(ident.SelfHost, wantGzip)
-	if err != nil {
-		s.logf("tap: render desk header: %v", err)
-		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
-		return
-	}
-	bodyBytes, err := base.getOrBuildHTMLBody(wantGzip)
-	if err != nil {
-		s.logf("tap: render desk body: %v", err)
-		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
-		return
+	hdrBytes, bodyBytes, hit := base.getCachedHTMLParts(ident.SelfHost, wantGzip)
+	if !hit {
+		var (
+			hdrErr error
+			err    error
+			hdrWG  sync.WaitGroup
+		)
+		hdrWG.Add(1)
+		go func() {
+			defer hdrWG.Done()
+			hdrBytes, hdrErr = base.getOrBuildHTMLHeader(ident.SelfHost, wantGzip)
+		}()
+		bodyBytes, err = base.getOrBuildHTMLBody(wantGzip)
+		hdrWG.Wait()
+		if hdrErr != nil {
+			s.logf("tap: render desk header: %v", hdrErr)
+			tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
+			return
+		}
+		if err != nil {
+			s.logf("tap: render desk body: %v", err)
+			tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
+			return
+		}
 	}
 
 	nonce := newTapCSPNonce()

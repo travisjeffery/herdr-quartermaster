@@ -603,7 +603,9 @@ func sanitizeDeskSnippet(raw string, maxRunes int) string {
 		return ""
 	}
 	s := redactSourceSecrets(raw)
-	s = reTapPathSecret.ReplaceAllString(s, "/tap/[REDACTED]")
+	if strings.Contains(s, "/tap/") {
+		s = reTapPathSecret.ReplaceAllString(s, "/tap/[REDACTED]")
+	}
 	return truncateDeskRunes(s, maxRunes)
 }
 

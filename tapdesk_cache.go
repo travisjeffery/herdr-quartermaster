@@ -688,6 +688,21 @@ func (e *cachedInboxBase) getOrBuildHTMLBody(wantGzip bool) ([]byte, error) {
 	return raw, nil
 }
 
+func (e *cachedInboxBase) getCachedHTMLParts(selfHost, wantGzip bool) (hdr, body []byte, ok bool) {
+	idx := 0
+	if selfHost {
+		idx = 1
+	}
+	e.wireMu.Lock()
+	if wantGzip {
+		hdr, body = e.htmlHeaderGz[idx], e.htmlBodyGz
+	} else {
+		hdr, body = e.htmlHeaderRaw[idx], e.htmlBodyRaw
+	}
+	e.wireMu.Unlock()
+	return hdr, body, hdr != nil && body != nil
+}
+
 func buildDeskHeadPrefix(base *cachedInboxBase, nonce, metaCSP string) []byte {
 	var buf bytes.Buffer
 	buf.Grow(800)

@@ -253,7 +253,10 @@ func redactDeskFullText(raw string) string {
 		return ""
 	}
 	s := redactSourceSecrets(raw)
-	return reTapPathSecret.ReplaceAllString(s, "/tap/[REDACTED]")
+	if strings.Contains(s, "/tap/") {
+		return reTapPathSecret.ReplaceAllString(s, "/tap/[REDACTED]")
+	}
+	return s
 }
 
 func redactInboxQuestion(q *inboxQuestion) {

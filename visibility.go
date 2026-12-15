@@ -3,10 +3,12 @@ package main
 import (
 	"cmp"
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -940,6 +942,59 @@ func collectStaleTriagePrepared(
 		if it.Kind == EventLikelyStale && it.Bead != "" {
 			likelyStaleSet[it.Bead] = true
 		}
+	}
+	if len(deduped) >= 64 {
+		workers := min(4, runtime.GOMAXPROCS(0))
+		if workers < 2 {
+			workers = 2
+		}
+		var (
+			mu  sync.Mutex
+			out []StaleTriageItem
+			wg  sync.WaitGroup
+		)
+		chunk := (len(deduped) + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			lo := w * chunk
+			if lo >= len(deduped) {
+				break
+			}
+			hi := min(len(deduped), lo+chunk)
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				var local []StaleTriageItem
+				for i := start; i < end; i++ {
+					b := deduped[i]
+					if b.ID == "" || b.ID == layer2Target || b.Status == StatusClosed {
+						continue
+					}
+					if staleDur, _ := beadStaleDuration(b, now); staleDur <= threshold {
+						continue
+					}
+					th := threadForAtRaw(cfg, st, b, byName, now, auto)
+					th.Blockers = waitsOn(b, live)
+					th.OpenChildren = openChildren[b.ID]
+					th = th.derive()
+					var prog *ChildProgress
+					if p, ok := progress[b.ID]; ok {
+						cp := p
+						prog = &cp
+					}
+					if item, ok := classifyStaleTriageItemFast(th, st, inbox, likelyStaleSet, prog, now, threshold); ok {
+						local = append(local, item)
+					}
+				}
+				if len(local) > 0 {
+					mu.Lock()
+					out = append(out, local...)
+					mu.Unlock()
+				}
+			}(lo, hi)
+		}
+		wg.Wait()
+		sortStaleTriageItems(out)
+		return out
 	}
 	var out []StaleTriageItem
 	for _, b := range deduped {
