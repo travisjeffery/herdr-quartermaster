@@ -135,6 +135,8 @@ func (e *DeskDaemonError) HTTPStatus() int {
 	switch e.Code {
 	case DeskDaemonCodeBadRequest:
 		return http.StatusBadRequest
+	case DeskDaemonCodePayloadTooLarge:
+		return http.StatusRequestEntityTooLarge
 	case DeskDaemonCodeUnauthorized:
 		return http.StatusUnauthorized
 	case DeskDaemonCodeNotFound:
@@ -155,60 +157,62 @@ func (e *DeskDaemonError) HTTPStatus() int {
 // Unsent drafts stay strictly on the client; the daemon persists only
 // explicitly submitted inputs.
 type DeskInputRecord struct {
-	InputID           string    `json:"input_id"`
-	ClientID          string    `json:"client_id,omitempty"`
-	Text              string    `json:"text"`
-	PayloadSHA256     string    `json:"payload_sha256"`
-	State             string    `json:"state"`
-	Generation        string    `json:"generation,omitempty"`
-	SessionID         string    `json:"session_id,omitempty"`
-	SessionFile       string    `json:"session_file,omitempty"`
-	RPCRequestID      string    `json:"rpc_request_id,omitempty"`
-	TurnID            string    `json:"turn_id,omitempty"`
-	SessionConfirmed  bool      `json:"session_confirmed,omitempty"`
-	Error             string    `json:"error,omitempty"`
-	ReconcileDecision string    `json:"reconcile_decision,omitempty"`
-	ReconcileNote     string    `json:"reconcile_note,omitempty"`
-	AdmittedAt        time.Time `json:"admitted_at"`
-	SentAt            time.Time `json:"sent_at,omitzero"`
-	AcceptedAt        time.Time `json:"accepted_at,omitzero"`
-	CompletedAt       time.Time `json:"completed_at,omitzero"`
-	UncertainAt       time.Time `json:"uncertain_at,omitzero"`
-	ReconciledAt      time.Time `json:"reconciled_at,omitzero"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	InputID           string              `json:"input_id"`
+	ClientID          string              `json:"client_id,omitempty"`
+	Text              string              `json:"text"`
+	Attachments       []DeskAttachmentRef `json:"attachments,omitempty"`
+	PayloadSHA256     string              `json:"payload_sha256"`
+	State             string              `json:"state"`
+	Generation        string              `json:"generation,omitempty"`
+	SessionID         string              `json:"session_id,omitempty"`
+	SessionFile       string              `json:"session_file,omitempty"`
+	RPCRequestID      string              `json:"rpc_request_id,omitempty"`
+	TurnID            string              `json:"turn_id,omitempty"`
+	SessionConfirmed  bool                `json:"session_confirmed,omitempty"`
+	Error             string              `json:"error,omitempty"`
+	ReconcileDecision string              `json:"reconcile_decision,omitempty"`
+	ReconcileNote     string              `json:"reconcile_note,omitempty"`
+	AdmittedAt        time.Time           `json:"admitted_at"`
+	SentAt            time.Time           `json:"sent_at,omitzero"`
+	AcceptedAt        time.Time           `json:"accepted_at,omitzero"`
+	CompletedAt       time.Time           `json:"completed_at,omitzero"`
+	UncertainAt       time.Time           `json:"uncertain_at,omitzero"`
+	ReconciledAt      time.Time           `json:"reconciled_at,omitzero"`
+	UpdatedAt         time.Time           `json:"updated_at"`
 }
 
 // DeskUIEvent is one strictly render-only record in ui-events.jsonl.
 type DeskUIEvent struct {
-	Seq          int64            `json:"seq"`
-	StreamID     string           `json:"stream_id"`
-	At           time.Time        `json:"at"`
-	Kind         string           `json:"kind"`
-	Generation   string           `json:"generation,omitempty"`
-	SessionID    string           `json:"session_id,omitempty"`
-	TurnID       string           `json:"turn_id,omitempty"`
-	InputID      string           `json:"input_id,omitempty"`
-	ClientID     string           `json:"client_id,omitempty"`
-	InputState   string           `json:"input_state,omitempty"`
-	PayloadHash  string           `json:"payload_sha256,omitempty"`
-	Role         string           `json:"role,omitempty"`
-	Text         string           `json:"text,omitempty"`
-	Delta        string           `json:"delta,omitempty"`
-	ToolCallID   string           `json:"tool_call_id,omitempty"`
-	ToolName     string           `json:"tool_name,omitempty"`
-	ToolSummary  string           `json:"tool_summary,omitempty"`
-	Error        bool             `json:"error,omitempty"`
-	Truncated    bool             `json:"truncated,omitempty"`
-	WakeThrough  string           `json:"wake_through,omitempty"`
-	Refs         []DeskHandoffRef `json:"refs,omitempty"`
-	RefsOverflow int              `json:"refs_overflow,omitempty"`
-	AckIDs       []string         `json:"ack_ids,omitempty"`
-	OldSessionID string           `json:"old_session_id,omitempty"`
-	NewSessionID string           `json:"new_session_id,omitempty"`
-	Reason       string           `json:"reason,omitempty"`
-	Notice       string           `json:"notice,omitempty"`
-	Provider     string           `json:"provider,omitempty"`
-	Model        string           `json:"model,omitempty"`
+	Seq          int64               `json:"seq"`
+	StreamID     string              `json:"stream_id"`
+	At           time.Time           `json:"at"`
+	Kind         string              `json:"kind"`
+	Generation   string              `json:"generation,omitempty"`
+	SessionID    string              `json:"session_id,omitempty"`
+	TurnID       string              `json:"turn_id,omitempty"`
+	InputID      string              `json:"input_id,omitempty"`
+	ClientID     string              `json:"client_id,omitempty"`
+	InputState   string              `json:"input_state,omitempty"`
+	PayloadHash  string              `json:"payload_sha256,omitempty"`
+	Role         string              `json:"role,omitempty"`
+	Text         string              `json:"text,omitempty"`
+	Attachments  []DeskAttachmentRef `json:"attachments,omitempty"`
+	Delta        string              `json:"delta,omitempty"`
+	ToolCallID   string              `json:"tool_call_id,omitempty"`
+	ToolName     string              `json:"tool_name,omitempty"`
+	ToolSummary  string              `json:"tool_summary,omitempty"`
+	Error        bool                `json:"error,omitempty"`
+	Truncated    bool                `json:"truncated,omitempty"`
+	WakeThrough  string              `json:"wake_through,omitempty"`
+	Refs         []DeskHandoffRef    `json:"refs,omitempty"`
+	RefsOverflow int                 `json:"refs_overflow,omitempty"`
+	AckIDs       []string            `json:"ack_ids,omitempty"`
+	OldSessionID string              `json:"old_session_id,omitempty"`
+	NewSessionID string              `json:"new_session_id,omitempty"`
+	Reason       string              `json:"reason,omitempty"`
+	Notice       string              `json:"notice,omitempty"`
+	Provider     string              `json:"provider,omitempty"`
+	Model        string              `json:"model,omitempty"`
 }
 
 // FormatDeskUICursor encodes a (stream_id, seq) cursor for SSE Last-Event-ID
@@ -258,10 +262,47 @@ func validateDeskSubmitText(text string) error {
 	return nil
 }
 
+func validateDeskSubmitInput(text string, attachmentIDs []string) error {
+	if len(attachmentIDs) > deskAttachmentMaxPerMessage {
+		return &DeskDaemonError{
+			Code:    DeskDaemonCodeBadRequest,
+			Message: fmt.Sprintf("too many image attachments (%d; max %d per message)", len(attachmentIDs), deskAttachmentMaxPerMessage),
+		}
+	}
+	if strings.TrimSpace(text) == "" && len(attachmentIDs) == 0 {
+		return &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "input text or image attachment is required"}
+	}
+	if len(text) > deskDaemonInputMaxBytes {
+		return &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: fmt.Sprintf("input text exceeds %d bytes", deskDaemonInputMaxBytes)}
+	}
+	return nil
+}
+
 // deskInputPayloadHash returns the canonical SHA-256 hex digest of a submitted
 // input text payload.
 func deskInputPayloadHash(text string) string {
 	return sha256Hex([]byte(text))
+}
+
+// deskInputPayloadHashWithAttachments preserves the exact text-only SHA-256
+// when no attachments are present, and folds canonical attachment IDs + blob
+// digests into the payload digest whenever images are attached.
+func deskInputPayloadHashWithAttachments(text string, attachments []DeskAttachmentRef) string {
+	if len(attachments) == 0 {
+		return deskInputPayloadHash(text)
+	}
+	var b strings.Builder
+	b.WriteString("desk-input-v2\x00")
+	b.WriteString(strconv.Itoa(len(text)))
+	b.WriteByte(':')
+	b.WriteString(text)
+	for _, a := range attachments {
+		b.WriteByte('\x00')
+		b.WriteString(a.ID)
+		b.WriteByte(':')
+		b.WriteString(a.SHA256)
+	}
+	return sha256Hex([]byte(b.String()))
 }
 
 func loadDeskInput(id string) (DeskInputRecord, error) {
@@ -336,7 +377,7 @@ func deskSessionHasInput(sessionFile, text string) bool {
 	}
 	defer f.Close()
 	found := false
-	forEachLine(f, rpcMaxRecord, func(line []byte) bool {
+	forEachLine(f, deskDaemonRPCMaxRecord, func(line []byte) bool {
 		var e struct {
 			Type    string `json:"type"`
 			Message struct {

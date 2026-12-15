@@ -974,7 +974,7 @@
   const loadDraftState = () => {
     const raw = storageGet(window.localStorage, DRAFT_KEY);
     if (!raw) {
-      return { text: '', pendingInputId: '', pendingText: '' };
+      return { text: '', pendingInputId: '', pendingText: '', pendingSig: '' };
     }
     try {
       const parsed = JSON.parse(raw);
@@ -982,9 +982,10 @@
         text: typeof parsed.text === 'string' ? parsed.text : '',
         pendingInputId: typeof parsed.pendingInputId === 'string' ? parsed.pendingInputId : '',
         pendingText: typeof parsed.pendingText === 'string' ? parsed.pendingText : '',
+        pendingSig: typeof parsed.pendingSig === 'string' ? parsed.pendingSig : '',
       };
     } catch {
-      return { text: '', pendingInputId: '', pendingText: '' };
+      return { text: '', pendingInputId: '', pendingText: '', pendingSig: '' };
     }
   };
 
@@ -1000,6 +1001,7 @@
         text: draft.text || '',
         pendingInputId: draft.pendingInputId || '',
         pendingText: draft.pendingText || '',
+        pendingSig: draft.pendingSig || '',
       }),
     );
   };
@@ -1520,6 +1522,9 @@
       timeline: document.getElementById('desk-timeline'),
       jumpBtn: document.getElementById('desk-jump-latest'),
       form: document.getElementById('desk-composer'),
+      attachPreview: document.getElementById('desk-attachments-preview'),
+      attachInput: document.getElementById('desk-attach-input'),
+      attachBtn: document.getElementById('desk-attach-btn'),
       input: document.getElementById('desk-input'),
       sendBtn: document.getElementById('desk-send-btn'),
       statusText: document.getElementById('desk-composer-status'),
@@ -1530,9 +1535,11 @@
     const autonomyApi = window.qmDeskAutonomyMenu;
     const triageApi = window.qmDeskTriageActions;
     const taskLinksApi = window.qmDeskTaskLinks;
+    const attachmentsApi = window.qmDeskAttachments;
     let autonomyMenu = null;
     let triageActions = null;
     let taskLinkResolver = null;
+    let attachmentsCtrl = null;
     const userBubbleText = new WeakMap();
     const ackBtnOrigLabel = new WeakMap();
 
@@ -1800,16 +1807,35 @@
       syncKeybindControls();
     };
 
+    const currentDraftSignature = (text) => {
+      const attSig = attachmentsCtrl?.payloadSignature?.() || '';
+      return attSig ? `${text}\u0000${attSig}` : text;
+    };
+
+    const storedPendingSignature = () => draft.pendingSig || draft.pendingText || '';
+
+    const clearPendingDraft = () => {
+      draft.pendingInputId = '';
+      draft.pendingText = '';
+      draft.pendingSig = '';
+    };
+
     const updateDraftMeta = () => {
       if (!dom.draftMeta) return;
-      const retryReady =
-        draft.pendingInputId &&
-        draft.pendingText &&
-        dom.input &&
-        dom.input.value === draft.pendingText;
+      const curText = dom.input ? dom.input.value : '';
+      const attCount = attachmentsCtrl?.count?.() || 0;
+      const curSig = currentDraftSignature(curText);
+      const pendingSig = storedPendingSignature();
+      const retryReady = Boolean(draft.pendingInputId && pendingSig && curSig === pendingSig);
       if (retryReady) {
         dom.draftMeta.textContent = `Retry ready (${shortId(draft.pendingInputId)})`;
         if (dom.sendBtn) dom.sendBtn.textContent = state.sending ? 'Sending…' : 'Retry send';
+      } else if (draft.text && attCount > 0) {
+        dom.draftMeta.textContent = `Draft saved · ${attCount} image${attCount === 1 ? '' : 's'} attached`;
+        if (dom.sendBtn) dom.sendBtn.textContent = state.sending ? 'Sending…' : 'Send';
+      } else if (attCount > 0) {
+        dom.draftMeta.textContent = `${attCount} image${attCount === 1 ? '' : 's'} attached`;
+        if (dom.sendBtn) dom.sendBtn.textContent = state.sending ? 'Sending…' : 'Send';
       } else if (draft.text) {
         dom.draftMeta.textContent = 'Draft saved locally';
         if (dom.sendBtn) dom.sendBtn.textContent = state.sending ? 'Sending…' : 'Send';
@@ -1884,9 +1910,14 @@
         }
       }
 
+      const hasPendingAtt = Boolean(attachmentsCtrl?.hasPending?.());
       const canSend =
-        state.alive && !state.revoked && !state.sending && Boolean(dom.input?.value.trim());
+        state.alive &&
+        !state.revoked &&
+        !state.sending &&
+        (Boolean(dom.input?.value.trim()) || hasPendingAtt);
       if (dom.sendBtn) dom.sendBtn.disabled = !canSend;
+      attachmentsCtrl?.setEnabled?.(!state.revoked && !state.sending);
 
       const canRotate =
         state.alive && !state.revoked && !state.busy && !state.rotating && state.phase !== 'rotating';
@@ -1939,22 +1970,29 @@
       actions.appendChild(ackBtn);
 
       if (rec.text) {
-        const copyDraftBtn = el('button', 'btn btn-sm', 'Copy to draft');
+        const copyDraftBtn = el('button', 'btn btn-sm', 'Copy text to draft');
         copyDraftBtn.type = 'button';
         copyDraftBtn.addEventListener('click', () => {
-          if (!dom.input) return;
+          if (!dom.input || state.revoked) return;
+          if (state.sending) {
+            setComposerNotice('Wait for the current send to finish before copying text.', 'warn');
+            return;
+          }
+          if (attachmentsCtrl?.hasPending()) {
+            setComposerNotice('Send or remove the staged images before copying text to this draft.', 'warn');
+            return;
+          }
           const prevBuf = readComposerBuffer();
           dom.input.value = rec.text;
           const nextBuf = readComposerBuffer();
           keybindEngine?.onExternalInput(nextBuf, prevBuf);
           lastKnownInputBuf = nextBuf;
           draft.text = rec.text;
-          draft.pendingInputId = '';
-          draft.pendingText = '';
+          clearPendingDraft();
           saveDraftState(draft);
           syncControls();
           dom.input.focus();
-          setComposerNotice('Copied to draft with a new input ID (review before sending).', '');
+          setComposerNotice('Text copied. Reattach any original images before sending.', '');
         });
         actions.appendChild(copyDraftBtn);
       }
@@ -2794,9 +2832,8 @@
       if (res.changed) {
         dom.input.value = res.value;
         draft.text = res.value;
-        if (draft.pendingInputId && res.value !== draft.pendingText) {
-          draft.pendingInputId = '';
-          draft.pendingText = '';
+        if (draft.pendingInputId && currentDraftSignature(res.value) !== storedPendingSignature()) {
+          clearPendingDraft();
         }
         saveDraftState(draft);
       }
@@ -4610,10 +4647,13 @@
       return section ? Boolean(state.sectionStore[section]) : !hasAnyTruncatedSSRSection();
     };
 
-    const ensureInputEntry = (inputId, text, at, stateStr, errMsg, forceState) => {
+    const ensureInputEntry = (inputId, text, at, stateStr, errMsg, forceState, attachments) => {
       const existing = state.inputsById[inputId];
       if (existing) {
         if (text && !existing.text) existing.text = text;
+        if (Array.isArray(attachments) && attachments.length > 0) {
+          existing.attachments = attachments;
+        }
         if (stateStr && (forceState || inputStateRank(stateStr) >= inputStateRank(existing.state))) {
           existing.state = stateStr;
         }
@@ -4625,6 +4665,7 @@
         type: 'user',
         inputId,
         text: text || '',
+        attachments: Array.isArray(attachments) ? attachments : [],
         state: stateStr || 'admitted',
         error: errMsg || '',
         at: at || '',
@@ -4822,7 +4863,15 @@
 
       switch (ev.kind) {
         case 'input_admitted':
-          ensureInputEntry(ev.input_id, ev.text, ev.at, ev.input_state || 'admitted', '', false);
+          ensureInputEntry(
+            ev.input_id,
+            ev.text,
+            ev.at,
+            ev.input_state || 'admitted',
+            '',
+            false,
+            ev.attachments,
+          );
           break;
         case 'input_state':
           applyInputStateEvent(ev, fromSnapshot);
@@ -4984,14 +5033,14 @@
         for (const rec of snap.inputs) {
           if (!rec?.input_id) continue;
           if (state.inputsById[rec.input_id]) {
-            ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error, true);
+            ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error, true, rec.attachments);
           } else if (
             rec.state === 'admitted' ||
             rec.state === 'inflight' ||
             rec.state === 'accepted' ||
             rec.state === 'uncertain'
           ) {
-            ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error, true);
+            ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error, true, rec.attachments);
           }
         }
       }
@@ -5149,10 +5198,21 @@
     const renderTimelineItem = (item) => {
       if (item.type === 'user') {
         const wrap = el('div', 'msg msg-user');
-        const userBubble = el('div', 'msg-bubble');
-        userBubble.setAttribute('data-user-msg-bubble', '1');
-        populateUserTextBubble(userBubble, item.text);
-        wrap.appendChild(userBubble);
+        const hasAttachments = Array.isArray(item.attachments) && item.attachments.length > 0;
+        if (item.text || !hasAttachments) {
+          const userBubble = el('div', 'msg-bubble');
+          userBubble.setAttribute('data-user-msg-bubble', '1');
+          populateUserTextBubble(userBubble, item.text);
+          wrap.appendChild(userBubble);
+        }
+        if (
+          hasAttachments &&
+          attachmentsApi &&
+          typeof attachmentsApi.renderTimelineAttachments === 'function'
+        ) {
+          const attNode = attachmentsApi.renderTimelineAttachments(document, item.attachments);
+          if (attNode) wrap.appendChild(attNode);
+        }
         const meta = el('div', 'msg-meta');
         const badge = mapInputState(item.state);
         meta.appendChild(el('span', badge.tone ? `tag ${badge.tone}` : 'tag', badge.label));
@@ -5475,33 +5535,64 @@
     const submitMessage = async () => {
       if (!dom.input || state.sending || !state.alive || state.revoked) return;
       const text = dom.input.value;
-      if (!text || !text.trim()) {
+      const hasAttachments = Boolean(attachmentsCtrl?.hasPending?.());
+      if ((!text || !text.trim()) && !hasAttachments) {
         setComposerNotice('Message cannot be empty.', 'warn');
         return;
       }
 
+      const curSig = currentDraftSignature(text);
+      const prevSig = storedPendingSignature();
       let inputId;
-      if (draft.pendingInputId && draft.pendingText === text) {
+      if (draft.pendingInputId && prevSig === curSig) {
         inputId = draft.pendingInputId;
       } else {
         inputId = newInputId();
         draft.pendingInputId = inputId;
         draft.pendingText = text;
+        draft.pendingSig = curSig;
         draft.text = text;
         saveDraftState(draft);
       }
 
       state.sending = true;
       scrollFollow.onMessageSent();
-      setComposerNotice(`Submitting ${shortId(inputId)}…`, '');
+      setComposerNotice(
+        hasAttachments ? `Uploading images & submitting ${shortId(inputId)}…` : `Submitting ${shortId(inputId)}…`,
+        '',
+      );
       syncControls();
 
+      let attachmentIds = [];
+      let submittedLocalIds = [];
+      if (hasAttachments && attachmentsCtrl) {
+        const up = await attachmentsCtrl.uploadPending();
+        if (!up.ok) {
+          state.sending = false;
+          setComposerNotice(up.error || 'Image upload failed.', up.status === 0 ? 'warn' : 'err');
+          if (up.status === 401) {
+            renderAll();
+          } else {
+            syncControls();
+          }
+          return;
+        }
+        attachmentIds = up.ids;
+        submittedLocalIds = Array.isArray(up.localIds) ? up.localIds : [];
+        draft.pendingSig = currentDraftSignature(text);
+        saveDraftState(draft);
+      }
+
       try {
-        const res = await postJSON('/desk/messages', {
+        const payload = {
           input_id: inputId,
           client_id: clientId,
           text,
-        });
+        };
+        if (attachmentIds.length > 0) {
+          payload.attachment_ids = attachmentIds;
+        }
+        const res = await postJSON('/desk/messages', payload);
         state.sending = false;
 
         if (res.status === 401) {
@@ -5524,8 +5615,7 @@
           return;
         }
         if (res.status === 409) {
-          draft.pendingInputId = '';
-          draft.pendingText = '';
+          clearPendingDraft();
           saveDraftState(draft);
           const conflictMsg =
             res.body?.error || 'Input ID conflict — click Send again to submit with a new ID.';
@@ -5540,8 +5630,10 @@
           return;
         }
 
-        draft.pendingInputId = '';
-        draft.pendingText = '';
+        clearPendingDraft();
+        if (submittedLocalIds.length > 0) {
+          attachmentsCtrl?.clearSubmitted?.(submittedLocalIds);
+        }
         if (dom.input.value === text) {
           dom.input.value = '';
           draft.text = '';
@@ -5554,7 +5646,15 @@
 
         if (res.body?.input) {
           const rec = res.body.input;
-          ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error, false);
+          ensureInputEntry(
+            rec.input_id,
+            rec.text,
+            rec.admitted_at,
+            rec.state,
+            rec.error,
+            false,
+            rec.attachments,
+          );
         }
         setComposerNotice(res.body?.deduped ? 'Already admitted (deduped).' : '', '');
         renderAll();
@@ -5787,6 +5887,38 @@
       }
     };
 
+    if (attachmentsApi && typeof attachmentsApi.createAttachmentsController === 'function') {
+      attachmentsCtrl = attachmentsApi.createAttachmentsController({
+        document,
+        window,
+        previewEl: dom.attachPreview,
+        formEl: dom.form,
+        fileInputEl: dom.attachInput,
+        attachBtnEl: dom.attachBtn,
+        textInputEl: dom.input,
+        fetch: (...args) => fetch(...args),
+        onChange: () => {
+          const curSig = currentDraftSignature(dom.input ? dom.input.value : '');
+          const prevSig = storedPendingSignature();
+          if (draft.pendingInputId && curSig !== prevSig) {
+            clearPendingDraft();
+            saveDraftState(draft);
+          }
+          syncControls();
+          scrollFollow.onLayoutChange();
+        },
+        onNotice: (msg, tone) => {
+          setComposerNotice(msg, tone);
+        },
+        onUnauthorized: () => {
+          state.revoked = true;
+          state.connection = 'revoked';
+          cancelStream();
+          renderAll();
+        },
+      });
+    }
+
     if (taskLinksApi && typeof taskLinksApi.createTaskLinkResolver === 'function') {
       taskLinkResolver = taskLinksApi.createTaskLinkResolver({
         fetch: (...args) => fetch(...args),
@@ -5886,9 +6018,8 @@
       }
       if (changed) {
         draft.text = dom.input.value;
-        if (draft.pendingInputId && dom.input.value !== draft.pendingText) {
-          draft.pendingInputId = '';
-          draft.pendingText = '';
+        if (draft.pendingInputId && currentDraftSignature(dom.input.value) !== storedPendingSignature()) {
+          clearPendingDraft();
         }
         saveDraftState(draft);
         syncControls();
@@ -5928,9 +6059,8 @@
         keybindEngine?.onExternalInput(nextBuf, lastKnownInputBuf);
         lastKnownInputBuf = nextBuf;
         draft.text = dom.input.value;
-        if (draft.pendingInputId && dom.input.value !== draft.pendingText) {
-          draft.pendingInputId = '';
-          draft.pendingText = '';
+        if (draft.pendingInputId && currentDraftSignature(dom.input.value) !== storedPendingSignature()) {
+          clearPendingDraft();
         }
         saveDraftState(draft);
         syncControls();
@@ -6018,7 +6148,8 @@
                 !shellControls.sidebar.isDocked?.() &&
                 shellControls.sidebar.isOpen?.(),
             );
-            if (!state.busy && !state.sending && !typing && !autonomyOpen && !closeOpen && !sidebarOverlayOpen) {
+            const hasPendingAttachments = Boolean(attachmentsCtrl?.hasPending?.());
+            if (!state.busy && !state.sending && !typing && !autonomyOpen && !closeOpen && !sidebarOverlayOpen && !hasPendingAttachments) {
               window.location.reload();
             }
           }, 30000);
@@ -6039,6 +6170,7 @@
 
     window.addEventListener('beforeunload', () => {
       cancelStream();
+      attachmentsCtrl?.destroy?.();
       taskLinkResolver?.destroy?.();
       shellControls?.sidebar?.destroy?.();
       scrollFollow.destroy();

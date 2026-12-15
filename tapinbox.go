@@ -3157,8 +3157,11 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
         <button type="button" id="desk-jump-latest" class="btn btn-sm btn-primary jump-latest hidden">Jump to latest</button>
       </div>
       <form id="desk-composer" class="desk-composer" autocomplete="off">
+        <div id="desk-attachments-preview" class="composer-attachments hidden" aria-label="Pending image attachments"></div>
         <div class="composer-row">
-          <textarea id="desk-input" class="composer-input" rows="2" placeholder="Message desk… (Cmd/Ctrl+Enter to send)" aria-label="Message desk"></textarea>
+          <input type="file" id="desk-attach-input" class="composer-attach-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple aria-label="Attach images">
+          <button type="button" id="desk-attach-btn" class="btn composer-attach" title="Attach image (PNG, JPEG, WebP, GIF · max 4 · 5 MiB each)" aria-label="Attach image">+ Image</button>
+          <textarea id="desk-input" class="composer-input" rows="2" placeholder="Message desk… (paste/drop images · Cmd/Ctrl+Enter to send)" aria-label="Message desk"></textarea>
           <button type="submit" id="desk-send-btn" class="btn btn-primary composer-send" disabled>Send</button>
         </div>
         <div class="composer-status">

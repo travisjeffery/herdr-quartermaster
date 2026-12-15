@@ -38,22 +38,23 @@ const (
 
 // DeskDaemonRequest is one JSON line sent to desk-daemon.sock.
 type DeskDaemonRequest struct {
-	Token      string   `json:"token"`
-	Op         string   `json:"op"`
-	InputID    string   `json:"input_id,omitempty"`
-	ClientID   string   `json:"client_id,omitempty"`
-	Text       string   `json:"text,omitempty"`
-	StreamID   string   `json:"stream_id,omitempty"`
-	AfterSeq   int64    `json:"after_seq,omitempty"`
-	Limit      int      `json:"limit,omitempty"`
-	Follow     bool     `json:"follow,omitempty"`
-	Generation string   `json:"generation,omitempty"`
-	Fresh      *bool    `json:"fresh,omitempty"`
-	Reason     string   `json:"reason,omitempty"`
-	Through    string   `json:"through,omitempty"`
-	IDs        []string `json:"ids,omitempty"`
-	Decision   string   `json:"decision,omitempty"`
-	Note       string   `json:"note,omitempty"`
+	Token         string   `json:"token"`
+	Op            string   `json:"op"`
+	InputID       string   `json:"input_id,omitempty"`
+	ClientID      string   `json:"client_id,omitempty"`
+	Text          string   `json:"text,omitempty"`
+	AttachmentIDs []string `json:"attachment_ids,omitempty"`
+	StreamID      string   `json:"stream_id,omitempty"`
+	AfterSeq      int64    `json:"after_seq,omitempty"`
+	Limit         int      `json:"limit,omitempty"`
+	Follow        bool     `json:"follow,omitempty"`
+	Generation    string   `json:"generation,omitempty"`
+	Fresh         *bool    `json:"fresh,omitempty"`
+	Reason        string   `json:"reason,omitempty"`
+	Through       string   `json:"through,omitempty"`
+	IDs           []string `json:"ids,omitempty"`
+	Decision      string   `json:"decision,omitempty"`
+	Note          string   `json:"note,omitempty"`
 }
 
 // DeskDaemonReply is one JSON line returned for non-streaming ops.
@@ -65,6 +66,7 @@ type DeskDaemonReply struct {
 	Snapshot      *DeskDaemonSnapshot `json:"snapshot,omitempty"`
 	Input         *DeskInputRecord    `json:"input,omitempty"`
 	Inputs        []DeskInputRecord   `json:"inputs,omitempty"`
+	Attachment    *DeskAttachmentRef  `json:"attachment,omitempty"`
 	Deduped       bool                `json:"deduped,omitempty"`
 	Acks          []deskAck           `json:"acks,omitempty"`
 	WakeAck       string              `json:"wake_ack,omitempty"`
@@ -120,9 +122,10 @@ type DeskDaemonEventsPage struct {
 
 // DeskSubmitInput is the client payload for idempotent desk submission.
 type DeskSubmitInput struct {
-	InputID  string `json:"input_id"`
-	ClientID string `json:"client_id,omitempty"`
-	Text     string `json:"text"`
+	InputID       string   `json:"input_id"`
+	ClientID      string   `json:"client_id,omitempty"`
+	Text          string   `json:"text"`
+	AttachmentIDs []string `json:"attachment_ids,omitempty"`
 }
 
 func (s *deskDaemon) listen() error {
@@ -492,7 +495,7 @@ func (s *deskDaemon) handle(req DeskDaemonRequest) DeskDaemonReply {
 		}
 
 	case "submit":
-		rec, deduped, err := s.admitInput(req.InputID, req.ClientID, req.Text)
+		rec, deduped, err := s.admitInputWithAttachments(req.InputID, req.ClientID, req.Text, req.AttachmentIDs)
 		if err != nil {
 			return deskDaemonErrorReply(err)
 		}
@@ -861,10 +864,11 @@ func (c *DeskDaemonClient) StreamEvents(ctx context.Context, streamID string, af
 
 func (c *DeskDaemonClient) Submit(ctx context.Context, in DeskSubmitInput) (DeskInputRecord, bool, error) {
 	r, err := c.call(ctx, DeskDaemonRequest{
-		Op:       "submit",
-		InputID:  in.InputID,
-		ClientID: in.ClientID,
-		Text:     in.Text,
+		Op:            "submit",
+		InputID:       in.InputID,
+		ClientID:      in.ClientID,
+		Text:          in.Text,
+		AttachmentIDs: in.AttachmentIDs,
 	})
 	if err != nil {
 		return DeskInputRecord{}, false, err

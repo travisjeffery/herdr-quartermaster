@@ -72,7 +72,9 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `GET /desk/snapshot` | Point-in-time read-only projection (`stream_id`, `base_seq`, `last_seq`, `cursor`, `status`, recent `events`, `inputs`, `uncertain_inputs`, `handoff_refs`). Falls back read-only to disk when offline. |
 | `GET /desk/events` | Strictly render-only Server-Sent Events (`text/event-stream`) supporting `Last-Event-ID` / `?cursor=<stream_id>:<seq>` resume. Stale or mismatched cursors return HTTP `410 Gone` (`reset_required`) or mid-stream `event: reset_required`, prompting the UI to reload `/desk/snapshot` automatically. |
 | `GET /desk/inputs` | Read-only inspection of durable submitted inputs (optional `?input_id=` or `?uncertain=1`). |
-| `POST /desk/messages` | Idempotent prompt admission carrying client-generated `input_id`, `client_id`, and `text` (`202 Accepted` on first admission, `200 OK` with `deduped: true` on equal-payload retry, `409 Conflict` on mismatched payload). |
+| `POST /desk/messages` | Idempotent prompt admission carrying client-generated `input_id`, `client_id`, optional `text`, and optional `attachment_ids` (up to 4 validated uploaded image IDs; image-only prompts with empty `text` are allowed; `202 Accepted` on first admission, `200 OK` with `deduped: true` on equal-payload retry, `409 Conflict` on mismatched payload). |
+| `POST /desk/attachments` | Authenticated same-origin image upload (`multipart/form-data` field `file` or raw image bytes with optional `X-Attachment-Name`). Bounded to 5 MiB per image, magic-byte and structurally validated strictly to `image/png`, `image/jpeg`, `image/webp`, and `image/gif` (rejecting SVG, HTML, JS, polyglots, corrupt files, and dimension bombs), persisted under `<state>/desk/daemon/attachments/` (`0700`/`0600`), and returns `201 Created` with opaque metadata (`id`, `mime_type`, `bytes`, `width`, `height`, `sha256`, `name`). |
+| `GET`/`HEAD /desk/attachments/<id>` | Authenticated read-only image serving for opaque IDs (`^[a-zA-Z0-9_-]{16,64}$`) with strict headers (`Content-Type` from validated metadata, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`, `Content-Disposition: inline`, framing denial, and strict CSP). Works offline after daemon stop for historical timeline replay. |
 | `POST /desk/rotate` | Settled between-turn model-session rotation (`{"fresh": true, "reason": "web_ui"}`). Replaces only the model session while preserving `stream_id`, monotonic `seq`, and the entire UI timeline; refuses with `409 Conflict` (`unsettled`) if a turn or input is active. |
 | `POST /desk/ack` | Acknowledges unacknowledged delegation results (`{"ids": ["dlg-..."]}`) and emits a `desk_ack` timeline event. |
 | `POST /desk/reconcile` | Explicitly reconciles an `uncertain` input (`{"input_id": "...", "decision": "acknowledged", "note": "..."}`) without ever auto-resending it to the model. |
@@ -99,21 +101,32 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
 
 ## Client behavior & failure handling
 
-- **Client-owned unsent drafts:** Unsent text in the composer is persisted in
+- **Client-owned unsent drafts & image attachments (`web/inbox/desk_attachments.js`):** Unsent text in the composer is persisted in
   browser `localStorage` (`qm_desk_draft_v1`) across reloads, disconnects,
   snapshot resets, and model-context rotations. SSE replay never overwrites
-  or clears the composer.
+  or clears the composer. Operators can attach up to 4 images (`PNG`, `JPEG`,
+  `WebP`, `GIF`; up to 5 MiB each) by pasting screenshots directly into the
+  composer (`Cmd/Ctrl+V`), dragging and dropping onto `#desk-composer`, or
+  clicking the attach button / file picker (including mobile camera/photo
+  picker). Pending images render as removable thumbnail preview chips (backed
+  by `URL.createObjectURL` and revoked on remove/clear/unload), support
+  image-only sends with empty text, upload via `POST /desk/attachments` with
+  cached attachment IDs across retries, and render as clickable inline
+  thumbnails in user timeline bubbles served from `/desk/attachments/<id>`.
 - **Idempotent retries:** Before sending, the UI generates a stable `input_id`
-  and pairs it with the exact draft text in `localStorage`. If a network drop
-  interrupts submission, retrying sends the exact same `(input_id, text)` so
-  the daemon deduplicates without double-sending. Editing the draft allocates
-  a fresh `input_id`.
+  and pairs it with the exact draft text and pending attachment signature. If a
+  network drop interrupts submission, retrying reuses both `input_id` and
+  already-uploaded attachment IDs so the daemon deduplicates without
+  double-sending or re-uploading. Editing the text or adding/removing images
+  allocates a fresh `input_id`.
 - **Input states & uncertain recovery:** Each submitted message surfaces its
   durable state (`admitted`, `running`, `done`, `failed`, `uncertain`,
   `reconciled`). Any `uncertain` inputs (for example after an unexpected crash
   mid-turn) appear in a dedicated recovery banner showing read-only
   `session_confirmed` evidence with explicit **Acknowledge & clear** and
-  **Copy to draft** controls — never automatic resend.
+  **Copy text to draft** controls — never automatic resend. Copying text leaves
+  drafts with staged images untouched: send or remove those images first.
+  Original images are not copied; reattach them if needed before sending.
 - **Markdown / Raw toggle:** Assistant text replies render as safe,
   DOM-constructed Markdown by default (headings, emphasis, inline code, fenced
   code blocks including unclosed streaming fences, nested lists, blockquotes,
@@ -463,7 +476,7 @@ security model as existing tap routes — with zero weakening:
    heartbeat, cutting off immediately with zero further bytes upon revocation
    or Lock.
 2. **Framing denial & tight CSP:** Every `/desk/*` API (including
-   `/desk/tasks/<id>.json`, `POST /desk/tasks/resolve`, and
+   `/desk/attachments*`, `/desk/tasks/<id>.json`, `POST /desk/tasks/resolve`, and
    `POST /desk/tasks/<id>/note*`), `/desk/auth/*` JSON, `/inbox/desk/*`, and
    PWA asset response sets `Content-Security-Policy` with `frame-ancestors
    'none'`, `default-src 'none'`, `script-src 'none'`, and `connect-src 'self'`,
@@ -472,15 +485,16 @@ security model as existing tap routes — with zero weakening:
    passkey Unlock and Enroll pages, and approval confirm pages) keep
    `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`
    on the HTTP response and embed a per-request cryptographic nonce CSP
-   (`script-src 'nonce-...'`, `style-src 'nonce-...'`, `connect-src 'self'`,
-   `default-src 'none'`, zero `unsafe-inline`) in `<head>`. `/desk/tasks/*`
+   (`script-src 'nonce-...'`, `style-src 'nonce-...'`, `img-src 'self' data: blob:`
+   for local preview chips and same-origin authenticated thumbnails,
+   `connect-src 'self'`, `default-src 'none'`, zero `unsafe-inline`) in `<head>`. `/desk/tasks/*`
    authenticates before validating IDs so unknown or malformed IDs never expose
    an unauthenticated redirect or existence oracle. Redirect responses (`/`,
    `/inbox`, `/inbox/`, `/desk/`) always target the fixed relative path `/desk`
    with `Cache-Control: no-store`, `X-Frame-Options: DENY`, and
    `frame-ancestors 'none'`, eliminating open-redirect and framing vectors.
 3. **Same-origin POST & CSRF protection:** Every state-changing POST
-   (`/desk/messages`, `/desk/rotate`, `/desk/ack`, `/desk/reconcile`,
+   (`/desk/messages`, `/desk/attachments`, `/desk/rotate`, `/desk/ack`, `/desk/reconcile`,
    `/desk/autonomy`, `/desk/autonomy/assertion/options`, `/desk/close`,
    `/desk/close/assertion/options`, `/desk/tasks/resolve`,
    `/desk/tasks/<id>/note`, `/desk/tasks/<id>/note/assertion/options`,

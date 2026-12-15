@@ -268,28 +268,54 @@ func deskDaemonEventsCmd(env commandEnv, args []string) error {
 	return nil
 }
 
+type deskStringSliceFlag []string
+
+func (f *deskStringSliceFlag) String() string { return strings.Join(*f, ",") }
+func (f *deskStringSliceFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
 func deskDaemonSubmitCmd(env commandEnv, args []string) error {
 	fs := flag.NewFlagSet("desk daemon submit", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	inputID := fs.String("id", "", "stable client-generated input_id")
 	clientID := fs.String("client", "", "optional client_id")
 	asJSON := fs.Bool("json", false, "emit JSON")
+	var attachPaths deskStringSliceFlag
+	fs.Var(&attachPaths, "attach", "attach local image file (repeatable, max 4, PNG/JPEG/WebP/GIF up to 5 MiB each)")
 	pos, err := interspersed(fs, args)
 	if errors.Is(err, flag.ErrHelp) {
-		_, err = fmt.Fprintln(env.Stdout, "usage: quartermaster desk daemon submit --id <input_id> [--client ID] [--json] <text>")
+		_, err = fmt.Fprintln(env.Stdout, "usage: quartermaster desk daemon submit --id <input_id> [--client ID] [--attach <image>] [--json] [<text>]")
 		return err
 	}
-	if err != nil || *inputID == "" || len(pos) == 0 {
-		return errors.New("usage: quartermaster desk daemon submit --id <input_id> [--client ID] [--json] <text>")
+	if err != nil || *inputID == "" || (len(pos) == 0 && len(attachPaths) == 0) {
+		return errors.New("usage: quartermaster desk daemon submit --id <input_id> [--client ID] [--attach <image>] [--json] [<text>]")
+	}
+	if len(attachPaths) > deskAttachmentMaxPerMessage {
+		return fmt.Errorf("too many --attach images (%d; max %d per message)", len(attachPaths), deskAttachmentMaxPerMessage)
 	}
 	c, ok := DialDeskDaemon()
 	if !ok {
 		return errDeskDaemonDown
 	}
+	var attIDs []string
+	for _, p := range attachPaths {
+		staged, aerr := loadDeskLocalImageFile(p)
+		if aerr != nil {
+			return fmt.Errorf("attach %s: %w", p, aerr)
+		}
+		ref, serr := StoreDeskAttachment(staged.Data, staged.Ref.Name)
+		if serr != nil {
+			return fmt.Errorf("store attachment %s: %w", p, serr)
+		}
+		attIDs = append(attIDs, ref.ID)
+	}
 	rec, deduped, err := c.Submit(context.Background(), DeskSubmitInput{
-		InputID:  *inputID,
-		ClientID: *clientID,
-		Text:     strings.Join(pos, " "),
+		InputID:       *inputID,
+		ClientID:      *clientID,
+		Text:          strings.Join(pos, " "),
+		AttachmentIDs: attIDs,
 	})
 	if err != nil {
 		return err

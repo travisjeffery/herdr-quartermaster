@@ -122,6 +122,10 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 	}
 	if k == "\x03" { // Ctrl-C: never swallowed by bracketed paste mode
 		wasPaste := m.inPaste
+		if wasPaste && m.pasteBuf.Len() > 0 {
+			m.draft.Insert(m.pasteBuf.String(), m.newID)
+		}
+		m.pasteBuf.Reset()
 		m.inPaste = false
 		m.lastPasteCR = false
 		if wasPaste && m.KeybindMode() == deskAttachKeybindVim && m.VimSubmode() == deskAttachVimNormal {
@@ -129,7 +133,7 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 		}
 		m.editor.clearVimPending()
 		m.editor.resetEmacsTransient()
-		if m.draft.Text == "" || m.confirmDetach {
+		if !m.draft.HasContent() || m.confirmDetach {
 			m.quit = true
 			m.setStatus("Detaching (background desk daemon stays running).", "")
 			return deskAttachAction{}
@@ -146,6 +150,7 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 	if k == "\x1b[200~" {
 		m.inPaste = true
 		m.lastPasteCR = false
+		m.pasteBuf.Reset()
 		m.confirmDetach = false
 		m.editor.resetEmacsTransient()
 		if m.KeybindMode() == deskAttachKeybindVim && !m.draft.Sending {
@@ -157,6 +162,22 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 	if k == "\x1b[201~" {
 		m.inPaste = false
 		m.lastPasteCR = false
+		pasted := m.pasteBuf.String()
+		m.pasteBuf.Reset()
+		if paths, ok := parseDeskPastedImagePaths(pasted); ok {
+			if m.KeybindMode() == deskAttachKeybindVim && m.VimSubmode() == deskAttachVimNormal {
+				m.vimFlushInsertUndoSnap()
+				m.draft.Cursor = vimClampNormalPos(m.draft.runes(), m.draft.Cursor)
+			}
+			return m.beginImageRead(deskAttachAction{
+				Kind:         deskAttachActionAttachPaths,
+				Paths:        paths,
+				FallbackText: pasted,
+			})
+		}
+		if pasted != "" {
+			m.draft.Insert(pasted, m.newID)
+		}
 		if m.KeybindMode() == deskAttachKeybindVim && m.VimSubmode() == deskAttachVimNormal {
 			m.vimFlushInsertUndoSnap()
 			m.draft.Cursor = vimClampNormalPos(m.draft.runes(), m.draft.Cursor)
@@ -167,19 +188,19 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 		switch k {
 		case "\r":
 			m.lastPasteCR = true
-			m.draft.Insert("\n", m.newID)
+			m.pasteBuf.WriteByte('\n')
 		case "\n":
 			if !m.lastPasteCR {
-				m.draft.Insert("\n", m.newID)
+				m.pasteBuf.WriteByte('\n')
 			}
 			m.lastPasteCR = false
 		case "\t":
 			m.lastPasteCR = false
-			m.draft.Insert("    ", m.newID)
+			m.pasteBuf.WriteString("    ")
 		default:
 			m.lastPasteCR = false
 			if r, _ := utf8.DecodeRuneInString(k); unicode.IsPrint(r) && utf8.RuneCountInString(k) == 1 {
-				m.draft.Insert(k, m.newID)
+				m.pasteBuf.WriteString(k)
 			}
 		}
 		return deskAttachAction{}
@@ -189,6 +210,17 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 
 	// Client-level shortcuts shared across all editor keybind modes.
 	switch k {
+	case "\x16", "\x1bv", "\x1bV", "\x1b[118;3u", "\x1b[118;5u": // Ctrl-V / Alt-V: paste image from clipboard
+		m.editor.resetEmacsTransient()
+		m.editor.clearVimPending()
+		return m.beginImageRead(deskAttachAction{Kind: deskAttachActionPasteImage})
+
+	case "\x18": // Ctrl-X: remove last pending image attachment
+		m.editor.resetEmacsTransient()
+		m.editor.clearVimPending()
+		m.RemoveLastAttachment()
+		return deskAttachAction{}
+
 	case "\x0f": // Ctrl-O: toggle responses-only mode (hide thinking & tools)
 		m.editor.resetEmacsTransient()
 		m.editor.clearVimPending()
@@ -583,6 +615,10 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 				meta += "  via " + shortDisplayID(it.ClientID)
 			}
 			addRow(ansiBold+badgeStyle, rpcViewOneLine(meta))
+			for i, att := range it.Attachments {
+				label := fmt.Sprintf("    [image #%d] %s", i+1, formatDeskAttachmentSummary(att))
+				addRow(ansiCyan, rpcViewOneLine(label))
+			}
 			if it.Text != "" {
 				addWrapped("", "    ", it.Text)
 			}
@@ -685,26 +721,26 @@ func (m *deskAttachModel) modeHintLine() string {
 	if m.responsesOnly {
 		switch m.KeybindMode() {
 		case deskAttachKeybindDefault:
-			return "RESPONSES-ONLY: Ctrl-O /activity show all · Ctrl-T thinking · Enter send · Alt+Enter newline · Arrows/Home/End edit · PgUp/PgDn scroll · /keybinds /detach"
+			return "RESPONSES-ONLY: Ctrl-O /activity · Ctrl-T thinking · Enter send · Alt+Enter newline · Alt+V/Ctrl-V image · PgUp/PgDn scroll · /keybinds /detach"
 		case deskAttachKeybindVim:
 			if m.VimSubmode() == deskAttachVimNormal {
-				return "VIM NORMAL · RESPONSES-ONLY: Ctrl-O /activity · h/j/k/l w/b/e 0/^/$ · i/a/o insert · Ctrl-U/D scroll · /keybinds /detach"
+				return "VIM NORMAL · RESPONSES-ONLY: Ctrl-O /activity · h/j/k/l w/b/e 0/^/$ · i/a/o insert · Alt+V/Ctrl-V image · Ctrl-U/D scroll · /keybinds /detach"
 			}
-			return "VIM INSERT · RESPONSES-ONLY: Ctrl-O /activity · Ctrl-T thinking · Esc normal · Enter send · Alt+Enter newline · Ctrl-C /detach"
+			return "VIM INSERT · RESPONSES-ONLY: Ctrl-O /activity · Ctrl-T thinking · Esc normal · Enter send · Alt+V/Ctrl-V image · Ctrl-C /detach"
 		default:
-			return "RESPONSES-ONLY: Ctrl-O /activity show all · Ctrl-T thinking · Enter send · Alt+Enter newline · Ctrl-A/E/B/F/K/U/W/Y/D · /keybinds /detach"
+			return "RESPONSES-ONLY: Ctrl-O /activity · Ctrl-T thinking · Enter send · Alt+Enter newline · Alt+V/Ctrl-V image · Ctrl-A/E/B/F/K/U/W/Y/D · /keybinds /detach"
 		}
 	}
 	switch m.KeybindMode() {
 	case deskAttachKeybindDefault:
-		return "Enter send · Alt+Enter newline · Arrows/Home/End edit · Ctrl-O responses-only · Ctrl-T thinking · PgUp/PgDn scroll · /keybinds /detach"
+		return "Enter send · Alt+Enter newline · Alt+V/Ctrl-V image · Arrows/Home/End edit · Ctrl-O responses-only · Ctrl-T thinking · PgUp/PgDn scroll · /keybinds /detach"
 	case deskAttachKeybindVim:
 		if m.VimSubmode() == deskAttachVimNormal {
-			return "VIM NORMAL: h/j/k/l w/b/e 0/^/$ · i/a/I/A/o/O insert · x/dd/dw/cc/yy/p/u · Ctrl-U/D scroll · Ctrl-O responses-only · /keybinds /detach"
+			return "VIM NORMAL: h/j/k/l w/b/e 0/^/$ · i/a/I/A/o/O insert · x/dd/dw/cc/yy/p/u · Alt+V/Ctrl-V image · Ctrl-U/D scroll · Ctrl-O responses-only · /keybinds /detach"
 		}
-		return "VIM INSERT: Esc normal · Enter send · Alt+Enter newline · Ctrl-O responses-only · Ctrl-T thinking · Ctrl-C /detach"
+		return "VIM INSERT: Esc normal · Enter send · Alt+Enter newline · Alt+V/Ctrl-V image · Ctrl-O responses-only · Ctrl-T thinking · Ctrl-C /detach"
 	default:
-		return "Enter send · Alt+Enter newline · Ctrl-A/E/B/F/K/U/W/Y/D Alt-B/F/D · Ctrl-O responses-only · Ctrl-T thinking · /keybinds /detach"
+		return "Enter send · Alt+Enter newline · Alt+V/Ctrl-V image · Ctrl-A/E/B/F/K/U/W/Y/D Alt-B/F/D · Ctrl-O responses-only · Ctrl-T thinking · /keybinds /detach"
 	}
 }
 
@@ -769,6 +805,18 @@ func deskAttachRenderBlockCursorLines(r []rune, cursor, avail int) (lines []stri
 	return lines, cursorLine
 }
 
+func (m *deskAttachModel) renderPendingAttachmentRow(w int) string {
+	if len(m.draft.Attachments) == 0 {
+		return ""
+	}
+	chips := make([]string, 0, len(m.draft.Attachments))
+	for i, att := range m.draft.Attachments {
+		chips = append(chips, fmt.Sprintf("[%d: %s]", i+1, formatDeskAttachmentSummary(att.Ref)))
+	}
+	line := "attachments: " + strings.Join(chips, "  ") + "  (Ctrl-X remove)"
+	return deskAttachStyleLine(ansiCyan, rpcViewOneLine(line), w)
+}
+
 func (m *deskAttachModel) renderComposerRows(w, maxRows int) []string {
 	w = max(12, w)
 	maxRows = max(1, maxRows)
@@ -791,13 +839,15 @@ func (m *deskAttachModel) renderComposerRows(w, maxRows int) []string {
 	avail := max(4, w-prefixWidth)
 
 	if m.draft.Text == "" {
-		placeholder := "Type a message or /new /activity /responses /reconcile /ack /status /keybinds /detach…"
-		if !m.alive {
+		placeholder := "Type a message, Alt+V/Ctrl-V image, or /attach /new /activity /keybinds /detach…"
+		if len(m.draft.Attachments) > 0 {
+			placeholder = "Add a caption or press Enter to send attached image(s) (Ctrl-X remove)…"
+		} else if !m.alive {
 			placeholder = "Daemon offline — draft here is preserved until reconnect…"
 		} else if isVimNormal {
-			placeholder = "NORMAL — i/a/o insert · h/j/k/l scroll · /keybinds /detach…"
+			placeholder = "NORMAL — i/a/o insert · h/j/k/l scroll · Alt+V/Ctrl-V image · /keybinds /detach…"
 		} else if isVim {
-			placeholder = "Type a message (Esc for NORMAL) or /keybinds /detach…"
+			placeholder = "Type a message (Esc for NORMAL), Alt+V/Ctrl-V image, or /keybinds /detach…"
 		}
 		cursorMark := "▏"
 		if isVimNormal {
@@ -862,10 +912,15 @@ func (m *deskAttachModel) renderStatusLine(w int) string {
 	if m.statusMsg != "" {
 		parts = append(parts, m.statusMsg)
 	}
-	if m.draft.RetryReady() {
+	if n := m.draft.pendingImageReads; n > 0 {
+		parts = append(parts, fmt.Sprintf("image reads pending: %d", n))
+	} else if m.draft.RetryReady() {
 		parts = append(parts, fmt.Sprintf("retry ready (%s)", shortDisplayID(m.draft.InputID)))
-	} else if m.draft.Text != "" && m.draft.InputID != "" {
+	} else if m.draft.HasContent() && m.draft.InputID != "" {
 		parts = append(parts, fmt.Sprintf("draft (%s)", shortDisplayID(m.draft.InputID)))
+	}
+	if len(m.draft.Attachments) > 0 {
+		parts = append(parts, fmt.Sprintf("%d/%d image(s)", len(m.draft.Attachments), deskAttachmentMaxPerMessage))
 	}
 	if !m.stickToBottom && m.lastTotalRows > m.lastViewRows {
 		parts = append(parts, fmt.Sprintf("scrolled %d/%d (Ctrl-G live)", m.scrollFromTop+m.lastViewRows, m.lastTotalRows))
@@ -973,13 +1028,18 @@ func (m *deskAttachModel) Render(w, h int, _ time.Time) string {
 
 	composerMax := min(4, max(1, h/5))
 	composerRows := m.renderComposerRows(w, composerMax)
-	// Bottom block: divider + status + composerRows + hint.
-	bottomCount := 1 + 1 + len(composerRows) + 1
+	attachRow := m.renderPendingAttachmentRow(w)
+	attachRowCount := 0
+	if attachRow != "" {
+		attachRowCount = 1
+	}
+	// Bottom block: divider + status + optional attachment chip row + composerRows + hint.
+	bottomCount := 1 + 1 + attachRowCount + len(composerRows) + 1
 	// Ensure at least one timeline row survives on compact terminals by
 	// trimming composer rows first, then optional banners if needed.
 	for len(top)+bottomCount+1 > h && len(composerRows) > 1 {
 		composerRows = composerRows[:len(composerRows)-1]
-		bottomCount = 1 + 1 + len(composerRows) + 1
+		bottomCount = 1 + 1 + attachRowCount + len(composerRows) + 1
 	}
 	for len(top)+bottomCount+1 > h && len(top) > 2 {
 		// Drop the last optional banner right before the top divider.
@@ -1010,6 +1070,9 @@ func (m *deskAttachModel) Render(w, h int, _ time.Time) string {
 	screen = append(screen, visible...)
 	screen = append(screen, deskAttachStyleLine(ansiDim, strings.Repeat("─", w), w))
 	screen = append(screen, m.renderStatusLine(w))
+	if attachRow != "" {
+		screen = append(screen, attachRow)
+	}
 	screen = append(screen, composerRows...)
 	screen = append(screen, deskAttachStyleLine(ansiDim, rpcViewOneLine(hint), w))
 

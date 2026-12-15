@@ -53,6 +53,9 @@ var tapInboxEmbeddedTriageActionsJS string
 //go:embed web/inbox/sidebar.js
 var tapInboxEmbeddedSidebarJS string
 
+//go:embed web/inbox/desk_attachments.js
+var tapInboxEmbeddedAttachmentsJS string
+
 //go:embed web/inbox/desk.js
 var tapInboxEmbeddedJS string
 
@@ -76,7 +79,7 @@ func newTapCSPNonce() string {
 // tapDenyFraming.
 func tapInboxMetaCSP(nonce string) string {
 	return "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce +
-		"'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; font-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+		"'; connect-src 'self'; img-src 'self' data: blob:; manifest-src 'self'; font-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
 }
 
 var (
@@ -95,6 +98,7 @@ func init() {
 			tapInboxEmbeddedAutonomyMenuJS + "\n" +
 			tapInboxEmbeddedTriageActionsJS + "\n" +
 			tapInboxEmbeddedSidebarJS + "\n" +
+			tapInboxEmbeddedAttachmentsJS + "\n" +
 			tapInboxEmbeddedJS + "\n" +
 			tapWebAuthnEmbeddedJS,
 	)

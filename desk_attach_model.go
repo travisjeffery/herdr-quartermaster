@@ -74,6 +74,7 @@ type deskAttachItem struct {
 	InputID       string
 	ClientID      string
 	Text          string
+	Attachments   []DeskAttachmentRef
 	InputState    string
 	ErrorMsg      string
 	ReconcileNote string
@@ -117,33 +118,42 @@ const (
 	deskAttachActionAck           deskAttachActionKind = "ack"
 	deskAttachActionStatus        deskAttachActionKind = "status"
 	deskAttachActionResync        deskAttachActionKind = "resync"
+	deskAttachActionPasteImage    deskAttachActionKind = "paste_image"
+	deskAttachActionAttachPaths   deskAttachActionKind = "attach_paths"
 )
 
 // deskAttachAction is an asynchronous RPC requested by the model in response
 // to user input. None of these actions can ever stop the daemon or answer an
 // operator prompt/approval decision card.
 type deskAttachAction struct {
-	Kind       deskAttachActionKind
-	InputID    string
-	Text       string
-	Generation string
-	Fresh      bool
-	Reason     string
-	Decision   string
-	Note       string
-	IDs        []string
+	Kind         deskAttachActionKind
+	InputID      string
+	Text         string
+	Attachments  []deskStagedAttachment
+	Paths        []string
+	FallbackText string
+	Explicit     bool
+	Generation   string
+	Fresh        bool
+	Reason       string
+	Decision     string
+	Note         string
+	IDs          []string
 }
 
 // deskAttachDraft holds the client-owned composer buffer and its stable
 // per-draft input_id. Incoming stream events, reconnects, snapshot resets, and
 // context rotations never mutate or clear this struct.
 type deskAttachDraft struct {
-	Text          string
-	Cursor        int // rune index in Text
-	InputID       string
-	AttemptedRaw  string // exact composer text of an in-flight or failed submit attempt
-	AttemptedText string // exact submitted payload of an in-flight or failed submit attempt
-	Sending       bool
+	Text                   string
+	Cursor                 int // rune index in Text
+	Attachments            []deskStagedAttachment
+	InputID                string
+	AttemptedRaw           string // exact composer text of an in-flight or failed submit attempt
+	AttemptedText          string // exact submitted payload of an in-flight or failed submit attempt
+	AttemptedAttachmentSig string // exact attachment signature of an in-flight or failed submit attempt
+	Sending                bool
+	pendingImageReads      int // requested by the UI, not yet applied to this draft
 }
 
 func newDeskAttachID(prefix string) string {
@@ -168,22 +178,40 @@ func (d *deskAttachDraft) clampCursor() {
 	}
 }
 
+func (d *deskAttachDraft) HasContent() bool {
+	return d.Text != "" || len(d.Attachments) > 0 || d.pendingImageReads > 0
+}
+
+func (d *deskAttachDraft) AttachmentSignature() string {
+	if len(d.Attachments) == 0 {
+		return ""
+	}
+	parts := make([]string, len(d.Attachments))
+	for i, a := range d.Attachments {
+		parts[i] = fmt.Sprintf("%s:%d:%s", a.Ref.SHA256, a.Ref.Bytes, a.Ref.Name)
+	}
+	return strings.Join(parts, "|")
+}
+
 func (d *deskAttachDraft) syncIDAfterEdit(newID func() string) {
-	if d.Text == "" {
+	if !d.HasContent() {
 		if !d.Sending {
 			d.InputID = ""
 			d.AttemptedRaw = ""
 			d.AttemptedText = ""
+			d.AttemptedAttachmentSig = ""
 		}
 		d.Cursor = 0
 		return
 	}
-	// Editing text after an attempted submit produces a distinct payload, so
-	// rotate input_id to avoid a 409 conflict if the previous attempt reached
-	// the daemon before a transport error.
-	if d.AttemptedRaw != "" && d.Text != d.AttemptedRaw {
+	// Editing text or attachments after an attempted submit produces a distinct
+	// payload, so rotate input_id to avoid a 409 conflict if the previous
+	// attempt reached the daemon before a transport error.
+	if (d.AttemptedRaw != "" || d.AttemptedAttachmentSig != "") &&
+		(d.Text != d.AttemptedRaw || d.AttachmentSignature() != d.AttemptedAttachmentSig) {
 		d.AttemptedRaw = ""
 		d.AttemptedText = ""
+		d.AttemptedAttachmentSig = ""
 		d.InputID = newID()
 		return
 	}
@@ -192,10 +220,51 @@ func (d *deskAttachDraft) syncIDAfterEdit(newID func() string) {
 	}
 }
 
-// RetryReady reports whether the current composer text matches a prior
-// failed/unconfirmed submit attempt and will reuse the same input_id.
+// RetryReady reports whether the current composer text and attachments match a
+// prior failed/unconfirmed submit attempt and will reuse the same input_id.
 func (d *deskAttachDraft) RetryReady() bool {
-	return d.InputID != "" && d.AttemptedRaw != "" && d.Text == d.AttemptedRaw
+	return d.pendingImageReads == 0 && d.InputID != "" &&
+		(d.AttemptedRaw != "" || d.AttemptedAttachmentSig != "") &&
+		d.Text == d.AttemptedRaw &&
+		d.AttachmentSignature() == d.AttemptedAttachmentSig
+}
+
+func (d *deskAttachDraft) AddAttachment(att deskStagedAttachment, newID func() string) error {
+	if d.Sending {
+		return errors.New("submission in flight")
+	}
+	if len(d.Attachments) >= deskAttachmentMaxPerMessage {
+		return fmt.Errorf("maximum %d images per message", deskAttachmentMaxPerMessage)
+	}
+	d.Attachments = append(d.Attachments, att)
+	d.syncIDAfterEdit(newID)
+	return nil
+}
+
+func (d *deskAttachDraft) RemoveAttachment(idx int, newID func() string) (deskStagedAttachment, bool) {
+	if d.Sending || idx < 0 || idx >= len(d.Attachments) {
+		return deskStagedAttachment{}, false
+	}
+	removed := d.Attachments[idx]
+	d.Attachments = append(d.Attachments[:idx], d.Attachments[idx+1:]...)
+	d.syncIDAfterEdit(newID)
+	return removed, true
+}
+
+func (d *deskAttachDraft) ClearAttachments(newID func() string) int {
+	if d.Sending || len(d.Attachments) == 0 {
+		return 0
+	}
+	n := len(d.Attachments)
+	d.Attachments = nil
+	d.syncIDAfterEdit(newID)
+	return n
+}
+
+func (d *deskAttachDraft) ClearTextOnly(newID func() string) {
+	d.Text = ""
+	d.Cursor = 0
+	d.syncIDAfterEdit(newID)
 }
 
 func (d *deskAttachDraft) Insert(s string, newID func() string) {
@@ -320,8 +389,10 @@ func (d *deskAttachDraft) MoveEnd() {
 func (d *deskAttachDraft) SetFresh(text string, newID func() string) {
 	d.Text = text
 	d.Cursor = len([]rune(text))
+	d.Attachments = nil
 	d.AttemptedRaw = ""
 	d.AttemptedText = ""
+	d.AttemptedAttachmentSig = ""
 	if text == "" {
 		d.InputID = ""
 	} else {
@@ -332,9 +403,11 @@ func (d *deskAttachDraft) SetFresh(text string, newID func() string) {
 func (d *deskAttachDraft) Clear() {
 	d.Text = ""
 	d.Cursor = 0
+	d.Attachments = nil
 	d.InputID = ""
 	d.AttemptedRaw = ""
 	d.AttemptedText = ""
+	d.AttemptedAttachmentSig = ""
 }
 
 // deskAttachModel owns the complete UI and stream projection state of one
@@ -385,6 +458,7 @@ type deskAttachModel struct {
 	lastViewRows  int
 	inPaste       bool
 	lastPasteCR   bool
+	pasteBuf      strings.Builder
 	confirmDetach bool
 	quit          bool
 
@@ -851,7 +925,10 @@ func (m *deskAttachModel) applyEvent(ev DeskUIEvent, fromSnapshot bool) {
 
 	switch ev.Kind {
 	case DeskUIEventInputAdmitted:
-		m.ensureUserItem(ev.InputID, ev.ClientID, ev.Text, ev.At, firstNonEmpty(ev.InputState, DeskInputAdmitted), "", ev.Truncated, false)
+		it := m.ensureUserItem(ev.InputID, ev.ClientID, ev.Text, ev.At, firstNonEmpty(ev.InputState, DeskInputAdmitted), "", ev.Truncated, false)
+		if len(ev.Attachments) > 0 {
+			it.Attachments = slices.Clone(ev.Attachments)
+		}
 
 	case DeskUIEventInputState:
 		m.applyInputStateEvent(ev, fromSnapshot)
@@ -1037,6 +1114,9 @@ func (m *deskAttachModel) ApplySnapshot(snap DeskDaemonSnapshot) {
 			rec.State == DeskInputAccepted || rec.State == DeskInputUncertain
 		if inTimeline || isActive {
 			it := m.ensureUserItem(rec.InputID, rec.ClientID, rec.Text, rec.AdmittedAt, rec.State, rec.Error, false, true)
+			if len(rec.Attachments) > 0 {
+				it.Attachments = slices.Clone(rec.Attachments)
+			}
 			if rec.State == DeskInputReconciled {
 				it.ReconcileNote = formatReconcileSummary(rec.ReconcileDecision, rec.ReconcileNote)
 			}
@@ -1127,7 +1207,18 @@ func (m *deskAttachModel) appendLocalNotice(text string, isErr bool) {
 }
 
 func (m *deskAttachModel) ApplySubmitResult(inputID, text string, rec DeskInputRecord, deduped bool, err error) {
+	m.ApplySubmitResultWithRefs(inputID, text, nil, rec, deduped, err)
+}
+
+func (m *deskAttachModel) ApplySubmitResultWithRefs(inputID, text string, storedRefs []DeskAttachmentRef, rec DeskInputRecord, deduped bool, err error) {
 	m.draft.Sending = false
+	if len(storedRefs) > 0 {
+		for i := 0; i < len(storedRefs) && i < len(m.draft.Attachments); i++ {
+			if storedRefs[i].ID != "" && m.draft.Attachments[i].Ref.SHA256 == storedRefs[i].SHA256 {
+				m.draft.Attachments[i].Ref = storedRefs[i]
+			}
+		}
+	}
 	if err != nil {
 		var de *DeskDaemonError
 		if errors.As(err, &de) && de.Code == DeskDaemonCodeConflict {
@@ -1135,7 +1226,8 @@ func (m *deskAttachModel) ApplySubmitResult(inputID, text string, rec DeskInputR
 			// assign a fresh input_id so they can explicitly re-submit.
 			m.draft.AttemptedRaw = ""
 			m.draft.AttemptedText = ""
-			if m.draft.Text != "" {
+			m.draft.AttemptedAttachmentSig = ""
+			if m.draft.HasContent() {
 				m.draft.InputID = m.newID()
 			}
 			m.setStatus("Input ID conflict: "+de.Error()+" — draft preserved with fresh ID", "err")
@@ -1149,13 +1241,19 @@ func (m *deskAttachModel) ApplySubmitResult(inputID, text string, rec DeskInputR
 			m.alive = false
 			m.conn = deskAttachConnOffline
 		}
-		// Preserve exact draft text AND stable input_id for idempotent retry.
+		// Preserve exact draft text, attachments, AND stable input_id for idempotent retry.
 		m.setStatus(fmt.Sprintf("Submit failed (%v) — draft preserved; press Enter to retry (%s)", err, shortDisplayID(inputID)), "warn")
 		return
 	}
 
-	m.ensureUserItem(rec.InputID, rec.ClientID, rec.Text, rec.AdmittedAt, rec.State, rec.Error, false, false)
-	if m.draft.InputID == inputID && m.draft.Text == m.draft.AttemptedRaw && m.draft.AttemptedText == text {
+	it := m.ensureUserItem(rec.InputID, rec.ClientID, rec.Text, rec.AdmittedAt, rec.State, rec.Error, false, false)
+	if len(rec.Attachments) > 0 {
+		it.Attachments = slices.Clone(rec.Attachments)
+	}
+	if m.draft.InputID == inputID &&
+		m.draft.Text == m.draft.AttemptedRaw &&
+		m.draft.AttemptedText == text &&
+		m.draft.AttachmentSignature() == m.draft.AttemptedAttachmentSig {
 		m.clearDraft()
 	}
 	if deduped {
@@ -1164,6 +1262,93 @@ func (m *deskAttachModel) ApplySubmitResult(inputID, text string, rec DeskInputR
 		m.setStatus("Admitted "+shortDisplayID(rec.InputID), "ok")
 	}
 	m.stickToBottom = true
+}
+
+// Register the read on the UI thread before returning the asynchronous action.
+// Enter cannot send or replace this draft until every result has been applied.
+func (m *deskAttachModel) beginImageRead(act deskAttachAction) deskAttachAction {
+	if m.draft.Sending {
+		m.setStatus("Submission already in flight…", "warn")
+		return deskAttachAction{}
+	}
+	if m.draft.pendingImageReads >= deskAttachmentMaxPerMessage {
+		m.setStatus("Wait for the pending image reads to finish.", "warn")
+		return deskAttachAction{}
+	}
+	if act.Kind == deskAttachActionPasteImage {
+		if len(m.draft.Attachments) >= deskAttachmentMaxPerMessage {
+			m.setStatus(fmt.Sprintf("Maximum %d images per message.", deskAttachmentMaxPerMessage), "warn")
+			return deskAttachAction{}
+		}
+		m.setStatus("Reading image from clipboard…", "")
+	} else {
+		m.setStatus("Loading image attachment…", "")
+	}
+	m.draft.pendingImageReads++
+	return act
+}
+
+func (m *deskAttachModel) ApplyStagedAttachments(atts []deskStagedAttachment, fallbackText string, explicit bool, err error) {
+	m.draft.pendingImageReads--
+	if err != nil {
+		m.setStatus("Image attach failed: "+err.Error(), "err")
+		return
+	}
+	if len(atts) == 0 {
+		if fallbackText != "" && !explicit {
+			if m.KeybindMode() == deskAttachKeybindVim && !m.draft.Sending {
+				m.vimEnsureInsertUndoSnap()
+			}
+			m.draft.Insert(fallbackText, m.newID)
+			m.setStatus("Inserted pasted path as text.", "")
+			if m.KeybindMode() == deskAttachKeybindVim && m.VimSubmode() == deskAttachVimNormal {
+				m.vimFlushInsertUndoSnap()
+				m.draft.Cursor = vimClampNormalPos(m.draft.runes(), m.draft.Cursor)
+			}
+		}
+		return
+	}
+	added := 0
+	var lastRef DeskAttachmentRef
+	var addErr error
+	for _, att := range atts {
+		if aerr := m.draft.AddAttachment(att, m.newID); aerr != nil {
+			addErr = aerr
+			break
+		}
+		lastRef = att.Ref
+		added++
+	}
+	if addErr != nil && added == 0 {
+		m.setStatus("Image attach refused: "+addErr.Error(), "err")
+		return
+	}
+	if added == 1 && addErr == nil {
+		m.setStatus(fmt.Sprintf("Attached %s (%d/%d · Ctrl-X to remove)", formatDeskAttachmentSummary(lastRef), len(m.draft.Attachments), deskAttachmentMaxPerMessage), "ok")
+		return
+	}
+	if addErr != nil {
+		m.setStatus(fmt.Sprintf("Attached %d image(s) (%d/%d); %v", added, len(m.draft.Attachments), deskAttachmentMaxPerMessage, addErr), "warn")
+		return
+	}
+	m.setStatus(fmt.Sprintf("Attached %d images (%d/%d · Ctrl-X to remove)", added, len(m.draft.Attachments), deskAttachmentMaxPerMessage), "ok")
+}
+
+func (m *deskAttachModel) RemoveLastAttachment() bool {
+	if m.draft.Sending {
+		m.setStatus("Submission already in flight…", "warn")
+		return false
+	}
+	if len(m.draft.Attachments) == 0 {
+		m.setStatus("No pending image attachments.", "")
+		return false
+	}
+	removed, ok := m.draft.RemoveAttachment(len(m.draft.Attachments)-1, m.newID)
+	if !ok {
+		return false
+	}
+	m.setStatus(fmt.Sprintf("Removed %s (%d/%d attached)", sanitizeDeskAttachmentName(removed.Ref.Name, removed.Ref.MIMEType), len(m.draft.Attachments), deskAttachmentMaxPerMessage), "")
+	return true
 }
 
 func formatReconcileSummary(decision, note string) string {
@@ -1313,17 +1498,21 @@ func (m *deskAttachModel) ApplyStatusResult(st DeskDaemonStatus, err error) {
 	m.setStatus(fmt.Sprintf("Daemon %s (session %s · seq %d)", st.Phase, shortDisplayID(st.SessionID), max(st.LastSeq, m.lastSeq)), "ok")
 }
 
-// SubmitComposer executes a slash command or submits the current draft with its
-// stable per-draft input_id.
+// SubmitComposer executes a slash command or submits the current draft (text
+// and/or staged image attachments) with its stable per-draft input_id.
 func (m *deskAttachModel) SubmitComposer() deskAttachAction {
 	if m.draft.Sending {
 		m.setStatus("Submission already in flight…", "warn")
 		return deskAttachAction{}
 	}
+	if m.draft.pendingImageReads > 0 {
+		m.setStatus("Image read in progress — press Enter again when it finishes.", "warn")
+		return deskAttachAction{}
+	}
 	m.confirmDetach = false
 	raw := m.draft.Text
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" && len(m.draft.Attachments) == 0 {
 		m.setStatus("Message cannot be empty.", "warn")
 		return deskAttachAction{}
 	}
@@ -1345,21 +1534,29 @@ func (m *deskAttachModel) SubmitComposer() deskAttachAction {
 
 func (m *deskAttachModel) beginPromptSubmit(text string) deskAttachAction {
 	raw := m.draft.Text
+	attSig := m.draft.AttachmentSignature()
 	if m.draft.InputID == "" {
 		m.draft.InputID = m.newID()
-	} else if m.draft.AttemptedText != "" && m.draft.AttemptedText != text {
+	} else if (m.draft.AttemptedText != "" || m.draft.AttemptedAttachmentSig != "") &&
+		(m.draft.AttemptedText != text || m.draft.AttemptedAttachmentSig != attSig) {
 		m.draft.InputID = m.newID()
 	}
 	inputID := m.draft.InputID
 	m.draft.AttemptedRaw = raw
 	m.draft.AttemptedText = text
+	m.draft.AttemptedAttachmentSig = attSig
 	m.draft.Sending = true
 	m.stickToBottom = true
-	m.setStatus("Submitting "+shortDisplayID(inputID)+"…", "")
+	if len(m.draft.Attachments) > 0 {
+		m.setStatus(fmt.Sprintf("Submitting %s (%d image(s))…", shortDisplayID(inputID), len(m.draft.Attachments)), "")
+	} else {
+		m.setStatus("Submitting "+shortDisplayID(inputID)+"…", "")
+	}
 	return deskAttachAction{
-		Kind:    deskAttachActionSubmit,
-		InputID: inputID,
-		Text:    text,
+		Kind:        deskAttachActionSubmit,
+		InputID:     inputID,
+		Text:        text,
+		Attachments: slices.Clone(m.draft.Attachments),
 	}
 }
 
@@ -1460,41 +1657,59 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		m.setStatus("Acknowledging "+strings.Join(args, ", ")+"…", "")
 		return deskAttachAction{Kind: deskAttachActionAck, IDs: args}
 
+	case "/attach":
+		m.draft.ClearTextOnly(m.newID)
+		m.editor.resetAfterDraftClear()
+		return m.execAttachSlash(strings.TrimSpace(strings.TrimPrefix(line, fields[0])))
+
+	case "/unattach":
+		m.draft.ClearTextOnly(m.newID)
+		m.editor.resetAfterDraftClear()
+		return m.execUnattachSlash(args)
+
 	case "/status":
-		m.clearDraft()
+		m.draft.ClearTextOnly(m.newID)
+		m.editor.resetAfterDraftClear()
 		m.setStatus("Checking desk daemon status…", "")
 		return deskAttachAction{Kind: deskAttachActionStatus}
 
 	case "/responses":
-		m.clearDraft()
+		m.draft.ClearTextOnly(m.newID)
+		m.editor.resetAfterDraftClear()
 		return m.execResponsesSlash(args)
 
 	case "/activity":
-		m.clearDraft()
+		m.draft.ClearTextOnly(m.newID)
+		m.editor.resetAfterDraftClear()
 		return m.execActivitySlash(args)
 
 	case "/thinking":
-		m.clearDraft()
+		m.draft.ClearTextOnly(m.newID)
+		m.editor.resetAfterDraftClear()
 		m.toggleThinking()
 		return deskAttachAction{}
 
 	case "/keybinds":
-		m.clearDraft()
+		m.draft.ClearTextOnly(m.newID)
+		m.editor.resetAfterDraftClear()
 		return m.execKeybindsSlash(args)
 
 	case "/resync", "/reconnect":
-		m.clearDraft()
+		m.draft.ClearTextOnly(m.newID)
+		m.editor.resetAfterDraftClear()
 		m.setStatus("Resyncing snapshot and live stream…", "warn")
 		return deskAttachAction{Kind: deskAttachActionResync}
 
 	case "/latest", "/bottom":
-		m.clearDraft()
+		m.draft.ClearTextOnly(m.newID)
+		m.editor.resetAfterDraftClear()
 		m.stickToBottom = true
 		m.setStatus("Following live stream.", "")
 		return deskAttachAction{}
 
 	case "/help", "/?":
-		m.clearDraft()
+		m.draft.ClearTextOnly(m.newID)
+		m.editor.resetAfterDraftClear()
 		m.appendLocalNotice(deskAttachHelpText, false)
 		m.stickToBottom = true
 		m.setStatus("Showing client commands.", "")
@@ -1593,10 +1808,81 @@ func (m *deskAttachModel) execKeybindsSlash(args []string) deskAttachAction {
 	return deskAttachAction{}
 }
 
+func (m *deskAttachModel) execAttachSlash(rawArgs string) deskAttachAction {
+	if rawArgs == "" {
+		if len(m.draft.Attachments) == 0 {
+			m.setStatus("No pending images. Press Alt+V / Ctrl-V to paste clipboard image, or /attach <path>.", "")
+			return deskAttachAction{}
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Pending image attachments (%d/%d):\n", len(m.draft.Attachments), deskAttachmentMaxPerMessage)
+		for i, a := range m.draft.Attachments {
+			fmt.Fprintf(&b, "  %d. %s\n", i+1, formatDeskAttachmentSummary(a.Ref))
+		}
+		b.WriteString("Use Ctrl-X, Backspace (on empty input), `/attach rm <N>`, or `/attach clear` to remove.")
+		m.appendLocalNotice(b.String(), false)
+		m.setStatus(fmt.Sprintf("%d/%d image(s) staged", len(m.draft.Attachments), deskAttachmentMaxPerMessage), "")
+		return deskAttachAction{}
+	}
+	fields := strings.Fields(rawArgs)
+	switch strings.ToLower(fields[0]) {
+	case "paste":
+		return m.beginImageRead(deskAttachAction{Kind: deskAttachActionPasteImage})
+	case "clear":
+		n := m.draft.ClearAttachments(m.newID)
+		if n == 0 {
+			m.setStatus("No pending image attachments.", "")
+		} else {
+			m.setStatus(fmt.Sprintf("Cleared %d pending image(s).", n), "")
+		}
+		return deskAttachAction{}
+	case "rm", "remove":
+		return m.execUnattachSlash(fields[1:])
+	}
+	tokens := splitDeskPastedTokens(rawArgs)
+	if len(tokens) == 0 {
+		m.setStatus("Usage: /attach <path> | /attach paste | /attach rm <N> | /attach clear", "warn")
+		return deskAttachAction{}
+	}
+	return m.beginImageRead(deskAttachAction{
+		Kind:     deskAttachActionAttachPaths,
+		Paths:    tokens,
+		Explicit: true,
+	})
+}
+
+func (m *deskAttachModel) execUnattachSlash(args []string) deskAttachAction {
+	if len(args) == 0 {
+		m.RemoveLastAttachment()
+		return deskAttachAction{}
+	}
+	if strings.EqualFold(args[0], "all") {
+		n := m.draft.ClearAttachments(m.newID)
+		if n == 0 {
+			m.setStatus("No pending image attachments.", "")
+		} else {
+			m.setStatus(fmt.Sprintf("Cleared %d pending image(s).", n), "")
+		}
+		return deskAttachAction{}
+	}
+	n, err := strconv.Atoi(args[0])
+	if err != nil || n < 1 || n > len(m.draft.Attachments) {
+		m.setStatus(fmt.Sprintf("Invalid attachment index %q (have %d attached).", args[0], len(m.draft.Attachments)), "warn")
+		return deskAttachAction{}
+	}
+	removed, ok := m.draft.RemoveAttachment(n-1, m.newID)
+	if ok {
+		m.setStatus(fmt.Sprintf("Removed %s (%d/%d attached)", sanitizeDeskAttachmentName(removed.Ref.Name, removed.Ref.MIMEType), len(m.draft.Attachments), deskAttachmentMaxPerMessage), "")
+	}
+	return deskAttachAction{}
+}
+
 const deskAttachHelpText = `Client commands (chat client only — decisions stay in quartermaster board / answer):
   /new [--resume] [reason]          rotate settled model context (keeps timeline visible)
   /reconcile [<id> [decision] [n]]  list or reconcile uncertain inputs (or: /reconcile copy <id>)
   /ack [<id>...]                    acknowledge relayed delegation results or manual desk notices
+  /attach [<path>|paste|rm N|clear] attach local/clipboard image or manage pending images (max 4, 5 MiB)
+  /unattach [N|all]                 remove last, Nth, or all pending image attachments (Ctrl-X)
   /status                           fetch live daemon status
   /responses [on|off|all]           toggle or set responses-only mode (default on; hides thinking & tools, Ctrl-O)
   /activity [on|off]                toggle or set full thinking & tool activity visibility (Ctrl-O)
@@ -1605,7 +1891,7 @@ const deskAttachHelpText = `Client commands (chat client only — decisions stay
   /resync                           reload snapshot and reconnect live stream (Ctrl-R)
   /detach                           detach cleanly while leaving the background desk daemon running
   //<text>                          send literal text starting with '/'
-Shortcuts: Enter send · Alt+Enter/Ctrl-J newline · PgUp/PgDn scroll · Ctrl-G live tail · Ctrl-O responses/activity · Ctrl-T thinking · Ctrl-C detach (Esc also detaches when idle outside vim)`
+Shortcuts: Enter send · Alt+Enter/Ctrl-J newline · Alt+V/Ctrl-V paste image · Ctrl-X remove image · PgUp/PgDn scroll · Ctrl-G live tail · Ctrl-O responses/activity · Ctrl-T thinking · Ctrl-C detach (Esc also detaches when idle outside vim)`
 
 func parseReconcileSlashArgs(args []string) (inputID, decision, note string, err error) {
 	if len(args) == 0 {
@@ -1659,5 +1945,5 @@ func parseReconcileSlashArgs(args []string) (inputID, decision, note string, err
 // isIdleForEsc reports whether the attach client is idle enough for a bare Esc
 // keypress to detach cleanly without disrupting an active turn or unsent draft.
 func (m *deskAttachModel) isIdleForEsc() bool {
-	return m.draft.Text == "" && !m.draft.Sending && !m.busy && !m.rotating
+	return !m.draft.HasContent() && !m.draft.Sending && !m.busy && !m.rotating
 }
