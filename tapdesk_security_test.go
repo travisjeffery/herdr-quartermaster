@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html"
 	"io"
 	"net"
@@ -2276,5 +2277,244 @@ func TestTapDeskSecurityAutonomyLayer2ReadErrorFailsClosed(t *testing.T) {
 	}
 	if !resp2.OK || resp2.EffectiveLevel != 7 || resp2.Autonomy == nil || resp2.Autonomy.CanResumeWait || coordNotifies.Load() != 0 || workerPrompts.Load() != 0 {
 		t.Fatalf("unexpected resume_coordinator=false response: %+v coord=%d prompt=%d", resp2, coordNotifies.Load(), workerPrompts.Load())
+	}
+}
+
+func TestTapDeskSecurityCloseFailClosedAndXSSRedaction(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	cfg := defaultConfig()
+	cfg.Operator = "human"
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+	cfg.Hosts = map[string]HostConfig{
+		"worker-box": {TailnetNode: "worker-box"},
+	}
+
+	xss := `<script>alert('close-xss')</script><img src=x onerror=alert(9)>`
+	secretGH := "ghp_" + "SecretCloseToken1234567890"
+	secretBearer := "Bearer " + "secret-close-bearer-999"
+	secretTapPath := "/tap/AbCdEfGh1234.ZyXwVuTs9876"
+
+	beads := map[string]*Bead{
+		"open-1": {
+			ID: "open-1", Status: StatusOpen, Priority: 2, Title: "Open task " + xss,
+			CreatedAt: now.Add(-12 * 24 * time.Hour),
+			UpdatedAt: now.Add(-10 * 24 * time.Hour),
+		},
+		"closed-1": {
+			ID: "closed-1", Status: StatusClosed, Priority: 2, Title: "Already closed",
+			UpdatedAt: now,
+		},
+		"active-xss": {
+			ID: "active-xss", Status: StatusInProgress, Priority: 1, Title: "Worker XSS " + xss,
+			UpdatedAt: now,
+		},
+	}
+
+	var closeCalls, noteCalls, archiveCalls atomic.Int32
+	listBeads := func() ([]Bead, error) {
+		out := make([]Bead, 0, len(beads))
+		for _, b := range beads {
+			out = append(out, *b)
+		}
+		return out, nil
+	}
+
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:    listBeads,
+		nonClosed: listBeads,
+		agents: func() ([]Agent, error) {
+			return []Agent{{Name: "active-xss", Kind: "pi", Status: "idle", PaneID: "p-1"}}, nil
+		},
+		loadState:       func() TickerState { return TickerState{} },
+		loadSnooze:      func() SnoozeState { return SnoozeState{} },
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+		workerRuntime: func(th Thread, _ Snapshot, _ time.Time) inboxWorkerRuntime {
+			if th.Bead.ID != "active-xss" {
+				return inboxWorkerRuntime{}
+			}
+			return inboxWorkerRuntime{
+				Provider: "prov-" + xss,
+				Model:    "model-" + secretGH + " " + xss,
+				QuotaWait: &inboxWorkerQuotaWait{
+					Kind:   "rate_limit",
+					Label:  "rate limit " + xss,
+					Reason: "429 " + secretBearer + " " + secretTapPath + " " + xss,
+				},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(ip string) (tapIdentity, error) {
+		if ip == "100.64.0.99" {
+			return tapIdentity{Device: "worker-box", User: "operator@example.com"}, nil
+		}
+		if ip == "100.64.0.88" {
+			return tapIdentity{Device: "rogue-device", User: "stranger@example.com"}, nil
+		}
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+	s.deskClose = &tapCloseEnv{
+		env: closeEnv{
+			show: func(id string) (Bead, error) {
+				b, ok := beads[id]
+				if !ok {
+					return Bead{}, errors.New("not found")
+				}
+				return *b, nil
+			},
+			closeWithBy: func(id, reason, by string) error {
+				closeCalls.Add(1)
+				return nil
+			},
+			note: func(id, text string) error {
+				noteCalls.Add(1)
+				return nil
+			},
+			setLabel: func(id, label string, add bool) error { return nil },
+			now:      func() time.Time { return now },
+		},
+		readInbox: func() ([]InboxItem, error) { return nil, nil },
+		archiveInbox: func(files []string) (int, error) {
+			archiveCalls.Add(1)
+			return len(files), nil
+		},
+	}
+
+	validHeaders := func() http.Header {
+		return tapGuardHeaders(
+			"Origin", tapGuardName,
+			"Content-Type", "application/json",
+			tapDeskCSRFHeader, tapDeskCSRFValue,
+			"Sec-Fetch-Site", "same-origin",
+			"Sec-Fetch-Dest", "empty",
+		)
+	}
+
+	// 1. CSRF header & Content-Type enforced BEFORE reading body on both endpoints.
+	for _, tc := range []struct {
+		name     string
+		h        http.Header
+		wantCode int
+	}{
+		{"missing CSRF", tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/json"), http.StatusForbidden},
+		{"wrong CSRF", tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/json", tapDeskCSRFHeader, "0"), http.StatusForbidden},
+		{"duplicate CSRF", tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/json", tapDeskCSRFHeader, "1", tapDeskCSRFHeader, "1"), http.StatusForbidden},
+		{"missing Content-Type", tapGuardHeaders("Origin", tapGuardName, tapDeskCSRFHeader, tapDeskCSRFValue), http.StatusUnsupportedMediaType},
+		{"text/plain Content-Type", tapGuardHeaders("Origin", tapGuardName, tapDeskCSRFHeader, tapDeskCSRFValue, "Content-Type", "text/plain"), http.StatusUnsupportedMediaType},
+		{"form Content-Type", tapGuardHeaders("Origin", tapGuardName, tapDeskCSRFHeader, tapDeskCSRFValue, "Content-Type", "application/x-www-form-urlencoded"), http.StatusUnsupportedMediaType},
+	} {
+		for _, ep := range []string{"/desk/close", "/desk/close/assertion/options"} {
+			rec := doDeskReq(s, http.MethodPost, tapGuardName+ep, strings.NewReader(`{"bead":"open-1","reason":"done"}`), tc.h, tapPhoneAddr)
+			if rec.Code != tc.wantCode {
+				t.Errorf("%s %s = %d %s, want %d", tc.name, ep, rec.Code, rec.Body.String(), tc.wantCode)
+			}
+		}
+	}
+
+	// 2. Same-origin POST guards fail closed.
+	for _, tc := range []struct {
+		name string
+		h    http.Header
+	}{
+		{"cross-site Sec-Fetch-Site", tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/json", tapDeskCSRFHeader, tapDeskCSRFValue, "Sec-Fetch-Site", "cross-site")},
+		{"evil Origin", tapGuardHeaders("Origin", "https://evil.example", "Content-Type", "application/json", tapDeskCSRFHeader, tapDeskCSRFValue, "Sec-Fetch-Site", "same-origin")},
+		{"missing Origin and Referer", tapGuardHeaders("Content-Type", "application/json", tapDeskCSRFHeader, tapDeskCSRFValue)},
+	} {
+		rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", strings.NewReader(`{"bead":"open-1","reason":"done"}`), tc.h, tapPhoneAddr)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("same-origin %s = %d %s, want 403", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Non-POST methods refused 405 with Allow: POST.
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete} {
+		for _, ep := range []string{"/desk/close", "/desk/close/assertion/options"} {
+			rec := doDeskReq(s, method, tapGuardName+ep, nil, validHeaders(), tapPhoneAddr)
+			if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
+				t.Errorf("%s %s = %d Allow=%q, want 405 POST", method, ep, rec.Code, rec.Header().Get("Allow"))
+			}
+		}
+	}
+
+	// 4. Unauthenticated / non-allowlisted / worker-host peers refused 403.
+	for _, addr := range []string{"100.64.0.99:55555", "100.64.0.88:55555", "192.0.2.10:55555"} {
+		rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", strings.NewReader(`{"bead":"open-1","reason":"done"}`), validHeaders(), addr)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("peer %s POST /desk/close = %d %s, want 403", addr, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. Invalid task IDs, Layer 2 target, empty/oversized/control-char reasons, unknown JSON fields, trailing JSON.
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantCode int
+	}{
+		{"empty bead", `{"bead":"","reason":"done"}`, http.StatusBadRequest},
+		{"global bead", `{"bead":"global","reason":"done"}`, http.StatusBadRequest},
+		{"wildcard bead", `{"bead":"*","reason":"done"}`, http.StatusBadRequest},
+		{"traversal bead", `{"bead":"../etc/passwd","reason":"done"}`, http.StatusBadRequest},
+		{"layer2 target", fmt.Sprintf(`{"bead":%q,"reason":"done"}`, layer2Target), http.StatusForbidden},
+		{"empty reason", `{"bead":"open-1","reason":""}`, http.StatusBadRequest},
+		{"whitespace reason", `{"bead":"open-1","reason":"   \t\n  "}`, http.StatusBadRequest},
+		{"control char reason", `{"bead":"open-1","reason":"bad\u0000reason"}`, http.StatusBadRequest},
+		{"oversized reason", fmt.Sprintf(`{"bead":"open-1","reason":%q}`, strings.Repeat("a", deskCloseMaxReasonRunes+1)), http.StatusBadRequest},
+		{"unknown field", `{"bead":"open-1","reason":"done","force":true}`, http.StatusBadRequest},
+		{"trailing JSON", `{"bead":"open-1","reason":"done"}{"extra":1}`, http.StatusBadRequest},
+		{"already closed", `{"bead":"closed-1","reason":"done"}`, http.StatusConflict},
+	} {
+		rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", strings.NewReader(tc.body), validHeaders(), tapPhoneAddr)
+		if rec.Code != tc.wantCode {
+			t.Errorf("payload %s = %d %s, want %d", tc.name, rec.Code, rec.Body.String(), tc.wantCode)
+		}
+	}
+
+	// 6. Remote peer cannot call /desk/close/assertion/options (self-host only -> 403).
+	optRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close/assertion/options", strings.NewReader(`{"bead":"open-1","reason":"done"}`), validHeaders(), tapPhoneAddr)
+	if optRec.Code != http.StatusForbidden {
+		t.Errorf("remote /desk/close/assertion/options = %d %s, want 403", optRec.Code, optRec.Body.String())
+	}
+
+	// 7. Under authoritative_v2, POST /desk/close fails closed before mutating state.
+	s.fullCfg.Authority.Mode = "authoritative_v2"
+	v2Rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", strings.NewReader(`{"bead":"open-1","reason":"done"}`), validHeaders(), tapPhoneAddr)
+	if v2Rec.Code != http.StatusForbidden && v2Rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("authoritative_v2 POST /desk/close = %d %s, want 403 or 503", v2Rec.Code, v2Rec.Body.String())
+	}
+	s.fullCfg.Authority.Mode = ""
+
+	if closeCalls.Load() != 0 || noteCalls.Load() != 0 || archiveCalls.Load() != 0 {
+		t.Fatalf("fail-closed checks leaked mutations: close=%d note=%d archive=%d", closeCalls.Load(), noteCalls.Load(), archiveCalls.Load())
+	}
+
+	// 8. XSS escaping and secret redaction on worker model/provider and quota_wait in HTML + JSON.
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d", htmlRec.Code)
+	}
+	htmlBody := htmlRec.Body.String()
+	for _, forbidden := range []string{xss, secretGH, secretBearer, secretTapPath} {
+		if strings.Contains(htmlBody, forbidden) {
+			t.Errorf("GET /desk HTML leaked raw %q", forbidden)
+		}
+	}
+	jsonRec := inboxRequest(s, http.MethodGet, "/desk.json", "", tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk.json = %d", jsonRec.Code)
+	}
+	jsonBody := jsonRec.Body.String()
+	for _, forbidden := range []string{secretGH, secretBearer, secretTapPath} {
+		if strings.Contains(jsonBody, forbidden) {
+			t.Errorf("GET /desk.json leaked raw secret %q", forbidden)
+		}
 	}
 }

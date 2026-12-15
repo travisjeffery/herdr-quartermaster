@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1465,6 +1466,18 @@ func TestTapDeskAutonomyMenuUnitSuite(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("web/inbox/autonomy_menu_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTapDeskTriageActionsUnitSuite(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "triage_actions_test.mjs"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web/inbox/triage_actions_test.mjs failed: %v\n%s", err, string(out))
 	}
 }
 
@@ -4608,5 +4621,521 @@ func TestTapDeskAutonomyStaleCardMaxCapAndOutboxHold(t *testing.T) {
 	}
 	if hasLine(logLines(t, dir, "herdr"), "agent prompt") {
 		t.Fatalf("herdr prompted idle needs_me RUN: worker: %q", logLines(t, dir, "herdr"))
+	}
+}
+
+func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// 1. Seed real RPC status.json + events.jsonl for w-retry (active 429 auto-retry).
+	retryDir := rpcDir("w-retry")
+	if err := os.MkdirAll(retryDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := rpcSave(filepath.Join(retryDir, "status.json"), rpcStatus{
+		Bead:       "w-retry",
+		Phase:      "working",
+		Provider:   "openai-codex",
+		Model:      "gpt-5.4",
+		Current:    "auto retry start",
+		Activity:   "auto retry start",
+		ActivityAt: now.Add(-10 * time.Second),
+		Updated:    now.Add(-10 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retryEv, _ := json.Marshal(map[string]any{
+		"type":         "auto_retry_start",
+		"attempt":      2,
+		"maxAttempts":  5,
+		"delayMs":      40000,
+		"errorMessage": "429 Too Many Requests",
+		"_quartermaster": map[string]any{
+			"at": now.Add(-10 * time.Second).Format(time.RFC3339),
+		},
+	})
+	if err := os.WriteFile(filepath.Join(retryDir, "events.jsonl"), append(retryEv, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Seed real RPC status.json + events.jsonl where auto_retry_end ALREADY finished (must NOT false-positive).
+	endedDir := rpcDir("w-ended")
+	if err := os.MkdirAll(endedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := rpcSave(filepath.Join(endedDir, "status.json"), rpcStatus{
+		Bead:     "w-ended",
+		Phase:    "working",
+		Provider: "anthropic",
+		Model:    "claude-sonnet-4-5",
+		Current:  "auto retry start",
+		Updated:  now.Add(-5 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	endedLines := `{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":5000,"errorMessage":"529 overloaded"}` + "\n" +
+		`{"type":"auto_retry_end","success":true,"attempt":1}` + "\n"
+	if err := os.WriteFile(filepath.Join(endedDir, "events.jsonl"), []byte(endedLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Seed real Pi session JSONL with virtual model_change, physical assistant message, and active router all-providers-cooled-down state.
+	sessDir := t.TempDir()
+	sessCooldownPath := filepath.Join(sessDir, "w-cool.jsonl")
+	sessCooldownLines := strings.Join([]string{
+		`{"type":"model_change","provider":"quartermaster","modelId":"worker-auto"}`,
+		`{"type":"message","id":"m1","timestamp":"2026-06-15T11:58:00Z","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-4-6","stopReason":"stop"}}`,
+		fmt.Sprintf(`{"type":"custom","customType":"pi.virtual-model-state","data":{"provider":"quartermaster","modelId":"worker-auto","state":{"model":"anthropic/claude-opus-4-6","why":"retry:all-providers-cooled-down","cooldowns":{"anthropic":{"until":%q,"kind":"quota"},"openai-codex":{"until":%q,"kind":"quota"}}}}}`, now.Add(8*time.Minute).Format(time.RFC3339), now.Add(3*time.Minute).Format(time.RFC3339)),
+	}, "\n") + "\n"
+	if err := os.WriteFile(sessCooldownPath, []byte(sessCooldownLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3b. Seed Pi session JSONL where an older failed anthropic turn is followed by a newer router failover to openai-codex.
+	//     Must display the newer routed model (openai-codex/gpt-5.4) and NOT falsely flag anthropic's cooldown.
+	sessFailoverPath := filepath.Join(sessDir, "w-failover.jsonl")
+	sessFailoverLines := strings.Join([]string{
+		`{"type":"model_change","provider":"quartermaster","modelId":"worker-auto"}`,
+		`{"type":"message","id":"f1","timestamp":"2026-06-15T11:59:00Z","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-4-6","stopReason":"error","errorMessage":"429 rate limited"}}`,
+		fmt.Sprintf(`{"type":"custom","customType":"pi.virtual-model-state","data":{"provider":"quartermaster","modelId":"worker-auto","state":{"model":"openai-codex/gpt-5.4","why":"retry:failover-quota","cooldowns":{"anthropic":{"until":%q,"kind":"quota"}}}}}`, now.Add(10*time.Minute).Format(time.RFC3339)),
+	}, "\n") + "\n"
+	if err := os.WriteFile(sessFailoverPath, []byte(sessFailoverLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3c. Seed Pi session JSONL where an earlier all-providers-cooled-down state is followed by a healthy turn on anthropic.
+	sessRecoveredPath := filepath.Join(sessDir, "w-recovered.jsonl")
+	sessRecoveredLines := strings.Join([]string{
+		fmt.Sprintf(`{"type":"custom","customType":"pi.virtual-model-state","data":{"provider":"quartermaster","modelId":"worker-auto","state":{"model":"anthropic/claude-opus-4-6","why":"openai:all-providers-cooled-down","cooldowns":{"anthropic":{"until":%q,"kind":"quota"},"openai-codex":{"until":%q,"kind":"quota"}}}}}`, now.Add(4*time.Minute).Format(time.RFC3339), now.Add(9*time.Minute).Format(time.RFC3339)),
+		`{"type":"message","id":"r1","timestamp":"2026-06-15T11:59:30Z","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-4-6","stopReason":"stop"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(sessRecoveredPath, []byte(sessRecoveredLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3d. Seed RPC worker whose Agent.Session is empty so inspectWorkerRuntime falls back to rpcSt.SessionFile.
+	sessRPCFallbackPath := filepath.Join(sessDir, "w-rpc-sess.jsonl")
+	if err := os.WriteFile(sessRPCFallbackPath, []byte(`{"type":"message","id":"rs1","timestamp":"2026-06-15T11:59:10Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.4","stopReason":"stop"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rpcSessDir := rpcDir("w-rpc-sess")
+	if err := os.MkdirAll(rpcSessDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := rpcSave(filepath.Join(rpcSessDir, "status.json"), rpcStatus{
+		Bead:        "w-rpc-sess",
+		Phase:       "working",
+		Provider:    "quartermaster",
+		Model:       "worker-auto",
+		SessionFile: sessRPCFallbackPath,
+		Updated:     now.Add(-5 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Seed Pi session JSONL for idle worker whose last turn failed on quota with "resets in 10m".
+	sessQuotaPath := filepath.Join(sessDir, "w-quota.jsonl")
+	sessQuotaLines := fmt.Sprintf(
+		`{"type":"message","id":"q1","timestamp":%q,"message":{"role":"assistant","provider":"provider-alpha","model":"model-fast","stopReason":"error","errorMessage":"ResourceExhausted: quota exceeded; resets in 10m"}}`+"\n",
+		now.Add(-2*time.Minute).Format(time.RFC3339),
+	)
+	if err := os.WriteFile(sessQuotaPath, []byte(sessQuotaLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed snooze for q-close so closing it verifies snooze cleanup too.
+	if err := saveSnoozeState(SnoozeState{
+		Version: 1,
+		Beads: map[string]SnoozeEntry{
+			"q-close": {Until: now.Add(2 * time.Hour), CreatedAt: now.Add(-time.Hour)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	beads := map[string]*Bead{
+		"w-retry": {
+			ID: "w-retry", Status: StatusInProgress, Priority: 1, Title: "Retry worker",
+			UpdatedAt: now.Add(-5 * time.Minute),
+		},
+		"w-ended": {
+			ID: "w-ended", Status: StatusInProgress, Priority: 2, Title: "Recovered worker",
+			UpdatedAt: now.Add(-4 * time.Minute),
+		},
+		"w-cool": {
+			ID: "w-cool", Status: StatusInProgress, Priority: 1, Title: "Router cooldown worker",
+			UpdatedAt: now.Add(-3 * time.Minute),
+		},
+		"w-failover": {
+			ID: "w-failover", Status: StatusInProgress, Priority: 1, Title: "Router failover worker",
+			UpdatedAt: now.Add(-3 * time.Minute),
+		},
+		"w-recovered": {
+			ID: "w-recovered", Status: StatusInProgress, Priority: 2, Title: "Router recovered worker",
+			UpdatedAt: now.Add(-3 * time.Minute),
+		},
+		"w-rpc-sess": {
+			ID: "w-rpc-sess", Status: StatusInProgress, Priority: 2, Title: "RPC session fallback worker",
+			UpdatedAt: now.Add(-3 * time.Minute),
+		},
+		"w-quota": {
+			ID: "w-quota", Status: StatusInProgress, Priority: 2, Title: "Quota wait worker",
+			UpdatedAt: now.Add(-2 * time.Minute),
+		},
+		"w-backoff": {
+			ID: "w-backoff", Status: StatusInProgress, Priority: 2, Title: "Stall backoff worker",
+			UpdatedAt: now.Add(-1 * time.Minute),
+		},
+		"w-bare": {
+			ID: "w-bare", Status: StatusInProgress, Priority: 3, Title: "No active worker metadata",
+			UpdatedAt: now.Add(-30 * time.Second),
+		},
+		"pr-ready": {
+			ID: "pr-ready", Status: StatusInProgress, Priority: 1, Title: "Ready PR task",
+			UpdatedAt: now.Add(-10 * time.Minute),
+		},
+		"stale-1": {
+			ID: "stale-1", Status: StatusOpen, Priority: 2, Title: "Stale merged task",
+			Labels:    []string{LabelRollingOut},
+			CreatedAt: now.Add(-14 * 24 * time.Hour),
+			UpdatedAt: now.Add(-10 * 24 * time.Hour),
+		},
+		"q-close": {
+			ID: "q-close", Status: StatusNeedsMe, Priority: 1, Title: "Question to close",
+			Notes:     "QUESTION: Proceed?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 5 — internal",
+			UpdatedAt: now.Add(-20 * time.Minute),
+		},
+	}
+
+	notesByBead := map[string][]string{}
+	closedReasons := map[string]string{}
+	archivedInboxFiles := []string{}
+	inboxStore := []InboxItem{
+		{
+			File:  "001-stale-1-likely_stale.json",
+			Event: Event{Bead: "stale-1", Kind: EventLikelyStale, Summary: "likely stale: PR merged", At: now.Add(-2 * time.Hour)},
+		},
+		{
+			File:  "002-stale-1-needs_you.json",
+			Event: Event{Bead: "stale-1", Kind: EventNeedsYou, Summary: "old wait", At: now.Add(-3 * time.Hour)},
+		},
+		{
+			File:  "003-stale-1-manual.json",
+			Event: Event{Bead: "stale-1", Kind: "closed", Summary: "manual notice", At: now.Add(-4 * time.Hour)},
+		},
+		{
+			File:  "004-other-likely_stale.json",
+			Event: Event{Bead: "w-bare", Kind: EventLikelyStale, Summary: "other bead", At: now.Add(-1 * time.Hour)},
+		},
+	}
+
+	agents := []Agent{
+		{Name: "w-retry", Kind: "pi", Backend: rpcBackend, Status: "working", PaneID: "rpc:w-retry"},
+		{Name: "w-ended", Kind: "pi", Backend: rpcBackend, Status: "working", PaneID: "rpc:w-ended"},
+		{Name: "w-cool", Kind: "pi", Status: "working", PaneID: "p-cool", Session: AgentSession{Agent: "pi", Kind: "path", Value: sessCooldownPath}},
+		{Name: "w-failover", Kind: "pi", Status: "working", PaneID: "p-failover", Session: AgentSession{Agent: "pi", Kind: "path", Value: sessFailoverPath}},
+		{Name: "w-recovered", Kind: "pi", Status: "working", PaneID: "p-recovered", Session: AgentSession{Agent: "pi", Kind: "path", Value: sessRecoveredPath}},
+		{Name: "w-rpc-sess", Kind: "pi", Backend: rpcBackend, Status: "working", PaneID: "rpc:w-rpc-sess"},
+		{Name: "w-quota", Kind: "pi", Status: "idle", PaneID: "p-quota", Session: AgentSession{Agent: "pi", Kind: "path", Value: sessQuotaPath}},
+		{Name: "w-backoff", Kind: "pi", Status: "idle", PaneID: "p-backoff"},
+	}
+
+	tickerState := TickerState{
+		Threads: map[string]Snapshot{
+			"w-backoff": {
+				StallNextAt: now.Add(45 * time.Second),
+				StallError:  "ACP stalled for 5m with no output",
+			},
+		},
+		PRs: map[string]PR{
+			"pr-ready": {
+				Number:         314,
+				Title:          "Ship ready PR",
+				URL:            "https://github.com/example/repo/pull/314",
+				Head:           "op/pr-ready",
+				State:          "OPEN",
+				HeadSHA:        "0123456789abcdef0123456789abcdef01234567",
+				ReviewDecision: "APPROVED",
+				Mergeable:      "MERGEABLE",
+				MergeState:     "CLEAN",
+				DetailsFresh:   true,
+				Checks:         []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}},
+				Gate: &MergeGate{
+					Head:   "0123456789abcdef0123456789abcdef01234567",
+					Viewer: "author",
+					Author: "author",
+					At:     now,
+					Reviews: []Review{{
+						State:       "APPROVED",
+						SubmittedAt: now.Add(-10 * time.Minute),
+						CanPush:     true,
+						Author: struct {
+							Login string `json:"login"`
+						}{Login: "reviewer"},
+						Commit: struct {
+							OID string `json:"oid"`
+						}{OID: "0123456789abcdef0123456789abcdef01234567"},
+					}},
+				},
+			},
+		},
+	}
+
+	listActive := func() ([]Bead, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []Bead
+		for _, b := range beads {
+			if isActiveStatus(b.Status) {
+				out = append(out, *b)
+			}
+		}
+		return out, nil
+	}
+	listNonClosed := func() ([]Bead, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []Bead
+		for _, b := range beads {
+			if b.Status != StatusClosed {
+				out = append(out, *b)
+			}
+		}
+		return out, nil
+	}
+
+	cfg := defaultConfig()
+	cfg.Operator = "human"
+	cfg.BranchPrefix = "op/"
+	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
+
+	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
+		active:          listActive,
+		nonClosed:       listNonClosed,
+		agents:          func() ([]Agent, error) { return agents, nil },
+		inbox:           func() ([]InboxItem, error) { return slices.Clone(inboxStore), nil },
+		loadState:       func() TickerState { return tickerState },
+		loadSnooze:      loadSnoozeState,
+		listDelegations: func() ([]Delegation, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.base = tapGuardName
+	s.boundIP = net.ParseIP(tapTestIP)
+	s.now = func() time.Time { return now }
+	s.deskDial = func() (*DeskDaemonClient, bool) { return nil, false }
+	s.whois = func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
+	}
+	s.deskClose = &tapCloseEnv{
+		env: closeEnv{
+			show: func(id string) (Bead, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				b, ok := beads[id]
+				if !ok {
+					return Bead{}, errors.New("not found")
+				}
+				cp := *b
+				cp.Labels = slices.Clone(b.Labels)
+				return cp, nil
+			},
+			closeWithBy: func(id, reason, by string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				b := beads[id]
+				b.Status = StatusClosed
+				b.CloseReason = reason
+				closedReasons[id] = by + ":" + reason
+				return nil
+			},
+			note: func(id, text string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				notesByBead[id] = append(notesByBead[id], text)
+				return nil
+			},
+			setLabel: func(id, label string, add bool) error {
+				mu.Lock()
+				defer mu.Unlock()
+				b := beads[id]
+				if add {
+					if !slices.Contains(b.Labels, label) {
+						b.Labels = append(b.Labels, label)
+					}
+				} else {
+					b.Labels = slices.DeleteFunc(b.Labels, func(l string) bool { return l == label })
+				}
+				return nil
+			},
+			now: func() time.Time { return now },
+		},
+		readInbox: func() ([]InboxItem, error) { return slices.Clone(inboxStore), nil },
+		archiveInbox: func(files []string) (int, error) {
+			archivedInboxFiles = append(archivedInboxFiles, files...)
+			return len(files), nil
+		},
+	}
+
+	// Verify /desk.json worker model/provider & quota-wait projections.
+	jsonRec := inboxRequest(s, http.MethodGet, "/desk.json", "", tapPhoneAddr)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk.json = %d %s", jsonRec.Code, jsonRec.Body.String())
+	}
+	var snap inboxSnapshot
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	ipByID := map[string]inboxInProgressItem{}
+	for _, it := range snap.InProgress {
+		ipByID[it.Bead] = it
+	}
+	fleetByID := map[string]inboxFleetThread{}
+	for _, it := range snap.Fleet {
+		fleetByID[it.Bead] = it
+	}
+
+	// w-retry: RPC model + active 429 auto_retry_start with remaining countdown.
+	if it := ipByID["w-retry"]; it.WorkerProvider != "openai-codex" || it.WorkerModel != "gpt-5.4" ||
+		it.QuotaWait == nil || it.QuotaWait.Kind != "rate_limit" || !strings.Contains(it.QuotaWait.Label, "rate limit") || it.QuotaWait.Until == nil {
+		t.Fatalf("w-retry in_progress runtime = %+v (qw=%+v)", it, it.QuotaWait)
+	}
+	if ft := fleetByID["w-retry"]; ft.WorkerProvider != "openai-codex" || ft.WorkerModel != "gpt-5.4" || ft.QuotaWait == nil {
+		t.Fatalf("w-retry fleet runtime = %+v", ft)
+	}
+
+	// w-ended: RPC model present, but auto_retry_end cleared the wait (no false positive).
+	if it := ipByID["w-ended"]; it.WorkerProvider != "anthropic" || it.WorkerModel != "claude-sonnet-4-5" || it.QuotaWait != nil {
+		t.Fatalf("w-ended expected model with nil QuotaWait, got %+v (qw=%+v)", it, it.QuotaWait)
+	}
+
+	// w-cool: physical model preferred over virtual quartermaster/worker-auto + all-providers-cooled-down picks earliest cooldown (openai-codex, +3m).
+	if it := ipByID["w-cool"]; it.WorkerProvider != "anthropic" || it.WorkerModel != "claude-opus-4-6" ||
+		it.QuotaWait == nil || it.QuotaWait.Kind != "cooldown" || !strings.Contains(it.QuotaWait.Label, "quota cooldown") ||
+		!strings.Contains(it.QuotaWait.Reason, "earliest: openai-codex") ||
+		it.QuotaWait.Until == nil || !it.QuotaWait.Until.Equal(now.Add(3*time.Minute)) {
+		t.Fatalf("w-cool runtime = %+v (qw=%+v)", it, it.QuotaWait)
+	}
+
+	// w-failover: newer router failover to openai-codex/gpt-5.4 wins over older failed anthropic turn, with nil QuotaWait (no false positive on cooled anthropic).
+	if it := ipByID["w-failover"]; it.WorkerProvider != "openai-codex" || it.WorkerModel != "gpt-5.4" || it.QuotaWait != nil {
+		t.Fatalf("w-failover expected openai-codex/gpt-5.4 with nil QuotaWait, got %+v (qw=%+v)", it, it.QuotaWait)
+	}
+
+	// w-recovered: newer healthy assistant turn clears stale all-providers-cooled-down and provider cooldown.
+	if it := ipByID["w-recovered"]; it.WorkerProvider != "anthropic" || it.WorkerModel != "claude-opus-4-6" || it.QuotaWait != nil {
+		t.Fatalf("w-recovered expected anthropic/claude-opus-4-6 with nil QuotaWait, got %+v (qw=%+v)", it, it.QuotaWait)
+	}
+
+	// w-rpc-sess: empty Agent.Session falls back to rpcSt.SessionFile to resolve physical model over virtual router.
+	if it := ipByID["w-rpc-sess"]; it.WorkerProvider != "openai-codex" || it.WorkerModel != "gpt-5.4" || it.QuotaWait != nil {
+		t.Fatalf("w-rpc-sess expected openai-codex/gpt-5.4 via rpcSt.SessionFile fallback, got %+v (qw=%+v)", it, it.QuotaWait)
+	}
+
+	// w-quota: idle after failed quota turn with "resets in 10m" countdown (~8m left).
+	if it := ipByID["w-quota"]; it.WorkerProvider != "provider-alpha" || it.WorkerModel != "model-fast" ||
+		it.QuotaWait == nil || it.QuotaWait.Kind != "quota" || !strings.Contains(it.QuotaWait.Label, "quota wait") || it.QuotaWait.Until == nil {
+		t.Fatalf("w-quota runtime = %+v (qw=%+v)", it, it.QuotaWait)
+	}
+
+	// w-backoff: ticker StallNextAt backoff without fabricating a model.
+	if it := ipByID["w-backoff"]; it.WorkerProvider != "" || it.WorkerModel != "" ||
+		it.QuotaWait == nil || it.QuotaWait.Kind != "backoff" || !strings.Contains(it.QuotaWait.Label, "retry backoff") {
+		t.Fatalf("w-backoff runtime = %+v (qw=%+v)", it, it.QuotaWait)
+	}
+
+	// w-bare: no agent and no backoff -> strictly omitted (never fabricated).
+	if it := ipByID["w-bare"]; it.WorkerProvider != "" || it.WorkerModel != "" || it.QuotaWait != nil {
+		t.Fatalf("w-bare must omit unavailable runtime metadata, got %+v (qw=%+v)", it, it.QuotaWait)
+	}
+
+	// Verify SSR HTML renders inline Close, model/quota badges, Nudge, and Ready PR quick action.
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /desk = %d %s", htmlRec.Code, htmlRec.Body.String())
+	}
+	html := htmlRec.Body.String()
+	for _, want := range []string{
+		`data-close-bead="stale-1" data-close-section="stale-triage"`,
+		`data-close-bead="q-close" data-close-section="questions"`,
+		`openai-codex/gpt-5.4`,
+		`anthropic/claude-opus-4-6`,
+		`worker-model-tag`,
+		`worker-quota-tag`,
+		`data-nudge-bead="w-retry"`,
+		`data-nudge-bead="w-bare"`,
+		`data-ready-merge-bead="pr-ready" data-ready-merge-pr="314"`,
+		`Ask Desk to merge / roll out`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("GET /desk HTML missing %q", want)
+		}
+	}
+
+	// Verify POST /desk/close closes stale-1 as human operator, writes audit notes, removes rolling-out, and archives ONLY stale-1 obsolete inbox items.
+	closeHeaders := tapGuardHeaders(
+		"Origin", tapGuardName,
+		"Content-Type", "application/json",
+		tapDeskCSRFHeader, tapDeskCSRFValue,
+		"Sec-Fetch-Site", "same-origin",
+		"Sec-Fetch-Dest", "empty",
+	)
+	body, _ := json.Marshal(map[string]any{
+		"bead":   "stale-1",
+		"reason": "PR already merged and verified",
+	})
+	closeRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", bytes.NewReader(body), closeHeaders, tapPhoneAddr)
+	if closeRec.Code != http.StatusOK {
+		t.Fatalf("POST /desk/close stale-1 = %d %s", closeRec.Code, closeRec.Body.String())
+	}
+	var closeResp deskCloseResponse
+	if err := json.Unmarshal(closeRec.Body.Bytes(), &closeResp); err != nil {
+		t.Fatal(err)
+	}
+	if !closeResp.OK || closeResp.Bead != "stale-1" || closeResp.Status != StatusClosed || closeResp.ArchivedInbox != 2 {
+		t.Fatalf("unexpected close response: %+v", closeResp)
+	}
+	if closedReasons["stale-1"] != "human:PR already merged and verified" {
+		t.Fatalf("closedReasons[stale-1] = %q", closedReasons["stale-1"])
+	}
+	if beads["stale-1"].HasLabel(LabelRollingOut) {
+		t.Fatalf("rolling-out label not removed on close: %v", beads["stale-1"].Labels)
+	}
+	joinedNotes := strings.Join(notesByBead["stale-1"], "\n")
+	if !strings.Contains(joinedNotes, "VERIFY: skipped [human]") || !strings.Contains(joinedNotes, "CLOSED [human] via tap (device iphone181)") {
+		t.Fatalf("expected human evaluator + tap provenance notes, got: %q", joinedNotes)
+	}
+	slices.Sort(archivedInboxFiles)
+	wantArchived := []string{"001-stale-1-likely_stale.json", "002-stale-1-needs_you.json"}
+	if !slices.Equal(archivedInboxFiles, wantArchived) {
+		t.Fatalf("archivedInboxFiles = %v, want %v", archivedInboxFiles, wantArchived)
+	}
+
+	// Closing already-closed stale-1 again -> 409 Conflict.
+	dupRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", bytes.NewReader(body), closeHeaders, tapPhoneAddr)
+	if dupRec.Code != http.StatusConflict {
+		t.Fatalf("re-closing stale-1 = %d %s, want 409", dupRec.Code, dupRec.Body.String())
+	}
+
+	// Closing q-close also clears its active snooze entry.
+	qBody, _ := json.Marshal(map[string]any{"bead": "q-close", "reason": "No longer needed"})
+	qRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", bytes.NewReader(qBody), closeHeaders, tapPhoneAddr)
+	if qRec.Code != http.StatusOK {
+		t.Fatalf("POST /desk/close q-close = %d %s", qRec.Code, qRec.Body.String())
+	}
+	if _, stillSnoozed := loadSnoozeState().Beads["q-close"]; stillSnoozed {
+		t.Fatalf("expected snooze entry cleared on close of q-close")
+	}
+
+	// Missing bead -> 404 Not Found.
+	missBody, _ := json.Marshal(map[string]any{"bead": "missing-99", "reason": "obsolete"})
+	missRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", bytes.NewReader(missBody), closeHeaders, tapPhoneAddr)
+	if missRec.Code != http.StatusNotFound {
+		t.Fatalf("POST /desk/close missing = %d %s, want 404", missRec.Code, missRec.Body.String())
 	}
 }

@@ -52,6 +52,7 @@ type tapInboxEnv struct {
 	loadState                 func() TickerState
 	loadSnooze                func() SnoozeState
 	listDelegations           func() ([]Delegation, error)
+	workerRuntime             func(th Thread, snap Snapshot, now time.Time) inboxWorkerRuntime
 	distill                   *distillEnv
 }
 
@@ -78,6 +79,7 @@ func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
 		},
 		loadSnooze:      loadSnoozeState,
 		listDelegations: ListDelegations,
+		workerRuntime:   inspectWorkerRuntime,
 		distill:         &dEnv,
 	}
 }
@@ -1472,7 +1474,11 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 			readyItem.Autonomy = taskAuto
 			snap.ReadyToMerge = append(snap.ReadyToMerge, readyItem)
 		}
-		rowDetails := buildInboxRowDetails(th)
+		runtimeFn := inspectWorkerRuntime
+		if s.inbox != nil && s.inbox.workerRuntime != nil {
+			runtimeFn = s.inbox.workerRuntime
+		}
+		rowDetails := buildInboxRowDetailsWithRuntime(th, runtimeFn(th, st.Threads[b.ID], now))
 		if rowDetails.Repo != "" {
 			repoByBead[b.ID] = rowDetails.Repo
 		}
@@ -2576,6 +2582,11 @@ var tapInboxFuncs = template.FuncMap{
 	"rowDetailsFor":     rowDetailsFor,
 	"autonomyBadgeFor":  autonomyBadgeFor,
 	"autonomyJSON":      encodeAutonomyJSONAttr,
+	"workerModelLabel":  formatWorkerModelBadge,
+	"quotaWaitTone":     quotaWaitBadgeTone,
+	"canCloseBead": func(id string) bool {
+		return id != "" && id != layer2Target && isValidDeskAutonomyBeadID(id)
+	},
 	"totalDelegations": func(c inboxFleetCounts) int {
 		return c.ActiveDelegations + c.ParkedDelegations + c.RecentDelegations
 	},
@@ -2634,7 +2645,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
   </div>
 </header>
 
-<main id="qm-shell" class="qm-shell" data-default-tab="{{.DefaultTab}}" data-active-tab="{{.DefaultTab}}" data-layout="split"{{if .Autonomy}} data-autonomy-catalog="{{autonomyJSON .Autonomy}}"{{end}}>
+<main id="qm-shell" class="qm-shell" data-default-tab="{{.DefaultTab}}" data-active-tab="{{.DefaultTab}}" data-layout="split"{{if .Viewer.SelfHost}} data-self-host="1"{{end}}{{if .Autonomy}} data-autonomy-catalog="{{autonomyJSON .Autonomy}}"{{end}}>
   <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
     <div id="desk-panel" class="desk-panel">
       <div class="desk-head">
@@ -2753,6 +2764,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       {{else}}<span class="tag">read-only</span>{{end}}
       <span class="row-head-actions">
         <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{.Bead}}" aria-label="Ask desk about {{.Bead}}">Ask</button>
+        {{if canCloseBead .Bead}}<button type="button" class="btn btn-xs row-close-btn" data-close-bead="{{.Bead}}" data-close-section="questions" aria-expanded="false" aria-label="Close {{.Bead}}">Close</button>{{end}}
       </span>
     </div>
     {{if .Title}}<div class="card-title">{{.Title}}</div>{{end}}
@@ -2979,6 +2991,7 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
       Head <code>{{.ShortSHA}}</code>{{if .ChecksSummary}} · {{.ChecksSummary}}{{end}}
     </div>
     <div class="actions">
+      <button type="button" class="btn btn-primary ready-merge-btn" data-ready-merge-bead="{{.Bead}}" data-ready-merge-pr="{{.PRNumber}}" aria-label="Ask Desk to merge or roll out PR #{{.PRNumber}} for {{.Bead}}">Ask Desk to merge / roll out</button>
       {{if .PRURL}}<a class="btn" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">Open on GitHub ↗</a>{{end}}
     </div>
   </article>
@@ -3052,8 +3065,11 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
           {{if .ChildProgress}}<span class="tag med mono">{{.ChildProgress.Label}}</span>{{else if .Stage}}<span class="tag {{stageTone .Stage}}">{{.Stage}}</span>{{end}}
           {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
           {{if .AgentKind}}<span class="tag">{{.AgentKind}} {{.AgentStatus}}</span>{{end}}
+          {{$modelLbl := workerModelLabel .WorkerProvider .WorkerModel}}{{if $modelLbl}}<span class="tag mono worker-model-tag" title="Active worker model">{{$modelLbl}}</span>{{end}}
+          {{if .QuotaWait}}<span class="tag {{quotaWaitTone .QuotaWait}} worker-quota-tag"{{if .QuotaWait.Reason}} title="{{.QuotaWait.Reason}}"{{end}}>{{.QuotaWait.Label}}</span>{{end}}
           <span class="row-head-actions">
             <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{.Bead}}" aria-label="Ask desk about {{.Bead}}">Ask</button>
+            <button type="button" class="btn btn-xs row-nudge-btn" data-nudge-bead="{{.Bead}}"{{if .QuotaWait}} data-nudge-wait="{{.QuotaWait.Label}}"{{end}} aria-label="Nudge worker for {{.Bead}} via Desk">Nudge</button>
             <button type="button" class="btn btn-xs row-expand-btn" data-expand-section="in-progress" data-expand-bead="{{.Bead}}" aria-expanded="false" aria-controls="{{$det.DomID}}" aria-label="Toggle details for {{.Bead}}">Details ▾</button>
           </span>
         </div>
@@ -3089,13 +3105,18 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
         <div class="sec-empty">No items open or waiting longer than 7 days.</div>
       {{end}}
       {{range .StaleTriage}}
-      <article class="fleet-row vis-card triage-card" data-triage-bead="{{.Bead}}" data-triage-signal="{{.Signal}}">
+      <article class="fleet-row vis-card triage-card" data-triage-bead="{{.Bead}}" data-triage-signal="{{.Signal}}"{{if .Reason}} data-triage-reason="{{.Reason}}"{{end}}>
         <div class="fleet-row-head">
           <span class="bead">{{.Bead}}</span>
           <span class="tag prio-tag">P{{.Priority}}</span>
           <span class="tag {{triageTone .Signal}}">{{.Signal}}</span>
           {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
           {{if .Group}}<span class="tag">{{.Group}}</span>{{end}}
+          {{if canCloseBead .Bead}}
+          <span class="row-head-actions">
+            <button type="button" class="btn btn-xs row-close-btn" data-close-bead="{{.Bead}}" data-close-section="stale-triage" data-close-signal="{{.Signal}}"{{if .Reason}} data-close-reason="{{.Reason}}"{{end}} aria-expanded="false" aria-label="Close {{.Bead}}">Close</button>
+          </span>
+          {{end}}
         </div>
         {{if .Title}}<div class="fleet-row-title">{{.Title}}</div>{{end}}
         <div class="fleet-row-sub">
@@ -3138,9 +3159,12 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
           {{if .ChildProgress}}<span class="tag med mono">{{.ChildProgress.Label}}</span>{{else if .Stage}}<span class="tag {{stageTone .Stage}}">{{.Stage}}</span>{{end}}
           {{if .Age}}<span class="tag age-tag">{{.Age}}</span>{{end}}
           {{if .AgentKind}}<span class="tag">{{.AgentKind}} {{.AgentStatus}}</span>{{end}}
+          {{$modelLbl := workerModelLabel .WorkerProvider .WorkerModel}}{{if $modelLbl}}<span class="tag mono worker-model-tag" title="Active worker model">{{$modelLbl}}</span>{{end}}
+          {{if .QuotaWait}}<span class="tag {{quotaWaitTone .QuotaWait}} worker-quota-tag"{{if .QuotaWait.Reason}} title="{{.QuotaWait.Reason}}"{{end}}>{{.QuotaWait.Label}}</span>{{end}}
           {{if .Stale}}<span class="tag warn">stale</span>{{end}}
           <span class="row-head-actions">
             <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{.Bead}}" aria-label="Ask desk about {{.Bead}}">Ask</button>
+            <button type="button" class="btn btn-xs row-nudge-btn" data-nudge-bead="{{.Bead}}"{{if .QuotaWait}} data-nudge-wait="{{.QuotaWait.Label}}"{{end}} aria-label="Nudge worker for {{.Bead}} via Desk">Nudge</button>
             <button type="button" class="btn btn-xs row-expand-btn" data-expand-section="fleet" data-expand-bead="{{.Bead}}" aria-expanded="false" aria-controls="{{$det.DomID}}" aria-label="Toggle details for {{.Bead}}">Details ▾</button>
           </span>
         </div>
@@ -3171,10 +3195,17 @@ var tapInboxTmpl = template.Must(template.New("inbox").Funcs(tapInboxFuncs).Pars
 {{end}}
 {{define "rowDetails"}}
     <div id="{{.DomID}}" class="row-details hidden" data-row-details="1">
-      {{if .WorkerSummary}}
+      {{$detModel := workerModelLabel .WorkerProvider .WorkerModel}}
+      {{if or .WorkerSummary $detModel .QuotaWait}}
       <div class="row-detail-block">
         <div class="row-detail-label">Worker</div>
-        <div class="row-detail-text">{{.WorkerSummary}}</div>
+        {{if .WorkerSummary}}<div class="row-detail-text">{{.WorkerSummary}}</div>{{end}}
+        {{if or $detModel .QuotaWait}}
+        <div class="row-detail-pr">
+          {{if $detModel}}<span class="tag mono worker-model-tag">{{$detModel}}</span>{{end}}
+          {{if .QuotaWait}}<span class="tag {{quotaWaitTone .QuotaWait}} worker-quota-tag">{{.QuotaWait.Label}}</span>{{if .QuotaWait.Reason}}<span class="row-detail-text">{{.QuotaWait.Reason}}</span>{{end}}{{end}}
+        </div>
+        {{end}}
       </div>
       {{end}}
       {{if or .PRChecks .Checks (gt .PRNumber 0)}}

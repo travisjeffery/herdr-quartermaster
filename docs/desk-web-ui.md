@@ -50,6 +50,8 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `POST /desk/reconcile` | Explicitly reconciles an `uncertain` input (`{"input_id": "...", "decision": "acknowledged", "note": "..."}`) without ever auto-resending it to the model. |
 | `POST /desk/autonomy` | Human-gated, task-scoped autonomy mutation (`action: "set"` or `"reset"`, `level: 0–9`, required allowlisted `lease_duration` `"1h"`/`"4h"`/`"8h"` for L8–L9, optional server-verified `resume_coordinator`). Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion. Never mutates global autonomy level or max. |
 | `POST /desk/autonomy/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/autonomy` call (bound to exact `bead`, `action`, `level`, `lease_duration`, and `resume_coordinator`). |
+| `POST /desk/close` | Human-gated inline task close (`{"bead": "<id>", "reason": "<non-empty reason>"}`). Validates an existing non-closed task ID (refusing Layer 2 targets) and non-empty bounded reason (up to 500 characters), requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion, closes via the human operator path with audit provenance notes, and archives obsolete stale-triage inbox entries for that task. |
+| `POST /desk/close/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/close` call (cryptographically bound to exact `bead` and normalized `reason` SHA-256). |
 | `GET`/`POST /desk/plan/<digest>` | Read-only plan confirmation page and same-origin, nonce-protected approval POST. |
 | `GET`/`POST /desk/distill/<id>/<action>` | Read-only distill proposal review page and same-origin, nonce-protected approve/dismiss POST. |
 | `GET`/`HEAD /desk/manifest.webmanifest` | Embedded PWA web app manifest (`start_url: "/desk"`, `scope: "/desk"`, `display: "standalone"`, icon `/desk/icon.svg`). |
@@ -220,6 +222,46 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
     open across SSE / `/desk.json` updates without losing the user's draft
     selection, lease choice, resume toggle, or keyboard focus, and pauses the
     optional 30s full-page reload while open.
+- **Inline Triage / Close on `#stale-triage` & `#questions` (`POST /desk/close`):**
+  Powered by the zero-dependency embedded module `web/inbox/triage_actions.js`,
+  every closable card in `#stale-triage` and `#questions` (including parked
+  questions) exposes a **Close** button with a mandatory two-step confirmation
+  flow:
+  - *Guided reason & explicit confirmation:* Clicking **Close** never closes on
+    the first click; it reveals an inline panel with a required reason input
+    (pre-populated with a guided suggestion such as `Stale triage: <reason>`
+    for `close?` triage cards, and blank on `prioritize` or `#questions` cards)
+    plus explicit **Confirm Close** and **Cancel** buttons. Pressing `Enter` in
+    the reason field moves focus to **Confirm Close** without auto-submitting;
+    `Escape` or **Cancel** dismisses the panel cleanly.
+  - *Refresh survival:* In-progress close drafts, focus, and cursor selection
+    survive live SSE / `/desk.json` refreshes and pause the optional 30s
+    full-page reload while open.
+  - *Human-gated close & cleanup:* Confirming posts to `POST /desk/close`
+    (preceded by a fresh target-bound WebAuthn passkey assertion via
+    `POST /desk/close/assertion/options` on self-host sessions), closes the
+    task via the human operator path with evaluator and device/passkey audit
+    notes, clears any active snooze on the task, and archives related obsolete
+    stale-triage inbox entries for that task only.
+- **Worker Model / Provider & Quota-Wait badges + 1-click `Nudge` (`#in-progress` & `#fleet`):**
+  - *Read-only runtime metadata:* Rows in `#in-progress` and `#fleet` (and
+    their expanded **Details** panels) display the active worker's model /
+    provider (`worker_provider`, `worker_model`) and any active quota, rate-limit,
+    cooldown, or retry-backoff wait indicator (`quota_wait`) sourced strictly
+    from live RPC status, Pi session metadata, and ticker backoff state —
+    omitted cleanly whenever unavailable and never fabricated.
+  - *1-click `Nudge` shortcut:* Every `#in-progress` and `#fleet` row includes
+    a compact **Nudge** button alongside **Ask** that drops a clear, safe nudge
+    prompt referencing the task ID (and any active quota/cooldown wait) into
+    the Desk Chat composer, reveals and focuses the composer (switching Vim
+    mode to `INSERT` when active), preserves any unrelated existing draft, and
+    never auto-sends or bypasses safety gates.
+- **Ready-to-Merge PR quick action (`#ready`):** Every `#ready` PR card
+  includes an **Ask Desk to merge / roll out** button alongside **Open on
+  GitHub ↗**. Clicking it reveals Desk Chat if hidden, pre-fills the composer
+  with `<id>: merge / roll out PR #<num>` (preserving any unrelated existing
+  draft), focuses the composer, and never auto-sends or silently merges on
+  click.
 - **Pending delegation results strip (`#desk-handoff-strip`):** Displays only
   actionable unacknowledged delegation results (`delegation_done` /
   `delegation_failed`) with human-readable titles/summaries, status and bead
@@ -248,11 +290,11 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   the passkey is revoked, API calls return `401` (`auth_required: true`), live
   SSE streams terminate immediately, and the UI prompts to re-unlock without
   losing unsent drafts. Submitting any approval confirmation page (`/tap/*`,
-  `/desk/plan/*`, `/desk/distill/*`) or task autonomy change
-  (`POST /desk/autonomy`) from the host machine transparently
-  requests a fresh target-bound passkey assertion before posting. Remote
-  allowlisted non-agent `[tap] devices` continue working over HTTPS without
-  passkey prompts.
+  `/desk/plan/*`, `/desk/distill/*`), task autonomy change
+  (`POST /desk/autonomy`), or inline task close (`POST /desk/close`) from the
+  host machine transparently requests a fresh target-bound passkey assertion
+  before posting. Remote allowlisted non-agent `[tap] devices` continue working
+  over HTTPS without passkey prompts.
 
 ## Always-on desk daemon setup
 
@@ -315,26 +357,28 @@ security model as existing tap routes — with zero weakening:
    open-redirect and framing vectors.
 3. **Same-origin POST & CSRF protection:** Every state-changing POST
    (`/desk/messages`, `/desk/rotate`, `/desk/ack`, `/desk/reconcile`,
-   `/desk/autonomy`, `/desk/autonomy/assertion/options`, `/desk/auth/*`, and
+   `/desk/autonomy`, `/desk/autonomy/assertion/options`, `/desk/close`,
+   `/desk/close/assertion/options`, `/desk/auth/*`, and
    `/inbox/desk/*` aliases, plus `/tap/*`, `/desk/plan/*`, `/desk/distill/*`,
    `/inbox/plan/*`, `/inbox/distill/*`) calls `requireSameOriginPost`
    (Origin, `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Referer`) after
    authentication and before reading request bodies or mutating state.
-   `POST /desk/autonomy` and `POST /desk/autonomy/assertion/options`
+   `POST /desk/autonomy`, `POST /desk/autonomy/assertion/options`,
+   `POST /desk/close`, and `POST /desk/close/assertion/options`
    additionally enforce the custom header `X-Quartermaster-Desk: 1` and
    `Content-Type: application/json` before reading the body, decode strictly
    with unknown fields rejected, and record human operator + tap/passkey
-   provenance on the task audit note and autonomy journal.
+   provenance on the task audit note.
 4. **Hard authority wall:** Desk chat submission only admits chat input to
    the desk daemon. It can never answer an approval prompt, answer a
    `needs_me` question, approve a checked execution plan, approve/dismiss a
    distill proposal, mint links, or spend tap nonces. Decision cards continue
    to require explicit per-card confirmation over signed one-time links — and
-   on self-host WebAuthn sessions, every approval POST and every task autonomy
-   mutation (`POST /desk/autonomy`) additionally requires a fresh, single-use,
-   session-bound, target-bound WebAuthn passkey assertion verified before any
-   tap nonce is spent or task level is changed (a session cookie alone is
-   always refused with `403`).
+   on self-host WebAuthn sessions, every approval POST, task autonomy mutation
+   (`POST /desk/autonomy`), and inline task close (`POST /desk/close`)
+   additionally requires a fresh, single-use, session-bound, target-bound
+   WebAuthn passkey assertion verified before any tap nonce is spent or task
+   state is mutated (a session cookie alone is always refused with `403`).
 5. **XSS-safe rendering:** Server-rendered templates rely on Go `html/template`
    contextual escaping and safe `http`/`https` URL validation. Client-side
    rendering (including assistant Markdown formatting) constructs DOM nodes

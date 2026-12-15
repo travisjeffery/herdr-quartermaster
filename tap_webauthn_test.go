@@ -1995,3 +1995,318 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 		}
 	})
 }
+
+func requestCloseAssertionOptions(t *testing.T, s *tapServer, cookie *http.Cookie, payload map[string]any) (string, string, string) {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := selfHostSameOriginHeaders()
+	h.Set("Content-Type", "application/json")
+	h.Set(tapDeskCSRFHeader, tapDeskCSRFValue)
+	rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close/assertion/options", bytes.NewReader(raw), h, testWebAuthnSelfAddr, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /desk/close/assertion/options = %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		ChallengeID string `json:"challenge_id"`
+		PublicKey   struct {
+			Challenge string `json:"challenge"`
+			RPID      string `json:"rpId"`
+		} `json:"publicKey"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.ChallengeID == "" || resp.PublicKey.Challenge == "" {
+		t.Fatalf("incomplete close assertion options: %+v", resp)
+	}
+	return resp.ChallengeID, resp.PublicKey.Challenge, resp.PublicKey.RPID
+}
+
+func TestWebAuthnCloseHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
+	newEnvServer := func(t *testing.T) (*tapServer, *atomic.Int64, map[string]*Bead, *sync.Mutex, map[string][]string, *atomic.Int32) {
+		t.Helper()
+		var beadMu sync.Mutex
+		beads := map[string]*Bead{
+			"close-wa-1": {
+				ID:       "close-wa-1",
+				Status:   StatusNeedsMe,
+				Priority: 1,
+				Title:    "Needs-me card to close",
+				Notes:    "QUESTION: Still needed?\nOPTIONS:\n1. Keep\n2. Drop\nCLASS: 5 — internal",
+			},
+			"close-wa-2": {
+				ID:       "close-wa-2",
+				Status:   StatusOpen,
+				Priority: 2,
+				Title:    "Stale card to close",
+			},
+		}
+		notes := map[string][]string{}
+		var closeCount atomic.Int32
+
+		s, curNow := newTestWebAuthnServer(t, TapConfig{
+			Enabled:                   true,
+			TLS:                       true,
+			SelfHostWebAuthn:          true,
+			SelfHostWebAuthnRequireUV: true,
+			Devices:                   []string{"iphone181"},
+		}, promptEnv{}, &tapInboxEnv{
+			active: func() ([]Bead, error) {
+				beadMu.Lock()
+				defer beadMu.Unlock()
+				return []Bead{*beads["close-wa-1"], *beads["close-wa-2"]}, nil
+			},
+			nonClosed: func() ([]Bead, error) {
+				beadMu.Lock()
+				defer beadMu.Unlock()
+				return []Bead{*beads["close-wa-1"], *beads["close-wa-2"]}, nil
+			},
+			agents:          func() ([]Agent, error) { return nil, nil },
+			loadState:       func() TickerState { return TickerState{} },
+			loadSnooze:      func() SnoozeState { return SnoozeState{} },
+			listDelegations: func() ([]Delegation, error) { return nil, nil },
+		})
+		s.fullCfg.Operator = "human"
+		s.deskClose = &tapCloseEnv{
+			env: closeEnv{
+				show: func(id string) (Bead, error) {
+					beadMu.Lock()
+					defer beadMu.Unlock()
+					b, ok := beads[id]
+					if !ok {
+						return Bead{}, errors.New("not found")
+					}
+					cp := *b
+					cp.Labels = slices.Clone(b.Labels)
+					return cp, nil
+				},
+				closeWithBy: func(id, reason, by string) error {
+					beadMu.Lock()
+					defer beadMu.Unlock()
+					beads[id].Status = StatusClosed
+					beads[id].CloseReason = reason
+					closeCount.Add(1)
+					return nil
+				},
+				note: func(id, text string) error {
+					beadMu.Lock()
+					defer beadMu.Unlock()
+					notes[id] = append(notes[id], text)
+					return nil
+				},
+				setLabel: func(id, label string, add bool) error { return nil },
+				now:      s.now,
+			},
+			readInbox:    func() ([]InboxItem, error) { return nil, nil },
+			archiveInbox: func(files []string) (int, error) { return len(files), nil },
+		}
+		return s, curNow, beads, &beadMu, notes, &closeCount
+	}
+
+	closeHeaders := func() http.Header {
+		h := selfHostSameOriginHeaders()
+		h.Set("Content-Type", "application/json")
+		h.Set(tapDeskCSRFHeader, tapDeskCSRFValue)
+		return h
+	}
+
+	t.Run("all algorithms ES256 EdDSA RS256, bare session refusal, and remote device parity", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			alg  int64
+		}{
+			{"ES256", coseAlgES256},
+			{"EdDSA", coseAlgEdDSA},
+			{"RS256", coseAlgRS256},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, _, _, beadMu, notes, closeCount := newEnvServer(t)
+				va := newVirtualAuthenticator(t, tc.alg)
+				_ = enrollPasskeyViaHTTP(t, s, va, "Key-"+tc.name)
+				cookie := loginPasskeyViaHTTP(t, s, va, 1)
+
+				// Bare session cookie MUST be refused 403 with zero mutation.
+				bareBody, _ := json.Marshal(map[string]any{"bead": "close-wa-1", "reason": "superseded"})
+				bareRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(bareBody), closeHeaders(), testWebAuthnSelfAddr, cookie)
+				if bareRec.Code != http.StatusForbidden || closeCount.Load() != 0 {
+					t.Fatalf("%s bare session = %d closes=%d, want 403 and 0", tc.name, bareRec.Code, closeCount.Load())
+				}
+
+				// Valid self-host close with fresh target-bound assertion succeeds and records passkey provenance.
+				cid, cb64, rpID := requestCloseAssertionOptions(t, s, cookie, map[string]any{
+					"bead":   "close-wa-1",
+					"reason": "superseded by PR #99",
+				})
+				as := va.makeAssertion(t, cb64, testAssertOpts{
+					rpID:      rpID,
+					origin:    testWebAuthnOrigin,
+					flags:     webAuthnFlagUP | webAuthnFlagUV,
+					signCount: 2,
+				})
+				closeBody, _ := json.Marshal(map[string]any{
+					"bead":                  "close-wa-1",
+					"reason":                "superseded by PR #99",
+					"webauthn_challenge_id": cid,
+					"webauthn_assertion":    as,
+				})
+				rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(closeBody), closeHeaders(), testWebAuthnSelfAddr, cookie)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s POST /desk/close = %d %s", tc.name, rec.Code, rec.Body.String())
+				}
+				var resp deskCloseResponse
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatal(err)
+				}
+				if !resp.OK || resp.Status != StatusClosed || closeCount.Load() != 1 {
+					t.Fatalf("%s resp = %+v closes=%d", tc.name, resp, closeCount.Load())
+				}
+				beadMu.Lock()
+				joined := strings.Join(notes["close-wa-1"], "\n")
+				beadMu.Unlock()
+				if !strings.Contains(joined, "VERIFY: skipped [human]") || !strings.Contains(joined, "Key-"+tc.name) {
+					t.Fatalf("%s audit notes missing human/passkey provenance: %q", tc.name, joined)
+				}
+
+				// Remote allowlisted device still closes over HTTPS without passkey prompt.
+				remoteBody, _ := json.Marshal(map[string]any{"bead": "close-wa-2", "reason": "stale"})
+				remoteRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(remoteBody), closeHeaders(), "100.64.0.2:44321")
+				if remoteRec.Code != http.StatusOK || closeCount.Load() != 2 {
+					t.Fatalf("%s remote POST /desk/close = %d %s closes=%d", tc.name, remoteRec.Code, remoteRec.Body.String(), closeCount.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("target binding mismatch, cross-endpoint isolation, UV, expiry, session lock, and concurrent replay", func(t *testing.T) {
+		s, curNow, _, _, _, closeCount := newEnvServer(t)
+		va := newVirtualAuthenticator(t, coseAlgES256)
+		_ = enrollPasskeyViaHTTP(t, s, va, "YubiKey-Close")
+		cookie1 := loginPasskeyViaHTTP(t, s, va, 1)
+		cookie2 := loginPasskeyViaHTTP(t, s, va, 2)
+
+		// 1. Cross-bead mismatch -> 403.
+		cid, cb64, rpID := requestCloseAssertionOptions(t, s, cookie1, map[string]any{
+			"bead":   "close-wa-1",
+			"reason": "duplicate",
+		})
+		as := va.makeAssertion(t, cb64, testAssertOpts{rpID: rpID, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV, signCount: 3})
+		wrongBead, _ := json.Marshal(map[string]any{
+			"bead":                  "close-wa-2",
+			"reason":                "duplicate",
+			"webauthn_challenge_id": cid,
+			"webauthn_assertion":    as,
+		})
+		if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(wrongBead), closeHeaders(), testWebAuthnSelfAddr, cookie1); rec.Code != http.StatusForbidden {
+			t.Fatalf("cross-bead mismatch = %d, want 403", rec.Code)
+		}
+
+		// 2. Cross-reason mismatch (TextHash binding) -> 403.
+		cid, cb64, rpID = requestCloseAssertionOptions(t, s, cookie1, map[string]any{
+			"bead":   "close-wa-1",
+			"reason": "original reason",
+		})
+		as = va.makeAssertion(t, cb64, testAssertOpts{rpID: rpID, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV, signCount: 4})
+		wrongReason, _ := json.Marshal(map[string]any{
+			"bead":                  "close-wa-1",
+			"reason":                "tampered reason",
+			"webauthn_challenge_id": cid,
+			"webauthn_assertion":    as,
+		})
+		if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(wrongReason), closeHeaders(), testWebAuthnSelfAddr, cookie1); rec.Code != http.StatusForbidden {
+			t.Fatalf("cross-reason mismatch = %d, want 403", rec.Code)
+		}
+
+		// 3. Cross-endpoint isolation: autonomy challenge cannot authorize /desk/close -> 403.
+		autoCID, autoCB64, autoRPID := requestAutonomyAssertionOptions(t, s, cookie1, map[string]any{
+			"bead":   "close-wa-1",
+			"action": "set",
+			"level":  5,
+		})
+		autoAS := va.makeAssertion(t, autoCB64, testAssertOpts{rpID: autoRPID, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV, signCount: 5})
+		crossEP, _ := json.Marshal(map[string]any{
+			"bead":                  "close-wa-1",
+			"reason":                "sneaky close",
+			"webauthn_challenge_id": autoCID,
+			"webauthn_assertion":    autoAS,
+		})
+		if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(crossEP), closeHeaders(), testWebAuthnSelfAddr, cookie1); rec.Code != http.StatusForbidden {
+			t.Fatalf("cross-endpoint autonomy->close = %d, want 403", rec.Code)
+		}
+
+		// 4. Cross-session mismatch -> 403.
+		cid, cb64, rpID = requestCloseAssertionOptions(t, s, cookie1, map[string]any{"bead": "close-wa-1", "reason": "session check"})
+		as = va.makeAssertion(t, cb64, testAssertOpts{rpID: rpID, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV, signCount: 6})
+		sessBody, _ := json.Marshal(map[string]any{"bead": "close-wa-1", "reason": "session check", "webauthn_challenge_id": cid, "webauthn_assertion": as})
+		if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(sessBody), closeHeaders(), testWebAuthnSelfAddr, cookie2); rec.Code != http.StatusForbidden {
+			t.Fatalf("cross-session close = %d, want 403", rec.Code)
+		}
+
+		// 5. Missing UV when RequireUV=true -> 403.
+		cid, cb64, rpID = requestCloseAssertionOptions(t, s, cookie1, map[string]any{"bead": "close-wa-1", "reason": "uv check"})
+		asNoUV := va.makeAssertion(t, cb64, testAssertOpts{rpID: rpID, origin: testWebAuthnOrigin, flags: webAuthnFlagUP, signCount: 7})
+		uvBody, _ := json.Marshal(map[string]any{"bead": "close-wa-1", "reason": "uv check", "webauthn_challenge_id": cid, "webauthn_assertion": asNoUV})
+		if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(uvBody), closeHeaders(), testWebAuthnSelfAddr, cookie1); rec.Code != http.StatusForbidden {
+			t.Fatalf("missing UV close = %d, want 403", rec.Code)
+		}
+
+		// 6. Expired challenge -> 403.
+		cid, cb64, rpID = requestCloseAssertionOptions(t, s, cookie1, map[string]any{"bead": "close-wa-1", "reason": "expiry check"})
+		curNow.Add(int64((tapWebAuthnChallengeTTL + time.Second).Seconds()))
+		asExp := va.makeAssertion(t, cb64, testAssertOpts{rpID: rpID, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV, signCount: 8})
+		expBody, _ := json.Marshal(map[string]any{"bead": "close-wa-1", "reason": "expiry check", "webauthn_challenge_id": cid, "webauthn_assertion": asExp})
+		if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(expBody), closeHeaders(), testWebAuthnSelfAddr, cookie1); rec.Code != http.StatusForbidden {
+			t.Fatalf("expired challenge close = %d, want 403", rec.Code)
+		}
+
+		if closeCount.Load() != 0 {
+			t.Fatalf("expected zero closes after rejected WebAuthn assertions, got %d", closeCount.Load())
+		}
+
+		// 7. Concurrent replay race: only 1 of 8 parallel submissions succeeds; 7 refused 403.
+		cid, cb64, rpID = requestCloseAssertionOptions(t, s, cookie1, map[string]any{"bead": "close-wa-1", "reason": "final close"})
+		asReplay := va.makeAssertion(t, cb64, testAssertOpts{rpID: rpID, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV, signCount: 9})
+		replayPayload, _ := json.Marshal(map[string]any{
+			"bead":                  "close-wa-1",
+			"reason":                "final close",
+			"webauthn_challenge_id": cid,
+			"webauthn_assertion":    asReplay,
+		})
+		const workers = 8
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var okCount, forbidCount atomic.Int32
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(replayPayload), closeHeaders(), testWebAuthnSelfAddr, cookie1)
+				switch rec.Code {
+				case http.StatusOK:
+					okCount.Add(1)
+				case http.StatusForbidden:
+					forbidCount.Add(1)
+				default:
+					t.Errorf("unexpected replay status %d: %s", rec.Code, rec.Body.String())
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if okCount.Load() != 1 || forbidCount.Load() != workers-1 || closeCount.Load() != 1 {
+			t.Fatalf("concurrent replay ok=%d forbid=%d closes=%d", okCount.Load(), forbidCount.Load(), closeCount.Load())
+		}
+
+		// 8. Locked session refused 401.
+		if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/logout", nil, selfHostSameOriginHeaders(), testWebAuthnSelfAddr, cookie1); rec.Code != http.StatusOK {
+			t.Fatalf("logout = %d", rec.Code)
+		}
+		lockedBody, _ := json.Marshal(map[string]any{"bead": "close-wa-2", "reason": "after lock"})
+		if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(lockedBody), closeHeaders(), testWebAuthnSelfAddr, cookie1); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("locked session close = %d, want 401", rec.Code)
+		}
+	})
+}
