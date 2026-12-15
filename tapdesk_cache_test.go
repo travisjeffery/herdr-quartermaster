@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,16 +24,35 @@ import (
 	"time"
 )
 
+// gunzipSingleMember decompresses a strictly single-member RFC 1952 gzip
+// payload. Disabling Multistream and asserting zero unread trailing bytes
+// matches Chromium/Brave decoding, which stops at Z_STREAM_END of member #1.
+func gunzipSingleMember(body []byte) ([]byte, error) {
+	br := bytes.NewReader(body)
+	gr, err := gzip.NewReader(br)
+	if err != nil {
+		return nil, fmt.Errorf("gzip.NewReader: %w", err)
+	}
+	gr.Multistream(false)
+	out, readErr := io.ReadAll(gr)
+	closeErr := gr.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("gunzip ReadAll (single member): %w", readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("gunzip Close: %w", closeErr)
+	}
+	if rem := br.Len(); rem != 0 {
+		return nil, fmt.Errorf("gzip payload contains %d unread trailing bytes after first RFC 1952 member (total=%d decoded=%d)", rem, len(body), len(out))
+	}
+	return out, nil
+}
+
 func gunzipBody(t *testing.T, body []byte) []byte {
 	t.Helper()
-	gr, err := gzip.NewReader(bytes.NewReader(body))
+	out, err := gunzipSingleMember(body)
 	if err != nil {
-		t.Fatalf("gzip.NewReader: %v", err)
-	}
-	defer gr.Close()
-	out, err := io.ReadAll(gr)
-	if err != nil {
-		t.Fatalf("gunzip ReadAll: %v", err)
+		t.Fatal(err)
 	}
 	return out
 }
@@ -404,7 +425,7 @@ func TestTapDeskCacheGzipNegotiationAndCompactJSON(t *testing.T) {
 		t.Errorf("expected gzip JSON (%d) to be smaller than raw (%d)", recGz.Body.Len(), recRaw.Body.Len())
 	}
 
-	// Gzipped /desk HTML (multi-member RFC 1952) decompresses cleanly to full document.
+	// Gzipped /desk HTML (single-member RFC 1952) decompresses cleanly to full document.
 	recHTMLGz := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, tapGuardHeaders(
 		"Accept-Encoding", "gzip",
 	), "100.64.3.10:50001")
@@ -417,6 +438,363 @@ func TestTapDeskCacheGzipNegotiationAndCompactJSON(t *testing.T) {
 	}
 	if !strings.Contains(plainHTML, "work-301") {
 		t.Fatal("decompressed HTML missing expected bead work-301")
+	}
+}
+
+type failingWriter struct {
+	failAfter int
+	written   int
+	err       error
+}
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	if w.written+len(p) > w.failAfter {
+		return 0, w.err
+	}
+	w.written += len(p)
+	return len(p), nil
+}
+
+type panickingWriter struct{}
+
+func (panickingWriter) Write([]byte) (int, error) {
+	panic("injected gzip writer panic")
+}
+
+func TestTapDeskSingleMemberGzipCompatibility(t *testing.T) {
+	// Self-check: verify the single-member decoder catches concatenated multi-member gzip.
+	m1, err := gzipBytesFast([]byte("<!DOCTYPE html><head></head>"))
+	if err != nil {
+		t.Fatalf("gzipBytesFast m1: %v", err)
+	}
+	m2, err := gzipBytesFast([]byte("<body>content</body></html>"))
+	if err != nil {
+		t.Fatalf("gzipBytesFast m2: %v", err)
+	}
+	concat := append(append([]byte(nil), m1...), m2...)
+	if _, err := gunzipSingleMember(concat); err == nil {
+		t.Fatal("gunzipSingleMember unexpectedly accepted concatenated 2-member gzip")
+	}
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	beads := []Bead{
+		{
+			ID:        "work-1001",
+			Title:     "Single-member gzip question check",
+			Status:    StatusNeedsMe,
+			Priority:  1,
+			Notes:     "QUESTION: Proceed?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 2",
+			UpdatedAt: now.Add(-15 * time.Minute),
+		},
+		{
+			ID:        "work-1002",
+			Title:     "Single-member gzip active task",
+			Status:    StatusInProgress,
+			Priority:  1,
+			UpdatedAt: now.Add(-30 * time.Minute),
+		},
+		{
+			ID:        "work-1003",
+			Title:     "Single-member gzip stale task",
+			Status:    StatusOpen,
+			Priority:  3,
+			UpdatedAt: now.Add(-14 * 24 * time.Hour),
+		},
+	}
+	dlgs := []Delegation{
+		{
+			ID:        "dlg-100000000001",
+			State:     "working",
+			Goal:      "Single-member gzip delegation goal",
+			UpdatedAt: now.Add(-5 * time.Minute),
+		},
+	}
+	inbox := &tapInboxEnv{
+		deriveActiveFromNonClosed: true,
+		nonClosed:                 func() ([]Bead, error) { return beads, nil },
+		closed:                    func() ([]Bead, error) { return nil, nil },
+		agents:                    func() ([]Agent, error) { return nil, nil },
+		loadState:                 func() TickerState { return TickerState{} },
+		listDelegations:           func() ([]Delegation, error) { return dlgs, nil },
+	}
+	whois := func(string) (tapIdentity, error) {
+		return tapIdentity{Device: "phone", User: "operator@example.test"}, nil
+	}
+	s, _ := newDeskCacheTestServer(t, []string{"phone"}, inbox, whois)
+
+	// Gzipped GET /desk (attempt 0 = cold cache miss, attempt 1 = warm cache hit)
+	// MUST emit strictly 1 RFC 1952 gzip member containing the entire document.
+	decodedAttempts := make([]string, 0, 2)
+	gzNonces := make([]string, 0, 2)
+	var lastGzBodyLen int
+	for attempt := 0; attempt < 2; attempt++ {
+		recGz := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, tapGuardHeaders(
+			"Accept-Encoding", "gzip, deflate, br",
+		), "100.64.12.10:50002")
+		if recGz.Code != http.StatusOK {
+			t.Fatalf("attempt %d gzip GET /desk = %d, want 200", attempt, recGz.Code)
+		}
+		if recGz.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatalf("attempt %d Content-Encoding = %q, want gzip", attempt, recGz.Header().Get("Content-Encoding"))
+		}
+		if recGz.Header().Get("Vary") != "Accept-Encoding" {
+			t.Fatalf("attempt %d Vary = %q, want Accept-Encoding", attempt, recGz.Header().Get("Vary"))
+		}
+		if recGz.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("attempt %d Cache-Control = %q, want no-store", attempt, recGz.Header().Get("Cache-Control"))
+		}
+		if gotCL := recGz.Header().Get("Content-Length"); gotCL != strconv.Itoa(recGz.Body.Len()) {
+			t.Fatalf("attempt %d gzip GET /desk Content-Length = %q, want %d", attempt, gotCL, recGz.Body.Len())
+		}
+
+		// Explicitly decode with Multistream(false) and assert 0 unread trailing bytes on bytes.Reader.
+		br := bytes.NewReader(recGz.Body.Bytes())
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			t.Fatalf("attempt %d gzip.NewReader: %v", attempt, err)
+		}
+		gz.Multistream(false)
+		decoded, readErr := io.ReadAll(gz)
+		closeErr := gz.Close()
+		if readErr != nil {
+			t.Fatalf("attempt %d single-member ReadAll: %v", attempt, readErr)
+		}
+		if closeErr != nil {
+			t.Fatalf("attempt %d single-member Close: %v", attempt, closeErr)
+		}
+		if br.Len() != 0 {
+			t.Fatalf("attempt %d /desk gzip has %d unread trailing bytes after member #1 (multi-member stream breaks Chromium/Brave)", attempt, br.Len())
+		}
+
+		plainHTML := string(decoded)
+		if !strings.HasPrefix(plainHTML, "<!DOCTYPE html>") || !strings.HasSuffix(plainHTML, "</html>") {
+			t.Fatalf("attempt %d decoded HTML missing document envelope (len=%d)", attempt, len(plainHTML))
+		}
+		cssSample := strings.TrimSpace(string(tapInboxInlineCSS()))
+		if len(cssSample) > 64 {
+			cssSample = cssSample[:64]
+		}
+		jsSample := strings.TrimSpace(string(tapInboxInlineJS()))
+		if len(jsSample) > 64 {
+			jsSample = jsSample[:64]
+		}
+		for _, want := range []string{
+			cssSample,
+			"</style>\n</head>\n<body>",
+			`<main id="qm-shell"`,
+			`id="desk"`,
+			"work-1001",
+			"dlg-100000000001",
+			"work-1002",
+			"work-1003",
+			`id="fleet"`,
+			"</main>",
+			`<footer class="app-footer">`,
+			"from phone",
+			jsSample,
+			"</script>\n</body>\n</html>",
+		} {
+			if !strings.Contains(plainHTML, want) {
+				t.Errorf("attempt %d decoded single-member /desk HTML missing %q", attempt, want)
+			}
+		}
+
+		gzNonce, styleN, scriptN := extractDeskCSPNonces(t, plainHTML)
+		if gzNonce != styleN || styleN != scriptN {
+			t.Fatalf("attempt %d mismatched CSP nonces: meta=%q style=%q script=%q", attempt, gzNonce, styleN, scriptN)
+		}
+		decodedAttempts = append(decodedAttempts, plainHTML)
+		gzNonces = append(gzNonces, gzNonce)
+		lastGzBodyLen = recGz.Body.Len()
+	}
+
+	// Uncompressed GET /desk on the same warm base snapshot must match both cold and warm gzip payloads
+	// byte-for-byte once the fresh per-request CSP nonce is normalized.
+	recRaw := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, tapGuardHeaders(
+		"Accept-Encoding", "gzip;q=0",
+	), "100.64.12.10:50001")
+	if recRaw.Code != http.StatusOK || recRaw.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("identity GET /desk = %d ce=%q", recRaw.Code, recRaw.Header().Get("Content-Encoding"))
+	}
+	if gotCL := recRaw.Header().Get("Content-Length"); gotCL != strconv.Itoa(recRaw.Body.Len()) {
+		t.Fatalf("identity GET /desk Content-Length = %q, want %d", gotCL, recRaw.Body.Len())
+	}
+	rawHTML := recRaw.Body.String()
+	rawNonce, _, _ := extractDeskCSPNonces(t, rawHTML)
+	if lastGzBodyLen >= recRaw.Body.Len() {
+		t.Fatalf("gzip /desk (%d) not smaller than uncompressed (%d)", lastGzBodyLen, recRaw.Body.Len())
+	}
+	for i, plainHTML := range decodedAttempts {
+		if strings.ReplaceAll(plainHTML, gzNonces[i], "NONCE") != strings.ReplaceAll(rawHTML, rawNonce, "NONCE") {
+			t.Fatalf("attempt %d decoded single-member gzip HTML diverged from uncompressed GET /desk", i)
+		}
+	}
+
+	// HEAD /desk with Accept-Encoding: gzip must return accurate gzipped Content-Length and empty body.
+	recHeadGz := doDeskReq(s, http.MethodHead, tapGuardName+"/desk", nil, tapGuardHeaders(
+		"Accept-Encoding", "gzip",
+	), "100.64.12.10:50003")
+	if recHeadGz.Code != http.StatusOK {
+		t.Fatalf("HEAD /desk (gzip) = %d, want 200", recHeadGz.Code)
+	}
+	if recHeadGz.Body.Len() != 0 {
+		t.Fatalf("HEAD /desk (gzip) body len = %d, want 0", recHeadGz.Body.Len())
+	}
+	if recHeadGz.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("HEAD /desk (gzip) Content-Encoding = %q, want gzip", recHeadGz.Header().Get("Content-Encoding"))
+	}
+	if recHeadGz.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("HEAD /desk (gzip) Vary = %q, want Accept-Encoding", recHeadGz.Header().Get("Vary"))
+	}
+	headCL, err := strconv.Atoi(recHeadGz.Header().Get("Content-Length"))
+	if err != nil || headCL <= 0 {
+		t.Fatalf("HEAD /desk (gzip) invalid Content-Length = %q (err=%v)", recHeadGz.Header().Get("Content-Length"), err)
+	}
+	if headCL >= recRaw.Body.Len() {
+		t.Fatalf("HEAD /desk (gzip) Content-Length = %d must be smaller than uncompressed %d", headCL, recRaw.Body.Len())
+	}
+	diff := headCL - lastGzBodyLen
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 64 {
+		t.Fatalf("HEAD /desk (gzip) Content-Length = %d drifted by %d bytes from GET gzipped length %d", headCL, diff, lastGzBodyLen)
+	}
+
+	// Verify exact byte-for-byte parity between gzipPartsLenFast (HEAD) and gzipPartsFast (GET) on identical 6 HTML parts.
+	base, err := s.getOrBuildInboxBase(context.Background(), now)
+	if err != nil {
+		t.Fatalf("getOrBuildInboxBase: %v", err)
+	}
+	hdrBytes, bodyBytes, ok := base.getCachedHTMLParts(false)
+	if !ok {
+		t.Fatal("expected warm cached HTML parts")
+	}
+	ident := tapIdentity{Device: "phone", User: "operator@example.test"}
+	fixedNonce := "fixed-nonce-exact-len22"
+	sameParts := [6][]byte{
+		buildDeskHeadPrefix(base, fixedNonce, tapInboxMetaCSP(fixedNonce)),
+		tapInboxCSSRaw,
+		hdrBytes,
+		bodyBytes,
+		buildDeskFooterAndScriptOpen(base, ident, fixedNonce),
+		tapInboxJSTailRaw,
+	}
+	getBytes, getLen, err := prepareDeskHTMLResponse(http.MethodGet, true, sameParts)
+	if err != nil {
+		t.Fatalf("prepareDeskHTMLResponse GET: %v", err)
+	}
+	headBytes, exactHeadLen, err := prepareDeskHTMLResponse(http.MethodHead, true, sameParts)
+	if err != nil {
+		t.Fatalf("prepareDeskHTMLResponse HEAD: %v", err)
+	}
+	if headBytes != nil {
+		t.Fatalf("prepareDeskHTMLResponse HEAD returned non-nil body buffer (%d bytes)", len(headBytes))
+	}
+	if exactHeadLen != getLen || getLen != len(getBytes) {
+		t.Fatalf("HEAD gzipped Content-Length %d != GET gzipped length %d (buf=%d)", exactHeadLen, getLen, len(getBytes))
+	}
+	if _, err := gunzipSingleMember(getBytes); err != nil {
+		t.Fatalf("prepareDeskHTMLResponse GET single-member check: %v", err)
+	}
+
+	// HEAD /desk without gzip must return exact uncompressed Content-Length and empty body.
+	recHeadRaw := doDeskReq(s, http.MethodHead, tapGuardName+"/desk", nil, tapGuardHeaders(
+		"Accept-Encoding", "gzip;q=0",
+	), "100.64.12.10:50004")
+	if recHeadRaw.Code != http.StatusOK || recHeadRaw.Body.Len() != 0 || recHeadRaw.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("HEAD /desk (identity) = %d body=%d ce=%q", recHeadRaw.Code, recHeadRaw.Body.Len(), recHeadRaw.Header().Get("Content-Encoding"))
+	}
+	if gotCL := recHeadRaw.Header().Get("Content-Length"); gotCL != strconv.Itoa(recRaw.Body.Len()) {
+		t.Fatalf("HEAD /desk (identity) Content-Length = %q, want %d", gotCL, recRaw.Body.Len())
+	}
+
+	// Both /desk.json and /inbox.json with Accept-Encoding: gzip must emit strictly 1 RFC 1952 gzip member
+	// and accurate HEAD Content-Length matching GET gzipped body length.
+	recRawJSON := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders(
+		"Accept-Encoding", "gzip;q=0",
+	), "100.64.12.10:50005")
+	if recRawJSON.Code != http.StatusOK {
+		t.Fatalf("identity GET /desk.json = %d", recRawJSON.Code)
+	}
+	for _, endpoint := range []string{"/desk.json", "/inbox.json"} {
+		recGzJSON := doDeskReq(s, http.MethodGet, tapGuardName+endpoint, nil, tapGuardHeaders(
+			"Accept-Encoding", "gzip",
+		), "100.64.12.10:50006")
+		if recGzJSON.Code != http.StatusOK || recGzJSON.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatalf("GET %s = %d ce=%q", endpoint, recGzJSON.Code, recGzJSON.Header().Get("Content-Encoding"))
+		}
+		if gotCL := recGzJSON.Header().Get("Content-Length"); gotCL != strconv.Itoa(recGzJSON.Body.Len()) {
+			t.Fatalf("GET %s Content-Length = %q, want %d", endpoint, gotCL, recGzJSON.Body.Len())
+		}
+		brJSON := bytes.NewReader(recGzJSON.Body.Bytes())
+		gzJSON, err := gzip.NewReader(brJSON)
+		if err != nil {
+			t.Fatalf("GET %s gzip.NewReader: %v", endpoint, err)
+		}
+		gzJSON.Multistream(false)
+		decodedJSON, readErr := io.ReadAll(gzJSON)
+		closeErr := gzJSON.Close()
+		if readErr != nil || closeErr != nil {
+			t.Fatalf("GET %s single-member decode err=(%v, %v)", endpoint, readErr, closeErr)
+		}
+		if brJSON.Len() != 0 {
+			t.Fatalf("GET %s gzip has %d unread trailing bytes after member #1", endpoint, brJSON.Len())
+		}
+		if !bytes.Equal(decodedJSON, recRawJSON.Body.Bytes()) {
+			t.Fatalf("GET %s decoded single-member gzip JSON differs from uncompressed JSON", endpoint)
+		}
+
+		recHeadJSON := doDeskReq(s, http.MethodHead, tapGuardName+endpoint, nil, tapGuardHeaders(
+			"Accept-Encoding", "gzip",
+		), "100.64.12.10:50007")
+		if recHeadJSON.Code != http.StatusOK || recHeadJSON.Body.Len() != 0 {
+			t.Fatalf("HEAD %s = %d body=%d, want 200 empty", endpoint, recHeadJSON.Code, recHeadJSON.Body.Len())
+		}
+		if recHeadJSON.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatalf("HEAD %s Content-Encoding = %q, want gzip", endpoint, recHeadJSON.Header().Get("Content-Encoding"))
+		}
+		if gotCL := recHeadJSON.Header().Get("Content-Length"); gotCL != strconv.Itoa(recGzJSON.Body.Len()) {
+			t.Fatalf("HEAD %s Content-Length = %q, want %d", endpoint, gotCL, recGzJSON.Body.Len())
+		}
+		if recHeadJSON.Header().Get("ETag") != recGzJSON.Header().Get("ETag") {
+			t.Fatalf("HEAD %s ETag = %q, want %q", endpoint, recHeadJSON.Header().Get("ETag"), recGzJSON.Header().Get("ETag"))
+		}
+	}
+
+	// Pooled gzip.Writer error, panic, and empty-parts safety.
+	injectedErr := errors.New("disk full")
+	if err := writeGzipPartsFast(&failingWriter{failAfter: 8, err: injectedErr}, []byte("hello world"), []byte("more data")); !errors.Is(err, injectedErr) {
+		t.Fatalf("writeGzipPartsFast failingWriter err = %v, want %v", err, injectedErr)
+	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic from panickingWriter")
+			}
+		}()
+		_ = writeGzipPartsFast(panickingWriter{}, []byte("trigger panic"))
+	}()
+	afterGz, err := gzipPartsFast(nil, []byte("recovered "), []byte{}, []byte("cleanly"))
+	if err != nil {
+		t.Fatalf("gzipPartsFast after error/panic: %v", err)
+	}
+	if got := string(gunzipBody(t, afterGz)); got != "recovered cleanly" {
+		t.Fatalf("post-recovery single-member gunzip = %q, want %q", got, "recovered cleanly")
+	}
+	emptyGz, err := gzipPartsFast(nil, []byte{})
+	if err != nil {
+		t.Fatalf("gzipPartsFast empty: %v", err)
+	}
+	emptyLen, err := gzipPartsLenFast(nil, []byte{})
+	if err != nil {
+		t.Fatalf("gzipPartsLenFast empty: %v", err)
+	}
+	if emptyLen != len(emptyGz) {
+		t.Fatalf("empty gzipPartsLenFast = %d, want %d", emptyLen, len(emptyGz))
+	}
+	if got := gunzipBody(t, emptyGz); len(got) != 0 {
+		t.Fatalf("empty single-member gunzip len = %d, want 0", len(got))
 	}
 }
 
@@ -808,13 +1186,8 @@ func TestTapDeskCacheSingleflightAndConcurrentRace(t *testing.T) {
 				}
 				raw := rec.Body.Bytes()
 				if rec.Header().Get("Content-Encoding") == "gzip" {
-					gr, err := gzip.NewReader(bytes.NewReader(raw))
-					if err != nil {
-						errCh <- err
-						return
-					}
-					raw, err = io.ReadAll(gr)
-					_ = gr.Close()
+					var err error
+					raw, err = gunzipSingleMember(raw)
 					if err != nil {
 						errCh <- err
 						return
@@ -836,13 +1209,8 @@ func TestTapDeskCacheSingleflightAndConcurrentRace(t *testing.T) {
 				}
 				raw := rec.Body.Bytes()
 				if rec.Header().Get("Content-Encoding") == "gzip" {
-					gr, err := gzip.NewReader(bytes.NewReader(raw))
-					if err != nil {
-						errCh <- err
-						return
-					}
-					raw, err = io.ReadAll(gr)
-					_ = gr.Close()
+					var err error
+					raw, err = gunzipSingleMember(raw)
 					if err != nil {
 						errCh <- err
 						return

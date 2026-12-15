@@ -828,7 +828,7 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 	}
 	wantGzip := acceptsGzip(r)
 
-	hdrBytes, bodyBytes, hit := base.getCachedHTMLParts(ident.SelfHost, wantGzip)
+	hdrBytes, bodyBytes, hit := base.getCachedHTMLParts(ident.SelfHost)
 	if !hit {
 		var (
 			hdrErr error
@@ -838,17 +838,21 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 		hdrWG.Add(1)
 		go func() {
 			defer hdrWG.Done()
-			hdrBytes, hdrErr = base.getOrBuildHTMLHeader(ident.SelfHost, wantGzip)
+			hdrBytes, hdrErr = base.getOrBuildHTMLHeader(ident.SelfHost)
 		}()
-		bodyBytes, err = base.getOrBuildHTMLBody(wantGzip)
+		bodyBytes, err = base.getOrBuildHTMLBody()
 		hdrWG.Wait()
 		if hdrErr != nil {
 			s.logf("tap: render desk header: %v", hdrErr)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 			tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
 			return
 		}
 		if err != nil {
 			s.logf("tap: render desk body: %v", err)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 			tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
 			return
 		}
@@ -859,29 +863,22 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 	headPrefix := buildDeskHeadPrefix(base, nonce, metaCSP)
 	footerAndScript := buildDeskFooterAndScriptOpen(base, ident, nonce)
 
-	var parts [6][]byte
-	if wantGzip {
-		parts = [6][]byte{
-			gzipBytesFast(headPrefix),
-			tapInboxCSSGzip,
-			hdrBytes,
-			bodyBytes,
-			gzipBytesFast(footerAndScript),
-			tapInboxJSTailGzip,
-		}
-	} else {
-		parts = [6][]byte{
-			headPrefix,
-			tapInboxCSSRaw,
-			hdrBytes,
-			bodyBytes,
-			footerAndScript,
-			tapInboxJSTailRaw,
-		}
+	rawParts := [6][]byte{
+		headPrefix,
+		tapInboxCSSRaw,
+		hdrBytes,
+		bodyBytes,
+		footerAndScript,
+		tapInboxJSTailRaw,
 	}
-	totalLen := 0
-	for _, p := range parts {
-		totalLen += len(p)
+
+	gzBody, totalLen, gzErr := prepareDeskHTMLResponse(r.Method, wantGzip, rawParts)
+	if gzErr != nil {
+		s.logf("tap: compress desk page: %v", gzErr)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
+		return
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -895,9 +892,13 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.Itoa(totalLen))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		for _, p := range parts {
-			if len(p) > 0 {
-				_, _ = w.Write(p)
+		if wantGzip {
+			_, _ = w.Write(gzBody)
+		} else {
+			for _, p := range rawParts {
+				if len(p) > 0 {
+					_, _ = w.Write(p)
+				}
 			}
 		}
 	}
