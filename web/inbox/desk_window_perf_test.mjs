@@ -309,7 +309,6 @@ const createWindowedDeskEnv = (fetchHandler, beforeBoot = null) => {
   panel.appendChild(mk('span', 'desk-status-tag'));
   panel.appendChild(mk('span', 'desk-session-tag'));
   panel.appendChild(mk('div', 'desk-banners'));
-  panel.appendChild(mk('div', 'desk-handoff-strip'));
   panel.appendChild(mk('div', 'desk-timeline', 'desk-timeline'));
   panel.appendChild(mk('button', 'desk-jump-latest', 'btn btn-sm hidden'));
   const form = mk('form', 'desk-composer', 'desk-composer');
@@ -345,7 +344,10 @@ const createWindowedDeskEnv = (fetchHandler, beforeBoot = null) => {
     return sec;
   };
   addSection('questions', 'questions-list', '', 'questions-filter');
-  addSection('delegations', 'delegations-list', 'delegations-head-count', 'delegations-filter');
+  const dlgSec = addSection('delegations', 'delegations-list', 'delegations-head-count', 'delegations-filter');
+  const dlgPending = mk('div', 'delegations-pending', 'delegations-pending hidden');
+  dlgSec.children.unshift(dlgPending);
+  dlgPending.parentNode = dlgSec;
   addSection('in-progress', 'in-progress-list', 'in-progress-head-count', 'in-progress-filter');
   addSection('stale-triage', 'stale-triage-list', 'stale-triage-head-count', '');
   addSection('fleet', 'fleet-list', 'fleet-head-count', 'fleet-filter');

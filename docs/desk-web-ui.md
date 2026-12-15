@@ -314,16 +314,23 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   with `<id>: merge / roll out PR #<num>` (preserving any unrelated existing
   draft), focuses the composer, and never auto-sends or silently merges on
   click.
-- **Pending delegation results strip (`#desk-handoff-strip`):** Displays only
-  actionable unacknowledged delegation results (`delegation_done` /
-  `delegation_failed`) with human-readable titles/summaries, status and bead
-  badges, and working **Ack** buttons (both on initial server render and across
-  live snapshot/SSE updates). Raw `decision_needed` handoff references are
-  excluded from the strip because Needs You decision cards already present them
-  with full questions, recommendations, and signed one-time tap links; daemon
-  prompt attachment on `desk-daemon.sock` remains unchanged. The strip stays
-  hidden whenever zero actionable unacknowledged delegation results remain,
-  including immediately after acknowledging the last one.
+- **Pending delegation results (`#delegations-pending` at the top of `#delegations`):**
+  Unacknowledged actionable delegation results (`delegation_done` /
+  `delegation_failed`) render in a dedicated block at the top of `#delegations`
+  (outside the Desk Chat panel so chat timeline height is never clipped or
+  squeezed), complete with a live count badge, an **Ack all** button, per-result
+  **Ack** buttons pinned top-right, compact 3-line clamped summaries with an
+  accessible **Show more / Show less** expand/collapse toggle, and clean
+  vertical scrolling when many results are pending. Live snapshot/SSE updates,
+  overflow recovery (when more than 16 `decision_needed` references exist),
+  optimistic hide with error rollback on **Ack** / **Ack all**, and `#delegations`
+  search/filter bars and bounded windowing all work together cleanly. Raw
+  `decision_needed` handoff references remain excluded from this block because
+  Needs You decision cards already present them with full questions,
+  recommendations, and signed one-time tap links; daemon prompt attachment on
+  `desk-daemon.sock` remains unchanged. The block stays hidden whenever zero
+  actionable unacknowledged delegation results remain, including immediately
+  after acknowledging the last one.
 - **Explicit context rotation:** Clicking **New context** calls
   `POST /desk/rotate` between settled turns, appending a visual
   `Model context rotated` divider while keeping all earlier chat messages

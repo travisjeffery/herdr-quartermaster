@@ -1936,3 +1936,214 @@ func TestTapDeskSingleflightPanicAndTimeoutRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestTapDeskAckSyncCacheInvalidationAndAuthInvariants(t *testing.T) {
+	t.Run("same-tick cache invalidation on single and batch ack", func(t *testing.T) {
+		env := newFakeDeskDaemonEnv(t)
+		client, _ := startTestDeskDaemon(t, env.options())
+		now := time.Now().UTC().Truncate(time.Second)
+
+		seedPending := func(goal, bead, summary string, offset time.Duration) Delegation {
+			d, err := CreateDelegation(DelegationRequest{
+				Goal:      goal,
+				Bead:      bead,
+				CreatedBy: "operator",
+			}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReplyDelegation(d.ID, DelegationReply{
+				State:   DelegationDone,
+				Summary: summary,
+				By:      "coordinator",
+			}, now, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writeDeskEvent(DeskEvent{
+				Kind:         DeskDelegationDone,
+				DelegationID: d.ID,
+				Bead:         bead,
+				Question:     goal,
+				Reason:       DelegationDone,
+				Summary:      summary,
+				At:           now.Add(offset),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+
+		d1 := seedPending("Audit cache invalidation 1", "task-ack-1", "Summary 1", time.Second)
+		d2 := seedPending("Audit cache invalidation 2", "task-ack-2", "Summary 2", 2*time.Second)
+		d3 := seedPending("Audit cache invalidation 3", "task-ack-3", "Summary 3", 3*time.Second)
+
+		s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) {
+			return client, true
+		})
+		s.inbox.listDelegations = ListDelegations
+		fixed := now.Add(10 * time.Second)
+		s.now = func() time.Time { return fixed }
+
+		fetchJSON := func(prevETag string) (int, string, inboxSnapshot) {
+			hdrs := tapGuardHeaders("Accept-Encoding", "gzip")
+			if prevETag != "" {
+				hdrs.Set("If-None-Match", prevETag)
+			}
+			rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, hdrs, tapPhoneAddr)
+			var snap inboxSnapshot
+			if rec.Code == http.StatusOK {
+				if err := json.Unmarshal(gunzipBody(t, rec.Body.Bytes()), &snap); err != nil {
+					t.Fatalf("unmarshal /desk.json: %v", err)
+				}
+			}
+			return rec.Code, rec.Header().Get("ETag"), snap
+		}
+
+		// 1. Warm cache at fixed clock tick: 3 pending results in /desk.json and SSR #delegations-pending.
+		code0, etag0, snap0 := fetchJSON("")
+		if code0 != http.StatusOK || len(snap0.HandoffResults) != 3 {
+			t.Fatalf("baseline code=%d handoff_results=%d, want 3", code0, len(snap0.HandoffResults))
+		}
+		html0 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+		if html0.Code != http.StatusOK {
+			t.Fatalf("baseline GET /desk = %d", html0.Code)
+		}
+		p0 := parseDelegationsPendingNode(t, html0.Body.String())
+		if p0.hasClass("hidden") || len(p0.findByClass("handoff-row")) != 3 {
+			t.Fatalf("baseline #delegations-pending hidden=%v rows=%d, want visible 3", p0.hasClass("hidden"), len(p0.findByClass("handoff-row")))
+		}
+
+		// 2. Cross-origin / missing-origin CSRF POST /desk/ack must fail 403 without mutating state.
+		badBody, _ := json.Marshal(map[string]any{"ids": []string{d1.ID}})
+		badRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/ack", bytes.NewReader(badBody), tapGuardHeaders(
+			"Content-Type", "application/json",
+			"Origin", "https://evil.example",
+		), tapPhoneAddr)
+		if badRec.Code != http.StatusForbidden {
+			t.Fatalf("cross-origin POST /desk/ack = %d, want 403", badRec.Code)
+		}
+
+		// 3. Single Ack synchronously invalidates cache at the SAME clock tick.
+		if rec, reply := postDeskJSON(t, s, "/desk/ack", map[string]any{"ids": []string{d1.ID}}); rec.Code != http.StatusOK || !reply.OK {
+			t.Fatalf("POST /desk/ack (single) = %d %+v", rec.Code, reply)
+		}
+		code1, etag1, snap1 := fetchJSON(etag0)
+		if code1 != http.StatusOK || etag1 == etag0 || len(snap1.HandoffResults) != 2 {
+			t.Fatalf("after single ack: code=%d etagChanged=%v results=%d, want 200 changed 2", code1, etag1 != etag0, len(snap1.HandoffResults))
+		}
+		html1 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+		p1 := parseDelegationsPendingNode(t, html1.Body.String())
+		if p1.hasClass("hidden") || len(p1.findByClass("handoff-row")) != 2 {
+			t.Fatalf("after single ack: #delegations-pending hidden=%v rows=%d, want visible 2", p1.hasClass("hidden"), len(p1.findByClass("handoff-row")))
+		}
+
+		// 4. Batch Ack all synchronously invalidates cache at the SAME clock tick and hides #delegations-pending.
+		if rec, reply := postDeskJSON(t, s, "/desk/ack", map[string]any{"ids": []string{d2.ID, d3.ID}}); rec.Code != http.StatusOK || !reply.OK {
+			t.Fatalf("POST /desk/ack (batch) = %d %+v", rec.Code, reply)
+		}
+		code2, etag2, snap2 := fetchJSON(etag1)
+		if code2 != http.StatusOK || etag2 == etag1 || len(snap2.HandoffResults) != 0 {
+			t.Fatalf("after batch ack: code=%d etagChanged=%v results=%d, want 200 changed 0", code2, etag2 != etag1, len(snap2.HandoffResults))
+		}
+		html2 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+		p2 := parseDelegationsPendingNode(t, html2.Body.String())
+		if !p2.hasClass("hidden") || len(p2.findByClass("handoff-row")) != 0 {
+			t.Fatalf("after batch ack: #delegations-pending hidden=%v rows=%d, want hidden 0", p2.hasClass("hidden"), len(p2.findByClass("handoff-row")))
+		}
+	})
+
+	t.Run("self-host WebAuthn session and CSRF invariants on POST /desk/ack", func(t *testing.T) {
+		s, _ := newTestWebAuthnServer(t, TapConfig{
+			Enabled:                    true,
+			TLS:                        true,
+			SelfHostWebAuthn:           true,
+			SelfHostWebAuthnSessionTTL: "1h",
+			Devices:                    []string{"iphone181"},
+		}, promptEnv{}, nil)
+		env := newFakeDeskDaemonEnv(t)
+		client, _ := startTestDeskDaemon(t, env.options())
+		now := time.Now().UTC().Truncate(time.Second)
+
+		d, err := CreateDelegation(DelegationRequest{
+			Goal:      "Self-host ack check",
+			Bead:      "task-self-ack",
+			CreatedBy: "operator",
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReplyDelegation(d.ID, DelegationReply{
+			State:   DelegationDone,
+			Summary: "Ready for self-host ack",
+			By:      "coordinator",
+		}, now, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writeDeskEvent(DeskEvent{
+			Kind:         DeskDelegationDone,
+			DelegationID: d.ID,
+			Bead:         "task-self-ack",
+			Question:     "Self-host ack check",
+			Reason:       DelegationDone,
+			Summary:      "Ready for self-host ack",
+			At:           now.Add(time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s.deskDial = func() (*DeskDaemonClient, bool) { return client, true }
+		s.inbox.listDelegations = ListDelegations
+
+		va := newVirtualAuthenticator(t, coseAlgES256)
+		enrollPasskeyViaHTTP(t, s, va, "HostPasskey")
+
+		payload, _ := json.Marshal(map[string]any{"ids": []string{d.ID}})
+
+		// 1. Unauthenticated self-host POST /desk/ack -> 401.
+		unauthRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/ack", bytes.NewReader(payload), selfHostSameOriginHeaders(), testWebAuthnSelfAddr)
+		if unauthRec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated self-host POST /desk/ack = %d, want 401", unauthRec.Code)
+		}
+
+		// 2. Authenticate with passkey and warm cache.
+		cookie := loginPasskeyViaHTTP(t, s, va, 0)
+		warmRec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk.json", nil, nil, testWebAuthnSelfAddr, cookie)
+		if warmRec.Code != http.StatusOK {
+			t.Fatalf("authenticated GET /desk.json = %d", warmRec.Code)
+		}
+		var warmSnap inboxSnapshot
+		if err := json.Unmarshal(warmRec.Body.Bytes(), &warmSnap); err != nil {
+			t.Fatal(err)
+		}
+		if len(warmSnap.HandoffResults) != 1 {
+			t.Fatalf("expected 1 unacked handoff result before ack, got %d", len(warmSnap.HandoffResults))
+		}
+
+		// 3. Authenticated self-host POST /desk/ack with cross-site Origin -> 403 CSRF block.
+		badHeaders := http.Header{
+			"Content-Type":   {"application/json"},
+			"Origin":         {"https://evil.example"},
+			"Sec-Fetch-Site": {"cross-site"},
+		}
+		csrfRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/ack", bytes.NewReader(payload), badHeaders, testWebAuthnSelfAddr, cookie)
+		if csrfRec.Code != http.StatusForbidden {
+			t.Fatalf("cross-site authenticated POST /desk/ack = %d, want 403", csrfRec.Code)
+		}
+
+		// 4. Authenticated same-origin POST /desk/ack -> 200 + immediate cache invalidation.
+		okRec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/ack", bytes.NewReader(payload), selfHostSameOriginHeaders(), testWebAuthnSelfAddr, cookie)
+		if okRec.Code != http.StatusOK {
+			t.Fatalf("authenticated same-origin POST /desk/ack = %d %s", okRec.Code, okRec.Body.String())
+		}
+		afterRec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk.json", nil, nil, testWebAuthnSelfAddr, cookie)
+		if afterRec.Code != http.StatusOK {
+			t.Fatalf("post-ack GET /desk.json = %d", afterRec.Code)
+		}
+		var afterSnap inboxSnapshot
+		if err := json.Unmarshal(afterRec.Body.Bytes(), &afterSnap); err != nil {
+			t.Fatal(err)
+		}
+		if len(afterSnap.HandoffResults) != 0 {
+			t.Fatalf("expected 0 handoff results immediately after self-host ack, got %d", len(afterSnap.HandoffResults))
+		}
+	})
+}

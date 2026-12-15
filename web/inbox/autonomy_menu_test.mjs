@@ -293,7 +293,6 @@ const createMockDOM = (catalogObj) => {
   const deskHeadActions = reg('div', '', 'desk-head-actions');
   deskPanel.appendChild(deskHeadActions);
   deskPanel.appendChild(reg('div', 'desk-banners', 'desk-banners'));
-  deskPanel.appendChild(reg('div', 'desk-handoff-strip', 'desk-handoff hidden'));
   deskPanel.appendChild(reg('div', 'desk-timeline', 'desk-timeline'));
   const form = reg('form', 'desk-composer', 'desk-composer');
   form.appendChild(reg('textarea', 'desk-input', 'composer-input'));
@@ -326,6 +325,7 @@ const createMockDOM = (catalogObj) => {
 
   const dlgSec = reg('section', 'delegations');
   dlgSec.appendChild(reg('div', 'delegations-summary', 'fleet-summary'));
+  dlgSec.appendChild(reg('div', 'delegations-pending', 'delegations-pending hidden'));
   dlgSec.appendChild(reg('div', 'delegations-filter'));
   dlgSec.appendChild(reg('div', 'delegations-list'));
   shell.appendChild(dlgSec);
