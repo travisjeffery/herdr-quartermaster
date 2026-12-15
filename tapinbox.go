@@ -36,10 +36,11 @@ import (
 // with signed one-time nonces.
 
 const (
-	tapKindPlan        = "plan"
-	tapKindDistill     = "distill"
-	inboxMaxMilestones = 8
-	planPostMaxBytes   = 32 * 1024
+	tapKindPlan           = "plan"
+	tapKindDistill        = "distill"
+	inboxMaxMilestones    = 8
+	inboxSSRInitialWindow = 40
+	planPostMaxBytes      = 32 * 1024
 )
 
 // tapInboxEnv supplies the read-only live sources rendered on /desk,
@@ -2888,6 +2889,42 @@ var tapInboxFuncs = template.FuncMap{
 	"totalDelegations": func(c inboxFleetCounts) int {
 		return c.ActiveDelegations + c.ParkedDelegations + c.RecentDelegations
 	},
+	"ssrDelegations": func(list []inboxDelegation) []inboxDelegation {
+		if len(list) > inboxSSRInitialWindow {
+			return list[:inboxSSRInitialWindow]
+		}
+		return list
+	},
+	"ssrInProgress": func(list []inboxInProgressItem) []inboxInProgressItem {
+		if len(list) > inboxSSRInitialWindow {
+			return list[:inboxSSRInitialWindow]
+		}
+		return list
+	},
+	"ssrStaleTriage": func(list []inboxStaleTriageItem) []inboxStaleTriageItem {
+		if len(list) > inboxSSRInitialWindow {
+			return list[:inboxSSRInitialWindow]
+		}
+		return list
+	},
+	"ssrFleet": func(list []inboxFleetThread) []inboxFleetThread {
+		if len(list) > inboxSSRInitialWindow {
+			return list[:inboxSSRInitialWindow]
+		}
+		return list
+	},
+	"ssrShown": func(n int) int {
+		if n > inboxSSRInitialWindow {
+			return inboxSSRInitialWindow
+		}
+		return n
+	},
+	"ssrRemaining": func(n int) int {
+		if n > inboxSSRInitialWindow {
+			return n - inboxSSRInitialWindow
+		}
+		return 0
+	},
 }
 
 var tapInboxHeaderTmpl = template.Must(template.New("inbox-header").Funcs(tapInboxFuncs).Parse(`<header class="app-header">
@@ -3295,7 +3332,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{if eq (len .Delegations) 0}}
         <div class="sec-empty">No active, parked, or recent delegations.</div>
       {{end}}
-      {{range .Delegations}}
+      {{range ssrDelegations .Delegations}}
       {{$askBead := delegationAskBead .}}
       <article class="fleet-row" data-delegation-id="{{.ID}}" data-delegation-state="{{if .Canceled}}canceled{{else}}{{.State}}{{end}}"{{if .Bead}} data-delegation-bead="{{.Bead}}"{{end}}{{if .NeedsAck}} data-delegation-needs-ack="1"{{end}} data-filter-item="1" data-filter-id="{{.ID}}"{{if .Bead}} data-filter-bead="{{.Bead}}"{{end}}{{if gt (len .Beads) 0}} data-filter-beads="{{joinComma .Beads}}"{{end}} data-filter-title="{{.Goal}}"{{if .Summary}} data-filter-subtitle="{{.Summary}}"{{else if .Error}} data-filter-subtitle="{{.Error}}"{{end}}{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}} data-filter-status="{{if .Canceled}}canceled{{else}}{{.State}}{{end}}"{{if .NeedsAck}} data-filter-needs-ack="1"{{end}}{{if .Canceled}} data-filter-canceled="1"{{end}}>
         <div class="fleet-row-head">
@@ -3323,6 +3360,12 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
         {{end}}
       </article>
       {{end}}
+      {{$remDlg := ssrRemaining (len .Delegations)}}{{if gt $remDlg 0}}
+      <div class="list-window-more" data-window-more="delegations" data-window-shown="{{ssrShown (len .Delegations)}}" data-window-total="{{len .Delegations}}">
+        <span class="list-window-status">Showing {{ssrShown (len .Delegations)}} of {{len .Delegations}}</span>
+        <button type="button" class="btn btn-sm list-window-btn" data-window-expand="delegations">Show more ({{$remDlg}} remaining)</button>
+      </div>
+      {{end}}
       </div>
     </section>
 
@@ -3335,7 +3378,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{if eq (len .InProgress) 0}}
         <div class="sec-empty">No beads currently in progress.</div>
       {{end}}
-      {{range $i, $it := .InProgress}}
+      {{range $i, $it := ssrInProgress .InProgress}}
       {{$det := rowDetailsFor "in-progress" $i .}}
       <article class="fleet-row vis-card" data-vis-bead="{{.Bead}}" data-expand-section="in-progress" data-expand-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if .Stage}} data-filter-stage="{{.Stage}}"{{end}} data-filter-status="{{.Status}}"{{if .Group}} data-filter-group="{{.Group}}"{{end}}{{if .AgentKind}} data-filter-agent-kind="{{.AgentKind}}"{{end}}{{if .AgentStatus}} data-filter-agent-status="{{.AgentStatus}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if .Checks}} data-filter-checks="{{.Checks}}"{{end}}{{if .ReviewState}} data-filter-review-state="{{.ReviewState}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}>
         <div class="fleet-row-head">
@@ -3372,6 +3415,12 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
         {{template "rowDetails" $det}}
       </article>
       {{end}}
+      {{$remIP := ssrRemaining (len .InProgress)}}{{if gt $remIP 0}}
+      <div class="list-window-more" data-window-more="in-progress" data-window-shown="{{ssrShown (len .InProgress)}}" data-window-total="{{len .InProgress}}">
+        <span class="list-window-status">Showing {{ssrShown (len .InProgress)}} of {{len .InProgress}}</span>
+        <button type="button" class="btn btn-sm list-window-btn" data-window-expand="in-progress">Show more ({{$remIP}} remaining)</button>
+      </div>
+      {{end}}
       </div>
     </section>
 
@@ -3383,7 +3432,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{if eq (len .StaleTriage) 0}}
         <div class="sec-empty">No items open or waiting longer than 7 days.</div>
       {{end}}
-      {{range .StaleTriage}}
+      {{range ssrStaleTriage .StaleTriage}}
       <article class="fleet-row vis-card triage-card" data-triage-bead="{{.Bead}}" data-triage-signal="{{.Signal}}"{{if .Reason}} data-triage-reason="{{.Reason}}"{{end}}>
         <div class="fleet-row-head">
           {{template "taskBadgeLink" .Bead}}
@@ -3405,6 +3454,12 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
           {{end}}
         </div>
       </article>
+      {{end}}
+      {{$remStale := ssrRemaining (len .StaleTriage)}}{{if gt $remStale 0}}
+      <div class="list-window-more" data-window-more="stale-triage" data-window-shown="{{ssrShown (len .StaleTriage)}}" data-window-total="{{len .StaleTriage}}">
+        <span class="list-window-status">Showing {{ssrShown (len .StaleTriage)}} of {{len .StaleTriage}}</span>
+        <button type="button" class="btn btn-sm list-window-btn" data-window-expand="stale-triage">Show more ({{$remStale}} remaining)</button>
+      </div>
       {{end}}
       </div>
     </section>
@@ -3429,7 +3484,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{if eq (len .Fleet) 0}}
         <div class="sec-empty">No active fleet threads.</div>
       {{end}}
-      {{range $i, $it := .Fleet}}
+      {{range $i, $it := ssrFleet .Fleet}}
       {{$det := rowDetailsFor "fleet" $i .}}
       <article class="fleet-row" data-fleet-bead="{{.Bead}}" data-expand-section="fleet" data-expand-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if .Stage}} data-filter-stage="{{.Stage}}"{{end}} data-filter-status="{{.Status}}"{{if .Group}} data-filter-group="{{.Group}}"{{end}}{{if .StateKind}} data-filter-state-kind="{{.StateKind}}"{{end}}{{if .Waiting}} data-filter-waiting="{{.Waiting}}"{{end}}{{if .Gate}} data-filter-gate="{{.Gate}}"{{end}}{{if .AgentKind}} data-filter-agent-kind="{{.AgentKind}}"{{end}}{{if .AgentStatus}} data-filter-agent-status="{{.AgentStatus}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if .Checks}} data-filter-checks="{{.Checks}}"{{end}}{{if .ReviewState}} data-filter-review-state="{{.ReviewState}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}>
         <div class="fleet-row-head">
@@ -3466,6 +3521,12 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
         </div>
         {{template "rowDetails" $det}}
       </article>
+      {{end}}
+      {{$remFleet := ssrRemaining (len .Fleet)}}{{if gt $remFleet 0}}
+      <div class="list-window-more" data-window-more="fleet" data-window-shown="{{ssrShown (len .Fleet)}}" data-window-total="{{len .Fleet}}">
+        <span class="list-window-status">Showing {{ssrShown (len .Fleet)}} of {{len .Fleet}}</span>
+        <button type="button" class="btn btn-sm list-window-btn" data-window-expand="fleet">Show more ({{$remFleet}} remaining)</button>
+      </div>
       {{end}}
       </div>
     </section>
