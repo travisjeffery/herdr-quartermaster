@@ -567,6 +567,8 @@ const buildSidebarHarness = ({
     historyCalls,
     tabHistory,
     layoutHistory,
+    setTab,
+    setLayout,
     getCurrentTab: () => currentTab,
     getCurrentLayout: () => currentLayout,
     getLayoutChangeCount: () => layoutChangeCount,
@@ -697,10 +699,13 @@ test('sidebar.js and inbox.css contain zero unsafe DOM sinks, inline styles, or 
   for (const bannedCSS of ['http://', 'https://', '@import']) {
     assert.equal(cssSource.includes(bannedCSS), false, `inbox.css must not contain ${bannedCSS}`);
   }
-  // Verify reclaimed header height and sidebar responsive rules exist in CSS.
+  // Verify reclaimed header height, immediate open visibility transition, and sidebar responsive rules exist in CSS.
   assert.ok(cssSource.includes('--sidebar-w:212px'));
   assert.ok(cssSource.includes('--header-h:56px'));
   assert.ok(cssSource.includes('top:calc(var(--header-h) + 12px)'));
+  assert.ok(cssSource.includes('transition:transform .2s ease,visibility 0s linear .2s;'));
+  assert.ok(cssSource.includes('transition:transform .2s ease,visibility 0s linear 0s;'));
+  assert.ok(cssSource.includes('.pane-fleet section[id]{scroll-margin-top:8px}'));
   assert.equal(cssSource.includes('.badges{'), false, 'old .badges header pill row CSS must be removed');
 });
 
@@ -716,6 +721,7 @@ test('wide desktop (>= 1360px): docked expanded by default, toggles, persists to
   assert.equal(h.workspace.getAttribute('data-sidebar-open'), 'true');
   assert.equal(h.toggleBtn.getAttribute('aria-expanded'), 'true');
   assert.equal(h.sidebar.getAttribute('aria-hidden'), 'false');
+  assert.equal(h.sidebar.getAttribute('role'), null);
   assert.equal(h.sidebar.getAttribute('aria-modal'), null);
   assert.equal(h.backdrop.hidden, true);
   assert.equal(h.links['#desk'].getAttribute('tabindex'), null);
@@ -822,11 +828,12 @@ test('narrow viewports (< 1360px): collapsed by default, overlay drawer + backdr
   assert.equal(h.backdrop.hidden, true);
   assert.equal(h.doc.body.classList.contains('qm-sidebar-overlay-open'), false);
 
-  // Open overlay drawer -> backdrop visible, aria-modal=true, focus lands inside sidebar, desktop pref untouched.
+  // Open overlay drawer -> backdrop visible, role=dialog + aria-modal=true, focus lands inside sidebar, desktop pref untouched.
   h.toggleBtn.click();
   assert.equal(h.controller.isOpen(), true);
   assert.equal(h.workspace.getAttribute('data-sidebar-open'), 'true');
   assert.equal(h.toggleBtn.getAttribute('aria-expanded'), 'true');
+  assert.equal(h.sidebar.getAttribute('role'), 'dialog');
   assert.equal(h.sidebar.getAttribute('aria-modal'), 'true');
   assert.equal(h.backdrop.hidden, false);
   assert.equal(h.backdrop.classList.contains('open'), true);
@@ -848,6 +855,7 @@ test('narrow viewports (< 1360px): collapsed by default, overlay drawer + backdr
   assert.equal(esc.defaultPrevented, true);
   assert.equal(h.controller.isOpen(), false);
   assert.equal(h.backdrop.hidden, true);
+  assert.equal(h.sidebar.getAttribute('role'), null);
   assert.equal(h.sidebar.getAttribute('aria-modal'), null);
   assert.equal(h.doc.activeElement, h.toggleBtn);
 
@@ -884,6 +892,7 @@ test('narrow viewports (< 1360px): collapsed by default, overlay drawer + backdr
   assert.equal(h.controller.isDocked(), true);
   assert.equal(h.controller.isOpen(), true);
   assert.equal(h.backdrop.hidden, true);
+  assert.equal(h.sidebar.getAttribute('role'), null);
   assert.equal(h.sidebar.getAttribute('aria-modal'), null);
 
   // Collapsing on desktop persists 'collapsed'; resizing down -> back up respects 'collapsed'.
@@ -941,10 +950,13 @@ test('section jumps switch hidden panes, preserve visible layouts, open #parked 
   assert.equal(h.getCurrentTab(), 'inbox');
   assert.equal(h.sections['#parked'].scrollCalls.length, 1);
 
-  // hashchange reveals hidden pane and updates active nav link.
-  h.shell.setAttribute('data-layout', 'chat');
+  // hashchange reveals hidden pane via setLayout/getLayout and updates active nav link.
+  h.setLayout('chat');
+  assert.equal(h.getCurrentLayout(), 'chat');
   h.layoutHistory.length = 0;
   h.win.triggerHashChange('#ready');
+  assert.equal(h.getCurrentLayout(), 'split', 'hashchange to #ready must reveal hidden inbox pane from chat layout');
+  assert.deepEqual(h.layoutHistory, ['split']);
   assert.equal(h.links['#ready'].classList.contains('active'), true);
   assert.equal(h.links['#parked'].classList.contains('active'), false);
   assert.equal(h.getCurrentTab(), 'inbox');
@@ -962,6 +974,31 @@ test('section jumps switch hidden panes, preserve visible layouts, open #parked 
   assert.equal(hBoot.links['#delegations'].classList.contains('active'), true);
   assert.equal(hBoot.links['#delegations'].getAttribute('aria-current'), 'location');
   hBoot.controller.destroy();
+
+  // Booting with initial URL hash #parked reveals hidden pane and opens <details id="parked">.
+  const hParkedBoot = buildSidebarHarness({
+    width: 1440,
+    initialLayout: 'chat',
+    initialTab: 'desk',
+    initialHash: '#parked',
+    counts: {
+      prompts: 0,
+      questions: 0,
+      parked: 1,
+      plans: 0,
+      proposals: 0,
+      ready: 0,
+      inProgress: 0,
+      stale: 0,
+      delegations: 0,
+      fleet: 0,
+    },
+  });
+  assert.equal(hParkedBoot.getCurrentLayout(), 'split');
+  assert.equal(hParkedBoot.parkedDetails.open, true);
+  assert.equal(hParkedBoot.links['#parked'].classList.contains('active'), true);
+  assert.equal(hParkedBoot.links['#parked'].getAttribute('aria-current'), 'location');
+  hParkedBoot.controller.destroy();
 });
 
 // --- Integrated desk.js + sidebar.js Live Updates & Collapsed Badge Sync ---
@@ -1296,4 +1333,25 @@ test('desk.js + sidebar.js preserve all 11 live element IDs, status tones, and c
   assert.equal(toggleBadge.classList.contains('hidden'), true);
   assert.equal(parkedNav.n.textContent, '2');
   assert.equal(parkedNav.a.classList.contains('hidden'), false);
+
+  // Real Go /desk.json omits parked_questions via json:",omitempty" when ParkedQuestions == 0:
+  // #qm-parked-pill must reset to 0 and hide instead of staying stuck visible with stale count 2.
+  deskJsonPayload = {
+    ...deskJsonPayload,
+    counts: {
+      prompts: 0,
+      questions: 1,
+      plans: 0,
+      proposals: 0,
+      ready_to_merge: 0,
+    },
+  };
+  reconnectBtn.click();
+  await flushMicrotasks(16);
+
+  assert.equal(parkedNav.n.textContent, '0');
+  assert.equal(parkedNav.a.classList.contains('hidden'), true);
+  assert.equal(questionsNav.n.textContent, '1');
+  assert.equal(toggleBadge.textContent, '1');
+  assert.equal(toggleBadge.classList.contains('hidden'), false);
 });

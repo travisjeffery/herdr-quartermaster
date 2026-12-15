@@ -381,8 +381,10 @@
         sidebar.setAttribute?.('data-sidebar-open', open ? 'true' : 'false');
         sidebar.setAttribute?.('aria-hidden', open ? 'false' : 'true');
         if (showOverlay) {
+          sidebar.setAttribute?.('role', 'dialog');
           sidebar.setAttribute?.('aria-modal', 'true');
         } else {
+          sidebar.removeAttribute?.('role');
           sidebar.removeAttribute?.('aria-modal');
         }
         if ('inert' in sidebar) {
@@ -557,17 +559,28 @@
     const updateFromSnapshot = (body) => {
       if (!body || !body.counts || typeof body.counts !== 'object') return;
       const counts = body.counts;
+      const hasAnyCount = SECTIONS.some(
+        (sec) =>
+          Boolean(sec.countsField) &&
+          typeof counts[sec.countsField] === 'number' &&
+          Number.isFinite(counts[sec.countsField]),
+      );
+      if (!hasAnyCount) return;
+
       let anyUpdated = false;
       for (const sec of SECTIONS) {
         if (!sec.countsField) continue;
-        if (
-          typeof counts[sec.countsField] !== 'number' ||
-          !Number.isFinite(counts[sec.countsField])
-        ) {
+        const rawVal = counts[sec.countsField];
+        let val;
+        if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+          val = nonNegInt(rawVal);
+        } else if (sec.hideWhenZero && rawVal === undefined) {
+          // Go omits zero-valued parked_questions via json:"...,omitempty".
+          val = 0;
+        } else {
           continue;
         }
         anyUpdated = true;
-        const val = nonNegInt(counts[sec.countsField]);
         const pillEl = doc.getElementById?.(sec.pillId);
         const countEl =
           doc.getElementById?.(sec.countId) || (pillEl ? findDescendantByClass(pillEl, 'n') : null);
@@ -685,6 +698,12 @@
     if (activeHref) {
       const nextLayout = requiredLayoutForSection(activeHref, getLayout());
       if (nextLayout) setLayout(nextLayout);
+      if (activeHref === '#parked') {
+        const parkedEl = doc.getElementById?.('parked');
+        if (parkedEl && String(parkedEl.tagName || '').toUpperCase() === 'DETAILS') {
+          parkedEl.open = true;
+        }
+      }
       setActiveSection(activeHref);
     }
     syncUI();
