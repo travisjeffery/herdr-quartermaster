@@ -752,7 +752,7 @@ func (m *deskAttachModel) handleKeyDefault(k string) deskAttachAction {
 		return m.handleEscDetach()
 
 	case "\x04": // Ctrl-D: detach only when empty and not sending
-		if m.draft.Text == "" && !m.draft.Sending {
+		if !m.draft.HasContent() && !m.draft.Sending {
 			m.quit = true
 			m.setStatus("Detaching (background desk daemon stays running).", "")
 		}
@@ -774,6 +774,10 @@ func (m *deskAttachModel) handleKeyDefault(k string) deskAttachAction {
 		return deskAttachAction{}
 
 	case "\x7f", "\b":
+		if m.draft.Text == "" && len(m.draft.Attachments) > 0 && !m.draft.Sending {
+			m.RemoveLastAttachment()
+			return deskAttachAction{}
+		}
 		m.draft.Backspace(m.newID)
 		return deskAttachAction{}
 
@@ -825,7 +829,7 @@ func (m *deskAttachModel) handleKeyEmacs(k string) deskAttachAction {
 
 	case "\x04": // Ctrl-D: detach when empty, forward-delete when non-empty
 		m.editor.resetEmacsTransient()
-		if m.draft.Text == "" && !m.draft.Sending {
+		if !m.draft.HasContent() && !m.draft.Sending {
 			m.quit = true
 			m.setStatus("Detaching (background desk daemon stays running).", "")
 			return deskAttachAction{}
@@ -868,6 +872,10 @@ func (m *deskAttachModel) handleKeyEmacs(k string) deskAttachAction {
 
 	case "\x7f", "\b":
 		m.editor.resetEmacsTransient()
+		if m.draft.Text == "" && len(m.draft.Attachments) > 0 && !m.draft.Sending {
+			m.RemoveLastAttachment()
+			return deskAttachAction{}
+		}
 		m.draft.Backspace(m.newID)
 		return deskAttachAction{}
 
@@ -1102,6 +1110,10 @@ func (m *deskAttachModel) handleKeyVimInsert(k string) deskAttachAction {
 		return deskAttachAction{}
 
 	case "\x7f", "\b":
+		if m.draft.Text == "" && len(m.draft.Attachments) > 0 && !m.draft.Sending {
+			m.RemoveLastAttachment()
+			return deskAttachAction{}
+		}
 		m.vimEnsureInsertUndoSnap()
 		m.draft.Backspace(m.newID)
 		return deskAttachAction{}

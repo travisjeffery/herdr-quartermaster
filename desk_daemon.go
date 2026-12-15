@@ -673,7 +673,7 @@ func (s *deskDaemon) startChild(fresh bool, prevSessionID, prevSessionFile strin
 	cmd.Dir, cmd.Env = s.opts.Dir, s.opts.Env
 
 	s.mu.Lock()
-	p, err := startRPC(cmd, nil, s.stderr, s.observe)
+	p, err := startRPC(cmd, nil, s.stderr, s.observe, withRPCMaxRecord(deskDaemonRPCMaxRecord))
 	if err != nil {
 		s.meta.Phase, s.meta.Error = deskDaemonPhaseFailed, "start desk pi: "+err.Error()
 		_ = s.saveLocked()
@@ -1071,15 +1071,23 @@ func (s *deskDaemon) markActiveInputsUncertain(cause string) {
 //   - conflicting payload for an existing input_id returns 409 conflict;
 //   - new input is persisted to disk (0600, fsynced) BEFORE acknowledging admission.
 func (s *deskDaemon) admitInput(inputID, clientID, text string) (DeskInputRecord, bool, error) {
+	return s.admitInputWithAttachments(inputID, clientID, text, nil)
+}
+
+func (s *deskDaemon) admitInputWithAttachments(inputID, clientID, text string, attachmentIDs []string) (DeskInputRecord, bool, error) {
 	inputID = strings.TrimSpace(inputID)
 	clientID = strings.TrimSpace(clientID)
 	if err := validDeskInputID(inputID); err != nil {
 		return DeskInputRecord{}, false, err
 	}
-	if err := validateDeskSubmitText(text); err != nil {
+	if err := validateDeskSubmitInput(text, attachmentIDs); err != nil {
 		return DeskInputRecord{}, false, err
 	}
-	hash := deskInputPayloadHash(text)
+	attachments, err := ResolveDeskAttachments(attachmentIDs)
+	if err != nil {
+		return DeskInputRecord{}, false, err
+	}
+	hash := deskInputPayloadHashWithAttachments(text, attachments)
 
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
@@ -1121,6 +1129,7 @@ func (s *deskDaemon) admitInput(inputID, clientID, text string) (DeskInputRecord
 		InputID:       inputID,
 		ClientID:      clientID,
 		Text:          text,
+		Attachments:   attachments,
 		PayloadSHA256: hash,
 		State:         DeskInputAdmitted,
 		Generation:    gen,
@@ -1142,6 +1151,7 @@ func (s *deskDaemon) admitInput(inputID, clientID, text string) (DeskInputRecord
 		PayloadHash: rec.PayloadSHA256,
 		Role:        "user",
 		Text:        boundedText,
+		Attachments: attachments,
 		Truncated:   trunc,
 	}); err != nil {
 		// Roll back uncommitted admission file so retries don't observe a
@@ -1432,7 +1442,49 @@ func (s *deskDaemon) dispatchInput(id string) bool {
 		s.inputMu.Unlock()
 		return true
 	}
+	attRefs := slices.Clone(rec.Attachments)
+	if len(attRefs) > 0 {
+		// Load and base64-encode image blobs outside locks before marking in-flight.
+		s.inputMu.Unlock()
+		images, aerr := loadDeskAttachmentsForRPC(attRefs)
+		s.inputMu.Lock()
+		rec, err = loadDeskInput(id)
+		if err != nil || rec.State != DeskInputAdmitted {
+			s.inputMu.Unlock()
+			return true
+		}
+		if aerr != nil {
+			now := time.Now().UTC()
+			rec.State = DeskInputRejected
+			rec.Error = "load image attachment: " + aerr.Error()
+			rec.CompletedAt = now
+			rec.UpdatedAt = now
+			_ = saveDeskInput(rec)
+			s.mu.Lock()
+			gen, sid := s.meta.Generation, s.meta.SessionID
+			s.meta.Error = "desk attachment load " + id + ": " + aerr.Error()
+			_ = s.saveLocked()
+			s.mu.Unlock()
+			_, _ = s.stream.Append(DeskUIEvent{
+				Kind:        DeskUIEventInputState,
+				Generation:  gen,
+				SessionID:   sid,
+				InputID:     rec.InputID,
+				ClientID:    rec.ClientID,
+				InputState:  DeskInputRejected,
+				PayloadHash: rec.PayloadSHA256,
+				Error:       true,
+				Notice:      rpcViewRedact(rec.Error),
+			})
+			s.inputMu.Unlock()
+			return true
+		}
+		return s.dispatchLoadedInputLocked(id, rec, images)
+	}
+	return s.dispatchLoadedInputLocked(id, rec, nil)
+}
 
+func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, images []deskRPCImageContent) bool {
 	s.mu.Lock()
 	if s.stopping || s.rotating || s.busy || s.inflightInputID != "" || s.activeInputID != "" || s.proc == nil {
 		s.inputQueue = append([]string{id}, s.inputQueue...)
@@ -1475,7 +1527,14 @@ func (s *deskDaemon) dispatchInput(id string) bool {
 	s.inputMu.Unlock()
 
 	promptText := buildDeskPromptWithHandoff(rec.Text)
-	_, err = p.call(rpcReqID, "prompt", map[string]any{"message": promptText, "streamingBehavior": "followUp"}, rpcCommandTimeout)
+	fields := map[string]any{
+		"message":           promptText,
+		"streamingBehavior": "followUp",
+	}
+	if len(images) > 0 {
+		fields["images"] = images
+	}
+	_, err := p.call(rpcReqID, "prompt", fields, rpcCommandTimeout)
 	if err != nil {
 		// Delivery outcome is unknown (timeout, pipe failure, or child crash):
 		// hold as uncertain rather than ever auto-replaying.
@@ -2046,6 +2105,7 @@ func (s *deskDaemon) writeTranscriptLocked(raw []byte, now time.Time) error {
 	if s.transcript == nil {
 		return nil
 	}
+	raw = scrubRPCTranscriptImages(raw)
 	stamp, _ := json.Marshal(struct {
 		At time.Time `json:"at"`
 	}{now})

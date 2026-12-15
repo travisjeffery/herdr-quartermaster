@@ -86,14 +86,17 @@ type deskAttachOpts struct {
 	ResponsesOnlySet bool
 	Keybinds         string
 
-	Stdin       io.Reader
-	Stdout      io.Writer
-	Getenv      func(string) string
-	Dial        func() (deskAttachClient, bool)
-	StartDaemon func(wait time.Duration) (DeskDaemonStatus, error)
-	RunTUI      func(ctx context.Context, cfg Config, opts deskAttachOpts) error
-	BackoffBase time.Duration
-	BackoffMax  time.Duration
+	Stdin              io.Reader
+	Stdout             io.Writer
+	Getenv             func(string) string
+	Dial               func() (deskAttachClient, bool)
+	StartDaemon        func(wait time.Duration) (DeskDaemonStatus, error)
+	RunTUI             func(ctx context.Context, cfg Config, opts deskAttachOpts) error
+	ReadClipboardImage func(ctx context.Context) (deskStagedAttachment, error)
+	LoadLocalImage     func(path string) (deskStagedAttachment, error)
+	StoreAttachment    func(data []byte, name string) (DeskAttachmentRef, error)
+	BackoffBase        time.Duration
+	BackoffMax         time.Duration
 }
 
 func parseDeskAttachFlags(args []string) (deskAttachOpts, bool, error) {
@@ -344,16 +347,20 @@ type deskAttachMsg struct {
 	detail      string
 	resetReason string
 
-	actionKind deskAttachActionKind
-	inputID    string
-	text       string
-	generation string
-	inputRec   DeskInputRecord
-	inputs     []DeskInputRecord
-	deduped    bool
-	status     DeskDaemonStatus
-	acks       []deskAck
-	err        error
+	actionKind   deskAttachActionKind
+	inputID      string
+	text         string
+	generation   string
+	inputRec     DeskInputRecord
+	inputs       []DeskInputRecord
+	storedRefs   []DeskAttachmentRef
+	stagedAtts   []deskStagedAttachment
+	fallbackText string
+	explicit     bool
+	deduped      bool
+	status       DeskDaemonStatus
+	acks         []deskAck
+	err          error
 }
 
 const (
@@ -368,11 +375,14 @@ const (
 // resyncs, and asynchronous operator RPCs for one attached client. It owns no
 // terminal state and can be driven directly in tests or wrapped by runDeskAttachTUI.
 type deskAttachSession struct {
-	model       *deskAttachModel
-	dial        func() (deskAttachClient, bool)
-	limit       int
-	backoffBase time.Duration
-	backoffMax  time.Duration
+	model              *deskAttachModel
+	dial               func() (deskAttachClient, bool)
+	readClipboardImage func(ctx context.Context) (deskStagedAttachment, error)
+	loadLocalImage     func(path string) (deskStagedAttachment, error)
+	storeAttachment    func(data []byte, name string) (DeskAttachmentRef, error)
+	limit              int
+	backoffBase        time.Duration
+	backoffMax         time.Duration
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -418,17 +428,32 @@ func newDeskAttachSession(parent context.Context, opts deskAttachOpts, wake func
 	ctx, cancel := context.WithCancel(parent)
 	model := newDeskAttachModelWithKeybinds(opts.ClientID, opts.ShowThinking, mode)
 	model.responsesOnly = responsesOnly
+	readClip := opts.ReadClipboardImage
+	if readClip == nil {
+		readClip = readClipboardImage
+	}
+	loadLocal := opts.LoadLocalImage
+	if loadLocal == nil {
+		loadLocal = loadDeskLocalImageFile
+	}
+	storeAtt := opts.StoreAttachment
+	if storeAtt == nil {
+		storeAtt = StoreDeskAttachment
+	}
 	return &deskAttachSession{
-		model:       model,
-		dial:        opts.Dial,
-		limit:       opts.Limit,
-		backoffBase: opts.BackoffBase,
-		backoffMax:  opts.BackoffMax,
-		ctx:         ctx,
-		cancel:      cancel,
-		msgs:        make(chan deskAttachMsg, 256),
-		resyncCh:    make(chan struct{}, 1),
-		wake:        wake,
+		model:              model,
+		dial:               opts.Dial,
+		readClipboardImage: readClip,
+		loadLocalImage:     loadLocal,
+		storeAttachment:    storeAtt,
+		limit:              opts.Limit,
+		backoffBase:        opts.BackoffBase,
+		backoffMax:         opts.BackoffMax,
+		ctx:                ctx,
+		cancel:             cancel,
+		msgs:               make(chan deskAttachMsg, 256),
+		resyncCh:           make(chan struct{}, 1),
+		wake:               wake,
 	}
 }
 
@@ -681,6 +706,56 @@ func (s *deskAttachSession) Dispatch(act deskAttachAction) {
 		s.RequestResync()
 		return
 	}
+	if act.Kind == deskAttachActionPasteImage {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			att, err := s.readClipboardImage(s.ctx)
+			msg := deskAttachMsg{
+				kind:       deskAttachMsgAction,
+				actionKind: deskAttachActionPasteImage,
+				explicit:   true,
+				err:        err,
+			}
+			if err == nil {
+				msg.stagedAtts = []deskStagedAttachment{att}
+			}
+			s.emit(msg)
+		}()
+		return
+	}
+	if act.Kind == deskAttachActionAttachPaths {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			msg := deskAttachMsg{
+				kind:         deskAttachMsgAction,
+				actionKind:   deskAttachActionAttachPaths,
+				fallbackText: act.FallbackText,
+				explicit:     act.Explicit,
+			}
+			var loaded []deskStagedAttachment
+			existingAny := false
+			for _, p := range act.Paths {
+				att, err := s.loadLocalImage(p)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) && !act.Explicit {
+						continue
+					}
+					existingAny = true
+					msg.err = err
+					break
+				}
+				existingAny = true
+				loaded = append(loaded, att)
+			}
+			if msg.err == nil && existingAny {
+				msg.stagedAtts = loaded
+			}
+			s.emit(msg)
+		}()
+		return
+	}
 	clientID := s.model.clientID
 	s.wg.Add(1)
 	go func() {
@@ -708,10 +783,29 @@ func (s *deskAttachSession) Dispatch(act deskAttachAction) {
 		}
 		switch act.Kind {
 		case deskAttachActionSubmit:
+			var attIDs []string
+			var storedRefs []DeskAttachmentRef
+			for _, staged := range act.Attachments {
+				ref := staged.Ref
+				if ref.ID == "" {
+					var serr error
+					ref, serr = s.storeAttachment(staged.Data, staged.Ref.Name)
+					if serr != nil {
+						msg.err = serr
+						msg.storedRefs = storedRefs
+						s.emit(msg)
+						return
+					}
+				}
+				storedRefs = append(storedRefs, ref)
+				attIDs = append(attIDs, ref.ID)
+			}
+			msg.storedRefs = storedRefs
 			msg.inputRec, msg.deduped, msg.err = c.Submit(callCtx, DeskSubmitInput{
-				InputID:  act.InputID,
-				ClientID: clientID,
-				Text:     act.Text,
+				InputID:       act.InputID,
+				ClientID:      clientID,
+				Text:          act.Text,
+				AttachmentIDs: attIDs,
 			})
 		case deskAttachActionRotate:
 			msg.status, msg.err = c.Rotate(callCtx, act.Generation, act.Fresh, act.Reason)
@@ -750,7 +844,9 @@ func (s *deskAttachSession) ApplyMsg(msg deskAttachMsg) {
 	case deskAttachMsgAction:
 		switch msg.actionKind {
 		case deskAttachActionSubmit:
-			s.model.ApplySubmitResult(msg.inputID, msg.text, msg.inputRec, msg.deduped, msg.err)
+			s.model.ApplySubmitResultWithRefs(msg.inputID, msg.text, msg.storedRefs, msg.inputRec, msg.deduped, msg.err)
+		case deskAttachActionPasteImage, deskAttachActionAttachPaths:
+			s.model.ApplyStagedAttachments(msg.stagedAtts, msg.fallbackText, msg.explicit, msg.err)
 		case deskAttachActionRotate:
 			s.model.ApplyRotateResult(msg.generation, msg.status, msg.err)
 		case deskAttachActionReconcile:

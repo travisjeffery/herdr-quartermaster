@@ -15,6 +15,7 @@ The desk daemon owns the operator-facing desk layer (`QUARTERMASTER_LAYER=desk`)
 | Sessions | `<state>/desk/daemon/sessions/` | `<state>/coordinator/exec/sessions/` |
 | UI event stream | `<state>/desk/daemon/ui-events.jsonl` (`0600`, fsynced) | n/a |
 | Input journal | `<state>/desk/daemon/inputs/<input_id>.json` (`0600`) | `<state>/coordinator/exec/requests/` |
+| Image attachments | `<state>/desk/daemon/attachments/<id>.{blob,json}` (`0700`/`0600`) | n/a |
 | Process layer | `QUARTERMASTER_LAYER=desk` | `QUARTERMASTER_LAYER=exec` |
 
 Layer 2 callers (`QUARTERMASTER_LAYER=exec`) are refused all `quartermaster desk daemon` and `quartermaster desk attach` commands (as well as `quartermaster desk` when `[desk] daemon = true`) by the operator fence.
@@ -41,7 +42,7 @@ Layer 2 callers (`QUARTERMASTER_LAYER=exec`) are refused all `quartermaster desk
 ## Client-owned unsent drafts and idempotent input admission
 
 - **Unsent drafts stay on the client:** The daemon never stores or mutates unsent editor buffers and rejects empty submissions.
-- **Durable admission before acknowledgement:** Each `submit` carries a client-generated `input_id`, text payload, and optional `client_id`. The daemon hashes the payload with SHA-256 and atomically persists `<state>/desk/daemon/inputs/<input_id>.json` (`0600`, fsynced) plus the `input_admitted` UI event before acknowledging admission.
+- **Durable admission before acknowledgement:** Each `submit` carries a client-generated `input_id`, text payload (or empty text when `attachment_ids` is non-empty), optional `attachment_ids` (up to 4 validated images stored under `<state>/desk/daemon/attachments/`), and optional `client_id`. The daemon hashes the payload (including attachment IDs when present) with SHA-256 and atomically persists `<state>/desk/daemon/inputs/<input_id>.json` (`0600`, fsynced) plus the `input_admitted` UI event (metadata only — never raw base64 in `ui-events.jsonl` or `events.jsonl`) before acknowledging admission, then loads and base64-encodes `images` into Pi's `prompt` RPC command at dispatch time.
   - Equal `(input_id, payload_sha256)` retry returns the existing durable record with `deduped: true` (`200 OK`) and never re-submits to Pi.
   - Conflicting payload for an existing `input_id` is rejected with `conflict` (`409 Conflict`).
   - Process crash or Pi exit while an input is `inflight` or `accepted` transitions it to `uncertain` (recording read-only `session_confirmed` provenance) and holds it for explicit reconciliation (`inputs` / `reconcile`) without ever automatically re-sending it to the model.
@@ -61,7 +62,7 @@ quartermaster desk daemon uninstall [--json]
 quartermaster desk daemon rotate [--resume] [--reason R] [--wait 30s] [--json]
 quartermaster desk daemon snapshot [--limit N] [--json]
 quartermaster desk daemon events [--stream-id ID] [--after-seq N] [--limit N] [--follow] [--json]
-quartermaster desk daemon submit --id <input_id> [--client ID] [--json] <text>
+quartermaster desk daemon submit --id <input_id> [--client ID] [--attach <image> ...] [--json] [text]
 quartermaster desk daemon wake [--through <stamp>] [--json]
 quartermaster desk daemon ack <id>... [--json]
 quartermaster desk daemon inputs [--id <input_id>] [--uncertain] [--json]
@@ -127,6 +128,8 @@ inbox_socket = true   # accept desk-inbox.sock wakeups when no in-process desk T
   - `/responses [on|off|all]` / `/activity [on|off]` (`Ctrl-O`) — toggle or set responses-only mode (default on; hides thinking lines and tool-execution rows while retaining all segments in memory; works across `default`, `emacs`, and `vim` keybind modes).
   - `/thinking` (`Ctrl-T`) — expand or collapse muted assistant thinking deltas; when responses-only is active, turning thinking on also reveals full activity so thinking is immediately visible.
   - `/keybinds [default|emacs|vim]` — show or switch the composer keybind mode at runtime (`[DEFAULT]`, `[EMACS]`, or `[VIM INSERT]`/`[VIM NORMAL]` badge in the status line).
+  - `/attach [<path>|paste|rm N|clear]` / `/unattach [N|all]` — attach a local image file (`PNG`, `JPEG`, `WebP`, or `GIF`, up to 5 MiB, max 4 per message), paste a clipboard image, or remove staged attachments.
+  - **Image paste & pending attachment chips:** Press `Alt+V` or `Ctrl-V` (across `default`, `emacs`, and `vim` modes) to paste an image directly from the system clipboard (`wl-paste` on Wayland, `xclip`/`xsel` on X11, `pngpaste`/`osascript` on macOS), or paste/drop a local image file path via bracketed paste (auto-attached if the file exists and validates as a supported image, otherwise inserted cleanly as text). Staged attachments appear as compact removable chips above the composer (`Ctrl-X`, `Backspace` on an empty prompt, or `/unattach` removes them), support image-only submission with empty text, and render as `[image #N]` indicators in the timeline.
   - `/resync` (`Ctrl-R`) — reload snapshot and reconnect the live stream (preserving any unsent draft).
   - `/detach` (or `Ctrl-C`, plus `Esc` when idle outside `vim` mode) — detach cleanly while leaving the background desk daemon running untouched.
   - `Enter` sends, `Alt+Enter` / `Ctrl-J` inserts a newline, `PgUp` / `PgDn` scrolls history, `Ctrl-G` returns to live follow, and `//<text>` sends literal text starting with `/`.

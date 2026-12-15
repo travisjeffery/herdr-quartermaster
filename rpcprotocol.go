@@ -47,7 +47,10 @@ func readRPCLimit(r io.Reader, limit int, consume func([]byte) error) error {
 	for {
 		part, err := br.ReadSlice('\n')
 		if len(line)+len(part) > limit {
-			return errors.New("pi RPC record exceeds 16 MiB")
+			if limit == rpcMaxRecord {
+				return errors.New("pi RPC record exceeds 16 MiB")
+			}
+			return fmt.Errorf("pi RPC record exceeds %d bytes", limit)
 		}
 		line = append(line, part...)
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -81,6 +84,7 @@ type rpcProcess struct {
 	pending      map[string]chan rpcResult
 	writeMu      sync.Mutex
 	writeTimeout time.Duration
+	maxRecord    int
 	done         chan struct{}
 	exited       chan struct{}
 	drained      chan struct{}
@@ -90,10 +94,20 @@ type rpcProcess struct {
 	observe      func([]byte, rpcRecord) error
 }
 
+type rpcStartOption func(*rpcProcess)
+
+func withRPCMaxRecord(limit int) rpcStartOption {
+	return func(p *rpcProcess) {
+		if limit > 0 {
+			p.maxRecord = limit
+		}
+	}
+}
+
 // startRPC starts the drain before the first command; stderr is never parsed.
 // The inherited lease keeps a second supervisor out even if this one dies
 // while pi is still shutting down from stdin EOF.
-func startRPC(cmd *exec.Cmd, lease *os.File, stderr io.Writer, observe func([]byte, rpcRecord) error) (*rpcProcess, error) {
+func startRPC(cmd *exec.Cmd, lease *os.File, stderr io.Writer, observe func([]byte, rpcRecord) error, opts ...rpcStartOption) (*rpcProcess, error) {
 	inR, inW, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -117,10 +131,19 @@ func startRPC(cmd *exec.Cmd, lease *os.File, stderr io.Writer, observe func([]by
 	}
 	inR.Close()
 	outW.Close()
-	p := &rpcProcess{cmd: cmd, stdin: inW, pending: map[string]chan rpcResult{}, writeTimeout: rpcCommandTimeout, done: make(chan struct{}), exited: make(chan struct{}), drained: make(chan struct{}), observe: observe}
+	p := &rpcProcess{cmd: cmd, stdin: inW, pending: map[string]chan rpcResult{}, writeTimeout: rpcCommandTimeout, maxRecord: rpcMaxRecord, done: make(chan struct{}), exited: make(chan struct{}), drained: make(chan struct{}), observe: observe}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+	maxRecord := p.maxRecord
+	if maxRecord <= 0 {
+		maxRecord = rpcMaxRecord
+	}
 	go func() {
 		defer close(p.drained)
-		err := readRPC(outR, func(raw []byte) error {
+		err := readRPCLimit(outR, maxRecord, func(raw []byte) error {
 			var rec rpcRecord
 			if err := json.Unmarshal(raw, &rec); err != nil {
 				return err
@@ -184,7 +207,11 @@ func (p *rpcProcess) write(v any) error {
 	if err != nil {
 		return err
 	}
-	if len(b) > rpcMaxRecord {
+	limit := p.maxRecord
+	if limit <= 0 {
+		limit = rpcMaxRecord
+	}
+	if len(b) > limit {
 		return errors.New("command too large")
 	}
 	p.writeMu.Lock()
