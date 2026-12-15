@@ -987,34 +987,43 @@
       };
     };
 
+    const syncBadgeButtonWithMeta = (btn, bead, meta) => {
+      if (btn.className === meta.cls && btn.getAttribute('data-autonomy-ctx') === meta.encoded) {
+        return;
+      }
+      btn.className = meta.cls;
+      btn.setAttribute('data-autonomy-ctx', meta.encoded);
+      btn.setAttribute('aria-label', `Autonomy ${meta.label} for ${bead} — click to adjust`);
+      const txt = btn.childNodes?.[0];
+      if (txt && txt.classList?.contains?.('autonomy-badge-text')) {
+        txt.textContent = meta.label;
+      } else {
+        clearChildren(btn);
+        btn.appendChild(el(doc, 'span', 'autonomy-badge-text', meta.label));
+        const caret = el(doc, 'span', 'autonomy-caret', '▾');
+        caret.setAttribute('aria-hidden', 'true');
+        btn.appendChild(caret);
+      }
+      // Keep parent filter attribute synced when present.
+      let p = btn.parentNode;
+      while (p && p !== doc.body) {
+        if (typeof p.getAttribute === 'function' && p.getAttribute('data-filter-item') === '1') {
+          p.setAttribute('data-filter-level', meta.label);
+          break;
+        }
+        p = p.parentNode;
+      }
+    };
+
     const syncBadgesInDOM = (bead, taskCtx) => {
-      const label = formatBadgeLabel(taskCtx);
-      const cls = badgeClassName(taskCtx);
-      const encoded = JSON.stringify(taskCtx);
+      const meta = {
+        label: formatBadgeLabel(taskCtx),
+        cls: badgeClassName(taskCtx),
+        encoded: JSON.stringify(taskCtx),
+      };
       for (const btn of allBadgeButtons()) {
         if (firstText(btn.getAttribute('data-autonomy-bead')) !== bead) continue;
-        btn.className = cls;
-        btn.setAttribute('data-autonomy-ctx', encoded);
-        btn.setAttribute('aria-label', `Autonomy ${label} for ${bead} — click to adjust`);
-        const txt = btn.childNodes?.[0];
-        if (txt && txt.classList?.contains?.('autonomy-badge-text')) {
-          txt.textContent = label;
-        } else {
-          clearChildren(btn);
-          btn.appendChild(el(doc, 'span', 'autonomy-badge-text', label));
-          const caret = el(doc, 'span', 'autonomy-caret', '▾');
-          caret.setAttribute('aria-hidden', 'true');
-          btn.appendChild(caret);
-        }
-        // Keep parent filter attribute synced when present.
-        let p = btn.parentNode;
-        while (p && p !== doc.body) {
-          if (typeof p.getAttribute === 'function' && p.getAttribute('data-filter-item') === '1') {
-            p.setAttribute('data-filter-level', label);
-            break;
-          }
-          p = p.parentNode;
-        }
+        syncBadgeButtonWithMeta(btn, bead, meta);
       }
     };
 
@@ -1100,13 +1109,15 @@
       }
     };
 
-    const bindBadgeButton = (btn) => {
+    const bindBadgeButton = (btn, skipCtxParse) => {
       if (!btn) return;
-      const bead = firstText(btn.getAttribute('data-autonomy-bead'));
-      const rawCtx = btn.getAttribute('data-autonomy-ctx');
-      if (bead && rawCtx) {
-        const parsed = parseTaskAutonomy(rawCtx);
-        if (parsed) tasksByBead[bead] = parsed;
+      if (!skipCtxParse) {
+        const bead = firstText(btn.getAttribute('data-autonomy-bead'));
+        const rawCtx = btn.getAttribute('data-autonomy-ctx');
+        if (bead && rawCtx) {
+          const parsed = parseTaskAutonomy(rawCtx);
+          if (parsed) tasksByBead[bead] = parsed;
+        }
       }
       if (btn.getAttribute('data-autonomy-bound') === '1') return;
       btn.setAttribute('data-autonomy-bound', '1');
@@ -1149,7 +1160,7 @@
       caret.setAttribute('aria-hidden', 'true');
       btn.appendChild(caret);
 
-      bindBadgeButton(btn);
+      bindBadgeButton(btn, true);
       return btn;
     };
 
@@ -1190,8 +1201,25 @@
           }
         }
       }
-      for (const bead of touched) {
-        syncBadgesInDOM(bead, tasksByBead[bead]);
+      if (touched.size > 0) {
+        const btns = allBadgeButtons();
+        const metaCache = Object.create(null);
+        for (const btn of btns) {
+          const bead = firstText(btn.getAttribute('data-autonomy-bead'));
+          if (!bead || !touched.has(bead)) continue;
+          const taskCtx = tasksByBead[bead];
+          if (!taskCtx) continue;
+          let meta = metaCache[bead];
+          if (!meta) {
+            meta = {
+              label: formatBadgeLabel(taskCtx),
+              cls: badgeClassName(taskCtx),
+              encoded: JSON.stringify(taskCtx),
+            };
+            metaCache[bead] = meta;
+          }
+          syncBadgeButtonWithMeta(btn, bead, meta);
+        }
       }
       if (openState) {
         // Refresh read-only task context in place without clobbering user draft

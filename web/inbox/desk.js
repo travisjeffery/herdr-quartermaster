@@ -1627,6 +1627,7 @@
       inboxMetaSeq: 0,
       deskJSONETag: '',
       lastDeskJSONRaw: '',
+      lastLiveResults: null,
       sectionStore: Object.create(null),
       pendingOverflowReconcile: false,
       ackedIds: Object.create(null),
@@ -2566,6 +2567,19 @@
     const clearDeskJSONCache = () => {
       state.deskJSONETag = '';
       state.lastDeskJSONRaw = '';
+      state.lastLiveResults = null;
+    };
+
+    const getStoreCard = (store, idx) => {
+      if (!store.cardCache) store.cardCache = Object.create(null);
+      let card = store.cardCache[idx];
+      if (!card) {
+        card = store.buildCard(store.items[idx], idx);
+        store.cardCache[idx] = card;
+      } else {
+        card.classList.remove('hidden');
+      }
+      return card;
     };
 
     const buildWindowMoreFooter = (section, shown, total, onExpand) => {
@@ -2602,7 +2616,7 @@
       const frag = makeFragment();
       const target = frag || store.listEl;
       for (let j = prev; j < next; j += 1) {
-        target.appendChild(store.buildCard(store.items[j], j));
+        target.appendChild(getStoreCard(store, j));
       }
       store.renderedCount = next;
       if (next < total) {
@@ -2636,7 +2650,7 @@
       const frag = makeFragment();
       const target = frag || store.listEl;
       for (let i = 0; i < cap; i += 1) {
-        target.appendChild(store.buildCard(store.items[i], i));
+        target.appendChild(getStoreCard(store, i));
       }
       store.renderedCount = cap;
       if (cap < total) {
@@ -2930,7 +2944,7 @@
               const target = frag || store.listEl;
               const nodes = new Array(total);
               for (let i = 0; i < total; i += 1) {
-                const card = store.buildCard(store.items[i], i);
+                const card = getStoreCard(store, i);
                 nodes[i] = card;
                 target.appendChild(card);
               }
@@ -2954,7 +2968,7 @@
               const frag = makeFragment();
               const target = frag || store.listEl;
               for (let i = 0; i < cap; i += 1) {
-                target.appendChild(store.buildCard(store.items[i], i));
+                target.appendChild(getStoreCard(store, i));
               }
               store.renderedCount = cap;
               if (cap < total) {
@@ -2984,7 +2998,7 @@
             const target = frag || store.listEl;
             for (let k = 0; k < cap; k += 1) {
               const origIdx = matchedIdx[k];
-              target.appendChild(store.buildCard(store.items[origIdx], origIdx));
+              target.appendChild(getStoreCard(store, origIdx));
             }
             if (cap < shown) {
               target.appendChild(
@@ -3635,6 +3649,7 @@
         if (staleStore && Array.isArray(staleStore.items)) {
           const beforeLen = staleStore.items.length;
           staleStore.items = staleStore.items.filter((item) => firstText(item?.bead) !== bead);
+          staleStore.cardCache = null;
           remainingStale = staleStore.items.length;
           if (remainingStale < beforeLen) {
             removedStale = true;
@@ -3830,13 +3845,31 @@
       return liveResults;
     };
 
+    const applyOverflowReconcile = (liveResults) => {
+      const merged = [];
+      const seen = Object.create(null);
+      for (const raw of liveResults || []) {
+        const norm = normalizeActionableRef(raw);
+        if (!norm || state.liveAckedIds[norm.id] || seen[norm.id]) continue;
+        seen[norm.id] = true;
+        merged.push(norm);
+      }
+      for (const ref of state.handoffRefs) {
+        if (!ref || ref.fromSSR || state.liveAckedIds[ref.id] || seen[ref.id]) continue;
+        seen[ref.id] = true;
+        merged.push(ref);
+      }
+      state.handoffRefs = merged;
+      state.ssrHandoffRefs = merged.map((ref) => ({ ...ref, fromSSR: true }));
+    };
+
     const refreshDelegationMetadata = async (reconcileOverflow) => {
       if (state.revoked) return;
       if (reconcileOverflow) state.pendingOverflowReconcile = true;
       const reqSeq = ++state.inboxMetaSeq;
       try {
         const headers = { Accept: 'application/json' };
-        if (state.deskJSONETag && !state.pendingOverflowReconcile) {
+        if (state.deskJSONETag && Array.isArray(state.lastLiveResults)) {
           headers['If-None-Match'] = state.deskJSONETag;
         }
         const resp = await fetch('/desk.json', {
@@ -3859,6 +3892,11 @@
         if (resp.status === 304) {
           if (state.revoked || reqSeq !== state.inboxMetaSeq) return;
           if (respETag) state.deskJSONETag = respETag;
+          if (state.pendingOverflowReconcile && Array.isArray(state.lastLiveResults)) {
+            state.pendingOverflowReconcile = false;
+            applyOverflowReconcile(state.lastLiveResults);
+            renderHandoffStrip();
+          }
           return;
         }
         const raw = await resp.text();
@@ -3866,8 +3904,13 @@
           return;
         }
         const shouldReconcile = state.pendingOverflowReconcile;
-        if (!shouldReconcile && raw && raw === state.lastDeskJSONRaw) {
+        if (raw && raw === state.lastDeskJSONRaw && Array.isArray(state.lastLiveResults)) {
           if (respETag) state.deskJSONETag = respETag;
+          if (shouldReconcile) {
+            state.pendingOverflowReconcile = false;
+            applyOverflowReconcile(state.lastLiveResults);
+            renderHandoffStrip();
+          }
           return;
         }
         let body = null;
@@ -3881,6 +3924,7 @@
         if (respETag) state.deskJSONETag = respETag;
         state.pendingOverflowReconcile = false;
         const liveResults = collectInboxResultsFromPayload(body);
+        state.lastLiveResults = liveResults;
         if (
           Object.prototype.hasOwnProperty.call(body, 'in_progress') ||
           body.fleet_counts
@@ -3910,21 +3954,7 @@
         triageActions?.updateFromSnapshot?.(body);
         taskLinkResolver?.seedFromSnapshot?.(body);
         if (shouldReconcile) {
-          const merged = [];
-          const seen = Object.create(null);
-          for (const raw of liveResults) {
-            const norm = normalizeActionableRef(raw);
-            if (!norm || state.liveAckedIds[norm.id] || seen[norm.id]) continue;
-            seen[norm.id] = true;
-            merged.push(norm);
-          }
-          for (const ref of state.handoffRefs) {
-            if (!ref || ref.fromSSR || state.liveAckedIds[ref.id] || seen[ref.id]) continue;
-            seen[ref.id] = true;
-            merged.push(ref);
-          }
-          state.handoffRefs = merged;
-          state.ssrHandoffRefs = merged.map((ref) => ({ ...ref, fromSSR: true }));
+          applyOverflowReconcile(liveResults);
         }
         renderHandoffStrip();
         scrollFollow.onLayoutChange();
