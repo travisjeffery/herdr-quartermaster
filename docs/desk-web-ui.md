@@ -351,6 +351,26 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
     task ID, pre-fills the composer safely without ever auto-sending or
     reflecting untrusted URL text, and strips `ask`/`action` from the URL via
     `history.replaceState`.
+- **In-process snapshot caching, compression, conditional refresh, & bounded list
+  windowing:**
+  - *Short-TTL viewer-agnostic snapshot cache:* `serve-desk` caches the
+    viewer-agnostic dashboard base snapshot in process for a short bounded TTL
+    (3s) with singleflight coalescing, local state-directory mtime checks, and
+    immediate synchronous invalidation across every state-changing `/desk/*` and
+    `/tap/*` POST handler. Authentication (`requireDeskAuth`), per-viewer
+    identity overlay (`Viewer` and `Autonomy.SelfHost`), and brand-new
+    per-request CSP nonces always execute before any cache hit or conditional
+    response.
+  - *Gzip & conditional `ETag`/`304`:* Both `/desk` and `/desk.json` negotiate
+    `Accept-Encoding: gzip` (`Vary: Accept-Encoding`), and `/desk.json` emits a
+    per-viewer `ETag` and honors `If-None-Match` (`304 Not Modified`) while
+    keeping `Cache-Control: no-store` and framing/CSP headers intact.
+  - *Bounded initial list rendering with full-list filtering:* Large lists
+    (`#delegations`, `#in-progress`, `#stale-triage`, `#fleet`) render an
+    initial 40-item window with incremental **Show more** controls while keeping
+    exact full counts in header pills/headings, complete canonical arrays in
+    `/desk.json`, lazy row-detail rendering on expand, and instant client search
+    and chip filtering across the full backing list.
 - **Self-host passkey Unlock, Lock, and per-approval verification:** When
   `[tap] tls = true` and `[tap] self_host_webauthn = true` with at least one
   enrolled passkey (`quartermaster tap passkey enroll`), opening `/desk` from
