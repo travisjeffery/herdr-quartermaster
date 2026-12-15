@@ -1416,3 +1416,302 @@ with open(os.environ["FAKE_QM_LOG"], "a") as f:
 		t.Errorf("legacy/malformed timing should be omitted cleanly, got %q", legSum)
 	}
 }
+
+func TestAutoresearchArtifactPathClassificationAndParity(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		// Empty and trivial paths.
+		{"", false},
+		{"   ", false},
+		{".", false},
+		{"./", false},
+		{"/", false},
+
+		// Repository source files must not match.
+		{"autoresearch.go", false},
+		{"autoresearch_test.go", false},
+		{"pi/autoresearch.ts", false},
+		{"pi/autoresearch-after.sh", false},
+		{"testdata/pi-autoresearch.test.mjs", false},
+		{"src/autoresearch.go", false},
+		{"autoresearch.ts", false},
+		{"autoresearch.js", false},
+		{"autoresearch.py", false},
+		{"autoresearch.rs", false},
+		{"autoresearch.json", false},
+		{"autoresearch.yaml", false},
+		{"autoresearch.test.ts", false},
+		{"docs/autoresearch-guide.md", false},
+		{"not-autoresearch.md", false},
+		{"myautoresearch.jsonl", false},
+
+		// .auto segments at root or nested paths must fail closed.
+		{".auto", true},
+		{".auto/log.jsonl", true},
+		{".auto/measure.sh", true},
+		{"./.auto/config.json", true},
+		{"/.auto/checks.sh", true},
+		{"/./.auto/ideas.md", true},
+		{"sub/.auto/config.json", true},
+		{`.\.auto\measure.sh`, true},
+
+		// Legacy flat campaign artifacts and hooks segments must fail closed.
+		{"autoresearch.jsonl", true},
+		{"sub/autoresearch.jsonl", true},
+		{"autoresearch.md", true},
+		{"docs/autoresearch.md", true},
+		{"autoresearch.sh", true},
+		{"sub/autoresearch.sh", true},
+		{"autoresearch.checks.sh", true},
+		{"autoresearch.ideas.md", true},
+		{"autoresearch.config.json", true},
+		{"autoresearch.prompt.md", true},
+		{"autoresearch.log", true},
+		{"autoresearch.lock", true},
+		{"autoresearch.hooks", true},
+		{"autoresearch.hooks/after.sh", true},
+		{"sub/autoresearch.hooks/before.sh", true},
+		{"  autoresearch.jsonl  ", true},
+	}
+
+	paths := make([]string, len(cases))
+	for i, tc := range cases {
+		paths[i] = tc.path
+		if got := isAutoresearchArtifactPath(tc.path); got != tc.want {
+			t.Errorf("isAutoresearchArtifactPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	// Verify 100% parity with pi/autoresearch.ts when node is available.
+	if _, err := exec.LookPath("node"); err == nil {
+		payload, err := json.Marshal(paths)
+		if err != nil {
+			t.Fatalf("marshal parity paths: %v", err)
+		}
+		cmd := exec.Command(
+			"node",
+			"-e",
+			`import("./pi/autoresearch.ts").then(m => { const paths = JSON.parse(process.argv[1]); console.log(JSON.stringify(paths.map(p => m.isAutoresearchArtifactPath(p)))); })`,
+			string(payload),
+		)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("node parity check failed: %v", err)
+		}
+		var tsResults []bool
+		if err := json.Unmarshal(bytes.TrimSpace(out), &tsResults); err != nil {
+			t.Fatalf("decode node parity output %q: %v", string(out), err)
+		}
+		if len(tsResults) != len(cases) {
+			t.Fatalf("node parity result len = %d, want %d", len(tsResults), len(cases))
+		}
+		for i, tc := range cases {
+			if tsResults[i] != tc.want {
+				t.Errorf("pi/autoresearch.ts isAutoresearchArtifactPath(%q) = %v, want %v", tc.path, tsResults[i], tc.want)
+			}
+		}
+	}
+}
+
+func TestCheckAutoresearchCleanRepoSourceFilesAndBaseRef(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+
+	writeRepoFile := func(t *testing.T, repo, rel, body string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initGitRepo := func(t *testing.T, branch string) (string, func(args ...string)) {
+		t.Helper()
+		repo := t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init", "-b", branch)
+		runGit("config", "user.email", "test@example.com")
+		runGit("config", "user.name", "Test")
+		return repo, runGit
+	}
+
+	t.Run("repo source files pass cleanly on finalized feature branch", func(t *testing.T) {
+		repo, runGit := initGitRepo(t, "main")
+		writeRepoFile(t, repo, "autoresearch.go", "package main\n")
+		writeRepoFile(t, repo, "autoresearch_test.go", "package main\n")
+		writeRepoFile(t, repo, "pi/autoresearch.ts", "export const ok = true;\n")
+		writeRepoFile(t, repo, "app.go", "package main\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "initial")
+
+		runGit("checkout", "-b", "feature/clean")
+		writeRepoFile(t, repo, "autoresearch.go", "package main\n// updated\n")
+		writeRepoFile(t, repo, "autoresearch_test.go", "package main\n// updated\n")
+		writeRepoFile(t, repo, "pi/autoresearch.ts", "export const ok = 2;\n")
+		writeRepoFile(t, repo, "app.go", "package main\n// v2\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "update source files")
+
+		// Staged edits to source files must also pass cleanly.
+		writeRepoFile(t, repo, "pi/autoresearch.ts", "export const ok = 3;\n")
+		runGit("add", "pi/autoresearch.ts")
+
+		if leaks, err := checkAutoresearchCleanDir(repo, "main"); err != nil || len(leaks) != 0 {
+			t.Fatalf("checkAutoresearchCleanDir failed on repo source files: leaks=%v err=%v", leaks, err)
+		}
+		if leaks, err := checkAutoresearchCleanRef(repo, "main", "HEAD", false); err != nil || len(leaks) != 0 {
+			t.Fatalf("checkAutoresearchCleanRef failed on repo source files: leaks=%v err=%v", leaks, err)
+		}
+	})
+
+	t.Run("pre-existing tracked file on baseRef passes when untouched and fails when changed", func(t *testing.T) {
+		repo, runGit := initGitRepo(t, "main")
+		writeRepoFile(t, repo, "docs/autoresearch.md", "# existing docs\n")
+		writeRepoFile(t, repo, "autoresearch.sh", "#!/bin/sh\nexit 0\n")
+		writeRepoFile(t, repo, "app.go", "package main\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "initial with tracked files")
+
+		runGit("checkout", "-b", "feature/untouched")
+		writeRepoFile(t, repo, "app.go", "package main\n// changed\n")
+		runGit("add", "app.go")
+		runGit("commit", "-m", "change app only")
+
+		if leaks, err := checkAutoresearchCleanDir(repo, "main"); err != nil || len(leaks) != 0 {
+			t.Fatalf("untouched baseRef tracked files should pass: leaks=%v err=%v", leaks, err)
+		}
+		if leaks, err := checkAutoresearchCleanRef(repo, "main", "HEAD", false); err != nil || len(leaks) != 0 {
+			t.Fatalf("checkAutoresearchCleanRef should pass for untouched baseRef files: leaks=%v err=%v", leaks, err)
+		}
+
+		// Staging an edit to a pre-existing tracked artifact must fail closed.
+		writeRepoFile(t, repo, "docs/autoresearch.md", "# modified in index\n")
+		runGit("add", "docs/autoresearch.md")
+		if leaks, err := checkAutoresearchCleanDir(repo, "main"); err == nil || !slices.Equal(leaks, []string{"docs/autoresearch.md"}) {
+			t.Fatalf("staged edit to baseRef artifact should fail closed: leaks=%v err=%v", leaks, err)
+		}
+
+		// Committing the edit must fail closed on both dir and ref checks.
+		runGit("commit", "-m", "modify tracked artifact")
+		if leaks, err := checkAutoresearchCleanDir(repo, "main"); err == nil || !slices.Equal(leaks, []string{"docs/autoresearch.md"}) {
+			t.Fatalf("committed edit to baseRef artifact should fail closed: leaks=%v err=%v", leaks, err)
+		}
+		if leaks, err := checkAutoresearchCleanRef(repo, "main", "HEAD", false); err == nil || !slices.Equal(leaks, []string{"docs/autoresearch.md"}) {
+			t.Fatalf("checkAutoresearchCleanRef should fail closed on committed edit: leaks=%v err=%v", leaks, err)
+		}
+	})
+
+	t.Run("real .auto and legacy campaign artifacts fail closed in staged index and commits", func(t *testing.T) {
+		artifacts := []string{
+			".auto/log.jsonl",
+			".auto/measure.sh",
+			"sub/.auto/config.json",
+			"autoresearch.jsonl",
+			"autoresearch.md",
+			"autoresearch.sh",
+			"autoresearch.checks.sh",
+			"autoresearch.ideas.md",
+			"autoresearch.config.json",
+			"autoresearch.prompt.md",
+			"autoresearch.log",
+			"autoresearch.lock",
+			"autoresearch.hooks/after.sh",
+		}
+		for _, rel := range artifacts {
+			t.Run(rel, func(t *testing.T) {
+				repo, runGit := initGitRepo(t, "main")
+				writeRepoFile(t, repo, "app.go", "package main\n")
+				runGit("add", "app.go")
+				runGit("commit", "-m", "initial")
+				runGit("checkout", "-b", "feature/artifact")
+
+				writeRepoFile(t, repo, rel, "artifact\n")
+				runGit("add", rel)
+
+				// Staged index check must fail closed.
+				if leaks, err := checkAutoresearchCleanDir(repo, "main"); err == nil || !slices.Contains(leaks, rel) {
+					t.Fatalf("staged %s should fail closed: leaks=%v err=%v", rel, leaks, err)
+				}
+
+				// Committed branch check must fail closed.
+				runGit("commit", "-m", "add artifact")
+				if leaks, err := checkAutoresearchCleanDir(repo, "main"); err == nil || !slices.Contains(leaks, rel) {
+					t.Fatalf("committed %s should fail closed (dir): leaks=%v err=%v", rel, leaks, err)
+				}
+				if leaks, err := checkAutoresearchCleanRef(repo, "main", "HEAD", false); err == nil || !slices.Contains(leaks, rel) {
+					t.Fatalf("committed %s should fail closed (ref): leaks=%v err=%v", rel, leaks, err)
+				}
+			})
+		}
+	})
+
+	t.Run("unresolved baseRef, orphan history, non-git dir, and post-merge fallback fail closed", func(t *testing.T) {
+		// Single-commit repo on a non-main branch (unresolved baseRef):
+		// source files pass, real campaign artifacts fail closed.
+		soloRepo, runSolo := initGitRepo(t, "solo")
+		writeRepoFile(t, soloRepo, "autoresearch.go", "package main\n")
+		writeRepoFile(t, soloRepo, "pi/autoresearch.ts", "export const ok = true;\n")
+		runSolo("add", ".")
+		runSolo("commit", "-m", "source only")
+		if leaks, err := checkAutoresearchCleanDir(soloRepo, "main"); err != nil || len(leaks) != 0 {
+			t.Fatalf("unresolved baseRef with only source files should pass: leaks=%v err=%v", leaks, err)
+		}
+		writeRepoFile(t, soloRepo, "autoresearch.md", "# campaign\n")
+		runSolo("add", "autoresearch.md")
+		runSolo("commit", "-m", "add campaign artifact")
+		if leaks, err := checkAutoresearchCleanDir(soloRepo, "main"); err == nil || !slices.Equal(leaks, []string{"autoresearch.md"}) {
+			t.Fatalf("unresolved baseRef with artifact must fail closed: leaks=%v err=%v", leaks, err)
+		}
+
+		// Orphan branch with no merge base against main must not subtract main's tracked artifacts.
+		orphanRepo, runOrphan := initGitRepo(t, "main")
+		writeRepoFile(t, orphanRepo, "docs/autoresearch.md", "# base\n")
+		runOrphan("add", ".")
+		runOrphan("commit", "-m", "main base")
+		runOrphan("checkout", "--orphan", "orphan-branch")
+		runOrphan("rm", "-rf", ".")
+		writeRepoFile(t, orphanRepo, "docs/autoresearch.md", "# orphan artifact\n")
+		runOrphan("add", ".")
+		runOrphan("commit", "-m", "orphan commit")
+		if leaks, err := checkAutoresearchCleanDir(orphanRepo, "main"); err == nil || !slices.Equal(leaks, []string{"docs/autoresearch.md"}) {
+			t.Fatalf("orphan branch without merge base must fail closed: leaks=%v err=%v", leaks, err)
+		}
+
+		// Non-git directory fails closed.
+		if _, err := checkAutoresearchCleanDir(t.TempDir(), "main"); err == nil {
+			t.Fatal("non-git directory should fail closed")
+		}
+
+		// Post-merge fallback in checkBeadAutoresearchClean (no workdir, branch already deleted):
+		// accidental merge of .auto/ onto main fails closed; repo source files on main pass.
+		mergedRepo, runMerged := initGitRepo(t, "main")
+		writeRepoFile(t, mergedRepo, "autoresearch.go", "package main\n")
+		writeRepoFile(t, mergedRepo, "pi/autoresearch.ts", "export const ok = true;\n")
+		runMerged("add", ".")
+		runMerged("commit", "-m", "clean main with source files")
+
+		cfg := defaultConfig()
+		cfg.Repo = mergedRepo
+		cfg.BaseBranch = "main"
+		bead := Bead{ID: "ar-merged", Title: "Opt", Status: StatusInProgress, Labels: []string{"role:autoresearch"}}
+		if err := checkBeadAutoresearchClean(cfg, bead); err != nil {
+			t.Fatalf("post-merge fallback on clean main with source files should pass: %v", err)
+		}
+
+		writeRepoFile(t, mergedRepo, ".auto/measure.sh", "#!/bin/sh\necho METRIC x=1\n")
+		runMerged("add", ".auto/measure.sh")
+		runMerged("commit", "-m", "accidental merge of .auto")
+		if err := checkBeadAutoresearchClean(cfg, bead); err == nil || !strings.Contains(err.Error(), ".auto/measure.sh") {
+			t.Fatalf("post-merge fallback must fail closed when .auto/ is merged into main: err=%v", err)
+		}
+	})
+}
