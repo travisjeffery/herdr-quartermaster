@@ -581,6 +581,83 @@ func TestAttachSubmitWaitsForImageReads(t *testing.T) {
 	}
 }
 
+func TestAttachSelectedClipboardError(t *testing.T) {
+	other := makeTestPNG(t, 1, 1)
+	readErr := errors.New("selection no longer available")
+	for _, tc := range []struct {
+		name string
+		data []byte
+		err  error
+	}{
+		{"read_failure", nil, readErr},
+		{"oversize", make([]byte, deskAttachmentMaxBytes+1), nil},
+		{"invalid", []byte("not a PNG"), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			xReads := 0
+			att, err := readClipboardImageWithEnv(t.Context(), deskClipboardEnv{
+				goos: "linux", getenv: func(string) string { return "active" },
+				lookPath: func(bin string) (string, error) { return bin, nil },
+				run: func(_ context.Context, bin string, args ...string) ([]byte, error) {
+					if bin == "wl-paste" {
+						if args[0] == "--list-types" {
+							return []byte("image/png"), nil
+						}
+						return tc.data, tc.err
+					}
+					xReads++
+					if strings.Contains(strings.Join(args, " "), "TARGETS") {
+						return []byte("image/png"), nil
+					}
+					return other, nil
+				},
+			})
+			if err == nil || len(att.Data) != 0 || xReads != 0 {
+				t.Fatalf("expected Wayland failure without consulting X11: err=%v bytes=%d xReads=%d", err, len(att.Data), xReads)
+			}
+			if tc.err != nil && !errors.Is(err, tc.err) {
+				t.Fatalf("lost selected clipboard error: %v", err)
+			}
+			if tc.name == "oversize" {
+				var de *DeskDaemonError
+				if !errors.As(err, &de) || de.Code != DeskDaemonCodePayloadTooLarge {
+					t.Fatalf("lost size refusal: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestAttachUncertainCopyWithImages(t *testing.T) {
+	m := newDeskAttachModel("tty-copy", false)
+	m.uncertain = []DeskInputRecord{{InputID: "uncertain", Text: "old caption", Attachments: []DeskAttachmentRef{{Name: "original.png"}}}}
+	staged := deskStagedAttachment{Ref: DeskAttachmentRef{Name: "different.png"}}
+	if err := m.draft.AddAttachment(staged, m.newID); err != nil {
+		t.Fatal(err)
+	}
+	attachTypeKeys(m, "/reconcile")
+	if act := m.HandleKey("\r"); act.Kind != deskAttachActionListUncertain || len(m.draft.Attachments) != 1 || m.draft.Attachments[0].Ref.Name != staged.Ref.Name {
+		t.Fatalf("inspecting uncertain inputs discarded the staged image: action=%s draft=%+v", act.Kind, m.draft)
+	}
+	for _, cmd := range []string{"/reconcile copy uncertain", "/reconcile copy-text uncertain"} {
+		m.draft.ClearTextOnly(m.newID)
+		attachTypeKeys(m, cmd)
+		if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone || m.draft.Text == "old caption" || len(m.draft.Attachments) != 1 || m.draft.Attachments[0].Ref.Name != staged.Ref.Name {
+			t.Fatalf("copy mixed drafts or discarded the staged image: action=%s draft=%+v", act.Kind, m.draft)
+		}
+	}
+	m.clearDraft()
+	attachTypeKeys(m, "/reconcile copy uncertain")
+	if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone || m.draft.Text == "old caption" || !strings.Contains(m.statusMsg, "copy-text") {
+		t.Fatalf("ambiguous copy of an image-bearing prompt: action=%s status=%q", act.Kind, m.statusMsg)
+	}
+	m.draft.ClearTextOnly(m.newID)
+	attachTypeKeys(m, "/reconcile copy-text uncertain")
+	if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone || m.draft.Text != "old caption" || m.draft.InputID == "uncertain" || !strings.Contains(m.statusMsg, "reattach") {
+		t.Fatalf("explicit text-only copy: action=%s draft=%+v status=%q", act.Kind, m.draft, m.statusMsg)
+	}
+}
+
 func TestAttachImagePasteAndChips(t *testing.T) {
 	pngBytes := makeTestPNG(t, 24, 16)
 	jpgBytes := makeTestJPEG(t, 12, 12)

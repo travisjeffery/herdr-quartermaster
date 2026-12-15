@@ -28,12 +28,13 @@ import (
 // daemon.
 
 const (
-	deskDaemonClientTimeout  = 5 * time.Second
-	deskDaemonWriteTimeout   = 5 * time.Second
-	deskDaemonMaxConns       = 32
-	deskDaemonMaxSubscribers = 32
-	deskDaemonMaxReqBytes    = 1 << 20
-	deskDaemonMaxReplyBytes  = 8 << 20
+	deskDaemonClientTimeout     = 5 * time.Second
+	deskDaemonWriteTimeout      = 5 * time.Second
+	deskDaemonMaxConns          = 32
+	deskDaemonMaxSubscribers    = 32
+	deskDaemonMaxReqBytes       = 1 << 20
+	deskDaemonMaxReplyBytes     = 8 << 20
+	deskSubmitWithAttachmentsOp = "submit_with_attachments"
 )
 
 // DeskDaemonRequest is one JSON line sent to desk-daemon.sock.
@@ -494,7 +495,10 @@ func (s *deskDaemon) handle(req DeskDaemonRequest) DeskDaemonReply {
 			Events:   events,
 		}
 
-	case "submit":
+	case "submit", deskSubmitWithAttachmentsOp:
+		if (req.Op == deskSubmitWithAttachmentsOp) != (len(req.AttachmentIDs) > 0) {
+			return deskDaemonErrorReply(&DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "use submit for text only or submit_with_attachments with one or more attachment_ids"})
+		}
 		rec, deduped, err := s.admitInputWithAttachments(req.InputID, req.ClientID, req.Text, req.AttachmentIDs)
 		if err != nil {
 			return deskDaemonErrorReply(err)
@@ -585,7 +589,7 @@ func (s *deskDaemon) handle(req DeskDaemonRequest) DeskDaemonReply {
 	}
 	return deskDaemonErrorReply(&DeskDaemonError{
 		Code:    DeskDaemonCodeBadRequest,
-		Message: fmt.Sprintf("unknown desk daemon op %q (want status, snapshot, events, submit, inputs, reconcile, rotate, wake, ack or stop)", req.Op),
+		Message: fmt.Sprintf("unknown desk daemon op %q (want status, snapshot, events, submit, submit_with_attachments, inputs, reconcile, rotate, wake, ack or stop)", req.Op),
 	})
 }
 
@@ -863,8 +867,14 @@ func (c *DeskDaemonClient) StreamEvents(ctx context.Context, streamID string, af
 }
 
 func (c *DeskDaemonClient) Submit(ctx context.Context, in DeskSubmitInput) (DeskInputRecord, bool, error) {
+	// Legacy daemons ignore unknown fields on "submit", but reject unknown
+	// operations. Never retry an image submission using the text-only op.
+	op := "submit"
+	if len(in.AttachmentIDs) > 0 {
+		op = deskSubmitWithAttachmentsOp
+	}
 	r, err := c.call(ctx, DeskDaemonRequest{
-		Op:            "submit",
+		Op:            op,
 		InputID:       in.InputID,
 		ClientID:      in.ClientID,
 		Text:          in.Text,

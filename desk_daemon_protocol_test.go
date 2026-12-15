@@ -18,6 +18,43 @@ import (
 	"time"
 )
 
+func TestDeskSubmitLegacySocket(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "desk.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	client := NewDeskDaemonClient(sock, "test")
+	var admitted atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// The old decoder ignores unknown fields, and only understands "submit".
+			var req struct{ Op, Text string }
+			reply := DeskDaemonReply{Code: DeskDaemonCodeBadRequest, Error: "unknown desk daemon op"}
+			if err := json.NewDecoder(conn).Decode(&req); err == nil && req.Op == "submit" {
+				admitted.Add(1)
+				reply = DeskDaemonReply{OK: true, Input: &DeskInputRecord{Text: req.Text}}
+			}
+			_ = json.NewEncoder(conn).Encode(reply)
+			_ = conn.Close()
+		}
+	}()
+	_, _, err = client.Submit(t.Context(), DeskSubmitInput{InputID: "with-image", Text: "caption", AttachmentIDs: []string{"att_0123456789abcdef"}})
+	var de *DeskDaemonError
+	if !errors.As(err, &de) || de.Code != DeskDaemonCodeBadRequest || admitted.Load() != 0 {
+		t.Fatalf("legacy daemon must refuse without admitting caption: err=%v admissions=%d", err, admitted.Load())
+	}
+	in, _, err := client.Submit(t.Context(), DeskSubmitInput{InputID: "plain", Text: "plain text"})
+	if err != nil || in.Text != "plain text" || admitted.Load() != 1 {
+		t.Fatalf("legacy text submission: input=%+v err=%v admissions=%d", in, err, admitted.Load())
+	}
+}
+
 func TestDeskDaemonSocketAuthAndCursorReplay(t *testing.T) {
 	env := newFakeDeskDaemonEnv(t)
 	client, _ := startTestDeskDaemon(t, env.options())
