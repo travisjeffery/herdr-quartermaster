@@ -44,24 +44,38 @@ type CommandWaitObservation struct {
 // identity, completeness of the presentation, or permission to report.
 func (s *AuthorityStore) ObserveCommandWait(ctx context.Context, ref CommandWaitRef, command []byte) (CommandWaitObservation, error) {
 	var zero CommandWaitObservation
-	if !store.ValidTaskID(ref.TaskID) || len(command) == 0 || ref.Incarnation < 1 || ref.ObligationVersion < 1 ||
-		ref.CreatedCommitPos < 1 || ref.TargetAttempt < 1 || ref.DecisionRev < 1 || !waitauthority.ValidateTargetRef(ref.TargetRef) ||
-		!waitauthority.ValidateObligationID(ref.ObligationID) || !waitauthority.ValidateDecisionID(ref.DecisionID) {
+	if len(command) == 0 || !ref.valid() {
 		return zero, fmt.Errorf("%w: incomplete command wait reference", store.ErrInvalidInput)
 	}
-	mismatch := fmt.Errorf("%w: no unique matching command wait", store.ErrConflict)
 	if ref.InstallationID != s.installationID {
-		return zero, mismatch
+		return zero, fmt.Errorf("%w: foreign command wait", store.ErrConflict)
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return zero, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	var obs CommandWaitObservation
+	obs, err := observeCommandWaitTx(ctx, tx, ref, waitauthority.SHA256Digest(command))
+	if err != nil {
+		return zero, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return zero, err
+	}
+	return obs, nil
+}
+
+func (ref CommandWaitRef) valid() bool {
+	return store.ValidTaskID(ref.TaskID) && ref.Incarnation > 0 && ref.ObligationVersion > 0 &&
+		ref.CreatedCommitPos > 0 && ref.TargetAttempt > 0 && ref.DecisionRev > 0 && waitauthority.ValidateTargetRef(ref.TargetRef) &&
+		waitauthority.ValidateObligationID(ref.ObligationID) && waitauthority.ValidateDecisionID(ref.DecisionID)
+}
+
+func observeCommandWaitTx(ctx context.Context, tx pgx.Tx, ref CommandWaitRef, commandDigest string) (CommandWaitObservation, error) {
+	var zero, obs CommandWaitObservation
 	// Entity tables are shared by the single installation. Fail closed if
 	// the core identity, authority identity or installation cardinality differs.
-	err = tx.QueryRow(ctx, `SELECT i.commit_pos, i.state_root, d.auth_digest
+	err := tx.QueryRow(ctx, `SELECT i.commit_pos, i.state_root, d.auth_digest
 		FROM qm_core.store_identity c
 		JOIN qm_auth.installations i USING (installation_id, history_lineage)
 		JOIN qm_core.tasks t ON t.id=$5
@@ -81,19 +95,16 @@ func (s *AuthorityStore) ObserveCommandWait(ctx context.Context, ref CommandWait
 		  AND NOT EXISTS (SELECT 1 FROM qm_auth.decisions sibling WHERE sibling.task_id=t.id AND sibling.state='open'
 		                  AND (sibling.decision_id,sibling.rev)<>(d.decision_id,d.rev))`,
 		ref.InstallationID, ref.HistoryLineage, ref.Epoch, ref.FenceTerm, ref.TaskID, ref.Incarnation,
-		ref.ObligationID, ref.ObligationVersion, ref.CreatedCommitPos, waitauthority.SHA256Digest(command),
+		ref.ObligationID, ref.ObligationVersion, ref.CreatedCommitPos, commandDigest,
 		ref.TargetRef, ref.TargetAttempt, ref.DecisionID, ref.DecisionRev).Scan(&obs.LocalCommitPos, &obs.LocalStateRoot, &obs.DecisionDigest)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return zero, mismatch
+		return zero, fmt.Errorf("%w: no unique matching command wait", store.ErrConflict)
 	}
 	if err != nil {
 		return zero, fmt.Errorf("read command wait: %w", err)
 	}
 	obs.CoreDigest, err = commandWaitCoreDigest(ctx, tx, ref.TaskID)
 	if err != nil {
-		return zero, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return zero, err
 	}
 	return obs, nil
