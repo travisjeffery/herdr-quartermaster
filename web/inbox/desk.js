@@ -585,7 +585,9 @@
 
     const filtersApi = window.qmDeskFilters;
     const autonomyApi = window.qmDeskAutonomyMenu;
+    const triageApi = window.qmDeskTriageActions;
     let autonomyMenu = null;
+    let triageActions = null;
 
     const kbApi = window.qmDeskKeybinds;
     const initialKeybindMode =
@@ -1468,12 +1470,12 @@
       return { value: next, cursor: next.length, changed: true };
     };
 
-    const handleAskBead = (rawBead) => {
-      const bead = firstText(rawBead);
-      if (!bead || !dom.input) return;
+    const applyComposerShortcut = (transformFn, noticeMsg) => {
+      if (!dom.input || typeof transformFn !== 'function') return;
       shellControls?.ensureDeskVisible?.();
       const prevBuf = readComposerBuffer();
-      const res = composeAskText(prevBuf.value, bead);
+      const res = transformFn(prevBuf.value);
+      if (!res || typeof res.value !== 'string') return;
       if (res.changed) {
         dom.input.value = res.value;
         draft.text = res.value;
@@ -1486,15 +1488,16 @@
       if (typeof dom.input.focus === 'function') {
         dom.input.focus();
       }
+      const cursor = typeof res.cursor === 'number' ? res.cursor : String(dom.input.value ?? '').length;
       if (typeof dom.input.setSelectionRange === 'function') {
         try {
-          dom.input.setSelectionRange(res.cursor, res.cursor);
+          dom.input.setSelectionRange(cursor, cursor);
         } catch {
           // Ignore selection errors on detached inputs.
         }
       } else {
-        dom.input.selectionStart = res.cursor;
-        dom.input.selectionEnd = res.cursor;
+        dom.input.selectionStart = cursor;
+        dom.input.selectionEnd = cursor;
       }
       if (typeof dom.input.scrollIntoView === 'function') {
         try {
@@ -1505,8 +1508,8 @@
       }
       const nextBuf = {
         value: String(dom.input.value ?? ''),
-        selectionStart: res.cursor,
-        selectionEnd: res.cursor,
+        selectionStart: cursor,
+        selectionEnd: cursor,
       };
       if (res.changed) {
         keybindEngine?.onExternalInput(nextBuf, prevBuf);
@@ -1516,7 +1519,55 @@
       }
       lastKnownInputBuf = nextBuf;
       syncControls();
-      setComposerNotice(`Ready to ask about ${bead} — review and send when ready.`, '');
+      if (noticeMsg) setComposerNotice(noticeMsg, '');
+    };
+
+    const handleAskBead = (rawBead) => {
+      const bead = firstText(rawBead);
+      if (!bead) return;
+      applyComposerShortcut(
+        (currentText) => composeAskText(currentText, bead),
+        `Ready to ask about ${bead} — review and send when ready.`,
+      );
+    };
+
+    const formatWorkerModelText = (provider, model) => {
+      if (triageApi && typeof triageApi.formatWorkerModelLabel === 'function') {
+        return triageApi.formatWorkerModelLabel(provider, model);
+      }
+      const p = firstText(provider);
+      const m = firstText(model);
+      if (!p && !m) return '';
+      if (!p) return m;
+      if (!m) return p;
+      if (m.toLowerCase().startsWith(`${p.toLowerCase()}/`)) return m;
+      return `${p}/${m}`;
+    };
+
+    const quotaWaitTone = (qw) => {
+      if (triageApi && typeof triageApi.quotaWaitBadgeTone === 'function') {
+        return triageApi.quotaWaitBadgeTone(qw);
+      }
+      const kind = firstText(qw?.kind).toLowerCase();
+      return kind === 'rate_limit' || kind === 'quota' ? 'high' : 'warn';
+    };
+
+    const appendWorkerRuntimeBadges = (container, item) => {
+      const modelLabel = formatWorkerModelText(item?.worker_provider, item?.worker_model);
+      if (modelLabel) {
+        const tag = el('span', 'tag mono worker-model-tag', modelLabel);
+        tag.setAttribute('title', 'Active worker model');
+        container.appendChild(tag);
+      }
+      const qw = item?.quota_wait && typeof item.quota_wait === 'object' ? item.quota_wait : null;
+      const qwLabel = firstText(qw?.label);
+      if (qwLabel) {
+        const tone = quotaWaitTone(qw);
+        const tag = el('span', tone ? `tag ${tone} worker-quota-tag` : 'tag worker-quota-tag', qwLabel);
+        const qwReason = firstText(qw?.reason);
+        if (qwReason) tag.setAttribute('title', qwReason);
+        container.appendChild(tag);
+      }
     };
 
     const bindAskButton = (btn) => {
@@ -1555,11 +1606,28 @@
       const workerSummary =
         firstText(item.worker_summary) ||
         firstText(`${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim());
-      if (workerSummary) {
+      const modelLabel = formatWorkerModelText(item.worker_provider, item.worker_model);
+      const qw = item.quota_wait && typeof item.quota_wait === 'object' ? item.quota_wait : null;
+      const qwLabel = firstText(qw?.label);
+      if (workerSummary || modelLabel || qwLabel) {
         hasAny = true;
         const blk = el('div', 'row-detail-block');
         blk.appendChild(el('div', 'row-detail-label', 'Worker'));
-        blk.appendChild(el('div', 'row-detail-text', workerSummary));
+        if (workerSummary) blk.appendChild(el('div', 'row-detail-text', workerSummary));
+        if (modelLabel || qwLabel) {
+          const metaRow = el('div', 'row-detail-pr');
+          if (modelLabel) metaRow.appendChild(el('span', 'tag mono worker-model-tag', modelLabel));
+          if (qwLabel) {
+            const tone = quotaWaitTone(qw);
+            metaRow.appendChild(
+              el('span', tone ? `tag ${tone} worker-quota-tag` : 'tag worker-quota-tag', qwLabel),
+            );
+            if (firstText(qw?.reason)) {
+              metaRow.appendChild(el('span', 'row-detail-text', firstText(qw.reason)));
+            }
+          }
+          blk.appendChild(metaRow);
+        }
         details.appendChild(blk);
       }
 
@@ -1922,11 +1990,16 @@
             el('span', 'tag', `${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim()),
           );
         }
+        appendWorkerRuntimeBadges(head, item);
 
         let expandBtn = null;
         if (bead) {
           const rowActions = el('span', 'row-head-actions');
           rowActions.appendChild(buildAskButton(bead));
+          const nudgeBtn = triageActions?.buildNudgeButton?.(bead, {
+            quotaWaitLabel: firstText(item.quota_wait?.label),
+          });
+          if (nudgeBtn) rowActions.appendChild(nudgeBtn);
           expandBtn = el('button', 'btn btn-xs row-expand-btn', 'Details ▾');
           expandBtn.type = 'button';
           expandBtn.setAttribute('data-expand-section', 'in-progress');
@@ -2063,12 +2136,17 @@
             el('span', 'tag', `${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim()),
           );
         }
+        appendWorkerRuntimeBadges(head, item);
         if (item.stale) head.appendChild(el('span', 'tag warn', 'stale'));
 
         let expandBtn = null;
         if (bead) {
           const rowActions = el('span', 'row-head-actions');
           rowActions.appendChild(buildAskButton(bead));
+          const nudgeBtn = triageActions?.buildNudgeButton?.(bead, {
+            quotaWaitLabel: firstText(item.quota_wait?.label),
+          });
+          if (nudgeBtn) rowActions.appendChild(nudgeBtn);
           expandBtn = el('button', 'btn btn-xs row-expand-btn', 'Details ▾');
           expandBtn.type = 'button';
           expandBtn.setAttribute('data-expand-section', 'fleet');
@@ -2213,6 +2291,7 @@
 
     const renderStaleTriageSection = (items) => {
       if (!dom.staleList) return;
+      triageActions?.captureActiveFocus?.(dom.staleList);
       const list = Array.isArray(items) ? items : [];
       if (dom.staleCount) dom.staleCount.textContent = String(list.length);
       if (dom.staleHeadCount) dom.staleHeadCount.textContent = String(list.length);
@@ -2222,15 +2301,18 @@
         dom.staleList.appendChild(
           el('div', 'sec-empty', 'No items open or waiting longer than 7 days.'),
         );
+        triageActions?.reconcileSection?.('stale-triage', dom.staleList);
         return;
       }
       for (const item of list) {
         if (!item || typeof item !== 'object') continue;
         const bead = firstText(item.bead);
         const signal = firstText(item.signal) || 'prioritize';
+        const reason = firstText(item.reason);
         const card = el('article', 'fleet-row vis-card triage-card');
         if (bead) card.setAttribute('data-triage-bead', bead);
         card.setAttribute('data-triage-signal', signal);
+        if (reason) card.setAttribute('data-triage-reason', reason);
 
         const head = el('div', 'fleet-row-head');
         if (bead) head.appendChild(el('span', 'bead', bead));
@@ -2249,17 +2331,98 @@
         if (firstText(item.group)) {
           head.appendChild(el('span', 'tag', firstText(item.group)));
         }
+        if (bead) {
+          const closeBtn = triageActions?.buildCloseButton?.('stale-triage', bead, {
+            signal,
+            reason,
+          });
+          if (closeBtn) {
+            const rowActions = el('span', 'row-head-actions');
+            rowActions.appendChild(closeBtn);
+            head.appendChild(rowActions);
+          }
+        }
         card.appendChild(head);
 
         if (firstText(item.title)) {
           card.appendChild(el('div', 'fleet-row-title', firstText(item.title)));
         }
         const sub = el('div', 'fleet-row-sub');
-        if (firstText(item.reason)) sub.appendChild(el('span', '', firstText(item.reason)));
+        if (reason) sub.appendChild(el('span', '', reason));
         appendPRLink(sub, item.pr_number, item.pr_url);
         if (sub.childNodes.length > 0) card.appendChild(sub);
 
         dom.staleList.appendChild(card);
+      }
+      triageActions?.reconcileSection?.('stale-triage', dom.staleList);
+    };
+
+    const removeClosedBeadCardsFromDOM = (closedBead) => {
+      const bead = firstText(closedBead);
+      if (!bead) return;
+
+      if (dom.staleList) {
+        let removedStale = false;
+        const staleCards = findDescendantsByAttr(dom.staleList, 'data-triage-bead');
+        let remainingStale = 0;
+        for (const card of staleCards) {
+          if (firstText(card.getAttribute('data-triage-bead')) === bead) {
+            card.parentNode?.removeChild?.(card);
+            removedStale = true;
+          } else {
+            remainingStale += 1;
+          }
+        }
+        if (removedStale) {
+          if (dom.staleCount) dom.staleCount.textContent = String(remainingStale);
+          if (dom.staleHeadCount) dom.staleHeadCount.textContent = String(remainingStale);
+          if (dom.stalePill) dom.stalePill.classList.toggle('has-warn', remainingStale > 0);
+          if (remainingStale === 0) {
+            clearChildren(dom.staleList);
+            dom.staleList.appendChild(
+              el('div', 'sec-empty', 'No items open or waiting longer than 7 days.'),
+            );
+          }
+        }
+      }
+
+      const questionsSec = document.getElementById('questions');
+      if (questionsSec) {
+        let removedQ = false;
+        for (const card of findDescendantsByAttr(questionsSec, 'data-question-bead')) {
+          if (firstText(card.getAttribute('data-question-bead')) === bead) {
+            card.parentNode?.removeChild?.(card);
+            removedQ = true;
+          }
+        }
+        if (removedQ) {
+          const qList = document.getElementById('questions-list');
+          const activeLeft = qList ? findDescendantsByAttr(qList, 'data-question-bead').length : 0;
+          if (qList && activeLeft === 0) {
+            clearChildren(qList);
+            qList.appendChild(
+              el('div', 'sec-empty', 'No active beads waiting on a human decision or command.'),
+            );
+          }
+          const parkedEl = document.getElementById('parked');
+          const parkedLeft = parkedEl ? findDescendantsByAttr(parkedEl, 'data-question-bead').length : 0;
+          if (parkedEl && parkedLeft === 0) {
+            parkedEl.classList.add('hidden');
+          }
+          const secHead = findFirstDescendantByClass(questionsSec, 'sec-head');
+          if (secHead && secHead.firstChild) {
+            secHead.firstChild.textContent =
+              parkedLeft > 0
+                ? `Needs-Me Questions & Cards — Active (${activeLeft})`
+                : `Needs-Me Questions & Cards (${activeLeft})`;
+          }
+          for (const link of document.querySelectorAll('.badges a[href="#questions"]')) {
+            link.classList.toggle('has', activeLeft > 0);
+            const cnt = findFirstDescendantByClass(link, 'n');
+            if (cnt) cnt.textContent = String(activeLeft);
+          }
+          applySectionFilter('questions');
+        }
       }
     };
 
@@ -2355,6 +2518,7 @@
         }
         applySectionFilter('questions');
         autonomyMenu?.updateFromSnapshot?.(res.body);
+        triageActions?.updateFromSnapshot?.(res.body);
         if (shouldReconcile) {
           const merged = [];
           const seen = Object.create(null);
@@ -3476,9 +3640,33 @@
       });
     }
 
+    if (triageApi && typeof triageApi.createTriageActionsController === 'function') {
+      triageActions = triageApi.createTriageActionsController({
+        document,
+        window,
+        onComposeDraft: (transformFn, noticeMsg) => {
+          applyComposerShortcut(transformFn, noticeMsg);
+        },
+        onClosed: (resp) => {
+          removeClosedBeadCardsFromDOM(resp?.bead);
+          refreshDelegationMetadata(false);
+        },
+        onUnauthorized: () => {
+          state.revoked = true;
+          state.connection = 'revoked';
+          cancelStream();
+          renderAll();
+        },
+        onNotice: (msg, tone) => {
+          setComposerNotice(msg, tone);
+        },
+      });
+    }
+
     hydrateDelegationsFromDOM();
     hydrateSSRInteractiveRows();
     autonomyMenu?.hydrateFromDOM?.();
+    triageActions?.hydrateFromDOM?.();
     for (const sec of ['in-progress', 'fleet', 'questions', 'delegations']) {
       setupSectionFilterBar(sec);
     }
@@ -3656,10 +3844,12 @@
               Boolean(
                 activeEl &&
                   typeof activeEl.getAttribute === 'function' &&
-                  activeEl.getAttribute('data-filter-search'),
+                  (activeEl.getAttribute('data-filter-search') ||
+                    activeEl.getAttribute('data-close-reason-input') === '1'),
               );
             const autonomyOpen = Boolean(autonomyMenu?.isOpen?.());
-            if (!state.busy && !state.sending && !typing && !autonomyOpen) {
+            const closeOpen = Boolean(triageActions?.hasOpenClose?.());
+            if (!state.busy && !state.sending && !typing && !autonomyOpen && !closeOpen) {
               window.location.reload();
             }
           }, 30000);

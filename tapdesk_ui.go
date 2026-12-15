@@ -1,12 +1,19 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/rand"
 	_ "embed"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"html/template"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -33,6 +40,9 @@ var tapInboxEmbeddedFiltersJS string
 
 //go:embed web/inbox/autonomy_menu.js
 var tapInboxEmbeddedAutonomyMenuJS string
+
+//go:embed web/inbox/triage_actions.js
+var tapInboxEmbeddedTriageActionsJS string
 
 //go:embed web/inbox/desk.js
 var tapInboxEmbeddedJS string
@@ -65,7 +75,7 @@ func tapInboxInlineCSS() template.CSS {
 }
 
 func tapInboxInlineJS() template.JS {
-	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedKeybindsJS + "\n" + tapInboxEmbeddedFiltersJS + "\n" + tapInboxEmbeddedAutonomyMenuJS + "\n" + tapInboxEmbeddedJS + "\n" + tapWebAuthnEmbeddedJS)
+	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" + tapInboxEmbeddedKeybindsJS + "\n" + tapInboxEmbeddedFiltersJS + "\n" + tapInboxEmbeddedAutonomyMenuJS + "\n" + tapInboxEmbeddedTriageActionsJS + "\n" + tapInboxEmbeddedJS + "\n" + tapWebAuthnEmbeddedJS)
 }
 
 func (s *tapServer) handleInboxManifest(w http.ResponseWriter, r *http.Request) {
@@ -109,9 +119,31 @@ const (
 	inboxRowNoteMaxRunes              = 180
 	inboxRowSummaryMaxRunes           = 200
 	inboxRowMaxFailingChecks          = 6
+	inboxWorkerSessionTailBytes       = 256 * 1024
+	inboxWorkerRPCEventsTailBytes     = 64 * 1024
+	inboxWorkerMaxResetDuration       = 7 * 24 * time.Hour
 )
 
-var reTapPathSecret = regexp.MustCompile(`/tap/[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+var (
+	reTapPathSecret  = regexp.MustCompile(`/tap/[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	reQuotaError     = regexp.MustCompile(`(?i)\b(?:quota|usage[ _-]?limit|spend[ _-]?limit|resource[ _-]?exhausted)\b`)
+	reRateLimitError = regexp.MustCompile(`(?i)\b(?:429|529)\b|rate[ _-]?limit|too many requests|overloaded|service unavailable|provider.{0,30}unavailable|cooldown|backoff`)
+	reResetDuration  = regexp.MustCompile(`(?i)(?:resets?\s+in|retry\s+(?:in|after)|try\s+again\s+in|wait)\s+([0-9]+(?:\.[0-9]+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?:\s+[0-9]+(?:\.[0-9]+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s))*)`)
+	reDurationPart   = regexp.MustCompile(`(?i)([0-9]+(?:\.[0-9]+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)`)
+)
+
+type inboxWorkerQuotaWait struct {
+	Kind   string     `json:"kind,omitempty"`
+	Label  string     `json:"label"`
+	Reason string     `json:"reason,omitempty"`
+	Until  *time.Time `json:"until,omitempty"`
+}
+
+type inboxWorkerRuntime struct {
+	Provider  string
+	Model     string
+	QuotaWait *inboxWorkerQuotaWait
+}
 
 type inboxRowMilestone struct {
 	At      string `json:"at,omitempty"`
@@ -132,11 +164,14 @@ type inboxPRChecksSummary struct {
 }
 
 type inboxRowDetails struct {
-	Repo          string
-	WorkerSummary string
-	RecentNotes   []string
-	Milestones    []inboxRowMilestone
-	PRChecks      *inboxPRChecksSummary
+	Repo           string
+	WorkerSummary  string
+	WorkerProvider string
+	WorkerModel    string
+	QuotaWait      *inboxWorkerQuotaWait
+	RecentNotes    []string
+	Milestones     []inboxRowMilestone
+	PRChecks       *inboxPRChecksSummary
 }
 
 type inboxDeskSummary struct {
@@ -182,62 +217,68 @@ type inboxHandoffResult struct {
 }
 
 type inboxFleetThread struct {
-	Bead          string                `json:"bead"`
-	Title         string                `json:"title"`
-	Priority      int                   `json:"priority"`
-	Status        string                `json:"status"`
-	Group         string                `json:"group"`
-	StateKind     string                `json:"state_kind"`
-	Waiting       string                `json:"waiting,omitempty"`
-	Gate          string                `json:"gate,omitempty"`
-	Stage         string                `json:"stage,omitempty"`
-	Age           string                `json:"age,omitempty"`
-	OpenAge       string                `json:"open_age,omitempty"`
-	UpdatedAt     time.Time             `json:"updated_at,omitempty"`
-	Level         string                `json:"level,omitempty"`
-	Autonomy      *inboxTaskAutonomy    `json:"autonomy,omitempty"`
-	AgentKind     string                `json:"agent_kind,omitempty"`
-	AgentStatus   string                `json:"agent_status,omitempty"`
-	PRNumber      int                   `json:"pr_number,omitempty"`
-	PRURL         string                `json:"pr_url,omitempty"`
-	Checks        string                `json:"checks,omitempty"`
-	ReviewState   string                `json:"review_state,omitempty"`
-	RollingOut    bool                  `json:"rolling_out,omitempty"`
-	Stale         bool                  `json:"stale,omitempty"`
-	Repo          string                `json:"repo,omitempty"`
-	WorkerSummary string                `json:"worker_summary,omitempty"`
-	RecentNotes   []string              `json:"recent_notes,omitempty"`
-	Milestones    []inboxRowMilestone   `json:"milestones,omitempty"`
-	PRChecks      *inboxPRChecksSummary `json:"pr_checks,omitempty"`
-	ChildProgress *ChildProgress        `json:"child_progress,omitempty"`
+	Bead           string                `json:"bead"`
+	Title          string                `json:"title"`
+	Priority       int                   `json:"priority"`
+	Status         string                `json:"status"`
+	Group          string                `json:"group"`
+	StateKind      string                `json:"state_kind"`
+	Waiting        string                `json:"waiting,omitempty"`
+	Gate           string                `json:"gate,omitempty"`
+	Stage          string                `json:"stage,omitempty"`
+	Age            string                `json:"age,omitempty"`
+	OpenAge        string                `json:"open_age,omitempty"`
+	UpdatedAt      time.Time             `json:"updated_at,omitempty"`
+	Level          string                `json:"level,omitempty"`
+	Autonomy       *inboxTaskAutonomy    `json:"autonomy,omitempty"`
+	AgentKind      string                `json:"agent_kind,omitempty"`
+	AgentStatus    string                `json:"agent_status,omitempty"`
+	WorkerProvider string                `json:"worker_provider,omitempty"`
+	WorkerModel    string                `json:"worker_model,omitempty"`
+	QuotaWait      *inboxWorkerQuotaWait `json:"quota_wait,omitempty"`
+	PRNumber       int                   `json:"pr_number,omitempty"`
+	PRURL          string                `json:"pr_url,omitempty"`
+	Checks         string                `json:"checks,omitempty"`
+	ReviewState    string                `json:"review_state,omitempty"`
+	RollingOut     bool                  `json:"rolling_out,omitempty"`
+	Stale          bool                  `json:"stale,omitempty"`
+	Repo           string                `json:"repo,omitempty"`
+	WorkerSummary  string                `json:"worker_summary,omitempty"`
+	RecentNotes    []string              `json:"recent_notes,omitempty"`
+	Milestones     []inboxRowMilestone   `json:"milestones,omitempty"`
+	PRChecks       *inboxPRChecksSummary `json:"pr_checks,omitempty"`
+	ChildProgress  *ChildProgress        `json:"child_progress,omitempty"`
 
 	groupRank int `json:"-"`
 }
 
 type inboxInProgressItem struct {
-	Bead          string                `json:"bead"`
-	Title         string                `json:"title"`
-	Priority      int                   `json:"priority"`
-	Status        string                `json:"status"`
-	Group         string                `json:"group"`
-	Stage         string                `json:"stage,omitempty"`
-	Age           string                `json:"age,omitempty"`
-	OpenAge       string                `json:"open_age,omitempty"`
-	UpdatedAt     time.Time             `json:"updated_at,omitempty"`
-	Level         string                `json:"level,omitempty"`
-	Autonomy      *inboxTaskAutonomy    `json:"autonomy,omitempty"`
-	AgentKind     string                `json:"agent_kind,omitempty"`
-	AgentStatus   string                `json:"agent_status,omitempty"`
-	PRNumber      int                   `json:"pr_number,omitempty"`
-	PRURL         string                `json:"pr_url,omitempty"`
-	Checks        string                `json:"checks,omitempty"`
-	ReviewState   string                `json:"review_state,omitempty"`
-	Repo          string                `json:"repo,omitempty"`
-	WorkerSummary string                `json:"worker_summary,omitempty"`
-	RecentNotes   []string              `json:"recent_notes,omitempty"`
-	Milestones    []inboxRowMilestone   `json:"milestones,omitempty"`
-	PRChecks      *inboxPRChecksSummary `json:"pr_checks,omitempty"`
-	ChildProgress *ChildProgress        `json:"child_progress,omitempty"`
+	Bead           string                `json:"bead"`
+	Title          string                `json:"title"`
+	Priority       int                   `json:"priority"`
+	Status         string                `json:"status"`
+	Group          string                `json:"group"`
+	Stage          string                `json:"stage,omitempty"`
+	Age            string                `json:"age,omitempty"`
+	OpenAge        string                `json:"open_age,omitempty"`
+	UpdatedAt      time.Time             `json:"updated_at,omitempty"`
+	Level          string                `json:"level,omitempty"`
+	Autonomy       *inboxTaskAutonomy    `json:"autonomy,omitempty"`
+	AgentKind      string                `json:"agent_kind,omitempty"`
+	AgentStatus    string                `json:"agent_status,omitempty"`
+	WorkerProvider string                `json:"worker_provider,omitempty"`
+	WorkerModel    string                `json:"worker_model,omitempty"`
+	QuotaWait      *inboxWorkerQuotaWait `json:"quota_wait,omitempty"`
+	PRNumber       int                   `json:"pr_number,omitempty"`
+	PRURL          string                `json:"pr_url,omitempty"`
+	Checks         string                `json:"checks,omitempty"`
+	ReviewState    string                `json:"review_state,omitempty"`
+	Repo           string                `json:"repo,omitempty"`
+	WorkerSummary  string                `json:"worker_summary,omitempty"`
+	RecentNotes    []string              `json:"recent_notes,omitempty"`
+	Milestones     []inboxRowMilestone   `json:"milestones,omitempty"`
+	PRChecks       *inboxPRChecksSummary `json:"pr_checks,omitempty"`
+	ChildProgress  *ChildProgress        `json:"child_progress,omitempty"`
 
 	effectiveAt time.Time `json:"-"`
 }
@@ -702,13 +743,612 @@ func buildPRChecksSummary(th Thread) *inboxPRChecksSummary {
 	}
 }
 
+func formatWorkerModelBadge(provider, model string) string {
+	p := sanitizeDeskSnippet(provider, 48)
+	m := sanitizeDeskSnippet(model, 64)
+	if p == "" && m == "" {
+		return ""
+	}
+	if p == "" {
+		return m
+	}
+	if m == "" {
+		return p
+	}
+	if strings.HasPrefix(strings.ToLower(m), strings.ToLower(p)+"/") {
+		return m
+	}
+	return p + "/" + m
+}
+
+func quotaWaitBadgeTone(qw *inboxWorkerQuotaWait) string {
+	if qw == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(qw.Kind)) {
+	case "rate_limit", "quota":
+		return "high"
+	default:
+		return "warn"
+	}
+}
+
+func formatCountdownDuration(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	switch {
+	case d < time.Minute:
+		secs := int(d.Round(time.Second) / time.Second)
+		if secs < 1 {
+			secs = 1
+		}
+		return fmt.Sprintf("%ds", secs)
+	case d < time.Hour:
+		mins := int(d.Round(time.Minute) / time.Minute)
+		if mins < 1 {
+			mins = 1
+		}
+		return fmt.Sprintf("%dm", mins)
+	case d < 24*time.Hour:
+		hrs := int(d.Round(time.Hour) / time.Hour)
+		if hrs < 1 {
+			hrs = 1
+		}
+		return fmt.Sprintf("%dh", hrs)
+	default:
+		days := int(d / (24 * time.Hour))
+		if days < 1 {
+			days = 1
+		}
+		return fmt.Sprintf("%dd", days)
+	}
+}
+
+func parseQuotaResetDuration(errText string) (time.Duration, bool) {
+	m := reResetDuration.FindStringSubmatch(errText)
+	if len(m) < 2 {
+		return 0, false
+	}
+	parts := reDurationPart.FindAllStringSubmatch(m[1], 4)
+	if len(parts) == 0 {
+		return 0, false
+	}
+	var total time.Duration
+	for _, p := range parts {
+		if len(p) < 3 {
+			continue
+		}
+		val, err := strconv.ParseFloat(p[1], 64)
+		if err != nil || val <= 0 {
+			continue
+		}
+		var unit time.Duration
+		switch strings.ToLower(p[2][:1]) {
+		case "d":
+			unit = 24 * time.Hour
+		case "h":
+			unit = time.Hour
+		case "m":
+			unit = time.Minute
+		case "s":
+			unit = time.Second
+		default:
+			continue
+		}
+		total += time.Duration(val * float64(unit))
+	}
+	if total <= 0 {
+		return 0, false
+	}
+	if total > inboxWorkerMaxResetDuration {
+		total = inboxWorkerMaxResetDuration
+	}
+	return total, true
+}
+
+func classifyQuotaWaitError(errText string) (kind, prefix string, ok bool) {
+	trimmed := strings.TrimSpace(errText)
+	if trimmed == "" {
+		return "", "", false
+	}
+	if reQuotaError.MatchString(trimmed) {
+		return "quota", "quota wait", true
+	}
+	if reRateLimitError.MatchString(trimmed) {
+		return "rate_limit", "rate limit", true
+	}
+	return "", "", false
+}
+
+func isVirtualModelProvider(provider string) bool {
+	return strings.EqualFold(strings.TrimSpace(provider), "quartermaster")
+}
+
+func splitModelRef(ref string) (provider, model string) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", ""
+	}
+	p, m, ok := strings.Cut(ref, "/")
+	if !ok {
+		return "", ref
+	}
+	return strings.TrimSpace(p), strings.TrimSpace(m)
+}
+
+func sanitizeWorkerRuntime(rt inboxWorkerRuntime) inboxWorkerRuntime {
+	out := inboxWorkerRuntime{
+		Provider: sanitizeDeskSnippet(rt.Provider, 48),
+		Model:    sanitizeDeskSnippet(rt.Model, 64),
+	}
+	if rt.QuotaWait != nil {
+		lbl := sanitizeDeskSnippet(rt.QuotaWait.Label, 64)
+		if lbl != "" {
+			qw := &inboxWorkerQuotaWait{
+				Kind:   sanitizeDeskSnippet(rt.QuotaWait.Kind, 24),
+				Label:  lbl,
+				Reason: sanitizeDeskSnippet(rt.QuotaWait.Reason, 140),
+			}
+			if rt.QuotaWait.Until != nil && !rt.QuotaWait.Until.IsZero() {
+				u := rt.QuotaWait.Until.UTC()
+				qw.Until = &u
+			}
+			out.QuotaWait = qw
+		}
+	}
+	return out
+}
+
+type piRouterCooldownMeta struct {
+	Until time.Time
+	Kind  string
+}
+
+type piSessionRuntimeMeta struct {
+	asstProvider    string
+	asstModel       string
+	mcProvider      string
+	mcModel         string
+	routerProvider  string
+	routerModel     string
+	routerWhy       string
+	routerCooldowns map[string]piRouterCooldownMeta
+	lastTurn        *PiTurn
+}
+
+func readFileTailReader(rawPath string, maxBytes int64) (*os.File, io.Reader, error) {
+	cleanPath := filepath.Clean(strings.TrimSpace(rawPath))
+	if !filepath.IsAbs(cleanPath) {
+		return nil, nil, fmt.Errorf("non-absolute runtime metadata path")
+	}
+	f, err := os.Open(cleanPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, serr := f.Stat()
+	if serr != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fmt.Errorf("runtime metadata path is not a regular file")
+	}
+	if fi.Size() > maxBytes {
+		if _, kerr := f.Seek(fi.Size()-maxBytes, io.SeekStart); kerr != nil {
+			f.Close()
+			return nil, nil, kerr
+		}
+	}
+	return f, f, nil
+}
+
+func applyPiSessionMetaLine(meta *piSessionRuntimeMeta, line []byte) {
+	if len(line) == 0 ||
+		(!bytes.Contains(line, []byte(`"assistant"`)) &&
+			!bytes.Contains(line, []byte(`"model_change"`)) &&
+			!bytes.Contains(line, []byte(`"pi.virtual-model-state"`))) {
+		return
+	}
+	var e struct {
+		Type       string    `json:"type"`
+		ID         string    `json:"id"`
+		Timestamp  time.Time `json:"timestamp"`
+		CustomType string    `json:"customType"`
+		Provider   string    `json:"provider"`
+		ModelID    string    `json:"modelId"`
+		Data       struct {
+			State struct {
+				Model     string `json:"model"`
+				Why       string `json:"why"`
+				Cooldowns map[string]struct {
+					Until string `json:"until"`
+					Kind  string `json:"kind"`
+				} `json:"cooldowns"`
+			} `json:"state"`
+		} `json:"data"`
+		Message struct {
+			Role         string `json:"role"`
+			Provider     string `json:"provider"`
+			Model        string `json:"model"`
+			StopReason   string `json:"stopReason"`
+			ErrorMessage string `json:"errorMessage"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &e) != nil {
+		return
+	}
+	switch e.Type {
+	case "model_change":
+		if e.Provider != "" || e.ModelID != "" {
+			meta.mcProvider = strings.TrimSpace(e.Provider)
+			meta.mcModel = strings.TrimSpace(e.ModelID)
+		}
+	case "message":
+		if e.Message.Role != "assistant" {
+			return
+		}
+		if e.Message.Model != "" || e.Message.Provider != "" {
+			meta.asstProvider = strings.TrimSpace(e.Message.Provider)
+			meta.asstModel = strings.TrimSpace(e.Message.Model)
+		}
+		switch e.Message.StopReason {
+		case "stop", "length", "error", "aborted":
+			meta.lastTurn = &PiTurn{
+				ID:         e.ID,
+				At:         e.Timestamp,
+				StopReason: e.Message.StopReason,
+				Error:      e.Message.ErrorMessage,
+			}
+		}
+	case "custom":
+		if e.CustomType != "pi.virtual-model-state" {
+			return
+		}
+		if rp, rm := splitModelRef(e.Data.State.Model); rp != "" || rm != "" {
+			meta.routerProvider, meta.routerModel = rp, rm
+		}
+		meta.routerWhy = strings.TrimSpace(e.Data.State.Why)
+		if len(e.Data.State.Cooldowns) == 0 {
+			meta.routerCooldowns = nil
+			return
+		}
+		cds := make(map[string]piRouterCooldownMeta, len(e.Data.State.Cooldowns))
+		for prov, cd := range e.Data.State.Cooldowns {
+			if u, perr := time.Parse(time.RFC3339, strings.TrimSpace(cd.Until)); perr == nil {
+				cds[strings.ToLower(strings.TrimSpace(prov))] = piRouterCooldownMeta{
+					Until: u.UTC(),
+					Kind:  strings.ToLower(strings.TrimSpace(cd.Kind)),
+				}
+			}
+		}
+		meta.routerCooldowns = cds
+	}
+}
+
+func readPiSessionRuntimeMeta(path string) piSessionRuntimeMeta {
+	var meta piSessionRuntimeMeta
+	if strings.TrimSpace(path) == "" {
+		return meta
+	}
+	f, r, err := readFileTailReader(path, inboxWorkerSessionTailBytes)
+	if err != nil {
+		return meta
+	}
+	defer f.Close()
+	br := bufio.NewReader(r)
+	for {
+		line, rerr := br.ReadBytes('\n')
+		applyPiSessionMetaLine(&meta, line)
+		if rerr != nil {
+			break
+		}
+	}
+	return meta
+}
+
+type rpcAutoRetryMeta struct {
+	Active      bool
+	Ended       bool
+	Attempt     int
+	MaxAttempts int
+	DelayMs     int64
+	ErrorMsg    string
+	At          time.Time
+}
+
+func readRPCLatestAutoRetry(rpcID string) rpcAutoRetryMeta {
+	var meta rpcAutoRetryMeta
+	if !rpcIDRE.MatchString(rpcID) {
+		return meta
+	}
+	f, r, err := readFileTailReader(filepath.Join(rpcDir(rpcID), "events.jsonl"), inboxWorkerRPCEventsTailBytes)
+	if err != nil {
+		return meta
+	}
+	defer f.Close()
+	br := bufio.NewReader(r)
+	for {
+		line, rerr := br.ReadBytes('\n')
+		if len(line) > 0 &&
+			(bytes.Contains(line, []byte(`"auto_retry_start"`)) ||
+				bytes.Contains(line, []byte(`"auto_retry_end"`)) ||
+				bytes.Contains(line, []byte(`"agent_settled"`))) {
+			var e struct {
+				Type         string `json:"type"`
+				Attempt      int    `json:"attempt"`
+				MaxAttempts  int    `json:"maxAttempts"`
+				DelayMs      int64  `json:"delayMs"`
+				ErrorMessage string `json:"errorMessage"`
+				QM           struct {
+					At time.Time `json:"at"`
+				} `json:"_quartermaster"`
+			}
+			if json.Unmarshal(line, &e) == nil {
+				switch e.Type {
+				case "auto_retry_start":
+					meta = rpcAutoRetryMeta{
+						Active:      true,
+						Ended:       false,
+						Attempt:     e.Attempt,
+						MaxAttempts: e.MaxAttempts,
+						DelayMs:     e.DelayMs,
+						ErrorMsg:    strings.TrimSpace(e.ErrorMessage),
+						At:          e.QM.At,
+					}
+				case "auto_retry_end", "agent_settled":
+					meta = rpcAutoRetryMeta{Ended: true}
+				}
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return meta
+}
+
+func pickWorkerModel(asstP, asstM, routerP, routerM, rpcP, rpcM, mcP, mcM string) (string, string) {
+	candidates := [][2]string{
+		{asstP, asstM},
+		{routerP, routerM},
+		{rpcP, rpcM},
+		{mcP, mcM},
+	}
+	for _, c := range candidates {
+		if (c[0] != "" || c[1] != "") && !isVirtualModelProvider(c[0]) {
+			return c[0], c[1]
+		}
+	}
+	for _, c := range candidates {
+		if c[0] != "" || c[1] != "" {
+			return c[0], c[1]
+		}
+	}
+	return "", ""
+}
+
+func buildActiveAutoRetryQuotaWait(retry rpcAutoRetryMeta, rpcSt rpcStatus, now time.Time) *inboxWorkerQuotaWait {
+	kind, prefix, ok := classifyQuotaWaitError(retry.ErrorMsg)
+	if !ok {
+		kind, prefix = "retry", "retry backoff"
+	} else if kind == "quota" {
+		prefix = "quota retry"
+	}
+	var untilPtr *time.Time
+	suffix := ""
+	if retry.DelayMs > 0 {
+		delay := time.Duration(retry.DelayMs) * time.Millisecond
+		baseAt := retry.At
+		if baseAt.IsZero() {
+			baseAt = rpcSt.ActivityAt
+		}
+		if !baseAt.IsZero() {
+			u := baseAt.Add(delay).UTC()
+			if u.After(now) {
+				untilPtr = &u
+				suffix = formatCountdownDuration(u.Sub(now))
+			}
+		}
+		if suffix == "" {
+			suffix = formatCountdownDuration(delay)
+		}
+	}
+	label := prefix
+	if suffix != "" {
+		label += " · " + suffix
+	}
+	reason := retry.ErrorMsg
+	if reason == "" && retry.Attempt > 0 && retry.MaxAttempts > 0 {
+		reason = fmt.Sprintf("auto-retry attempt %d/%d", retry.Attempt, retry.MaxAttempts)
+	}
+	return &inboxWorkerQuotaWait{
+		Kind:   kind,
+		Label:  label,
+		Reason: reason,
+		Until:  untilPtr,
+	}
+}
+
+func buildStallBackoffQuotaWait(snap Snapshot, now time.Time) *inboxWorkerQuotaWait {
+	if snap.StallNextAt.IsZero() || !snap.StallNextAt.After(now) {
+		return nil
+	}
+	u := snap.StallNextAt.UTC()
+	lbl := "retry backoff"
+	if rem := formatCountdownDuration(u.Sub(now)); rem != "" {
+		lbl += " · " + rem
+	}
+	reason := strings.TrimSpace(snap.StallError)
+	if reason == "" {
+		reason = "retry backoff scheduled"
+	}
+	return &inboxWorkerQuotaWait{
+		Kind:   "backoff",
+		Label:  lbl,
+		Reason: reason,
+		Until:  &u,
+	}
+}
+
+func buildRouterCooldownQuotaWait(meta piSessionRuntimeMeta, activeProvider string, now time.Time) *inboxWorkerQuotaWait {
+	if len(meta.routerCooldowns) == 0 {
+		return nil
+	}
+	ap := strings.ToLower(strings.TrimSpace(activeProvider))
+	if cd, ok := meta.routerCooldowns[ap]; ok && cd.Kind == "quota" && cd.Until.After(now) {
+		u := cd.Until.UTC()
+		lbl := "quota cooldown"
+		if rem := formatCountdownDuration(u.Sub(now)); rem != "" {
+			lbl += " · " + rem
+		}
+		return &inboxWorkerQuotaWait{
+			Kind:   "cooldown",
+			Label:  lbl,
+			Reason: ap + " provider in quota cooldown",
+			Until:  &u,
+		}
+	}
+	if strings.Contains(strings.ToLower(meta.routerWhy), "all-cooled") {
+		var earliest time.Time
+		var earliestProv string
+		for prov, cd := range meta.routerCooldowns {
+			if cd.Kind != "quota" || !cd.Until.After(now) {
+				continue
+			}
+			if earliest.IsZero() || cd.Until.Before(earliest) {
+				earliest = cd.Until
+				earliestProv = prov
+			}
+		}
+		if !earliest.IsZero() {
+			u := earliest.UTC()
+			lbl := "quota cooldown"
+			if rem := formatCountdownDuration(u.Sub(now)); rem != "" {
+				lbl += " · " + rem
+			}
+			return &inboxWorkerQuotaWait{
+				Kind:   "cooldown",
+				Label:  lbl,
+				Reason: "all routed providers in quota cooldown (earliest: " + earliestProv + ")",
+				Until:  &u,
+			}
+		}
+	}
+	return nil
+}
+
+func buildTurnQuotaWait(errText string, turnAt, now time.Time) *inboxWorkerQuotaWait {
+	kind, prefix, ok := classifyQuotaWaitError(errText)
+	if !ok {
+		return nil
+	}
+	var untilPtr *time.Time
+	lbl := prefix
+	if !turnAt.IsZero() {
+		if d, hasDur := parseQuotaResetDuration(errText); hasDur {
+			u := turnAt.Add(d).UTC()
+			if u.After(now) {
+				untilPtr = &u
+				if rem := formatCountdownDuration(u.Sub(now)); rem != "" {
+					lbl += " · " + rem
+				}
+			}
+		}
+	}
+	return &inboxWorkerQuotaWait{
+		Kind:   kind,
+		Label:  lbl,
+		Reason: errText,
+		Until:  untilPtr,
+	}
+}
+
+// inspectWorkerRuntime reads strictly live, non-blocking RPC status, pi session
+// metadata, and ticker backoff state to project an active worker's model/provider
+// and quota/cooldown wait indicator. Never fabricates values when absent.
+func inspectWorkerRuntime(th Thread, snap Snapshot, now time.Time) inboxWorkerRuntime {
+	if th.Agent == nil {
+		if th.Bead.Status == StatusInProgress {
+			if qw := buildStallBackoffQuotaWait(snap, now); qw != nil {
+				return sanitizeWorkerRuntime(inboxWorkerRuntime{QuotaWait: qw})
+			}
+		}
+		return inboxWorkerRuntime{}
+	}
+
+	var rpcSt rpcStatus
+	var rpcID string
+	if id, ok := rpcAgentID(th.Agent.PaneID); ok {
+		rpcID = id
+	} else if th.Agent.Backend == rpcBackend && rpcExists(th.Bead.ID) {
+		rpcID = th.Bead.ID
+	}
+	hasRPC := false
+	if rpcID != "" {
+		if rpcLoad(filepath.Join(rpcDir(rpcID), "status.json"), &rpcSt) == nil {
+			hasRPC = true
+		}
+	}
+
+	var sessMeta piSessionRuntimeMeta
+	if p := piSessionFile(th.Agent); p != "" {
+		sessMeta = readPiSessionRuntimeMeta(p)
+	}
+
+	provider, model := pickWorkerModel(
+		sessMeta.asstProvider, sessMeta.asstModel,
+		sessMeta.routerProvider, sessMeta.routerModel,
+		strings.TrimSpace(rpcSt.Provider), strings.TrimSpace(rpcSt.Model),
+		sessMeta.mcProvider, sessMeta.mcModel,
+	)
+
+	var qw *inboxWorkerQuotaWait
+	if hasRPC && (strings.EqualFold(strings.TrimSpace(rpcSt.Current), "auto retry start") ||
+		strings.EqualFold(strings.TrimSpace(rpcSt.Activity), "auto retry start")) {
+		retry := readRPCLatestAutoRetry(rpcID)
+		if retry.Active || (!retry.Ended && strings.EqualFold(strings.TrimSpace(rpcSt.Current), "auto retry start")) {
+			qw = buildActiveAutoRetryQuotaWait(retry, rpcSt, now)
+		}
+	}
+	if qw == nil {
+		qw = buildStallBackoffQuotaWait(snap, now)
+	}
+	if qw == nil {
+		qw = buildRouterCooldownQuotaWait(sessMeta, provider, now)
+	}
+	if qw == nil && th.Agent.Status != "working" {
+		turn := th.Turn
+		if turn == nil {
+			turn = sessMeta.lastTurn
+		}
+		if turn != nil && turn.Failed() {
+			qw = buildTurnQuotaWait(turn.Error, turn.At, now)
+		}
+		if qw == nil && hasRPC && rpcSt.Error != "" {
+			qw = buildTurnQuotaWait(rpcSt.Error, rpcSt.Updated, now)
+		}
+	}
+
+	return sanitizeWorkerRuntime(inboxWorkerRuntime{
+		Provider:  provider,
+		Model:     model,
+		QuotaWait: qw,
+	})
+}
+
 func buildInboxRowDetails(th Thread) inboxRowDetails {
+	return buildInboxRowDetailsWithRuntime(th, inboxWorkerRuntime{})
+}
+
+func buildInboxRowDetailsWithRuntime(th Thread, rawRT inboxWorkerRuntime) inboxRowDetails {
+	rt := sanitizeWorkerRuntime(rawRT)
 	return inboxRowDetails{
-		Repo:          threadRepoName(th),
-		WorkerSummary: buildWorkerSummary(th),
-		RecentNotes:   buildRecentNoteSnippets(th.Bead.Notes, inboxRowMaxNotes),
-		Milestones:    buildRowMilestones(th.Bead.ID, inboxRowMaxMilestones),
-		PRChecks:      buildPRChecksSummary(th),
+		Repo:           threadRepoName(th),
+		WorkerSummary:  buildWorkerSummary(th),
+		WorkerProvider: rt.Provider,
+		WorkerModel:    rt.Model,
+		QuotaWait:      rt.QuotaWait,
+		RecentNotes:    buildRecentNoteSnippets(th.Bead.Notes, inboxRowMaxNotes),
+		Milestones:     buildRowMilestones(th.Bead.ID, inboxRowMaxMilestones),
+		PRChecks:       buildPRChecksSummary(th),
 	}
 }
 
@@ -762,16 +1402,19 @@ func enrichDelegationContext(dlgs []inboxDelegation, repoByBead map[string]strin
 }
 
 type rowDetailsView struct {
-	DomID         string
-	WorkerSummary string
-	PRNumber      int
-	PRURL         string
-	Checks        string
-	ReviewState   string
-	PRChecks      *inboxPRChecksSummary
-	Milestones    []inboxRowMilestone
-	RecentNotes   []string
-	HasDetails    bool
+	DomID          string
+	WorkerSummary  string
+	WorkerProvider string
+	WorkerModel    string
+	QuotaWait      *inboxWorkerQuotaWait
+	PRNumber       int
+	PRURL          string
+	Checks         string
+	ReviewState    string
+	PRChecks       *inboxPRChecksSummary
+	Milestones     []inboxRowMilestone
+	RecentNotes    []string
+	HasDetails     bool
 }
 
 func rowDetailsFor(section string, idx int, item any) rowDetailsView {
@@ -781,6 +1424,9 @@ func rowDetailsFor(section string, idx int, item any) rowDetailsView {
 	switch it := item.(type) {
 	case inboxInProgressItem:
 		v.WorkerSummary = it.WorkerSummary
+		v.WorkerProvider = it.WorkerProvider
+		v.WorkerModel = it.WorkerModel
+		v.QuotaWait = it.QuotaWait
 		v.PRNumber = it.PRNumber
 		v.PRURL = it.PRURL
 		v.Checks = it.Checks
@@ -790,6 +1436,9 @@ func rowDetailsFor(section string, idx int, item any) rowDetailsView {
 		v.RecentNotes = it.RecentNotes
 	case inboxFleetThread:
 		v.WorkerSummary = it.WorkerSummary
+		v.WorkerProvider = it.WorkerProvider
+		v.WorkerModel = it.WorkerModel
+		v.QuotaWait = it.QuotaWait
 		v.PRNumber = it.PRNumber
 		v.PRURL = it.PRURL
 		v.Checks = it.Checks
@@ -799,6 +1448,9 @@ func rowDetailsFor(section string, idx int, item any) rowDetailsView {
 		v.RecentNotes = it.RecentNotes
 	}
 	v.HasDetails = v.WorkerSummary != "" ||
+		v.WorkerProvider != "" ||
+		v.WorkerModel != "" ||
+		v.QuotaWait != nil ||
 		v.PRChecks != nil ||
 		v.Checks != "" ||
 		v.PRNumber > 0 ||
@@ -828,28 +1480,31 @@ func buildInboxFleetThreadWithDetails(th Thread, prog *ChildProgress, details in
 		stage = lifecycleStage(th)
 	}
 	item := inboxFleetThread{
-		Bead:          th.Bead.ID,
-		Title:         th.Bead.Title,
-		Priority:      th.Bead.Priority,
-		Status:        th.Bead.Status,
-		Group:         sectionName(grp),
-		StateKind:     string(ds.Kind),
-		Waiting:       string(ds.Waiting),
-		Gate:          string(ds.Gate),
-		Stage:         stage,
-		Age:           ages.Waiting,
-		OpenAge:       ages.Open,
-		UpdatedAt:     th.Bead.UpdatedAt,
-		Level:         th.Level,
-		RollingOut:    ds.RollingOut,
-		Stale:         ds.stale(now),
-		Repo:          details.Repo,
-		WorkerSummary: details.WorkerSummary,
-		RecentNotes:   slices.Clone(details.RecentNotes),
-		Milestones:    slices.Clone(details.Milestones),
-		PRChecks:      details.PRChecks,
-		ChildProgress: childProg,
-		groupRank:     fleetGroupRank(grp),
+		Bead:           th.Bead.ID,
+		Title:          th.Bead.Title,
+		Priority:       th.Bead.Priority,
+		Status:         th.Bead.Status,
+		Group:          sectionName(grp),
+		StateKind:      string(ds.Kind),
+		Waiting:        string(ds.Waiting),
+		Gate:           string(ds.Gate),
+		Stage:          stage,
+		Age:            ages.Waiting,
+		OpenAge:        ages.Open,
+		UpdatedAt:      th.Bead.UpdatedAt,
+		Level:          th.Level,
+		WorkerProvider: details.WorkerProvider,
+		WorkerModel:    details.WorkerModel,
+		QuotaWait:      details.QuotaWait,
+		RollingOut:     ds.RollingOut,
+		Stale:          ds.stale(now),
+		Repo:           details.Repo,
+		WorkerSummary:  details.WorkerSummary,
+		RecentNotes:    slices.Clone(details.RecentNotes),
+		Milestones:     slices.Clone(details.Milestones),
+		PRChecks:       details.PRChecks,
+		ChildProgress:  childProg,
+		groupRank:      fleetGroupRank(grp),
 	}
 	if th.Agent != nil {
 		item.AgentKind = th.Agent.Kind
@@ -883,23 +1538,26 @@ func buildInboxInProgressItemWithDetails(th Thread, prog *ChildProgress, details
 		stage = lifecycleStage(th)
 	}
 	item := inboxInProgressItem{
-		Bead:          th.Bead.ID,
-		Title:         th.Bead.Title,
-		Priority:      th.Bead.Priority,
-		Status:        th.Bead.Status,
-		Group:         sectionName(grp),
-		Stage:         stage,
-		Age:           ages.Waiting,
-		OpenAge:       ages.Open,
-		UpdatedAt:     th.Bead.UpdatedAt,
-		Level:         th.Level,
-		Repo:          details.Repo,
-		WorkerSummary: details.WorkerSummary,
-		RecentNotes:   slices.Clone(details.RecentNotes),
-		Milestones:    slices.Clone(details.Milestones),
-		PRChecks:      details.PRChecks,
-		ChildProgress: childProg,
-		effectiveAt:   effectiveBeadTime(th.Bead),
+		Bead:           th.Bead.ID,
+		Title:          th.Bead.Title,
+		Priority:       th.Bead.Priority,
+		Status:         th.Bead.Status,
+		Group:          sectionName(grp),
+		Stage:          stage,
+		Age:            ages.Waiting,
+		OpenAge:        ages.Open,
+		UpdatedAt:      th.Bead.UpdatedAt,
+		Level:          th.Level,
+		WorkerProvider: details.WorkerProvider,
+		WorkerModel:    details.WorkerModel,
+		QuotaWait:      details.QuotaWait,
+		Repo:           details.Repo,
+		WorkerSummary:  details.WorkerSummary,
+		RecentNotes:    slices.Clone(details.RecentNotes),
+		Milestones:     slices.Clone(details.Milestones),
+		PRChecks:       details.PRChecks,
+		ChildProgress:  childProg,
+		effectiveAt:    effectiveBeadTime(th.Bead),
 	}
 	if th.Agent != nil {
 		item.AgentKind = th.Agent.Kind
