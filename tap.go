@@ -693,6 +693,7 @@ type tapServer struct {
 	webAuthnMu         sync.Mutex
 	webAuthnSessions   map[string]*tapWebAuthnSession
 	webAuthnChallenges map[string]*tapWebAuthnChallenge
+	inboxCache         tapInboxCache
 	// mu serializes answers: two links for one prompt are both live until the
 	// prompt clears, and without it two near-simultaneous taps could both
 	// read the prompt before either answers it.
@@ -1248,6 +1249,7 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 			return
 		}
 	}
+	s.invalidateInboxCache()
 	s.logf("tap: %s", msg)
 	tapPage(w, http.StatusOK, "Answered", msg+".")
 }

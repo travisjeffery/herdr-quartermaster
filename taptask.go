@@ -1606,6 +1606,7 @@ func (s *tapServer) handleDeskTaskNote(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 
+	s.invalidateInboxCache()
 	msg := fmt.Sprintf("Added note to %s as %s via %s.", rawID, operator, via)
 	s.logf("tap: %s", msg)
 	writeWebAuthnJSON(w, http.StatusOK, deskTaskNoteResponse{

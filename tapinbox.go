@@ -984,6 +984,7 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 		s.refuse(w, http.StatusInternalServerError, p.Bead, "plan approval failed: "+err.Error())
 		return
 	}
+	s.invalidateInboxCache()
 	s.logf("tap: %s", strings.TrimSpace(msg))
 	var buf bytes.Buffer
 	data := struct {
@@ -1259,6 +1260,7 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 			message += " (" + dismissed.DismissReason + ")"
 		}
 	}
+	s.invalidateInboxCache()
 	s.logf("tap: %s", message)
 	var buf bytes.Buffer
 	data := struct {
@@ -1315,15 +1317,16 @@ func (s *tapServer) collectPendingDistillProposals() ([]inboxDistillProposal, er
 
 // buildInbox gathers all live queues without mutating any state.
 func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.Time) inboxSnapshot {
+	base := s.getOrBuildInboxBase(ctx, now)
+	return s.applyInboxViewer(base, ident)
+}
+
+func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint64, stateRoot string, stateStamp deskLocalStateStamp) *cachedInboxBase {
 	snap := inboxSnapshot{
 		Version:     1,
 		GeneratedAt: now,
 		Viewer: inboxViewer{
-			As:           s.fullCfg.operatorName(),
-			Device:       ident.Device,
-			User:         ident.User,
-			SelfHost:     ident.SelfHost,
-			PasskeyLabel: ident.PasskeyLabel,
+			As: s.fullCfg.operatorName(),
 		},
 		Prompts:      []inboxPrompt{},
 		Questions:    []inboxQuestion{},
@@ -1435,7 +1438,9 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	children := openChildCounts(staleSource)
 	progress := computeChildProgress(active, nonClosed, closedBeads)
 	auto := loadAutonomySnapshot(now)
-	snap.Autonomy = buildInboxAutonomyCatalog(s.fullCfg, auto, ident.SelfHost)
+	autonomyRemote := buildInboxAutonomyCatalog(s.fullCfg, auto, false)
+	autonomySelf := buildInboxAutonomyCatalog(s.fullCfg, auto, true)
+	snap.Autonomy = autonomyRemote
 	repoByBead := make(map[string]string, len(active))
 	prByBead := make(map[string]PR, len(active))
 	parkedSnoozed, parkedDormant := 0, 0
@@ -1580,7 +1585,15 @@ func (s *tapServer) buildInbox(ctx context.Context, ident tapIdentity, now time.
 	if len(snap.ParkedQuestions) > 0 {
 		snap.ParkedSummary = formatParkedBreakdown(parkedSnoozed, parkedDormant)
 	}
-	return snap
+	return &cachedInboxBase{
+		gen:            gen,
+		builtAt:        now,
+		stateRoot:      stateRoot,
+		stateStamp:     stateStamp,
+		snap:           snap,
+		autonomyRemote: autonomyRemote,
+		autonomySelf:   autonomySelf,
+	}
 }
 
 func (s *tapServer) readLivePrompt(b Bead, a *Agent) *ApprovalPrompt {

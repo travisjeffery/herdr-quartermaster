@@ -374,7 +374,9 @@ func (s *tapServer) handleInboxDeskMessages(w http.ResponseWriter, r *http.Reque
 	if !s.requireSameOriginPost(w, r, "") {
 		return
 	}
-	s.deskProjection(ident).ServeSubmit(w, r)
+	iw := s.newInvalidatingWriter(w)
+	defer s.invalidateInboxCache()
+	s.deskProjection(ident).ServeSubmit(iw, r)
 }
 
 func (s *tapServer) handleInboxDeskRotate(w http.ResponseWriter, r *http.Request) {
@@ -391,7 +393,9 @@ func (s *tapServer) handleInboxDeskRotate(w http.ResponseWriter, r *http.Request
 	if !s.requireSameOriginPost(w, r, "") {
 		return
 	}
-	s.deskProjection(ident).ServeRotate(w, r)
+	iw := s.newInvalidatingWriter(w)
+	defer s.invalidateInboxCache()
+	s.deskProjection(ident).ServeRotate(iw, r)
 }
 
 func (s *tapServer) handleInboxDeskAck(w http.ResponseWriter, r *http.Request) {
@@ -408,7 +412,9 @@ func (s *tapServer) handleInboxDeskAck(w http.ResponseWriter, r *http.Request) {
 	if !s.requireSameOriginPost(w, r, "") {
 		return
 	}
-	s.deskProjection(ident).ServeAck(w, r)
+	iw := s.newInvalidatingWriter(w)
+	defer s.invalidateInboxCache()
+	s.deskProjection(ident).ServeAck(iw, r)
 }
 
 func (s *tapServer) handleInboxDeskReconcile(w http.ResponseWriter, r *http.Request) {
@@ -425,5 +431,7 @@ func (s *tapServer) handleInboxDeskReconcile(w http.ResponseWriter, r *http.Requ
 	if !s.requireSameOriginPost(w, r, "") {
 		return
 	}
-	s.deskProjection(ident).ServeReconcile(w, r)
+	iw := s.newInvalidatingWriter(w)
+	defer s.invalidateInboxCache()
+	s.deskProjection(ident).ServeReconcile(iw, r)
 }

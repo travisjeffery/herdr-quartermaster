@@ -951,6 +951,7 @@ func (s *tapServer) handleInboxDeskAutonomy(w http.ResponseWriter, r *http.Reque
 			resp.CoordinatorNote = note
 		}
 	}
+	s.invalidateInboxCache()
 	s.logf("tap: %s", resp.Message)
 	writeWebAuthnJSON(w, http.StatusOK, resp)
 }

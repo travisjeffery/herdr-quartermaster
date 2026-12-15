@@ -430,6 +430,7 @@ func (s *tapServer) handleInboxDeskClose(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	s.invalidateInboxCache()
 	msg := fmt.Sprintf("Closed %s as %s via %s.", parsed.Bead, operator, via)
 	resp := deskCloseResponse{
 		OK:            true,
